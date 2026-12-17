@@ -8,9 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 use ultra_check::{ModelCheckConfig, check_module, model_check};
-use ultra_ir::{load_module_path, pack_module};
+use ultra_ir::{
+    ULTRA_MAGIC, format_module, load_module_bytes, load_module_path, pack_module, unpack_module,
+};
 use ultra_jit::{UltraJit, Value};
 use ultra_rt::LiveRuntime;
+use ultra_rt::control::{
+    ControlReq, decode_hex, default_sock_path, encode_hex, resolve_target_sock, send_control_req,
+};
 
 const EMBED_CAPACITY: usize = 1024 * 1024; // 1 MiB packed ULTR graph payload
 
@@ -74,31 +79,60 @@ fn embedded_payload() -> Option<Vec<u8>> {
 }
 
 fn run_embedded(payload: &[u8], cli_args: &[String]) {
+    // Parse optional runtime flags (`--watch <path>`, `--live <sock>`) without clobbering user args.
+    let mut watch_path: Option<PathBuf> = env::var_os("ULTRA_WATCH").map(PathBuf::from);
+    let mut sock_path: Option<PathBuf> = env::var_os("ULTRA_LIVE_SOCK").map(PathBuf::from);
+    let mut user_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < cli_args.len() {
+        if cli_args[i] == "--watch" && i + 1 < cli_args.len() {
+            watch_path = Some(PathBuf::from(&cli_args[i + 1]));
+            i += 2;
+        } else if cli_args[i] == "--live" && i + 1 < cli_args.len() {
+            sock_path = Some(PathBuf::from(&cli_args[i + 1]));
+            i += 2;
+        } else {
+            user_args.push(cli_args[i].clone());
+            i += 1;
+        }
+    }
+
     // Module was already typechecked + model-checked at `ultra build` time; skip redundant BFS
     // on launch for instant startup.
     let fast_mc = ModelCheckConfig {
         max_states: 0,
         ..ModelCheckConfig::default()
     };
-    let (mut rt, _) = LiveRuntime::boot_bytes(payload, fast_mc).unwrap_or_else(|e| {
+    let (mut rt, boot) = LiveRuntime::boot_bytes(payload, fast_mc).unwrap_or_else(|e| {
         eprintln!("ERR boot embedded program: {e}");
         process::exit(1);
     });
-    if rt.run_io("main", &[], None).is_ok() {
+
+    if rt.active_module().ios.iter().any(|io| io.name == "main") {
+        let sock = sock_path.unwrap_or_else(|| default_sock_path(process::id()));
+        eprintln!(
+            "[ultra live] pid={} sock={} {}",
+            process::id(),
+            sock.display(),
+            boot.new_hash
+        );
+        if let Err(e) = rt.run_io_with_control("main", &[], watch_path.as_deref(), Some(&sock)) {
+            eprintln!("ERR io `main`: {e}");
+            process::exit(1);
+        }
         return;
     }
-    // If no `io main`, try running a pure `main` function with integer CLI args.
-    let vals: Vec<Value> = cli_args
+
+    // If no `io main`, run pure `fn main` with CLI args.
+    let vals: Vec<Value> = user_args
         .iter()
         .map(|a| {
-            a.parse::<i64>()
-                .map(Value::Scalar)
-                .unwrap_or_else(|_| {
-                    serde_json::from_str::<serde_json::Value>(a)
-                        .ok()
-                        .and_then(|j| Value::from_json(&j).ok())
-                        .unwrap_or(Value::Scalar(0))
-                })
+            a.parse::<i64>().map(Value::Scalar).unwrap_or_else(|_| {
+                serde_json::from_str::<serde_json::Value>(a)
+                    .ok()
+                    .and_then(|j| Value::from_json(&j).ok())
+                    .unwrap_or(Value::Scalar(0))
+            })
         })
         .collect();
     match rt.call_fn("main", &vals) {
@@ -118,7 +152,9 @@ fn main() {
     }
 
     if args.len() < 2 {
-        eprintln!("usage: ultra <spec|check|build|run|play|pack|bench|live> [args...]");
+        eprintln!(
+            "usage: ultra <spec|check|build|unpack|swap|pull|snapshot|inspect|rollback|run|play|pack|bench|live> [args...]"
+        );
         process::exit(2);
     }
 
@@ -126,6 +162,12 @@ fn main() {
         "spec" => print!("{}", spec::AGENT_SPEC),
         "check" => cmd_check(&args[2..]),
         "build" => cmd_build(&args[2..]),
+        "unpack" => cmd_unpack(&args[2..]),
+        "inspect" => cmd_inspect(&args[2..]),
+        "swap" => cmd_swap(&args[2..]),
+        "rollback" => cmd_rollback(&args[2..]),
+        "pull" => cmd_pull(&args[2..]),
+        "snapshot" => cmd_snapshot(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "play" => cmd_play(&args[2..]),
         "pack" => cmd_pack(&args[2..]),
@@ -136,6 +178,309 @@ fn main() {
             process::exit(2);
         }
     }
+}
+
+/// Writes a standalone executable by embedding `packed` ULTR bytes into a copy of `current_exe()`.
+fn write_standalone_exe(packed: &[u8], out_path: &Path) -> Result<usize, String> {
+    if packed.len() > EMBED_CAPACITY {
+        return Err(format!(
+            "packed program ({} bytes) exceeds standalone embed limit ({} bytes)",
+            packed.len(),
+            EMBED_CAPACITY
+        ));
+    }
+    let self_exe = env::current_exe().map_err(|e| format!("locate current exe: {e}"))?;
+    let mut exe_bytes =
+        fs::read(&self_exe).map_err(|e| format!("read runtime `{}`: {e}", self_exe.display()))?;
+
+    let needle = embed_magic();
+    let matches: Vec<usize> = exe_bytes
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == needle).then_some(i))
+        .collect();
+    if matches.len() != 1 {
+        return Err(format!(
+            "expected 1 embed slot in runtime binary, found {}",
+            matches.len()
+        ));
+    }
+    let slot_off = matches[0];
+    let len_off = slot_off + 16;
+    let data_off = len_off + 8;
+    if data_off + EMBED_CAPACITY > exe_bytes.len() {
+        return Err("embed slot truncated in runtime binary".into());
+    }
+    exe_bytes[len_off..data_off].copy_from_slice(&(packed.len() as u64).to_le_bytes());
+    exe_bytes[data_off..data_off + packed.len()].copy_from_slice(packed);
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir `{}`: {e}", parent.display()))?;
+    }
+    fs::write(out_path, &exe_bytes)
+        .map_err(|e| format!("write `{}`: {e}", out_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(out_path, perms)
+            .map_err(|e| format!("chmod `{}`: {e}", out_path.display()))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(out_path)
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("WARN: ad-hoc `codesign` failed on `{}`", out_path.display());
+        }
+    }
+
+    Ok(exe_bytes.len())
+}
+
+/// Extracts packed `ULTR` payload bytes from either a standalone executable or a raw packed file.
+fn extract_embedded_from_file(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read `{}`: {e}", path.display()))?;
+    if bytes.len() >= 4 && &bytes[..4] == ULTRA_MAGIC {
+        return Ok(bytes);
+    }
+    let needle = embed_magic();
+    let Some(slot_off) = bytes.windows(needle.len()).position(|w| w == needle) else {
+        return Err(format!(
+            "`{}` is neither a packed ULTR file nor a built ultra executable",
+            path.display()
+        ));
+    };
+    let len_off = slot_off + 16;
+    let data_off = len_off + 8;
+    if data_off > bytes.len() {
+        return Err("corrupted embed header".into());
+    }
+    let len = u64::from_le_bytes(bytes[len_off..data_off].try_into().unwrap()) as usize;
+    if len == 0 || data_off + len > bytes.len() {
+        return Err(format!(
+            "`{}` has no embedded program (len={len})",
+            path.display()
+        ));
+    }
+    Ok(bytes[data_off..data_off + len].to_vec())
+}
+
+fn cmd_unpack(args: &[String]) {
+    let Some(input) = args.first() else {
+        eprintln!("usage: ultra unpack <built_exe | packed.ultra> [-o <out.ultra>]");
+        process::exit(2);
+    };
+    let out_file = args
+        .iter()
+        .position(|a| a == "-o")
+        .and_then(|i| args.get(i + 1));
+
+    let payload = extract_embedded_from_file(Path::new(input)).unwrap_or_else(|e| {
+        eprintln!("ERR unpack: {e}");
+        process::exit(1);
+    });
+    let module = unpack_module(&payload).unwrap_or_else(|e| {
+        eprintln!("ERR unpack IR: {e}");
+        process::exit(1);
+    });
+    let hash = module.content_hash();
+    let src = format_module(&module);
+    if let Some(out) = out_file {
+        fs::write(out, &src).unwrap_or_else(|e| {
+            eprintln!("ERR write `{out}`: {e}");
+            process::exit(1);
+        });
+        println!("OK unpacked `{input}` -> `{out}` ({} bytes, {hash})", src.len());
+    } else {
+        print!("{src}");
+    }
+}
+
+fn cmd_inspect(args: &[String]) {
+    let Some(target) = args.first() else {
+        eprintln!("usage: ultra inspect <pid | sock_path>");
+        process::exit(2);
+    };
+    let sock = resolve_target_sock(target);
+    let resp = send_control_req(&sock, &ControlReq::Inspect).unwrap_or_else(|e| {
+        eprintln!("ERR inspect: {e}");
+        process::exit(1);
+    });
+    if !resp.ok {
+        eprintln!("ERR inspect: {}", resp.error.unwrap_or_default());
+        process::exit(1);
+    }
+    println!(
+        "OK pid={} epoch={} {} | fns:{} txs:{} invs:{} ios:{}",
+        resp.pid.unwrap_or(0),
+        resp.epoch.unwrap_or(0),
+        resp.hash.unwrap_or_default(),
+        resp.fns.unwrap_or(0),
+        resp.txs.unwrap_or(0),
+        resp.invs.unwrap_or(0),
+        resp.ios.unwrap_or(0),
+    );
+    if let Some(st) = resp.state {
+        println!("state: {st}");
+    }
+}
+
+fn cmd_swap(args: &[String]) {
+    if args.len() < 2 {
+        eprintln!("usage: ultra swap <pid | sock_path> <file.ultra | dir>");
+        process::exit(2);
+    }
+    let sock = resolve_target_sock(&args[0]);
+    let in_path = Path::new(&args[1]);
+    let (module, _) = load_module_path(in_path).unwrap_or_else(|e| {
+        eprintln!("ERR load `{}`: {e}", args[1]);
+        process::exit(1);
+    });
+    let checked = check_module(module).unwrap_or_else(|e| {
+        eprintln!("ERR check: {e}");
+        process::exit(1);
+    });
+    let packed = pack_module(&checked.module).unwrap_or_else(|e| {
+        eprintln!("ERR pack: {e}");
+        process::exit(1);
+    });
+    let resp = send_control_req(
+        &sock,
+        &ControlReq::Swap {
+            packed_hex: encode_hex(&packed),
+        },
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("ERR swap: {e}");
+        process::exit(1);
+    });
+    if !resp.ok {
+        eprintln!("ERR swap rejected: {}", resp.error.unwrap_or_default());
+        process::exit(1);
+    }
+    println!(
+        "OK swapped pid={} epoch={} {} (mc:{} states, {}us)",
+        resp.pid.unwrap_or(0),
+        resp.epoch.unwrap_or(0),
+        resp.hash.unwrap_or_default(),
+        resp.states_explored.unwrap_or(0),
+        resp.swap_us.unwrap_or(0),
+    );
+}
+
+fn cmd_rollback(args: &[String]) {
+    let Some(target) = args.first() else {
+        eprintln!("usage: ultra rollback <pid | sock_path>");
+        process::exit(2);
+    };
+    let sock = resolve_target_sock(target);
+    let resp = send_control_req(&sock, &ControlReq::Rollback).unwrap_or_else(|e| {
+        eprintln!("ERR rollback: {e}");
+        process::exit(1);
+    });
+    if !resp.ok {
+        eprintln!("ERR rollback: {}", resp.error.unwrap_or_default());
+        process::exit(1);
+    }
+    println!(
+        "OK rolled back pid={} epoch={} {}",
+        resp.pid.unwrap_or(0),
+        resp.epoch.unwrap_or(0),
+        resp.hash.unwrap_or_default(),
+    );
+}
+
+fn cmd_pull(args: &[String]) {
+    let Some(target) = args.first() else {
+        eprintln!("usage: ultra pull <pid | sock_path> [-o <out.ultra>]");
+        process::exit(2);
+    };
+    let out_file = args
+        .iter()
+        .position(|a| a == "-o")
+        .and_then(|i| args.get(i + 1));
+    let sock = resolve_target_sock(target);
+    let resp = send_control_req(&sock, &ControlReq::Pull).unwrap_or_else(|e| {
+        eprintln!("ERR pull: {e}");
+        process::exit(1);
+    });
+    if !resp.ok {
+        eprintln!("ERR pull: {}", resp.error.unwrap_or_default());
+        process::exit(1);
+    }
+    let src = resp.source.unwrap_or_default();
+    if let Some(out) = out_file {
+        fs::write(out, &src).unwrap_or_else(|e| {
+            eprintln!("ERR write `{out}`: {e}");
+            process::exit(1);
+        });
+        println!(
+            "OK pulled pid={} epoch={} {} -> `{out}` ({} bytes)",
+            resp.pid.unwrap_or(0),
+            resp.epoch.unwrap_or(0),
+            resp.hash.unwrap_or_default(),
+            src.len()
+        );
+    } else {
+        print!("{src}");
+    }
+}
+
+fn cmd_snapshot(args: &[String]) {
+    let Some(target) = args.first() else {
+        eprintln!("usage: ultra snapshot <pid | sock_path> -o <out_exe>");
+        process::exit(2);
+    };
+    let Some(out_file) = args
+        .iter()
+        .position(|a| a == "-o")
+        .and_then(|i| args.get(i + 1))
+    else {
+        eprintln!("usage: ultra snapshot <pid | sock_path> -o <out_exe>");
+        process::exit(2);
+    };
+    let start = Instant::now();
+    let sock = resolve_target_sock(target);
+    let resp = send_control_req(&sock, &ControlReq::Pull).unwrap_or_else(|e| {
+        eprintln!("ERR snapshot pull: {e}");
+        process::exit(1);
+    });
+    if !resp.ok {
+        eprintln!("ERR snapshot: {}", resp.error.unwrap_or_default());
+        process::exit(1);
+    }
+    let hex = resp.packed_hex.unwrap_or_default();
+    let packed = decode_hex(&hex).unwrap_or_else(|e| {
+        eprintln!("ERR snapshot decode: {e}");
+        process::exit(1);
+    });
+    // Validate roundtrip before stamping standalone executable.
+    let (module, _) = load_module_bytes(&packed).unwrap_or_else(|e| {
+        eprintln!("ERR snapshot verify: {e}");
+        process::exit(1);
+    });
+    let hash = module.content_hash();
+    let exe_len = write_standalone_exe(&packed, Path::new(out_file)).unwrap_or_else(|e| {
+        eprintln!("ERR snapshot write: {e}");
+        process::exit(1);
+    });
+    println!(
+        "OK snapshotted pid={} epoch={} ({hash}) -> `{out_file}` (payload:{}B exe:{exe_len}B | {}us)",
+        resp.pid.unwrap_or(0),
+        resp.epoch.unwrap_or(0),
+        packed.len(),
+        start.elapsed().as_micros()
+    );
 }
 
 fn cmd_build(args: &[String]) {
@@ -197,89 +542,16 @@ fn cmd_build(args: &[String]) {
             process::exit(1);
         }
     };
-    if packed.len() > EMBED_CAPACITY {
-        eprintln!(
-            "ERR packed program ({} bytes) exceeds standalone embed limit ({} bytes)",
-            packed.len(),
-            EMBED_CAPACITY
-        );
-        process::exit(1);
-    }
-
-    let self_exe = env::current_exe().unwrap_or_else(|e| {
-        eprintln!("ERR locate current executable: {e}");
+    let exe_len = write_standalone_exe(&packed, &out_path).unwrap_or_else(|e| {
+        eprintln!("ERR build: {e}");
         process::exit(1);
     });
-    let mut exe_bytes = fs::read(&self_exe).unwrap_or_else(|e| {
-        eprintln!("ERR read runtime binary `{}`: {e}", self_exe.display());
-        process::exit(1);
-    });
-
-    let needle = embed_magic();
-    let matches: Vec<usize> = exe_bytes
-        .windows(needle.len())
-        .enumerate()
-        .filter_map(|(i, w)| (w == needle).then_some(i))
-        .collect();
-    if matches.len() != 1 {
-        eprintln!(
-            "ERR expected 1 embed slot in runtime binary, found {}",
-            matches.len()
-        );
-        process::exit(1);
-    }
-    let slot_off = matches[0];
-    let len_off = slot_off + 16;
-    let data_off = len_off + 8;
-    if data_off + EMBED_CAPACITY > exe_bytes.len() {
-        eprintln!("ERR embed slot truncated in runtime binary");
-        process::exit(1);
-    }
-    exe_bytes[len_off..data_off].copy_from_slice(&(packed.len() as u64).to_le_bytes());
-    exe_bytes[data_off..data_off + packed.len()].copy_from_slice(&packed);
-
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).unwrap_or_else(|e| {
-            eprintln!("ERR create dir `{}`: {e}", parent.display());
-            process::exit(1);
-        });
-    }
-    fs::write(&out_path, &exe_bytes).unwrap_or_else(|e| {
-        eprintln!("ERR write `{}`: {e}", out_path.display());
-        process::exit(1);
-    });
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(&out_path, perms).unwrap_or_else(|e| {
-            eprintln!("ERR chmod `{}`: {e}", out_path.display());
-            process::exit(1);
-        });
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let status = process::Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&out_path)
-            .stdout(process::Stdio::null())
-            .stderr(process::Stdio::null())
-            .status();
-        if !matches!(status, Ok(s) if s.success()) {
-            eprintln!("WARN: ad-hoc `codesign` failed on `{}`", out_path.display());
-        }
-    }
 
     let elapsed_us = start.elapsed().as_micros();
     println!(
-        "OK built `{}` from `{input}` ({hash} | payload:{}B exe:{}B mc:{} states | {elapsed_us}us)",
+        "OK built `{}` from `{input}` ({hash} | payload:{}B exe:{exe_len}B mc:{} states | {elapsed_us}us)",
         out_path.display(),
         packed.len(),
-        exe_bytes.len(),
         mc.states_explored
     );
 }
@@ -390,11 +662,18 @@ fn cmd_play(args: &[String]) {
             eprintln!("ERR boot `{path}`: {e}");
             process::exit(1);
         });
+    let sock = env::var_os("ULTRA_LIVE_SOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_sock_path(process::id()));
     eprintln!(
-        "[ultra play] booted {} ({}us, mc:{} states) watching `{path}` for live hotswaps",
-        boot.new_hash, boot.total_us, boot.model_check.states_explored
+        "[ultra play] pid={} sock={} booted {} ({}us, mc:{} states) watching `{path}` for live hotswaps",
+        process::id(),
+        sock.display(),
+        boot.new_hash,
+        boot.total_us,
+        boot.model_check.states_explored
     );
-    if let Err(e) = rt.run_io(entry, &[], Some(Path::new(path))) {
+    if let Err(e) = rt.run_io_with_control(entry, &[], Some(Path::new(path)), Some(&sock)) {
         eprintln!("ERR io `{entry}`: {e}");
         process::exit(1);
     }

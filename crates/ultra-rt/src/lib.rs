@@ -4,9 +4,12 @@
 //! content-addressed compiled code (`UltraJit`). Agents can hot-swap pure kernels,
 //! transitions, additive schemas, and `io` frame routines atomically while running.
 
+pub mod control;
 pub mod ffi;
 pub mod io_vm;
 
+#[cfg(unix)]
+use control::ControlSocket;
 use ffi::FfiRegistry;
 use io_vm::{BufPool, CompiledIoProgram, FastArg, FastExpr, FastStmt};
 use serde::{Deserialize, Serialize};
@@ -155,6 +158,10 @@ impl LiveRuntime {
 
     pub fn active_hash(&self) -> ContentHash {
         self.active_hash
+    }
+
+    pub fn active_module(&self) -> &Module {
+        &self.active.module
     }
 
     pub fn steps_executed(&self) -> u64 {
@@ -366,17 +373,46 @@ impl LiveRuntime {
         args: &[i64],
         watch_path: Option<&Path>,
     ) -> Result<i64, RtError> {
+        self.run_io_with_control(io_name, args, watch_path, None)
+    }
+
+    /// Runs an `io` entry routine with optional filesystem watch path AND optional Unix control
+    /// socket path (for live `ultra swap` / `ultra pull` / `ultra rollback` / `ultra inspect`).
+    pub fn run_io_with_control(
+        &mut self,
+        io_name: &str,
+        args: &[i64],
+        watch_path: Option<&Path>,
+        control_sock_path: Option<&Path>,
+    ) -> Result<i64, RtError> {
         let mut watch_state = watch_path.map(|p| {
             let stamp = path_watch_stamp(p);
             (p.to_path_buf(), stamp, Instant::now())
         });
+        #[cfg(unix)]
+        let control_sock = match control_sock_path {
+            Some(p) => Some(ControlSocket::bind(p)?),
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let control_sock: Option<()> = {
+            let _ = control_sock_path;
+            None
+        };
         let mut buffers = BufPool::default();
         let mut stack: Vec<i64> = Vec::with_capacity(256);
         let io_idx = self
             .compiled_io
             .lookup_idx(io_name)
             .ok_or_else(|| RtError::UnknownIo(io_name.to_string()))?;
-        self.exec_io_by_idx(io_idx, args, &mut stack, &mut buffers, &mut watch_state)
+        self.exec_io_by_idx(
+            io_idx,
+            args,
+            &mut stack,
+            &mut buffers,
+            &mut watch_state,
+            control_sock.as_ref(),
+        )
     }
 
     fn exec_io_by_idx(
@@ -386,6 +422,8 @@ impl LiveRuntime {
         stack: &mut Vec<i64>,
         buffers: &mut BufPool,
         watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
+        #[cfg(unix)] control_sock: Option<&ControlSocket>,
+        #[cfg(not(unix))] control_sock: Option<&()>,
     ) -> Result<i64, RtError> {
         let prog = Rc::clone(&self.compiled_io);
         let routine = prog
@@ -408,7 +446,15 @@ impl LiveRuntime {
         }
         let buf_mark = buffers.len();
 
-        let res = self.exec_fast_stmts(&prog, &routine.body, base, stack, buffers, watch_state);
+        let res = self.exec_fast_stmts(
+            &prog,
+            &routine.body,
+            base,
+            stack,
+            buffers,
+            watch_state,
+            control_sock,
+        );
         stack.truncate(base);
 
         match res {
@@ -423,6 +469,7 @@ impl LiveRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_fast_stmts(
         &mut self,
         prog: &Rc<CompiledIoProgram>,
@@ -431,18 +478,36 @@ impl LiveRuntime {
         stack: &mut Vec<i64>,
         buffers: &mut BufPool,
         watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
+        #[cfg(unix)] control_sock: Option<&ControlSocket>,
+        #[cfg(not(unix))] control_sock: Option<&()>,
     ) -> Result<(i64, bool), RtError> {
         let mut last = 0i64;
         for stmt in stmts {
             match stmt {
                 FastStmt::Break => return Ok((last, true)),
                 FastStmt::Assign { slot, expr } => {
-                    let v = self.eval_fast_expr(prog, expr, base, stack, buffers, watch_state)?;
+                    let v = self.eval_fast_expr(
+                        prog,
+                        expr,
+                        base,
+                        stack,
+                        buffers,
+                        watch_state,
+                        control_sock,
+                    )?;
                     stack[base + (*slot as usize)] = v;
                     last = v;
                 }
                 FastStmt::Expr(expr) => {
-                    last = self.eval_fast_expr(prog, expr, base, stack, buffers, watch_state)?;
+                    last = self.eval_fast_expr(
+                        prog,
+                        expr,
+                        base,
+                        stack,
+                        buffers,
+                        watch_state,
+                        control_sock,
+                    )?;
                 }
                 FastStmt::BufSetI32 { buf, offset, val } => {
                     let ptr = resolve_fast_int(*buf, base, stack) as usize;
@@ -451,8 +516,15 @@ impl LiveRuntime {
                 }
                 FastStmt::If { cond, body } => {
                     if resolve_fast_int(*cond, base, stack) != 0 {
-                        let (v, brk) =
-                            self.exec_fast_stmts(prog, body, base, stack, buffers, watch_state)?;
+                        let (v, brk) = self.exec_fast_stmts(
+                            prog,
+                            body,
+                            base,
+                            stack,
+                            buffers,
+                            watch_state,
+                            control_sock,
+                        )?;
                         last = v;
                         if brk {
                             return Ok((last, true));
@@ -461,8 +533,15 @@ impl LiveRuntime {
                 }
                 FastStmt::While { cond, body } => {
                     while resolve_fast_int(*cond, base, stack) != 0 {
-                        let (v, brk) =
-                            self.exec_fast_stmts(prog, body, base, stack, buffers, watch_state)?;
+                        let (v, brk) = self.exec_fast_stmts(
+                            prog,
+                            body,
+                            base,
+                            stack,
+                            buffers,
+                            watch_state,
+                            control_sock,
+                        )?;
                         last = v;
                         if brk {
                             break;
@@ -480,8 +559,15 @@ impl LiveRuntime {
                     let idx = base + (*slot as usize);
                     for i in s..e {
                         stack[idx] = i;
-                        let (v, brk) =
-                            self.exec_fast_stmts(prog, body, base, stack, buffers, watch_state)?;
+                        let (v, brk) = self.exec_fast_stmts(
+                            prog,
+                            body,
+                            base,
+                            stack,
+                            buffers,
+                            watch_state,
+                            control_sock,
+                        )?;
                         last = v;
                         if brk {
                             break;
@@ -500,8 +586,15 @@ impl LiveRuntime {
                     let idx = base + (*slot as usize);
                     for k in keys {
                         stack[idx] = k;
-                        let (v, brk) =
-                            self.exec_fast_stmts(prog, body, base, stack, buffers, watch_state)?;
+                        let (v, brk) = self.exec_fast_stmts(
+                            prog,
+                            body,
+                            base,
+                            stack,
+                            buffers,
+                            watch_state,
+                            control_sock,
+                        )?;
                         last = v;
                         if brk {
                             break;
@@ -514,6 +607,7 @@ impl LiveRuntime {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn eval_fast_expr(
         &mut self,
         prog: &Rc<CompiledIoProgram>,
@@ -522,6 +616,8 @@ impl LiveRuntime {
         stack: &mut Vec<i64>,
         buffers: &mut BufPool,
         watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
+        #[cfg(unix)] control_sock: Option<&ControlSocket>,
+        #[cfg(not(unix))] control_sock: Option<&()>,
     ) -> Result<i64, RtError> {
         match expr {
             FastExpr::Val(a) => Ok(resolve_fast_int(*a, base, stack)),
@@ -631,13 +727,27 @@ impl LiveRuntime {
                     for (i, a) in args.iter().enumerate() {
                         raw[i] = resolve_fast_int(*a, base, stack);
                     }
-                    self.exec_io_by_idx(target_idx, &raw[..n], stack, buffers, watch_state)
+                    self.exec_io_by_idx(
+                        target_idx,
+                        &raw[..n],
+                        stack,
+                        buffers,
+                        watch_state,
+                        control_sock,
+                    )
                 } else {
                     let a_vals: Vec<i64> = args
                         .iter()
                         .map(|a| resolve_fast_int(*a, base, stack))
                         .collect();
-                    self.exec_io_by_idx(target_idx, &a_vals, stack, buffers, watch_state)
+                    self.exec_io_by_idx(
+                        target_idx,
+                        &a_vals,
+                        stack,
+                        buffers,
+                        watch_state,
+                        control_sock,
+                    )
                 }
             }
             FastExpr::BufAlloc { size } => Ok(buffers.alloc(*size)),
@@ -683,38 +793,42 @@ impl LiveRuntime {
                 Ok(snap.rels[*rel_idx].len() as i64)
             }
             FastExpr::HotswapPoll => {
-                let Some((path, last_stamp, last_check)) = watch_state.as_mut() else {
-                    return Ok(0);
-                };
-                if last_check.elapsed().as_millis() < 100 {
-                    return Ok(0);
+                let mut swapped = false;
+                #[cfg(unix)]
+                if let Some(sock) = control_sock
+                    && sock.poll(self)
+                {
+                    swapped = true;
                 }
-                *last_check = Instant::now();
-                let cur_stamp = path_watch_stamp(path);
-                if cur_stamp == *last_stamp {
-                    return Ok(0);
-                }
-                *last_stamp = cur_stamp;
-                match self.hotswap_path(path, ModelCheckConfig::default()) {
-                    Ok(rep) => {
-                        eprintln!(
-                            "[ultra hotswap] OK epoch={} {} -> {} (mc:{} states, {}us)",
-                            rep.epoch,
-                            rep.prev_hash.unwrap_or_default(),
-                            rep.new_hash,
-                            rep.model_check.states_explored,
-                            rep.total_us
-                        );
-                        Ok(1)
+                if let Some((path, last_stamp, last_check)) = watch_state.as_mut()
+                    && last_check.elapsed().as_millis() >= 100
+                {
+                    *last_check = Instant::now();
+                    let cur_stamp = path_watch_stamp(path);
+                    if cur_stamp != *last_stamp {
+                        *last_stamp = cur_stamp;
+                        match self.hotswap_path(path, ModelCheckConfig::default()) {
+                            Ok(rep) => {
+                                eprintln!(
+                                    "[ultra hotswap] OK epoch={} {} -> {} (mc:{} states, {}us)",
+                                    rep.epoch,
+                                    rep.prev_hash.unwrap_or_default(),
+                                    rep.new_hash,
+                                    rep.model_check.states_explored,
+                                    rep.total_us
+                                );
+                                swapped = true;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[ultra hotswap] REJECTED (kept live epoch {}): {e}",
+                                    self.epoch
+                                );
+                            }
+                        }
                     }
-                    Err(e) => {
-                        eprintln!(
-                            "[ultra hotswap] REJECTED (kept live epoch {}): {e}",
-                            self.epoch
-                        );
-                        Ok(0)
-                    }
                 }
+                Ok(i64::from(swapped))
             }
         }
     }

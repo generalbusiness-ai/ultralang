@@ -1,6 +1,7 @@
 //! Canonical flat SSA intermediate representation for ultralang.
 
 pub mod binary;
+pub mod format;
 pub mod hash;
 pub mod interval;
 pub mod io_parser;
@@ -10,6 +11,7 @@ pub mod patch;
 pub use binary::{
     BinaryError, ULTRA_MAGIC, load_module_bytes, load_module_path, pack_module, unpack_module,
 };
+pub use format::format_module;
 pub use hash::ContentHash;
 pub use interval::Interval;
 pub use parser::{ParseError, parse_module};

@@ -191,3 +191,179 @@ fn build_standalone_executable_from_file_and_directory() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_control_socket_swap_pull_snapshot_rollback_and_unpack() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_ctrl_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let v1 = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext usleep (us:u32) -> i32
+
+state Daemon
+reg counter 0..1000000 0
+reg ver 1..10 1
+inv counter_ok reg_bound counter >= 0
+
+tx STEP ()
+c = reg_get counter
+c1 = add c 1
+c2 = min c1 1000000
+reg_set counter c2
+reg_set ver 1
+
+io tick ()
+step STEP
+
+io main ()
+running = 1
+while running
+  hotswap_poll
+  io_call tick
+  usleep 10000
+end
+"#;
+
+    let v2 = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext usleep (us:u32) -> i32
+
+state Daemon
+reg counter 0..1000000 0
+reg ver 1..10 1
+inv counter_ok reg_bound counter >= 0
+
+tx STEP ()
+c = reg_get counter
+c1 = add c 10
+c2 = min c1 1000000
+reg_set counter c2
+reg_set ver 2
+
+io tick ()
+step STEP
+
+io main ()
+running = 1
+while running
+  hotswap_poll
+  io_call tick
+  usleep 10000
+end
+"#;
+
+    let v1_path = tmp.join("v1.ultra");
+    let v2_path = tmp.join("v2.ultra");
+    let exe_v1 = tmp.join("daemon_v1");
+    let exe_v2 = tmp.join("daemon_v2");
+    let sock = tmp.join("daemon.sock");
+    let unpacked_v1 = tmp.join("unpacked_v1.ultra");
+    let pulled_live = tmp.join("pulled_live.ultra");
+    std::fs::write(&v1_path, v1).unwrap();
+    std::fs::write(&v2_path, v2).unwrap();
+
+    // 1. Build standalone executable from v1
+    let b = Command::new(bin)
+        .args(["build", v1_path.to_str().unwrap(), "-o", exe_v1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "build failed: {}", String::from_utf8_lossy(&b.stderr));
+
+    // 2. Unpack source directly out of the built standalone binary & verify re-check
+    let u = Command::new(bin)
+        .args(["unpack", exe_v1.to_str().unwrap(), "-o", unpacked_v1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(u.status.success(), "unpack failed: {}", String::from_utf8_lossy(&u.stderr));
+    let chk = Command::new(bin)
+        .args(["check", unpacked_v1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "re-check unpacked failed: {}", String::from_utf8_lossy(&chk.stderr));
+
+    // 3. Launch standalone daemon with live control socket
+    let mut child = Command::new(&exe_v1)
+        .args(["--live", sock.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait up to 3s for control socket to appear
+    for _ in 0..60 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(sock.exists(), "control socket did not appear");
+
+    // 4. Inspect live process (epoch=0)
+    let insp = Command::new(bin)
+        .args(["inspect", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let insp_s = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp.status.success() && insp_s.contains("epoch=0"), "inspect: {insp_s}");
+
+    // 5. Live hot-swap running standalone binary to v2!
+    let sw = Command::new(bin)
+        .args(["swap", sock.to_str().unwrap(), v2_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let sw_s = String::from_utf8_lossy(&sw.stdout);
+    assert!(sw.status.success() && sw_s.contains("epoch=1"), "swap: {sw_s} {}", String::from_utf8_lossy(&sw.stderr));
+
+    // Wait briefly so v2's `STEP` executes and sets `ver=2`
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let insp2 = Command::new(bin)
+        .args(["inspect", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let insp2_s = String::from_utf8_lossy(&insp2.stdout);
+    assert!(insp2_s.contains("ver=2"), "expected live ver=2 after swap, got: {insp2_s}");
+
+    // 6. Pull live-modified source directly out of the running process's memory!
+    let pl = Command::new(bin)
+        .args(["pull", sock.to_str().unwrap(), "-o", pulled_live.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let pulled_src = std::fs::read_to_string(&pulled_live).unwrap();
+    assert!(pulled_src.contains("reg_set ver 2"), "pulled source missing live edit:\n{pulled_src}");
+
+    // 7. Snapshot live-modified process into a brand-new standalone executable!
+    let sn = Command::new(bin)
+        .args(["snapshot", sock.to_str().unwrap(), "-o", exe_v2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(sn.status.success(), "snapshot failed: {}", String::from_utf8_lossy(&sn.stderr));
+    let u2 = Command::new(bin)
+        .args(["unpack", exe_v2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(u2.status.success());
+    assert!(String::from_utf8_lossy(&u2.stdout).contains("reg_set ver 2"));
+
+    // 8. Atomic O(1) rollback of live process back to v1!
+    let rb = Command::new(bin)
+        .args(["rollback", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(rb.status.success(), "rollback failed: {}", String::from_utf8_lossy(&rb.stderr));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let insp3 = Command::new(bin)
+        .args(["inspect", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let insp3_s = String::from_utf8_lossy(&insp3.stdout);
+    assert!(insp3_s.contains("ver=1"), "expected live ver=1 after rollback, got: {insp3_s}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
