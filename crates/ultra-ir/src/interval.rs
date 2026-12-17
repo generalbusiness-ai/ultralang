@@ -281,7 +281,7 @@ mod tests {
     fn interval_sub_and_bool_ops() {
         let sum = Interval::new(0, 9).unwrap();
         let cell = Interval::BOOL;
-        assert_eq!(sum.sub(cell), Interval::new(-1, 9));
+        assert_eq!(sum.sub(cell), Interval::new(-1, 9).unwrap());
         assert_eq!(Interval::BOOL.bit_and(Interval::BOOL), Interval::BOOL);
         assert_eq!(Interval::BOOL.bit_or(Interval::BOOL), Interval::BOOL);
     }
