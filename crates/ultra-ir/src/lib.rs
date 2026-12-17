@@ -508,4 +508,41 @@ impl Module {
         self.ios.extend(other.ios);
         Ok(())
     }
+
+    /// Rewrites 0-arg `IoExpr::Val(IoArg::Var(name))` statements/expressions to `ExtCall`
+    /// whenever `name` matches a declared `ext` symbol (makes `extern` declarations order-
+    /// independent across single files and multi-file project directories).
+    pub fn resolve_zero_arg_externs(&mut self) {
+        if self.externs.is_empty() {
+            return;
+        }
+        let ext_names: std::collections::HashSet<&str> =
+            self.externs.iter().map(|e| e.alias.as_str()).collect();
+        for io in &mut self.ios {
+            rewrite_io_stmts(&mut io.body, &ext_names);
+        }
+    }
+}
+
+fn rewrite_io_stmts(stmts: &mut [IoStmt], ext_names: &std::collections::HashSet<&str>) {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+                if let IoExpr::Val(IoArg::Var(name)) = expr
+                    && ext_names.contains(name.as_str())
+                {
+                    let n = name.clone();
+                    *expr = IoExpr::ExtCall {
+                        name: n,
+                        args: Vec::new(),
+                    };
+                }
+            }
+            IoStmt::If { body, .. }
+            | IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => rewrite_io_stmts(body, ext_names),
+            IoStmt::BufSetI32 { .. } | IoStmt::Break => {}
+        }
+    }
 }

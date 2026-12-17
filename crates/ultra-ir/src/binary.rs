@@ -73,7 +73,9 @@ pub fn load_module_bytes(bytes: &[u8]) -> Result<(Module, bool), BinaryError> {
         Ok((unpack_module(bytes)?, true))
     } else {
         let src = std::str::from_utf8(bytes).map_err(|e| BinaryError::Utf8(e.to_string()))?;
-        Ok((parse_module(src)?, false))
+        let mut m = parse_module(src)?;
+        m.resolve_zero_arg_externs();
+        Ok((m, false))
     }
 }
 
@@ -109,6 +111,7 @@ pub fn load_module_path(path: &std::path::Path) -> Result<(Module, bool), Binary
             all_bin &= is_bin;
             merged.merge(part).map_err(BinaryError::Merge)?;
         }
+        merged.resolve_zero_arg_externs();
         Ok((merged, all_bin))
     } else {
         let bytes = std::fs::read(path)
