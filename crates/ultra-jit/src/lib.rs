@@ -15,7 +15,7 @@ use std::time::Instant;
 use ultra_check::{CheckedFn, CheckedModule};
 use ultra_ir::{Arg, BinOp, ContentHash, Op, UnOp};
 
-/// Native compiled scalar function pointer (0..=4 i64 args -> i64).
+/// Native compiled scalar function pointer (0..=6 i64 args -> i64).
 #[derive(Debug, Clone, Copy)]
 pub enum NativeScalarFn {
     Arity0(extern "C" fn() -> i64),
@@ -23,6 +23,8 @@ pub enum NativeScalarFn {
     Arity2(extern "C" fn(i64, i64) -> i64),
     Arity3(extern "C" fn(i64, i64, i64) -> i64),
     Arity4(extern "C" fn(i64, i64, i64, i64) -> i64),
+    Arity5(extern "C" fn(i64, i64, i64, i64, i64) -> i64),
+    Arity6(extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64),
 }
 
 impl NativeScalarFn {
@@ -34,6 +36,8 @@ impl NativeScalarFn {
             (Self::Arity2(f), [a, b]) => Ok(f(*a, *b)),
             (Self::Arity3(f), [a, b, c]) => Ok(f(*a, *b, *c)),
             (Self::Arity4(f), [a, b, c, d]) => Ok(f(*a, *b, *c, *d)),
+            (Self::Arity5(f), [a, b, c, d, e]) => Ok(f(*a, *b, *c, *d, *e)),
+            (Self::Arity6(f), [a, b, c, d, e, g]) => Ok(f(*a, *b, *c, *d, *e, *g)),
             _ => Err(EvalError::ShapeMismatch(format!(
                 "native scalar arity mismatch: got {} args",
                 args.len()
@@ -818,7 +822,9 @@ impl UltraJit {
                 2 => NativeScalarFn::Arity2(std::mem::transmute::<*const u8, extern "C" fn(i64, i64) -> i64>(ptr)),
                 3 => NativeScalarFn::Arity3(std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64) -> i64>(ptr)),
                 4 => NativeScalarFn::Arity4(std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64, i64) -> i64>(ptr)),
-                _ => return Err(EvalError::Jit("scalar arity > 4 unsupported".into())),
+                5 => NativeScalarFn::Arity5(std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64, i64, i64) -> i64>(ptr)),
+                6 => NativeScalarFn::Arity6(std::mem::transmute::<*const u8, extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64>(ptr)),
+                _ => return Err(EvalError::Jit("scalar arity > 6 unsupported".into())),
             }
         };
 
@@ -829,7 +835,7 @@ impl UltraJit {
 }
 
 fn is_native_scalar_eligible(f: &CheckedFn) -> bool {
-    if f.def.params.len() > 4 || f.def.ret.rank() != 0 {
+    if f.def.params.len() > 6 || f.def.ret.rank() != 0 {
         return false;
     }
     if f.def.params.iter().any(|p| p.rank() != 0) {

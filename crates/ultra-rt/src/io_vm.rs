@@ -1,0 +1,640 @@
+//! Pre-compiled, flat slot-indexed VM for `io` routines.
+//!
+//! Eliminates all per-instruction `HashMap` lookups, AST cloning, linear schema scans,
+//! repeated `dlsym` lookups, and per-call heap allocations on hot `io` loops.
+
+use crate::RtError;
+use crate::ffi::FfiRegistry;
+use std::collections::HashMap;
+use std::ffi::{CString, c_void};
+use ultra_check::CheckedModule;
+use ultra_ir::{BinOp, FfiTy, IoArg, IoDef, IoExpr, IoStmt, UnOp};
+use ultra_jit::{NativeScalarFn, UltraJit};
+
+#[derive(Debug, Clone, Copy)]
+pub enum FastArg {
+    Lit(i64),
+    Slot(u16),
+    /// Index into `CompiledIoProgram::cstrings`.
+    CStr(u32),
+}
+
+#[derive(Debug, Clone)]
+pub enum FastExpr {
+    Val(FastArg),
+    Bin {
+        op: BinOp,
+        a: FastArg,
+        b: FastArg,
+    },
+    Un {
+        op: UnOp,
+        a: FastArg,
+    },
+    Sel {
+        cond: FastArg,
+        t: FastArg,
+        f: FastArg,
+    },
+    /// Pre-resolved C ABI function call (lazily resolved on first call if library wasn't loaded).
+    ExtCall {
+        ext_idx: usize,
+        ret_ty: FfiTy,
+        args: Vec<FastArg>,
+    },
+    /// Direct Cranelift native function call (0..=6 scalar args) or fallback array fn name.
+    FnCall {
+        native: Option<NativeScalarFn>,
+        func_name: String,
+        args: Vec<FastArg>,
+    },
+    StepTx {
+        tx_idx: usize,
+        tx_name: String,
+        args: Vec<FastArg>,
+    },
+    IoCall {
+        io_idx: usize,
+        io_name: String,
+        args: Vec<FastArg>,
+    },
+    BufAlloc {
+        size: usize,
+    },
+    BufGetU32 {
+        buf: FastArg,
+        offset: usize,
+    },
+    PtrReadU8 {
+        ptr: FastArg,
+        offset: FastArg,
+    },
+    RegGet {
+        reg_idx: usize,
+    },
+    TblHas {
+        tbl_idx: usize,
+        id: FastArg,
+    },
+    TblGet {
+        tbl_idx: usize,
+        id: FastArg,
+        col: usize,
+    },
+    TblCount {
+        tbl_idx: usize,
+    },
+    RelCount {
+        rel_idx: usize,
+    },
+    HotswapPoll,
+}
+
+#[derive(Debug, Clone)]
+pub enum FastStmt {
+    Assign {
+        slot: u16,
+        expr: FastExpr,
+    },
+    Expr(FastExpr),
+    BufSetI32 {
+        buf: FastArg,
+        offset: usize,
+        val: FastArg,
+    },
+    If {
+        cond: FastArg,
+        body: Vec<FastStmt>,
+    },
+    While {
+        cond: FastArg,
+        body: Vec<FastStmt>,
+    },
+    ForRange {
+        slot: u16,
+        start: FastArg,
+        end: FastArg,
+        body: Vec<FastStmt>,
+    },
+    ForTbl {
+        tbl_idx: usize,
+        slot: u16,
+        body: Vec<FastStmt>,
+    },
+    Break,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledIoFn {
+    pub name: String,
+    pub param_count: usize,
+    pub num_slots: usize,
+    pub body: Vec<FastStmt>,
+}
+
+#[derive(Debug)]
+pub struct CompiledIoProgram {
+    pub epoch: u64,
+    pub routines: Vec<CompiledIoFn>,
+    pub name_to_idx: HashMap<String, usize>,
+    pub cstrings: Vec<CString>,
+    /// Pre-resolved C symbol pointers indexed by `checked.module.externs` index (0 = unresolved).
+    pub ext_ptrs: Vec<*mut c_void>,
+}
+
+// SAFETY: CompiledIoProgram is only used on the thread owning `LiveRuntime`.
+impl CompiledIoProgram {
+    pub fn compile(
+        epoch: u64,
+        checked: &CheckedModule,
+        jit: &UltraJit,
+        ffi: &mut FfiRegistry,
+    ) -> Result<Self, RtError> {
+        let mut name_to_idx = HashMap::with_capacity(checked.module.ios.len());
+        for (i, io) in checked.module.ios.iter().enumerate() {
+            name_to_idx.insert(io.name.clone(), i);
+        }
+
+        let mut ext_name_to_idx = HashMap::with_capacity(checked.module.externs.len());
+        let mut ext_ptrs = Vec::with_capacity(checked.module.externs.len());
+        for (i, ext) in checked.module.externs.iter().enumerate() {
+            ext_name_to_idx.insert(ext.alias.clone(), i);
+            // Resolve eagerly if library is present; keep null on failure so unused externs
+            // don't break headless checks/tests without that shared library.
+            let ptr = ffi.resolve(ext).unwrap_or(std::ptr::null_mut());
+            ext_ptrs.push(ptr);
+        }
+
+        let mut tx_name_to_idx = HashMap::with_capacity(checked.txs.len());
+        for (i, tx) in checked.txs.iter().enumerate() {
+            tx_name_to_idx.insert(tx.def.name.clone(), i);
+        }
+
+        let mut cstrings: Vec<CString> = Vec::new();
+        let mut routines = Vec::with_capacity(checked.module.ios.len());
+
+        for io_def in &checked.module.ios {
+            let compiled = compile_io_def(
+                io_def,
+                checked,
+                jit,
+                &name_to_idx,
+                &ext_name_to_idx,
+                &tx_name_to_idx,
+                &mut cstrings,
+            )?;
+            routines.push(compiled);
+        }
+
+        Ok(Self {
+            epoch,
+            routines,
+            name_to_idx,
+            cstrings,
+            ext_ptrs,
+        })
+    }
+
+    #[inline]
+    pub fn lookup_idx(&self, name: &str) -> Option<usize> {
+        self.name_to_idx.get(name).copied()
+    }
+}
+
+struct SlotCompiler<'a> {
+    checked: &'a CheckedModule,
+    jit: &'a UltraJit,
+    io_map: &'a HashMap<String, usize>,
+    ext_map: &'a HashMap<String, usize>,
+    tx_map: &'a HashMap<String, usize>,
+    cstrings: &'a mut Vec<CString>,
+    slots: HashMap<String, u16>,
+    next_slot: u16,
+}
+
+impl<'a> SlotCompiler<'a> {
+    fn intern_slot(&mut self, name: &str) -> u16 {
+        if let Some(&s) = self.slots.get(name) {
+            return s;
+        }
+        let s = self.next_slot;
+        self.next_slot += 1;
+        self.slots.insert(name.to_string(), s);
+        s
+    }
+
+    fn resolve_arg(&mut self, arg: &IoArg) -> Result<FastArg, RtError> {
+        match arg {
+            IoArg::Lit(v) => Ok(FastArg::Lit(*v)),
+            IoArg::Var(name) => {
+                let s = self
+                    .slots
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| RtError::Io(format!("undefined io var `{name}`")))?;
+                Ok(FastArg::Slot(s))
+            }
+            IoArg::Str(s) => {
+                let cs = CString::new(s.as_str())
+                    .map_err(|e| RtError::Io(format!("invalid cstr literal: {e}")))?;
+                let idx = self.cstrings.len() as u32;
+                self.cstrings.push(cs);
+                Ok(FastArg::CStr(idx))
+            }
+        }
+    }
+
+    fn resolve_int_arg(&self, arg: &IoArg) -> Result<FastArg, RtError> {
+        match arg {
+            IoArg::Lit(v) => Ok(FastArg::Lit(*v)),
+            IoArg::Var(name) => {
+                let s = self
+                    .slots
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| RtError::Io(format!("undefined io var `{name}`")))?;
+                Ok(FastArg::Slot(s))
+            }
+            IoArg::Str(_) => Err(RtError::Io(
+                "string literal only valid as direct `ext` argument".into(),
+            )),
+        }
+    }
+
+    fn compile_stmts(&mut self, stmts: &[IoStmt]) -> Result<Vec<FastStmt>, RtError> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            match stmt {
+                IoStmt::Break => out.push(FastStmt::Break),
+                IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                    let fe = self.compile_expr(expr)?;
+                    let slot = self.intern_slot(name);
+                    out.push(FastStmt::Assign { slot, expr: fe });
+                }
+                IoStmt::Expr(expr) => {
+                    out.push(FastStmt::Expr(self.compile_expr(expr)?));
+                }
+                IoStmt::BufSetI32 { buf, offset, val } => {
+                    out.push(FastStmt::BufSetI32 {
+                        buf: self.resolve_int_arg(buf)?,
+                        offset: *offset,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::If { cond, body } => {
+                    let c = self.resolve_int_arg(cond)?;
+                    let b = self.compile_stmts(body)?;
+                    out.push(FastStmt::If { cond: c, body: b });
+                }
+                IoStmt::While { cond, body } => {
+                    let c = self.resolve_int_arg(cond)?;
+                    let b = self.compile_stmts(body)?;
+                    out.push(FastStmt::While { cond: c, body: b });
+                }
+                IoStmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                } => {
+                    let s = self.resolve_int_arg(start)?;
+                    let e = self.resolve_int_arg(end)?;
+                    let slot = self.intern_slot(var);
+                    let b = self.compile_stmts(body)?;
+                    out.push(FastStmt::ForRange {
+                        slot,
+                        start: s,
+                        end: e,
+                        body: b,
+                    });
+                }
+                IoStmt::ForTbl {
+                    table,
+                    id_var,
+                    body,
+                } => {
+                    let schema = self
+                        .checked
+                        .module
+                        .state
+                        .as_ref()
+                        .ok_or(RtError::NoState)?;
+                    let tbl_idx = schema
+                        .tables
+                        .iter()
+                        .position(|t| t.name == *table)
+                        .ok_or_else(|| RtError::Io(format!("unknown table `{table}`")))?;
+                    let slot = self.intern_slot(id_var);
+                    let b = self.compile_stmts(body)?;
+                    out.push(FastStmt::ForTbl {
+                        tbl_idx,
+                        slot,
+                        body: b,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn compile_expr(&mut self, expr: &IoExpr) -> Result<FastExpr, RtError> {
+        match expr {
+            IoExpr::Val(a) => Ok(FastExpr::Val(self.resolve_int_arg(a)?)),
+            IoExpr::Bin { op, a, b } => Ok(FastExpr::Bin {
+                op: *op,
+                a: self.resolve_int_arg(a)?,
+                b: self.resolve_int_arg(b)?,
+            }),
+            IoExpr::Un { op, a } => Ok(FastExpr::Un {
+                op: *op,
+                a: self.resolve_int_arg(a)?,
+            }),
+            IoExpr::Sel { cond, t, f } => Ok(FastExpr::Sel {
+                cond: self.resolve_int_arg(cond)?,
+                t: self.resolve_int_arg(t)?,
+                f: self.resolve_int_arg(f)?,
+            }),
+            IoExpr::ExtCall { name, args } => {
+                let &ext_idx = self
+                    .ext_map
+                    .get(name)
+                    .ok_or_else(|| RtError::Io(format!("unknown extern `{name}`")))?;
+                let ret_ty = self.checked.module.externs[ext_idx].ret;
+                let mut fargs = Vec::with_capacity(args.len());
+                for a in args {
+                    fargs.push(self.resolve_arg(a)?);
+                }
+                Ok(FastExpr::ExtCall {
+                    ext_idx,
+                    ret_ty,
+                    args: fargs,
+                })
+            }
+            IoExpr::FnCall { func, args } => {
+                let f = self
+                    .checked
+                    .get_fn(func)
+                    .ok_or_else(|| RtError::Io(format!("unknown fn `{func}`")))?;
+                let native = self.jit.get_native_scalar(f.def.content_hash());
+                let mut fargs = Vec::with_capacity(args.len());
+                for a in args {
+                    fargs.push(self.resolve_int_arg(a)?);
+                }
+                Ok(FastExpr::FnCall {
+                    native,
+                    func_name: func.clone(),
+                    args: fargs,
+                })
+            }
+            IoExpr::StepTx { tx, args } => {
+                let &tx_idx = self
+                    .tx_map
+                    .get(tx)
+                    .ok_or_else(|| RtError::UnknownTx(tx.clone()))?;
+                let mut fargs = Vec::with_capacity(args.len());
+                for a in args {
+                    fargs.push(self.resolve_int_arg(a)?);
+                }
+                Ok(FastExpr::StepTx {
+                    tx_idx,
+                    tx_name: tx.clone(),
+                    args: fargs,
+                })
+            }
+            IoExpr::IoCall { func, args } => {
+                let &io_idx = self
+                    .io_map
+                    .get(func)
+                    .ok_or_else(|| RtError::UnknownIo(func.clone()))?;
+                let mut fargs = Vec::with_capacity(args.len());
+                for a in args {
+                    fargs.push(self.resolve_int_arg(a)?);
+                }
+                Ok(FastExpr::IoCall {
+                    io_idx,
+                    io_name: func.clone(),
+                    args: fargs,
+                })
+            }
+            IoExpr::BufAlloc { size } => Ok(FastExpr::BufAlloc { size: *size }),
+            IoExpr::BufGetU32 { buf, offset } => Ok(FastExpr::BufGetU32 {
+                buf: self.resolve_int_arg(buf)?,
+                offset: *offset,
+            }),
+            IoExpr::PtrReadU8 { ptr, offset } => Ok(FastExpr::PtrReadU8 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+            }),
+            IoExpr::RegGet { reg } => {
+                let schema = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .ok_or(RtError::NoState)?;
+                let reg_idx = schema
+                    .regs
+                    .iter()
+                    .position(|r| r.name == *reg)
+                    .ok_or_else(|| RtError::Io(format!("unknown reg `{reg}`")))?;
+                Ok(FastExpr::RegGet { reg_idx })
+            }
+            IoExpr::TblHas { table, id } => {
+                let schema = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .ok_or(RtError::NoState)?;
+                let tbl_idx = schema
+                    .tables
+                    .iter()
+                    .position(|t| t.name == *table)
+                    .ok_or_else(|| RtError::Io(format!("unknown table `{table}`")))?;
+                Ok(FastExpr::TblHas {
+                    tbl_idx,
+                    id: self.resolve_int_arg(id)?,
+                })
+            }
+            IoExpr::TblGet { table, id, col } => {
+                let schema = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .ok_or(RtError::NoState)?;
+                let tbl_idx = schema
+                    .tables
+                    .iter()
+                    .position(|t| t.name == *table)
+                    .ok_or_else(|| RtError::Io(format!("unknown table `{table}`")))?;
+                Ok(FastExpr::TblGet {
+                    tbl_idx,
+                    id: self.resolve_int_arg(id)?,
+                    col: *col,
+                })
+            }
+            IoExpr::TblCount { table } => {
+                let schema = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .ok_or(RtError::NoState)?;
+                let tbl_idx = schema
+                    .tables
+                    .iter()
+                    .position(|t| t.name == *table)
+                    .ok_or_else(|| RtError::Io(format!("unknown table `{table}`")))?;
+                Ok(FastExpr::TblCount { tbl_idx })
+            }
+            IoExpr::RelCount { rel } => {
+                let schema = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .ok_or(RtError::NoState)?;
+                let rel_idx = schema
+                    .rels
+                    .iter()
+                    .position(|r| r.name == *rel)
+                    .ok_or_else(|| RtError::Io(format!("unknown rel `{rel}`")))?;
+                Ok(FastExpr::RelCount { rel_idx })
+            }
+            IoExpr::HotswapPoll => Ok(FastExpr::HotswapPoll),
+        }
+    }
+}
+
+fn compile_io_def(
+    io_def: &IoDef,
+    checked: &CheckedModule,
+    jit: &UltraJit,
+    io_map: &HashMap<String, usize>,
+    ext_map: &HashMap<String, usize>,
+    tx_map: &HashMap<String, usize>,
+    cstrings: &mut Vec<CString>,
+) -> Result<CompiledIoFn, RtError> {
+    let mut compiler = SlotCompiler {
+        checked,
+        jit,
+        io_map,
+        ext_map,
+        tx_map,
+        cstrings,
+        slots: HashMap::with_capacity(io_def.params.len() + 16),
+        next_slot: 0,
+    };
+    for p in &io_def.params {
+        compiler.intern_slot(p);
+    }
+    let body = compiler.compile_stmts(&io_def.body)?;
+    Ok(CompiledIoFn {
+        name: io_def.name.clone(),
+        param_count: io_def.params.len(),
+        num_slots: compiler.next_slot as usize,
+        body,
+    })
+}
+
+/// O(1) MRU-cached buffer pool with automatic frame-scoped temporary buffer reclamation.
+#[derive(Default)]
+pub struct BufPool {
+    buffers: Vec<Box<[u8]>>,
+    ptr_to_idx: HashMap<usize, usize>,
+    last_ptr: usize,
+    last_idx: usize,
+}
+
+impl BufPool {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.buffers.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.buffers.is_empty()
+    }
+
+    #[inline]
+    pub fn alloc(&mut self, size: usize) -> i64 {
+        let buf = vec![0u8; size].into_boxed_slice();
+        let ptr = buf.as_ptr() as usize;
+        let idx = self.buffers.len();
+        self.buffers.push(buf);
+        self.ptr_to_idx.insert(ptr, idx);
+        self.last_ptr = ptr;
+        self.last_idx = idx;
+        ptr as i64
+    }
+
+    #[inline]
+    fn find_idx(&mut self, ptr: usize) -> Option<usize> {
+        if ptr == self.last_ptr && self.last_idx < self.buffers.len() {
+            return Some(self.last_idx);
+        }
+        let idx = *self.ptr_to_idx.get(&ptr)?;
+        self.last_ptr = ptr;
+        self.last_idx = idx;
+        Some(idx)
+    }
+
+    #[inline]
+    pub fn set_i32(&mut self, ptr: usize, offset: usize, val: i32) -> Result<(), RtError> {
+        let idx = self
+            .find_idx(ptr)
+            .ok_or_else(|| RtError::Io("buf_set_i32: unknown buffer handle".into()))?;
+        let buf = &mut self.buffers[idx];
+        if offset + 4 > buf.len() {
+            return Err(RtError::Io(format!(
+                "buf_set_i32 offset {offset} out of bounds for len {}",
+                buf.len()
+            )));
+        }
+        buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    pub fn get_u32(&mut self, ptr: usize, offset: usize) -> Result<i64, RtError> {
+        let idx = self
+            .find_idx(ptr)
+            .ok_or_else(|| RtError::Io("buf_get_u32: unknown buffer handle".into()))?;
+        let buf = &self.buffers[idx];
+        if offset + 4 > buf.len() {
+            return Err(RtError::Io("buf_get_u32 out of bounds".into()));
+        }
+        Ok(u32::from_le_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as i64)
+    }
+
+    /// Reclaims buffers allocated in a helper `io` call unless the routine returned one of them.
+    #[inline]
+    pub fn reclaim_since(&mut self, mark: usize, returned_val: i64) {
+        if self.buffers.len() <= mark {
+            return;
+        }
+        let ret_ptr = returned_val as usize;
+        for b in &self.buffers[mark..] {
+            if b.as_ptr() as usize == ret_ptr {
+                return;
+            }
+        }
+        while self.buffers.len() > mark {
+            if let Some(b) = self.buffers.pop() {
+                let p = b.as_ptr() as usize;
+                self.ptr_to_idx.remove(&p);
+                if self.last_ptr == p {
+                    self.last_ptr = 0;
+                    self.last_idx = usize::MAX;
+                }
+            }
+        }
+    }
+}

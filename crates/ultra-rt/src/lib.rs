@@ -5,21 +5,21 @@
 //! transitions, additive schemas, and `io` frame routines atomically while running.
 
 pub mod ffi;
+pub mod io_vm;
 
 use ffi::FfiRegistry;
+use io_vm::{BufPool, CompiledIoProgram, FastArg, FastExpr, FastStmt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::ffi::CString;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Instant, SystemTime};
 use thiserror::Error;
 use ultra_check::{
     CheckError, CheckedModule, ModelCheckConfig, ModelCheckFailure, ModelCheckProof, StateSnapshot,
     StepOutcome, check_all_invs, check_module, exec_tx_on_snapshot, model_check,
 };
-use ultra_ir::{
-    BinaryError, ContentHash, IoArg, IoExpr, IoStmt, ParseError, StateSchema, load_module_bytes,
-};
+use ultra_ir::{BinaryError, ContentHash, ParseError, StateSchema, load_module_bytes};
 use ultra_jit::{CompileStats, EvalError, UltraJit, Value, runtime_ops};
 
 #[derive(Debug, Error)]
@@ -86,6 +86,7 @@ pub struct LiveRuntime {
     state: Option<StateSnapshot>,
     jit: UltraJit,
     ffi: FfiRegistry,
+    compiled_io: Rc<CompiledIoProgram>,
     history: Vec<(ContentHash, CheckedModule)>,
     epoch: u64,
     steps_executed: u64,
@@ -113,13 +114,17 @@ impl LiveRuntime {
             total_us: start.elapsed().as_micros() as u64,
         };
 
+        let mut ffi = FfiRegistry::new();
+        let compiled_io = Rc::new(CompiledIoProgram::compile(0, &checked, &jit, &mut ffi)?);
+
         Ok((
             Self {
                 active: checked,
                 active_hash: hash,
                 state,
                 jit,
-                ffi: FfiRegistry::new(),
+                ffi,
+                compiled_io,
                 history: Vec::new(),
                 epoch: 0,
                 steps_executed: 0,
@@ -252,13 +257,21 @@ impl LiveRuntime {
         let compile_stats = self.jit.compile_module(&checked)?;
         let new_hash = checked.module.content_hash();
         let prev_hash = self.active_hash;
+        let next_epoch = self.epoch + 1;
+        let new_compiled_io = Rc::new(CompiledIoProgram::compile(
+            next_epoch,
+            &checked,
+            &self.jit,
+            &mut self.ffi,
+        )?);
 
         // Atomic step-boundary swap!
         let old_module = std::mem::replace(&mut self.active, checked);
         self.state = migrated_state;
+        self.compiled_io = new_compiled_io;
         self.history.push((prev_hash, old_module));
         self.active_hash = new_hash;
-        self.epoch += 1;
+        self.epoch = next_epoch;
 
         Ok(SwapReport {
             prev_hash: Some(prev_hash.to_string()),
@@ -274,14 +287,46 @@ impl LiveRuntime {
     pub fn rollback(&mut self) -> Result<RollbackReport, RtError> {
         let (prev_hash, prev_module) = self.history.pop().ok_or(RtError::NoRollbackHistory)?;
         let from_hash = self.active_hash;
+        let next_epoch = self.epoch + 1;
+        let new_compiled_io = Rc::new(CompiledIoProgram::compile(
+            next_epoch,
+            &prev_module,
+            &self.jit,
+            &mut self.ffi,
+        )?);
         self.active = prev_module;
         self.active_hash = prev_hash;
-        self.epoch += 1;
+        self.compiled_io = new_compiled_io;
+        self.epoch = next_epoch;
         Ok(RollbackReport {
             from_hash: from_hash.to_string(),
             restored_hash: prev_hash.to_string(),
             epoch: self.epoch,
         })
+    }
+
+    /// Fast index-addressed transaction execution for pre-compiled `io` calls (zero name lookup).
+    #[inline]
+    fn step_by_idx(&mut self, tx_idx: usize, args: &[i64]) -> Result<i64, RtError> {
+        let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
+        let tx = self
+            .active
+            .txs
+            .get(tx_idx)
+            .ok_or_else(|| RtError::UnknownTx(format!("tx#{tx_idx}")))?;
+        let state = self.state.as_mut().ok_or(RtError::NoState)?;
+        let active_ref = &self.active;
+        let jit_ref = &self.jit;
+        let outcome = exec_tx_on_snapshot(schema, &tx.def, args, state, None, |fn_name, fn_args| {
+            let vals: Vec<Value> = fn_args.iter().copied().map(Value::Scalar).collect();
+            jit_ref
+                .run_fn(active_ref, fn_name, &vals)
+                .and_then(|v| v.as_scalar())
+                .unwrap_or(0)
+        })
+        .map_err(RtError::TxRuntime)?;
+        self.steps_executed += 1;
+        Ok(outcome.return_val)
     }
 
     /// Runs an `io` entry routine (e.g. `main`), watching `watch_path` for live hot-swaps
@@ -294,126 +339,140 @@ impl LiveRuntime {
     ) -> Result<i64, RtError> {
         let mut watch_state = watch_path.map(|p| {
             let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            (p.to_path_buf(), mtime)
+            (p.to_path_buf(), mtime, Instant::now())
         });
-        let mut buffers: Vec<Box<[u8]>> = Vec::new();
-        self.exec_io_routine(io_name, args, &mut buffers, &mut watch_state)
+        let mut buffers = BufPool::default();
+        let mut stack: Vec<i64> = Vec::with_capacity(256);
+        let io_idx = self
+            .compiled_io
+            .lookup_idx(io_name)
+            .ok_or_else(|| RtError::UnknownIo(io_name.to_string()))?;
+        self.exec_io_by_idx(io_idx, args, &mut stack, &mut buffers, &mut watch_state)
     }
 
-    fn exec_io_routine(
+    fn exec_io_by_idx(
         &mut self,
-        io_name: &str,
+        io_idx: usize,
         args: &[i64],
-        buffers: &mut Vec<Box<[u8]>>,
-        watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>)>,
+        stack: &mut Vec<i64>,
+        buffers: &mut BufPool,
+        watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
     ) -> Result<i64, RtError> {
-        let io_def = self
-            .active
-            .get_io(io_name)
-            .ok_or_else(|| RtError::UnknownIo(io_name.to_string()))?
-            .clone();
-        if args.len() != io_def.params.len() {
+        let prog = Rc::clone(&self.compiled_io);
+        let routine = prog
+            .routines
+            .get(io_idx)
+            .ok_or_else(|| RtError::UnknownIo(format!("io#{io_idx}")))?;
+        if args.len() != routine.param_count {
             return Err(RtError::Io(format!(
-                "io `{io_name}` expects {} args, got {}",
-                io_def.params.len(),
+                "io `{}` expects {} args, got {}",
+                routine.name,
+                routine.param_count,
                 args.len()
             )));
         }
-        let mut vars: HashMap<String, i64> = HashMap::new();
-        for (p, &v) in io_def.params.iter().zip(args.iter()) {
-            vars.insert(p.clone(), v);
+
+        let base = stack.len();
+        stack.resize(base + routine.num_slots, 0);
+        for (i, &v) in args.iter().enumerate() {
+            stack[base + i] = v;
         }
-        let (last, _) = self.exec_io_stmts(&io_def.body, &mut vars, buffers, watch_state)?;
-        Ok(last)
+        let buf_mark = buffers.len();
+
+        let res = self.exec_fast_stmts(&prog, &routine.body, base, stack, buffers, watch_state);
+        stack.truncate(base);
+
+        match res {
+            Ok((last, _)) => {
+                buffers.reclaim_since(buf_mark, last);
+                Ok(last)
+            }
+            Err(e) => {
+                buffers.reclaim_since(buf_mark, 0);
+                Err(e)
+            }
+        }
     }
 
-    fn exec_io_stmts(
+    fn exec_fast_stmts(
         &mut self,
-        stmts: &[IoStmt],
-        vars: &mut HashMap<String, i64>,
-        buffers: &mut Vec<Box<[u8]>>,
-        watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>)>,
+        prog: &Rc<CompiledIoProgram>,
+        stmts: &[FastStmt],
+        base: usize,
+        stack: &mut Vec<i64>,
+        buffers: &mut BufPool,
+        watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
     ) -> Result<(i64, bool), RtError> {
         let mut last = 0i64;
         for stmt in stmts {
             match stmt {
-                IoStmt::Break => return Ok((last, true)),
-                IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
-                    let v = self.eval_io_expr(expr, vars, buffers, watch_state)?;
-                    vars.insert(name.clone(), v);
+                FastStmt::Break => return Ok((last, true)),
+                FastStmt::Assign { slot, expr } => {
+                    let v = self.eval_fast_expr(prog, expr, base, stack, buffers, watch_state)?;
+                    stack[base + (*slot as usize)] = v;
                     last = v;
                 }
-                IoStmt::Expr(expr) => {
-                    last = self.eval_io_expr(expr, vars, buffers, watch_state)?;
+                FastStmt::Expr(expr) => {
+                    last = self.eval_fast_expr(prog, expr, base, stack, buffers, watch_state)?;
                 }
-                IoStmt::BufSetI32 { buf, offset, val } => {
-                    let ptr = resolve_io_int(buf, vars)? as usize;
-                    let v = resolve_io_int(val, vars)? as i32;
-                    let found = buffers
-                        .iter_mut()
-                        .find(|b| b.as_ptr() as usize == ptr)
-                        .ok_or_else(|| RtError::Io("buf_set_i32: unknown buffer handle".into()))?;
-                    if *offset + 4 > found.len() {
-                        return Err(RtError::Io(format!(
-                            "buf_set_i32 offset {offset} out of bounds for len {}",
-                            found.len()
-                        )));
-                    }
-                    found[*offset..*offset + 4].copy_from_slice(&v.to_le_bytes());
+                FastStmt::BufSetI32 { buf, offset, val } => {
+                    let ptr = resolve_fast_int(*buf, base, stack) as usize;
+                    let v = resolve_fast_int(*val, base, stack) as i32;
+                    buffers.set_i32(ptr, *offset, v)?;
                 }
-                IoStmt::If { cond, body } => {
-                    if resolve_io_int(cond, vars)? != 0 {
-                        let (v, brk) = self.exec_io_stmts(body, vars, buffers, watch_state)?;
+                FastStmt::If { cond, body } => {
+                    if resolve_fast_int(*cond, base, stack) != 0 {
+                        let (v, brk) =
+                            self.exec_fast_stmts(prog, body, base, stack, buffers, watch_state)?;
                         last = v;
                         if brk {
                             return Ok((last, true));
                         }
                     }
                 }
-                IoStmt::While { cond, body } => {
-                    while resolve_io_int(cond, vars)? != 0 {
-                        let (v, brk) = self.exec_io_stmts(body, vars, buffers, watch_state)?;
+                FastStmt::While { cond, body } => {
+                    while resolve_fast_int(*cond, base, stack) != 0 {
+                        let (v, brk) =
+                            self.exec_fast_stmts(prog, body, base, stack, buffers, watch_state)?;
                         last = v;
                         if brk {
                             break;
                         }
                     }
                 }
-                IoStmt::ForRange {
-                    var,
+                FastStmt::ForRange {
+                    slot,
                     start,
                     end,
                     body,
                 } => {
-                    let s = resolve_io_int(start, vars)?;
-                    let e = resolve_io_int(end, vars)?;
+                    let s = resolve_fast_int(*start, base, stack);
+                    let e = resolve_fast_int(*end, base, stack);
+                    let idx = base + (*slot as usize);
                     for i in s..e {
-                        vars.insert(var.clone(), i);
-                        let (v, brk) = self.exec_io_stmts(body, vars, buffers, watch_state)?;
+                        stack[idx] = i;
+                        let (v, brk) =
+                            self.exec_fast_stmts(prog, body, base, stack, buffers, watch_state)?;
                         last = v;
                         if brk {
                             break;
                         }
                     }
                 }
-                IoStmt::ForTbl {
-                    table,
-                    id_var,
+                FastStmt::ForTbl {
+                    tbl_idx,
+                    slot,
                     body,
                 } => {
                     let keys: Vec<i64> = {
-                        let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
                         let snap = self.state.as_ref().ok_or(RtError::NoState)?;
-                        let idx = schema
-                            .tables
-                            .iter()
-                            .position(|t| t.name == *table)
-                            .ok_or_else(|| RtError::Io(format!("unknown table `{table}`")))?;
-                        snap.tables[idx].keys().copied().collect()
+                        snap.tables[*tbl_idx].keys().copied().collect()
                     };
+                    let idx = base + (*slot as usize);
                     for k in keys {
-                        vars.insert(id_var.clone(), k);
-                        let (v, brk) = self.exec_io_stmts(body, vars, buffers, watch_state)?;
+                        stack[idx] = k;
+                        let (v, brk) =
+                            self.exec_fast_stmts(prog, body, base, stack, buffers, watch_state)?;
                         last = v;
                         if brk {
                             break;
@@ -425,166 +484,183 @@ impl LiveRuntime {
         Ok((last, false))
     }
 
-    fn eval_io_expr(
+    #[inline]
+    fn eval_fast_expr(
         &mut self,
-        expr: &IoExpr,
-        vars: &HashMap<String, i64>,
-        buffers: &mut Vec<Box<[u8]>>,
-        watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>)>,
+        prog: &Rc<CompiledIoProgram>,
+        expr: &FastExpr,
+        base: usize,
+        stack: &mut Vec<i64>,
+        buffers: &mut BufPool,
+        watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
     ) -> Result<i64, RtError> {
         match expr {
-            IoExpr::Val(a) => resolve_io_int(a, vars),
-            IoExpr::Bin { op, a, b } => Ok(runtime_ops::eval_scalar_bin(
+            FastExpr::Val(a) => Ok(resolve_fast_int(*a, base, stack)),
+            FastExpr::Bin { op, a, b } => Ok(runtime_ops::eval_scalar_bin(
                 *op,
-                resolve_io_int(a, vars)?,
-                resolve_io_int(b, vars)?,
+                resolve_fast_int(*a, base, stack),
+                resolve_fast_int(*b, base, stack),
             )),
-            IoExpr::Un { op, a } => Ok(runtime_ops::eval_scalar_un(*op, resolve_io_int(a, vars)?)),
-            IoExpr::Sel { cond, t, f } => {
-                if resolve_io_int(cond, vars)? != 0 {
-                    resolve_io_int(t, vars)
+            FastExpr::Un { op, a } => Ok(runtime_ops::eval_scalar_un(
+                *op,
+                resolve_fast_int(*a, base, stack),
+            )),
+            FastExpr::Sel { cond, t, f } => {
+                if resolve_fast_int(*cond, base, stack) != 0 {
+                    Ok(resolve_fast_int(*t, base, stack))
                 } else {
-                    resolve_io_int(f, vars)
+                    Ok(resolve_fast_int(*f, base, stack))
                 }
             }
-            IoExpr::ExtCall { name, args } => {
-                let ext = self
-                    .active
-                    .get_ext(name)
-                    .ok_or_else(|| RtError::Io(format!("unknown extern `{name}`")))?
-                    .clone();
-                let mut cstrings: Vec<CString> = Vec::new();
-                let mut raw_args: Vec<u64> = Vec::with_capacity(args.len());
-                for a in args {
-                    match a {
-                        IoArg::Str(s) => {
-                            let cs = CString::new(s.as_str())
-                                .map_err(|e| RtError::Io(format!("cstr error: {e}")))?;
-                            raw_args.push(cs.as_ptr() as u64);
-                            cstrings.push(cs);
-                        }
-                        _ => raw_args.push(resolve_io_int(a, vars)? as u64),
+            FastExpr::ExtCall {
+                ext_idx,
+                ret_ty,
+                args,
+            } => {
+                let mut raw = [0u64; 6];
+                let n = args.len();
+                if n > 6 {
+                    return Err(RtError::Io("FFI calls support at most 6 arguments".into()));
+                }
+                for (i, a) in args.iter().enumerate() {
+                    raw[i] = match *a {
+                        FastArg::Lit(v) => v as u64,
+                        FastArg::Slot(s) => stack[base + (s as usize)] as u64,
+                        FastArg::CStr(ci) => prog.cstrings[ci as usize].as_ptr() as u64,
+                    };
+                }
+                let ptr = prog.ext_ptrs[*ext_idx];
+                if !ptr.is_null() {
+                    // SAFETY: `ptr` was resolved by `FfiRegistry::resolve` for this `ExtFnDef`.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        FfiRegistry::call_resolved(ptr, *ret_ty, &raw[..n]).map_err(RtError::Io)
                     }
+                } else {
+                    let ext = self.active.module.externs[*ext_idx].clone();
+                    self.ffi.call(&ext, &raw[..n]).map_err(RtError::Io)
                 }
-                let ret = self.ffi.call(&ext, &raw_args).map_err(RtError::Io)?;
-                drop(cstrings);
-                Ok(ret)
             }
-            IoExpr::FnCall { func, args } => {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(Value::Scalar(resolve_io_int(a, vars)?));
+            FastExpr::FnCall {
+                native,
+                func_name,
+                args,
+            } => {
+                if let Some(nf) = *native {
+                    let mut raw = [0i64; 6];
+                    for (i, a) in args.iter().enumerate() {
+                        raw[i] = resolve_fast_int(*a, base, stack);
+                    }
+                    Ok(nf.call(&raw[..args.len()])?)
+                } else {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        vals.push(Value::Scalar(resolve_fast_int(*a, base, stack)));
+                    }
+                    Ok(self.call_fn(func_name, &vals)?.as_scalar()?)
                 }
-                Ok(self.call_fn(func, &vals)?.as_scalar()?)
             }
-            IoExpr::StepTx { tx, args } => {
-                let mut a_vals = Vec::with_capacity(args.len());
-                for a in args {
-                    a_vals.push(resolve_io_int(a, vars)?);
+            FastExpr::StepTx {
+                tx_idx,
+                tx_name,
+                args,
+            } => {
+                let mut raw = [0i64; 16];
+                let n = args.len();
+                if n <= raw.len() {
+                    for (i, a) in args.iter().enumerate() {
+                        raw[i] = resolve_fast_int(*a, base, stack);
+                    }
+                    if prog.epoch == self.compiled_io.epoch {
+                        self.step_by_idx(*tx_idx, &raw[..n])
+                    } else {
+                        Ok(self.step(tx_name, &raw[..n])?.return_val)
+                    }
+                } else {
+                    let a_vals: Vec<i64> = args
+                        .iter()
+                        .map(|a| resolve_fast_int(*a, base, stack))
+                        .collect();
+                    Ok(self.step(tx_name, &a_vals)?.return_val)
                 }
-                let rep = self.step(tx, &a_vals)?;
-                Ok(rep.return_val)
             }
-            IoExpr::IoCall { func, args } => {
-                let mut a_vals = Vec::with_capacity(args.len());
-                for a in args {
-                    a_vals.push(resolve_io_int(a, vars)?);
+            FastExpr::IoCall {
+                io_idx,
+                io_name,
+                args,
+            } => {
+                let target_idx = if prog.epoch == self.compiled_io.epoch {
+                    *io_idx
+                } else {
+                    self.compiled_io
+                        .lookup_idx(io_name)
+                        .ok_or_else(|| RtError::UnknownIo(io_name.clone()))?
+                };
+                let mut raw = [0i64; 16];
+                let n = args.len();
+                if n <= raw.len() {
+                    for (i, a) in args.iter().enumerate() {
+                        raw[i] = resolve_fast_int(*a, base, stack);
+                    }
+                    self.exec_io_by_idx(target_idx, &raw[..n], stack, buffers, watch_state)
+                } else {
+                    let a_vals: Vec<i64> = args
+                        .iter()
+                        .map(|a| resolve_fast_int(*a, base, stack))
+                        .collect();
+                    self.exec_io_by_idx(target_idx, &a_vals, stack, buffers, watch_state)
                 }
-                self.exec_io_routine(func, &a_vals, buffers, watch_state)
             }
-            IoExpr::BufAlloc { size } => {
-                let buf = vec![0u8; *size].into_boxed_slice();
-                let ptr = buf.as_ptr() as usize as i64;
-                buffers.push(buf);
-                Ok(ptr)
+            FastExpr::BufAlloc { size } => Ok(buffers.alloc(*size)),
+            FastExpr::BufGetU32 { buf, offset } => {
+                let ptr = resolve_fast_int(*buf, base, stack) as usize;
+                buffers.get_u32(ptr, *offset)
             }
-            IoExpr::BufGetU32 { buf, offset } => {
-                let ptr = resolve_io_int(buf, vars)? as usize;
-                let found = buffers
-                    .iter()
-                    .find(|b| b.as_ptr() as usize == ptr)
-                    .ok_or_else(|| RtError::Io("buf_get_u32: unknown buffer handle".into()))?;
-                if *offset + 4 > found.len() {
-                    return Err(RtError::Io("buf_get_u32 out of bounds".into()));
-                }
-                Ok(u32::from_le_bytes([
-                    found[*offset],
-                    found[*offset + 1],
-                    found[*offset + 2],
-                    found[*offset + 3],
-                ]) as i64)
-            }
-            IoExpr::PtrReadU8 { ptr, offset } => {
-                let base = resolve_io_int(ptr, vars)? as usize;
-                let off = resolve_io_int(offset, vars)?;
-                if base == 0 || off < 0 {
+            FastExpr::PtrReadU8 { ptr, offset } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
+                let off = resolve_fast_int(*offset, base, stack);
+                if ptr_base == 0 || off < 0 {
                     return Ok(0);
                 }
-                // SAFETY: Caller passes pointer returned from C FFI (e.g. SDL_GetKeyboardState).
+                // SAFETY: Caller passes pointer returned from C FFI (e.g. keyboard state array).
                 #[allow(unsafe_code)]
-                let byte = unsafe { *((base as *const u8).add(off as usize)) };
+                let byte = unsafe { *((ptr_base as *const u8).add(off as usize)) };
                 Ok(i64::from(byte))
             }
-            IoExpr::RegGet { reg } => {
-                let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
+            FastExpr::RegGet { reg_idx } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
-                let idx = schema
-                    .regs
-                    .iter()
-                    .position(|r| r.name == *reg)
-                    .ok_or_else(|| RtError::Io(format!("unknown reg `{reg}`")))?;
-                Ok(snap.regs[idx])
+                Ok(snap.regs[*reg_idx])
             }
-            IoExpr::TblHas { table, id } => {
-                let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
+            FastExpr::TblHas { tbl_idx, id } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
-                let idx = schema
-                    .tables
-                    .iter()
-                    .position(|t| t.name == *table)
-                    .ok_or_else(|| RtError::Io(format!("unknown table `{table}`")))?;
-                let key = resolve_io_int(id, vars)?;
-                Ok(i64::from(snap.tables[idx].contains_key(&key)))
+                let key = resolve_fast_int(*id, base, stack);
+                Ok(i64::from(snap.tables[*tbl_idx].contains_key(&key)))
             }
-            IoExpr::TblGet { table, id, col } => {
-                let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
+            FastExpr::TblGet { tbl_idx, id, col } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
-                let idx = schema
-                    .tables
-                    .iter()
-                    .position(|t| t.name == *table)
-                    .ok_or_else(|| RtError::Io(format!("unknown table `{table}`")))?;
-                let key = resolve_io_int(id, vars)?;
-                Ok(snap.tables[idx]
+                let key = resolve_fast_int(*id, base, stack);
+                Ok(snap.tables[*tbl_idx]
                     .get(&key)
                     .and_then(|row| row.get(*col))
                     .copied()
                     .unwrap_or(0))
             }
-            IoExpr::TblCount { table } => {
-                let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
+            FastExpr::TblCount { tbl_idx } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
-                let idx = schema
-                    .tables
-                    .iter()
-                    .position(|t| t.name == *table)
-                    .ok_or_else(|| RtError::Io(format!("unknown table `{table}`")))?;
-                Ok(snap.tables[idx].len() as i64)
+                Ok(snap.tables[*tbl_idx].len() as i64)
             }
-            IoExpr::RelCount { rel } => {
-                let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
+            FastExpr::RelCount { rel_idx } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
-                let idx = schema
-                    .rels
-                    .iter()
-                    .position(|r| r.name == *rel)
-                    .ok_or_else(|| RtError::Io(format!("unknown rel `{rel}`")))?;
-                Ok(snap.rels[idx].len() as i64)
+                Ok(snap.rels[*rel_idx].len() as i64)
             }
-            IoExpr::HotswapPoll => {
-                let Some((path, last_mtime)) = watch_state.as_mut() else {
+            FastExpr::HotswapPoll => {
+                let Some((path, last_mtime, last_check)) = watch_state.as_mut() else {
                     return Ok(0);
                 };
+                if last_check.elapsed().as_millis() < 100 {
+                    return Ok(0);
+                }
+                *last_check = Instant::now();
                 let Ok(meta) = std::fs::metadata(&*path) else {
                     return Ok(0);
                 };
@@ -609,7 +685,10 @@ impl LiveRuntime {
                         Ok(1)
                     }
                     Err(e) => {
-                        eprintln!("[ultra hotswap] REJECTED (kept live epoch {}): {e}", self.epoch);
+                        eprintln!(
+                            "[ultra hotswap] REJECTED (kept live epoch {}): {e}",
+                            self.epoch
+                        );
                         Ok(0)
                     }
                 }
@@ -618,16 +697,12 @@ impl LiveRuntime {
     }
 }
 
-fn resolve_io_int(arg: &IoArg, vars: &HashMap<String, i64>) -> Result<i64, RtError> {
+#[inline]
+fn resolve_fast_int(arg: FastArg, base: usize, stack: &[i64]) -> i64 {
     match arg {
-        IoArg::Lit(v) => Ok(*v),
-        IoArg::Var(name) => vars
-            .get(name)
-            .copied()
-            .ok_or_else(|| RtError::Io(format!("undefined io var `{name}`"))),
-        IoArg::Str(_) => Err(RtError::Io(
-            "string literal only valid as direct `ext` argument".into(),
-        )),
+        FastArg::Lit(v) => v,
+        FastArg::Slot(s) => stack[base + (s as usize)],
+        FastArg::CStr(_) => 0,
     }
 }
 

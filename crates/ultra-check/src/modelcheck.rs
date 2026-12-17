@@ -104,6 +104,60 @@ pub struct StepOutcome {
     pub emitted: Vec<(i64, i64)>,
 }
 
+/// Returns true if `tx` can safely execute directly in-place on `state` without cloning
+/// `tables`/`rels`/`queues` (all `Guard`s and range-checked `RegSet`s precede any table/rel/queue
+/// mutation, and no `Guard` follows any mutation).
+fn tx_can_mutate_in_place(tx: &TxDef) -> bool {
+    let mut mutated_any = false;
+    let mut mutated_collection = false;
+    for op in &tx.ops {
+        match op {
+            TxOp::Guard(_) => {
+                if mutated_any {
+                    return false;
+                }
+            }
+            TxOp::RegSet { .. } => {
+                if mutated_collection || mutated_any {
+                    // Multiple reg_sets or reg_set after collection mutation: could fail range check
+                    // after an earlier write.
+                    return false;
+                }
+                mutated_any = true;
+            }
+            TxOp::TblPut { .. }
+            | TxOp::TblDel { .. }
+            | TxOp::RelAdd { .. }
+            | TxOp::RelDel { .. }
+            | TxOp::RelDelWhere { .. }
+            | TxOp::QPush { .. }
+            | TxOp::QPop { .. } => {
+                mutated_any = true;
+                mutated_collection = true;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Returns true if `tx` only mutates `regs` (never touches `tables`/`rels`/`queues`), so only
+/// `state.regs` needs to be saved for rollback instead of cloning every BTreeMap.
+fn tx_only_mutates_regs(tx: &TxDef) -> bool {
+    tx.ops.iter().all(|op| {
+        !matches!(
+            op,
+            TxOp::TblPut { .. }
+                | TxOp::TblDel { .. }
+                | TxOp::RelAdd { .. }
+                | TxOp::RelDel { .. }
+                | TxOp::RelDelWhere { .. }
+                | TxOp::QPush { .. }
+                | TxOp::QPop { .. }
+        )
+    })
+}
+
 /// Executes one bounded transition atomically on `state` (rolls back cleanly if a `guard` fails
 /// or a register write would exceed its declared range).
 pub fn exec_tx_on_snapshot(
@@ -112,7 +166,7 @@ pub fn exec_tx_on_snapshot(
     args: &[i64],
     state: &mut StateSnapshot,
     cap_override: Option<usize>,
-    mut call_fn: impl FnMut(&str, &[i64]) -> i64,
+    call_fn: impl FnMut(&str, &[i64]) -> i64,
 ) -> Result<StepOutcome, String> {
     if args.len() != tx.params.len() {
         return Err(format!(
@@ -122,8 +176,44 @@ pub fn exec_tx_on_snapshot(
             args.len()
         ));
     }
-    let mut working = state.clone();
-    let mut slots: Vec<i64> = args.to_vec();
+
+    if tx_can_mutate_in_place(tx) {
+        return exec_tx_inner(schema, tx, args, state, cap_override, call_fn);
+    }
+
+    if tx_only_mutates_regs(tx) {
+        let saved_regs = state.regs.clone();
+        match exec_tx_inner(schema, tx, args, state, cap_override, call_fn) {
+            Ok(outcome) if outcome.committed => Ok(outcome),
+            Ok(outcome) => {
+                state.regs = saved_regs;
+                Ok(outcome)
+            }
+            Err(e) => {
+                state.regs = saved_regs;
+                Err(e)
+            }
+        }
+    } else {
+        let mut working = state.clone();
+        let outcome = exec_tx_inner(schema, tx, args, &mut working, cap_override, call_fn)?;
+        if outcome.committed {
+            *state = working;
+        }
+        Ok(outcome)
+    }
+}
+
+fn exec_tx_inner(
+    schema: &StateSchema,
+    tx: &TxDef,
+    args: &[i64],
+    working: &mut StateSnapshot,
+    cap_override: Option<usize>,
+    mut call_fn: impl FnMut(&str, &[i64]) -> i64,
+) -> Result<StepOutcome, String> {
+    let mut slots: Vec<i64> = Vec::with_capacity(args.len() + tx.ops.len());
+    slots.extend_from_slice(args);
     let mut emitted = Vec::new();
 
     for op in &tx.ops {
@@ -270,7 +360,6 @@ pub fn exec_tx_on_snapshot(
         slots.push(val);
     }
 
-    *state = working;
     Ok(StepOutcome {
         committed: true,
         return_val: slots.last().copied().unwrap_or(0),

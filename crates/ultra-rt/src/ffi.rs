@@ -70,7 +70,24 @@ impl FfiRegistry {
             ));
         }
         let ptr = self.resolve(ext)?;
-        let is_void = ext.ret == FfiTy::Void;
+        #[allow(unsafe_code)]
+        unsafe {
+            Self::call_resolved(ptr, ext.ret, raw_args)
+        }
+    }
+
+    /// Invokes an already-resolved C ABI function pointer with 0..=6 register arguments.
+    ///
+    /// # Safety
+    /// `ptr` must be a valid C ABI function pointer matching `ret_ty` and `raw_args.len()`.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn call_resolved(
+        ptr: *mut c_void,
+        ret_ty: FfiTy,
+        raw_args: &[u64],
+    ) -> Result<i64, String> {
+        let is_void = ret_ty == FfiTy::Void;
 
         // SAFETY: Symbol resolved from declared C shared library; non-variadic C ABI passes
         // up to 6 integer/pointer arguments in GP registers on ARM64 and x86_64 SysV.
@@ -147,7 +164,7 @@ impl FfiRegistry {
             }
         };
 
-        Ok(match ext.ret {
+        Ok(match ret_ty {
             FfiTy::I32 => (ret as i32) as i64,
             FfiTy::U32 => (ret as u32) as i64,
             FfiTy::U8 => (ret as u8) as i64,
