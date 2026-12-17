@@ -1,0 +1,860 @@
+use std::collections::HashMap;
+use thiserror::Error;
+use ultra_ir::{
+    Arg, BinOp, CountTarget, Dim, FnDef, Interval, InvKind, Module, Op, RegRhs, StateSchema, TxDef,
+    TxOp, Ty, UnOp,
+};
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CheckError {
+    #[error("duplicate function `{0}`")]
+    DuplicateFn(String),
+    #[error("duplicate transaction `{0}`")]
+    DuplicateTx(String),
+    #[error("in fn `{func}` line @{slot}: {msg}")]
+    FnError {
+        func: String,
+        slot: usize,
+        msg: String,
+    },
+    #[error("in tx `{tx}` line @{slot}: {msg}")]
+    TxError {
+        tx: String,
+        slot: usize,
+        msg: String,
+    },
+    #[error("in inv `{inv}`: {msg}")]
+    InvError { inv: String, msg: String },
+    #[error("module has transactions or invariants without a `state` block")]
+    MissingState,
+}
+
+/// Verified function with inferred type for every SSA slot (`params` followed by `ops`).
+#[derive(Debug, Clone)]
+pub struct CheckedFn {
+    pub def: FnDef,
+    pub slot_types: Vec<Ty>,
+}
+
+/// Verified transaction with inferred interval for every SSA slot.
+#[derive(Debug, Clone)]
+pub struct CheckedTx {
+    pub def: TxDef,
+    pub slot_intervals: Vec<Interval>,
+}
+
+/// Parse-don't-validate output of `check_module`: guaranteed type, shape, range, and ref sound.
+#[derive(Debug, Clone)]
+pub struct CheckedModule {
+    pub module: Module,
+    pub fns: Vec<CheckedFn>,
+    pub txs: Vec<CheckedTx>,
+}
+
+impl CheckedModule {
+    pub fn get_fn(&self, name: &str) -> Option<&CheckedFn> {
+        self.fns.iter().find(|f| f.def.name == name)
+    }
+
+    pub fn get_tx(&self, name: &str) -> Option<&CheckedTx> {
+        self.txs.iter().find(|t| t.def.name == name)
+    }
+}
+
+pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
+    let mut fn_sigs: HashMap<String, (&[Ty], &Ty)> = HashMap::new();
+    for f in &module.fns {
+        if fn_sigs.contains_key(&f.name) {
+            return Err(CheckError::DuplicateFn(f.name.clone()));
+        }
+        fn_sigs.insert(f.name.clone(), (&f.params, &f.ret));
+    }
+
+    let mut checked_fns = Vec::with_capacity(module.fns.len());
+    for f in &module.fns {
+        checked_fns.push(check_fn(f, &fn_sigs)?);
+    }
+
+    if (!module.txs.is_empty() || !module.invs.is_empty()) && module.state.is_none() {
+        return Err(CheckError::MissingState);
+    }
+
+    let mut checked_txs = Vec::with_capacity(module.txs.len());
+    if let Some(state) = &module.state {
+        let mut seen_txs = HashMap::new();
+        for tx in &module.txs {
+            if seen_txs.insert(tx.name.as_str(), ()).is_some() {
+                return Err(CheckError::DuplicateTx(tx.name.clone()));
+            }
+            checked_txs.push(check_tx(tx, state, &fn_sigs)?);
+        }
+        for inv in &module.invs {
+            check_inv(&inv.name, &inv.kind, state)?;
+        }
+    }
+
+    Ok(CheckedModule {
+        module,
+        fns: checked_fns,
+        txs: checked_txs,
+    })
+}
+
+fn check_fn(f: &FnDef, fn_sigs: &HashMap<String, (&[Ty], &Ty)>) -> Result<CheckedFn, CheckError> {
+    let mut slots: Vec<Ty> = f.params.clone();
+    for (op_idx, op) in f.ops.iter().enumerate() {
+        let slot = f.params.len() + op_idx;
+        let ty = check_fn_op(op, &slots, fn_sigs).map_err(|msg| CheckError::FnError {
+            func: f.name.clone(),
+            slot,
+            msg,
+        })?;
+        slots.push(ty);
+    }
+
+    let actual_ret = slots.last().ok_or_else(|| CheckError::FnError {
+        func: f.name.clone(),
+        slot: 0,
+        msg: "function body is empty".into(),
+    })?;
+    if !ty_compatible(actual_ret, &f.ret) {
+        return Err(CheckError::FnError {
+            func: f.name.clone(),
+            slot: slots.len() - 1,
+            msg: format!(
+                "return type mismatch: inferred `{actual_ret}`, declared `{}`",
+                f.ret
+            ),
+        });
+    }
+
+    Ok(CheckedFn {
+        def: f.clone(),
+        slot_types: slots,
+    })
+}
+
+fn resolve_arg_ty(arg: Arg, slots: &[Ty]) -> Result<Ty, String> {
+    match arg {
+        Arg::Lit(v) => Ok(Ty::Int(Interval::exact(v))),
+        Arg::Ref(r) => slots
+            .get(r.0 as usize)
+            .cloned()
+            .ok_or_else(|| format!("undefined ref `{r}` (only @0..@{} exist here)", slots.len().saturating_sub(1))),
+    }
+}
+
+fn broadcast_shape(a: &Ty, b: &Ty) -> Result<Ty, String> {
+    match (a, b) {
+        (Ty::Int(_), other) | (other, Ty::Int(_)) => Ok(other.clone()),
+        (Ty::Arr1(d1, _), Ty::Arr1(d2, _)) if dims_compat(d1, d2) => {
+            Ok(Ty::Arr1(merge_dim(d1, d2), Interval::FULL))
+        }
+        (Ty::Arr2(h1, w1, _), Ty::Arr2(h2, w2, _)) if dims_compat(h1, h2) && dims_compat(w1, w2) => {
+            Ok(Ty::Arr2(merge_dim(h1, h2), merge_dim(w1, w2), Interval::FULL))
+        }
+        _ => Err(format!("incompatible shapes `{a}` and `{b}`")),
+    }
+}
+
+fn dims_compat(a: &Dim, b: &Dim) -> bool {
+    a == b || matches!(a, Dim::Dyn) || matches!(b, Dim::Dyn)
+}
+
+fn merge_dim(a: &Dim, b: &Dim) -> Dim {
+    match (a, b) {
+        (Dim::Dyn, other) | (other, Dim::Dyn) => other.clone(),
+        (d, _) => d.clone(),
+    }
+}
+
+fn ty_compatible(actual: &Ty, declared: &Ty) -> bool {
+    match (actual, declared) {
+        (Ty::Int(_), Ty::Int(_)) => true,
+        (Ty::Arr1(d1, _), Ty::Arr1(d2, _)) => dims_compat(d1, d2),
+        (Ty::Arr2(h1, w1, _), Ty::Arr2(h2, w2, _)) => dims_compat(h1, h2) && dims_compat(w1, w2),
+        _ => false,
+    }
+}
+
+fn eval_bin_interval(op: BinOp, a: Interval, b: Interval) -> Result<Interval, String> {
+    Ok(match op {
+        BinOp::Add => a.add(b),
+        BinOp::Sub => a.sub(b),
+        BinOp::Mul => a.mul(b),
+        BinOp::Div => a.checked_div(b).ok_or_else(|| {
+            format!("division by interval `{b}` which may contain 0 (use `divz` or narrow divisor)")
+        })?,
+        BinOp::Divz => a.divz(b),
+        BinOp::Rem => a.checked_rem(b).ok_or_else(|| {
+            format!("remainder by interval `{b}` which may contain 0")
+        })?,
+        BinOp::Mod => a.modulo(b).ok_or_else(|| {
+            format!("modulo requires strictly positive divisor, got `{b}`")
+        })?,
+        BinOp::Min => a.min(b),
+        BinOp::Max => a.max(b),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Interval::BOOL,
+        BinOp::And => a.bit_and(b),
+        BinOp::Or => a.bit_or(b),
+        BinOp::Xor => a.bit_xor(b),
+        BinOp::Shl | BinOp::Shr => {
+            if b.lo() < 0 || b.hi() > 63 {
+                return Err(format!("shift amount `{b}` outside 0..63"));
+            }
+            Interval::FULL
+        }
+    })
+}
+
+fn check_fn_op(
+    op: &Op,
+    slots: &[Ty],
+    fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+) -> Result<Ty, String> {
+    match op {
+        Op::Id(a) => resolve_arg_ty(*a, slots),
+        Op::Bin { op, a, b } => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            let tb = resolve_arg_ty(*b, slots)?;
+            let shape = broadcast_shape(&ta, &tb)?;
+            let iv = eval_bin_interval(*op, ta.interval(), tb.interval())?;
+            Ok(shape.with_interval(iv))
+        }
+        Op::Un { op, a } => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            let iv = match op {
+                UnOp::Neg => ta.interval().neg(),
+                UnOp::Abs => ta.interval().abs(),
+                UnOp::Not => ta.interval().logical_not(),
+            };
+            Ok(ta.with_interval(iv))
+        }
+        Op::Sel { cond, t, f } => {
+            let tc = resolve_arg_ty(*cond, slots)?;
+            let tt = resolve_arg_ty(*t, slots)?;
+            let tf = resolve_arg_ty(*f, slots)?;
+            let s1 = broadcast_shape(&tc, &tt)?;
+            let s2 = broadcast_shape(&s1, &tf)?;
+            Ok(s2.with_interval(tt.interval().union(tf.interval())))
+        }
+        Op::Iota(n) => {
+            let tn = resolve_arg_ty(*n, slots)?;
+            expect_scalar(&tn, "iota len")?;
+            let dim = match n {
+                Arg::Lit(v) if *v >= 0 => Dim::Const(*v as usize),
+                _ => Dim::Dyn,
+            };
+            Ok(Ty::Arr1(dim, Interval::new(0, i64::MAX).unwrap()))
+        }
+        Op::Fill { len, val } => {
+            let tl = resolve_arg_ty(*len, slots)?;
+            let tv = resolve_arg_ty(*val, slots)?;
+            expect_scalar(&tl, "fill len")?;
+            expect_scalar(&tv, "fill val")?;
+            let dim = match len {
+                Arg::Lit(v) if *v >= 0 => Dim::Const(*v as usize),
+                _ => Dim::Dyn,
+            };
+            Ok(Ty::Arr1(dim, tv.interval()))
+        }
+        Op::Len(a) => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            if ta.rank() != 1 {
+                return Err(format!("`len` expects 1D array, got `{ta}`"));
+            }
+            Ok(Ty::Int(Interval::new(0, i64::MAX).unwrap()))
+        }
+        Op::Rows(a) | Op::Cols(a) => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            if ta.rank() != 2 {
+                return Err(format!("`rows`/`cols` expects 2D array, got `{ta}`"));
+            }
+            Ok(Ty::Int(Interval::new(0, i64::MAX).unwrap()))
+        }
+        Op::At { arr, idx, default } => {
+            let ta = resolve_arg_ty(*arr, slots)?;
+            let ti = resolve_arg_ty(*idx, slots)?;
+            let td = resolve_arg_ty(*default, slots)?;
+            if ta.rank() != 1 {
+                return Err(format!("`at` expects 1D array, got `{ta}`"));
+            }
+            expect_scalar(&ti, "at idx")?;
+            expect_scalar(&td, "at default")?;
+            Ok(Ty::Int(ta.interval().union(td.interval())))
+        }
+        Op::At2 {
+            arr,
+            r,
+            c,
+            default,
+        } => {
+            let ta = resolve_arg_ty(*arr, slots)?;
+            let tr = resolve_arg_ty(*r, slots)?;
+            let tc = resolve_arg_ty(*c, slots)?;
+            let td = resolve_arg_ty(*default, slots)?;
+            if ta.rank() != 2 {
+                return Err(format!("`at2` expects 2D array, got `{ta}`"));
+            }
+            expect_scalar(&tr, "at2 r")?;
+            expect_scalar(&tc, "at2 c")?;
+            expect_scalar(&td, "at2 default")?;
+            Ok(Ty::Int(ta.interval().union(td.interval())))
+        }
+        Op::Slice { arr, start, len } => {
+            let ta = resolve_arg_ty(*arr, slots)?;
+            let ts = resolve_arg_ty(*start, slots)?;
+            let tl = resolve_arg_ty(*len, slots)?;
+            if ta.rank() != 1 {
+                return Err(format!("`slice` expects 1D array, got `{ta}`"));
+            }
+            expect_scalar(&ts, "slice start")?;
+            expect_scalar(&tl, "slice len")?;
+            Ok(Ty::Arr1(Dim::Dyn, ta.interval()))
+        }
+        Op::Shift1 { arr, fill, .. } => {
+            let ta = resolve_arg_ty(*arr, slots)?;
+            let tf = resolve_arg_ty(*fill, slots)?;
+            expect_scalar(&tf, "shift1 fill")?;
+            match ta {
+                Ty::Arr1(d, iv) => Ok(Ty::Arr1(d, iv.union(tf.interval()))),
+                _ => Err(format!("`shift1` expects 1D array, got `{ta}`")),
+            }
+        }
+        Op::Shift2 { arr, fill, .. } => {
+            let ta = resolve_arg_ty(*arr, slots)?;
+            let tf = resolve_arg_ty(*fill, slots)?;
+            expect_scalar(&tf, "shift2 fill")?;
+            match ta {
+                Ty::Arr2(h, w, iv) => Ok(Ty::Arr2(h, w, iv.union(tf.interval()))),
+                _ => Err(format!("`shift2` expects 2D array, got `{ta}`")),
+            }
+        }
+        Op::WinSum1 { width, arr } => {
+            if *width == 0 {
+                return Err("win_sum1 width must be >= 1".into());
+            }
+            let ta = resolve_arg_ty(*arr, slots)?;
+            match ta {
+                Ty::Arr1(d, iv) => Ok(Ty::Arr1(d, iv.scale_count(*width as i64))),
+                _ => Err(format!("`win_sum1` expects 1D array, got `{ta}`")),
+            }
+        }
+        Op::WinSum2 { kh, kw, arr } => {
+            if *kh == 0 || *kw == 0 {
+                return Err("win_sum2 kernel dims must be >= 1".into());
+            }
+            let ta = resolve_arg_ty(*arr, slots)?;
+            match ta {
+                Ty::Arr2(h, w, iv) => {
+                    let count = (*kh as i64).saturating_mul(*kw as i64);
+                    Ok(Ty::Arr2(h, w, iv.scale_count(count)))
+                }
+                _ => Err(format!("`win_sum2` expects 2D array, got `{ta}`")),
+            }
+        }
+        Op::Rev(a) | Op::Sort(a) => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            if ta.rank() != 1 {
+                return Err(format!("`rev`/`sort` expects 1D array, got `{ta}`"));
+            }
+            Ok(ta)
+        }
+        Op::Keep { mask, arr } => {
+            let tm = resolve_arg_ty(*mask, slots)?;
+            let ta = resolve_arg_ty(*arr, slots)?;
+            match (&tm, &ta) {
+                (Ty::Arr1(d1, _), Ty::Arr1(d2, iv)) if dims_compat(d1, d2) => {
+                    Ok(Ty::Arr1(Dim::Dyn, *iv))
+                }
+                _ => Err(format!("`keep` expects matching 1D arrays, got `{tm}`, `{ta}`")),
+            }
+        }
+        Op::Where(a) => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            if ta.rank() != 1 {
+                return Err(format!("`where` expects 1D array, got `{ta}`"));
+            }
+            Ok(Ty::Arr1(Dim::Dyn, Interval::new(0, i64::MAX).unwrap()))
+        }
+        Op::Hist { arr, bins } => {
+            let ta = resolve_arg_ty(*arr, slots)?;
+            let tb = resolve_arg_ty(*bins, slots)?;
+            if ta.rank() != 1 {
+                return Err(format!("`hist` expects 1D array, got `{ta}`"));
+            }
+            expect_scalar(&tb, "hist bins")?;
+            let dim = match bins {
+                Arg::Lit(v) if *v >= 0 => Dim::Const(*v as usize),
+                _ => Dim::Dyn,
+            };
+            Ok(Ty::Arr1(dim, Interval::new(0, i64::MAX).unwrap()))
+        }
+        Op::Sum(a) | Op::Prod(a) | Op::Amin(a) | Op::Amax(a) => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            if ta.rank() == 0 {
+                return Err(format!("reduction expects array, got scalar `{ta}`"));
+            }
+            Ok(Ty::Int(Interval::FULL))
+        }
+        Op::SumRows(a) => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            match ta {
+                Ty::Arr2(h, _, _) => Ok(Ty::Arr1(h, Interval::FULL)),
+                _ => Err(format!("`sum_rows` expects 2D array, got `{ta}`")),
+            }
+        }
+        Op::SumCols(a) => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            match ta {
+                Ty::Arr2(_, w, _) => Ok(Ty::Arr1(w, Interval::FULL)),
+                _ => Err(format!("`sum_cols` expects 2D array, got `{ta}`")),
+            }
+        }
+        Op::ScanAdd(a) | Op::ScanMax(a) | Op::ScanMin(a) => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            match ta {
+                Ty::Arr1(d, _) => Ok(Ty::Arr1(d, Interval::FULL)),
+                _ => Err(format!("scan expects 1D array, got `{ta}`")),
+            }
+        }
+        Op::Dot { a, b } => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            let tb = resolve_arg_ty(*b, slots)?;
+            match (&ta, &tb) {
+                (Ty::Arr1(d1, _), Ty::Arr1(d2, _)) if dims_compat(d1, d2) => {
+                    Ok(Ty::Int(Interval::FULL))
+                }
+                _ => Err(format!("`dot` expects matching 1D arrays, got `{ta}`, `{tb}`")),
+            }
+        }
+        Op::Matmul { a, b } => {
+            let ta = resolve_arg_ty(*a, slots)?;
+            let tb = resolve_arg_ty(*b, slots)?;
+            match (&ta, &tb) {
+                (Ty::Arr2(m, k1, _), Ty::Arr2(k2, n, _)) if dims_compat(k1, k2) => {
+                    Ok(Ty::Arr2(m.clone(), n.clone(), Interval::FULL))
+                }
+                _ => Err(format!("`matmul` expects [M,K] and [K,N], got `{ta}`, `{tb}`")),
+            }
+        }
+        Op::Map { func, arr } => {
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != 1 || params[0].rank() != 0 || ret.rank() != 0 {
+                return Err(format!("`map` requires scalar fn (int)->int, `{func}` has {} args", params.len()));
+            }
+            let ta = resolve_arg_ty(*arr, slots)?;
+            if ta.rank() == 0 {
+                return Err(format!("`map` expects array, got `{ta}`"));
+            }
+            Ok(ta.with_interval(ret.interval()))
+        }
+        Op::Zip { func, a, b } => {
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != 2 || params[0].rank() != 0 || params[1].rank() != 0 || ret.rank() != 0
+            {
+                return Err(format!("`zip` requires scalar fn (int, int)->int"));
+            }
+            let ta = resolve_arg_ty(*a, slots)?;
+            let tb = resolve_arg_ty(*b, slots)?;
+            let shape = broadcast_shape(&ta, &tb)?;
+            if shape.rank() == 0 {
+                return Err("`zip` expects at least one array".into());
+            }
+            Ok(shape.with_interval(ret.interval()))
+        }
+        Op::Fold { func, init, arr } => {
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != 2 || params[0].rank() != 0 || params[1].rank() != 0 || ret.rank() != 0
+            {
+                return Err("`fold` requires scalar fn (acc, elem)->acc".into());
+            }
+            let ti = resolve_arg_ty(*init, slots)?;
+            let ta = resolve_arg_ty(*arr, slots)?;
+            expect_scalar(&ti, "fold init")?;
+            if ta.rank() != 1 {
+                return Err(format!("`fold` expects 1D array, got `{ta}`"));
+            }
+            Ok((*ret).clone())
+        }
+        Op::Scan { func, init, arr } => {
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != 2 || params[0].rank() != 0 || params[1].rank() != 0 || ret.rank() != 0
+            {
+                return Err("`scan` requires scalar fn (acc, elem)->acc".into());
+            }
+            let ti = resolve_arg_ty(*init, slots)?;
+            let ta = resolve_arg_ty(*arr, slots)?;
+            expect_scalar(&ti, "scan init")?;
+            match ta {
+                Ty::Arr1(d, _) => Ok(Ty::Arr1(d, ret.interval())),
+                _ => Err(format!("`scan` expects 1D array, got `{ta}`")),
+            }
+        }
+        Op::Gen { func, len } => {
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != 1 || params[0].rank() != 0 || ret.rank() != 0 {
+                return Err("`gen` requires scalar fn (idx)->val".into());
+            }
+            let tl = resolve_arg_ty(*len, slots)?;
+            expect_scalar(&tl, "gen len")?;
+            let dim = match len {
+                Arg::Lit(v) if *v >= 0 => Dim::Const(*v as usize),
+                _ => Dim::Dyn,
+            };
+            Ok(Ty::Arr1(dim, ret.interval()))
+        }
+        Op::Gen2 { func, rows, cols } => {
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != 2 || params[0].rank() != 0 || params[1].rank() != 0 || ret.rank() != 0
+            {
+                return Err("`gen2` requires scalar fn (r, c)->val".into());
+            }
+            expect_scalar(&resolve_arg_ty(*rows, slots)?, "gen2 rows")?;
+            expect_scalar(&resolve_arg_ty(*cols, slots)?, "gen2 cols")?;
+            let dr = match rows {
+                Arg::Lit(v) if *v >= 0 => Dim::Const(*v as usize),
+                _ => Dim::Dyn,
+            };
+            let dc = match cols {
+                Arg::Lit(v) if *v >= 0 => Dim::Const(*v as usize),
+                _ => Dim::Dyn,
+            };
+            Ok(Ty::Arr2(dr, dc, ret.interval()))
+        }
+        Op::Fix {
+            max_steps,
+            func,
+            init,
+        } => {
+            if *max_steps == 0 {
+                return Err("`fix` max_steps must be >= 1".into());
+            }
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != 1 || params[0].rank() != 0 || ret.rank() != 0 {
+                return Err("`fix` requires scalar fn (state)->state".into());
+            }
+            expect_scalar(&resolve_arg_ty(*init, slots)?, "fix init")?;
+            Ok((*ret).clone())
+        }
+        Op::Call { func, args } => {
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != args.len() {
+                return Err(format!(
+                    "call `{func}` expects {} args, got {}",
+                    params.len(),
+                    args.len()
+                ));
+            }
+            for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                let actual = resolve_arg_ty(*arg, slots)?;
+                if !ty_compatible(&actual, param_ty) {
+                    return Err(format!(
+                        "call `{func}` arg {i}: expected `{param_ty}`, got `{actual}`"
+                    ));
+                }
+            }
+            Ok((*ret).clone())
+        }
+    }
+}
+
+fn expect_scalar(ty: &Ty, what: &str) -> Result<(), String> {
+    if ty.rank() != 0 {
+        Err(format!("{what} expects scalar int, got `{ty}`"))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_tx(
+    tx: &TxDef,
+    state: &StateSchema,
+    fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+) -> Result<CheckedTx, CheckError> {
+    let mut slots: Vec<Interval> = tx.params.iter().map(|p| p.range).collect();
+    for (idx, op) in tx.ops.iter().enumerate() {
+        let slot = tx.params.len() + idx;
+        let iv = check_tx_op(op, &slots, state, fn_sigs).map_err(|msg| CheckError::TxError {
+            tx: tx.name.clone(),
+            slot,
+            msg,
+        })?;
+        slots.push(iv);
+    }
+    Ok(CheckedTx {
+        def: tx.clone(),
+        slot_intervals: slots,
+    })
+}
+
+fn resolve_tx_arg(arg: Arg, slots: &[Interval]) -> Result<Interval, String> {
+    match arg {
+        Arg::Lit(v) => Ok(Interval::exact(v)),
+        Arg::Ref(r) => slots
+            .get(r.0 as usize)
+            .copied()
+            .ok_or_else(|| format!("undefined ref `{r}`")),
+    }
+}
+
+fn check_tx_op(
+    op: &TxOp,
+    slots: &[Interval],
+    state: &StateSchema,
+    fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+) -> Result<Interval, String> {
+    match op {
+        TxOp::Id(a) => resolve_tx_arg(*a, slots),
+        TxOp::Bin { op, a, b } => {
+            let ia = resolve_tx_arg(*a, slots)?;
+            let ib = resolve_tx_arg(*b, slots)?;
+            eval_bin_interval(*op, ia, ib)
+        }
+        TxOp::Un { op, a } => {
+            let ia = resolve_tx_arg(*a, slots)?;
+            Ok(match op {
+                UnOp::Neg => ia.neg(),
+                UnOp::Abs => ia.abs(),
+                UnOp::Not => ia.logical_not(),
+            })
+        }
+        TxOp::Sel { cond, t, f } => {
+            let _ = resolve_tx_arg(*cond, slots)?;
+            let it = resolve_tx_arg(*t, slots)?;
+            let if_ = resolve_tx_arg(*f, slots)?;
+            Ok(it.union(if_))
+        }
+        TxOp::RegGet { reg } => {
+            let r = state
+                .regs
+                .iter()
+                .find(|r| r.name == *reg)
+                .ok_or_else(|| format!("unknown reg `{reg}`"))?;
+            Ok(r.range)
+        }
+        TxOp::RegSet { reg, val } => {
+            let _r = state
+                .regs
+                .iter()
+                .find(|r| r.name == *reg)
+                .ok_or_else(|| format!("unknown reg `{reg}`"))?;
+            let _ = resolve_tx_arg(*val, slots)?;
+            Ok(Interval::BOOL)
+        }
+        TxOp::TblHas { table, id } => {
+            let _ = find_table(state, table)?;
+            let _ = resolve_tx_arg(*id, slots)?;
+            Ok(Interval::BOOL)
+        }
+        TxOp::TblGet { table, id, col } => {
+            let t = find_table(state, table)?;
+            if *col >= t.cols {
+                return Err(format!(
+                    "table `{table}` has {} col(s), col {col} out of bounds",
+                    t.cols
+                ));
+            }
+            let _ = resolve_tx_arg(*id, slots)?;
+            Ok(Interval::FULL)
+        }
+        TxOp::TblPut { table, id, cols } => {
+            let t = find_table(state, table)?;
+            if cols.len() != t.cols {
+                return Err(format!(
+                    "table `{table}` expects {} col(s), got {}",
+                    t.cols,
+                    cols.len()
+                ));
+            }
+            let _ = resolve_tx_arg(*id, slots)?;
+            for c in cols {
+                let _ = resolve_tx_arg(*c, slots)?;
+            }
+            Ok(Interval::BOOL)
+        }
+        TxOp::TblDel { table, id } => {
+            let _ = find_table(state, table)?;
+            let _ = resolve_tx_arg(*id, slots)?;
+            Ok(Interval::BOOL)
+        }
+        TxOp::TblCount { table } => {
+            let t = find_table(state, table)?;
+            Ok(Interval::new(0, t.cap as i64).unwrap())
+        }
+        TxOp::RelHas { rel, vals } | TxOp::RelAdd { rel, vals } | TxOp::RelDel { rel, vals } => {
+            let r = find_rel(state, rel)?;
+            if vals.len() != r.arity {
+                return Err(format!(
+                    "rel `{rel}` has arity {}, got {}",
+                    r.arity,
+                    vals.len()
+                ));
+            }
+            for v in vals {
+                let _ = resolve_tx_arg(*v, slots)?;
+            }
+            Ok(Interval::BOOL)
+        }
+        TxOp::RelDelWhere { rel, col, val } => {
+            let r = find_rel(state, rel)?;
+            if *col >= r.arity {
+                return Err(format!(
+                    "rel `{rel}` has arity {}, col {col} out of bounds",
+                    r.arity
+                ));
+            }
+            let _ = resolve_tx_arg(*val, slots)?;
+            Ok(Interval::new(0, r.cap as i64).unwrap())
+        }
+        TxOp::RelCount { rel } => {
+            let r = find_rel(state, rel)?;
+            Ok(Interval::new(0, r.cap as i64).unwrap())
+        }
+        TxOp::QLen { queue } => {
+            let q = find_queue(state, queue)?;
+            Ok(Interval::new(0, q.cap as i64).unwrap())
+        }
+        TxOp::QFull { queue } => {
+            let _ = find_queue(state, queue)?;
+            Ok(Interval::BOOL)
+        }
+        TxOp::QPush { queue, val } => {
+            let _ = find_queue(state, queue)?;
+            let _ = resolve_tx_arg(*val, slots)?;
+            Ok(Interval::BOOL)
+        }
+        TxOp::QPeek { queue } | TxOp::QPop { queue } => {
+            let _ = find_queue(state, queue)?;
+            Ok(Interval::FULL)
+        }
+        TxOp::Guard(cond) => {
+            let _ = resolve_tx_arg(*cond, slots)?;
+            Ok(Interval::BOOL)
+        }
+        TxOp::Emit { val, .. } => {
+            let _ = resolve_tx_arg(*val, slots)?;
+            Ok(Interval::BOOL)
+        }
+        TxOp::CallFn { func, args } => {
+            let (params, ret) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != args.len() {
+                return Err(format!("call `{func}` expects {} args", params.len()));
+            }
+            if ret.rank() != 0 {
+                return Err(format!("tx call `{func}` must return scalar"));
+            }
+            for (p, a) in params.iter().zip(args.iter()) {
+                if p.rank() != 0 {
+                    return Err(format!("tx call `{func}` only supports scalar params"));
+                }
+                let _ = resolve_tx_arg(*a, slots)?;
+            }
+            Ok(ret.interval())
+        }
+    }
+}
+
+fn check_inv(name: &str, kind: &InvKind, state: &StateSchema) -> Result<(), CheckError> {
+    let err = |msg: String| CheckError::InvError {
+        inv: name.to_string(),
+        msg,
+    };
+    match kind {
+        InvKind::NoDangling { rel, col, table } => {
+            let r = find_rel(state, rel).map_err(err)?;
+            if *col >= r.arity {
+                return Err(err(format!("rel `{rel}` col {col} out of bounds")));
+            }
+            let _ = find_table(state, table).map_err(err)?;
+        }
+        InvKind::ColImpliesNoRel {
+            table,
+            col,
+            rel,
+            rel_col,
+            ..
+        } => {
+            let t = find_table(state, table).map_err(err)?;
+            if *col >= t.cols {
+                return Err(err(format!("table `{table}` col {col} out of bounds")));
+            }
+            let r = find_rel(state, rel).map_err(err)?;
+            if *rel_col >= r.arity {
+                return Err(err(format!("rel `{rel}` col {rel_col} out of bounds")));
+            }
+        }
+        InvKind::CountEq { target, reg } => {
+            check_target(target, state).map_err(err)?;
+            find_reg(state, reg).map_err(err)?;
+        }
+        InvKind::RegBound { reg, rhs, .. } => {
+            find_reg(state, reg).map_err(err)?;
+            if let RegRhs::Reg(r2) = rhs {
+                find_reg(state, r2).map_err(err)?;
+            }
+        }
+        InvKind::CountBound { target, .. } => {
+            check_target(target, state).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_target(t: &CountTarget, state: &StateSchema) -> Result<(), String> {
+    match t {
+        CountTarget::Table(n) => find_table(state, n).map(|_| ()),
+        CountTarget::Rel(n) => find_rel(state, n).map(|_| ()),
+        CountTarget::Queue(n) => find_queue(state, n).map(|_| ()),
+    }
+}
+
+fn find_reg<'a>(state: &'a StateSchema, name: &str) -> Result<&'a ultra_ir::RegDef, String> {
+    state
+        .regs
+        .iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| format!("unknown reg `{name}`"))
+}
+
+fn find_table<'a>(state: &'a StateSchema, name: &str) -> Result<&'a ultra_ir::TableDef, String> {
+    state
+        .tables
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| format!("unknown table `{name}`"))
+}
+
+fn find_rel<'a>(state: &'a StateSchema, name: &str) -> Result<&'a ultra_ir::RelDef, String> {
+    state
+        .rels
+        .iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| format!("unknown rel `{name}`"))
+}
+
+fn find_queue<'a>(state: &'a StateSchema, name: &str) -> Result<&'a ultra_ir::QueueDef, String> {
+    state
+        .queues
+        .iter()
+        .find(|q| q.name == name)
+        .ok_or_else(|| format!("unknown queue `{name}`"))
+}
