@@ -3,6 +3,7 @@ use crate::{
     QueueDef, RegDef, RegRhs, RelDef, StateSchema, TableDef, TxDef, TxOp, TxParam, Ty, UnOp,
     ValRef,
 };
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -24,8 +25,8 @@ impl ParseError {
 enum Section {
     None,
     State(StateSchema),
-    Fn(FnDef),
-    Tx(TxDef),
+    Fn(FnDef, HashMap<String, ValRef>),
+    Tx(TxDef, HashMap<String, ValRef>),
     Inv(String),
 }
 
@@ -71,11 +72,13 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             }
             "fn" => {
                 flush_section(&mut module, &mut section, line_no)?;
-                section = Section::Fn(parse_fn_header(line, line_no)?);
+                let (f, env) = parse_fn_header(line, line_no)?;
+                section = Section::Fn(f, env);
             }
             "tx" => {
                 flush_section(&mut module, &mut section, line_no)?;
-                section = Section::Tx(parse_tx_header(line, line_no)?);
+                let (tx, env) = parse_tx_header(line, line_no)?;
+                section = Section::Tx(tx, env);
             }
             "inv" => {
                 flush_section(&mut module, &mut section, line_no)?;
@@ -101,8 +104,22 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     ));
                 }
                 Section::State(schema) => parse_state_item(schema, line, line_no)?,
-                Section::Fn(f) => f.ops.push(parse_fn_op(line, line_no)?),
-                Section::Tx(tx) => tx.ops.push(parse_tx_op(line, line_no)?),
+                Section::Fn(f, env) => {
+                    let slot = ValRef((f.params.len() + f.ops.len()) as u16);
+                    let (binding, op) = parse_fn_op(line, env, line_no)?;
+                    f.ops.push(op);
+                    if let Some(name) = binding {
+                        env.insert(name, slot);
+                    }
+                }
+                Section::Tx(tx, env) => {
+                    let slot = ValRef((tx.params.len() + tx.ops.len()) as u16);
+                    let (binding, op) = parse_tx_op(line, env, line_no)?;
+                    tx.ops.push(op);
+                    if let Some(name) = binding {
+                        env.insert(name, slot);
+                    }
+                }
                 Section::Inv(name) => {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     let kind = parse_inv_kind(&parts, line_no)?;
@@ -132,7 +149,7 @@ fn flush_section(
             module.state = Some(s);
             Ok(())
         }
-        Section::Fn(f) => {
+        Section::Fn(f, _) => {
             if f.ops.is_empty() {
                 return Err(ParseError::new(
                     line_no,
@@ -142,7 +159,7 @@ fn flush_section(
             module.fns.push(f);
             Ok(())
         }
-        Section::Tx(tx) => {
+        Section::Tx(tx, _) => {
             module.txs.push(tx);
             Ok(())
         }
@@ -163,8 +180,11 @@ fn strip_comment(line: &str) -> &str {
     }
 }
 
-fn parse_fn_header(line: &str, line_no: usize) -> Result<FnDef, ParseError> {
-    // Format: `fn <name> (<ty>, <ty>) -> <ty>`
+fn parse_fn_header(
+    line: &str,
+    line_no: usize,
+) -> Result<(FnDef, HashMap<String, ValRef>), ParseError> {
+    // Format: `fn <name> (<param>:<ty>, ...) -> <ty>` or `fn <name> (<ty>, ...) -> <ty>`
     let rest = line
         .strip_prefix("fn")
         .ok_or_else(|| ParseError::new(line_no, "expected `fn`"))?
@@ -185,11 +205,15 @@ fn parse_fn_header(line: &str, line_no: usize) -> Result<FnDef, ParseError> {
         .ok_or_else(|| ParseError::new(line_no, "fn params missing closing `)`"))?
         .trim();
     let mut params = Vec::new();
+    let mut env = HashMap::new();
     if !params_inner.is_empty() {
-        for raw in split_top_level_commas(params_inner) {
+        for (i, raw) in split_top_level_commas(params_inner).into_iter().enumerate() {
             let trimmed = raw.trim();
-            // Allow optional `param_name:ty` or bare `ty`
-            let ty_str = if let Some((_, rhs)) = trimmed.split_once(':') {
+            let ty_str = if let Some((lhs, rhs)) = trimmed.split_once(':') {
+                let pname = lhs.trim();
+                if !pname.is_empty() {
+                    env.insert(pname.to_string(), ValRef(i as u16));
+                }
                 rhs.trim()
             } else {
                 trimmed
@@ -198,20 +222,27 @@ fn parse_fn_header(line: &str, line_no: usize) -> Result<FnDef, ParseError> {
         }
     }
     let ret = parse_ty(ret_str.trim(), line_no)?;
-    Ok(FnDef {
-        name: name.to_string(),
-        params,
-        ret,
-        ops: Vec::new(),
-    })
+    Ok((
+        FnDef {
+            name: name.to_string(),
+            params,
+            ret,
+            ops: Vec::new(),
+        },
+        env,
+    ))
 }
 
-fn parse_tx_header(line: &str, line_no: usize) -> Result<TxDef, ParseError> {
+fn parse_tx_header(
+    line: &str,
+    line_no: usize,
+) -> Result<(TxDef, HashMap<String, ValRef>), ParseError> {
     // Format: `tx <name> (p0:0..7, p1:0..3)` or `tx <name> ()`
     let rest = line
         .strip_prefix("tx")
         .ok_or_else(|| ParseError::new(line_no, "expected `tx`"))?
         .trim();
+    let mut env = HashMap::new();
     let (name, params) = if let Some((name_part, params_part)) = rest.split_once('(') {
         let name = name_part.trim();
         let inner = params_part
@@ -228,6 +259,7 @@ fn parse_tx_header(line: &str, line_no: usize) -> Result<TxDef, ParseError> {
                 } else {
                     (format!("p{i}"), trimmed)
                 };
+                env.insert(pname.clone(), ValRef(i as u16));
                 let range = parse_interval(range_str, line_no)?;
                 params.push(TxParam { name: pname, range });
             }
@@ -239,12 +271,15 @@ fn parse_tx_header(line: &str, line_no: usize) -> Result<TxDef, ParseError> {
     if name.is_empty() {
         return Err(ParseError::new(line_no, "tx header missing name"));
     }
-    Ok(TxDef {
-        id: NominalId::from_label("tx", name),
-        name: name.to_string(),
-        params,
-        ops: Vec::new(),
-    })
+    Ok((
+        TxDef {
+            id: NominalId::from_label("tx", name),
+            name: name.to_string(),
+            params,
+            ops: Vec::new(),
+        },
+        env,
+    ))
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {
@@ -389,79 +424,100 @@ fn parse_state_item(schema: &mut StateSchema, line: &str, line_no: usize) -> Res
     }
 }
 
-fn parse_fn_op(line: &str, line_no: usize) -> Result<Op, ParseError> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    // Allow optional explicit `@k = ...` prefix (ignored after validating form) so models
-    // that accidentally echo SSA assignments still parse cleanly.
-    let p: &[&str] = if tokens.len() >= 3 && tokens[0].starts_with('@') && tokens[1] == "=" {
-        &tokens[2..]
+fn split_binding<'a>(tokens: &'a [&'a str]) -> (Option<String>, &'a [&'a str]) {
+    if tokens.len() >= 3 && tokens[1] == "=" {
+        let lhs = tokens[0];
+        let binding = if lhs.starts_with('@') {
+            None
+        } else {
+            Some(lhs.to_string())
+        };
+        (binding, &tokens[2..])
     } else {
-        &tokens
-    };
+        (None, tokens)
+    }
+}
+
+fn parse_fn_op(
+    line: &str,
+    env: &HashMap<String, ValRef>,
+    line_no: usize,
+) -> Result<(Option<String>, Op), ParseError> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let (binding, p) = split_binding(&tokens);
+    let op_val = parse_fn_op_inner(p, env, line_no)?;
+    Ok((binding, op_val))
+}
+
+fn parse_fn_op_inner(
+    p: &[&str],
+    env: &HashMap<String, ValRef>,
+    line_no: usize,
+) -> Result<Op, ParseError> {
     let op = p[0];
     if let Some(bin) = parse_binop(op) {
         expect_arity(p, 3, line_no)?;
         return Ok(Op::Bin {
             op: bin,
-            a: parse_arg(p[1], line_no)?,
-            b: parse_arg(p[2], line_no)?,
+            a: parse_arg(env, p[1], line_no)?,
+            b: parse_arg(env, p[2], line_no)?,
         });
     }
     if let Some(un) = parse_unop(op) {
         expect_arity(p, 2, line_no)?;
         return Ok(Op::Un {
             op: un,
-            a: parse_arg(p[1], line_no)?,
+            a: parse_arg(env, p[1], line_no)?,
         });
     }
     match op {
         "id" | "ret" | "const" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Id(parse_arg(p[1], line_no)?))
+            Ok(Op::Id(parse_arg(env, p[1], line_no)?))
         }
         "sel" => {
             expect_arity(p, 4, line_no)?;
             Ok(Op::Sel {
-                cond: parse_arg(p[1], line_no)?,
-                t: parse_arg(p[2], line_no)?,
-                f: parse_arg(p[3], line_no)?,
+                cond: parse_arg(env, p[1], line_no)?,
+                t: parse_arg(env, p[2], line_no)?,
+                f: parse_arg(env, p[3], line_no)?,
             })
         }
         "iota" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Iota(parse_arg(p[1], line_no)?))
+            Ok(Op::Iota(parse_arg(env, p[1], line_no)?))
         }
         "fill" => {
             expect_arity(p, 3, line_no)?;
             Ok(Op::Fill {
-                len: parse_arg(p[1], line_no)?,
-                val: parse_arg(p[2], line_no)?,
+                len: parse_arg(env, p[1], line_no)?,
+                val: parse_arg(env, p[2], line_no)?,
             })
         }
         "len" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Len(parse_arg(p[1], line_no)?))
+            Ok(Op::Len(parse_arg(env, p[1], line_no)?))
         }
         "rows" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Rows(parse_arg(p[1], line_no)?))
+            Ok(Op::Rows(parse_arg(env, p[1], line_no)?))
         }
         "cols" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Cols(parse_arg(p[1], line_no)?))
+            Ok(Op::Cols(parse_arg(env, p[1], line_no)?))
         }
         "at" => {
             if p.len() == 3 {
                 Ok(Op::At {
-                    arr: parse_arg(p[1], line_no)?,
-                    idx: parse_arg(p[2], line_no)?,
+                    arr: parse_arg(env, p[1], line_no)?,
+                    idx: parse_arg(env, p[2], line_no)?,
                     default: Arg::Lit(0),
                 })
             } else if p.len() == 4 {
                 Ok(Op::At {
-                    arr: parse_arg(p[1], line_no)?,
-                    idx: parse_arg(p[2], line_no)?,
-                    default: parse_arg(p[3], line_no)?,
+                    arr: parse_arg(env, p[1], line_no)?,
+                    idx: parse_arg(env, p[2], line_no)?,
+                    default: parse_arg(env, p[3], line_no)?,
                 })
             } else {
                 Err(ParseError::new(line_no, "at expects: at <arr> <idx> [default]"))
@@ -470,17 +526,17 @@ fn parse_fn_op(line: &str, line_no: usize) -> Result<Op, ParseError> {
         "at2" => {
             if p.len() == 4 {
                 Ok(Op::At2 {
-                    arr: parse_arg(p[1], line_no)?,
-                    r: parse_arg(p[2], line_no)?,
-                    c: parse_arg(p[3], line_no)?,
+                    arr: parse_arg(env, p[1], line_no)?,
+                    r: parse_arg(env, p[2], line_no)?,
+                    c: parse_arg(env, p[3], line_no)?,
                     default: Arg::Lit(0),
                 })
             } else if p.len() == 5 {
                 Ok(Op::At2 {
-                    arr: parse_arg(p[1], line_no)?,
-                    r: parse_arg(p[2], line_no)?,
-                    c: parse_arg(p[3], line_no)?,
-                    default: parse_arg(p[4], line_no)?,
+                    arr: parse_arg(env, p[1], line_no)?,
+                    r: parse_arg(env, p[2], line_no)?,
+                    c: parse_arg(env, p[3], line_no)?,
+                    default: parse_arg(env, p[4], line_no)?,
                 })
             } else {
                 Err(ParseError::new(
@@ -492,33 +548,33 @@ fn parse_fn_op(line: &str, line_no: usize) -> Result<Op, ParseError> {
         "slice" => {
             expect_arity(p, 4, line_no)?;
             Ok(Op::Slice {
-                arr: parse_arg(p[1], line_no)?,
-                start: parse_arg(p[2], line_no)?,
-                len: parse_arg(p[3], line_no)?,
+                arr: parse_arg(env, p[1], line_no)?,
+                start: parse_arg(env, p[2], line_no)?,
+                len: parse_arg(env, p[3], line_no)?,
             })
         }
         "shift1" => {
             expect_arity(p, 4, line_no)?;
             Ok(Op::Shift1 {
-                arr: parse_arg(p[1], line_no)?,
+                arr: parse_arg(env, p[1], line_no)?,
                 delta: parse_i64(p[2], line_no, "shift1 delta")?,
-                fill: parse_arg(p[3], line_no)?,
+                fill: parse_arg(env, p[3], line_no)?,
             })
         }
         "shift2" => {
             expect_arity(p, 5, line_no)?;
             Ok(Op::Shift2 {
-                arr: parse_arg(p[1], line_no)?,
+                arr: parse_arg(env, p[1], line_no)?,
                 dr: parse_i64(p[2], line_no, "shift2 dr")?,
                 dc: parse_i64(p[3], line_no, "shift2 dc")?,
-                fill: parse_arg(p[4], line_no)?,
+                fill: parse_arg(env, p[4], line_no)?,
             })
         }
         "win_sum1" => {
             expect_arity(p, 3, line_no)?;
             Ok(Op::WinSum1 {
                 width: parse_usize(p[1], line_no, "win_sum1 width")?,
-                arr: parse_arg(p[2], line_no)?,
+                arr: parse_arg(env, p[2], line_no)?,
             })
         }
         "win_sum2" => {
@@ -526,129 +582,129 @@ fn parse_fn_op(line: &str, line_no: usize) -> Result<Op, ParseError> {
             Ok(Op::WinSum2 {
                 kh: parse_usize(p[1], line_no, "win_sum2 kh")?,
                 kw: parse_usize(p[2], line_no, "win_sum2 kw")?,
-                arr: parse_arg(p[3], line_no)?,
+                arr: parse_arg(env, p[3], line_no)?,
             })
         }
         "rev" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Rev(parse_arg(p[1], line_no)?))
+            Ok(Op::Rev(parse_arg(env, p[1], line_no)?))
         }
         "sort" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Sort(parse_arg(p[1], line_no)?))
+            Ok(Op::Sort(parse_arg(env, p[1], line_no)?))
         }
         "keep" => {
             expect_arity(p, 3, line_no)?;
             Ok(Op::Keep {
-                mask: parse_arg(p[1], line_no)?,
-                arr: parse_arg(p[2], line_no)?,
+                mask: parse_arg(env, p[1], line_no)?,
+                arr: parse_arg(env, p[2], line_no)?,
             })
         }
         "where" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Where(parse_arg(p[1], line_no)?))
+            Ok(Op::Where(parse_arg(env, p[1], line_no)?))
         }
         "hist" => {
             expect_arity(p, 3, line_no)?;
             Ok(Op::Hist {
-                arr: parse_arg(p[1], line_no)?,
-                bins: parse_arg(p[2], line_no)?,
+                arr: parse_arg(env, p[1], line_no)?,
+                bins: parse_arg(env, p[2], line_no)?,
             })
         }
         "sum" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Sum(parse_arg(p[1], line_no)?))
+            Ok(Op::Sum(parse_arg(env, p[1], line_no)?))
         }
         "sum_rows" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::SumRows(parse_arg(p[1], line_no)?))
+            Ok(Op::SumRows(parse_arg(env, p[1], line_no)?))
         }
         "sum_cols" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::SumCols(parse_arg(p[1], line_no)?))
+            Ok(Op::SumCols(parse_arg(env, p[1], line_no)?))
         }
         "prod" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Prod(parse_arg(p[1], line_no)?))
+            Ok(Op::Prod(parse_arg(env, p[1], line_no)?))
         }
         "amin" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Amin(parse_arg(p[1], line_no)?))
+            Ok(Op::Amin(parse_arg(env, p[1], line_no)?))
         }
         "amax" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::Amax(parse_arg(p[1], line_no)?))
+            Ok(Op::Amax(parse_arg(env, p[1], line_no)?))
         }
         "scan_add" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::ScanAdd(parse_arg(p[1], line_no)?))
+            Ok(Op::ScanAdd(parse_arg(env, p[1], line_no)?))
         }
         "scan_max" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::ScanMax(parse_arg(p[1], line_no)?))
+            Ok(Op::ScanMax(parse_arg(env, p[1], line_no)?))
         }
         "scan_min" => {
             expect_arity(p, 2, line_no)?;
-            Ok(Op::ScanMin(parse_arg(p[1], line_no)?))
+            Ok(Op::ScanMin(parse_arg(env, p[1], line_no)?))
         }
         "dot" => {
             expect_arity(p, 3, line_no)?;
             Ok(Op::Dot {
-                a: parse_arg(p[1], line_no)?,
-                b: parse_arg(p[2], line_no)?,
+                a: parse_arg(env, p[1], line_no)?,
+                b: parse_arg(env, p[2], line_no)?,
             })
         }
         "matmul" => {
             expect_arity(p, 3, line_no)?;
             Ok(Op::Matmul {
-                a: parse_arg(p[1], line_no)?,
-                b: parse_arg(p[2], line_no)?,
+                a: parse_arg(env, p[1], line_no)?,
+                b: parse_arg(env, p[2], line_no)?,
             })
         }
         "map" => {
             expect_arity(p, 3, line_no)?;
             Ok(Op::Map {
                 func: p[1].to_string(),
-                arr: parse_arg(p[2], line_no)?,
+                arr: parse_arg(env, p[2], line_no)?,
             })
         }
         "zip" => {
             expect_arity(p, 4, line_no)?;
             Ok(Op::Zip {
                 func: p[1].to_string(),
-                a: parse_arg(p[2], line_no)?,
-                b: parse_arg(p[3], line_no)?,
+                a: parse_arg(env, p[2], line_no)?,
+                b: parse_arg(env, p[3], line_no)?,
             })
         }
         "fold" => {
             expect_arity(p, 4, line_no)?;
             Ok(Op::Fold {
                 func: p[1].to_string(),
-                init: parse_arg(p[2], line_no)?,
-                arr: parse_arg(p[3], line_no)?,
+                init: parse_arg(env, p[2], line_no)?,
+                arr: parse_arg(env, p[3], line_no)?,
             })
         }
         "scan" => {
             expect_arity(p, 4, line_no)?;
             Ok(Op::Scan {
                 func: p[1].to_string(),
-                init: parse_arg(p[2], line_no)?,
-                arr: parse_arg(p[3], line_no)?,
+                init: parse_arg(env, p[2], line_no)?,
+                arr: parse_arg(env, p[3], line_no)?,
             })
         }
         "gen" => {
             expect_arity(p, 3, line_no)?;
             Ok(Op::Gen {
                 func: p[1].to_string(),
-                len: parse_arg(p[2], line_no)?,
+                len: parse_arg(env, p[2], line_no)?,
             })
         }
         "gen2" => {
             expect_arity(p, 4, line_no)?;
             Ok(Op::Gen2 {
                 func: p[1].to_string(),
-                rows: parse_arg(p[2], line_no)?,
-                cols: parse_arg(p[3], line_no)?,
+                rows: parse_arg(env, p[2], line_no)?,
+                cols: parse_arg(env, p[3], line_no)?,
             })
         }
         "fix" => {
@@ -656,7 +712,7 @@ fn parse_fn_op(line: &str, line_no: usize) -> Result<Op, ParseError> {
             Ok(Op::Fix {
                 max_steps: parse_usize(p[1], line_no, "fix max_steps")?,
                 func: p[2].to_string(),
-                init: parse_arg(p[3], line_no)?,
+                init: parse_arg(env, p[3], line_no)?,
             })
         }
         "call" => {
@@ -665,7 +721,7 @@ fn parse_fn_op(line: &str, line_no: usize) -> Result<Op, ParseError> {
             }
             let args = p[2..]
                 .iter()
-                .map(|a| parse_arg(a, line_no))
+                .map(|a| parse_arg(env, a, line_no))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Op::Call {
                 func: p[1].to_string(),
@@ -676,40 +732,49 @@ fn parse_fn_op(line: &str, line_no: usize) -> Result<Op, ParseError> {
     }
 }
 
-fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
+fn parse_tx_op(
+    line: &str,
+    env: &HashMap<String, ValRef>,
+    line_no: usize,
+) -> Result<(Option<String>, TxOp), ParseError> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
-    let p: &[&str] = if tokens.len() >= 3 && tokens[0].starts_with('@') && tokens[1] == "=" {
-        &tokens[2..]
-    } else {
-        &tokens
-    };
+    let (binding, p) = split_binding(&tokens);
+    let op_val = parse_tx_op_inner(p, env, line_no)?;
+    Ok((binding, op_val))
+}
+
+fn parse_tx_op_inner(
+    p: &[&str],
+    env: &HashMap<String, ValRef>,
+    line_no: usize,
+) -> Result<TxOp, ParseError> {
     let op = p[0];
     if let Some(bin) = parse_binop(op) {
         expect_arity(p, 3, line_no)?;
         return Ok(TxOp::Bin {
             op: bin,
-            a: parse_arg(p[1], line_no)?,
-            b: parse_arg(p[2], line_no)?,
+            a: parse_arg(env, p[1], line_no)?,
+            b: parse_arg(env, p[2], line_no)?,
         });
     }
     if let Some(un) = parse_unop(op) {
         expect_arity(p, 2, line_no)?;
         return Ok(TxOp::Un {
             op: un,
-            a: parse_arg(p[1], line_no)?,
+            a: parse_arg(env, p[1], line_no)?,
         });
     }
     match op {
         "id" | "ret" | "const" => {
             expect_arity(p, 2, line_no)?;
-            Ok(TxOp::Id(parse_arg(p[1], line_no)?))
+            Ok(TxOp::Id(parse_arg(env, p[1], line_no)?))
         }
         "sel" => {
             expect_arity(p, 4, line_no)?;
             Ok(TxOp::Sel {
-                cond: parse_arg(p[1], line_no)?,
-                t: parse_arg(p[2], line_no)?,
-                f: parse_arg(p[3], line_no)?,
+                cond: parse_arg(env, p[1], line_no)?,
+                t: parse_arg(env, p[2], line_no)?,
+                f: parse_arg(env, p[3], line_no)?,
             })
         }
         "reg_get" => {
@@ -722,21 +787,21 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::RegSet {
                 reg: p[1].to_string(),
-                val: parse_arg(p[2], line_no)?,
+                val: parse_arg(env, p[2], line_no)?,
             })
         }
         "tbl_has" => {
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::TblHas {
                 table: p[1].to_string(),
-                id: parse_arg(p[2], line_no)?,
+                id: parse_arg(env, p[2], line_no)?,
             })
         }
         "tbl_get" => {
             expect_arity(p, 4, line_no)?;
             Ok(TxOp::TblGet {
                 table: p[1].to_string(),
-                id: parse_arg(p[2], line_no)?,
+                id: parse_arg(env, p[2], line_no)?,
                 col: parse_usize(p[3], line_no, "tbl_get col")?,
             })
         }
@@ -749,11 +814,11 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             }
             let cols = p[3..]
                 .iter()
-                .map(|a| parse_arg(a, line_no))
+                .map(|a| parse_arg(env, a, line_no))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(TxOp::TblPut {
                 table: p[1].to_string(),
-                id: parse_arg(p[2], line_no)?,
+                id: parse_arg(env, p[2], line_no)?,
                 cols,
             })
         }
@@ -761,7 +826,7 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::TblDel {
                 table: p[1].to_string(),
-                id: parse_arg(p[2], line_no)?,
+                id: parse_arg(env, p[2], line_no)?,
             })
         }
         "tbl_count" => {
@@ -776,7 +841,7 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             }
             let vals = p[2..]
                 .iter()
-                .map(|a| parse_arg(a, line_no))
+                .map(|a| parse_arg(env, a, line_no))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(TxOp::RelHas {
                 rel: p[1].to_string(),
@@ -789,7 +854,7 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             }
             let vals = p[2..]
                 .iter()
-                .map(|a| parse_arg(a, line_no))
+                .map(|a| parse_arg(env, a, line_no))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(TxOp::RelAdd {
                 rel: p[1].to_string(),
@@ -802,7 +867,7 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             }
             let vals = p[2..]
                 .iter()
-                .map(|a| parse_arg(a, line_no))
+                .map(|a| parse_arg(env, a, line_no))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(TxOp::RelDel {
                 rel: p[1].to_string(),
@@ -814,7 +879,7 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             Ok(TxOp::RelDelWhere {
                 rel: p[1].to_string(),
                 col: parse_usize(p[2], line_no, "rel_del_where col")?,
-                val: parse_arg(p[3], line_no)?,
+                val: parse_arg(env, p[3], line_no)?,
             })
         }
         "rel_count" => {
@@ -839,7 +904,7 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::QPush {
                 queue: p[1].to_string(),
-                val: parse_arg(p[2], line_no)?,
+                val: parse_arg(env, p[2], line_no)?,
             })
         }
         "q_peek" => {
@@ -856,13 +921,13 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
         }
         "guard" => {
             expect_arity(p, 2, line_no)?;
-            Ok(TxOp::Guard(parse_arg(p[1], line_no)?))
+            Ok(TxOp::Guard(parse_arg(env, p[1], line_no)?))
         }
         "emit" => {
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::Emit {
                 tag: parse_i64(p[1], line_no, "emit tag")?,
-                val: parse_arg(p[2], line_no)?,
+                val: parse_arg(env, p[2], line_no)?,
             })
         }
         "call" => {
@@ -871,7 +936,7 @@ fn parse_tx_op(line: &str, line_no: usize) -> Result<TxOp, ParseError> {
             }
             let args = p[2..]
                 .iter()
-                .map(|a| parse_arg(a, line_no))
+                .map(|a| parse_arg(env, a, line_no))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(TxOp::CallFn {
                 func: p[1].to_string(),
@@ -986,17 +1051,27 @@ fn parse_unop(s: &str) -> Option<UnOp> {
     })
 }
 
-fn parse_arg(s: &str, line_no: usize) -> Result<Arg, ParseError> {
+fn parse_arg(
+    env: &HashMap<String, ValRef>,
+    s: &str,
+    line_no: usize,
+) -> Result<Arg, ParseError> {
     if let Some(rest) = s.strip_prefix('@') {
         let idx: u16 = rest
             .parse()
             .map_err(|_| ParseError::new(line_no, format!("invalid ref `{s}`")))?;
         Ok(Arg::Ref(ValRef(idx)))
-    } else {
-        let v: i64 = s
-            .parse()
-            .map_err(|_| ParseError::new(line_no, format!("expected `@n` or integer, got `{s}`")))?;
+    } else if let Ok(v) = s.parse::<i64>() {
         Ok(Arg::Lit(v))
+    } else if let Some(slot) = env.get(s) {
+        Ok(Arg::Ref(*slot))
+    } else {
+        let mut names: Vec<&str> = env.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        Err(ParseError::new(
+            line_no,
+            format!("unknown ref `{s}` (known bindings: {:?})", names),
+        ))
     }
 }
 
@@ -1071,5 +1146,30 @@ inv authed_only col_implies_no_rel clients 0 0 members 0
         assert!(m.state.is_some());
         assert_eq!(m.txs.len(), 2);
         assert_eq!(m.invs.len(), 2);
+    }
+
+    #[test]
+    fn named_bindings_hash_identically_to_positional_refs() {
+        let positional = r#"
+fn life ([H,W]0..1) -> [H,W]0..1
+win_sum2 3 3 @0
+sub @1 @0
+eq @2 3
+eq @2 2
+and @0 @4
+or @3 @5
+"#;
+        let named = r#"
+fn life (g:[H,W]0..1) -> [H,W]0..1
+w = win_sum2 3 3 g
+nb = sub w g
+b3 = eq nb 3
+b2 = eq nb 2
+stay = and g b2
+or b3 stay
+"#;
+        let m1 = parse_module(positional).unwrap();
+        let m2 = parse_module(named).unwrap();
+        assert_eq!(m1.content_hash(), m2.content_hash());
     }
 }
