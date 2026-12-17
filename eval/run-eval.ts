@@ -62,6 +62,7 @@ interface TrialResult {
   codeBytes: number;
   codeLines: number;
   execUs: number;
+  solution?: string;
   error?: string;
 }
 
@@ -836,10 +837,10 @@ function runTrial(task: TaskSpec, arm: "c" | "ultra", ultraSpec: string): TrialR
         MODEL,
         "--thinking",
         THINKING,
-        prompt,
       ],
       {
         cwd: workdir,
+        input: prompt,
         encoding: "utf8",
         timeout: 180_000,
         maxBuffer: 20 * 1024 * 1024,
@@ -902,6 +903,7 @@ function runTrial(task: TaskSpec, arm: "c" | "ultra", ultraSpec: string): TrialR
       codeBytes,
       codeLines,
       execUs: grade.execUs,
+      solution: solText,
       error: grade.error,
     };
   } finally {
