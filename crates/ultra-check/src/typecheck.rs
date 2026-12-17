@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use thiserror::Error;
 use ultra_ir::{
-    Arg, BinOp, CountTarget, Dim, FnDef, Interval, InvKind, Module, Op, RegRhs, StateSchema, TxDef,
-    TxOp, Ty, UnOp,
+    Arg, BinOp, CountTarget, Dim, ExtFnDef, FnDef, Interval, InvKind, IoDef, IoExpr, IoStmt,
+    Module, Op, RegRhs, StateSchema, TxDef, TxOp, Ty, UnOp,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -11,6 +11,10 @@ pub enum CheckError {
     DuplicateFn(String),
     #[error("duplicate transaction `{0}`")]
     DuplicateTx(String),
+    #[error("duplicate extern `{0}`")]
+    DuplicateExt(String),
+    #[error("duplicate io block `{0}`")]
+    DuplicateIo(String),
     #[error("in fn `{func}` line @{slot}: {msg}")]
     FnError {
         func: String,
@@ -25,6 +29,8 @@ pub enum CheckError {
     },
     #[error("in inv `{inv}`: {msg}")]
     InvError { inv: String, msg: String },
+    #[error("in io `{io}`: {msg}")]
+    IoError { io: String, msg: String },
     #[error("module has transactions or invariants without a `state` block")]
     MissingState,
 }
@@ -58,6 +64,14 @@ impl CheckedModule {
 
     pub fn get_tx(&self, name: &str) -> Option<&CheckedTx> {
         self.txs.iter().find(|t| t.def.name == name)
+    }
+
+    pub fn get_io(&self, name: &str) -> Option<&IoDef> {
+        self.module.ios.iter().find(|i| i.name == name)
+    }
+
+    pub fn get_ext(&self, alias: &str) -> Option<&ExtFnDef> {
+        self.module.externs.iter().find(|e| e.alias == alias)
     }
 }
 
@@ -93,11 +107,152 @@ pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
         }
     }
 
+    let mut ext_sigs: HashMap<String, usize> = HashMap::new();
+    for ext in &module.externs {
+        if ext_sigs.insert(ext.alias.clone(), ext.params.len()).is_some() {
+            return Err(CheckError::DuplicateExt(ext.alias.clone()));
+        }
+    }
+
+    let mut io_sigs: HashMap<String, usize> = HashMap::new();
+    for io in &module.ios {
+        if io_sigs.insert(io.name.clone(), io.params.len()).is_some() {
+            return Err(CheckError::DuplicateIo(io.name.clone()));
+        }
+    }
+
+    let tx_sigs: HashMap<String, usize> = module
+        .txs
+        .iter()
+        .map(|t| (t.name.clone(), t.params.len()))
+        .collect();
+
+    for io in &module.ios {
+        check_io_stmts(
+            &io.name,
+            &io.body,
+            module.state.as_ref(),
+            &ext_sigs,
+            &fn_sigs,
+            &tx_sigs,
+            &io_sigs,
+        )?;
+    }
+
     Ok(CheckedModule {
         module,
         fns: checked_fns,
         txs: checked_txs,
     })
+}
+
+fn check_io_stmts(
+    io_name: &str,
+    stmts: &[IoStmt],
+    state: Option<&StateSchema>,
+    ext_sigs: &HashMap<String, usize>,
+    fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+    tx_sigs: &HashMap<String, usize>,
+    io_sigs: &HashMap<String, usize>,
+) -> Result<(), CheckError> {
+    let err = |msg: String| CheckError::IoError {
+        io: io_name.to_string(),
+        msg,
+    };
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+                check_io_expr(expr, state, ext_sigs, fn_sigs, tx_sigs, io_sigs).map_err(err)?;
+            }
+            IoStmt::BufSetI32 { .. } | IoStmt::Break => {}
+            IoStmt::While { body, .. }
+            | IoStmt::If { body, .. }
+            | IoStmt::ForRange { body, .. } => {
+                check_io_stmts(io_name, body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs)?;
+            }
+            IoStmt::ForTbl { table, body, .. } => {
+                let s = state.ok_or_else(|| err("for_tbl requires a `state` block".into()))?;
+                find_table(s, table).map_err(err)?;
+                check_io_stmts(io_name, body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_io_expr(
+    expr: &IoExpr,
+    state: Option<&StateSchema>,
+    ext_sigs: &HashMap<String, usize>,
+    fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+    tx_sigs: &HashMap<String, usize>,
+    io_sigs: &HashMap<String, usize>,
+) -> Result<(), String> {
+    match expr {
+        IoExpr::ExtCall { name, args } => {
+            let expected = ext_sigs
+                .get(name)
+                .ok_or_else(|| format!("unknown extern `{name}`"))?;
+            if *expected != args.len() {
+                return Err(format!(
+                    "extern `{name}` expects {expected} arg(s), got {}",
+                    args.len()
+                ));
+            }
+        }
+        IoExpr::FnCall { func, args } => {
+            let (params, _) = fn_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            if params.len() != args.len() {
+                return Err(format!("fn `{func}` expects {} arg(s)", params.len()));
+            }
+        }
+        IoExpr::StepTx { tx, args } => {
+            let expected = tx_sigs
+                .get(tx)
+                .ok_or_else(|| format!("unknown tx `{tx}`"))?;
+            if *expected != args.len() {
+                return Err(format!("tx `{tx}` expects {expected} arg(s), got {}", args.len()));
+            }
+        }
+        IoExpr::IoCall { func, args } => {
+            let expected = io_sigs
+                .get(func)
+                .ok_or_else(|| format!("unknown io `{func}`"))?;
+            if *expected != args.len() {
+                return Err(format!("io `{func}` expects {expected} arg(s), got {}", args.len()));
+            }
+        }
+        IoExpr::RegGet { reg } => {
+            let s = state.ok_or("reg_get requires a `state` block")?;
+            find_reg(s, reg)?;
+        }
+        IoExpr::TblHas { table, .. } | IoExpr::TblCount { table } => {
+            let s = state.ok_or("table op requires a `state` block")?;
+            find_table(s, table)?;
+        }
+        IoExpr::TblGet { table, col, .. } => {
+            let s = state.ok_or("tbl_get requires a `state` block")?;
+            let t = find_table(s, table)?;
+            if *col >= t.cols {
+                return Err(format!("table `{table}` col {col} out of bounds"));
+            }
+        }
+        IoExpr::RelCount { rel } => {
+            let s = state.ok_or("rel_count requires a `state` block")?;
+            find_rel(s, rel)?;
+        }
+        IoExpr::Val(_)
+        | IoExpr::Bin { .. }
+        | IoExpr::Un { .. }
+        | IoExpr::Sel { .. }
+        | IoExpr::BufAlloc { .. }
+        | IoExpr::BufGetU32 { .. }
+        | IoExpr::PtrReadU8 { .. }
+        | IoExpr::HotswapPoll => {}
+    }
+    Ok(())
 }
 
 fn check_fn(f: &FnDef, fn_sigs: &HashMap<String, (&[Ty], &Ty)>) -> Result<CheckedFn, CheckError> {

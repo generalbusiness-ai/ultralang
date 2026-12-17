@@ -1,10 +1,13 @@
 //! Canonical flat SSA intermediate representation for ultralang.
 
+pub mod binary;
 pub mod hash;
 pub mod interval;
+pub mod io_parser;
 pub mod parser;
 pub mod patch;
 
+pub use binary::{BinaryError, ULTRA_MAGIC, load_module_bytes, pack_module, unpack_module};
 pub use hash::ContentHash;
 pub use interval::Interval;
 pub use parser::{ParseError, parse_module};
@@ -393,11 +396,96 @@ pub struct InvDef {
     pub kind: InvKind,
 }
 
+/// C ABI type for external FFI function declarations (`ext`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FfiTy {
+    I32,
+    U32,
+    U8,
+    I64,
+    Ptr,
+    CStr,
+    Void,
+}
+
+/// External C FFI symbol imported from a shared library (`extern "<lib>"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExtFnDef {
+    pub lib: String,
+    pub alias: String,
+    pub symbol: String,
+    pub params: Vec<FfiTy>,
+    pub ret: FfiTy,
+}
+
+/// Operand inside an `io` block (local variable, integer literal, or C string literal).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IoArg {
+    Var(String),
+    Lit(i64),
+    Str(String),
+}
+
+/// Expression evaluated inside an `io` block.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IoExpr {
+    Val(IoArg),
+    Bin { op: BinOp, a: IoArg, b: IoArg },
+    Un { op: UnOp, a: IoArg },
+    Sel { cond: IoArg, t: IoArg, f: IoArg },
+    ExtCall { name: String, args: Vec<IoArg> },
+    FnCall { func: String, args: Vec<IoArg> },
+    StepTx { tx: String, args: Vec<IoArg> },
+    IoCall { func: String, args: Vec<IoArg> },
+    BufAlloc { size: usize },
+    BufGetU32 { buf: IoArg, offset: usize },
+    PtrReadU8 { ptr: IoArg, offset: IoArg },
+    RegGet { reg: String },
+    TblHas { table: String, id: IoArg },
+    TblGet { table: String, id: IoArg, col: usize },
+    TblCount { table: String },
+    RelCount { rel: String },
+    HotswapPoll,
+}
+
+/// Statement inside an effectful `io` block (FFI, loops, live rendering, hot-swap polling).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IoStmt {
+    Let { name: String, expr: IoExpr },
+    Set { name: String, expr: IoExpr },
+    Expr(IoExpr),
+    BufSetI32 { buf: IoArg, offset: usize, val: IoArg },
+    While { cond: IoArg, body: Vec<IoStmt> },
+    If { cond: IoArg, body: Vec<IoStmt> },
+    ForRange {
+        var: String,
+        start: IoArg,
+        end: IoArg,
+        body: Vec<IoStmt>,
+    },
+    ForTbl {
+        table: String,
+        id_var: String,
+        body: Vec<IoStmt>,
+    },
+    Break,
+}
+
+/// Effectful entry point or live-swappable frame/render routine (`io <name> (p0, ...)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IoDef {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Vec<IoStmt>,
+}
+
 /// Complete parsed ultralang module.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Module {
     pub state: Option<StateSchema>,
+    pub externs: Vec<ExtFnDef>,
     pub fns: Vec<FnDef>,
     pub txs: Vec<TxDef>,
     pub invs: Vec<InvDef>,
+    pub ios: Vec<IoDef>,
 }

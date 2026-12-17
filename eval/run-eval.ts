@@ -210,7 +210,7 @@ function runUltraFn(
 ): { ok: boolean; result?: unknown; execUs: number; error?: string } {
   const res = spawnSync(
     ULTRA_BIN,
-    ["run", join(workdir, "solution.ul"), fnName, JSON.stringify(args)],
+    ["run", join(workdir, "solution.ultra"), fnName, JSON.stringify(args)],
     { encoding: "utf8", timeout: 10_000 },
   );
   if (res.status !== 0) {
@@ -429,7 +429,7 @@ int main(void) {
     free(g); free(o);
     return 0;
 }`,
-      ultraSignatureHint: "Define `fn life ([H,W]0..1) -> [H,W]0..1` in `solution.ul`.",
+      ultraSignatureHint: "Define `fn life ([H,W]0..1) -> [H,W]0..1` in `solution.ultra`.",
       gradeC(workdir) {
         const comp = compileC(workdir);
         if (!comp.ok) {
@@ -497,7 +497,7 @@ int main(void) {
     free(h);
     return 0;
 }`,
-      ultraSignatureHint: "Define `fn trapped_water ([N]i64) -> i64` in `solution.ul`.",
+      ultraSignatureHint: "Define `fn trapped_water ([N]i64) -> i64` in `solution.ultra`.",
       gradeC(workdir) {
         return grade1dScalarC(workdir, waterCases, refTrappedWater);
       },
@@ -531,7 +531,7 @@ int main(void) {
     free(a);
     return 0;
 }`,
-      ultraSignatureHint: "Define `fn kadane ([N]i64) -> i64` in `solution.ul`.",
+      ultraSignatureHint: "Define `fn kadane ([N]i64) -> i64` in `solution.ultra`.",
       gradeC(workdir) {
         return grade1dScalarC(workdir, kadaneCases, refKadane);
       },
@@ -565,7 +565,7 @@ int main(void) {
     free(b);
     return 0;
 }`,
-      ultraSignatureHint: "Define `fn balanced_parens ([N]i64) -> 0..1` in `solution.ul`.",
+      ultraSignatureHint: "Define `fn balanced_parens ([N]i64) -> 0..1` in `solution.ultra`.",
       gradeC(workdir) {
         return grade1dScalarC(workdir, parenCases, refBalancedParens);
       },
@@ -639,7 +639,7 @@ int main(void) {
       ultraSignatureHint: [
         "Define `state IRC` with `tbl clients cap 16 cols 1` (col 0 = phase 0|1) and `rel members cap 64 arity 2`,",
         "transactions `CONNECT (cid:0..15)`, `AUTH (cid:0..15)`, `JOIN (cid:0..15, ch:0..7)`, `LEAVE (cid:0..15, ch:0..7)`, `DROP (cid:0..15)`, `IS_MEMBER (cid:0..15, ch:0..7)` (returning 0 or 1),",
-        "and BOTH invariants (`no_dangling members 0 clients` and `col_implies_no_rel clients 0 0 members 0`) in `solution.ul`.",
+        "and BOTH invariants (`no_dangling members 0 clients` and `col_implies_no_rel clients 0 0 members 0`) in `solution.ultra`.",
       ].join("\n"),
       gradeC(workdir) {
         const comp = compileC(workdir);
@@ -671,7 +671,7 @@ int main(void) {
       },
       gradeUltra(workdir) {
         // First verify `ultra check` passes (includes full bounded model checking of invariants!).
-        const chk = spawnSync(ULTRA_BIN, ["check", join(workdir, "solution.ul")], {
+        const chk = spawnSync(ULTRA_BIN, ["check", join(workdir, "solution.ultra")], {
           encoding: "utf8",
           timeout: 10_000,
         });
@@ -699,7 +699,7 @@ int main(void) {
             )
             .join("\n") + "\n";
           const t0 = performance.now();
-          const res = spawnSync(ULTRA_BIN, ["live", join(workdir, "solution.ul")], {
+          const res = spawnSync(ULTRA_BIN, ["live", join(workdir, "solution.ultra")], {
             input: cmds,
             encoding: "utf8",
             timeout: 5000,
@@ -801,10 +801,10 @@ function runTrial(task: TaskSpec, arm: "c" | "ultra", ultraSpec: string): TrialR
         task.description,
       ].join("\n");
     } else {
-      writeFileSync(join(workdir, "solution.ul"), "");
+      writeFileSync(join(workdir, "solution.ultra"), "");
       prompt = [
-        `Solve the following task in \`ultralang\` by writing \`solution.ul\`.`,
-        `Verify with: \`${ULTRA_BIN} check solution.ul\` and test with \`${ULTRA_BIN} run solution.ul <fn> '<json_args>'\` (or \`${ULTRA_BIN} live solution.ul\` for state machines).`,
+        `Solve the following task in \`ultralang\` by writing \`solution.ultra\`.`,
+        `Verify with: \`${ULTRA_BIN} check solution.ultra\` and test with \`${ULTRA_BIN} run solution.ultra <fn> '<json_args>'\` (or \`${ULTRA_BIN} live solution.ultra\` for state machines).`,
         `Be concise and finish once verified.`,
         "",
         "## ultralang Spec",
@@ -875,7 +875,7 @@ function runTrial(task: TaskSpec, arm: "c" | "ultra", ultraSpec: string): TrialR
       }
     }
 
-    const solPath = join(workdir, arm === "c" ? "solution.c" : "solution.ul");
+    const solPath = join(workdir, arm === "c" ? "solution.c" : "solution.ultra");
     const solText = readFileSync(solPath, "utf8");
     const codeBytes = Buffer.byteLength(solText, "utf8");
     const codeLines = solText

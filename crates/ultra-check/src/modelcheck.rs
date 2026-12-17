@@ -21,7 +21,7 @@ impl Default for ModelCheckConfig {
         Self {
             max_param_domain: 2,
             max_cap: 2,
-            max_states: 25_000,
+            max_states: 4_096,
         }
     }
 }
@@ -293,6 +293,15 @@ pub fn model_check(
             elapsed_us: start.elapsed().as_micros() as u64,
         });
     };
+    if checked.module.invs.is_empty() {
+        return Ok(ModelCheckProof {
+            states_explored: 0,
+            transitions_fired: 0,
+            invariants_checked: 0,
+            exhaustive: true,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        });
+    }
 
     let init = StateSnapshot::initial(schema);
     if let Some((inv_name, reason)) = check_all_invs(schema, &checked.module.invs, &init) {

@@ -1,7 +1,8 @@
+use crate::io_parser;
 use crate::{
-    Arg, BinOp, CmpOp, CountTarget, Dim, FnDef, Interval, InvDef, InvKind, Module, NominalId, Op,
-    QueueDef, RegDef, RegRhs, RelDef, StateSchema, TableDef, TxDef, TxOp, TxParam, Ty, UnOp,
-    ValRef,
+    Arg, BinOp, CmpOp, CountTarget, Dim, FnDef, Interval, InvDef, InvKind, IoDef, Module,
+    NominalId, Op, QueueDef, RegDef, RegRhs, RelDef, StateSchema, TableDef, TxDef, TxOp, TxParam,
+    Ty, UnOp, ValRef,
 };
 use std::collections::HashMap;
 use thiserror::Error;
@@ -28,15 +29,45 @@ enum Section {
     Fn(FnDef, HashMap<String, ValRef>),
     Tx(TxDef, HashMap<String, ValRef>),
     Inv(String),
+    Io(IoDef, Vec<(usize, String)>, usize),
 }
 
 /// Parses an ultralang flat text module into a validated AST.
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     let mut module = Module::default();
     let mut section = Section::None;
+    let mut current_extern_lib = String::new();
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
+        // Inside an `io` section, preserve raw lines (with quotes intact) until top-level header or depth-0 `end`.
+        if let Section::Io(_, ref mut io_lines, ref mut depth) = section {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            let first = trimmed.split_whitespace().next().unwrap_or("");
+            if *depth == 0
+                && matches!(
+                    first,
+                    "end" | "state" | "fn" | "tx" | "inv" | "io" | "extern" | "ext"
+                )
+            {
+                flush_section(&mut module, &mut section, line_no)?;
+                if first == "end" {
+                    continue;
+                }
+            } else {
+                if matches!(first, "while" | "if" | "for_range" | "for_tbl") {
+                    *depth += 1;
+                } else if first == "end" {
+                    *depth = depth.saturating_sub(1);
+                }
+                io_lines.push((line_no, raw_line.to_string()));
+                continue;
+            }
+        }
+
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -48,6 +79,20 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
 
         let first = line.split_whitespace().next().unwrap_or("");
         match first {
+            "extern" => {
+                flush_section(&mut module, &mut section, line_no)?;
+                current_extern_lib = io_parser::parse_extern_lib(raw_line.trim(), line_no)?;
+            }
+            "ext" => {
+                flush_section(&mut module, &mut section, line_no)?;
+                let ext = io_parser::parse_ext_decl(line, &current_extern_lib, line_no)?;
+                module.externs.push(ext);
+            }
+            "io" => {
+                flush_section(&mut module, &mut section, line_no)?;
+                let io = io_parser::parse_io_header(line, line_no)?;
+                section = Section::Io(io, Vec::new(), 0);
+            }
             "state" => {
                 flush_section(&mut module, &mut section, line_no)?;
                 if module.state.is_some() {
@@ -130,6 +175,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     });
                     section = Section::None;
                 }
+                Section::Io(_, _, _) => unreachable!("handled above"),
             },
         }
     }
@@ -167,6 +213,11 @@ fn flush_section(
             line_no,
             format!("inv `{name}` is missing a predicate"),
         )),
+        Section::Io(mut io, io_lines, _) => {
+            io.body = io_parser::parse_io_block(&io_lines)?;
+            module.ios.push(io);
+            Ok(())
+        }
     }
 }
 

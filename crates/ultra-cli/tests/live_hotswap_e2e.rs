@@ -51,9 +51,9 @@ inv no_ghosts no_dangling active 0 users
     let v2 = v1.replace("mul x 1", "mul x 2");
     let v_buggy = v1.replace("rel_del_where active 0 u\n", "");
 
-    let p1 = tmp.join("v1.ul");
-    let p2 = tmp.join("v2.ul");
-    let p_bug = tmp.join("buggy.ul");
+    let p1 = tmp.join("v1.ultra");
+    let p2 = tmp.join("v2.ultra");
+    let p_bug = tmp.join("buggy.ultra");
     std::fs::write(&p1, v1).unwrap();
     std::fs::write(&p2, v2).unwrap();
     std::fs::write(&p_bug, v_buggy).unwrap();

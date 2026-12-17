@@ -4,17 +4,18 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::process;
 use std::time::Instant;
 use ultra_check::{ModelCheckConfig, check_module, model_check};
-use ultra_ir::parse_module;
+use ultra_ir::{load_module_bytes, pack_module};
 use ultra_jit::{UltraJit, Value};
 use ultra_rt::LiveRuntime;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: ultra <spec|check|run|bench|live> [args...]");
+        eprintln!("usage: ultra <spec|check|run|play|pack|bench|live> [args...]");
         process::exit(2);
     }
 
@@ -22,6 +23,8 @@ fn main() {
         "spec" => print!("{}", spec::AGENT_SPEC),
         "check" => cmd_check(&args[2..]),
         "run" => cmd_run(&args[2..]),
+        "play" => cmd_play(&args[2..]),
+        "pack" => cmd_pack(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "live" => cmd_live(&args[2..]),
         other => {
@@ -33,21 +36,21 @@ fn main() {
 
 fn cmd_check(args: &[String]) {
     let Some(path) = args.first() else {
-        eprintln!("usage: ultra check <file.ul>");
+        eprintln!("usage: ultra check <file.ultra>");
         process::exit(2);
     };
     let start = Instant::now();
-    let src = match fs::read_to_string(path) {
-        Ok(s) => s,
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
         Err(e) => {
             eprintln!("ERR read `{path}`: {e}");
             process::exit(1);
         }
     };
-    let module = match parse_module(&src) {
+    let (module, is_bin) = match load_module_bytes(&bytes) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("ERR parse: {e}");
+            eprintln!("ERR load: {e}");
             process::exit(1);
         }
     };
@@ -81,13 +84,16 @@ fn cmd_check(args: &[String]) {
     });
     let total_us = start.elapsed().as_micros();
     println!(
-        "OK {hash} | fns:{} (native:{}) txs:{} invs:{} (states:{}, exhaustive:{}) | total:{total_us}us",
+        "OK {hash} ({}) | fns:{} (native:{}) txs:{} invs:{} (states:{}, exhaustive:{}) ext:{} io:{} | total:{total_us}us",
+        if is_bin { "bin" } else { "utf8" },
         checked.fns.len(),
         jit_stats.newly_compiled_native,
         checked.txs.len(),
         mc.invariants_checked,
         mc.states_explored,
-        mc.exhaustive
+        mc.exhaustive,
+        checked.module.externs.len(),
+        checked.module.ios.len(),
     );
     for f in &checked.fns {
         let slots: Vec<String> = f
@@ -100,22 +106,86 @@ fn cmd_check(args: &[String]) {
     }
 }
 
+fn cmd_pack(args: &[String]) {
+    if args.len() < 2 {
+        eprintln!("usage: ultra pack <in.ultra> <out.ultra>");
+        process::exit(2);
+    }
+    let bytes = fs::read(&args[0]).unwrap_or_else(|e| {
+        eprintln!("ERR read `{}`: {e}", args[0]);
+        process::exit(1);
+    });
+    let (module, _) = load_module_bytes(&bytes).unwrap_or_else(|e| {
+        eprintln!("ERR parse: {e}");
+        process::exit(1);
+    });
+    let checked = check_module(module).unwrap_or_else(|e| {
+        eprintln!("ERR check: {e}");
+        process::exit(1);
+    });
+    let packed = pack_module(&checked.module).unwrap_or_else(|e| {
+        eprintln!("ERR pack: {e}");
+        process::exit(1);
+    });
+    fs::write(&args[1], &packed).unwrap_or_else(|e| {
+        eprintln!("ERR write `{}`: {e}", args[1]);
+        process::exit(1);
+    });
+    println!(
+        "OK packed {} -> {} ({} bytes, {})",
+        args[0],
+        args[1],
+        packed.len(),
+        checked.module.content_hash()
+    );
+}
+
+fn cmd_play(args: &[String]) {
+    let Some(path) = args.first() else {
+        eprintln!("usage: ultra play <file.ultra> [io_entry]");
+        process::exit(2);
+    };
+    let entry = args.get(1).map_or("main", String::as_str);
+    let bytes = fs::read(path).unwrap_or_else(|e| {
+        eprintln!("ERR read `{path}`: {e}");
+        process::exit(1);
+    });
+    let (mut rt, boot) = LiveRuntime::boot_bytes(&bytes, ModelCheckConfig::default())
+        .unwrap_or_else(|e| {
+            eprintln!("ERR boot: {e}");
+            process::exit(1);
+        });
+    eprintln!(
+        "[ultra play] booted {} ({}us, mc:{} states) watching `{path}` for live hotswaps",
+        boot.new_hash, boot.total_us, boot.model_check.states_explored
+    );
+    if let Err(e) = rt.run_io(entry, &[], Some(Path::new(path))) {
+        eprintln!("ERR io `{entry}`: {e}");
+        process::exit(1);
+    }
+}
+
 fn cmd_run(args: &[String]) {
+    if args.len() == 1 {
+        // Convenience: `ultra run <file.ultra>` runs `io main` with live hot-swap!
+        cmd_play(args);
+        return;
+    }
     if args.len() < 3 {
-        eprintln!("usage: ultra run <file.ul> <fn_name> <json_args_array>");
+        eprintln!("usage: ultra run <file.ultra> [<fn_name> <json_args_array>]");
         process::exit(2);
     }
     let path = &args[0];
     let fn_name = &args[1];
     let json_raw = &args[2];
 
-    let src = fs::read_to_string(path).unwrap_or_else(|e| {
+    let bytes = fs::read(path).unwrap_or_else(|e| {
         eprintln!("ERR read `{path}`: {e}");
         process::exit(1);
     });
     let t0 = Instant::now();
-    let module = parse_module(&src).unwrap_or_else(|e| {
-        eprintln!("ERR parse: {e}");
+    let (module, _) = load_module_bytes(&bytes).unwrap_or_else(|e| {
+        eprintln!("ERR load: {e}");
         process::exit(1);
     });
     let checked = check_module(module).unwrap_or_else(|e| {
@@ -168,16 +238,17 @@ fn cmd_run(args: &[String]) {
 
 fn cmd_bench(args: &[String]) {
     if args.len() < 4 {
-        eprintln!("usage: ultra bench <file.ul> <fn_name> <json_args_array> <iters>");
+        eprintln!("usage: ultra bench <file.ultra> <fn_name> <json_args_array> <iters>");
         process::exit(2);
     }
-    let src = fs::read_to_string(&args[0]).unwrap();
+    let bytes = fs::read(&args[0]).unwrap();
     let fn_name = &args[1];
     let json_args: serde_json::Value = serde_json::from_str(&args[2]).unwrap();
     let iters: usize = args[3].parse().unwrap();
 
     let t0 = Instant::now();
-    let checked = check_module(parse_module(&src).unwrap()).unwrap();
+    let (module, _) = load_module_bytes(&bytes).unwrap();
+    let checked = check_module(module).unwrap();
     let mut jit = UltraJit::new().unwrap();
     jit.compile_module(&checked).unwrap();
     let compile_us = t0.elapsed().as_micros();
@@ -227,17 +298,18 @@ struct LiveErr {
 
 fn cmd_live(args: &[String]) {
     let Some(path) = args.first() else {
-        eprintln!("usage: ultra live <file.ul>");
+        eprintln!("usage: ultra live <file.ultra>");
         process::exit(2);
     };
-    let src = fs::read_to_string(path).unwrap_or_else(|e| {
+    let bytes = fs::read(path).unwrap_or_else(|e| {
         eprintln!("ERR read `{path}`: {e}");
         process::exit(1);
     });
-    let (mut rt, boot) = LiveRuntime::boot(&src, ModelCheckConfig::default()).unwrap_or_else(|e| {
-        eprintln!("ERR boot: {e}");
-        process::exit(1);
-    });
+    let (mut rt, boot) = LiveRuntime::boot_bytes(&bytes, ModelCheckConfig::default())
+        .unwrap_or_else(|e| {
+            eprintln!("ERR boot: {e}");
+            process::exit(1);
+        });
     println!("{}", serde_json::json!({ "ok": true, "event": "boot", "report": boot }));
 
     let stdin = io::stdin();
@@ -251,7 +323,15 @@ fn cmd_live(args: &[String]) {
         let cmd: LiveCmd = match serde_json::from_str(trimmed) {
             Ok(c) => c,
             Err(e) => {
-                let _ = writeln!(stdout, "{}", serde_json::to_string(&LiveErr { ok: false, error: format!("invalid json cmd: {e}") }).unwrap());
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string(&LiveErr {
+                        ok: false,
+                        error: format!("invalid json cmd: {e}")
+                    })
+                    .unwrap()
+                );
                 continue;
             }
         };
@@ -262,7 +342,10 @@ fn cmd_live(args: &[String]) {
             },
             LiveCmd::Call { func, args } => {
                 let parsed: Result<Vec<Value>, _> = args.iter().map(Value::from_json).collect();
-                match parsed.and_then(|v| rt.call_fn(&func, &v).map_err(|e| ultra_jit::EvalError::Jit(e.to_string()))) {
+                match parsed.and_then(|v| {
+                    rt.call_fn(&func, &v)
+                        .map_err(|e| ultra_jit::EvalError::Jit(e.to_string()))
+                }) {
                     Ok(v) => serde_json::json!({ "ok": true, "result": v.to_json() }),
                     Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
                 }
@@ -271,8 +354,8 @@ fn cmd_live(args: &[String]) {
                 Ok(rep) => serde_json::json!({ "ok": true, "swap": rep }),
                 Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
             },
-            LiveCmd::HotswapFile { path } => match fs::read_to_string(&path) {
-                Ok(src) => match rt.hotswap(&src, ModelCheckConfig::default()) {
+            LiveCmd::HotswapFile { path } => match fs::read(&path) {
+                Ok(b) => match rt.hotswap_bytes(&b, ModelCheckConfig::default()) {
                     Ok(rep) => serde_json::json!({ "ok": true, "swap": rep }),
                     Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
                 },

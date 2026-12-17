@@ -1,0 +1,563 @@
+use crate::{
+    BinOp, ExtFnDef, FfiTy, IoArg, IoDef, IoExpr, IoStmt, ParseError, UnOp,
+};
+
+/// Tokenizes a line respecting double-quoted strings `"..."` and stripping `#`/`//` comments
+/// outside quotes.
+pub fn tokenize_io_line(raw: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        if ch == '/' {
+            let mut look = chars.clone();
+            look.next();
+            if look.peek() == Some(&'/') {
+                break;
+            }
+        }
+        if ch == '"' {
+            chars.next();
+            let mut s = String::from("\"");
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            'n' => s.push('\n'),
+                            't' => s.push('\t'),
+                            '"' => s.push('"'),
+                            '\\' => s.push('\\'),
+                            other => s.push(other),
+                        }
+                    }
+                } else if c == '"' {
+                    s.push('"');
+                    closed = true;
+                    break;
+                } else {
+                    s.push(c);
+                }
+            }
+            if !closed {
+                return Err("unterminated string literal".into());
+            }
+            tokens.push(s);
+        } else {
+            let mut word = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                word.push(c);
+                chars.next();
+            }
+            tokens.push(word);
+        }
+    }
+    Ok(tokens)
+}
+
+pub fn parse_extern_lib(line: &str, line_no: usize) -> Result<String, ParseError> {
+    let toks = tokenize_io_line(line).map_err(|m| ParseError { line: line_no, message: m })?;
+    if toks.len() != 2 || !toks[1].starts_with('"') || !toks[1].ends_with('"') {
+        return Err(ParseError {
+            line: line_no,
+            message: "expected: extern \"/path/to/lib.dylib\"".into(),
+        });
+    }
+    Ok(toks[1][1..toks[1].len() - 1].to_string())
+}
+
+pub fn parse_ext_decl(line: &str, current_lib: &str, line_no: usize) -> Result<ExtFnDef, ParseError> {
+    if current_lib.is_empty() {
+        return Err(ParseError {
+            line: line_no,
+            message: "`ext` requires a preceding `extern \"<lib>\"` declaration".into(),
+        });
+    }
+    let rest = line
+        .strip_prefix("ext")
+        .ok_or_else(|| ParseError {
+            line: line_no,
+            message: "expected `ext`".into(),
+        })?
+        .trim();
+    let (before_arrow, ret_str) = rest.split_once("->").ok_or_else(|| ParseError {
+        line: line_no,
+        message: "ext declaration missing `-> <ret_ty>`".into(),
+    })?;
+    let (name_part, params_part) = before_arrow.split_once('(').ok_or_else(|| ParseError {
+        line: line_no,
+        message: "ext declaration missing `(<params>)`".into(),
+    })?;
+    let name_part = name_part.trim();
+    let (alias, symbol) = if let Some((a, s)) = name_part.split_once('=') {
+        (a.trim().to_string(), s.trim().to_string())
+    } else {
+        (name_part.to_string(), name_part.to_string())
+    };
+    if alias.is_empty() || symbol.is_empty() {
+        return Err(ParseError {
+            line: line_no,
+            message: "ext declaration missing symbol name".into(),
+        });
+    }
+    let inner = params_part
+        .trim()
+        .strip_suffix(')')
+        .ok_or_else(|| ParseError {
+            line: line_no,
+            message: "ext params missing `)`".into(),
+        })?
+        .trim();
+    let mut params = Vec::new();
+    if !inner.is_empty() {
+        for raw in inner.split(',') {
+            let trimmed = raw.trim();
+            let ty_str = trimmed
+                .split_once(':')
+                .map_or(trimmed, |(_, r)| r.trim());
+            params.push(parse_ffi_ty(ty_str, line_no)?);
+        }
+    }
+    if params.len() > 6 {
+        return Err(ParseError {
+            line: line_no,
+            message: "ext supports up to 6 register arguments".into(),
+        });
+    }
+    let ret = parse_ffi_ty(ret_str.trim(), line_no)?;
+    Ok(ExtFnDef {
+        lib: current_lib.to_string(),
+        alias,
+        symbol,
+        params,
+        ret,
+    })
+}
+
+fn parse_ffi_ty(s: &str, line_no: usize) -> Result<FfiTy, ParseError> {
+    match s {
+        "i32" => Ok(FfiTy::I32),
+        "u32" => Ok(FfiTy::U32),
+        "u8" => Ok(FfiTy::U8),
+        "i64" | "int" => Ok(FfiTy::I64),
+        "ptr" => Ok(FfiTy::Ptr),
+        "str" | "cstr" => Ok(FfiTy::CStr),
+        "void" | "()" => Ok(FfiTy::Void),
+        _ => Err(ParseError {
+            line: line_no,
+            message: format!("unknown FFI type `{s}` (expected i32/u32/u8/i64/ptr/str/void)"),
+        }),
+    }
+}
+
+pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> {
+    let rest = line
+        .strip_prefix("io")
+        .ok_or_else(|| ParseError {
+            line: line_no,
+            message: "expected `io`".into(),
+        })?
+        .trim();
+    let (name, params) = if let Some((np, pp)) = rest.split_once('(') {
+        let inner = pp
+            .trim()
+            .strip_suffix(')')
+            .ok_or_else(|| ParseError {
+                line: line_no,
+                message: "io params missing `)`".into(),
+            })?
+            .trim();
+        let params: Vec<String> = if inner.is_empty() {
+            Vec::new()
+        } else {
+            inner
+                .split(',')
+                .map(|p| p.trim().split_once(':').map_or(p.trim(), |(l, _)| l.trim()).to_string())
+                .collect()
+        };
+        (np.trim().to_string(), params)
+    } else {
+        (rest.to_string(), Vec::new())
+    };
+    if name.is_empty() {
+        return Err(ParseError {
+            line: line_no,
+            message: "io header missing name".into(),
+        });
+    }
+    Ok(IoDef {
+        name,
+        params,
+        body: Vec::new(),
+    })
+}
+
+/// Parses an indented/structured block of `io` statements from collected `(line_no, raw_line)` pairs.
+pub fn parse_io_block(lines: &[(usize, String)]) -> Result<Vec<IoStmt>, ParseError> {
+    let mut pos = 0;
+    let stmts = parse_io_stmts_until(lines, &mut pos, false)?;
+    Ok(stmts)
+}
+
+fn parse_io_stmts_until(
+    lines: &[(usize, String)],
+    pos: &mut usize,
+    expect_end: bool,
+) -> Result<Vec<IoStmt>, ParseError> {
+    let mut out = Vec::new();
+    while *pos < lines.len() {
+        let (line_no, raw) = &lines[*pos];
+        let toks = tokenize_io_line(raw).map_err(|m| ParseError {
+            line: *line_no,
+            message: m,
+        })?;
+        *pos += 1;
+        if toks.is_empty() {
+            continue;
+        }
+        let head = toks[0].as_str();
+        if head == "end" {
+            if expect_end {
+                return Ok(out);
+            }
+            continue;
+        }
+        match head {
+            "break" => out.push(IoStmt::Break),
+            "while" => {
+                if toks.len() != 2 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "while expects: while <cond>".into(),
+                    });
+                }
+                let cond = parse_io_arg(&toks[1], *line_no)?;
+                let body = parse_io_stmts_until(lines, pos, true)?;
+                out.push(IoStmt::While { cond, body });
+            }
+            "if" => {
+                if toks.len() != 2 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "if expects: if <cond>".into(),
+                    });
+                }
+                let cond = parse_io_arg(&toks[1], *line_no)?;
+                let body = parse_io_stmts_until(lines, pos, true)?;
+                out.push(IoStmt::If { cond, body });
+            }
+            "for_range" => {
+                if toks.len() != 4 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "for_range expects: for_range <var> <start> <end>".into(),
+                    });
+                }
+                let var = toks[1].clone();
+                let start = parse_io_arg(&toks[2], *line_no)?;
+                let end = parse_io_arg(&toks[3], *line_no)?;
+                let body = parse_io_stmts_until(lines, pos, true)?;
+                out.push(IoStmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                });
+            }
+            "for_tbl" => {
+                if toks.len() != 3 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "for_tbl expects: for_tbl <table_name> <id_var>".into(),
+                    });
+                }
+                let table = toks[1].clone();
+                let id_var = toks[2].clone();
+                let body = parse_io_stmts_until(lines, pos, true)?;
+                out.push(IoStmt::ForTbl {
+                    table,
+                    id_var,
+                    body,
+                });
+            }
+            "buf_set_i32" => {
+                if toks.len() != 4 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "buf_set_i32 expects: buf_set_i32 <buf> <offset> <val>".into(),
+                    });
+                }
+                let buf = parse_io_arg(&toks[1], *line_no)?;
+                let offset = toks[2].parse::<usize>().map_err(|_| ParseError {
+                    line: *line_no,
+                    message: format!("invalid offset `{}`", toks[2]),
+                })?;
+                let val = parse_io_arg(&toks[3], *line_no)?;
+                out.push(IoStmt::BufSetI32 { buf, offset, val });
+            }
+            "set" => {
+                if toks.len() < 3 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "set expects: set <var> <expr...>".into(),
+                    });
+                }
+                let name = toks[1].clone();
+                let expr = parse_io_expr(&toks[2..], *line_no)?;
+                out.push(IoStmt::Set { name, expr });
+            }
+            _ => {
+                if toks.len() >= 3 && toks[1] == "=" {
+                    let name = toks[0].clone();
+                    let expr = parse_io_expr(&toks[2..], *line_no)?;
+                    out.push(IoStmt::Let { name, expr });
+                } else {
+                    let expr = parse_io_expr(&toks, *line_no)?;
+                    out.push(IoStmt::Expr(expr));
+                }
+            }
+        }
+    }
+    if expect_end {
+        return Err(ParseError {
+            line: lines.last().map_or(1, |(l, _)| *l),
+            message: "unclosed block inside `io` (missing `end`)".into(),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> {
+    if toks.len() == 1 {
+        if toks[0] == "hotswap_poll" {
+            return Ok(IoExpr::HotswapPoll);
+        }
+        return Ok(IoExpr::Val(parse_io_arg(&toks[0], line_no)?));
+    }
+    let op = toks[0].as_str();
+    if let Some(bin) = parse_binop(op) {
+        if toks.len() != 3 {
+            return Err(ParseError {
+                line: line_no,
+                message: format!("`{op}` expects 2 operands"),
+            });
+        }
+        return Ok(IoExpr::Bin {
+            op: bin,
+            a: parse_io_arg(&toks[1], line_no)?,
+            b: parse_io_arg(&toks[2], line_no)?,
+        });
+    }
+    if let Some(un) = parse_unop(op) {
+        if toks.len() != 2 {
+            return Err(ParseError {
+                line: line_no,
+                message: format!("`{op}` expects 1 operand"),
+            });
+        }
+        return Ok(IoExpr::Un {
+            op: un,
+            a: parse_io_arg(&toks[1], line_no)?,
+        });
+    }
+    match op {
+        "id" | "const" => Ok(IoExpr::Val(parse_io_arg(&toks[1], line_no)?)),
+        "sel" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "sel expects 3 operands".into(),
+                });
+            }
+            Ok(IoExpr::Sel {
+                cond: parse_io_arg(&toks[1], line_no)?,
+                t: parse_io_arg(&toks[2], line_no)?,
+                f: parse_io_arg(&toks[3], line_no)?,
+            })
+        }
+        "ext" => {
+            let args = toks[2..]
+                .iter()
+                .map(|t| parse_io_arg(t, line_no))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(IoExpr::ExtCall {
+                name: toks[1].clone(),
+                args,
+            })
+        }
+        "call" => {
+            let args = toks[2..]
+                .iter()
+                .map(|t| parse_io_arg(t, line_no))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(IoExpr::FnCall {
+                func: toks[1].clone(),
+                args,
+            })
+        }
+        "step" => {
+            let args = toks[2..]
+                .iter()
+                .map(|t| parse_io_arg(t, line_no))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(IoExpr::StepTx {
+                tx: toks[1].clone(),
+                args,
+            })
+        }
+        "io_call" => {
+            let args = toks[2..]
+                .iter()
+                .map(|t| parse_io_arg(t, line_no))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(IoExpr::IoCall {
+                func: toks[1].clone(),
+                args,
+            })
+        }
+        "buf_alloc" => {
+            let size = toks[1].parse::<usize>().map_err(|_| ParseError {
+                line: line_no,
+                message: format!("invalid buf_alloc size `{}`", toks[1]),
+            })?;
+            Ok(IoExpr::BufAlloc { size })
+        }
+        "buf_get_u32" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "buf_get_u32 expects: buf_get_u32 <buf> <offset>".into(),
+                });
+            }
+            let buf = parse_io_arg(&toks[1], line_no)?;
+            let offset = toks[2].parse::<usize>().map_err(|_| ParseError {
+                line: line_no,
+                message: format!("invalid offset `{}`", toks[2]),
+            })?;
+            Ok(IoExpr::BufGetU32 { buf, offset })
+        }
+        "ptr_read_u8" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "ptr_read_u8 expects: ptr_read_u8 <ptr> <offset>".into(),
+                });
+            }
+            Ok(IoExpr::PtrReadU8 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "reg_get" => Ok(IoExpr::RegGet {
+            reg: toks[1].clone(),
+        }),
+        "tbl_has" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "tbl_has expects: tbl_has <tbl> <id>".into(),
+                });
+            }
+            Ok(IoExpr::TblHas {
+                table: toks[1].clone(),
+                id: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "tbl_get" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "tbl_get expects: tbl_get <tbl> <id> <col>".into(),
+                });
+            }
+            let col = toks[3].parse::<usize>().map_err(|_| ParseError {
+                line: line_no,
+                message: format!("invalid col `{}`", toks[3]),
+            })?;
+            Ok(IoExpr::TblGet {
+                table: toks[1].clone(),
+                id: parse_io_arg(&toks[2], line_no)?,
+                col,
+            })
+        }
+        "tbl_count" => Ok(IoExpr::TblCount {
+            table: toks[1].clone(),
+        }),
+        "rel_count" => Ok(IoExpr::RelCount {
+            rel: toks[1].clone(),
+        }),
+        "hotswap_poll" => Ok(IoExpr::HotswapPoll),
+        _ => {
+            // Bare call shorthand: if not a built-in op, treat as `ext <op> args...`!
+            let args = toks[1..]
+                .iter()
+                .map(|t| parse_io_arg(t, line_no))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(IoExpr::ExtCall {
+                name: toks[0].clone(),
+                args,
+            })
+        }
+    }
+}
+
+fn parse_io_arg(tok: &str, line_no: usize) -> Result<IoArg, ParseError> {
+    if tok.starts_with('"') && tok.ends_with('"') && tok.len() >= 2 {
+        return Ok(IoArg::Str(tok[1..tok.len() - 1].to_string()));
+    }
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        let v = u64::from_str_radix(hex, 16).map_err(|_| ParseError {
+            line: line_no,
+            message: format!("invalid hex literal `{tok}`"),
+        })?;
+        return Ok(IoArg::Lit(v as i64));
+    }
+    if let Ok(v) = tok.parse::<i64>() {
+        return Ok(IoArg::Lit(v));
+    }
+    Ok(IoArg::Var(tok.to_string()))
+}
+
+fn parse_binop(s: &str) -> Option<BinOp> {
+    Some(match s {
+        "add" => BinOp::Add,
+        "sub" => BinOp::Sub,
+        "mul" => BinOp::Mul,
+        "div" => BinOp::Div,
+        "divz" => BinOp::Divz,
+        "rem" => BinOp::Rem,
+        "mod" => BinOp::Mod,
+        "min" => BinOp::Min,
+        "max" => BinOp::Max,
+        "eq" => BinOp::Eq,
+        "ne" => BinOp::Ne,
+        "lt" => BinOp::Lt,
+        "le" => BinOp::Le,
+        "gt" => BinOp::Gt,
+        "ge" => BinOp::Ge,
+        "and" => BinOp::And,
+        "or" => BinOp::Or,
+        "xor" => BinOp::Xor,
+        "shl" => BinOp::Shl,
+        "shr" => BinOp::Shr,
+        _ => return None,
+    })
+}
+
+fn parse_unop(s: &str) -> Option<UnOp> {
+    Some(match s {
+        "neg" => UnOp::Neg,
+        "abs" => UnOp::Abs,
+        "not" => UnOp::Not,
+        _ => return None,
+    })
+}

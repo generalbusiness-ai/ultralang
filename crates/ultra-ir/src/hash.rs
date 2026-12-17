@@ -94,6 +94,14 @@ impl Module {
             canonical.push('|');
             canonical.push_str(&format!("{:?}", inv.kind));
         }
+        for ext in &self.externs {
+            canonical.push('|');
+            canonical.push_str(&format!("{ext:?}"));
+        }
+        for io in &self.ios {
+            canonical.push('|');
+            canonical.push_str(&format!("{io:?}"));
+        }
         ContentHash::hash_bytes("module", canonical.as_bytes())
     }
 }
