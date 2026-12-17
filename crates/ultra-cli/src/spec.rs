@@ -1,4 +1,4 @@
-//! Ultra-compact (~450-token) language specification & idiom cookbook for LLM agents.
+//! Ultra-compact (~450-token) language specification & unrelated idiom examples for LLM agents.
 
 pub const AGENT_SPEC: &str = r#"# ultralang v0 Spec (Agent-Native Flat SSA)
 
@@ -38,38 +38,33 @@ pub const AGENT_SPEC: &str = r#"# ultralang v0 Spec (Agent-Native Flat SSA)
 - `reg_bound <reg> ==|!=|<|<=|>|>= <lit|reg>`
 - `count_bound tbl|rel|queue <name> ==|!=|<|<=|>|>= <lit>`
 
-## Idiom Examples
+## Unrelated Toy Examples
 ```
-fn life ([H,W]0..1) -> [H,W]0..1
-win_sum2 3 3 @0
-sub @1 @0
-eq @2 3
-eq @2 2
-and @0 @4
-or @3 @5
-```
-```
-fn step_max (i64, i64) -> i64
-add @0 @1
+fn scale_clip ([N]i64) -> [N]i64
+mul @0 2
+min @1 100
 max @2 0
+```
+```
+fn acc_mul (i64, i64) -> i64
+mul @0 @1
+add @2 1
 
-fn kadane ([N]i64) -> i64
-scan step_max 0 @0
-amax @1
+fn poly_fold ([N]i64) -> i64
+fold acc_mul 1 @0
 ```
 ```
-state IRC
-tbl clients cap 8 cols 1
-rel members cap 16 arity 2
-tx CONNECT (c:0..7)
-tbl_put clients @0 1
-tx JOIN (c:0..7, ch:0..3)
-tbl_has clients @0
+state Pool
+reg open 0..8 0
+tbl jobs cap 8 cols 1
+tx ADD (id:0..7)
+tbl_has jobs @0
+not @1
 guard @2
-rel_add members @0 @1
-tx DROP (c:0..7)
-rel_del_where members 0 @0
-tbl_del clients @0
-inv no_ghosts no_dangling members 0 clients
+tbl_put jobs @0 1
+reg_get open
+add @5 1
+reg_set open @6
+inv synced count_eq tbl jobs open
 ```
 "#;
