@@ -457,7 +457,7 @@ fn check_fn_op(
                 .ok_or_else(|| format!("unknown fn `{func}`"))?;
             if params.len() != 2 || params[0].rank() != 0 || params[1].rank() != 0 || ret.rank() != 0
             {
-                return Err(format!("`zip` requires scalar fn (int, int)->int"));
+                return Err("`zip` requires scalar fn (int, int)->int".into());
             }
             let ta = resolve_arg_ty(*a, slots)?;
             let tb = resolve_arg_ty(*b, slots)?;
