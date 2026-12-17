@@ -1,71 +1,62 @@
-//! Ultra-compact (~450-token) language specification & unrelated idiom examples for LLM agents.
+//! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.2 Spec (Agent-Native Flat SSA)
+pub const AGENT_SPEC: &str = r#"# ultralang v0.3 — Complete Agent Specification
+Flat line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
+Files: single `.ultra` OR project directory containing `main.ultra` + sibling `*.ultra` (merged in sorted order).
 
-## Rules
-- Flat lines, zero nesting, zero braces. `#` or `//` starts comments.
-- Bind values with `x = op a b` (or omit `x =` for the final return value / side-effect lines).
-- Params are named in headers: `fn f (a:[N]i64) -> i64`, `tx T (id:0..7)`.
-- Last instruction is the return value. Optional `end` closes blocks.
-- Types: `i64`, `b1` (0..1), `u8` (0..255), `lo..hi`, 1D `[N]T`, 2D `[H,W]T` (`*` for dynamic length).
-- Safe by construction: total (no unbounded loops), no pointers, `div`/`rem` forbid 0-containing divisors (use `divz` for safe 0-on-zero division).
+## 1. Pure Functions (`fn`) — Total, Cranelift-JITted (0..=6 scalar args native ARM64/x86_64)
+Header: `fn <name> (p0:<ty>, p1:<ty>, ...) -> <ret_ty>` (or unnamed `(<ty>, ...)`).
+Types: `i64` | `b1` (0..1) | `u8` (0..255) | `lo..hi` | `[N]<iv>` | `[H,W]<iv>` (`N`/`H`/`W` const or sym).
+Bindings: `x = <op> ...` (local name) or positional `@0, @1, ...`. Last line is return value (bare `x` or `0` = `id x`).
+- Scalar/broadcast ops: `id`, `add`, `sub`, `mul`, `div` (proves rhs!=0), `divz` (x/0=0), `rem`, `mod` (Euclidean), `min`, `max`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `and`, `or`, `xor`, `shl` (0..63), `shr` (0..63), `neg`, `abs`, `not`, `sel cond t f`
+- Arrays: `iota n`, `fill len v`, `len a`, `rows a`, `cols a`, `at a i def`, `at2 a r c def`, `slice a start len`, `shift1 a d fill`, `shift2 a dr dc fill`, `win_sum1 w a`, `win_sum2 kh kw a`, `rev a`, `sort a`, `keep mask a`, `where a`, `hist a bins`
+- Reductions/linalg: `sum`, `sum_rows`, `sum_cols`, `prod`, `amin`, `amax`, `scan_add`, `scan_max`, `scan_min`, `dot a b`, `matmul a b`
+- Total combinators: `map f a`, `zip f a b`, `fold f init a`, `scan f init a`, `gen f n`, `gen2 f h w`, `fix max_steps f init`, `call f args...`
 
-## Pure Kernels: `fn <name> (p0:<ty>, ...) -> <ty>`
-- Broadcast ops (scalar/1D/2D): `add sub mul div divz rem mod min max eq ne lt le gt ge and or xor shl shr` (`op a b`), `neg abs not` (`op a`), `sel cond t f`, `id a`.
-- Arrays: `iota n`, `fill n val`, `len a`, `rows a`, `cols a`, `at a idx [default]`, `at2 a r c [default]`, `slice a start len`.
-- Stencils/transforms: `shift1 a delta fill`, `shift2 a dr dc fill`, `win_sum1 w a` (centered 0-padded 1D window sum), `win_sum2 kh kw a` (centered 0-padded 2D window sum), `rev a`, `sort a`, `keep mask a`, `where mask`, `hist a bins`.
-- Reductions/LA: `sum a`, `sum_rows a`, `sum_cols a`, `prod a`, `amin a`, `amax a`, `scan_add a`, `scan_max a`, `scan_min a`, `dot a b`, `matmul a b`.
-- Higher-order (all total): `map fn a`, `zip fn a b`, `fold fn init a` (scalar fn `(acc,x)->acc`), `scan fn init a`, `gen fn n`, `gen2 fn h w`, `fix max_steps fn init` (stops when `next==cur`), `call fn args...`.
-
-## Bounded State Machines (`state`, `tx`, `inv`) — Model-Checked at Compile Time
-`state <Name>` items:
-- `reg <name> <lo..hi> <init>`
-- `tbl <name> cap <N> cols <C>` (keyed by integer id)
-- `rel <name> cap <N> arity <A>` (set of A-tuples)
-- `queue <name> cap <N>` (FIFO ring)
-
-`tx <Name> (p0:lo..hi, ...)` ops:
-- All scalar ops + `call fn args...`
-- `reg_get r`, `reg_set r v`
-- `tbl_has t id`, `tbl_get t id col`, `tbl_put t id c0...`, `tbl_del t id`, `tbl_count t`
-- `rel_has r v0...`, `rel_add r v0...`, `rel_del r v0...`, `rel_del_where r col val`, `rel_count r`
-- `q_len q`, `q_full q`, `q_push q v`, `q_peek q`, `q_pop q`
-- `guard cond` (aborts tx atomically if 0), `emit tag val`
-
-`inv <Name> <pred>` (exhaustively BFS-checked):
-- `no_dangling <rel> <col> <tbl>`
-- `col_implies_no_rel <tbl> <col> <eq_val> <rel> <rel_col>`
-- `count_eq tbl|rel|queue <name> <reg>`
-- `reg_bound <reg> ==|!=|<|<=|>|>= <lit|reg>`
-- `count_bound tbl|rel|queue <name> ==|!=|<|<=|>|>= <lit>`
-
-## Unrelated Toy Examples
+## 2. Bounded State (`state`), Transitions (`tx`), and Invariants (`inv`)
+Multiple files in a directory may declare `state <SameName>` additively (disjoint regs/tables/rels/queues merge automatically!).
 ```
-fn scale_clip (xs:[N]i64) -> [N]i64
-a = mul xs 2
-b = min a 100
-max b 0
+state App
+reg tick 0..1000000 0
+tbl items cap 32 (kind, x, y, hp)    # named columns! (or legacy: `tbl items cap 32 cols 4`)
+rel links cap 64 arity 2
+queue jobs cap 16
 ```
-```
-fn acc_mul (acc:i64, x:i64) -> i64
-p = mul acc x
-add p 1
+Invariants (BFS model-checked at `check`/`build`/`swap`):
+- `inv <name> no_dangling <rel> <col> <tbl>`
+- `inv <name> col_implies_no_rel <tbl> <col> <val> <rel> <rel_col>`
+- `inv <name> count_eq tbl|rel|queue <target> <reg>`
+- `inv <name> reg_bound <reg> ==|!=|<|<=|>|>= <lit|reg>`
+- `inv <name> count_bound tbl|rel|queue <target> ==|!=|<|<=|>|>= <lit>`
 
-fn poly_fold (xs:[N]i64) -> i64
-fold acc_mul 1 xs
+Transactions (`tx <name> (p0:lo..hi, ...)` — atomic, clamped writes, no externs):
+- Scalar ops + `reg_get r`, `reg_set r v`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard cond` (aborts tx cleanly if 0; put guards BEFORE writes), `emit tag val`, `call fn args...`.
+
+## 3. Direct C FFI (`extern`/`ext`) & Effectful Routines (`io`)
 ```
+extern "/usr/lib/libSystem.B.dylib"
+ext c_read = read (fd:i32, buf:ptr, n:i64) -> i64    # alias = C_symbol (0..=6 non-variadic args)
+ext puts (s:str) -> i32                              # types: i32 u32 u8 i64 ptr str void
 ```
-state Pool
-reg open 0..8 0
-tbl jobs cap 8 cols 1
-tx ADD (id:0..7)
-ex = tbl_has jobs id
-ok = not ex
-guard ok
-tbl_put jobs id 1
-c = reg_get open
-n = add c 1
-reg_set open n
-inv synced count_eq tbl jobs open
-```
+NOTE (Apple Silicon ARM64): Only declare NON-VARIADIC C symbols (use `poll`/`read`/`write`/`fopen`/`fwrite`/`fread`/`fclose`/`popen`/`pclose`/`fgets`/`system`/`puts`/`getenv`; avoid variadic `fcntl`/`printf`).
+Identical `ext` declarations across files deduplicate automatically; 0-arg extern calls work in any file order.
+
+`io <name> (p0, p1, ...)` (slot-indexed VM with direct native `fn` + C FFI calls):
+- Statements: `x = <expr>`, `set x <expr>`, `buf_set_i32 buf off val`, `buf_set_u8 buf off val` (dynamic offsets OK, bounds-checked!), `if <cond_or_cmp> ... [else ...] end`, `while <cond> ... end`, `for_range i start end ... end`, `for_tbl <tbl> id ... end`, `break`.
+  - Inline `if` sugar works: `if eq a b`, `if lt x 10`, `if gt n 0`, `if not ok`!
+  - Local vars may reuse keywords (`inv = ...`, `end = ...`) — `<ident> = ...` is always a local binding.
+- Expressions: scalar ops (`add sub mul divz mod min max abs neg eq ne lt le gt ge and or xor not shl shr sel`), `step <TX> args...`, `call <fn> args...`, `io_call <io> args...`, `reg_get r`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_count t`, `rel_count r`, `buf_alloc <const_bytes>` (auto-reclaimed on helper return unless returned), `buf_get_u32 buf off`, `buf_get_u8 buf off`, `ptr_read_u8 ptr off`, `hotswap_poll`, and direct extern calls `puts "hello\n"`.
+- String escapes supported inside `"..."`: `\"`, `\\`, `\n`, `\r`, `\t`.
+
+## 4. CLI & Parallel Multi-Agent Live Workflows
+- `ultra check <file.ultra | dir>` — typecheck + model-check + JIT verify
+- `ultra check --against <pid|sock> <file.ultra>` — verify your single file against a live running process (never blocked by teammates' syntax errors!)
+- `ultra build <file.ultra | dir> [-o <exe>]` — compile verified standalone native executable
+- `ultra play <file.ultra | dir>` — run `io main` watching path + live Unix control socket
+- `ultra inspect <pid|sock>` — view live epoch, hash, and state snapshot
+- `ultra swap <pid|sock> <file.ultra | dir>` — live hot-swap! Single component files auto-patch only their own `fn`/`tx`/`io`/`inv` + additive `state` without disturbing teammates! (Override with `--patch` or `--replace`.)
+- `ultra rollback <pid|sock>` — atomic O(1) rollback
+- `ultra pull <pid|sock> [-o live.ultra]` — recover live canonical `.ultra` source from memory
+- `ultra snapshot <pid|sock> -o <exe>` — freeze live-modified process into a new standalone executable
+- `ultra unpack <exe | packed.ultra> [-o out.ultra]` — recover canonical `.ultra` source from any built binary
 "#;

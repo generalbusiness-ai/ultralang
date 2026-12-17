@@ -67,16 +67,21 @@ pub fn unpack_module(bytes: &[u8]) -> Result<Module, BinaryError> {
     serde_json::from_slice(payload).map_err(|e| BinaryError::Serde(e.to_string()))
 }
 
-/// Auto-detects binary (`ULTR` magic) vs UTF-8 text `.ultra` input.
-pub fn load_module_bytes(bytes: &[u8]) -> Result<(Module, bool), BinaryError> {
+/// Auto-detects binary (`ULTR` magic) vs UTF-8 text `.ultra` input (raw, before cross-file merge).
+pub fn load_module_bytes_raw(bytes: &[u8]) -> Result<(Module, bool), BinaryError> {
     if bytes.len() >= 4 && &bytes[..4] == ULTRA_MAGIC {
         Ok((unpack_module(bytes)?, true))
     } else {
         let src = std::str::from_utf8(bytes).map_err(|e| BinaryError::Utf8(e.to_string()))?;
-        let mut m = parse_module(src)?;
-        m.resolve_zero_arg_externs();
-        Ok((m, false))
+        Ok((parse_module(src)?, false))
     }
+}
+
+/// Auto-detects binary (`ULTR` magic) vs UTF-8 text `.ultra` input and finalizes cross-refs.
+pub fn load_module_bytes(bytes: &[u8]) -> Result<(Module, bool), BinaryError> {
+    let (mut m, is_bin) = load_module_bytes_raw(bytes)?;
+    m.finalize().map_err(BinaryError::Merge)?;
+    Ok((m, is_bin))
 }
 
 /// Loads either a single `.ultra` file (binary or UTF-8) or a project directory containing
@@ -102,7 +107,7 @@ pub fn load_module_path(path: &std::path::Path) -> Result<(Module, bool), Binary
         for f in files {
             let bytes = std::fs::read(&f)
                 .map_err(|e| BinaryError::Io(format!("read `{}`: {e}", f.display())))?;
-            let (part, is_bin) = load_module_bytes(&bytes).map_err(|e| {
+            let (part, is_bin) = load_module_bytes_raw(&bytes).map_err(|e| {
                 BinaryError::Merge(format!(
                     "in `{}`: {e}",
                     f.file_name().unwrap_or_default().to_string_lossy()
@@ -111,7 +116,7 @@ pub fn load_module_path(path: &std::path::Path) -> Result<(Module, bool), Binary
             all_bin &= is_bin;
             merged.merge(part).map_err(BinaryError::Merge)?;
         }
-        merged.resolve_zero_arg_externs();
+        merged.finalize().map_err(BinaryError::Merge)?;
         Ok((merged, all_bin))
     } else {
         let bytes = std::fs::read(path)

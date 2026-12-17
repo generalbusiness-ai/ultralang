@@ -1,0 +1,850 @@
+//! Cranelift native JIT compiler for pure-compute `io` routines.
+//!
+//! Compiles `io` routines that use scalar arithmetic, structured control flow
+//! (`if`/`else`, `while`, `for_range`, `break`), `ptr_read_u8`, local stack-scoped
+//! `buf_alloc` with bounds-checked `buf_set_i32`/`buf_get_u32`/`buf_set_u8`/`buf_get_u8`,
+//! native scalar `fn` calls, and calls to other native `io` routines directly to native
+//! ARM64/x86_64 machine code.
+
+use crate::{EvalError, emit_cl_bin, emit_cl_un, emit_scalar_fn_inline, is_inlinable_scalar};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind,
+    Value as ClVal, types,
+};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::JITModule;
+use cranelift_module::{FuncId, Linkage, Module as ClModule};
+use std::collections::{HashMap, HashSet};
+use ultra_check::CheckedModule;
+use ultra_ir::{ContentHash, IoArg, IoDef, IoExpr, IoStmt};
+
+/// Native compiled pure-compute `io` routine: takes pointer to `args: [i64; param_count]` -> `i64`.
+pub type NativeIoFn = extern "C" fn(*const i64) -> i64;
+
+const MAX_LOCAL_BUF_BYTES: usize = 16 * 1024;
+
+/// Collects local `buf_alloc` buffers that are assigned once at top level (not re-assigned and not
+/// returned) so they can safely live on the native stack with compile-time known sizes.
+fn collect_local_bufs(stmts: &[IoStmt]) -> Option<HashMap<String, usize>> {
+    let mut bufs: HashMap<String, usize> = HashMap::new();
+    let mut reassigned: HashSet<String> = HashSet::new();
+    let mut total_bytes: usize = 0;
+
+    fn scan(
+        stmts: &[IoStmt],
+        top_level: bool,
+        bufs: &mut HashMap<String, usize>,
+        reassigned: &mut HashSet<String>,
+        total_bytes: &mut usize,
+    ) -> bool {
+        for stmt in stmts {
+            match stmt {
+                IoStmt::Let {
+                    name,
+                    expr: IoExpr::BufAlloc { size },
+                } if top_level && *size <= MAX_LOCAL_BUF_BYTES => {
+                    if bufs.contains_key(name) {
+                        reassigned.insert(name.clone());
+                        return false;
+                    }
+                    *total_bytes = total_bytes.saturating_add(*size);
+                    if *total_bytes > MAX_LOCAL_BUF_BYTES * 2 {
+                        return false;
+                    }
+                    bufs.insert(name.clone(), *size);
+                }
+                IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                    if matches!(expr, IoExpr::BufAlloc { .. }) {
+                        return false;
+                    }
+                    if bufs.contains_key(name) {
+                        reassigned.insert(name.clone());
+                    }
+                }
+                IoStmt::Expr(IoExpr::BufAlloc { .. }) => return false,
+                IoStmt::If {
+                    body, else_body, ..
+                } => {
+                    if !scan(body, false, bufs, reassigned, total_bytes)
+                        || !scan(else_body, false, bufs, reassigned, total_bytes)
+                    {
+                        return false;
+                    }
+                }
+                IoStmt::While { body, .. } | IoStmt::ForRange { body, .. }
+                    if !scan(body, false, bufs, reassigned, total_bytes) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    if !scan(stmts, true, &mut bufs, &mut reassigned, &mut total_bytes) {
+        return None;
+    }
+    if !reassigned.is_empty() {
+        return None;
+    }
+    // Never allow returning a local stack buffer handle!
+    if let Some(last) = stmts.last() {
+        let escapes = match last {
+            IoStmt::Expr(IoExpr::Val(IoArg::Var(v))) => bufs.contains_key(v),
+            IoStmt::Let { name, .. } | IoStmt::Set { name, .. } => bufs.contains_key(name),
+            _ => false,
+        };
+        if escapes {
+            return None;
+        }
+    }
+    Some(bufs)
+}
+
+/// Checks whether an `io` routine can be compiled 100% natively given the currently compiled
+/// scalar `fn`s and previously compiled native `io` routines.
+pub fn is_io_native_eligible(
+    io_def: &IoDef,
+    checked: &CheckedModule,
+    scalar_compiled: &HashSet<ContentHash>,
+    io_compiled: &HashSet<String>,
+) -> bool {
+    let Some(local_bufs) = collect_local_bufs(&io_def.body) else {
+        return false;
+    };
+    // Ensure a local buffer handle is never passed as a raw integer value except to buf_* ops.
+    stmts_eligible(
+        &io_def.body,
+        checked,
+        scalar_compiled,
+        io_compiled,
+        &local_bufs,
+    )
+}
+
+fn stmts_eligible(
+    stmts: &[IoStmt],
+    checked: &CheckedModule,
+    scalar_compiled: &HashSet<ContentHash>,
+    io_compiled: &HashSet<String>,
+    local_bufs: &HashMap<String, usize>,
+) -> bool {
+    stmts.iter().all(|s| match s {
+        IoStmt::Break => true,
+        IoStmt::Let {
+            expr: IoExpr::BufAlloc { .. },
+            ..
+        } => true,
+        IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            expr_eligible(expr, checked, scalar_compiled, io_compiled, local_bufs)
+        }
+        IoStmt::BufSetI32 { buf, offset, val } | IoStmt::BufSetU8 { buf, offset, val } => {
+            matches!(buf, IoArg::Var(b) if local_bufs.contains_key(b))
+                && arg_is_non_buf_int(offset, local_bufs)
+                && arg_is_non_buf_int(val, local_bufs)
+        }
+        IoStmt::If {
+            cond,
+            body,
+            else_body,
+        } => {
+            arg_is_non_buf_int(cond, local_bufs)
+                && stmts_eligible(body, checked, scalar_compiled, io_compiled, local_bufs)
+                && stmts_eligible(else_body, checked, scalar_compiled, io_compiled, local_bufs)
+        }
+        IoStmt::While { cond, body } => {
+            arg_is_non_buf_int(cond, local_bufs)
+                && stmts_eligible(body, checked, scalar_compiled, io_compiled, local_bufs)
+        }
+        IoStmt::ForRange {
+            start, end, body, ..
+        } => {
+            arg_is_non_buf_int(start, local_bufs)
+                && arg_is_non_buf_int(end, local_bufs)
+                && stmts_eligible(body, checked, scalar_compiled, io_compiled, local_bufs)
+        }
+        IoStmt::ForTbl { .. } => false,
+    })
+}
+
+fn arg_is_non_buf_int(arg: &IoArg, local_bufs: &HashMap<String, usize>) -> bool {
+    match arg {
+        IoArg::Lit(_) => true,
+        IoArg::Var(name) => !local_bufs.contains_key(name),
+        IoArg::Str(_) => false,
+    }
+}
+
+fn expr_eligible(
+    expr: &IoExpr,
+    checked: &CheckedModule,
+    scalar_compiled: &HashSet<ContentHash>,
+    io_compiled: &HashSet<String>,
+    local_bufs: &HashMap<String, usize>,
+) -> bool {
+    match expr {
+        IoExpr::Val(a) => arg_is_non_buf_int(a, local_bufs),
+        IoExpr::Bin { a, b, .. } => {
+            arg_is_non_buf_int(a, local_bufs) && arg_is_non_buf_int(b, local_bufs)
+        }
+        IoExpr::Un { a, .. } => arg_is_non_buf_int(a, local_bufs),
+        IoExpr::Sel { cond, t, f } => {
+            arg_is_non_buf_int(cond, local_bufs)
+                && arg_is_non_buf_int(t, local_bufs)
+                && arg_is_non_buf_int(f, local_bufs)
+        }
+        IoExpr::PtrReadU8 { ptr, offset } => {
+            arg_is_non_buf_int(ptr, local_bufs) && arg_is_non_buf_int(offset, local_bufs)
+        }
+        IoExpr::BufGetU32 { buf, offset } | IoExpr::BufGetU8 { buf, offset } => {
+            matches!(buf, IoArg::Var(b) if local_bufs.contains_key(b))
+                && arg_is_non_buf_int(offset, local_bufs)
+        }
+        IoExpr::FnCall { func, args } => {
+            args.iter().all(|a| arg_is_non_buf_int(a, local_bufs))
+                && checked.get_fn(func).is_some_and(|cf| {
+                    cf.def.params.len() == args.len() && scalar_compiled.contains(&cf.content_hash)
+                })
+        }
+        IoExpr::IoCall { func, args } => {
+            args.iter().all(|a| arg_is_non_buf_int(a, local_bufs))
+                && io_compiled.contains(func)
+                && checked
+                    .get_io(func)
+                    .is_some_and(|d| d.params.len() == args.len())
+        }
+        IoExpr::ExtCall { .. }
+        | IoExpr::StepTx { .. }
+        | IoExpr::BufAlloc { .. }
+        | IoExpr::RegGet { .. }
+        | IoExpr::TblHas { .. }
+        | IoExpr::TblGet { .. }
+        | IoExpr::TblCount { .. }
+        | IoExpr::RelCount { .. }
+        | IoExpr::HotswapPoll => false,
+    }
+}
+
+fn collect_vars(
+    stmts: &[IoStmt],
+    local_bufs: &HashMap<String, usize>,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { name, .. } | IoStmt::Set { name, .. } => {
+                if !local_bufs.contains_key(name) && seen.insert(name.clone()) {
+                    out.push(name.clone());
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_vars(body, local_bufs, out, seen);
+                collect_vars(else_body, local_bufs, out, seen);
+            }
+            IoStmt::While { body, .. } => {
+                collect_vars(body, local_bufs, out, seen);
+            }
+            IoStmt::ForRange { var, body, .. } => {
+                if seen.insert(var.clone()) {
+                    out.push(var.clone());
+                }
+                collect_vars(body, local_bufs, out, seen);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_callees(
+    stmts: &[IoStmt],
+    fn_deps: &mut HashSet<String>,
+    io_deps: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+                match expr {
+                    IoExpr::FnCall { func, .. } => {
+                        fn_deps.insert(func.clone());
+                    }
+                    IoExpr::IoCall { func, .. } => {
+                        io_deps.insert(func.clone());
+                    }
+                    _ => {}
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_callees(body, fn_deps, io_deps);
+                collect_callees(else_body, fn_deps, io_deps);
+            }
+            IoStmt::While { body, .. } | IoStmt::ForRange { body, .. } => {
+                collect_callees(body, fn_deps, io_deps);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Compiles a single eligible `IoDef` into Cranelift native machine code.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_io_def_native(
+    module: &mut JITModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    fn_counter: &mut u64,
+    io_def: &IoDef,
+    checked: &CheckedModule,
+    scalar_ids: &HashMap<ContentHash, FuncId>,
+    io_ids: &HashMap<String, FuncId>,
+) -> Result<(FuncId, NativeIoFn), EvalError> {
+    let ptr_ty = module.target_config().pointer_type();
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(ptr_ty)); // args_ptr: *const i64
+    sig.returns.push(AbiParam::new(types::I64));
+
+    *fn_counter += 1;
+    let sym = format!("uio_{}_{}", *fn_counter, io_def.name);
+    let func_id = module
+        .declare_function(&sym, Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+
+    let mut fn_deps = HashSet::new();
+    let mut io_deps = HashSet::new();
+    collect_callees(&io_def.body, &mut fn_deps, &mut io_deps);
+
+    // Declare all scalar functions in the module so transitive inlined callees resolve cleanly.
+    let mut fn_refs: HashMap<String, FuncRef> = HashMap::new();
+    for cf in &checked.fns {
+        if let Some(&dep_id) = scalar_ids.get(&cf.content_hash) {
+            fn_refs.insert(
+                cf.def.name.clone(),
+                module.declare_func_in_func(dep_id, &mut ctx.func),
+            );
+        }
+    }
+    let mut io_refs: HashMap<String, FuncRef> = HashMap::new();
+    for dep in &io_deps {
+        if let Some(&dep_id) = io_ids.get(dep) {
+            io_refs.insert(dep.clone(), module.declare_func_in_func(dep_id, &mut ctx.func));
+        }
+    }
+
+    let local_buf_sizes = collect_local_bufs(&io_def.body).unwrap_or_default();
+
+    let mut var_names = Vec::new();
+    let mut seen = HashSet::new();
+    for p in &io_def.params {
+        if seen.insert(p.clone()) {
+            var_names.push(p.clone());
+        }
+    }
+    collect_vars(&io_def.body, &local_buf_sizes, &mut var_names, &mut seen);
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+
+        let args_ptr = b.block_params(entry)[0];
+        let zero = b.ins().iconst(types::I64, 0);
+
+        let mut vars: HashMap<String, Variable> = HashMap::with_capacity(var_names.len());
+        for name in &var_names {
+            let v = b.declare_var(types::I64);
+            b.def_var(v, zero);
+            vars.insert(name.clone(), v);
+        }
+        for (i, p) in io_def.params.iter().enumerate() {
+            let v = vars[p];
+            let loaded = b
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), args_ptr, (i * 8) as i32);
+            b.def_var(v, loaded);
+        }
+
+        // Allocate stack slots for local buffers (zero-initialized upon `buf_alloc` statement).
+        let mut buf_slots: HashMap<String, (StackSlot, usize)> = HashMap::new();
+        for (name, &sz) in &local_buf_sizes {
+            let ss = b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                sz.max(8) as u32,
+                3,
+            ));
+            buf_slots.insert(name.clone(), (ss, sz));
+        }
+
+        let last_var = b.declare_var(types::I64);
+        b.def_var(last_var, zero);
+
+        let max_io_args = max_io_call_args(&io_def.body);
+        let call_slot = if max_io_args > 0 {
+            Some(b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (max_io_args * 8) as u32,
+                3,
+            )))
+        } else {
+            None
+        };
+
+        let mut emitter = IoEmitter {
+            b: &mut b,
+            checked,
+            vars: &vars,
+            buf_slots: &buf_slots,
+            last_var,
+            fn_refs: &fn_refs,
+            io_refs: &io_refs,
+            call_slot,
+            ptr_ty,
+            loop_exits: Vec::new(),
+        };
+
+        let terminated = emitter.emit_stmts(&io_def.body)?;
+        if !terminated {
+            let ret_v = emitter.b.use_var(last_var);
+            emitter.b.ins().return_(&[ret_v]);
+        }
+        b.finalize(module.target_config());
+    }
+
+    module
+        .define_function(func_id, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    module.clear_context(&mut ctx);
+    module
+        .finalize_definitions()
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+
+    let ptr = module.get_finalized_function(func_id);
+    #[allow(unsafe_code)]
+    let native: NativeIoFn = unsafe { std::mem::transmute(ptr) };
+    Ok((func_id, native))
+}
+
+fn max_io_call_args(stmts: &[IoStmt]) -> usize {
+    let mut m = 0usize;
+    for s in stmts {
+        match s {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+                if let IoExpr::IoCall { args, .. } = expr {
+                    m = m.max(args.len());
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                m = m.max(max_io_call_args(body)).max(max_io_call_args(else_body));
+            }
+            IoStmt::While { body, .. } | IoStmt::ForRange { body, .. } => {
+                m = m.max(max_io_call_args(body));
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+struct IoEmitter<'a, 'b> {
+    b: &'a mut FunctionBuilder<'b>,
+    checked: &'a CheckedModule,
+    vars: &'a HashMap<String, Variable>,
+    buf_slots: &'a HashMap<String, (StackSlot, usize)>,
+    last_var: Variable,
+    fn_refs: &'a HashMap<String, FuncRef>,
+    io_refs: &'a HashMap<String, FuncRef>,
+    call_slot: Option<StackSlot>,
+    ptr_ty: types::Type,
+    loop_exits: Vec<Block>,
+}
+
+impl<'a, 'b> IoEmitter<'a, 'b> {
+    fn eval_arg(&mut self, arg: &IoArg) -> Result<ClVal, EvalError> {
+        match arg {
+            IoArg::Lit(v) => Ok(self.b.ins().iconst(types::I64, *v)),
+            IoArg::Var(name) => {
+                let &v = self
+                    .vars
+                    .get(name)
+                    .ok_or_else(|| EvalError::Jit(format!("undefined io var `{name}`")))?;
+                Ok(self.b.use_var(v))
+            }
+            IoArg::Str(_) => Err(EvalError::Jit("string arg unsupported in native io".into())),
+        }
+    }
+
+    fn emit_zero_buf(&mut self, slot: StackSlot, size: usize) {
+        let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+        let z64 = self.b.ins().iconst(types::I64, 0);
+        let words = size / 8;
+        let rem = size % 8;
+        if words > 0 {
+            let iv = self.b.declare_var(types::I64);
+            self.b.def_var(iv, z64);
+            let limit = self.b.ins().iconst(types::I64, (words * 8) as i64);
+            let hdr = self.b.create_block();
+            let body = self.b.create_block();
+            let exit = self.b.create_block();
+            self.b.ins().jump(hdr, &[]);
+            self.b.switch_to_block(hdr);
+            let cur = self.b.use_var(iv);
+            let c = self.b.ins().icmp(IntCC::SignedLessThan, cur, limit);
+            self.b.ins().brif(c, body, &[], exit, &[]);
+            self.b.switch_to_block(body);
+            self.b.seal_block(body);
+            let addr = self.b.ins().iadd(base, cur);
+            self.b.ins().store(MemFlagsData::trusted(), z64, addr, 0);
+            let eight = self.b.ins().iconst(types::I64, 8);
+            let next = self.b.ins().iadd(cur, eight);
+            self.b.def_var(iv, next);
+            self.b.ins().jump(hdr, &[]);
+            self.b.seal_block(hdr);
+            self.b.switch_to_block(exit);
+            self.b.seal_block(exit);
+        }
+        for r in 0..rem {
+            let off = (words * 8 + r) as i32;
+            self.b.ins().istore8(MemFlagsData::trusted(), z64, base, off);
+        }
+    }
+
+    /// Emits statements; returns `true` if the current block was terminated (e.g. via `break`).
+    fn emit_stmts(&mut self, stmts: &[IoStmt]) -> Result<bool, EvalError> {
+        for stmt in stmts {
+            match stmt {
+                IoStmt::Break => {
+                    let exit = *self
+                        .loop_exits
+                        .last()
+                        .ok_or_else(|| EvalError::Jit("break outside loop".into()))?;
+                    self.b.ins().jump(exit, &[]);
+                    return Ok(true);
+                }
+                IoStmt::Let {
+                    name,
+                    expr: IoExpr::BufAlloc { .. },
+                } => {
+                    let &(slot, size) = &self.buf_slots[name];
+                    self.emit_zero_buf(slot, size);
+                }
+                IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                    let val = self.emit_expr(expr)?;
+                    let var = self.vars[name];
+                    self.b.def_var(var, val);
+                    self.b.def_var(self.last_var, val);
+                }
+                IoStmt::Expr(expr) => {
+                    let val = self.emit_expr(expr)?;
+                    self.b.def_var(self.last_var, val);
+                }
+                IoStmt::BufSetI32 { buf, offset, val } => {
+                    let IoArg::Var(bname) = buf else { unreachable!() };
+                    let (slot, size) = self.buf_slots[bname];
+                    let off = self.eval_arg(offset)?;
+                    let v = self.eval_arg(val)?;
+                    if size >= 4 {
+                        let z = self.b.ins().iconst(types::I64, 0);
+                        let max_off = self.b.ins().iconst(types::I64, (size - 4) as i64);
+                        let ge0 = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, z);
+                        let le_m = self
+                            .b
+                            .ins()
+                            .icmp(IntCC::SignedLessThanOrEqual, off, max_off);
+                        let ok = self.b.ins().band(ge0, le_m);
+                        let store_blk = self.b.create_block();
+                        let done_blk = self.b.create_block();
+                        self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
+                        self.b.switch_to_block(store_blk);
+                        self.b.seal_block(store_blk);
+                        let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let addr = self.b.ins().iadd(base, off);
+                        self.b.ins().istore32(MemFlagsData::new().with_notrap(), v, addr, 0);
+                        self.b.ins().jump(done_blk, &[]);
+                        self.b.switch_to_block(done_blk);
+                        self.b.seal_block(done_blk);
+                    }
+                }
+                IoStmt::BufSetU8 { buf, offset, val } => {
+                    let IoArg::Var(bname) = buf else { unreachable!() };
+                    let (slot, size) = self.buf_slots[bname];
+                    let off = self.eval_arg(offset)?;
+                    let v = self.eval_arg(val)?;
+                    if size >= 1 {
+                        let z = self.b.ins().iconst(types::I64, 0);
+                        let lim = self.b.ins().iconst(types::I64, size as i64);
+                        let ge0 = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, z);
+                        let lt = self.b.ins().icmp(IntCC::SignedLessThan, off, lim);
+                        let ok = self.b.ins().band(ge0, lt);
+                        let store_blk = self.b.create_block();
+                        let done_blk = self.b.create_block();
+                        self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
+                        self.b.switch_to_block(store_blk);
+                        self.b.seal_block(store_blk);
+                        let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let addr = self.b.ins().iadd(base, off);
+                        self.b.ins().istore8(MemFlagsData::new().with_notrap(), v, addr, 0);
+                        self.b.ins().jump(done_blk, &[]);
+                        self.b.switch_to_block(done_blk);
+                        self.b.seal_block(done_blk);
+                    }
+                }
+                IoStmt::If {
+                    cond,
+                    body,
+                    else_body,
+                } => {
+                    let c = self.eval_arg(cond)?;
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    let nz = self.b.ins().icmp(IntCC::NotEqual, c, zero);
+                    let then_blk = self.b.create_block();
+                    let else_blk = self.b.create_block();
+                    let merge_blk = self.b.create_block();
+                    self.b.ins().brif(nz, then_blk, &[], else_blk, &[]);
+
+                    self.b.switch_to_block(then_blk);
+                    self.b.seal_block(then_blk);
+                    let term_then = self.emit_stmts(body)?;
+                    if !term_then {
+                        self.b.ins().jump(merge_blk, &[]);
+                    }
+
+                    self.b.switch_to_block(else_blk);
+                    self.b.seal_block(else_blk);
+                    let term_else = self.emit_stmts(else_body)?;
+                    if !term_else {
+                        self.b.ins().jump(merge_blk, &[]);
+                    }
+
+                    self.b.switch_to_block(merge_blk);
+                    self.b.seal_block(merge_blk);
+                    if term_then && term_else {
+                        return Ok(true);
+                    }
+                }
+                IoStmt::While { cond, body } => {
+                    let header_blk = self.b.create_block();
+                    let body_blk = self.b.create_block();
+                    let exit_blk = self.b.create_block();
+
+                    self.b.ins().jump(header_blk, &[]);
+                    self.b.switch_to_block(header_blk);
+                    let c = self.eval_arg(cond)?;
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    let nz = self.b.ins().icmp(IntCC::NotEqual, c, zero);
+                    self.b.ins().brif(nz, body_blk, &[], exit_blk, &[]);
+
+                    self.b.switch_to_block(body_blk);
+                    self.b.seal_block(body_blk);
+                    self.loop_exits.push(exit_blk);
+                    let term = self.emit_stmts(body)?;
+                    self.loop_exits.pop();
+                    if !term {
+                        self.b.ins().jump(header_blk, &[]);
+                    }
+
+                    self.b.seal_block(header_blk);
+                    self.b.switch_to_block(exit_blk);
+                    self.b.seal_block(exit_blk);
+                }
+                IoStmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                } => {
+                    let sv = self.eval_arg(start)?;
+                    let ev = self.eval_arg(end)?;
+                    let iv = self.vars[var];
+                    self.b.def_var(iv, sv);
+
+                    let header_blk = self.b.create_block();
+                    let body_blk = self.b.create_block();
+                    let exit_blk = self.b.create_block();
+
+                    self.b.ins().jump(header_blk, &[]);
+                    self.b.switch_to_block(header_blk);
+                    let cur = self.b.use_var(iv);
+                    let cond = self.b.ins().icmp(IntCC::SignedLessThan, cur, ev);
+                    self.b.ins().brif(cond, body_blk, &[], exit_blk, &[]);
+
+                    self.b.switch_to_block(body_blk);
+                    self.b.seal_block(body_blk);
+                    self.loop_exits.push(exit_blk);
+                    let term = self.emit_stmts(body)?;
+                    self.loop_exits.pop();
+                    if !term {
+                        let cur2 = self.b.use_var(iv);
+                        let one = self.b.ins().iconst(types::I64, 1);
+                        let next = self.b.ins().iadd(cur2, one);
+                        self.b.def_var(iv, next);
+                        self.b.ins().jump(header_blk, &[]);
+                    }
+
+                    self.b.seal_block(header_blk);
+                    self.b.switch_to_block(exit_blk);
+                    self.b.seal_block(exit_blk);
+                }
+                _ => unreachable!("is_io_native_eligible checked"),
+            }
+        }
+        Ok(false)
+    }
+
+    fn emit_expr(&mut self, expr: &IoExpr) -> Result<ClVal, EvalError> {
+        match expr {
+            IoExpr::Val(a) => self.eval_arg(a),
+            IoExpr::Bin { op, a, b } => {
+                let x = self.eval_arg(a)?;
+                let y = self.eval_arg(b)?;
+                Ok(emit_cl_bin(self.b, *op, x, y))
+            }
+            IoExpr::Un { op, a } => {
+                let x = self.eval_arg(a)?;
+                Ok(emit_cl_un(self.b, *op, x))
+            }
+            IoExpr::Sel { cond, t, f } => {
+                let c = self.eval_arg(cond)?;
+                let tv = self.eval_arg(t)?;
+                let fv = self.eval_arg(f)?;
+                let zero = self.b.ins().iconst(types::I64, 0);
+                let nz = self.b.ins().icmp(IntCC::NotEqual, c, zero);
+                Ok(self.b.ins().select(nz, tv, fv))
+            }
+            IoExpr::BufGetU32 { buf, offset } => {
+                let IoArg::Var(bname) = buf else { unreachable!() };
+                let (slot, size) = self.buf_slots[bname];
+                let off = self.eval_arg(offset)?;
+                let z = self.b.ins().iconst(types::I64, 0);
+                if size < 4 {
+                    return Ok(z);
+                }
+                let max_off = self.b.ins().iconst(types::I64, (size - 4) as i64);
+                let ge0 = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, z);
+                let le_m = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::SignedLessThanOrEqual, off, max_off);
+                let ok = self.b.ins().band(ge0, le_m);
+                let load_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(ok, load_blk, &[], merge_blk, &[z.into()]);
+                self.b.switch_to_block(load_blk);
+                self.b.seal_block(load_blk);
+                let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+                let addr = self.b.ins().iadd(base, off);
+                let v = self.b.ins().uload32(MemFlagsData::new().with_notrap(), addr, 0);
+                self.b.ins().jump(merge_blk, &[v.into()]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                Ok(self.b.block_params(merge_blk)[0])
+            }
+            IoExpr::BufGetU8 { buf, offset } => {
+                let IoArg::Var(bname) = buf else { unreachable!() };
+                let (slot, size) = self.buf_slots[bname];
+                let off = self.eval_arg(offset)?;
+                let z = self.b.ins().iconst(types::I64, 0);
+                if size < 1 {
+                    return Ok(z);
+                }
+                let lim = self.b.ins().iconst(types::I64, size as i64);
+                let ge0 = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, z);
+                let lt = self.b.ins().icmp(IntCC::SignedLessThan, off, lim);
+                let ok = self.b.ins().band(ge0, lt);
+                let load_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(ok, load_blk, &[], merge_blk, &[z.into()]);
+                self.b.switch_to_block(load_blk);
+                self.b.seal_block(load_blk);
+                let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+                let addr = self.b.ins().iadd(base, off);
+                let v = self.b.ins().uload8(types::I64, MemFlagsData::new().with_notrap(), addr, 0);
+                self.b.ins().jump(merge_blk, &[v.into()]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                Ok(self.b.block_params(merge_blk)[0])
+            }
+            IoExpr::PtrReadU8 { ptr, offset } => {
+                let p = self.eval_arg(ptr)?;
+                let off = self.eval_arg(offset)?;
+                let zero = self.b.ins().iconst(types::I64, 0);
+                let p_ok = self.b.ins().icmp(IntCC::NotEqual, p, zero);
+                let off_ok = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, zero);
+                let ok = self.b.ins().band(p_ok, off_ok);
+
+                let load_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b
+                    .ins()
+                    .brif(ok, load_blk, &[], merge_blk, &[zero.into()]);
+
+                self.b.switch_to_block(load_blk);
+                self.b.seal_block(load_blk);
+                let addr_i64 = self.b.ins().iadd(p, off);
+                let addr = if self.ptr_ty == types::I64 {
+                    addr_i64
+                } else {
+                    self.b.ins().ireduce(self.ptr_ty, addr_i64)
+                };
+                let byte = self.b.ins().uload8(types::I64, MemFlagsData::new(), addr, 0);
+                self.b.ins().jump(merge_blk, &[byte.into()]);
+
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                Ok(self.b.block_params(merge_blk)[0])
+            }
+            IoExpr::FnCall { func, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_arg(a)?);
+                }
+                if let Some(cf) = self.checked.get_fn(func)
+                    && is_inlinable_scalar(cf)
+                {
+                    return Ok(emit_scalar_fn_inline(
+                        self.b,
+                        cf,
+                        &vals,
+                        self.checked,
+                        self.fn_refs,
+                        0,
+                    ));
+                }
+                let fref = self.fn_refs[func];
+                let inst = self.b.ins().call(fref, &vals);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::IoCall { func, args } => {
+                let fref = self.io_refs[func];
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_arg(a)?);
+                }
+                let args_ptr = if let Some(slot) = self.call_slot {
+                    for (i, &v) in vals.iter().enumerate() {
+                        self.b.ins().stack_store(self.ptr_ty, v, slot, (i * 8) as i32);
+                    }
+                    self.b.ins().stack_addr(self.ptr_ty, slot, 0)
+                } else {
+                    self.b.ins().iconst(self.ptr_ty, 0)
+                };
+                let inst = self.b.ins().call(fref, &[args_ptr]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            _ => unreachable!("is_io_native_eligible checked"),
+        }
+    }
+}

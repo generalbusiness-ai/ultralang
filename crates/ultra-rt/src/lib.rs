@@ -23,7 +23,8 @@ use ultra_check::{
     StepOutcome, check_all_invs, check_module, exec_tx_on_snapshot, model_check,
 };
 use ultra_ir::{
-    BinaryError, ContentHash, Module, ParseError, StateSchema, load_module_bytes, load_module_path,
+    BinaryError, ContentHash, Module, ParseError, StateSchema, load_module_bytes,
+    load_module_bytes_raw, load_module_path,
 };
 use ultra_jit::{CompileStats, EvalError, UltraJit, Value, runtime_ops};
 
@@ -248,6 +249,22 @@ impl LiveRuntime {
         self.hotswap_module(module, mc_cfg)
     }
 
+    /// Applies a single-file live patch (`fn`/`tx`/`io`/`inv` upsert + additive `state`/`extern`)
+    /// directly onto the currently running module without disturbing other components.
+    pub fn patch_bytes(
+        &mut self,
+        patch_bytes: &[u8],
+        mc_cfg: ModelCheckConfig,
+    ) -> Result<SwapReport, RtError> {
+        let (patch_mod, _) = load_module_bytes_raw(patch_bytes)?;
+        let merged = self
+            .active
+            .module
+            .apply_patch(patch_mod)
+            .map_err(RtError::SchemaMismatch)?;
+        self.hotswap_module(merged, mc_cfg)
+    }
+
     fn hotswap_module(
         &mut self,
         module: Module,
@@ -439,6 +456,11 @@ impl LiveRuntime {
             )));
         }
 
+        // Fast path: 100% Cranelift native machine code for pure-compute `io` routines!
+        if let Some(native_fn) = routine.native {
+            return Ok(native_fn(args.as_ptr()));
+        }
+
         let base = stack.len();
         stack.resize(base + routine.num_slots, 0);
         for (i, &v) in args.iter().enumerate() {
@@ -511,14 +533,36 @@ impl LiveRuntime {
                 }
                 FastStmt::BufSetI32 { buf, offset, val } => {
                     let ptr = resolve_fast_int(*buf, base, stack) as usize;
+                    let off = resolve_fast_int(*offset, base, stack);
+                    if off < 0 {
+                        return Err(RtError::Io(format!("buf_set_i32 negative offset {off}")));
+                    }
                     let v = resolve_fast_int(*val, base, stack) as i32;
-                    buffers.set_i32(ptr, *offset, v)?;
+                    buffers.set_i32(ptr, off as usize, v)?;
                 }
-                FastStmt::If { cond, body } => {
-                    if resolve_fast_int(*cond, base, stack) != 0 {
+                FastStmt::BufSetU8 { buf, offset, val } => {
+                    let ptr = resolve_fast_int(*buf, base, stack) as usize;
+                    let off = resolve_fast_int(*offset, base, stack);
+                    if off < 0 {
+                        return Err(RtError::Io(format!("buf_set_u8 negative offset {off}")));
+                    }
+                    let v = (resolve_fast_int(*val, base, stack) & 0xFF) as u8;
+                    buffers.set_u8(ptr, off as usize, v)?;
+                }
+                FastStmt::If {
+                    cond,
+                    body,
+                    else_body,
+                } => {
+                    let branch = if resolve_fast_int(*cond, base, stack) != 0 {
+                        body
+                    } else {
+                        else_body
+                    };
+                    if !branch.is_empty() {
                         let (v, brk) = self.exec_fast_stmts(
                             prog,
-                            body,
+                            branch,
                             base,
                             stack,
                             buffers,
@@ -753,7 +797,19 @@ impl LiveRuntime {
             FastExpr::BufAlloc { size } => Ok(buffers.alloc(*size)),
             FastExpr::BufGetU32 { buf, offset } => {
                 let ptr = resolve_fast_int(*buf, base, stack) as usize;
-                buffers.get_u32(ptr, *offset)
+                let off = resolve_fast_int(*offset, base, stack);
+                if off < 0 {
+                    return Err(RtError::Io(format!("buf_get_u32 negative offset {off}")));
+                }
+                buffers.get_u32(ptr, off as usize)
+            }
+            FastExpr::BufGetU8 { buf, offset } => {
+                let ptr = resolve_fast_int(*buf, base, stack) as usize;
+                let off = resolve_fast_int(*offset, base, stack);
+                if off < 0 {
+                    return Err(RtError::Io(format!("buf_get_u8 negative offset {off}")));
+                }
+                buffers.get_u8(ptr, off as usize)
             }
             FastExpr::PtrReadU8 { ptr, offset } => {
                 let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;

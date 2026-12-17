@@ -9,7 +9,8 @@ pub mod parser;
 pub mod patch;
 
 pub use binary::{
-    BinaryError, ULTRA_MAGIC, load_module_bytes, load_module_path, pack_module, unpack_module,
+    BinaryError, ULTRA_MAGIC, load_module_bytes, load_module_bytes_raw, load_module_path,
+    pack_module, unpack_module,
 };
 pub use format::format_module;
 pub use hash::ContentHash;
@@ -255,6 +256,8 @@ pub struct TableDef {
     pub name: String,
     pub cap: usize,
     pub cols: usize,
+    #[serde(default)]
+    pub col_names: Vec<String>,
 }
 
 /// Bounded set of fixed-arity i64 tuples.
@@ -304,7 +307,13 @@ pub enum TxOp {
     RegSet { reg: String, val: Arg },
 
     TblHas { table: String, id: Arg },
-    TblGet { table: String, id: Arg, col: usize },
+    TblGet {
+        table: String,
+        id: Arg,
+        col: usize,
+        #[serde(default)]
+        col_name: Option<String>,
+    },
     TblPut { table: String, id: Arg, cols: Vec<Arg> },
     TblDel { table: String, id: Arg },
     TblCount { table: String },
@@ -442,11 +451,18 @@ pub enum IoExpr {
     StepTx { tx: String, args: Vec<IoArg> },
     IoCall { func: String, args: Vec<IoArg> },
     BufAlloc { size: usize },
-    BufGetU32 { buf: IoArg, offset: usize },
+    BufGetU32 { buf: IoArg, offset: IoArg },
+    BufGetU8 { buf: IoArg, offset: IoArg },
     PtrReadU8 { ptr: IoArg, offset: IoArg },
     RegGet { reg: String },
     TblHas { table: String, id: IoArg },
-    TblGet { table: String, id: IoArg, col: usize },
+    TblGet {
+        table: String,
+        id: IoArg,
+        col: usize,
+        #[serde(default)]
+        col_name: Option<String>,
+    },
     TblCount { table: String },
     RelCount { rel: String },
     HotswapPoll,
@@ -458,9 +474,15 @@ pub enum IoStmt {
     Let { name: String, expr: IoExpr },
     Set { name: String, expr: IoExpr },
     Expr(IoExpr),
-    BufSetI32 { buf: IoArg, offset: usize, val: IoArg },
+    BufSetI32 { buf: IoArg, offset: IoArg, val: IoArg },
+    BufSetU8 { buf: IoArg, offset: IoArg, val: IoArg },
     While { cond: IoArg, body: Vec<IoStmt> },
-    If { cond: IoArg, body: Vec<IoStmt> },
+    If {
+        cond: IoArg,
+        body: Vec<IoStmt>,
+        #[serde(default)]
+        else_body: Vec<IoStmt>,
+    },
     ForRange {
         var: String,
         start: IoArg,
@@ -495,20 +517,92 @@ pub struct Module {
 }
 
 impl Module {
-    /// Merges another module file into `self` (used when loading a project directory).
+    /// Merges another module file into `self` (used when loading a multi-file project directory).
+    /// Supports additive `state` merging across files (disjoint regs/tables/rels/queues, or
+    /// identical re-declarations) and deduplicates identical `ext` declarations.
     pub fn merge(&mut self, other: Module) -> Result<(), String> {
-        if let Some(s) = other.state {
-            if self.state.is_some() {
-                return Err("multiple `.ultra` files in directory declare a `state` block".into());
+        if let Some(os) = other.state {
+            if let Some(cur) = &mut self.state {
+                merge_state_additive(cur, os)?;
+            } else {
+                self.state = Some(os);
             }
-            self.state = Some(s);
         }
-        self.externs.extend(other.externs);
+        for ext in other.externs {
+            if let Some(existing) = self.externs.iter().find(|e| e.alias == ext.alias) {
+                if existing != &ext {
+                    return Err(format!(
+                        "conflicting `ext` declaration for `{}` across files",
+                        ext.alias
+                    ));
+                }
+            } else {
+                self.externs.push(ext);
+            }
+        }
         self.fns.extend(other.fns);
         self.txs.extend(other.txs);
         self.invs.extend(other.invs);
         self.ios.extend(other.ios);
         Ok(())
+    }
+
+    /// Applies a single-file live patch onto `self`: additively merges `externs` and `state`,
+    /// and upserts (`replace by name` or `append`) `fns`, `txs`, `invs`, and `ios`.
+    pub fn apply_patch(&self, patch: Module) -> Result<Module, String> {
+        let mut out = self.clone();
+        if let Some(ps) = patch.state {
+            if let Some(cur) = &mut out.state {
+                merge_state_additive(cur, ps)?;
+            } else {
+                out.state = Some(ps);
+            }
+        }
+        for ext in patch.externs {
+            if let Some(existing) = out.externs.iter_mut().find(|e| e.alias == ext.alias) {
+                *existing = ext;
+            } else {
+                out.externs.push(ext);
+            }
+        }
+        for f in patch.fns {
+            if let Some(existing) = out.fns.iter_mut().find(|x| x.name == f.name) {
+                *existing = f;
+            } else {
+                out.fns.push(f);
+            }
+        }
+        for tx in patch.txs {
+            if let Some(existing) = out.txs.iter_mut().find(|x| x.name == tx.name) {
+                *existing = tx;
+            } else {
+                out.txs.push(tx);
+            }
+        }
+        for inv in patch.invs {
+            if let Some(existing) = out.invs.iter_mut().find(|x| x.name == inv.name) {
+                *existing = inv;
+            } else {
+                out.invs.push(inv);
+            }
+        }
+        for io in patch.ios {
+            if let Some(existing) = out.ios.iter_mut().find(|x| x.name == io.name) {
+                *existing = io;
+            } else {
+                out.ios.push(io);
+            }
+        }
+        out.finalize()?;
+        Ok(out)
+    }
+
+    /// Runs post-parse/post-merge resolution:
+    /// 1. Rewrites 0-arg `ext` calls regardless of file ordering.
+    /// 2. Resolves named table columns (`tbl_get enemies eid bx`) to dense column indices.
+    pub fn finalize(&mut self) -> Result<(), String> {
+        self.resolve_zero_arg_externs();
+        self.resolve_named_columns()
     }
 
     /// Rewrites 0-arg `IoExpr::Val(IoArg::Var(name))` statements/expressions to `ExtCall`
@@ -524,6 +618,146 @@ impl Module {
             rewrite_io_stmts(&mut io.body, &ext_names);
         }
     }
+
+    /// Resolves any named `tbl_get` columns (`col_name: Some("bx")`) against `state.tables`.
+    pub fn resolve_named_columns(&mut self) -> Result<(), String> {
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        let lookup = |table: &str, cname: &str| -> Result<usize, String> {
+            let tbl = state
+                .tables
+                .iter()
+                .find(|t| t.name == table)
+                .ok_or_else(|| format!("unknown table `{table}` in `tbl_get`"))?;
+            tbl.col_names
+                .iter()
+                .position(|c| c == cname)
+                .ok_or_else(|| {
+                    if tbl.col_names.is_empty() {
+                        format!(
+                            "table `{table}` has unnamed columns; use index 0..{} or declare named columns",
+                            tbl.cols
+                        )
+                    } else {
+                        format!(
+                            "table `{table}` has no column `{cname}` (valid columns: {})",
+                            tbl.col_names.join(", ")
+                        )
+                    }
+                })
+        };
+
+        for tx in &mut self.txs {
+            for op in &mut tx.ops {
+                if let TxOp::TblGet {
+                    table,
+                    col,
+                    col_name,
+                    ..
+                } = op
+                    && let Some(cname) = col_name.as_deref()
+                {
+                    *col = lookup(table, cname)?;
+                }
+            }
+        }
+        for io in &mut self.ios {
+            resolve_io_col_names(&mut io.body, &lookup)?;
+        }
+        Ok(())
+    }
+}
+
+fn merge_state_additive(cur: &mut StateSchema, other: StateSchema) -> Result<(), String> {
+    if cur.name != other.name {
+        return Err(format!(
+            "conflicting `state` names `{}` vs `{}` across files",
+            cur.name, other.name
+        ));
+    }
+    for r in other.regs {
+        if let Some(ex) = cur.regs.iter().find(|x| x.name == r.name) {
+            if ex.range != r.range || ex.init != r.init {
+                return Err(format!(
+                    "conflicting `reg {}` declaration across files",
+                    r.name
+                ));
+            }
+        } else {
+            cur.regs.push(r);
+        }
+    }
+    for t in other.tables {
+        if let Some(ex) = cur.tables.iter().find(|x| x.name == t.name) {
+            if ex.cap != t.cap || ex.cols != t.cols || (!t.col_names.is_empty() && !ex.col_names.is_empty() && ex.col_names != t.col_names) {
+                return Err(format!(
+                    "conflicting `tbl {}` declaration across files",
+                    t.name
+                ));
+            }
+        } else {
+            cur.tables.push(t);
+        }
+    }
+    for rel in other.rels {
+        if let Some(ex) = cur.rels.iter().find(|x| x.name == rel.name) {
+            if ex.cap != rel.cap || ex.arity != rel.arity {
+                return Err(format!(
+                    "conflicting `rel {}` declaration across files",
+                    rel.name
+                ));
+            }
+        } else {
+            cur.rels.push(rel);
+        }
+    }
+    for q in other.queues {
+        if let Some(ex) = cur.queues.iter().find(|x| x.name == q.name) {
+            if ex.cap != q.cap {
+                return Err(format!(
+                    "conflicting `queue {}` declaration across files",
+                    q.name
+                ));
+            }
+        } else {
+            cur.queues.push(q);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_io_col_names<F>(stmts: &mut [IoStmt], lookup: &F) -> Result<(), String>
+where
+    F: Fn(&str, &str) -> Result<usize, String>,
+{
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+                if let IoExpr::TblGet {
+                    table,
+                    col,
+                    col_name,
+                    ..
+                } = expr
+                    && let Some(cname) = col_name.as_deref()
+                {
+                    *col = lookup(table, cname)?;
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                resolve_io_col_names(body, lookup)?;
+                resolve_io_col_names(else_body, lookup)?;
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => resolve_io_col_names(body, lookup)?,
+            IoStmt::BufSetI32 { .. } | IoStmt::BufSetU8 { .. } | IoStmt::Break => {}
+        }
+    }
+    Ok(())
 }
 
 fn rewrite_io_stmts(stmts: &mut [IoStmt], ext_names: &std::collections::HashSet<&str>) {
@@ -540,11 +774,16 @@ fn rewrite_io_stmts(stmts: &mut [IoStmt], ext_names: &std::collections::HashSet<
                     };
                 }
             }
-            IoStmt::If { body, .. }
-            | IoStmt::While { body, .. }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                rewrite_io_stmts(body, ext_names);
+                rewrite_io_stmts(else_body, ext_names);
+            }
+            IoStmt::While { body, .. }
             | IoStmt::ForRange { body, .. }
             | IoStmt::ForTbl { body, .. } => rewrite_io_stmts(body, ext_names),
-            IoStmt::BufSetI32 { .. } | IoStmt::Break => {}
+            IoStmt::BufSetI32 { .. } | IoStmt::BufSetU8 { .. } | IoStmt::Break => {}
         }
     }
 }

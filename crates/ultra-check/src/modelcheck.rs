@@ -248,7 +248,7 @@ fn exec_tx_inner(
                 let idx = schema.tables.iter().position(|t| t.name == *table).unwrap();
                 i64::from(working.tables[idx].contains_key(&eval_arg(*id, &slots)))
             }
-            TxOp::TblGet { table, id, col } => {
+            TxOp::TblGet { table, id, col, .. } => {
                 let idx = schema.tables.iter().position(|t| t.name == *table).unwrap();
                 working.tables[idx]
                     .get(&eval_arg(*id, &slots))

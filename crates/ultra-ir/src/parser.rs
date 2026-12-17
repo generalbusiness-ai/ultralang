@@ -46,8 +46,11 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
                 continue;
             }
-            let first = trimmed.split_whitespace().next().unwrap_or("");
+            let mut ws = trimmed.split_whitespace();
+            let first = ws.next().unwrap_or("");
+            let is_assign = ws.next() == Some("=");
             if *depth == 0
+                && !is_assign
                 && matches!(
                     first,
                     "end" | "state" | "fn" | "tx" | "inv" | "io" | "extern" | "ext"
@@ -58,9 +61,9 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     continue;
                 }
             } else {
-                if matches!(first, "while" | "if" | "for_range" | "for_tbl") {
+                if !is_assign && matches!(first, "while" | "if" | "for_range" | "for_tbl") {
                     *depth += 1;
-                } else if first == "end" {
+                } else if !is_assign && first == "end" {
                     *depth = depth.saturating_sub(1);
                 }
                 io_lines.push((line_no, raw_line.to_string()));
@@ -77,8 +80,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             continue;
         }
 
-        let first = line.split_whitespace().next().unwrap_or("");
-        match first {
+        let mut ws = line.split_whitespace();
+        let first = ws.next().unwrap_or("");
+        let is_assign = ws.next() == Some("=");
+        match if is_assign { "" } else { first } {
             "extern" => {
                 flush_section(&mut module, &mut section, line_no)?;
                 current_extern_lib = io_parser::parse_extern_lib(raw_line.trim(), line_no)?;
@@ -442,6 +447,36 @@ fn parse_state_item(schema: &mut StateSchema, line: &str, line_no: usize) -> Res
                 name: (*name).to_string(),
                 cap,
                 cols,
+                col_names: Vec::new(),
+            });
+            Ok(())
+        }
+        _ if p.len() >= 5 && p[0] == "tbl" && p[2] == "cap" && line.contains('(') => {
+            let name = p[1];
+            let cap = parse_usize(p[3], line_no, "table cap")?;
+            let (_, after_lparen) = line
+                .split_once('(')
+                .ok_or_else(|| ParseError::new(line_no, "expected `(` for named table columns"))?;
+            let inner = after_lparen
+                .trim()
+                .strip_suffix(')')
+                .ok_or_else(|| ParseError::new(line_no, "missing `)` in table columns"))?
+                .trim();
+            let col_names: Vec<String> = inner
+                .split(',')
+                .map(|c| c.trim().split_once(':').map_or(c.trim(), |(l, _)| l.trim()).to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if col_names.is_empty() {
+                return Err(ParseError::new(line_no, "table must declare at least 1 column"));
+            }
+            let cols = col_names.len();
+            schema.tables.push(TableDef {
+                id: NominalId::from_label("tbl", name),
+                name: name.to_string(),
+                cap,
+                cols,
+                col_names,
             });
             Ok(())
         }
@@ -505,6 +540,10 @@ fn parse_fn_op_inner(
     env: &HashMap<String, ValRef>,
     line_no: usize,
 ) -> Result<Op, ParseError> {
+    if p.len() == 1 {
+        // Bare variable / literal shorthand for `id <val>` (e.g. final return value `v` or `0`).
+        return Ok(Op::Id(parse_arg(env, p[0], line_no)?));
+    }
     let op = p[0];
     if let Some(bin) = parse_binop(op) {
         expect_arity(p, 3, line_no)?;
@@ -799,6 +838,14 @@ fn parse_tx_op_inner(
     env: &HashMap<String, ValRef>,
     line_no: usize,
 ) -> Result<TxOp, ParseError> {
+    if p.len() == 1
+        && !matches!(
+            p[0],
+            "reg_get" | "tbl_count" | "rel_count" | "q_len" | "q_full" | "q_peek" | "q_pop"
+        )
+    {
+        return Ok(TxOp::Id(parse_arg(env, p[0], line_no)?));
+    }
     let op = p[0];
     if let Some(bin) = parse_binop(op) {
         expect_arity(p, 3, line_no)?;
@@ -850,10 +897,15 @@ fn parse_tx_op_inner(
         }
         "tbl_get" => {
             expect_arity(p, 4, line_no)?;
+            let (col, col_name) = match p[3].parse::<usize>() {
+                Ok(idx) => (idx, None),
+                Err(_) => (0, Some(p[3].to_string())),
+            };
             Ok(TxOp::TblGet {
                 table: p[1].to_string(),
                 id: parse_arg(env, p[2], line_no)?,
-                col: parse_usize(p[3], line_no, "tbl_get col")?,
+                col,
+                col_name,
             })
         }
         "tbl_put" => {

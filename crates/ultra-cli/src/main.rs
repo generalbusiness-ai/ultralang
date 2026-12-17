@@ -9,7 +9,8 @@ use std::process;
 use std::time::Instant;
 use ultra_check::{ModelCheckConfig, check_module, model_check};
 use ultra_ir::{
-    ULTRA_MAGIC, format_module, load_module_bytes, load_module_path, pack_module, unpack_module,
+    ULTRA_MAGIC, format_module, load_module_bytes, load_module_bytes_raw, load_module_path,
+    pack_module, unpack_module,
 };
 use ultra_jit::{UltraJit, Value};
 use ultra_rt::LiveRuntime;
@@ -337,30 +338,72 @@ fn cmd_inspect(args: &[String]) {
 
 fn cmd_swap(args: &[String]) {
     if args.len() < 2 {
-        eprintln!("usage: ultra swap <pid | sock_path> <file.ultra | dir>");
+        eprintln!("usage: ultra swap <pid | sock_path> <file.ultra | dir> [--patch | --replace]");
         process::exit(2);
     }
     let sock = resolve_target_sock(&args[0]);
     let in_path = Path::new(&args[1]);
-    let (module, _) = load_module_path(in_path).unwrap_or_else(|e| {
-        eprintln!("ERR load `{}`: {e}", args[1]);
-        process::exit(1);
-    });
-    let checked = check_module(module).unwrap_or_else(|e| {
-        eprintln!("ERR check: {e}");
-        process::exit(1);
-    });
-    let packed = pack_module(&checked.module).unwrap_or_else(|e| {
-        eprintln!("ERR pack: {e}");
-        process::exit(1);
-    });
-    let resp = send_control_req(
-        &sock,
-        &ControlReq::Swap {
-            packed_hex: encode_hex(&packed),
-        },
-    )
-    .unwrap_or_else(|e| {
+    let force_patch = args.iter().any(|a| a == "--patch");
+    let force_replace = args.iter().any(|a| a == "--replace");
+
+    let use_patch = if force_patch {
+        true
+    } else if force_replace || in_path.is_dir() {
+        false
+    } else {
+        // Single file: auto-patch if it's a component file (does not define `io main`).
+        let bytes = fs::read(in_path).unwrap_or_else(|e| {
+            eprintln!("ERR read `{}`: {e}", args[1]);
+            process::exit(1);
+        });
+        let (part, _) = load_module_bytes_raw(&bytes).unwrap_or_else(|e| {
+            eprintln!("ERR parse `{}`: {e}", args[1]);
+            process::exit(1);
+        });
+        !part.ios.iter().any(|io| io.name == "main")
+    };
+
+    let (req, mode_label) = if use_patch {
+        let bytes = fs::read(in_path).unwrap_or_else(|e| {
+            eprintln!("ERR read `{}`: {e}", args[1]);
+            process::exit(1);
+        });
+        let (part, _) = load_module_bytes_raw(&bytes).unwrap_or_else(|e| {
+            eprintln!("ERR parse `{}`: {e}", args[1]);
+            process::exit(1);
+        });
+        let packed = pack_module(&part).unwrap_or_else(|e| {
+            eprintln!("ERR pack patch: {e}");
+            process::exit(1);
+        });
+        (
+            ControlReq::Patch {
+                packed_hex: encode_hex(&packed),
+            },
+            "patched",
+        )
+    } else {
+        let (module, _) = load_module_path(in_path).unwrap_or_else(|e| {
+            eprintln!("ERR load `{}`: {e}", args[1]);
+            process::exit(1);
+        });
+        let checked = check_module(module).unwrap_or_else(|e| {
+            eprintln!("ERR check: {e}");
+            process::exit(1);
+        });
+        let packed = pack_module(&checked.module).unwrap_or_else(|e| {
+            eprintln!("ERR pack: {e}");
+            process::exit(1);
+        });
+        (
+            ControlReq::Swap {
+                packed_hex: encode_hex(&packed),
+            },
+            "swapped",
+        )
+    };
+
+    let resp = send_control_req(&sock, &req).unwrap_or_else(|e| {
         eprintln!("ERR swap: {e}");
         process::exit(1);
     });
@@ -369,7 +412,7 @@ fn cmd_swap(args: &[String]) {
         process::exit(1);
     }
     println!(
-        "OK swapped pid={} epoch={} {} (mc:{} states, {}us)",
+        "OK {mode_label} pid={} epoch={} {} (mc:{} states, {}us)",
         resp.pid.unwrap_or(0),
         resp.epoch.unwrap_or(0),
         resp.hash.unwrap_or_default(),
@@ -557,16 +600,61 @@ fn cmd_build(args: &[String]) {
 }
 
 fn cmd_check(args: &[String]) {
-    let Some(path) = args.first() else {
-        eprintln!("usage: ultra check <file.ultra | dir>");
+    let mut against: Option<String> = None;
+    let mut path_arg: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--against" && i + 1 < args.len() {
+            against = Some(args[i + 1].clone());
+            i += 2;
+        } else {
+            path_arg = Some(&args[i]);
+            i += 1;
+        }
+    }
+    let Some(path) = path_arg else {
+        eprintln!("usage: ultra check [--against <pid|sock>] <file.ultra | dir>");
         process::exit(2);
     };
     let start = Instant::now();
-    let (module, is_bin) = match load_module_path(Path::new(path)) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("ERR load `{path}`: {e}");
+    let (module, is_bin) = if let Some(target) = against {
+        let sock = resolve_target_sock(&target);
+        let resp = send_control_req(&sock, &ControlReq::Pull).unwrap_or_else(|e| {
+            eprintln!("ERR pull live `{target}`: {e}");
             process::exit(1);
+        });
+        if !resp.ok {
+            eprintln!("ERR pull live: {}", resp.error.unwrap_or_default());
+            process::exit(1);
+        }
+        let base_bytes = decode_hex(&resp.packed_hex.unwrap_or_default()).unwrap_or_else(|e| {
+            eprintln!("ERR decode live module: {e}");
+            process::exit(1);
+        });
+        let (base_mod, _) = load_module_bytes(&base_bytes).unwrap_or_else(|e| {
+            eprintln!("ERR load live module: {e}");
+            process::exit(1);
+        });
+        let patch_raw = fs::read(path).unwrap_or_else(|e| {
+            eprintln!("ERR read `{path}`: {e}");
+            process::exit(1);
+        });
+        let (patch_mod, is_b) = load_module_bytes_raw(&patch_raw).unwrap_or_else(|e| {
+            eprintln!("ERR parse `{path}`: {e}");
+            process::exit(1);
+        });
+        let merged = base_mod.apply_patch(patch_mod).unwrap_or_else(|e| {
+            eprintln!("ERR patch `{path}` against `{target}`: {e}");
+            process::exit(1);
+        });
+        (merged, is_b)
+    } else {
+        match load_module_path(Path::new(path)) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("ERR load `{path}`: {e}");
+                process::exit(1);
+            }
         }
     };
     let hash = module.content_hash();

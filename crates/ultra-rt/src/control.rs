@@ -19,6 +19,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 pub enum ControlReq {
     Inspect,
     Swap { packed_hex: String },
+    Patch { packed_hex: String },
     Rollback,
     Pull,
 }
@@ -239,6 +240,45 @@ fn handle_client(stream: UnixStream, rt: &mut LiveRuntime) -> bool {
                 }
                 Err(e) => {
                     eprintln!("[ultra live-swap] REJECTED (kept epoch {}): {e}", rt.epoch());
+                    ControlResp::err(e.to_string())
+                }
+            },
+            Err(e) => ControlResp::err(format!("invalid packed_hex: {e}")),
+        },
+        Ok(ControlReq::Patch { packed_hex }) => match decode_hex(&packed_hex) {
+            Ok(bytes) => match rt.patch_bytes(&bytes, ModelCheckConfig::default()) {
+                Ok(rep) => {
+                    swapped = true;
+                    eprintln!(
+                        "[ultra live-patch] OK epoch={} {} -> {} (mc:{} states, {}us)",
+                        rep.epoch,
+                        rep.prev_hash.as_deref().unwrap_or("none"),
+                        rep.new_hash,
+                        rep.model_check.states_explored,
+                        rep.total_us
+                    );
+                    ControlResp {
+                        ok: true,
+                        error: None,
+                        pid: Some(std::process::id()),
+                        epoch: Some(rep.epoch),
+                        hash: Some(rep.new_hash),
+                        state: rt.state_summary(),
+                        fns: None,
+                        txs: None,
+                        invs: None,
+                        ios: None,
+                        packed_hex: None,
+                        source: None,
+                        swap_us: Some(rep.total_us),
+                        states_explored: Some(rep.model_check.states_explored),
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[ultra live-patch] REJECTED (kept epoch {}): {e}",
+                        rt.epoch()
+                    );
                     ControlResp::err(e.to_string())
                 }
             },

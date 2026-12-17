@@ -116,7 +116,17 @@ fn format_state(out: &mut String, s: &StateSchema) {
         let _ = writeln!(out, "reg {} {} {}", r.name, r.range, r.init);
     }
     for t in &s.tables {
-        let _ = writeln!(out, "tbl {} cap {} cols {}", t.name, t.cap, t.cols);
+        if t.col_names.is_empty() {
+            let _ = writeln!(out, "tbl {} cap {} cols {}", t.name, t.cap, t.cols);
+        } else {
+            let _ = writeln!(
+                out,
+                "tbl {} cap {} ({})",
+                t.name,
+                t.cap,
+                t.col_names.join(", ")
+            );
+        }
     }
     for r in &s.rels {
         let _ = writeln!(out, "rel {} cap {} arity {}", r.name, r.cap, r.arity);
@@ -406,8 +416,17 @@ fn format_tx_op(out: &mut String, op: &TxOp) {
         TxOp::TblHas { table, id } => {
             let _ = writeln!(out, "tbl_has {table} {id}");
         }
-        TxOp::TblGet { table, id, col } => {
-            let _ = writeln!(out, "tbl_get {table} {id} {col}");
+        TxOp::TblGet {
+            table,
+            id,
+            col,
+            col_name,
+        } => {
+            if let Some(cn) = col_name {
+                let _ = writeln!(out, "tbl_get {table} {id} {cn}");
+            } else {
+                let _ = writeln!(out, "tbl_get {table} {id} {col}");
+            }
         }
         TxOp::TblPut { table, id, cols } => {
             let _ = writeln!(out, "tbl_put {table} {id} {}", join_args(cols));
@@ -486,8 +505,18 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
             IoStmt::BufSetI32 { buf, offset, val } => {
                 let _ = writeln!(
                     out,
-                    "{pad}buf_set_i32 {} {offset} {}",
+                    "{pad}buf_set_i32 {} {} {}",
                     fmt_io_arg(buf),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::BufSetU8 { buf, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}buf_set_u8 {} {} {}",
+                    fmt_io_arg(buf),
+                    fmt_io_arg(offset),
                     fmt_io_arg(val)
                 );
             }
@@ -496,9 +525,17 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
                 format_io_stmts(out, body, indent + 1);
                 let _ = writeln!(out, "{pad}end");
             }
-            IoStmt::If { cond, body } => {
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
                 let _ = writeln!(out, "{pad}if {}", fmt_io_arg(cond));
                 format_io_stmts(out, body, indent + 1);
+                if !else_body.is_empty() {
+                    let _ = writeln!(out, "{pad}else");
+                    format_io_stmts(out, else_body, indent + 1);
+                }
                 let _ = writeln!(out, "{pad}end");
             }
             IoStmt::ForRange {
@@ -590,13 +627,29 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             }
         }
         IoExpr::BufAlloc { size } => format!("buf_alloc {size}"),
-        IoExpr::BufGetU32 { buf, offset } => format!("buf_get_u32 {} {offset}", fmt_io_arg(buf)),
+        IoExpr::BufGetU32 { buf, offset } => {
+            format!("buf_get_u32 {} {}", fmt_io_arg(buf), fmt_io_arg(offset))
+        }
+        IoExpr::BufGetU8 { buf, offset } => {
+            format!("buf_get_u8 {} {}", fmt_io_arg(buf), fmt_io_arg(offset))
+        }
         IoExpr::PtrReadU8 { ptr, offset } => {
             format!("ptr_read_u8 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
         }
         IoExpr::RegGet { reg } => format!("reg_get {reg}"),
         IoExpr::TblHas { table, id } => format!("tbl_has {table} {}", fmt_io_arg(id)),
-        IoExpr::TblGet { table, id, col } => format!("tbl_get {table} {} {col}", fmt_io_arg(id)),
+        IoExpr::TblGet {
+            table,
+            id,
+            col,
+            col_name,
+        } => {
+            if let Some(cn) = col_name {
+                format!("tbl_get {table} {} {cn}", fmt_io_arg(id))
+            } else {
+                format!("tbl_get {table} {} {col}", fmt_io_arg(id))
+            }
+        }
         IoExpr::TblCount { table } => format!("tbl_count {table}"),
         IoExpr::RelCount { rel } => format!("rel_count {rel}"),
         IoExpr::HotswapPoll => "hotswap_poll".into(),

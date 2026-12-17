@@ -367,3 +367,155 @@ end
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ergonomics_named_cols_buf_u8_if_else_and_single_file_live_patch() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_ergo_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Test:
+    // 1. Keyword-named local binding `inv = ...` in fn & io
+    // 2. Bare trailing var `res` in fn
+    // 3. Named table columns `tbl items cap 8 (kind, val)` + `tbl_get items 0 val`
+    // 4. `if eq ... else ... end` + `buf_set_u8`/`buf_get_u8` with dynamic offsets
+    // 5. Additive multi-file `state` + single-file live patch (`ultra swap <sock> patch.ultra`)
+    let base_src = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext usleep (us:u32) -> i32
+
+state App
+reg acc 0..1000 0
+tbl items cap 8 (kind, val)
+inv acc_ok reg_bound acc >= 0
+
+fn invert_bits (x:i64) -> i64
+inv = xor x -1
+res = xor inv -1
+res
+
+tx PUT_ITEM (id:0..7, k:0..9, v:0..100)
+tbl_put items id k v
+
+tx SET_ACC (v:0..1000)
+reg_set acc v
+
+io compute_once ()
+buf = buf_alloc 16
+for_range i 0 4
+  v = add i 10
+  buf_set_u8 buf i v
+end
+b2 = buf_get_u8 buf 2
+inv = call invert_bits b2
+if eq inv 12
+  step PUT_ITEM 0 1 77
+else
+  step PUT_ITEM 0 1 1
+end
+got = tbl_get items 0 val
+step SET_ACC got
+
+io main ()
+running = 1
+while running
+  hotswap_poll
+  io_call compute_once
+  usleep 10000
+end
+"#;
+
+    // Single-file component patch: adds a NEW reg to `state App` additively and replaces ONLY
+    // `compute_once` (no `io main`!) — must auto-patch without disturbing `main`!
+    let patch_src = r#"
+state App
+reg patched 0..1 0
+
+tx MARK_PATCHED ()
+reg_set patched 1
+
+io compute_once ()
+step MARK_PATCHED
+step SET_ACC 555
+"#;
+
+    let base_path = tmp.join("base.ultra");
+    let patch_path = tmp.join("patch.ultra");
+    let exe = tmp.join("app_ergo");
+    let sock = tmp.join("app_ergo.sock");
+    std::fs::write(&base_path, base_src).unwrap();
+    std::fs::write(&patch_path, patch_src).unwrap();
+
+    let b = Command::new(bin)
+        .args(["build", base_path.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "build ergo failed: {}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+
+    let mut child = Command::new(&exe)
+        .args(["--live", sock.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..60 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(sock.exists());
+
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let insp1 = Command::new(bin)
+        .args(["inspect", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s1 = String::from_utf8_lossy(&insp1.stdout);
+    assert!(s1.contains("acc=77"), "expected acc=77 from named col + buf_u8 + if/else, got: {s1}");
+
+    // Check single component patch against live process (`ultra check --against <sock> patch.ultra`)
+    let chk = Command::new(bin)
+        .args(["check", "--against", sock.to_str().unwrap(), patch_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check --against failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // Live single-file patch swap (`ultra swap <sock> patch.ultra` auto-detects component patch!)
+    let sw = Command::new(bin)
+        .args(["swap", sock.to_str().unwrap(), patch_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let sw_s = String::from_utf8_lossy(&sw.stdout);
+    assert!(
+        sw.status.success() && sw_s.contains("OK patched"),
+        "single-file live patch failed: {sw_s} {}",
+        String::from_utf8_lossy(&sw.stderr)
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let insp2 = Command::new(bin)
+        .args(["inspect", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s2 = String::from_utf8_lossy(&insp2.stdout);
+    assert!(
+        s2.contains("acc=555") && s2.contains("patched=1"),
+        "expected live patched state acc=555 & patched=1, got: {s2}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

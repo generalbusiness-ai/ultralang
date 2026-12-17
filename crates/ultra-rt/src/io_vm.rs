@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use ultra_check::CheckedModule;
 use ultra_ir::{BinOp, FfiTy, IoArg, IoDef, IoExpr, IoStmt, UnOp};
-use ultra_jit::{NativeScalarFn, UltraJit};
+use ultra_jit::{NativeIoFn, NativeScalarFn, UltraJit};
 
 #[derive(Debug, Clone, Copy)]
 pub enum FastArg {
@@ -63,7 +63,11 @@ pub enum FastExpr {
     },
     BufGetU32 {
         buf: FastArg,
-        offset: usize,
+        offset: FastArg,
+    },
+    BufGetU8 {
+        buf: FastArg,
+        offset: FastArg,
     },
     PtrReadU8 {
         ptr: FastArg,
@@ -99,12 +103,18 @@ pub enum FastStmt {
     Expr(FastExpr),
     BufSetI32 {
         buf: FastArg,
-        offset: usize,
+        offset: FastArg,
+        val: FastArg,
+    },
+    BufSetU8 {
+        buf: FastArg,
+        offset: FastArg,
         val: FastArg,
     },
     If {
         cond: FastArg,
         body: Vec<FastStmt>,
+        else_body: Vec<FastStmt>,
     },
     While {
         cond: FastArg,
@@ -130,6 +140,8 @@ pub struct CompiledIoFn {
     pub param_count: usize,
     pub num_slots: usize,
     pub body: Vec<FastStmt>,
+    /// Native Cranelift machine code for eligible pure-compute `io` routines.
+    pub native: Option<NativeIoFn>,
 }
 
 #[derive(Debug)]
@@ -173,8 +185,9 @@ impl CompiledIoProgram {
         let mut cstrings: Vec<CString> = Vec::new();
         let mut routines = Vec::with_capacity(checked.module.ios.len());
 
+        let mod_hash = checked.module.content_hash();
         for io_def in &checked.module.ios {
-            let compiled = compile_io_def(
+            let mut compiled = compile_io_def(
                 io_def,
                 checked,
                 jit,
@@ -183,6 +196,7 @@ impl CompiledIoProgram {
                 &tx_name_to_idx,
                 &mut cstrings,
             )?;
+            compiled.native = jit.get_native_io(mod_hash, &io_def.name);
             routines.push(compiled);
         }
 
@@ -277,14 +291,30 @@ impl<'a> SlotCompiler<'a> {
                 IoStmt::BufSetI32 { buf, offset, val } => {
                     out.push(FastStmt::BufSetI32 {
                         buf: self.resolve_int_arg(buf)?,
-                        offset: *offset,
+                        offset: self.resolve_int_arg(offset)?,
                         val: self.resolve_int_arg(val)?,
                     });
                 }
-                IoStmt::If { cond, body } => {
+                IoStmt::BufSetU8 { buf, offset, val } => {
+                    out.push(FastStmt::BufSetU8 {
+                        buf: self.resolve_int_arg(buf)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::If {
+                    cond,
+                    body,
+                    else_body,
+                } => {
                     let c = self.resolve_int_arg(cond)?;
                     let b = self.compile_stmts(body)?;
-                    out.push(FastStmt::If { cond: c, body: b });
+                    let eb = self.compile_stmts(else_body)?;
+                    out.push(FastStmt::If {
+                        cond: c,
+                        body: b,
+                        else_body: eb,
+                    });
                 }
                 IoStmt::While { cond, body } => {
                     let c = self.resolve_int_arg(cond)?;
@@ -375,7 +405,7 @@ impl<'a> SlotCompiler<'a> {
                     .checked
                     .get_fn(func)
                     .ok_or_else(|| RtError::Io(format!("unknown fn `{func}`")))?;
-                let native = self.jit.get_native_scalar(f.def.content_hash());
+                let native = self.jit.get_native_scalar(f.content_hash);
                 let mut fargs = Vec::with_capacity(args.len());
                 for a in args {
                     fargs.push(self.resolve_int_arg(a)?);
@@ -419,7 +449,11 @@ impl<'a> SlotCompiler<'a> {
             IoExpr::BufAlloc { size } => Ok(FastExpr::BufAlloc { size: *size }),
             IoExpr::BufGetU32 { buf, offset } => Ok(FastExpr::BufGetU32 {
                 buf: self.resolve_int_arg(buf)?,
-                offset: *offset,
+                offset: self.resolve_int_arg(offset)?,
+            }),
+            IoExpr::BufGetU8 { buf, offset } => Ok(FastExpr::BufGetU8 {
+                buf: self.resolve_int_arg(buf)?,
+                offset: self.resolve_int_arg(offset)?,
             }),
             IoExpr::PtrReadU8 { ptr, offset } => Ok(FastExpr::PtrReadU8 {
                 ptr: self.resolve_int_arg(ptr)?,
@@ -456,7 +490,7 @@ impl<'a> SlotCompiler<'a> {
                     id: self.resolve_int_arg(id)?,
                 })
             }
-            IoExpr::TblGet { table, id, col } => {
+            IoExpr::TblGet { table, id, col, .. } => {
                 let schema = self
                     .checked
                     .module
@@ -535,6 +569,7 @@ fn compile_io_def(
         param_count: io_def.params.len(),
         num_slots: compiler.next_slot as usize,
         body,
+        native: None,
     })
 }
 
@@ -595,6 +630,37 @@ impl BufPool {
         }
         buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
         Ok(())
+    }
+
+    #[inline]
+    pub fn set_u8(&mut self, ptr: usize, offset: usize, val: u8) -> Result<(), RtError> {
+        let idx = self
+            .find_idx(ptr)
+            .ok_or_else(|| RtError::Io("buf_set_u8: unknown buffer handle".into()))?;
+        let buf = &mut self.buffers[idx];
+        if offset >= buf.len() {
+            return Err(RtError::Io(format!(
+                "buf_set_u8 offset {offset} out of bounds for len {}",
+                buf.len()
+            )));
+        }
+        buf[offset] = val;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn get_u8(&mut self, ptr: usize, offset: usize) -> Result<i64, RtError> {
+        let idx = self
+            .find_idx(ptr)
+            .ok_or_else(|| RtError::Io("buf_get_u8: unknown buffer handle".into()))?;
+        let buf = &self.buffers[idx];
+        if offset >= buf.len() {
+            return Err(RtError::Io(format!(
+                "buf_get_u8 offset {offset} out of bounds for len {}",
+                buf.len()
+            )));
+        }
+        Ok(i64::from(buf[offset]))
     }
 
     #[inline]

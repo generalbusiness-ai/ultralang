@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use thiserror::Error;
 use ultra_ir::{
-    Arg, BinOp, CountTarget, Dim, ExtFnDef, FnDef, Interval, InvKind, IoDef, IoExpr, IoStmt,
-    Module, Op, RegRhs, StateSchema, TxDef, TxOp, Ty, UnOp,
+    Arg, BinOp, ContentHash, CountTarget, Dim, ExtFnDef, FnDef, Interval, InvKind, IoDef, IoExpr,
+    IoStmt, Module, Op, RegRhs, StateSchema, TxDef, TxOp, Ty, UnOp,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -39,6 +39,7 @@ pub enum CheckError {
 #[derive(Debug, Clone)]
 pub struct CheckedFn {
     pub def: FnDef,
+    pub content_hash: ContentHash,
     pub slot_types: Vec<Ty>,
 }
 
@@ -164,10 +165,16 @@ fn check_io_stmts(
             IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
                 check_io_expr(expr, state, ext_sigs, fn_sigs, tx_sigs, io_sigs).map_err(err)?;
             }
-            IoStmt::BufSetI32 { .. } | IoStmt::Break => {}
-            IoStmt::While { body, .. }
-            | IoStmt::If { body, .. }
-            | IoStmt::ForRange { body, .. } => {
+            IoStmt::BufSetI32 { .. } | IoStmt::BufSetU8 { .. } | IoStmt::Break => {}
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                check_io_stmts(io_name, body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs)?;
+                check_io_stmts(
+                    io_name, else_body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs,
+                )?;
+            }
+            IoStmt::While { body, .. } | IoStmt::ForRange { body, .. } => {
                 check_io_stmts(io_name, body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs)?;
             }
             IoStmt::ForTbl { table, body, .. } => {
@@ -249,6 +256,7 @@ fn check_io_expr(
         | IoExpr::Sel { .. }
         | IoExpr::BufAlloc { .. }
         | IoExpr::BufGetU32 { .. }
+        | IoExpr::BufGetU8 { .. }
         | IoExpr::PtrReadU8 { .. }
         | IoExpr::HotswapPoll => {}
     }
@@ -284,6 +292,7 @@ fn check_fn(f: &FnDef, fn_sigs: &HashMap<String, (&[Ty], &Ty)>) -> Result<Checke
     }
 
     Ok(CheckedFn {
+        content_hash: f.content_hash(),
         def: f.clone(),
         slot_types: slots,
     })
@@ -818,7 +827,7 @@ fn check_tx_op(
             let _ = resolve_tx_arg(*id, slots)?;
             Ok(Interval::BOOL)
         }
-        TxOp::TblGet { table, id, col } => {
+        TxOp::TblGet { table, id, col, .. } => {
             let t = find_table(state, table)?;
             if *col >= t.cols {
                 return Err(format!(
