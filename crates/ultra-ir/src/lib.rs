@@ -455,6 +455,8 @@ pub enum IoExpr {
     BufGetI64 { buf: IoArg, offset: IoArg },
     BufGetU8 { buf: IoArg, offset: IoArg },
     PtrReadU8 { ptr: IoArg, offset: IoArg },
+    PtrReadI32 { ptr: IoArg, offset: IoArg },
+    PtrReadI64 { ptr: IoArg, offset: IoArg },
     RegGet { reg: String },
     TblHas { table: String, id: IoArg },
     TblGet {

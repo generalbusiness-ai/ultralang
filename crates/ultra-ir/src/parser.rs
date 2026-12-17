@@ -1164,6 +1164,12 @@ fn parse_arg(
             .parse()
             .map_err(|_| ParseError::new(line_no, format!("invalid ref `{s}`")))?;
         Ok(Arg::Ref(ValRef(idx)))
+    } else if let Some(ch_res) = io_parser::parse_char_literal(s, line_no) {
+        Ok(Arg::Lit(ch_res?))
+    } else if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        let v = u64::from_str_radix(hex, 16)
+            .map_err(|_| ParseError::new(line_no, format!("invalid hex literal `{s}`")))?;
+        Ok(Arg::Lit(v as i64))
     } else if let Ok(v) = s.parse::<i64>() {
         Ok(Arg::Lit(v))
     } else if let Some(slot) = env.get(s) {

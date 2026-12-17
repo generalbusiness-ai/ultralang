@@ -77,6 +77,14 @@ pub enum FastExpr {
         ptr: FastArg,
         offset: FastArg,
     },
+    PtrReadI32 {
+        ptr: FastArg,
+        offset: FastArg,
+    },
+    PtrReadI64 {
+        ptr: FastArg,
+        offset: FastArg,
+    },
     RegGet {
         reg_idx: usize,
     },
@@ -476,6 +484,14 @@ impl<'a> SlotCompiler<'a> {
                 offset: self.resolve_int_arg(offset)?,
             }),
             IoExpr::PtrReadU8 { ptr, offset } => Ok(FastExpr::PtrReadU8 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+            }),
+            IoExpr::PtrReadI32 { ptr, offset } => Ok(FastExpr::PtrReadI32 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+            }),
+            IoExpr::PtrReadI64 { ptr, offset } => Ok(FastExpr::PtrReadI64 {
                 ptr: self.resolve_int_arg(ptr)?,
                 offset: self.resolve_int_arg(offset)?,
             }),

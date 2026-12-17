@@ -53,6 +53,28 @@ pub fn tokenize_io_line(raw: &str) -> Result<Vec<String>, String> {
                 return Err("unterminated string literal".into());
             }
             tokens.push(s);
+        } else if ch == '\'' {
+            chars.next();
+            let mut s = String::from("'");
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    s.push('\\');
+                    if let Some(esc) = chars.next() {
+                        s.push(esc);
+                    }
+                } else if c == '\'' {
+                    s.push('\'');
+                    closed = true;
+                    break;
+                } else {
+                    s.push(c);
+                }
+            }
+            if !closed {
+                return Err("unterminated char literal".into());
+            }
+            tokens.push(s);
         } else {
             let mut word = String::new();
             while let Some(&c) = chars.peek() {
@@ -218,17 +240,68 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
     })
 }
 
+#[derive(Debug)]
+enum BlockTerm {
+    End,
+    Else,
+    Elif(usize, Vec<String>),
+}
+
 /// Parses an indented/structured block of `io` statements from collected `(line_no, raw_line)` pairs.
 pub fn parse_io_block(lines: &[(usize, String)]) -> Result<Vec<IoStmt>, ParseError> {
     let mut pos = 0;
     let mut tmp_counter = 0usize;
-    let (stmts, hit_else) = parse_io_stmts_until(lines, &mut pos, false, false, &mut tmp_counter)?;
-    if hit_else {
+    let (stmts, term) = parse_io_stmts_until(lines, &mut pos, false, false, &mut tmp_counter)?;
+    if !matches!(term, BlockTerm::End) {
         return Err(ParseError {
             line: lines.last().map_or(1, |(l, _)| *l),
-            message: "unexpected `else` without matching `if`".into(),
+            message: "unexpected `else`/`elif` without matching `if`".into(),
         });
     }
+    Ok(stmts)
+}
+
+fn parse_if_chain(
+    cond_toks: &[String],
+    line_no: usize,
+    lines: &[(usize, String)],
+    pos: &mut usize,
+    tmp_counter: &mut usize,
+) -> Result<Vec<IoStmt>, ParseError> {
+    let mut stmts = Vec::new();
+    let cond = if cond_toks.len() == 1 {
+        parse_io_arg(&cond_toks[0], line_no)?
+    } else if cond_toks.len() == 2 || cond_toks.len() == 3 {
+        let cond_expr = parse_io_expr(cond_toks, line_no)?;
+        let tmp_name = format!("__cond_{}", *tmp_counter);
+        *tmp_counter += 1;
+        stmts.push(IoStmt::Let {
+            name: tmp_name.clone(),
+            expr: cond_expr,
+        });
+        IoArg::Var(tmp_name)
+    } else {
+        return Err(ParseError {
+            line: line_no,
+            message: "if/elif expects: if <cond> or if <op> <a> [<b>]".into(),
+        });
+    };
+    let (body, term) = parse_io_stmts_until(lines, pos, true, true, tmp_counter)?;
+    let else_body = match term {
+        BlockTerm::End => Vec::new(),
+        BlockTerm::Else => {
+            let (eb, _) = parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
+            eb
+        }
+        BlockTerm::Elif(elif_line, elif_toks) => {
+            parse_if_chain(&elif_toks, elif_line, lines, pos, tmp_counter)?
+        }
+    };
+    stmts.push(IoStmt::If {
+        cond,
+        body,
+        else_body,
+    });
     Ok(stmts)
 }
 
@@ -238,7 +311,7 @@ fn parse_io_stmts_until(
     expect_end: bool,
     allow_else: bool,
     tmp_counter: &mut usize,
-) -> Result<(Vec<IoStmt>, bool), ParseError> {
+) -> Result<(Vec<IoStmt>, BlockTerm), ParseError> {
     let mut out = Vec::new();
     while *pos < lines.len() {
         let (line_no, raw) = &lines[*pos];
@@ -254,18 +327,42 @@ fn parse_io_stmts_until(
         let is_assign = toks.len() >= 3 && toks[1] == "=";
         if !is_assign && head == "end" {
             if expect_end {
-                return Ok((out, false));
+                return Ok((out, BlockTerm::End));
             }
             continue;
         }
         if !is_assign && head == "else" {
-            if allow_else {
-                return Ok((out, true));
+            if !allow_else {
+                return Err(ParseError {
+                    line: *line_no,
+                    message: "unexpected `else` without matching `if`".into(),
+                });
+            }
+            if toks.len() == 1 {
+                return Ok((out, BlockTerm::Else));
+            }
+            if toks.len() >= 3 && toks[1] == "if" {
+                return Ok((out, BlockTerm::Elif(*line_no, toks[2..].to_vec())));
             }
             return Err(ParseError {
                 line: *line_no,
-                message: "unexpected `else` without matching `if`".into(),
+                message: "expected `else` or `else if <cond>`".into(),
             });
+        }
+        if !is_assign && head == "elif" {
+            if !allow_else {
+                return Err(ParseError {
+                    line: *line_no,
+                    message: "unexpected `elif` without matching `if`".into(),
+                });
+            }
+            if toks.len() < 2 {
+                return Err(ParseError {
+                    line: *line_no,
+                    message: "elif expects: elif <cond> or elif <op> <a> [<b>]".into(),
+                });
+            }
+            return Ok((out, BlockTerm::Elif(*line_no, toks[1..].to_vec())));
         }
         match if is_assign { "" } else { head } {
             "break" => out.push(IoStmt::Break),
@@ -301,36 +398,8 @@ fn parse_io_stmts_until(
                 }
             }
             "if" => {
-                let cond = if toks.len() == 2 {
-                    parse_io_arg(&toks[1], *line_no)?
-                } else if toks.len() == 3 || toks.len() == 4 {
-                    // Inline condition sugar: `if eq a b`, `if lt x 10`, `if not x`, etc.
-                    let cond_expr = parse_io_expr(&toks[1..], *line_no)?;
-                    let tmp_name = format!("__cond_{}", *tmp_counter);
-                    *tmp_counter += 1;
-                    out.push(IoStmt::Let {
-                        name: tmp_name.clone(),
-                        expr: cond_expr,
-                    });
-                    IoArg::Var(tmp_name)
-                } else {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "if expects: if <cond> or if <op> <a> [<b>]".into(),
-                    });
-                };
-                let (body, has_else) = parse_io_stmts_until(lines, pos, true, true, tmp_counter)?;
-                let else_body = if has_else {
-                    let (eb, _) = parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
-                    eb
-                } else {
-                    Vec::new()
-                };
-                out.push(IoStmt::If {
-                    cond,
-                    body,
-                    else_body,
-                });
+                let chain = parse_if_chain(&toks[1..], *line_no, lines, pos, tmp_counter)?;
+                out.extend(chain);
             }
             "for_range" => {
                 if toks.len() != 4 {
@@ -431,7 +500,7 @@ fn parse_io_stmts_until(
             message: "unclosed block inside `io` (missing `end`)".into(),
         });
     }
-    Ok((out, false))
+    Ok((out, BlockTerm::End))
 }
 
 fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> {
@@ -577,6 +646,30 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 offset: parse_io_arg(&toks[2], line_no)?,
             })
         }
+        "ptr_read_i32" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "ptr_read_i32 expects: ptr_read_i32 <ptr> <offset>".into(),
+                });
+            }
+            Ok(IoExpr::PtrReadI32 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "ptr_read_i64" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "ptr_read_i64 expects: ptr_read_i64 <ptr> <offset>".into(),
+                });
+            }
+            Ok(IoExpr::PtrReadI64 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
         "reg_get" => Ok(IoExpr::RegGet {
             reg: toks[1].clone(),
         }),
@@ -631,9 +724,55 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
     }
 }
 
+/// Parses a single-quoted character literal like `'a'`, `'/'`, `' '`, `'\n'`, `'\0'`, `'\\'`, `'\''`
+/// into its Unicode scalar / ASCII code point (`i64`). Returns `None` if `tok` doesn't start with `'`.
+pub fn parse_char_literal(tok: &str, line_no: usize) -> Option<Result<i64, ParseError>> {
+    if !tok.starts_with('\'') {
+        return None;
+    }
+    let inner = match tok.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            return Some(Err(ParseError {
+                line: line_no,
+                message: format!("invalid char literal `{tok}`"),
+            }));
+        }
+    };
+    let mut chars = inner.chars();
+    let ch = match chars.next() {
+        Some('\\') => match (chars.next(), chars.next()) {
+            (Some('n'), None) => '\n',
+            (Some('r'), None) => '\r',
+            (Some('t'), None) => '\t',
+            (Some('0'), None) => '\0',
+            (Some('\\'), None) => '\\',
+            (Some('\''), None) => '\'',
+            (Some('"'), None) => '"',
+            _ => {
+                return Some(Err(ParseError {
+                    line: line_no,
+                    message: format!("invalid escaped char literal `{tok}`"),
+                }));
+            }
+        },
+        Some(c) if chars.next().is_none() => c,
+        _ => {
+            return Some(Err(ParseError {
+                line: line_no,
+                message: format!("char literal must contain a single character: `{tok}`"),
+            }));
+        }
+    };
+    Some(Ok(i64::from(ch as u32)))
+}
+
 fn parse_io_arg(tok: &str, line_no: usize) -> Result<IoArg, ParseError> {
     if tok.starts_with('"') && tok.ends_with('"') && tok.len() >= 2 {
         return Ok(IoArg::Str(tok[1..tok.len() - 1].to_string()));
+    }
+    if let Some(ch_res) = parse_char_literal(tok, line_no) {
+        return Ok(IoArg::Lit(ch_res?));
     }
     if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
         let v = u64::from_str_radix(hex, 16).map_err(|_| ParseError {

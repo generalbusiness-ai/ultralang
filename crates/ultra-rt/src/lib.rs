@@ -870,6 +870,32 @@ impl LiveRuntime {
                 let byte = unsafe { *((ptr_base as *const u8).add(off as usize)) };
                 Ok(i64::from(byte))
             }
+            FastExpr::PtrReadI32 { ptr, offset } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
+                let off = resolve_fast_int(*offset, base, stack);
+                if ptr_base == 0 || off < 0 {
+                    return Ok(0);
+                }
+                // SAFETY: Caller passes pointer returned from C FFI or buf_alloc; unaligned read is safe.
+                #[allow(unsafe_code)]
+                let v = unsafe {
+                    ((ptr_base as *const u8).add(off as usize) as *const i32).read_unaligned()
+                };
+                Ok(i64::from(v))
+            }
+            FastExpr::PtrReadI64 { ptr, offset } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
+                let off = resolve_fast_int(*offset, base, stack);
+                if ptr_base == 0 || off < 0 {
+                    return Ok(0);
+                }
+                // SAFETY: Caller passes pointer returned from C FFI or buf_alloc; unaligned read is safe.
+                #[allow(unsafe_code)]
+                let v = unsafe {
+                    ((ptr_base as *const u8).add(off as usize) as *const i64).read_unaligned()
+                };
+                Ok(v)
+            }
             FastExpr::RegGet { reg_idx } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
                 Ok(snap.regs[*reg_idx])

@@ -42,10 +42,11 @@ NOTE (Apple Silicon ARM64): Only declare NON-VARIADIC C symbols (use `poll`/`rea
 Identical `ext` declarations across files deduplicate automatically; 0-arg extern calls work in any file order.
 
 `io <name> (p0, p1, ...)` (slot-indexed VM with direct native `fn` + C FFI calls):
-- Statements: `x = <expr>`, `set x <expr>`, `buf_set_i32 buf off val`, `buf_set_i64 buf off val`, `buf_set_u8 buf off val` (dynamic offsets OK, bounds-checked; zero-branch on constant offsets in native `io_jit`!), `if <cond_or_cmp> ... [else ...] end`, `while <cond_or_cmp> ... end`, `for_range i start end ... end`, `for_tbl <tbl> id ... end`, `break`.
-  - Inline `if` and `while` sugar works: `if eq a b`, `while lt c 320`, `while ne ch 0`, `if not ok`!
+- Statements: `x = <expr>`, `set x <expr>`, `buf_set_i32 buf off val`, `buf_set_i64 buf off val`, `buf_set_u8 buf off val` (dynamic offsets OK, bounds-checked; zero-branch on constant offsets in native `io_jit`!), `if <cond_or_cmp> ... [elif/else if <cond_or_cmp> ...] [else ...] end`, `while <cond_or_cmp> ... end`, `for_range i start end ... end`, `for_tbl <tbl> id ... end`, `break`.
+  - Inline `if`/`elif`/`else if` and `while` sugar works: `if eq a '/'`, `elif eq a 'r'`, `else if eq a '\n'`, `while lt c 320`!
+  - Character literals (`'a'`, `'/'`, `' '`, `'\n'`, `'\0'`, `'\\'`, `'\''`) and hex literals (`0xFF`) work in `fn`, `tx`, and `io`!
   - Local vars may reuse keywords (`inv = ...`, `end = ...`) — `<ident> = ...` is always a local binding.
-- Expressions: scalar ops (`add sub mul divz mod min max abs neg eq ne lt le gt ge and or xor not shl shr sel`), `step <TX> args...`, `call <fn> args...`, `io_call <io> args...`, `reg_get r`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_count t`, `rel_count r`, `buf_alloc <const_bytes>` (auto-reclaimed on helper return unless returned; stack-allocated in native `io_jit`), `buf_get_u32 buf off`, `buf_get_i64 buf off`, `buf_get_u8 buf off`, `ptr_read_u8 ptr off`, `hotswap_poll`, and direct extern calls `puts "hello\n"`.
+- Expressions: scalar ops (`add sub mul divz mod min max abs neg eq ne lt le gt ge and or xor not shl shr sel`), `step <TX> args...`, `call <fn> args...`, `io_call <io> args...`, `reg_get r`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_count t`, `rel_count r`, `buf_alloc <const_bytes>` (auto-reclaimed on helper return unless returned; stack-allocated in native `io_jit`), `buf_get_u32 buf off`, `buf_get_i64 buf off`, `buf_get_u8 buf off`, `ptr_read_u8 ptr off`, `ptr_read_i32 ptr off`, `ptr_read_i64 ptr off`, `hotswap_poll`, and direct extern calls `puts "hello\n"`.
 - String escapes supported inside `"..."`: `\"`, `\\`, `\n`, `\r`, `\t`.
 
 ## 4. CLI & Parallel Multi-Agent Live Workflows

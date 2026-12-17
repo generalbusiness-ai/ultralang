@@ -648,6 +648,12 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::PtrReadU8 { ptr, offset } => {
             format!("ptr_read_u8 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
         }
+        IoExpr::PtrReadI32 { ptr, offset } => {
+            format!("ptr_read_i32 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
+        }
+        IoExpr::PtrReadI64 { ptr, offset } => {
+            format!("ptr_read_i64 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
+        }
         IoExpr::RegGet { reg } => format!("reg_get {reg}"),
         IoExpr::TblHas { table, id } => format!("tbl_has {table} {}", fmt_io_arg(id)),
         IoExpr::TblGet {

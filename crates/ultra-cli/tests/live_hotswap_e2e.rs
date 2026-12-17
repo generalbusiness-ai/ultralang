@@ -706,3 +706,114 @@ id res
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_char_literals_elif_chains_and_typed_ptr_reads() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_char_elif_ptr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext puts (s:str) -> i32
+
+fn is_lower_a (c:i64) -> i64
+eq c 'a'
+
+fn hex_mask (x:i64) -> i64
+and x 0xFF
+
+io classify (ch)
+res = 0
+if eq ch '/'
+  set res 1
+elif eq ch ' '
+  set res 2
+else if eq ch '\n'
+  set res 3
+elif eq ch '\''
+  set res 4
+else
+  set res 9
+end
+id res
+
+io read_struct_native (p)
+v32 = ptr_read_i32 p 0
+v64 = ptr_read_i64 p 8
+z1 = ptr_read_i32 0 0
+z2 = ptr_read_i64 0 0
+s = add v32 v64
+s2 = add s z1
+add s2 z2
+
+io main ()
+a = call is_lower_a 'a'
+h = call hex_mask 0x1234
+c1 = io_call classify '/'
+c2 = io_call classify ' '
+c3 = io_call classify '\n'
+c4 = io_call classify '\''
+c5 = io_call classify 'z'
+b = buf_alloc 16
+buf_set_i32 b 0 -42
+buf_set_i64 b 8 1000000000000
+nr = io_call read_struct_native b
+vr32 = ptr_read_i32 b 0
+vr64 = ptr_read_i64 b 8
+ok1 = eq a 1
+ok2 = eq h 0x34
+ok3 = eq c1 1
+ok4 = eq c2 2
+ok5 = eq c3 3
+ok6 = eq c4 4
+ok7 = eq c5 9
+ok8 = eq nr 999999999958
+ok9 = eq vr32 -42
+ok10 = eq vr64 1000000000000
+all = and ok1 ok2
+set all and all ok3
+set all and all ok4
+set all and all ok5
+set all and all ok6
+set all and all ok7
+set all and all ok8
+set all and all ok9
+set all and all ok10
+if all
+  puts "OK_CHAR_ELIF_PTR"
+else
+  puts "FAIL_CHAR_ELIF_PTR"
+end
+id all
+"#;
+
+    let path = tmp.join("char_elif_ptr.ultra");
+    std::fs::write(&path, src).unwrap();
+
+    // 2 fns + 2 pure compute ios (`classify`, `read_struct_native`) => native:4
+    let chk = Command::new(bin)
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_s = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_s.contains("native:4"),
+        "expected native:4, got: {chk_s} {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let run = Command::new(bin)
+        .args(["run", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let run_s = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && run_s.contains("OK_CHAR_ELIF_PTR"),
+        "expected OK_CHAR_ELIF_PTR, got: {run_s} {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

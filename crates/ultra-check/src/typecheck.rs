@@ -262,6 +262,8 @@ fn check_io_expr(
         | IoExpr::BufGetI64 { .. }
         | IoExpr::BufGetU8 { .. }
         | IoExpr::PtrReadU8 { .. }
+        | IoExpr::PtrReadI32 { .. }
+        | IoExpr::PtrReadI64 { .. }
         | IoExpr::HotswapPoll => {}
     }
     Ok(())
