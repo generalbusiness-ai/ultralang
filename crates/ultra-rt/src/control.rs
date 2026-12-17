@@ -81,10 +81,20 @@ pub fn default_sock_path(pid: u32) -> PathBuf {
     std::env::temp_dir().join(format!("ultra-{pid}.sock"))
 }
 
-/// Resolves either a numeric PID (`12345` -> `/tmp/ultra-12345.sock`) or an explicit socket path.
+/// Resolves either a numeric PID (`12345` -> per-process socket) or an explicit socket path.
+/// On macOS, checks `std::env::temp_dir()/ultra-<pid>.sock` first and falls back to
+/// `/tmp/ultra-<pid>.sock` if present there.
 pub fn resolve_target_sock(target: &str) -> PathBuf {
     if let Ok(pid) = target.parse::<u32>() {
-        default_sock_path(pid)
+        let primary = default_sock_path(pid);
+        if primary.exists() {
+            return primary;
+        }
+        let fallback = PathBuf::from(format!("/tmp/ultra-{pid}.sock"));
+        if fallback.exists() {
+            return fallback;
+        }
+        primary
     } else {
         PathBuf::from(target)
     }
@@ -177,14 +187,25 @@ impl Drop for ControlSocket {
 }
 
 #[cfg(unix)]
+fn read_line_retry(reader: &mut BufReader<&UnixStream>, buf: &mut String) -> std::io::Result<usize> {
+    loop {
+        match reader.read_line(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(unix)]
 fn handle_client(stream: UnixStream, rt: &mut LiveRuntime) -> bool {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+    if read_line_retry(&mut reader, &mut line).is_err() || line.trim().is_empty() {
         return false;
     }
 
@@ -335,30 +356,66 @@ fn handle_client(stream: UnixStream, rt: &mut LiveRuntime) -> bool {
         Err(e) => ControlResp::err(format!("invalid request json: {e}")),
     };
 
-    if let Ok(json) = serde_json::to_string(&resp) {
+    if let Ok(mut json) = serde_json::to_string(&resp) {
+        json.push('\n');
         let mut w = &stream;
-        let _ = writeln!(w, "{json}");
+        let _ = w.write_all(json.as_bytes());
         let _ = w.flush();
     }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     swapped
 }
 
 /// Client helper: sends one `ControlReq` to a running live `ultra` executable over Unix socket.
+/// Retries transient `WouldBlock`/`Interrupted` errors under concurrent multi-agent bursts.
 #[cfg(unix)]
 pub fn send_control_req(sock_path: &Path, req: &ControlReq) -> Result<ControlResp, String> {
-    let mut stream = UnixStream::connect(sock_path)
-        .map_err(|e| format!("connect `{}`: {e}", sock_path.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let payload = serde_json::to_string(req).map_err(|e| format!("encode req: {e}"))?;
-    writeln!(stream, "{payload}").map_err(|e| format!("write req: {e}"))?;
+    let mut stream = {
+        let mut last_err = None;
+        let mut connected = None;
+        for attempt in 0..10 {
+            match UnixStream::connect(sock_path) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) && attempt < 9 =>
+                {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        connected.ok_or_else(|| {
+            format!(
+                "connect `{}`: {}",
+                sock_path.display(),
+                last_err.map_or_else(|| "unknown error".into(), |e| e.to_string())
+            )
+        })?
+    };
+
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut payload = serde_json::to_string(req).map_err(|e| format!("encode req: {e}"))?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| format!("write req: {e}"))?;
     stream.flush().map_err(|e| format!("flush req: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(&stream);
     let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
-        .map_err(|e| format!("read resp: {e}"))?;
+    read_line_retry(&mut reader, &mut resp_line).map_err(|e| format!("read resp: {e}"))?;
     serde_json::from_str::<ControlResp>(resp_line.trim())
         .map_err(|e| format!("decode resp: {e} (raw: `{}`)", resp_line.trim()))
 }

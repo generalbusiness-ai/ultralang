@@ -171,7 +171,9 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
             message: "expected `io`".into(),
         })?
         .trim();
-    let (name, params) = if let Some((np, pp)) = rest.split_once('(') {
+    // Allow optional trailing `-> <ret_ty>` return annotation (io always returns i64).
+    let rest_no_ret = rest.split_once("->").map_or(rest, |(lhs, _)| lhs.trim());
+    let (name, params) = if let Some((np, pp)) = rest_no_ret.split_once('(') {
         let inner = pp
             .trim()
             .strip_suffix(')')
@@ -185,17 +187,28 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
         } else {
             inner
                 .split(',')
-                .map(|p| p.trim().split_once(':').map_or(p.trim(), |(l, _)| l.trim()).to_string())
+                .map(|p| {
+                    p.trim()
+                        .split_once(':')
+                        .map_or(p.trim(), |(l, _)| l.trim())
+                        .to_string()
+                })
                 .collect()
         };
         (np.trim().to_string(), params)
     } else {
-        (rest.to_string(), Vec::new())
+        (rest_no_ret.to_string(), Vec::new())
     };
-    if name.is_empty() {
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+    {
         return Err(ParseError {
             line: line_no,
-            message: "io header missing name".into(),
+            message: format!(
+                "invalid io header `{line}` — expected `io <name> (p1, p2)`"
+            ),
         });
     }
     Ok(IoDef {
@@ -257,15 +270,35 @@ fn parse_io_stmts_until(
         match if is_assign { "" } else { head } {
             "break" => out.push(IoStmt::Break),
             "while" => {
-                if toks.len() != 2 {
+                if toks.len() == 2 {
+                    let cond = parse_io_arg(&toks[1], *line_no)?;
+                    let (body, _) = parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
+                    out.push(IoStmt::While { cond, body });
+                } else if toks.len() == 3 || toks.len() == 4 {
+                    // Inline condition sugar: `while lt i n`, `while ne ch 0`, `while not done`.
+                    let cond_expr = parse_io_expr(&toks[1..], *line_no)?;
+                    let tmp_name = format!("__while_{}", *tmp_counter);
+                    *tmp_counter += 1;
+                    out.push(IoStmt::Let {
+                        name: tmp_name.clone(),
+                        expr: cond_expr.clone(),
+                    });
+                    let (mut body, _) =
+                        parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
+                    body.push(IoStmt::Set {
+                        name: tmp_name.clone(),
+                        expr: cond_expr,
+                    });
+                    out.push(IoStmt::While {
+                        cond: IoArg::Var(tmp_name),
+                        body,
+                    });
+                } else {
                     return Err(ParseError {
                         line: *line_no,
-                        message: "while expects: while <cond>".into(),
+                        message: "while expects: while <cond> or while <op> <a> [<b>]".into(),
                     });
                 }
-                let cond = parse_io_arg(&toks[1], *line_no)?;
-                let (body, _) = parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
-                out.push(IoStmt::While { cond, body });
             }
             "if" => {
                 let cond = if toks.len() == 2 {

@@ -626,3 +626,83 @@ id got
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_while_inline_sugar_io_header_validation_and_direct_io_call() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_while_hdr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Inline `while lt i n` + optional `-> i64` on io header + native-to-native direct `io_call`
+    let good = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext puts (s:str) -> i32
+
+io sum_to (n) -> i64
+i = 0
+acc = 0
+while lt i n
+  set acc add acc i
+  set i add i 1
+end
+id acc
+
+io batch_sum (k, n) -> i64
+total = 0
+for_range j 0 k
+  v = io_call sum_to n
+  set total add total v
+end
+id total
+
+io main ()
+res = io_call batch_sum 4 10
+if eq res 180
+  puts "OK_WHILE_DIRECT"
+else
+  puts "FAIL_WHILE_DIRECT"
+end
+id res
+"#;
+    let good_path = tmp.join("good.ultra");
+    std::fs::write(&good_path, good).unwrap();
+
+    let chk = Command::new(bin)
+        .args(["check", good_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_s = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_s.contains("native:2"),
+        "expected native:2 (sum_to + batch_sum), got: {chk_s} {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let run = Command::new(bin)
+        .args(["run", good_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let run_s = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && run_s.contains("OK_WHILE_DIRECT"),
+        "expected OK_WHILE_DIRECT, got: {run_s} {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // 2. Invalid io header without parens (`io bad_fn a, b`) must fail at parse time cleanly!
+    let bad = "io bad_fn a, b\nid 0\n";
+    let bad_path = tmp.join("bad.ultra");
+    std::fs::write(&bad_path, bad).unwrap();
+    let bad_chk = Command::new(bin)
+        .args(["check", bad_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bad_err = String::from_utf8_lossy(&bad_chk.stderr);
+    assert!(
+        !bad_chk.status.success() && bad_err.contains("invalid io header"),
+        "expected invalid io header parse error, got: {bad_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

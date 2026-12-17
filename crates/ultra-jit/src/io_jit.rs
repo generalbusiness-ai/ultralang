@@ -297,6 +297,11 @@ fn collect_callees(
 }
 
 /// Compiles a single eligible `IoDef` into Cranelift native machine code.
+///
+/// Emits two functions:
+/// 1. `direct_id`: direct-register Cranelift ABI `(i64, ... [params.len()]) -> i64` used for
+///    zero-overhead native-to-native `io_call`s (no stack arg marshaling!).
+/// 2. Entry trampoline `extern "C" fn(*const i64) -> i64` used by runtime dispatch.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_io_def_native(
     module: &mut JITModule,
@@ -308,18 +313,22 @@ pub fn compile_io_def_native(
     io_ids: &HashMap<String, FuncId>,
 ) -> Result<(FuncId, NativeIoFn), EvalError> {
     let ptr_ty = module.target_config().pointer_type();
-    let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(ptr_ty)); // args_ptr: *const i64
-    sig.returns.push(AbiParam::new(types::I64));
+
+    // 1) Direct-register signature: (i64, i64, ...) -> i64
+    let mut direct_sig = module.make_signature();
+    for _ in &io_def.params {
+        direct_sig.params.push(AbiParam::new(types::I64));
+    }
+    direct_sig.returns.push(AbiParam::new(types::I64));
 
     *fn_counter += 1;
-    let sym = format!("uio_{}_{}", *fn_counter, io_def.name);
-    let func_id = module
-        .declare_function(&sym, Linkage::Local, &sig)
+    let direct_sym = format!("uio_d_{}_{}", *fn_counter, io_def.name);
+    let direct_id = module
+        .declare_function(&direct_sym, Linkage::Local, &direct_sig)
         .map_err(|e| EvalError::Jit(e.to_string()))?;
 
     let mut ctx = module.make_context();
-    ctx.func.signature = sig;
+    ctx.func.signature = direct_sig;
 
     let mut fn_deps = HashSet::new();
     let mut io_deps = HashSet::new();
@@ -360,7 +369,6 @@ pub fn compile_io_def_native(
         b.switch_to_block(entry);
         b.seal_block(entry);
 
-        let args_ptr = b.block_params(entry)[0];
         let zero = b.ins().iconst(types::I64, 0);
 
         let mut vars: HashMap<String, Variable> = HashMap::with_capacity(var_names.len());
@@ -369,38 +377,26 @@ pub fn compile_io_def_native(
             b.def_var(v, zero);
             vars.insert(name.clone(), v);
         }
+        let entry_params: Vec<ClVal> = b.block_params(entry).to_vec();
         for (i, p) in io_def.params.iter().enumerate() {
             let v = vars[p];
-            let loaded = b
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), args_ptr, (i * 8) as i32);
-            b.def_var(v, loaded);
+            b.def_var(v, entry_params[i]);
         }
 
-        // Allocate stack slots for local buffers (zero-initialized upon `buf_alloc` statement).
-        let mut buf_slots: HashMap<String, (StackSlot, usize)> = HashMap::new();
+        // Allocate stack slots for local buffers and hoist base addresses once at entry.
+        let mut buf_slots: HashMap<String, (StackSlot, usize, ClVal)> = HashMap::new();
         for (name, &sz) in &local_buf_sizes {
             let ss = b.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 sz.max(8) as u32,
                 3,
             ));
-            buf_slots.insert(name.clone(), (ss, sz));
+            let base = b.ins().stack_addr(ptr_ty, ss, 0);
+            buf_slots.insert(name.clone(), (ss, sz, base));
         }
 
         let last_var = b.declare_var(types::I64);
         b.def_var(last_var, zero);
-
-        let max_io_args = max_io_call_args(&io_def.body);
-        let call_slot = if max_io_args > 0 {
-            Some(b.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                (max_io_args * 8) as u32,
-                3,
-            )))
-        } else {
-            None
-        };
 
         let mut emitter = IoEmitter {
             b: &mut b,
@@ -410,9 +406,9 @@ pub fn compile_io_def_native(
             last_var,
             fn_refs: &fn_refs,
             io_refs: &io_refs,
-            call_slot,
             ptr_ty,
             loop_exits: Vec::new(),
+            non_neg_vars: HashSet::new(),
         };
 
         let terminated = emitter.emit_stmts(&io_def.body)?;
@@ -424,53 +420,84 @@ pub fn compile_io_def_native(
     }
 
     module
-        .define_function(func_id, &mut ctx)
+        .define_function(direct_id, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    module.clear_context(&mut ctx);
+
+    // 2) Thin extern "C" fn(*const i64) -> i64 entry trampoline
+    let mut wrap_sig = module.make_signature();
+    wrap_sig.params.push(AbiParam::new(ptr_ty));
+    wrap_sig.returns.push(AbiParam::new(types::I64));
+
+    *fn_counter += 1;
+    let wrap_sym = format!("uio_w_{}_{}", *fn_counter, io_def.name);
+    let wrap_id = module
+        .declare_function(&wrap_sym, Linkage::Local, &wrap_sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+
+    ctx.func.signature = wrap_sig;
+    let direct_ref = module.declare_func_in_func(direct_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+
+        let args_ptr = b.block_params(entry)[0];
+        let mut arg_vals = Vec::with_capacity(io_def.params.len());
+        for i in 0..io_def.params.len() {
+            let v = b
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), args_ptr, (i * 8) as i32);
+            arg_vals.push(v);
+        }
+        let call = b.ins().call(direct_ref, &arg_vals);
+        let res = b.inst_results(call)[0];
+        b.ins().return_(&[res]);
+        b.finalize(module.target_config());
+    }
+
+    module
+        .define_function(wrap_id, &mut ctx)
         .map_err(|e| EvalError::Jit(e.to_string()))?;
     module.clear_context(&mut ctx);
     module
         .finalize_definitions()
         .map_err(|e| EvalError::Jit(e.to_string()))?;
 
-    let ptr = module.get_finalized_function(func_id);
+    let ptr = module.get_finalized_function(wrap_id);
     #[allow(unsafe_code)]
     let native: NativeIoFn = unsafe { std::mem::transmute(ptr) };
-    Ok((func_id, native))
+    Ok((direct_id, native))
 }
 
-fn max_io_call_args(stmts: &[IoStmt]) -> usize {
-    let mut m = 0usize;
-    for s in stmts {
-        match s {
-            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
-                if let IoExpr::IoCall { args, .. } = expr {
-                    m = m.max(args.len());
-                }
-            }
-            IoStmt::If {
-                body, else_body, ..
-            } => {
-                m = m.max(max_io_call_args(body)).max(max_io_call_args(else_body));
-            }
-            IoStmt::While { body, .. } | IoStmt::ForRange { body, .. } => {
-                m = m.max(max_io_call_args(body));
-            }
-            _ => {}
+fn stmt_list_mutates_var(stmts: &[IoStmt], target: &str) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::Let { name, .. } | IoStmt::Set { name, .. } => name == target,
+        IoStmt::If {
+            body, else_body, ..
+        } => stmt_list_mutates_var(body, target) || stmt_list_mutates_var(else_body, target),
+        IoStmt::While { body, .. } => stmt_list_mutates_var(body, target),
+        IoStmt::ForRange { var, body, .. } => var == target || stmt_list_mutates_var(body, target),
+        IoStmt::ForTbl { id_var, body, .. } => {
+            id_var == target || stmt_list_mutates_var(body, target)
         }
-    }
-    m
+        _ => false,
+    })
 }
 
 struct IoEmitter<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     checked: &'a CheckedModule,
     vars: &'a HashMap<String, Variable>,
-    buf_slots: &'a HashMap<String, (StackSlot, usize)>,
+    buf_slots: &'a HashMap<String, (StackSlot, usize, ClVal)>,
     last_var: Variable,
     fn_refs: &'a HashMap<String, FuncRef>,
     io_refs: &'a HashMap<String, FuncRef>,
-    call_slot: Option<StackSlot>,
     ptr_ty: types::Type,
     loop_exits: Vec<Block>,
+    non_neg_vars: HashSet<String>,
 }
 
 impl<'a, 'b> IoEmitter<'a, 'b> {
@@ -555,7 +582,7 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     name,
                     expr: IoExpr::BufAlloc { .. },
                 } => {
-                    let &(slot, size) = &self.buf_slots[name];
+                    let &(slot, size, _) = &self.buf_slots[name];
                     self.emit_zero_buf(slot, size);
                 }
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
@@ -570,13 +597,13 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 }
                 IoStmt::BufSetI32 { buf, offset, val } => {
                     let IoArg::Var(bname) = buf else { unreachable!() };
-                    let (slot, size) = self.buf_slots[bname];
+                    let (slot, size, base) = self.buf_slots[bname];
                     let v = self.eval_arg(val)?;
                     if size >= 4 {
                         if let IoArg::Lit(c) = *offset {
                             if c >= 0 && (c as usize) <= size - 4 {
-                                let base = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
-                                self.b.ins().istore32(MemFlagsData::new().with_notrap(), v, base, 0);
+                                let addr = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
+                                self.b.ins().istore32(MemFlagsData::new().with_notrap(), v, addr, 0);
                             }
                         } else {
                             let off = self.eval_arg(offset)?;
@@ -591,7 +618,6 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                             self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
                             self.b.switch_to_block(store_blk);
                             self.b.seal_block(store_blk);
-                            let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
                             let addr = self.b.ins().iadd(base, off);
                             self.b.ins().istore32(MemFlagsData::new().with_notrap(), v, addr, 0);
                             self.b.ins().jump(done_blk, &[]);
@@ -602,7 +628,7 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 }
                 IoStmt::BufSetI64 { buf, offset, val } => {
                     let IoArg::Var(bname) = buf else { unreachable!() };
-                    let (slot, size) = self.buf_slots[bname];
+                    let (slot, size, base) = self.buf_slots[bname];
                     let v = self.eval_arg(val)?;
                     if size >= 8 {
                         if let IoArg::Lit(c) = *offset {
@@ -621,7 +647,6 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                             self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
                             self.b.switch_to_block(store_blk);
                             self.b.seal_block(store_blk);
-                            let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
                             let addr = self.b.ins().iadd(base, off);
                             self.b.ins().store(MemFlagsData::new().with_notrap(), v, addr, 0);
                             self.b.ins().jump(done_blk, &[]);
@@ -632,13 +657,13 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 }
                 IoStmt::BufSetU8 { buf, offset, val } => {
                     let IoArg::Var(bname) = buf else { unreachable!() };
-                    let (slot, size) = self.buf_slots[bname];
+                    let (slot, size, base) = self.buf_slots[bname];
                     let v = self.eval_arg(val)?;
                     if size >= 1 {
                         if let IoArg::Lit(c) = *offset {
                             if c >= 0 && (c as usize) < size {
-                                let base = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
-                                self.b.ins().istore8(MemFlagsData::new().with_notrap(), v, base, 0);
+                                let addr = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
+                                self.b.ins().istore8(MemFlagsData::new().with_notrap(), v, addr, 0);
                             }
                         } else {
                             let off = self.eval_arg(offset)?;
@@ -649,7 +674,6 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                             self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
                             self.b.switch_to_block(store_blk);
                             self.b.seal_block(store_blk);
-                            let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
                             let addr = self.b.ins().iadd(base, off);
                             self.b.ins().istore8(MemFlagsData::new().with_notrap(), v, addr, 0);
                             self.b.ins().jump(done_blk, &[]);
@@ -739,9 +763,15 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
 
                     self.b.switch_to_block(body_blk);
                     self.b.seal_block(body_blk);
+                    let inserted_non_neg = matches!(start, IoArg::Lit(s) if *s >= 0)
+                        && !stmt_list_mutates_var(body, var)
+                        && self.non_neg_vars.insert(var.clone());
                     self.loop_exits.push(exit_blk);
                     let term = self.emit_stmts(body)?;
                     self.loop_exits.pop();
+                    if inserted_non_neg {
+                        self.non_neg_vars.remove(var);
+                    }
                     if !term {
                         let cur2 = self.b.use_var(iv);
                         let one = self.b.ins().iconst(types::I64, 1);
@@ -782,14 +812,14 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             }
             IoExpr::BufGetU32 { buf, offset } => {
                 let IoArg::Var(bname) = buf else { unreachable!() };
-                let (slot, size) = self.buf_slots[bname];
+                let (slot, size, base) = self.buf_slots[bname];
                 if size < 4 {
                     return Ok(self.b.ins().iconst(types::I64, 0));
                 }
                 if let IoArg::Lit(c) = *offset {
                     if c >= 0 && (c as usize) <= size - 4 {
-                        let base = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
-                        return Ok(self.b.ins().uload32(MemFlagsData::new().with_notrap(), base, 0));
+                        let addr = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
+                        return Ok(self.b.ins().uload32(MemFlagsData::new().with_notrap(), addr, 0));
                     }
                     return Ok(self.b.ins().iconst(types::I64, 0));
                 }
@@ -806,7 +836,6 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 self.b.ins().brif(ok, load_blk, &[], merge_blk, &[z.into()]);
                 self.b.switch_to_block(load_blk);
                 self.b.seal_block(load_blk);
-                let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
                 let addr = self.b.ins().iadd(base, off);
                 let v = self.b.ins().uload32(MemFlagsData::new().with_notrap(), addr, 0);
                 self.b.ins().jump(merge_blk, &[v.into()]);
@@ -816,7 +845,7 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             }
             IoExpr::BufGetI64 { buf, offset } => {
                 let IoArg::Var(bname) = buf else { unreachable!() };
-                let (slot, size) = self.buf_slots[bname];
+                let (slot, size, base) = self.buf_slots[bname];
                 if size < 8 {
                     return Ok(self.b.ins().iconst(types::I64, 0));
                 }
@@ -839,7 +868,6 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 self.b.ins().brif(ok, load_blk, &[], merge_blk, &[z.into()]);
                 self.b.switch_to_block(load_blk);
                 self.b.seal_block(load_blk);
-                let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
                 let addr = self.b.ins().iadd(base, off);
                 let v = self.b.ins().load(types::I64, MemFlagsData::new().with_notrap(), addr, 0);
                 self.b.ins().jump(merge_blk, &[v.into()]);
@@ -849,14 +877,14 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             }
             IoExpr::BufGetU8 { buf, offset } => {
                 let IoArg::Var(bname) = buf else { unreachable!() };
-                let (slot, size) = self.buf_slots[bname];
+                let (slot, size, base) = self.buf_slots[bname];
                 if size < 1 {
                     return Ok(self.b.ins().iconst(types::I64, 0));
                 }
                 if let IoArg::Lit(c) = *offset {
                     if c >= 0 && (c as usize) < size {
-                        let base = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
-                        return Ok(self.b.ins().uload8(types::I64, MemFlagsData::new().with_notrap(), base, 0));
+                        let addr = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
+                        return Ok(self.b.ins().uload8(types::I64, MemFlagsData::new().with_notrap(), addr, 0));
                     }
                     return Ok(self.b.ins().iconst(types::I64, 0));
                 }
@@ -870,7 +898,6 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 self.b.ins().brif(ok, load_blk, &[], merge_blk, &[z.into()]);
                 self.b.switch_to_block(load_blk);
                 self.b.seal_block(load_blk);
-                let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
                 let addr = self.b.ins().iadd(base, off);
                 let v = self.b.ins().uload8(types::I64, MemFlagsData::new().with_notrap(), addr, 0);
                 self.b.ins().jump(merge_blk, &[v.into()]);
@@ -883,8 +910,17 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 let off = self.eval_arg(offset)?;
                 let zero = self.b.ins().iconst(types::I64, 0);
                 let p_ok = self.b.ins().icmp(IntCC::NotEqual, p, zero);
-                let off_ok = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, zero);
-                let ok = self.b.ins().band(p_ok, off_ok);
+                let off_known_non_neg = match offset {
+                    IoArg::Lit(c) => *c >= 0,
+                    IoArg::Var(v) => self.non_neg_vars.contains(v),
+                    IoArg::Str(_) => false,
+                };
+                let ok = if off_known_non_neg {
+                    p_ok
+                } else {
+                    let off_ok = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, zero);
+                    self.b.ins().band(p_ok, off_ok)
+                };
 
                 let load_blk = self.b.create_block();
                 let merge_blk = self.b.create_block();
@@ -935,15 +971,7 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 for a in args {
                     vals.push(self.eval_arg(a)?);
                 }
-                let args_ptr = if let Some(slot) = self.call_slot {
-                    for (i, &v) in vals.iter().enumerate() {
-                        self.b.ins().stack_store(self.ptr_ty, v, slot, (i * 8) as i32);
-                    }
-                    self.b.ins().stack_addr(self.ptr_ty, slot, 0)
-                } else {
-                    self.b.ins().iconst(self.ptr_ty, 0)
-                };
-                let inst = self.b.ins().call(fref, &[args_ptr]);
+                let inst = self.b.ins().call(fref, &vals);
                 Ok(self.b.inst_results(inst)[0])
             }
             _ => unreachable!("is_io_native_eligible checked"),
