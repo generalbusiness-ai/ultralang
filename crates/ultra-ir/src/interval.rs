@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::ops::{Add, Mul, Neg, Sub};
 
 /// Closed integer interval `[lo, hi]` with `lo <= hi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,21 +65,21 @@ impl Interval {
         }
     }
 
-    pub fn add(self, other: Self) -> Self {
+    pub fn checked_add_iv(self, other: Self) -> Self {
         Self {
             lo: self.lo.saturating_add(other.lo),
             hi: self.hi.saturating_add(other.hi),
         }
     }
 
-    pub fn sub(self, other: Self) -> Self {
+    pub fn checked_sub_iv(self, other: Self) -> Self {
         Self {
             lo: self.lo.saturating_sub(other.hi),
             hi: self.hi.saturating_sub(other.lo),
         }
     }
 
-    pub fn mul(self, other: Self) -> Self {
+    pub fn checked_mul_iv(self, other: Self) -> Self {
         let corners = [
             (self.lo as i128) * (other.lo as i128),
             (self.lo as i128) * (other.hi as i128),
@@ -162,7 +163,7 @@ impl Interval {
         })
     }
 
-    pub fn neg(self) -> Self {
+    pub fn negate(self) -> Self {
         Self {
             lo: self.hi.saturating_neg(),
             hi: self.lo.saturating_neg(),
@@ -173,7 +174,7 @@ impl Interval {
         if self.lo >= 0 {
             self
         } else if self.hi <= 0 {
-            self.neg()
+            self.negate()
         } else {
             Self {
                 lo: 0,
@@ -249,7 +250,35 @@ impl Interval {
             lo: 0,
             hi: max_count.max(0),
         };
-        self.mul(count)
+        self * count
+    }
+}
+
+impl Add for Interval {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        self.checked_add_iv(rhs)
+    }
+}
+
+impl Sub for Interval {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        self.checked_sub_iv(rhs)
+    }
+}
+
+impl Mul for Interval {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        self.checked_mul_iv(rhs)
+    }
+}
+
+impl Neg for Interval {
+    type Output = Self;
+    fn neg(self) -> Self {
+        self.negate()
     }
 }
 
@@ -281,7 +310,7 @@ mod tests {
     fn interval_sub_and_bool_ops() {
         let sum = Interval::new(0, 9).unwrap();
         let cell = Interval::BOOL;
-        assert_eq!(sum.sub(cell), Interval::new(-1, 9).unwrap());
+        assert_eq!(sum - cell, Interval::new(-1, 9).unwrap());
         assert_eq!(Interval::BOOL.bit_and(Interval::BOOL), Interval::BOOL);
         assert_eq!(Interval::BOOL.bit_or(Interval::BOOL), Interval::BOOL);
     }

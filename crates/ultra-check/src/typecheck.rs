@@ -179,9 +179,9 @@ fn ty_compatible(actual: &Ty, declared: &Ty) -> bool {
 
 fn eval_bin_interval(op: BinOp, a: Interval, b: Interval) -> Result<Interval, String> {
     Ok(match op {
-        BinOp::Add => a.add(b),
-        BinOp::Sub => a.sub(b),
-        BinOp::Mul => a.mul(b),
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
         BinOp::Div => a.checked_div(b).ok_or_else(|| {
             format!("division by interval `{b}` which may contain 0 (use `divz` or narrow divisor)")
         })?,
@@ -224,7 +224,7 @@ fn check_fn_op(
         Op::Un { op, a } => {
             let ta = resolve_arg_ty(*a, slots)?;
             let iv = match op {
-                UnOp::Neg => ta.interval().neg(),
+                UnOp::Neg => -ta.interval(),
                 UnOp::Abs => ta.interval().abs(),
                 UnOp::Not => ta.interval().logical_not(),
             };
@@ -630,7 +630,7 @@ fn check_tx_op(
         TxOp::Un { op, a } => {
             let ia = resolve_tx_arg(*a, slots)?;
             Ok(match op {
-                UnOp::Neg => ia.neg(),
+                UnOp::Neg => -ia,
                 UnOp::Abs => ia.abs(),
                 UnOp::Not => ia.logical_not(),
             })
