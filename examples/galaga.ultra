@@ -1,6 +1,5 @@
-# Self-contained live-modifiable Galaga canvas in ultralang (direct SDL2 FFI).
-# Stage 0: empty dark-space window. Edit `state`, `tx`, `inv`, or `io frame`
-# while running — `hotswap_poll` verifies & reloads live between frames!
+# Self-contained live-modifiable Galaga in ultralang (direct SDL2 FFI).
+# Stage 3: alternating enemy patterns + Spacebar lasers + staggered enemy fire + explosions + HUD!
 
 extern "/opt/homebrew/lib/libSDL2.dylib"
 ext SDL_Init (flags:u32) -> i32
@@ -19,20 +18,534 @@ ext SDL_Quit () -> void
 
 state Galaga
 reg tick 0..1000000000 0
+reg player_x 24..616 320
+reg wave_spawned 0..1 0
+reg swarm_x -64..64 0
+reg swarm_dir -1..1 1
+reg fire_cd 0..30 0
+reg next_pb 0..15 0
+reg next_eb 0..23 0
+reg next_boom 0..15 0
+reg score 0..999999 0
+reg lives 0..5 3
+reg invuln 0..120 0
+tbl enemies cap 32 cols 4
+tbl pbullets cap 16 cols 2
+tbl ebullets cap 24 cols 2
+tbl booms cap 16 cols 3
 
 tx TICK ()
 t = reg_get tick
 t2 = add t 1
 reg_set tick t2
+cd = reg_get fire_cd
+cd1 = sub cd 1
+cd2 = max cd1 0
+reg_set fire_cd cd2
+iv = reg_get invuln
+iv1 = sub iv 1
+iv2 = max iv1 0
+reg_set invuln iv2
 
-# Live-swappable per-frame routine! Modify this while the window is open.
+tx MOVE (dx:-8..8)
+px = reg_get player_x
+nx = add px dx
+a = max nx 24
+cx = min a 616
+reg_set player_x cx
+
+tx SPAWN_ENEMY (id:0..31, bx:0..640, by:0..400, kind:0..2)
+tbl_put enemies id bx by kind 1
+
+tx KILL_ENEMY (id:0..31, pts:0..500)
+has = tbl_has enemies id
+guard has
+tbl_del enemies id
+s = reg_get score
+s1 = add s pts
+s2 = min s1 999999
+reg_set score s2
+
+tx MARK_SPAWNED (v:0..1)
+reg_set wave_spawned v
+
+tx SWARM_STEP ()
+sx = reg_get swarm_x
+sd = reg_get swarm_dir
+nx = add sx sd
+hit_r = ge nx 56
+hit_l = le nx -56
+d1 = sel hit_r -1 sd
+d2 = sel hit_l 1 d1
+c1 = max nx -56
+c2 = min c1 56
+reg_set swarm_x c2
+reg_set swarm_dir d2
+
+tx FIRE_PLAYER ()
+cd = reg_get fire_cd
+ready = eq cd 0
+guard ready
+lv = reg_get lives
+alive = gt lv 0
+guard alive
+px = reg_get player_x
+id = reg_get next_pb
+tbl_put pbullets id px 402
+n1 = add id 1
+n2 = mod n1 16
+reg_set next_pb n2
+reg_set fire_cd 10
+
+tx STEP_PBULLET (id:0..15)
+has = tbl_has pbullets id
+guard has
+bx = tbl_get pbullets id 0
+by = tbl_get pbullets id 1
+ny = sub by 10
+tbl_put pbullets id bx ny
+id ny
+
+tx DEL_PBULLET (id:0..15)
+tbl_del pbullets id
+
+tx FIRE_ENEMY (ex:0..640, ey:0..480)
+id = reg_get next_eb
+tbl_put ebullets id ex ey
+n1 = add id 1
+n2 = mod n1 24
+reg_set next_eb n2
+
+tx STEP_EBULLET (id:0..23)
+has = tbl_has ebullets id
+guard has
+bx = tbl_get ebullets id 0
+by = tbl_get ebullets id 1
+ny = add by 5
+tbl_put ebullets id bx ny
+id ny
+
+tx DEL_EBULLET (id:0..23)
+tbl_del ebullets id
+
+tx SPAWN_BOOM (x:0..640, y:0..480)
+id = reg_get next_boom
+tbl_put booms id x y 14
+n1 = add id 1
+n2 = mod n1 16
+reg_set next_boom n2
+
+tx STEP_BOOM (id:0..15)
+has = tbl_has booms id
+guard has
+bx = tbl_get booms id 0
+by = tbl_get booms id 1
+ttl = tbl_get booms id 2
+nt = sub ttl 1
+tbl_put booms id bx by nt
+id nt
+
+tx DEL_BOOM (id:0..15)
+tbl_del booms id
+
+tx HIT_PLAYER ()
+iv = reg_get invuln
+ok = eq iv 0
+guard ok
+lv = reg_get lives
+alive = gt lv 0
+guard alive
+nl = sub lv 1
+reg_set lives nl
+reg_set invuln 90
+
+tx RESET_PLAYER ()
+reg_set lives 3
+reg_set invuln 60
+reg_set score 0
+reg_set wave_spawned 0
+
+inv px_min reg_bound player_x >= 24
+inv px_max reg_bound player_x <= 616
+inv enemy_cap count_bound tbl enemies <= 32
+inv pbullet_cap count_bound tbl pbullets <= 16
+inv ebullet_cap count_bound tbl ebullets <= 24
+inv lives_ok reg_bound lives >= 0
+
+# Pure Cranelift-JITted helpers for alternating enemy positions!
+fn alt_enemy_x (bx:i64, swx:i64, kind:i64, eid:i64, t:i64) -> i64
+# Row 2 (Boss): sways +swx; Row 1 (Butterfly): sways -swx; Row 0 (Bee): sways +swx with alternating offset
+is_bfly = eq kind 1
+neg_sw = neg swx
+dir_sw = sel is_bfly neg_sw swx
+# Bees add a tight alternating jitter based on parity of eid
+is_bee = eq kind 0
+parity = mod eid 2
+sgn = sel parity 1 -1
+t_step = divz t 12
+t_p = mod t_step 2
+osc = sel t_p 8 -8
+bee_off = mul sgn osc
+extra = sel is_bee bee_off 0
+x1 = add bx dir_sw
+x2 = add x1 extra
+a = max x2 24
+min a 616
+
+fn alt_enemy_y (by:i64, kind:i64, eid:i64, t:i64) -> i64
+# Alternating vertical wave + periodic dive swoop!
+# Every 180 ticks, one alternating enemy swoops down toward the player and arcs back up!
+slot_t = divz t 180
+diver = mod slot_t 24
+is_diver = eq eid diver
+local_t = mod t 180
+# Triangle wave dive: 0..90 down, 90..180 back up
+in_down = lt local_t 90
+back = sub 180 local_t
+tri = sel in_down local_t back
+dive_dy = mul tri 2
+# Regular formation alternating bobbing
+p0 = add t eid
+p1 = divz p0 8
+p2 = mod p1 6
+p3 = sub p2 3
+bob_raw = abs p3
+odd = mod kind 2
+bob = sel odd bob_raw p3
+dy = sel is_diver dive_dy bob
+y1 = add by dy
+min y1 380
+
+io draw_rect (ren, rect, x, y, w, h, r, g, b)
+SDL_SetRenderDrawColor ren r g b 255
+buf_set_i32 rect 0 x
+buf_set_i32 rect 4 y
+buf_set_i32 rect 8 w
+buf_set_i32 rect 12 h
+SDL_RenderFillRect ren rect
+
+io draw_enemy (ren, rect, x, y, kind, flap)
+is_boss = eq kind 2
+is_bfly = eq kind 1
+is_bee = eq kind 0
+wing_dy = sel flap -3 2
+
+if is_boss
+  bx = sub x 10
+  io_call draw_rect ren rect bx y 20 14 45 215 110
+  wx = sub x 16
+  wy = add y wing_dy
+  io_call draw_rect ren rect wx wy 32 6 35 170 90
+  h1 = sub x 8
+  hy = sub y 6
+  io_call draw_rect ren rect h1 hy 4 6 250 205 45
+  h2 = add x 4
+  io_call draw_rect ren rect h2 hy 4 6 250 205 45
+  e1 = sub x 6
+  ey = add y 4
+  io_call draw_rect ren rect e1 ey 3 3 255 60 60
+  e2 = add x 3
+  io_call draw_rect ren rect e2 ey 3 3 255 60 60
+end
+
+if is_bfly
+  wx = sub x 14
+  wy = add y wing_dy
+  io_call draw_rect ren rect wx wy 28 7 235 55 80
+  bx = sub x 6
+  by = sub y 2
+  io_call draw_rect ren rect bx by 12 14 250 200 50
+  e1 = sub x 4
+  ey = add y 2
+  io_call draw_rect ren rect e1 ey 3 3 20 20 35
+  e2 = add x 1
+  io_call draw_rect ren rect e2 ey 3 3 20 20 35
+end
+
+if is_bee
+  wx = sub x 12
+  wy = add y wing_dy
+  io_call draw_rect ren rect wx wy 24 6 70 175 255
+  bx = sub x 6
+  io_call draw_rect ren rect bx y 12 12 255 225 65
+  sx = sub x 6
+  sy = add y 5
+  io_call draw_rect ren rect sx sy 12 3 35 70 160
+  e1 = sub x 4
+  ey = add y 2
+  io_call draw_rect ren rect e1 ey 2 2 255 60 60
+  e2 = add x 2
+  io_call draw_rect ren rect e2 ey 2 2 255 60 60
+end
+
+# Live-swappable per-frame routine!
 io frame (ren, keys, rect)
 step TICK
-SDL_SetRenderDrawColor ren 8 8 20 255
+t = reg_get tick
+
+# Respawn wave if not spawned OR if all enemies cleared!
+ecount = tbl_count enemies
+all_dead = eq ecount 0
+spawned = reg_get wave_spawned
+need_init = eq spawned 0
+need_spawn = or need_init all_dead
+if need_spawn
+  for_range row 0 3
+    kind = sub 2 row
+    ry0 = mul row 44
+    by = add 68 ry0
+    for_range col 0 8
+      r8 = mul row 8
+      eid = add r8 col
+      cx0 = mul col 56
+      bx = add 124 cx0
+      step SPAWN_ENEMY eid bx by kind
+    end
+  end
+  step MARK_SPAWNED 1
+end
+
+# Move formation smoothly every 2 ticks
+t_even = mod t 2
+move_swarm = eq t_even 0
+if move_swarm
+  step SWARM_STEP
+end
+
+# Player controls: Arrows / A-D to move, Space (44) to shoot, R (21) to restart if dead
+k_left = ptr_read_u8 keys 80
+k_a = ptr_read_u8 keys 4
+go_left = or k_left k_a
+if go_left
+  step MOVE -6
+end
+
+k_right = ptr_read_u8 keys 79
+k_d = ptr_read_u8 keys 7
+go_right = or k_right k_d
+if go_right
+  step MOVE 6
+end
+
+k_space = ptr_read_u8 keys 44
+if k_space
+  step FIRE_PLAYER
+end
+
+k_r = ptr_read_u8 keys 21
+if k_r
+  step RESET_PLAYER
+end
+
+# Advance player bullets & explosions
+for_tbl pbullets pid
+  ny = step STEP_PBULLET pid
+  off = lt ny 0
+  if off
+    step DEL_PBULLET pid
+  end
+end
+for_tbl booms bid
+  nt = step STEP_BOOM bid
+  done = le nt 0
+  if done
+    step DEL_BOOM bid
+  end
+end
+
+# Alternating enemy fire schedule:
+# Bosses fire every 37 ticks, Butterflies every 29 ticks, Bees every 23 ticks!
+swx = reg_get swarm_x
+for_tbl enemies eid
+  bx = tbl_get enemies eid 0
+  by = tbl_get enemies eid 1
+  kind = tbl_get enemies eid 2
+  ex = call alt_enemy_x bx swx kind eid t
+  ey = call alt_enemy_y by kind eid t
+
+  # Staggered alternating shot timing per kind + enemy index
+  is_boss = eq kind 2
+  is_bfly = eq kind 1
+  per0 = sel is_boss 97 83
+  period = sel is_bfly 71 per0
+  off = mul eid 19
+  t_off = add t off
+  rem_f = mod t_off period
+  should_fire = eq rem_f 0
+  if should_fire
+    sy = add ey 14
+    step FIRE_ENEMY ex sy
+  end
+
+  # Check player bullet collisions against this enemy!
+  for_tbl pbullets pid
+    still_e = tbl_has enemies eid
+    still_b = tbl_has pbullets pid
+    both = and still_e still_b
+    if both
+      pbx = tbl_get pbullets pid 0
+      pby = tbl_get pbullets pid 1
+      dx0 = sub pbx ex
+      dx = abs dx0
+      dy0 = sub pby ey
+      dy = abs dy0
+      hx = lt dx 18
+      hy = lt dy 16
+      hit = and hx hy
+      if hit
+        pts0 = add kind 1
+        pts = mul pts0 100
+        step KILL_ENEMY eid pts
+        step DEL_PBULLET pid
+        step SPAWN_BOOM ex ey
+      end
+    end
+  end
+end
+
+# Advance enemy bullets & check collision with player ship!
+px = reg_get player_x
+for_tbl ebullets ebid
+  eny = step STEP_EBULLET ebid
+  eoff = gt eny 480
+  if eoff
+    step DEL_EBULLET ebid
+  end
+  has_eb = tbl_has ebullets ebid
+  if has_eb
+    ebx = tbl_get ebullets ebid 0
+    eby = tbl_get ebullets ebid 1
+    dx0 = sub ebx px
+    dx = abs dx0
+    dy0 = sub eby 424
+    dy = abs dy0
+    hx = lt dx 16
+    hy = lt dy 14
+    hit = and hx hy
+    if hit
+      step DEL_EBULLET ebid
+      step HIT_PLAYER
+      step SPAWN_BOOM px 424
+    end
+  end
+end
+
+# ---------- Render ----------
+SDL_SetRenderDrawColor ren 8 8 22 255
 SDL_RenderClear ren
+
+# Scrolling starfield
+for_range i 0 24
+  sx1 = mul i 97
+  sx2 = add sx1 31
+  sx = mod sx2 636
+  spd = mod i 3
+  spd1 = add spd 1
+  dy = mul t spd1
+  sy1 = mul i 53
+  sy2 = add sy1 dy
+  sy = mod sy2 476
+  bright = mul spd1 70
+  io_call draw_rect ren rect sx sy 2 2 bright bright 240
+end
+
+# Render enemies at alternating positions
+flap_div = divz t 14
+flap = mod flap_div 2
+for_tbl enemies eid
+  bx = tbl_get enemies eid 0
+  by = tbl_get enemies eid 1
+  kind = tbl_get enemies eid 2
+  ex = call alt_enemy_x bx swx kind eid t
+  ey = call alt_enemy_y by kind eid t
+  io_call draw_enemy ren rect ex ey kind flap
+end
+
+# Render player bullets (bright cyan laser bolts with white core)
+for_tbl pbullets pid
+  pbx = tbl_get pbullets pid 0
+  pby = tbl_get pbullets pid 1
+  lx = sub pbx 2
+  io_call draw_rect ren rect lx pby 4 14 70 235 255
+  cx = sub pbx 1
+  io_call draw_rect ren rect cx pby 2 10 255 255 255
+end
+
+# Render enemy bullets (glowing crimson/amber bolts)
+for_tbl ebullets ebid
+  ebx = tbl_get ebullets ebid 0
+  eby = tbl_get ebullets ebid 1
+  lx = sub ebx 3
+  io_call draw_rect ren rect lx eby 6 10 255 65 65
+  cx = sub ebx 1
+  cy = add eby 2
+  io_call draw_rect ren rect cx cy 2 6 255 235 120
+end
+
+# Render expanding pixel explosions
+for_tbl booms bid
+  bx = tbl_get booms bid 0
+  by = tbl_get booms bid 1
+  ttl = tbl_get booms bid 2
+  age = sub 15 ttl
+  rad = mul age 2
+  x1 = sub bx rad
+  y1 = sub by rad
+  sz = mul rad 2
+  io_call draw_rect ren rect x1 y1 sz 4 255 170 40
+  io_call draw_rect ren rect x1 by sz 4 255 95 40
+  io_call draw_rect ren rect bx y1 4 sz 255 235 120
+end
+
+# Render player ship (blinks during invulnerability; hidden if lives == 0)
+lv = reg_get lives
+iv = reg_get invuln
+iv_blk = divz iv 4
+iv_vis = mod iv_blk 2
+iv_ok = eq iv_vis 0
+is_alive = gt lv 0
+show_ship = and is_alive iv_ok
+if show_ship
+  nx = sub px 3
+  io_call draw_rect ren rect nx 406 6 28 245 245 255
+  bx = sub px 7
+  io_call draw_rect ren rect bx 416 14 18 235 235 245
+  wx = sub px 18
+  io_call draw_rect ren rect wx 424 36 8 220 225 240
+  lx = sub px 18
+  io_call draw_rect ren rect lx 418 4 14 230 55 70
+  rx = add px 14
+  io_call draw_rect ren rect rx 418 4 14 230 55 70
+  cx = sub px 3
+  io_call draw_rect ren rect cx 415 6 7 60 210 255
+  fl = mod t 4
+  fl_h = add 5 fl
+  fx = sub px 4
+  io_call draw_rect ren rect fx 434 8 fl_h 255 165 30
+  fx2 = sub px 2
+  io_call draw_rect ren rect fx2 434 4 4 255 245 140
+end
+
+# HUD: life icons (top-left) + score bar (top-right)
+for_range li 0 lv
+  lx0 = mul li 22
+  lx = add 14 lx0
+  io_call draw_rect ren rect lx 14 14 8 235 235 250
+  lx2 = add lx 4
+  io_call draw_rect ren rect lx2 10 6 4 60 210 255
+end
+sc = reg_get score
+sc_w0 = divz sc 25
+sc_w = min sc_w0 260
+sc_x = sub 624 sc_w
+io_call draw_rect ren rect 364 14 260 8 30 35 60
+has_sc = gt sc_w 0
+if has_sc
+  io_call draw_rect ren rect sc_x 14 sc_w 8 250 205 55
+end
+
 SDL_RenderPresent ren
 
-# Entry point: creates window once, then loops calling live-swappable `frame`.
 io main ()
 SDL_Init 32
 win = SDL_CreateWindow "ultralang - galaga (live)" 0x2FFF0000 0x2FFF0000 640 480 4
