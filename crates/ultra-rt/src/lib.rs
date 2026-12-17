@@ -19,7 +19,6 @@ use ultra_check::{
 };
 use ultra_ir::{
     BinaryError, ContentHash, IoArg, IoExpr, IoStmt, ParseError, StateSchema, load_module_bytes,
-    parse_module,
 };
 use ultra_jit::{CompileStats, EvalError, UltraJit, Value, runtime_ops};
 
