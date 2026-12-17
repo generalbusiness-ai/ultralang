@@ -29,7 +29,7 @@ Invariants (BFS model-checked at `check`/`build`/`swap`):
 - `inv <name> reg_bound <reg> ==|!=|<|<=|>|>= <lit|reg>`
 - `inv <name> count_bound tbl|rel|queue <target> ==|!=|<|<=|>|>= <lit>`
 
-Transactions (`tx <name> (p0:lo..hi, ...)` — atomic, clamped writes, no externs):
+Transactions (`tx <name> (p0:lo..hi, ...)` — atomic, clamped writes, no externs, pure scalar `call fn` faithfully evaluated during BFS model checking):
 - Scalar ops + `reg_get r`, `reg_set r v`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard cond` (aborts tx cleanly if 0; put guards BEFORE writes), `emit tag val`, `call fn args...`.
 
 ## 3. Direct C FFI (`extern`/`ext`) & Effectful Routines (`io`)

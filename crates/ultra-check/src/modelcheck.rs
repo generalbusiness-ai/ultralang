@@ -1,9 +1,12 @@
 use crate::CheckedModule;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::time::Instant;
-use ultra_ir::{Arg, BinOp, CmpOp, CountTarget, InvKind, RegRhs, StateSchema, TxDef, TxOp, UnOp};
+use ultra_ir::{
+    Arg, BinOp, CmpOp, CountTarget, FnDef, InvDef, InvKind, Interval, Op, RegRhs, StateSchema,
+    TxDef, TxOp, UnOp,
+};
 
 /// Bounded model checking parameters (downscaled finite domain).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -26,6 +29,9 @@ impl Default for ModelCheckConfig {
     }
 }
 
+/// Cap on Cartesian parameter combinations generated for a single high-arity `tx` during BFS.
+const MAX_ARG_COMBOS_PER_TX: usize = 256;
+
 /// Deterministic, hashable snapshot of a bounded state arena.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StateSnapshot {
@@ -43,6 +49,15 @@ impl StateSnapshot {
             rels: vec![BTreeSet::new(); schema.rels.len()],
             queues: vec![VecDeque::new(); schema.queues.len()],
         }
+    }
+
+    /// Copies `src` into `self` reusing existing outer `Vec` allocations when possible.
+    #[inline]
+    pub fn copy_from(&mut self, src: &Self) {
+        self.regs.clone_from(&src.regs);
+        self.tables.clone_from(&src.tables);
+        self.rels.clone_from(&src.rels);
+        self.queues.clone_from(&src.queues);
     }
 
     pub fn format_compact(&self, schema: &StateSchema) -> String {
@@ -104,9 +119,392 @@ pub struct StepOutcome {
     pub emitted: Vec<(i64, i64)>,
 }
 
+/// Pre-resolved, index-addressed transaction op (zero string lookups during execution/BFS).
+#[derive(Debug, Clone)]
+pub enum CompiledTxOp {
+    Id(Arg),
+    Bin { op: BinOp, a: Arg, b: Arg },
+    Un { op: UnOp, a: Arg },
+    Sel { cond: Arg, t: Arg, f: Arg },
+    RegGet { idx: usize },
+    RegSet { idx: usize, name: String, range: Interval, val: Arg },
+    TblHas { idx: usize, id: Arg },
+    TblGet { idx: usize, id: Arg, col: usize },
+    TblPut { idx: usize, cap: usize, id: Arg, cols: Vec<Arg> },
+    TblDel { idx: usize, id: Arg },
+    TblCount { idx: usize },
+    RelHas { idx: usize, vals: Vec<Arg> },
+    RelAdd { idx: usize, cap: usize, vals: Vec<Arg> },
+    RelDel { idx: usize, vals: Vec<Arg> },
+    RelDelWhere { idx: usize, col: usize, val: Arg },
+    RelCount { idx: usize },
+    QLen { idx: usize },
+    QFull { idx: usize, cap: usize },
+    QPush { idx: usize, cap: usize, val: Arg },
+    QPeek { idx: usize },
+    QPop { idx: usize },
+    Guard(Arg),
+    Emit { tag: i64, val: Arg },
+    CallFn { func: String, args: Vec<Arg> },
+}
+
+/// Pre-compiled transaction with pre-resolved schema indices and rollback fast-path flags.
+#[derive(Debug, Clone)]
+pub struct CompiledTx {
+    pub name: String,
+    pub param_count: usize,
+    pub ops: Vec<CompiledTxOp>,
+    pub can_mutate_in_place: bool,
+    pub only_mutates_regs: bool,
+}
+
+/// Pre-compiled invariant with pre-resolved schema indices.
+#[derive(Debug, Clone)]
+enum CompiledInvKind {
+    NoDangling {
+        rel_idx: usize,
+        rel_name: String,
+        col: usize,
+        tbl_idx: usize,
+        tbl_name: String,
+    },
+    ColImpliesNoRel {
+        tbl_idx: usize,
+        tbl_name: String,
+        col: usize,
+        eq_val: i64,
+        rel_idx: usize,
+        rel_name: String,
+        rel_col: usize,
+    },
+    CountEq {
+        target: CompiledCountTarget,
+        target_label: String,
+        reg_idx: usize,
+        reg_name: String,
+    },
+    RegBound {
+        reg_idx: usize,
+        reg_name: String,
+        cmp: CmpOp,
+        rhs: CompiledRegRhs,
+    },
+    CountBound {
+        target: CompiledCountTarget,
+        target_label: String,
+        cmp: CmpOp,
+        bound: i64,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompiledCountTarget {
+    Table(usize),
+    Rel(usize),
+    Queue(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompiledRegRhs {
+    Lit(i64),
+    Reg(usize),
+}
+
+#[derive(Debug, Clone)]
+struct CompiledInv {
+    name: String,
+    kind: CompiledInvKind,
+}
+
+/// Pre-compiles all transactions in `txs` against `schema` for O(1) index-addressed execution.
+pub fn compile_txs(schema: &StateSchema, txs: &[TxDef]) -> Vec<CompiledTx> {
+    let reg_map: HashMap<&str, usize> = schema
+        .regs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.as_str(), i))
+        .collect();
+    let tbl_map: HashMap<&str, usize> = schema
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.as_str(), i))
+        .collect();
+    let rel_map: HashMap<&str, usize> = schema
+        .rels
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.as_str(), i))
+        .collect();
+    let q_map: HashMap<&str, usize> = schema
+        .queues
+        .iter()
+        .enumerate()
+        .map(|(i, q)| (q.name.as_str(), i))
+        .collect();
+
+    txs.iter()
+        .map(|tx| compile_single_tx(schema, tx, &reg_map, &tbl_map, &rel_map, &q_map))
+        .collect()
+}
+
+fn compile_single_tx(
+    schema: &StateSchema,
+    tx: &TxDef,
+    reg_map: &HashMap<&str, usize>,
+    tbl_map: &HashMap<&str, usize>,
+    rel_map: &HashMap<&str, usize>,
+    q_map: &HashMap<&str, usize>,
+) -> CompiledTx {
+    let ops = tx
+        .ops
+        .iter()
+        .map(|op| match op {
+            TxOp::Id(a) => CompiledTxOp::Id(*a),
+            TxOp::Bin { op, a, b } => CompiledTxOp::Bin {
+                op: *op,
+                a: *a,
+                b: *b,
+            },
+            TxOp::Un { op, a } => CompiledTxOp::Un { op: *op, a: *a },
+            TxOp::Sel { cond, t, f } => CompiledTxOp::Sel {
+                cond: *cond,
+                t: *t,
+                f: *f,
+            },
+            TxOp::RegGet { reg } => CompiledTxOp::RegGet {
+                idx: reg_map[reg.as_str()],
+            },
+            TxOp::RegSet { reg, val } => {
+                let idx = reg_map[reg.as_str()];
+                CompiledTxOp::RegSet {
+                    idx,
+                    name: reg.clone(),
+                    range: schema.regs[idx].range,
+                    val: *val,
+                }
+            }
+            TxOp::TblHas { table, id } => CompiledTxOp::TblHas {
+                idx: tbl_map[table.as_str()],
+                id: *id,
+            },
+            TxOp::TblGet { table, id, col, .. } => CompiledTxOp::TblGet {
+                idx: tbl_map[table.as_str()],
+                id: *id,
+                col: *col,
+            },
+            TxOp::TblPut { table, id, cols } => {
+                let idx = tbl_map[table.as_str()];
+                CompiledTxOp::TblPut {
+                    idx,
+                    cap: schema.tables[idx].cap,
+                    id: *id,
+                    cols: cols.clone(),
+                }
+            }
+            TxOp::TblDel { table, id } => CompiledTxOp::TblDel {
+                idx: tbl_map[table.as_str()],
+                id: *id,
+            },
+            TxOp::TblCount { table } => CompiledTxOp::TblCount {
+                idx: tbl_map[table.as_str()],
+            },
+            TxOp::RelHas { rel, vals } => CompiledTxOp::RelHas {
+                idx: rel_map[rel.as_str()],
+                vals: vals.clone(),
+            },
+            TxOp::RelAdd { rel, vals } => {
+                let idx = rel_map[rel.as_str()];
+                CompiledTxOp::RelAdd {
+                    idx,
+                    cap: schema.rels[idx].cap,
+                    vals: vals.clone(),
+                }
+            }
+            TxOp::RelDel { rel, vals } => CompiledTxOp::RelDel {
+                idx: rel_map[rel.as_str()],
+                vals: vals.clone(),
+            },
+            TxOp::RelDelWhere { rel, col, val } => CompiledTxOp::RelDelWhere {
+                idx: rel_map[rel.as_str()],
+                col: *col,
+                val: *val,
+            },
+            TxOp::RelCount { rel } => CompiledTxOp::RelCount {
+                idx: rel_map[rel.as_str()],
+            },
+            TxOp::QLen { queue } => CompiledTxOp::QLen {
+                idx: q_map[queue.as_str()],
+            },
+            TxOp::QFull { queue } => {
+                let idx = q_map[queue.as_str()];
+                CompiledTxOp::QFull {
+                    idx,
+                    cap: schema.queues[idx].cap,
+                }
+            }
+            TxOp::QPush { queue, val } => {
+                let idx = q_map[queue.as_str()];
+                CompiledTxOp::QPush {
+                    idx,
+                    cap: schema.queues[idx].cap,
+                    val: *val,
+                }
+            }
+            TxOp::QPeek { queue } => CompiledTxOp::QPeek {
+                idx: q_map[queue.as_str()],
+            },
+            TxOp::QPop { queue } => CompiledTxOp::QPop {
+                idx: q_map[queue.as_str()],
+            },
+            TxOp::Guard(cond) => CompiledTxOp::Guard(*cond),
+            TxOp::Emit { tag, val } => CompiledTxOp::Emit {
+                tag: *tag,
+                val: *val,
+            },
+            TxOp::CallFn { func, args } => CompiledTxOp::CallFn {
+                func: func.clone(),
+                args: args.clone(),
+            },
+        })
+        .collect();
+
+    CompiledTx {
+        name: tx.name.clone(),
+        param_count: tx.params.len(),
+        ops,
+        can_mutate_in_place: tx_can_mutate_in_place(tx),
+        only_mutates_regs: tx_only_mutates_regs(tx),
+    }
+}
+
+fn compile_invs(schema: &StateSchema, invs: &[InvDef]) -> Vec<CompiledInv> {
+    let reg_map: HashMap<&str, usize> = schema
+        .regs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.as_str(), i))
+        .collect();
+    let tbl_map: HashMap<&str, usize> = schema
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.as_str(), i))
+        .collect();
+    let rel_map: HashMap<&str, usize> = schema
+        .rels
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.as_str(), i))
+        .collect();
+    let q_map: HashMap<&str, usize> = schema
+        .queues
+        .iter()
+        .enumerate()
+        .map(|(i, q)| (q.name.as_str(), i))
+        .collect();
+
+    let resolve_target = |t: &CountTarget| -> Option<CompiledCountTarget> {
+        match t {
+            CountTarget::Table(n) => tbl_map.get(n.as_str()).copied().map(CompiledCountTarget::Table),
+            CountTarget::Rel(n) => rel_map.get(n.as_str()).copied().map(CompiledCountTarget::Rel),
+            CountTarget::Queue(n) => q_map.get(n.as_str()).copied().map(CompiledCountTarget::Queue),
+        }
+    };
+
+    let mut out = Vec::with_capacity(invs.len());
+    for inv in invs {
+        let kind = match &inv.kind {
+            InvKind::NoDangling { rel, col, table } => {
+                let (Some(&rel_idx), Some(&tbl_idx)) =
+                    (rel_map.get(rel.as_str()), tbl_map.get(table.as_str()))
+                else {
+                    continue;
+                };
+                CompiledInvKind::NoDangling {
+                    rel_idx,
+                    rel_name: rel.clone(),
+                    col: *col,
+                    tbl_idx,
+                    tbl_name: table.clone(),
+                }
+            }
+            InvKind::ColImpliesNoRel {
+                table,
+                col,
+                eq_val,
+                rel,
+                rel_col,
+            } => {
+                let (Some(&tbl_idx), Some(&rel_idx)) =
+                    (tbl_map.get(table.as_str()), rel_map.get(rel.as_str()))
+                else {
+                    continue;
+                };
+                CompiledInvKind::ColImpliesNoRel {
+                    tbl_idx,
+                    tbl_name: table.clone(),
+                    col: *col,
+                    eq_val: *eq_val,
+                    rel_idx,
+                    rel_name: rel.clone(),
+                    rel_col: *rel_col,
+                }
+            }
+            InvKind::CountEq { target, reg } => {
+                let (Some(ct), Some(&reg_idx)) = (resolve_target(target), reg_map.get(reg.as_str()))
+                else {
+                    continue;
+                };
+                CompiledInvKind::CountEq {
+                    target: ct,
+                    target_label: format!("{target:?}"),
+                    reg_idx,
+                    reg_name: reg.clone(),
+                }
+            }
+            InvKind::RegBound { reg, cmp, rhs } => {
+                let Some(&reg_idx) = reg_map.get(reg.as_str()) else {
+                    continue;
+                };
+                let rhs = match rhs {
+                    RegRhs::Lit(v) => CompiledRegRhs::Lit(*v),
+                    RegRhs::Reg(r2) => {
+                        let Some(&i2) = reg_map.get(r2.as_str()) else {
+                            continue;
+                        };
+                        CompiledRegRhs::Reg(i2)
+                    }
+                };
+                CompiledInvKind::RegBound {
+                    reg_idx,
+                    reg_name: reg.clone(),
+                    cmp: *cmp,
+                    rhs,
+                }
+            }
+            InvKind::CountBound { target, cmp, bound } => {
+                let Some(ct) = resolve_target(target) else {
+                    continue;
+                };
+                CompiledInvKind::CountBound {
+                    target: ct,
+                    target_label: format!("{target:?}"),
+                    cmp: *cmp,
+                    bound: *bound,
+                }
+            }
+        };
+        out.push(CompiledInv {
+            name: inv.name.clone(),
+            kind,
+        });
+    }
+    out
+}
+
 /// Returns true if `tx` can safely execute directly in-place on `state` without cloning
-/// `tables`/`rels`/`queues` (all `Guard`s and range-checked `RegSet`s precede any table/rel/queue
-/// mutation, and no `Guard` follows any mutation).
+/// `tables`/`rels`/`queues`.
 fn tx_can_mutate_in_place(tx: &TxDef) -> bool {
     let mut mutated_any = false;
     let mut mutated_collection = false;
@@ -119,8 +517,6 @@ fn tx_can_mutate_in_place(tx: &TxDef) -> bool {
             }
             TxOp::RegSet { .. } => {
                 if mutated_collection || mutated_any {
-                    // Multiple reg_sets or reg_set after collection mutation: could fail range check
-                    // after an earlier write.
                     return false;
                 }
                 mutated_any = true;
@@ -141,8 +537,7 @@ fn tx_can_mutate_in_place(tx: &TxDef) -> bool {
     true
 }
 
-/// Returns true if `tx` only mutates `regs` (never touches `tables`/`rels`/`queues`), so only
-/// `state.regs` needs to be saved for rollback instead of cloning every BTreeMap.
+/// Returns true if `tx` only mutates `regs` (never touches `tables`/`rels`/`queues`).
 fn tx_only_mutates_regs(tx: &TxDef) -> bool {
     tx.ops.iter().all(|op| {
         !matches!(
@@ -158,32 +553,31 @@ fn tx_only_mutates_regs(tx: &TxDef) -> bool {
     })
 }
 
-/// Executes one bounded transition atomically on `state` (rolls back cleanly if a `guard` fails
-/// or a register write would exceed its declared range).
-pub fn exec_tx_on_snapshot(
-    schema: &StateSchema,
-    tx: &TxDef,
+/// Executes a pre-compiled transaction atomically on `state` reusing caller-provided `slots`.
+pub fn exec_compiled_tx(
+    tx: &CompiledTx,
     args: &[i64],
     state: &mut StateSnapshot,
     cap_override: Option<usize>,
+    slots: &mut Vec<i64>,
     call_fn: impl FnMut(&str, &[i64]) -> i64,
 ) -> Result<StepOutcome, String> {
-    if args.len() != tx.params.len() {
+    if args.len() != tx.param_count {
         return Err(format!(
             "tx `{}` expects {} args, got {}",
             tx.name,
-            tx.params.len(),
+            tx.param_count,
             args.len()
         ));
     }
 
-    if tx_can_mutate_in_place(tx) {
-        return exec_tx_inner(schema, tx, args, state, cap_override, call_fn);
+    if tx.can_mutate_in_place {
+        return exec_compiled_inner(tx, args, state, cap_override, slots, call_fn);
     }
 
-    if tx_only_mutates_regs(tx) {
+    if tx.only_mutates_regs {
         let saved_regs = state.regs.clone();
-        match exec_tx_inner(schema, tx, args, state, cap_override, call_fn) {
+        match exec_compiled_inner(tx, args, state, cap_override, slots, call_fn) {
             Ok(outcome) if outcome.committed => Ok(outcome),
             Ok(outcome) => {
                 state.regs = saved_regs;
@@ -196,7 +590,7 @@ pub fn exec_tx_on_snapshot(
         }
     } else {
         let mut working = state.clone();
-        let outcome = exec_tx_inner(schema, tx, args, &mut working, cap_override, call_fn)?;
+        let outcome = exec_compiled_inner(tx, args, &mut working, cap_override, slots, call_fn)?;
         if outcome.committed {
             *state = working;
         }
@@ -204,142 +598,121 @@ pub fn exec_tx_on_snapshot(
     }
 }
 
-fn exec_tx_inner(
-    schema: &StateSchema,
-    tx: &TxDef,
+fn exec_compiled_inner(
+    tx: &CompiledTx,
     args: &[i64],
     working: &mut StateSnapshot,
     cap_override: Option<usize>,
+    slots: &mut Vec<i64>,
     mut call_fn: impl FnMut(&str, &[i64]) -> i64,
 ) -> Result<StepOutcome, String> {
-    let mut slots: Vec<i64> = Vec::with_capacity(args.len() + tx.ops.len());
+    slots.clear();
+    let needed = args.len() + tx.ops.len();
+    if slots.capacity() < needed {
+        slots.reserve(needed - slots.capacity());
+    }
     slots.extend_from_slice(args);
     let mut emitted = Vec::new();
 
     for op in &tx.ops {
         let val = match op {
-            TxOp::Id(a) => eval_arg(*a, &slots),
-            TxOp::Bin { op, a, b } => eval_bin(*op, eval_arg(*a, &slots), eval_arg(*b, &slots)),
-            TxOp::Un { op, a } => eval_un(*op, eval_arg(*a, &slots)),
-            TxOp::Sel { cond, t, f } => {
-                if eval_arg(*cond, &slots) != 0 {
-                    eval_arg(*t, &slots)
+            CompiledTxOp::Id(a) => eval_arg(*a, slots),
+            CompiledTxOp::Bin { op, a, b } => {
+                eval_bin(*op, eval_arg(*a, slots), eval_arg(*b, slots))
+            }
+            CompiledTxOp::Un { op, a } => eval_un(*op, eval_arg(*a, slots)),
+            CompiledTxOp::Sel { cond, t, f } => {
+                if eval_arg(*cond, slots) != 0 {
+                    eval_arg(*t, slots)
                 } else {
-                    eval_arg(*f, &slots)
+                    eval_arg(*f, slots)
                 }
             }
-            TxOp::RegGet { reg } => {
-                let idx = schema.regs.iter().position(|r| r.name == *reg).unwrap();
-                working.regs[idx]
-            }
-            TxOp::RegSet { reg, val } => {
-                let idx = schema.regs.iter().position(|r| r.name == *reg).unwrap();
-                let v = eval_arg(*val, &slots);
-                if !schema.regs[idx].range.contains(v) {
+            CompiledTxOp::RegGet { idx } => working.regs[*idx],
+            CompiledTxOp::RegSet {
+                idx,
+                name,
+                range,
+                val,
+            } => {
+                let v = eval_arg(*val, slots);
+                if !range.contains(v) {
                     return Err(format!(
-                        "reg `{reg}` write {v} violates declared range {}",
-                        schema.regs[idx].range
+                        "reg `{name}` write {v} violates declared range {range}"
                     ));
                 }
-                working.regs[idx] = v;
+                working.regs[*idx] = v;
                 1
             }
-            TxOp::TblHas { table, id } => {
-                let idx = schema.tables.iter().position(|t| t.name == *table).unwrap();
-                i64::from(working.tables[idx].contains_key(&eval_arg(*id, &slots)))
+            CompiledTxOp::TblHas { idx, id } => {
+                i64::from(working.tables[*idx].contains_key(&eval_arg(*id, slots)))
             }
-            TxOp::TblGet { table, id, col, .. } => {
-                let idx = schema.tables.iter().position(|t| t.name == *table).unwrap();
-                working.tables[idx]
-                    .get(&eval_arg(*id, &slots))
-                    .and_then(|row| row.get(*col))
-                    .copied()
-                    .unwrap_or(0)
-            }
-            TxOp::TblPut { table, id, cols } => {
-                let idx = schema.tables.iter().position(|t| t.name == *table).unwrap();
-                let cap = cap_override.map_or(schema.tables[idx].cap, |c| c.min(schema.tables[idx].cap));
-                let key = eval_arg(*id, &slots);
-                let exists = working.tables[idx].contains_key(&key);
-                if !exists && working.tables[idx].len() >= cap {
+            CompiledTxOp::TblGet { idx, id, col } => working.tables[*idx]
+                .get(&eval_arg(*id, slots))
+                .and_then(|row| row.get(*col))
+                .copied()
+                .unwrap_or(0),
+            CompiledTxOp::TblPut { idx, cap, id, cols } => {
+                let cap = cap_override.map_or(*cap, |c| c.min(*cap));
+                let key = eval_arg(*id, slots);
+                let exists = working.tables[*idx].contains_key(&key);
+                if !exists && working.tables[*idx].len() >= cap {
                     0
                 } else {
-                    let row: Vec<i64> = cols.iter().map(|c| eval_arg(*c, &slots)).collect();
-                    working.tables[idx].insert(key, row);
+                    let row: Vec<i64> = cols.iter().map(|c| eval_arg(*c, slots)).collect();
+                    working.tables[*idx].insert(key, row);
                     1
                 }
             }
-            TxOp::TblDel { table, id } => {
-                let idx = schema.tables.iter().position(|t| t.name == *table).unwrap();
-                i64::from(working.tables[idx].remove(&eval_arg(*id, &slots)).is_some())
+            CompiledTxOp::TblDel { idx, id } => {
+                i64::from(working.tables[*idx].remove(&eval_arg(*id, slots)).is_some())
             }
-            TxOp::TblCount { table } => {
-                let idx = schema.tables.iter().position(|t| t.name == *table).unwrap();
-                working.tables[idx].len() as i64
+            CompiledTxOp::TblCount { idx } => working.tables[*idx].len() as i64,
+            CompiledTxOp::RelHas { idx, vals } => {
+                let tuple: Vec<i64> = vals.iter().map(|v| eval_arg(*v, slots)).collect();
+                i64::from(working.rels[*idx].contains(&tuple))
             }
-            TxOp::RelHas { rel, vals } => {
-                let idx = schema.rels.iter().position(|r| r.name == *rel).unwrap();
-                let tuple: Vec<i64> = vals.iter().map(|v| eval_arg(*v, &slots)).collect();
-                i64::from(working.rels[idx].contains(&tuple))
-            }
-            TxOp::RelAdd { rel, vals } => {
-                let idx = schema.rels.iter().position(|r| r.name == *rel).unwrap();
-                let cap = cap_override.map_or(schema.rels[idx].cap, |c| c.min(schema.rels[idx].cap));
-                let tuple: Vec<i64> = vals.iter().map(|v| eval_arg(*v, &slots)).collect();
-                if working.rels[idx].contains(&tuple) {
+            CompiledTxOp::RelAdd { idx, cap, vals } => {
+                let cap = cap_override.map_or(*cap, |c| c.min(*cap));
+                let tuple: Vec<i64> = vals.iter().map(|v| eval_arg(*v, slots)).collect();
+                if working.rels[*idx].contains(&tuple) {
                     1
-                } else if working.rels[idx].len() >= cap {
+                } else if working.rels[*idx].len() >= cap {
                     0
                 } else {
-                    working.rels[idx].insert(tuple);
+                    working.rels[*idx].insert(tuple);
                     1
                 }
             }
-            TxOp::RelDel { rel, vals } => {
-                let idx = schema.rels.iter().position(|r| r.name == *rel).unwrap();
-                let tuple: Vec<i64> = vals.iter().map(|v| eval_arg(*v, &slots)).collect();
-                i64::from(working.rels[idx].remove(&tuple))
+            CompiledTxOp::RelDel { idx, vals } => {
+                let tuple: Vec<i64> = vals.iter().map(|v| eval_arg(*v, slots)).collect();
+                i64::from(working.rels[*idx].remove(&tuple))
             }
-            TxOp::RelDelWhere { rel, col, val } => {
-                let idx = schema.rels.iter().position(|r| r.name == *rel).unwrap();
-                let needle = eval_arg(*val, &slots);
-                let before = working.rels[idx].len();
-                working.rels[idx].retain(|t| t[*col] != needle);
-                (before - working.rels[idx].len()) as i64
+            CompiledTxOp::RelDelWhere { idx, col, val } => {
+                let needle = eval_arg(*val, slots);
+                let before = working.rels[*idx].len();
+                working.rels[*idx].retain(|t| t[*col] != needle);
+                (before - working.rels[*idx].len()) as i64
             }
-            TxOp::RelCount { rel } => {
-                let idx = schema.rels.iter().position(|r| r.name == *rel).unwrap();
-                working.rels[idx].len() as i64
+            CompiledTxOp::RelCount { idx } => working.rels[*idx].len() as i64,
+            CompiledTxOp::QLen { idx } => working.queues[*idx].len() as i64,
+            CompiledTxOp::QFull { idx, cap } => {
+                let cap = cap_override.map_or(*cap, |c| c.min(*cap));
+                i64::from(working.queues[*idx].len() >= cap)
             }
-            TxOp::QLen { queue } => {
-                let idx = schema.queues.iter().position(|q| q.name == *queue).unwrap();
-                working.queues[idx].len() as i64
-            }
-            TxOp::QFull { queue } => {
-                let idx = schema.queues.iter().position(|q| q.name == *queue).unwrap();
-                let cap = cap_override.map_or(schema.queues[idx].cap, |c| c.min(schema.queues[idx].cap));
-                i64::from(working.queues[idx].len() >= cap)
-            }
-            TxOp::QPush { queue, val } => {
-                let idx = schema.queues.iter().position(|q| q.name == *queue).unwrap();
-                let cap = cap_override.map_or(schema.queues[idx].cap, |c| c.min(schema.queues[idx].cap));
-                if working.queues[idx].len() >= cap {
+            CompiledTxOp::QPush { idx, cap, val } => {
+                let cap = cap_override.map_or(*cap, |c| c.min(*cap));
+                if working.queues[*idx].len() >= cap {
                     0
                 } else {
-                    working.queues[idx].push_back(eval_arg(*val, &slots));
+                    working.queues[*idx].push_back(eval_arg(*val, slots));
                     1
                 }
             }
-            TxOp::QPeek { queue } => {
-                let idx = schema.queues.iter().position(|q| q.name == *queue).unwrap();
-                working.queues[idx].front().copied().unwrap_or(0)
-            }
-            TxOp::QPop { queue } => {
-                let idx = schema.queues.iter().position(|q| q.name == *queue).unwrap();
-                working.queues[idx].pop_front().unwrap_or(0)
-            }
-            TxOp::Guard(cond) => {
-                if eval_arg(*cond, &slots) == 0 {
+            CompiledTxOp::QPeek { idx } => working.queues[*idx].front().copied().unwrap_or(0),
+            CompiledTxOp::QPop { idx } => working.queues[*idx].pop_front().unwrap_or(0),
+            CompiledTxOp::Guard(cond) => {
+                if eval_arg(*cond, slots) == 0 {
                     return Ok(StepOutcome {
                         committed: false,
                         return_val: 0,
@@ -348,12 +721,12 @@ fn exec_tx_inner(
                 }
                 1
             }
-            TxOp::Emit { tag, val } => {
-                emitted.push((*tag, eval_arg(*val, &slots)));
+            CompiledTxOp::Emit { tag, val } => {
+                emitted.push((*tag, eval_arg(*val, slots)));
                 1
             }
-            TxOp::CallFn { func, args } => {
-                let a: Vec<i64> = args.iter().map(|x| eval_arg(*x, &slots)).collect();
+            CompiledTxOp::CallFn { func, args } => {
+                let a: Vec<i64> = args.iter().map(|x| eval_arg(*x, slots)).collect();
                 call_fn(func, &a)
             }
         };
@@ -365,6 +738,119 @@ fn exec_tx_inner(
         return_val: slots.last().copied().unwrap_or(0),
         emitted,
     })
+}
+
+/// Executes one bounded transition atomically on `state` (rolls back cleanly if a `guard` fails
+/// or a register write would exceed its declared range).
+pub fn exec_tx_on_snapshot(
+    schema: &StateSchema,
+    tx: &TxDef,
+    args: &[i64],
+    state: &mut StateSnapshot,
+    cap_override: Option<usize>,
+    call_fn: impl FnMut(&str, &[i64]) -> i64,
+) -> Result<StepOutcome, String> {
+    let reg_map: HashMap<&str, usize> = schema
+        .regs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.as_str(), i))
+        .collect();
+    let tbl_map: HashMap<&str, usize> = schema
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.as_str(), i))
+        .collect();
+    let rel_map: HashMap<&str, usize> = schema
+        .rels
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.as_str(), i))
+        .collect();
+    let q_map: HashMap<&str, usize> = schema
+        .queues
+        .iter()
+        .enumerate()
+        .map(|(i, q)| (q.name.as_str(), i))
+        .collect();
+    let compiled = compile_single_tx(schema, tx, &reg_map, &tbl_map, &rel_map, &q_map);
+    let mut slots = Vec::with_capacity(args.len() + tx.ops.len());
+    exec_compiled_tx(&compiled, args, state, cap_override, &mut slots, call_fn)
+}
+
+/// Evaluates a pure scalar `FnDef` directly during model checking (so `tx`s calling pure scalar
+/// helper `fn`s are faithfully verified instead of stubbed as `0`).
+fn eval_scalar_fn(
+    fns: &[FnDef],
+    fn_map: &HashMap<&str, usize>,
+    name: &str,
+    args: &[i64],
+    depth: usize,
+) -> i64 {
+    if depth >= 64 {
+        return 0;
+    }
+    let Some(&idx) = fn_map.get(name) else {
+        return 0;
+    };
+    let f = &fns[idx];
+    if args.len() != f.params.len() {
+        return 0;
+    }
+    let mut slots: Vec<i64> = Vec::with_capacity(args.len() + f.ops.len());
+    slots.extend_from_slice(args);
+    for op in &f.ops {
+        let v = match op {
+            Op::Id(a) => eval_arg(*a, &slots),
+            Op::Bin { op, a, b } => eval_bin(*op, eval_arg(*a, &slots), eval_arg(*b, &slots)),
+            Op::Un { op, a } => eval_un(*op, eval_arg(*a, &slots)),
+            Op::Sel { cond, t, f } => {
+                if eval_arg(*cond, &slots) != 0 {
+                    eval_arg(*t, &slots)
+                } else {
+                    eval_arg(*f, &slots)
+                }
+            }
+            Op::Call { func, args } => {
+                let sub: Vec<i64> = args.iter().map(|x| eval_arg(*x, &slots)).collect();
+                eval_scalar_fn(fns, fn_map, func, &sub, depth + 1)
+            }
+            _ => 0,
+        };
+        slots.push(v);
+    }
+    slots.last().copied().unwrap_or(0)
+}
+
+struct BfsNode {
+    parent: Option<usize>,
+    tx_idx: usize,
+    args_idx: usize,
+}
+
+fn reconstruct_trace(
+    nodes: &[BfsNode],
+    mut cur_node: usize,
+    last_tx_idx: usize,
+    last_args_idx: usize,
+    compiled_txs: &[CompiledTx],
+    tx_domains: &[Vec<Vec<i64>>],
+) -> Vec<TraceStep> {
+    let mut steps = vec![TraceStep {
+        tx: compiled_txs[last_tx_idx].name.clone(),
+        args: tx_domains[last_tx_idx][last_args_idx].clone(),
+    }];
+    while let Some(p) = nodes[cur_node].parent {
+        let n = &nodes[cur_node];
+        steps.push(TraceStep {
+            tx: compiled_txs[n.tx_idx].name.clone(),
+            args: tx_domains[n.tx_idx][n.args_idx].clone(),
+        });
+        cur_node = p;
+    }
+    steps.reverse();
+    steps
 }
 
 /// Exhaustively BFS model-checks all declared invariants (`inv`) over reachable states.
@@ -392,8 +878,18 @@ pub fn model_check(
         });
     }
 
+    let compiled_txs = compile_txs(schema, &checked.module.txs);
+    let compiled_invs = compile_invs(schema, &checked.module.invs);
+    let fn_map: HashMap<&str, usize> = checked
+        .module
+        .fns
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+
     let init = StateSnapshot::initial(schema);
-    if let Some((inv_name, reason)) = check_all_invs(schema, &checked.module.invs, &init) {
+    if let Some((inv_name, reason)) = check_compiled_invs(&compiled_invs, &init) {
         return Err(ModelCheckFailure {
             invariant: inv_name,
             reason,
@@ -404,15 +900,21 @@ pub fn model_check(
         });
     }
 
-    let mut visited: HashSet<StateSnapshot> = HashSet::new();
-    let mut queue: VecDeque<(StateSnapshot, Vec<TraceStep>)> = VecDeque::new();
+    let mut visited: HashSet<StateSnapshot> = HashSet::with_capacity(cfg.max_states.min(1024));
+    let mut nodes: Vec<BfsNode> = Vec::with_capacity(cfg.max_states.min(1024));
+    let mut queue: VecDeque<(StateSnapshot, usize)> = VecDeque::new();
     visited.insert(init.clone());
-    queue.push_back((init, Vec::new()));
+    nodes.push(BfsNode {
+        parent: None,
+        tx_idx: 0,
+        args_idx: 0,
+    });
+    queue.push_back((init.clone(), 0));
 
     let mut transitions_fired = 0usize;
     let mut exhaustive = true;
 
-    // Precompute downscaled parameter combinations per tx.
+    // Precompute downscaled parameter combinations per tx (capped for high-arity txs).
     let tx_domains: Vec<Vec<Vec<i64>>> = checked
         .module
         .txs
@@ -420,33 +922,39 @@ pub fn model_check(
         .map(|tx| enumerate_tx_args(tx, cfg.max_param_domain))
         .collect();
 
-    while let Some((cur_state, trace)) = queue.pop_front() {
-        for (tx, arg_combos) in checked.module.txs.iter().zip(&tx_domains) {
-            for args in arg_combos {
-                let mut next = cur_state.clone();
-                let res = exec_tx_on_snapshot(
-                    schema,
+    // Reusable scratch buffers eliminate millions of heap allocs in the hot BFS loop.
+    let mut next = init;
+    let mut slots: Vec<i64> = Vec::with_capacity(64);
+    let fns_ref = &checked.module.fns;
+
+    while let Some((cur_state, cur_node)) = queue.pop_front() {
+        for (tx_idx, (tx, arg_combos)) in compiled_txs.iter().zip(&tx_domains).enumerate() {
+            for (args_idx, args) in arg_combos.iter().enumerate() {
+                next.copy_from(&cur_state);
+                let res = exec_compiled_tx(
                     tx,
                     args,
                     &mut next,
                     Some(cfg.max_cap),
-                    |_fn_name, _a| 0,
+                    &mut slots,
+                    |fn_name, fn_args| eval_scalar_fn(fns_ref, &fn_map, fn_name, fn_args, 0),
                 );
                 transitions_fired += 1;
 
-                let step = TraceStep {
-                    tx: tx.name.clone(),
-                    args: args.clone(),
-                };
-                let mut next_trace = trace.clone();
-                next_trace.push(step);
-
                 match res {
                     Err(runtime_err) => {
+                        let trace = reconstruct_trace(
+                            &nodes,
+                            cur_node,
+                            tx_idx,
+                            args_idx,
+                            &compiled_txs,
+                            &tx_domains,
+                        );
                         return Err(ModelCheckFailure {
                             invariant: "reg_range_safety".into(),
                             reason: runtime_err,
-                            trace: next_trace,
+                            trace,
                             failing_state: cur_state.format_compact(schema),
                             states_explored: visited.len(),
                             elapsed_us: start.elapsed().as_micros() as u64,
@@ -456,25 +964,39 @@ pub fn model_check(
                     Ok(_) => {}
                 }
 
-                if let Some((inv_name, reason)) =
-                    check_all_invs(schema, &checked.module.invs, &next)
-                {
+                if let Some((inv_name, reason)) = check_compiled_invs(&compiled_invs, &next) {
+                    let trace = reconstruct_trace(
+                        &nodes,
+                        cur_node,
+                        tx_idx,
+                        args_idx,
+                        &compiled_txs,
+                        &tx_domains,
+                    );
                     return Err(ModelCheckFailure {
                         invariant: inv_name,
                         reason,
-                        trace: next_trace,
+                        trace,
                         failing_state: next.format_compact(schema),
                         states_explored: visited.len(),
                         elapsed_us: start.elapsed().as_micros() as u64,
                     });
                 }
 
-                if visited.insert(next.clone()) {
+                if !visited.contains(&next) {
+                    let inserted = next.clone();
+                    visited.insert(inserted.clone());
                     if visited.len() >= cfg.max_states {
                         exhaustive = false;
                         break;
                     }
-                    queue.push_back((next, next_trace));
+                    let child_node = nodes.len();
+                    nodes.push(BfsNode {
+                        parent: Some(cur_node),
+                        tx_idx,
+                        args_idx,
+                    });
+                    queue.push_back((inserted, child_node));
                 }
             }
             if !exhaustive {
@@ -496,16 +1018,19 @@ pub fn model_check(
 }
 
 fn enumerate_tx_args(tx: &TxDef, max_domain: i64) -> Vec<Vec<i64>> {
-    let mut combos = vec![Vec::new()];
+    let mut combos = vec![Vec::with_capacity(tx.params.len())];
     for p in &tx.params {
         let lo = p.range.lo();
         let hi = p.range.hi().min(lo.saturating_add(max_domain - 1));
-        let mut next = Vec::new();
-        for c in &combos {
+        let mut next = Vec::with_capacity((combos.len() * (hi - lo + 1) as usize).min(MAX_ARG_COMBOS_PER_TX));
+        'outer: for c in &combos {
             for v in lo..=hi {
                 let mut row = c.clone();
                 row.push(v);
                 next.push(row);
+                if next.len() >= MAX_ARG_COMBOS_PER_TX {
+                    break 'outer;
+                }
             }
         }
         combos = next;
@@ -513,50 +1038,58 @@ fn enumerate_tx_args(tx: &TxDef, max_domain: i64) -> Vec<Vec<i64>> {
     combos
 }
 
-pub fn check_all_invs(
-    schema: &StateSchema,
-    invs: &[ultra_ir::InvDef],
-    state: &StateSnapshot,
-) -> Option<(String, String)> {
+fn check_compiled_invs(invs: &[CompiledInv], state: &StateSnapshot) -> Option<(String, String)> {
     for inv in invs {
-        if let Some(reason) = check_single_inv(schema, &inv.kind, state) {
+        if let Some(reason) = check_single_compiled_inv(&inv.kind, state) {
             return Some((inv.name.clone(), reason));
         }
     }
     None
 }
 
-fn check_single_inv(schema: &StateSchema, kind: &InvKind, state: &StateSnapshot) -> Option<String> {
+fn compiled_target_count(target: CompiledCountTarget, state: &StateSnapshot) -> i64 {
+    match target {
+        CompiledCountTarget::Table(i) => state.tables[i].len() as i64,
+        CompiledCountTarget::Rel(i) => state.rels[i].len() as i64,
+        CompiledCountTarget::Queue(i) => state.queues[i].len() as i64,
+    }
+}
+
+fn check_single_compiled_inv(kind: &CompiledInvKind, state: &StateSnapshot) -> Option<String> {
     match kind {
-        InvKind::NoDangling { rel, col, table } => {
-            let r_idx = schema.rels.iter().position(|r| r.name == *rel)?;
-            let t_idx = schema.tables.iter().position(|t| t.name == *table)?;
-            for tuple in &state.rels[r_idx] {
+        CompiledInvKind::NoDangling {
+            rel_idx,
+            rel_name,
+            col,
+            tbl_idx,
+            tbl_name,
+        } => {
+            for tuple in &state.rels[*rel_idx] {
                 let key = tuple[*col];
-                if !state.tables[t_idx].contains_key(&key) {
+                if !state.tables[*tbl_idx].contains_key(&key) {
                     return Some(format!(
-                        "tuple {:?} in `{rel}` references missing key {key} in `{table}`",
+                        "tuple {:?} in `{rel_name}` references missing key {key} in `{tbl_name}`",
                         tuple
                     ));
                 }
             }
             None
         }
-        InvKind::ColImpliesNoRel {
-            table,
+        CompiledInvKind::ColImpliesNoRel {
+            tbl_idx,
+            tbl_name,
             col,
             eq_val,
-            rel,
+            rel_idx,
+            rel_name,
             rel_col,
         } => {
-            let t_idx = schema.tables.iter().position(|t| t.name == *table)?;
-            let r_idx = schema.rels.iter().position(|r| r.name == *rel)?;
-            for (id, row) in &state.tables[t_idx] {
+            for (id, row) in &state.tables[*tbl_idx] {
                 if row[*col] == *eq_val {
-                    for tuple in &state.rels[r_idx] {
+                    for tuple in &state.rels[*rel_idx] {
                         if tuple[*rel_col] == *id {
                             return Some(format!(
-                                "row {id} in `{table}` has col{col}=={eq_val} yet appears in `{rel}` tuple {:?}",
+                                "row {id} in `{tbl_name}` has col{col}=={eq_val} yet appears in `{rel_name}` tuple {:?}",
                                 tuple
                             ));
                         }
@@ -565,36 +1098,50 @@ fn check_single_inv(schema: &StateSchema, kind: &InvKind, state: &StateSnapshot)
             }
             None
         }
-        InvKind::CountEq { target, reg } => {
-            let actual = target_count(schema, target, state);
-            let r_idx = schema.regs.iter().position(|r| r.name == *reg)?;
-            let reg_val = state.regs[r_idx];
+        CompiledInvKind::CountEq {
+            target,
+            target_label,
+            reg_idx,
+            reg_name,
+        } => {
+            let actual = compiled_target_count(*target, state);
+            let reg_val = state.regs[*reg_idx];
             if actual != reg_val {
-                Some(format!("count({target:?})={actual} != reg `{reg}`={reg_val}"))
+                Some(format!(
+                    "count({target_label})={actual} != reg `{reg_name}`={reg_val}"
+                ))
             } else {
                 None
             }
         }
-        InvKind::RegBound { reg, cmp, rhs } => {
-            let r_idx = schema.regs.iter().position(|r| r.name == *reg)?;
-            let lhs = state.regs[r_idx];
-            let rhs_v = match rhs {
-                RegRhs::Lit(v) => *v,
-                RegRhs::Reg(r2) => {
-                    let i2 = schema.regs.iter().position(|r| r.name == *r2)?;
-                    state.regs[i2]
-                }
+        CompiledInvKind::RegBound {
+            reg_idx,
+            reg_name,
+            cmp,
+            rhs,
+        } => {
+            let lhs = state.regs[*reg_idx];
+            let rhs_v = match *rhs {
+                CompiledRegRhs::Lit(v) => v,
+                CompiledRegRhs::Reg(i2) => state.regs[i2],
             };
             if !eval_cmp(*cmp, lhs, rhs_v) {
-                Some(format!("reg `{reg}` ({lhs}) failed {cmp:?} {rhs_v}"))
+                Some(format!("reg `{reg_name}` ({lhs}) failed {cmp:?} {rhs_v}"))
             } else {
                 None
             }
         }
-        InvKind::CountBound { target, cmp, bound } => {
-            let actual = target_count(schema, target, state);
+        CompiledInvKind::CountBound {
+            target,
+            target_label,
+            cmp,
+            bound,
+        } => {
+            let actual = compiled_target_count(*target, state);
             if !eval_cmp(*cmp, actual, *bound) {
-                Some(format!("count({target:?}) ({actual}) failed {cmp:?} {bound}"))
+                Some(format!(
+                    "count({target_label}) ({actual}) failed {cmp:?} {bound}"
+                ))
             } else {
                 None
             }
@@ -602,21 +1149,13 @@ fn check_single_inv(schema: &StateSchema, kind: &InvKind, state: &StateSnapshot)
     }
 }
 
-fn target_count(schema: &StateSchema, target: &CountTarget, state: &StateSnapshot) -> i64 {
-    match target {
-        CountTarget::Table(name) => {
-            let i = schema.tables.iter().position(|t| t.name == *name).unwrap();
-            state.tables[i].len() as i64
-        }
-        CountTarget::Rel(name) => {
-            let i = schema.rels.iter().position(|r| r.name == *name).unwrap();
-            state.rels[i].len() as i64
-        }
-        CountTarget::Queue(name) => {
-            let i = schema.queues.iter().position(|q| q.name == *name).unwrap();
-            state.queues[i].len() as i64
-        }
-    }
+pub fn check_all_invs(
+    schema: &StateSchema,
+    invs: &[InvDef],
+    state: &StateSnapshot,
+) -> Option<(String, String)> {
+    let compiled = compile_invs(schema, invs);
+    check_compiled_invs(&compiled, state)
 }
 
 fn eval_cmp(cmp: CmpOp, a: i64, b: i64) -> bool {
@@ -630,6 +1169,7 @@ fn eval_cmp(cmp: CmpOp, a: i64, b: i64) -> bool {
     }
 }
 
+#[inline]
 fn eval_arg(arg: Arg, slots: &[i64]) -> i64 {
     match arg {
         Arg::Lit(v) => v,
@@ -637,6 +1177,7 @@ fn eval_arg(arg: Arg, slots: &[i64]) -> i64 {
     }
 }
 
+#[inline]
 fn eval_bin(op: BinOp, a: i64, b: i64) -> i64 {
     match op {
         BinOp::Add => a.wrapping_add(b),
@@ -662,6 +1203,7 @@ fn eval_bin(op: BinOp, a: i64, b: i64) -> i64 {
     }
 }
 
+#[inline]
 fn eval_un(op: UnOp, a: i64) -> i64 {
     match op {
         UnOp::Neg => a.wrapping_neg(),

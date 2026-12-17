@@ -4,8 +4,8 @@ pub mod modelcheck;
 pub mod typecheck;
 
 pub use modelcheck::{
-    ModelCheckConfig, ModelCheckFailure, ModelCheckProof, StateSnapshot, StepOutcome, TraceStep,
-    check_all_invs, exec_tx_on_snapshot, model_check,
+    CompiledTx, ModelCheckConfig, ModelCheckFailure, ModelCheckProof, StateSnapshot, StepOutcome,
+    TraceStep, check_all_invs, compile_txs, exec_compiled_tx, exec_tx_on_snapshot, model_check,
 };
 pub use typecheck::{CheckError, CheckedFn, CheckedModule, CheckedTx, check_module};
 
@@ -76,5 +76,36 @@ inv no_ghosts no_dangling members 0 clients
         let proof = model_check(&checked_fixed, ModelCheckConfig::default()).unwrap();
         assert!(proof.exhaustive);
         assert!(proof.states_explored > 5);
+    }
+
+    #[test]
+    fn model_checker_evaluates_scalar_fn_calls_in_tx() {
+        // Previously `call <fn>` inside `tx` was stubbed as 0, hiding real invariant violations!
+        let buggy = r#"
+state S
+reg x 0..10 0
+
+fn add_five (v:0..10) -> i64
+add v 5
+
+tx INC ()
+cur = reg_get x
+nxt = call add_five cur
+reg_set x nxt
+
+inv stays_under_8 reg_bound x < 8
+"#;
+        let checked = check_module(parse_module(buggy).unwrap()).unwrap();
+        let fail = model_check(&checked, ModelCheckConfig::default()).unwrap_err();
+        assert_eq!(fail.invariant, "stays_under_8");
+        assert_eq!(fail.trace.len(), 2); // 0 -> 5 -> 10 violates lt 8
+
+        let fixed = buggy.replace(
+            "nxt = call add_five cur\nreg_set x nxt",
+            "nxt = call add_five cur\nclamped = min nxt 7\nreg_set x clamped",
+        );
+        let checked_fixed = check_module(parse_module(&fixed).unwrap()).unwrap();
+        let proof = model_check(&checked_fixed, ModelCheckConfig::default()).unwrap();
+        assert!(proof.exhaustive);
     }
 }

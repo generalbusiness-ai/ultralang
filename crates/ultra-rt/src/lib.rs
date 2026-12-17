@@ -19,8 +19,9 @@ use std::rc::Rc;
 use std::time::{Instant, SystemTime};
 use thiserror::Error;
 use ultra_check::{
-    CheckError, CheckedModule, ModelCheckConfig, ModelCheckFailure, ModelCheckProof, StateSnapshot,
-    StepOutcome, check_all_invs, check_module, exec_tx_on_snapshot, model_check,
+    CheckError, CheckedModule, CompiledTx, ModelCheckConfig, ModelCheckFailure, ModelCheckProof,
+    StateSnapshot, StepOutcome, check_all_invs, check_module, compile_txs, exec_compiled_tx,
+    model_check,
 };
 use ultra_ir::{
     BinaryError, ContentHash, Module, ParseError, StateSchema, load_module_bytes,
@@ -93,6 +94,8 @@ pub struct LiveRuntime {
     jit: UltraJit,
     ffi: FfiRegistry,
     compiled_io: Rc<CompiledIoProgram>,
+    compiled_txs: Vec<CompiledTx>,
+    tx_slots: Vec<i64>,
     history: Vec<(ContentHash, CheckedModule)>,
     epoch: u64,
     steps_executed: u64,
@@ -132,6 +135,12 @@ impl LiveRuntime {
 
         let mut ffi = FfiRegistry::new();
         let compiled_io = Rc::new(CompiledIoProgram::compile(0, &checked, &jit, &mut ffi)?);
+        let compiled_txs = checked
+            .module
+            .state
+            .as_ref()
+            .map(|s| compile_txs(s, &checked.module.txs))
+            .unwrap_or_default();
 
         Ok((
             Self {
@@ -141,6 +150,8 @@ impl LiveRuntime {
                 jit,
                 ffi,
                 compiled_io,
+                compiled_txs,
+                tx_slots: Vec::with_capacity(64),
                 history: Vec::new(),
                 epoch: 0,
                 steps_executed: 0,
@@ -185,21 +196,22 @@ impl LiveRuntime {
 
     pub fn step(&mut self, tx_name: &str, args: &[i64]) -> Result<StepReport, RtError> {
         let start = Instant::now();
-        let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
-        let tx = self
-            .active
-            .get_tx(tx_name)
+        let tx_idx = self
+            .compiled_txs
+            .iter()
+            .position(|t| t.name == tx_name)
             .ok_or_else(|| RtError::UnknownTx(tx_name.to_string()))?;
         let state = self.state.as_mut().ok_or(RtError::NoState)?;
 
         let active_ref = &self.active;
         let jit_ref = &self.jit;
-        let outcome: StepOutcome = exec_tx_on_snapshot(
-            schema,
-            &tx.def,
+        let tx = &self.compiled_txs[tx_idx];
+        let outcome: StepOutcome = exec_compiled_tx(
+            tx,
             args,
             state,
             None,
+            &mut self.tx_slots,
             |fn_name, fn_args| {
                 let vals: Vec<Value> = fn_args.iter().copied().map(Value::Scalar).collect();
                 jit_ref
@@ -317,11 +329,18 @@ impl LiveRuntime {
             &self.jit,
             &mut self.ffi,
         )?);
+        let new_compiled_txs = checked
+            .module
+            .state
+            .as_ref()
+            .map(|s| compile_txs(s, &checked.module.txs))
+            .unwrap_or_default();
 
         // Atomic step-boundary swap!
         let old_module = std::mem::replace(&mut self.active, checked);
         self.state = migrated_state;
         self.compiled_io = new_compiled_io;
+        self.compiled_txs = new_compiled_txs;
         self.history.push((prev_hash, old_module));
         self.active_hash = new_hash;
         self.epoch = next_epoch;
@@ -347,9 +366,16 @@ impl LiveRuntime {
             &self.jit,
             &mut self.ffi,
         )?);
+        let new_compiled_txs = prev_module
+            .module
+            .state
+            .as_ref()
+            .map(|s| compile_txs(s, &prev_module.module.txs))
+            .unwrap_or_default();
         self.active = prev_module;
         self.active_hash = prev_hash;
         self.compiled_io = new_compiled_io;
+        self.compiled_txs = new_compiled_txs;
         self.epoch = next_epoch;
         Ok(RollbackReport {
             from_hash: from_hash.to_string(),
@@ -361,22 +387,27 @@ impl LiveRuntime {
     /// Fast index-addressed transaction execution for pre-compiled `io` calls (zero name lookup).
     #[inline]
     fn step_by_idx(&mut self, tx_idx: usize, args: &[i64]) -> Result<i64, RtError> {
-        let schema = self.active.module.state.as_ref().ok_or(RtError::NoState)?;
+        let state = self.state.as_mut().ok_or(RtError::NoState)?;
         let tx = self
-            .active
-            .txs
+            .compiled_txs
             .get(tx_idx)
             .ok_or_else(|| RtError::UnknownTx(format!("tx#{tx_idx}")))?;
-        let state = self.state.as_mut().ok_or(RtError::NoState)?;
         let active_ref = &self.active;
         let jit_ref = &self.jit;
-        let outcome = exec_tx_on_snapshot(schema, &tx.def, args, state, None, |fn_name, fn_args| {
-            let vals: Vec<Value> = fn_args.iter().copied().map(Value::Scalar).collect();
-            jit_ref
-                .run_fn(active_ref, fn_name, &vals)
-                .and_then(|v| v.as_scalar())
-                .unwrap_or(0)
-        })
+        let outcome = exec_compiled_tx(
+            tx,
+            args,
+            state,
+            None,
+            &mut self.tx_slots,
+            |fn_name, fn_args| {
+                let vals: Vec<Value> = fn_args.iter().copied().map(Value::Scalar).collect();
+                jit_ref
+                    .run_fn(active_ref, fn_name, &vals)
+                    .and_then(|v| v.as_scalar())
+                    .unwrap_or(0)
+            },
+        )
         .map_err(RtError::TxRuntime)?;
         self.steps_executed += 1;
         Ok(outcome.return_val)
@@ -1041,7 +1072,8 @@ ok = tbl_has clients cid
 guard ok
 m = reg_get msgs
 m2 = call bonus m
-reg_set msgs m2
+m3 = min m2 1000
+reg_set msgs m3
 
 tx DROP (cid:0..15)
 rel_del_where members 0 cid
