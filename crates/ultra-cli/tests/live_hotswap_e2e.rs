@@ -129,3 +129,65 @@ inv no_ghosts no_dangling active 0 users
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn build_standalone_executable_from_file_and_directory() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_build_e2e_{}", std::process::id()));
+    let src_dir = tmp.join("src");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // Multi-file project directory with `main.ultra` + sibling helper `math.ultra`.
+    std::fs::write(
+        src_dir.join("math.ultra"),
+        "fn triple (x:i64) -> i64\nmul x 3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("main.ultra"),
+        "fn main (x:i64) -> i64\nt = call triple x\nadd t 1\n",
+    )
+    .unwrap();
+
+    let exe_dir_out = tmp.join("app_from_dir");
+    let status = Command::new(bin)
+        .args(["build", src_dir.to_str().unwrap(), "-o", exe_dir_out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "ultra build dir failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let run_out = Command::new(&exe_dir_out).arg("14").output().unwrap();
+    assert!(
+        run_out.status.success(),
+        "standalone exe failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "43");
+
+    // Single-file build: `ultra build single.ultra -o <out>`
+    let single = tmp.join("single.ultra");
+    std::fs::write(&single, "fn main (a:i64, b:i64) -> i64\nadd a b\n").unwrap();
+    let exe_single_out = tmp.join("app_from_file");
+    let status2 = Command::new(bin)
+        .args(["build", single.to_str().unwrap(), "-o", exe_single_out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        status2.status.success(),
+        "ultra build file failed: {}",
+        String::from_utf8_lossy(&status2.stderr)
+    );
+    let run_out2 = Command::new(&exe_single_out)
+        .args(["19", "23"])
+        .output()
+        .unwrap();
+    assert!(run_out2.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_out2.stdout).trim(), "42");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -382,12 +382,12 @@ pub fn model_check(
             elapsed_us: start.elapsed().as_micros() as u64,
         });
     };
-    if checked.module.invs.is_empty() {
+    if checked.module.invs.is_empty() || cfg.max_states == 0 {
         return Ok(ModelCheckProof {
             states_explored: 0,
             transitions_fired: 0,
             invariants_checked: 0,
-            exhaustive: true,
+            exhaustive: cfg.max_states > 0,
             elapsed_us: start.elapsed().as_micros() as u64,
         });
     }

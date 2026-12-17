@@ -7,7 +7,9 @@ pub mod io_parser;
 pub mod parser;
 pub mod patch;
 
-pub use binary::{BinaryError, ULTRA_MAGIC, load_module_bytes, pack_module, unpack_module};
+pub use binary::{
+    BinaryError, ULTRA_MAGIC, load_module_bytes, load_module_path, pack_module, unpack_module,
+};
 pub use hash::ContentHash;
 pub use interval::Interval;
 pub use parser::{ParseError, parse_module};
@@ -488,4 +490,22 @@ pub struct Module {
     pub txs: Vec<TxDef>,
     pub invs: Vec<InvDef>,
     pub ios: Vec<IoDef>,
+}
+
+impl Module {
+    /// Merges another module file into `self` (used when loading a project directory).
+    pub fn merge(&mut self, other: Module) -> Result<(), String> {
+        if let Some(s) = other.state {
+            if self.state.is_some() {
+                return Err("multiple `.ultra` files in directory declare a `state` block".into());
+            }
+            self.state = Some(s);
+        }
+        self.externs.extend(other.externs);
+        self.fns.extend(other.fns);
+        self.txs.extend(other.txs);
+        self.invs.extend(other.invs);
+        self.ios.extend(other.ios);
+        Ok(())
+    }
 }

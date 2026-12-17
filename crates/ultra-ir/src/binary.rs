@@ -19,6 +19,10 @@ pub enum BinaryError {
     Utf8(String),
     #[error("parse error: {0}")]
     Parse(#[from] ParseError),
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("project merge error: {0}")]
+    Merge(String),
 }
 
 /// Serializes a `Module` into the canonical binary `.ultra` format:
@@ -70,6 +74,46 @@ pub fn load_module_bytes(bytes: &[u8]) -> Result<(Module, bool), BinaryError> {
     } else {
         let src = std::str::from_utf8(bytes).map_err(|e| BinaryError::Utf8(e.to_string()))?;
         Ok((parse_module(src)?, false))
+    }
+}
+
+/// Loads either a single `.ultra` file (binary or UTF-8) or a project directory containing
+/// `main.ultra` (merging all `*.ultra` files in the directory in deterministic sorted order).
+pub fn load_module_path(path: &std::path::Path) -> Result<(Module, bool), BinaryError> {
+    if path.is_dir() {
+        let main_file = path.join("main.ultra");
+        if !main_file.is_file() {
+            return Err(BinaryError::Io(format!(
+                "directory `{}` must contain `main.ultra`",
+                path.display()
+            )));
+        }
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| BinaryError::Io(format!("read_dir `{}`: {e}", path.display())))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ultra"))
+            .collect();
+        files.sort();
+        let mut merged = Module::default();
+        let mut all_bin = true;
+        for f in files {
+            let bytes = std::fs::read(&f)
+                .map_err(|e| BinaryError::Io(format!("read `{}`: {e}", f.display())))?;
+            let (part, is_bin) = load_module_bytes(&bytes).map_err(|e| {
+                BinaryError::Merge(format!(
+                    "in `{}`: {e}",
+                    f.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            })?;
+            all_bin &= is_bin;
+            merged.merge(part).map_err(BinaryError::Merge)?;
+        }
+        Ok((merged, all_bin))
+    } else {
+        let bytes = std::fs::read(path)
+            .map_err(|e| BinaryError::Io(format!("read `{}`: {e}", path.display())))?;
+        load_module_bytes(&bytes)
     }
 }
 

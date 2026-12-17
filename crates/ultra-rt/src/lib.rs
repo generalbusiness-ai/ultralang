@@ -19,7 +19,9 @@ use ultra_check::{
     CheckError, CheckedModule, ModelCheckConfig, ModelCheckFailure, ModelCheckProof, StateSnapshot,
     StepOutcome, check_all_invs, check_module, exec_tx_on_snapshot, model_check,
 };
-use ultra_ir::{BinaryError, ContentHash, ParseError, StateSchema, load_module_bytes};
+use ultra_ir::{
+    BinaryError, ContentHash, Module, ParseError, StateSchema, load_module_bytes, load_module_path,
+};
 use ultra_jit::{CompileStats, EvalError, UltraJit, Value, runtime_ops};
 
 #[derive(Debug, Error)]
@@ -95,8 +97,18 @@ pub struct LiveRuntime {
 impl LiveRuntime {
     /// Boots a new live runtime from UTF-8 text or binary (`ULTR`) `.ultra` bytes.
     pub fn boot_bytes(bytes: &[u8], mc_cfg: ModelCheckConfig) -> Result<(Self, SwapReport), RtError> {
-        let start = Instant::now();
         let (module, _) = load_module_bytes(bytes)?;
+        Self::boot_module(module, mc_cfg)
+    }
+
+    /// Boots from a single `.ultra` file or a project directory containing `main.ultra`.
+    pub fn boot_path(path: &Path, mc_cfg: ModelCheckConfig) -> Result<(Self, SwapReport), RtError> {
+        let (module, _) = load_module_path(path)?;
+        Self::boot_module(module, mc_cfg)
+    }
+
+    fn boot_module(module: Module, mc_cfg: ModelCheckConfig) -> Result<(Self, SwapReport), RtError> {
+        let start = Instant::now();
         let checked = check_module(module)?;
         let proof = model_check(&checked, mc_cfg).map_err(RtError::ModelCheck)?;
         let mut jit = UltraJit::new()?;
@@ -216,8 +228,25 @@ impl LiveRuntime {
         new_bytes: &[u8],
         mc_cfg: ModelCheckConfig,
     ) -> Result<SwapReport, RtError> {
-        let start = Instant::now();
         let (module, _) = load_module_bytes(new_bytes)?;
+        self.hotswap_module(module, mc_cfg)
+    }
+
+    pub fn hotswap_path(
+        &mut self,
+        path: &Path,
+        mc_cfg: ModelCheckConfig,
+    ) -> Result<SwapReport, RtError> {
+        let (module, _) = load_module_path(path)?;
+        self.hotswap_module(module, mc_cfg)
+    }
+
+    fn hotswap_module(
+        &mut self,
+        module: Module,
+        mc_cfg: ModelCheckConfig,
+    ) -> Result<SwapReport, RtError> {
+        let start = Instant::now();
         let checked = check_module(module)?;
 
         // Migrate live state cleanly across identical or additive schema changes.
@@ -338,8 +367,8 @@ impl LiveRuntime {
         watch_path: Option<&Path>,
     ) -> Result<i64, RtError> {
         let mut watch_state = watch_path.map(|p| {
-            let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            (p.to_path_buf(), mtime, Instant::now())
+            let stamp = path_watch_stamp(p);
+            (p.to_path_buf(), stamp, Instant::now())
         });
         let mut buffers = BufPool::default();
         let mut stack: Vec<i64> = Vec::with_capacity(256);
@@ -654,25 +683,19 @@ impl LiveRuntime {
                 Ok(snap.rels[*rel_idx].len() as i64)
             }
             FastExpr::HotswapPoll => {
-                let Some((path, last_mtime, last_check)) = watch_state.as_mut() else {
+                let Some((path, last_stamp, last_check)) = watch_state.as_mut() else {
                     return Ok(0);
                 };
                 if last_check.elapsed().as_millis() < 100 {
                     return Ok(0);
                 }
                 *last_check = Instant::now();
-                let Ok(meta) = std::fs::metadata(&*path) else {
-                    return Ok(0);
-                };
-                let cur_mtime = meta.modified().ok();
-                if cur_mtime == *last_mtime {
+                let cur_stamp = path_watch_stamp(path);
+                if cur_stamp == *last_stamp {
                     return Ok(0);
                 }
-                *last_mtime = cur_mtime;
-                let Ok(bytes) = std::fs::read(&*path) else {
-                    return Ok(0);
-                };
-                match self.hotswap_bytes(&bytes, ModelCheckConfig::default()) {
+                *last_stamp = cur_stamp;
+                match self.hotswap_path(path, ModelCheckConfig::default()) {
                     Ok(rep) => {
                         eprintln!(
                             "[ultra hotswap] OK epoch={} {} -> {} (mc:{} states, {}us)",
@@ -694,6 +717,26 @@ impl LiveRuntime {
                 }
             }
         }
+    }
+}
+
+fn path_watch_stamp(path: &Path) -> Option<SystemTime> {
+    if path.is_dir() {
+        let mut latest: Option<SystemTime> = None;
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("ultra")
+                    && let Ok(m) = p.metadata().and_then(|m| m.modified())
+                {
+                    latest = Some(latest.map_or(m, |prev| prev.max(m)));
+                }
+            }
+        }
+        latest
+    } else {
+        std::fs::metadata(path).and_then(|m| m.modified()).ok()
     }
 }
 
