@@ -540,6 +540,15 @@ impl LiveRuntime {
                     let v = resolve_fast_int(*val, base, stack) as i32;
                     buffers.set_i32(ptr, off as usize, v)?;
                 }
+                FastStmt::BufSetI64 { buf, offset, val } => {
+                    let ptr = resolve_fast_int(*buf, base, stack) as usize;
+                    let off = resolve_fast_int(*offset, base, stack);
+                    if off < 0 {
+                        return Err(RtError::Io(format!("buf_set_i64 negative offset {off}")));
+                    }
+                    let v = resolve_fast_int(*val, base, stack);
+                    buffers.set_i64(ptr, off as usize, v)?;
+                }
                 FastStmt::BufSetU8 { buf, offset, val } => {
                     let ptr = resolve_fast_int(*buf, base, stack) as usize;
                     let off = resolve_fast_int(*offset, base, stack);
@@ -802,6 +811,14 @@ impl LiveRuntime {
                     return Err(RtError::Io(format!("buf_get_u32 negative offset {off}")));
                 }
                 buffers.get_u32(ptr, off as usize)
+            }
+            FastExpr::BufGetI64 { buf, offset } => {
+                let ptr = resolve_fast_int(*buf, base, stack) as usize;
+                let off = resolve_fast_int(*offset, base, stack);
+                if off < 0 {
+                    return Err(RtError::Io(format!("buf_get_i64 negative offset {off}")));
+                }
+                buffers.get_i64(ptr, off as usize)
             }
             FastExpr::BufGetU8 { buf, offset } => {
                 let ptr = resolve_fast_int(*buf, base, stack) as usize;

@@ -452,6 +452,7 @@ pub enum IoExpr {
     IoCall { func: String, args: Vec<IoArg> },
     BufAlloc { size: usize },
     BufGetU32 { buf: IoArg, offset: IoArg },
+    BufGetI64 { buf: IoArg, offset: IoArg },
     BufGetU8 { buf: IoArg, offset: IoArg },
     PtrReadU8 { ptr: IoArg, offset: IoArg },
     RegGet { reg: String },
@@ -475,6 +476,7 @@ pub enum IoStmt {
     Set { name: String, expr: IoExpr },
     Expr(IoExpr),
     BufSetI32 { buf: IoArg, offset: IoArg, val: IoArg },
+    BufSetI64 { buf: IoArg, offset: IoArg, val: IoArg },
     BufSetU8 { buf: IoArg, offset: IoArg, val: IoArg },
     While { cond: IoArg, body: Vec<IoStmt> },
     If {
@@ -754,7 +756,10 @@ where
             IoStmt::While { body, .. }
             | IoStmt::ForRange { body, .. }
             | IoStmt::ForTbl { body, .. } => resolve_io_col_names(body, lookup)?,
-            IoStmt::BufSetI32 { .. } | IoStmt::BufSetU8 { .. } | IoStmt::Break => {}
+            IoStmt::BufSetI32 { .. }
+            | IoStmt::BufSetI64 { .. }
+            | IoStmt::BufSetU8 { .. }
+            | IoStmt::Break => {}
         }
     }
     Ok(())
@@ -783,7 +788,10 @@ fn rewrite_io_stmts(stmts: &mut [IoStmt], ext_names: &std::collections::HashSet<
             IoStmt::While { body, .. }
             | IoStmt::ForRange { body, .. }
             | IoStmt::ForTbl { body, .. } => rewrite_io_stmts(body, ext_names),
-            IoStmt::BufSetI32 { .. } | IoStmt::BufSetU8 { .. } | IoStmt::Break => {}
+            IoStmt::BufSetI32 { .. }
+            | IoStmt::BufSetI64 { .. }
+            | IoStmt::BufSetU8 { .. }
+            | IoStmt::Break => {}
         }
     }
 }

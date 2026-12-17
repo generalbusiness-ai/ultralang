@@ -65,6 +65,10 @@ pub enum FastExpr {
         buf: FastArg,
         offset: FastArg,
     },
+    BufGetI64 {
+        buf: FastArg,
+        offset: FastArg,
+    },
     BufGetU8 {
         buf: FastArg,
         offset: FastArg,
@@ -102,6 +106,11 @@ pub enum FastStmt {
     },
     Expr(FastExpr),
     BufSetI32 {
+        buf: FastArg,
+        offset: FastArg,
+        val: FastArg,
+    },
+    BufSetI64 {
         buf: FastArg,
         offset: FastArg,
         val: FastArg,
@@ -295,6 +304,13 @@ impl<'a> SlotCompiler<'a> {
                         val: self.resolve_int_arg(val)?,
                     });
                 }
+                IoStmt::BufSetI64 { buf, offset, val } => {
+                    out.push(FastStmt::BufSetI64 {
+                        buf: self.resolve_int_arg(buf)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
                 IoStmt::BufSetU8 { buf, offset, val } => {
                     out.push(FastStmt::BufSetU8 {
                         buf: self.resolve_int_arg(buf)?,
@@ -448,6 +464,10 @@ impl<'a> SlotCompiler<'a> {
             }
             IoExpr::BufAlloc { size } => Ok(FastExpr::BufAlloc { size: *size }),
             IoExpr::BufGetU32 { buf, offset } => Ok(FastExpr::BufGetU32 {
+                buf: self.resolve_int_arg(buf)?,
+                offset: self.resolve_int_arg(offset)?,
+            }),
+            IoExpr::BufGetI64 { buf, offset } => Ok(FastExpr::BufGetI64 {
                 buf: self.resolve_int_arg(buf)?,
                 offset: self.resolve_int_arg(offset)?,
             }),
@@ -630,6 +650,43 @@ impl BufPool {
         }
         buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
         Ok(())
+    }
+
+    #[inline]
+    pub fn set_i64(&mut self, ptr: usize, offset: usize, val: i64) -> Result<(), RtError> {
+        let idx = self
+            .find_idx(ptr)
+            .ok_or_else(|| RtError::Io("buf_set_i64: unknown buffer handle".into()))?;
+        let buf = &mut self.buffers[idx];
+        if offset + 8 > buf.len() {
+            return Err(RtError::Io(format!(
+                "buf_set_i64 offset {offset} out of bounds for len {}",
+                buf.len()
+            )));
+        }
+        buf[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    pub fn get_i64(&mut self, ptr: usize, offset: usize) -> Result<i64, RtError> {
+        let idx = self
+            .find_idx(ptr)
+            .ok_or_else(|| RtError::Io("buf_get_i64: unknown buffer handle".into()))?;
+        let buf = &self.buffers[idx];
+        if offset + 8 > buf.len() {
+            return Err(RtError::Io("buf_get_i64 out of bounds".into()));
+        }
+        Ok(i64::from_le_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]))
     }
 
     #[inline]

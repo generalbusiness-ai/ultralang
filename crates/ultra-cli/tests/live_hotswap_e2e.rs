@@ -519,3 +519,110 @@ step SET_ACC 555
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_buf_i64_native_and_vm_roundtrip() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_buf64_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Exercises:
+    // 1. Native Cranelift io_jit with buf_set_i64 / buf_get_i64 (constant offset, dynamic offset,
+    //    negative & out-of-bounds safety, and unrolled zero-init)
+    // 2. io_vm fallback (uses reg_set / step so it stays in io_vm) with buf_set_i64 / buf_get_i64
+    // 3. Lossless binary + format_module round-trip via `ultra compile` + `ultra unpack`
+    let src = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext puts (s:str) -> i32
+
+state S
+reg ans -9223372036854775808..9223372036854775807 0
+
+tx SET (v:i64)
+reg_set ans v
+
+io native_kernel (idx)
+b = buf_alloc 64
+buf_set_i64 b 0 -9000000000000000001
+off = shl idx 3
+buf_set_i64 b off 1234567890123456789
+# Out-of-bounds & negative offsets must safely no-op / return 0
+buf_set_i64 b -8 999
+buf_set_i64 b 60 999
+a = buf_get_i64 b 0
+c = buf_get_i64 b off
+oob1 = buf_get_i64 b -8
+oob2 = buf_get_i64 b 60
+s = add a c
+s2 = add s oob1
+add s2 oob2
+
+io main ()
+n = io_call native_kernel 3
+b = buf_alloc 32
+buf_set_i64 b 8 n
+got = buf_get_i64 b 8
+step SET got
+if eq got -7765432109876543212
+  puts "OK_BUF64"
+else
+  puts "MISMATCH_BUF64"
+end
+id got
+"#;
+
+    let path = tmp.join("buf64.ultra");
+    let bin_out = tmp.join("buf64.ulb");
+    let unpacked = tmp.join("buf64_unpacked.ultra");
+    std::fs::write(&path, src).unwrap();
+
+    let run = Command::new(bin)
+        .args(["run", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let out_s = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && out_s.contains("OK_BUF64"),
+        "expected OK_BUF64 in run output, got: {out_s} {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Check that native_kernel compiled natively via io_jit (`native:1`)
+    let chk = Command::new(bin)
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_s = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_s.contains("native:1"),
+        "expected native:1 in check output, got: {chk_s}"
+    );
+
+    // Round-trip build -> unpack -> run
+    let cmp = Command::new(bin)
+        .args(["build", path.to_str().unwrap(), "-o", bin_out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        cmp.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&cmp.stderr)
+    );
+    let unp = Command::new(bin)
+        .args(["unpack", bin_out.to_str().unwrap(), "-o", unpacked.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(unp.status.success(), "unpack failed");
+    let run2 = Command::new(bin)
+        .args(["run", unpacked.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let out2 = String::from_utf8_lossy(&run2.stdout);
+    assert!(
+        run2.status.success() && out2.contains("OK_BUF64"),
+        "unpacked run failed: {out2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

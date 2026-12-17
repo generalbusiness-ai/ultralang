@@ -345,6 +345,18 @@ fn parse_io_stmts_until(
                 let val = parse_io_arg(&toks[3], *line_no)?;
                 out.push(IoStmt::BufSetI32 { buf, offset, val });
             }
+            "buf_set_i64" => {
+                if toks.len() != 4 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "buf_set_i64 expects: buf_set_i64 <buf> <offset> <val>".into(),
+                    });
+                }
+                let buf = parse_io_arg(&toks[1], *line_no)?;
+                let offset = parse_io_arg(&toks[2], *line_no)?;
+                let val = parse_io_arg(&toks[3], *line_no)?;
+                out.push(IoStmt::BufSetI64 { buf, offset, val });
+            }
             "buf_set_u8" => {
                 if toks.len() != 4 {
                     return Err(ParseError {
@@ -492,6 +504,18 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 });
             }
             Ok(IoExpr::BufGetU32 {
+                buf: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "buf_get_i64" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "buf_get_i64 expects: buf_get_i64 <buf> <offset>".into(),
+                });
+            }
+            Ok(IoExpr::BufGetI64 {
                 buf: parse_io_arg(&toks[1], line_no)?,
                 offset: parse_io_arg(&toks[2], line_no)?,
             })

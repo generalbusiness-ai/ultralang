@@ -140,7 +140,9 @@ fn stmts_eligible(
         IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
             expr_eligible(expr, checked, scalar_compiled, io_compiled, local_bufs)
         }
-        IoStmt::BufSetI32 { buf, offset, val } | IoStmt::BufSetU8 { buf, offset, val } => {
+        IoStmt::BufSetI32 { buf, offset, val }
+        | IoStmt::BufSetI64 { buf, offset, val }
+        | IoStmt::BufSetU8 { buf, offset, val } => {
             matches!(buf, IoArg::Var(b) if local_bufs.contains_key(b))
                 && arg_is_non_buf_int(offset, local_bufs)
                 && arg_is_non_buf_int(val, local_bufs)
@@ -198,7 +200,9 @@ fn expr_eligible(
         IoExpr::PtrReadU8 { ptr, offset } => {
             arg_is_non_buf_int(ptr, local_bufs) && arg_is_non_buf_int(offset, local_bufs)
         }
-        IoExpr::BufGetU32 { buf, offset } | IoExpr::BufGetU8 { buf, offset } => {
+        IoExpr::BufGetU32 { buf, offset }
+        | IoExpr::BufGetI64 { buf, offset }
+        | IoExpr::BufGetU8 { buf, offset } => {
             matches!(buf, IoArg::Var(b) if local_bufs.contains_key(b))
                 && arg_is_non_buf_int(offset, local_bufs)
         }
@@ -485,14 +489,21 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
     }
 
     fn emit_zero_buf(&mut self, slot: StackSlot, size: usize) {
-        let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
         let z64 = self.b.ins().iconst(types::I64, 0);
         let words = size / 8;
         let rem = size % 8;
-        if words > 0 {
+        if words <= 32 {
+            // Unrolled zero stores for small stack buffers (<= 256B): zero branches, and
+            // Cranelift pairs adjacent stores into ARM64 `stp xzr, xzr` instructions!
+            for w in 0..words {
+                self.b.ins().stack_store(types::I64, z64, slot, (w * 8) as i32);
+            }
+        } else {
+            let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
             let iv = self.b.declare_var(types::I64);
             self.b.def_var(iv, z64);
-            let limit = self.b.ins().iconst(types::I64, (words * 8) as i64);
+            let unrolled_bytes = (words / 4) * 32;
+            let limit = self.b.ins().iconst(types::I64, unrolled_bytes as i64);
             let hdr = self.b.create_block();
             let body = self.b.create_block();
             let exit = self.b.create_block();
@@ -505,17 +516,26 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             self.b.seal_block(body);
             let addr = self.b.ins().iadd(base, cur);
             self.b.ins().store(MemFlagsData::trusted(), z64, addr, 0);
-            let eight = self.b.ins().iconst(types::I64, 8);
-            let next = self.b.ins().iadd(cur, eight);
+            self.b.ins().store(MemFlagsData::trusted(), z64, addr, 8);
+            self.b.ins().store(MemFlagsData::trusted(), z64, addr, 16);
+            self.b.ins().store(MemFlagsData::trusted(), z64, addr, 24);
+            let step = self.b.ins().iconst(types::I64, 32);
+            let next = self.b.ins().iadd(cur, step);
             self.b.def_var(iv, next);
             self.b.ins().jump(hdr, &[]);
             self.b.seal_block(hdr);
             self.b.switch_to_block(exit);
             self.b.seal_block(exit);
+            for w in (words / 4 * 4)..words {
+                self.b.ins().stack_store(types::I64, z64, slot, (w * 8) as i32);
+            }
         }
-        for r in 0..rem {
-            let off = (words * 8 + r) as i32;
-            self.b.ins().istore8(MemFlagsData::trusted(), z64, base, off);
+        if rem > 0 {
+            let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+            for r in 0..rem {
+                let off = (words * 8 + r) as i32;
+                self.b.ins().istore8(MemFlagsData::trusted(), z64, base, off);
+            }
         }
     }
 
@@ -551,52 +571,91 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 IoStmt::BufSetI32 { buf, offset, val } => {
                     let IoArg::Var(bname) = buf else { unreachable!() };
                     let (slot, size) = self.buf_slots[bname];
-                    let off = self.eval_arg(offset)?;
                     let v = self.eval_arg(val)?;
                     if size >= 4 {
-                        let z = self.b.ins().iconst(types::I64, 0);
-                        let max_off = self.b.ins().iconst(types::I64, (size - 4) as i64);
-                        let ge0 = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, z);
-                        let le_m = self
-                            .b
-                            .ins()
-                            .icmp(IntCC::SignedLessThanOrEqual, off, max_off);
-                        let ok = self.b.ins().band(ge0, le_m);
-                        let store_blk = self.b.create_block();
-                        let done_blk = self.b.create_block();
-                        self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
-                        self.b.switch_to_block(store_blk);
-                        self.b.seal_block(store_blk);
-                        let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
-                        let addr = self.b.ins().iadd(base, off);
-                        self.b.ins().istore32(MemFlagsData::new().with_notrap(), v, addr, 0);
-                        self.b.ins().jump(done_blk, &[]);
-                        self.b.switch_to_block(done_blk);
-                        self.b.seal_block(done_blk);
+                        if let IoArg::Lit(c) = *offset {
+                            if c >= 0 && (c as usize) <= size - 4 {
+                                let base = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
+                                self.b.ins().istore32(MemFlagsData::new().with_notrap(), v, base, 0);
+                            }
+                        } else {
+                            let off = self.eval_arg(offset)?;
+                            let max_off = self.b.ins().iconst(types::I64, (size - 4) as i64);
+                            // Single unsigned compare rejects negative offsets AND > size-4!
+                            let ok = self
+                                .b
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThanOrEqual, off, max_off);
+                            let store_blk = self.b.create_block();
+                            let done_blk = self.b.create_block();
+                            self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
+                            self.b.switch_to_block(store_blk);
+                            self.b.seal_block(store_blk);
+                            let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+                            let addr = self.b.ins().iadd(base, off);
+                            self.b.ins().istore32(MemFlagsData::new().with_notrap(), v, addr, 0);
+                            self.b.ins().jump(done_blk, &[]);
+                            self.b.switch_to_block(done_blk);
+                            self.b.seal_block(done_blk);
+                        }
+                    }
+                }
+                IoStmt::BufSetI64 { buf, offset, val } => {
+                    let IoArg::Var(bname) = buf else { unreachable!() };
+                    let (slot, size) = self.buf_slots[bname];
+                    let v = self.eval_arg(val)?;
+                    if size >= 8 {
+                        if let IoArg::Lit(c) = *offset {
+                            if c >= 0 && (c as usize) <= size - 8 {
+                                self.b.ins().stack_store(types::I64, v, slot, c as i32);
+                            }
+                        } else {
+                            let off = self.eval_arg(offset)?;
+                            let max_off = self.b.ins().iconst(types::I64, (size - 8) as i64);
+                            let ok = self
+                                .b
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThanOrEqual, off, max_off);
+                            let store_blk = self.b.create_block();
+                            let done_blk = self.b.create_block();
+                            self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
+                            self.b.switch_to_block(store_blk);
+                            self.b.seal_block(store_blk);
+                            let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+                            let addr = self.b.ins().iadd(base, off);
+                            self.b.ins().store(MemFlagsData::new().with_notrap(), v, addr, 0);
+                            self.b.ins().jump(done_blk, &[]);
+                            self.b.switch_to_block(done_blk);
+                            self.b.seal_block(done_blk);
+                        }
                     }
                 }
                 IoStmt::BufSetU8 { buf, offset, val } => {
                     let IoArg::Var(bname) = buf else { unreachable!() };
                     let (slot, size) = self.buf_slots[bname];
-                    let off = self.eval_arg(offset)?;
                     let v = self.eval_arg(val)?;
                     if size >= 1 {
-                        let z = self.b.ins().iconst(types::I64, 0);
-                        let lim = self.b.ins().iconst(types::I64, size as i64);
-                        let ge0 = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, z);
-                        let lt = self.b.ins().icmp(IntCC::SignedLessThan, off, lim);
-                        let ok = self.b.ins().band(ge0, lt);
-                        let store_blk = self.b.create_block();
-                        let done_blk = self.b.create_block();
-                        self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
-                        self.b.switch_to_block(store_blk);
-                        self.b.seal_block(store_blk);
-                        let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
-                        let addr = self.b.ins().iadd(base, off);
-                        self.b.ins().istore8(MemFlagsData::new().with_notrap(), v, addr, 0);
-                        self.b.ins().jump(done_blk, &[]);
-                        self.b.switch_to_block(done_blk);
-                        self.b.seal_block(done_blk);
+                        if let IoArg::Lit(c) = *offset {
+                            if c >= 0 && (c as usize) < size {
+                                let base = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
+                                self.b.ins().istore8(MemFlagsData::new().with_notrap(), v, base, 0);
+                            }
+                        } else {
+                            let off = self.eval_arg(offset)?;
+                            let lim = self.b.ins().iconst(types::I64, size as i64);
+                            let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, off, lim);
+                            let store_blk = self.b.create_block();
+                            let done_blk = self.b.create_block();
+                            self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
+                            self.b.switch_to_block(store_blk);
+                            self.b.seal_block(store_blk);
+                            let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+                            let addr = self.b.ins().iadd(base, off);
+                            self.b.ins().istore8(MemFlagsData::new().with_notrap(), v, addr, 0);
+                            self.b.ins().jump(done_blk, &[]);
+                            self.b.switch_to_block(done_blk);
+                            self.b.seal_block(done_blk);
+                        }
                     }
                 }
                 IoStmt::If {
@@ -724,18 +783,23 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             IoExpr::BufGetU32 { buf, offset } => {
                 let IoArg::Var(bname) = buf else { unreachable!() };
                 let (slot, size) = self.buf_slots[bname];
+                if size < 4 {
+                    return Ok(self.b.ins().iconst(types::I64, 0));
+                }
+                if let IoArg::Lit(c) = *offset {
+                    if c >= 0 && (c as usize) <= size - 4 {
+                        let base = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
+                        return Ok(self.b.ins().uload32(MemFlagsData::new().with_notrap(), base, 0));
+                    }
+                    return Ok(self.b.ins().iconst(types::I64, 0));
+                }
                 let off = self.eval_arg(offset)?;
                 let z = self.b.ins().iconst(types::I64, 0);
-                if size < 4 {
-                    return Ok(z);
-                }
                 let max_off = self.b.ins().iconst(types::I64, (size - 4) as i64);
-                let ge0 = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, z);
-                let le_m = self
+                let ok = self
                     .b
                     .ins()
-                    .icmp(IntCC::SignedLessThanOrEqual, off, max_off);
-                let ok = self.b.ins().band(ge0, le_m);
+                    .icmp(IntCC::UnsignedLessThanOrEqual, off, max_off);
                 let load_blk = self.b.create_block();
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);
@@ -750,18 +814,56 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 self.b.seal_block(merge_blk);
                 Ok(self.b.block_params(merge_blk)[0])
             }
+            IoExpr::BufGetI64 { buf, offset } => {
+                let IoArg::Var(bname) = buf else { unreachable!() };
+                let (slot, size) = self.buf_slots[bname];
+                if size < 8 {
+                    return Ok(self.b.ins().iconst(types::I64, 0));
+                }
+                if let IoArg::Lit(c) = *offset {
+                    if c >= 0 && (c as usize) <= size - 8 {
+                        return Ok(self.b.ins().stack_load(self.ptr_ty, types::I64, slot, c as i32));
+                    }
+                    return Ok(self.b.ins().iconst(types::I64, 0));
+                }
+                let off = self.eval_arg(offset)?;
+                let z = self.b.ins().iconst(types::I64, 0);
+                let max_off = self.b.ins().iconst(types::I64, (size - 8) as i64);
+                let ok = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, off, max_off);
+                let load_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(ok, load_blk, &[], merge_blk, &[z.into()]);
+                self.b.switch_to_block(load_blk);
+                self.b.seal_block(load_blk);
+                let base = self.b.ins().stack_addr(self.ptr_ty, slot, 0);
+                let addr = self.b.ins().iadd(base, off);
+                let v = self.b.ins().load(types::I64, MemFlagsData::new().with_notrap(), addr, 0);
+                self.b.ins().jump(merge_blk, &[v.into()]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                Ok(self.b.block_params(merge_blk)[0])
+            }
             IoExpr::BufGetU8 { buf, offset } => {
                 let IoArg::Var(bname) = buf else { unreachable!() };
                 let (slot, size) = self.buf_slots[bname];
+                if size < 1 {
+                    return Ok(self.b.ins().iconst(types::I64, 0));
+                }
+                if let IoArg::Lit(c) = *offset {
+                    if c >= 0 && (c as usize) < size {
+                        let base = self.b.ins().stack_addr(self.ptr_ty, slot, c as i32);
+                        return Ok(self.b.ins().uload8(types::I64, MemFlagsData::new().with_notrap(), base, 0));
+                    }
+                    return Ok(self.b.ins().iconst(types::I64, 0));
+                }
                 let off = self.eval_arg(offset)?;
                 let z = self.b.ins().iconst(types::I64, 0);
-                if size < 1 {
-                    return Ok(z);
-                }
                 let lim = self.b.ins().iconst(types::I64, size as i64);
-                let ge0 = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, z);
-                let lt = self.b.ins().icmp(IntCC::SignedLessThan, off, lim);
-                let ok = self.b.ins().band(ge0, lt);
+                let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, off, lim);
                 let load_blk = self.b.create_block();
                 let merge_blk = self.b.create_block();
                 self.b.append_block_param(merge_blk, types::I64);

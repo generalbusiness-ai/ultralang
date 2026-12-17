@@ -165,7 +165,10 @@ fn check_io_stmts(
             IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
                 check_io_expr(expr, state, ext_sigs, fn_sigs, tx_sigs, io_sigs).map_err(err)?;
             }
-            IoStmt::BufSetI32 { .. } | IoStmt::BufSetU8 { .. } | IoStmt::Break => {}
+            IoStmt::BufSetI32 { .. }
+            | IoStmt::BufSetI64 { .. }
+            | IoStmt::BufSetU8 { .. }
+            | IoStmt::Break => {}
             IoStmt::If {
                 body, else_body, ..
             } => {
@@ -256,6 +259,7 @@ fn check_io_expr(
         | IoExpr::Sel { .. }
         | IoExpr::BufAlloc { .. }
         | IoExpr::BufGetU32 { .. }
+        | IoExpr::BufGetI64 { .. }
         | IoExpr::BufGetU8 { .. }
         | IoExpr::PtrReadU8 { .. }
         | IoExpr::HotswapPoll => {}

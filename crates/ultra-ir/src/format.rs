@@ -511,6 +511,15 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
                     fmt_io_arg(val)
                 );
             }
+            IoStmt::BufSetI64 { buf, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}buf_set_i64 {} {} {}",
+                    fmt_io_arg(buf),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
             IoStmt::BufSetU8 { buf, offset, val } => {
                 let _ = writeln!(
                     out,
@@ -629,6 +638,9 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::BufAlloc { size } => format!("buf_alloc {size}"),
         IoExpr::BufGetU32 { buf, offset } => {
             format!("buf_get_u32 {} {}", fmt_io_arg(buf), fmt_io_arg(offset))
+        }
+        IoExpr::BufGetI64 { buf, offset } => {
+            format!("buf_get_i64 {} {}", fmt_io_arg(buf), fmt_io_arg(offset))
         }
         IoExpr::BufGetU8 { buf, offset } => {
             format!("buf_get_u8 {} {}", fmt_io_arg(buf), fmt_io_arg(offset))
