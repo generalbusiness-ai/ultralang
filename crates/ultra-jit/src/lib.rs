@@ -796,7 +796,7 @@ impl UltraJit {
 
             let ret_val = *vals.last().unwrap();
             b.ins().return_(&[ret_val]);
-            b.finalize();
+            b.finalize(self.module.target_config());
         }
 
         self.module
