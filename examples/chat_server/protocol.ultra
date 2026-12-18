@@ -1,0 +1,1205 @@
+# RFC 1459/2812 IRC protocol engine for examples/chat_server (Agent C).
+# Model-checked state transactions + effectful protocol handlers.
+
+# ---------- Model-checked transactions ----------
+
+tx IRC_TICK ()
+t = reg_get tick
+t1 = add t 1
+t2 = min t1 1000000000
+reg_set tick t2
+
+tx IRC_STOP ()
+reg_set running 0
+
+tx IRC_INC_MSG ()
+m = reg_get msg_total
+m1 = add m 1
+m2 = min m1 10000000
+reg_set msg_total m2
+
+tx IRC_CONNECT (cid:1..32, fd:0..65535)
+has = tbl_has clients cid
+nhas = not has
+guard nhas
+tbl_put clients cid 0 fd 0 0 0 0
+cc = tbl_count clients
+reg_set client_count cc
+
+tx IRC_SET_NICK (cid:1..32, nptr:i64, nlen:0..64)
+has = tbl_has clients cid
+guard has
+rd = tbl_get clients cid reg_done
+fd = tbl_get clients cid fd
+up = tbl_get clients cid user_ptr
+ul = tbl_get clients cid user_len
+hasuser = gt ul 0
+nd = sel hasuser 1 rd
+tbl_put clients cid nd fd nptr nlen up ul
+cc = tbl_count clients
+reg_set client_count cc
+
+tx IRC_SET_USER (cid:1..32, uptr:i64, ulen:0..64)
+has = tbl_has clients cid
+guard has
+rd = tbl_get clients cid reg_done
+fd = tbl_get clients cid fd
+np = tbl_get clients cid nick_ptr
+nl = tbl_get clients cid nick_len
+hasnick = gt nl 0
+nd = sel hasnick 1 rd
+tbl_put clients cid nd fd np nl uptr ulen
+cc = tbl_count clients
+reg_set client_count cc
+
+tx IRC_CHAN_CREATE (chid:1..32, nptr:i64, nlen:1..64)
+has = tbl_has channels chid
+nhas = not has
+guard nhas
+tbl_put channels chid nptr nlen 0 0
+cc = tbl_count channels
+reg_set chan_count cc
+
+tx IRC_CHAN_TOPIC (chid:1..32, tptr:i64, tlen:0..256)
+has = tbl_has channels chid
+guard has
+np = tbl_get channels chid name_ptr
+nl = tbl_get channels chid name_len
+tbl_put channels chid np nl tptr tlen
+cc = tbl_count channels
+reg_set chan_count cc
+
+tx IRC_JOIN (cid:1..32, chid:1..32)
+hc = tbl_has clients cid
+guard hc
+hch = tbl_has channels chid
+guard hch
+rd = tbl_get clients cid reg_done
+isreg = eq rd 1
+guard isreg
+rel_add members cid chid
+mc = rel_count members
+reg_set member_count mc
+
+tx IRC_PART (cid:1..32, chid:1..32)
+rel_del members cid chid
+mc = rel_count members
+reg_set member_count mc
+
+tx IRC_CHAN_DEL (chid:1..32)
+rel_del_where members 1 chid
+tbl_del channels chid
+cc = tbl_count channels
+reg_set chan_count cc
+mc = rel_count members
+reg_set member_count mc
+
+tx IRC_DROP (cid:1..32)
+rel_del_where members 0 cid
+tbl_del clients cid
+cc = tbl_count clients
+reg_set client_count cc
+mc = rel_count members
+reg_set member_count mc
+
+# Read-only membership probe: last tx slot (rel_has) is returned by `step`.
+tx IRC_IS_MEMBER (cid:1..32, chid:1..32)
+rel_has members cid chid
+
+# ---------- Small byte/string helpers ----------
+
+io irc_lower (c) -> i64
+  gea = ge c 65
+  lez = le c 90
+  isup = and gea lez
+  up = add c 32
+  sel isup up c
+
+io irc_bytes_eq (a, alen, b, blen) -> i64
+  ok = 0
+  if eq alen 0
+    if eq blen 0
+      set ok 1
+    end
+  elif eq alen blen
+    cmp = c_memcmp a b alen
+    if eq cmp 0
+      set ok 1
+    end
+  end
+  ok
+
+io irc_bytes_dup (src, len) -> i64
+  n = max len 1
+  alloc = add n 1
+  dst = c_malloc alloc
+  if gt len 0
+    c_memcpy dst src len
+  end
+  ptr_write_u8 dst len 0
+  dst
+
+io irc_span_ieq_lit (buf, off, len, lit) -> i64
+  n = c_strlen lit
+  ok = 0
+  if eq len n
+    set ok 1
+    i = 0
+    while lt i len
+      p = add off i
+      c = ptr_read_u8 buf p
+      l = ptr_read_u8 lit i
+      lc = io_call irc_lower c
+      ll = io_call irc_lower l
+      if ne lc ll
+        set ok 0
+      end
+      set i add i 1
+    end
+  end
+  ok
+
+io irc_span_ieq (a, aoff, alen, b, blen) -> i64
+  ok = 0
+  if eq alen blen
+    set ok 1
+    i = 0
+    while lt i alen
+      pa = add aoff i
+      ca = ptr_read_u8 a pa
+      cb = ptr_read_u8 b i
+      la = io_call irc_lower ca
+      lb = io_call irc_lower cb
+      if ne la lb
+        set ok 0
+      end
+      set i add i 1
+    end
+  end
+  ok
+
+io irc_put_bytes (out, pos, src, n) -> i64
+  if gt n 0
+    dst = add out pos
+    c_memcpy dst src n
+  end
+  add pos n
+
+io irc_put_cstr (out, pos, s) -> i64
+  n = c_strlen s
+  io_call irc_put_bytes out pos s n
+
+io irc_put_int (out, pos, v) -> i64
+  p = pos
+  val = v
+  negv = lt val 0
+  if negv
+    ptr_write_u8 out p 45
+    set p add p 1
+    set val neg val
+  end
+  if eq val 0
+    ptr_write_u8 out p 48
+    set p add p 1
+  else
+    digits = buf_alloc 32
+    n = 0
+    cur = val
+    more = gt cur 0
+    while more
+      d = mod cur 10
+      ch = add d 48
+      ptr_write_u8 digits n ch
+      set n add n 1
+      set cur divz cur 10
+      set more gt cur 0
+    end
+    i = n
+    while gt i 0
+      set i sub i 1
+      b = ptr_read_u8 digits i
+      ptr_write_u8 out p b
+      set p add p 1
+    end
+  end
+  p
+
+io irc_write_all (fd, ptr, len) -> i64
+  off = 0
+  while lt off len
+    p = add ptr off
+    rem = sub len off
+    n = c_write fd p rem
+    if le n 0
+      set off len
+    else
+      set off add off n
+    end
+  end
+  len
+
+# ---------- Parsing helpers ----------
+
+io irc_trim_len (line, len) -> i64
+  n = len
+  go = 1
+  while go
+    if gt n 0
+      p = sub n 1
+      ch = ptr_read_u8 line p
+      isr = eq ch 13
+      isn = eq ch 10
+      tr = or isr isn
+      if tr
+        set n sub n 1
+      else
+        set go 0
+      end
+    else
+      set go 0
+    end
+  end
+  n
+
+io irc_parse_line (line, len, toks) -> i64
+  n = io_call irc_trim_len line len
+  pos = 0
+  sgo = 1
+  while sgo
+    if lt pos n
+      ch = ptr_read_u8 line pos
+      if eq ch 32
+        set pos add pos 1
+      else
+        set sgo 0
+      end
+    else
+      set sgo 0
+    end
+  end
+  if lt pos n
+    ch = ptr_read_u8 line pos
+    if eq ch 58
+      pgo = 1
+      while pgo
+        if lt pos n
+          c2 = ptr_read_u8 line pos
+          if eq c2 32
+            set pgo 0
+          else
+            set pos add pos 1
+          end
+        else
+          set pgo 0
+        end
+      end
+    end
+  end
+  argc = 0
+  done = 0
+  while eq done 0
+    sgo2 = 1
+    while sgo2
+      if lt pos n
+        ch2 = ptr_read_u8 line pos
+        if eq ch2 32
+          set pos add pos 1
+        else
+          set sgo2 0
+        end
+      else
+        set sgo2 0
+      end
+    end
+    if ge pos n
+      set done 1
+    elif ge argc 16
+      set done 1
+    else
+      ch3 = ptr_read_u8 line pos
+      if eq ch3 58
+        start = add pos 1
+        tlen = sub n start
+        oi = mul argc 16
+        ptr_write_i64 toks oi start
+        li = add oi 8
+        ptr_write_i64 toks li tlen
+        set argc add argc 1
+        set done 1
+      else
+        start2 = pos
+        pgo2 = 1
+        while pgo2
+          if lt pos n
+            c3 = ptr_read_u8 line pos
+            if eq c3 32
+              set pgo2 0
+            else
+              set pos add pos 1
+            end
+          else
+            set pgo2 0
+          end
+        end
+        tlen2 = sub pos start2
+        oi2 = mul argc 16
+        ptr_write_i64 toks oi2 start2
+        li2 = add oi2 8
+        ptr_write_i64 toks li2 tlen2
+        set argc add argc 1
+      end
+    end
+  end
+  argc
+
+io irc_tok_off (toks, i) -> i64
+  o = mul i 16
+  ptr_read_i64 toks o
+
+io irc_tok_len (toks, i) -> i64
+  o = mul i 16
+  o2 = add o 8
+  ptr_read_i64 toks o2
+
+# ---------- State lookup helpers ----------
+
+io irc_find_client_nick (np, nl) -> i64
+  found = 0
+  if gt nl 0
+    for_tbl clients cid
+      unset = eq found 0
+      if unset
+        cnl = tbl_get clients cid nick_len
+        if gt cnl 0
+          matchlen = eq cnl nl
+          if matchlen
+            cnp = tbl_get clients cid nick_ptr
+            same = io_call irc_span_ieq cnp 0 cnl np nl
+            if same
+              set found cid
+            end
+          end
+        end
+      end
+    end
+  end
+  found
+
+io irc_find_chan_name (np, nl) -> i64
+  found = 0
+  if gt nl 0
+    for_tbl channels chid
+      unset = eq found 0
+      if unset
+        cnl = tbl_get channels chid name_len
+        if eq cnl nl
+          cnp = tbl_get channels chid name_ptr
+          same = io_call irc_span_ieq cnp 0 cnl np nl
+          if same
+            set found chid
+          end
+        end
+      end
+    end
+  end
+  found
+
+io irc_chan_member_count (chid) -> i64
+  cnt = 0
+  for_tbl clients cid
+    m = step IRC_IS_MEMBER cid chid
+    if m
+      set cnt add cnt 1
+    end
+  end
+  cnt
+
+io irc_delete_chan_if_empty (chid) -> i64
+  res = 0
+  has = tbl_has channels chid
+  if has
+    cnt = io_call irc_chan_member_count chid
+    if eq cnt 0
+      np = tbl_get channels chid name_ptr
+      tp = tbl_get channels chid topic_ptr
+      step IRC_CHAN_DEL chid
+      if ne np 0
+        c_free np
+      end
+      if ne tp 0
+        c_free tp
+      end
+      set res 1
+    end
+  end
+  res
+
+io irc_cleanup_empty_channels () -> i64
+  cnt = 0
+  for_tbl channels chid
+    did = io_call irc_delete_chan_if_empty chid
+    if did
+      set cnt add cnt 1
+    end
+  end
+  cnt
+
+# ---------- Output prefix helpers ----------
+
+io irc_put_nick (out, pos, cid) -> i64
+  p = pos
+  nl = tbl_get clients cid nick_len
+  if gt nl 0
+    np = tbl_get clients cid nick_ptr
+    set p io_call irc_put_bytes out p np nl
+  else
+    ptr_write_u8 out p 42
+    set p add p 1
+  end
+  p
+
+io irc_put_client_prefix (out, pos, cid) -> i64
+  p = pos
+  ptr_write_u8 out p 58
+  set p add p 1
+  nl = tbl_get clients cid nick_len
+  if gt nl 0
+    np = tbl_get clients cid nick_ptr
+    set p io_call irc_put_bytes out p np nl
+  else
+    ptr_write_u8 out p 42
+    set p add p 1
+  end
+  ptr_write_u8 out p 33
+  set p add p 1
+  ul = tbl_get clients cid user_len
+  if gt ul 0
+    up = tbl_get clients cid user_ptr
+    set p io_call irc_put_bytes out p up ul
+  else
+    set p io_call irc_put_cstr out p "unknown"
+  end
+  set p io_call irc_put_cstr out p "@localhost"
+  p
+
+io irc_broadcast_to_chan (out, len, chid, exclude_cid) -> i64
+  sent = 0
+  for_tbl clients cid
+    isex = eq cid exclude_cid
+    if not isex
+      m = step IRC_IS_MEMBER cid chid
+      if m
+        fd = tbl_get clients cid fd
+        if ge fd 0
+          io_call irc_write_all fd out len
+          set sent add sent 1
+        end
+      end
+    end
+  end
+  sent
+
+# ---------- Command handlers ----------
+
+io irc_cmd_nick (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  if lt argc 2
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 431 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " :No nickname given\r\n"
+    io_call irc_write_all fd out pos
+  else
+    noff = io_call irc_tok_off toks 1
+    nlen0 = io_call irc_tok_len toks 1
+    nlen = min nlen0 64
+    np_in = add line noff
+    existing = io_call irc_find_client_nick np_in nlen
+    collision = 0
+    if ne existing 0
+      if ne existing cid
+        set collision 1
+      end
+    end
+    if collision
+      pos = 0
+      pos = io_call irc_put_cstr out pos ":ultra.irc 433 * "
+      pos = io_call irc_put_bytes out pos np_in nlen
+      pos = io_call irc_put_cstr out pos " :Nickname is already in use\r\n"
+      io_call irc_write_all fd out pos
+    else
+      was = tbl_get clients cid reg_done
+      oldnp = tbl_get clients cid nick_ptr
+      newnp = io_call irc_bytes_dup np_in nlen
+      step IRC_SET_NICK cid newnp nlen
+      if ne oldnp 0
+        c_free oldnp
+      end
+      now = tbl_get clients cid reg_done
+      if eq was 0
+        if eq now 1
+          pos = 0
+          pos = io_call irc_put_cstr out pos ":ultra.irc 001 "
+          pos = io_call irc_put_nick out pos cid
+          pos = io_call irc_put_cstr out pos " :Welcome to the UltraLang IRC Network\r\n"
+          io_call irc_write_all fd out pos
+        end
+      end
+    end
+  end
+  0
+
+io irc_cmd_user (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  if lt argc 2
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 461 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " USER :Not enough parameters\r\n"
+    io_call irc_write_all fd out pos
+  else
+    uoff = io_call irc_tok_off toks 1
+    ulen0 = io_call irc_tok_len toks 1
+    ulen = min ulen0 64
+    up_in = add line uoff
+    was = tbl_get clients cid reg_done
+    oldup = tbl_get clients cid user_ptr
+    newup = io_call irc_bytes_dup up_in ulen
+    step IRC_SET_USER cid newup ulen
+    if ne oldup 0
+      c_free oldup
+    end
+    now = tbl_get clients cid reg_done
+    if eq was 0
+      if eq now 1
+        pos = 0
+        pos = io_call irc_put_cstr out pos ":ultra.irc 001 "
+        pos = io_call irc_put_nick out pos cid
+        pos = io_call irc_put_cstr out pos " :Welcome to the UltraLang IRC Network\r\n"
+        io_call irc_write_all fd out pos
+      end
+    end
+  end
+  0
+
+io irc_cmd_ping (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  pos = 0
+  pos = io_call irc_put_cstr out pos ":ultra.irc PONG ultra.irc :"
+  if ge argc 2
+    toff = io_call irc_tok_off toks 1
+    tlen = io_call irc_tok_len toks 1
+    tp = add line toff
+    pos = io_call irc_put_bytes out pos tp tlen
+  end
+  pos = io_call irc_put_cstr out pos "\r\n"
+  io_call irc_write_all fd out pos
+  0
+
+io irc_send_names (cid, chid, cnp, cnl, out) -> i64
+  fd = tbl_get clients cid fd
+  pos = 0
+  pos = io_call irc_put_cstr out pos ":ultra.irc 353 "
+  pos = io_call irc_put_nick out pos cid
+  pos = io_call irc_put_cstr out pos " = "
+  pos = io_call irc_put_bytes out pos cnp cnl
+  pos = io_call irc_put_cstr out pos " :"
+  first = 1
+  if gt chid 0
+    for_tbl clients m
+      ism = step IRC_IS_MEMBER m chid
+      if ism
+        mnl = tbl_get clients m nick_len
+        if gt mnl 0
+          if eq first 0
+            ptr_write_u8 out pos 32
+            set pos add pos 1
+          end
+          set first 0
+          mnp = tbl_get clients m nick_ptr
+          set pos io_call irc_put_bytes out pos mnp mnl
+        end
+      end
+    end
+  end
+  pos = io_call irc_put_cstr out pos "\r\n"
+  io_call irc_write_all fd out pos
+  pos2 = 0
+  pos2 = io_call irc_put_cstr out pos2 ":ultra.irc 366 "
+  pos2 = io_call irc_put_nick out pos2 cid
+  pos2 = io_call irc_put_cstr out pos2 " "
+  pos2 = io_call irc_put_bytes out pos2 cnp cnl
+  pos2 = io_call irc_put_cstr out pos2 " :End of /NAMES list.\r\n"
+  io_call irc_write_all fd out pos2
+  0
+
+io irc_cmd_join (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  rd = tbl_get clients cid reg_done
+  if ne rd 1
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 451 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " :You have not registered\r\n"
+    io_call irc_write_all fd out pos
+  elif lt argc 2
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 461 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " JOIN :Not enough parameters\r\n"
+    io_call irc_write_all fd out pos
+  else
+    noff = io_call irc_tok_off toks 1
+    nlen0 = io_call irc_tok_len toks 1
+    nlen = min nlen0 64
+    np_in = add line noff
+    chid = 0
+    if gt nlen 0
+      set chid io_call irc_find_chan_name np_in nlen
+      if eq chid 0
+        freeid = 0
+        s = 1
+        while le s 32
+          if eq freeid 0
+            hasc = tbl_has channels s
+            if not hasc
+              set freeid s
+            end
+          end
+          set s add s 1
+        end
+        if gt freeid 0
+          dupname = io_call irc_bytes_dup np_in nlen
+          step IRC_CHAN_CREATE freeid dupname nlen
+          set chid freeid
+        end
+      end
+    end
+    if eq chid 0
+      pos = 0
+      pos = io_call irc_put_cstr out pos ":ultra.irc 403 "
+      pos = io_call irc_put_nick out pos cid
+      pos = io_call irc_put_cstr out pos " "
+      pos = io_call irc_put_bytes out pos np_in nlen
+      pos = io_call irc_put_cstr out pos " :No such channel\r\n"
+      io_call irc_write_all fd out pos
+    else
+      step IRC_JOIN cid chid
+      cnp = tbl_get channels chid name_ptr
+      cnl = tbl_get channels chid name_len
+      pos = 0
+      pos = io_call irc_put_client_prefix out pos cid
+      pos = io_call irc_put_cstr out pos " JOIN "
+      pos = io_call irc_put_bytes out pos cnp cnl
+      pos = io_call irc_put_cstr out pos "\r\n"
+      io_call irc_broadcast_to_chan out pos chid 0
+      tlen = tbl_get channels chid topic_len
+      if gt tlen 0
+        tptr = tbl_get channels chid topic_ptr
+        pos2 = 0
+        pos2 = io_call irc_put_cstr out pos2 ":ultra.irc 332 "
+        pos2 = io_call irc_put_nick out pos2 cid
+        pos2 = io_call irc_put_cstr out pos2 " "
+        pos2 = io_call irc_put_bytes out pos2 cnp cnl
+        pos2 = io_call irc_put_cstr out pos2 " :"
+        pos2 = io_call irc_put_bytes out pos2 tptr tlen
+        pos2 = io_call irc_put_cstr out pos2 "\r\n"
+        io_call irc_write_all fd out pos2
+      end
+      io_call irc_send_names cid chid cnp cnl out
+    end
+  end
+  0
+
+io irc_cmd_part (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  if lt argc 2
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 461 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " PART :Not enough parameters\r\n"
+    io_call irc_write_all fd out pos
+  else
+    noff = io_call irc_tok_off toks 1
+    nlen0 = io_call irc_tok_len toks 1
+    nlen = min nlen0 64
+    np_in = add line noff
+    chid = io_call irc_find_chan_name np_in nlen
+    member = 0
+    if gt chid 0
+      set member step IRC_IS_MEMBER cid chid
+    end
+    if eq member 0
+      pos = 0
+      pos = io_call irc_put_cstr out pos ":ultra.irc 442 "
+      pos = io_call irc_put_nick out pos cid
+      pos = io_call irc_put_cstr out pos " "
+      pos = io_call irc_put_bytes out pos np_in nlen
+      pos = io_call irc_put_cstr out pos " :You're not on that channel\r\n"
+      io_call irc_write_all fd out pos
+    else
+      cnp = tbl_get channels chid name_ptr
+      cnl = tbl_get channels chid name_len
+      pos = 0
+      pos = io_call irc_put_client_prefix out pos cid
+      pos = io_call irc_put_cstr out pos " PART "
+      pos = io_call irc_put_bytes out pos cnp cnl
+      if ge argc 3
+        moff = io_call irc_tok_off toks 2
+        mlen = io_call irc_tok_len toks 2
+        mp = add line moff
+        pos = io_call irc_put_cstr out pos " :"
+        pos = io_call irc_put_bytes out pos mp mlen
+      end
+      pos = io_call irc_put_cstr out pos "\r\n"
+      io_call irc_broadcast_to_chan out pos chid 0
+      step IRC_PART cid chid
+      io_call irc_delete_chan_if_empty chid
+    end
+  end
+  0
+
+io irc_cmd_topic (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  rd = tbl_get clients cid reg_done
+  if ne rd 1
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 451 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " :You have not registered\r\n"
+    io_call irc_write_all fd out pos
+  elif lt argc 2
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 461 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " TOPIC :Not enough parameters\r\n"
+    io_call irc_write_all fd out pos
+  else
+    noff = io_call irc_tok_off toks 1
+    nlen0 = io_call irc_tok_len toks 1
+    nlen = min nlen0 64
+    np_in = add line noff
+    chid = io_call irc_find_chan_name np_in nlen
+    if eq chid 0
+      pos = 0
+      pos = io_call irc_put_cstr out pos ":ultra.irc 403 "
+      pos = io_call irc_put_nick out pos cid
+      pos = io_call irc_put_cstr out pos " "
+      pos = io_call irc_put_bytes out pos np_in nlen
+      pos = io_call irc_put_cstr out pos " :No such channel\r\n"
+      io_call irc_write_all fd out pos
+    else
+      cnp = tbl_get channels chid name_ptr
+      cnl = tbl_get channels chid name_len
+      if eq argc 2
+        tlen = tbl_get channels chid topic_len
+        if gt tlen 0
+          tptr = tbl_get channels chid topic_ptr
+          pos = 0
+          pos = io_call irc_put_cstr out pos ":ultra.irc 332 "
+          pos = io_call irc_put_nick out pos cid
+          pos = io_call irc_put_cstr out pos " "
+          pos = io_call irc_put_bytes out pos cnp cnl
+          pos = io_call irc_put_cstr out pos " :"
+          pos = io_call irc_put_bytes out pos tptr tlen
+          pos = io_call irc_put_cstr out pos "\r\n"
+          io_call irc_write_all fd out pos
+        else
+          pos = 0
+          pos = io_call irc_put_cstr out pos ":ultra.irc 331 "
+          pos = io_call irc_put_nick out pos cid
+          pos = io_call irc_put_cstr out pos " "
+          pos = io_call irc_put_bytes out pos cnp cnl
+          pos = io_call irc_put_cstr out pos " :No topic is set\r\n"
+          io_call irc_write_all fd out pos
+        end
+      else
+        member = step IRC_IS_MEMBER cid chid
+        if eq member 0
+          pos = 0
+          pos = io_call irc_put_cstr out pos ":ultra.irc 442 "
+          pos = io_call irc_put_nick out pos cid
+          pos = io_call irc_put_cstr out pos " "
+          pos = io_call irc_put_bytes out pos cnp cnl
+          pos = io_call irc_put_cstr out pos " :You're not on that channel\r\n"
+          io_call irc_write_all fd out pos
+        else
+          toff = io_call irc_tok_off toks 2
+          tlen0 = io_call irc_tok_len toks 2
+          tlen = min tlen0 256
+          tp_in = add line toff
+          oldtp = tbl_get channels chid topic_ptr
+          newtp = io_call irc_bytes_dup tp_in tlen
+          step IRC_CHAN_TOPIC chid newtp tlen
+          if ne oldtp 0
+            c_free oldtp
+          end
+          pos = 0
+          pos = io_call irc_put_client_prefix out pos cid
+          pos = io_call irc_put_cstr out pos " TOPIC "
+          pos = io_call irc_put_bytes out pos cnp cnl
+          pos = io_call irc_put_cstr out pos " :"
+          pos = io_call irc_put_bytes out pos newtp tlen
+          pos = io_call irc_put_cstr out pos "\r\n"
+          io_call irc_broadcast_to_chan out pos chid 0
+        end
+      end
+    end
+  end
+  0
+
+io irc_cmd_privmsg (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  rd = tbl_get clients cid reg_done
+  if ne rd 1
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 451 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " :You have not registered\r\n"
+    io_call irc_write_all fd out pos
+  elif lt argc 3
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 412 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " :No text to send\r\n"
+    io_call irc_write_all fd out pos
+  else
+    toff = io_call irc_tok_off toks 1
+    tlen0 = io_call irc_tok_len toks 1
+    tlen = min tlen0 64
+    tp_in = add line toff
+    moff = io_call irc_tok_off toks 2
+    mlen = io_call irc_tok_len toks 2
+    mp_in = add line moff
+    step IRC_INC_MSG
+    firstch = ptr_read_u8 tp_in 0
+    ischan = eq firstch 35
+    if ischan
+      chid = io_call irc_find_chan_name tp_in tlen
+      if eq chid 0
+        pos = 0
+        pos = io_call irc_put_cstr out pos ":ultra.irc 403 "
+        pos = io_call irc_put_nick out pos cid
+        pos = io_call irc_put_cstr out pos " "
+        pos = io_call irc_put_bytes out pos tp_in tlen
+        pos = io_call irc_put_cstr out pos " :No such channel\r\n"
+        io_call irc_write_all fd out pos
+      else
+        cnp = tbl_get channels chid name_ptr
+        cnl = tbl_get channels chid name_len
+        pos = 0
+        pos = io_call irc_put_client_prefix out pos cid
+        pos = io_call irc_put_cstr out pos " PRIVMSG "
+        pos = io_call irc_put_bytes out pos cnp cnl
+        pos = io_call irc_put_cstr out pos " :"
+        pos = io_call irc_put_bytes out pos mp_in mlen
+        pos = io_call irc_put_cstr out pos "\r\n"
+        io_call irc_broadcast_to_chan out pos chid cid
+      end
+    else
+      target = io_call irc_find_client_nick tp_in tlen
+      if eq target 0
+        pos = 0
+        pos = io_call irc_put_cstr out pos ":ultra.irc 401 "
+        pos = io_call irc_put_nick out pos cid
+        pos = io_call irc_put_cstr out pos " "
+        pos = io_call irc_put_bytes out pos tp_in tlen
+        pos = io_call irc_put_cstr out pos " :No such nick/channel\r\n"
+        io_call irc_write_all fd out pos
+      else
+        tfd = tbl_get clients target fd
+        tnl = tbl_get clients target nick_len
+        tnp = tbl_get clients target nick_ptr
+        pos = 0
+        pos = io_call irc_put_client_prefix out pos cid
+        pos = io_call irc_put_cstr out pos " PRIVMSG "
+        pos = io_call irc_put_bytes out pos tnp tnl
+        pos = io_call irc_put_cstr out pos " :"
+        pos = io_call irc_put_bytes out pos mp_in mlen
+        pos = io_call irc_put_cstr out pos "\r\n"
+        io_call irc_write_all tfd out pos
+      end
+    end
+  end
+  0
+
+io irc_cmd_names (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  if lt argc 2
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 461 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " NAMES :Not enough parameters\r\n"
+    io_call irc_write_all fd out pos
+  else
+    noff = io_call irc_tok_off toks 1
+    nlen0 = io_call irc_tok_len toks 1
+    nlen = min nlen0 64
+    np_in = add line noff
+    chid = io_call irc_find_chan_name np_in nlen
+    cnp = np_in
+    cnl = nlen
+    if gt chid 0
+      set cnp tbl_get channels chid name_ptr
+      set cnl tbl_get channels chid name_len
+    end
+    io_call irc_send_names cid chid cnp cnl out
+  end
+  0
+
+io irc_cmd_list (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  for_tbl channels chid
+    cnp = tbl_get channels chid name_ptr
+    cnl = tbl_get channels chid name_len
+    tptr = tbl_get channels chid topic_ptr
+    tlen = tbl_get channels chid topic_len
+    cnt = io_call irc_chan_member_count chid
+    pos = 0
+    pos = io_call irc_put_cstr out pos ":ultra.irc 322 "
+    pos = io_call irc_put_nick out pos cid
+    pos = io_call irc_put_cstr out pos " "
+    pos = io_call irc_put_bytes out pos cnp cnl
+    pos = io_call irc_put_cstr out pos " "
+    pos = io_call irc_put_int out pos cnt
+    pos = io_call irc_put_cstr out pos " :"
+    if gt tlen 0
+      pos = io_call irc_put_bytes out pos tptr tlen
+    end
+    pos = io_call irc_put_cstr out pos "\r\n"
+    io_call irc_write_all fd out pos
+  end
+  pos = 0
+  pos = io_call irc_put_cstr out pos ":ultra.irc 323 "
+  pos = io_call irc_put_nick out pos cid
+  pos = io_call irc_put_cstr out pos " :End of /LIST\r\n"
+  io_call irc_write_all fd out pos
+  0
+
+io irc_cmd_who (cid, line, toks, argc, out) -> i64
+  fd = tbl_get clients cid fd
+  cnp = 0
+  cnl = 0
+  if lt argc 2
+    cnp = " "
+    cnl = 1
+  else
+    noff = io_call irc_tok_off toks 1
+    nlen0 = io_call irc_tok_len toks 1
+    nlen = min nlen0 64
+    np_in = add line noff
+    chid = io_call irc_find_chan_name np_in nlen
+    cnp = np_in
+    cnl = nlen
+    if gt chid 0
+      set cnp tbl_get channels chid name_ptr
+      set cnl tbl_get channels chid name_len
+      for_tbl clients m
+        ism = step IRC_IS_MEMBER m chid
+        if ism
+          mnl = tbl_get clients m nick_len
+          mnp = tbl_get clients m nick_ptr
+          mul = tbl_get clients m user_len
+          pos = 0
+          pos = io_call irc_put_cstr out pos ":ultra.irc 352 "
+          pos = io_call irc_put_nick out pos cid
+          pos = io_call irc_put_cstr out pos " "
+          pos = io_call irc_put_bytes out pos cnp cnl
+          pos = io_call irc_put_cstr out pos " "
+          if gt mul 0
+            mup = tbl_get clients m user_ptr
+            pos = io_call irc_put_bytes out pos mup mul
+          else
+            pos = io_call irc_put_cstr out pos "unknown"
+          end
+          pos = io_call irc_put_cstr out pos " localhost ultra.irc "
+          if gt mnl 0
+            pos = io_call irc_put_bytes out pos mnp mnl
+          else
+            pos = io_call irc_put_cstr out pos "*"
+          end
+          pos = io_call irc_put_cstr out pos " H :0 "
+          if gt mnl 0
+            pos = io_call irc_put_bytes out pos mnp mnl
+          else
+            pos = io_call irc_put_cstr out pos "*"
+          end
+          pos = io_call irc_put_cstr out pos "\r\n"
+          io_call irc_write_all fd out pos
+        end
+      end
+    end
+  end
+  pos = 0
+  pos = io_call irc_put_cstr out pos ":ultra.irc 315 "
+  pos = io_call irc_put_nick out pos cid
+  pos = io_call irc_put_cstr out pos " "
+  pos = io_call irc_put_bytes out pos cnp cnl
+  pos = io_call irc_put_cstr out pos " :End of /WHO list\r\n"
+  io_call irc_write_all fd out pos
+  0
+
+io irc_cmd_quit (cid, line, toks, argc, out) -> i64
+  rptr = "Client Quit"
+  rlen = c_strlen rptr
+  if ge argc 2
+    roff = io_call irc_tok_off toks 1
+    rptr2 = add line roff
+    rlen2 = io_call irc_tok_len toks 1
+    set rptr rptr2
+    set rlen rlen2
+  end
+  pos = 0
+  pos = io_call irc_put_client_prefix out pos cid
+  pos = io_call irc_put_cstr out pos " QUIT :"
+  pos = io_call irc_put_bytes out pos rptr rlen
+  pos = io_call irc_put_cstr out pos "\r\n"
+  qlen = pos
+  sentmask = 0
+  for_tbl channels chid
+    ismem = step IRC_IS_MEMBER cid chid
+    if ismem
+      for_tbl clients peer
+        isme = eq peer cid
+        if not isme
+          pm = step IRC_IS_MEMBER peer chid
+          if pm
+            bit = shl 1 peer
+            already = and sentmask bit
+            if eq already 0
+              pfd = tbl_get clients peer fd
+              if ge pfd 0
+                io_call irc_write_all pfd out qlen
+              end
+              set sentmask or sentmask bit
+            end
+          end
+        end
+      end
+    end
+  end
+  np = tbl_get clients cid nick_ptr
+  up = tbl_get clients cid user_ptr
+  step IRC_DROP cid
+  if ne np 0
+    c_free np
+  end
+  if ne up 0
+    c_free up
+  end
+  io_call irc_cleanup_empty_channels
+  -1
+
+io irc_cmd_die (cid, out) -> i64
+  step IRC_STOP
+  -1
+
+# ---------- Exported protocol entry points ----------
+
+io irc_handle_line (cid, line_ptr, line_len) -> i64
+  res = 0
+  has = tbl_has clients cid
+  if has
+    out = buf_alloc 8192
+    toks = buf_alloc 256
+    argc = io_call irc_parse_line line_ptr line_len toks
+    if ge argc 1
+      cmdoff = io_call irc_tok_off toks 0
+      cmdlen = io_call irc_tok_len toks 0
+      is_nick = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "NICK"
+      is_user = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "USER"
+      is_ping = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "PING"
+      is_join = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "JOIN"
+      is_part = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "PART"
+      is_topic = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "TOPIC"
+      is_privmsg = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "PRIVMSG"
+      is_names = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "NAMES"
+      is_list = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "LIST"
+      is_who = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "WHO"
+      is_quit = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "QUIT"
+      is_die = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "DIE"
+      is_shutdown = io_call irc_span_ieq_lit line_ptr cmdoff cmdlen "SHUTDOWN"
+      if is_nick
+        io_call irc_cmd_nick cid line_ptr toks argc out
+      elif is_user
+        io_call irc_cmd_user cid line_ptr toks argc out
+      elif is_ping
+        io_call irc_cmd_ping cid line_ptr toks argc out
+      elif is_join
+        io_call irc_cmd_join cid line_ptr toks argc out
+      elif is_part
+        io_call irc_cmd_part cid line_ptr toks argc out
+      elif is_topic
+        io_call irc_cmd_topic cid line_ptr toks argc out
+      elif is_privmsg
+        io_call irc_cmd_privmsg cid line_ptr toks argc out
+      elif is_names
+        io_call irc_cmd_names cid line_ptr toks argc out
+      elif is_list
+        io_call irc_cmd_list cid line_ptr toks argc out
+      elif is_who
+        io_call irc_cmd_who cid line_ptr toks argc out
+      elif is_quit
+        set res io_call irc_cmd_quit cid line_ptr toks argc out
+      elif is_die
+        set res io_call irc_cmd_die cid out
+      elif is_shutdown
+        set res io_call irc_cmd_die cid out
+      else
+        fd = tbl_get clients cid fd
+        pos = 0
+        pos = io_call irc_put_cstr out pos ":ultra.irc 421 "
+        pos = io_call irc_put_nick out pos cid
+        pos = io_call irc_put_cstr out pos " "
+        cmdptr = add line_ptr cmdoff
+        pos = io_call irc_put_bytes out pos cmdptr cmdlen
+        pos = io_call irc_put_cstr out pos " :Unknown command\r\n"
+        io_call irc_write_all fd out pos
+      end
+    end
+  end
+  res
+
+io irc_disconnect_client (cid) -> i64
+  has = tbl_has clients cid
+  if has
+    out = buf_alloc 4096
+    pos = 0
+    pos = io_call irc_put_client_prefix out pos cid
+    pos = io_call irc_put_cstr out pos " QUIT :Connection closed\r\n"
+    qlen = pos
+    sentmask = 0
+    for_tbl channels chid
+      ismem = step IRC_IS_MEMBER cid chid
+      if ismem
+        for_tbl clients peer
+          isme = eq peer cid
+          if not isme
+            pm = step IRC_IS_MEMBER peer chid
+            if pm
+              bit = shl 1 peer
+              already = and sentmask bit
+              if eq already 0
+                pfd = tbl_get clients peer fd
+                if ge pfd 0
+                  io_call irc_write_all pfd out qlen
+                end
+                set sentmask or sentmask bit
+              end
+            end
+          end
+        end
+      end
+    end
+    np = tbl_get clients cid nick_ptr
+    up = tbl_get clients cid user_ptr
+    step IRC_DROP cid
+    if ne np 0
+      c_free np
+    end
+    if ne up 0
+      c_free up
+    end
+    io_call irc_cleanup_empty_channels
+  end
+  0

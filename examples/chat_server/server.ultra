@@ -1,0 +1,365 @@
+# Concurrent multi-client IRC server loop for examples/chat_server (Agent D).
+# 32-client c_poll event loop (10ms timeout), hotswap_poll every tick,
+# per-client 4KB line buffers with CRLF/LF framing, dispatch to protocol.ultra.
+
+io srv_parse_dec (ptr, len)
+  acc = 0
+  i = 0
+  go = 1
+  while go
+    ok = lt i len
+    if not ok
+      set go 0
+    else
+      ch = ptr_read_u8 ptr i
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set i add i 1
+      else
+        set go 0
+      end
+    end
+  end
+  acc
+
+io srv_parse_ipv4 (ptr, len, out)
+  oct = 0
+  acc = 0
+  digits = 0
+  i = 0
+  ok = 1
+  while lt i len
+    ch = ptr_read_u8 ptr i
+    isdot = eq ch 46
+    if isdot
+      inr = lt oct 4
+      if inr
+        ptr_write_u8 out oct acc
+        set oct add oct 1
+        set acc 0
+        set digits 0
+      else
+        set ok 0
+      end
+    else
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set digits add digits 1
+      else
+        set ok 0
+      end
+    end
+    set i add i 1
+  end
+  if ok
+    inr2 = lt oct 4
+    hasd = gt digits 0
+    good = and inr2 hasd
+    if good
+      ptr_write_u8 out oct acc
+      set oct add oct 1
+    else
+      set ok 0
+    end
+  end
+  if ne oct 4
+    set ok 0
+  end
+  ok
+
+io srv_mem_eq (ptr, len, lit, lit_len)
+  ok = 1
+  if ne len lit_len
+    set ok 0
+  else
+    i = 0
+    while lt i len
+      b = ptr_read_u8 ptr i
+      l = ptr_read_u8 lit i
+      if ne b l
+        set ok 0
+      end
+      set i add i 1
+    end
+  end
+  ok
+
+# Read from one client, append to its 4KB line buffer, dispatch complete lines.
+io srv_handle_read (cid, cfd, lbuf_base, lens)
+  off = mul cid 4096
+  base = add lbuf_base off
+  loff = mul cid 8
+  inlen = ptr_read_i64 lens loff
+  room = sub 4096 inlen
+  dst = add base inlen
+  n = c_read cfd dst room
+  if le n 0
+    io_call irc_disconnect_client cid
+    c_close cfd
+    ptr_write_i64 lens loff 0
+  else
+    set inlen add inlen n
+    start = 0
+    go = 1
+    closed = 0
+    while go
+      if closed
+        set go 0
+      else
+        nl = -1
+        pos = start
+        while lt pos inlen
+          if eq nl -1
+            b = ptr_read_u8 base pos
+            if eq b 10
+              set nl pos
+            end
+          end
+          set pos add pos 1
+        end
+        if lt nl 0
+          set go 0
+        else
+          linelen = sub nl start
+          if gt linelen 0
+            lastp = sub nl 1
+            lb = ptr_read_u8 base lastp
+            if eq lb 13
+              set linelen sub linelen 1
+            end
+          end
+          lptr = add base start
+          ret = io_call irc_handle_line cid lptr linelen
+          set start add nl 1
+          if eq ret -1
+            set closed 1
+            set go 0
+          end
+        end
+      end
+    end
+    if closed
+      io_call irc_disconnect_client cid
+      c_close cfd
+      ptr_write_i64 lens loff 0
+    else
+      remaining = sub inlen start
+      if and (gt start 0) (gt remaining 0)
+        k = 0
+        while lt k remaining
+          tmp = add base start
+          src = add tmp k
+          b = ptr_read_u8 base src
+          ptr_write_u8 base k b
+          set k add k 1
+        end
+      end
+      set inlen remaining
+      if ge inlen 4096
+        io_call irc_disconnect_client cid
+        c_close cfd
+        ptr_write_i64 lens loff 0
+      else
+        ptr_write_i64 lens loff inlen
+      end
+    end
+  end
+  0
+
+io irc_server_main ()
+  port = 6667
+  envport = getenv "IRC_PORT"
+  has_ep = ne envport 0
+  if has_ep
+    epl = c_strlen envport
+    epv = io_call srv_parse_dec envport epl
+    if gt epv 0
+      set port epv
+    end
+  end
+
+  bindbuf = buf_alloc 4
+  ptr_write_u8 bindbuf 0 127
+  ptr_write_u8 bindbuf 1 0
+  ptr_write_u8 bindbuf 2 0
+  ptr_write_u8 bindbuf 3 1
+
+  nargs = arg_count
+  ai = 0
+  while lt ai nargs
+    al = arg_len ai
+    ap = arg_ptr ai
+    is_port = 0
+    is_bind = 0
+    if eq al 6
+      cp = io_call srv_mem_eq ap al "--port" 6
+      if cp
+        set is_port 1
+      end
+      cb = io_call srv_mem_eq ap al "--bind" 6
+      if cb
+        set is_bind 1
+      end
+    end
+    if eq al 2
+      cp2 = io_call srv_mem_eq ap al "-p" 2
+      if cp2
+        set is_port 1
+      end
+    end
+    if is_port
+      nxt = add ai 1
+      if lt nxt nargs
+        pp = arg_ptr nxt
+        pl = arg_len nxt
+        pv = io_call srv_parse_dec pp pl
+        if gt pv 0
+          set port pv
+        end
+      end
+      set ai add ai 1
+    end
+    if is_bind
+      nxt2 = add ai 1
+      if lt nxt2 nargs
+        bp = arg_ptr nxt2
+        bl = arg_len nxt2
+        okb = io_call srv_parse_ipv4 bp bl bindbuf
+      end
+      set ai add ai 1
+    end
+    set ai add ai 1
+  end
+
+  lfd = c_socket 2 1 0
+  one = buf_alloc 4
+  ptr_write_i32 one 0 1
+  c_setsockopt lfd 0xFFFF 4 one 4
+  addr = buf_alloc 16
+  ptr_write_u8 addr 0 16
+  ptr_write_u8 addr 1 2
+  hi = div port 256
+  lo = mod port 256
+  ptr_write_u8 addr 2 hi
+  ptr_write_u8 addr 3 lo
+  b0 = ptr_read_u8 bindbuf 0
+  b1 = ptr_read_u8 bindbuf 1
+  b2 = ptr_read_u8 bindbuf 2
+  b3 = ptr_read_u8 bindbuf 3
+  ptr_write_u8 addr 4 b0
+  ptr_write_u8 addr 5 b1
+  ptr_write_u8 addr 6 b2
+  ptr_write_u8 addr 7 b3
+  bindres = c_bind lfd addr 16
+  if lt bindres 0
+    c_close lfd
+    c_exit 1
+  end
+  listenres = c_listen lfd 128
+  if lt listenres 0
+    c_close lfd
+    c_exit 1
+  end
+
+  linebuf = c_malloc 135168
+  lens = buf_alloc 512
+  pollfds = buf_alloc 512
+  pollslots = buf_alloc 512
+  s = 0
+  while le s 32
+    loff0 = mul s 8
+    ptr_write_i64 lens loff0 0
+    set s add s 1
+  end
+
+  running = reg_get running
+  while running
+    hotswap_poll
+    step IRC_TICK
+    ptr_write_i32 pollfds 0 lfd
+    ptr_write_i32 pollfds 4 1
+    ptr_write_i64 pollslots 0 -1
+    npoll = 1
+    cid = 1
+    while le cid 32
+      has = tbl_has clients cid
+      if has
+        fd = tbl_get clients cid fd
+        pbase = mul npoll 8
+        ptr_write_i32 pollfds pbase fd
+        eo = add pbase 4
+        ptr_write_i32 pollfds eo 1
+        ptr_write_i64 pollslots pbase cid
+        set npoll add npoll 1
+      end
+      set cid add cid 1
+    end
+    ready = c_poll pollfds npoll 10
+    hasready = gt ready 0
+    if hasready
+      lword = ptr_read_i32 pollfds 4
+      lready = ne lword 1
+      if lready
+        cfd = c_accept lfd 0 0
+        okc = ge cfd 0
+        if okc
+          free = -1
+          fs = 1
+          while le fs 32
+            fhas = tbl_has clients fs
+            if not fhas
+              if eq free -1
+                set free fs
+              end
+            end
+            set fs add fs 1
+          end
+          if gt free 0
+            step IRC_CONNECT free cfd
+            loff = mul free 8
+            ptr_write_i64 lens loff 0
+          else
+            c_close cfd
+          end
+        end
+      end
+      pidx = 1
+      while lt pidx npoll
+        pbase2 = mul pidx 8
+        eo2 = add pbase2 4
+        rword = ptr_read_i32 pollfds eo2
+        cre = ne rword 1
+        if cre
+          pslot = ptr_read_i64 pollslots pbase2
+          pfd = ptr_read_i32 pollfds pbase2
+          io_call srv_handle_read pslot pfd linebuf lens
+        end
+        set pidx add pidx 1
+      end
+    end
+    set running reg_get running
+  end
+
+  cs = 1
+  while le cs 32
+    chas = tbl_has clients cs
+    if chas
+      cfd3 = tbl_get clients cs fd
+      io_call irc_disconnect_client cs
+      c_close cfd3
+    end
+    set cs add cs 1
+  end
+  c_close lfd
+  c_free linebuf
+  0
