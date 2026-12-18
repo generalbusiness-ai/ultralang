@@ -1810,6 +1810,43 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vp, vl],
                 ))
             }
+            IoExpr::DirCreate { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr)?;
+                let vl = self.eval_arg(path_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_dir_create as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
+            IoExpr::PathRemove { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr)?;
+                let vl = self.eval_arg(path_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_path_remove as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
+            IoExpr::PathRename {
+                old_ptr,
+                old_len,
+                new_ptr,
+                new_len,
+            } => {
+                let vop = self.eval_arg(old_ptr)?;
+                let vol = self.eval_arg(old_len)?;
+                let vnp = self.eval_arg(new_ptr)?;
+                let vnl = self.eval_arg(new_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_path_rename as *const () as usize,
+                    &[vop, vol, vnp, vnl],
+                ))
+            }
             IoExpr::EnvGet { name_ptr, name_len } => {
                 let vp = self.eval_arg(name_ptr)?;
                 let vl = self.eval_arg(name_len)?;

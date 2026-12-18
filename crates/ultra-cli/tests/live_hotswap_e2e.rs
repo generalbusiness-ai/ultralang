@@ -3675,3 +3675,194 @@ fn test_v030_portable_io_poll_multiclient_nonblock() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v031_portable_dir_create_rename_remove() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v031_fs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let lit_root = tmp.join("lit_tree");
+    let lit_nested = lit_root.join("a/b/c");
+    let lit_f1 = lit_nested.join("f1.txt");
+    let lit_f2 = lit_nested.join("f2.txt");
+    let lit_f3 = lit_nested.join("f3.txt");
+    let lit_empty = lit_nested.join("empty.txt");
+    let lit_dir_b = lit_root.join("a/b");
+    let lit_dir_a = lit_root.join("a");
+
+    let src = format!(
+        r#"
+io main ()
+  # 1. Literal dir_create (nested a/b/c), idempotent re-create, and error on regular file
+  rc_mk1 = dir_create "{lit_nested}"
+  rc_mk2 = dir_create "{lit_nested}"
+  st_dir = path_stat "{lit_nested}"
+
+  # 2. file_write inside nested dir + small-file & empty-file file_read check
+  rc_w1 = file_write "{lit_f1}" "hello_v031_atomic"
+  rc_we = file_write "{lit_empty}" ""
+  fe = file_read "{lit_empty}"
+  empty_ok = (rc_we == 0) && (fe != 0) && ((bytes_len fe) == 0)
+  rc_mk_on_file = dir_create "{lit_f1}"
+  mk_ok = (rc_mk1 == 0) && (rc_mk2 == 0) && (st_dir == -2) && (rc_w1 == 0) && (rc_mk_on_file == -1) && (empty_ok == 1)
+
+  # 3. Literal path_rename (statement & expression) + content preserved + old gone
+  rc_rn1 = path_rename "{lit_f1}" "{lit_f2}"
+  st_old1 = path_stat "{lit_f1}"
+  f2 = file_read "{lit_f2}"
+  rn_lit_ok = (rc_rn1 == 0) && (st_old1 == -1) && (f2 != 0) && (str_eq (bytes_ptr f2) (bytes_len f2) "hello_v031_atomic") != 0
+
+  # 4. Mixed literal/bytes/ptr-len path_rename forms + statement form
+  b_f3 = bytes_new 128
+  bytes_push b_f3 "{lit_f3}"
+  rc_rn2 = path_rename "{lit_f2}" b_f3
+  f3 = file_read b_f3
+  rn_mix1_ok = (rc_rn2 == 0) && ((path_stat "{lit_f2}") == -1) && (f3 != 0) && (str_eq (bytes_ptr f3) (bytes_len f3) "hello_v031_atomic") != 0
+
+  # Move back using `buf "lit"` and then `ptr len "lit"` and `"lit" ptr len`
+  rc_rn3 = path_rename b_f3 "{lit_f2}"
+  rc_rn4 = path_rename (bytes_ptr b_f3) (bytes_len b_f3) "{lit_f1}"
+  rc_rn5 = path_rename "{lit_f2}" (bytes_ptr b_f3) (bytes_len b_f3)
+  rn_mix2_ok = (rc_rn3 == 0) && (rc_rn4 == -1) && (rc_rn5 == 0) && ((path_stat b_f3) == 17)
+
+  # 5. Bytes-handle dir_create (statement + expr), file_write, path_rename (buf buf), path_remove
+  base = bytes_new 128
+  bytes_push base (arg_ptr 0) (arg_len 0)
+
+  dyn_dir = bytes_new 128
+  bytes_push dyn_dir base
+  bytes_push dyn_dir "/x/y/z"
+  dir_create dyn_dir
+  rc_dyn_dup = dir_create dyn_dir
+
+  src_b = bytes_new 128
+  bytes_push src_b dyn_dir
+  bytes_push src_b "/orig.txt"
+  dst_b = bytes_new 128
+  bytes_push dst_b dyn_dir
+  bytes_push dst_b "/moved.txt"
+
+  file_write src_b "payload_bytes_v031"
+  path_rename src_b dst_b
+  fdst = file_read dst_b
+  dyn_rn_ok = (rc_dyn_dup == 0) && ((path_stat src_b) == -1) && (fdst != 0) && (str_eq (bytes_ptr fdst) (bytes_len fdst) "payload_bytes_v031") != 0
+
+  # 6. path_remove: non-empty dir fails, remove file succeeds, remove empty dirs succeeds, missing fails
+  rc_rm_nonempty = path_remove dyn_dir
+  rc_rm_dst = path_remove dst_b
+  rc_rm_dyn_z = path_remove dyn_dir
+  rc_rm_missing = path_remove dst_b
+  dyn_rm_ok = (rc_rm_nonempty == -1) && (rc_rm_dst == 0) && (rc_rm_dyn_z == 0) && (rc_rm_missing == -1)
+
+  # Clean up literal tree using statement & expression path_remove so reruns are idempotent
+  path_remove "{lit_empty}"
+  rc_rm_f3 = path_remove b_f3
+  rc_rm_c = path_remove "{lit_nested}"
+  rc_rm_b = path_remove "{lit_dir_b}"
+  rc_rm_a = path_remove "{lit_dir_a}"
+  rc_rm_r = path_remove "{lit_root}"
+  lit_rm_ok = (rc_rm_f3 == 0) && (rc_rm_c == 0) && (rc_rm_b == 0) && (rc_rm_a == 0) && (rc_rm_r == 0) && ((path_stat "{lit_root}") == -1)
+
+  ok = (mk_ok == 1) && (rn_lit_ok == 1) && (rn_mix1_ok == 1) && (rn_mix2_ok == 1) && (dyn_rn_ok == 1) && (dyn_rm_ok == 1) && (lit_rm_ok == 1)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#,
+        lit_root = lit_root.to_str().unwrap(),
+        lit_nested = lit_nested.to_str().unwrap(),
+        lit_f1 = lit_f1.to_str().unwrap(),
+        lit_f2 = lit_f2.to_str().unwrap(),
+        lit_f3 = lit_f3.to_str().unwrap(),
+        lit_empty = lit_empty.to_str().unwrap(),
+        lit_dir_b = lit_dir_b.to_str().unwrap(),
+        lit_dir_a = lit_dir_a.to_str().unwrap(),
+    );
+
+    let src_path = tmp.join("v031_fs.ultra");
+    let exe_path = tmp.join("v031_fs_bin");
+    std::fs::write(&src_path, &src).unwrap();
+
+    // 1. Check (`ultra check`)
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit_dir = tmp.join("run_jit");
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap(), "--", jit_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot_dir = tmp.join("run_aot");
+    let aot = Command::new(&exe_path)
+        .arg(aot_dir.to_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip (pull from AOT exe -> re-check -> re-run)
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let pull_dir = tmp.join("run_pull");
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap(), "--", pull_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "pulled re-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1134,6 +1134,28 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(path_ptr),
             fmt_io_arg(path_len)
         ),
+        IoExpr::DirCreate { path_ptr, path_len } => format!(
+            "dir_create {} {}",
+            fmt_io_arg(path_ptr),
+            fmt_io_arg(path_len)
+        ),
+        IoExpr::PathRemove { path_ptr, path_len } => format!(
+            "path_remove {} {}",
+            fmt_io_arg(path_ptr),
+            fmt_io_arg(path_len)
+        ),
+        IoExpr::PathRename {
+            old_ptr,
+            old_len,
+            new_ptr,
+            new_len,
+        } => format!(
+            "path_rename {} {} {} {}",
+            fmt_io_arg(old_ptr),
+            fmt_io_arg(old_len),
+            fmt_io_arg(new_ptr),
+            fmt_io_arg(new_len)
+        ),
         IoExpr::EnvGet { name_ptr, name_len } => format!(
             "env_get {} {}",
             fmt_io_arg(name_ptr),

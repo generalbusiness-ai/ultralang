@@ -294,6 +294,8 @@ fn check_io_expr_vars(
         | IoExpr::DirList { path_ptr: ptr, path_len: len }
         | IoExpr::DirListTyped { path_ptr: ptr, path_len: len }
         | IoExpr::PathStat { path_ptr: ptr, path_len: len }
+        | IoExpr::DirCreate { path_ptr: ptr, path_len: len }
+        | IoExpr::PathRemove { path_ptr: ptr, path_len: len }
         | IoExpr::EnvGet { name_ptr: ptr, name_len: len } => {
             check_io_arg(ptr, bound_vars)?;
             check_io_arg(len, bound_vars)
@@ -376,7 +378,13 @@ fn check_io_expr_vars(
             check_io_arg(port, bound_vars)
         }
         IoExpr::FileWrite { path_ptr, path_len, data_ptr, data_len }
-        | IoExpr::FileAppend { path_ptr, path_len, data_ptr, data_len } => {
+        | IoExpr::FileAppend { path_ptr, path_len, data_ptr, data_len }
+        | IoExpr::PathRename {
+            old_ptr: path_ptr,
+            old_len: path_len,
+            new_ptr: data_ptr,
+            new_len: data_len,
+        } => {
             check_io_arg(path_ptr, bound_vars)?;
             check_io_arg(path_len, bound_vars)?;
             check_io_arg(data_ptr, bound_vars)?;
@@ -763,6 +771,9 @@ fn check_io_expr(
         | IoExpr::DirList { .. }
         | IoExpr::DirListTyped { .. }
         | IoExpr::PathStat { .. }
+        | IoExpr::DirCreate { .. }
+        | IoExpr::PathRemove { .. }
+        | IoExpr::PathRename { .. }
         | IoExpr::EnvGet { .. }
         | IoExpr::ReCompile { .. }
         | IoExpr::ReMatch { .. }

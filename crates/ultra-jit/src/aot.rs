@@ -289,6 +289,9 @@ struct RtImports {
     dir_list: FuncId,
     dir_list_typed: FuncId,
     path_stat: FuncId,
+    dir_create: FuncId,
+    path_remove: FuncId,
+    path_rename: FuncId,
     env_get: FuncId,
     re_compile: FuncId,
     re_match: FuncId,
@@ -488,6 +491,9 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         dir_list: decl_rt("__ultra_dir_list", 2, true)?,
         dir_list_typed: decl_rt("__ultra_dir_list_typed", 2, true)?,
         path_stat: decl_rt("__ultra_path_stat", 2, true)?,
+        dir_create: decl_rt("__ultra_dir_create", 2, true)?,
+        path_remove: decl_rt("__ultra_path_remove", 2, true)?,
+        path_rename: decl_rt("__ultra_path_rename", 4, true)?,
         env_get: decl_rt("__ultra_env_get", 2, true)?,
         re_compile: decl_rt("__ultra_re_compile", 3, true)?,
         re_match: decl_rt("__ultra_re_match", 3, true)?,
@@ -806,6 +812,8 @@ fn collect_io_strings(
                 | IoExpr::DirList { path_ptr, path_len }
                 | IoExpr::DirListTyped { path_ptr, path_len }
                 | IoExpr::PathStat { path_ptr, path_len }
+                | IoExpr::DirCreate { path_ptr, path_len }
+                | IoExpr::PathRemove { path_ptr, path_len }
                 | IoExpr::EnvGet { name_ptr: path_ptr, name_len: path_len } => {
                     visit_str_arg(path_ptr, seen, order);
                     visit_str_arg(path_len, seen, order);
@@ -828,6 +836,12 @@ fn collect_io_strings(
                     path_len,
                     data_ptr,
                     data_len,
+                }
+                | IoExpr::PathRename {
+                    old_ptr: path_ptr,
+                    old_len: path_len,
+                    new_ptr: data_ptr,
+                    new_len: data_len,
                 } => {
                     visit_str_arg(path_ptr, seen, order);
                     visit_str_arg(path_len, seen, order);
@@ -1248,6 +1262,9 @@ struct AotRtRefs {
     dir_list: FuncRef,
     dir_list_typed: FuncRef,
     path_stat: FuncRef,
+    dir_create: FuncRef,
+    path_remove: FuncRef,
+    path_rename: FuncRef,
     env_get: FuncRef,
     re_compile: FuncRef,
     re_match: FuncRef,
@@ -1350,6 +1367,9 @@ fn define_aot_io_fn(
         dir_list: obj.declare_func_in_func(rt.dir_list, &mut ctx.func),
         dir_list_typed: obj.declare_func_in_func(rt.dir_list_typed, &mut ctx.func),
         path_stat: obj.declare_func_in_func(rt.path_stat, &mut ctx.func),
+        dir_create: obj.declare_func_in_func(rt.dir_create, &mut ctx.func),
+        path_remove: obj.declare_func_in_func(rt.path_remove, &mut ctx.func),
+        path_rename: obj.declare_func_in_func(rt.path_rename, &mut ctx.func),
         env_get: obj.declare_func_in_func(rt.env_get, &mut ctx.func),
         re_compile: obj.declare_func_in_func(rt.re_compile, &mut ctx.func),
         re_match: obj.declare_func_in_func(rt.re_match, &mut ctx.func),
@@ -1738,6 +1758,8 @@ fn import_io_refs(
                 | IoExpr::DirList { path_ptr, path_len }
                 | IoExpr::DirListTyped { path_ptr, path_len }
                 | IoExpr::PathStat { path_ptr, path_len }
+                | IoExpr::DirCreate { path_ptr, path_len }
+                | IoExpr::PathRemove { path_ptr, path_len }
                 | IoExpr::EnvGet { name_ptr: path_ptr, name_len: path_len } => {
                     import_str_arg(path_ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(path_len, obj, func, str_data_ids, str_gvs);
@@ -1760,6 +1782,12 @@ fn import_io_refs(
                     path_len,
                     data_ptr,
                     data_len,
+                }
+                | IoExpr::PathRename {
+                    old_ptr: path_ptr,
+                    old_len: path_len,
+                    new_ptr: data_ptr,
+                    new_len: data_len,
                 } => {
                     import_str_arg(path_ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(path_len, obj, func, str_data_ids, str_gvs);
@@ -2977,6 +3005,34 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.path_stat, &[vp, vl]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::DirCreate { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr);
+                let vl = self.eval_arg(path_len);
+                let inst = self.b.ins().call(self.rt_refs.dir_create, &[vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::PathRemove { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr);
+                let vl = self.eval_arg(path_len);
+                let inst = self.b.ins().call(self.rt_refs.path_remove, &[vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::PathRename {
+                old_ptr,
+                old_len,
+                new_ptr,
+                new_len,
+            } => {
+                let vop = self.eval_arg(old_ptr);
+                let vol = self.eval_arg(old_len);
+                let vnp = self.eval_arg(new_ptr);
+                let vnl = self.eval_arg(new_len);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.path_rename, &[vop, vol, vnp, vnl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::EnvGet { name_ptr, name_len } => {
                 let vp = self.eval_arg(name_ptr);
                 let vl = self.eval_arg(name_len);
@@ -3652,6 +3708,7 @@ impl AotIoCtx<'_, '_> {
 /// Shared static C99 runtime compiled ONCE and cached across all AOT builds (`rt_<hash>.o`).
 const STATIC_RT_C: &str = r#"#define _GNU_SOURCE
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -4689,16 +4746,18 @@ int64_t __ultra_tcp_connect(int64_t host_ptr, int64_t host_len, int64_t port) {
 }
 int64_t __ultra_file_read(int64_t path_ptr, int64_t path_len) {
     if (!path_ptr || path_len <= 0) return 0;
-    char *path = (char *)malloc((size_t)path_len + 1);
+    char sbuf[512];
+    char *path = (size_t)path_len < sizeof(sbuf) ? sbuf : (char *)malloc((size_t)path_len + 1);
     if (!path) return 0;
     memcpy(path, (const void *)(uintptr_t)path_ptr, (size_t)path_len);
     path[path_len] = 0;
     int fd = open(path, O_RDONLY);
-    free(path);
+    if (path != sbuf) free(path);
     if (fd < 0) return 0;
     struct stat st;
     if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) { close(fd); return 0; }
-    if (S_ISREG(st.st_mode) && st.st_size >= 65536) {
+    int is_reg = S_ISREG(st.st_mode);
+    if (is_reg && st.st_size >= 65536) {
         size_t sz = (size_t)st.st_size;
         void *mp = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
         close(fd);
@@ -4712,16 +4771,31 @@ int64_t __ultra_file_read(int64_t path_ptr, int64_t path_len) {
         }
         return 0;
     }
-    size_t cap = (st.st_size > 0) ? (size_t)st.st_size : 4096;
-    uint8_t *data = (uint8_t *)malloc(cap ? cap : 1);
+    size_t expected = (is_reg && st.st_size > 0) ? (size_t)st.st_size : 0;
+    size_t cap = expected > 0 ? expected : (is_reg ? 1 : 4096);
+    uint8_t *data = (uint8_t *)malloc(cap);
     if (!data) { close(fd); return 0; }
     size_t len = 0;
-    for (;;) {
-        if (len == cap) { cap = cap ? cap * 2 : 4096; data = (uint8_t *)realloc(data, cap); }
-        ssize_t n = read(fd, data + len, cap - len);
-        if (n < 0) { free(data); close(fd); return 0; }
-        if (n == 0) break;
-        len += (size_t)n;
+    if (is_reg) {
+        while (len < expected) {
+            ssize_t n = read(fd, data + len, expected - len);
+            if (n < 0) { if (errno == EINTR) continue; free(data); close(fd); return 0; }
+            if (n == 0) break;
+            len += (size_t)n;
+        }
+    } else {
+        for (;;) {
+            if (len == cap) {
+                size_t ncap = cap * 2;
+                uint8_t *nd = (uint8_t *)realloc(data, ncap);
+                if (!nd) { free(data); close(fd); return 0; }
+                data = nd; cap = ncap;
+            }
+            ssize_t n = read(fd, data + len, cap - len);
+            if (n < 0) { if (errno == EINTR) continue; free(data); close(fd); return 0; }
+            if (n == 0) break;
+            len += (size_t)n;
+        }
     }
     close(fd);
     UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
@@ -4818,6 +4892,75 @@ int64_t __ultra_path_stat(int64_t path_ptr, int64_t path_len) {
     if (S_ISDIR(st.st_mode)) return -2;
     if (S_ISREG(st.st_mode)) return (int64_t)st.st_size;
     return -3;
+}
+int64_t __ultra_dir_create(int64_t path_ptr, int64_t path_len) {
+    if (!path_ptr || path_len <= 0) return -1;
+    if (memchr((const void *)(uintptr_t)path_ptr, 0, (size_t)path_len) != NULL) return -1;
+    char sbuf[512];
+    char *path = (size_t)path_len < sizeof(sbuf) ? sbuf : (char *)malloc((size_t)path_len + 1);
+    if (!path) return -1;
+    memcpy(path, (const void *)(uintptr_t)path_ptr, (size_t)path_len);
+    size_t len = (size_t)path_len;
+    path[len] = 0;
+    while (len > 1 && path[len - 1] == '/') path[--len] = 0;
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        int ok = S_ISDIR(st.st_mode);
+        if (path != sbuf) free(path);
+        return ok ? 0 : -1;
+    }
+    for (char *p = path + 1; *p; p++) {
+        if (*p == '/') {
+            while (*(p + 1) == '/') p++;
+            if (*(p + 1) == 0) break;
+            *p = 0;
+            if (mkdir(path, 0755) != 0 && errno != EEXIST && errno != EISDIR) {
+                if (path != sbuf) free(path);
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(path, 0755) != 0) {
+        int ok = (errno == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+        if (path != sbuf) free(path);
+        return ok ? 0 : -1;
+    }
+    if (path != sbuf) free(path);
+    return 0;
+}
+int64_t __ultra_path_remove(int64_t path_ptr, int64_t path_len) {
+    if (!path_ptr || path_len <= 0) return -1;
+    if (memchr((const void *)(uintptr_t)path_ptr, 0, (size_t)path_len) != NULL) return -1;
+    char sbuf[512];
+    char *path = (size_t)path_len < sizeof(sbuf) ? sbuf : (char *)malloc((size_t)path_len + 1);
+    if (!path) return -1;
+    memcpy(path, (const void *)(uintptr_t)path_ptr, (size_t)path_len);
+    path[path_len] = 0;
+    int r = unlink(path);
+    if (r != 0 && (errno == EISDIR || errno == EPERM)) {
+        r = rmdir(path);
+    }
+    if (path != sbuf) free(path);
+    return r == 0 ? 0 : -1;
+}
+int64_t __ultra_path_rename(int64_t old_ptr, int64_t old_len, int64_t new_ptr, int64_t new_len) {
+    if (!old_ptr || old_len <= 0 || !new_ptr || new_len <= 0) return -1;
+    if (memchr((const void *)(uintptr_t)old_ptr, 0, (size_t)old_len) != NULL) return -1;
+    if (memchr((const void *)(uintptr_t)new_ptr, 0, (size_t)new_len) != NULL) return -1;
+    char obuf[512], nbuf[512];
+    char *op = (size_t)old_len < sizeof(obuf) ? obuf : (char *)malloc((size_t)old_len + 1);
+    if (!op) return -1;
+    char *np = (size_t)new_len < sizeof(nbuf) ? nbuf : (char *)malloc((size_t)new_len + 1);
+    if (!np) { if (op != obuf) free(op); return -1; }
+    memcpy(op, (const void *)(uintptr_t)old_ptr, (size_t)old_len);
+    op[old_len] = 0;
+    memcpy(np, (const void *)(uintptr_t)new_ptr, (size_t)new_len);
+    np[new_len] = 0;
+    int r = rename(op, np);
+    if (op != obuf) free(op);
+    if (np != nbuf) free(np);
+    return r == 0 ? 0 : -1;
 }
 int64_t __ultra_env_get(int64_t name_ptr, int64_t name_len) {
     if (!name_ptr || name_len <= 0) return 0;

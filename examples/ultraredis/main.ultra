@@ -1,8 +1,35 @@
-# examples/ultraredis/main.ultra — 100% pure ext:0 portable drop-in Redis RESP2 server with pipelining, TTL & AOF.
+# examples/ultraredis/main.ultra — 100% pure ext:0 portable concurrent multi-client io_poll
+# drop-in Redis RESP2 server with pipelining, TTL & AOF.
 #
 # CLI:
 #   ultraredis [--port <N>] [--aof <path>] [--max-cmds <N>]
 #   Default: --port 6379 (0 binds an ephemeral OS port and prints "LISTENING <port>\n" immediately).
+
+# Partial-write-safe non-blocking write: fast single-syscall path when the socket buffer
+# accepts all bytes; falls back to blocking write loop on partial write or EAGAIN (-2).
+io write_nb (cfd, ptr, len) -> i64
+  if len <= 0
+    return 0
+  end
+  w = io_write cfd ptr len
+  if w == len
+    return w
+  end
+  if w == -1
+    return -1
+  end
+  written = if w > 0 then w else 0 end
+  io_set_nonblock cfd 0
+  while written < len
+    w2 = io_write cfd (ptr + written) (len - written)
+    if w2 <= 0
+      io_set_nonblock cfd 1
+      return -1
+    end
+    written += w2
+  end
+  io_set_nonblock cfd 1
+  written
 
 io aof_replay (db:RedisDb) -> i64
   fb = file_read db.aof_path
@@ -38,75 +65,80 @@ io aof_replay (db:RedisDb) -> i64
   db.replaying = 0
   0
 
-io handle_conn (cfd, db:RedisDb, rbuf, buf_cap, resp)
-  buf_len = 0
+# Process ALL complete RESP2 commands buffered for a single non-blocking client.
+# Preserves full pipelining, batched durable AOF append, and single batched write per read event.
+# Returns 1 if the client connection should be closed, 0 to keep alive in io_poll.
+io process_client_buf (cfd, cbuf, db:RedisDb, resp, tmp_shift, max_cmd_buf) -> i64
+  close_conn = 0
   db.quit_flag = 0
   ptrs:vec = db.arg_ptrs
   lens:vec = db.arg_lens
   box:I64Box = db.num_box
+  bp = bytes_ptr cbuf
+  blen = bytes_len cbuf
+  pos = 0
+  bytes_clear resp
 
-  while db.quit_flag == 0
+  # Process ALL complete pipelined commands in the buffer before flushing once!
+  while pos < blen
     if db.max_cmds > 0 && db.total_cmds >= db.max_cmds
+      close_conn = 1
       break
     end
-    if buf_len >= buf_cap
-      bytes_clear resp
-      bytes_push resp "-ERR Protocol error: command buffer exceeded\r\n"
-      io_write cfd resp
-      return
+    next_pos = parse_resp_cmd bp blen pos ptrs lens box
+    if next_pos == -1
+      break
+    elif next_pos == -2
+      bytes_push resp "-ERR Protocol error: malformed RESP2 frame\r\n"
+      close_conn = 1
+      pos = blen
+      break
     end
-    nr = io_read cfd (rbuf + buf_len) (buf_cap - buf_len)
-    if nr <= 0
-      return
+    pos = next_pos
+    if vec_len ptrs > 0
+      db.total_cmds += 1
+      exec_cmd db resp ptrs lens
     end
-    buf_len += nr
-    pos = 0
-    bytes_clear resp
-
-    # Process ALL complete pipelined commands in the buffer before flushing once!
-    while pos < buf_len
-      if db.max_cmds > 0 && db.total_cmds >= db.max_cmds
-        break
-      end
-      next_pos = parse_resp_cmd rbuf buf_len pos ptrs lens box
-      if next_pos == -1
-        break
-      elif next_pos == -2
-        bytes_push resp "-ERR Protocol error: malformed RESP2 frame\r\n"
-        db.quit_flag = 1
-        pos = buf_len
-        break
-      end
-      pos = next_pos
-      if vec_len ptrs > 0
-        db.total_cmds += 1
-        exec_cmd db resp ptrs lens
-      end
-      if db.quit_flag != 0
-        break
-      end
+    if db.quit_flag != 0
+      close_conn = 1
+      break
     end
-
-    # Durable batch AOF append before replying to client
-    if bytes_len db.aof_buf > 0
-      file_append db.aof_path db.aof_buf
-      bytes_clear db.aof_buf
-    end
-
-    # Single batched TCP write for the entire pipelined response!
-    if bytes_len resp > 0
-      wr = io_write cfd resp
-      if wr < 0
-        return
-      end
-    end
-
-    rem = buf_len - pos
-    if rem > 0 && pos > 0
-      mem_copy rbuf (rbuf + pos) rem
-    end
-    buf_len = rem
   end
+
+  if close_conn == 0 && pos == 0 && blen >= max_cmd_buf
+    bytes_push resp "-ERR Protocol error: command buffer exceeded\r\n"
+    close_conn = 1
+    pos = blen
+  end
+
+  if db.max_cmds > 0 && db.total_cmds >= db.max_cmds
+    close_conn = 1
+  end
+
+  # Durable batch AOF append before replying to client
+  if bytes_len db.aof_buf > 0
+    file_append db.aof_path db.aof_buf
+    bytes_clear db.aof_buf
+  end
+
+  # Single batched TCP write for the entire pipelined response!
+  if bytes_len resp > 0
+    wr = write_nb cfd (bytes_ptr resp) (bytes_len resp)
+    if wr < 0
+      close_conn = 1
+    end
+  end
+
+  # Compact consumed prefix out of cbuf
+  if close_conn != 0 || pos >= blen
+    bytes_clear cbuf
+  elif pos > 0
+    bytes_clear tmp_shift
+    bytes_push tmp_shift (bp + pos) (blen - pos)
+    bytes_clear cbuf
+    bytes_push cbuf tmp_shift
+  end
+  close_conn
 
 io main ()
   db = alloc RedisDb
@@ -195,6 +227,16 @@ io main ()
     end
     exit 1
   end
+  if io_set_nonblock lfd 1 < 0
+    io_close lfd
+    io_write 2 "ultraredis: failed to set listener non-blocking\n"
+    if db.aof_enabled == 0
+      INIT_ERROR
+    else
+      STOP_ERROR
+    end
+    exit 1
+  end
   db.port = actual_port
 
   if db.aof_enabled == 0
@@ -208,22 +250,135 @@ io main ()
   bytes_push_u8 banner '\n'
   io_write 1 banner
 
-  # 1 MB read buffer for massive pipelined batches + 64 KB initial response builder
-  buf_cap = 1048576
-  rbuf = buf_alloc 1048576
+  # Concurrent multi-client io_poll state:
+  #   poll_fds[0]    = listening socket lfd (always index 0)
+  #   poll_fds[1..]  = active non-blocking client fds
+  #   client_bufs[k] = per-client read bytes handle matching poll_fds[k]
+  #   free_bufs      = recycled bytes handles from closed clients (bounded memory)
+  poll_fds = vec_new 64
+  client_bufs = vec_new 64
+  ready_idx = vec_new 64
+  free_bufs = vec_new 64
+  vec_push poll_fds lfd
+  vec_push client_bufs 0
+
+  max_conns = 256
+  max_cmd_buf = 1048576
+  rbuf = buf_alloc 65536
+  tmp_shift = bytes_new 8192
   resp = bytes_new 65536
 
   while db.max_cmds == 0 || db.total_cmds < db.max_cmds
-    cfd = tcp_accept lfd
-    if cfd < 0
+    nready = io_poll poll_fds ready_idx 1000
+    if nready < 0
+      while vec_len poll_fds > 1
+        last = vec_len poll_fds - 1
+        io_close poll_fds[last]
+        vec_trunc poll_fds last
+        vec_trunc client_bufs last
+      end
       STOP_ERROR
       io_close lfd
       exit 1
     end
-    db.conns_total += 1
-    CONN_OPEN
-    handle_conn cfd db rbuf buf_cap resp
-    io_close cfd
+    if nready == 0
+      continue
+    end
+    # Process ready indices in reverse order so O(1) swap-remove on client close
+    # never invalidates any remaining ready index (all remaining indices are < idx).
+    ri = nready - 1
+    while ri >= 0
+      idx = ready_idx[ri]
+      ri -= 1
+      if idx == 0
+        # Accept all queued connections until tcp_accept returns -2 (EAGAIN)
+        while 1
+          cfd = tcp_accept lfd
+          if cfd == -2
+            break
+          end
+          if cfd < 0
+            break
+          end
+          if db.max_cmds > 0 && db.total_cmds >= db.max_cmds
+            io_close cfd
+            break
+          end
+          if vec_len poll_fds - 1 >= max_conns
+            io_close cfd
+            continue
+          end
+          if io_set_nonblock cfd 1 < 0
+            io_close cfd
+            continue
+          end
+          if vec_len free_bufs > 0
+            cbuf = vec_pop free_bufs
+            bytes_clear cbuf
+          else
+            cbuf = bytes_new 8192
+          end
+          vec_push poll_fds cfd
+          vec_push client_bufs cbuf
+          db.conns_total += 1
+          CONN_OPEN
+        end
+      else
+        if db.max_cmds > 0 && db.total_cmds >= db.max_cmds
+          break
+        end
+        # Drain all available non-blocking bytes until EAGAIN (-2), EOF (0), or error (-1)
+        cfd = poll_fds[idx]
+        cbuf = client_bufs[idx]
+        eof_or_err = 0
+        while 1
+          cur_len = bytes_len cbuf
+          if cur_len >= max_cmd_buf
+            break
+          end
+          want = max_cmd_buf - cur_len
+          if want > 65536
+            want = 65536
+          end
+          nr = io_read cfd rbuf want
+          if nr > 0
+            bytes_push cbuf rbuf nr
+          elif nr == -2
+            break
+          else
+            eof_or_err = 1
+            break
+          end
+        end
+        should_close = 0
+        if bytes_len cbuf > 0
+          should_close = process_client_buf cfd cbuf db resp tmp_shift max_cmd_buf
+        end
+        if should_close != 0 || eof_or_err != 0
+          io_close cfd
+          bytes_clear cbuf
+          vec_push free_bufs cbuf
+          last = vec_len poll_fds - 1
+          if idx != last
+            poll_fds[idx] = poll_fds[last]
+            client_bufs[idx] = client_bufs[last]
+          end
+          vec_trunc poll_fds last
+          vec_trunc client_bufs last
+          CONN_CLOSE
+        end
+        if db.max_cmds > 0 && db.total_cmds >= db.max_cmds
+          break
+        end
+      end
+    end
+  end
+
+  while vec_len poll_fds > 1
+    last = vec_len poll_fds - 1
+    io_close poll_fds[last]
+    vec_trunc poll_fds last
+    vec_trunc client_bufs last
     CONN_CLOSE
   end
 

@@ -205,7 +205,7 @@ def main():
             "root/d1/d2/d3/d4/deep.txt": b"very deep file",
             "root/empty_dir_holder/e.txt": b"",
         }
-        os.makedirs(os.path.join(stree, "root/emptydir"))
+        os.makedirs(os.path.join(stree, "root/emptydir/sub_empty"))
         for rel, data in nested_files.items():
             full = os.path.join(stree, rel)
             os.makedirs(os.path.dirname(full), exist_ok=True)
@@ -233,22 +233,56 @@ def main():
         ok("5c_nested_ultratar_list_parity", rc_u == 0 and out_u == out_b,
            f"rc={rc_u} u={out_u!r} b={out_b!r}")
 
-        # Nested extract when subdirectories pre-exist
+        # /usr/bin/tar -cf deep_tree -> ultratar -xf into fresh empty dir (full tree + empty dirs!)
         xt2 = os.path.join(tmp, "xt2")
-        for d in exp_dirs:
-            os.makedirs(os.path.join(xt2, d), exist_ok=True)
-        rc_ux, _, err_ux = run_cmd([EXE, "-C", xt2, "-xf", at_t])
-        got_files2, _ = collect_tree(xt2)
-        ok("5d_nested_ultratar_extract_precreated_dirs",
-           rc_ux == 0 and got_files2 == exp_files,
-           f"rc={rc_ux} err={err_ux!r}")
+        os.makedirs(xt2)
+        rc_ux2, _, err_ux2 = run_cmd([EXE, "-C", xt2, "-xf", at_t])
+        got_files2, got_dirs2 = collect_tree(xt2)
+        ok("5d_nested_bsdtar_to_ultratar_fresh_dir",
+           rc_ux2 == 0 and got_files2 == exp_files and got_dirs2 == exp_dirs,
+           f"rc={rc_ux2} files_eq={got_files2 == exp_files} dirs_diff={got_dirs2 ^ exp_dirs} err={err_ux2!r}")
 
-        # Nested extract when subdirectories do NOT exist -> non-zero + clear diagnostic
+        # ultratar -cf deep_tree -> ultratar -xf into fresh empty dir (full tree + empty dirs!)
         xt3 = os.path.join(tmp, "xt3")
         os.makedirs(xt3)
-        rc_ux3, _, err_ux3 = run_cmd([EXE, "-C", xt3, "-xf", at_t])
-        ok("5e_nested_missing_dir_reports_error", rc_ux3 != 0 and b"cannot" in err_ux3,
-           f"rc={rc_ux3} err={err_ux3!r}")
+        rc_ux3, _, err_ux3 = run_cmd([EXE, "-C", xt3, "-xf", at_u])
+        got_files3, got_dirs3 = collect_tree(xt3)
+        ok("5e_nested_ultratar_to_ultratar_fresh_dir",
+           rc_ux3 == 0 and got_files3 == exp_files and got_dirs3 == exp_dirs,
+           f"rc={rc_ux3} files_eq={got_files3 == exp_files} dirs_diff={got_dirs3 ^ exp_dirs} err={err_ux3!r}")
+
+        # Empty directories preserved on ultratar -xf (both leaf and nested empty dirs)
+        emp_sub = os.path.join(xt3, "root", "emptydir", "sub_empty")
+        ok("5f_nested_empty_dirs_preserved",
+           os.path.isdir(emp_sub) and os.listdir(emp_sub) == []
+           and os.listdir(os.path.join(xt3, "root", "emptydir")) == ["sub_empty"],
+           f"isdir={os.path.isdir(emp_sub)}")
+
+        # Implicit nested file paths (NO explicit '5' directory entries) -> auto-creates parents!
+        impl_arc = os.path.join(tmp, "implicit_nested.tar")
+        impl_bytes = make_tar_bytes([
+            (make_raw_header(b"impl/a/b/c/file1.txt", 11, typeflag=b"0"), b"hello impl!"),
+            (make_raw_header(b"other/x/y/v7.bin", 4, typeflag=b"\x00", magic=b"\x00" * 6, version=b"\x00\x00"), b"\x00\x01\x02\xff"),
+        ])
+        open(impl_arc, "wb").write(impl_bytes)
+        xt_impl = os.path.join(tmp, "xt_impl")
+        os.makedirs(xt_impl)
+        rc_im, _, err_im = run_cmd([EXE, "-C", xt_impl, "-xf", impl_arc])
+        got_impl_f, got_impl_d = collect_tree(xt_impl)
+        ok("5g_implicit_nested_parents_auto_created",
+           rc_im == 0
+           and got_impl_f == {"impl/a/b/c/file1.txt": b"hello impl!", "other/x/y/v7.bin": b"\x00\x01\x02\xff"}
+           and {"impl", "impl/a", "impl/a/b", "impl/a/b/c", "other", "other/x", "other/x/y"}.issubset(got_impl_d),
+           f"rc={rc_im} files={got_impl_f} dirs={got_impl_d} err={err_im!r}")
+
+        # Regular file blocking directory creation -> non-zero + clear diagnostic
+        xt_blk = os.path.join(tmp, "xt_blk")
+        os.makedirs(os.path.join(xt_blk, "root"))
+        open(os.path.join(xt_blk, "root", "d1"), "wb").write(b"blocking regular file")
+        rc_blk, _, err_blk = run_cmd([EXE, "-C", xt_blk, "-xf", at_t])
+        ok("5h_nested_dir_blocked_by_file_reports_error",
+           rc_blk != 0 and b"cannot create" in err_blk,
+           f"rc={rc_blk} err={err_blk!r}")
 
         # ------------------------------------------------------------------
         # 6. USTAR prefix splitting (>100B path) & PAX >255B / unsplittable path
@@ -279,6 +313,12 @@ def main():
         ok("6d_ustar_prefix_bsdtar_extract",
            rc_xt == 0 and open(os.path.join(xl1, long_rel), "rb").read() == b"long ustar prefix payload",
            f"rc={rc_xt}")
+        xl1u = os.path.join(tmp, "xl1u")
+        os.makedirs(xl1u)
+        rc_xu, _, err_xu = run_cmd([EXE, "-C", xl1u, "-xf", al_u])
+        ok("6d2_ustar_prefix_ultratar_extract_fresh",
+           rc_xu == 0 and open(os.path.join(xl1u, long_rel), "rb").read() == b"long ustar prefix payload",
+           f"rc={rc_xu} err={err_xu!r}")
 
         # Unsplittable >100B single filename -> PAX 'x' header round-trip!
         long_single = "f" * 120 + ".txt"
@@ -463,14 +503,17 @@ def main():
         os.makedirs(evil_in)
         abs_target = f"/tmp/ultratar_evil_abs_{os.getpid()}.txt"
 
-        for label, bad_path, check_not_exists in [
-            ("10e_traversal_dotdot", b"../evil_escape.txt", os.path.join(evil_base, "evil_escape.txt")),
-            ("10f_traversal_nested_dotdot", b"a/../../evil_escape2.txt", os.path.join(evil_base, "evil_escape2.txt")),
-            ("10g_traversal_absolute", abs_target.encode(), abs_target),
+        abs_dir_target = f"/tmp/ultratar_evil_dir_{os.getpid()}"
+        for label, bad_path, tflag, payload, check_not_exists in [
+            ("10e_traversal_dotdot", b"../evil_escape.txt", b"0", b"EVIL", os.path.join(evil_base, "evil_escape.txt")),
+            ("10f_traversal_nested_dotdot", b"a/../../evil_escape2.txt", b"0", b"EVIL", os.path.join(evil_base, "evil_escape2.txt")),
+            ("10g_traversal_absolute", abs_target.encode(), b"0", b"EVIL", abs_target),
+            ("10g2_traversal_dir_dotdot", b"../evil_dir/", b"5", b"", os.path.join(evil_base, "evil_dir")),
+            ("10g3_traversal_dir_absolute", (abs_dir_target + "/").encode(), b"5", b"", abs_dir_target),
         ]:
             tpath = os.path.join(tmp, f"{label}.tar")
             open(tpath, "wb").write(make_tar_bytes([
-                (make_raw_header(bad_path, 4), b"EVIL"),
+                (make_raw_header(bad_path, len(payload), typeflag=tflag), payload),
             ]))
             rc_ev, _, err_ev = run_cmd([EXE, "-C", evil_in, "-xf", tpath])
             ok(label,

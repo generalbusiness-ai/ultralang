@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end TCP RESP2 test suite & throughput benchmark for examples/ultraredis."""
 
+import concurrent.futures
 import os
 import re
 import select
@@ -9,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -647,6 +649,112 @@ def run_tests(bin_path: str):
             q_r == "OK" and eof_after_quit == b"" and c2_val == b"split_value_12345" and c2_ctr == b"100",
             f"q={q_r!r} eof={eof_after_quit!r} v={c2_val!r} ctr={c2_ctr!r}",
         )
+
+        # 31. Concurrent idle/partial-frame client non-blocking test:
+        # Client A holds an incomplete RESP2 frame open while 8 concurrent worker threads
+        # each execute 100 SET/GET/INCR cycles (800 atomic INCRs total) simultaneously,
+        # then Client A completes its frame and receives b"800".
+        prep = RespConn("127.0.0.1", port)
+        try:
+            prep.cmd("FLUSHDB")
+        finally:
+            prep.close()
+
+        client_a = RespConn("127.0.0.1", port, timeout=5.0)
+        conc_ok = False
+        conc_detail = ""
+        try:
+            # Send partial RESP2 frame: `*2\r\n$3\r\nGET\r\n` (missing key bulk string)
+            client_a.sock.sendall(b"*2\r\n$3\r\nGET\r\n")
+            start_barrier = threading.Barrier(8)
+
+            def concurrent_worker(wid: int):
+                wc = RespConn("127.0.0.1", port, timeout=10.0)
+                try:
+                    start_barrier.wait(timeout=5.0)
+                    for j in range(100):
+                        k = f"w{wid}:k{j}"
+                        v = f"val_{wid}_{j}".encode()
+                        rs = wc.cmd("SET", k, v)
+                        if rs != "OK":
+                            return f"worker {wid} iter {j}: SET -> {rs!r}"
+                        rg = wc.cmd("GET", k)
+                        if rg != v:
+                            return f"worker {wid} iter {j}: GET -> {rg!r} != {v!r}"
+                        ri = wc.cmd("INCR", "counter")
+                        if not isinstance(ri, int) or ri < 1:
+                            return f"worker {wid} iter {j}: INCR -> {ri!r}"
+                    return None
+                finally:
+                    wc.close()
+
+            t0 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                futs = [ex.submit(concurrent_worker, wid) for wid in range(8)]
+                errs = [f.result(timeout=15.0) for f in futs]
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            errs = [e for e in errs if e is not None]
+
+            # Complete Client A's partial frame and verify exact atomic INCR total == b"800"
+            client_a.sock.sendall(b"$7\r\ncounter\r\n")
+            final_reply = client_a.read_reply()
+            conc_ok = len(errs) == 0 and final_reply == b"800"
+            conc_detail = f"errs={errs} final_reply={final_reply!r} elapsed={elapsed_ms:.1f}ms"
+        finally:
+            client_a.close()
+        check(
+            "Concurrent idle/partial-frame non-blocking: 8 threads x 100 SET/GET/INCR (atomic=800) + finish partial -> b'800'",
+            conc_ok,
+            conc_detail,
+        )
+
+        # 32. Concurrent O(1) swap-remove compaction & buffer-pool reuse with multiple partial-frame clients:
+        # Open clients in sequence, close earlier slots so later clients with buffered partial frames
+        # are swap-removed into lower indices, then finish their frames and verify exact replies.
+        swap_ok = False
+        swap_detail = ""
+        c_drop1 = RespConn("127.0.0.1", port, timeout=5.0)
+        c_drop2 = RespConn("127.0.0.1", port, timeout=5.0)
+        c_hold1 = RespConn("127.0.0.1", port, timeout=5.0)
+        c_hold2 = RespConn("127.0.0.1", port, timeout=5.0)
+        try:
+            c_drop1.cmd("SET", "swap_key", "alive_after_swap")
+            c_drop2.cmd("PING")
+            # Buffer partial frames on higher-indexed clients before closing lower-indexed clients
+            c_hold1.sock.sendall(b"*2\r\n$3\r\nGET\r\n$8\r\nswap_")
+            c_hold2.sock.sendall(b"*2\r\n$4\r\nECHO\r\n$7\r\ncom")
+            # Close c_drop1 and c_drop2 via QUIT to trigger O(1) swap-remove of c_hold1/c_hold2
+            q1 = c_drop1.cmd("QUIT")
+            q2 = c_drop2.cmd("QUIT")
+            c_drop1.close()
+            c_drop2.close()
+            # Open a fresh client (reuses freed pooled buffer) and verify clean state
+            c_reuse = RespConn("127.0.0.1", port, timeout=5.0)
+            try:
+                r_reuse = c_reuse.cmd("PING", "reused_buf_clean")
+            finally:
+                c_reuse.close()
+            # Finish partial frames on swap-removed clients
+            c_hold1.sock.sendall(b"key\r\n")
+            c_hold2.sock.sendall(b"pact\r\n")
+            r_h1 = c_hold1.read_reply()
+            r_h2 = c_hold2.read_reply()
+            swap_ok = (
+                q1 == "OK"
+                and q2 == "OK"
+                and r_reuse == b"reused_buf_clean"
+                and r_h1 == b"alive_after_swap"
+                and r_h2 == b"compact"
+            )
+            swap_detail = f"q=({q1!r},{q2!r}) reuse={r_reuse!r} h1={r_h1!r} h2={r_h2!r}"
+        finally:
+            for conn in (c_drop1, c_drop2, c_hold1, c_hold2):
+                conn.close()
+        check(
+            "Concurrent O(1) swap-remove compaction preserves partial frames & recycles buffer pool cleanly",
+            swap_ok,
+            swap_detail,
+        )
     finally:
         stop_proc(proc)
 
@@ -831,19 +939,71 @@ def bench_target(label: str, port: int):
                 c._read_line()
         dt_pipe_incr = time.perf_counter() - t0
 
+        # 6-8. Multi-client concurrent pipelined benchmarks: 8 threads x batch=64
+        conc_threads = 8
+        conc_rounds_per_thread = max(1, rounds // conc_threads)
+        conc_total = conc_threads * conc_rounds_per_thread * batch
+
+        def bench_concurrent_pipe(mode: str):
+            barrier = threading.Barrier(conc_threads)
+
+            def worker(wid: int):
+                wc = RespConn("127.0.0.1", port, timeout=15.0)
+                try:
+                    if mode == "set":
+                        payload = b"".join(
+                            encode_cmd("SET", f"c{wid}:pk:{i}", "bench_payload_0123456789") for i in range(batch)
+                        )
+                        exp_bytes = 5 * batch
+                    elif mode == "get":
+                        payload = b"".join(encode_cmd("GET", f"c{wid}:pk:{i}") for i in range(batch))
+                        exp_bytes = 31 * batch
+                    else:
+                        payload = b"".join(encode_cmd("INCR", f"c{wid}:ic:{i}") for i in range(batch))
+                        exp_bytes = 0
+                    barrier.wait(timeout=10.0)
+                    if exp_bytes > 0:
+                        for _ in range(conc_rounds_per_thread):
+                            wc.sock.sendall(payload)
+                            drain_exact(wc.sock, exp_bytes)
+                    else:
+                        for _ in range(conc_rounds_per_thread):
+                            wc.sock.sendall(payload)
+                            for _ in range(batch):
+                                wc._read_line()
+                finally:
+                    wc.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=conc_threads) as ex:
+                t_start = time.perf_counter()
+                futs = [ex.submit(worker, wid) for wid in range(conc_threads)]
+                for f in futs:
+                    f.result(timeout=30.0)
+                return time.perf_counter() - t_start
+
+        dt_c_pipe_set = bench_concurrent_pipe("set")
+        dt_c_pipe_get = bench_concurrent_pipe("get")
+        dt_c_pipe_incr = bench_concurrent_pipe("incr")
+
         results = {
             "seq_set": (seq_n / dt_seq_set, (dt_seq_set / seq_n) * 1e6),
             "seq_get": (seq_n / dt_seq_get, (dt_seq_get / seq_n) * 1e6),
             "pipe_set": (total_pipe / dt_pipe_set, (dt_pipe_set / total_pipe) * 1e6),
             "pipe_get": (total_pipe / dt_pipe_get, (dt_pipe_get / total_pipe) * 1e6),
             "pipe_incr": (total_pipe / dt_pipe_incr, (dt_pipe_incr / total_pipe) * 1e6),
+            "c8_pipe_set": (conc_total / dt_c_pipe_set, (dt_c_pipe_set / conc_total) * 1e6),
+            "c8_pipe_get": (conc_total / dt_c_pipe_get, (dt_c_pipe_get / conc_total) * 1e6),
+            "c8_pipe_incr": (conc_total / dt_c_pipe_incr, (dt_c_pipe_incr / conc_total) * 1e6),
         }
         print(f"\nBenchmark ({label}, loopback TCP):")
-        print(f"  Sequential SET  ({seq_n:>5} ops)         : {results['seq_set'][0]:>10,.0f} ops/s  ({results['seq_set'][1]:>6.2f} us/op)")
-        print(f"  Sequential GET  ({seq_n:>5} ops)         : {results['seq_get'][0]:>10,.0f} ops/s  ({results['seq_get'][1]:>6.2f} us/op)")
-        print(f"  Pipelined  SET  (batch=64, {total_pipe:>5} ops): {results['pipe_set'][0]:>10,.0f} ops/s  ({results['pipe_set'][1]:>6.2f} us/op)")
-        print(f"  Pipelined  GET  (batch=64, {total_pipe:>5} ops): {results['pipe_get'][0]:>10,.0f} ops/s  ({results['pipe_get'][1]:>6.2f} us/op)")
-        print(f"  Pipelined  INCR (batch=64, {total_pipe:>5} ops): {results['pipe_incr'][0]:>10,.0f} ops/s  ({results['pipe_incr'][1]:>6.2f} us/op)")
+        print(f"  Sequential SET     ({seq_n:>5} ops)              : {results['seq_set'][0]:>10,.0f} ops/s  ({results['seq_set'][1]:>6.2f} us/op)")
+        print(f"  Sequential GET     ({seq_n:>5} ops)              : {results['seq_get'][0]:>10,.0f} ops/s  ({results['seq_get'][1]:>6.2f} us/op)")
+        print(f"  Pipelined  SET     (1t, b=64, {total_pipe:>5} ops)  : {results['pipe_set'][0]:>10,.0f} ops/s  ({results['pipe_set'][1]:>6.2f} us/op)")
+        print(f"  Pipelined  GET     (1t, b=64, {total_pipe:>5} ops)  : {results['pipe_get'][0]:>10,.0f} ops/s  ({results['pipe_get'][1]:>6.2f} us/op)")
+        print(f"  Pipelined  INCR    (1t, b=64, {total_pipe:>5} ops)  : {results['pipe_incr'][0]:>10,.0f} ops/s  ({results['pipe_incr'][1]:>6.2f} us/op)")
+        print(f"  Concurrent SET     (8t, b=64, {conc_total:>5} ops)  : {results['c8_pipe_set'][0]:>10,.0f} ops/s  ({results['c8_pipe_set'][1]:>6.2f} us/op)")
+        print(f"  Concurrent GET     (8t, b=64, {conc_total:>5} ops)  : {results['c8_pipe_get'][0]:>10,.0f} ops/s  ({results['c8_pipe_get'][1]:>6.2f} us/op)")
+        print(f"  Concurrent INCR    (8t, b=64, {conc_total:>5} ops)  : {results['c8_pipe_incr'][0]:>10,.0f} ops/s  ({results['c8_pipe_incr'][1]:>6.2f} us/op)")
         return results
     finally:
         c.close()
@@ -862,9 +1022,9 @@ def run_benchmarks(bin_path: str):
         try:
             rr = bench_target("redis-server (system)", rport)
             print("\nHead-to-Head Speedup (ultraredis vs redis-server):")
-            for k in ("seq_set", "seq_get", "pipe_set", "pipe_get", "pipe_incr"):
+            for k in ("seq_set", "seq_get", "pipe_set", "pipe_get", "pipe_incr", "c8_pipe_set", "c8_pipe_get", "c8_pipe_incr"):
                 ratio = ur[k][0] / rr[k][0]
-                print(f"  {k:<10}: {ratio:.2f}x ({ur[k][0]:,.0f} vs {rr[k][0]:,.0f} ops/s)")
+                print(f"  {k:<12}: {ratio:.2f}x ({ur[k][0]:,.0f} vs {rr[k][0]:,.0f} ops/s)")
         finally:
             stop_proc(rproc)
 

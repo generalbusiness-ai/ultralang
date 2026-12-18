@@ -581,6 +581,17 @@ pub enum IoExpr {
     DirListTyped { path_ptr: IoArg, path_len: IoArg },
     /// Portable POSIX `lstat`: `>= 0` regular file byte size, `-2` directory, `-3` symlink/other, `-1` error/missing.
     PathStat { path_ptr: IoArg, path_len: IoArg },
+    /// Portable recursive `mkdir -p` (mode 0755; succeeds if directory already exists); returns `0` or `-1`.
+    DirCreate { path_ptr: IoArg, path_len: IoArg },
+    /// Portable POSIX file/empty-dir removal (`unlink` / `rmdir`); returns `0` or `-1`.
+    PathRemove { path_ptr: IoArg, path_len: IoArg },
+    /// Portable atomic POSIX `rename(old, new)`; returns `0` or `-1`.
+    PathRename {
+        old_ptr: IoArg,
+        old_len: IoArg,
+        new_ptr: IoArg,
+        new_len: IoArg,
+    },
     /// Portable environment variable read into a `bytes` handle (`0` if unset).
     EnvGet { name_ptr: IoArg, name_len: IoArg },
     /// Portable POSIX regex compile into a frame-reclaimed handle (`0` on error).

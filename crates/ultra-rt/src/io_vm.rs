@@ -294,6 +294,20 @@ pub enum FastExpr {
         path_ptr: FastArg,
         path_len: FastArg,
     },
+    DirCreate {
+        path_ptr: FastArg,
+        path_len: FastArg,
+    },
+    PathRemove {
+        path_ptr: FastArg,
+        path_len: FastArg,
+    },
+    PathRename {
+        old_ptr: FastArg,
+        old_len: FastArg,
+        new_ptr: FastArg,
+        new_len: FastArg,
+    },
     EnvGet {
         name_ptr: FastArg,
         name_len: FastArg,
@@ -1367,6 +1381,25 @@ impl<'a> SlotCompiler<'a> {
             IoExpr::PathStat { path_ptr, path_len } => Ok(FastExpr::PathStat {
                 path_ptr: self.resolve_int_arg(path_ptr)?,
                 path_len: self.resolve_int_arg(path_len)?,
+            }),
+            IoExpr::DirCreate { path_ptr, path_len } => Ok(FastExpr::DirCreate {
+                path_ptr: self.resolve_int_arg(path_ptr)?,
+                path_len: self.resolve_int_arg(path_len)?,
+            }),
+            IoExpr::PathRemove { path_ptr, path_len } => Ok(FastExpr::PathRemove {
+                path_ptr: self.resolve_int_arg(path_ptr)?,
+                path_len: self.resolve_int_arg(path_len)?,
+            }),
+            IoExpr::PathRename {
+                old_ptr,
+                old_len,
+                new_ptr,
+                new_len,
+            } => Ok(FastExpr::PathRename {
+                old_ptr: self.resolve_int_arg(old_ptr)?,
+                old_len: self.resolve_int_arg(old_len)?,
+                new_ptr: self.resolve_int_arg(new_ptr)?,
+                new_len: self.resolve_int_arg(new_len)?,
             }),
             IoExpr::EnvGet { name_ptr, name_len } => Ok(FastExpr::EnvGet {
                 name_ptr: self.resolve_int_arg(name_ptr)?,

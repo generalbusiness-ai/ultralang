@@ -2073,6 +2073,7 @@ pub extern "C" fn ultra_tcp_connect(host_ptr: i64, host_len: i64, port: i64) -> 
 
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_file_read(path_ptr: i64, path_len: i64) -> i64 {
+    use std::io::Read;
     if path_ptr == 0 || path_len <= 0 {
         return 0;
     }
@@ -2080,8 +2081,39 @@ pub extern "C" fn ultra_file_read(path_ptr: i64, path_len: i64) -> i64 {
     let Ok(path) = std::str::from_utf8(slice) else {
         return 0;
     };
-    let Ok(data) = std::fs::read(path) else {
+    let Ok(mut f) = std::fs::File::open(path) else {
         return 0;
+    };
+    let Ok(md) = f.metadata() else {
+        return 0;
+    };
+    if md.is_dir() {
+        return 0;
+    }
+    let data = if md.is_file() {
+        let expected = md.len() as usize;
+        if expected == 0 {
+            Vec::new()
+        } else {
+            let mut buf = vec![0u8; expected];
+            let mut len = 0usize;
+            while len < expected {
+                match f.read(&mut buf[len..]) {
+                    Ok(0) => break,
+                    Ok(n) => len += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return 0,
+                }
+            }
+            buf.truncate(len);
+            buf
+        }
+    } else {
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            return 0;
+        }
+        buf
     };
     BYTES_ARENA.with(|a| {
         let mut v = a.borrow_mut();
@@ -2178,6 +2210,71 @@ pub extern "C" fn ultra_path_stat(path_ptr: i64, path_len: i64) -> i64 {
         md.len() as i64
     } else {
         -3
+    }
+}
+
+/// Portable recursive `mkdir -p` (mode 0755; succeeds if path already exists as a directory).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_dir_create(path_ptr: i64, path_len: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 {
+        return -1;
+    }
+    let Ok(path) = std::str::from_utf8(slice_from_raw(path_ptr, path_len)) else {
+        return -1;
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    if builder.create(path).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Portable POSIX file (`unlink`) or empty directory (`rmdir`) removal.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_path_remove(path_ptr: i64, path_len: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 {
+        return -1;
+    }
+    let Ok(path) = std::str::from_utf8(slice_from_raw(path_ptr, path_len)) else {
+        return -1;
+    };
+    if std::fs::remove_file(path).is_ok() {
+        return 0;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_dir() && std::fs::remove_dir(path).is_ok() => 0,
+        _ => -1,
+    }
+}
+
+/// Portable atomic POSIX `rename(old, new)`.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_path_rename(
+    old_ptr: i64,
+    old_len: i64,
+    new_ptr: i64,
+    new_len: i64,
+) -> i64 {
+    if old_ptr == 0 || old_len <= 0 || new_ptr == 0 || new_len <= 0 {
+        return -1;
+    }
+    let Ok(old_p) = std::str::from_utf8(slice_from_raw(old_ptr, old_len)) else {
+        return -1;
+    };
+    let Ok(new_p) = std::str::from_utf8(slice_from_raw(new_ptr, new_len)) else {
+        return -1;
+    };
+    if std::fs::rename(old_p, new_p).is_ok() {
+        0
+    } else {
+        -1
     }
 }
 
@@ -3179,6 +3276,9 @@ fn expr_eligible(
         | IoExpr::DirList { .. }
         | IoExpr::DirListTyped { .. }
         | IoExpr::PathStat { .. }
+        | IoExpr::DirCreate { .. }
+        | IoExpr::PathRemove { .. }
+        | IoExpr::PathRename { .. }
         | IoExpr::EnvGet { .. }
         | IoExpr::ReCompile { .. }
         | IoExpr::ReMatch { .. }

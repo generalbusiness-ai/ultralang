@@ -1496,6 +1496,28 @@ impl LiveRuntime {
                 let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_path_stat(vp, vl))
             }
+            FastExpr::DirCreate { path_ptr, path_len } => {
+                let vp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_dir_create(vp, vl))
+            }
+            FastExpr::PathRemove { path_ptr, path_len } => {
+                let vp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_path_remove(vp, vl))
+            }
+            FastExpr::PathRename {
+                old_ptr,
+                old_len,
+                new_ptr,
+                new_len,
+            } => {
+                let vop = resolve_fast_int(*old_ptr, base, stack, &prog.cstrings);
+                let vol = resolve_fast_int(*old_len, base, stack, &prog.cstrings);
+                let vnp = resolve_fast_int(*new_ptr, base, stack, &prog.cstrings);
+                let vnl = resolve_fast_int(*new_len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_path_rename(vop, vol, vnp, vnl))
+            }
             FastExpr::EnvGet { name_ptr, name_len } => {
                 let vp = resolve_fast_int(*name_ptr, base, stack, &prog.cstrings);
                 let vl = resolve_fast_int(*name_len, base, stack, &prog.cstrings);

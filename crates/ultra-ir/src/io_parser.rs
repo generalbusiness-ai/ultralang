@@ -588,7 +588,13 @@ fn desugar_infix(
     if toks.len() == 2
         && matches!(
             toks[0].as_str(),
-            "file_read" | "dir_list" | "dir_list_typed" | "path_stat" | "env_get"
+            "file_read"
+                | "dir_list"
+                | "dir_list_typed"
+                | "path_stat"
+                | "dir_create"
+                | "path_remove"
+                | "env_get"
         )
         && infix_op(&toks[1]).is_none()
         && !matches!(parse_io_arg(&toks[1], line_no), Ok(IoArg::Str(_)))
@@ -597,10 +603,13 @@ fn desugar_infix(
         let (p_var, l_var) = emit_bytes_slice(h, tmp_counter, pre);
         return Ok(vec![toks[0].clone(), p_var, l_var]);
     }
-    // Bytes-handle shorthand for `file_write` / `file_append`:
-    // 3-token `(path_lit|path_buf, data_lit|data_buf)` -> canonical 4-arg `<op> <pptr> <plen> <dptr> <dlen>`
+    // Bytes-handle shorthand for `file_write` / `file_append` / `path_rename`:
+    // 3-token `(a_lit|a_buf, b_lit|b_buf)` -> canonical 4-arg `<op> <aptr> <alen> <bptr> <blen>`
     if toks.len() == 3
-        && matches!(toks[0].as_str(), "file_write" | "file_append")
+        && matches!(
+            toks[0].as_str(),
+            "file_write" | "file_append" | "path_rename"
+        )
         && !toks[1..].iter().any(|t| infix_op(t).is_some())
     {
         let a1 = parse_io_arg(&toks[1], line_no)?;
@@ -2898,7 +2907,8 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 port,
             })
         }
-        "file_read" | "dir_list" | "dir_list_typed" | "path_stat" | "env_get" => {
+        "file_read" | "dir_list" | "dir_list_typed" | "path_stat" | "dir_create"
+        | "path_remove" | "env_get" => {
             let head = toks[0].as_str();
             let (p_arg, l_arg) = if toks.len() == 2 {
                 let p = parse_io_arg(&toks[1], line_no)?;
@@ -2926,6 +2936,8 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 "dir_list" => IoExpr::DirList { path_ptr: p_arg, path_len: l_arg },
                 "dir_list_typed" => IoExpr::DirListTyped { path_ptr: p_arg, path_len: l_arg },
                 "path_stat" => IoExpr::PathStat { path_ptr: p_arg, path_len: l_arg },
+                "dir_create" => IoExpr::DirCreate { path_ptr: p_arg, path_len: l_arg },
+                "path_remove" => IoExpr::PathRemove { path_ptr: p_arg, path_len: l_arg },
                 _ => IoExpr::EnvGet { name_ptr: p_arg, name_len: l_arg },
             })
         }
@@ -2999,34 +3011,34 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 Ok(IoExpr::ReMatch { re, ptr, len })
             }
         }
-        "file_write" | "file_append" => {
-            let is_append = toks[0] == "file_append";
-            let (path_ptr, path_len, data_ptr, data_len) = match toks.len() {
+        "file_write" | "file_append" | "path_rename" => {
+            let head = toks[0].as_str();
+            let (a_ptr, a_len, b_ptr, b_len) = match toks.len() {
                 3 => {
-                    let pp = parse_io_arg(&toks[1], line_no)?;
-                    let dp = parse_io_arg(&toks[2], line_no)?;
-                    let (IoArg::Str(ps), IoArg::Str(ds)) = (&pp, &dp) else {
+                    let ap = parse_io_arg(&toks[1], line_no)?;
+                    let bp = parse_io_arg(&toks[2], line_no)?;
+                    let (IoArg::Str(as_), IoArg::Str(bs)) = (&ap, &bp) else {
                         return Err(ParseError {
                             line: line_no,
-                            message: format!("3-token {} requires string literals for path and data", toks[0]),
+                            message: format!("3-token {head} requires string literals for both arguments"),
                         });
                     };
-                    let (pl, dl) = (IoArg::Lit(ps.len() as i64), IoArg::Lit(ds.len() as i64));
-                    (pp, pl, dp, dl)
+                    let (al, bl) = (IoArg::Lit(as_.len() as i64), IoArg::Lit(bs.len() as i64));
+                    (ap, al, bp, bl)
                 }
                 4 => {
                     let a1 = parse_io_arg(&toks[1], line_no)?;
                     let a3 = parse_io_arg(&toks[3], line_no)?;
-                    if let IoArg::Str(ps) = &a1 {
-                        let pl = IoArg::Lit(ps.len() as i64);
-                        (a1, pl, parse_io_arg(&toks[2], line_no)?, a3)
-                    } else if let IoArg::Str(ds) = &a3 {
-                        let dl = IoArg::Lit(ds.len() as i64);
-                        (a1, parse_io_arg(&toks[2], line_no)?, a3, dl)
+                    if let IoArg::Str(as_) = &a1 {
+                        let al = IoArg::Lit(as_.len() as i64);
+                        (a1, al, parse_io_arg(&toks[2], line_no)?, a3)
+                    } else if let IoArg::Str(bs) = &a3 {
+                        let bl = IoArg::Lit(bs.len() as i64);
+                        (a1, parse_io_arg(&toks[2], line_no)?, a3, bl)
                     } else {
                         return Err(ParseError {
                             line: line_no,
-                            message: format!("4-token {} requires either path or data to be a string literal", toks[0]),
+                            message: format!("4-token {head} requires one of the two slice arguments to be a string literal"),
                         });
                     }
                 }
@@ -3039,24 +3051,29 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 _ => {
                     return Err(ParseError {
                         line: line_no,
-                        message: format!("{} expects: {} <path_ptr> <path_len> <data_ptr> <data_len>", toks[0], toks[0]),
+                        message: format!("{head} expects: {head} <p1> <l1> <p2> <l2>"),
                     });
                 }
             };
-            if is_append {
-                Ok(IoExpr::FileAppend {
-                    path_ptr,
-                    path_len,
-                    data_ptr,
-                    data_len,
-                })
-            } else {
-                Ok(IoExpr::FileWrite {
-                    path_ptr,
-                    path_len,
-                    data_ptr,
-                    data_len,
-                })
+            match head {
+                "file_append" => Ok(IoExpr::FileAppend {
+                    path_ptr: a_ptr,
+                    path_len: a_len,
+                    data_ptr: b_ptr,
+                    data_len: b_len,
+                }),
+                "path_rename" => Ok(IoExpr::PathRename {
+                    old_ptr: a_ptr,
+                    old_len: a_len,
+                    new_ptr: b_ptr,
+                    new_len: b_len,
+                }),
+                _ => Ok(IoExpr::FileWrite {
+                    path_ptr: a_ptr,
+                    path_len: a_len,
+                    data_ptr: b_ptr,
+                    data_len: b_len,
+                }),
             }
         }
         "clock_ns" => Ok(IoExpr::ClockNs),
