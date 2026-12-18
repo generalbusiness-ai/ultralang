@@ -1188,6 +1188,16 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(name_ptr),
             fmt_io_arg(name_len)
         ),
+        IoExpr::ProcExec {
+            cmd_ptr,
+            cmd_len,
+            out_buf,
+        } => format!(
+            "proc_exec {} {} {}",
+            fmt_io_arg(cmd_ptr),
+            fmt_io_arg(cmd_len),
+            fmt_io_arg(out_buf)
+        ),
         IoExpr::ReCompile { pat_ptr, pat_len, flags } => format!(
             "re_compile {} {} {}",
             fmt_io_arg(pat_ptr),

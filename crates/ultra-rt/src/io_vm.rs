@@ -331,6 +331,11 @@ pub enum FastExpr {
         name_ptr: FastArg,
         name_len: FastArg,
     },
+    ProcExec {
+        cmd_ptr: FastArg,
+        cmd_len: FastArg,
+        out_buf: FastArg,
+    },
     ReCompile {
         pat_ptr: FastArg,
         pat_len: FastArg,
@@ -1442,6 +1447,15 @@ impl<'a> SlotCompiler<'a> {
             IoExpr::EnvGet { name_ptr, name_len } => Ok(FastExpr::EnvGet {
                 name_ptr: self.resolve_int_arg(name_ptr)?,
                 name_len: self.resolve_int_arg(name_len)?,
+            }),
+            IoExpr::ProcExec {
+                cmd_ptr,
+                cmd_len,
+                out_buf,
+            } => Ok(FastExpr::ProcExec {
+                cmd_ptr: self.resolve_int_arg(cmd_ptr)?,
+                cmd_len: self.resolve_int_arg(cmd_len)?,
+                out_buf: self.resolve_int_arg(out_buf)?,
             }),
             IoExpr::ReCompile { pat_ptr, pat_len, flags } => Ok(FastExpr::ReCompile {
                 pat_ptr: self.resolve_int_arg(pat_ptr)?,

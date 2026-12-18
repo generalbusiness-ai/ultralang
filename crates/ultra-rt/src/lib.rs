@@ -1546,6 +1546,16 @@ impl LiveRuntime {
                 let vl = resolve_fast_int(*name_len, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_env_get(vp, vl))
             }
+            FastExpr::ProcExec {
+                cmd_ptr,
+                cmd_len,
+                out_buf,
+            } => {
+                let vp = resolve_fast_int(*cmd_ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*cmd_len, base, stack, &prog.cstrings);
+                let vo = resolve_fast_int(*out_buf, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_proc_exec(vp, vl, vo))
+            }
             FastExpr::ReCompile { pat_ptr, pat_len, flags } => {
                 let vp = resolve_fast_int(*pat_ptr, base, stack, &prog.cstrings);
                 let vl = resolve_fast_int(*pat_len, base, stack, &prog.cstrings);

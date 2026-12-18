@@ -1900,6 +1900,21 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vp, vl],
                 ))
             }
+            IoExpr::ProcExec {
+                cmd_ptr,
+                cmd_len,
+                out_buf,
+            } => {
+                let vp = self.eval_arg(cmd_ptr)?;
+                let vl = self.eval_arg(cmd_len)?;
+                let vo = self.eval_arg(out_buf)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_proc_exec as *const () as usize,
+                    &[vp, vl, vo],
+                ))
+            }
             IoExpr::ReCompile { pat_ptr, pat_len, flags } => {
                 let vp = self.eval_arg(pat_ptr)?;
                 let vl = self.eval_arg(pat_len)?;

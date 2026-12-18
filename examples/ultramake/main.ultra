@@ -1,0 +1,1160 @@
+# examples/ultramake — 100% pure zero-`extern` (`ext:0`) drop-in POSIX `make`
+# build orchestrator in UltraLang powered by v0.34 `proc_exec`.
+#
+# CLI:
+#   -f <file> / --file <file> / --file=<file>   Makefile path (default Makefile / makefile)
+#   -n / --dry-run / --just-print               Print recipes without executing
+#   -B / --always-make                          Unconditionally rebuild all targets
+#   -s / --silent / --quiet                     Do not echo recipe commands
+#   -C <dir> / --directory <dir>                Change working directory before reading/building
+#   VAR=val / VAR:=val                          CLI variable overrides (beat Makefile assignments)
+#   target ...                                  Targets to build (default: first non-special target)
+
+io is_ws (c) -> i64
+  if c == ' ' || c == '\t'
+    return 1
+  end
+  0
+
+io arena_push (ctx:MakeCtx, p, l) -> i64
+  off = bytes_len ctx.arena
+  if l > 0
+    bytes_push ctx.arena p l
+  end
+  off
+
+io append_work_dir (ctx:MakeCtx, p, l)
+  if l == 0
+    return 0
+  end
+  if ptr_read_u8 p 0 == '/'
+    bytes_clear ctx.work_dir
+    bytes_push ctx.work_dir p l
+    return 0
+  end
+  wl = bytes_len ctx.work_dir
+  if wl > 0
+    last = ptr_read_u8 (bytes_ptr ctx.work_dir) (wl - 1)
+    if last != '/'
+      bytes_push_u8 ctx.work_dir '/'
+    end
+  end
+  bytes_push ctx.work_dir p l
+  0
+
+io resolve_path (ctx:MakeCtx, p, l, out)
+  bytes_clear out
+  wl = bytes_len ctx.work_dir
+  if wl > 0 && (l == 0 || ptr_read_u8 p 0 != '/')
+    bytes_push out ctx.work_dir
+    last = ptr_read_u8 (bytes_ptr ctx.work_dir) (wl - 1)
+    if last != '/'
+      bytes_push_u8 out '/'
+    end
+  end
+  if l > 0
+    bytes_push out p l
+  end
+  0
+
+# Expand a single variable name `(np, nl)` into `dst`.
+io expand_var (ctx:MakeCtx, np, nl, tid, depth, dst)
+  if nl == 0
+    return 0
+  end
+  # Automatic variables when expanding inside a target context
+  if nl == 1 && tid >= 0
+    ch = ptr_read_u8 np 0
+    if ch == '@'
+      off = vec_get ctx.t_name_off tid
+      len = vec_get ctx.t_name_len tid
+      if len > 0
+        bytes_push dst (bytes_ptr ctx.arena + off) len
+      end
+      return 0
+    elif ch == '<'
+      pnode = vec_get ctx.t_pre_head tid
+      if pnode != -1
+        off = vec_get ctx.pre_off pnode
+        len = vec_get ctx.pre_len pnode
+        if len > 0
+          bytes_push dst (bytes_ptr ctx.arena + off) len
+        end
+      end
+      return 0
+    elif ch == '^'
+      seen = map_new
+      pnode = vec_get ctx.t_pre_head tid
+      first = 1
+      while pnode != -1
+        off = vec_get ctx.pre_off pnode
+        len = vec_get ctx.pre_len pnode
+        pp = bytes_ptr ctx.arena + off
+        if map_has seen pp len == 0
+          map_set_i64 seen pp len 1
+          if first == 0
+            bytes_push_u8 dst ' '
+          end
+          if len > 0
+            bytes_push dst pp len
+          end
+          first = 0
+        end
+        pnode = vec_get ctx.pre_next pnode
+      end
+      return 0
+    elif ch == '+'
+      pnode = vec_get ctx.t_pre_head tid
+      first = 1
+      while pnode != -1
+        off = vec_get ctx.pre_off pnode
+        len = vec_get ctx.pre_len pnode
+        pp = bytes_ptr ctx.arena + off
+        if first == 0
+          bytes_push_u8 dst ' '
+        end
+        if len > 0
+          bytes_push dst pp len
+        end
+        first = 0
+        pnode = vec_get ctx.pre_next pnode
+      end
+      return 0
+    end
+  end
+
+  # Lookup in Makefile/CLI variable table first
+  vid = map_get_i64 ctx.var_map np nl -1
+  if vid >= 0
+    off = vec_get ctx.var_val_off vid
+    len = vec_get ctx.var_val_len vid
+    if len == 0
+      return 0
+    end
+    vp = bytes_ptr ctx.arena + off
+    if vec_get ctx.var_simple vid == 1
+      bytes_push dst vp len
+    else
+      expand_str ctx vp len tid (depth + 1) dst
+    end
+    return 0
+  end
+
+  # Fallback to process environment
+  ev = env_get np nl
+  if ev != 0
+    bytes_push dst ev
+  end
+  0
+
+# Expand `$(VAR)`, `${VAR}`, `$@`, `$<`, `$^`, `$$`, and single-char `$X` from `(p, l)` into `dst`.
+# Does NOT mutate `ctx.arena`, so `p` remains valid throughout.
+io expand_str (ctx:MakeCtx, p, l, tid, depth, dst)
+  if l <= 0 || depth > 32
+    return 0
+  end
+  nm_buf = bytes_new 64
+  i = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c != '$'
+      bytes_push_u8 dst c
+      i += 1
+      continue
+    end
+    if i + 1 >= l
+      bytes_push_u8 dst '$'
+      i += 1
+      continue
+    end
+    nx = ptr_read_u8 p (i + 1)
+    if nx == '$'
+      bytes_push_u8 dst '$'
+      i += 2
+      continue
+    end
+    if nx == '(' || nx == '{'
+      close = if nx == '(' then ')' else '}' end
+      j = i + 2
+      nest = 1
+      while j < l && nest > 0
+        cj = ptr_read_u8 p j
+        if cj == nx
+          nest += 1
+        elif cj == close
+          nest -= 1
+          if nest == 0
+            break
+          end
+        end
+        j += 1
+      end
+      if nest == 0
+        raw_p = p + i + 2
+        raw_l = j - (i + 2)
+        bytes_clear nm_buf
+        if mem_find_u8 raw_p raw_l '$' != -1
+          expand_str ctx raw_p raw_l tid (depth + 1) nm_buf
+          expand_var ctx (bytes_ptr nm_buf) (bytes_len nm_buf) tid depth dst
+        else
+          expand_var ctx raw_p raw_l tid depth dst
+        end
+        i = j + 1
+      else
+        # Unclosed $( or ${ — emit literal
+        bytes_push_u8 dst '$'
+        i += 1
+      end
+    else
+      expand_var ctx (p + i + 1) 1 tid depth dst
+      i += 2
+    end
+  end
+  0
+
+# Assign variable `op`: 0=`=`, 1=`:=`, 2=`?=`, 3=`+=`.
+io set_var (ctx:MakeCtx, np, nl, vp, vl, op, is_cli)
+  if nl <= 0
+    return 0
+  end
+  vid = map_get_i64 ctx.var_map np nl -1
+  if is_cli == 0 && vid >= 0 && vec_get ctx.var_cli vid == 1
+    return 0
+  end
+  if op == 2
+    # ?= conditional assignment
+    if vid >= 0
+      return 0
+    end
+    if env_get np nl != 0
+      return 0
+    end
+    op = 0
+  end
+
+  val_buf = bytes_new 128
+  new_simple = 0
+  if op == 0
+    if vl > 0
+      bytes_push val_buf vp vl
+    end
+    new_simple = 0
+  elif op == 1
+    expand_str ctx vp vl -1 0 val_buf
+    new_simple = 1
+  else
+    # op == 3 (+=)
+    if vid >= 0
+      old_off = vec_get ctx.var_val_off vid
+      old_len = vec_get ctx.var_val_len vid
+      if old_len > 0
+        bytes_push val_buf (bytes_ptr ctx.arena + old_off) old_len
+      end
+      new_simple = vec_get ctx.var_simple vid
+      bytes_push_u8 val_buf ' '
+      if new_simple == 1
+        expand_str ctx vp vl -1 0 val_buf
+      else
+        if vl > 0
+          bytes_push val_buf vp vl
+        end
+      end
+    else
+      ev = env_get np nl
+      if ev != 0
+        bytes_push val_buf ev
+        if bytes_len val_buf > 0 && vl > 0
+          bytes_push_u8 val_buf ' '
+        end
+      end
+      if vl > 0
+        bytes_push val_buf vp vl
+      end
+      new_simple = 0
+    end
+  end
+
+  off = arena_push ctx (bytes_ptr val_buf) (bytes_len val_buf)
+  vlen = bytes_len val_buf
+  if vid >= 0
+    vec_set ctx.var_val_off vid off
+    vec_set ctx.var_val_len vid vlen
+    vec_set ctx.var_simple vid new_simple
+    if is_cli == 1
+      vec_set ctx.var_cli vid 1
+    end
+  else
+    nvid = vec_len ctx.var_val_off
+    vec_push ctx.var_val_off off
+    vec_push ctx.var_val_len vlen
+    vec_push ctx.var_simple new_simple
+    vec_push ctx.var_cli is_cli
+    map_set_i64 ctx.var_map np nl nvid
+  end
+  0
+
+io get_or_add_target (ctx:MakeCtx, p, l) -> i64
+  tid = map_get_i64 ctx.target_map p l -1
+  if tid >= 0
+    return tid
+  end
+  tid = vec_len ctx.t_name_off
+  off = arena_push ctx p l
+  vec_push ctx.t_name_off off
+  vec_push ctx.t_name_len l
+  vec_push ctx.t_color 0
+  vec_push ctx.t_rebuilt 0
+  vec_push ctx.t_pre_head -1
+  vec_push ctx.t_pre_tail -1
+  vec_push ctx.t_rec_head -1
+  vec_push ctx.t_rec_tail -1
+  vec_push ctx.t_has_rec 0
+  map_set_i64 ctx.target_map p l tid
+  tid
+
+io add_prereq (ctx:MakeCtx, tid, p, l)
+  pid = vec_len ctx.pre_off
+  off = arena_push ctx p l
+  vec_push ctx.pre_off off
+  vec_push ctx.pre_len l
+  vec_push ctx.pre_next -1
+  tail = vec_get ctx.t_pre_tail tid
+  if tail == -1
+    vec_set ctx.t_pre_head tid pid
+  else
+    vec_set ctx.pre_next tail pid
+  end
+  vec_set ctx.t_pre_tail tid pid
+  0
+
+io add_recipe (ctx:MakeCtx, tid, p, l)
+  rid = vec_len ctx.rec_off
+  off = arena_push ctx p l
+  vec_push ctx.rec_off off
+  vec_push ctx.rec_len l
+  vec_push ctx.rec_next -1
+  tail = vec_get ctx.t_rec_tail tid
+  if tail == -1
+    vec_set ctx.t_rec_head tid rid
+  else
+    vec_set ctx.rec_next tail rid
+  end
+  vec_set ctx.t_rec_tail tid rid
+  0
+
+io is_special_target (p, l) -> i64
+  if l > 1 && ptr_read_u8 p 0 == '.'
+    c1 = ptr_read_u8 p 1
+    if c1 >= 'A' && c1 <= 'Z'
+      return 1
+    end
+  end
+  0
+
+# Parse a Makefile buffer into `ctx`. Returns 0 on success, -1 on syntax error.
+io parse_makefile (ctx:MakeCtx, mf_buf) -> i64
+  p = bytes_ptr mf_buf
+  n = bytes_len mf_buf
+  pos = 0
+
+  cur_tids = vec_new 8
+  cur_rule_has_rec = 0
+
+  line_buf = bytes_new 256
+  clean_buf = bytes_new 256
+  nm_buf = bytes_new 64
+  lhs_exp = bytes_new 256
+  pre_exp = bytes_new 256
+  tmp_rec = bytes_new 256
+
+  while pos < n
+    # Find end of current physical line
+    nl_off = mem_find_u8 (p + pos) (n - pos) '\n'
+    line_end = if nl_off == -1 then n else pos + nl_off end
+    next_pos = if nl_off == -1 then n else line_end + 1 end
+    eff_end = line_end
+    if eff_end > pos && ptr_read_u8 p (eff_end - 1) == '\r'
+      eff_end -= 1
+    end
+
+    # Recipe line: starts with '\t' while inside a rule
+    if eff_end > pos && ptr_read_u8 p pos == '\t' && vec_len cur_tids > 0
+      bytes_clear line_buf
+      r_start = pos + 1
+      if eff_end > r_start
+        bytes_push line_buf (p + r_start) (eff_end - r_start)
+      end
+      pos = next_pos
+      # Handle recipe line continuations ending with '\'
+      while bytes_len line_buf > 0 && ptr_read_u8 (bytes_ptr line_buf) (bytes_len line_buf - 1) == '\\' && pos < n
+        bytes_push_u8 line_buf '\n'
+        nl2 = mem_find_u8 (p + pos) (n - pos) '\n'
+        le2 = if nl2 == -1 then n else pos + nl2 end
+        np2 = if nl2 == -1 then n else le2 + 1 end
+        ee2 = le2
+        if ee2 > pos && ptr_read_u8 p (ee2 - 1) == '\r'
+          ee2 -= 1
+        end
+        if ee2 > pos
+          bytes_push line_buf (p + pos) (ee2 - pos)
+        end
+        pos = np2
+      end
+
+      rp = bytes_ptr line_buf
+      rl = bytes_len line_buf
+      nt = vec_len cur_tids
+      for k 0 nt
+        tid = vec_get cur_tids k
+        if cur_rule_has_rec == 0 && vec_get ctx.t_has_rec tid == 1
+          vec_set ctx.t_rec_head tid -1
+          vec_set ctx.t_rec_tail tid -1
+        end
+        add_recipe ctx tid rp rl
+        vec_set ctx.t_has_rec tid 1
+      end
+      cur_rule_has_rec = 1
+      continue
+    end
+
+    # Non-recipe line: collect with `\` line continuations
+    bytes_clear line_buf
+    if eff_end > pos
+      bytes_push line_buf (p + pos) (eff_end - pos)
+    end
+    pos = next_pos
+
+    while bytes_len line_buf > 0 && ptr_read_u8 (bytes_ptr line_buf) (bytes_len line_buf - 1) == '\\' && pos < n
+      # Trim trailing '\' and preceding spaces/tabs into a single space
+      lb_p = bytes_ptr line_buf
+      lb_l = bytes_len line_buf - 1
+      while lb_l > 0 && is_ws (ptr_read_u8 lb_p (lb_l - 1)) == 1
+        lb_l -= 1
+      end
+      bytes_clear tmp_rec
+      if lb_l > 0
+        bytes_push tmp_rec lb_p lb_l
+        bytes_push_u8 tmp_rec ' '
+      end
+      # Read next physical line and skip its leading whitespace
+      nl2 = mem_find_u8 (p + pos) (n - pos) '\n'
+      le2 = if nl2 == -1 then n else pos + nl2 end
+      np2 = if nl2 == -1 then n else le2 + 1 end
+      ee2 = le2
+      if ee2 > pos && ptr_read_u8 p (ee2 - 1) == '\r'
+        ee2 -= 1
+      end
+      s2 = pos
+      while s2 < ee2 && is_ws (ptr_read_u8 p s2) == 1
+        s2 += 1
+      end
+      if ee2 > s2
+        bytes_push tmp_rec (p + s2) (ee2 - s2)
+      end
+      bytes_clear line_buf
+      bytes_push line_buf tmp_rec
+      pos = np2
+    end
+
+    # Strip `#` comments (respecting `\#` escapes)
+    bytes_clear clean_buf
+    lp = bytes_ptr line_buf
+    ll = bytes_len line_buf
+    ci = 0
+    while ci < ll
+      ch = ptr_read_u8 lp ci
+      if ch == '\\' && ci + 1 < ll && ptr_read_u8 lp (ci + 1) == '#'
+        bytes_push_u8 clean_buf '#'
+        ci += 2
+        continue
+      end
+      if ch == '#'
+        break
+      end
+      bytes_push_u8 clean_buf ch
+      ci += 1
+    end
+
+    cp = bytes_ptr clean_buf
+    cl = bytes_len clean_buf
+    s = 0
+    while s < cl && is_ws (ptr_read_u8 cp s) == 1
+      s += 1
+    end
+    if s >= cl
+      # Blank or comment-only line (keep cur_tids intact)
+      continue
+    end
+
+    # Classify line: scan outside $(...) / ${...} for :=, ?=, +=, =, or :
+    kind = 0 # 1=var, 2=rule
+    var_op = 0
+    op_pos = -1
+    rhs_pos = -1
+    depth = 0
+    si = s
+    while si < cl
+      ch = ptr_read_u8 cp si
+      if ch == '$' && si + 1 < cl
+        nx = ptr_read_u8 cp (si + 1)
+        if nx == '(' || nx == '{'
+          depth += 1
+          si += 2
+          continue
+        end
+      end
+      if depth > 0
+        if ch == ')' || ch == '}'
+          depth -= 1
+        end
+        si += 1
+        continue
+      end
+      if ch == ':' && si + 1 < cl && ptr_read_u8 cp (si + 1) == '='
+        kind = 1; var_op = 1; op_pos = si; rhs_pos = si + 2; break
+      elif ch == '?' && si + 1 < cl && ptr_read_u8 cp (si + 1) == '='
+        kind = 1; var_op = 2; op_pos = si; rhs_pos = si + 2; break
+      elif ch == '+' && si + 1 < cl && ptr_read_u8 cp (si + 1) == '='
+        kind = 1; var_op = 3; op_pos = si; rhs_pos = si + 2; break
+      elif ch == '='
+        kind = 1; var_op = 0; op_pos = si; rhs_pos = si + 1; break
+      elif ch == ':'
+        kind = 2; op_pos = si; rhs_pos = si + 1; break
+      end
+      si += 1
+    end
+
+    if kind == 1
+      # Variable assignment
+      vec_clear cur_tids
+      cur_rule_has_rec = 0
+      le = op_pos
+      while le > s && is_ws (ptr_read_u8 cp (le - 1)) == 1
+        le -= 1
+      end
+      bytes_clear nm_buf
+      expand_str ctx (cp + s) (le - s) -1 0 nm_buf
+      # Trim expanded var name
+      np = bytes_ptr nm_buf
+      nl = bytes_len nm_buf
+      ns = 0
+      while ns < nl && is_ws (ptr_read_u8 np ns) == 1
+        ns += 1
+      end
+      while nl > ns && is_ws (ptr_read_u8 np (nl - 1)) == 1
+        nl -= 1
+      end
+      # Trim leading whitespace on RHS
+      rs = rhs_pos
+      while rs < cl && is_ws (ptr_read_u8 cp rs) == 1
+        rs += 1
+      end
+      set_var ctx (np + ns) (nl - ns) (cp + rs) (cl - rs) var_op 0
+    elif kind == 2
+      # Rule: targets : prereqs [; inline_recipe]
+      vec_clear cur_tids
+      cur_rule_has_rec = 0
+
+      # Check for inline `; recipe` outside $(...)
+      semi_pos = -1
+      rdepth = 0
+      ri = rhs_pos
+      while ri < cl
+        ch = ptr_read_u8 cp ri
+        if ch == '$' && ri + 1 < cl
+          nx = ptr_read_u8 cp (ri + 1)
+          if nx == '(' || nx == '{'
+            rdepth += 1; ri += 2; continue
+          end
+        end
+        if rdepth > 0
+          if ch == ')' || ch == '}'
+            rdepth -= 1
+          end
+          ri += 1
+          continue
+        end
+        if ch == ';'
+          semi_pos = ri
+          break
+        end
+        ri += 1
+      end
+
+      pre_end = if semi_pos == -1 then cl else semi_pos end
+
+      bytes_clear lhs_exp
+      expand_str ctx (cp + s) (op_pos - s) -1 0 lhs_exp
+      bytes_clear pre_exp
+      expand_str ctx (cp + rhs_pos) (pre_end - rhs_pos) -1 0 pre_exp
+
+      # Check for special .PHONY or .SILENT rules
+      lp2 = bytes_ptr lhs_exp
+      ll2 = bytes_len lhs_exp
+      # Extract first token of lhs_exp
+      ts = 0
+      while ts < ll2 && is_ws (ptr_read_u8 lp2 ts) == 1
+        ts += 1
+      end
+      te = ts
+      while te < ll2 && is_ws (ptr_read_u8 lp2 te) == 0
+        te += 1
+      end
+      if te > ts && str_eq (lp2 + ts) (te - ts) ".PHONY" != 0
+        # Mark all prereqs as phony
+        pp2 = bytes_ptr pre_exp
+        pl2 = bytes_len pre_exp
+        pi = 0
+        while pi < pl2
+          while pi < pl2 && is_ws (ptr_read_u8 pp2 pi) == 1
+            pi += 1
+          end
+          ps = pi
+          while pi < pl2 && is_ws (ptr_read_u8 pp2 pi) == 0
+            pi += 1
+          end
+          if pi > ps
+            map_set_i64 ctx.phony_map (pp2 + ps) (pi - ps) 1
+          end
+        end
+        continue
+      end
+      if te > ts && str_eq (lp2 + ts) (te - ts) ".SILENT" != 0
+        ctx.silent = 1
+        continue
+      end
+
+      # Normal rule (possibly multiple targets on LHS)
+      ti = 0
+      while ti < ll2
+        while ti < ll2 && is_ws (ptr_read_u8 lp2 ti) == 1
+          ti += 1
+        end
+        tstart = ti
+        while ti < ll2 && is_ws (ptr_read_u8 lp2 ti) == 0
+          ti += 1
+        end
+        if ti > tstart
+          tp = lp2 + tstart
+          tl = ti - tstart
+          if is_special_target tp tl == 0
+            tid = get_or_add_target ctx tp tl
+            if ctx.first_tid == -1
+              ctx.first_tid = tid
+            end
+            # Append prereqs
+            pp2 = bytes_ptr pre_exp
+            pl2 = bytes_len pre_exp
+            pi = 0
+            while pi < pl2
+              while pi < pl2 && is_ws (ptr_read_u8 pp2 pi) == 1
+                pi += 1
+              end
+              ps = pi
+              while pi < pl2 && is_ws (ptr_read_u8 pp2 pi) == 0
+                pi += 1
+              end
+              if pi > ps
+                add_prereq ctx tid (pp2 + ps) (pi - ps)
+              end
+            end
+            vec_push cur_tids tid
+            if semi_pos != -1
+              if vec_get ctx.t_has_rec tid == 1
+                vec_set ctx.t_rec_head tid -1
+                vec_set ctx.t_rec_tail tid -1
+              end
+              add_recipe ctx tid (cp + semi_pos + 1) (cl - (semi_pos + 1))
+              vec_set ctx.t_has_rec tid 1
+              cur_rule_has_rec = 1
+            end
+          end
+        end
+      end
+    else
+      io_write 2 "make: *** missing separator.  Stop.\n"
+      return -1
+    end
+  end
+  0
+
+# Execute a single expanded recipe line for target `tid`.
+# Returns 0 on success (or ignored error), -1 on fatal recipe error.
+io run_recipe_line (ctx:MakeCtx, tid, rp, rl) -> i64
+  bytes_clear ctx.tmp_cmd
+  expand_str ctx rp rl tid 0 ctx.tmp_cmd
+  cp = bytes_ptr ctx.tmp_cmd
+  cl = bytes_len ctx.tmp_cmd
+
+  # Strip leading `@`, `-`, `+`, and whitespace
+  cmd_silent = 0
+  cmd_ignore = 0
+  s = 0
+  while s < cl
+    ch = ptr_read_u8 cp s
+    if ch == '@'
+      cmd_silent = 1
+      s += 1
+    elif ch == '-'
+      cmd_ignore = 1
+      s += 1
+    elif ch == '+' || ch == ' ' || ch == '\t'
+      s += 1
+    else
+      break
+    end
+  end
+  if s >= cl
+    return 0
+  end
+
+  cmd_p = cp + s
+  cmd_l = cl - s
+  ctx.did_work = 1
+
+  if ctx.dry_run != 0
+    bytes_clear ctx.tmp_out
+    bytes_push ctx.tmp_out cmd_p cmd_l
+    bytes_push_u8 ctx.tmp_out '\n'
+    io_write 1 ctx.tmp_out
+    return 0
+  end
+
+  if cmd_silent == 0 && ctx.silent == 0
+    bytes_clear ctx.tmp_out
+    bytes_push ctx.tmp_out cmd_p cmd_l
+    bytes_push_u8 ctx.tmp_out '\n'
+    io_write 1 ctx.tmp_out
+  end
+
+  erc = 0
+  if bytes_len ctx.work_dir > 0
+    bytes_clear ctx.tmp_exec
+    bytes_push ctx.tmp_exec "cd '"
+    wp = bytes_ptr ctx.work_dir
+    wl = bytes_len ctx.work_dir
+    for wi 0 wl
+      wc = ptr_read_u8 wp wi
+      if wc == '\''
+        bytes_push_u8 ctx.tmp_exec '\''
+        bytes_push_u8 ctx.tmp_exec '\\'
+        bytes_push_u8 ctx.tmp_exec '\''
+        bytes_push_u8 ctx.tmp_exec '\''
+      else
+        bytes_push_u8 ctx.tmp_exec wc
+      end
+    end
+    bytes_push ctx.tmp_exec "' || exit 1\n"
+    bytes_push ctx.tmp_exec cmd_p cmd_l
+    erc = proc_exec ctx.tmp_exec 0
+  else
+    erc = proc_exec cmd_p cmd_l 0
+  end
+
+  if erc != 0
+    toff = vec_get ctx.t_name_off tid
+    tlen = vec_get ctx.t_name_len tid
+    bytes_clear ctx.tmp_out
+    if cmd_ignore != 0
+      bytes_push ctx.tmp_out "make: ["
+      bytes_push ctx.tmp_out (bytes_ptr ctx.arena + toff) tlen
+      bytes_push ctx.tmp_out "] Error "
+      bytes_push_i64 ctx.tmp_out erc
+      bytes_push ctx.tmp_out " (ignored)\n"
+      io_write 2 ctx.tmp_out
+      return 0
+    end
+    bytes_push ctx.tmp_out "make: *** ["
+    bytes_push ctx.tmp_out (bytes_ptr ctx.arena + toff) tlen
+    bytes_push ctx.tmp_out "] Error "
+    bytes_push_i64 ctx.tmp_out erc
+    bytes_push_u8 ctx.tmp_out '\n'
+    io_write 2 ctx.tmp_out
+    FAIL_RECIPE
+    return -1
+  end
+  0
+
+# 3-color DFS build engine.
+# Returns: 0 (up-to-date / not rebuilt), 1 (rebuilt), <0 (fatal error).
+io build_target (ctx:MakeCtx, name_p, name_l, is_top) -> i64
+  tid = map_get_i64 ctx.target_map name_p name_l -1
+  if tid < 0
+    # No explicit rule: check if it exists on disk as a source file
+    resolve_path ctx name_p name_l ctx.tmp_path
+    st = path_stat ctx.tmp_path
+    if st != -1
+      if is_top != 0 && ctx.silent == 0
+        bytes_clear ctx.tmp_out
+        bytes_push ctx.tmp_out "make: Nothing to be done for `"
+        bytes_push ctx.tmp_out name_p name_l
+        bytes_push ctx.tmp_out "'.\n"
+        io_write 1 ctx.tmp_out
+      end
+      return 0
+    end
+    bytes_clear ctx.tmp_out
+    bytes_push ctx.tmp_out "make: *** No rule to make target `"
+    bytes_push ctx.tmp_out name_p name_l
+    bytes_push ctx.tmp_out "'.  Stop.\n"
+    io_write 2 ctx.tmp_out
+    FAIL_MISSING
+    return -1
+  end
+
+  color = vec_get ctx.t_color tid
+  if color == 1
+    # GRAY: circular dependency!
+    bytes_clear ctx.tmp_out
+    bytes_push ctx.tmp_out "make: *** Circular dependency detected on target `"
+    bytes_push ctx.tmp_out name_p name_l
+    bytes_push ctx.tmp_out "'.  Stop.\n"
+    io_write 2 ctx.tmp_out
+    DETECT_CYCLE
+    return -2
+  end
+  if color == 2
+    # BLACK: already processed (diamond dependency built once!)
+    return vec_get ctx.t_rebuilt tid
+  end
+
+  # Mark GRAY
+  vec_set ctx.t_color tid 1
+
+  # Recursively build all prerequisites
+  any_prereq_rebuilt = 0
+  pnode = vec_get ctx.t_pre_head tid
+  while pnode != -1
+    poff = vec_get ctx.pre_off pnode
+    plen = vec_get ctx.pre_len pnode
+    rc = build_target ctx (bytes_ptr ctx.arena + poff) plen 0
+    if rc < 0
+      return rc
+    end
+    if rc == 1
+      any_prereq_rebuilt = 1
+    end
+    pnode = vec_get ctx.pre_next pnode
+  end
+
+  # Decide whether this target needs building
+  toff = vec_get ctx.t_name_off tid
+  tlen = vec_get ctx.t_name_len tid
+  tp = bytes_ptr ctx.arena + toff
+  is_phony = map_has ctx.phony_map tp tlen
+
+  need_build = 0
+  if is_phony != 0 || ctx.always_make != 0 || any_prereq_rebuilt != 0
+    need_build = 1
+  else
+    resolve_path ctx tp tlen ctx.tmp_path
+    if path_stat ctx.tmp_path == -1
+      need_build = 1
+    end
+  end
+
+  rebuilt = 0
+  if need_build != 0
+    rnode = vec_get ctx.t_rec_head tid
+    while rnode != -1
+      roff = vec_get ctx.rec_off rnode
+      rlen = vec_get ctx.rec_len rnode
+      rrc = run_recipe_line ctx tid (bytes_ptr ctx.arena + roff) rlen
+      if rrc < 0
+        return -3
+      end
+      rnode = vec_get ctx.rec_next rnode
+    end
+    rebuilt = 1
+  end
+
+  vec_set ctx.t_rebuilt tid rebuilt
+  vec_set ctx.t_color tid 2
+
+  if is_top != 0 && ctx.did_work == 0 && ctx.silent == 0
+    bytes_clear ctx.tmp_out
+    if vec_get ctx.t_has_rec tid != 0 && need_build == 0
+      bytes_push ctx.tmp_out "make: `"
+      bytes_push ctx.tmp_out tp tlen
+      bytes_push ctx.tmp_out "' is up to date.\n"
+    else
+      bytes_push ctx.tmp_out "make: Nothing to be done for `"
+      bytes_push ctx.tmp_out tp tlen
+      bytes_push ctx.tmp_out "'.\n"
+    end
+    io_write 1 ctx.tmp_out
+  end
+
+  rebuilt
+
+io main ()
+  ctx = alloc MakeCtx
+  ctx.dry_run = 0
+  ctx.always_make = 0
+  ctx.silent = 0
+  ctx.has_file = 0
+  ctx.file_buf = bytes_new 64
+  ctx.work_dir = bytes_new 64
+  ctx.cli_targets_off = vec_new 8
+  ctx.cli_targets_len = vec_new 8
+
+  ctx.arena = bytes_new 65536
+  ctx.var_map = map_new
+  ctx.var_val_off = vec_new 32
+  ctx.var_val_len = vec_new 32
+  ctx.var_simple = vec_new 32
+  ctx.var_cli = vec_new 32
+
+  ctx.target_map = map_new
+  ctx.phony_map = map_new
+  ctx.first_tid = -1
+
+  ctx.t_name_off = vec_new 32
+  ctx.t_name_len = vec_new 32
+  ctx.t_color = vec_new 32
+  ctx.t_rebuilt = vec_new 32
+  ctx.t_pre_head = vec_new 32
+  ctx.t_pre_tail = vec_new 32
+  ctx.t_rec_head = vec_new 32
+  ctx.t_rec_tail = vec_new 32
+  ctx.t_has_rec = vec_new 32
+
+  ctx.pre_off = vec_new 64
+  ctx.pre_len = vec_new 64
+  ctx.pre_next = vec_new 64
+
+  ctx.rec_off = vec_new 64
+  ctx.rec_len = vec_new 64
+  ctx.rec_next = vec_new 64
+
+  ctx.did_work = 0
+  ctx.tmp_path = bytes_new 256
+  ctx.tmp_cmd = bytes_new 512
+  ctx.tmp_exec = bytes_new 512
+  ctx.tmp_out = bytes_new 512
+
+  # Parse CLI arguments
+  argc = arg_count
+  ai = 0
+  end_opts = 0
+  cli_err = 0
+  while ai < argc
+    ap = arg_ptr ai
+    al = arg_len ai
+
+    if end_opts == 0 && al >= 2 && ptr_read_u8 ap 0 == '-'
+      if str_eq ap al "--" != 0
+        end_opts = 1
+        ai += 1
+        continue
+      elif str_eq ap al "--dry-run" != 0 || str_eq ap al "--just-print" != 0
+        ctx.dry_run = 1
+        ai += 1
+        continue
+      elif str_eq ap al "--always-make" != 0
+        ctx.always_make = 1
+        ai += 1
+        continue
+      elif str_eq ap al "--silent" != 0 || str_eq ap al "--quiet" != 0
+        ctx.silent = 1
+        ai += 1
+        continue
+      elif str_eq ap al "--file" != 0 || str_eq ap al "--makefile" != 0
+        if ai + 1 >= argc
+          io_write 2 "make: option requires an argument -- f\n"
+          cli_err = 1; break
+        end
+        ai += 1
+        bytes_clear ctx.file_buf
+        bytes_push ctx.file_buf (arg_ptr ai) (arg_len ai)
+        ctx.has_file = 1
+        ai += 1
+        continue
+      elif al > 7 && str_eq ap 7 "--file=" != 0
+        bytes_clear ctx.file_buf
+        bytes_push ctx.file_buf (ap + 7) (al - 7)
+        ctx.has_file = 1
+        ai += 1
+        continue
+      elif str_eq ap al "--directory" != 0
+        if ai + 1 >= argc
+          io_write 2 "make: option requires an argument -- C\n"
+          cli_err = 1; break
+        end
+        ai += 1
+        append_work_dir ctx (arg_ptr ai) (arg_len ai)
+        ai += 1
+        continue
+      elif al > 12 && str_eq ap 12 "--directory=" != 0
+        append_work_dir ctx (ap + 12) (al - 12)
+        ai += 1
+        continue
+      elif ptr_read_u8 ap 1 != '-'
+        # Short flags (supports combined like -ns, -nB, -fFile, -CDir)
+        fi = 1
+        while fi < al
+          fc = ptr_read_u8 ap fi
+          if fc == 'n'
+            ctx.dry_run = 1
+            fi += 1
+          elif fc == 'B'
+            ctx.always_make = 1
+            fi += 1
+          elif fc == 's'
+            ctx.silent = 1
+            fi += 1
+          elif fc == 'f'
+            if fi + 1 < al
+              bytes_clear ctx.file_buf
+              bytes_push ctx.file_buf (ap + fi + 1) (al - fi - 1)
+              ctx.has_file = 1
+              break
+            elif ai + 1 < argc
+              ai += 1
+              bytes_clear ctx.file_buf
+              bytes_push ctx.file_buf (arg_ptr ai) (arg_len ai)
+              ctx.has_file = 1
+              break
+            else
+              io_write 2 "make: option requires an argument -- f\n"
+              cli_err = 1; break
+            end
+          elif fc == 'C'
+            if fi + 1 < al
+              append_work_dir ctx (ap + fi + 1) (al - fi - 1)
+              break
+            elif ai + 1 < argc
+              ai += 1
+              append_work_dir ctx (arg_ptr ai) (arg_len ai)
+              break
+            else
+              io_write 2 "make: option requires an argument -- C\n"
+              cli_err = 1; break
+            end
+          else
+            io_write 2 "make: invalid option\n"
+            cli_err = 1; break
+          end
+        end
+        if cli_err != 0
+          break
+        end
+        ai += 1
+        continue
+      else
+        io_write 2 "make: unrecognized option\n"
+        cli_err = 1; break
+      end
+    end
+
+    # Check for CLI variable override VAR=val / VAR:=val
+    eq_off = mem_find_u8 ap al '='
+    if eq_off > 0
+      op = 0
+      nl = eq_off
+      if eq_off >= 2 && ptr_read_u8 ap (eq_off - 1) == ':'
+        op = 1
+        nl = eq_off - 1
+      end
+      while nl > 0 && is_ws (ptr_read_u8 ap (nl - 1)) == 1
+        nl -= 1
+      end
+      set_var ctx ap nl (ap + eq_off + 1) (al - eq_off - 1) op 1
+    else
+      # Target argument
+      off = arena_push ctx ap al
+      vec_push ctx.cli_targets_off off
+      vec_push ctx.cli_targets_len al
+    end
+    ai += 1
+  end
+
+  # Transition INIT -> PARSING
+  START_PARSE ctx.dry_run
+
+  if cli_err != 0
+    FAIL_PARSE
+    exit (reg_get exit_code)
+  end
+
+  # Validate -C work directory if specified
+  if bytes_len ctx.work_dir > 0
+    if path_stat ctx.work_dir != -2
+      bytes_clear ctx.tmp_out
+      bytes_push ctx.tmp_out "make: *** "
+      bytes_push ctx.tmp_out ctx.work_dir
+      bytes_push ctx.tmp_out ": No such file or directory.  Stop.\n"
+      io_write 2 ctx.tmp_out
+      FAIL_PARSE
+      exit (reg_get exit_code)
+    end
+  end
+
+  # Locate and read Makefile
+  mf_buf = 0
+  if ctx.has_file != 0
+    resolve_path ctx (bytes_ptr ctx.file_buf) (bytes_len ctx.file_buf) ctx.tmp_path
+    mf_buf = file_read ctx.tmp_path
+    if mf_buf == 0
+      bytes_clear ctx.tmp_out
+      bytes_push ctx.tmp_out "make: "
+      bytes_push ctx.tmp_out ctx.file_buf
+      bytes_push ctx.tmp_out ": No such file or directory\n"
+      io_write 2 ctx.tmp_out
+      FAIL_PARSE
+      exit (reg_get exit_code)
+    end
+  else
+    resolve_path ctx "Makefile" 8 ctx.tmp_path
+    mf_buf = file_read ctx.tmp_path
+    if mf_buf == 0
+      resolve_path ctx "makefile" 8 ctx.tmp_path
+      mf_buf = file_read ctx.tmp_path
+    end
+    if mf_buf == 0
+      io_write 2 "make: *** No targets specified and no makefile found.  Stop.\n"
+      FAIL_PARSE
+      exit (reg_get exit_code)
+    end
+  end
+
+  # Parse Makefile
+  prc = parse_makefile ctx mf_buf
+  if prc < 0
+    FAIL_PARSE
+    exit (reg_get exit_code)
+  end
+
+  # Ensure at least one target to build
+  n_cli_targets = vec_len ctx.cli_targets_off
+  if n_cli_targets == 0 && ctx.first_tid == -1
+    io_write 2 "make: *** No targets.  Stop.\n"
+    FAIL_PARSE
+    exit (reg_get exit_code)
+  end
+
+  # Transition PARSING -> BUILDING
+  START_BUILD
+
+  if n_cli_targets > 0
+    for k 0 n_cli_targets
+      ctx.did_work = 0
+      toff = vec_get ctx.cli_targets_off k
+      tlen = vec_get ctx.cli_targets_len k
+      rc = build_target ctx (bytes_ptr ctx.arena + toff) tlen 1
+      if rc < 0
+        exit (reg_get exit_code)
+      end
+    end
+  else
+    ctx.did_work = 0
+    toff = vec_get ctx.t_name_off ctx.first_tid
+    tlen = vec_get ctx.t_name_len ctx.first_tid
+    rc = build_target ctx (bytes_ptr ctx.arena + toff) tlen 1
+    if rc < 0
+      exit (reg_get exit_code)
+    end
+  end
+
+  FINISH_OK
+  exit (reg_get exit_code)

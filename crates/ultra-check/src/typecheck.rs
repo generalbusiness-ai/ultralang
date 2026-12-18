@@ -307,6 +307,7 @@ fn check_io_expr_vars(
         | IoExpr::MemCompress { ptr, len, mode: byte }
         | IoExpr::MemDecompress { ptr, len, mode: byte }
         | IoExpr::ReCompile { pat_ptr: ptr, pat_len: len, flags: byte }
+        | IoExpr::ProcExec { cmd_ptr: ptr, cmd_len: len, out_buf: byte }
         | IoExpr::ReMatch { re: byte, ptr, len }
         | IoExpr::ReFind { re: byte, ptr, len } => {
             check_io_arg(ptr, bound_vars)?;
@@ -783,6 +784,7 @@ fn check_io_expr(
         | IoExpr::PathRemove { .. }
         | IoExpr::PathRename { .. }
         | IoExpr::EnvGet { .. }
+        | IoExpr::ProcExec { .. }
         | IoExpr::ReCompile { .. }
         | IoExpr::ReMatch { .. }
         | IoExpr::ReFind { .. }

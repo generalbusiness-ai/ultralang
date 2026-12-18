@@ -298,6 +298,7 @@ struct RtImports {
     path_remove: FuncId,
     path_rename: FuncId,
     env_get: FuncId,
+    proc_exec: FuncId,
     re_compile: FuncId,
     re_match: FuncId,
     re_find: FuncId,
@@ -504,6 +505,7 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         path_remove: decl_rt("__ultra_path_remove", 2, true)?,
         path_rename: decl_rt("__ultra_path_rename", 4, true)?,
         env_get: decl_rt("__ultra_env_get", 2, true)?,
+        proc_exec: decl_rt("__ultra_proc_exec", 3, true)?,
         re_compile: decl_rt("__ultra_re_compile", 3, true)?,
         re_match: decl_rt("__ultra_re_match", 3, true)?,
         re_find: decl_rt("__ultra_re_find", 3, true)?,
@@ -841,6 +843,7 @@ fn collect_io_strings(
                     visit_str_arg(path_len, seen, order);
                 }
                 IoExpr::ReCompile { pat_ptr: a, pat_len: b, flags: c }
+                | IoExpr::ProcExec { cmd_ptr: a, cmd_len: b, out_buf: c }
                 | IoExpr::ReMatch { re: a, ptr: b, len: c }
                 | IoExpr::ReFind { re: a, ptr: b, len: c } => {
                     visit_str_arg(a, seen, order);
@@ -1295,6 +1298,7 @@ struct AotRtRefs {
     path_remove: FuncRef,
     path_rename: FuncRef,
     env_get: FuncRef,
+    proc_exec: FuncRef,
     re_compile: FuncRef,
     re_match: FuncRef,
     re_find: FuncRef,
@@ -1404,6 +1408,7 @@ fn define_aot_io_fn(
         path_remove: obj.declare_func_in_func(rt.path_remove, &mut ctx.func),
         path_rename: obj.declare_func_in_func(rt.path_rename, &mut ctx.func),
         env_get: obj.declare_func_in_func(rt.env_get, &mut ctx.func),
+        proc_exec: obj.declare_func_in_func(rt.proc_exec, &mut ctx.func),
         re_compile: obj.declare_func_in_func(rt.re_compile, &mut ctx.func),
         re_match: obj.declare_func_in_func(rt.re_match, &mut ctx.func),
         re_find: obj.declare_func_in_func(rt.re_find, &mut ctx.func),
@@ -1809,6 +1814,7 @@ fn import_io_refs(
                     import_str_arg(path_len, obj, func, str_data_ids, str_gvs);
                 }
                 IoExpr::ReCompile { pat_ptr: a, pat_len: b, flags: c }
+                | IoExpr::ProcExec { cmd_ptr: a, cmd_len: b, out_buf: c }
                 | IoExpr::ReMatch { re: a, ptr: b, len: c }
                 | IoExpr::ReFind { re: a, ptr: b, len: c } => {
                     import_str_arg(a, obj, func, str_data_ids, str_gvs);
@@ -3110,6 +3116,17 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.env_get, &[vp, vl]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::ProcExec {
+                cmd_ptr,
+                cmd_len,
+                out_buf,
+            } => {
+                let vp = self.eval_arg(cmd_ptr);
+                let vl = self.eval_arg(cmd_len);
+                let vo = self.eval_arg(out_buf);
+                let inst = self.b.ins().call(self.rt_refs.proc_exec, &[vp, vl, vo]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::ReCompile { pat_ptr, pat_len, flags } => {
                 let vp = self.eval_arg(pat_ptr);
                 let vl = self.eval_arg(pat_len);
@@ -3790,6 +3807,7 @@ const STATIC_RT_C: &str = r#"#define _GNU_SOURCE
 #include <regex.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -5951,6 +5969,75 @@ int64_t __ultra_sleep_us(int64_t us) {
 }
 void __ultra_proc_exit(int64_t code) {
     exit((int)code);
+}
+int64_t __ultra_proc_exec(int64_t cmd_ptr, int64_t cmd_len, int64_t out_buf) {
+    if (!cmd_ptr || cmd_len < 0) return -1;
+    size_t n = (size_t)cmd_len;
+    if (n > 0 && memchr((const void *)(uintptr_t)cmd_ptr, 0, n) != NULL) return -1;
+    char *cmd = (char *)malloc(n + 1);
+    if (!cmd) return -1;
+    if (n > 0) memcpy(cmd, (const void *)(uintptr_t)cmd_ptr, n);
+    cmd[n] = '\0';
+    int pfd[2] = { -1, -1 };
+    if (out_buf != 0) {
+        if (pipe(pfd) != 0) { free(cmd); return -1; }
+    }
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (out_buf != 0) { close(pfd[0]); close(pfd[1]); }
+        free(cmd);
+        return -1;
+    }
+    if (pid == 0) {
+        if (out_buf != 0) {
+            close(pfd[0]);
+            while (dup2(pfd[1], STDOUT_FILENO) < 0) {
+                if (errno == EINTR) continue;
+                _exit(127);
+            }
+            if (pfd[1] != STDOUT_FILENO) close(pfd[1]);
+        }
+        signal(SIGPIPE, SIG_DFL);
+        char *argv[4];
+        argv[0] = (char *)"/bin/sh";
+        argv[1] = (char *)"-c";
+        argv[2] = cmd;
+        argv[3] = NULL;
+        execv("/bin/sh", argv);
+        _exit(127);
+    }
+    free(cmd);
+    if (out_buf != 0) {
+        close(pfd[1]);
+        UltraBytes *ub = (UltraBytes *)(uintptr_t)out_buf;
+        uint8_t tmp[8192];
+        for (;;) {
+            ssize_t r = read(pfd[0], tmp, sizeof(tmp));
+            if (r > 0) {
+                __ultra_bytes_grow(ub, (size_t)r);
+                memcpy(ub->data + ub->len, tmp, (size_t)r);
+                ub->len += (size_t)r;
+            } else if (r == 0) {
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        close(pfd[0]);
+    }
+    int status = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, 0);
+        if (w >= 0) break;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+    if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int64_t)(128 + WTERMSIG(status));
+    return -1;
 }
 int64_t __ultra_mem_cmp(int64_t a, int64_t alen, int64_t b, int64_t blen) {
     size_t la = (a && alen > 0) ? (size_t)alen : 0;

@@ -645,6 +645,21 @@ fn desugar_infix(
         };
         return Ok(vec!["re_compile".to_string(), p_var, l_var, flags_tok]);
     }
+    // Bytes-handle shorthand for `proc_exec <cmd_buf> [out_buf]`
+    if (toks.len() == 2 || toks.len() == 3)
+        && toks[0] == "proc_exec"
+        && !toks[1..].iter().any(|t| infix_op(t).is_some())
+        && !matches!(parse_io_arg(&toks[1], line_no), Ok(IoArg::Str(_)))
+    {
+        let cmd = parse_io_arg(&toks[1], line_no)?;
+        let (p_var, l_var) = emit_bytes_slice(cmd, tmp_counter, pre);
+        let out_tok = if toks.len() == 3 {
+            toks[2].clone()
+        } else {
+            "0".to_string()
+        };
+        return Ok(vec!["proc_exec".to_string(), p_var, l_var, out_tok]);
+    }
     // Bytes-handle shorthand for `re_match|re_find <re> <text_buf>`
     if toks.len() == 3
         && matches!(toks[0].as_str(), "re_match" | "re_find")
@@ -3145,6 +3160,51 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 _ => Err(ParseError {
                     line: line_no,
                     message: "re_compile expects: re_compile <\"pat\"|pat_bytes> [flags] OR re_compile <ptr> <len> <flags>".into(),
+                }),
+            }
+        }
+        "proc_exec" => {
+            // `proc_exec "cmd"|cmd_buf [out_buf]` (2 or 3 toks) OR `proc_exec cptr clen out_buf` (4 toks)
+            match toks.len() {
+                2 => {
+                    let p = parse_io_arg(&toks[1], line_no)?;
+                    let IoArg::Str(ref s) = p else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: "proc_exec expects: proc_exec <\"cmd\"|cmd_buf> [out_buf] OR proc_exec <cptr> <clen> <out_buf>".into(),
+                        });
+                    };
+                    let l = IoArg::Lit(s.len() as i64);
+                    Ok(IoExpr::ProcExec {
+                        cmd_ptr: p,
+                        cmd_len: l,
+                        out_buf: IoArg::Lit(0),
+                    })
+                }
+                3 => {
+                    let p = parse_io_arg(&toks[1], line_no)?;
+                    let IoArg::Str(ref s) = p else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: "proc_exec expects: proc_exec <\"cmd\"|cmd_buf> [out_buf] OR proc_exec <cptr> <clen> <out_buf>".into(),
+                        });
+                    };
+                    let l = IoArg::Lit(s.len() as i64);
+                    let out_buf = parse_io_arg(&toks[2], line_no)?;
+                    Ok(IoExpr::ProcExec {
+                        cmd_ptr: p,
+                        cmd_len: l,
+                        out_buf,
+                    })
+                }
+                4 => Ok(IoExpr::ProcExec {
+                    cmd_ptr: parse_io_arg(&toks[1], line_no)?,
+                    cmd_len: parse_io_arg(&toks[2], line_no)?,
+                    out_buf: parse_io_arg(&toks[3], line_no)?,
+                }),
+                _ => Err(ParseError {
+                    line: line_no,
+                    message: "proc_exec expects: proc_exec <\"cmd\"|cmd_buf> [out_buf] OR proc_exec <cptr> <clen> <out_buf>".into(),
                 }),
             }
         }

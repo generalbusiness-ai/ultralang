@@ -2721,6 +2721,88 @@ pub extern "C" fn ultra_env_get(name_ptr: i64, name_len: i64) -> i64 {
     })
 }
 
+/// Portable POSIX subprocess execution via `/bin/sh -c <cmd>`.
+/// When `out_buf != 0`, captures child stdout via pipe and appends into `out_buf` (`bytes` handle),
+/// leaving stderr inherited. When `out_buf == 0`, inherits parent stdout & stderr directly.
+/// Returns exact child exit code (`0..=255`, `128 + sig` if killed by signal, or `-1` on spawn error).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_proc_exec(cmd_ptr: i64, cmd_len: i64, out_buf: i64) -> i64 {
+    use std::ffi::OsStr;
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    if cmd_ptr == 0 || cmd_len < 0 {
+        return -1;
+    }
+    let slice = slice_from_raw(cmd_ptr, cmd_len);
+    if slice.contains(&0) {
+        return -1;
+    }
+    let out_idx = if out_buf != 0 {
+        match decode_handle(out_buf, BYTES_HANDLE_TAG) {
+            Some(idx) => Some(idx),
+            None => return -1,
+        }
+    } else {
+        None
+    };
+
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    let cmd_os = OsStr::from_bytes(slice);
+
+    let status = if let Some(idx) = out_idx {
+        let mut child = match Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd_os)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return -1,
+        };
+        let mut captured = Vec::new();
+        if let Some(mut child_out) = child.stdout.take() {
+            let _ = child_out.read_to_end(&mut captured);
+        }
+        let st = match child.wait() {
+            Ok(s) => s,
+            Err(_) => return -1,
+        };
+        if !captured.is_empty() {
+            BYTES_ARENA.with(|a| {
+                let mut v = a.borrow_mut();
+                if let Some(Some(buf)) = v.get_mut(idx) {
+                    buf.extend_from_slice(&captured);
+                }
+            });
+        }
+        st
+    } else {
+        match Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd_os)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+        {
+            Ok(s) => s,
+            Err(_) => return -1,
+        }
+    };
+
+    if let Some(code) = status.code() {
+        code as i64
+    } else if let Some(sig) = status.signal() {
+        (128 + sig) as i64
+    } else {
+        -1
+    }
+}
+
 /// Portable POSIX regex compile: `flags` bit 0=ERE, bit 1=ICASE, bit 2=NEWLINE. Returns handle or `0`.
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_re_compile(pat_ptr: i64, pat_len: i64, flags: i64) -> i64 {
@@ -3710,6 +3792,7 @@ fn expr_eligible(
         | IoExpr::PathRemove { .. }
         | IoExpr::PathRename { .. }
         | IoExpr::EnvGet { .. }
+        | IoExpr::ProcExec { .. }
         | IoExpr::ReCompile { .. }
         | IoExpr::ReMatch { .. }
         | IoExpr::ReFind { .. }

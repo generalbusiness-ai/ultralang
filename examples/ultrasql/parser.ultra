@@ -1,0 +1,1484 @@
+# Zero-allocation SQL Lexer, Recursive-Descent Expression Parser,
+# Direct-Columnar Streaming INSERT, & Statement Executor.
+
+# ==============================================================================
+# 1. Lexer
+# ==============================================================================
+
+io sql_is_ident_start (c) -> i64
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c == '_')
+
+io sql_is_ident_ch (c) -> i64
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c == '_')
+
+io lex_init (lx:SqlLex, ast:SqlAst, ptr, len)
+  lx.ptr = ptr
+  lx.len = len
+  lx.pos = 0
+  lx.tok = 0
+  lx.tok_p = 0
+  lx.tok_l = 0
+  lx.tok_i = 0
+  lx.tok_in_sbuf = 0
+  lx.tok_start = 0
+  lx.err = 0
+  lx.ast = ast
+
+io lex_next (lx:SqlLex)
+  ptr = lx.ptr
+  len = lx.len
+  pos = lx.pos
+  lx.tok_in_sbuf = 0
+
+  # Skip whitespace and SQL comments (`-- ...` and `/* ... */`)
+  while pos < len
+    c = ptr_read_u8 ptr pos
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r'
+      pos += 1
+      continue
+    end
+    if c == '-' && (pos + 1) < len && (ptr_read_u8 ptr (pos + 1)) == '-'
+      pos += 2
+      nl = mem_find_u8 (ptr + pos) (len - pos) '\n'
+      if nl < 0
+        pos = len
+      else
+        pos = pos + nl + 1
+      end
+      continue
+    end
+    if c == '/' && (pos + 1) < len && (ptr_read_u8 ptr (pos + 1)) == '*'
+      pos += 2
+      while (pos + 1) < len
+        if (ptr_read_u8 ptr pos) == '*' && (ptr_read_u8 ptr (pos + 1)) == '/'
+          pos += 2
+          break
+        end
+        pos += 1
+      end
+      continue
+    end
+    break
+  end
+
+  lx.tok_start = pos
+  if pos >= len
+    lx.pos = pos
+    lx.tok = 0
+    lx.tok_p = ptr + pos
+    lx.tok_l = 0
+    return
+  end
+
+  c = ptr_read_u8 ptr pos
+
+  # Integer literal (fast inline parse)
+  if c >= '0' && c <= '9'
+    st = pos
+    v = 0
+    while pos < len
+      d = ptr_read_u8 ptr pos
+      if d < '0' || d > '9'; break; end
+      v = v * 10 + (d - '0')
+      pos += 1
+    end
+    lx.pos = pos
+    lx.tok = 20
+    lx.tok_p = ptr + st
+    lx.tok_l = pos - st
+    lx.tok_i = v
+    return
+  end
+
+  # Single-quoted string literal `'...'` with `''` escape
+  if c == '\''
+    pos += 1
+    st = pos
+    hit = mem_find_u8 (ptr + pos) (len - pos) '\''
+    if hit < 0
+      lx.err = 1
+      lx.pos = len
+      lx.tok = 0
+      return
+    end
+    qpos = pos + hit
+    # Fast zero-copy path: no `''` escape
+    if (qpos + 1) >= len || (ptr_read_u8 ptr (qpos + 1)) != '\''
+      lx.pos = qpos + 1
+      lx.tok = 21
+      lx.tok_p = ptr + st
+      lx.tok_l = hit
+      lx.tok_in_sbuf = 0
+      return
+    end
+    # Escaped string path: unescape into ast.sbuf
+    ast:SqlAst = lx.ast
+    sb = ast.sbuf
+    soff = bytes_len sb
+    while pos < len
+      h = mem_find_u8 (ptr + pos) (len - pos) '\''
+      if h < 0
+        lx.err = 1
+        lx.pos = len
+        lx.tok = 0
+        return
+      end
+      if h > 0
+        bytes_push sb (ptr + pos) h
+      end
+      pos = pos + h + 1
+      if pos < len && (ptr_read_u8 ptr pos) == '\''
+        bytes_push_u8 sb '\''
+        pos += 1
+      else
+        lx.pos = pos
+        lx.tok = 21
+        lx.tok_p = soff
+        lx.tok_l = (bytes_len sb) - soff
+        lx.tok_in_sbuf = 1
+        return
+      end
+    end
+    lx.err = 1
+    lx.pos = len
+    lx.tok = 0
+    return
+  end
+
+  # Identifier or keyword
+  if (sql_is_ident_start c) != 0
+    st = pos
+    pos += 1
+    while pos < len && (sql_is_ident_ch (ptr_read_u8 ptr pos)) != 0
+      pos += 1
+    end
+    lx.pos = pos
+    lx.tok = 22
+    lx.tok_p = ptr + st
+    lx.tok_l = pos - st
+    return
+  end
+
+  # Double-quoted or backtick-quoted identifier
+  if c == '"' || c == '`'
+    qc = c
+    pos += 1
+    st = pos
+    hit = mem_find_u8 (ptr + pos) (len - pos) qc
+    if hit < 0
+      lx.err = 1
+      lx.pos = len
+      lx.tok = 0
+      return
+    end
+    lx.pos = pos + hit + 1
+    lx.tok = 22
+    lx.tok_p = ptr + st
+    lx.tok_l = hit
+    return
+  end
+
+  # Operators & punctuation
+  pos += 1
+  if c == ';'
+    lx.tok = 1
+  elif c == ','
+    lx.tok = 2
+  elif c == '('
+    lx.tok = 3
+  elif c == ')'
+    lx.tok = 4
+  elif c == '.'
+    lx.tok = 5
+  elif c == '*'
+    lx.tok = 6
+  elif c == '+'
+    lx.tok = 7
+  elif c == '-'
+    lx.tok = 8
+  elif c == '/'
+    lx.tok = 9
+  elif c == '%'
+    lx.tok = 10
+  elif c == '='
+    lx.tok = 11
+  elif c == '!' && pos < len && (ptr_read_u8 ptr pos) == '='
+    pos += 1; lx.tok = 12
+  elif c == '<'
+    if pos < len && (ptr_read_u8 ptr pos) == '='
+      pos += 1; lx.tok = 14
+    elif pos < len && (ptr_read_u8 ptr pos) == '>'
+      pos += 1; lx.tok = 12
+    else
+      lx.tok = 13
+    end
+  elif c == '>'
+    if pos < len && (ptr_read_u8 ptr pos) == '='
+      pos += 1; lx.tok = 16
+    else
+      lx.tok = 15
+    end
+  else
+    lx.err = 1
+    lx.tok = 0
+  end
+  lx.pos = pos
+  lx.tok_p = ptr + lx.tok_start
+  lx.tok_l = pos - lx.tok_start
+
+io lex_kw (lx:SqlLex, kw_p, kw_l) -> i64
+  if lx.tok != 22 || lx.tok_l != kw_l
+    return 0
+  end
+  if (mem_cmp_ci lx.tok_p lx.tok_l kw_p kw_l) == 0 then 1 else 0 end
+
+io lex_is_clause_kw (lx:SqlLex) -> i64
+  if lx.tok != 22; return 0; end
+  if (lex_kw lx "FROM" 4) != 0 || (lex_kw lx "WHERE" 5) != 0 || (lex_kw lx "GROUP" 5) != 0
+    return 1
+  end
+  if (lex_kw lx "HAVING" 6) != 0 || (lex_kw lx "ORDER" 5) != 0 || (lex_kw lx "LIMIT" 5) != 0
+    return 1
+  end
+  if (lex_kw lx "OFFSET" 6) != 0 || (lex_kw lx "INNER" 5) != 0 || (lex_kw lx "JOIN" 4) != 0
+    return 1
+  end
+  if (lex_kw lx "ON" 2) != 0 || (lex_kw lx "SET" 3) != 0 || (lex_kw lx "VALUES" 6) != 0
+    return 1
+  end
+  0
+
+# ==============================================================================
+# 2. Recursive-Descent Expression Parser
+# ==============================================================================
+
+io parse_primary (lx:SqlLex) -> i64
+  ast:SqlAst = lx.ast
+  t = lx.tok
+  if t == 20
+    # INT literal
+    v = lx.tok_i
+    lex_next lx
+    return ast_mk ast 2 v 0 0 0
+  elif t == 21
+    # STR literal
+    off = if lx.tok_in_sbuf != 0 then lx.tok_p else ast_intern ast lx.tok_p lx.tok_l end
+    ln = lx.tok_l
+    lex_next lx
+    return ast_mk ast 3 off ln 0 0
+  elif t == 3
+    # ( expr )
+    lex_next lx
+    nid = parse_expr lx
+    if lx.err != 0 || lx.tok != 4
+      lx.err = 1; return -1
+    end
+    lex_next lx
+    return nid
+  elif t == 6
+    # *
+    lex_next lx
+    return ast_mk ast 10 -1 0 0 0
+  elif t == 22
+    if (lex_kw lx "NULL" 4) != 0
+      lex_next lx
+      return ast_mk ast 1 0 0 0 0
+    end
+    # Identifier: could be aggregate call, `tbl.col`, `tbl.*`, or `col`
+    ip = lx.tok_p
+    il = lx.tok_l
+    lex_next lx
+    if lx.tok == 3
+      # Function call: COUNT, SUM, MIN, MAX, AVG
+      kind = 0
+      if il == 5 && (mem_cmp_ci ip il "COUNT" 5) == 0; kind = 2
+      elif il == 3 && (mem_cmp_ci ip il "SUM" 3) == 0; kind = 3
+      elif il == 3 && (mem_cmp_ci ip il "MIN" 3) == 0; kind = 4
+      elif il == 3 && (mem_cmp_ci ip il "MAX" 3) == 0; kind = 5
+      elif il == 3 && (mem_cmp_ci ip il "AVG" 3) == 0; kind = 6
+      else
+        lx.err = 1; return -1
+      end
+      lex_next lx
+      if kind == 2 && lx.tok == 6
+        # COUNT(*)
+        lex_next lx
+        if lx.tok != 4; lx.err = 1; return -1; end
+        lex_next lx
+        return ast_mk ast 9 1 -1 0 0
+      end
+      arg = parse_expr lx
+      if lx.err != 0 || lx.tok != 4
+        lx.err = 1; return -1
+      end
+      lex_next lx
+      return ast_mk ast 9 kind arg 0 0
+    elif lx.tok == 5
+      # Qualified `tbl.col` or `tbl.*`
+      toff = ast_intern ast ip il
+      lex_next lx
+      if lx.tok == 6
+        lex_next lx
+        return ast_mk ast 10 toff il 0 0
+      elif lx.tok == 22
+        coff = ast_intern ast lx.tok_p lx.tok_l
+        cl = lx.tok_l
+        lex_next lx
+        return ast_mk ast 4 toff il coff cl
+      else
+        lx.err = 1; return -1
+      end
+    else
+      coff = ast_intern ast ip il
+      return ast_mk ast 4 -1 0 coff il
+    end
+  end
+  lx.err = 1
+  -1
+
+io parse_unary (lx:SqlLex) -> i64
+  ast:SqlAst = lx.ast
+  if lx.tok == 8
+    # Unary minus
+    lex_next lx
+    if lx.tok == 20
+      # Constant-fold negative integer literal directly!
+      v = 0 - lx.tok_i
+      lex_next lx
+      return ast_mk ast 2 v 0 0 0
+    end
+    sub = parse_unary lx
+    if lx.err != 0; return -1; end
+    return ast_mk ast 6 sub 0 1 0
+  elif lx.tok == 7
+    lex_next lx
+    return parse_unary lx
+  end
+  parse_primary lx
+
+io parse_mul (lx:SqlLex) -> i64
+  ast:SqlAst = lx.ast
+  lhs = parse_unary lx
+  if lx.err != 0; return -1; end
+  while lx.tok == 6 || lx.tok == 9 || lx.tok == 10
+    bop = if lx.tok == 6 then 3 elif lx.tok == 9 then 4 else 5 end
+    lex_next lx
+    rhs = parse_unary lx
+    if lx.err != 0; return -1; end
+    lhs = ast_mk ast 7 lhs rhs bop 0
+  end
+  lhs
+
+io parse_add (lx:SqlLex) -> i64
+  ast:SqlAst = lx.ast
+  lhs = parse_mul lx
+  if lx.err != 0; return -1; end
+  while lx.tok == 7 || lx.tok == 8
+    bop = if lx.tok == 7 then 1 else 2 end
+    lex_next lx
+    rhs = parse_mul lx
+    if lx.err != 0; return -1; end
+    lhs = ast_mk ast 7 lhs rhs bop 0
+  end
+  lhs
+
+io parse_cmp (lx:SqlLex) -> i64
+  ast:SqlAst = lx.ast
+  lhs = parse_add lx
+  if lx.err != 0; return -1; end
+
+  while 1
+    if lx.tok >= 11 && lx.tok <= 16
+      bop = lx.tok - 5
+      lex_next lx
+      rhs = parse_add lx
+      if lx.err != 0; return -1; end
+      lhs = ast_mk ast 7 lhs rhs bop 0
+    elif (lex_kw lx "IS" 2) != 0
+      lex_next lx
+      uop = 3
+      if (lex_kw lx "NOT" 3) != 0
+        uop = 4
+        lex_next lx
+      end
+      if (lex_kw lx "NULL" 4) == 0
+        lx.err = 1; return -1
+      end
+      lex_next lx
+      lhs = ast_mk ast 6 lhs 0 uop 0
+    elif (lex_kw lx "LIKE" 4) != 0
+      lex_next lx
+      rhs = parse_add lx
+      if lx.err != 0; return -1; end
+      lhs = ast_mk ast 7 lhs rhs 14 0
+    elif (lex_kw lx "IN" 2) != 0
+      lex_next lx
+      if lx.tok != 3; lx.err = 1; return -1; end
+      lex_next lx
+      items = vec_new 8
+      if lx.tok != 4
+        while 1
+          en = parse_expr lx
+          if lx.err != 0; return -1; end
+          vec_push items en
+          if lx.tok == 2
+            lex_next lx
+          else
+            break
+          end
+        end
+      end
+      if lx.tok != 4; lx.err = 1; return -1; end
+      lex_next lx
+      st = vec_len ast.elems
+      cnt = vec_len items
+      for i 0 cnt
+        vec_push ast.elems (vec_get items i)
+      end
+      lhs = ast_mk ast 8 lhs st cnt 0
+    elif (lex_kw lx "NOT" 3) != 0
+      # `NOT LIKE` or `NOT IN`
+      lex_next lx
+      if (lex_kw lx "LIKE" 4) != 0
+        lex_next lx
+        rhs = parse_add lx
+        if lx.err != 0; return -1; end
+        lhs = ast_mk ast 7 lhs rhs 15 0
+      elif (lex_kw lx "IN" 2) != 0
+        lex_next lx
+        if lx.tok != 3; lx.err = 1; return -1; end
+        lex_next lx
+        items = vec_new 8
+        if lx.tok != 4
+          while 1
+            en = parse_expr lx
+            if lx.err != 0; return -1; end
+            vec_push items en
+            if lx.tok == 2
+              lex_next lx
+            else
+              break
+            end
+          end
+        end
+        if lx.tok != 4; lx.err = 1; return -1; end
+        lex_next lx
+        st = vec_len ast.elems
+        cnt = vec_len items
+        for i 0 cnt
+          vec_push ast.elems (vec_get items i)
+        end
+        lhs = ast_mk ast 8 lhs st cnt 1
+      else
+        lx.err = 1; return -1
+      end
+    else
+      break
+    end
+  end
+  lhs
+
+io parse_not (lx:SqlLex) -> i64
+  ast:SqlAst = lx.ast
+  if (lex_kw lx "NOT" 3) != 0
+    lex_next lx
+    sub = parse_not lx
+    if lx.err != 0; return -1; end
+    return ast_mk ast 6 sub 0 2 0
+  end
+  parse_cmp lx
+
+io parse_and (lx:SqlLex) -> i64
+  ast:SqlAst = lx.ast
+  lhs = parse_not lx
+  if lx.err != 0; return -1; end
+  while (lex_kw lx "AND" 3) != 0
+    lex_next lx
+    rhs = parse_not lx
+    if lx.err != 0; return -1; end
+    lhs = ast_mk ast 7 lhs rhs 12 0
+  end
+  lhs
+
+io parse_expr (lx:SqlLex) -> i64
+  ast:SqlAst = lx.ast
+  lhs = parse_and lx
+  if lx.err != 0; return -1; end
+  while (lex_kw lx "OR" 2) != 0
+    lex_next lx
+    rhs = parse_and lx
+    if lx.err != 0; return -1; end
+    lhs = ast_mk ast 7 lhs rhs 13 0
+  end
+  lhs
+
+# ==============================================================================
+# 3. DDL, DML, Transaction, and SELECT Statement Parsers & Executors
+# ==============================================================================
+
+# Returns: 0 = ok (no WAL), 2 = ok (mutated, record in WAL), 1 = error.
+io stmt_create (db:SqlDb, lx:SqlLex) -> i64
+  lex_next lx
+  if (lex_kw lx "TABLE" 5) == 0
+    db_set_err db "expected TABLE after CREATE" 27
+    return 1
+  end
+  lex_next lx
+  if_not_exists = 0
+  if (lex_kw lx "IF" 2) != 0
+    lex_next lx
+    if (lex_kw lx "NOT" 3) == 0; db_set_err db "expected NOT" 12; return 1; end
+    lex_next lx
+    if (lex_kw lx "EXISTS" 6) == 0; db_set_err db "expected EXISTS" 15; return 1; end
+    lex_next lx
+    if_not_exists = 1
+  end
+  if lx.tok != 22
+    db_set_err db "expected table name" 19
+    return 1
+  end
+  tname_p = lx.tok_p
+  tname_l = lx.tok_l
+  lex_next lx
+  if lx.tok != 3
+    db_set_err db "expected '(' after table name" 29
+    return 1
+  end
+  lex_next lx
+
+  existing = tbl_find db tname_p tname_l
+  if existing >= 0
+    if if_not_exists == 0
+      db_set_err db "table already exists" 20
+      return 1
+    end
+    # Skip column definition list until matching ')'
+    depth = 1
+    while lx.tok != 0 && depth > 0
+      if lx.tok == 3; depth += 1
+      elif lx.tok == 4; depth -= 1
+      end
+      lex_next lx
+    end
+    return 0
+  end
+
+  tid = tbl_create db tname_p tname_l
+  t:SqlTable = vec_get db.tbl_ptrs tid
+
+  while lx.tok != 4 && lx.tok != 0
+    # Handle table-level constraint like PRIMARY KEY (...)
+    if (lex_kw lx "PRIMARY" 7) != 0 || (lex_kw lx "UNIQUE" 6) != 0 || (lex_kw lx "FOREIGN" 7) != 0
+      depth = 0
+      while lx.tok != 0
+        if lx.tok == 3; depth += 1
+        elif lx.tok == 4
+          if depth == 0; break; end
+          depth -= 1
+        elif lx.tok == 2 && depth == 0
+          lex_next lx; break
+        end
+        lex_next lx
+      end
+      continue
+    end
+    if lx.tok != 22
+      db_set_err db "expected column name" 20
+      return 1
+    end
+    cn_p = lx.tok_p
+    cn_l = lx.tok_l
+    lex_next lx
+
+    # Column type (default INT if omitted)
+    cty = 0
+    if lx.tok == 22 && (lex_kw lx "PRIMARY" 7) == 0 && (lex_kw lx "NOT" 3) == 0 && (lex_kw lx "NULL" 4) == 0 && (lex_kw lx "UNIQUE" 6) == 0
+      if (lex_kw lx "TEXT" 4) != 0 || (lex_kw lx "VARCHAR" 7) != 0 || (lex_kw lx "CHAR" 4) != 0 || (lex_kw lx "CLOB" 4) != 0 || (lex_kw lx "STRING" 6) != 0
+        cty = 1
+      else
+        cty = 0
+      end
+      lex_next lx
+      # Optional type length e.g. VARCHAR(64)
+      if lx.tok == 3
+        while lx.tok != 4 && lx.tok != 0
+          lex_next lx
+        end
+        if lx.tok == 4; lex_next lx; end
+      end
+    end
+
+    is_pk = 0
+    # Consume optional column constraints until `,` or `)`
+    while lx.tok != 2 && lx.tok != 4 && lx.tok != 0
+      if (lex_kw lx "PRIMARY" 7) != 0
+        is_pk = 1
+      end
+      if lx.tok == 3
+        d = 1
+        lex_next lx
+        while d > 0 && lx.tok != 0
+          if lx.tok == 3; d += 1
+          elif lx.tok == 4; d -= 1
+          end
+          lex_next lx
+        end
+      else
+        lex_next lx
+      end
+    end
+
+    tbl_add_col t cn_p cn_l cty is_pk
+    if lx.tok == 2
+      lex_next lx
+    end
+  end
+
+  if lx.tok != 4
+    db_set_err db "expected ')' in CREATE TABLE" 28
+    return 1
+  end
+  lex_next lx
+  if db.in_tx != 0; TX_MUTATE; end
+  2
+
+io stmt_drop (db:SqlDb, lx:SqlLex) -> i64
+  lex_next lx
+  if (lex_kw lx "TABLE" 5) == 0
+    db_set_err db "expected TABLE after DROP" 25
+    return 1
+  end
+  lex_next lx
+  if_exists = 0
+  if (lex_kw lx "IF" 2) != 0
+    lex_next lx
+    if (lex_kw lx "EXISTS" 6) == 0; db_set_err db "expected EXISTS" 15; return 1; end
+    lex_next lx
+    if_exists = 1
+  end
+  if lx.tok != 22
+    db_set_err db "expected table name" 19
+    return 1
+  end
+  tid = tbl_find db lx.tok_p lx.tok_l
+  lex_next lx
+  if tid < 0
+    if if_exists != 0
+      return 0
+    end
+    db_set_err db "no such table" 13
+    return 1
+  end
+  tbl_drop db tid
+  2
+
+# Roll back partially inserted rows if an INSERT errors mid-statement.
+io tbl_trunc_rows (t:SqlTable, sn)
+  t.nrows = sn
+  if (vec_len t.row_del) > sn
+    vec_trunc t.row_del sn
+  end
+  for ci 0 t.ncols
+    c:SqlCol = vec_get t.col_ptrs ci
+    if (vec_len c.nulls) > sn
+      vec_trunc c.nulls sn
+    end
+    if c.col_type == 0
+      vec_trunc c.ivals sn
+      if (vec_len c.soffs) > sn
+        vec_trunc c.soffs sn
+        vec_trunc c.slens sn
+      end
+    else
+      vec_trunc c.soffs sn
+      vec_trunc c.slens sn
+    end
+  end
+
+# Blazing-fast streaming INSERT (zero AST allocations for literal tuples!).
+io stmt_insert (db:SqlDb, lx:SqlLex, ast:SqlAst) -> i64
+  lex_next lx
+  if (lex_kw lx "INTO" 4) == 0
+    db_set_err db "expected INTO after INSERT" 26
+    return 1
+  end
+  lex_next lx
+  if lx.tok != 22
+    db_set_err db "expected table name" 19
+    return 1
+  end
+  tid = tbl_find db lx.tok_p lx.tok_l
+  if tid < 0
+    db_set_err db "no such table" 13
+    return 1
+  end
+  t:SqlTable = vec_get db.tbl_ptrs tid
+  lex_next lx
+
+  # Optional column list `(col1, col2, ...)`
+  ncols = t.ncols
+  col_map = vec_new ncols
+  col_seen = vec_new ncols
+  for i 0 ncols; vec_push col_seen 0; end
+
+  if lx.tok == 3
+    lex_next lx
+    while lx.tok != 4 && lx.tok != 0
+      if lx.tok != 22
+        db_set_err db "expected column name in INSERT" 30
+        return 1
+      end
+      ci = tbl_find_col db t lx.tok_p lx.tok_l
+      if ci < 0
+        db_set_err db "no such column in INSERT" 24
+        return 1
+      end
+      vec_push col_map ci
+      vec_set col_seen ci 1
+      lex_next lx
+      if lx.tok == 2
+        lex_next lx
+      elif lx.tok != 4
+        db_set_err db "expected ',' or ')' in INSERT column list" 41
+        return 1
+      end
+    end
+    if lx.tok != 4
+      db_set_err db "expected ')' in INSERT column list" 34
+      return 1
+    end
+    lex_next lx
+  else
+    for ci 0 ncols
+      vec_push col_map ci
+      vec_set col_seen ci 1
+    end
+  end
+
+  if (lex_kw lx "VALUES" 6) == 0
+    db_set_err db "expected VALUES in INSERT" 25
+    return 1
+  end
+  lex_next lx
+
+  n_ins = vec_len col_map
+  has_omitted = if n_ins < ncols then 1 else 0 end
+  start_nrows = t.nrows
+  # Lazily initialized dummy ctx for non-literal expressions in VALUES
+  eval_ctx = 0
+  dummy_q = 0
+
+  # Fast inline multi-row literal tuple scanner when all columns provided (no omitted cols).
+  # Scans `(1,2,'abc',4),(5,6,'def',8)...` directly into columnar vecs with zero lexer calls!
+  if has_omitted == 0
+    ptr = lx.ptr
+    len = lx.len
+    rdel_active = if (vec_len t.row_del) > 0 then 1 else 0 end
+    ins_cols = vec_new n_ins
+    for vi 0 n_ins
+      vec_push ins_cols (vec_get t.col_ptrs (vec_get col_map vi))
+    end
+    while lx.tok == 3
+      save_pos = lx.pos
+      save_nrows = t.nrows
+      p = save_pos
+      row_ok = 1
+      for vi 0 n_ins
+        while p < len && ((ptr_read_u8 ptr p) == ' ' || (ptr_read_u8 ptr p) == '\t')
+          p += 1
+        end
+        if p >= len; row_ok = 0; break; end
+        ch = ptr_read_u8 ptr p
+        c:SqlCol = vec_get ins_cols vi
+        if c.col_type == 0 && (ch >= '0' && ch <= '9')
+          v = 0
+          while p < len
+            d = ptr_read_u8 ptr p
+            if d < '0' || d > '9'; break; end
+            v = v * 10 + (d - '0')
+            p += 1
+          end
+          while p < len && ((ptr_read_u8 ptr p) == ' ' || (ptr_read_u8 ptr p) == '\t')
+            p += 1
+          end
+          if p >= len; row_ok = 0; break; end
+          sep = ptr_read_u8 ptr p
+          want = if vi + 1 < n_ins then ',' else ')' end
+          if sep != want; row_ok = 0; break; end
+          p += 1
+          if c.has_nulls != 0; vec_push c.nulls 0; end
+          vec_push c.ivals v
+        elif c.col_type == 1 && ch == '\''
+          p += 1
+          st = p
+          hit = mem_find_u8 (ptr + p) (len - p) '\''
+          if hit < 0; row_ok = 0; break; end
+          qp = p + hit
+          if (qp + 1) < len && (ptr_read_u8 ptr (qp + 1)) == '\''
+            row_ok = 0; break
+          end
+          p = qp + 1
+          while p < len && ((ptr_read_u8 ptr p) == ' ' || (ptr_read_u8 ptr p) == '\t')
+            p += 1
+          end
+          if p >= len; row_ok = 0; break; end
+          sep = ptr_read_u8 ptr p
+          want = if vi + 1 < n_ins then ',' else ')' end
+          if sep != want; row_ok = 0; break; end
+          p += 1
+          if c.has_nulls != 0; vec_push c.nulls 0; end
+          off = bytes_len c.arena
+          if hit > 0; bytes_push c.arena (ptr + st) hit; end
+          vec_push c.soffs off
+          vec_push c.slens hit
+        else
+          row_ok = 0; break
+        end
+      end
+      if row_ok == 0
+        tbl_trunc_rows t save_nrows
+        lx.pos = save_pos
+        break
+      end
+      if rdel_active != 0; vec_push t.row_del 0; end
+      t.nrows += 1
+      while p < len && ((ptr_read_u8 ptr p) == ' ' || (ptr_read_u8 ptr p) == '\t' || (ptr_read_u8 ptr p) == '\n' || (ptr_read_u8 ptr p) == '\r')
+        p += 1
+      end
+      if p < len && (ptr_read_u8 ptr p) == ','
+        p += 1
+        while p < len && ((ptr_read_u8 ptr p) == ' ' || (ptr_read_u8 ptr p) == '\t' || (ptr_read_u8 ptr p) == '\n' || (ptr_read_u8 ptr p) == '\r')
+          p += 1
+        end
+        if p < len && (ptr_read_u8 ptr p) == '('
+          lx.pos = p + 1
+          lx.tok = 3
+          continue
+        end
+        lx.pos = p
+        lex_next lx
+        break
+      else
+        lx.pos = p
+        lex_next lx
+        if db.in_tx != 0; TX_MUTATE; end
+        return 2
+      end
+    end
+  end
+
+  while 1
+    if lx.tok != 3
+      tbl_trunc_rows t start_nrows
+      db_set_err db "expected '(' in VALUES" 22
+      return 1
+    end
+    lex_next lx
+
+    # Clear ast.sbuf periodically during huge multi-row INSERTs to stay L1-cache warm
+    if (bytes_len ast.sbuf) > 4096
+      ast_clear ast
+    end
+
+    for vi 0 n_ins
+      ci = vec_get col_map vi
+      c:SqlCol = vec_get t.col_ptrs ci
+      val_start = lx.tok_start
+      fast_ok = 0
+
+      if lx.tok == 20
+        # Potential simple INT literal
+        iv = lx.tok_i
+        lex_next lx
+        if lx.tok == 2 || lx.tok == 4
+          col_push_int c iv
+          fast_ok = 1
+        end
+      elif lx.tok == 8
+        # Potential negative INT literal `-123`
+        lex_next lx
+        if lx.tok == 20
+          iv = 0 - lx.tok_i
+          lex_next lx
+          if lx.tok == 2 || lx.tok == 4
+            col_push_int c iv
+            fast_ok = 1
+          end
+        end
+      elif lx.tok == 21
+        # Potential simple STR literal
+        sp = if lx.tok_in_sbuf != 0 then (bytes_ptr ast.sbuf) + lx.tok_p else lx.tok_p end
+        sl = lx.tok_l
+        lex_next lx
+        if lx.tok == 2 || lx.tok == 4
+          col_push_text c sp sl
+          fast_ok = 1
+        end
+      elif (lex_kw lx "NULL" 4) != 0
+        lex_next lx
+        if lx.tok == 2 || lx.tok == 4
+          col_push_null c
+          fast_ok = 1
+        end
+      end
+
+      if fast_ok == 0
+        # General expression fallback: rewind to `val_start` and parse full expression!
+        lx.pos = val_start
+        lx.err = 0
+        lex_next lx
+        ast_clear ast
+        en = parse_expr lx
+        if lx.err != 0 || en < 0
+          tbl_trunc_rows t start_nrows
+          db_set_err db "invalid expression in INSERT VALUES" 35
+          return 1
+        end
+        if eval_ctx == 0
+          dummy_q = alloc SqlQuery
+          query_init dummy_q
+          eval_ctx = alloc SqlCtx
+          ctx_init eval_ctx db ast dummy_q
+        end
+        ec:SqlCtx = eval_ctx
+        bytes_clear ec.str_tmp
+        eval_expr ec en
+        if ec.rv_tag == 0
+          col_push_null c
+        elif ec.rv_tag == 1
+          col_push_int c ec.rv_ival
+        else
+          col_push_text c (ctx_real_ptr ec ec.rv_in_tmp ec.rv_ptr) ec.rv_len
+        end
+      end
+
+      if vi + 1 < n_ins
+        if lx.tok != 2
+          tbl_trunc_rows t start_nrows
+          db_set_err db "expected ',' between VALUES" 27
+          return 1
+        end
+        lex_next lx
+      end
+    end
+
+    if lx.tok != 4
+      tbl_trunc_rows t start_nrows
+      db_set_err db "expected ')' after VALUES tuple" 31
+      return 1
+    end
+    lex_next lx
+
+    # Fill omitted columns with NULL
+    if has_omitted != 0
+      for ci 0 ncols
+        if (vec_get col_seen ci) == 0
+          c:SqlCol = vec_get t.col_ptrs ci
+          col_push_null c
+        end
+      end
+    end
+
+    if (vec_len t.row_del) > 0
+      vec_push t.row_del 0
+    end
+    t.nrows += 1
+
+    if lx.tok == 2
+      lex_next lx
+    else
+      break
+    end
+  end
+
+  if db.in_tx != 0; TX_MUTATE; end
+  2
+
+io stmt_update (db:SqlDb, lx:SqlLex, ast:SqlAst, q:SqlQuery) -> i64
+  lex_next lx
+  if lx.tok != 22
+    db_set_err db "expected table name in UPDATE" 29
+    return 1
+  end
+  tid = tbl_find db lx.tok_p lx.tok_l
+  if tid < 0
+    db_set_err db "no such table" 13
+    return 1
+  end
+  t:SqlTable = vec_get db.tbl_ptrs tid
+  lex_next lx
+
+  if (lex_kw lx "SET" 3) == 0
+    db_set_err db "expected SET in UPDATE" 22
+    return 1
+  end
+  lex_next lx
+
+  query_clear q
+  vec_push q.from_tids tid
+  vec_push q.from_alias_off -1
+  vec_push q.from_alias_len 0
+  vec_push q.join_on -1
+
+  set_cols = vec_new 8
+  set_exprs = vec_new 8
+  while 1
+    if lx.tok != 22
+      db_set_err db "expected column name in SET" 27
+      return 1
+    end
+    ci = tbl_find_col db t lx.tok_p lx.tok_l
+    if ci < 0
+      db_set_err db "no such column in UPDATE" 24
+      return 1
+    end
+    lex_next lx
+    if lx.tok != 11
+      db_set_err db "expected '=' in SET" 19
+      return 1
+    end
+    lex_next lx
+    en = parse_expr lx
+    if lx.err != 0 || en < 0
+      db_set_err db "invalid expression in UPDATE SET" 32
+      return 1
+    end
+    if (resolve_expr db ast q en 0 0) != 0; return 1; end
+    vec_push set_cols ci
+    vec_push set_exprs en
+    if lx.tok == 2
+      lex_next lx
+    else
+      break
+    end
+  end
+
+  w_expr = -1
+  if (lex_kw lx "WHERE" 5) != 0
+    lex_next lx
+    w_expr = parse_expr lx
+    if lx.err != 0 || w_expr < 0
+      db_set_err db "invalid WHERE in UPDATE" 23
+      return 1
+    end
+    if (resolve_expr db ast q w_expr 0 0) != 0; return 1; end
+  end
+
+  ctx = alloc SqlCtx
+  ctx_init ctx db ast q
+  vec_push ctx.tbl_ptrs t
+  vec_push ctx.cur_rows 0
+
+  nset = vec_len set_cols
+  v_tag = vec_new nset
+  v_ival = vec_new nset
+  v_off = vec_new nset
+  v_len = vec_new nset
+  for i 0 nset
+    vec_push v_tag 0; vec_push v_ival 0; vec_push v_off 0; vec_push v_len 0
+  end
+  val_arena = bytes_new 256
+
+  nr = t.nrows
+  hd = t.del_count
+  rd = t.row_del
+  for r 0 nr
+    if hd != 0 && (vec_get rd r) != 0; continue; end
+    vec_set ctx.cur_rows 0 r
+    if w_expr >= 0
+      eval_expr ctx w_expr
+      if (ctx_is_truthy ctx) == 0; continue; end
+    end
+    # Evaluate all RHS expressions BEFORE mutating any cell (SQLite semantics!)
+    bytes_clear ctx.str_tmp
+    bytes_clear val_arena
+    for i 0 nset
+      eval_expr ctx (vec_get set_exprs i)
+      vec_set v_tag i ctx.rv_tag
+      vec_set v_ival i ctx.rv_ival
+      if ctx.rv_tag == 2
+        off = bytes_len val_arena
+        ln = ctx.rv_len
+        if ln > 0
+          bytes_push val_arena (ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr) ln
+        end
+        vec_set v_off i off
+        vec_set v_len i ln
+      else
+        vec_set v_off i 0
+        vec_set v_len i 0
+      end
+    end
+    vap = bytes_ptr val_arena
+    for i 0 nset
+      ci = vec_get set_cols i
+      c:SqlCol = vec_get t.col_ptrs ci
+      tg = vec_get v_tag i
+      iv = vec_get v_ival i
+      of = vec_get v_off i
+      ln = vec_get v_len i
+      col_set_cell db tid ci t c r tg iv (vap + of) ln
+    end
+  end
+
+  if db.in_tx != 0; TX_MUTATE; end
+  2
+
+io stmt_delete (db:SqlDb, lx:SqlLex, ast:SqlAst, q:SqlQuery) -> i64
+  lex_next lx
+  if (lex_kw lx "FROM" 4) == 0
+    db_set_err db "expected FROM after DELETE" 26
+    return 1
+  end
+  lex_next lx
+  if lx.tok != 22
+    db_set_err db "expected table name in DELETE" 29
+    return 1
+  end
+  tid = tbl_find db lx.tok_p lx.tok_l
+  if tid < 0
+    db_set_err db "no such table" 13
+    return 1
+  end
+  t:SqlTable = vec_get db.tbl_ptrs tid
+  lex_next lx
+
+  query_clear q
+  vec_push q.from_tids tid
+  vec_push q.from_alias_off -1
+  vec_push q.from_alias_len 0
+  vec_push q.join_on -1
+
+  w_expr = -1
+  if (lex_kw lx "WHERE" 5) != 0
+    lex_next lx
+    w_expr = parse_expr lx
+    if lx.err != 0 || w_expr < 0
+      db_set_err db "invalid WHERE in DELETE" 23
+      return 1
+    end
+    if (resolve_expr db ast q w_expr 0 0) != 0; return 1; end
+  end
+
+  ctx = alloc SqlCtx
+  ctx_init ctx db ast q
+  vec_push ctx.tbl_ptrs t
+  vec_push ctx.cur_rows 0
+
+  nr = t.nrows
+  hd = t.del_count
+  rd = t.row_del
+  for r 0 nr
+    if hd != 0 && (vec_get rd r) != 0; continue; end
+    vec_set ctx.cur_rows 0 r
+    if w_expr >= 0
+      eval_expr ctx w_expr
+      if (ctx_is_truthy ctx) == 0; continue; end
+    end
+    tbl_delete_row db tid t r
+  end
+
+  if db.in_tx != 0; TX_MUTATE; end
+  2
+
+io stmt_select (db:SqlDb, lx:SqlLex, ast:SqlAst, q:SqlQuery) -> i64
+  query_clear q
+  lex_next lx
+
+  if (lex_kw lx "DISTINCT" 8) != 0
+    q.distinct = 1
+    lex_next lx
+  end
+
+  # Parse SELECT list
+  while 1
+    en = parse_expr lx
+    if lx.err != 0 || en < 0
+      db_set_err db "invalid SELECT expression" 25
+      return 1
+    end
+    ao = -1
+    al = 0
+    if (lex_kw lx "AS" 2) != 0
+      lex_next lx
+      if lx.tok != 22
+        db_set_err db "expected alias after AS" 23
+        return 1
+      end
+      ao = ast_intern ast lx.tok_p lx.tok_l
+      al = lx.tok_l
+      lex_next lx
+    elif lx.tok == 22 && (lex_is_clause_kw lx) == 0
+      ao = ast_intern ast lx.tok_p lx.tok_l
+      al = lx.tok_l
+      lex_next lx
+    end
+    vec_push q.sel_exprs en
+    vec_push q.sel_alias_off ao
+    vec_push q.sel_alias_len al
+    if lx.tok == 2
+      lex_next lx
+    else
+      break
+    end
+  end
+
+  # Optional FROM + INNER JOIN chain
+  if (lex_kw lx "FROM" 4) != 0
+    lex_next lx
+    if lx.tok != 22
+      db_set_err db "expected table name after FROM" 30
+      return 1
+    end
+    tid = tbl_find db lx.tok_p lx.tok_l
+    if tid < 0
+      db_set_err db "no such table" 13
+      return 1
+    end
+    lex_next lx
+    ao = -1; al = 0
+    if (lex_kw lx "AS" 2) != 0
+      lex_next lx
+      if lx.tok != 22; db_set_err db "expected table alias" 20; return 1; end
+      ao = ast_intern ast lx.tok_p lx.tok_l; al = lx.tok_l
+      lex_next lx
+    elif lx.tok == 22 && (lex_is_clause_kw lx) == 0
+      ao = ast_intern ast lx.tok_p lx.tok_l; al = lx.tok_l
+      lex_next lx
+    end
+    vec_push q.from_tids tid
+    vec_push q.from_alias_off ao
+    vec_push q.from_alias_len al
+    vec_push q.join_on -1
+
+    while (lex_kw lx "INNER" 5) != 0 || (lex_kw lx "JOIN" 4) != 0
+      if (lex_kw lx "INNER" 5) != 0
+        lex_next lx
+        if (lex_kw lx "JOIN" 4) == 0
+          db_set_err db "expected JOIN after INNER" 25
+          return 1
+        end
+      end
+      lex_next lx
+      if lx.tok != 22
+        db_set_err db "expected table name after JOIN" 30
+        return 1
+      end
+      jtid = tbl_find db lx.tok_p lx.tok_l
+      if jtid < 0
+        db_set_err db "no such table in JOIN" 21
+        return 1
+      end
+      lex_next lx
+      jao = -1; jal = 0
+      if (lex_kw lx "AS" 2) != 0
+        lex_next lx
+        if lx.tok != 22; db_set_err db "expected join alias" 19; return 1; end
+        jao = ast_intern ast lx.tok_p lx.tok_l; jal = lx.tok_l
+        lex_next lx
+      elif lx.tok == 22 && (lex_is_clause_kw lx) == 0
+        jao = ast_intern ast lx.tok_p lx.tok_l; jal = lx.tok_l
+        lex_next lx
+      end
+      jon = -1
+      if (lex_kw lx "ON" 2) != 0
+        lex_next lx
+        jon = parse_expr lx
+        if lx.err != 0 || jon < 0
+          db_set_err db "invalid ON expression" 21
+          return 1
+        end
+      end
+      vec_push q.from_tids jtid
+      vec_push q.from_alias_off jao
+      vec_push q.from_alias_len jal
+      vec_push q.join_on jon
+    end
+  end
+
+  # Optional WHERE
+  if (lex_kw lx "WHERE" 5) != 0
+    lex_next lx
+    we = parse_expr lx
+    if lx.err != 0 || we < 0
+      db_set_err db "invalid WHERE expression" 24
+      return 1
+    end
+    q.where_expr = we
+  end
+
+  # Optional GROUP BY
+  if (lex_kw lx "GROUP" 5) != 0
+    lex_next lx
+    if (lex_kw lx "BY" 2) == 0
+      db_set_err db "expected BY after GROUP" 23
+      return 1
+    end
+    lex_next lx
+    while 1
+      ge = parse_expr lx
+      if lx.err != 0 || ge < 0
+        db_set_err db "invalid GROUP BY expression" 27
+        return 1
+      end
+      vec_push q.group_exprs ge
+      if lx.tok == 2
+        lex_next lx
+      else
+        break
+      end
+    end
+  end
+
+  # Optional HAVING
+  if (lex_kw lx "HAVING" 6) != 0
+    lex_next lx
+    he = parse_expr lx
+    if lx.err != 0 || he < 0
+      db_set_err db "invalid HAVING expression" 25
+      return 1
+    end
+    q.having_expr = he
+  end
+
+  # Optional ORDER BY
+  if (lex_kw lx "ORDER" 5) != 0
+    lex_next lx
+    if (lex_kw lx "BY" 2) == 0
+      db_set_err db "expected BY after ORDER" 23
+      return 1
+    end
+    lex_next lx
+    while 1
+      oe = parse_expr lx
+      if lx.err != 0 || oe < 0
+        db_set_err db "invalid ORDER BY expression" 27
+        return 1
+      end
+      desc = 0
+      if (lex_kw lx "DESC" 4) != 0
+        desc = 1; lex_next lx
+      elif (lex_kw lx "ASC" 3) != 0
+        desc = 0; lex_next lx
+      end
+      vec_push q.order_exprs oe
+      vec_push q.order_desc desc
+      if lx.tok == 2
+        lex_next lx
+      else
+        break
+      end
+    end
+  end
+
+  # Optional LIMIT n [OFFSET m]
+  if (lex_kw lx "LIMIT" 5) != 0
+    lex_next lx
+    neg = 0
+    if lx.tok == 8; neg = 1; lex_next lx; end
+    if lx.tok != 20
+      db_set_err db "expected integer after LIMIT" 28
+      return 1
+    end
+    lv = if neg != 0 then 0 - lx.tok_i else lx.tok_i end
+    lex_next lx
+    q.has_limit = 1
+    q.limit_val = lv
+    if (lex_kw lx "OFFSET" 6) != 0
+      lex_next lx
+      if lx.tok != 20
+        db_set_err db "expected integer after OFFSET" 29
+        return 1
+      end
+      q.offset_val = lx.tok_i
+      lex_next lx
+    end
+  end
+
+  if db.replaying != 0
+    return 0
+  end
+  exec_select db ast q
+
+# Execute all semicolon-separated SQL statements in `(ptr, len)`. Returns 0 on ok, 1 on error.
+io exec_sql_script (db:SqlDb, ptr, len) -> i64
+  ast = alloc SqlAst
+  ast_init ast
+  q = alloc SqlQuery
+  query_init q
+  lx = alloc SqlLex
+  lex_init lx ast ptr len
+  lex_next lx
+
+  while lx.tok != 0
+    if lx.tok == 1
+      lex_next lx
+      continue
+    end
+    if lx.err != 0
+      db_set_err db "syntax error" 12
+      return 1
+    end
+
+    ast_clear ast
+    stmt_start = lx.tok_start
+    rc = 0
+
+    if (lex_kw lx "SELECT" 6) != 0
+      rc = stmt_select db lx ast q
+    elif (lex_kw lx "INSERT" 6) != 0
+      rc = stmt_insert db lx ast
+    elif (lex_kw lx "CREATE" 6) != 0
+      rc = stmt_create db lx
+    elif (lex_kw lx "DROP" 4) != 0
+      rc = stmt_drop db lx
+    elif (lex_kw lx "UPDATE" 6) != 0
+      rc = stmt_update db lx ast q
+    elif (lex_kw lx "DELETE" 6) != 0
+      rc = stmt_delete db lx ast q
+    elif (lex_kw lx "BEGIN" 5) != 0
+      lex_next lx
+      if (lex_kw lx "TRANSACTION" 11) != 0 || (lex_kw lx "DEFERRED" 8) != 0 || (lex_kw lx "IMMEDIATE" 9) != 0
+        lex_next lx
+      end
+      rc = db_begin db
+    elif (lex_kw lx "COMMIT" 6) != 0 || (lex_kw lx "END" 3) != 0
+      lex_next lx
+      if (lex_kw lx "TRANSACTION" 11) != 0; lex_next lx; end
+      rc = db_commit db
+    elif (lex_kw lx "ROLLBACK" 8) != 0
+      lex_next lx
+      if (lex_kw lx "TRANSACTION" 11) != 0; lex_next lx; end
+      rc = db_rollback db
+    else
+      db_set_err db "syntax error: unknown statement" 31
+      return 1
+    end
+
+    if rc == 1
+      return 1
+    end
+
+    # Statement must terminate at `;` or EOF
+    if lx.tok != 1 && lx.tok != 0
+      db_set_err db "syntax error: unexpected trailing tokens" 40
+      return 1
+    end
+
+    stmt_end = lx.tok_start
+    if rc == 2
+      if (db_wal_record db (ptr + stmt_start) (stmt_end - stmt_start)) != 0
+        return 1
+      end
+    end
+
+    if lx.tok == 1
+      lex_next lx
+    end
+  end
+
+  if lx.err != 0
+    db_set_err db "lexical error" 13
+    return 1
+  end
+  0

@@ -4205,3 +4205,156 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v034_portable_proc_exec() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v034_proc_exec_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+io main ()
+  # 1. Literal command + stdout capture into bytes handle (3-token form)
+  out = bytes_new 64
+  rc1 = proc_exec "printf 'hello world'" out
+  ok1 = (rc1 == 0) && (str_eq (bytes_ptr out) (bytes_len out) "hello world") != 0
+
+  # Append semantics: second proc_exec appends onto existing out buffer
+  rc1b = proc_exec "printf '!'" out
+  ok1b = (rc1b == 0) && (str_eq (bytes_ptr out) (bytes_len out) "hello world!") != 0
+
+  # 2. Bytes-handle command + capture (3-token bytes-handle shorthand)
+  cmd_buf = bytes_new 64
+  bytes_push cmd_buf "printf 'from-buf:%s' 12345"
+  out2 = bytes_new 64
+  rc2 = proc_exec cmd_buf out2
+  ok2 = (rc2 == 0) && (str_eq (bytes_ptr out2) (bytes_len out2) "from-buf:12345") != 0
+
+  # 3. Non-zero exit code (2-token literal form, inherited stdio)
+  rc3 = proc_exec "exit 42"
+  ok3 = (rc3 == 42)
+
+  # Statement-position forms (both literal and bytes-handle 2-token inherit)
+  proc_exec "true"
+  stmt_cmd = bytes_new 16
+  bytes_push stmt_cmd "true"
+  proc_exec stmt_cmd
+
+  # 4. Canonical 4-token form `proc_exec ptr len 0` (inherited stdout!)
+  inh_cmd = bytes_new 64
+  bytes_push inh_cmd "printf 'INHERITED_OK\\n'"
+  rc4 = proc_exec (bytes_ptr inh_cmd) (bytes_len inh_cmd) 0
+  ok4 = (rc4 == 0)
+
+  # 5. Binary + multi-KB stdout capture (>8 KB across pipe chunks, including NUL & 0xFF bytes!)
+  big = bytes_new 64
+  rc5 = proc_exec "printf '\\377\\000\\252'; dd if=/dev/zero bs=1024 count=12 2>/dev/null; printf '\\125\\000\\001'" big
+  bp = bytes_ptr big
+  bl = bytes_len big
+  ok5 = (rc5 == 0) && (bl == 12294)
+  ok5 = ok5 && (ptr_read_u8 bp 0 == 255) && (ptr_read_u8 bp 1 == 0) && (ptr_read_u8 bp 2 == 170)
+  ok5 = ok5 && (ptr_read_u8 bp 6000 == 0) && (ptr_read_u8 bp 12290 == 0)
+  ok5 = ok5 && (ptr_read_u8 bp 12291 == 85) && (ptr_read_u8 bp 12292 == 0) && (ptr_read_u8 bp 12293 == 1)
+
+  ok = ok1 && ok1b && ok2 && ok3 && ok4 && ok5
+  res = bytes_new 8
+  bytes_push_i64 res ok
+  bytes_push_u8 res '\n'
+  io_write 1 res
+"#;
+
+    let src_path = tmp.join("proc_exec_test.ultra");
+    let exe_path = tmp.join("proc_exec_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. `ultra check`
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout) == "INHERITED_OK\n1\n",
+        "JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout) == "INHERITED_OK\n1\n",
+        "AOT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip (pull from AOT exe -> re-check -> re-run)
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let pulled_src = std::fs::read_to_string(&pulled).unwrap();
+    assert!(
+        pulled_src.contains("proc_exec "),
+        "pulled source should contain canonical proc_exec: {pulled_src}"
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout) == "INHERITED_OK\n1\n",
+        "pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

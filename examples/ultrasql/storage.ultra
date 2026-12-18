@@ -1,0 +1,648 @@
+# Columnar storage engine, ACID transaction undo/rollback, WAL persistence, & output formatting.
+
+io sql_lower_byte (c) -> i64
+  if c >= 'A' && c <= 'Z' then c + 32 else c end
+
+io sql_lower_into (dst, p, l)
+  bytes_clear dst
+  for i 0 l
+    c = ptr_read_u8 p i
+    if c >= 'A' && c <= 'Z'
+      bytes_push_u8 dst (c + 32)
+    else
+      bytes_push_u8 dst c
+    end
+  end
+
+# Strict integer parse check (optional leading/trailing spaces, optional +/-, digits).
+# Returns 1 if strict integer (value written to out_val[0]), else 0.
+io sql_try_parse_i64 (p, l, out_val:i64[]) -> i64
+  i = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c != ' ' && c != '\t' && c != '\r' && c != '\n'; break; end
+    i += 1
+  end
+  if i >= l; return 0; end
+  neg = 0
+  c0 = ptr_read_u8 p i
+  if c0 == '-'
+    neg = 1; i += 1
+  elif c0 == '+'
+    i += 1
+  end
+  digits = 0
+  val = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'; break; end
+    val = val * 10 + (c - '0')
+    digits += 1
+    i += 1
+  end
+  if digits == 0 || digits > 18; return 0; end
+  while i < l
+    c = ptr_read_u8 p i
+    if c != ' ' && c != '\t' && c != '\r' && c != '\n'; return 0; end
+    i += 1
+  end
+  out_val[0] = if neg != 0 then 0 - val else val end
+  1
+
+# Leading integer parse (SQLite text-to-integer coercion for arithmetic/truthiness).
+io sql_coerce_i64 (p, l) -> i64
+  i = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c != ' ' && c != '\t' && c != '\r' && c != '\n'; break; end
+    i += 1
+  end
+  if i >= l; return 0; end
+  neg = 0
+  c0 = ptr_read_u8 p i
+  if c0 == '-'
+    neg = 1; i += 1
+  elif c0 == '+'
+    i += 1
+  end
+  val = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'; break; end
+    val = val * 10 + (c - '0')
+    i += 1
+  end
+  if neg != 0 then 0 - val else val end
+
+io db_init (db:SqlDb)
+  db.tbl_map = map_new
+  db.tbl_ptrs = vec_new 16
+  db.in_tx = 0
+  db.has_wal = 0
+  db.wal_path_p = 0
+  db.wal_path_l = 0
+  db.wal_pending = bytes_new 4096
+  db.replaying = 0
+  db.csv_mode = 0
+  db.out_buf = bytes_new 65536
+  db.err_buf = bytes_new 256
+  db.has_err = 0
+  db.snap_ntables = 0
+  db.undo_kind = vec_new 64
+  db.undo_tid = vec_new 64
+  db.undo_col = vec_new 64
+  db.undo_row = vec_new 64
+  db.undo_null = vec_new 64
+  db.undo_ival = vec_new 64
+  db.undo_slen = vec_new 64
+  db.tmp_key = bytes_new 256
+  db.tmp_buf = bytes_new 256
+
+io db_set_err (db:SqlDb, p, l)
+  bytes_clear db.err_buf
+  bytes_push db.err_buf "ultrasql: error: " 17
+  if l > 0
+    bytes_push db.err_buf p l
+  end
+  bytes_push_u8 db.err_buf '\n'
+  db.has_err = 1
+  EXEC_ERR
+
+io db_flush_out (db:SqlDb)
+  ol = bytes_len db.out_buf
+  if ol > 0
+    io_write 1 (bytes_ptr db.out_buf) ol
+    bytes_clear db.out_buf
+  end
+
+io db_flush_if_full (db:SqlDb)
+  if (bytes_len db.out_buf) >= 65536
+    io_write 1 (bytes_ptr db.out_buf) (bytes_len db.out_buf)
+    bytes_clear db.out_buf
+  end
+
+io db_wal_record (db:SqlDb, stmt_p, stmt_l) -> i64
+  if db.has_wal == 0 || db.replaying != 0 || stmt_l <= 0
+    return 0
+  end
+  if db.in_tx != 0
+    bytes_push db.wal_pending stmt_p stmt_l
+    bytes_push_u8 db.wal_pending ';'
+    bytes_push_u8 db.wal_pending '\n'
+    TX_MUTATE
+    0
+  else
+    bytes_clear db.tmp_buf
+    bytes_push db.tmp_buf stmt_p stmt_l
+    bytes_push_u8 db.tmp_buf ';'
+    bytes_push_u8 db.tmp_buf '\n'
+    rc = file_append db.wal_path_p db.wal_path_l (bytes_ptr db.tmp_buf) (bytes_len db.tmp_buf)
+    if rc != 0
+      db_set_err db "failed to append WAL" 20
+      return 1
+    end
+    0
+  end
+
+io col_create (name_p, name_l, col_type, is_pk) -> i64
+  c = alloc SqlCol
+  c.name_buf = bytes_new (name_l + 8)
+  sql_lower_into c.name_buf name_p name_l
+  c.col_type = col_type
+  c.is_pk = is_pk
+  c.has_nulls = 0
+  c.nulls = vec_new 64
+  c.ivals = vec_new (if col_type == 0 then 64 else 1 end)
+  c.soffs = vec_new (if col_type == 1 then 64 else 1 end)
+  c.slens = vec_new (if col_type == 1 then 64 else 1 end)
+  c.arena = bytes_new (if col_type == 1 then 1024 else 16 end)
+  c
+
+io tbl_find (db:SqlDb, name_p, name_l) -> i64
+  sql_lower_into db.tmp_key name_p name_l
+  map_get_i64 db.tbl_map (bytes_ptr db.tmp_key) (bytes_len db.tmp_key) -1
+
+io tbl_create (db:SqlDb, name_p, name_l) -> i64
+  t = alloc SqlTable
+  t.name_buf = bytes_new (name_l + 8)
+  sql_lower_into t.name_buf name_p name_l
+  t.ncols = 0
+  t.nrows = 0
+  t.del_count = 0
+  t.dropped = 0
+  t.snap_nrows = 0
+  t.snap_del_count = 0
+  t.col_map = map_new
+  t.col_ptrs = vec_new 16
+  t.row_del = vec_new 64
+  t.pk_col = -1
+  tid = vec_len db.tbl_ptrs
+  vec_push db.tbl_ptrs t
+  map_set_i64 db.tbl_map (bytes_ptr t.name_buf) (bytes_len t.name_buf) tid
+  tid
+
+io tbl_add_col (t:SqlTable, name_p, name_l, col_type, is_pk) -> i64
+  c:SqlCol = col_create name_p name_l col_type is_pk
+  ci = t.ncols
+  vec_push t.col_ptrs c
+  map_set_i64 t.col_map (bytes_ptr c.name_buf) (bytes_len c.name_buf) ci
+  t.ncols = ci + 1
+  if is_pk != 0
+    t.pk_col = ci
+  end
+  ci
+
+io tbl_find_col (db:SqlDb, t:SqlTable, name_p, name_l) -> i64
+  sql_lower_into db.tmp_key name_p name_l
+  map_get_i64 t.col_map (bytes_ptr db.tmp_key) (bytes_len db.tmp_key) -1
+
+io tbl_drop (db:SqlDb, tid)
+  t:SqlTable = vec_get db.tbl_ptrs tid
+  map_del db.tbl_map (bytes_ptr t.name_buf) (bytes_len t.name_buf)
+  t.dropped = 1
+  if db.in_tx != 0 && tid < db.snap_ntables
+    vec_push db.undo_kind 3
+    vec_push db.undo_tid tid
+    vec_push db.undo_col 0
+    vec_push db.undo_row 0
+    vec_push db.undo_null 0
+    vec_push db.undo_ival 0
+    vec_push db.undo_slen 0
+    TX_MUTATE
+  end
+
+# Ensure `c.nulls` is materialized up to `target_len` when transitioning `has_nulls` 0 -> 1.
+io col_ensure_nulls (c:SqlCol, target_len)
+  cur = vec_len c.nulls
+  while cur < target_len
+    vec_push c.nulls 0
+    cur += 1
+  end
+  c.has_nulls = 1
+
+# Columnar cell append operations (zero per-cell heap allocations!).
+io col_push_null (c:SqlCol)
+  if c.has_nulls == 0
+    n = if c.col_type == 0 then vec_len c.ivals else vec_len c.soffs end
+    col_ensure_nulls c n
+  end
+  vec_push c.nulls 1
+  if c.col_type == 0
+    vec_push c.ivals 0
+  else
+    vec_push c.soffs 0
+    vec_push c.slens 0
+  end
+
+io col_push_int (c:SqlCol, v)
+  if c.has_nulls != 0
+    vec_push c.nulls 0
+  end
+  if c.col_type == 0
+    vec_push c.ivals v
+  else
+    off = bytes_len c.arena
+    bytes_push_i64 c.arena v
+    ln = (bytes_len c.arena) - off
+    vec_push c.soffs off
+    vec_push c.slens ln
+  end
+
+io col_push_text (c:SqlCol, p, l)
+  if c.col_type == 1
+    if c.has_nulls != 0
+      vec_push c.nulls 0
+    end
+    off = bytes_len c.arena
+    if l > 0
+      bytes_push c.arena p l
+    end
+    vec_push c.soffs off
+    vec_push c.slens l
+  else
+    # INT column receiving text: coerce if strict integer, else store in arena with tag=2
+    iv = array i64 1
+    if (sql_try_parse_i64 p l iv) != 0
+      if c.has_nulls != 0
+        vec_push c.nulls 0
+      end
+      vec_push c.ivals iv[0]
+    else
+      r = vec_len c.ivals
+      if c.has_nulls == 0
+        col_ensure_nulls c r
+      end
+      vec_push c.nulls 2
+      vec_push c.ivals 0
+      while (vec_len c.soffs) < r
+        vec_push c.soffs 0
+        vec_push c.slens 0
+      end
+      off = bytes_len c.arena
+      if l > 0
+        bytes_push c.arena p l
+      end
+      vec_push c.soffs off
+      vec_push c.slens l
+    end
+  end
+
+# Record undo entry for pre-existing cell before mutating it inside a transaction.
+io undo_log_cell (db:SqlDb, tid, ci, c:SqlCol, r)
+  old_n = if c.has_nulls != 0 then vec_get c.nulls r else 0 end
+  vec_push db.undo_kind 1
+  vec_push db.undo_tid tid
+  vec_push db.undo_col ci
+  vec_push db.undo_row r
+  vec_push db.undo_null old_n
+  if c.col_type == 0 && old_n != 2
+    vec_push db.undo_ival (vec_get c.ivals r)
+    vec_push db.undo_slen 0
+  else
+    if r < (vec_len c.soffs)
+      vec_push db.undo_ival (vec_get c.soffs r)
+      vec_push db.undo_slen (vec_get c.slens r)
+    else
+      vec_push db.undo_ival 0
+      vec_push db.undo_slen 0
+    end
+  end
+  TX_MUTATE
+
+io col_set_cell (db:SqlDb, tid, ci, t:SqlTable, c:SqlCol, r, tag, ival, tp, tl)
+  if db.in_tx != 0 && r < t.snap_nrows
+    undo_log_cell db tid ci c r
+  end
+  if tag == 0
+    if c.has_nulls == 0
+      col_ensure_nulls c t.nrows
+    end
+    vec_set c.nulls r 1
+  elif tag == 1
+    if c.has_nulls != 0
+      vec_set c.nulls r 0
+    end
+    if c.col_type == 0
+      vec_set c.ivals r ival
+    else
+      off = bytes_len c.arena
+      bytes_push_i64 c.arena ival
+      ln = (bytes_len c.arena) - off
+      vec_set c.soffs r off
+      vec_set c.slens r ln
+    end
+  else
+    # tag == 2 (TEXT)
+    if c.col_type == 1
+      if c.has_nulls != 0
+        vec_set c.nulls r 0
+      end
+      off = bytes_len c.arena
+      if tl > 0
+        bytes_push c.arena tp tl
+      end
+      vec_set c.soffs r off
+      vec_set c.slens r tl
+    else
+      iv = array i64 1
+      if (sql_try_parse_i64 tp tl iv) != 0
+        if c.has_nulls != 0
+          vec_set c.nulls r 0
+        end
+        vec_set c.ivals r iv[0]
+      else
+        if c.has_nulls == 0
+          col_ensure_nulls c t.nrows
+        end
+        vec_set c.nulls r 2
+        while (vec_len c.soffs) <= r
+          vec_push c.soffs 0
+          vec_push c.slens 0
+        end
+        off = bytes_len c.arena
+        if tl > 0
+          bytes_push c.arena tp tl
+        end
+        vec_set c.soffs r off
+        vec_set c.slens r tl
+      end
+    end
+  end
+
+io tbl_delete_row (db:SqlDb, tid, t:SqlTable, r)
+  if db.in_tx != 0 && r < t.snap_nrows
+    vec_push db.undo_kind 2
+    vec_push db.undo_tid tid
+    vec_push db.undo_col 0
+    vec_push db.undo_row r
+    vec_push db.undo_null 0
+    vec_push db.undo_ival 0
+    vec_push db.undo_slen 0
+    TX_MUTATE
+  end
+  while (vec_len t.row_del) < t.nrows
+    vec_push t.row_del 0
+  end
+  vec_set t.row_del r 1
+  t.del_count += 1
+
+io db_clear_undo (db:SqlDb)
+  vec_trunc db.undo_kind 0
+  vec_trunc db.undo_tid 0
+  vec_trunc db.undo_col 0
+  vec_trunc db.undo_row 0
+  vec_trunc db.undo_null 0
+  vec_trunc db.undo_ival 0
+  vec_trunc db.undo_slen 0
+
+io db_begin (db:SqlDb) -> i64
+  if db.in_tx != 0
+    db_set_err db "cannot start a transaction within a transaction" 47
+    return 1
+  end
+  db.in_tx = 1
+  nt = vec_len db.tbl_ptrs
+  db.snap_ntables = nt
+  for tid 0 nt
+    t:SqlTable = vec_get db.tbl_ptrs tid
+    if t != 0
+      t.snap_nrows = t.nrows
+      t.snap_del_count = t.del_count
+    end
+  end
+  db_clear_undo db
+  bytes_clear db.wal_pending
+  TX_BEGIN
+  0
+
+io db_commit (db:SqlDb) -> i64
+  if db.in_tx == 0
+    db_set_err db "cannot commit - no transaction is active" 40
+    return 1
+  end
+  if db.has_wal != 0 && db.replaying == 0 && (bytes_len db.wal_pending) > 0
+    rc = file_append db.wal_path_p db.wal_path_l (bytes_ptr db.wal_pending) (bytes_len db.wal_pending)
+    if rc != 0
+      db_set_err db "failed to commit WAL" 20
+      return 1
+    end
+  end
+  bytes_clear db.wal_pending
+  db_clear_undo db
+  db.in_tx = 0
+  TX_COMMIT
+  0
+
+io db_rollback (db:SqlDb) -> i64
+  if db.in_tx == 0
+    db_set_err db "cannot rollback - no transaction is active" 42
+    return 1
+  end
+  # 1. Remove tables created during this transaction
+  nt = vec_len db.tbl_ptrs
+  sn_t = db.snap_ntables
+  for tid sn_t nt
+    t:SqlTable = vec_get db.tbl_ptrs tid
+    if t != 0 && t.dropped == 0
+      map_del db.tbl_map (bytes_ptr t.name_buf) (bytes_len t.name_buf)
+      t.dropped = 1
+    end
+  end
+  vec_trunc db.tbl_ptrs sn_t
+
+  # 2. Truncate rows appended to pre-existing tables
+  for tid 0 sn_t
+    t:SqlTable = vec_get db.tbl_ptrs tid
+    if t != 0 && t.nrows > t.snap_nrows
+      sn = t.snap_nrows
+      t.nrows = sn
+      if (vec_len t.row_del) > sn
+        vec_trunc t.row_del sn
+      end
+      for ci 0 t.ncols
+        c:SqlCol = vec_get t.col_ptrs ci
+        if (vec_len c.nulls) > sn
+          vec_trunc c.nulls sn
+        end
+        if c.col_type == 0
+          vec_trunc c.ivals sn
+          if (vec_len c.soffs) > sn
+            vec_trunc c.soffs sn
+            vec_trunc c.slens sn
+          end
+        else
+          vec_trunc c.soffs sn
+          vec_trunc c.slens sn
+        end
+      end
+    end
+  end
+
+  # 3. Replay undo log in reverse order
+  nu = vec_len db.undo_kind
+  i = nu - 1
+  while i >= 0
+    k = vec_get db.undo_kind i
+    tid = vec_get db.undo_tid i
+    t:SqlTable = vec_get db.tbl_ptrs tid
+    if k == 1
+      ci = vec_get db.undo_col i
+      r = vec_get db.undo_row i
+      on = vec_get db.undo_null i
+      oi = vec_get db.undo_ival i
+      ol = vec_get db.undo_slen i
+      c:SqlCol = vec_get t.col_ptrs ci
+      if c.has_nulls != 0 && r < (vec_len c.nulls)
+        vec_set c.nulls r on
+      end
+      if c.col_type == 0 && on != 2
+        vec_set c.ivals r oi
+      else
+        if r < (vec_len c.soffs)
+          vec_set c.soffs r oi
+          vec_set c.slens r ol
+        end
+      end
+    elif k == 2
+      r = vec_get db.undo_row i
+      if r < (vec_len t.row_del)
+        vec_set t.row_del r 0
+      end
+    elif k == 3
+      t.dropped = 0
+      map_set_i64 db.tbl_map (bytes_ptr t.name_buf) (bytes_len t.name_buf) tid
+    end
+    i -= 1
+  end
+
+  # 4. Restore exact del_count for pre-existing tables
+  for tid 0 sn_t
+    t:SqlTable = vec_get db.tbl_ptrs tid
+    if t != 0
+      t.del_count = t.snap_del_count
+    end
+  end
+
+  bytes_clear db.wal_pending
+  db_clear_undo db
+  db.in_tx = 0
+  TX_ROLLBACK
+  0
+
+# Format exact decimal AVG(sum / cnt) matching sqlite3 `%.15g` (always `.0` for exact ints).
+io sql_fmt_avg (out, sum_v, cnt_v)
+  if cnt_v <= 0
+    return
+  end
+  if sum_v == 0
+    bytes_push out "0.0" 3
+    return
+  end
+  neg = 0
+  asum = sum_v
+  if sum_v < 0
+    neg = 1
+    asum = 0 - sum_v
+  end
+  q = asum / cnt_v
+  r = asum % cnt_v
+  if r == 0
+    if neg != 0; bytes_push_u8 out '-'; end
+    bytes_push_i64 out q
+    bytes_push out ".0" 2
+    return
+  end
+  # Count integer digits for 15 significant-digit budget
+  idig = 0
+  tmp = q
+  while tmp > 0
+    idig += 1
+    tmp = tmp / 10
+  end
+  sig = idig
+  digs = array u8 24
+  nd = 0
+  while r > 0 && sig < 15 && nd < 20
+    r = r * 10
+    d = r / cnt_v
+    r = r % cnt_v
+    digs[nd] = d
+    nd += 1
+    if sig > 0 || d != 0
+      sig += 1
+    end
+  end
+  # Half-up rounding of last digit
+  if r * 2 >= cnt_v
+    j = nd - 1
+    carry = 1
+    while j >= 0 && carry != 0
+      nv = digs[j] + 1
+      if nv == 10
+        digs[j] = 0
+      else
+        digs[j] = nv
+        carry = 0
+      end
+      j -= 1
+    end
+    if carry != 0
+      q += 1
+    end
+  end
+  while nd > 0 && digs[nd - 1] == 0
+    nd -= 1
+  end
+  if neg != 0; bytes_push_u8 out '-'; end
+  bytes_push_i64 out q
+  bytes_push_u8 out '.'
+  if nd == 0
+    bytes_push_u8 out '0'
+  else
+    for j 0 nd
+      bytes_push_u8 out ('0' + digs[j])
+    end
+  end
+
+# Emit one formatted field to `db.out_buf` in list (`|`) or CSV (`,`) mode.
+io db_emit_field (db:SqlDb, tag, ival, ptr, len)
+  out = db.out_buf
+  if tag == 0
+    # NULL -> empty
+    return
+  elif tag == 1
+    bytes_push_i64 out ival
+  elif tag == 3
+    sql_fmt_avg out ival len
+  else
+    # TEXT
+    if db.csv_mode == 0
+      if len > 0
+        bytes_push out ptr len
+      end
+    else
+      if len == 0
+        return
+      end
+      hit = mem_find_class ptr len SQL_CSV_QUOTE_LUT
+      if hit < 0
+        bytes_push out ptr len
+      else
+        bytes_push_u8 out '"'
+        pos = 0
+        while pos < len
+          q = mem_find_u8 (ptr + pos) (len - pos) '"'
+          if q < 0
+            bytes_push out (ptr + pos) (len - pos)
+            break
+          end
+          if q > 0
+            bytes_push out (ptr + pos) q
+          end
+          bytes_push out "\"\"" 2
+          pos = pos + q + 1
+        end
+        bytes_push_u8 out '"'
+      end
+    end
+  end

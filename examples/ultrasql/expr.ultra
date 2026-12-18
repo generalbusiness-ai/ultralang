@@ -1,0 +1,726 @@
+# Expression AST, SQL LIKE matcher, column/aggregate resolver, and fast evaluator.
+
+io ast_init (ast:SqlAst)
+  ast.op = vec_new 128
+  ast.a = vec_new 128
+  ast.b = vec_new 128
+  ast.c = vec_new 128
+  ast.d = vec_new 128
+  ast.elems = vec_new 64
+  ast.sbuf = bytes_new 512
+
+io ast_clear (ast:SqlAst)
+  vec_trunc ast.op 0
+  vec_trunc ast.a 0
+  vec_trunc ast.b 0
+  vec_trunc ast.c 0
+  vec_trunc ast.d 0
+  vec_trunc ast.elems 0
+  bytes_clear ast.sbuf
+
+io ast_mk (ast:SqlAst, op, va, vb, vc, vd) -> i64
+  id = vec_len ast.op
+  vec_push ast.op op
+  vec_push ast.a va
+  vec_push ast.b vb
+  vec_push ast.c vc
+  vec_push ast.d vd
+  id
+
+io ast_intern (ast:SqlAst, p, l) -> i64
+  off = bytes_len ast.sbuf
+  if l > 0
+    bytes_push ast.sbuf p l
+  end
+  off
+
+io query_init (q:SqlQuery)
+  q.distinct = 0
+  q.sel_exprs = vec_new 16
+  q.sel_alias_off = vec_new 16
+  q.sel_alias_len = vec_new 16
+  q.from_tids = vec_new 8
+  q.from_alias_off = vec_new 8
+  q.from_alias_len = vec_new 8
+  q.join_on = vec_new 8
+  q.where_expr = -1
+  q.group_exprs = vec_new 8
+  q.having_expr = -1
+  q.order_exprs = vec_new 8
+  q.order_desc = vec_new 8
+  q.has_limit = 0
+  q.limit_val = 0
+  q.offset_val = 0
+  q.has_agg = 0
+  q.agg_kinds = vec_new 16
+  q.agg_args = vec_new 16
+
+io query_clear (q:SqlQuery)
+  q.distinct = 0
+  vec_trunc q.sel_exprs 0
+  vec_trunc q.sel_alias_off 0
+  vec_trunc q.sel_alias_len 0
+  vec_trunc q.from_tids 0
+  vec_trunc q.from_alias_off 0
+  vec_trunc q.from_alias_len 0
+  vec_trunc q.join_on 0
+  q.where_expr = -1
+  vec_trunc q.group_exprs 0
+  q.having_expr = -1
+  vec_trunc q.order_exprs 0
+  vec_trunc q.order_desc 0
+  q.has_limit = 0
+  q.limit_val = 0
+  q.offset_val = 0
+  q.has_agg = 0
+  vec_trunc q.agg_kinds 0
+  vec_trunc q.agg_args 0
+
+io ctx_init (ctx:SqlCtx, db:SqlDb, ast:SqlAst, q:SqlQuery)
+  ctx.db = db
+  ctx.ast = ast
+  ctx.q = q
+  ctx.tbl_ptrs = vec_new 8
+  ctx.cur_rows = vec_new 8
+  ctx.is_agg_mode = 0
+  ctx.cur_gid = 0
+  ctx.grp_cnt = vec_new 16
+  ctx.grp_sum = vec_new 16
+  ctx.grp_has = vec_new 16
+  ctx.grp_min_i = vec_new 16
+  ctx.grp_min_l = vec_new 16
+  ctx.grp_max_i = vec_new 16
+  ctx.grp_max_l = vec_new 16
+  ctx.grp_agg_is_txt = vec_new 16
+  ctx.grp_txt_arena = bytes_new 1024
+  ctx.grp_rep_rows = vec_new 8
+  ctx.rv_tag = 0
+  ctx.rv_ival = 0
+  ctx.rv_ptr = 0
+  ctx.rv_len = 0
+  ctx.rv_in_tmp = 0
+  ctx.str_tmp = bytes_new 1024
+
+io ctx_real_ptr (ctx:SqlCtx, in_tmp, p) -> i64
+  if in_tmp != 0
+    (bytes_ptr ctx.str_tmp) + p
+  else
+    p
+  end
+
+# SQLite LIKE: ASCII case-insensitive match with `%` (0+ chars) and `_` (any 1 char).
+io sql_like_match (sp, sl, pp, pl) -> i64
+  si = 0
+  pi = 0
+  star_p = -1
+  star_s = 0
+  while si < sl
+    if pi < pl
+      pc = ptr_read_u8 pp pi
+      if pc == '%'
+        star_p = pi
+        star_s = si
+        pi += 1
+        continue
+      end
+      if pc == '_'
+        si += 1
+        pi += 1
+        continue
+      end
+      sc = ptr_read_u8 sp si
+      if sc >= 'A' && sc <= 'Z'; sc += 32; end
+      if pc >= 'A' && pc <= 'Z'; pc += 32; end
+      if sc == pc
+        si += 1
+        pi += 1
+        continue
+      end
+    end
+    if star_p >= 0
+      star_s += 1
+      si = star_s
+      pi = star_p + 1
+    else
+      return 0
+    end
+  end
+  while pi < pl && (ptr_read_u8 pp pi) == '%'
+    pi += 1
+  end
+  if pi == pl then 1 else 0 end
+
+# Compare two SQL values (NULL < INT/AVG < TEXT). Returns -1, 0, or 1.
+io sql_cmp_vals (t1, i1, p1, l1, t2, i2, p2, l2) -> i64
+  if t1 == 0 && t2 == 0
+    return 0
+  elif t1 == 0
+    return -1
+  elif t2 == 0
+    return 1
+  end
+  if t1 == 1 && t2 == 1
+    if i1 < i2 then -1 elif i1 > i2 then 1 else 0 end
+  elif t1 == 2 && t2 == 2
+    c = mem_cmp p1 l1 p2 l2
+    if c < 0 then -1 elif c > 0 then 1 else 0 end
+  elif t1 == 3 && t2 == 1
+    rhs = i2 * l1
+    if i1 < rhs then -1 elif i1 > rhs then 1 else 0 end
+  elif t1 == 1 && t2 == 3
+    lhs = i1 * l2
+    if lhs < i2 then -1 elif lhs > i2 then 1 else 0 end
+  elif t1 == 3 && t2 == 3
+    lhs = i1 * l2
+    rhs = i2 * l1
+    if lhs < rhs then -1 elif lhs > rhs then 1 else 0 end
+  elif t1 == 2
+    1
+  else
+    -1
+  end
+
+# SQLite truthiness of evaluated value in `ctx.rv_*`.
+io ctx_is_truthy (ctx:SqlCtx) -> i64
+  t = ctx.rv_tag
+  if t == 0
+    0
+  elif t == 1
+    if ctx.rv_ival != 0 then 1 else 0 end
+  elif t == 3
+    if ctx.rv_ival != 0 then 1 else 0 end
+  else
+    p = ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr
+    if (sql_coerce_i64 p ctx.rv_len) != 0 then 1 else 0 end
+  end
+
+# Read a cell from `(t:SqlTable, ci, row)` into `ctx.rv_*`.
+io ctx_read_cell (ctx:SqlCtx, t:SqlTable, ci, row)
+  if row < 0 || row >= t.nrows
+    ctx.rv_tag = 0
+    ctx.rv_ival = 0
+    ctx.rv_ptr = 0
+    ctx.rv_len = 0
+    ctx.rv_in_tmp = 0
+    return
+  end
+  c:SqlCol = vec_get t.col_ptrs ci
+  if c.has_nulls != 0
+    nf = vec_get c.nulls row
+    if nf == 1
+      ctx.rv_tag = 0
+      ctx.rv_ival = 0
+      ctx.rv_ptr = 0
+      ctx.rv_len = 0
+      ctx.rv_in_tmp = 0
+      return
+    elif nf == 2
+      ctx.rv_tag = 2
+      ctx.rv_ival = 0
+      ctx.rv_ptr = (bytes_ptr c.arena) + (vec_get c.soffs row)
+      ctx.rv_len = vec_get c.slens row
+      ctx.rv_in_tmp = 0
+      return
+    end
+  end
+  if c.col_type == 0
+    ctx.rv_tag = 1
+    ctx.rv_ival = vec_get c.ivals row
+    ctx.rv_ptr = 0
+    ctx.rv_len = 0
+    ctx.rv_in_tmp = 0
+  else
+    ctx.rv_tag = 2
+    ctx.rv_ival = 0
+    ctx.rv_ptr = (bytes_ptr c.arena) + (vec_get c.soffs row)
+    ctx.rv_len = vec_get c.slens row
+    ctx.rv_in_tmp = 0
+  end
+
+# Resolve a single `EX_COL` node against `q.from_tids` / `q.from_alias_*` (and optionally SELECT aliases).
+# Returns 0 on success, 1 on error.
+io resolve_col_ref (db:SqlDb, ast:SqlAst, q:SqlQuery, nid, allow_alias) -> i64
+  sb = bytes_ptr ast.sbuf
+  toff = vec_get ast.a nid
+  tlen = vec_get ast.b nid
+  coff = vec_get ast.c nid
+  clen = vec_get ast.d nid
+  cp = sb + coff
+
+  # If unqualified and aliases allowed (HAVING / ORDER BY), check SELECT aliases first
+  if toff < 0 && allow_alias != 0
+    nsel = vec_len q.sel_exprs
+    for i 0 nsel
+      ao = vec_get q.sel_alias_off i
+      al = vec_get q.sel_alias_len i
+      if ao >= 0 && al == clen && (mem_cmp_ci (sb + ao) al cp clen) == 0
+        # Copy the resolved SELECT expression node directly into `nid`
+        src_nid = vec_get q.sel_exprs i
+        vec_set ast.op nid (vec_get ast.op src_nid)
+        vec_set ast.a nid (vec_get ast.a src_nid)
+        vec_set ast.b nid (vec_get ast.b src_nid)
+        vec_set ast.c nid (vec_get ast.c src_nid)
+        vec_set ast.d nid (vec_get ast.d src_nid)
+        return 0
+      end
+    end
+  end
+
+  nfrom = vec_len q.from_tids
+  found_src = -1
+  found_ci = -1
+  found_ty = 0
+
+  if toff >= 0
+    tp = sb + toff
+    for si 0 nfrom
+      ao = vec_get q.from_alias_off si
+      al = vec_get q.from_alias_len si
+      tid = vec_get q.from_tids si
+      t:SqlTable = vec_get db.tbl_ptrs tid
+      matched = 0
+      if ao >= 0 && al == tlen && (mem_cmp_ci (sb + ao) al tp tlen) == 0
+        matched = 1
+      elif (bytes_len t.name_buf) == tlen && (mem_cmp_ci (bytes_ptr t.name_buf) (bytes_len t.name_buf) tp tlen) == 0
+        matched = 1
+      end
+      if matched != 0
+        ci = tbl_find_col db t cp clen
+        if ci >= 0
+          found_src = si
+          found_ci = ci
+          c:SqlCol = vec_get t.col_ptrs ci
+          found_ty = c.col_type
+          break
+        end
+      end
+    end
+  else
+    for si 0 nfrom
+      tid = vec_get q.from_tids si
+      t:SqlTable = vec_get db.tbl_ptrs tid
+      ci = tbl_find_col db t cp clen
+      if ci >= 0
+        found_src = si
+        found_ci = ci
+        c:SqlCol = vec_get t.col_ptrs ci
+        found_ty = c.col_type
+        break
+      end
+    end
+  end
+
+  if found_src < 0
+    db_set_err db "no such column" 14
+    return 1
+  end
+
+  vec_set ast.op nid 5
+  vec_set ast.a nid found_src
+  vec_set ast.b nid found_ci
+  vec_set ast.c nid found_ty
+  vec_set ast.d nid 0
+  0
+
+# Recursively resolve column references and register aggregate slots in an AST subtree.
+io resolve_expr (db:SqlDb, ast:SqlAst, q:SqlQuery, nid, allow_alias, allow_agg) -> i64
+  if nid < 0; return 0; end
+  op = vec_get ast.op nid
+  if op == 1 || op == 2 || op == 3 || op == 5
+    return 0
+  elif op == 4
+    return resolve_col_ref db ast q nid allow_alias
+  elif op == 6
+    return resolve_expr db ast q (vec_get ast.a nid) allow_alias allow_agg
+  elif op == 7
+    if (resolve_expr db ast q (vec_get ast.a nid) allow_alias allow_agg) != 0; return 1; end
+    return resolve_expr db ast q (vec_get ast.b nid) allow_alias allow_agg
+  elif op == 8
+    if (resolve_expr db ast q (vec_get ast.a nid) allow_alias allow_agg) != 0; return 1; end
+    st = vec_get ast.b nid
+    cnt = vec_get ast.c nid
+    for i 0 cnt
+      if (resolve_expr db ast q (vec_get ast.elems (st + i)) allow_alias allow_agg) != 0; return 1; end
+    end
+    return 0
+  elif op == 9
+    if allow_agg == 0
+      db_set_err db "misuse of aggregate function" 28
+      return 1
+    end
+    q.has_agg = 1
+    arg = vec_get ast.b nid
+    if arg >= 0
+      if (resolve_expr db ast q arg 0 0) != 0; return 1; end
+    end
+    slot = vec_len q.agg_kinds
+    vec_push q.agg_kinds (vec_get ast.a nid)
+    vec_push q.agg_args arg
+    vec_set ast.c nid slot
+    return 0
+  end
+  0
+
+# Fast-path boolean WHERE evaluator: short-circuits AND/OR and evaluates direct
+# `INT_COL <cmp> INT_LIT` predicates with zero `ctx.rv_*` overhead!
+io eval_where_fast (ctx:SqlCtx, nid) -> i64
+  ast:SqlAst = ctx.ast
+  op = vec_get ast.op nid
+  if op == 7
+    bop = vec_get ast.c nid
+    lhs = vec_get ast.a nid
+    rhs = vec_get ast.b nid
+    if bop == 12
+      # AND: short-circuit directly!
+      if (eval_where_fast ctx lhs) == 0; return 0; end
+      return eval_where_fast ctx rhs
+    elif bop == 13
+      # OR: short-circuit directly!
+      if (eval_where_fast ctx lhs) != 0; return 1; end
+      return eval_where_fast ctx rhs
+    elif bop >= 6 && bop <= 11
+      # Fast path: EX_COL_RES(INT, no nulls) <cmp> EX_INT
+      if (vec_get ast.op lhs) == 5 && (vec_get ast.c lhs) == 0 && (vec_get ast.op rhs) == 2
+        src = vec_get ast.a lhs
+        t:SqlTable = vec_get ctx.tbl_ptrs src
+        c:SqlCol = vec_get t.col_ptrs (vec_get ast.b lhs)
+        if c.has_nulls == 0
+          lv = vec_get c.ivals (vec_get ctx.cur_rows src)
+          rv = vec_get ast.a rhs
+          if bop == 6; return if lv == rv then 1 else 0 end
+          elif bop == 7; return if lv != rv then 1 else 0 end
+          elif bop == 8; return if lv < rv then 1 else 0 end
+          elif bop == 9; return if lv <= rv then 1 else 0 end
+          elif bop == 10; return if lv > rv then 1 else 0 end
+          else; return if lv >= rv then 1 else 0 end
+          end
+        end
+      end
+    end
+  end
+  eval_expr ctx nid
+  ctx_is_truthy ctx
+
+# Evaluate resolved expression AST node `nid` into `ctx.rv_*`.
+io eval_expr (ctx:SqlCtx, nid)
+  ast:SqlAst = ctx.ast
+  op = vec_get ast.op nid
+  if op == 1
+    # EX_NULL
+    ctx.rv_tag = 0
+    ctx.rv_ival = 0
+    ctx.rv_ptr = 0
+    ctx.rv_len = 0
+    ctx.rv_in_tmp = 0
+    return
+  elif op == 2
+    # EX_INT
+    ctx.rv_tag = 1
+    ctx.rv_ival = vec_get ast.a nid
+    ctx.rv_ptr = 0
+    ctx.rv_len = 0
+    ctx.rv_in_tmp = 0
+    return
+  elif op == 3
+    # EX_STR
+    ctx.rv_tag = 2
+    ctx.rv_ival = 0
+    ctx.rv_ptr = (bytes_ptr ast.sbuf) + (vec_get ast.a nid)
+    ctx.rv_len = vec_get ast.b nid
+    ctx.rv_in_tmp = 0
+    return
+  elif op == 5
+    # EX_COL_RES
+    src = vec_get ast.a nid
+    ci = vec_get ast.b nid
+    t:SqlTable = vec_get ctx.tbl_ptrs src
+    row = if ctx.is_agg_mode != 0 then vec_get (vec_get ctx.grp_rep_rows src) ctx.cur_gid else vec_get ctx.cur_rows src end
+    ctx_read_cell ctx t ci row
+    return
+  elif op == 9
+    # EX_AGG (only evaluated in post-agg mode!)
+    kind = vec_get ast.a nid
+    slot = vec_get ast.c nid
+    gid = ctx.cur_gid
+    cnt_v = vec_get (vec_get ctx.grp_cnt slot) gid
+    if kind == 1 || kind == 2
+      # COUNT(*) or COUNT(col)
+      ctx.rv_tag = 1
+      ctx.rv_ival = cnt_v
+      ctx.rv_ptr = 0
+      ctx.rv_len = 0
+      ctx.rv_in_tmp = 0
+    elif kind == 3
+      # SUM(col)
+      if cnt_v == 0
+        ctx.rv_tag = 0
+      else
+        ctx.rv_tag = 1
+        ctx.rv_ival = vec_get (vec_get ctx.grp_sum slot) gid
+      end
+      ctx.rv_ptr = 0
+      ctx.rv_len = 0
+      ctx.rv_in_tmp = 0
+    elif kind == 6
+      # AVG(col)
+      if cnt_v == 0
+        ctx.rv_tag = 0
+        ctx.rv_ival = 0
+        ctx.rv_len = 0
+      else
+        ctx.rv_tag = 3
+        ctx.rv_ival = vec_get (vec_get ctx.grp_sum slot) gid
+        ctx.rv_len = cnt_v
+      end
+      ctx.rv_ptr = 0
+      ctx.rv_in_tmp = 0
+    else
+      # MIN (4) or MAX (5)
+      has_v = vec_get (vec_get ctx.grp_has slot) gid
+      if has_v == 0
+        ctx.rv_tag = 0
+        ctx.rv_ival = 0
+        ctx.rv_ptr = 0
+        ctx.rv_len = 0
+        ctx.rv_in_tmp = 0
+      elif (vec_get ctx.grp_agg_is_txt slot) == 0
+        ctx.rv_tag = 1
+        ctx.rv_ival = if kind == 4 then vec_get (vec_get ctx.grp_min_i slot) gid else vec_get (vec_get ctx.grp_max_i slot) gid end
+        ctx.rv_ptr = 0
+        ctx.rv_len = 0
+        ctx.rv_in_tmp = 0
+      else
+        ctx.rv_tag = 2
+        ctx.rv_ival = 0
+        off = if kind == 4 then vec_get (vec_get ctx.grp_min_i slot) gid else vec_get (vec_get ctx.grp_max_i slot) gid end
+        ln = if kind == 4 then vec_get (vec_get ctx.grp_min_l slot) gid else vec_get (vec_get ctx.grp_max_l slot) gid end
+        ctx.rv_ptr = (bytes_ptr ctx.grp_txt_arena) + off
+        ctx.rv_len = ln
+        ctx.rv_in_tmp = 0
+      end
+    end
+    return
+  elif op == 6
+    # EX_UNARY
+    sub = vec_get ast.a nid
+    uop = vec_get ast.c nid
+    eval_expr ctx sub
+    if uop == 3
+      # IS NULL
+      is_n = if ctx.rv_tag == 0 then 1 else 0 end
+      ctx.rv_tag = 1; ctx.rv_ival = is_n; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+    elif uop == 4
+      # IS NOT NULL
+      is_nn = if ctx.rv_tag != 0 then 1 else 0 end
+      ctx.rv_tag = 1; ctx.rv_ival = is_nn; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+    elif uop == 1
+      # Unary -
+      if ctx.rv_tag == 0
+        return
+      elif ctx.rv_tag == 1
+        ctx.rv_ival = 0 - ctx.rv_ival
+      elif ctx.rv_tag == 3
+        ctx.rv_ival = 0 - ctx.rv_ival
+      else
+        p = ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr
+        v = sql_coerce_i64 p ctx.rv_len
+        ctx.rv_tag = 1; ctx.rv_ival = 0 - v; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      end
+    elif uop == 2
+      # NOT (SQL 3-valued logic)
+      if ctx.rv_tag == 0
+        return
+      end
+      tr = ctx_is_truthy ctx
+      ctx.rv_tag = 1; ctx.rv_ival = if tr != 0 then 0 else 1 end; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+    end
+    return
+  elif op == 8
+    # EX_IN
+    lhs_nid = vec_get ast.a nid
+    st = vec_get ast.b nid
+    cnt = vec_get ast.c nid
+    neg = vec_get ast.d nid
+    eval_expr ctx lhs_nid
+    lt = ctx.rv_tag
+    if lt == 0
+      # NULL IN (...) is NULL (unless list is empty -> 0 in SQLite)
+      if cnt == 0
+        ctx.rv_tag = 1; ctx.rv_ival = if neg != 0 then 1 else 0 end
+      else
+        ctx.rv_tag = 0
+      end
+      ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      return
+    end
+    li = ctx.rv_ival
+    lp = ctx.rv_ptr
+    ll = ctx.rv_len
+    ltmp = ctx.rv_in_tmp
+    matched = 0
+    saw_null = 0
+    for i 0 cnt
+      enid = vec_get ast.elems (st + i)
+      eval_expr ctx enid
+      rt = ctx.rv_tag
+      if rt == 0
+        saw_null = 1
+      else
+        lp_real = ctx_real_ptr ctx ltmp lp
+        rp_real = ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr
+        c = sql_cmp_vals lt li lp_real ll rt ctx.rv_ival rp_real ctx.rv_len
+        if c == 0
+          matched = 1
+          break
+        end
+      end
+    end
+    if matched != 0
+      ctx.rv_tag = 1; ctx.rv_ival = if neg != 0 then 0 else 1 end
+    elif saw_null != 0
+      ctx.rv_tag = 0; ctx.rv_ival = 0
+    else
+      ctx.rv_tag = 1; ctx.rv_ival = if neg != 0 then 1 else 0 end
+    end
+    ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+    return
+  elif op == 7
+    # EX_BINOP
+    lhs_nid = vec_get ast.a nid
+    rhs_nid = vec_get ast.b nid
+    bop = vec_get ast.c nid
+
+    # Short-circuit 3-valued AND / OR
+    if bop == 12
+      # AND
+      eval_expr ctx lhs_nid
+      lt = ctx.rv_tag
+      l_tr = if lt == 0 then -1 else ctx_is_truthy ctx end
+      if l_tr == 0
+        ctx.rv_tag = 1; ctx.rv_ival = 0; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+        return
+      end
+      eval_expr ctx rhs_nid
+      rt = ctx.rv_tag
+      r_tr = if rt == 0 then -1 else ctx_is_truthy ctx end
+      if r_tr == 0
+        ctx.rv_tag = 1; ctx.rv_ival = 0
+      elif l_tr == 1 && r_tr == 1
+        ctx.rv_tag = 1; ctx.rv_ival = 1
+      else
+        ctx.rv_tag = 0; ctx.rv_ival = 0
+      end
+      ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      return
+    elif bop == 13
+      # OR
+      eval_expr ctx lhs_nid
+      lt = ctx.rv_tag
+      l_tr = if lt == 0 then -1 else ctx_is_truthy ctx end
+      if l_tr == 1
+        ctx.rv_tag = 1; ctx.rv_ival = 1; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+        return
+      end
+      eval_expr ctx rhs_nid
+      rt = ctx.rv_tag
+      r_tr = if rt == 0 then -1 else ctx_is_truthy ctx end
+      if r_tr == 1
+        ctx.rv_tag = 1; ctx.rv_ival = 1
+      elif l_tr == 0 && r_tr == 0
+        ctx.rv_tag = 1; ctx.rv_ival = 0
+      else
+        ctx.rv_tag = 0; ctx.rv_ival = 0
+      end
+      ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      return
+    end
+
+    eval_expr ctx lhs_nid
+    lt = ctx.rv_tag
+    if lt == 0
+      ctx.rv_tag = 0; ctx.rv_ival = 0; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      return
+    end
+    li = ctx.rv_ival
+    lp = ctx.rv_ptr
+    ll = ctx.rv_len
+    ltmp = ctx.rv_in_tmp
+
+    eval_expr ctx rhs_nid
+    rt = ctx.rv_tag
+    if rt == 0
+      ctx.rv_tag = 0; ctx.rv_ival = 0; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      return
+    end
+    ri = ctx.rv_ival
+    rp = ctx.rv_ptr
+    rl = ctx.rv_len
+    rtmp = ctx.rv_in_tmp
+
+    if bop <= 5
+      # Arithmetic (+ - * / %)
+      lv = if lt == 1 then li elif lt == 3 then li / ll else sql_coerce_i64 (ctx_real_ptr ctx ltmp lp) ll end
+      rv = if rt == 1 then ri elif rt == 3 then ri / rl else sql_coerce_i64 (ctx_real_ptr ctx rtmp rp) rl end
+      if bop == 1
+        ctx.rv_tag = 1; ctx.rv_ival = lv + rv
+      elif bop == 2
+        ctx.rv_tag = 1; ctx.rv_ival = lv - rv
+      elif bop == 3
+        ctx.rv_tag = 1; ctx.rv_ival = lv * rv
+      elif bop == 4
+        if rv == 0
+          ctx.rv_tag = 0; ctx.rv_ival = 0
+        else
+          ctx.rv_tag = 1; ctx.rv_ival = lv / rv
+        end
+      else
+        if rv == 0
+          ctx.rv_tag = 0; ctx.rv_ival = 0
+        else
+          # SQL/C truncated remainder (not Euclidean mod): -7 % 2 == -1
+          ctx.rv_tag = 1; ctx.rv_ival = lv - (lv / rv) * rv
+        end
+      end
+      ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      return
+    elif bop == 14 || bop == 15
+      # LIKE / NOT LIKE (store offsets before recomputing pointers in case str_tmp grows)
+      l_use_tmp = ltmp
+      lp_o = lp; ll_r = ll
+      if lt != 2
+        l_use_tmp = 1
+        lp_o = bytes_len ctx.str_tmp
+        if lt == 1; bytes_push_i64 ctx.str_tmp li; else; sql_fmt_avg ctx.str_tmp li ll; end
+        ll_r = (bytes_len ctx.str_tmp) - lp_o
+      end
+      r_use_tmp = rtmp
+      rp_o = rp; rl_r = rl
+      if rt != 2
+        r_use_tmp = 1
+        rp_o = bytes_len ctx.str_tmp
+        if rt == 1; bytes_push_i64 ctx.str_tmp ri; else; sql_fmt_avg ctx.str_tmp ri rl; end
+        rl_r = (bytes_len ctx.str_tmp) - rp_o
+      end
+      lp_r = ctx_real_ptr ctx l_use_tmp lp_o
+      rp_r = ctx_real_ptr ctx r_use_tmp rp_o
+      m = sql_like_match lp_r ll_r rp_r rl_r
+      if bop == 15; m = 1 - m; end
+      ctx.rv_tag = 1; ctx.rv_ival = m; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      return
+    else
+      # Comparisons: 6=EQ 7=NE 8=LT 9=LE 10=GT 11=GE
+      lp_r = ctx_real_ptr ctx ltmp lp
+      rp_r = ctx_real_ptr ctx rtmp rp
+      c = sql_cmp_vals lt li lp_r ll rt ri rp_r rl
+      res = 0
+      if bop == 6; res = if c == 0 then 1 else 0 end
+      elif bop == 7; res = if c != 0 then 1 else 0 end
+      elif bop == 8; res = if c < 0 then 1 else 0 end
+      elif bop == 9; res = if c <= 0 then 1 else 0 end
+      elif bop == 10; res = if c > 0 then 1 else 0 end
+      else; res = if c >= 0 then 1 else 0 end
+      end
+      ctx.rv_tag = 1; ctx.rv_ival = res; ctx.rv_ptr = 0; ctx.rv_len = 0; ctx.rv_in_tmp = 0
+      return
+    end
+  end

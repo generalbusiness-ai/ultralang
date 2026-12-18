@@ -602,6 +602,12 @@ pub enum IoExpr {
     },
     /// Portable environment variable read into a `bytes` handle (`0` if unset).
     EnvGet { name_ptr: IoArg, name_len: IoArg },
+    /// Portable POSIX subprocess execution via `/bin/sh -c <cmd>` (`out_buf != 0` captures stdout into `bytes` handle; `out_buf == 0` inherits stdio). Returns exit code (`0..255`, `128+sig`, or `-1`).
+    ProcExec {
+        cmd_ptr: IoArg,
+        cmd_len: IoArg,
+        out_buf: IoArg,
+    },
     /// Portable POSIX regex compile into a frame-reclaimed handle (`0` on error).
     /// `flags`: bit 0 (`1`)=ERE, bit 1 (`2`)=ICASE, bit 2 (`4`)=NEWLINE.
     ReCompile { pat_ptr: IoArg, pat_len: IoArg, flags: IoArg },
