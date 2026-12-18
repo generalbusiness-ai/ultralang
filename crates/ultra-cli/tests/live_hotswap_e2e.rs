@@ -2443,9 +2443,12 @@ io main ()
 
   ok_f = str_eq (bytes_ptr fb) (bytes_len fb) "hello_world"
   ok_s = str_eq (bytes_ptr stdin_b) (bytes_len stdin_b) "from_stdin_123"
+  h_long = mem_hash "0123456789abcdef_payload_check"
   ok = (r1 == 0) && (r2 == 0) && (ok_f == 1) && (ok_s == 1) && (v1 == 10) && (v2 == 15) && (v3 == -3) && (top_is_alpha == 1)
-  out = bytes_new 16
+  out = bytes_new 64
   bytes_push_i64 out ok
+  bytes_push_u8 out ' '
+  bytes_push_i64 out h_long
   bytes_push_u8 out '\n'
   io_write 1 (bytes_ptr out) (bytes_len out)
 "#;
@@ -2464,14 +2467,14 @@ io main ()
         child.stdin.as_mut().unwrap().write_all(b"from_stdin_123").unwrap();
     }
     let jit_out = child.wait_with_output().unwrap();
+    let jit_str = String::from_utf8_lossy(&jit_out.stdout).trim().to_string();
     assert!(
-        jit_out.status.success() && String::from_utf8_lossy(&jit_out.stdout).trim() == "1",
-        "JIT failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&jit_out.stdout),
+        jit_out.status.success() && jit_str.starts_with("1 "),
+        "JIT failed: stdout={jit_str} stderr={}",
         String::from_utf8_lossy(&jit_out.stderr)
     );
 
-    // 2. AOT build + run with piped stdin + pull roundtrip
+    // 2. AOT build + run with piped stdin + exact JIT/AOT hash parity + pull roundtrip
     let bld = Command::new(bin)
         .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
         .output()
@@ -2489,10 +2492,10 @@ io main ()
         child2.stdin.as_mut().unwrap().write_all(b"from_stdin_123").unwrap();
     }
     let aot_out = child2.wait_with_output().unwrap();
+    let aot_str = String::from_utf8_lossy(&aot_out.stdout).trim().to_string();
     assert!(
-        aot_out.status.success() && String::from_utf8_lossy(&aot_out.stdout).trim() == "1",
-        "AOT failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&aot_out.stdout),
+        aot_out.status.success() && aot_str == jit_str,
+        "AOT failed or hash diverged: jit={jit_str} aot={aot_str} stderr={}",
         String::from_utf8_lossy(&aot_out.stderr)
     );
 

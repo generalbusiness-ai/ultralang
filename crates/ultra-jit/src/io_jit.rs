@@ -550,15 +550,40 @@ pub extern "C" fn ultra_mem_find_class(ptr: i64, len: i64, lut_ptr: i64) -> i64 
     -1
 }
 
-/// Native intrinsic: deterministic 64-bit byte-slice hash (FNV-1a64 + SplitMix64 avalanche).
+/// Native intrinsic: deterministic 64-bit word-at-a-time byte-slice hash (identical in JIT & AOT!).
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_hash(ptr: i64, len: i64) -> i64 {
     let mut h: u64 = 0xcbf29ce484222325;
     if ptr != 0 && len > 0 {
         let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
+        let n = bytes.len();
+        h ^= n as u64;
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let w = u64::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            h = (h ^ w).wrapping_mul(0x9e3779b97f4a7c15);
+            h ^= h >> 32;
+            i += 8;
+        }
+        if i < n {
+            let mut tail = 0u64;
+            let mut shift = 0u32;
+            while i < n {
+                tail |= u64::from(bytes[i]) << shift;
+                shift += 8;
+                i += 1;
+            }
+            h = (h ^ tail).wrapping_mul(0x9e3779b97f4a7c15);
+            h ^= h >> 32;
         }
     }
     h ^= h >> 30;
