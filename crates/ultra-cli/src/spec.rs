@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.16 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.17 — Agent Spec
 Line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
 Files: single `.ultra` OR directory with `main.ultra` + sibling `*.ultra` (merged sorted).
 
@@ -42,7 +42,7 @@ Invariants (BFS-checked at `check`/`build`/`swap`; flags unreachable `dead_tx`):
 
 ## 3. Effectful Native `io` (100% Cranelift JIT + True AOT Mach-O/ELF)
 Header: `io <name> (p0, st:MyStruct, xs:i64[], v:vec)`
-- Statements: `x = <expr>`, `x +=|-=|*= <expr>`, multi-stmt `;`, `if <cond> ... [elif ...] [else ...] end`, inline `if <cond> then <a> [elif ...] else <b> end`, `match <expr>` (`a | b => ...` / `_ => ...`) `end`, `while <cond> ... end`, `for i start end ... end`, `for_tbl <tbl> id ... end`, `break`, `continue`, `return [expr]`, `exit <code>`.
+- Statements: `x = <expr>`, `x +=|-=|*= <expr>`, multi-stmt `;`, `if <cond> ... [elif ...] [else ...] end`, inline `if <cond> then <a> [elif ...] else <b> end`, `match <expr>` (`a | b => ...` / `_ => ...`) `end`, `while <cond> ... end`, `for i start end ... end`, `for_lines p l in buf|ptr len ... end`, `for_split p l in buf|ptr len delim ... end`, `for_tbl <tbl> id ... end`, `break`, `continue`, `return [expr]`, `exit <code>`.
 - Literals: `"str"` (first-class NUL-terminated ptr), `'a'`/`'\n'`/`'\0'`, `0xFF`. Direct calls: `my_fn a b` / `my_io a b` / `MY_TX a b` / `ext_fn a b`.
 - Structs: `struct S (a, b:i32, c:u8)`, `s = alloc S`, `s:S = p`, `s.a`, `s.a = v`, `s.a += 1`, `sizeof S`, `offsetof S a`.
 - Safe Arrays (bounds-checked + loop BCE): `a = array u8|i32|i64 <len>`, `a[i]`, `a[i] = v`, `a[i] += v`, `arr_len a`.
@@ -57,11 +57,14 @@ Header: `io <name> (p0, st:MyStruct, xs:i64[], v:vec)`
   `str_eq p n "lit"`, `mem_eq a b n`, `mem_cmp a al b bl`, `mem_cmp_ci a al b bl`, `mem_find h hl n nl`, `mem_find_u8 p n c`, `mem_count_u8 p n c`, `mem_count_class p n LUT`, `mem_count_runs p n LUT in`, `mem_find_class p n LUT`, `mem_hash p n`, `mem_copy dst src n`, `mem_set dst b n`, `fmt_i64 v dst cap`, `parse_i64 p n`.
 - Low-level & state reads: `ptr_read_u8/i32/i64 p off`, `ptr_write_u8/i32/i64 p off v`, `buf_alloc N`, `buf_get_u8/u32/i64`, `buf_set_u8/i32/i64`, `reg_get r`, `tbl_has/tbl_get/tbl_count`, `rel_count`.
 - Optional C FFI (non-variadic only on ARM64; pure CLIs need ZERO `extern`!): `extern "/usr/lib/libSystem.B.dylib"` + `ext my_fn = c_sym (a:i32) -> i32`.
-Example (sorted word-freq CLI using `map_add_i64` + `map_sort` + `bytes_push_i64`):
+Example (line/CSV/word-freq CLI using `for_lines` + `map_add_i64` + `map_sort`):
 ```
 io main ()
+  fb = file_read (arg_ptr 0) (arg_len 0); if fb == 0; exit 1; end
   m = map_new
-  map_add_i64 m "hello" 1            # single-probe upsert + add!
+  for_lines lp ll in fb              # zero-alloc SIMD line loop (or `for_split p l in lp ll ','`)
+    if ll > 0; map_add_i64 m lp ll 1; end
+  end
   map_sort m 3                       # sort by count desc, key asc!
   out = bytes_new 4096
   for i 0 (map_len m)

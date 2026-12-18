@@ -81,7 +81,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     && !is_inline_if
                     && matches!(
                         first,
-                        "while" | "if" | "for" | "for_range" | "for_tbl" | "match"
+                        "while" | "if" | "for" | "for_range" | "for_tbl" | "for_lines" | "for_split" | "match"
                     )
                 {
                     *depth += 1;

@@ -2513,3 +2513,107 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v017_for_lines_and_for_split_nested_continue_break() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v017_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+io main ()
+  # 1. Nested for_lines (bytes handle) + for_split (ptr, len, delim) + continue + break
+  b = bytes_new 128
+  bytes_push b "alpha,10,20\n#skip,999\n\nbeta,5,15\nSTOP,100\ngamma,50\n"
+  m = map_new
+  nlines = 0
+  for_lines lp ll in b
+    nlines += 1
+    if ll == 0 || (ptr_read_u8 lp 0) == '#'
+      continue
+    end
+    col = 0
+    kp = 0
+    kl = 0
+    stop = 0
+    for_split fp fl in lp ll ','
+      if col == 0
+        if (str_eq fp fl "STOP") != 0
+          stop = 1
+          break
+        end
+        kp = fp; kl = fl
+      else
+        map_add_i64 m kp kl (parse_i64 fp fl)
+      end
+      col += 1
+    end
+    if stop != 0
+      break
+    end
+  end
+
+  # 2. Empty bytes + no-trailing-newline slice (ptr, len) form
+  empty = bytes_new 8
+  ecnt = 0
+  for_lines ep el in empty
+    ecnt += 1
+  end
+  no_nl = bytes_new 32
+  bytes_push no_nl "x:y:z"
+  parts = 0
+  for_split pp pl in no_nl ':'
+    parts += pl
+  end
+
+  va = map_get_i64 m "alpha" 0
+  vb = map_get_i64 m "beta" 0
+  vg = map_get_i64 m "gamma" -1
+  ok = (nlines == 5) && (va == 30) && (vb == 20) && (vg == -1) && (ecnt == 0) && (parts == 3)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 (bytes_ptr out) (bytes_len out)
+"#;
+
+    let src_path = tmp.join("v017.ultra");
+    let exe_path = tmp.join("v017_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. Check + JIT run
+    let chk = Command::new(bin).args(["check", src_path.to_str().unwrap()]).output().unwrap();
+    assert!(chk.status.success(), "check failed: {}", String::from_utf8_lossy(&chk.stderr));
+    let jit = Command::new(bin).args(["run", src_path.to_str().unwrap()]).output().unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. AOT build + run + pull roundtrip
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(bld.status.success(), "AOT build failed: {}", String::from_utf8_lossy(&bld.stderr));
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin).args(["check", pulled.to_str().unwrap()]).output().unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
