@@ -5807,3 +5807,276 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v039_aot_constprop_while_bce_and_std_base64_csv() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v039_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"use std/base64
+use std/csv
+use std/bytes
+use std/str
+use std/utf8
+
+io _check_b64 (raw_p, raw_n, exp_p, exp_n)
+  raw = bytes_new raw_n
+  if raw_n > 0
+    bytes_push raw raw_p raw_n
+  end
+  exp = bytes_new exp_n
+  if exp_n > 0
+    bytes_push exp exp_p exp_n
+  end
+  enc = base64_encode raw
+  if enc == 0
+    return 0
+  end
+  if (bytes_eq enc exp) == 0
+    return 0
+  end
+  dec = base64_decode enc
+  if dec == 0
+    return 0
+  end
+  return bytes_eq dec raw
+
+io main ()
+  ok = 1
+
+  # 1. std/base64: RFC 4648 Section 10 test vectors (encode + decode roundtrip)
+  ok = ok && (_check_b64 "" 0 "" 0)
+  ok = ok && (_check_b64 "f" 1 "Zg==" 4)
+  ok = ok && (_check_b64 "fo" 2 "Zm8=" 4)
+  ok = ok && (_check_b64 "foo" 3 "Zm9v" 4)
+  ok = ok && (_check_b64 "foob" 4 "Zm9vYg==" 8)
+  ok = ok && (_check_b64 "fooba" 5 "Zm9vYmE=" 8)
+  ok = ok && (_check_b64 "foobar" 6 "Zm9vYmFy" 8)
+
+  # Binary bytes: [0x00, 0xFF, 0x80] -> "AP+A" and full 0..255 roundtrip
+  bin3 = bytes_new 3
+  bytes_push_u8 bin3 0
+  bytes_push_u8 bin3 255
+  bytes_push_u8 bin3 128
+  enc3 = base64_encode bin3
+  ok = ok && (enc3 != 0) && (str_eq (bytes_ptr enc3) (bytes_len enc3) "AP+A")
+  dec3 = base64_decode enc3
+  ok = ok && (dec3 != 0) && ((bytes_eq dec3 bin3) == 1)
+
+  all256 = bytes_new 256
+  for i in 0..256
+    bytes_push_u8 all256 i
+  end
+  enc256 = base64_encode all256
+  ok = ok && (enc256 != 0) && ((bytes_len enc256) == 344)
+  dec256 = base64_decode enc256
+  ok = ok && (dec256 != 0) && ((bytes_eq dec256 all256) == 1)
+
+  # Strict RFC 4648 invalid rejection
+  bad1 = bytes_new 8; bytes_push bad1 "abc"
+  ok = ok && ((base64_decode bad1) == 0)
+  bad2 = bytes_new 8; bytes_push bad2 "Zg=!"
+  ok = ok && ((base64_decode bad2) == 0)
+  bad3 = bytes_new 8; bytes_push bad3 "Z=g="
+  ok = ok && ((base64_decode bad3) == 0)
+  bad4 = bytes_new 8; bytes_push bad4 "===="
+  ok = ok && ((base64_decode bad4) == 0)
+  bad5 = bytes_new 8; bytes_push bad5 "Zh=="
+  ok = ok && ((base64_decode bad5) == 0)
+  bad6 = bytes_new 8; bytes_push bad6 "Zm9="
+  ok = ok && ((base64_decode bad6) == 0)
+
+  # 2. std/csv: RFC 4180 writer + parser roundtrip (plain, comma, doubled quotes, newline)
+  f0 = bytes_new 16; bytes_push f0 "hello"
+  f1 = bytes_new 16; bytes_push f1 "a,b"
+  f2 = bytes_new 16
+  bytes_push f2 "say "
+  bytes_push_u8 f2 '"'
+  bytes_push f2 "hi"
+  bytes_push_u8 f2 '"'
+  f3 = bytes_new 16
+  bytes_push f3 "line1"
+  bytes_push_u8 f3 '\n'
+  bytes_push f3 "line2"
+
+  row = bytes_new 128
+  csv_write_field row (bytes_ptr f0) (bytes_len f0)
+  bytes_push_u8 row ','
+  csv_write_field row (bytes_ptr f1) (bytes_len f1)
+  bytes_push_u8 row ','
+  csv_write_field row (bytes_ptr f2) (bytes_len f2)
+  bytes_push_u8 row ','
+  csv_write_field row (bytes_ptr f3) (bytes_len f3)
+
+  # Verify wire format has expected quoted comma & doubled "" escape
+  exp_wire = bytes_new 128
+  bytes_push exp_wire "hello,"
+  bytes_push_u8 exp_wire '"'; bytes_push exp_wire "a,b"; bytes_push_u8 exp_wire '"'
+  bytes_push_u8 exp_wire ','
+  bytes_push_u8 exp_wire '"'; bytes_push exp_wire "say "
+  bytes_push_u8 exp_wire '"'; bytes_push_u8 exp_wire '"'
+  bytes_push exp_wire "hi"
+  bytes_push_u8 exp_wire '"'; bytes_push_u8 exp_wire '"'
+  bytes_push_u8 exp_wire '"'
+  bytes_push_u8 exp_wire ','
+  bytes_push_u8 exp_wire '"'; bytes_push exp_wire "line1"; bytes_push_u8 exp_wire '\n'; bytes_push exp_wire "line2"; bytes_push_u8 exp_wire '"'
+  ok = ok && ((bytes_eq row exp_wire) == 1)
+
+  # Parse fields back with csv_next_field
+  cell = bytes_new 64
+  pos = csv_next_field row 0 cell
+  ok = ok && (pos > 0) && ((bytes_eq cell f0) == 1)
+  pos = csv_next_field row pos cell
+  ok = ok && (pos > 0) && ((bytes_eq cell f1) == 1)
+  pos = csv_next_field row pos cell
+  ok = ok && (pos > 0) && ((bytes_eq cell f2) == 1)
+  pos = csv_next_field row pos cell
+  ok = ok && (pos == -1) && ((bytes_eq cell f3) == 1)
+
+  # Empty middle field & CRLF termination + trailing comma
+  crlf = bytes_new 16
+  bytes_push crlf "x,,z"
+  bytes_push_u8 crlf '\r'
+  bytes_push_u8 crlf '\n'
+  pos = csv_next_field crlf 0 cell
+  ok = ok && (pos == 2) && (str_eq (bytes_ptr cell) (bytes_len cell) "x")
+  pos = csv_next_field crlf pos cell
+  ok = ok && (pos == 3) && ((bytes_len cell) == 0)
+  pos = csv_next_field crlf pos cell
+  ok = ok && (pos == -1) && (str_eq (bytes_ptr cell) (bytes_len cell) "z")
+
+  trail = bytes_new 8; bytes_push trail "k,"
+  pos = csv_next_field trail 0 cell
+  ok = ok && (pos == 2) && (str_eq (bytes_ptr cell) (bytes_len cell) "k")
+  pos = csv_next_field trail pos cell
+  ok = ok && (pos == -1) && ((bytes_len cell) == 0)
+
+  # 3. AOT v0.39 optimizations: while i < n BCE+LICM + inlined constprop str_starts_with + utf8_is_valid
+  wb = bytes_new 256
+  wv = vec_new 256
+  for k in 0..200
+    bytes_push_u8 wb (k % 100)
+    vec_push wv (k + 1)
+  end
+  bn = bytes_len wb
+  bsum = 0
+  bi = 0
+  while bi < bn
+    bsum += wb[bi]
+    bi += 1
+  end
+  ok = ok && (bsum == 9900)
+
+  vn = vec_len wv
+  vsum = 0
+  vi = 0
+  while vi < vn
+    vsum += wv[vi]
+    vi += 1
+  end
+  ok = ok && (vsum == 20100)
+
+  hay = bytes_new 32; bytes_push hay "ultralang_v039"
+  sw_hits = 0
+  for k in 0..500
+    sw_hits += str_starts_with (bytes_ptr hay) (bytes_len hay) "ultra" 5
+  end
+  ok = ok && (sw_hits == 500)
+  ok = ok && ((utf8_is_valid hay) == 1)
+
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("v039_app.ultra");
+    let exe_path = tmp.join("v039_bin");
+    std::fs::write(&app_path, src).unwrap();
+
+    // 1. Check (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v039 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "v039 JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v039 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "v039 AOT run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v039_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v039 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original `use std/base64+csv` module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "v039 pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

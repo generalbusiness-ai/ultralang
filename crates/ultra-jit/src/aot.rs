@@ -418,10 +418,12 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         const_data_ids.insert(c.name.clone(), (did, c.values.len()));
     }
 
-    // 2b. Sound AOT-time small leaf `io` helper inlining on a cloned `Vec<IoDef>`.
-    // Preserves `checked.module` & `packed` untouched so canonical BLAKE3 hashes and `ultra pull`
-    // roundtrips remain 100% bit-identical.
-    let inlined_ios = inline_small_io_calls(&checked.module.ios);
+    // 2b. Sound AOT-time small leaf `io` helper inlining + post-inlining simplification
+    // (constant/copy propagation, algebraic identities, dead-branch elimination) on a cloned
+    // `Vec<IoDef>`. Preserves `checked.module` & `packed` untouched so canonical BLAKE3 hashes
+    // and `ultra pull` roundtrips remain 100% bit-identical.
+    let mut inlined_ios = inline_small_io_calls(&checked.module.ios);
+    simplify_ios(&mut inlined_ios);
 
     // 3. Collect & deduplicate all string literals into `.rodata`.
     let mut str_data_ids: HashMap<String, DataId> = HashMap::new();
@@ -1259,21 +1261,27 @@ fn collect_vars(stmts: &[IoStmt], vars: &mut Vec<String>) {
     }
 }
 
+type HoistedVec = (ClVal, ClVal);
+type HoistedBytes = (ClVal, ClVal, Option<ClVal>);
+
 struct AotIoCtx<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     ptr_ty: types::Type,
     checked: &'a CheckedModule,
     ret_blk: Block,
+    cold_depth: usize,
     vars: HashMap<String, Variable>,
+    var_use_counts: HashMap<String, usize>,
     non_neg_vars: HashSet<String>,
+    lt_cond_vars: HashMap<String, (String, String)>,
     arr_len_vars: HashMap<String, String>,
     proven_arr_bounds: HashSet<(String, String)>,
-    vec_len_vars: HashMap<String, String>,
+    vec_len_vars: HashMap<String, (String, ClVal)>,
     proven_vec_bounds: HashSet<(String, String)>,
-    hoisted_vec_data: HashMap<String, ClVal>,
-    bytes_len_vars: HashMap<String, String>,
+    hoisted_vec_data: HashMap<String, HoistedVec>,
+    bytes_len_vars: HashMap<String, (String, ClVal)>,
     proven_bytes_bounds: HashSet<(String, String)>,
-    hoisted_bytes_data: HashMap<String, (ClVal, ClVal)>,
+    hoisted_bytes_data: HashMap<String, HoistedBytes>,
     rt_refs: AotRtRefs,
     ext_refs: HashMap<String, (FuncRef, Vec<FfiTy>, FfiTy)>,
     fn_refs: HashMap<String, FuncRef>,
@@ -1516,6 +1524,9 @@ fn define_aot_io_fn(
 
         let mut all_vars: Vec<String> = io_def.params.clone();
         collect_vars(&io_def.body, &mut all_vars);
+        collect_used_vars(&io_def.body, &mut all_vars);
+        let mut var_use_counts = HashMap::new();
+        count_var_uses(&io_def.body, &mut var_use_counts);
         let mut vars = HashMap::new();
         let zero = b.ins().iconst(types::I64, 0);
         for name in &all_vars {
@@ -1536,8 +1547,11 @@ fn define_aot_io_fn(
             ptr_ty,
             checked,
             ret_blk,
+            cold_depth: 0,
             vars,
+            var_use_counts,
             non_neg_vars: HashSet::new(),
+            lt_cond_vars: HashMap::new(),
             arr_len_vars: HashMap::new(),
             proven_arr_bounds: HashSet::new(),
             vec_len_vars: HashMap::new(),
@@ -2156,6 +2170,14 @@ fn import_io_refs(
 }
 
 impl AotIoCtx<'_, '_> {
+    fn new_block(&mut self) -> Block {
+        let blk = self.b.create_block();
+        if self.cold_depth > 0 {
+            self.b.set_cold_block(blk);
+        }
+        blk
+    }
+
     fn eval_arg(&mut self, a: &IoArg) -> ClVal {
         match a {
             IoArg::Lit(c) => self.b.ins().iconst(types::I64, *c),
@@ -2183,29 +2205,77 @@ impl AotIoCtx<'_, '_> {
         for s in stmts {
             match s {
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
-                    let v = self.eval_expr(expr)?;
+                    let (v, loaded_vec_data, loaded_bytes_data) = match expr {
+                        IoExpr::VecLen { vec: IoArg::Var(vv) } => {
+                            let hv = self.eval_arg(&IoArg::Var(vv.clone()));
+                            let (len, data) = self.emit_hdr_load_len_and_data(hv);
+                            (len, Some((vv.clone(), data)), None)
+                        }
+                        IoExpr::BytesLen { buf: IoArg::Var(bb) } => {
+                            let hb = self.eval_arg(&IoArg::Var(bb.clone()));
+                            let (len, data) = self.emit_hdr_load_len_and_data(hb);
+                            (len, None, Some((bb.clone(), data)))
+                        }
+                        _ => (self.eval_expr(expr)?, None, None),
+                    };
                     self.b.def_var(self.vars[name], v);
-                    self.non_neg_vars.remove(name);
+                    let expr_is_non_neg = match expr {
+                        IoExpr::Val(IoArg::Lit(c)) => *c >= 0,
+                        IoExpr::Val(IoArg::Var(src)) => self.non_neg_vars.contains(src),
+                        IoExpr::BytesLen { .. }
+                        | IoExpr::VecLen { .. }
+                        | IoExpr::ArrLen { .. }
+                        | IoExpr::MapLen { .. }
+                        | IoExpr::ConstLen { .. }
+                        | IoExpr::ArgCount
+                        | IoExpr::BytesGet { .. }
+                        | IoExpr::PtrReadU8 { .. } => true,
+                        _ => false,
+                    };
+                    if expr_is_non_neg {
+                        self.non_neg_vars.insert(name.clone());
+                    } else {
+                        self.non_neg_vars.remove(name);
+                    }
+                    // Immediately invalidate any proven bounds referencing the mutated variable!
+                    self.proven_arr_bounds
+                        .retain(|(a, i)| a != name && i != name);
+                    self.proven_vec_bounds
+                        .retain(|(v, i)| v != name && i != name);
+                    self.proven_bytes_bounds
+                        .retain(|(b, i)| b != name && i != name);
+                    self.lt_cond_vars.remove(name);
+                    self.lt_cond_vars
+                        .retain(|_, (idx, len)| idx != name && len != name);
+                    if let Some((idx, len)) = match_lt_vars(expr)
+                        && idx != name
+                        && len != name
+                    {
+                        self.lt_cond_vars
+                            .insert(name.clone(), (idx.to_string(), len.to_string()));
+                    }
                     self.arr_len_vars.remove(name);
                     self.arr_len_vars.retain(|_, a| a != name);
                     if let IoExpr::ArrLen { arr: IoArg::Var(a) } = expr {
                         self.arr_len_vars.insert(name.clone(), a.clone());
                     }
                     self.vec_len_vars.remove(name);
-                    self.vec_len_vars.retain(|_, v| v != name);
-                    if let IoExpr::VecLen { vec: IoArg::Var(v) } = expr {
-                        self.vec_len_vars.insert(name.clone(), v.clone());
+                    self.vec_len_vars.retain(|_, (v, _)| v != name);
+                    if let Some((vv, data)) = loaded_vec_data {
+                        self.vec_len_vars.insert(name.clone(), (vv, data));
                     }
                     if matches!(expr, IoExpr::VecPop { .. } | IoExpr::IoCall { .. }) {
                         self.vec_len_vars.clear();
+                        self.proven_vec_bounds.clear();
                     }
                     self.bytes_len_vars.remove(name);
-                    self.bytes_len_vars.retain(|_, b| b != name);
-                    if let IoExpr::BytesLen { buf: IoArg::Var(b) } = expr {
-                        self.bytes_len_vars.insert(name.clone(), b.clone());
+                    self.bytes_len_vars.retain(|_, (b, _)| b != name);
+                    if let Some((bb, data)) = loaded_bytes_data {
+                        self.bytes_len_vars.insert(name.clone(), (bb, data));
                     }
                     if matches!(expr, IoExpr::ProcExec { .. } | IoExpr::IoCall { .. }) {
                         self.bytes_len_vars.clear();
+                        self.proven_bytes_bounds.clear();
                     }
                     last = v;
                 }
@@ -2213,9 +2283,11 @@ impl AotIoCtx<'_, '_> {
                     last = self.eval_expr(expr)?;
                     if matches!(expr, IoExpr::VecPop { .. } | IoExpr::IoCall { .. }) {
                         self.vec_len_vars.clear();
+                        self.proven_vec_bounds.clear();
                     }
                     if matches!(expr, IoExpr::ProcExec { .. } | IoExpr::IoCall { .. }) {
                         self.bytes_len_vars.clear();
+                        self.proven_bytes_bounds.clear();
                     }
                 }
                 IoStmt::BufSetU8 { buf, offset, val } => {
@@ -2309,19 +2381,29 @@ impl AotIoCtx<'_, '_> {
                     let vb = self.eval_arg(buf);
                     self.emit_clear_len_inline(vb);
                     self.bytes_len_vars.clear();
+                    self.proven_bytes_bounds.clear();
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::BytesSet { buf, idx, byte } => {
                     let vi = self.eval_arg(idx);
                     let vc = self.eval_arg(byte);
-                    if let (IoArg::Var(b), IoArg::Var(i)) = (buf, idx)
-                        && self.proven_bytes_bounds.contains(&(b.clone(), i.clone()))
-                    {
-                        if let Some(&(data, is_mmap)) = self.hoisted_bytes_data.get(b) {
-                            self.emit_bytes_set_hoisted(data, is_mmap, vi, vc);
+                    if let IoArg::Var(b) = buf {
+                        if let IoArg::Var(i) = idx
+                            && self.proven_bytes_bounds.contains(&(b.clone(), i.clone()))
+                        {
+                            if let Some(&(data, _, Some(is_mmap))) = self.hoisted_bytes_data.get(b) {
+                                self.emit_bytes_set_hoisted(data, is_mmap, vi, vc);
+                            } else {
+                                let vb = self.eval_arg(buf);
+                                self.emit_bytes_set_unchecked(vb, vi, vc);
+                            }
+                        } else if let Some(&(data, len, Some(is_mmap))) =
+                            self.hoisted_bytes_data.get(b)
+                        {
+                            self.emit_bytes_set_hoisted_checked(data, len, is_mmap, vi, vc);
                         } else {
                             let vb = self.eval_arg(buf);
-                            self.emit_bytes_set_unchecked(vb, vi, vc);
+                            self.emit_bytes_set_inline(vb, vi, vc);
                         }
                     } else {
                         let vb = self.eval_arg(buf);
@@ -2382,14 +2464,21 @@ impl AotIoCtx<'_, '_> {
                 IoStmt::VecSet { vec, idx, val } => {
                     let vi = self.eval_arg(idx);
                     let vx = self.eval_arg(val);
-                    if let (IoArg::Var(v), IoArg::Var(i)) = (vec, idx)
-                        && self.proven_vec_bounds.contains(&(v.clone(), i.clone()))
-                    {
-                        if let Some(&data) = self.hoisted_vec_data.get(v) {
-                            self.emit_vec_set_hoisted(data, vi, vx);
+                    if let IoArg::Var(v) = vec {
+                        if let IoArg::Var(i) = idx
+                            && self.proven_vec_bounds.contains(&(v.clone(), i.clone()))
+                        {
+                            if let Some(&(data, _)) = self.hoisted_vec_data.get(v) {
+                                self.emit_vec_set_hoisted(data, vi, vx);
+                            } else {
+                                let vv = self.eval_arg(vec);
+                                self.emit_vec_set_unchecked(vv, vi, vx);
+                            }
+                        } else if let Some(&(data, len)) = self.hoisted_vec_data.get(v) {
+                            self.emit_vec_set_hoisted_checked(data, len, vi, vx);
                         } else {
                             let vv = self.eval_arg(vec);
-                            self.emit_vec_set_unchecked(vv, vi, vx);
+                            self.emit_vec_set_inline(vv, vi, vx);
                         }
                     } else {
                         let vv = self.eval_arg(vec);
@@ -2401,6 +2490,7 @@ impl AotIoCtx<'_, '_> {
                     let vv = self.eval_arg(vec);
                     self.emit_clear_len_inline(vv);
                     self.vec_len_vars.clear();
+                    self.proven_vec_bounds.clear();
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::VecTrunc { vec, new_len } => {
@@ -2408,6 +2498,7 @@ impl AotIoCtx<'_, '_> {
                     let vn = self.eval_arg(new_len);
                     self.emit_vec_trunc_inline(vv, vn);
                     self.vec_len_vars.clear();
+                    self.proven_vec_bounds.clear();
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::VecSort { vec } => {
@@ -2447,16 +2538,37 @@ impl AotIoCtx<'_, '_> {
                 } => {
                     let cv = self.eval_arg(cond);
                     let zero = self.b.ins().iconst(types::I64, 0);
-                    let nz = self.b.ins().icmp(IntCC::NotEqual, cv, zero);
-                    let then_blk = self.b.create_block();
-                    let else_blk = self.b.create_block();
-                    let merge_blk = self.b.create_block();
+                    let then_blk = self.new_block();
+                    let else_blk = self.new_block();
+                    let merge_blk = self.new_block();
                     self.b.append_block_param(merge_blk, types::I64);
-                    self.b.ins().brif(nz, then_blk, &[], else_blk, &[]);
+                    // For `if fast { ... } elif ...` ladders where `else_body` is much larger
+                    // than a non-terminating `body`, mark `else_blk` (and all blocks nested
+                    // inside `else_body`) cold so Cranelift lays out `then_blk` straight through
+                    // into `merge_blk` / loop back-edge with zero extra taken branches.
+                    let then_fast_fallthrough = !else_body.is_empty()
+                        && !matches!(
+                            body.last(),
+                            Some(IoStmt::Return { .. } | IoStmt::Break | IoStmt::Continue)
+                        )
+                        && count_io_stmts(else_body) > count_io_stmts(body).saturating_mul(2) + 2;
+                    if then_fast_fallthrough {
+                        self.b.set_cold_block(else_blk);
+                        let eqz = self.b.ins().icmp(IntCC::Equal, cv, zero);
+                        self.b.ins().brif(eqz, else_blk, &[], then_blk, &[]);
+                    } else {
+                        let nz = self.b.ins().icmp(IntCC::NotEqual, cv, zero);
+                        self.b.ins().brif(nz, then_blk, &[], else_blk, &[]);
+                    }
 
                     let saved_arr_len = self.arr_len_vars.clone();
                     let saved_vec_len = self.vec_len_vars.clone();
                     let saved_bytes_len = self.bytes_len_vars.clone();
+                    let saved_non_neg = self.non_neg_vars.clone();
+                    let saved_lt_cond = self.lt_cond_vars.clone();
+                    let saved_proven_arr = self.proven_arr_bounds.clone();
+                    let saved_proven_vec = self.proven_vec_bounds.clone();
+                    let saved_proven_bytes = self.proven_bytes_bounds.clone();
                     self.b.switch_to_block(then_blk);
                     self.b.seal_block(then_blk);
                     let (tv, t_term) = self.emit_stmts(body, break_blk, cont_blk)?;
@@ -2469,10 +2581,26 @@ impl AotIoCtx<'_, '_> {
                         std::mem::replace(&mut self.vec_len_vars, saved_vec_len);
                     let after_then_bytes_len =
                         std::mem::replace(&mut self.bytes_len_vars, saved_bytes_len);
+                    let after_then_non_neg =
+                        std::mem::replace(&mut self.non_neg_vars, saved_non_neg);
+                    let after_then_lt_cond =
+                        std::mem::replace(&mut self.lt_cond_vars, saved_lt_cond);
+                    let after_then_proven_arr =
+                        std::mem::replace(&mut self.proven_arr_bounds, saved_proven_arr);
+                    let after_then_proven_vec =
+                        std::mem::replace(&mut self.proven_vec_bounds, saved_proven_vec);
+                    let after_then_proven_bytes =
+                        std::mem::replace(&mut self.proven_bytes_bounds, saved_proven_bytes);
 
                     self.b.switch_to_block(else_blk);
                     self.b.seal_block(else_blk);
+                    if then_fast_fallthrough {
+                        self.cold_depth += 1;
+                    }
                     let (ev, e_term) = self.emit_stmts(else_body, break_blk, cont_blk)?;
+                    if then_fast_fallthrough {
+                        self.cold_depth -= 1;
+                    }
                     if !e_term {
                         self.b.ins().jump(merge_blk, &[ev.into()]);
                     }
@@ -2486,6 +2614,11 @@ impl AotIoCtx<'_, '_> {
                         self.arr_len_vars = after_then_arr_len;
                         self.vec_len_vars = after_then_vec_len;
                         self.bytes_len_vars = after_then_bytes_len;
+                        self.non_neg_vars = after_then_non_neg;
+                        self.lt_cond_vars = after_then_lt_cond;
+                        self.proven_arr_bounds = after_then_proven_arr;
+                        self.proven_vec_bounds = after_then_proven_vec;
+                        self.proven_bytes_bounds = after_then_proven_bytes;
                     } else if !t_term {
                         self.arr_len_vars
                             .retain(|k, v| after_then_arr_len.get(k) == Some(v));
@@ -2493,58 +2626,424 @@ impl AotIoCtx<'_, '_> {
                             .retain(|k, v| after_then_vec_len.get(k) == Some(v));
                         self.bytes_len_vars
                             .retain(|k, v| after_then_bytes_len.get(k) == Some(v));
+                        self.non_neg_vars
+                            .retain(|k| after_then_non_neg.contains(k));
+                        self.lt_cond_vars
+                            .retain(|k, v| after_then_lt_cond.get(k) == Some(v));
+                        self.proven_arr_bounds
+                            .retain(|p| after_then_proven_arr.contains(p));
+                        self.proven_vec_bounds
+                            .retain(|p| after_then_proven_vec.contains(p));
+                        self.proven_bytes_bounds
+                            .retain(|p| after_then_proven_bytes.contains(p));
                     }
                     last = self.b.block_params(merge_blk)[0];
                 }
                 IoStmt::While { cond, body } => {
-                    self.arr_len_vars.retain(|lv, av| {
-                        !crate::io_jit::stmt_list_mutates_var(body, lv)
-                            && !crate::io_jit::stmt_list_mutates_var(body, av)
-                    });
-                    if stmts_may_resize_any_vec(body) {
-                        self.vec_len_vars.clear();
-                    } else {
-                        self.vec_len_vars.retain(|lv, vv| {
-                            !crate::io_jit::stmt_list_mutates_var(body, lv)
-                                && !crate::io_jit::stmt_list_mutates_var(body, vv)
-                        });
+                    // Detect canonical `while idx < len` (both parser-lowered Form A:
+                    // `while 1 { c = idx < len; nc = !c; if nc { break }; ... }` and manual
+                    // Form B: `c = idx < len; while c { ...; c = idx < len }`) for sound
+                    // loop BCE + LICM on `bytes[i]` / `vec[i]` / `arr[i]`.
+                    enum WhileLtKind<'s> {
+                        FormA {
+                            idx_var: String,
+                            len_var: String,
+                            user_body: &'s [IoStmt],
+                        },
+                        FormB {
+                            cvar: String,
+                            idx_var: String,
+                            len_var: String,
+                            check_body: &'s [IoStmt],
+                            emit_body: &'s [IoStmt],
+                        },
                     }
-                    if stmts_may_resize_any_bytes(body) {
-                        self.bytes_len_vars.clear();
+
+                    let matched_lt = if matches!(cond, IoArg::Lit(c) if *c != 0)
+                        && let Some((cvar, nvar, idx_var, len_var)) = match_while_form_a(body)
+                        && self.var_use_counts.get(&cvar) == Some(&1)
+                        && self.var_use_counts.get(&nvar) == Some(&1)
+                    {
+                        Some(WhileLtKind::FormA {
+                            idx_var,
+                            len_var,
+                            user_body: &body[3..],
+                        })
+                    } else if let IoArg::Var(cvar) = cond
+                        && let Some((idx_var, len_var)) = self.lt_cond_vars.get(cvar).cloned()
+                        && let Some(last_stmt) = body.last()
+                        && matches_lt_assign(last_stmt, cvar, &idx_var, &len_var)
+                        && !crate::io_jit::stmt_list_mutates_var(&body[..body.len() - 1], cvar)
+                        && !stmts_have_unguarded_continue(&body[..body.len() - 1])
+                    {
+                        Some(WhileLtKind::FormB {
+                            cvar: cvar.clone(),
+                            idx_var,
+                            len_var,
+                            check_body: &body[..body.len() - 1],
+                            emit_body: body,
+                        })
                     } else {
-                        self.bytes_len_vars.retain(|lv, bv| {
-                            !crate::io_jit::stmt_list_mutates_var(body, lv)
-                                && !crate::io_jit::stmt_list_mutates_var(body, bv)
-                        });
+                        None
+                    };
+
+                    let mut handled_lt = false;
+                    if let Some(kind) = matched_lt {
+                        let (idx_var, len_var, check_body) = match &kind {
+                            WhileLtKind::FormA {
+                                idx_var,
+                                len_var,
+                                user_body,
+                            } => (idx_var.clone(), len_var.clone(), *user_body),
+                            WhileLtKind::FormB {
+                                idx_var,
+                                len_var,
+                                check_body,
+                                ..
+                            } => (idx_var.clone(), len_var.clone(), *check_body),
+                        };
+                        if self.non_neg_vars.contains(&idx_var)
+                            && !crate::io_jit::stmt_list_mutates_var(check_body, &len_var)
+                            && while_body_idx_only_non_neg_small_step(
+                                check_body, &idx_var, &len_var,
+                            )
+                        {
+                            let proven_arr_pair = self
+                                .arr_len_vars
+                                .get(&len_var)
+                                .cloned()
+                                .filter(|av| !crate::io_jit::stmt_list_mutates_var(check_body, av))
+                                .map(|av| (av, idx_var.clone()));
+                            let proven_vec_info = if !stmts_may_resize_any_vec(check_body) {
+                                self.vec_len_vars
+                                    .get(&len_var)
+                                    .cloned()
+                                    .filter(|(vv, _)| {
+                                        !crate::io_jit::stmt_list_mutates_var(check_body, vv)
+                                    })
+                            } else {
+                                None
+                            };
+                            let proven_bytes_info = if !stmts_may_resize_any_bytes(check_body) {
+                                self.bytes_len_vars
+                                    .get(&len_var)
+                                    .cloned()
+                                    .filter(|(bv, _)| {
+                                        !crate::io_jit::stmt_list_mutates_var(check_body, bv)
+                                    })
+                            } else {
+                                None
+                            };
+                            let proven_vec_pair = proven_vec_info
+                                .as_ref()
+                                .map(|(vv, _)| (vv.clone(), idx_var.clone()));
+                            let proven_bytes_pair = proven_bytes_info
+                                .as_ref()
+                                .map(|(bv, _)| (bv.clone(), idx_var.clone()));
+
+                            if proven_arr_pair.is_some()
+                                || proven_vec_pair.is_some()
+                                || proven_bytes_pair.is_some()
+                            {
+                                handled_lt = true;
+                                // Invalidate pre-loop facts for anything mutated inside `body`,
+                                // preserving `idx_var` in `non_neg_vars` since every mutation is
+                                // a small non-negative step guarded by `idx_var < len_var`.
+                                self.arr_len_vars.retain(|lv, av| {
+                                    !crate::io_jit::stmt_list_mutates_var(body, lv)
+                                        && !crate::io_jit::stmt_list_mutates_var(body, av)
+                                });
+                                if stmts_may_resize_any_vec(body) {
+                                    self.vec_len_vars.clear();
+                                    self.proven_vec_bounds.clear();
+                                } else {
+                                    self.vec_len_vars.retain(|lv, (vv, _)| {
+                                        !crate::io_jit::stmt_list_mutates_var(body, lv)
+                                            && !crate::io_jit::stmt_list_mutates_var(body, vv)
+                                    });
+                                    self.proven_vec_bounds.retain(|(vv, iv)| {
+                                        !crate::io_jit::stmt_list_mutates_var(body, vv)
+                                            && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                                    });
+                                }
+                                if stmts_may_resize_any_bytes(body) {
+                                    self.bytes_len_vars.clear();
+                                    self.proven_bytes_bounds.clear();
+                                } else {
+                                    self.bytes_len_vars.retain(|lv, (bv, _)| {
+                                        !crate::io_jit::stmt_list_mutates_var(body, lv)
+                                            && !crate::io_jit::stmt_list_mutates_var(body, bv)
+                                    });
+                                    self.proven_bytes_bounds.retain(|(bv, iv)| {
+                                        !crate::io_jit::stmt_list_mutates_var(body, bv)
+                                            && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                                    });
+                                }
+                                self.proven_arr_bounds.retain(|(av, iv)| {
+                                    !crate::io_jit::stmt_list_mutates_var(body, av)
+                                        && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                                });
+                                self.lt_cond_vars.retain(|cv, (iv, lv)| {
+                                    !crate::io_jit::stmt_list_mutates_var(body, cv)
+                                        && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                                        && !crate::io_jit::stmt_list_mutates_var(body, lv)
+                                });
+                                self.non_neg_vars.retain(|v| {
+                                    v == &idx_var || !crate::io_jit::stmt_list_mutates_var(body, v)
+                                });
+
+                                let post_arr_len = self.arr_len_vars.clone();
+                                let post_vec_len = self.vec_len_vars.clone();
+                                let post_bytes_len = self.bytes_len_vars.clone();
+                                let post_lt_cond = self.lt_cond_vars.clone();
+                                let post_non_neg = self.non_neg_vars.clone();
+                                let post_proven_arr = self.proven_arr_bounds.clone();
+                                let post_proven_vec = self.proven_vec_bounds.clone();
+                                let post_proven_bytes = self.proven_bytes_bounds.clone();
+
+                                let hoist_vec_info = proven_vec_info
+                                    .filter(|(v, _)| !self.hoisted_vec_data.contains_key(v));
+                                let hoist_bytes_info = proven_bytes_info
+                                    .filter(|(b, _)| !self.hoisted_bytes_data.contains_key(b));
+                                let need_mmap_preheader = hoist_bytes_info.is_some()
+                                    && stmts_have_bytes_set(check_body);
+
+                                let nv = self.b.use_var(self.vars[&len_var]);
+                                let mut saved_hoisted_vec: Option<(String, Option<HoistedVec>)> =
+                                    None;
+                                let mut saved_hoisted_bytes: Option<(
+                                    String,
+                                    Option<HoistedBytes>,
+                                )> = None;
+                                if let Some((vec_var, data)) = hoist_vec_info {
+                                    let prev = self
+                                        .hoisted_vec_data
+                                        .insert(vec_var.clone(), (data, nv));
+                                    saved_hoisted_vec = Some((vec_var, prev));
+                                }
+                                if need_mmap_preheader {
+                                    let enter = match &kind {
+                                        WhileLtKind::FormA { .. } => {
+                                            let iv0 = self.b.use_var(self.vars[&idx_var]);
+                                            self.b.ins().icmp(IntCC::SignedLessThan, iv0, nv)
+                                        }
+                                        WhileLtKind::FormB { cvar, .. } => {
+                                            let cv0 = self.b.use_var(self.vars[cvar]);
+                                            let zero = self.b.ins().iconst(types::I64, 0);
+                                            self.b.ins().icmp(IntCC::NotEqual, cv0, zero)
+                                        }
+                                    };
+                                    let hoist_blk = self.new_block();
+                                    let pre_done = self.new_block();
+                                    let one_i64 = self.b.ins().iconst(types::I64, 1);
+                                    self.b.append_block_param(pre_done, types::I64);
+                                    self.b.ins().brif(
+                                        enter,
+                                        hoist_blk,
+                                        &[],
+                                        pre_done,
+                                        &[one_i64.into()],
+                                    );
+                                    self.b.switch_to_block(hoist_blk);
+                                    self.b.seal_block(hoist_blk);
+                                    if let Some((bytes_var, data)) = hoist_bytes_info {
+                                        let mf = MemFlagsData::new();
+                                        let bh = self.b.use_var(self.vars[&bytes_var]);
+                                        let hp = if self.ptr_ty == types::I64 {
+                                            bh
+                                        } else {
+                                            self.b.ins().ireduce(self.ptr_ty, bh)
+                                        };
+                                        let is_mmap = self.b.ins().uload8(types::I64, mf, hp, 24);
+                                        self.b.ins().jump(pre_done, &[is_mmap.into()]);
+                                        self.b.switch_to_block(pre_done);
+                                        self.b.seal_block(pre_done);
+                                        let mm = self.b.block_params(pre_done)[0];
+                                        let prev = self
+                                            .hoisted_bytes_data
+                                            .insert(bytes_var.clone(), (data, nv, Some(mm)));
+                                        saved_hoisted_bytes = Some((bytes_var, prev));
+                                    } else {
+                                        self.b.ins().jump(pre_done, &[one_i64.into()]);
+                                        self.b.switch_to_block(pre_done);
+                                        self.b.seal_block(pre_done);
+                                    }
+                                } else if let Some((bytes_var, data)) = hoist_bytes_info {
+                                    let prev = self
+                                        .hoisted_bytes_data
+                                        .insert(bytes_var.clone(), (data, nv, None));
+                                    saved_hoisted_bytes = Some((bytes_var, prev));
+                                }
+
+                                // Single-exit header loop (`hdr_blk` -> `body_blk` -> `hdr_blk`,
+                                // `hdr_blk` -> `exit_blk`) avoids entry-bypass PHIs on `exit_blk`
+                                // that trigger Cranelift regalloc2 back-edge register ping-pong!
+                                let hdr_blk = self.new_block();
+                                let body_blk = self.new_block();
+                                let exit_blk = self.new_block();
+                                self.b.ins().jump(hdr_blk, &[]);
+
+                                self.b.switch_to_block(hdr_blk);
+                                let done = match &kind {
+                                    WhileLtKind::FormA { .. } => {
+                                        let iv = self.b.use_var(self.vars[&idx_var]);
+                                        self.b
+                                            .ins()
+                                            .icmp(IntCC::SignedGreaterThanOrEqual, iv, nv)
+                                    }
+                                    WhileLtKind::FormB { cvar, .. } => {
+                                        let cv = self.b.use_var(self.vars[cvar]);
+                                        let zero = self.b.ins().iconst(types::I64, 0);
+                                        self.b.ins().icmp(IntCC::Equal, cv, zero)
+                                    }
+                                };
+                                // Make `body_blk` the fallthrough and `exit_blk` the taken
+                                // branch so the loop executes only 1 taken branch per iteration!
+                                self.b.ins().brif(done, exit_blk, &[], body_blk, &[]);
+
+                                // Enter `body_blk` with `(buf, idx_var)` proven in bounds!
+                                // As soon as `idx_var` is mutated on any path inside `body`,
+                                // `Let`/`Set` removes `(_, idx_var)` from `proven_*_bounds` on
+                                // that path while `hoisted_*_data` stays valid for the whole loop.
+                                if let Some(pair) = proven_arr_pair {
+                                    self.proven_arr_bounds.insert(pair);
+                                }
+                                if let Some(pair) = proven_vec_pair {
+                                    self.proven_vec_bounds.insert(pair);
+                                }
+                                if let Some(pair) = proven_bytes_pair {
+                                    self.proven_bytes_bounds.insert(pair);
+                                }
+
+                                self.b.switch_to_block(body_blk);
+                                self.b.seal_block(body_blk);
+                                let emit_slice = match &kind {
+                                    WhileLtKind::FormA { user_body, .. } => *user_body,
+                                    WhileLtKind::FormB { emit_body, .. } => *emit_body,
+                                };
+                                let (_, term) =
+                                    self.emit_stmts(emit_slice, Some(exit_blk), Some(hdr_blk))?;
+                                if !term {
+                                    self.b.ins().jump(hdr_blk, &[]);
+                                }
+                                self.b.seal_block(hdr_blk);
+
+                                self.b.switch_to_block(exit_blk);
+                                self.b.seal_block(exit_blk);
+                                if let Some((vec_var, prev)) = saved_hoisted_vec {
+                                    match prev {
+                                        Some(v) => {
+                                            self.hoisted_vec_data.insert(vec_var, v);
+                                        }
+                                        None => {
+                                            self.hoisted_vec_data.remove(&vec_var);
+                                        }
+                                    }
+                                }
+                                if let Some((bytes_var, prev)) = saved_hoisted_bytes {
+                                    match prev {
+                                        Some(v) => {
+                                            self.hoisted_bytes_data.insert(bytes_var, v);
+                                        }
+                                        None => {
+                                            self.hoisted_bytes_data.remove(&bytes_var);
+                                        }
+                                    }
+                                }
+                                self.arr_len_vars = post_arr_len;
+                                self.vec_len_vars = post_vec_len;
+                                self.bytes_len_vars = post_bytes_len;
+                                self.lt_cond_vars = post_lt_cond;
+                                self.non_neg_vars = post_non_neg;
+                                self.proven_arr_bounds = post_proven_arr;
+                                self.proven_vec_bounds = post_proven_vec;
+                                self.proven_bytes_bounds = post_proven_bytes;
+                                last = self.b.ins().iconst(types::I64, 0);
+                            }
+                        }
                     }
-                    let post_arr_len = self.arr_len_vars.clone();
-                    let post_vec_len = self.vec_len_vars.clone();
-                    let post_bytes_len = self.bytes_len_vars.clone();
-                    let hdr = self.b.create_block();
-                    let body_blk = self.b.create_block();
-                    let exit_blk = self.b.create_block();
-                    self.b.ins().jump(hdr, &[]);
 
-                    self.b.switch_to_block(hdr);
-                    let cv = self.eval_arg(cond);
-                    let zero = self.b.ins().iconst(types::I64, 0);
-                    let nz = self.b.ins().icmp(IntCC::NotEqual, cv, zero);
-                    self.b.ins().brif(nz, body_blk, &[], exit_blk, &[]);
-
-                    self.b.switch_to_block(body_blk);
-                    self.b.seal_block(body_blk);
-                    let (_, term) = self.emit_stmts(body, Some(exit_blk), Some(hdr))?;
-                    if !term {
+                    if !handled_lt {
+                        self.arr_len_vars.retain(|lv, av| {
+                            !crate::io_jit::stmt_list_mutates_var(body, lv)
+                                && !crate::io_jit::stmt_list_mutates_var(body, av)
+                        });
+                        if stmts_may_resize_any_vec(body) {
+                            self.vec_len_vars.clear();
+                            self.proven_vec_bounds.clear();
+                        } else {
+                            self.vec_len_vars.retain(|lv, (vv, _)| {
+                                !crate::io_jit::stmt_list_mutates_var(body, lv)
+                                    && !crate::io_jit::stmt_list_mutates_var(body, vv)
+                            });
+                            self.proven_vec_bounds.retain(|(vv, iv)| {
+                                !crate::io_jit::stmt_list_mutates_var(body, vv)
+                                    && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                            });
+                        }
+                        if stmts_may_resize_any_bytes(body) {
+                            self.bytes_len_vars.clear();
+                            self.proven_bytes_bounds.clear();
+                        } else {
+                            self.bytes_len_vars.retain(|lv, (bv, _)| {
+                                !crate::io_jit::stmt_list_mutates_var(body, lv)
+                                    && !crate::io_jit::stmt_list_mutates_var(body, bv)
+                            });
+                            self.proven_bytes_bounds.retain(|(bv, iv)| {
+                                !crate::io_jit::stmt_list_mutates_var(body, bv)
+                                    && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                            });
+                        }
+                        self.proven_arr_bounds.retain(|(av, iv)| {
+                            !crate::io_jit::stmt_list_mutates_var(body, av)
+                                && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                        });
+                        self.lt_cond_vars.retain(|cv, (iv, lv)| {
+                            !crate::io_jit::stmt_list_mutates_var(body, cv)
+                                && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                                && !crate::io_jit::stmt_list_mutates_var(body, lv)
+                        });
+                        self.non_neg_vars
+                            .retain(|v| !crate::io_jit::stmt_list_mutates_var(body, v));
+                        let post_arr_len = self.arr_len_vars.clone();
+                        let post_vec_len = self.vec_len_vars.clone();
+                        let post_bytes_len = self.bytes_len_vars.clone();
+                        let post_lt_cond = self.lt_cond_vars.clone();
+                        let post_non_neg = self.non_neg_vars.clone();
+                        let post_proven_arr = self.proven_arr_bounds.clone();
+                        let post_proven_vec = self.proven_vec_bounds.clone();
+                        let post_proven_bytes = self.proven_bytes_bounds.clone();
+                        let hdr = self.b.create_block();
+                        let body_blk = self.b.create_block();
+                        let exit_blk = self.b.create_block();
                         self.b.ins().jump(hdr, &[]);
-                    }
-                    self.b.seal_block(hdr);
 
-                    self.b.switch_to_block(exit_blk);
-                    self.b.seal_block(exit_blk);
-                    self.arr_len_vars = post_arr_len;
-                    self.vec_len_vars = post_vec_len;
-                    self.bytes_len_vars = post_bytes_len;
-                    last = self.b.ins().iconst(types::I64, 0);
+                        self.b.switch_to_block(hdr);
+                        let cv = self.eval_arg(cond);
+                        let zero = self.b.ins().iconst(types::I64, 0);
+                        let nz = self.b.ins().icmp(IntCC::NotEqual, cv, zero);
+                        self.b.ins().brif(nz, body_blk, &[], exit_blk, &[]);
+
+                        self.b.switch_to_block(body_blk);
+                        self.b.seal_block(body_blk);
+                        let (_, term) = self.emit_stmts(body, Some(exit_blk), Some(hdr))?;
+                        if !term {
+                            self.b.ins().jump(hdr, &[]);
+                        }
+                        self.b.seal_block(hdr);
+
+                        self.b.switch_to_block(exit_blk);
+                        self.b.seal_block(exit_blk);
+                        self.arr_len_vars = post_arr_len;
+                        self.vec_len_vars = post_vec_len;
+                        self.bytes_len_vars = post_bytes_len;
+                        self.lt_cond_vars = post_lt_cond;
+                        self.non_neg_vars = post_non_neg;
+                        self.proven_arr_bounds = post_proven_arr;
+                        self.proven_vec_bounds = post_proven_vec;
+                        self.proven_bytes_bounds = post_proven_bytes;
+                        last = self.b.ins().iconst(types::I64, 0);
+                    }
                 }
                 IoStmt::ForRange {
                     var,
@@ -2556,11 +3055,57 @@ impl AotIoCtx<'_, '_> {
                     let ev = self.eval_arg(end);
                     let loop_var = self.vars[var];
                     self.b.def_var(loop_var, sv);
-                    let was_non_neg = self.non_neg_vars.contains(var);
-                    let start_non_neg = matches!(start, IoArg::Lit(c) if *c >= 0);
-                    if start_non_neg {
-                        self.non_neg_vars.insert(var.clone());
+                    let start_non_neg = match start {
+                        IoArg::Lit(c) => *c >= 0,
+                        IoArg::Var(v) => self.non_neg_vars.contains(v),
+                        IoArg::Str(_) => false,
+                    };
+                    self.proven_arr_bounds.retain(|(av, iv)| {
+                        av != var
+                            && iv != var
+                            && !crate::io_jit::stmt_list_mutates_var(body, av)
+                            && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                    });
+                    if stmts_may_resize_any_vec(body) {
+                        self.proven_vec_bounds.clear();
+                    } else {
+                        self.proven_vec_bounds.retain(|(vv, iv)| {
+                            vv != var
+                                && iv != var
+                                && !crate::io_jit::stmt_list_mutates_var(body, vv)
+                                && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                        });
                     }
+                    if stmts_may_resize_any_bytes(body) {
+                        self.proven_bytes_bounds.clear();
+                    } else {
+                        self.proven_bytes_bounds.retain(|(bv, iv)| {
+                            bv != var
+                                && iv != var
+                                && !crate::io_jit::stmt_list_mutates_var(body, bv)
+                                && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                        });
+                    }
+                    self.lt_cond_vars.retain(|cv, (iv, lv)| {
+                        cv != var
+                            && iv != var
+                            && lv != var
+                            && !crate::io_jit::stmt_list_mutates_var(body, cv)
+                            && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                            && !crate::io_jit::stmt_list_mutates_var(body, lv)
+                    });
+                    self.non_neg_vars
+                        .retain(|v| v == var || !crate::io_jit::stmt_list_mutates_var(body, v));
+                    if start_non_neg && !crate::io_jit::stmt_list_mutates_var(body, var) {
+                        self.non_neg_vars.insert(var.clone());
+                    } else {
+                        self.non_neg_vars.remove(var);
+                    }
+                    let post_proven_arr = self.proven_arr_bounds.clone();
+                    let post_proven_vec = self.proven_vec_bounds.clone();
+                    let post_proven_bytes = self.proven_bytes_bounds.clone();
+                    let post_lt_cond = self.lt_cond_vars.clone();
+                    let post_non_neg = self.non_neg_vars.clone();
                     let proven_pair = if matches!(start, IoArg::Lit(0))
                         && !crate::io_jit::stmt_list_mutates_var(body, var)
                         && let IoArg::Var(end_var) = end
@@ -2572,29 +3117,29 @@ impl AotIoCtx<'_, '_> {
                     } else {
                         None
                     };
-                    let proven_vec_pair = if matches!(start, IoArg::Lit(0))
+                    let proven_vec_info = if matches!(start, IoArg::Lit(0))
                         && !crate::io_jit::stmt_list_mutates_var(body, var)
                         && !stmts_may_resize_any_vec(body)
                         && let IoArg::Var(end_var) = end
-                        && let Some(vec_var) = self.vec_len_vars.get(end_var).cloned()
+                        && let Some((vec_var, data)) = self.vec_len_vars.get(end_var).cloned()
                         && !crate::io_jit::stmt_list_mutates_var(body, &vec_var)
                         && self.proven_vec_bounds.insert((vec_var.clone(), var.clone()))
                     {
-                        Some((vec_var, var.clone()))
+                        Some((vec_var, data))
                     } else {
                         None
                     };
-                    let proven_bytes_pair = if matches!(start, IoArg::Lit(0))
+                    let proven_bytes_info = if matches!(start, IoArg::Lit(0))
                         && !crate::io_jit::stmt_list_mutates_var(body, var)
                         && !stmts_may_resize_any_bytes(body)
                         && let IoArg::Var(end_var) = end
-                        && let Some(bytes_var) = self.bytes_len_vars.get(end_var).cloned()
+                        && let Some((bytes_var, data)) = self.bytes_len_vars.get(end_var).cloned()
                         && !crate::io_jit::stmt_list_mutates_var(body, &bytes_var)
                         && self
                             .proven_bytes_bounds
                             .insert((bytes_var.clone(), var.clone()))
                     {
-                        Some((bytes_var, var.clone()))
+                        Some((bytes_var, data))
                     } else {
                         None
                     };
@@ -2607,7 +3152,7 @@ impl AotIoCtx<'_, '_> {
                     if stmts_may_resize_any_vec(body) {
                         self.vec_len_vars.clear();
                     } else {
-                        self.vec_len_vars.retain(|lv, vv| {
+                        self.vec_len_vars.retain(|lv, (vv, _)| {
                             lv != var
                                 && vv != var
                                 && !crate::io_jit::stmt_list_mutates_var(body, lv)
@@ -2617,7 +3162,7 @@ impl AotIoCtx<'_, '_> {
                     if stmts_may_resize_any_bytes(body) {
                         self.bytes_len_vars.clear();
                     } else {
-                        self.bytes_len_vars.retain(|lv, bv| {
+                        self.bytes_len_vars.retain(|lv, (bv, _)| {
                             lv != var
                                 && bv != var
                                 && !crate::io_jit::stmt_list_mutates_var(body, lv)
@@ -2628,65 +3173,77 @@ impl AotIoCtx<'_, '_> {
                     let post_vec_len = self.vec_len_vars.clone();
                     let post_bytes_len = self.bytes_len_vars.clone();
 
-                    // Loop-inverted guarded preheader: check `sv < ev` once before entering the
-                    // loop so we eliminate one back-edge branch AND safely hoist loop-invariant
-                    // `UltraBytes`/`UltraVec` data pointers (`0 < ev == len` proves `h != 0`).
-                    let hoist_vec_var = proven_vec_pair
-                        .as_ref()
-                        .map(|(v, _)| v.clone())
-                        .filter(|v| !self.hoisted_vec_data.contains_key(v));
-                    let hoist_bytes_var = proven_bytes_pair
-                        .as_ref()
-                        .map(|(b, _)| b.clone())
-                        .filter(|b| !self.hoisted_bytes_data.contains_key(b));
-                    let need_preheader = hoist_vec_var.is_some() || hoist_bytes_var.is_some();
+                    let hoist_vec_info = proven_vec_info
+                        .filter(|(v, _)| !self.hoisted_vec_data.contains_key(v));
+                    let hoist_bytes_info = proven_bytes_info
+                        .filter(|(b, _)| !self.hoisted_bytes_data.contains_key(b));
+                    let need_mmap_preheader =
+                        hoist_bytes_info.is_some() && stmts_have_bytes_set(body);
 
-                    let body_blk = self.b.create_block();
-                    let step_blk = self.b.create_block();
-                    let exit_blk = self.b.create_block();
-                    let enter_blk = if need_preheader {
-                        self.b.create_block()
-                    } else {
-                        body_blk
-                    };
-                    let enter = self.b.ins().icmp(IntCC::SignedLessThan, sv, ev);
-                    self.b.ins().brif(enter, enter_blk, &[], exit_blk, &[]);
-
-                    let mut saved_hoisted_vec: Option<(String, Option<ClVal>)> = None;
-                    let mut saved_hoisted_bytes: Option<(String, Option<(ClVal, ClVal)>)> = None;
-                    if need_preheader {
-                        self.b.switch_to_block(enter_blk);
-                        self.b.seal_block(enter_blk);
-                        let mf = MemFlagsData::new();
-                        if let Some(vec_var) = hoist_vec_var {
-                            let vh = self.b.use_var(self.vars[&vec_var]);
-                            let hp = if self.ptr_ty == types::I64 {
-                                vh
-                            } else {
-                                self.b.ins().ireduce(self.ptr_ty, vh)
-                            };
-                            let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
-                            let prev = self.hoisted_vec_data.insert(vec_var.clone(), data);
-                            saved_hoisted_vec = Some((vec_var, prev));
-                        }
-                        if let Some(bytes_var) = hoist_bytes_var {
+                    let mut saved_hoisted_vec: Option<(String, Option<HoistedVec>)> = None;
+                    let mut saved_hoisted_bytes: Option<(String, Option<HoistedBytes>)> = None;
+                    if let Some((vec_var, data)) = hoist_vec_info {
+                        let prev = self
+                            .hoisted_vec_data
+                            .insert(vec_var.clone(), (data, ev));
+                        saved_hoisted_vec = Some((vec_var, prev));
+                    }
+                    if need_mmap_preheader {
+                        let enter = self.b.ins().icmp(IntCC::SignedLessThan, sv, ev);
+                        let hoist_blk = self.new_block();
+                        let pre_done = self.new_block();
+                        let one_i64 = self.b.ins().iconst(types::I64, 1);
+                        self.b.append_block_param(pre_done, types::I64);
+                        self.b
+                            .ins()
+                            .brif(enter, hoist_blk, &[], pre_done, &[one_i64.into()]);
+                        self.b.switch_to_block(hoist_blk);
+                        self.b.seal_block(hoist_blk);
+                        if let Some((bytes_var, data)) = hoist_bytes_info {
+                            let mf = MemFlagsData::new();
                             let bh = self.b.use_var(self.vars[&bytes_var]);
                             let hp = if self.ptr_ty == types::I64 {
                                 bh
                             } else {
                                 self.b.ins().ireduce(self.ptr_ty, bh)
                             };
-                            let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
                             let is_mmap = self.b.ins().uload8(types::I64, mf, hp, 24);
+                            self.b.ins().jump(pre_done, &[is_mmap.into()]);
+                            self.b.switch_to_block(pre_done);
+                            self.b.seal_block(pre_done);
+                            let mm = self.b.block_params(pre_done)[0];
                             let prev = self
                                 .hoisted_bytes_data
-                                .insert(bytes_var.clone(), (data, is_mmap));
+                                .insert(bytes_var.clone(), (data, ev, Some(mm)));
                             saved_hoisted_bytes = Some((bytes_var, prev));
+                        } else {
+                            self.b.ins().jump(pre_done, &[one_i64.into()]);
+                            self.b.switch_to_block(pre_done);
+                            self.b.seal_block(pre_done);
                         }
-                        self.b.ins().jump(body_blk, &[]);
+                    } else if let Some((bytes_var, data)) = hoist_bytes_info {
+                        let prev = self
+                            .hoisted_bytes_data
+                            .insert(bytes_var.clone(), (data, ev, None));
+                        saved_hoisted_bytes = Some((bytes_var, prev));
                     }
 
+                    // Single-exit header loop eliminates entry-bypass PHIs on `exit_blk` so
+                    // Cranelift regalloc2 keeps accumulators directly in their live registers.
+                    let hdr_blk = self.new_block();
+                    let body_blk = self.new_block();
+                    let step_blk = self.new_block();
+                    let exit_blk = self.new_block();
+                    self.b.ins().jump(hdr_blk, &[]);
+
+                    self.b.switch_to_block(hdr_blk);
+                    let cur = self.b.use_var(loop_var);
+                    let done = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, cur, ev);
+                    // Make `body_blk` the fallthrough so the loop executes 1 taken branch/iter!
+                    self.b.ins().brif(done, exit_blk, &[], body_blk, &[]);
+
                     self.b.switch_to_block(body_blk);
+                    self.b.seal_block(body_blk);
                     let (_, term) = self.emit_stmts(body, Some(exit_blk), Some(step_blk))?;
                     if !term {
                         self.b.ins().jump(step_blk, &[]);
@@ -2697,9 +3254,8 @@ impl AotIoCtx<'_, '_> {
                     let cur2 = self.b.use_var(loop_var);
                     let next = self.b.ins().iadd_imm_s(cur2, 1);
                     self.b.def_var(loop_var, next);
-                    let lt = self.b.ins().icmp(IntCC::SignedLessThan, next, ev);
-                    self.b.ins().brif(lt, body_blk, &[], exit_blk, &[]);
-                    self.b.seal_block(body_blk);
+                    self.b.ins().jump(hdr_blk, &[]);
+                    self.b.seal_block(hdr_blk);
 
                     self.b.switch_to_block(exit_blk);
                     self.b.seal_block(exit_blk);
@@ -2723,18 +3279,12 @@ impl AotIoCtx<'_, '_> {
                             }
                         }
                     }
-                    if let Some(pair) = proven_pair {
-                        self.proven_arr_bounds.remove(&pair);
-                    }
-                    if let Some(pair) = proven_vec_pair {
-                        self.proven_vec_bounds.remove(&pair);
-                    }
-                    if let Some(pair) = proven_bytes_pair {
-                        self.proven_bytes_bounds.remove(&pair);
-                    }
-                    if !was_non_neg {
-                        self.non_neg_vars.remove(var);
-                    }
+                    let _ = proven_pair;
+                    self.proven_arr_bounds = post_proven_arr;
+                    self.proven_vec_bounds = post_proven_vec;
+                    self.proven_bytes_bounds = post_proven_bytes;
+                    self.lt_cond_vars = post_lt_cond;
+                    self.non_neg_vars = post_non_neg;
                     self.arr_len_vars = post_arr_len;
                     self.vec_len_vars = post_vec_len;
                     self.bytes_len_vars = post_bytes_len;
@@ -2753,24 +3303,63 @@ impl AotIoCtx<'_, '_> {
                     });
                     if stmts_may_resize_any_vec(body) {
                         self.vec_len_vars.clear();
+                        self.proven_vec_bounds.clear();
                     } else {
-                        self.vec_len_vars.retain(|lv, vv| {
+                        self.vec_len_vars.retain(|lv, (vv, _)| {
                             lv != id_var
                                 && vv != id_var
                                 && !crate::io_jit::stmt_list_mutates_var(body, lv)
                                 && !crate::io_jit::stmt_list_mutates_var(body, vv)
                         });
+                        self.proven_vec_bounds.retain(|(vv, iv)| {
+                            vv != id_var
+                                && iv != id_var
+                                && !crate::io_jit::stmt_list_mutates_var(body, vv)
+                                && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                        });
                     }
                     if stmts_may_resize_any_bytes(body) {
                         self.bytes_len_vars.clear();
+                        self.proven_bytes_bounds.clear();
                     } else {
-                        self.bytes_len_vars.retain(|lv, bv| {
+                        self.bytes_len_vars.retain(|lv, (bv, _)| {
                             lv != id_var
                                 && bv != id_var
                                 && !crate::io_jit::stmt_list_mutates_var(body, lv)
                                 && !crate::io_jit::stmt_list_mutates_var(body, bv)
                         });
+                        self.proven_bytes_bounds.retain(|(bv, iv)| {
+                            bv != id_var
+                                && iv != id_var
+                                && !crate::io_jit::stmt_list_mutates_var(body, bv)
+                                && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                        });
                     }
+                    self.proven_arr_bounds.retain(|(av, iv)| {
+                        av != id_var
+                            && iv != id_var
+                            && !crate::io_jit::stmt_list_mutates_var(body, av)
+                            && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                    });
+                    self.lt_cond_vars.retain(|cv, (iv, lv)| {
+                        cv != id_var
+                            && iv != id_var
+                            && lv != id_var
+                            && !crate::io_jit::stmt_list_mutates_var(body, cv)
+                            && !crate::io_jit::stmt_list_mutates_var(body, iv)
+                            && !crate::io_jit::stmt_list_mutates_var(body, lv)
+                    });
+                    self.non_neg_vars.retain(|v| {
+                        v != id_var && !crate::io_jit::stmt_list_mutates_var(body, v)
+                    });
+                    let post_arr_len = self.arr_len_vars.clone();
+                    let post_vec_len = self.vec_len_vars.clone();
+                    let post_bytes_len = self.bytes_len_vars.clone();
+                    let post_lt_cond = self.lt_cond_vars.clone();
+                    let post_non_neg = self.non_neg_vars.clone();
+                    let post_proven_arr = self.proven_arr_bounds.clone();
+                    let post_proven_vec = self.proven_vec_bounds.clone();
+                    let post_proven_bytes = self.proven_bytes_bounds.clone();
                     let tid = self
                         .checked
                         .module
@@ -2818,6 +3407,14 @@ impl AotIoCtx<'_, '_> {
 
                     self.b.switch_to_block(exit_blk);
                     self.b.seal_block(exit_blk);
+                    self.arr_len_vars = post_arr_len;
+                    self.vec_len_vars = post_vec_len;
+                    self.bytes_len_vars = post_bytes_len;
+                    self.lt_cond_vars = post_lt_cond;
+                    self.non_neg_vars = post_non_neg;
+                    self.proven_arr_bounds = post_proven_arr;
+                    self.proven_vec_bounds = post_proven_vec;
+                    self.proven_bytes_bounds = post_proven_bytes;
                     last = self.b.ins().iconst(types::I64, 0);
                 }
             }
@@ -3196,7 +3793,7 @@ impl AotIoCtx<'_, '_> {
             }
             IoExpr::BytesPtr { buf } => {
                 if let IoArg::Var(b) = buf
-                    && let Some(&(data, _)) = self.hoisted_bytes_data.get(b)
+                    && let Some(&(data, _, _)) = self.hoisted_bytes_data.get(b)
                 {
                     let v = if self.ptr_ty == types::I64 {
                         data
@@ -3215,19 +3812,23 @@ impl AotIoCtx<'_, '_> {
             }
             IoExpr::BytesGet { buf, idx } => {
                 let vi = self.eval_arg(idx);
-                if let (IoArg::Var(b), IoArg::Var(i)) = (buf, idx)
-                    && self.proven_bytes_bounds.contains(&(b.clone(), i.clone()))
-                {
-                    if let Some(&(data, _)) = self.hoisted_bytes_data.get(b) {
-                        Ok(self.emit_bytes_get_hoisted(data, vi))
-                    } else {
-                        let vb = self.eval_arg(buf);
-                        Ok(self.emit_bytes_get_unchecked(vb, vi))
+                if let IoArg::Var(b) = buf {
+                    if let IoArg::Var(i) = idx
+                        && self.proven_bytes_bounds.contains(&(b.clone(), i.clone()))
+                    {
+                        if let Some(&(data, _, _)) = self.hoisted_bytes_data.get(b) {
+                            return Ok(self.emit_bytes_get_hoisted(data, vi));
+                        } else {
+                            let vb = self.eval_arg(buf);
+                            return Ok(self.emit_bytes_get_unchecked(vb, vi));
+                        }
                     }
-                } else {
-                    let vb = self.eval_arg(buf);
-                    Ok(self.emit_bytes_get_inline(vb, vi))
+                    if let Some(&(data, len, _)) = self.hoisted_bytes_data.get(b) {
+                        return Ok(self.emit_bytes_get_hoisted_checked(data, len, vi));
+                    }
                 }
+                let vb = self.eval_arg(buf);
+                Ok(self.emit_bytes_get_inline(vb, vi))
             }
             IoExpr::MapNew => {
                 let inst = self.b.ins().call(self.rt_refs.map_new, &[]);
@@ -3543,19 +4144,23 @@ impl AotIoCtx<'_, '_> {
             }
             IoExpr::VecGet { vec, idx } => {
                 let vi = self.eval_arg(idx);
-                if let (IoArg::Var(v), IoArg::Var(i)) = (vec, idx)
-                    && self.proven_vec_bounds.contains(&(v.clone(), i.clone()))
-                {
-                    if let Some(&data) = self.hoisted_vec_data.get(v) {
-                        Ok(self.emit_vec_get_hoisted(data, vi))
-                    } else {
-                        let vv = self.eval_arg(vec);
-                        Ok(self.emit_vec_get_unchecked(vv, vi))
+                if let IoArg::Var(v) = vec {
+                    if let IoArg::Var(i) = idx
+                        && self.proven_vec_bounds.contains(&(v.clone(), i.clone()))
+                    {
+                        if let Some(&(data, _)) = self.hoisted_vec_data.get(v) {
+                            return Ok(self.emit_vec_get_hoisted(data, vi));
+                        } else {
+                            let vv = self.eval_arg(vec);
+                            return Ok(self.emit_vec_get_unchecked(vv, vi));
+                        }
                     }
-                } else {
-                    let vv = self.eval_arg(vec);
-                    Ok(self.emit_vec_get_inline(vv, vi))
+                    if let Some(&(data, len)) = self.hoisted_vec_data.get(v) {
+                        return Ok(self.emit_vec_get_hoisted_checked(data, len, vi));
+                    }
                 }
+                let vv = self.eval_arg(vec);
+                Ok(self.emit_vec_get_inline(vv, vi))
             }
             IoExpr::VecPop { vec } => {
                 let vv = self.eval_arg(vec);
@@ -3567,7 +4172,7 @@ impl AotIoCtx<'_, '_> {
             }
             IoExpr::VecPtr { vec } => {
                 if let IoArg::Var(v) = vec
-                    && let Some(&data) = self.hoisted_vec_data.get(v)
+                    && let Some(&(data, _)) = self.hoisted_vec_data.get(v)
                 {
                     let val = if self.ptr_ty == types::I64 {
                         data
@@ -3582,6 +4187,39 @@ impl AotIoCtx<'_, '_> {
             }
             IoExpr::HotswapPoll => Ok(self.b.ins().iconst(types::I64, 0)),
         }
+    }
+
+    /// Inline load `(len = [h + 8], data = [h + 0])` (or `(0, 0)` if `h == 0`) in one null check.
+    /// Loading `data` alongside `len` frees the handle register before loops start, avoiding
+    /// register-allocator conflicts between the handle and loop accumulators.
+    fn emit_hdr_load_len_and_data(&mut self, h: ClVal) -> (ClVal, ClVal) {
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let zero_ptr = self.b.ins().iconst(self.ptr_ty, 0);
+        let ok = self.b.ins().icmp(IntCC::NotEqual, h, zero);
+        let do_blk = self.new_block();
+        let join = self.new_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.append_block_param(join, self.ptr_ty);
+        self.b
+            .ins()
+            .brif(ok, do_blk, &[], join, &[zero.into(), zero_ptr.into()]);
+
+        self.b.switch_to_block(do_blk);
+        self.b.seal_block(do_blk);
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        let mf = MemFlagsData::new();
+        let len = self.b.ins().load(types::I64, mf, hp, 8);
+        let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
+        self.b.ins().jump(join, &[len.into(), data.into()]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        let ps = self.b.block_params(join);
+        (ps[0], ps[1])
     }
 
     /// Inline load `[h + offset]` (`0` if `h == 0`) for `UltraVec` / `UltraBytes` header fields.
@@ -3659,6 +4297,57 @@ impl AotIoCtx<'_, '_> {
         };
         let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
         self.emit_vec_set_hoisted(data, idx, val);
+    }
+
+    /// Bounds-checked `vec_get` using loop-hoisted `(data, len)` registers (zero null-check, zero header loads).
+    fn emit_vec_get_hoisted_checked(&mut self, data: ClVal, len: ClVal, idx: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let in_b = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+        let load_blk = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.ins().brif(in_b, load_blk, &[], join, &[zero.into()]);
+
+        self.b.switch_to_block(load_blk);
+        self.b.seal_block(load_blk);
+        let off = self.b.ins().ishl_imm_u(idx, 3);
+        let off_p = if self.ptr_ty == types::I64 {
+            off
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, off)
+        };
+        let addr = self.b.ins().iadd(data, off_p);
+        let val = self.b.ins().load(types::I64, mf, addr, 0);
+        self.b.ins().jump(join, &[val.into()]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Bounds-checked `vec_set` using loop-hoisted `(data, len)` registers (zero null-check, zero header loads).
+    fn emit_vec_set_hoisted_checked(&mut self, data: ClVal, len: ClVal, idx: ClVal, val: ClVal) {
+        let mf = MemFlagsData::new();
+        let in_b = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+        let st_blk = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.ins().brif(in_b, st_blk, &[], join, &[]);
+
+        self.b.switch_to_block(st_blk);
+        self.b.seal_block(st_blk);
+        let off = self.b.ins().ishl_imm_u(idx, 3);
+        let off_p = if self.ptr_ty == types::I64 {
+            off
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, off)
+        };
+        let addr = self.b.ins().iadd(data, off_p);
+        self.b.ins().store(mf, val, addr, 0);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
     }
 
     /// Inline bounds-checked `vec_get(h, idx)` -> `data[idx]` or `0`.
@@ -3761,6 +4450,65 @@ impl AotIoCtx<'_, '_> {
         };
         let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
         self.emit_bytes_get_hoisted(data, idx)
+    }
+
+    /// Bounds-checked `bytes_get` using loop-hoisted `(data, len)` registers (zero null-check, zero header loads).
+    fn emit_bytes_get_hoisted_checked(&mut self, data: ClVal, len: ClVal, idx: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let in_b = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+        let load_blk = self.new_block();
+        let join = self.new_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.ins().brif(in_b, load_blk, &[], join, &[zero.into()]);
+
+        self.b.switch_to_block(load_blk);
+        self.b.seal_block(load_blk);
+        let off_p = if self.ptr_ty == types::I64 {
+            idx
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, idx)
+        };
+        let addr = self.b.ins().iadd(data, off_p);
+        let val = self.b.ins().uload8(types::I64, mf, addr, 0);
+        self.b.ins().jump(join, &[val.into()]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Bounds-checked + mmap-safe `bytes_set` using loop-hoisted `(data, len, is_mmap)` registers.
+    fn emit_bytes_set_hoisted_checked(
+        &mut self,
+        data: ClVal,
+        len: ClVal,
+        is_mmap: ClVal,
+        idx: ClVal,
+        byte: ClVal,
+    ) {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let writable = self.b.ins().icmp(IntCC::Equal, is_mmap, zero);
+        let in_b = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+        let can_write = self.b.ins().band(writable, in_b);
+        let st_blk = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.ins().brif(can_write, st_blk, &[], join, &[]);
+
+        self.b.switch_to_block(st_blk);
+        self.b.seal_block(st_blk);
+        let off_p = if self.ptr_ty == types::I64 {
+            idx
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, idx)
+        };
+        let addr = self.b.ins().iadd(data, off_p);
+        self.b.ins().istore8(mf, byte, addr, 0);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
     }
 
     /// Inline bounds-checked `bytes_get(h, idx)` -> unsigned byte `0..=255` or `0` if null/OOB.
@@ -8280,6 +9028,1238 @@ fn inline_small_io_calls(orig_ios: &[IoDef]) -> Vec<IoDef> {
     inline_small_io_calls_with_stats(orig_ios).0
 }
 
+/// Exhaustively visits every `IoArg` inside `expr` by shared reference (zero wildcards).
+fn visit_io_expr_args_ref(expr: &IoExpr, f: &mut impl FnMut(&IoArg)) {
+    match expr {
+        IoExpr::Val(a) | IoExpr::Un { a, .. } => f(a),
+        IoExpr::Bin { a, b, .. } => {
+            f(a);
+            f(b);
+        }
+        IoExpr::Sel { cond, t, f: fls } => {
+            f(cond);
+            f(t);
+            f(fls);
+        }
+        IoExpr::ExtCall { args, .. }
+        | IoExpr::FnCall { args, .. }
+        | IoExpr::StepTx { args, .. }
+        | IoExpr::IoCall { args, .. } => {
+            for a in args {
+                f(a);
+            }
+        }
+        IoExpr::BufAlloc { .. }
+        | IoExpr::RegGet { .. }
+        | IoExpr::TblCount { .. }
+        | IoExpr::RelCount { .. }
+        | IoExpr::ArgCount
+        | IoExpr::ConstLen { .. }
+        | IoExpr::MapNew
+        | IoExpr::ClockNs
+        | IoExpr::HotswapPoll => {}
+        IoExpr::BufGetU32 { buf, offset }
+        | IoExpr::BufGetI64 { buf, offset }
+        | IoExpr::BufGetU8 { buf, offset } => {
+            f(buf);
+            f(offset);
+        }
+        IoExpr::PtrReadU8 { ptr, offset }
+        | IoExpr::PtrReadI32 { ptr, offset }
+        | IoExpr::PtrReadI64 { ptr, offset } => {
+            f(ptr);
+            f(offset);
+        }
+        IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => f(id),
+        IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => f(index),
+        IoExpr::ConstGet { idx, .. } => f(idx),
+        IoExpr::MemEq { a, b, len } => {
+            f(a);
+            f(b);
+            f(len);
+        }
+        IoExpr::MemFind {
+            hay,
+            hlen,
+            needle,
+            nlen,
+        } => {
+            f(hay);
+            f(hlen);
+            f(needle);
+            f(nlen);
+        }
+        IoExpr::FmtI64 { val, dst, cap } => {
+            f(val);
+            f(dst);
+            f(cap);
+        }
+        IoExpr::ParseI64 { ptr, len }
+        | IoExpr::MemCountClass { ptr, len, .. }
+        | IoExpr::MemFindClass { ptr, len, .. }
+        | IoExpr::MemHash { ptr, len }
+        | IoExpr::MemSha256 { ptr, len } => {
+            f(ptr);
+            f(len);
+        }
+        IoExpr::MemFindU8 { ptr, len, byte } | IoExpr::MemCountU8 { ptr, len, byte } => {
+            f(ptr);
+            f(len);
+            f(byte);
+        }
+        IoExpr::MemCountRuns {
+            ptr,
+            len,
+            init_in,
+            ..
+        } => {
+            f(ptr);
+            f(len);
+            f(init_in);
+        }
+        IoExpr::MemCrc32 { ptr, len, seed } => {
+            f(ptr);
+            f(len);
+            f(seed);
+        }
+        IoExpr::MemCompress { ptr, len, mode } | IoExpr::MemDecompress { ptr, len, mode } => {
+            f(ptr);
+            f(len);
+            f(mode);
+        }
+        IoExpr::BytesNew { cap } => f(cap),
+        IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => f(buf),
+        IoExpr::BytesGet { buf, idx } => {
+            f(buf);
+            f(idx);
+        }
+        IoExpr::MapGetPtr { map, kptr, klen }
+        | IoExpr::MapGetLen { map, kptr, klen }
+        | IoExpr::MapHas { map, kptr, klen }
+        | IoExpr::MapDel { map, kptr, klen } => {
+            f(map);
+            f(kptr);
+            f(klen);
+        }
+        IoExpr::MapGetI64 {
+            map,
+            kptr,
+            klen,
+            default,
+        } => {
+            f(map);
+            f(kptr);
+            f(klen);
+            f(default);
+        }
+        IoExpr::MapAddI64 {
+            map,
+            kptr,
+            klen,
+            delta,
+        } => {
+            f(map);
+            f(kptr);
+            f(klen);
+            f(delta);
+        }
+        IoExpr::MapLen { map } => f(map),
+        IoExpr::MapKeyPtr { map, idx }
+        | IoExpr::MapKeyLen { map, idx }
+        | IoExpr::MapValPtr { map, idx }
+        | IoExpr::MapValLen { map, idx }
+        | IoExpr::MapValI64 { map, idx } => {
+            f(map);
+            f(idx);
+        }
+        IoExpr::IoWrite { fd, ptr, len } => {
+            f(fd);
+            f(ptr);
+            f(len);
+        }
+        IoExpr::IoRead { fd, ptr, cap } => {
+            f(fd);
+            f(ptr);
+            f(cap);
+        }
+        IoExpr::IoReadAll { fd }
+        | IoExpr::IoClose { fd }
+        | IoExpr::TcpPort { fd }
+        | IoExpr::TcpAccept { fd } => f(fd),
+        IoExpr::IoSetNonblock { fd, flag } => {
+            f(fd);
+            f(flag);
+        }
+        IoExpr::IoPoll {
+            fds,
+            ready,
+            timeout_ms,
+        } => {
+            f(fds);
+            f(ready);
+            f(timeout_ms);
+        }
+        IoExpr::TcpListen { port } => f(port),
+        IoExpr::TcpConnect {
+            host_ptr,
+            host_len,
+            port,
+        } => {
+            f(host_ptr);
+            f(host_len);
+            f(port);
+        }
+        IoExpr::FileRead { path_ptr, path_len }
+        | IoExpr::DirList { path_ptr, path_len }
+        | IoExpr::DirListTyped { path_ptr, path_len }
+        | IoExpr::PathStat { path_ptr, path_len }
+        | IoExpr::DirCreate { path_ptr, path_len }
+        | IoExpr::PathRemove { path_ptr, path_len } => {
+            f(path_ptr);
+            f(path_len);
+        }
+        IoExpr::PathRename {
+            old_ptr,
+            old_len,
+            new_ptr,
+            new_len,
+        } => {
+            f(old_ptr);
+            f(old_len);
+            f(new_ptr);
+            f(new_len);
+        }
+        IoExpr::EnvGet { name_ptr, name_len } => {
+            f(name_ptr);
+            f(name_len);
+        }
+        IoExpr::ProcExec {
+            cmd_ptr,
+            cmd_len,
+            out_buf,
+        } => {
+            f(cmd_ptr);
+            f(cmd_len);
+            f(out_buf);
+        }
+        IoExpr::ReCompile {
+            pat_ptr,
+            pat_len,
+            flags,
+        } => {
+            f(pat_ptr);
+            f(pat_len);
+            f(flags);
+        }
+        IoExpr::ReMatch { re, ptr, len } | IoExpr::ReFind { re, ptr, len } => {
+            f(re);
+            f(ptr);
+            f(len);
+        }
+        IoExpr::FileWrite {
+            path_ptr,
+            path_len,
+            data_ptr,
+            data_len,
+        }
+        | IoExpr::FileAppend {
+            path_ptr,
+            path_len,
+            data_ptr,
+            data_len,
+        } => {
+            f(path_ptr);
+            f(path_len);
+            f(data_ptr);
+            f(data_len);
+        }
+        IoExpr::MemCmp { a, alen, b, blen } | IoExpr::MemCmpCi { a, alen, b, blen } => {
+            f(a);
+            f(alen);
+            f(b);
+            f(blen);
+        }
+        IoExpr::VecNew { cap } => f(cap),
+        IoExpr::VecGet { vec, idx } => {
+            f(vec);
+            f(idx);
+        }
+        IoExpr::VecPop { vec } | IoExpr::VecLen { vec } | IoExpr::VecPtr { vec } => f(vec),
+        IoExpr::SleepUs { us } => f(us),
+        IoExpr::ArrAlloc { len, .. } => f(len),
+        IoExpr::ArrGet { arr, idx, .. } => {
+            f(arr);
+            f(idx);
+        }
+        IoExpr::ArrLen { arr } => f(arr),
+    }
+}
+
+/// Exhaustively visits every `IoArg` referenced anywhere inside `stmts` (zero wildcards).
+fn visit_io_stmts_args_ref(stmts: &[IoStmt], f: &mut impl FnMut(&IoArg)) {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+                visit_io_expr_args_ref(expr, f);
+            }
+            IoStmt::BufSetI32 { buf, offset, val }
+            | IoStmt::BufSetI64 { buf, offset, val }
+            | IoStmt::BufSetU8 { buf, offset, val } => {
+                f(buf);
+                f(offset);
+                f(val);
+            }
+            IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                f(ptr);
+                f(offset);
+                f(val);
+            }
+            IoStmt::ArrSet { arr, idx, val, .. } => {
+                f(arr);
+                f(idx);
+                f(val);
+            }
+            IoStmt::MemCopy { dst, src, len } => {
+                f(dst);
+                f(src);
+                f(len);
+            }
+            IoStmt::MemSet { dst, byte, len } => {
+                f(dst);
+                f(byte);
+                f(len);
+            }
+            IoStmt::BytesPush { buf, ptr, len } => {
+                f(buf);
+                f(ptr);
+                f(len);
+            }
+            IoStmt::BytesPushU8 { buf, byte } => {
+                f(buf);
+                f(byte);
+            }
+            IoStmt::BytesPushI64 { buf, val } => {
+                f(buf);
+                f(val);
+            }
+            IoStmt::BytesClear { buf } => f(buf),
+            IoStmt::BytesSet { buf, idx, byte } => {
+                f(buf);
+                f(idx);
+                f(byte);
+            }
+            IoStmt::MapSet {
+                map,
+                kptr,
+                klen,
+                vptr,
+                vlen,
+            } => {
+                f(map);
+                f(kptr);
+                f(klen);
+                f(vptr);
+                f(vlen);
+            }
+            IoStmt::MapSetI64 {
+                map,
+                kptr,
+                klen,
+                val,
+            } => {
+                f(map);
+                f(kptr);
+                f(klen);
+                f(val);
+            }
+            IoStmt::MapClear { map } => f(map),
+            IoStmt::MapSort { map, mode } => {
+                f(map);
+                f(mode);
+            }
+            IoStmt::VecPush { vec, val } => {
+                f(vec);
+                f(val);
+            }
+            IoStmt::VecSet { vec, idx, val } => {
+                f(vec);
+                f(idx);
+                f(val);
+            }
+            IoStmt::VecClear { vec } | IoStmt::VecSort { vec } => f(vec),
+            IoStmt::VecTrunc { vec, new_len } => {
+                f(vec);
+                f(new_len);
+            }
+            IoStmt::While { cond, body } => {
+                f(cond);
+                visit_io_stmts_args_ref(body, f);
+            }
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
+                f(cond);
+                visit_io_stmts_args_ref(body, f);
+                visit_io_stmts_args_ref(else_body, f);
+            }
+            IoStmt::ForRange {
+                start, end, body, ..
+            } => {
+                f(start);
+                f(end);
+                visit_io_stmts_args_ref(body, f);
+            }
+            IoStmt::ForTbl { body, .. } => visit_io_stmts_args_ref(body, f),
+            IoStmt::Break | IoStmt::Continue => {}
+            IoStmt::Return { expr } => {
+                if let Some(e) = expr {
+                    visit_io_expr_args_ref(e, f);
+                }
+            }
+            IoStmt::Exit { code } => f(code),
+        }
+    }
+}
+
+/// Appends every `IoArg::Var` referenced anywhere in `stmts` (deduplicated) so variables whose
+/// only assignment lived inside an eliminated dead branch remain declared & zero-initialized.
+fn collect_used_vars(stmts: &[IoStmt], vars: &mut Vec<String>) {
+    visit_io_stmts_args_ref(stmts, &mut |arg| {
+        if let IoArg::Var(v) = arg
+            && !vars.contains(v)
+        {
+            vars.push(v.clone());
+        }
+    });
+}
+
+/// Counts total read occurrences of every `IoArg::Var` across `stmts`.
+fn count_var_uses(stmts: &[IoStmt], counts: &mut HashMap<String, usize>) {
+    visit_io_stmts_args_ref(stmts, &mut |arg| {
+        if let IoArg::Var(v) = arg {
+            *counts.entry(v.clone()).or_insert(0) += 1;
+        }
+    });
+}
+
+/// Collects every variable mutated (`Let`, `Set`, `ForRange.var`, `ForTbl.id_var`) inside `stmts`.
+fn collect_mutated_vars(stmts: &[IoStmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            IoStmt::Let { name, .. } | IoStmt::Set { name, .. } => {
+                out.insert(name.clone());
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_mutated_vars(body, out);
+                collect_mutated_vars(else_body, out);
+            }
+            IoStmt::While { body, .. } => collect_mutated_vars(body, out),
+            IoStmt::ForRange { var, body, .. } => {
+                out.insert(var.clone());
+                collect_mutated_vars(body, out);
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                out.insert(id_var.clone());
+                collect_mutated_vars(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn invalidate_known_var(known: &mut HashMap<String, IoArg>, var: &str) {
+    known.remove(var);
+    known.retain(|_, val| !matches!(val, IoArg::Var(src) if src == var));
+}
+
+fn resolve_known_arg(arg: &mut IoArg, known: &HashMap<String, IoArg>) {
+    if let IoArg::Var(v) = arg
+        && let Some(rep) = known.get(v)
+    {
+        *arg = rep.clone();
+    }
+}
+
+/// Exact constant folder matching `emit_cl_bin` wrapping/UltraLang semantics (zero traps).
+fn fold_const_bin(op: BinOp, a: i64, b: i64) -> Option<i64> {
+    match op {
+        BinOp::Add => Some(a.wrapping_add(b)),
+        BinOp::Sub => Some(a.wrapping_sub(b)),
+        BinOp::Mul => Some(a.wrapping_mul(b)),
+        BinOp::Div | BinOp::Divz => {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                None
+            } else {
+                Some(a / b)
+            }
+        }
+        BinOp::Rem => {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                None
+            } else {
+                Some(a % b)
+            }
+        }
+        BinOp::Mod => {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                None
+            } else {
+                let r = a % b;
+                Some(if r < 0 { r.wrapping_add(b) } else { r })
+            }
+        }
+        BinOp::Min => Some(a.min(b)),
+        BinOp::Max => Some(a.max(b)),
+        BinOp::Eq => Some(i64::from(a == b)),
+        BinOp::Ne => Some(i64::from(a != b)),
+        BinOp::Lt => Some(i64::from(a < b)),
+        BinOp::Le => Some(i64::from(a <= b)),
+        BinOp::Gt => Some(i64::from(a > b)),
+        BinOp::Ge => Some(i64::from(a >= b)),
+        BinOp::And => Some(a & b),
+        BinOp::Or => Some(a | b),
+        BinOp::Xor => Some(a ^ b),
+        BinOp::Shl => Some(a.wrapping_shl((b as u32) & 63)),
+        BinOp::Shr => Some(a.wrapping_shr((b as u32) & 63)),
+    }
+}
+
+/// Constant folding and sound algebraic simplification for pure `IoExpr` nodes.
+fn simplify_io_expr(expr: IoExpr) -> IoExpr {
+    match expr {
+        IoExpr::Bin { op, a, b } => {
+            if let (IoArg::Lit(ca), IoArg::Lit(cb)) = (&a, &b)
+                && let Some(v) = fold_const_bin(op, *ca, *cb)
+            {
+                return IoExpr::Val(IoArg::Lit(v));
+            }
+            match op {
+                BinOp::Add => {
+                    if b == IoArg::Lit(0) {
+                        return IoExpr::Val(a);
+                    }
+                    if a == IoArg::Lit(0) {
+                        return IoExpr::Val(b);
+                    }
+                }
+                BinOp::Sub => {
+                    if b == IoArg::Lit(0) {
+                        return IoExpr::Val(a);
+                    }
+                    if a == b {
+                        return IoExpr::Val(IoArg::Lit(0));
+                    }
+                }
+                BinOp::Mul => {
+                    if b == IoArg::Lit(1) {
+                        return IoExpr::Val(a);
+                    }
+                    if a == IoArg::Lit(1) {
+                        return IoExpr::Val(b);
+                    }
+                    if a == IoArg::Lit(0) || b == IoArg::Lit(0) {
+                        return IoExpr::Val(IoArg::Lit(0));
+                    }
+                }
+                BinOp::Div | BinOp::Divz => {
+                    if b == IoArg::Lit(1) {
+                        return IoExpr::Val(a);
+                    }
+                }
+                BinOp::Or => {
+                    if b == IoArg::Lit(0) {
+                        return IoExpr::Val(a);
+                    }
+                    if a == IoArg::Lit(0) {
+                        return IoExpr::Val(b);
+                    }
+                    if a == b {
+                        return IoExpr::Val(a);
+                    }
+                }
+                BinOp::Xor => {
+                    if b == IoArg::Lit(0) {
+                        return IoExpr::Val(a);
+                    }
+                    if a == IoArg::Lit(0) {
+                        return IoExpr::Val(b);
+                    }
+                    if a == b {
+                        return IoExpr::Val(IoArg::Lit(0));
+                    }
+                }
+                BinOp::And => {
+                    if a == IoArg::Lit(0) || b == IoArg::Lit(0) {
+                        return IoExpr::Val(IoArg::Lit(0));
+                    }
+                    if b == IoArg::Lit(-1) {
+                        return IoExpr::Val(a);
+                    }
+                    if a == IoArg::Lit(-1) {
+                        return IoExpr::Val(b);
+                    }
+                    if a == b {
+                        return IoExpr::Val(a);
+                    }
+                }
+                BinOp::Shl | BinOp::Shr => {
+                    if b == IoArg::Lit(0) {
+                        return IoExpr::Val(a);
+                    }
+                }
+                BinOp::Eq => {
+                    if a == b {
+                        return IoExpr::Val(IoArg::Lit(1));
+                    }
+                    // Static `.rodata` string literal addresses are guaranteed non-null in AOT.
+                    if matches!(
+                        (&a, &b),
+                        (IoArg::Str(_), IoArg::Lit(0)) | (IoArg::Lit(0), IoArg::Str(_))
+                    ) {
+                        return IoExpr::Val(IoArg::Lit(0));
+                    }
+                }
+                BinOp::Ne => {
+                    if a == b {
+                        return IoExpr::Val(IoArg::Lit(0));
+                    }
+                    if matches!(
+                        (&a, &b),
+                        (IoArg::Str(_), IoArg::Lit(0)) | (IoArg::Lit(0), IoArg::Str(_))
+                    ) {
+                        return IoExpr::Val(IoArg::Lit(1));
+                    }
+                }
+                BinOp::Lt | BinOp::Gt => {
+                    if a == b {
+                        return IoExpr::Val(IoArg::Lit(0));
+                    }
+                }
+                BinOp::Le | BinOp::Ge => {
+                    if a == b {
+                        return IoExpr::Val(IoArg::Lit(1));
+                    }
+                }
+                BinOp::Min | BinOp::Max => {
+                    if a == b {
+                        return IoExpr::Val(a);
+                    }
+                }
+                BinOp::Rem | BinOp::Mod => {}
+            }
+            IoExpr::Bin { op, a, b }
+        }
+        IoExpr::Un { op, a } => match (&op, &a) {
+            (UnOp::Neg, IoArg::Lit(c)) => IoExpr::Val(IoArg::Lit(c.wrapping_neg())),
+            (UnOp::Abs, IoArg::Lit(c)) => IoExpr::Val(IoArg::Lit(c.wrapping_abs())),
+            (UnOp::Not, IoArg::Lit(c)) => IoExpr::Val(IoArg::Lit(i64::from(*c == 0))),
+            (UnOp::Not, IoArg::Str(_)) => IoExpr::Val(IoArg::Lit(0)),
+            _ => IoExpr::Un { op, a },
+        },
+        IoExpr::Sel { cond, t, f } => match &cond {
+            IoArg::Lit(0) => IoExpr::Val(f),
+            IoArg::Lit(_) | IoArg::Str(_) => IoExpr::Val(t),
+            IoArg::Var(_) => {
+                if t == f {
+                    IoExpr::Val(t)
+                } else {
+                    IoExpr::Sel { cond, t, f }
+                }
+            }
+        },
+        other => other,
+    }
+}
+
+/// Post-inlining constant propagation, copy propagation, algebraic simplification, and
+/// dead-branch elimination over a statement block. Returns `(simplified, terminated)`.
+fn simplify_io_stmts(
+    stmts: Vec<IoStmt>,
+    known: &mut HashMap<String, IoArg>,
+) -> (Vec<IoStmt>, bool) {
+    let total = stmts.len();
+    let mut out = Vec::with_capacity(total);
+    for (idx, stmt) in stmts.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        match stmt {
+            IoStmt::Let { name, mut expr } => {
+                visit_io_expr_args_mut(&mut expr, &mut |a| resolve_known_arg(a, known));
+                let expr = simplify_io_expr(expr);
+                invalidate_known_var(known, &name);
+                if let IoExpr::Val(ref arg) = expr {
+                    match arg {
+                        IoArg::Lit(_) | IoArg::Str(_) => {
+                            known.insert(name.clone(), arg.clone());
+                        }
+                        IoArg::Var(src) if src != &name => {
+                            known.insert(name.clone(), IoArg::Var(src.clone()));
+                        }
+                        IoArg::Var(_) => {}
+                    }
+                }
+                out.push(IoStmt::Let { name, expr });
+            }
+            IoStmt::Set { name, mut expr } => {
+                visit_io_expr_args_mut(&mut expr, &mut |a| resolve_known_arg(a, known));
+                let expr = simplify_io_expr(expr);
+                invalidate_known_var(known, &name);
+                if let IoExpr::Val(ref arg) = expr {
+                    match arg {
+                        IoArg::Lit(_) | IoArg::Str(_) => {
+                            known.insert(name.clone(), arg.clone());
+                        }
+                        IoArg::Var(src) if src != &name => {
+                            known.insert(name.clone(), IoArg::Var(src.clone()));
+                        }
+                        IoArg::Var(_) => {}
+                    }
+                }
+                out.push(IoStmt::Set { name, expr });
+            }
+            IoStmt::Expr(mut expr) => {
+                visit_io_expr_args_mut(&mut expr, &mut |a| resolve_known_arg(a, known));
+                let expr = simplify_io_expr(expr);
+                out.push(IoStmt::Expr(expr));
+            }
+            IoStmt::BufSetI32 {
+                mut buf,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut buf, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::BufSetI32 { buf, offset, val });
+            }
+            IoStmt::BufSetI64 {
+                mut buf,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut buf, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::BufSetI64 { buf, offset, val });
+            }
+            IoStmt::BufSetU8 {
+                mut buf,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut buf, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::BufSetU8 { buf, offset, val });
+            }
+            IoStmt::PtrWriteU8 {
+                mut ptr,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut ptr, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::PtrWriteU8 { ptr, offset, val });
+            }
+            IoStmt::PtrWriteI32 {
+                mut ptr,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut ptr, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::PtrWriteI32 { ptr, offset, val });
+            }
+            IoStmt::PtrWriteI64 {
+                mut ptr,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut ptr, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::PtrWriteI64 { ptr, offset, val });
+            }
+            IoStmt::ArrSet {
+                mut arr,
+                mut idx,
+                mut val,
+                elem_size,
+            } => {
+                resolve_known_arg(&mut arr, known);
+                resolve_known_arg(&mut idx, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::ArrSet {
+                    arr,
+                    idx,
+                    val,
+                    elem_size,
+                });
+            }
+            IoStmt::MemCopy {
+                mut dst,
+                mut src,
+                mut len,
+            } => {
+                resolve_known_arg(&mut dst, known);
+                resolve_known_arg(&mut src, known);
+                resolve_known_arg(&mut len, known);
+                out.push(IoStmt::MemCopy { dst, src, len });
+            }
+            IoStmt::MemSet {
+                mut dst,
+                mut byte,
+                mut len,
+            } => {
+                resolve_known_arg(&mut dst, known);
+                resolve_known_arg(&mut byte, known);
+                resolve_known_arg(&mut len, known);
+                out.push(IoStmt::MemSet { dst, byte, len });
+            }
+            IoStmt::BytesPush {
+                mut buf,
+                mut ptr,
+                mut len,
+            } => {
+                resolve_known_arg(&mut buf, known);
+                resolve_known_arg(&mut ptr, known);
+                resolve_known_arg(&mut len, known);
+                out.push(IoStmt::BytesPush { buf, ptr, len });
+            }
+            IoStmt::BytesPushU8 { mut buf, mut byte } => {
+                resolve_known_arg(&mut buf, known);
+                resolve_known_arg(&mut byte, known);
+                out.push(IoStmt::BytesPushU8 { buf, byte });
+            }
+            IoStmt::BytesPushI64 { mut buf, mut val } => {
+                resolve_known_arg(&mut buf, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::BytesPushI64 { buf, val });
+            }
+            IoStmt::BytesClear { mut buf } => {
+                resolve_known_arg(&mut buf, known);
+                out.push(IoStmt::BytesClear { buf });
+            }
+            IoStmt::BytesSet {
+                mut buf,
+                mut idx,
+                mut byte,
+            } => {
+                resolve_known_arg(&mut buf, known);
+                resolve_known_arg(&mut idx, known);
+                resolve_known_arg(&mut byte, known);
+                out.push(IoStmt::BytesSet { buf, idx, byte });
+            }
+            IoStmt::MapSet {
+                mut map,
+                mut kptr,
+                mut klen,
+                mut vptr,
+                mut vlen,
+            } => {
+                resolve_known_arg(&mut map, known);
+                resolve_known_arg(&mut kptr, known);
+                resolve_known_arg(&mut klen, known);
+                resolve_known_arg(&mut vptr, known);
+                resolve_known_arg(&mut vlen, known);
+                out.push(IoStmt::MapSet {
+                    map,
+                    kptr,
+                    klen,
+                    vptr,
+                    vlen,
+                });
+            }
+            IoStmt::MapSetI64 {
+                mut map,
+                mut kptr,
+                mut klen,
+                mut val,
+            } => {
+                resolve_known_arg(&mut map, known);
+                resolve_known_arg(&mut kptr, known);
+                resolve_known_arg(&mut klen, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::MapSetI64 {
+                    map,
+                    kptr,
+                    klen,
+                    val,
+                });
+            }
+            IoStmt::MapClear { mut map } => {
+                resolve_known_arg(&mut map, known);
+                out.push(IoStmt::MapClear { map });
+            }
+            IoStmt::MapSort { mut map, mut mode } => {
+                resolve_known_arg(&mut map, known);
+                resolve_known_arg(&mut mode, known);
+                out.push(IoStmt::MapSort { map, mode });
+            }
+            IoStmt::VecPush { mut vec, mut val } => {
+                resolve_known_arg(&mut vec, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::VecPush { vec, val });
+            }
+            IoStmt::VecSet {
+                mut vec,
+                mut idx,
+                mut val,
+            } => {
+                resolve_known_arg(&mut vec, known);
+                resolve_known_arg(&mut idx, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::VecSet { vec, idx, val });
+            }
+            IoStmt::VecClear { mut vec } => {
+                resolve_known_arg(&mut vec, known);
+                out.push(IoStmt::VecClear { vec });
+            }
+            IoStmt::VecTrunc {
+                mut vec,
+                mut new_len,
+            } => {
+                resolve_known_arg(&mut vec, known);
+                resolve_known_arg(&mut new_len, known);
+                out.push(IoStmt::VecTrunc { vec, new_len });
+            }
+            IoStmt::VecSort { mut vec } => {
+                resolve_known_arg(&mut vec, known);
+                out.push(IoStmt::VecSort { vec });
+            }
+            IoStmt::If {
+                mut cond,
+                body,
+                else_body,
+            } => {
+                resolve_known_arg(&mut cond, known);
+                match &cond {
+                    IoArg::Lit(0) => {
+                        let (mut kept, term) = simplify_io_stmts(else_body, known);
+                        if kept.is_empty() && is_last {
+                            out.push(IoStmt::Expr(IoExpr::Val(IoArg::Lit(0))));
+                        } else {
+                            out.append(&mut kept);
+                        }
+                        if term {
+                            return (out, true);
+                        }
+                    }
+                    IoArg::Lit(_) | IoArg::Str(_) => {
+                        let (mut kept, term) = simplify_io_stmts(body, known);
+                        if kept.is_empty() && is_last {
+                            out.push(IoStmt::Expr(IoExpr::Val(IoArg::Lit(0))));
+                        } else {
+                            out.append(&mut kept);
+                        }
+                        if term {
+                            return (out, true);
+                        }
+                    }
+                    IoArg::Var(_) => {
+                        let mut then_known = known.clone();
+                        let mut else_known = known.clone();
+                        let (then_stmts, then_term) = simplify_io_stmts(body, &mut then_known);
+                        let (else_stmts, else_term) =
+                            simplify_io_stmts(else_body, &mut else_known);
+                        out.push(IoStmt::If {
+                            cond,
+                            body: then_stmts,
+                            else_body: else_stmts,
+                        });
+                        if then_term && else_term {
+                            return (out, true);
+                        } else if then_term {
+                            *known = else_known;
+                        } else if else_term {
+                            *known = then_known;
+                        } else {
+                            then_known.retain(|k, v| else_known.get(k) == Some(v));
+                            *known = then_known;
+                        }
+                    }
+                }
+            }
+            IoStmt::While { mut cond, body } => {
+                // If `cond` is already provably 0 before entering the loop, the loop executes 0 times.
+                let mut cond_pre = cond.clone();
+                resolve_known_arg(&mut cond_pre, known);
+                if cond_pre == IoArg::Lit(0) {
+                    if is_last {
+                        out.push(IoStmt::Expr(IoExpr::Val(IoArg::Lit(0))));
+                    }
+                    continue;
+                }
+                let mut mutated = HashSet::new();
+                collect_mutated_vars(&body, &mut mutated);
+                for v in &mutated {
+                    invalidate_known_var(known, v);
+                }
+                resolve_known_arg(&mut cond, known);
+                let mut body_known = known.clone();
+                let (new_body, _) = simplify_io_stmts(body, &mut body_known);
+                out.push(IoStmt::While {
+                    cond,
+                    body: new_body,
+                });
+            }
+            IoStmt::ForRange {
+                var,
+                mut start,
+                mut end,
+                body,
+            } => {
+                resolve_known_arg(&mut start, known);
+                resolve_known_arg(&mut end, known);
+                let mut mutated = HashSet::new();
+                mutated.insert(var.clone());
+                collect_mutated_vars(&body, &mut mutated);
+                for v in &mutated {
+                    invalidate_known_var(known, v);
+                }
+                let mut body_known = known.clone();
+                let (new_body, _) = simplify_io_stmts(body, &mut body_known);
+                out.push(IoStmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body: new_body,
+                });
+            }
+            IoStmt::ForTbl {
+                table,
+                id_var,
+                body,
+            } => {
+                let mut mutated = HashSet::new();
+                mutated.insert(id_var.clone());
+                collect_mutated_vars(&body, &mut mutated);
+                for v in &mutated {
+                    invalidate_known_var(known, v);
+                }
+                let mut body_known = known.clone();
+                let (new_body, _) = simplify_io_stmts(body, &mut body_known);
+                out.push(IoStmt::ForTbl {
+                    table,
+                    id_var,
+                    body: new_body,
+                });
+            }
+            IoStmt::Break => {
+                out.push(IoStmt::Break);
+                return (out, true);
+            }
+            IoStmt::Continue => {
+                out.push(IoStmt::Continue);
+                return (out, true);
+            }
+            IoStmt::Return { mut expr } => {
+                if let Some(ref mut e) = expr {
+                    visit_io_expr_args_mut(e, &mut |a| resolve_known_arg(a, known));
+                    let taken = std::mem::replace(e, IoExpr::Val(IoArg::Lit(0)));
+                    *e = simplify_io_expr(taken);
+                }
+                out.push(IoStmt::Return { expr });
+                return (out, true);
+            }
+            IoStmt::Exit { mut code } => {
+                resolve_known_arg(&mut code, known);
+                out.push(IoStmt::Exit { code });
+            }
+        }
+    }
+    (out, false)
+}
+
+/// Runs post-inlining constant/copy propagation, algebraic simplification, and dead-branch
+/// elimination on every `IoDef` in `ios`.
+pub(crate) fn simplify_ios(ios: &mut [IoDef]) {
+    for io in ios.iter_mut() {
+        let mut known = HashMap::new();
+        let body = std::mem::take(&mut io.body);
+        io.body = simplify_io_stmts(body, &mut known).0;
+    }
+}
+
+/// Matches `Bin(Lt, Var(idx), Var(len))` or `Bin(Gt, Var(len), Var(idx))`.
+fn match_lt_vars(expr: &IoExpr) -> Option<(&str, &str)> {
+    match expr {
+        IoExpr::Bin {
+            op: BinOp::Lt,
+            a: IoArg::Var(idx),
+            b: IoArg::Var(len),
+        } => Some((idx.as_str(), len.as_str())),
+        IoExpr::Bin {
+            op: BinOp::Gt,
+            a: IoArg::Var(len),
+            b: IoArg::Var(idx),
+        } => Some((idx.as_str(), len.as_str())),
+        _ => None,
+    }
+}
+
+fn matches_lt_assign(stmt: &IoStmt, target: &str, idx_var: &str, len_var: &str) -> bool {
+    match stmt {
+        IoStmt::Let { name, expr } | IoStmt::Set { name, expr } if name == target => {
+            match_lt_vars(expr) == Some((idx_var, len_var))
+        }
+        _ => false,
+    }
+}
+
+/// Matches parser-lowered `while idx < len` (Form A):
+/// `body[0]`: `Let/Set c = idx < len` (or `len > idx`)
+/// `body[1]`: `Let/Set nc = !c`
+/// `body[2]`: `If { cond: Var(nc), body: [Break], else_body: [] }`
+fn match_while_form_a(body: &[IoStmt]) -> Option<(String, String, String, String)> {
+    if body.len() < 3 {
+        return None;
+    }
+    let (cvar, idx_var, len_var) = match &body[0] {
+        IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+            let (idx, len) = match_lt_vars(expr)?;
+            (name.as_str(), idx, len)
+        }
+        _ => return None,
+    };
+    let nvar = match &body[1] {
+        IoStmt::Let {
+            name,
+            expr:
+                IoExpr::Un {
+                    op: UnOp::Not,
+                    a: IoArg::Var(src),
+                },
+        }
+        | IoStmt::Set {
+            name,
+            expr:
+                IoExpr::Un {
+                    op: UnOp::Not,
+                    a: IoArg::Var(src),
+                },
+        } if src == cvar => name.as_str(),
+        _ => return None,
+    };
+    match &body[2] {
+        IoStmt::If {
+            cond: IoArg::Var(cond_v),
+            body: then_b,
+            else_body,
+        } if cond_v == nvar
+            && then_b.len() == 1
+            && matches!(then_b[0], IoStmt::Break)
+            && else_body.is_empty() => {}
+        _ => return None,
+    }
+    if cvar == idx_var || cvar == len_var || nvar == idx_var || nvar == len_var || cvar == nvar {
+        return None;
+    }
+    Some((
+        cvar.to_string(),
+        nvar.to_string(),
+        idx_var.to_string(),
+        len_var.to_string(),
+    ))
+}
+
+fn stmts_have_bytes_set(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::BytesSet { .. } => true,
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_have_bytes_set(body) || stmts_have_bytes_set(else_body),
+        IoStmt::While { body, .. }
+        | IoStmt::ForRange { body, .. }
+        | IoStmt::ForTbl { body, .. } => stmts_have_bytes_set(body),
+        _ => false,
+    })
+}
+
+fn stmts_have_unguarded_continue(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::Continue => true,
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_have_unguarded_continue(body) || stmts_have_unguarded_continue(else_body),
+        IoStmt::While { .. } | IoStmt::ForRange { .. } | IoStmt::ForTbl { .. } => false,
+        _ => false,
+    })
+}
+
+/// Returns `true` iff every mutation of `idx_var` inside `stmts` is a bounded non-negative
+/// increment (`idx = idx + k` with `0 <= k <= 1_048_576`, or no-op `idx = idx`), and never
+/// mutates `idx_var` inside an unguarded nested loop — guaranteeing `idx_var >= 0` across all
+/// iterations without signed `i64` overflow when guarded by `idx_var < len_var`.
+fn while_body_idx_only_non_neg_small_step(stmts: &[IoStmt], idx_var: &str, len_var: &str) -> bool {
+    const MAX_STEP: i64 = 1_048_576;
+    for s in stmts {
+        match s {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } if name == idx_var => {
+                let ok = match expr {
+                    IoExpr::Bin {
+                        op: BinOp::Add,
+                        a: IoArg::Var(v),
+                        b: IoArg::Lit(k),
+                    }
+                    | IoExpr::Bin {
+                        op: BinOp::Add,
+                        a: IoArg::Lit(k),
+                        b: IoArg::Var(v),
+                    } => v == idx_var && (0..=MAX_STEP).contains(k),
+                    IoExpr::Val(IoArg::Var(v)) => v == idx_var,
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                if !while_body_idx_only_non_neg_small_step(body, idx_var, len_var)
+                    || !while_body_idx_only_non_neg_small_step(else_body, idx_var, len_var)
+                {
+                    return false;
+                }
+            }
+            IoStmt::While { cond, body } => {
+                if crate::io_jit::stmt_list_mutates_var(body, idx_var) {
+                    // Allow nested `while idx_var < len_var` with bounded non-neg steps.
+                    if matches!(cond, IoArg::Lit(c) if *c != 0)
+                        && let Some((_, _, inner_idx, inner_len)) = match_while_form_a(body)
+                        && inner_idx == idx_var
+                        && inner_len == len_var
+                        && while_body_idx_only_non_neg_small_step(&body[3..], idx_var, len_var)
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            IoStmt::ForRange { var, body, .. }
+                if var == idx_var || crate::io_jit::stmt_list_mutates_var(body, idx_var) =>
+            {
+                return false;
+            }
+            IoStmt::ForTbl { id_var, body, .. }
+                if id_var == idx_var || crate::io_jit::stmt_list_mutates_var(body, idx_var) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8673,5 +10653,346 @@ io main ()
         assert!(many_sites > 0 && many_sites < 15, "budget should cap inlined sites, got {many_sites}");
         let many_main = many_inlined.iter().find(|i| i.name == "main").unwrap();
         assert_eq!(count_io_calls(&many_main.body), 15 - many_sites);
+    }
+
+    #[test]
+    fn post_inlining_const_prop_folds_str_starts_with_and_eliminates_dead_branches() {
+        let src = r#"
+io str_starts_with (p, n, pp, pn)
+  if pn == 0
+    return 1
+  end
+  if pn < 0 || n < pn || p == 0 || pp == 0
+    return 0
+  end
+  return mem_eq p pp pn
+
+io main ()
+  b = bytes_new 16
+  bytes_push b "GET /index.html" 15
+  p = bytes_ptr b
+  n = bytes_len b
+  r = str_starts_with p n "GET " 4
+  r
+"#;
+        let ios = parse_ios(src);
+        let (mut inlined, sites) = inline_small_io_calls_with_stats(&ios);
+        assert_eq!(sites, 1, "expected str_starts_with to be inlined");
+        simplify_ios(&mut inlined);
+        let main_io = inlined.iter().find(|i| i.name == "main").unwrap();
+
+        // Find the `MemEq` node and verify `pp` folded to `Str("GET ")` and `pn` folded to `Lit(4)`.
+        fn find_mem_eq(stmts: &[IoStmt]) -> Option<(IoArg, IoArg, IoArg)> {
+            for s in stmts {
+                match s {
+                    IoStmt::Let {
+                        expr: IoExpr::MemEq { a, b, len },
+                        ..
+                    }
+                    | IoStmt::Set {
+                        expr: IoExpr::MemEq { a, b, len },
+                        ..
+                    }
+                    | IoStmt::Expr(IoExpr::MemEq { a, b, len })
+                    | IoStmt::Return {
+                        expr: Some(IoExpr::MemEq { a, b, len }),
+                    } => return Some((a.clone(), b.clone(), len.clone())),
+                    IoStmt::If {
+                        body, else_body, ..
+                    } => {
+                        if let Some(hit) = find_mem_eq(body).or_else(|| find_mem_eq(else_body)) {
+                            return Some(hit);
+                        }
+                    }
+                    IoStmt::While { body, .. }
+                    | IoStmt::ForRange { body, .. }
+                    | IoStmt::ForTbl { body, .. } => {
+                        if let Some(hit) = find_mem_eq(body) {
+                            return Some(hit);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        fn count_ifs(stmts: &[IoStmt]) -> usize {
+            stmts
+                .iter()
+                .map(|s| match s {
+                    IoStmt::If {
+                        body, else_body, ..
+                    } => 1 + count_ifs(body) + count_ifs(else_body),
+                    IoStmt::While { body, .. }
+                    | IoStmt::ForRange { body, .. }
+                    | IoStmt::ForTbl { body, .. } => count_ifs(body),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        let (_, b_arg, len_arg) =
+            find_mem_eq(&main_io.body).expect("expected MemEq inside simplified main");
+        assert_eq!(b_arg, IoArg::Str("GET ".into()));
+        assert_eq!(len_arg, IoArg::Lit(4));
+        // The `if pn == 0` guard was statically dead (`4 == 0` -> `0`) and must be eliminated,
+        // leaving only the single dynamic `if n < 4 || p == 0` guard!
+        assert_eq!(
+            count_ifs(&main_io.body),
+            1,
+            "expected dead `if pn == 0` branch to be eliminated"
+        );
+    }
+
+    #[test]
+    fn simplify_io_stmts_sound_on_loops_aliases_branches_and_div_overflow() {
+        let src = r#"
+io test_loop_invalidation ()
+  i = 0
+  s = 0
+  while i < 5
+    s = s + i
+    i = i + 1
+  end
+  s
+
+io test_alias_invalidation (x)
+  a = x
+  x = 99
+  a
+
+io test_div_edge ()
+  m = -9223372036854775807 - 1
+  q = m / -1
+  z = 5 / 0
+  r = 5 % 0
+  q + z + r
+
+io test_dead_branch_and_while ()
+  x = 42
+  if 0
+    dead_only = 7
+    x = 1
+  end
+  while 0
+    x = 2
+  end
+  x + dead_only
+
+io main ()
+  ok = 0
+  if (test_loop_invalidation) != 10; ok = 1; end
+  if (test_alias_invalidation 17) != 17; ok = 2; end
+  if (test_dead_branch_and_while) != 42; ok = 3; end
+  # Algebraic identities & dead-branch tail value preservation
+  a = 7
+  if (a + 0) != 7 || (0 + a) != 7 || (a - 0) != 7 || (a - a) != 0; ok = 4; end
+  if (a * 1) != 7 || (1 * a) != 7 || (a * 0) != 0 || (0 * a) != 0; ok = 5; end
+  if (a / 1) != 7 || (a | 0) != 7 || (a ^ 0) != 7 || (a ^ a) != 0; ok = 6; end
+  if (a & 0) != 0 || (a << 0) != 7 || (a >> 0) != 7; ok = 7; end
+  if (a == a) != 1 || (a != a) != 0; ok = 8; end
+  # Division edge cases must execute safely without trapping or mis-folding
+  d = test_div_edge
+  if d != (-9223372036854775807 - 1); ok = 9; end
+  exit ok
+"#;
+        // Verify IR-level soundness: loop-mutated `i` is NOT folded inside `while` body!
+        let mut ios = parse_ios(src);
+        simplify_ios(&mut ios);
+        let loop_fn = ios
+            .iter()
+            .find(|f| f.name == "test_loop_invalidation")
+            .unwrap();
+        assert!(
+            loop_fn
+                .body
+                .iter()
+                .any(|s| matches!(s, IoStmt::While { .. })),
+            "loop must remain intact"
+        );
+        // Verify `while 0` and `if 0` were eliminated in `test_dead_branch_and_while`.
+        let dead_fn = ios
+            .iter()
+            .find(|f| f.name == "test_dead_branch_and_while")
+            .unwrap();
+        assert!(
+            !dead_fn
+                .body
+                .iter()
+                .any(|s| matches!(s, IoStmt::If { .. } | IoStmt::While { .. })),
+            "dead `if 0` and `while 0` must be eliminated"
+        );
+
+        // Compile & execute natively via AOT to verify exact runtime semantics!
+        let m = ultra_ir::parse_module(src).expect("parse module");
+        let checked = ultra_check::check_module(m).expect("check module");
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v039_simplify_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT executable");
+        let status = Command::new(&tmp).status().expect("run AOT executable");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "expected exit code 0, got {:?}",
+            status.code()
+        );
+    }
+
+    #[test]
+    fn aot_while_bce_licm_and_mid_body_mutation_soundness() {
+        let src = r#"
+use std/utf8
+use std/str
+
+io while_sum_bytes (b:bytes)
+  n = bytes_len b
+  i = 0
+  s = 0
+  while i < n
+    s += b[i]
+    i += 1
+  end
+  s
+
+io while_sum_vec (v:vec)
+  n = vec_len v
+  i = 0
+  s = 0
+  while i < n
+    s += v[i]
+    i += 1
+  end
+  s
+
+io while_mid_body_mutation_bytes (b:bytes)
+  # CRITICAL SOUNDNESS: reading `b[i]` AFTER `i += 1` inside `while i < n`!
+  # On the last iteration, `i` becomes `n`, so the second `b[i]` MUST be bounds-checked
+  # and return `0` rather than reading out of bounds!
+  n = bytes_len b
+  i = 0
+  s = 0
+  while i < n
+    a = b[i]
+    i += 1
+    c = b[i]
+    s = s + a + c
+  end
+  s
+
+io while_branch_mutation_bytes (b:bytes, flag)
+  # Mutation inside `if` branch must invalidate `(b, i)` at merge point!
+  n = bytes_len b
+  i = 0
+  s = 0
+  while i < n
+    a = b[i]
+    if flag != 0
+      i += 1
+    end
+    c = b[i]
+    if flag == 0
+      i += 1
+    end
+    s = s + a + c
+  end
+  s
+
+io while_form_b_bytes (b:bytes)
+  n = bytes_len b
+  i = 0
+  s = 0
+  c = i < n
+  while c
+    s += b[i]
+    i += 1
+    c = i < n
+  end
+  s
+
+io main ()
+  ok = 0
+
+  # 1. NULL & empty buffers must never fault in preheader
+  z = 0
+  if (while_sum_bytes z) != 0; ok = 1; end
+  if (while_sum_vec z) != 0; ok = 2; end
+  eb = bytes_new 0
+  if (while_sum_bytes eb) != 0; ok = 3; end
+  ev = vec_new 0
+  if (while_sum_vec ev) != 0; ok = 4; end
+
+  # 2. Populated bytes & vec `while i < n` (Form A & Form B)
+  b = bytes_new 16
+  bytes_push_u8 b 10
+  bytes_push_u8 b 20
+  bytes_push_u8 b 30
+  bytes_push_u8 b 40
+  if (while_sum_bytes b) != 100; ok = 5; end
+  if (while_form_b_bytes b) != 100; ok = 6; end
+
+  # Mid-body mutation: pairs (10+20) + (20+30) + (30+40) + (40+0) = 190
+  if (while_mid_body_mutation_bytes b) != 190; ok = 7; end
+  if (while_branch_mutation_bytes b 1) != 190; ok = 8; end
+  # flag == 0: pairs (10+10) + (20+20) + (30+30) + (40+40) = 200
+  if (while_branch_mutation_bytes b 0) != 200; ok = 9; end
+
+  v = vec_new 8
+  vec_push v 100
+  vec_push v 200
+  vec_push v 300
+  if (while_sum_vec v) != 600; ok = 10; end
+
+  # 3. `std/utf8` `utf8_is_valid` (ASCII, 2/3/4-byte valid, invalid overlong/truncated)
+  u_ok = bytes_new 32
+  bytes_push u_ok "Hello " 6
+  bytes_push_u8 u_ok 195
+  bytes_push_u8 u_ok 169
+  bytes_push_u8 u_ok 226
+  bytes_push_u8 u_ok 130
+  bytes_push_u8 u_ok 172
+  bytes_push_u8 u_ok 240
+  bytes_push_u8 u_ok 159
+  bytes_push_u8 u_ok 152
+  bytes_push_u8 u_ok 128
+  if (utf8_is_valid u_ok) != 1; ok = 11; end
+  if (utf8_is_valid eb) != 1; ok = 12; end
+
+  u_bad = bytes_new 8
+  bytes_push_u8 u_bad 226
+  bytes_push_u8 u_bad 130
+  if (utf8_is_valid u_bad) != 0; ok = 13; end
+
+  # 4. Inlined + const-prop `str_starts_with` with 4-byte constant prefix
+  req = bytes_new 32
+  bytes_push req "GET / HTTP/1.1" 14
+  rp = bytes_ptr req
+  rn = bytes_len req
+  if (str_starts_with rp rn "GET " 4) != 1; ok = 14; end
+  if (str_starts_with rp rn "POST" 4) != 0; ok = 15; end
+  if (str_starts_with rp 2 "GET " 4) != 0; ok = 16; end
+  if (str_starts_with 0 10 "GET " 4) != 0; ok = 17; end
+
+  exit ok
+"#;
+        let mut loaded = HashSet::new();
+        let m = ultra_ir::parse_module_with_std(src, &mut loaded).expect("parse module with std");
+        let checked = ultra_check::check_module(m).expect("check module");
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v039_while_bce_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT executable");
+        let status = Command::new(&tmp).status().expect("run AOT executable");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "expected exit code 0, got {:?}",
+            status.code()
+        );
     }
 }
