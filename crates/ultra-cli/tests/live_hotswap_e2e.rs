@@ -5132,3 +5132,377 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v037_aot_io_inliner_soundness_and_speed() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v037_inliner_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Exercises:
+    // - nested helper-calling-helper (step_outer -> mix_mid -> fold_leaf)
+    // - variable-shadowing hygiene (caller & callees all mutate locals named `x`, `i`, `n`)
+    // - conditional local initialization inside a callee invoked in a loop
+    // - value-returning `if ... else ...` tail in a callee
+    // - `use std/str` (`str_lower_in_place` / `str_upper_in_place`) inside a tight loop
+    // - recursive callee (`tri_rec`) & allocating callee (`alloc_len`) preserved un-inlined
+    let src = r#"use std/str
+
+io fold_leaf (x, i, n)
+  if (i & 1) != 0
+    bonus = 7
+  end
+  x = x ^ (i * 3 + 1)
+  n = n + 1
+  if (x & 3) == 0
+    x + bonus + n
+  else
+    x + bonus
+  end
+
+io mix_mid (x, i, n)
+  a = fold_leaf x i n
+  i = i + 100
+  n = n + 200
+  x = a ^ (i - 100)
+  x
+
+io step_outer (x, i, n)
+  t = mix_mid x i n
+  x = t + (i & 15)
+  x
+
+io tri_rec (n)
+  if n <= 0
+    0
+  else
+    n + (tri_rec (n - 1))
+  end
+
+io alloc_len (k)
+  tmp = bytes_new 32
+  bytes_push_i64 tmp k
+  bytes_len tmp
+
+io main ()
+  x = 12345
+  i = 77
+  n = 999
+  acc = 0
+  for k in 0..200000
+    acc = step_outer acc k 13
+  end
+  # Caller's x, i, n must be untouched by callee shadowing!
+  hygiene_ok = (x == 12345) && (i == 77) && (n == 999)
+
+  # `std/str` helpers in a tight loop
+  buf = bytes_new 32
+  bytes_push buf "AbCdEf09XyZ!" 12
+  for r in 0..5000
+    str_lower_in_place buf
+    str_upper_in_place buf
+  end
+  str_lower_in_place buf
+  str_ok = mem_eq (bytes_ptr buf) "abcdef09xyz!" 12
+
+  # Recursive & allocating helpers stay sound
+  rec_val = tri_rec 20
+  alloc_sum = 0
+  for m in 0..2000
+    alloc_sum = alloc_sum + (alloc_len m)
+  end
+
+  out = bytes_new 128
+  bytes_push_i64 out acc
+  bytes_push_u8 out ' '
+  bytes_push_i64 out hygiene_ok
+  bytes_push_u8 out ' '
+  bytes_push_i64 out str_ok
+  bytes_push_u8 out ' '
+  bytes_push_i64 out rec_val
+  bytes_push_u8 out ' '
+  bytes_push_i64 out alloc_sum
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("inliner_app.ultra");
+    let exe_path = tmp.join("inliner_app_bin");
+    std::fs::write(&app_path, src).unwrap();
+
+    // 1. Check (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "inliner_app check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success(),
+        "inliner_app JIT failed: stderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+    let jit_out = String::from_utf8_lossy(&jit.stdout).trim().to_string();
+    let parts: Vec<&str> = jit_out.split_whitespace().collect();
+    assert_eq!(parts.len(), 5, "unexpected JIT output: {jit_out:?}");
+    assert_eq!(parts[1], "1", "caller variable hygiene failed: {jit_out:?}");
+    assert_eq!(parts[2], "1", "std/str loop failed: {jit_out:?}");
+    assert_eq!(parts[3], "210", "recursive helper failed: {jit_out:?}");
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "inliner_app AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success(),
+        "inliner_app AOT run failed: stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+    let aot_out = String::from_utf8_lossy(&aot.stdout).trim().to_string();
+    assert_eq!(
+        aot_out, jit_out,
+        "AOT output must match JIT output bit-for-bit (AOT={aot_out:?}, JIT={jit_out:?})"
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 canonical hash
+    let pulled = tmp.join("inliner_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "inliner_app pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original un-inlined module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == jit_out,
+        "pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v037_pure_stdlib_bytes_fmt_sort() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v037_stdlib_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"use std/bytes
+use std/fmt
+use std/sort
+
+io main ()
+  # 1. std/bytes: bytes_eq, bytes_index_u8, bytes_count_u8, bytes_reverse_in_place, bytes_slice_copy
+  a = bytes_new 16
+  bytes_push a "abracadabra"
+  b = bytes_new 16
+  bytes_push b "abracadabra"
+  c = bytes_new 16
+  bytes_push c "abracadabrb"
+  ok = (bytes_eq a b) == 1
+  ok = ok && ((bytes_eq a a) == 1)
+  ok = ok && ((bytes_eq a c) == 0)
+  ok = ok && ((bytes_index_u8 a 'c') == 4)
+  ok = ok && ((bytes_index_u8 a 'z') == -1)
+  ok = ok && ((bytes_count_u8 a 'a') == 5)
+  ok = ok && ((bytes_count_u8 a 'z') == 0)
+
+  sl = bytes_slice_copy a 4 4
+  ok = ok && (str_eq (bytes_ptr sl) (bytes_len sl) "cada")
+  sl_clamped = bytes_slice_copy a -3 3
+  ok = ok && (str_eq (bytes_ptr sl_clamped) (bytes_len sl_clamped) "abr")
+  sl_empty = bytes_slice_copy a 99 5
+  ok = ok && ((bytes_len sl_empty) == 0)
+
+  bytes_reverse_in_place a
+  ok = ok && (str_eq (bytes_ptr a) (bytes_len a) "arbadacarba")
+
+  # 2. std/fmt: fmt_push_repeat, fmt_push_hex_u64, fmt_push_pad_i64
+  f1 = bytes_new 32
+  fmt_push_repeat f1 '*' 4
+  fmt_push_u8_check = bytes_len f1
+  ok = ok && (fmt_push_u8_check == 4) && (str_eq (bytes_ptr f1) (bytes_len f1) "****")
+
+  f2 = bytes_new 32
+  fmt_push_hex_u64 f2 0
+  bytes_push_u8 f2 ':'
+  fmt_push_hex_u64 f2 0xdeadbeef
+  ok = ok && (str_eq (bytes_ptr f2) (bytes_len f2) "0:deadbeef")
+
+  f3 = bytes_new 64
+  fmt_push_pad_i64 f3 42 5 '0'
+  bytes_push_u8 f3 ','
+  fmt_push_pad_i64 f3 -7 5 '0'
+  bytes_push_u8 f3 ','
+  fmt_push_pad_i64 f3 12 4 ' '
+  ok = ok && (str_eq (bytes_ptr f3) (bytes_len f3) "00042,-0007,  12")
+
+  # 3. std/sort: vec_is_sorted, vec_binary_search, vec_dedup_in_place
+  v = vec_new 16
+  vec_push v 9
+  vec_push v 2
+  vec_push v 5
+  vec_push v 2
+  vec_push v 9
+  vec_push v 5
+  vec_push v 1
+  ok = ok && ((vec_is_sorted v) == 0)
+
+  vec_sort v
+  ok = ok && ((vec_is_sorted v) == 1)
+  new_len = vec_dedup_in_place v
+  ok = ok && (new_len == 4) && ((vec_len v) == 4)
+  ok = ok && (v[0] == 1) && (v[1] == 2) && (v[2] == 5) && (v[3] == 9)
+  ok = ok && ((vec_binary_search v 1) == 0)
+  ok = ok && ((vec_binary_search v 5) == 2)
+  ok = ok && ((vec_binary_search v 9) == 3)
+  ok = ok && ((vec_binary_search v 4) == -1)
+
+  # Tight loop exercising AOT inliner on std/bytes + std/sort helpers
+  hits = 0
+  for k in 0..1000
+    idx = vec_binary_search v 5
+    cnt = bytes_count_u8 a 'a'
+    hits += idx + cnt
+  end
+  ok = ok && (hits == 7000)
+
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("stdlib_v037_app.ultra");
+    let exe_path = tmp.join("stdlib_v037_bin");
+    std::fs::write(&app_path, src).unwrap();
+
+    // 1. Check (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "stdlib_v037 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "stdlib_v037 JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "stdlib_v037 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "stdlib_v037 AOT run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("stdlib_v037_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "stdlib_v037 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original `use std/bytes+fmt+sort` module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "stdlib_v037 pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

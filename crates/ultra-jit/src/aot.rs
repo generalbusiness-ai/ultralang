@@ -418,10 +418,15 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         const_data_ids.insert(c.name.clone(), (did, c.values.len()));
     }
 
+    // 2b. Sound AOT-time small leaf `io` helper inlining on a cloned `Vec<IoDef>`.
+    // Preserves `checked.module` & `packed` untouched so canonical BLAKE3 hashes and `ultra pull`
+    // roundtrips remain 100% bit-identical.
+    let inlined_ios = inline_small_io_calls(&checked.module.ios);
+
     // 3. Collect & deduplicate all string literals into `.rodata`.
     let mut str_data_ids: HashMap<String, DataId> = HashMap::new();
     let mut all_strings = Vec::new();
-    for io in &checked.module.ios {
+    for io in &inlined_ios {
         collect_io_strings(&io.body, &mut str_data_ids, &mut all_strings);
     }
     for (si, s) in all_strings.iter().enumerate() {
@@ -576,7 +581,7 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         }
     }
     let mut io_ids: HashMap<String, FuncId> = HashMap::new();
-    for (ii, io) in checked.module.ios.iter().enumerate() {
+    for (ii, io) in inlined_ios.iter().enumerate() {
         let sig = make_i64_sig(cc, io.params.len(), true);
         let sym_name = if io.name == "main" {
             "__ultra_io_main".to_string()
@@ -613,8 +618,13 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
     }
 
     // 9. Define all `io` routines (direct register ABI + direct native `bl` calls + sound escape analysis!).
-    let escaping_ios = ultra_ir::io_allocs_may_escape(&checked.module);
-    for io in &checked.module.ios {
+    let mut escaping_ios = ultra_ir::io_allocs_may_escape(&checked.module);
+    let inlined_mod = Module {
+        ios: inlined_ios.clone(),
+        ..Default::default()
+    };
+    escaping_ios.extend(ultra_ir::io_allocs_may_escape(&inlined_mod));
+    for io in &inlined_ios {
         let fid = io_ids[&io.name];
         define_aot_io_fn(
             &mut obj,
@@ -6897,4 +6907,1182 @@ fn emit_c_tx(
 #[allow(dead_code)]
 fn _use_helper(cf: &CheckedFn) -> bool {
     is_inlinable_scalar(cf)
+}
+
+// ============================================================================
+// AOT-time Small Leaf `io` Helper Inlining Pass (`inline_small_io_calls`)
+// ============================================================================
+
+const MAX_INLINE_CALLEE_STMTS: usize = 24;
+const MAX_INLINE_ADDED_STMTS_PER_CALLER: usize = 192;
+const MAX_INLINE_PASSES: usize = 2;
+
+fn count_io_stmts(stmts: &[IoStmt]) -> usize {
+    let mut n = 0;
+    for s in stmts {
+        n += 1;
+        match s {
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                n += count_io_stmts(body) + count_io_stmts(else_body);
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                n += count_io_stmts(body);
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+fn stmts_contain_return(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::Return { .. } => true,
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_contain_return(body) || stmts_contain_return(else_body),
+        IoStmt::While { body, .. }
+        | IoStmt::ForRange { body, .. }
+        | IoStmt::ForTbl { body, .. } => stmts_contain_return(body),
+        _ => false,
+    })
+}
+
+fn stmts_have_unguarded_break_or_continue(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::Break | IoStmt::Continue => true,
+        IoStmt::If {
+            body, else_body, ..
+        } => {
+            stmts_have_unguarded_break_or_continue(body)
+                || stmts_have_unguarded_break_or_continue(else_body)
+        }
+        IoStmt::While { .. } | IoStmt::ForRange { .. } | IoStmt::ForTbl { .. } => false,
+        _ => false,
+    })
+}
+
+fn collect_direct_io_calls(stmts: &[IoStmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            IoStmt::Let {
+                expr: IoExpr::IoCall { func, .. },
+                ..
+            }
+            | IoStmt::Set {
+                expr: IoExpr::IoCall { func, .. },
+                ..
+            }
+            | IoStmt::Expr(IoExpr::IoCall { func, .. })
+            | IoStmt::Return {
+                expr: Some(IoExpr::IoCall { func, .. }),
+            } => {
+                out.insert(func.clone());
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_direct_io_calls(body, out);
+                collect_direct_io_calls(else_body, out);
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => collect_direct_io_calls(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Returns the set of `io` function names that participate in any direct or indirect recursion cycle.
+fn find_recursive_ios(ios: &[IoDef]) -> HashSet<String> {
+    let mut graph: HashMap<&str, HashSet<String>> = HashMap::with_capacity(ios.len());
+    for io in ios {
+        let mut callees = HashSet::new();
+        collect_direct_io_calls(&io.body, &mut callees);
+        graph.insert(io.name.as_str(), callees);
+    }
+
+    let mut recursive = HashSet::new();
+    for io in ios {
+        let start = io.name.as_str();
+        let mut stack: Vec<&str> = graph
+            .get(start)
+            .into_iter()
+            .flat_map(|s| s.iter().map(String::as_str))
+            .collect();
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == start {
+                recursive.insert(io.name.clone());
+                break;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(nexts) = graph.get(cur) {
+                for nxt in nexts {
+                    stack.push(nxt.as_str());
+                }
+            }
+        }
+    }
+    recursive
+}
+
+/// Exhaustively visits every `IoArg` inside `expr` (no wildcard catchall so the compiler enforces
+/// 100% coverage of all `IoExpr` variants).
+fn visit_io_expr_args_mut(expr: &mut IoExpr, f: &mut impl FnMut(&mut IoArg)) {
+    match expr {
+        IoExpr::Val(a) | IoExpr::Un { a, .. } => f(a),
+        IoExpr::Bin { a, b, .. } => {
+            f(a);
+            f(b);
+        }
+        IoExpr::Sel { cond, t, f: fls } => {
+            f(cond);
+            f(t);
+            f(fls);
+        }
+        IoExpr::ExtCall { args, .. }
+        | IoExpr::FnCall { args, .. }
+        | IoExpr::StepTx { args, .. }
+        | IoExpr::IoCall { args, .. } => {
+            for a in args {
+                f(a);
+            }
+        }
+        IoExpr::BufAlloc { .. }
+        | IoExpr::RegGet { .. }
+        | IoExpr::TblCount { .. }
+        | IoExpr::RelCount { .. }
+        | IoExpr::ArgCount
+        | IoExpr::ConstLen { .. }
+        | IoExpr::MapNew
+        | IoExpr::ClockNs
+        | IoExpr::HotswapPoll => {}
+        IoExpr::BufGetU32 { buf, offset }
+        | IoExpr::BufGetI64 { buf, offset }
+        | IoExpr::BufGetU8 { buf, offset } => {
+            f(buf);
+            f(offset);
+        }
+        IoExpr::PtrReadU8 { ptr, offset }
+        | IoExpr::PtrReadI32 { ptr, offset }
+        | IoExpr::PtrReadI64 { ptr, offset } => {
+            f(ptr);
+            f(offset);
+        }
+        IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => f(id),
+        IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => f(index),
+        IoExpr::ConstGet { idx, .. } => f(idx),
+        IoExpr::MemEq { a, b, len } => {
+            f(a);
+            f(b);
+            f(len);
+        }
+        IoExpr::MemFind {
+            hay,
+            hlen,
+            needle,
+            nlen,
+        } => {
+            f(hay);
+            f(hlen);
+            f(needle);
+            f(nlen);
+        }
+        IoExpr::FmtI64 { val, dst, cap } => {
+            f(val);
+            f(dst);
+            f(cap);
+        }
+        IoExpr::ParseI64 { ptr, len }
+        | IoExpr::MemCountClass { ptr, len, .. }
+        | IoExpr::MemFindClass { ptr, len, .. }
+        | IoExpr::MemHash { ptr, len }
+        | IoExpr::MemSha256 { ptr, len } => {
+            f(ptr);
+            f(len);
+        }
+        IoExpr::MemFindU8 { ptr, len, byte } | IoExpr::MemCountU8 { ptr, len, byte } => {
+            f(ptr);
+            f(len);
+            f(byte);
+        }
+        IoExpr::MemCountRuns {
+            ptr,
+            len,
+            init_in,
+            ..
+        } => {
+            f(ptr);
+            f(len);
+            f(init_in);
+        }
+        IoExpr::MemCrc32 { ptr, len, seed } => {
+            f(ptr);
+            f(len);
+            f(seed);
+        }
+        IoExpr::MemCompress { ptr, len, mode } | IoExpr::MemDecompress { ptr, len, mode } => {
+            f(ptr);
+            f(len);
+            f(mode);
+        }
+        IoExpr::BytesNew { cap } => f(cap),
+        IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => f(buf),
+        IoExpr::BytesGet { buf, idx } => {
+            f(buf);
+            f(idx);
+        }
+        IoExpr::MapGetPtr { map, kptr, klen }
+        | IoExpr::MapGetLen { map, kptr, klen }
+        | IoExpr::MapHas { map, kptr, klen }
+        | IoExpr::MapDel { map, kptr, klen } => {
+            f(map);
+            f(kptr);
+            f(klen);
+        }
+        IoExpr::MapGetI64 {
+            map,
+            kptr,
+            klen,
+            default,
+        } => {
+            f(map);
+            f(kptr);
+            f(klen);
+            f(default);
+        }
+        IoExpr::MapAddI64 {
+            map,
+            kptr,
+            klen,
+            delta,
+        } => {
+            f(map);
+            f(kptr);
+            f(klen);
+            f(delta);
+        }
+        IoExpr::MapLen { map } => f(map),
+        IoExpr::MapKeyPtr { map, idx }
+        | IoExpr::MapKeyLen { map, idx }
+        | IoExpr::MapValPtr { map, idx }
+        | IoExpr::MapValLen { map, idx }
+        | IoExpr::MapValI64 { map, idx } => {
+            f(map);
+            f(idx);
+        }
+        IoExpr::IoWrite { fd, ptr, len } => {
+            f(fd);
+            f(ptr);
+            f(len);
+        }
+        IoExpr::IoRead { fd, ptr, cap } => {
+            f(fd);
+            f(ptr);
+            f(cap);
+        }
+        IoExpr::IoReadAll { fd }
+        | IoExpr::IoClose { fd }
+        | IoExpr::TcpPort { fd }
+        | IoExpr::TcpAccept { fd } => f(fd),
+        IoExpr::IoSetNonblock { fd, flag } => {
+            f(fd);
+            f(flag);
+        }
+        IoExpr::IoPoll {
+            fds,
+            ready,
+            timeout_ms,
+        } => {
+            f(fds);
+            f(ready);
+            f(timeout_ms);
+        }
+        IoExpr::TcpListen { port } => f(port),
+        IoExpr::TcpConnect {
+            host_ptr,
+            host_len,
+            port,
+        } => {
+            f(host_ptr);
+            f(host_len);
+            f(port);
+        }
+        IoExpr::FileRead { path_ptr, path_len }
+        | IoExpr::DirList { path_ptr, path_len }
+        | IoExpr::DirListTyped { path_ptr, path_len }
+        | IoExpr::PathStat { path_ptr, path_len }
+        | IoExpr::DirCreate { path_ptr, path_len }
+        | IoExpr::PathRemove { path_ptr, path_len } => {
+            f(path_ptr);
+            f(path_len);
+        }
+        IoExpr::PathRename {
+            old_ptr,
+            old_len,
+            new_ptr,
+            new_len,
+        } => {
+            f(old_ptr);
+            f(old_len);
+            f(new_ptr);
+            f(new_len);
+        }
+        IoExpr::EnvGet { name_ptr, name_len } => {
+            f(name_ptr);
+            f(name_len);
+        }
+        IoExpr::ProcExec {
+            cmd_ptr,
+            cmd_len,
+            out_buf,
+        } => {
+            f(cmd_ptr);
+            f(cmd_len);
+            f(out_buf);
+        }
+        IoExpr::ReCompile {
+            pat_ptr,
+            pat_len,
+            flags,
+        } => {
+            f(pat_ptr);
+            f(pat_len);
+            f(flags);
+        }
+        IoExpr::ReMatch { re, ptr, len } | IoExpr::ReFind { re, ptr, len } => {
+            f(re);
+            f(ptr);
+            f(len);
+        }
+        IoExpr::FileWrite {
+            path_ptr,
+            path_len,
+            data_ptr,
+            data_len,
+        }
+        | IoExpr::FileAppend {
+            path_ptr,
+            path_len,
+            data_ptr,
+            data_len,
+        } => {
+            f(path_ptr);
+            f(path_len);
+            f(data_ptr);
+            f(data_len);
+        }
+        IoExpr::MemCmp { a, alen, b, blen } | IoExpr::MemCmpCi { a, alen, b, blen } => {
+            f(a);
+            f(alen);
+            f(b);
+            f(blen);
+        }
+        IoExpr::VecNew { cap } => f(cap),
+        IoExpr::VecGet { vec, idx } => {
+            f(vec);
+            f(idx);
+        }
+        IoExpr::VecPop { vec } | IoExpr::VecLen { vec } | IoExpr::VecPtr { vec } => f(vec),
+        IoExpr::SleepUs { us } => f(us),
+        IoExpr::ArrAlloc { len, .. } => f(len),
+        IoExpr::ArrGet { arr, idx, .. } => {
+            f(arr);
+            f(idx);
+        }
+        IoExpr::ArrLen { arr } => f(arr),
+    }
+}
+
+fn rename_io_arg(arg: &mut IoArg, prefix: &str) {
+    match arg {
+        IoArg::Var(v) => *v = format!("{prefix}{v}"),
+        IoArg::Lit(_) | IoArg::Str(_) => {}
+    }
+}
+
+fn rename_io_expr(expr: &mut IoExpr, prefix: &str) {
+    visit_io_expr_args_mut(expr, &mut |a| rename_io_arg(a, prefix));
+}
+
+/// Exhaustively alpha-renames every local variable definition and use inside `stmts`
+/// (no wildcard catchall so the compiler enforces 100% coverage of all `IoStmt` variants).
+fn rename_io_stmts(stmts: &mut [IoStmt], prefix: &str) {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                *name = format!("{prefix}{name}");
+                rename_io_expr(expr, prefix);
+            }
+            IoStmt::Expr(expr) => rename_io_expr(expr, prefix),
+            IoStmt::BufSetI32 { buf, offset, val }
+            | IoStmt::BufSetI64 { buf, offset, val }
+            | IoStmt::BufSetU8 { buf, offset, val } => {
+                rename_io_arg(buf, prefix);
+                rename_io_arg(offset, prefix);
+                rename_io_arg(val, prefix);
+            }
+            IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                rename_io_arg(ptr, prefix);
+                rename_io_arg(offset, prefix);
+                rename_io_arg(val, prefix);
+            }
+            IoStmt::ArrSet { arr, idx, val, .. } => {
+                rename_io_arg(arr, prefix);
+                rename_io_arg(idx, prefix);
+                rename_io_arg(val, prefix);
+            }
+            IoStmt::MemCopy { dst, src, len } => {
+                rename_io_arg(dst, prefix);
+                rename_io_arg(src, prefix);
+                rename_io_arg(len, prefix);
+            }
+            IoStmt::MemSet { dst, byte, len } => {
+                rename_io_arg(dst, prefix);
+                rename_io_arg(byte, prefix);
+                rename_io_arg(len, prefix);
+            }
+            IoStmt::BytesPush { buf, ptr, len } => {
+                rename_io_arg(buf, prefix);
+                rename_io_arg(ptr, prefix);
+                rename_io_arg(len, prefix);
+            }
+            IoStmt::BytesPushU8 { buf, byte } => {
+                rename_io_arg(buf, prefix);
+                rename_io_arg(byte, prefix);
+            }
+            IoStmt::BytesPushI64 { buf, val } => {
+                rename_io_arg(buf, prefix);
+                rename_io_arg(val, prefix);
+            }
+            IoStmt::BytesClear { buf } => rename_io_arg(buf, prefix),
+            IoStmt::BytesSet { buf, idx, byte } => {
+                rename_io_arg(buf, prefix);
+                rename_io_arg(idx, prefix);
+                rename_io_arg(byte, prefix);
+            }
+            IoStmt::MapSet {
+                map,
+                kptr,
+                klen,
+                vptr,
+                vlen,
+            } => {
+                rename_io_arg(map, prefix);
+                rename_io_arg(kptr, prefix);
+                rename_io_arg(klen, prefix);
+                rename_io_arg(vptr, prefix);
+                rename_io_arg(vlen, prefix);
+            }
+            IoStmt::MapSetI64 {
+                map,
+                kptr,
+                klen,
+                val,
+            } => {
+                rename_io_arg(map, prefix);
+                rename_io_arg(kptr, prefix);
+                rename_io_arg(klen, prefix);
+                rename_io_arg(val, prefix);
+            }
+            IoStmt::MapClear { map } => rename_io_arg(map, prefix),
+            IoStmt::MapSort { map, mode } => {
+                rename_io_arg(map, prefix);
+                rename_io_arg(mode, prefix);
+            }
+            IoStmt::VecPush { vec, val } => {
+                rename_io_arg(vec, prefix);
+                rename_io_arg(val, prefix);
+            }
+            IoStmt::VecSet { vec, idx, val } => {
+                rename_io_arg(vec, prefix);
+                rename_io_arg(idx, prefix);
+                rename_io_arg(val, prefix);
+            }
+            IoStmt::VecClear { vec } | IoStmt::VecSort { vec } => rename_io_arg(vec, prefix),
+            IoStmt::VecTrunc { vec, new_len } => {
+                rename_io_arg(vec, prefix);
+                rename_io_arg(new_len, prefix);
+            }
+            IoStmt::While { cond, body } => {
+                rename_io_arg(cond, prefix);
+                rename_io_stmts(body, prefix);
+            }
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
+                rename_io_arg(cond, prefix);
+                rename_io_stmts(body, prefix);
+                rename_io_stmts(else_body, prefix);
+            }
+            IoStmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                *var = format!("{prefix}{var}");
+                rename_io_arg(start, prefix);
+                rename_io_arg(end, prefix);
+                rename_io_stmts(body, prefix);
+            }
+            IoStmt::ForTbl {
+                table: _,
+                id_var,
+                body,
+            } => {
+                *id_var = format!("{prefix}{id_var}");
+                rename_io_stmts(body, prefix);
+            }
+            IoStmt::Break | IoStmt::Continue => {}
+            IoStmt::Return { expr } => {
+                if let Some(e) = expr {
+                    rename_io_expr(e, prefix);
+                }
+            }
+            IoStmt::Exit { code } => rename_io_arg(code, prefix),
+        }
+    }
+}
+
+/// Finds non-parameter locals in `callee` that are not unconditionally defined at top-level
+/// before any control flow or read, so they are reset to `0` on each inlined invocation
+/// (preserving entry-block zero-initialization semantics inside caller loops).
+fn collect_callee_zero_init_locals(callee: &IoDef) -> Vec<String> {
+    let mut all_locals = Vec::new();
+    collect_vars(&callee.body, &mut all_locals);
+    let params: HashSet<&str> = callee.params.iter().map(String::as_str).collect();
+    let mut definitely_init: HashSet<String> = callee.params.iter().cloned().collect();
+    let mut needs_init = Vec::new();
+
+    for stmt in &callee.body {
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                let mut cloned = expr.clone();
+                visit_io_expr_args_mut(&mut cloned, &mut |arg| {
+                    if let IoArg::Var(v) = arg
+                        && !definitely_init.contains(v)
+                        && !params.contains(v.as_str())
+                        && all_locals.iter().any(|l| l == v)
+                        && !needs_init.iter().any(|x| x == v)
+                    {
+                        needs_init.push(v.clone());
+                    }
+                });
+                definitely_init.insert(name.clone());
+            }
+            _ => break,
+        }
+    }
+
+    for v in &all_locals {
+        if !params.contains(v.as_str())
+            && !definitely_init.contains(v)
+            && !needs_init.iter().any(|x| x == v)
+        {
+            needs_init.push(v.clone());
+        }
+    }
+    needs_init
+}
+
+fn make_assign(target: &str, is_set: bool, expr: IoExpr) -> IoStmt {
+    if is_set {
+        IoStmt::Set {
+            name: target.to_string(),
+            expr,
+        }
+    } else {
+        IoStmt::Let {
+            name: target.to_string(),
+            expr,
+        }
+    }
+}
+
+/// Rewrites the tail of an inlined callee body so its return value (`last` in `emit_stmts`)
+/// is assigned to `target`, preserving exact `emit_stmts` value semantics across `If` merges.
+fn capture_tail_into(stmts: &mut Vec<IoStmt>, target: &str, is_set: bool) {
+    match stmts.last_mut() {
+        None => {
+            stmts.push(make_assign(target, is_set, IoExpr::Val(IoArg::Lit(0))));
+        }
+        Some(IoStmt::Expr(_)) => {
+            if let Some(IoStmt::Expr(expr)) = stmts.pop() {
+                stmts.push(make_assign(target, is_set, expr));
+            }
+        }
+        Some(IoStmt::Let { name, .. } | IoStmt::Set { name, .. }) => {
+            let lv = name.clone();
+            stmts.push(make_assign(target, is_set, IoExpr::Val(IoArg::Var(lv))));
+        }
+        Some(IoStmt::If {
+            body, else_body, ..
+        }) => {
+            capture_tail_into(body, target, is_set);
+            capture_tail_into(else_body, target, is_set);
+        }
+        Some(
+            IoStmt::BufSetI32 { .. }
+            | IoStmt::BufSetI64 { .. }
+            | IoStmt::BufSetU8 { .. }
+            | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::ArrSet { .. }
+            | IoStmt::MemCopy { .. }
+            | IoStmt::MemSet { .. }
+            | IoStmt::BytesPush { .. }
+            | IoStmt::BytesPushU8 { .. }
+            | IoStmt::BytesPushI64 { .. }
+            | IoStmt::BytesClear { .. }
+            | IoStmt::BytesSet { .. }
+            | IoStmt::MapSet { .. }
+            | IoStmt::MapSetI64 { .. }
+            | IoStmt::MapClear { .. }
+            | IoStmt::MapSort { .. }
+            | IoStmt::VecPush { .. }
+            | IoStmt::VecSet { .. }
+            | IoStmt::VecClear { .. }
+            | IoStmt::VecTrunc { .. }
+            | IoStmt::VecSort { .. }
+            | IoStmt::While { .. }
+            | IoStmt::ForRange { .. }
+            | IoStmt::ForTbl { .. }
+            | IoStmt::Exit { .. }
+            | IoStmt::Break
+            | IoStmt::Continue
+            | IoStmt::Return { .. },
+        ) => {
+            stmts.push(make_assign(target, is_set, IoExpr::Val(IoArg::Lit(0))));
+        }
+    }
+}
+
+fn fresh_inline_prefix(
+    counter: &mut usize,
+    used_names: &mut HashSet<String>,
+    callee_vars: &[String],
+    extra_suffix: Option<&str>,
+) -> String {
+    loop {
+        let prefix = format!("__inl_{}_", *counter);
+        *counter += 1;
+        let collides = callee_vars
+            .iter()
+            .any(|v| used_names.contains(&format!("{prefix}{v}")))
+            || extra_suffix
+                .is_some_and(|s| used_names.contains(&format!("{prefix}{s}")));
+        if !collides {
+            for v in callee_vars {
+                used_names.insert(format!("{prefix}{v}"));
+            }
+            if let Some(s) = extra_suffix {
+                used_names.insert(format!("{prefix}{s}"));
+            }
+            return prefix;
+        }
+    }
+}
+
+fn expand_inlined_call(
+    callee: &IoDef,
+    args: &[IoArg],
+    target: Option<(&str, bool)>,
+    counter: &mut usize,
+    used_names: &mut HashSet<String>,
+) -> Vec<IoStmt> {
+    let mut callee_vars = callee.params.clone();
+    collect_vars(&callee.body, &mut callee_vars);
+    let prefix = fresh_inline_prefix(counter, used_names, &callee_vars, None);
+
+    let mut out = Vec::with_capacity(callee.params.len() + callee.body.len() + 2);
+    for (p, arg) in callee.params.iter().zip(args.iter()) {
+        out.push(IoStmt::Let {
+            name: format!("{prefix}{p}"),
+            expr: IoExpr::Val(arg.clone()),
+        });
+    }
+    for v in collect_callee_zero_init_locals(callee) {
+        out.push(IoStmt::Let {
+            name: format!("{prefix}{v}"),
+            expr: IoExpr::Val(IoArg::Lit(0)),
+        });
+    }
+
+    let mut body = callee.body.clone();
+    rename_io_stmts(&mut body, &prefix);
+
+    match target {
+        Some((tgt, is_set)) => {
+            capture_tail_into(&mut body, tgt, is_set);
+            out.extend(body);
+        }
+        None => {
+            if body.is_empty() {
+                out.push(IoStmt::Expr(IoExpr::Val(IoArg::Lit(0))));
+            } else {
+                out.extend(body);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_stmts(
+    stmts: Vec<IoStmt>,
+    caller_name: &str,
+    callees: &HashMap<String, IoDef>,
+    added_stmts: &mut usize,
+    counter: &mut usize,
+    used_names: &mut HashSet<String>,
+    inlined_sites: &mut usize,
+) -> Vec<IoStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let {
+                name,
+                expr: IoExpr::IoCall { func, args },
+            } => {
+                if func != caller_name
+                    && let Some(callee) = callees.get(&func)
+                    && args.len() == callee.params.len()
+                {
+                    let cost = count_io_stmts(&callee.body).max(1);
+                    if *added_stmts + cost <= MAX_INLINE_ADDED_STMTS_PER_CALLER {
+                        *added_stmts += cost;
+                        *inlined_sites += 1;
+                        out.extend(expand_inlined_call(
+                            callee,
+                            &args,
+                            Some((&name, false)),
+                            counter,
+                            used_names,
+                        ));
+                        continue;
+                    }
+                }
+                out.push(IoStmt::Let {
+                    name,
+                    expr: IoExpr::IoCall { func, args },
+                });
+            }
+            IoStmt::Set {
+                name,
+                expr: IoExpr::IoCall { func, args },
+            } => {
+                if func != caller_name
+                    && let Some(callee) = callees.get(&func)
+                    && args.len() == callee.params.len()
+                {
+                    let cost = count_io_stmts(&callee.body).max(1);
+                    if *added_stmts + cost <= MAX_INLINE_ADDED_STMTS_PER_CALLER {
+                        *added_stmts += cost;
+                        *inlined_sites += 1;
+                        out.extend(expand_inlined_call(
+                            callee,
+                            &args,
+                            Some((&name, true)),
+                            counter,
+                            used_names,
+                        ));
+                        continue;
+                    }
+                }
+                out.push(IoStmt::Set {
+                    name,
+                    expr: IoExpr::IoCall { func, args },
+                });
+            }
+            IoStmt::Expr(IoExpr::IoCall { func, args }) => {
+                if func != caller_name
+                    && let Some(callee) = callees.get(&func)
+                    && args.len() == callee.params.len()
+                {
+                    let cost = count_io_stmts(&callee.body).max(1);
+                    if *added_stmts + cost <= MAX_INLINE_ADDED_STMTS_PER_CALLER {
+                        *added_stmts += cost;
+                        *inlined_sites += 1;
+                        out.extend(expand_inlined_call(
+                            callee,
+                            &args,
+                            None,
+                            counter,
+                            used_names,
+                        ));
+                        continue;
+                    }
+                }
+                out.push(IoStmt::Expr(IoExpr::IoCall { func, args }));
+            }
+            IoStmt::Return {
+                expr: Some(IoExpr::IoCall { func, args }),
+            } => {
+                if func != caller_name
+                    && let Some(callee) = callees.get(&func)
+                    && args.len() == callee.params.len()
+                {
+                    let cost = count_io_stmts(&callee.body).max(1);
+                    if *added_stmts + cost <= MAX_INLINE_ADDED_STMTS_PER_CALLER {
+                        *added_stmts += cost;
+                        *inlined_sites += 1;
+                        let ret_prefix =
+                            fresh_inline_prefix(counter, used_names, &[], Some("ret"));
+                        let ret_var = format!("{ret_prefix}ret");
+                        out.extend(expand_inlined_call(
+                            callee,
+                            &args,
+                            Some((&ret_var, false)),
+                            counter,
+                            used_names,
+                        ));
+                        out.push(IoStmt::Return {
+                            expr: Some(IoExpr::Val(IoArg::Var(ret_var))),
+                        });
+                        continue;
+                    }
+                }
+                out.push(IoStmt::Return {
+                    expr: Some(IoExpr::IoCall { func, args }),
+                });
+            }
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
+                let body = inline_stmts(
+                    body,
+                    caller_name,
+                    callees,
+                    added_stmts,
+                    counter,
+                    used_names,
+                    inlined_sites,
+                );
+                let else_body = inline_stmts(
+                    else_body,
+                    caller_name,
+                    callees,
+                    added_stmts,
+                    counter,
+                    used_names,
+                    inlined_sites,
+                );
+                out.push(IoStmt::If {
+                    cond,
+                    body,
+                    else_body,
+                });
+            }
+            IoStmt::While { cond, body } => {
+                let body = inline_stmts(
+                    body,
+                    caller_name,
+                    callees,
+                    added_stmts,
+                    counter,
+                    used_names,
+                    inlined_sites,
+                );
+                out.push(IoStmt::While { cond, body });
+            }
+            IoStmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                let body = inline_stmts(
+                    body,
+                    caller_name,
+                    callees,
+                    added_stmts,
+                    counter,
+                    used_names,
+                    inlined_sites,
+                );
+                out.push(IoStmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                });
+            }
+            IoStmt::ForTbl {
+                table,
+                id_var,
+                body,
+            } => {
+                let body = inline_stmts(
+                    body,
+                    caller_name,
+                    callees,
+                    added_stmts,
+                    counter,
+                    used_names,
+                    inlined_sites,
+                );
+                out.push(IoStmt::ForTbl {
+                    table,
+                    id_var,
+                    body,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Sound AOT-time small leaf `io` helper inlining pass operating on a cloned `Vec<IoDef>`.
+pub(crate) fn inline_small_io_calls_with_stats(orig_ios: &[IoDef]) -> (Vec<IoDef>, usize) {
+    let mut ios = orig_ios.to_vec();
+    let mut used_names: HashSet<String> = HashSet::new();
+    for io in &ios {
+        for p in &io.params {
+            used_names.insert(p.clone());
+        }
+        let mut vars = Vec::new();
+        collect_vars(&io.body, &mut vars);
+        used_names.extend(vars);
+    }
+
+    let mut added_per_caller = vec![0usize; ios.len()];
+    let mut counter = 0usize;
+    let mut total_inlined = 0usize;
+
+    for _pass in 0..MAX_INLINE_PASSES {
+        let recursive = find_recursive_ios(&ios);
+        let mut callees: HashMap<String, IoDef> = HashMap::new();
+        for io in &ios {
+            if io.name != "main"
+                && !recursive.contains(&io.name)
+                && !stmts_use_buf_alloc(&io.body)
+                && !stmts_contain_return(&io.body)
+                && !stmts_have_unguarded_break_or_continue(&io.body)
+                && count_io_stmts(&io.body) <= MAX_INLINE_CALLEE_STMTS
+            {
+                callees.insert(io.name.clone(), io.clone());
+            }
+        }
+        if callees.is_empty() {
+            break;
+        }
+
+        let before = total_inlined;
+        for (idx, io) in ios.iter_mut().enumerate() {
+            let body = std::mem::take(&mut io.body);
+            io.body = inline_stmts(
+                body,
+                &io.name,
+                &callees,
+                &mut added_per_caller[idx],
+                &mut counter,
+                &mut used_names,
+                &mut total_inlined,
+            );
+        }
+        if total_inlined == before {
+            break;
+        }
+    }
+
+    (ios, total_inlined)
+}
+
+fn inline_small_io_calls(orig_ios: &[IoDef]) -> Vec<IoDef> {
+    inline_small_io_calls_with_stats(orig_ios).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_ios(src: &str) -> Vec<IoDef> {
+        let m = ultra_ir::parse_module(src).expect("parse module");
+        ultra_check::check_module(m).expect("check module").module.ios
+    }
+
+    fn count_io_calls(stmts: &[IoStmt]) -> usize {
+        // Count total call sites recursively.
+        fn walk(stmts: &[IoStmt], n: &mut usize) {
+            for s in stmts {
+                match s {
+                    IoStmt::Let {
+                        expr: IoExpr::IoCall { .. },
+                        ..
+                    }
+                    | IoStmt::Set {
+                        expr: IoExpr::IoCall { .. },
+                        ..
+                    }
+                    | IoStmt::Expr(IoExpr::IoCall { .. })
+                    | IoStmt::Return {
+                        expr: Some(IoExpr::IoCall { .. }),
+                    } => *n += 1,
+                    IoStmt::If {
+                        body, else_body, ..
+                    } => {
+                        walk(body, n);
+                        walk(else_body, n);
+                    }
+                    IoStmt::While { body, .. }
+                    | IoStmt::ForRange { body, .. }
+                    | IoStmt::ForTbl { body, .. } => walk(body, n),
+                    _ => {}
+                }
+            }
+        }
+        let mut n = 0;
+        walk(stmts, &mut n);
+        n
+    }
+
+    #[test]
+    fn inlines_nested_small_leaf_helpers_across_two_passes() {
+        let src = r#"
+io leaf (x)
+  t = x * 3
+  t + 1
+
+io mid (x)
+  a = leaf x
+  a * 2
+
+io main ()
+  r = mid 7
+  r
+"#;
+        let ios = parse_ios(src);
+        let (inlined, sites) = inline_small_io_calls_with_stats(&ios);
+        assert!(sites >= 2, "expected at least 2 inlined call sites, got {sites}");
+        let main_io = inlined.iter().find(|i| i.name == "main").unwrap();
+        assert_eq!(
+            count_io_calls(&main_io.body),
+            0,
+            "expected all nested leaf helper calls in `main` to be fully inlined"
+        );
+    }
+
+    #[test]
+    fn skips_recursive_allocating_early_return_and_large_callees() {
+        let src = r#"
+io rec_direct (n)
+  if n <= 0
+    0
+  else
+    rec_direct (n - 1)
+  end
+
+io rec_a (n)
+  if n <= 0
+    0
+  else
+    rec_b (n - 1)
+  end
+
+io rec_b (n)
+  if n <= 0
+    1
+  else
+    rec_a (n - 1)
+  end
+
+io alloc_helper (n)
+  b = bytes_new n
+  bytes_len b
+
+io early_ret (n)
+  if n < 0
+    return 0
+  end
+  n + 1
+
+io main ()
+  a = rec_direct 3
+  b = rec_a 3
+  c = alloc_helper 16
+  d = early_ret 5
+  a + b + c + d
+"#;
+        let ios = parse_ios(src);
+        let (inlined, sites) = inline_small_io_calls_with_stats(&ios);
+        assert_eq!(sites, 0, "none of recursive/allocating/early-return callees may be inlined");
+        let main_io = inlined.iter().find(|i| i.name == "main").unwrap();
+        assert_eq!(count_io_calls(&main_io.body), 4);
+    }
+
+    #[test]
+    fn respects_caller_statement_budget_and_hygienic_renaming() {
+        let src = r#"
+io advance_val (x, i, n)
+  acc = x + i
+  if acc > n
+    acc - n
+  else
+    acc
+  end
+
+io main ()
+  x = 10
+  i = 5
+  n = 100
+  for k in 0..10
+    x = advance_val x i n
+  end
+  x + i + n
+"#;
+        let ios = parse_ios(src);
+        let (inlined, sites) = inline_small_io_calls_with_stats(&ios);
+        assert_eq!(sites, 1);
+        let main_io = inlined.iter().find(|i| i.name == "main").unwrap();
+        assert_eq!(count_io_calls(&main_io.body), 0);
+        let mut vars = Vec::new();
+        collect_vars(&main_io.body, &mut vars);
+        assert!(
+            vars.iter().any(|v| v.starts_with("__inl_")),
+            "expected alpha-renamed locals in inlined body: {vars:?}"
+        );
+
+        // Large callee (> 24 stmts) must NOT be inlined.
+        let mut big = String::from("io big_helper (x)\n  a = x\n");
+        for k in 0..26 {
+            let _ = writeln!(big, "  a = a + {k}");
+        }
+        big.push_str("  a\n\nio main ()\n  r = big_helper 1\n  r\n");
+        let big_ios = parse_ios(&big);
+        let (big_inlined, big_sites) = inline_small_io_calls_with_stats(&big_ios);
+        assert_eq!(big_sites, 0, "callee with > 24 stmts must not be inlined");
+        let big_main = big_inlined.iter().find(|i| i.name == "main").unwrap();
+        assert_eq!(count_io_calls(&big_main.body), 1);
+
+        // Caller budget (<= 192 added stmts per caller) caps repeated inlining.
+        let mut many = String::from("io medium (x)\n  a = x\n");
+        for k in 0..18 {
+            let _ = writeln!(many, "  a = a + {k}");
+        }
+        many.push_str("  a\n\nio main ()\n  s = 0\n");
+        for _ in 0..15 {
+            many.push_str("  s = medium s\n");
+        }
+        many.push_str("  s\n");
+        let many_ios = parse_ios(&many);
+        let (many_inlined, many_sites) = inline_small_io_calls_with_stats(&many_ios);
+        assert!(many_sites > 0 && many_sites < 15, "budget should cap inlined sites, got {many_sites}");
+        let many_main = many_inlined.iter().find(|i| i.name == "main").unwrap();
+        assert_eq!(count_io_calls(&many_main.body), 15 - many_sites);
+    }
 }

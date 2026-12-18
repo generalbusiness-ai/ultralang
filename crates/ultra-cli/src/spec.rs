@@ -1,9 +1,9 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.36 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.37 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted).
-Stdlib (`use std/<mod>`, pure UltraLang, zero C): `use std/str` (`str_lower_in_place b`, `str_upper_in_place b`, `str_starts_with p n pp pn`, `str_ends_with p n sp sn`, `str_trim_start p n`, `str_trim_len p n`), `use std/math` (`abs_i64`, `clamp_i64`, `min_i64`, `max_i64`), `use std/glob` (`glob_match pp pl sp sl`).
+Stdlib (`use std/<mod>`, pure UltraLang, zero C): `use std/str` (`str_lower_in_place b`, `str_upper_in_place b`, `str_starts_with p n pp pn`, `str_ends_with p n sp sn`, `str_trim_start p n`, `str_trim_len p n`), `use std/math` (`abs_i64`, `clamp_i64`, `min_i64`, `max_i64`), `use std/glob` (`glob_match pp pl sp sl`), `use std/bytes` (`bytes_eq a b`, `bytes_index_u8 b c`, `bytes_count_u8 b c`, `bytes_reverse_in_place b`, `bytes_slice_copy b s n`), `use std/fmt` (`fmt_push_repeat o c n`, `fmt_push_hex_u64 o v`, `fmt_push_pad_i64 o v w c`), `use std/sort` (`vec_is_sorted v`, `vec_binary_search v x`, `vec_dedup_in_place v`).
 
 ## 1. `fn` (Pure, Total, Interval-Typed)
 `fn name (p0:ty,..) -> ret` (or `(ty,..)`). Types: i64|b1(0..1)|u8(0..255)|lo..hi|[N]iv|[H,W]iv.

@@ -10,8 +10,11 @@ use thiserror::Error;
 /// Built-in pure-UltraLang standard library modules (`use std/<name>`).
 /// Embedded at compile time so `use std/<mod>` works from any working directory.
 pub const STD_MODULES: &[(&str, &str)] = &[
+    ("std/bytes", include_str!("../../../std/bytes.ultra")),
+    ("std/fmt", include_str!("../../../std/fmt.ultra")),
     ("std/glob", include_str!("../../../std/glob.ultra")),
     ("std/math", include_str!("../../../std/math.ultra")),
+    ("std/sort", include_str!("../../../std/sort.ultra")),
     ("std/str", include_str!("../../../std/str.ultra")),
 ];
 
