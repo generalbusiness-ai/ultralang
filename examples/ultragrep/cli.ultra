@@ -5,6 +5,11 @@ extern "/usr/lib/libSystem.B.dylib"
 ext c_strcmp = strcmp (a:ptr, b:ptr) -> i32
 ext c_strncmp = strncmp (a:ptr, b:ptr, n:i64) -> i32
 ext c_memmove = memmove (dst:ptr, src:ptr, n:i64) -> ptr
+ext c_open = open (path:ptr, flags:i32) -> i32
+ext c_mmap = mmap (addr:ptr, len:i64, prot:i32, flags:i32, fd:i32, off:i64) -> ptr
+ext c_madvise = madvise (addr:ptr, len:i64, advice:i32) -> i32
+ext c_munmap = munmap (addr:ptr, len:i64) -> i32
+ext c_close = close (fd:i32) -> i32
 
 # ---------------------------------------------------------------------------
 # Small output / error helpers
@@ -548,6 +553,8 @@ ptr_write_i64 rd 48 0
 ptr_write_i64 rd 56 0
 ptr_write_i64 rd 64 0
 ptr_write_i64 rd 72 0
+ptr_write_i64 rd 80 0
+ptr_write_i64 rd 88 0
 id rd
 
 io ug_reader_free (rd)
@@ -579,11 +586,7 @@ while eq done 0
   clen = ptr_read_i64 rd 24
   cpos = ptr_read_i64 rd 32
   if ge cpos clen
-    if eq is_fp 1
-      got = c_fread chunk 1 65536 src
-    else
-      got = c_read src chunk 65536
-    end
+    got = c_read src chunk 65536
     if le got 0
       ptr_write_i64 rd 40 1
       done = 1
@@ -740,10 +743,16 @@ else
   end
 end
 if eq is_stdin 1
-  rd = io_call ug_reader_new 0 0
-  io_call ug_process_stream cfg rd 0 0 show
-  io_call ug_reader_free rd
-  id 0
+  fast = io_call ug_is_fast cfg
+  if eq fast 1
+    io_call ug_fast_stream cfg 0 0 0 0 0 show
+    id 0
+  else
+    rd = io_call ug_reader_new 0 0
+    io_call ug_process_stream cfg rd 0 0 show
+    io_call ug_reader_free rd
+    id 0
+  end
 else
   st = buf_alloc 144
   src = c_stat path_ptr st
@@ -769,8 +778,8 @@ else
       end
       id 0
     else
-      fp = c_fopen path_ptr "rb"
-      if eq fp 0
+      fd = c_open path_ptr 0
+      if lt fd 0
         if eq no_messages 0
           io_call ug_err_noent path_ptr path_len
         end
@@ -778,25 +787,216 @@ else
         step SET_ERROR
         id 0
       else
-        rd = io_call ug_reader_new fp 1
-        io_call ug_process_stream cfg rd path_ptr path_len show
-        io_call ug_reader_free rd
-        c_fclose fp
+        fsize = ptr_read_i64 st 96
+        fast = io_call ug_is_fast cfg
+        if eq fast 1
+          io_call ug_fast_stream cfg fd 1 fsize path_ptr path_len show
+        else
+          rd = io_call ug_reader_new fd 1
+          ptr_write_i64 rd 88 fsize
+          io_call ug_process_stream cfg rd path_ptr path_len show
+          io_call ug_reader_free rd
+        end
+        c_close fd
         id 0
       end
     end
   end
 end
 
-# Whole-chunk fast scanner: processes one complete-line chunk and returns the
-# number of matching lines (count mode) or 1/0 (list mode). Quiet mode exits 0
-# immediately on the first match.
+# Returns 1 when the whole-chunk fast path is eligible for this config.
+io ug_is_fast (cfg)
+dummy = c_strlen "x"
+invert = ptr_read_i64 cfg 24
+word = ptr_read_i64 cfg 88
+line_x = ptr_read_i64 cfg 96
+only_matching = ptr_read_i64 cfg 72
+list_nomatch = ptr_read_i64 cfg 56
+max_count = ptr_read_i64 cfg 136
+after_ctx = ptr_read_i64 cfg 144
+before_ctx = ptr_read_i64 cfg 152
+num_pats = ptr_read_i64 cfg 160
+color_eff = ptr_read_i64 cfg 128
+is_fixed = ptr_read_i64 cfg 8
+is_icase = ptr_read_i64 cfg 16
+count_mode = ptr_read_i64 cfg 40
+list_match = ptr_read_i64 cfg 48
+quiet = ptr_read_i64 cfg 80
+mode_ok = 0
+if eq count_mode 1
+  mode_ok = 1
+end
+if eq list_match 1
+  mode_ok = 1
+end
+if eq quiet 1
+  mode_ok = 1
+end
+fast = 0
+if eq mode_ok 1
+  if eq invert 0
+    if eq word 0
+      if eq line_x 0
+        if eq only_matching 0
+          if eq list_nomatch 0
+            if lt max_count 0
+              if eq after_ctx 0
+                if eq before_ctx 0
+                  if eq num_pats 1
+                    if eq color_eff 0
+                      an = ptr_read_i64 cfg 304
+                      if ge an 0
+                        if eq is_fixed 1
+                          pat_lens = ptr_read_i64 cfg 176
+                          fl0 = ptr_read_i64 pat_lens 0
+                          if gt fl0 0
+                            fast = 1
+                          end
+                        else
+                          if eq is_icase 0
+                            pfl = ptr_read_i64 cfg 288
+                            if gt pfl 0
+                              fast = 1
+                            end
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+id fast
+
+io ug_char_score (c)
+dummy = c_strlen "x"
+score = 15
+if eq c '_'
+  score = 100
+elif ge c 'A'
+  if le c 'Z'
+    score = 60
+  end
+end
+if eq score 15
+  if eq c ' '
+    score = 1
+  elif ge c '0'
+    if le c '9'
+      score = 30
+    end
+  elif eq c 'e'
+    score = 4
+  elif eq c 't'
+    score = 5
+  elif eq c 'a'
+    score = 6
+  elif eq c 'o'
+    score = 7
+  elif eq c 'i'
+    score = 8
+  elif eq c 'n'
+    score = 9
+  elif eq c 's'
+    score = 10
+  elif eq c 'r'
+    score = 11
+  elif eq c 'h'
+    score = 12
+  elif eq c 'l'
+    score = 13
+  elif eq c 'd'
+    score = 14
+  elif eq c 'c'
+    score = 16
+  elif eq c 'u'
+    score = 17
+  elif eq c 'm'
+    score = 18
+  elif eq c 'f'
+    score = 19
+  elif eq c 'p'
+    score = 20
+  elif eq c 'g'
+    score = 21
+  elif eq c 'w'
+    score = 22
+  elif eq c 'y'
+    score = 23
+  elif eq c 'b'
+    score = 24
+  elif eq c 'v'
+    score = 25
+  elif eq c 'k'
+    score = 26
+  elif eq c 'x'
+    score = 27
+  elif eq c 'j'
+    score = 28
+  elif eq c 'q'
+    score = 29
+  elif eq c 'z'
+    score = 30
+  elif eq c '-'
+    score = 3
+  elif eq c ':'
+    score = 3
+  elif eq c '/'
+    score = 3
+  elif eq c '='
+    score = 4
+  elif eq c '.'
+    score = 3
+  elif eq c ','
+    score = 5
+  else
+    score = 20
+  end
+end
+id score
+
+io ug_pick_anchor (pat, plen, icase)
+dummy = c_strlen "x"
+best = -1
+bestscore = 2
+i = 0
+while lt i plen
+  c = ptr_read_u8 pat i
+  skip = 0
+  if eq icase 1
+    if ge c 'a'
+      if le c 'z'
+        skip = 1
+      end
+    end
+    if ge c 'A'
+      if le c 'Z'
+        skip = 1
+      end
+    end
+  end
+  if eq skip 0
+    sc = io_call ug_char_score c
+    if gt sc bestscore
+      bestscore = sc
+      best = i
+    end
+  end
+  i = add i 1
+end
+id best
+
 io ug_fast_chunk (cfg, buf, len, name_ptr, name_len, show_name)
 is_fixed = ptr_read_i64 cfg 8
 is_icase = ptr_read_i64 cfg 16
 count_mode = ptr_read_i64 cfg 40
 list_match = ptr_read_i64 cfg 48
-line_num = ptr_read_i64 cfg 32
 quiet = ptr_read_i64 cfg 80
 pat_ptrs = ptr_read_i64 cfg 168
 pat_lens = ptr_read_i64 cfg 176
@@ -804,51 +1004,61 @@ pregs = ptr_read_i64 cfg 184
 prefix_len = ptr_read_i64 cfg 288
 pp = ptr_read_i64 pat_ptrs 0
 pl = ptr_read_i64 pat_lens 0
+anchor_idx = ptr_read_i64 cfg 304
+anchor_byte = ptr_read_i64 cfg 312
 matched = 0
 result = 0
-pos = 0
-keep = 1
-cur_ln = ptr_read_i64 cfg 296
+span = buf_alloc 16
 if eq is_fixed 1
   if eq count_mode 1
     if eq list_match 0
       if eq quiet 0
-        matched = io_call ug_count_fixed_lines buf len pp pl is_icase
-        keep = 0
+        matched = io_call ug_scan_op 0 buf len pp pl 0 is_icase anchor_byte anchor_idx span
+      else
+        le = io_call ug_scan_op 1 buf len pp pl 0 is_icase anchor_byte anchor_idx span
+        if ge le 0
+          c_exit 0
+        end
+      end
+    else
+      le = io_call ug_scan_op 1 buf len pp pl 0 is_icase anchor_byte anchor_idx span
+      if ge le 0
+        io_call ug_write_name name_ptr name_len
+        c_write 1 "\n" 1
+        result = 1
+      end
+    end
+  else
+    if eq quiet 1
+      le = io_call ug_scan_op 1 buf len pp pl 0 is_icase anchor_byte anchor_idx span
+      if ge le 0
+        c_exit 0
+      end
+    else
+      le = io_call ug_scan_op 1 buf len pp pl 0 is_icase anchor_byte anchor_idx span
+      if ge le 0
+        io_call ug_write_name name_ptr name_len
+        c_write 1 "\n" 1
+        result = 1
       end
     end
   end
-end
-span = buf_alloc 16
-while eq keep 1
-  if ge pos len
-    keep = 0
-  else
-    mpos = -1
-    if eq is_fixed 1
-      mpos = io_call ug_find_fixed_swar buf len pp pl pos is_icase
-    else
-      mpos = io_call ug_find_fixed_swar buf len pp prefix_len pos 0
-    end
-    if lt mpos 0
+else
+  start = 0
+  keep = 1
+  while eq keep 1
+    found = io_call ug_scan_op 2 buf len pp prefix_len start 0 anchor_byte anchor_idx span
+    if eq found 0
       keep = 0
     else
-      ls = io_call ug_line_start buf mpos
-      le = io_call ug_line_end buf len mpos
-      hit = 0
-      if eq is_fixed 1
-        hit = 1
-      else
-        old = ptr_read_u8 buf le
-        ptr_write_u8 buf le 0
-        lptr = add buf ls
-        rc = c_regexec pregs lptr 1 span 0
-        ptr_write_u8 buf le old
-        if eq rc 0
-          hit = 1
-        end
-      end
-      if eq hit 1
+      ls = ptr_read_i64 span 0
+      le = ptr_read_i64 span 8
+      llen = sub le ls
+      ptr_write_i64 span 0 0
+      ptr_write_i64 span 8 llen
+      lptr = add buf ls
+      rc = c_regexec pregs lptr 1 span 4
+      if eq rc 0
         if eq quiet 1
           c_exit 0
         end
@@ -859,44 +1069,10 @@ while eq keep 1
           keep = 0
         else
           matched = add matched 1
-          if eq count_mode 0
-            lnout = 0
-            if eq line_num 1
-              sp = add buf pos
-              slen = sub ls pos
-              nls = io_call ug_count_nl sp slen
-              cur_ln = add cur_ln nls
-              lnout = cur_ln
-            end
-            io_call ug_write_match_prefix show_name name_ptr name_len line_num lnout
-            lptr = add buf ls
-            llen = sub le ls
-            c_write 1 lptr llen
-            c_write 1 "\n" 1
-            if eq line_num 1
-              cur_ln = add cur_ln 1
-            end
-          end
         end
       end
       if eq keep 1
-        npos = add le 1
-        pos = npos
-      end
-    end
-  end
-end
-if eq count_mode 0
-  if eq list_match 0
-    if eq quiet 0
-      if eq line_num 1
-        if le pos len
-          sp = add buf pos
-          slen = sub len pos
-          nls = io_call ug_count_nl sp slen
-          cur_ln = add cur_ln nls
-          ptr_write_i64 cfg 296 cur_ln
-        end
+        start = add le 1
       end
     end
   end
@@ -909,81 +1085,144 @@ end
 
 # Whole-chunk streaming reader for fast modes (256KB chunks, line-aligned carry,
 # arbitrary-length lines via buffer growth).
-io ug_fast_stream (cfg, rd, name_ptr, name_len, show_name)
-src = ptr_read_i64 rd 0
-is_fp = ptr_read_i64 rd 8
+io ug_fast_stream (cfg, src, is_fp, fsize, name_ptr, name_len, show_name)
 count_mode = ptr_read_i64 cfg 40
 list_match = ptr_read_i64 cfg 48
 quiet = ptr_read_i64 cfg 80
-CHUNK = 262144
-rstep = 8192
-cap = add rstep 1
-buf = c_malloc cap
-ptr_write_i64 cfg 296 1
-blen = 0
-done = 0
 total = 0
 list_found = 0
-while eq done 0
-  need = add blen rstep
-  need = add need 1
-  if gt need cap
-    while lt cap need
-      cap = mul cap 2
-    end
-    nbuf = c_realloc buf cap
-    buf = nbuf
-  end
-  dst = add buf blen
-  if eq is_fp 1
-    got = c_fread dst 1 rstep src
-  else
-    got = c_read src dst rstep
-  end
-  if le got 0
-    if gt blen 0
-      res = io_call ug_fast_chunk cfg buf blen name_ptr name_len show_name
-      if eq list_match 1
-        if ne res 0
-          list_found = 1
-        end
-      else
-        total = add total res
-      end
-    end
-    done = 1
-  else
-    blen = add blen got
-    if eq got rstep
-      if lt rstep CHUNK
-        nrstep = mul rstep 2
-        rstep = min nrstep CHUNK
-      end
-    end
-    last = io_call ug_last_nl buf blen
-    if ge last 0
-      plen = add last 1
-      res = io_call ug_fast_chunk cfg buf plen name_ptr name_len show_name
-      if eq list_match 1
-        if ne res 0
-          list_found = 1
-          done = 1
-        end
-      else
-        total = add total res
-      end
-      if eq done 0
-        rem = sub blen plen
-        if gt rem 0
-          srcp = add buf plen
-          c_memmove buf srcp rem
-          blen = rem
+handled = 0
+if eq is_fp 1
+  if le fsize 0
+    handled = 1
+  elif gt fsize 131072
+    mm = c_mmap 0 fsize 1 2 src 0
+    if ne mm 0
+      if ne mm -1
+        adv = c_madvise mm fsize 3
+        res = io_call ug_fast_chunk cfg mm fsize name_ptr name_len show_name
+        if eq list_match 1
+          if ne res 0
+            list_found = 1
+          end
         else
-          blen = 0
+          total = add total res
+        end
+        c_munmap mm fsize
+        handled = 1
+      end
+    end
+  else
+    sz = add fsize 1
+    buf = c_malloc sz
+    off = 0
+    rdone = 0
+    while eq rdone 0
+      if ge off fsize
+        rdone = 1
+      else
+        dst = add buf off
+        rem = sub fsize off
+        got = c_read src dst rem
+        if le got 0
+          rdone = 1
+        else
+          off = add off got
+        end
+      end
+    end
+    res = io_call ug_fast_chunk cfg buf fsize name_ptr name_len show_name
+    if eq list_match 1
+      if ne res 0
+        list_found = 1
+      end
+    else
+      total = add total res
+    end
+    c_free buf
+    handled = 1
+  end
+end
+if eq handled 0
+  CHUNK = 262144
+  rstep = 8192
+  cap = add rstep 1
+  buf = c_malloc cap
+  blen = 0
+  done = 0
+  while eq done 0
+    need = add blen rstep
+    need = add need 1
+    if gt need cap
+      while lt cap need
+        cap = mul cap 2
+      end
+      nbuf = c_realloc buf cap
+      buf = nbuf
+    end
+    dst = add buf blen
+    got = c_read src dst rstep
+    if le got 0
+      if gt blen 0
+        res = io_call ug_fast_chunk cfg buf blen name_ptr name_len show_name
+        if eq list_match 1
+          if ne res 0
+            list_found = 1
+          end
+        else
+          total = add total res
+        end
+      end
+      done = 1
+    else
+      blen = add blen got
+      if eq got rstep
+        if lt rstep CHUNK
+          nrstep = mul rstep 2
+          rstep = min nrstep CHUNK
+        end
+      end
+      li = sub blen 1
+      last = -1
+      ldone = 0
+      while eq ldone 0
+        if lt li 0
+          ldone = 1
+        else
+          ch = ptr_read_u8 buf li
+          if eq ch '\n'
+            last = li
+            ldone = 1
+          else
+            li = sub li 1
+          end
+        end
+      end
+      if ge last 0
+        plen = add last 1
+        res = io_call ug_fast_chunk cfg buf plen name_ptr name_len show_name
+        if eq list_match 1
+          if ne res 0
+            list_found = 1
+            done = 1
+          end
+        else
+          total = add total res
+        end
+        if eq done 0
+          rem = sub blen plen
+          if gt rem 0
+            srcp = add buf plen
+            c_memmove buf srcp rem
+            blen = rem
+          else
+            blen = 0
+          end
         end
       end
     end
   end
+  c_free buf
 end
 if eq list_match 1
   if ne list_found 0
@@ -1004,7 +1243,6 @@ else
     end
   end
 end
-c_free buf
 id 0
 
 io ug_process_stream (cfg, rd, name_ptr, name_len, show_name)
@@ -1028,44 +1266,6 @@ pat_ptrs = ptr_read_i64 cfg 168
 pat_lens = ptr_read_i64 cfg 176
 pregs = ptr_read_i64 cfg 184
 
-fast = 0
-if eq invert 0
-  if eq word 0
-    if eq line_x 0
-      if eq only_matching 0
-        if eq list_nomatch 0
-          if lt max_count 0
-            if eq after_ctx 0
-              if eq before_ctx 0
-                if eq num_pats 1
-                  if eq color_eff 0
-                    if eq is_fixed 1
-                      fp0 = ptr_read_i64 pat_ptrs 0
-                      fl0 = ptr_read_i64 pat_lens 0
-                      if gt fl0 0
-                        fast = 1
-                      end
-                    else
-                      if eq is_icase 0
-                        pfl = ptr_read_i64 cfg 288
-                        if gt pfl 0
-                          fast = 1
-                        end
-                      end
-                    end
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
-    end
-  end
-end
-if eq fast 1
-  io_call ug_fast_stream cfg rd name_ptr name_len show_name
-else
 ln = 0
 matched_lines = 0
 last_printed = 0
@@ -1418,7 +1618,6 @@ if gt before_ctx 0
   c_free hist_ptrs
   c_free hist_lens
 end
-end
 id 0
 
 # ---------------------------------------------------------------------------
@@ -1427,8 +1626,8 @@ id 0
 
 io ug_cli_main ()
 n = arg_count
-cfg = c_malloc 320
-for_range zi 0 40
+cfg = c_malloc 384
+for_range zi 0 48
   zoff = mul zi 8
   ptr_write_i64 cfg zoff 0
 end
@@ -1568,6 +1767,36 @@ else
           pl0 = ptr_read_i64 pat_lens 0
           pfx = io_call ug_regex_prefix_len pp0 pl0
           ptr_write_i64 cfg 288 pfx
+        end
+      end
+      ptr_write_i64 cfg 304 -1
+      if eq is_fixed 1
+        if eq num_pats 1
+          pp0 = ptr_read_i64 pat_ptrs 0
+          pl0 = ptr_read_i64 pat_lens 0
+          is_ic = ptr_read_i64 cfg 16
+          ai = io_call ug_pick_anchor pp0 pl0 is_ic
+          if ge ai 0
+            ab = ptr_read_u8 pp0 ai
+            ptr_write_i64 cfg 304 ai
+            ptr_write_i64 cfg 312 ab
+          end
+        end
+      else
+        if eq num_pats 1
+          is_ic = ptr_read_i64 cfg 16
+          if eq is_ic 0
+            pp0 = ptr_read_i64 pat_ptrs 0
+            pfl = ptr_read_i64 cfg 288
+            if gt pfl 0
+              ai = io_call ug_pick_anchor pp0 pfl 0
+              if ge ai 0
+                ab = ptr_read_u8 pp0 ai
+                ptr_write_i64 cfg 304 ai
+                ptr_write_i64 cfg 312 ab
+              end
+            end
+          end
         end
       end
       cmode = ptr_read_i64 cfg 120
