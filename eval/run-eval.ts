@@ -699,7 +699,7 @@ int main(void) {
             )
             .join("\n") + "\n";
           const t0 = performance.now();
-          const res = spawnSync(ULTRA_BIN, ["live", join(workdir, "solution.ultra")], {
+          const res = spawnSync(ULTRA_BIN, ["run", "--repl", join(workdir, "solution.ultra")], {
             input: cmds,
             encoding: "utf8",
             timeout: 5000,

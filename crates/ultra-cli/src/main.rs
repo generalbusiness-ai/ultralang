@@ -192,7 +192,7 @@ fn main() {
 
     if args.len() < 2 {
         eprintln!(
-            "usage: ultra <spec|check|build|unpack|swap|pull|snapshot|inspect|rollback|run|play|pack|bench|live> [args...]"
+            "usage: ultra <spec|check|run|build|inspect|swap|rollback|pull> [args...]"
         );
         process::exit(2);
     }
@@ -200,18 +200,12 @@ fn main() {
     match args[1].as_str() {
         "spec" => print!("{}", spec::AGENT_SPEC),
         "check" => cmd_check(&args[2..]),
+        "run" => cmd_run(&args[2..]),
         "build" => cmd_build(&args[2..]),
-        "unpack" => cmd_unpack(&args[2..]),
         "inspect" => cmd_inspect(&args[2..]),
         "swap" => cmd_swap(&args[2..]),
         "rollback" => cmd_rollback(&args[2..]),
         "pull" => cmd_pull(&args[2..]),
-        "snapshot" => cmd_snapshot(&args[2..]),
-        "run" => cmd_run(&args[2..]),
-        "play" => cmd_play(&args[2..]),
-        "pack" => cmd_pack(&args[2..]),
-        "bench" => cmd_bench(&args[2..]),
-        "live" => cmd_live(&args[2..]),
         other => {
             eprintln!("unknown subcommand `{other}`");
             process::exit(2);
@@ -312,37 +306,6 @@ fn extract_embedded_from_file(path: &Path) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(bytes[data_off..data_off + len].to_vec())
-}
-
-fn cmd_unpack(args: &[String]) {
-    let Some(input) = args.first() else {
-        eprintln!("usage: ultra unpack <built_exe | packed.ultra> [-o <out.ultra>]");
-        process::exit(2);
-    };
-    let out_file = args
-        .iter()
-        .position(|a| a == "-o")
-        .and_then(|i| args.get(i + 1));
-
-    let payload = extract_embedded_from_file(Path::new(input)).unwrap_or_else(|e| {
-        eprintln!("ERR unpack: {e}");
-        process::exit(1);
-    });
-    let module = unpack_module(&payload).unwrap_or_else(|e| {
-        eprintln!("ERR unpack IR: {e}");
-        process::exit(1);
-    });
-    let hash = module.content_hash();
-    let src = format_module(&module);
-    if let Some(out) = out_file {
-        fs::write(out, &src).unwrap_or_else(|e| {
-            eprintln!("ERR write `{out}`: {e}");
-            process::exit(1);
-        });
-        println!("OK unpacked `{input}` -> `{out}` ({} bytes, {hash})", src.len());
-    } else {
-        print!("{src}");
-    }
 }
 
 fn cmd_inspect(args: &[String]) {
@@ -483,13 +446,39 @@ fn cmd_rollback(args: &[String]) {
 
 fn cmd_pull(args: &[String]) {
     let Some(target) = args.first() else {
-        eprintln!("usage: ultra pull <pid | sock_path> [-o <out.ultra>]");
+        eprintln!("usage: ultra pull <pid | sock_path | built_exe> [-o <out.ultra>]");
         process::exit(2);
     };
     let out_file = args
         .iter()
         .position(|a| a == "-o")
         .and_then(|i| args.get(i + 1));
+
+    let is_pid = target.chars().all(|c| c.is_ascii_digit());
+    let is_regular_file = !is_pid && fs::metadata(target).map(|m| m.is_file()).unwrap_or(false);
+    if is_regular_file {
+        let payload = extract_embedded_from_file(Path::new(target)).unwrap_or_else(|e| {
+            eprintln!("ERR pull `{target}`: {e}");
+            process::exit(1);
+        });
+        let module = unpack_module(&payload).unwrap_or_else(|e| {
+            eprintln!("ERR pull IR: {e}");
+            process::exit(1);
+        });
+        let hash = module.content_hash();
+        let src = format_module(&module);
+        if let Some(out) = out_file {
+            fs::write(out, &src).unwrap_or_else(|e| {
+                eprintln!("ERR write `{out}`: {e}");
+                process::exit(1);
+            });
+            println!("OK pulled `{target}` -> `{out}` ({} bytes, {hash})", src.len());
+        } else {
+            print!("{src}");
+        }
+        return;
+    }
+
     let sock = resolve_target_sock(target);
     let resp = send_control_req(&sock, &ControlReq::Pull).unwrap_or_else(|e| {
         eprintln!("ERR pull: {e}");
@@ -517,56 +506,56 @@ fn cmd_pull(args: &[String]) {
     }
 }
 
-fn cmd_snapshot(args: &[String]) {
-    let Some(target) = args.first() else {
-        eprintln!("usage: ultra snapshot <pid | sock_path> -o <out_exe>");
-        process::exit(2);
-    };
-    let Some(out_file) = args
-        .iter()
-        .position(|a| a == "-o")
-        .and_then(|i| args.get(i + 1))
-    else {
-        eprintln!("usage: ultra snapshot <pid | sock_path> -o <out_exe>");
-        process::exit(2);
-    };
-    let start = Instant::now();
-    let sock = resolve_target_sock(target);
-    let resp = send_control_req(&sock, &ControlReq::Pull).unwrap_or_else(|e| {
-        eprintln!("ERR snapshot pull: {e}");
-        process::exit(1);
-    });
-    if !resp.ok {
-        eprintln!("ERR snapshot: {}", resp.error.unwrap_or_default());
-        process::exit(1);
-    }
-    let hex = resp.packed_hex.unwrap_or_default();
-    let packed = decode_hex(&hex).unwrap_or_else(|e| {
-        eprintln!("ERR snapshot decode: {e}");
-        process::exit(1);
-    });
-    // Validate roundtrip before stamping standalone executable.
-    let (module, _) = load_module_bytes(&packed).unwrap_or_else(|e| {
-        eprintln!("ERR snapshot verify: {e}");
-        process::exit(1);
-    });
-    let hash = module.content_hash();
-    let exe_len = write_standalone_exe(&packed, Path::new(out_file)).unwrap_or_else(|e| {
-        eprintln!("ERR snapshot write: {e}");
-        process::exit(1);
-    });
-    println!(
-        "OK snapshotted pid={} epoch={} ({hash}) -> `{out_file}` (payload:{}B exe:{exe_len}B | {}us)",
-        resp.pid.unwrap_or(0),
-        resp.epoch.unwrap_or(0),
-        packed.len(),
-        start.elapsed().as_micros()
-    );
-}
-
 fn cmd_build(args: &[String]) {
+    if args.first().map(String::as_str) == Some("--from") {
+        let Some(target) = args.get(1) else {
+            eprintln!("usage: ultra build --from <pid | sock_path> -o <out_exe>");
+            process::exit(2);
+        };
+        let Some(out_file) = args
+            .iter()
+            .position(|a| a == "-o")
+            .and_then(|i| args.get(i + 1))
+        else {
+            eprintln!("usage: ultra build --from <pid | sock_path> -o <out_exe>");
+            process::exit(2);
+        };
+        let start = Instant::now();
+        let sock = resolve_target_sock(target);
+        let resp = send_control_req(&sock, &ControlReq::Pull).unwrap_or_else(|e| {
+            eprintln!("ERR build --from pull: {e}");
+            process::exit(1);
+        });
+        if !resp.ok {
+            eprintln!("ERR build --from: {}", resp.error.unwrap_or_default());
+            process::exit(1);
+        }
+        let hex = resp.packed_hex.unwrap_or_default();
+        let packed = decode_hex(&hex).unwrap_or_else(|e| {
+            eprintln!("ERR build --from decode: {e}");
+            process::exit(1);
+        });
+        let (module, _) = load_module_bytes(&packed).unwrap_or_else(|e| {
+            eprintln!("ERR build --from verify: {e}");
+            process::exit(1);
+        });
+        let hash = module.content_hash();
+        let exe_len = write_standalone_exe(&packed, Path::new(out_file)).unwrap_or_else(|e| {
+            eprintln!("ERR build --from write: {e}");
+            process::exit(1);
+        });
+        println!(
+            "OK built `{out_file}` from pid={} epoch={} ({hash} | payload:{}B exe:{exe_len}B | {}us)",
+            resp.pid.unwrap_or(0),
+            resp.epoch.unwrap_or(0),
+            packed.len(),
+            start.elapsed().as_micros()
+        );
+        return;
+    }
+
     let Some(input) = args.first() else {
-        eprintln!("usage: ultra build <file.ultra | dir> [-o <out_exe>]");
+        eprintln!("usage: ultra build <file.ultra | dir | --from <pid|sock>> [-o <out_exe>]");
         process::exit(2);
     };
     let in_path = Path::new(input);
@@ -747,39 +736,9 @@ fn cmd_check(args: &[String]) {
     }
 }
 
-fn cmd_pack(args: &[String]) {
-    if args.len() < 2 {
-        eprintln!("usage: ultra pack <in.ultra | dir> <out.ultra>");
-        process::exit(2);
-    }
-    let (module, _) = load_module_path(Path::new(&args[0])).unwrap_or_else(|e| {
-        eprintln!("ERR load `{}`: {e}", args[0]);
-        process::exit(1);
-    });
-    let checked = check_module(module).unwrap_or_else(|e| {
-        eprintln!("ERR check: {e}");
-        process::exit(1);
-    });
-    let packed = pack_module(&checked.module).unwrap_or_else(|e| {
-        eprintln!("ERR pack: {e}");
-        process::exit(1);
-    });
-    fs::write(&args[1], &packed).unwrap_or_else(|e| {
-        eprintln!("ERR write `{}`: {e}", args[1]);
-        process::exit(1);
-    });
-    println!(
-        "OK packed {} -> {} ({} bytes, {})",
-        args[0],
-        args[1],
-        packed.len(),
-        checked.module.content_hash()
-    );
-}
-
-fn cmd_play(args: &[String]) {
+fn run_io_live(args: &[String]) {
     let Some(path) = args.first() else {
-        eprintln!("usage: ultra play <file.ultra | dir> [io_entry] [-- <cli_args...>]");
+        eprintln!("usage: ultra run <file.ultra | dir> [io_entry] [-- <cli_args...>]");
         process::exit(2);
     };
     let sep = args.iter().position(|a| a == "--");
@@ -800,7 +759,7 @@ fn cmd_play(args: &[String]) {
         .map(PathBuf::from)
         .unwrap_or_else(|| default_sock_path(process::id()));
     eprintln!(
-        "[ultra play] pid={} sock={} booted {} ({}us, mc:{} states) watching `{path}` for live hotswaps",
+        "[ultra run] pid={} sock={} booted {} ({}us, mc:{} states) watching `{path}` for live hotswaps",
         process::id(),
         sock.display(),
         boot.new_hash,
@@ -814,14 +773,26 @@ fn cmd_play(args: &[String]) {
 }
 
 fn cmd_run(args: &[String]) {
-    if args.len() == 1 || (args.len() >= 2 && args[1] == "--") {
-        // Convenience: `ultra run <file.ultra | dir> [-- <args...>]` runs `io main` with live hot-swap!
-        cmd_play(args);
+    if args.is_empty() {
+        eprintln!(
+            "usage: ultra run <file.ultra | dir> [io_entry] [-- <args...>] | <path> <fn> <json_args> | --repl <path> | --bench <iters> <path> <fn> <json_args>"
+        );
+        process::exit(2);
+    }
+    if args[0] == "--repl" {
+        run_live_repl(&args[1..]);
         return;
     }
-    if args.len() < 3 {
-        eprintln!("usage: ultra run <file.ultra | dir> [<fn_name> <json_args_array>]");
-        process::exit(2);
+    if args[0] == "--bench" {
+        run_bench(&args[1..]);
+        return;
+    }
+    let is_pure_fn_call = args.len() == 3
+        && args[1] != "--"
+        && args[2].trim_start().starts_with('[');
+    if !is_pure_fn_call {
+        run_io_live(args);
+        return;
     }
     let path = &args[0];
     let fn_name = &args[1];
@@ -880,17 +851,18 @@ fn cmd_run(args: &[String]) {
     println!("{resp}");
 }
 
-fn cmd_bench(args: &[String]) {
+fn run_bench(args: &[String]) {
     if args.len() < 4 {
-        eprintln!("usage: ultra bench <file.ultra | dir> <fn_name> <json_args_array> <iters>");
+        eprintln!("usage: ultra run --bench <iters> <file.ultra | dir> <fn_name> <json_args_array>");
         process::exit(2);
     }
-    let fn_name = &args[1];
-    let json_args: serde_json::Value = serde_json::from_str(&args[2]).unwrap();
-    let iters: usize = args[3].parse().unwrap();
+    let iters: usize = args[0].parse().unwrap();
+    let path = &args[1];
+    let fn_name = &args[2];
+    let json_args: serde_json::Value = serde_json::from_str(&args[3]).unwrap();
 
     let t0 = Instant::now();
-    let (module, _) = load_module_path(Path::new(&args[0])).unwrap();
+    let (module, _) = load_module_path(Path::new(path)).unwrap();
     let checked = check_module(module).unwrap();
     let mut jit = UltraJit::new().unwrap();
     jit.compile_module(&checked).unwrap();
@@ -939,9 +911,9 @@ struct LiveErr {
     error: String,
 }
 
-fn cmd_live(args: &[String]) {
+fn run_live_repl(args: &[String]) {
     let Some(path) = args.first() else {
-        eprintln!("usage: ultra live <file.ultra>");
+        eprintln!("usage: ultra run --repl <file.ultra | dir>");
         process::exit(2);
     };
     let bytes = fs::read(path).unwrap_or_else(|e| {

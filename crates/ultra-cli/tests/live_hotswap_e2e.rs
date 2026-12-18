@@ -60,7 +60,7 @@ inv no_ghosts no_dangling active 0 users
 
     let bin = env!("CARGO_BIN_EXE_ultra");
     let mut child = Command::new(bin)
-        .arg("live")
+        .args(["run", "--repl"])
         .arg(&p1)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -273,12 +273,12 @@ end
         .unwrap();
     assert!(b.status.success(), "build failed: {}", String::from_utf8_lossy(&b.stderr));
 
-    // 2. Unpack source directly out of the built standalone binary & verify re-check
+    // 2. Pull source directly out of the built standalone binary & verify re-check
     let u = Command::new(bin)
-        .args(["unpack", exe_v1.to_str().unwrap(), "-o", unpacked_v1.to_str().unwrap()])
+        .args(["pull", exe_v1.to_str().unwrap(), "-o", unpacked_v1.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(u.status.success(), "unpack failed: {}", String::from_utf8_lossy(&u.stderr));
+    assert!(u.status.success(), "pull exe failed: {}", String::from_utf8_lossy(&u.stderr));
     let chk = Command::new(bin)
         .args(["check", unpacked_v1.to_str().unwrap()])
         .output()
@@ -336,14 +336,14 @@ end
     let pulled_src = std::fs::read_to_string(&pulled_live).unwrap();
     assert!(pulled_src.contains("reg_set ver 2"), "pulled source missing live edit:\n{pulled_src}");
 
-    // 7. Snapshot live-modified process into a brand-new standalone executable!
+    // 7. Snapshot live-modified process into a brand-new standalone executable via `build --from`!
     let sn = Command::new(bin)
-        .args(["snapshot", sock.to_str().unwrap(), "-o", exe_v2.to_str().unwrap()])
+        .args(["build", "--from", sock.to_str().unwrap(), "-o", exe_v2.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(sn.status.success(), "snapshot failed: {}", String::from_utf8_lossy(&sn.stderr));
+    assert!(sn.status.success(), "build --from failed: {}", String::from_utf8_lossy(&sn.stderr));
     let u2 = Command::new(bin)
-        .args(["unpack", exe_v2.to_str().unwrap()])
+        .args(["pull", exe_v2.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(u2.status.success());
@@ -610,10 +610,10 @@ id got
         String::from_utf8_lossy(&cmp.stderr)
     );
     let unp = Command::new(bin)
-        .args(["unpack", bin_out.to_str().unwrap(), "-o", unpacked.to_str().unwrap()])
+        .args(["pull", bin_out.to_str().unwrap(), "-o", unpacked.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(unp.status.success(), "unpack failed");
+    assert!(unp.status.success(), "pull exe failed");
     let run2 = Command::new(bin)
         .args(["run", unpacked.to_str().unwrap()])
         .output()

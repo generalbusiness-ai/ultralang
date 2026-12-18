@@ -51,14 +51,12 @@ Identical `ext` declarations across files deduplicate automatically; 0-arg exter
   - Standalone binaries built with `ultra build` forward all CLI args directly to `arg_count`/`arg_len`/`arg_ptr` with zero stderr noise; `ultra run <path> -- <args...>` forwards args too. Use libc `ext c_exit = exit (code:i32) -> void` for exact POSIX exit codes.
 
 ## 4. CLI & Parallel Multi-Agent Live Workflows
-- `ultra check <file.ultra | dir>` — typecheck + model-check + JIT verify
-- `ultra check --against <pid|sock> <file.ultra>` — verify your single file against a live running process (never blocked by teammates' syntax errors!)
-- `ultra build <file.ultra | dir> [-o <exe>]` — compile verified standalone native executable
-- `ultra play <file.ultra | dir>` — run `io main` watching path + live Unix control socket
+- `ultra spec` — print this specification
+- `ultra check [--against <pid|sock>] <file.ultra | dir>` — typecheck + model-check + JIT verify (use `--against` to check a single file against a live process without being blocked by teammates)
+- `ultra run <file.ultra | dir> [io_entry] [-- <args...>]` — run `io main` (or `io_entry`) watching path + live Unix control socket (or `ultra run <path> <fn> <json_args>` for pure `fn`, `--repl <path>` for JSON-lines REPL, `--bench <N> <path> <fn> <json_args>`)
+- `ultra build <file.ultra | dir | --from <pid|sock>> [-o <exe>]` — compile verified standalone native executable from source or snapshot a live process
 - `ultra inspect <pid|sock>` — view live epoch, hash, and state snapshot
 - `ultra swap <pid|sock> <file.ultra | dir>` — live hot-swap! Single component files auto-patch only their own `fn`/`tx`/`io`/`inv` + additive `state` without disturbing teammates! (Override with `--patch` or `--replace`.)
 - `ultra rollback <pid|sock>` — atomic O(1) rollback
-- `ultra pull <pid|sock> [-o live.ultra]` — recover live canonical `.ultra` source from memory
-- `ultra snapshot <pid|sock> -o <exe>` — freeze live-modified process into a new standalone executable
-- `ultra unpack <exe | packed.ultra> [-o out.ultra]` — recover canonical `.ultra` source from any built binary
+- `ultra pull <pid|sock|exe> [-o out.ultra]` — recover canonical `.ultra` source from a live process or built binary
 "#;

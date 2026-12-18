@@ -44,7 +44,7 @@ comparing DeepSeek v4.1-flash (`thinking=off`) on `ultralang` vs. C
 
 Pure array kernels weren't enough to stress the language, so we added direct
 non-variadic C FFI (`extern`/`ext`), effectful `io` routines, binary `.ultra`
-packing, and live Unix-socket hot-swapping (`ultra play`, `swap`, `inspect`,
+packing, and live Unix-socket hot-swapping (`ultra run`, `swap`, `inspect`,
 `rollback`, `pull`).
 
 To test live modification for real, we booted a blank SDL2 window and
@@ -96,7 +96,7 @@ Every major v0.3 feature came directly from watching agents trip:
 - `crates/ultra-check` — Interval/shape typechecker and bounded explicit-state BFS model checker
 - `crates/ultra-jit` — Cranelift native JIT for scalar/array/SIMD `fn`s and `io` routines
 - `crates/ultra-rt` — Bounded state arena, C FFI, slot-indexed `io` VM, Unix-socket live hotswap/rollback
-- `crates/ultra-cli` — `ultra` CLI (`spec`, `check`, `run`/`play`, `build`, `swap`, `inspect`, `rollback`, `pull`)
+- `crates/ultra-cli` — `ultra` CLI (`spec`, `check`, `run`, `build`, `inspect`, `swap`, `rollback`, `pull`)
 - `eval/` — Double-blinded `ultralang` vs. C eval harness and recorded JSON results
 - `docs/rfds/` — Design records ([RFD0001](docs/rfds/RFD0001-ultralang-architecture.md), [RFD0002](docs/rfds/RFD0002-harness-wake-inbox.md))
 
@@ -144,14 +144,16 @@ Run and live-swap examples:
 ./target/release/ultra check examples/doomlike
 
 # Run with live hotswap watching + Unix control socket
-./target/release/ultra play examples/harness
-./target/release/ultra play examples/doomlike
+./target/release/ultra run examples/harness
+./target/release/ultra run examples/doomlike
 
-# Build a standalone native executable
+# Build a standalone native executable (or snapshot a live process)
 ./target/release/ultra build examples/galaga -o /tmp/galaga
+./target/release/ultra build --from <pid> -o /tmp/galaga_live
 
-# Patch a single file into a live running process (or roll back)
+# Patch a single file into a live running process (or roll back / pull source)
 ./target/release/ultra check --against <pid> examples/harness/repl.ultra
 ./target/release/ultra swap <pid> examples/harness/repl.ultra
 ./target/release/ultra rollback <pid>
+./target/release/ultra pull <pid|/tmp/galaga> -o recovered.ultra
 ```
