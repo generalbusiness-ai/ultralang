@@ -1,0 +1,455 @@
+# Delta: REPL UX, slash command parsing, banner/help/status/history/clear/quit.
+# Uses shared externs/state/helpers from schema.ultra. No extern/state decls here.
+
+# ---- byte/string offset helpers ----
+
+io repl_trim_len (inbuf, n)
+  len = n
+  going = 1
+  while going
+    pos_ok = gt len 0
+    if pos_ok
+      pos = sub len 1
+      b = ptr_read_u8 inbuf pos
+      is_nl = eq b 10
+      is_cr = eq b 13
+      is_sp = eq b 32
+      is_tab = eq b 9
+      a1 = or is_nl is_cr
+      a2 = or is_sp is_tab
+      a3 = or a1 a2
+      if a3
+        len = sub len 1
+      end
+      keep = not a3
+      if keep
+        set going 0
+      end
+    end
+    no_pos = not pos_ok
+    if no_pos
+      set going 0
+    end
+  end
+  len
+
+io repl_skip_sp (inbuf, i, len)
+  j = i
+  going = 1
+  while going
+    ok = lt j len
+    if ok
+      b = ptr_read_u8 inbuf j
+      sp = eq b 32
+      tab = eq b 9
+      ws = or sp tab
+      if ws
+        j = add j 1
+      end
+      keep = not ws
+      if keep
+        set going 0
+      end
+    end
+    no_ok = not ok
+    if no_ok
+      set going 0
+    end
+  end
+  j
+
+io repl_word_end (inbuf, i, len)
+  j = i
+  going = 1
+  while going
+    ok = lt j len
+    if ok
+      b = ptr_read_u8 inbuf j
+      sp = eq b 32
+      tab = eq b 9
+      ws = or sp tab
+      if ws
+        set going 0
+      end
+      cont = not ws
+      if cont
+        j = add j 1
+      end
+    end
+    no_ok = not ok
+    if no_ok
+      set going 0
+    end
+  end
+  j
+
+io repl_eq2 (inbuf, off, a, b)
+  b0 = ptr_read_u8 inbuf off
+  o1 = add off 1
+  b1 = ptr_read_u8 inbuf o1
+  x0 = eq b0 a
+  x1 = eq b1 b
+  and x0 x1
+
+io repl_eq4 (inbuf, off, a, b, c, d)
+  b0 = ptr_read_u8 inbuf off
+  o1 = add off 1
+  o2 = add off 2
+  o3 = add off 3
+  b1 = ptr_read_u8 inbuf o1
+  b2 = ptr_read_u8 inbuf o2
+  b3 = ptr_read_u8 inbuf o3
+  x0 = eq b0 a
+  x1 = eq b1 b
+  x2 = eq b2 c
+  x3 = eq b3 d
+  y0 = and x0 x1
+  y1 = and x2 x3
+  and y0 y1
+
+# ---- UX surfaces ----
+
+io repl_help ()
+  puts "\n  Commands / Session"
+  puts "  /help            show this help"
+  puts "  /status          backend, model, counters, tools"
+  puts "  /model [name]    show or set active model"
+  puts "  /context         conversation message count + tail"
+  puts "  /history         show session log"
+  puts "  /redraw          refresh the viewport; keep the session"
+  puts "  /clear           clear session log"
+  puts "  /quit            exit harness"
+  puts "\n  Commands / Workspace"
+  puts "  /ls [path]       list directory"
+  puts "  /tree [path]     project file tree"
+  puts "  /read <file>     read a file"
+  puts "  /grep <pattern>  search files"
+  puts "  /bash <cmd>      run a shell command"
+  puts "  /write <file> <text> write text to file"
+  puts "\n  Type a message to start a turn."
+
+io repl_show_model ()
+  fp = fopen "/tmp/harness_model.txt" "r"
+  has = ne fp 0
+  shown = 0
+  if has
+    mbuf = buf_alloc 256
+    mn = fread mbuf 1 255 fp
+    fclose fp
+    mlen = io_call repl_trim_len mbuf mn
+    mok = gt mlen 0
+    if mok
+      c_write 1 mbuf mlen
+      set shown 1
+    end
+  end
+  free1 = eq shown 0
+  if free1
+    envm = getenv "HARNESS_MODEL"
+    hasm = ne envm 0
+    if hasm
+      ml = strlen envm
+      c_write 1 envm ml
+      set shown 1
+    end
+  end
+  free2 = eq shown 0
+  if free2
+    c_write 1 "default" 7
+  end
+
+io repl_model_set (inbuf, ce, len)
+  astart = io_call repl_skip_sp inbuf ce len
+  alen = sub len astart
+  hasarg = gt alen 0
+  if hasarg
+    fp = fopen "/tmp/harness_model.txt" "w"
+    ok = ne fp 0
+    if ok
+      src = add inbuf astart
+      fwrite src 1 alen fp
+      fclose fp
+    end
+    ml = strlen "[32mmodel set:[0m "
+    c_write 1 "[32mmodel set:[0m " ml
+    io_call repl_show_model
+    puts ""
+  end
+  noarg = eq hasarg 0
+  if noarg
+    ml2 = strlen "[36mmodel:[0m "
+    c_write 1 "[36mmodel:[0m " ml2
+    io_call repl_show_model
+    puts ""
+  end
+  0
+
+io repl_context ()
+  puts "[1;36m── context ──[0m"
+  h = io_call session_load
+  c_write 1 "  messages:   " 14
+  io_call print_int h
+  puts ""
+  fp = fopen "/tmp/harness_session.log" "r"
+  has = ne fp 0
+  if has
+    fclose fp
+    puts "[2m  tail (last 12 lines):[0m"
+    c_system "tail -n 12 /tmp/harness_session.log 2>/dev/null"
+  end
+  nohas = eq has 0
+  if nohas
+    puts "  (no conversation messages yet)"
+  end
+
+io repl_status ()
+  t = reg_get tick
+  c = reg_get cmd_count
+  tu = reg_get turns
+  tc = reg_get tool_calls
+  mi = reg_get model_idx
+  hl = reg_get hist_lines
+  lo = reg_get llm_ok
+  puts "[1;36m── status ──[0m"
+  c_write 1 "  tick:       " 14
+  io_call print_int t
+  puts ""
+  c_write 1 "  commands:   " 14
+  io_call print_int c
+  puts ""
+  c_write 1 "  turns:      " 14
+  io_call print_int tu
+  puts ""
+  c_write 1 "  tool calls: " 14
+  io_call print_int tc
+  puts ""
+  c_write 1 "  model:      " 14
+  io_call repl_show_model
+  puts ""
+  c_write 1 "  hist lines: " 14
+  io_call print_int hl
+  puts ""
+  c_write 1 "  llm ok:     " 14
+  io_call print_int lo
+  puts ""
+  puts "  tools:      ls, tree, read, grep, bash, write"
+  bshown = 0
+  api = getenv "HARNESS_API_URL"
+  has_api = ne api 0
+  if has_api
+    puts "  backend:    HTTP API (HARNESS_API_URL)"
+    set bshown 1
+  end
+  anth = getenv "ANTHROPIC_API_KEY"
+  has_anth = ne anth 0
+  bfree1 = eq bshown 0
+  use_anth = and has_anth bfree1
+  if use_anth
+    puts "  backend:    Anthropic /v1/messages (ANTHROPIC_API_KEY)"
+    set bshown 1
+  end
+  oai = getenv "OPENAI_API_KEY"
+  has_oai = ne oai 0
+  bfree2 = eq bshown 0
+  use_oai = and has_oai bfree2
+  if use_oai
+    puts "  backend:    OpenAI HTTP API (OPENAI_API_KEY)"
+    set bshown 1
+  end
+  ob = getenv "OPENAI_BASE_URL"
+  has_ob = ne ob 0
+  bfree3 = eq bshown 0
+  use_ob = and has_ob bfree3
+  if use_ob
+    puts "  backend:    OpenAI-compatible (OPENAI_BASE_URL)"
+    set bshown 1
+  end
+  bfree4 = eq bshown 0
+  if bfree4
+    puts "  backend:    auto (Ollama :11434 / local OpenAI proxy :49449)"
+  end
+  puts "  session:    /tmp/harness_session.log"
+
+io repl_history ()
+  puts "[1;36m── session history ──[0m"
+  fp = fopen "/tmp/harness_session.log" "r"
+  has = ne fp 0
+  if has
+    buf = buf_alloc 4096
+    going = 1
+    while going
+      n = fread buf 1 4096 fp
+      got = gt n 0
+      if got
+        c_write 1 buf n
+      end
+      no = not got
+      if no
+        set going 0
+      end
+    end
+    fclose fp
+  end
+  nohas = eq has 0
+  if nohas
+    puts "  (no session history yet)"
+  end
+
+io repl_clear ()
+  fp = fopen "/tmp/harness_session.log" "w"
+  has = ne fp 0
+  if has
+    fclose fp
+  end
+  cfp = fopen "/tmp/harness_context.log" "w"
+  chas = ne cfp 0
+  if chas
+    fclose cfp
+  end
+  step SET_HIST 0
+  puts "[33m[session history cleared][0m"
+
+# ---- slash command dispatcher ----
+# Returns 1 if handled here, 0 if it should go to the agent loop.
+
+io repl_handle (inbuf, n)
+  res = 0
+  len = io_call repl_trim_len inbuf n
+  blank = le len 0
+  if blank
+    set res 1
+  end
+  not_blank = not blank
+  if not_blank
+    start = io_call repl_skip_sp inbuf 0 len
+    c0 = ptr_read_u8 inbuf start
+    is_slash = eq c0 47
+    if is_slash
+      set res 1
+      cs = add start 1
+      ce = io_call repl_word_end inbuf cs len
+      clen = sub ce cs
+      known = 0
+      # /ls
+      is_len2 = eq clen 2
+      if is_len2
+        is_ls = io_call repl_eq2 inbuf cs 108 115
+        if is_ls
+          set known 1
+          io_call tool_ls inbuf n
+        end
+      end
+      # 4-letter commands
+      is_len4 = eq clen 4
+      if is_len4
+        is_help = io_call repl_eq4 inbuf cs 104 101 108 112
+        if is_help
+          set known 1
+          io_call repl_help
+        end
+        is_quit = io_call repl_eq4 inbuf cs 113 117 105 116
+        if is_quit
+          set known 1
+          io_call ui_leave
+
+          puts "  Session closed."
+          step STOP
+        end
+        is_read = io_call repl_eq4 inbuf cs 114 101 97 100
+        if is_read
+          set known 1
+          io_call tool_read inbuf n
+        end
+        is_grep = io_call repl_eq4 inbuf cs 103 114 101 112
+        if is_grep
+          set known 1
+          io_call tool_grep inbuf n
+        end
+        is_bash = io_call repl_eq4 inbuf cs 98 97 115 104
+        if is_bash
+          set known 1
+          io_call tool_bash inbuf n
+        end
+        is_tree = io_call repl_eq4 inbuf cs 116 114 101 101
+        if is_tree
+          set known 1
+          io_call tool_tree inbuf n
+        end
+      end
+      # 5-letter commands
+      is_len5 = eq clen 5
+      if is_len5
+        is_clear = io_call repl_eq4 inbuf cs 99 108 101 97
+        if is_clear
+          set known 1
+          io_call repl_clear
+        end
+        is_write = io_call repl_eq4 inbuf cs 119 114 105 116
+        if is_write
+          set known 1
+          io_call tool_write inbuf n
+        end
+        is_model = io_call repl_eq4 inbuf cs 109 111 100 101
+        if is_model
+          set known 1
+          io_call repl_model_set inbuf ce len
+        end
+      end
+      # /status
+      is_len6 = eq clen 6
+      if is_len6
+        redraw_head = io_call repl_eq4 inbuf cs 114 101 100 114
+        tail = add cs 4
+        redraw_tail = io_call repl_eq2 inbuf tail 97 119
+        is_redraw = and redraw_head redraw_tail
+        no_args = eq ce len
+        redraw = and is_redraw no_args
+        if redraw
+          set known 1
+          io_call ui_redraw
+        end
+        is_status = io_call repl_eq4 inbuf cs 115 116 97 116
+        if is_status
+          set known 1
+          io_call repl_status
+        end
+      end
+      # /history
+      is_len7 = eq clen 7
+      if is_len7
+        is_history = io_call repl_eq4 inbuf cs 104 105 115 116
+        if is_history
+          set known 1
+          io_call repl_history
+        end
+        is_context = io_call repl_eq4 inbuf cs 99 111 110 116
+        if is_context
+          set known 1
+          io_call repl_context
+        end
+      end
+      unknown = eq known 0
+      if unknown
+        puts "[33munknown command — try /help[0m"
+      end
+    end
+    no_slash = not is_slash
+    if no_slash
+      is_q = eq c0 113
+      one = eq len 1
+      just_q = and is_q one
+      if just_q
+          io_call ui_leave
+
+        puts "  Session closed."
+        step STOP
+        set res 1
+      end
+      not_q = not just_q
+      if not_q
+        io_call agent_turn inbuf n
+        set res 1
+      end
+    end
+  end
+  res

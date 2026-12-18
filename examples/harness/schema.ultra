@@ -1,0 +1,274 @@
+# Shared contract owned by Alpha: FFI declarations, State Harness, txs, invs, io helpers.
+
+extern "/usr/lib/libSystem.B.dylib"
+ext c_read = read (fd:i32, buf:ptr, count:i64) -> i64
+ext c_write = write (fd:i32, buf:ptr, count:i64) -> i64
+ext c_access = access (path:ptr, mode:i32) -> i32
+ext isatty (fd:i32) -> i32
+
+ext c_poll = poll (fds:ptr, nfds:u32, timeout:i32) -> i32
+ext usleep (us:u32) -> i32
+ext c_system = system (cmd:str) -> i32
+ext popen (cmd:str, mode:str) -> ptr
+ext pclose (fp:ptr) -> i32
+ext fgets (buf:ptr, n:i32, fp:ptr) -> ptr
+ext fopen (path:str, mode:str) -> ptr
+ext fwrite (buf:ptr, size:i64, count:i64, fp:ptr) -> i64
+ext fread (buf:ptr, size:i64, count:i64, fp:ptr) -> i64
+ext fclose (fp:ptr) -> i32
+ext getenv (name:str) -> ptr
+ext puts (s:str) -> i32
+ext strlen (s:ptr) -> i64
+ext memset (s:ptr, c:i32, n:i64) -> ptr
+ext memcpy (dst:ptr, src:ptr, n:i64) -> ptr
+
+state Harness
+# Existing live registers (preserved across hot-swaps)
+reg tick 0..1000000000 0
+reg running 0..1 1
+reg prompt_shown 0..1 0
+reg cmd_count 0..1000000 0
+# Additive registers for session/agent/tools
+reg turns 0..1000000 0
+reg tool_calls 0..1000000 0
+reg model_idx 0..7 0
+reg hist_lines 0..1000000 0
+reg last_rc 0..1000 0
+reg llm_ok 0..1 0
+reg tui_active 0..1 0
+reg wake_budget 0..4 4
+
+
+inv tick_ok reg_bound tick >= 0
+inv cmd_ok reg_bound cmd_count >= 0
+inv turns_ok reg_bound turns >= 0
+inv tools_ok reg_bound tool_calls >= 0
+inv model_ok reg_bound model_idx >= 0
+inv hist_ok reg_bound hist_lines >= 0
+inv rc_ok reg_bound last_rc >= 0
+inv rc_max reg_bound last_rc <= 1000
+
+tx TICK ()
+t = reg_get tick
+t1 = add t 1
+t2 = min t1 1000000000
+reg_set tick t2
+
+tx SET_PROMPT (v:0..1)
+a = max v 0
+b = min a 1
+reg_set prompt_shown b
+
+tx INC_CMD ()
+c = reg_get cmd_count
+c1 = add c 1
+c2 = min c1 1000000
+reg_set cmd_count c2
+
+tx STOP ()
+reg_set running 0
+
+tx INC_TURN ()
+t = reg_get turns
+t1 = add t 1
+t2 = min t1 1000000
+reg_set turns t2
+
+tx INC_TOOL ()
+t = reg_get tool_calls
+t1 = add t 1
+t2 = min t1 1000000
+reg_set tool_calls t2
+
+tx SET_MODEL (m:0..7)
+reg_set model_idx m
+
+tx SET_HIST (v:0..1000000)
+reg_set hist_lines v
+
+tx SET_RC (v:0..1000)
+reg_set last_rc v
+
+tx SET_LLM (v:0..1)
+reg_set llm_ok v
+
+# ---- shared io helpers ----
+
+io write_byte (buf, idx, b)
+dst = add buf idx
+memset dst b 1
+b
+
+io copy_span (src, src_off, dst, n)
+s = add src src_off
+memcpy dst s n
+n
+
+io cstr_copy (src, src_off, dst, n)
+io_call copy_span src src_off dst n
+io_call write_byte dst n 0
+n
+
+io print_str (ptr, len)
+c_write 1 ptr len
+len
+
+io print_int (v)
+out = buf_alloc 24
+digits = buf_alloc 24
+negf = lt v 0
+if negf
+  v = neg v
+end
+n = 0
+iszero = eq v 0
+if iszero
+  io_call write_byte digits 0 48
+  n = 1
+end
+cur = v
+more = gt cur 0
+while more
+  d = mod cur 10
+  ch = add d 48
+  io_call write_byte digits n ch
+  n = add n 1
+  cur = div cur 10
+  more = gt cur 0
+end
+outn = 0
+if negf
+  io_call write_byte out 0 45
+  outn = 1
+end
+i = 0
+morei = lt i n
+while morei
+  t1 = sub n 1
+  srcidx = sub t1 i
+  b = ptr_read_u8 digits srcidx
+  oidx = add outn i
+  io_call write_byte out oidx b
+  i = add i 1
+  morei = lt i n
+end
+tot = add outn n
+c_write 1 out tot
+tot
+
+io session_append (src, off, len)
+s = add src off
+fp = fopen "/tmp/harness_session.log" "a"
+is_open = ne fp 0
+if is_open
+  fwrite s 1 len fp
+  fclose fp
+end
+len
+
+io session_load ()
+cnt = 0
+fp = fopen "/tmp/harness_session.log" "r"
+is_open = ne fp 0
+if is_open
+  buf = buf_alloc 1024
+  reading = 1
+  while reading
+    line = fgets buf 1024 fp
+    got = ne line 0
+    if got
+      cnt = add cnt 1
+    end
+    notgot = eq line 0
+    if notgot
+      reading = 0
+    end
+  end
+  fclose fp
+end
+clamped = min cnt 1000000
+step SET_HIST clamped
+cnt
+
+io sh_script (src, off, len)
+s = add src off
+fp = fopen "/tmp/harness_cmd.sh" "w"
+is_open = ne fp 0
+if is_open
+  fwrite s 1 len fp
+  fclose fp
+end
+len
+
+io sh_run ()
+fp = popen "sh /tmp/harness_cmd.sh 2>&1" "r"
+is_open = ne fp 0
+if is_open
+  out = buf_alloc 1024
+  reading = 1
+  while reading
+    line = fgets out 1024 fp
+    got = ne line 0
+    if got
+      sl = strlen out
+      c_write 1 out sl
+    end
+    notgot = eq line 0
+    if notgot
+      reading = 0
+    end
+  end
+  rc = pclose fp
+  step INC_TOOL
+  rc0 = max rc 0
+  rc1 = min rc0 1000
+  step SET_RC rc1
+  rc1
+end
+nofp = eq fp 0
+if nofp
+  step INC_TOOL
+  step SET_RC 1000
+end
+1000
+
+io sh_exec_span (src, off, len)
+io_call sh_script src off len
+io_call sh_run
+
+io file_read_all (path_ptr, out, max)
+fp = fopen path_ptr "r"
+ok = ne fp 0
+n = 0
+if ok
+  n = fread out 1 max fp
+  fclose fp
+end
+n
+
+io file_write_all (path_ptr, src, len)
+fp = fopen path_ptr "w"
+ok = ne fp 0
+if ok
+  fwrite src 1 len fp
+  fclose fp
+end
+ok
+
+io file_append_all (path_ptr, src, len)
+fp = fopen path_ptr "a"
+ok = ne fp 0
+if ok
+  fwrite src 1 len fp
+  fclose fp
+end
+ok
+
+tx SET_TUI (v:0..1)
+reg_set tui_active v
+
+tx TAKE_WAKE ()
+n = reg_get wake_budget
+next = sub n 1
+safe = max next 0
+reg_set wake_budget safe
