@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.18 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.19 — Agent Spec
 Line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
 Files: single `.ultra` OR directory with `main.ultra` + sibling `*.ultra` (merged sorted).
 
@@ -35,10 +35,10 @@ queue jobs cap 16
 Invariants (BFS-checked at `check`/`build`/`swap`; flags unreachable `dead_tx`):
 - `inv <n> no_dangling <rel> <col> <tbl>` | `col_implies_no_rel <tbl> <col> <val> <rel> <rel_col>`
 - `inv <n> count_eq tbl|rel|queue <target> <reg>` | `reg_bound <reg> <op> <lit|reg>` | `count_bound tbl|rel|queue <target> <op> <lit>`
-- `inv <n> expr <bool_expr>` — arbitrary predicate (e.g. `inv cons expr (reg_get a + reg_get b == 100)`), COI-sliced & exhaustively proven!
+- `inv <n> expr <bool_expr>` — arbitrary predicate with direct register names (e.g. `inv cons expr a + b == 100`), COI-sliced & exhaustively proven!
 
-`tx <name> (p0:lo..hi, ...)` (atomic, clamped writes, pure `fn` calls evaluated in BFS; put `guard` BEFORE writes — `guard` accepts any expression directly: `guard !(tbl_has users id)`, `guard reg_get bal >= amt`):
-- Scalar ops + `reg_get r`, `reg_set r v`, `tbl_has t id`, `tbl_get t id <col>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard <expr>`, `emit tag val`, `call fn args...`.
+`tx <name> (p0:lo..hi, ...)` (atomic, clamped writes, pure `fn` calls evaluated in BFS; registers are directly readable & assignable: `guard bal >= amt; bal -= amt; spent += amt`, or explicit `reg_get r`/`reg_set r v`; multi-stmt `;` supported; put `guard` BEFORE writes!):
+- Scalar ops + direct register read/write (`r = expr`, `r +=|-=|*= expr`, `reg_get r`, `reg_set r v`), `tbl_has t id`, `tbl_get t id <col>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard <expr>`, `emit tag val`, `call fn args...`.
 
 ## 3. Effectful Native `io` (100% Cranelift JIT + True AOT Mach-O/ELF)
 Header: `io <name> (p0, st:MyStruct, xs:i64[], v:vec)`

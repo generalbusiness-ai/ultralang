@@ -180,7 +180,8 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     section = Section::Inv(parts[1].to_string());
                 } else if parts.len() > 2 {
                     // Single-line form: `inv <name> <kind ...>`
-                    let kind = parse_inv_kind(&parts[2..], line_no)?;
+                    let reg_names = state_reg_names(&module);
+                    let kind = parse_inv_kind(&parts[2..], &reg_names, line_no)?;
                     module.invs.push(InvDef {
                         name: parts[1].to_string(),
                         kind,
@@ -208,18 +209,37 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     }
                 }
                 Section::Tx(tx, env) => {
-                    for sub in expand_parens_lines(line, line_no)? {
-                        let slot = ValRef((tx.params.len() + tx.ops.len()) as u16);
-                        let (binding, op) = parse_tx_op(&sub, env, line_no)?;
-                        tx.ops.push(op);
-                        if let Some(name) = binding {
-                            env.insert(name, slot);
+                    let reg_names = state_reg_names(&module);
+                    let param_names: std::collections::HashSet<&str> =
+                        tx.params.iter().map(|p| p.name.as_str()).collect();
+                    let param_count = tx.params.len();
+                    for raw_stmt in split_semicolon_top(line) {
+                        let stmt = raw_stmt.trim();
+                        if stmt.is_empty() {
+                            continue;
+                        }
+                        let rewritten = desugar_tx_reg_stmt(stmt, &reg_names, &param_names);
+                        for sub in expand_parens_lines(&rewritten, line_no)? {
+                            let (binding, op) = parse_tx_op(
+                                &sub,
+                                env,
+                                &reg_names,
+                                &mut tx.ops,
+                                param_count,
+                                line_no,
+                            )?;
+                            let slot = ValRef((param_count + tx.ops.len()) as u16);
+                            tx.ops.push(op);
+                            if let Some(name) = binding {
+                                env.insert(name, slot);
+                            }
                         }
                     }
                 }
                 Section::Inv(name) => {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    let kind = parse_inv_kind(&parts, line_no)?;
+                    let reg_names = state_reg_names(&module);
+                    let kind = parse_inv_kind(&parts, &reg_names, line_no)?;
                     let inv_name = std::mem::take(name);
                     module.invs.push(InvDef {
                         name: inv_name,
@@ -1200,20 +1220,103 @@ fn parse_fn_op_inner(
     }
 }
 
+fn state_reg_names(module: &Module) -> std::collections::HashSet<String> {
+    module
+        .state
+        .as_ref()
+        .map(|s| s.regs.iter().map(|r| r.name.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Desugars register assignments (`phase = 1`, `released += balance`, `balance -= amt`)
+/// and compound local assignments inside `tx` blocks into canonical `reg_set` / infix form.
+fn desugar_tx_reg_stmt(
+    stmt: &str,
+    reg_names: &std::collections::HashSet<String>,
+    param_names: &std::collections::HashSet<&str>,
+) -> String {
+    let mut ws = stmt.split_whitespace();
+    let Some(lhs) = ws.next() else {
+        return stmt.to_string();
+    };
+    let Some(op) = ws.next() else {
+        return stmt.to_string();
+    };
+    let rest: Vec<&str> = ws.collect();
+    if rest.is_empty() {
+        return stmt.to_string();
+    }
+    let rhs = rest.join(" ");
+    let is_reg = reg_names.contains(lhs) && !param_names.contains(lhs);
+    match op {
+        "+=" | "-=" | "*=" => {
+            let bin = &op[..1];
+            let rhs_wrapped = if rhs.contains(' ') {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
+            if is_reg {
+                format!("reg_set {lhs} ({lhs} {bin} {rhs_wrapped})")
+            } else {
+                format!("{lhs} = {lhs} {bin} {rhs_wrapped}")
+            }
+        }
+        "=" if is_reg => {
+            // Preserve legacy `x = reg_get x` local binding idioms verbatim.
+            if rest.len() == 2 && rest[0] == "reg_get" && rest[1] == lhs {
+                stmt.to_string()
+            } else if rhs.contains(' ') {
+                format!("reg_set {lhs} ({rhs})")
+            } else {
+                format!("reg_set {lhs} {rhs}")
+            }
+        }
+        _ => stmt.to_string(),
+    }
+}
+
+fn parse_tx_arg(
+    env: &HashMap<String, ValRef>,
+    reg_names: &std::collections::HashSet<String>,
+    ops: &mut Vec<TxOp>,
+    param_count: usize,
+    tok: &str,
+    line_no: usize,
+) -> Result<Arg, ParseError> {
+    if let Ok(a) = parse_arg(env, tok, line_no) {
+        return Ok(a);
+    }
+    if reg_names.contains(tok) {
+        let slot = ValRef((param_count + ops.len()) as u16);
+        ops.push(TxOp::RegGet {
+            reg: tok.to_string(),
+        });
+        return Ok(Arg::Ref(slot));
+    }
+    parse_arg(env, tok, line_no)
+}
+
 fn parse_tx_op(
     line: &str,
     env: &HashMap<String, ValRef>,
+    reg_names: &std::collections::HashSet<String>,
+    ops: &mut Vec<TxOp>,
+    param_count: usize,
     line_no: usize,
 ) -> Result<(Option<String>, TxOp), ParseError> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let (binding, p) = split_binding(&tokens);
-    let op_val = parse_tx_op_inner(p, env, line_no)?;
+    let op_val = parse_tx_op_inner(p, env, reg_names, ops, param_count, line_no)?;
     Ok((binding, op_val))
 }
 
 fn parse_tx_op_inner(
     p: &[&str],
     env: &HashMap<String, ValRef>,
+    reg_names: &std::collections::HashSet<String>,
+    ops: &mut Vec<TxOp>,
+    param_count: usize,
     line_no: usize,
 ) -> Result<TxOp, ParseError> {
     if p.len() == 1
@@ -1222,36 +1325,45 @@ fn parse_tx_op_inner(
             "reg_get" | "tbl_count" | "rel_count" | "q_len" | "q_full" | "q_peek" | "q_pop"
         )
     {
-        return Ok(TxOp::Id(parse_arg(env, p[0], line_no)?));
+        return Ok(TxOp::Id(parse_tx_arg(
+            env,
+            reg_names,
+            ops,
+            param_count,
+            p[0],
+            line_no,
+        )?));
     }
     let op = p[0];
     if let Some(bin) = parse_binop(op) {
         expect_arity(p, 3, line_no)?;
-        return Ok(TxOp::Bin {
-            op: bin,
-            a: parse_arg(env, p[1], line_no)?,
-            b: parse_arg(env, p[2], line_no)?,
-        });
+        let a = parse_tx_arg(env, reg_names, ops, param_count, p[1], line_no)?;
+        let b = parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?;
+        return Ok(TxOp::Bin { op: bin, a, b });
     }
     if let Some(un) = parse_unop(op) {
         expect_arity(p, 2, line_no)?;
-        return Ok(TxOp::Un {
-            op: un,
-            a: parse_arg(env, p[1], line_no)?,
-        });
+        let a = parse_tx_arg(env, reg_names, ops, param_count, p[1], line_no)?;
+        return Ok(TxOp::Un { op: un, a });
     }
     match op {
         "id" | "ret" | "const" => {
             expect_arity(p, 2, line_no)?;
-            Ok(TxOp::Id(parse_arg(env, p[1], line_no)?))
+            Ok(TxOp::Id(parse_tx_arg(
+                env,
+                reg_names,
+                ops,
+                param_count,
+                p[1],
+                line_no,
+            )?))
         }
         "sel" => {
             expect_arity(p, 4, line_no)?;
-            Ok(TxOp::Sel {
-                cond: parse_arg(env, p[1], line_no)?,
-                t: parse_arg(env, p[2], line_no)?,
-                f: parse_arg(env, p[3], line_no)?,
-            })
+            let cond = parse_tx_arg(env, reg_names, ops, param_count, p[1], line_no)?;
+            let t = parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?;
+            let f = parse_tx_arg(env, reg_names, ops, param_count, p[3], line_no)?;
+            Ok(TxOp::Sel { cond, t, f })
         }
         "reg_get" => {
             expect_arity(p, 2, line_no)?;
@@ -1263,14 +1375,14 @@ fn parse_tx_op_inner(
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::RegSet {
                 reg: p[1].to_string(),
-                val: parse_arg(env, p[2], line_no)?,
+                val: parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?,
             })
         }
         "tbl_has" => {
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::TblHas {
                 table: p[1].to_string(),
-                id: parse_arg(env, p[2], line_no)?,
+                id: parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?,
             })
         }
         "tbl_get" => {
@@ -1281,7 +1393,7 @@ fn parse_tx_op_inner(
             };
             Ok(TxOp::TblGet {
                 table: p[1].to_string(),
-                id: parse_arg(env, p[2], line_no)?,
+                id: parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?,
                 col,
                 col_name,
             })
@@ -1293,13 +1405,14 @@ fn parse_tx_op_inner(
                     "tbl_put expects: tbl_put <tbl> <id> [c0 c1 ...]",
                 ));
             }
-            let cols = p[3..]
-                .iter()
-                .map(|a| parse_arg(env, a, line_no))
-                .collect::<Result<Vec<_>, _>>()?;
+            let id = parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?;
+            let mut cols = Vec::with_capacity(p.len() - 3);
+            for a in &p[3..] {
+                cols.push(parse_tx_arg(env, reg_names, ops, param_count, a, line_no)?);
+            }
             Ok(TxOp::TblPut {
                 table: p[1].to_string(),
-                id: parse_arg(env, p[2], line_no)?,
+                id,
                 cols,
             })
         }
@@ -1307,7 +1420,7 @@ fn parse_tx_op_inner(
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::TblDel {
                 table: p[1].to_string(),
-                id: parse_arg(env, p[2], line_no)?,
+                id: parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?,
             })
         }
         "tbl_count" => {
@@ -1320,10 +1433,10 @@ fn parse_tx_op_inner(
             if p.len() < 3 {
                 return Err(ParseError::new(line_no, "rel_has expects: rel_has <rel> <v0...>"));
             }
-            let vals = p[2..]
-                .iter()
-                .map(|a| parse_arg(env, a, line_no))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut vals = Vec::with_capacity(p.len() - 2);
+            for a in &p[2..] {
+                vals.push(parse_tx_arg(env, reg_names, ops, param_count, a, line_no)?);
+            }
             Ok(TxOp::RelHas {
                 rel: p[1].to_string(),
                 vals,
@@ -1333,10 +1446,10 @@ fn parse_tx_op_inner(
             if p.len() < 3 {
                 return Err(ParseError::new(line_no, "rel_add expects: rel_add <rel> <v0...>"));
             }
-            let vals = p[2..]
-                .iter()
-                .map(|a| parse_arg(env, a, line_no))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut vals = Vec::with_capacity(p.len() - 2);
+            for a in &p[2..] {
+                vals.push(parse_tx_arg(env, reg_names, ops, param_count, a, line_no)?);
+            }
             Ok(TxOp::RelAdd {
                 rel: p[1].to_string(),
                 vals,
@@ -1346,10 +1459,10 @@ fn parse_tx_op_inner(
             if p.len() < 3 {
                 return Err(ParseError::new(line_no, "rel_del expects: rel_del <rel> <v0...>"));
             }
-            let vals = p[2..]
-                .iter()
-                .map(|a| parse_arg(env, a, line_no))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut vals = Vec::with_capacity(p.len() - 2);
+            for a in &p[2..] {
+                vals.push(parse_tx_arg(env, reg_names, ops, param_count, a, line_no)?);
+            }
             Ok(TxOp::RelDel {
                 rel: p[1].to_string(),
                 vals,
@@ -1360,7 +1473,7 @@ fn parse_tx_op_inner(
             Ok(TxOp::RelDelWhere {
                 rel: p[1].to_string(),
                 col: parse_usize(p[2], line_no, "rel_del_where col")?,
-                val: parse_arg(env, p[3], line_no)?,
+                val: parse_tx_arg(env, reg_names, ops, param_count, p[3], line_no)?,
             })
         }
         "rel_count" => {
@@ -1385,7 +1498,7 @@ fn parse_tx_op_inner(
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::QPush {
                 queue: p[1].to_string(),
-                val: parse_arg(env, p[2], line_no)?,
+                val: parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?,
             })
         }
         "q_peek" => {
@@ -1402,23 +1515,30 @@ fn parse_tx_op_inner(
         }
         "guard" => {
             expect_arity(p, 2, line_no)?;
-            Ok(TxOp::Guard(parse_arg(env, p[1], line_no)?))
+            Ok(TxOp::Guard(parse_tx_arg(
+                env,
+                reg_names,
+                ops,
+                param_count,
+                p[1],
+                line_no,
+            )?))
         }
         "emit" => {
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::Emit {
                 tag: parse_i64(p[1], line_no, "emit tag")?,
-                val: parse_arg(env, p[2], line_no)?,
+                val: parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?,
             })
         }
         "call" => {
             if p.len() < 2 {
                 return Err(ParseError::new(line_no, "call expects: call <fn> [args...]"));
             }
-            let args = p[2..]
-                .iter()
-                .map(|a| parse_arg(env, a, line_no))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut args = Vec::with_capacity(p.len() - 2);
+            for a in &p[2..] {
+                args.push(parse_tx_arg(env, reg_names, ops, param_count, a, line_no)?);
+            }
             Ok(TxOp::CallFn {
                 func: p[1].to_string(),
                 args,
@@ -1428,7 +1548,7 @@ fn parse_tx_op_inner(
             expect_arity(p, 3, line_no)?;
             Ok(TxOp::ConstGet {
                 name: p[1].to_string(),
-                idx: parse_arg(env, p[2], line_no)?,
+                idx: parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?,
             })
         }
         "const_len" => {
@@ -1775,7 +1895,11 @@ fn parse_const_items(text: &str, vals: &mut Vec<i64>, line_no: usize) -> Result<
     Ok(closed)
 }
 
-fn parse_inv_kind(p: &[&str], line_no: usize) -> Result<InvKind, ParseError> {
+fn parse_inv_kind(
+    p: &[&str],
+    reg_names: &std::collections::HashSet<String>,
+    line_no: usize,
+) -> Result<InvKind, ParseError> {
     match p {
         ["no_dangling", rel, col_s, table] => Ok(InvKind::NoDangling {
             rel: (*rel).to_string(),
@@ -1823,8 +1947,8 @@ fn parse_inv_kind(p: &[&str], line_no: usize) -> Result<InvKind, ParseError> {
             let mut env: HashMap<String, ValRef> = HashMap::new();
             let mut ops: Vec<TxOp> = Vec::new();
             for sub in expand_parens_lines(&expr_src, line_no)? {
+                let (binding, op) = parse_tx_op(&sub, &env, reg_names, &mut ops, 0, line_no)?;
                 let slot = ValRef(ops.len() as u16);
-                let (binding, op) = parse_tx_op(&sub, &env, line_no)?;
                 ops.push(op);
                 if let Some(bname) = binding {
                     env.insert(bname, slot);
@@ -2105,6 +2229,51 @@ reg_set score (s + pts + b)
 "#;
         let m1 = parse_module(flat).unwrap();
         let m2 = parse_module(infix).unwrap();
+        assert_eq!(m1.content_hash(), m2.content_hash());
+    }
+
+    #[test]
+    fn v019_tx_implicit_regs_compound_assign_and_inv_expr_hash_identically() {
+        let verbose = r#"
+state Escrow
+reg st 0..2 0
+reg bal 0..100 0
+reg rel 0..100 0
+reg tot 0..100 0
+
+inv cons expr ((reg_get bal) + (reg_get rel)) == (reg_get tot)
+
+tx DEPOSIT (amt:1..10)
+g0 = eq (reg_get st) 0
+guard g0
+reg_set bal amt
+reg_set tot (add (reg_get tot) amt)
+reg_set st 1
+
+tx RELEASE ()
+g0 = eq (reg_get st) 1
+guard g0
+reg_set rel (add (reg_get rel) (reg_get bal))
+reg_set bal 0
+reg_set st 2
+"#;
+        let sugar = r#"
+state Escrow
+reg st 0..2 0
+reg bal 0..100 0
+reg rel 0..100 0
+reg tot 0..100 0
+
+inv cons expr bal + rel == tot
+
+tx DEPOSIT (amt:1..10)
+guard st == 0; bal = amt; tot += amt; st = 1
+
+tx RELEASE ()
+guard st == 1; rel += bal; bal = 0; st = 2
+"#;
+        let m1 = parse_module(verbose).unwrap();
+        let m2 = parse_module(sugar).unwrap();
         assert_eq!(m1.content_hash(), m2.content_hash());
     }
 }
