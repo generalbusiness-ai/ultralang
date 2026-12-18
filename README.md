@@ -4,21 +4,135 @@ An agent-native, live-modifiable, model-checkable programming language designed
 for LLMs to write, verify, hot-swap, and run at native CPU/GPU speed.
 
 Humans specify contracts, invariants, and resource budgets; agents operate in a
-flat, BPE-minimal, linearly-typed graph IR backed by a sub-millisecond
-compiler, bounded model checker, native JIT, and atomic hot-reload runtime.
+flat, BPE-minimal, linearly-typed SSA IR backed by a sub-millisecond compiler,
+bounded model checker, Cranelift native JIT, and atomic hot-reload runtime.
 
-## Status
+## How We Discovered the Language
 
-Early architecture and prototype stage. See
-[docs/rfds/RFD0001-ultralang-architecture.md](docs/rfds/RFD0001-ultralang-architecture.md)
-for the core design and double-blinded eval plan.
+`ultralang` was not designed on paper and frozen. It was discovered empirically
+by putting real LLM agents in the loop — running double-blinded evals, building
+live interactive apps in parallel, mining agent transcripts for real friction,
+and adding only strictly general-purpose fixes to the IR, checker, JIT, and
+runtime.
 
-## Development
+### 1. Start from theory, test it blind (`v0.1` → `v0.2`)
+
+The initial prototype ([RFD0001](docs/rfds/RFD0001-ultralang-architecture.md))
+bet on pure positional SSA (`@0`, `@1`, …), closed integer intervals, symbolic
+array shapes, bounded relational `state`/`tx`/`inv` with BFS model checking,
+and single-pass Cranelift JIT.
+
+We tested it immediately with a double-blinded eval (`eval/run-eval.ts`)
+comparing DeepSeek v4.1-flash (`thinking=off`) on `ultralang` vs. C
+(`clang -O2 -fsanitize=address,undefined`) across five tasks (`life`,
+`trapped_water`, `kadane`, `balanced_parens`, `irc_room`):
+
+- **What worked immediately:** DeepSeek passed 5/5 tasks in both arms on the
+  first run, writing much smaller programs (`life`: 9 lines / 113 bytes vs. 17
+  lines / 716 bytes in C) with sub-millisecond check+run loops (~163 µs vs.
+  ~433 ms compile+run in C).
+- **What broke:** Positional `@0/@1` references were brittle when editing longer
+  state machines. On `irc_room`, the model burned 12 turns and **178k tokens**
+  re-indexing lines after small edits.
+- **What changed (`f090180`):** We added **alpha-equivalent named local SSA
+  bindings** (`n = sub s g`) that still canonicalize to identical BLAKE3
+  content hashes. Re-running the same eval cut `irc_room` from 178k → **46.6k
+  tokens**, `trapped_water` from 19.9k → **11.3k**, and `balanced_parens` from
+  27.5k → **17.5k** while keeping structural hashing intact.
+
+### 2. Live-evolve real software, not toy kernels
+
+Pure array kernels weren't enough to stress the language, so we added direct
+non-variadic C FFI (`extern`/`ext`), effectful `io` routines, binary `.ultra`
+packing, and live Unix-socket hot-swapping (`ultra play`, `swap`, `inspect`,
+`rollback`, `pull`).
+
+To test live modification for real, we booted a blank SDL2 window and
+**live-evolved a playable Galaga** (`examples/galaga`) — enemy formations,
+lasers, collisions, explosions, synthesized 8-bit SFX, and hardware-mixed
+chiptune music — without restarting the process. Later we built a raycasting
+FPS (*ULTRA // BELOW*, `examples/doomlike`) and a from-scratch HTTP tool-calling
+coding harness (`examples/harness`, [RFD0002](docs/rfds/RFD0002-harness-wake-inbox.md))
+the same way.
+
+### 3. Multi-agent parallel collaboration shaped the language (`v0.3`)
+
+Running 3 agents simultaneously on `examples/galaga` (gameplay, pixel render,
+chiptune) and 4 agents simultaneously on `examples/harness` (architect, tools,
+LLM loop, CLI/REPL) exposed the real failure modes of agent-authored systems.
+Every major v0.3 feature came directly from watching agents trip:
+
+| Friction observed in real sessions | General-purpose language / runtime fix |
+| --- | --- |
+| Agents blocked each other on shared files and mid-edit teammate syntax errors | Multi-file directory merging, additive multi-file `state`, `ultra check --against <pid\|sock> <file>`, and single-file live patches (`ultra swap <pid> <file>`) |
+| Render read enemy columns `(bx, by, kind)` while gameplay wrote `(kind, bx, by, hp)` — invisible enemies | Named table columns (`tbl items cap 32 (kind, x, y, hp)`) checked by `ultra-check` |
+| Variadic C functions (`fcntl`, `printf`) crashed on Apple Silicon ARM64 ABI | Explicit non-variadic FFI contract (`poll`, `read`, `write`, `fopen`, `popen`) enforced and documented in `ultra spec` |
+| Agents wasted tokens on temp vars for every branch/loop and manual ASCII codes | Inline `if`/`elif`/`else` and `while` comparisons (`if eq a '/'`), char (`'\n'`) & hex (`0xFF`) literals, keyword-safe local names |
+| Byte-by-byte workarounds for binary/text buffers and C structs | `buf_set_u8`/`buf_get_u8`, `buf_set_i64`/`buf_get_i64`, and native `ptr_read_i32`/`ptr_read_i64` |
+| Need to ship programs without carrying the dev CLI | Standalone native executables via `ultra build <file\|dir> [-o <exe>]` |
+
+### 4. Real workloads drove JIT speed and checker soundness
+
+- **JIT & VM performance:** Profiling live Galaga, raycasting, and Levenshtein
+  benchmarks drove a 15.6× faster slot-indexed `io` VM, native Cranelift codegen
+  for scalar/SIMD kernels and `io` routines (`io_jit`), direct-register
+  `io_call` ABI, and zero-branch constant-offset buffer ops. On Apple M4 Pro,
+  pure `.ultra` Levenshtein runs within **1.2×–1.6× of `clang -O3 -mcpu=native`**
+  on CPU (and up to 963 GCUPS via Metal GPU FFI).
+- **Model-checker soundness (`6139dbc`):** Auditing multi-file agent code caught
+  a soundness gap where `call <fn>` inside a `tx` was stubbed as `0`. Fixing it
+  with faithful scalar evaluation, pre-compiled `tx`/`inv` indices, and
+  zero-alloc BFS made `ultra check` both sound and **1.55×–2.96× faster**.
+- **Session-mined self-improvement:** Rather than guessing features, we inspect
+  recent agent sessions for parse/type/runtime errors and compiler workarounds,
+  then land minimal general-purpose fixes backed by end-to-end tests.
+
+## Architecture
+
+- `crates/ultra-ir` — Flat SSA IR, parser, canonical formatter, BLAKE3 hashing, binary codec
+- `crates/ultra-check` — Interval/shape typechecker and bounded explicit-state BFS model checker
+- `crates/ultra-jit` — Cranelift native JIT for scalar/array/SIMD `fn`s and `io` routines
+- `crates/ultra-rt` — Bounded state arena, C FFI, slot-indexed `io` VM, Unix-socket live hotswap/rollback
+- `crates/ultra-cli` — `ultra` CLI (`spec`, `check`, `run`/`play`, `build`, `swap`, `inspect`, `rollback`, `pull`)
+- `eval/` — Double-blinded `ultralang` vs. C eval harness and recorded JSON results
+- `docs/rfds/` — Design records ([RFD0001](docs/rfds/RFD0001-ultralang-architecture.md), [RFD0002](docs/rfds/RFD0002-harness-wake-inbox.md))
+
+## Examples
+
+- `examples/galaga` — 3-agent live-evolved SDL2 arcade shooter with synthesized SFX and chiptune
+- `examples/harness` — 4-agent live-swappable CLI coding harness with HTTP tool loop and wake-inbox handoffs
+- `examples/doomlike` — *ULTRA // BELOW* raycasting FPS in `.ultra` + SDL2
+
+## Quickstart & Development
 
 Build and test through `cargo gc`:
 
 ```sh
-cargo gc build
+cargo gc build --release
 cargo gc test
 cargo gc clippy --all-targets -- -D warnings
+```
+
+Run and live-swap examples:
+
+```sh
+# Print the compact agent specification
+./target/release/ultra spec
+
+# Typecheck + model-check + JIT-verify a project
+./target/release/ultra check examples/harness
+./target/release/ultra check examples/galaga
+./target/release/ultra check examples/doomlike
+
+# Run with live hotswap watching + Unix control socket
+./target/release/ultra play examples/harness
+./target/release/ultra play examples/doomlike
+
+# Build a standalone native executable
+./target/release/ultra build examples/galaga -o /tmp/galaga
+
+# Patch a single file into a live running process (or roll back)
+./target/release/ultra check --against <pid> examples/harness/repl.ultra
+./target/release/ultra swap <pid> examples/harness/repl.ultra
+./target/release/ultra rollback <pid>
 ```
