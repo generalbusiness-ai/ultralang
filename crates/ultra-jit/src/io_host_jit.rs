@@ -1088,6 +1088,55 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                 let (_, len) = self.const_tables[name];
                 Ok(self.b.ins().iconst(types::I64, len as i64))
             }
+            IoExpr::MemEq { a, b, len } => {
+                let va = self.eval_arg(a)?;
+                let vb = self.eval_arg(b)?;
+                let vl = self.eval_arg(len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_eq as *const () as usize,
+                    &[va, vb, vl],
+                ))
+            }
+            IoExpr::MemFind {
+                hay,
+                hlen,
+                needle,
+                nlen,
+            } => {
+                let vh = self.eval_arg(hay)?;
+                let vhl = self.eval_arg(hlen)?;
+                let vn = self.eval_arg(needle)?;
+                let vnl = self.eval_arg(nlen)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_find as *const () as usize,
+                    &[vh, vhl, vn, vnl],
+                ))
+            }
+            IoExpr::FmtI64 { val, dst, cap } => {
+                let vv = self.eval_arg(val)?;
+                let vd = self.eval_arg(dst)?;
+                let vc = self.eval_arg(cap)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_fmt_i64 as *const () as usize,
+                    &[vv, vd, vc],
+                ))
+            }
+            IoExpr::ParseI64 { ptr, len } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_parse_i64 as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
             IoExpr::HotswapPoll => {
                 let fptr = self.load_vtable_fn(OFF_HOTSWAP_POLL);
                 let inst =

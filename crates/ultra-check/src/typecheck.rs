@@ -379,6 +379,10 @@ fn check_io_expr(
                 return Err(format!("unknown const `{name}`"));
             }
         }
+        IoExpr::MemEq { .. }
+        | IoExpr::MemFind { .. }
+        | IoExpr::FmtI64 { .. }
+        | IoExpr::ParseI64 { .. } => {}
         IoExpr::Val(_)
         | IoExpr::Bin { .. }
         | IoExpr::Un { .. }

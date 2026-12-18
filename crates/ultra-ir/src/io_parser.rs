@@ -264,8 +264,89 @@ pub fn parse_io_block(lines: &[(usize, String)]) -> Result<Vec<IoStmt>, ParseErr
     Ok(stmts)
 }
 
-/// Recursively desugars inline parenthesized sub-expressions `(op a b ...)` into flat SSA
-/// temp bindings appended to `pre`, returning a flat token list with no remaining parens.
+fn infix_op(tok: &str) -> Option<(u8, &'static str)> {
+    Some(match tok {
+        "||" => (1, "or"),
+        "&&" => (2, "and"),
+        "|" => (3, "or"),
+        "^" => (4, "xor"),
+        "&" => (5, "and"),
+        "==" => (6, "eq"),
+        "!=" => (6, "ne"),
+        "<" => (6, "lt"),
+        "<=" => (6, "le"),
+        ">" => (6, "gt"),
+        ">=" => (6, "ge"),
+        "<<" => (7, "shl"),
+        ">>" => (7, "shr"),
+        "+" => (8, "add"),
+        "-" => (8, "sub"),
+        "*" => (9, "mul"),
+        "/" => (9, "divz"),
+        "%" => (9, "mod"),
+        _ => return None,
+    })
+}
+
+/// Desugars whitespace-separated infix expressions (`a + b * c`, `ch >= 'a' && ch <= 'z'`, `!x`)
+/// into flat prefix SSA statements pushed onto `pre`, returning a prefix token slice.
+/// Prefix expressions containing no infix operator tokens pass through untouched!
+fn desugar_infix(
+    toks: &[String],
+    line_no: usize,
+    tmp_counter: &mut usize,
+    pre: &mut Vec<IoStmt>,
+) -> Result<Vec<String>, ParseError> {
+    if toks.len() == 2 && toks[0] == "!" {
+        return Ok(vec!["not".to_string(), toks[1].clone()]);
+    }
+    if toks.len() < 3 {
+        return Ok(toks.to_vec());
+    }
+    // Find the RIGHTMOST operator of LOWEST precedence at an interior position (1..len-1)
+    // for exact standard left-associativity (`a - b - c` => `sub (sub a b) c`).
+    let mut split: Option<(usize, u8, &'static str)> = None;
+    for (idx, tok) in toks.iter().enumerate().take(toks.len() - 1).skip(1) {
+        if let Some((prec, op_name)) = infix_op(tok)
+            && split.is_none_or(|(_, best_prec, _)| prec <= best_prec)
+        {
+            split = Some((idx, prec, op_name));
+        }
+    }
+    let Some((idx, _, op_name)) = split else {
+        return Ok(toks.to_vec());
+    };
+    let lhs_toks = desugar_infix(&toks[..idx], line_no, tmp_counter, pre)?;
+    let lhs_arg = if lhs_toks.len() == 1 {
+        lhs_toks[0].clone()
+    } else {
+        let lhs_expr = parse_io_expr(&lhs_toks, line_no)?;
+        let tmp = format!("__in_{}", *tmp_counter);
+        *tmp_counter += 1;
+        pre.push(IoStmt::Let {
+            name: tmp.clone(),
+            expr: lhs_expr,
+        });
+        tmp
+    };
+    let rhs_toks = desugar_infix(&toks[idx + 1..], line_no, tmp_counter, pre)?;
+    let rhs_arg = if rhs_toks.len() == 1 {
+        rhs_toks[0].clone()
+    } else {
+        let rhs_expr = parse_io_expr(&rhs_toks, line_no)?;
+        let tmp = format!("__in_{}", *tmp_counter);
+        *tmp_counter += 1;
+        pre.push(IoStmt::Let {
+            name: tmp.clone(),
+            expr: rhs_expr,
+        });
+        tmp
+    };
+    Ok(vec![op_name.to_string(), lhs_arg, rhs_arg])
+}
+
+/// Recursively desugars inline parenthesized sub-expressions `(op a b ...)` and `(a + b)` into
+/// flat SSA temp bindings appended to `pre`, returning a flat token list with no remaining parens.
 fn desugar_parens(
     toks: &[String],
     line_no: usize,
@@ -307,7 +388,8 @@ fn desugar_parens(
                 });
             }
             let inner = desugar_parens(&toks[i + 1..j], line_no, tmp_counter, pre)?;
-            let expr = parse_io_expr(&inner, line_no)?;
+            let inner_in = desugar_infix(&inner, line_no, tmp_counter, pre)?;
+            let expr = parse_io_expr(&inner_in, line_no)?;
             let tmp = format!("__sub_{}", *tmp_counter);
             *tmp_counter += 1;
             pre.push(IoStmt::Let {
@@ -332,7 +414,8 @@ fn parse_if_chain(
     tmp_counter: &mut usize,
 ) -> Result<Vec<IoStmt>, ParseError> {
     let mut stmts = Vec::new();
-    let flat_cond = desugar_parens(cond_toks, line_no, tmp_counter, &mut stmts)?;
+    let flat_p = desugar_parens(cond_toks, line_no, tmp_counter, &mut stmts)?;
+    let flat_cond = desugar_infix(&flat_p, line_no, tmp_counter, &mut stmts)?;
     let cond = if flat_cond.len() == 1 {
         parse_io_arg(&flat_cond[0], line_no)?
     } else if !flat_cond.is_empty() {
@@ -438,7 +521,8 @@ fn parse_io_stmts_until(
                     });
                 }
                 let mut pre = Vec::new();
-                let flat_cond = desugar_parens(&toks[1..], *line_no, tmp_counter, &mut pre)?;
+                let flat_p = desugar_parens(&toks[1..], *line_no, tmp_counter, &mut pre)?;
+                let flat_cond = desugar_infix(&flat_p, *line_no, tmp_counter, &mut pre)?;
                 if flat_cond.len() == 1 && pre.is_empty() {
                     let cond = parse_io_arg(&flat_cond[0], *line_no)?;
                     let (body, _) = parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
@@ -604,16 +688,19 @@ fn parse_io_stmts_until(
                             });
                         }
                         let name = flat[1].clone();
-                        let expr = parse_io_expr(&flat[2..], *line_no)?;
+                        let rhs = desugar_infix(&flat[2..], *line_no, tmp_counter, &mut out)?;
+                        let expr = parse_io_expr(&rhs, *line_no)?;
                         out.push(IoStmt::Set { name, expr });
                     }
                     _ => {
                         if fis_assign {
                             let name = flat[0].clone();
-                            let expr = parse_io_expr(&flat[2..], *line_no)?;
+                            let rhs = desugar_infix(&flat[2..], *line_no, tmp_counter, &mut out)?;
+                            let expr = parse_io_expr(&rhs, *line_no)?;
                             out.push(IoStmt::Let { name, expr });
                         } else {
-                            let expr = parse_io_expr(&flat, *line_no)?;
+                            let rhs = desugar_infix(&flat, *line_no, tmp_counter, &mut out)?;
+                            let expr = parse_io_expr(&rhs, *line_no)?;
                             out.push(IoStmt::Expr(expr));
                         }
                     }
@@ -883,6 +970,58 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             }
             Ok(IoExpr::ConstLen {
                 name: toks[1].clone(),
+            })
+        }
+        "mem_eq" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "mem_eq expects: mem_eq <ptr_a> <ptr_b> <len>".into(),
+                });
+            }
+            Ok(IoExpr::MemEq {
+                a: parse_io_arg(&toks[1], line_no)?,
+                b: parse_io_arg(&toks[2], line_no)?,
+                len: parse_io_arg(&toks[3], line_no)?,
+            })
+        }
+        "mem_find" => {
+            if toks.len() != 5 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "mem_find expects: mem_find <hay> <hlen> <needle> <nlen>".into(),
+                });
+            }
+            Ok(IoExpr::MemFind {
+                hay: parse_io_arg(&toks[1], line_no)?,
+                hlen: parse_io_arg(&toks[2], line_no)?,
+                needle: parse_io_arg(&toks[3], line_no)?,
+                nlen: parse_io_arg(&toks[4], line_no)?,
+            })
+        }
+        "fmt_i64" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "fmt_i64 expects: fmt_i64 <val> <dst> <cap>".into(),
+                });
+            }
+            Ok(IoExpr::FmtI64 {
+                val: parse_io_arg(&toks[1], line_no)?,
+                dst: parse_io_arg(&toks[2], line_no)?,
+                cap: parse_io_arg(&toks[3], line_no)?,
+            })
+        }
+        "parse_i64" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "parse_i64 expects: parse_i64 <ptr> <len>".into(),
+                });
+            }
+            Ok(IoExpr::ParseI64 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                len: parse_io_arg(&toks[2], line_no)?,
             })
         }
         "hotswap_poll" => Ok(IoExpr::HotswapPoll),

@@ -1164,3 +1164,103 @@ end
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_infix_expressions_and_memory_format_intrinsics_native_and_vm() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_infix_intrinsics_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext puts (s:str) -> i32
+
+state S
+reg val 0..1000 0
+inv val_ok reg_bound val <= 1000
+
+fn poly (x:0..50) -> 0..10000
+x * x + 2 * x + 1
+
+tx ADD_CHECKED (d:1..100)
+cur = reg_get val
+guard cur + d <= 1000
+reg_set val (cur + d)
+
+io pure_check (hay, hlen, needle, nlen)
+p = mem_find hay hlen needle nlen
+eq1 = mem_eq hay hay hlen
+p * 10 + eq1
+
+io main ()
+buf = buf_alloc 64
+n = fmt_i64 -12345 buf 64
+parsed = parse_i64 buf n
+ok_eq = mem_eq buf "-12345" 6
+pos = mem_find "hello_ultralang_world" 21 "ultra" 5
+pc = pure_check "abcdef" 6 "cde" 3
+ADD_CHECKED 7
+ADD_CHECKED 3
+tot = 0
+i = 0
+while i < 5
+  if i >= 1 && i <= 3
+    tot = tot + i * 2
+  end
+  i = i + 1
+end
+left_assoc = 10 - 3 - 2
+p3 = poly 3
+v = reg_get val
+if n == 6 && parsed == -12345 && ok_eq == 1 && pos == 6 && pc == 21 && tot == 12 && left_assoc == 5 && p3 == 16 && v == 10
+  puts "INFIX_INTRINSICS_OK"
+else
+  puts "INFIX_INTRINSICS_BAD"
+end
+"#;
+    let p = tmp.join("app.ultra");
+    std::fs::write(&p, src).unwrap();
+
+    // 1. Check (verifies 100% native compilation + exhaustive COI model check).
+    let chk = Command::new(bin)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("native:3") && chk_out.contains("exhaustive:true"),
+        "check failed:\nstdout={chk_out}\nstderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. Run via `ultra run` (eager 100% native ARM64).
+    let run1 = Command::new(bin)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let out1 = String::from_utf8_lossy(&run1.stdout);
+    assert!(
+        run1.status.success() && out1.contains("INFIX_INTRINSICS_OK"),
+        "ultra run failed: stdout={out1:?} stderr={:?}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    // 3. Build standalone executable (2-tier lazy fast-boot exercising io_vm + native pure_check!).
+    let exe = tmp.join("infix_bin");
+    let bld = Command::new(bin)
+        .args(["build", p.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(bld.status.success(), "build failed: {}", String::from_utf8_lossy(&bld.stderr));
+
+    let run2 = Command::new(&exe).output().unwrap();
+    let out2 = String::from_utf8_lossy(&run2.stdout);
+    assert!(
+        run2.status.success() && out2.contains("INFIX_INTRINSICS_OK"),
+        "standalone failed: stdout={out2:?} stderr={:?}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -517,7 +517,7 @@ impl LiveRuntime {
         if eff_fn.is_none() {
             let calls = routine.call_count.get().saturating_add(1);
             routine.call_count.set(calls);
-            if calls >= 32
+            if calls >= 256
                 && let Some(compiled) = self
                     .jit
                     .compile_single_effectful_io(&self.active, &routine.name)
@@ -1055,6 +1055,35 @@ impl LiveRuntime {
                 Ok(vals[clamped])
             }
             FastExpr::ConstLen { len } => Ok(*len),
+            FastExpr::MemEq { a, b, len } => {
+                let va = resolve_fast_int(*a, base, stack, &prog.cstrings);
+                let vb = resolve_fast_int(*b, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_eq(va, vb, vl))
+            }
+            FastExpr::MemFind {
+                hay,
+                hlen,
+                needle,
+                nlen,
+            } => {
+                let vh = resolve_fast_int(*hay, base, stack, &prog.cstrings);
+                let vhl = resolve_fast_int(*hlen, base, stack, &prog.cstrings);
+                let vn = resolve_fast_int(*needle, base, stack, &prog.cstrings);
+                let vnl = resolve_fast_int(*nlen, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_find(vh, vhl, vn, vnl))
+            }
+            FastExpr::FmtI64 { val, dst, cap } => {
+                let vv = resolve_fast_int(*val, base, stack, &prog.cstrings);
+                let vd = resolve_fast_int(*dst, base, stack, &prog.cstrings);
+                let vc = resolve_fast_int(*cap, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_fmt_i64(vv, vd, vc))
+            }
+            FastExpr::ParseI64 { ptr, len } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_parse_i64(vp, vl))
+            }
             FastExpr::HotswapPoll => Ok(self.poll_hotswap(watch_state, control_sock)),
         }
     }
@@ -1365,7 +1394,7 @@ extern "C" fn cb_io_call(
     if eff_fn.is_none() {
         let calls = routine.call_count.get().saturating_add(1);
         routine.call_count.set(calls);
-        if calls >= 32
+        if calls >= 256
             && let Some(compiled) = ctx
                 .rt
                 .jit

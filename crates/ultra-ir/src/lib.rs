@@ -490,6 +490,15 @@ pub enum IoExpr {
     ArgPtr { index: IoArg },
     ConstGet { name: String, idx: IoArg },
     ConstLen { name: String },
+    MemEq { a: IoArg, b: IoArg, len: IoArg },
+    MemFind {
+        hay: IoArg,
+        hlen: IoArg,
+        needle: IoArg,
+        nlen: IoArg,
+    },
+    FmtI64 { val: IoArg, dst: IoArg, cap: IoArg },
+    ParseI64 { ptr: IoArg, len: IoArg },
     HotswapPoll,
 }
 

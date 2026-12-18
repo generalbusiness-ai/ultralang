@@ -221,7 +221,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
 /// Respects char literals `'('` and `')'`. Fast-paths lines with no parentheses.
 fn expand_parens_lines(line: &str, line_no: usize) -> Result<Vec<String>, ParseError> {
     if !line.contains('(') && !line.contains(')') {
-        return Ok(vec![line.to_string()]);
+        let mut expanded = Vec::with_capacity(1);
+        let mut in_idx = 0usize;
+        expand_infix_line(line, line_no, &mut in_idx, &mut expanded);
+        return Ok(expanded);
     }
     let mut out = Vec::new();
     let mut cur = line.to_string();
@@ -283,7 +286,131 @@ fn expand_parens_lines(line: &str, line_no: usize) -> Result<Vec<String>, ParseE
         cur = next;
     }
     out.push(cur);
-    Ok(out)
+    let mut expanded = Vec::with_capacity(out.len());
+    let mut in_idx = 0usize;
+    for l in out {
+        expand_infix_line(&l, line_no, &mut in_idx, &mut expanded);
+    }
+    Ok(expanded)
+}
+
+fn fn_tx_infix_op(tok: &str) -> Option<(u8, &'static str)> {
+    Some(match tok {
+        "||" => (1, "or"),
+        "&&" => (2, "and"),
+        "|" => (3, "or"),
+        "^" => (4, "xor"),
+        "&" => (5, "and"),
+        "==" => (6, "eq"),
+        "!=" => (6, "ne"),
+        "<" => (6, "lt"),
+        "<=" => (6, "le"),
+        ">" => (6, "gt"),
+        ">=" => (6, "ge"),
+        "<<" => (7, "shl"),
+        ">>" => (7, "shr"),
+        "+" => (8, "add"),
+        "-" => (8, "sub"),
+        "*" => (9, "mul"),
+        "/" => (9, "div"),
+        "%" => (9, "mod"),
+        _ => return None,
+    })
+}
+
+fn expand_infix_tokens(
+    toks: &[&str],
+    line_no: usize,
+    in_idx: &mut usize,
+    out: &mut Vec<String>,
+) -> String {
+    if toks.len() == 2 && toks[0] == "!" {
+        return format!("not {}", toks[1]);
+    }
+    if toks.len() < 3 {
+        return toks.join(" ");
+    }
+    let mut split: Option<(usize, u8, &'static str)> = None;
+    for (idx, &tok) in toks.iter().enumerate().take(toks.len() - 1).skip(1) {
+        if let Some((prec, op_name)) = fn_tx_infix_op(tok)
+            && split.is_none_or(|(_, best_prec, _)| prec <= best_prec)
+        {
+            split = Some((idx, prec, op_name));
+        }
+    }
+    let Some((idx, _, op_name)) = split else {
+        return toks.join(" ");
+    };
+    let lhs_str = expand_infix_tokens(&toks[..idx], line_no, in_idx, out);
+    let lhs_arg = if lhs_str.contains(' ') {
+        let tmp = format!("__fi_{line_no}_{}", *in_idx);
+        *in_idx += 1;
+        out.push(format!("{tmp} = {lhs_str}"));
+        tmp
+    } else {
+        lhs_str
+    };
+    let rhs_str = expand_infix_tokens(&toks[idx + 1..], line_no, in_idx, out);
+    let rhs_arg = if rhs_str.contains(' ') {
+        let tmp = format!("__fi_{line_no}_{}", *in_idx);
+        *in_idx += 1;
+        out.push(format!("{tmp} = {rhs_str}"));
+        tmp
+    } else {
+        rhs_str
+    };
+    format!("{op_name} {lhs_arg} {rhs_arg}")
+}
+
+fn expand_infix_line(line: &str, line_no: usize, in_idx: &mut usize, out: &mut Vec<String>) {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    if toks.len() < 2 {
+        out.push(line.to_string());
+        return;
+    }
+    if toks.len() >= 3 && toks[1] == "=" {
+        let rhs = &toks[2..];
+        let has_op = (rhs.len() == 2 && rhs[0] == "!")
+            || rhs
+                .iter()
+                .skip(1)
+                .take(rhs.len().saturating_sub(2))
+                .any(|t| fn_tx_infix_op(t).is_some());
+        if has_op {
+            let lowered = expand_infix_tokens(rhs, line_no, in_idx, out);
+            out.push(format!("{} = {lowered}", toks[0]));
+            return;
+        }
+    } else if toks[0] == "guard" && toks.len() >= 3 {
+        let rhs = &toks[1..];
+        let has_op = (rhs.len() == 2 && rhs[0] == "!")
+            || rhs
+                .iter()
+                .skip(1)
+                .take(rhs.len().saturating_sub(2))
+                .any(|t| fn_tx_infix_op(t).is_some());
+        if has_op {
+            let lowered = expand_infix_tokens(rhs, line_no, in_idx, out);
+            let tmp = format!("__fi_{line_no}_{}", *in_idx);
+            *in_idx += 1;
+            out.push(format!("{tmp} = {lowered}"));
+            out.push(format!("guard {tmp}"));
+            return;
+        }
+    } else {
+        let has_op = (toks.len() == 2 && toks[0] == "!")
+            || toks
+                .iter()
+                .skip(1)
+                .take(toks.len().saturating_sub(2))
+                .any(|t| fn_tx_infix_op(t).is_some());
+        if has_op {
+            let lowered = expand_infix_tokens(&toks, line_no, in_idx, out);
+            out.push(lowered);
+            return;
+        }
+    }
+    out.push(line.to_string());
 }
 
 fn flush_section(
@@ -1519,6 +1646,47 @@ reg_set cnt (tbl_count items)
 "#;
         let m1 = parse_module(flat).unwrap();
         let m2 = parse_module(parens).unwrap();
+        assert_eq!(m1.content_hash(), m2.content_hash());
+    }
+
+    #[test]
+    fn infix_fn_and_tx_hash_identically_to_flat_ssa() {
+        let flat = r#"
+state S
+reg score 0..1000 0
+reg bonus 0..100 0
+
+fn calc (a:0..100, b:0..100, c:0..100) -> 0..20000
+t0 = mul b c
+add a t0
+
+tx ADD_SCORE (pts:1..50)
+s = reg_get score
+b = reg_get bonus
+t0 = add s pts
+t1 = add t0 b
+g = le t1 1000
+guard g
+t2 = add s pts
+t3 = add t2 b
+reg_set score t3
+"#;
+        let infix = r#"
+state S
+reg score 0..1000 0
+reg bonus 0..100 0
+
+fn calc (a:0..100, b:0..100, c:0..100) -> 0..20000
+a + b * c
+
+tx ADD_SCORE (pts:1..50)
+s = reg_get score
+b = reg_get bonus
+guard s + pts + b <= 1000
+reg_set score (s + pts + b)
+"#;
+        let m1 = parse_module(flat).unwrap();
+        let m2 = parse_module(infix).unwrap();
         assert_eq!(m1.content_hash(), m2.content_hash());
     }
 }

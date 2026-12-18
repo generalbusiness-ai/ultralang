@@ -24,6 +24,130 @@ use ultra_ir::{ContentHash, IoArg, IoDef, IoExpr, IoStmt};
 /// Native compiled pure-compute `io` routine: takes pointer to `args: [i64; param_count]` -> `i64`.
 pub type NativeIoFn = extern "C" fn(*const i64) -> i64;
 
+/// Native intrinsic: returns `1` if `a[0..len] == b[0..len]`, else `0`.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_eq(a: i64, b: i64, len: i64) -> i64 {
+    if len <= 0 {
+        return 1;
+    }
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let n = len as usize;
+    // SAFETY: Caller passes valid raw buffer/string pointers and byte length.
+    let sa = unsafe { std::slice::from_raw_parts(a as *const u8, n) };
+    let sb = unsafe { std::slice::from_raw_parts(b as *const u8, n) };
+    i64::from(sa == sb)
+}
+
+/// Native intrinsic: SIMD substring search via `libc::memmem`; returns byte offset or `-1`.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_find(hay: i64, hlen: i64, needle: i64, nlen: i64) -> i64 {
+    if nlen <= 0 {
+        return 0;
+    }
+    if hlen < nlen || hay == 0 || needle == 0 {
+        return -1;
+    }
+    // SAFETY: Caller passes valid haystack/needle pointers and byte lengths.
+    let found = unsafe {
+        libc::memmem(
+            hay as *const libc::c_void,
+            hlen as usize,
+            needle as *const libc::c_void,
+            nlen as usize,
+        )
+    };
+    if found.is_null() {
+        -1
+    } else {
+        (found as usize - hay as usize) as i64
+    }
+}
+
+/// Native intrinsic: formats signed decimal `val` into `dst[0..cap]`, returns bytes written.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_fmt_i64(val: i64, dst: i64, cap: i64) -> i64 {
+    if dst == 0 || cap <= 0 {
+        return 0;
+    }
+    let mut tmp = [0u8; 24];
+    let mut pos = tmp.len();
+    let neg = val < 0;
+    let mut u = val.unsigned_abs();
+    if u == 0 {
+        pos -= 1;
+        tmp[pos] = b'0';
+    } else {
+        while u > 0 {
+            pos -= 1;
+            tmp[pos] = b'0' + (u % 10) as u8;
+            u /= 10;
+        }
+    }
+    if neg {
+        pos -= 1;
+        tmp[pos] = b'-';
+    }
+    let slice = &tmp[pos..];
+    let n = slice.len().min(cap as usize);
+    // SAFETY: Caller passes valid writable buffer pointer with at least `cap` bytes.
+    let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, n) };
+    out.copy_from_slice(&slice[..n]);
+    n as i64
+}
+
+/// Native intrinsic: parses optional whitespace + sign + ASCII decimal digits from `ptr[0..len]`.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_parse_i64(ptr: i64, len: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes valid readable buffer pointer and byte length.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return 0;
+    }
+    let neg = if bytes[i] == b'-' {
+        i += 1;
+        true
+    } else if bytes[i] == b'+' {
+        i += 1;
+        false
+    } else {
+        false
+    };
+    let mut acc: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let d = i64::from(bytes[i] - b'0');
+        acc = acc.wrapping_mul(10).wrapping_add(d);
+        i += 1;
+    }
+    if neg { acc.wrapping_neg() } else { acc }
+}
+
+/// Emits a direct native `call_indirect` to a 2/3/4-arg `extern "C" fn(i64, ...) -> i64` helper.
+pub(crate) fn emit_intrinsic_call(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    fn_addr: usize,
+    args: &[ClVal],
+) -> ClVal {
+    let mut sig = cranelift_codegen::ir::Signature::new(cranelift_codegen::isa::CallConv::SystemV);
+    for _ in 0..args.len() {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+    let sig_ref = b.import_signature(sig);
+    let callee = b.ins().iconst(ptr_ty, fn_addr as i64);
+    let inst = b.ins().call_indirect(sig_ref, callee, args);
+    b.inst_results(inst)[0]
+}
+
 const MAX_LOCAL_BUF_BYTES: usize = 16 * 1024;
 
 /// Collects local `buf_alloc` buffers that are assigned once at top level (not re-assigned and not
@@ -232,6 +356,30 @@ fn expr_eligible(
         }
         IoExpr::ConstGet { idx, .. } => arg_is_non_buf_int(idx, local_bufs),
         IoExpr::ConstLen { .. } => true,
+        IoExpr::MemEq { a, b, len } => {
+            arg_is_non_buf_int(a, local_bufs)
+                && arg_is_non_buf_int(b, local_bufs)
+                && arg_is_non_buf_int(len, local_bufs)
+        }
+        IoExpr::MemFind {
+            hay,
+            hlen,
+            needle,
+            nlen,
+        } => {
+            arg_is_non_buf_int(hay, local_bufs)
+                && arg_is_non_buf_int(hlen, local_bufs)
+                && arg_is_non_buf_int(needle, local_bufs)
+                && arg_is_non_buf_int(nlen, local_bufs)
+        }
+        IoExpr::FmtI64 { val, dst, cap } => {
+            arg_is_non_buf_int(val, local_bufs)
+                && arg_is_non_buf_int(dst, local_bufs)
+                && arg_is_non_buf_int(cap, local_bufs)
+        }
+        IoExpr::ParseI64 { ptr, len } => {
+            arg_is_non_buf_int(ptr, local_bufs) && arg_is_non_buf_int(len, local_bufs)
+        }
         IoExpr::ExtCall { .. }
         | IoExpr::StepTx { .. }
         | IoExpr::BufAlloc { .. }
@@ -964,6 +1112,55 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             IoExpr::ConstLen { name } => {
                 let (_, len) = self.const_tables[name];
                 Ok(self.b.ins().iconst(types::I64, len as i64))
+            }
+            IoExpr::MemEq { a, b, len } => {
+                let va = self.eval_arg(a)?;
+                let vb = self.eval_arg(b)?;
+                let vl = self.eval_arg(len)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_eq as *const () as usize,
+                    &[va, vb, vl],
+                ))
+            }
+            IoExpr::MemFind {
+                hay,
+                hlen,
+                needle,
+                nlen,
+            } => {
+                let vh = self.eval_arg(hay)?;
+                let vhl = self.eval_arg(hlen)?;
+                let vn = self.eval_arg(needle)?;
+                let vnl = self.eval_arg(nlen)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_find as *const () as usize,
+                    &[vh, vhl, vn, vnl],
+                ))
+            }
+            IoExpr::FmtI64 { val, dst, cap } => {
+                let vv = self.eval_arg(val)?;
+                let vd = self.eval_arg(dst)?;
+                let vc = self.eval_arg(cap)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_fmt_i64 as *const () as usize,
+                    &[vv, vd, vc],
+                ))
+            }
+            IoExpr::ParseI64 { ptr, len } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_parse_i64 as *const () as usize,
+                    &[vp, vl],
+                ))
             }
             _ => unreachable!("is_io_native_eligible checked"),
         }

@@ -118,6 +118,26 @@ pub enum FastExpr {
     ConstLen {
         len: i64,
     },
+    MemEq {
+        a: FastArg,
+        b: FastArg,
+        len: FastArg,
+    },
+    MemFind {
+        hay: FastArg,
+        hlen: FastArg,
+        needle: FastArg,
+        nlen: FastArg,
+    },
+    FmtI64 {
+        val: FastArg,
+        dst: FastArg,
+        cap: FastArg,
+    },
+    ParseI64 {
+        ptr: FastArg,
+        len: FastArg,
+    },
     HotswapPoll,
 }
 
@@ -678,6 +698,31 @@ impl<'a> SlotCompiler<'a> {
                     len: c.values.len() as i64,
                 })
             }
+            IoExpr::MemEq { a, b, len } => Ok(FastExpr::MemEq {
+                a: self.resolve_int_arg(a)?,
+                b: self.resolve_int_arg(b)?,
+                len: self.resolve_int_arg(len)?,
+            }),
+            IoExpr::MemFind {
+                hay,
+                hlen,
+                needle,
+                nlen,
+            } => Ok(FastExpr::MemFind {
+                hay: self.resolve_int_arg(hay)?,
+                hlen: self.resolve_int_arg(hlen)?,
+                needle: self.resolve_int_arg(needle)?,
+                nlen: self.resolve_int_arg(nlen)?,
+            }),
+            IoExpr::FmtI64 { val, dst, cap } => Ok(FastExpr::FmtI64 {
+                val: self.resolve_int_arg(val)?,
+                dst: self.resolve_int_arg(dst)?,
+                cap: self.resolve_int_arg(cap)?,
+            }),
+            IoExpr::ParseI64 { ptr, len } => Ok(FastExpr::ParseI64 {
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+            }),
             IoExpr::HotswapPoll => Ok(FastExpr::HotswapPoll),
         }
     }

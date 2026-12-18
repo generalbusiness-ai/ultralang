@@ -733,6 +733,27 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::ArgPtr { index } => format!("arg_ptr {}", fmt_io_arg(index)),
         IoExpr::ConstGet { name, idx } => format!("const_get {name} {}", fmt_io_arg(idx)),
         IoExpr::ConstLen { name } => format!("const_len {name}"),
+        IoExpr::MemEq { a, b, len } => {
+            format!("mem_eq {} {} {}", fmt_io_arg(a), fmt_io_arg(b), fmt_io_arg(len))
+        }
+        IoExpr::MemFind {
+            hay,
+            hlen,
+            needle,
+            nlen,
+        } => format!(
+            "mem_find {} {} {} {}",
+            fmt_io_arg(hay),
+            fmt_io_arg(hlen),
+            fmt_io_arg(needle),
+            fmt_io_arg(nlen)
+        ),
+        IoExpr::FmtI64 { val, dst, cap } => {
+            format!("fmt_i64 {} {} {}", fmt_io_arg(val), fmt_io_arg(dst), fmt_io_arg(cap))
+        }
+        IoExpr::ParseI64 { ptr, len } => {
+            format!("parse_i64 {} {}", fmt_io_arg(ptr), fmt_io_arg(len))
+        }
         IoExpr::HotswapPoll => "hotswap_poll".into(),
     }
 }
