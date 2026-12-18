@@ -519,6 +519,10 @@ pub enum IoExpr {
     MemCrc32 { ptr: IoArg, len: IoArg, seed: IoArg },
     /// FIPS 180-4 SHA-256 of `ptr[0..len]`, returning a frame-reclaimed 64-byte lowercase hex `bytes` handle.
     MemSha256 { ptr: IoArg, len: IoArg },
+    /// Portable compression of `ptr[0..len]` (`mode & 0xF`: 0=raw DEFLATE, 1=zlib, 2=gzip; `(mode >> 4) & 0xF`: level 0=default, 1..9), returning a frame-reclaimed `bytes` handle or `0` on error.
+    MemCompress { ptr: IoArg, len: IoArg, mode: IoArg },
+    /// Portable decompression of `ptr[0..len]` (`mode & 0xF`: 0=raw DEFLATE, 1=zlib, 2=gzip), returning a frame-reclaimed `bytes` handle or `0` on error.
+    MemDecompress { ptr: IoArg, len: IoArg, mode: IoArg },
     /// Safe auto-growing byte builder (`bytes_new cap` -> handle; frame-reclaimed unless returned).
     BytesNew { cap: IoArg },
     /// Current backing byte pointer of a `bytes` builder (valid until next push/clear).
@@ -1625,6 +1629,8 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 | IoExpr::ReCompile { .. }
                 | IoExpr::IoReadAll { .. }
                 | IoExpr::MemSha256 { .. }
+                | IoExpr::MemCompress { .. }
+                | IoExpr::MemDecompress { .. }
         )
     }
 

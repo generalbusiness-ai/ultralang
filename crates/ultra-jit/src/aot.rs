@@ -217,6 +217,7 @@ pub fn build_aot_executable(
             cmd.arg(lib);
         }
     }
+    cmd.arg("-lz");
     cmd.arg("-o").arg(out_path);
 
     let output = cmd.output().map_err(|e| format!("invoke cc: {e}"))?;
@@ -261,6 +262,8 @@ struct RtImports {
     mem_hash: FuncId,
     mem_crc32: FuncId,
     mem_sha256: FuncId,
+    mem_compress: FuncId,
+    mem_decompress: FuncId,
     mem_copy: FuncId,
     mem_set: FuncId,
     bytes_new: FuncId,
@@ -465,6 +468,8 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         mem_hash: decl_rt("__ultra_mem_hash", 2, true)?,
         mem_crc32: decl_rt("__ultra_mem_crc32", 3, true)?,
         mem_sha256: decl_rt("__ultra_mem_sha256", 2, true)?,
+        mem_compress: decl_rt("__ultra_mem_compress", 3, true)?,
+        mem_decompress: decl_rt("__ultra_mem_decompress", 3, true)?,
         mem_copy: decl_rt("__ultra_mem_copy", 3, false)?,
         mem_set: decl_rt("__ultra_mem_set", 3, false)?,
         bytes_new: decl_rt("__ultra_bytes_new", 1, true)?,
@@ -744,6 +749,12 @@ fn collect_io_strings(
                     visit_str_arg(ptr, seen, order);
                     visit_str_arg(len, seen, order);
                     visit_str_arg(seed, seen, order);
+                }
+                IoExpr::MemCompress { ptr, len, mode }
+                | IoExpr::MemDecompress { ptr, len, mode } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(len, seen, order);
+                    visit_str_arg(mode, seen, order);
                 }
                 IoExpr::BytesNew { cap } => visit_str_arg(cap, seen, order),
                 IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => {
@@ -1158,6 +1169,8 @@ fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
                     | IoExpr::IoReadAll { .. }
                     | IoExpr::VecNew { .. }
                     | IoExpr::MemSha256 { .. }
+                    | IoExpr::MemCompress { .. }
+                    | IoExpr::MemDecompress { .. }
             )
         }
         IoStmt::If {
@@ -1246,6 +1259,8 @@ struct AotRtRefs {
     mem_hash: FuncRef,
     mem_crc32: FuncRef,
     mem_sha256: FuncRef,
+    mem_compress: FuncRef,
+    mem_decompress: FuncRef,
     mem_copy: FuncRef,
     mem_set: FuncRef,
     bytes_new: FuncRef,
@@ -1353,6 +1368,8 @@ fn define_aot_io_fn(
         mem_hash: obj.declare_func_in_func(rt.mem_hash, &mut ctx.func),
         mem_crc32: obj.declare_func_in_func(rt.mem_crc32, &mut ctx.func),
         mem_sha256: obj.declare_func_in_func(rt.mem_sha256, &mut ctx.func),
+        mem_compress: obj.declare_func_in_func(rt.mem_compress, &mut ctx.func),
+        mem_decompress: obj.declare_func_in_func(rt.mem_decompress, &mut ctx.func),
         mem_copy: obj.declare_func_in_func(rt.mem_copy, &mut ctx.func),
         mem_set: obj.declare_func_in_func(rt.mem_set, &mut ctx.func),
         bytes_new: obj.declare_func_in_func(rt.bytes_new, &mut ctx.func),
@@ -1696,6 +1713,12 @@ fn import_io_refs(
                     import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(len, obj, func, str_data_ids, str_gvs);
                     import_str_arg(seed, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::MemCompress { ptr, len, mode }
+                | IoExpr::MemDecompress { ptr, len, mode } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(mode, obj, func, str_data_ids, str_gvs);
                 }
                 IoExpr::BytesNew { cap } => {
                     import_str_arg(cap, obj, func, str_data_ids, str_gvs);
@@ -2858,6 +2881,20 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.mem_sha256, &[vp, vl]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::MemCompress { ptr, len, mode } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let vm = self.eval_arg(mode);
+                let inst = self.b.ins().call(self.rt_refs.mem_compress, &[vp, vl, vm]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MemDecompress { ptr, len, mode } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let vm = self.eval_arg(mode);
+                let inst = self.b.ins().call(self.rt_refs.mem_decompress, &[vp, vl, vm]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::BytesNew { cap } => {
                 let vc = self.eval_arg(cap);
                 let inst = self.b.ins().call(self.rt_refs.bytes_new, &[vc]);
@@ -3760,6 +3797,7 @@ const STATIC_RT_C: &str = r#"#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <time.h>
+#include <zlib.h>
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
@@ -4502,6 +4540,138 @@ int64_t __ultra_mem_sha256(int64_t ptr, int64_t len) {
     }
     ub->data = hex; ub->len = 64; ub->cap = 64; ub->is_mmap = 0;
     __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, 64, 1);
+    return (int64_t)(uintptr_t)ub;
+}
+int64_t __ultra_mem_compress(int64_t ptr, int64_t len, int64_t mode) {
+    if (len < 0 || (len > 0 && !ptr) || (mode & ~0xFFLL) != 0) return 0;
+    int64_t fmt = mode & 0xFLL;
+    int64_t lvl_bits = (mode >> 4) & 0xFLL;
+    if (fmt > 2 || lvl_bits > 9) return 0;
+    int wbits = (fmt == 0) ? -15 : (fmt == 1 ? 15 : 31);
+    int level = (lvl_bits == 0) ? Z_DEFAULT_COMPRESSION : (int)lvl_bits;
+
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, level, Z_DEFLATED, wbits, 8, Z_DEFAULT_STRATEGY) != Z_OK) return 0;
+
+    size_t in_len = (size_t)len;
+    size_t out_cap = (size_t)deflateBound(&zs, (uLong)in_len);
+    if (out_cap < 64) out_cap = 64;
+    uint8_t *out = (uint8_t *)malloc(out_cap);
+    if (!out) { deflateEnd(&zs); return 0; }
+
+    static const uint8_t empty_byte = 0;
+    const uint8_t *src = in_len > 0 ? (const uint8_t *)(uintptr_t)ptr : &empty_byte;
+    zs.next_in = (Bytef *)src;
+    zs.avail_in = 0;
+
+    const size_t max_chunk = (size_t)1u << 30;
+    size_t in_off = 0, out_len = 0;
+    int ok = 0;
+    for (;;) {
+        if (zs.avail_in == 0 && in_off < in_len) {
+            size_t chunk = in_len - in_off;
+            if (chunk > max_chunk) chunk = max_chunk;
+            zs.next_in = (Bytef *)(src + in_off);
+            zs.avail_in = (uInt)chunk;
+            in_off += chunk;
+        }
+        int flush = (in_off == in_len) ? Z_FINISH : Z_NO_FLUSH;
+        if (out_len == out_cap) {
+            if (out_cap > ((size_t)-1) / 2) { ok = 0; break; }
+            size_t nc = out_cap * 2;
+            uint8_t *nb = (uint8_t *)realloc(out, nc);
+            if (!nb) { ok = 0; break; }
+            out = nb;
+            out_cap = nc;
+        }
+        size_t avail = out_cap - out_len;
+        if (avail > max_chunk) avail = max_chunk;
+        zs.next_out = (Bytef *)(out + out_len);
+        zs.avail_out = (uInt)avail;
+        int rc = deflate(&zs, flush);
+        out_len += avail - (size_t)zs.avail_out;
+        if (rc == Z_STREAM_END) { ok = 1; break; }
+        if (rc == Z_OK || (rc == Z_BUF_ERROR && zs.avail_out == 0)) continue;
+        ok = 0; break;
+    }
+    deflateEnd(&zs);
+    if (!ok) { free(out); return 0; }
+
+    UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
+    if (!ub) { free(out); return 0; }
+    ub->data = out; ub->len = out_len; ub->cap = out_cap; ub->is_mmap = 0;
+    __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, out_cap, 1);
+    return (int64_t)(uintptr_t)ub;
+}
+int64_t __ultra_mem_decompress(int64_t ptr, int64_t len, int64_t mode) {
+    if (!ptr || len <= 0 || (mode & ~0xFFLL) != 0) return 0;
+    int64_t fmt = mode & 0xFLL;
+    if (fmt > 2) return 0;
+    int wbits = (fmt == 0) ? -15 : (fmt == 1 ? 15 : 31);
+
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit2(&zs, wbits) != Z_OK) return 0;
+
+    size_t in_len = (size_t)len;
+    size_t out_cap = in_len < ((size_t)1u << 24) ? in_len * 2 : in_len;
+    if (out_cap < 64) out_cap = 64;
+    uint8_t *out = (uint8_t *)malloc(out_cap);
+    if (!out) { inflateEnd(&zs); return 0; }
+
+    const uint8_t *src = (const uint8_t *)(uintptr_t)ptr;
+    const size_t max_chunk = (size_t)1u << 30;
+    size_t in_off = 0, out_len = 0;
+    int ok = 0;
+    for (;;) {
+        if (zs.avail_in == 0 && in_off < in_len) {
+            size_t chunk = in_len - in_off;
+            if (chunk > max_chunk) chunk = max_chunk;
+            zs.next_in = (Bytef *)(src + in_off);
+            zs.avail_in = (uInt)chunk;
+            in_off += chunk;
+        }
+        if (out_len == out_cap) {
+            if (out_cap > ((size_t)-1) / 2) { ok = 0; break; }
+            size_t nc = out_cap * 2;
+            uint8_t *nb = (uint8_t *)realloc(out, nc);
+            if (!nb) { ok = 0; break; }
+            out = nb;
+            out_cap = nc;
+        }
+        size_t avail = out_cap - out_len;
+        if (avail > max_chunk) avail = max_chunk;
+        zs.next_out = (Bytef *)(out + out_len);
+        zs.avail_out = (uInt)avail;
+        int rc = inflate(&zs, Z_NO_FLUSH);
+        out_len += avail - (size_t)zs.avail_out;
+        if (rc == Z_STREAM_END) {
+            if (in_off < in_len || zs.avail_in > 0) {
+                if (fmt == 2) {
+                    if (inflateReset(&zs) != Z_OK) { ok = 0; break; }
+                    continue;
+                }
+                ok = 0; break;
+            }
+            ok = 1; break;
+        }
+        if (rc == Z_OK) {
+            if (zs.avail_in == 0 && in_off == in_len && zs.avail_out > 0) {
+                ok = 0; break;
+            }
+            continue;
+        }
+        if (rc == Z_BUF_ERROR && zs.avail_out == 0) continue;
+        ok = 0; break;
+    }
+    inflateEnd(&zs);
+    if (!ok) { free(out); return 0; }
+
+    UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
+    if (!ub) { free(out); return 0; }
+    ub->data = out; ub->len = out_len; ub->cap = out_cap; ub->is_mmap = 0;
+    __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, out_cap, 1);
     return (int64_t)(uintptr_t)ub;
 }
 void __ultra_mem_copy(int64_t dst, int64_t src, int64_t len) {

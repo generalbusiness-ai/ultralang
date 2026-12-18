@@ -1029,6 +1029,22 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::MemSha256 { ptr, len } => {
             format!("mem_sha256 {} {}", fmt_io_arg(ptr), fmt_io_arg(len))
         }
+        IoExpr::MemCompress { ptr, len, mode } => {
+            format!(
+                "mem_compress {} {} {}",
+                fmt_io_arg(ptr),
+                fmt_io_arg(len),
+                fmt_io_arg(mode)
+            )
+        }
+        IoExpr::MemDecompress { ptr, len, mode } => {
+            format!(
+                "mem_decompress {} {} {}",
+                fmt_io_arg(ptr),
+                fmt_io_arg(len),
+                fmt_io_arg(mode)
+            )
+        }
         IoExpr::BytesNew { cap } => format!("bytes_new {}", fmt_io_arg(cap)),
         IoExpr::BytesPtr { buf } => format!("bytes_ptr {}", fmt_io_arg(buf)),
         IoExpr::BytesLen { buf } => format!("bytes_len {}", fmt_io_arg(buf)),

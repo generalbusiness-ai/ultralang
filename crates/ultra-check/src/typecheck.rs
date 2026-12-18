@@ -304,6 +304,8 @@ fn check_io_expr_vars(
         IoExpr::MemFindU8 { ptr, len, byte }
         | IoExpr::MemCountU8 { ptr, len, byte }
         | IoExpr::MemCrc32 { ptr, len, seed: byte }
+        | IoExpr::MemCompress { ptr, len, mode: byte }
+        | IoExpr::MemDecompress { ptr, len, mode: byte }
         | IoExpr::ReCompile { pat_ptr: ptr, pat_len: len, flags: byte }
         | IoExpr::ReMatch { re: byte, ptr, len }
         | IoExpr::ReFind { re: byte, ptr, len } => {
@@ -746,6 +748,8 @@ fn check_io_expr(
         | IoExpr::MemHash { .. }
         | IoExpr::MemCrc32 { .. }
         | IoExpr::MemSha256 { .. }
+        | IoExpr::MemCompress { .. }
+        | IoExpr::MemDecompress { .. }
         | IoExpr::BytesNew { .. }
         | IoExpr::BytesPtr { .. }
         | IoExpr::BytesLen { .. }

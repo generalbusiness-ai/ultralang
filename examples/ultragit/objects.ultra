@@ -1,0 +1,640 @@
+# Object store, refs, index, tree & commit serialization for `examples/ultragit`.
+# 100% pure UltraLang `ext:0` — ZERO `extern`!
+
+io ug_flush (cfg:RepoCfg)
+  out = cfg.out
+  n = bytes_len out
+  if n > 0
+    io_write 1 (bytes_ptr out) n
+    bytes_clear out
+  end
+  0
+
+io ug_maybe_flush (cfg:RepoCfg)
+  if (bytes_len cfg.out) >= 65536
+    ug_flush cfg
+  end
+  0
+
+io ug_mark_err (cfg:RepoCfg)
+  cfg.had_err = 1
+  ph = reg_get phase
+  if ph >= 1 && ph <= 3
+    RECORD_ERR
+  end
+  0
+
+io ug_err (cfg:RepoCfg, msg_p, msg_l)
+  io_write 2 "ultragit: "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  ug_mark_err cfg
+  0
+
+io ug_err2 (cfg:RepoCfg, a_p, a_l, b_p, b_l)
+  io_write 2 "ultragit: "
+  io_write 2 a_p a_l
+  io_write 2 b_p b_l
+  io_write 2 "\n"
+  ug_mark_err cfg
+  0
+
+io ug_err3 (cfg:RepoCfg, a_p, a_l, b_p, b_l, c_p, c_l)
+  io_write 2 "ultragit: "
+  io_write 2 a_p a_l
+  io_write 2 b_p b_l
+  io_write 2 c_p c_l
+  io_write 2 "\n"
+  ug_mark_err cfg
+  0
+
+io ug_starts_with (s, n, pre, plen) -> i64
+  if n < plen; return 0; end
+  mem_eq s pre plen
+
+io ug_hex_val (c) -> i64
+  if c >= '0' && c <= '9'; return c - '0'; end
+  if c >= 'a' && c <= 'f'; return c - 'a' + 10; end
+  if c >= 'A' && c <= 'F'; return c - 'A' + 10; end
+  -1
+
+io ug_is_lower_hex (p, n) -> i64
+  if n <= 0; return 0; end
+  for i 0 n
+    c = ptr_read_u8 p i
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
+      return 0
+    end
+  end
+  1
+
+io ug_is_hex (p, n) -> i64
+  if n <= 0; return 0; end
+  for i 0 n
+    if (ug_hex_val (ptr_read_u8 p i)) < 0
+      return 0
+    end
+  end
+  1
+
+io ug_lower_hex_push (dst, p, n)
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c >= 'A' && c <= 'F'; c += 32; end
+    bytes_push_u8 dst c
+  end
+  0
+
+io ug_parse_uint (p, n) -> i64
+  if n <= 0; return -1; end
+  acc = 0
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'; return -1; end
+    acc = acc * 10 + (c - '0')
+  end
+  acc
+
+io ug_trim_len (p, n) -> i64
+  e = n
+  while e > 0
+    c = ptr_read_u8 p (e - 1)
+    if c == '\n' || c == '\r'
+      e -= 1
+    else
+      break
+    end
+  end
+  e
+
+# Returns length of parent directory prefix (index of last '/'), or 0 if no '/'.
+io ug_parent_len (p, n) -> i64
+  i = n - 1
+  while i >= 0
+    if (ptr_read_u8 p i) == '/'
+      return i
+    end
+    i -= 1
+  end
+  0
+
+# Normalize a relative working-tree path into `dst`.
+# Returns: 0 = normal relative path, 1 = repo root ("."), -1 = invalid path.
+io ug_norm_path (dst, p, n) -> i64
+  bytes_clear dst
+  if n <= 0; return -1; end
+  if (ptr_read_u8 p 0) == '/'; return -1; end
+  # Strip leading "./" repeatedly
+  s = 0
+  while s + 1 < n && (ptr_read_u8 p s) == '.' && (ptr_read_u8 p (s + 1)) == '/'
+    s += 2
+    while s < n && (ptr_read_u8 p s) == '/'; s += 1; end
+  end
+  # Strip trailing '/'
+  e = n
+  while e > s && (ptr_read_u8 p (e - 1)) == '/'
+    e -= 1
+  end
+  if s >= e || (e - s == 1 && (ptr_read_u8 p s) == '.')
+    return 1
+  end
+  # Split on '/' and validate segments
+  i = s
+  first = 1
+  while i < e
+    while i < e && (ptr_read_u8 p i) == '/'; i += 1; end
+    if i >= e; break; end
+    seg_s = i
+    while i < e && (ptr_read_u8 p i) != '/'; i += 1; end
+    seg_l = i - seg_s
+    if seg_l == 1 && (ptr_read_u8 p seg_s) == '.'
+      continue
+    end
+    if seg_l == 2 && (ptr_read_u8 p seg_s) == '.' && (ptr_read_u8 p (seg_s + 1)) == '.'
+      return -1
+    end
+    if (str_eq (p + seg_s) seg_l ".ultragit") != 0
+      return -1
+    end
+    if first == 0; bytes_push_u8 dst '/'; end
+    bytes_push dst (p + seg_s) seg_l
+    first = 0
+  end
+  if (bytes_len dst) == 0; return 1; end
+  0
+
+# Validate branch/tag name (non-empty, no leading '-', no '..', no whitespace, no control chars).
+io ug_valid_ref_name (p, n) -> i64
+  if n <= 0; return 0; end
+  if (ptr_read_u8 p 0) == '-' || (ptr_read_u8 p 0) == '/' || (ptr_read_u8 p 0) == '.'
+    return 0
+  end
+  if (ptr_read_u8 p (n - 1)) == '/' || (ptr_read_u8 p (n - 1)) == '.'
+    return 0
+  end
+  prev = 0
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c <= 32 || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\'
+      return 0
+    end
+    if c == '.' && prev == '.'; return 0; end
+    if c == '/' && prev == '/'; return 0; end
+    prev = c
+  end
+  1
+
+# Atomic write via unique temp file in same directory + POSIX `path_rename`.
+io ug_write_atomic (path_p, path_l, data_p, data_l) -> i64
+  tmp = bytes_new (path_l + 32)
+  bytes_push tmp path_p path_l
+  bytes_push tmp ".tmp."
+  ts = clock_ns
+  bytes_push_i64 tmp ts
+  rc = file_write (bytes_ptr tmp) (bytes_len tmp) data_p data_l
+  if rc < 0
+    path_remove tmp
+    return -1
+  end
+  rc = path_rename (bytes_ptr tmp) (bytes_len tmp) path_p path_l
+  if rc < 0
+    path_remove tmp
+    return -1
+  end
+  0
+
+# Check if `.ultragit` exists as a directory in CWD.
+io ug_repo_exists () -> i64
+  if (path_stat ".ultragit") == -2 && (path_stat ".ultragit/HEAD") >= 0 then 1 else 0 end
+
+# Ensure `.ultragit/objects/<2hex>` exists using 256-entry cache in `cfg.fanout_cache`.
+io ug_ensure_fanout (cfg:RepoCfg, oid_p) -> i64
+  hi = ug_hex_val (ptr_read_u8 oid_p 0)
+  lo = ug_hex_val (ptr_read_u8 oid_p 1)
+  if hi < 0 || lo < 0; return -1; end
+  idx = (hi << 4) | lo
+  fc:vec = cfg.fanout_cache
+  if fc[idx] != 0; return 0; end
+  dp = bytes_new 32
+  bytes_push dp ".ultragit/objects/"
+  bytes_push dp oid_p 2
+  rc = dir_create dp
+  if rc < 0; return -1; end
+  fc[idx] = 1
+  0
+
+# Build `.ultragit/objects/<2>/<62>` path into `dst`.
+io ug_obj_path (dst, oid_p)
+  bytes_clear dst
+  bytes_push dst ".ultragit/objects/"
+  bytes_push dst oid_p 2
+  bytes_push_u8 dst '/'
+  bytes_push dst (oid_p + 2) 62
+  0
+
+# Hash and optionally store an object with Git-style header `"<type> <len>\0<data>"`.
+# Returns 64-byte hex `bytes` handle, or `0` on write error.
+io ug_write_object (cfg:RepoCfg, type_p, type_l, data_p, data_l, write_disk) -> i64
+  sc = cfg.scratch
+  bytes_clear sc
+  bytes_push sc type_p type_l
+  bytes_push_u8 sc ' '
+  bytes_push_i64 sc data_l
+  bytes_push_u8 sc 0
+  if data_l > 0
+    bytes_push sc data_p data_l
+  end
+  oid = mem_sha256 sc
+  if write_disk != 0
+    pb = cfg.pbuf
+    ug_obj_path pb (bytes_ptr oid)
+    # Deduplicate: skip write if content-addressed object already exists on disk!
+    if (path_stat pb) < 0
+      if (ug_ensure_fanout cfg (bytes_ptr oid)) < 0
+        return 0
+      end
+      rc = file_write pb sc
+      if rc < 0
+        return 0
+      end
+    end
+  end
+  oid
+
+# Hash (and optionally store) one working-tree file as a blob object.
+# Dedicated `io` frame so `file_read` (`mmap`) auto-reclaims immediately on return!
+io ug_hash_file_blob (cfg:RepoCfg, path_p, path_l, write_disk) -> i64
+  fb = file_read path_p path_l
+  if fb == 0; return 0; end
+  ug_write_object cfg "blob" 4 (bytes_ptr fb) (bytes_len fb) write_disk
+
+# Read raw object bytes from `.ultragit/objects/<2>/<62>`. Returns `bytes` handle or `0`.
+io ug_read_object (oid_p) -> i64
+  pb = bytes_new 96
+  ug_obj_path pb oid_p
+  file_read pb
+
+# Parse object header `"<type> <size>\0<body>"`.
+# Validates type is blob|tree|commit and declared size matches actual body length.
+# Returns offset to body (`nul + 1`) on success, or `-1` if corrupt.
+io ug_parse_obj_header (raw_p, raw_l) -> i64
+  nul = mem_find_u8 raw_p raw_l 0
+  if nul < 3; return -1; end
+  sp = mem_find_u8 raw_p nul ' '
+  if sp < 1 || sp + 1 >= nul; return -1; end
+  ok_ty = (str_eq raw_p sp "blob") | (str_eq raw_p sp "tree") | (str_eq raw_p sp "commit")
+  if ok_ty == 0; return -1; end
+  decl_sz = ug_parse_uint (raw_p + sp + 1) (nul - sp - 1)
+  if decl_sz < 0; return -1; end
+  body_len = raw_l - (nul + 1)
+  if decl_sz != body_len; return -1; end
+  nul + 1
+
+# Resolve a full 64-hex OID or unique >=4-hex prefix into `out_oid` (bytes handle).
+# Returns: 1 = resolved, 0 = not found, -2 = ambiguous prefix.
+io ug_resolve_oid_prefix (pfx_p, pfx_l, out_oid) -> i64
+  if pfx_l < 4 || pfx_l > 64; return 0; end
+  if (ug_is_hex pfx_p pfx_l) == 0; return 0; end
+  lo = bytes_new 64
+  ug_lower_hex_push lo pfx_p pfx_l
+  lp = bytes_ptr lo
+  if pfx_l == 64
+    pb = bytes_new 96
+    ug_obj_path pb lp
+    if (path_stat pb) >= 0
+      bytes_clear out_oid
+      bytes_push out_oid lp 64
+      return 1
+    end
+    return 0
+  end
+  # Prefix lookup inside `.ultragit/objects/<2hex>`
+  dirp = bytes_new 32
+  bytes_push dirp ".ultragit/objects/"
+  bytes_push dirp lp 2
+  entries = dir_list_typed dirp
+  if entries == 0; return 0; end
+  rem_p = lp + 2
+  rem_l = pfx_l - 2
+  matches = 0
+  found_rest = bytes_new 64
+  for_lines elp ell in entries
+    if ell < 3; continue; end
+    kind = ptr_read_u8 elp 0
+    if kind != 'f' && kind != '?'; continue; end
+    np = elp + 2
+    nl = ell - 2
+    if nl != 62; continue; end
+    if (ug_is_lower_hex np 62) == 0; continue; end
+    if rem_l == 0 || (mem_eq np rem_p rem_l) != 0
+      matches += 1
+      if matches == 1
+        bytes_clear found_rest
+        bytes_push found_rest np 62
+      else
+        return -2
+      end
+    end
+  end
+  if matches == 1
+    bytes_clear out_oid
+    bytes_push out_oid lp 2
+    bytes_push out_oid found_rest
+    return 1
+  end
+  0
+
+# Read `.ultragit/HEAD` trimmed of trailing `\r`/`\n` into `out`. Returns 1 ok, 0 err.
+io ug_read_head (out) -> i64
+  hb = file_read ".ultragit/HEAD"
+  if hb == 0; return 0; end
+  hp = bytes_ptr hb
+  hl = ug_trim_len hp (bytes_len hb)
+  bytes_clear out
+  if hl > 0; bytes_push out hp hl; end
+  1
+
+# Extract current branch name into `out_branch` if HEAD is `ref: refs/heads/<branch>`.
+# Returns 1 if on a branch, 0 if detached or error.
+io ug_current_branch (out_branch) -> i64
+  hd = bytes_new 128
+  if (ug_read_head hd) == 0; return 0; end
+  hp = bytes_ptr hd
+  hl = bytes_len hd
+  if hl > 16 && (ug_starts_with hp hl "ref: refs/heads/" 16) != 0
+    bytes_clear out_branch
+    bytes_push out_branch (hp + 16) (hl - 16)
+    return 1
+  end
+  0
+
+# Read a 64-hex OID from a ref file at `path_p[0..path_l]` into `out_oid`.
+# Returns 1 if valid OID found, 0 if file missing or invalid.
+io ug_read_ref_oid (path_p, path_l, out_oid) -> i64
+  rb = file_read path_p path_l
+  if rb == 0; return 0; end
+  rp = bytes_ptr rb
+  rl = ug_trim_len rp (bytes_len rb)
+  if rl != 64 || (ug_is_hex rp 64) == 0; return 0; end
+  bytes_clear out_oid
+  ug_lower_hex_push out_oid rp 64
+  1
+
+# Resolve HEAD to its 64-hex commit OID in `out_oid`.
+# Returns: 1 = resolved, 0 = unborn branch (no commits yet), -1 = corrupt/missing HEAD.
+io ug_resolve_head_oid (out_oid) -> i64
+  hd = bytes_new 128
+  if (ug_read_head hd) == 0; return -1; end
+  hp = bytes_ptr hd
+  hl = bytes_len hd
+  if hl > 5 && (ug_starts_with hp hl "ref: " 5) != 0
+    rp = bytes_new 160
+    bytes_push rp ".ultragit/"
+    bytes_push rp (hp + 5) (hl - 5)
+    if (ug_read_ref_oid (bytes_ptr rp) (bytes_len rp) out_oid) != 0
+      return 1
+    end
+    return 0
+  end
+  if hl == 64 && (ug_is_hex hp 64) != 0
+    bytes_clear out_oid
+    ug_lower_hex_push out_oid hp 64
+    return 1
+  end
+  -1
+
+# Resolve any rev (`HEAD`, `refs/...`, branch, tag, full OID, or unique >=4-hex prefix).
+# Returns: 1 = resolved, 0 = not found, -2 = ambiguous prefix.
+io ug_resolve_rev (rev_p, rev_l, out_oid) -> i64
+  if rev_l <= 0; return 0; end
+  if (str_eq rev_p rev_l "HEAD") != 0
+    rc = ug_resolve_head_oid out_oid
+    return if rc == 1 then 1 else 0 end
+  end
+  pb = bytes_new (rev_l + 32)
+  if (ug_starts_with rev_p rev_l "refs/" 5) != 0
+    bytes_push pb ".ultragit/"
+    bytes_push pb rev_p rev_l
+    if (ug_read_ref_oid (bytes_ptr pb) (bytes_len pb) out_oid) != 0
+      return 1
+    end
+  end
+  bytes_clear pb
+  bytes_push pb ".ultragit/refs/heads/"
+  bytes_push pb rev_p rev_l
+  if (ug_read_ref_oid (bytes_ptr pb) (bytes_len pb) out_oid) != 0
+    return 1
+  end
+  bytes_clear pb
+  bytes_push pb ".ultragit/refs/tags/"
+  bytes_push pb rev_p rev_l
+  if (ug_read_ref_oid (bytes_ptr pb) (bytes_len pb) out_oid) != 0
+    return 1
+  end
+  ug_resolve_oid_prefix rev_p rev_l out_oid
+
+# Atomically update `.ultragit/<ref_rel>` with `<64-hex>\n`.
+io ug_update_ref_atomic (ref_rel_p, ref_rel_l, oid_p) -> i64
+  full = bytes_new (ref_rel_l + 16)
+  bytes_push full ".ultragit/"
+  bytes_push full ref_rel_p ref_rel_l
+  fp = bytes_ptr full
+  fl = bytes_len full
+  pl = ug_parent_len fp fl
+  if pl > 0
+    if (dir_create fp pl) < 0; return -1; end
+  end
+  val = bytes_new 68
+  bytes_push val oid_p 64
+  bytes_push_u8 val '\n'
+  ug_write_atomic fp fl (bytes_ptr val) (bytes_len val)
+
+# Atomically write symbolic HEAD `ref: refs/heads/<branch>\n`.
+io ug_write_head_sym (br_p, br_l) -> i64
+  val = bytes_new (br_l + 24)
+  bytes_push val "ref: refs/heads/"
+  bytes_push val br_p br_l
+  bytes_push_u8 val '\n'
+  ug_write_atomic ".ultragit/HEAD" 14 (bytes_ptr val) (bytes_len val)
+
+# Atomically write detached HEAD `<64-hex>\n`.
+io ug_write_head_detached (oid_p) -> i64
+  val = bytes_new 68
+  bytes_push val oid_p 64
+  bytes_push_u8 val '\n'
+  ug_write_atomic ".ultragit/HEAD" 14 (bytes_ptr val) (bytes_len val)
+
+# Load `.ultragit/index` into `idx_map` (key = path, val = 64-byte hex OID).
+io ug_load_index (idx_map) -> i64
+  ib = file_read ".ultragit/index"
+  if ib == 0; return 0; end
+  for_lines lp ll in ib
+    n = ug_trim_len lp ll
+    if n >= 66 && (ptr_read_u8 lp 64) == ' ' && (ug_is_lower_hex lp 64) != 0
+      map_set idx_map (lp + 65) (n - 65) lp 64
+    end
+  end
+  0
+
+# Save `idx_map` sorted ascending by path to `.ultragit/index` atomically via `path_rename`.
+io ug_save_index (idx_map) -> i64
+  map_sort idx_map 0
+  cnt = map_len idx_map
+  out = bytes_new (cnt * 96 + 64)
+  for i 0 cnt
+    vp = map_val_ptr idx_map i
+    vl = map_val_len idx_map i
+    kp = map_key_ptr idx_map i
+    kl = map_key_len idx_map i
+    if vl == 64 && kl > 0
+      bytes_push out vp 64
+      bytes_push_u8 out ' '
+      bytes_push out kp kl
+      bytes_push_u8 out '\n'
+    end
+  end
+  ug_write_atomic ".ultragit/index" 15 (bytes_ptr out) (bytes_len out)
+
+# Build deterministic canonical tree object from `idx_map` (sorted ascending by path).
+# Format per line: `100644 blob <64-hex>\t<path>\n`
+# Returns 64-byte tree OID `bytes` handle, or `0` on write error.
+io ug_build_tree (cfg:RepoCfg, idx_map, write_disk) -> i64
+  map_sort idx_map 0
+  cnt = map_len idx_map
+  body = bytes_new (cnt * 112 + 64)
+  for i 0 cnt
+    vp = map_val_ptr idx_map i
+    vl = map_val_len idx_map i
+    kp = map_key_ptr idx_map i
+    kl = map_key_len idx_map i
+    if vl == 64 && kl > 0
+      bytes_push body "100644 blob "
+      bytes_push body vp 64
+      bytes_push_u8 body '\t'
+      bytes_push body kp kl
+      bytes_push_u8 body '\n'
+    end
+  end
+  ug_write_object cfg "tree" 4 (bytes_ptr body) (bytes_len body) write_disk
+
+# Load a tree object into `out_map` (key = path, val = 64-byte hex OID).
+# Returns 0 on success, -1 on missing/corrupt tree.
+io ug_load_tree (tree_oid_p, out_map) -> i64
+  raw = ug_read_object tree_oid_p
+  if raw == 0; return -1; end
+  rp = bytes_ptr raw
+  rl = bytes_len raw
+  boff = ug_parse_obj_header rp rl
+  if boff < 0; return -1; end
+  sp = mem_find_u8 rp boff ' '
+  if (str_eq rp sp "tree") == 0; return -1; end
+  bp = rp + boff
+  bl = rl - boff
+  for_lines lp ll in bp bl
+    if ll == 0; continue; end
+    tab = mem_find_u8 lp ll '\t'
+    if tab >= 64 && tab + 1 < ll
+      oid_p = lp + tab - 64
+      path_p = lp + tab + 1
+      path_l = ll - tab - 1
+      if (ug_is_lower_hex oid_p 64) != 0
+        map_set out_map path_p path_l oid_p 64
+      end
+    end
+  end
+  0
+
+# Extract header field value (e.g. "tree ", "parent ", "author ") from commit body.
+# Returns 1 if found (written to `out_val`), 0 if absent.
+io ug_commit_field (bp, bl, key_p, key_l, out_val) -> i64
+  pos = 0
+  while pos < bl
+    nl = mem_find_u8 (bp + pos) (bl - pos) '\n'
+    ll = if nl < 0 then (bl - pos) else nl end
+    if ll == 0; break; end
+    if ll > key_l && (mem_eq (bp + pos) key_p key_l) != 0
+      bytes_clear out_val
+      bytes_push out_val (bp + pos + key_l) (ll - key_l)
+      return 1
+    end
+    if nl < 0; break; end
+    pos = pos + nl + 1
+  end
+  0
+
+# Find byte offset of commit message inside commit body (after first blank line).
+io ug_commit_msg_off (bp, bl) -> i64
+  pos = 0
+  while pos < bl
+    nl = mem_find_u8 (bp + pos) (bl - pos) '\n'
+    if nl < 0; return bl; end
+    if nl == 0; return pos + 1; end
+    pos = pos + nl + 1
+  end
+  bl
+
+# Load commit's tree into `out_map`. Returns 0 on success, -1 on error.
+io ug_load_commit_tree (commit_oid_p, out_map) -> i64
+  raw = ug_read_object commit_oid_p
+  if raw == 0; return -1; end
+  rp = bytes_ptr raw
+  rl = bytes_len raw
+  boff = ug_parse_obj_header rp rl
+  if boff < 0; return -1; end
+  sp = mem_find_u8 rp boff ' '
+  if (str_eq rp sp "commit") == 0; return -1; end
+  toid = bytes_new 64
+  if (ug_commit_field (rp + boff) (rl - boff) "tree " 5 toid) == 0
+    return -1
+  end
+  if (bytes_len toid) != 64; return -1; end
+  ug_load_tree (bytes_ptr toid) out_map
+
+# Load HEAD commit's tree into `out_map` (empty if unborn HEAD).
+# Returns: 1 = loaded HEAD tree, 0 = unborn HEAD, -1 = error.
+io ug_load_head_tree (out_map) -> i64
+  hoid = bytes_new 64
+  rc = ug_resolve_head_oid hoid
+  if rc == 0; return 0; end
+  if rc < 0; return -1; end
+  if (ug_load_commit_tree (bytes_ptr hoid) out_map) < 0
+    return -1
+  end
+  1
+
+# Recursively collect all regular files under `dir_p[0..dir_l]` (or repo root when `dir_l == 0`)
+# using zero-`lstat` `dir_list_typed`, skipping `.ultragit`.
+io ug_walk_worktree (files_map, dir_p, dir_l) -> i64
+  list_p = if dir_l == 0 then "." else dir_p end
+  list_l = if dir_l == 0 then 1 else dir_l end
+  entries = dir_list_typed list_p list_l
+  if entries == 0; return -1; end
+  child = bytes_new (dir_l + 64)
+  for_lines lp ll in entries
+    if ll < 3; continue; end
+    kind = ptr_read_u8 lp 0
+    np = lp + 2
+    nl = ll - 2
+    if (str_eq np nl ".ultragit") != 0; continue; end
+    bytes_clear child
+    if dir_l > 0
+      bytes_push child dir_p dir_l
+      bytes_push_u8 child '/'
+    end
+    bytes_push child np nl
+    cp = bytes_ptr child
+    cl = bytes_len child
+    if kind == 'f'
+      map_set_i64 files_map cp cl 1
+    elif kind == 'd'
+      ug_walk_worktree files_map cp cl
+    elif kind == '?'
+      st = path_stat cp cl
+      if st == -2
+        ug_walk_worktree files_map cp cl
+      elif st >= 0
+        map_set_i64 files_map cp cl 1
+      end
+    end
+  end
+  0

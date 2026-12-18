@@ -4008,3 +4008,200 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v033_portable_mem_compress_decompress() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v033_zlib_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+io compress_helper (buf)
+  # Returned bytes handle must survive frame-scoped arena reclamation!
+  mem_compress buf
+
+io decompress_helper (buf)
+  # Returned bytes handle must survive frame-scoped arena reclamation!
+  mem_decompress buf
+
+io main ()
+  # 1. All 3 formats roundtrip: raw DEFLATE (0), zlib (1), gzip default (2) + levels 1 & 9
+  c_raw = mem_compress "hello raw deflate!" 0
+  d_raw = mem_decompress (bytes_ptr c_raw) (bytes_len c_raw) 0
+  raw_ok = (c_raw != 0) && (d_raw != 0) && (str_eq (bytes_ptr d_raw) (bytes_len d_raw) "hello raw deflate!") != 0
+
+  c_zlib = mem_compress "hello zlib stream!" 1
+  d_zlib = mem_decompress (bytes_ptr c_zlib) (bytes_len c_zlib) 1
+  zlib_ok = (c_zlib != 0) && (d_zlib != 0) && (ptr_read_u8 (bytes_ptr c_zlib) 0 == 120) && (str_eq (bytes_ptr d_zlib) (bytes_len d_zlib) "hello zlib stream!") != 0
+
+  c_gz = mem_compress "hello gzip default!"
+  d_gz = mem_decompress c_gz
+  gz_magic = (ptr_read_u8 (bytes_ptr c_gz) 0 == 31) && (ptr_read_u8 (bytes_ptr c_gz) 1 == 139)
+  gz_ok = (c_gz != 0) && (d_gz != 0) && gz_magic && (str_eq (bytes_ptr d_gz) (bytes_len d_gz) "hello gzip default!") != 0
+
+  # Level 1 (fast) and level 9 (best) via bits 4..8: 2 | (lvl << 4)
+  m_fast = 2 | (1 << 4)
+  m_best = 2 | (9 << 4)
+  c_fast = mem_compress "level test payload level test payload" m_fast
+  d_fast = mem_decompress c_fast
+  c_best = mem_compress "level test payload level test payload" m_best
+  d_best = mem_decompress (bytes_ptr c_best) (bytes_len c_best) m_best
+  lvl_ok = (c_fast != 0) && (d_fast != 0) && (str_eq (bytes_ptr d_fast) (bytes_len d_fast) "level test payload level test payload") != 0
+  lvl_ok = lvl_ok && (c_best != 0) && (d_best != 0) && (str_eq (bytes_ptr d_best) (bytes_len d_best) "level test payload level test payload") != 0
+
+  # 2. Empty input across all 3 formats (valid non-zero handle with bytes_len == 0 after decompress)
+  e_raw_c = mem_compress "" 0
+  e_raw_d = mem_decompress (bytes_ptr e_raw_c) (bytes_len e_raw_c) 0
+  e_zl_c = mem_compress "" 1
+  e_zl_d = mem_decompress (bytes_ptr e_zl_c) (bytes_len e_zl_c) 1
+  e_gz_c = mem_compress ""
+  e_gz_d = mem_decompress e_gz_c
+  empty_ok = (e_raw_c != 0) && (bytes_len e_raw_c > 0) && (e_raw_d != 0) && (bytes_len e_raw_d == 0)
+  empty_ok = empty_ok && (e_zl_c != 0) && (bytes_len e_zl_c > 0) && (e_zl_d != 0) && (bytes_len e_zl_d == 0)
+  empty_ok = empty_ok && (e_gz_c != 0) && (bytes_len e_gz_c > 0) && (e_gz_d != 0) && (bytes_len e_gz_d == 0)
+
+  # 3. Large compressible payload (>64 KB = 80,000 bytes) verifying high compression ratio & exact roundtrip
+  big = bytes_new 81920
+  for i 0 2000
+    bytes_push big "ultralang-v0.33-portable-zlib-payload!!\n"
+  end
+  big_crc = mem_crc32 big
+  big_gz = mem_compress big
+  big_gz_d = mem_decompress big_gz
+  big_fast = mem_compress (bytes_ptr big) (bytes_len big) m_fast
+  big_best = mem_compress (bytes_ptr big) (bytes_len big) m_best
+  big_zl = mem_compress (bytes_ptr big) (bytes_len big) 1
+  big_zl_d = mem_decompress (bytes_ptr big_zl) (bytes_len big_zl) 1
+  big_raw = mem_compress (bytes_ptr big) (bytes_len big) 0
+  big_raw_d = mem_decompress (bytes_ptr big_raw) (bytes_len big_raw) 0
+
+  big_ok = (bytes_len big == 80000) && (big_gz != 0) && (bytes_len big_gz < 1024)
+  big_ok = big_ok && (big_gz_d != 0) && (bytes_len big_gz_d == 80000) && (mem_crc32 big_gz_d == big_crc)
+  big_ok = big_ok && (big_fast != 0) && (big_best != 0) && (bytes_len big_best <= bytes_len big_fast)
+  big_ok = big_ok && (big_zl != 0) && (bytes_len big_zl < 1024) && (big_zl_d != 0) && (bytes_len big_zl_d == 80000) && (mem_crc32 big_zl_d == big_crc)
+  big_ok = big_ok && (big_raw != 0) && (bytes_len big_raw < 1024) && (big_raw_d != 0) && (bytes_len big_raw_d == 80000) && (mem_crc32 big_raw_d == big_crc)
+
+  # 4. Multi-member gzip concatenation (RFC 1952)
+  mm = bytes_new 128
+  mm1 = mem_compress "part-one "
+  mm2 = mem_compress "part-two"
+  bytes_push mm mm1
+  bytes_push mm mm2
+  mm_d = mem_decompress mm
+  mm_ok = (mm_d != 0) && (str_eq (bytes_ptr mm_d) (bytes_len mm_d) "part-one part-two") != 0
+
+  # 5. Corrupt / truncated / wrong-format / empty / invalid-mode error handling -> must return 0
+  err_empty = mem_decompress ""
+  err_garbage = mem_decompress "definitely not a valid gzip stream"
+  err_trunc = mem_decompress (bytes_ptr c_gz) ((bytes_len c_gz) - 4) 2
+  # Flip a byte in the CRC/payload of a copy of c_gz
+  corrupt = bytes_new 64
+  bytes_push corrupt c_gz
+  last_off = (bytes_len corrupt) - 1
+  orig_b = ptr_read_u8 (bytes_ptr corrupt) last_off
+  ptr_write_u8 (bytes_ptr corrupt) last_off (orig_b ^ 255)
+  err_corrupt = mem_decompress corrupt
+  err_mismatch = mem_decompress (bytes_ptr c_gz) (bytes_len c_gz) 1
+  # Trailing garbage on zlib/raw deflate must fail
+  zl_trail = bytes_new 64
+  bytes_push zl_trail c_zlib
+  bytes_push zl_trail "JUNK"
+  err_trail = mem_decompress (bytes_ptr zl_trail) (bytes_len zl_trail) 1
+  err_bad_mode = mem_compress "abc" 3
+  err_bad_lvl = mem_compress "abc" (2 | (10 << 4))
+  err_ok = (err_empty == 0) && (err_garbage == 0) && (err_trunc == 0) && (err_corrupt == 0) && (err_mismatch == 0) && (err_trail == 0) && (err_bad_mode == 0) && (err_bad_lvl == 0)
+
+  # 6. Escaping helper returns (both compress and decompress survive frame reclamation)
+  msg = bytes_new 32
+  bytes_push msg "escaping-helper-payload-12345"
+  hc = compress_helper msg
+  hd = decompress_helper hc
+  esc_ok = (hc != 0) && (hd != 0) && (str_eq (bytes_ptr hd) (bytes_len hd) "escaping-helper-payload-12345") != 0
+
+  ok = raw_ok && zlib_ok && gz_ok && lvl_ok && empty_ok && big_ok && mm_ok && err_ok && esc_ok
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let src_path = tmp.join("zlib_test.ultra");
+    let exe_path = tmp.join("zlib_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. `ultra check`
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip (pull from AOT exe -> re-check -> re-run)
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "pulled re-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

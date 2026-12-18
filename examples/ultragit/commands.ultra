@@ -1,0 +1,1444 @@
+# Subcommand implementations for `examples/ultragit`.
+# 100% pure UltraLang `ext:0` — ZERO `extern`!
+
+# ---------- Shared helpers for commands ----------
+
+# Add one regular file to `idx_map` and write its blob object (deduplicated).
+# Dedicated `io` frame so `file_read` & `mem_sha256` auto-reclaim per file!
+io ug_add_one_file (cfg:RepoCfg, idx_map, fp, fl) -> i64
+  oid = ug_hash_file_blob cfg fp fl 1
+  if oid == 0
+    ug_err2 cfg "cannot read/store file: " 22 fp fl
+    return -1
+  end
+  map_set idx_map fp fl (bytes_ptr oid) 64
+  0
+
+# Check whether working-tree file `fp[0..fl]` has exact blob OID `exp_oid[0..64]`.
+# Dedicated `io` frame so `file_read` & `mem_sha256` auto-reclaim per file!
+io ug_file_matches_oid (cfg:RepoCfg, fp, fl, exp_oid) -> i64
+  oid = ug_hash_file_blob cfg fp fl 0
+  if oid == 0; return 0; end
+  mem_eq (bytes_ptr oid) exp_oid 64
+
+# Write blob body of `oid_p[0..64]` directly to working-tree path `fp[0..fl]`.
+# Dedicated `io` frame so `ug_read_object` auto-reclaims per file!
+io ug_write_blob_to_path (cfg:RepoCfg, oid_p, fp, fl) -> i64
+  raw = ug_read_object oid_p
+  if raw == 0
+    ug_err2 cfg "missing blob object for: " 25 fp fl
+    return -1
+  end
+  rp = bytes_ptr raw
+  rl = bytes_len raw
+  boff = ug_parse_obj_header rp rl
+  if boff < 0
+    ug_err2 cfg "corrupt blob object for: " 25 fp fl
+    return -1
+  end
+  rc = file_write fp fl (rp + boff) (rl - boff)
+  if rc < 0
+    ug_err2 cfg "cannot write file: " 19 fp fl
+    return -1
+  end
+  0
+
+# Remove empty parent directories of relative path `fp[0..fl]` up to repo root.
+io ug_prune_empty_parents (fp, fl)
+  cur_l = ug_parent_len fp fl
+  while cur_l > 0
+    if (str_eq fp cur_l ".ultragit") != 0; break; end
+    rc = path_remove fp cur_l
+    if rc < 0; break; end
+    cur_l = ug_parent_len fp cur_l
+  end
+  0
+
+# Recursively collect refs under `.ultragit/<base_rel>` into `out_map` (key = ref short name, val = 1).
+io ug_collect_refs (out_map, root_p, root_l, pfx_p, pfx_l)
+  dp = bytes_new (root_l + pfx_l + 4)
+  bytes_push dp root_p root_l
+  if pfx_l > 0
+    bytes_push_u8 dp '/'
+    bytes_push dp pfx_p pfx_l
+  end
+  entries = dir_list_typed dp
+  if entries == 0; return 0; end
+  child = bytes_new (pfx_l + 64)
+  for_lines lp ll in entries
+    if ll < 3; continue; end
+    kind = ptr_read_u8 lp 0
+    np = lp + 2
+    nl = ll - 2
+    if nl >= 4 && (ug_starts_with np nl ".tmp" 4) != 0; continue; end
+    bytes_clear child
+    if pfx_l > 0
+      bytes_push child pfx_p pfx_l
+      bytes_push_u8 child '/'
+    end
+    bytes_push child np nl
+    cp = bytes_ptr child
+    cl = bytes_len child
+    if kind == 'f'
+      map_set_i64 out_map cp cl 1
+    elif kind == 'd'
+      ug_collect_refs out_map root_p root_l cp cl
+    elif kind == '?'
+      full = bytes_new (root_l + cl + 4)
+      bytes_push full root_p root_l
+      bytes_push_u8 full '/'
+      bytes_push full cp cl
+      st = path_stat full
+      if st == -2
+        ug_collect_refs out_map root_p root_l cp cl
+      elif st >= 0
+        map_set_i64 out_map cp cl 1
+      end
+    end
+  end
+  0
+
+# ---------- 1. init [dir] ----------
+
+io cmd_init (cfg:RepoCfg, argc)
+  if argc > 2
+    ug_err cfg "usage: ultragit init [dir]" 26
+    return 0
+  end
+  base = bytes_new 128
+  if argc == 2
+    dp = arg_ptr 1
+    dl = arg_len 1
+    e = dl
+    while e > 1 && (ptr_read_u8 dp (e - 1)) == '/'; e -= 1; end
+    bytes_push base dp e
+    if e > 0 && (ptr_read_u8 dp (e - 1)) != '/'
+      bytes_push_u8 base '/'
+    end
+  end
+  bytes_push base ".ultragit"
+  bp = bytes_ptr base
+  bl = bytes_len base
+
+  head_p = bytes_new (bl + 8)
+  bytes_push head_p bp bl
+  bytes_push head_p "/HEAD"
+  already = if (path_stat head_p) >= 0 then 1 else 0 end
+
+  sub = bytes_new (bl + 24)
+  bytes_push sub bp bl; bytes_push sub "/objects"
+  if (dir_create sub) < 0
+    ug_err cfg "failed to create .ultragit/objects" 34
+    return 0
+  end
+  bytes_clear sub; bytes_push sub bp bl; bytes_push sub "/refs/heads"
+  if (dir_create sub) < 0
+    ug_err cfg "failed to create .ultragit/refs/heads" 37
+    return 0
+  end
+  bytes_clear sub; bytes_push sub bp bl; bytes_push sub "/refs/tags"
+  if (dir_create sub) < 0
+    ug_err cfg "failed to create .ultragit/refs/tags" 36
+    return 0
+  end
+
+  if already == 0
+    if (ug_write_atomic (bytes_ptr head_p) (bytes_len head_p) "ref: refs/heads/main\n" 21) < 0
+      ug_err cfg "failed to write HEAD" 20
+      return 0
+    end
+    bytes_push cfg.out "Initialized empty ultragit repository in "
+    bytes_push cfg.out bp bl
+    bytes_push cfg.out "/\n"
+  else
+    bytes_push cfg.out "Reinitialized existing ultragit repository in "
+    bytes_push cfg.out bp bl
+    bytes_push cfg.out "/\n"
+  end
+  0
+
+# ---------- 2. hash-object [-w] <file> ----------
+
+io cmd_hash_object (cfg:RepoCfg, argc)
+  write_obj = 0
+  file_p = 0
+  file_l = 0
+  i = 1
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if (str_eq ap al "-w") != 0
+      write_obj = 1
+    elif file_p == 0
+      file_p = ap
+      file_l = al
+    else
+      ug_err cfg "usage: ultragit hash-object [-w] <file>" 39
+      return 0
+    end
+    i += 1
+  end
+  if file_p == 0
+    ug_err cfg "usage: ultragit hash-object [-w] <file>" 39
+    return 0
+  end
+  if write_obj != 0 && (ug_repo_exists) == 0
+    ug_err cfg "not an ultragit repository (run 'ultragit init')" 48
+    return 0
+  end
+  oid = ug_hash_file_blob cfg file_p file_l write_obj
+  if oid == 0
+    ug_err2 cfg "cannot hash file: " 18 file_p file_l
+    return 0
+  end
+  bytes_push cfg.out oid
+  bytes_push_u8 cfg.out '\n'
+  0
+
+# ---------- 3. cat-file -t|-s|-p <oid> ----------
+
+io cmd_cat_file (cfg:RepoCfg, argc)
+  if argc != 3
+    ug_err cfg "usage: ultragit cat-file -t|-s|-p <oid>" 39
+    return 0
+  end
+  fp = arg_ptr 1; fl = arg_len 1
+  op = arg_ptr 2; ol = arg_len 2
+  mode = 0
+  if (str_eq fp fl "-t") != 0
+    mode = 1
+  elif (str_eq fp fl "-s") != 0
+    mode = 2
+  elif (str_eq fp fl "-p") != 0
+    mode = 3
+  else
+    ug_err2 cfg "unknown cat-file option: " 25 fp fl
+    return 0
+  end
+  oid = bytes_new 64
+  rc = ug_resolve_rev op ol oid
+  if rc == -2
+    ug_err2 cfg "ambiguous object prefix: " 25 op ol
+    return 0
+  elif rc <= 0
+    ug_err2 cfg "not a valid object name: " 25 op ol
+    return 0
+  end
+  raw = ug_read_object (bytes_ptr oid)
+  if raw == 0
+    ug_err2 cfg "object not found: " 18 (bytes_ptr oid) 64
+    return 0
+  end
+  rp = bytes_ptr raw
+  rl = bytes_len raw
+  boff = ug_parse_obj_header rp rl
+  if boff < 0
+    ug_err cfg "corrupt object header" 21
+    return 0
+  end
+  sp = mem_find_u8 rp boff ' '
+  if mode == 1
+    bytes_push cfg.out rp sp
+    bytes_push_u8 cfg.out '\n'
+  elif mode == 2
+    bytes_push_i64 cfg.out (rl - boff)
+    bytes_push_u8 cfg.out '\n'
+  else
+    ug_flush cfg
+    bl = rl - boff
+    if bl > 0
+      io_write 1 (rp + boff) bl
+    end
+  end
+  0
+
+# ---------- 4. add <path|.|...> ----------
+
+io cmd_add (cfg:RepoCfg, argc)
+  if argc < 2
+    ug_err cfg "usage: ultragit add <path|.|...>" 32
+    return 0
+  end
+  ENTER_STAGING
+  idx_map = map_new
+  ug_load_index idx_map
+
+  norm = bytes_new 128
+  for i 1 argc
+    ap = arg_ptr i
+    al = arg_len i
+    nrc = ug_norm_path norm ap al
+    if nrc < 0
+      ug_err2 cfg "invalid path: " 14 ap al
+      return 0
+    end
+    if nrc == 1
+      # Repo root `.`: add all working-tree files & stage deletions of missing tracked files
+      wt_map = map_new
+      if (ug_walk_worktree wt_map "" 0) < 0
+        ug_err cfg "failed to walk working tree" 27
+        return 0
+      end
+      wn = map_len wt_map
+      for j 0 wn
+        fp = map_key_ptr wt_map j
+        fl = map_key_len wt_map j
+        if (ug_add_one_file cfg idx_map fp fl) < 0
+          return 0
+        end
+      end
+      # Collect tracked paths missing from working tree and remove from index
+      del_map = map_new
+      in_n = map_len idx_map
+      for j 0 in_n
+        kp = map_key_ptr idx_map j
+        kl = map_key_len idx_map j
+        if (map_has wt_map kp kl) == 0
+          map_set_i64 del_map kp kl 1
+        end
+      end
+      dn = map_len del_map
+      for j 0 dn
+        map_del idx_map (map_key_ptr del_map j) (map_key_len del_map j)
+      end
+    else
+      np = bytes_ptr norm
+      nl = bytes_len norm
+      st = path_stat np nl
+      if st == -2
+        wt_map = map_new
+        if (ug_walk_worktree wt_map np nl) < 0
+          ug_err2 cfg "failed to walk directory: " 26 np nl
+          return 0
+        end
+        wn = map_len wt_map
+        for j 0 wn
+          fp = map_key_ptr wt_map j
+          fl = map_key_len wt_map j
+          if (ug_add_one_file cfg idx_map fp fl) < 0
+            return 0
+          end
+        end
+        # Stage deletions for tracked paths inside this directory
+        del_map = map_new
+        in_n = map_len idx_map
+        for j 0 in_n
+          kp = map_key_ptr idx_map j
+          kl = map_key_len idx_map j
+          if kl > nl && (mem_eq kp np nl) != 0 && (ptr_read_u8 kp nl) == '/'
+            if (map_has wt_map kp kl) == 0
+              map_set_i64 del_map kp kl 1
+            end
+          end
+        end
+        dn = map_len del_map
+        for j 0 dn
+          map_del idx_map (map_key_ptr del_map j) (map_key_len del_map j)
+        end
+      elif st >= 0
+        if (ug_add_one_file cfg idx_map np nl) < 0
+          return 0
+        end
+      else
+        # Missing on disk: if tracked, stage deletion; otherwise error!
+        if (map_has idx_map np nl) != 0
+          map_del idx_map np nl
+        else
+          ug_err3 cfg "pathspec '" 10 ap al "' did not match any files" 25
+          return 0
+        end
+      end
+    end
+  end
+
+  if (ug_save_index idx_map) < 0
+    ug_err cfg "failed to write index" 21
+    return 0
+  end
+  0
+
+# ---------- 5. status ----------
+
+io cmd_status (cfg:RepoCfg)
+  out = cfg.out
+  br = bytes_new 64
+  if (ug_current_branch br) != 0
+    bytes_push out "On branch "
+    bytes_push out br
+    bytes_push_u8 out '\n'
+  else
+    hoid = bytes_new 64
+    if (ug_resolve_head_oid hoid) == 1
+      bytes_push out "HEAD detached at "
+      bytes_push out (bytes_ptr hoid) 12
+      bytes_push_u8 out '\n'
+    else
+      bytes_push out "HEAD detached\n"
+    end
+  end
+
+  head_map = map_new
+  hrc = ug_load_head_tree head_map
+  if hrc < 0
+    ug_err cfg "corrupt HEAD commit or tree" 27
+    return 0
+  end
+  idx_map = map_new
+  ug_load_index idx_map
+  wt_map = map_new
+  ug_walk_worktree wt_map "" 0
+
+  staged = map_new
+  unstaged = map_new
+  untracked = map_new
+
+  # 1. Compare HEAD tree vs Index (staged changes)
+  in_n = map_len idx_map
+  for i 0 in_n
+    kp = map_key_ptr idx_map i
+    kl = map_key_len idx_map i
+    vp = map_val_ptr idx_map i
+    if (map_has head_map kp kl) == 0
+      map_set staged kp kl "new file:   " 12
+    else
+      hp = map_get_ptr head_map kp kl
+      if (mem_eq vp hp 64) == 0
+        map_set staged kp kl "modified:   " 12
+      end
+    end
+  end
+  hn = map_len head_map
+  for i 0 hn
+    kp = map_key_ptr head_map i
+    kl = map_key_len head_map i
+    if (map_has idx_map kp kl) == 0
+      map_set staged kp kl "deleted:    " 12
+    end
+  end
+
+  # 2. Compare Index vs Working Tree (unstaged changes)
+  for i 0 in_n
+    kp = map_key_ptr idx_map i
+    kl = map_key_len idx_map i
+    vp = map_val_ptr idx_map i
+    if (map_has wt_map kp kl) == 0
+      map_set unstaged kp kl "deleted:    " 12
+    elif (ug_file_matches_oid cfg kp kl vp) == 0
+      map_set unstaged kp kl "modified:   " 12
+    end
+  end
+
+  # 3. Untracked files in Working Tree
+  wn = map_len wt_map
+  for i 0 wn
+    kp = map_key_ptr wt_map i
+    kl = map_key_len wt_map i
+    if (map_has idx_map kp kl) == 0
+      map_set_i64 untracked kp kl 1
+    end
+  end
+
+  sn = map_len staged
+  un = map_len unstaged
+  tn = map_len untracked
+
+  if sn == 0 && un == 0 && tn == 0
+    bytes_push out "nothing to commit, working tree clean\n"
+    return 0
+  end
+
+  if sn > 0
+    map_sort staged 0
+    bytes_push out "Changes to be committed:\n"
+    for i 0 sn
+      bytes_push out "\t"
+      bytes_push out (map_val_ptr staged i) (map_val_len staged i)
+      bytes_push out (map_key_ptr staged i) (map_key_len staged i)
+      bytes_push_u8 out '\n'
+      ug_maybe_flush cfg
+    end
+  end
+
+  if un > 0
+    map_sort unstaged 0
+    bytes_push out "Changes not staged for commit:\n"
+    for i 0 un
+      bytes_push out "\t"
+      bytes_push out (map_val_ptr unstaged i) (map_val_len unstaged i)
+      bytes_push out (map_key_ptr unstaged i) (map_key_len unstaged i)
+      bytes_push_u8 out '\n'
+      ug_maybe_flush cfg
+    end
+  end
+
+  if tn > 0
+    map_sort untracked 0
+    bytes_push out "Untracked files:\n"
+    for i 0 tn
+      bytes_push out "\t"
+      bytes_push out (map_key_ptr untracked i) (map_key_len untracked i)
+      bytes_push_u8 out '\n'
+      ug_maybe_flush cfg
+    end
+  end
+  0
+
+# ---------- 6. commit -m <msg> [--author <name>] ----------
+
+io ug_head_tree_oid (head_oid_p, out_tree_oid) -> i64
+  raw = ug_read_object head_oid_p
+  if raw == 0; return 0; end
+  rp = bytes_ptr raw
+  rl = bytes_len raw
+  boff = ug_parse_obj_header rp rl
+  if boff < 0; return 0; end
+  ug_commit_field (rp + boff) (rl - boff) "tree " 5 out_tree_oid
+
+io cmd_commit (cfg:RepoCfg, argc)
+  msg_p = 0; msg_l = 0
+  auth_p = 0; auth_l = 0
+  i = 1
+  while i < argc
+    ap = arg_ptr i; al = arg_len i
+    if (str_eq ap al "-m") != 0 || (str_eq ap al "--message") != 0
+      if i + 1 >= argc
+        ug_err cfg "option '-m' requires a message" 30
+        return 0
+      end
+      i += 1
+      msg_p = arg_ptr i; msg_l = arg_len i
+    elif al > 2 && (ug_starts_with ap al "-m" 2) != 0
+      msg_p = ap + 2; msg_l = al - 2
+    elif (str_eq ap al "--author") != 0
+      if i + 1 >= argc
+        ug_err cfg "option '--author' requires a value" 34
+        return 0
+      end
+      i += 1
+      auth_p = arg_ptr i; auth_l = arg_len i
+    else
+      ug_err2 cfg "unknown commit option: " 23 ap al
+      return 0
+    end
+    i += 1
+  end
+
+  if msg_p == 0 || msg_l == 0
+    ug_err cfg "commit requires a non-empty message (-m <msg>)" 46
+    return 0
+  end
+
+  ENTER_STAGING
+
+  idx_map = map_new
+  ug_load_index idx_map
+  head_oid = bytes_new 64
+  has_hd = ug_resolve_head_oid head_oid
+  if has_hd < 0
+    ug_err cfg "corrupt HEAD reference" 22
+    return 0
+  end
+
+  # Compute canonical tree OID in memory first so rejected empty commits leave no orphan objects
+  tree_oid = ug_build_tree cfg idx_map 0
+  if tree_oid == 0
+    ug_err cfg "failed to build tree" 20
+    return 0
+  end
+
+  if has_hd == 0
+    if (map_len idx_map) == 0
+      ug_err cfg "nothing to commit (use 'ultragit add' first)" 44
+      return 0
+    end
+  else
+    prev_tree = bytes_new 64
+    if (ug_head_tree_oid (bytes_ptr head_oid) prev_tree) != 0 && (bytes_len prev_tree) == 64
+      if (mem_eq (bytes_ptr tree_oid) (bytes_ptr prev_tree) 64) != 0
+        ug_err cfg "nothing to commit, working tree clean" 37
+        return 0
+      end
+    end
+  end
+
+  # Write tree object (deduplicated)
+  tree_oid = ug_build_tree cfg idx_map 1
+  if tree_oid == 0
+    ug_err cfg "failed to write tree object" 27
+    return 0
+  end
+
+  # Determine author (flag > ULTRAGIT_AUTHOR env > default)
+  env_auth = 0
+  if auth_p == 0
+    env_auth = env_get "ULTRAGIT_AUTHOR"
+    if env_auth != 0 && (bytes_len env_auth) > 0
+      auth_p = bytes_ptr env_auth
+      auth_l = bytes_len env_auth
+    else
+      auth_p = "ultragit <ultragit@local>"
+      auth_l = 25
+    end
+  end
+
+  # Build commit body
+  cbody = bytes_new (msg_l + auth_l + 256)
+  bytes_push cbody "tree "
+  bytes_push cbody tree_oid
+  bytes_push_u8 cbody '\n'
+  if has_hd == 1
+    bytes_push cbody "parent "
+    bytes_push cbody head_oid
+    bytes_push_u8 cbody '\n'
+  end
+  bytes_push cbody "author "
+  bytes_push cbody auth_p auth_l
+  bytes_push_u8 cbody ' '
+  ts = clock_ns
+  bytes_push_i64 cbody ts
+  bytes_push cbody "\n\n"
+  bytes_push cbody msg_p msg_l
+  if (ptr_read_u8 msg_p (msg_l - 1)) != '\n'
+    bytes_push_u8 cbody '\n'
+  end
+
+  coid = ug_write_object cfg "commit" 6 (bytes_ptr cbody) (bytes_len cbody) 1
+  if coid == 0
+    ug_err cfg "failed to write commit object" 29
+    return 0
+  end
+
+  # Atomically advance current branch ref (or detached HEAD)
+  br = bytes_new 64
+  on_br = ug_current_branch br
+  if on_br != 0
+    rel = bytes_new (bytes_len br + 16)
+    bytes_push rel "refs/heads/"
+    bytes_push rel br
+    if (ug_update_ref_atomic (bytes_ptr rel) (bytes_len rel) (bytes_ptr coid)) < 0
+      ug_err cfg "failed to update branch ref" 27
+      return 0
+    end
+  else
+    if (ug_write_head_detached (bytes_ptr coid)) < 0
+      ug_err cfg "failed to update HEAD" 21
+      return 0
+    end
+  end
+
+  COMMIT_STAGE
+
+  # Print `[<branch> <short12>] <first-line-of-msg>\n`
+  fl_nl = mem_find_u8 msg_p msg_l '\n'
+  fl_len = if fl_nl < 0 then msg_l else fl_nl end
+  bytes_push_u8 cfg.out '['
+  if on_br != 0
+    bytes_push cfg.out br
+  else
+    bytes_push cfg.out "detached HEAD"
+  end
+  bytes_push_u8 cfg.out ' '
+  bytes_push cfg.out (bytes_ptr coid) 12
+  bytes_push cfg.out "] "
+  bytes_push cfg.out msg_p fl_len
+  bytes_push_u8 cfg.out '\n'
+  0
+
+# ---------- 7. log [-n <N>] [--oneline] ----------
+
+# Render one commit object and write its parent OID (if any) into `out_parent`.
+# Returns: 1 = has parent, 0 = root commit, -1 = corrupt/missing commit.
+io ug_log_one (cfg:RepoCfg, oid_p, oneline, out_parent) -> i64
+  raw = ug_read_object oid_p
+  if raw == 0; return -1; end
+  rp = bytes_ptr raw
+  rl = bytes_len raw
+  boff = ug_parse_obj_header rp rl
+  if boff < 0; return -1; end
+  bp = rp + boff
+  bl = rl - boff
+
+  bytes_clear out_parent
+  has_par = ug_commit_field bp bl "parent " 7 out_parent
+
+  auth = bytes_new 128
+  ug_commit_field bp bl "author " 7 auth
+  moff = ug_commit_msg_off bp bl
+  mp = bp + moff
+  ml = ug_trim_len mp (bl - moff)
+
+  out = cfg.out
+  if oneline != 0
+    fl_nl = mem_find_u8 mp ml '\n'
+    fl_len = if fl_nl < 0 then ml else fl_nl end
+    bytes_push out oid_p 12
+    bytes_push_u8 out ' '
+    if fl_len > 0; bytes_push out mp fl_len; end
+    bytes_push_u8 out '\n'
+  else
+    bytes_push out "commit "
+    bytes_push out oid_p 64
+    bytes_push_u8 out '\n'
+    # Split trailing timestamp from author line ("<name> <ts>")
+    ap = bytes_ptr auth
+    al = bytes_len auth
+    sp = al - 1
+    while sp >= 0 && (ptr_read_u8 ap sp) != ' '; sp -= 1; end
+    bytes_push out "Author: "
+    if sp > 0
+      bytes_push out ap sp
+      bytes_push out "\nDate:   "
+      bytes_push out (ap + sp + 1) (al - sp - 1)
+    else
+      bytes_push out ap al
+    end
+    bytes_push out "\n\n"
+    for_lines lp ll in mp ml
+      bytes_push out "    "
+      if ll > 0; bytes_push out lp ll; end
+      bytes_push_u8 out '\n'
+    end
+    bytes_push_u8 out '\n'
+  end
+  ug_maybe_flush cfg
+  if has_par != 0 && (bytes_len out_parent) == 64 then 1 else 0 end
+
+io cmd_log (cfg:RepoCfg, argc)
+  max_n = -1
+  oneline = 0
+  i = 1
+  while i < argc
+    ap = arg_ptr i; al = arg_len i
+    if (str_eq ap al "--oneline") != 0
+      oneline = 1
+    elif (str_eq ap al "-n") != 0 || (str_eq ap al "--max-count") != 0
+      if i + 1 >= argc
+        ug_err cfg "option '-n' requires a number" 29
+        return 0
+      end
+      i += 1
+      max_n = ug_parse_uint (arg_ptr i) (arg_len i)
+      if max_n < 0
+        ug_err cfg "invalid -n count" 16
+        return 0
+      end
+    elif al > 2 && (ug_starts_with ap al "-n" 2) != 0
+      max_n = ug_parse_uint (ap + 2) (al - 2)
+      if max_n < 0
+        ug_err cfg "invalid -n count" 16
+        return 0
+      end
+    else
+      ug_err2 cfg "unknown log option: " 20 ap al
+      return 0
+    end
+    i += 1
+  end
+
+  cur = bytes_new 64
+  rc = ug_resolve_head_oid cur
+  if rc == 0
+    ug_err cfg "current branch does not have any commits yet" 44
+    return 0
+  elif rc < 0
+    ug_err cfg "corrupt HEAD reference" 22
+    return 0
+  end
+
+  nxt = bytes_new 64
+  shown = 0
+  while max_n < 0 || shown < max_n
+    lrc = ug_log_one cfg (bytes_ptr cur) oneline nxt
+    if lrc < 0
+      ug_err2 cfg "corrupt or missing commit: " 27 (bytes_ptr cur) 64
+      return 0
+    end
+    shown += 1
+    if lrc == 0; break; end
+    bytes_clear cur
+    bytes_push cur nxt
+  end
+  0
+
+# ---------- 8. diff [--staged] ----------
+
+# Diff two blobs (either side may be absent when has_a/has_b == 0).
+# Dedicated `io` frame so `ug_read_object` buffers auto-reclaim per file!
+io ug_diff_two_blobs (cfg:RepoCfg, path_p, path_l, a_oid, has_a, b_oid, has_b) -> i64
+  ap = ""; al = 0
+  bp = ""; bl = 0
+  raw_a = 0
+  raw_b = 0
+  if has_a != 0
+    raw_a = ug_read_object a_oid
+    if raw_a == 0
+      ug_err2 cfg "missing blob object for: " 25 path_p path_l
+      return -1
+    end
+    boff_a = ug_parse_obj_header (bytes_ptr raw_a) (bytes_len raw_a)
+    if boff_a < 0; return -1; end
+    ap = (bytes_ptr raw_a) + boff_a
+    al = (bytes_len raw_a) - boff_a
+  end
+  if has_b != 0
+    raw_b = ug_read_object b_oid
+    if raw_b == 0
+      ug_err2 cfg "missing blob object for: " 25 path_p path_l
+      return -1
+    end
+    boff_b = ug_parse_obj_header (bytes_ptr raw_b) (bytes_len raw_b)
+    if boff_b < 0; return -1; end
+    bp = (bytes_ptr raw_b) + boff_b
+    bl = (bytes_len raw_b) - boff_b
+  end
+  ugd_diff_file cfg path_p path_l ap al has_a bp bl has_b
+  0
+
+# Diff index blob vs working-tree file. Dedicated `io` frame so buffers auto-reclaim per file!
+io ug_diff_idx_vs_wt (cfg:RepoCfg, path_p, path_l, idx_oid) -> i64
+  raw_a = ug_read_object idx_oid
+  if raw_a == 0
+    ug_err2 cfg "missing blob object for: " 25 path_p path_l
+    return -1
+  end
+  boff_a = ug_parse_obj_header (bytes_ptr raw_a) (bytes_len raw_a)
+  if boff_a < 0; return -1; end
+  ap = (bytes_ptr raw_a) + boff_a
+  al = (bytes_len raw_a) - boff_a
+
+  fb = file_read path_p path_l
+  if fb == 0
+    if (path_stat path_p path_l) < 0
+      ugd_diff_file cfg path_p path_l ap al 1 "" 0 0
+      return 0
+    end
+    return 0
+  end
+  bp = bytes_ptr fb
+  bl = bytes_len fb
+  if al == bl && (al == 0 || (mem_eq ap bp al) != 0)
+    return 0
+  end
+  ugd_diff_file cfg path_p path_l ap al 1 bp bl 1
+  0
+
+io cmd_diff (cfg:RepoCfg, argc)
+  staged = 0
+  i = 1
+  while i < argc
+    ap = arg_ptr i; al = arg_len i
+    if (str_eq ap al "--staged") != 0 || (str_eq ap al "--cached") != 0
+      staged = 1
+    else
+      ug_err2 cfg "unknown diff option: " 21 ap al
+      return 0
+    end
+    i += 1
+  end
+
+  idx_map = map_new
+  ug_load_index idx_map
+
+  if staged != 0
+    head_map = map_new
+    if (ug_load_head_tree head_map) < 0
+      ug_err cfg "corrupt HEAD commit or tree" 27
+      return 0
+    end
+    all_p = map_new
+    hn = map_len head_map
+    for j 0 hn
+      map_set_i64 all_p (map_key_ptr head_map j) (map_key_len head_map j) 1
+    end
+    in_n = map_len idx_map
+    for j 0 in_n
+      map_set_i64 all_p (map_key_ptr idx_map j) (map_key_len idx_map j) 1
+    end
+    map_sort all_p 0
+    an = map_len all_p
+    for j 0 an
+      kp = map_key_ptr all_p j
+      kl = map_key_len all_p j
+      ha = map_has head_map kp kl
+      hb = map_has idx_map kp kl
+      oa = if ha != 0 then map_get_ptr head_map kp kl else 0 end
+      ob = if hb != 0 then map_get_ptr idx_map kp kl else 0 end
+      if ha != 0 && hb != 0 && (mem_eq oa ob 64) != 0
+        continue
+      end
+      ug_diff_two_blobs cfg kp kl oa ha ob hb
+    end
+  else
+    map_sort idx_map 0
+    in_n = map_len idx_map
+    for j 0 in_n
+      kp = map_key_ptr idx_map j
+      kl = map_key_len idx_map j
+      vp = map_val_ptr idx_map j
+      ug_diff_idx_vs_wt cfg kp kl vp
+    end
+  end
+  0
+
+# ---------- 9. branch [name | -d name] ----------
+
+io cmd_branch (cfg:RepoCfg, argc)
+  if argc == 1
+    brs = map_new
+    ug_collect_refs brs ".ultragit/refs/heads" 20 "" 0
+    map_sort brs 0
+    cur = bytes_new 64
+    on_br = ug_current_branch cur
+    n = map_len brs
+    for i 0 n
+      kp = map_key_ptr brs i
+      kl = map_key_len brs i
+      is_cur = on_br != 0 && (str_eq kp kl (bytes_ptr cur) (bytes_len cur)) != 0
+      if is_cur != 0
+        bytes_push cfg.out "* "
+      else
+        bytes_push cfg.out "  "
+      end
+      bytes_push cfg.out kp kl
+      bytes_push_u8 cfg.out '\n'
+    end
+    return 0
+  end
+
+  a1_p = arg_ptr 1; a1_l = arg_len 1
+  if (str_eq a1_p a1_l "-d") != 0 || (str_eq a1_p a1_l "-D") != 0
+    if argc != 3
+      ug_err cfg "usage: ultragit branch -d <name>" 32
+      return 0
+    end
+    np = arg_ptr 2; nl = arg_len 2
+    cur = bytes_new 64
+    if (ug_current_branch cur) != 0 && (str_eq np nl (bytes_ptr cur) (bytes_len cur)) != 0
+      ug_err3 cfg "cannot delete checked-out branch '" 34 np nl "'" 1
+      return 0
+    end
+    rp = bytes_new (nl + 24)
+    bytes_push rp ".ultragit/refs/heads/"
+    bytes_push rp np nl
+    if (path_stat rp) < 0
+      ug_err3 cfg "branch '" 8 np nl "' not found" 11
+      return 0
+    end
+    if (path_remove rp) < 0
+      ug_err2 cfg "failed to delete branch: " 25 np nl
+      return 0
+    end
+    # Prune empty parent directories under `.ultragit/refs/heads` for nested branch names
+    rpp = bytes_ptr rp
+    cur_l = ug_parent_len rpp (bytes_len rp)
+    while cur_l > 20
+      if (path_remove rpp cur_l) < 0; break; end
+      cur_l = ug_parent_len rpp cur_l
+    end
+    bytes_push cfg.out "Deleted branch "
+    bytes_push cfg.out np nl
+    bytes_push_u8 cfg.out '\n'
+    return 0
+  end
+
+  if argc != 2
+    ug_err cfg "usage: ultragit branch [name | -d name]" 39
+    return 0
+  end
+
+  if (ug_valid_ref_name a1_p a1_l) == 0
+    ug_err2 cfg "invalid branch name: " 21 a1_p a1_l
+    return 0
+  end
+  hoid = bytes_new 64
+  if (ug_resolve_head_oid hoid) != 1
+    ug_err cfg "cannot create branch: HEAD has no commits yet" 45
+    return 0
+  end
+  rp = bytes_new (a1_l + 24)
+  bytes_push rp ".ultragit/refs/heads/"
+  bytes_push rp a1_p a1_l
+  if (path_stat rp) >= 0
+    ug_err3 cfg "branch '" 8 a1_p a1_l "' already exists" 16
+    return 0
+  end
+  rel = bytes_new (a1_l + 16)
+  bytes_push rel "refs/heads/"
+  bytes_push rel a1_p a1_l
+  if (ug_update_ref_atomic (bytes_ptr rel) (bytes_len rel) (bytes_ptr hoid)) < 0
+    ug_err cfg "failed to create branch ref" 27
+    return 0
+  end
+  0
+
+# ---------- 10. checkout [-b <new>] <branch|tag|oid> ----------
+
+io ug_is_commit_obj (oid_p) -> i64
+  raw = ug_read_object oid_p
+  if raw == 0; return 0; end
+  rp = bytes_ptr raw
+  rl = bytes_len raw
+  boff = ug_parse_obj_header rp rl
+  if boff < 0; return 0; end
+  sp = mem_find_u8 rp boff ' '
+  str_eq rp sp "commit"
+
+io ug_check_tree_clean (cfg:RepoCfg, head_map, idx_map, target_map) -> i64
+  # 1. Staged changes: index vs HEAD tree
+  in_n = map_len idx_map
+  hn = map_len head_map
+  if in_n != hn; return 0; end
+  for i 0 in_n
+    kp = map_key_ptr idx_map i
+    kl = map_key_len idx_map i
+    vp = map_val_ptr idx_map i
+    if (map_has head_map kp kl) == 0; return 0; end
+    hp = map_get_ptr head_map kp kl
+    if (mem_eq vp hp 64) == 0; return 0; end
+  end
+  # 2. Unstaged working-tree modifications/deletions: index vs disk
+  for i 0 in_n
+    kp = map_key_ptr idx_map i
+    kl = map_key_len idx_map i
+    vp = map_val_ptr idx_map i
+    if (ug_file_matches_oid cfg kp kl vp) == 0; return 0; end
+  end
+  # 3. Untracked file collision with target tree
+  tn = map_len target_map
+  for i 0 tn
+    kp = map_key_ptr target_map i
+    kl = map_key_len target_map i
+    if (map_has idx_map kp kl) == 0 && (path_stat kp kl) >= 0
+      return 0
+    end
+  end
+  1
+
+io cmd_checkout (cfg:RepoCfg, argc)
+  if argc < 2
+    ug_err cfg "usage: ultragit checkout [-b <new>] <branch|tag|oid>" 52
+    return 0
+  end
+  create_br = 0
+  new_br_p = 0; new_br_l = 0
+  tgt_p = 0; tgt_l = 0
+  if (str_eq (arg_ptr 1) (arg_len 1) "-b") != 0
+    create_br = 1
+    if argc < 3 || argc > 4
+      ug_err cfg "usage: ultragit checkout -b <new> [start-point]" 47
+      return 0
+    end
+    new_br_p = arg_ptr 2; new_br_l = arg_len 2
+    if argc == 4
+      tgt_p = arg_ptr 3; tgt_l = arg_len 3
+    end
+  else
+    if argc != 2
+      ug_err cfg "usage: ultragit checkout [-b <new>] <branch|tag|oid>" 52
+      return 0
+    end
+    tgt_p = arg_ptr 1; tgt_l = arg_len 1
+  end
+
+  if create_br != 0
+    if (ug_valid_ref_name new_br_p new_br_l) == 0
+      ug_err2 cfg "invalid branch name: " 21 new_br_p new_br_l
+      return 0
+    end
+    chk = bytes_new (new_br_l + 24)
+    bytes_push chk ".ultragit/refs/heads/"
+    bytes_push chk new_br_p new_br_l
+    if (path_stat chk) >= 0
+      ug_err3 cfg "branch '" 8 new_br_p new_br_l "' already exists" 16
+      return 0
+    end
+  end
+
+  # Resolve target commit OID
+  tgt_oid = bytes_new 64
+  is_local_br = 0
+  if tgt_p == 0
+    # `checkout -b <new>` at current HEAD
+    if (ug_resolve_head_oid tgt_oid) != 1
+      ug_err cfg "cannot checkout: HEAD has no commits yet" 40
+      return 0
+    end
+  else
+    br_chk = bytes_new (tgt_l + 24)
+    bytes_push br_chk ".ultragit/refs/heads/"
+    bytes_push br_chk tgt_p tgt_l
+    if (path_stat br_chk) >= 0
+      is_local_br = 1
+    end
+    rc = ug_resolve_rev tgt_p tgt_l tgt_oid
+    if rc == -2
+      ug_err2 cfg "ambiguous revision: " 20 tgt_p tgt_l
+      return 0
+    elif rc <= 0
+      ug_err2 cfg "unknown revision or branch: " 28 tgt_p tgt_l
+      return 0
+    end
+  end
+
+  if (ug_is_commit_obj (bytes_ptr tgt_oid)) == 0
+    ug_err cfg "target object is not a commit" 29
+    return 0
+  end
+
+  # Fast path for `checkout -b <new>` at current HEAD (no tree change!)
+  if create_br != 0 && tgt_p == 0
+    rel = bytes_new (new_br_l + 16)
+    bytes_push rel "refs/heads/"
+    bytes_push rel new_br_p new_br_l
+    if (ug_update_ref_atomic (bytes_ptr rel) (bytes_len rel) (bytes_ptr tgt_oid)) < 0
+      ug_err cfg "failed to create branch ref" 27
+      return 0
+    end
+    if (ug_write_head_sym new_br_p new_br_l) < 0
+      ug_err cfg "failed to update HEAD" 21
+      return 0
+    end
+    bytes_push cfg.out "Switched to a new branch '"
+    bytes_push cfg.out new_br_p new_br_l
+    bytes_push cfg.out "'\n"
+    return 0
+  end
+
+  # Load HEAD tree, current index, and target commit tree
+  head_map = map_new
+  if (ug_load_head_tree head_map) < 0
+    ug_err cfg "corrupt HEAD tree" 17
+    return 0
+  end
+  idx_map = map_new
+  ug_load_index idx_map
+  target_map = map_new
+  if (ug_load_commit_tree (bytes_ptr tgt_oid) target_map) < 0
+    ug_err cfg "corrupt target commit tree" 26
+    return 0
+  end
+
+  # Dirty-tree protection: refuse to overwrite uncommitted modifications!
+  if (ug_check_tree_clean cfg head_map idx_map target_map) == 0
+    ug_err cfg "dirty working tree or uncommitted changes; commit or discard changes before checkout" 84
+    return 0
+  end
+
+  # 1. Remove tracked files absent in target tree + prune now-empty parent dirs
+  in_n = map_len idx_map
+  for i 0 in_n
+    kp = map_key_ptr idx_map i
+    kl = map_key_len idx_map i
+    if (map_has target_map kp kl) == 0
+      path_remove kp kl
+      ug_prune_empty_parents kp kl
+    end
+  end
+
+  # 2. Materialize files from target tree (skipping unchanged files already matching index!)
+  made_dirs = map_new
+  tn = map_len target_map
+  for i 0 tn
+    kp = map_key_ptr target_map i
+    kl = map_key_len target_map i
+    vp = map_val_ptr target_map i
+    if (map_has idx_map kp kl) != 0
+      cur_oid = map_get_ptr idx_map kp kl
+      if (mem_eq cur_oid vp 64) != 0
+        continue
+      end
+    end
+    pl = ug_parent_len kp kl
+    if pl > 0 && (map_has made_dirs kp pl) == 0
+      if (dir_create kp pl) < 0
+        ug_err2 cfg "failed to create directory for: " 32 kp kl
+        return 0
+      end
+      map_set_i64 made_dirs kp pl 1
+    end
+    if (ug_write_blob_to_path cfg vp kp kl) < 0
+      return 0
+    end
+  end
+
+  # 3. Atomically update index to target tree
+  if (ug_save_index target_map) < 0
+    ug_err cfg "failed to write index" 21
+    return 0
+  end
+
+  # 4. Atomically update branch ref & HEAD
+  if create_br != 0
+    rel = bytes_new (new_br_l + 16)
+    bytes_push rel "refs/heads/"
+    bytes_push rel new_br_p new_br_l
+    if (ug_update_ref_atomic (bytes_ptr rel) (bytes_len rel) (bytes_ptr tgt_oid)) < 0
+      ug_err cfg "failed to create branch ref" 27
+      return 0
+    end
+    if (ug_write_head_sym new_br_p new_br_l) < 0
+      ug_err cfg "failed to update HEAD" 21
+      return 0
+    end
+    bytes_push cfg.out "Switched to a new branch '"
+    bytes_push cfg.out new_br_p new_br_l
+    bytes_push cfg.out "'\n"
+  elif is_local_br != 0
+    if (ug_write_head_sym tgt_p tgt_l) < 0
+      ug_err cfg "failed to update HEAD" 21
+      return 0
+    end
+    bytes_push cfg.out "Switched to branch '"
+    bytes_push cfg.out tgt_p tgt_l
+    bytes_push cfg.out "'\n"
+  else
+    if (ug_write_head_detached (bytes_ptr tgt_oid)) < 0
+      ug_err cfg "failed to update HEAD" 21
+      return 0
+    end
+    bytes_push cfg.out "HEAD is now at "
+    bytes_push cfg.out (bytes_ptr tgt_oid) 12
+    bytes_push_u8 cfg.out '\n'
+  end
+  0
+
+# ---------- 11. tag [name [oid] | -d name] ----------
+
+io cmd_tag (cfg:RepoCfg, argc)
+  if argc == 1
+    tags = map_new
+    ug_collect_refs tags ".ultragit/refs/tags" 19 "" 0
+    map_sort tags 0
+    n = map_len tags
+    for i 0 n
+      bytes_push cfg.out (map_key_ptr tags i) (map_key_len tags i)
+      bytes_push_u8 cfg.out '\n'
+    end
+    return 0
+  end
+
+  a1_p = arg_ptr 1; a1_l = arg_len 1
+  if (str_eq a1_p a1_l "-d") != 0
+    if argc != 3
+      ug_err cfg "usage: ultragit tag -d <name>" 29
+      return 0
+    end
+    np = arg_ptr 2; nl = arg_len 2
+    rp = bytes_new (nl + 24)
+    bytes_push rp ".ultragit/refs/tags/"
+    bytes_push rp np nl
+    if (path_stat rp) < 0
+      ug_err3 cfg "tag '" 5 np nl "' not found" 11
+      return 0
+    end
+    if (path_remove rp) < 0
+      ug_err2 cfg "failed to delete tag: " 22 np nl
+      return 0
+    end
+    bytes_push cfg.out "Deleted tag "
+    bytes_push cfg.out np nl
+    bytes_push_u8 cfg.out '\n'
+    return 0
+  end
+
+  if argc > 3
+    ug_err cfg "usage: ultragit tag [name [oid]]" 32
+    return 0
+  end
+  if (ug_valid_ref_name a1_p a1_l) == 0
+    ug_err2 cfg "invalid tag name: " 18 a1_p a1_l
+    return 0
+  end
+  chk = bytes_new (a1_l + 24)
+  bytes_push chk ".ultragit/refs/tags/"
+  bytes_push chk a1_p a1_l
+  if (path_stat chk) >= 0
+    ug_err3 cfg "tag '" 5 a1_p a1_l "' already exists" 16
+    return 0
+  end
+
+  oid = bytes_new 64
+  if argc == 2
+    if (ug_resolve_head_oid oid) != 1
+      ug_err cfg "cannot create tag: HEAD has no commits yet" 42
+      return 0
+    end
+  else
+    rc = ug_resolve_rev (arg_ptr 2) (arg_len 2) oid
+    if rc == -2
+      ug_err2 cfg "ambiguous revision: " 20 (arg_ptr 2) (arg_len 2)
+      return 0
+    elif rc <= 0
+      ug_err2 cfg "unknown revision: " 18 (arg_ptr 2) (arg_len 2)
+      return 0
+    end
+  end
+
+  rel = bytes_new (a1_l + 16)
+  bytes_push rel "refs/tags/"
+  bytes_push rel a1_p a1_l
+  if (ug_update_ref_atomic (bytes_ptr rel) (bytes_len rel) (bytes_ptr oid)) < 0
+    ug_err cfg "failed to create tag ref" 24
+    return 0
+  end
+  0
+
+# ---------- 12. rev-parse <HEAD|branch|tag|prefix> ----------
+
+io cmd_rev_parse (cfg:RepoCfg, argc)
+  if argc != 2
+    ug_err cfg "usage: ultragit rev-parse <rev>" 31
+    return 0
+  end
+  rp = arg_ptr 1; rl = arg_len 1
+  oid = bytes_new 64
+  rc = ug_resolve_rev rp rl oid
+  if rc == -2
+    ug_err2 cfg "ambiguous revision: " 20 rp rl
+    return 0
+  elif rc <= 0
+    ug_err2 cfg "unknown revision: " 18 rp rl
+    return 0
+  end
+  bytes_push cfg.out oid
+  bytes_push_u8 cfg.out '\n'
+  0
+
+# ---------- 13. fsck ----------
+
+# Verify one loose object file `.ultragit/objects/<d2>/<f62>`.
+# Dedicated `io` frame so `file_read` & `mem_sha256` auto-reclaim per object!
+# Returns: 0 = ok, 1 = corrupt.
+io ug_fsck_one_obj (cfg:RepoCfg, d2_p, d2_l, f62_p, f62_l) -> i64
+  if d2_l != 2 || (ug_is_lower_hex d2_p 2) == 0 || f62_l != 62 || (ug_is_lower_hex f62_p 62) == 0
+    io_write 2 "fsck: invalid object path: "
+    io_write 2 d2_p d2_l; io_write 2 "/"
+    io_write 2 f62_p f62_l; io_write 2 "\n"
+    return 1
+  end
+  path = bytes_new 96
+  bytes_push path ".ultragit/objects/"
+  bytes_push path d2_p 2
+  bytes_push_u8 path '/'
+  bytes_push path f62_p 62
+  raw = file_read path
+  if raw == 0
+    io_write 2 "fsck: unreadable object: "
+    io_write 2 d2_p 2; io_write 2 f62_p 62; io_write 2 "\n"
+    return 1
+  end
+  got = mem_sha256 raw
+  gp = bytes_ptr got
+  if (mem_eq gp d2_p 2) == 0 || (mem_eq (gp + 2) f62_p 62) == 0
+    io_write 2 "fsck: corrupt object "
+    io_write 2 d2_p 2; io_write 2 f62_p 62
+    io_write 2 ": sha256 mismatch (got "
+    io_write 2 gp 64
+    io_write 2 ")\n"
+    return 1
+  end
+  if (ug_parse_obj_header (bytes_ptr raw) (bytes_len raw)) < 0
+    io_write 2 "fsck: corrupt object header "
+    io_write 2 d2_p 2; io_write 2 f62_p 62
+    io_write 2 "\n"
+    return 1
+  end
+  0
+
+io ug_fsck_check_refs (base_p, base_l, kind_p, kind_l) -> i64
+  refs = map_new
+  ug_collect_refs refs base_p base_l "" 0
+  bad = 0
+  n = map_len refs
+  rp = bytes_new 128
+  oid = bytes_new 64
+  op = bytes_new 96
+  for i 0 n
+    kp = map_key_ptr refs i
+    kl = map_key_len refs i
+    bytes_clear rp
+    bytes_push rp base_p base_l
+    bytes_push_u8 rp '/'
+    bytes_push rp kp kl
+    if (ug_read_ref_oid (bytes_ptr rp) (bytes_len rp) oid) == 0
+      io_write 2 "fsck: invalid "
+      io_write 2 kind_p kind_l; io_write 2 " ref: "
+      io_write 2 kp kl; io_write 2 "\n"
+      bad += 1
+      continue
+    end
+    ug_obj_path op (bytes_ptr oid)
+    if (path_stat op) < 0
+      io_write 2 "fsck: dangling "
+      io_write 2 kind_p kind_l; io_write 2 " ref: "
+      io_write 2 kp kl; io_write 2 "\n"
+      bad += 1
+    end
+  end
+  bad
+
+io cmd_fsck (cfg:RepoCfg)
+  dirs = dir_list_typed ".ultragit/objects"
+  if dirs == 0
+    ug_err cfg "fsck: cannot list .ultragit/objects" 35
+    return 0
+  end
+  checked = 0
+  corrupt = 0
+  sub = bytes_new 32
+  for_lines dlp dll in dirs
+    if dll < 3; continue; end
+    dk = ptr_read_u8 dlp 0
+    if dk != 'd'; continue; end
+    dp = dlp + 2
+    dl = dll - 2
+    bytes_clear sub
+    bytes_push sub ".ultragit/objects/"
+    bytes_push sub dp dl
+    files = dir_list_typed sub
+    if files == 0; continue; end
+    for_lines flp fll in files
+      if fll < 3; continue; end
+      fk = ptr_read_u8 flp 0
+      if fk != 'f' && fk != '?'; continue; end
+      fp = flp + 2
+      fl = fll - 2
+      if fl >= 4 && (ug_starts_with fp fl ".tmp" 4) != 0; continue; end
+      checked += 1
+      if (ug_fsck_one_obj cfg dp dl fp fl) != 0
+        corrupt += 1
+      end
+    end
+  end
+
+  # Verify HEAD, branches, and tags reference valid objects
+  hoid = bytes_new 64
+  hrc = ug_resolve_head_oid hoid
+  if hrc < 0
+    io_write 2 "fsck: corrupt HEAD\n"
+    corrupt += 1
+  elif hrc == 1
+    op = bytes_new 96
+    ug_obj_path op (bytes_ptr hoid)
+    if (path_stat op) < 0
+      io_write 2 "fsck: dangling HEAD object\n"
+      corrupt += 1
+    end
+  end
+  corrupt += ug_fsck_check_refs ".ultragit/refs/heads" 20 "branch" 6
+  corrupt += ug_fsck_check_refs ".ultragit/refs/tags" 19 "tag" 3
+
+  if corrupt > 0
+    io_write 2 "fsck: found "
+    err_b = bytes_new 32
+    bytes_push_i64 err_b corrupt
+    io_write 2 err_b
+    io_write 2 " corrupt/dangling entries\n"
+    ug_mark_err cfg
+    return 0
+  end
+
+  bytes_push cfg.out "fsck ok ("
+  bytes_push_i64 cfg.out checked
+  bytes_push cfg.out " objects verified)\n"
+  0

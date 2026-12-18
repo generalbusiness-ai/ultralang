@@ -597,6 +597,8 @@ fn desugar_infix(
                 | "env_get"
                 | "mem_crc32"
                 | "mem_sha256"
+                | "mem_compress"
+                | "mem_decompress"
         )
         && infix_op(&toks[1]).is_none()
         && !matches!(parse_io_arg(&toks[1], line_no), Ok(IoArg::Str(_)))
@@ -2670,6 +2672,100 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 Err(ParseError {
                     line: line_no,
                     message: "mem_sha256 expects: mem_sha256 <\"lit\"|buf> OR mem_sha256 <ptr> <len>"
+                        .into(),
+                })
+            }
+        }
+        "mem_compress" => {
+            if toks.len() == 2 {
+                let p = parse_io_arg(&toks[1], line_no)?;
+                let IoArg::Str(ref s) = p else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "mem_compress expects: mem_compress <\"lit\"|buf> [mode] OR mem_compress <ptr> <len> [mode]"
+                            .into(),
+                    });
+                };
+                let l = IoArg::Lit(s.len() as i64);
+                Ok(IoExpr::MemCompress {
+                    ptr: p,
+                    len: l,
+                    mode: IoArg::Lit(2),
+                })
+            } else if toks.len() == 3 {
+                let a1 = parse_io_arg(&toks[1], line_no)?;
+                let a2 = parse_io_arg(&toks[2], line_no)?;
+                if let IoArg::Str(ref s) = a1 {
+                    let l = IoArg::Lit(s.len() as i64);
+                    Ok(IoExpr::MemCompress {
+                        ptr: a1,
+                        len: l,
+                        mode: a2,
+                    })
+                } else {
+                    Ok(IoExpr::MemCompress {
+                        ptr: a1,
+                        len: a2,
+                        mode: IoArg::Lit(2),
+                    })
+                }
+            } else if toks.len() == 4 {
+                Ok(IoExpr::MemCompress {
+                    ptr: parse_io_arg(&toks[1], line_no)?,
+                    len: parse_io_arg(&toks[2], line_no)?,
+                    mode: parse_io_arg(&toks[3], line_no)?,
+                })
+            } else {
+                Err(ParseError {
+                    line: line_no,
+                    message: "mem_compress expects: mem_compress <\"lit\"|buf> [mode] OR mem_compress <ptr> <len> [mode]"
+                        .into(),
+                })
+            }
+        }
+        "mem_decompress" => {
+            if toks.len() == 2 {
+                let p = parse_io_arg(&toks[1], line_no)?;
+                let IoArg::Str(ref s) = p else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "mem_decompress expects: mem_decompress <\"lit\"|buf> [mode] OR mem_decompress <ptr> <len> [mode]"
+                            .into(),
+                    });
+                };
+                let l = IoArg::Lit(s.len() as i64);
+                Ok(IoExpr::MemDecompress {
+                    ptr: p,
+                    len: l,
+                    mode: IoArg::Lit(2),
+                })
+            } else if toks.len() == 3 {
+                let a1 = parse_io_arg(&toks[1], line_no)?;
+                let a2 = parse_io_arg(&toks[2], line_no)?;
+                if let IoArg::Str(ref s) = a1 {
+                    let l = IoArg::Lit(s.len() as i64);
+                    Ok(IoExpr::MemDecompress {
+                        ptr: a1,
+                        len: l,
+                        mode: a2,
+                    })
+                } else {
+                    Ok(IoExpr::MemDecompress {
+                        ptr: a1,
+                        len: a2,
+                        mode: IoArg::Lit(2),
+                    })
+                }
+            } else if toks.len() == 4 {
+                Ok(IoExpr::MemDecompress {
+                    ptr: parse_io_arg(&toks[1], line_no)?,
+                    len: parse_io_arg(&toks[2], line_no)?,
+                    mode: parse_io_arg(&toks[3], line_no)?,
+                })
+            } else {
+                Err(ParseError {
+                    line: line_no,
+                    message: "mem_decompress expects: mem_decompress <\"lit\"|buf> [mode] OR mem_decompress <ptr> <len> [mode]"
                         .into(),
                 })
             }

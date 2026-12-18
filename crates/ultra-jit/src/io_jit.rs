@@ -763,6 +763,259 @@ pub extern "C" fn ultra_mem_sha256(ptr: i64, len: i64) -> i64 {
     })
 }
 
+#[repr(C)]
+struct ZStream {
+    next_in: *const u8,
+    avail_in: libc::c_uint,
+    total_in: libc::c_ulong,
+    next_out: *mut u8,
+    avail_out: libc::c_uint,
+    total_out: libc::c_ulong,
+    msg: *const libc::c_char,
+    state: *mut libc::c_void,
+    zalloc: *const libc::c_void,
+    zfree: *const libc::c_void,
+    opaque: *mut libc::c_void,
+    data_type: libc::c_int,
+    adler: libc::c_ulong,
+    reserved: libc::c_ulong,
+}
+
+const Z_OK: libc::c_int = 0;
+const Z_STREAM_END: libc::c_int = 1;
+const Z_BUF_ERROR: libc::c_int = -5;
+const Z_NO_FLUSH: libc::c_int = 0;
+const Z_FINISH: libc::c_int = 4;
+const Z_DEFLATED: libc::c_int = 8;
+const Z_DEFAULT_STRATEGY: libc::c_int = 0;
+const Z_DEFAULT_COMPRESSION: libc::c_int = -1;
+
+#[allow(unsafe_code)]
+#[link(name = "z")]
+unsafe extern "C" {
+    fn zlibVersion() -> *const libc::c_char;
+    fn deflateInit2_(
+        strm: *mut ZStream,
+        level: libc::c_int,
+        method: libc::c_int,
+        window_bits: libc::c_int,
+        mem_level: libc::c_int,
+        strategy: libc::c_int,
+        version: *const libc::c_char,
+        stream_size: libc::c_int,
+    ) -> libc::c_int;
+    fn deflateBound(strm: *mut ZStream, source_len: libc::c_ulong) -> libc::c_ulong;
+    fn deflate(strm: *mut ZStream, flush: libc::c_int) -> libc::c_int;
+    fn deflateEnd(strm: *mut ZStream) -> libc::c_int;
+    fn inflateInit2_(
+        strm: *mut ZStream,
+        window_bits: libc::c_int,
+        version: *const libc::c_char,
+        stream_size: libc::c_int,
+    ) -> libc::c_int;
+    fn inflateReset(strm: *mut ZStream) -> libc::c_int;
+    fn inflate(strm: *mut ZStream, flush: libc::c_int) -> libc::c_int;
+    fn inflateEnd(strm: *mut ZStream) -> libc::c_int;
+}
+
+/// Native intrinsic: portable compression (mode & 0xF: 0=raw DEFLATE, 1=zlib, 2=gzip;
+/// (mode >> 4) & 0xF: level 0=default, 1..=9), returning a frame-reclaimed `bytes` handle or `0`.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_compress(ptr: i64, len: i64, mode: i64) -> i64 {
+    if len < 0 || (len > 0 && ptr == 0) || (mode & !0xFF) != 0 {
+        return 0;
+    }
+    let fmt = mode & 0xF;
+    let level_bits = (mode >> 4) & 0xF;
+    if fmt > 2 || level_bits > 9 {
+        return 0;
+    }
+    let window_bits: libc::c_int = match fmt {
+        0 => -15,
+        1 => 15,
+        _ => 31,
+    };
+    let level: libc::c_int = if level_bits == 0 {
+        Z_DEFAULT_COMPRESSION
+    } else {
+        level_bits as libc::c_int
+    };
+
+    let mut zs: ZStream = unsafe { std::mem::zeroed() };
+    let init_rc = unsafe {
+        deflateInit2_(
+            &mut zs,
+            level,
+            Z_DEFLATED,
+            window_bits,
+            8,
+            Z_DEFAULT_STRATEGY,
+            zlibVersion(),
+            std::mem::size_of::<ZStream>() as libc::c_int,
+        )
+    };
+    if init_rc != Z_OK {
+        return 0;
+    }
+
+    let in_len = len as usize;
+    let init_cap = (unsafe { deflateBound(&mut zs, in_len as libc::c_ulong) } as usize).max(64);
+    let mut out = Vec::<u8>::with_capacity(init_cap);
+    static EMPTY: u8 = 0;
+    let src: *const u8 = if in_len > 0 {
+        ptr as *const u8
+    } else {
+        &EMPTY
+    };
+    zs.next_in = src;
+    zs.avail_in = 0;
+
+    const MAX_CHUNK: usize = 1 << 30;
+    let mut in_off: usize = 0;
+    let ok = loop {
+        if zs.avail_in == 0 && in_off < in_len {
+            let chunk = (in_len - in_off).min(MAX_CHUNK);
+            zs.next_in = unsafe { src.add(in_off) };
+            zs.avail_in = chunk as libc::c_uint;
+            in_off += chunk;
+        }
+        let flush = if in_off == in_len {
+            Z_FINISH
+        } else {
+            Z_NO_FLUSH
+        };
+        if out.len() == out.capacity() {
+            let grow = out.capacity().max(64);
+            if out.try_reserve(grow).is_err() {
+                break false;
+            }
+        }
+        let spare = out.spare_capacity_mut();
+        let avail = spare.len().min(MAX_CHUNK);
+        zs.next_out = spare.as_mut_ptr().cast::<u8>();
+        zs.avail_out = avail as libc::c_uint;
+        let rc = unsafe { deflate(&mut zs, flush) };
+        let written = avail - (zs.avail_out as usize);
+        unsafe { out.set_len(out.len() + written) };
+        if rc == Z_STREAM_END {
+            break true;
+        }
+        if rc == Z_OK || (rc == Z_BUF_ERROR && zs.avail_out == 0) {
+            continue;
+        }
+        break false;
+    };
+
+    unsafe { deflateEnd(&mut zs) };
+    if !ok {
+        return 0;
+    }
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(out));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
+/// Native intrinsic: portable decompression (mode & 0xF: 0=raw DEFLATE, 1=zlib, 2=gzip),
+/// returning a frame-reclaimed `bytes` handle or `0` on corrupt/truncated input.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_decompress(ptr: i64, len: i64, mode: i64) -> i64 {
+    if ptr == 0 || len <= 0 || (mode & !0xFF) != 0 {
+        return 0;
+    }
+    let fmt = mode & 0xF;
+    if fmt > 2 {
+        return 0;
+    }
+    let window_bits: libc::c_int = match fmt {
+        0 => -15,
+        1 => 15,
+        _ => 31,
+    };
+
+    let mut zs: ZStream = unsafe { std::mem::zeroed() };
+    let init_rc = unsafe {
+        inflateInit2_(
+            &mut zs,
+            window_bits,
+            zlibVersion(),
+            std::mem::size_of::<ZStream>() as libc::c_int,
+        )
+    };
+    if init_rc != Z_OK {
+        return 0;
+    }
+
+    let in_len = len as usize;
+    let init_cap = if in_len < (1 << 24) {
+        in_len * 2
+    } else {
+        in_len
+    }
+    .max(64);
+    let mut out = Vec::<u8>::with_capacity(init_cap);
+    let src = ptr as *const u8;
+
+    const MAX_CHUNK: usize = 1 << 30;
+    let mut in_off: usize = 0;
+    let ok = loop {
+        if zs.avail_in == 0 && in_off < in_len {
+            let chunk = (in_len - in_off).min(MAX_CHUNK);
+            zs.next_in = unsafe { src.add(in_off) };
+            zs.avail_in = chunk as libc::c_uint;
+            in_off += chunk;
+        }
+        if out.len() == out.capacity() {
+            let grow = out.capacity().max(64);
+            if out.try_reserve(grow).is_err() {
+                break false;
+            }
+        }
+        let spare = out.spare_capacity_mut();
+        let avail = spare.len().min(MAX_CHUNK);
+        zs.next_out = spare.as_mut_ptr().cast::<u8>();
+        zs.avail_out = avail as libc::c_uint;
+        let rc = unsafe { inflate(&mut zs, Z_NO_FLUSH) };
+        let written = avail - (zs.avail_out as usize);
+        unsafe { out.set_len(out.len() + written) };
+        if rc == Z_STREAM_END {
+            if in_off < in_len || zs.avail_in > 0 {
+                if fmt == 2 {
+                    if unsafe { inflateReset(&mut zs) } != Z_OK {
+                        break false;
+                    }
+                    continue;
+                }
+                break false;
+            }
+            break true;
+        }
+        if rc == Z_OK {
+            if zs.avail_in == 0 && in_off == in_len && zs.avail_out > 0 {
+                break false;
+            }
+            continue;
+        }
+        if rc == Z_BUF_ERROR && zs.avail_out == 0 {
+            continue;
+        }
+        break false;
+    };
+
+    unsafe { inflateEnd(&mut zs) };
+    if !ok {
+        return 0;
+    }
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(out));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
 /// Native intrinsic: safe overlapping memory copy (`memmove`).
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_copy(dst: i64, src: i64, len: i64) -> i64 {
@@ -3396,7 +3649,9 @@ fn expr_eligible(
                 && arg_is_non_buf_int(len, local_bufs)
                 && arg_is_non_buf_int(seed, local_bufs)
         }
-        IoExpr::MemSha256 { .. } => false,
+        IoExpr::MemSha256 { .. }
+        | IoExpr::MemCompress { .. }
+        | IoExpr::MemDecompress { .. } => false,
         IoExpr::BytesNew { .. } | IoExpr::MapNew => false,
         IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => arg_is_non_buf_int(buf, local_bufs),
         IoExpr::MapGetPtr { map, kptr, klen }

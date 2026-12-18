@@ -1531,6 +1531,28 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vp, vl],
                 ))
             }
+            IoExpr::MemCompress { ptr, len, mode } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let vm = self.eval_arg(mode)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_compress as *const () as usize,
+                    &[vp, vl, vm],
+                ))
+            }
+            IoExpr::MemDecompress { ptr, len, mode } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let vm = self.eval_arg(mode)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_decompress as *const () as usize,
+                    &[vp, vl, vm],
+                ))
+            }
             IoExpr::BytesNew { cap } => {
                 let vc = self.eval_arg(cap)?;
                 Ok(crate::io_jit::emit_intrinsic_call(

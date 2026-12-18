@@ -189,6 +189,16 @@ pub enum FastExpr {
         ptr: FastArg,
         len: FastArg,
     },
+    MemCompress {
+        ptr: FastArg,
+        len: FastArg,
+        mode: FastArg,
+    },
+    MemDecompress {
+        ptr: FastArg,
+        len: FastArg,
+        mode: FastArg,
+    },
     BytesNew {
         cap: FastArg,
     },
@@ -1272,6 +1282,16 @@ impl<'a> SlotCompiler<'a> {
             IoExpr::MemSha256 { ptr, len } => Ok(FastExpr::MemSha256 {
                 ptr: self.resolve_int_arg(ptr)?,
                 len: self.resolve_int_arg(len)?,
+            }),
+            IoExpr::MemCompress { ptr, len, mode } => Ok(FastExpr::MemCompress {
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+                mode: self.resolve_int_arg(mode)?,
+            }),
+            IoExpr::MemDecompress { ptr, len, mode } => Ok(FastExpr::MemDecompress {
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+                mode: self.resolve_int_arg(mode)?,
             }),
             IoExpr::BytesNew { cap } => Ok(FastExpr::BytesNew {
                 cap: self.resolve_int_arg(cap)?,
