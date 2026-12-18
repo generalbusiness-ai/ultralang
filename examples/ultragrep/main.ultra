@@ -1,5 +1,520 @@
-# Entry shell for examples/ultragrep (Coordinator seeded).
+# Drop-in POSIX `grep` CLI (`examples/ultragrep`) — 100% portable `ext:0`, AOT, macOS+Linux!
+# Uses built-in `file_read` (mmap), `dir_list_typed` (zero-lstat), `path_stat`, `io_read_all`,
+# `io_write`, `re_compile`/`re_match`/`re_find`, `for_lines`, `mem_find`, `mem_find_u8`,
+# `mem_count_u8`, `mem_cmp_ci`, `bytes`, `vec`, and `exit` — ZERO C `extern`s!
+
+io ug_err (msg_p, msg_l)
+  io_write 2 "ultragrep: "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  0
+
+io ug_err_file (fp, fl, msg_p, msg_l)
+  io_write 2 "ultragrep: "
+  io_write 2 fp fl
+  io_write 2 ": "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  0
+
+# Parse non-negative decimal integer. Returns >= 0 on success, -1 on invalid input.
+io ug_parse_uint (p, n) -> i64
+  if n <= 0; return -1; end
+  acc = 0
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'; return -1; end
+    acc = acc * 10 + (c - '0')
+  end
+  acc
+
+# Check if s[0..n] starts with prefix pre[0..plen].
+io ug_starts_with (s, n, pre, plen) -> i64
+  if n < plen; return 0; end
+  mem_eq s pre plen
+
+# Scan one regular file (mmap via file_read, auto-reclaimed on return).
+io ug_scan_file (cfg:GrepCfg, fp, fl, show_fn) -> i64
+  fb = file_read fp fl
+  if fb == 0
+    st = path_stat fp fl
+    if cfg.no_msgs == 0
+      if st == -2
+        ug_err_file fp fl "Is a directory" 14
+      else
+        ug_err_file fp fl "No such file or directory" 25
+      end
+    end
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  ug_scan_buf cfg (bytes_ptr fb) (bytes_len fb) fp fl show_fn
+
+# Scan stdin (auto-reclaimed on return).
+io ug_scan_stdin (cfg:GrepCfg, show_fn) -> i64
+  sb = io_read_all 0
+  if sb == 0
+    if cfg.no_msgs == 0
+      ug_err "failed to read stdin" 20
+    end
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  ug_scan_buf cfg (bytes_ptr sb) (bytes_len sb) "(standard input)" 16 show_fn
+
+# Zero-lstat recursive directory walk using `dir_list_typed`.
+io ug_walk_dir (cfg:GrepCfg, dp, dl, show_fn) -> i64
+  entries = dir_list_typed dp dl
+  if entries == 0
+    if cfg.no_msgs == 0
+      ug_err_file dp dl "Cannot open directory" 21
+    end
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  has_slash = dl > 0 && (ptr_read_u8 dp (dl - 1)) == '/'
+  child = bytes_new (dl + 64)
+  for_lines lp ll in entries
+    if cfg.quiet != 0 && cfg.matched_any != 0; break; end
+    if ll < 3; continue; end
+    kind = ptr_read_u8 lp 0
+    np = lp + 2
+    nl = ll - 2
+    if kind == 'f'
+      bytes_clear child
+      bytes_push child dp dl
+      if has_slash == 0; bytes_push_u8 child '/'; end
+      bytes_push child np nl
+      ug_scan_file cfg (bytes_ptr child) (bytes_len child) show_fn
+    elif kind == 'd'
+      bytes_clear child
+      bytes_push child dp dl
+      if has_slash == 0; bytes_push_u8 child '/'; end
+      bytes_push child np nl
+      ug_walk_dir cfg (bytes_ptr child) (bytes_len child) show_fn
+    elif kind == '?'
+      bytes_clear child
+      bytes_push child dp dl
+      if has_slash == 0; bytes_push_u8 child '/'; end
+      bytes_push child np nl
+      cp = bytes_ptr child
+      cl = bytes_len child
+      st = path_stat cp cl
+      if st == -2
+        ug_walk_dir cfg cp cl show_fn
+      elif st >= 0
+        ug_scan_file cfg cp cl show_fn
+      end
+    end
+  end
+  0
+
+# Dispatch one CLI file operand (stdin "-", directory under -r/-R, or regular file).
+io ug_scan_path (cfg:GrepCfg, fp, fl, show_fn) -> i64
+  if (str_eq fp fl "-") != 0
+    return ug_scan_stdin cfg show_fn
+  end
+  if cfg.recursive != 0
+    st = path_stat fp fl
+    if st == -2
+      return ug_walk_dir cfg fp fl show_fn
+    elif st == -1
+      if cfg.no_msgs == 0
+        ug_err_file fp fl "No such file or directory" 25
+      end
+      cfg.had_err = 1
+      RECORD_ERR
+      return 0
+    end
+  end
+  ug_scan_file cfg fp fl show_fn
 
 io main ()
-rc = io_call ug_cli_main
-c_exit rc
+  cfg:GrepCfg = alloc GrepCfg
+  cfg.is_ere = 0
+  cfg.is_fixed = 0
+  cfg.icase = 0
+  cfg.invert = 0
+  cfg.word = 0
+  cfg.line_x = 0
+  cfg.count_only = 0
+  cfg.line_num = 0
+  cfg.files_with = 0
+  cfg.files_without = 0
+  cfg.quiet = 0
+  cfg.only_match = 0
+  cfg.show_fn = -1
+  cfg.recursive = 0
+  cfg.no_msgs = 0
+  cfg.has_max = 0
+  cfg.max_count = 0
+  cfg.num_pats = 0
+  cfg.pat_p = vec_new 8
+  cfg.pat_l = vec_new 8
+  cfg.pat_re = vec_new 8
+  cfg.pat_kind = vec_new 8
+  cfg.pat_bol = vec_new 8
+  cfg.fast_mode = 0
+  cfg.fast_p = 0
+  cfg.fast_l = 0
+  cfg.ci_anchor_idx = 0
+  cfg.ci_anchor_lo = 0
+  cfg.ci_anchor_hi = 0
+  cfg.cs_check_idx = 0
+  cfg.cs_check_byte = 0
+  cfg.matched_any = 0
+  cfg.had_err = 0
+  cfg.out = bytes_new 65536
+
+  raw_pats_p = vec_new 8
+  raw_pats_l = vec_new 8
+  patfiles_p = vec_new 4
+  patfiles_l = vec_new 4
+  pos_p = vec_new 8
+  pos_l = vec_new 8
+  has_explicit_pat = 0
+  seen_dashdash = 0
+
+  argc = arg_count
+  i = 0
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if seen_dashdash != 0 || al < 2 || (ptr_read_u8 ap 0) != '-'
+      vec_push pos_p ap
+      vec_push pos_l al
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--") != 0
+      seen_dashdash = 1
+      i += 1
+      continue
+    end
+    # Long options (`--...`)
+    if (ptr_read_u8 ap 1) == '-'
+      if (str_eq ap al "--extended-regexp") != 0
+        cfg.is_ere = 1; cfg.is_fixed = 0; i += 1
+      elif (str_eq ap al "--fixed-strings") != 0
+        cfg.is_fixed = 1; cfg.is_ere = 0; i += 1
+      elif (str_eq ap al "--basic-regexp") != 0
+        cfg.is_ere = 0; cfg.is_fixed = 0; i += 1
+      elif (str_eq ap al "--ignore-case") != 0
+        cfg.icase = 1; i += 1
+      elif (str_eq ap al "--invert-match") != 0
+        cfg.invert = 1; i += 1
+      elif (str_eq ap al "--word-regexp") != 0
+        cfg.word = 1; i += 1
+      elif (str_eq ap al "--line-regexp") != 0
+        cfg.line_x = 1; i += 1
+      elif (str_eq ap al "--count") != 0
+        cfg.count_only = 1; i += 1
+      elif (str_eq ap al "--line-number") != 0
+        cfg.line_num = 1; i += 1
+      elif (str_eq ap al "--files-with-matches") != 0
+        cfg.files_with = 1; cfg.files_without = 0; i += 1
+      elif (str_eq ap al "--files-without-match") != 0
+        cfg.files_without = 1; cfg.files_with = 0; i += 1
+      elif (str_eq ap al "--quiet") != 0 || (str_eq ap al "--silent") != 0
+        cfg.quiet = 1; i += 1
+      elif (str_eq ap al "--only-matching") != 0
+        cfg.only_match = 1; i += 1
+      elif (str_eq ap al "--no-filename") != 0
+        cfg.show_fn = 0; i += 1
+      elif (str_eq ap al "--with-filename") != 0
+        cfg.show_fn = 1; i += 1
+      elif (str_eq ap al "--recursive") != 0
+        cfg.recursive = 1; i += 1
+      elif (str_eq ap al "--dereference-recursive") != 0
+        cfg.recursive = 2; i += 1
+      elif (str_eq ap al "--no-messages") != 0
+        cfg.no_msgs = 1; i += 1
+      elif (str_eq ap al "--max-count") != 0
+        if i + 1 >= argc
+          ug_err "option '--max-count' requires an argument" 41
+          exit 2
+        end
+        mv = ug_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
+        if mv < 0
+          ug_err "invalid max count" 17
+          exit 2
+        end
+        cfg.has_max = 1; cfg.max_count = mv; i += 2
+      elif (ug_starts_with ap al "--max-count=" 12) != 0
+        mv = ug_parse_uint (ap + 12) (al - 12)
+        if mv < 0
+          ug_err "invalid max count" 17
+          exit 2
+        end
+        cfg.has_max = 1; cfg.max_count = mv; i += 1
+      elif (str_eq ap al "--regexp") != 0
+        if i + 1 >= argc
+          ug_err "option '--regexp' requires an argument" 38
+          exit 2
+        end
+        vec_push raw_pats_p (arg_ptr (i + 1))
+        vec_push raw_pats_l (arg_len (i + 1))
+        has_explicit_pat = 1; i += 2
+      elif (ug_starts_with ap al "--regexp=" 9) != 0
+        vec_push raw_pats_p (ap + 9)
+        vec_push raw_pats_l (al - 9)
+        has_explicit_pat = 1; i += 1
+      elif (str_eq ap al "--file") != 0
+        if i + 1 >= argc
+          ug_err "option '--file' requires an argument" 36
+          exit 2
+        end
+        vec_push patfiles_p (arg_ptr (i + 1))
+        vec_push patfiles_l (arg_len (i + 1))
+        has_explicit_pat = 1; i += 2
+      elif (ug_starts_with ap al "--file=" 7) != 0
+        vec_push patfiles_p (ap + 7)
+        vec_push patfiles_l (al - 7)
+        has_explicit_pat = 1; i += 1
+      else
+        io_write 2 "ultragrep: unrecognized option '"
+        io_write 2 ap al
+        io_write 2 "'\n"
+        exit 2
+      end
+      continue
+    end
+
+    # Short flags (supports bundling like `-in`, `-rn`, `-ivc`, `-m2`, `-ePAT`, `-fFILE`)
+    k = 1
+    step = 1
+    while k < al
+      fc = ptr_read_u8 ap k
+      if fc == 'E'
+        cfg.is_ere = 1; cfg.is_fixed = 0
+      elif fc == 'F'
+        cfg.is_fixed = 1; cfg.is_ere = 0
+      elif fc == 'G'
+        cfg.is_ere = 0; cfg.is_fixed = 0
+      elif fc == 'i'
+        cfg.icase = 1
+      elif fc == 'v'
+        cfg.invert = 1
+      elif fc == 'w'
+        cfg.word = 1
+      elif fc == 'x'
+        cfg.line_x = 1
+      elif fc == 'c'
+        cfg.count_only = 1
+      elif fc == 'n'
+        cfg.line_num = 1
+      elif fc == 'l'
+        cfg.files_with = 1; cfg.files_without = 0
+      elif fc == 'L'
+        cfg.files_without = 1; cfg.files_with = 0
+      elif fc == 'q'
+        cfg.quiet = 1
+      elif fc == 'o'
+        cfg.only_match = 1
+      elif fc == 'h'
+        cfg.show_fn = 0
+      elif fc == 'H'
+        cfg.show_fn = 1
+      elif fc == 'r'
+        cfg.recursive = 1
+      elif fc == 'R'
+        cfg.recursive = 2
+      elif fc == 's'
+        cfg.no_msgs = 1
+      elif fc == 'e'
+        if k + 1 < al
+          vec_push raw_pats_p (ap + k + 1)
+          vec_push raw_pats_l (al - k - 1)
+        elif i + 1 < argc
+          vec_push raw_pats_p (arg_ptr (i + 1))
+          vec_push raw_pats_l (arg_len (i + 1))
+          step = 2
+        else
+          ug_err "option '-e' requires an argument" 32
+          exit 2
+        end
+        has_explicit_pat = 1
+        break
+      elif fc == 'f'
+        if k + 1 < al
+          vec_push patfiles_p (ap + k + 1)
+          vec_push patfiles_l (al - k - 1)
+        elif i + 1 < argc
+          vec_push patfiles_p (arg_ptr (i + 1))
+          vec_push patfiles_l (arg_len (i + 1))
+          step = 2
+        else
+          ug_err "option '-f' requires an argument" 32
+          exit 2
+        end
+        has_explicit_pat = 1
+        break
+      elif fc == 'm'
+        mp = 0
+        ml = 0
+        if k + 1 < al
+          mp = ap + k + 1
+          ml = al - k - 1
+        elif i + 1 < argc
+          mp = arg_ptr (i + 1)
+          ml = arg_len (i + 1)
+          step = 2
+        else
+          ug_err "option '-m' requires an argument" 32
+          exit 2
+        end
+        mv = ug_parse_uint mp ml
+        if mv < 0
+          ug_err "invalid max count" 17
+          exit 2
+        end
+        cfg.has_max = 1
+        cfg.max_count = mv
+        break
+      else
+        io_write 2 "ultragrep: invalid option -- '"
+        io_write 2 (ap + k) 1
+        io_write 2 "'\n"
+        exit 2
+      end
+      k += 1
+    end
+    i += step
+  end
+
+  # Determine patterns vs file operands
+  files_p = vec_new 8
+  files_l = vec_new 8
+  npos = vec_len pos_p
+  if has_explicit_pat == 0
+    if npos == 0
+      ug_err "usage: ultragrep [-EFGivwxclLqohHrRsn] [-e pat] [-f file] [-m num] [pat] [file ...]" 85
+      exit 2
+    end
+    vec_push raw_pats_p pos_p[0]
+    vec_push raw_pats_l pos_l[0]
+    for fi 1 npos
+      vec_push files_p pos_p[fi]
+      vec_push files_l pos_l[fi]
+    end
+  else
+    for fi 0 npos
+      vec_push files_p pos_p[fi]
+      vec_push files_l pos_l[fi]
+    end
+  end
+
+  # Expand newline-separated patterns from -e / positional arg and -f pattern files.
+  # Allocations for -f files and `re_compile` live directly in `main`'s arena!
+  exp_p = vec_new 8
+  exp_l = vec_new 8
+  for ri 0 (vec_len raw_pats_p)
+    rp = raw_pats_p[ri]
+    rl = raw_pats_l[ri]
+    if rl == 0
+      vec_push exp_p rp
+      vec_push exp_l 0
+    else
+      for_lines pp pl in rp rl
+        vec_push exp_p pp
+        vec_push exp_l pl
+      end
+    end
+  end
+  for pfi 0 (vec_len patfiles_p)
+    pfp = patfiles_p[pfi]
+    pfl = patfiles_l[pfi]
+    pbuf = if (str_eq pfp pfl "-") != 0 then (io_read_all 0) else (file_read pfp pfl) end
+    if pbuf == 0
+      ug_err_file pfp pfl "No such file or directory" 25
+      exit 2
+    end
+    if (bytes_len pbuf) > 0
+      for_lines pp pl in pbuf
+        vec_push exp_p pp
+        vec_push exp_l pl
+      end
+    end
+  end
+
+  # Compile all patterns directly in `main`'s arena frame
+  reflags = (if cfg.is_ere != 0 then 1 else 0 end) | (if cfg.icase != 0 then 2 else 0 end) | 4
+  for pi 0 (vec_len exp_p)
+    pp = exp_p[pi]
+    pl = exp_l[pi]
+    if pl == 0
+      vec_push cfg.pat_p pp
+      vec_push cfg.pat_l 0
+      vec_push cfg.pat_re 0
+      vec_push cfg.pat_kind 0
+      vec_push cfg.pat_bol 0
+    elif cfg.is_fixed != 0 || (ug_is_pure_lit pp pl cfg.is_ere) != 0
+      vec_push cfg.pat_p pp
+      vec_push cfg.pat_l pl
+      vec_push cfg.pat_re 0
+      vec_push cfg.pat_kind 1
+      vec_push cfg.pat_bol 0
+    else
+      re = re_compile pp pl reflags
+      if re == 0
+        ug_err "invalid regular expression" 26
+        exit 2
+      end
+      vec_push cfg.pat_p pp
+      vec_push cfg.pat_l pl
+      vec_push cfg.pat_re re
+      vec_push cfg.pat_kind 2
+      vec_push cfg.pat_bol (ug_is_bol_only pp pl cfg.is_ere)
+    end
+    cfg.num_pats += 1
+  end
+
+  ug_setup_fast_path cfg
+
+  # Enter verified SCAN phase
+  START_SCAN
+
+  nfiles = vec_len files_p
+  show_fn = cfg.show_fn
+  if show_fn < 0
+    show_fn = if nfiles > 1 || cfg.recursive != 0 then 1 else 0 end
+  end
+
+  if nfiles == 0
+    if cfg.recursive != 0
+      ug_walk_dir cfg "." 1 show_fn
+    else
+      ug_scan_stdin cfg show_fn
+    end
+  else
+    for fi 0 nfiles
+      if cfg.quiet != 0 && cfg.matched_any != 0; break; end
+      ug_scan_path cfg files_p[fi] files_l[fi] show_fn
+    end
+  end
+
+  # Final flush of 64 KB output buffer
+  out = cfg.out
+  if (bytes_len out) > 0
+    io_write 1 (bytes_ptr out) (bytes_len out)
+  end
+
+  FINISH
+
+  # Exact POSIX grep exit code semantics:
+  #   -q matched -> 0 (even if an earlier file errored)
+  #   otherwise had_err -> 2
+  #   otherwise matched_any -> 0
+  #   otherwise -> 1
+  if cfg.quiet != 0 && cfg.matched_any != 0
+    exit 0
+  elif cfg.had_err != 0
+    exit 2
+  elif cfg.matched_any != 0
+    exit 0
+  else
+    exit 1
+  end

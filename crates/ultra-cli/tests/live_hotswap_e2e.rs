@@ -2949,3 +2949,160 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v026_bytes_handle_polymorphism() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v026_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let tree = tmp.join("tree");
+    let sub = tree.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let lit_file = tmp.join("lit_data.txt");
+
+    let src = format!(
+        r#"
+io main ()
+  dir_buf = bytes_new 128
+  bytes_push dir_buf (arg_ptr 0) (arg_len 0)
+
+  path_buf = bytes_new 128
+  bytes_push path_buf dir_buf
+  bytes_push path_buf "/note.txt"
+
+  data_buf = bytes_new 32
+  bytes_push data_buf "hello_v026"
+
+  # 1. file_write & file_append with bytes handles in BOTH statement and expression positions
+  file_write path_buf data_buf
+  rc_app = file_append path_buf "!"
+  extra = bytes_new 8
+  bytes_push extra "_ok"
+  file_append path_buf extra
+
+  # Also test "lit" + data_buf and path_buf + "lit" forms
+  rc_lit1 = file_write "{lit_file}" data_buf
+  rc_lit2 = file_append "{lit_file}" extra
+  lit_path = bytes_new 128
+  bytes_push lit_path "{lit_file}"
+  f_lit = file_read lit_path
+  lit_ok = (rc_lit1 == 0) && (rc_lit2 == 0) && (f_lit != 0) && (str_eq (bytes_ptr f_lit) (bytes_len f_lit) "hello_v026_ok") != 0
+
+  # 2. file_read path_buf (RHS) + path_stat in RHS and inline expression
+  f = file_read path_buf
+  read_ok = (f != 0) && (str_eq (bytes_ptr f) (bytes_len f) "hello_v026!_ok") != 0
+  st_file = path_stat path_buf
+  st_ok = (st_file == 14) && ((path_stat dir_buf) == -2)
+
+  # 3. dir_list dir_buf and dir_list_typed dir_buf
+  dl = dir_list dir_buf
+  saw_note = 0
+  saw_sub = 0
+  for_lines np nl in dl
+    if (str_eq np nl "note.txt") != 0; saw_note = 1; end
+    if (str_eq np nl "sub") != 0; saw_sub = 1; end
+  end
+  dt = dir_list_typed dir_buf
+  saw_tn = 0
+  saw_ts = 0
+  for_lines lp ll in dt
+    if (str_eq lp ll "f\tnote.txt") != 0; saw_tn = 1; end
+    if (str_eq lp ll "d\tsub") != 0; saw_ts = 1; end
+  end
+  dir_ok = (saw_note == 1) && (saw_sub == 1) && (saw_tn == 1) && (saw_ts == 1)
+
+  # 4. env_get env_buf (set & unset)
+  env_buf = bytes_new 32
+  bytes_push env_buf "ULTRA_V026_KEY"
+  ev = env_get env_buf
+  miss_buf = bytes_new 32
+  bytes_push miss_buf "ULTRA_V026_MISSING_KEY"
+  ev_ok = (ev != 0) && (str_eq (bytes_ptr ev) (bytes_len ev) "poly_ok") != 0 && ((env_get miss_buf) == 0)
+
+  # 5. re_compile pat_buf 1 (plus default flags, re_match/re_find with bytes handle)
+  pat_buf = bytes_new 32
+  bytes_push pat_buf "[a-z]+_v[0-9]+"
+  re1 = re_compile pat_buf 1
+  re2 = re_compile pat_buf
+  m1 = re_match re1 f
+  sp = re_find re2 f
+  st = sp >> 32
+  ml = sp & 0xFFFFFFFF
+  re_ok = (re1 != 0) && (re2 != 0) && (m1 == 1) && (st == 0) && (ml == 10)
+
+  # 6. Statement form `file_write path_buf "lit"` + re-read check
+  rc_ow = file_write path_buf "final"
+  f2 = file_read path_buf
+  ow_ok = (rc_ow == 0) && (f2 != 0) && (str_eq (bytes_ptr f2) (bytes_len f2) "final") != 0
+
+  ok = (rc_app == 0) && (lit_ok == 1) && (read_ok == 1) && (st_ok == 1) && (dir_ok == 1) && (ev_ok == 1) && (re_ok == 1) && (ow_ok == 1)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#,
+        lit_file = lit_file.to_str().unwrap(),
+    );
+
+    let src_path = tmp.join("v026.ultra");
+    let exe_path = tmp.join("v026_bin");
+    std::fs::write(&src_path, &src).unwrap();
+
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "check failed: {}", String::from_utf8_lossy(&chk.stderr));
+
+    // 1. JIT run (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap(), "--", tree.to_str().unwrap()])
+        .env("ULTRA_V026_KEY", "poly_ok")
+        .env_remove("ULTRA_V026_MISSING_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. Native AOT (`ultra build`, asserting `(aot |`) + run + pull roundtrip
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path)
+        .arg(tree.to_str().unwrap())
+        .env("ULTRA_V026_KEY", "poly_ok")
+        .env_remove("ULTRA_V026_MISSING_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

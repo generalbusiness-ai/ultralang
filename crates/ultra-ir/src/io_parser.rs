@@ -576,23 +576,71 @@ fn desugar_infix(
         && !matches!(parse_io_arg(&toks[2], line_no), Ok(IoArg::Str(_)))
     {
         let src = parse_io_arg(&toks[2], line_no)?;
-        let p_var = format!("__iw_p_{}", *tmp_counter);
-        let l_var = format!("__iw_l_{}", *tmp_counter);
-        *tmp_counter += 1;
-        pre.push(IoStmt::Let {
-            name: p_var.clone(),
-            expr: IoExpr::BytesPtr { buf: src.clone() },
-        });
-        pre.push(IoStmt::Let {
-            name: l_var.clone(),
-            expr: IoExpr::BytesLen { buf: src },
-        });
+        let (p_var, l_var) = emit_bytes_slice(src, tmp_counter, pre);
         return Ok(vec![
             "io_write".to_string(),
             toks[1].clone(),
             p_var,
             l_var,
         ]);
+    }
+    // Bytes-handle shorthand for 1-arg slice builtins: `<op> <bytes>` -> `<op> __bh_p __bh_l`
+    if toks.len() == 2
+        && matches!(
+            toks[0].as_str(),
+            "file_read" | "dir_list" | "dir_list_typed" | "path_stat" | "env_get"
+        )
+        && infix_op(&toks[1]).is_none()
+        && !matches!(parse_io_arg(&toks[1], line_no), Ok(IoArg::Str(_)))
+    {
+        let h = parse_io_arg(&toks[1], line_no)?;
+        let (p_var, l_var) = emit_bytes_slice(h, tmp_counter, pre);
+        return Ok(vec![toks[0].clone(), p_var, l_var]);
+    }
+    // Bytes-handle shorthand for `file_write` / `file_append`:
+    // 3-token `(path_lit|path_buf, data_lit|data_buf)` -> canonical 4-arg `<op> <pptr> <plen> <dptr> <dlen>`
+    if toks.len() == 3
+        && matches!(toks[0].as_str(), "file_write" | "file_append")
+        && !toks[1..].iter().any(|t| infix_op(t).is_some())
+    {
+        let a1 = parse_io_arg(&toks[1], line_no)?;
+        let a2 = parse_io_arg(&toks[2], line_no)?;
+        if !matches!((&a1, &a2), (IoArg::Str(_), IoArg::Str(_))) {
+            let (pp, pl) = match a1 {
+                IoArg::Str(ref s) => (toks[1].clone(), s.len().to_string()),
+                h => emit_bytes_slice(h, tmp_counter, pre),
+            };
+            let (dp, dl) = match a2 {
+                IoArg::Str(ref s) => (toks[2].clone(), s.len().to_string()),
+                h => emit_bytes_slice(h, tmp_counter, pre),
+            };
+            return Ok(vec![toks[0].clone(), pp, pl, dp, dl]);
+        }
+    }
+    // Bytes-handle shorthand for `re_compile <pat_buf> [flags]`
+    if (toks.len() == 2 || toks.len() == 3)
+        && toks[0] == "re_compile"
+        && !toks[1..].iter().any(|t| infix_op(t).is_some())
+        && !matches!(parse_io_arg(&toks[1], line_no), Ok(IoArg::Str(_)))
+    {
+        let pat = parse_io_arg(&toks[1], line_no)?;
+        let (p_var, l_var) = emit_bytes_slice(pat, tmp_counter, pre);
+        let flags_tok = if toks.len() == 3 {
+            toks[2].clone()
+        } else {
+            "1".to_string()
+        };
+        return Ok(vec!["re_compile".to_string(), p_var, l_var, flags_tok]);
+    }
+    // Bytes-handle shorthand for `re_match|re_find <re> <text_buf>`
+    if toks.len() == 3
+        && matches!(toks[0].as_str(), "re_match" | "re_find")
+        && !toks[1..].iter().any(|t| infix_op(t).is_some())
+        && !matches!(parse_io_arg(&toks[2], line_no), Ok(IoArg::Str(_)))
+    {
+        let src = parse_io_arg(&toks[2], line_no)?;
+        let (p_var, l_var) = emit_bytes_slice(src, tmp_counter, pre);
+        return Ok(vec![toks[0].clone(), toks[1].clone(), p_var, l_var]);
     }
     if toks.len() == 2 && toks[0] == "!" {
         return Ok(vec!["not".to_string(), toks[1].clone()]);
@@ -643,6 +691,25 @@ fn desugar_infix(
         tmp
     };
     Ok(vec![op_name.to_string(), lhs_arg, rhs_arg])
+}
+
+fn emit_bytes_slice(
+    h: IoArg,
+    tmp_counter: &mut usize,
+    pre: &mut Vec<IoStmt>,
+) -> (String, String) {
+    let p_var = format!("__bh_p_{}", *tmp_counter);
+    let l_var = format!("__bh_l_{}", *tmp_counter);
+    *tmp_counter += 1;
+    pre.push(IoStmt::Let {
+        name: p_var.clone(),
+        expr: IoExpr::BytesPtr { buf: h.clone() },
+    });
+    pre.push(IoStmt::Let {
+        name: l_var.clone(),
+        expr: IoExpr::BytesLen { buf: h },
+    });
+    (p_var, l_var)
 }
 
 fn is_ident(s: &str) -> bool {
@@ -2725,7 +2792,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 let IoArg::Str(ref s) = p else {
                     return Err(ParseError {
                         line: line_no,
-                        message: format!("{head} expects: {head} <\"lit\"> OR {head} <ptr> <len>"),
+                        message: format!("{head} expects: {head} <\"lit\"|bytes> OR {head} <ptr> <len>"),
                     });
                 };
                 let l = IoArg::Lit(s.len() as i64);
@@ -2738,7 +2805,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             } else {
                 return Err(ParseError {
                     line: line_no,
-                    message: format!("{head} expects: {head} <ptr> <len>"),
+                    message: format!("{head} expects: {head} <\"lit\"|bytes> OR {head} <ptr> <len>"),
                 });
             };
             Ok(match head {
@@ -2750,14 +2817,14 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             })
         }
         "re_compile" => {
-            // `re_compile "pat" [flags]` (2 or 3 toks) OR `re_compile ptr len flags` (4 toks)
+            // `re_compile "pat"|pat_bytes [flags]` (2 or 3 toks) OR `re_compile ptr len flags` (4 toks)
             match toks.len() {
                 2 => {
                     let p = parse_io_arg(&toks[1], line_no)?;
                     let IoArg::Str(ref s) = p else {
                         return Err(ParseError {
                             line: line_no,
-                            message: "re_compile expects: re_compile <\"pat\"> [flags] OR re_compile <ptr> <len> <flags>".into(),
+                            message: "re_compile expects: re_compile <\"pat\"|pat_bytes> [flags] OR re_compile <ptr> <len> <flags>".into(),
                         });
                     };
                     let l = IoArg::Lit(s.len() as i64);
@@ -2768,7 +2835,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                     let IoArg::Str(ref s) = p else {
                         return Err(ParseError {
                             line: line_no,
-                            message: "re_compile expects: re_compile <\"pat\"> [flags] OR re_compile <ptr> <len> <flags>".into(),
+                            message: "re_compile expects: re_compile <\"pat\"|pat_bytes> [flags] OR re_compile <ptr> <len> <flags>".into(),
                         });
                     };
                     let l = IoArg::Lit(s.len() as i64);
@@ -2782,7 +2849,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 }),
                 _ => Err(ParseError {
                     line: line_no,
-                    message: "re_compile expects: re_compile <\"pat\"> [flags] OR re_compile <ptr> <len> <flags>".into(),
+                    message: "re_compile expects: re_compile <\"pat\"|pat_bytes> [flags] OR re_compile <ptr> <len> <flags>".into(),
                 }),
             }
         }
@@ -2795,7 +2862,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                     let IoArg::Str(ref s) = p else {
                         return Err(ParseError {
                             line: line_no,
-                            message: format!("{} expects: {} <re> <\"text\"> OR <re> <ptr> <len>", toks[0], toks[0]),
+                            message: format!("{} expects: {} <re> <\"text\"|bytes> OR <re> <ptr> <len>", toks[0], toks[0]),
                         });
                     };
                     let l = IoArg::Lit(s.len() as i64);
@@ -2809,7 +2876,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 _ => {
                     return Err(ParseError {
                         line: line_no,
-                        message: format!("{} expects: {} <re> <ptr> <len>", toks[0], toks[0]),
+                        message: format!("{} expects: {} <re> <\"text\"|bytes> OR <re> <ptr> <len>", toks[0], toks[0]),
                     });
                 }
             };
