@@ -108,4 +108,58 @@ inv stays_under_8 reg_bound x < 8
         let proof = model_check(&checked_fixed, ModelCheckConfig::default()).unwrap();
         assert!(proof.exhaustive);
     }
+
+    #[test]
+    fn coi_slicing_proves_protocol_exhaustively_despite_cosmetic_counters_and_pointers() {
+        let proto = r#"
+state Service
+reg tick 0..1000000000 0
+reg client_cnt 0..32 0
+tbl clients cap 32 (authed, nick_ptr, fd)
+rel rooms cap 64 arity 2
+
+tx TICK ()
+reg_set tick (min (add (reg_get tick) 1) 1000000000)
+
+tx CONNECT (cid:0..31, nptr:i64, fd:0..1000)
+guard (not (tbl_has clients cid))
+tbl_put clients cid 0 nptr fd
+reg_set client_cnt (tbl_count clients)
+
+tx AUTH (cid:0..31)
+guard (tbl_has clients cid)
+np = tbl_get clients cid nick_ptr
+fd = tbl_get clients cid fd
+tbl_put clients cid 1 np fd
+
+tx JOIN (cid:0..31, room:0..7)
+guard (tbl_has clients cid)
+guard (eq (tbl_get clients cid authed) 1)
+rel_add rooms cid room
+
+tx DROP (cid:0..31)
+guard (tbl_has clients cid)
+rel_del_where rooms 0 cid
+tbl_del clients cid
+reg_set client_cnt (tbl_count clients)
+
+inv no_ghosts no_dangling rooms 0 clients
+inv authed_only col_implies_no_rel clients authed 0 rooms 0
+inv cnt_sync count_eq tbl clients client_cnt
+inv tick_nonneg reg_bound tick >= 0
+"#;
+        let checked = check_module(parse_module(proto).unwrap()).unwrap();
+        let proof = model_check(&checked, ModelCheckConfig::default()).unwrap();
+        assert!(
+            proof.exhaustive,
+            "COI slicing should prove protocol exhaustively despite tick + pointer cols"
+        );
+        assert!(proof.states_explored < 500, "got {}", proof.states_explored);
+
+        // Removing `rel_del_where` must still be caught immediately under COI slicing!
+        let buggy = proto.replace("rel_del_where rooms 0 cid\n", "");
+        let checked_bug = check_module(parse_module(&buggy).unwrap()).unwrap();
+        let fail = model_check(&checked_bug, ModelCheckConfig::default()).unwrap_err();
+        assert_eq!(fail.invariant, "no_ghosts");
+    }
 }

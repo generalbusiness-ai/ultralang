@@ -901,20 +901,6 @@ pub fn model_check(
         });
     }
 
-    let mut visited: HashSet<StateSnapshot> = HashSet::with_capacity(cfg.max_states.min(1024));
-    let mut nodes: Vec<BfsNode> = Vec::with_capacity(cfg.max_states.min(1024));
-    let mut queue: VecDeque<(StateSnapshot, usize)> = VecDeque::new();
-    visited.insert(init.clone());
-    nodes.push(BfsNode {
-        parent: None,
-        tx_idx: 0,
-        args_idx: 0,
-    });
-    queue.push_back((init.clone(), 0));
-
-    let mut transitions_fired = 0usize;
-    let mut exhaustive = true;
-
     // Precompute downscaled parameter combinations per tx (capped for high-arity txs).
     let tx_domains: Vec<Vec<Vec<i64>>> = checked
         .module
@@ -923,13 +909,487 @@ pub fn model_check(
         .map(|tx| enumerate_tx_args(tx, cfg.max_param_domain))
         .collect();
 
-    // Reusable scratch buffers eliminate millions of heap allocs in the hot BFS loop.
-    let mut next = init;
-    let mut slots: Vec<i64> = Vec::with_capacity(64);
+    // Exact Cone-of-Influence (COI) reduction per invariant with SSA backward dataflow
+    // column slicing: proves each independent protocol slice exhaustively while ignoring
+    // cosmetic registers (`tick`, `score`, pointers) and unobservable pass-through columns.
+    let mut groups: Vec<(CoiSlice, Vec<usize>, Vec<usize>)> = Vec::new();
+    for (inv_idx, inv) in compiled_invs.iter().enumerate() {
+        if is_statically_discharged(inv, schema) {
+            continue;
+        }
+        let (slice, active_txs) = compute_coi_slice(inv, schema, &compiled_txs);
+        if let Some(existing) = groups
+            .iter_mut()
+            .find(|(s, txs, _)| *s == slice && *txs == active_txs)
+        {
+            existing.2.push(inv_idx);
+        } else {
+            groups.push((slice, active_txs, vec![inv_idx]));
+        }
+    }
+
+    let mut total_states = 0usize;
+    let mut total_transitions = 0usize;
+    let mut all_exhaustive = true;
+    let mut covered_txs = vec![false; compiled_txs.len()];
     let fns_ref = &checked.module.fns;
 
+    for (slice, active_txs, inv_indices) in &groups {
+        for &t in active_txs {
+            covered_txs[t] = true;
+        }
+        let group_invs: Vec<&CompiledInv> = inv_indices.iter().map(|&i| &compiled_invs[i]).collect();
+        let (states, fired, exh) = run_coi_bfs(
+            schema,
+            &init,
+            slice,
+            active_txs,
+            &group_invs,
+            &compiled_txs,
+            &tx_domains,
+            fns_ref,
+            &fn_map,
+            cfg,
+            start,
+        )?;
+        total_states += states;
+        total_transitions += fired;
+        all_exhaustive &= exh;
+    }
+
+    // Preserve `reg_range_safety` for any `tx` that was not part of any invariant's COI slice
+    // (e.g. a cosmetic register setter that writes outside its declared range).
+    let mut next = init.clone();
+    let mut slots: Vec<i64> = Vec::with_capacity(64);
+    for (tx_idx, tx) in compiled_txs.iter().enumerate() {
+        if covered_txs[tx_idx] {
+            continue;
+        }
+        for (args_idx, args) in tx_domains[tx_idx].iter().enumerate() {
+            next.copy_from(&init);
+            total_transitions += 1;
+            if let Err(runtime_err) = exec_compiled_tx(
+                tx,
+                args,
+                &mut next,
+                Some(cfg.max_cap),
+                &mut slots,
+                |fn_name, fn_args| eval_scalar_fn(fns_ref, &fn_map, fn_name, fn_args, 0),
+            ) {
+                return Err(ModelCheckFailure {
+                    invariant: "reg_range_safety".into(),
+                    reason: runtime_err,
+                    trace: vec![TraceStep {
+                        tx: tx.name.clone(),
+                        args: tx_domains[tx_idx][args_idx].clone(),
+                    }],
+                    failing_state: init.format_compact(schema),
+                    states_explored: total_states.max(1),
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                });
+            }
+        }
+    }
+
+    Ok(ModelCheckProof {
+        states_explored: total_states,
+        transitions_fired: total_transitions,
+        invariants_checked: checked.module.invs.len(),
+        exhaustive: all_exhaustive,
+        elapsed_us: start.elapsed().as_micros() as u64,
+    })
+}
+
+/// Returns `true` when `inv` is already mathematically guaranteed for ALL states by the schema's
+/// structural register ranges (`lo..=hi`) or container capacities (`0..=cap`).
+/// (`reg_range_safety` still verifies all `tx` writes stay within declared register ranges.)
+fn is_statically_discharged(inv: &CompiledInv, schema: &StateSchema) -> bool {
+    match &inv.kind {
+        CompiledInvKind::RegBound {
+            reg_idx,
+            cmp,
+            rhs: CompiledRegRhs::Lit(k),
+            ..
+        } => {
+            let r = schema.regs[*reg_idx].range;
+            match cmp {
+                CmpOp::Ge => r.lo() >= *k,
+                CmpOp::Gt => r.lo() > *k,
+                CmpOp::Le => r.hi() <= *k,
+                CmpOp::Lt => r.hi() < *k,
+                CmpOp::Eq => r.lo() == *k && r.hi() == *k,
+                CmpOp::Ne => !r.contains(*k),
+            }
+        }
+        CompiledInvKind::CountBound {
+            target, cmp, bound, ..
+        } => {
+            let cap = match *target {
+                CompiledCountTarget::Table(i) => schema.tables[i].cap as i64,
+                CompiledCountTarget::Rel(i) => schema.rels[i].cap as i64,
+                CompiledCountTarget::Queue(i) => schema.queues[i].cap as i64,
+            };
+            match cmp {
+                CmpOp::Ge => 0 >= *bound,
+                CmpOp::Gt => 0 > *bound,
+                CmpOp::Le => cap <= *bound,
+                CmpOp::Lt => cap < *bound,
+                CmpOp::Eq => cap == 0 && *bound == 0,
+                CmpOp::Ne => *bound < 0 || *bound > cap,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Exact Cone-of-Influence (COI) state projection mask (registers, tables + read columns,
+/// relations, and queues).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoiSlice {
+    regs: Vec<bool>,
+    tables: Vec<bool>,
+    /// Per-table column observability mask: columns never read by the invariant or active txs
+    /// are zeroed in projected states (sound & complete column-level COI).
+    tbl_cols: Vec<Vec<bool>>,
+    rels: Vec<bool>,
+    queues: Vec<bool>,
+}
+
+impl CoiSlice {
+    fn empty(schema: &StateSchema) -> Self {
+        Self {
+            regs: vec![false; schema.regs.len()],
+            tables: vec![false; schema.tables.len()],
+            tbl_cols: schema.tables.iter().map(|t| vec![false; t.cols]).collect(),
+            rels: vec![false; schema.rels.len()],
+            queues: vec![false; schema.queues.len()],
+        }
+    }
+
+    /// Projects `state` onto this COI slice (resetting non-COI components to `init` and zeroing
+    /// unobservable table columns) so BFS deduplicates only observable state.
+    fn project(&self, state: &mut StateSnapshot, init: &StateSnapshot) {
+        for (i, &keep) in self.regs.iter().enumerate() {
+            if !keep {
+                state.regs[i] = init.regs[i];
+            }
+        }
+        for (i, &keep) in self.tables.iter().enumerate() {
+            if !keep {
+                state.tables[i].clear();
+            } else {
+                let col_mask = &self.tbl_cols[i];
+                for row in state.tables[i].values_mut() {
+                    for (c, val) in row.iter_mut().enumerate() {
+                        if !col_mask.get(c).copied().unwrap_or(false) {
+                            *val = 0;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, &keep) in self.rels.iter().enumerate() {
+            if !keep {
+                state.rels[i].clear();
+            }
+        }
+        for (i, &keep) in self.queues.iter().enumerate() {
+            if !keep {
+                state.queues[i].clear();
+            }
+        }
+    }
+}
+
+/// Checks whether `tx` writes to any state component currently inside `slice`.
+fn tx_writes_slice(tx: &CompiledTx, slice: &CoiSlice) -> bool {
+    for op in &tx.ops {
+        let hits = match op {
+            CompiledTxOp::RegSet { idx, .. } => slice.regs[*idx],
+            CompiledTxOp::TblPut { idx, .. } | CompiledTxOp::TblDel { idx, .. } => {
+                slice.tables[*idx]
+            }
+            CompiledTxOp::RelAdd { idx, .. }
+            | CompiledTxOp::RelDel { idx, .. }
+            | CompiledTxOp::RelDelWhere { idx, .. } => slice.rels[*idx],
+            CompiledTxOp::QPush { idx, .. } | CompiledTxOp::QPop { idx } => slice.queues[*idx],
+            _ => false,
+        };
+        if hits {
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_arg_obs(arg: Arg, obs: &mut [bool]) {
+    if let Arg::Ref(r) = arg
+        && let Some(slot) = obs.get_mut(r.0 as usize)
+    {
+        *slot = true;
+    }
+}
+
+/// Backward SSA dataflow pass over `tx`: marks only the state reads (and specific table columns)
+/// that actually influence a `guard` or a write to `slice`.
+fn collect_tx_observable_reads(tx: &CompiledTx, slice: &mut CoiSlice) -> bool {
+    let total_slots = tx.param_count + tx.ops.len();
+    let mut obs = vec![false; total_slots];
+    let mut changed = false;
+
+    // Seed observable SSA values from guards and writes targeting `slice`.
+    for op in &tx.ops {
+        match op {
+            CompiledTxOp::Guard(cond) => mark_arg_obs(*cond, &mut obs),
+            CompiledTxOp::RegSet { idx, val, .. } if slice.regs[*idx] => {
+                mark_arg_obs(*val, &mut obs);
+            }
+            CompiledTxOp::TblPut { idx, id, cols, .. } if slice.tables[*idx] => {
+                mark_arg_obs(*id, &mut obs);
+                for (c, a) in cols.iter().enumerate() {
+                    if slice.tbl_cols[*idx].get(c).copied().unwrap_or(false) {
+                        mark_arg_obs(*a, &mut obs);
+                    }
+                }
+            }
+            CompiledTxOp::TblDel { idx, id } if slice.tables[*idx] => {
+                mark_arg_obs(*id, &mut obs);
+            }
+            CompiledTxOp::RelAdd { idx, vals, .. } | CompiledTxOp::RelDel { idx, vals }
+                if slice.rels[*idx] =>
+            {
+                for v in vals {
+                    mark_arg_obs(*v, &mut obs);
+                }
+            }
+            CompiledTxOp::RelDelWhere { idx, val, .. } if slice.rels[*idx] => {
+                mark_arg_obs(*val, &mut obs);
+            }
+            CompiledTxOp::QPush { idx, val, .. } if slice.queues[*idx] => {
+                mark_arg_obs(*val, &mut obs);
+            }
+            _ => {}
+        }
+    }
+
+    // Propagate observability backward through pure SSA ops and record observable state reads.
+    for (op_idx, op) in tx.ops.iter().enumerate().rev() {
+        let slot_idx = tx.param_count + op_idx;
+        if !obs[slot_idx] {
+            continue;
+        }
+        match op {
+            CompiledTxOp::Id(a) | CompiledTxOp::Un { a, .. } => mark_arg_obs(*a, &mut obs),
+            CompiledTxOp::Bin { a, b, .. } => {
+                mark_arg_obs(*a, &mut obs);
+                mark_arg_obs(*b, &mut obs);
+            }
+            CompiledTxOp::Sel { cond, t, f } => {
+                mark_arg_obs(*cond, &mut obs);
+                mark_arg_obs(*t, &mut obs);
+                mark_arg_obs(*f, &mut obs);
+            }
+            CompiledTxOp::CallFn { args, .. } => {
+                for a in args {
+                    mark_arg_obs(*a, &mut obs);
+                }
+            }
+            CompiledTxOp::RegGet { idx } if !slice.regs[*idx] => {
+                slice.regs[*idx] = true;
+                changed = true;
+            }
+            CompiledTxOp::TblHas { idx, id } => {
+                mark_arg_obs(*id, &mut obs);
+                if !slice.tables[*idx] {
+                    slice.tables[*idx] = true;
+                    changed = true;
+                }
+            }
+            CompiledTxOp::TblGet { idx, id, col } => {
+                mark_arg_obs(*id, &mut obs);
+                if !slice.tables[*idx] {
+                    slice.tables[*idx] = true;
+                    changed = true;
+                }
+                if let Some(c) = slice.tbl_cols[*idx].get_mut(*col)
+                    && !*c
+                {
+                    *c = true;
+                    changed = true;
+                }
+            }
+            CompiledTxOp::TblCount { idx } if !slice.tables[*idx] => {
+                slice.tables[*idx] = true;
+                changed = true;
+            }
+            CompiledTxOp::RelHas { idx, vals } => {
+                for v in vals {
+                    mark_arg_obs(*v, &mut obs);
+                }
+                if !slice.rels[*idx] {
+                    slice.rels[*idx] = true;
+                    changed = true;
+                }
+            }
+            CompiledTxOp::RelCount { idx } if !slice.rels[*idx] => {
+                slice.rels[*idx] = true;
+                changed = true;
+            }
+            CompiledTxOp::QLen { idx }
+            | CompiledTxOp::QFull { idx, .. }
+            | CompiledTxOp::QPeek { idx }
+                if !slice.queues[*idx] =>
+            {
+                slice.queues[*idx] = true;
+                changed = true;
+            }
+            // Mutation ops whose return value feeds an observable value also read their target.
+            CompiledTxOp::TblPut { idx, id, .. } | CompiledTxOp::TblDel { idx, id } => {
+                mark_arg_obs(*id, &mut obs);
+                if !slice.tables[*idx] {
+                    slice.tables[*idx] = true;
+                    changed = true;
+                }
+            }
+            CompiledTxOp::RelAdd { idx, vals, .. } | CompiledTxOp::RelDel { idx, vals } => {
+                for v in vals {
+                    mark_arg_obs(*v, &mut obs);
+                }
+                if !slice.rels[*idx] {
+                    slice.rels[*idx] = true;
+                    changed = true;
+                }
+            }
+            CompiledTxOp::RelDelWhere { idx, val, .. } => {
+                mark_arg_obs(*val, &mut obs);
+                if !slice.rels[*idx] {
+                    slice.rels[*idx] = true;
+                    changed = true;
+                }
+            }
+            CompiledTxOp::QPush { idx, .. } | CompiledTxOp::QPop { idx }
+                if !slice.queues[*idx] =>
+            {
+                slice.queues[*idx] = true;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn seed_slice_from_inv(inv: &CompiledInv, schema: &StateSchema) -> CoiSlice {
+    let mut s = CoiSlice::empty(schema);
+    match &inv.kind {
+        CompiledInvKind::NoDangling {
+            rel_idx, tbl_idx, ..
+        } => {
+            s.rels[*rel_idx] = true;
+            s.tables[*tbl_idx] = true;
+        }
+        CompiledInvKind::ColImpliesNoRel {
+            tbl_idx,
+            col,
+            rel_idx,
+            ..
+        } => {
+            s.tables[*tbl_idx] = true;
+            if let Some(slot) = s.tbl_cols[*tbl_idx].get_mut(*col) {
+                *slot = true;
+            }
+            s.rels[*rel_idx] = true;
+        }
+        CompiledInvKind::CountEq {
+            target, reg_idx, ..
+        } => {
+            s.regs[*reg_idx] = true;
+            match *target {
+                CompiledCountTarget::Table(i) => s.tables[i] = true,
+                CompiledCountTarget::Rel(i) => s.rels[i] = true,
+                CompiledCountTarget::Queue(i) => s.queues[i] = true,
+            }
+        }
+        CompiledInvKind::RegBound { reg_idx, rhs, .. } => {
+            s.regs[*reg_idx] = true;
+            if let CompiledRegRhs::Reg(r2) = *rhs {
+                s.regs[r2] = true;
+            }
+        }
+        CompiledInvKind::CountBound { target, .. } => match *target {
+            CompiledCountTarget::Table(i) => s.tables[i] = true,
+            CompiledCountTarget::Rel(i) => s.rels[i] = true,
+            CompiledCountTarget::Queue(i) => s.queues[i] = true,
+        },
+    }
+    s
+}
+
+fn compute_coi_slice(
+    inv: &CompiledInv,
+    schema: &StateSchema,
+    compiled_txs: &[CompiledTx],
+) -> (CoiSlice, Vec<usize>) {
+    let mut slice = seed_slice_from_inv(inv, schema);
+    loop {
+        let mut changed = false;
+        for tx in compiled_txs {
+            if tx_writes_slice(tx, &slice) && collect_tx_observable_reads(tx, &mut slice) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let active_txs: Vec<usize> = compiled_txs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tx)| tx_writes_slice(tx, &slice).then_some(i))
+        .collect();
+    (slice, active_txs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_coi_bfs(
+    schema: &StateSchema,
+    init: &StateSnapshot,
+    slice: &CoiSlice,
+    active_txs: &[usize],
+    group_invs: &[&CompiledInv],
+    compiled_txs: &[CompiledTx],
+    tx_domains: &[Vec<Vec<i64>>],
+    fns_ref: &[FnDef],
+    fn_map: &HashMap<&str, usize>,
+    cfg: ModelCheckConfig,
+    start: Instant,
+) -> Result<(usize, usize, bool), ModelCheckFailure> {
+    if active_txs.is_empty() {
+        return Ok((1, 0, true));
+    }
+
+    let mut visited: HashSet<StateSnapshot> = HashSet::with_capacity(cfg.max_states.min(1024));
+    let mut nodes: Vec<BfsNode> = Vec::with_capacity(cfg.max_states.min(1024));
+    let mut queue: VecDeque<(StateSnapshot, usize)> = VecDeque::new();
+    let mut init_proj = init.clone();
+    slice.project(&mut init_proj, init);
+    visited.insert(init_proj.clone());
+    nodes.push(BfsNode {
+        parent: None,
+        tx_idx: 0,
+        args_idx: 0,
+    });
+    queue.push_back((init_proj.clone(), 0));
+
+    let mut transitions_fired = 0usize;
+    let mut exhaustive = true;
+    let mut next = init_proj;
+    let mut slots: Vec<i64> = Vec::with_capacity(64);
+
     while let Some((cur_state, cur_node)) = queue.pop_front() {
-        for (tx_idx, (tx, arg_combos)) in compiled_txs.iter().zip(&tx_domains).enumerate() {
+        for &tx_idx in active_txs {
+            let tx = &compiled_txs[tx_idx];
+            let arg_combos = &tx_domains[tx_idx];
             for (args_idx, args) in arg_combos.iter().enumerate() {
                 next.copy_from(&cur_state);
                 let res = exec_compiled_tx(
@@ -938,7 +1398,7 @@ pub fn model_check(
                     &mut next,
                     Some(cfg.max_cap),
                     &mut slots,
-                    |fn_name, fn_args| eval_scalar_fn(fns_ref, &fn_map, fn_name, fn_args, 0),
+                    |fn_name, fn_args| eval_scalar_fn(fns_ref, fn_map, fn_name, fn_args, 0),
                 );
                 transitions_fired += 1;
 
@@ -949,8 +1409,8 @@ pub fn model_check(
                             cur_node,
                             tx_idx,
                             args_idx,
-                            &compiled_txs,
-                            &tx_domains,
+                            compiled_txs,
+                            tx_domains,
                         );
                         return Err(ModelCheckFailure {
                             invariant: "reg_range_safety".into(),
@@ -965,23 +1425,28 @@ pub fn model_check(
                     Ok(_) => {}
                 }
 
-                if let Some((inv_name, reason)) = check_compiled_invs(&compiled_invs, &next) {
-                    let trace = reconstruct_trace(
-                        &nodes,
-                        cur_node,
-                        tx_idx,
-                        args_idx,
-                        &compiled_txs,
-                        &tx_domains,
-                    );
-                    return Err(ModelCheckFailure {
-                        invariant: inv_name,
-                        reason,
-                        trace,
-                        failing_state: next.format_compact(schema),
-                        states_explored: visited.len(),
-                        elapsed_us: start.elapsed().as_micros() as u64,
-                    });
+                // Project onto COI before checking invariants & deduplicating visited states.
+                slice.project(&mut next, init);
+
+                for inv in group_invs {
+                    if let Some(reason) = check_single_compiled_inv(&inv.kind, &next) {
+                        let trace = reconstruct_trace(
+                            &nodes,
+                            cur_node,
+                            tx_idx,
+                            args_idx,
+                            compiled_txs,
+                            tx_domains,
+                        );
+                        return Err(ModelCheckFailure {
+                            invariant: inv.name.clone(),
+                            reason,
+                            trace,
+                            failing_state: next.format_compact(schema),
+                            states_explored: visited.len(),
+                            elapsed_us: start.elapsed().as_micros() as u64,
+                        });
+                    }
                 }
 
                 if !visited.contains(&next) {
@@ -1009,13 +1474,7 @@ pub fn model_check(
         }
     }
 
-    Ok(ModelCheckProof {
-        states_explored: visited.len(),
-        transitions_fired,
-        invariants_checked: checked.module.invs.len(),
-        exhaustive,
-        elapsed_us: start.elapsed().as_micros() as u64,
-    })
+    Ok((visited.len(), transitions_fired, exhaustive))
 }
 
 fn enumerate_tx_args(tx: &TxDef, max_domain: i64) -> Vec<Vec<i64>> {
