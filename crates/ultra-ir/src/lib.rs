@@ -555,6 +555,18 @@ pub enum IoExpr {
     FileWrite { path_ptr: IoArg, path_len: IoArg, data_ptr: IoArg, data_len: IoArg },
     /// Monotonic clock in nanoseconds (`i64`).
     ClockNs,
+    /// Lexicographical byte-slice comparison (`memcmp`); returns `-1`, `0`, or `1`.
+    MemCmp { a: IoArg, alen: IoArg, b: IoArg, blen: IoArg },
+    /// Safe auto-growing `Vec<i64>` (`vec_new [cap]` -> handle; frame-reclaimed unless returned).
+    VecNew { cap: IoArg },
+    /// Safe bounds-checked read `v[idx]` (returns `0` if out of bounds).
+    VecGet { vec: IoArg, idx: IoArg },
+    /// Pops and returns last element (or `0` if empty).
+    VecPop { vec: IoArg },
+    /// Current length of a `vec`.
+    VecLen { vec: IoArg },
+    /// Current backing `*const i64` pointer of a `vec`.
+    VecPtr { vec: IoArg },
     /// Portable microsecond sleep; returns `0`.
     SleepUs { us: IoArg },
     ArrAlloc { elem_size: u8, len: IoArg },
@@ -603,6 +615,12 @@ pub enum IoStmt {
     MapSetI64 { map: IoArg, kptr: IoArg, klen: IoArg, val: IoArg },
     /// Removes all entries from a `map`.
     MapClear { map: IoArg },
+    /// Appends `val` to an auto-growing `vec`.
+    VecPush { vec: IoArg, val: IoArg },
+    /// Bounds-checked write `v[idx] = val` (no-op if out of bounds).
+    VecSet { vec: IoArg, idx: IoArg, val: IoArg },
+    /// Clears a `vec` to length 0 (keeping capacity).
+    VecClear { vec: IoArg },
     While { cond: IoArg, body: Vec<IoStmt> },
     If {
         cond: IoArg,
@@ -1066,6 +1084,9 @@ where
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
+            | IoStmt::VecPush { .. }
+            | IoStmt::VecSet { .. }
+            | IoStmt::VecClear { .. }
             | IoStmt::Break => {}
         }
     }
@@ -1166,6 +1187,9 @@ fn rewrite_io_stmts(
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
+            | IoStmt::VecPush { .. }
+            | IoStmt::VecSet { .. }
+            | IoStmt::VecClear { .. }
             | IoStmt::Break => {}
         }
     }
@@ -1438,8 +1462,175 @@ fn resolve_struct_stmts(
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
+            | IoStmt::VecPush { .. }
+            | IoStmt::VecSet { .. }
+            | IoStmt::VecClear { .. }
             | IoStmt::Break => {}
         }
     }
     Ok(())
+}
+
+/// Static escape analysis for frame-scoped arena reclamation (`buf`/`array`/`bytes`/`map`/`vec`/`file_read`).
+///
+/// Returns the set of `io` routine names whose locally-allocated handles may escape into
+/// caller-owned memory (e.g. a struct initializer `st.field = vec_new 16`, or a factory
+/// returning a struct that points to locally allocated handles). Frame-scoped reclamation
+/// MUST be skipped on escaping routines so their allocations remain alive in the caller's frame.
+pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+
+    fn expr_is_alloc(e: &IoExpr) -> bool {
+        matches!(
+            e,
+            IoExpr::BufAlloc { .. }
+                | IoExpr::ArrAlloc { .. }
+                | IoExpr::BytesNew { .. }
+                | IoExpr::MapNew
+                | IoExpr::VecNew { .. }
+                | IoExpr::FileRead { .. }
+        )
+    }
+
+    fn arg_is_handle(a: &IoArg, handles: &HashSet<String>) -> bool {
+        matches!(a, IoArg::Var(v) if handles.contains(v))
+    }
+
+    fn expr_produces_handle(e: &IoExpr, handles: &HashSet<String>) -> bool {
+        expr_is_alloc(e)
+            || match e {
+                IoExpr::Val(a) => arg_is_handle(a, handles),
+                IoExpr::Sel { t, f, .. } => {
+                    arg_is_handle(t, handles) || arg_is_handle(f, handles)
+                }
+                IoExpr::BytesPtr { buf } => arg_is_handle(buf, handles),
+                IoExpr::VecPtr { vec } => arg_is_handle(vec, handles),
+                _ => false,
+            }
+    }
+
+    fn collect_local_handles(stmts: &[IoStmt], handles: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                    if expr_produces_handle(expr, handles) {
+                        handles.insert(name.clone());
+                    }
+                }
+                IoStmt::If {
+                    body, else_body, ..
+                } => {
+                    collect_local_handles(body, handles);
+                    collect_local_handles(else_body, handles);
+                }
+                IoStmt::While { body, .. }
+                | IoStmt::ForRange { body, .. }
+                | IoStmt::ForTbl { body, .. } => collect_local_handles(body, handles),
+                _ => {}
+            }
+        }
+    }
+
+    fn stmts_store_handle(stmts: &[IoStmt], handles: &HashSet<String>) -> bool {
+        for s in stmts {
+            let escaped = match s {
+                IoStmt::PtrWriteI64 { val, .. }
+                | IoStmt::BufSetI64 { val, .. }
+                | IoStmt::ArrSet { val, .. }
+                | IoStmt::VecPush { val, .. }
+                | IoStmt::VecSet { val, .. }
+                | IoStmt::MapSetI64 { val, .. } => arg_is_handle(val, handles),
+                IoStmt::If {
+                    body, else_body, ..
+                } => stmts_store_handle(body, handles) || stmts_store_handle(else_body, handles),
+                IoStmt::While { body, .. }
+                | IoStmt::ForRange { body, .. }
+                | IoStmt::ForTbl { body, .. } => stmts_store_handle(body, handles),
+                _ => false,
+            };
+            if escaped {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stmts_call_any_in(stmts: &[IoStmt], set: &HashSet<String>) -> bool {
+        for s in stmts {
+            let hit = match s {
+                IoStmt::Let {
+                    expr: IoExpr::IoCall { func, .. },
+                    ..
+                }
+                | IoStmt::Set {
+                    expr: IoExpr::IoCall { func, .. },
+                    ..
+                }
+                | IoStmt::Expr(IoExpr::IoCall { func, .. }) => set.contains(func),
+                IoStmt::If {
+                    body, else_body, ..
+                } => stmts_call_any_in(body, set) || stmts_call_any_in(else_body, set),
+                IoStmt::While { body, .. }
+                | IoStmt::ForRange { body, .. }
+                | IoStmt::ForTbl { body, .. } => stmts_call_any_in(body, set),
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tail_returns_handle(stmts: &[IoStmt], handles: &HashSet<String>) -> bool {
+        match stmts.last() {
+            Some(IoStmt::Expr(e)) => expr_produces_handle(e, handles),
+            Some(IoStmt::Let { expr, .. }) | Some(IoStmt::Set { expr, .. }) => {
+                expr_produces_handle(expr, handles)
+            }
+            Some(IoStmt::If {
+                body, else_body, ..
+            }) => tail_returns_handle(body, handles) || tail_returns_handle(else_body, handles),
+            _ => false,
+        }
+    }
+
+    let mut escaping: HashSet<String> = HashSet::new();
+    let mut handle_sets: Vec<HashSet<String>> = Vec::with_capacity(module.ios.len());
+
+    // Base pass: routines that directly store a local handle into memory or a collection.
+    for io in &module.ios {
+        let mut handles = HashSet::new();
+        loop {
+            let before = handles.len();
+            collect_local_handles(&io.body, &mut handles);
+            if handles.len() == before {
+                break;
+            }
+        }
+        if io.name != "main" && stmts_store_handle(&io.body, &handles) {
+            escaping.insert(io.name.clone());
+        }
+        handle_sets.push(handles);
+    }
+
+    // Call-graph fixed-point: propagate to non-`main` callers that pass params or return handles.
+    loop {
+        let before = escaping.len();
+        for (io, handles) in module.ios.iter().zip(handle_sets.iter()) {
+            if io.name == "main" || escaping.contains(&io.name) {
+                continue;
+            }
+            if stmts_call_any_in(&io.body, &escaping)
+                && (!io.params.is_empty() || tail_returns_handle(&io.body, handles))
+            {
+                escaping.insert(io.name.clone());
+            }
+        }
+        if escaping.len() == before {
+            break;
+        }
+    }
+
+    escaping
 }

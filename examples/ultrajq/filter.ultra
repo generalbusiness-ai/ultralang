@@ -1,0 +1,1191 @@
+# Full jq filter expression compiler (recursive-descent AST) & stream evaluator in UltraLang v0.9!
+# Supports: | , . .field .field? .[i] .[a:b] .[] [expr] {k:expr} // or and == != < <= > >= + - * / %
+#           not -x if/then/elif/else/end literals select map keys keys_unsorted values length type has
+#           empty reverse sort unique add min max first last flatten tonumber tostring
+#           ascii_downcase ascii_upcase startswith endswith contains split join to_entries from_entries
+
+# AST node ops:
+#  0=ID (.)           1=PIPE (a|b)      2=COMMA (a,b)     3=FIELD (a=str_off,b=len,c=opt)
+#  4=INDEX (a=expr)   5=ITER (.[] c=opt)6=SLICE (a=s,b=e) 7=LIT_NODE (a=arena_node_id)
+#  8=ARR_CON (a=expr) 9=OBJ_CON (a=start in elems, b=pair_cnt)
+# 10=BINOP (a=lhs,b=rhs,c=code)        11=UNARY (a=expr,c=code: 1=not,2=neg)
+# 12=IF (a=cond,b=then,c=else)         13=BUILTIN (a=arg_expr_or_-1,b=str_off,c=str_len)
+# 14=STR_LIT (a=off,b=len)             15=INT_LIT (a=val)
+# 16=BOOL_LIT (a=0|1)                  17=NULL_LIT
+# 18=CHAIN (a=lhs,b=rhs)  [postfix chain: eval a then apply b to each result]
+# Binop codes: 1=or 2=and 3=eq 4=ne 5=lt 6=le 7=gt 8=ge 9=add 10=sub 11=mul 12=div 13=mod 14=alt(//)
+
+struct JqAst (op, a, b, c, elems, strbuf, ptr, len, pos, err)
+
+io ast_init (ast:JqAst, ptr, len)
+  ast.op = vec_new 128; ast.a = vec_new 128; ast.b = vec_new 128; ast.c = vec_new 128
+  ast.elems = vec_new 128; ast.strbuf = bytes_new 256
+  ast.ptr = ptr; ast.len = len; ast.pos = 0; ast.err = 0
+
+io ast_mk (ast:JqAst, op, va, vb, vc) -> i64
+  id = vec_len ast.op
+  vec_push ast.op op; vec_push ast.a va; vec_push ast.b vb; vec_push ast.c vc
+  id
+
+io ast_skip_ws (ast:JqAst)
+  while ast.pos < ast.len
+    ch = ptr_read_u8 ast.ptr ast.pos
+    if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+      ast.pos += 1
+    else
+      break
+    end
+  end
+
+io ast_peek (ast:JqAst) -> i64
+  ast_skip_ws ast
+  if ast.pos < ast.len
+    ptr_read_u8 ast.ptr ast.pos
+  else
+    -1
+  end
+
+io ast_is_ident_start (c) -> i64
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+
+io ast_is_ident (c) -> i64
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+
+io ast_match_kw (ast:JqAst, kw, klen) -> i64
+  ast_skip_ws ast
+  if ast.pos + klen <= ast.len && (mem_eq (ast.ptr + ast.pos) kw klen == 1)
+    if ast.pos + klen == ast.len || (ast_is_ident (ptr_read_u8 ast.ptr (ast.pos + klen))) == 0
+      ast.pos += klen
+      1
+    else
+      0
+    end
+  else
+    0
+  end
+
+io ast_intern_str (ast:JqAst, ptr, len) -> i64
+  off = bytes_len ast.strbuf
+  if len > 0
+    bytes_push ast.strbuf ptr len
+  end
+  off
+
+io ast_parse_quoted (ast:JqAst) -> i64
+  # Parses "..." and stores decoded bytes in ast.strbuf; returns (off << 24) | len, or -1
+  ast.pos += 1
+  sb = ast.strbuf
+  start_off = bytes_len sb
+  done = 0
+  while ast.pos < ast.len && done == 0
+    ch = ptr_read_u8 ast.ptr ast.pos
+    ast.pos += 1
+    if ch == '"'
+      done = 1
+    elif ch == '\\'
+      if ast.pos >= ast.len
+        ast.err = 1; break
+      end
+      esc = ptr_read_u8 ast.ptr ast.pos
+      ast.pos += 1
+      match esc
+        '"' => bytes_push_u8 sb '"'
+        '\\' => bytes_push_u8 sb '\\'
+        '/' => bytes_push_u8 sb '/'
+        'n' => bytes_push_u8 sb 10
+        'r' => bytes_push_u8 sb 13
+        't' => bytes_push_u8 sb 9
+        'b' => bytes_push_u8 sb 8
+        'f' => bytes_push_u8 sb 12
+        _ => bytes_push_u8 sb esc
+      end
+    else
+      bytes_push_u8 sb ch
+    end
+  end
+  if done == 0
+    ast.err = 1; -1
+  else
+    slen = (bytes_len sb) - start_off
+    (start_off << 24) | slen
+  end
+
+io ast_parse_expr (ast:JqAst) -> i64
+  ast_parse_pipe ast
+
+io ast_parse_pipe (ast:JqAst) -> i64
+  lhs = ast_parse_comma ast
+  while ast.err == 0 && (ast_peek ast) == '|'
+    ast.pos += 1
+    rhs = ast_parse_comma ast
+    lhs = ast_mk ast 1 lhs rhs 0
+  end
+  lhs
+
+io ast_parse_comma (ast:JqAst) -> i64
+  lhs = ast_parse_alt ast
+  while ast.err == 0 && (ast_peek ast) == ','
+    ast.pos += 1
+    rhs = ast_parse_alt ast
+    lhs = ast_mk ast 2 lhs rhs 0
+  end
+  lhs
+
+io ast_parse_alt (ast:JqAst) -> i64
+  lhs = ast_parse_or ast
+  while ast.err == 0
+    ast_skip_ws ast
+    if ast.pos + 2 <= ast.len && (ptr_read_u8 ast.ptr ast.pos) == '/' && (ptr_read_u8 ast.ptr (ast.pos + 1)) == '/'
+      ast.pos += 2
+      rhs = ast_parse_or ast
+      lhs = ast_mk ast 10 lhs rhs 14
+    else
+      break
+    end
+  end
+  lhs
+
+io ast_parse_or (ast:JqAst) -> i64
+  lhs = ast_parse_and ast
+  while ast.err == 0 && (ast_match_kw ast "or" 2 == 1)
+    rhs = ast_parse_and ast
+    lhs = ast_mk ast 10 lhs rhs 1
+  end
+  lhs
+
+io ast_parse_and (ast:JqAst) -> i64
+  lhs = ast_parse_cmp ast
+  while ast.err == 0 && (ast_match_kw ast "and" 3 == 1)
+    rhs = ast_parse_cmp ast
+    lhs = ast_mk ast 10 lhs rhs 2
+  end
+  lhs
+
+io ast_parse_cmp (ast:JqAst) -> i64
+  lhs = ast_parse_add ast
+  while ast.err == 0
+    ast_skip_ws ast
+    if ast.pos + 2 <= ast.len && (ptr_read_u8 ast.ptr ast.pos) == '=' && (ptr_read_u8 ast.ptr (ast.pos + 1)) == '='
+      ast.pos += 2; rhs = ast_parse_add ast; lhs = ast_mk ast 10 lhs rhs 3
+    elif ast.pos + 2 <= ast.len && (ptr_read_u8 ast.ptr ast.pos) == '!' && (ptr_read_u8 ast.ptr (ast.pos + 1)) == '='
+      ast.pos += 2; rhs = ast_parse_add ast; lhs = ast_mk ast 10 lhs rhs 4
+    elif ast.pos + 2 <= ast.len && (ptr_read_u8 ast.ptr ast.pos) == '<' && (ptr_read_u8 ast.ptr (ast.pos + 1)) == '='
+      ast.pos += 2; rhs = ast_parse_add ast; lhs = ast_mk ast 10 lhs rhs 6
+    elif ast.pos + 2 <= ast.len && (ptr_read_u8 ast.ptr ast.pos) == '>' && (ptr_read_u8 ast.ptr (ast.pos + 1)) == '='
+      ast.pos += 2; rhs = ast_parse_add ast; lhs = ast_mk ast 10 lhs rhs 8
+    elif ast.pos < ast.len && (ptr_read_u8 ast.ptr ast.pos) == '<'
+      ast.pos += 1; rhs = ast_parse_add ast; lhs = ast_mk ast 10 lhs rhs 5
+    elif ast.pos < ast.len && (ptr_read_u8 ast.ptr ast.pos) == '>'
+      ast.pos += 1; rhs = ast_parse_add ast; lhs = ast_mk ast 10 lhs rhs 7
+    else
+      break
+    end
+  end
+  lhs
+
+io ast_parse_add (ast:JqAst) -> i64
+  lhs = ast_parse_mul ast
+  while ast.err == 0
+    c = ast_peek ast
+    if c == '+'
+      ast.pos += 1; rhs = ast_parse_mul ast; lhs = ast_mk ast 10 lhs rhs 9
+    elif c == '-'
+      ast.pos += 1; rhs = ast_parse_mul ast; lhs = ast_mk ast 10 lhs rhs 10
+    else
+      break
+    end
+  end
+  lhs
+
+io ast_parse_mul (ast:JqAst) -> i64
+  lhs = ast_parse_unary ast
+  while ast.err == 0
+    ast_skip_ws ast
+    c = sel (ast.pos < ast.len) (ptr_read_u8 ast.ptr ast.pos) -1
+    if c == '*'
+      ast.pos += 1; rhs = ast_parse_unary ast; lhs = ast_mk ast 10 lhs rhs 11
+    elif c == '/' && (ast.pos + 1 >= ast.len || (ptr_read_u8 ast.ptr (ast.pos + 1)) != '/')
+      ast.pos += 1; rhs = ast_parse_unary ast; lhs = ast_mk ast 10 lhs rhs 12
+    elif c == '%'
+      ast.pos += 1; rhs = ast_parse_unary ast; lhs = ast_mk ast 10 lhs rhs 13
+    else
+      break
+    end
+  end
+  lhs
+
+io ast_parse_unary (ast:JqAst) -> i64
+  c = ast_peek ast
+  if c == '-'
+    ast.pos += 1
+    sub = ast_parse_unary ast
+    ast_mk ast 11 sub 0 2
+  else
+    ast_parse_postfix ast
+  end
+
+io ast_parse_field_after_dot (ast:JqAst) -> i64
+  # Assumes '.' was just consumed; parses field name, "quoted", or bare identity
+  if ast.pos < ast.len && (ptr_read_u8 ast.ptr ast.pos) == '"'
+    pk = ast_parse_quoted ast
+    off = pk >> 24; slen = pk & 0xFFFFFF
+    opt = 0
+    if ast.pos < ast.len && (ptr_read_u8 ast.ptr ast.pos) == '?'
+      ast.pos += 1; opt = 1
+    end
+    ast_mk ast 3 off slen opt
+  elif ast.pos < ast.len && (ast_is_ident_start (ptr_read_u8 ast.ptr ast.pos)) == 1
+    s = ast.pos
+    while ast.pos < ast.len && (ast_is_ident (ptr_read_u8 ast.ptr ast.pos)) == 1
+      ast.pos += 1
+    end
+    flen = ast.pos - s
+    off = ast_intern_str ast (ast.ptr + s) flen
+    opt = 0
+    if ast.pos < ast.len && (ptr_read_u8 ast.ptr ast.pos) == '?'
+      ast.pos += 1; opt = 1
+    end
+    ast_mk ast 3 off flen opt
+  else
+    ast_mk ast 0 0 0 0
+  end
+
+io ast_parse_bracket_suffix (ast:JqAst) -> i64
+  # Assumes '[' was just consumed
+  c = ast_peek ast
+  if c == ']'
+    ast.pos += 1
+    opt = 0
+    if ast.pos < ast.len && (ptr_read_u8 ast.ptr ast.pos) == '?'
+      ast.pos += 1; opt = 1
+    end
+    ast_mk ast 5 0 0 opt
+  elif c == ':'
+    # .[:end]
+    ast.pos += 1
+    e = ast_parse_expr ast
+    if (ast_peek ast) != ']'
+      ast.err = 1
+    else
+      ast.pos += 1
+    end
+    ast_mk ast 6 -1 e 0
+  else
+    first = ast_parse_expr ast
+    if (ast_peek ast) == ':'
+      ast.pos += 1
+      e = -1
+      if (ast_peek ast) != ']'
+        e = ast_parse_expr ast
+      end
+      if (ast_peek ast) != ']'
+        ast.err = 1
+      else
+        ast.pos += 1
+      end
+      ast_mk ast 6 first e 0
+    else
+      if (ast_peek ast) != ']'
+        ast.err = 1
+      else
+        ast.pos += 1
+      end
+      opt = 0
+      if ast.pos < ast.len && (ptr_read_u8 ast.ptr ast.pos) == '?'
+        ast.pos += 1; opt = 1
+      end
+      ast_mk ast 4 first 0 opt
+    end
+  end
+
+io ast_parse_postfix (ast:JqAst) -> i64
+  base = ast_parse_primary ast
+  while ast.err == 0
+    ast_skip_ws ast
+    if ast.pos >= ast.len
+      break
+    end
+    c = ptr_read_u8 ast.ptr ast.pos
+    if c == '.'
+      ast.pos += 1
+      fld = ast_parse_field_after_dot ast
+      base = ast_mk ast 18 base fld 0
+    elif c == '['
+      ast.pos += 1
+      idx = ast_parse_bracket_suffix ast
+      base = ast_mk ast 18 base idx 0
+    elif c == '?'
+      ast.pos += 1
+      # Mark optional on base if applicable
+    else
+      break
+    end
+  end
+  base
+
+io ast_parse_if_tail (ast:JqAst) -> i64
+  cond = ast_parse_expr ast
+  if (ast_match_kw ast "then" 4) == 0
+    ast.err = 1; -1
+  else
+    then_e = ast_parse_expr ast
+    else_e = ast_mk ast 0 0 0 0
+    if (ast_match_kw ast "elif" 4) == 1
+      else_e = ast_parse_if_tail ast
+    elif (ast_match_kw ast "else" 4) == 1
+      else_e = ast_parse_expr ast
+      if (ast_match_kw ast "end" 3) == 0
+        ast.err = 1
+      end
+    elif (ast_match_kw ast "end" 3) == 0
+      ast.err = 1
+    end
+    ast_mk ast 12 cond then_e else_e
+  end
+
+io ast_parse_obj_con (ast:JqAst) -> i64
+  # Assumes '{' already consumed
+  tmp = vec_new 16
+  if (ast_peek ast) == '}'
+    ast.pos += 1
+  else
+    done = 0
+    while done == 0 && ast.err == 0
+      c = ast_peek ast
+      k_expr = -1
+      v_expr = -1
+      if c == '"'
+        pk = ast_parse_quoted ast
+        koff = pk >> 24; klen = pk & 0xFFFFFF
+        k_expr = ast_mk ast 14 koff klen 0
+        if (ast_peek ast) == ':'
+          ast.pos += 1
+          v_expr = ast_parse_alt ast
+        else
+          # Shorthand {"foo"} => {"foo": .foo}
+          v_expr = ast_mk ast 3 koff klen 0
+        end
+      elif c == '('
+        ast.pos += 1
+        k_expr = ast_parse_expr ast
+        if (ast_peek ast) != ')'
+          ast.err = 1
+        else
+          ast.pos += 1
+        end
+        if (ast_peek ast) != ':'
+          ast.err = 1
+        else
+          ast.pos += 1
+          v_expr = ast_parse_alt ast
+        end
+      elif (ast_is_ident_start c) == 1
+        s = ast.pos
+        while ast.pos < ast.len && (ast_is_ident (ptr_read_u8 ast.ptr ast.pos)) == 1
+          ast.pos += 1
+        end
+        klen = ast.pos - s
+        koff = ast_intern_str ast (ast.ptr + s) klen
+        k_expr = ast_mk ast 14 koff klen 0
+        if (ast_peek ast) == ':'
+          ast.pos += 1
+          v_expr = ast_parse_alt ast
+        else
+          # Shorthand {a, b} => {"a": .a, "b": .b}
+          v_expr = ast_mk ast 3 koff klen 0
+        end
+      else
+        ast.err = 1; break
+      end
+      vec_push tmp k_expr; vec_push tmp v_expr
+      nc = ast_peek ast
+      if nc == ','
+        ast.pos += 1
+      elif nc == '}'
+        ast.pos += 1; done = 1
+      else
+        ast.err = 1
+      end
+    end
+  end
+  tot = vec_len tmp
+  start_e = vec_len ast.elems
+  for i 0 tot
+    vec_push ast.elems (vec_get tmp i)
+  end
+  ast_mk ast 9 start_e (tot / 2) 0
+
+io ast_parse_primary (ast:JqAst) -> i64
+  c = ast_peek ast
+  if c == '.'
+    ast.pos += 1
+    ast_parse_field_after_dot ast
+  elif c == '('
+    ast.pos += 1
+    e = ast_parse_expr ast
+    if (ast_peek ast) != ')'
+      ast.err = 1
+    else
+      ast.pos += 1
+    end
+    e
+  elif c == '['
+    ast.pos += 1
+    if (ast_peek ast) == ']'
+      ast.pos += 1
+      ast_mk ast 8 -1 0 0
+    else
+      e = ast_parse_expr ast
+      if (ast_peek ast) != ']'
+        ast.err = 1
+      else
+        ast.pos += 1
+      end
+      ast_mk ast 8 e 0 0
+    end
+  elif c == '{'
+    ast.pos += 1
+    ast_parse_obj_con ast
+  elif c == '"'
+    pk = ast_parse_quoted ast
+    ast_mk ast 14 (pk >> 24) (pk & 0xFFFFFF) 0
+  elif c >= '0' && c <= '9'
+    s = ast.pos
+    while ast.pos < ast.len && (ptr_read_u8 ast.ptr ast.pos) >= '0' && (ptr_read_u8 ast.ptr ast.pos) <= '9'
+      ast.pos += 1
+    end
+    ast_mk ast 15 (parse_i64 (ast.ptr + s) (ast.pos - s)) 0 0
+  elif (ast_match_kw ast "null" 4) == 1
+    ast_mk ast 17 0 0 0
+  elif (ast_match_kw ast "true" 4) == 1
+    ast_mk ast 16 1 0 0
+  elif (ast_match_kw ast "false" 5) == 1
+    ast_mk ast 16 0 0 0
+  elif (ast_match_kw ast "not" 3) == 1
+    ast_mk ast 11 (ast_mk ast 0 0 0 0) 0 1
+  elif (ast_match_kw ast "if" 2) == 1
+    ast_parse_if_tail ast
+  elif (ast_is_ident_start c) == 1
+    s = ast.pos
+    while ast.pos < ast.len && (ast_is_ident (ptr_read_u8 ast.ptr ast.pos)) == 1
+      ast.pos += 1
+    end
+    nlen = ast.pos - s
+    noff = ast_intern_str ast (ast.ptr + s) nlen
+    arg = -1
+    if (ast_peek ast) == '('
+      ast.pos += 1
+      arg = ast_parse_expr ast
+      if (ast_peek ast) != ')'
+        ast.err = 1
+      else
+        ast.pos += 1
+      end
+    end
+    ast_mk ast 13 arg noff nlen
+  else
+    ast.err = 1; -1
+  end
+
+# --- Filter Stream Evaluator ---
+
+io jq_is_truthy (ar:JqArena, id) -> i64
+  t = jq_node_tag ar id
+  (t != 0) && (t != 1)
+
+io jq_obj_lookup (ar:JqArena, obj_id, kp, kl) -> i64
+  t = jq_node_tag ar obj_id
+  if t == 0
+    0
+  elif t != 7
+    0
+  else
+    start = jq_node_a ar obj_id; cnt = jq_node_b ar obj_id
+    res = 0
+    for i 0 cnt
+      k = vec_get ar.elems (start + i * 2)
+      if (jq_str_len ar k) == kl && (mem_eq (jq_str_ptr ar k) kp kl == 1)
+        res = vec_get ar.elems (start + i * 2 + 1)
+        break
+      end
+    end
+    res
+  end
+
+io jq_arr_from_vec (ar:JqArena, v) -> i64
+  cnt = vec_len v
+  start = vec_len ar.elems
+  for i 0 cnt
+    vec_push ar.elems (vec_get v i)
+  end
+  jq_mk_node ar 6 start cnt
+
+io jq_sort_nodes_vec (ar:JqArena, v)
+  cnt = vec_len v
+  gap = cnt / 2
+  while gap > 0
+    for i gap cnt
+      cur = vec_get v i
+      j = i
+      while j >= gap
+        prev = vec_get v (j - gap)
+        if (jq_val_cmp ar prev cur) > 0
+          vec_set v j prev
+          j -= gap
+        else
+          break
+        end
+      end
+      vec_set v j cur
+    end
+    gap = gap / 2
+  end
+
+io jq_eval_binop (ar:JqArena, code, lv, rv) -> i64
+  lt = jq_node_tag ar lv; rt = jq_node_tag ar rv
+  match code
+    1 => sel ((jq_is_truthy ar lv) != 0 || (jq_is_truthy ar rv) != 0) 2 1
+    2 => sel ((jq_is_truthy ar lv) != 0 && (jq_is_truthy ar rv) != 0) 2 1
+    3 => sel ((jq_val_cmp ar lv rv) == 0) 2 1
+    4 => sel ((jq_val_cmp ar lv rv) != 0) 2 1
+    5 => sel ((jq_val_cmp ar lv rv) < 0) 2 1
+    6 => sel ((jq_val_cmp ar lv rv) <= 0) 2 1
+    7 => sel ((jq_val_cmp ar lv rv) > 0) 2 1
+    8 => sel ((jq_val_cmp ar lv rv) >= 0) 2 1
+    14 => sel ((jq_is_truthy ar lv) != 0) lv rv
+    9 =>
+      # jq `+`: null+x=x, x+null=x, int+int, str+str, arr+arr, obj+obj (right wins)
+      if lt == 0
+        rv
+      elif rt == 0
+        lv
+      elif lt == 3 && rt == 3
+        jq_mk_int ar ((jq_node_a ar lv) + (jq_node_a ar rv))
+      elif lt == 5 && rt == 5
+        b = bytes_new ((jq_str_len ar lv) + (jq_str_len ar rv))
+        bytes_push b (jq_str_ptr ar lv) (jq_str_len ar lv)
+        bytes_push b (jq_str_ptr ar rv) (jq_str_len ar rv)
+        jq_mk_str ar (bytes_ptr b) (bytes_len b)
+      elif lt == 6 && rt == 6
+        tmp = vec_new ((jq_node_b ar lv) + (jq_node_b ar rv))
+        ls = jq_node_a ar lv; lc = jq_node_b ar lv
+        rs = jq_node_a ar rv; rc = jq_node_b ar rv
+        for i 0 lc
+          vec_push tmp (vec_get ar.elems (ls + i))
+        end
+        for i 0 rc
+          vec_push tmp (vec_get ar.elems (rs + i))
+        end
+        jq_arr_from_vec ar tmp
+      elif lt == 7 && rt == 7
+        tmp = vec_new (((jq_node_b ar lv) + (jq_node_b ar rv)) * 2)
+        ls = jq_node_a ar lv; lc = jq_node_b ar lv
+        for i 0 lc
+          vec_push tmp (vec_get ar.elems (ls + i * 2))
+          vec_push tmp (vec_get ar.elems (ls + i * 2 + 1))
+        end
+        rs = jq_node_a ar rv; rc = jq_node_b ar rv
+        for i 0 rc
+          rk = vec_get ar.elems (rs + i * 2); rval = vec_get ar.elems (rs + i * 2 + 1)
+          rp = jq_str_ptr ar rk; rl = jq_str_len ar rk
+          np = (vec_len tmp) / 2; hit = -1
+          for j 0 np
+            ek = vec_get tmp (j * 2)
+            if (jq_str_len ar ek) == rl && (mem_eq (jq_str_ptr ar ek) rp rl == 1)
+              hit = j; break
+            end
+          end
+          if hit >= 0
+            vec_set tmp (hit * 2 + 1) rval
+          else
+            vec_push tmp rk; vec_push tmp rval
+          end
+        end
+        tot = vec_len tmp; st = vec_len ar.elems
+        for i 0 tot
+          vec_push ar.elems (vec_get tmp i)
+        end
+        jq_mk_node ar 7 st (tot / 2)
+      else
+        0
+      end
+    10 =>
+      if lt == 3 && rt == 3
+        jq_mk_int ar ((jq_node_a ar lv) - (jq_node_a ar rv))
+      else
+        0
+      end
+    11 =>
+      if lt == 3 && rt == 3
+        jq_mk_int ar ((jq_node_a ar lv) * (jq_node_a ar rv))
+      else
+        0
+      end
+    12 =>
+      if lt == 3 && rt == 3 && (jq_node_a ar rv) != 0
+        jq_mk_int ar ((jq_node_a ar lv) / (jq_node_a ar rv))
+      else
+        0
+      end
+    13 =>
+      if lt == 3 && rt == 3 && (jq_node_a ar rv) != 0
+        jq_mk_int ar ((jq_node_a ar lv) % (jq_node_a ar rv))
+      else
+        0
+      end
+    _ => 0
+  end
+
+io jq_eval_builtin (ar:JqArena, ast:JqAst, arg_id, np, nl, cur, out)
+  if nl == 6 && (mem_eq np "select" 6 == 1)
+    if arg_id >= 0
+      cres = vec_new 4
+      jq_eval ar ast arg_id cur cres
+      nc = vec_len cres
+      for i 0 nc
+        if (jq_is_truthy ar (vec_get cres i)) != 0
+          vec_push out cur
+        end
+      end
+    end
+  elif nl == 3 && (mem_eq np "map" 3 == 1)
+    t = jq_node_tag ar cur
+    res = vec_new 16
+    if t == 6
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      for i 0 cnt
+        jq_eval ar ast arg_id (vec_get ar.elems (st + i)) res
+      end
+    elif t == 7
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      for i 0 cnt
+        jq_eval ar ast arg_id (vec_get ar.elems (st + i * 2 + 1)) res
+      end
+    end
+    vec_push out (jq_arr_from_vec ar res)
+  elif nl == 5 && (mem_eq np "empty" 5 == 1)
+    # Emit nothing
+    0
+  elif nl == 4 && (mem_eq np "type" 4 == 1)
+    t = jq_node_tag ar cur
+    match t
+      0 => vec_push out (jq_mk_str ar "null" 4)
+      1 | 2 => vec_push out (jq_mk_str ar "boolean" 7)
+      3 | 4 => vec_push out (jq_mk_str ar "number" 6)
+      5 => vec_push out (jq_mk_str ar "string" 6)
+      6 => vec_push out (jq_mk_str ar "array" 5)
+      _ => vec_push out (jq_mk_str ar "object" 6)
+    end
+  elif nl == 6 && (mem_eq np "length" 6 == 1)
+    t = jq_node_tag ar cur
+    match t
+      0 => vec_push out (jq_mk_int ar 0)
+      3 => vec_push out (jq_mk_int ar (abs (jq_node_a ar cur)))
+      5 =>
+        # Count UTF-8 codepoints (bytes where (b & 0xC0) != 0x80)
+        sp = jq_str_ptr ar cur; sl = jq_str_len ar cur
+        cp = 0
+        for i 0 sl
+          if ((ptr_read_u8 sp i) & 192) != 128
+            cp += 1
+          end
+        end
+        vec_push out (jq_mk_int ar cp)
+      6 | 7 => vec_push out (jq_mk_int ar (jq_node_b ar cur))
+      _ => vec_push out (jq_mk_int ar 0)
+    end
+  elif (nl == 4 && (mem_eq np "keys" 4 == 1)) || (nl == 13 && (mem_eq np "keys_unsorted" 13 == 1))
+    t = jq_node_tag ar cur
+    ks = vec_new 16
+    if t == 7
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      if nl == 4
+        ord = vec_new cnt
+        jq_sort_indices_by_key ar st cnt ord
+        for i 0 cnt
+          vec_push ks (vec_get ar.elems (st + (vec_get ord i) * 2))
+        end
+      else
+        for i 0 cnt
+          vec_push ks (vec_get ar.elems (st + i * 2))
+        end
+      end
+    elif t == 6
+      cnt = jq_node_b ar cur
+      for i 0 cnt
+        vec_push ks (jq_mk_int ar i)
+      end
+    end
+    vec_push out (jq_arr_from_vec ar ks)
+  elif nl == 6 && (mem_eq np "values" 6 == 1)
+    if (jq_node_tag ar cur) != 0
+      vec_push out cur
+    end
+  elif nl == 3 && (mem_eq np "has" 3 == 1)
+    ares = vec_new 4
+    jq_eval ar ast arg_id cur ares
+    na = vec_len ares
+    for i 0 na
+      ak = vec_get ares i
+      t = jq_node_tag ar cur; at = jq_node_tag ar ak
+      found = 0
+      if t == 7 && at == 5
+        st = jq_node_a ar cur; cnt = jq_node_b ar cur
+        kp = jq_str_ptr ar ak; kl = jq_str_len ar ak
+        for j 0 cnt
+          ek = vec_get ar.elems (st + j * 2)
+          if (jq_str_len ar ek) == kl && (mem_eq (jq_str_ptr ar ek) kp kl == 1)
+            found = 1; break
+          end
+        end
+      elif t == 6 && at == 3
+        idx = jq_node_a ar ak
+        found = (idx >= 0) && (idx < (jq_node_b ar cur))
+      end
+      vec_push out (sel (found != 0) 2 1)
+    end
+  elif nl == 7 && (mem_eq np "reverse" 7 == 1)
+    if (jq_node_tag ar cur) == 6
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      rv = vec_new cnt
+      for i 0 cnt
+        vec_push rv (vec_get ar.elems (st + cnt - 1 - i))
+      end
+      vec_push out (jq_arr_from_vec ar rv)
+    else
+      vec_push out cur
+    end
+  elif nl == 4 && (mem_eq np "sort" 4 == 1)
+    if (jq_node_tag ar cur) == 6
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      sv = vec_new cnt
+      for i 0 cnt
+        vec_push sv (vec_get ar.elems (st + i))
+      end
+      jq_sort_nodes_vec ar sv
+      vec_push out (jq_arr_from_vec ar sv)
+    else
+      vec_push out cur
+    end
+  elif nl == 6 && (mem_eq np "unique" 6 == 1)
+    if (jq_node_tag ar cur) == 6
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      sv = vec_new cnt
+      for i 0 cnt
+        vec_push sv (vec_get ar.elems (st + i))
+      end
+      jq_sort_nodes_vec ar sv
+      uv = vec_new cnt
+      for i 0 cnt
+        el = vec_get sv i
+        if i == 0 || (jq_val_cmp ar (vec_get sv (i - 1)) el) != 0
+          vec_push uv el
+        end
+      end
+      vec_push out (jq_arr_from_vec ar uv)
+    else
+      vec_push out cur
+    end
+  elif nl == 3 && (mem_eq np "add" 3 == 1)
+    if (jq_node_tag ar cur) == 6
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      if cnt == 0
+        vec_push out 0
+      else
+        acc = vec_get ar.elems st
+        for i 1 cnt
+          acc = jq_eval_binop ar 9 acc (vec_get ar.elems (st + i))
+        end
+        vec_push out acc
+      end
+    else
+      vec_push out 0
+    end
+  elif (nl == 3 && (mem_eq np "min" 3 == 1)) || (nl == 3 && (mem_eq np "max" 3 == 1))
+    is_max = (ptr_read_u8 np 1) == 'a'
+    if (jq_node_tag ar cur) == 6 && (jq_node_b ar cur) > 0
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      best = vec_get ar.elems st
+      for i 1 cnt
+        el = vec_get ar.elems (st + i)
+        c = jq_val_cmp ar el best
+        if (is_max == 0 && c < 0) || (is_max != 0 && c > 0)
+          best = el
+        end
+      end
+      vec_push out best
+    else
+      vec_push out 0
+    end
+  elif nl == 5 && (mem_eq np "first" 5 == 1)
+    if arg_id >= 0
+      tmp = vec_new 8
+      jq_eval ar ast arg_id cur tmp
+      if (vec_len tmp) > 0
+        vec_push out (vec_get tmp 0)
+      end
+    elif (jq_node_tag ar cur) == 6 && (jq_node_b ar cur) > 0
+      vec_push out (vec_get ar.elems (jq_node_a ar cur))
+    else
+      vec_push out 0
+    end
+  elif nl == 4 && (mem_eq np "last" 4 == 1)
+    if arg_id >= 0
+      tmp = vec_new 8
+      jq_eval ar ast arg_id cur tmp
+      if (vec_len tmp) > 0
+        vec_push out (vec_get tmp ((vec_len tmp) - 1))
+      end
+    elif (jq_node_tag ar cur) == 6 && (jq_node_b ar cur) > 0
+      vec_push out (vec_get ar.elems ((jq_node_a ar cur) + (jq_node_b ar cur) - 1))
+    else
+      vec_push out 0
+    end
+  elif nl == 7 && (mem_eq np "flatten" 7 == 1)
+    if (jq_node_tag ar cur) == 6
+      fv = vec_new 16
+      jq_flatten_rec ar cur fv
+      vec_push out (jq_arr_from_vec ar fv)
+    else
+      vec_push out cur
+    end
+  elif nl == 8 && (mem_eq np "tonumber" 8 == 1)
+    t = jq_node_tag ar cur
+    if t == 3 || t == 4
+      vec_push out cur
+    elif t == 5
+      vec_push out (jq_mk_int ar (parse_i64 (jq_str_ptr ar cur) (jq_str_len ar cur)))
+    else
+      vec_push out 0
+    end
+  elif nl == 8 && (mem_eq np "tostring" 8 == 1)
+    if (jq_node_tag ar cur) == 5
+      vec_push out cur
+    else
+      b = bytes_new 64
+      jq_fmt_node ar cur b 1 0 0
+      vec_push out (jq_mk_str ar (bytes_ptr b) (bytes_len b))
+    end
+  elif (nl == 14 && (mem_eq np "ascii_downcase" 14 == 1)) || (nl == 12 && (mem_eq np "ascii_upcase" 12 == 1))
+    if (jq_node_tag ar cur) == 5
+      is_up = nl == 12
+      sp = jq_str_ptr ar cur; sl = jq_str_len ar cur
+      b = bytes_new sl
+      for i 0 sl
+        ch = ptr_read_u8 sp i
+        if is_up == 0 && ch >= 'A' && ch <= 'Z'
+          ch += 32
+        elif is_up != 0 && ch >= 'a' && ch <= 'z'
+          ch -= 32
+        end
+        bytes_push_u8 b ch
+      end
+      vec_push out (jq_mk_str ar (bytes_ptr b) (bytes_len b))
+    else
+      vec_push out cur
+    end
+  elif (nl == 10 && (mem_eq np "startswith" 10 == 1)) || (nl == 8 && (mem_eq np "endswith" 8 == 1)) || (nl == 8 && (mem_eq np "contains" 8 == 1))
+    ares = vec_new 4
+    jq_eval ar ast arg_id cur ares
+    na = vec_len ares
+    for i 0 na
+      ak = vec_get ares i
+      ok = 0
+      if (jq_node_tag ar cur) == 5 && (jq_node_tag ar ak) == 5
+        sp = jq_str_ptr ar cur; sl = jq_str_len ar cur
+        ap = jq_str_ptr ar ak; al = jq_str_len ar ak
+        if nl == 10
+          ok = (al <= sl) && (al == 0 || (mem_eq sp ap al == 1))
+        elif (ptr_read_u8 np 0) == 'e'
+          ok = (al <= sl) && (al == 0 || (mem_eq (sp + sl - al) ap al == 1))
+        else
+          ok = (al == 0) || ((mem_find sp sl ap al) >= 0)
+        end
+      end
+      vec_push out (sel (ok != 0) 2 1)
+    end
+  elif nl == 5 && (mem_eq np "split" 5 == 1)
+    ares = vec_new 4
+    jq_eval ar ast arg_id cur ares
+    na = vec_len ares
+    for i 0 na
+      ak = vec_get ares i
+      parts = vec_new 8
+      if (jq_node_tag ar cur) == 5 && (jq_node_tag ar ak) == 5
+        sp = jq_str_ptr ar cur; sl = jq_str_len ar cur
+        dp = jq_str_ptr ar ak; dl = jq_str_len ar ak
+        if dl == 0
+          for k 0 sl
+            vec_push parts (jq_mk_str ar (sp + k) 1)
+          end
+        else
+          off = 0
+          while off <= sl
+            hit = mem_find (sp + off) (sl - off) dp dl
+            if hit < 0
+              vec_push parts (jq_mk_str ar (sp + off) (sl - off))
+              break
+            else
+              vec_push parts (jq_mk_str ar (sp + off) hit)
+              off += hit + dl
+            end
+          end
+        end
+      end
+      vec_push out (jq_arr_from_vec ar parts)
+    end
+  elif nl == 4 && (mem_eq np "join" 4 == 1)
+    ares = vec_new 4
+    jq_eval ar ast arg_id cur ares
+    na = vec_len ares
+    for i 0 na
+      ak = vec_get ares i
+      b = bytes_new 64
+      if (jq_node_tag ar cur) == 6 && (jq_node_tag ar ak) == 5
+        st = jq_node_a ar cur; cnt = jq_node_b ar cur
+        dp = jq_str_ptr ar ak; dl = jq_str_len ar ak
+        for j 0 cnt
+          if j > 0 && dl > 0
+            bytes_push b dp dl
+          end
+          el = vec_get ar.elems (st + j)
+          et = jq_node_tag ar el
+          if et == 5
+            bytes_push b (jq_str_ptr ar el) (jq_str_len ar el)
+          elif et != 0
+            jq_fmt_node ar el b 1 0 0
+          end
+        end
+      end
+      vec_push out (jq_mk_str ar (bytes_ptr b) (bytes_len b))
+    end
+  elif nl == 10 && (mem_eq np "to_entries" 10 == 1)
+    if (jq_node_tag ar cur) == 7
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      res = vec_new cnt
+      k_lit = jq_mk_str ar "key" 3
+      v_lit = jq_mk_str ar "value" 5
+      for i 0 cnt
+        ek = vec_get ar.elems (st + i * 2)
+        ev = vec_get ar.elems (st + i * 2 + 1)
+        ps = vec_len ar.elems
+        vec_push ar.elems k_lit; vec_push ar.elems ek
+        vec_push ar.elems v_lit; vec_push ar.elems ev
+        vec_push res (jq_mk_node ar 7 ps 2)
+      end
+      vec_push out (jq_arr_from_vec ar res)
+    end
+  elif nl == 12 && (mem_eq np "from_entries" 12 == 1)
+    if (jq_node_tag ar cur) == 6
+      st = jq_node_a ar cur; cnt = jq_node_b ar cur
+      tmp = vec_new (cnt * 2)
+      for i 0 cnt
+        el = vec_get ar.elems (st + i)
+        k = jq_obj_lookup ar el "key" 3
+        if (jq_node_tag ar k) == 0
+          k = jq_obj_lookup ar el "name" 4
+        end
+        v = jq_obj_lookup ar el "value" 5
+        vec_push tmp k; vec_push tmp v
+      end
+      ps = vec_len ar.elems; tot = vec_len tmp
+      for i 0 tot
+        vec_push ar.elems (vec_get tmp i)
+      end
+      vec_push out (jq_mk_node ar 7 ps (tot / 2))
+    end
+  else
+    vec_push out 0
+  end
+
+io jq_flatten_rec (ar:JqArena, arr_id, out_v)
+  st = jq_node_a ar arr_id; cnt = jq_node_b ar arr_id
+  for i 0 cnt
+    el = vec_get ar.elems (st + i)
+    if (jq_node_tag ar el) == 6
+      jq_flatten_rec ar el out_v
+    else
+      vec_push out_v el
+    end
+  end
+
+io jq_eval (ar:JqArena, ast:JqAst, eid, cur, out)
+  op = vec_get ast.op eid
+  va = vec_get ast.a eid
+  vb = vec_get ast.b eid
+  vc = vec_get ast.c eid
+  match op
+    0 => vec_push out cur
+    1 | 18 =>
+      mid = vec_new 8
+      jq_eval ar ast va cur mid
+      nm = vec_len mid
+      for i 0 nm
+        jq_eval ar ast vb (vec_get mid i) out
+      end
+    2 =>
+      jq_eval ar ast va cur out
+      jq_eval ar ast vb cur out
+    3 =>
+      kp = (bytes_ptr ast.strbuf) + va
+      vec_push out (jq_obj_lookup ar cur kp vb)
+    4 =>
+      idxs = vec_new 4
+      jq_eval ar ast va cur idxs
+      ni = vec_len idxs
+      ct = jq_node_tag ar cur
+      for i 0 ni
+        iv = vec_get idxs i
+        it = jq_node_tag ar iv
+        if ct == 6 && it == 3
+          cnt = jq_node_b ar cur
+          k = jq_node_a ar iv
+          if k < 0
+            k += cnt
+          end
+          if k >= 0 && k < cnt
+            vec_push out (vec_get ar.elems ((jq_node_a ar cur) + k))
+          else
+            vec_push out 0
+          end
+        elif ct == 7 && it == 5
+          vec_push out (jq_obj_lookup ar cur (jq_str_ptr ar iv) (jq_str_len ar iv))
+        else
+          vec_push out 0
+        end
+      end
+    5 =>
+      ct = jq_node_tag ar cur
+      if ct == 6
+        st = jq_node_a ar cur; cnt = jq_node_b ar cur
+        for i 0 cnt
+          vec_push out (vec_get ar.elems (st + i))
+        end
+      elif ct == 7
+        st = jq_node_a ar cur; cnt = jq_node_b ar cur
+        for i 0 cnt
+          vec_push out (vec_get ar.elems (st + i * 2 + 1))
+        end
+      end
+    6 =>
+      # Slice .[s:e] on arrays or strings
+      ct = jq_node_tag ar cur
+      total = 0
+      if ct == 6
+        total = jq_node_b ar cur
+      elif ct == 5
+        total = jq_str_len ar cur
+      end
+      s_idx = 0; e_idx = total
+      if va >= 0
+        sv = vec_new 2; jq_eval ar ast va cur sv
+        if (vec_len sv) > 0 && (jq_node_tag ar (vec_get sv 0)) == 3
+          s_idx = jq_node_a ar (vec_get sv 0)
+        end
+      end
+      if vb >= 0
+        ev = vec_new 2; jq_eval ar ast vb cur ev
+        if (vec_len ev) > 0 && (jq_node_tag ar (vec_get ev 0)) == 3
+          e_idx = jq_node_a ar (vec_get ev 0)
+        end
+      end
+      if s_idx < 0
+        s_idx += total
+      end
+      if e_idx < 0
+        e_idx += total
+      end
+      if s_idx < 0
+        s_idx = 0
+      end
+      if e_idx > total
+        e_idx = total
+      end
+      if e_idx < s_idx
+        e_idx = s_idx
+      end
+      if ct == 6
+        st = jq_node_a ar cur
+        rv = vec_new (e_idx - s_idx)
+        for i s_idx e_idx
+          vec_push rv (vec_get ar.elems (st + i))
+        end
+        vec_push out (jq_arr_from_vec ar rv)
+      elif ct == 5
+        vec_push out (jq_mk_str ar ((jq_str_ptr ar cur) + s_idx) (e_idx - s_idx))
+      else
+        vec_push out 0
+      end
+    8 =>
+      rv = vec_new 16
+      if va >= 0
+        jq_eval ar ast va cur rv
+      end
+      vec_push out (jq_arr_from_vec ar rv)
+    9 =>
+      # Object constructor {k: v, ...}
+      tmp = vec_new (vb * 2)
+      for i 0 vb
+        ke = vec_get ast.elems (va + i * 2)
+        ve = vec_get ast.elems (va + i * 2 + 1)
+        kr = vec_new 2; jq_eval ar ast ke cur kr
+        vr = vec_new 2; jq_eval ar ast ve cur vr
+        kv = sel ((vec_len kr) > 0) (vec_get kr 0) 0
+        vv = sel ((vec_len vr) > 0) (vec_get vr 0) 0
+        vec_push tmp kv; vec_push tmp vv
+      end
+      tot = vec_len tmp; ps = vec_len ar.elems
+      for i 0 tot
+        vec_push ar.elems (vec_get tmp i)
+      end
+      vec_push out (jq_mk_node ar 7 ps (tot / 2))
+    10 =>
+      lr = vec_new 4; rr = vec_new 4
+      jq_eval ar ast va cur lr
+      jq_eval ar ast vb cur rr
+      nl = vec_len lr; nr = vec_len rr
+      for i 0 nl
+        lv = vec_get lr i
+        for j 0 nr
+          vec_push out (jq_eval_binop ar vc lv (vec_get rr j))
+        end
+      end
+    11 =>
+      sr = vec_new 4
+      jq_eval ar ast va cur sr
+      ns = vec_len sr
+      for i 0 ns
+        sv = vec_get sr i
+        if vc == 1
+          vec_push out (sel ((jq_is_truthy ar sv) != 0) 1 2)
+        else
+          if (jq_node_tag ar sv) == 3
+            vec_push out (jq_mk_int ar (0 - (jq_node_a ar sv)))
+          else
+            vec_push out 0
+          end
+        end
+      end
+    12 =>
+      cr = vec_new 4
+      jq_eval ar ast va cur cr
+      nc = vec_len cr
+      for i 0 nc
+        if (jq_is_truthy ar (vec_get cr i)) != 0
+          jq_eval ar ast vb cur out
+        else
+          jq_eval ar ast vc cur out
+        end
+      end
+    13 =>
+      jq_eval_builtin ar ast va ((bytes_ptr ast.strbuf) + vb) vc cur out
+    14 =>
+      vec_push out (jq_mk_str ar ((bytes_ptr ast.strbuf) + va) vb)
+    15 =>
+      vec_push out (jq_mk_int ar va)
+    16 =>
+      vec_push out (sel (va != 0) 2 1)
+    17 =>
+      vec_push out 0
+    _ => vec_push out 0
+  end

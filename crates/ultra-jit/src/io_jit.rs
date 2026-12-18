@@ -444,6 +444,16 @@ pub extern "C" fn ultra_mem_find_class(ptr: i64, len: i64, lut_ptr: i64) -> i64 
     // SAFETY: Caller passes valid readable pointer, length, and 256-entry `i64` const LUT.
     let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
     let lut = unsafe { std::slice::from_raw_parts(lut_ptr as *const i64, 256) };
+    // Fast path: 95% of lexer/parser calls hit within the first 16 bytes — avoid packing 256-entry LUT!
+    let probe = n.min(16);
+    for (k, &b) in bytes[..probe].iter().enumerate() {
+        if lut[b as usize] != 0 {
+            return k as i64;
+        }
+    }
+    if n <= 16 {
+        return -1;
+    }
     let mut tbl = [0u8; 256];
     let mut hi_zero = true;
     let mut hi_one = true;
@@ -458,7 +468,7 @@ pub extern "C" fn ultra_mem_find_class(ptr: i64, len: i64, lut_ptr: i64) -> i64 
             }
         }
     }
-    let mut i: usize = 0;
+    let mut i: usize = 16;
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -595,6 +605,7 @@ pub extern "C" fn ultra_mem_set(dst: i64, byte: i64, len: i64) -> i64 {
 
 const BYTES_HANDLE_TAG: u64 = 0x5542_0000_0000_0000;
 const MAPS_HANDLE_TAG: u64 = 0x554D_0000_0000_0000;
+const VECS_HANDLE_TAG: u64 = 0x5556_0000_0000_0000;
 const HANDLE_MASK: u64 = 0xFFFF_0000_0000_0000;
 const INDEX_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -655,6 +666,7 @@ impl UltraMap {
 thread_local! {
     static BYTES_ARENA: RefCell<Vec<Option<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
     static MAPS_ARENA: RefCell<Vec<Option<UltraMap>>> = const { RefCell::new(Vec::new()) };
+    static VECS_ARENA: RefCell<Vec<Option<Vec<i64>>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -666,16 +678,17 @@ fn decode_handle(h: i64, expected_tag: u64) -> Option<usize> {
     Some((u & INDEX_MASK) as usize)
 }
 
-/// Snapshot current `(bytes_len, maps_len)` watermarks for frame-scoped reclamation.
-pub fn ultra_collections_mark() -> (usize, usize) {
+/// Snapshot current `(bytes_len, maps_len, vecs_len)` watermarks for frame-scoped reclamation.
+pub fn ultra_collections_mark() -> (usize, usize, usize) {
     let b = BYTES_ARENA.with(|a| a.borrow().len());
     let m = MAPS_ARENA.with(|a| a.borrow().len());
-    (b, m)
+    let v = VECS_ARENA.with(|a| a.borrow().len());
+    (b, m, v)
 }
 
-/// Reclaims temporary `bytes`/`map` handles created since `mark` unless returned by the routine.
-pub fn ultra_collections_reclaim(mark: (usize, usize), returned_val: i64) {
-    let (bm, mm) = mark;
+/// Reclaims temporary `bytes`/`map`/`vec` handles created since `mark` unless returned by the routine.
+pub fn ultra_collections_reclaim(mark: (usize, usize, usize), returned_val: i64) {
+    let (bm, mm, vm) = mark;
     let keep_b = decode_handle(returned_val, BYTES_HANDLE_TAG);
     BYTES_ARENA.with(|a| {
         let mut v = a.borrow_mut();
@@ -710,6 +723,24 @@ pub fn ultra_collections_reclaim(mark: (usize, usize), returned_val: i64) {
                 return;
             }
             v.truncate(mm);
+        }
+    });
+    let keep_v = decode_handle(returned_val, VECS_HANDLE_TAG);
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if v.len() > vm {
+            if let Some(kv) = keep_v
+                && kv >= vm
+                && kv < v.len()
+            {
+                for (i, slot) in v.iter_mut().enumerate().skip(vm) {
+                    if i != kv {
+                        *slot = None;
+                    }
+                }
+                return;
+            }
+            v.truncate(vm);
         }
     });
 }
@@ -1131,6 +1162,123 @@ pub extern "C" fn ultra_sleep_us(us: i64) -> i64 {
     0
 }
 
+pub extern "C" fn ultra_mem_cmp(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
+    let sa = slice_from_raw(a, alen);
+    let sb = slice_from_raw(b, blen);
+    match sa.cmp(sb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub extern "C" fn ultra_vec_new(cap: i64) -> i64 {
+    let c = cap.clamp(0, 64 * 1024 * 1024) as usize;
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(Vec::with_capacity(c.max(8))));
+        (VECS_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
+pub extern "C" fn ultra_vec_push(h: i64, val: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx) {
+            buf.push(val);
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_vec_pop(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        v.get_mut(idx)
+            .and_then(|o| o.as_mut())
+            .and_then(Vec::pop)
+            .unwrap_or(0)
+    })
+}
+
+pub extern "C" fn ultra_vec_get(h: i64, i: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    if i < 0 {
+        return 0;
+    }
+    VECS_ARENA.with(|a| {
+        let v = a.borrow();
+        v.get(idx)
+            .and_then(|o| o.as_ref())
+            .and_then(|buf| buf.get(i as usize).copied())
+            .unwrap_or(0)
+    })
+}
+
+pub extern "C" fn ultra_vec_set(h: i64, i: i64, val: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    if i < 0 {
+        return 0;
+    }
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx)
+            && let Some(slot) = buf.get_mut(i as usize)
+        {
+            *slot = val;
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_vec_len(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    VECS_ARENA.with(|a| {
+        let v = a.borrow();
+        v.get(idx)
+            .and_then(|o| o.as_ref())
+            .map_or(0, |buf| buf.len() as i64)
+    })
+}
+
+pub extern "C" fn ultra_vec_ptr(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    VECS_ARENA.with(|a| {
+        let v = a.borrow();
+        v.get(idx)
+            .and_then(|o| o.as_ref())
+            .map_or(0, |buf| buf.as_ptr() as usize as i64)
+    })
+}
+
+pub extern "C" fn ultra_vec_clear(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx) {
+            buf.clear();
+        }
+    });
+    0
+}
+
 /// Unchecked single-instruction array read when compiler has proven `0 <= idx < arr_len(arr)`.
 pub(crate) fn emit_arr_get_unchecked(
     b: &mut FunctionBuilder,
@@ -1502,6 +1650,15 @@ fn stmts_eligible(
                 && arg_is_non_buf_int(val, local_bufs)
         }
         IoStmt::MapClear { map } => arg_is_non_buf_int(map, local_bufs),
+        IoStmt::VecPush { vec, val } => {
+            arg_is_non_buf_int(vec, local_bufs) && arg_is_non_buf_int(val, local_bufs)
+        }
+        IoStmt::VecSet { vec, idx, val } => {
+            arg_is_non_buf_int(vec, local_bufs)
+                && arg_is_non_buf_int(idx, local_bufs)
+                && arg_is_non_buf_int(val, local_bufs)
+        }
+        IoStmt::VecClear { vec } => arg_is_non_buf_int(vec, local_bufs),
         IoStmt::If {
             cond,
             body,
@@ -1659,7 +1816,20 @@ fn expr_eligible(
         | IoExpr::FileRead { .. }
         | IoExpr::FileWrite { .. }
         | IoExpr::ClockNs
-        | IoExpr::SleepUs { .. } => false,
+        | IoExpr::SleepUs { .. }
+        | IoExpr::VecNew { .. } => false,
+        IoExpr::MemCmp { a, alen, b, blen } => {
+            arg_is_non_buf_int(a, local_bufs)
+                && arg_is_non_buf_int(alen, local_bufs)
+                && arg_is_non_buf_int(b, local_bufs)
+                && arg_is_non_buf_int(blen, local_bufs)
+        }
+        IoExpr::VecGet { vec, idx } => {
+            arg_is_non_buf_int(vec, local_bufs) && arg_is_non_buf_int(idx, local_bufs)
+        }
+        IoExpr::VecPop { vec } | IoExpr::VecLen { vec } | IoExpr::VecPtr { vec } => {
+            arg_is_non_buf_int(vec, local_bufs)
+        }
         IoExpr::ExtCall { .. }
         | IoExpr::StepTx { .. }
         | IoExpr::BufAlloc { .. }
@@ -2262,6 +2432,36 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         &[vm],
                     );
                 }
+                IoStmt::VecPush { vec, val } => {
+                    let vv = self.eval_arg(vec)?;
+                    let vx = self.eval_arg(val)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_vec_push as *const () as usize,
+                        &[vv, vx],
+                    );
+                }
+                IoStmt::VecSet { vec, idx, val } => {
+                    let vv = self.eval_arg(vec)?;
+                    let vi = self.eval_arg(idx)?;
+                    let vx = self.eval_arg(val)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_vec_set as *const () as usize,
+                        &[vv, vi, vx],
+                    );
+                }
+                IoStmt::VecClear { vec } => {
+                    let vv = self.eval_arg(vec)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_vec_clear as *const () as usize,
+                        &[vv],
+                    );
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -2819,6 +3019,55 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     self.ptr_ty,
                     ultra_map_val_i64 as *const () as usize,
                     &[vm, vi],
+                ))
+            }
+            IoExpr::MemCmp { a, alen, b, blen } => {
+                let va = self.eval_arg(a)?;
+                let val = self.eval_arg(alen)?;
+                let vb = self.eval_arg(b)?;
+                let vbl = self.eval_arg(blen)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_cmp as *const () as usize,
+                    &[va, val, vb, vbl],
+                ))
+            }
+            IoExpr::VecGet { vec, idx } => {
+                let vv = self.eval_arg(vec)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_vec_get as *const () as usize,
+                    &[vv, vi],
+                ))
+            }
+            IoExpr::VecPop { vec } => {
+                let vv = self.eval_arg(vec)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_vec_pop as *const () as usize,
+                    &[vv],
+                ))
+            }
+            IoExpr::VecLen { vec } => {
+                let vv = self.eval_arg(vec)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_vec_len as *const () as usize,
+                    &[vv],
+                ))
+            }
+            IoExpr::VecPtr { vec } => {
+                let vv = self.eval_arg(vec)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_vec_ptr as *const () as usize,
+                    &[vv],
                 ))
             }
             _ => unreachable!("is_io_native_eligible checked"),

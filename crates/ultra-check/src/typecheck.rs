@@ -231,6 +231,9 @@ fn check_io_stmts(
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
+            | IoStmt::VecPush { .. }
+            | IoStmt::VecSet { .. }
+            | IoStmt::VecClear { .. }
             | IoStmt::Break => {}
             IoStmt::If {
                 body, else_body, ..
@@ -422,7 +425,13 @@ fn check_io_expr(
         | IoExpr::FileRead { .. }
         | IoExpr::FileWrite { .. }
         | IoExpr::ClockNs
-        | IoExpr::SleepUs { .. } => {}
+        | IoExpr::SleepUs { .. }
+        | IoExpr::MemCmp { .. }
+        | IoExpr::VecNew { .. }
+        | IoExpr::VecGet { .. }
+        | IoExpr::VecPop { .. }
+        | IoExpr::VecLen { .. }
+        | IoExpr::VecPtr { .. } => {}
         IoExpr::MemCountClass { lut, .. }
         | IoExpr::MemCountRuns { lut, .. }
         | IoExpr::MemFindClass { lut, .. } => {

@@ -817,6 +817,21 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
             IoStmt::MapClear { map } => {
                 let _ = writeln!(out, "{pad}map_clear {}", fmt_io_arg(map));
             }
+            IoStmt::VecPush { vec, val } => {
+                let _ = writeln!(out, "{pad}vec_push {} {}", fmt_io_arg(vec), fmt_io_arg(val));
+            }
+            IoStmt::VecSet { vec, idx, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}vec_set {} {} {}",
+                    fmt_io_arg(vec),
+                    fmt_io_arg(idx),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::VecClear { vec } => {
+                let _ = writeln!(out, "{pad}vec_clear {}", fmt_io_arg(vec));
+            }
         }
     }
 }
@@ -1068,6 +1083,18 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         ),
         IoExpr::ClockNs => "clock_ns".into(),
         IoExpr::SleepUs { us } => format!("sleep_us {}", fmt_io_arg(us)),
+        IoExpr::MemCmp { a, alen, b, blen } => format!(
+            "mem_cmp {} {} {} {}",
+            fmt_io_arg(a),
+            fmt_io_arg(alen),
+            fmt_io_arg(b),
+            fmt_io_arg(blen)
+        ),
+        IoExpr::VecNew { cap } => format!("vec_new {}", fmt_io_arg(cap)),
+        IoExpr::VecGet { vec, idx } => format!("vec_get {} {}", fmt_io_arg(vec), fmt_io_arg(idx)),
+        IoExpr::VecPop { vec } => format!("vec_pop {}", fmt_io_arg(vec)),
+        IoExpr::VecLen { vec } => format!("vec_len {}", fmt_io_arg(vec)),
+        IoExpr::VecPtr { vec } => format!("vec_ptr {}", fmt_io_arg(vec)),
         IoExpr::ArrAlloc { elem_size, len } => {
             let ty = match *elem_size {
                 1 => "u8",

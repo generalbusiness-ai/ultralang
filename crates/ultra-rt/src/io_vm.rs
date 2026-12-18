@@ -263,6 +263,28 @@ pub enum FastExpr {
     SleepUs {
         us: FastArg,
     },
+    MemCmp {
+        a: FastArg,
+        alen: FastArg,
+        b: FastArg,
+        blen: FastArg,
+    },
+    VecNew {
+        cap: FastArg,
+    },
+    VecGet {
+        vec: FastArg,
+        idx: FastArg,
+    },
+    VecPop {
+        vec: FastArg,
+    },
+    VecLen {
+        vec: FastArg,
+    },
+    VecPtr {
+        vec: FastArg,
+    },
     HotswapPoll,
 }
 
@@ -351,6 +373,18 @@ pub enum FastStmt {
     MapClear {
         map: FastArg,
     },
+    VecPush {
+        vec: FastArg,
+        val: FastArg,
+    },
+    VecSet {
+        vec: FastArg,
+        idx: FastArg,
+        val: FastArg,
+    },
+    VecClear {
+        vec: FastArg,
+    },
     If {
         cond: FastArg,
         body: Vec<FastStmt>,
@@ -386,6 +420,9 @@ pub struct CompiledIoFn {
     pub native_eff: Cell<Option<NativeEffectfulIoFn>>,
     /// Call counter for lazy tier-up in fast-boot standalone binaries.
     pub call_count: Cell<u32>,
+    /// True when static escape analysis proved locally-allocated handles may escape into
+    /// caller-owned memory; frame reclamation is deferred to the caller frame.
+    pub allocs_escape: bool,
 }
 
 #[derive(Debug)]
@@ -439,6 +476,7 @@ impl CompiledIoProgram {
         let mut cstrings: Vec<CString> = Vec::new();
         let mut routines = Vec::with_capacity(checked.module.ios.len());
 
+        let escaping_ios = ultra_ir::io_allocs_may_escape(&checked.module);
         let mod_hash = checked.module.content_hash();
         for io_def in &checked.module.ios {
             let mut compiled = compile_io_def(
@@ -450,6 +488,7 @@ impl CompiledIoProgram {
                 &tx_name_to_idx,
                 &mut cstrings,
             )?;
+            compiled.allocs_escape = escaping_ios.contains(&io_def.name);
             compiled.native = jit.get_native_io(mod_hash, &io_def.name);
             compiled
                 .native_eff
@@ -675,6 +714,24 @@ impl<'a> SlotCompiler<'a> {
                 IoStmt::MapClear { map } => {
                     out.push(FastStmt::MapClear {
                         map: self.resolve_int_arg(map)?,
+                    });
+                }
+                IoStmt::VecPush { vec, val } => {
+                    out.push(FastStmt::VecPush {
+                        vec: self.resolve_int_arg(vec)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::VecSet { vec, idx, val } => {
+                    out.push(FastStmt::VecSet {
+                        vec: self.resolve_int_arg(vec)?,
+                        idx: self.resolve_int_arg(idx)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::VecClear { vec } => {
+                    out.push(FastStmt::VecClear {
+                        vec: self.resolve_int_arg(vec)?,
                     });
                 }
                 IoStmt::If {
@@ -1151,6 +1208,28 @@ impl<'a> SlotCompiler<'a> {
             IoExpr::SleepUs { us } => Ok(FastExpr::SleepUs {
                 us: self.resolve_int_arg(us)?,
             }),
+            IoExpr::MemCmp { a, alen, b, blen } => Ok(FastExpr::MemCmp {
+                a: self.resolve_int_arg(a)?,
+                alen: self.resolve_int_arg(alen)?,
+                b: self.resolve_int_arg(b)?,
+                blen: self.resolve_int_arg(blen)?,
+            }),
+            IoExpr::VecNew { cap } => Ok(FastExpr::VecNew {
+                cap: self.resolve_int_arg(cap)?,
+            }),
+            IoExpr::VecGet { vec, idx } => Ok(FastExpr::VecGet {
+                vec: self.resolve_int_arg(vec)?,
+                idx: self.resolve_int_arg(idx)?,
+            }),
+            IoExpr::VecPop { vec } => Ok(FastExpr::VecPop {
+                vec: self.resolve_int_arg(vec)?,
+            }),
+            IoExpr::VecLen { vec } => Ok(FastExpr::VecLen {
+                vec: self.resolve_int_arg(vec)?,
+            }),
+            IoExpr::VecPtr { vec } => Ok(FastExpr::VecPtr {
+                vec: self.resolve_int_arg(vec)?,
+            }),
             IoExpr::HotswapPoll => Ok(FastExpr::HotswapPoll),
         }
     }
@@ -1187,6 +1266,7 @@ fn compile_io_def(
         native: None,
         native_eff: Cell::new(None),
         call_count: Cell::new(0),
+        allocs_escape: false,
     })
 }
 

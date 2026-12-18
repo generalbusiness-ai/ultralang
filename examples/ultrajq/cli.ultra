@@ -1,0 +1,201 @@
+# UltraJQ drop-in `jq` CLI — UltraLang v0.9!
+# Supports -r/--raw-output, -c/--compact-output, -S/--sort-keys, -e/--exit-status,
+# -n/--null-input, -s/--slurp, -j/--join-output, multi-file zero-copy mmap `file_read`, & stdin NDJSON!
+
+io jq_err_msg (msg_ptr, msg_len)
+  io_write 2 "jq: "
+  io_write 2 msg_ptr msg_len
+  io_write 2 "\n"
+
+io jq_read_stdin () -> i64
+  b = bytes_new 65536
+  chunk = array u8 65536
+  got = 1
+  while got > 0
+    got = io_read 0 chunk 65536
+    if got > 0
+      bytes_push b chunk got
+    end
+  end
+  b
+
+io jq_emit_result (ar:JqArena, cfg:JqCfg, node_id, out)
+  if cfg.raw != 0 && (jq_node_tag ar node_id) == 5
+    bytes_push out (jq_str_ptr ar node_id) (jq_str_len ar node_id)
+  else
+    jq_fmt_node ar node_id out cfg.compact cfg.sort_keys 0
+  end
+  if cfg.join_out == 0
+    bytes_push_u8 out '\n'
+  end
+
+io jq_run_stream (ar:JqArena, ast:JqAst, root_expr, cfg:JqCfg, in_ptr, in_len, out, status_box)
+  p = alloc JqParser
+  p.ptr = in_ptr; p.len = in_len; p.pos = 0; p.err = 0; p.depth = 0
+  slurp_v = vec_new 16
+  jq_skip_ws p
+  while p.pos < p.len && p.err == 0
+    doc = jq_parse_value ar p
+    if p.err != 0
+      jq_err_msg "parse error: Invalid JSON" 25
+      SET_ERR
+      ptr_write_i64 status_box 0 5
+      break
+    end
+    INC_DOCS
+    if cfg.slurp != 0
+      vec_push slurp_v doc
+    else
+      res = vec_new 16
+      jq_eval ar ast root_expr doc res
+      nr = vec_len res
+      for i 0 nr
+        nid = vec_get res i
+        jq_emit_result ar cfg nid out
+        ptr_write_i64 status_box 8 1
+        ptr_write_i64 status_box 16 (jq_is_truthy ar nid)
+      end
+    end
+    jq_skip_ws p
+  end
+  if p.err == 0 && cfg.slurp != 0
+    arr_doc = jq_arr_from_vec ar slurp_v
+    res = vec_new 16
+    jq_eval ar ast root_expr arr_doc res
+    nr = vec_len res
+    for i 0 nr
+      nid = vec_get res i
+      jq_emit_result ar cfg nid out
+      ptr_write_i64 status_box 8 1
+      ptr_write_i64 status_box 16 (jq_is_truthy ar nid)
+    end
+  end
+
+io jq_cli_main () -> i64
+  n = arg_count
+  cfg = alloc JqCfg
+  end_opts = 0
+  has_filter = 0
+  filt_ptr = "."
+  filt_len = 1
+  files = vec_new 8
+  bad_opt = 0
+
+  i = 0
+  while i < n && bad_opt == 0
+    p = arg_ptr i; l = arg_len i
+    c1 = sel (l >= 2) (ptr_read_u8 p 1) 0
+    is_flag = end_opts == 0 && l >= 2 && (ptr_read_u8 p 0) == '-' && (c1 == '-' || (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z'))
+    if is_flag != 0
+      if l == 2 && (ptr_read_u8 p 1) == '-'
+        end_opts = 1
+      elif (ptr_read_u8 p 1) == '-'
+        if l == 12 && (mem_eq p "--raw-output" 12 == 1)
+          cfg.raw = 1
+        elif l == 16 && (mem_eq p "--compact-output" 16 == 1)
+          cfg.compact = 1
+        elif l == 11 && (mem_eq p "--sort-keys" 11 == 1)
+          cfg.sort_keys = 1
+        elif l == 13 && (mem_eq p "--exit-status" 13 == 1)
+          cfg.exit_status = 1
+        elif l == 12 && (mem_eq p "--null-input" 12 == 1)
+          cfg.null_input = 1
+        elif l == 7 && (mem_eq p "--slurp" 7 == 1)
+          cfg.slurp = 1
+        elif l == 13 && (mem_eq p "--join-output" 13 == 1)
+          cfg.raw = 1; cfg.join_out = 1
+        else
+          jq_err_msg "Unknown option" 14; bad_opt = 1
+        end
+      else
+        for j 1 l
+          ch = ptr_read_u8 p j
+          match ch
+            'r' => cfg.raw = 1
+            'c' => cfg.compact = 1
+            'S' => cfg.sort_keys = 1
+            'e' => cfg.exit_status = 1
+            'n' => cfg.null_input = 1
+            's' => cfg.slurp = 1
+            'j' => cfg.raw = 1; cfg.join_out = 1
+            'M' => 0
+            _ => jq_err_msg "Unknown option" 14; bad_opt = 1
+          end
+        end
+      end
+    else
+      if has_filter == 0
+        filt_ptr = p; filt_len = l; has_filter = 1
+      else
+        vec_push files i
+      end
+    end
+    i += 1
+  end
+
+  if bad_opt != 0
+    2
+  else
+    ar = alloc JqArena
+    jq_arena_init ar
+    ast = alloc JqAst
+    ast_init ast filt_ptr filt_len
+    root_expr = ast_parse_expr ast
+    ast_skip_ws ast
+    if ast.err != 0 || ast.pos != ast.len
+      jq_err_msg "compile error: invalid filter" 29
+      3
+    else
+      out = bytes_new 65536
+      # status_box[0] = err_rc, status_box[8] = any_emitted, status_box[16] = last_truthy
+      status_box = array i64 3
+
+      if cfg.null_input != 0
+        res = vec_new 16
+        jq_eval ar ast root_expr 0 res
+        nr = vec_len res
+        for k 0 nr
+          nid = vec_get res k
+          jq_emit_result ar cfg nid out
+          ptr_write_i64 status_box 8 1
+          ptr_write_i64 status_box 16 (jq_is_truthy ar nid)
+        end
+      elif (vec_len files) == 0
+        in_b = jq_read_stdin
+        jq_run_stream ar ast root_expr cfg (bytes_ptr in_b) (bytes_len in_b) out status_box
+      else
+        nf = vec_len files
+        for k 0 nf
+          fi = vec_get files k
+          fp = arg_ptr fi; fl = arg_len fi
+          in_b = file_read fp fl
+          if in_b == 0
+            jq_err_msg "Could not open file" 19
+            SET_ERR
+            ptr_write_i64 status_box 0 2
+          else
+            jq_run_stream ar ast root_expr cfg (bytes_ptr in_b) (bytes_len in_b) out status_box
+          end
+        end
+      end
+
+      if (bytes_len out) > 0
+        io_write 1 (bytes_ptr out) (bytes_len out)
+      end
+
+      err_rc = ptr_read_i64 status_box 0
+      if err_rc != 0
+        err_rc
+      elif cfg.exit_status != 0
+        if (ptr_read_i64 status_box 8) == 0
+          4
+        elif (ptr_read_i64 status_box 16) == 0
+          1
+        else
+          0
+        end
+      else
+        0
+      end
+    end
+  end

@@ -1882,3 +1882,131 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v09_vec_mem_cmp_escape_analysis_and_inline_aot() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v09_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Exercises:
+    //  1. Safe auto-growing `vec` (push beyond initial cap, get/set, OOB safety, pop, clear, ptr)
+    //  2. Static escape analysis: `init_bag` allocates `vec_new` + `bytes_new` and stores them
+    //     into caller's struct `Bag` — MUST NOT be reclaimed on `init_bag` return!
+    //  3. `mem_cmp` lexicographical ordering (`<`, `=`, `>`, prefix tie-break)
+    //  4. `# comment // with double slash` lexer hygiene
+    let src = r#"
+# Test comment // with double-slash inside hash comment!
+struct Bag (nums, buf)
+
+io init_bag (b:Bag)
+  b.nums = vec_new 4
+  b.buf = bytes_new 4
+  for i 0 100
+    vec_push b.nums (i * 3)
+  end
+  bytes_push b.buf "hello"
+  bytes_push_u8 b.buf '!'
+
+io main ()
+  bag = alloc Bag
+  init_bag bag
+
+  # Verify escaped handles stayed alive and grew cleanly past initial cap 4
+  n = vec_len bag.nums
+  v0 = vec_get bag.nums 0
+  v99 = vec_get bag.nums 99
+  oob = vec_get bag.nums 999
+  neg = vec_get bag.nums -1
+  vec_set bag.nums 50 7777
+  v50 = vec_get bag.nums 50
+  popped = vec_pop bag.nums
+  n_after = vec_len bag.nums
+
+  # Verify mem_cmp (<, ==, >, prefix)
+  c1 = mem_cmp "abc" 3 "abd" 3
+  c2 = mem_cmp "abc" 3 "abc" 3
+  c3 = mem_cmp "abd" 3 "abc" 3
+  c4 = mem_cmp "ab" 2 "abc" 3
+  c5 = mem_cmp "abc" 3 "ab" 2
+
+  blen = bytes_len bag.buf
+  bok = mem_eq (bytes_ptr bag.buf) "hello!" 6
+
+  ok = (n == 100) && (v0 == 0) && (v99 == 297) && (oob == 0) && (neg == 0) && (v50 == 7777) && (popped == 297) && (n_after == 99) && (c1 == -1) && (c2 == 0) && (c3 == 1) && (c4 == -1) && (c5 == 1) && (blen == 6) && (bok == 1)
+  if ok != 0
+    io_write 1 "V09_ALL_OK\n"
+    0
+  else
+    io_write 1 "V09_FAIL\n"
+    1
+  end
+"#;
+
+    let p = tmp.join("v09.ultra");
+    std::fs::write(&p, src).unwrap();
+
+    // 1. Check (zero externs)
+    let chk = Command::new(bin)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "expected ext:0 check pass, got:\nstdout={chk_out}\nstderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT run
+    let r_jit = Command::new(bin)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        r_jit.status.success() && String::from_utf8_lossy(&r_jit.stdout).contains("V09_ALL_OK"),
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_jit.stdout),
+        String::from_utf8_lossy(&r_jit.stderr)
+    );
+
+    // 3. AOT Mach-O binary + pull roundtrip
+    let exe = tmp.join("v09_aot");
+    let bld = Command::new(bin)
+        .args(["build", p.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let r_aot = Command::new(&exe).output().unwrap();
+    assert!(
+        r_aot.status.success() && String::from_utf8_lossy(&r_aot.stdout).contains("V09_ALL_OK"),
+        "AOT run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_aot.stdout),
+        String::from_utf8_lossy(&r_aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

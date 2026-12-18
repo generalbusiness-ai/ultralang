@@ -829,6 +829,36 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                         &[vm],
                     );
                 }
+                IoStmt::VecPush { vec, val } => {
+                    let vv = self.eval_arg(vec)?;
+                    let vx = self.eval_arg(val)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_vec_push as *const () as usize,
+                        &[vv, vx],
+                    );
+                }
+                IoStmt::VecSet { vec, idx, val } => {
+                    let vv = self.eval_arg(vec)?;
+                    let vi = self.eval_arg(idx)?;
+                    let vx = self.eval_arg(val)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_vec_set as *const () as usize,
+                        &[vv, vi, vx],
+                    );
+                }
+                IoStmt::VecClear { vec } => {
+                    let vv = self.eval_arg(vec)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_vec_clear as *const () as usize,
+                        &[vv],
+                    );
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -1608,6 +1638,64 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     self.ptr_ty,
                     crate::io_jit::ultra_sleep_us as *const () as usize,
                     &[vu],
+                ))
+            }
+            IoExpr::MemCmp { a, alen, b, blen } => {
+                let va = self.eval_arg(a)?;
+                let val = self.eval_arg(alen)?;
+                let vb = self.eval_arg(b)?;
+                let vbl = self.eval_arg(blen)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_cmp as *const () as usize,
+                    &[va, val, vb, vbl],
+                ))
+            }
+            IoExpr::VecNew { cap } => {
+                let vc = self.eval_arg(cap)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_vec_new as *const () as usize,
+                    &[vc],
+                ))
+            }
+            IoExpr::VecGet { vec, idx } => {
+                let vv = self.eval_arg(vec)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_vec_get as *const () as usize,
+                    &[vv, vi],
+                ))
+            }
+            IoExpr::VecPop { vec } => {
+                let vv = self.eval_arg(vec)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_vec_pop as *const () as usize,
+                    &[vv],
+                ))
+            }
+            IoExpr::VecLen { vec } => {
+                let vv = self.eval_arg(vec)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_vec_len as *const () as usize,
+                    &[vv],
+                ))
+            }
+            IoExpr::VecPtr { vec } => {
+                let vv = self.eval_arg(vec)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_vec_ptr as *const () as usize,
+                    &[vv],
                 ))
             }
             IoExpr::HotswapPoll => {

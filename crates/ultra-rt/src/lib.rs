@@ -529,6 +529,7 @@ impl LiveRuntime {
 
         // Fast path 2: 100% Cranelift native machine code for effectful `io` routines (vtable trampolines)!
         if let Some(native_eff) = eff_fn {
+            let reclaim = !routine.allocs_escape;
             let buf_mark = buffers.len();
             let col_mark = ultra_jit::io_jit::ultra_collections_mark();
             let mut host_ctx = NativeHostCtx {
@@ -550,13 +551,17 @@ impl LiveRuntime {
             let buffers_ref = host_ctx.buffers;
             return match err {
                 Some(e) => {
-                    buffers_ref.reclaim_since(buf_mark, 0);
-                    ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
+                    if reclaim {
+                        buffers_ref.reclaim_since(buf_mark, 0);
+                        ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
+                    }
                     Err(e)
                 }
                 None => {
-                    buffers_ref.reclaim_since(buf_mark, ret);
-                    ultra_jit::io_jit::ultra_collections_reclaim(col_mark, ret);
+                    if reclaim {
+                        buffers_ref.reclaim_since(buf_mark, ret);
+                        ultra_jit::io_jit::ultra_collections_reclaim(col_mark, ret);
+                    }
                     Ok(ret)
                 }
             };
@@ -567,6 +572,7 @@ impl LiveRuntime {
         for (i, &v) in args.iter().enumerate() {
             stack[base + i] = v;
         }
+        let reclaim = !routine.allocs_escape;
         let buf_mark = buffers.len();
         let col_mark = ultra_jit::io_jit::ultra_collections_mark();
 
@@ -583,13 +589,17 @@ impl LiveRuntime {
 
         match res {
             Ok((last, _)) => {
-                buffers.reclaim_since(buf_mark, last);
-                ultra_jit::io_jit::ultra_collections_reclaim(col_mark, last);
+                if reclaim {
+                    buffers.reclaim_since(buf_mark, last);
+                    ultra_jit::io_jit::ultra_collections_reclaim(col_mark, last);
+                }
                 Ok(last)
             }
             Err(e) => {
-                buffers.reclaim_since(buf_mark, 0);
-                ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
+                if reclaim {
+                    buffers.reclaim_since(buf_mark, 0);
+                    ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
+                }
                 Err(e)
             }
         }
@@ -785,6 +795,21 @@ impl LiveRuntime {
                 FastStmt::MapClear { map } => {
                     let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
                     ultra_jit::io_jit::ultra_map_clear(vm);
+                }
+                FastStmt::VecPush { vec, val } => {
+                    let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                    let vx = resolve_fast_int(*val, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_vec_push(vv, vx);
+                }
+                FastStmt::VecSet { vec, idx, val } => {
+                    let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                    let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                    let vx = resolve_fast_int(*val, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_vec_set(vv, vi, vx);
+                }
+                FastStmt::VecClear { vec } => {
+                    let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_vec_clear(vv);
                 }
                 FastStmt::If {
                     cond,
@@ -1376,6 +1401,34 @@ impl LiveRuntime {
                 let vu = resolve_fast_int(*us, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_sleep_us(vu))
             }
+            FastExpr::MemCmp { a, alen, b, blen } => {
+                let va = resolve_fast_int(*a, base, stack, &prog.cstrings);
+                let val = resolve_fast_int(*alen, base, stack, &prog.cstrings);
+                let vb = resolve_fast_int(*b, base, stack, &prog.cstrings);
+                let vbl = resolve_fast_int(*blen, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_cmp(va, val, vb, vbl))
+            }
+            FastExpr::VecNew { cap } => {
+                let vc = resolve_fast_int(*cap, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_vec_new(vc))
+            }
+            FastExpr::VecGet { vec, idx } => {
+                let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_vec_get(vv, vi))
+            }
+            FastExpr::VecPop { vec } => {
+                let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_vec_pop(vv))
+            }
+            FastExpr::VecLen { vec } => {
+                let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_vec_len(vv))
+            }
+            FastExpr::VecPtr { vec } => {
+                let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_vec_ptr(vv))
+            }
             FastExpr::HotswapPoll => Ok(self.poll_hotswap(watch_state, control_sock)),
         }
     }
@@ -1697,18 +1750,23 @@ extern "C" fn cb_io_call(
         }
     }
     if let Some(native_eff) = eff_fn {
+        let reclaim = !routine.allocs_escape;
         let buf_mark = ctx.buffers.len();
         let col_mark = ultra_jit::io_jit::ultra_collections_mark();
         let prev_prog = std::mem::replace(&mut ctx.prog, live_prog);
         let ret = native_eff(raw, &HOST_VTABLE, args.as_ptr());
         ctx.prog = prev_prog;
         if ctx.err.is_some() {
-            ctx.buffers.reclaim_since(buf_mark, 0);
-            ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
+            if reclaim {
+                ctx.buffers.reclaim_since(buf_mark, 0);
+                ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
+            }
             return 0;
         }
-        ctx.buffers.reclaim_since(buf_mark, ret);
-        ultra_jit::io_jit::ultra_collections_reclaim(col_mark, ret);
+        if reclaim {
+            ctx.buffers.reclaim_since(buf_mark, ret);
+            ultra_jit::io_jit::ultra_collections_reclaim(col_mark, ret);
+        }
         return ret;
     }
     match ctx.rt.exec_io_by_idx(

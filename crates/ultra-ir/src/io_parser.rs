@@ -1427,6 +1427,42 @@ fn parse_io_stmts_until(
                             map: parse_io_arg(&flat[1], *line_no)?,
                         });
                     }
+                    "vec_push" => {
+                        if flat.len() != 3 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "vec_push expects: vec_push <vec> <val>".into(),
+                            });
+                        }
+                        out.push(IoStmt::VecPush {
+                            vec: parse_io_arg(&flat[1], *line_no)?,
+                            val: parse_io_arg(&flat[2], *line_no)?,
+                        });
+                    }
+                    "vec_set" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "vec_set expects: vec_set <vec> <idx> <val>".into(),
+                            });
+                        }
+                        out.push(IoStmt::VecSet {
+                            vec: parse_io_arg(&flat[1], *line_no)?,
+                            idx: parse_io_arg(&flat[2], *line_no)?,
+                            val: parse_io_arg(&flat[3], *line_no)?,
+                        });
+                    }
+                    "vec_clear" => {
+                        if flat.len() != 2 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "vec_clear expects: vec_clear <vec>".into(),
+                            });
+                        }
+                        out.push(IoStmt::VecClear {
+                            vec: parse_io_arg(&flat[1], *line_no)?,
+                        });
+                    }
                     "set" => {
                         if flat.len() < 3 {
                             return Err(ParseError {
@@ -1481,6 +1517,11 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
         if toks[0] == "bytes_new" {
             return Ok(IoExpr::BytesNew {
                 cap: IoArg::Lit(64),
+            });
+        }
+        if toks[0] == "vec_new" {
+            return Ok(IoExpr::VecNew {
+                cap: IoArg::Lit(16),
             });
         }
         return Ok(IoExpr::Val(parse_io_arg(&toks[0], line_no)?));
@@ -2216,6 +2257,78 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             }
             Ok(IoExpr::SleepUs {
                 us: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "mem_cmp" => {
+            if toks.len() != 5 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "mem_cmp expects: mem_cmp <a> <alen> <b> <blen>".into(),
+                });
+            }
+            Ok(IoExpr::MemCmp {
+                a: parse_io_arg(&toks[1], line_no)?,
+                alen: parse_io_arg(&toks[2], line_no)?,
+                b: parse_io_arg(&toks[3], line_no)?,
+                blen: parse_io_arg(&toks[4], line_no)?,
+            })
+        }
+        "vec_new" => {
+            let cap = if toks.len() == 1 {
+                IoArg::Lit(16)
+            } else if toks.len() == 2 {
+                parse_io_arg(&toks[1], line_no)?
+            } else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "vec_new expects: vec_new [cap]".into(),
+                });
+            };
+            Ok(IoExpr::VecNew { cap })
+        }
+        "vec_get" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "vec_get expects: vec_get <vec> <idx>".into(),
+                });
+            }
+            Ok(IoExpr::VecGet {
+                vec: parse_io_arg(&toks[1], line_no)?,
+                idx: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "vec_pop" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "vec_pop expects: vec_pop <vec>".into(),
+                });
+            }
+            Ok(IoExpr::VecPop {
+                vec: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "vec_len" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "vec_len expects: vec_len <vec>".into(),
+                });
+            }
+            Ok(IoExpr::VecLen {
+                vec: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "vec_ptr" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "vec_ptr expects: vec_ptr <vec>".into(),
+                });
+            }
+            Ok(IoExpr::VecPtr {
+                vec: parse_io_arg(&toks[1], line_no)?,
             })
         }
         "hotswap_poll" => Ok(IoExpr::HotswapPoll),

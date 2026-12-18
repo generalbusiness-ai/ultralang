@@ -492,13 +492,40 @@ fn flush_section(
 }
 
 fn strip_comment(line: &str) -> &str {
-    if let Some(i) = line.find("//") {
-        &line[..i]
-    } else if let Some(i) = line.find('#') {
-        &line[..i]
-    } else {
-        line
+    let bytes = line.as_bytes();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else {
+            if b == b'"' {
+                in_dq = true;
+            } else if b == b'\'' {
+                in_sq = true;
+            } else if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+                return &line[..i];
+            }
+        }
+        i += 1;
     }
+    line
 }
 
 fn parse_fn_header(
