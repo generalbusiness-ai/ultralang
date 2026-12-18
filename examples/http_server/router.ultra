@@ -1,0 +1,903 @@
+# HTTP/1.1 router, MIME, static file & REST API engine for examples/http_server.
+# Agent C owns this file: router.ultra
+
+# ---------- State transitions ----------
+
+tx H_TICK ()
+t = reg_get tick
+t1 = add t 1
+t2 = min t1 1000000000
+reg_set tick t2
+
+tx H_STOP ()
+reg_set running 0
+
+tx H_CONN_SET (n:0..32)
+reg_set active_conns n
+
+tx H_REC_2XX ()
+c = reg_get total_reqs
+c1 = add c 1
+c2 = min c1 100000000
+reg_set total_reqs c2
+o = reg_get ok_2xx
+o1 = add o 1
+o2 = min o1 100000000
+reg_set ok_2xx o2
+
+tx H_REC_4XX ()
+c = reg_get total_reqs
+c1 = add c 1
+c2 = min c1 100000000
+reg_set total_reqs c2
+e = reg_get err_4xx
+e1 = add e 1
+e2 = min e1 100000000
+reg_set err_4xx e2
+
+tx H_ITEM_PUT (id:0..63, vptr:i64, vlen:i64)
+tbl_put items id vptr vlen
+c = tbl_count items
+reg_set item_count c
+
+tx H_ITEM_DEL (id:0..63)
+tbl_del items id
+c = tbl_count items
+reg_set item_count c
+
+# ---------- Small helpers ----------
+
+io hr_w (fd, s) -> i64
+  n = c_strlen s
+  c_write fd s n
+  n
+
+io hr_span_eq_lit (buf, off, len, lit) -> i64
+  n = c_strlen lit
+  ok = eq len n
+  if ok
+    i = 0
+    while lt i n
+      p = add off i
+      c = ptr_read_u8 buf p
+      l = ptr_read_u8 lit i
+      if ne c l
+        set ok 0
+      end
+      set i add i 1
+    end
+  end
+  ok
+
+io hr_span_ieq_lit (buf, off, len, lit) -> i64
+  n = c_strlen lit
+  ok = eq len n
+  if ok
+    i = 0
+    while lt i n
+      p = add off i
+      c = ptr_read_u8 buf p
+      gea = ge c 65
+      lez = le c 90
+      isup = and gea lez
+      if isup
+        set c add c 32
+      end
+      l = ptr_read_u8 lit i
+      if ne c l
+        set ok 0
+      end
+      set i add i 1
+    end
+  end
+  ok
+
+io hr_starts_with_lit (buf, off, len, lit) -> i64
+  n = c_strlen lit
+  res = 0
+  if ge len n
+    eqv = io_call hr_span_eq_lit buf off n lit
+    set res eqv
+  end
+  res
+
+io hr_contains_dotdot (buf, off, len) -> i64
+  res = 0
+  if gt len 1
+    last = sub len 1
+    i = 0
+    while lt i last
+      p = add off i
+      c = ptr_read_u8 buf p
+      if eq c 46
+        p2 = add p 1
+        c2 = ptr_read_u8 buf p2
+        if eq c2 46
+          set res 1
+        end
+      end
+      set i add i 1
+    end
+  end
+  res
+
+io hr_parse_uint (buf, off, len) -> i64
+  res = -1
+  if gt len 0
+    acc = 0
+    ok = 1
+    i = 0
+    while lt i len
+      p = add off i
+      c = ptr_read_u8 buf p
+      ge0 = ge c 48
+      le9 = le c 57
+      isd = and ge0 le9
+      if isd
+        d = sub c 48
+        t = mul acc 10
+        set acc add t d
+      else
+        set ok 0
+      end
+      set i add i 1
+    end
+    if ok
+      set res acc
+    end
+  end
+  res
+
+io hr_parse_item_id (buf, off, len) -> i64
+  res = -1
+  if gt len 0
+    acc = 0
+    ok = 1
+    i = 0
+    while lt i len
+      p = add off i
+      c = ptr_read_u8 buf p
+      ge0 = ge c 48
+      le9 = le c 57
+      isd = and ge0 le9
+      if isd
+        d = sub c 48
+        t = mul acc 10
+        set acc add t d
+      else
+        set ok 0
+      end
+      set i add i 1
+    end
+    if ok
+      le63 = le acc 63
+      if le63
+        set res acc
+      end
+    end
+  end
+  res
+
+io hr_num_fmt (out, v) -> i64
+  val = v
+  negf = lt val 0
+  if negf
+    set val neg val
+  end
+  n = 0
+  z = eq val 0
+  if z
+    ptr_write_u8 out 0 48
+    set n 1
+  end
+  cur = val
+  more = gt cur 0
+  while more
+    d = mod cur 10
+    ch = add d 48
+    ptr_write_u8 out n ch
+    set n add n 1
+    set cur div cur 10
+    set more gt cur 0
+  end
+  i = 0
+  j = sub n 1
+  while lt i j
+    bi = ptr_read_u8 out i
+    bj = ptr_read_u8 out j
+    ptr_write_u8 out i bj
+    ptr_write_u8 out j bi
+    set i add i 1
+    set j sub j 1
+  end
+  if negf
+    k = n
+    while gt k 0
+      src = sub k 1
+      b = ptr_read_u8 out src
+      ptr_write_u8 out k b
+      set k sub k 1
+    end
+    ptr_write_u8 out 0 45
+    set n add n 1
+  end
+  n
+
+io hr_write_num (fd, v) -> i64
+  tmp = buf_alloc 32
+  n = io_call hr_num_fmt tmp v
+  c_write fd tmp n
+  n
+
+io hr_buf_put_lit (buf, pos, lit) -> i64
+  n = c_strlen lit
+  dst = add buf pos
+  c_memcpy dst lit n
+  res = add pos n
+  res
+
+io hr_buf_put_num (buf, pos, v) -> i64
+  tmp = buf_alloc 32
+  n = io_call hr_num_fmt tmp v
+  dst = add buf pos
+  c_memcpy dst tmp n
+  res = add pos n
+  res
+
+io hr_content_type (path) -> i64
+  len = c_strlen path
+  lastdot = -1
+  lastslash = -1
+  i = 0
+  while lt i len
+    c = ptr_read_u8 path i
+    if eq c 46
+      set lastdot i
+    end
+    if eq c 47
+      set lastslash i
+    end
+    set i add i 1
+  end
+  res = "application/octet-stream"
+  if gt lastdot lastslash
+    elen = sub len lastdot
+    ishtml = io_call hr_span_ieq_lit path lastdot elen ".html"
+    if ishtml
+      set res "text/html"
+    end
+    iscss = io_call hr_span_ieq_lit path lastdot elen ".css"
+    if iscss
+      set res "text/css"
+    end
+    isjs = io_call hr_span_ieq_lit path lastdot elen ".js"
+    if isjs
+      set res "application/javascript"
+    end
+    isjson = io_call hr_span_ieq_lit path lastdot elen ".json"
+    if isjson
+      set res "application/json"
+    end
+    istxt = io_call hr_span_ieq_lit path lastdot elen ".txt"
+    if istxt
+      set res "text/plain"
+    end
+    issvg = io_call hr_span_ieq_lit path lastdot elen ".svg"
+    if issvg
+      set res "image/svg+xml"
+    end
+    ispng = io_call hr_span_ieq_lit path lastdot elen ".png"
+    if ispng
+      set res "image/png"
+    end
+  end
+  res
+
+# ---------- HTTP response writing ----------
+
+io hr_status_line (fd, status) -> i64
+  if eq status 200
+    io_call hr_w fd "HTTP/1.1 200 OK\r\n"
+  elif eq status 400
+    io_call hr_w fd "HTTP/1.1 400 Bad Request\r\n"
+  elif eq status 403
+    io_call hr_w fd "HTTP/1.1 403 Forbidden\r\n"
+  elif eq status 404
+    io_call hr_w fd "HTTP/1.1 404 Not Found\r\n"
+  elif eq status 405
+    io_call hr_w fd "HTTP/1.1 405 Method Not Allowed\r\n"
+  else
+    io_call hr_w fd "HTTP/1.1 500 Internal Server Error\r\n"
+  end
+  0
+
+io hr_send_raw (fd, status, ctype, body_ptr, body_len, keep_alive, head_only) -> i64
+  io_call hr_status_line fd status
+  io_call hr_w fd "Content-Type: "
+  cl = c_strlen ctype
+  c_write fd ctype cl
+  io_call hr_w fd "\r\nContent-Length: "
+  io_call hr_write_num fd body_len
+  io_call hr_w fd "\r\nConnection: "
+  if keep_alive
+    io_call hr_w fd "keep-alive\r\n"
+  else
+    io_call hr_w fd "close\r\n"
+  end
+  io_call hr_w fd "Server: ultralang-httpd\r\n\r\n"
+  if not head_only
+    has = gt body_len 0
+    if has
+      c_write fd body_ptr body_len
+    end
+  end
+  0
+
+io hr_send_http (fd, status, ctype, body_ptr, body_len, keep_alive, head_only) -> i64
+  is2lo = ge status 200
+  is2hi = lt status 300
+  is2 = and is2lo is2hi
+  if is2
+    step H_REC_2XX
+  else
+    is4lo = ge status 400
+    is4hi = lt status 500
+    is4 = and is4lo is4hi
+    if is4
+      step H_REC_4XX
+    end
+  end
+  io_call hr_send_raw fd status ctype body_ptr body_len keep_alive head_only
+  0
+
+# ---------- Request entrypoint ----------
+
+io http_handle_request (fd, req_ptr, req_len, root_dir_ptr, root_dir_len, keep_alive_out_buf) -> i64
+  buf_set_i64 keep_alive_out_buf 0 0
+  bodybuf = buf_alloc 512
+  pathbuf = buf_alloc 2048
+  statbuf = buf_alloc 160
+
+  # Locate end of request line (first LF).
+  i = 0
+  line_nl = -1
+  go = 1
+  while go
+    inb = lt i req_len
+    if not inb
+      set go 0
+    else
+      b = ptr_read_u8 req_ptr i
+      if eq b 10
+        set line_nl i
+        set go 0
+      else
+        set i add i 1
+      end
+    end
+  end
+
+  malformed = 0
+  if lt line_nl 0
+    set malformed 1
+  end
+  line_end = line_nl
+  if eq malformed 0
+    gt0 = gt line_end 0
+    if gt0
+      prev = sub line_end 1
+      pc = ptr_read_u8 req_ptr prev
+      if eq pc 13
+        set line_end prev
+      end
+    end
+  end
+
+  # METHOD PATH VERSION
+  sp1 = -1
+  if eq malformed 0
+    i = 0
+    go = 1
+    while go
+      inl = lt i line_end
+      if not inl
+        set go 0
+      else
+        b = ptr_read_u8 req_ptr i
+        if eq b 32
+          set sp1 i
+          set go 0
+        else
+          set i add i 1
+        end
+      end
+    end
+    if lt sp1 0
+      set malformed 1
+    end
+  end
+  sp2 = -1
+  if eq malformed 0
+    i = add sp1 1
+    go = 1
+    while go
+      inl = lt i line_end
+      if not inl
+        set go 0
+      else
+        b = ptr_read_u8 req_ptr i
+        if eq b 32
+          set sp2 i
+          set go 0
+        else
+          set i add i 1
+        end
+      end
+    end
+    if lt sp2 0
+      set malformed 1
+    end
+  end
+
+  method_off = 0
+  method_len = sp1
+  path_off = add sp1 1
+  path_len_raw = sub sp2 path_off
+  ver_off = add sp2 1
+  ver_len = sub line_end ver_off
+
+  if eq malformed 0
+    if le method_len 0
+      set malformed 1
+    end
+    if le path_len_raw 0
+      set malformed 1
+    end
+    if ne ver_len 8
+      set malformed 1
+    end
+  end
+
+  http11 = 0
+  if eq malformed 0
+    v11 = io_call hr_span_eq_lit req_ptr ver_off ver_len "HTTP/1.1"
+    v10 = io_call hr_span_eq_lit req_ptr ver_off ver_len "HTTP/1.0"
+    if v11
+      set http11 1
+    elif v10
+      set http11 0
+    else
+      set malformed 1
+    end
+  end
+
+  # Parse headers for Content-Length and Connection.
+  content_len = 0
+  keep_alive = 0
+  body_off = req_len
+  if eq malformed 0
+    if http11
+      set keep_alive 1
+    else
+      set keep_alive 0
+    end
+    pos = add line_nl 1
+    headers_done = 0
+    while eq headers_done 0
+      nl = -1
+      i = pos
+      go = 1
+      while go
+        inb = lt i req_len
+        if not inb
+          set go 0
+        else
+          b = ptr_read_u8 req_ptr i
+          if eq b 10
+            set nl i
+            set go 0
+          else
+            set i add i 1
+          end
+        end
+      end
+      if lt nl 0
+        set malformed 1
+        set headers_done 1
+      else
+        hend = nl
+        hgt = gt hend pos
+        if hgt
+          prev = sub hend 1
+          pc = ptr_read_u8 req_ptr prev
+          if eq pc 13
+            set hend prev
+          end
+        end
+        hlen = sub hend pos
+        if eq hlen 0
+          set headers_done 1
+          set body_off add nl 1
+        else
+          colon = -1
+          i = pos
+          go2 = 1
+          while go2
+            inl = lt i hend
+            if not inl
+              set go2 0
+            else
+              b = ptr_read_u8 req_ptr i
+              if eq b 58
+                set colon i
+                set go2 0
+              else
+                set i add i 1
+              end
+            end
+          end
+          if gt colon pos
+            name_off = pos
+            name_len = sub colon pos
+            vstart = add colon 1
+            skip = 1
+            while skip
+              inl = lt vstart hend
+              if not inl
+                set skip 0
+              else
+                b = ptr_read_u8 req_ptr vstart
+                issp = eq b 32
+                istab = eq b 9
+                isws = or issp istab
+                if isws
+                  set vstart add vstart 1
+                else
+                  set skip 0
+                end
+              end
+            end
+            vend = hend
+            trim = 1
+            while trim
+              gt0 = gt vend vstart
+              if not gt0
+                set trim 0
+              else
+                prev = sub vend 1
+                b = ptr_read_u8 req_ptr prev
+                issp = eq b 32
+                istab = eq b 9
+                isws = or issp istab
+                if isws
+                  set vend prev
+                else
+                  set trim 0
+                end
+              end
+            end
+            vlen = sub vend vstart
+            is_cl = io_call hr_span_ieq_lit req_ptr name_off name_len "content-length"
+            if is_cl
+              parsed = io_call hr_parse_uint req_ptr vstart vlen
+              if lt parsed 0
+                set malformed 1
+              else
+                set content_len parsed
+              end
+            end
+            is_conn = io_call hr_span_ieq_lit req_ptr name_off name_len "connection"
+            if is_conn
+              is_close = io_call hr_span_ieq_lit req_ptr vstart vlen "close"
+              if is_close
+                set keep_alive 0
+              else
+                is_ka = io_call hr_span_ieq_lit req_ptr vstart vlen "keep-alive"
+                if is_ka
+                  set keep_alive 1
+                end
+              end
+            end
+          end
+          set pos add nl 1
+        end
+      end
+    end
+  end
+
+  if eq malformed 0
+    avail = sub req_len body_off
+    if gt content_len avail
+      set malformed 1
+    end
+  end
+
+  if ne malformed 0
+    set keep_alive 0
+  end
+  buf_set_i64 keep_alive_out_buf 0 keep_alive
+
+  handled = 1
+  if ne malformed 0
+    bl = c_strlen "Bad Request\n"
+    io_call hr_send_http fd 400 "text/plain" "Bad Request\n" bl 0 0
+    set handled 0
+  else
+    # Method flags.
+    is_get = io_call hr_span_eq_lit req_ptr method_off method_len "GET"
+    is_head = io_call hr_span_eq_lit req_ptr method_off method_len "HEAD"
+    is_post = io_call hr_span_eq_lit req_ptr method_off method_len "POST"
+    is_put = io_call hr_span_eq_lit req_ptr method_off method_len "PUT"
+    is_delete = io_call hr_span_eq_lit req_ptr method_off method_len "DELETE"
+
+    known = 0
+    if is_get
+      set known 1
+    end
+    if is_head
+      set known 1
+    end
+    if is_post
+      set known 1
+    end
+    if is_put
+      set known 1
+    end
+    if is_delete
+      set known 1
+    end
+
+    # Strip query string.
+    path_len = path_len_raw
+    qfound = 0
+    i = 0
+    while lt i path_len_raw
+      if eq qfound 0
+        p = add path_off i
+        b = ptr_read_u8 req_ptr p
+        if eq b 63
+          set path_len i
+          set qfound 1
+        end
+      end
+      set i add i 1
+    end
+
+    has_dd = io_call hr_contains_dotdot req_ptr path_off path_len
+    if ne has_dd 0
+      bl = c_strlen "Forbidden\n"
+      io_call hr_send_http fd 403 "text/plain" "Forbidden\n" bl keep_alive 0
+    elif eq known 0
+      bl = c_strlen "Method Not Allowed\n"
+      io_call hr_send_http fd 405 "text/plain" "Method Not Allowed\n" bl keep_alive 0
+    else
+      is_health = io_call hr_span_eq_lit req_ptr path_off path_len "/health"
+      is_metrics = io_call hr_span_eq_lit req_ptr path_off path_len "/metrics"
+      is_shutdown = io_call hr_span_eq_lit req_ptr path_off path_len "/api/shutdown"
+      is_items = io_call hr_starts_with_lit req_ptr path_off path_len "/api/items/"
+
+      if is_health
+        if is_get
+          step H_REC_2XX
+          pos = 0
+          pos = io_call hr_buf_put_lit bodybuf pos "{\"status\":\"ok\",\"items\":"
+          ic = reg_get item_count
+          pos = io_call hr_buf_put_num bodybuf pos ic
+          pos = io_call hr_buf_put_lit bodybuf pos ",\"requests\":"
+          tr = reg_get total_reqs
+          pos = io_call hr_buf_put_num bodybuf pos tr
+          pos = io_call hr_buf_put_lit bodybuf pos "}"
+          io_call hr_send_raw fd 200 "application/json" bodybuf pos keep_alive 0
+        else
+          bl = c_strlen "Method Not Allowed\n"
+          io_call hr_send_http fd 405 "text/plain" "Method Not Allowed\n" bl keep_alive 0
+        end
+      elif is_metrics
+        if is_get
+          step H_REC_2XX
+          pos = 0
+          pos = io_call hr_buf_put_lit bodybuf pos "# TYPE http_requests_total counter\nhttp_requests_total "
+          tr = reg_get total_reqs
+          pos = io_call hr_buf_put_num bodybuf pos tr
+          pos = io_call hr_buf_put_lit bodybuf pos "\n# TYPE http_responses_2xx counter\nhttp_responses_2xx "
+          o2 = reg_get ok_2xx
+          pos = io_call hr_buf_put_num bodybuf pos o2
+          pos = io_call hr_buf_put_lit bodybuf pos "\n# TYPE http_responses_4xx counter\nhttp_responses_4xx "
+          e4 = reg_get err_4xx
+          pos = io_call hr_buf_put_num bodybuf pos e4
+          pos = io_call hr_buf_put_lit bodybuf pos "\n# TYPE http_items_count gauge\nhttp_items_count "
+          ic = reg_get item_count
+          pos = io_call hr_buf_put_num bodybuf pos ic
+          pos = io_call hr_buf_put_lit bodybuf pos "\n# TYPE http_active_conns gauge\nhttp_active_conns "
+          ac = reg_get active_conns
+          pos = io_call hr_buf_put_num bodybuf pos ac
+          pos = io_call hr_buf_put_lit bodybuf pos "\n"
+          io_call hr_send_raw fd 200 "text/plain; version=0.0.4" bodybuf pos keep_alive 0
+        else
+          bl = c_strlen "Method Not Allowed\n"
+          io_call hr_send_http fd 405 "text/plain" "Method Not Allowed\n" bl keep_alive 0
+        end
+      elif is_shutdown
+        if is_post
+          step H_STOP
+          set keep_alive 0
+          buf_set_i64 keep_alive_out_buf 0 0
+          bl = c_strlen "{\"shutdown\":true}"
+          io_call hr_send_http fd 200 "application/json" "{\"shutdown\":true}" bl 0 0
+        else
+          bl = c_strlen "Method Not Allowed\n"
+          io_call hr_send_http fd 405 "text/plain" "Method Not Allowed\n" bl keep_alive 0
+        end
+      elif is_items
+        id_off = add path_off 11
+        id_len = sub path_len 11
+        id = io_call hr_parse_item_id req_ptr id_off id_len
+        if lt id 0
+          bl = c_strlen "{\"error\":\"not found\"}"
+          io_call hr_send_http fd 404 "application/json" "{\"error\":\"not found\"}" bl keep_alive 0
+        elif is_put
+          has = tbl_has items id
+          if has
+            oldp = tbl_get items id vptr
+            if ne oldp 0
+              c_free oldp
+            end
+          end
+          alloc_n = max content_len 1
+          newp = c_malloc alloc_n
+          if gt content_len 0
+            src = add req_ptr body_off
+            c_memcpy newp src content_len
+          end
+          step H_ITEM_PUT id newp content_len
+          pos = 0
+          pos = io_call hr_buf_put_lit bodybuf pos "{\"id\":"
+          pos = io_call hr_buf_put_num bodybuf pos id
+          pos = io_call hr_buf_put_lit bodybuf pos ",\"stored\":"
+          pos = io_call hr_buf_put_num bodybuf pos content_len
+          pos = io_call hr_buf_put_lit bodybuf pos "}"
+          io_call hr_send_http fd 200 "application/json" bodybuf pos keep_alive 0
+        elif is_get
+          has = tbl_has items id
+          if has
+            vp = tbl_get items id vptr
+            vl = tbl_get items id vlen
+            io_call hr_send_http fd 200 "application/octet-stream" vp vl keep_alive 0
+          else
+            bl = c_strlen "{\"error\":\"not found\"}"
+            io_call hr_send_http fd 404 "application/json" "{\"error\":\"not found\"}" bl keep_alive 0
+          end
+        elif is_delete
+          has = tbl_has items id
+          if has
+            vp = tbl_get items id vptr
+            if ne vp 0
+              c_free vp
+            end
+            step H_ITEM_DEL id
+            bl = c_strlen "{\"deleted\":true}"
+            io_call hr_send_http fd 200 "application/json" "{\"deleted\":true}" bl keep_alive 0
+          else
+            bl = c_strlen "{\"error\":\"not found\"}"
+            io_call hr_send_http fd 404 "application/json" "{\"error\":\"not found\"}" bl keep_alive 0
+          end
+        else
+          bl = c_strlen "Method Not Allowed\n"
+          io_call hr_send_http fd 405 "text/plain" "Method Not Allowed\n" bl keep_alive 0
+        end
+      else
+        # Static files: GET / HEAD only.
+        is_static = 0
+        if is_get
+          set is_static 1
+        end
+        if is_head
+          set is_static 1
+        end
+        if eq is_static 0
+          bl = c_strlen "Method Not Allowed\n"
+          io_call hr_send_http fd 405 "text/plain" "Method Not Allowed\n" bl keep_alive 0
+        else
+          head_only = 0
+          if is_head
+            set head_only 1
+          end
+          total_need = add root_dir_len path_len
+          too_big = gt total_need 2000
+          if too_big
+            bl = c_strlen "Not Found\n"
+            io_call hr_send_http fd 404 "text/plain" "Not Found\n" bl keep_alive head_only
+          else
+            plen2 = 0
+            i = 0
+            while lt i root_dir_len
+              b = ptr_read_u8 root_dir_ptr i
+              ptr_write_u8 pathbuf plen2 b
+              set plen2 add plen2 1
+              set i add i 1
+            end
+            need_slash = 0
+            if gt root_dir_len 0
+              lasti = sub root_dir_len 1
+              lastb = ptr_read_u8 root_dir_ptr lasti
+              if ne lastb 47
+                firstb = ptr_read_u8 req_ptr path_off
+                if ne firstb 47
+                  set need_slash 1
+                end
+              end
+            end
+            if need_slash
+              ptr_write_u8 pathbuf plen2 47
+              set plen2 add plen2 1
+            end
+            i = 0
+            while lt i path_len
+              p = add path_off i
+              b = ptr_read_u8 req_ptr p
+              ptr_write_u8 pathbuf plen2 b
+              set plen2 add plen2 1
+              set i add i 1
+            end
+            lastp_i = sub path_len 1
+            lastp_pos = add path_off lastp_i
+            lastp = ptr_read_u8 req_ptr lastp_pos
+            if eq lastp 47
+              idx_lit = "index.html"
+              idx_n = c_strlen idx_lit
+              j = 0
+              while lt j idx_n
+                ib = ptr_read_u8 idx_lit j
+                ptr_write_u8 pathbuf plen2 ib
+                set plen2 add plen2 1
+                set j add j 1
+              end
+            end
+            ptr_write_u8 pathbuf plen2 0
+
+            src_rc = c_stat pathbuf statbuf
+            if ne src_rc 0
+              bl = c_strlen "Not Found\n"
+              io_call hr_send_http fd 404 "text/plain" "Not Found\n" bl keep_alive head_only
+            else
+              mode = ptr_read_i32 statbuf 4
+              ftype = and mode 0xF000
+              is_dir = eq ftype 0x4000
+              is_reg = eq ftype 0x8000
+              if is_dir
+                bl = c_strlen "Not Found\n"
+                io_call hr_send_http fd 404 "text/plain" "Not Found\n" bl keep_alive head_only
+              elif not is_reg
+                bl = c_strlen "Not Found\n"
+                io_call hr_send_http fd 404 "text/plain" "Not Found\n" bl keep_alive head_only
+              else
+                size = ptr_read_i64 statbuf 96
+                if lt size 0
+                  bl = c_strlen "Not Found\n"
+                  io_call hr_send_http fd 404 "text/plain" "Not Found\n" bl keep_alive head_only
+                else
+                  fp = c_fopen pathbuf "rb"
+                  if eq fp 0
+                    bl = c_strlen "Not Found\n"
+                    io_call hr_send_http fd 404 "text/plain" "Not Found\n" bl keep_alive head_only
+                  else
+                    alloc_sz = max size 1
+                    fbuf = c_malloc alloc_sz
+                    got = 0
+                    if gt size 0
+                      got = c_fread fbuf 1 size fp
+                    end
+                    c_fclose fp
+                    ctype = io_call hr_content_type pathbuf
+                    io_call hr_send_http fd 200 ctype fbuf size keep_alive head_only
+                    c_free fbuf
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  handled

@@ -1,0 +1,588 @@
+# Multi-client HTTP/1.1 server loop for examples/http_server (Agent D).
+# 32-client c_poll event loop, 64KB per-client heap buffers, HTTP/1.1 keep-alive,
+# live-swappable via hotswap_poll + H_TICK/H_STOP/H_CONN_SET.
+
+# Client table layout: 64 bytes per slot
+#   +0  fd:i64   (-1 = inactive)
+#   +8  len:i64  (bytes currently buffered)
+
+io parse_dec_ptr (ptr, len)
+  acc = 0
+  i = 0
+  go = 1
+  while go
+    ok = lt i len
+    if not ok
+      set go 0
+    else
+      ch = ptr_read_u8 ptr i
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set i add i 1
+      else
+        set go 0
+      end
+    end
+  end
+  acc
+
+io parse_ipv4 (ptr, len, out)
+  oct = 0
+  acc = 0
+  digits = 0
+  i = 0
+  ok = 1
+  while lt i len
+    ch = ptr_read_u8 ptr i
+    isdot = eq ch 46
+    if isdot
+      inr = lt oct 4
+      if inr
+        ptr_write_u8 out oct acc
+        set oct add oct 1
+        set acc 0
+        set digits 0
+      else
+        set ok 0
+      end
+    else
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set digits add digits 1
+      else
+        set ok 0
+      end
+    end
+    set i add i 1
+  end
+  if ok
+    inr2 = lt oct 4
+    hasd = gt digits 0
+    good = and inr2 hasd
+    if good
+      ptr_write_u8 out oct acc
+      set oct add oct 1
+    else
+      set ok 0
+    end
+  end
+  if ne oct 4
+    set ok 0
+  end
+  ok
+
+io mem_eq_lit (ptr, len, lit, lit_len)
+  ok = 1
+  if ne len lit_len
+    set ok 0
+  else
+    i = 0
+    while lt i len
+      b = ptr_read_u8 ptr i
+      l = ptr_read_u8 lit i
+      if ne b l
+        set ok 0
+      end
+      set i add i 1
+    end
+  end
+  ok
+
+io ci_prefix (buf, pos, lit, lit_len)
+  ok = 1
+  i = 0
+  while lt i lit_len
+    p = add pos i
+    b = ptr_read_u8 buf p
+    l = ptr_read_u8 lit i
+    lower = eq b l
+    upper = 0
+    gea = ge b 65
+    lez = le b 90
+    isup = and gea lez
+    if isup
+      bu = add b 32
+      if eq bu l
+        set upper 1
+      end
+    end
+    m = or lower upper
+    if not m
+      set ok 0
+    end
+    set i add i 1
+  end
+  ok
+
+io find_header_end (buf, start, end)
+  pos = start
+  limit = sub end 3
+  found = -1
+  go = 1
+  while go
+    inb = lt pos limit
+    if not inb
+      set go 0
+    else
+      p1 = add pos 1
+      p2 = add pos 2
+      p3 = add pos 3
+      b0 = ptr_read_u8 buf pos
+      b1 = ptr_read_u8 buf p1
+      b2 = ptr_read_u8 buf p2
+      b3 = ptr_read_u8 buf p3
+      ok0 = eq b0 13
+      ok1 = eq b1 10
+      ok2 = eq b2 13
+      ok3 = eq b3 10
+      a = and ok0 ok1
+      b = and ok2 ok3
+      all = and a b
+      if all
+        set found pos
+        set go 0
+      else
+        set pos add pos 1
+      end
+    end
+  end
+  found
+
+io parse_content_length (buf, start, header_end)
+  lf = -1
+  p = start
+  go = 1
+  while go
+    inb = lt p header_end
+    if not inb
+      set go 0
+    else
+      b = ptr_read_u8 buf p
+      if eq b 10
+        set lf p
+        set go 0
+      else
+        set p add p 1
+      end
+    end
+  end
+  res = 0
+  haslf = ge lf 0
+  if haslf
+    line = add lf 1
+    go2 = 1
+    while go2
+      if ge line header_end
+        set go2 0
+      else
+        e = header_end
+        q = line
+        go3 = 1
+        while go3
+          if ge q header_end
+            set go3 0
+          else
+            qb = ptr_read_u8 buf q
+            if eq qb 13
+              set e q
+              set go3 0
+            else
+              set q add q 1
+            end
+          end
+        end
+        llen = sub e line
+        matched = 0
+        if ge llen 15
+          pre = io_call ci_prefix buf line "content-length:" 15
+          if pre
+            set matched 1
+            vp = add line 15
+            go4 = 1
+            while go4
+              if ge vp e
+                set go4 0
+              else
+                vb = ptr_read_u8 buf vp
+                sp0 = eq vb 32
+                sp1 = eq vb 9
+                issp = or sp0 sp1
+                if issp
+                  set vp add vp 1
+                else
+                  set go4 0
+                end
+              end
+            end
+            acc = 0
+            go5 = 1
+            while go5
+              if ge vp e
+                set go5 0
+              else
+                db = ptr_read_u8 buf vp
+                ge0 = ge db 48
+                le9 = le db 57
+                isd = and ge0 le9
+                if isd
+                  d = sub db 48
+                  ten = mul acc 10
+                  set acc add ten d
+                  set vp add vp 1
+                else
+                  set go5 0
+                end
+              end
+            end
+            set res acc
+            set go2 0
+          end
+        end
+        if not matched
+          set line add e 2
+        end
+      end
+    end
+  end
+  res
+
+# Returns >0 total request bytes when complete, 0 when incomplete, -1 when oversized.
+io http_request_len (buf, start, end)
+  he = io_call find_header_end buf start end
+  out = 0
+  if ge he 0
+    cl = io_call parse_content_length buf start he
+    hlen = add he 4
+    headers_len = sub hlen start
+    total = add headers_len cl
+    avail = sub end start
+    if gt total 65536
+      set out -1
+    elif gt total avail
+      set out 0
+    else
+      set out total
+    end
+  end
+  out
+
+io handle_http_read (cfd, slot, cbuf_base, root_ptr, root_len, clients, keepbuf)
+  moff = mul slot 64
+  ioff = add moff 8
+  inlen = ptr_read_i64 clients ioff
+  sb = mul slot 65536
+  cbase = add cbuf_base sb
+  room = sub 65536 inlen
+  dst = add cbase inlen
+  n = c_read cfd dst room
+  if le n 0
+    ptr_write_i64 clients moff -1
+    ptr_write_i64 clients ioff 0
+    c_close cfd
+  else
+    set inlen add inlen n
+    start = 0
+    go = 1
+    closeflag = 0
+    while go
+      hasdata = lt start inlen
+      if not hasdata
+        set go 0
+      else
+        consumed = io_call http_request_len cbase start inlen
+        if gt consumed 0
+          reqptr = add cbase start
+          ptr_write_i64 keepbuf 0 0
+          ret = io_call http_handle_request cfd reqptr consumed root_ptr root_len keepbuf
+          ka = ptr_read_u8 keepbuf 0
+          set start add start consumed
+          if eq ka 0
+            set closeflag 1
+            set go 0
+          end
+        elif eq consumed -1
+          set closeflag 1
+          set go 0
+        else
+          set go 0
+        end
+      end
+    end
+    if closeflag
+      ptr_write_i64 clients moff -1
+      ptr_write_i64 clients ioff 0
+      c_close cfd
+    else
+      remaining = sub inlen start
+      if gt start 0
+        gtrem = gt remaining 0
+        if gtrem
+          k = 0
+          while lt k remaining
+            sp = add start k
+            b = ptr_read_u8 cbase sp
+            ptr_write_u8 cbase k b
+            set k add k 1
+          end
+        end
+      end
+      set inlen remaining
+      ptr_write_i64 clients ioff inlen
+      full = ge inlen 65536
+      if full
+        ptr_write_i64 clients moff -1
+        ptr_write_i64 clients ioff 0
+        c_close cfd
+      end
+    end
+  end
+  0
+
+io http_server_main ()
+  port = 8080
+  envport = getenv "HTTP_PORT"
+  has_ep = ne envport 0
+  if has_ep
+    epl = c_strlen envport
+    epv = io_call parse_dec_ptr envport epl
+    if gt epv 0
+      set port epv
+    end
+  end
+
+  root_ptr = "."
+  root_len = 1
+  envdir = getenv "HTTP_DIR"
+  has_ed = ne envdir 0
+  if has_ed
+    set root_ptr envdir
+    set root_len c_strlen envdir
+  end
+
+  bindbuf = buf_alloc 4
+  ptr_write_u8 bindbuf 0 127
+  ptr_write_u8 bindbuf 1 0
+  ptr_write_u8 bindbuf 2 0
+  ptr_write_u8 bindbuf 3 1
+
+  nargs = arg_count
+  ai = 0
+  while lt ai nargs
+    al = arg_len ai
+    ap = arg_ptr ai
+    is_port = 0
+    is_dir = 0
+    is_bind = 0
+    if eq al 6
+      cp = io_call mem_eq_lit ap al "--port" 6
+      if cp
+        set is_port 1
+      end
+      cb = io_call mem_eq_lit ap al "--bind" 6
+      if cb
+        set is_bind 1
+      end
+    end
+    if eq al 5
+      cd = io_call mem_eq_lit ap al "--dir" 5
+      if cd
+        set is_dir 1
+      end
+    end
+    if eq al 2
+      cp2 = io_call mem_eq_lit ap al "-p" 2
+      if cp2
+        set is_port 1
+      end
+      cd2 = io_call mem_eq_lit ap al "-d" 2
+      if cd2
+        set is_dir 1
+      end
+    end
+    if is_port
+      nxt = add ai 1
+      if lt nxt nargs
+        pp = arg_ptr nxt
+        pl = arg_len nxt
+        pv = io_call parse_dec_ptr pp pl
+        if gt pv 0
+          set port pv
+        end
+      end
+      set ai add ai 1
+    end
+    if is_dir
+      nxt2 = add ai 1
+      if lt nxt2 nargs
+        rp = arg_ptr nxt2
+        rl = arg_len nxt2
+        set root_ptr rp
+        set root_len rl
+      end
+      set ai add ai 1
+    end
+    if is_bind
+      nxt3 = add ai 1
+      if lt nxt3 nargs
+        bp = arg_ptr nxt3
+        bl = arg_len nxt3
+        okb = io_call parse_ipv4 bp bl bindbuf
+      end
+      set ai add ai 1
+    end
+    set ai add ai 1
+  end
+
+  lfd = c_socket 2 1 0
+  one = buf_alloc 4
+  ptr_write_i32 one 0 1
+  c_setsockopt lfd 0xFFFF 4 one 4
+  addr = buf_alloc 16
+  ptr_write_u8 addr 0 16
+  ptr_write_u8 addr 1 2
+  hi = div port 256
+  lo = mod port 256
+  ptr_write_u8 addr 2 hi
+  ptr_write_u8 addr 3 lo
+  b0 = ptr_read_u8 bindbuf 0
+  b1 = ptr_read_u8 bindbuf 1
+  b2 = ptr_read_u8 bindbuf 2
+  b3 = ptr_read_u8 bindbuf 3
+  ptr_write_u8 addr 4 b0
+  ptr_write_u8 addr 5 b1
+  ptr_write_u8 addr 6 b2
+  ptr_write_u8 addr 7 b3
+  bindres = c_bind lfd addr 16
+  if lt bindres 0
+    c_close lfd
+    c_exit 1
+  end
+  listenres = c_listen lfd 128
+  if lt listenres 0
+    c_close lfd
+    c_exit 1
+  end
+
+  cbuf_base = c_malloc 2097152
+  clients = buf_alloc 2048
+  pollfds = buf_alloc 264
+  pollslots = buf_alloc 264
+  keepbuf = buf_alloc 8
+  s = 0
+  while lt s 32
+    off = mul s 64
+    ptr_write_i64 clients off -1
+    loff = add off 8
+    ptr_write_i64 clients loff 0
+    set s add s 1
+  end
+
+  running = reg_get running
+  while running
+    hotswap_poll
+    step H_TICK
+    ptr_write_i32 pollfds 0 lfd
+    ptr_write_i32 pollfds 4 1
+    ptr_write_i64 pollslots 0 -1
+    npoll = 1
+    slot = 0
+    while lt slot 32
+      off = mul slot 64
+      fd = ptr_read_i64 clients off
+      active = ge fd 0
+      if active
+        pbase = mul npoll 8
+        ptr_write_i32 pollfds pbase fd
+        eo = add pbase 4
+        ptr_write_i32 pollfds eo 1
+        ptr_write_i64 pollslots pbase slot
+        set npoll add npoll 1
+      end
+      set slot add slot 1
+    end
+    ready = c_poll pollfds npoll 10
+    has = gt ready 0
+    if has
+      lword = ptr_read_i32 pollfds 4
+      lready = ne lword 1
+      if lready
+        cfd = c_accept lfd 0 0
+        okc = ge cfd 0
+        if okc
+          free = -1
+          fs = 0
+          while lt fs 32
+            foff = mul fs 64
+            ffd = ptr_read_i64 clients foff
+            if eq ffd -1
+              if eq free -1
+                set free fs
+              end
+            end
+            set fs add fs 1
+          end
+          if ge free 0
+            nfoff = mul free 64
+            ptr_write_i64 clients nfoff cfd
+            nlenoff = add nfoff 8
+            ptr_write_i64 clients nlenoff 0
+          else
+            c_close cfd
+          end
+        end
+      end
+      pidx = 1
+      while lt pidx npoll
+        pbase2 = mul pidx 8
+        eo2 = add pbase2 4
+        rword = ptr_read_i32 pollfds eo2
+        cre = ne rword 1
+        if cre
+          cslot = ptr_read_i64 pollslots pbase2
+          coff2 = mul cslot 64
+          cfd2 = ptr_read_i64 clients coff2
+          cactive = ge cfd2 0
+          if cactive
+            io_call handle_http_read cfd2 cslot cbuf_base root_ptr root_len clients keepbuf
+          end
+        end
+        set pidx add pidx 1
+      end
+    end
+    acount = 0
+    cs2 = 0
+    while lt cs2 32
+      ao = mul cs2 64
+      afd = ptr_read_i64 clients ao
+      if ge afd 0
+        set acount add acount 1
+      end
+      set cs2 add cs2 1
+    end
+    step H_CONN_SET acount
+    set running reg_get running
+  end
+
+  cs = 0
+  while lt cs 32
+    coff3 = mul cs 64
+    cfd3 = ptr_read_i64 clients coff3
+    cactive2 = ge cfd3 0
+    if cactive2
+      c_close cfd3
+    end
+    set cs add cs 1
+  end
+  c_close lfd
+  c_free cbuf_base
+  0
