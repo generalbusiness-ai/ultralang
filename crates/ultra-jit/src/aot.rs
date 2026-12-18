@@ -226,7 +226,6 @@ struct RtImports {
     bytes_push: FuncId,
     bytes_push_u8: FuncId,
     bytes_push_i64: FuncId,
-    bytes_clear: FuncId,
     map_new: FuncId,
     map_set: FuncId,
     map_set_i64: FuncId,
@@ -254,7 +253,6 @@ struct RtImports {
     mem_cmp_ci: FuncId,
     vec_new: FuncId,
     vec_push: FuncId,
-    vec_clear: FuncId,
     vec_sort: FuncId,
     reg_get: FuncId,
     tbl_has: FuncId,
@@ -416,7 +414,6 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         bytes_push: decl_rt("__ultra_bytes_push", 3, false)?,
         bytes_push_u8: decl_rt("__ultra_bytes_push_u8", 2, false)?,
         bytes_push_i64: decl_rt("__ultra_bytes_push_i64", 2, false)?,
-        bytes_clear: decl_rt("__ultra_bytes_clear", 1, false)?,
         map_new: decl_rt("__ultra_map_new", 0, true)?,
         map_set: decl_rt("__ultra_map_set", 5, false)?,
         map_set_i64: decl_rt("__ultra_map_set_i64", 4, false)?,
@@ -444,7 +441,6 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         mem_cmp_ci: decl_rt("__ultra_mem_cmp_ci", 4, true)?,
         vec_new: decl_rt("__ultra_vec_new", 1, true)?,
         vec_push: decl_rt("__ultra_vec_push", 2, false)?,
-        vec_clear: decl_rt("__ultra_vec_clear", 1, false)?,
         vec_sort: decl_rt("__ultra_vec_sort", 1, false)?,
         reg_get: decl_rt("__ultra_reg_get", 1, true)?,
         tbl_has: decl_rt("__ultra_tbl_has", 2, true)?,
@@ -1129,7 +1125,6 @@ struct AotRtRefs {
     bytes_push: FuncRef,
     bytes_push_u8: FuncRef,
     bytes_push_i64: FuncRef,
-    bytes_clear: FuncRef,
     map_new: FuncRef,
     map_set: FuncRef,
     map_set_i64: FuncRef,
@@ -1157,7 +1152,6 @@ struct AotRtRefs {
     mem_cmp_ci: FuncRef,
     vec_new: FuncRef,
     vec_push: FuncRef,
-    vec_clear: FuncRef,
     vec_sort: FuncRef,
     reg_get: FuncRef,
     tbl_has: FuncRef,
@@ -1222,7 +1216,6 @@ fn define_aot_io_fn(
         bytes_push: obj.declare_func_in_func(rt.bytes_push, &mut ctx.func),
         bytes_push_u8: obj.declare_func_in_func(rt.bytes_push_u8, &mut ctx.func),
         bytes_push_i64: obj.declare_func_in_func(rt.bytes_push_i64, &mut ctx.func),
-        bytes_clear: obj.declare_func_in_func(rt.bytes_clear, &mut ctx.func),
         map_new: obj.declare_func_in_func(rt.map_new, &mut ctx.func),
         map_set: obj.declare_func_in_func(rt.map_set, &mut ctx.func),
         map_set_i64: obj.declare_func_in_func(rt.map_set_i64, &mut ctx.func),
@@ -1250,7 +1243,6 @@ fn define_aot_io_fn(
         mem_cmp_ci: obj.declare_func_in_func(rt.mem_cmp_ci, &mut ctx.func),
         vec_new: obj.declare_func_in_func(rt.vec_new, &mut ctx.func),
         vec_push: obj.declare_func_in_func(rt.vec_push, &mut ctx.func),
-        vec_clear: obj.declare_func_in_func(rt.vec_clear, &mut ctx.func),
         vec_sort: obj.declare_func_in_func(rt.vec_sort, &mut ctx.func),
         reg_get: obj.declare_func_in_func(rt.reg_get, &mut ctx.func),
         tbl_has: obj.declare_func_in_func(rt.tbl_has, &mut ctx.func),
@@ -2005,7 +1997,7 @@ impl AotIoCtx<'_, '_> {
                 }
                 IoStmt::BytesClear { buf } => {
                     let vb = self.eval_arg(buf);
-                    self.b.ins().call(self.rt_refs.bytes_clear, &[vb]);
+                    self.emit_clear_len_inline(vb);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::MapSet {
@@ -2073,7 +2065,7 @@ impl AotIoCtx<'_, '_> {
                 }
                 IoStmt::VecClear { vec } => {
                     let vv = self.eval_arg(vec);
-                    self.b.ins().call(self.rt_refs.vec_clear, &[vv]);
+                    self.emit_clear_len_inline(vv);
                     self.vec_len_vars.clear();
                     last = self.b.ins().iconst(types::I64, 0);
                 }
@@ -2519,6 +2511,13 @@ impl AotIoCtx<'_, '_> {
                 Ok(self.b.ins().iconst(types::I64, len as i64))
             }
             IoExpr::MemEq { a, b, len } => {
+                if let IoArg::Lit(n) = len
+                    && matches!(n, 0 | 1 | 2 | 4 | 8)
+                {
+                    let va = self.eval_arg(a);
+                    let vb = self.eval_arg(b);
+                    return Ok(self.emit_mem_eq_const_inline(va, vb, *n));
+                }
                 let va = self.eval_arg(a);
                 let vb = self.eval_arg(b);
                 let vl = self.eval_arg(len);
@@ -3019,6 +3018,69 @@ impl AotIoCtx<'_, '_> {
 
         self.b.switch_to_block(join);
         self.b.seal_block(join);
+    }
+
+    /// Inline `bytes_clear(h)` / `vec_clear(h)`: `if (h != 0) *(i64*)(h + 8) = 0;` (3 instructions, zero C call).
+    fn emit_clear_len_inline(&mut self, h: ClVal) {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let non_null = self.b.ins().icmp(IntCC::NotEqual, h, zero);
+        let st_blk = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.ins().brif(non_null, st_blk, &[], join, &[]);
+        self.b.switch_to_block(st_blk);
+        self.b.seal_block(st_blk);
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        self.b.ins().store(mf, zero, hp, 8);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+    }
+
+    /// Inline `mem_eq(a, b, const_len)` for small constant lengths 0, 1, 2, 4, 8 (1 load+cmp, zero C call).
+    fn emit_mem_eq_const_inline(&mut self, a: ClVal, b: ClVal, len: i64) -> ClVal {
+        if len == 0 {
+            return self.b.ins().iconst(types::I64, 1);
+        }
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let a_ok = self.b.ins().icmp(IntCC::NotEqual, a, zero);
+        let b_ok = self.b.ins().icmp(IntCC::NotEqual, b, zero);
+        let both_ok = self.b.ins().band(a_ok, b_ok);
+        let cmp_blk = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.ins().brif(both_ok, cmp_blk, &[], join, &[zero.into()]);
+        self.b.switch_to_block(cmp_blk);
+        self.b.seal_block(cmp_blk);
+        let ap = if self.ptr_ty == types::I64 {
+            a
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, a)
+        };
+        let bp = if self.ptr_ty == types::I64 {
+            b
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, b)
+        };
+        let ty = match len {
+            1 => types::I8,
+            2 => types::I16,
+            4 => types::I32,
+            _ => types::I64,
+        };
+        let va = self.b.ins().load(ty, mf, ap, 0);
+        let vb = self.b.ins().load(ty, mf, bp, 0);
+        let eq = self.b.ins().icmp(IntCC::Equal, va, vb);
+        let res = self.b.ins().uextend(types::I64, eq);
+        self.b.ins().jump(join, &[res.into()]);
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
     }
 
     /// Inline fast-path `map_len(h)`: `h == 0 ? 0 : ((UltraMap*)h)->elen` (offset 8).
@@ -3885,7 +3947,8 @@ void __ultra_mem_copy(int64_t dst, int64_t src, int64_t len) {
 void __ultra_mem_set(int64_t dst, int64_t byte, int64_t len) {
     if (dst && len > 0) memset((void *)(uintptr_t)dst, (int)(byte & 0xFF), (size_t)len);
 }
-static void __ultra_bytes_grow(UltraBytes *ub, size_t need) {
+static inline void __ultra_bytes_grow(UltraBytes *ub, size_t need) {
+    if (__builtin_expect(!ub->is_mmap && ub->len + need <= ub->cap, 1)) return;
     if (ub->is_mmap) {
         size_t nc = ub->len + need;
         if (nc < 64) nc = 64;
@@ -3895,7 +3958,6 @@ static void __ultra_bytes_grow(UltraBytes *ub, size_t need) {
         ub->data = cp; ub->cap = nc; ub->is_mmap = 0;
         return;
     }
-    if (ub->len + need <= ub->cap) return;
     size_t nc = ub->cap ? ub->cap * 2 : 64;
     while (nc < ub->len + need) nc *= 2;
     ub->data = (uint8_t *)realloc(ub->data, nc);
