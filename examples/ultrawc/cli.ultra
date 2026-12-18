@@ -1,155 +1,119 @@
-# UltraWC drop-in macOS/POSIX `wc` CLI (Agent D).
-# Parses flags, streams files/stdin in 64KB chunks, formats output like
-# /usr/bin/wc, and accumulates multi-file totals.
-
+# UltraWC drop-in macOS/POSIX `wc` CLI — idiomatic UltraLang v0.4!
+# Uses infix expressions, unified calls, native `fmt_i64`, and 256KB streaming chunks.
+#
 # Flags/config layout (64-byte heap buffer):
-#   0: -l lines   8: -w words   16: -c bytes
-#   24: -m chars  32: -L max line length
+#   0: -l lines   8: -w words   16: -c bytes   24: -m chars   32: -L max_line   40: mode
+#   mode: 0 = bytes-only, 1 = lines/bytes (SIMD), 2 = lwc (branchless), 3 = full (-m/-L)
 
 io wc_err_open (ptr, len)
   c_write 2 "wc: " 4
   c_write 2 ptr len
-  s = c_strlen ": open: No such file or directory\n"
-  c_write 2 ": open: No such file or directory\n" s
-  id 0
+  msg = ": open: No such file or directory\n"
+  c_write 2 msg (c_strlen msg)
+  0
 
 io wc_err_opt (ch)
   pre = "wc: illegal option -- "
-  pl = c_strlen pre
-  c_write 2 pre pl
+  c_write 2 pre (c_strlen pre)
   b = buf_alloc 1
   buf_set_u8 b 0 ch
   c_write 2 b 1
   msg = "\nusage: wc [-Lclmw] [file ...]\n"
-  ml = c_strlen msg
-  c_write 2 msg ml
-  id 0
+  c_write 2 msg (c_strlen msg)
+  0
 
-# Write one count right-aligned in a fixed width-8 field, matching macOS wc.
+# Write one count right-aligned in a fixed width-8 field using native `fmt_i64`.
 io wc_print_num (n)
   buf = buf_alloc 32
-  pos = 32
-  v = n
-  if eq v 0
-    pos = 31
-    buf_set_u8 buf 31 '0'
-  else
-    while gt v 0
-      d = mod v 10
-      pos = sub pos 1
-      ch = add d '0'
-      buf_set_u8 buf pos ch
-      v = divz v 10
-    end
-  end
-  digits = sub 32 pos
-  pad = sub 7 digits
+  digits = fmt_i64 n buf 32
+  pad = 7 - digits
   c_write 1 " " 1
-  if gt pad 0
-    sp = "        "
-    c_write 1 sp pad
+  if pad > 0
+    c_write 1 "        " pad
   end
-  p = add buf pos
-  c_write 1 p digits
-  id 0
+  c_write 1 buf digits
+  0
 
 # Emit one result row in fixed POSIX column order: lines words bytes/chars max_line.
 io wc_emit (res, cfg, label_ptr, label_len)
-  fl = ptr_read_i64 cfg 0
-  if ne fl 0
-    x = ptr_read_i64 res 0
-    io_call wc_print_num x
+  if (ptr_read_i64 cfg 0) != 0
+    wc_print_num (ptr_read_i64 res 0)
   end
-  fw = ptr_read_i64 cfg 8
-  if ne fw 0
-    x = ptr_read_i64 res 8
-    io_call wc_print_num x
+  if (ptr_read_i64 cfg 8) != 0
+    wc_print_num (ptr_read_i64 res 8)
   end
-  fc = ptr_read_i64 cfg 16
-  if ne fc 0
-    x = ptr_read_i64 res 16
-    io_call wc_print_num x
+  if (ptr_read_i64 cfg 16) != 0
+    wc_print_num (ptr_read_i64 res 16)
   end
-  fm = ptr_read_i64 cfg 24
-  if ne fm 0
-    x = ptr_read_i64 res 24
-    io_call wc_print_num x
+  if (ptr_read_i64 cfg 24) != 0
+    wc_print_num (ptr_read_i64 res 24)
   end
-  fL = ptr_read_i64 cfg 32
-  if ne fL 0
-    x = ptr_read_i64 res 32
-    io_call wc_print_num x
+  if (ptr_read_i64 cfg 32) != 0
+    wc_print_num (ptr_read_i64 res 32)
   end
-  if gt label_len 0
+  if label_len > 0
     c_write 1 " " 1
     c_write 1 label_ptr label_len
   end
   c_write 1 "\n" 1
-  id 0
+  0
 
-# Stream a stdio FILE* in 64KB chunks through the shared scanner.
-io wc_scan_fp (fp, chunk, st)
-  io_call wc_state_init st
+io wc_dispatch_chunk (chunk, got, st, mode, nl_ptr)
+  if mode == 0
+    ptr_write_i64 st 16 ((ptr_read_i64 st 16) + got)
+  elif mode == 1
+    wc_scan_lines_chunk chunk got st nl_ptr
+  elif mode == 2
+    wc_scan_lwc_chunk chunk got st
+  else
+    wc_scan_chunk chunk got st
+  end
+  0
+
+# Stream a stdio FILE* in 256KB chunks through the optimal scanner kernel.
+io wc_scan_fp (fp, chunk, st, mode)
+  wc_state_init st
+  nl = "\n"
   got = 1
-  while gt got 0
-    got = c_fread chunk 1 65536 fp
-    if gt got 0
-      r = io_call wc_scan_chunk chunk got st
+  while got > 0
+    got = c_fread chunk 1 262144 fp
+    if got > 0
+      wc_dispatch_chunk chunk got st mode nl
     end
   end
-  rf = io_call wc_state_finish st
-  id 0
+  wc_state_finish st
+  0
 
-# Stream an fd (stdin) in 64KB chunks through the shared scanner.
-io wc_scan_fd (fd, chunk, st)
-  io_call wc_state_init st
+# Stream an fd (stdin) in 256KB chunks through the optimal scanner kernel.
+io wc_scan_fd (fd, chunk, st, mode)
+  wc_state_init st
+  nl = "\n"
   got = 1
-  while gt got 0
-    got = c_read fd chunk 65536
-    if gt got 0
-      r = io_call wc_scan_chunk chunk got st
+  while got > 0
+    got = c_read fd chunk 262144
+    if got > 0
+      wc_dispatch_chunk chunk got st mode nl
     end
   end
-  rf = io_call wc_state_finish st
-  id 0
+  wc_state_finish st
+  0
 
 # Accumulate one file's counts into the totals buffer (max_line takes max).
 io wc_accum (tot, st)
-  a0 = ptr_read_i64 tot 0
-  b0 = ptr_read_i64 st 0
-  s0 = add a0 b0
-  ptr_write_i64 tot 0 s0
-  a1 = ptr_read_i64 tot 8
-  b1 = ptr_read_i64 st 8
-  s1 = add a1 b1
-  ptr_write_i64 tot 8 s1
-  a2 = ptr_read_i64 tot 16
-  b2 = ptr_read_i64 st 16
-  s2 = add a2 b2
-  ptr_write_i64 tot 16 s2
-  a3 = ptr_read_i64 tot 24
-  b3 = ptr_read_i64 st 24
-  s3 = add a3 b3
-  ptr_write_i64 tot 24 s3
+  ptr_write_i64 tot 0 ((ptr_read_i64 tot 0) + (ptr_read_i64 st 0))
+  ptr_write_i64 tot 8 ((ptr_read_i64 tot 8) + (ptr_read_i64 st 8))
+  ptr_write_i64 tot 16 ((ptr_read_i64 tot 16) + (ptr_read_i64 st 16))
+  ptr_write_i64 tot 24 ((ptr_read_i64 tot 24) + (ptr_read_i64 st 24))
   am = ptr_read_i64 tot 32
   bm = ptr_read_i64 st 32
-  if gt bm am
+  if bm > am
     ptr_write_i64 tot 32 bm
   end
-  id 0
+  0
 
 io wc_cli_main ()
   n = arg_count
   cfg = c_malloc 64
-  ptr_write_i64 cfg 0 0
-  ptr_write_i64 cfg 8 0
-  ptr_write_i64 cfg 16 0
-  ptr_write_i64 cfg 24 0
-  ptr_write_i64 cfg 32 0
-  ptr_write_i64 cfg 40 0
-  ptr_write_i64 cfg 48 0
-  ptr_write_i64 cfg 56 0
-
   do_l = 0
   do_w = 0
   do_c = 0
@@ -159,155 +123,123 @@ io wc_cli_main ()
   end_opts = 0
   parse_ok = 1
 
-  n1 = add n 1
-  fbytes = mul n1 8
-  files = c_malloc fbytes
+  files = c_malloc ((n + 1) * 8)
   fcount = 0
-
   i = 0
-  while lt i n
+  while i < n && parse_ok == 1
     p = arg_ptr i
     l = arg_len i
-    if eq end_opts 1
-      off = mul fcount 8
-      ptr_write_i64 files off i
-      fcount = add fcount 1
+    if end_opts == 1
+      ptr_write_i64 files (fcount * 8) i
+      fcount = fcount + 1
+    elif l == 0 || (ptr_read_u8 p 0) != '-' || l == 1
+      ptr_write_i64 files (fcount * 8) i
+      fcount = fcount + 1
+      end_opts = 1
     else
-      is_opt = 0
-      if gt l 0
-        c0 = ptr_read_u8 p 0
-        if eq c0 '-'
-          is_opt = 1
-        end
-      end
-      if eq is_opt 0
-        off = mul fcount 8
-        ptr_write_i64 files off i
-        fcount = add fcount 1
-        end_opts = 1
-      else
-        if eq l 1
-          off = mul fcount 8
-          ptr_write_i64 files off i
-          fcount = add fcount 1
+      c1 = ptr_read_u8 p 1
+      if c1 == '-'
+        if l == 2
           end_opts = 1
         else
-          c1 = ptr_read_u8 p 1
-          if eq c1 '-'
-            if eq l 2
-              end_opts = 1
-            else
-              io_call wc_err_opt c1
-              parse_ok = 0
-            end
+          wc_err_opt c1
+          parse_ok = 0
+        end
+      else
+        j = 1
+        while j < l
+          ch = ptr_read_u8 p j
+          if ch == 'l'
+            do_l = 1
+            any_flag = 1
+          elif ch == 'w'
+            do_w = 1
+            any_flag = 1
+          elif ch == 'c'
+            do_c = 1
+            do_m = 0
+            any_flag = 1
+          elif ch == 'm'
+            do_m = 1
+            do_c = 0
+            any_flag = 1
+          elif ch == 'L'
+            do_L = 1
+            any_flag = 1
           else
-            j = 1
-            while lt j l
-              ch = ptr_read_u8 p j
-              if eq ch 'l'
-                do_l = 1
-                any_flag = 1
-              elif eq ch 'w'
-                do_w = 1
-                any_flag = 1
-              elif eq ch 'c'
-                do_c = 1
-                do_m = 0
-                any_flag = 1
-              elif eq ch 'm'
-                do_m = 1
-                do_c = 0
-                any_flag = 1
-              elif eq ch 'L'
-                do_L = 1
-                any_flag = 1
-              else
-                io_call wc_err_opt ch
-                parse_ok = 0
-                j = l
-              end
-              j = add j 1
-            end
+            wc_err_opt ch
+            parse_ok = 0
+            break
           end
+          j = j + 1
         end
       end
     end
-    if eq parse_ok 0
-      i = n
-    else
-      i = add i 1
-    end
+    i = i + 1
   end
 
-  if eq parse_ok 0
+  if parse_ok == 0
     c_free files
     c_free cfg
-    id 1
+    1
   else
-    if eq any_flag 0
+    if any_flag == 0
       do_l = 1
       do_w = 1
       do_c = 1
+    end
+    mode = 3
+    if do_m == 0 && do_L == 0
+      if do_w == 0 && do_l == 0
+        mode = 0
+      elif do_w == 0
+        mode = 1
+      else
+        mode = 2
+      end
     end
     ptr_write_i64 cfg 0 do_l
     ptr_write_i64 cfg 8 do_w
     ptr_write_i64 cfg 16 do_c
     ptr_write_i64 cfg 24 do_m
     ptr_write_i64 cfg 32 do_L
+    ptr_write_i64 cfg 40 mode
 
-    chunk = c_malloc 65536
+    chunk = c_malloc 262144
     st = c_malloc 64
     tot = c_malloc 64
-    ptr_write_i64 tot 0 0
-    ptr_write_i64 tot 8 0
-    ptr_write_i64 tot 16 0
-    ptr_write_i64 tot 24 0
-    ptr_write_i64 tot 32 0
-    ptr_write_i64 tot 40 0
-    ptr_write_i64 tot 48 0
-    ptr_write_i64 tot 56 0
+    wc_state_init tot
 
     had_err = 0
-    if eq fcount 0
-      io_call wc_scan_fd 0 chunk st
-      io_call wc_emit st cfg 0 0
+    if fcount == 0
+      wc_scan_fd 0 chunk st mode
+      wc_emit st cfg 0 0
     else
-      k = 0
-      while lt k fcount
-        off = mul k 8
-        idx = ptr_read_i64 files off
+      for_range k 0 fcount
+        idx = ptr_read_i64 files (k * 8)
         fpth = arg_ptr idx
         flen = arg_len idx
-        is_stdin = 0
-        if eq flen 1
-          b0 = ptr_read_u8 fpth 0
-          if eq b0 '-'
-            is_stdin = 1
-          end
-        end
-        if eq is_stdin 1
-          io_call wc_scan_fd 0 chunk st
-          io_call wc_accum tot st
-          io_call wc_emit st cfg 0 0
+        if flen == 1 && (ptr_read_u8 fpth 0) == '-'
+          wc_scan_fd 0 chunk st mode
+          wc_accum tot st
+          wc_emit st cfg 0 0
         else
           fp = c_fopen fpth "rb"
-          if eq fp 0
-            io_call wc_err_open fpth flen
+          if fp == 0
+            wc_err_open fpth flen
             had_err = 1
-            step SET_ERROR
+            SET_ERROR
           else
-            io_call wc_scan_fp fp chunk st
+            wc_scan_fp fp chunk st mode
             c_fclose fp
-            step INC_FILES
-            io_call wc_accum tot st
-            io_call wc_emit st cfg fpth flen
+            INC_FILES
+            wc_accum tot st
+            wc_emit st cfg fpth flen
           end
         end
-        k = add k 1
       end
-      if gt fcount 1
-        lbl = "total"
-        io_call wc_emit tot cfg lbl 5
+      if fcount > 1
+        wc_emit tot cfg "total" 5
       end
     end
 
@@ -316,5 +248,5 @@ io wc_cli_main ()
     c_free tot
     c_free files
     c_free cfg
-    id had_err
+    had_err
   end
