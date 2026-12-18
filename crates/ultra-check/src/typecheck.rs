@@ -109,10 +109,14 @@ pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
     }
 
     let mut ext_sigs: HashMap<String, usize> = HashMap::new();
+    let mut ext_by_symbol: HashMap<String, String> = HashMap::new();
     for ext in &module.externs {
         if ext_sigs.insert(ext.alias.clone(), ext.params.len()).is_some() {
             return Err(CheckError::DuplicateExt(ext.alias.clone()));
         }
+        ext_by_symbol
+            .entry(ext.symbol.clone())
+            .or_insert_with(|| ext.alias.clone());
     }
 
     let mut io_sigs: HashMap<String, usize> = HashMap::new();
@@ -134,6 +138,7 @@ pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
             &io.body,
             module.state.as_ref(),
             &ext_sigs,
+            &ext_by_symbol,
             &fn_sigs,
             &tx_sigs,
             &io_sigs,
@@ -147,11 +152,13 @@ pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_io_stmts(
     io_name: &str,
     stmts: &[IoStmt],
     state: Option<&StateSchema>,
     ext_sigs: &HashMap<String, usize>,
+    ext_by_symbol: &HashMap<String, String>,
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
     tx_sigs: &HashMap<String, usize>,
     io_sigs: &HashMap<String, usize>,
@@ -163,7 +170,16 @@ fn check_io_stmts(
     for stmt in stmts {
         match stmt {
             IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
-                check_io_expr(expr, state, ext_sigs, fn_sigs, tx_sigs, io_sigs).map_err(err)?;
+                check_io_expr(
+                    expr,
+                    state,
+                    ext_sigs,
+                    ext_by_symbol,
+                    fn_sigs,
+                    tx_sigs,
+                    io_sigs,
+                )
+                .map_err(err)?;
             }
             IoStmt::BufSetI32 { .. }
             | IoStmt::BufSetI64 { .. }
@@ -175,18 +191,52 @@ fn check_io_stmts(
             IoStmt::If {
                 body, else_body, ..
             } => {
-                check_io_stmts(io_name, body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs)?;
                 check_io_stmts(
-                    io_name, else_body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs,
+                    io_name,
+                    body,
+                    state,
+                    ext_sigs,
+                    ext_by_symbol,
+                    fn_sigs,
+                    tx_sigs,
+                    io_sigs,
+                )?;
+                check_io_stmts(
+                    io_name,
+                    else_body,
+                    state,
+                    ext_sigs,
+                    ext_by_symbol,
+                    fn_sigs,
+                    tx_sigs,
+                    io_sigs,
                 )?;
             }
             IoStmt::While { body, .. } | IoStmt::ForRange { body, .. } => {
-                check_io_stmts(io_name, body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs)?;
+                check_io_stmts(
+                    io_name,
+                    body,
+                    state,
+                    ext_sigs,
+                    ext_by_symbol,
+                    fn_sigs,
+                    tx_sigs,
+                    io_sigs,
+                )?;
             }
             IoStmt::ForTbl { table, body, .. } => {
                 let s = state.ok_or_else(|| err("for_tbl requires a `state` block".into()))?;
                 find_table(s, table).map_err(err)?;
-                check_io_stmts(io_name, body, state, ext_sigs, fn_sigs, tx_sigs, io_sigs)?;
+                check_io_stmts(
+                    io_name,
+                    body,
+                    state,
+                    ext_sigs,
+                    ext_by_symbol,
+                    fn_sigs,
+                    tx_sigs,
+                    io_sigs,
+                )?;
             }
         }
     }
@@ -197,15 +247,26 @@ fn check_io_expr(
     expr: &IoExpr,
     state: Option<&StateSchema>,
     ext_sigs: &HashMap<String, usize>,
+    ext_by_symbol: &HashMap<String, String>,
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
     tx_sigs: &HashMap<String, usize>,
     io_sigs: &HashMap<String, usize>,
 ) -> Result<(), String> {
     match expr {
         IoExpr::ExtCall { name, args } => {
-            let expected = ext_sigs
-                .get(name)
-                .ok_or_else(|| format!("unknown extern `{name}`"))?;
+            let expected = ext_sigs.get(name).ok_or_else(|| {
+                if let Some(alias) = ext_by_symbol.get(name) {
+                    format!("unknown extern `{name}` (hint: declared under alias `{alias}`)")
+                } else if io_sigs.contains_key(name) {
+                    format!("unknown extern `{name}` (hint: `{name}` is an `io` routine — use `io_call {name} ...`)")
+                } else if fn_sigs.contains_key(name) {
+                    format!("unknown extern `{name}` (hint: `{name}` is a pure `fn` — use `call {name} ...`)")
+                } else if tx_sigs.contains_key(name) {
+                    format!("unknown extern `{name}` (hint: `{name}` is a `tx` — use `step {name} ...`)")
+                } else {
+                    format!("unknown extern `{name}`")
+                }
+            })?;
             if *expected != args.len() {
                 return Err(format!(
                     "extern `{name}` expects {expected} arg(s), got {}",

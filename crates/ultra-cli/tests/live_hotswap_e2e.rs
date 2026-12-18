@@ -992,3 +992,60 @@ id v
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_multi_agent_duplicate_symbol_and_diagnostic_hints() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_diag_dup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let proj = tmp.join("dup_proj");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    // 1. Two files defining the same `io` symbol -> caught at merge with filename!
+    std::fs::write(proj.join("a.ultra"), "io helper ()\nid 1\n").unwrap();
+    std::fs::write(proj.join("main.ultra"), "io helper ()\nid 2\nio main ()\nio_call helper\n").unwrap();
+    let dup = Command::new(bin)
+        .args(["check", proj.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let dup_err = String::from_utf8_lossy(&dup.stderr);
+    assert!(
+        !dup.status.success() && dup_err.contains("main.ultra") && dup_err.contains("duplicate `io` definition `helper`"),
+        "expected multi-file duplicate io error, got: {dup_err}"
+    );
+
+    // 2. Smart hints for extern alias mismatch and missing `io_call`
+    let hint1 = tmp.join("hint_alias.ultra");
+    std::fs::write(
+        &hint1,
+        "extern \"/usr/lib/libSystem.B.dylib\"\next c_strlen = strlen (s:ptr) -> i64\nio main ()\nn = strlen \"hi\"\nid n\n",
+    )
+    .unwrap();
+    let r1 = Command::new(bin)
+        .args(["check", hint1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let e1 = String::from_utf8_lossy(&r1.stderr);
+    assert!(
+        !r1.status.success() && e1.contains("declared under alias `c_strlen`"),
+        "expected alias hint, got: {e1}"
+    );
+
+    let hint2 = tmp.join("hint_iocall.ultra");
+    std::fs::write(
+        &hint2,
+        "io helper (x)\nadd x 1\nio main ()\nv = helper 5\nid v\n",
+    )
+    .unwrap();
+    let r2 = Command::new(bin)
+        .args(["check", hint2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let e2 = String::from_utf8_lossy(&r2.stderr);
+    assert!(
+        !r2.status.success() && e2.contains("use `io_call helper ...`"),
+        "expected io_call hint, got: {e2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

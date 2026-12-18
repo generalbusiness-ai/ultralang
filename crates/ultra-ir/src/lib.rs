@@ -550,10 +550,30 @@ impl Module {
                 self.externs.push(ext);
             }
         }
-        self.fns.extend(other.fns);
-        self.txs.extend(other.txs);
-        self.invs.extend(other.invs);
-        self.ios.extend(other.ios);
+        for f in other.fns {
+            if self.fns.iter().any(|x| x.name == f.name) {
+                return Err(format!("duplicate `fn` definition `{}` across files", f.name));
+            }
+            self.fns.push(f);
+        }
+        for tx in other.txs {
+            if self.txs.iter().any(|x| x.name == tx.name) {
+                return Err(format!("duplicate `tx` definition `{}` across files", tx.name));
+            }
+            self.txs.push(tx);
+        }
+        for inv in other.invs {
+            if self.invs.iter().any(|x| x.name == inv.name) {
+                return Err(format!("duplicate `inv` definition `{}` across files", inv.name));
+            }
+            self.invs.push(inv);
+        }
+        for io in other.ios {
+            if self.ios.iter().any(|x| x.name == io.name) {
+                return Err(format!("duplicate `io` definition `{}` across files", io.name));
+            }
+            self.ios.push(io);
+        }
         Ok(())
     }
 

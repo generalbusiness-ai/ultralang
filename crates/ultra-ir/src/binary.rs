@@ -114,7 +114,10 @@ pub fn load_module_path(path: &std::path::Path) -> Result<(Module, bool), Binary
                 ))
             })?;
             all_bin &= is_bin;
-            merged.merge(part).map_err(BinaryError::Merge)?;
+            let fname = f.file_name().unwrap_or_default().to_string_lossy();
+            merged
+                .merge(part)
+                .map_err(|e| BinaryError::Merge(format!("in `{fname}`: {e}")))?;
         }
         merged.finalize().map_err(BinaryError::Merge)?;
         Ok((merged, all_bin))
