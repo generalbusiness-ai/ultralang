@@ -432,6 +432,19 @@ fn expand_infix_tokens(
         }
     }
     let Some((idx, _, op_name)) = split else {
+        if toks.len() >= 2 && matches!(toks[0], "!" | "not" | "-") {
+            let un_op = if toks[0] == "-" { "neg" } else { "not" };
+            let sub = expand_infix_tokens(&toks[1..], line_no, in_idx, out);
+            let arg = if sub.contains(' ') {
+                let tmp = format!("__fi_{line_no}_{}", *in_idx);
+                *in_idx += 1;
+                out.push(format!("{tmp} = {sub}"));
+                tmp
+            } else {
+                sub
+            };
+            return format!("{un_op} {arg}");
+        }
         return toks.join(" ");
     };
     let lhs_str = expand_infix_tokens(&toks[..idx], line_no, in_idx, out);
@@ -468,7 +481,7 @@ fn expand_infix_line(line: &str, line_no: usize, in_idx: &mut usize, out: &mut V
     }
     if toks.len() >= 3 && toks[1] == "=" {
         let rhs = &toks[2..];
-        let has_op = (rhs.len() == 2 && (rhs[0] == "!" || rhs[0] == "-"))
+        let has_op = (rhs.len() >= 2 && matches!(rhs[0], "!" | "not" | "-"))
             || rhs
                 .iter()
                 .skip(1)
@@ -481,7 +494,7 @@ fn expand_infix_line(line: &str, line_no: usize, in_idx: &mut usize, out: &mut V
         }
     } else if toks[0] == "guard" && toks.len() >= 3 {
         // Any multi-token expression after `guard` (`guard !has`, `guard not has`,
-        // `guard tbl_has clients cid`, `guard reg_get a >= amt`, `guard a && b`)
+        // `guard !tbl_has clients cid`, `guard reg_get a >= amt`, `guard a && b`)
         // lowers cleanly into a temp binding + `guard tmp`.
         let rhs = &toks[1..];
         let lowered = expand_infix_tokens(rhs, line_no, in_idx, out);
@@ -491,7 +504,7 @@ fn expand_infix_line(line: &str, line_no: usize, in_idx: &mut usize, out: &mut V
         out.push(format!("guard {tmp}"));
         return;
     } else {
-        let has_op = (toks.len() == 2 && (toks[0] == "!" || toks[0] == "-"))
+        let has_op = (toks.len() >= 2 && matches!(toks[0], "!" | "not" | "-"))
             || toks
                 .iter()
                 .skip(1)
@@ -2271,6 +2284,45 @@ guard st == 0; bal = amt; tot += amt; st = 1
 
 tx RELEASE ()
 guard st == 1; rel += bal; bal = 0; st = 2
+"#;
+        let m1 = parse_module(verbose).unwrap();
+        let m2 = parse_module(sugar).unwrap();
+        assert_eq!(m1.content_hash(), m2.content_hash());
+    }
+
+    #[test]
+    fn v022_tx_multi_token_unary_not_guard_hashes_identically() {
+        let verbose = r#"
+state IRC
+tbl clients cap 16 cols 1
+rel members cap 64 arity 2
+
+tx CONNECT (cid:0..15)
+h = tbl_has clients cid
+nh = not h
+guard nh
+tbl_put clients cid 0
+
+tx JOIN (cid:0..15, ch:0..7)
+h = tbl_has clients cid
+p = tbl_get clients cid 0
+ok = eq p 1
+g = and h ok
+guard g
+rel_add members cid ch
+"#;
+        let sugar = r#"
+state IRC
+tbl clients cap 16 cols 1
+rel members cap 64 arity 2
+
+tx CONNECT (cid:0..15)
+guard !tbl_has clients cid
+tbl_put clients cid 0
+
+tx JOIN (cid:0..15, ch:0..7)
+guard tbl_has clients cid && tbl_get clients cid 0 == 1
+rel_add members cid ch
 "#;
         let m1 = parse_module(verbose).unwrap();
         let m2 = parse_module(sugar).unwrap();
