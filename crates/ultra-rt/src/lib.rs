@@ -577,37 +577,37 @@ impl LiveRuntime {
                     )?;
                 }
                 FastStmt::BufSetI32 { buf, offset, val } => {
-                    let ptr = resolve_fast_int(*buf, base, stack) as usize;
-                    let off = resolve_fast_int(*offset, base, stack);
+                    let ptr = resolve_fast_int(*buf, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                     if off < 0 {
                         return Err(RtError::Io(format!("buf_set_i32 negative offset {off}")));
                     }
-                    let v = resolve_fast_int(*val, base, stack) as i32;
+                    let v = resolve_fast_int(*val, base, stack, &prog.cstrings) as i32;
                     buffers.set_i32(ptr, off as usize, v)?;
                 }
                 FastStmt::BufSetI64 { buf, offset, val } => {
-                    let ptr = resolve_fast_int(*buf, base, stack) as usize;
-                    let off = resolve_fast_int(*offset, base, stack);
+                    let ptr = resolve_fast_int(*buf, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                     if off < 0 {
                         return Err(RtError::Io(format!("buf_set_i64 negative offset {off}")));
                     }
-                    let v = resolve_fast_int(*val, base, stack);
+                    let v = resolve_fast_int(*val, base, stack, &prog.cstrings);
                     buffers.set_i64(ptr, off as usize, v)?;
                 }
                 FastStmt::BufSetU8 { buf, offset, val } => {
-                    let ptr = resolve_fast_int(*buf, base, stack) as usize;
-                    let off = resolve_fast_int(*offset, base, stack);
+                    let ptr = resolve_fast_int(*buf, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                     if off < 0 {
                         return Err(RtError::Io(format!("buf_set_u8 negative offset {off}")));
                     }
-                    let v = (resolve_fast_int(*val, base, stack) & 0xFF) as u8;
+                    let v = (resolve_fast_int(*val, base, stack, &prog.cstrings) & 0xFF) as u8;
                     buffers.set_u8(ptr, off as usize, v)?;
                 }
                 FastStmt::PtrWriteU8 { ptr, offset, val } => {
-                    let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
-                    let off = resolve_fast_int(*offset, base, stack);
+                    let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                     if ptr_base != 0 && off >= 0 {
-                        let v = (resolve_fast_int(*val, base, stack) & 0xFF) as u8;
+                        let v = (resolve_fast_int(*val, base, stack, &prog.cstrings) & 0xFF) as u8;
                         // SAFETY: Caller passes writable pointer from C FFI (e.g. malloc) or buf_alloc.
                         #[allow(unsafe_code)]
                         unsafe {
@@ -616,10 +616,10 @@ impl LiveRuntime {
                     }
                 }
                 FastStmt::PtrWriteI32 { ptr, offset, val } => {
-                    let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
-                    let off = resolve_fast_int(*offset, base, stack);
+                    let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                     if ptr_base != 0 && off >= 0 {
-                        let v = resolve_fast_int(*val, base, stack) as i32;
+                        let v = resolve_fast_int(*val, base, stack, &prog.cstrings) as i32;
                         // SAFETY: Caller passes writable pointer from C FFI or buf_alloc; unaligned write is safe.
                         #[allow(unsafe_code)]
                         unsafe {
@@ -629,10 +629,10 @@ impl LiveRuntime {
                     }
                 }
                 FastStmt::PtrWriteI64 { ptr, offset, val } => {
-                    let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
-                    let off = resolve_fast_int(*offset, base, stack);
+                    let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                     if ptr_base != 0 && off >= 0 {
-                        let v = resolve_fast_int(*val, base, stack);
+                        let v = resolve_fast_int(*val, base, stack, &prog.cstrings);
                         // SAFETY: Caller passes writable pointer from C FFI or buf_alloc; unaligned write is safe.
                         #[allow(unsafe_code)]
                         unsafe {
@@ -646,7 +646,7 @@ impl LiveRuntime {
                     body,
                     else_body,
                 } => {
-                    let branch = if resolve_fast_int(*cond, base, stack) != 0 {
+                    let branch = if resolve_fast_int(*cond, base, stack, &prog.cstrings) != 0 {
                         body
                     } else {
                         else_body
@@ -668,7 +668,7 @@ impl LiveRuntime {
                     }
                 }
                 FastStmt::While { cond, body } => {
-                    while resolve_fast_int(*cond, base, stack) != 0 {
+                    while resolve_fast_int(*cond, base, stack, &prog.cstrings) != 0 {
                         let (v, brk) = self.exec_fast_stmts(
                             prog,
                             body,
@@ -690,8 +690,8 @@ impl LiveRuntime {
                     end,
                     body,
                 } => {
-                    let s = resolve_fast_int(*start, base, stack);
-                    let e = resolve_fast_int(*end, base, stack);
+                    let s = resolve_fast_int(*start, base, stack, &prog.cstrings);
+                    let e = resolve_fast_int(*end, base, stack, &prog.cstrings);
                     let idx = base + (*slot as usize);
                     for i in s..e {
                         stack[idx] = i;
@@ -756,21 +756,21 @@ impl LiveRuntime {
         #[cfg(not(unix))] control_sock: Option<&()>,
     ) -> Result<i64, RtError> {
         match expr {
-            FastExpr::Val(a) => Ok(resolve_fast_int(*a, base, stack)),
+            FastExpr::Val(a) => Ok(resolve_fast_int(*a, base, stack, &prog.cstrings)),
             FastExpr::Bin { op, a, b } => Ok(runtime_ops::eval_scalar_bin(
                 *op,
-                resolve_fast_int(*a, base, stack),
-                resolve_fast_int(*b, base, stack),
+                resolve_fast_int(*a, base, stack, &prog.cstrings),
+                resolve_fast_int(*b, base, stack, &prog.cstrings),
             )),
             FastExpr::Un { op, a } => Ok(runtime_ops::eval_scalar_un(
                 *op,
-                resolve_fast_int(*a, base, stack),
+                resolve_fast_int(*a, base, stack, &prog.cstrings),
             )),
             FastExpr::Sel { cond, t, f } => {
-                if resolve_fast_int(*cond, base, stack) != 0 {
-                    Ok(resolve_fast_int(*t, base, stack))
+                if resolve_fast_int(*cond, base, stack, &prog.cstrings) != 0 {
+                    Ok(resolve_fast_int(*t, base, stack, &prog.cstrings))
                 } else {
-                    Ok(resolve_fast_int(*f, base, stack))
+                    Ok(resolve_fast_int(*f, base, stack, &prog.cstrings))
                 }
             }
             FastExpr::ExtCall {
@@ -810,13 +810,13 @@ impl LiveRuntime {
                 if let Some(nf) = *native {
                     let mut raw = [0i64; 6];
                     for (i, a) in args.iter().enumerate() {
-                        raw[i] = resolve_fast_int(*a, base, stack);
+                        raw[i] = resolve_fast_int(*a, base, stack, &prog.cstrings);
                     }
                     Ok(nf.call(&raw[..args.len()])?)
                 } else {
                     let mut vals = Vec::with_capacity(args.len());
                     for a in args {
-                        vals.push(Value::Scalar(resolve_fast_int(*a, base, stack)));
+                        vals.push(Value::Scalar(resolve_fast_int(*a, base, stack, &prog.cstrings)));
                     }
                     Ok(self.call_fn(func_name, &vals)?.as_scalar()?)
                 }
@@ -830,7 +830,7 @@ impl LiveRuntime {
                 let n = args.len();
                 if n <= raw.len() {
                     for (i, a) in args.iter().enumerate() {
-                        raw[i] = resolve_fast_int(*a, base, stack);
+                        raw[i] = resolve_fast_int(*a, base, stack, &prog.cstrings);
                     }
                     if prog.epoch == self.compiled_io.epoch {
                         self.step_by_idx(*tx_idx, &raw[..n])
@@ -840,7 +840,7 @@ impl LiveRuntime {
                 } else {
                     let a_vals: Vec<i64> = args
                         .iter()
-                        .map(|a| resolve_fast_int(*a, base, stack))
+                        .map(|a| resolve_fast_int(*a, base, stack, &prog.cstrings))
                         .collect();
                     Ok(self.step(tx_name, &a_vals)?.return_val)
                 }
@@ -861,7 +861,7 @@ impl LiveRuntime {
                 let n = args.len();
                 if n <= raw.len() {
                     for (i, a) in args.iter().enumerate() {
-                        raw[i] = resolve_fast_int(*a, base, stack);
+                        raw[i] = resolve_fast_int(*a, base, stack, &prog.cstrings);
                     }
                     self.exec_io_by_idx(
                         target_idx,
@@ -874,7 +874,7 @@ impl LiveRuntime {
                 } else {
                     let a_vals: Vec<i64> = args
                         .iter()
-                        .map(|a| resolve_fast_int(*a, base, stack))
+                        .map(|a| resolve_fast_int(*a, base, stack, &prog.cstrings))
                         .collect();
                     self.exec_io_by_idx(
                         target_idx,
@@ -888,32 +888,32 @@ impl LiveRuntime {
             }
             FastExpr::BufAlloc { size } => Ok(buffers.alloc(*size)),
             FastExpr::BufGetU32 { buf, offset } => {
-                let ptr = resolve_fast_int(*buf, base, stack) as usize;
-                let off = resolve_fast_int(*offset, base, stack);
+                let ptr = resolve_fast_int(*buf, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                 if off < 0 {
                     return Err(RtError::Io(format!("buf_get_u32 negative offset {off}")));
                 }
                 buffers.get_u32(ptr, off as usize)
             }
             FastExpr::BufGetI64 { buf, offset } => {
-                let ptr = resolve_fast_int(*buf, base, stack) as usize;
-                let off = resolve_fast_int(*offset, base, stack);
+                let ptr = resolve_fast_int(*buf, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                 if off < 0 {
                     return Err(RtError::Io(format!("buf_get_i64 negative offset {off}")));
                 }
                 buffers.get_i64(ptr, off as usize)
             }
             FastExpr::BufGetU8 { buf, offset } => {
-                let ptr = resolve_fast_int(*buf, base, stack) as usize;
-                let off = resolve_fast_int(*offset, base, stack);
+                let ptr = resolve_fast_int(*buf, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                 if off < 0 {
                     return Err(RtError::Io(format!("buf_get_u8 negative offset {off}")));
                 }
                 buffers.get_u8(ptr, off as usize)
             }
             FastExpr::PtrReadU8 { ptr, offset } => {
-                let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
-                let off = resolve_fast_int(*offset, base, stack);
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                 if ptr_base == 0 || off < 0 {
                     return Ok(0);
                 }
@@ -923,8 +923,8 @@ impl LiveRuntime {
                 Ok(i64::from(byte))
             }
             FastExpr::PtrReadI32 { ptr, offset } => {
-                let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
-                let off = resolve_fast_int(*offset, base, stack);
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                 if ptr_base == 0 || off < 0 {
                     return Ok(0);
                 }
@@ -936,8 +936,8 @@ impl LiveRuntime {
                 Ok(i64::from(v))
             }
             FastExpr::PtrReadI64 { ptr, offset } => {
-                let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
-                let off = resolve_fast_int(*offset, base, stack);
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
                 if ptr_base == 0 || off < 0 {
                     return Ok(0);
                 }
@@ -954,12 +954,12 @@ impl LiveRuntime {
             }
             FastExpr::TblHas { tbl_idx, id } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
-                let key = resolve_fast_int(*id, base, stack);
+                let key = resolve_fast_int(*id, base, stack, &prog.cstrings);
                 Ok(i64::from(snap.tables[*tbl_idx].contains_key(&key)))
             }
             FastExpr::TblGet { tbl_idx, id, col } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
-                let key = resolve_fast_int(*id, base, stack);
+                let key = resolve_fast_int(*id, base, stack, &prog.cstrings);
                 Ok(snap.tables[*tbl_idx]
                     .get(&key)
                     .and_then(|row| row.get(*col))
@@ -976,7 +976,7 @@ impl LiveRuntime {
             }
             FastExpr::ArgCount => Ok(self.cli_args.len() as i64),
             FastExpr::ArgLen { index } => {
-                let idx = resolve_fast_int(*index, base, stack);
+                let idx = resolve_fast_int(*index, base, stack, &prog.cstrings);
                 if idx < 0 {
                     return Ok(0);
                 }
@@ -986,7 +986,7 @@ impl LiveRuntime {
                     .map_or(0, |s| s.as_bytes().len() as i64))
             }
             FastExpr::ArgPtr { index } => {
-                let idx = resolve_fast_int(*index, base, stack);
+                let idx = resolve_fast_int(*index, base, stack, &prog.cstrings);
                 if idx < 0 {
                     return Ok(0);
                 }
@@ -1058,11 +1058,16 @@ fn path_watch_stamp(path: &Path) -> Option<SystemTime> {
 }
 
 #[inline]
-fn resolve_fast_int(arg: FastArg, base: usize, stack: &[i64]) -> i64 {
+fn resolve_fast_int(
+    arg: FastArg,
+    base: usize,
+    stack: &[i64],
+    cstrings: &[std::ffi::CString],
+) -> i64 {
     match arg {
         FastArg::Lit(v) => v,
         FastArg::Slot(s) => stack[base + (s as usize)],
-        FastArg::CStr(_) => 0,
+        FastArg::CStr(ci) => cstrings[ci as usize].as_ptr() as usize as i64,
     }
 }
 

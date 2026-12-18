@@ -918,3 +918,77 @@ c_exit 1
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_first_class_strings_and_parenthesized_io_subexpressions() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_str_parens_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext c_write = write (fd:i32, buf:ptr, n:i64) -> i64
+ext c_strlen = strlen (s:ptr) -> i64
+
+# Pure compute io with nested parens in assign, if/elif, while, and for_range -> Cranelift io_jit!
+io calc_native (a, b) -> i64
+acc = add (mul a 3) (sub b 1)
+for_range i 0 (add a 1)
+  if and (ge i 1) (lt i 3)
+    set acc (add acc (mul i 10))
+  elif or (eq i 3) (eq i 4)
+    set acc (add acc 1)
+  end
+end
+j = 0
+while and (lt j b) (lt acc 100)
+  set acc (add acc 2)
+  set j (add j 1)
+end
+id acc
+
+# First-class string literal passed via io_call and bound to a local var
+io write_cstr (s) -> i64
+n = c_strlen s
+c_write 1 s n
+id n
+
+io main ()
+v = io_call calc_native 3 5
+msg = "OK_STR_PARENS:"
+io_call write_cstr msg
+if and (eq v 54) (eq (ptr_read_u8 "Z!" 0) 'Z')
+  io_call write_cstr "PASS\n"
+else
+  io_call write_cstr "FAIL\n"
+end
+id v
+"#;
+    let path = tmp.join("str_parens.ultra");
+    std::fs::write(&path, src).unwrap();
+
+    let chk = Command::new(bin)
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_s = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_s.contains("native:1"),
+        "expected native:1, got: {chk_s} {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let run = Command::new(bin)
+        .args(["run", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let run_s = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && run_s.contains("OK_STR_PARENS:PASS"),
+        "expected OK_STR_PARENS:PASS, got: {run_s} {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -75,10 +75,13 @@ pub fn tokenize_io_line(raw: &str) -> Result<Vec<String>, String> {
                 return Err("unterminated char literal".into());
             }
             tokens.push(s);
+        } else if ch == '(' || ch == ')' {
+            chars.next();
+            tokens.push(ch.to_string());
         } else {
             let mut word = String::new();
             while let Some(&c) = chars.peek() {
-                if c.is_whitespace() {
+                if c.is_whitespace() || c == '(' || c == ')' {
                     break;
                 }
                 word.push(c);
@@ -261,6 +264,66 @@ pub fn parse_io_block(lines: &[(usize, String)]) -> Result<Vec<IoStmt>, ParseErr
     Ok(stmts)
 }
 
+/// Recursively desugars inline parenthesized sub-expressions `(op a b ...)` into flat SSA
+/// temp bindings appended to `pre`, returning a flat token list with no remaining parens.
+fn desugar_parens(
+    toks: &[String],
+    line_no: usize,
+    tmp_counter: &mut usize,
+    pre: &mut Vec<IoStmt>,
+) -> Result<Vec<String>, ParseError> {
+    let mut flat = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i] == ")" {
+            return Err(ParseError {
+                line: line_no,
+                message: "unexpected `)` without matching `(`".into(),
+            });
+        }
+        if toks[i] == "(" {
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < toks.len() && depth > 0 {
+                if toks[j] == "(" {
+                    depth += 1;
+                } else if toks[j] == ")" {
+                    depth -= 1;
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth != 0 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "unclosed `(` in expression".into(),
+                });
+            }
+            if j == i + 1 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "empty `()` sub-expression".into(),
+                });
+            }
+            let inner = desugar_parens(&toks[i + 1..j], line_no, tmp_counter, pre)?;
+            let expr = parse_io_expr(&inner, line_no)?;
+            let tmp = format!("__sub_{}", *tmp_counter);
+            *tmp_counter += 1;
+            pre.push(IoStmt::Let {
+                name: tmp.clone(),
+                expr,
+            });
+            flat.push(tmp);
+            i = j + 1;
+        } else {
+            flat.push(toks[i].clone());
+            i += 1;
+        }
+    }
+    Ok(flat)
+}
+
 fn parse_if_chain(
     cond_toks: &[String],
     line_no: usize,
@@ -269,10 +332,11 @@ fn parse_if_chain(
     tmp_counter: &mut usize,
 ) -> Result<Vec<IoStmt>, ParseError> {
     let mut stmts = Vec::new();
-    let cond = if cond_toks.len() == 1 {
-        parse_io_arg(&cond_toks[0], line_no)?
-    } else if cond_toks.len() == 2 || cond_toks.len() == 3 {
-        let cond_expr = parse_io_expr(cond_toks, line_no)?;
+    let flat_cond = desugar_parens(cond_toks, line_no, tmp_counter, &mut stmts)?;
+    let cond = if flat_cond.len() == 1 {
+        parse_io_arg(&flat_cond[0], line_no)?
+    } else if !flat_cond.is_empty() {
+        let cond_expr = parse_io_expr(&flat_cond, line_no)?;
         let tmp_name = format!("__cond_{}", *tmp_counter);
         *tmp_counter += 1;
         stmts.push(IoStmt::Let {
@@ -283,7 +347,7 @@ fn parse_if_chain(
     } else {
         return Err(ParseError {
             line: line_no,
-            message: "if/elif expects: if <cond> or if <op> <a> [<b>]".into(),
+            message: "if/elif expects a condition expression".into(),
         });
     };
     let (body, term) = parse_io_stmts_until(lines, pos, true, true, tmp_counter)?;
@@ -367,21 +431,36 @@ fn parse_io_stmts_until(
         match if is_assign { "" } else { head } {
             "break" => out.push(IoStmt::Break),
             "while" => {
-                if toks.len() == 2 {
-                    let cond = parse_io_arg(&toks[1], *line_no)?;
+                if toks.len() < 2 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "while expects a condition expression".into(),
+                    });
+                }
+                let mut pre = Vec::new();
+                let flat_cond = desugar_parens(&toks[1..], *line_no, tmp_counter, &mut pre)?;
+                if flat_cond.len() == 1 && pre.is_empty() {
+                    let cond = parse_io_arg(&flat_cond[0], *line_no)?;
                     let (body, _) = parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
                     out.push(IoStmt::While { cond, body });
-                } else if toks.len() == 3 || toks.len() == 4 {
-                    // Inline condition sugar: `while lt i n`, `while ne ch 0`, `while not done`.
-                    let cond_expr = parse_io_expr(&toks[1..], *line_no)?;
+                } else {
+                    let cond_expr = parse_io_expr(&flat_cond, *line_no)?;
                     let tmp_name = format!("__while_{}", *tmp_counter);
                     *tmp_counter += 1;
+                    out.extend(pre.iter().cloned());
                     out.push(IoStmt::Let {
                         name: tmp_name.clone(),
                         expr: cond_expr.clone(),
                     });
                     let (mut body, _) =
                         parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
+                    for p in pre {
+                        if let IoStmt::Let { name, expr } = p {
+                            body.push(IoStmt::Set { name, expr });
+                        } else {
+                            body.push(p);
+                        }
+                    }
                     body.push(IoStmt::Set {
                         name: tmp_name.clone(),
                         expr: cond_expr,
@@ -390,142 +469,154 @@ fn parse_io_stmts_until(
                         cond: IoArg::Var(tmp_name),
                         body,
                     });
-                } else {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "while expects: while <cond> or while <op> <a> [<b>]".into(),
-                    });
                 }
             }
             "if" => {
                 let chain = parse_if_chain(&toks[1..], *line_no, lines, pos, tmp_counter)?;
                 out.extend(chain);
             }
-            "for_range" => {
-                if toks.len() != 4 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "for_range expects: for_range <var> <start> <end>".into(),
-                    });
-                }
-                let var = toks[1].clone();
-                let start = parse_io_arg(&toks[2], *line_no)?;
-                let end = parse_io_arg(&toks[3], *line_no)?;
-                let (body, _) = parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
-                out.push(IoStmt::ForRange {
-                    var,
-                    start,
-                    end,
-                    body,
-                });
-            }
-            "for_tbl" => {
-                if toks.len() != 3 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "for_tbl expects: for_tbl <table_name> <id_var>".into(),
-                    });
-                }
-                let table = toks[1].clone();
-                let id_var = toks[2].clone();
-                let (body, _) = parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
-                out.push(IoStmt::ForTbl {
-                    table,
-                    id_var,
-                    body,
-                });
-            }
-            "buf_set_i32" => {
-                if toks.len() != 4 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "buf_set_i32 expects: buf_set_i32 <buf> <offset> <val>".into(),
-                    });
-                }
-                let buf = parse_io_arg(&toks[1], *line_no)?;
-                let offset = parse_io_arg(&toks[2], *line_no)?;
-                let val = parse_io_arg(&toks[3], *line_no)?;
-                out.push(IoStmt::BufSetI32 { buf, offset, val });
-            }
-            "buf_set_i64" => {
-                if toks.len() != 4 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "buf_set_i64 expects: buf_set_i64 <buf> <offset> <val>".into(),
-                    });
-                }
-                let buf = parse_io_arg(&toks[1], *line_no)?;
-                let offset = parse_io_arg(&toks[2], *line_no)?;
-                let val = parse_io_arg(&toks[3], *line_no)?;
-                out.push(IoStmt::BufSetI64 { buf, offset, val });
-            }
-            "buf_set_u8" => {
-                if toks.len() != 4 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "buf_set_u8 expects: buf_set_u8 <buf> <offset> <val>".into(),
-                    });
-                }
-                let buf = parse_io_arg(&toks[1], *line_no)?;
-                let offset = parse_io_arg(&toks[2], *line_no)?;
-                let val = parse_io_arg(&toks[3], *line_no)?;
-                out.push(IoStmt::BufSetU8 { buf, offset, val });
-            }
-            "ptr_write_u8" => {
-                if toks.len() != 4 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "ptr_write_u8 expects: ptr_write_u8 <ptr> <offset> <val>".into(),
-                    });
-                }
-                let ptr = parse_io_arg(&toks[1], *line_no)?;
-                let offset = parse_io_arg(&toks[2], *line_no)?;
-                let val = parse_io_arg(&toks[3], *line_no)?;
-                out.push(IoStmt::PtrWriteU8 { ptr, offset, val });
-            }
-            "ptr_write_i32" => {
-                if toks.len() != 4 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "ptr_write_i32 expects: ptr_write_i32 <ptr> <offset> <val>".into(),
-                    });
-                }
-                let ptr = parse_io_arg(&toks[1], *line_no)?;
-                let offset = parse_io_arg(&toks[2], *line_no)?;
-                let val = parse_io_arg(&toks[3], *line_no)?;
-                out.push(IoStmt::PtrWriteI32 { ptr, offset, val });
-            }
-            "ptr_write_i64" => {
-                if toks.len() != 4 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "ptr_write_i64 expects: ptr_write_i64 <ptr> <offset> <val>".into(),
-                    });
-                }
-                let ptr = parse_io_arg(&toks[1], *line_no)?;
-                let offset = parse_io_arg(&toks[2], *line_no)?;
-                let val = parse_io_arg(&toks[3], *line_no)?;
-                out.push(IoStmt::PtrWriteI64 { ptr, offset, val });
-            }
-            "set" => {
-                if toks.len() < 3 {
-                    return Err(ParseError {
-                        line: *line_no,
-                        message: "set expects: set <var> <expr...>".into(),
-                    });
-                }
-                let name = toks[1].clone();
-                let expr = parse_io_expr(&toks[2..], *line_no)?;
-                out.push(IoStmt::Set { name, expr });
-            }
             _ => {
-                if is_assign {
-                    let name = toks[0].clone();
-                    let expr = parse_io_expr(&toks[2..], *line_no)?;
-                    out.push(IoStmt::Let { name, expr });
-                } else {
-                    let expr = parse_io_expr(&toks, *line_no)?;
-                    out.push(IoStmt::Expr(expr));
+                let flat = desugar_parens(&toks, *line_no, tmp_counter, &mut out)?;
+                let fhead = flat[0].as_str();
+                let fis_assign = flat.len() >= 3 && flat[1] == "=";
+                match if fis_assign { "" } else { fhead } {
+                    "for_range" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "for_range expects: for_range <var> <start> <end>".into(),
+                            });
+                        }
+                        let var = flat[1].clone();
+                        let start = parse_io_arg(&flat[2], *line_no)?;
+                        let end = parse_io_arg(&flat[3], *line_no)?;
+                        let (body, _) =
+                            parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
+                        out.push(IoStmt::ForRange {
+                            var,
+                            start,
+                            end,
+                            body,
+                        });
+                    }
+                    "for_tbl" => {
+                        if flat.len() != 3 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "for_tbl expects: for_tbl <table_name> <id_var>".into(),
+                            });
+                        }
+                        let table = flat[1].clone();
+                        let id_var = flat[2].clone();
+                        let (body, _) =
+                            parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
+                        out.push(IoStmt::ForTbl {
+                            table,
+                            id_var,
+                            body,
+                        });
+                    }
+                    "buf_set_i32" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "buf_set_i32 expects: buf_set_i32 <buf> <offset> <val>"
+                                    .into(),
+                            });
+                        }
+                        let buf = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::BufSetI32 { buf, offset, val });
+                    }
+                    "buf_set_i64" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "buf_set_i64 expects: buf_set_i64 <buf> <offset> <val>"
+                                    .into(),
+                            });
+                        }
+                        let buf = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::BufSetI64 { buf, offset, val });
+                    }
+                    "buf_set_u8" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "buf_set_u8 expects: buf_set_u8 <buf> <offset> <val>"
+                                    .into(),
+                            });
+                        }
+                        let buf = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::BufSetU8 { buf, offset, val });
+                    }
+                    "ptr_write_u8" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "ptr_write_u8 expects: ptr_write_u8 <ptr> <offset> <val>"
+                                    .into(),
+                            });
+                        }
+                        let ptr = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::PtrWriteU8 { ptr, offset, val });
+                    }
+                    "ptr_write_i32" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message:
+                                    "ptr_write_i32 expects: ptr_write_i32 <ptr> <offset> <val>"
+                                        .into(),
+                            });
+                        }
+                        let ptr = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::PtrWriteI32 { ptr, offset, val });
+                    }
+                    "ptr_write_i64" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message:
+                                    "ptr_write_i64 expects: ptr_write_i64 <ptr> <offset> <val>"
+                                        .into(),
+                            });
+                        }
+                        let ptr = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::PtrWriteI64 { ptr, offset, val });
+                    }
+                    "set" => {
+                        if flat.len() < 3 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "set expects: set <var> <expr...>".into(),
+                            });
+                        }
+                        let name = flat[1].clone();
+                        let expr = parse_io_expr(&flat[2..], *line_no)?;
+                        out.push(IoStmt::Set { name, expr });
+                    }
+                    _ => {
+                        if fis_assign {
+                            let name = flat[0].clone();
+                            let expr = parse_io_expr(&flat[2..], *line_no)?;
+                            out.push(IoStmt::Let { name, expr });
+                        } else {
+                            let expr = parse_io_expr(&flat, *line_no)?;
+                            out.push(IoStmt::Expr(expr));
+                        }
+                    }
                 }
             }
         }

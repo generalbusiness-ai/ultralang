@@ -297,21 +297,10 @@ impl<'a> SlotCompiler<'a> {
         }
     }
 
-    fn resolve_int_arg(&self, arg: &IoArg) -> Result<FastArg, RtError> {
-        match arg {
-            IoArg::Lit(v) => Ok(FastArg::Lit(*v)),
-            IoArg::Var(name) => {
-                let s = self
-                    .slots
-                    .get(name)
-                    .copied()
-                    .ok_or_else(|| RtError::Io(format!("undefined io var `{name}`")))?;
-                Ok(FastArg::Slot(s))
-            }
-            IoArg::Str(_) => Err(RtError::Io(
-                "string literal only valid as direct `ext` argument".into(),
-            )),
-        }
+    fn resolve_int_arg(&mut self, arg: &IoArg) -> Result<FastArg, RtError> {
+        // String literals are interned into the module's CString table so they can be passed
+        // freely to `io_call`, bound to local vars, or inspected with `ptr_read_u8`.
+        self.resolve_arg(arg)
     }
 
     fn compile_stmts(&mut self, stmts: &[IoStmt]) -> Result<Vec<FastStmt>, RtError> {
