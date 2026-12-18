@@ -69,7 +69,10 @@ Every major v0.3 feature came directly from watching agents trip:
 | Variadic C functions (`fcntl`, `printf`) crashed on Apple Silicon ARM64 ABI | Explicit non-variadic FFI contract (`poll`, `read`, `write`, `fopen`, `popen`) enforced and documented in `ultra spec` |
 | Agents wasted tokens on temp vars for every branch/loop and manual ASCII codes | Inline `if`/`elif`/`else` and `while` comparisons (`if eq a '/'`), char (`'\n'`) & hex (`0xFF`) literals, keyword-safe local names |
 | Byte-by-byte workarounds for binary/text buffers and C structs | `buf_set_u8`/`buf_get_u8`, `buf_set_i64`/`buf_get_i64`, and native `ptr_read_i32`/`ptr_read_i64` |
-| Need to ship programs without carrying the dev CLI | Standalone native executables via `ultra build <file\|dir> [-o <exe>]` |
+| Need to ship programs without carrying the dev CLI | Standalone native executables via `ultra build <file\|dir> [-o <exe>]` (with clean stdout/stderr — zero runtime banner noise) |
+| Building drop-in Unix CLIs & TCP daemons needed `argv` and raw heap pointer writes | Built-in `arg_count`/`arg_len`/`arg_ptr` plus Cranelift-native `ptr_write_u8`/`ptr_write_i32`/`ptr_write_i64` |
+| Agents hit verbose temp bindings and string-copy boilerplate across `fn`, `tx`, and `io` | First-class string literals everywhere in `io` plus inline parenthesized sub-expressions `(op a b)` across `fn`, `tx`, and `io` (preserving identical BLAKE3 hashes) |
+| Concurrent multi-agent edits silently overwrote colliding symbols or mis-invoked `io`/`fn`/`tx` | Multi-file duplicate `fn`/`tx`/`inv`/`io` rejection naming the colliding file, named-column `col_implies_no_rel` invariants, and smart diagnostic hints (`declared under alias`, `use io_call`/`call`/`step`, `tx`-only op hints) |
 
 ### 4. Real workloads drove JIT speed and checker soundness
 
@@ -99,9 +102,25 @@ Every major v0.3 feature came directly from watching agents trip:
 
 ## Examples
 
-- `examples/galaga` — 3-agent live-evolved SDL2 arcade shooter with synthesized SFX and chiptune
-- `examples/harness` — 4-agent live-swappable CLI coding harness with HTTP tool loop and wake-inbox handoffs
+### Live-Evolved Interactive Games & Creative Apps (SDL2 + Synth Audio)
+- `examples/galaga` — 3-agent live-evolved SDL2 arcade shooter with homing plasma missiles, synthesized SFX, and chiptune
 - `examples/doomlike` — *ULTRA // BELOW* raycasting FPS in `.ultra` + SDL2
+- `examples/tetris` — Live-swappable SDL2 Tetris with SRS wall-kicks, ghost piece, hold, 7-bag, and synthesized SFX (`test_tetris.sh`)
+- `examples/snake` — Live-swappable Neon Snake with wrap/wall modes, speed progression, and SFX (`test_snake.sh`)
+- `examples/breakout` — Live-swappable Neon Breakout with multiball, powerups, and brick waves (`test_breakout.sh`)
+- `examples/life_studio` — Live-swappable 80×60 Cranelift-JIT cellular automata studio (Conway, HighLife, Brian's Brain, Day & Night, mouse painting; `test_life.sh`)
+- `examples/asteroids` — Live-swappable SDL2 vector-wireframe Asteroids with 32-step fixed-point trig, rock splitting, and hyperspace (`test_asteroids.sh`)
+- `examples/synth_seq` — Live-swappable 16-step polyphonic chiptune drum machine & synthesizer sequencer with live waveform oscilloscope (`test_synth.sh`)
+
+### Drop-In Unix CLIs & Network Services (Standalone Binaries + Formal Invariants)
+- `examples/harness` — 4-agent live-swappable CLI coding harness with HTTP tool loop and wake-inbox handoffs
+- `examples/redis` — Drop-in RESP2 Redis server (Strings, Lists, Hashes, Sets, multi-DB `SELECT`, ms TTL, globs, `WRONGTYPE`, 32-client `poll` + pipelining, `--port`/`--bind`; `test_redis.py`)
+- `examples/ultragrep` — 100% drop-in POSIX/GNU `grep` standalone binary (BRE/ERE + Cranelift-native `-F`, recursive walk, exit `0`/`1`/`2`; 61 differential tests byte-for-byte vs `/usr/bin/grep`, `test_ultragrep.py`)
+- `examples/ultrawc` — 100% drop-in POSIX/macOS `wc` standalone binary (Cranelift-native streaming scanner, `-l/-w/-c/-m/-L`, stdin/multi-file totals; 65 differential tests byte-for-byte vs `/usr/bin/wc`, `test_ultrawc.py`)
+- `examples/http_server` — Drop-in HTTP/1.1 static + REST server with Keep-Alive, `/health`, and Prometheus `/metrics` (`test_http.py`)
+- `examples/chat_server` — Drop-in RFC 1459/2812 IRC server (`--port 6667`, 32 concurrent clients, proving RFD0001's 8 `no_ghost_member` / `unreg_no_channels` invariants live; `test_irc.py`)
+- `examples/task_queue` — 32-client TCP job queue proving 10 relational invariants (`no_dangling`, `col_implies_no_rel`, `count_eq`; `test_tq.py`)
+- `examples/rate_limiter` — Live-swappable HTTP/1.1 token-bucket rate-limiter sidecar (`POST /check`, `PUT/DELETE /limits`, `429 Retry-After`, Prometheus `/metrics`, model-checked bucket invariants; `test_rl.py`)
 
 ## Quickstart & Development
 
