@@ -3866,3 +3866,145 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v032_portable_crc32_and_sha256() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v032_crypto_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+io hash_helper (buf)
+  # Returned bytes handle must survive frame-scoped arena reclamation!
+  mem_sha256 buf
+
+io main ()
+  # 1. IEEE 802.3 CRC-32 vectors: empty, "123456789" == 0xCBF43926, streaming, bytes handle, >128B
+  c_empty = mem_crc32 ""
+  c_vec = mem_crc32 "123456789"
+  c_stream = mem_crc32 "56789" (mem_crc32 "1234")
+  b_all = bytes_new 16
+  bytes_push b_all "123456789"
+  c_buf = mem_crc32 b_all
+  b_p1 = bytes_new 8
+  bytes_push b_p1 "1234"
+  b_p2 = bytes_new 8
+  bytes_push b_p2 "56789"
+  c_p1 = mem_crc32 b_p1
+  c_buf_stream = mem_crc32 (bytes_ptr b_p2) (bytes_len b_p2) c_p1
+
+  b_long = bytes_new 160
+  for i 0 130
+    bytes_push_u8 b_long 'a'
+  end
+  c_long = mem_crc32 b_long
+  c_long_part = mem_crc32 (bytes_ptr b_long) 65 0
+  c_long_stream = mem_crc32 ((bytes_ptr b_long) + 65) 65 c_long_part
+
+  crc_ok = (c_empty == 0) && (c_vec == 3421780262) && (c_stream == 3421780262) && (c_buf == 3421780262) && (c_buf_stream == 3421780262) && (c_long == 1594272290) && (c_long_stream == 1594272290)
+
+  # 2. FIPS 180-4 SHA-256 vectors: empty, "abc", 56-byte NIST, 130-byte multi-block, bytes handle + helper return
+  h_empty = mem_sha256 ""
+  h_abc = mem_sha256 "abc"
+  h_56 = mem_sha256 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+  h_long = mem_sha256 b_long
+  h_long_ptr = mem_sha256 (bytes_ptr b_long) (bytes_len b_long)
+
+  b_abc = bytes_new 8
+  bytes_push b_abc "abc"
+  h_helper = hash_helper b_abc
+
+  sha_ok = (bytes_len h_empty == 64) && (str_eq (bytes_ptr h_empty) (bytes_len h_empty) "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") != 0
+  sha_ok = sha_ok && (str_eq (bytes_ptr h_abc) (bytes_len h_abc) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 0
+  sha_ok = sha_ok && (str_eq (bytes_ptr h_56) (bytes_len h_56) "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") != 0
+  sha_ok = sha_ok && (str_eq (bytes_ptr h_long) (bytes_len h_long) "1e3c4f4750c8c29bbfa9ced317788176b156d342e57f7777f62fd7221a44312f") != 0
+  sha_ok = sha_ok && (str_eq (bytes_ptr h_long_ptr) (bytes_len h_long_ptr) "1e3c4f4750c8c29bbfa9ced317788176b156d342e57f7777f62fd7221a44312f") != 0
+  sha_ok = sha_ok && (str_eq (bytes_ptr h_helper) (bytes_len h_helper) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 0
+
+  ok = crc_ok && sha_ok
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let src_path = tmp.join("crypto.ultra");
+    let exe_path = tmp.join("crypto_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. `ultra check`
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip (pull from AOT exe -> re-check -> re-run)
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "pulled re-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -595,6 +595,8 @@ fn desugar_infix(
                 | "dir_create"
                 | "path_remove"
                 | "env_get"
+                | "mem_crc32"
+                | "mem_sha256"
         )
         && infix_op(&toks[1]).is_none()
         && !matches!(parse_io_arg(&toks[1], line_no), Ok(IoArg::Str(_)))
@@ -2597,6 +2599,78 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 Err(ParseError {
                     line: line_no,
                     message: "mem_hash expects: mem_hash <ptr> <len>".into(),
+                })
+            }
+        }
+        "mem_crc32" => {
+            if toks.len() == 2 {
+                let p = parse_io_arg(&toks[1], line_no)?;
+                let IoArg::Str(ref s) = p else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "mem_crc32 expects: mem_crc32 <\"lit\"|buf> [seed] OR mem_crc32 <ptr> <len> [seed]"
+                            .into(),
+                    });
+                };
+                let l = IoArg::Lit(s.len() as i64);
+                Ok(IoExpr::MemCrc32 {
+                    ptr: p,
+                    len: l,
+                    seed: IoArg::Lit(0),
+                })
+            } else if toks.len() == 3 {
+                let a1 = parse_io_arg(&toks[1], line_no)?;
+                let a2 = parse_io_arg(&toks[2], line_no)?;
+                if let IoArg::Str(ref s) = a1 {
+                    let l = IoArg::Lit(s.len() as i64);
+                    Ok(IoExpr::MemCrc32 {
+                        ptr: a1,
+                        len: l,
+                        seed: a2,
+                    })
+                } else {
+                    Ok(IoExpr::MemCrc32 {
+                        ptr: a1,
+                        len: a2,
+                        seed: IoArg::Lit(0),
+                    })
+                }
+            } else if toks.len() == 4 {
+                Ok(IoExpr::MemCrc32 {
+                    ptr: parse_io_arg(&toks[1], line_no)?,
+                    len: parse_io_arg(&toks[2], line_no)?,
+                    seed: parse_io_arg(&toks[3], line_no)?,
+                })
+            } else {
+                Err(ParseError {
+                    line: line_no,
+                    message: "mem_crc32 expects: mem_crc32 <\"lit\"|buf> [seed] OR mem_crc32 <ptr> <len> [seed]"
+                        .into(),
+                })
+            }
+        }
+        "mem_sha256" => {
+            if toks.len() == 2 {
+                let p = parse_io_arg(&toks[1], line_no)?;
+                let IoArg::Str(ref s) = p else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "mem_sha256 expects: mem_sha256 <\"lit\"|buf> OR mem_sha256 <ptr> <len>"
+                            .into(),
+                    });
+                };
+                let l = IoArg::Lit(s.len() as i64);
+                Ok(IoExpr::MemSha256 { ptr: p, len: l })
+            } else if toks.len() == 3 {
+                Ok(IoExpr::MemSha256 {
+                    ptr: parse_io_arg(&toks[1], line_no)?,
+                    len: parse_io_arg(&toks[2], line_no)?,
+                })
+            } else {
+                Err(ParseError {
+                    line: line_no,
+                    message: "mem_sha256 expects: mem_sha256 <\"lit\"|buf> OR mem_sha256 <ptr> <len>"
+                        .into(),
                 })
             }
         }

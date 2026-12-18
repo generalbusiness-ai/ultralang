@@ -515,6 +515,10 @@ pub enum IoExpr {
     MemFindClass { ptr: IoArg, len: IoArg, lut: String },
     /// Fast native 64-bit hash of `ptr[0..len]`.
     MemHash { ptr: IoArg, len: IoArg },
+    /// IEEE 802.3 CRC-32 of `ptr[0..len]` with optional `seed` (low 32 bits of i64).
+    MemCrc32 { ptr: IoArg, len: IoArg, seed: IoArg },
+    /// FIPS 180-4 SHA-256 of `ptr[0..len]`, returning a frame-reclaimed 64-byte lowercase hex `bytes` handle.
+    MemSha256 { ptr: IoArg, len: IoArg },
     /// Safe auto-growing byte builder (`bytes_new cap` -> handle; frame-reclaimed unless returned).
     BytesNew { cap: IoArg },
     /// Current backing byte pointer of a `bytes` builder (valid until next push/clear).
@@ -1620,6 +1624,7 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 | IoExpr::EnvGet { .. }
                 | IoExpr::ReCompile { .. }
                 | IoExpr::IoReadAll { .. }
+                | IoExpr::MemSha256 { .. }
         )
     }
 

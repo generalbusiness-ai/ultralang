@@ -1,0 +1,1204 @@
+# examples/ultraproxy/main.ultra — 100% pure ext:0 portable concurrent multi-client io_poll
+# HTTP/1.1 Reverse Proxy & Round-Robin Load Balancer with Health Failover.
+#
+# CLI:
+#   ultraproxy [--listen <port>] --backend <host:port> [--backend <host:port> ...] [--max-reqs <N>]
+#   Default: --listen 8080 (0 binds an ephemeral OS port)
+#   Prints "LISTENING <port>\n" to stdout immediately after binding.
+#
+# Built-in endpoint:
+#   GET /__proxy_stats -> 200 application/json
+#     {"requests":<n>,"errors":<e>,"backends":<b>,"active_conns":<c>}
+
+io write_nb (fd, ptr, len) -> i64
+  if len <= 0
+    return 0
+  end
+  w = io_write fd ptr len
+  if w == len
+    return w
+  end
+  if w > 0 && w < len
+    io_set_nonblock fd 0
+    w2 = io_write fd (ptr + w) (len - w)
+    io_set_nonblock fd 1
+    if w2 < 0
+      return -1
+    end
+    return w + w2
+  end
+  io_set_nonblock fd 0
+  w2 = io_write fd ptr len
+  io_set_nonblock fd 1
+  w2
+
+io poll_add (cfg:ProxyCfg, ct:ConnTable, fd, kind, slot)
+  pidx = vec_len cfg.poll_fds
+  vec_push cfg.poll_fds fd
+  vec_push cfg.fd_kind kind
+  vec_push cfg.fd_slot slot
+  if kind == 1
+    vec_set ct.c_pidx slot pidx
+  elif kind == 2
+    vec_set ct.u_pidx slot pidx
+  end
+
+io poll_remove (cfg:ProxyCfg, ct:ConnTable, pidx)
+  last = vec_len cfg.poll_fds - 1
+  if pidx < 0 || pidx > last
+    return
+  end
+  rm_kind = vec_get cfg.fd_kind pidx
+  rm_slot = vec_get cfg.fd_slot pidx
+  if rm_kind == 1
+    vec_set ct.c_pidx rm_slot -1
+  elif rm_kind == 2
+    vec_set ct.u_pidx rm_slot -1
+  end
+  if pidx != last
+    mv_fd = vec_get cfg.poll_fds last
+    mv_kind = vec_get cfg.fd_kind last
+    mv_slot = vec_get cfg.fd_slot last
+    vec_set cfg.poll_fds pidx mv_fd
+    vec_set cfg.fd_kind pidx mv_kind
+    vec_set cfg.fd_slot pidx mv_slot
+    if mv_kind == 1
+      vec_set ct.c_pidx mv_slot pidx
+    elif mv_kind == 2
+      vec_set ct.u_pidx mv_slot pidx
+    end
+  end
+  vec_trunc cfg.poll_fds last
+  vec_trunc cfg.fd_kind last
+  vec_trunc cfg.fd_slot last
+
+io detach_upstream (cfg:ProxyCfg, ct:ConnTable, s, pool_reuse)
+  ufd = vec_get ct.ufd s
+  if ufd < 0
+    return
+  end
+  pidx = vec_get ct.u_pidx s
+  if pidx >= 0
+    poll_remove cfg ct pidx
+  end
+  vec_set ct.ufd s -1
+  if pool_reuse != 0
+    b = vec_get ct.up_be s
+    pool = vec_get cfg.be_pool b
+    if vec_len pool < 32
+      vec_push pool ufd
+      return
+    end
+  end
+  io_close ufd
+
+io close_slot (cfg:ProxyCfg, ct:ConnTable, s)
+  cfd = vec_get ct.cfd s
+  if cfd < 0
+    return
+  end
+  if vec_get ct.state s == 1
+    detach_upstream cfg ct s 0
+    cfg.in_flight -= 1
+  end
+  cpidx = vec_get ct.c_pidx s
+  if cpidx >= 0
+    poll_remove cfg ct cpidx
+  end
+  io_close cfd
+  vec_set ct.cfd s -1
+  vec_set ct.state s 0
+  vec_set ct.client_eof s 0
+  cb = vec_get ct.cbuf s
+  ub = vec_get ct.ubuf s
+  fw = vec_get ct.fwd s
+  if cb != 0
+    bytes_clear cb
+  end
+  if ub != 0
+    bytes_clear ub
+  end
+  if fw != 0
+    bytes_clear fw
+  end
+  vec_push ct.free_slots s
+  cfg.active_conns -= 1
+  CLOSE_CONN
+
+io send_error (cfd, resp, code, is_head, keep_alive) -> i64
+  bytes_clear resp
+  blen = 22
+  match code
+    400 => bytes_push resp "HTTP/1.1 400 Bad Request\r\n"
+    405 => bytes_push resp "HTTP/1.1 405 Method Not Allowed\r\n"
+    413 => bytes_push resp "HTTP/1.1 413 Payload Too Large\r\n"
+    502 => bytes_push resp "HTTP/1.1 502 Bad Gateway\r\n"
+    _ => bytes_push resp "HTTP/1.1 500 Internal Server Error\r\n"
+  end
+  match code
+    400 => blen = 12
+    405 => blen = 19
+    413 => blen = 18
+    502 => blen = 12
+    _ => blen = 22
+  end
+  bytes_push resp "Content-Type: text/plain; charset=utf-8\r\nContent-Length: "
+  bytes_push_i64 resp blen
+  if keep_alive != 0
+    bytes_push resp "\r\nConnection: keep-alive\r\n\r\n"
+  else
+    bytes_push resp "\r\nConnection: close\r\n\r\n"
+  end
+  if is_head == 0
+    match code
+      400 => bytes_push resp "Bad Request\n"
+      405 => bytes_push resp "Method Not Allowed\n"
+      413 => bytes_push resp "Payload Too Large\n"
+      502 => bytes_push resp "Bad Gateway\n"
+      _ => bytes_push resp "Internal Server Error\n"
+    end
+  end
+  write_nb cfd (bytes_ptr resp) (bytes_len resp)
+
+io serve_stats (cfd, cfg:ProxyCfg, is_head, keep_alive) -> i64
+  body = cfg.tmp_shift
+  bytes_clear body
+  bytes_push body "{\"requests\":"
+  bytes_push_i64 body cfg.total_reqs
+  bytes_push body ",\"errors\":"
+  bytes_push_i64 body cfg.total_errors
+  bytes_push body ",\"backends\":"
+  bytes_push_i64 body cfg.num_backends
+  bytes_push body ",\"active_conns\":"
+  bytes_push_i64 body cfg.active_conns
+  bytes_push_u8 body '}'
+  resp = cfg.resp
+  bytes_clear resp
+  bytes_push resp "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+  bytes_push_i64 resp (bytes_len body)
+  if keep_alive != 0
+    bytes_push resp "\r\nConnection: keep-alive\r\n\r\n"
+  else
+    bytes_push resp "\r\nConnection: close\r\n\r\n"
+  end
+  if is_head == 0
+    bytes_push resp body
+  end
+  write_nb cfd (bytes_ptr resp) (bytes_len resp)
+
+io contains_chunked (vp, vl) -> i64
+  i = 0
+  while i + 7 <= vl
+    if mem_cmp_ci (vp + i) 7 "chunked" == 0
+      return 1
+    end
+    i += 1
+  end
+  0
+
+io chunked_complete (bp, blen) -> i64
+  pos = 0
+  while pos < blen
+    eol = mem_find (bp + pos) (blen - pos) "\r\n"
+    if eol < 0
+      return -1
+    end
+    sz = 0
+    k = 0
+    have_hex = 0
+    while k < eol
+      c = ptr_read_u8 (bp + pos) k
+      if c == ';'
+        break
+      end
+      if c >= '0' && c <= '9'
+        sz = sz * 16 + (c - '0')
+        have_hex = 1
+      elif c >= 'a' && c <= 'f'
+        sz = sz * 16 + (c - 'a' + 10)
+        have_hex = 1
+      elif c >= 'A' && c <= 'F'
+        sz = sz * 16 + (c - 'A' + 10)
+        have_hex = 1
+      elif c == ' ' || c == '\t'
+        have_hex = have_hex
+      else
+        return -2
+      end
+      k += 1
+    end
+    if have_hex == 0
+      return -2
+    end
+    pos += eol + 2
+    if sz == 0
+      if pos + 2 <= blen && ptr_read_u8 bp pos == '\r' && ptr_read_u8 bp (pos + 1) == '\n'
+        return pos + 2
+      end
+      tr = mem_find (bp + pos) (blen - pos) "\r\n\r\n"
+      if tr >= 0
+        return pos + tr + 4
+      end
+      return -1
+    end
+    if pos + sz + 2 > blen
+      return -1
+    end
+    pos += sz + 2
+  end
+  -1
+
+io dispatch_upstream (cfg:ProxyCfg, ct:ConnTable, s) -> i64
+  fwd = vec_get ct.fwd s
+  fwd_p = bytes_ptr fwd
+  fwd_l = bytes_len fwd
+  ubuf = vec_get ct.ubuf s
+  start_b = vec_get ct.be_start s
+  nb = cfg.num_backends
+
+  while vec_get ct.be_tried s < nb
+    tried = vec_get ct.be_tried s
+    b = (start_b + tried) % nb
+    pool = vec_get cfg.be_pool b
+    ufd = -1
+    reused = 0
+
+    # 1. Try reusing an idle pooled keep-alive connection for backend b
+    while vec_len pool > 0
+      cand = vec_pop pool
+      # Non-blocking probe: idle healthy socket returns -2 (EAGAIN); EOF/err/stale data -> discard
+      probe = io_read cand cfg.rbuf 1
+      if probe != -2
+        io_close cand
+        continue
+      end
+      w = write_nb cand fwd_p fwd_l
+      if w == fwd_l
+        ufd = cand
+        reused = 1
+        break
+      end
+      io_close cand
+    end
+
+    # 2. Otherwise open a fresh TCP connection to backend b
+    if ufd < 0
+      hp = vec_get cfg.be_host_p b
+      hl = vec_get cfg.be_host_l b
+      bport = vec_get cfg.be_port b
+      ufd = tcp_connect hp hl bport
+      if ufd < 0
+        vec_set ct.be_tried s (tried + 1)
+        continue
+      end
+      if io_set_nonblock ufd 1 < 0
+        io_close ufd
+        vec_set ct.be_tried s (tried + 1)
+        continue
+      end
+      w = write_nb ufd fwd_p fwd_l
+      if w != fwd_l
+        io_close ufd
+        vec_set ct.be_tried s (tried + 1)
+        continue
+      end
+      reused = 0
+    end
+
+    # 3. Attach upstream fd to slot s and register in io_poll
+    bytes_clear ubuf
+    vec_set ct.up_hdr_parsed s 0
+    vec_set ct.up_hdr_end s -1
+    vec_set ct.up_cl s -1
+    vec_set ct.up_chunked s 0
+    vec_set ct.up_close s 0
+    vec_set ct.up_status s 0
+    vec_set ct.up_be s b
+    vec_set ct.up_reused s reused
+    vec_set ct.ufd s ufd
+    poll_add cfg ct ufd 2 s
+    return 1
+  end
+  0
+
+io try_dispatch_client (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf)
+  while vec_get ct.state s == 0
+    cfd = vec_get ct.cfd s
+    if cfd < 0
+      return
+    end
+    cbuf = vec_get ct.cbuf s
+    blen = bytes_len cbuf
+    if blen == 0
+      if vec_get ct.client_eof s != 0
+        close_slot cfg ct s
+      end
+      return
+    end
+    if cfg.max_reqs > 0 && cfg.total_reqs >= cfg.max_reqs
+      close_slot cfg ct s
+      return
+    end
+    bp = bytes_ptr cbuf
+
+    # 1. Check for "\r\n\r\n" header terminator
+    hdr_end = -1
+    if blen >= 4
+      hdr_end = mem_find bp blen "\r\n\r\n"
+    end
+    if hdr_end < 0
+      if blen >= max_req_buf
+        send_error cfd cfg.resp 413 0 0
+        close_slot cfg ct s
+        return
+      end
+      if vec_get ct.client_eof s != 0
+        close_slot cfg ct s
+      end
+      return
+    end
+
+    # 2. Parse request line: METHOD SP TARGET SP VERSION
+    line_end = mem_find bp hdr_end "\r\n"
+    if line_end < 0
+      line_end = hdr_end
+    end
+    sp1 = mem_find_u8 bp line_end ' '
+    if sp1 <= 0
+      send_error cfd cfg.resp 400 0 0
+      close_slot cfg ct s
+      return
+    end
+    meth_p = bp
+    meth_l = sp1
+    t_rem_p = bp + sp1 + 1
+    t_rem_l = line_end - sp1 - 1
+    sp2 = mem_find_u8 t_rem_p t_rem_l ' '
+    if sp2 <= 0
+      send_error cfd cfg.resp 400 0 0
+      close_slot cfg ct s
+      return
+    end
+    target_p = t_rem_p
+    target_l = sp2
+    ver_p = t_rem_p + sp2 + 1
+    ver_l = t_rem_l - sp2 - 1
+    keep_alive = if str_eq ver_p ver_l "HTTP/1.0" then 0 else 1 end
+    is_head = if str_eq meth_p meth_l "HEAD" then 1 else 0 end
+    is_get = if str_eq meth_p meth_l "GET" then 1 else 0 end
+
+    # 3. Scan headers for Content-Length, Connection, Host
+    content_len = 0
+    has_host = 0
+    pos = line_end + 2
+    while pos < hdr_end
+      nl = mem_find_u8 (bp + pos) (hdr_end - pos) '\n'
+      hl = if nl < 0 then hdr_end - pos else nl end
+      if hl > 0 && ptr_read_u8 (bp + pos) (hl - 1) == '\r'
+        hl -= 1
+      end
+      col = mem_find_u8 (bp + pos) hl ':'
+      if col > 0
+        np = bp + pos
+        nl_len = col
+        vp = bp + pos + col + 1
+        vl = hl - col - 1
+        while vl > 0 && (ptr_read_u8 vp 0 == ' ' || ptr_read_u8 vp 0 == '\t')
+          vp += 1
+          vl -= 1
+        end
+        while vl > 0 && (ptr_read_u8 vp (vl - 1) == ' ' || ptr_read_u8 vp (vl - 1) == '\t')
+          vl -= 1
+        end
+        if mem_cmp_ci np nl_len "content-length" == 0
+          content_len = parse_i64 vp vl
+        elif mem_cmp_ci np nl_len "connection" == 0
+          if mem_cmp_ci vp vl "close" == 0
+            keep_alive = 0
+          elif mem_cmp_ci vp vl "keep-alive" == 0
+            keep_alive = 1
+          end
+        elif mem_cmp_ci np nl_len "host" == 0
+          has_host = 1
+        end
+      end
+      if nl < 0
+        break
+      end
+      pos += nl + 1
+    end
+    if content_len < 0
+      send_error cfd cfg.resp 400 0 0
+      close_slot cfg ct s
+      return
+    end
+    body_start = hdr_end + 4
+    req_total = body_start + content_len
+    if req_total > max_req_buf
+      send_error cfd cfg.resp 413 0 0
+      close_slot cfg ct s
+      return
+    end
+
+    # 4. Wait for full body if incomplete
+    if blen < req_total
+      if vec_get ct.client_eof s != 0
+        close_slot cfg ct s
+      end
+      return
+    end
+
+    # 5. Enforce --max-reqs graceful close on final request
+    if cfg.max_reqs > 0 && cfg.total_reqs + 1 >= cfg.max_reqs
+      keep_alive = 0
+    end
+
+    # 6. Check built-in /__proxy_stats endpoint
+    path_l = target_l
+    qpos = mem_find_u8 target_p target_l '?'
+    if qpos >= 0
+      path_l = qpos
+    end
+    if str_eq target_p path_l "/__proxy_stats"
+      cfg.total_reqs += 1
+      wr = 0
+      if is_get != 0 || is_head != 0
+        SERVE_STATS
+        wr = serve_stats cfd cfg is_head keep_alive
+      else
+        wr = send_error cfd cfg.resp 405 0 keep_alive
+      end
+      # Compact consumed request out of cbuf
+      if req_total == blen
+        bytes_clear cbuf
+      else
+        tmp = cfg.tmp_shift
+        bytes_clear tmp
+        bytes_push tmp (bp + req_total) (blen - req_total)
+        bytes_clear cbuf
+        bytes_push cbuf tmp
+      end
+      if wr < 0 || keep_alive == 0
+        close_slot cfg ct s
+        return
+      end
+      continue
+    end
+
+    # 7. Build forwarded HTTP/1.1 request into slot fwd buffer
+    fwd = vec_get ct.fwd s
+    bytes_clear fwd
+    bytes_push fwd meth_p meth_l
+    bytes_push_u8 fwd ' '
+    bytes_push fwd target_p target_l
+    bytes_push fwd " HTTP/1.1\r\n"
+    pos = line_end + 2
+    while pos < hdr_end
+      nl = mem_find_u8 (bp + pos) (hdr_end - pos) '\n'
+      hl = if nl < 0 then hdr_end - pos else nl end
+      if hl > 0 && ptr_read_u8 (bp + pos) (hl - 1) == '\r'
+        hl -= 1
+      end
+      col = mem_find_u8 (bp + pos) hl ':'
+      skip_hdr = 0
+      if col > 0
+        np = bp + pos
+        if mem_cmp_ci np col "connection" == 0 || mem_cmp_ci np col "keep-alive" == 0 || mem_cmp_ci np col "proxy-connection" == 0
+          skip_hdr = 1
+        end
+      end
+      if skip_hdr == 0 && hl > 0
+        bytes_push fwd (bp + pos) hl
+        bytes_push fwd "\r\n"
+      end
+      if nl < 0
+        break
+      end
+      pos += nl + 1
+    end
+    if has_host == 0
+      bytes_push fwd "Host: 127.0.0.1\r\n"
+    end
+    bytes_push fwd "X-Forwarded-For: 127.0.0.1\r\nVia: 1.1 ultraproxy\r\nConnection: keep-alive\r\n\r\n"
+    if content_len > 0
+      bytes_push fwd (bp + body_start) content_len
+    end
+
+    # Compact consumed request out of cbuf
+    if req_total == blen
+      bytes_clear cbuf
+    else
+      tmp = cfg.tmp_shift
+      bytes_clear tmp
+      bytes_push tmp (bp + req_total) (blen - req_total)
+      bytes_clear cbuf
+      bytes_push cbuf tmp
+    end
+
+    # 8. Dispatch to upstream backend pool (round-robin + automatic failover)
+    cfg.total_reqs += 1
+    vec_set ct.keep_alive s keep_alive
+    vec_set ct.is_head s is_head
+    vec_set ct.be_start s (cfg.rr_next % cfg.num_backends)
+    cfg.rr_next += 1
+    vec_set ct.be_tried s 0
+
+    ok = dispatch_upstream cfg ct s
+    if ok == 1
+      vec_set ct.state s 1
+      cfg.in_flight += 1
+      return
+    end
+
+    # All backends unreachable -> 502 Bad Gateway
+    cfg.total_errors += 1
+    PROXY_BAD_GATEWAY
+    wr = send_error cfd cfg.resp 502 is_head keep_alive
+    if wr < 0 || keep_alive == 0
+      close_slot cfg ct s
+      return
+    end
+  end
+
+io forward_upstream_response (cfg:ProxyCfg, ct:ConnTable, s, body_off, body_len, no_body, keep_alive) -> i64
+  cfd = vec_get ct.cfd s
+  ubuf = vec_get ct.ubuf s
+  up = bytes_ptr ubuf
+  hdr_end = vec_get ct.up_hdr_end s
+  up_cl = vec_get ct.up_cl s
+  up_chunked = vec_get ct.up_chunked s
+  is_head = vec_get ct.is_head s
+
+  resp = cfg.resp
+  bytes_clear resp
+
+  # Status line
+  line_end = mem_find up hdr_end "\r\n"
+  if line_end < 0
+    line_end = hdr_end
+  end
+  if line_end >= 8 && mem_eq up "HTTP/1.0" 8 && keep_alive != 0
+    bytes_push resp "HTTP/1.1"
+    bytes_push resp (up + 8) (line_end - 8)
+    bytes_push resp "\r\n"
+  else
+    bytes_push resp up line_end
+    bytes_push resp "\r\n"
+  end
+
+  # Forward all non-hop-by-hop upstream headers
+  pos = line_end + 2
+  while pos < hdr_end
+    nl = mem_find_u8 (up + pos) (hdr_end - pos) '\n'
+    hl = if nl < 0 then hdr_end - pos else nl end
+    if hl > 0 && ptr_read_u8 (up + pos) (hl - 1) == '\r'
+      hl -= 1
+    end
+    col = mem_find_u8 (up + pos) hl ':'
+    skip_hdr = 0
+    if col > 0
+      np = up + pos
+      if mem_cmp_ci np col "connection" == 0 || mem_cmp_ci np col "keep-alive" == 0 || mem_cmp_ci np col "proxy-connection" == 0
+        skip_hdr = 1
+      end
+    end
+    if skip_hdr == 0 && hl > 0
+      bytes_push resp (up + pos) hl
+      bytes_push resp "\r\n"
+    end
+    if nl < 0
+      break
+    end
+    pos += nl + 1
+  end
+
+  # Synthesize Content-Length when upstream used close-delimited framing
+  if up_cl < 0 && up_chunked == 0 && no_body == 0
+    bytes_push resp "Content-Length: "
+    bytes_push_i64 resp body_len
+    bytes_push resp "\r\n"
+  end
+
+  if keep_alive != 0
+    bytes_push resp "Connection: keep-alive\r\n\r\n"
+  else
+    bytes_push resp "Connection: close\r\n\r\n"
+  end
+
+  if is_head != 0 || body_len <= 0
+    return write_nb cfd (bytes_ptr resp) (bytes_len resp)
+  end
+  if body_len <= 65536
+    bytes_push resp (up + body_off) body_len
+    return write_nb cfd (bytes_ptr resp) (bytes_len resp)
+  end
+  w1 = write_nb cfd (bytes_ptr resp) (bytes_len resp)
+  if w1 < 0
+    return -1
+  end
+  write_nb cfd (up + body_off) body_len
+
+io fail_or_retry_upstream (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf, increment_tried)
+  detach_upstream cfg ct s 0
+  if increment_tried != 0
+    vec_set ct.be_tried s ((vec_get ct.be_tried s) + 1)
+  end
+  ok = dispatch_upstream cfg ct s
+  if ok == 1
+    return
+  end
+  vec_set ct.state s 0
+  cfg.in_flight -= 1
+  cfg.total_errors += 1
+  PROXY_BAD_GATEWAY
+  cfd = vec_get ct.cfd s
+  is_head = vec_get ct.is_head s
+  keep_alive = vec_get ct.keep_alive s
+  ceof = vec_get ct.client_eof s
+  wr = send_error cfd cfg.resp 502 is_head keep_alive
+  if wr < 0 || keep_alive == 0 || ceof != 0
+    close_slot cfg ct s
+  else
+    try_dispatch_client cfg ct s max_req_buf
+  end
+
+io handle_upstream_readable (cfg:ProxyCfg, ct:ConnTable, s, max_req_buf, max_resp_buf)
+  ufd = vec_get ct.ufd s
+  if ufd < 0
+    return
+  end
+  ubuf = vec_get ct.ubuf s
+  rbuf = cfg.rbuf
+
+  # 1. Drain all available non-blocking bytes from upstream socket
+  eof_or_err = 0
+  while 1
+    cur_len = bytes_len ubuf
+    if cur_len >= max_resp_buf
+      break
+    end
+    want = max_resp_buf - cur_len
+    if want > 65536
+      want = 65536
+    end
+    nr = io_read ufd rbuf want
+    if nr > 0
+      bytes_push ubuf rbuf nr
+    elif nr == -2
+      break
+    elif nr == 0
+      eof_or_err = 1
+      break
+    else
+      eof_or_err = 2
+      break
+    end
+  end
+
+  ulen = bytes_len ubuf
+  # 2. Upstream closed with 0 bytes -> retry stale pooled conn or fail over to next backend
+  if eof_or_err != 0 && ulen == 0
+    inc = if vec_get ct.up_reused s != 0 then 0 else 1 end
+    fail_or_retry_upstream cfg ct s max_req_buf inc
+    return
+  end
+
+  # 3. Parse upstream response headers once "\r\n\r\n" arrives
+  up = bytes_ptr ubuf
+  if vec_get ct.up_hdr_parsed s == 0
+    hdr_end = -1
+    if ulen >= 4
+      hdr_end = mem_find up ulen "\r\n\r\n"
+    end
+    if hdr_end < 0
+      if eof_or_err != 0 || ulen >= 65536
+        fail_or_retry_upstream cfg ct s max_req_buf 1
+      end
+      return
+    end
+    line_end = mem_find up hdr_end "\r\n"
+    if line_end < 0
+      line_end = hdr_end
+    end
+    up_close = 0
+    if line_end >= 8 && mem_eq up "HTTP/1.0" 8
+      up_close = 1
+    end
+    status = 200
+    sp1 = mem_find_u8 up line_end ' '
+    if sp1 > 0 && sp1 + 1 < line_end
+      st_p = up + sp1 + 1
+      st_rem = line_end - sp1 - 1
+      sp2 = mem_find_u8 st_p st_rem ' '
+      st_l = if sp2 > 0 then sp2 else st_rem end
+      status = parse_i64 st_p st_l
+    end
+    up_cl = -1
+    up_chunked = 0
+    pos = line_end + 2
+    while pos < hdr_end
+      nl = mem_find_u8 (up + pos) (hdr_end - pos) '\n'
+      hl = if nl < 0 then hdr_end - pos else nl end
+      if hl > 0 && ptr_read_u8 (up + pos) (hl - 1) == '\r'
+        hl -= 1
+      end
+      col = mem_find_u8 (up + pos) hl ':'
+      if col > 0
+        np = up + pos
+        vp = up + pos + col + 1
+        vl = hl - col - 1
+        while vl > 0 && (ptr_read_u8 vp 0 == ' ' || ptr_read_u8 vp 0 == '\t')
+          vp += 1
+          vl -= 1
+        end
+        while vl > 0 && (ptr_read_u8 vp (vl - 1) == ' ' || ptr_read_u8 vp (vl - 1) == '\t')
+          vl -= 1
+        end
+        if mem_cmp_ci np col "content-length" == 0
+          up_cl = parse_i64 vp vl
+        elif mem_cmp_ci np col "connection" == 0
+          if mem_cmp_ci vp vl "close" == 0
+            up_close = 1
+          elif mem_cmp_ci vp vl "keep-alive" == 0
+            up_close = 0
+          end
+        elif mem_cmp_ci np col "transfer-encoding" == 0
+          if contains_chunked vp vl != 0
+            up_chunked = 1
+          end
+        end
+      end
+      if nl < 0
+        break
+      end
+      pos += nl + 1
+    end
+    vec_set ct.up_hdr_parsed s 1
+    vec_set ct.up_hdr_end s hdr_end
+    vec_set ct.up_cl s up_cl
+    vec_set ct.up_chunked s up_chunked
+    vec_set ct.up_close s up_close
+    vec_set ct.up_status s status
+  end
+
+  # 4. Determine if full upstream response has arrived
+  hdr_end = vec_get ct.up_hdr_end s
+  body_off = hdr_end + 4
+  have_body = ulen - body_off
+  up_cl = vec_get ct.up_cl s
+  up_chunked = vec_get ct.up_chunked s
+  up_close = vec_get ct.up_close s
+  status = vec_get ct.up_status s
+  is_head = vec_get ct.is_head s
+  keep_alive = vec_get ct.keep_alive s
+
+  no_body = if is_head != 0 || status == 204 || status == 304 || (status >= 100 && status < 200) then 1 else 0 end
+  complete = 0
+  body_len = 0
+  reusable = 0
+
+  if no_body != 0
+    complete = 1
+    body_len = 0
+    if eof_or_err == 0 && up_close == 0 && have_body == 0
+      reusable = 1
+    end
+  elif up_cl >= 0
+    if have_body >= up_cl
+      complete = 1
+      body_len = up_cl
+      if eof_or_err == 0 && up_close == 0 && have_body == up_cl
+        reusable = 1
+      end
+    elif eof_or_err != 0
+      complete = 1
+      body_len = have_body
+      reusable = 0
+      keep_alive = 0
+    end
+  elif up_chunked != 0
+    ck = chunked_complete (up + body_off) have_body
+    if ck > 0
+      complete = 1
+      body_len = ck
+      if eof_or_err == 0 && up_close == 0 && have_body == ck
+        reusable = 1
+      end
+    elif eof_or_err != 0 || ck == -2
+      complete = 1
+      body_len = have_body
+      reusable = 0
+      keep_alive = 0
+    end
+  else
+    # Close-delimited response (no Content-Length, not chunked)
+    if eof_or_err != 0 || ulen >= max_resp_buf
+      complete = 1
+      body_len = have_body
+      reusable = 0
+    end
+  end
+
+  if complete == 0
+    return
+  end
+
+  # 5. Upstream response complete -> release/pool upstream fd and forward to client
+  detach_upstream cfg ct s reusable
+  vec_set ct.state s 0
+  cfg.in_flight -= 1
+
+  if vec_get ct.be_tried s > 0
+    PROXY_FAILOVER
+  else
+    PROXY_OK
+  end
+
+  wr = forward_upstream_response cfg ct s body_off body_len no_body keep_alive
+  bytes_clear ubuf
+  bytes_clear (vec_get ct.fwd s)
+
+  if wr < 0 || keep_alive == 0 || vec_get ct.client_eof s != 0
+    close_slot cfg ct s
+  else
+    try_dispatch_client cfg ct s max_req_buf
+  end
+
+io main ()
+  cfg = alloc ProxyCfg
+  cfg.listen_port = 8080
+  cfg.max_reqs = 0
+  cfg.total_reqs = 0
+  cfg.total_errors = 0
+  cfg.active_conns = 0
+  cfg.in_flight = 0
+  cfg.num_backends = 0
+  cfg.rr_next = 0
+  cfg.be_host_p = vec_new 16
+  cfg.be_host_l = vec_new 16
+  cfg.be_port = vec_new 16
+  cfg.be_pool = vec_new 16
+
+  # Parse CLI arguments: --listen <port>, --backend <host:port> (up to 16), --max-reqs <N>
+  argc = arg_count
+  i = 0
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if str_eq ap al "--listen" && i + 1 < argc
+      i += 1
+      cfg.listen_port = parse_i64 (arg_ptr i) (arg_len i)
+    elif str_eq ap al "--backend" && i + 1 < argc
+      i += 1
+      bp = arg_ptr i
+      bl = arg_len i
+      if cfg.num_backends >= 16
+        io_write 2 "ultraproxy: maximum 16 backends supported\n"
+        BIND_ERROR
+        exit 2
+      end
+      # Split host:port at last ':'
+      colon = -1
+      ci = bl - 1
+      while ci >= 0
+        if ptr_read_u8 bp ci == ':'
+          colon = ci
+          break
+        end
+        ci -= 1
+      end
+      if colon <= 0 || colon + 1 >= bl
+        io_write 2 "ultraproxy: invalid --backend format (expected host:port)\n"
+        BIND_ERROR
+        exit 2
+      end
+      bport = parse_i64 (bp + colon + 1) (bl - colon - 1)
+      if bport < 1 || bport > 65535
+        io_write 2 "ultraproxy: invalid backend port\n"
+        BIND_ERROR
+        exit 2
+      end
+      vec_push cfg.be_host_p bp
+      vec_push cfg.be_host_l colon
+      vec_push cfg.be_port bport
+      vec_push cfg.be_pool (vec_new 16)
+      cfg.num_backends += 1
+      ADD_BACKEND
+    elif str_eq ap al "--max-reqs" && i + 1 < argc
+      i += 1
+      cfg.max_reqs = parse_i64 (arg_ptr i) (arg_len i)
+    else
+      io_write 2 "usage: ultraproxy [--listen <port>] --backend <host:port> [--max-reqs <N>]\n"
+      BIND_ERROR
+      exit 2
+    end
+    i += 1
+  end
+
+  if cfg.num_backends <= 0
+    io_write 2 "ultraproxy: at least one --backend <host:port> is required\n"
+    BIND_ERROR
+    exit 2
+  end
+
+  lfd = tcp_listen cfg.listen_port
+  if lfd < 0
+    io_write 2 "ultraproxy: failed to bind TCP listen port\n"
+    BIND_ERROR
+    exit 1
+  end
+  actual_port = tcp_port lfd
+  if actual_port < 0
+    io_close lfd
+    io_write 2 "ultraproxy: failed to query bound TCP port\n"
+    BIND_ERROR
+    exit 1
+  end
+  if io_set_nonblock lfd 1 < 0
+    io_close lfd
+    io_write 2 "ultraproxy: failed to set listener non-blocking\n"
+    BIND_ERROR
+    exit 1
+  end
+  START_LISTEN
+
+  # Announce listening port immediately to stdout (unbuffered write syscall)
+  banner = bytes_new 32
+  bytes_push banner "LISTENING "
+  bytes_push_i64 banner actual_port
+  bytes_push_u8 banner '\n'
+  io_write 1 banner
+
+  # Initialize poll loop tables & fixed 256-slot connection table
+  cfg.poll_fds = vec_new 128
+  cfg.fd_kind = vec_new 128
+  cfg.fd_slot = vec_new 128
+  cfg.rbuf = buf_alloc 65536
+  cfg.tmp_shift = bytes_new 4096
+  cfg.resp = bytes_new 8192
+
+  ready_idx = vec_new 128
+  ev_kind = vec_new 128
+  ev_slot = vec_new 128
+  ev_fd = vec_new 128
+
+  max_conns = 256
+  max_req_buf = 1048576
+  max_resp_buf = 16777216
+
+  ct = alloc ConnTable
+  ct.free_slots = vec_new max_conns
+  ct.cfd = vec_new max_conns
+  ct.ufd = vec_new max_conns
+  ct.c_pidx = vec_new max_conns
+  ct.u_pidx = vec_new max_conns
+  ct.cbuf = vec_new max_conns
+  ct.ubuf = vec_new max_conns
+  ct.fwd = vec_new max_conns
+  ct.state = vec_new max_conns
+  ct.keep_alive = vec_new max_conns
+  ct.is_head = vec_new max_conns
+  ct.client_eof = vec_new max_conns
+  ct.up_hdr_parsed = vec_new max_conns
+  ct.up_hdr_end = vec_new max_conns
+  ct.up_cl = vec_new max_conns
+  ct.up_chunked = vec_new max_conns
+  ct.up_close = vec_new max_conns
+  ct.up_status = vec_new max_conns
+  ct.up_be = vec_new max_conns
+  ct.up_reused = vec_new max_conns
+  ct.be_start = vec_new max_conns
+  ct.be_tried = vec_new max_conns
+
+  si = 0
+  while si < max_conns
+    vec_push ct.cfd -1
+    vec_push ct.ufd -1
+    vec_push ct.c_pidx -1
+    vec_push ct.u_pidx -1
+    vec_push ct.cbuf 0
+    vec_push ct.ubuf 0
+    vec_push ct.fwd 0
+    vec_push ct.state 0
+    vec_push ct.keep_alive 1
+    vec_push ct.is_head 0
+    vec_push ct.client_eof 0
+    vec_push ct.up_hdr_parsed 0
+    vec_push ct.up_hdr_end -1
+    vec_push ct.up_cl -1
+    vec_push ct.up_chunked 0
+    vec_push ct.up_close 0
+    vec_push ct.up_status 0
+    vec_push ct.up_be 0
+    vec_push ct.up_reused 0
+    vec_push ct.be_start 0
+    vec_push ct.be_tried 0
+    vec_push ct.free_slots (max_conns - 1 - si)
+    si += 1
+  end
+
+  # Register listening socket at poll index 0 (kind=0)
+  poll_add cfg ct lfd 0 0
+
+  # Main concurrent io_poll event loop multiplexing listener, clients, and upstreams
+  while cfg.max_reqs == 0 || cfg.total_reqs < cfg.max_reqs || cfg.in_flight > 0
+    nready = io_poll cfg.poll_fds ready_idx 1000
+    if nready < 0
+      # Fatal poll error: close all client & upstream sockets
+      si = 0
+      while si < max_conns
+        u_err = vec_get ct.ufd si
+        if u_err >= 0
+          io_close u_err
+          vec_set ct.ufd si -1
+        end
+        c_err = vec_get ct.cfd si
+        if c_err >= 0
+          io_close c_err
+          vec_set ct.cfd si -1
+        end
+        si += 1
+      end
+      STOP_ERROR
+      io_close lfd
+      exit 1
+    end
+    if nready == 0
+      continue
+    end
+
+    # Snapshot ready events so O(1) swap-remove mutations never invalidate remaining events
+    vec_trunc ev_kind 0
+    vec_trunc ev_slot 0
+    vec_trunc ev_fd 0
+    ri = 0
+    while ri < nready
+      pidx = vec_get ready_idx ri
+      vec_push ev_kind (vec_get cfg.fd_kind pidx)
+      vec_push ev_slot (vec_get cfg.fd_slot pidx)
+      vec_push ev_fd (vec_get cfg.poll_fds pidx)
+      ri += 1
+    end
+
+    ei = 0
+    while ei < nready
+      kind = vec_get ev_kind ei
+      slot = vec_get ev_slot ei
+      efd = vec_get ev_fd ei
+      ei += 1
+
+      if kind == 0
+        # Listener socket: accept all queued client connections until EAGAIN (-2)
+        while 1
+          cfd = tcp_accept lfd
+          if cfd == -2
+            break
+          end
+          if cfd < 0
+            break
+          end
+          if cfg.max_reqs > 0 && cfg.total_reqs >= cfg.max_reqs
+            io_close cfd
+            break
+          end
+          if vec_len ct.free_slots == 0
+            io_close cfd
+            continue
+          end
+          if io_set_nonblock cfd 1 < 0
+            io_close cfd
+            continue
+          end
+          s = vec_pop ct.free_slots
+          vec_set ct.cfd s cfd
+          vec_set ct.state s 0
+          vec_set ct.client_eof s 0
+          if vec_get ct.cbuf s == 0
+            vec_set ct.cbuf s (bytes_new 4096)
+            vec_set ct.ubuf s (bytes_new 8192)
+            vec_set ct.fwd s (bytes_new 4096)
+          else
+            bytes_clear (vec_get ct.cbuf s)
+            bytes_clear (vec_get ct.ubuf s)
+            bytes_clear (vec_get ct.fwd s)
+          end
+          poll_add cfg ct cfd 1 s
+          cfg.active_conns += 1
+          ACCEPT_CONN
+        end
+      elif kind == 1
+        # Client socket readable
+        if vec_get ct.cfd slot != efd
+          continue
+        end
+        cbuf = vec_get ct.cbuf slot
+        rbuf = cfg.rbuf
+        eof_kind = 0
+        while 1
+          cur_len = bytes_len cbuf
+          if cur_len >= max_req_buf
+            break
+          end
+          want = max_req_buf - cur_len
+          if want > 65536
+            want = 65536
+          end
+          nr = io_read efd rbuf want
+          if nr > 0
+            bytes_push cbuf rbuf nr
+          elif nr == -2
+            break
+          elif nr == 0
+            eof_kind = 1
+            break
+          else
+            eof_kind = 2
+            break
+          end
+        end
+        if eof_kind == 2
+          close_slot cfg ct slot
+        elif eof_kind == 1
+          vec_set ct.client_eof slot 1
+          if vec_get ct.state slot == 1
+            # Half-close while upstream is in-flight: stop polling cfd so poll doesn't spin
+            cpidx = vec_get ct.c_pidx slot
+            if cpidx >= 0
+              poll_remove cfg ct cpidx
+            end
+          else
+            try_dispatch_client cfg ct slot max_req_buf
+          end
+        elif vec_get ct.state slot == 0 && bytes_len cbuf > 0
+          try_dispatch_client cfg ct slot max_req_buf
+        end
+      elif kind == 2
+        # Upstream socket readable
+        if vec_get ct.ufd slot != efd
+          continue
+        end
+        handle_upstream_readable cfg ct slot max_req_buf max_resp_buf
+      end
+    end
+  end
+
+  # Graceful shutdown: close all open client slots and pooled upstream sockets
+  si = 0
+  while si < max_conns
+    if vec_get ct.cfd si >= 0
+      close_slot cfg ct si
+    end
+    si += 1
+  end
+
+  bi = 0
+  while bi < cfg.num_backends
+    pool = vec_get cfg.be_pool bi
+    while vec_len pool > 0
+      io_close (vec_pop pool)
+    end
+    bi += 1
+  end
+
+  io_close lfd
+  STOP_CLEAN

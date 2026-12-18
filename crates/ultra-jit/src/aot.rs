@@ -259,6 +259,8 @@ struct RtImports {
     mem_count_runs: FuncId,
     mem_find_class: FuncId,
     mem_hash: FuncId,
+    mem_crc32: FuncId,
+    mem_sha256: FuncId,
     mem_copy: FuncId,
     mem_set: FuncId,
     bytes_new: FuncId,
@@ -461,6 +463,8 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         mem_count_runs: decl_rt("__ultra_mem_count_runs", 4, true)?,
         mem_find_class: decl_rt("__ultra_mem_find_class", 3, true)?,
         mem_hash: decl_rt("__ultra_mem_hash", 2, true)?,
+        mem_crc32: decl_rt("__ultra_mem_crc32", 3, true)?,
+        mem_sha256: decl_rt("__ultra_mem_sha256", 2, true)?,
         mem_copy: decl_rt("__ultra_mem_copy", 3, false)?,
         mem_set: decl_rt("__ultra_mem_set", 3, false)?,
         bytes_new: decl_rt("__ultra_bytes_new", 1, true)?,
@@ -730,9 +734,16 @@ fn collect_io_strings(
                     visit_str_arg(idx, seen, order);
                 }
                 IoExpr::ArrLen { arr } => visit_str_arg(arr, seen, order),
-                IoExpr::MemFindClass { ptr, len, .. } | IoExpr::MemHash { ptr, len } => {
+                IoExpr::MemFindClass { ptr, len, .. }
+                | IoExpr::MemHash { ptr, len }
+                | IoExpr::MemSha256 { ptr, len } => {
                     visit_str_arg(ptr, seen, order);
                     visit_str_arg(len, seen, order);
+                }
+                IoExpr::MemCrc32 { ptr, len, seed } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(len, seen, order);
+                    visit_str_arg(seed, seen, order);
                 }
                 IoExpr::BytesNew { cap } => visit_str_arg(cap, seen, order),
                 IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => {
@@ -1146,6 +1157,7 @@ fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
                     | IoExpr::ReCompile { .. }
                     | IoExpr::IoReadAll { .. }
                     | IoExpr::VecNew { .. }
+                    | IoExpr::MemSha256 { .. }
             )
         }
         IoStmt::If {
@@ -1232,6 +1244,8 @@ struct AotRtRefs {
     mem_count_runs: FuncRef,
     mem_find_class: FuncRef,
     mem_hash: FuncRef,
+    mem_crc32: FuncRef,
+    mem_sha256: FuncRef,
     mem_copy: FuncRef,
     mem_set: FuncRef,
     bytes_new: FuncRef,
@@ -1337,6 +1351,8 @@ fn define_aot_io_fn(
         mem_count_runs: obj.declare_func_in_func(rt.mem_count_runs, &mut ctx.func),
         mem_find_class: obj.declare_func_in_func(rt.mem_find_class, &mut ctx.func),
         mem_hash: obj.declare_func_in_func(rt.mem_hash, &mut ctx.func),
+        mem_crc32: obj.declare_func_in_func(rt.mem_crc32, &mut ctx.func),
+        mem_sha256: obj.declare_func_in_func(rt.mem_sha256, &mut ctx.func),
         mem_copy: obj.declare_func_in_func(rt.mem_copy, &mut ctx.func),
         mem_set: obj.declare_func_in_func(rt.mem_set, &mut ctx.func),
         bytes_new: obj.declare_func_in_func(rt.bytes_new, &mut ctx.func),
@@ -1672,9 +1688,14 @@ fn import_io_refs(
                         const_gvs.insert(lut.clone(), (gv, clen));
                     }
                 }
-                IoExpr::MemHash { ptr, len } => {
+                IoExpr::MemHash { ptr, len } | IoExpr::MemSha256 { ptr, len } => {
                     import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::MemCrc32 { ptr, len, seed } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(seed, obj, func, str_data_ids, str_gvs);
                 }
                 IoExpr::BytesNew { cap } => {
                     import_str_arg(cap, obj, func, str_data_ids, str_gvs);
@@ -2824,6 +2845,19 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.mem_hash, &[vp, vl]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::MemCrc32 { ptr, len, seed } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let vs = self.eval_arg(seed);
+                let inst = self.b.ins().call(self.rt_refs.mem_crc32, &[vp, vl, vs]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MemSha256 { ptr, len } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let inst = self.b.ins().call(self.rt_refs.mem_sha256, &[vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::BytesNew { cap } => {
                 let vc = self.eval_arg(cap);
                 let inst = self.b.ins().call(self.rt_refs.bytes_new, &[vc]);
@@ -3729,6 +3763,9 @@ const STATIC_RT_C: &str = r#"#define _GNU_SOURCE
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
+#ifdef __ARM_FEATURE_CRC32
+#include <arm_acle.h>
+#endif
 
 extern const unsigned char __ultra_embed_payload[];
 volatile const void *__ultra_keep_embed = (const void *)__ultra_embed_payload;
@@ -4262,6 +4299,210 @@ static uint64_t __ultra_hash_u64(const uint8_t *s, size_t n) {
 }
 int64_t __ultra_mem_hash(int64_t ptr, int64_t len) {
     return (int64_t)__ultra_hash_u64((ptr && len > 0) ? (const uint8_t *)(uintptr_t)ptr : NULL, (ptr && len > 0) ? (size_t)len : 0);
+}
+#ifdef __ARM_FEATURE_CRC32
+int64_t __ultra_mem_crc32(int64_t ptr, int64_t len, int64_t seed) {
+    uint32_t crc = ~(uint32_t)(uint64_t)seed;
+    if (ptr && len > 0) {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)ptr;
+        size_t n = (size_t)len;
+        while (n >= 8) {
+            uint64_t w;
+            memcpy(&w, p, 8);
+            crc = __crc32d(crc, w);
+            p += 8; n -= 8;
+        }
+        if (n >= 4) {
+            uint32_t w;
+            memcpy(&w, p, 4);
+            crc = __crc32w(crc, w);
+            p += 4; n -= 4;
+        }
+        if (n >= 2) {
+            uint16_t w;
+            memcpy(&w, p, 2);
+            crc = __crc32h(crc, w);
+            p += 2; n -= 2;
+        }
+        if (n >= 1) crc = __crc32b(crc, *p);
+    }
+    return (int64_t)(uint64_t)(~crc);
+}
+#else
+static uint32_t g_crc32_tab[8][256];
+static int g_crc32_ready = 0;
+static void __ultra_crc32_init(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+        g_crc32_tab[0][i] = c;
+    }
+    for (int s = 1; s < 8; s++) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t prev = g_crc32_tab[s - 1][i];
+            g_crc32_tab[s][i] = (prev >> 8) ^ g_crc32_tab[0][prev & 0xFFu];
+        }
+    }
+    g_crc32_ready = 1;
+}
+int64_t __ultra_mem_crc32(int64_t ptr, int64_t len, int64_t seed) {
+    if (__builtin_expect(!g_crc32_ready, 0)) __ultra_crc32_init();
+    uint32_t crc = ~(uint32_t)(uint64_t)seed;
+    if (ptr && len > 0) {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)ptr;
+        size_t n = (size_t)len;
+        while (n >= 8) {
+            uint32_t lo = ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) ^ crc;
+            uint32_t hi = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+            crc = g_crc32_tab[7][lo & 0xFFu]
+                ^ g_crc32_tab[6][(lo >> 8) & 0xFFu]
+                ^ g_crc32_tab[5][(lo >> 16) & 0xFFu]
+                ^ g_crc32_tab[4][lo >> 24]
+                ^ g_crc32_tab[3][hi & 0xFFu]
+                ^ g_crc32_tab[2][(hi >> 8) & 0xFFu]
+                ^ g_crc32_tab[1][(hi >> 16) & 0xFFu]
+                ^ g_crc32_tab[0][hi >> 24];
+            p += 8; n -= 8;
+        }
+        while (n--) crc = (crc >> 8) ^ g_crc32_tab[0][(crc ^ *p++) & 0xFFu];
+    }
+    return (int64_t)(uint64_t)(~crc);
+}
+#endif
+static const uint32_t g_sha256_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+#if defined(__ARM_FEATURE_SHA2) && !defined(__AARCH64EB__)
+static void __ultra_sha256_compress(uint32_t st[8], const uint8_t blk[64]) {
+    uint32x4_t s0 = vld1q_u32(st);
+    uint32x4_t s1 = vld1q_u32(st + 4);
+    uint32x4_t a0 = s0, a1 = s1;
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+    uint32x4_t t, tmp;
+#define ULTRA_SHA2_R4(M, R) \
+    t = vaddq_u32((M), vld1q_u32(g_sha256_k + (R))); \
+    tmp = s0; \
+    s0 = vsha256hq_u32(s0, s1, t); \
+    s1 = vsha256h2q_u32(s1, tmp, t)
+#define ULTRA_SHA2_SU(A, B, C, D) \
+    (A) = vsha256su1q_u32(vsha256su0q_u32((A), (B)), (C), (D))
+    ULTRA_SHA2_R4(m0, 0);  ULTRA_SHA2_SU(m0, m1, m2, m3);
+    ULTRA_SHA2_R4(m1, 4);  ULTRA_SHA2_SU(m1, m2, m3, m0);
+    ULTRA_SHA2_R4(m2, 8);  ULTRA_SHA2_SU(m2, m3, m0, m1);
+    ULTRA_SHA2_R4(m3, 12); ULTRA_SHA2_SU(m3, m0, m1, m2);
+    ULTRA_SHA2_R4(m0, 16); ULTRA_SHA2_SU(m0, m1, m2, m3);
+    ULTRA_SHA2_R4(m1, 20); ULTRA_SHA2_SU(m1, m2, m3, m0);
+    ULTRA_SHA2_R4(m2, 24); ULTRA_SHA2_SU(m2, m3, m0, m1);
+    ULTRA_SHA2_R4(m3, 28); ULTRA_SHA2_SU(m3, m0, m1, m2);
+    ULTRA_SHA2_R4(m0, 32); ULTRA_SHA2_SU(m0, m1, m2, m3);
+    ULTRA_SHA2_R4(m1, 36); ULTRA_SHA2_SU(m1, m2, m3, m0);
+    ULTRA_SHA2_R4(m2, 40); ULTRA_SHA2_SU(m2, m3, m0, m1);
+    ULTRA_SHA2_R4(m3, 44); ULTRA_SHA2_SU(m3, m0, m1, m2);
+    ULTRA_SHA2_R4(m0, 48);
+    ULTRA_SHA2_R4(m1, 52);
+    ULTRA_SHA2_R4(m2, 56);
+    ULTRA_SHA2_R4(m3, 60);
+#undef ULTRA_SHA2_R4
+#undef ULTRA_SHA2_SU
+    vst1q_u32(st, vaddq_u32(s0, a0));
+    vst1q_u32(st + 4, vaddq_u32(s1, a1));
+}
+#else
+static inline uint32_t __ultra_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+static void __ultra_sha256_compress(uint32_t st[8], const uint8_t blk[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        int j = i * 4;
+        w[i] = ((uint32_t)blk[j] << 24) | ((uint32_t)blk[j + 1] << 16)
+             | ((uint32_t)blk[j + 2] << 8) | (uint32_t)blk[j + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = __ultra_rotr32(w[i - 15], 7) ^ __ultra_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = __ultra_rotr32(w[i - 2], 17) ^ __ultra_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = __ultra_rotr32(e, 6) ^ __ultra_rotr32(e, 11) ^ __ultra_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + s1 + ch + g_sha256_k[i] + w[i];
+        uint32_t s0 = __ultra_rotr32(a, 2) ^ __ultra_rotr32(a, 13) ^ __ultra_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+#endif
+int64_t __ultra_mem_sha256(int64_t ptr, int64_t len) {
+    uint32_t st[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    const uint8_t *p = (ptr && len > 0) ? (const uint8_t *)(uintptr_t)ptr : NULL;
+    size_t n = (ptr && len > 0) ? (size_t)len : 0;
+    size_t off = 0;
+    while (off + 64 <= n) {
+        __ultra_sha256_compress(st, p + off);
+        off += 64;
+    }
+    uint8_t blk[64];
+    size_t rem = n - off;
+    if (rem > 0) memcpy(blk, p + off, rem);
+    blk[rem] = 0x80u;
+    if (rem >= 56) {
+        memset(blk + rem + 1, 0, 63 - rem);
+        __ultra_sha256_compress(st, blk);
+        memset(blk, 0, 56);
+    } else {
+        memset(blk + rem + 1, 0, 55 - rem);
+    }
+    uint64_t bits = (uint64_t)n * 8u;
+    for (int i = 0; i < 8; i++) blk[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+    __ultra_sha256_compress(st, blk);
+
+    UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
+    if (!ub) return 0;
+    uint8_t *hex = (uint8_t *)malloc(64);
+    if (!hex) { free(ub); return 0; }
+    static const char H[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        uint32_t w = st[i];
+        hex[i * 8 + 0] = (uint8_t)H[(w >> 28) & 0xFu];
+        hex[i * 8 + 1] = (uint8_t)H[(w >> 24) & 0xFu];
+        hex[i * 8 + 2] = (uint8_t)H[(w >> 20) & 0xFu];
+        hex[i * 8 + 3] = (uint8_t)H[(w >> 16) & 0xFu];
+        hex[i * 8 + 4] = (uint8_t)H[(w >> 12) & 0xFu];
+        hex[i * 8 + 5] = (uint8_t)H[(w >> 8) & 0xFu];
+        hex[i * 8 + 6] = (uint8_t)H[(w >> 4) & 0xFu];
+        hex[i * 8 + 7] = (uint8_t)H[w & 0xFu];
+    }
+    ub->data = hex; ub->len = 64; ub->cap = 64; ub->is_mmap = 0;
+    __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, 64, 1);
+    return (int64_t)(uintptr_t)ub;
 }
 void __ultra_mem_copy(int64_t dst, int64_t src, int64_t len) {
     if (dst && src && len > 0) memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, (size_t)len);

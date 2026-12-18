@@ -1510,6 +1510,27 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vp, vl],
                 ))
             }
+            IoExpr::MemCrc32 { ptr, len, seed } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let vs = self.eval_arg(seed)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_crc32 as *const () as usize,
+                    &[vp, vl, vs],
+                ))
+            }
+            IoExpr::MemSha256 { ptr, len } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_sha256 as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
             IoExpr::BytesNew { cap } => {
                 let vc = self.eval_arg(cap)?;
                 Ok(crate::io_jit::emit_intrinsic_call(

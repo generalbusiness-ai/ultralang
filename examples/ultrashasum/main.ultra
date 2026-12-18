@@ -1,0 +1,373 @@
+# examples/ultrashasum — 100% pure zero-`extern` (`ext:0`) drop-in `shasum -a 256` / `sha256sum`
+# + hardware-accelerated `--crc32` utility in UltraLang.
+# Supports:
+#   - Default / `-a 256`: `<64-hex>  <filename>\n` (stdin `-` when no files or `-` given)
+#   - `--crc32` / `-a crc32`: `<unsigned-decimal-crc32> <size> <filename>\n` (`--hex` for 8-hex)
+#   - `-c` / `--check`: verifies `<64-hex>  <path>` and `<64-hex> *<path>` lines (`<path>: OK|FAILED`)
+#   - `-r`: recursive directory hashing via zero-`lstat` `dir_list_typed`, sorted lexicographically
+#   - `-q` / `--quiet`: suppress `OK` lines in `-c` mode
+
+const HEX_DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+io flush_out (cfg:ShaCfg)
+  out = cfg.out
+  if (bytes_len out) > 0
+    io_write 1 out
+    bytes_clear out
+  end
+  0
+
+io flush_if_full (cfg:ShaCfg)
+  if (bytes_len cfg.out) >= 65536
+    flush_out cfg
+  end
+  0
+
+io push_hex32 (out, v)
+  bytes_push_u8 out (const_get HEX_DIGITS ((v >> 28) & 15))
+  bytes_push_u8 out (const_get HEX_DIGITS ((v >> 24) & 15))
+  bytes_push_u8 out (const_get HEX_DIGITS ((v >> 20) & 15))
+  bytes_push_u8 out (const_get HEX_DIGITS ((v >> 16) & 15))
+  bytes_push_u8 out (const_get HEX_DIGITS ((v >> 12) & 15))
+  bytes_push_u8 out (const_get HEX_DIGITS ((v >> 8) & 15))
+  bytes_push_u8 out (const_get HEX_DIGITS ((v >> 4) & 15))
+  bytes_push_u8 out (const_get HEX_DIGITS (v & 15))
+  0
+
+io is_hex_char (c) -> i64
+  if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') then 1 else 0 end
+
+io is_hex64 (p) -> i64
+  for i 0 64
+    if (is_hex_char (ptr_read_u8 p i)) == 0
+      return 0
+    end
+  end
+  1
+
+io emit_digest (cfg:ShaCfg, fb, name_p, name_l)
+  out = cfg.out
+  if cfg.algo == 0
+    hex = mem_sha256 fb
+    bytes_push out hex
+    bytes_push out "  "
+    bytes_push out name_p name_l
+    bytes_push_u8 out '\n'
+  else
+    crc = mem_crc32 fb
+    if cfg.crc_hex != 0
+      push_hex32 out crc
+    else
+      bytes_push_i64 out crc
+    end
+    bytes_push_u8 out ' '
+    bytes_push_i64 out (bytes_len fb)
+    bytes_push_u8 out ' '
+    bytes_push out name_p name_l
+    bytes_push_u8 out '\n'
+  end
+  flush_if_full cfg
+  0
+
+# Hash stdin (`-`). Separate `io` function so `io_read_all` & `mem_sha256` buffers auto-reclaim on return.
+io hash_stdin (cfg:ShaCfg)
+  fb = io_read_all 0
+  if fb == 0
+    io_write 2 "ultrashasum: -: Read error\n"
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  emit_digest cfg fb "-" 1
+  0
+
+# Hash one regular file path. Separate `io` function so `file_read` (`mmap`) & `mem_sha256` auto-reclaim per file!
+io hash_file (cfg:ShaCfg, p, n)
+  fb = file_read p n
+  if fb == 0
+    st = path_stat p n
+    io_write 2 "ultrashasum: "
+    io_write 2 p n
+    if st == -2
+      io_write 2 ": Is a directory\n"
+    else
+      io_write 2 ": No such file or directory\n"
+    end
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  emit_digest cfg fb p n
+  0
+
+# Recursively collect regular files under directory `p[0..n]` using zero-`lstat` `dir_list_typed`.
+io collect_dir (cfg:ShaCfg, files_map, p, n)
+  entries = dir_list_typed p n
+  if entries == 0
+    io_write 2 "ultrashasum: "
+    io_write 2 p n
+    io_write 2 ": Cannot read directory\n"
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
+  child = bytes_new (n + 64)
+  for_lines lp ll in entries
+    if ll < 3; continue; end
+    kind = ptr_read_u8 lp 0
+    np = lp + 2
+    nl = ll - 2
+    bytes_clear child
+    bytes_push child p n
+    if has_slash == 0; bytes_push_u8 child '/'; end
+    bytes_push child np nl
+    cp = bytes_ptr child
+    cl = bytes_len child
+    if kind == 'f'
+      map_set_i64 files_map cp cl 1
+    elif kind == 'd'
+      collect_dir cfg files_map cp cl
+    elif kind == '?'
+      st = path_stat cp cl
+      if st == -2
+        collect_dir cfg files_map cp cl
+      elif st >= 0
+        map_set_i64 files_map cp cl 1
+      end
+    end
+  end
+  0
+
+io hash_recursive_root (cfg:ShaCfg, p, n)
+  st = path_stat p n
+  if st == -1
+    io_write 2 "ultrashasum: "
+    io_write 2 p n
+    io_write 2 ": No such file or directory\n"
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  if st != -2
+    hash_file cfg p n
+    return 0
+  end
+  files_map = map_new
+  collect_dir cfg files_map p n
+  map_sort files_map 0
+  cnt = map_len files_map
+  for i 0 cnt
+    kp = map_key_ptr files_map i
+    kl = map_key_len files_map i
+    hash_file cfg kp kl
+  end
+  0
+
+# Verify one target file against expected 64-byte hex digest.
+# Separate `io` function so `file_read` (`mmap`) & `mem_sha256` buffers auto-reclaim per file!
+io verify_entry (cfg:ShaCfg, exp_p, path_p, path_l)
+  out = cfg.out
+  fb = file_read path_p path_l
+  if fb == 0
+    io_write 2 "ultrashasum: "
+    io_write 2 path_p path_l
+    io_write 2 ": No such file or directory\n"
+    bytes_push out path_p path_l
+    bytes_push out ": FAILED\n"
+    flush_if_full cfg
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  got = mem_sha256 fb
+  ok = (mem_cmp_ci (bytes_ptr got) 64 exp_p 64) == 0
+  if ok != 0
+    if cfg.quiet == 0
+      bytes_push out path_p path_l
+      bytes_push out ": OK\n"
+      flush_if_full cfg
+    end
+  else
+    bytes_push out path_p path_l
+    bytes_push out ": FAILED\n"
+    flush_if_full cfg
+    cfg.had_mismatch = 1
+    RECORD_MISMATCH
+  end
+  0
+
+io check_buf (cfg:ShaCfg, cb, label_p, label_l)
+  valid_lines = 0
+  for_lines lp ll in cb
+    n = ll
+    if n > 0 && (ptr_read_u8 lp (n - 1)) == '\r'
+      n -= 1
+    end
+    if n == 0; continue; end
+    if (ptr_read_u8 lp 0) == '#'; continue; end
+    if n >= 67 && (is_hex64 lp) != 0 && (ptr_read_u8 lp 64) == ' '
+      sep = ptr_read_u8 lp 65
+      if sep == ' ' || sep == '*'
+        valid_lines += 1
+        verify_entry cfg lp (lp + 66) (n - 66)
+        continue
+      end
+    end
+    io_write 2 "ultrashasum: "
+    io_write 2 label_p label_l
+    io_write 2 ": improperly formatted SHA-256 checksum line\n"
+    cfg.had_err = 1
+    RECORD_ERR
+  end
+  if valid_lines == 0
+    io_write 2 "ultrashasum: "
+    io_write 2 label_p label_l
+    io_write 2 ": no properly formatted SHA-256 checksum lines found\n"
+    cfg.had_err = 1
+    RECORD_ERR
+  end
+  0
+
+io check_file (cfg:ShaCfg, p, n)
+  if (str_eq p n "-") != 0
+    cb = io_read_all 0
+    if cb == 0
+      io_write 2 "ultrashasum: -: Read error\n"
+      cfg.had_err = 1
+      RECORD_ERR
+      return 0
+    end
+    check_buf cfg cb "-" 1
+    return 0
+  end
+  cb = file_read p n
+  if cb == 0
+    io_write 2 "ultrashasum: "
+    io_write 2 p n
+    io_write 2 ": No such file or directory\n"
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  check_buf cfg cb p n
+  0
+
+io print_usage ()
+  io_write 2 "usage: ultrashasum [-a 256|crc32] [--crc32] [--hex] [-c|--check] [-r] [-q|--quiet] [file ...]\n"
+  0
+
+io main ()
+  cfg = alloc ShaCfg
+  cfg.mode = 1
+  cfg.algo = 0
+  cfg.crc_hex = 0
+  cfg.recursive = 0
+  cfg.quiet = 0
+  cfg.had_err = 0
+  cfg.had_mismatch = 0
+  cfg.out = bytes_new 4096
+
+  argc = arg_count
+  file_ptrs = vec_new 16
+  file_lens = vec_new 16
+  end_opts = 0
+  parse_err = 0
+
+  i = 0
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if end_opts == 0 && al >= 2 && (ptr_read_u8 ap 0) == '-'
+      if (str_eq ap al "--") != 0
+        end_opts = 1
+      elif (str_eq ap al "-a") != 0
+        if i + 1 >= argc
+          io_write 2 "ultrashasum: option '-a' requires an argument\n"
+          parse_err = 1
+          break
+        end
+        i += 1
+        vp = arg_ptr i
+        vl = arg_len i
+        if (str_eq vp vl "256") != 0
+          cfg.algo = 0
+        elif (str_eq vp vl "crc32") != 0
+          cfg.algo = 1
+        else
+          io_write 2 "ultrashasum: unsupported algorithm: "
+          io_write 2 vp vl
+          io_write 2 "\n"
+          parse_err = 1
+          break
+        end
+      elif (str_eq ap al "-a256") != 0 || (str_eq ap al "--algorithm=256") != 0
+        cfg.algo = 0
+      elif (str_eq ap al "--crc32") != 0 || (str_eq ap al "-acrc32") != 0 || (str_eq ap al "--algorithm=crc32") != 0
+        cfg.algo = 1
+      elif (str_eq ap al "--hex") != 0
+        cfg.crc_hex = 1
+      elif (str_eq ap al "-c") != 0 || (str_eq ap al "--check") != 0
+        cfg.mode = 2
+      elif (str_eq ap al "-r") != 0 || (str_eq ap al "-R") != 0 || (str_eq ap al "--recursive") != 0
+        cfg.recursive = 1
+      elif (str_eq ap al "-q") != 0 || (str_eq ap al "--quiet") != 0
+        cfg.quiet = 1
+      elif (str_eq ap al "-b") != 0 || (str_eq ap al "--binary") != 0 || (str_eq ap al "-t") != 0 || (str_eq ap al "--text") != 0
+        # Accepted for shasum CLI compatibility
+        end_opts = end_opts
+      elif (str_eq ap al "-h") != 0 || (str_eq ap al "--help") != 0
+        print_usage
+        exit 0
+      else
+        io_write 2 "ultrashasum: unknown option: "
+        io_write 2 ap al
+        io_write 2 "\n"
+        parse_err = 1
+        break
+      end
+    else
+      vec_push file_ptrs ap
+      vec_push file_lens al
+    end
+    i += 1
+  end
+
+  START cfg.mode
+  if parse_err != 0
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+
+  nf = vec_len file_ptrs
+  if cfg.mode == 2
+    if nf == 0
+      check_file cfg "-" 1
+    else
+      for j 0 nf
+        check_file cfg file_ptrs[j] file_lens[j]
+      end
+    end
+  else
+    if nf == 0
+      hash_stdin cfg
+    else
+      for j 0 nf
+        fp = file_ptrs[j]
+        fl = file_lens[j]
+        if (str_eq fp fl "-") != 0
+          hash_stdin cfg
+        elif cfg.recursive != 0
+          hash_recursive_root cfg fp fl
+        else
+          hash_file cfg fp fl
+        end
+      end
+    end
+  end
+
+  flush_out cfg
+  FINISH
+  exit (reg_get exit_code)

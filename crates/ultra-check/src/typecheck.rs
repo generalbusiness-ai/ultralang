@@ -288,6 +288,7 @@ fn check_io_expr_vars(
         }
         IoExpr::ParseI64 { ptr, len }
         | IoExpr::MemHash { ptr, len }
+        | IoExpr::MemSha256 { ptr, len }
         | IoExpr::MemCountClass { ptr, len, .. }
         | IoExpr::MemFindClass { ptr, len, .. }
         | IoExpr::FileRead { path_ptr: ptr, path_len: len }
@@ -302,6 +303,7 @@ fn check_io_expr_vars(
         }
         IoExpr::MemFindU8 { ptr, len, byte }
         | IoExpr::MemCountU8 { ptr, len, byte }
+        | IoExpr::MemCrc32 { ptr, len, seed: byte }
         | IoExpr::ReCompile { pat_ptr: ptr, pat_len: len, flags: byte }
         | IoExpr::ReMatch { re: byte, ptr, len }
         | IoExpr::ReFind { re: byte, ptr, len } => {
@@ -742,6 +744,8 @@ fn check_io_expr(
         | IoExpr::ArrGet { .. }
         | IoExpr::ArrLen { .. }
         | IoExpr::MemHash { .. }
+        | IoExpr::MemCrc32 { .. }
+        | IoExpr::MemSha256 { .. }
         | IoExpr::BytesNew { .. }
         | IoExpr::BytesPtr { .. }
         | IoExpr::BytesLen { .. }

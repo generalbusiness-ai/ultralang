@@ -180,6 +180,15 @@ pub enum FastExpr {
         ptr: FastArg,
         len: FastArg,
     },
+    MemCrc32 {
+        ptr: FastArg,
+        len: FastArg,
+        seed: FastArg,
+    },
+    MemSha256 {
+        ptr: FastArg,
+        len: FastArg,
+    },
     BytesNew {
         cap: FastArg,
     },
@@ -1252,6 +1261,15 @@ impl<'a> SlotCompiler<'a> {
                 })
             }
             IoExpr::MemHash { ptr, len } => Ok(FastExpr::MemHash {
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+            }),
+            IoExpr::MemCrc32 { ptr, len, seed } => Ok(FastExpr::MemCrc32 {
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+                seed: self.resolve_int_arg(seed)?,
+            }),
+            IoExpr::MemSha256 { ptr, len } => Ok(FastExpr::MemSha256 {
                 ptr: self.resolve_int_arg(ptr)?,
                 len: self.resolve_int_arg(len)?,
             }),

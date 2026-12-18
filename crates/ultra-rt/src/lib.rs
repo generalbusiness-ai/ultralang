@@ -1341,6 +1341,17 @@ impl LiveRuntime {
                 let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_mem_hash(vp, vl))
             }
+            FastExpr::MemCrc32 { ptr, len, seed } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                let vs = resolve_fast_int(*seed, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_crc32(vp, vl, vs))
+            }
+            FastExpr::MemSha256 { ptr, len } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_sha256(vp, vl))
+            }
             FastExpr::BytesNew { cap } => {
                 let vc = resolve_fast_int(*cap, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_bytes_new(vc))
