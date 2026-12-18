@@ -964,10 +964,13 @@ fn run_live_repl(args: &[String]) {
                     "{}",
                     serde_json::to_string(&LiveErr {
                         ok: false,
-                        error: format!("invalid json cmd: {e}")
+                        error: format!(
+                            "invalid json cmd: {e} (expected {{\"cmd\":\"step\",\"tx\":\"NAME\",\"args\":[...]}} or {{\"cmd\":\"state\"}})"
+                        )
                     })
                     .unwrap()
                 );
+                let _ = stdout.flush();
                 continue;
             }
         };

@@ -1,0 +1,1185 @@
+# examples/ultraredis/commands.ultra — Complete Redis command execution engine (strings, counters, TTL, hashes, lists, KEYS).
+# 100% pure ext:0; zero per-key heap allocations (all collections live in top-level maps).
+
+# Build binary-safe composite hash field key: [kl:4B][key][field] into `db.key_buf`.
+io make_hash_key (db:RedisDb, kp, kl, fp, fl)
+  kb = db.key_buf
+  bytes_clear kb
+  ptr_write_i32 db.idx_key 0 kl
+  bytes_push kb db.idx_key 4
+  if kl > 0
+    bytes_push kb kp kl
+  end
+  if fl > 0
+    bytes_push kb fp fl
+  end
+
+# Build binary-safe composite list element key: [idx:8B][key] into `db.key_buf`.
+io make_list_key (db:RedisDb, idx, kp, kl)
+  kb = db.key_buf
+  bytes_clear kb
+  ptr_write_i64 db.idx_key 0 idx
+  bytes_push kb db.idx_key 8
+  if kl > 0
+    bytes_push kb kp kl
+  end
+
+# Delete a key from all maps cleanly.
+io db_delete_key (db:RedisDb, kp, kl) -> i64
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    return 0
+  end
+  map_del db.types kp kl
+  if map_len db.expires > 0
+    map_del db.expires kp kl
+  end
+  if t == 1
+    map_del db.strings kp kl
+  elif t == 4
+    map_del db.ints kp kl
+  elif t == 2
+    map_del db.hash_lens kp kl
+    hf = db.hash_fields
+    kb = db.key_buf
+    i = 0
+    while i < map_len hf
+      ekp = map_key_ptr hf i
+      ekl = map_key_len hf i
+      if ekl >= 4 + kl && ptr_read_i32 ekp 0 == kl && (kl == 0 || mem_eq (ekp + 4) kp kl)
+        bytes_clear kb
+        bytes_push kb ekp ekl
+        map_del hf (bytes_ptr kb) (bytes_len kb)
+      else
+        i += 1
+      end
+    end
+  elif t == 3
+    head = map_get_i64 db.list_head kp kl 0
+    tail = map_get_i64 db.list_tail kp kl 0
+    li = db.list_items
+    kb = db.key_buf
+    idx = head
+    while idx < tail
+      make_list_key db idx kp kl
+      map_del li (bytes_ptr kb) (bytes_len kb)
+      idx += 1
+    end
+    map_del db.list_head kp kl
+    map_del db.list_tail kp kl
+  end
+  1
+
+# Flush entire database in O(1) map_clear calls.
+io db_flush (db:RedisDb)
+  map_clear db.types
+  map_clear db.strings
+  map_clear db.ints
+  map_clear db.hash_fields
+  map_clear db.hash_lens
+  map_clear db.list_items
+  map_clear db.list_head
+  map_clear db.list_tail
+  map_clear db.expires
+
+# Lazy TTL expiration check. Fast path: O(1) zero-probe when no TTL keys exist.
+# Returns 1 if the key was expired (and deletes it), 0 otherwise.
+io check_expired (db:RedisDb, kp, kl) -> i64
+  if map_len db.expires == 0
+    return 0
+  end
+  if map_has db.expires kp kl == 0
+    return 0
+  end
+  exp_ns = map_get_i64 db.expires kp kl 0
+  now = clock_ns
+  if now >= exp_ns
+    db_delete_key db kp kl
+    return 1
+  end
+  0
+
+# Overwrite/insert a string value, cleaning up any previous non-string type and clearing TTL.
+io db_set_string (db:RedisDb, kp, kl, vp, vl)
+  if map_len db.expires > 0
+    map_del db.expires kp kl
+  end
+  if map_has db.strings kp kl != 0
+    map_set db.strings kp kl vp vl
+    return
+  end
+  old_t = map_get_i64 db.types kp kl 0
+  if old_t != 0
+    db_delete_key db kp kl
+  end
+  map_set_i64 db.types kp kl 1
+  map_set db.strings kp kl vp vl
+
+# Format an i64 as a RESP bulk string using scratch buffer.
+io resp_bulk_i64 (db:RedisDb, resp, v)
+  nb = db.num_buf
+  n = fmt_i64 v nb 32
+  resp_bulk resp nb n
+
+# --- Individual Command Handlers ---
+
+io cmd_ping (resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc == 1
+    resp_pong resp
+  elif argc == 2
+    resp_bulk resp arg_ptrs[1] arg_lens[1]
+  else
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+  end
+
+io cmd_echo (resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  resp_bulk resp arg_ptrs[1] arg_lens[1]
+
+io cmd_dbsize (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 1
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  if map_len db.expires == 0
+    resp_int resp (map_len db.types)
+    return
+  end
+  now = clock_ns
+  n = map_len db.types
+  live = 0
+  for i 0 n
+    kp = map_key_ptr db.types i
+    kl = map_key_len db.types i
+    if map_has db.expires kp kl != 0
+      if now >= map_get_i64 db.expires kp kl 0
+        continue
+      end
+    end
+    live += 1
+  end
+  resp_int resp live
+
+io cmd_flushdb (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc > 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  db_flush db
+  aof_record db arg_ptrs arg_lens
+  resp_ok resp
+
+io cmd_info (db:RedisDb, resp)
+  now = clock_ns
+  uptime = (now - db.start_ns) / 1000000000
+  if uptime < 0
+    uptime = 0
+  end
+  tmp = db.tmp_buf
+  bytes_clear tmp
+  bytes_push tmp "# Server\r\nredis_version:ultraredis-0.28\r\nengine:ultralang-ext0\r\ntcp_port:"
+  bytes_push_i64 tmp db.port
+  bytes_push tmp "\r\nuptime_in_seconds:"
+  bytes_push_i64 tmp uptime
+  bytes_push tmp "\r\n# Stats\r\ntotal_connections_received:"
+  bytes_push_i64 tmp db.conns_total
+  bytes_push tmp "\r\ntotal_commands_processed:"
+  bytes_push_i64 tmp db.total_cmds
+  bytes_push tmp "\r\n# Persistence\r\naof_enabled:"
+  bytes_push_i64 tmp db.aof_enabled
+  bytes_push tmp "\r\n# Keyspace\r\ndb0:keys="
+  bytes_push_i64 tmp (map_len db.types)
+  bytes_push tmp ",expires="
+  bytes_push_i64 tmp (map_len db.expires)
+  bytes_push tmp "\r\n"
+  resp_bulk resp (bytes_ptr tmp) (bytes_len tmp)
+
+io cmd_set (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc < 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  vp = arg_ptrs[2]
+  vl = arg_lens[2]
+
+  # Fast path: plain `SET key val`
+  if argc == 3
+    db_set_string db kp kl vp vl
+    aof_record db arg_ptrs arg_lens
+    resp_ok resp
+    return
+  end
+
+  # Parse options: EX sec | PX ms | NX | XX
+  nx = 0
+  xx = 0
+  ttl_ns = 0
+  has_ttl = 0
+  box:I64Box = db.num_box
+  i = 3
+  while i < argc
+    op = arg_ptrs[i]
+    ol = arg_lens[i]
+    if ol == 2 && mem_cmp_ci op ol "NX" == 0
+      nx = 1
+      i += 1
+    elif ol == 2 && mem_cmp_ci op ol "XX" == 0
+      xx = 1
+      i += 1
+    elif ol == 2 && mem_cmp_ci op ol "EX" == 0
+      if has_ttl != 0 || i + 1 >= argc
+        bytes_push resp "-ERR syntax error\r\n"
+        return
+      end
+      if parse_strict_i64 arg_ptrs[i + 1] arg_lens[i + 1] box == 0
+        resp_not_int resp
+        return
+      end
+      if box.val <= 0 || box.val > 9000000000
+        bytes_push resp "-ERR invalid expire time in 'set' command\r\n"
+        return
+      end
+      ttl_ns = box.val * 1000000000
+      has_ttl = 1
+      i += 2
+    elif ol == 2 && mem_cmp_ci op ol "PX" == 0
+      if has_ttl != 0 || i + 1 >= argc
+        bytes_push resp "-ERR syntax error\r\n"
+        return
+      end
+      if parse_strict_i64 arg_ptrs[i + 1] arg_lens[i + 1] box == 0
+        resp_not_int resp
+        return
+      end
+      if box.val <= 0 || box.val > 9000000000000
+        bytes_push resp "-ERR invalid expire time in 'set' command\r\n"
+        return
+      end
+      ttl_ns = box.val * 1000000
+      has_ttl = 1
+      i += 2
+    else
+      bytes_push resp "-ERR syntax error\r\n"
+      return
+    end
+  end
+  if nx != 0 && xx != 0
+    bytes_push resp "-ERR syntax error\r\n"
+    return
+  end
+
+  check_expired db kp kl
+  existed = map_has db.types kp kl
+  if nx != 0 && existed != 0
+    resp_nil resp
+    return
+  end
+  if xx != 0 && existed == 0
+    resp_nil resp
+    return
+  end
+
+  db_set_string db kp kl vp vl
+  if has_ttl != 0
+    now = clock_ns
+    map_set_i64 db.expires kp kl (now + ttl_ns)
+  end
+  aof_record db arg_ptrs arg_lens
+  resp_ok resp
+
+io cmd_get (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  if map_len db.expires > 0
+    check_expired db kp kl
+  end
+  vl = map_get_len db.strings kp kl
+  if vl >= 0
+    if vl == 0
+      bytes_push resp "$0\r\n\r\n"
+    else
+      resp_bulk resp (map_get_ptr db.strings kp kl) vl
+    end
+    return
+  end
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_nil resp
+  elif t == 4
+    resp_bulk_i64 db resp (map_get_i64 db.ints kp kl 0)
+  else
+    resp_wrongtype resp
+  end
+
+io cmd_del (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc < 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  deleted = 0
+  for i 1 argc
+    kp = arg_ptrs[i]
+    kl = arg_lens[i]
+    if check_expired db kp kl != 0
+      continue
+    end
+    deleted += db_delete_key db kp kl
+  end
+  if deleted > 0
+    aof_record db arg_ptrs arg_lens
+  end
+  resp_int resp deleted
+
+io cmd_exists (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc < 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  cnt = 0
+  for i 1 argc
+    kp = arg_ptrs[i]
+    kl = arg_lens[i]
+    if check_expired db kp kl != 0
+      continue
+    end
+    if map_has db.types kp kl != 0
+      cnt += 1
+    end
+  end
+  resp_int resp cnt
+
+io cmd_incr_delta (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec, delta)
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  if map_len db.expires > 0
+    check_expired db kp kl
+  end
+  t = map_get_i64 db.types kp kl 0
+  if t == 4
+    if delta > 1000000000000 || delta < -1000000000000
+      cur = map_get_i64 db.ints kp kl 0
+      if (delta > 0 && cur > 9223372036854775807 - delta) || (delta < 0 && cur < -9223372036854775807 - 1 - delta)
+        bytes_push resp "-ERR increment or decrement would overflow\r\n"
+        return
+      end
+    end
+    nv = map_add_i64 db.ints kp kl delta
+    aof_record db arg_ptrs arg_lens
+    resp_int resp nv
+    return
+  elif t == 0
+    map_set_i64 db.types kp kl 4
+    map_set_i64 db.ints kp kl delta
+    aof_record db arg_ptrs arg_lens
+    resp_int resp delta
+    return
+  elif t == 1
+    vp = map_get_ptr db.strings kp kl
+    vl = map_get_len db.strings kp kl
+    box:I64Box = db.num_box
+    if parse_strict_i64 vp vl box == 0
+      resp_not_int resp
+      return
+    end
+    cur = box.val
+    if (delta > 0 && cur > 9223372036854775807 - delta) || (delta < 0 && cur < -9223372036854775807 - 1 - delta)
+      bytes_push resp "-ERR increment or decrement would overflow\r\n"
+      return
+    end
+    nv = cur + delta
+    map_del db.strings kp kl
+    map_set_i64 db.types kp kl 4
+    map_set_i64 db.ints kp kl nv
+    aof_record db arg_ptrs arg_lens
+    resp_int resp nv
+    return
+  end
+  resp_wrongtype resp
+
+io cmd_incrby (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec, negate)
+  if vec_len arg_ptrs != 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  box:I64Box = db.num_box
+  if parse_strict_i64 arg_ptrs[2] arg_lens[2] box == 0
+    resp_not_int resp
+    return
+  end
+  delta = box.val
+  if negate != 0
+    if delta == -9223372036854775807 - 1
+      bytes_push resp "-ERR increment or decrement would overflow\r\n"
+      return
+    end
+    delta = 0 - delta
+  end
+  cmd_incr_delta db resp arg_ptrs arg_lens delta
+
+io cmd_append (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  vp = arg_ptrs[2]
+  vl = arg_lens[2]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 2 || t == 3
+    resp_wrongtype resp
+    return
+  end
+  tmp = db.tmp_buf
+  bytes_clear tmp
+  if t == 1
+    op = map_get_ptr db.strings kp kl
+    ol = map_get_len db.strings kp kl
+    if ol > 0
+      bytes_push tmp op ol
+    end
+  elif t == 4
+    bytes_push_i64 tmp (map_get_i64 db.ints kp kl 0)
+    map_del db.ints kp kl
+  end
+  if vl > 0
+    bytes_push tmp vp vl
+  end
+  map_set_i64 db.types kp kl 1
+  map_set db.strings kp kl (bytes_ptr tmp) (bytes_len tmp)
+  aof_record db arg_ptrs arg_lens
+  resp_int resp (bytes_len tmp)
+
+io cmd_strlen (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_int resp 0
+  elif t == 1
+    resp_int resp (map_get_len db.strings kp kl)
+  elif t == 4
+    n = fmt_i64 (map_get_i64 db.ints kp kl 0) db.num_buf 32
+    resp_int resp n
+  else
+    resp_wrongtype resp
+  end
+
+io cmd_mget (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc < 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  resp_array_hdr resp (argc - 1)
+  for i 1 argc
+    kp = arg_ptrs[i]
+    kl = arg_lens[i]
+    check_expired db kp kl
+    t = map_get_i64 db.types kp kl 0
+    if t == 1
+      resp_bulk resp (map_get_ptr db.strings kp kl) (map_get_len db.strings kp kl)
+    elif t == 4
+      resp_bulk_i64 db resp (map_get_i64 db.ints kp kl 0)
+    else
+      resp_nil resp
+    end
+  end
+
+io cmd_mset (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc < 3 || ((argc - 1) % 2) != 0
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  i = 1
+  while i < argc
+    db_set_string db arg_ptrs[i] arg_lens[i] arg_ptrs[i + 1] arg_lens[i + 1]
+    i += 2
+  end
+  aof_record db arg_ptrs arg_lens
+  resp_ok resp
+
+io cmd_getset (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  vp = arg_ptrs[2]
+  vl = arg_lens[2]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 2 || t == 3
+    resp_wrongtype resp
+    return
+  end
+  tmp = db.tmp_buf
+  bytes_clear tmp
+  had_old = 0
+  if t == 1
+    op = map_get_ptr db.strings kp kl
+    ol = map_get_len db.strings kp kl
+    if ol > 0
+      bytes_push tmp op ol
+    end
+    had_old = 1
+  elif t == 4
+    bytes_push_i64 tmp (map_get_i64 db.ints kp kl 0)
+    had_old = 1
+  end
+  db_set_string db kp kl vp vl
+  aof_record db arg_ptrs arg_lens
+  if had_old != 0
+    resp_bulk resp (bytes_ptr tmp) (bytes_len tmp)
+  else
+    resp_nil resp
+  end
+
+io cmd_expire (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec, is_ms)
+  if vec_len arg_ptrs != 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  box:I64Box = db.num_box
+  if parse_strict_i64 arg_ptrs[2] arg_lens[2] box == 0
+    resp_not_int resp
+    return
+  end
+  ttl = box.val
+  check_expired db kp kl
+  if map_has db.types kp kl == 0
+    resp_int resp 0
+    return
+  end
+  if ttl <= 0
+    db_delete_key db kp kl
+    aof_record db arg_ptrs arg_lens
+    resp_int resp 1
+    return
+  end
+  mult = if is_ms != 0 then 1000000 else 1000000000 end
+  now = clock_ns
+  map_set_i64 db.expires kp kl (now + ttl * mult)
+  aof_record db arg_ptrs arg_lens
+  resp_int resp 1
+
+io cmd_ttl (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec, is_ms)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  if map_has db.types kp kl == 0
+    resp_int resp -2
+    return
+  end
+  if map_len db.expires == 0 || map_has db.expires kp kl == 0
+    resp_int resp -1
+    return
+  end
+  exp_ns = map_get_i64 db.expires kp kl 0
+  now = clock_ns
+  rem_ns = exp_ns - now
+  if rem_ns <= 0
+    db_delete_key db kp kl
+    resp_int resp -2
+    return
+  end
+  if is_ms != 0
+    ms = (rem_ns + 500000) / 1000000
+    resp_int resp ms
+  else
+    sec = (rem_ns + 500000000) / 1000000000
+    resp_int resp sec
+  end
+
+io cmd_persist (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  if map_has db.types kp kl == 0
+    resp_int resp 0
+    return
+  end
+  if map_len db.expires > 0 && map_del db.expires kp kl != 0
+    aof_record db arg_ptrs arg_lens
+    resp_int resp 1
+    return
+  end
+  resp_int resp 0
+
+# --- Hash Commands ---
+
+io cmd_hset (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc < 4 || ((argc - 2) % 2) != 0
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t != 0 && t != 2
+    resp_wrongtype resp
+    return
+  end
+  if t == 0
+    map_set_i64 db.types kp kl 2
+    map_set_i64 db.hash_lens kp kl 0
+  end
+  hf = db.hash_fields
+  kb = db.key_buf
+  added = 0
+  i = 2
+  while i < argc
+    make_hash_key db kp kl arg_ptrs[i] arg_lens[i]
+    ckp = bytes_ptr kb
+    ckl = bytes_len kb
+    if map_has hf ckp ckl == 0
+      added += 1
+    end
+    map_set hf ckp ckl arg_ptrs[i + 1] arg_lens[i + 1]
+    i += 2
+  end
+  if added > 0
+    map_add_i64 db.hash_lens kp kl added
+  end
+  aof_record db arg_ptrs arg_lens
+  resp_int resp added
+
+io cmd_hget (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_nil resp
+    return
+  end
+  if t != 2
+    resp_wrongtype resp
+    return
+  end
+  make_hash_key db kp kl arg_ptrs[2] arg_lens[2]
+  kb = db.key_buf
+  ckp = bytes_ptr kb
+  ckl = bytes_len kb
+  hf = db.hash_fields
+  vl = map_get_len hf ckp ckl
+  if vl < 0
+    resp_nil resp
+    return
+  end
+  if vl == 0
+    bytes_push resp "$0\r\n\r\n"
+    return
+  end
+  resp_bulk resp (map_get_ptr hf ckp ckl) vl
+
+io cmd_hdel (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc < 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_int resp 0
+    return
+  end
+  if t != 2
+    resp_wrongtype resp
+    return
+  end
+  hf = db.hash_fields
+  kb = db.key_buf
+  deleted = 0
+  for i 2 argc
+    make_hash_key db kp kl arg_ptrs[i] arg_lens[i]
+    if map_del hf (bytes_ptr kb) (bytes_len kb) != 0
+      deleted += 1
+    end
+  end
+  if deleted > 0
+    rem = map_add_i64 db.hash_lens kp kl (0 - deleted)
+    if rem <= 0
+      map_del db.types kp kl
+      map_del db.hash_lens kp kl
+      if map_len db.expires > 0
+        map_del db.expires kp kl
+      end
+    end
+    aof_record db arg_ptrs arg_lens
+  end
+  resp_int resp deleted
+
+io cmd_hexists (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_int resp 0
+    return
+  end
+  if t != 2
+    resp_wrongtype resp
+    return
+  end
+  make_hash_key db kp kl arg_ptrs[2] arg_lens[2]
+  kb = db.key_buf
+  resp_int resp (map_has db.hash_fields (bytes_ptr kb) (bytes_len kb))
+
+io cmd_hlen (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_int resp 0
+    return
+  end
+  if t != 2
+    resp_wrongtype resp
+    return
+  end
+  resp_int resp (map_get_i64 db.hash_lens kp kl 0)
+
+io cmd_hgetall (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_array_hdr resp 0
+    return
+  end
+  if t != 2
+    resp_wrongtype resp
+    return
+  end
+  cnt = map_get_i64 db.hash_lens kp kl 0
+  resp_array_hdr resp (cnt * 2)
+  hf = db.hash_fields
+  total = map_len hf
+  for i 0 total
+    ekp = map_key_ptr hf i
+    ekl = map_key_len hf i
+    if ekl >= 4 + kl && ptr_read_i32 ekp 0 == kl && (kl == 0 || mem_eq (ekp + 4) kp kl)
+      resp_bulk resp (ekp + 4 + kl) (ekl - 4 - kl)
+      resp_bulk resp (map_val_ptr hf i) (map_val_len hf i)
+    end
+  end
+
+# --- List Commands ---
+
+io cmd_push (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec, is_right)
+  argc = vec_len arg_ptrs
+  if argc < 3
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t != 0 && t != 3
+    resp_wrongtype resp
+    return
+  end
+  head = 0
+  tail = 0
+  if t == 0
+    map_set_i64 db.types kp kl 3
+  else
+    head = map_get_i64 db.list_head kp kl 0
+    tail = map_get_i64 db.list_tail kp kl 0
+  end
+  li = db.list_items
+  kb = db.key_buf
+  for i 2 argc
+    if is_right != 0
+      make_list_key db tail kp kl
+      map_set li (bytes_ptr kb) (bytes_len kb) arg_ptrs[i] arg_lens[i]
+      tail += 1
+    else
+      head -= 1
+      make_list_key db head kp kl
+      map_set li (bytes_ptr kb) (bytes_len kb) arg_ptrs[i] arg_lens[i]
+    end
+  end
+  map_set_i64 db.list_head kp kl head
+  map_set_i64 db.list_tail kp kl tail
+  aof_record db arg_ptrs arg_lens
+  resp_int resp (tail - head)
+
+io cmd_pop (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec, is_right)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_nil resp
+    return
+  end
+  if t != 3
+    resp_wrongtype resp
+    return
+  end
+  head = map_get_i64 db.list_head kp kl 0
+  tail = map_get_i64 db.list_tail kp kl 0
+  if tail <= head
+    db_delete_key db kp kl
+    resp_nil resp
+    return
+  end
+  idx = 0
+  if is_right != 0
+    tail -= 1
+    idx = tail
+  else
+    idx = head
+    head += 1
+  end
+  make_list_key db idx kp kl
+  kb = db.key_buf
+  ckp = bytes_ptr kb
+  ckl = bytes_len kb
+  li = db.list_items
+  resp_bulk resp (map_get_ptr li ckp ckl) (map_get_len li ckp ckl)
+  map_del li ckp ckl
+  if head == tail
+    map_del db.types kp kl
+    map_del db.list_head kp kl
+    map_del db.list_tail kp kl
+    if map_len db.expires > 0
+      map_del db.expires kp kl
+    end
+  else
+    map_set_i64 db.list_head kp kl head
+    map_set_i64 db.list_tail kp kl tail
+  end
+  aof_record db arg_ptrs arg_lens
+
+io cmd_llen (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_int resp 0
+    return
+  end
+  if t != 3
+    resp_wrongtype resp
+    return
+  end
+  head = map_get_i64 db.list_head kp kl 0
+  tail = map_get_i64 db.list_tail kp kl 0
+  resp_int resp (tail - head)
+
+io cmd_lrange (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 4
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  box:I64Box = db.num_box
+  if parse_strict_i64 arg_ptrs[2] arg_lens[2] box == 0
+    resp_not_int resp
+    return
+  end
+  start = box.val
+  if parse_strict_i64 arg_ptrs[3] arg_lens[3] box == 0
+    resp_not_int resp
+    return
+  end
+  stop = box.val
+
+  kp = arg_ptrs[1]
+  kl = arg_lens[1]
+  check_expired db kp kl
+  t = map_get_i64 db.types kp kl 0
+  if t == 0
+    resp_array_hdr resp 0
+    return
+  end
+  if t != 3
+    resp_wrongtype resp
+    return
+  end
+  head = map_get_i64 db.list_head kp kl 0
+  tail = map_get_i64 db.list_tail kp kl 0
+  n = tail - head
+  if start < 0
+    start += n
+  end
+  if stop < 0
+    stop += n
+  end
+  if start < 0
+    start = 0
+  end
+  if stop >= n
+    stop = n - 1
+  end
+  if n <= 0 || start > stop || start >= n
+    resp_array_hdr resp 0
+    return
+  end
+  cnt = stop - start + 1
+  resp_array_hdr resp cnt
+  li = db.list_items
+  kb = db.key_buf
+  i = start
+  while i <= stop
+    make_list_key db (head + i) kp kl
+    ckp = bytes_ptr kb
+    ckl = bytes_len kb
+    resp_bulk resp (map_get_ptr li ckp ckl) (map_get_len li ckp ckl)
+    i += 1
+  end
+
+# --- KEYS Pattern Scan ---
+
+io cmd_keys (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  if vec_len arg_ptrs != 2
+    resp_arity resp arg_ptrs[0] arg_lens[0]
+    return
+  end
+  pat_p = arg_ptrs[1]
+  pat_l = arg_lens[1]
+  has_exp = map_len db.expires
+  now = if has_exp > 0 then clock_ns else 0 end
+  n = map_len db.types
+  idxs:vec = db.scan_idxs
+  vec_clear idxs
+  for i 0 n
+    kp = map_key_ptr db.types i
+    kl = map_key_len db.types i
+    if has_exp > 0 && map_has db.expires kp kl != 0
+      if now >= map_get_i64 db.expires kp kl 0
+        continue
+      end
+    end
+    if glob_match pat_p pat_l kp kl != 0
+      vec_push idxs i
+    end
+  end
+  m = vec_len idxs
+  resp_array_hdr resp m
+  for j 0 m
+    idx = idxs[j]
+    resp_bulk resp (map_key_ptr db.types idx) (map_key_len db.types idx)
+  end
+
+# --- Fast Case-Insensitive Command Dispatcher ---
+
+io exec_cmd (db:RedisDb, resp, arg_ptrs:vec, arg_lens:vec)
+  argc = vec_len arg_ptrs
+  if argc <= 0
+    return
+  end
+  cp = arg_ptrs[0]
+  cl = arg_lens[0]
+  if cl <= 0
+    bytes_push resp "-ERR unknown command ''\r\n"
+    return
+  end
+
+  # Fast dispatch by command length for ultra-low overhead on GET/SET/INCR/PING
+  if cl == 3
+    if mem_cmp_ci cp cl "GET" == 0
+      cmd_get db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "SET" == 0
+      cmd_set db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "DEL" == 0
+      cmd_del db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "TTL" == 0
+      cmd_ttl db resp arg_ptrs arg_lens 0
+      return
+    end
+  elif cl == 4
+    if mem_cmp_ci cp cl "INCR" == 0
+      if argc != 2
+        resp_arity resp cp cl
+      else
+        cmd_incr_delta db resp arg_ptrs arg_lens 1
+      end
+      return
+    elif mem_cmp_ci cp cl "DECR" == 0
+      if argc != 2
+        resp_arity resp cp cl
+      else
+        cmd_incr_delta db resp arg_ptrs arg_lens -1
+      end
+      return
+    elif mem_cmp_ci cp cl "PING" == 0
+      cmd_ping resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "ECHO" == 0
+      cmd_echo resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "MGET" == 0
+      cmd_mget db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "MSET" == 0
+      cmd_mset db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "HSET" == 0
+      cmd_hset db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "HGET" == 0
+      cmd_hget db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "HDEL" == 0
+      cmd_hdel db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "HLEN" == 0
+      cmd_hlen db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "LPOP" == 0
+      cmd_pop db resp arg_ptrs arg_lens 0
+      return
+    elif mem_cmp_ci cp cl "RPOP" == 0
+      cmd_pop db resp arg_ptrs arg_lens 1
+      return
+    elif mem_cmp_ci cp cl "LLEN" == 0
+      cmd_llen db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "PTTL" == 0
+      cmd_ttl db resp arg_ptrs arg_lens 1
+      return
+    elif mem_cmp_ci cp cl "KEYS" == 0
+      cmd_keys db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "INFO" == 0
+      cmd_info db resp
+      return
+    elif mem_cmp_ci cp cl "QUIT" == 0
+      db.quit_flag = 1
+      resp_ok resp
+      return
+    end
+  elif cl == 5
+    if mem_cmp_ci cp cl "LPUSH" == 0
+      cmd_push db resp arg_ptrs arg_lens 0
+      return
+    elif mem_cmp_ci cp cl "RPUSH" == 0
+      cmd_push db resp arg_ptrs arg_lens 1
+      return
+    end
+  elif cl == 6
+    if mem_cmp_ci cp cl "EXISTS" == 0
+      cmd_exists db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "INCRBY" == 0
+      cmd_incrby db resp arg_ptrs arg_lens 0
+      return
+    elif mem_cmp_ci cp cl "DECRBY" == 0
+      cmd_incrby db resp arg_ptrs arg_lens 1
+      return
+    elif mem_cmp_ci cp cl "APPEND" == 0
+      cmd_append db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "STRLEN" == 0
+      cmd_strlen db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "GETSET" == 0
+      cmd_getset db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "EXPIRE" == 0
+      cmd_expire db resp arg_ptrs arg_lens 0
+      return
+    elif mem_cmp_ci cp cl "LRANGE" == 0
+      cmd_lrange db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "DBSIZE" == 0
+      cmd_dbsize db resp arg_ptrs arg_lens
+      return
+    end
+  elif cl == 7
+    if mem_cmp_ci cp cl "PEXPIRE" == 0
+      cmd_expire db resp arg_ptrs arg_lens 1
+      return
+    elif mem_cmp_ci cp cl "PERSIST" == 0
+      cmd_persist db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "HEXISTS" == 0
+      cmd_hexists db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "HGETALL" == 0
+      cmd_hgetall db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "FLUSHDB" == 0
+      cmd_flushdb db resp arg_ptrs arg_lens
+      return
+    elif mem_cmp_ci cp cl "COMMAND" == 0
+      resp_array_hdr resp 0
+      return
+    end
+  end
+
+  bytes_push resp "-ERR unknown command '"
+  bytes_push resp cp cl
+  bytes_push resp "'\r\n"

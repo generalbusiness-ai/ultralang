@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.28 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.29 — Agent Spec
 Line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
 Files: single `.ultra` OR directory with `main.ultra` + sibling `*.ultra` (merged sorted).
 
@@ -39,6 +39,7 @@ Invariants (BFS-checked at `check`/`build`/`swap`; flags unreachable `dead_tx`):
 
 `tx <name> (p0:lo..hi, ...)` (atomic, clamped writes, pure `fn` calls evaluated in BFS; registers are directly readable & assignable: `guard bal >= amt; bal -= amt; spent += amt`, or explicit `reg_get r`/`reg_set r v`; multi-stmt `;` supported; put `guard` BEFORE writes!):
 - Scalar ops + direct register read/write (`r = expr`, `r +=|-=|*= expr`, `reg_get r`, `reg_set r v`), `tbl_has t id`, `tbl_get t id <col>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard <expr>`, `emit tag val`, `call fn args...`.
+- Return value: last expression (or `return <expr>`) is `return_val`; `emit tag val` emits a side-channel event and evaluates to `1` (do NOT put `emit` last if you want a custom `return_val`!).
 
 ## 3. Effectful Native `io` (100% Cranelift JIT + True AOT Mach-O/ELF)
 Header: `io <name> (p0, st:MyStruct, xs:i64[], v:vec)`
@@ -76,6 +77,7 @@ io main ()
 
 ## 4. CLI (`ultra`)
 - `ultra spec` | `ultra check [--against <pid|sock>] <path>` | `ultra run <path> [entry] [-- args...]` (or `<path> <fn> <json>` / `--repl <path>` / `--bench N <path> <fn> <json>`)
+- `--repl` stdin JSON: `{"cmd":"step","tx":"NAME","args":[1]}` / `{"cmd":"state"}`
 - `ultra build <path|--from pid|sock> [-o exe]` (AOT Mach-O/ELF unless `hotswap_poll` used)
 - `ultra inspect <pid|sock>` | `ultra swap <pid|sock> <path>` | `ultra rollback <pid|sock>` | `ultra pull <pid|sock|exe> [-o out.ultra]`
 "#;

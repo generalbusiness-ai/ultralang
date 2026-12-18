@@ -1,0 +1,314 @@
+# examples/ultraredis/resp.ultra — RESP2 wire parser/encoder, strict integer parser, glob matcher & AOF serializer.
+# 100% pure ext:0.
+
+io resp_ok (resp)
+  bytes_push resp "+OK\r\n"
+
+io resp_pong (resp)
+  bytes_push resp "+PONG\r\n"
+
+io resp_nil (resp)
+  bytes_push resp "$-1\r\n"
+
+io resp_int (resp, n)
+  bytes_push_u8 resp ':'
+  bytes_push_i64 resp n
+  bytes_push resp "\r\n"
+
+io resp_bulk (resp, p, l)
+  bytes_push_u8 resp '$'
+  bytes_push_i64 resp l
+  bytes_push resp "\r\n"
+  if l > 0
+    bytes_push resp p l
+  end
+  bytes_push resp "\r\n"
+
+io resp_array_hdr (resp, n)
+  bytes_push_u8 resp '*'
+  bytes_push_i64 resp n
+  bytes_push resp "\r\n"
+
+io resp_wrongtype (resp)
+  bytes_push resp "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+
+io resp_arity (resp, cmd_p, cmd_l)
+  bytes_push resp "-ERR wrong number of arguments for '"
+  bytes_push resp cmd_p cmd_l
+  bytes_push resp "' command\r\n"
+
+io resp_not_int (resp)
+  bytes_push resp "-ERR value is not an integer or out of range\r\n"
+
+# Strict Redis integer parser (full signed i64 range, rejects whitespace/garbage/overflow).
+# Writes parsed value to `out.val` and returns 1 on success, 0 on error.
+io parse_strict_i64 (p, l, out:I64Box) -> i64
+  if l <= 0
+    return 0
+  end
+  i = 0
+  neg = 0
+  c0 = ptr_read_u8 p 0
+  if c0 == '-'
+    neg = 1
+    i = 1
+    if l == 1
+      return 0
+    end
+  end
+  val = 0
+  if neg == 0
+    while i < l
+      c = ptr_read_u8 p i
+      if c < '0' || c > '9'
+        return 0
+      end
+      d = c - '0'
+      if val > 922337203685477580 || (val == 922337203685477580 && d > 7)
+        return 0
+      end
+      val = val * 10 + d
+      i += 1
+    end
+  else
+    while i < l
+      c = ptr_read_u8 p i
+      if c < '0' || c > '9'
+        return 0
+      end
+      d = c - '0'
+      if val < -922337203685477580 || (val == -922337203685477580 && d > 8)
+        return 0
+      end
+      val = val * 10 - d
+      i += 1
+    end
+  end
+  out.val = val
+  1
+
+# Iterative Redis glob pattern matcher supporting `*`, `?`, `[abc]`/`[^a]`/`[a-z]`, and `\` escape.
+io glob_match (pat_p, pat_l, str_p, str_l) -> i64
+  if pat_l == 1 && ptr_read_u8 pat_p 0 == '*'
+    return 1
+  end
+  pi = 0
+  si = 0
+  star_pi = -1
+  star_si = 0
+  while si < str_l
+    if pi < pat_l
+      pc = ptr_read_u8 pat_p pi
+      if pc == '*'
+        star_pi = pi
+        pi += 1
+        star_si = si
+        continue
+      elif pc == '?'
+        pi += 1
+        si += 1
+        continue
+      elif pc == '\\' && pi + 1 < pat_l
+        if ptr_read_u8 pat_p (pi + 1) == ptr_read_u8 str_p si
+          pi += 2
+          si += 1
+          continue
+        end
+      elif pc == '['
+        sc = ptr_read_u8 str_p si
+        j = pi + 1
+        invert = 0
+        if j < pat_l && ptr_read_u8 pat_p j == '^'
+          invert = 1
+          j += 1
+        end
+        matched = 0
+        closed = 0
+        while j < pat_l
+          cj = ptr_read_u8 pat_p j
+          if cj == ']'
+            closed = 1
+            j += 1
+            break
+          end
+          if cj == '\\' && j + 1 < pat_l
+            j += 1
+            cj = ptr_read_u8 pat_p j
+          end
+          if j + 2 < pat_l && ptr_read_u8 pat_p (j + 1) == '-' && ptr_read_u8 pat_p (j + 2) != ']'
+            hi = ptr_read_u8 pat_p (j + 2)
+            if sc >= cj && sc <= hi
+              matched = 1
+            end
+            j += 3
+          else
+            if sc == cj
+              matched = 1
+            end
+            j += 1
+          end
+        end
+        if closed != 0
+          ok = if invert != 0 then (matched == 0) else (matched != 0) end
+          if ok
+            pi = j
+            si += 1
+            continue
+          end
+        else
+          if sc == '['
+            pi += 1
+            si += 1
+            continue
+          end
+        end
+      elif pc == ptr_read_u8 str_p si
+        pi += 1
+        si += 1
+        continue
+      end
+    end
+    if star_pi >= 0
+      star_si += 1
+      si = star_si
+      pi = star_pi + 1
+    else
+      return 0
+    end
+  end
+  while pi < pat_l && ptr_read_u8 pat_p pi == '*'
+    pi += 1
+  end
+  if pi == pat_l then 1 else 0 end
+
+# Parse one complete RESP2 multibulk array OR inline command starting at `pos` in `buf[0..buf_len]`.
+# Populates `arg_ptrs` and `arg_lens` with zero-copy slices into `buf`.
+# Returns:
+#   > pos : new byte offset after consumed command
+#   -1    : incomplete frame (caller should read more bytes)
+#   -2    : protocol error
+io parse_resp_cmd (buf, buf_len, pos, arg_ptrs:vec, arg_lens:vec, num_box:I64Box) -> i64
+  vec_clear arg_ptrs
+  vec_clear arg_lens
+  if pos >= buf_len
+    return -1
+  end
+  first = ptr_read_u8 buf pos
+  if first == '*'
+    nl = mem_find_u8 (buf + pos) (buf_len - pos) '\n'
+    if nl < 0
+      return -1
+    end
+    if nl < 2 || ptr_read_u8 buf (pos + nl - 1) != '\r'
+      return -2
+    end
+    if parse_strict_i64 (buf + pos + 1) (nl - 2) num_box == 0
+      return -2
+    end
+    argc = num_box.val
+    cur = pos + nl + 1
+    if argc <= 0
+      return cur
+    end
+    if argc > 1048576
+      return -2
+    end
+    i = 0
+    while i < argc
+      if cur >= buf_len
+        return -1
+      end
+      if ptr_read_u8 buf cur != '$'
+        return -2
+      end
+      nl2 = mem_find_u8 (buf + cur) (buf_len - cur) '\n'
+      if nl2 < 0
+        return -1
+      end
+      if nl2 < 2 || ptr_read_u8 buf (cur + nl2 - 1) != '\r'
+        return -2
+      end
+      if parse_strict_i64 (buf + cur + 1) (nl2 - 2) num_box == 0
+        return -2
+      end
+      blen = num_box.val
+      if blen < 0
+        return -2
+      end
+      data_start = cur + nl2 + 1
+      arg_end = data_start + blen + 2
+      if arg_end > buf_len
+        return -1
+      end
+      if ptr_read_u8 buf (data_start + blen) != '\r' || ptr_read_u8 buf (data_start + blen + 1) != '\n'
+        return -2
+      end
+      vec_push arg_ptrs (buf + data_start)
+      vec_push arg_lens blen
+      cur = arg_end
+      i += 1
+    end
+    return cur
+  end
+
+  # Inline command: tokens separated by spaces/tabs up to '\n' (supports "..." and '...')
+  nl = mem_find_u8 (buf + pos) (buf_len - pos) '\n'
+  if nl < 0
+    return -1
+  end
+  line_end = pos + nl
+  if line_end > pos && ptr_read_u8 buf (line_end - 1) == '\r'
+    line_end -= 1
+  end
+  p = pos
+  while p < line_end
+    while p < line_end
+      c = ptr_read_u8 buf p
+      if c != ' ' && c != '\t'
+        break
+      end
+      p += 1
+    end
+    if p >= line_end
+      break
+    end
+    c = ptr_read_u8 buf p
+    if c == '"' || c == '\''
+      q = c
+      p += 1
+      start = p
+      while p < line_end && ptr_read_u8 buf p != q
+        p += 1
+      end
+      if p >= line_end
+        return -2
+      end
+      vec_push arg_ptrs (buf + start)
+      vec_push arg_lens (p - start)
+      p += 1
+    else
+      start = p
+      while p < line_end
+        ch = ptr_read_u8 buf p
+        if ch == ' ' || ch == '\t'
+          break
+        end
+        p += 1
+      end
+      vec_push arg_ptrs (buf + start)
+      vec_push arg_lens (p - start)
+    end
+  end
+  pos + nl + 1
+
+# Append the current command in RESP2 multibulk format to `db.aof_buf` when AOF is active.
+io aof_record (db:RedisDb, arg_ptrs:vec, arg_lens:vec)
+  if db.aof_enabled == 0 || db.replaying != 0
+    return
+  end
+  aof = db.aof_buf
+  argc = vec_len arg_ptrs
+  resp_array_hdr aof argc
+  for i 0 argc
+    resp_bulk aof arg_ptrs[i] arg_lens[i]
+  end

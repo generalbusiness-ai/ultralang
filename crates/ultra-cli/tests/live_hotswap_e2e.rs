@@ -3365,3 +3365,134 @@ fn test_v028_portable_tcp_listen_connect_accept_close() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v029_tx_return_and_repl_schema_hint() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v029_tx_ret_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+state Room
+reg bonus 0..100 5
+tbl clients cap 8 cols 1
+rel members cap 32 arity 2
+
+tx JOIN (cid:0..7, ch:0..3)
+tbl_put clients cid 1
+rel_add members cid ch
+return cid + ch + bonus
+
+tx CHECK_MEMBER (cid:0..7, ch:0..3)
+r = rel_has members cid ch
+emit 0 r
+return r
+
+tx CHECK_DIRECT (cid:0..7, ch:0..3)
+return rel_has members cid ch
+
+tx SUM_PARENS (a:0..10, b:0..10)
+return (a + b)
+
+inv no_ghosts no_dangling members 0 clients
+"#;
+
+    let path = tmp.join("room.ultra");
+    std::fs::write(&path, src).unwrap();
+
+    let mut child = Command::new(bin)
+        .args(["run", "--repl"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ultra run --repl");
+
+    let script = [
+        // 1. Before JOIN: CHECK_MEMBER emits (0, 0) AND returns 0 (not 1 from emit!)
+        serde_json::json!({"cmd": "step", "tx": "CHECK_MEMBER", "args": [1, 2]}).to_string(),
+        // 2. Direct `return rel_has members cid ch` returns 0
+        serde_json::json!({"cmd": "step", "tx": "CHECK_DIRECT", "args": [1, 2]}).to_string(),
+        // 3. JOIN returns 1 + 2 + 5 = 8
+        serde_json::json!({"cmd": "step", "tx": "JOIN", "args": [1, 2]}).to_string(),
+        // 4. After JOIN: CHECK_MEMBER emits (0, 1) AND returns 1
+        serde_json::json!({"cmd": "step", "tx": "CHECK_MEMBER", "args": [1, 2]}).to_string(),
+        // 5. Direct `return rel_has members cid ch` returns 1
+        serde_json::json!({"cmd": "step", "tx": "CHECK_DIRECT", "args": [1, 2]}).to_string(),
+        // 6. `return (a + b)` returns 0 and non-zero
+        serde_json::json!({"cmd": "step", "tx": "SUM_PARENS", "args": [0, 0]}).to_string(),
+        serde_json::json!({"cmd": "step", "tx": "SUM_PARENS", "args": [6, 7]}).to_string(),
+        // 7. Malformed JSON inputs must return schema hint
+        r#"{"tx":"JOIN","args":[1,2]}"#.to_string(),
+        "not even json".to_string(),
+        // 8. REPL stays alive and serves valid commands afterwards
+        serde_json::json!({"cmd": "state"}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "ultra run --repl failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let lines: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 11, "expected 1 boot + 10 responses, got: {lines:?}");
+
+    assert_eq!(lines[0]["ok"], true);
+    // CHECK_MEMBER before JOIN -> return_val == 0 despite earlier `emit 0 r`
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[1]["step"]["committed"], true);
+    assert_eq!(lines[1]["step"]["return_val"], 0);
+    assert_eq!(lines[1]["step"]["emitted"], serde_json::json!([[0, 0]]));
+    // CHECK_DIRECT before JOIN -> 0
+    assert_eq!(lines[2]["step"]["return_val"], 0);
+    // JOIN -> 8
+    assert_eq!(lines[3]["step"]["return_val"], 8);
+    // CHECK_MEMBER after JOIN -> 1 + emitted [[0, 1]]
+    assert_eq!(lines[4]["step"]["return_val"], 1);
+    assert_eq!(lines[4]["step"]["emitted"], serde_json::json!([[0, 1]]));
+    // CHECK_DIRECT after JOIN -> 1
+    assert_eq!(lines[5]["step"]["return_val"], 1);
+    // SUM_PARENS(0,0) -> 0 and SUM_PARENS(6,7) -> 13
+    assert_eq!(lines[6]["step"]["return_val"], 0);
+    assert_eq!(lines[7]["step"]["return_val"], 13);
+
+    // Malformed JSON errors include expected JSON schema hint
+    for idx in [8usize, 9usize] {
+        assert_eq!(lines[idx]["ok"], false);
+        let err = lines[idx]["error"].as_str().unwrap();
+        assert!(
+            err.contains("invalid json cmd:")
+                && err.contains(r#"{"cmd":"step","tx":"NAME","args":[...]}"#)
+                && err.contains(r#"{"cmd":"state"}"#),
+            "expected schema hint in repl error, got: {err}"
+        );
+    }
+
+    // Subsequent valid state command still succeeds
+    assert_eq!(lines[10]["ok"], true);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

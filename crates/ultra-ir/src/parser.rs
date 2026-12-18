@@ -218,6 +218,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                         if stmt.is_empty() {
                             continue;
                         }
+                        let stmt = strip_tx_return(stmt, env, &reg_names, line_no)?;
                         let rewritten = desugar_tx_reg_stmt(stmt, &reg_names, &param_names);
                         for sub in expand_parens_lines(&rewritten, line_no)? {
                             let (binding, op) = parse_tx_op(
@@ -334,6 +335,10 @@ fn expand_parens_lines(line: &str, line_no: usize) -> Result<Vec<String>, ParseE
         let inner = cur[open + 1..close].trim();
         if inner.is_empty() {
             return Err(ParseError::new(line_no, "empty `()` sub-expression"));
+        }
+        if cur[..open].trim().is_empty() && cur[close + 1..].trim().is_empty() {
+            cur = inner.to_string();
+            break;
         }
         let tmp = format!("__p_{line_no}_{tmp_idx}");
         tmp_idx += 1;
@@ -1239,6 +1244,40 @@ fn state_reg_names(module: &Module) -> std::collections::HashSet<String> {
         .as_ref()
         .map(|s| s.regs.iter().map(|r| r.name.clone()).collect())
         .unwrap_or_default()
+}
+
+/// Canonical zero-IR desugaring of `return <expr>` inside `tx` blocks:
+/// strips a leading `return` keyword so `<expr>` lowers identically to a bare tx expression.
+fn strip_tx_return<'a>(
+    stmt: &'a str,
+    env: &HashMap<String, ValRef>,
+    reg_names: &std::collections::HashSet<String>,
+    line_no: usize,
+) -> Result<&'a str, ParseError> {
+    let Some(rest) = stmt.strip_prefix("return") else {
+        return Ok(stmt);
+    };
+    if rest.is_empty() {
+        if env.contains_key("return") || reg_names.contains("return") {
+            return Ok(stmt);
+        }
+        return Err(ParseError::new(
+            line_no,
+            "`return` in `tx` requires an expression: `return <expr>`",
+        ));
+    }
+    if rest.starts_with(char::is_whitespace) || rest.starts_with('(') {
+        let expr = rest.trim();
+        if !expr.is_empty()
+            && !matches!(
+                expr.split_whitespace().next(),
+                Some("=" | "+=" | "-=" | "*=")
+            )
+        {
+            return Ok(expr);
+        }
+    }
+    Ok(stmt)
 }
 
 /// Desugars register assignments (`phase = 1`, `released += balance`, `balance -= amt`)
@@ -2327,5 +2366,63 @@ rel_add members cid ch
         let m1 = parse_module(verbose).unwrap();
         let m2 = parse_module(sugar).unwrap();
         assert_eq!(m1.content_hash(), m2.content_hash());
+    }
+
+    #[test]
+    fn v029_tx_return_expr_hashes_identically() {
+        let bare = r#"
+state Room
+reg bonus 0..100 5
+tbl clients cap 16 cols 1
+rel members cap 64 arity 2
+
+tx CHECK_VAR (cid:0..15, ch:0..7)
+r = rel_has members cid ch
+emit 0 r
+r
+
+tx CHECK_REL (cid:0..15, ch:0..7)
+rel_has members cid ch
+
+tx SUM_INFIX (a:0..10, b:0..10)
+a + b
+
+tx SUM_REG (a:0..10)
+a + bonus
+
+tx ZERO ()
+0
+"#;
+        let with_return = r#"
+state Room
+reg bonus 0..100 5
+tbl clients cap 16 cols 1
+rel members cap 64 arity 2
+
+tx CHECK_VAR (cid:0..15, ch:0..7)
+r = rel_has members cid ch
+emit 0 r
+return r
+
+tx CHECK_REL (cid:0..15, ch:0..7)
+return rel_has members cid ch
+
+tx SUM_INFIX (a:0..10, b:0..10)
+return (a + b)
+
+tx SUM_REG (a:0..10)
+return a + bonus
+
+tx ZERO ()
+return 0
+"#;
+        let m1 = parse_module(bare).unwrap();
+        let m2 = parse_module(with_return).unwrap();
+        assert_eq!(m1.content_hash(), m2.content_hash());
+
+        // Bare `return` without an expression must report a clear parse error.
+        let bad = "state S\ntx BAD ()\nreturn\n";
+        let err = parse_module(bad).unwrap_err();
+        assert!(err.message.contains("requires an expression"));
     }
 }
