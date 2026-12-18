@@ -7,7 +7,7 @@ Files: single `.ultra` OR project directory containing `main.ultra` + sibling `*
 ## 1. Pure Functions (`fn`) — Total, Cranelift-JITted (0..=6 scalar args native ARM64/x86_64)
 Header: `fn <name> (p0:<ty>, p1:<ty>, ...) -> <ret_ty>` (or unnamed `(<ty>, ...)`).
 Types: `i64` | `b1` (0..1) | `u8` (0..255) | `lo..hi` | `[N]<iv>` | `[H,W]<iv>` (`N`/`H`/`W` const or sym).
-Bindings: `x = <op> ...` (local name) or positional `@0, @1, ...`. Last line is return value (bare `x` or `0` = `id x`).
+Bindings: `x = <op> ...` (local name) or positional `@0, @1, ...`. Last line is return value (bare `x` or `0` = `id x`). Inline parenthesized sub-expressions like `y = add (mul x 2) 1` work in `fn`, `tx`, and `io` (desugared cleanly to flat SSA with identical BLAKE3 content hashes).
 - Scalar/broadcast ops: `id`, `add`, `sub`, `mul`, `div` (proves rhs!=0), `divz` (x/0=0), `rem`, `mod` (Euclidean), `min`, `max`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `and`, `or`, `xor`, `shl` (0..63), `shr` (0..63), `neg`, `abs`, `not`, `sel cond t f`
 - Arrays: `iota n`, `fill len v`, `len a`, `rows a`, `cols a`, `at a i def`, `at2 a r c def`, `slice a start len`, `shift1 a d fill`, `shift2 a dr dc fill`, `win_sum1 w a`, `win_sum2 kh kw a`, `rev a`, `sort a`, `keep mask a`, `where a`, `hist a bins`
 - Reductions/linalg: `sum`, `sum_rows`, `sum_cols`, `prod`, `amin`, `amax`, `scan_add`, `scan_max`, `scan_min`, `dot a b`, `matmul a b`
@@ -29,7 +29,7 @@ Invariants (BFS model-checked at `check`/`build`/`swap`):
 - `inv <name> reg_bound <reg> ==|!=|<|<=|>|>= <lit|reg>`
 - `inv <name> count_bound tbl|rel|queue <target> ==|!=|<|<=|>|>= <lit>`
 
-Transactions (`tx <name> (p0:lo..hi, ...)` — atomic, clamped writes, no externs, pure scalar `call fn` faithfully evaluated during BFS model checking):
+Transactions (`tx <name> (p0:lo..hi, ...)` — atomic, clamped writes, no externs, pure scalar `call fn` faithfully evaluated during BFS model checking; inline parens like `guard (not (tbl_has t id))` and `reg_set n (tbl_count t)` work!):
 - Scalar ops + `reg_get r`, `reg_set r v`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard cond` (aborts tx cleanly if 0; put guards BEFORE writes), `emit tag val`, `call fn args...`.
 
 ## 3. Direct C FFI (`extern`/`ext`) & Effectful Routines (`io`)

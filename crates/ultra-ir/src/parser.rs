@@ -155,19 +155,23 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 }
                 Section::State(schema) => parse_state_item(schema, line, line_no)?,
                 Section::Fn(f, env) => {
-                    let slot = ValRef((f.params.len() + f.ops.len()) as u16);
-                    let (binding, op) = parse_fn_op(line, env, line_no)?;
-                    f.ops.push(op);
-                    if let Some(name) = binding {
-                        env.insert(name, slot);
+                    for sub in expand_parens_lines(line, line_no)? {
+                        let slot = ValRef((f.params.len() + f.ops.len()) as u16);
+                        let (binding, op) = parse_fn_op(&sub, env, line_no)?;
+                        f.ops.push(op);
+                        if let Some(name) = binding {
+                            env.insert(name, slot);
+                        }
                     }
                 }
                 Section::Tx(tx, env) => {
-                    let slot = ValRef((tx.params.len() + tx.ops.len()) as u16);
-                    let (binding, op) = parse_tx_op(line, env, line_no)?;
-                    tx.ops.push(op);
-                    if let Some(name) = binding {
-                        env.insert(name, slot);
+                    for sub in expand_parens_lines(line, line_no)? {
+                        let slot = ValRef((tx.params.len() + tx.ops.len()) as u16);
+                        let (binding, op) = parse_tx_op(&sub, env, line_no)?;
+                        tx.ops.push(op);
+                        if let Some(name) = binding {
+                            env.insert(name, slot);
+                        }
                     }
                 }
                 Section::Inv(name) => {
@@ -187,6 +191,76 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
 
     flush_section(&mut module, &mut section, src.lines().count().max(1))?;
     Ok(module)
+}
+
+/// Expands inline parenthesized sub-expressions `(op a b ...)` inside `fn`/`tx` lines into
+/// flat SSA temp bindings (`__p_<line>_<n> = op a b ...`) followed by the flattened outer line.
+/// Respects char literals `'('` and `')'`. Fast-paths lines with no parentheses.
+fn expand_parens_lines(line: &str, line_no: usize) -> Result<Vec<String>, ParseError> {
+    if !line.contains('(') && !line.contains(')') {
+        return Ok(vec![line.to_string()]);
+    }
+    let mut out = Vec::new();
+    let mut cur = line.to_string();
+    let mut tmp_idx = 0usize;
+    loop {
+        // Find the innermost `(...)` outside char literals.
+        let bytes = cur.as_bytes();
+        let mut last_open: Option<usize> = None;
+        let mut match_pair: Option<(usize, usize)> = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\\' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'(' {
+                last_open = Some(i);
+            } else if bytes[i] == b')' {
+                if let Some(open) = last_open {
+                    match_pair = Some((open, i));
+                    break;
+                }
+                return Err(ParseError::new(line_no, "unexpected `)` without matching `(`"));
+            }
+            i += 1;
+        }
+        let Some((open, close)) = match_pair else {
+            if last_open.is_some() {
+                return Err(ParseError::new(line_no, "unclosed `(` in expression"));
+            }
+            break;
+        };
+        let inner = cur[open + 1..close].trim();
+        if inner.is_empty() {
+            return Err(ParseError::new(line_no, "empty `()` sub-expression"));
+        }
+        let tmp = format!("__p_{line_no}_{tmp_idx}");
+        tmp_idx += 1;
+        out.push(format!("{tmp} = {inner}"));
+        let mut next = String::with_capacity(cur.len());
+        next.push_str(&cur[..open]);
+        if !next.ends_with(char::is_whitespace) && !next.is_empty() && !next.ends_with('(') {
+            next.push(' ');
+        }
+        next.push_str(&tmp);
+        let tail = &cur[close + 1..];
+        if !tail.starts_with(char::is_whitespace) && !tail.is_empty() && !tail.starts_with(')') {
+            next.push(' ');
+        }
+        next.push_str(tail);
+        cur = next;
+    }
+    out.push(cur);
+    Ok(out)
 }
 
 fn flush_section(
@@ -1284,6 +1358,44 @@ or b3 stay
 "#;
         let m1 = parse_module(positional).unwrap();
         let m2 = parse_module(named).unwrap();
+        assert_eq!(m1.content_hash(), m2.content_hash());
+    }
+
+    #[test]
+    fn parenthesized_fn_and_tx_hash_identically_to_flat_ssa() {
+        let flat = r#"
+state S
+reg cnt 0..16 0
+tbl items cap 16 (status)
+
+fn f (a:i64, b:i64) -> i64
+t0 = mul a 3
+t1 = sub b 1
+add t0 t1
+
+tx ADD (id:0..15)
+h = tbl_has items id
+nh = not h
+guard nh
+tbl_put items id 1
+c = tbl_count items
+reg_set cnt c
+"#;
+        let parens = r#"
+state S
+reg cnt 0..16 0
+tbl items cap 16 (status)
+
+fn f (a:i64, b:i64) -> i64
+add (mul a 3) (sub b 1)
+
+tx ADD (id:0..15)
+guard (not (tbl_has items id))
+tbl_put items id 1
+reg_set cnt (tbl_count items)
+"#;
+        let m1 = parse_module(flat).unwrap();
+        let m2 = parse_module(parens).unwrap();
         assert_eq!(m1.content_hash(), m2.content_hash());
     }
 }
