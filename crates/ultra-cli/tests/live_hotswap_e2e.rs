@@ -817,3 +817,104 @@ id all
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cli_args_and_ptr_write_native_and_standalone() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_cli_ptrw_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext c_malloc = malloc (n:i64) -> ptr
+ext c_free = free (p:ptr) -> void
+ext c_write = write (fd:i32, buf:ptr, n:i64) -> i64
+ext c_exit = exit (code:i32) -> void
+
+# Pure compute io using ptr_write_{u8,i32,i64} + ptr_read_{u8,i32,i64} -> Cranelift native io_jit!
+io fill_and_sum (p) -> i64
+ptr_write_u8 p 0 0x41
+ptr_write_i32 p 4 -77
+ptr_write_i64 p 8 123456789012
+a = ptr_read_u8 p 0
+b = ptr_read_i32 p 4
+c = ptr_read_i64 p 8
+s1 = add a b
+s2 = add s1 c
+id s2
+
+io main ()
+n = arg_count
+p = c_malloc 32
+sum = io_call fill_and_sum p
+c_free p
+ok_n = eq n 2
+a0 = arg_ptr 0
+l0 = arg_len 0
+a1 = arg_ptr 1
+l1 = arg_len 1
+c0 = ptr_read_u8 a0 0
+c1 = ptr_read_u8 a1 0
+ok_a = and (eq l0 2) (eq c0 '-')
+ok_b = and (eq l1 3) (eq c1 'f')
+ok_s = eq sum 123456789000
+all = and ok_n ok_s
+all = and all ok_a
+all = and all ok_b
+if all
+  c_write 1 a1 l1
+  c_write 1 "\n" 1
+  c_exit 0
+end
+c_exit 1
+"#;
+    // Note: keep flat SSA without parens in `ok_a`/`ok_b`!
+    let src = src
+        .replace("ok_a = and (eq l0 2) (eq c0 '-')", "ok_l0 = eq l0 2\nok_c0 = eq c0 '-'\nok_a = and ok_l0 ok_c0")
+        .replace("ok_b = and (eq l1 3) (eq c1 'f')", "ok_l1 = eq l1 3\nok_c1 = eq c1 'f'\nok_b = and ok_l1 ok_c1");
+
+    let path = tmp.join("cli_tool.ultra");
+    let exe = tmp.join("cli_tool_bin");
+    std::fs::write(&path, &src).unwrap();
+
+    let chk = Command::new(bin)
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_s = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_s.contains("native:1"),
+        "expected native:1, got: {chk_s} {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let bld = Command::new(bin)
+        .args(["build", path.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        bld.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+
+    // Standalone binary: passes args cleanly, zero stderr noise, exit 0!
+    let run = Command::new(&exe)
+        .args(["-i", "foo"])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "foo\n");
+    assert_eq!(String::from_utf8_lossy(&run.stderr), "");
+
+    // Wrong args -> exit 1!
+    let run_fail = Command::new(&exe)
+        .args(["only_one"])
+        .output()
+        .unwrap();
+    assert_eq!(run_fail.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&run_fail.stderr), "");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -79,18 +79,48 @@ fn embedded_payload() -> Option<Vec<u8>> {
     }
 }
 
+fn stmts_use_hotswap_poll(stmts: &[ultra_ir::IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        ultra_ir::IoStmt::Let { expr, .. }
+        | ultra_ir::IoStmt::Set { expr, .. }
+        | ultra_ir::IoStmt::Expr(expr) => matches!(expr, ultra_ir::IoExpr::HotswapPoll),
+        ultra_ir::IoStmt::If {
+            body, else_body, ..
+        } => stmts_use_hotswap_poll(body) || stmts_use_hotswap_poll(else_body),
+        ultra_ir::IoStmt::While { body, .. }
+        | ultra_ir::IoStmt::ForRange { body, .. }
+        | ultra_ir::IoStmt::ForTbl { body, .. } => stmts_use_hotswap_poll(body),
+        _ => false,
+    })
+}
+
+fn module_uses_hotswap_poll(m: &ultra_ir::Module) -> bool {
+    m.ios.iter().any(|io| stmts_use_hotswap_poll(&io.body))
+}
+
 fn run_embedded(payload: &[u8], cli_args: &[String]) {
-    // Parse optional runtime flags (`--watch <path>`, `--live <sock>`) without clobbering user args.
+    // Parse optional runtime flags (`--watch <path>`, `--live <sock>`) before `--` without
+    // clobbering user CLI args for standalone drop-in tools.
     let mut watch_path: Option<PathBuf> = env::var_os("ULTRA_WATCH").map(PathBuf::from);
     let mut sock_path: Option<PathBuf> = env::var_os("ULTRA_LIVE_SOCK").map(PathBuf::from);
+    let mut explicit_live = watch_path.is_some()
+        || sock_path.is_some()
+        || env::var_os("ULTRA_LIVE_LOG").is_some();
     let mut user_args: Vec<String> = Vec::new();
     let mut i = 0;
+    let mut after_sep = false;
     while i < cli_args.len() {
-        if cli_args[i] == "--watch" && i + 1 < cli_args.len() {
+        if !after_sep && cli_args[i] == "--" {
+            after_sep = true;
+            user_args.push(cli_args[i].clone());
+            i += 1;
+        } else if !after_sep && cli_args[i] == "--watch" && i + 1 < cli_args.len() {
             watch_path = Some(PathBuf::from(&cli_args[i + 1]));
+            explicit_live = true;
             i += 2;
-        } else if cli_args[i] == "--live" && i + 1 < cli_args.len() {
+        } else if !after_sep && cli_args[i] == "--live" && i + 1 < cli_args.len() {
             sock_path = Some(PathBuf::from(&cli_args[i + 1]));
+            explicit_live = true;
             i += 2;
         } else {
             user_args.push(cli_args[i].clone());
@@ -108,16 +138,24 @@ fn run_embedded(payload: &[u8], cli_args: &[String]) {
         eprintln!("ERR boot embedded program: {e}");
         process::exit(1);
     });
+    rt.set_cli_args(&user_args);
 
     if rt.active_module().ios.iter().any(|io| io.name == "main") {
-        let sock = sock_path.unwrap_or_else(|| default_sock_path(process::id()));
-        eprintln!(
-            "[ultra live] pid={} sock={} {}",
-            process::id(),
-            sock.display(),
-            boot.new_hash
-        );
-        if let Err(e) = rt.run_io_with_control("main", &[], watch_path.as_deref(), Some(&sock)) {
+        let want_sock =
+            sock_path.is_some() || watch_path.is_some() || module_uses_hotswap_poll(rt.active_module());
+        let sock = want_sock
+            .then(|| sock_path.unwrap_or_else(|| default_sock_path(process::id())));
+        if explicit_live && let Some(s) = &sock {
+            eprintln!(
+                "[ultra live] pid={} sock={} {}",
+                process::id(),
+                s.display(),
+                boot.new_hash
+            );
+        }
+        if let Err(e) =
+            rt.run_io_with_control("main", &[], watch_path.as_deref(), sock.as_deref())
+        {
             eprintln!("ERR io `main`: {e}");
             process::exit(1);
         }
@@ -741,15 +779,23 @@ fn cmd_pack(args: &[String]) {
 
 fn cmd_play(args: &[String]) {
     let Some(path) = args.first() else {
-        eprintln!("usage: ultra play <file.ultra | dir> [io_entry]");
+        eprintln!("usage: ultra play <file.ultra | dir> [io_entry] [-- <cli_args...>]");
         process::exit(2);
     };
-    let entry = args.get(1).map_or("main", String::as_str);
+    let sep = args.iter().position(|a| a == "--");
+    let (entry, user_args): (&str, &[String]) = match sep {
+        Some(pos) => {
+            let e = if pos > 1 { args[1].as_str() } else { "main" };
+            (e, &args[pos + 1..])
+        }
+        None => (args.get(1).map_or("main", String::as_str), &[]),
+    };
     let (mut rt, boot) = LiveRuntime::boot_path(Path::new(path), ModelCheckConfig::default())
         .unwrap_or_else(|e| {
             eprintln!("ERR boot `{path}`: {e}");
             process::exit(1);
         });
+    rt.set_cli_args(user_args);
     let sock = env::var_os("ULTRA_LIVE_SOCK")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_sock_path(process::id()));
@@ -768,8 +814,8 @@ fn cmd_play(args: &[String]) {
 }
 
 fn cmd_run(args: &[String]) {
-    if args.len() == 1 {
-        // Convenience: `ultra run <file.ultra | dir>` runs `io main` with live hot-swap!
+    if args.len() == 1 || (args.len() >= 2 && args[1] == "--") {
+        // Convenience: `ultra run <file.ultra | dir> [-- <args...>]` runs `io main` with live hot-swap!
         cmd_play(args);
         return;
     }

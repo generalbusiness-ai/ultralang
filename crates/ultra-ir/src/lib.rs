@@ -468,6 +468,9 @@ pub enum IoExpr {
     },
     TblCount { table: String },
     RelCount { rel: String },
+    ArgCount,
+    ArgLen { index: IoArg },
+    ArgPtr { index: IoArg },
     HotswapPoll,
 }
 
@@ -480,6 +483,9 @@ pub enum IoStmt {
     BufSetI32 { buf: IoArg, offset: IoArg, val: IoArg },
     BufSetI64 { buf: IoArg, offset: IoArg, val: IoArg },
     BufSetU8 { buf: IoArg, offset: IoArg, val: IoArg },
+    PtrWriteU8 { ptr: IoArg, offset: IoArg, val: IoArg },
+    PtrWriteI32 { ptr: IoArg, offset: IoArg, val: IoArg },
+    PtrWriteI64 { ptr: IoArg, offset: IoArg, val: IoArg },
     While { cond: IoArg, body: Vec<IoStmt> },
     If {
         cond: IoArg,
@@ -761,6 +767,9 @@ where
             IoStmt::BufSetI32 { .. }
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
+            | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteI64 { .. }
             | IoStmt::Break => {}
         }
     }
@@ -793,6 +802,9 @@ fn rewrite_io_stmts(stmts: &mut [IoStmt], ext_names: &std::collections::HashSet<
             IoStmt::BufSetI32 { .. }
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
+            | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteI64 { .. }
             | IoStmt::Break => {}
         }
     }

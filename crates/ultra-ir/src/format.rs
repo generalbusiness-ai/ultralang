@@ -529,6 +529,33 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
                     fmt_io_arg(val)
                 );
             }
+            IoStmt::PtrWriteU8 { ptr, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}ptr_write_u8 {} {} {}",
+                    fmt_io_arg(ptr),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::PtrWriteI32 { ptr, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}ptr_write_i32 {} {} {}",
+                    fmt_io_arg(ptr),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}ptr_write_i64 {} {} {}",
+                    fmt_io_arg(ptr),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
             IoStmt::While { cond, body } => {
                 let _ = writeln!(out, "{pad}while {}", fmt_io_arg(cond));
                 format_io_stmts(out, body, indent + 1);
@@ -670,6 +697,9 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         }
         IoExpr::TblCount { table } => format!("tbl_count {table}"),
         IoExpr::RelCount { rel } => format!("rel_count {rel}"),
+        IoExpr::ArgCount => "arg_count".into(),
+        IoExpr::ArgLen { index } => format!("arg_len {}", fmt_io_arg(index)),
+        IoExpr::ArgPtr { index } => format!("arg_ptr {}", fmt_io_arg(index)),
         IoExpr::HotswapPoll => "hotswap_poll".into(),
     }
 }

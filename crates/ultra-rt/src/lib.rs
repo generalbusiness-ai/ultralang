@@ -99,6 +99,7 @@ pub struct LiveRuntime {
     history: Vec<(ContentHash, CheckedModule)>,
     epoch: u64,
     steps_executed: u64,
+    cli_args: Vec<std::ffi::CString>,
 }
 
 impl LiveRuntime {
@@ -155,9 +156,22 @@ impl LiveRuntime {
                 history: Vec::new(),
                 epoch: 0,
                 steps_executed: 0,
+                cli_args: Vec::new(),
             },
             report,
         ))
+    }
+
+    /// Sets user CLI arguments exposed to `io` routines via `arg_count`, `arg_len`, and `arg_ptr`.
+    pub fn set_cli_args<S: AsRef<str>>(&mut self, args: &[S]) {
+        self.cli_args = args
+            .iter()
+            .map(|a| {
+                let mut bytes = a.as_ref().as_bytes().to_vec();
+                bytes.retain(|&b| b != 0);
+                std::ffi::CString::new(bytes).expect("nul stripped")
+            })
+            .collect();
     }
 
     pub fn boot(src: &str, mc_cfg: ModelCheckConfig) -> Result<(Self, SwapReport), RtError> {
@@ -589,6 +603,44 @@ impl LiveRuntime {
                     let v = (resolve_fast_int(*val, base, stack) & 0xFF) as u8;
                     buffers.set_u8(ptr, off as usize, v)?;
                 }
+                FastStmt::PtrWriteU8 { ptr, offset, val } => {
+                    let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
+                    let off = resolve_fast_int(*offset, base, stack);
+                    if ptr_base != 0 && off >= 0 {
+                        let v = (resolve_fast_int(*val, base, stack) & 0xFF) as u8;
+                        // SAFETY: Caller passes writable pointer from C FFI (e.g. malloc) or buf_alloc.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            *((ptr_base as *mut u8).add(off as usize)) = v;
+                        }
+                    }
+                }
+                FastStmt::PtrWriteI32 { ptr, offset, val } => {
+                    let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
+                    let off = resolve_fast_int(*offset, base, stack);
+                    if ptr_base != 0 && off >= 0 {
+                        let v = resolve_fast_int(*val, base, stack) as i32;
+                        // SAFETY: Caller passes writable pointer from C FFI or buf_alloc; unaligned write is safe.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            ((ptr_base as *mut u8).add(off as usize) as *mut i32)
+                                .write_unaligned(v);
+                        }
+                    }
+                }
+                FastStmt::PtrWriteI64 { ptr, offset, val } => {
+                    let ptr_base = resolve_fast_int(*ptr, base, stack) as usize;
+                    let off = resolve_fast_int(*offset, base, stack);
+                    if ptr_base != 0 && off >= 0 {
+                        let v = resolve_fast_int(*val, base, stack);
+                        // SAFETY: Caller passes writable pointer from C FFI or buf_alloc; unaligned write is safe.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            ((ptr_base as *mut u8).add(off as usize) as *mut i64)
+                                .write_unaligned(v);
+                        }
+                    }
+                }
                 FastStmt::If {
                     cond,
                     body,
@@ -921,6 +973,27 @@ impl LiveRuntime {
             FastExpr::RelCount { rel_idx } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
                 Ok(snap.rels[*rel_idx].len() as i64)
+            }
+            FastExpr::ArgCount => Ok(self.cli_args.len() as i64),
+            FastExpr::ArgLen { index } => {
+                let idx = resolve_fast_int(*index, base, stack);
+                if idx < 0 {
+                    return Ok(0);
+                }
+                Ok(self
+                    .cli_args
+                    .get(idx as usize)
+                    .map_or(0, |s| s.as_bytes().len() as i64))
+            }
+            FastExpr::ArgPtr { index } => {
+                let idx = resolve_fast_int(*index, base, stack);
+                if idx < 0 {
+                    return Ok(0);
+                }
+                Ok(self
+                    .cli_args
+                    .get(idx as usize)
+                    .map_or(0, |s| s.as_ptr() as usize as i64))
             }
             FastExpr::HotswapPoll => {
                 let mut swapped = false;

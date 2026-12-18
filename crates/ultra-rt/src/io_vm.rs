@@ -103,6 +103,13 @@ pub enum FastExpr {
     RelCount {
         rel_idx: usize,
     },
+    ArgCount,
+    ArgLen {
+        index: FastArg,
+    },
+    ArgPtr {
+        index: FastArg,
+    },
     HotswapPoll,
 }
 
@@ -125,6 +132,21 @@ pub enum FastStmt {
     },
     BufSetU8 {
         buf: FastArg,
+        offset: FastArg,
+        val: FastArg,
+    },
+    PtrWriteU8 {
+        ptr: FastArg,
+        offset: FastArg,
+        val: FastArg,
+    },
+    PtrWriteI32 {
+        ptr: FastArg,
+        offset: FastArg,
+        val: FastArg,
+    },
+    PtrWriteI64 {
+        ptr: FastArg,
         offset: FastArg,
         val: FastArg,
     },
@@ -322,6 +344,27 @@ impl<'a> SlotCompiler<'a> {
                 IoStmt::BufSetU8 { buf, offset, val } => {
                     out.push(FastStmt::BufSetU8 {
                         buf: self.resolve_int_arg(buf)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::PtrWriteU8 { ptr, offset, val } => {
+                    out.push(FastStmt::PtrWriteU8 {
+                        ptr: self.resolve_int_arg(ptr)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::PtrWriteI32 { ptr, offset, val } => {
+                    out.push(FastStmt::PtrWriteI32 {
+                        ptr: self.resolve_int_arg(ptr)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                    out.push(FastStmt::PtrWriteI64 {
+                        ptr: self.resolve_int_arg(ptr)?,
                         offset: self.resolve_int_arg(offset)?,
                         val: self.resolve_int_arg(val)?,
                     });
@@ -572,6 +615,13 @@ impl<'a> SlotCompiler<'a> {
                     .ok_or_else(|| RtError::Io(format!("unknown rel `{rel}`")))?;
                 Ok(FastExpr::RelCount { rel_idx })
             }
+            IoExpr::ArgCount => Ok(FastExpr::ArgCount),
+            IoExpr::ArgLen { index } => Ok(FastExpr::ArgLen {
+                index: self.resolve_int_arg(index)?,
+            }),
+            IoExpr::ArgPtr { index } => Ok(FastExpr::ArgPtr {
+                index: self.resolve_int_arg(index)?,
+            }),
             IoExpr::HotswapPoll => Ok(FastExpr::HotswapPoll),
         }
     }

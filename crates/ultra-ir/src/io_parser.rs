@@ -471,6 +471,42 @@ fn parse_io_stmts_until(
                 let val = parse_io_arg(&toks[3], *line_no)?;
                 out.push(IoStmt::BufSetU8 { buf, offset, val });
             }
+            "ptr_write_u8" => {
+                if toks.len() != 4 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "ptr_write_u8 expects: ptr_write_u8 <ptr> <offset> <val>".into(),
+                    });
+                }
+                let ptr = parse_io_arg(&toks[1], *line_no)?;
+                let offset = parse_io_arg(&toks[2], *line_no)?;
+                let val = parse_io_arg(&toks[3], *line_no)?;
+                out.push(IoStmt::PtrWriteU8 { ptr, offset, val });
+            }
+            "ptr_write_i32" => {
+                if toks.len() != 4 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "ptr_write_i32 expects: ptr_write_i32 <ptr> <offset> <val>".into(),
+                    });
+                }
+                let ptr = parse_io_arg(&toks[1], *line_no)?;
+                let offset = parse_io_arg(&toks[2], *line_no)?;
+                let val = parse_io_arg(&toks[3], *line_no)?;
+                out.push(IoStmt::PtrWriteI32 { ptr, offset, val });
+            }
+            "ptr_write_i64" => {
+                if toks.len() != 4 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "ptr_write_i64 expects: ptr_write_i64 <ptr> <offset> <val>".into(),
+                    });
+                }
+                let ptr = parse_io_arg(&toks[1], *line_no)?;
+                let offset = parse_io_arg(&toks[2], *line_no)?;
+                let val = parse_io_arg(&toks[3], *line_no)?;
+                out.push(IoStmt::PtrWriteI64 { ptr, offset, val });
+            }
             "set" => {
                 if toks.len() < 3 {
                     return Err(ParseError {
@@ -507,6 +543,9 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
     if toks.len() == 1 {
         if toks[0] == "hotswap_poll" {
             return Ok(IoExpr::HotswapPoll);
+        }
+        if toks[0] == "arg_count" {
+            return Ok(IoExpr::ArgCount);
         }
         return Ok(IoExpr::Val(parse_io_arg(&toks[0], line_no)?));
     }
@@ -709,6 +748,29 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
         "rel_count" => Ok(IoExpr::RelCount {
             rel: toks[1].clone(),
         }),
+        "arg_count" => Ok(IoExpr::ArgCount),
+        "arg_len" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "arg_len expects: arg_len <index>".into(),
+                });
+            }
+            Ok(IoExpr::ArgLen {
+                index: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "arg_ptr" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "arg_ptr expects: arg_ptr <index>".into(),
+                });
+            }
+            Ok(IoExpr::ArgPtr {
+                index: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
         "hotswap_poll" => Ok(IoExpr::HotswapPoll),
         _ => {
             // Bare call shorthand: if not a built-in op, treat as `ext <op> args...`!

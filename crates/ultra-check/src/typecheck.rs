@@ -168,6 +168,9 @@ fn check_io_stmts(
             IoStmt::BufSetI32 { .. }
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
+            | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteI64 { .. }
             | IoStmt::Break => {}
             IoStmt::If {
                 body, else_body, ..
@@ -264,6 +267,9 @@ fn check_io_expr(
         | IoExpr::PtrReadU8 { .. }
         | IoExpr::PtrReadI32 { .. }
         | IoExpr::PtrReadI64 { .. }
+        | IoExpr::ArgCount
+        | IoExpr::ArgLen { .. }
+        | IoExpr::ArgPtr { .. }
         | IoExpr::HotswapPoll => {}
     }
     Ok(())

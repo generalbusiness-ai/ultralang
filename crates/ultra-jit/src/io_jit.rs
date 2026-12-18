@@ -147,6 +147,13 @@ fn stmts_eligible(
                 && arg_is_non_buf_int(offset, local_bufs)
                 && arg_is_non_buf_int(val, local_bufs)
         }
+        IoStmt::PtrWriteU8 { ptr, offset, val }
+        | IoStmt::PtrWriteI32 { ptr, offset, val }
+        | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+            arg_is_non_buf_int(ptr, local_bufs)
+                && arg_is_non_buf_int(offset, local_bufs)
+                && arg_is_non_buf_int(val, local_bufs)
+        }
         IoStmt::If {
             cond,
             body,
@@ -229,6 +236,9 @@ fn expr_eligible(
         | IoExpr::TblGet { .. }
         | IoExpr::TblCount { .. }
         | IoExpr::RelCount { .. }
+        | IoExpr::ArgCount
+        | IoExpr::ArgLen { .. }
+        | IoExpr::ArgPtr { .. }
         | IoExpr::HotswapPoll => false,
     }
 }
@@ -684,6 +694,15 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         }
                     }
                 }
+                IoStmt::PtrWriteU8 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 1)?;
+                }
+                IoStmt::PtrWriteI32 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 4)?;
+                }
+                IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 8)?;
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -987,5 +1006,58 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
         self.b.switch_to_block(merge_blk);
         self.b.seal_block(merge_blk);
         Ok(self.b.block_params(merge_blk)[0])
+    }
+
+    fn emit_ptr_write(
+        &mut self,
+        ptr: &IoArg,
+        offset: &IoArg,
+        val: &IoArg,
+        width: u8,
+    ) -> Result<(), EvalError> {
+        let p = self.eval_arg(ptr)?;
+        let off = self.eval_arg(offset)?;
+        let v = self.eval_arg(val)?;
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let p_ok = self.b.ins().icmp(IntCC::NotEqual, p, zero);
+        let off_known_non_neg = match offset {
+            IoArg::Lit(c) => *c >= 0,
+            IoArg::Var(name) => self.non_neg_vars.contains(name),
+            IoArg::Str(_) => false,
+        };
+        let ok = if off_known_non_neg {
+            p_ok
+        } else {
+            let off_ok = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, zero);
+            self.b.ins().band(p_ok, off_ok)
+        };
+
+        let store_blk = self.b.create_block();
+        let done_blk = self.b.create_block();
+        self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
+        self.b.switch_to_block(store_blk);
+        self.b.seal_block(store_blk);
+        let addr_i64 = self.b.ins().iadd(p, off);
+        let addr = if self.ptr_ty == types::I64 {
+            addr_i64
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, addr_i64)
+        };
+        match width {
+            1 => {
+                self.b.ins().istore8(MemFlagsData::new(), v, addr, 0);
+            }
+            4 => {
+                self.b.ins().istore32(MemFlagsData::new(), v, addr, 0);
+            }
+            8 => {
+                self.b.ins().store(MemFlagsData::new(), v, addr, 0);
+            }
+            _ => unreachable!(),
+        }
+        self.b.ins().jump(done_blk, &[]);
+        self.b.switch_to_block(done_blk);
+        self.b.seal_block(done_blk);
+        Ok(())
     }
 }
