@@ -1,0 +1,720 @@
+# Drop-in POSIX `diff` CLI (`examples/ultradiff`) — 100% portable `ext:0`, AOT, macOS+Linux!
+# Uses built-in `file_read`, `dir_list_typed`, `path_stat`, `io_read_all`, `io_write`,
+# `mem_eq`, `mem_cmp`, `mem_cmp_ci`, `mem_find_u8`, `mem_count_u8`, `mem_hash`,
+# `map`/`map_sort`, `vec`, `bytes`, `array`, and `exit` — ZERO C `extern`s!
+
+io ud_err (msg_p, msg_l)
+  io_write 2 "ultradiff: "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  0
+
+io ud_err_file (fp, fl, msg_p, msg_l)
+  io_write 2 "ultradiff: "
+  io_write 2 fp fl
+  io_write 2 ": "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  0
+
+io ud_parse_uint (p, n) -> i64
+  if n <= 0; return -1; end
+  acc = 0
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'; return -1; end
+    acc = acc * 10 + (c - '0')
+  end
+  acc
+
+io ud_starts_with (s, n, pre, plen) -> i64
+  if n < plen; return 0; end
+  mem_eq s pre plen
+
+io ud_basename_start (p, n) -> i64
+  e = n
+  while e > 1 && (ptr_read_u8 p (e - 1)) == '/'
+    e -= 1
+  end
+  i = e - 1
+  while i >= 0 && (ptr_read_u8 p i) != '/'
+    i -= 1
+  end
+  i + 1
+
+io ud_basename_end (p, n) -> i64
+  e = n
+  while e > 1 && (ptr_read_u8 p (e - 1)) == '/'
+    e -= 1
+  end
+  e
+
+io ud_emit_brief (cfg:DiffCfg, p1, l1, p2, l2)
+  out = cfg.out
+  bytes_push out "Files "
+  bytes_push out p1 l1
+  bytes_push out " and "
+  bytes_push out p2 l2
+  bytes_push out " differ\n"
+  ud_maybe_flush cfg
+  0
+
+# Zero-alloc lockstep line comparator for `-q` when `-i`/`-b`/`-w` is enabled.
+# Returns 0 if equal, 1 if different.
+io ud_diff_brief_norm (ap, al, bp, bl, norm_flags, check_nl) -> i64
+  pa = 0; pb = 0
+  while pa < al && pb < bl
+    nla = mem_find_u8 (ap + pa) (al - pa) '\n'
+    la = if nla < 0 then (al - pa) else nla end
+    has_nla = if nla < 0 then 0 else 1 end
+    nlb = mem_find_u8 (bp + pb) (bl - pb) '\n'
+    lb = if nlb < 0 then (bl - pb) else nlb end
+    has_nlb = if nlb < 0 then 0 else 1 end
+    if (ud_norm_eq (ap + pa) la has_nla (bp + pb) lb has_nlb norm_flags check_nl) == 0
+      return 1
+    end
+    pa = if nla < 0 then al else (pa + nla + 1) end
+    pb = if nlb < 0 then bl else (pb + nlb + 1) end
+  end
+  if pa < al || pb < bl then 1 else 0 end
+
+# Compare two in-memory buffers (ap[0..al] vs bp[0..bl]).
+# Returns 0 if identical, 1 if different.
+io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
+  # 1. Instant whole-file SIMD `mem_eq` fast path (zero line splitting!)
+  if al == bl && (al == 0 || (mem_eq ap bp al) != 0)
+    return 0
+  end
+
+  norm_flags = cfg.icase | (cfg.bspace << 1) | (cfg.wspace << 2)
+  check_nl = if cfg.bspace == 0 && cfg.wspace == 0 then 1 else 0 end
+
+  # 2. Fast `-q` brief mode (zero Myers!)
+  if cfg.mode == 2
+    diff = 1
+    if norm_flags != 0
+      diff = ud_diff_brief_norm ap al bp bl norm_flags check_nl
+    end
+    if diff != 0
+      ud_emit_brief cfg p1 l1 p2 l2
+      cfg.files_differ = 1
+      RECORD_DIFF
+      return 1
+    end
+    return 0
+  end
+
+  # 3. Split lines with pre-sized vecs using SIMD `mem_find_u8`
+  d:DiffCtx = alloc DiffCtx
+  d.ap = ap; d.al = al
+  d.bp = bp; d.bl = bl
+  d.norm_flags = norm_flags
+  d.check_nl = check_nl
+
+  est_a = (al / 32) + 16
+  est_b = (bl / 32) + 16
+  ao_v = vec_new est_a
+  al_v = vec_new est_a
+  bo_v = vec_new est_b
+  bl_v = vec_new est_b
+  d.a_off = ao_v; d.a_len = al_v
+  d.b_off = bo_v; d.b_len = bl_v
+  d.a_nonl = ud_split_lines ap al ao_v al_v
+  d.b_nonl = ud_split_lines bp bl bo_v bl_v
+  na = vec_len ao_v
+  nb = vec_len bo_v
+  d.na = na; d.nb = nb
+
+  # 4. Trim common prefix & common suffix lines BEFORE hashing or Myers!
+  pre = 0
+  na_m1 = na - 1; nb_m1 = nb - 1
+  while pre < na && pre < nb
+    nla = if pre == na_m1 && d.a_nonl != 0 then 0 else 1 end
+    nlb = if pre == nb_m1 && d.b_nonl != 0 then 0 else 1 end
+    if (ud_norm_eq (ap + ao_v[pre]) al_v[pre] nla (bp + bo_v[pre]) bl_v[pre] nlb norm_flags check_nl) == 0
+      break
+    end
+    pre += 1
+  end
+
+  suf = 0
+  while pre + suf < na && pre + suf < nb
+    ia = na - 1 - suf
+    ib = nb - 1 - suf
+    nla = if ia == na_m1 && d.a_nonl != 0 then 0 else 1 end
+    nlb = if ib == nb_m1 && d.b_nonl != 0 then 0 else 1 end
+    if (ud_norm_eq (ap + ao_v[ia]) al_v[ia] nla (bp + bo_v[ib]) bl_v[ib] nlb norm_flags check_nl) == 0
+      break
+    end
+    suf += 1
+  end
+
+  mid_a = na - pre - suf
+  mid_b = nb - pre - suf
+  if mid_a == 0 && mid_b == 0
+    return 0
+  end
+
+  d.pre = pre
+  d.mid_a = mid_a
+  d.mid_b = mid_b
+
+  a_del = array u8 (na + 1)
+  b_ins = array u8 (nb + 1)
+
+  if mid_a == 0
+    # Pure insert in middle
+    for j 0 mid_b
+      b_ins[pre + j] = 1
+    end
+  elif mid_b == 0
+    # Pure delete in middle
+    for i 0 mid_a
+      a_del[pre + i] = 1
+    end
+  else
+    # 5. Hash trimmed middle lines (with normalized arena when -i/-b/-w)
+    d.ha = vec_new (mid_a + 1)
+    d.hb = vec_new (mid_b + 1)
+    if norm_flags != 0
+      d.norm_buf = bytes_new ((al + bl) / 2 + 64)
+      d.ka_off = vec_new (mid_a + 1)
+      d.ka_len = vec_new (mid_a + 1)
+      d.kb_off = vec_new (mid_b + 1)
+      d.kb_len = vec_new (mid_b + 1)
+    else
+      d.norm_buf = 0
+      d.ka_off = 0; d.ka_len = 0
+      d.kb_off = 0; d.kb_len = 0
+    end
+    ud_hash_middle d
+
+    # 6. O(N+M) exact LCS-preserving unique-line filter
+    ak = vec_new (mid_a + 1)
+    bk = vec_new (mid_b + 1)
+    d.a_keep = ak
+    d.b_keep = bk
+    ud_filter_unique d a_del b_ins
+
+    ka = vec_len ak
+    kb = vec_len bk
+    # Trim common prefix & suffix of kept lines BEFORE allocating Myers scratch arrays!
+    k_pre = 0
+    while k_pre < ka && k_pre < kb && (ud_mid_eq d ak[k_pre] bk[k_pre]) != 0
+      k_pre += 1
+    end
+    k_suf = 0
+    while k_pre + k_suf < ka && k_pre + k_suf < kb && (ud_mid_eq d ak[ka - 1 - k_suf] bk[kb - 1 - k_suf]) != 0
+      k_suf += 1
+    end
+    rem_a = ka - k_pre - k_suf
+    rem_b = kb - k_pre - k_suf
+    if rem_a == 0 && rem_b > 0
+      for j 0 rem_b
+        b_ins[pre + bk[k_pre + j]] = 1
+      end
+    elif rem_b == 0 && rem_a > 0
+      for i 0 rem_a
+        a_del[pre + ak[k_pre + i]] = 1
+      end
+    elif rem_a > 0 && rem_b > 0
+      # 7. Linear-space bidirectional Myers O(ND) with bounded D_CAP
+      d_cap = 8192
+      max_d = (rem_a + rem_b + 1) / 2
+      half = if max_d < d_cap then max_d else d_cap end
+      v_off = half + 2
+      v_sz = half * 2 + 6
+      vf = array i64 v_sz
+      vb = array i64 v_sz
+      ud_myers_rec d ak bk k_pre k_pre rem_a rem_b a_del b_ins vf vb v_off d_cap
+    end
+  end
+
+  # 8. Shift standalone change boundaries cleanly across identical lines
+  ud_shift_side_a d a_del b_ins
+  ud_shift_side_b d a_del b_ins
+
+  # 9. Extract change regions and format output
+  ch_sa = vec_new 16; ch_ac = vec_new 16
+  ch_sb = vec_new 16; ch_bc = vec_new 16
+  d.ch_sa = ch_sa; d.ch_ac = ch_ac
+  d.ch_sb = ch_sb; d.ch_bc = ch_bc
+  ud_build_changes d a_del b_ins
+
+  if (vec_len ch_sa) == 0
+    return 0
+  end
+
+  cfg.files_differ = 1
+  RECORD_DIFF
+  if cfg.mode == 1
+    ud_fmt_unified cfg d p1 l1 p2 l2 in_dir
+  else
+    ud_fmt_normal cfg d p1 l1 p2 l2 in_dir
+  end
+  1
+
+# Compare two regular files (or stdin "-"). Buffers are auto-reclaimed on return!
+io ud_diff_files (cfg:DiffCfg, p1, l1, p2, l2, in_dir) -> i64
+  is_s1 = str_eq p1 l1 "-"
+  is_s2 = str_eq p2 l2 "-"
+  if is_s1 != 0 && is_s2 != 0
+    return 0
+  end
+
+  fb1 = 0
+  if is_s1 != 0
+    fb1 = io_read_all 0
+  else
+    fb1 = file_read p1 l1
+  end
+  if fb1 == 0
+    ud_err_file p1 l1 "No such file or directory" 25
+    cfg.had_err = 1
+    RECORD_ERR
+    return 2
+  end
+
+  fb2 = 0
+  if is_s2 != 0
+    fb2 = io_read_all 0
+  else
+    fb2 = file_read p2 l2
+  end
+  if fb2 == 0
+    ud_err_file p2 l2 "No such file or directory" 25
+    cfg.had_err = 1
+    RECORD_ERR
+    return 2
+  end
+
+  ud_diff_bufs cfg (bytes_ptr fb1) (bytes_len fb1) (bytes_ptr fb2) (bytes_len fb2) p1 l1 p2 l2 in_dir
+
+# Load directory entries into a sorted `map` (name -> kind byte 'f'|'d'|'l'|'?') via zero-lstat `dir_list_typed`.
+io ud_load_dir_map (dp, dl, m) -> i64
+  entries = dir_list_typed dp dl
+  if entries == 0
+    return -1
+  end
+  for_lines lp ll in entries
+    if ll < 3; continue; end
+    kind = ptr_read_u8 lp 0
+    map_set_i64 m (lp + 2) (ll - 2) kind
+  end
+  map_sort m 0
+  0
+
+io ud_join_path (dst, dp, dl, np, nl)
+  bytes_clear dst
+  bytes_push dst dp dl
+  if dl > 0 && (ptr_read_u8 dp (dl - 1)) != '/'
+    bytes_push_u8 dst '/'
+  end
+  bytes_push dst np nl
+  0
+
+# Resolve effective entry kind ('f' or 'd'; -1 on error) from dir_list_typed kind byte.
+io ud_resolve_kind (kind, cp, cl) -> i64
+  if kind == 'f' || kind == 'd'
+    return kind
+  end
+  st = path_stat cp cl
+  if st == -2
+    'd'
+  elif st >= 0
+    'f'
+  else
+    -1
+  end
+
+# Recursive/non-recursive directory comparison using zero-lstat `dir_list_typed` + `map_sort`.
+io ud_diff_dirs (cfg:DiffCfg, d1, l1, d2, l2) -> i64
+  m1 = map_new
+  if (ud_load_dir_map d1 l1 m1) < 0
+    ud_err_file d1 l1 "No such file or directory" 25
+    cfg.had_err = 1
+    RECORD_ERR
+    return 2
+  end
+  m2 = map_new
+  if (ud_load_dir_map d2 l2 m2) < 0
+    ud_err_file d2 l2 "No such file or directory" 25
+    cfg.had_err = 1
+    RECORD_ERR
+    return 2
+  end
+
+  # Display length for "Only in <dir>: <name>" (strip trailing slash unless "/")
+  d1_dl = l1
+  while d1_dl > 1 && (ptr_read_u8 d1 (d1_dl - 1)) == '/'; d1_dl -= 1; end
+  d2_dl = l2
+  while d2_dl > 1 && (ptr_read_u8 d2 (d2_dl - 1)) == '/'; d2_dl -= 1; end
+
+  n1 = map_len m1
+  n2 = map_len m2
+  i1 = 0; i2 = 0
+  c1 = bytes_new (l1 + 64)
+  c2 = bytes_new (l2 + 64)
+  out = cfg.out
+
+  while i1 < n1 || i2 < n2
+    take = 0
+    if i1 >= n1
+      take = 2
+    elif i2 >= n2
+      take = 1
+    else
+      cmp = mem_cmp (map_key_ptr m1 i1) (map_key_len m1 i1) (map_key_ptr m2 i2) (map_key_len m2 i2)
+      if cmp < 0
+        take = 1
+      elif cmp > 0
+        take = 2
+      else
+        take = 0
+      end
+    end
+
+    if take == 1
+      bytes_push out "Only in "
+      bytes_push out d1 d1_dl
+      bytes_push out ": "
+      bytes_push out (map_key_ptr m1 i1) (map_key_len m1 i1)
+      bytes_push_u8 out '\n'
+      ud_maybe_flush cfg
+      cfg.files_differ = 1
+      RECORD_DIFF
+      i1 += 1
+    elif take == 2
+      bytes_push out "Only in "
+      bytes_push out d2 d2_dl
+      bytes_push out ": "
+      bytes_push out (map_key_ptr m2 i2) (map_key_len m2 i2)
+      bytes_push_u8 out '\n'
+      ud_maybe_flush cfg
+      cfg.files_differ = 1
+      RECORD_DIFF
+      i2 += 1
+    else
+      np = map_key_ptr m1 i1
+      nl = map_key_len m1 i1
+      ud_join_path c1 d1 l1 np nl
+      ud_join_path c2 d2 l2 np nl
+      cp1 = bytes_ptr c1; cl1 = bytes_len c1
+      cp2 = bytes_ptr c2; cl2 = bytes_len c2
+
+      k1 = ud_resolve_kind (map_val_i64 m1 i1) cp1 cl1
+      k2 = ud_resolve_kind (map_val_i64 m2 i2) cp2 cl2
+      if k1 < 0
+        ud_err_file cp1 cl1 "No such file or directory" 25
+        cfg.had_err = 1
+        RECORD_ERR
+      elif k2 < 0
+        ud_err_file cp2 cl2 "No such file or directory" 25
+        cfg.had_err = 1
+        RECORD_ERR
+      elif k1 == 'd' && k2 == 'd'
+        if cfg.recursive != 0
+          ud_diff_dirs cfg cp1 cl1 cp2 cl2
+        else
+          bytes_push out "Common subdirectories: "
+          bytes_push out cp1 cl1
+          bytes_push out " and "
+          bytes_push out cp2 cl2
+          bytes_push_u8 out '\n'
+          ud_maybe_flush cfg
+        end
+      elif k1 == 'f' && k2 == 'f'
+        ud_diff_files cfg cp1 cl1 cp2 cl2 1
+      else
+        f1p = if cfg.has_label1 != 0 then cfg.label1_p else cp1 end
+        f1l = if cfg.has_label1 != 0 then cfg.label1_l else cl1 end
+        f2p = if cfg.has_label2 != 0 then cfg.label2_p else cp2 end
+        f2l = if cfg.has_label2 != 0 then cfg.label2_l else cl2 end
+        bytes_push out "File "
+        bytes_push out f1p f1l
+        if k1 == 'd'
+          bytes_push out " is a directory while file "
+        else
+          bytes_push out " is a regular file while file "
+        end
+        bytes_push out f2p f2l
+        if k2 == 'd'
+          bytes_push out " is a directory\n"
+        else
+          bytes_push out " is a regular file\n"
+        end
+        ud_maybe_flush cfg
+        cfg.files_differ = 1
+        RECORD_DIFF
+      end
+      i1 += 1; i2 += 1
+    end
+  end
+  0
+
+io ud_record_label (cfg:DiffCfg, lp, ll)
+  if cfg.has_label1 == 0
+    cfg.has_label1 = 1
+    cfg.label1_p = lp
+    cfg.label1_l = ll
+  elif cfg.has_label2 == 0
+    cfg.has_label2 = 1
+    cfg.label2_p = lp
+    cfg.label2_l = ll
+  end
+  0
+
+io ud_push_opt (cfg:DiffCfg, ap, al)
+  os = cfg.opt_str
+  bytes_push_u8 os ' '
+  bytes_push os ap al
+  0
+
+io main ()
+  cfg:DiffCfg = alloc DiffCfg
+  cfg.mode = 0
+  cfg.ctx = 3
+  cfg.icase = 0
+  cfg.bspace = 0
+  cfg.wspace = 0
+  cfg.recursive = 0
+  cfg.has_label1 = 0
+  cfg.label1_p = 0; cfg.label1_l = 0
+  cfg.has_label2 = 0
+  cfg.label2_p = 0; cfg.label2_l = 0
+  cfg.opt_str = bytes_new 64
+  cfg.files_differ = 0
+  cfg.had_err = 0
+  cfg.out = bytes_new 65536
+
+  pos_p = vec_new 4
+  pos_l = vec_new 4
+  seen_dd = 0
+  argc = arg_count
+  i = 0
+
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if seen_dd != 0 || al < 2 || (ptr_read_u8 ap 0) != '-'
+      vec_push pos_p ap
+      vec_push pos_l al
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--") != 0
+      seen_dd = 1
+      i += 1
+      continue
+    end
+    if (ptr_read_u8 ap 1) == '-'
+      # Long option
+      if (str_eq ap al "--unified") != 0
+        cfg.mode = 1; cfg.ctx = 3
+        ud_push_opt cfg ap al
+        i += 1
+      elif (ud_starts_with ap al "--unified=" 10) != 0
+        nv = ud_parse_uint (ap + 10) (al - 10)
+        if nv < 0
+          ud_err "invalid context length" 22
+          exit 2
+        end
+        cfg.mode = 1; cfg.ctx = nv
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--brief") != 0
+        cfg.mode = 2
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--normal") != 0
+        cfg.mode = 0
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--ignore-case") != 0
+        cfg.icase = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--ignore-space-change") != 0
+        cfg.bspace = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--ignore-all-space") != 0
+        cfg.wspace = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--recursive") != 0
+        cfg.recursive = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--text") != 0
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--label") != 0
+        if i + 1 >= argc
+          ud_err "option '--label' requires an argument" 37
+          exit 2
+        end
+        ud_record_label cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        ud_push_opt cfg ap al
+        ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        i += 2
+      elif (ud_starts_with ap al "--label=" 8) != 0
+        ud_record_label cfg (ap + 8) (al - 8)
+        ud_push_opt cfg ap al
+        i += 1
+      else
+        ud_err_file ap al "unrecognized option" 19
+        exit 2
+      end
+    else
+      # Combined short options (-ru, -U3, -U 3, -L foo, -ibw, etc.)
+      ud_push_opt cfg ap al
+      j = 1
+      adv = 1
+      while j < al
+        ch = ptr_read_u8 ap j
+        if ch == 'u'
+          cfg.mode = 1; cfg.ctx = 3; j += 1
+        elif ch == 'q'
+          cfg.mode = 2; j += 1
+        elif ch == 'i'
+          cfg.icase = 1; j += 1
+        elif ch == 'b'
+          cfg.bspace = 1; j += 1
+        elif ch == 'w'
+          cfg.wspace = 1; j += 1
+        elif ch == 'r'
+          cfg.recursive = 1; j += 1
+        elif ch == 'a'
+          j += 1
+        elif ch == 'U'
+          if j + 1 < al
+            nv = ud_parse_uint (ap + j + 1) (al - j - 1)
+            if nv < 0
+              ud_err "invalid context length" 22
+              exit 2
+            end
+            cfg.mode = 1; cfg.ctx = nv
+            break
+          else
+            if i + 1 >= argc
+              ud_err "option '-U' requires an argument" 32
+              exit 2
+            end
+            nv = ud_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
+            if nv < 0
+              ud_err "invalid context length" 22
+              exit 2
+            end
+            cfg.mode = 1; cfg.ctx = nv
+            ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            adv = 2
+            break
+          end
+        elif ch == 'L'
+          if j + 1 < al
+            ud_record_label cfg (ap + j + 1) (al - j - 1)
+            break
+          else
+            if i + 1 >= argc
+              ud_err "option '-L' requires an argument" 32
+              exit 2
+            end
+            ud_record_label cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            adv = 2
+            break
+          end
+        else
+          io_write 2 "ultradiff: invalid option -- "
+          io_write 2 (ap + j) 1
+          io_write 2 "\n"
+          exit 2
+        end
+      end
+      i += adv
+    end
+  end
+
+  npos = vec_len pos_p
+  if npos != 2
+    ud_err "expected two file operands" 26
+    exit 2
+  end
+
+  p1 = pos_p[0]; l1 = pos_l[0]
+  p2 = pos_p[1]; l2 = pos_l[1]
+
+  START_COMPARE
+
+  is_s1 = str_eq p1 l1 "-"
+  is_s2 = str_eq p2 l2 "-"
+
+  if is_s1 != 0 || is_s2 != 0
+    if is_s1 == 0
+      st1 = path_stat p1 l1
+      if st1 == -1
+        ud_err_file p1 l1 "No such file or directory" 25
+        cfg.had_err = 1; RECORD_ERR
+      elif st1 == -2
+        ud_err_file p1 l1 "Is a directory" 14
+        cfg.had_err = 1; RECORD_ERR
+      else
+        ud_diff_files cfg p1 l1 p2 l2 0
+      end
+    elif is_s2 == 0
+      st2 = path_stat p2 l2
+      if st2 == -1
+        ud_err_file p2 l2 "No such file or directory" 25
+        cfg.had_err = 1; RECORD_ERR
+      elif st2 == -2
+        ud_err_file p2 l2 "Is a directory" 14
+        cfg.had_err = 1; RECORD_ERR
+      else
+        ud_diff_files cfg p1 l1 p2 l2 0
+      end
+    end
+  else
+    st1 = path_stat p1 l1
+    st2 = path_stat p2 l2
+    if st1 == -1
+      ud_err_file p1 l1 "No such file or directory" 25
+      cfg.had_err = 1; RECORD_ERR
+    end
+    if st2 == -1
+      ud_err_file p2 l2 "No such file or directory" 25
+      cfg.had_err = 1; RECORD_ERR
+    end
+    if st1 != -1 && st2 != -1
+      if st1 == -2 && st2 == -2
+        ud_diff_dirs cfg p1 l1 p2 l2
+      elif st1 == -2
+        # dir vs file -> compare dir/basename(file) vs file
+        bs = ud_basename_start p2 l2
+        be = ud_basename_end p2 l2
+        j1 = bytes_new (l1 + be - bs + 2)
+        ud_join_path j1 p1 l1 (p2 + bs) (be - bs)
+        ud_diff_files cfg (bytes_ptr j1) (bytes_len j1) p2 l2 0
+      elif st2 == -2
+        # file vs dir -> compare file vs dir/basename(file)
+        bs = ud_basename_start p1 l1
+        be = ud_basename_end p1 l1
+        j2 = bytes_new (l2 + be - bs + 2)
+        ud_join_path j2 p2 l2 (p1 + bs) (be - bs)
+        ud_diff_files cfg p1 l1 (bytes_ptr j2) (bytes_len j2) 0
+      else
+        # Instant O(1) `-q` stat-size fast path (zero file read when sizes differ!)
+        if cfg.mode == 2 && cfg.icase == 0 && cfg.bspace == 0 && cfg.wspace == 0 && st1 >= 0 && st2 >= 0 && st1 != st2
+          ud_emit_brief cfg p1 l1 p2 l2
+          cfg.files_differ = 1
+          RECORD_DIFF
+        else
+          ud_diff_files cfg p1 l1 p2 l2 0
+        end
+      end
+    end
+  end
+
+  ud_flush cfg
+  FINISH
+  exit (reg_get exit_code)

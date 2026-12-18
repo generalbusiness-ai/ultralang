@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.26 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.27 — Agent Spec
 Line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
 Files: single `.ultra` OR directory with `main.ultra` + sibling `*.ultra` (merged sorted).
 

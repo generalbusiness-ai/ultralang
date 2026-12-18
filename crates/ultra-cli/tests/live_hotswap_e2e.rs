@@ -3106,3 +3106,125 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v027_regex_multilit_and_icase_fast_paths() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v027_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+io main ()
+  # 1. Case-insensitive pure literal (re_compile "Needle" 3)
+  re_ic = re_compile "Needle" 3
+  sp1 = re_find re_ic "haystack with nEeDlE inside"
+  ic1 = (re_ic != 0) && ((sp1 >> 32) == 14) && ((sp1 & 0xFFFFFFFF) == 6)
+  # Long haystack (> 32B) to exercise NEON 32B/16B path + tail
+  sp1_long = re_find re_ic "0123456789abcdef0123456789abcdef0123456789NEEDLE_tail"
+  ic2 = ((sp1_long >> 32) == 42) && ((sp1_long & 0xFFFFFFFF) == 6)
+  # Non-letter first byte icase literal (memchr path)
+  re_ic_dig = re_compile "42AbC" 3
+  sp1_dig = re_find re_ic_dig "xxxxxxxxxxxxxxxxxxxx42aBc_end"
+  ic3 = (re_ic_dig != 0) && ((sp1_dig >> 32) == 20) && ((sp1_dig & 0xFFFFFFFF) == 5)
+  # No-match and short-haystack (< lit_len) edge cases
+  ic_miss = (re_find re_ic "no match anywhere in this long line of text 0123456789") == -1
+  ic_short = (re_find re_ic "need") == -1 && (re_find re_ic "") == -1 && (re_match re_ic "ne") == 0
+  ok_ic = (ic1 == 1) && (ic2 == 1) && (ic3 == 1) && (ic_miss == 1) && (ic_short == 1)
+
+  # 2. Multi-literal ERE CS (CRITICAL|FATAL|PANIC) — 3 distinct first bytes
+  re_alt = re_compile "CRITICAL|FATAL|PANIC" 1
+  sp_c = re_find re_alt "2026-01-01 INFO ok; 2026-01-01 CRITICAL disk full"
+  sp_f = re_find re_alt "2026-01-01 00:00:00.0000000000000000 FATAL crash"
+  sp_p = re_find re_alt "short PANIC!"
+  alt_cs_miss = (re_find re_alt "2026-01-01 fatal panic critical lowercase only") == -1
+  alt_short = (re_find re_alt "FATA") == -1 && (re_find re_alt "") == -1
+  ok_alt = (re_alt != 0) && ((sp_c >> 32) == 31) && ((sp_c & 0xFFFFFFFF) == 8) && ((sp_f >> 32) == 37) && ((sp_f & 0xFFFFFFFF) == 5) && ((sp_p >> 32) == 6) && ((sp_p & 0xFFFFFFFF) == 5) && (alt_cs_miss == 1) && (alt_short == 1)
+
+  # 3. Wrapped multi-literal ERE CS (foo|bar|baz) — 2 distinct first bytes
+  re_wrap = re_compile "(foo|bar|baz)" 1
+  sp_w1 = re_find re_wrap "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz_baz_foo"
+  sp_w2 = re_find re_wrap "xy_foo"
+  w_miss = (re_find re_wrap "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz_qux") == -1
+  w_short = (re_find re_wrap "fo") == -1
+  ok_wrap = (re_wrap != 0) && ((sp_w1 >> 32) == 35) && ((sp_w1 & 0xFFFFFFFF) == 3) && ((sp_w2 >> 32) == 3) && ((sp_w2 & 0xFFFFFFFF) == 3) && (w_miss == 1) && (w_short == 1)
+
+  # 4. Multi-literal ERE ICASE (alpha|beta|gamma) — 3 icase first letters
+  re_ml_ic = re_compile "alpha|beta|gamma" 3
+  sp_mi1 = re_find re_ml_ic "0123456789012345678901234567890123456789_GaMmA_end"
+  sp_mi2 = re_find re_ml_ic "xxBeTa"
+  mi_miss = (re_find re_ml_ic "0123456789012345678901234567890123456789_delta_omega") == -1
+  mi_short = (re_find re_ml_ic "bet") == -1
+  ok_ml_ic = (re_ml_ic != 0) && ((sp_mi1 >> 32) == 41) && ((sp_mi1 & 0xFFFFFFFF) == 5) && ((sp_mi2 >> 32) == 2) && ((sp_mi2 & 0xFFFFFFFF) == 4) && (mi_miss == 1) && (mi_short == 1)
+
+  # 5. Single-first-byte (memchr) & 5-first-byte (NEON LUT >= 64B) MultiLit
+  re_one = re_compile "apple|apricot|avocado" 1
+  sp_one = re_find re_one "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_apricot"
+  re_lut = re_compile "cat|dog|elk|fox|gnu" 1
+  sp_lut = re_find re_lut "0123456789012345678901234567890123456789012345678901234567890123456789_gnu"
+  lut_miss = (re_find re_lut "0123456789012345678901234567890123456789012345678901234567890123456789_owl") == -1
+  ok_extra = ((sp_one >> 32) == 37) && ((sp_one & 0xFFFFFFFF) == 7) && ((sp_lut >> 32) == 71) && ((sp_lut & 0xFFFFFFFF) == 3) && (lut_miss == 1)
+
+  # 6. POSIX ERE leftmost-longest tie-breaking: "ab|abc" on "xxabc" -> start=2, len=3!
+  re_ll = re_compile "ab|abc" 1
+  sp_ll1 = re_find re_ll "xxabc"
+  sp_ll2 = re_find re_ll "abc"
+  sp_ll3 = re_find re_ll "xxabd"
+  re_ll_ic = re_compile "ab|abc" 3
+  sp_ll4 = re_find re_ll_ic "xxABC"
+  ok_ll = ((sp_ll1 >> 32) == 2) && ((sp_ll1 & 0xFFFFFFFF) == 3) && ((sp_ll2 >> 32) == 0) && ((sp_ll2 & 0xFFFFFFFF) == 3) && ((sp_ll3 >> 32) == 2) && ((sp_ll3 & 0xFFFFFFFF) == 2) && ((sp_ll4 >> 32) == 2) && ((sp_ll4 & 0xFFFFFFFF) == 3)
+
+  # 7. BRE fallback sanity: flags=0 treats "|" literally (must NOT match "a" alone)
+  re_bre = re_compile "a|b" 0
+  ok_bre = (re_bre != 0) && ((re_match re_bre "a") == 0) && ((re_match re_bre "x a|b y") == 1)
+
+  ok = (ok_ic == 1) && (ok_alt == 1) && (ok_wrap == 1) && (ok_ml_ic == 1) && (ok_extra == 1) && (ok_ll == 1) && (ok_bre == 1)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let src_path = tmp.join("v027.ultra");
+    let exe_path = tmp.join("v027_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "check failed: {}", String::from_utf8_lossy(&chk.stderr));
+
+    // 1. JIT run (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

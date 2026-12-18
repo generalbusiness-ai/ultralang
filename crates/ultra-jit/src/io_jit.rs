@@ -665,6 +665,26 @@ unsafe extern "C" {
     fn regfree(preg: *mut PosixRegexBuf);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MultiLitScanMode {
+    Lut { all_ascii: bool },
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+    IcaseTwo(u8, u8),
+    IcaseThree(u8, u8, u8),
+}
+
+struct MultiLitRegex {
+    /// Branches sorted by length descending (POSIX ERE leftmost-longest: first match at `pos` wins).
+    /// When `is_icase` is true, every branch is pre-lowercased (pure ASCII).
+    branches: Vec<Vec<u8>>,
+    is_icase: bool,
+    min_len: usize,
+    first_lut: Box<[u8; 256]>,
+    scan_mode: MultiLitScanMode,
+}
+
 struct CompiledRegex {
     kind: CompiledRegexKind,
 }
@@ -672,7 +692,9 @@ struct CompiledRegex {
 enum CompiledRegexKind {
     Posix(Box<PosixRegexBuf>),
     Literal(Vec<u8>),
+    LiteralIcase(Vec<u8>),
     ClassPlus(Box<[u8; 256]>),
+    MultiLit(Box<MultiLitRegex>),
 }
 
 impl Drop for CompiledRegex {
@@ -740,6 +762,477 @@ fn is_pure_regex_literal(pat: &[u8]) -> bool {
                 b'^' | b'$' | b'.' | b'*' | b'+' | b'?' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'|' | b'\\'
             )
         })
+}
+
+fn try_parse_multi_lit(pat: &[u8], is_icase: bool) -> Option<MultiLitRegex> {
+    let inner = if pat.len() >= 2 && pat[0] == b'(' && pat[pat.len() - 1] == b')' {
+        &pat[1..pat.len() - 1]
+    } else {
+        pat
+    };
+    if inner.is_empty() || !inner.contains(&b'|') {
+        return None;
+    }
+    let mut branches: Vec<Vec<u8>> = Vec::new();
+    for seg in inner.split(|&b| b == b'|') {
+        if seg.is_empty() || !is_pure_regex_literal(seg) {
+            return None;
+        }
+        if is_icase && !seg.iter().all(|&b| b < 128) {
+            return None;
+        }
+        if branches.len() >= 16 {
+            return None;
+        }
+        if is_icase {
+            branches.push(seg.iter().map(u8::to_ascii_lowercase).collect());
+        } else {
+            branches.push(seg.to_vec());
+        }
+    }
+    if branches.len() < 2 {
+        return None;
+    }
+    // Sort by length descending so the first branch matching at `pos` is the POSIX longest match.
+    branches.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    let min_len = branches.last().map_or(1, Vec::len);
+    let mut first_lut = Box::new([0u8; 256]);
+    for br in &branches {
+        let c = br[0];
+        first_lut[c as usize] = 1;
+        if is_icase && c.is_ascii_lowercase() {
+            first_lut[(c - 32) as usize] = 1;
+        }
+    }
+    let mut fb = [0u8; 4];
+    let mut fb_count = 0usize;
+    let mut all_ascii = true;
+    let mut all_alpha = true;
+    let mut lo_letters = [0u8; 4];
+    let mut lo_count = 0usize;
+    for (c, &mark) in first_lut.iter().enumerate() {
+        if mark != 0 {
+            if fb_count < 4 {
+                fb[fb_count] = c as u8;
+            }
+            fb_count += 1;
+            if c >= 128 {
+                all_ascii = false;
+            }
+            let cu = c as u8;
+            if !cu.is_ascii_alphabetic() {
+                all_alpha = false;
+            } else if cu.is_ascii_lowercase() {
+                if lo_count < 4 {
+                    lo_letters[lo_count] = cu;
+                }
+                lo_count += 1;
+            }
+        }
+    }
+    let scan_mode = match fb_count {
+        1 => MultiLitScanMode::One(fb[0]),
+        2 => MultiLitScanMode::Two(fb[0], fb[1]),
+        3 => MultiLitScanMode::Three(fb[0], fb[1], fb[2]),
+        _ if is_icase && all_alpha && lo_count == 2 => {
+            MultiLitScanMode::IcaseTwo(lo_letters[0], lo_letters[1])
+        }
+        _ if is_icase && all_alpha && lo_count == 3 => {
+            MultiLitScanMode::IcaseThree(lo_letters[0], lo_letters[1], lo_letters[2])
+        }
+        _ => MultiLitScanMode::Lut { all_ascii },
+    };
+    Some(MultiLitRegex {
+        branches,
+        is_icase,
+        min_len,
+        first_lut,
+        scan_mode,
+    })
+}
+
+#[inline]
+fn eq_ascii_icase_lower(hay: &[u8], pat_lower: &[u8]) -> bool {
+    for (&h, &p) in hay.iter().zip(pat_lower.iter()) {
+        if h.to_ascii_lowercase() != p {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(unsafe_code)]
+fn find_lit_icase(hay: &[u8], lit_lower: &[u8]) -> Option<(i64, i64)> {
+    let nlen = lit_lower.len();
+    if hay.len() < nlen {
+        return None;
+    }
+    let scan_len = hay.len() - nlen + 1;
+    let b0 = lit_lower[0];
+    if !b0.is_ascii_lowercase() {
+        let mut pos = 0usize;
+        while pos < scan_len {
+            let p = unsafe {
+                libc::memchr(
+                    hay.as_ptr().add(pos) as *const libc::c_void,
+                    libc::c_int::from(b0),
+                    scan_len - pos,
+                )
+            };
+            if p.is_null() {
+                return None;
+            }
+            let idx = p as usize - hay.as_ptr() as usize;
+            if nlen == 1 || eq_ascii_icase_lower(&hay[idx + 1..idx + nlen], &lit_lower[1..]) {
+                return Some((idx as i64, (idx + nlen) as i64));
+            }
+            pos = idx + 1;
+        }
+        return None;
+    }
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let vlo = vdupq_n_u8(b0);
+        let v20 = vdupq_n_u8(0x20);
+        let check_mask = |m: uint8x16_t, base: usize| -> Option<(i64, i64)> {
+            let nibs = vshrn_n_u16(vreinterpretq_u16_u8(m), 4);
+            let mut bits = vget_lane_u64(vreinterpret_u64_u8(nibs), 0);
+            while bits != 0 {
+                let off = (bits.trailing_zeros() as usize) >> 2;
+                let pos = base + off;
+                if nlen == 1 || eq_ascii_icase_lower(&hay[pos + 1..pos + nlen], &lit_lower[1..]) {
+                    return Some((pos as i64, (pos + nlen) as i64));
+                }
+                bits &= !(0xFu64 << (off << 2));
+            }
+            None
+        };
+        while i + 32 <= scan_len {
+            let v0 = vld1q_u8(hay.as_ptr().add(i));
+            let v1 = vld1q_u8(hay.as_ptr().add(i + 16));
+            let m0 = vceqq_u8(vorrq_u8(v0, v20), vlo);
+            let m1 = vceqq_u8(vorrq_u8(v1, v20), vlo);
+            if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                if let Some(span) = check_mask(m0, i) {
+                    return Some(span);
+                }
+                if let Some(span) = check_mask(m1, i + 16) {
+                    return Some(span);
+                }
+            }
+            i += 32;
+        }
+        while i + 16 <= scan_len {
+            let v0 = vld1q_u8(hay.as_ptr().add(i));
+            let m0 = vceqq_u8(vorrq_u8(v0, v20), vlo);
+            if vmaxvq_u8(m0) != 0
+                && let Some(span) = check_mask(m0, i)
+            {
+                return Some(span);
+            }
+            i += 16;
+        }
+    }
+    while i < scan_len {
+        if (hay[i] | 0x20) == b0
+            && (nlen == 1 || eq_ascii_icase_lower(&hay[i + 1..i + nlen], &lit_lower[1..]))
+        {
+            return Some((i as i64, (i + nlen) as i64));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn ml_match_at(hay: &[u8], ml: &MultiLitRegex, pos: usize) -> Option<usize> {
+    let rem = hay.len() - pos;
+    let c0 = hay[pos];
+    if !ml.is_icase {
+        for br in &ml.branches {
+            let bl = br.len();
+            if bl <= rem && br[0] == c0 && (bl == 1 || hay[pos + 1..pos + bl] == br[1..]) {
+                return Some(bl);
+            }
+        }
+    } else {
+        let lc0 = c0.to_ascii_lowercase();
+        for br in &ml.branches {
+            let bl = br.len();
+            if bl <= rem
+                && br[0] == lc0
+                && (bl == 1 || eq_ascii_icase_lower(&hay[pos + 1..pos + bl], &br[1..]))
+            {
+                return Some(bl);
+            }
+        }
+    }
+    None
+}
+
+#[allow(unsafe_code)]
+fn find_multi_lit(hay: &[u8], ml: &MultiLitRegex) -> Option<(i64, i64)> {
+    if hay.len() < ml.min_len {
+        return None;
+    }
+    let scan_len = hay.len() - ml.min_len + 1;
+    if let MultiLitScanMode::One(b0) = ml.scan_mode {
+        let mut pos = 0usize;
+        while pos < scan_len {
+            let p = unsafe {
+                libc::memchr(
+                    hay.as_ptr().add(pos) as *const libc::c_void,
+                    libc::c_int::from(b0),
+                    scan_len - pos,
+                )
+            };
+            if p.is_null() {
+                return None;
+            }
+            let idx = p as usize - hay.as_ptr() as usize;
+            if let Some(bl) = ml_match_at(hay, ml, idx) {
+                return Some((idx as i64, (idx + bl) as i64));
+            }
+            pos = idx + 1;
+        }
+        return None;
+    }
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let check_mask = |m: uint8x16_t, base: usize| -> Option<(i64, i64)> {
+            let nibs = vshrn_n_u16(vreinterpretq_u16_u8(m), 4);
+            let mut bits = vget_lane_u64(vreinterpret_u64_u8(nibs), 0);
+            while bits != 0 {
+                let off = (bits.trailing_zeros() as usize) >> 2;
+                let pos = base + off;
+                if let Some(bl) = ml_match_at(hay, ml, pos) {
+                    return Some((pos as i64, (pos + bl) as i64));
+                }
+                bits &= !(0xFu64 << (off << 2));
+            }
+            None
+        };
+        match ml.scan_mode {
+            MultiLitScanMode::One(_) => {}
+            MultiLitScanMode::Two(a, b) => {
+                let va = vdupq_n_u8(a);
+                let vb = vdupq_n_u8(b);
+                while i + 32 <= scan_len {
+                    let v0 = vld1q_u8(hay.as_ptr().add(i));
+                    let v1 = vld1q_u8(hay.as_ptr().add(i + 16));
+                    let m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+                    let m1 = vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb));
+                    if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                        if let Some(span) = check_mask(m0, i) {
+                            return Some(span);
+                        }
+                        if let Some(span) = check_mask(m1, i + 16) {
+                            return Some(span);
+                        }
+                    }
+                    i += 32;
+                }
+                while i + 16 <= scan_len {
+                    let v0 = vld1q_u8(hay.as_ptr().add(i));
+                    let m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+                    if vmaxvq_u8(m0) != 0
+                        && let Some(span) = check_mask(m0, i)
+                    {
+                        return Some(span);
+                    }
+                    i += 16;
+                }
+            }
+            MultiLitScanMode::Three(a, b, c) => {
+                let va = vdupq_n_u8(a);
+                let vb = vdupq_n_u8(b);
+                let vc = vdupq_n_u8(c);
+                while i + 32 <= scan_len {
+                    let v0 = vld1q_u8(hay.as_ptr().add(i));
+                    let v1 = vld1q_u8(hay.as_ptr().add(i + 16));
+                    let m0 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)),
+                        vceqq_u8(v0, vc),
+                    );
+                    let m1 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb)),
+                        vceqq_u8(v1, vc),
+                    );
+                    if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                        if let Some(span) = check_mask(m0, i) {
+                            return Some(span);
+                        }
+                        if let Some(span) = check_mask(m1, i + 16) {
+                            return Some(span);
+                        }
+                    }
+                    i += 32;
+                }
+                while i + 16 <= scan_len {
+                    let v0 = vld1q_u8(hay.as_ptr().add(i));
+                    let m0 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)),
+                        vceqq_u8(v0, vc),
+                    );
+                    if vmaxvq_u8(m0) != 0
+                        && let Some(span) = check_mask(m0, i)
+                    {
+                        return Some(span);
+                    }
+                    i += 16;
+                }
+            }
+            MultiLitScanMode::IcaseTwo(a, b) => {
+                let va = vdupq_n_u8(a);
+                let vb = vdupq_n_u8(b);
+                let v20 = vdupq_n_u8(0x20);
+                while i + 32 <= scan_len {
+                    let v0 = vorrq_u8(vld1q_u8(hay.as_ptr().add(i)), v20);
+                    let v1 = vorrq_u8(vld1q_u8(hay.as_ptr().add(i + 16)), v20);
+                    let m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+                    let m1 = vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb));
+                    if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                        if let Some(span) = check_mask(m0, i) {
+                            return Some(span);
+                        }
+                        if let Some(span) = check_mask(m1, i + 16) {
+                            return Some(span);
+                        }
+                    }
+                    i += 32;
+                }
+                while i + 16 <= scan_len {
+                    let v0 = vorrq_u8(vld1q_u8(hay.as_ptr().add(i)), v20);
+                    let m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+                    if vmaxvq_u8(m0) != 0
+                        && let Some(span) = check_mask(m0, i)
+                    {
+                        return Some(span);
+                    }
+                    i += 16;
+                }
+            }
+            MultiLitScanMode::IcaseThree(a, b, c) => {
+                let va = vdupq_n_u8(a);
+                let vb = vdupq_n_u8(b);
+                let vc = vdupq_n_u8(c);
+                let v20 = vdupq_n_u8(0x20);
+                while i + 32 <= scan_len {
+                    let v0 = vorrq_u8(vld1q_u8(hay.as_ptr().add(i)), v20);
+                    let v1 = vorrq_u8(vld1q_u8(hay.as_ptr().add(i + 16)), v20);
+                    let m0 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)),
+                        vceqq_u8(v0, vc),
+                    );
+                    let m1 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb)),
+                        vceqq_u8(v1, vc),
+                    );
+                    if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                        if let Some(span) = check_mask(m0, i) {
+                            return Some(span);
+                        }
+                        if let Some(span) = check_mask(m1, i + 16) {
+                            return Some(span);
+                        }
+                    }
+                    i += 32;
+                }
+                while i + 16 <= scan_len {
+                    let v0 = vorrq_u8(vld1q_u8(hay.as_ptr().add(i)), v20);
+                    let m0 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)),
+                        vceqq_u8(v0, vc),
+                    );
+                    if vmaxvq_u8(m0) != 0
+                        && let Some(span) = check_mask(m0, i)
+                    {
+                        return Some(span);
+                    }
+                    i += 16;
+                }
+            }
+            MultiLitScanMode::Lut { all_ascii } if scan_len >= 64 => {
+                let tbl = ml.first_lut.as_ptr();
+                let load_tbl4 = |base: *const u8| {
+                    uint8x16x4_t(
+                        vld1q_u8(base),
+                        vld1q_u8(base.add(16)),
+                        vld1q_u8(base.add(32)),
+                        vld1q_u8(base.add(48)),
+                    )
+                };
+                let t0 = load_tbl4(tbl);
+                let t1 = load_tbl4(tbl.add(64));
+                let c64 = vdupq_n_u8(64);
+                if all_ascii {
+                    while i + 16 <= scan_len {
+                        let v = vld1q_u8(hay.as_ptr().add(i));
+                        let m = vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64)));
+                        if vmaxvq_u8(m) != 0
+                            && let Some(span) = check_mask(vtstq_u8(m, m), i)
+                        {
+                            return Some(span);
+                        }
+                        i += 16;
+                    }
+                } else {
+                    let t2 = load_tbl4(tbl.add(128));
+                    let t3 = load_tbl4(tbl.add(192));
+                    let c128 = vdupq_n_u8(128);
+                    let c192 = vdupq_n_u8(192);
+                    while i + 16 <= scan_len {
+                        let v = vld1q_u8(hay.as_ptr().add(i));
+                        let m = vorrq_u8(
+                            vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64))),
+                            vorrq_u8(
+                                vqtbl4q_u8(t2, vsubq_u8(v, c128)),
+                                vqtbl4q_u8(t3, vsubq_u8(v, c192)),
+                            ),
+                        );
+                        if vmaxvq_u8(m) != 0
+                            && let Some(span) = check_mask(vtstq_u8(m, m), i)
+                        {
+                            return Some(span);
+                        }
+                        i += 16;
+                    }
+                }
+            }
+            MultiLitScanMode::Lut { .. } => {}
+        }
+    }
+    let lut = &ml.first_lut;
+    while i + 4 <= scan_len {
+        if (lut[hay[i] as usize]
+            | lut[hay[i + 1] as usize]
+            | lut[hay[i + 2] as usize]
+            | lut[hay[i + 3] as usize])
+            != 0
+        {
+            for k in 0..4 {
+                if lut[hay[i + k] as usize] != 0
+                    && let Some(bl) = ml_match_at(hay, ml, i + k)
+                {
+                    return Some(((i + k) as i64, (i + k + bl) as i64));
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < scan_len {
+        if lut[hay[i] as usize] != 0
+            && let Some(bl) = ml_match_at(hay, ml, i)
+        {
+            return Some((i as i64, (i + bl) as i64));
+        }
+        i += 1;
+    }
+    None
 }
 
 enum UltraMapVal {
@@ -1480,10 +1973,21 @@ pub extern "C" fn ultra_re_compile(pat_ptr: i64, pat_len: i64, flags: i64) -> i6
     let slice = slice_from_raw(pat_ptr, pat_len);
     let is_ere = (flags & 1) != 0;
     let is_icase = (flags & 2) != 0;
-    let kind = if !is_icase && is_pure_regex_literal(slice) {
-        CompiledRegexKind::Literal(slice.to_vec())
+    let fast = if !is_icase && is_pure_regex_literal(slice) {
+        Some(CompiledRegexKind::Literal(slice.to_vec()))
+    } else if is_icase && is_pure_regex_literal(slice) && slice.iter().all(|&b| b < 128) {
+        Some(CompiledRegexKind::LiteralIcase(
+            slice.iter().map(u8::to_ascii_lowercase).collect(),
+        ))
     } else if is_ere && let Some(tbl) = try_parse_fast_class_plus(slice, is_icase) {
-        CompiledRegexKind::ClassPlus(Box::new(tbl))
+        Some(CompiledRegexKind::ClassPlus(Box::new(tbl)))
+    } else if is_ere && let Some(ml) = try_parse_multi_lit(slice, is_icase) {
+        Some(CompiledRegexKind::MultiLit(Box::new(ml)))
+    } else {
+        None
+    };
+    let kind = if let Some(k) = fast {
+        k
     } else {
         let mut cpat = Vec::with_capacity(slice.len() + 1);
         cpat.extend_from_slice(slice);
@@ -1536,6 +2040,7 @@ fn re_exec_span(re_h: i64, ptr: i64, len: i64) -> Option<(i64, i64)> {
                     None
                 }
             }
+            CompiledRegexKind::LiteralIcase(lit_lower) => find_lit_icase(slice, lit_lower),
             CompiledRegexKind::ClassPlus(tbl) => {
                 let mut i = 0usize;
                 while i < slice.len() && tbl[slice[i] as usize] == 0 {
@@ -1550,6 +2055,7 @@ fn re_exec_span(re_h: i64, ptr: i64, len: i64) -> Option<(i64, i64)> {
                 }
                 Some((i as i64, j as i64))
             }
+            CompiledRegexKind::MultiLit(ml) => find_multi_lit(slice, ml),
             CompiledRegexKind::Posix(inner) => {
                 #[cfg(target_os = "macos")]
                 {

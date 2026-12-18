@@ -3598,7 +3598,20 @@ int64_t __ultra_arr_alloc(int64_t elem_size, int64_t count) {
 }
 typedef struct { uint8_t *data; size_t len; size_t cap; uint8_t is_mmap; } UltraBytes;
 typedef struct { int64_t *data; size_t len; size_t cap; } UltraVec;
-typedef struct { uint8_t kind; regex_t rx; uint8_t *lit; size_t lit_len; uint8_t cls[256]; } UltraRegex;
+typedef struct {
+    uint8_t kind;
+    uint8_t ml_count;
+    uint8_t ml_icase;
+    uint8_t ml_mode;
+    uint8_t ml_all_ascii;
+    uint8_t ml_fb[3];
+    regex_t rx;
+    uint8_t *lit;
+    size_t lit_len;
+    uint8_t cls[256];
+    uint8_t *ml_ptrs[16];
+    size_t ml_lens[16];
+} UltraRegex;
 typedef struct UltraMapSlab { struct UltraMapSlab *next; size_t used; size_t cap; uint8_t data[]; } UltraMapSlab;
 typedef struct { uint8_t *key; size_t klen; uint8_t *val; size_t vlen; int64_t ival; uint64_t hash; size_t vcap; int64_t is_int; } UltraMapEntry;
 typedef struct { UltraMapEntry *entries; size_t elen; size_t ecap; size_t *buckets; size_t bcap; size_t bused; UltraMapSlab *slabs; } UltraMap;
@@ -3646,7 +3659,7 @@ void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
         } else if (g_bufs[i].kind == 4) {
             UltraRegex *ur = (UltraRegex *)g_bufs[i].raw;
             if (ur->kind == 0) regfree(&ur->rx);
-            else if (ur->kind == 1) free(ur->lit);
+            else if (ur->kind == 1 || ur->kind == 3 || ur->kind == 4) free(ur->lit);
             free(ur);
         } else {
             free(g_bufs[i].raw);
@@ -4542,6 +4555,363 @@ static int __ultra_re_is_pure_lit(const uint8_t *p, size_t n) {
     }
     return 1;
 }
+static int __ultra_re_is_ascii(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] >= 128) return 0;
+    }
+    return 1;
+}
+static int __ultra_re_try_multi_lit(const uint8_t *p, size_t n, int icase, UltraRegex *ur) {
+    const uint8_t *inner = p;
+    size_t ilen = n;
+    if (ilen >= 2 && inner[0] == '(' && inner[ilen - 1] == ')') {
+        inner++;
+        ilen -= 2;
+    }
+    if (ilen == 0) return 0;
+    const uint8_t *segs[16];
+    size_t slens[16];
+    size_t count = 0, total = 0, start = 0;
+    for (size_t i = 0; i <= ilen; i++) {
+        if (i == ilen || inner[i] == '|') {
+            size_t sl = i - start;
+            if (sl == 0 || !__ultra_re_is_pure_lit(inner + start, sl)) return 0;
+            if (icase && !__ultra_re_is_ascii(inner + start, sl)) return 0;
+            if (count >= 16) return 0;
+            segs[count] = inner + start;
+            slens[count] = sl;
+            total += sl;
+            count++;
+            start = i + 1;
+        }
+    }
+    if (count < 2) return 0;
+    /* Sort descending by length so the first branch matching at `pos` is the POSIX longest match. */
+    for (size_t a = 1; a < count; a++) {
+        const uint8_t *sp = segs[a];
+        size_t sl = slens[a];
+        size_t b = a;
+        while (b > 0 && slens[b - 1] < sl) {
+            segs[b] = segs[b - 1];
+            slens[b] = slens[b - 1];
+            b--;
+        }
+        segs[b] = sp;
+        slens[b] = sl;
+    }
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return 0;
+    memset(ur->cls, 0, 256);
+    size_t off = 0;
+    for (size_t k = 0; k < count; k++) {
+        uint8_t *dst = buf + off;
+        size_t sl = slens[k];
+        if (icase) {
+            for (size_t j = 0; j < sl; j++) {
+                uint8_t c = segs[k][j];
+                dst[j] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+            }
+        } else {
+            memcpy(dst, segs[k], sl);
+        }
+        ur->ml_ptrs[k] = dst;
+        ur->ml_lens[k] = sl;
+        off += sl;
+        uint8_t f0 = dst[0];
+        ur->cls[f0] = 1;
+        if (icase && f0 >= 'a' && f0 <= 'z') ur->cls[f0 - 32] = 1;
+    }
+    ur->lit = buf;
+    ur->lit_len = slens[count - 1];
+    ur->ml_count = (uint8_t)count;
+    ur->ml_icase = (uint8_t)(icase ? 1 : 0);
+    uint8_t fb[4] = {0, 0, 0, 0};
+    uint8_t lo[4] = {0, 0, 0, 0};
+    size_t fb_count = 0, lo_count = 0;
+    int all_ascii = 1, all_alpha = 1;
+    for (unsigned c = 0; c < 256; c++) {
+        if (ur->cls[c]) {
+            if (fb_count < 4) fb[fb_count] = (uint8_t)c;
+            fb_count++;
+            if (c >= 128) all_ascii = 0;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                if (c >= 'a' && c <= 'z') {
+                    if (lo_count < 4) lo[lo_count] = (uint8_t)c;
+                    lo_count++;
+                }
+            } else {
+                all_alpha = 0;
+            }
+        }
+    }
+    ur->ml_all_ascii = (uint8_t)all_ascii;
+    if (fb_count == 1) {
+        ur->ml_mode = 1; ur->ml_fb[0] = fb[0];
+    } else if (fb_count == 2) {
+        ur->ml_mode = 2; ur->ml_fb[0] = fb[0]; ur->ml_fb[1] = fb[1];
+    } else if (fb_count == 3) {
+        ur->ml_mode = 3; ur->ml_fb[0] = fb[0]; ur->ml_fb[1] = fb[1]; ur->ml_fb[2] = fb[2];
+    } else if (icase && all_alpha && lo_count == 2) {
+        ur->ml_mode = 4; ur->ml_fb[0] = lo[0]; ur->ml_fb[1] = lo[1];
+    } else if (icase && all_alpha && lo_count == 3) {
+        ur->ml_mode = 5; ur->ml_fb[0] = lo[0]; ur->ml_fb[1] = lo[1]; ur->ml_fb[2] = lo[2];
+    } else {
+        ur->ml_mode = 0;
+    }
+    return 1;
+}
+static inline int __ultra_eq_ascii_icase_lower(const uint8_t *hay, const uint8_t *pat_lo, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        uint8_t c = hay[k];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
+        if (c != pat_lo[k]) return 0;
+    }
+    return 1;
+}
+static int __ultra_re_exec_lit_icase(const UltraRegex *ur, const uint8_t *s, size_t hlen, regmatch_t *pm) {
+    size_t nlen = ur->lit_len;
+    if (hlen < nlen) return 0;
+    const uint8_t *lit = ur->lit;
+    size_t scan_len = hlen - nlen + 1;
+    uint8_t b0 = lit[0];
+    if (!(b0 >= 'a' && b0 <= 'z')) {
+        size_t pos = 0;
+        while (pos < scan_len) {
+            const uint8_t *hit = (const uint8_t *)memchr(s + pos, (int)b0, scan_len - pos);
+            if (!hit) return 0;
+            size_t idx = (size_t)(hit - s);
+            if (nlen == 1 || __ultra_eq_ascii_icase_lower(s + idx + 1, lit + 1, nlen - 1)) {
+                pm->rm_so = (regoff_t)idx;
+                pm->rm_eo = (regoff_t)(idx + nlen);
+                return 1;
+            }
+            pos = idx + 1;
+        }
+        return 0;
+    }
+    size_t i = 0;
+#ifdef __aarch64__
+    uint8x16_t vlo = vdupq_n_u8(b0);
+    uint8x16_t v20 = vdupq_n_u8(0x20);
+#define ULTRA_LI_CHECK_MASK(M, BASE) do { \
+    uint64_t _bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(M), 4)), 0); \
+    while (_bits) { \
+        size_t _off = (size_t)__builtin_ctzll(_bits) >> 2; \
+        size_t _pos = (BASE) + _off; \
+        if (nlen == 1 || __ultra_eq_ascii_icase_lower(s + _pos + 1, lit + 1, nlen - 1)) { \
+            pm->rm_so = (regoff_t)_pos; \
+            pm->rm_eo = (regoff_t)(_pos + nlen); \
+            return 1; \
+        } \
+        _bits &= ~(0xFULL << (_off << 2)); \
+    } \
+} while (0)
+    while (i + 32 <= scan_len) {
+        uint8x16_t v0 = vld1q_u8(s + i);
+        uint8x16_t v1 = vld1q_u8(s + i + 16);
+        uint8x16_t m0 = vceqq_u8(vorrq_u8(v0, v20), vlo);
+        uint8x16_t m1 = vceqq_u8(vorrq_u8(v1, v20), vlo);
+        if (vmaxvq_u8(vorrq_u8(m0, m1))) {
+            ULTRA_LI_CHECK_MASK(m0, i);
+            ULTRA_LI_CHECK_MASK(m1, i + 16);
+        }
+        i += 32;
+    }
+    while (i + 16 <= scan_len) {
+        uint8x16_t v0 = vld1q_u8(s + i);
+        uint8x16_t m0 = vceqq_u8(vorrq_u8(v0, v20), vlo);
+        if (vmaxvq_u8(m0)) {
+            ULTRA_LI_CHECK_MASK(m0, i);
+        }
+        i += 16;
+    }
+#undef ULTRA_LI_CHECK_MASK
+#endif
+    while (i < scan_len) {
+        if ((uint8_t)(s[i] | 0x20) == b0 &&
+            (nlen == 1 || __ultra_eq_ascii_icase_lower(s + i + 1, lit + 1, nlen - 1))) {
+            pm->rm_so = (regoff_t)i;
+            pm->rm_eo = (regoff_t)(i + nlen);
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+static inline size_t __ultra_re_ml_match_at(const UltraRegex *ur, const uint8_t *s, size_t hlen, size_t pos) {
+    size_t rem = hlen - pos;
+    uint8_t c0 = s[pos];
+    size_t cnt = ur->ml_count;
+    if (!ur->ml_icase) {
+        for (size_t k = 0; k < cnt; k++) {
+            size_t bl = ur->ml_lens[k];
+            if (bl <= rem) {
+                const uint8_t *bp = ur->ml_ptrs[k];
+                if (bp[0] == c0 && (bl == 1 || memcmp(s + pos + 1, bp + 1, bl - 1) == 0)) return bl;
+            }
+        }
+    } else {
+        uint8_t lc0 = (c0 >= 'A' && c0 <= 'Z') ? (uint8_t)(c0 + 32) : c0;
+        for (size_t k = 0; k < cnt; k++) {
+            size_t bl = ur->ml_lens[k];
+            if (bl <= rem) {
+                const uint8_t *bp = ur->ml_ptrs[k];
+                if (bp[0] == lc0 && (bl == 1 || __ultra_eq_ascii_icase_lower(s + pos + 1, bp + 1, bl - 1))) return bl;
+            }
+        }
+    }
+    return 0;
+}
+static int __ultra_re_exec_ml(const UltraRegex *ur, const uint8_t *s, size_t hlen, regmatch_t *pm) {
+    if (hlen < ur->lit_len) return 0;
+    size_t scan_len = hlen - ur->lit_len + 1;
+    if (ur->ml_mode == 1) {
+        size_t pos = 0;
+        uint8_t b0 = ur->ml_fb[0];
+        while (pos < scan_len) {
+            const uint8_t *hit = (const uint8_t *)memchr(s + pos, (int)b0, scan_len - pos);
+            if (!hit) return 0;
+            size_t idx = (size_t)(hit - s);
+            size_t bl = __ultra_re_ml_match_at(ur, s, hlen, idx);
+            if (bl) { pm->rm_so = (regoff_t)idx; pm->rm_eo = (regoff_t)(idx + bl); return 1; }
+            pos = idx + 1;
+        }
+        return 0;
+    }
+    size_t i = 0;
+#ifdef __aarch64__
+#define ULTRA_ML_CHECK_MASK(M, BASE) do { \
+    uint64_t _bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(M), 4)), 0); \
+    while (_bits) { \
+        size_t _off = (size_t)__builtin_ctzll(_bits) >> 2; \
+        size_t _pos = (BASE) + _off; \
+        size_t _bl = __ultra_re_ml_match_at(ur, s, hlen, _pos); \
+        if (_bl) { pm->rm_so = (regoff_t)_pos; pm->rm_eo = (regoff_t)(_pos + _bl); return 1; } \
+        _bits &= ~(0xFULL << (_off << 2)); \
+    } \
+} while (0)
+    if (ur->ml_mode == 2) {
+        uint8x16_t va = vdupq_n_u8(ur->ml_fb[0]), vb = vdupq_n_u8(ur->ml_fb[1]);
+        while (i + 32 <= scan_len) {
+            uint8x16_t v0 = vld1q_u8(s + i), v1 = vld1q_u8(s + i + 16);
+            uint8x16_t m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+            uint8x16_t m1 = vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb));
+            if (vmaxvq_u8(vorrq_u8(m0, m1))) {
+                ULTRA_ML_CHECK_MASK(m0, i);
+                ULTRA_ML_CHECK_MASK(m1, i + 16);
+            }
+            i += 32;
+        }
+        while (i + 16 <= scan_len) {
+            uint8x16_t v0 = vld1q_u8(s + i);
+            uint8x16_t m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+            if (vmaxvq_u8(m0)) { ULTRA_ML_CHECK_MASK(m0, i); }
+            i += 16;
+        }
+    } else if (ur->ml_mode == 3) {
+        uint8x16_t va = vdupq_n_u8(ur->ml_fb[0]), vb = vdupq_n_u8(ur->ml_fb[1]), vc = vdupq_n_u8(ur->ml_fb[2]);
+        while (i + 32 <= scan_len) {
+            uint8x16_t v0 = vld1q_u8(s + i), v1 = vld1q_u8(s + i + 16);
+            uint8x16_t m0 = vorrq_u8(vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)), vceqq_u8(v0, vc));
+            uint8x16_t m1 = vorrq_u8(vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb)), vceqq_u8(v1, vc));
+            if (vmaxvq_u8(vorrq_u8(m0, m1))) {
+                ULTRA_ML_CHECK_MASK(m0, i);
+                ULTRA_ML_CHECK_MASK(m1, i + 16);
+            }
+            i += 32;
+        }
+        while (i + 16 <= scan_len) {
+            uint8x16_t v0 = vld1q_u8(s + i);
+            uint8x16_t m0 = vorrq_u8(vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)), vceqq_u8(v0, vc));
+            if (vmaxvq_u8(m0)) { ULTRA_ML_CHECK_MASK(m0, i); }
+            i += 16;
+        }
+    } else if (ur->ml_mode == 4) {
+        uint8x16_t va = vdupq_n_u8(ur->ml_fb[0]), vb = vdupq_n_u8(ur->ml_fb[1]), v20 = vdupq_n_u8(0x20);
+        while (i + 32 <= scan_len) {
+            uint8x16_t v0 = vorrq_u8(vld1q_u8(s + i), v20), v1 = vorrq_u8(vld1q_u8(s + i + 16), v20);
+            uint8x16_t m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+            uint8x16_t m1 = vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb));
+            if (vmaxvq_u8(vorrq_u8(m0, m1))) {
+                ULTRA_ML_CHECK_MASK(m0, i);
+                ULTRA_ML_CHECK_MASK(m1, i + 16);
+            }
+            i += 32;
+        }
+        while (i + 16 <= scan_len) {
+            uint8x16_t v0 = vorrq_u8(vld1q_u8(s + i), v20);
+            uint8x16_t m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+            if (vmaxvq_u8(m0)) { ULTRA_ML_CHECK_MASK(m0, i); }
+            i += 16;
+        }
+    } else if (ur->ml_mode == 5) {
+        uint8x16_t va = vdupq_n_u8(ur->ml_fb[0]), vb = vdupq_n_u8(ur->ml_fb[1]), vc = vdupq_n_u8(ur->ml_fb[2]), v20 = vdupq_n_u8(0x20);
+        while (i + 32 <= scan_len) {
+            uint8x16_t v0 = vorrq_u8(vld1q_u8(s + i), v20), v1 = vorrq_u8(vld1q_u8(s + i + 16), v20);
+            uint8x16_t m0 = vorrq_u8(vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)), vceqq_u8(v0, vc));
+            uint8x16_t m1 = vorrq_u8(vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb)), vceqq_u8(v1, vc));
+            if (vmaxvq_u8(vorrq_u8(m0, m1))) {
+                ULTRA_ML_CHECK_MASK(m0, i);
+                ULTRA_ML_CHECK_MASK(m1, i + 16);
+            }
+            i += 32;
+        }
+        while (i + 16 <= scan_len) {
+            uint8x16_t v0 = vorrq_u8(vld1q_u8(s + i), v20);
+            uint8x16_t m0 = vorrq_u8(vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)), vceqq_u8(v0, vc));
+            if (vmaxvq_u8(m0)) { ULTRA_ML_CHECK_MASK(m0, i); }
+            i += 16;
+        }
+    } else if (scan_len >= 64) {
+        const uint8_t *tbl = ur->cls;
+        uint8x16x4_t t0 = { { vld1q_u8(tbl), vld1q_u8(tbl+16), vld1q_u8(tbl+32), vld1q_u8(tbl+48) } };
+        uint8x16x4_t t1 = { { vld1q_u8(tbl+64), vld1q_u8(tbl+80), vld1q_u8(tbl+96), vld1q_u8(tbl+112) } };
+        uint8x16_t c64 = vdupq_n_u8(64);
+        if (ur->ml_all_ascii) {
+            while (i + 16 <= scan_len) {
+                uint8x16_t v = vld1q_u8(s + i);
+                uint8x16_t m = vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64)));
+                if (vmaxvq_u8(m)) { ULTRA_ML_CHECK_MASK(vtstq_u8(m, m), i); }
+                i += 16;
+            }
+        } else {
+            uint8x16x4_t t2 = { { vld1q_u8(tbl+128), vld1q_u8(tbl+144), vld1q_u8(tbl+160), vld1q_u8(tbl+176) } };
+            uint8x16x4_t t3 = { { vld1q_u8(tbl+192), vld1q_u8(tbl+208), vld1q_u8(tbl+224), vld1q_u8(tbl+240) } };
+            uint8x16_t c128 = vdupq_n_u8(128), c192 = vdupq_n_u8(192);
+            while (i + 16 <= scan_len) {
+                uint8x16_t v = vld1q_u8(s + i);
+                uint8x16_t m = vorrq_u8(
+                    vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64))),
+                    vorrq_u8(vqtbl4q_u8(t2, vsubq_u8(v, c128)), vqtbl4q_u8(t3, vsubq_u8(v, c192)))
+                );
+                if (vmaxvq_u8(m)) { ULTRA_ML_CHECK_MASK(vtstq_u8(m, m), i); }
+                i += 16;
+            }
+        }
+    }
+#undef ULTRA_ML_CHECK_MASK
+#endif
+    const uint8_t *lut = ur->cls;
+    while (i + 4 <= scan_len) {
+        if ((lut[s[i]] | lut[s[i + 1]] | lut[s[i + 2]] | lut[s[i + 3]]) != 0) {
+            for (size_t k = 0; k < 4; k++) {
+                if (lut[s[i + k]]) {
+                    size_t bl = __ultra_re_ml_match_at(ur, s, hlen, i + k);
+                    if (bl) { pm->rm_so = (regoff_t)(i + k); pm->rm_eo = (regoff_t)(i + k + bl); return 1; }
+                }
+            }
+        }
+        i += 4;
+    }
+    while (i < scan_len) {
+        if (lut[s[i]]) {
+            size_t bl = __ultra_re_ml_match_at(ur, s, hlen, i);
+            if (bl) { pm->rm_so = (regoff_t)i; pm->rm_eo = (regoff_t)(i + bl); return 1; }
+        }
+        i++;
+    }
+    return 0;
+}
 static int __ultra_re_try_class_plus(const uint8_t *p, size_t n, int icase, uint8_t tbl[256]) {
     if (n < 4 || p[0] != '[' || p[n - 2] != ']' || p[n - 1] != '+') return 0;
     const uint8_t *b = p + 1;
@@ -4596,8 +4966,25 @@ int64_t __ultra_re_compile(int64_t pat_ptr, int64_t pat_len, int64_t flags) {
         __ultra_arena_push((uint8_t *)ur, (uint8_t *)ur, sizeof(UltraRegex), 4);
         return (int64_t)(uintptr_t)ur;
     }
+    if (is_icase && __ultra_re_is_pure_lit(p, n) && __ultra_re_is_ascii(p, n)) {
+        ur->kind = 3;
+        ur->lit = (uint8_t *)malloc(n);
+        if (!ur->lit) { free(ur); return 0; }
+        for (size_t k = 0; k < n; k++) {
+            uint8_t c = p[k];
+            ur->lit[k] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+        }
+        ur->lit_len = n;
+        __ultra_arena_push((uint8_t *)ur, (uint8_t *)ur, sizeof(UltraRegex), 4);
+        return (int64_t)(uintptr_t)ur;
+    }
     if (is_ere && __ultra_re_try_class_plus(p, n, is_icase, ur->cls)) {
         ur->kind = 2;
+        __ultra_arena_push((uint8_t *)ur, (uint8_t *)ur, sizeof(UltraRegex), 4);
+        return (int64_t)(uintptr_t)ur;
+    }
+    if (is_ere && __ultra_re_try_multi_lit(p, n, is_icase, ur)) {
+        ur->kind = 4;
         __ultra_arena_push((uint8_t *)ur, (uint8_t *)ur, sizeof(UltraRegex), 4);
         return (int64_t)(uintptr_t)ur;
     }
@@ -4639,6 +5026,12 @@ static int __ultra_re_exec(int64_t re_h, int64_t ptr, int64_t len, regmatch_t *p
         pm->rm_so = (regoff_t)i;
         pm->rm_eo = (regoff_t)j;
         return 1;
+    }
+    if (ur->kind == 3) {
+        return __ultra_re_exec_lit_icase(ur, (const uint8_t *)(uintptr_t)ptr, (size_t)len, pm);
+    }
+    if (ur->kind == 4) {
+        return __ultra_re_exec_ml(ur, (const uint8_t *)(uintptr_t)ptr, (size_t)len, pm);
     }
 #ifdef REG_STARTEND
     pm->rm_so = 0;

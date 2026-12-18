@@ -1,0 +1,552 @@
+# Myers O(ND) linear-space bidirectional diff + 64-bit hash unique-line filter + hunk shifting.
+# 100% pure UltraLang v0.26 `ext:0`.
+
+io ud_lower (c) -> i64
+  if c >= 'A' && c <= 'Z' then (c + 32) else c end
+
+io ud_is_sp (c) -> i64
+  if c == ' ' || c == '\t' then 1 else 0 end
+
+# Split buffer bp[0..bl] into lines (without trailing '\n') using SIMD `mem_find_u8`.
+# Returns 1 if non-empty buffer lacks a trailing '\n', else 0.
+io ud_split_lines (bp, bl, off_v:vec, len_v:vec) -> i64
+  if bl == 0; return 0; end
+  pos = 0
+  while pos < bl
+    nl = mem_find_u8 (bp + pos) (bl - pos) '\n'
+    if nl < 0
+      vec_push off_v pos
+      vec_push len_v (bl - pos)
+      return 1
+    end
+    vec_push off_v pos
+    vec_push len_v nl
+    pos = pos + nl + 1
+  end
+  0
+
+# Zero-alloc exact/normalized line equality (used for prefix/suffix trimming & `-q` lockstep).
+# norm_flags: bit0=icase (-i), bit1=bspace (-b), bit2=wspace (-w).
+io ud_norm_eq (p1, l1, nl1, p2, l2, nl2, norm_flags, check_nl) -> i64
+  if check_nl != 0 && nl1 != nl2; return 0; end
+  if norm_flags == 0
+    if l1 != l2; return 0; end
+    if l1 == 0; return 1; end
+    return mem_eq p1 p2 l1
+  end
+  if norm_flags == 1
+    if l1 != l2; return 0; end
+    if l1 == 0; return 1; end
+    return if (mem_cmp_ci p1 l1 p2 l2) == 0 then 1 else 0 end
+  end
+  ic = norm_flags & 1
+  if (norm_flags & 4) != 0
+    # -w: ignore all spaces and tabs
+    i = 0; j = 0
+    while 1
+      while i < l1 && (ud_is_sp (ptr_read_u8 p1 i)) != 0; i += 1; end
+      while j < l2 && (ud_is_sp (ptr_read_u8 p2 j)) != 0; j += 1; end
+      if i >= l1 || j >= l2
+        return if i >= l1 && j >= l2 then 1 else 0 end
+      end
+      c1 = ptr_read_u8 p1 i
+      c2 = ptr_read_u8 p2 j
+      if ic != 0; c1 = ud_lower c1; c2 = ud_lower c2; end
+      if c1 != c2; return 0; end
+      i += 1; j += 1
+    end
+  end
+  # -b: ignore trailing space/tab, collapse interior space/tab runs to single space
+  e1 = l1
+  while e1 > 0 && (ud_is_sp (ptr_read_u8 p1 (e1 - 1))) != 0; e1 -= 1; end
+  e2 = l2
+  while e2 > 0 && (ud_is_sp (ptr_read_u8 p2 (e2 - 1))) != 0; e2 -= 1; end
+  i = 0; j = 0
+  while i < e1 && j < e2
+    c1 = ptr_read_u8 p1 i
+    c2 = ptr_read_u8 p2 j
+    s1 = ud_is_sp c1
+    s2 = ud_is_sp c2
+    if s1 != 0 || s2 != 0
+      if s1 != s2; return 0; end
+      while i < e1 && (ud_is_sp (ptr_read_u8 p1 i)) != 0; i += 1; end
+      while j < e2 && (ud_is_sp (ptr_read_u8 p2 j)) != 0; j += 1; end
+    else
+      if ic != 0; c1 = ud_lower c1; c2 = ud_lower c2; end
+      if c1 != c2; return 0; end
+      i += 1; j += 1
+    end
+  end
+  if i == e1 && j == e2 then 1 else 0 end
+
+# Append normalized bytes of line p[0..l] into `dst` (bytes handle).
+io ud_norm_push (dst, p, l, norm_flags)
+  ic = norm_flags & 1
+  if (norm_flags & 4) != 0
+    # -w
+    for i 0 l
+      c = ptr_read_u8 p i
+      if (ud_is_sp c) != 0; continue; end
+      if ic != 0; c = ud_lower c; end
+      bytes_push_u8 dst c
+    end
+  elif (norm_flags & 2) != 0
+    # -b
+    e = l
+    while e > 0 && (ud_is_sp (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+    i = 0
+    while i < e
+      c = ptr_read_u8 p i
+      if (ud_is_sp c) != 0
+        bytes_push_u8 dst ' '
+        while i < e && (ud_is_sp (ptr_read_u8 p i)) != 0; i += 1; end
+      else
+        if ic != 0; c = ud_lower c; end
+        bytes_push_u8 dst c
+        i += 1
+      end
+    end
+  else
+    # -i only
+    for i 0 l
+      c = ud_lower (ptr_read_u8 p i)
+      bytes_push_u8 dst c
+    end
+  end
+  0
+
+# Hash helper that never returns 0 (0 is empty sentinel in open-addressed hash set).
+io ud_hash_nz (p, l, missing_nl) -> i64
+  h = mem_hash p l
+  if missing_nl != 0
+    h = h ^ 0x517cc1b727220a95
+  end
+  if h == 0 then 1 else h end
+
+# Exact middle-line equality between A[pre + ia] and B[pre + ib] (hash fast-reject + byte verify).
+io ud_mid_eq (d:DiffCtx, ia, ib) -> i64
+  ha_v:vec = d.ha
+  hb_v:vec = d.hb
+  if ha_v[ia] != hb_v[ib]; return 0; end
+  oi_a = d.pre + ia
+  oi_b = d.pre + ib
+  if d.check_nl != 0
+    nl_a = if oi_a == d.na - 1 && d.a_nonl != 0 then 0 else 1 end
+    nl_b = if oi_b == d.nb - 1 && d.b_nonl != 0 then 0 else 1 end
+    if nl_a != nl_b; return 0; end
+  end
+  if d.norm_flags == 0
+    ao_v:vec = d.a_off; al_v:vec = d.a_len
+    bo_v:vec = d.b_off; bl_v:vec = d.b_len
+    la = al_v[oi_a]
+    if la != bl_v[oi_b]; return 0; end
+    if la == 0; return 1; end
+    return mem_eq (d.ap + ao_v[oi_a]) (d.bp + bo_v[oi_b]) la
+  end
+  kao:vec = d.ka_off; kal:vec = d.ka_len
+  kbo:vec = d.kb_off; kbl:vec = d.kb_len
+  la = kal[ia]
+  if la != kbl[ib]; return 0; end
+  if la == 0; return 1; end
+  nbp = bytes_ptr d.norm_buf
+  mem_eq (nbp + kao[ia]) (nbp + kbo[ib]) la
+
+# Kept-index equality wrapper for Myers snake loops.
+io ud_kept_eq (d:DiffCtx, ak:vec, bk:vec, x, y) -> i64
+  ud_mid_eq d ak[x] bk[y]
+
+# Exact equality of two original lines within A (0 <= i1, i2 < d.na).
+io ud_orig_eq_a (d:DiffCtx, i1, i2) -> i64
+  nl1 = if i1 == d.na - 1 && d.a_nonl != 0 then 0 else 1 end
+  nl2 = if i2 == d.na - 1 && d.a_nonl != 0 then 0 else 1 end
+  ao_v:vec = d.a_off; al_v:vec = d.a_len
+  ud_norm_eq (d.ap + ao_v[i1]) al_v[i1] nl1 (d.ap + ao_v[i2]) al_v[i2] nl2 d.norm_flags d.check_nl
+
+# Exact equality of two original lines within B (0 <= j1, j2 < d.nb).
+io ud_orig_eq_b (d:DiffCtx, j1, j2) -> i64
+  nl1 = if j1 == d.nb - 1 && d.b_nonl != 0 then 0 else 1 end
+  nl2 = if j2 == d.nb - 1 && d.b_nonl != 0 then 0 else 1 end
+  bo_v:vec = d.b_off; bl_v:vec = d.b_len
+  ud_norm_eq (d.bp + bo_v[j1]) bl_v[j1] nl1 (d.bp + bo_v[j2]) bl_v[j2] nl2 d.norm_flags d.check_nl
+
+# Next power of 2 >= n (minimum 16).
+io ud_next_pow2 (n) -> i64
+  p = 16
+  while p < n
+    p = p << 1
+  end
+  p
+
+# Build normalized keys (when norm_flags != 0) and 64-bit hashes for trimmed middle range.
+io ud_hash_middle (d:DiffCtx)
+  pre = d.pre
+  ma = d.mid_a
+  mb = d.mid_b
+  ao_v:vec = d.a_off; al_v:vec = d.a_len
+  bo_v:vec = d.b_off; bl_v:vec = d.b_len
+  ha_v:vec = d.ha; hb_v:vec = d.hb
+
+  if d.norm_flags == 0
+    ap = d.ap; bp = d.bp
+    na_m1 = d.na - 1; nb_m1 = d.nb - 1
+    for i 0 ma
+      oi = pre + i
+      mnl = if d.check_nl != 0 && oi == na_m1 && d.a_nonl != 0 then 1 else 0 end
+      vec_push ha_v (ud_hash_nz (ap + ao_v[oi]) al_v[oi] mnl)
+    end
+    for j 0 mb
+      oj = pre + j
+      mnl = if d.check_nl != 0 && oj == nb_m1 && d.b_nonl != 0 then 1 else 0 end
+      vec_push hb_v (ud_hash_nz (bp + bo_v[oj]) bl_v[oj] mnl)
+    end
+  else
+    nbuf = d.norm_buf
+    kao:vec = d.ka_off; kal:vec = d.ka_len
+    kbo:vec = d.kb_off; kbl:vec = d.kb_len
+    ap = d.ap; bp = d.bp
+    nf = d.norm_flags
+    for i 0 ma
+      oi = pre + i
+      st = bytes_len nbuf
+      ud_norm_push nbuf (ap + ao_v[oi]) al_v[oi] nf
+      vec_push kao st
+      vec_push kal ((bytes_len nbuf) - st)
+    end
+    for j 0 mb
+      oj = pre + j
+      st = bytes_len nbuf
+      ud_norm_push nbuf (bp + bo_v[oj]) bl_v[oj] nf
+      vec_push kbo st
+      vec_push kbl ((bytes_len nbuf) - st)
+    end
+    # Compute hashes AFTER all pushes so bytes_ptr(nbuf) is stable
+    nbp = bytes_ptr nbuf
+    na_m1 = d.na - 1; nb_m1 = d.nb - 1
+    for i 0 ma
+      oi = pre + i
+      mnl = if d.check_nl != 0 && oi == na_m1 && d.a_nonl != 0 then 1 else 0 end
+      vec_push ha_v (ud_hash_nz (nbp + kao[i]) kal[i] mnl)
+    end
+    for j 0 mb
+      oj = pre + j
+      mnl = if d.check_nl != 0 && oj == nb_m1 && d.b_nonl != 0 then 1 else 0 end
+      vec_push hb_v (ud_hash_nz (nbp + kbo[j]) kbl[j] mnl)
+    end
+  end
+  0
+
+# O(N + M) exact LCS-preserving pre-filter:
+# Any line in A whose 64-bit hash does not occur in B MUST be deleted;
+# any line in B whose 64-bit hash does not occur in kept A MUST be inserted.
+io ud_filter_unique (d:DiffCtx, a_del:u8[], b_ins:u8[])
+  pre = d.pre
+  ma = d.mid_a
+  mb = d.mid_b
+  ha_v:vec = d.ha
+  hb_v:vec = d.hb
+  ak:vec = d.a_keep
+  bk:vec = d.b_keep
+
+  # Hash set of B hashes
+  cap_b = ud_next_pow2 (mb * 2 + 16)
+  mask_b = cap_b - 1
+  set_b = array i64 cap_b
+  for j 0 mb
+    h = hb_v[j]
+    slot = h & mask_b
+    while 1
+      cur = set_b[slot]
+      if cur == 0; set_b[slot] = h; break; end
+      if cur == h; break; end
+      slot = (slot + 1) & mask_b
+    end
+  end
+
+  # Filter A against set_b
+  for i 0 ma
+    h = ha_v[i]
+    slot = h & mask_b
+    found = 0
+    while 1
+      cur = set_b[slot]
+      if cur == 0; break; end
+      if cur == h; found = 1; break; end
+      slot = (slot + 1) & mask_b
+    end
+    if found != 0
+      vec_push ak i
+    else
+      a_del[pre + i] = 1
+    end
+  end
+
+  # Hash set of kept A hashes
+  ka_n = vec_len ak
+  cap_a = ud_next_pow2 (ka_n * 2 + 16)
+  mask_a = cap_a - 1
+  set_a = array i64 cap_a
+  for i 0 ka_n
+    h = ha_v[ak[i]]
+    slot = h & mask_a
+    while 1
+      cur = set_a[slot]
+      if cur == 0; set_a[slot] = h; break; end
+      if cur == h; break; end
+      slot = (slot + 1) & mask_a
+    end
+  end
+
+  # Filter B against set_a
+  for j 0 mb
+    h = hb_v[j]
+    slot = h & mask_a
+    found = 0
+    while 1
+      cur = set_a[slot]
+      if cur == 0; break; end
+      if cur == h; found = 1; break; end
+      slot = (slot + 1) & mask_a
+    end
+    if found != 0
+      vec_push bk j
+    else
+      b_ins[pre + j] = 1
+    end
+  end
+  0
+
+# Linear-space bidirectional Myers O(ND) shortest edit script (Myers 1986, Section 4b).
+# Operates on kept-index slices ak[a0 .. a0 + n) and bk[b0 .. b0 + m).
+# Uses bounded diagonals [fmin, fmax] / [bmin, bmax] and graceful D_CAP fallback.
+io ud_myers_rec (d:DiffCtx, ak:vec, bk:vec, a0, b0, n, m, a_del:u8[], b_ins:u8[], vf:i64[], vb:i64[], v_off, d_cap)
+  pre = d.pre
+  # Trim common prefix
+  while n > 0 && m > 0 && (ud_kept_eq d ak bk a0 b0) != 0
+    a0 += 1; b0 += 1; n -= 1; m -= 1
+  end
+  # Trim common suffix
+  while n > 0 && m > 0 && (ud_kept_eq d ak bk (a0 + n - 1) (b0 + m - 1)) != 0
+    n -= 1; m -= 1
+  end
+  if n == 0
+    for j 0 m
+      b_ins[pre + bk[b0 + j]] = 1
+    end
+    return 0
+  end
+  if m == 0
+    for i 0 n
+      a_del[pre + ak[a0 + i]] = 1
+    end
+    return 0
+  end
+
+  delta = n - m
+  odd = delta & 1
+  max_d = (n + m + 1) / 2
+  lim = if max_d < d_cap then max_d else d_cap end
+
+  # d = 0: prefix & suffix are already trimmed so initial snakes have length 0
+  vf[v_off] = 0
+  vb[v_off] = n
+  fmin = 0; fmax = 0
+  bmin = 0; bmax = 0
+
+  found = 0
+  ms_x0 = 0; ms_y0 = 0; ms_x1 = 0; ms_y1 = 0
+
+  step = 1
+  while step <= lim
+    # --- Forward step ---
+    pfmin = fmin; pfmax = fmax
+    fmin = if fmin > (0 - m) then (fmin - 1) else (fmin + 1) end
+    fmax = if fmax < n then (fmax + 1) else (fmax - 1) end
+
+    k = fmin
+    while k <= fmax
+      from_down = -1
+      if k + 1 <= pfmax
+        vx = vf[v_off + k + 1]
+        if vx >= 0 && (vx - k) <= m
+          from_down = vx
+        end
+      end
+      from_right = -1
+      if k - 1 >= pfmin
+        vx = vf[v_off + k - 1]
+        if vx >= 0 && vx < n
+          from_right = vx + 1
+        end
+      end
+      px = if from_right > from_down then from_right else from_down end
+      if px < 0
+        vf[v_off + k] = -1
+        k += 2
+        continue
+      end
+      py = px - k
+      x = px; y = py
+      while x < n && y < m && (ud_kept_eq d ak bk (a0 + x) (b0 + y)) != 0
+        x += 1; y += 1
+      end
+      vf[v_off + k] = x
+      if odd != 0
+        c = k - delta
+        if c >= bmin && c <= bmax
+          bx = vb[v_off + c]
+          if bx <= n && x >= bx
+            found = 1
+            ms_x0 = px; ms_y0 = py; ms_x1 = x; ms_y1 = y
+            break
+          end
+        end
+      end
+      k += 2
+    end
+    if found != 0; break; end
+
+    # --- Backward step ---
+    pbmin = bmin; pbmax = bmax
+    bmin = if bmin > (0 - n) then (bmin - 1) else (bmin + 1) end
+    bmax = if bmax < m then (bmax + 1) else (bmax - 1) end
+
+    c = bmin
+    while c <= bmax
+      k = c + delta
+      from_up = n + 2
+      if c - 1 >= pbmin
+        vx = vb[v_off + c - 1]
+        if vx <= n && (vx - k) >= 0
+          from_up = vx
+        end
+      end
+      from_left = n + 2
+      if c + 1 <= pbmax
+        vx = vb[v_off + c + 1]
+        if vx <= n && vx > 0
+          from_left = vx - 1
+        end
+      end
+      bx = if from_up <= from_left then from_up else from_left end
+      if bx > n
+        vb[v_off + c] = n + 2
+        c += 2
+        continue
+      end
+      by = bx - k
+      x = bx; y = by
+      while x > 0 && y > 0 && (ud_kept_eq d ak bk (a0 + x - 1) (b0 + y - 1)) != 0
+        x -= 1; y -= 1
+      end
+      vb[v_off + c] = x
+      if odd == 0
+        if k >= fmin && k <= fmax
+          fx = vf[v_off + k]
+          if fx >= 0 && fx >= x
+            found = 1
+            ms_x0 = x; ms_y0 = y; ms_x1 = bx; ms_y1 = by
+            break
+          end
+        end
+      end
+      c += 2
+    end
+    if found != 0; break; end
+    step += 1
+  end
+
+  if found != 0
+    ud_myers_rec d ak bk a0 b0 ms_x0 ms_y0 a_del b_ins vf vb v_off d_cap
+    ud_myers_rec d ak bk (a0 + ms_x1) (b0 + ms_y1) (n - ms_x1) (m - ms_y1) a_del b_ins vf vb v_off d_cap
+  else
+    # Graceful fallback when edit distance exceeds d_cap: mark remaining box changed (O(N+M), never OOMs).
+    for i 0 n
+      a_del[pre + ak[a0 + i]] = 1
+    end
+    for j 0 m
+      b_ins[pre + bk[b0 + j]] = 1
+    end
+  end
+  0
+
+# GNU/FreeBSD-style boundary shifting: slide standalone deleted/inserted runs down across identical
+# lines so repeated-line hunks align cleanly and coalesce with following changes.
+io ud_shift_side_a (d:DiffCtx, a_del:u8[], b_ins:u8[])
+  na = d.na; nb = d.nb
+  i = 0; j = 0
+  while i < na
+    if a_del[i] == 0
+      while j < nb && b_ins[j] != 0; j += 1; end
+      i += 1; j += 1
+      continue
+    end
+    # Check if already paired with a b_ins run at j
+    paired = if j < nb && b_ins[j] != 0 then 1 else 0 end
+    while j < nb && b_ins[j] != 0; j += 1; end
+    s = i
+    e = i
+    while e < na && a_del[e] != 0; e += 1; end
+    if paired == 0
+      # Standalone deletion: slide down while next line matches start of run
+      while e < na && a_del[e] == 0 && (ud_orig_eq_a d s e) != 0
+        a_del[s] = 0
+        a_del[e] = 1
+        s += 1; e += 1
+        j += 1
+        # If we hit a b_ins run or another a_del run, coalesce & stop
+        if j < nb && b_ins[j] != 0; break; end
+        while e < na && a_del[e] != 0; e += 1; end
+      end
+    end
+    i = e
+  end
+  0
+
+io ud_shift_side_b (d:DiffCtx, a_del:u8[], b_ins:u8[])
+  na = d.na; nb = d.nb
+  i = 0; j = 0
+  while j < nb
+    if b_ins[j] == 0
+      while i < na && a_del[i] != 0; i += 1; end
+      i += 1; j += 1
+      continue
+    end
+    paired = if i < na && a_del[i] != 0 then 1 else 0 end
+    while i < na && a_del[i] != 0; i += 1; end
+    s = j
+    e = j
+    while e < nb && b_ins[e] != 0; e += 1; end
+    if paired == 0
+      while e < nb && b_ins[e] == 0 && (ud_orig_eq_b d s e) != 0
+        b_ins[s] = 0
+        b_ins[e] = 1
+        s += 1; e += 1
+        i += 1
+        if i < na && a_del[i] != 0; break; end
+        while e < nb && b_ins[e] != 0; e += 1; end
+      end
+    end
+    j = e
+  end
+  0
+
+# Extract maximal change regions (sa, ac, sb, bc) from a_del[0..na] and b_ins[0..nb].
+io ud_build_changes (d:DiffCtx, a_del:u8[], b_ins:u8[])
+  na = d.na; nb = d.nb
+  ch_sa:vec = d.ch_sa; ch_ac:vec = d.ch_ac
+  ch_sb:vec = d.ch_sb; ch_bc:vec = d.ch_bc
+  ia = 0; ib = 0
+  while ia < na || ib < nb
+    while ia < na && ib < nb && a_del[ia] == 0 && b_ins[ib] == 0
+      ia += 1; ib += 1
+    end
+    if ia >= na && ib >= nb; break; end
+    sa = ia; sb = ib
+    while ia < na && a_del[ia] != 0; ia += 1; end
+    while ib < nb && b_ins[ib] != 0; ib += 1; end
+    vec_push ch_sa sa
+    vec_push ch_ac (ia - sa)
+    vec_push ch_sb sb
+    vec_push ch_bc (ib - sb)
+  end
+  0
