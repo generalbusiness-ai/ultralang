@@ -727,6 +727,9 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
                     let _ = writeln!(out, "{pad}return");
                 }
             }
+            IoStmt::Exit { code } => {
+                let _ = writeln!(out, "{pad}exit {}", fmt_io_arg(code));
+            }
             IoStmt::ArrSet {
                 arr,
                 idx,

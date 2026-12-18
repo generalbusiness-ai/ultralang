@@ -649,6 +649,10 @@ impl LiveRuntime {
                     };
                     return Ok((v, IoFlow::Return(v)));
                 }
+                FastStmt::Exit { code } => {
+                    let vc = resolve_fast_int(*code, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_proc_exit(vc);
+                }
                 FastStmt::Assign { slot, expr } => {
                     let v = self.eval_fast_expr(
                         prog,

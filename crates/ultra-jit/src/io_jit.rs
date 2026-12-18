@@ -1192,6 +1192,10 @@ pub extern "C" fn ultra_sleep_us(us: i64) -> i64 {
     0
 }
 
+pub extern "C" fn ultra_proc_exit(code: i64) -> i64 {
+    std::process::exit(code as i32);
+}
+
 pub extern "C" fn ultra_mem_cmp(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
     let sa = slice_from_raw(a, alen);
     let sb = slice_from_raw(b, blen);
@@ -1655,6 +1659,7 @@ fn stmts_eligible(
         IoStmt::Return { expr } => expr
             .as_ref()
             .is_none_or(|e| expr_eligible(e, checked, scalar_compiled, io_compiled, local_bufs)),
+        IoStmt::Exit { code } => arg_is_non_buf_int(code, local_bufs),
         IoStmt::Let {
             expr: IoExpr::BufAlloc { .. },
             ..
@@ -2302,6 +2307,15 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     };
                     self.b.ins().jump(self.ret_blk, &[val.into()]);
                     return Ok(true);
+                }
+                IoStmt::Exit { code } => {
+                    let vc = self.eval_arg(code)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_proc_exit as *const () as usize,
+                        &[vc],
+                    );
                 }
                 IoStmt::Let {
                     name,

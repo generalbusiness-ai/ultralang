@@ -427,6 +427,9 @@ pub enum FastStmt {
     Return {
         expr: Option<FastExpr>,
     },
+    Exit {
+        code: FastArg,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -610,6 +613,11 @@ impl<'a> SlotCompiler<'a> {
                         None => None,
                     };
                     out.push(FastStmt::Return { expr: fe });
+                }
+                IoStmt::Exit { code } => {
+                    out.push(FastStmt::Exit {
+                        code: self.resolve_int_arg(code)?,
+                    });
                 }
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
                     let fe = self.compile_expr(expr)?;

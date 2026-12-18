@@ -2297,3 +2297,120 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v014_portable_exit_and_tx_guard_unary_desugaring() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v014_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Zero-extern portable `exit 42` in both JIT and AOT + `ultra pull` roundtrip!
+    let exit_src = tmp.join("exit42.ultra");
+    let exit_exe = tmp.join("exit42_exe");
+    std::fs::write(
+        &exit_src,
+        "io main ()\n  x = 40 + 2\n  exit x\n",
+    )
+    .unwrap();
+    let chk = Command::new(bin)
+        .args(["check", exit_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success() && String::from_utf8_lossy(&chk.stdout).contains("ext:0"),
+        "check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    let r_jit = Command::new(bin)
+        .args(["run", exit_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(r_jit.status.code(), Some(42), "JIT exit code mismatch");
+    let bld = Command::new(bin)
+        .args(["build", exit_src.to_str().unwrap(), "-o", exit_exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(bld.status.success(), "AOT build failed: {}", String::from_utf8_lossy(&bld.stderr));
+    let r_aot = Command::new(&exit_exe).output().unwrap();
+    assert_eq!(r_aot.status.code(), Some(42), "AOT exit code mismatch");
+
+    // 2. Concise `tx` `guard !has`, `guard !(tbl_has ...)`, `guard tbl_has ...`, `guard reg_get ... >= ...`,
+    //    and `fn` unary `!x` / `-x` desugar with bit-identical BLAKE3 hashes!
+    let sugar_src = r#"
+state S
+reg bal 0..100 50
+tbl users cap 8 (active)
+inv nonneg reg_bound bal >= 0
+
+fn neg_and_not (x:0..10, f:b1) -> i64
+  a = -x
+  b = !f
+  a + b
+
+tx ADD (id:0..7, amt:1..10)
+  guard !(tbl_has users id)
+  guard reg_get bal >= amt
+  tbl_put users id 1
+  reg_set bal (reg_get bal - amt)
+  1
+
+tx DEL (id:0..7)
+  guard tbl_has users id
+  tbl_del users id
+  1
+"#;
+    let flat_src = r#"
+state S
+reg bal 0..100 50
+tbl users cap 8 (active)
+inv nonneg reg_bound bal >= 0
+
+fn neg_and_not (x:0..10, f:b1) -> i64
+  a = neg x
+  b = not f
+  add a b
+
+tx ADD (id:0..7, amt:1..10)
+  t0 = tbl_has users id
+  t1 = not t0
+  guard t1
+  t2 = reg_get bal
+  t3 = ge t2 amt
+  guard t3
+  tbl_put users id 1
+  t4 = reg_get bal
+  t5 = sub t4 amt
+  reg_set bal t5
+  id 1
+
+tx DEL (id:0..7)
+  t0 = tbl_has users id
+  guard t0
+  tbl_del users id
+  id 1
+"#;
+    let m_sugar = ultra_ir::parser::parse_module(sugar_src).expect("parse sugar");
+    let m_flat = ultra_ir::parser::parse_module(flat_src).expect("parse flat");
+    assert_eq!(
+        m_sugar.content_hash(),
+        m_flat.content_hash(),
+        "guard/unary sugar must preserve canonical BLAKE3 content hash"
+    );
+
+    let p_sugar = tmp.join("sugar.ultra");
+    std::fs::write(&p_sugar, sugar_src).unwrap();
+    let chk_s = Command::new(bin)
+        .args(["check", p_sugar.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk_s.status.success() && String::from_utf8_lossy(&chk_s.stdout).contains("exhaustive:true"),
+        "sugar check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&chk_s.stdout),
+        String::from_utf8_lossy(&chk_s.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

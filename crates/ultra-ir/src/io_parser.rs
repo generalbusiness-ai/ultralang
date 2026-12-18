@@ -1063,6 +1063,31 @@ fn parse_io_stmts_until(
                     out.push(IoStmt::Return { expr: Some(expr) });
                 }
             }
+            "exit" => {
+                if toks.len() < 2 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "exit expects: exit <code>".into(),
+                    });
+                }
+                let mut pre = Vec::new();
+                let flat_p = desugar_parens(&toks[1..], *line_no, tmp_counter, &mut pre)?;
+                let flat = desugar_infix(&flat_p, *line_no, tmp_counter, &mut pre)?;
+                out.extend(pre);
+                let code = if flat.len() == 1 {
+                    parse_io_arg(&flat[0], *line_no)?
+                } else {
+                    let expr = parse_io_expr(&flat, *line_no)?;
+                    let tmp_name = format!("__exit_{}", *tmp_counter);
+                    *tmp_counter += 1;
+                    out.push(IoStmt::Let {
+                        name: tmp_name.clone(),
+                        expr,
+                    });
+                    IoArg::Var(tmp_name)
+                };
+                out.push(IoStmt::Exit { code });
+            }
             "while" => {
                 if toks.len() < 2 {
                     return Err(ParseError {

@@ -653,6 +653,10 @@ pub enum IoStmt {
     Return {
         expr: Option<IoExpr>,
     },
+    /// Terminate the process immediately with the given POSIX exit status code (`0..255`).
+    Exit {
+        code: IoArg,
+    },
 }
 
 /// Field storage width inside a typed `struct` layout.
@@ -1108,7 +1112,8 @@ where
             | IoStmt::VecSort { .. }
             | IoStmt::Break
             | IoStmt::Continue
-            | IoStmt::Return { expr: None } => {}
+            | IoStmt::Return { expr: None }
+            | IoStmt::Exit { .. } => {}
         }
     }
     Ok(())
@@ -1218,7 +1223,8 @@ fn rewrite_io_stmts(
             | IoStmt::VecSort { .. }
             | IoStmt::Break
             | IoStmt::Continue
-            | IoStmt::Return { expr: None } => {}
+            | IoStmt::Return { expr: None }
+            | IoStmt::Exit { .. } => {}
         }
     }
 }
@@ -1530,7 +1536,8 @@ fn resolve_struct_stmts(
             | IoStmt::VecSort { .. }
             | IoStmt::Break
             | IoStmt::Continue
-            | IoStmt::Return { expr: None } => {}
+            | IoStmt::Return { expr: None }
+            | IoStmt::Exit { .. } => {}
         }
     }
     Ok(())

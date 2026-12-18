@@ -401,6 +401,9 @@ fn check_io_stmts(
                 check_io_expr_vars(expr, bound_vars).map_err(err)?;
             }
             IoStmt::Return { expr: None } => {}
+            IoStmt::Exit { code } => {
+                check_io_arg(code, bound_vars).map_err(err)?;
+            }
             IoStmt::Break => {
                 if loop_depth == 0 {
                     return Err(err("`break` used outside of a loop".into()));

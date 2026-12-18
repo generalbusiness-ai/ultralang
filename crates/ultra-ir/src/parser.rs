@@ -355,6 +355,30 @@ fn fn_tx_infix_op(tok: &str) -> Option<(u8, &'static str)> {
     })
 }
 
+/// Splits attached leading `!` (e.g. `!has` -> `["!", "has"]`) and unary `-var`
+/// (e.g. `-x` -> `["-", "x"]`, preserving negative integer literals like `-5`).
+fn split_unary_prefix<'a>(toks: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(toks.len());
+    for &t in toks {
+        if let Some(rest) = t.strip_prefix('!')
+            && !rest.is_empty()
+            && !rest.starts_with('=')
+        {
+            out.push("!");
+            out.push(rest);
+        } else if let Some(rest) = t.strip_prefix('-')
+            && !rest.is_empty()
+            && !rest.as_bytes()[0].is_ascii_digit()
+        {
+            out.push("-");
+            out.push(rest);
+        } else {
+            out.push(t);
+        }
+    }
+    out
+}
+
 fn expand_infix_tokens(
     toks: &[&str],
     line_no: usize,
@@ -363,6 +387,9 @@ fn expand_infix_tokens(
 ) -> String {
     if toks.len() == 2 && toks[0] == "!" {
         return format!("not {}", toks[1]);
+    }
+    if toks.len() == 2 && toks[0] == "-" {
+        return format!("neg {}", toks[1]);
     }
     if toks.len() < 3 {
         return toks.join(" ");
@@ -400,14 +427,19 @@ fn expand_infix_tokens(
 }
 
 fn expand_infix_line(line: &str, line_no: usize, in_idx: &mut usize, out: &mut Vec<String>) {
-    let toks: Vec<&str> = line.split_whitespace().collect();
+    let raw_toks: Vec<&str> = line.split_whitespace().collect();
+    if raw_toks.is_empty() {
+        out.push(line.to_string());
+        return;
+    }
+    let toks = split_unary_prefix(&raw_toks);
     if toks.len() < 2 {
         out.push(line.to_string());
         return;
     }
     if toks.len() >= 3 && toks[1] == "=" {
         let rhs = &toks[2..];
-        let has_op = (rhs.len() == 2 && rhs[0] == "!")
+        let has_op = (rhs.len() == 2 && (rhs[0] == "!" || rhs[0] == "-"))
             || rhs
                 .iter()
                 .skip(1)
@@ -419,23 +451,18 @@ fn expand_infix_line(line: &str, line_no: usize, in_idx: &mut usize, out: &mut V
             return;
         }
     } else if toks[0] == "guard" && toks.len() >= 3 {
+        // Any multi-token expression after `guard` (`guard !has`, `guard not has`,
+        // `guard tbl_has clients cid`, `guard reg_get a >= amt`, `guard a && b`)
+        // lowers cleanly into a temp binding + `guard tmp`.
         let rhs = &toks[1..];
-        let has_op = (rhs.len() == 2 && rhs[0] == "!")
-            || rhs
-                .iter()
-                .skip(1)
-                .take(rhs.len().saturating_sub(2))
-                .any(|t| fn_tx_infix_op(t).is_some());
-        if has_op {
-            let lowered = expand_infix_tokens(rhs, line_no, in_idx, out);
-            let tmp = format!("__fi_{line_no}_{}", *in_idx);
-            *in_idx += 1;
-            out.push(format!("{tmp} = {lowered}"));
-            out.push(format!("guard {tmp}"));
-            return;
-        }
+        let lowered = expand_infix_tokens(rhs, line_no, in_idx, out);
+        let tmp = format!("__fi_{line_no}_{}", *in_idx);
+        *in_idx += 1;
+        out.push(format!("{tmp} = {lowered}"));
+        out.push(format!("guard {tmp}"));
+        return;
     } else {
-        let has_op = (toks.len() == 2 && toks[0] == "!")
+        let has_op = (toks.len() == 2 && (toks[0] == "!" || toks[0] == "-"))
             || toks
                 .iter()
                 .skip(1)

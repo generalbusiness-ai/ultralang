@@ -707,6 +707,15 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     self.b.ins().jump(self.ret_blk, &[val.into()]);
                     return Ok(true);
                 }
+                IoStmt::Exit { code } => {
+                    let vc = self.eval_arg(code)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_proc_exit as *const () as usize,
+                        &[vc],
+                    );
+                }
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
                     let val = self.emit_expr(expr)?;
                     let var = self.vars[name];

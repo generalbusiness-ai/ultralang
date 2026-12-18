@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.13 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.14 — Agent Spec
 Line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
 Files: single `.ultra` OR directory with `main.ultra` + sibling `*.ultra` (merged sorted).
 
@@ -37,12 +37,12 @@ Invariants (BFS-checked at `check`/`build`/`swap`; flags unreachable `dead_tx`):
 - `inv <n> count_eq tbl|rel|queue <target> <reg>` | `reg_bound <reg> <op> <lit|reg>` | `count_bound tbl|rel|queue <target> <op> <lit>`
 - `inv <n> expr <bool_expr>` — arbitrary predicate (e.g. `inv cons expr (reg_get a + reg_get b == 100)`), COI-sliced & exhaustively proven!
 
-`tx <name> (p0:lo..hi, ...)` (atomic, clamped writes, pure `fn` calls evaluated in BFS; put `guard` BEFORE writes):
-- Scalar ops + `reg_get r`, `reg_set r v`, `tbl_has t id`, `tbl_get t id <col>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard cond`, `emit tag val`, `call fn args...`.
+`tx <name> (p0:lo..hi, ...)` (atomic, clamped writes, pure `fn` calls evaluated in BFS; put `guard` BEFORE writes — `guard` accepts any expression directly: `guard !(tbl_has users id)`, `guard reg_get bal >= amt`):
+- Scalar ops + `reg_get r`, `reg_set r v`, `tbl_has t id`, `tbl_get t id <col>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard <expr>`, `emit tag val`, `call fn args...`.
 
 ## 3. Effectful Native `io` (100% Cranelift JIT + True AOT Mach-O/ELF)
 Header: `io <name> (p0, st:MyStruct, xs:i64[], v:vec)`
-- Statements: `x = <expr>`, `x +=|-=|*= <expr>`, multi-stmt `;`, `if <cond> ... [elif ...] [else ...] end`, inline `if <cond> then <a> [elif ...] else <b> end`, `match <expr>` (`a | b => ...` / `_ => ...`) `end`, `while <cond> ... end`, `for i start end ... end`, `for_tbl <tbl> id ... end`, `break`, `continue`, `return [expr]`.
+- Statements: `x = <expr>`, `x +=|-=|*= <expr>`, multi-stmt `;`, `if <cond> ... [elif ...] [else ...] end`, inline `if <cond> then <a> [elif ...] else <b> end`, `match <expr>` (`a | b => ...` / `_ => ...`) `end`, `while <cond> ... end`, `for i start end ... end`, `for_tbl <tbl> id ... end`, `break`, `continue`, `return [expr]`, `exit <code>`.
 - Literals: `"str"` (first-class NUL-terminated ptr), `'a'`/`'\n'`/`'\0'`, `0xFF`. Direct calls: `my_fn a b` / `my_io a b` / `MY_TX a b` / `ext_fn a b`.
 - Structs: `struct S (a, b:i32, c:u8)`, `s = alloc S`, `s:S = p`, `s.a`, `s.a = v`, `s.a += 1`, `sizeof S`, `offsetof S a`.
 - Safe Arrays (bounds-checked + loop BCE): `a = array u8|i32|i64 <len>`, `a[i]`, `a[i] = v`, `a[i] += v`, `arr_len a`.
@@ -51,12 +51,12 @@ Header: `io <name> (p0, st:MyStruct, xs:i64[], v:vec)`
 - Safe `map` (O(1) hash + dense iteration + native sort!):
   `m = map_new`, `map_set m kp kl vp vl` (or `"k" "v"`), `map_set_i64 m kp kl val`, `map_get_ptr/map_get_len/map_has/map_del m kp kl`, `map_get_i64 m kp kl def`, `map_len m`, `map_clear m`, **`map_sort m [mode]`** (`0`=key asc, `1`=key desc, `2`=val_i64 asc+key asc, `3`=val_i64 desc+key asc!), `map_key_ptr/map_key_len/map_val_ptr/map_val_len/map_val_i64 m i` (`0 <= i < map_len m`).
   All `alloc`/`array`/`vec`/`bytes`/`map` handles auto-reclaim on return unless returned or stored in caller memory!
-- Portable zero-`extern` I/O & CLI: `io_write fd "s"|ptr len`, `io_read fd ptr cap`, `file_read "p"|ptr len` (`bytes` handle or `0`), `file_write "p"|ptr len dptr dlen` (`0`/`-1`), `clock_ns`, `sleep_us us`, `arg_count`, `arg_len i`, `arg_ptr i` (**NOTE: `arg_ptr 0` is the FIRST user CLI arg, NOT `argv[0]`!**), `hotswap_poll`.
+- Portable zero-`extern` I/O & CLI: `io_write fd "s"|ptr len`, `io_read fd ptr cap`, `file_read "p"|ptr len` (`bytes` handle or `0`), `file_write "p"|ptr len dptr dlen` (`0`/`-1`), `clock_ns`, `sleep_us us`, `exit <code>`, `arg_count`, `arg_len i`, `arg_ptr i` (**NOTE: `arg_ptr 0` is the FIRST user CLI arg, NOT `argv[0]`!**), `hotswap_poll`.
 - SIMD byte-stream & LUTs:
   `const T = [0, 'a', 0xFF]` (`const_get T i`, `const_len T`); 1-line NEON LUTs: `lut STOP = [0..31, '"', '\\']` or `lut NON_WS = ~[' ', '\t', '\n', '\r']`.
   `str_eq p n "lit"`, `mem_eq a b n`, `mem_cmp a al b bl`, `mem_cmp_ci a al b bl`, `mem_find h hl n nl`, `mem_find_u8 p n c`, `mem_count_u8 p n c`, `mem_count_class p n LUT`, `mem_count_runs p n LUT in`, `mem_find_class p n LUT`, `mem_hash p n`, `mem_copy dst src n`, `mem_set dst b n`, `fmt_i64 v dst cap`, `parse_i64 p n`.
 - Low-level & state reads: `ptr_read_u8/i32/i64 p off`, `ptr_write_u8/i32/i64 p off v`, `buf_alloc N`, `buf_get_u8/u32/i64`, `buf_set_u8/i32/i64`, `reg_get r`, `tbl_has/tbl_get/tbl_count`, `rel_count`.
-- Optional C FFI (non-variadic only on ARM64): `extern "/usr/lib/libSystem.B.dylib"` + `ext c_exit = exit (code:i32) -> void`.
+- Optional C FFI (non-variadic only on ARM64; pure CLIs need ZERO `extern`!): `extern "/usr/lib/libSystem.B.dylib"` + `ext my_fn = c_sym (a:i32) -> i32`.
 Example (sorted word-freq CLI using `map_sort` + `bytes_push_i64`):
 ```
 io main ()

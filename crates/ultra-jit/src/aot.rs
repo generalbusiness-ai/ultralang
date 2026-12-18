@@ -249,6 +249,7 @@ struct RtImports {
     file_write: FuncId,
     clock_ns: FuncId,
     sleep_us: FuncId,
+    proc_exit: FuncId,
     mem_cmp: FuncId,
     mem_cmp_ci: FuncId,
     vec_new: FuncId,
@@ -438,6 +439,7 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         file_write: decl_rt("__ultra_file_write", 4, true)?,
         clock_ns: decl_rt("__ultra_clock_ns", 0, true)?,
         sleep_us: decl_rt("__ultra_sleep_us", 1, true)?,
+        proc_exit: decl_rt("__ultra_proc_exit", 1, false)?,
         mem_cmp: decl_rt("__ultra_mem_cmp", 4, true)?,
         mem_cmp_ci: decl_rt("__ultra_mem_cmp_ci", 4, true)?,
         vec_new: decl_rt("__ultra_vec_new", 1, true)?,
@@ -856,6 +858,7 @@ fn collect_io_strings(
                 collect_io_strings(&[IoStmt::Expr(e.clone())], seen, order)
             }
             IoStmt::Break | IoStmt::Continue | IoStmt::Return { expr: None } => {}
+            IoStmt::Exit { code } => visit_str_arg(code, seen, order),
         }
     }
 }
@@ -1123,6 +1126,7 @@ struct AotRtRefs {
     file_write: FuncRef,
     clock_ns: FuncRef,
     sleep_us: FuncRef,
+    proc_exit: FuncRef,
     mem_cmp: FuncRef,
     mem_cmp_ci: FuncRef,
     vec_new: FuncRef,
@@ -1215,6 +1219,7 @@ fn define_aot_io_fn(
         file_write: obj.declare_func_in_func(rt.file_write, &mut ctx.func),
         clock_ns: obj.declare_func_in_func(rt.clock_ns, &mut ctx.func),
         sleep_us: obj.declare_func_in_func(rt.sleep_us, &mut ctx.func),
+        proc_exit: obj.declare_func_in_func(rt.proc_exit, &mut ctx.func),
         mem_cmp: obj.declare_func_in_func(rt.mem_cmp, &mut ctx.func),
         mem_cmp_ci: obj.declare_func_in_func(rt.mem_cmp_ci, &mut ctx.func),
         vec_new: obj.declare_func_in_func(rt.vec_new, &mut ctx.func),
@@ -1809,6 +1814,9 @@ fn import_io_refs(
                 );
             }
             IoStmt::Break | IoStmt::Continue | IoStmt::Return { expr: None } => {}
+            IoStmt::Exit { code } => {
+                import_str_arg(code, obj, func, str_data_ids, str_gvs);
+            }
         }
     }
 }
@@ -2051,6 +2059,11 @@ impl AotIoCtx<'_, '_> {
                     };
                     self.b.ins().jump(self.ret_blk, &[v.into()]);
                     return Ok((v, true));
+                }
+                IoStmt::Exit { code } => {
+                    let vc = self.eval_arg(code);
+                    self.b.ins().call(self.rt_refs.proc_exit, &[vc]);
+                    last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::If {
                     cond,
@@ -3988,6 +4001,9 @@ int64_t __ultra_clock_ns(void) {
 int64_t __ultra_sleep_us(int64_t us) {
     if (us > 0) usleep((useconds_t)us);
     return 0;
+}
+void __ultra_proc_exit(int64_t code) {
+    exit((int)code);
 }
 int64_t __ultra_mem_cmp(int64_t a, int64_t alen, int64_t b, int64_t blen) {
     size_t la = (a && alen > 0) ? (size_t)alen : 0;
