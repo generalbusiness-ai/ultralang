@@ -2811,6 +2811,31 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 fd: parse_io_arg(&toks[1], line_no)?,
             })
         }
+        "io_set_nonblock" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "io_set_nonblock expects: io_set_nonblock <fd> <flag>".into(),
+                });
+            }
+            Ok(IoExpr::IoSetNonblock {
+                fd: parse_io_arg(&toks[1], line_no)?,
+                flag: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "io_poll" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "io_poll expects: io_poll <fds_vec> <ready_vec> <timeout_ms>".into(),
+                });
+            }
+            Ok(IoExpr::IoPoll {
+                fds: parse_io_arg(&toks[1], line_no)?,
+                ready: parse_io_arg(&toks[2], line_no)?,
+                timeout_ms: parse_io_arg(&toks[3], line_no)?,
+            })
+        }
         "tcp_listen" => {
             if toks.len() != 2 {
                 return Err(ParseError {

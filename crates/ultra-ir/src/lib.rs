@@ -547,17 +547,25 @@ pub enum IoExpr {
     MapValI64 { map: IoArg, idx: IoArg },
     /// Portable write to file descriptor (`1`=stdout, `2`=stderr, or socket/file fd).
     IoWrite { fd: IoArg, ptr: IoArg, len: IoArg },
-    /// Portable read from file descriptor into buffer; returns bytes read (`0`=EOF, `<0`=err).
+    /// Portable read from file descriptor into buffer; returns bytes read (`0`=EOF, `-2`=EAGAIN/EWOULDBLOCK, `-1`=err).
     IoRead { fd: IoArg, ptr: IoArg, cap: IoArg },
     /// Reads all remaining bytes from `fd` (e.g. `0`=stdin) into a frame-reclaimed `bytes` handle (`0` on err).
     IoReadAll { fd: IoArg },
     /// Closes POSIX file descriptor `fd`; returns `0` on success, `-1` on error.
     IoClose { fd: IoArg },
+    /// Sets (`flag != 0`) or clears (`flag == 0`) POSIX `O_NONBLOCK` on `fd`; returns `0` or `-1`.
+    IoSetNonblock { fd: IoArg, flag: IoArg },
+    /// Polls POSIX fds in `fds` vec (`POLLIN`) for `timeout_ms` (`-1`=inf, `0`=imm, `>0`=ms), clears `ready` vec and pushes ready indices; returns count `>=0` or `-1`.
+    IoPoll {
+        fds: IoArg,
+        ready: IoArg,
+        timeout_ms: IoArg,
+    },
     /// Binds IPv4 `0.0.0.0:<port>` (`0` = ephemeral OS port) with `SO_REUSEADDR` and `listen(fd, 128)`; returns listening fd `>= 0` or `-1`.
     TcpListen { port: IoArg },
     /// Returns bound IPv4 port (`1..=65535`) of socket `fd` via `getsockname`, or `-1`.
     TcpPort { fd: IoArg },
-    /// Accepts next connection on listening `fd` (retrying `EINTR`), sets `TCP_NODELAY=1`, returns client fd `>= 0` or `-1`.
+    /// Accepts next connection on listening `fd` (retrying `EINTR`), sets `TCP_NODELAY=1`, returns client fd `>= 0`, `-2` on EAGAIN/EWOULDBLOCK, or `-1`.
     TcpAccept { fd: IoArg },
     /// Connects to IPv4 or hostname `host_ptr[0..host_len]:port`, sets `TCP_NODELAY=1`, returns connected fd `>= 0` or `-1`.
     TcpConnect {

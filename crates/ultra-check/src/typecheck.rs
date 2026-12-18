@@ -352,6 +352,19 @@ fn check_io_expr_vars(
         | IoExpr::IoClose { fd }
         | IoExpr::TcpPort { fd }
         | IoExpr::TcpAccept { fd } => check_io_arg(fd, bound_vars),
+        IoExpr::IoSetNonblock { fd, flag } => {
+            check_io_arg(fd, bound_vars)?;
+            check_io_arg(flag, bound_vars)
+        }
+        IoExpr::IoPoll {
+            fds,
+            ready,
+            timeout_ms,
+        } => {
+            check_io_arg(fds, bound_vars)?;
+            check_io_arg(ready, bound_vars)?;
+            check_io_arg(timeout_ms, bound_vars)
+        }
         IoExpr::TcpListen { port } => check_io_arg(port, bound_vars),
         IoExpr::TcpConnect {
             host_ptr,
@@ -740,6 +753,8 @@ fn check_io_expr(
         | IoExpr::IoRead { .. }
         | IoExpr::IoReadAll { .. }
         | IoExpr::IoClose { .. }
+        | IoExpr::IoSetNonblock { .. }
+        | IoExpr::IoPoll { .. }
         | IoExpr::TcpListen { .. }
         | IoExpr::TcpPort { .. }
         | IoExpr::TcpAccept { .. }

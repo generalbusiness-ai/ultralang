@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end TCP/HTTP/1.1 test suite & head-to-head benchmark for examples/ultrahttp."""
 
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -444,10 +446,99 @@ def run_tests(bin_path: str):
                 ps1 == 200 and pb1 == txt_body and ps2 == 200 and pb2 == json_body and ps3 == 200 and pb3 == html_body,
                 f"st=({ps1},{ps2},{ps3})",
             )
+
+            # 22. Concurrent slowloris / idle-client non-blocking test:
+            # Hold a partial request ("GET /health ") open while 8 concurrent threads each
+            # execute 10 HTTP/1.1 requests (80 total), then finish the partial request -> 200 OK.
+            slow = HttpConn("127.0.0.1", port, timeout=5.0)
+            slow_ok = False
+            slow_detail = ""
+            try:
+                slow.sock.sendall(b"GET /health ")
+                # Wait briefly via barrier so all 8 threads hit the server simultaneously
+                start_barrier = threading.Barrier(8)
+
+                def worker_burst(wid: int):
+                    c = HttpConn("127.0.0.1", port, timeout=5.0)
+                    try:
+                        start_barrier.wait(timeout=5.0)
+                        for j in range(10):
+                            if j % 2 == 0:
+                                _, st, _, body = c.request(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                                data = json.loads(body.decode("utf-8"))
+                                if st != 200 or data.get("ok") is not True:
+                                    return f"worker {wid} req {j}: bad health st={st} body={body!r}"
+                            else:
+                                _, st, _, body = c.request(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                                if st != 200 or body != html_body:
+                                    return f"worker {wid} req {j}: bad static st={st} len={len(body)}"
+                        return None
+                    finally:
+                        c.close()
+
+                t0 = time.perf_counter()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                    futs = [ex.submit(worker_burst, wid) for wid in range(8)]
+                    errs = [f.result(timeout=10.0) for f in futs]
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                errs = [e for e in errs if e is not None]
+
+                # Now complete the slowloris partial request and verify 200 OK
+                _, st_slow, hdrs_slow, body_slow = slow.request(
+                    b"HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                )
+                slow_json = json.loads(body_slow.decode("utf-8"))
+                slow_ok = (
+                    len(errs) == 0
+                    and st_slow == 200
+                    and "application/json" in hdrs_slow.get("content-type", "")
+                    and slow_json.get("ok") is True
+                    and isinstance(slow_json.get("requests"), int)
+                    and slow_json["requests"] >= 80
+                )
+                slow_detail = f"errs={errs} st_slow={st_slow} body={body_slow!r} elapsed={elapsed_ms:.1f}ms"
+            finally:
+                slow.close()
+            check(
+                "Concurrent slowloris/idle-client non-blocking: 8 threads x 10 reqs (80/80) + complete partial -> 200 OK",
+                slow_ok,
+                slow_detail,
+            )
+
+            # 23. Concurrent 8-thread KV CRUD isolation over simultaneous keep-alive sockets
+            kv_barrier = threading.Barrier(8)
+
+            def kv_worker(wid: int):
+                c = HttpConn("127.0.0.1", port, timeout=5.0)
+                try:
+                    kv_barrier.wait(timeout=5.0)
+                    key = f"concurrent_{wid}"
+                    val = f"payload-from-worker-{wid}-ok".encode()
+                    _, s_put, _, _ = c.request(
+                        f"PUT /kv/{key} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(val)}\r\n\r\n".encode()
+                        + val
+                    )
+                    _, s_get, _, b_get = c.request(f"GET /kv/{key} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+                    _, s_del, _, _ = c.request(
+                        f"DELETE /kv/{key} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode()
+                    )
+                    if s_put != 201 or s_get != 200 or b_get != val or s_del != 204:
+                        return f"worker {wid}: st=({s_put},{s_get},{s_del}) body={b_get!r}"
+                    return None
+                finally:
+                    c.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                kv_errs = [e for e in (f.result(timeout=10.0) for f in [ex.submit(kv_worker, i) for i in range(8)]) if e]
+            check(
+                "Concurrent 8-thread KV PUT/GET/DELETE isolation across simultaneous sockets",
+                len(kv_errs) == 0,
+                f"errs={kv_errs}",
+            )
         finally:
             stop_proc(proc)
 
-        # 22. --max-reqs 3 graceful deterministic shutdown
+        # 24. --max-reqs 3 graceful deterministic shutdown
         proc_m, port_m = start_ultrahttp(bin_path, tmpdir, max_reqs=3)
         try:
             c = HttpConn("127.0.0.1", port_m)
@@ -531,34 +622,76 @@ def run_tests(bin_path: str):
                     s.close()
             t_fresh = time.perf_counter() - t0
 
-            return ka_n / t_ka, t_ka * 1000.0, fresh_n / t_fresh, t_fresh * 1000.0
+            # 3) Concurrent 8-thread keep-alive benchmark (2,000 total requests = 250/thread)
+            conc_workers = 8
+            conc_per_worker = ka_n // conc_workers
+            conc_total = conc_workers * conc_per_worker
+            conc_barrier = threading.Barrier(conc_workers)
 
-        print(f"\nBenchmarking static GET /bench.html ({len(bench_body)}B): {ka_n} keep-alive + {fresh_n} fresh-conn...")
+            def conc_worker():
+                ws = socket.create_connection(("127.0.0.1", port_num), timeout=5.0)
+                ws.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                wbuf = bytearray()
+                try:
+                    conc_barrier.wait(timeout=5.0)
+                    for _ in range(conc_per_worker):
+                        ws.sendall(ka_req)
+                        fast_read_resp(ws, wbuf, expected_len)
+                finally:
+                    ws.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=conc_workers) as ex:
+                t0 = time.perf_counter()
+                futs = [ex.submit(conc_worker) for _ in range(conc_workers)]
+                for f in futs:
+                    f.result(timeout=30.0)
+                t_conc = time.perf_counter() - t0
+
+            return (
+                ka_n / t_ka,
+                t_ka * 1000.0,
+                fresh_n / t_fresh,
+                t_fresh * 1000.0,
+                conc_total / t_conc,
+                t_conc * 1000.0,
+            )
+
+        print(
+            f"\nBenchmarking static GET /bench.html ({len(bench_body)}B): "
+            f"{ka_n} keep-alive + {fresh_n} fresh-conn + 8-thread concurrent {ka_n} keep-alive..."
+        )
         p_ultra, port_u = start_ultrahttp(bin_path, tmpdir)
         try:
-            u_ka_rps, u_ka_ms, u_fr_rps, u_fr_ms = bench_server(port_u, len(bench_body))
+            u_ka_rps, u_ka_ms, u_fr_rps, u_fr_ms, u_c_rps, u_c_ms = bench_server(port_u, len(bench_body))
         finally:
             stop_proc(p_ultra)
 
         p_py, port_p = start_py_http(tmpdir)
         try:
-            p_ka_rps, p_ka_ms, p_fr_rps, p_fr_ms = bench_server(port_p, len(bench_body))
+            p_ka_rps, p_ka_ms, p_fr_rps, p_fr_ms, p_c_rps, p_c_ms = bench_server(port_p, len(bench_body))
         finally:
             stop_proc(p_py)
 
         ka_speedup = u_ka_rps / p_ka_rps
         fr_speedup = u_fr_rps / p_fr_rps
+        c_speedup = u_c_rps / p_c_rps
         print(
-            f"  Keep-Alive ({ka_n} reqs):  "
+            f"  Keep-Alive ({ka_n} reqs):        "
             f"ultrahttp {u_ka_rps:,.0f} req/s ({u_ka_ms:.1f} ms) vs "
             f"python3 -m http.server {p_ka_rps:,.0f} req/s ({p_ka_ms:.1f} ms) "
             f"-> {ka_speedup:.2f}x faster"
         )
         print(
-            f"  Fresh-Conn ({fresh_n} reqs):   "
+            f"  Fresh-Conn ({fresh_n} reqs):         "
             f"ultrahttp {u_fr_rps:,.0f} req/s ({u_fr_ms:.1f} ms) vs "
             f"python3 -m http.server {p_fr_rps:,.0f} req/s ({p_fr_ms:.1f} ms) "
             f"-> {fr_speedup:.2f}x faster"
+        )
+        print(
+            f"  Concurrent 8-Thr ({ka_n} reqs):  "
+            f"ultrahttp {u_c_rps:,.0f} req/s ({u_c_ms:.1f} ms) vs "
+            f"python3 -m http.server {p_c_rps:,.0f} req/s ({p_c_ms:.1f} ms) "
+            f"-> {c_speedup:.2f}x faster"
         )
 
 

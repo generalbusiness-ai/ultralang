@@ -279,6 +279,8 @@ struct RtImports {
     io_read: FuncId,
     io_read_all: FuncId,
     io_close: FuncId,
+    io_set_nonblock: FuncId,
+    io_poll: FuncId,
     tcp_listen: FuncId,
     tcp_port: FuncId,
     tcp_accept: FuncId,
@@ -476,6 +478,8 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         io_read: decl_rt("__ultra_io_read", 3, true)?,
         io_read_all: decl_rt("__ultra_io_read_all", 1, true)?,
         io_close: decl_rt("__ultra_io_close", 1, true)?,
+        io_set_nonblock: decl_rt("__ultra_io_set_nonblock", 2, true)?,
+        io_poll: decl_rt("__ultra_io_poll", 3, true)?,
         tcp_listen: decl_rt("__ultra_tcp_listen", 1, true)?,
         tcp_port: decl_rt("__ultra_tcp_port", 1, true)?,
         tcp_accept: decl_rt("__ultra_tcp_accept", 1, true)?,
@@ -772,6 +776,19 @@ fn collect_io_strings(
                 | IoExpr::TcpPort { fd }
                 | IoExpr::TcpAccept { fd } => {
                     visit_str_arg(fd, seen, order);
+                }
+                IoExpr::IoSetNonblock { fd, flag } => {
+                    visit_str_arg(fd, seen, order);
+                    visit_str_arg(flag, seen, order);
+                }
+                IoExpr::IoPoll {
+                    fds,
+                    ready,
+                    timeout_ms,
+                } => {
+                    visit_str_arg(fds, seen, order);
+                    visit_str_arg(ready, seen, order);
+                    visit_str_arg(timeout_ms, seen, order);
                 }
                 IoExpr::TcpListen { port } => {
                     visit_str_arg(port, seen, order);
@@ -1221,6 +1238,8 @@ struct AotRtRefs {
     io_read: FuncRef,
     io_read_all: FuncRef,
     io_close: FuncRef,
+    io_set_nonblock: FuncRef,
+    io_poll: FuncRef,
     tcp_listen: FuncRef,
     tcp_port: FuncRef,
     tcp_accept: FuncRef,
@@ -1321,6 +1340,8 @@ fn define_aot_io_fn(
         io_read: obj.declare_func_in_func(rt.io_read, &mut ctx.func),
         io_read_all: obj.declare_func_in_func(rt.io_read_all, &mut ctx.func),
         io_close: obj.declare_func_in_func(rt.io_close, &mut ctx.func),
+        io_set_nonblock: obj.declare_func_in_func(rt.io_set_nonblock, &mut ctx.func),
+        io_poll: obj.declare_func_in_func(rt.io_poll, &mut ctx.func),
         tcp_listen: obj.declare_func_in_func(rt.tcp_listen, &mut ctx.func),
         tcp_port: obj.declare_func_in_func(rt.tcp_port, &mut ctx.func),
         tcp_accept: obj.declare_func_in_func(rt.tcp_accept, &mut ctx.func),
@@ -1687,6 +1708,19 @@ fn import_io_refs(
                 | IoExpr::TcpPort { fd }
                 | IoExpr::TcpAccept { fd } => {
                     import_str_arg(fd, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::IoSetNonblock { fd, flag } => {
+                    import_str_arg(fd, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(flag, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::IoPoll {
+                    fds,
+                    ready,
+                    timeout_ms,
+                } => {
+                    import_str_arg(fds, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(ready, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(timeout_ms, obj, func, str_data_ids, str_gvs);
                 }
                 IoExpr::TcpListen { port } => {
                     import_str_arg(port, obj, func, str_data_ids, str_gvs);
@@ -2876,6 +2910,23 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.io_close, &[vf]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::IoSetNonblock { fd, flag } => {
+                let vf = self.eval_arg(fd);
+                let vflag = self.eval_arg(flag);
+                let inst = self.b.ins().call(self.rt_refs.io_set_nonblock, &[vf, vflag]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::IoPoll {
+                fds,
+                ready,
+                timeout_ms,
+            } => {
+                let vfds = self.eval_arg(fds);
+                let vready = self.eval_arg(ready);
+                let vto = self.eval_arg(timeout_ms);
+                let inst = self.b.ins().call(self.rt_refs.io_poll, &[vfds, vready, vto]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::TcpListen { port } => {
                 let vp = self.eval_arg(port);
                 let inst = self.b.ins().call(self.rt_refs.tcp_listen, &[vp]);
@@ -3606,6 +3657,7 @@ const STATIC_RT_C: &str = r#"#define _GNU_SOURCE
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <dirent.h>
 #include <regex.h>
 #include <signal.h>
@@ -4460,7 +4512,16 @@ int64_t __ultra_io_write(int64_t fd, int64_t ptr, int64_t len) {
 }
 int64_t __ultra_io_read(int64_t fd, int64_t ptr, int64_t cap) {
     if (!ptr || cap <= 0) return 0;
-    return (int64_t)read((int)fd, (void *)(uintptr_t)ptr, (size_t)cap);
+    if (fd < 0 || fd > 2147483647LL) return -1;
+    for (;;) {
+        ssize_t n = read((int)fd, (void *)(uintptr_t)ptr, (size_t)cap);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
+            return -1;
+        }
+        return (int64_t)n;
+    }
 }
 int64_t __ultra_io_read_all(int64_t fd) {
     size_t cap = 65536, len = 0;
@@ -4485,6 +4546,64 @@ int64_t __ultra_io_read_all(int64_t fd) {
 int64_t __ultra_io_close(int64_t fd) {
     if (fd < 0 || fd > 2147483647LL) return -1;
     return close((int)fd) == 0 ? 0 : -1;
+}
+int64_t __ultra_io_set_nonblock(int64_t fd, int64_t flag) {
+    if (fd < 0 || fd > 2147483647LL) return -1;
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    int new_flags = flag ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    return fcntl((int)fd, F_SETFL, new_flags) == 0 ? 0 : -1;
+}
+int64_t __ultra_io_poll(int64_t fds_h, int64_t ready_h, int64_t timeout_ms) {
+    if (!fds_h || !ready_h) return -1;
+    UltraVec *fds = (UltraVec *)(uintptr_t)fds_h;
+    UltraVec *ready = (UltraVec *)(uintptr_t)ready_h;
+    size_t nfds = fds->len;
+    struct pollfd stack_pfds[256];
+    struct pollfd *pfds = nfds <= 256
+        ? stack_pfds
+        : (struct pollfd *)malloc(nfds * sizeof(struct pollfd));
+    if (!pfds) return -1;
+    for (size_t i = 0; i < nfds; i++) {
+        int64_t fv = fds->data[i];
+        pfds[i].fd = (fv < 0 || fv > 2147483647LL) ? -1 : (int)fv;
+        pfds[i].events = POLLIN;
+        pfds[i].revents = 0;
+    }
+    ready->len = 0;
+    int to = timeout_ms < 0 ? -1 : (timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms);
+    int rc;
+    for (;;) {
+        rc = poll(pfds, (nfds_t)nfds, to);
+        if (rc < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (rc < 0) {
+        if (pfds != stack_pfds) free(pfds);
+        return -1;
+    }
+    int64_t pushed = 0;
+    if (rc > 0) {
+        const short mask = POLLIN | POLLHUP | POLLERR | POLLNVAL;
+        for (size_t i = 0; i < nfds; i++) {
+            if (pfds[i].revents & mask) {
+                if (ready->len == ready->cap) {
+                    size_t nc = ready->cap ? ready->cap * 2 : 16;
+                    int64_t *nd = (int64_t *)realloc(ready->data, nc * sizeof(int64_t));
+                    if (!nd) {
+                        if (pfds != stack_pfds) free(pfds);
+                        return -1;
+                    }
+                    ready->data = nd;
+                    ready->cap = nc;
+                }
+                ready->data[ready->len++] = (int64_t)i;
+                pushed++;
+            }
+        }
+    }
+    if (pfds != stack_pfds) free(pfds);
+    return pushed;
 }
 int64_t __ultra_tcp_listen(int64_t port) {
     if (port < 0 || port > 65535) return -1;
@@ -4517,6 +4636,7 @@ int64_t __ultra_tcp_accept(int64_t fd) {
         int cfd = accept((int)fd, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
             return -1;
         }
         int one = 1;

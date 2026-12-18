@@ -1088,6 +1088,19 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         ),
         IoExpr::IoReadAll { fd } => format!("io_read_all {}", fmt_io_arg(fd)),
         IoExpr::IoClose { fd } => format!("io_close {}", fmt_io_arg(fd)),
+        IoExpr::IoSetNonblock { fd, flag } => {
+            format!("io_set_nonblock {} {}", fmt_io_arg(fd), fmt_io_arg(flag))
+        }
+        IoExpr::IoPoll {
+            fds,
+            ready,
+            timeout_ms,
+        } => format!(
+            "io_poll {} {} {}",
+            fmt_io_arg(fds),
+            fmt_io_arg(ready),
+            fmt_io_arg(timeout_ms)
+        ),
         IoExpr::TcpListen { port } => format!("tcp_listen {}", fmt_io_arg(port)),
         IoExpr::TcpPort { fd } => format!("tcp_port {}", fmt_io_arg(fd)),
         IoExpr::TcpAccept { fd } => format!("tcp_accept {}", fmt_io_arg(fd)),

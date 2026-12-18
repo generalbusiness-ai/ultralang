@@ -255,6 +255,15 @@ pub enum FastExpr {
     IoClose {
         fd: FastArg,
     },
+    IoSetNonblock {
+        fd: FastArg,
+        flag: FastArg,
+    },
+    IoPoll {
+        fds: FastArg,
+        ready: FastArg,
+        timeout_ms: FastArg,
+    },
     TcpListen {
         port: FastArg,
     },
@@ -1311,6 +1320,19 @@ impl<'a> SlotCompiler<'a> {
             }),
             IoExpr::IoClose { fd } => Ok(FastExpr::IoClose {
                 fd: self.resolve_int_arg(fd)?,
+            }),
+            IoExpr::IoSetNonblock { fd, flag } => Ok(FastExpr::IoSetNonblock {
+                fd: self.resolve_int_arg(fd)?,
+                flag: self.resolve_int_arg(flag)?,
+            }),
+            IoExpr::IoPoll {
+                fds,
+                ready,
+                timeout_ms,
+            } => Ok(FastExpr::IoPoll {
+                fds: self.resolve_int_arg(fds)?,
+                ready: self.resolve_int_arg(ready)?,
+                timeout_ms: self.resolve_int_arg(timeout_ms)?,
             }),
             IoExpr::TcpListen { port } => Ok(FastExpr::TcpListen {
                 port: self.resolve_int_arg(port)?,

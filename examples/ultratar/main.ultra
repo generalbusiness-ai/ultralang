@@ -1,0 +1,955 @@
+# Drop-in POSIX USTAR `tar` CLI (`examples/ultratar`) — 100% portable `ext:0`, AOT, macOS+Linux!
+# Uses built-in `file_read` (zero-copy mmap), `file_write`, `file_append`, `dir_list_typed` (zero-lstat),
+# `path_stat`, `io_read_all`, `io_write`, `bytes`, `vec`, `mem_copy`, `mem_set`, `mem_eq`, `mem_find_u8`,
+# and `exit` — ZERO C `extern`s!
+
+io ut_err (msg_p, msg_l)
+  io_write 2 "ultratar: "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  0
+
+io ut_err_path (pp, pl, msg_p, msg_l)
+  io_write 2 "ultratar: "
+  io_write 2 pp pl
+  io_write 2 ": "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  0
+
+io ut_record_err (cfg:TarCfg)
+  cfg.had_err = 1
+  RECORD_ERR
+  0
+
+# Return length of NUL-terminated string within p[0..max_len].
+io ut_cstr_len (p, max_len) -> i64
+  z = mem_find_u8 p max_len 0
+  if z < 0 then max_len else z end
+
+# Write `digits` zero-padded octal digits of `val` at buf[off..off+digits] followed by NUL.
+io ut_write_octal (buf, off, digits, val)
+  v = val
+  i = digits - 1
+  while i >= 0
+    ptr_write_u8 buf (off + i) ('0' + (v & 7))
+    v = v >> 3
+    i -= 1
+  end
+  ptr_write_u8 buf (off + digits) 0
+  0
+
+# Parse unsigned decimal integer in p[0..n]. Returns -1 on invalid input.
+io ut_parse_uint (p, n) -> i64
+  if n <= 0; return -1; end
+  acc = 0
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'; return -1; end
+    acc = acc * 10 + (c - '0')
+  end
+  acc
+
+# Parse tar octal field (supports GNU base-256 high-bit encoding for large sizes).
+# If require_digit != 0, requires at least one octal digit (used for checksum field).
+# Returns -1 on malformed field.
+io ut_parse_octal (p, n, require_digit) -> i64
+  if n <= 0; return -1; end
+  b0 = ptr_read_u8 p 0
+  if require_digit == 0 && (b0 & 0x80) != 0
+    # GNU/POSIX base-256 positive integer encoding
+    acc = b0 & 0x7F
+    for i 1 n
+      acc = (acc << 8) | (ptr_read_u8 p i)
+    end
+    return acc
+  end
+  i = 0
+  while i < n && (ptr_read_u8 p i) == ' '
+    i += 1
+  end
+  acc = 0
+  seen = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if c == 0 || c == ' '
+      break
+    end
+    if c < '0' || c > '7'
+      return -1
+    end
+    acc = (acc << 3) + (c - '0')
+    seen = 1
+    i += 1
+  end
+  if require_digit != 0 && seen == 0
+    return -1
+  end
+  acc
+
+# Fast check if 512-byte block at hdr is all zero bytes (64 x i64 words).
+io ut_is_zero_block (hdr) -> i64
+  acc = 0
+  off = 0
+  while off < 512
+    acc = acc | (ptr_read_i64 hdr off)
+    off += 8
+  end
+  if acc == 0 then 1 else 0 end
+
+# Compute POSIX unsigned 512-byte header checksum with chksum field [148..156) as 8 spaces (8*32=256).
+io ut_hdr_checksum (hdr) -> i64
+  s = 256
+  for i 0 148
+    s += ptr_read_u8 hdr i
+  end
+  for j 156 512
+    s += ptr_read_u8 hdr j
+  end
+  s
+
+# Trim trailing slashes from p[0..n] (preserving length 1 if path is "/").
+io ut_trim_slash (p, n) -> i64
+  e = n
+  while e > 1 && (ptr_read_u8 p (e - 1)) == '/'
+    e -= 1
+  end
+  e
+
+# Return index of first non-slash byte in p[0..n].
+io ut_skip_leading_slashes (p, n) -> i64
+  i = 0
+  while i < n && (ptr_read_u8 p i) == '/'
+    i += 1
+  end
+  i
+
+# Check whether an archive member path is safe for extraction:
+# Rejects empty paths, leading '/', embedded NUL bytes, and any '..' path component.
+io ut_is_safe_path (p, n) -> i64
+  if n <= 0; return 0; end
+  if (ptr_read_u8 p 0) == '/'; return 0; end
+  if (mem_find_u8 p n 0) >= 0; return 0; end
+  i = 0
+  while i < n
+    # Skip consecutive slashes
+    while i < n && (ptr_read_u8 p i) == '/'
+      i += 1
+    end
+    start = i
+    while i < n && (ptr_read_u8 p i) != '/'
+      i += 1
+    end
+    clen = i - start
+    if clen == 2 && (ptr_read_u8 p start) == '.' && (ptr_read_u8 p (start + 1)) == '.'
+      return 0
+    end
+  end
+  1
+
+# Detect macOS bsdtar AppleDouble extended-attribute sidecar entries (`._<name>` with AppleDouble magic).
+io ut_is_appledouble (typeflag, name_p, name_l, data_p, data_l) -> i64
+  if typeflag != '0' || data_l < 26 || name_l < 2
+    return 0
+  end
+  # Locate basename start
+  bs = name_l - 1
+  while bs >= 0 && (ptr_read_u8 name_p bs) != '/'
+    bs -= 1
+  end
+  bs += 1
+  blen = name_l - bs
+  if blen < 2 || (ptr_read_u8 name_p bs) != '.' || (ptr_read_u8 name_p (bs + 1)) != '_'
+    return 0
+  end
+  # AppleDouble magic 0x00051607, version 0x00020000, filler "Mac OS X"
+  if (ptr_read_u8 data_p 0) != 0 || (ptr_read_u8 data_p 1) != 5 || (ptr_read_u8 data_p 2) != 22 || (ptr_read_u8 data_p 3) != 7
+    return 0
+  end
+  if (ptr_read_u8 data_p 4) != 0 || (ptr_read_u8 data_p 5) != 2 || (ptr_read_u8 data_p 6) != 0 || (ptr_read_u8 data_p 7) != 0
+    return 0
+  end
+  mem_eq (data_p + 8) "Mac OS X" 8
+
+# Check if archive member (name_p, name_l) matches any CLI member filter operand.
+# If no filter operands were supplied, returns 1.
+io ut_filter_match (cfg:TarCfg, name_p, name_l) -> i64
+  ptrs:vec = cfg.op_ptrs
+  lens:vec = cfg.op_lens
+  nops = vec_len ptrs
+  if nops == 0; return 1; end
+  nl = ut_trim_slash name_p name_l
+  # Strip optional leading "./" from member for comparison if filter doesn't have it
+  np = name_p
+  for i 0 nops
+    fp = ptrs[i]
+    fl = ut_trim_slash fp lens[i]
+    if fl == 0; continue; end
+    # Exact match (ignoring trailing '/')
+    if nl == fl && (mem_eq np fp fl) != 0
+      return 1
+    end
+    # Directory prefix match: member starts with "<filter>/"
+    if nl > fl && (ptr_read_u8 np fl) == '/' && (mem_eq np fp fl) != 0
+      return 1
+    end
+    # Also handle "./<member>" matching "<filter>"
+    if nl > 2 && (ptr_read_u8 np 0) == '.' && (ptr_read_u8 np 1) == '/'
+      np2 = np + 2
+      nl2 = nl - 2
+      if nl2 == fl && (mem_eq np2 fp fl) != 0
+        return 1
+      end
+      if nl2 > fl && (ptr_read_u8 np2 fl) == '/' && (mem_eq np2 fp fl) != 0
+        return 1
+      end
+    end
+  end
+  0
+
+# Build filesystem target path into `dst` (bytes handle) from optional `-C` dir + relative path.
+io ut_join_fs_path (dst, dir_p, dir_l, rel_p, rel_l)
+  bytes_clear dst
+  # Trim trailing slashes on rel (keep "." if empty after stripping "./")
+  rp = rel_p
+  rl = ut_trim_slash rel_p rel_l
+  while rl >= 2 && (ptr_read_u8 rp 0) == '.' && (ptr_read_u8 rp 1) == '/'
+    rp += 2
+    rl -= 2
+    while rl > 0 && (ptr_read_u8 rp 0) == '/'
+      rp += 1
+      rl -= 1
+    end
+  end
+  if dir_l > 0 && (rl == 0 || (ptr_read_u8 rp 0) != '/')
+    dl = ut_trim_slash dir_p dir_l
+    bytes_push dst dir_p dl
+    if rl > 0 && !(rl == 1 && (ptr_read_u8 rp 0) == '.')
+      if dl > 0 && (ptr_read_u8 dir_p (dl - 1)) != '/'
+        bytes_push_u8 dst '/'
+      end
+      bytes_push dst rp rl
+    end
+  else
+    if rl == 0
+      bytes_push_u8 dst '.'
+    else
+      bytes_push dst rp rl
+    end
+  end
+  0
+
+# Flush buffered archive bytes in `-c` mode (stdout or archive file).
+io ut_flush_archive (cfg:TarCfg, force)
+  out = cfg.out
+  olen = bytes_len out
+  if olen == 0 && force == 0
+    return 0
+  end
+  thresh = if cfg.is_stdio != 0 then 262144 else 4194304 end
+  if force == 0 && olen < thresh
+    return 0
+  end
+  if cfg.is_stdio != 0
+    if olen > 0
+      w = io_write 1 (bytes_ptr out) olen
+      if w < 0
+        ut_err "write error on stdout" 21
+        ut_record_err cfg
+      end
+      bytes_clear out
+    end
+  else
+    rc = 0
+    if cfg.wrote_any == 0
+      rc = file_write cfg.arc_p cfg.arc_l (bytes_ptr out) olen
+      cfg.wrote_any = 1
+    elif olen > 0
+      rc = file_append cfg.arc_p cfg.arc_l (bytes_ptr out) olen
+    end
+    if rc != 0
+      ut_err_path cfg.arc_p cfg.arc_l "cannot write archive" 20
+      ut_record_err cfg
+    end
+    bytes_clear out
+  end
+  0
+
+# Compute decimal digit count of non-negative integer v.
+io ut_dec_digits (v) -> i64
+  if v < 10; return 1; end
+  n = 0
+  x = v
+  while x > 0
+    x = x / 10
+    n += 1
+  end
+  n
+
+# Emit a PAX extended header ('x') containing `path=<name>\n` for paths that cannot fit in USTAR 155+100.
+io ut_emit_pax_path (cfg:TarCfg, name_p, name_l)
+  # Record format: "<len> path=<name>\n"
+  body_len = 7 + name_l
+  rec_len = body_len + 1
+  while (ut_dec_digits rec_len) + body_len != rec_len
+    rec_len = (ut_dec_digits rec_len) + body_len
+  end
+  pax = bytes_new (rec_len + 16)
+  bytes_push_i64 pax rec_len
+  bytes_push pax " path="
+  bytes_push pax name_p name_l
+  bytes_push_u8 pax '\n'
+
+  hdr = cfg.hdr
+  mem_set hdr 0 512
+  mem_copy hdr "PaxHeader/entry" 15
+  mem_copy (hdr + 100) "0000644" 7
+  mem_copy (hdr + 108) "0000000" 7
+  mem_copy (hdr + 116) "0000000" 7
+  ut_write_octal hdr 124 11 (bytes_len pax)
+  mem_copy (hdr + 136) "00000000000" 11
+  mem_set (hdr + 148) 32 8
+  ptr_write_u8 hdr 156 'x'
+  mem_copy (hdr + 257) "ustar" 5
+  ptr_write_u8 hdr 262 0
+  ptr_write_u8 hdr 263 '0'
+  ptr_write_u8 hdr 264 '0'
+  mem_copy (hdr + 329) "0000000" 7
+  mem_copy (hdr + 337) "0000000" 7
+  csum = ut_hdr_checksum hdr
+  ut_write_octal hdr 148 6 csum
+  ptr_write_u8 hdr 155 ' '
+
+  out = cfg.out
+  bytes_push out hdr 512
+  plen = bytes_len pax
+  bytes_push out (bytes_ptr pax) plen
+  rem = plen & 511
+  if rem != 0
+    bytes_push out cfg.zeros (512 - rem)
+  end
+  0
+
+# Emit a POSIX.1-1988 USTAR 512-byte header (splitting into prefix+name if 101..255 bytes, or PAX 'x' if unsplittable).
+io ut_emit_ustar_hdr (cfg:TarCfg, name_p, name_l, typeflag, mode_oct, sz)
+  split_idx = -1
+  need_pax = 0
+  if name_l > 100
+    # Find rightmost '/' where prefix <= 155 and suffix <= 100 (and not trailing '/')
+    hi = if (name_l - 2) < 155 then (name_l - 2) else 155 end
+    k = hi
+    while k >= 1
+      if (ptr_read_u8 name_p k) == '/'
+        rem_l = name_l - k - 1
+        if rem_l > 0 && rem_l <= 100
+          split_idx = k
+          break
+        end
+      end
+      k -= 1
+    end
+    if split_idx < 0
+      need_pax = 1
+    end
+  end
+
+  if need_pax != 0
+    ut_emit_pax_path cfg name_p name_l
+  end
+
+  hdr = cfg.hdr
+  mem_set hdr 0 512
+
+  if split_idx >= 0
+    mem_copy (hdr + 345) name_p split_idx
+    mem_copy hdr (name_p + split_idx + 1) (name_l - split_idx - 1)
+  else
+    cp_l = if name_l > 100 then 100 else name_l end
+    mem_copy hdr name_p cp_l
+  end
+
+  ut_write_octal hdr 100 7 mode_oct
+  mem_copy (hdr + 108) "0000000" 7
+  mem_copy (hdr + 116) "0000000" 7
+  ut_write_octal hdr 124 11 sz
+  mem_copy (hdr + 136) "00000000000" 11
+  mem_set (hdr + 148) 32 8
+  ptr_write_u8 hdr 156 typeflag
+  mem_copy (hdr + 257) "ustar" 5
+  ptr_write_u8 hdr 262 0
+  ptr_write_u8 hdr 263 '0'
+  ptr_write_u8 hdr 264 '0'
+  mem_copy (hdr + 329) "0000000" 7
+  mem_copy (hdr + 337) "0000000" 7
+
+  csum = ut_hdr_checksum hdr
+  ut_write_octal hdr 148 6 csum
+  ptr_write_u8 hdr 155 ' '
+
+  bytes_push cfg.out hdr 512
+  0
+
+# Archive one regular file. Helper frame ensures `file_read` buffer/mmap is reclaimed immediately on return.
+io ut_add_file (cfg:TarCfg, fs_p, fs_l, arc_p, arc_l)
+  fb = file_read fs_p fs_l
+  if fb == 0
+    ut_err_path fs_p fs_l "cannot read file" 16
+    ut_record_err cfg
+    return 0
+  end
+  flen = bytes_len fb
+  ut_emit_ustar_hdr cfg arc_p arc_l '0' 420 flen
+  out = cfg.out
+  if flen > 0
+    bytes_push out (bytes_ptr fb) flen
+    rem = flen & 511
+    if rem != 0
+      bytes_push out cfg.zeros (512 - rem)
+    end
+  end
+  cfg.entries += 1
+  RECORD_ENTRY
+  if cfg.verbose != 0
+    io_write 2 "a "
+    io_write 2 arc_p arc_l
+    io_write 2 "\n"
+  end
+  ut_flush_archive cfg 0
+  0
+
+# Recursively archive a directory using zero-`lstat` `dir_list_typed`.
+io ut_add_dir (cfg:TarCfg, fs_p, fs_l, arc_p, arc_l)
+  # Ensure directory archive name ends with exactly one '/'
+  al_trim = ut_trim_slash arc_p arc_l
+  dname = bytes_new (al_trim + 2)
+  bytes_push dname arc_p al_trim
+  if al_trim == 0 || (ptr_read_u8 arc_p (al_trim - 1)) != '/'
+    bytes_push_u8 dname '/'
+  end
+  ut_emit_ustar_hdr cfg (bytes_ptr dname) (bytes_len dname) '5' 493 0
+  cfg.entries += 1
+  RECORD_ENTRY
+  if cfg.verbose != 0
+    io_write 2 "a "
+    io_write 2 (bytes_ptr dname) (bytes_len dname)
+    io_write 2 "\n"
+  end
+  ut_flush_archive cfg 0
+
+  entries = dir_list_typed fs_p fs_l
+  if entries == 0
+    ut_err_path fs_p fs_l "cannot open directory" 21
+    ut_record_err cfg
+    return 0
+  end
+
+  fs_trim = ut_trim_slash fs_p fs_l
+  fs_has_slash = fs_trim > 0 && (ptr_read_u8 fs_p (fs_trim - 1)) == '/'
+  child_fs = bytes_new (fs_trim + 64)
+  child_arc = bytes_new (al_trim + 64)
+
+  for_lines lp ll in entries
+    if ll < 3; continue; end
+    kind = ptr_read_u8 lp 0
+    np = lp + 2
+    nl = ll - 2
+
+    bytes_clear child_fs
+    bytes_push child_fs fs_p fs_trim
+    if fs_has_slash == 0; bytes_push_u8 child_fs '/'; end
+    bytes_push child_fs np nl
+
+    bytes_clear child_arc
+    bytes_push child_arc (bytes_ptr dname) (bytes_len dname)
+    bytes_push child_arc np nl
+
+    cfp = bytes_ptr child_fs
+    cfl = bytes_len child_fs
+    cap = bytes_ptr child_arc
+    cal = bytes_len child_arc
+
+    if kind == 'f'
+      ut_add_file cfg cfp cfl cap cal
+    elif kind == 'd'
+      ut_add_dir cfg cfp cfl cap cal
+    elif kind == '?'
+      st = path_stat cfp cfl
+      if st >= 0
+        ut_add_file cfg cfp cfl cap cal
+      elif st == -2
+        ut_add_dir cfg cfp cfl cap cal
+      end
+    end
+  end
+  0
+
+io ut_run_create (cfg:TarCfg)
+  ptrs:vec = cfg.op_ptrs
+  lens:vec = cfg.op_lens
+  nops = vec_len ptrs
+  if nops == 0
+    ut_err "no input files specified for -c" 31
+    ut_record_err cfg
+    return 0
+  end
+  fs_buf = bytes_new 256
+  for i 0 nops
+    op_p = ptrs[i]
+    op_l = lens[i]
+    if op_l <= 0; continue; end
+
+    # Build filesystem path (applying -C if operand is relative)
+    bytes_clear fs_buf
+    if cfg.chdir_l > 0 && (ptr_read_u8 op_p 0) != '/'
+      dl = ut_trim_slash cfg.chdir_p cfg.chdir_l
+      bytes_push fs_buf cfg.chdir_p dl
+      if !(op_l == 1 && (ptr_read_u8 op_p 0) == '.')
+        if dl > 0 && (ptr_read_u8 cfg.chdir_p (dl - 1)) != '/'
+          bytes_push_u8 fs_buf '/'
+        end
+        bytes_push fs_buf op_p op_l
+      end
+    else
+      bytes_push fs_buf op_p op_l
+    end
+
+    # Normalize archive member name (strip leading '/' like POSIX tar)
+    skip = ut_skip_leading_slashes op_p op_l
+    arc_p = op_p + skip
+    arc_l = op_l - skip
+    if arc_l == 0
+      arc_p = "."
+      arc_l = 1
+    end
+
+    fsp = bytes_ptr fs_buf
+    fsl = bytes_len fs_buf
+    st = path_stat fsp fsl
+    if st == -1
+      ut_err_path fsp fsl "No such file or directory" 25
+      ut_record_err cfg
+    elif st == -2
+      ut_add_dir cfg fsp fsl arc_p arc_l
+    elif st >= 0
+      ut_add_file cfg fsp fsl arc_p arc_l
+    else
+      # Symlink or special file (skipped gracefully)
+      0
+    end
+  end
+
+  # Two 512-byte all-zero EOF blocks
+  bytes_push cfg.out cfg.zeros 1024
+  ut_flush_archive cfg 1
+  0
+
+# Parse PAX extended header payload (`<len> <key>=<value>\n`) into override buffers.
+# `flags` is an i64[3] array: flags[0]=has_path, flags[1]=has_link, flags[2]=has_size, flags[3]=size_val.
+io ut_parse_pax (data_p, data_l, pax_path, pax_link, flags:i64[])
+  pos = 0
+  while pos < data_l
+    sp = mem_find_u8 (data_p + pos) (data_l - pos) ' '
+    if sp <= 0; break; end
+    rec_len = ut_parse_uint (data_p + pos) sp
+    if rec_len <= sp + 2 || pos + rec_len > data_l; break; end
+    kv_p = data_p + pos + sp + 1
+    kv_l = rec_len - sp - 1
+    # Strip trailing '\n'
+    if kv_l > 0 && (ptr_read_u8 kv_p (kv_l - 1)) == '\n'
+      kv_l -= 1
+    end
+    eq = mem_find_u8 kv_p kv_l '='
+    if eq > 0
+      vp = kv_p + eq + 1
+      vl = kv_l - eq - 1
+      if eq == 4 && (mem_eq kv_p "path" 4) != 0
+        bytes_clear pax_path
+        bytes_push pax_path vp vl
+        flags[0] = 1
+      elif eq == 8 && (mem_eq kv_p "linkpath" 8) != 0
+        bytes_clear pax_link
+        bytes_push pax_link vp vl
+        flags[1] = 1
+      elif eq == 4 && (mem_eq kv_p "size" 4) != 0
+        sv = ut_parse_uint vp vl
+        if sv >= 0
+          flags[2] = 1
+          flags[3] = sv
+        end
+      end
+    end
+    pos += rec_len
+  end
+  0
+
+# Format POSIX 10-character mode string (e.g. "-rw-r--r--" or "drwxr-xr-x") into `out`.
+io ut_push_mode (out, typeflag, mode)
+  tc = '-'
+  if typeflag == '5'; tc = 'd'
+  elif typeflag == '2'; tc = 'l'
+  elif typeflag == '3'; tc = 'c'
+  elif typeflag == '4'; tc = 'b'
+  elif typeflag == '6'; tc = 'p'
+  end
+  bytes_push_u8 out tc
+  bytes_push_u8 out (if (mode & 256) != 0 then 'r' else '-' end)
+  bytes_push_u8 out (if (mode & 128) != 0 then 'w' else '-' end)
+  bytes_push_u8 out (if (mode & 64) != 0 then 'x' else '-' end)
+  bytes_push_u8 out (if (mode & 32) != 0 then 'r' else '-' end)
+  bytes_push_u8 out (if (mode & 16) != 0 then 'w' else '-' end)
+  bytes_push_u8 out (if (mode & 8) != 0 then 'x' else '-' end)
+  bytes_push_u8 out (if (mode & 4) != 0 then 'r' else '-' end)
+  bytes_push_u8 out (if (mode & 2) != 0 then 'w' else '-' end)
+  bytes_push_u8 out (if (mode & 1) != 0 then 'x' else '-' end)
+  0
+
+# Read, validate, and process a POSIX USTAR/PAX/GNU tar archive for `-t` (list) or `-x` (extract).
+io ut_run_read (cfg:TarCfg)
+  arc = 0
+  if cfg.is_stdio != 0
+    arc = io_read_all 0
+  else
+    arc = file_read cfg.arc_p cfg.arc_l
+  end
+  if arc == 0
+    if cfg.is_stdio != 0
+      ut_err "cannot read archive from stdin" 30
+    else
+      ut_err_path cfg.arc_p cfg.arc_l "cannot open archive" 19
+    end
+    ut_record_err cfg
+    return 0
+  end
+
+  data = bytes_ptr arc
+  total = bytes_len arc
+  out = cfg.out
+
+  full_name = bytes_new 512
+  pax_path = bytes_new 512
+  pax_link = bytes_new 512
+  pax_flags = array i64 4
+  pax_flags[0] = 0; pax_flags[1] = 0; pax_flags[2] = 0; pax_flags[3] = 0
+  dst_path = bytes_new 512
+
+  pos = 0
+  while pos < total
+    if pos + 512 > total
+      ut_err "truncated tar header" 20
+      ut_record_err cfg
+      break
+    end
+    hdr = data + pos
+
+    # All-zero 512-byte block signals end-of-archive
+    if (ut_is_zero_block hdr) != 0
+      break
+    end
+
+    # Strict USTAR checksum validation
+    want_sum = ut_parse_octal (hdr + 148) 8 1
+    got_sum = ut_hdr_checksum hdr
+    if want_sum < 0 || want_sum != got_sum
+      ut_err "invalid tar header checksum" 27
+      ut_record_err cfg
+      break
+    end
+
+    typeflag = ptr_read_u8 hdr 156
+    if typeflag == 0; typeflag = '0'; end
+
+    mode = ut_parse_octal (hdr + 100) 8 0
+    if mode < 0; mode = 420; end
+
+    sz = ut_parse_octal (hdr + 124) 12 0
+    if sz < 0
+      ut_err "invalid tar member size" 23
+      ut_record_err cfg
+      break
+    end
+
+    # Extended header blocks: PAX 'x'/'g', GNU LongName 'L', GNU LongLink 'K'
+    if typeflag == 'x' || typeflag == 'g' || typeflag == 'L' || typeflag == 'K'
+      payload_off = pos + 512
+      if payload_off + sz > total
+        ut_err "truncated extended header payload" 33
+        ut_record_err cfg
+        break
+      end
+      if typeflag == 'x'
+        ut_parse_pax (data + payload_off) sz pax_path pax_link pax_flags
+      elif typeflag == 'L'
+        ll = ut_cstr_len (data + payload_off) sz
+        bytes_clear pax_path
+        bytes_push pax_path (data + payload_off) ll
+        pax_flags[0] = 1
+      elif typeflag == 'K'
+        ll = ut_cstr_len (data + payload_off) sz
+        bytes_clear pax_link
+        bytes_push pax_link (data + payload_off) ll
+        pax_flags[1] = 1
+      end
+      padded = ((sz + 511) >> 9) << 9
+      pos = payload_off + padded
+      continue
+    end
+
+    # Apply PAX size override before payload bounds check
+    if pax_flags[2] != 0
+      sz = pax_flags[3]
+    end
+
+    payload_off = pos + 512
+    if sz < 0 || payload_off + sz > total
+      ut_err "truncated tar member payload" 28
+      ut_record_err cfg
+      break
+    end
+    padded = ((sz + 511) >> 9) << 9
+    next_pos = payload_off + padded
+
+    # Resolve full member path: PAX/GNU override > USTAR prefix+"/"+name > name
+    bytes_clear full_name
+    if pax_flags[0] != 0
+      bytes_push full_name (bytes_ptr pax_path) (bytes_len pax_path)
+    else
+      nl = ut_cstr_len hdr 100
+      is_ustar = (mem_eq (hdr + 257) "ustar" 5) != 0 && (ptr_read_u8 hdr 262) == 0
+      pl = if is_ustar != 0 then (ut_cstr_len (hdr + 345) 155) else 0 end
+      if pl > 0
+        bytes_push full_name (hdr + 345) pl
+        bytes_push_u8 full_name '/'
+      end
+      bytes_push full_name hdr nl
+    end
+
+    # Resolve link target (for symlinks/hardlinks)
+    link_p = hdr + 157
+    link_l = ut_cstr_len link_p 100
+    if pax_flags[1] != 0
+      link_p = bytes_ptr pax_link
+      link_l = bytes_len pax_link
+    end
+
+    # Reset per-entry PAX/GNU overrides
+    pax_flags[0] = 0; pax_flags[1] = 0; pax_flags[2] = 0; pax_flags[3] = 0
+
+    np = bytes_ptr full_name
+    nl = bytes_len full_name
+
+    # Skip macOS bsdtar AppleDouble xattr sidecars for parity with macOS /usr/bin/tar
+    if (ut_is_appledouble typeflag np nl (data + payload_off) sz) != 0
+      pos = next_pos
+      continue
+    end
+
+    if (ut_filter_match cfg np nl) != 0
+      cfg.entries += 1
+      RECORD_ENTRY
+      if cfg.mode == 2
+        # -t list
+        if cfg.verbose == 0
+          bytes_push out np nl
+          bytes_push_u8 out '\n'
+        else
+          ut_push_mode out typeflag mode
+          bytes_push_u8 out ' '
+          bytes_push_i64 out sz
+          bytes_push_u8 out ' '
+          bytes_push out np nl
+          if (typeflag == '2' || typeflag == '1') && link_l > 0
+            bytes_push out " -> "
+            bytes_push out link_p link_l
+          end
+          bytes_push_u8 out '\n'
+        end
+        if (bytes_len out) >= 65536
+          io_write 1 (bytes_ptr out) (bytes_len out)
+          bytes_clear out
+        end
+      elif cfg.mode == 3
+        # -x extract
+        if (ut_is_safe_path np nl) == 0
+          ut_err_path np nl "refusing unsafe path" 20
+          ut_record_err cfg
+          pos = next_pos
+          continue
+        end
+        ut_join_fs_path dst_path cfg.chdir_p cfg.chdir_l np nl
+        dp = bytes_ptr dst_path
+        dl = bytes_len dst_path
+        if typeflag == '5'
+          st = path_stat dp dl
+          if st != -2
+            ut_err_path np nl "cannot create directory (dir_create builtin required)" 53
+            ut_record_err cfg
+          elif cfg.verbose != 0
+            io_write 2 "x "
+            io_write 2 np nl
+            io_write 2 "\n"
+          end
+        elif typeflag == '0'
+          rc = file_write dp dl (data + payload_off) sz
+          if rc != 0
+            ut_err_path np nl "cannot write file" 17
+            ut_record_err cfg
+          elif cfg.verbose != 0
+            io_write 2 "x "
+            io_write 2 np nl
+            io_write 2 "\n"
+          end
+        end
+      end
+    end
+
+    pos = next_pos
+  end
+
+  if cfg.mode == 2 && (bytes_len out) > 0
+    io_write 1 (bytes_ptr out) (bytes_len out)
+    bytes_clear out
+  end
+  0
+
+# Parse CLI flags: bundled (-cf, -tf, -xf, -cvf, -tvf, -xvf, -cfout.tar, -Cdir)
+# and separate (-c, -t, -x, -v, -f <archive>, -f -, -C <dir>, --) plus positional operands.
+# Returns 1 on success, 0 on CLI error.
+io ut_parse_args (cfg:TarCfg) -> i64
+  argc = arg_count
+  ptrs:vec = cfg.op_ptrs
+  lens:vec = cfg.op_lens
+  end_opts = 0
+  i = 0
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if end_opts == 0 && al == 2 && (ptr_read_u8 ap 0) == '-' && (ptr_read_u8 ap 1) == '-'
+      end_opts = 1
+      i += 1
+      continue
+    end
+    if end_opts == 0 && al >= 2 && (ptr_read_u8 ap 0) == '-'
+      j = 1
+      while j < al
+        ch = ptr_read_u8 ap j
+        if ch == 'c'
+          if cfg.mode != 0 && cfg.mode != 1
+            ut_err "cannot specify multiple modes (-c/-t/-x)" 41
+            return 0
+          end
+          cfg.mode = 1
+          j += 1
+        elif ch == 't'
+          if cfg.mode != 0 && cfg.mode != 2
+            ut_err "cannot specify multiple modes (-c/-t/-x)" 41
+            return 0
+          end
+          cfg.mode = 2
+          j += 1
+        elif ch == 'x'
+          if cfg.mode != 0 && cfg.mode != 3
+            ut_err "cannot specify multiple modes (-c/-t/-x)" 41
+            return 0
+          end
+          cfg.mode = 3
+          j += 1
+        elif ch == 'v'
+          cfg.verbose = 1
+          j += 1
+        elif ch == 'f'
+          cfg.has_file = 1
+          if j + 1 < al
+            cfg.arc_p = ap + j + 1
+            cfg.arc_l = al - j - 1
+          else
+            i += 1
+            if i >= argc
+              ut_err "option -f requires an argument" 30
+              return 0
+            end
+            cfg.arc_p = arg_ptr i
+            cfg.arc_l = arg_len i
+          end
+          if cfg.arc_l == 1 && (ptr_read_u8 cfg.arc_p 0) == '-'
+            cfg.is_stdio = 1
+          else
+            cfg.is_stdio = 0
+          end
+          break
+        elif ch == 'C'
+          if j + 1 < al
+            cfg.chdir_p = ap + j + 1
+            cfg.chdir_l = al - j - 1
+          else
+            i += 1
+            if i >= argc
+              ut_err "option -C requires an argument" 30
+              return 0
+            end
+            cfg.chdir_p = arg_ptr i
+            cfg.chdir_l = arg_len i
+          end
+          break
+        else
+          ut_err "unknown option" 14
+          return 0
+        end
+      end
+      i += 1
+    else
+      vec_push ptrs ap
+      vec_push lens al
+      i += 1
+    end
+  end
+
+  if cfg.mode == 0
+    ut_err "usage: ultratar [-c|-t|-x] [-v] [-C dir] [-f archive|-] [paths...]" 68
+    return 0
+  end
+  if cfg.has_file == 0
+    cfg.is_stdio = 1
+  end
+  1
+
+io main ()
+  cfg:TarCfg = alloc TarCfg
+  cfg.mode = 0
+  cfg.verbose = 0
+  cfg.has_file = 0
+  cfg.is_stdio = 1
+  cfg.arc_p = 0; cfg.arc_l = 0
+  cfg.chdir_p = 0; cfg.chdir_l = 0
+  cfg.op_ptrs = vec_new 16
+  cfg.op_lens = vec_new 16
+  cfg.out = 0
+  cfg.hdr = buf_alloc 512
+  cfg.zeros = buf_alloc 1024
+  mem_set cfg.zeros 0 1024
+  cfg.wrote_any = 0
+  cfg.had_err = 0
+  cfg.entries = 0
+
+  ok = ut_parse_args cfg
+  if ok == 0
+    exit 1
+  end
+
+  if cfg.mode == 1
+    cfg.out = bytes_new (if cfg.is_stdio != 0 then 262144 else 4194304 end)
+  elif cfg.mode == 2
+    cfg.out = bytes_new 65536
+  else
+    cfg.out = bytes_new 16
+  end
+
+  START cfg.mode
+
+  if cfg.mode == 1
+    ut_run_create cfg
+  else
+    ut_run_read cfg
+  end
+
+  FINISH
+  exit (reg_get exit_code)

@@ -3496,3 +3496,182 @@ inv no_ghosts no_dangling members 0 clients
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v030_portable_io_poll_multiclient_nonblock() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v030_poll_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"io main ()
+  # 1. Bind ephemeral TCP listener and switch it to non-blocking
+  lfd = tcp_listen 0
+  port = tcp_port lfd
+  rc_nb_l = io_set_nonblock lfd 1
+  ok_listen = (lfd >= 0) && (port >= 1) && (port <= 65535) && (rc_nb_l == 0)
+
+  # 2. Idle non-blocking accept returns -2 (EAGAIN) and immediate poll returns 0
+  eagain0 = tcp_accept lfd
+  fds = vec_new 8
+  ready = vec_new 8
+  vec_push fds lfd
+  p_idle0 = io_poll fds ready 0
+  ok_idle0 = (eagain0 == -2) && (p_idle0 == 0) && ((vec_len ready) == 0)
+
+  # 3. Connect TWO clients c1 and c2 concurrently to 127.0.0.1:port
+  c1 = tcp_connect "127.0.0.1" port
+  c2 = tcp_connect "127.0.0.1" port
+  ok_conn = (c1 >= 0) && (c2 >= 0)
+
+  # 4. Poll listener readability via io_poll, accept BOTH s1 and s2, verify next accept returns -2
+  p_l = io_poll fds ready 2000
+  ok_poll_l = (p_l == 1) && ((vec_len ready) == 1) && (ready[0] == 0)
+  s1 = tcp_accept lfd
+  if s1 == -2
+    io_poll fds ready 2000
+    s1 = tcp_accept lfd
+  end
+  s2 = tcp_accept lfd
+  if s2 == -2
+    io_poll fds ready 2000
+    s2 = tcp_accept lfd
+  end
+  eagain_acc = tcp_accept lfd
+  ok_acc = (s1 >= 0) && (s2 >= 0) && (eagain_acc == -2)
+
+  # 5. Set s1 (expr form) and s2 (stmt form) non-blocking; verify idle io_read returns -2
+  rc_nb1 = io_set_nonblock s1 1
+  io_set_nonblock s2 1
+  buf = buf_alloc 64
+  rbuf = buf_alloc 64
+  r_idle1 = io_read s1 buf 64
+  r_idle2 = io_read s2 buf 64
+  ok_nb_s = (rc_nb1 == 0) && (r_idle1 == -2) && (r_idle2 == -2)
+
+  # 6. Multiplex [s1, s2]: write from c2 FIRST (out-of-order concurrent multiplexing!)
+  vec_clear fds
+  vec_push fds s1
+  vec_push fds s2
+  p_idle_s = io_poll fds ready 0
+  w_c2 = io_write c2 "FROM_C2"
+  p_c2 = io_poll fds ready 2000
+  n2 = io_read s2 buf 64
+  r_s2_eagain = io_read s2 buf 64
+  w_s2 = io_write s2 "ACK_C2"
+  nr2 = io_read c2 rbuf 64
+  ok_c2 = (p_idle_s == 0) && (w_c2 == 7) && (p_c2 == 1) && ((vec_len ready) == 1) && (ready[0] == 1) && (n2 == 7) && (str_eq buf n2 "FROM_C2") && (r_s2_eagain == -2) && (w_s2 == 6) && (nr2 == 6) && (str_eq rbuf nr2 "ACK_C2")
+
+  # 7. Now write from c1 -> poll wakes index 0 (s1) -> read -> verify idle -2 -> reply -> read on c1
+  w_c1 = io_write c1 "FROM_C1"
+  p_c1 = io_poll fds ready 2000
+  n1 = io_read s1 buf 64
+  r_s1_eagain = io_read s1 buf 64
+  w_s1 = io_write s1 "ACK_C1"
+  nr1 = io_read c1 rbuf 64
+  ok_c1 = (w_c1 == 7) && (p_c1 == 1) && ((vec_len ready) == 1) && (ready[0] == 0) && (n1 == 7) && (str_eq buf n1 "FROM_C1") && (r_s1_eagain == -2) && (w_s1 == 6) && (nr1 == 6) && (str_eq rbuf nr1 "ACK_C1")
+
+  # 8. Clear nonblock flag on s1, check error paths, and close all fds cleanly
+  rc_clr = io_set_nonblock s1 0
+  rc_err_nb = io_set_nonblock -1 1
+  rc_err_poll = io_poll 0 ready 0
+  rc1 = io_close c1
+  rc2 = io_close c2
+  rs1 = io_close s1
+  rs2 = io_close s2
+  rl = io_close lfd
+  ok_clean = (rc_clr == 0) && (rc_err_nb == -1) && (rc_err_poll == -1) && (rc1 == 0) && (rc2 == 0) && (rs1 == 0) && (rs2 == 0) && (rl == 0)
+
+  ok = (ok_listen == 1) && (ok_idle0 == 1) && (ok_conn == 1) && (ok_poll_l == 1) && (ok_acc == 1) && (ok_nb_s == 1) && (ok_c2 == 1) && (ok_c1 == 1) && (ok_clean == 1)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let src_path = tmp.join("v030_poll.ultra");
+    let exe_path = tmp.join("v030_poll_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. Check (`ultra check`)
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip (pull from AOT exe -> re-check -> re-run)
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "pulled re-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

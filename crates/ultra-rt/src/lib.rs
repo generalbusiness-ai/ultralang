@@ -1439,6 +1439,21 @@ impl LiveRuntime {
                 let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_io_close(vf))
             }
+            FastExpr::IoSetNonblock { fd, flag } => {
+                let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
+                let vflag = resolve_fast_int(*flag, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_io_set_nonblock(vf, vflag))
+            }
+            FastExpr::IoPoll {
+                fds,
+                ready,
+                timeout_ms,
+            } => {
+                let vfds = resolve_fast_int(*fds, base, stack, &prog.cstrings);
+                let vready = resolve_fast_int(*ready, base, stack, &prog.cstrings);
+                let vto = resolve_fast_int(*timeout_ms, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_io_poll(vfds, vready, vto))
+            }
             FastExpr::TcpListen { port } => {
                 let vp = resolve_fast_int(*port, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_tcp_listen(vp))

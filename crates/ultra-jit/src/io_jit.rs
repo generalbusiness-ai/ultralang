@@ -1799,7 +1799,23 @@ pub extern "C" fn ultra_io_read(fd: i64, ptr: i64, cap: i64) -> i64 {
     if ptr == 0 || cap <= 0 {
         return 0;
     }
-    unsafe { libc::read(fd as libc::c_int, ptr as *mut libc::c_void, cap as usize) as i64 }
+    if fd < 0 || fd > i32::MAX as i64 {
+        return -1;
+    }
+    loop {
+        let n = unsafe { libc::read(fd as libc::c_int, ptr as *mut libc::c_void, cap as usize) };
+        if n < 0 {
+            let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if raw == libc::EINTR {
+                continue;
+            }
+            if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                return -2;
+            }
+            return -1;
+        }
+        return n as i64;
+    }
 }
 
 #[allow(unsafe_code)]
@@ -1840,6 +1856,135 @@ pub extern "C" fn ultra_io_close(fd: i64) -> i64 {
     }
     let rc = unsafe { libc::close(fd as libc::c_int) };
     if rc == 0 { 0 } else { -1 }
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_io_set_nonblock(fd: i64, flag: i64) -> i64 {
+    if fd < 0 || fd > i32::MAX as i64 {
+        return -1;
+    }
+    let flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFL, 0) };
+    if flags < 0 {
+        return -1;
+    }
+    let new_flags = if flag != 0 {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    let rc = unsafe { libc::fcntl(fd as libc::c_int, libc::F_SETFL, new_flags) };
+    if rc == 0 { 0 } else { -1 }
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_io_poll(fds_h: i64, ready_h: i64, timeout_ms: i64) -> i64 {
+    let (Some(fds_idx), Some(ready_idx)) = (
+        decode_handle(fds_h, VECS_HANDLE_TAG),
+        decode_handle(ready_h, VECS_HANDLE_TAG),
+    ) else {
+        return -1;
+    };
+
+    let mut stack_pfds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 256];
+    let mut heap_pfds: Vec<libc::pollfd> = Vec::new();
+
+    let nfds = VECS_ARENA.with(|a| {
+        let v = a.borrow();
+        let Some(Some(fds)) = v.get(fds_idx) else {
+            return None;
+        };
+        if !matches!(v.get(ready_idx), Some(Some(_))) {
+            return None;
+        }
+        let n = fds.len();
+        if n <= stack_pfds.len() {
+            for (i, &fd_val) in fds.iter().enumerate() {
+                let cfd = if fd_val < 0 || fd_val > i32::MAX as i64 {
+                    -1
+                } else {
+                    fd_val as libc::c_int
+                };
+                stack_pfds[i] = libc::pollfd {
+                    fd: cfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+            }
+        } else {
+            heap_pfds.reserve_exact(n);
+            for &fd_val in fds {
+                let cfd = if fd_val < 0 || fd_val > i32::MAX as i64 {
+                    -1
+                } else {
+                    fd_val as libc::c_int
+                };
+                heap_pfds.push(libc::pollfd {
+                    fd: cfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        Some(n)
+    });
+
+    let Some(nfds) = nfds else {
+        return -1;
+    };
+
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(ready)) = v.get_mut(ready_idx) {
+            ready.clear();
+        }
+    });
+
+    let pfd_slice: &mut [libc::pollfd] = if nfds <= stack_pfds.len() {
+        &mut stack_pfds[..nfds]
+    } else {
+        &mut heap_pfds[..nfds]
+    };
+
+    let to: libc::c_int = if timeout_ms < 0 {
+        -1
+    } else if timeout_ms > i32::MAX as i64 {
+        i32::MAX
+    } else {
+        timeout_ms as libc::c_int
+    };
+
+    let rc = loop {
+        let r = unsafe { libc::poll(pfd_slice.as_mut_ptr(), nfds as libc::nfds_t, to) };
+        if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break r;
+    };
+    if rc < 0 {
+        return -1;
+    }
+    if rc == 0 {
+        return 0;
+    }
+
+    let mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+    let mut pushed = 0i64;
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(ready)) = v.get_mut(ready_idx) {
+            for (i, pfd) in pfd_slice.iter().enumerate() {
+                if (pfd.revents & mask) != 0 {
+                    ready.push(i as i64);
+                    pushed += 1;
+                }
+            }
+        }
+    });
+    pushed
 }
 
 pub extern "C" fn ultra_tcp_listen(port: i64) -> i64 {
@@ -1888,8 +2033,12 @@ pub extern "C" fn ultra_tcp_accept(fd: i64) -> i64 {
             )
         };
         if cfd < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if raw == libc::EINTR {
                 continue;
+            }
+            if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                return -2;
             }
             return -1;
         }
@@ -3020,6 +3169,8 @@ fn expr_eligible(
         | IoExpr::IoRead { .. }
         | IoExpr::IoReadAll { .. }
         | IoExpr::IoClose { .. }
+        | IoExpr::IoSetNonblock { .. }
+        | IoExpr::IoPoll { .. }
         | IoExpr::TcpListen { .. }
         | IoExpr::TcpPort { .. }
         | IoExpr::TcpAccept { .. }

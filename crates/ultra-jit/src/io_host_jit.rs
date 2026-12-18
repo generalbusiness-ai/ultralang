@@ -1703,6 +1703,31 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vf],
                 ))
             }
+            IoExpr::IoSetNonblock { fd, flag } => {
+                let vf = self.eval_arg(fd)?;
+                let vflag = self.eval_arg(flag)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_io_set_nonblock as *const () as usize,
+                    &[vf, vflag],
+                ))
+            }
+            IoExpr::IoPoll {
+                fds,
+                ready,
+                timeout_ms,
+            } => {
+                let vfds = self.eval_arg(fds)?;
+                let vready = self.eval_arg(ready)?;
+                let vto = self.eval_arg(timeout_ms)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_io_poll as *const () as usize,
+                    &[vfds, vready, vto],
+                ))
+            }
             IoExpr::TcpListen { port } => {
                 let vp = self.eval_arg(port)?;
                 Ok(crate::io_jit::emit_intrinsic_call(
