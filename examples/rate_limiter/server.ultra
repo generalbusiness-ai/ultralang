@@ -1,0 +1,840 @@
+# Drop-in HTTP/1.1 rate-limiter sidecar server for examples/rate_limiter (Agent D).
+# Single-threaded c_poll event loop (32 clients), SO_REUSEADDR, hotswap_poll every
+# tick, RL_TICK every tick. HTTP/1.1 with Connection: close per request.
+
+# ---------- byte/string helpers ----------
+
+io rls_eq_lit (buf, off, len, lit) -> i64
+  n = c_strlen lit
+  ok = 0
+  if eq len n
+    set ok 1
+    i = 0
+    while lt i len
+      p = add off i
+      c = ptr_read_u8 buf p
+      l = ptr_read_u8 lit i
+      if ne c l
+        set ok 0
+      end
+      set i add i 1
+    end
+  end
+  ok
+
+io rls_parse_dec_ptr (ptr, len) -> i64
+  acc = 0
+  i = 0
+  go = 1
+  while go
+    if lt i len
+      ch = ptr_read_u8 ptr i
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set i add i 1
+      else
+        set go 0
+      end
+    else
+      set go 0
+    end
+  end
+  acc
+
+io rls_parse_uint_span (buf, start, end) -> i64
+  res = -1
+  if gt end start
+    acc = 0
+    ok = 1
+    i = start
+    while lt i end
+      ch = ptr_read_u8 buf i
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+      else
+        set ok 0
+      end
+      set i add i 1
+    end
+    if ok
+      set res acc
+    end
+  end
+  res
+
+io rls_fmt_i64 (out, v) -> i64
+  val = v
+  negf = lt val 0
+  if negf
+    set val neg val
+  end
+  n = 0
+  if eq val 0
+    ptr_write_u8 out 0 48
+    set n 1
+  end
+  cur = val
+  more = gt cur 0
+  while more
+    d = mod cur 10
+    ch = add d 48
+    ptr_write_u8 out n ch
+    set n add n 1
+    set cur div cur 10
+    set more gt cur 0
+  end
+  i = 0
+  j = sub n 1
+  while lt i j
+    bi = ptr_read_u8 out i
+    bj = ptr_read_u8 out j
+    ptr_write_u8 out i bj
+    ptr_write_u8 out j bi
+    set i add i 1
+    set j sub j 1
+  end
+  if negf
+    k = n
+    while gt k 0
+      src = sub k 1
+      b = ptr_read_u8 out src
+      ptr_write_u8 out k b
+      set k sub k 1
+    end
+    ptr_write_u8 out 0 45
+    set n add n 1
+  end
+  n
+
+io rls_buf_append_str (buf, pos, s) -> i64
+  n = c_strlen s
+  i = 0
+  while lt i n
+    b = ptr_read_u8 s i
+    dst = add pos i
+    ptr_write_u8 buf dst b
+    set i add i 1
+  end
+  add pos n
+
+io rls_buf_append_span (buf, pos, src, len) -> i64
+  i = 0
+  while lt i len
+    b = ptr_read_u8 src i
+    dst = add pos i
+    ptr_write_u8 buf dst b
+    set i add i 1
+  end
+  add pos len
+
+io rls_buf_append_i64 (buf, pos, v) -> i64
+  tmp = buf_alloc 32
+  n = io_call rls_fmt_i64 tmp v
+  r = io_call rls_buf_append_span buf pos tmp n
+  r
+
+# ---------- HTTP parsing ----------
+
+io rls_find_header_end (buf, start, end) -> i64
+  pos = start
+  limit = sub end 3
+  found = -1
+  go = 1
+  while go
+    inb = lt pos limit
+    if not inb
+      set go 0
+    else
+      p1 = add pos 1
+      p2 = add pos 2
+      p3 = add pos 3
+      b0 = ptr_read_u8 buf pos
+      b1 = ptr_read_u8 buf p1
+      b2 = ptr_read_u8 buf p2
+      b3 = ptr_read_u8 buf p3
+      ok0 = eq b0 13
+      ok1 = eq b1 10
+      ok2 = eq b2 13
+      ok3 = eq b3 10
+      a = and ok0 ok1
+      b = and ok2 ok3
+      all = and a b
+      if all
+        set found pos
+        set go 0
+      else
+        set pos add pos 1
+      end
+    end
+  end
+  found
+
+io rls_request_len (buf, start, end) -> i64
+  he = io_call rls_find_header_end buf start end
+  out = 0
+  if ge he 0
+    hlen = add he 4
+    total = sub hlen start
+    avail = sub end start
+    if gt total 65536
+      set out -1
+    elif gt total avail
+      set out 0
+    else
+      set out total
+    end
+  end
+  out
+
+io rls_find_line_end (buf, start, end) -> i64
+  pos = start
+  res = end
+  go = 1
+  while go
+    if ge pos end
+      set go 0
+    else
+      b = ptr_read_u8 buf pos
+      if eq b 13
+        set res pos
+        set go 0
+      elif eq b 10
+        set res pos
+        set go 0
+      else
+        set pos add pos 1
+      end
+    end
+  end
+  res
+
+io rls_find_char (buf, start, end, ch) -> i64
+  pos = start
+  found = -1
+  go = 1
+  while go
+    if ge pos end
+      set go 0
+    else
+      b = ptr_read_u8 buf pos
+      if eq b ch
+        set found pos
+        set go 0
+      else
+        set pos add pos 1
+      end
+    end
+  end
+  found
+
+# ---------- query string helpers ----------
+
+io rls_q_find (buf, qs, qe, name_ptr, name_len) -> i64
+  pos = qs
+  found = -1
+  go = 1
+  while go
+    if ge pos qe
+      set go 0
+    else
+      endp = add pos name_len
+      match = 1
+      if gt endp qe
+        set match 0
+      else
+        i = 0
+        while lt i name_len
+          p = add pos i
+          b = ptr_read_u8 buf p
+          n = ptr_read_u8 name_ptr i
+          if ne b n
+            set match 0
+          end
+          set i add i 1
+        end
+        if match
+          if ge endp qe
+            set match 0
+          else
+            eb = ptr_read_u8 buf endp
+            if ne eb 61
+              set match 0
+            end
+          end
+        end
+      end
+      if match
+        set found add endp 1
+        set go 0
+      else
+        adv = 1
+        while adv
+          if ge pos qe
+            set adv 0
+          else
+            ch = ptr_read_u8 buf pos
+            if eq ch 38
+              set pos add pos 1
+              set adv 0
+            else
+              set pos add pos 1
+            end
+          end
+        end
+      end
+    end
+  end
+  found
+
+io rls_q_val_len (buf, start, qe) -> i64
+  p = start
+  res = 0
+  go = 1
+  while go
+    if ge p qe
+      set res sub p start
+      set go 0
+    else
+      ch = ptr_read_u8 buf p
+      if eq ch 38
+        set res sub p start
+        set go 0
+      else
+        set p add p 1
+      end
+    end
+  end
+  res
+
+# ---------- response writer ----------
+
+io rls_write_all (fd, ptr, len) -> i64
+  off = 0
+  go = 1
+  while go
+    if ge off len
+      set go 0
+    else
+      rem = sub len off
+      dst = add ptr off
+      n = c_write fd dst rem
+      if le n 0
+        set go 0
+      else
+        set off add off n
+      end
+    end
+  end
+  off
+
+io rls_respond (fd, status, ctype, extra, extra_len, body, body_len) -> i64
+  resp = buf_alloc 2048
+  p = 0
+  p = io_call rls_buf_append_str resp p "HTTP/1.1 "
+  p = io_call rls_buf_append_str resp p status
+  p = io_call rls_buf_append_str resp p "\r\nContent-Type: "
+  p = io_call rls_buf_append_str resp p ctype
+  p = io_call rls_buf_append_str resp p "\r\nContent-Length: "
+  p = io_call rls_buf_append_i64 resp p body_len
+  p = io_call rls_buf_append_str resp p "\r\nConnection: close\r\n"
+  if gt extra_len 0
+    p = io_call rls_buf_append_span resp p extra extra_len
+  end
+  p = io_call rls_buf_append_str resp p "\r\n"
+  p = io_call rls_buf_append_span resp p body body_len
+  io_call rls_write_all fd resp p
+  0
+
+# ---------- route handlers ----------
+
+io rls_handle_metrics (fd) -> i64
+  mb = buf_alloc 512
+  mp = 0
+  bc = reg_get bucket_count
+  at = reg_get allowed_total
+  dt = reg_get denied_total
+  mp = io_call rls_buf_append_str mb mp "rl_buckets "
+  mp = io_call rls_buf_append_i64 mb mp bc
+  mp = io_call rls_buf_append_str mb mp "\nrl_allowed_total "
+  mp = io_call rls_buf_append_i64 mb mp at
+  mp = io_call rls_buf_append_str mb mp "\nrl_denied_total "
+  mp = io_call rls_buf_append_i64 mb mp dt
+  mp = io_call rls_buf_append_str mb mp "\n"
+  io_call rls_respond fd "200 OK" "text/plain; version=0.0.4" "" 0 mb mp
+  0
+
+io rls_handle_check (fd, req, qs, qe) -> i64
+  key_off = io_call rls_q_find req qs qe "key" 3
+  if lt key_off 0
+    body = "{\"error\":\"missing key\"}"
+    blen = c_strlen body
+    io_call rls_respond fd "400 Bad Request" "application/json" "" 0 body blen
+  else
+    key_len = io_call rls_q_val_len req key_off qe
+    key_ptr = add req key_off
+    cost = 1
+    cost_off = io_call rls_q_find req qs qe "cost" 4
+    if ge cost_off 0
+      cost_len = io_call rls_q_val_len req cost_off qe
+      cost_end = add cost_off cost_len
+      cv = io_call rls_parse_uint_span req cost_off cost_end
+      if ge cv 0
+        set cost cv
+      end
+    end
+    out_rem = buf_alloc 8
+    ptr_write_i64 out_rem 0 0
+    allowed = io_call rl_check key_ptr key_len cost out_rem
+    rem = ptr_read_i64 out_rem 0
+    bb = buf_alloc 256
+    bp = 0
+    if gt allowed 0
+      bp = io_call rls_buf_append_str bb bp "{\"allowed\":true,\"remaining\":"
+    else
+      bp = io_call rls_buf_append_str bb bp "{\"allowed\":false,\"remaining\":"
+    end
+    bp = io_call rls_buf_append_i64 bb bp rem
+    bp = io_call rls_buf_append_str bb bp "}"
+    hb = buf_alloc 128
+    hp = 0
+    hp = io_call rls_buf_append_str hb hp "X-RateLimit-Remaining: "
+    hp = io_call rls_buf_append_i64 hb hp rem
+    hp = io_call rls_buf_append_str hb hp "\r\n"
+    if gt allowed 0
+      io_call rls_respond fd "200 OK" "application/json" hb hp bb bp
+    else
+      hp = io_call rls_buf_append_str hb hp "Retry-After: 1\r\n"
+      io_call rls_respond fd "429 Too Many Requests" "application/json" hb hp bb bp
+    end
+  end
+  0
+
+io rls_handle_configure (fd, req, qs, qe) -> i64
+  key_off = io_call rls_q_find req qs qe "key" 3
+  burst_off = io_call rls_q_find req qs qe "burst" 5
+  rate_off = io_call rls_q_find req qs qe "rate" 4
+  ok = 1
+  if lt key_off 0
+    set ok 0
+  end
+  if lt burst_off 0
+    set ok 0
+  end
+  if lt rate_off 0
+    set ok 0
+  end
+  if eq ok 0
+    body = "{\"error\":\"missing params\"}"
+    blen = c_strlen body
+    io_call rls_respond fd "400 Bad Request" "application/json" "" 0 body blen
+  else
+    key_len = io_call rls_q_val_len req key_off qe
+    key_ptr = add req key_off
+    burst_len = io_call rls_q_val_len req burst_off qe
+    burst_end = add burst_off burst_len
+    burst = io_call rls_parse_uint_span req burst_off burst_end
+    rate_len = io_call rls_q_val_len req rate_off qe
+    rate_end = add rate_off rate_len
+    rate = io_call rls_parse_uint_span req rate_off rate_end
+    good = 1
+    if lt burst 0
+      set good 0
+    end
+    if lt rate 0
+      set good 0
+    end
+    if eq good 0
+      body = "{\"error\":\"bad params\"}"
+      blen = c_strlen body
+      io_call rls_respond fd "400 Bad Request" "application/json" "" 0 body blen
+    else
+      rv = io_call rl_configure key_ptr key_len burst rate
+      if lt rv 0
+        body = "{\"error\":\"configure failed\"}"
+        blen = c_strlen body
+        io_call rls_respond fd "500 Internal Server Error" "application/json" "" 0 body blen
+      else
+        bb = buf_alloc 256
+        bp = 0
+        bp = io_call rls_buf_append_str bb bp "{\"configured\":true,\"burst\":"
+        bp = io_call rls_buf_append_i64 bb bp burst
+        bp = io_call rls_buf_append_str bb bp ",\"rate\":"
+        bp = io_call rls_buf_append_i64 bb bp rate
+        bp = io_call rls_buf_append_str bb bp "}"
+        io_call rls_respond fd "200 OK" "application/json" "" 0 bb bp
+      end
+    end
+  end
+  0
+
+io rls_handle_delete (fd, req, qs, qe) -> i64
+  key_off = io_call rls_q_find req qs qe "key" 3
+  if lt key_off 0
+    body = "{\"error\":\"missing key\"}"
+    blen = c_strlen body
+    io_call rls_respond fd "400 Bad Request" "application/json" "" 0 body blen
+  else
+    key_len = io_call rls_q_val_len req key_off qe
+    key_ptr = add req key_off
+    rv = io_call rl_reset key_ptr key_len
+    if gt rv 0
+      body = "{\"deleted\":true}"
+      blen = c_strlen body
+      io_call rls_respond fd "200 OK" "application/json" "" 0 body blen
+    else
+      body = "{\"error\":\"not found\"}"
+      blen = c_strlen body
+      io_call rls_respond fd "404 Not Found" "application/json" "" 0 body blen
+    end
+  end
+  0
+
+io rls_handle_request (fd, req, reqlen) -> i64
+  line_end = io_call rls_find_line_end req 0 reqlen
+  sp1 = io_call rls_find_char req 0 line_end 32
+  if lt sp1 0
+    body = "{\"error\":\"bad request\"}"
+    blen = c_strlen body
+    io_call rls_respond fd "400 Bad Request" "application/json" "" 0 body blen
+  else
+    method_len = sp1
+    tstart = add sp1 1
+    sp2 = io_call rls_find_char req tstart line_end 32
+    tend = line_end
+    if ge sp2 0
+      set tend sp2
+    end
+    qpos = io_call rls_find_char req tstart tend 63
+    path_len = sub tend tstart
+    qs = tend
+    qe = tend
+    if ge qpos 0
+      set path_len sub qpos tstart
+      set qs add qpos 1
+      set qe tend
+    end
+
+    is_get = 0
+    is_post = 0
+    is_put = 0
+    is_del = 0
+    if eq method_len 3
+      mg = io_call rls_eq_lit req 0 3 "GET"
+      if mg
+        set is_get 1
+      end
+      mp = io_call rls_eq_lit req 0 3 "PUT"
+      if mp
+        set is_put 1
+      end
+    end
+    if eq method_len 4
+      mpo = io_call rls_eq_lit req 0 4 "POST"
+      if mpo
+        set is_post 1
+      end
+    end
+    if eq method_len 6
+      md = io_call rls_eq_lit req 0 6 "DELETE"
+      if md
+        set is_del 1
+      end
+    end
+
+    is_health = 0
+    is_metrics = 0
+    is_check = 0
+    is_limits = 0
+    if eq path_len 7
+      ph = io_call rls_eq_lit req tstart 7 "/health"
+      if ph
+        set is_health 1
+      end
+      pl = io_call rls_eq_lit req tstart 7 "/limits"
+      if pl
+        set is_limits 1
+      end
+    end
+    if eq path_len 8
+      pm = io_call rls_eq_lit req tstart 8 "/metrics"
+      if pm
+        set is_metrics 1
+      end
+    end
+    if eq path_len 6
+      pc = io_call rls_eq_lit req tstart 6 "/check"
+      if pc
+        set is_check 1
+      end
+    end
+
+    handled = 0
+    if is_get
+      if is_health
+        body = "{\"status\":\"ok\"}"
+        blen = c_strlen body
+        io_call rls_respond fd "200 OK" "application/json" "" 0 body blen
+        set handled 1
+      end
+      if is_metrics
+        io_call rls_handle_metrics fd
+        set handled 1
+      end
+    end
+    if is_post
+      if is_check
+        io_call rls_handle_check fd req qs qe
+        set handled 1
+      end
+      if is_limits
+        io_call rls_handle_configure fd req qs qe
+        set handled 1
+      end
+    end
+    if is_put
+      if is_limits
+        io_call rls_handle_configure fd req qs qe
+        set handled 1
+      end
+    end
+    if is_del
+      if is_limits
+        io_call rls_handle_delete fd req qs qe
+        set handled 1
+      end
+    end
+    if eq handled 0
+      body = "{\"error\":\"not found\"}"
+      blen = c_strlen body
+      io_call rls_respond fd "404 Not Found" "application/json" "" 0 body blen
+    end
+  end
+  0
+
+# ---------- client read handling ----------
+
+io rls_handle_client_read (cfd, slot, cbuf_base, clients) -> i64
+  moff = mul slot 64
+  ioff = add moff 8
+  inlen = ptr_read_i64 clients ioff
+  sb = mul slot 65536
+  cbase = add cbuf_base sb
+  room = sub 65536 inlen
+  dst = add cbase inlen
+  n = c_read cfd dst room
+  if le n 0
+    ptr_write_i64 clients moff -1
+    ptr_write_i64 clients ioff 0
+    c_close cfd
+  else
+    set inlen add inlen n
+    ptr_write_i64 clients ioff inlen
+    consumed = io_call rls_request_len cbase 0 inlen
+    if gt consumed 0
+      ret = io_call rls_handle_request cfd cbase consumed
+      ptr_write_i64 clients moff -1
+      ptr_write_i64 clients ioff 0
+      c_close cfd
+    elif eq consumed -1
+      ptr_write_i64 clients moff -1
+      ptr_write_i64 clients ioff 0
+      c_close cfd
+    else
+      full = ge inlen 65536
+      if full
+        ptr_write_i64 clients moff -1
+        ptr_write_i64 clients ioff 0
+        c_close cfd
+      end
+    end
+  end
+  0
+
+# ---------- main server loop ----------
+
+io rl_server_main () -> i64
+  port = 8090
+  envport = getenv "PORT"
+  has_ep = ne envport 0
+  if has_ep
+    epl = c_strlen envport
+    epv = io_call rls_parse_dec_ptr envport epl
+    if gt epv 0
+      set port epv
+    end
+  end
+
+  nargs = arg_count
+  ai = 0
+  while lt ai nargs
+    al = arg_len ai
+    ap = arg_ptr ai
+    is_port = 0
+    if eq al 6
+      cp = io_call rls_eq_lit ap 0 al "--port"
+      if cp
+        set is_port 1
+      end
+    end
+    if eq al 2
+      cp2 = io_call rls_eq_lit ap 0 al "-p"
+      if cp2
+        set is_port 1
+      end
+    end
+    if is_port
+      nxt = add ai 1
+      if lt nxt nargs
+        pp = arg_ptr nxt
+        pl = arg_len nxt
+        pv = io_call rls_parse_dec_ptr pp pl
+        if gt pv 0
+          set port pv
+        end
+      end
+      set ai add ai 1
+    end
+    set ai add ai 1
+  end
+
+  lfd = c_socket 2 1 0
+  if lt lfd 0
+    c_exit 1
+  end
+  one = buf_alloc 4
+  ptr_write_i32 one 0 1
+  c_setsockopt lfd 0xFFFF 4 one 4
+  addr = buf_alloc 16
+  ptr_write_u8 addr 0 16
+  ptr_write_u8 addr 1 2
+  hi = div port 256
+  lo = mod port 256
+  ptr_write_u8 addr 2 hi
+  ptr_write_u8 addr 3 lo
+  ptr_write_u8 addr 4 127
+  ptr_write_u8 addr 5 0
+  ptr_write_u8 addr 6 0
+  ptr_write_u8 addr 7 1
+  bindres = c_bind lfd addr 16
+  if lt bindres 0
+    c_close lfd
+    c_exit 1
+  end
+  listenres = c_listen lfd 128
+  if lt listenres 0
+    c_close lfd
+    c_exit 1
+  end
+
+  cbuf_base = c_malloc 2097152
+  clients = buf_alloc 2048
+  pollfds = buf_alloc 264
+  pollslots = buf_alloc 264
+  s = 0
+  while lt s 32
+    off = mul s 64
+    ptr_write_i64 clients off -1
+    loff = add off 8
+    ptr_write_i64 clients loff 0
+    set s add s 1
+  end
+
+  running = reg_get running
+  while running
+    hotswap_poll
+    step RL_TICK
+    ptr_write_i32 pollfds 0 lfd
+    ptr_write_i32 pollfds 4 1
+    ptr_write_i64 pollslots 0 -1
+    npoll = 1
+    slot = 0
+    while lt slot 32
+      off = mul slot 64
+      fd = ptr_read_i64 clients off
+      active = ge fd 0
+      if active
+        pbase = mul npoll 8
+        ptr_write_i32 pollfds pbase fd
+        eo = add pbase 4
+        ptr_write_i32 pollfds eo 1
+        ptr_write_i64 pollslots pbase slot
+        set npoll add npoll 1
+      end
+      set slot add slot 1
+    end
+    ready = c_poll pollfds npoll 10
+    has = gt ready 0
+    if has
+      lword = ptr_read_i32 pollfds 4
+      lready = ne lword 1
+      if lready
+        cfd = c_accept lfd 0 0
+        okc = ge cfd 0
+        if okc
+          free = -1
+          fs = 0
+          while lt fs 32
+            foff = mul fs 64
+            ffd = ptr_read_i64 clients foff
+            if eq ffd -1
+              if eq free -1
+                set free fs
+              end
+            end
+            set fs add fs 1
+          end
+          if ge free 0
+            nfoff = mul free 64
+            ptr_write_i64 clients nfoff cfd
+            nlenoff = add nfoff 8
+            ptr_write_i64 clients nlenoff 0
+          else
+            c_close cfd
+          end
+        end
+      end
+      pidx = 1
+      while lt pidx npoll
+        pbase2 = mul pidx 8
+        eo2 = add pbase2 4
+        rword = ptr_read_i32 pollfds eo2
+        cre = ne rword 1
+        if cre
+          cslot = ptr_read_i64 pollslots pbase2
+          coff2 = mul cslot 64
+          cfd2 = ptr_read_i64 clients coff2
+          cactive = ge cfd2 0
+          if cactive
+            io_call rls_handle_client_read cfd2 cslot cbuf_base clients
+          end
+        end
+        set pidx add pidx 1
+      end
+    end
+    set running reg_get running
+  end
+
+  cs = 0
+  while lt cs 32
+    coff3 = mul cs 64
+    cfd3 = ptr_read_i64 clients coff3
+    cactive2 = ge cfd3 0
+    if cactive2
+      c_close cfd3
+    end
+    set cs add cs 1
+  end
+  c_close lfd
+  c_free cbuf_base
+  step RL_STOP
+  0

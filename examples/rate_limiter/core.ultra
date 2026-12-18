@@ -1,0 +1,191 @@
+# Token-bucket core for examples/rate_limiter (Agent C).
+# Pure refill math, checked transactions, and heap-keyed IO API.
+
+# ---------- Pure refill math (Cranelift-native) ----------
+
+fn rl_refill_tokens (tokens_m:i64, burst_m:i64, rate_m:i64, dt_ms:i64) -> i64
+d0 = max dt_ms 0
+dt = min d0 3600000
+add_m = mul dt rate_m
+refill = div add_m 1000
+sum = add tokens_m refill
+out = min burst_m sum
+out
+
+# ---------- Checked transactions ----------
+
+tx RL_TICK ()
+t = reg_get tick
+t1 = add t 1
+t2 = min t1 1000000000
+reg_set tick t2
+
+tx RL_STOP ()
+reg_set running 0
+
+tx RL_UPSERT_BUCKET (slot:0..127, kptr:i64, klen:0..256, tokens_m:0..100000000, burst_m:1000..100000000, rate_m:1..100000000, now_ms:i64)
+tok = min tokens_m burst_m
+tbl_put buckets slot kptr klen tok burst_m rate_m now_ms
+bc = tbl_count buckets
+reg_set bucket_count bc
+
+tx RL_DEL_BUCKET (slot:0..127)
+tbl_del buckets slot
+bc = tbl_count buckets
+reg_set bucket_count bc
+
+tx RL_RECORD_ALLOW ()
+a = reg_get allowed_total
+a1 = add a 1
+a2 = min a1 100000000
+reg_set allowed_total a2
+
+tx RL_RECORD_DENY ()
+d = reg_get denied_total
+d1 = add d 1
+d2 = min d1 100000000
+reg_set denied_total d2
+
+# ---------- Private IO helpers ----------
+
+io rl_bytes_eq (a, alen, b, blen) -> i64
+res = 0
+le = eq alen blen
+if le
+  z = eq alen 0
+  if z
+    set res 1
+  else
+    cmp = c_memcmp a b alen
+    c0 = eq cmp 0
+    if c0
+      set res 1
+    end
+  end
+end
+res
+
+io rl_find_free_slot () -> i64
+free = -1
+for_range s 0 128
+  unset = eq free -1
+  if unset
+    has = tbl_has buckets s
+    if not has
+      set free s
+      break
+    end
+  end
+end
+free
+
+# ---------- High-level IO API ----------
+
+io rl_now_ms () -> i64
+tv = buf_alloc 16
+c_gettimeofday tv 0
+sec = buf_get_i64 tv 0
+usec = buf_get_u32 tv 8
+ms = mul sec 1000
+ums = divz usec 1000
+res = add ms ums
+res
+
+io rl_find_bucket (kptr, klen) -> i64
+kl = min (max klen 0) 256
+found = -1
+for_tbl buckets slot
+  unset = eq found -1
+  if unset
+    ekl = tbl_get buckets slot klen
+    klm = eq ekl kl
+    if klm
+      ekp = tbl_get buckets slot kptr
+      same = io_call rl_bytes_eq ekp kl kptr kl
+      if same
+        set found slot
+      end
+    end
+  end
+end
+found
+
+io rl_configure (kptr, klen, burst_tokens, rate_per_sec) -> i64
+kl = min (max klen 0) 256
+bm0 = mul burst_tokens 1000
+bm = min (max bm0 1000) 100000000
+rm0 = mul rate_per_sec 1000
+rm = min (max rm0 1) 100000000
+slot = io_call rl_find_bucket kptr kl
+res = slot
+ok = ge slot 0
+if ok
+  ekp = tbl_get buckets slot kptr
+  now = io_call rl_now_ms
+  step RL_UPSERT_BUCKET slot ekp kl bm bm rm now
+else
+  free = io_call rl_find_free_slot
+  freok = ge free 0
+  if freok
+    n = max kl 1
+    kdup = c_malloc n
+    gt0 = gt kl 0
+    if gt0
+      c_memcpy kdup kptr kl
+    end
+    now = io_call rl_now_ms
+    step RL_UPSERT_BUCKET free kdup kl bm bm rm now
+    set res free
+  end
+end
+res
+
+io rl_check (kptr, klen, cost_tokens, out_rem_ptr) -> i64
+slot = io_call rl_find_bucket kptr klen
+have = ge slot 0
+if not have
+  slot = io_call rl_configure kptr klen 10 5
+end
+res = 0
+valid = ge slot 0
+if valid
+  ekp = tbl_get buckets slot kptr
+  ekl = tbl_get buckets slot klen
+  tok = tbl_get buckets slot tokens_m
+  burst = tbl_get buckets slot burst_m
+  rate = tbl_get buckets slot rate_m
+  last = tbl_get buckets slot last_ms
+  now = io_call rl_now_ms
+  dt = sub now last
+  refilled = call rl_refill_tokens tok burst rate dt
+  ct = min (max cost_tokens 0) 100000000
+  cost_m = mul ct 1000
+  enough = ge refilled cost_m
+  if enough
+    rem_m = sub refilled cost_m
+    step RL_UPSERT_BUCKET slot ekp ekl rem_m burst rate now
+    step RL_RECORD_ALLOW
+    whole = divz rem_m 1000
+    ptr_write_i64 out_rem_ptr 0 whole
+    set res 1
+  else
+    step RL_UPSERT_BUCKET slot ekp ekl refilled burst rate now
+    step RL_RECORD_DENY
+    whole = divz refilled 1000
+    ptr_write_i64 out_rem_ptr 0 whole
+    set res 0
+  end
+end
+res
+
+io rl_reset (kptr, klen) -> i64
+slot = io_call rl_find_bucket kptr klen
+res = 0
+ok = ge slot 0
+if ok
+  ekp = tbl_get buckets slot kptr
+  c_free ekp
+  step RL_DEL_BUCKET slot
+  set res 1
+end
+res
