@@ -1,0 +1,360 @@
+# Synth DSP & pattern engine for examples/synth_seq (Agent A).
+# Pure Cranelift-native sample renderer + 16-step transaction API + presets.
+
+# ---------------------------------------------------------------------------
+# Pure scalar helpers (Cranelift-JITted, called from native io_jit loop)
+# ---------------------------------------------------------------------------
+
+# Bipolar triangle wave from a 0..255 phase accumulator -> -127..127.
+fn dsp_tri256 (ph:i64) -> i64
+  p = mod ph 256
+  up = lt p 128
+  u = sub (divz (mul p 254) 128) 127
+  d = sub 127 (divz (mul (sub p 128) 254) 128)
+  sel up u d
+
+# Bipolar square wave from a 0..255 phase accumulator -> -110..110.
+fn dsp_sq256 (ph:i64) -> i64
+  p = mod ph 256
+  hi = lt p 128
+  sel hi 110 -110
+
+# A-minor scale note periods at 8kHz for pitch 0..7 (A3..A4).
+fn dsp_note_period (pitch:i64) -> i64
+  p = max 0 (min pitch 7)
+  v = 18
+  v = sel (eq p 0) 36 v
+  v = sel (eq p 1) 32 v
+  v = sel (eq p 2) 31 v
+  v = sel (eq p 3) 27 v
+  v = sel (eq p 4) 24 v
+  v = sel (eq p 5) 23 v
+  v = sel (eq p 6) 20 v
+  v = sel (eq p 7) 18 v
+  v
+
+fn dsp_clamp127 (x:i64) -> i64
+  max -127 (min x 127)
+
+# ---------------------------------------------------------------------------
+# Transactions on state SynthSeq
+# ---------------------------------------------------------------------------
+
+tx SEQ_SET_CELL (idx:0..63, on:0..1, pitch:0..7)
+  i = max 0 (min idx 63)
+  o = max 0 (min on 1)
+  p = max 0 (min pitch 7)
+  tbl_put pattern i o p
+
+tx SEQ_TOGGLE_CELL (idx:0..63)
+  i = max 0 (min idx 63)
+  on = tbl_get pattern i 0
+  pitch = tbl_get pattern i 1
+  no = sel (eq on 0) 1 0
+  tbl_put pattern i no pitch
+
+tx SEQ_CYCLE_PITCH (idx:0..63)
+  i = max 0 (min idx 63)
+  on = tbl_get pattern i 0
+  pitch = tbl_get pattern i 1
+  np = mod (add pitch 1) 8
+  tbl_put pattern i on np
+
+tx SEQ_SET_PLAYING (p:0..1)
+  v = max 0 (min p 1)
+  reg_set playing v
+
+tx SEQ_SET_BPM (b:60..200)
+  v = max 60 (min b 200)
+  reg_set bpm v
+
+tx SEQ_ADVANCE_STEP ()
+  cur = reg_get cur_step
+  nxt = mod (add cur 1) 16
+  reg_set cur_step nxt
+  t = reg_get tick
+  t1 = min (add t 1) 1000000000
+  reg_set tick t1
+
+tx SEQ_SET_PRESET (id:0..2)
+  v = max 0 (min id 2)
+  reg_set preset_id v
+
+tx SEQ_SET_WAVEBUF (ptr_val:0..9223372036854775807)
+  v = max 0 ptr_val
+  reg_set wave_buf v
+
+tx SEQ_INPUT_STATE (cd:0..15, md:0..1)
+  c = max 0 (min cd 15)
+  m = max 0 (min md 1)
+  reg_set key_cd c
+  reg_set mouse_was_down m
+
+# ---------------------------------------------------------------------------
+# Pure Cranelift-native DSP step renderer (NO externs in inner loop!)
+# Writes n_samples unsigned 8-bit PCM bytes centered at 128 into out_buf.
+# Returns peak amplitude 0..127.
+# ---------------------------------------------------------------------------
+
+io synth_render_step (out_buf, n_samples, kick_on, snare_on, hat_on, synth_on, synth_pitch) -> i64
+  peak = 0
+  kphase = 0
+  hphase = 0
+  nphase = 0
+  lfsr = 44257
+
+  kdec = max 1 (min n_samples 800)
+  sdec = max 1 (min n_samples 600)
+  bdec = max 1 (min n_samples 300)
+  hdec = max 1 (min n_samples 120)
+  ndec = max 1 (min n_samples 700)
+
+  nper = call dsp_note_period synth_pitch
+  ninc = max 1 (divz 256 nper)
+
+  for_range i 0 n_samples
+    mix = 0
+
+    if kick_on
+      kper = add 22 (divz (min i 320) 5)
+      kinc = max 1 (divz 256 kper)
+      set kphase (mod (add kphase kinc) 256)
+      ktri = call dsp_tri256 kphase
+      kamp = max 0 (sub 127 (divz (mul i 127) kdec))
+      ks = divz (mul ktri kamp) 127
+      set mix (add mix ks)
+    end
+
+    if snare_on
+      b0 = and lfsr 1
+      b1 = and (shr lfsr 1) 1
+      fb = xor b0 b1
+      set lfsr (shr lfsr 1)
+      if fb
+        set lfsr (xor lfsr 46080)
+      end
+      noise = sub (and lfsr 255) 128
+      samp = max 0 (sub 115 (divz (mul i 115) sdec))
+      sn = divz (mul noise samp) 128
+      btri = call dsp_tri256 (mul i 6)
+      bamp = max 0 (sub 60 (divz (mul i 60) bdec))
+      bs = divz (mul btri bamp) 127
+      set mix (add mix (add sn bs))
+    end
+
+    if hat_on
+      set hphase (mod (add hphase 85) 256)
+      hs1 = call dsp_sq256 hphase
+      hp2 = mod (mul i 64) 256
+      hs2 = call dsp_sq256 hp2
+      hsum = add hs1 hs2
+      hatamp = max 0 (sub 90 (divz (mul i 90) hdec))
+      hv = divz (mul hsum hatamp) 220
+      set mix (add mix hv)
+    end
+
+    if synth_on
+      set nphase (mod (add nphase ninc) 256)
+      sq = call dsp_sq256 nphase
+      namp = max 8 (sub 112 (divz (mul i 104) ndec))
+      if lt i 12
+        set namp (divz (mul namp (add i 1)) 12)
+      end
+      ns = divz (mul sq namp) 127
+      set mix (add mix ns)
+    end
+
+    mixed = call dsp_clamp127 mix
+    outv = add 128 mixed
+    ptr_write_u8 out_buf i outv
+    am = abs mixed
+    if gt am peak
+      set peak am
+    end
+  end
+
+  peak
+
+# ---------------------------------------------------------------------------
+# Built-in presets (0=House/Chiptune, 1=Breakbeat, 2=Electro Bass)
+# ---------------------------------------------------------------------------
+
+io load_preset (preset_id) -> i64
+  pid = max 0 (min preset_id 2)
+
+  # Clear all 64 cells (4 tracks x 16 steps).
+  for_range idx 0 64
+    step SEQ_SET_CELL idx 0 0
+  end
+
+  if eq pid 0
+    # House / Chiptune: four-on-the-floor kick, backbeat snare, offbeat hats,
+    # bouncy A-minor chiptune melody.
+    step SEQ_SET_CELL 0 1 0
+    step SEQ_SET_CELL 4 1 0
+    step SEQ_SET_CELL 8 1 0
+    step SEQ_SET_CELL 12 1 0
+
+    step SEQ_SET_CELL 20 1 0
+    step SEQ_SET_CELL 28 1 0
+
+    step SEQ_SET_CELL 34 1 0
+    step SEQ_SET_CELL 38 1 0
+    step SEQ_SET_CELL 42 1 0
+    step SEQ_SET_CELL 46 1 0
+
+    step SEQ_SET_CELL 48 1 0
+    step SEQ_SET_CELL 49 1 2
+    step SEQ_SET_CELL 50 1 4
+    step SEQ_SET_CELL 51 1 2
+    step SEQ_SET_CELL 52 1 5
+    step SEQ_SET_CELL 53 1 4
+    step SEQ_SET_CELL 54 1 2
+    step SEQ_SET_CELL 55 1 0
+    step SEQ_SET_CELL 56 1 4
+    step SEQ_SET_CELL 57 1 5
+    step SEQ_SET_CELL 58 1 6
+    step SEQ_SET_CELL 59 1 5
+    step SEQ_SET_CELL 60 1 4
+    step SEQ_SET_CELL 61 1 2
+    step SEQ_SET_CELL 62 1 1
+    step SEQ_SET_CELL 63 1 0
+  end
+
+  if eq pid 1
+    # Breakbeat: syncopated kick/snare, choppy hats, sparse stabs.
+    step SEQ_SET_CELL 0 1 0
+    step SEQ_SET_CELL 3 1 0
+    step SEQ_SET_CELL 6 1 0
+    step SEQ_SET_CELL 10 1 0
+    step SEQ_SET_CELL 11 1 0
+
+    step SEQ_SET_CELL 20 1 0
+    step SEQ_SET_CELL 23 1 0
+    step SEQ_SET_CELL 28 1 0
+    step SEQ_SET_CELL 31 1 0
+
+    step SEQ_SET_CELL 32 1 0
+    step SEQ_SET_CELL 34 1 0
+    step SEQ_SET_CELL 37 1 0
+    step SEQ_SET_CELL 39 1 0
+    step SEQ_SET_CELL 40 1 0
+    step SEQ_SET_CELL 42 1 0
+    step SEQ_SET_CELL 45 1 0
+    step SEQ_SET_CELL 47 1 0
+
+    step SEQ_SET_CELL 48 1 0
+    step SEQ_SET_CELL 51 1 4
+    step SEQ_SET_CELL 54 1 2
+    step SEQ_SET_CELL 58 1 5
+    step SEQ_SET_CELL 60 1 4
+    step SEQ_SET_CELL 62 1 1
+  end
+
+  if eq pid 2
+    # Electro Bass: punchy syncopated kick, snare backbeat, 8th hats,
+    # driving low synth bass riff.
+    step SEQ_SET_CELL 0 1 0
+    step SEQ_SET_CELL 6 1 0
+    step SEQ_SET_CELL 8 1 0
+    step SEQ_SET_CELL 11 1 0
+
+    step SEQ_SET_CELL 20 1 0
+    step SEQ_SET_CELL 28 1 0
+
+    step SEQ_SET_CELL 32 1 0
+    step SEQ_SET_CELL 34 1 0
+    step SEQ_SET_CELL 36 1 0
+    step SEQ_SET_CELL 38 1 0
+    step SEQ_SET_CELL 40 1 0
+    step SEQ_SET_CELL 42 1 0
+    step SEQ_SET_CELL 44 1 0
+    step SEQ_SET_CELL 46 1 0
+
+    step SEQ_SET_CELL 48 1 0
+    step SEQ_SET_CELL 49 1 0
+    step SEQ_SET_CELL 50 1 1
+    step SEQ_SET_CELL 51 1 0
+    step SEQ_SET_CELL 52 1 2
+    step SEQ_SET_CELL 53 1 0
+    step SEQ_SET_CELL 54 1 0
+    step SEQ_SET_CELL 55 1 1
+    step SEQ_SET_CELL 56 1 0
+    step SEQ_SET_CELL 57 1 0
+    step SEQ_SET_CELL 58 1 3
+    step SEQ_SET_CELL 59 1 2
+    step SEQ_SET_CELL 60 1 1
+    step SEQ_SET_CELL 61 1 0
+    step SEQ_SET_CELL 62 1 4
+    step SEQ_SET_CELL 63 1 2
+  end
+
+  step SEQ_SET_PRESET pid
+  pid
+
+# ---------------------------------------------------------------------------
+# Init and audio pump
+# ---------------------------------------------------------------------------
+
+io init_synth ()
+  p = c_malloc 4096
+  step SEQ_SET_WAVEBUF p
+  io_call load_preset 0
+  p
+
+io update_synth_audio ()
+  # Lazy-init SDL2 8kHz unsigned 8-bit mono audio device (32-byte SDL_AudioSpec).
+  adev = reg_get audio_dev
+  need = eq adev 0
+  if need
+    SDL_InitSubSystem 16
+    spec = buf_alloc 32
+    buf_set_i32 spec 0 8000
+    buf_set_i32 spec 4 65544
+    buf_set_i32 spec 8 256
+    dev = SDL_OpenAudioDevice 0 0 spec 0 0
+    has = gt dev 0
+    if has
+      SDL_PauseAudioDevice dev 0
+      step SET_AUDIO dev
+    end
+  end
+
+  playing = reg_get playing
+  if playing
+    dev = reg_get audio_dev
+    hasdev = gt dev 0
+    if hasdev
+      q = SDL_GetQueuedAudioSize dev
+      bpm = reg_get bpm
+      st0 = divz 120000 bpm
+      step_samples = max 400 (min st0 2000)
+      if lt q step_samples
+        wb = reg_get wave_buf
+        hasbuf = gt wb 0
+        if hasbuf
+          cs = reg_get cur_step
+          kid = cs
+          sid = add 16 cs
+          hid = add 32 cs
+          nid = add 48 cs
+
+          kon = tbl_get pattern kid 0
+          son = tbl_get pattern sid 0
+          hon = tbl_get pattern hid 0
+          non = tbl_get pattern nid 0
+          np = tbl_get pattern nid 1
+
+          k_on = sel (gt kon 0) 1 0
+          s_on = sel (gt son 0) 1 0
+          h_on = sel (gt hon 0) 1 0
+          n_on = sel (gt non 0) 1 0
+          npc = max 0 (min np 7)
+
+          peak = io_call synth_render_step wb step_samples k_on s_on h_on n_on npc
+          SDL_QueueAudio dev wb step_samples
+          step SEQ_ADVANCE_STEP
+        end
+      end
+    end
+  end
