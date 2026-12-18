@@ -649,6 +649,10 @@ pub enum IoStmt {
         body: Vec<IoStmt>,
     },
     Break,
+    Continue,
+    Return {
+        expr: Option<IoExpr>,
+    },
 }
 
 /// Field storage width inside a typed `struct` layout.
@@ -1056,7 +1060,10 @@ where
 {
     for stmt in stmts {
         match stmt {
-            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            IoStmt::Let { expr, .. }
+            | IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => {
                 if let IoExpr::TblGet {
                     table,
                     col,
@@ -1099,7 +1106,9 @@ where
             | IoStmt::VecClear { .. }
             | IoStmt::VecTrunc { .. }
             | IoStmt::VecSort { .. }
-            | IoStmt::Break => {}
+            | IoStmt::Break
+            | IoStmt::Continue
+            | IoStmt::Return { expr: None } => {}
         }
     }
     Ok(())
@@ -1158,7 +1167,9 @@ fn rewrite_io_stmts(
                 rewrite_io_expr_call(expr, syms, locals);
                 locals.insert(name.clone());
             }
-            IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => {
                 rewrite_io_expr_call(expr, syms, locals);
             }
             IoStmt::If {
@@ -1205,7 +1216,9 @@ fn rewrite_io_stmts(
             | IoStmt::VecClear { .. }
             | IoStmt::VecTrunc { .. }
             | IoStmt::VecSort { .. }
-            | IoStmt::Break => {}
+            | IoStmt::Break
+            | IoStmt::Continue
+            | IoStmt::Return { expr: None } => {}
         }
     }
 }
@@ -1473,6 +1486,9 @@ fn resolve_struct_stmts(
                 }
                 let _ = resolve_struct_expr(expr, io_name, structs, var_types, arr_types)?;
             }
+            IoStmt::Return { expr: Some(expr) } => {
+                let _ = resolve_struct_expr(expr, io_name, structs, var_types, arr_types)?;
+            }
             IoStmt::If {
                 body, else_body, ..
             } => {
@@ -1512,7 +1528,9 @@ fn resolve_struct_stmts(
             | IoStmt::VecClear { .. }
             | IoStmt::VecTrunc { .. }
             | IoStmt::VecSort { .. }
-            | IoStmt::Break => {}
+            | IoStmt::Break
+            | IoStmt::Continue
+            | IoStmt::Return { expr: None } => {}
         }
     }
     Ok(())
@@ -1613,7 +1631,10 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                     expr: IoExpr::IoCall { func, .. },
                     ..
                 }
-                | IoStmt::Expr(IoExpr::IoCall { func, .. }) => set.contains(func),
+                | IoStmt::Expr(IoExpr::IoCall { func, .. })
+                | IoStmt::Return {
+                    expr: Some(IoExpr::IoCall { func, .. }),
+                } => set.contains(func),
                 IoStmt::If {
                     body, else_body, ..
                 } => stmts_call_any_in(body, set) || stmts_call_any_in(else_body, set),
@@ -1630,14 +1651,33 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
     }
 
     fn tail_returns_handle(stmts: &[IoStmt], handles: &HashSet<String>) -> bool {
+        for s in stmts {
+            match s {
+                IoStmt::Return { expr: Some(e) } if expr_produces_handle(e, handles) => {
+                    return true;
+                }
+                IoStmt::If {
+                    body, else_body, ..
+                } if tail_returns_handle(body, handles)
+                    || tail_returns_handle(else_body, handles) =>
+                {
+                    return true;
+                }
+                IoStmt::While { body, .. }
+                | IoStmt::ForRange { body, .. }
+                | IoStmt::ForTbl { body, .. }
+                    if tail_returns_handle(body, handles) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match stmts.last() {
             Some(IoStmt::Expr(e)) => expr_produces_handle(e, handles),
             Some(IoStmt::Let { expr, .. }) | Some(IoStmt::Set { expr, .. }) => {
                 expr_produces_handle(expr, handles)
             }
-            Some(IoStmt::If {
-                body, else_body, ..
-            }) => tail_returns_handle(body, handles) || tail_returns_handle(else_body, handles),
             _ => false,
         }
     }

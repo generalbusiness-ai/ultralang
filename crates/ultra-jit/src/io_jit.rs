@@ -1651,7 +1651,10 @@ fn stmts_eligible(
     local_bufs: &HashMap<String, usize>,
 ) -> bool {
     stmts.iter().all(|s| match s {
-        IoStmt::Break => true,
+        IoStmt::Break | IoStmt::Continue => true,
+        IoStmt::Return { expr } => expr
+            .as_ref()
+            .is_none_or(|e| expr_eligible(e, checked, scalar_compiled, io_compiled, local_bufs)),
         IoStmt::Let {
             expr: IoExpr::BufAlloc { .. },
             ..
@@ -1966,7 +1969,10 @@ fn collect_callees(
 ) {
     for stmt in stmts {
         match stmt {
-            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            IoStmt::Let { expr, .. }
+            | IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => {
                 match expr {
                     IoExpr::FnCall { func, .. } => {
                         fn_deps.insert(func.clone());
@@ -2091,6 +2097,9 @@ pub fn define_io_def_native(
         let last_var = b.declare_var(types::I64);
         b.def_var(last_var, zero);
 
+        let ret_blk = b.create_block();
+        b.append_block_param(ret_blk, types::I64);
+
         let mut emitter = IoEmitter {
             b: &mut b,
             checked,
@@ -2101,7 +2110,9 @@ pub fn define_io_def_native(
             io_refs: &io_refs,
             const_tables,
             ptr_ty,
+            ret_blk,
             loop_exits: Vec::new(),
+            loop_conts: Vec::new(),
             non_neg_vars: HashSet::new(),
             arr_len_vars: HashMap::new(),
             proven_arr_bounds: HashSet::new(),
@@ -2110,8 +2121,12 @@ pub fn define_io_def_native(
         let terminated = emitter.emit_stmts(&io_def.body)?;
         if !terminated {
             let ret_v = emitter.b.use_var(last_var);
-            emitter.b.ins().return_(&[ret_v]);
+            emitter.b.ins().jump(ret_blk, &[ret_v.into()]);
         }
+        emitter.b.switch_to_block(ret_blk);
+        emitter.b.seal_block(ret_blk);
+        let rv = emitter.b.block_params(ret_blk)[0];
+        emitter.b.ins().return_(&[rv]);
         b.finalize(module.target_config());
     }
 
@@ -2186,7 +2201,9 @@ struct IoEmitter<'a, 'b> {
     io_refs: &'a HashMap<String, FuncRef>,
     const_tables: &'a HashMap<String, (*const i64, usize)>,
     ptr_ty: types::Type,
+    ret_blk: Block,
     loop_exits: Vec<Block>,
+    loop_conts: Vec<Block>,
     non_neg_vars: HashSet<String>,
     arr_len_vars: HashMap<String, String>,
     proven_arr_bounds: HashSet<(String, String)>,
@@ -2268,6 +2285,22 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         .last()
                         .ok_or_else(|| EvalError::Jit("break outside loop".into()))?;
                     self.b.ins().jump(exit, &[]);
+                    return Ok(true);
+                }
+                IoStmt::Continue => {
+                    let cont = *self
+                        .loop_conts
+                        .last()
+                        .ok_or_else(|| EvalError::Jit("continue outside loop".into()))?;
+                    self.b.ins().jump(cont, &[]);
+                    return Ok(true);
+                }
+                IoStmt::Return { expr } => {
+                    let val = match expr {
+                        Some(e) => self.emit_expr(e)?,
+                        None => self.b.ins().iconst(types::I64, 0),
+                    };
+                    self.b.ins().jump(self.ret_blk, &[val.into()]);
                     return Ok(true);
                 }
                 IoStmt::Let {
@@ -2620,7 +2653,9 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     self.b.switch_to_block(body_blk);
                     self.b.seal_block(body_blk);
                     self.loop_exits.push(exit_blk);
+                    self.loop_conts.push(header_blk);
                     let term = self.emit_stmts(body)?;
+                    self.loop_conts.pop();
                     self.loop_exits.pop();
                     if !term {
                         self.b.ins().jump(header_blk, &[]);
@@ -2643,6 +2678,7 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
 
                     let header_blk = self.b.create_block();
                     let body_blk = self.b.create_block();
+                    let step_blk = self.b.create_block();
                     let exit_blk = self.b.create_block();
 
                     self.b.ins().jump(header_blk, &[]);
@@ -2668,7 +2704,9 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         None
                     };
                     self.loop_exits.push(exit_blk);
+                    self.loop_conts.push(step_blk);
                     let term = self.emit_stmts(body)?;
+                    self.loop_conts.pop();
                     self.loop_exits.pop();
                     if let Some(pair) = proven_pair {
                         self.proven_arr_bounds.remove(&pair);
@@ -2677,12 +2715,16 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         self.non_neg_vars.remove(var);
                     }
                     if !term {
-                        let cur2 = self.b.use_var(iv);
-                        let one = self.b.ins().iconst(types::I64, 1);
-                        let next = self.b.ins().iadd(cur2, one);
-                        self.b.def_var(iv, next);
-                        self.b.ins().jump(header_blk, &[]);
+                        self.b.ins().jump(step_blk, &[]);
                     }
+
+                    self.b.switch_to_block(step_blk);
+                    self.b.seal_block(step_blk);
+                    let cur2 = self.b.use_var(iv);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    let next = self.b.ins().iadd(cur2, one);
+                    self.b.def_var(iv, next);
+                    self.b.ins().jump(header_blk, &[]);
 
                     self.b.seal_block(header_blk);
                     self.b.switch_to_block(exit_blk);

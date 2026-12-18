@@ -1050,6 +1050,19 @@ fn parse_io_stmts_until(
         }
         match if is_assign { "" } else { head } {
             "break" => out.push(IoStmt::Break),
+            "continue" => out.push(IoStmt::Continue),
+            "return" => {
+                if toks.len() == 1 {
+                    out.push(IoStmt::Return { expr: None });
+                } else {
+                    let mut pre = Vec::new();
+                    let flat_p = desugar_parens(&toks[1..], *line_no, tmp_counter, &mut pre)?;
+                    let flat = desugar_infix(&flat_p, *line_no, tmp_counter, &mut pre)?;
+                    let expr = parse_io_expr(&flat, *line_no)?;
+                    out.extend(pre);
+                    out.push(IoStmt::Return { expr: Some(expr) });
+                }
+            }
             "while" => {
                 if toks.len() < 2 {
                     return Err(ParseError {

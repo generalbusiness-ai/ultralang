@@ -59,6 +59,14 @@ pub enum RtError {
     NoRollbackHistory,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoFlow {
+    Next,
+    Break,
+    Continue,
+    Return(i64),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwapReport {
     pub prev_hash: Option<String>,
@@ -588,12 +596,16 @@ impl LiveRuntime {
         stack.truncate(base);
 
         match res {
-            Ok((last, _)) => {
+            Ok((last, flow)) => {
+                let ret = match flow {
+                    IoFlow::Return(v) => v,
+                    _ => last,
+                };
                 if reclaim {
-                    buffers.reclaim_since(buf_mark, last);
-                    ultra_jit::io_jit::ultra_collections_reclaim(col_mark, last);
+                    buffers.reclaim_since(buf_mark, ret);
+                    ultra_jit::io_jit::ultra_collections_reclaim(col_mark, ret);
                 }
-                Ok(last)
+                Ok(ret)
             }
             Err(e) => {
                 if reclaim {
@@ -616,11 +628,27 @@ impl LiveRuntime {
         watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
         #[cfg(unix)] control_sock: Option<&ControlSocket>,
         #[cfg(not(unix))] control_sock: Option<&()>,
-    ) -> Result<(i64, bool), RtError> {
+    ) -> Result<(i64, IoFlow), RtError> {
         let mut last = 0i64;
         for stmt in stmts {
             match stmt {
-                FastStmt::Break => return Ok((last, true)),
+                FastStmt::Break => return Ok((last, IoFlow::Break)),
+                FastStmt::Continue => return Ok((last, IoFlow::Continue)),
+                FastStmt::Return { expr } => {
+                    let v = match expr {
+                        Some(e) => self.eval_fast_expr(
+                            prog,
+                            e,
+                            base,
+                            stack,
+                            buffers,
+                            watch_state,
+                            control_sock,
+                        )?,
+                        None => 0,
+                    };
+                    return Ok((v, IoFlow::Return(v)));
+                }
                 FastStmt::Assign { slot, expr } => {
                     let v = self.eval_fast_expr(
                         prog,
@@ -836,7 +864,7 @@ impl LiveRuntime {
                         else_body
                     };
                     if !branch.is_empty() {
-                        let (v, brk) = self.exec_fast_stmts(
+                        let (v, flow) = self.exec_fast_stmts(
                             prog,
                             branch,
                             base,
@@ -846,14 +874,14 @@ impl LiveRuntime {
                             control_sock,
                         )?;
                         last = v;
-                        if brk {
-                            return Ok((last, true));
+                        if !matches!(flow, IoFlow::Next) {
+                            return Ok((last, flow));
                         }
                     }
                 }
                 FastStmt::While { cond, body } => {
                     while resolve_fast_int(*cond, base, stack, &prog.cstrings) != 0 {
-                        let (v, brk) = self.exec_fast_stmts(
+                        let (v, flow) = self.exec_fast_stmts(
                             prog,
                             body,
                             base,
@@ -863,8 +891,10 @@ impl LiveRuntime {
                             control_sock,
                         )?;
                         last = v;
-                        if brk {
-                            break;
+                        match flow {
+                            IoFlow::Next | IoFlow::Continue => {}
+                            IoFlow::Break => break,
+                            IoFlow::Return(rv) => return Ok((rv, IoFlow::Return(rv))),
                         }
                     }
                 }
@@ -879,7 +909,7 @@ impl LiveRuntime {
                     let idx = base + (*slot as usize);
                     for i in s..e {
                         stack[idx] = i;
-                        let (v, brk) = self.exec_fast_stmts(
+                        let (v, flow) = self.exec_fast_stmts(
                             prog,
                             body,
                             base,
@@ -889,8 +919,10 @@ impl LiveRuntime {
                             control_sock,
                         )?;
                         last = v;
-                        if brk {
-                            break;
+                        match flow {
+                            IoFlow::Next | IoFlow::Continue => {}
+                            IoFlow::Break => break,
+                            IoFlow::Return(rv) => return Ok((rv, IoFlow::Return(rv))),
                         }
                     }
                 }
@@ -906,7 +938,7 @@ impl LiveRuntime {
                     let idx = base + (*slot as usize);
                     for k in keys {
                         stack[idx] = k;
-                        let (v, brk) = self.exec_fast_stmts(
+                        let (v, flow) = self.exec_fast_stmts(
                             prog,
                             body,
                             base,
@@ -916,14 +948,16 @@ impl LiveRuntime {
                             control_sock,
                         )?;
                         last = v;
-                        if brk {
-                            break;
+                        match flow {
+                            IoFlow::Next | IoFlow::Continue => {}
+                            IoFlow::Break => break,
+                            IoFlow::Return(rv) => return Ok((rv, IoFlow::Return(rv))),
                         }
                     }
                 }
             }
         }
-        Ok((last, false))
+        Ok((last, IoFlow::Next))
     }
 
     #[inline]

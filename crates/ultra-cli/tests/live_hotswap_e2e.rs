@@ -2168,3 +2168,132 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v013_early_return_continue_and_static_undefined_var_check() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v013_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let src_path = tmp.join("main.ultra");
+    let exe_path = tmp.join("v013_exe");
+
+    let src = r#"
+io make_buf_early (flag)
+  b = bytes_new 16
+  bytes_push b "early"
+  if flag != 0
+    return b
+  end
+  bytes_push b "_late"
+  b
+
+io sum_odds_until (limit, stop)
+  acc = 0
+  for i 0 limit
+    if (i % 2) == 0
+      continue
+    end
+    if i >= stop
+      return acc
+    end
+    acc += i
+  end
+  acc
+
+io while_skip (n)
+  i = 0
+  s = 0
+  while i < n
+    i += 1
+    if i == 3
+      continue
+    end
+    if i == 6
+      return s
+    end
+    s += i
+  end
+  return
+
+io main ()
+  b1 = make_buf_early 1
+  b2 = make_buf_early 0
+  s1 = sum_odds_until 20 8
+  s2 = while_skip 10
+  s3 = while_skip 2
+  ok1 = str_eq (bytes_ptr b1) (bytes_len b1) "early"
+  ok2 = str_eq (bytes_ptr b2) (bytes_len b2) "early_late"
+  ok = (ok1 == 1) && (ok2 == 1) && (s1 == 16) && (s2 == 12) && (s3 == 0)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 (bytes_ptr out) (bytes_len out)
+"#;
+    std::fs::write(&src_path, src).unwrap();
+
+    let run_out = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "JIT run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "1");
+
+    let build_out = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "AOT build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let aot_out = Command::new(&exe_path).output().unwrap();
+    assert!(aot_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&aot_out.stdout).trim(), "1");
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    // Negative compile-time checks: undefined variable + `continue` outside loop!
+    let bad_var = tmp.join("bad_var.ultra");
+    std::fs::write(&bad_var, "io main ()\n  x = bogus_undeclared_var + 1\n  x\n").unwrap();
+    let bad_var_out = Command::new(bin)
+        .args(["check", bad_var.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_var_out.status.success(), "must reject undefined variable");
+    assert!(
+        String::from_utf8_lossy(&bad_var_out.stderr).contains("undefined variable `bogus_undeclared_var`"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_var_out.stderr)
+    );
+
+    let bad_cont = tmp.join("bad_cont.ultra");
+    std::fs::write(&bad_cont, "io main ()\n  continue\n").unwrap();
+    let bad_cont_out = Command::new(bin)
+        .args(["check", bad_cont.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_cont_out.status.success(), "must reject continue outside loop");
+    assert!(
+        String::from_utf8_lossy(&bad_cont_out.stderr).contains("outside of a loop"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_cont_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

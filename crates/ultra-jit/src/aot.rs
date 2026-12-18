@@ -852,7 +852,10 @@ fn collect_io_strings(
                 collect_io_strings(body, seen, order);
             }
             IoStmt::ForTbl { body, .. } => collect_io_strings(body, seen, order),
-            IoStmt::Break => {}
+            IoStmt::Return { expr: Some(e) } => {
+                collect_io_strings(&[IoStmt::Expr(e.clone())], seen, order)
+            }
+            IoStmt::Break | IoStmt::Continue | IoStmt::Return { expr: None } => {}
         }
     }
 }
@@ -975,7 +978,10 @@ fn emit_aot_const_get(
 fn stmts_may_resize_any_vec(stmts: &[IoStmt]) -> bool {
     stmts.iter().any(|s| match s {
         IoStmt::VecPush { .. } | IoStmt::VecClear { .. } | IoStmt::VecTrunc { .. } => true,
-        IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+        IoStmt::Let { expr, .. }
+        | IoStmt::Set { expr, .. }
+        | IoStmt::Expr(expr)
+        | IoStmt::Return { expr: Some(expr) } => {
             matches!(expr, IoExpr::VecPop { .. } | IoExpr::IoCall { .. })
         }
         IoStmt::If {
@@ -990,7 +996,10 @@ fn stmts_may_resize_any_vec(stmts: &[IoStmt]) -> bool {
 
 fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
     stmts.iter().any(|s| match s {
-        IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+        IoStmt::Let { expr, .. }
+        | IoStmt::Set { expr, .. }
+        | IoStmt::Expr(expr)
+        | IoStmt::Return { expr: Some(expr) } => {
             matches!(
                 expr,
                 IoExpr::BufAlloc { .. }
@@ -1047,6 +1056,7 @@ struct AotIoCtx<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     ptr_ty: types::Type,
     checked: &'a CheckedModule,
+    ret_blk: Block,
     vars: HashMap<String, Variable>,
     non_neg_vars: HashSet<String>,
     arr_len_vars: HashMap<String, String>,
@@ -1271,10 +1281,14 @@ fn define_aot_io_fn(
             b.def_var(vars[pname], params[i]);
         }
 
+        let ret_blk = b.create_block();
+        b.append_block_param(ret_blk, types::I64);
+
         let mut ic = AotIoCtx {
             b: &mut b,
             ptr_ty,
             checked,
+            ret_blk,
             vars,
             non_neg_vars: HashSet::new(),
             arr_len_vars: HashMap::new(),
@@ -1289,13 +1303,17 @@ fn define_aot_io_fn(
             const_gvs,
             str_gvs,
         };
-        let (last_val, terminated) = ic.emit_stmts(&io_def.body, None)?;
+        let (last_val, terminated) = ic.emit_stmts(&io_def.body, None, None)?;
         if !terminated {
-            if let (Some(fref), Some(m)) = (buf_reset_ref, mark) {
-                ic.b.ins().call(fref, &[m, last_val]);
-            }
-            ic.b.ins().return_(&[last_val]);
+            ic.b.ins().jump(ret_blk, &[last_val.into()]);
         }
+        ic.b.switch_to_block(ret_blk);
+        ic.b.seal_block(ret_blk);
+        let rv = ic.b.block_params(ret_blk)[0];
+        if let (Some(fref), Some(m)) = (buf_reset_ref, mark) {
+            ic.b.ins().call(fref, &[m, rv]);
+        }
+        ic.b.ins().return_(&[rv]);
         b.finalize(frontend_cfg);
     }
 
@@ -1771,7 +1789,26 @@ fn import_io_refs(
                 const_gvs,
                 str_gvs,
             ),
-            IoStmt::Break => {}
+            IoStmt::Return { expr: Some(expr) } => {
+                import_io_refs(
+                    &[IoStmt::Expr(expr.clone())],
+                    obj,
+                    func,
+                    ext_ids,
+                    fn_ids,
+                    io_ids,
+                    tx_ids,
+                    const_data_ids,
+                    str_data_ids,
+                    ext_refs,
+                    fn_refs,
+                    io_refs,
+                    tx_refs,
+                    const_gvs,
+                    str_gvs,
+                );
+            }
+            IoStmt::Break | IoStmt::Continue | IoStmt::Return { expr: None } => {}
         }
     }
 }
@@ -1780,7 +1817,13 @@ impl AotIoCtx<'_, '_> {
     fn eval_arg(&mut self, a: &IoArg) -> ClVal {
         match a {
             IoArg::Lit(c) => self.b.ins().iconst(types::I64, *c),
-            IoArg::Var(name) => self.b.use_var(self.vars[name]),
+            IoArg::Var(name) => {
+                if let Some(&v) = self.vars.get(name) {
+                    self.b.use_var(v)
+                } else {
+                    self.b.ins().iconst(types::I64, 0)
+                }
+            }
             IoArg::Str(s) => {
                 let gv = self.str_gvs[s];
                 self.b.ins().symbol_value(self.ptr_ty, gv)
@@ -1788,7 +1831,12 @@ impl AotIoCtx<'_, '_> {
         }
     }
 
-    fn emit_stmts(&mut self, stmts: &[IoStmt], break_blk: Option<Block>) -> Result<(ClVal, bool), EvalError> {
+    fn emit_stmts(
+        &mut self,
+        stmts: &[IoStmt],
+        break_blk: Option<Block>,
+        cont_blk: Option<Block>,
+    ) -> Result<(ClVal, bool), EvalError> {
         let mut last = self.b.ins().iconst(types::I64, 0);
         for s in stmts {
             match s {
@@ -1990,6 +2038,20 @@ impl AotIoCtx<'_, '_> {
                         return Ok((last, true));
                     }
                 }
+                IoStmt::Continue => {
+                    if let Some(target) = cont_blk {
+                        self.b.ins().jump(target, &[]);
+                        return Ok((last, true));
+                    }
+                }
+                IoStmt::Return { expr } => {
+                    let v = match expr {
+                        Some(e) => self.eval_expr(e)?,
+                        None => self.b.ins().iconst(types::I64, 0),
+                    };
+                    self.b.ins().jump(self.ret_blk, &[v.into()]);
+                    return Ok((v, true));
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -2006,14 +2068,14 @@ impl AotIoCtx<'_, '_> {
 
                     self.b.switch_to_block(then_blk);
                     self.b.seal_block(then_blk);
-                    let (tv, t_term) = self.emit_stmts(body, break_blk)?;
+                    let (tv, t_term) = self.emit_stmts(body, break_blk, cont_blk)?;
                     if !t_term {
                         self.b.ins().jump(merge_blk, &[tv.into()]);
                     }
 
                     self.b.switch_to_block(else_blk);
                     self.b.seal_block(else_blk);
-                    let (ev, e_term) = self.emit_stmts(else_body, break_blk)?;
+                    let (ev, e_term) = self.emit_stmts(else_body, break_blk, cont_blk)?;
                     if !e_term {
                         self.b.ins().jump(merge_blk, &[ev.into()]);
                     }
@@ -2039,7 +2101,7 @@ impl AotIoCtx<'_, '_> {
 
                     self.b.switch_to_block(body_blk);
                     self.b.seal_block(body_blk);
-                    let (_, term) = self.emit_stmts(body, Some(exit_blk))?;
+                    let (_, term) = self.emit_stmts(body, Some(exit_blk), Some(hdr))?;
                     if !term {
                         self.b.ins().jump(hdr, &[]);
                     }
@@ -2101,7 +2163,7 @@ impl AotIoCtx<'_, '_> {
 
                     self.b.switch_to_block(body_blk);
                     self.b.seal_block(body_blk);
-                    let (_, term) = self.emit_stmts(body, Some(exit_blk))?;
+                    let (_, term) = self.emit_stmts(body, Some(exit_blk), Some(step_blk))?;
                     if !term {
                         self.b.ins().jump(step_blk, &[]);
                     }
@@ -2164,7 +2226,7 @@ impl AotIoCtx<'_, '_> {
                     let id_inst = self.b.ins().call(self.rt_refs.tbl_iter_id, &[tid_v, idx]);
                     let row_id = self.b.inst_results(id_inst)[0];
                     self.b.def_var(id_v, row_id);
-                    let (_, term) = self.emit_stmts(body, Some(exit_blk))?;
+                    let (_, term) = self.emit_stmts(body, Some(exit_blk), Some(step_blk))?;
                     if !term {
                         self.b.ins().jump(step_blk, &[]);
                     }

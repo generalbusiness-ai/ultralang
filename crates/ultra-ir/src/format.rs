@@ -717,6 +717,16 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
             IoStmt::Break => {
                 let _ = writeln!(out, "{pad}break");
             }
+            IoStmt::Continue => {
+                let _ = writeln!(out, "{pad}continue");
+            }
+            IoStmt::Return { expr } => {
+                if let Some(e) = expr {
+                    let _ = writeln!(out, "{pad}return {}", fmt_io_expr(e));
+                } else {
+                    let _ = writeln!(out, "{pad}return");
+                }
+            }
             IoStmt::ArrSet {
                 arr,
                 idx,

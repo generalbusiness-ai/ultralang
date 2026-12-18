@@ -164,6 +164,9 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
         .collect();
 
     for io in &module.ios {
+        let mut bound_vars: std::collections::HashSet<String> =
+            io.params.iter().cloned().collect();
+        collect_io_bound_vars(&io.body, &mut bound_vars);
         check_io_stmts(
             &io.name,
             &io.body,
@@ -174,6 +177,8 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
             &tx_sigs,
             &io_sigs,
             &const_sigs,
+            &bound_vars,
+            0,
         )?;
     }
 
@@ -182,6 +187,180 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
         fns: checked_fns,
         txs: checked_txs,
     })
+}
+
+fn collect_io_bound_vars(stmts: &[IoStmt], out: &mut std::collections::HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { name, .. } | IoStmt::Set { name, .. } => {
+                out.insert(name.clone());
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_io_bound_vars(body, out);
+                collect_io_bound_vars(else_body, out);
+            }
+            IoStmt::While { body, .. } => collect_io_bound_vars(body, out),
+            IoStmt::ForRange { var, body, .. } => {
+                out.insert(var.clone());
+                collect_io_bound_vars(body, out);
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                out.insert(id_var.clone());
+                collect_io_bound_vars(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_io_arg(
+    arg: &ultra_ir::IoArg,
+    bound_vars: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    if let ultra_ir::IoArg::Var(name) = arg
+        && !bound_vars.contains(name)
+    {
+        return Err(format!("undefined variable `{name}`"));
+    }
+    Ok(())
+}
+
+fn check_io_expr_vars(
+    expr: &IoExpr,
+    bound_vars: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    match expr {
+        IoExpr::Val(a) => check_io_arg(a, bound_vars),
+        IoExpr::Bin { a, b, .. } => {
+            check_io_arg(a, bound_vars)?;
+            check_io_arg(b, bound_vars)
+        }
+        IoExpr::Un { a, .. } => check_io_arg(a, bound_vars),
+        IoExpr::Sel { cond, t, f } => {
+            check_io_arg(cond, bound_vars)?;
+            check_io_arg(t, bound_vars)?;
+            check_io_arg(f, bound_vars)
+        }
+        IoExpr::ExtCall { args, .. }
+        | IoExpr::FnCall { args, .. }
+        | IoExpr::IoCall { args, .. }
+        | IoExpr::StepTx { args, .. } => {
+            for a in args {
+                check_io_arg(a, bound_vars)?;
+            }
+            Ok(())
+        }
+        IoExpr::ConstGet { idx, .. } => check_io_arg(idx, bound_vars),
+        IoExpr::ConstLen { .. } | IoExpr::RegGet { .. } | IoExpr::TblCount { .. }
+        | IoExpr::RelCount { .. } | IoExpr::ArgCount | IoExpr::HotswapPoll
+        | IoExpr::MapNew | IoExpr::ClockNs | IoExpr::BufAlloc { .. } => Ok(()),
+        IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => check_io_arg(id, bound_vars),
+        IoExpr::BufGetU32 { buf, offset }
+        | IoExpr::BufGetI64 { buf, offset }
+        | IoExpr::BufGetU8 { buf, offset } => {
+            check_io_arg(buf, bound_vars)?;
+            check_io_arg(offset, bound_vars)
+        }
+        IoExpr::PtrReadU8 { ptr, offset }
+        | IoExpr::PtrReadI32 { ptr, offset }
+        | IoExpr::PtrReadI64 { ptr, offset } => {
+            check_io_arg(ptr, bound_vars)?;
+            check_io_arg(offset, bound_vars)
+        }
+        IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => check_io_arg(index, bound_vars),
+        IoExpr::MemEq { a, b, len } => {
+            check_io_arg(a, bound_vars)?;
+            check_io_arg(b, bound_vars)?;
+            check_io_arg(len, bound_vars)
+        }
+        IoExpr::MemFind { hay, hlen, needle, nlen } => {
+            check_io_arg(hay, bound_vars)?;
+            check_io_arg(hlen, bound_vars)?;
+            check_io_arg(needle, bound_vars)?;
+            check_io_arg(nlen, bound_vars)
+        }
+        IoExpr::FmtI64 { val, dst, cap } => {
+            check_io_arg(val, bound_vars)?;
+            check_io_arg(dst, bound_vars)?;
+            check_io_arg(cap, bound_vars)
+        }
+        IoExpr::ParseI64 { ptr, len }
+        | IoExpr::MemHash { ptr, len }
+        | IoExpr::MemCountClass { ptr, len, .. }
+        | IoExpr::MemFindClass { ptr, len, .. }
+        | IoExpr::FileRead { path_ptr: ptr, path_len: len } => {
+            check_io_arg(ptr, bound_vars)?;
+            check_io_arg(len, bound_vars)
+        }
+        IoExpr::MemFindU8 { ptr, len, byte } | IoExpr::MemCountU8 { ptr, len, byte } => {
+            check_io_arg(ptr, bound_vars)?;
+            check_io_arg(len, bound_vars)?;
+            check_io_arg(byte, bound_vars)
+        }
+        IoExpr::MemCountRuns { ptr, len, init_in, .. } => {
+            check_io_arg(ptr, bound_vars)?;
+            check_io_arg(len, bound_vars)?;
+            check_io_arg(init_in, bound_vars)
+        }
+        IoExpr::ArrAlloc { len, .. } => check_io_arg(len, bound_vars),
+        IoExpr::ArrGet { arr, idx, .. } => {
+            check_io_arg(arr, bound_vars)?;
+            check_io_arg(idx, bound_vars)
+        }
+        IoExpr::ArrLen { arr } => check_io_arg(arr, bound_vars),
+        IoExpr::BytesNew { cap } | IoExpr::VecNew { cap } => check_io_arg(cap, bound_vars),
+        IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => check_io_arg(buf, bound_vars),
+        IoExpr::MapGetPtr { map, kptr, klen }
+        | IoExpr::MapGetLen { map, kptr, klen }
+        | IoExpr::MapHas { map, kptr, klen }
+        | IoExpr::MapDel { map, kptr, klen } => {
+            check_io_arg(map, bound_vars)?;
+            check_io_arg(kptr, bound_vars)?;
+            check_io_arg(klen, bound_vars)
+        }
+        IoExpr::MapGetI64 { map, kptr, klen, default } => {
+            check_io_arg(map, bound_vars)?;
+            check_io_arg(kptr, bound_vars)?;
+            check_io_arg(klen, bound_vars)?;
+            check_io_arg(default, bound_vars)
+        }
+        IoExpr::MapLen { map } => check_io_arg(map, bound_vars),
+        IoExpr::MapKeyPtr { map, idx }
+        | IoExpr::MapKeyLen { map, idx }
+        | IoExpr::MapValPtr { map, idx }
+        | IoExpr::MapValLen { map, idx }
+        | IoExpr::MapValI64 { map, idx } => {
+            check_io_arg(map, bound_vars)?;
+            check_io_arg(idx, bound_vars)
+        }
+        IoExpr::IoWrite { fd, ptr, len } | IoExpr::IoRead { fd, ptr, cap: len } => {
+            check_io_arg(fd, bound_vars)?;
+            check_io_arg(ptr, bound_vars)?;
+            check_io_arg(len, bound_vars)
+        }
+        IoExpr::FileWrite { path_ptr, path_len, data_ptr, data_len } => {
+            check_io_arg(path_ptr, bound_vars)?;
+            check_io_arg(path_len, bound_vars)?;
+            check_io_arg(data_ptr, bound_vars)?;
+            check_io_arg(data_len, bound_vars)
+        }
+        IoExpr::SleepUs { us } => check_io_arg(us, bound_vars),
+        IoExpr::MemCmp { a, alen, b, blen } | IoExpr::MemCmpCi { a, alen, b, blen } => {
+            check_io_arg(a, bound_vars)?;
+            check_io_arg(alen, bound_vars)?;
+            check_io_arg(b, bound_vars)?;
+            check_io_arg(blen, bound_vars)
+        }
+        IoExpr::VecGet { vec, idx } => {
+            check_io_arg(vec, bound_vars)?;
+            check_io_arg(idx, bound_vars)
+        }
+        IoExpr::VecPop { vec } | IoExpr::VecLen { vec } | IoExpr::VecPtr { vec } => {
+            check_io_arg(vec, bound_vars)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,6 +374,8 @@ fn check_io_stmts(
     tx_sigs: &HashMap<String, usize>,
     io_sigs: &HashMap<String, usize>,
     const_sigs: &HashMap<String, (usize, Interval)>,
+    bound_vars: &std::collections::HashSet<String>,
+    loop_depth: usize,
 ) -> Result<(), CheckError> {
     let err = |msg: String| CheckError::IoError {
         io: io_name.to_string(),
@@ -202,7 +383,10 @@ fn check_io_stmts(
     };
     for stmt in stmts {
         match stmt {
-            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            IoStmt::Let { expr, .. }
+            | IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => {
                 check_io_expr(
                     expr,
                     state,
@@ -214,33 +398,102 @@ fn check_io_stmts(
                     const_sigs,
                 )
                 .map_err(err)?;
+                check_io_expr_vars(expr, bound_vars).map_err(err)?;
             }
-            IoStmt::BufSetI32 { .. }
-            | IoStmt::BufSetI64 { .. }
-            | IoStmt::BufSetU8 { .. }
-            | IoStmt::PtrWriteU8 { .. }
-            | IoStmt::PtrWriteI32 { .. }
-            | IoStmt::PtrWriteI64 { .. }
-            | IoStmt::ArrSet { .. }
-            | IoStmt::MemCopy { .. }
-            | IoStmt::MemSet { .. }
-            | IoStmt::BytesPush { .. }
-            | IoStmt::BytesPushU8 { .. }
-            | IoStmt::BytesPushI64 { .. }
-            | IoStmt::BytesClear { .. }
-            | IoStmt::MapSet { .. }
-            | IoStmt::MapSetI64 { .. }
-            | IoStmt::MapClear { .. }
-            | IoStmt::MapSort { .. }
-            | IoStmt::VecPush { .. }
-            | IoStmt::VecSet { .. }
-            | IoStmt::VecClear { .. }
-            | IoStmt::VecTrunc { .. }
-            | IoStmt::VecSort { .. }
-            | IoStmt::Break => {}
+            IoStmt::Return { expr: None } => {}
+            IoStmt::Break => {
+                if loop_depth == 0 {
+                    return Err(err("`break` used outside of a loop".into()));
+                }
+            }
+            IoStmt::Continue => {
+                if loop_depth == 0 {
+                    return Err(err("`continue` used outside of a loop".into()));
+                }
+            }
+            IoStmt::BufSetI32 { buf, offset, val }
+            | IoStmt::BufSetI64 { buf, offset, val }
+            | IoStmt::BufSetU8 { buf, offset, val } => {
+                check_io_arg(buf, bound_vars).map_err(err)?;
+                check_io_arg(offset, bound_vars).map_err(err)?;
+                check_io_arg(val, bound_vars).map_err(err)?;
+            }
+            IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                check_io_arg(ptr, bound_vars).map_err(err)?;
+                check_io_arg(offset, bound_vars).map_err(err)?;
+                check_io_arg(val, bound_vars).map_err(err)?;
+            }
+            IoStmt::ArrSet { arr, idx, val, .. } => {
+                check_io_arg(arr, bound_vars).map_err(err)?;
+                check_io_arg(idx, bound_vars).map_err(err)?;
+                check_io_arg(val, bound_vars).map_err(err)?;
+            }
+            IoStmt::MemCopy { dst, src, len } => {
+                check_io_arg(dst, bound_vars).map_err(err)?;
+                check_io_arg(src, bound_vars).map_err(err)?;
+                check_io_arg(len, bound_vars).map_err(err)?;
+            }
+            IoStmt::MemSet { dst, byte, len } => {
+                check_io_arg(dst, bound_vars).map_err(err)?;
+                check_io_arg(byte, bound_vars).map_err(err)?;
+                check_io_arg(len, bound_vars).map_err(err)?;
+            }
+            IoStmt::BytesPush { buf, ptr, len } => {
+                check_io_arg(buf, bound_vars).map_err(err)?;
+                check_io_arg(ptr, bound_vars).map_err(err)?;
+                check_io_arg(len, bound_vars).map_err(err)?;
+            }
+            IoStmt::BytesPushU8 { buf, byte: val } | IoStmt::BytesPushI64 { buf, val } => {
+                check_io_arg(buf, bound_vars).map_err(err)?;
+                check_io_arg(val, bound_vars).map_err(err)?;
+            }
+            IoStmt::BytesClear { buf } => {
+                check_io_arg(buf, bound_vars).map_err(err)?;
+            }
+            IoStmt::MapSet { map, kptr, klen, vptr, vlen } => {
+                check_io_arg(map, bound_vars).map_err(err)?;
+                check_io_arg(kptr, bound_vars).map_err(err)?;
+                check_io_arg(klen, bound_vars).map_err(err)?;
+                check_io_arg(vptr, bound_vars).map_err(err)?;
+                check_io_arg(vlen, bound_vars).map_err(err)?;
+            }
+            IoStmt::MapSetI64 { map, kptr, klen, val } => {
+                check_io_arg(map, bound_vars).map_err(err)?;
+                check_io_arg(kptr, bound_vars).map_err(err)?;
+                check_io_arg(klen, bound_vars).map_err(err)?;
+                check_io_arg(val, bound_vars).map_err(err)?;
+            }
+            IoStmt::MapClear { map } => {
+                check_io_arg(map, bound_vars).map_err(err)?;
+            }
+            IoStmt::MapSort { map, mode } => {
+                check_io_arg(map, bound_vars).map_err(err)?;
+                check_io_arg(mode, bound_vars).map_err(err)?;
+            }
+            IoStmt::VecPush { vec, val } => {
+                check_io_arg(vec, bound_vars).map_err(err)?;
+                check_io_arg(val, bound_vars).map_err(err)?;
+            }
+            IoStmt::VecSet { vec, idx, val } => {
+                check_io_arg(vec, bound_vars).map_err(err)?;
+                check_io_arg(idx, bound_vars).map_err(err)?;
+                check_io_arg(val, bound_vars).map_err(err)?;
+            }
+            IoStmt::VecClear { vec } | IoStmt::VecSort { vec } => {
+                check_io_arg(vec, bound_vars).map_err(err)?;
+            }
+            IoStmt::VecTrunc { vec, new_len } => {
+                check_io_arg(vec, bound_vars).map_err(err)?;
+                check_io_arg(new_len, bound_vars).map_err(err)?;
+            }
             IoStmt::If {
-                body, else_body, ..
+                cond,
+                body,
+                else_body,
             } => {
+                check_io_arg(cond, bound_vars).map_err(err)?;
                 check_io_stmts(
                     io_name,
                     body,
@@ -251,6 +504,8 @@ fn check_io_stmts(
                     tx_sigs,
                     io_sigs,
                     const_sigs,
+                    bound_vars,
+                    loop_depth,
                 )?;
                 check_io_stmts(
                     io_name,
@@ -262,9 +517,12 @@ fn check_io_stmts(
                     tx_sigs,
                     io_sigs,
                     const_sigs,
+                    bound_vars,
+                    loop_depth,
                 )?;
             }
-            IoStmt::While { body, .. } | IoStmt::ForRange { body, .. } => {
+            IoStmt::While { cond, body } => {
+                check_io_arg(cond, bound_vars).map_err(err)?;
                 check_io_stmts(
                     io_name,
                     body,
@@ -275,6 +533,27 @@ fn check_io_stmts(
                     tx_sigs,
                     io_sigs,
                     const_sigs,
+                    bound_vars,
+                    loop_depth + 1,
+                )?;
+            }
+            IoStmt::ForRange {
+                start, end, body, ..
+            } => {
+                check_io_arg(start, bound_vars).map_err(err)?;
+                check_io_arg(end, bound_vars).map_err(err)?;
+                check_io_stmts(
+                    io_name,
+                    body,
+                    state,
+                    ext_sigs,
+                    ext_by_symbol,
+                    fn_sigs,
+                    tx_sigs,
+                    io_sigs,
+                    const_sigs,
+                    bound_vars,
+                    loop_depth + 1,
                 )?;
             }
             IoStmt::ForTbl { table, body, .. } => {
@@ -290,6 +569,8 @@ fn check_io_stmts(
                     tx_sigs,
                     io_sigs,
                     const_sigs,
+                    bound_vars,
+                    loop_depth + 1,
                 )?;
             }
         }

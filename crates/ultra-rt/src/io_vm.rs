@@ -423,6 +423,10 @@ pub enum FastStmt {
         body: Vec<FastStmt>,
     },
     Break,
+    Continue,
+    Return {
+        expr: Option<FastExpr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +603,14 @@ impl<'a> SlotCompiler<'a> {
         for stmt in stmts {
             match stmt {
                 IoStmt::Break => out.push(FastStmt::Break),
+                IoStmt::Continue => out.push(FastStmt::Continue),
+                IoStmt::Return { expr } => {
+                    let fe = match expr {
+                        Some(e) => Some(self.compile_expr(e)?),
+                        None => None,
+                    };
+                    out.push(FastStmt::Return { expr: fe });
+                }
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
                     let fe = self.compile_expr(expr)?;
                     let slot = self.intern_slot(name);

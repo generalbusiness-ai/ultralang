@@ -391,6 +391,9 @@ pub fn define_io_def_effectful(
             for_tbl_begin: sig_for_tbl_begin,
         };
 
+        let ret_blk = b.create_block();
+        b.append_block_param(ret_blk, types::I64);
+
         let mut emitter = EffIoEmitter {
             b: &mut b,
             checked,
@@ -413,6 +416,7 @@ pub fn define_io_def_effectful(
             io_map: &io_map,
             fn_idx_map: &fn_idx_map,
             ptr_ty,
+            ret_blk,
             loop_exits: Vec::new(),
             non_neg_vars: HashSet::new(),
             arr_len_vars: HashMap::new(),
@@ -422,8 +426,12 @@ pub fn define_io_def_effectful(
         let terminated = emitter.emit_stmts(&io_def.body)?;
         if !terminated {
             let ret_v = emitter.b.use_var(last_var);
-            emitter.b.ins().return_(&[ret_v]);
+            emitter.b.ins().jump(ret_blk, &[ret_v.into()]);
         }
+        emitter.b.switch_to_block(ret_blk);
+        emitter.b.seal_block(ret_blk);
+        let rv = emitter.b.block_params(ret_blk)[0];
+        emitter.b.ins().return_(&[rv]);
         b.finalize(module.target_config());
     }
 
@@ -448,6 +456,7 @@ struct VtableSigs {
 
 struct LoopExit {
     exit_blk: Block,
+    cont_blk: Block,
     /// Number of active `for_tbl` frames to pop via `for_tbl_end` when breaking out of this loop.
     for_tbl_depth: usize,
 }
@@ -474,6 +483,7 @@ struct EffIoEmitter<'a, 'b> {
     io_map: &'a HashMap<&'a str, usize>,
     fn_idx_map: &'a HashMap<&'a str, usize>,
     ptr_ty: types::Type,
+    ret_blk: Block,
     loop_exits: Vec<LoopExit>,
     non_neg_vars: HashSet<String>,
     arr_len_vars: HashMap<String, String>,
@@ -669,6 +679,32 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                         }
                     }
                     self.b.ins().jump(exit_blk, &[]);
+                    return Ok(true);
+                }
+                IoStmt::Continue => {
+                    let cont_blk = self
+                        .loop_exits
+                        .last()
+                        .ok_or_else(|| EvalError::Jit("continue outside loop".into()))?
+                        .cont_blk;
+                    self.b.ins().jump(cont_blk, &[]);
+                    return Ok(true);
+                }
+                IoStmt::Return { expr } => {
+                    let val = match expr {
+                        Some(e) => self.emit_expr(e)?,
+                        None => self.b.ins().iconst(types::I64, 0),
+                    };
+                    let total_pops: usize = self.loop_exits.iter().map(|l| l.for_tbl_depth).sum();
+                    if total_pops > 0 {
+                        let fptr = self.load_vtable_fn(OFF_FOR_TBL_END);
+                        for _ in 0..total_pops {
+                            self.b
+                                .ins()
+                                .call_indirect(self.sigs.ctx_only_void, fptr, &[self.host_ctx]);
+                        }
+                    }
+                    self.b.ins().jump(self.ret_blk, &[val.into()]);
                     return Ok(true);
                 }
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
@@ -939,6 +975,7 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     self.b.seal_block(body_blk);
                     self.loop_exits.push(LoopExit {
                         exit_blk,
+                        cont_blk: header_blk,
                         for_tbl_depth: 0,
                     });
                     let term = self.emit_stmts(body)?;
@@ -964,6 +1001,7 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
 
                     let header_blk = self.b.create_block();
                     let body_blk = self.b.create_block();
+                    let step_blk = self.b.create_block();
                     let exit_blk = self.b.create_block();
 
                     self.b.ins().jump(header_blk, &[]);
@@ -990,6 +1028,7 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     };
                     self.loop_exits.push(LoopExit {
                         exit_blk,
+                        cont_blk: step_blk,
                         for_tbl_depth: 0,
                     });
                     let term = self.emit_stmts(body)?;
@@ -1001,12 +1040,16 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                         self.non_neg_vars.remove(var);
                     }
                     if !term {
-                        let cur2 = self.b.use_var(iv);
-                        let one = self.b.ins().iconst(types::I64, 1);
-                        let next = self.b.ins().iadd(cur2, one);
-                        self.b.def_var(iv, next);
-                        self.b.ins().jump(header_blk, &[]);
+                        self.b.ins().jump(step_blk, &[]);
                     }
+
+                    self.b.switch_to_block(step_blk);
+                    self.b.seal_block(step_blk);
+                    let cur2 = self.b.use_var(iv);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    let next = self.b.ins().iadd(cur2, one);
+                    self.b.def_var(iv, next);
+                    self.b.ins().jump(header_blk, &[]);
 
                     self.b.seal_block(header_blk);
                     self.b.switch_to_block(exit_blk);
@@ -1042,6 +1085,7 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
 
                     let header_blk = self.b.create_block();
                     let body_blk = self.b.create_block();
+                    let step_blk = self.b.create_block();
                     let normal_end_blk = self.b.create_block();
                     let exit_blk = self.b.create_block();
 
@@ -1064,17 +1108,22 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     // `break` inside this `for_tbl` pops 1 host key-vec frame before jumping to `exit_blk`.
                     self.loop_exits.push(LoopExit {
                         exit_blk,
+                        cont_blk: step_blk,
                         for_tbl_depth: 1,
                     });
                     let term = self.emit_stmts(body)?;
                     self.loop_exits.pop();
                     if !term {
-                        let cur2 = self.b.use_var(idx_var);
-                        let one = self.b.ins().iconst(types::I64, 1);
-                        let next = self.b.ins().iadd(cur2, one);
-                        self.b.def_var(idx_var, next);
-                        self.b.ins().jump(header_blk, &[]);
+                        self.b.ins().jump(step_blk, &[]);
                     }
+
+                    self.b.switch_to_block(step_blk);
+                    self.b.seal_block(step_blk);
+                    let cur2 = self.b.use_var(idx_var);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    let next = self.b.ins().iadd(cur2, one);
+                    self.b.def_var(idx_var, next);
+                    self.b.ins().jump(header_blk, &[]);
 
                     self.b.seal_block(header_blk);
                     self.b.switch_to_block(normal_end_blk);
