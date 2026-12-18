@@ -3585,6 +3585,7 @@ int64_t __ultra_arr_alloc(int64_t elem_size, int64_t count) {
 }
 typedef struct { uint8_t *data; size_t len; size_t cap; uint8_t is_mmap; } UltraBytes;
 typedef struct { int64_t *data; size_t len; size_t cap; } UltraVec;
+typedef struct { uint8_t kind; regex_t rx; uint8_t *lit; size_t lit_len; uint8_t cls[256]; } UltraRegex;
 typedef struct UltraMapSlab { struct UltraMapSlab *next; size_t used; size_t cap; uint8_t data[]; } UltraMapSlab;
 typedef struct { uint8_t *key; size_t klen; uint8_t *val; size_t vlen; int64_t ival; uint64_t hash; size_t vcap; int64_t is_int; } UltraMapEntry;
 typedef struct { UltraMapEntry *entries; size_t elen; size_t ecap; size_t *buckets; size_t bcap; size_t bused; UltraMapSlab *slabs; } UltraMap;
@@ -3630,8 +3631,10 @@ void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
             UltraVec *uv = (UltraVec *)g_bufs[i].raw;
             free(uv->data); free(uv);
         } else if (g_bufs[i].kind == 4) {
-            regex_t *rx = (regex_t *)g_bufs[i].raw;
-            regfree(rx); free(rx);
+            UltraRegex *ur = (UltraRegex *)g_bufs[i].raw;
+            if (ur->kind == 0) regfree(&ur->rx);
+            else if (ur->kind == 1) free(ur->lit);
+            free(ur);
         } else {
             free(g_bufs[i].raw);
         }
@@ -4477,39 +4480,123 @@ int64_t __ultra_env_get(int64_t name_ptr, int64_t name_len) {
     __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, cap, 1);
     return (int64_t)(uintptr_t)ub;
 }
+static int __ultra_re_is_pure_lit(const uint8_t *p, size_t n) {
+    if (n == 0) return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c=='^'||c=='$'||c=='.'||c=='*'||c=='+'||c=='?'||c=='['||c==']'||c=='('||c==')'||c=='{'||c=='}'||c=='|'||c=='\\') return 0;
+    }
+    return 1;
+}
+static int __ultra_re_try_class_plus(const uint8_t *p, size_t n, int icase, uint8_t tbl[256]) {
+    if (n < 4 || p[0] != '[' || p[n - 2] != ']' || p[n - 1] != '+') return 0;
+    const uint8_t *b = p + 1;
+    size_t bl = n - 3;
+    if (bl == 0) return 0;
+    for (size_t k = 0; k < bl; k++) {
+        if (b[k] == '[' || b[k] == ']' || b[k] == '\\') return 0;
+    }
+    int neg = (b[0] == '^');
+    size_t i = neg ? 1 : 0;
+    if (i >= bl) return 0;
+    memset(tbl, 0, 256);
+    while (i < bl) {
+        if (i + 2 < bl && b[i + 1] == '-') {
+            uint8_t lo = b[i], hi = b[i + 2];
+            if (lo > hi) return 0;
+            for (unsigned c = lo; c <= hi; c++) {
+                tbl[c] = 1;
+                if (icase) {
+                    if (c >= 'a' && c <= 'z') tbl[c - 32] = 1;
+                    else if (c >= 'A' && c <= 'Z') tbl[c + 32] = 1;
+                }
+            }
+            i += 3;
+        } else {
+            unsigned c = b[i];
+            tbl[c] = 1;
+            if (icase) {
+                if (c >= 'a' && c <= 'z') tbl[c - 32] = 1;
+                else if (c >= 'A' && c <= 'Z') tbl[c + 32] = 1;
+            }
+            i++;
+        }
+    }
+    if (neg) { for (int k = 0; k < 256; k++) tbl[k] = tbl[k] ? 0 : 1; }
+    return 1;
+}
 int64_t __ultra_re_compile(int64_t pat_ptr, int64_t pat_len, int64_t flags) {
     if (!pat_ptr || pat_len < 0) return 0;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)pat_ptr;
+    size_t n = (size_t)pat_len;
+    UltraRegex *ur = (UltraRegex *)calloc(1, sizeof(UltraRegex));
+    if (!ur) return 0;
+    int is_ere = (flags & 1) != 0;
+    int is_icase = (flags & 2) != 0;
+    if (!is_icase && __ultra_re_is_pure_lit(p, n)) {
+        ur->kind = 1;
+        ur->lit = (uint8_t *)malloc(n);
+        if (!ur->lit) { free(ur); return 0; }
+        memcpy(ur->lit, p, n);
+        ur->lit_len = n;
+        __ultra_arena_push((uint8_t *)ur, (uint8_t *)ur, sizeof(UltraRegex), 4);
+        return (int64_t)(uintptr_t)ur;
+    }
+    if (is_ere && __ultra_re_try_class_plus(p, n, is_icase, ur->cls)) {
+        ur->kind = 2;
+        __ultra_arena_push((uint8_t *)ur, (uint8_t *)ur, sizeof(UltraRegex), 4);
+        return (int64_t)(uintptr_t)ur;
+    }
     char sbuf[256];
-    char *pat = (size_t)pat_len < sizeof(sbuf) ? sbuf : (char *)malloc((size_t)pat_len + 1);
-    if (!pat) return 0;
-    if (pat_len > 0) memcpy(pat, (const void *)(uintptr_t)pat_ptr, (size_t)pat_len);
-    pat[pat_len] = 0;
+    char *pat = n < sizeof(sbuf) ? sbuf : (char *)malloc(n + 1);
+    if (!pat) { free(ur); return 0; }
+    if (n > 0) memcpy(pat, p, n);
+    pat[n] = 0;
     int cflags = 0;
-    if (flags & 1) cflags |= REG_EXTENDED;
-    if (flags & 2) cflags |= REG_ICASE;
+    if (is_ere) cflags |= REG_EXTENDED;
+    if (is_icase) cflags |= REG_ICASE;
     if (flags & 4) cflags |= REG_NEWLINE;
-    regex_t *rx = (regex_t *)malloc(sizeof(regex_t));
-    if (!rx) { if (pat != sbuf) free(pat); return 0; }
-    int rc = regcomp(rx, pat, cflags);
+    int rc = regcomp(&ur->rx, pat, cflags);
     if (pat != sbuf) free(pat);
-    if (rc != 0) { free(rx); return 0; }
-    __ultra_arena_push((uint8_t *)rx, (uint8_t *)rx, sizeof(regex_t), 4);
-    return (int64_t)(uintptr_t)rx;
+    if (rc != 0) { free(ur); return 0; }
+    ur->kind = 0;
+    __ultra_arena_push((uint8_t *)ur, (uint8_t *)ur, sizeof(UltraRegex), 4);
+    return (int64_t)(uintptr_t)ur;
 }
 static int __ultra_re_exec(int64_t re_h, int64_t ptr, int64_t len, regmatch_t *pm) {
     if (!re_h || !ptr || len < 0) return 0;
-    const regex_t *rx = (const regex_t *)(uintptr_t)re_h;
+    const UltraRegex *ur = (const UltraRegex *)(uintptr_t)re_h;
+    if (ur->kind == 1) {
+        if ((size_t)len < ur->lit_len) return 0;
+        const uint8_t *hit = (const uint8_t *)memmem((const void *)(uintptr_t)ptr, (size_t)len, ur->lit, ur->lit_len);
+        if (!hit) return 0;
+        pm->rm_so = (regoff_t)(hit - (const uint8_t *)(uintptr_t)ptr);
+        pm->rm_eo = pm->rm_so + (regoff_t)ur->lit_len;
+        return 1;
+    }
+    if (ur->kind == 2) {
+        const uint8_t *s = (const uint8_t *)(uintptr_t)ptr;
+        const uint8_t *cls = ur->cls;
+        size_t n = (size_t)len, i = 0;
+        while (i < n && !cls[s[i]]) i++;
+        if (i >= n) return 0;
+        size_t j = i + 1;
+        while (j < n && cls[s[j]]) j++;
+        pm->rm_so = (regoff_t)i;
+        pm->rm_eo = (regoff_t)j;
+        return 1;
+    }
 #ifdef REG_STARTEND
     pm->rm_so = 0;
     pm->rm_eo = (regoff_t)len;
-    return regexec(rx, (const char *)(uintptr_t)ptr, 1, pm, REG_STARTEND) == 0;
+    return regexec(&ur->rx, (const char *)(uintptr_t)ptr, 1, pm, REG_STARTEND) == 0;
 #else
     char sbuf[1024];
     char *tmp = (size_t)len < sizeof(sbuf) ? sbuf : (char *)malloc((size_t)len + 1);
     if (!tmp) return 0;
     if (len > 0) memcpy(tmp, (const void *)(uintptr_t)ptr, (size_t)len);
     tmp[len] = 0;
-    int ok = regexec(rx, tmp, 1, pm, 0) == 0;
+    int ok = regexec(&ur->rx, tmp, 1, pm, 0) == 0;
     if (tmp != sbuf) free(tmp);
     return ok;
 #endif

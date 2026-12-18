@@ -2732,11 +2732,18 @@ io make_re () -> i64
 io main ()
   r_num = make_re
   r_ci = re_compile "hello[[:space:]]+world" 3
+  r_lit = re_compile "needle" 1
+  r_neg = re_compile "[^0-9]+" 1
   r_bad = re_compile "[unclosed" 1
 
   m1 = re_match r_num "abc 4291 xyz"
   m2 = re_match r_num "no digits here"
   m3 = re_match r_ci "Say HELLO   WoRLd!"
+  m4 = re_match r_lit "haystack needle end"
+  m5 = re_match r_lit "haystack missing"
+  s_neg = re_find r_neg "123abc456"
+  sn_st = s_neg >> 32
+  sn_ml = s_neg & 0xFFFFFFFF
 
   span = re_find r_num "abc 4291 xyz"
   st = span >> 32
@@ -2750,7 +2757,7 @@ io main ()
   st2 = s2 >> 32
   ml2 = s2 & 0xFFFFFFFF
 
-  ok = (r_num != 0) && (r_ci != 0) && (r_bad == 0) && (m1 == 1) && (m2 == 0) && (m3 == 1) && (st == 4) && (ml == 4) && (miss == -1) && (st2 == 1) && (ml2 == 3)
+  ok = (r_num != 0) && (r_ci != 0) && (r_lit != 0) && (r_neg != 0) && (r_bad == 0) && (m1 == 1) && (m2 == 0) && (m3 == 1) && (m4 == 1) && (m5 == 0) && (sn_st == 3) && (sn_ml == 3) && (st == 4) && (ml == 4) && (miss == -1) && (st2 == 1) && (ml2 == 3)
   out = bytes_new 16
   bytes_push_i64 out ok
   bytes_push_u8 out '\n'

@@ -183,6 +183,25 @@ function refIrcRun(steps: IrcStep[]): { queries: number[] } {
 
 // ---------- Helpers for Compiling & Grading ----------
 
+function compileCRelease(workdir: string): { ok: boolean; bin: string; stderr: string } {
+  const bin = join(workdir, "eval_bin_rel");
+  const res = spawnSync(
+    "clang",
+    [
+      "-O2",
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      join(workdir, "driver.c"),
+      join(workdir, "solution.c"),
+      "-o",
+      bin,
+    ],
+    { encoding: "utf8", timeout: 20_000 },
+  );
+  return { ok: res.status === 0, bin, stderr: res.stderr ?? "" };
+}
+
 function compileC(workdir: string): { ok: boolean; bin: string; stderr: string } {
   const bin = join(workdir, "eval_bin");
   const res = spawnSync(
@@ -886,13 +905,23 @@ int main(void) {
       ].join("\n"),
       gradeC: (workdir) => {
         const comp = compileC(workdir);
-        if (!comp.ok) return { passed: false, testsPassed: 0, testsTotal: 4, execUs: 0, sanitizerError: false, error: comp.stderr };
-        return gradeWordFreqExe(comp.bin, workdir);
+        if (!comp.ok) return { passed: false, testsPassed: 0, testsTotal: 6, execUs: 0, sanitizerError: false, error: comp.stderr };
+        const safeRes = gradeWordFreqExe(comp.bin, workdir);
+        if (!safeRes.passed) return safeRes;
+        // Objective speed check on clean `-O2` binary (no ASan overhead!).
+        const rel = compileCRelease(workdir);
+        if (rel.ok) {
+          const relRes = gradeWordFreqExe(rel.bin, workdir);
+          if (relRes.passed) return { ...safeRes, execUs: relRes.execUs };
+        }
+        return safeRes;
       },
       gradeUltra: (workdir) => {
         const bin = join(workdir, "wf_ultra");
         const bld = spawnSync(ULTRA_BIN, ["build", join(workdir, "solution.ultra"), "-o", bin], { encoding: "utf8", timeout: 15000 });
-        if (bld.status !== 0) return { passed: false, testsPassed: 0, testsTotal: 4, execUs: 0, sanitizerError: false, error: (bld.stderr || bld.stdout).trim().slice(0, 300) };
+        if (bld.status !== 0 || !(bld.stdout ?? "").includes("(aot |")) {
+          return { passed: false, testsPassed: 0, testsTotal: 6, execUs: 0, sanitizerError: false, error: (bld.stderr || bld.stdout).trim().slice(0, 300) };
+        }
         return gradeWordFreqExe(bin, workdir);
       },
     },
@@ -909,18 +938,27 @@ int main(void) {
       cTemplate: '#include "solution.h"\n#include <stdio.h>\nint run_csv_sum(const char *path) { (void)path; return 0; }\n',
       cDriver: '#include "solution.h"\nint main(int argc, char **argv) { if (argc < 2) return 1; return run_csv_sum(argv[1]); }\n',
       ultraSignatureHint: [
-        "Define `io main ()` in `solution.ultra` using `arg_ptr 0` / `arg_len 0`, `file_read`, `mem_find_u8`, `parse_i64`, `map_new`, `bytes_new`, `vec_new`, `mem_cmp`, and `io_write 1 ...` (ZERO `extern` needed!).",
+        "Define `io main ()` in `solution.ultra` using `arg_ptr 0` / `arg_len 0`, `file_read`, `for_lines`, `mem_find_u8`, `parse_i64`, `map_new`, `map_add_i64`, `map_sort`, `bytes_new`, and `io_write 1 ...` (ZERO `extern` needed!).",
         `Test with \`${ULTRA_BIN} build solution.ultra -o test_bin && ./test_bin <file>\` (or \`${ULTRA_BIN} run solution.ultra -- <file>\`).`,
       ].join("\n"),
       gradeC: (workdir) => {
         const comp = compileC(workdir);
-        if (!comp.ok) return { passed: false, testsPassed: 0, testsTotal: 4, execUs: 0, sanitizerError: false, error: comp.stderr };
-        return gradeCsvSumExe(comp.bin, workdir);
+        if (!comp.ok) return { passed: false, testsPassed: 0, testsTotal: 6, execUs: 0, sanitizerError: false, error: comp.stderr };
+        const safeRes = gradeCsvSumExe(comp.bin, workdir);
+        if (!safeRes.passed) return safeRes;
+        const rel = compileCRelease(workdir);
+        if (rel.ok) {
+          const relRes = gradeCsvSumExe(rel.bin, workdir);
+          if (relRes.passed) return { ...safeRes, execUs: relRes.execUs };
+        }
+        return safeRes;
       },
       gradeUltra: (workdir) => {
         const bin = join(workdir, "csv_ultra");
         const bld = spawnSync(ULTRA_BIN, ["build", join(workdir, "solution.ultra"), "-o", bin], { encoding: "utf8", timeout: 15000 });
-        if (bld.status !== 0) return { passed: false, testsPassed: 0, testsTotal: 4, execUs: 0, sanitizerError: false, error: (bld.stderr || bld.stdout).trim().slice(0, 300) };
+        if (bld.status !== 0 || !(bld.stdout ?? "").includes("(aot |")) {
+          return { passed: false, testsPassed: 0, testsTotal: 6, execUs: 0, sanitizerError: false, error: (bld.stderr || bld.stdout).trim().slice(0, 300) };
+        }
         return gradeCsvSumExe(bin, workdir);
       },
     },
@@ -937,8 +975,10 @@ function gradeWordFreqExe(exe: string, workdir: string): GradeResult {
   }
   const cases = [
     "",
+    "12345 !@#$% --- \t\n",
     "Hello, world! HELLO... world? 123 foo_bar Foo\n",
-    "z a b a z z c\n",
+    "z a b a z z c", // no trailing newline!
+    "A a AA aa aAa AaA b B\n",
     bigWords.join(" ") + "\n",
   ];
   let passed = 0, execUs = 0, sanitizerError = false;
@@ -977,6 +1017,8 @@ function gradeCsvSumExe(exe: string, workdir: string): GradeResult {
   const cases = [
     "",
     "b,10\na,-5\nb,25\na,5\nc,0\n",
+    "single,42", // no trailing newline!
+    "k2,-10\nk10,3\nk1,7\nk2,-5\nk10,-3\n", // lexicographical order k1 < k10 < k2, zero & negative totals
     "zebra,100000000000\napple,-99999999999\nzebra,-1\n",
     bigRows.join(""),
   ];
@@ -1222,11 +1264,11 @@ writeFileSync(outFile, JSON.stringify({ model: `${PROVIDER}/${MODEL}`, thinking:
 console.log("\n=== SUMMARY ===");
 console.log(`Model: ${PROVIDER}/${MODEL} (thinking=${THINKING})`);
 console.log(`Saved: ${outFile}\n`);
-console.log("Task             | Arm   | Pass    | OutTok | TotalTok | Lines | Bytes | Turns | Wall(ms)");
-console.log("-----------------+-------+---------+--------+----------+-------+-------+-------+---------");
+console.log("Task             | Arm   | Pass    | OutTok | TotalTok | Lines | Bytes | Turns | Exec(ms) | Wall(ms)");
+console.log("-----------------+-------+---------+--------+----------+-------+-------+-------+----------+---------");
 for (const r of results) {
   console.log(
-    `${r.task.padEnd(16)} | ${r.arm.padEnd(5)} | ${(r.passed ? "PASS" : "FAIL").padEnd(4)} ${String(r.testsPassed).padStart(2)}/${String(r.testsTotal).padEnd(2)} | ${String(r.outputTokens).padStart(6)} | ${String(r.totalTokens).padStart(8)} | ${String(r.codeLines).padStart(5)} | ${String(r.codeBytes).padStart(5)} | ${String(r.turns).padStart(5)} | ${String(r.wallMs).padStart(8)}`,
+    `${r.task.padEnd(16)} | ${r.arm.padEnd(5)} | ${(r.passed ? "PASS" : "FAIL").padEnd(4)} ${String(r.testsPassed).padStart(2)}/${String(r.testsTotal).padEnd(2)} | ${String(r.outputTokens).padStart(6)} | ${String(r.totalTokens).padStart(8)} | ${String(r.codeLines).padStart(5)} | ${String(r.codeBytes).padStart(5)} | ${String(r.turns).padStart(5)} | ${(r.execUs / 1000).toFixed(1).padStart(8)} | ${String(r.wallMs).padStart(8)}`,
   );
 }
 for (const arm of ARMS) {
@@ -1236,8 +1278,9 @@ for (const arm of ARMS) {
   const totSum = sub.reduce((a, b) => a + b.totalTokens, 0);
   const linesSum = sub.reduce((a, b) => a + b.codeLines, 0);
   const bytesSum = sub.reduce((a, b) => a + b.codeBytes, 0);
+  const execSum = sub.reduce((a, b) => a + b.execUs, 0);
   const wallSum = sub.reduce((a, b) => a + b.wallMs, 0);
   console.log(
-    `${`TOTAL (${arm})`.padEnd(16)} | ${arm.padEnd(5)} | ${p}/${sub.length}     | ${String(outSum).padStart(6)} | ${String(totSum).padStart(8)} | ${String(linesSum).padStart(5)} | ${String(bytesSum).padStart(5)} |       | ${String(wallSum).padStart(8)}`,
+    `${`TOTAL (${arm})`.padEnd(16)} | ${arm.padEnd(5)} | ${p}/${sub.length}     | ${String(outSum).padStart(6)} | ${String(totSum).padStart(8)} | ${String(linesSum).padStart(5)} | ${String(bytesSum).padStart(5)} |       | ${(execSum / 1000).toFixed(1).padStart(8)} | ${String(wallSum).padStart(8)}`,
   );
 }

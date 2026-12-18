@@ -666,14 +666,80 @@ unsafe extern "C" {
 }
 
 struct CompiledRegex {
-    inner: Box<PosixRegexBuf>,
+    kind: CompiledRegexKind,
+}
+
+enum CompiledRegexKind {
+    Posix(Box<PosixRegexBuf>),
+    Literal(Vec<u8>),
+    ClassPlus(Box<[u8; 256]>),
 }
 
 impl Drop for CompiledRegex {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        unsafe { regfree(&mut *self.inner) };
+        if let CompiledRegexKind::Posix(ref mut inner) = self.kind {
+            unsafe { regfree(&mut **inner) };
+        }
     }
+}
+
+fn try_parse_fast_class_plus(pat: &[u8], icase: bool) -> Option<[u8; 256]> {
+    // Matches pure `[...]+` (no POSIX `[:...:]`, no trailing metachars, non-empty body).
+    if pat.len() < 4 || pat[0] != b'[' || pat[pat.len() - 2] != b']' || pat[pat.len() - 1] != b'+' {
+        return None;
+    }
+    let body = &pat[1..pat.len() - 2];
+    if body.is_empty() || body.contains(&b'[') || body.contains(&b']') || body.contains(&b'\\') {
+        return None;
+    }
+    let (neg, mut i) = if body[0] == b'^' { (true, 1) } else { (false, 0) };
+    if i >= body.len() {
+        return None;
+    }
+    let mut tbl = [0u8; 256];
+    let mark = |t: &mut [u8; 256], c: u8| {
+        t[c as usize] = 1;
+        if icase {
+            if c.is_ascii_lowercase() {
+                t[(c - 32) as usize] = 1;
+            } else if c.is_ascii_uppercase() {
+                t[(c + 32) as usize] = 1;
+            }
+        }
+    };
+    while i < body.len() {
+        if i + 2 < body.len() && body[i + 1] == b'-' {
+            let lo = body[i];
+            let hi = body[i + 2];
+            if lo > hi {
+                return None;
+            }
+            for c in lo..=hi {
+                mark(&mut tbl, c);
+            }
+            i += 3;
+        } else {
+            mark(&mut tbl, body[i]);
+            i += 1;
+        }
+    }
+    if neg {
+        for b in &mut tbl {
+            *b = if *b == 0 { 1 } else { 0 };
+        }
+    }
+    Some(tbl)
+}
+
+fn is_pure_regex_literal(pat: &[u8]) -> bool {
+    !pat.is_empty()
+        && pat.iter().all(|&b| {
+            !matches!(
+                b,
+                b'^' | b'$' | b'.' | b'*' | b'+' | b'?' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'|' | b'\\'
+            )
+        })
 }
 
 enum UltraMapVal {
@@ -1374,32 +1440,41 @@ pub extern "C" fn ultra_re_compile(pat_ptr: i64, pat_len: i64, flags: i64) -> i6
         return 0;
     }
     let slice = slice_from_raw(pat_ptr, pat_len);
-    let mut cpat = Vec::with_capacity(slice.len() + 1);
-    cpat.extend_from_slice(slice);
-    cpat.push(0);
-    #[cfg(target_os = "macos")]
-    let (f_ere, f_icase, f_nl) = (1i32, 2i32, 8i32);
-    #[cfg(not(target_os = "macos"))]
-    let (f_ere, f_icase, f_nl) = (1i32, 2i32, 4i32);
-    let mut cflags: libc::c_int = 0;
-    if (flags & 1) != 0 {
-        cflags |= f_ere;
-    }
-    if (flags & 2) != 0 {
-        cflags |= f_icase;
-    }
-    if (flags & 4) != 0 {
-        cflags |= f_nl;
-    }
-    let mut inner = Box::new(PosixRegexBuf([0u64; 16]));
-    let rc = unsafe { regcomp(&mut *inner, cpat.as_ptr() as *const libc::c_char, cflags) };
-    if rc != 0 {
-        return 0;
-    }
+    let is_ere = (flags & 1) != 0;
+    let is_icase = (flags & 2) != 0;
+    let kind = if !is_icase && is_pure_regex_literal(slice) {
+        CompiledRegexKind::Literal(slice.to_vec())
+    } else if is_ere && let Some(tbl) = try_parse_fast_class_plus(slice, is_icase) {
+        CompiledRegexKind::ClassPlus(Box::new(tbl))
+    } else {
+        let mut cpat = Vec::with_capacity(slice.len() + 1);
+        cpat.extend_from_slice(slice);
+        cpat.push(0);
+        #[cfg(target_os = "macos")]
+        let (f_ere, f_icase, f_nl) = (1i32, 2i32, 8i32);
+        #[cfg(not(target_os = "macos"))]
+        let (f_ere, f_icase, f_nl) = (1i32, 2i32, 4i32);
+        let mut cflags: libc::c_int = 0;
+        if is_ere {
+            cflags |= f_ere;
+        }
+        if is_icase {
+            cflags |= f_icase;
+        }
+        if (flags & 4) != 0 {
+            cflags |= f_nl;
+        }
+        let mut inner = Box::new(PosixRegexBuf([0u64; 16]));
+        let rc = unsafe { regcomp(&mut *inner, cpat.as_ptr() as *const libc::c_char, cflags) };
+        if rc != 0 {
+            return 0;
+        }
+        CompiledRegexKind::Posix(inner)
+    };
     REGEX_ARENA.with(|a| {
         let mut v = a.borrow_mut();
         let idx = v.len();
-        v.push(Some(CompiledRegex { inner }));
+        v.push(Some(CompiledRegex { kind }));
         (REGEX_HANDLE_TAG | (idx as u64)) as i64
     })
 }
@@ -1414,47 +1489,73 @@ fn re_exec_span(re_h: i64, ptr: i64, len: i64) -> Option<(i64, i64)> {
     REGEX_ARENA.with(|a| {
         let v = a.borrow();
         let cre = v.get(idx)?.as_ref()?;
-        #[cfg(target_os = "macos")]
-        {
-            const REG_STARTEND: libc::c_int = 4;
-            let mut pm = PosixRegMatch {
-                rm_so: 0,
-                rm_eo: slice.len() as i64,
-            };
-            let rc = unsafe {
-                regexec(
-                    &*cre.inner,
-                    slice.as_ptr() as *const libc::c_char,
-                    1,
-                    &mut pm,
-                    REG_STARTEND,
-                )
-            };
-            if rc == 0 {
-                Some((pm.rm_so, pm.rm_eo))
-            } else {
-                None
+        match &cre.kind {
+            CompiledRegexKind::Literal(lit) => {
+                let pos = ultra_mem_find(ptr, len, lit.as_ptr() as i64, lit.len() as i64);
+                if pos >= 0 {
+                    Some((pos, pos + lit.len() as i64))
+                } else {
+                    None
+                }
             }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let mut tmp = Vec::with_capacity(slice.len() + 1);
-            tmp.extend_from_slice(slice);
-            tmp.push(0);
-            let mut pm = PosixRegMatch { rm_so: 0, rm_eo: 0 };
-            let rc = unsafe {
-                regexec(
-                    &*cre.inner,
-                    tmp.as_ptr() as *const libc::c_char,
-                    1,
-                    &mut pm,
-                    0,
-                )
-            };
-            if rc == 0 {
-                Some((i64::from(pm.rm_so), i64::from(pm.rm_eo)))
-            } else {
-                None
+            CompiledRegexKind::ClassPlus(tbl) => {
+                let mut i = 0usize;
+                while i < slice.len() && tbl[slice[i] as usize] == 0 {
+                    i += 1;
+                }
+                if i >= slice.len() {
+                    return None;
+                }
+                let mut j = i + 1;
+                while j < slice.len() && tbl[slice[j] as usize] != 0 {
+                    j += 1;
+                }
+                Some((i as i64, j as i64))
+            }
+            CompiledRegexKind::Posix(inner) => {
+                #[cfg(target_os = "macos")]
+                {
+                    const REG_STARTEND: libc::c_int = 4;
+                    let mut pm = PosixRegMatch {
+                        rm_so: 0,
+                        rm_eo: slice.len() as i64,
+                    };
+                    let rc = unsafe {
+                        regexec(
+                            &**inner,
+                            slice.as_ptr() as *const libc::c_char,
+                            1,
+                            &mut pm,
+                            REG_STARTEND,
+                        )
+                    };
+                    if rc == 0 {
+                        Some((pm.rm_so, pm.rm_eo))
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let mut tmp = Vec::with_capacity(slice.len() + 1);
+                    tmp.extend_from_slice(slice);
+                    tmp.push(0);
+                    let mut pm = PosixRegMatch { rm_so: 0, rm_eo: 0 };
+                    let rc = unsafe {
+                        regexec(
+                            &**inner,
+                            tmp.as_ptr() as *const libc::c_char,
+                            1,
+                            &mut pm,
+                            0,
+                        )
+                    };
+                    if rc == 0 {
+                        Some((i64::from(pm.rm_so), i64::from(pm.rm_eo)))
+                    } else {
+                        None
+                    }
+                }
             }
         }
     })
