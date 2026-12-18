@@ -123,6 +123,48 @@ fn is_scalar_aot_fn(cf: &CheckedFn) -> bool {
     })
 }
 
+const MAX_INLINE_FN_OPS: usize = 48;
+const MAX_INLINE_FN_DEPTH: usize = 4;
+const MAX_INLINE_FN_EXPANDED_OPS: usize = 96;
+
+fn fn_has_cycle(
+    name: &str,
+    checked: &CheckedModule,
+    visiting: &mut HashSet<String>,
+    visited: &mut HashSet<String>,
+) -> bool {
+    if !visiting.insert(name.to_string()) {
+        return true;
+    }
+    if let Some(cf) = checked.get_fn(name) {
+        for op in &cf.def.ops {
+            if let Op::Call { func, .. } = op
+                && !visited.contains(func)
+                && fn_has_cycle(func, checked, visiting, visited)
+            {
+                return true;
+            }
+        }
+    }
+    visiting.remove(name);
+    visited.insert(name.to_string());
+    false
+}
+
+/// Returns `true` iff `cf` is a small, non-recursive pure scalar `fn` eligible for direct
+/// inline Cranelift emission inside AOT `io` bodies.
+fn is_inlineable_aot_fn(cf: &CheckedFn, checked: &CheckedModule) -> bool {
+    cf.def.params.len() <= 6
+        && cf.def.ops.len() <= MAX_INLINE_FN_OPS
+        && is_scalar_aot_fn(cf)
+        && !fn_has_cycle(
+            &cf.def.name,
+            checked,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+        )
+}
+
 fn all_transitive_fns_scalar(cf: &CheckedFn, checked: &CheckedModule) -> bool {
     for op in &cf.def.ops {
         if let Op::Call { func, .. } = op {
@@ -419,11 +461,13 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
     }
 
     // 2b. Sound AOT-time small leaf `io` helper inlining + post-inlining simplification
-    // (constant/copy propagation, algebraic identities, dead-branch elimination) on a cloned
-    // `Vec<IoDef>`. Preserves `checked.module` & `packed` untouched so canonical BLAKE3 hashes
-    // and `ultra pull` roundtrips remain 100% bit-identical.
+    // (constant/copy propagation, algebraic identities, dead-branch elimination) + sound
+    // backward dead-store elimination on a cloned `Vec<IoDef>`. Preserves `checked.module`
+    // & `packed` untouched so canonical BLAKE3 hashes and `ultra pull` roundtrips remain
+    // 100% bit-identical.
     let mut inlined_ios = inline_small_io_calls(&checked.module.ios);
     simplify_ios(&mut inlined_ios);
+    eliminate_dead_pure_stores(&mut inlined_ios);
 
     // 3. Collect & deduplicate all string literals into `.rodata`.
     let mut str_data_ids: HashMap<String, DataId> = HashMap::new();
@@ -1494,6 +1538,7 @@ fn define_aot_io_fn(
     let mut str_gvs = HashMap::new();
     import_io_refs(
         &io_def.body,
+        checked,
         obj,
         &mut ctx.func,
         ext_ids,
@@ -1605,8 +1650,61 @@ fn import_str_arg(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn import_inlined_fn_refs(
+    fname: &str,
+    checked: &CheckedModule,
+    obj: &mut ObjectModule,
+    func: &mut cranelift_codegen::ir::Function,
+    fn_ids: &HashMap<String, FuncId>,
+    const_data_ids: &HashMap<String, (DataId, usize)>,
+    fn_refs: &mut HashMap<String, FuncRef>,
+    const_gvs: &mut HashMap<String, (GlobalValue, usize)>,
+    seen: &mut HashSet<String>,
+) {
+    if !seen.insert(fname.to_string()) {
+        return;
+    }
+    let Some(cf) = checked.get_fn(fname) else {
+        return;
+    };
+    for op in &cf.def.ops {
+        match op {
+            Op::ConstGet { name, .. } | Op::ConstLen { name } => {
+                if !const_gvs.contains_key(name)
+                    && let Some(&(did, len)) = const_data_ids.get(name)
+                {
+                    let gv = obj.declare_data_in_func(did, func);
+                    const_gvs.insert(name.clone(), (gv, len));
+                }
+            }
+            Op::Call { func: sub, .. } => {
+                if !fn_refs.contains_key(sub)
+                    && let Some(&fid) = fn_ids.get(sub)
+                {
+                    let fref = obj.declare_func_in_func(fid, func);
+                    fn_refs.insert(sub.clone(), fref);
+                }
+                import_inlined_fn_refs(
+                    sub,
+                    checked,
+                    obj,
+                    func,
+                    fn_ids,
+                    const_data_ids,
+                    fn_refs,
+                    const_gvs,
+                    seen,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn import_io_refs(
     stmts: &[IoStmt],
+    checked: &CheckedModule,
     obj: &mut ObjectModule,
     func: &mut cranelift_codegen::ir::Function,
     ext_ids: &HashMap<String, (FuncId, Vec<FfiTy>, FfiTy)>,
@@ -1651,7 +1749,22 @@ fn import_io_refs(
                     for a in args {
                         import_str_arg(a, obj, func, str_data_ids, str_gvs);
                     }
-                    if !fn_refs.contains_key(fname) {
+                    if checked
+                        .get_fn(fname)
+                        .is_some_and(|cf| cf.def.params.len() == args.len() && is_inlineable_aot_fn(cf, checked))
+                    {
+                        import_inlined_fn_refs(
+                            fname,
+                            checked,
+                            obj,
+                            func,
+                            fn_ids,
+                            const_data_ids,
+                            fn_refs,
+                            const_gvs,
+                            &mut HashSet::new(),
+                        );
+                    } else if !fn_refs.contains_key(fname) {
                         let fref = obj.declare_func_in_func(fn_ids[fname], func);
                         fn_refs.insert(fname.clone(), fref);
                     }
@@ -2049,6 +2162,7 @@ fn import_io_refs(
                 import_str_arg(cond, obj, func, str_data_ids, str_gvs);
                 import_io_refs(
                     body,
+                    checked,
                     obj,
                     func,
                     ext_ids,
@@ -2066,6 +2180,7 @@ fn import_io_refs(
                 );
                 import_io_refs(
                     else_body,
+                    checked,
                     obj,
                     func,
                     ext_ids,
@@ -2086,6 +2201,7 @@ fn import_io_refs(
                 import_str_arg(cond, obj, func, str_data_ids, str_gvs);
                 import_io_refs(
                     body,
+                    checked,
                     obj,
                     func,
                     ext_ids,
@@ -2109,6 +2225,7 @@ fn import_io_refs(
                 import_str_arg(end, obj, func, str_data_ids, str_gvs);
                 import_io_refs(
                     body,
+                    checked,
                     obj,
                     func,
                     ext_ids,
@@ -2127,6 +2244,7 @@ fn import_io_refs(
             }
             IoStmt::ForTbl { body, .. } => import_io_refs(
                 body,
+                checked,
                 obj,
                 func,
                 ext_ids,
@@ -2145,6 +2263,7 @@ fn import_io_refs(
             IoStmt::Return { expr: Some(expr) } => {
                 import_io_refs(
                     &[IoStmt::Expr(expr.clone())],
+                    checked,
                     obj,
                     func,
                     ext_ids,
@@ -3472,10 +3591,18 @@ impl AotIoCtx<'_, '_> {
                 Ok(res)
             }
             IoExpr::FnCall { func, args } => {
-                let fref = self.fn_refs[func];
                 let av: Vec<ClVal> = args.iter().map(|a| self.eval_arg(a)).collect();
-                let inst = self.b.ins().call(fref, &av);
-                Ok(self.b.inst_results(inst)[0])
+                if let Some(cf) = self.checked.get_fn(func)
+                    && cf.def.params.len() == av.len()
+                    && is_inlineable_aot_fn(cf, self.checked)
+                {
+                    let mut budget = MAX_INLINE_FN_EXPANDED_OPS;
+                    self.emit_inline_fn_call(cf, av, 0, &mut budget)
+                } else {
+                    let fref = self.fn_refs[func];
+                    let inst = self.b.ins().call(fref, &av);
+                    Ok(self.b.inst_results(inst)[0])
+                }
             }
             IoExpr::IoCall { func, args } => {
                 let fref = self.io_refs[func];
@@ -4187,6 +4314,102 @@ impl AotIoCtx<'_, '_> {
             }
             IoExpr::HotswapPoll => Ok(self.b.ins().iconst(types::I64, 0)),
         }
+    }
+
+    /// Emits a small, non-recursive pure scalar `fn` directly inline inside an AOT `io` body,
+    /// eliminating C-ABI call/ret overhead and register spills across tight loops while letting
+    /// Cranelift fold constants and CSE across the call boundary.
+    fn emit_inline_fn_call(
+        &mut self,
+        cf: &CheckedFn,
+        arg_vals: Vec<ClVal>,
+        depth: usize,
+        remaining_ops: &mut usize,
+    ) -> Result<ClVal, EvalError> {
+        *remaining_ops = remaining_ops.saturating_sub(cf.def.ops.len());
+        let mut vals: Vec<ClVal> = Vec::with_capacity(arg_vals.len() + cf.def.ops.len());
+        vals.extend(arg_vals);
+        for op in &cf.def.ops {
+            let v = match op {
+                Op::Id(a) => match *a {
+                    Arg::Ref(i) => vals[i.0 as usize],
+                    Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                },
+                Op::Bin { op, a, b: b_arg } => {
+                    let va = match *a {
+                        Arg::Ref(i) => vals[i.0 as usize],
+                        Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                    };
+                    let vb = match *b_arg {
+                        Arg::Ref(i) => vals[i.0 as usize],
+                        Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                    };
+                    emit_cl_bin(self.b, *op, va, vb)
+                }
+                Op::Un { op, a } => {
+                    let va = match *a {
+                        Arg::Ref(i) => vals[i.0 as usize],
+                        Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                    };
+                    emit_cl_un(self.b, *op, va)
+                }
+                Op::Sel { cond, t, f } => {
+                    let vc = match *cond {
+                        Arg::Ref(i) => vals[i.0 as usize],
+                        Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                    };
+                    let vt = match *t {
+                        Arg::Ref(i) => vals[i.0 as usize],
+                        Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                    };
+                    let vf = match *f {
+                        Arg::Ref(i) => vals[i.0 as usize],
+                        Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                    };
+                    let z = self.b.ins().iconst(types::I64, 0);
+                    let nz = self.b.ins().icmp(IntCC::NotEqual, vc, z);
+                    self.b.ins().select(nz, vt, vf)
+                }
+                Op::Call { func, args } => {
+                    let av: Vec<ClVal> = args
+                        .iter()
+                        .map(|a| match *a {
+                            Arg::Ref(i) => vals[i.0 as usize],
+                            Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                        })
+                        .collect();
+                    if depth < MAX_INLINE_FN_DEPTH
+                        && let Some(sub) = self.checked.get_fn(func)
+                        && sub.def.params.len() == av.len()
+                        && sub.def.ops.len() <= *remaining_ops
+                        && is_inlineable_aot_fn(sub, self.checked)
+                    {
+                        self.emit_inline_fn_call(sub, av, depth + 1, remaining_ops)?
+                    } else {
+                        let inst = self.b.ins().call(self.fn_refs[func], &av);
+                        self.b.inst_results(inst)[0]
+                    }
+                }
+                Op::ConstGet { name, idx } => {
+                    let iv = match *idx {
+                        Arg::Ref(i) => vals[i.0 as usize],
+                        Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                    };
+                    let (gv, len) = self.const_gvs[name];
+                    emit_aot_const_get(self.b, self.ptr_ty, gv, len, iv)
+                }
+                Op::ConstLen { name } => {
+                    let (_, len) = self.const_gvs[name];
+                    self.b.ins().iconst(types::I64, len as i64)
+                }
+                _ => return Err(EvalError::Jit("non-scalar op in inline AOT fn".into())),
+            };
+            vals.push(v);
+        }
+        Ok(vals
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.b.ins().iconst(types::I64, 0)))
     }
 
     /// Inline load `(len = [h + 8], data = [h + 0])` (or `(0, 0)` if `h == 0`) in one null check.
@@ -7664,7 +7887,7 @@ fn emit_c_tx(
                 let rg = &s.regs[ri].range;
                 let _ = writeln!(
                     c,
-                    "    int64_t {dst} = u_clamp({}, {}LL, {}LL); g_st.regs[{ri}] = {dst};",
+                    "    g_st.regs[{ri}] = u_clamp({}, {}LL, {}LL); int64_t {dst} = 1LL;",
                     arg_s(val),
                     rg.lo(),
                     rg.hi()
@@ -7746,7 +7969,7 @@ fn emit_c_tx(
                     .collect();
                 let _ = writeln!(
                     c,
-                    "    int64_t {dst} = 0; int _ex_{oi} = 0; for (int64_t _k = 0; _k < g_st.r{ri}_cnt; _k++) {{ if ({}) {{ _ex_{oi} = 1; break; }} }}",
+                    "    int64_t {dst} = 0; int _ex_{oi} = 0; for (int64_t _k = 0; _k < g_st.r{ri}_cnt; _k++) {{ if ({}) {{ _ex_{oi} = 1; {dst} = 1; break; }} }}",
                     conds.join(" && ")
                 );
                 let _ = writeln!(c, "    if (!_ex_{oi} && g_st.r{ri}_cnt < {cap}) {{");
@@ -7823,7 +8046,7 @@ fn emit_c_tx(
                 );
             }
             TxOp::Emit { .. } => {
-                let _ = writeln!(c, "    int64_t {dst} = 0;");
+                let _ = writeln!(c, "    int64_t {dst} = 1LL;");
             }
             TxOp::CallFn { func, args } => {
                 let fi = checked
@@ -7853,7 +8076,14 @@ fn emit_c_tx(
             }
         }
     }
-    let _ = writeln!(c, "    return 1;\n}}");
+    let ret_expr = if !tx.ops.is_empty() {
+        format!("v{}", base + tx.ops.len() - 1)
+    } else if base > 0 {
+        format!("v{}", base - 1)
+    } else {
+        "0LL".to_string()
+    };
+    let _ = writeln!(c, "    return {ret_expr};\n}}");
 }
 
 // Keep `is_inlinable_scalar` imported without unused warning if needed later.
@@ -10088,6 +10318,469 @@ pub(crate) fn simplify_ios(ios: &mut [IoDef]) {
     }
 }
 
+/// Conservative purity predicate for `IoExpr`: returns `true` ONLY for expressions with zero
+/// side effects and zero possibility of trapping (never calls, allocations, writes, raw pointer
+/// reads, or I/O).
+fn is_pure_io_expr(expr: &IoExpr) -> bool {
+    matches!(
+        expr,
+        IoExpr::Val(_)
+            | IoExpr::Bin { .. }
+            | IoExpr::Un { .. }
+            | IoExpr::Sel { .. }
+            | IoExpr::RegGet { .. }
+            | IoExpr::TblCount { .. }
+            | IoExpr::RelCount { .. }
+            | IoExpr::ArgCount
+            | IoExpr::ConstGet { .. }
+            | IoExpr::ConstLen { .. }
+            | IoExpr::ArrLen { .. }
+            | IoExpr::BytesLen { .. }
+            | IoExpr::BytesPtr { .. }
+            | IoExpr::VecLen { .. }
+            | IoExpr::VecPtr { .. }
+            | IoExpr::MapLen { .. }
+    )
+}
+
+#[inline]
+fn add_arg_use(arg: &IoArg, live: &mut HashSet<String>) {
+    if let IoArg::Var(v) = arg {
+        live.insert(v.clone());
+    }
+}
+
+#[inline]
+fn add_expr_uses(expr: &IoExpr, live: &mut HashSet<String>) {
+    visit_io_expr_args_ref(expr, &mut |a| add_arg_use(a, live));
+}
+
+fn add_side_effect_stmt_uses(stmt: &IoStmt, live: &mut HashSet<String>) {
+    match stmt {
+        IoStmt::BufSetI32 { buf, offset, val }
+        | IoStmt::BufSetI64 { buf, offset, val }
+        | IoStmt::BufSetU8 { buf, offset, val } => {
+            add_arg_use(buf, live);
+            add_arg_use(offset, live);
+            add_arg_use(val, live);
+        }
+        IoStmt::PtrWriteU8 { ptr, offset, val }
+        | IoStmt::PtrWriteI32 { ptr, offset, val }
+        | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+            add_arg_use(ptr, live);
+            add_arg_use(offset, live);
+            add_arg_use(val, live);
+        }
+        IoStmt::ArrSet { arr, idx, val, .. } => {
+            add_arg_use(arr, live);
+            add_arg_use(idx, live);
+            add_arg_use(val, live);
+        }
+        IoStmt::MemCopy { dst, src, len } => {
+            add_arg_use(dst, live);
+            add_arg_use(src, live);
+            add_arg_use(len, live);
+        }
+        IoStmt::MemSet { dst, byte, len } => {
+            add_arg_use(dst, live);
+            add_arg_use(byte, live);
+            add_arg_use(len, live);
+        }
+        IoStmt::BytesPush { buf, ptr, len } => {
+            add_arg_use(buf, live);
+            add_arg_use(ptr, live);
+            add_arg_use(len, live);
+        }
+        IoStmt::BytesPushU8 { buf, byte } => {
+            add_arg_use(buf, live);
+            add_arg_use(byte, live);
+        }
+        IoStmt::BytesPushI64 { buf, val } => {
+            add_arg_use(buf, live);
+            add_arg_use(val, live);
+        }
+        IoStmt::BytesClear { buf } => add_arg_use(buf, live),
+        IoStmt::BytesSet { buf, idx, byte } => {
+            add_arg_use(buf, live);
+            add_arg_use(idx, live);
+            add_arg_use(byte, live);
+        }
+        IoStmt::MapSet {
+            map,
+            kptr,
+            klen,
+            vptr,
+            vlen,
+        } => {
+            add_arg_use(map, live);
+            add_arg_use(kptr, live);
+            add_arg_use(klen, live);
+            add_arg_use(vptr, live);
+            add_arg_use(vlen, live);
+        }
+        IoStmt::MapSetI64 {
+            map,
+            kptr,
+            klen,
+            val,
+        } => {
+            add_arg_use(map, live);
+            add_arg_use(kptr, live);
+            add_arg_use(klen, live);
+            add_arg_use(val, live);
+        }
+        IoStmt::MapClear { map } => add_arg_use(map, live),
+        IoStmt::MapSort { map, mode } => {
+            add_arg_use(map, live);
+            add_arg_use(mode, live);
+        }
+        IoStmt::VecPush { vec, val } => {
+            add_arg_use(vec, live);
+            add_arg_use(val, live);
+        }
+        IoStmt::VecSet { vec, idx, val } => {
+            add_arg_use(vec, live);
+            add_arg_use(idx, live);
+            add_arg_use(val, live);
+        }
+        IoStmt::VecClear { vec } | IoStmt::VecSort { vec } => add_arg_use(vec, live),
+        IoStmt::VecTrunc { vec, new_len } => {
+            add_arg_use(vec, live);
+            add_arg_use(new_len, live);
+        }
+        IoStmt::Let { .. }
+        | IoStmt::Set { .. }
+        | IoStmt::Expr(_)
+        | IoStmt::If { .. }
+        | IoStmt::While { .. }
+        | IoStmt::ForRange { .. }
+        | IoStmt::ForTbl { .. }
+        | IoStmt::Break
+        | IoStmt::Continue
+        | IoStmt::Return { .. }
+        | IoStmt::Exit { .. } => {}
+    }
+}
+
+/// Monotone backward liveness transfer function for loop bodies (`need_tail = false`).
+/// Used inside Kleene fixed-point iteration for `While`, `ForRange`, and `ForTbl`.
+fn liveness_only_stmts(
+    stmts: &[IoStmt],
+    live_after: &HashSet<String>,
+    break_live: &HashSet<String>,
+    cont_live: &HashSet<String>,
+) -> HashSet<String> {
+    let mut live = live_after.clone();
+    for stmt in stmts.iter().rev() {
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                if !live.contains(name) && is_pure_io_expr(expr) {
+                    continue;
+                }
+                live.remove(name);
+                add_expr_uses(expr, &mut live);
+            }
+            IoStmt::Expr(expr) => add_expr_uses(expr, &mut live),
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
+                let mut combined = liveness_only_stmts(body, &live, break_live, cont_live);
+                combined.extend(liveness_only_stmts(else_body, &live, break_live, cont_live));
+                add_arg_use(cond, &mut combined);
+                live = combined;
+            }
+            IoStmt::While { cond, body } => {
+                let exit_live = live;
+                let mut hdr_live = exit_live.clone();
+                add_arg_use(cond, &mut hdr_live);
+                loop {
+                    let body_in = liveness_only_stmts(body, &hdr_live, &exit_live, &hdr_live);
+                    let mut next = exit_live.clone();
+                    add_arg_use(cond, &mut next);
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
+                live = hdr_live;
+            }
+            IoStmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                let exit_live = live;
+                let mut hdr_live = exit_live.clone();
+                hdr_live.insert(var.clone());
+                loop {
+                    let body_in = liveness_only_stmts(body, &hdr_live, &exit_live, &hdr_live);
+                    let mut next = exit_live.clone();
+                    next.insert(var.clone());
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
+                hdr_live.remove(var);
+                add_arg_use(start, &mut hdr_live);
+                add_arg_use(end, &mut hdr_live);
+                live = hdr_live;
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                let exit_live = live;
+                let mut hdr_live = exit_live.clone();
+                loop {
+                    let mut body_in = liveness_only_stmts(body, &hdr_live, &exit_live, &hdr_live);
+                    body_in.remove(id_var);
+                    let mut next = exit_live.clone();
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
+                live = hdr_live;
+            }
+            IoStmt::Break => live = break_live.clone(),
+            IoStmt::Continue => live = cont_live.clone(),
+            IoStmt::Return { expr } => {
+                live.clear();
+                if let Some(e) = expr {
+                    add_expr_uses(e, &mut live);
+                }
+            }
+            IoStmt::Exit { code } => {
+                live.clear();
+                add_arg_use(code, &mut live);
+            }
+            other => add_side_effect_stmt_uses(other, &mut live),
+        }
+    }
+    live
+}
+
+/// Sound backward liveness analysis and dead pure store elimination over `stmts`.
+/// Preserves tail-value semantics (`need_tail`), all side-effectful statements, all branch-used
+/// variables, and all loop-carried variables (including `break`/`continue` targets via fixed-point
+/// iteration).
+fn elim_dead_pure_stmts(
+    stmts: Vec<IoStmt>,
+    live_after: &HashSet<String>,
+    break_live: &HashSet<String>,
+    cont_live: &HashSet<String>,
+    need_tail: bool,
+    eliminated: &mut usize,
+) -> (Vec<IoStmt>, HashSet<String>) {
+    let total = stmts.len();
+    let mut live = live_after.clone();
+    let mut rev_out = Vec::with_capacity(total);
+    for (idx, stmt) in stmts.into_iter().enumerate().rev() {
+        let stmt_need_tail = need_tail && idx + 1 == total;
+        match stmt {
+            IoStmt::Let { name, expr } => {
+                if !stmt_need_tail && !live.contains(&name) && is_pure_io_expr(&expr) {
+                    *eliminated += 1;
+                    continue;
+                }
+                live.remove(&name);
+                add_expr_uses(&expr, &mut live);
+                rev_out.push(IoStmt::Let { name, expr });
+            }
+            IoStmt::Set { name, expr } => {
+                if !stmt_need_tail && !live.contains(&name) && is_pure_io_expr(&expr) {
+                    *eliminated += 1;
+                    continue;
+                }
+                live.remove(&name);
+                add_expr_uses(&expr, &mut live);
+                rev_out.push(IoStmt::Set { name, expr });
+            }
+            IoStmt::Expr(expr) => {
+                add_expr_uses(&expr, &mut live);
+                rev_out.push(IoStmt::Expr(expr));
+            }
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
+                let (new_body, mut combined) = elim_dead_pure_stmts(
+                    body,
+                    &live,
+                    break_live,
+                    cont_live,
+                    stmt_need_tail,
+                    eliminated,
+                );
+                let (new_else, else_live) = elim_dead_pure_stmts(
+                    else_body,
+                    &live,
+                    break_live,
+                    cont_live,
+                    stmt_need_tail,
+                    eliminated,
+                );
+                combined.extend(else_live);
+                add_arg_use(&cond, &mut combined);
+                live = combined;
+                rev_out.push(IoStmt::If {
+                    cond,
+                    body: new_body,
+                    else_body: new_else,
+                });
+            }
+            IoStmt::While { cond, body } => {
+                let exit_live = live;
+                let mut hdr_live = exit_live.clone();
+                add_arg_use(&cond, &mut hdr_live);
+                loop {
+                    let body_in = liveness_only_stmts(&body, &hdr_live, &exit_live, &hdr_live);
+                    let mut next = exit_live.clone();
+                    add_arg_use(&cond, &mut next);
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
+                let (new_body, _) = elim_dead_pure_stmts(
+                    body,
+                    &hdr_live,
+                    &exit_live,
+                    &hdr_live,
+                    false,
+                    eliminated,
+                );
+                live = hdr_live;
+                rev_out.push(IoStmt::While {
+                    cond,
+                    body: new_body,
+                });
+            }
+            IoStmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                let exit_live = live;
+                let mut hdr_live = exit_live.clone();
+                hdr_live.insert(var.clone());
+                loop {
+                    let body_in = liveness_only_stmts(&body, &hdr_live, &exit_live, &hdr_live);
+                    let mut next = exit_live.clone();
+                    next.insert(var.clone());
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
+                let (new_body, _) = elim_dead_pure_stmts(
+                    body,
+                    &hdr_live,
+                    &exit_live,
+                    &hdr_live,
+                    false,
+                    eliminated,
+                );
+                hdr_live.remove(&var);
+                add_arg_use(&start, &mut hdr_live);
+                add_arg_use(&end, &mut hdr_live);
+                live = hdr_live;
+                rev_out.push(IoStmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body: new_body,
+                });
+            }
+            IoStmt::ForTbl {
+                table,
+                id_var,
+                body,
+            } => {
+                let exit_live = live;
+                let mut hdr_live = exit_live.clone();
+                loop {
+                    let mut body_in = liveness_only_stmts(&body, &hdr_live, &exit_live, &hdr_live);
+                    body_in.remove(&id_var);
+                    let mut next = exit_live.clone();
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
+                let (new_body, _) = elim_dead_pure_stmts(
+                    body,
+                    &hdr_live,
+                    &exit_live,
+                    &hdr_live,
+                    false,
+                    eliminated,
+                );
+                live = hdr_live;
+                rev_out.push(IoStmt::ForTbl {
+                    table,
+                    id_var,
+                    body: new_body,
+                });
+            }
+            IoStmt::Break => {
+                live = break_live.clone();
+                rev_out.push(IoStmt::Break);
+            }
+            IoStmt::Continue => {
+                live = cont_live.clone();
+                rev_out.push(IoStmt::Continue);
+            }
+            IoStmt::Return { expr } => {
+                live.clear();
+                if let Some(ref e) = expr {
+                    add_expr_uses(e, &mut live);
+                }
+                rev_out.push(IoStmt::Return { expr });
+            }
+            IoStmt::Exit { code } => {
+                live.clear();
+                add_arg_use(&code, &mut live);
+                rev_out.push(IoStmt::Exit { code });
+            }
+            other => {
+                add_side_effect_stmt_uses(&other, &mut live);
+                rev_out.push(other);
+            }
+        }
+    }
+    rev_out.reverse();
+    (rev_out, live)
+}
+
+/// Eliminates dead pure `Let`/`Set` stores across every `IoDef` in `ios` using sound backward
+/// liveness analysis, returning the total number of eliminated dead pure stores.
+pub(crate) fn eliminate_dead_pure_stores_with_stats(ios: &mut [IoDef]) -> usize {
+    let empty = HashSet::new();
+    let mut eliminated = 0usize;
+    for io in ios.iter_mut() {
+        let body = std::mem::take(&mut io.body);
+        let (new_body, _) =
+            elim_dead_pure_stmts(body, &empty, &empty, &empty, true, &mut eliminated);
+        io.body = new_body;
+    }
+    eliminated
+}
+
+/// Runs sound backward dead pure store elimination on every `IoDef` in `ios`.
+pub(crate) fn eliminate_dead_pure_stores(ios: &mut [IoDef]) {
+    let _ = eliminate_dead_pure_stores_with_stats(ios);
+}
+
 /// Matches `Bin(Lt, Var(idx), Var(len))` or `Bin(Gt, Var(len), Var(idx))`.
 fn match_lt_vars(expr: &IoExpr) -> Option<(&str, &str)> {
     match expr {
@@ -10994,5 +11687,355 @@ io main ()
             "expected exit code 0, got {:?}",
             status.code()
         );
+    }
+
+    #[test]
+    fn eliminate_dead_pure_stores_strips_inlined_temps_and_preserves_soundness() {
+        // 1. Verify dead inlined parameter stores (`__inl_*_pn = 4`, `__inl_*_pp = "GET "`)
+        //    are eliminated after `inline_small_io_calls` + `simplify_ios`.
+        let inline_src = r#"
+io str_starts_with (p, n, pp, pn)
+  if pn == 0
+    return 1
+  end
+  if pn < 0 || n < pn || p == 0 || pp == 0
+    return 0
+  end
+  return mem_eq p pp pn
+
+io main ()
+  b = bytes_new 16
+  bytes_push b "GET /index.html" 15
+  p = bytes_ptr b
+  n = bytes_len b
+  unused_pure = n + 100
+  unused_chain = unused_pure * 2
+  r = str_starts_with p n "GET " 4
+  r
+"#;
+        let ios = parse_ios(inline_src);
+        let (mut inlined, sites) = inline_small_io_calls_with_stats(&ios);
+        assert_eq!(sites, 1);
+        simplify_ios(&mut inlined);
+        let before_stmts = count_io_stmts(&inlined.iter().find(|i| i.name == "main").unwrap().body);
+        let dropped = eliminate_dead_pure_stores_with_stats(&mut inlined);
+        let after_stmts = count_io_stmts(&inlined.iter().find(|i| i.name == "main").unwrap().body);
+        assert!(
+            dropped >= 4,
+            "expected >= 4 dead pure stores dropped (inlined params + unused chain), got {dropped}"
+        );
+        assert_eq!(before_stmts - after_stmts, dropped);
+
+        // 2. Verify soundness across loops (while, for, break, continue), branches, tail
+        //    assignments, and side-effectful unused lets — both IR-level and native AOT execution.
+        let sound_src = r#"
+io tail_let_fn (x)
+  dead1 = x + 1
+  dead2 = dead1 * 3
+  res = x * 7 + 5
+
+io tail_if_let_fn (c, x)
+  dead0 = x + 99
+  if c != 0
+    dead_t = x * 2
+    t = x + 10
+  else
+    dead_e = x * 3
+    e = x + 20
+  end
+
+io side_effect_bump (v:vec)
+  vec_push v 77
+  999
+
+io loop_and_branch_soundness ()
+  # Loop-carried accumulator + step variable across while
+  i = 0
+  acc = 0
+  step = 1
+  while i < 5
+    dead_in_loop = acc + step
+    acc = acc + step
+    step = step + 1
+    i = i + 1
+  end
+  # acc = 1+2+3+4+5 = 15
+
+  # Break preserving variable written before break
+  found = -1
+  j = 0
+  while j < 10
+    if j == 6
+      found = j * 10
+      break
+    end
+    j = j + 1
+  end
+  # found = 60
+
+  # Continue preserving loop-carried state
+  csum = 0
+  k = 0
+  while k < 6
+    k = k + 1
+    if k == 3
+      continue
+    end
+    csum = csum + k
+  end
+  # csum = 1+2+4+5+6 = 18
+
+  # ForRange with loop-carried sum
+  fsum = 0
+  for m in 0..5
+    fsum = fsum + m
+  end
+  # fsum = 10
+
+  # Branch: variable defined before if, overwritten in only one branch
+  bval = 100
+  if acc == 0
+    bval = 999
+  end
+  # bval = 100
+
+  # Side-effectful unused Let must NOT be eliminated!
+  v = vec_new 4
+  unused_ret = side_effect_bump v
+  vlen = vec_len v
+  v0 = v[0]
+
+  # Total: 15 + 60 + 18 + 10 + 100 + 1 + 77 = 281
+  acc + found + csum + fsum + bval + vlen + v0
+
+io main ()
+  ok = 0
+  if (tail_let_fn 4) != 33; ok = 1; end
+  if (tail_if_let_fn 1 5) != 15; ok = 2; end
+  if (tail_if_let_fn 0 5) != 25; ok = 3; end
+  if (loop_and_branch_soundness) != 281; ok = 4; end
+  exit ok
+"#;
+        // Verify tail_let_fn dropped `dead1` and `dead2` while preserving tail `res`.
+        let mut sound_ios = parse_ios(sound_src);
+        simplify_ios(&mut sound_ios);
+        let dropped2 = eliminate_dead_pure_stores_with_stats(&mut sound_ios);
+        assert!(dropped2 >= 5, "expected dead stores dropped, got {dropped2}");
+        let tail_fn = sound_ios.iter().find(|i| i.name == "tail_let_fn").unwrap();
+        assert_eq!(
+            tail_fn.body.len(),
+            2,
+            "tail_let_fn should drop dead1 & dead2 and keep only the 2 statements of `res = x * 7 + 5`"
+        );
+        assert!(
+            !tail_fn.body.iter().any(|s| matches!(
+                s,
+                IoStmt::Let { name, .. } | IoStmt::Set { name, .. }
+                    if name == "dead1" || name == "dead2"
+            )),
+            "dead1 and dead2 must be eliminated"
+        );
+
+        // Compile & execute natively via AOT!
+        let m = ultra_ir::parse_module(sound_src).expect("parse sound_src");
+        let checked = ultra_check::check_module(m).expect("check sound_src");
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v040_dse_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT executable");
+        let status = Command::new(&tmp).status().expect("run AOT executable");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "expected exit code 0, got {:?}",
+            status.code()
+        );
+    }
+
+    #[test]
+    fn aot_inline_pure_fn_call_matches_jit_and_handles_nested_const_select_bitwise() {
+        let src = r#"
+const WEIGHTS = [3, 7, 11, 19, 29]
+
+fn clamp (x:i64, lo:i64, hi:i64) -> i64
+  c0 = lt x lo
+  v0 = sel c0 lo x
+  c1 = gt v0 hi
+  sel c1 hi v0
+
+fn mix64 (x:i64) -> i64
+  s0 = shr x 16
+  x1 = xor x s0
+  m0 = mul x1 1103515245
+  s1 = shr m0 13
+  x2 = xor m0 s1
+  and x2 2147483647
+
+fn nested_weighted_mix (x:i64, idx:i64) -> i64
+  m = call mix64 x
+  w = const_get WEIGHTS idx
+  n = const_len WEIGHTS
+  c = call clamp m 0 100000
+  s = add c w
+  mul s n
+
+fn arith_edge (a:i64, b:i64) -> i64
+  q = divz a b
+  d = max b 1
+  r = rem a d
+  nq = neg q
+  aq = abs nq
+  lo = min a b
+  hi = max a b
+  s1 = add aq r
+  s2 = add s1 lo
+  add s2 hi
+
+# Large fn (> 48 ops) to verify clean fallback to non-inlined `__ultra_fn_*` call
+fn big_fn (x:i64) -> i64
+  v = add x 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  v = add v 1
+  add v 1
+
+io main ()
+  out = bytes_new 256
+  c1 = clamp -5 0 100
+  c2 = clamp 42 0 100
+  c3 = clamp 500 0 100
+  m1 = mix64 123456789
+  n1 = nested_weighted_mix 98765 2
+  n2 = nested_weighted_mix 12345 99
+  a1 = arith_edge 47 5
+  a2 = arith_edge 47 0
+  bf = big_fn 10
+
+  # Tight loop exercising inlined mix64 + clamp
+  acc = 0
+  for i in 0..1000
+    v = mix64 i
+    w = clamp v 0 9999
+    acc = acc + w
+  end
+
+  bytes_push_i64 out c1; bytes_push_u8 out 10
+  bytes_push_i64 out c2; bytes_push_u8 out 10
+  bytes_push_i64 out c3; bytes_push_u8 out 10
+  bytes_push_i64 out m1; bytes_push_u8 out 10
+  bytes_push_i64 out n1; bytes_push_u8 out 10
+  bytes_push_i64 out n2; bytes_push_u8 out 10
+  bytes_push_i64 out a1; bytes_push_u8 out 10
+  bytes_push_i64 out a2; bytes_push_u8 out 10
+  bytes_push_i64 out bf; bytes_push_u8 out 10
+  bytes_push_i64 out acc; bytes_push_u8 out 10
+  p = bytes_ptr out
+  n = bytes_len out
+  io_write 1 p n
+  0
+"#;
+        let m = ultra_ir::parse_module(src).expect("parse module");
+        let checked = ultra_check::check_module(m).expect("check module");
+
+        // Verify eligibility predicate directly: small fns inline, big_fn (>48 ops) falls back.
+        assert!(is_inlineable_aot_fn(checked.get_fn("clamp").unwrap(), &checked));
+        assert!(is_inlineable_aot_fn(checked.get_fn("mix64").unwrap(), &checked));
+        assert!(is_inlineable_aot_fn(
+            checked.get_fn("nested_weighted_mix").unwrap(),
+            &checked
+        ));
+        assert!(!is_inlineable_aot_fn(checked.get_fn("big_fn").unwrap(), &checked));
+
+        // Compute exact reference values via Cranelift JIT!
+        let mut jit = crate::UltraJit::new().expect("new jit");
+        jit.compile_module(&checked).expect("compile jit");
+        let run_jit = |name: &str, args: &[i64]| -> i64 {
+            let vals: Vec<crate::Value> = args.iter().map(|&x| crate::Value::Scalar(x)).collect();
+            jit.run_fn(&checked, name, &vals)
+                .expect("jit run_fn")
+                .as_scalar()
+                .expect("scalar")
+        };
+        let mut jit_acc = 0i64;
+        for i in 0..1000i64 {
+            let v = run_jit("mix64", &[i]);
+            let w = run_jit("clamp", &[v, 0, 9999]);
+            jit_acc = jit_acc.wrapping_add(w);
+        }
+        let expected = vec![
+            run_jit("clamp", &[-5, 0, 100]),
+            run_jit("clamp", &[42, 0, 100]),
+            run_jit("clamp", &[500, 0, 100]),
+            run_jit("mix64", &[123456789]),
+            run_jit("nested_weighted_mix", &[98765, 2]),
+            run_jit("nested_weighted_mix", &[12345, 99]),
+            run_jit("arith_edge", &[47, 5]),
+            run_jit("arith_edge", &[47, 0]),
+            run_jit("big_fn", &[10]),
+            jit_acc,
+        ];
+
+        // Compile & run via AOT and assert 100% bit-exact parity with JIT!
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v040_inline_fn_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT executable");
+        let output = Command::new(&tmp).output().expect("run AOT executable");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(output.status.success(), "AOT binary failed");
+        let got: Vec<i64> = String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .lines()
+            .map(|l| l.parse::<i64>().expect("parse i64"))
+            .collect();
+        assert_eq!(got, expected, "AOT inlined fn results must match JIT bit-for-bit");
     }
 }

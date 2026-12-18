@@ -130,7 +130,15 @@ pub fn parse_module_with_std(
                         && !is_inline_if
                         && matches!(
                             sf,
-                            "while" | "if" | "for" | "for_range" | "for_tbl" | "for_lines" | "for_split" | "match"
+                            "while"
+                                | "if"
+                                | "for"
+                                | "for_range"
+                                | "for_tbl"
+                                | "for_lines"
+                                | "for_split"
+                                | "for_runs"
+                                | "match"
                         )
                     {
                         *depth += 1;
@@ -260,13 +268,21 @@ pub fn parse_module_with_std(
                     } else {
                         (parts[1].to_string(), &parts[2..])
                     };
-                    let kind = parse_inv_kind(pred_parts, &reg_names, line_no)?;
+                    let kind = parse_inv_kind(
+                        pred_parts,
+                        &reg_names,
+                        module.state.as_ref(),
+                        line_no,
+                    )?;
                     module.invs.push(InvDef {
                         name: inv_name,
                         kind,
                     });
                 } else {
-                    return Err(ParseError::new(line_no, "expected: inv <name>"));
+                    return Err(ParseError::new(
+                        line_no,
+                        format!("expected invariant definition; {VALID_INV_FORMS}"),
+                    ));
                 }
             }
             _ => match &mut section {
@@ -304,6 +320,7 @@ pub fn parse_module_with_std(
                                 &sub,
                                 env,
                                 &reg_names,
+                                module.state.as_ref(),
                                 &mut tx.ops,
                                 param_count,
                                 line_no,
@@ -319,7 +336,8 @@ pub fn parse_module_with_std(
                 Section::Inv(name) => {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     let reg_names = state_reg_names(&module);
-                    let kind = parse_inv_kind(&parts, &reg_names, line_no)?;
+                    let kind =
+                        parse_inv_kind(&parts, &reg_names, module.state.as_ref(), line_no)?;
                     let inv_name = std::mem::take(name);
                     module.invs.push(InvDef {
                         name: inv_name,
@@ -358,7 +376,9 @@ pub fn parse_module_with_std(
         }
     }
 
-    flush_section(&mut module, &mut section, src.lines().count().max(1))?;
+    let last_line = src.lines().count().max(1);
+    flush_section(&mut module, &mut section, last_line)?;
+    resolve_deferred_table_cols(&mut module, last_line)?;
     Ok(module)
 }
 
@@ -640,14 +660,18 @@ fn flush_section(
         }
         Section::Inv(name) => Err(ParseError::new(
             line_no,
-            format!("inv `{name}` is missing a predicate"),
+            format!("inv `{name}` is missing a predicate; {VALID_INV_FORMS}"),
         )),
         Section::Const(name, _) => Err(ParseError::new(
             line_no,
             format!("const `{name}` is missing closing `]`"),
         )),
         Section::Io(mut io, io_lines, _) => {
-            io.body = io_parser::parse_io_block(&io_lines)?;
+            io.body = io_parser::parse_io_block_with_ctx(
+                &io_lines,
+                module.state.as_ref(),
+                &mut module.consts,
+            )?;
             module.ios.push(io);
             Ok(())
         }
@@ -1407,6 +1431,207 @@ fn desugar_tx_reg_stmt(
     }
 }
 
+const VALID_INV_FORMS: &str = "valid inv forms: inv [name] expr <expr> | inv [name] no_dangling <rel> <side> <tbl> | inv [name] col_implies_no_rel <tbl> <col> <val> <rel> <side> | inv [name] reg_bound <reg> <cmp> <val> | inv [name] count_bound <tbl|rel|queue> <name> <cmp> <val> | inv [name] count_eq <tbl|rel|queue> <name> <reg>";
+
+fn format_declared_cols(tbl: &TableDef) -> String {
+    if tbl.col_names.is_empty() {
+        format!(
+            "table '{}' has {} unnamed column(s) (use index 0..{})",
+            tbl.name,
+            tbl.cols,
+            tbl.cols.saturating_sub(1)
+        )
+    } else {
+        let list = tbl
+            .col_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("{n} ({i})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("declared columns: {list}")
+    }
+}
+
+/// Resolves a `tbl` column reference (`0`, `1`, ... or a declared column name) to a canonical
+/// numeric index (`col_name: None`) when `table` is declared in `state`.
+/// Defers as `(0, Some(col_s))` only when `table` is not yet declared in `state` (e.g. a
+/// multi-file project where `schema.ultra` is parsed separately).
+pub(crate) fn resolve_table_col(
+    state: Option<&StateSchema>,
+    table: &str,
+    col_s: &str,
+    line_no: usize,
+) -> Result<(usize, Option<String>), ParseError> {
+    if let Ok(idx) = col_s.parse::<usize>() {
+        return Ok((idx, None));
+    }
+    if let Some(schema) = state
+        && let Some(tbl) = schema.tables.iter().find(|t| t.name == table)
+    {
+        if let Some(idx) = tbl.col_names.iter().position(|c| c == col_s) {
+            return Ok((idx, None));
+        }
+        return Err(ParseError::new(
+            line_no,
+            format!(
+                "unknown column '{col_s}' on table '{table}'; {}",
+                format_declared_cols(tbl)
+            ),
+        ));
+    }
+    Ok((0, Some(col_s.to_string())))
+}
+
+fn resolve_deferred_io_table_cols(
+    stmts: &mut [crate::IoStmt],
+    state: &StateSchema,
+    line_no: usize,
+) -> Result<(), ParseError> {
+    for stmt in stmts {
+        match stmt {
+            crate::IoStmt::Let { expr, .. }
+            | crate::IoStmt::Set { expr, .. }
+            | crate::IoStmt::Expr(expr)
+            | crate::IoStmt::Return { expr: Some(expr) } => {
+                if let crate::IoExpr::TblGet {
+                    table,
+                    col,
+                    col_name,
+                    ..
+                } = expr
+                    && let Some(cname) = col_name.as_deref()
+                    && state.tables.iter().any(|t| t.name == *table)
+                {
+                    let (idx, resolved_name) =
+                        resolve_table_col(Some(state), table, cname, line_no)?;
+                    *col = idx;
+                    *col_name = resolved_name;
+                }
+            }
+            crate::IoStmt::If {
+                body, else_body, ..
+            } => {
+                resolve_deferred_io_table_cols(body, state, line_no)?;
+                resolve_deferred_io_table_cols(else_body, state, line_no)?;
+            }
+            crate::IoStmt::While { body, .. }
+            | crate::IoStmt::ForRange { body, .. }
+            | crate::IoStmt::ForTbl { body, .. } => {
+                resolve_deferred_io_table_cols(body, state, line_no)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn resolve_deferred_table_cols(module: &mut Module, line_no: usize) -> Result<(), ParseError> {
+    let Some(state) = module.state.clone() else {
+        return Ok(());
+    };
+    for tx in &mut module.txs {
+        for op in &mut tx.ops {
+            if let TxOp::TblGet {
+                table,
+                col,
+                col_name,
+                ..
+            } = op
+                && let Some(cname) = col_name.as_deref()
+                && state.tables.iter().any(|t| t.name == *table)
+            {
+                let (idx, resolved_name) =
+                    resolve_table_col(Some(&state), table, cname, line_no)?;
+                *col = idx;
+                *col_name = resolved_name;
+            }
+        }
+    }
+    for inv in &mut module.invs {
+        match &mut inv.kind {
+            InvKind::ColImpliesNoRel {
+                table,
+                col,
+                col_name,
+                ..
+            } => {
+                if let Some(cname) = col_name.as_deref()
+                    && state.tables.iter().any(|t| t.name == *table)
+                {
+                    let (idx, resolved_name) =
+                        resolve_table_col(Some(&state), table, cname, line_no)?;
+                    *col = idx;
+                    *col_name = resolved_name;
+                }
+            }
+            InvKind::Expr { ops } => {
+                for op in ops {
+                    if let TxOp::TblGet {
+                        table,
+                        col,
+                        col_name,
+                        ..
+                    } = op
+                        && let Some(cname) = col_name.as_deref()
+                        && state.tables.iter().any(|t| t.name == *table)
+                    {
+                        let (idx, resolved_name) =
+                            resolve_table_col(Some(&state), table, cname, line_no)?;
+                        *col = idx;
+                        *col_name = resolved_name;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for io in &mut module.ios {
+        resolve_deferred_io_table_cols(&mut io.body, &state, line_no)?;
+    }
+    Ok(())
+}
+
+fn is_resolvable_tx_arg(
+    env: &HashMap<String, ValRef>,
+    reg_names: &std::collections::HashSet<String>,
+    tok: &str,
+) -> bool {
+    parse_arg(env, tok, 0).is_ok() || reg_names.contains(tok)
+}
+
+/// Zero-IR desugaring of single-column table update (`tbl_set <tbl> <id> <col> <val>`):
+/// preserves all untouched columns via `TblGet` and writes the full row via `TblPut`.
+fn desugar_tbl_set(
+    tbl: &TableDef,
+    id: Arg,
+    col_idx: usize,
+    val: Arg,
+    ops: &mut Vec<TxOp>,
+    param_count: usize,
+) -> TxOp {
+    let mut cols = Vec::with_capacity(tbl.cols);
+    for j in 0..tbl.cols {
+        if j == col_idx {
+            cols.push(val);
+        } else {
+            let slot = ValRef((param_count + ops.len()) as u16);
+            ops.push(TxOp::TblGet {
+                table: tbl.name.clone(),
+                id,
+                col: j,
+                col_name: None,
+            });
+            cols.push(Arg::Ref(slot));
+        }
+    }
+    TxOp::TblPut {
+        table: tbl.name.clone(),
+        id,
+        cols,
+    }
+}
+
 fn parse_tx_arg(
     env: &HashMap<String, ValRef>,
     reg_names: &std::collections::HashSet<String>,
@@ -1432,13 +1657,14 @@ fn parse_tx_op(
     line: &str,
     env: &HashMap<String, ValRef>,
     reg_names: &std::collections::HashSet<String>,
+    state: Option<&StateSchema>,
     ops: &mut Vec<TxOp>,
     param_count: usize,
     line_no: usize,
 ) -> Result<(Option<String>, TxOp), ParseError> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let (binding, p) = split_binding(&tokens);
-    let op_val = parse_tx_op_inner(p, env, reg_names, ops, param_count, line_no)?;
+    let op_val = parse_tx_op_inner(p, env, reg_names, state, ops, param_count, line_no)?;
     Ok((binding, op_val))
 }
 
@@ -1446,6 +1672,7 @@ fn parse_tx_op_inner(
     p: &[&str],
     env: &HashMap<String, ValRef>,
     reg_names: &std::collections::HashSet<String>,
+    state: Option<&StateSchema>,
     ops: &mut Vec<TxOp>,
     param_count: usize,
     line_no: usize,
@@ -1518,10 +1745,7 @@ fn parse_tx_op_inner(
         }
         "tbl_get" => {
             expect_arity(p, 4, line_no)?;
-            let (col, col_name) = match p[3].parse::<usize>() {
-                Ok(idx) => (idx, None),
-                Err(_) => (0, Some(p[3].to_string())),
-            };
+            let (col, col_name) = resolve_table_col(state, p[1], p[3], line_no)?;
             Ok(TxOp::TblGet {
                 table: p[1].to_string(),
                 id: parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?,
@@ -1529,12 +1753,59 @@ fn parse_tx_op_inner(
                 col_name,
             })
         }
+        "tbl_set" => {
+            expect_arity(p, 5, line_no)?;
+            let Some(tbl) = state.and_then(|s| s.tables.iter().find(|t| t.name == p[1])) else {
+                return Err(ParseError::new(
+                    line_no,
+                    format!(
+                        "unknown table '{}' in `tbl_set` (declare `tbl {} ...` in a preceding `state` block)",
+                        p[1], p[1]
+                    ),
+                ));
+            };
+            let (col_idx, _) = resolve_table_col(state, p[1], p[3], line_no)?;
+            if col_idx >= tbl.cols {
+                return Err(ParseError::new(
+                    line_no,
+                    format!(
+                        "column index {col_idx} out of bounds on table '{}'; {}",
+                        tbl.name,
+                        format_declared_cols(tbl)
+                    ),
+                ));
+            }
+            let id = parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?;
+            let val = parse_tx_arg(env, reg_names, ops, param_count, p[4], line_no)?;
+            Ok(desugar_tbl_set(tbl, id, col_idx, val, ops, param_count))
+        }
         "tbl_put" => {
             if p.len() < 3 {
                 return Err(ParseError::new(
                     line_no,
-                    "tbl_put expects: tbl_put <tbl> <id> [c0 c1 ...]",
+                    "tbl_put expects: tbl_put <tbl> <id> [c0 c1 ...] OR tbl_put <tbl> <id> <col_name> <val>",
                 ));
+            }
+            if p.len() == 5
+                && let Some(tbl) = state.and_then(|s| s.tables.iter().find(|t| t.name == p[1]))
+                && (tbl.cols == 1 || !is_resolvable_tx_arg(env, reg_names, p[3]))
+            {
+                if let Some(col_idx) = tbl.col_names.iter().position(|c| c == p[3]) {
+                    let id = parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?;
+                    let val = parse_tx_arg(env, reg_names, ops, param_count, p[4], line_no)?;
+                    return Ok(desugar_tbl_set(tbl, id, col_idx, val, ops, param_count));
+                }
+                if !tbl.col_names.is_empty() && !is_resolvable_tx_arg(env, reg_names, p[3]) {
+                    return Err(ParseError::new(
+                        line_no,
+                        format!(
+                            "unknown column '{}' on table '{}'; {}",
+                            p[3],
+                            tbl.name,
+                            format_declared_cols(tbl)
+                        ),
+                    ));
+                }
             }
             let id = parse_tx_arg(env, reg_names, ops, param_count, p[2], line_no)?;
             let mut cols = Vec::with_capacity(p.len() - 3);
@@ -2041,6 +2312,7 @@ fn is_inv_predicate_kw(tok: &str) -> bool {
 fn parse_inv_kind(
     p: &[&str],
     reg_names: &std::collections::HashSet<String>,
+    state: Option<&StateSchema>,
     line_no: usize,
 ) -> Result<InvKind, ParseError> {
     match p {
@@ -2050,10 +2322,7 @@ fn parse_inv_kind(
             table: (*table).to_string(),
         }),
         ["col_implies_no_rel", table, col_s, eq_s, rel, rel_col_s] => {
-            let (col, col_name) = match col_s.parse::<usize>() {
-                Ok(idx) => (idx, None),
-                Err(_) => (0, Some((*col_s).to_string())),
-            };
+            let (col, col_name) = resolve_table_col(state, table, col_s, line_no)?;
             Ok(InvKind::ColImpliesNoRel {
                 table: (*table).to_string(),
                 col,
@@ -2090,7 +2359,8 @@ fn parse_inv_kind(
             let mut env: HashMap<String, ValRef> = HashMap::new();
             let mut ops: Vec<TxOp> = Vec::new();
             for sub in expand_parens_lines(&expr_src, line_no)? {
-                let (binding, op) = parse_tx_op(&sub, &env, reg_names, &mut ops, 0, line_no)?;
+                let (binding, op) =
+                    parse_tx_op(&sub, &env, reg_names, state, &mut ops, 0, line_no)?;
                 let slot = ValRef(ops.len() as u16);
                 ops.push(op);
                 if let Some(bname) = binding {
@@ -2098,13 +2368,19 @@ fn parse_inv_kind(
                 }
             }
             if ops.is_empty() {
-                return Err(ParseError::new(line_no, "empty `inv expr` predicate"));
+                return Err(ParseError::new(
+                    line_no,
+                    format!("empty `inv expr` predicate; {VALID_INV_FORMS}"),
+                ));
             }
             Ok(InvKind::Expr { ops })
         }
         _ => Err(ParseError::new(
             line_no,
-            format!("invalid invariant predicate `{}`", p.join(" ")),
+            format!(
+                "invalid invariant predicate `{}`; {VALID_INV_FORMS}",
+                p.join(" ")
+            ),
         )),
     }
 }
@@ -2556,5 +2832,167 @@ inv my_custom no_dangling members 0 clients
         assert_eq!(m2.invs[5].name, "inv_5");
         assert_eq!(m2.invs[6].name, "my_custom");
         assert_eq!(m1.content_hash(), m2.content_hash());
+    }
+
+    #[test]
+    fn v040_named_columns_hash_identically_to_numeric_across_tx_inv_and_io() {
+        let numeric = r#"
+state Room
+tbl clients cap 16 (authed, role)
+tbl flags cap 16 (active)
+rel members cap 64 arity 2
+
+tx AUTH (cid:0..15)
+guard tbl_has clients cid
+r = tbl_get clients cid 1
+tbl_put clients cid 1 r
+
+tx PROMOTE (cid:0..15)
+guard tbl_has clients cid
+a = tbl_get clients cid 0
+tbl_put clients cid a 2
+
+tx ENABLE (cid:0..15)
+tbl_put flags cid 1
+
+tx JOIN (cid:0..15, ch:0..7)
+guard tbl_has clients cid && tbl_get clients cid 0 == 1
+rel_add members cid ch
+
+inv authed_only col_implies_no_rel clients 0 0 members 0
+inv check_role expr tbl_get clients 0 1 >= 0
+
+io inspect (cid)
+a = tbl_get clients cid 0
+r = tbl_get clients cid 1
+return a + r
+end
+"#;
+        let named = r#"
+state Room
+tbl clients cap 16 (authed, role)
+tbl flags cap 16 (active)
+rel members cap 64 arity 2
+
+tx AUTH (cid:0..15)
+guard tbl_has clients cid
+tbl_set clients cid authed 1
+
+tx PROMOTE (cid:0..15)
+guard tbl_has clients cid
+tbl_put clients cid role 2
+
+tx ENABLE (cid:0..15)
+tbl_put flags cid active 1
+
+tx JOIN (cid:0..15, ch:0..7)
+guard tbl_has clients cid && tbl_get clients cid authed == 1
+rel_add members cid ch
+
+inv authed_only col_implies_no_rel clients authed 0 members 0
+inv check_role expr tbl_get clients 0 role >= 0
+
+io inspect (cid)
+a = tbl_get clients cid authed
+r = tbl_get clients cid role
+return a + r
+end
+"#;
+        let m_num = parse_module(numeric).unwrap();
+        let m_nam = parse_module(named).unwrap();
+        assert_eq!(m_num.content_hash(), m_nam.content_hash());
+
+        // Also verify `tbl_set clients cid 0 1` matches `tbl_set clients cid authed 1`.
+        let set_numeric = named.replace("tbl_set clients cid authed 1", "tbl_set clients cid 0 1");
+        let m_set_num = parse_module(&set_numeric).unwrap();
+        assert_eq!(m_num.content_hash(), m_set_num.content_hash());
+
+        // Lossless `ultra pull` round-trip preserves exact BLAKE3 hash.
+        let formatted = crate::format_module(&m_nam);
+        let m_roundtrip = parse_module(&formatted).unwrap();
+        assert_eq!(m_nam.content_hash(), m_roundtrip.content_hash());
+    }
+
+    #[test]
+    fn v040_unknown_column_and_inv_errors_are_actionable() {
+        let base = "state Room\ntbl clients cap 16 (authed, role)\nrel members cap 64 arity 2\n";
+
+        for bad in [
+            format!("{base}tx T (cid:0..15)\ntbl_get clients cid foo\n"),
+            format!("{base}tx T (cid:0..15)\ntbl_set clients cid foo 1\n"),
+            format!("{base}tx T (cid:0..15)\ntbl_put clients cid foo 1\n"),
+            format!("{base}inv bad col_implies_no_rel clients foo 0 members 0\n"),
+            format!("{base}io main ()\nx = tbl_get clients 0 foo\nreturn x\nend\n"),
+        ] {
+            let err = parse_module(&bad).unwrap_err();
+            assert!(
+                err.message.contains("unknown column 'foo' on table 'clients'"),
+                "unexpected error: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("authed (0), role (1)"),
+                "missing declared column list in error: {}",
+                err.message
+            );
+        }
+
+        let bad_inv = format!("{base}inv bad bogus_pred clients 0\n");
+        let err = parse_module(&bad_inv).unwrap_err();
+        assert!(err.message.contains("no_dangling"));
+        assert!(err.message.contains("col_implies_no_rel"));
+        assert!(err.message.contains("expr"));
+    }
+
+    #[test]
+    fn v040_for_runs_desugars_bytes_and_slice_and_dedups_inverted_lut() {
+        let src = r#"
+lut WORD = ['a'..'z', 'A'..'Z', '0'..'9', '_']
+
+io count_both (buf:bytes, ptr, len)
+n = 0
+for_runs p l in buf WORD
+  if l == 1
+    continue
+  end
+  n += 1
+  if n > 100
+    break
+  end
+end
+for_runs p2 l2 in ptr len WORD
+  n += l2
+end
+return n
+end
+"#;
+        let m = parse_module(src).unwrap();
+        assert_eq!(m.consts.len(), 2, "expected WORD + deduplicated __not_WORD");
+        assert_eq!(m.consts[0].name, "WORD");
+        assert_eq!(m.consts[1].name, "__not_WORD");
+        assert_eq!(m.consts[1].values.len(), 256);
+        for b in 0..256 {
+            let expected = if m.consts[0].values[b] == 0 { 1 } else { 0 };
+            assert_eq!(m.consts[1].values[b], expected, "mismatch at byte {b}");
+        }
+
+        // Lossless `ultra pull` round-trip preserves exact BLAKE3 hash.
+        let formatted = crate::format_module(&m);
+        let m2 = parse_module(&formatted).unwrap();
+        assert_eq!(m.content_hash(), m2.content_hash());
+
+        // Undefined LUT yields crisp actionable error listing available LUTs.
+        let bad = r#"
+lut WORD = ['a'..'z']
+io f (buf:bytes)
+for_runs p l in buf MISSING
+  n = l
+end
+return 0
+end
+"#;
+        let err = parse_module(bad).unwrap_err();
+        assert!(err.message.contains("unknown LUT 'MISSING'"));
+        assert!(err.message.contains("WORD"));
     }
 }

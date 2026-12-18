@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.39 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.40 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted).
 Stdlib (`use std/<mod>`, pure UltraLang, zero C): `use std/str` (`str_lower_in_place b`, `str_upper_in_place b`, `str_starts_with p n pp pn`, `str_ends_with p n sp sn`, `str_trim_start p n`, `str_trim_len p n`), `use std/math` (`abs_i64`, `clamp_i64`, `min_i64`, `max_i64`), `use std/glob` (`glob_match pp pl sp sl`), `use std/bytes` (`bytes_eq a b`, `bytes_index_u8 b c`, `bytes_count_u8 b c`, `bytes_reverse_in_place b`, `bytes_slice_copy b s n`), `use std/fmt` (`fmt_push_repeat o c n`, `fmt_push_hex_u64 o v`, `fmt_push_pad_i64 o v w c`), `use std/sort` (`vec_is_sorted v`, `vec_binary_search v x`, `vec_dedup_in_place v`), `use std/parse` (`is_ascii_digit`, `is_ascii_alpha`, `is_ascii_alnum`, `is_ascii_space`, `parse_hex_u64 p n`, `parse_u64_strict p n`), `use std/utf8` (`utf8_char_count b`, `utf8_is_valid b`), `use std/base64` (`base64_encode b`, `base64_decode b`), `use std/csv` (`csv_write_field o p n`, `csv_next_field b pos o`).
@@ -30,24 +30,28 @@ tbl clients cap 16 (authed)
 rel members cap 64 arity 2
 queue jobs cap 16
 inv no_dangling members 0 clients
+inv col_implies_no_rel clients authed 0 members 0
 tx JOIN (c:0..15, ch:0..7)
-  guard tbl_has clients c; rel_add members c ch
+  guard tbl_has clients c && tbl_get clients c authed == 1; rel_add members c ch
+tx HAS (c:0..15, ch:0..7)
+  return (rel_has members c ch)
 ```
 Invariants (BFS; flags `dead_tx`; anonymous `inv <pred>` -> `inv_<idx>`):
 `inv [n]` + no_dangling rel col tbl | col_implies_no_rel tbl col val rel rcol | count_eq tbl|rel|queue t reg | reg_bound reg op lit|reg | count_bound tbl|rel|queue t op lit | expr e (e.g. `inv cons expr a + b == 100`, COI-sliced).
 
 `tx name (p0:lo..hi,..)` (atomic; param domains `lo..hi` enforced at runtime — OOB aborts w/ 0; clamped regs; pure `fn` in BFS; **guard BEFORE writes**):
-- Regs (`r = e`, `r +=|-=|*= e`, reg_get/reg_set), tbl_has/tbl_get/tbl_put/tbl_del/tbl_count, rel_has/rel_add/rel_del/rel_del_where/rel_count, q_len/q_full/q_push/q_peek/q_pop, guard e, emit tag val, call fn args..
+- Named cols: `tbl_get`/`tbl_set`/`tbl_put` & `inv col_implies_no_rel` accept declared column names (e.g. `authed`) OR numeric index (`0`).
+- Regs (`r = e`, `r +=|-=|*= e`, reg_get/reg_set), tbl_has/tbl_get/tbl_set/tbl_put/tbl_del/tbl_count, rel_has/rel_add/rel_del/rel_del_where/rel_count, q_len/q_full/q_push/q_peek/q_pop, guard e, emit tag val, call fn args..
 - `guard e` aborts tx & returns 0. Return: last expr or `return e` -> `return_val`; `emit tag val` yields 1 (never put `emit` last for custom `return_val`!).
 
 ## 3. `io` (JIT + AOT Mach-O/ELF)
 `io name (p0, st:MyStruct, xs:i64[], v:vec, b:bytes)`
-- Control: `x = e`, `x +=|-=|*= e`, if c..[elif..] [else..] end, inline `if c then a [elif..] else b end`, match e (`a|b => ..`/`_ => ..`) end, while c..end, for i s e..end, for_lines p l in buf|p n..end, for_split p l in buf|p n d..end, for_tbl t id..end, break, continue, return [e], exit code.
+- Control: `x = e`, `x +=|-=|*= e`, if c..[elif..] [else..] end, inline `if c then a [elif..] else b end`, match e (`a|b => ..`/`_ => ..`) end, while c..end, for i s e..end, for_lines p l in buf|p n..end, for_split p l in buf|p n d..end, for_runs p l in buf|p n LUT..end (SIMD contiguous LUT runs — ideal for words/idents/tokens), for_tbl t id..end, break, continue, return [e], exit code.
 - Literals/calls: `"str"` (NUL ptr), `'a'`/`'\n'`/`'\0'`, `0xFF`; direct fn/io/tx/ext calls.
 - Structs: struct S (a, b:i32, c:u8), `s = alloc S`, `s:S = p`, s.a, `s.a = v`, `s.a += 1`, sizeof S, offsetof S a.
 - Arrays (BCE): `a = array u8|i32|i64 n`, a[i], `a[i] = v`, `a[i] += v`, arr_len a.
 - Vec<i64>: `v = vec_new [cap]`, `v:vec = e`, v[i], `v[i] = x`, `v[i] += x`, vec_push v x, vec_pop v, vec_len v, vec_ptr v, vec_trunc v n, vec_sort v, vec_clear v.
-- bytes (BCE): `b = bytes_new [cap]`, `b:bytes = e`, b[i] (u8/0 OOB), `b[i] = c` (mmap-safe), bytes_get b i, bytes_set b i c, bytes_push b $S, bytes_push_u8 b c, bytes_push_i64 b n, bytes_clear b, bytes_ptr b, bytes_len b.
+- bytes (BCE): `b = bytes_new [cap]`, `b:bytes = e`, prefer `b[i]` (u8/0 OOB) & `b[i] = c` (mmap-safe) over `bytes_get`/`bytes_set`, bytes_push b $S, bytes_push_u8 b c, bytes_push_i64 b n, bytes_clear b, bytes_ptr b, bytes_len b.
 - map (`$S`=`"s"|bytes|p n`): `m = map_new`, map_set m $S $S, map_set_i64 m $S v, map_add_i64 m $S d (->i64), map_get_i64 m $S [def], map_get_ptr/map_get_len/map_has/map_del m $S, map_len/map_clear m, map_sort m [mode] (0=k+,1=k-,2=v+k+,3=v-k+), map_key_ptr/map_key_len/map_val_ptr/map_val_len/map_val_i64 m i.
   Handles auto-reclaim on return unless returned/stored in caller.
 - Zero-extern I/O/TCP/FS/Proc/Regex/CLI (`$S` = `"s"|bytes|p n`):

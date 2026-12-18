@@ -6080,3 +6080,221 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v040_named_cols_for_runs_and_aot_fn_inline() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v040_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"state V040Room
+tbl clients cap 2 (authed, role)
+rel members cap 4 arity 2
+inv no_dangling members 0 clients
+inv authed_only col_implies_no_rel clients authed 0 members 0
+
+tx CONNECT (cid:0..1)
+  guard !(tbl_has clients cid)
+  tbl_put clients cid 0 1
+  return 1
+
+tx AUTH (cid:0..1)
+  guard tbl_has clients cid
+  tbl_set clients cid authed 1
+  return 1
+
+tx PROMOTE (cid:0..1, r:1..2)
+  guard tbl_has clients cid && tbl_get clients cid authed == 1
+  tbl_set clients cid role r
+  return 1
+
+tx JOIN (cid:0..1, ch:0..1)
+  guard tbl_has clients cid && tbl_get clients cid authed == 1
+  guard !(rel_has members cid ch)
+  rel_add members cid ch
+  return 1
+
+tx DROP (cid:0..1)
+  guard tbl_has clients cid
+  rel_del_where members 0 cid
+  tbl_del clients cid
+  return 1
+
+tx HAS (cid:0..1, ch:0..1)
+  return (rel_has members cid ch)
+
+lut WORD = ['a'..'z', 'A'..'Z', '0'..'9', '_']
+
+fn mix_step (acc:i64, x:i64) -> i64
+  a = acc ^ (x * 2654435761)
+  b = (a >> 7) ^ a
+  b + 17
+
+io main ()
+  ok = 1
+
+  # 1. Named columns across tx + io tbl_get + col_implies_no_rel
+  ok = ok && (CONNECT 1 == 1)
+  ok = ok && (tbl_get clients 1 authed == 0)
+  ok = ok && (tbl_get clients 1 role == 1)
+  ok = ok && (JOIN 1 0 == 0)
+  ok = ok && (AUTH 1 == 1)
+  ok = ok && (tbl_get clients 1 authed == 1)
+  ok = ok && (PROMOTE 1 2 == 1)
+  ok = ok && (tbl_get clients 1 role == 2)
+  ok = ok && (JOIN 1 0 == 1)
+  ok = ok && (HAS 1 0 == 1)
+  ok = ok && (DROP 1 == 1)
+  ok = ok && (HAS 1 0 == 0)
+
+  # 2. for_runs SIMD runs on bytes handle (with continue & break) + ptr/len form
+  txt = bytes_new 64
+  bytes_push txt "  alpha, x, beta_2, stop_here, tail  "
+  runs = 0
+  total_len = 0
+  for_runs p l in txt WORD
+    if l == 1
+      continue
+    end
+    if str_eq p l "stop_here"
+      break
+    end
+    runs += 1
+    total_len += l
+  end
+  ok = ok && (runs == 2) && (total_len == 11)
+
+  all_runs = 0
+  for_runs p2 l2 in (bytes_ptr txt) (bytes_len txt) WORD
+    all_runs += 1
+  end
+  ok = ok && (all_runs == 5)
+
+  # 3. Pure fn call inside tight io loop (inlined in AOT)
+  acc = 42
+  for i in 0..200
+    acc = mix_step acc i
+  end
+  acc2 = 42
+  for i in 0..200
+    a = acc2 ^ (i * 2654435761)
+    b = (a >> 7) ^ a
+    acc2 = b + 17
+  end
+  ok = ok && (acc == acc2)
+
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("v040_app.ultra");
+    let exe_path = tmp.join("v040_bin");
+    std::fs::write(&app_path, src).unwrap();
+
+    // 0. Bit-identical canonical BLAKE3 hash vs numeric-indexed equivalent
+    let numeric_src = src
+        .replace(
+            "inv authed_only col_implies_no_rel clients authed 0 members 0",
+            "inv authed_only col_implies_no_rel clients 0 0 members 0",
+        )
+        .replace("tbl_set clients cid authed 1", "tbl_set clients cid 0 1")
+        .replace("tbl_set clients cid role r", "tbl_set clients cid 1 r")
+        .replace("tbl_get clients cid authed", "tbl_get clients cid 0")
+        .replace("tbl_get clients 1 authed", "tbl_get clients 1 0")
+        .replace("tbl_get clients 1 role", "tbl_get clients 1 1");
+    let (named_mod, _) = ultra_ir::load_module_path(&app_path).expect("load named");
+    let numeric_path = tmp.join("v040_numeric.ultra");
+    std::fs::write(&numeric_path, &numeric_src).unwrap();
+    let (numeric_mod, _) = ultra_ir::load_module_path(&numeric_path).expect("load numeric");
+    assert_eq!(
+        named_mod.content_hash(),
+        numeric_mod.content_hash(),
+        "named columns must canonicalize to bit-identical BLAKE3 hash vs numeric indices"
+    );
+
+    // 1. `ultra check` (`exhaustive:true` and `ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("exhaustive:true") && chk_out.contains("ext:0"),
+        "v040 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "v040 JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v040 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "v040 AOT run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v040_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v040 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        named_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v0.40 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "v040 pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
