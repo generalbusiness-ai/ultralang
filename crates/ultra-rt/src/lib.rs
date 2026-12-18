@@ -811,6 +811,15 @@ impl LiveRuntime {
                     let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
                     ultra_jit::io_jit::ultra_vec_clear(vv);
                 }
+                FastStmt::VecTrunc { vec, new_len } => {
+                    let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                    let vn = resolve_fast_int(*new_len, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_vec_trunc(vv, vn);
+                }
+                FastStmt::VecSort { vec } => {
+                    let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_vec_sort(vv);
+                }
                 FastStmt::If {
                     cond,
                     body,
@@ -1407,6 +1416,13 @@ impl LiveRuntime {
                 let vb = resolve_fast_int(*b, base, stack, &prog.cstrings);
                 let vbl = resolve_fast_int(*blen, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_mem_cmp(va, val, vb, vbl))
+            }
+            FastExpr::MemCmpCi { a, alen, b, blen } => {
+                let va = resolve_fast_int(*a, base, stack, &prog.cstrings);
+                let val = resolve_fast_int(*alen, base, stack, &prog.cstrings);
+                let vb = resolve_fast_int(*b, base, stack, &prog.cstrings);
+                let vbl = resolve_fast_int(*blen, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_cmp_ci(va, val, vb, vbl))
             }
             FastExpr::VecNew { cap } => {
                 let vc = resolve_fast_int(*cap, base, stack, &prog.cstrings);

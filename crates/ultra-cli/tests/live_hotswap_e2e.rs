@@ -2010,3 +2010,131 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v010_vec_indexing_sort_trunc_str_eq_inline_if_and_bce_jit_and_aot() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v010_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Exercises all v0.10 features in zero-extern (`ext:0`) JIT + AOT + `ultra pull`:
+    //  1. First-class `vec` indexing `v[i]`, `v[i] = x`, `v[i] += x` on locals & `v:vec` params
+    //  2. `vec_sort`, `vec_trunc`, inline `vec_pop`, and provable `vec` BCE (`for i 0 (vec_len v)`)
+    //  3. Short-circuiting `str_eq ptr len "lit"`, auto-length `mem_cmp`/`mem_cmp_ci`/`mem_find`
+    //  4. Short-circuiting inline `if <cond> then <a> [elif ...] else <b> end` expressions
+    let src = r#"
+io sum_vec (v:vec) -> i64
+  s = 0
+  n = vec_len v
+  for i 0 n
+    s += v[i]
+  end
+  s
+
+io classify (x) -> i64
+  if x < 0 then -1 elif x == 0 then 0 else 1 end
+
+io main ()
+  v = vec_new 8
+  vec_push v 40; vec_push v -5; vec_push v 100; vec_push v 10; vec_push v 40
+  v[0] += 2
+  vec_sort v
+  # Sorted: [-5, 10, 40, 42, 100]
+  s_all = sum_vec v
+  vec_trunc v 3
+  # Truncated: [-5, 10, 40] -> sum = 45
+  s_tr = sum_vec v
+  p_last = vec_pop v
+  # Now [-5, 10], p_last = 40
+
+  # Short-circuiting inline if (safe on null pointer!)
+  null_p = 0
+  safe_r = if null_p != 0 then (ptr_read_u8 null_p 0) else 99 end
+  c_neg = classify -7; c_z = classify 0; c_pos = classify 8
+
+  # Short-circuiting str_eq + auto-length mem_cmp / mem_cmp_ci / mem_find
+  s = "HelloWorld"
+  se1 = str_eq s 10 "HelloWorld"
+  se2 = str_eq s 5 "Hello"
+  se3 = str_eq s 5 "HelloWorld"
+  ci0 = mem_cmp_ci s 10 "helloworld"
+  ci1 = mem_cmp_ci "Beta" 4 "alpha"
+  mf = mem_find s 10 "World"
+
+  ok = (s_all == 187) && (s_tr == 45) && (p_last == 40) && (vec_len v == 2) && (safe_r == 99) && (c_neg == -1) && (c_z == 0) && (c_pos == 1) && (se1 == 1) && (se2 == 1) && (se3 == 0) && (ci0 == 0) && (ci1 == 1) && (mf == 5)
+  if ok != 0
+    io_write 1 "V010_ALL_OK\n"
+    0
+  else
+    io_write 1 "V010_FAIL\n"
+    1
+  end
+"#;
+
+    let p = tmp.join("v010.ultra");
+    std::fs::write(&p, src).unwrap();
+
+    // 1. Check (zero externs)
+    let chk = Command::new(bin)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "expected ext:0 check pass, got:\nstdout={chk_out}\nstderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT run
+    let r_jit = Command::new(bin)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        r_jit.status.success() && String::from_utf8_lossy(&r_jit.stdout).contains("V010_ALL_OK"),
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_jit.stdout),
+        String::from_utf8_lossy(&r_jit.stderr)
+    );
+
+    // 3. AOT binary + pull roundtrip
+    let exe = tmp.join("v010_aot");
+    let bld = Command::new(bin)
+        .args(["build", p.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let r_aot = Command::new(&exe).output().unwrap();
+    assert!(
+        r_aot.status.success() && String::from_utf8_lossy(&r_aot.stdout).contains("V010_ALL_OK"),
+        "AOT run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_aot.stdout),
+        String::from_utf8_lossy(&r_aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

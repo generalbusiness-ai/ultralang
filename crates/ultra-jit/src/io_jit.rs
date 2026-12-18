@@ -1172,6 +1172,24 @@ pub extern "C" fn ultra_mem_cmp(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
     }
 }
 
+pub extern "C" fn ultra_mem_cmp_ci(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
+    let sa = slice_from_raw(a, alen);
+    let sb = slice_from_raw(b, blen);
+    let m = sa.len().min(sb.len());
+    for i in 0..m {
+        let ca = sa[i].to_ascii_lowercase();
+        let cb = sb[i].to_ascii_lowercase();
+        if ca != cb {
+            return if ca < cb { -1 } else { 1 };
+        }
+    }
+    match sa.len().cmp(&sb.len()) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
 pub extern "C" fn ultra_vec_new(cap: i64) -> i64 {
     let c = cap.clamp(0, 64 * 1024 * 1024) as usize;
     VECS_ARENA.with(|a| {
@@ -1274,6 +1292,33 @@ pub extern "C" fn ultra_vec_clear(h: i64) -> i64 {
         let mut v = a.borrow_mut();
         if let Some(Some(buf)) = v.get_mut(idx) {
             buf.clear();
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_vec_trunc(h: i64, new_len: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    let nl = new_len.max(0) as usize;
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx) {
+            buf.truncate(nl);
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_vec_sort(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, VECS_HANDLE_TAG) else {
+        return 0;
+    };
+    VECS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx) {
+            buf.sort_unstable();
         }
     });
     0
@@ -1658,7 +1703,10 @@ fn stmts_eligible(
                 && arg_is_non_buf_int(idx, local_bufs)
                 && arg_is_non_buf_int(val, local_bufs)
         }
-        IoStmt::VecClear { vec } => arg_is_non_buf_int(vec, local_bufs),
+        IoStmt::VecClear { vec } | IoStmt::VecSort { vec } => arg_is_non_buf_int(vec, local_bufs),
+        IoStmt::VecTrunc { vec, new_len } => {
+            arg_is_non_buf_int(vec, local_bufs) && arg_is_non_buf_int(new_len, local_bufs)
+        }
         IoStmt::If {
             cond,
             body,
@@ -1818,7 +1866,7 @@ fn expr_eligible(
         | IoExpr::ClockNs
         | IoExpr::SleepUs { .. }
         | IoExpr::VecNew { .. } => false,
-        IoExpr::MemCmp { a, alen, b, blen } => {
+        IoExpr::MemCmp { a, alen, b, blen } | IoExpr::MemCmpCi { a, alen, b, blen } => {
             arg_is_non_buf_int(a, local_bufs)
                 && arg_is_non_buf_int(alen, local_bufs)
                 && arg_is_non_buf_int(b, local_bufs)
@@ -2462,6 +2510,25 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         &[vv],
                     );
                 }
+                IoStmt::VecTrunc { vec, new_len } => {
+                    let vv = self.eval_arg(vec)?;
+                    let vn = self.eval_arg(new_len)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_vec_trunc as *const () as usize,
+                        &[vv, vn],
+                    );
+                }
+                IoStmt::VecSort { vec } => {
+                    let vv = self.eval_arg(vec)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_vec_sort as *const () as usize,
+                        &[vv],
+                    );
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -3030,6 +3097,18 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     self.b,
                     self.ptr_ty,
                     ultra_mem_cmp as *const () as usize,
+                    &[va, val, vb, vbl],
+                ))
+            }
+            IoExpr::MemCmpCi { a, alen, b, blen } => {
+                let va = self.eval_arg(a)?;
+                let val = self.eval_arg(alen)?;
+                let vb = self.eval_arg(b)?;
+                let vbl = self.eval_arg(blen)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_cmp_ci as *const () as usize,
                     &[va, val, vb, vbl],
                 ))
             }

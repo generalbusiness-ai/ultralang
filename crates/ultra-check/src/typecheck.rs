@@ -234,6 +234,8 @@ fn check_io_stmts(
             | IoStmt::VecPush { .. }
             | IoStmt::VecSet { .. }
             | IoStmt::VecClear { .. }
+            | IoStmt::VecTrunc { .. }
+            | IoStmt::VecSort { .. }
             | IoStmt::Break => {}
             IoStmt::If {
                 body, else_body, ..
@@ -427,6 +429,7 @@ fn check_io_expr(
         | IoExpr::ClockNs
         | IoExpr::SleepUs { .. }
         | IoExpr::MemCmp { .. }
+        | IoExpr::MemCmpCi { .. }
         | IoExpr::VecNew { .. }
         | IoExpr::VecGet { .. }
         | IoExpr::VecPop { .. }

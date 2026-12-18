@@ -249,10 +249,11 @@ struct RtImports {
     clock_ns: FuncId,
     sleep_us: FuncId,
     mem_cmp: FuncId,
+    mem_cmp_ci: FuncId,
     vec_new: FuncId,
     vec_push: FuncId,
-    vec_pop: FuncId,
     vec_clear: FuncId,
+    vec_sort: FuncId,
     reg_get: FuncId,
     tbl_has: FuncId,
     tbl_get: FuncId,
@@ -436,10 +437,11 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         clock_ns: decl_rt("__ultra_clock_ns", 0, true)?,
         sleep_us: decl_rt("__ultra_sleep_us", 1, true)?,
         mem_cmp: decl_rt("__ultra_mem_cmp", 4, true)?,
+        mem_cmp_ci: decl_rt("__ultra_mem_cmp_ci", 4, true)?,
         vec_new: decl_rt("__ultra_vec_new", 1, true)?,
         vec_push: decl_rt("__ultra_vec_push", 2, false)?,
-        vec_pop: decl_rt("__ultra_vec_pop", 1, true)?,
         vec_clear: decl_rt("__ultra_vec_clear", 1, false)?,
+        vec_sort: decl_rt("__ultra_vec_sort", 1, false)?,
         reg_get: decl_rt("__ultra_reg_get", 1, true)?,
         tbl_has: decl_rt("__ultra_tbl_has", 2, true)?,
         tbl_get: decl_rt("__ultra_tbl_get", 3, true)?,
@@ -725,7 +727,7 @@ fn collect_io_strings(
                 }
                 IoExpr::ClockNs => {}
                 IoExpr::SleepUs { us } => visit_str_arg(us, seen, order),
-                IoExpr::MemCmp { a, alen, b, blen } => {
+                IoExpr::MemCmp { a, alen, b, blen } | IoExpr::MemCmpCi { a, alen, b, blen } => {
                     visit_str_arg(a, seen, order);
                     visit_str_arg(alen, seen, order);
                     visit_str_arg(b, seen, order);
@@ -818,7 +820,11 @@ fn collect_io_strings(
                 visit_str_arg(idx, seen, order);
                 visit_str_arg(val, seen, order);
             }
-            IoStmt::VecClear { vec } => visit_str_arg(vec, seen, order),
+            IoStmt::VecClear { vec } | IoStmt::VecSort { vec } => visit_str_arg(vec, seen, order),
+            IoStmt::VecTrunc { vec, new_len } => {
+                visit_str_arg(vec, seen, order);
+                visit_str_arg(new_len, seen, order);
+            }
             IoStmt::If {
                 cond,
                 body,
@@ -960,6 +966,22 @@ fn emit_aot_const_get(
     b.ins().load(types::I64, MemFlagsData::new(), addr, 0)
 }
 
+fn stmts_may_resize_any_vec(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::VecPush { .. } | IoStmt::VecClear { .. } | IoStmt::VecTrunc { .. } => true,
+        IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            matches!(expr, IoExpr::VecPop { .. } | IoExpr::IoCall { .. })
+        }
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_may_resize_any_vec(body) || stmts_may_resize_any_vec(else_body),
+        IoStmt::While { body, .. }
+        | IoStmt::ForRange { body, .. }
+        | IoStmt::ForTbl { body, .. } => stmts_may_resize_any_vec(body),
+        _ => false,
+    })
+}
+
 fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
     stmts.iter().any(|s| match s {
         IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
@@ -1023,6 +1045,8 @@ struct AotIoCtx<'a, 'b> {
     non_neg_vars: HashSet<String>,
     arr_len_vars: HashMap<String, String>,
     proven_arr_bounds: HashSet<(String, String)>,
+    vec_len_vars: HashMap<String, String>,
+    proven_vec_bounds: HashSet<(String, String)>,
     rt_refs: AotRtRefs,
     ext_refs: HashMap<String, (FuncRef, Vec<FfiTy>, FfiTy)>,
     fn_refs: HashMap<String, FuncRef>,
@@ -1083,10 +1107,11 @@ struct AotRtRefs {
     clock_ns: FuncRef,
     sleep_us: FuncRef,
     mem_cmp: FuncRef,
+    mem_cmp_ci: FuncRef,
     vec_new: FuncRef,
     vec_push: FuncRef,
-    vec_pop: FuncRef,
     vec_clear: FuncRef,
+    vec_sort: FuncRef,
     reg_get: FuncRef,
     tbl_has: FuncRef,
     tbl_get: FuncRef,
@@ -1173,10 +1198,11 @@ fn define_aot_io_fn(
         clock_ns: obj.declare_func_in_func(rt.clock_ns, &mut ctx.func),
         sleep_us: obj.declare_func_in_func(rt.sleep_us, &mut ctx.func),
         mem_cmp: obj.declare_func_in_func(rt.mem_cmp, &mut ctx.func),
+        mem_cmp_ci: obj.declare_func_in_func(rt.mem_cmp_ci, &mut ctx.func),
         vec_new: obj.declare_func_in_func(rt.vec_new, &mut ctx.func),
         vec_push: obj.declare_func_in_func(rt.vec_push, &mut ctx.func),
-        vec_pop: obj.declare_func_in_func(rt.vec_pop, &mut ctx.func),
         vec_clear: obj.declare_func_in_func(rt.vec_clear, &mut ctx.func),
+        vec_sort: obj.declare_func_in_func(rt.vec_sort, &mut ctx.func),
         reg_get: obj.declare_func_in_func(rt.reg_get, &mut ctx.func),
         tbl_has: obj.declare_func_in_func(rt.tbl_has, &mut ctx.func),
         tbl_get: obj.declare_func_in_func(rt.tbl_get, &mut ctx.func),
@@ -1245,6 +1271,8 @@ fn define_aot_io_fn(
             non_neg_vars: HashSet::new(),
             arr_len_vars: HashMap::new(),
             proven_arr_bounds: HashSet::new(),
+            vec_len_vars: HashMap::new(),
+            proven_vec_bounds: HashSet::new(),
             rt_refs,
             ext_refs,
             fn_refs,
@@ -1524,7 +1552,7 @@ fn import_io_refs(
                 IoExpr::SleepUs { us } => {
                     import_str_arg(us, obj, func, str_data_ids, str_gvs);
                 }
-                IoExpr::MemCmp { a, alen, b, blen } => {
+                IoExpr::MemCmp { a, alen, b, blen } | IoExpr::MemCmpCi { a, alen, b, blen } => {
                     import_str_arg(a, obj, func, str_data_ids, str_gvs);
                     import_str_arg(alen, obj, func, str_data_ids, str_gvs);
                     import_str_arg(b, obj, func, str_data_ids, str_gvs);
@@ -1623,8 +1651,12 @@ fn import_io_refs(
                 import_str_arg(idx, obj, func, str_data_ids, str_gvs);
                 import_str_arg(val, obj, func, str_data_ids, str_gvs);
             }
-            IoStmt::VecClear { vec } => {
+            IoStmt::VecClear { vec } | IoStmt::VecSort { vec } => {
                 import_str_arg(vec, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::VecTrunc { vec, new_len } => {
+                import_str_arg(vec, obj, func, str_data_ids, str_gvs);
+                import_str_arg(new_len, obj, func, str_data_ids, str_gvs);
             }
             IoStmt::If {
                 cond,
@@ -1756,6 +1788,14 @@ impl AotIoCtx<'_, '_> {
                     self.arr_len_vars.retain(|_, a| a != name);
                     if let IoExpr::ArrLen { arr: IoArg::Var(a) } = expr {
                         self.arr_len_vars.insert(name.clone(), a.clone());
+                    }
+                    self.vec_len_vars.remove(name);
+                    self.vec_len_vars.retain(|_, v| v != name);
+                    if let IoExpr::VecLen { vec: IoArg::Var(v) } = expr {
+                        self.vec_len_vars.insert(name.clone(), v.clone());
+                    }
+                    if matches!(expr, IoExpr::VecPop { .. } | IoExpr::IoCall { .. }) {
+                        self.vec_len_vars.clear();
                     }
                     last = v;
                 }
@@ -1892,18 +1932,38 @@ impl AotIoCtx<'_, '_> {
                     let vv = self.eval_arg(vec);
                     let vx = self.eval_arg(val);
                     self.emit_vec_push_inline(vv, vx);
+                    self.vec_len_vars.clear();
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::VecSet { vec, idx, val } => {
                     let vv = self.eval_arg(vec);
                     let vi = self.eval_arg(idx);
                     let vx = self.eval_arg(val);
-                    self.emit_vec_set_inline(vv, vi, vx);
+                    if let (IoArg::Var(v), IoArg::Var(i)) = (vec, idx)
+                        && self.proven_vec_bounds.contains(&(v.clone(), i.clone()))
+                    {
+                        self.emit_vec_set_unchecked(vv, vi, vx);
+                    } else {
+                        self.emit_vec_set_inline(vv, vi, vx);
+                    }
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::VecClear { vec } => {
                     let vv = self.eval_arg(vec);
                     self.b.ins().call(self.rt_refs.vec_clear, &[vv]);
+                    self.vec_len_vars.clear();
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::VecTrunc { vec, new_len } => {
+                    let vv = self.eval_arg(vec);
+                    let vn = self.eval_arg(new_len);
+                    self.emit_vec_trunc_inline(vv, vn);
+                    self.vec_len_vars.clear();
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::VecSort { vec } => {
+                    let vv = self.eval_arg(vec);
+                    self.b.ins().call(self.rt_refs.vec_sort, &[vv]);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::Break => {
@@ -1997,6 +2057,18 @@ impl AotIoCtx<'_, '_> {
                     } else {
                         None
                     };
+                    let proven_vec_pair = if matches!(start, IoArg::Lit(0))
+                        && !crate::io_jit::stmt_list_mutates_var(body, var)
+                        && !stmts_may_resize_any_vec(body)
+                        && let IoArg::Var(end_var) = end
+                        && let Some(vec_var) = self.vec_len_vars.get(end_var).cloned()
+                        && !crate::io_jit::stmt_list_mutates_var(body, &vec_var)
+                        && self.proven_vec_bounds.insert((vec_var.clone(), var.clone()))
+                    {
+                        Some((vec_var, var.clone()))
+                    } else {
+                        None
+                    };
 
                     let hdr = self.b.create_block();
                     let body_blk = self.b.create_block();
@@ -2028,6 +2100,9 @@ impl AotIoCtx<'_, '_> {
                     self.b.seal_block(exit_blk);
                     if let Some(pair) = proven_pair {
                         self.proven_arr_bounds.remove(&pair);
+                    }
+                    if let Some(pair) = proven_vec_pair {
+                        self.proven_vec_bounds.remove(&pair);
                     }
                     if !was_non_neg {
                         self.non_neg_vars.remove(var);
@@ -2572,6 +2647,17 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.mem_cmp, &[va, val, vb, vbl]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::MemCmpCi { a, alen, b, blen } => {
+                let va = self.eval_arg(a);
+                let val = self.eval_arg(alen);
+                let vb = self.eval_arg(b);
+                let vbl = self.eval_arg(blen);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.mem_cmp_ci, &[va, val, vb, vbl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::VecNew { cap } => {
                 let vc = self.eval_arg(cap);
                 let inst = self.b.ins().call(self.rt_refs.vec_new, &[vc]);
@@ -2580,12 +2666,17 @@ impl AotIoCtx<'_, '_> {
             IoExpr::VecGet { vec, idx } => {
                 let vv = self.eval_arg(vec);
                 let vi = self.eval_arg(idx);
-                Ok(self.emit_vec_get_inline(vv, vi))
+                if let (IoArg::Var(v), IoArg::Var(i)) = (vec, idx)
+                    && self.proven_vec_bounds.contains(&(v.clone(), i.clone()))
+                {
+                    Ok(self.emit_vec_get_unchecked(vv, vi))
+                } else {
+                    Ok(self.emit_vec_get_inline(vv, vi))
+                }
             }
             IoExpr::VecPop { vec } => {
                 let vv = self.eval_arg(vec);
-                let inst = self.b.ins().call(self.rt_refs.vec_pop, &[vv]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_vec_pop_inline(vv))
             }
             IoExpr::VecLen { vec } => {
                 let vv = self.eval_arg(vec);
@@ -2624,6 +2715,44 @@ impl AotIoCtx<'_, '_> {
         self.b.switch_to_block(join);
         self.b.seal_block(join);
         self.b.block_params(join)[0]
+    }
+
+    /// Zero-branch unchecked `vec_get(h, idx)` when `0 <= idx < vec_len(h)` is statically proven!
+    fn emit_vec_get_unchecked(&mut self, h: ClVal, idx: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
+        let off = self.b.ins().ishl_imm_u(idx, 3);
+        let off_p = if self.ptr_ty == types::I64 {
+            off
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, off)
+        };
+        let addr = self.b.ins().iadd(data, off_p);
+        self.b.ins().load(types::I64, mf, addr, 0)
+    }
+
+    /// Zero-branch unchecked `vec_set(h, idx, val)` when `0 <= idx < vec_len(h)` is statically proven!
+    fn emit_vec_set_unchecked(&mut self, h: ClVal, idx: ClVal, val: ClVal) {
+        let mf = MemFlagsData::new();
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
+        let off = self.b.ins().ishl_imm_u(idx, 3);
+        let off_p = if self.ptr_ty == types::I64 {
+            off
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, off)
+        };
+        let addr = self.b.ins().iadd(data, off_p);
+        self.b.ins().store(mf, val, addr, 0);
     }
 
     /// Inline bounds-checked `vec_get(h, idx)` -> `data[idx]` or `0`.
@@ -2745,6 +2874,80 @@ impl AotIoCtx<'_, '_> {
         self.b.switch_to_block(slow_blk);
         self.b.seal_block(slow_blk);
         self.b.ins().call(self.rt_refs.vec_push, &[h, val]);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+    }
+
+    /// Inline fast-path `vec_pop(h)` -> `len > 0 ? data[--len] : 0`.
+    fn emit_vec_pop_inline(&mut self, h: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let non_null = self.b.ins().icmp(IntCC::NotEqual, h, zero);
+        let chk_blk = self.b.create_block();
+        let pop_blk = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.ins().brif(non_null, chk_blk, &[], join, &[zero.into()]);
+
+        self.b.switch_to_block(chk_blk);
+        self.b.seal_block(chk_blk);
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        let len = self.b.ins().load(types::I64, mf, hp, 8);
+        let has_el = self.b.ins().icmp(IntCC::NotEqual, len, zero);
+        self.b.ins().brif(has_el, pop_blk, &[], join, &[zero.into()]);
+
+        self.b.switch_to_block(pop_blk);
+        self.b.seal_block(pop_blk);
+        let new_len = self.b.ins().iadd_imm_s(len, -1);
+        self.b.ins().store(mf, new_len, hp, 8);
+        let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
+        let off = self.b.ins().ishl_imm_u(new_len, 3);
+        let off_p = if self.ptr_ty == types::I64 {
+            off
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, off)
+        };
+        let addr = self.b.ins().iadd(data, off_p);
+        let val = self.b.ins().load(types::I64, mf, addr, 0);
+        self.b.ins().jump(join, &[val.into()]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Inline O(1) `vec_trunc(h, new_len)` -> clamps `len` to `min(len, max(0, new_len))`.
+    fn emit_vec_trunc_inline(&mut self, h: ClVal, new_len: ClVal) {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let non_null = self.b.ins().icmp(IntCC::NotEqual, h, zero);
+        let chk_blk = self.b.create_block();
+        let st_blk = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.ins().brif(non_null, chk_blk, &[], join, &[]);
+
+        self.b.switch_to_block(chk_blk);
+        self.b.seal_block(chk_blk);
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        let neg = self.b.ins().icmp(IntCC::SignedLessThan, new_len, zero);
+        let clamped = self.b.ins().select(neg, zero, new_len);
+        let len = self.b.ins().load(types::I64, mf, hp, 8);
+        let shrink = self.b.ins().icmp(IntCC::UnsignedLessThan, clamped, len);
+        self.b.ins().brif(shrink, st_blk, &[], join, &[]);
+
+        self.b.switch_to_block(st_blk);
+        self.b.seal_block(st_blk);
+        self.b.ins().store(mf, clamped, hp, 8);
         self.b.ins().jump(join, &[]);
 
         self.b.switch_to_block(join);
@@ -3681,6 +3884,20 @@ int64_t __ultra_mem_cmp(int64_t a, int64_t alen, int64_t b, int64_t blen) {
     }
     return la < lb ? -1 : (la > lb ? 1 : 0);
 }
+int64_t __ultra_mem_cmp_ci(int64_t a, int64_t alen, int64_t b, int64_t blen) {
+    const uint8_t *pa = (const uint8_t *)(uintptr_t)a;
+    const uint8_t *pb = (const uint8_t *)(uintptr_t)b;
+    size_t la = (a && alen > 0) ? (size_t)alen : 0;
+    size_t lb = (b && blen > 0) ? (size_t)blen : 0;
+    size_t m = la < lb ? la : lb;
+    for (size_t i = 0; i < m; i++) {
+        uint8_t ca = pa[i], cb = pb[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return la < lb ? -1 : (la > lb ? 1 : 0);
+}
 int64_t __ultra_vec_new(int64_t cap) {
     size_t c = cap > 8 ? (size_t)cap : 8;
     UltraVec *uv = (UltraVec *)malloc(sizeof(UltraVec));
@@ -3723,6 +3940,66 @@ int64_t __ultra_vec_ptr(int64_t h) {
 }
 void __ultra_vec_clear(int64_t h) {
     if (h) ((UltraVec *)(uintptr_t)h)->len = 0;
+}
+static void __ultra_heapsort_i64(int64_t *a, size_t n) {
+    for (size_t s = n / 2; s > 0; s--) {
+        size_t i = s - 1;
+        int64_t v = a[i];
+        while (2 * i + 1 < n) {
+            size_t c = 2 * i + 1;
+            if (c + 1 < n && a[c + 1] > a[c]) c++;
+            if (a[c] <= v) break;
+            a[i] = a[c]; i = c;
+        }
+        a[i] = v;
+    }
+    for (size_t e = n; e > 1; e--) {
+        int64_t v = a[e - 1]; a[e - 1] = a[0];
+        size_t i = 0, lim = e - 1;
+        while (2 * i + 1 < lim) {
+            size_t c = 2 * i + 1;
+            if (c + 1 < lim && a[c + 1] > a[c]) c++;
+            if (a[c] <= v) break;
+            a[i] = a[c]; i = c;
+        }
+        a[i] = v;
+    }
+}
+static void __ultra_introsort_i64(int64_t *a, size_t n, int depth) {
+    while (n > 24) {
+        if (depth == 0) { __ultra_heapsort_i64(a, n); return; }
+        depth--;
+        size_t m = n >> 1;
+        int64_t x = a[0], y = a[m], z = a[n - 1];
+        int64_t piv = (x < y) ? ((y < z) ? y : ((x < z) ? z : x))
+                              : ((x < z) ? x : ((y < z) ? z : y));
+        size_t i = 0, j = n - 1;
+        for (;;) {
+            while (a[i] < piv) i++;
+            while (a[j] > piv) j--;
+            if (i >= j) break;
+            int64_t t = a[i]; a[i] = a[j]; a[j] = t;
+            i++; j--;
+        }
+        size_t left = j + 1;
+        if (left < n - left) {
+            __ultra_introsort_i64(a, left, depth);
+            a += left; n -= left;
+        } else {
+            __ultra_introsort_i64(a + left, n - left, depth);
+            n = left;
+        }
+    }
+    for (size_t i = 1; i < n; i++) {
+        int64_t v = a[i]; size_t j = i;
+        while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+        a[j] = v;
+    }
+}
+void __ultra_vec_sort(int64_t h) {
+    if (!h) return;
+    UltraVec *uv = (UltraVec *)(uintptr_t)h;
+    if (uv->len > 1) __ultra_introsort_i64(uv->data, uv->len, 48);
 }
 static inline int64_t u_divz(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a / b); }
 static inline int64_t u_rem(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a % b); }

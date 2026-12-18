@@ -557,6 +557,8 @@ pub enum IoExpr {
     ClockNs,
     /// Lexicographical byte-slice comparison (`memcmp`); returns `-1`, `0`, or `1`.
     MemCmp { a: IoArg, alen: IoArg, b: IoArg, blen: IoArg },
+    /// Case-insensitive ASCII lexicographical byte-slice comparison; returns `-1`, `0`, or `1`.
+    MemCmpCi { a: IoArg, alen: IoArg, b: IoArg, blen: IoArg },
     /// Safe auto-growing `Vec<i64>` (`vec_new [cap]` -> handle; frame-reclaimed unless returned).
     VecNew { cap: IoArg },
     /// Safe bounds-checked read `v[idx]` (returns `0` if out of bounds).
@@ -621,6 +623,10 @@ pub enum IoStmt {
     VecSet { vec: IoArg, idx: IoArg, val: IoArg },
     /// Clears a `vec` to length 0 (keeping capacity).
     VecClear { vec: IoArg },
+    /// Truncates a `vec` in O(1) to `min(len, max(0, new_len))` (keeping capacity).
+    VecTrunc { vec: IoArg, new_len: IoArg },
+    /// Sorts a `vec` of signed `i64` values ascending in-place (O(N log N) native sort).
+    VecSort { vec: IoArg },
     While { cond: IoArg, body: Vec<IoStmt> },
     If {
         cond: IoArg,
@@ -1087,6 +1093,8 @@ where
             | IoStmt::VecPush { .. }
             | IoStmt::VecSet { .. }
             | IoStmt::VecClear { .. }
+            | IoStmt::VecTrunc { .. }
+            | IoStmt::VecSort { .. }
             | IoStmt::Break => {}
         }
     }
@@ -1190,6 +1198,8 @@ fn rewrite_io_stmts(
             | IoStmt::VecPush { .. }
             | IoStmt::VecSet { .. }
             | IoStmt::VecClear { .. }
+            | IoStmt::VecTrunc { .. }
+            | IoStmt::VecSort { .. }
             | IoStmt::Break => {}
         }
     }
@@ -1264,16 +1274,20 @@ fn resolve_struct_expr(
                 };
                 let Some(&elem_size) = arr_types.get(var) else {
                     return Err(format!(
-                        "in io `{io_name}`: `{var}[...]` requires a typed array (use `{var} = array i64 N` or annotate param `{var}:i64[]`)"
+                        "in io `{io_name}`: `{var}[...]` requires a typed array or vec (use `{var} = array i64 N`, `{var} = vec_new`, or annotate param `{var}:i64[]` / `{var}:vec`)"
                     ));
                 };
                 let arr = IoArg::Var(var.clone());
                 let idx = idx_arg.clone();
-                *expr = IoExpr::ArrGet {
-                    arr,
-                    idx,
-                    elem_size,
-                };
+                if elem_size == 9 {
+                    *expr = IoExpr::VecGet { vec: arr, idx };
+                } else {
+                    *expr = IoExpr::ArrGet {
+                        arr,
+                        idx,
+                        elem_size,
+                    };
+                }
                 return Ok(None);
             }
             "__struct_sizeof" => {
@@ -1340,6 +1354,9 @@ fn resolve_struct_expr(
             }
             _ => {}
         }
+    }
+    if matches!(expr, IoExpr::VecNew { .. }) {
+        return Ok(Some(InferredVarTy::Array(9)));
     }
     if let IoExpr::Val(IoArg::Var(src)) = expr {
         if let Some(s) = var_types.get(src) {
@@ -1412,18 +1429,22 @@ fn resolve_struct_stmts(
                         };
                         let Some(&elem_size) = arr_types.get(var) else {
                             return Err(format!(
-                                "in io `{io_name}`: `{var}[...] = ...` requires a typed array (use `{var} = array i64 N` or annotate param `{var}:i64[]`)"
+                                "in io `{io_name}`: `{var}[...] = ...` requires a typed array or vec (use `{var} = array i64 N`, `{var} = vec_new`, or annotate param `{var}:i64[]` / `{var}:vec`)"
                             ));
                         };
                         let arr = IoArg::Var(var.clone());
                         let idx = idx_arg.clone();
                         let val = val_arg.clone();
-                        *stmt = IoStmt::ArrSet {
-                            arr,
-                            idx,
-                            val,
-                            elem_size,
-                        };
+                        if elem_size == 9 {
+                            *stmt = IoStmt::VecSet { vec: arr, idx, val };
+                        } else {
+                            *stmt = IoStmt::ArrSet {
+                                arr,
+                                idx,
+                                val,
+                                elem_size,
+                            };
+                        }
                         continue;
                     }
                 }
@@ -1465,6 +1486,8 @@ fn resolve_struct_stmts(
             | IoStmt::VecPush { .. }
             | IoStmt::VecSet { .. }
             | IoStmt::VecClear { .. }
+            | IoStmt::VecTrunc { .. }
+            | IoStmt::VecSort { .. }
             | IoStmt::Break => {}
         }
     }

@@ -832,6 +832,12 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
             IoStmt::VecClear { vec } => {
                 let _ = writeln!(out, "{pad}vec_clear {}", fmt_io_arg(vec));
             }
+            IoStmt::VecTrunc { vec, new_len } => {
+                let _ = writeln!(out, "{pad}vec_trunc {} {}", fmt_io_arg(vec), fmt_io_arg(new_len));
+            }
+            IoStmt::VecSort { vec } => {
+                let _ = writeln!(out, "{pad}vec_sort {}", fmt_io_arg(vec));
+            }
         }
     }
 }
@@ -1085,6 +1091,13 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::SleepUs { us } => format!("sleep_us {}", fmt_io_arg(us)),
         IoExpr::MemCmp { a, alen, b, blen } => format!(
             "mem_cmp {} {} {} {}",
+            fmt_io_arg(a),
+            fmt_io_arg(alen),
+            fmt_io_arg(b),
+            fmt_io_arg(blen)
+        ),
+        IoExpr::MemCmpCi { a, alen, b, blen } => format!(
+            "mem_cmp_ci {} {} {} {}",
             fmt_io_arg(a),
             fmt_io_arg(alen),
             fmt_io_arg(b),

@@ -269,6 +269,12 @@ pub enum FastExpr {
         b: FastArg,
         blen: FastArg,
     },
+    MemCmpCi {
+        a: FastArg,
+        alen: FastArg,
+        b: FastArg,
+        blen: FastArg,
+    },
     VecNew {
         cap: FastArg,
     },
@@ -383,6 +389,13 @@ pub enum FastStmt {
         val: FastArg,
     },
     VecClear {
+        vec: FastArg,
+    },
+    VecTrunc {
+        vec: FastArg,
+        new_len: FastArg,
+    },
+    VecSort {
         vec: FastArg,
     },
     If {
@@ -731,6 +744,17 @@ impl<'a> SlotCompiler<'a> {
                 }
                 IoStmt::VecClear { vec } => {
                     out.push(FastStmt::VecClear {
+                        vec: self.resolve_int_arg(vec)?,
+                    });
+                }
+                IoStmt::VecTrunc { vec, new_len } => {
+                    out.push(FastStmt::VecTrunc {
+                        vec: self.resolve_int_arg(vec)?,
+                        new_len: self.resolve_int_arg(new_len)?,
+                    });
+                }
+                IoStmt::VecSort { vec } => {
+                    out.push(FastStmt::VecSort {
                         vec: self.resolve_int_arg(vec)?,
                     });
                 }
@@ -1209,6 +1233,12 @@ impl<'a> SlotCompiler<'a> {
                 us: self.resolve_int_arg(us)?,
             }),
             IoExpr::MemCmp { a, alen, b, blen } => Ok(FastExpr::MemCmp {
+                a: self.resolve_int_arg(a)?,
+                alen: self.resolve_int_arg(alen)?,
+                b: self.resolve_int_arg(b)?,
+                blen: self.resolve_int_arg(blen)?,
+            }),
+            IoExpr::MemCmpCi { a, alen, b, blen } => Ok(FastExpr::MemCmpCi {
                 a: self.resolve_int_arg(a)?,
                 alen: self.resolve_int_arg(alen)?,
                 b: self.resolve_int_arg(b)?,

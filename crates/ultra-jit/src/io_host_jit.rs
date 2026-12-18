@@ -859,6 +859,25 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                         &[vv],
                     );
                 }
+                IoStmt::VecTrunc { vec, new_len } => {
+                    let vv = self.eval_arg(vec)?;
+                    let vn = self.eval_arg(new_len)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_vec_trunc as *const () as usize,
+                        &[vv, vn],
+                    );
+                }
+                IoStmt::VecSort { vec } => {
+                    let vv = self.eval_arg(vec)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_vec_sort as *const () as usize,
+                        &[vv],
+                    );
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -1649,6 +1668,18 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     self.b,
                     self.ptr_ty,
                     crate::io_jit::ultra_mem_cmp as *const () as usize,
+                    &[va, val, vb, vbl],
+                ))
+            }
+            IoExpr::MemCmpCi { a, alen, b, blen } => {
+                let va = self.eval_arg(a)?;
+                let val = self.eval_arg(alen)?;
+                let vb = self.eval_arg(b)?;
+                let vbl = self.eval_arg(blen)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_cmp_ci as *const () as usize,
                     &[va, val, vb, vbl],
                 ))
             }

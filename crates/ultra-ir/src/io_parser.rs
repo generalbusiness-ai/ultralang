@@ -241,6 +241,9 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
                         };
                         pstructs.push(None);
                         parrays.push(Some(esz));
+                    } else if pty == "vec" {
+                        pstructs.push(None);
+                        parrays.push(Some(9));
                     } else if !pty.is_empty() && !is_prim_ty(pty) {
                         pstructs.push(Some(pty.to_string()));
                         parrays.push(None);
@@ -400,6 +403,116 @@ fn desugar_infix(
     tmp_counter: &mut usize,
     pre: &mut Vec<IoStmt>,
 ) -> Result<Vec<String>, ParseError> {
+    // Inline short-circuiting conditional expression: `if <cond> then <a> [elif <c2> then <a2>]* else <b> end`
+    if toks.len() >= 6 && toks[0] == "if" && toks.last().map(String::as_str) == Some("end") {
+        let mut depth = 0usize;
+        let mut then_pos = None;
+        let mut else_pos = None;
+        let mut is_elif = false;
+        for (i, tok) in toks.iter().enumerate().take(toks.len() - 1).skip(1) {
+            match tok.as_str() {
+                "if" => depth += 1,
+                "end" => depth = depth.saturating_sub(1),
+                "then" if depth == 0 && then_pos.is_none() => then_pos = Some(i),
+                "elif" if depth == 0 && then_pos.is_some() && else_pos.is_none() => {
+                    else_pos = Some(i);
+                    is_elif = true;
+                }
+                "else" if depth == 0 && then_pos.is_some() && else_pos.is_none() => {
+                    else_pos = Some(i);
+                }
+                _ => {}
+            }
+        }
+        if let (Some(ti), Some(ei)) = (then_pos, else_pos) {
+            let cond_toks = desugar_infix(&toks[1..ti], line_no, tmp_counter, pre)?;
+            let cond_arg = if cond_toks.len() == 1 {
+                parse_io_arg(&cond_toks[0], line_no)?
+            } else {
+                let ce = parse_io_expr(&cond_toks, line_no)?;
+                let ct = format!("__ifc_{}", *tmp_counter);
+                *tmp_counter += 1;
+                pre.push(IoStmt::Let { name: ct.clone(), expr: ce });
+                IoArg::Var(ct)
+            };
+            let res_var = format!("__ifr_{}", *tmp_counter);
+            *tmp_counter += 1;
+            pre.push(IoStmt::Let {
+                name: res_var.clone(),
+                expr: IoExpr::Val(IoArg::Lit(0)),
+            });
+            let mut then_body = Vec::new();
+            let then_toks = desugar_infix(&toks[ti + 1..ei], line_no, tmp_counter, &mut then_body)?;
+            let then_expr = parse_io_expr(&then_toks, line_no)?;
+            then_body.push(IoStmt::Set {
+                name: res_var.clone(),
+                expr: then_expr,
+            });
+            let mut else_body = Vec::new();
+            let else_slice: Vec<String> = if is_elif {
+                let mut v = Vec::with_capacity(toks.len() - ei);
+                v.push("if".to_string());
+                v.extend_from_slice(&toks[ei + 1..]);
+                v
+            } else {
+                toks[ei + 1..toks.len() - 1].to_vec()
+            };
+            let else_toks = desugar_infix(&else_slice, line_no, tmp_counter, &mut else_body)?;
+            let else_expr = parse_io_expr(&else_toks, line_no)?;
+            else_body.push(IoStmt::Set {
+                name: res_var.clone(),
+                expr: else_expr,
+            });
+            pre.push(IoStmt::If {
+                cond: cond_arg,
+                body: then_body,
+                else_body,
+            });
+            return Ok(vec![res_var]);
+        }
+    }
+    // Safe short-circuiting slice equality against string literal: `str_eq <ptr> <len> "<lit>"`
+    if toks.len() == 4
+        && toks[0] == "str_eq"
+        && let Ok(IoArg::Str(lit)) = parse_io_arg(&toks[3], line_no)
+    {
+        let ptr_arg = parse_io_arg(&toks[1], line_no)?;
+        let len_arg = parse_io_arg(&toks[2], line_no)?;
+        let lit_len = lit.len() as i64;
+        let len_ok = format!("__se_l_{}", *tmp_counter);
+        let res_var = format!("__se_r_{}", *tmp_counter);
+        *tmp_counter += 1;
+        pre.push(IoStmt::Let {
+            name: len_ok.clone(),
+            expr: IoExpr::Bin {
+                op: BinOp::Eq,
+                a: len_arg,
+                b: IoArg::Lit(lit_len),
+            },
+        });
+        pre.push(IoStmt::Let {
+            name: res_var.clone(),
+            expr: IoExpr::Val(IoArg::Lit(0)),
+        });
+        let eq_expr = if lit_len == 0 {
+            IoExpr::Val(IoArg::Lit(1))
+        } else {
+            IoExpr::MemEq {
+                a: ptr_arg,
+                b: IoArg::Str(lit),
+                len: IoArg::Lit(lit_len),
+            }
+        };
+        pre.push(IoStmt::If {
+            cond: IoArg::Var(len_ok),
+            body: vec![IoStmt::Set {
+                name: res_var.clone(),
+                expr: eq_expr,
+            }],
+            else_body: Vec::new(),
+        });
+        return Ok(vec![res_var]);
+    }
     if toks.len() == 2 && toks[0] == "!" {
         return Ok(vec!["not".to_string(), toks[1].clone()]);
     }
@@ -977,8 +1090,18 @@ fn parse_io_stmts_until(
                 }
             }
             "if" => {
-                let chain = parse_if_chain(&toks[1..], *line_no, lines, pos, tmp_counter)?;
-                out.extend(chain);
+                if toks.len() >= 6
+                    && toks.last().map(String::as_str) == Some("end")
+                    && toks.iter().any(|t| t == "then")
+                {
+                    let flat = desugar_parens(&toks, *line_no, tmp_counter, &mut out)?;
+                    let flat = desugar_infix(&flat, *line_no, tmp_counter, &mut out)?;
+                    let expr = parse_io_expr(&flat, *line_no)?;
+                    out.push(IoStmt::Expr(expr));
+                } else {
+                    let chain = parse_if_chain(&toks[1..], *line_no, lines, pos, tmp_counter)?;
+                    out.extend(chain);
+                }
             }
             "match" => {
                 let stmts = parse_match_block(&toks[1..], *line_no, lines, pos, tmp_counter)?;
@@ -1463,6 +1586,29 @@ fn parse_io_stmts_until(
                             vec: parse_io_arg(&flat[1], *line_no)?,
                         });
                     }
+                    "vec_trunc" => {
+                        if flat.len() != 3 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "vec_trunc expects: vec_trunc <vec> <new_len>".into(),
+                            });
+                        }
+                        out.push(IoStmt::VecTrunc {
+                            vec: parse_io_arg(&flat[1], *line_no)?,
+                            new_len: parse_io_arg(&flat[2], *line_no)?,
+                        });
+                    }
+                    "vec_sort" => {
+                        if flat.len() != 2 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "vec_sort expects: vec_sort <vec>".into(),
+                            });
+                        }
+                        out.push(IoStmt::VecSort {
+                            vec: parse_io_arg(&flat[1], *line_no)?,
+                        });
+                    }
                     "set" => {
                         if flat.len() < 3 {
                             return Err(ParseError {
@@ -1785,10 +1931,22 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             })
         }
         "mem_find" => {
+            if toks.len() == 4
+                && let Ok(IoArg::Str(s)) = parse_io_arg(&toks[3], line_no)
+            {
+                let slen = s.len() as i64;
+                return Ok(IoExpr::MemFind {
+                    hay: parse_io_arg(&toks[1], line_no)?,
+                    hlen: parse_io_arg(&toks[2], line_no)?,
+                    needle: IoArg::Str(s),
+                    nlen: IoArg::Lit(slen),
+                });
+            }
             if toks.len() != 5 {
                 return Err(ParseError {
                     line: line_no,
-                    message: "mem_find expects: mem_find <hay> <hlen> <needle> <nlen>".into(),
+                    message: "mem_find expects: mem_find <hay> <hlen> <needle> <nlen> (or \"lit\")"
+                        .into(),
                 });
             }
             Ok(IoExpr::MemFind {
@@ -2259,19 +2417,39 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 us: parse_io_arg(&toks[1], line_no)?,
             })
         }
-        "mem_cmp" => {
-            if toks.len() != 5 {
+        "mem_cmp" | "mem_cmp_ci" => {
+            let is_ci = toks[0] == "mem_cmp_ci";
+            let (a, alen, b, blen) = if toks.len() == 4
+                && let Ok(IoArg::Str(s)) = parse_io_arg(&toks[3], line_no)
+            {
+                let slen = s.len() as i64;
+                (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    IoArg::Str(s),
+                    IoArg::Lit(slen),
+                )
+            } else if toks.len() == 5 {
+                (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    parse_io_arg(&toks[3], line_no)?,
+                    parse_io_arg(&toks[4], line_no)?,
+                )
+            } else {
                 return Err(ParseError {
                     line: line_no,
-                    message: "mem_cmp expects: mem_cmp <a> <alen> <b> <blen>".into(),
+                    message: format!(
+                        "{} expects: {} <a> <alen> <b> <blen> (or \"lit\")",
+                        toks[0], toks[0]
+                    ),
                 });
+            };
+            if is_ci {
+                Ok(IoExpr::MemCmpCi { a, alen, b, blen })
+            } else {
+                Ok(IoExpr::MemCmp { a, alen, b, blen })
             }
-            Ok(IoExpr::MemCmp {
-                a: parse_io_arg(&toks[1], line_no)?,
-                alen: parse_io_arg(&toks[2], line_no)?,
-                b: parse_io_arg(&toks[3], line_no)?,
-                blen: parse_io_arg(&toks[4], line_no)?,
-            })
         }
         "vec_new" => {
             let cap = if toks.len() == 1 {

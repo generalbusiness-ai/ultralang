@@ -72,7 +72,12 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     continue;
                 }
             } else {
+                let code_part = strip_comment(trimmed).trim();
+                let is_inline_if = first == "if"
+                    && code_part.split_whitespace().last() == Some("end")
+                    && code_part.split_whitespace().any(|t| t == "then");
                 if !is_assign
+                    && !is_inline_if
                     && matches!(
                         first,
                         "while" | "if" | "for" | "for_range" | "for_tbl" | "match"
