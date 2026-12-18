@@ -66,6 +66,8 @@ pub struct UltraJit {
     array_cache: HashMap<ContentHash, CompiledArrayKernel>,
     pipeline_cache: HashMap<ContentHash, CompiledPipelineKernel>,
     io_cache: HashMap<ContentHash, (FuncId, NativeIoFn)>,
+    const_tables: HashMap<String, (*const i64, usize)>,
+    const_arena: Vec<Box<[i64]>>,
     fn_counter: u64,
 }
 
@@ -88,6 +90,8 @@ impl UltraJit {
             array_cache: HashMap::new(),
             pipeline_cache: HashMap::new(),
             io_cache: HashMap::new(),
+            const_tables: HashMap::new(),
+            const_arena: Vec::new(),
             fn_counter: 0,
         })
     }
@@ -102,6 +106,16 @@ impl UltraJit {
         let mut name_to_hash: HashMap<String, ContentHash> = HashMap::new();
         for f in &checked.fns {
             name_to_hash.insert(f.def.name.clone(), f.content_hash);
+        }
+
+        // Materialize module `const` lookup tables into stable pinned heap slices for native JIT loads.
+        self.const_tables.clear();
+        for c in &checked.module.consts {
+            let boxed: Box<[i64]> = c.values.clone().into_boxed_slice();
+            let ptr = boxed.as_ptr();
+            let len = boxed.len();
+            self.const_arena.push(boxed);
+            self.const_tables.insert(c.name.clone(), (ptr, len));
         }
 
         // Pass 1: Pure scalar functions (topological DAG order, with small-callee inlining).
@@ -247,6 +261,7 @@ impl UltraJit {
                             checked,
                             &scalar_ids,
                             &io_ids,
+                            &self.const_tables,
                         )?;
                         let key = io_cache_key(mod_hash, &io_def.name);
                         self.io_cache.insert(key, (fid, native));
@@ -881,6 +896,26 @@ impl UltraJit {
                         args.iter().map(|a| resolve(*a, &slots).into_owned()).collect();
                     self.run_fn(checked, func, &resolved)?
                 }
+                Op::ConstGet { name, idx } => {
+                    let i = resolve(*idx, &slots).as_scalar()?;
+                    let c = checked
+                        .module
+                        .consts
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .ok_or_else(|| EvalError::UnknownFn(name.clone()))?;
+                    let clamped = i.clamp(0, (c.values.len().saturating_sub(1)) as i64) as usize;
+                    Value::Scalar(c.values[clamped])
+                }
+                Op::ConstLen { name } => {
+                    let c = checked
+                        .module
+                        .consts
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .ok_or_else(|| EvalError::UnknownFn(name.clone()))?;
+                    Value::Scalar(c.values.len() as i64)
+                }
             };
             slots.push(val);
         }
@@ -971,6 +1006,21 @@ impl UltraJit {
                             let inst = b.ins().call(fref, &call_args);
                             b.inst_results(inst)[0]
                         }
+                    }
+                    Op::ConstGet { name, idx } => {
+                        let iv = load_arg(*idx, &vals, &mut b);
+                        let (ptr, len) = self.const_tables[name];
+                        emit_const_get(
+                            &mut b,
+                            self.module.target_config().pointer_type(),
+                            ptr,
+                            len,
+                            iv,
+                        )
+                    }
+                    Op::ConstLen { name } => {
+                        let (_, len) = self.const_tables[name];
+                        b.ins().iconst(types::I64, len as i64)
                     }
                     Op::Fix {
                         max_steps,
@@ -1155,9 +1205,41 @@ fn is_native_scalar_eligible(f: &CheckedFn) -> bool {
     f.def.ops.iter().all(|op| {
         matches!(
             op,
-            Op::Id(_) | Op::Bin { .. } | Op::Un { .. } | Op::Sel { .. } | Op::Call { .. } | Op::Fix { .. }
+            Op::Id(_)
+                | Op::Bin { .. }
+                | Op::Un { .. }
+                | Op::Sel { .. }
+                | Op::Call { .. }
+                | Op::Fix { .. }
+                | Op::ConstGet { .. }
+                | Op::ConstLen { .. }
         )
     })
+}
+
+pub(crate) fn emit_const_get(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    ptr: *const i64,
+    len: usize,
+    idx: ClVal,
+) -> ClVal {
+    let zero = b.ins().iconst(types::I64, 0);
+    let max_i = b.ins().iconst(types::I64, len.saturating_sub(1) as i64);
+    let lt0 = b.ins().icmp(IntCC::SignedLessThan, idx, zero);
+    let idx1 = b.ins().select(lt0, zero, idx);
+    let gt_max = b.ins().icmp(IntCC::SignedGreaterThan, idx1, max_i);
+    let clamped = b.ins().select(gt_max, max_i, idx1);
+    let off = b.ins().ishl_imm_u(clamped, 3);
+    let base = b.ins().iconst(types::I64, ptr as usize as i64);
+    let addr_i64 = b.ins().iadd(base, off);
+    let addr = if ptr_ty == types::I64 {
+        addr_i64
+    } else {
+        b.ins().ireduce(ptr_ty, addr_i64)
+    };
+    b.ins()
+        .load(types::I64, cranelift_codegen::ir::MemFlagsData::new(), addr, 0)
 }
 
 fn scalar_deps(f: &CheckedFn) -> Vec<String> {

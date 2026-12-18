@@ -146,6 +146,8 @@ pub enum CompiledTxOp {
     Guard(Arg),
     Emit { tag: i64, val: Arg },
     CallFn { func: String, args: Vec<Arg> },
+    ConstGet { name: String, idx: Arg },
+    ConstLen { name: String },
 }
 
 /// Pre-compiled transaction with pre-resolved schema indices and rollback fast-path flags.
@@ -365,6 +367,13 @@ fn compile_single_tx(
             TxOp::CallFn { func, args } => CompiledTxOp::CallFn {
                 func: func.clone(),
                 args: args.clone(),
+            },
+            TxOp::ConstGet { name, idx } => CompiledTxOp::ConstGet {
+                name: name.clone(),
+                idx: *idx,
+            },
+            TxOp::ConstLen { name } => CompiledTxOp::ConstLen {
+                name: name.clone(),
             },
         })
         .collect();
@@ -730,6 +739,11 @@ fn exec_compiled_inner(
                 let a: Vec<i64> = args.iter().map(|x| eval_arg(*x, slots)).collect();
                 call_fn(func, &a)
             }
+            CompiledTxOp::ConstGet { name, idx } => {
+                let i = eval_arg(*idx, slots);
+                call_fn(&format!("__const_get:{name}"), &[i])
+            }
+            CompiledTxOp::ConstLen { name } => call_fn(&format!("__const_len:{name}"), &[]),
         };
         slots.push(val);
     }
@@ -785,10 +799,23 @@ pub fn exec_tx_on_snapshot(
 fn eval_scalar_fn(
     fns: &[FnDef],
     fn_map: &HashMap<&str, usize>,
+    consts: &HashMap<&str, &[i64]>,
     name: &str,
     args: &[i64],
     depth: usize,
 ) -> i64 {
+    if let Some(cname) = name.strip_prefix("__const_get:") {
+        if let Some(vals) = consts.get(cname)
+            && !vals.is_empty()
+        {
+            let i = args.first().copied().unwrap_or(0).clamp(0, (vals.len() - 1) as i64) as usize;
+            return vals[i];
+        }
+        return 0;
+    }
+    if let Some(cname) = name.strip_prefix("__const_len:") {
+        return consts.get(cname).map_or(0, |v| v.len() as i64);
+    }
     if depth >= 64 {
         return 0;
     }
@@ -815,8 +842,19 @@ fn eval_scalar_fn(
             }
             Op::Call { func, args } => {
                 let sub: Vec<i64> = args.iter().map(|x| eval_arg(*x, &slots)).collect();
-                eval_scalar_fn(fns, fn_map, func, &sub, depth + 1)
+                eval_scalar_fn(fns, fn_map, consts, func, &sub, depth + 1)
             }
+            Op::ConstGet { name, idx } => {
+                if let Some(vals) = consts.get(name.as_str())
+                    && !vals.is_empty()
+                {
+                    let i = eval_arg(*idx, &slots).clamp(0, (vals.len() - 1) as i64) as usize;
+                    vals[i]
+                } else {
+                    0
+                }
+            }
+            Op::ConstLen { name } => consts.get(name.as_str()).map_or(0, |v| v.len() as i64),
             _ => 0,
         };
         slots.push(v);
@@ -888,6 +926,12 @@ pub fn model_check(
         .enumerate()
         .map(|(i, f)| (f.name.as_str(), i))
         .collect();
+    let consts_map: HashMap<&str, &[i64]> = checked
+        .module
+        .consts
+        .iter()
+        .map(|c| (c.name.as_str(), c.values.as_slice()))
+        .collect();
 
     let init = StateSnapshot::initial(schema);
     if let Some((inv_name, reason)) = check_compiled_invs(&compiled_invs, &init) {
@@ -949,6 +993,7 @@ pub fn model_check(
             &tx_domains,
             fns_ref,
             &fn_map,
+            &consts_map,
             cfg,
             start,
         )?;
@@ -974,7 +1019,7 @@ pub fn model_check(
                 &mut next,
                 Some(cfg.max_cap),
                 &mut slots,
-                |fn_name, fn_args| eval_scalar_fn(fns_ref, &fn_map, fn_name, fn_args, 0),
+                |fn_name, fn_args| eval_scalar_fn(fns_ref, &fn_map, &consts_map, fn_name, fn_args, 0),
             ) {
                 return Err(ModelCheckFailure {
                     invariant: "reg_range_safety".into(),
@@ -1194,6 +1239,9 @@ fn collect_tx_observable_reads(tx: &CompiledTx, slice: &mut CoiSlice) -> bool {
                     mark_arg_obs(*a, &mut obs);
                 }
             }
+            CompiledTxOp::ConstGet { idx, .. } => {
+                mark_arg_obs(*idx, &mut obs);
+            }
             CompiledTxOp::RegGet { idx } if !slice.regs[*idx] => {
                 slice.regs[*idx] = true;
                 changed = true;
@@ -1361,6 +1409,7 @@ fn run_coi_bfs(
     tx_domains: &[Vec<Vec<i64>>],
     fns_ref: &[FnDef],
     fn_map: &HashMap<&str, usize>,
+    consts_map: &HashMap<&str, &[i64]>,
     cfg: ModelCheckConfig,
     start: Instant,
 ) -> Result<(usize, usize, bool), ModelCheckFailure> {
@@ -1398,7 +1447,7 @@ fn run_coi_bfs(
                     &mut next,
                     Some(cfg.max_cap),
                     &mut slots,
-                    |fn_name, fn_args| eval_scalar_fn(fns_ref, fn_map, fn_name, fn_args, 0),
+                    |fn_name, fn_args| eval_scalar_fn(fns_ref, fn_map, consts_map, fn_name, fn_args, 0),
                 );
                 transitions_fired += 1;
 

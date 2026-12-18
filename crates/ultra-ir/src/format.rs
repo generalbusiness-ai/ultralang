@@ -26,6 +26,17 @@ pub fn format_module(m: &Module) -> String {
         format_ext(&mut out, ext);
     }
 
+    // 1.5. Top-level immutable `const` lookup tables.
+    if !m.consts.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        for c in &m.consts {
+            let vals: Vec<String> = c.values.iter().map(ToString::to_string).collect();
+            let _ = writeln!(out, "const {} = [{}]", c.name, vals.join(", "));
+        }
+    }
+
     // 2. Bounded state schema.
     if let Some(s) = &m.state {
         if !out.is_empty() {
@@ -379,6 +390,12 @@ fn format_fn_op(out: &mut String, op: &Op) {
                 let _ = writeln!(out, "call {func} {a}");
             }
         }
+        Op::ConstGet { name, idx } => {
+            let _ = writeln!(out, "const_get {name} {idx}");
+        }
+        Op::ConstLen { name } => {
+            let _ = writeln!(out, "const_len {name}");
+        }
     }
 }
 
@@ -488,6 +505,12 @@ fn format_tx_op(out: &mut String, op: &TxOp) {
             } else {
                 let _ = writeln!(out, "call {func} {a}");
             }
+        }
+        TxOp::ConstGet { name, idx } => {
+            let _ = writeln!(out, "const_get {name} {idx}");
+        }
+        TxOp::ConstLen { name } => {
+            let _ = writeln!(out, "const_len {name}");
         }
     }
 }
@@ -708,6 +731,8 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::ArgCount => "arg_count".into(),
         IoExpr::ArgLen { index } => format!("arg_len {}", fmt_io_arg(index)),
         IoExpr::ArgPtr { index } => format!("arg_ptr {}", fmt_io_arg(index)),
+        IoExpr::ConstGet { name, idx } => format!("const_get {name} {}", fmt_io_arg(idx)),
+        IoExpr::ConstLen { name } => format!("const_len {name}"),
         IoExpr::HotswapPoll => "hotswap_poll".into(),
     }
 }

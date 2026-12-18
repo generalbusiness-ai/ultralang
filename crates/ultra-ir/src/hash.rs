@@ -78,6 +78,13 @@ impl Module {
         if let Some(state) = &self.state {
             canonical.push_str(&state.content_hash().full_hex());
         }
+        for c in &self.consts {
+            canonical.push('|');
+            canonical.push_str("const:");
+            canonical.push_str(&c.name);
+            canonical.push('=');
+            canonical.push_str(&format!("{:?}", c.values));
+        }
         for f in &self.fns {
             canonical.push('|');
             canonical.push_str(&f.name);

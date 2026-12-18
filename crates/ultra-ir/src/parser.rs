@@ -26,6 +26,7 @@ impl ParseError {
 enum Section {
     None,
     State(StateSchema),
+    Const(String, Vec<i64>),
     Fn(FnDef, HashMap<String, ValRef>),
     Tx(TxDef, HashMap<String, ValRef>),
     Inv(String),
@@ -53,7 +54,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 && !is_assign
                 && matches!(
                     first,
-                    "end" | "state" | "fn" | "tx" | "inv" | "io" | "extern" | "ext"
+                    "end" | "state" | "const" | "fn" | "tx" | "inv" | "io" | "extern" | "ext"
                 )
             {
                 flush_section(&mut module, &mut section, line_no)?;
@@ -84,6 +85,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let first = ws.next().unwrap_or("");
         let is_assign = ws.next() == Some("=");
         match if is_assign { "" } else { first } {
+            "const" => {
+                flush_section(&mut module, &mut section, line_no)?;
+                parse_const_start(line, line_no, &mut module, &mut section)?;
+            }
             "extern" => {
                 flush_section(&mut module, &mut section, line_no)?;
                 current_extern_lib = io_parser::parse_extern_lib(raw_line.trim(), line_no)?;
@@ -183,6 +188,24 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                         kind,
                     });
                     section = Section::None;
+                }
+                Section::Const(name, vals) => {
+                    let closed = parse_const_items(line, vals, line_no)?;
+                    if closed {
+                        if vals.is_empty() {
+                            return Err(ParseError::new(
+                                line_no,
+                                format!("const `{name}` must contain at least one value"),
+                            ));
+                        }
+                        let cname = std::mem::take(name);
+                        let cvals = std::mem::take(vals);
+                        module.consts.push(crate::ConstDef {
+                            name: cname,
+                            values: cvals,
+                        });
+                        section = Section::None;
+                    }
                 }
                 Section::Io(_, _, _) => unreachable!("handled above"),
             },
@@ -291,6 +314,10 @@ fn flush_section(
         Section::Inv(name) => Err(ParseError::new(
             line_no,
             format!("inv `{name}` is missing a predicate"),
+        )),
+        Section::Const(name, _) => Err(ParseError::new(
+            line_no,
+            format!("const `{name}` is missing closing `]`"),
         )),
         Section::Io(mut io, io_lines, _) => {
             io.body = io_parser::parse_io_block(&io_lines)?;
@@ -892,6 +919,19 @@ fn parse_fn_op_inner(
                 args,
             })
         }
+        "const_get" => {
+            expect_arity(p, 3, line_no)?;
+            Ok(Op::ConstGet {
+                name: p[1].to_string(),
+                idx: parse_arg(env, p[2], line_no)?,
+            })
+        }
+        "const_len" => {
+            expect_arity(p, 2, line_no)?;
+            Ok(Op::ConstLen {
+                name: p[1].to_string(),
+            })
+        }
         _ => Err(ParseError::new(line_no, format!("unknown fn op `{op}`"))),
     }
 }
@@ -1120,8 +1160,91 @@ fn parse_tx_op_inner(
                 args,
             })
         }
+        "const_get" => {
+            expect_arity(p, 3, line_no)?;
+            Ok(TxOp::ConstGet {
+                name: p[1].to_string(),
+                idx: parse_arg(env, p[2], line_no)?,
+            })
+        }
+        "const_len" => {
+            expect_arity(p, 2, line_no)?;
+            Ok(TxOp::ConstLen {
+                name: p[1].to_string(),
+            })
+        }
         _ => Err(ParseError::new(line_no, format!("unknown tx op `{op}`"))),
     }
+}
+
+fn parse_const_start(
+    line: &str,
+    line_no: usize,
+    module: &mut Module,
+    section: &mut Section,
+) -> Result<(), ParseError> {
+    let rest = line
+        .strip_prefix("const")
+        .ok_or_else(|| ParseError::new(line_no, "expected: const <NAME> = [v0, v1, ...]"))?
+        .trim();
+    let (name_part, rhs) = rest
+        .split_once('=')
+        .ok_or_else(|| ParseError::new(line_no, "expected: const <NAME> = [v0, v1, ...]"))?;
+    let name = name_part.trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return Err(ParseError::new(
+            line_no,
+            format!("invalid const name `{name}`"),
+        ));
+    }
+    let rhs = rhs.trim();
+    let Some(after_open) = rhs.strip_prefix('[') else {
+        return Err(ParseError::new(
+            line_no,
+            "const value must be a bracketed list: const NAME = [v0, v1, ...]",
+        ));
+    };
+    let mut vals = Vec::new();
+    let closed = parse_const_items(after_open, &mut vals, line_no)?;
+    if closed {
+        if vals.is_empty() {
+            return Err(ParseError::new(
+                line_no,
+                format!("const `{name}` must contain at least one value"),
+            ));
+        }
+        module.consts.push(crate::ConstDef {
+            name: name.to_string(),
+            values: vals,
+        });
+    } else {
+        *section = Section::Const(name.to_string(), vals);
+    }
+    Ok(())
+}
+
+fn parse_const_items(text: &str, vals: &mut Vec<i64>, line_no: usize) -> Result<bool, ParseError> {
+    let (body, closed) = match text.find(']') {
+        Some(pos) => {
+            let tail = text[pos + 1..].trim();
+            if !tail.is_empty() {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("unexpected trailing tokens after `]`: `{tail}`"),
+                ));
+            }
+            (&text[..pos], true)
+        }
+        None => (text, false),
+    };
+    for raw in body.split(|c: char| c == ',' || c.is_whitespace()) {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        vals.push(parse_i64(tok, line_no, "const value")?);
+    }
+    Ok(closed)
 }
 
 fn parse_inv_kind(p: &[&str], line_no: usize) -> Result<InvKind, ParseError> {

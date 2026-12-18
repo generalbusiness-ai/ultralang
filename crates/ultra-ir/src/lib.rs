@@ -229,6 +229,17 @@ pub enum Op {
     Gen2 { func: String, rows: Arg, cols: Arg },
     Fix { max_steps: usize, func: String, init: Arg },
     Call { func: String, args: Vec<Arg> },
+    /// Clamped O(1) lookup in a top-level `const` table (`0..len-1`).
+    ConstGet { name: String, idx: Arg },
+    /// Length of a top-level `const` table.
+    ConstLen { name: String },
+}
+
+/// Top-level immutable integer lookup table (`const NAME = [v0, v1, ...]`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConstDef {
+    pub name: String,
+    pub values: Vec<i64>,
 }
 
 /// Pure, total kernel definition.
@@ -336,6 +347,10 @@ pub enum TxOp {
     Emit { tag: i64, val: Arg },
     /// Calls a pure scalar `fn` kernel.
     CallFn { func: String, args: Vec<Arg> },
+    /// Clamped O(1) lookup in a top-level `const` table.
+    ConstGet { name: String, idx: Arg },
+    /// Length of a top-level `const` table.
+    ConstLen { name: String },
 }
 
 /// Bounded atomic state transition definition.
@@ -473,6 +488,8 @@ pub enum IoExpr {
     ArgCount,
     ArgLen { index: IoArg },
     ArgPtr { index: IoArg },
+    ConstGet { name: String, idx: IoArg },
+    ConstLen { name: String },
     HotswapPoll,
 }
 
@@ -521,6 +538,8 @@ pub struct IoDef {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Module {
     pub state: Option<StateSchema>,
+    #[serde(default)]
+    pub consts: Vec<ConstDef>,
     pub externs: Vec<ExtFnDef>,
     pub fns: Vec<FnDef>,
     pub txs: Vec<TxDef>,
@@ -538,6 +557,18 @@ impl Module {
                 merge_state_additive(cur, os)?;
             } else {
                 self.state = Some(os);
+            }
+        }
+        for c in other.consts {
+            if let Some(existing) = self.consts.iter().find(|x| x.name == c.name) {
+                if existing != &c {
+                    return Err(format!(
+                        "conflicting `const` definition `{}` across files",
+                        c.name
+                    ));
+                }
+            } else {
+                self.consts.push(c);
             }
         }
         for ext in other.externs {
@@ -590,6 +621,13 @@ impl Module {
                 out.state = Some(ps);
             }
         }
+        for c in patch.consts {
+            if let Some(existing) = out.consts.iter_mut().find(|x| x.name == c.name) {
+                *existing = c;
+            } else {
+                out.consts.push(c);
+            }
+        }
         for ext in patch.externs {
             if let Some(existing) = out.externs.iter_mut().find(|e| e.alias == ext.alias) {
                 *existing = ext;
@@ -630,24 +668,35 @@ impl Module {
     }
 
     /// Runs post-parse/post-merge resolution:
-    /// 1. Rewrites 0-arg `ext` calls regardless of file ordering.
+    /// 1. Resolves unified calls in `io` (`foo a b` -> `io_call`/`call`/`step`/`ext`) and 0-arg calls.
     /// 2. Resolves named table columns (`tbl_get enemies eid bx`) to dense column indices.
     pub fn finalize(&mut self) -> Result<(), String> {
-        self.resolve_zero_arg_externs();
+        self.resolve_unified_io_calls();
         self.resolve_named_columns()
     }
 
-    /// Rewrites 0-arg `IoExpr::Val(IoArg::Var(name))` statements/expressions to `ExtCall`
-    /// whenever `name` matches a declared `ext` symbol (makes `extern` declarations order-
-    /// independent across single files and multi-file project directories).
-    pub fn resolve_zero_arg_externs(&mut self) {
-        if self.externs.is_empty() {
-            return;
-        }
-        let ext_names: std::collections::HashSet<&str> =
-            self.externs.iter().map(|e| e.alias.as_str()).collect();
+    /// Resolves bare calls in `io` (`foo a b` or 0-arg `foo` when `foo` is not a local variable)
+    /// into canonical `IoCall`, `FnCall`, `StepTx`, or `ExtCall` nodes so agents never have to
+    /// remember separate `io_call` / `call` / `step` dispatch prefixes.
+    pub fn resolve_unified_io_calls(&mut self) {
+        let ext_names: std::collections::HashSet<String> =
+            self.externs.iter().map(|e| e.alias.clone()).collect();
+        let io_names: std::collections::HashSet<String> =
+            self.ios.iter().map(|i| i.name.clone()).collect();
+        let fn_names: std::collections::HashSet<String> =
+            self.fns.iter().map(|f| f.name.clone()).collect();
+        let tx_names: std::collections::HashSet<String> =
+            self.txs.iter().map(|t| t.name.clone()).collect();
+        let syms = CallSymTables {
+            ext_names: &ext_names,
+            io_names: &io_names,
+            fn_names: &fn_names,
+            tx_names: &tx_names,
+        };
         for io in &mut self.ios {
-            rewrite_io_stmts(&mut io.body, &ext_names);
+            let mut locals: std::collections::HashSet<String> =
+                io.params.iter().cloned().collect();
+            rewrite_io_stmts(&mut io.body, &syms, &mut locals);
         }
     }
 
@@ -810,29 +859,84 @@ where
     Ok(())
 }
 
-fn rewrite_io_stmts(stmts: &mut [IoStmt], ext_names: &std::collections::HashSet<&str>) {
+struct CallSymTables<'a> {
+    ext_names: &'a std::collections::HashSet<String>,
+    io_names: &'a std::collections::HashSet<String>,
+    fn_names: &'a std::collections::HashSet<String>,
+    tx_names: &'a std::collections::HashSet<String>,
+}
+
+fn rewrite_io_expr_call(expr: &mut IoExpr, syms: &CallSymTables<'_>, locals: &std::collections::HashSet<String>) {
+    match expr {
+        IoExpr::ExtCall { name, args } => {
+            if syms.ext_names.contains(name.as_str()) {
+                return;
+            }
+            let n = std::mem::take(name);
+            let a = std::mem::take(args);
+            if syms.io_names.contains(n.as_str()) {
+                *expr = IoExpr::IoCall { func: n, args: a };
+            } else if syms.fn_names.contains(n.as_str()) {
+                *expr = IoExpr::FnCall { func: n, args: a };
+            } else if syms.tx_names.contains(n.as_str()) {
+                *expr = IoExpr::StepTx { tx: n, args: a };
+            } else {
+                // Restore so typecheck reports a clear error on unknown symbols.
+                *expr = IoExpr::ExtCall { name: n, args: a };
+            }
+        }
+        IoExpr::Val(IoArg::Var(name)) if !locals.contains(name.as_str()) => {
+            let n = name.clone();
+            if syms.ext_names.contains(n.as_str()) {
+                *expr = IoExpr::ExtCall { name: n, args: Vec::new() };
+            } else if syms.io_names.contains(n.as_str()) {
+                *expr = IoExpr::IoCall { func: n, args: Vec::new() };
+            } else if syms.fn_names.contains(n.as_str()) {
+                *expr = IoExpr::FnCall { func: n, args: Vec::new() };
+            } else if syms.tx_names.contains(n.as_str()) {
+                *expr = IoExpr::StepTx { tx: n, args: Vec::new() };
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_io_stmts(
+    stmts: &mut [IoStmt],
+    syms: &CallSymTables<'_>,
+    locals: &mut std::collections::HashSet<String>,
+) {
     for stmt in stmts {
         match stmt {
-            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
-                if let IoExpr::Val(IoArg::Var(name)) = expr
-                    && ext_names.contains(name.as_str())
-                {
-                    let n = name.clone();
-                    *expr = IoExpr::ExtCall {
-                        name: n,
-                        args: Vec::new(),
-                    };
-                }
+            IoStmt::Let { name, expr } => {
+                rewrite_io_expr_call(expr, syms, locals);
+                locals.insert(name.clone());
+            }
+            IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+                rewrite_io_expr_call(expr, syms, locals);
             }
             IoStmt::If {
                 body, else_body, ..
             } => {
-                rewrite_io_stmts(body, ext_names);
-                rewrite_io_stmts(else_body, ext_names);
+                let mut b_locals = locals.clone();
+                rewrite_io_stmts(body, syms, &mut b_locals);
+                let mut e_locals = locals.clone();
+                rewrite_io_stmts(else_body, syms, &mut e_locals);
             }
-            IoStmt::While { body, .. }
-            | IoStmt::ForRange { body, .. }
-            | IoStmt::ForTbl { body, .. } => rewrite_io_stmts(body, ext_names),
+            IoStmt::While { body, .. } => {
+                let mut b_locals = locals.clone();
+                rewrite_io_stmts(body, syms, &mut b_locals);
+            }
+            IoStmt::ForRange { var, body, .. } => {
+                let mut b_locals = locals.clone();
+                b_locals.insert(var.clone());
+                rewrite_io_stmts(body, syms, &mut b_locals);
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                let mut b_locals = locals.clone();
+                b_locals.insert(id_var.clone());
+                rewrite_io_stmts(body, syms, &mut b_locals);
+            }
             IoStmt::BufSetI32 { .. }
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }

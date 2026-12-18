@@ -862,6 +862,29 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 index: parse_io_arg(&toks[1], line_no)?,
             })
         }
+        "const_get" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "const_get expects: const_get <name> <idx>".into(),
+                });
+            }
+            Ok(IoExpr::ConstGet {
+                name: toks[1].clone(),
+                idx: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "const_len" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "const_len expects: const_len <name>".into(),
+                });
+            }
+            Ok(IoExpr::ConstLen {
+                name: toks[1].clone(),
+            })
+        }
         "hotswap_poll" => Ok(IoExpr::HotswapPoll),
         _ => {
             // Bare call shorthand: if not a built-in op, treat as `ext <op> args...`!

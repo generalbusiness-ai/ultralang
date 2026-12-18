@@ -1031,20 +1031,21 @@ fn test_multi_agent_duplicate_symbol_and_diagnostic_hints() {
         "expected alias hint, got: {e1}"
     );
 
-    let hint2 = tmp.join("hint_iocall.ultra");
+    // Unified direct call syntax: calling an `io` without `io_call` now resolves automatically!
+    let unified = tmp.join("unified_io.ultra");
     std::fs::write(
-        &hint2,
+        &unified,
         "io helper (x)\nadd x 1\nio main ()\nv = helper 5\nid v\n",
     )
     .unwrap();
     let r2 = Command::new(bin)
-        .args(["check", hint2.to_str().unwrap()])
+        .args(["check", unified.to_str().unwrap()])
         .output()
         .unwrap();
-    let e2 = String::from_utf8_lossy(&r2.stderr);
     assert!(
-        !r2.status.success() && e2.contains("use `io_call helper ...`"),
-        "expected io_call hint, got: {e2}"
+        r2.status.success(),
+        "expected unified io call to pass check, got: {}",
+        String::from_utf8_lossy(&r2.stderr)
     );
 
     let hint3 = tmp.join("hint_txonly.ultra");
@@ -1062,6 +1063,104 @@ fn test_multi_agent_duplicate_symbol_and_diagnostic_hints() {
         !r3.status.success() && e3.contains("`tx`-only state op"),
         "expected tx-only hint, got: {e3}"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_unified_calls_and_const_tables_native_and_roundtrip() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_const_unified_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Uses multi-line `const` table, `const_get`/`const_len` in fn/tx/io (incl. provably non-zero div!),
+    // AND unified direct calls (no `call`/`io_call`/`step` prefixes!).
+    let src = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext puts (s:str) -> i32
+
+const LUT = [
+  10, 20, 30, 40,
+  50
+]
+
+state Counter
+reg acc 0..1000 0
+inv acc_ok reg_bound acc <= 1000
+
+fn safe_div (n:0..1000, i:i64) -> i64
+d = const_get LUT i
+div n d
+
+tx ADD_LUT (i:0..4)
+v = const_get LUT i
+reg_set acc (min (add (reg_get acc) v) 1000)
+
+tx TICK_TEN ()
+reg_set acc (min (add (reg_get acc) 10) 1000)
+
+io native_sum ()
+tot = 0
+n = const_len LUT
+for_range i -1 7
+  set tot (add tot (const_get LUT i))
+end
+tot
+
+io main ()
+ADD_LUT 2
+TICK_TEN
+a = reg_get acc
+q = safe_div 100 1
+s = native_sum
+if and (eq a 40) (and (eq q 5) (eq s 260))
+  puts "CONST_UNIFIED_OK"
+else
+  puts "CONST_UNIFIED_BAD"
+end
+"#;
+    let p = tmp.join("app.ultra");
+    std::fs::write(&p, src).unwrap();
+
+    let chk = Command::new(bin)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("native:2") && chk_out.contains("exhaustive:true"),
+        "check failed:\nstdout={chk_out}\nstderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // Build standalone executable -> run -> pull source back -> re-check identical hash!
+    let exe = tmp.join("app_bin");
+    let bld = Command::new(bin)
+        .args(["build", p.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(bld.status.success(), "build failed: {}", String::from_utf8_lossy(&bld.stderr));
+
+    let run = Command::new(&exe).output().unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && out.contains("CONST_UNIFIED_OK"),
+        "expected CONST_UNIFIED_OK, got stdout={out:?} stderr={:?}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk2.status.success(), "re-check pulled failed: {}", String::from_utf8_lossy(&chk2.stderr));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

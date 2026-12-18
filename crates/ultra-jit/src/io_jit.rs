@@ -6,7 +6,9 @@
 //! native scalar `fn` calls, and calls to other native `io` routines directly to native
 //! ARM64/x86_64 machine code.
 
-use crate::{EvalError, emit_cl_bin, emit_cl_un, emit_scalar_fn_inline, is_inlinable_scalar};
+use crate::{
+    EvalError, emit_cl_bin, emit_cl_un, emit_const_get, emit_scalar_fn_inline, is_inlinable_scalar,
+};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind,
@@ -228,6 +230,8 @@ fn expr_eligible(
                     .get_io(func)
                     .is_some_and(|d| d.params.len() == args.len())
         }
+        IoExpr::ConstGet { idx, .. } => arg_is_non_buf_int(idx, local_bufs),
+        IoExpr::ConstLen { .. } => true,
         IoExpr::ExtCall { .. }
         | IoExpr::StepTx { .. }
         | IoExpr::BufAlloc { .. }
@@ -323,6 +327,7 @@ pub fn compile_io_def_native(
     checked: &CheckedModule,
     scalar_ids: &HashMap<ContentHash, FuncId>,
     io_ids: &HashMap<String, FuncId>,
+    const_tables: &HashMap<String, (*const i64, usize)>,
 ) -> Result<(FuncId, NativeIoFn), EvalError> {
     let ptr_ty = module.target_config().pointer_type();
 
@@ -418,6 +423,7 @@ pub fn compile_io_def_native(
             last_var,
             fn_refs: &fn_refs,
             io_refs: &io_refs,
+            const_tables,
             ptr_ty,
             loop_exits: Vec::new(),
             non_neg_vars: HashSet::new(),
@@ -507,6 +513,7 @@ struct IoEmitter<'a, 'b> {
     last_var: Variable,
     fn_refs: &'a HashMap<String, FuncRef>,
     io_refs: &'a HashMap<String, FuncRef>,
+    const_tables: &'a HashMap<String, (*const i64, usize)>,
     ptr_ty: types::Type,
     loop_exits: Vec<Block>,
     non_neg_vars: HashSet<String>,
@@ -958,6 +965,15 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 }
                 let inst = self.b.ins().call(fref, &vals);
                 Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ConstGet { name, idx } => {
+                let iv = self.eval_arg(idx)?;
+                let (ptr, len) = self.const_tables[name];
+                Ok(emit_const_get(self.b, self.ptr_ty, ptr, len, iv))
+            }
+            IoExpr::ConstLen { name } => {
+                let (_, len) = self.const_tables[name];
+                Ok(self.b.ins().iconst(types::I64, len as i64))
             }
             _ => unreachable!("is_io_native_eligible checked"),
         }

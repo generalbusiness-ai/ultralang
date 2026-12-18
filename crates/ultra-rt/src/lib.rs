@@ -226,13 +226,7 @@ impl LiveRuntime {
             state,
             None,
             &mut self.tx_slots,
-            |fn_name, fn_args| {
-                let vals: Vec<Value> = fn_args.iter().copied().map(Value::Scalar).collect();
-                jit_ref
-                    .run_fn(active_ref, fn_name, &vals)
-                    .and_then(|v| v.as_scalar())
-                    .unwrap_or(0)
-            },
+            |fn_name, fn_args| eval_tx_callee(active_ref, jit_ref, fn_name, fn_args),
         )
         .map_err(RtError::TxRuntime)?;
 
@@ -414,13 +408,7 @@ impl LiveRuntime {
             state,
             None,
             &mut self.tx_slots,
-            |fn_name, fn_args| {
-                let vals: Vec<Value> = fn_args.iter().copied().map(Value::Scalar).collect();
-                jit_ref
-                    .run_fn(active_ref, fn_name, &vals)
-                    .and_then(|v| v.as_scalar())
-                    .unwrap_or(0)
-            },
+            |fn_name, fn_args| eval_tx_callee(active_ref, jit_ref, fn_name, fn_args),
         )
         .map_err(RtError::TxRuntime)?;
         self.steps_executed += 1;
@@ -995,6 +983,13 @@ impl LiveRuntime {
                     .get(idx as usize)
                     .map_or(0, |s| s.as_ptr() as usize as i64))
             }
+            FastExpr::ConstGet { const_idx, idx } => {
+                let i = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                let vals = &self.active.module.consts[*const_idx].values;
+                let clamped = i.clamp(0, (vals.len().saturating_sub(1)) as i64) as usize;
+                Ok(vals[clamped])
+            }
+            FastExpr::ConstLen { len } => Ok(*len),
             FastExpr::HotswapPoll => {
                 let mut swapped = false;
                 #[cfg(unix)]
@@ -1146,6 +1141,39 @@ fn migrate_state_additive(
         rels,
         queues,
     })
+}
+
+fn eval_tx_callee(
+    active: &CheckedModule,
+    jit: &UltraJit,
+    fn_name: &str,
+    fn_args: &[i64],
+) -> i64 {
+    if let Some(cname) = fn_name.strip_prefix("__const_get:") {
+        if let Some(c) = active.module.consts.iter().find(|c| c.name == cname)
+            && !c.values.is_empty()
+        {
+            let i = fn_args
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .clamp(0, (c.values.len() - 1) as i64) as usize;
+            return c.values[i];
+        }
+        return 0;
+    }
+    if let Some(cname) = fn_name.strip_prefix("__const_len:") {
+        return active
+            .module
+            .consts
+            .iter()
+            .find(|c| c.name == cname)
+            .map_or(0, |c| c.values.len() as i64);
+    }
+    let vals: Vec<Value> = fn_args.iter().copied().map(Value::Scalar).collect();
+    jit.run_fn(active, fn_name, &vals)
+        .and_then(|v| v.as_scalar())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

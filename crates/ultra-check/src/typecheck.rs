@@ -76,7 +76,35 @@ impl CheckedModule {
     }
 }
 
-pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
+pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
+    // Ensure unified calls (`foo a b` -> `io_call`/`call`/`step`/`ext`) are resolved even if
+    // a caller passed a manually constructed or un-finalized `Module`.
+    module.resolve_unified_io_calls();
+
+    let mut const_sigs: HashMap<String, (usize, Interval)> = HashMap::new();
+    for c in &module.consts {
+        if c.values.is_empty() {
+            return Err(CheckError::IoError {
+                io: "<const>".into(),
+                msg: format!("const `{}` cannot be empty", c.name),
+            });
+        }
+        let lo = *c.values.iter().min().unwrap();
+        let hi = *c.values.iter().max().unwrap();
+        if const_sigs
+            .insert(
+                c.name.clone(),
+                (c.values.len(), Interval::new(lo, hi).unwrap()),
+            )
+            .is_some()
+        {
+            return Err(CheckError::IoError {
+                io: "<const>".into(),
+                msg: format!("duplicate const `{}`", c.name),
+            });
+        }
+    }
+
     let mut fn_sigs: HashMap<String, (&[Ty], &Ty)> = HashMap::new();
     for f in &module.fns {
         if fn_sigs.contains_key(&f.name) {
@@ -87,7 +115,7 @@ pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
 
     let mut checked_fns = Vec::with_capacity(module.fns.len());
     for f in &module.fns {
-        checked_fns.push(check_fn(f, &fn_sigs)?);
+        checked_fns.push(check_fn(f, &fn_sigs, &const_sigs)?);
     }
 
     if (!module.txs.is_empty() || !module.invs.is_empty()) && module.state.is_none() {
@@ -101,7 +129,7 @@ pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
             if seen_txs.insert(tx.name.as_str(), ()).is_some() {
                 return Err(CheckError::DuplicateTx(tx.name.clone()));
             }
-            checked_txs.push(check_tx(tx, state, &fn_sigs)?);
+            checked_txs.push(check_tx(tx, state, &fn_sigs, &const_sigs)?);
         }
         for inv in &module.invs {
             check_inv(&inv.name, &inv.kind, state)?;
@@ -142,6 +170,7 @@ pub fn check_module(module: Module) -> Result<CheckedModule, CheckError> {
             &fn_sigs,
             &tx_sigs,
             &io_sigs,
+            &const_sigs,
         )?;
     }
 
@@ -162,6 +191,7 @@ fn check_io_stmts(
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
     tx_sigs: &HashMap<String, usize>,
     io_sigs: &HashMap<String, usize>,
+    const_sigs: &HashMap<String, (usize, Interval)>,
 ) -> Result<(), CheckError> {
     let err = |msg: String| CheckError::IoError {
         io: io_name.to_string(),
@@ -178,6 +208,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    const_sigs,
                 )
                 .map_err(err)?;
             }
@@ -200,6 +231,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    const_sigs,
                 )?;
                 check_io_stmts(
                     io_name,
@@ -210,6 +242,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    const_sigs,
                 )?;
             }
             IoStmt::While { body, .. } | IoStmt::ForRange { body, .. } => {
@@ -222,6 +255,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    const_sigs,
                 )?;
             }
             IoStmt::ForTbl { table, body, .. } => {
@@ -236,6 +270,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    const_sigs,
                 )?;
             }
         }
@@ -243,6 +278,7 @@ fn check_io_stmts(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_io_expr(
     expr: &IoExpr,
     state: Option<&StateSchema>,
@@ -251,6 +287,7 @@ fn check_io_expr(
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
     tx_sigs: &HashMap<String, usize>,
     io_sigs: &HashMap<String, usize>,
+    const_sigs: &HashMap<String, (usize, Interval)>,
 ) -> Result<(), String> {
     match expr {
         IoExpr::ExtCall { name, args } => {
@@ -337,6 +374,11 @@ fn check_io_expr(
             let s = state.ok_or("rel_count requires a `state` block")?;
             find_rel(s, rel)?;
         }
+        IoExpr::ConstGet { name, .. } | IoExpr::ConstLen { name } => {
+            if !const_sigs.contains_key(name) {
+                return Err(format!("unknown const `{name}`"));
+            }
+        }
         IoExpr::Val(_)
         | IoExpr::Bin { .. }
         | IoExpr::Un { .. }
@@ -356,11 +398,15 @@ fn check_io_expr(
     Ok(())
 }
 
-fn check_fn(f: &FnDef, fn_sigs: &HashMap<String, (&[Ty], &Ty)>) -> Result<CheckedFn, CheckError> {
+fn check_fn(
+    f: &FnDef,
+    fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+    const_sigs: &HashMap<String, (usize, Interval)>,
+) -> Result<CheckedFn, CheckError> {
     let mut slots: Vec<Ty> = f.params.clone();
     for (op_idx, op) in f.ops.iter().enumerate() {
         let slot = f.params.len() + op_idx;
-        let ty = check_fn_op(op, &slots, fn_sigs).map_err(|msg| CheckError::FnError {
+        let ty = check_fn_op(op, &slots, fn_sigs, const_sigs).map_err(|msg| CheckError::FnError {
             func: f.name.clone(),
             slot,
             msg,
@@ -468,6 +514,7 @@ fn check_fn_op(
     op: &Op,
     slots: &[Ty],
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+    const_sigs: &HashMap<String, (usize, Interval)>,
 ) -> Result<Ty, String> {
     match op {
         Op::Id(a) => resolve_arg_ty(*a, slots),
@@ -829,6 +876,19 @@ fn check_fn_op(
             }
             Ok((*ret).clone())
         }
+        Op::ConstGet { name, idx } => {
+            let (_, iv) = const_sigs
+                .get(name)
+                .ok_or_else(|| format!("unknown const `{name}`"))?;
+            expect_scalar(&resolve_arg_ty(*idx, slots)?, "const_get idx")?;
+            Ok(Ty::Int(*iv))
+        }
+        Op::ConstLen { name } => {
+            let (len, _) = const_sigs
+                .get(name)
+                .ok_or_else(|| format!("unknown const `{name}`"))?;
+            Ok(Ty::Int(Interval::exact(*len as i64)))
+        }
     }
 }
 
@@ -844,14 +904,17 @@ fn check_tx(
     tx: &TxDef,
     state: &StateSchema,
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+    const_sigs: &HashMap<String, (usize, Interval)>,
 ) -> Result<CheckedTx, CheckError> {
     let mut slots: Vec<Interval> = tx.params.iter().map(|p| p.range).collect();
     for (idx, op) in tx.ops.iter().enumerate() {
         let slot = tx.params.len() + idx;
-        let iv = check_tx_op(op, &slots, state, fn_sigs).map_err(|msg| CheckError::TxError {
-            tx: tx.name.clone(),
-            slot,
-            msg,
+        let iv = check_tx_op(op, &slots, state, fn_sigs, const_sigs).map_err(|msg| {
+            CheckError::TxError {
+                tx: tx.name.clone(),
+                slot,
+                msg,
+            }
         })?;
         slots.push(iv);
     }
@@ -876,6 +939,7 @@ fn check_tx_op(
     slots: &[Interval],
     state: &StateSchema,
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+    const_sigs: &HashMap<String, (usize, Interval)>,
 ) -> Result<Interval, String> {
     match op {
         TxOp::Id(a) => resolve_tx_arg(*a, slots),
@@ -1026,6 +1090,19 @@ fn check_tx_op(
                 let _ = resolve_tx_arg(*a, slots)?;
             }
             Ok(ret.interval())
+        }
+        TxOp::ConstGet { name, idx } => {
+            let (_, iv) = const_sigs
+                .get(name)
+                .ok_or_else(|| format!("unknown const `{name}`"))?;
+            let _ = resolve_tx_arg(*idx, slots)?;
+            Ok(*iv)
+        }
+        TxOp::ConstLen { name } => {
+            let (len, _) = const_sigs
+                .get(name)
+                .ok_or_else(|| format!("unknown const `{name}`"))?;
+            Ok(Interval::exact(*len as i64))
         }
     }
 }

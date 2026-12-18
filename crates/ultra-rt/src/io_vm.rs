@@ -110,6 +110,13 @@ pub enum FastExpr {
     ArgPtr {
         index: FastArg,
     },
+    ConstGet {
+        const_idx: usize,
+        idx: FastArg,
+    },
+    ConstLen {
+        len: i64,
+    },
     HotswapPoll,
 }
 
@@ -611,6 +618,31 @@ impl<'a> SlotCompiler<'a> {
             IoExpr::ArgPtr { index } => Ok(FastExpr::ArgPtr {
                 index: self.resolve_int_arg(index)?,
             }),
+            IoExpr::ConstGet { name, idx } => {
+                let const_idx = self
+                    .checked
+                    .module
+                    .consts
+                    .iter()
+                    .position(|c| c.name == *name)
+                    .ok_or_else(|| RtError::Io(format!("unknown const `{name}`")))?;
+                Ok(FastExpr::ConstGet {
+                    const_idx,
+                    idx: self.resolve_int_arg(idx)?,
+                })
+            }
+            IoExpr::ConstLen { name } => {
+                let c = self
+                    .checked
+                    .module
+                    .consts
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .ok_or_else(|| RtError::Io(format!("unknown const `{name}`")))?;
+                Ok(FastExpr::ConstLen {
+                    len: c.values.len() as i64,
+                })
+            }
             IoExpr::HotswapPoll => Ok(FastExpr::HotswapPoll),
         }
     }
