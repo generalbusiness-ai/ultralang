@@ -1,0 +1,2779 @@
+# Drop-in RESP2 Redis server for examples/redis (Agent D).
+# Multi-client poll event loop, RESP2/inline parsing, full command dispatch.
+
+# Scratch offsets in `scratch` buffer (64 bytes):
+#   0 flag/err, 8 outlen, 16 outptr, 24 outlen2, 32 count, 40 argc, 48 consumed
+
+# ---------- basic helpers ----------
+
+io uc_at (buf, off, len, idx)
+  ok = lt idx len
+  res = 0
+  if ok
+    pos = add off idx
+    b = ptr_read_u8 buf pos
+    gea = ge b 97
+    leb = le b 122
+    lower = and gea leb
+    if lower
+      set res sub b 32
+    else
+      set res b
+    end
+  end
+  res
+
+io upper_copy (src, soff, len, dst, max)
+  n = min len max
+  i = 0
+  while lt i n
+    b = io_call uc_at src soff len i
+    ptr_write_u8 dst i b
+    set i add i 1
+  end
+  n
+
+io find_lf (buf, startp, endp)
+  pos = startp
+  found = -1
+  go = 1
+  while go
+    inb = lt pos endp
+    if not inb
+      set go 0
+    else
+      b = ptr_read_u8 buf pos
+      islf = eq b 10
+      if islf
+        set found pos
+        set go 0
+      else
+        set pos add pos 1
+      end
+    end
+  end
+  found
+
+io arg_off (argoffs, idx)
+  o = mul idx 8
+  ptr_read_i64 argoffs o
+
+io arg_len (arglens, idx)
+  o = mul idx 8
+  ptr_read_i64 arglens o
+
+io parse_int_span (buf, off, len, flag)
+  ptr_write_i64 flag 0 0
+  res = 0
+  positive_len = gt len 0
+  if positive_len
+    i = 0
+    neg = 0
+    first = ptr_read_u8 buf off
+    isminus = eq first 45
+    if isminus
+      set neg 1
+      set i 1
+    end
+    isplus = eq first 43
+    if isplus
+      set i 1
+    end
+    ok = 1
+    digits = 0
+    acc = 0
+    while lt i len
+      pos = add off i
+      c = ptr_read_u8 buf pos
+      ge0 = ge c 48
+      le9 = le c 57
+      isd = and ge0 le9
+      if isd
+        d = sub c 48
+        ten = mul acc 10
+        set acc add ten d
+        set digits add digits 1
+      else
+        set ok 0
+      end
+      set i add i 1
+    end
+    hasd = gt digits 0
+    valid = and ok hasd
+    if valid
+      if neg
+        set acc neg acc
+      end
+      ptr_write_i64 flag 0 1
+      set res acc
+    end
+  end
+  res
+
+io num_fmt (out, v)
+  val = v
+  negf = lt val 0
+  if negf
+    set val neg val
+  end
+  n = 0
+  iszero = eq val 0
+  if iszero
+    ptr_write_u8 out 0 48
+    set n 1
+  end
+  cur = val
+  more = gt cur 0
+  while more
+    d = mod cur 10
+    ch = add d 48
+    ptr_write_u8 out n ch
+    set n add n 1
+    set cur div cur 10
+    set more gt cur 0
+  end
+  i = 0
+  j = sub n 1
+  while lt i j
+    bi = ptr_read_u8 out i
+    bj = ptr_read_u8 out j
+    ptr_write_u8 out i bj
+    ptr_write_u8 out j bi
+    set i add i 1
+    set j sub j 1
+  end
+  if negf
+    k = n
+    while gt k 0
+      src = sub k 1
+      b = ptr_read_u8 out src
+      ptr_write_u8 out k b
+      set k sub k 1
+    end
+    ptr_write_u8 out 0 45
+    set n add n 1
+  end
+  n
+
+io resp_write_num (cfd, v)
+  tmp = buf_alloc 32
+  n = io_call num_fmt tmp v
+  c_write cfd tmp n
+  n
+
+io buf_append_num (buf, pos, v)
+  tmp = buf_alloc 32
+  n = io_call num_fmt tmp v
+  i = 0
+  while lt i n
+    b = ptr_read_u8 tmp i
+    dst = add pos i
+    ptr_write_u8 buf dst b
+    set i add i 1
+  end
+  res = add pos n
+  res
+
+io resp_bulk_ptr (cfd, ptr, len)
+  c_write cfd "$" 1
+  io_call resp_write_num cfd len
+  c_write cfd "\r\n" 2
+  has = gt len 0
+  if has
+    c_write cfd ptr len
+  end
+  c_write cfd "\r\n" 2
+  0
+
+io resp_int (cfd, v)
+  c_write cfd ":" 1
+  io_call resp_write_num cfd v
+  c_write cfd "\r\n" 2
+  0
+
+# ---------- standard Redis errors ----------
+
+io err_wrongtype (cfd)
+  n = strlen "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+  c_write cfd "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n" n
+  0
+
+io err_not_int (cfd)
+  n = strlen "-ERR value is not an integer or out of range\r\n"
+  c_write cfd "-ERR value is not an integer or out of range\r\n" n
+  0
+
+io err_syntax (cfd)
+  n = strlen "-ERR syntax error\r\n"
+  c_write cfd "-ERR syntax error\r\n" n
+  0
+
+io err_argc (cfd)
+  n = strlen "-ERR wrong number of arguments\r\n"
+  c_write cfd "-ERR wrong number of arguments\r\n" n
+  0
+
+io err_unknown (cfd)
+  n = strlen "-ERR unknown command\r\n"
+  c_write cfd "-ERR unknown command\r\n" n
+  0
+
+io err_no_key (cfd)
+  n = strlen "-ERR no such key\r\n"
+  c_write cfd "-ERR no such key\r\n" n
+  0
+
+io err_db_range (cfd)
+  n = strlen "-ERR DB index is out of range\r\n"
+  c_write cfd "-ERR DB index is out of range\r\n" n
+  0
+
+io err_expire (cfd)
+  n = strlen "-ERR invalid expire time\r\n"
+  c_write cfd "-ERR invalid expire time\r\n" n
+  0
+
+io err_full (cfd)
+  n = strlen "-ERR db full\r\n"
+  c_write cfd "-ERR db full\r\n" n
+  0
+
+io err_proto (cfd)
+  n = strlen "-ERR Protocol error\r\n"
+  c_write cfd "-ERR Protocol error\r\n" n
+  0
+
+io span_eq (a, aoff, b, boff, len)
+  ok = 1
+  i = 0
+  while lt i len
+    pa = add aoff i
+    pb = add boff i
+    ba = ptr_read_u8 a pa
+    bb = ptr_read_u8 b pb
+    same = eq ba bb
+    if not same
+      set ok 0
+    end
+    set i add i 1
+  end
+  ok
+
+# ---------- INFO / HELLO / CLIENT reply builders ----------
+
+io buf_put_keys (buf, pos)
+  ptr_write_u8 buf pos 107
+  p1 = add pos 1
+  ptr_write_u8 buf p1 101
+  p2 = add pos 2
+  ptr_write_u8 buf p2 121
+  p3 = add pos 3
+  ptr_write_u8 buf p3 115
+  p4 = add pos 4
+  ptr_write_u8 buf p4 58
+  res = add pos 5
+  res
+
+io buf_put_cmds (buf, pos)
+  ptr_write_u8 buf pos 99
+  p1 = add pos 1
+  ptr_write_u8 buf p1 109
+  p2 = add pos 2
+  ptr_write_u8 buf p2 100
+  p3 = add pos 3
+  ptr_write_u8 buf p3 115
+  p4 = add pos 4
+  ptr_write_u8 buf p4 58
+  res = add pos 5
+  res
+
+io buf_put_hits (buf, pos)
+  ptr_write_u8 buf pos 104
+  p1 = add pos 1
+  ptr_write_u8 buf p1 105
+  p2 = add pos 2
+  ptr_write_u8 buf p2 116
+  p3 = add pos 3
+  ptr_write_u8 buf p3 115
+  p4 = add pos 4
+  ptr_write_u8 buf p4 58
+  res = add pos 5
+  res
+
+io buf_put_misses (buf, pos)
+  ptr_write_u8 buf pos 109
+  p1 = add pos 1
+  ptr_write_u8 buf p1 105
+  p2 = add pos 2
+  ptr_write_u8 buf p2 115
+  p3 = add pos 3
+  ptr_write_u8 buf p3 115
+  p4 = add pos 4
+  ptr_write_u8 buf p4 101
+  p5 = add pos 5
+  ptr_write_u8 buf p5 115
+  p6 = add pos 6
+  ptr_write_u8 buf p6 58
+  res = add pos 7
+  res
+
+io buf_put_crlf (buf, pos)
+  ptr_write_u8 buf pos 13
+  p1 = add pos 1
+  ptr_write_u8 buf p1 10
+  res = add pos 2
+  res
+
+io resp_info (cfd, infobuf, db)
+  sw = io_call redis_sweep_db db
+  p = 0
+  n = strlen "# Server\r\nredis_version:7.0.0\r\nredis_mode:standalone\r\n"
+  c_memcpy infobuf "# Server\r\nredis_version:7.0.0\r\nredis_mode:standalone\r\n" n
+  set p add p n
+  p = io_call buf_put_keys infobuf p
+  kv = sw
+  p = io_call buf_append_num infobuf p kv
+  p = io_call buf_put_crlf infobuf p
+  p = io_call buf_put_cmds infobuf p
+  cv = reg_get cmd_count
+  p = io_call buf_append_num infobuf p cv
+  p = io_call buf_put_crlf infobuf p
+  p = io_call buf_put_hits infobuf p
+  hv = reg_get hit_count
+  p = io_call buf_append_num infobuf p hv
+  p = io_call buf_put_crlf infobuf p
+  p = io_call buf_put_misses infobuf p
+  mv = reg_get miss_count
+  p = io_call buf_append_num infobuf p mv
+  p = io_call buf_put_crlf infobuf p
+  io_call resp_bulk_ptr cfd infobuf p
+  0
+
+io resp_hello (cfd, cid)
+  tmp = buf_alloc 64
+  c_write cfd "*14\r\n" 5
+  c_memcpy tmp "server" 6
+  io_call resp_bulk_ptr cfd tmp 6
+  c_memcpy tmp "redis" 5
+  io_call resp_bulk_ptr cfd tmp 5
+  c_memcpy tmp "version" 7
+  io_call resp_bulk_ptr cfd tmp 7
+  c_memcpy tmp "7.0.0" 5
+  io_call resp_bulk_ptr cfd tmp 5
+  c_memcpy tmp "proto" 5
+  io_call resp_bulk_ptr cfd tmp 5
+  io_call resp_int cfd 2
+  c_memcpy tmp "id" 2
+  io_call resp_bulk_ptr cfd tmp 2
+  io_call resp_int cfd cid
+  c_memcpy tmp "mode" 4
+  io_call resp_bulk_ptr cfd tmp 4
+  c_memcpy tmp "standalone" 10
+  io_call resp_bulk_ptr cfd tmp 10
+  c_memcpy tmp "role" 4
+  io_call resp_bulk_ptr cfd tmp 4
+  c_memcpy tmp "master" 6
+  io_call resp_bulk_ptr cfd tmp 6
+  c_memcpy tmp "modules" 7
+  io_call resp_bulk_ptr cfd tmp 7
+  c_write cfd "*0\r\n" 4
+  0
+
+io resp_client_info (cfd, slot, clients, names)
+  tmp = buf_alloc 512
+  p = 0
+  c_memcpy tmp "id=" 3
+  set p 3
+  cid = add slot 1
+  p = io_call buf_append_num tmp p cid
+  n = strlen " name="
+  dst = add tmp p
+  c_memcpy dst " name=" n
+  set p add p n
+  noff = mul slot 64
+  noff24 = add noff 24
+  nlen = ptr_read_i64 clients noff24
+  hasname = gt nlen 0
+  if hasname
+    nb = add names noff
+    dst2 = add tmp p
+    c_memcpy dst2 nb nlen
+    set p add p nlen
+  end
+  n2 = strlen " db="
+  dst3 = add tmp p
+  c_memcpy dst3 " db=" n2
+  set p add p n2
+  noff8 = add noff 8
+  db = ptr_read_i64 clients noff8
+  p = io_call buf_append_num tmp p db
+  n3 = strlen " addr=127.0.0.1:0"
+  dst4 = add tmp p
+  c_memcpy dst4 " addr=127.0.0.1:0" n3
+  set p add p n3
+  io_call resp_bulk_ptr cfd tmp p
+  0
+
+# ---------- request parser (RESP2 arrays + inline fallback) ----------
+
+io parse_req (inbuf, startp, endp, argbuf, argoffs, arglens, scratch)
+  flag = scratch
+  status = 0
+  lf = io_call find_lf inbuf startp endp
+  has_lf = ge lf 0
+  if has_lf
+    le = lf
+    prev = sub lf 1
+    has_prev = ge prev startp
+    if has_prev
+      pc = ptr_read_u8 inbuf prev
+      is_cr = eq pc 13
+      if is_cr
+        set le prev
+      end
+    end
+    line_len = sub le startp
+    c0 = 0
+    has_c0 = gt line_len 0
+    if has_c0
+      set c0 ptr_read_u8 inbuf startp
+    end
+    is_array = eq c0 42
+    if is_array
+      noff = add startp 1
+      nlen = sub line_len 1
+      argc = io_call parse_int_span inbuf noff nlen flag
+      aok = ptr_read_i64 flag 0
+      valid = eq aok 1
+      if valid
+        ge1 = ge argc 1
+        le64 = le argc 64
+        v2 = and ge1 le64
+        if not v2
+          set valid 0
+        end
+      end
+      if valid
+        cursor = add lf 1
+        argpos = 0
+        go = 1
+        i = 0
+        while go
+          done = ge i argc
+          if done
+            set go 0
+          else
+            lf2 = io_call find_lf inbuf cursor endp
+            has2 = ge lf2 0
+            if not has2
+              set go 0
+            else
+              le2 = lf2
+              prev2 = sub lf2 1
+              hasp2 = ge prev2 cursor
+              if hasp2
+                pc2 = ptr_read_u8 inbuf prev2
+                iscr2 = eq pc2 13
+                if iscr2
+                  set le2 prev2
+                end
+              end
+              hdr_len = sub le2 cursor
+              hdr0 = 0
+              has_hdr = gt hdr_len 0
+              if has_hdr
+                set hdr0 ptr_read_u8 inbuf cursor
+              end
+              is_bulk = eq hdr0 36
+              if not is_bulk
+                set go 0
+                set status -1
+              else
+                boff = add cursor 1
+                blen = sub hdr_len 1
+                alen = io_call parse_int_span inbuf boff blen flag
+                bok = ptr_read_i64 flag 0
+                bvalid = eq bok 1
+                if bvalid
+                  nonneg = ge alen 0
+                  if not nonneg
+                    set bvalid 0
+                  end
+                end
+                if not bvalid
+                  set go 0
+                  set status -1
+                else
+                  dstart = add lf2 1
+                  dend = add dstart alen
+                  need = add dend 2
+                  fits = le need endp
+                  if not fits
+                    set go 0
+                  else
+                    bcr = ptr_read_u8 inbuf dend
+                    dnl = add dend 1
+                    bnl = ptr_read_u8 inbuf dnl
+                    cr_ok = eq bcr 13
+                    nl_ok = eq bnl 10
+                    trail = and cr_ok nl_ok
+                    if not trail
+                      set go 0
+                      set status -1
+                    else
+                      k = 0
+                      while lt k alen
+                        src = add dstart k
+                        dst = add argpos k
+                        b = ptr_read_u8 inbuf src
+                        ptr_write_u8 argbuf dst b
+                        set k add k 1
+                      end
+                      ioff = mul i 8
+                      ptr_write_i64 argoffs ioff argpos
+                      ptr_write_i64 arglens ioff alen
+                      set argpos add argpos alen
+                      set cursor add dend 2
+                      set i add i 1
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+        complete = eq i argc
+        st0 = eq status 0
+        if complete
+          if st0
+            set status 1
+            ptr_write_i64 scratch 40 argc
+            cons = sub cursor startp
+            ptr_write_i64 scratch 48 cons
+          end
+        end
+      else
+        set status -1
+      end
+    else
+      cursor = startp
+      argpos = 0
+      argc = 0
+      too_many = 0
+      while lt cursor le
+        b = ptr_read_u8 inbuf cursor
+        sp0 = eq b 32
+        sp1 = eq b 9
+        sp2 = eq b 13
+        spx = or sp0 sp1
+        issp = or spx sp2
+        if issp
+          set cursor add cursor 1
+        else
+          tstart = cursor
+          go2 = 1
+          while go2
+            inb = lt cursor le
+            if not inb
+              set go2 0
+            else
+              tb = ptr_read_u8 inbuf cursor
+              ts0 = eq tb 32
+              ts1 = eq tb 9
+              ts2 = eq tb 13
+              tsx = or ts0 ts1
+              tssp = or tsx ts2
+              if tssp
+                set go2 0
+              else
+                set cursor add cursor 1
+              end
+            end
+          end
+          tlen = sub cursor tstart
+          gt0 = gt tlen 0
+          if gt0
+            under = lt argc 64
+            if under
+              k = 0
+              while lt k tlen
+                src = add tstart k
+                dst = add argpos k
+                tb2 = ptr_read_u8 inbuf src
+                ptr_write_u8 argbuf dst tb2
+                set k add k 1
+              end
+              ioff = mul argc 8
+              ptr_write_i64 argoffs ioff argpos
+              ptr_write_i64 arglens ioff tlen
+              set argpos add argpos tlen
+              set argc add argc 1
+            else
+              set too_many 1
+            end
+          end
+        end
+      end
+      if too_many
+        set status -1
+      else
+        set status 1
+        ptr_write_i64 scratch 40 argc
+        cons = add lf 1
+        cons2 = sub cons startp
+        ptr_write_i64 scratch 48 cons2
+      end
+    end
+  end
+  status
+
+# ---------- compound command helpers ----------
+
+io do_set (cfd, db, argbuf, argoffs, arglens, argc, scratch)
+  if lt argc 3
+    io_call err_argc cfd
+  else
+    ko = io_call arg_off argoffs 1
+    kl = io_call arg_len arglens 1
+    vo = io_call arg_off argoffs 2
+    vl = io_call arg_len arglens 2
+    kp = add argbuf ko
+    vp = add argbuf vo
+    ttl_ms = 0
+    flags = 0
+    getflag = 0
+    syntax = 0
+    opt = buf_alloc 32
+    i = 3
+    go = 1
+    while go
+      ok = lt i argc
+      if not ok
+        set go 0
+      else
+        oo = io_call arg_off argoffs i
+        ol = io_call arg_len arglens i
+        on = io_call upper_copy argbuf oo ol opt 31
+        matched = 0
+        if eq on 2
+          cmp = c_memcmp opt "EX" 2
+          if eq cmp 0
+            set matched 1
+            nxt = add i 1
+            hasnext = lt nxt argc
+            if not hasnext
+              set syntax 1
+              set go 0
+            else
+              so = io_call arg_off argoffs nxt
+              sl = io_call arg_len arglens nxt
+              secs = io_call parse_int_span argbuf so sl scratch
+              sok = ptr_read_i64 scratch 0
+              pos = gt secs 0
+              ok2 = and sok pos
+              if ok2
+                set ttl_ms mul secs 1000
+                set i add i 2
+              else
+                set syntax 1
+                set go 0
+              end
+            end
+          end
+          if eq matched 0
+            cmp2 = c_memcmp opt "PX" 2
+            if eq cmp2 0
+              set matched 1
+              nxt2 = add i 1
+              hasnext2 = lt nxt2 argc
+              if not hasnext2
+                set syntax 1
+                set go 0
+              else
+                mo = io_call arg_off argoffs nxt2
+                ml = io_call arg_len arglens nxt2
+                ms = io_call parse_int_span argbuf mo ml scratch
+                mok = ptr_read_i64 scratch 0
+                pos2 = gt ms 0
+                ok3 = and mok pos2
+                if ok3
+                  set ttl_ms ms
+                  set i add i 2
+                else
+                  set syntax 1
+                  set go 0
+                end
+              end
+            end
+          end
+          if eq matched 0
+            cmp3 = c_memcmp opt "NX" 2
+            if eq cmp3 0
+              set matched 1
+              set flags or flags 1
+              set i add i 1
+            end
+          end
+          if eq matched 0
+            cmp4 = c_memcmp opt "XX" 2
+            if eq cmp4 0
+              set matched 1
+              set flags or flags 2
+              set i add i 1
+            end
+          end
+        end
+        if eq on 3
+          cmp5 = c_memcmp opt "GET" 3
+          if eq cmp5 0
+            set matched 1
+            set getflag 1
+            set i add i 1
+          end
+        end
+        if eq on 7
+          cmp6 = c_memcmp opt "KEEPTTL" 7
+          if eq cmp6 0
+            set matched 1
+            set flags or flags 4
+            set i add i 1
+          end
+        end
+        if eq matched 0
+          set syntax 1
+          set go 0
+        end
+      end
+    end
+    if syntax
+      io_call err_syntax cfd
+    else
+      abort = 0
+      old_has = 0
+      old_len = 0
+      oldcopy = 0
+      if getflag
+        outlenp = add scratch 8
+        oldres = io_call redis_get_ptr db kp kl outlenp
+        iswt = eq oldres -2
+        if iswt
+          set abort 1
+        else
+          ismiss = eq oldres -1
+          if not ismiss
+            set old_has 1
+            set old_len ptr_read_i64 scratch 8
+            oldcopy = c_malloc old_len
+            poslen = gt old_len 0
+            if poslen
+              c_memcpy oldcopy oldres old_len
+            end
+          end
+        end
+      end
+      if abort
+        io_call err_wrongtype cfd
+      else
+        sr = io_call redis_set_ex db kp kl vp vl ttl_ms flags
+        if getflag
+          if eq sr -1
+            io_call err_full cfd
+          else
+            if old_has
+              io_call resp_bulk_ptr cfd oldcopy old_len
+              c_free oldcopy
+            else
+              c_write cfd "$-1\r\n" 5
+            end
+          end
+        else
+          if eq sr 1
+            c_write cfd "+OK\r\n" 5
+          elif eq sr 0
+            c_write cfd "$-1\r\n" 5
+          else
+            io_call err_full cfd
+          end
+        end
+      end
+    end
+  end
+  0
+
+io do_lrange (cfd, db, argbuf, argoffs, arglens, scratch)
+  ko = io_call arg_off argoffs 1
+  kl = io_call arg_len arglens 1
+  kp = add argbuf ko
+  so = io_call arg_off argoffs 2
+  sl = io_call arg_len arglens 2
+  eo = io_call arg_off argoffs 3
+  el = io_call arg_len arglens 3
+  start = io_call parse_int_span argbuf so sl scratch
+  sok = ptr_read_i64 scratch 0
+  stop = io_call parse_int_span argbuf eo el scratch
+  eok = ptr_read_i64 scratch 0
+  ok1 = and sok eok
+  if not ok1
+    io_call err_not_int cfd
+  else
+    count = io_call redis_llen db kp kl
+    iswt = eq count -2
+    if iswt
+      io_call err_wrongtype cfd
+    elif le count 0
+      c_write cfd "*0\r\n" 4
+    else
+      bytes = mul count 16
+      items = c_malloc bytes
+      cntp = add scratch 32
+      res = io_call redis_lrange_info db kp kl items cntp
+      if eq res -2
+        io_call err_wrongtype cfd
+        c_free items
+      elif eq res 0
+        c_write cfd "*0\r\n" 4
+        c_free items
+      else
+        cnt = ptr_read_i64 scratch 32
+        st = start
+        en = stop
+        negs = lt st 0
+        if negs
+          set st add cnt st
+        end
+        nege = lt en 0
+        if nege
+          set en add cnt en
+        end
+        lt0 = lt st 0
+        if lt0
+          set st 0
+        end
+        over = ge en cnt
+        if over
+          set en sub cnt 1
+        end
+        bad1 = lt en 0
+        bad2 = lt en st
+        bad3 = ge st cnt
+        bad12 = or bad1 bad2
+        bad = or bad12 bad3
+        if bad
+          c_write cfd "*0\r\n" 4
+        else
+          n = sub en st
+          set n add n 1
+          c_write cfd "*" 1
+          io_call resp_write_num cfd n
+          c_write cfd "\r\n" 2
+          idx = st
+          while le idx en
+            off = mul idx 16
+            ip = ptr_read_i64 items off
+            lo = add off 8
+            il = ptr_read_i64 items lo
+            io_call resp_bulk_ptr cfd ip il
+            set idx add idx 1
+          end
+        end
+        c_free items
+      end
+    end
+  end
+  0
+
+io do_hgetall (cfd, db, argbuf, argoffs, arglens, scratch)
+  ko = io_call arg_off argoffs 1
+  kl = io_call arg_len arglens 1
+  kp = add argbuf ko
+  count = io_call redis_hlen db kp kl
+  if eq count -2
+    io_call err_wrongtype cfd
+  elif le count 0
+    c_write cfd "*0\r\n" 4
+  else
+    bytes = mul count 32
+    items = c_malloc bytes
+    cntp = add scratch 32
+    res = io_call redis_hgetall_info db kp kl items cntp
+    if eq res -2
+      io_call err_wrongtype cfd
+      c_free items
+    elif eq res 0
+      c_write cfd "*0\r\n" 4
+      c_free items
+    else
+      cnt = ptr_read_i64 scratch 32
+      nelem = mul cnt 2
+      c_write cfd "*" 1
+      io_call resp_write_num cfd nelem
+      c_write cfd "\r\n" 2
+      j = 0
+      while lt j cnt
+        off = mul j 32
+        fp = ptr_read_i64 items off
+        fo = add off 8
+        fl = ptr_read_i64 items fo
+        vo = add off 16
+        vp = ptr_read_i64 items vo
+        vlo = add off 24
+        vl = ptr_read_i64 items vlo
+        io_call resp_bulk_ptr cfd fp fl
+        io_call resp_bulk_ptr cfd vp vl
+        set j add j 1
+      end
+      c_free items
+    end
+  end
+  0
+
+io do_smembers (cfd, db, argbuf, argoffs, arglens, scratch)
+  ko = io_call arg_off argoffs 1
+  kl = io_call arg_len arglens 1
+  kp = add argbuf ko
+  count = io_call redis_scard db kp kl
+  if eq count -2
+    io_call err_wrongtype cfd
+  elif le count 0
+    c_write cfd "*0\r\n" 4
+  else
+    bytes = mul count 16
+    items = c_malloc bytes
+    cntp = add scratch 32
+    res = io_call redis_smembers_info db kp kl items cntp
+    if eq res -2
+      io_call err_wrongtype cfd
+      c_free items
+    elif eq res 0
+      c_write cfd "*0\r\n" 4
+      c_free items
+    else
+      cnt = ptr_read_i64 scratch 32
+      c_write cfd "*" 1
+      io_call resp_write_num cfd cnt
+      c_write cfd "\r\n" 2
+      j = 0
+      while lt j cnt
+        off = mul j 16
+        mp = ptr_read_i64 items off
+        mo = add off 8
+        ml = ptr_read_i64 items mo
+        io_call resp_bulk_ptr cfd mp ml
+        set j add j 1
+      end
+      c_free items
+    end
+  end
+  0
+
+io do_keys (cfd, db, argbuf, argoffs, arglens)
+  po = io_call arg_off argoffs 1
+  pl = io_call arg_len arglens 1
+  pp = add argbuf po
+  sw = io_call redis_sweep_db db
+  cnt = 0
+  for_tbl entries slot
+    edb = tbl_get entries slot db
+    dm = eq edb db
+    if dm
+      kp = tbl_get entries slot kptr
+      kl = tbl_get entries slot klen
+      m = io_call redis_glob_match pp pl kp kl
+      if m
+        set cnt add cnt 1
+      end
+    end
+  end
+  c_write cfd "*" 1
+  io_call resp_write_num cfd cnt
+  c_write cfd "\r\n" 2
+  for_tbl entries slot
+    edb = tbl_get entries slot db
+    dm = eq edb db
+    if dm
+      kp = tbl_get entries slot kptr
+      kl = tbl_get entries slot klen
+      m = io_call redis_glob_match pp pl kp kl
+      if m
+        io_call resp_bulk_ptr cfd kp kl
+      end
+    end
+  end
+  0
+
+io do_config_get (cfd, argbuf, argoffs, arglens, argc)
+  if ne argc 3
+    io_call err_argc cfd
+  else
+    po = io_call arg_off argoffs 2
+    pl = io_call arg_len arglens 2
+    pp = add argbuf po
+    opt = buf_alloc 64
+    n = io_call upper_copy argbuf po pl opt 63
+    tmp = buf_alloc 64
+    star = 0
+    if eq pl 1
+      pc = ptr_read_u8 argbuf po
+      if eq pc 42
+        set star 1
+      end
+    end
+    if star
+      c_write cfd "*8\r\n" 4
+      c_memcpy tmp "maxmemory" 9
+      io_call resp_bulk_ptr cfd tmp 9
+      c_memcpy tmp "0" 1
+      io_call resp_bulk_ptr cfd tmp 1
+      c_memcpy tmp "databases" 9
+      io_call resp_bulk_ptr cfd tmp 9
+      c_memcpy tmp "16" 2
+      io_call resp_bulk_ptr cfd tmp 2
+      c_memcpy tmp "save" 4
+      io_call resp_bulk_ptr cfd tmp 4
+      io_call resp_bulk_ptr cfd tmp 0
+      c_memcpy tmp "appendonly" 10
+      io_call resp_bulk_ptr cfd tmp 10
+      c_memcpy tmp "no" 2
+      io_call resp_bulk_ptr cfd tmp 2
+    else
+      matched = 0
+      if eq n 9
+        cmp1 = c_memcmp opt "MAXMEMORY" 9
+        if eq cmp1 0
+          set matched 1
+          c_write cfd "*2\r\n" 4
+          io_call resp_bulk_ptr cfd pp pl
+          c_memcpy tmp "0" 1
+          io_call resp_bulk_ptr cfd tmp 1
+        end
+        if eq matched 0
+          cmp2 = c_memcmp opt "DATABASES" 9
+          if eq cmp2 0
+            set matched 1
+            c_write cfd "*2\r\n" 4
+            io_call resp_bulk_ptr cfd pp pl
+            c_memcpy tmp "16" 2
+            io_call resp_bulk_ptr cfd tmp 2
+          end
+        end
+      end
+      if eq n 4
+        cmp3 = c_memcmp opt "SAVE" 4
+        if eq cmp3 0
+          set matched 1
+          c_write cfd "*2\r\n" 4
+          io_call resp_bulk_ptr cfd pp pl
+          io_call resp_bulk_ptr cfd tmp 0
+        end
+      end
+      if eq n 10
+        cmp4 = c_memcmp opt "APPENDONLY" 10
+        if eq cmp4 0
+          set matched 1
+          c_write cfd "*2\r\n" 4
+          io_call resp_bulk_ptr cfd pp pl
+          c_memcpy tmp "no" 2
+          io_call resp_bulk_ptr cfd tmp 2
+        end
+      end
+      if eq n 7
+        cmp5 = c_memcmp opt "TIMEOUT" 7
+        if eq cmp5 0
+          set matched 1
+          c_write cfd "*2\r\n" 4
+          io_call resp_bulk_ptr cfd pp pl
+          c_memcpy tmp "0" 1
+          io_call resp_bulk_ptr cfd tmp 1
+        end
+      end
+      if eq matched 0
+        c_write cfd "*0\r\n" 4
+      end
+    end
+  end
+  0
+
+io do_client (cfd, slot, argbuf, argoffs, arglens, argc, clients, names)
+  if lt argc 2
+    io_call err_argc cfd
+  else
+    so = io_call arg_off argoffs 1
+    sl = io_call arg_len arglens 1
+    opt = buf_alloc 32
+    n = io_call upper_copy argbuf so sl opt 31
+    noff = mul slot 64
+    noff24 = add noff 24
+    handled = 0
+    if eq n 7
+      cmp = c_memcmp opt "SETNAME" 7
+      if eq cmp 0
+        set handled 1
+        if lt argc 3
+          io_call err_argc cfd
+        else
+          no = io_call arg_off argoffs 2
+          nl = io_call arg_len arglens 2
+          cap = min nl 63
+          nb = add names noff
+          src = add argbuf no
+          if gt cap 0
+            c_memcpy nb src cap
+          end
+          ptr_write_i64 clients noff24 cap
+          c_write cfd "+OK\r\n" 5
+        end
+      end
+      if eq handled 0
+        cmp2 = c_memcmp opt "GETNAME" 7
+        if eq cmp2 0
+          set handled 1
+          nl = ptr_read_i64 clients noff24
+          nb = add names noff
+          io_call resp_bulk_ptr cfd nb nl
+        end
+      end
+      if eq handled 0
+        cmp5 = c_memcmp opt "SETINFO" 7
+        if eq cmp5 0
+          set handled 1
+          c_write cfd "+OK\r\n" 5
+        end
+      end
+    end
+    if eq handled 0
+      if eq n 2
+        cmp3 = c_memcmp opt "ID" 2
+        if eq cmp3 0
+          set handled 1
+          cid = add slot 1
+          io_call resp_int cfd cid
+        end
+      end
+    end
+    if eq handled 0
+      if eq n 4
+        cmp4 = c_memcmp opt "INFO" 4
+        if eq cmp4 0
+          set handled 1
+          io_call resp_client_info cfd slot clients names
+        end
+      end
+    end
+    if eq handled 0
+      io_call err_syntax cfd
+    end
+  end
+  0
+
+# ---------- command dispatch ----------
+
+io redis_dispatch (cfd, slot, argbuf, argoffs, arglens, argc, clients, names, scratch, infobuf)
+  res = 0
+  handled = 0
+  moff = mul slot 64
+  dboff = add moff 8
+  db = ptr_read_i64 clients dboff
+  coff = io_call arg_off argoffs 0
+  clen = io_call arg_len arglens 0
+  cmd = buf_alloc 32
+  ncmd = io_call upper_copy argbuf coff clen cmd 31
+  c0 = io_call uc_at argbuf coff clen 0
+  if eq c0 80
+    # PING / PTTL / PEXPIRE / PERSIST
+    if eq clen 4
+      cmp = c_memcmp cmd "PING" 4
+      if eq cmp 0
+        set handled 1
+        if le argc 1
+          c_write cfd "+PONG\r\n" 7
+        elif eq argc 2
+          ao = io_call arg_off argoffs 1
+          al = io_call arg_len arglens 1
+          ap = add argbuf ao
+          io_call resp_bulk_ptr cfd ap al
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp2 = c_memcmp cmd "PTTL" 4
+        if eq cmp2 0
+          set handled 1
+          if eq argc 2
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            r = io_call redis_pttl db kp kl
+            io_call resp_int cfd r
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+    if eq clen 7
+      cmp3 = c_memcmp cmd "PEXPIRE" 7
+      if eq cmp3 0
+        set handled 1
+        if eq argc 3
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          mo = io_call arg_off argoffs 2
+          ml = io_call arg_len arglens 2
+          ms = io_call parse_int_span argbuf mo ml scratch
+          mok = ptr_read_i64 scratch 0
+          if not mok
+            io_call err_not_int cfd
+          else
+            r = io_call redis_expire_ms db kp kl ms
+            io_call resp_int cfd r
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp4 = c_memcmp cmd "PERSIST" 7
+        if eq cmp4 0
+          set handled 1
+          if eq argc 2
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            r = io_call redis_persist db kp kl
+            io_call resp_int cfd r
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+  elif eq c0 69
+    # ECHO / EXISTS / EXPIRE
+    if eq clen 4
+      cmp = c_memcmp cmd "ECHO" 4
+      if eq cmp 0
+        set handled 1
+        if eq argc 2
+          ao = io_call arg_off argoffs 1
+          al = io_call arg_len arglens 1
+          ap = add argbuf ao
+          io_call resp_bulk_ptr cfd ap al
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 6
+      cmp2 = c_memcmp cmd "EXISTS" 6
+      if eq cmp2 0
+        set handled 1
+        if ge argc 2
+          total = 0
+          i = 1
+          while lt i argc
+            ko = io_call arg_off argoffs i
+            kl = io_call arg_len arglens i
+            kp = add argbuf ko
+            ev = io_call redis_exists_key db kp kl
+            set total add total ev
+            set i add i 1
+          end
+          io_call resp_int cfd total
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp3 = c_memcmp cmd "EXPIRE" 6
+        if eq cmp3 0
+          set handled 1
+          if eq argc 3
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            so = io_call arg_off argoffs 2
+            sl = io_call arg_len arglens 2
+            secs = io_call parse_int_span argbuf so sl scratch
+            sok = ptr_read_i64 scratch 0
+            if not sok
+              io_call err_not_int cfd
+            else
+              ms = mul secs 1000
+              r = io_call redis_expire_ms db kp kl ms
+              io_call resp_int cfd r
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+  elif eq c0 83
+    # SET / SADD / SREM / SCARD / SELECT / STRLEN / SISMEMBER / SMEMBERS / SHUTDOWN
+    if eq clen 3
+      cmp = c_memcmp cmd "SET" 3
+      if eq cmp 0
+        set handled 1
+        io_call do_set cfd db argbuf argoffs arglens argc scratch
+      end
+    end
+    if eq clen 4
+      cmp2 = c_memcmp cmd "SADD" 4
+      if eq cmp2 0
+        set handled 1
+        if ge argc 3
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          t = io_call redis_type db kp kl
+          badt = ne t 0
+          badt2 = ne t 4
+          badtype = and badt badt2
+          if badtype
+            io_call err_wrongtype cfd
+          else
+            total = 0
+            errkind = 0
+            i = 2
+            go = 1
+            while go
+              ok = lt i argc
+              if not ok
+                set go 0
+              else
+                mo = io_call arg_off argoffs i
+                ml = io_call arg_len arglens i
+                mp = add argbuf mo
+                r = io_call redis_sadd db kp kl mp ml
+                if eq r -2
+                  set errkind 1
+                  set go 0
+                elif eq r -1
+                  set errkind 2
+                  set go 0
+                else
+                  set total add total r
+                  set i add i 1
+                end
+              end
+            end
+            if eq errkind 1
+              io_call err_wrongtype cfd
+            elif eq errkind 2
+              io_call err_full cfd
+            else
+              io_call resp_int cfd total
+            end
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp3 = c_memcmp cmd "SREM" 4
+        if eq cmp3 0
+          set handled 1
+          if ge argc 3
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            t = io_call redis_type db kp kl
+            badt = ne t 0
+            badt2 = ne t 4
+            badtype = and badt badt2
+            if badtype
+              io_call err_wrongtype cfd
+            else
+              total = 0
+              i = 2
+              while lt i argc
+                mo = io_call arg_off argoffs i
+                ml = io_call arg_len arglens i
+                mp = add argbuf mo
+                r = io_call redis_srem db kp kl mp ml
+                set total add total r
+                set i add i 1
+              end
+              io_call resp_int cfd total
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+    if eq clen 5
+      cmp4 = c_memcmp cmd "SCARD" 5
+      if eq cmp4 0
+        set handled 1
+        if eq argc 2
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          r = io_call redis_scard db kp kl
+          if eq r -2
+            io_call err_wrongtype cfd
+          else
+            io_call resp_int cfd r
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 6
+      cmp5 = c_memcmp cmd "SELECT" 6
+      if eq cmp5 0
+        set handled 1
+        if eq argc 2
+          no = io_call arg_off argoffs 1
+          nl = io_call arg_len arglens 1
+          nv = io_call parse_int_span argbuf no nl scratch
+          nok = ptr_read_i64 scratch 0
+          if not nok
+            io_call err_not_int cfd
+          else
+            ge0 = ge nv 0
+            le15 = le nv 15
+            inr = and ge0 le15
+            if inr
+              ptr_write_i64 clients dboff nv
+              c_write cfd "+OK\r\n" 5
+            else
+              io_call err_db_range cfd
+            end
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp6 = c_memcmp cmd "STRLEN" 6
+        if eq cmp6 0
+          set handled 1
+          if eq argc 2
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            r = io_call redis_strlen db kp kl
+            if eq r -2
+              io_call err_wrongtype cfd
+            else
+              io_call resp_int cfd r
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+    if eq clen 8
+      cmp7 = c_memcmp cmd "SMEMBERS" 8
+      if eq cmp7 0
+        set handled 1
+        if eq argc 2
+          io_call do_smembers cfd db argbuf argoffs arglens scratch
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp8 = c_memcmp cmd "SHUTDOWN" 8
+        if eq cmp8 0
+          set handled 1
+          c_write cfd "+OK\r\n" 5
+          step R_STOP
+          set res 1
+        end
+      end
+    end
+    if eq clen 9
+      cmp9 = c_memcmp cmd "SISMEMBER" 9
+      if eq cmp9 0
+        set handled 1
+        if eq argc 3
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          mo = io_call arg_off argoffs 2
+          ml = io_call arg_len arglens 2
+          mp = add argbuf mo
+          r = io_call redis_sismember db kp kl mp ml
+          if eq r -2
+            io_call err_wrongtype cfd
+          else
+            io_call resp_int cfd r
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 71
+    # GET / GETDEL
+    if eq clen 3
+      cmp = c_memcmp cmd "GET" 3
+      if eq cmp 0
+        set handled 1
+        if eq argc 2
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          outlen = add scratch 8
+          r = io_call redis_get_ptr db kp kl outlen
+          if eq r -2
+            io_call err_wrongtype cfd
+          elif eq r -1
+            c_write cfd "$-1\r\n" 5
+            step R_MISS
+          else
+            vl = ptr_read_i64 scratch 8
+            io_call resp_bulk_ptr cfd r vl
+            step R_HIT
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 6
+      cmp2 = c_memcmp cmd "GETDEL" 6
+      if eq cmp2 0
+        set handled 1
+        if eq argc 2
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          outlen = add scratch 8
+          r = io_call redis_get_ptr db kp kl outlen
+          if eq r -2
+            io_call err_wrongtype cfd
+          elif eq r -1
+            c_write cfd "$-1\r\n" 5
+          else
+            vl = ptr_read_i64 scratch 8
+            io_call resp_bulk_ptr cfd r vl
+            dr = io_call redis_del_key db kp kl
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 68
+    # DEL / DECR / DECRBY / DBSIZE
+    if eq clen 3
+      cmp = c_memcmp cmd "DEL" 3
+      if eq cmp 0
+        set handled 1
+        if ge argc 2
+          total = 0
+          i = 1
+          while lt i argc
+            ko = io_call arg_off argoffs i
+            kl = io_call arg_len arglens i
+            kp = add argbuf ko
+            dv = io_call redis_del_key db kp kl
+            set total add total dv
+            set i add i 1
+          end
+          io_call resp_int cfd total
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 4
+      cmp2 = c_memcmp cmd "DECR" 4
+      if eq cmp2 0
+        set handled 1
+        if eq argc 2
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          delta = sub 0 1
+          nv = io_call redis_incrby db kp kl delta scratch
+          ef = ptr_read_i64 scratch 0
+          if eq ef 2
+            io_call err_wrongtype cfd
+          elif eq ef 1
+            io_call err_not_int cfd
+          else
+            io_call resp_int cfd nv
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 6
+      cmp3 = c_memcmp cmd "DBSIZE" 6
+      if eq cmp3 0
+        set handled 1
+        if eq argc 1
+          cnt = io_call redis_sweep_db db
+          io_call resp_int cfd cnt
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp4 = c_memcmp cmd "DECRBY" 6
+        if eq cmp4 0
+          set handled 1
+          if eq argc 3
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            do = io_call arg_off argoffs 2
+            dl = io_call arg_len arglens 2
+            dv = io_call parse_int_span argbuf do dl scratch
+            dok = ptr_read_i64 scratch 0
+            if not dok
+              io_call err_not_int cfd
+            else
+              delta = neg dv
+              nv = io_call redis_incrby db kp kl delta scratch
+              ef = ptr_read_i64 scratch 0
+              if eq ef 2
+                io_call err_wrongtype cfd
+              elif eq ef 1
+                io_call err_not_int cfd
+              else
+                io_call resp_int cfd nv
+              end
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+  elif eq c0 73
+    # INFO / INCR / INCRBY
+    if eq clen 4
+      cmp = c_memcmp cmd "INFO" 4
+      if eq cmp 0
+        set handled 1
+        okarg = le argc 2
+        if okarg
+          io_call resp_info cfd infobuf db
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp2 = c_memcmp cmd "INCR" 4
+        if eq cmp2 0
+          set handled 1
+          if eq argc 2
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            delta = 1
+            nv = io_call redis_incrby db kp kl delta scratch
+            ef = ptr_read_i64 scratch 0
+            if eq ef 2
+              io_call err_wrongtype cfd
+            elif eq ef 1
+              io_call err_not_int cfd
+            else
+              io_call resp_int cfd nv
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+    if eq clen 6
+      cmp3 = c_memcmp cmd "INCRBY" 6
+      if eq cmp3 0
+        set handled 1
+        if eq argc 3
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          do = io_call arg_off argoffs 2
+          dl = io_call arg_len arglens 2
+          delta = io_call parse_int_span argbuf do dl scratch
+          dok = ptr_read_i64 scratch 0
+          if not dok
+            io_call err_not_int cfd
+          else
+            nv = io_call redis_incrby db kp kl delta scratch
+            ef = ptr_read_i64 scratch 0
+            if eq ef 2
+              io_call err_wrongtype cfd
+            elif eq ef 1
+              io_call err_not_int cfd
+            else
+              io_call resp_int cfd nv
+            end
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 84
+    # TTL / TYPE / TIME
+    if eq clen 3
+      cmp = c_memcmp cmd "TTL" 3
+      if eq cmp 0
+        set handled 1
+        if eq argc 2
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          pttl = io_call redis_pttl db kp kl
+          neg = lt pttl 0
+          if neg
+            io_call resp_int cfd pttl
+          else
+            secs = div pttl 1000
+            io_call resp_int cfd secs
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 4
+      cmp2 = c_memcmp cmd "TYPE" 4
+      if eq cmp2 0
+        set handled 1
+        if eq argc 2
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          t = io_call redis_type db kp kl
+          if eq t 1
+            c_write cfd "+string\r\n" 9
+          elif eq t 2
+            c_write cfd "+list\r\n" 7
+          elif eq t 3
+            c_write cfd "+hash\r\n" 7
+          elif eq t 4
+            c_write cfd "+set\r\n" 6
+          else
+            c_write cfd "+none\r\n" 7
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp3 = c_memcmp cmd "TIME" 4
+        if eq cmp3 0
+          set handled 1
+          if eq argc 1
+            tv = buf_alloc 16
+            c_gettimeofday tv 0
+            sec = ptr_read_i64 tv 0
+            usec = ptr_read_i32 tv 8
+            c_write cfd "*2\r\n" 4
+            tmp = buf_alloc 32
+            n1 = io_call num_fmt tmp sec
+            io_call resp_bulk_ptr cfd tmp n1
+            n2 = io_call num_fmt tmp usec
+            io_call resp_bulk_ptr cfd tmp n2
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+  elif eq c0 75
+    # KEYS
+    if eq clen 4
+      cmp = c_memcmp cmd "KEYS" 4
+      if eq cmp 0
+        set handled 1
+        if eq argc 2
+          io_call do_keys cfd db argbuf argoffs arglens
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 82
+    # RENAME / RPOP / RPUSH
+    if eq clen 4
+      cmp = c_memcmp cmd "RPOP" 4
+      if eq cmp 0
+        set handled 1
+        if eq argc 2
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          op = add scratch 16
+          ol = add scratch 24
+          r = io_call redis_rpop db kp kl op ol
+          if eq r -2
+            io_call err_wrongtype cfd
+          elif eq r 0
+            c_write cfd "$-1\r\n" 5
+          else
+            pp = ptr_read_i64 scratch 16
+            pl = ptr_read_i64 scratch 24
+            io_call resp_bulk_ptr cfd pp pl
+            c_free pp
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 5
+      cmp2 = c_memcmp cmd "RPUSH" 5
+      if eq cmp2 0
+        set handled 1
+        if ge argc 3
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          t = io_call redis_type db kp kl
+          badt = ne t 0
+          badt2 = ne t 2
+          badtype = and badt badt2
+          if badtype
+            io_call err_wrongtype cfd
+          else
+            last = 0
+            errkind = 0
+            i = 2
+            go = 1
+            while go
+              ok = lt i argc
+              if not ok
+                set go 0
+              else
+                vo = io_call arg_off argoffs i
+                vl = io_call arg_len arglens i
+                vp = add argbuf vo
+                r = io_call redis_rpush db kp kl vp vl
+                if eq r -2
+                  set errkind 1
+                  set go 0
+                elif eq r -1
+                  set errkind 2
+                  set go 0
+                else
+                  set last r
+                  set i add i 1
+                end
+              end
+            end
+            if eq errkind 1
+              io_call err_wrongtype cfd
+            elif eq errkind 2
+              io_call err_full cfd
+            else
+              io_call resp_int cfd last
+            end
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 6
+      cmp3 = c_memcmp cmd "RENAME" 6
+      if eq cmp3 0
+        set handled 1
+        if eq argc 3
+          k1o = io_call arg_off argoffs 1
+          k1l = io_call arg_len arglens 1
+          k1p = add argbuf k1o
+          k2o = io_call arg_off argoffs 2
+          k2l = io_call arg_len arglens 2
+          k2p = add argbuf k2o
+          r = io_call redis_rename db k1p k1l k2p k2l
+          if eq r 0
+            io_call err_no_key cfd
+          else
+            c_write cfd "+OK\r\n" 5
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 76
+    # LPOP / LPUSH / LLEN / LRANGE
+    if eq clen 4
+      cmp = c_memcmp cmd "LPOP" 4
+      if eq cmp 0
+        set handled 1
+        if eq argc 2
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          op = add scratch 16
+          ol = add scratch 24
+          r = io_call redis_lpop db kp kl op ol
+          if eq r -2
+            io_call err_wrongtype cfd
+          elif eq r 0
+            c_write cfd "$-1\r\n" 5
+          else
+            pp = ptr_read_i64 scratch 16
+            pl = ptr_read_i64 scratch 24
+            io_call resp_bulk_ptr cfd pp pl
+            c_free pp
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp2 = c_memcmp cmd "LLEN" 4
+        if eq cmp2 0
+          set handled 1
+          if eq argc 2
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            r = io_call redis_llen db kp kl
+            if eq r -2
+              io_call err_wrongtype cfd
+            else
+              io_call resp_int cfd r
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+    if eq clen 5
+      cmp3 = c_memcmp cmd "LPUSH" 5
+      if eq cmp3 0
+        set handled 1
+        if ge argc 3
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          t = io_call redis_type db kp kl
+          badt = ne t 0
+          badt2 = ne t 2
+          badtype = and badt badt2
+          if badtype
+            io_call err_wrongtype cfd
+          else
+            last = 0
+            errkind = 0
+            i = 2
+            go = 1
+            while go
+              ok = lt i argc
+              if not ok
+                set go 0
+              else
+                vo = io_call arg_off argoffs i
+                vl = io_call arg_len arglens i
+                vp = add argbuf vo
+                r = io_call redis_lpush db kp kl vp vl
+                if eq r -2
+                  set errkind 1
+                  set go 0
+                elif eq r -1
+                  set errkind 2
+                  set go 0
+                else
+                  set last r
+                  set i add i 1
+                end
+              end
+            end
+            if eq errkind 1
+              io_call err_wrongtype cfd
+            elif eq errkind 2
+              io_call err_full cfd
+            else
+              io_call resp_int cfd last
+            end
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 6
+      cmp4 = c_memcmp cmd "LRANGE" 6
+      if eq cmp4 0
+        set handled 1
+        if eq argc 4
+          io_call do_lrange cfd db argbuf argoffs arglens scratch
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 72
+    # HELLO / HSET / HGET / HDEL / HLEN / HEXISTS / HGETALL
+    if eq clen 4
+      cmp = c_memcmp cmd "HSET" 4
+      if eq cmp 0
+        set handled 1
+        diff = sub argc 2
+        rem = mod diff 2
+        even = eq rem 0
+        okargc = ge argc 4
+        good = and even okargc
+        if not good
+          io_call err_argc cfd
+        else
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          t = io_call redis_type db kp kl
+          badt = ne t 0
+          badt2 = ne t 3
+          badtype = and badt badt2
+          if badtype
+            io_call err_wrongtype cfd
+          else
+            total = 0
+            errkind = 0
+            i = 2
+            go = 1
+            while go
+              ok = lt i argc
+              if not ok
+                set go 0
+              else
+                fo = io_call arg_off argoffs i
+                fl = io_call arg_len arglens i
+                fp = add argbuf fo
+                ni = add i 1
+                vo = io_call arg_off argoffs ni
+                vl = io_call arg_len arglens ni
+                vp = add argbuf vo
+                r = io_call redis_hset db kp kl fp fl vp vl
+                if eq r -2
+                  set errkind 1
+                  set go 0
+                elif eq r -1
+                  set errkind 2
+                  set go 0
+                else
+                  set total add total r
+                  set i add i 2
+                end
+              end
+            end
+            if eq errkind 1
+              io_call err_wrongtype cfd
+            elif eq errkind 2
+              io_call err_full cfd
+            else
+              io_call resp_int cfd total
+            end
+          end
+        end
+      end
+      if eq handled 0
+        cmp2 = c_memcmp cmd "HGET" 4
+        if eq cmp2 0
+          set handled 1
+          if eq argc 3
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            fo = io_call arg_off argoffs 2
+            fl = io_call arg_len arglens 2
+            fp = add argbuf fo
+            outlen = add scratch 8
+            r = io_call redis_hget db kp kl fp fl outlen
+            if eq r -2
+              io_call err_wrongtype cfd
+            elif eq r -1
+              c_write cfd "$-1\r\n" 5
+            else
+              vl = ptr_read_i64 scratch 8
+              io_call resp_bulk_ptr cfd r vl
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+      if eq handled 0
+        cmp3 = c_memcmp cmd "HDEL" 4
+        if eq cmp3 0
+          set handled 1
+          if ge argc 3
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            t = io_call redis_type db kp kl
+            badt = ne t 0
+            badt2 = ne t 3
+            badtype = and badt badt2
+            if badtype
+              io_call err_wrongtype cfd
+            else
+              total = 0
+              i = 2
+              while lt i argc
+                fo = io_call arg_off argoffs i
+                fl = io_call arg_len arglens i
+                fp = add argbuf fo
+                r = io_call redis_hdel db kp kl fp fl
+                set total add total r
+                set i add i 1
+              end
+              io_call resp_int cfd total
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+      if eq handled 0
+        cmp4 = c_memcmp cmd "HLEN" 4
+        if eq cmp4 0
+          set handled 1
+          if eq argc 2
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            r = io_call redis_hlen db kp kl
+            if eq r -2
+              io_call err_wrongtype cfd
+            else
+              io_call resp_int cfd r
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+    if eq clen 5
+      cmp5 = c_memcmp cmd "HELLO" 5
+      if eq cmp5 0
+        set handled 1
+        cid = add slot 1
+        io_call resp_hello cfd cid
+      end
+    end
+    if eq clen 7
+      cmp6 = c_memcmp cmd "HGETALL" 7
+      if eq cmp6 0
+        set handled 1
+        if eq argc 2
+          io_call do_hgetall cfd db argbuf argoffs arglens scratch
+        else
+          io_call err_argc cfd
+        end
+      end
+      if eq handled 0
+        cmp7 = c_memcmp cmd "HEXISTS" 7
+        if eq cmp7 0
+          set handled 1
+          if eq argc 3
+            ko = io_call arg_off argoffs 1
+            kl = io_call arg_len arglens 1
+            kp = add argbuf ko
+            fo = io_call arg_off argoffs 2
+            fl = io_call arg_len arglens 2
+            fp = add argbuf fo
+            r = io_call redis_hexists db kp kl fp fl
+            if eq r -2
+              io_call err_wrongtype cfd
+            else
+              io_call resp_int cfd r
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+  elif eq c0 65
+    # APPEND
+    if eq clen 6
+      cmp = c_memcmp cmd "APPEND" 6
+      if eq cmp 0
+        set handled 1
+        if eq argc 3
+          ko = io_call arg_off argoffs 1
+          kl = io_call arg_len arglens 1
+          kp = add argbuf ko
+          vo = io_call arg_off argoffs 2
+          vl = io_call arg_len arglens 2
+          vp = add argbuf vo
+          r = io_call redis_append db kp kl vp vl
+          if eq r -2
+            io_call err_wrongtype cfd
+          elif eq r -1
+            io_call err_full cfd
+          else
+            io_call resp_int cfd r
+          end
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 77
+    # MSET / MGET
+    if eq clen 4
+      cmp = c_memcmp cmd "MSET" 4
+      if eq cmp 0
+        set handled 1
+        diff = sub argc 1
+        rem = mod diff 2
+        even = eq rem 0
+        ge3 = ge argc 3
+        good = and even ge3
+        if not good
+          io_call err_argc cfd
+        else
+          errkind = 0
+          i = 1
+          go = 1
+          while go
+            ok = lt i argc
+            if not ok
+              set go 0
+            else
+              ko = io_call arg_off argoffs i
+              kl = io_call arg_len arglens i
+              kp = add argbuf ko
+              ni = add i 1
+              vo = io_call arg_off argoffs ni
+              vl = io_call arg_len arglens ni
+              vp = add argbuf vo
+              r = io_call redis_set_ex db kp kl vp vl 0 0
+              if eq r -1
+                set errkind 1
+                set go 0
+              else
+                set i add i 2
+              end
+            end
+          end
+          if eq errkind 1
+            io_call err_full cfd
+          else
+            c_write cfd "+OK\r\n" 5
+          end
+        end
+      end
+      if eq handled 0
+        cmp2 = c_memcmp cmd "MGET" 4
+        if eq cmp2 0
+          set handled 1
+          if ge argc 2
+            nkeys = sub argc 1
+            c_write cfd "*" 1
+            io_call resp_write_num cfd nkeys
+            c_write cfd "\r\n" 2
+            i = 1
+            while lt i argc
+              ko = io_call arg_off argoffs i
+              kl = io_call arg_len arglens i
+              kp = add argbuf ko
+              outlen = add scratch 8
+              r = io_call redis_get_ptr db kp kl outlen
+              if eq r -2
+                c_write cfd "$-1\r\n" 5
+                step R_MISS
+              elif eq r -1
+                c_write cfd "$-1\r\n" 5
+                step R_MISS
+              else
+                vl = ptr_read_i64 scratch 8
+                io_call resp_bulk_ptr cfd r vl
+                step R_HIT
+              end
+              set i add i 1
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+  elif eq c0 85
+    # UNLINK
+    if eq clen 6
+      cmp = c_memcmp cmd "UNLINK" 6
+      if eq cmp 0
+        set handled 1
+        if ge argc 2
+          total = 0
+          i = 1
+          while lt i argc
+            ko = io_call arg_off argoffs i
+            kl = io_call arg_len arglens i
+            kp = add argbuf ko
+            dv = io_call redis_del_key db kp kl
+            set total add total dv
+            set i add i 1
+          end
+          io_call resp_int cfd total
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 70
+    # FLUSHDB / FLUSHALL
+    if eq clen 7
+      cmp = c_memcmp cmd "FLUSHDB" 7
+      if eq cmp 0
+        set handled 1
+        if eq argc 1
+          fr = io_call redis_flushdb db
+          c_write cfd "+OK\r\n" 5
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+    if eq clen 8
+      cmp2 = c_memcmp cmd "FLUSHALL" 8
+      if eq cmp2 0
+        set handled 1
+        if eq argc 1
+          fr = io_call redis_flushall
+          c_write cfd "+OK\r\n" 5
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  elif eq c0 67
+    # CLIENT / CONFIG / COMMAND
+    if eq clen 6
+      cmp = c_memcmp cmd "CLIENT" 6
+      if eq cmp 0
+        set handled 1
+        io_call do_client cfd slot argbuf argoffs arglens argc clients names
+      end
+      if eq handled 0
+        cmp2 = c_memcmp cmd "CONFIG" 6
+        if eq cmp2 0
+          set handled 1
+          if ge argc 2
+            so = io_call arg_off argoffs 1
+            sl = io_call arg_len arglens 1
+            opt = buf_alloc 32
+            sn = io_call upper_copy argbuf so sl opt 31
+            if eq sn 3
+              cmp3 = c_memcmp opt "GET" 3
+              if eq cmp3 0
+                io_call do_config_get cfd argbuf argoffs arglens argc
+              else
+                io_call err_syntax cfd
+              end
+            else
+              io_call err_syntax cfd
+            end
+          else
+            io_call err_argc cfd
+          end
+        end
+      end
+    end
+    if eq clen 7
+      cmp4 = c_memcmp cmd "COMMAND" 7
+      if eq cmp4 0
+        set handled 1
+        if eq argc 1
+          c_write cfd "*0\r\n" 4
+        else
+          so = io_call arg_off argoffs 1
+          sl = io_call arg_len arglens 1
+          opt = buf_alloc 32
+          sn = io_call upper_copy argbuf so sl opt 31
+          if eq sn 5
+            cmp5 = c_memcmp opt "COUNT" 5
+            if eq cmp5 0
+              io_call resp_int cfd 60
+            else
+              c_write cfd "*0\r\n" 4
+            end
+          else
+            c_write cfd "*0\r\n" 4
+          end
+        end
+      end
+    end
+  elif eq c0 81
+    # QUIT
+    if eq clen 4
+      cmp = c_memcmp cmd "QUIT" 4
+      if eq cmp 0
+        set handled 1
+        if eq argc 1
+          c_write cfd "+OK\r\n" 5
+          set res 1
+        else
+          io_call err_argc cfd
+        end
+      end
+    end
+  end
+  if eq handled 0
+    io_call err_unknown cfd
+  end
+  res
+
+# ---------- per-client read/parse/dispatch loop ----------
+
+io handle_client_read (cfd, slot, cbuf_base, argbuf, argoffs, arglens, clients, names, scratch, infobuf)
+  moff = mul slot 64
+  ioff = add moff 16
+  inlen = ptr_read_i64 clients ioff
+  sb = mul slot 65536
+  cbase = add cbuf_base sb
+  room = sub 65536 inlen
+  dst = add cbase inlen
+  n = c_read cfd dst room
+  if le n 0
+    ptr_write_i64 clients moff -1
+    c_close cfd
+  else
+    set inlen add inlen n
+    start = 0
+    go = 1
+    closeflag = 0
+    while go
+      hasdata = lt start inlen
+      if not hasdata
+        set go 0
+      else
+        parsed = io_call parse_req cbase start inlen argbuf argoffs arglens scratch
+        if eq parsed 1
+          argc = ptr_read_i64 scratch 40
+          consumed = ptr_read_i64 scratch 48
+          res = 0
+          gt0 = gt argc 0
+          if gt0
+            set res io_call redis_dispatch cfd slot argbuf argoffs arglens argc clients names scratch infobuf
+          end
+          set start add start consumed
+          ne0 = ne res 0
+          if ne0
+            set closeflag 1
+            set go 0
+          end
+        elif eq parsed -1
+          io_call err_proto cfd
+          set closeflag 1
+          set go 0
+        else
+          set go 0
+        end
+      end
+    end
+    if closeflag
+      ptr_write_i64 clients moff -1
+      c_close cfd
+    else
+      remaining = sub inlen start
+      if gt start 0
+        gtrem = gt remaining 0
+        if gtrem
+          src = add cbase start
+          c_memcpy cbase src remaining
+        end
+      end
+      set inlen remaining
+      ptr_write_i64 clients ioff inlen
+      full = ge inlen 65536
+      if full
+        io_call err_proto cfd
+        ptr_write_i64 clients moff -1
+        c_close cfd
+      end
+    end
+  end
+  0
+
+# ---------- CLI parsing helpers ----------
+
+io parse_dec_ptr (ptr, len)
+  acc = 0
+  i = 0
+  go = 1
+  while go
+    ok = lt i len
+    if not ok
+      set go 0
+    else
+      ch = ptr_read_u8 ptr i
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set i add i 1
+      else
+        set go 0
+      end
+    end
+  end
+  acc
+
+io parse_ipv4 (ptr, len, out)
+  oct = 0
+  acc = 0
+  digits = 0
+  i = 0
+  ok = 1
+  while lt i len
+    ch = ptr_read_u8 ptr i
+    isdot = eq ch 46
+    if isdot
+      inr = lt oct 4
+      if inr
+        ptr_write_u8 out oct acc
+        set oct add oct 1
+        set acc 0
+        set digits 0
+      else
+        set ok 0
+      end
+    else
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set digits add digits 1
+      else
+        set ok 0
+      end
+    end
+    set i add i 1
+  end
+  if ok
+    inr2 = lt oct 4
+    hasd = gt digits 0
+    good = and inr2 hasd
+    if good
+      ptr_write_u8 out oct acc
+      set oct add oct 1
+    else
+      set ok 0
+    end
+  end
+  if ne oct 4
+    set ok 0
+  end
+  ok
+
+# ---------- server entry ----------
+
+io redis_server_main ()
+  port = 6379
+  envp = getenv "REDIS_PORT"
+  has_env = ne envp 0
+  if has_env
+    el = strlen envp
+    ep = io_call parse_dec_ptr envp el
+    pos = gt ep 0
+    if pos
+      set port ep
+    end
+  end
+  bindbuf = buf_alloc 4
+  ptr_write_u8 bindbuf 0 127
+  ptr_write_u8 bindbuf 1 0
+  ptr_write_u8 bindbuf 2 0
+  ptr_write_u8 bindbuf 3 1
+  nargs = arg_count
+  ai = 0
+  while lt ai nargs
+    al = arg_len ai
+    ap = arg_ptr ai
+    is_port = 0
+    if eq al 6
+      cmp = c_memcmp ap "--port" 6
+      if eq cmp 0
+        set is_port 1
+      end
+      cmp2 = c_memcmp ap "--bind" 6
+      if eq cmp2 0
+        nxt = add ai 1
+        hasn = lt nxt nargs
+        if hasn
+          bl = arg_len nxt
+          bp = arg_ptr nxt
+          pb = io_call parse_ipv4 bp bl bindbuf
+        end
+        set ai add ai 1
+      end
+    end
+    if eq al 2
+      cmp3 = c_memcmp ap "-p" 2
+      if eq cmp3 0
+        set is_port 1
+      end
+    end
+    if is_port
+      nxt2 = add ai 1
+      hasn2 = lt nxt2 nargs
+      if hasn2
+        pl = arg_len nxt2
+        pp = arg_ptr nxt2
+        pv = io_call parse_dec_ptr pp pl
+        pos2 = gt pv 0
+        if pos2
+          set port pv
+        end
+      end
+      set ai add ai 1
+    end
+    set ai add ai 1
+  end
+  lfd = c_socket 2 1 0
+  one = buf_alloc 4
+  ptr_write_i32 one 0 1
+  c_setsockopt lfd 0xFFFF 4 one 4
+  addr = buf_alloc 16
+  ptr_write_u8 addr 0 16
+  ptr_write_u8 addr 1 2
+  hi = div port 256
+  lo = mod port 256
+  ptr_write_u8 addr 2 hi
+  ptr_write_u8 addr 3 lo
+  b0 = ptr_read_u8 bindbuf 0
+  b1 = ptr_read_u8 bindbuf 1
+  b2 = ptr_read_u8 bindbuf 2
+  b3 = ptr_read_u8 bindbuf 3
+  ptr_write_u8 addr 4 b0
+  ptr_write_u8 addr 5 b1
+  ptr_write_u8 addr 6 b2
+  ptr_write_u8 addr 7 b3
+  c_bind lfd addr 16
+  c_listen lfd 128
+  cbuf_base = c_malloc 2097152
+  argbuf = c_malloc 65536
+  argoffs = buf_alloc 512
+  arglens = buf_alloc 512
+  scratch = buf_alloc 64
+  infobuf = buf_alloc 1024
+  clients = buf_alloc 2048
+  names = buf_alloc 2048
+  pollfds = buf_alloc 264
+  pollslots = buf_alloc 264
+  s = 0
+  while lt s 32
+    off = mul s 64
+    ptr_write_i64 clients off -1
+    dbo = add off 8
+    ptr_write_i64 clients dbo 0
+    io = add off 16
+    ptr_write_i64 clients io 0
+    no = add off 24
+    ptr_write_i64 clients no 0
+    set s add s 1
+  end
+  running = reg_get running
+  while running
+    hotswap_poll
+    ptr_write_i32 pollfds 0 lfd
+    ptr_write_i32 pollfds 4 1
+    ptr_write_i64 pollslots 0 -1
+    npoll = 1
+    slot = 0
+    while lt slot 32
+      off = mul slot 64
+      fd = ptr_read_i64 clients off
+      active = ge fd 0
+      if active
+        pbase = mul npoll 8
+        ptr_write_i32 pollfds pbase fd
+        eo = add pbase 4
+        ptr_write_i32 pollfds eo 1
+        ptr_write_i64 pollslots pbase slot
+        set npoll add npoll 1
+      end
+      set slot add slot 1
+    end
+    ready = c_poll pollfds npoll 10
+    has = gt ready 0
+    if has
+      lword = ptr_read_i32 pollfds 4
+      lready = ne lword 1
+      if lready
+        cfd = c_accept lfd 0 0
+        okc = ge cfd 0
+        if okc
+          free = -1
+          fs = 0
+          while lt fs 32
+            foff = mul fs 64
+            ffd = ptr_read_i64 clients foff
+            isfree = eq ffd -1
+            if isfree
+              unset = eq free -1
+              if unset
+                set free fs
+              end
+            end
+            set fs add fs 1
+          end
+          freeok = ge free 0
+          if freeok
+            nfoff = mul free 64
+            ptr_write_i64 clients nfoff cfd
+            ndb = add nfoff 8
+            ptr_write_i64 clients ndb 0
+            nin = add nfoff 16
+            ptr_write_i64 clients nin 0
+            nnm = add nfoff 24
+            ptr_write_i64 clients nnm 0
+          else
+            c_close cfd
+          end
+        end
+      end
+      pidx = 1
+      while lt pidx npoll
+        pbase2 = mul pidx 8
+        eo2 = add pbase2 4
+        rword = ptr_read_i32 pollfds eo2
+        cre = ne rword 1
+        if cre
+          cslot = ptr_read_i64 pollslots pbase2
+          coff2 = mul cslot 64
+          cfd2 = ptr_read_i64 clients coff2
+          cactive = ge cfd2 0
+          if cactive
+            io_call handle_client_read cfd2 cslot cbuf_base argbuf argoffs arglens clients names scratch infobuf
+          end
+        end
+        set pidx add pidx 1
+      end
+    end
+    set running reg_get running
+  end
+  cs = 0
+  while lt cs 32
+    coff3 = mul cs 64
+    cfd3 = ptr_read_i64 clients coff3
+    cactive2 = ge cfd3 0
+    if cactive2
+      c_close cfd3
+    end
+    set cs add cs 1
+  end
+  c_close lfd
+  c_free cbuf_base
+  c_free argbuf
+  0

@@ -1,0 +1,1397 @@
+# Heap-backed Redis data engine for examples/redis (Agent C).
+# Supports strings, lists, hashes, sets across DBs 0..15 with ms TTLs.
+
+# ---------- Time and small helpers ----------
+
+io now_ms () -> i64
+tv = buf_alloc 16
+c_gettimeofday tv 0
+sec = buf_get_i64 tv 0
+usec = buf_get_u32 tv 8
+ms = mul sec 1000
+ums = divz usec 1000
+res = add ms ums
+res
+
+io bytes_dup (src, len) -> i64
+n = max len 1
+dst = c_malloc n
+gt0 = gt len 0
+if gt0
+  c_memcpy dst src len
+end
+dst
+
+io bytes_eq (a, alen, b, blen) -> i64
+res = 0
+le = eq alen blen
+if le
+  z = eq alen 0
+  if z
+    set res 1
+  else
+    cmp = c_memcmp a b alen
+    c0 = eq cmp 0
+    if c0
+      set res 1
+    end
+  end
+end
+res
+
+io write_int_ascii (out, v) -> i64
+negv = lt v 0
+nv = neg v
+val = sel negv nv v
+n = 0
+z = eq val 0
+if z
+  ptr_write_u8 out 0 48
+  set n 1
+else
+  cur = val
+  more = gt cur 0
+  while more
+    d = mod cur 10
+    ch = add d 48
+    ptr_write_u8 out n ch
+    set n add n 1
+    set cur divz cur 10
+    set more gt cur 0
+  end
+  i = 0
+  j = sub n 1
+  while lt i j
+    bi = ptr_read_u8 out i
+    bj = ptr_read_u8 out j
+    ptr_write_u8 out i bj
+    ptr_write_u8 out j bi
+    set i add i 1
+    set j sub j 1
+  end
+end
+if negv
+  k = n
+  while gt k 0
+    src = sub k 1
+    b = ptr_read_u8 out src
+    ptr_write_u8 out k b
+    set k sub k 1
+  end
+  ptr_write_u8 out 0 45
+  set n add n 1
+end
+n
+
+# ---------- Container helpers ----------
+# Header layout (24B): [cap@0, count@8, items_ptr@16].
+
+io container_new (item_size) -> i64
+hdr = c_malloc 24
+cap = 4
+bytes = mul cap item_size
+items = c_malloc bytes
+ptr_write_i64 hdr 0 cap
+ptr_write_i64 hdr 8 0
+ptr_write_i64 hdr 16 items
+hdr
+
+io container_ensure (hdr, item_size, need) -> i64
+cap = ptr_read_i64 hdr 0
+res = 0
+ltn = lt cap need
+if ltn
+  newcap = cap
+  low = lt newcap 4
+  if low
+    set newcap 4
+  end
+  grow = 1
+  while grow
+    ok = ge newcap need
+    if ok
+      set grow 0
+    else
+      set newcap mul newcap 2
+    end
+  end
+  items = ptr_read_i64 hdr 16
+  bytes = mul newcap item_size
+  ni = c_realloc items bytes
+  ptr_write_i64 hdr 0 newcap
+  ptr_write_i64 hdr 16 ni
+  set res 1
+end
+res
+
+io free_container (kind, hdr) -> i64
+res = 0
+isz = eq hdr 0
+if not isz
+  count = ptr_read_i64 hdr 8
+  items = ptr_read_i64 hdr 16
+  i = 0
+  k2 = eq kind 2
+  if k2
+    while lt i count
+      off = mul i 16
+      p = ptr_read_i64 items off
+      c_free p
+      set i add i 1
+    end
+  end
+  k4 = eq kind 4
+  if k4
+    while lt i count
+      off = mul i 16
+      p = ptr_read_i64 items off
+      c_free p
+      set i add i 1
+    end
+  end
+  k3 = eq kind 3
+  if k3
+    while lt i count
+      off = mul i 32
+      fp = ptr_read_i64 items off
+      c_free fp
+      vo = add off 16
+      vp = ptr_read_i64 items vo
+      c_free vp
+      set i add i 1
+    end
+  end
+  c_free items
+  c_free hdr
+  set res 1
+end
+res
+
+io free_value (kind, vptr) -> i64
+res = 0
+k1 = eq kind 1
+if k1
+  z = eq vptr 0
+  if not z
+    c_free vptr
+  end
+  set res 1
+end
+k2 = eq kind 2
+if k2
+  io_call free_container kind vptr
+  set res 1
+end
+k3 = eq kind 3
+if k3
+  io_call free_container kind vptr
+  set res 1
+end
+k4 = eq kind 4
+if k4
+  io_call free_container kind vptr
+  set res 1
+end
+res
+
+io find_free_slot () -> i64
+free = -1
+for_range s 0 4096
+  unset = eq free -1
+  if unset
+    has = tbl_has entries s
+    if not has
+      set free s
+      break
+    end
+  end
+end
+free
+
+# ---------- Transactions ----------
+
+tx R_TICK ()
+t = reg_get tick
+t1 = add t 1
+t2 = min t1 1000000000
+reg_set tick t2
+
+tx R_STOP ()
+reg_set running 0
+
+tx R_CMD ()
+c = reg_get cmd_count
+c1 = add c 1
+c2 = min c1 100000000
+reg_set cmd_count c2
+
+tx R_HIT ()
+c = reg_get cmd_count
+c1 = add c 1
+c2 = min c1 100000000
+reg_set cmd_count c2
+h = reg_get hit_count
+h1 = add h 1
+h2 = min h1 100000000
+reg_set hit_count h2
+
+tx R_MISS ()
+c = reg_get cmd_count
+c1 = add c 1
+c2 = min c1 100000000
+reg_set cmd_count c2
+m = reg_get miss_count
+m1 = add m 1
+m2 = min m1 100000000
+reg_set miss_count m2
+
+tx R_PUT (slot:0..4095, db:0..15, kind:1..4, kptr:i64, klen:i64, vptr:i64, vlen:i64, exp_ms:i64)
+tbl_put entries slot db kind kptr klen vptr vlen exp_ms
+kc = tbl_count entries
+reg_set key_count kc
+c = reg_get cmd_count
+c1 = add c 1
+c2 = min c1 100000000
+reg_set cmd_count c2
+
+tx R_DEL (slot:0..4095)
+tbl_del entries slot
+kc = tbl_count entries
+reg_set key_count kc
+
+tx R_SET_EXP (slot:0..4095, exp_ms:i64)
+has = tbl_has entries slot
+guard has
+db = tbl_get entries slot db
+kind = tbl_get entries slot kind
+kptr = tbl_get entries slot kptr
+klen = tbl_get entries slot klen
+vptr = tbl_get entries slot vptr
+vlen = tbl_get entries slot vlen
+tbl_put entries slot db kind kptr klen vptr vlen exp_ms
+kc = tbl_count entries
+reg_set key_count kc
+
+tx R_SET_VAL (slot:0..4095, vptr:i64, vlen:i64)
+has = tbl_has entries slot
+guard has
+db = tbl_get entries slot db
+kind = tbl_get entries slot kind
+kptr = tbl_get entries slot kptr
+klen = tbl_get entries slot klen
+exp_ms = tbl_get entries slot exp_ms
+tbl_put entries slot db kind kptr klen vptr vlen exp_ms
+kc = tbl_count entries
+reg_set key_count kc
+
+# ---------- Key management ----------
+
+io redis_delete_slot (slot) -> i64
+res = 0
+has = tbl_has entries slot
+if has
+  kind = tbl_get entries slot kind
+  vptr = tbl_get entries slot vptr
+  kptr = tbl_get entries slot kptr
+  io_call free_value kind vptr
+  c_free kptr
+  step R_DEL slot
+  set res 1
+end
+res
+
+io redis_expire_check (slot) -> i64
+res = 0
+has = tbl_has entries slot
+if has
+  ex = tbl_get entries slot exp_ms
+  pos = gt ex 0
+  if pos
+    now = io_call now_ms
+    due = ge now ex
+    if due
+      io_call redis_delete_slot slot
+      set res 1
+    end
+  end
+end
+res
+
+io redis_sweep_db (db) -> i64
+count = 0
+for_tbl entries slot
+  edb = tbl_get entries slot db
+  match = eq edb db
+  if match
+    did = io_call redis_expire_check slot
+    alive = eq did 0
+    if alive
+      set count add count 1
+    end
+  end
+end
+count
+
+io redis_find (db, kptr, klen) -> i64
+found = -1
+for_tbl entries slot
+  unset = eq found -1
+  if unset
+    edb = tbl_get entries slot db
+    dbm = eq edb db
+    if dbm
+      ekl = tbl_get entries slot klen
+      klm = eq ekl klen
+      if klm
+        did = io_call redis_expire_check slot
+        alive = eq did 0
+        if alive
+          ekp = tbl_get entries slot kptr
+          same = io_call bytes_eq ekp klen kptr klen
+          if same
+            set found slot
+          end
+        end
+      end
+    end
+  end
+end
+found
+
+io redis_type (db, kptr, klen) -> i64
+slot = io_call redis_find db kptr klen
+res = 0
+ok = ge slot 0
+if ok
+  set res tbl_get entries slot kind
+end
+res
+
+io redis_del_key (db, kptr, klen) -> i64
+slot = io_call redis_find db kptr klen
+res = 0
+ok = ge slot 0
+if ok
+  res2 = io_call redis_delete_slot slot
+  set res res2
+end
+res
+
+io redis_exists_key (db, kptr, klen) -> i64
+slot = io_call redis_find db kptr klen
+res = 0
+ok = ge slot 0
+if ok
+  set res 1
+end
+res
+
+io redis_expire_ms (db, kptr, klen, ttl_ms) -> i64
+slot = io_call redis_find db kptr klen
+res = 0
+ok = ge slot 0
+if ok
+  set res 1
+  pos = gt ttl_ms 0
+  if pos
+    now = io_call now_ms
+    exp = add now ttl_ms
+    step R_SET_EXP slot exp
+  else
+    io_call redis_delete_slot slot
+  end
+end
+res
+
+io redis_persist (db, kptr, klen) -> i64
+slot = io_call redis_find db kptr klen
+res = 0
+ok = ge slot 0
+if ok
+  ex = tbl_get entries slot exp_ms
+  hasex = gt ex 0
+  if hasex
+    step R_SET_EXP slot 0
+    set res 1
+  end
+end
+res
+
+io redis_pttl (db, kptr, klen) -> i64
+slot = io_call redis_find db kptr klen
+res = -2
+ok = ge slot 0
+if ok
+  ex = tbl_get entries slot exp_ms
+  hasex = gt ex 0
+  if hasex
+    now = io_call now_ms
+    rem = sub ex now
+    r = max rem 0
+    set res r
+  else
+    set res -1
+  end
+end
+res
+
+io redis_rename (db, k1p, k1l, k2p, k2l) -> i64
+src = io_call redis_find db k1p k1l
+res = 0
+srcok = ge src 0
+if srcok
+  dst = io_call redis_find db k2p k2l
+  same = eq dst src
+  if same
+    set res 1
+  else
+    dstok = ge dst 0
+    if dstok
+      io_call redis_delete_slot dst
+    end
+    kind = tbl_get entries src kind
+    oldk = tbl_get entries src kptr
+    vptr = tbl_get entries src vptr
+    vlen = tbl_get entries src vlen
+    ex = tbl_get entries src exp_ms
+    nk = io_call bytes_dup k2p k2l
+    c_free oldk
+    step R_PUT src db kind nk k2l vptr vlen ex
+    set res 1
+  end
+end
+res
+
+io redis_flushdb (db) -> i64
+for_tbl entries slot
+  edb = tbl_get entries slot db
+  match = eq edb db
+  if match
+    io_call redis_delete_slot slot
+  end
+end
+1
+
+io redis_flushall () -> i64
+for_tbl entries slot
+  io_call redis_delete_slot slot
+end
+1
+
+# ---------- Glob matching (* and ?) ----------
+
+io redis_glob_match (pat_p, pat_l, str_p, str_l) -> i64
+pi = 0
+si = 0
+star = -1
+mark = 0
+ok = 1
+while lt si str_l
+  hasp = lt pi pat_l
+  adv = 0
+  if hasp
+    pc = ptr_read_u8 pat_p pi
+    isstar = eq pc 42
+    if isstar
+      set star pi
+      set mark si
+      set pi add pi 1
+      set adv 1
+    else
+      isq = eq pc 63
+      if isq
+        set pi add pi 1
+        set si add si 1
+        set adv 1
+      else
+        sc = ptr_read_u8 str_p si
+        same = eq pc sc
+        if same
+          set pi add pi 1
+          set si add si 1
+          set adv 1
+        end
+      end
+    end
+  end
+  noadv = eq adv 0
+  if noadv
+    hasstar = ge star 0
+    if hasstar
+      set mark add mark 1
+      set si mark
+      set pi add star 1
+    else
+      set ok 0
+      set si str_l
+    end
+  end
+end
+if ok
+  done = 0
+  while eq done 0
+    hasp2 = lt pi pat_l
+    if not hasp2
+      set done 1
+    else
+      pc2 = ptr_read_u8 pat_p pi
+      isstar2 = eq pc2 42
+      if isstar2
+        set pi add pi 1
+      else
+        set ok 0
+        set done 1
+      end
+    end
+  end
+end
+ok
+
+# ---------- Strings (kind=1) ----------
+
+io redis_set_ex (db, kp, kl, vp, vl, ttl_ms, flags) -> i64
+slot = io_call redis_find db kp kl
+has = ge slot 0
+nx = and flags 1
+xx = and flags 2
+allow = 1
+if nx
+  if has
+    set allow 0
+  end
+end
+if xx
+  if not has
+    set allow 0
+  end
+end
+res = 0
+if allow
+  if has
+    kind = tbl_get entries slot kind
+    oldvp = tbl_get entries slot vptr
+    io_call free_value kind oldvp
+    kptr = tbl_get entries slot kptr
+    klen = tbl_get entries slot klen
+    nvp = io_call bytes_dup vp vl
+    exp = 0
+    keep = and flags 4
+    if keep
+      set exp tbl_get entries slot exp_ms
+    else
+      pos = gt ttl_ms 0
+      if pos
+        now = io_call now_ms
+        set exp add now ttl_ms
+      end
+    end
+    step R_PUT slot db 1 kptr klen nvp vl exp
+    set res 1
+  else
+    free = io_call find_free_slot
+    freeok = ge free 0
+    if freeok
+      kdup = io_call bytes_dup kp kl
+      nvp = io_call bytes_dup vp vl
+      exp = 0
+      pos = gt ttl_ms 0
+      if pos
+        now = io_call now_ms
+        set exp add now ttl_ms
+      end
+      step R_PUT free db 1 kdup kl nvp vl exp
+      set res 1
+    else
+      set res -1
+    end
+  end
+end
+res
+
+io redis_get_ptr (db, kp, kl, out_len_buf) -> i64
+slot = io_call redis_find db kp kl
+res = -1
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  isstr = eq kind 1
+  if isstr
+    vptr = tbl_get entries slot vptr
+    vlen = tbl_get entries slot vlen
+    ptr_write_i64 out_len_buf 0 vlen
+    set res vptr
+  else
+    set res -2
+  end
+end
+res
+
+io redis_append (db, kp, kl, vp, vl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  isstr = eq kind 1
+  if isstr
+    oldp = tbl_get entries slot vptr
+    oldl = tbl_get entries slot vlen
+    newl = add oldl vl
+    n = max newl 1
+    buf = c_malloc n
+    gtold = gt oldl 0
+    if gtold
+      c_memcpy buf oldp oldl
+    end
+    gtv = gt vl 0
+    if gtv
+      dst = add buf oldl
+      c_memcpy dst vp vl
+    end
+    c_free oldp
+    step R_SET_VAL slot buf newl
+    set res newl
+  else
+    set res -2
+  end
+else
+  free = io_call find_free_slot
+  freeok = ge free 0
+  if freeok
+    kdup = io_call bytes_dup kp kl
+    nvp = io_call bytes_dup vp vl
+    step R_PUT free db 1 kdup kl nvp vl 0
+    set res vl
+  else
+    set res -1
+  end
+end
+res
+
+io redis_strlen (db, kp, kl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  isstr = eq kind 1
+  if isstr
+    set res tbl_get entries slot vlen
+  else
+    set res -2
+  end
+end
+res
+
+io redis_incrby (db, kp, kl, delta, err_buf) -> i64
+slot = io_call redis_find db kp kl
+has = ge slot 0
+err = 0
+base = 0
+valid = 1
+if has
+  kind = tbl_get entries slot kind
+  isstr = eq kind 1
+  if not isstr
+    set err 2
+    set valid 0
+  else
+    vp = tbl_get entries slot vptr
+    vl = tbl_get entries slot vlen
+    i = 0
+    neg = 0
+    first = ptr_read_u8 vp 0
+    isneg = eq first 45
+    if isneg
+      set neg 1
+      set i 1
+    end
+    digits = 0
+    acc = 0
+    while lt i vl
+      ch = ptr_read_u8 vp i
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isdig = and ge0 le9
+      if isdig
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set digits add digits 1
+      else
+        set valid 0
+      end
+      set i add i 1
+    end
+    hasd = gt digits 0
+    if not hasd
+      set valid 0
+    end
+    if valid
+      nacc = neg acc
+      signed = sel neg nacc acc
+      set base signed
+    else
+      set err 1
+    end
+  end
+end
+res = 0
+if err
+  ptr_write_i64 err_buf 0 err
+  set res 0
+else
+  newval = add base delta
+  tmp = buf_alloc 32
+  n = io_call write_int_ascii tmp newval
+  nvp = io_call bytes_dup tmp n
+  success = 0
+  if has
+    oldvp = tbl_get entries slot vptr
+    c_free oldvp
+    step R_SET_VAL slot nvp n
+    set res newval
+    set success 1
+  else
+    free = io_call find_free_slot
+    freeok = ge free 0
+    if freeok
+      kdup = io_call bytes_dup kp kl
+      step R_PUT free db 1 kdup kl nvp n 0
+      set res newval
+      set success 1
+    else
+      c_free nvp
+      ptr_write_i64 err_buf 0 1
+      set res 0
+    end
+  end
+  if success
+    ptr_write_i64 err_buf 0 0
+  end
+end
+res
+
+# ---------- Shared item lookups ----------
+
+io pair_find (items, count, mp, ml) -> i64
+found = -1
+i = 0
+while lt i count
+  unset = eq found -1
+  if unset
+    off = mul i 16
+    p = ptr_read_i64 items off
+    lo = add off 8
+    l = ptr_read_i64 items lo
+    same = io_call bytes_eq p l mp ml
+    if same
+      set found i
+    end
+  end
+  set i add i 1
+end
+found
+
+io hash_find_field (items, count, fp, fl) -> i64
+found = -1
+i = 0
+while lt i count
+  unset = eq found -1
+  if unset
+    off = mul i 32
+    p = ptr_read_i64 items off
+    lo = add off 8
+    l = ptr_read_i64 items lo
+    same = io_call bytes_eq p l fp fl
+    if same
+      set found i
+    end
+  end
+  set i add i 1
+end
+found
+
+# ---------- Lists (kind=2) ----------
+
+io list_push_slot (slot, hdr, vp, vl, front) -> i64
+count = ptr_read_i64 hdr 8
+need = add count 1
+io_call container_ensure hdr 16 need
+items = ptr_read_i64 hdr 16
+mdup = io_call bytes_dup vp vl
+if front
+  i = count
+  while gt i 0
+    src = sub i 1
+    so = mul src 16
+    do = mul i 16
+    p = ptr_read_i64 items so
+    slo = add so 8
+    l = ptr_read_i64 items slo
+    ptr_write_i64 items do p
+    dlo = add do 8
+    ptr_write_i64 items dlo l
+    set i sub i 1
+  end
+  ptr_write_i64 items 0 mdup
+  ptr_write_i64 items 8 vl
+else
+  off = mul count 16
+  ptr_write_i64 items off mdup
+  o2 = add off 8
+  ptr_write_i64 items o2 vl
+end
+ptr_write_i64 hdr 8 need
+step R_SET_VAL slot hdr need
+need
+
+io redis_lpush (db, kp, kl, vp, vl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  islist = eq kind 2
+  if islist
+    hdr = tbl_get entries slot vptr
+    res2 = io_call list_push_slot slot hdr vp vl 1
+    set res res2
+  else
+    set res -2
+  end
+else
+  free = io_call find_free_slot
+  freeok = ge free 0
+  if freeok
+    kdup = io_call bytes_dup kp kl
+    hdr = io_call container_new 16
+    step R_PUT free db 2 kdup kl hdr 0 0
+    res2 = io_call list_push_slot free hdr vp vl 1
+    set res res2
+  else
+    set res -1
+  end
+end
+res
+
+io redis_rpush (db, kp, kl, vp, vl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  islist = eq kind 2
+  if islist
+    hdr = tbl_get entries slot vptr
+    res2 = io_call list_push_slot slot hdr vp vl 0
+    set res res2
+  else
+    set res -2
+  end
+else
+  free = io_call find_free_slot
+  freeok = ge free 0
+  if freeok
+    kdup = io_call bytes_dup kp kl
+    hdr = io_call container_new 16
+    step R_PUT free db 2 kdup kl hdr 0 0
+    res2 = io_call list_push_slot free hdr vp vl 0
+    set res res2
+  else
+    set res -1
+  end
+end
+res
+
+io list_pop_slot (slot, front, out_ptr_buf, out_len_buf) -> i64
+hdr = tbl_get entries slot vptr
+count = ptr_read_i64 hdr 8
+res = 0
+pos = gt count 0
+if pos
+  items = ptr_read_i64 hdr 16
+  idx = 0
+  if not front
+    set idx sub count 1
+  end
+  off = mul idx 16
+  p = ptr_read_i64 items off
+  lo = add off 8
+  l = ptr_read_i64 items lo
+  ptr_write_i64 out_ptr_buf 0 p
+  ptr_write_i64 out_len_buf 0 l
+  newcount = sub count 1
+  if front
+    i = 0
+    while lt i newcount
+      src = add i 1
+      so = mul src 16
+      do = mul i 16
+      pp = ptr_read_i64 items so
+      slo = add so 8
+      ll = ptr_read_i64 items slo
+      ptr_write_i64 items do pp
+      dlo = add do 8
+      ptr_write_i64 items dlo ll
+      set i add i 1
+    end
+  end
+  ptr_write_i64 hdr 8 newcount
+  iszero = eq newcount 0
+  if iszero
+    io_call redis_delete_slot slot
+  else
+    step R_SET_VAL slot hdr newcount
+  end
+  set res 1
+end
+res
+
+io redis_lpop (db, kp, kl, out_ptr_buf, out_len_buf) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  islist = eq kind 2
+  if islist
+    res2 = io_call list_pop_slot slot 1 out_ptr_buf out_len_buf
+    set res res2
+  else
+    set res -2
+  end
+end
+res
+
+io redis_rpop (db, kp, kl, out_ptr_buf, out_len_buf) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  islist = eq kind 2
+  if islist
+    res2 = io_call list_pop_slot slot 0 out_ptr_buf out_len_buf
+    set res res2
+  else
+    set res -2
+  end
+end
+res
+
+io redis_llen (db, kp, kl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  islist = eq kind 2
+  if islist
+    set res tbl_get entries slot vlen
+  else
+    set res -2
+  end
+end
+res
+
+io redis_lrange_info (db, kp, kl, out_items_buf, out_count_buf) -> i64
+ptr_write_i64 out_count_buf 0 0
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  islist = eq kind 2
+  if islist
+    hdr = tbl_get entries slot vptr
+    count = ptr_read_i64 hdr 8
+    pos = gt count 0
+    if pos
+      items = ptr_read_i64 hdr 16
+      bytes = mul count 16
+      c_memcpy out_items_buf items bytes
+      ptr_write_i64 out_count_buf 0 count
+      set res 1
+    end
+  else
+    set res -2
+  end
+end
+res
+
+# ---------- Hashes (kind=3) ----------
+
+io hash_set_slot (slot, fp, fl, vp, vl) -> i64
+hdr = tbl_get entries slot vptr
+count = ptr_read_i64 hdr 8
+items = ptr_read_i64 hdr 16
+idx = io_call hash_find_field items count fp fl
+idxok = ge idx 0
+res = 0
+if idxok
+  off = mul idx 32
+  vo = add off 16
+  oldv = ptr_read_i64 items vo
+  c_free oldv
+  nv = io_call bytes_dup vp vl
+  ptr_write_i64 items vo nv
+  vlo = add off 24
+  ptr_write_i64 items vlo vl
+  set res 0
+else
+  need = add count 1
+  io_call container_ensure hdr 32 need
+  items2 = ptr_read_i64 hdr 16
+  off = mul count 32
+  nf = io_call bytes_dup fp fl
+  nv = io_call bytes_dup vp vl
+  ptr_write_i64 items2 off nf
+  fo = add off 8
+  ptr_write_i64 items2 fo fl
+  vo = add off 16
+  ptr_write_i64 items2 vo nv
+  vlo = add off 24
+  ptr_write_i64 items2 vlo vl
+  ptr_write_i64 hdr 8 need
+  step R_SET_VAL slot hdr need
+  set res 1
+end
+res
+
+io redis_hset (db, kp, kl, fp, fl, vp, vl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  ishash = eq kind 3
+  if ishash
+    res2 = io_call hash_set_slot slot fp fl vp vl
+    set res res2
+  else
+    set res -2
+  end
+else
+  free = io_call find_free_slot
+  freeok = ge free 0
+  if freeok
+    kdup = io_call bytes_dup kp kl
+    hdr = io_call container_new 32
+    step R_PUT free db 3 kdup kl hdr 0 0
+    res2 = io_call hash_set_slot free fp fl vp vl
+    set res res2
+  else
+    set res -1
+  end
+end
+res
+
+io redis_hget (db, kp, kl, fp, fl, out_len_buf) -> i64
+slot = io_call redis_find db kp kl
+res = -1
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  ishash = eq kind 3
+  if ishash
+    hdr = tbl_get entries slot vptr
+    count = ptr_read_i64 hdr 8
+    items = ptr_read_i64 hdr 16
+    idx = io_call hash_find_field items count fp fl
+    idxok = ge idx 0
+    if idxok
+      off = mul idx 32
+      vo = add off 16
+      vp = ptr_read_i64 items vo
+      vlo = add off 24
+      vl = ptr_read_i64 items vlo
+      ptr_write_i64 out_len_buf 0 vl
+      set res vp
+    end
+  else
+    set res -2
+  end
+end
+res
+
+io redis_hdel (db, kp, kl, fp, fl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  ishash = eq kind 3
+  if ishash
+    hdr = tbl_get entries slot vptr
+    count = ptr_read_i64 hdr 8
+    items = ptr_read_i64 hdr 16
+    idx = io_call hash_find_field items count fp fl
+    idxok = ge idx 0
+    if idxok
+      off = mul idx 32
+      fptr = ptr_read_i64 items off
+      c_free fptr
+      vo = add off 16
+      vptr = ptr_read_i64 items vo
+      c_free vptr
+      newcount = sub count 1
+      i = idx
+      while lt i newcount
+        src = add i 1
+        so = mul src 32
+        do = mul i 32
+        p0 = ptr_read_i64 items so
+        ptr_write_i64 items do p0
+        s1 = add so 8
+        p1 = ptr_read_i64 items s1
+        d1 = add do 8
+        ptr_write_i64 items d1 p1
+        s2 = add so 16
+        p2 = ptr_read_i64 items s2
+        d2 = add do 16
+        ptr_write_i64 items d2 p2
+        s3 = add so 24
+        p3 = ptr_read_i64 items s3
+        d3 = add do 24
+        ptr_write_i64 items d3 p3
+        set i add i 1
+      end
+      ptr_write_i64 hdr 8 newcount
+      iszero = eq newcount 0
+      if iszero
+        io_call redis_delete_slot slot
+      else
+        step R_SET_VAL slot hdr newcount
+      end
+      set res 1
+    end
+  else
+    set res -2
+  end
+end
+res
+
+io redis_hlen (db, kp, kl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  ishash = eq kind 3
+  if ishash
+    set res tbl_get entries slot vlen
+  else
+    set res -2
+  end
+end
+res
+
+io redis_hexists (db, kp, kl, fp, fl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  ishash = eq kind 3
+  if ishash
+    hdr = tbl_get entries slot vptr
+    count = ptr_read_i64 hdr 8
+    items = ptr_read_i64 hdr 16
+    idx = io_call hash_find_field items count fp fl
+    idxok = ge idx 0
+    if idxok
+      set res 1
+    end
+  else
+    set res -2
+  end
+end
+res
+
+io redis_hgetall_info (db, kp, kl, out_items_buf, out_count_buf) -> i64
+ptr_write_i64 out_count_buf 0 0
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  ishash = eq kind 3
+  if ishash
+    hdr = tbl_get entries slot vptr
+    count = ptr_read_i64 hdr 8
+    pos = gt count 0
+    if pos
+      items = ptr_read_i64 hdr 16
+      bytes = mul count 32
+      c_memcpy out_items_buf items bytes
+      ptr_write_i64 out_count_buf 0 count
+      set res 1
+    end
+  else
+    set res -2
+  end
+end
+res
+
+# ---------- Sets (kind=4) ----------
+
+io set_add_slot (slot, mp, ml) -> i64
+hdr = tbl_get entries slot vptr
+count = ptr_read_i64 hdr 8
+items = ptr_read_i64 hdr 16
+idx = io_call pair_find items count mp ml
+idxok = ge idx 0
+res = 0
+if idxok
+  set res 0
+else
+  need = add count 1
+  io_call container_ensure hdr 16 need
+  items2 = ptr_read_i64 hdr 16
+  off = mul count 16
+  nm = io_call bytes_dup mp ml
+  ptr_write_i64 items2 off nm
+  lo = add off 8
+  ptr_write_i64 items2 lo ml
+  ptr_write_i64 hdr 8 need
+  step R_SET_VAL slot hdr need
+  set res 1
+end
+res
+
+io redis_sadd (db, kp, kl, mp, ml) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  isset = eq kind 4
+  if isset
+    res2 = io_call set_add_slot slot mp ml
+    set res res2
+  else
+    set res -2
+  end
+else
+  free = io_call find_free_slot
+  freeok = ge free 0
+  if freeok
+    kdup = io_call bytes_dup kp kl
+    hdr = io_call container_new 16
+    step R_PUT free db 4 kdup kl hdr 0 0
+    res2 = io_call set_add_slot free mp ml
+    set res res2
+  else
+    set res -1
+  end
+end
+res
+
+io redis_srem (db, kp, kl, mp, ml) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  isset = eq kind 4
+  if isset
+    hdr = tbl_get entries slot vptr
+    count = ptr_read_i64 hdr 8
+    items = ptr_read_i64 hdr 16
+    idx = io_call pair_find items count mp ml
+    idxok = ge idx 0
+    if idxok
+      off = mul idx 16
+      p = ptr_read_i64 items off
+      c_free p
+      newcount = sub count 1
+      i = idx
+      while lt i newcount
+        src = add i 1
+        so = mul src 16
+        do = mul i 16
+        pp = ptr_read_i64 items so
+        slo = add so 8
+        ll = ptr_read_i64 items slo
+        ptr_write_i64 items do pp
+        dlo = add do 8
+        ptr_write_i64 items dlo ll
+        set i add i 1
+      end
+      ptr_write_i64 hdr 8 newcount
+      iszero = eq newcount 0
+      if iszero
+        io_call redis_delete_slot slot
+      else
+        step R_SET_VAL slot hdr newcount
+      end
+      set res 1
+    end
+  else
+    set res -2
+  end
+end
+res
+
+io redis_sismember (db, kp, kl, mp, ml) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  isset = eq kind 4
+  if isset
+    hdr = tbl_get entries slot vptr
+    count = ptr_read_i64 hdr 8
+    items = ptr_read_i64 hdr 16
+    idx = io_call pair_find items count mp ml
+    idxok = ge idx 0
+    if idxok
+      set res 1
+    end
+  else
+    set res -2
+  end
+end
+res
+
+io redis_scard (db, kp, kl) -> i64
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  isset = eq kind 4
+  if isset
+    set res tbl_get entries slot vlen
+  else
+    set res -2
+  end
+end
+res
+
+io redis_smembers_info (db, kp, kl, out_items_buf, out_count_buf) -> i64
+ptr_write_i64 out_count_buf 0 0
+slot = io_call redis_find db kp kl
+res = 0
+ok = ge slot 0
+if ok
+  kind = tbl_get entries slot kind
+  isset = eq kind 4
+  if isset
+    hdr = tbl_get entries slot vptr
+    count = ptr_read_i64 hdr 8
+    pos = gt count 0
+    if pos
+      items = ptr_read_i64 hdr 16
+      bytes = mul count 16
+      c_memcpy out_items_buf items bytes
+      ptr_write_i64 out_count_buf 0 count
+      set res 1
+    end
+  else
+    set res -2
+  end
+end
+res
