@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.5 — Complete Agent Specification
+pub const AGENT_SPEC: &str = r#"# ultralang v0.6 — Complete Agent Specification
 Flat line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
 Files: single `.ultra` OR project directory containing `main.ultra` + sibling `*.ultra` (merged in sorted order).
 
@@ -23,7 +23,7 @@ tbl items cap 32 (kind, x, y, hp)    # named columns! (or legacy: `tbl items cap
 rel links cap 64 arity 2
 queue jobs cap 16
 ```
-Invariants (BFS model-checked at `check`/`build`/`swap`):
+Invariants (BFS model-checked at `check`/`build`/`swap`; exhaustive BFS also flags provably unreachable `dead_tx`):
 - `inv <name> no_dangling <rel> <col> <tbl>`
 - `inv <name> col_implies_no_rel <tbl> <idx_or_col_name> <val> <rel> <rel_col>`
 - `inv <name> count_eq tbl|rel|queue <target> <reg>`
@@ -43,14 +43,20 @@ ext puts (s:str) -> i32                              # types: i32 u32 u8 i64 ptr
 NOTE (Apple Silicon ARM64): Only declare NON-VARIADIC C symbols (use `poll`/`read`/`write`/`fopen`/`fwrite`/`fread`/`fclose`/`popen`/`pclose`/`fgets`/`system`/`puts`/`getenv`; avoid variadic `fcntl`/`printf`).
 Identical `ext` declarations across files deduplicate automatically; 0-arg extern calls work in any file order.
 
-`io <name> (p0, p1, ...)` (100% Cranelift-JITted native ARM64/x86_64 with direct C FFI + 2-tier fast-boot for standalone binaries):
-- Statements: `x = <expr>` / `x += <expr>` / `x -= <expr>` / `x *= <expr>` (no trailing dummy `0` needed for void helpers; `set x <expr>` also supported), typed struct fields (`st = alloc MyStruct`, `st:MyStruct = ptr`, `st.field`, `st.field = v`, `st.field += 1`, `sizeof MyStruct`, `offsetof MyStruct field`), `buf_set_i32/i64/u8`, `ptr_write_u8/i32/i64`, `if <cond_or_expr> ... [elif/else if ...] [else ...] end`, `while <cond_or_expr> ... end`, `for_range i start end ... end`, `for_tbl <tbl> id ... end`, `break`.
+`io <name> (p0, p1:MyStruct, xs:i64[])` (100% Cranelift-JITted native ARM64/x86_64 with direct C FFI + AOT compilation):
+- Statements: `x = <expr>` / `x += <expr>` / `x -= <expr>` / `x *= <expr>` (multi-statement lines with `;`: `a = 1; b = 2`), typed struct fields (`st = alloc MyStruct`, `st:MyStruct = ptr`, `st.field`, `st.field = v`, `st.field += 1`, `sizeof MyStruct`, `offsetof MyStruct field`), **bounds-checked typed arrays** (`a = array u8|i32|i64 <len>`, `a[i]`, `a[i] = v`, `a[i] += v`, `arr_len a` — out-of-bounds reads safely return `0`, writes are no-ops, auto-reclaimed unless returned!), `buf_set_i32/i64/u8`, `ptr_write_u8/i32/i64`, `if <cond_or_expr> ... [elif/else if ...] [else ...] end`, **`match <expr>` with `a | b => ...` / `_ => ...` arms `end`**, `while <cond_or_expr> ... end`, `for i start end ... end` (alias `for_range`), `for_tbl <tbl> id ... end`, `break`.
 - Typed structs (`struct WcState (lines, words, bytes)` or `struct Pkt (tag:u8, len:i32, data:i64)` or multi-line `struct Name ... end`): natural C alignment, compile-time field checking, zero-init bounds-safe `alloc Name` (auto-reclaimed on return unless returned), zero runtime overhead!
-  - Infix expressions & inline parens work everywhere: `if ch >= 'a' && ch <= 'z'`, `while i < n && ch != '\n'`, `tot = tot + x * 2`, `for_range i 0 (n - 1)`!
+  - Infix expressions & inline parens work everywhere: `if ch >= 'a' && ch <= 'z'`, `while i < n && ch != '\n'`, `tot = tot + x * 2`, `for i 0 (n - 1)`!
   - Character literals (`'a'`, `'/'`, `' '`, `'\n'`, `'\0'`, `'\\'`, `'\''`) and hex literals (`0xFF`) work in `fn`, `tx`, and `io`!
   - String literals `"..."` are first-class NUL-terminated pointers EVERYWHERE in `io` (bind to vars `s = "+OK\r\n"`, pass to functions, `mem_eq`/`mem_find`, `ptr_read_u8`, or `ext` calls). Escapes: `\"`, `\\`, `\n`, `\r`, `\t`.
   - Local vars may reuse keywords (`inv = ...`, `end = ...`) — `<ident> = ...` is always a local binding.
-- Expressions: infix or prefix scalar ops (`+ - * / % == != < <= > >= && || & | ^ << >> !`, `min max abs neg sel`), **unified direct calls** `my_fn a b` / `my_io a b` / `MY_TX a b` / `puts "hi\n"` (no `call`/`io_call`/`step` prefix required!), `const_get NAME idx` & `const_len NAME` (O(1) bounds-clamped lookup in top-level `const NAME = [...]`), native memory/format intrinsics (`mem_eq a b len`, `mem_find hay hlen needle nlen` [SIMD], `fmt_i64 val dst cap`, `parse_i64 ptr len`), `reg_get r`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_count t`, `rel_count r`, `buf_alloc <const_bytes>`, `buf_get_u32/i64/u8 buf off`, `ptr_read_u8/i32/i64 ptr off`, `arg_count`, `arg_len i`, `arg_ptr i`, and `hotswap_poll`.
+- Expressions: infix or prefix scalar ops (`+ - * / % == != < <= > >= && || & | ^ << >> !`, `min max abs neg sel`), **unified direct calls** `my_fn a b` / `my_io a b` / `MY_TX a b` / `puts "hi\n"` (no `call`/`io_call`/`step` prefix required!), `const_get NAME idx` & `const_len NAME` (O(1) bounds-clamped lookup in top-level `const NAME = [...]`), **SIMD byte-stream & format intrinsics**:
+  - `mem_eq a b len`, `mem_find hay hlen needle nlen` (SIMD `memmem`), `mem_find_u8 ptr len byte` (SIMD `memchr`, `-1` if absent)
+  - `mem_count_u8 ptr len byte` (ARM64 NEON 64B/iter byte counter)
+  - `mem_count_class ptr len CONST_LUT` (ARM64 NEON `vqtbl4q_u8` count of bytes where 256-entry `const` LUT is non-zero)
+  - `mem_count_runs ptr len CONST_LUT init_in` (ARM64 NEON `vqtbl4q_u8`+`vextq_u8`+`vbicq_u8` streaming `0→1` rising-edge counter; returns `(runs << 1) | final_in`)
+  - `fmt_i64 val dst cap`, `parse_i64 ptr len`
+  - Plus `reg_get r`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_count t`, `rel_count r`, `buf_alloc <const_bytes>`, `buf_get_u32/i64/u8 buf off`, `ptr_read_u8/i32/i64 ptr off`, `arg_count`, `arg_len i`, `arg_ptr i`, and `hotswap_poll`.
 - Static lookup tables: `const SIN32 = [0, 25, 49, 71, 91, 106, 118, 126, 128]` (single- or multi-line, supports negative/hex/char literals; `const_get NAME idx` clamps `idx` to `0..len-1` with exact `[min..max]` interval typing — replaces giant `sel` chains!).
   - Standalone binaries built with `ultra build` forward all CLI args directly to `arg_count`/`arg_len`/`arg_ptr` with zero stderr noise; `ultra run <path> -- <args...>` forwards args too. Use libc `ext c_exit = exit (code:i32) -> void` for exact POSIX exit codes.
 

@@ -198,6 +198,7 @@ pub fn build_aot_executable(
 #[derive(Clone, Copy)]
 struct RtImports {
     buf_alloc: FuncId,
+    arr_alloc: FuncId,
     buf_mark: FuncId,
     buf_reset: FuncId,
     buf_get_u8: FuncId,
@@ -213,6 +214,10 @@ struct RtImports {
     mem_find: FuncId,
     fmt_i64: FuncId,
     parse_i64: FuncId,
+    mem_find_u8: FuncId,
+    mem_count_u8: FuncId,
+    mem_count_class: FuncId,
+    mem_count_runs: FuncId,
     reg_get: FuncId,
     tbl_has: FuncId,
     tbl_get: FuncId,
@@ -345,6 +350,7 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
     };
     let rt = RtImports {
         buf_alloc: decl_rt("__ultra_buf_alloc", 1, true)?,
+        arr_alloc: decl_rt("__ultra_arr_alloc", 2, true)?,
         buf_mark: decl_rt("__ultra_buf_mark", 0, true)?,
         buf_reset: decl_rt("__ultra_buf_reset", 2, false)?,
         buf_get_u8: decl_rt("__ultra_buf_get_u8", 2, true)?,
@@ -360,6 +366,10 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         mem_find: decl_rt("__ultra_mem_find", 4, true)?,
         fmt_i64: decl_rt("__ultra_fmt_i64", 3, true)?,
         parse_i64: decl_rt("__ultra_parse_i64", 2, true)?,
+        mem_find_u8: decl_rt("__ultra_mem_find_u8", 3, true)?,
+        mem_count_u8: decl_rt("__ultra_mem_count_u8", 3, true)?,
+        mem_count_class: decl_rt("__ultra_mem_count_class", 3, true)?,
+        mem_count_runs: decl_rt("__ultra_mem_count_runs", 4, true)?,
         reg_get: decl_rt("__ultra_reg_get", 1, true)?,
         tbl_has: decl_rt("__ultra_tbl_has", 2, true)?,
         tbl_get: decl_rt("__ultra_tbl_get", 3, true)?,
@@ -557,6 +567,28 @@ fn collect_io_strings(
                     visit_str_arg(ptr, seen, order);
                     visit_str_arg(len, seen, order);
                 }
+                IoExpr::MemFindU8 { ptr, len, byte } | IoExpr::MemCountU8 { ptr, len, byte } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(len, seen, order);
+                    visit_str_arg(byte, seen, order);
+                }
+                IoExpr::MemCountClass { ptr, len, .. } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(len, seen, order);
+                }
+                IoExpr::MemCountRuns {
+                    ptr, len, init_in, ..
+                } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(len, seen, order);
+                    visit_str_arg(init_in, seen, order);
+                }
+                IoExpr::ArrAlloc { len, .. } => visit_str_arg(len, seen, order),
+                IoExpr::ArrGet { arr, idx, .. } => {
+                    visit_str_arg(arr, seen, order);
+                    visit_str_arg(idx, seen, order);
+                }
+                IoExpr::ArrLen { arr } => visit_str_arg(arr, seen, order),
                 _ => {}
             },
             IoStmt::BufSetI32 { buf, offset, val }
@@ -571,6 +603,11 @@ fn collect_io_strings(
             | IoStmt::PtrWriteI64 { ptr, offset, val } => {
                 visit_str_arg(ptr, seen, order);
                 visit_str_arg(offset, seen, order);
+                visit_str_arg(val, seen, order);
+            }
+            IoStmt::ArrSet { arr, idx, val, .. } => {
+                visit_str_arg(arr, seen, order);
+                visit_str_arg(idx, seen, order);
                 visit_str_arg(val, seen, order);
             }
             IoStmt::If {
@@ -717,7 +754,7 @@ fn emit_aot_const_get(
 fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
     stmts.iter().any(|s| match s {
         IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
-            matches!(expr, IoExpr::BufAlloc { .. })
+            matches!(expr, IoExpr::BufAlloc { .. } | IoExpr::ArrAlloc { .. })
         }
         IoStmt::If {
             body, else_body, ..
@@ -778,6 +815,7 @@ struct AotIoCtx<'a, 'b> {
 
 struct AotRtRefs {
     buf_alloc: FuncRef,
+    arr_alloc: FuncRef,
     buf_get_u8: FuncRef,
     buf_get_u32: FuncRef,
     buf_get_i64: FuncRef,
@@ -791,6 +829,10 @@ struct AotRtRefs {
     mem_find: FuncRef,
     fmt_i64: FuncRef,
     parse_i64: FuncRef,
+    mem_find_u8: FuncRef,
+    mem_count_u8: FuncRef,
+    mem_count_class: FuncRef,
+    mem_count_runs: FuncRef,
     reg_get: FuncRef,
     tbl_has: FuncRef,
     tbl_get: FuncRef,
@@ -827,6 +869,7 @@ fn define_aot_io_fn(
 
     let rt_refs = AotRtRefs {
         buf_alloc: obj.declare_func_in_func(rt.buf_alloc, &mut ctx.func),
+        arr_alloc: obj.declare_func_in_func(rt.arr_alloc, &mut ctx.func),
         buf_get_u8: obj.declare_func_in_func(rt.buf_get_u8, &mut ctx.func),
         buf_get_u32: obj.declare_func_in_func(rt.buf_get_u32, &mut ctx.func),
         buf_get_i64: obj.declare_func_in_func(rt.buf_get_i64, &mut ctx.func),
@@ -840,6 +883,10 @@ fn define_aot_io_fn(
         mem_find: obj.declare_func_in_func(rt.mem_find, &mut ctx.func),
         fmt_i64: obj.declare_func_in_func(rt.fmt_i64, &mut ctx.func),
         parse_i64: obj.declare_func_in_func(rt.parse_i64, &mut ctx.func),
+        mem_find_u8: obj.declare_func_in_func(rt.mem_find_u8, &mut ctx.func),
+        mem_count_u8: obj.declare_func_in_func(rt.mem_count_u8, &mut ctx.func),
+        mem_count_class: obj.declare_func_in_func(rt.mem_count_class, &mut ctx.func),
+        mem_count_runs: obj.declare_func_in_func(rt.mem_count_runs, &mut ctx.func),
         reg_get: obj.declare_func_in_func(rt.reg_get, &mut ctx.func),
         tbl_has: obj.declare_func_in_func(rt.tbl_has, &mut ctx.func),
         tbl_get: obj.declare_func_in_func(rt.tbl_get, &mut ctx.func),
@@ -1067,6 +1114,45 @@ fn import_io_refs(
                     import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(len, obj, func, str_data_ids, str_gvs);
                 }
+                IoExpr::MemFindU8 { ptr, len, byte } | IoExpr::MemCountU8 { ptr, len, byte } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(byte, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::MemCountClass { ptr, len, lut } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                    if !const_gvs.contains_key(lut) {
+                        let (did, clen) = const_data_ids[lut];
+                        let gv = obj.declare_data_in_func(did, func);
+                        const_gvs.insert(lut.clone(), (gv, clen));
+                    }
+                }
+                IoExpr::MemCountRuns {
+                    ptr,
+                    len,
+                    lut,
+                    init_in,
+                } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(init_in, obj, func, str_data_ids, str_gvs);
+                    if !const_gvs.contains_key(lut) {
+                        let (did, clen) = const_data_ids[lut];
+                        let gv = obj.declare_data_in_func(did, func);
+                        const_gvs.insert(lut.clone(), (gv, clen));
+                    }
+                }
+                IoExpr::ArrAlloc { len, .. } => {
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::ArrGet { arr, idx, .. } => {
+                    import_str_arg(arr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(idx, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::ArrLen { arr } => {
+                    import_str_arg(arr, obj, func, str_data_ids, str_gvs);
+                }
                 _ => {}
             },
             IoStmt::BufSetI32 { buf, offset, val }
@@ -1081,6 +1167,11 @@ fn import_io_refs(
             | IoStmt::PtrWriteI64 { ptr, offset, val } => {
                 import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                 import_str_arg(offset, obj, func, str_data_ids, str_gvs);
+                import_str_arg(val, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::ArrSet { arr, idx, val, .. } => {
+                import_str_arg(arr, obj, func, str_data_ids, str_gvs);
+                import_str_arg(idx, obj, func, str_data_ids, str_gvs);
                 import_str_arg(val, obj, func, str_data_ids, str_gvs);
             }
             IoStmt::If {
@@ -1245,6 +1336,18 @@ impl AotIoCtx<'_, '_> {
                 }
                 IoStmt::PtrWriteI64 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 8);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::ArrSet {
+                    arr,
+                    idx,
+                    val,
+                    elem_size,
+                } => {
+                    let va = self.eval_arg(arr);
+                    let vi = self.eval_arg(idx);
+                    let vv = self.eval_arg(val);
+                    crate::io_jit::emit_arr_set(self.b, va, vi, vv, *elem_size);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::Break => {
@@ -1664,6 +1767,67 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.parse_i64, &[vp, vl]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::MemFindU8 { ptr, len, byte } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let vb = self.eval_arg(byte);
+                let inst = self.b.ins().call(self.rt_refs.mem_find_u8, &[vp, vl, vb]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MemCountU8 { ptr, len, byte } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let vb = self.eval_arg(byte);
+                let inst = self.b.ins().call(self.rt_refs.mem_count_u8, &[vp, vl, vb]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MemCountClass { ptr, len, lut } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let (gv, _) = self.const_gvs[lut];
+                let vlp = self.b.ins().symbol_value(self.ptr_ty, gv);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.mem_count_class, &[vp, vl, vlp]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MemCountRuns {
+                ptr,
+                len,
+                lut,
+                init_in,
+            } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let (gv, _) = self.const_gvs[lut];
+                let vlp = self.b.ins().symbol_value(self.ptr_ty, gv);
+                let vin = self.eval_arg(init_in);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.mem_count_runs, &[vp, vl, vlp, vin]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ArrAlloc { elem_size, len } => {
+                let esz = self.b.ins().iconst(types::I64, i64::from(*elem_size));
+                let lv = self.eval_arg(len);
+                let inst = self.b.ins().call(self.rt_refs.arr_alloc, &[esz, lv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ArrGet {
+                arr,
+                idx,
+                elem_size,
+            } => {
+                let va = self.eval_arg(arr);
+                let vi = self.eval_arg(idx);
+                Ok(crate::io_jit::emit_arr_get(self.b, va, vi, *elem_size))
+            }
+            IoExpr::ArrLen { arr } => {
+                let va = self.eval_arg(arr);
+                Ok(crate::io_jit::emit_arr_len(self.b, va))
+            }
             IoExpr::HotswapPoll => Ok(self.b.ins().iconst(types::I64, 0)),
         }
     }
@@ -1759,6 +1923,9 @@ fn generate_c_runtime(checked: &CheckedModule) -> String {
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 extern const unsigned char __ultra_embed_payload[];
 volatile const void *__ultra_keep_embed = (const void *)__ultra_embed_payload;
@@ -1777,7 +1944,7 @@ int64_t __ultra_arg_ptr(int64_t idx) {
     return (int64_t)(uintptr_t)g_argv[idx];
 }
 
-typedef struct { uint8_t *ptr; size_t len; } UltraBuf;
+typedef struct { uint8_t *raw; uint8_t *ptr; size_t len; } UltraBuf;
 static UltraBuf *g_bufs = NULL;
 static size_t g_buf_len = 0, g_buf_cap = 0;
 
@@ -1790,10 +1957,31 @@ int64_t __ultra_buf_alloc(int64_t bytes) {
         g_bufs = (UltraBuf *)realloc(g_bufs, nc * sizeof(UltraBuf));
         g_buf_cap = nc;
     }
+    g_bufs[g_buf_len].raw = p;
     g_bufs[g_buf_len].ptr = p;
     g_bufs[g_buf_len].len = sz;
     g_buf_len++;
     return (int64_t)(uintptr_t)p;
+}
+int64_t __ultra_arr_alloc(int64_t elem_size, int64_t count) {
+    size_t esz = elem_size > 0 ? (size_t)elem_size : 1;
+    size_t cnt = count > 0 ? (size_t)count : 0;
+    size_t data_sz = cnt * esz;
+    uint8_t *raw = (uint8_t *)calloc(1, 16 + (data_sz ? data_sz : 1));
+    if (!raw) return 0;
+    int64_t hdr[2] = { (int64_t)cnt, (int64_t)esz };
+    memcpy(raw, hdr, 16);
+    uint8_t *data = raw + 16;
+    if (g_buf_len == g_buf_cap) {
+        size_t nc = g_buf_cap ? g_buf_cap * 2 : 64;
+        g_bufs = (UltraBuf *)realloc(g_bufs, nc * sizeof(UltraBuf));
+        g_buf_cap = nc;
+    }
+    g_bufs[g_buf_len].raw = raw;
+    g_bufs[g_buf_len].ptr = data;
+    g_bufs[g_buf_len].len = data_sz;
+    g_buf_len++;
+    return (int64_t)(uintptr_t)data;
 }
 int64_t __ultra_buf_mark(void) { return (int64_t)g_buf_len; }
 void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
@@ -1803,7 +1991,7 @@ void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
         if ((int64_t)(uintptr_t)g_bufs[i].ptr == ret_ptr) {
             g_bufs[keep++] = g_bufs[i];
         } else {
-            free(g_bufs[i].ptr);
+            free(g_bufs[i].raw);
         }
     }
     g_buf_len = keep;
@@ -1893,6 +2081,190 @@ int64_t __ultra_parse_i64(int64_t ptr, int64_t len) {
     uint64_t acc = 0;
     while (i < n && s[i] >= '0' && s[i] <= '9') { acc = acc * 10 + (uint64_t)(s[i] - '0'); i++; }
     return neg ? -(int64_t)acc : (int64_t)acc;
+}
+int64_t __ultra_mem_find_u8(int64_t ptr, int64_t len, int64_t byte) {
+    if (!ptr || len <= 0) return -1;
+    const void *p = memchr((const void *)(uintptr_t)ptr, (int)(byte & 0xFF), (size_t)len);
+    return p ? (int64_t)((const uint8_t *)p - (const uint8_t *)(uintptr_t)ptr) : -1;
+}
+int64_t __ultra_mem_count_u8(int64_t ptr, int64_t len, int64_t byte) {
+    if (!ptr || len <= 0) return 0;
+    const uint8_t *s = (const uint8_t *)(uintptr_t)ptr;
+    size_t n = (size_t)len, i = 0;
+    uint8_t needle = (uint8_t)(byte & 0xFF);
+    uint64_t total = 0;
+#ifdef __aarch64__
+    uint8x16_t vn = vdupq_n_u8(needle);
+    while (i + 64 <= n) {
+        uint8x16_t a0 = vdupq_n_u8(0), a1 = vdupq_n_u8(0), a2 = vdupq_n_u8(0), a3 = vdupq_n_u8(0);
+        size_t end = i + 255 * 64;
+        if (end > (n & ~(size_t)63)) end = n & ~(size_t)63;
+        while (i + 64 <= end) {
+            a0 = vsubq_u8(a0, vceqq_u8(vld1q_u8(s + i), vn));
+            a1 = vsubq_u8(a1, vceqq_u8(vld1q_u8(s + i + 16), vn));
+            a2 = vsubq_u8(a2, vceqq_u8(vld1q_u8(s + i + 32), vn));
+            a3 = vsubq_u8(a3, vceqq_u8(vld1q_u8(s + i + 48), vn));
+            i += 64;
+        }
+        total += (uint64_t)vaddlvq_u8(a0) + (uint64_t)vaddlvq_u8(a1)
+               + (uint64_t)vaddlvq_u8(a2) + (uint64_t)vaddlvq_u8(a3);
+    }
+#endif
+    while (i < n) { total += (s[i] == needle); i++; }
+    return (int64_t)total;
+}
+int64_t __ultra_mem_count_class(int64_t ptr, int64_t len, int64_t lut_ptr) {
+    if (!ptr || len <= 0 || !lut_ptr) return 0;
+    const uint8_t *s = (const uint8_t *)(uintptr_t)ptr;
+    const int64_t *lut = (const int64_t *)(uintptr_t)lut_ptr;
+    uint8_t tbl[256];
+    int hi_zero = 1, hi_one = 1;
+    for (int k = 0; k < 256; k++) {
+        uint8_t v = lut[k] != 0 ? 1 : 0;
+        tbl[k] = v;
+        if (k >= 64) { if (v) hi_zero = 0; else hi_one = 0; }
+    }
+    size_t n = (size_t)len, i = 0;
+    uint64_t tot = 0;
+#ifdef __aarch64__
+    if (hi_zero) {
+        uint8x16x4_t t0 = { { vld1q_u8(tbl), vld1q_u8(tbl+16), vld1q_u8(tbl+32), vld1q_u8(tbl+48) } };
+        while (i + 16 <= n) {
+            uint8x16_t acc = vdupq_n_u8(0);
+            size_t end = i + 255 * 16;
+            if (end > (n & ~(size_t)15)) end = n & ~(size_t)15;
+            while (i + 16 <= end) {
+                acc = vaddq_u8(acc, vqtbl4q_u8(t0, vld1q_u8(s + i)));
+                i += 16;
+            }
+            tot += (uint64_t)vaddlvq_u8(acc);
+        }
+    } else if (hi_one) {
+        uint8_t inv[64];
+        for (int k = 0; k < 64; k++) inv[k] = 1 - tbl[k];
+        uint8x16x4_t it0 = { { vld1q_u8(inv), vld1q_u8(inv+16), vld1q_u8(inv+32), vld1q_u8(inv+48) } };
+        uint8x16_t ones = vdupq_n_u8(1);
+        while (i + 16 <= n) {
+            uint8x16_t acc = vdupq_n_u8(0);
+            size_t end = i + 255 * 16;
+            if (end > (n & ~(size_t)15)) end = n & ~(size_t)15;
+            while (i + 16 <= end) {
+                acc = vaddq_u8(acc, veorq_u8(ones, vqtbl4q_u8(it0, vld1q_u8(s + i))));
+                i += 16;
+            }
+            tot += (uint64_t)vaddlvq_u8(acc);
+        }
+    } else {
+        uint8x16x4_t t0 = { { vld1q_u8(tbl), vld1q_u8(tbl+16), vld1q_u8(tbl+32), vld1q_u8(tbl+48) } };
+        uint8x16x4_t t1 = { { vld1q_u8(tbl+64), vld1q_u8(tbl+80), vld1q_u8(tbl+96), vld1q_u8(tbl+112) } };
+        uint8x16x4_t t2 = { { vld1q_u8(tbl+128), vld1q_u8(tbl+144), vld1q_u8(tbl+160), vld1q_u8(tbl+176) } };
+        uint8x16x4_t t3 = { { vld1q_u8(tbl+192), vld1q_u8(tbl+208), vld1q_u8(tbl+224), vld1q_u8(tbl+240) } };
+        uint8x16_t c64 = vdupq_n_u8(64), c128 = vdupq_n_u8(128), c192 = vdupq_n_u8(192);
+        while (i + 16 <= n) {
+            uint8x16_t acc = vdupq_n_u8(0);
+            size_t end = i + 255 * 16;
+            if (end > (n & ~(size_t)15)) end = n & ~(size_t)15;
+            while (i + 16 <= end) {
+                uint8x16_t v = vld1q_u8(s + i);
+                uint8x16_t m = vorrq_u8(
+                    vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64))),
+                    vorrq_u8(vqtbl4q_u8(t2, vsubq_u8(v, c128)), vqtbl4q_u8(t3, vsubq_u8(v, c192)))
+                );
+                acc = vaddq_u8(acc, m);
+                i += 16;
+            }
+            tot += (uint64_t)vaddlvq_u8(acc);
+        }
+    }
+#else
+    (void)hi_zero; (void)hi_one;
+#endif
+    while (i < n) tot += tbl[s[i++]];
+    return (int64_t)tot;
+}
+int64_t __ultra_mem_count_runs(int64_t ptr, int64_t len, int64_t lut_ptr, int64_t init_in) {
+    uint8_t in_run = init_in != 0 ? 1 : 0;
+    if (!ptr || len <= 0 || !lut_ptr) return (int64_t)in_run;
+    const uint8_t *s = (const uint8_t *)(uintptr_t)ptr;
+    const int64_t *lut = (const int64_t *)(uintptr_t)lut_ptr;
+    uint8_t tbl[256];
+    int hi_zero = 1, hi_one = 1;
+    for (int k = 0; k < 256; k++) {
+        uint8_t v = lut[k] != 0 ? 1 : 0;
+        tbl[k] = v;
+        if (k >= 64) { if (v) hi_zero = 0; else hi_one = 0; }
+    }
+    size_t n = (size_t)len, i = 0;
+    uint64_t runs = 0;
+#ifdef __aarch64__
+    uint8x16_t prev_vec = vdupq_n_u8(in_run);
+    if (hi_zero) {
+        uint8x16x4_t t0 = { { vld1q_u8(tbl), vld1q_u8(tbl+16), vld1q_u8(tbl+32), vld1q_u8(tbl+48) } };
+        while (i + 16 <= n) {
+            uint8x16_t acc = vdupq_n_u8(0);
+            size_t end = i + 255 * 16;
+            if (end > (n & ~(size_t)15)) end = n & ~(size_t)15;
+            while (i + 16 <= end) {
+                uint8x16_t m = vqtbl4q_u8(t0, vld1q_u8(s + i));
+                uint8x16_t prev = vextq_u8(prev_vec, m, 15);
+                acc = vaddq_u8(acc, vbicq_u8(m, prev));
+                prev_vec = m;
+                i += 16;
+            }
+            runs += (uint64_t)vaddlvq_u8(acc);
+        }
+    } else if (hi_one) {
+        uint8_t inv[64];
+        for (int k = 0; k < 64; k++) inv[k] = 1 - tbl[k];
+        uint8x16x4_t it0 = { { vld1q_u8(inv), vld1q_u8(inv+16), vld1q_u8(inv+32), vld1q_u8(inv+48) } };
+        uint8x16_t ones = vdupq_n_u8(1);
+        while (i + 16 <= n) {
+            uint8x16_t acc = vdupq_n_u8(0);
+            size_t end = i + 255 * 16;
+            if (end > (n & ~(size_t)15)) end = n & ~(size_t)15;
+            while (i + 16 <= end) {
+                uint8x16_t m = veorq_u8(ones, vqtbl4q_u8(it0, vld1q_u8(s + i)));
+                uint8x16_t prev = vextq_u8(prev_vec, m, 15);
+                acc = vaddq_u8(acc, vbicq_u8(m, prev));
+                prev_vec = m;
+                i += 16;
+            }
+            runs += (uint64_t)vaddlvq_u8(acc);
+        }
+    } else {
+        uint8x16x4_t t0 = { { vld1q_u8(tbl), vld1q_u8(tbl+16), vld1q_u8(tbl+32), vld1q_u8(tbl+48) } };
+        uint8x16x4_t t1 = { { vld1q_u8(tbl+64), vld1q_u8(tbl+80), vld1q_u8(tbl+96), vld1q_u8(tbl+112) } };
+        uint8x16x4_t t2 = { { vld1q_u8(tbl+128), vld1q_u8(tbl+144), vld1q_u8(tbl+160), vld1q_u8(tbl+176) } };
+        uint8x16x4_t t3 = { { vld1q_u8(tbl+192), vld1q_u8(tbl+208), vld1q_u8(tbl+224), vld1q_u8(tbl+240) } };
+        uint8x16_t c64 = vdupq_n_u8(64), c128 = vdupq_n_u8(128), c192 = vdupq_n_u8(192);
+        while (i + 16 <= n) {
+            uint8x16_t acc = vdupq_n_u8(0);
+            size_t end = i + 255 * 16;
+            if (end > (n & ~(size_t)15)) end = n & ~(size_t)15;
+            while (i + 16 <= end) {
+                uint8x16_t v = vld1q_u8(s + i);
+                uint8x16_t m = vorrq_u8(
+                    vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64))),
+                    vorrq_u8(vqtbl4q_u8(t2, vsubq_u8(v, c128)), vqtbl4q_u8(t3, vsubq_u8(v, c192)))
+                );
+                uint8x16_t prev = vextq_u8(prev_vec, m, 15);
+                acc = vaddq_u8(acc, vbicq_u8(m, prev));
+                prev_vec = m;
+                i += 16;
+            }
+            runs += (uint64_t)vaddlvq_u8(acc);
+        }
+    }
+    in_run = vgetq_lane_u8(prev_vec, 15);
+#else
+    (void)hi_zero; (void)hi_one;
+#endif
+    while (i < n) {
+        uint8_t cur = tbl[s[i++]];
+        runs += (uint64_t)(cur & (1 - in_run));
+        in_run = cur;
+    }
+    return ((int64_t)runs << 1) | (int64_t)in_run;
 }
 static inline int64_t u_divz(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a / b); }
 static inline int64_t u_rem(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a % b); }

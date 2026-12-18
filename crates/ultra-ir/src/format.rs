@@ -717,6 +717,25 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
             IoStmt::Break => {
                 let _ = writeln!(out, "{pad}break");
             }
+            IoStmt::ArrSet {
+                arr,
+                idx,
+                val,
+                elem_size,
+            } => {
+                let op = match *elem_size {
+                    1 => "arr_set_u8",
+                    4 => "arr_set_i32",
+                    _ => "arr_set_i64",
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}{op} {} {} {}",
+                    fmt_io_arg(arr),
+                    fmt_io_arg(idx),
+                    fmt_io_arg(val)
+                );
+            }
         }
     }
 }
@@ -839,6 +858,59 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::ParseI64 { ptr, len } => {
             format!("parse_i64 {} {}", fmt_io_arg(ptr), fmt_io_arg(len))
         }
+        IoExpr::MemFindU8 { ptr, len, byte } => {
+            format!(
+                "mem_find_u8 {} {} {}",
+                fmt_io_arg(ptr),
+                fmt_io_arg(len),
+                fmt_io_arg(byte)
+            )
+        }
+        IoExpr::MemCountU8 { ptr, len, byte } => {
+            format!(
+                "mem_count_u8 {} {} {}",
+                fmt_io_arg(ptr),
+                fmt_io_arg(len),
+                fmt_io_arg(byte)
+            )
+        }
+        IoExpr::MemCountClass { ptr, len, lut } => {
+            format!("mem_count_class {} {} {lut}", fmt_io_arg(ptr), fmt_io_arg(len))
+        }
+        IoExpr::MemCountRuns {
+            ptr,
+            len,
+            lut,
+            init_in,
+        } => {
+            format!(
+                "mem_count_runs {} {} {lut} {}",
+                fmt_io_arg(ptr),
+                fmt_io_arg(len),
+                fmt_io_arg(init_in)
+            )
+        }
+        IoExpr::ArrAlloc { elem_size, len } => {
+            let ty = match *elem_size {
+                1 => "u8",
+                4 => "i32",
+                _ => "i64",
+            };
+            format!("array {ty} {}", fmt_io_arg(len))
+        }
+        IoExpr::ArrGet {
+            arr,
+            idx,
+            elem_size,
+        } => {
+            let op = match *elem_size {
+                1 => "arr_get_u8",
+                4 => "arr_get_i32",
+                _ => "arr_get_i64",
+            };
+            format!("{op} {} {}", fmt_io_arg(arr), fmt_io_arg(idx))
+        }
+        IoExpr::ArrLen { arr } => format!("arr_len {}", fmt_io_arg(arr)),
         IoExpr::HotswapPoll => "hotswap_poll".into(),
     }
 }

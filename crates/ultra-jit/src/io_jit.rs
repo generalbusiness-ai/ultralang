@@ -130,6 +130,423 @@ pub extern "C" fn ultra_parse_i64(ptr: i64, len: i64) -> i64 {
     if neg { acc.wrapping_neg() } else { acc }
 }
 
+/// Native intrinsic: SIMD single-byte search via `libc::memchr`; returns offset or `-1`.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_find_u8(ptr: i64, len: i64, byte: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return -1;
+    }
+    // SAFETY: Caller passes valid readable pointer and byte length.
+    let found = unsafe {
+        libc::memchr(
+            ptr as *const libc::c_void,
+            (byte & 0xFF) as libc::c_int,
+            len as usize,
+        )
+    };
+    if found.is_null() {
+        -1
+    } else {
+        (found as usize - ptr as usize) as i64
+    }
+}
+
+/// Native intrinsic: ARM64 NEON 64B/iter (or 4x unrolled portable) byte-occurrence counter.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_count_u8(ptr: i64, len: i64, byte: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return 0;
+    }
+    let n = len as usize;
+    let needle = (byte & 0xFF) as u8;
+    // SAFETY: Caller passes valid readable pointer and byte length.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut total: u64 = 0;
+        let mut i: usize = 0;
+        unsafe {
+            let vneedle = vdupq_n_u8(needle);
+            while i + 64 <= n {
+                let mut acc0 = vdupq_n_u8(0);
+                let mut acc1 = vdupq_n_u8(0);
+                let mut acc2 = vdupq_n_u8(0);
+                let mut acc3 = vdupq_n_u8(0);
+                let inner_end = (i + 255 * 64).min(n - (n % 64));
+                while i + 64 <= inner_end {
+                    let p = bytes.as_ptr().add(i);
+                    let m0 = vceqq_u8(vld1q_u8(p), vneedle);
+                    let m1 = vceqq_u8(vld1q_u8(p.add(16)), vneedle);
+                    let m2 = vceqq_u8(vld1q_u8(p.add(32)), vneedle);
+                    let m3 = vceqq_u8(vld1q_u8(p.add(48)), vneedle);
+                    acc0 = vsubq_u8(acc0, m0);
+                    acc1 = vsubq_u8(acc1, m1);
+                    acc2 = vsubq_u8(acc2, m2);
+                    acc3 = vsubq_u8(acc3, m3);
+                    i += 64;
+                }
+                total += u64::from(vaddlvq_u8(acc0))
+                    + u64::from(vaddlvq_u8(acc1))
+                    + u64::from(vaddlvq_u8(acc2))
+                    + u64::from(vaddlvq_u8(acc3));
+            }
+        }
+        while i < n {
+            total += u64::from(bytes[i] == needle);
+            i += 1;
+        }
+        total as i64
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut total: i64 = 0;
+        for &b in bytes {
+            total += i64::from(b == needle);
+        }
+        total
+    }
+}
+
+/// Native intrinsic: counts bytes in `ptr[0..len]` where `lut[b] != 0` (256-entry `i64` LUT).
+/// Uses ARM64 NEON `vqtbl4q_u8` (16B/step, automatic 1-op `lo-only` / 2-op `hi-ones` / 4-op general).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_count_class(ptr: i64, len: i64, lut_ptr: i64) -> i64 {
+    if ptr == 0 || len <= 0 || lut_ptr == 0 {
+        return 0;
+    }
+    let n = len as usize;
+    // SAFETY: Caller passes valid readable pointer, length, and 256-entry `i64` const LUT.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    let lut = unsafe { std::slice::from_raw_parts(lut_ptr as *const i64, 256) };
+    let mut tbl = [0u8; 256];
+    let mut hi_zero = true;
+    let mut hi_one = true;
+    for k in 0..256 {
+        let v = u8::from(lut[k] != 0);
+        tbl[k] = v;
+        if k >= 64 {
+            if v != 0 {
+                hi_zero = false;
+            } else {
+                hi_one = false;
+            }
+        }
+    }
+    let mut total: u64 = 0;
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let load_tbl4 = |base: *const u8| {
+            uint8x16x4_t(
+                vld1q_u8(base),
+                vld1q_u8(base.add(16)),
+                vld1q_u8(base.add(32)),
+                vld1q_u8(base.add(48)),
+            )
+        };
+        if hi_zero {
+            let t0 = load_tbl4(tbl.as_ptr());
+            while i + 16 <= n {
+                let mut acc = vdupq_n_u8(0);
+                let end = (i + 255 * 16).min(n - (n % 16));
+                while i + 16 <= end {
+                    let v = vld1q_u8(bytes.as_ptr().add(i));
+                    acc = vaddq_u8(acc, vqtbl4q_u8(t0, v));
+                    i += 16;
+                }
+                total += u64::from(vaddlvq_u8(acc));
+            }
+        } else if hi_one {
+            let mut inv = [0u8; 64];
+            for k in 0..64 {
+                inv[k] = 1 - tbl[k];
+            }
+            let it0 = load_tbl4(inv.as_ptr());
+            let ones = vdupq_n_u8(1);
+            while i + 16 <= n {
+                let mut acc = vdupq_n_u8(0);
+                let end = (i + 255 * 16).min(n - (n % 16));
+                while i + 16 <= end {
+                    let v = vld1q_u8(bytes.as_ptr().add(i));
+                    let m = veorq_u8(ones, vqtbl4q_u8(it0, v));
+                    acc = vaddq_u8(acc, m);
+                    i += 16;
+                }
+                total += u64::from(vaddlvq_u8(acc));
+            }
+        } else {
+            let t0 = load_tbl4(tbl.as_ptr());
+            let t1 = load_tbl4(tbl.as_ptr().add(64));
+            let t2 = load_tbl4(tbl.as_ptr().add(128));
+            let t3 = load_tbl4(tbl.as_ptr().add(192));
+            let c64 = vdupq_n_u8(64);
+            let c128 = vdupq_n_u8(128);
+            let c192 = vdupq_n_u8(192);
+            while i + 16 <= n {
+                let mut acc = vdupq_n_u8(0);
+                let end = (i + 255 * 16).min(n - (n % 16));
+                while i + 16 <= end {
+                    let v = vld1q_u8(bytes.as_ptr().add(i));
+                    let m = vorrq_u8(
+                        vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64))),
+                        vorrq_u8(
+                            vqtbl4q_u8(t2, vsubq_u8(v, c128)),
+                            vqtbl4q_u8(t3, vsubq_u8(v, c192)),
+                        ),
+                    );
+                    acc = vaddq_u8(acc, m);
+                    i += 16;
+                }
+                total += u64::from(vaddlvq_u8(acc));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (hi_zero, hi_one);
+    }
+    while i < n {
+        total += u64::from(tbl[bytes[i] as usize]);
+        i += 1;
+    }
+    total as i64
+}
+
+/// Native intrinsic: counts `0 -> 1` rising-edge transitions of `lut[b] != 0` across `ptr[0..len]`.
+/// Uses ARM64 NEON `vqtbl4q_u8` + `vextq_u8` + `vbicq_u8` (16B/step for ANY 256-entry `const` LUT!).
+/// Returns `(runs << 1) | final_in` so callers can stream across chunks without losing state!
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_count_runs(ptr: i64, len: i64, lut_ptr: i64, init_in: i64) -> i64 {
+    let mut in_run = u8::from(init_in != 0);
+    if ptr == 0 || len <= 0 || lut_ptr == 0 {
+        return i64::from(in_run);
+    }
+    let n = len as usize;
+    // SAFETY: Caller passes valid readable pointer, length, and 256-entry `i64` const LUT.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    let lut = unsafe { std::slice::from_raw_parts(lut_ptr as *const i64, 256) };
+    let mut tbl = [0u8; 256];
+    let mut hi_zero = true;
+    let mut hi_one = true;
+    for k in 0..256 {
+        let v = u8::from(lut[k] != 0);
+        tbl[k] = v;
+        if k >= 64 {
+            if v != 0 {
+                hi_zero = false;
+            } else {
+                hi_one = false;
+            }
+        }
+    }
+    let mut runs: u64 = 0;
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let load_tbl4 = |base: *const u8| {
+            uint8x16x4_t(
+                vld1q_u8(base),
+                vld1q_u8(base.add(16)),
+                vld1q_u8(base.add(32)),
+                vld1q_u8(base.add(48)),
+            )
+        };
+        let mut prev_vec = vdupq_n_u8(in_run);
+        if hi_zero {
+            let t0 = load_tbl4(tbl.as_ptr());
+            while i + 16 <= n {
+                let mut acc = vdupq_n_u8(0);
+                let end = (i + 255 * 16).min(n - (n % 16));
+                while i + 16 <= end {
+                    let v = vld1q_u8(bytes.as_ptr().add(i));
+                    let m = vqtbl4q_u8(t0, v);
+                    let prev = vextq_u8(prev_vec, m, 15);
+                    acc = vaddq_u8(acc, vbicq_u8(m, prev));
+                    prev_vec = m;
+                    i += 16;
+                }
+                runs += u64::from(vaddlvq_u8(acc));
+            }
+        } else if hi_one {
+            let mut inv = [0u8; 64];
+            for k in 0..64 {
+                inv[k] = 1 - tbl[k];
+            }
+            let it0 = load_tbl4(inv.as_ptr());
+            let ones = vdupq_n_u8(1);
+            while i + 16 <= n {
+                let mut acc = vdupq_n_u8(0);
+                let end = (i + 255 * 16).min(n - (n % 16));
+                while i + 16 <= end {
+                    let v = vld1q_u8(bytes.as_ptr().add(i));
+                    let m = veorq_u8(ones, vqtbl4q_u8(it0, v));
+                    let prev = vextq_u8(prev_vec, m, 15);
+                    acc = vaddq_u8(acc, vbicq_u8(m, prev));
+                    prev_vec = m;
+                    i += 16;
+                }
+                runs += u64::from(vaddlvq_u8(acc));
+            }
+        } else {
+            let t0 = load_tbl4(tbl.as_ptr());
+            let t1 = load_tbl4(tbl.as_ptr().add(64));
+            let t2 = load_tbl4(tbl.as_ptr().add(128));
+            let t3 = load_tbl4(tbl.as_ptr().add(192));
+            let c64 = vdupq_n_u8(64);
+            let c128 = vdupq_n_u8(128);
+            let c192 = vdupq_n_u8(192);
+            while i + 16 <= n {
+                let mut acc = vdupq_n_u8(0);
+                let end = (i + 255 * 16).min(n - (n % 16));
+                while i + 16 <= end {
+                    let v = vld1q_u8(bytes.as_ptr().add(i));
+                    let m = vorrq_u8(
+                        vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64))),
+                        vorrq_u8(
+                            vqtbl4q_u8(t2, vsubq_u8(v, c128)),
+                            vqtbl4q_u8(t3, vsubq_u8(v, c192)),
+                        ),
+                    );
+                    let prev = vextq_u8(prev_vec, m, 15);
+                    acc = vaddq_u8(acc, vbicq_u8(m, prev));
+                    prev_vec = m;
+                    i += 16;
+                }
+                runs += u64::from(vaddlvq_u8(acc));
+            }
+        }
+        in_run = vgetq_lane_u8(prev_vec, 15);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (hi_zero, hi_one);
+    }
+    while i < n {
+        let cur = tbl[bytes[i] as usize];
+        runs += u64::from(cur & (1 - in_run));
+        in_run = cur;
+        i += 1;
+    }
+    ((runs as i64) << 1) | i64::from(in_run)
+}
+
+/// Inline native bounds-checked typed array read (`arr[-16]` = len, `arr[idx * elem_size]`).
+pub(crate) fn emit_arr_get(
+    b: &mut FunctionBuilder,
+    arr: ClVal,
+    idx: ClVal,
+    elem_size: u8,
+) -> ClVal {
+    let zero = b.ins().iconst(types::I64, 0);
+    let arr_nz = b.ins().icmp(IntCC::NotEqual, arr, zero);
+    let check_blk = b.create_block();
+    let load_blk = b.create_block();
+    let merge_blk = b.create_block();
+    b.append_block_param(merge_blk, types::I64);
+    b.ins().brif(arr_nz, check_blk, &[], merge_blk, &[zero.into()]);
+
+    b.switch_to_block(check_blk);
+    b.seal_block(check_blk);
+    let len = b.ins().load(types::I64, MemFlagsData::new(), arr, -16);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+    b.ins().brif(in_bounds, load_blk, &[], merge_blk, &[zero.into()]);
+
+    b.switch_to_block(load_blk);
+    b.seal_block(load_blk);
+    let off = match elem_size {
+        1 => idx,
+        4 => b.ins().ishl_imm_u(idx, 2),
+        _ => b.ins().ishl_imm_u(idx, 3),
+    };
+    let addr = b.ins().iadd(arr, off);
+    let val = match elem_size {
+        1 => {
+            let raw = b.ins().load(types::I8, MemFlagsData::new(), addr, 0);
+            b.ins().uextend(types::I64, raw)
+        }
+        4 => {
+            let raw = b.ins().load(types::I32, MemFlagsData::new(), addr, 0);
+            b.ins().sextend(types::I64, raw)
+        }
+        _ => b.ins().load(types::I64, MemFlagsData::new(), addr, 0),
+    };
+    b.ins().jump(merge_blk, &[val.into()]);
+
+    b.switch_to_block(merge_blk);
+    b.seal_block(merge_blk);
+    b.block_params(merge_blk)[0]
+}
+
+/// Inline native bounds-checked typed array write (`arr[-16]` = len, `arr[idx * elem_size] = val`).
+pub(crate) fn emit_arr_set(
+    b: &mut FunctionBuilder,
+    arr: ClVal,
+    idx: ClVal,
+    val: ClVal,
+    elem_size: u8,
+) {
+    let zero = b.ins().iconst(types::I64, 0);
+    let arr_nz = b.ins().icmp(IntCC::NotEqual, arr, zero);
+    let check_blk = b.create_block();
+    let store_blk = b.create_block();
+    let done_blk = b.create_block();
+    b.ins().brif(arr_nz, check_blk, &[], done_blk, &[]);
+
+    b.switch_to_block(check_blk);
+    b.seal_block(check_blk);
+    let len = b.ins().load(types::I64, MemFlagsData::new(), arr, -16);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+    b.ins().brif(in_bounds, store_blk, &[], done_blk, &[]);
+
+    b.switch_to_block(store_blk);
+    b.seal_block(store_blk);
+    let off = match elem_size {
+        1 => idx,
+        4 => b.ins().ishl_imm_u(idx, 2),
+        _ => b.ins().ishl_imm_u(idx, 3),
+    };
+    let addr = b.ins().iadd(arr, off);
+    match elem_size {
+        1 => {
+            let v8 = b.ins().ireduce(types::I8, val);
+            b.ins().store(MemFlagsData::new(), v8, addr, 0);
+        }
+        4 => {
+            let v32 = b.ins().ireduce(types::I32, val);
+            b.ins().store(MemFlagsData::new(), v32, addr, 0);
+        }
+        _ => {
+            b.ins().store(MemFlagsData::new(), val, addr, 0);
+        }
+    }
+    b.ins().jump(done_blk, &[]);
+
+    b.switch_to_block(done_blk);
+    b.seal_block(done_blk);
+}
+
+/// Inline native typed array length load (`arr != 0 ? *(i64*)(arr - 16) : 0`).
+pub(crate) fn emit_arr_len(b: &mut FunctionBuilder, arr: ClVal) -> ClVal {
+    let zero = b.ins().iconst(types::I64, 0);
+    let arr_nz = b.ins().icmp(IntCC::NotEqual, arr, zero);
+    let load_blk = b.create_block();
+    let merge_blk = b.create_block();
+    b.append_block_param(merge_blk, types::I64);
+    b.ins().brif(arr_nz, load_blk, &[], merge_blk, &[zero.into()]);
+
+    b.switch_to_block(load_blk);
+    b.seal_block(load_blk);
+    let len = b.ins().load(types::I64, MemFlagsData::new(), arr, -16);
+    b.ins().jump(merge_blk, &[len.into()]);
+
+    b.switch_to_block(merge_blk);
+    b.seal_block(merge_blk);
+    b.block_params(merge_blk)[0]
+}
+
 /// Emits a direct native `call_indirect` to a 2/3/4-arg `extern "C" fn(i64, ...) -> i64` helper.
 pub(crate) fn emit_intrinsic_call(
     b: &mut FunctionBuilder,
@@ -280,6 +697,11 @@ fn stmts_eligible(
                 && arg_is_non_buf_int(offset, local_bufs)
                 && arg_is_non_buf_int(val, local_bufs)
         }
+        IoStmt::ArrSet { arr, idx, val, .. } => {
+            arg_is_non_buf_int(arr, local_bufs)
+                && arg_is_non_buf_int(idx, local_bufs)
+                && arg_is_non_buf_int(val, local_bufs)
+        }
         IoStmt::If {
             cond,
             body,
@@ -380,6 +802,26 @@ fn expr_eligible(
         IoExpr::ParseI64 { ptr, len } => {
             arg_is_non_buf_int(ptr, local_bufs) && arg_is_non_buf_int(len, local_bufs)
         }
+        IoExpr::MemFindU8 { ptr, len, byte } | IoExpr::MemCountU8 { ptr, len, byte } => {
+            arg_is_non_buf_int(ptr, local_bufs)
+                && arg_is_non_buf_int(len, local_bufs)
+                && arg_is_non_buf_int(byte, local_bufs)
+        }
+        IoExpr::MemCountClass { ptr, len, .. } => {
+            arg_is_non_buf_int(ptr, local_bufs) && arg_is_non_buf_int(len, local_bufs)
+        }
+        IoExpr::MemCountRuns {
+            ptr, len, init_in, ..
+        } => {
+            arg_is_non_buf_int(ptr, local_bufs)
+                && arg_is_non_buf_int(len, local_bufs)
+                && arg_is_non_buf_int(init_in, local_bufs)
+        }
+        IoExpr::ArrGet { arr, idx, .. } => {
+            arg_is_non_buf_int(arr, local_bufs) && arg_is_non_buf_int(idx, local_bufs)
+        }
+        IoExpr::ArrLen { arr } => arg_is_non_buf_int(arr, local_bufs),
+        IoExpr::ArrAlloc { .. } => false,
         IoExpr::ExtCall { .. }
         | IoExpr::StepTx { .. }
         | IoExpr::BufAlloc { .. }
@@ -848,6 +1290,17 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 IoStmt::PtrWriteI64 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 8)?;
                 }
+                IoStmt::ArrSet {
+                    arr,
+                    idx,
+                    val,
+                    elem_size,
+                } => {
+                    let va = self.eval_arg(arr)?;
+                    let vi = self.eval_arg(idx)?;
+                    let vv = self.eval_arg(val)?;
+                    emit_arr_set(self.b, va, vi, vv, *elem_size);
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -1161,6 +1614,71 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     ultra_parse_i64 as *const () as usize,
                     &[vp, vl],
                 ))
+            }
+            IoExpr::MemFindU8 { ptr, len, byte } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let vb = self.eval_arg(byte)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_find_u8 as *const () as usize,
+                    &[vp, vl, vb],
+                ))
+            }
+            IoExpr::MemCountU8 { ptr, len, byte } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let vb = self.eval_arg(byte)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_count_u8 as *const () as usize,
+                    &[vp, vl, vb],
+                ))
+            }
+            IoExpr::MemCountClass { ptr, len, lut } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let (lut_ptr, _) = self.const_tables[lut];
+                let vlp = self.b.ins().iconst(types::I64, lut_ptr as usize as i64);
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_count_class as *const () as usize,
+                    &[vp, vl, vlp],
+                ))
+            }
+            IoExpr::MemCountRuns {
+                ptr,
+                len,
+                lut,
+                init_in,
+            } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let (lut_ptr, _) = self.const_tables[lut];
+                let vlp = self.b.ins().iconst(types::I64, lut_ptr as usize as i64);
+                let vin = self.eval_arg(init_in)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_count_runs as *const () as usize,
+                    &[vp, vl, vlp, vin],
+                ))
+            }
+            IoExpr::ArrGet {
+                arr,
+                idx,
+                elem_size,
+            } => {
+                let va = self.eval_arg(arr)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(emit_arr_get(self.b, va, vi, *elem_size))
+            }
+            IoExpr::ArrLen { arr } => {
+                let va = self.eval_arg(arr)?;
+                Ok(emit_arr_len(self.b, va))
             }
             _ => unreachable!("is_io_native_eligible checked"),
         }

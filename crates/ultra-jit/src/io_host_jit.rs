@@ -695,6 +695,17 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                 IoStmt::PtrWriteI64 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 8)?;
                 }
+                IoStmt::ArrSet {
+                    arr,
+                    idx,
+                    val,
+                    elem_size,
+                } => {
+                    let va = self.eval_arg(arr)?;
+                    let vi = self.eval_arg(idx)?;
+                    let vv = self.eval_arg(val)?;
+                    crate::io_jit::emit_arr_set(self.b, va, vi, vv, *elem_size);
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -1136,6 +1147,84 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     crate::io_jit::ultra_parse_i64 as *const () as usize,
                     &[vp, vl],
                 ))
+            }
+            IoExpr::MemFindU8 { ptr, len, byte } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let vb = self.eval_arg(byte)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_find_u8 as *const () as usize,
+                    &[vp, vl, vb],
+                ))
+            }
+            IoExpr::MemCountU8 { ptr, len, byte } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let vb = self.eval_arg(byte)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_count_u8 as *const () as usize,
+                    &[vp, vl, vb],
+                ))
+            }
+            IoExpr::MemCountClass { ptr, len, lut } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let (lut_ptr, _) = self.const_tables[lut];
+                let vlp = self.b.ins().iconst(types::I64, lut_ptr as usize as i64);
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_count_class as *const () as usize,
+                    &[vp, vl, vlp],
+                ))
+            }
+            IoExpr::MemCountRuns {
+                ptr,
+                len,
+                lut,
+                init_in,
+            } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let (lut_ptr, _) = self.const_tables[lut];
+                let vlp = self.b.ins().iconst(types::I64, lut_ptr as usize as i64);
+                let vin = self.eval_arg(init_in)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_count_runs as *const () as usize,
+                    &[vp, vl, vlp, vin],
+                ))
+            }
+            IoExpr::ArrAlloc { elem_size, len } => {
+                let fptr = self.load_vtable_fn(OFF_BUF_OP);
+                let k = self.b.ins().iconst(types::I32, 6);
+                let esz = self.b.ins().iconst(types::I64, i64::from(*elem_size));
+                let lv = self.eval_arg(len)?;
+                let z = self.b.ins().iconst(types::I64, 0);
+                let inst = self.b.ins().call_indirect(
+                    self.sigs.buf_op,
+                    fptr,
+                    &[self.host_ctx, k, esz, lv, z],
+                );
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ArrGet {
+                arr,
+                idx,
+                elem_size,
+            } => {
+                let va = self.eval_arg(arr)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(crate::io_jit::emit_arr_get(self.b, va, vi, *elem_size))
+            }
+            IoExpr::ArrLen { arr } => {
+                let va = self.eval_arg(arr)?;
+                Ok(crate::io_jit::emit_arr_len(self.b, va))
             }
             IoExpr::HotswapPoll => {
                 let fptr = self.load_vtable_fn(OFF_HOTSWAP_POLL);

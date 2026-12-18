@@ -75,13 +75,13 @@ pub fn tokenize_io_line(raw: &str) -> Result<Vec<String>, String> {
                 return Err("unterminated char literal".into());
             }
             tokens.push(s);
-        } else if ch == '(' || ch == ')' {
+        } else if ch == '(' || ch == ')' || ch == '[' || ch == ']' {
             chars.next();
             tokens.push(ch.to_string());
         } else {
             let mut word = String::new();
             while let Some(&c) = chars.peek() {
-                if c.is_whitespace() || c == '(' || c == ')' {
+                if c.is_whitespace() || c == '(' || c == ')' || c == '[' || c == ']' {
                     break;
                 }
                 word.push(c);
@@ -204,7 +204,9 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
             "i64" | "int" | "i32" | "u32" | "u8" | "ptr" | "str" | "cstr" | "void" | "b1"
         )
     };
-    let (name, params, param_structs) = if let Some((np, pp)) = rest_no_ret.split_once('(') {
+    let (name, params, param_structs, param_arrays) = if let Some((np, pp)) =
+        rest_no_ret.split_once('(')
+    {
         let inner = pp
             .trim()
             .strip_suffix(')')
@@ -215,6 +217,7 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
             .trim();
         let mut params = Vec::new();
         let mut pstructs = Vec::new();
+        let mut parrays = Vec::new();
         if !inner.is_empty() {
             for p in inner.split(',') {
                 let p = p.trim();
@@ -222,20 +225,39 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
                     let pname = l.trim().to_string();
                     let pty = r.trim();
                     params.push(pname);
-                    if !pty.is_empty() && !is_prim_ty(pty) {
+                    if let Some(elem) = pty.strip_suffix("[]") {
+                        let esz = match elem.trim() {
+                            "u8" => 1u8,
+                            "i32" | "u32" => 4u8,
+                            "i64" | "int" | "ptr" => 8u8,
+                            other => {
+                                return Err(ParseError {
+                                    line: line_no,
+                                    message: format!(
+                                        "unknown array element type `{other}[]` (expected u8[], i32[], or i64[])"
+                                    ),
+                                });
+                            }
+                        };
+                        pstructs.push(None);
+                        parrays.push(Some(esz));
+                    } else if !pty.is_empty() && !is_prim_ty(pty) {
                         pstructs.push(Some(pty.to_string()));
+                        parrays.push(None);
                     } else {
                         pstructs.push(None);
+                        parrays.push(None);
                     }
                 } else {
                     params.push(p.to_string());
                     pstructs.push(None);
+                    parrays.push(None);
                 }
             }
         }
-        (np.trim().to_string(), params, pstructs)
+        (np.trim().to_string(), params, pstructs, parrays)
     } else {
-        (rest_no_ret.to_string(), Vec::new(), Vec::new())
+        (rest_no_ret.to_string(), Vec::new(), Vec::new(), Vec::new())
     };
     if name.is_empty()
         || name
@@ -253,6 +275,7 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
         name,
         params,
         param_structs,
+        param_arrays,
         body: Vec::new(),
     })
 }
@@ -264,14 +287,80 @@ enum BlockTerm {
     Elif(usize, Vec<String>),
 }
 
+/// Splits a line on `;` outside quotes/chars/comments (but leaves `match` arms `pat => a; b`
+/// intact so `parse_match_block` can parse their RHS cleanly).
+fn split_semicolons(raw: &str) -> Vec<String> {
+    if raw.contains("=>") {
+        return vec![raw.to_string()];
+    }
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
+    let mut in_str = false;
+    let mut in_chr = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            cur.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if in_chr {
+            cur.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            } else if c == '\'' {
+                in_chr = false;
+            }
+            continue;
+        }
+        if c == '#' || (c == '/' && chars.peek() == Some(&'/')) {
+            break;
+        }
+        if c == '"' {
+            in_str = true;
+            cur.push(c);
+        } else if c == '\'' {
+            in_chr = true;
+            cur.push(c);
+        } else if c == ';' {
+            let t = cur.trim();
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        parts.push(t.to_string());
+    }
+    parts
+}
+
 /// Parses an indented/structured block of `io` statements from collected `(line_no, raw_line)` pairs.
 pub fn parse_io_block(lines: &[(usize, String)]) -> Result<Vec<IoStmt>, ParseError> {
+    let mut expanded: Vec<(usize, String)> = Vec::with_capacity(lines.len());
+    for (ln, raw) in lines {
+        for piece in split_semicolons(raw) {
+            expanded.push((*ln, piece));
+        }
+    }
     let mut pos = 0;
     let mut tmp_counter = 0usize;
-    let (stmts, term) = parse_io_stmts_until(lines, &mut pos, false, false, &mut tmp_counter)?;
+    let (stmts, term) = parse_io_stmts_until(&expanded, &mut pos, false, false, &mut tmp_counter)?;
     if !matches!(term, BlockTerm::End) {
         return Err(ParseError {
-            line: lines.last().map_or(1, |(l, _)| *l),
+            line: expanded.last().map_or(1, |(l, _)| *l),
             message: "unexpected `else`/`elif` without matching `if`".into(),
         });
     }
@@ -432,6 +521,51 @@ fn desugar_parens(
             });
             flat.push(tmp);
             i = j + 1;
+        } else if is_ident(&toks[i]) && i + 1 < toks.len() && toks[i + 1] == "[" {
+            let var = toks[i].clone();
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < toks.len() && depth > 0 {
+                if toks[j] == "[" {
+                    depth += 1;
+                } else if toks[j] == "]" {
+                    depth -= 1;
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth != 0 || j == i + 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: format!("invalid array index `{var}[...]`"),
+                });
+            }
+            let inner = desugar_parens(&toks[i + 2..j], line_no, tmp_counter, pre)?;
+            let inner_in = desugar_infix(&inner, line_no, tmp_counter, pre)?;
+            let idx_arg = if inner_in.len() == 1 {
+                parse_io_arg(&inner_in[0], line_no)?
+            } else {
+                let idx_expr = parse_io_expr(&inner_in, line_no)?;
+                let idx_tmp = format!("__ai_{}", *tmp_counter);
+                *tmp_counter += 1;
+                pre.push(IoStmt::Let {
+                    name: idx_tmp.clone(),
+                    expr: idx_expr,
+                });
+                IoArg::Var(idx_tmp)
+            };
+            let tmp = format!("__ag_{}", *tmp_counter);
+            *tmp_counter += 1;
+            pre.push(IoStmt::Let {
+                name: tmp.clone(),
+                expr: IoExpr::ExtCall {
+                    name: "__arr_get".to_string(),
+                    args: vec![IoArg::Var(var), idx_arg],
+                },
+            });
+            flat.push(tmp);
+            i = j + 1;
         } else if let Some((var, field)) = split_field_access(&toks[i]) {
             let tmp = format!("__sf_{}", *tmp_counter);
             *tmp_counter += 1;
@@ -498,6 +632,156 @@ fn parse_if_chain(
     Ok(stmts)
 }
 
+/// Parses `match <expr>\n  pat1 | pat2 => stmt1; stmt2\n  _ => ...\nend` into an `if/elif/else`
+/// chain evaluating `<expr>` exactly once!
+fn parse_match_block(
+    expr_toks: &[String],
+    line_no: usize,
+    lines: &[(usize, String)],
+    pos: &mut usize,
+    tmp_counter: &mut usize,
+) -> Result<Vec<IoStmt>, ParseError> {
+    if expr_toks.is_empty() {
+        return Err(ParseError {
+            line: line_no,
+            message: "match expects a scrutinee expression".into(),
+        });
+    }
+    let mut out = Vec::new();
+    let flat_p = desugar_parens(expr_toks, line_no, tmp_counter, &mut out)?;
+    let flat_in = desugar_infix(&flat_p, line_no, tmp_counter, &mut out)?;
+    let scrut_expr = parse_io_expr(&flat_in, line_no)?;
+    let scrut_var = format!("__match_{}", *tmp_counter);
+    *tmp_counter += 1;
+    out.push(IoStmt::Let {
+        name: scrut_var.clone(),
+        expr: scrut_expr,
+    });
+
+    // Collect arms until matching `end`.
+    let mut arms: Vec<(usize, Vec<IoArg>, bool, Vec<IoStmt>)> = Vec::new();
+    let mut found_end = false;
+    while *pos < lines.len() {
+        let (ln, raw) = &lines[*pos];
+        let trimmed = raw.trim();
+        *pos += 1;
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed == "end" {
+            found_end = true;
+            break;
+        }
+        let Some((lhs_raw, rhs_raw)) = trimmed.split_once("=>") else {
+            return Err(ParseError {
+                line: *ln,
+                message: format!("match arm expected `<pat> => <stmts>`, got `{trimmed}`"),
+            });
+        };
+        let lhs = lhs_raw.trim();
+        let mut is_wild = false;
+        let mut pats = Vec::new();
+        if lhs == "_" {
+            is_wild = true;
+        } else {
+            for p_raw in lhs.split('|') {
+                let pt = p_raw.trim();
+                if pt == "_" {
+                    is_wild = true;
+                } else if !pt.is_empty() {
+                    pats.push(parse_io_arg(pt, *ln)?);
+                }
+            }
+        }
+        let mut arm_lines: Vec<(usize, String)> = Vec::new();
+        let rhs_trim = rhs_raw.trim();
+        if !rhs_trim.is_empty() {
+            for piece in split_semicolons(rhs_trim) {
+                arm_lines.push((*ln, piece));
+            }
+        } else {
+            // Multi-line arm body until next `=>` at depth 0 or `end` at depth 0.
+            let mut inner_depth = 0usize;
+            while *pos < lines.len() {
+                let (bln, braw) = &lines[*pos];
+                let bt = braw.trim();
+                if inner_depth == 0 && (bt == "end" || bt.contains("=>")) {
+                    break;
+                }
+                let mut ws = bt.split_whitespace();
+                let f = ws.next().unwrap_or("");
+                let is_a = matches!(ws.next(), Some("=" | "+=" | "-=" | "*="));
+                if !is_a
+                    && matches!(
+                        f,
+                        "if" | "while" | "for" | "for_range" | "for_tbl" | "match"
+                    )
+                {
+                    inner_depth += 1;
+                } else if !is_a && f == "end" {
+                    inner_depth = inner_depth.saturating_sub(1);
+                }
+                arm_lines.push((*bln, braw.clone()));
+                *pos += 1;
+            }
+        }
+        let body = parse_io_block(&arm_lines)?;
+        arms.push((*ln, pats, is_wild, body));
+    }
+    if !found_end {
+        return Err(ParseError {
+            line: line_no,
+            message: "unclosed `match` block (missing `end`)".into(),
+        });
+    }
+
+    // Fold arms right-to-left into nested `IoStmt::If`.
+    let mut else_chain: Vec<IoStmt> = Vec::new();
+    for (_ln, pats, is_wild, body) in arms.into_iter().rev() {
+        if is_wild || pats.is_empty() {
+            else_chain = body;
+            continue;
+        }
+        let mut branch_pre = Vec::new();
+        let mut cond_var: Option<String> = None;
+        for pat in pats {
+            let eq_tmp = format!("__meq_{}", *tmp_counter);
+            *tmp_counter += 1;
+            branch_pre.push(IoStmt::Let {
+                name: eq_tmp.clone(),
+                expr: IoExpr::Bin {
+                    op: BinOp::Eq,
+                    a: IoArg::Var(scrut_var.clone()),
+                    b: pat,
+                },
+            });
+            cond_var = Some(if let Some(prev) = cond_var {
+                let or_tmp = format!("__mor_{}", *tmp_counter);
+                *tmp_counter += 1;
+                branch_pre.push(IoStmt::Let {
+                    name: or_tmp.clone(),
+                    expr: IoExpr::Bin {
+                        op: BinOp::Or,
+                        a: IoArg::Var(prev),
+                        b: IoArg::Var(eq_tmp),
+                    },
+                });
+                or_tmp
+            } else {
+                eq_tmp
+            });
+        }
+        branch_pre.push(IoStmt::If {
+            cond: IoArg::Var(cond_var.unwrap()),
+            body,
+            else_body: else_chain,
+        });
+        else_chain = branch_pre;
+    }
+    out.extend(else_chain);
+    Ok(out)
+}
+
 fn parse_io_stmts_until(
     lines: &[(usize, String)],
     pos: &mut usize,
@@ -517,6 +801,97 @@ fn parse_io_stmts_until(
             continue;
         }
         let head = toks[0].as_str();
+        // Check for indexed array assignment: `arr[idx...] =|+=|-=|*= rhs...`
+        let arr_assign = if is_ident(head) && toks.len() >= 5 && toks[1] == "[" {
+            let mut d = 1usize;
+            let mut j = 2usize;
+            while j < toks.len() && d > 0 {
+                if toks[j] == "[" {
+                    d += 1;
+                } else if toks[j] == "]" {
+                    d -= 1;
+                }
+                if d > 0 {
+                    j += 1;
+                }
+            }
+            if d == 0
+                && j + 2 < toks.len()
+                && matches!(toks[j + 1].as_str(), "=" | "+=" | "-=" | "*=")
+            {
+                Some(j)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(close_br) = arr_assign {
+            let var = toks[0].clone();
+            let op_tok = toks[close_br + 1].as_str();
+            let idx_p = desugar_parens(&toks[2..close_br], *line_no, tmp_counter, &mut out)?;
+            let idx_in = desugar_infix(&idx_p, *line_no, tmp_counter, &mut out)?;
+            let idx_arg = if idx_in.len() == 1 {
+                parse_io_arg(&idx_in[0], *line_no)?
+            } else {
+                let ie = parse_io_expr(&idx_in, *line_no)?;
+                let it = format!("__ai_{}", *tmp_counter);
+                *tmp_counter += 1;
+                out.push(IoStmt::Let {
+                    name: it.clone(),
+                    expr: ie,
+                });
+                IoArg::Var(it)
+            };
+            let rhs_p = desugar_parens(&toks[close_br + 2..], *line_no, tmp_counter, &mut out)?;
+            let rhs_in = desugar_infix(&rhs_p, *line_no, tmp_counter, &mut out)?;
+            let rhs_expr = parse_io_expr(&rhs_in, *line_no)?;
+            let mut val_arg = match rhs_expr {
+                IoExpr::Val(a) => a,
+                other => {
+                    let vt = format!("__av_{}", *tmp_counter);
+                    *tmp_counter += 1;
+                    out.push(IoStmt::Let {
+                        name: vt.clone(),
+                        expr: other,
+                    });
+                    IoArg::Var(vt)
+                }
+            };
+            let compound_op = match op_tok {
+                "+=" => Some(BinOp::Add),
+                "-=" => Some(BinOp::Sub),
+                "*=" => Some(BinOp::Mul),
+                _ => None,
+            };
+            if let Some(bop) = compound_op {
+                let old_tmp = format!("__ao_{}", *tmp_counter);
+                *tmp_counter += 1;
+                out.push(IoStmt::Let {
+                    name: old_tmp.clone(),
+                    expr: IoExpr::ExtCall {
+                        name: "__arr_get".to_string(),
+                        args: vec![IoArg::Var(var.clone()), idx_arg.clone()],
+                    },
+                });
+                let upd_tmp = format!("__au_{}", *tmp_counter);
+                *tmp_counter += 1;
+                out.push(IoStmt::Let {
+                    name: upd_tmp.clone(),
+                    expr: IoExpr::Bin {
+                        op: bop,
+                        a: IoArg::Var(old_tmp),
+                        b: val_arg,
+                    },
+                });
+                val_arg = IoArg::Var(upd_tmp);
+            }
+            out.push(IoStmt::Expr(IoExpr::ExtCall {
+                name: "__arr_set".to_string(),
+                args: vec![IoArg::Var(var), idx_arg, val_arg],
+            }));
+            continue;
+        }
         let is_assign = toks.len() >= 3 && matches!(toks[1].as_str(), "=" | "+=" | "-=" | "*=");
         if !is_assign && head == "end" {
             if expect_end {
@@ -604,6 +979,10 @@ fn parse_io_stmts_until(
             "if" => {
                 let chain = parse_if_chain(&toks[1..], *line_no, lines, pos, tmp_counter)?;
                 out.extend(chain);
+            }
+            "match" => {
+                let stmts = parse_match_block(&toks[1..], *line_no, lines, pos, tmp_counter)?;
+                out.extend(stmts);
             }
             "" => {
                 // Assignment / compound assignment / typed local / struct field write.
@@ -723,7 +1102,7 @@ fn parse_io_stmts_until(
                 let fhead = flat[0].as_str();
                 let fis_assign = flat.len() >= 3 && flat[1] == "=";
                 match if fis_assign { "" } else { fhead } {
-                    "for_range" => {
+                    "for" | "for_range" => {
                         if flat.len() != 4 {
                             return Err(ParseError {
                                 line: *line_no,
@@ -838,6 +1217,25 @@ fn parse_io_stmts_until(
                         let offset = parse_io_arg(&flat[2], *line_no)?;
                         let val = parse_io_arg(&flat[3], *line_no)?;
                         out.push(IoStmt::PtrWriteI64 { ptr, offset, val });
+                    }
+                    "arr_set_u8" | "arr_set_i32" | "arr_set_i64" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: format!("{fhead} expects: {fhead} <arr> <idx> <val>"),
+                            });
+                        }
+                        let elem_size = match fhead {
+                            "arr_set_u8" => 1u8,
+                            "arr_set_i32" => 4u8,
+                            _ => 8u8,
+                        };
+                        out.push(IoStmt::ArrSet {
+                            arr: parse_io_arg(&flat[1], *line_no)?,
+                            idx: parse_io_arg(&flat[2], *line_no)?,
+                            val: parse_io_arg(&flat[3], *line_no)?,
+                            elem_size,
+                        });
                     }
                     "set" => {
                         if flat.len() < 3 {
@@ -1217,6 +1615,116 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             Ok(IoExpr::ExtCall {
                 name: "__struct_offsetof".to_string(),
                 args: vec![IoArg::Str(toks[1].clone()), IoArg::Str(toks[2].clone())],
+            })
+        }
+        "array" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "array expects: array u8|i32|i64 <len>".into(),
+                });
+            }
+            let esz: i64 = match toks[1].as_str() {
+                "u8" => 1,
+                "i32" | "u32" => 4,
+                "i64" | "int" | "ptr" => 8,
+                other => {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: format!(
+                            "unknown array element type `{other}` (expected u8, i32, or i64)"
+                        ),
+                    });
+                }
+            };
+            Ok(IoExpr::ExtCall {
+                name: "__arr_alloc".to_string(),
+                args: vec![IoArg::Lit(esz), parse_io_arg(&toks[2], line_no)?],
+            })
+        }
+        "arr_len" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "arr_len expects: arr_len <arr>".into(),
+                });
+            }
+            Ok(IoExpr::ArrLen {
+                arr: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "arr_get_u8" | "arr_get_i32" | "arr_get_i64" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: format!("{} expects: {} <arr> <idx>", toks[0], toks[0]),
+                });
+            }
+            let elem_size = match toks[0].as_str() {
+                "arr_get_u8" => 1u8,
+                "arr_get_i32" => 4u8,
+                _ => 8u8,
+            };
+            Ok(IoExpr::ArrGet {
+                arr: parse_io_arg(&toks[1], line_no)?,
+                idx: parse_io_arg(&toks[2], line_no)?,
+                elem_size,
+            })
+        }
+        "mem_find_u8" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "mem_find_u8 expects: mem_find_u8 <ptr> <len> <byte>".into(),
+                });
+            }
+            Ok(IoExpr::MemFindU8 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                len: parse_io_arg(&toks[2], line_no)?,
+                byte: parse_io_arg(&toks[3], line_no)?,
+            })
+        }
+        "mem_count_u8" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "mem_count_u8 expects: mem_count_u8 <ptr> <len> <byte>".into(),
+                });
+            }
+            Ok(IoExpr::MemCountU8 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                len: parse_io_arg(&toks[2], line_no)?,
+                byte: parse_io_arg(&toks[3], line_no)?,
+            })
+        }
+        "mem_count_class" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "mem_count_class expects: mem_count_class <ptr> <len> <CONST_LUT256>"
+                        .into(),
+                });
+            }
+            Ok(IoExpr::MemCountClass {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                len: parse_io_arg(&toks[2], line_no)?,
+                lut: toks[3].clone(),
+            })
+        }
+        "mem_count_runs" => {
+            if toks.len() != 5 {
+                return Err(ParseError {
+                    line: line_no,
+                    message:
+                        "mem_count_runs expects: mem_count_runs <ptr> <len> <CONST_LUT256> <init_in>"
+                            .into(),
+                });
+            }
+            Ok(IoExpr::MemCountRuns {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                len: parse_io_arg(&toks[2], line_no)?,
+                lut: toks[3].clone(),
+                init_in: parse_io_arg(&toks[4], line_no)?,
             })
         }
         "hotswap_poll" => Ok(IoExpr::HotswapPoll),

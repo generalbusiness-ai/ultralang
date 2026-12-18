@@ -729,8 +729,13 @@ fn cmd_check(args: &[String]) {
         process::exit(1);
     });
     let total_us = start.elapsed().as_micros();
+    let dead_note = if mc.dead_transitions.is_empty() {
+        String::new()
+    } else {
+        format!(", dead_tx:[{}]", mc.dead_transitions.join(","))
+    };
     println!(
-        "OK {hash} ({}) | fns:{} (native:{}) txs:{} invs:{} (states:{}, exhaustive:{}) ext:{} io:{} | total:{total_us}us",
+        "OK {hash} ({}) | fns:{} (native:{}) txs:{} invs:{} (states:{}, exhaustive:{}{dead_note}) ext:{} io:{} | total:{total_us}us",
         if is_bin { "bin" } else { "utf8" },
         checked.fns.len(),
         jit_stats.newly_compiled_native,

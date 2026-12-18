@@ -694,6 +694,30 @@ impl LiveRuntime {
                         }
                     }
                 }
+                FastStmt::ArrSet {
+                    arr,
+                    idx,
+                    val,
+                    elem_size,
+                } => {
+                    let a = resolve_fast_int(*arr, base, stack, &prog.cstrings) as usize;
+                    let i = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                    let v = resolve_fast_int(*val, base, stack, &prog.cstrings);
+                    if a != 0 && i >= 0 {
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            let len = std::ptr::read_unaligned((a - 16) as *const i64);
+                            if i < len {
+                                let addr = a + (i as usize) * (*elem_size as usize);
+                                match *elem_size {
+                                    1 => *(addr as *mut u8) = (v & 0xFF) as u8,
+                                    4 => std::ptr::write_unaligned(addr as *mut i32, v as i32),
+                                    _ => std::ptr::write_unaligned(addr as *mut i64, v),
+                                }
+                            }
+                        }
+                    }
+                }
                 FastStmt::If {
                     cond,
                     body,
@@ -1083,6 +1107,79 @@ impl LiveRuntime {
                 let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
                 let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_parse_i64(vp, vl))
+            }
+            FastExpr::MemFindU8 { ptr, len, byte } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                let vb = resolve_fast_int(*byte, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_find_u8(vp, vl, vb))
+            }
+            FastExpr::MemCountU8 { ptr, len, byte } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                let vb = resolve_fast_int(*byte, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_count_u8(vp, vl, vb))
+            }
+            FastExpr::MemCountClass {
+                ptr,
+                len,
+                const_idx,
+            } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                let lut_ptr = self.active.module.consts[*const_idx].values.as_ptr() as usize as i64;
+                Ok(ultra_jit::io_jit::ultra_mem_count_class(vp, vl, lut_ptr))
+            }
+            FastExpr::MemCountRuns {
+                ptr,
+                len,
+                const_idx,
+                init_in,
+            } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                let lut_ptr = self.active.module.consts[*const_idx].values.as_ptr() as usize as i64;
+                let vin = resolve_fast_int(*init_in, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_count_runs(vp, vl, lut_ptr, vin))
+            }
+            FastExpr::ArrAlloc { elem_size, len } => {
+                let lv = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                Ok(buffers.alloc_array(usize::from(*elem_size), lv))
+            }
+            FastExpr::ArrGet {
+                arr,
+                idx,
+                elem_size,
+            } => {
+                let a = resolve_fast_int(*arr, base, stack, &prog.cstrings) as usize;
+                let i = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                if a == 0 || i < 0 {
+                    return Ok(0);
+                }
+                #[allow(unsafe_code)]
+                let val = unsafe {
+                    let len = std::ptr::read_unaligned((a - 16) as *const i64);
+                    if i >= len {
+                        0
+                    } else {
+                        let addr = a + (i as usize) * (*elem_size as usize);
+                        match *elem_size {
+                            1 => i64::from(*(addr as *const u8)),
+                            4 => i64::from(std::ptr::read_unaligned(addr as *const i32)),
+                            _ => std::ptr::read_unaligned(addr as *const i64),
+                        }
+                    }
+                };
+                Ok(val)
+            }
+            FastExpr::ArrLen { arr } => {
+                let a = resolve_fast_int(*arr, base, stack, &prog.cstrings) as usize;
+                if a == 0 {
+                    return Ok(0);
+                }
+                #[allow(unsafe_code)]
+                let len = unsafe { std::ptr::read_unaligned((a - 16) as *const i64) };
+                Ok(len)
             }
             FastExpr::HotswapPoll => Ok(self.poll_hotswap(watch_state, control_sock)),
         }
@@ -1485,6 +1582,9 @@ extern "C" fn cb_buf_op(
     let ctx = unsafe { host_ctx(raw) };
     if ctx.err.is_some() {
         return 0;
+    }
+    if kind == 6 {
+        return ctx.buffers.alloc_array(buf_ptr.max(1) as usize, off);
     }
     if off < 0 {
         ctx.err = Some(RtError::Io(format!("buf_op negative offset {off}")));

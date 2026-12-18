@@ -502,6 +502,22 @@ pub enum IoExpr {
     },
     FmtI64 { val: IoArg, dst: IoArg, cap: IoArg },
     ParseI64 { ptr: IoArg, len: IoArg },
+    MemFindU8 { ptr: IoArg, len: IoArg, byte: IoArg },
+    MemCountU8 { ptr: IoArg, len: IoArg, byte: IoArg },
+    MemCountClass { ptr: IoArg, len: IoArg, lut: String },
+    MemCountRuns {
+        ptr: IoArg,
+        len: IoArg,
+        lut: String,
+        init_in: IoArg,
+    },
+    ArrAlloc { elem_size: u8, len: IoArg },
+    ArrGet {
+        arr: IoArg,
+        idx: IoArg,
+        elem_size: u8,
+    },
+    ArrLen { arr: IoArg },
     HotswapPoll,
 }
 
@@ -517,6 +533,12 @@ pub enum IoStmt {
     PtrWriteU8 { ptr: IoArg, offset: IoArg, val: IoArg },
     PtrWriteI32 { ptr: IoArg, offset: IoArg, val: IoArg },
     PtrWriteI64 { ptr: IoArg, offset: IoArg, val: IoArg },
+    ArrSet {
+        arr: IoArg,
+        idx: IoArg,
+        val: IoArg,
+        elem_size: u8,
+    },
     While { cond: IoArg, body: Vec<IoStmt> },
     If {
         cond: IoArg,
@@ -583,6 +605,8 @@ pub struct IoDef {
     pub params: Vec<String>,
     #[serde(default)]
     pub param_structs: Vec<Option<String>>,
+    #[serde(default)]
+    pub param_arrays: Vec<Option<u8>>,
     pub body: Vec<IoStmt>,
 }
 
@@ -772,7 +796,20 @@ impl Module {
                     var_types.insert(p.clone(), sname.clone());
                 }
             }
-            resolve_struct_stmts(&mut io.body, &io.name, &struct_map, &mut var_types)?;
+            let mut arr_types: std::collections::HashMap<String, u8> =
+                std::collections::HashMap::new();
+            for (p, pa) in io.params.iter().zip(io.param_arrays.iter()) {
+                if let Some(esz) = *pa {
+                    arr_types.insert(p.clone(), esz);
+                }
+            }
+            resolve_struct_stmts(
+                &mut io.body,
+                &io.name,
+                &struct_map,
+                &mut var_types,
+                &mut arr_types,
+            )?;
         }
         Ok(())
     }
@@ -955,6 +992,7 @@ where
             | IoStmt::PtrWriteU8 { .. }
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::ArrSet { .. }
             | IoStmt::Break => {}
         }
     }
@@ -1045,6 +1083,7 @@ fn rewrite_io_stmts(
             | IoStmt::PtrWriteU8 { .. }
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::ArrSet { .. }
             | IoStmt::Break => {}
         }
     }
@@ -1076,12 +1115,18 @@ fn lookup_struct_field<'a>(
     })
 }
 
+enum InferredVarTy {
+    Struct(String),
+    Array(u8),
+}
+
 fn resolve_struct_expr(
     expr: &mut IoExpr,
     io_name: &str,
     structs: &std::collections::HashMap<String, StructDef>,
     var_types: &std::collections::HashMap<String, String>,
-) -> Result<Option<String>, String> {
+    arr_types: &std::collections::HashMap<String, u8>,
+) -> Result<Option<InferredVarTy>, String> {
     if let IoExpr::ExtCall { name, args } = expr {
         match name.as_str() {
             "__struct_alloc" => {
@@ -1094,7 +1139,36 @@ fn resolve_struct_expr(
                 let sname_owned = sname.clone();
                 let sz = sdef.size.max(1);
                 *expr = IoExpr::BufAlloc { size: sz };
-                return Ok(Some(sname_owned));
+                return Ok(Some(InferredVarTy::Struct(sname_owned)));
+            }
+            "__arr_alloc" => {
+                let (Some(IoArg::Lit(esz)), Some(len_arg)) = (args.first(), args.get(1)) else {
+                    return Err(format!(
+                        "in io `{io_name}`: `array` expects `array u8|i32|i64 <len>`"
+                    ));
+                };
+                let elem_size = *esz as u8;
+                let len = len_arg.clone();
+                *expr = IoExpr::ArrAlloc { elem_size, len };
+                return Ok(Some(InferredVarTy::Array(elem_size)));
+            }
+            "__arr_get" => {
+                let (Some(IoArg::Var(var)), Some(idx_arg)) = (args.first(), args.get(1)) else {
+                    return Err(format!("in io `{io_name}`: invalid array index read"));
+                };
+                let Some(&elem_size) = arr_types.get(var) else {
+                    return Err(format!(
+                        "in io `{io_name}`: `{var}[...]` requires a typed array (use `{var} = array i64 N` or annotate param `{var}:i64[]`)"
+                    ));
+                };
+                let arr = IoArg::Var(var.clone());
+                let idx = idx_arg.clone();
+                *expr = IoExpr::ArrGet {
+                    arr,
+                    idx,
+                    elem_size,
+                };
+                return Ok(None);
             }
             "__struct_sizeof" => {
                 let Some(IoArg::Str(sname)) = args.first() else {
@@ -1156,13 +1230,18 @@ fn resolve_struct_expr(
                 let sname_owned = sname.clone();
                 let v = val_arg.clone();
                 *expr = IoExpr::Val(v);
-                return Ok(Some(sname_owned));
+                return Ok(Some(InferredVarTy::Struct(sname_owned)));
             }
             _ => {}
         }
     }
     if let IoExpr::Val(IoArg::Var(src)) = expr {
-        return Ok(var_types.get(src).cloned());
+        if let Some(s) = var_types.get(src) {
+            return Ok(Some(InferredVarTy::Struct(s.clone())));
+        }
+        if let Some(&e) = arr_types.get(src) {
+            return Ok(Some(InferredVarTy::Array(e)));
+        }
     }
     Ok(None)
 }
@@ -1172,62 +1251,94 @@ fn resolve_struct_stmts(
     io_name: &str,
     structs: &std::collections::HashMap<String, StructDef>,
     var_types: &mut std::collections::HashMap<String, String>,
+    arr_types: &mut std::collections::HashMap<String, u8>,
 ) -> Result<(), String> {
     for stmt in stmts {
         match stmt {
             IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
-                let inferred = resolve_struct_expr(expr, io_name, structs, var_types)?;
-                if let Some(sname) = inferred {
-                    var_types.insert(name.clone(), sname);
+                let inferred = resolve_struct_expr(expr, io_name, structs, var_types, arr_types)?;
+                match inferred {
+                    Some(InferredVarTy::Struct(sname)) => {
+                        var_types.insert(name.clone(), sname);
+                    }
+                    Some(InferredVarTy::Array(esz)) => {
+                        arr_types.insert(name.clone(), esz);
+                    }
+                    None => {}
                 }
             }
             IoStmt::Expr(expr) => {
-                if let IoExpr::ExtCall { name, args } = expr
-                    && name == "__struct_set"
-                {
-                    let (Some(IoArg::Var(var)), Some(IoArg::Str(field)), Some(val)) =
-                        (args.first(), args.get(1), args.get(2))
-                    else {
-                        return Err(format!("in io `{io_name}`: invalid struct field write"));
-                    };
-                    let f = lookup_struct_field(io_name, var, field, structs, var_types)?;
-                    let ptr = IoArg::Var(var.clone());
-                    let off = IoArg::Lit(f.offset as i64);
-                    let v = val.clone();
-                    *stmt = match f.ty {
-                        FieldTy::U8 => IoStmt::PtrWriteU8 {
-                            ptr,
-                            offset: off,
-                            val: v,
-                        },
-                        FieldTy::I32 => IoStmt::PtrWriteI32 {
-                            ptr,
-                            offset: off,
-                            val: v,
-                        },
-                        FieldTy::I64 => IoStmt::PtrWriteI64 {
-                            ptr,
-                            offset: off,
-                            val: v,
-                        },
-                    };
-                    continue;
+                if let IoExpr::ExtCall { name, args } = expr {
+                    if name == "__struct_set" {
+                        let (Some(IoArg::Var(var)), Some(IoArg::Str(field)), Some(val)) =
+                            (args.first(), args.get(1), args.get(2))
+                        else {
+                            return Err(format!("in io `{io_name}`: invalid struct field write"));
+                        };
+                        let f = lookup_struct_field(io_name, var, field, structs, var_types)?;
+                        let ptr = IoArg::Var(var.clone());
+                        let off = IoArg::Lit(f.offset as i64);
+                        let v = val.clone();
+                        *stmt = match f.ty {
+                            FieldTy::U8 => IoStmt::PtrWriteU8 {
+                                ptr,
+                                offset: off,
+                                val: v,
+                            },
+                            FieldTy::I32 => IoStmt::PtrWriteI32 {
+                                ptr,
+                                offset: off,
+                                val: v,
+                            },
+                            FieldTy::I64 => IoStmt::PtrWriteI64 {
+                                ptr,
+                                offset: off,
+                                val: v,
+                            },
+                        };
+                        continue;
+                    }
+                    if name == "__arr_set" {
+                        let (Some(IoArg::Var(var)), Some(idx_arg), Some(val_arg)) =
+                            (args.first(), args.get(1), args.get(2))
+                        else {
+                            return Err(format!("in io `{io_name}`: invalid array index write"));
+                        };
+                        let Some(&elem_size) = arr_types.get(var) else {
+                            return Err(format!(
+                                "in io `{io_name}`: `{var}[...] = ...` requires a typed array (use `{var} = array i64 N` or annotate param `{var}:i64[]`)"
+                            ));
+                        };
+                        let arr = IoArg::Var(var.clone());
+                        let idx = idx_arg.clone();
+                        let val = val_arg.clone();
+                        *stmt = IoStmt::ArrSet {
+                            arr,
+                            idx,
+                            val,
+                            elem_size,
+                        };
+                        continue;
+                    }
                 }
-                let _ = resolve_struct_expr(expr, io_name, structs, var_types)?;
+                let _ = resolve_struct_expr(expr, io_name, structs, var_types, arr_types)?;
             }
             IoStmt::If {
                 body, else_body, ..
             } => {
                 let mut b_types = var_types.clone();
-                resolve_struct_stmts(body, io_name, structs, &mut b_types)?;
+                let mut b_arr = arr_types.clone();
+                resolve_struct_stmts(body, io_name, structs, &mut b_types, &mut b_arr)?;
                 let mut e_types = var_types.clone();
-                resolve_struct_stmts(else_body, io_name, structs, &mut e_types)?;
+                let mut e_arr = arr_types.clone();
+                resolve_struct_stmts(else_body, io_name, structs, &mut e_types, &mut e_arr)?;
             }
             IoStmt::While { body, .. }
             | IoStmt::ForRange { body, .. }
             | IoStmt::ForTbl { body, .. } => {
                 let mut b_types = var_types.clone();
-                resolve_struct_stmts(body, io_name, structs, &mut b_types)?;
+                let mut b_arr = arr_types.clone();
+                resolve_struct_stmts(body, io_name, structs, &mut b_types, &mut b_arr)?;
             }
             IoStmt::BufSetI32 { .. }
             | IoStmt::BufSetI64 { .. }
@@ -1235,6 +1346,7 @@ fn resolve_struct_stmts(
             | IoStmt::PtrWriteU8 { .. }
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::ArrSet { .. }
             | IoStmt::Break => {}
         }
     }

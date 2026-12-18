@@ -221,6 +221,7 @@ fn check_io_stmts(
             | IoStmt::PtrWriteU8 { .. }
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::ArrSet { .. }
             | IoStmt::Break => {}
             IoStmt::If {
                 body, else_body, ..
@@ -385,7 +386,22 @@ fn check_io_expr(
         IoExpr::MemEq { .. }
         | IoExpr::MemFind { .. }
         | IoExpr::FmtI64 { .. }
-        | IoExpr::ParseI64 { .. } => {}
+        | IoExpr::ParseI64 { .. }
+        | IoExpr::MemFindU8 { .. }
+        | IoExpr::MemCountU8 { .. }
+        | IoExpr::ArrAlloc { .. }
+        | IoExpr::ArrGet { .. }
+        | IoExpr::ArrLen { .. } => {}
+        IoExpr::MemCountClass { lut, .. } | IoExpr::MemCountRuns { lut, .. } => {
+            let Some(&(len, _)) = const_sigs.get(lut) else {
+                return Err(format!("unknown const LUT `{lut}`"));
+            };
+            if len < 256 {
+                return Err(format!(
+                    "const LUT `{lut}` has {len} entries, but byte-class ops require >= 256 entries"
+                ));
+            }
+        }
         IoExpr::Val(_)
         | IoExpr::Bin { .. }
         | IoExpr::Un { .. }

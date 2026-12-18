@@ -99,6 +99,9 @@ pub struct ModelCheckProof {
     pub invariants_checked: usize,
     pub exhaustive: bool,
     pub elapsed_us: u64,
+    /// Transitions whose `require` guards never succeeded in any reachable state (when `exhaustive`).
+    #[serde(default)]
+    pub dead_transitions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -975,6 +978,7 @@ pub fn model_check(
             invariants_checked: 0,
             exhaustive: true,
             elapsed_us: start.elapsed().as_micros() as u64,
+            dead_transitions: Vec::new(),
         });
     };
     if checked.module.invs.is_empty() || cfg.max_states == 0 {
@@ -984,6 +988,7 @@ pub fn model_check(
             invariants_checked: 0,
             exhaustive: cfg.max_states > 0,
             elapsed_us: start.elapsed().as_micros() as u64,
+            dead_transitions: Vec::new(),
         });
     }
 
@@ -1051,6 +1056,7 @@ pub fn model_check(
     let mut total_transitions = 0usize;
     let mut all_exhaustive = true;
     let mut covered_txs = vec![false; compiled_txs.len()];
+    let mut tx_committed = vec![false; compiled_txs.len()];
     let fns_ref = &checked.module.fns;
 
     for (slice, active_txs, inv_indices) in &groups {
@@ -1071,6 +1077,7 @@ pub fn model_check(
             &consts_map,
             cfg,
             start,
+            &mut tx_committed,
         )?;
         total_states += states;
         total_transitions += fired;
@@ -1088,7 +1095,7 @@ pub fn model_check(
         for (args_idx, args) in tx_domains[tx_idx].iter().enumerate() {
             next.copy_from(&init);
             total_transitions += 1;
-            if let Err(runtime_err) = exec_compiled_tx(
+            match exec_compiled_tx(
                 tx,
                 args,
                 &mut next,
@@ -1096,20 +1103,38 @@ pub fn model_check(
                 &mut slots,
                 |fn_name, fn_args| eval_scalar_fn(fns_ref, &fn_map, &consts_map, fn_name, fn_args, 0),
             ) {
-                return Err(ModelCheckFailure {
-                    invariant: "reg_range_safety".into(),
-                    reason: runtime_err,
-                    trace: vec![TraceStep {
-                        tx: tx.name.clone(),
-                        args: tx_domains[tx_idx][args_idx].clone(),
-                    }],
-                    failing_state: init.format_compact(schema),
-                    states_explored: total_states.max(1),
-                    elapsed_us: start.elapsed().as_micros() as u64,
-                });
+                Ok(outcome) => {
+                    if outcome.committed {
+                        tx_committed[tx_idx] = true;
+                    }
+                }
+                Err(runtime_err) => {
+                    return Err(ModelCheckFailure {
+                        invariant: "reg_range_safety".into(),
+                        reason: runtime_err,
+                        trace: vec![TraceStep {
+                            tx: tx.name.clone(),
+                            args: tx_domains[tx_idx][args_idx].clone(),
+                        }],
+                        failing_state: init.format_compact(schema),
+                        states_explored: total_states.max(1),
+                        elapsed_us: start.elapsed().as_micros() as u64,
+                    });
+                }
             }
         }
     }
+
+    let dead_transitions = if all_exhaustive {
+        compiled_txs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| covered_txs[*i] && !tx_committed[*i])
+            .map(|(_, tx)| tx.name.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(ModelCheckProof {
         states_explored: total_states,
@@ -1117,6 +1142,7 @@ pub fn model_check(
         invariants_checked: checked.module.invs.len(),
         exhaustive: all_exhaustive,
         elapsed_us: start.elapsed().as_micros() as u64,
+        dead_transitions,
     })
 }
 
@@ -1512,6 +1538,7 @@ fn run_coi_bfs(
     consts_map: &HashMap<&str, &[i64]>,
     cfg: ModelCheckConfig,
     start: Instant,
+    tx_committed: &mut [bool],
 ) -> Result<(usize, usize, bool), ModelCheckFailure> {
     if active_txs.is_empty() {
         return Ok((1, 0, true));
@@ -1571,7 +1598,9 @@ fn run_coi_bfs(
                         });
                     }
                     Ok(outcome) if !outcome.committed => continue,
-                    Ok(_) => {}
+                    Ok(_) => {
+                        tx_committed[tx_idx] = true;
+                    }
                 }
 
                 // Project onto COI before checking invariants & deduplicating visited states.

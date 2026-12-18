@@ -72,7 +72,12 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     continue;
                 }
             } else {
-                if !is_assign && matches!(first, "while" | "if" | "for_range" | "for_tbl") {
+                if !is_assign
+                    && matches!(
+                        first,
+                        "while" | "if" | "for" | "for_range" | "for_tbl" | "match"
+                    )
+                {
                     *depth += 1;
                 } else if !is_assign && first == "end" {
                     *depth = depth.saturating_sub(1);

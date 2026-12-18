@@ -138,6 +138,39 @@ pub enum FastExpr {
         ptr: FastArg,
         len: FastArg,
     },
+    MemFindU8 {
+        ptr: FastArg,
+        len: FastArg,
+        byte: FastArg,
+    },
+    MemCountU8 {
+        ptr: FastArg,
+        len: FastArg,
+        byte: FastArg,
+    },
+    MemCountClass {
+        ptr: FastArg,
+        len: FastArg,
+        const_idx: usize,
+    },
+    MemCountRuns {
+        ptr: FastArg,
+        len: FastArg,
+        const_idx: usize,
+        init_in: FastArg,
+    },
+    ArrAlloc {
+        elem_size: u8,
+        len: FastArg,
+    },
+    ArrGet {
+        arr: FastArg,
+        idx: FastArg,
+        elem_size: u8,
+    },
+    ArrLen {
+        arr: FastArg,
+    },
     HotswapPoll,
 }
 
@@ -177,6 +210,12 @@ pub enum FastStmt {
         ptr: FastArg,
         offset: FastArg,
         val: FastArg,
+    },
+    ArrSet {
+        arr: FastArg,
+        idx: FastArg,
+        val: FastArg,
+        elem_size: u8,
     },
     If {
         cond: FastArg,
@@ -418,6 +457,19 @@ impl<'a> SlotCompiler<'a> {
                         ptr: self.resolve_int_arg(ptr)?,
                         offset: self.resolve_int_arg(offset)?,
                         val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::ArrSet {
+                    arr,
+                    idx,
+                    val,
+                    elem_size,
+                } => {
+                    out.push(FastStmt::ArrSet {
+                        arr: self.resolve_int_arg(arr)?,
+                        idx: self.resolve_int_arg(idx)?,
+                        val: self.resolve_int_arg(val)?,
+                        elem_size: *elem_size,
                     });
                 }
                 IoStmt::If {
@@ -723,6 +775,66 @@ impl<'a> SlotCompiler<'a> {
                 ptr: self.resolve_int_arg(ptr)?,
                 len: self.resolve_int_arg(len)?,
             }),
+            IoExpr::MemFindU8 { ptr, len, byte } => Ok(FastExpr::MemFindU8 {
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+                byte: self.resolve_int_arg(byte)?,
+            }),
+            IoExpr::MemCountU8 { ptr, len, byte } => Ok(FastExpr::MemCountU8 {
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+                byte: self.resolve_int_arg(byte)?,
+            }),
+            IoExpr::MemCountClass { ptr, len, lut } => {
+                let const_idx = self
+                    .checked
+                    .module
+                    .consts
+                    .iter()
+                    .position(|c| c.name == *lut)
+                    .ok_or_else(|| RtError::Io(format!("unknown const `{lut}`")))?;
+                Ok(FastExpr::MemCountClass {
+                    ptr: self.resolve_int_arg(ptr)?,
+                    len: self.resolve_int_arg(len)?,
+                    const_idx,
+                })
+            }
+            IoExpr::MemCountRuns {
+                ptr,
+                len,
+                lut,
+                init_in,
+            } => {
+                let const_idx = self
+                    .checked
+                    .module
+                    .consts
+                    .iter()
+                    .position(|c| c.name == *lut)
+                    .ok_or_else(|| RtError::Io(format!("unknown const `{lut}`")))?;
+                Ok(FastExpr::MemCountRuns {
+                    ptr: self.resolve_int_arg(ptr)?,
+                    len: self.resolve_int_arg(len)?,
+                    const_idx,
+                    init_in: self.resolve_int_arg(init_in)?,
+                })
+            }
+            IoExpr::ArrAlloc { elem_size, len } => Ok(FastExpr::ArrAlloc {
+                elem_size: *elem_size,
+                len: self.resolve_int_arg(len)?,
+            }),
+            IoExpr::ArrGet {
+                arr,
+                idx,
+                elem_size,
+            } => Ok(FastExpr::ArrGet {
+                arr: self.resolve_int_arg(arr)?,
+                idx: self.resolve_int_arg(idx)?,
+                elem_size: *elem_size,
+            }),
+            IoExpr::ArrLen { arr } => Ok(FastExpr::ArrLen {
+                arr: self.resolve_int_arg(arr)?,
+            }),
             IoExpr::HotswapPoll => Ok(FastExpr::HotswapPoll),
         }
     }
@@ -792,6 +904,23 @@ impl BufPool {
         self.last_ptr = ptr;
         self.last_idx = idx;
         ptr as i64
+    }
+
+    /// Allocates a zero-initialized bounds-checked typed array with a 16-byte `(len, elem_size)`
+    /// header right before the returned data pointer (`raw + 16`).
+    #[inline]
+    pub fn alloc_array(&mut self, elem_size: usize, len: i64) -> i64 {
+        let count = len.max(0) as usize;
+        let esz = elem_size.max(1);
+        let data_bytes = count.saturating_mul(esz);
+        let mut buf = vec![0u8; 16 + data_bytes.max(1)].into_boxed_slice();
+        buf[0..8].copy_from_slice(&(count as i64).to_le_bytes());
+        buf[8..16].copy_from_slice(&(esz as i64).to_le_bytes());
+        let data_ptr = buf.as_ptr() as usize + 16;
+        let idx = self.buffers.len();
+        self.buffers.push(buf);
+        self.ptr_to_idx.insert(data_ptr, idx);
+        data_ptr as i64
     }
 
     #[inline]
@@ -914,7 +1043,8 @@ impl BufPool {
         }
         let ret_ptr = returned_val as usize;
         for b in &self.buffers[mark..] {
-            if b.as_ptr() as usize == ret_ptr {
+            let p = b.as_ptr() as usize;
+            if p == ret_ptr || p + 16 == ret_ptr {
                 return;
             }
         }
@@ -922,7 +1052,8 @@ impl BufPool {
             if let Some(b) = self.buffers.pop() {
                 let p = b.as_ptr() as usize;
                 self.ptr_to_idx.remove(&p);
-                if self.last_ptr == p {
+                self.ptr_to_idx.remove(&(p + 16));
+                if self.last_ptr == p || self.last_ptr == p + 16 {
                     self.last_ptr = 0;
                     self.last_idx = usize::MAX;
                 }

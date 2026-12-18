@@ -109,6 +109,16 @@ def main() -> int:
         f_many.write_bytes(b"\n".join(many) + b"\n")
         f_bin = tmp / "binary.dat"
         f_bin.write_bytes(b"abc\x00def\nNEEDLE\x00tail\nNEEDLE line\n")
+        f_empty = tmp / "empty.txt"
+        f_empty.write_bytes(b"")
+        f_crlf = tmp / "crlf.txt"
+        f_crlf.write_bytes(b"foo\r\nbar\r\nFOO\r\n")
+        f_space = tmp / "file with spaces.txt"
+        f_space.write_bytes(b"foo\nbar\n")
+        f_dashname = tmp / "-dashfile.txt"
+        f_dashname.write_bytes(b"foo\nbar\n")
+        f_special = tmp / "special.txt"
+        f_special.write_bytes(b"a.c\naXc\n.*[]\nfoo_bar\nfoo-bar\n")
 
         # (description, args, input_bytes_or_None)
         cases: list[tuple[str, list[str], bytes | None]] = [
@@ -200,8 +210,113 @@ def main() -> int:
             ("simple regex range class", ["-E", "-c", "a[b-d]+z"], b"abz\nabcbdz\naez\n"),
             ("simple regex digits+", ["-E", "-c", "a[0-9]+z"], b"a1z\na12z\naXz\n"),
             ("simple regex prefix+suffix -n", ["-E", "-n", "tx [A-Z_]+"], b"tx FOO\nnope\ntx _BAR\n"),
+            # Oracle expansion: regex syntax, edge flags, contexts, recursive/error semantics.
+            ("empty pattern matches all", [""], b"a\nb\n\n"),
+            ("empty pattern fixed", ["-F", ""], b"a\nb\n"),
+            ("invert empty pattern", ["-v", ""], b"a\nb\n"),
+            ("empty file -c", ["-c", "x", str(f_empty)]),
+            ("empty file -L", ["-L", "x", str(f_empty)]),
+            ("empty file -l", ["-l", "x", str(f_empty)]),
+            ("empty file -q", ["-q", "x", str(f_empty)]),
+            ("BRE anchor start", ["^foo"], b"foo\nbarfoo\nfoo bar\n"),
+            ("BRE anchor end", ["bar$"], b"bar\nbarx\nxbar\n"),
+            ("BRE dot", ["a.c"], b"abc\naXc\na\nc\n"),
+            ("BRE star", ["ab*c"], b"ac\nabc\nabbbc\naxc\n"),
+            ("BRE bracket class", ["[a-c]"], b"a\nb\nc\nd\n"),
+            ("BRE negated class", ["[^a-c]"], b"a\nb\nd\nz\n"),
+            ("BRE escaped group", ["\\(foo\\)"], b"foo\nfoobar\nbar\n"),
+            ("ERE alternation", ["-E", "foo|bar"], b"foo\nbar\nbaz\n"),
+            ("ERE grouped alternation", ["-E", "(foo|bar)baz"], b"foobaz\nbarbaz\nbaz\n"),
+            ("ERE interval", ["-E", "a{2,3}"], b"a\naa\naaa\naaaa\n"),
+            ("ERE class range+", ["-E", "[a-c]+"], b"abc\nxyz\nab\n"),
+            ("ERE dot star", ["-E", "a.*z"], b"az\nabcz\naxyz\n"),
+            ("ERE optional", ["-E", "colou?r"], b"color\ncolour\ncolouur\n"),
+            ("empty line regex", ["^$"], b"a\n\nb\n"),
+            ("only-matching multiple spans", ["-o", "-E", "[0-9]+"], b"a12b345c6\n"),
+            ("only-matching overlapping patterns", ["-o", "-e", "ab", "-e", "bc"], b"abcabc\n"),
+            ("only-matching invert", ["-vo", "a"], b"a\nb\nc\n"),
+            ("only-matching fixed", ["-oF", "a.c"], b"a.c aXc a.c\n"),
+            ("only-matching case-insensitive", ["-oi", "foo"], b"FOO foo FoO\n"),
+            ("only-matching word", ["-ow", "foo"], b"foo foo\n"),
+            ("only-matching line regexp", ["-ox", "foo"], b"foo\nfoo bar\n"),
+            ("word regexp underscore boundary", ["-w", "foo"], b"foo\nfoo_bar\nbar-foo\n"),
+            ("word regexp case-insensitive", ["-iw", "foo"], b"FOO\nfoobar\nbar foo\n"),
+            ("line regexp case-insensitive", ["-ix", "foo"], b"FOO\nfoo bar\nfoo\n"),
+            ("line regexp fixed", ["-Fx", "a.c"], b"a.c\naXc\n"),
+            ("count invert", ["-cv", "foo"], b"foo\nbar\nFOO\n"),
+            ("files-without-match invert", ["-Lv", "foo", str(f_alpha), str(f_no_match)]),
+            ("line-number invert", ["-nv", "foo"], b"foo\nbar\nFOO\n"),
+            ("count with line-number", ["-cn", "foo"], b"foo\nbar\nfoo\n"),
+            ("max-count invert", ["-m", "1", "-v", "foo"], b"foo\nbar\nbaz\n"),
+            ("max-count with count", ["-c", "-m", "2", "foo"], b"foo\nfoo\nfoo\n"),
+            ("max-count attached", ["-m2", "foo"], b"foo\nfoo\nfoo\n"),
+            ("max-count long space", ["--max-count", "2", "foo"], b"foo\nfoo\nfoo\n"),
+            ("max-count multiple files", ["-m", "1", "foo", str(f_long), str(f_alpha)]),
+            ("max-count larger than matches", ["-m", "10", "foo"], b"foo\nbar\nfoo\n"),
+            ("context zero after", ["-A", "0", "c", str(f_ctx)]),
+            ("context zero before", ["-B", "0", "c", str(f_ctx)]),
+            ("context zero both", ["-C", "0", "c", str(f_ctx)]),
+            ("context attached -A1", ["-A1", "c", str(f_ctx)]),
+            ("context attached -B1", ["-B1", "c", str(f_ctx)]),
+            ("context attached -C1", ["-C1", "c", str(f_ctx)]),
+            ("context 2 groups", ["-A", "2", "-B", "2", "-e", "a", "-e", "g", str(f_groups)]),
+            ("context invert", ["-C", "1", "-v", "c", str(f_ctx)]),
+            ("context with -H", ["-C", "1", "-H", "c", str(f_ctx)]),
+            ("context with -h", ["-C", "1", "-h", "b", str(f_ctx), str(f_groups)]),
+            ("context max-count", ["-m", "1", "-A", "1", "c", str(f_ctx)]),
+            ("multiple -e fixed", ["-F", "-e", "a.c", "-e", "foo_bar", str(f_special)]),
+            ("multiple -e invert", ["-v", "-e", "foo", "-e", "baz"], b"foo\nbar\nbaz\nqux\n"),
+            ("multiple -e word", ["-w", "-e", "foo", "-e", "bar"], b"foo bar foobar\n"),
+            ("multiple -e line regexp", ["-x", "-e", "foo", "-e", "bar"], b"foo\nbar\nfoo bar\n"),
+            ("multiple -e only matching", ["-o", "-e", "a", "-e", "b"], b"abba\n"),
+            ("fixed metachars literal", ["-F", ".*[]"], b".*[]\n.*\n[]\n"),
+            ("fixed special chars count", ["-F", "-c", "a.c", str(f_special)]),
+            ("fixed case-insensitive all letters", ["-F", "-i", "foo"], b"FOO\nfoo\nFoO\nbar\n"),
+            ("fixed case-insensitive punctuation", ["-F", "-i", "a.c"], b"A.C\na.c\naXc\n"),
+            ("simple regex multiple prefix same line", ["-E", "-c", "foo[0-9]+bar"], b"foo1x foo2bar foo3bar\nfoo1bar foo2bar\n"),
+            ("simple regex partial suffix", ["-E", "-c", "ERROR worker-[0-9]+ timeout"], b"ERROR worker- timeout\nERROR worker-12 timeout\nERROR worker-12 timeoutx\nERROR worker-1 timeout\n"),
+            ("simple regex prefix mid-line", ["-E", "-c", "tx [A-Z_]+"], b"x tx FOO tx BAR\ntx _\nnotx A\n"),
+            ("simple regex list fallback", ["-E", "-l", "tx [A-Z_]+", str(f_ctx), str(f_groups)]),
+            ("simple regex quiet fallback", ["-E", "-q", "tx [A-Z_]+"], b"nope\ntx FOO\n"),
+            ("stdin dash with -H", ["-H", "foo", "-"], b"foo\nbar\n"),
+            ("stdin dash multi files", ["foo", str(f_alpha), "-"], b"foo\n"),
+            ("stdin -l", ["-l", "foo"], b"foo\n"),
+            ("stdin -L", ["-L", "foo"], b"bar\n"),
+            ("crlf line match", ["foo", str(f_crlf)]),
+            ("crlf line regexp", ["-x", "foo", str(f_crlf)]),
+            ("file with spaces", ["foo", str(f_space)]),
+            ("file named dash after --", ["--", "foo", str(f_dashname)]),
+            ("recursive -L", ["-r", "-L", "needle", str(rec_dir)]),
+            ("recursive -c", ["-r", "-c", "needle", str(rec_dir)]),
+            ("recursive -h", ["-r", "-h", "needle", str(rec_dir)]),
+            ("recursive -H", ["-r", "-H", "needle", str(rec_dir)]),
+            ("recursive -q", ["-r", "-q", "needle", str(rec_dir)]),
+            ("recursive on file arg", ["-r", "foo", str(f_alpha)]),
+            ("recursive multiple -e", ["-r", "-e", "needle", "-e", "nothing", str(rec_dir)]),
+            ("missing-file then match", ["foo", str(tmp / "missing_a"), str(f_alpha)]),
+            ("missing-file then no match", ["zzz", str(tmp / "missing_b"), str(f_no_match)]),
+            ("quiet missing then match", ["-q", "foo", str(tmp / "missing_c"), str(f_alpha)]),
+            ("quiet missing then no match", ["-q", "zzz", str(tmp / "missing_d"), str(f_no_match)]),
+            ("silent multiple missing", ["-s", "foo", str(tmp / "missing_e"), str(tmp / "missing_f")]),
+            ("invalid option short", ["-Q", "foo"], b"foo\n"),
+            ("invalid option long", ["--definitely-not-an-option", "foo"], b"foo\n"),
+            ("missing -e arg", ["-e"]),
+            ("missing -m arg", ["-m"]),
+            ("missing --max-count arg", ["--max-count"]),
+            ("fixed invalid regex literal", ["-F", "[", str(f_alpha)]),
+            ("invalid regex with valid -e", ["-E", "-e", "[", "-e", "foo", str(f_alpha)]),
+            ("count binary fixed NUL", ["-F", "-c", "NEEDLE", str(f_bin)]),
+            ("list binary fixed NUL", ["-F", "-l", "NEEDLE", str(f_bin)]),
+            ("no-match binary fixed NUL", ["-F", "-c", "MISSING", str(f_bin)]),
+            ("long fixed strings + count", ["--fixed-strings", "--count", "foo", str(f_alpha)]),
+            ("long invert + line-number", ["--invert-match", "--line-number", "foo", str(f_alpha)]),
+            ("long only matching + ignore case", ["--only-matching", "--ignore-case", "FOO", str(f_alpha)]),
+            ("long word + line regexp", ["--word-regexp", "--line-regexp", "foo", str(f_alpha)]),
+            ("long recursive + files-with-matches", ["--recursive", "--files-with-matches", "needle", str(rec_dir)]),
+            ("long recursive + count", ["--recursive", "--count", "needle", str(rec_dir)]),
         ]
 
+        failures = []
         for case in cases:
             desc, args = case[0], case[1]
             input_bytes = case[2] if len(case) > 2 else None
@@ -213,11 +328,15 @@ def main() -> int:
                 and bool(g.stderr) == bool(u.stderr)
             )
             if not ok:
+                failures.append((desc, args, g, u))
+        if failures:
+            for desc, args, g, u in failures:
                 print(f"FAIL: {desc}", file=sys.stderr)
                 print(f"  args: {args!r}", file=sys.stderr)
                 print(f"  grep  rc={g.returncode} stdout={g.stdout!r} stderr={g.stderr!r}", file=sys.stderr)
                 print(f"  ultra rc={u.returncode} stdout={u.stdout!r} stderr={u.stderr!r}", file=sys.stderr)
-                return 1
+            print(f"{len(failures)} failures", file=sys.stderr)
+            return 1
 
         # Color semantics per spec (BSD grep adds extra EL sequences, so check
         # the exact requested wrap bytes directly rather than diffing it).
@@ -234,6 +353,7 @@ def main() -> int:
             ),
             (["--color=never", "foo"], b"foo\n", b"foo\n"),
             (["--color=auto", "foo"], b"foo\n", b"foo\n"),
+            (["--color=always", "-C", "1", "c"], b"a\nb\nc\nd\ne\n", b"b\n\x1b[01;31mc\x1b[m\nd\n"),
         ]
         for args, inp, expected in color_cases:
             u = run([str(bin_path), *args], input_bytes=inp)

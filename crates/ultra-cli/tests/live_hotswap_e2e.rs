@@ -1364,3 +1364,202 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v06_simd_arrays_match_and_dead_tx_native_vm_and_aot() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v06_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Build 3 distinct 256-entry LUTs exercising all 3 ARM64 NEON vqtbl4q_u8 dispatch paths:
+    //    - WS_LUT (hi_zero: only entries < 64 are 1)
+    //    - WORD_LUT (hi_one: entries >= 64 are all 1)
+    //    - VOWEL_LUT (general 4-bank: 1s across 0..255)
+    let mut ws = [0i64; 256];
+    for &b in &[9usize, 10, 11, 12, 13, 32] {
+        ws[b] = 1;
+    }
+    let mut word = [1i64; 256];
+    for &b in &[9usize, 10, 11, 12, 13, 32] {
+        word[b] = 0;
+    }
+    let mut vowel = [0i64; 256];
+    for &b in b"aeiouAEIOU" {
+        vowel[b as usize] = 1;
+    }
+    vowel[200] = 1;
+    let fmt_lut = |arr: &[i64; 256]| {
+        arr.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let src = format!(
+        r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext puts (s:str) -> i32
+
+state M
+reg x 0..10 0
+inv ok expr (reg_get x) <= 10
+
+tx INC ()
+v = reg_get x
+guard v < 10
+reg_set x (v + 1)
+
+tx DEAD_NEVER ()
+v = reg_get x
+guard v > 20
+reg_set x 0
+
+const WS_LUT = [{ws}]
+const WORD_LUT = [{word}]
+const VOWEL_LUT = [{vowel}]
+
+io make_arr (n)
+  a = array i64 n
+  for i 0 n
+    a[i] = i * 3 + 1
+  end
+  a
+
+io sum_arr (xs:i64[])
+  n = arr_len xs
+  s = 0
+  for i 0 n
+    xs[i] += 1; s += xs[i]
+  end
+  # Out-of-bounds reads must safely return 0 and writes must be no-ops!
+  xs[-1] = 999; xs[n] = 999
+  s + xs[-1] + xs[n]
+
+io classify (k)
+  match k
+    0 | 1 => 10
+    2 => 20
+    3 | 4 | 5 =>
+      r = k * 10
+      r
+    _ => -1
+  end
+
+io main ()
+  # 1. Bounds-checked typed arrays across call boundaries (return + typed param)
+  arr = make_arr 5
+  s = sum_arr arr
+  # (1+1)+(4+1)+(7+1)+(10+1)+(13+1) = 2+5+8+11+14 = 40
+  b8 = array u8 100
+  b8[0] = 65; b8[99] = 90; b8[100] = 77
+  ok_arr = (s == 40) && (arr_len arr == 5) && (b8[0] == 65) && (b8[99] == 90) && (b8[100] == 0)
+
+  # 2. Match + multi-pattern + wildcard + `;` separator
+  ok_match = (classify 0 == 10) && (classify 1 == 10) && (classify 2 == 20) && (classify 4 == 40) && (classify 99 == -1)
+
+  # 3. SIMD byte-stream algebra across >64B buffer (exercises NEON 64B & 16B + tail)
+  buf = array u8 200
+  pos = 0
+  for r 0 18
+    buf[pos] = 'a'; buf[pos + 1] = 'l'; buf[pos + 2] = 'p'; buf[pos + 3] = 'h'; buf[pos + 4] = 'a'
+    buf[pos + 5] = ' '; buf[pos + 6] = 'b'; buf[pos + 7] = 'e'; buf[pos + 8] = 't'; buf[pos + 9] = 'a'
+    buf[pos + 10] = 10
+    pos += 11
+  end
+  buf[198] = 'x'; buf[199] = 200
+
+  nl_pos = mem_find_u8 buf 200 10
+  nl_cnt = mem_count_u8 buf 200 10
+  ws_cnt = mem_count_class buf 200 WS_LUT
+  non_ws = mem_count_class buf 200 WORD_LUT
+  vow_cnt = mem_count_class buf 200 VOWEL_LUT
+  # Stream mem_count_runs in 2 chunks split mid-word (at byte 3!)
+  r1 = mem_count_runs buf 3 WORD_LUT 0
+  r2 = mem_count_runs (buf + 3) 197 WORD_LUT (r1 & 1)
+  words_stream = (r1 >> 1) + (r2 >> 1)
+  words_full = (mem_count_runs buf 200 WORD_LUT 0) >> 1
+
+  # Expected: nl_pos=10, nl_cnt=18, ws_cnt=36, non_ws=164, vow_cnt=18*4+1=73, words=37
+  ok_simd = (nl_pos == 10) && (nl_cnt == 18) && (ws_cnt == 36) && (non_ws == 164) && (vow_cnt == 73) && (words_stream == 37) && (words_full == 37)
+
+  if ok_arr && ok_match && ok_simd
+    puts "V06_ALL_OK"
+    0
+  else
+    puts "V06_FAIL"
+    1
+  end
+"#,
+        ws = fmt_lut(&ws),
+        word = fmt_lut(&word),
+        vowel = fmt_lut(&vowel),
+    );
+
+    let p = tmp.join("v06.ultra");
+    std::fs::write(&p, &src).unwrap();
+
+    // 1. Check: must verify exhaustively AND detect provably dead transition `DEAD_NEVER`!
+    let chk = Command::new(bin)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success()
+            && chk_out.contains("exhaustive:true")
+            && chk_out.contains("dead_tx:[DEAD_NEVER]"),
+        "expected exhaustive + dead_tx:[DEAD_NEVER], got:\nstdout={chk_out}\nstderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. Run via JIT (`ultra run`)
+    let r_jit = Command::new(bin)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        r_jit.status.success() && String::from_utf8_lossy(&r_jit.stdout).contains("V06_ALL_OK"),
+        "JIT run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_jit.stdout),
+        String::from_utf8_lossy(&r_jit.stderr)
+    );
+
+    // 3. Build pure AOT Mach-O/ELF binary (`ultra build`) + execute + `ultra pull` roundtrip!
+    let exe = tmp.join("v06_aot");
+    let bld = Command::new(bin)
+        .args(["build", p.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed:\nstdout={bld_out}\nstderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let r_aot = Command::new(&exe).output().unwrap();
+    assert!(
+        r_aot.status.success() && String::from_utf8_lossy(&r_aot.stdout).contains("V06_ALL_OK"),
+        "AOT run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_aot.stdout),
+        String::from_utf8_lossy(&r_aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
