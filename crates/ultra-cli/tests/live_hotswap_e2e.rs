@@ -6298,3 +6298,248 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v041_inline_push_promotion_and_clear() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v041_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Create a >= 64 KiB file so `file_read` returns a read-only mmap UltraBytes (`is_mmap == 1`).
+    let mmap_path = tmp.join("ro_mmap.bin");
+    let mut mmap_bytes = vec![65u8; 70_000];
+    mmap_bytes[69_999] = 90;
+    std::fs::write(&mmap_path, &mmap_bytes).unwrap();
+    let mmap_path_str = mmap_path.to_str().unwrap();
+
+    let src = format!(
+        r#"io copy_shift (b:bytes, out:bytes)
+  n = bytes_len b
+  i = 0
+  while i < n
+    c = b[i]
+    bytes_push_u8 out ((c + 1) & 255)
+    i += 1
+  end
+  bytes_len out
+
+io push_early_break ()
+  b = bytes_new 8
+  for i 0 1000
+    bytes_push_u8 b (i & 255)
+    if i == 123
+      break
+    end
+  end
+  ok = (bytes_len b == 124) && (b[0] == 0) && (b[123] == 123)
+  ok
+
+io push_early_return (early)
+  b = bytes_new 8
+  for i 0 1000
+    bytes_push_u8 b (i & 255)
+    if i == 123
+      if early != 0
+        return (bytes_len b * 1000 + b[123])
+      end
+      break
+    end
+  end
+  bytes_len b * 1000 + b[123]
+
+io main ()
+  ok = 1
+
+  # 1. bytes_push_u8 grow from 16 -> 50k
+  b = bytes_new 16
+  for i 0 50000
+    bytes_push_u8 b ((i * 7 + 3) & 255)
+  end
+  ok = ok && (bytes_len b == 50000)
+  for i 0 50000
+    if b[i] != ((i * 7 + 3) & 255)
+      ok = 0
+    end
+  end
+
+  # 2. bytes_push_u8 & bytes_clear on NULL handle
+  z = 0
+  bytes_push_u8 z 65
+  for i 0 32
+    bytes_push_u8 z (i & 255)
+  end
+  bytes_clear z
+  ok = ok && (bytes_len z == 0)
+
+  # 3. Read-only mmap + bytes_clear + re-push (and direct push on fresh mmap)
+  m = file_read "{mmap_path_str}"
+  ok = ok && (bytes_len m == 70000) && (m[0] == 65) && (m[69999] == 90)
+  bytes_clear m
+  ok = ok && (bytes_len m == 0)
+  for i 0 1024
+    bytes_push_u8 m ((i * 5 + 1) & 255)
+  end
+  ok = ok && (bytes_len m == 1024)
+  for i 0 1024
+    if m[i] != ((i * 5 + 1) & 255)
+      ok = 0
+    end
+  end
+
+  m2 = file_read "{mmap_path_str}"
+  for i 0 100
+    bytes_push_u8 m2 (i & 255)
+  end
+  ok = ok && (bytes_len m2 == 70100) && (m2[0] == 65) && (m2[69999] == 90) && (m2[70000] == 0) && (m2[70099] == 99)
+
+  # 4. Self-alias out == b (must not read stale data ptr across realloc)
+  a = bytes_new 8
+  for i 0 128
+    bytes_push_u8 a (i & 255)
+  end
+  dst = bytes_new 8
+  l_distinct = copy_shift a dst
+  l_self = copy_shift a a
+  ok = ok && (l_distinct == 128) && (l_self == 256)
+  for i 0 128
+    if (dst[i] != ((i + 1) & 255)) || (a[i] != (i & 255)) || (a[128 + i] != ((i + 1) & 255))
+      ok = 0
+    end
+  end
+
+  # 5. Early break and early return write-back from promoted push loops
+  eb = push_early_break
+  ok = ok && (eb == 1)
+  er1 = push_early_return 1
+  er0 = push_early_return 0
+  ok = ok && (er1 == 124123)
+  ok = ok && (er0 == 124123)
+
+  # 6. vec_push grow -> 20k, NULL, vec_clear + re-push
+  v = vec_new 8
+  for i 0 20000
+    vec_push v (i * 3 - 7)
+  end
+  ok = ok && (vec_len v == 20000)
+  for i 0 20000
+    if v[i] != (i * 3 - 7)
+      ok = 0
+    end
+  end
+
+  vz = 0
+  vec_push vz 42
+  for i 0 32
+    vec_push vz i
+  end
+  vec_clear vz
+  ok = ok && (vec_len vz == 0)
+
+  vec_clear v
+  ok = ok && (vec_len v == 0)
+  for i 0 5000
+    vec_push v (i * 11 + 5)
+  end
+  ok = ok && (vec_len v == 5000)
+  for i 0 5000
+    if v[i] != (i * 11 + 5)
+      ok = 0
+    end
+  end
+
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#
+    );
+
+    let app_path = tmp.join("v041_app.ultra");
+    let exe_path = tmp.join("v041_bin");
+    std::fs::write(&app_path, &src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+
+    // 1. `ultra check` (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v041 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "v041 JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v041 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "v041 AOT run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v041_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v041 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v041 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "v041 pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

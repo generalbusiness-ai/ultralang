@@ -1,10 +1,35 @@
-# UltraWC drop-in macOS/POSIX `wc` CLI — idiomatic UltraLang v0.8!
-# Zero raw malloc/free/fopen/fread/strlen, single-syscall `bytes` output, `file_read`, NEON SIMD!
+# UltraWC drop-in macOS/POSIX `wc` CLI — 100% parity with `/usr/bin/wc`!
+# Zero externs (`ext:0`), `file_read`/`path_stat`/`env_get`, single-syscall `bytes` output, NEON SIMD!
 
-io wc_err_open (ptr, len)
-  b = bytes_new 128
+io wc_err_path (ptr, len)
+  b = bytes_new 160
   bytes_push b "wc: "; bytes_push b ptr len
-  bytes_push b ": open: No such file or directory\n"
+  pst = path_stat ptr len
+  if pst == -2
+    bytes_push b ": read: Is a directory\n"
+  elif pst == -1
+    bytes_push b ": open: No such file or directory\n"
+  elif pst >= 0
+    bytes_push b ": open: Permission denied\n"
+  else
+    dl = dir_list ptr len
+    if dl != 0
+      bytes_push b ": read: Is a directory\n"
+    else
+      bytes_push b ": open: No such file or directory\n"
+    end
+  end
+  io_write 2 (bytes_ptr b) (bytes_len b)
+
+io wc_err_eilseq (ptr, len)
+  b = bytes_new 160
+  bytes_push b "wc: "
+  if len > 0
+    bytes_push b ptr len
+  else
+    bytes_push b "stdin"
+  end
+  bytes_push b ": Illegal byte sequence\n"
   io_write 2 (bytes_ptr b) (bytes_len b)
 
 io wc_err_opt (ch)
@@ -12,6 +37,42 @@ io wc_err_opt (ch)
   bytes_push b "wc: illegal option -- "; bytes_push_u8 b ch
   bytes_push b "\nusage: wc [-Lclmw] [file ...]\n"
   io_write 2 (bytes_ptr b) (bytes_len b)
+
+io wc_str_has_utf8 (p, n) -> i64
+  if n < 5
+    return 0
+  end
+  lim = n - 4
+  i = 0
+  while i < lim
+    c0 = ptr_read_u8 p i
+    if c0 == 'U' || c0 == 'u'
+      c1 = ptr_read_u8 p (i + 1)
+      c2 = ptr_read_u8 p (i + 2)
+      c3 = ptr_read_u8 p (i + 3)
+      c4 = ptr_read_u8 p (i + 4)
+      if (c1 == 'T' || c1 == 't') && (c2 == 'F' || c2 == 'f') && c3 == '-' && c4 == '8'
+        return 1
+      end
+    end
+    i += 1
+  end
+  0
+
+io wc_detect_utf8_locale () -> i64
+  v = env_get "LC_ALL"
+  if v != 0 && (bytes_len v) > 0
+    return wc_str_has_utf8 (bytes_ptr v) (bytes_len v)
+  end
+  v = env_get "LC_CTYPE"
+  if v != 0 && (bytes_len v) > 0
+    return wc_str_has_utf8 (bytes_ptr v) (bytes_len v)
+  end
+  v = env_get "LANG"
+  if v != 0 && (bytes_len v) > 0
+    return wc_str_has_utf8 (bytes_ptr v) (bytes_len v)
+  end
+  0
 
 io wc_push_num (out, n)
   tmp = array u8 32
@@ -46,17 +107,18 @@ io wc_emit (res:WcState, cfg:WcCfg, label_ptr, label_len)
   bytes_push_u8 out '\n'
   io_write 1 (bytes_ptr out) (bytes_len out)
 
-io wc_dispatch_chunk (chunk, got, st:WcState, mode)
+io wc_dispatch_chunk (chunk, got, st:WcState, cfg:WcCfg)
+  mode = cfg.mode
   match mode
     0 => st.bytes += got
     1 => wc_scan_lines_chunk chunk got st
-    2 => wc_scan_lwc_chunk chunk got st
-    3 => wc_scan_utf8_chunk chunk got st
-    _ => wc_scan_maxline_chunk chunk got st
+    2 => wc_scan_lwc_chunk chunk got st cfg.do_l cfg.utf8_loc
+    3 => wc_scan_maxline_chunk chunk got st cfg.do_w cfg.utf8_loc
+    _ => wc_scan_utf8_chunk chunk got st cfg.do_l cfg.do_w cfg.do_L
   end
 
-# Reads entire file into frame-reclaimed `bytes` buffer & scans in one contiguous NEON pass!
-io wc_scan_path (fpth, flen, st:WcState, mode) -> i64
+# Reads entire file into frame-reclaimed `bytes` buffer (`mmap` >= 64KB) & scans in one contiguous NEON pass!
+io wc_scan_path (fpth, flen, st:WcState, cfg:WcCfg) -> i64
   data = file_read fpth flen
   if data == 0
     0
@@ -64,22 +126,34 @@ io wc_scan_path (fpth, flen, st:WcState, mode) -> i64
     wc_state_init st
     sz = bytes_len data
     if sz > 0
-      wc_dispatch_chunk (bytes_ptr data) sz st mode
+      if cfg.mode == 0
+        st.bytes = sz
+      else
+        wc_dispatch_chunk (bytes_ptr data) sz st cfg
+      end
     end
-    wc_state_finish st
+    use_utf8_m = 0
+    if cfg.mode == 4
+      use_utf8_m = 1
+    end
+    wc_state_finish st use_utf8_m
     1
   end
 
-io wc_scan_fd (fd, chunk, st:WcState, mode)
+io wc_scan_fd (fd, chunk, st:WcState, cfg:WcCfg)
   wc_state_init st
   got = 1
   while got > 0
     got = io_read fd chunk 262144
     if got > 0
-      wc_dispatch_chunk chunk got st mode
+      wc_dispatch_chunk chunk got st cfg
     end
   end
-  wc_state_finish st
+  use_utf8_m = 0
+  if cfg.mode == 4
+    use_utf8_m = 1
+  end
+  wc_state_finish st use_utf8_m
 
 io wc_accum (tot:WcState, st:WcState)
   tot.lines += st.lines; tot.words += st.words; tot.bytes += st.bytes; tot.chars += st.chars
@@ -90,6 +164,8 @@ io wc_accum (tot:WcState, st:WcState)
 io wc_cli_main ()
   n = arg_count
   cfg = alloc WcCfg
+  cfg.do_l = 0; cfg.do_w = 0; cfg.do_c = 0; cfg.do_m = 0; cfg.do_L = 0
+  cfg.utf8_loc = io_call wc_detect_utf8_locale
   any_flag = 0; end_opts = 0; parse_ok = 1
   files = array i64 (n + 1)
   fcount = 0
@@ -134,44 +210,45 @@ io wc_cli_main ()
     if any_flag == 0
       cfg.do_l = 1; cfg.do_w = 1; cfg.do_c = 1
     end
-    mode = 4
-    if cfg.do_L == 0
-      if cfg.do_m != 0
-        mode = 3
-      elif cfg.do_w == 0 && cfg.do_l == 0
-        mode = 0
-      elif cfg.do_w == 0
-        mode = 1
-      else
-        mode = 2
-      end
+    mode = 0
+    if cfg.do_m != 0 && cfg.utf8_loc != 0
+      mode = 4
+    elif cfg.do_L != 0
+      mode = 3
+    elif cfg.do_w != 0
+      mode = 2
+    elif cfg.do_l != 0
+      mode = 1
+    else
+      mode = 0
     end
     cfg.mode = mode
 
     chunk = array u8 262144
     st = alloc WcState; tot = alloc WcState
+    wc_state_init tot
     had_err = 0
 
     if fcount == 0
-      wc_scan_fd 0 chunk st mode
+      wc_scan_fd 0 chunk st cfg
+      if st.had_eilseq != 0
+        wc_err_eilseq 0 0
+      end
       wc_emit st cfg 0 0
     else
       for k 0 fcount
         idx = files[k]
         fpth = arg_ptr idx; flen = arg_len idx
-        if flen == 1 && (ptr_read_u8 fpth 0) == '-'
-          wc_scan_fd 0 chunk st mode
-          wc_accum tot st
-          wc_emit st cfg 0 0
+        ok = wc_scan_path fpth flen st cfg
+        if ok == 0
+          wc_err_path fpth flen; had_err = 1; SET_ERROR
         else
-          ok = wc_scan_path fpth flen st mode
-          if ok == 0
-            wc_err_open fpth flen; had_err = 1; SET_ERROR
-          else
-            INC_FILES
-            wc_accum tot st
-            wc_emit st cfg fpth flen
+          INC_FILES
+          if st.had_eilseq != 0
+            wc_err_eilseq fpth flen
           end
+          wc_accum tot st
+          wc_emit st cfg fpth flen
         end
       end
       if fcount > 1
