@@ -171,6 +171,54 @@ pub enum FastExpr {
     ArrLen {
         arr: FastArg,
     },
+    MemFindClass {
+        ptr: FastArg,
+        len: FastArg,
+        const_idx: usize,
+    },
+    MemHash {
+        ptr: FastArg,
+        len: FastArg,
+    },
+    BytesNew {
+        cap: FastArg,
+    },
+    BytesPtr {
+        buf: FastArg,
+    },
+    BytesLen {
+        buf: FastArg,
+    },
+    MapNew,
+    MapGetPtr {
+        map: FastArg,
+        kptr: FastArg,
+        klen: FastArg,
+    },
+    MapGetLen {
+        map: FastArg,
+        kptr: FastArg,
+        klen: FastArg,
+    },
+    MapGetI64 {
+        map: FastArg,
+        kptr: FastArg,
+        klen: FastArg,
+        default: FastArg,
+    },
+    MapHas {
+        map: FastArg,
+        kptr: FastArg,
+        klen: FastArg,
+    },
+    MapDel {
+        map: FastArg,
+        kptr: FastArg,
+        klen: FastArg,
+    },
+    MapLen {
+        map: FastArg,
+    },
     HotswapPoll,
 }
 
@@ -216,6 +264,48 @@ pub enum FastStmt {
         idx: FastArg,
         val: FastArg,
         elem_size: u8,
+    },
+    MemCopy {
+        dst: FastArg,
+        src: FastArg,
+        len: FastArg,
+    },
+    MemSet {
+        dst: FastArg,
+        byte: FastArg,
+        len: FastArg,
+    },
+    BytesPush {
+        buf: FastArg,
+        ptr: FastArg,
+        len: FastArg,
+    },
+    BytesPushU8 {
+        buf: FastArg,
+        byte: FastArg,
+    },
+    BytesPushI64 {
+        buf: FastArg,
+        val: FastArg,
+    },
+    BytesClear {
+        buf: FastArg,
+    },
+    MapSet {
+        map: FastArg,
+        kptr: FastArg,
+        klen: FastArg,
+        vptr: FastArg,
+        vlen: FastArg,
+    },
+    MapSetI64 {
+        map: FastArg,
+        kptr: FastArg,
+        klen: FastArg,
+        val: FastArg,
+    },
+    MapClear {
+        map: FastArg,
     },
     If {
         cond: FastArg,
@@ -470,6 +560,77 @@ impl<'a> SlotCompiler<'a> {
                         idx: self.resolve_int_arg(idx)?,
                         val: self.resolve_int_arg(val)?,
                         elem_size: *elem_size,
+                    });
+                }
+                IoStmt::MemCopy { dst, src, len } => {
+                    out.push(FastStmt::MemCopy {
+                        dst: self.resolve_int_arg(dst)?,
+                        src: self.resolve_int_arg(src)?,
+                        len: self.resolve_int_arg(len)?,
+                    });
+                }
+                IoStmt::MemSet { dst, byte, len } => {
+                    out.push(FastStmt::MemSet {
+                        dst: self.resolve_int_arg(dst)?,
+                        byte: self.resolve_int_arg(byte)?,
+                        len: self.resolve_int_arg(len)?,
+                    });
+                }
+                IoStmt::BytesPush { buf, ptr, len } => {
+                    out.push(FastStmt::BytesPush {
+                        buf: self.resolve_int_arg(buf)?,
+                        ptr: self.resolve_int_arg(ptr)?,
+                        len: self.resolve_int_arg(len)?,
+                    });
+                }
+                IoStmt::BytesPushU8 { buf, byte } => {
+                    out.push(FastStmt::BytesPushU8 {
+                        buf: self.resolve_int_arg(buf)?,
+                        byte: self.resolve_int_arg(byte)?,
+                    });
+                }
+                IoStmt::BytesPushI64 { buf, val } => {
+                    out.push(FastStmt::BytesPushI64 {
+                        buf: self.resolve_int_arg(buf)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::BytesClear { buf } => {
+                    out.push(FastStmt::BytesClear {
+                        buf: self.resolve_int_arg(buf)?,
+                    });
+                }
+                IoStmt::MapSet {
+                    map,
+                    kptr,
+                    klen,
+                    vptr,
+                    vlen,
+                } => {
+                    out.push(FastStmt::MapSet {
+                        map: self.resolve_int_arg(map)?,
+                        kptr: self.resolve_int_arg(kptr)?,
+                        klen: self.resolve_int_arg(klen)?,
+                        vptr: self.resolve_int_arg(vptr)?,
+                        vlen: self.resolve_int_arg(vlen)?,
+                    });
+                }
+                IoStmt::MapSetI64 {
+                    map,
+                    kptr,
+                    klen,
+                    val,
+                } => {
+                    out.push(FastStmt::MapSetI64 {
+                        map: self.resolve_int_arg(map)?,
+                        kptr: self.resolve_int_arg(kptr)?,
+                        klen: self.resolve_int_arg(klen)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::MapClear { map } => {
+                    out.push(FastStmt::MapClear {
+                        map: self.resolve_int_arg(map)?,
                     });
                 }
                 IoStmt::If {
@@ -834,6 +995,68 @@ impl<'a> SlotCompiler<'a> {
             }),
             IoExpr::ArrLen { arr } => Ok(FastExpr::ArrLen {
                 arr: self.resolve_int_arg(arr)?,
+            }),
+            IoExpr::MemFindClass { ptr, len, lut } => {
+                let const_idx = self
+                    .checked
+                    .module
+                    .consts
+                    .iter()
+                    .position(|c| c.name == *lut)
+                    .ok_or_else(|| RtError::Io(format!("unknown const `{lut}`")))?;
+                Ok(FastExpr::MemFindClass {
+                    ptr: self.resolve_int_arg(ptr)?,
+                    len: self.resolve_int_arg(len)?,
+                    const_idx,
+                })
+            }
+            IoExpr::MemHash { ptr, len } => Ok(FastExpr::MemHash {
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+            }),
+            IoExpr::BytesNew { cap } => Ok(FastExpr::BytesNew {
+                cap: self.resolve_int_arg(cap)?,
+            }),
+            IoExpr::BytesPtr { buf } => Ok(FastExpr::BytesPtr {
+                buf: self.resolve_int_arg(buf)?,
+            }),
+            IoExpr::BytesLen { buf } => Ok(FastExpr::BytesLen {
+                buf: self.resolve_int_arg(buf)?,
+            }),
+            IoExpr::MapNew => Ok(FastExpr::MapNew),
+            IoExpr::MapGetPtr { map, kptr, klen } => Ok(FastExpr::MapGetPtr {
+                map: self.resolve_int_arg(map)?,
+                kptr: self.resolve_int_arg(kptr)?,
+                klen: self.resolve_int_arg(klen)?,
+            }),
+            IoExpr::MapGetLen { map, kptr, klen } => Ok(FastExpr::MapGetLen {
+                map: self.resolve_int_arg(map)?,
+                kptr: self.resolve_int_arg(kptr)?,
+                klen: self.resolve_int_arg(klen)?,
+            }),
+            IoExpr::MapGetI64 {
+                map,
+                kptr,
+                klen,
+                default,
+            } => Ok(FastExpr::MapGetI64 {
+                map: self.resolve_int_arg(map)?,
+                kptr: self.resolve_int_arg(kptr)?,
+                klen: self.resolve_int_arg(klen)?,
+                default: self.resolve_int_arg(default)?,
+            }),
+            IoExpr::MapHas { map, kptr, klen } => Ok(FastExpr::MapHas {
+                map: self.resolve_int_arg(map)?,
+                kptr: self.resolve_int_arg(kptr)?,
+                klen: self.resolve_int_arg(klen)?,
+            }),
+            IoExpr::MapDel { map, kptr, klen } => Ok(FastExpr::MapDel {
+                map: self.resolve_int_arg(map)?,
+                kptr: self.resolve_int_arg(kptr)?,
+                klen: self.resolve_int_arg(klen)?,
+            }),
+            IoExpr::MapLen { map } => Ok(FastExpr::MapLen {
+                map: self.resolve_int_arg(map)?,
             }),
             IoExpr::HotswapPoll => Ok(FastExpr::HotswapPoll),
         }

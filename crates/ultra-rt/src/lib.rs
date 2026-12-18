@@ -530,6 +530,7 @@ impl LiveRuntime {
         // Fast path 2: 100% Cranelift native machine code for effectful `io` routines (vtable trampolines)!
         if let Some(native_eff) = eff_fn {
             let buf_mark = buffers.len();
+            let col_mark = ultra_jit::io_jit::ultra_collections_mark();
             let mut host_ctx = NativeHostCtx {
                 rt: self,
                 prog: Rc::clone(&prog),
@@ -550,10 +551,12 @@ impl LiveRuntime {
             return match err {
                 Some(e) => {
                     buffers_ref.reclaim_since(buf_mark, 0);
+                    ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
                     Err(e)
                 }
                 None => {
                     buffers_ref.reclaim_since(buf_mark, ret);
+                    ultra_jit::io_jit::ultra_collections_reclaim(col_mark, ret);
                     Ok(ret)
                 }
             };
@@ -565,6 +568,7 @@ impl LiveRuntime {
             stack[base + i] = v;
         }
         let buf_mark = buffers.len();
+        let col_mark = ultra_jit::io_jit::ultra_collections_mark();
 
         let res = self.exec_fast_stmts(
             &prog,
@@ -580,10 +584,12 @@ impl LiveRuntime {
         match res {
             Ok((last, _)) => {
                 buffers.reclaim_since(buf_mark, last);
+                ultra_jit::io_jit::ultra_collections_reclaim(col_mark, last);
                 Ok(last)
             }
             Err(e) => {
                 buffers.reclaim_since(buf_mark, 0);
+                ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
                 Err(e)
             }
         }
@@ -717,6 +723,68 @@ impl LiveRuntime {
                             }
                         }
                     }
+                }
+                FastStmt::MemCopy { dst, src, len } => {
+                    let vd = resolve_fast_int(*dst, base, stack, &prog.cstrings);
+                    let vs = resolve_fast_int(*src, base, stack, &prog.cstrings);
+                    let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_mem_copy(vd, vs, vl);
+                }
+                FastStmt::MemSet { dst, byte, len } => {
+                    let vd = resolve_fast_int(*dst, base, stack, &prog.cstrings);
+                    let vb = resolve_fast_int(*byte, base, stack, &prog.cstrings);
+                    let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_mem_set(vd, vb, vl);
+                }
+                FastStmt::BytesPush { buf, ptr, len } => {
+                    let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
+                    let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                    let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_bytes_push(vb, vp, vl);
+                }
+                FastStmt::BytesPushU8 { buf, byte } => {
+                    let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
+                    let vc = resolve_fast_int(*byte, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_bytes_push_u8(vb, vc);
+                }
+                FastStmt::BytesPushI64 { buf, val } => {
+                    let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
+                    let vv = resolve_fast_int(*val, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_bytes_push_i64(vb, vv);
+                }
+                FastStmt::BytesClear { buf } => {
+                    let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_bytes_clear(vb);
+                }
+                FastStmt::MapSet {
+                    map,
+                    kptr,
+                    klen,
+                    vptr,
+                    vlen,
+                } => {
+                    let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                    let vkp = resolve_fast_int(*kptr, base, stack, &prog.cstrings);
+                    let vkl = resolve_fast_int(*klen, base, stack, &prog.cstrings);
+                    let vvp = resolve_fast_int(*vptr, base, stack, &prog.cstrings);
+                    let vvl = resolve_fast_int(*vlen, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_map_set(vm, vkp, vkl, vvp, vvl);
+                }
+                FastStmt::MapSetI64 {
+                    map,
+                    kptr,
+                    klen,
+                    val,
+                } => {
+                    let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                    let vkp = resolve_fast_int(*kptr, base, stack, &prog.cstrings);
+                    let vkl = resolve_fast_int(*klen, base, stack, &prog.cstrings);
+                    let vv = resolve_fast_int(*val, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_map_set_i64(vm, vkp, vkl, vv);
+                }
+                FastStmt::MapClear { map } => {
+                    let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_map_clear(vm);
                 }
                 FastStmt::If {
                     cond,
@@ -1181,6 +1249,74 @@ impl LiveRuntime {
                 let len = unsafe { std::ptr::read_unaligned((a - 16) as *const i64) };
                 Ok(len)
             }
+            FastExpr::MemFindClass {
+                ptr,
+                len,
+                const_idx,
+            } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                let lut_ptr = self.active.module.consts[*const_idx].values.as_ptr() as usize as i64;
+                Ok(ultra_jit::io_jit::ultra_mem_find_class(vp, vl, lut_ptr))
+            }
+            FastExpr::MemHash { ptr, len } => {
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_mem_hash(vp, vl))
+            }
+            FastExpr::BytesNew { cap } => {
+                let vc = resolve_fast_int(*cap, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_bytes_new(vc))
+            }
+            FastExpr::BytesPtr { buf } => {
+                let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_bytes_ptr(vb))
+            }
+            FastExpr::BytesLen { buf } => {
+                let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_bytes_len(vb))
+            }
+            FastExpr::MapNew => Ok(ultra_jit::io_jit::ultra_map_new()),
+            FastExpr::MapGetPtr { map, kptr, klen } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vkp = resolve_fast_int(*kptr, base, stack, &prog.cstrings);
+                let vkl = resolve_fast_int(*klen, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_get_ptr(vm, vkp, vkl))
+            }
+            FastExpr::MapGetLen { map, kptr, klen } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vkp = resolve_fast_int(*kptr, base, stack, &prog.cstrings);
+                let vkl = resolve_fast_int(*klen, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_get_len(vm, vkp, vkl))
+            }
+            FastExpr::MapGetI64 {
+                map,
+                kptr,
+                klen,
+                default,
+            } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vkp = resolve_fast_int(*kptr, base, stack, &prog.cstrings);
+                let vkl = resolve_fast_int(*klen, base, stack, &prog.cstrings);
+                let vd = resolve_fast_int(*default, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_get_i64(vm, vkp, vkl, vd))
+            }
+            FastExpr::MapHas { map, kptr, klen } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vkp = resolve_fast_int(*kptr, base, stack, &prog.cstrings);
+                let vkl = resolve_fast_int(*klen, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_has(vm, vkp, vkl))
+            }
+            FastExpr::MapDel { map, kptr, klen } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vkp = resolve_fast_int(*kptr, base, stack, &prog.cstrings);
+                let vkl = resolve_fast_int(*klen, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_del(vm, vkp, vkl))
+            }
+            FastExpr::MapLen { map } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_len(vm))
+            }
             FastExpr::HotswapPoll => Ok(self.poll_hotswap(watch_state, control_sock)),
         }
     }
@@ -1503,14 +1639,17 @@ extern "C" fn cb_io_call(
     }
     if let Some(native_eff) = eff_fn {
         let buf_mark = ctx.buffers.len();
+        let col_mark = ultra_jit::io_jit::ultra_collections_mark();
         let prev_prog = std::mem::replace(&mut ctx.prog, live_prog);
         let ret = native_eff(raw, &HOST_VTABLE, args.as_ptr());
         ctx.prog = prev_prog;
         if ctx.err.is_some() {
             ctx.buffers.reclaim_since(buf_mark, 0);
+            ultra_jit::io_jit::ultra_collections_reclaim(col_mark, 0);
             return 0;
         }
         ctx.buffers.reclaim_since(buf_mark, ret);
+        ultra_jit::io_jit::ultra_collections_reclaim(col_mark, ret);
         return ret;
     }
     match ctx.rt.exec_io_by_idx(

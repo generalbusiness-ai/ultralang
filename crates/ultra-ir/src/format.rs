@@ -736,6 +736,87 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
                     fmt_io_arg(val)
                 );
             }
+            IoStmt::MemCopy { dst, src, len } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}mem_copy {} {} {}",
+                    fmt_io_arg(dst),
+                    fmt_io_arg(src),
+                    fmt_io_arg(len)
+                );
+            }
+            IoStmt::MemSet { dst, byte, len } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}mem_set {} {} {}",
+                    fmt_io_arg(dst),
+                    fmt_io_arg(byte),
+                    fmt_io_arg(len)
+                );
+            }
+            IoStmt::BytesPush { buf, ptr, len } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}bytes_push {} {} {}",
+                    fmt_io_arg(buf),
+                    fmt_io_arg(ptr),
+                    fmt_io_arg(len)
+                );
+            }
+            IoStmt::BytesPushU8 { buf, byte } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}bytes_push_u8 {} {}",
+                    fmt_io_arg(buf),
+                    fmt_io_arg(byte)
+                );
+            }
+            IoStmt::BytesPushI64 { buf, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}bytes_push_i64 {} {}",
+                    fmt_io_arg(buf),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::BytesClear { buf } => {
+                let _ = writeln!(out, "{pad}bytes_clear {}", fmt_io_arg(buf));
+            }
+            IoStmt::MapSet {
+                map,
+                kptr,
+                klen,
+                vptr,
+                vlen,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}map_set {} {} {} {} {}",
+                    fmt_io_arg(map),
+                    fmt_io_arg(kptr),
+                    fmt_io_arg(klen),
+                    fmt_io_arg(vptr),
+                    fmt_io_arg(vlen)
+                );
+            }
+            IoStmt::MapSetI64 {
+                map,
+                kptr,
+                klen,
+                val,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}map_set_i64 {} {} {} {}",
+                    fmt_io_arg(map),
+                    fmt_io_arg(kptr),
+                    fmt_io_arg(klen),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::MapClear { map } => {
+                let _ = writeln!(out, "{pad}map_clear {}", fmt_io_arg(map));
+            }
         }
     }
 }
@@ -890,6 +971,57 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
                 fmt_io_arg(init_in)
             )
         }
+        IoExpr::MemFindClass { ptr, len, lut } => {
+            format!(
+                "mem_find_class {} {} {lut}",
+                fmt_io_arg(ptr),
+                fmt_io_arg(len)
+            )
+        }
+        IoExpr::MemHash { ptr, len } => {
+            format!("mem_hash {} {}", fmt_io_arg(ptr), fmt_io_arg(len))
+        }
+        IoExpr::BytesNew { cap } => format!("bytes_new {}", fmt_io_arg(cap)),
+        IoExpr::BytesPtr { buf } => format!("bytes_ptr {}", fmt_io_arg(buf)),
+        IoExpr::BytesLen { buf } => format!("bytes_len {}", fmt_io_arg(buf)),
+        IoExpr::MapNew => "map_new".into(),
+        IoExpr::MapGetPtr { map, kptr, klen } => format!(
+            "map_get_ptr {} {} {}",
+            fmt_io_arg(map),
+            fmt_io_arg(kptr),
+            fmt_io_arg(klen)
+        ),
+        IoExpr::MapGetLen { map, kptr, klen } => format!(
+            "map_get_len {} {} {}",
+            fmt_io_arg(map),
+            fmt_io_arg(kptr),
+            fmt_io_arg(klen)
+        ),
+        IoExpr::MapGetI64 {
+            map,
+            kptr,
+            klen,
+            default,
+        } => format!(
+            "map_get_i64 {} {} {} {}",
+            fmt_io_arg(map),
+            fmt_io_arg(kptr),
+            fmt_io_arg(klen),
+            fmt_io_arg(default)
+        ),
+        IoExpr::MapHas { map, kptr, klen } => format!(
+            "map_has {} {} {}",
+            fmt_io_arg(map),
+            fmt_io_arg(kptr),
+            fmt_io_arg(klen)
+        ),
+        IoExpr::MapDel { map, kptr, klen } => format!(
+            "map_del {} {} {}",
+            fmt_io_arg(map),
+            fmt_io_arg(kptr),
+            fmt_io_arg(klen)
+        ),
+        IoExpr::MapLen { map } => format!("map_len {}", fmt_io_arg(map)),
         IoExpr::ArrAlloc { elem_size, len } => {
             let ty = match *elem_size {
                 1 => "u8",

@@ -1237,6 +1237,196 @@ fn parse_io_stmts_until(
                             elem_size,
                         });
                     }
+                    "mem_copy" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "mem_copy expects: mem_copy <dst> <src> <len>".into(),
+                            });
+                        }
+                        out.push(IoStmt::MemCopy {
+                            dst: parse_io_arg(&flat[1], *line_no)?,
+                            src: parse_io_arg(&flat[2], *line_no)?,
+                            len: parse_io_arg(&flat[3], *line_no)?,
+                        });
+                    }
+                    "mem_set" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "mem_set expects: mem_set <dst> <byte> <len>".into(),
+                            });
+                        }
+                        out.push(IoStmt::MemSet {
+                            dst: parse_io_arg(&flat[1], *line_no)?,
+                            byte: parse_io_arg(&flat[2], *line_no)?,
+                            len: parse_io_arg(&flat[3], *line_no)?,
+                        });
+                    }
+                    "bytes_push" => {
+                        let (buf, ptr, len) = if flat.len() == 3 {
+                            let b = parse_io_arg(&flat[1], *line_no)?;
+                            let p = parse_io_arg(&flat[2], *line_no)?;
+                            let IoArg::Str(ref s) = p else {
+                                return Err(ParseError {
+                                    line: *line_no,
+                                    message: "bytes_push expects: bytes_push <buf> <\"lit\"> OR bytes_push <buf> <ptr> <len>".into(),
+                                });
+                            };
+                            let l = IoArg::Lit(s.len() as i64);
+                            (b, p, l)
+                        } else if flat.len() == 4 {
+                            (
+                                parse_io_arg(&flat[1], *line_no)?,
+                                parse_io_arg(&flat[2], *line_no)?,
+                                parse_io_arg(&flat[3], *line_no)?,
+                            )
+                        } else {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "bytes_push expects: bytes_push <buf> <\"lit\"> OR bytes_push <buf> <ptr> <len>".into(),
+                            });
+                        };
+                        out.push(IoStmt::BytesPush { buf, ptr, len });
+                    }
+                    "bytes_push_u8" => {
+                        if flat.len() != 3 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "bytes_push_u8 expects: bytes_push_u8 <buf> <byte>".into(),
+                            });
+                        }
+                        out.push(IoStmt::BytesPushU8 {
+                            buf: parse_io_arg(&flat[1], *line_no)?,
+                            byte: parse_io_arg(&flat[2], *line_no)?,
+                        });
+                    }
+                    "bytes_push_i64" => {
+                        if flat.len() != 3 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "bytes_push_i64 expects: bytes_push_i64 <buf> <val>".into(),
+                            });
+                        }
+                        out.push(IoStmt::BytesPushI64 {
+                            buf: parse_io_arg(&flat[1], *line_no)?,
+                            val: parse_io_arg(&flat[2], *line_no)?,
+                        });
+                    }
+                    "bytes_clear" => {
+                        if flat.len() != 2 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "bytes_clear expects: bytes_clear <buf>".into(),
+                            });
+                        }
+                        out.push(IoStmt::BytesClear {
+                            buf: parse_io_arg(&flat[1], *line_no)?,
+                        });
+                    }
+                    "map_set" => {
+                        // Supports: map_set m "k" "v" | map_set m "k" vp vl | map_set m kp kl "v" | map_set m kp kl vp vl
+                        let map = if flat.len() >= 4 {
+                            parse_io_arg(&flat[1], *line_no)?
+                        } else {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "map_set expects: map_set <map> <key> <val> (str literals auto-expand to ptr+len)".into(),
+                            });
+                        };
+                        let (kptr, klen, vptr, vlen) = match flat.len() {
+                            4 => {
+                                let kp = parse_io_arg(&flat[2], *line_no)?;
+                                let vp = parse_io_arg(&flat[3], *line_no)?;
+                                let (IoArg::Str(ks), IoArg::Str(vs)) = (&kp, &vp) else {
+                                    return Err(ParseError {
+                                        line: *line_no,
+                                        message: "4-token map_set requires string literals for both key and value".into(),
+                                    });
+                                };
+                                let (kl, vl) = (IoArg::Lit(ks.len() as i64), IoArg::Lit(vs.len() as i64));
+                                (kp, kl, vp, vl)
+                            }
+                            5 => {
+                                let a2 = parse_io_arg(&flat[2], *line_no)?;
+                                let a4 = parse_io_arg(&flat[4], *line_no)?;
+                                if let IoArg::Str(ks) = &a2 {
+                                    let kl = IoArg::Lit(ks.len() as i64);
+                                    (a2, kl, parse_io_arg(&flat[3], *line_no)?, a4)
+                                } else if let IoArg::Str(vs) = &a4 {
+                                    let vl = IoArg::Lit(vs.len() as i64);
+                                    (a2, parse_io_arg(&flat[3], *line_no)?, a4, vl)
+                                } else {
+                                    return Err(ParseError {
+                                        line: *line_no,
+                                        message: "5-token map_set requires either key or value to be a string literal".into(),
+                                    });
+                                }
+                            }
+                            6 => (
+                                parse_io_arg(&flat[2], *line_no)?,
+                                parse_io_arg(&flat[3], *line_no)?,
+                                parse_io_arg(&flat[4], *line_no)?,
+                                parse_io_arg(&flat[5], *line_no)?,
+                            ),
+                            _ => {
+                                return Err(ParseError {
+                                    line: *line_no,
+                                    message: "map_set expects: map_set <map> <kptr> <klen> <vptr> <vlen>".into(),
+                                });
+                            }
+                        };
+                        out.push(IoStmt::MapSet {
+                            map,
+                            kptr,
+                            klen,
+                            vptr,
+                            vlen,
+                        });
+                    }
+                    "map_set_i64" => {
+                        let (map, kptr, klen, val) = if flat.len() == 4 {
+                            let m = parse_io_arg(&flat[1], *line_no)?;
+                            let kp = parse_io_arg(&flat[2], *line_no)?;
+                            let IoArg::Str(ref ks) = kp else {
+                                return Err(ParseError {
+                                    line: *line_no,
+                                    message: "map_set_i64 expects: map_set_i64 <map> <\"k\"> <val> OR <map> <kptr> <klen> <val>".into(),
+                                });
+                            };
+                            let kl = IoArg::Lit(ks.len() as i64);
+                            (m, kp, kl, parse_io_arg(&flat[3], *line_no)?)
+                        } else if flat.len() == 5 {
+                            (
+                                parse_io_arg(&flat[1], *line_no)?,
+                                parse_io_arg(&flat[2], *line_no)?,
+                                parse_io_arg(&flat[3], *line_no)?,
+                                parse_io_arg(&flat[4], *line_no)?,
+                            )
+                        } else {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "map_set_i64 expects: map_set_i64 <map> <kptr> <klen> <val>".into(),
+                            });
+                        };
+                        out.push(IoStmt::MapSetI64 {
+                            map,
+                            kptr,
+                            klen,
+                            val,
+                        });
+                    }
+                    "map_clear" => {
+                        if flat.len() != 2 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "map_clear expects: map_clear <map>".into(),
+                            });
+                        }
+                        out.push(IoStmt::MapClear {
+                            map: parse_io_arg(&flat[1], *line_no)?,
+                        });
+                    }
                     "set" => {
                         if flat.len() < 3 {
                             return Err(ParseError {
@@ -1281,6 +1471,14 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
         }
         if toks[0] == "arg_count" {
             return Ok(IoExpr::ArgCount);
+        }
+        if toks[0] == "map_new" {
+            return Ok(IoExpr::MapNew);
+        }
+        if toks[0] == "bytes_new" {
+            return Ok(IoExpr::BytesNew {
+                cap: IoArg::Lit(64),
+            });
         }
         return Ok(IoExpr::Val(parse_io_arg(&toks[0], line_no)?));
     }
@@ -1725,6 +1923,154 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 len: parse_io_arg(&toks[2], line_no)?,
                 lut: toks[3].clone(),
                 init_in: parse_io_arg(&toks[4], line_no)?,
+            })
+        }
+        "mem_find_class" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "mem_find_class expects: mem_find_class <ptr> <len> <CONST_LUT256>"
+                        .into(),
+                });
+            }
+            Ok(IoExpr::MemFindClass {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                len: parse_io_arg(&toks[2], line_no)?,
+                lut: toks[3].clone(),
+            })
+        }
+        "mem_hash" => {
+            if toks.len() == 2 {
+                let p = parse_io_arg(&toks[1], line_no)?;
+                let IoArg::Str(ref s) = p else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "mem_hash expects: mem_hash <\"lit\"> OR mem_hash <ptr> <len>"
+                            .into(),
+                    });
+                };
+                let l = IoArg::Lit(s.len() as i64);
+                Ok(IoExpr::MemHash { ptr: p, len: l })
+            } else if toks.len() == 3 {
+                Ok(IoExpr::MemHash {
+                    ptr: parse_io_arg(&toks[1], line_no)?,
+                    len: parse_io_arg(&toks[2], line_no)?,
+                })
+            } else {
+                Err(ParseError {
+                    line: line_no,
+                    message: "mem_hash expects: mem_hash <ptr> <len>".into(),
+                })
+            }
+        }
+        "bytes_new" => {
+            let cap = if toks.len() == 1 {
+                IoArg::Lit(64)
+            } else if toks.len() == 2 {
+                parse_io_arg(&toks[1], line_no)?
+            } else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "bytes_new expects: bytes_new [cap]".into(),
+                });
+            };
+            Ok(IoExpr::BytesNew { cap })
+        }
+        "bytes_ptr" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "bytes_ptr expects: bytes_ptr <buf>".into(),
+                });
+            }
+            Ok(IoExpr::BytesPtr {
+                buf: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "bytes_len" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "bytes_len expects: bytes_len <buf>".into(),
+                });
+            }
+            Ok(IoExpr::BytesLen {
+                buf: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "map_new" => Ok(IoExpr::MapNew),
+        "map_len" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "map_len expects: map_len <map>".into(),
+                });
+            }
+            Ok(IoExpr::MapLen {
+                map: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "map_get_ptr" | "map_get_len" | "map_has" | "map_del" => {
+            let (map, kptr, klen) = if toks.len() == 3 {
+                let m = parse_io_arg(&toks[1], line_no)?;
+                let kp = parse_io_arg(&toks[2], line_no)?;
+                let IoArg::Str(ref ks) = kp else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: format!("{} expects: {} <map> <\"k\"> OR <map> <kptr> <klen>", toks[0], toks[0]),
+                    });
+                };
+                let kl = IoArg::Lit(ks.len() as i64);
+                (m, kp, kl)
+            } else if toks.len() == 4 {
+                (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    parse_io_arg(&toks[3], line_no)?,
+                )
+            } else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: format!("{} expects: {} <map> <kptr> <klen>", toks[0], toks[0]),
+                });
+            };
+            Ok(match toks[0].as_str() {
+                "map_get_ptr" => IoExpr::MapGetPtr { map, kptr, klen },
+                "map_get_len" => IoExpr::MapGetLen { map, kptr, klen },
+                "map_has" => IoExpr::MapHas { map, kptr, klen },
+                _ => IoExpr::MapDel { map, kptr, klen },
+            })
+        }
+        "map_get_i64" => {
+            let (map, kptr, klen, default) = if toks.len() == 4 {
+                let m = parse_io_arg(&toks[1], line_no)?;
+                let kp = parse_io_arg(&toks[2], line_no)?;
+                let IoArg::Str(ref ks) = kp else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "map_get_i64 expects: map_get_i64 <map> <\"k\"> <def> OR <map> <kptr> <klen> <def>".into(),
+                    });
+                };
+                let kl = IoArg::Lit(ks.len() as i64);
+                (m, kp, kl, parse_io_arg(&toks[3], line_no)?)
+            } else if toks.len() == 5 {
+                (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    parse_io_arg(&toks[3], line_no)?,
+                    parse_io_arg(&toks[4], line_no)?,
+                )
+            } else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "map_get_i64 expects: map_get_i64 <map> <kptr> <klen> <def>".into(),
+                });
+            };
+            Ok(IoExpr::MapGetI64 {
+                map,
+                kptr,
+                klen,
+                default,
             })
         }
         "hotswap_poll" => Ok(IoExpr::HotswapPoll),

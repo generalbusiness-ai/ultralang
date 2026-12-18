@@ -17,6 +17,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module as ClModule};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use ultra_check::CheckedModule;
 use ultra_ir::{ContentHash, IoArg, IoDef, IoExpr, IoStmt};
@@ -433,6 +434,478 @@ pub extern "C" fn ultra_mem_count_runs(ptr: i64, len: i64, lut_ptr: i64, init_in
     ((runs as i64) << 1) | i64::from(in_run)
 }
 
+/// Native intrinsic: ARM64 NEON `vqtbl4q_u8` + `ctz` index of first byte where `lut[b] != 0`, or `-1`.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_find_class(ptr: i64, len: i64, lut_ptr: i64) -> i64 {
+    if ptr == 0 || len <= 0 || lut_ptr == 0 {
+        return -1;
+    }
+    let n = len as usize;
+    // SAFETY: Caller passes valid readable pointer, length, and 256-entry `i64` const LUT.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    let lut = unsafe { std::slice::from_raw_parts(lut_ptr as *const i64, 256) };
+    let mut tbl = [0u8; 256];
+    let mut hi_zero = true;
+    let mut hi_one = true;
+    for k in 0..256 {
+        let v = u8::from(lut[k] != 0);
+        tbl[k] = v;
+        if k >= 64 {
+            if v != 0 {
+                hi_zero = false;
+            } else {
+                hi_one = false;
+            }
+        }
+    }
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let load_tbl4 = |base: *const u8| {
+            uint8x16x4_t(
+                vld1q_u8(base),
+                vld1q_u8(base.add(16)),
+                vld1q_u8(base.add(32)),
+                vld1q_u8(base.add(48)),
+            )
+        };
+        let first_match = |m: uint8x16_t| -> Option<usize> {
+            let mask = vtstq_u8(m, m);
+            let nibs = vshrn_n_u16(vreinterpretq_u16_u8(mask), 4);
+            let bits = vget_lane_u64(vreinterpret_u64_u8(nibs), 0);
+            if bits != 0 {
+                Some((bits.trailing_zeros() as usize) >> 2)
+            } else {
+                None
+            }
+        };
+        if hi_zero {
+            let t0 = load_tbl4(tbl.as_ptr());
+            while i + 16 <= n {
+                let m = vqtbl4q_u8(t0, vld1q_u8(bytes.as_ptr().add(i)));
+                if let Some(off) = first_match(m) {
+                    return (i + off) as i64;
+                }
+                i += 16;
+            }
+        } else if hi_one {
+            let mut inv = [0u8; 64];
+            for k in 0..64 {
+                inv[k] = 1 - tbl[k];
+            }
+            let it0 = load_tbl4(inv.as_ptr());
+            let ones = vdupq_n_u8(1);
+            while i + 16 <= n {
+                let m = veorq_u8(ones, vqtbl4q_u8(it0, vld1q_u8(bytes.as_ptr().add(i))));
+                if let Some(off) = first_match(m) {
+                    return (i + off) as i64;
+                }
+                i += 16;
+            }
+        } else {
+            let t0 = load_tbl4(tbl.as_ptr());
+            let t1 = load_tbl4(tbl.as_ptr().add(64));
+            let t2 = load_tbl4(tbl.as_ptr().add(128));
+            let t3 = load_tbl4(tbl.as_ptr().add(192));
+            let c64 = vdupq_n_u8(64);
+            let c128 = vdupq_n_u8(128);
+            let c192 = vdupq_n_u8(192);
+            while i + 16 <= n {
+                let v = vld1q_u8(bytes.as_ptr().add(i));
+                let m = vorrq_u8(
+                    vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64))),
+                    vorrq_u8(
+                        vqtbl4q_u8(t2, vsubq_u8(v, c128)),
+                        vqtbl4q_u8(t3, vsubq_u8(v, c192)),
+                    ),
+                );
+                if let Some(off) = first_match(m) {
+                    return (i + off) as i64;
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (hi_zero, hi_one);
+    }
+    while i < n {
+        if tbl[bytes[i] as usize] != 0 {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// Native intrinsic: deterministic 64-bit byte-slice hash (FNV-1a64 + SplitMix64 avalanche).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_hash(ptr: i64, len: i64) -> i64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    if ptr != 0 && len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^= h >> 31;
+    h as i64
+}
+
+/// Native intrinsic: safe overlapping memory copy (`memmove`).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_copy(dst: i64, src: i64, len: i64) -> i64 {
+    if dst != 0 && src != 0 && len > 0 {
+        unsafe {
+            libc::memmove(
+                dst as *mut libc::c_void,
+                src as *const libc::c_void,
+                len as usize,
+            );
+        }
+    }
+    0
+}
+
+/// Native intrinsic: fast memory fill (`memset`).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_set(dst: i64, byte: i64, len: i64) -> i64 {
+    if dst != 0 && len > 0 {
+        unsafe {
+            libc::memset(
+                dst as *mut libc::c_void,
+                (byte & 0xFF) as libc::c_int,
+                len as usize,
+            );
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Safe auto-growing byte builders (`bytes`) & O(1) native hash maps (`map`)
+// ---------------------------------------------------------------------------
+
+const BYTES_HANDLE_TAG: u64 = 0x5542_0000_0000_0000;
+const MAPS_HANDLE_TAG: u64 = 0x554D_0000_0000_0000;
+const HANDLE_MASK: u64 = 0xFFFF_0000_0000_0000;
+const INDEX_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+enum UltraMapVal {
+    Bytes(Vec<u8>),
+    Int(i64),
+}
+
+type UltraMap = HashMap<Vec<u8>, UltraMapVal>;
+
+thread_local! {
+    static BYTES_ARENA: RefCell<Vec<Option<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+    static MAPS_ARENA: RefCell<Vec<Option<UltraMap>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn decode_handle(h: i64, expected_tag: u64) -> Option<usize> {
+    let u = h as u64;
+    if (u & HANDLE_MASK) != expected_tag {
+        return None;
+    }
+    Some((u & INDEX_MASK) as usize)
+}
+
+/// Snapshot current `(bytes_len, maps_len)` watermarks for frame-scoped reclamation.
+pub fn ultra_collections_mark() -> (usize, usize) {
+    let b = BYTES_ARENA.with(|a| a.borrow().len());
+    let m = MAPS_ARENA.with(|a| a.borrow().len());
+    (b, m)
+}
+
+/// Reclaims temporary `bytes`/`map` handles created since `mark` unless returned by the routine.
+pub fn ultra_collections_reclaim(mark: (usize, usize), returned_val: i64) {
+    let (bm, mm) = mark;
+    let keep_b = decode_handle(returned_val, BYTES_HANDLE_TAG);
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if v.len() > bm {
+            if let Some(kb) = keep_b
+                && kb >= bm
+                && kb < v.len()
+            {
+                for (i, slot) in v.iter_mut().enumerate().skip(bm) {
+                    if i != kb {
+                        *slot = None;
+                    }
+                }
+                return;
+            }
+            v.truncate(bm);
+        }
+    });
+    let keep_m = decode_handle(returned_val, MAPS_HANDLE_TAG);
+    MAPS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if v.len() > mm {
+            if let Some(km) = keep_m
+                && km >= mm
+                && km < v.len()
+            {
+                for (i, slot) in v.iter_mut().enumerate().skip(mm) {
+                    if i != km {
+                        *slot = None;
+                    }
+                }
+                return;
+            }
+            v.truncate(mm);
+        }
+    });
+}
+
+pub extern "C" fn ultra_bytes_new(cap: i64) -> i64 {
+    let c = cap.clamp(0, 64 * 1024 * 1024) as usize;
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(Vec::with_capacity(c.max(16))));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_bytes_push(h: i64, ptr: i64, len: i64) -> i64 {
+    let Some(idx) = decode_handle(h, BYTES_HANDLE_TAG) else {
+        return 0;
+    };
+    if ptr == 0 || len <= 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx) {
+            buf.extend_from_slice(slice);
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_bytes_push_u8(h: i64, byte: i64) -> i64 {
+    let Some(idx) = decode_handle(h, BYTES_HANDLE_TAG) else {
+        return 0;
+    };
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx) {
+            buf.push((byte & 0xFF) as u8);
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_bytes_push_i64(h: i64, val: i64) -> i64 {
+    let Some(idx) = decode_handle(h, BYTES_HANDLE_TAG) else {
+        return 0;
+    };
+    let mut tmp = [0u8; 32];
+    let n = ultra_fmt_i64(val, tmp.as_mut_ptr() as usize as i64, 32) as usize;
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx) {
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_bytes_ptr(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, BYTES_HANDLE_TAG) else {
+        return 0;
+    };
+    BYTES_ARENA.with(|a| {
+        let v = a.borrow();
+        match v.get(idx) {
+            Some(Some(buf)) => buf.as_ptr() as usize as i64,
+            _ => 0,
+        }
+    })
+}
+
+pub extern "C" fn ultra_bytes_len(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, BYTES_HANDLE_TAG) else {
+        return 0;
+    };
+    BYTES_ARENA.with(|a| {
+        let v = a.borrow();
+        match v.get(idx) {
+            Some(Some(buf)) => buf.len() as i64,
+            _ => 0,
+        }
+    })
+}
+
+pub extern "C" fn ultra_bytes_clear(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, BYTES_HANDLE_TAG) else {
+        return 0;
+    };
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx) {
+            buf.clear();
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_map_new() -> i64 {
+    MAPS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(HashMap::new()));
+        (MAPS_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
+#[allow(unsafe_code)]
+fn slice_from_raw<'a>(ptr: i64, len: i64) -> &'a [u8] {
+    if ptr == 0 || len <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }
+    }
+}
+
+pub extern "C" fn ultra_map_set(h: i64, kptr: i64, klen: i64, vptr: i64, vlen: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    let key = slice_from_raw(kptr, klen).to_vec();
+    let val = slice_from_raw(vptr, vlen).to_vec();
+    MAPS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(m)) = v.get_mut(idx) {
+            m.insert(key, UltraMapVal::Bytes(val));
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_map_set_i64(h: i64, kptr: i64, klen: i64, val: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    let key = slice_from_raw(kptr, klen).to_vec();
+    MAPS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(m)) = v.get_mut(idx) {
+            m.insert(key, UltraMapVal::Int(val));
+        }
+    });
+    0
+}
+
+pub extern "C" fn ultra_map_get_ptr(h: i64, kptr: i64, klen: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    let key = slice_from_raw(kptr, klen);
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        match v.get(idx).and_then(|o| o.as_ref()).and_then(|m| m.get(key)) {
+            Some(UltraMapVal::Bytes(b)) => b.as_ptr() as usize as i64,
+            _ => 0,
+        }
+    })
+}
+
+pub extern "C" fn ultra_map_get_len(h: i64, kptr: i64, klen: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return -1;
+    };
+    let key = slice_from_raw(kptr, klen);
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        match v.get(idx).and_then(|o| o.as_ref()).and_then(|m| m.get(key)) {
+            Some(UltraMapVal::Bytes(b)) => b.len() as i64,
+            _ => -1,
+        }
+    })
+}
+
+pub extern "C" fn ultra_map_get_i64(h: i64, kptr: i64, klen: i64, default: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return default;
+    };
+    let key = slice_from_raw(kptr, klen);
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        match v.get(idx).and_then(|o| o.as_ref()).and_then(|m| m.get(key)) {
+            Some(UltraMapVal::Int(n)) => *n,
+            _ => default,
+        }
+    })
+}
+
+pub extern "C" fn ultra_map_has(h: i64, kptr: i64, klen: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    let key = slice_from_raw(kptr, klen);
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        i64::from(
+            v.get(idx)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|m| m.contains_key(key)),
+        )
+    })
+}
+
+pub extern "C" fn ultra_map_del(h: i64, kptr: i64, klen: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    let key = slice_from_raw(kptr, klen);
+    MAPS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        i64::from(
+            v.get_mut(idx)
+                .and_then(|o| o.as_mut())
+                .is_some_and(|m| m.remove(key).is_some()),
+        )
+    })
+}
+
+pub extern "C" fn ultra_map_len(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        v.get(idx)
+            .and_then(|o| o.as_ref())
+            .map_or(0, |m| m.len() as i64)
+    })
+}
+
+pub extern "C" fn ultra_map_clear(h: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    MAPS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(m)) = v.get_mut(idx) {
+            m.clear();
+        }
+    });
+    0
+}
+
 /// Inline native bounds-checked typed array read (`arr[-16]` = len, `arr[idx * elem_size]`).
 pub(crate) fn emit_arr_get(
     b: &mut FunctionBuilder,
@@ -702,6 +1175,53 @@ fn stmts_eligible(
                 && arg_is_non_buf_int(idx, local_bufs)
                 && arg_is_non_buf_int(val, local_bufs)
         }
+        IoStmt::MemCopy { dst, src, len } => {
+            arg_is_non_buf_int(dst, local_bufs)
+                && arg_is_non_buf_int(src, local_bufs)
+                && arg_is_non_buf_int(len, local_bufs)
+        }
+        IoStmt::MemSet { dst, byte, len } => {
+            arg_is_non_buf_int(dst, local_bufs)
+                && arg_is_non_buf_int(byte, local_bufs)
+                && arg_is_non_buf_int(len, local_bufs)
+        }
+        IoStmt::BytesPush { buf, ptr, len } => {
+            arg_is_non_buf_int(buf, local_bufs)
+                && arg_is_non_buf_int(ptr, local_bufs)
+                && arg_is_non_buf_int(len, local_bufs)
+        }
+        IoStmt::BytesPushU8 { buf, byte } => {
+            arg_is_non_buf_int(buf, local_bufs) && arg_is_non_buf_int(byte, local_bufs)
+        }
+        IoStmt::BytesPushI64 { buf, val } => {
+            arg_is_non_buf_int(buf, local_bufs) && arg_is_non_buf_int(val, local_bufs)
+        }
+        IoStmt::BytesClear { buf } => arg_is_non_buf_int(buf, local_bufs),
+        IoStmt::MapSet {
+            map,
+            kptr,
+            klen,
+            vptr,
+            vlen,
+        } => {
+            arg_is_non_buf_int(map, local_bufs)
+                && arg_is_non_buf_int(kptr, local_bufs)
+                && arg_is_non_buf_int(klen, local_bufs)
+                && arg_is_non_buf_int(vptr, local_bufs)
+                && arg_is_non_buf_int(vlen, local_bufs)
+        }
+        IoStmt::MapSetI64 {
+            map,
+            kptr,
+            klen,
+            val,
+        } => {
+            arg_is_non_buf_int(map, local_bufs)
+                && arg_is_non_buf_int(kptr, local_bufs)
+                && arg_is_non_buf_int(klen, local_bufs)
+                && arg_is_non_buf_int(val, local_bufs)
+        }
+        IoStmt::MapClear { map } => arg_is_non_buf_int(map, local_bufs),
         IoStmt::If {
             cond,
             body,
@@ -822,6 +1342,31 @@ fn expr_eligible(
         }
         IoExpr::ArrLen { arr } => arg_is_non_buf_int(arr, local_bufs),
         IoExpr::ArrAlloc { .. } => false,
+        IoExpr::MemFindClass { ptr, len, .. } | IoExpr::MemHash { ptr, len } => {
+            arg_is_non_buf_int(ptr, local_bufs) && arg_is_non_buf_int(len, local_bufs)
+        }
+        IoExpr::BytesNew { .. } | IoExpr::MapNew => false,
+        IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => arg_is_non_buf_int(buf, local_bufs),
+        IoExpr::MapGetPtr { map, kptr, klen }
+        | IoExpr::MapGetLen { map, kptr, klen }
+        | IoExpr::MapHas { map, kptr, klen }
+        | IoExpr::MapDel { map, kptr, klen } => {
+            arg_is_non_buf_int(map, local_bufs)
+                && arg_is_non_buf_int(kptr, local_bufs)
+                && arg_is_non_buf_int(klen, local_bufs)
+        }
+        IoExpr::MapGetI64 {
+            map,
+            kptr,
+            klen,
+            default,
+        } => {
+            arg_is_non_buf_int(map, local_bufs)
+                && arg_is_non_buf_int(kptr, local_bufs)
+                && arg_is_non_buf_int(klen, local_bufs)
+                && arg_is_non_buf_int(default, local_bufs)
+        }
+        IoExpr::MapLen { map } => arg_is_non_buf_int(map, local_bufs),
         IoExpr::ExtCall { .. }
         | IoExpr::StepTx { .. }
         | IoExpr::BufAlloc { .. }
@@ -1301,6 +1846,113 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     let vv = self.eval_arg(val)?;
                     emit_arr_set(self.b, va, vi, vv, *elem_size);
                 }
+                IoStmt::MemCopy { dst, src, len } => {
+                    let vd = self.eval_arg(dst)?;
+                    let vs = self.eval_arg(src)?;
+                    let vl = self.eval_arg(len)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_mem_copy as *const () as usize,
+                        &[vd, vs, vl],
+                    );
+                }
+                IoStmt::MemSet { dst, byte, len } => {
+                    let vd = self.eval_arg(dst)?;
+                    let vb = self.eval_arg(byte)?;
+                    let vl = self.eval_arg(len)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_mem_set as *const () as usize,
+                        &[vd, vb, vl],
+                    );
+                }
+                IoStmt::BytesPush { buf, ptr, len } => {
+                    let vb = self.eval_arg(buf)?;
+                    let vp = self.eval_arg(ptr)?;
+                    let vl = self.eval_arg(len)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_bytes_push as *const () as usize,
+                        &[vb, vp, vl],
+                    );
+                }
+                IoStmt::BytesPushU8 { buf, byte } => {
+                    let vb = self.eval_arg(buf)?;
+                    let vc = self.eval_arg(byte)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_bytes_push_u8 as *const () as usize,
+                        &[vb, vc],
+                    );
+                }
+                IoStmt::BytesPushI64 { buf, val } => {
+                    let vb = self.eval_arg(buf)?;
+                    let vv = self.eval_arg(val)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_bytes_push_i64 as *const () as usize,
+                        &[vb, vv],
+                    );
+                }
+                IoStmt::BytesClear { buf } => {
+                    let vb = self.eval_arg(buf)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_bytes_clear as *const () as usize,
+                        &[vb],
+                    );
+                }
+                IoStmt::MapSet {
+                    map,
+                    kptr,
+                    klen,
+                    vptr,
+                    vlen,
+                } => {
+                    let vm = self.eval_arg(map)?;
+                    let vkp = self.eval_arg(kptr)?;
+                    let vkl = self.eval_arg(klen)?;
+                    let vvp = self.eval_arg(vptr)?;
+                    let vvl = self.eval_arg(vlen)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_map_set as *const () as usize,
+                        &[vm, vkp, vkl, vvp, vvl],
+                    );
+                }
+                IoStmt::MapSetI64 {
+                    map,
+                    kptr,
+                    klen,
+                    val,
+                } => {
+                    let vm = self.eval_arg(map)?;
+                    let vkp = self.eval_arg(kptr)?;
+                    let vkl = self.eval_arg(klen)?;
+                    let vv = self.eval_arg(val)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_map_set_i64 as *const () as usize,
+                        &[vm, vkp, vkl, vv],
+                    );
+                }
+                IoStmt::MapClear { map } => {
+                    let vm = self.eval_arg(map)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_map_clear as *const () as usize,
+                        &[vm],
+                    );
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -1679,6 +2331,116 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             IoExpr::ArrLen { arr } => {
                 let va = self.eval_arg(arr)?;
                 Ok(emit_arr_len(self.b, va))
+            }
+            IoExpr::MemFindClass { ptr, len, lut } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let (lut_ptr, _) = self.const_tables[lut];
+                let vlp = self.b.ins().iconst(types::I64, lut_ptr as usize as i64);
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_find_class as *const () as usize,
+                    &[vp, vl, vlp],
+                ))
+            }
+            IoExpr::MemHash { ptr, len } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_mem_hash as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
+            IoExpr::BytesPtr { buf } => {
+                let vb = self.eval_arg(buf)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_bytes_ptr as *const () as usize,
+                    &[vb],
+                ))
+            }
+            IoExpr::BytesLen { buf } => {
+                let vb = self.eval_arg(buf)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_bytes_len as *const () as usize,
+                    &[vb],
+                ))
+            }
+            IoExpr::MapGetPtr { map, kptr, klen } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_get_ptr as *const () as usize,
+                    &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapGetLen { map, kptr, klen } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_get_len as *const () as usize,
+                    &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapGetI64 {
+                map,
+                kptr,
+                klen,
+                default,
+            } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                let vd = self.eval_arg(default)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_get_i64 as *const () as usize,
+                    &[vm, vkp, vkl, vd],
+                ))
+            }
+            IoExpr::MapHas { map, kptr, klen } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_has as *const () as usize,
+                    &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapDel { map, kptr, klen } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_del as *const () as usize,
+                    &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapLen { map } => {
+                let vm = self.eval_arg(map)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_len as *const () as usize,
+                    &[vm],
+                ))
             }
             _ => unreachable!("is_io_native_eligible checked"),
         }

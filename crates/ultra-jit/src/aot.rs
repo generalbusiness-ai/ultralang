@@ -218,6 +218,27 @@ struct RtImports {
     mem_count_u8: FuncId,
     mem_count_class: FuncId,
     mem_count_runs: FuncId,
+    mem_find_class: FuncId,
+    mem_hash: FuncId,
+    mem_copy: FuncId,
+    mem_set: FuncId,
+    bytes_new: FuncId,
+    bytes_push: FuncId,
+    bytes_push_u8: FuncId,
+    bytes_push_i64: FuncId,
+    bytes_ptr: FuncId,
+    bytes_len: FuncId,
+    bytes_clear: FuncId,
+    map_new: FuncId,
+    map_set: FuncId,
+    map_set_i64: FuncId,
+    map_get_ptr: FuncId,
+    map_get_len: FuncId,
+    map_get_i64: FuncId,
+    map_has: FuncId,
+    map_del: FuncId,
+    map_len: FuncId,
+    map_clear: FuncId,
     reg_get: FuncId,
     tbl_has: FuncId,
     tbl_get: FuncId,
@@ -370,6 +391,27 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         mem_count_u8: decl_rt("__ultra_mem_count_u8", 3, true)?,
         mem_count_class: decl_rt("__ultra_mem_count_class", 3, true)?,
         mem_count_runs: decl_rt("__ultra_mem_count_runs", 4, true)?,
+        mem_find_class: decl_rt("__ultra_mem_find_class", 3, true)?,
+        mem_hash: decl_rt("__ultra_mem_hash", 2, true)?,
+        mem_copy: decl_rt("__ultra_mem_copy", 3, false)?,
+        mem_set: decl_rt("__ultra_mem_set", 3, false)?,
+        bytes_new: decl_rt("__ultra_bytes_new", 1, true)?,
+        bytes_push: decl_rt("__ultra_bytes_push", 3, false)?,
+        bytes_push_u8: decl_rt("__ultra_bytes_push_u8", 2, false)?,
+        bytes_push_i64: decl_rt("__ultra_bytes_push_i64", 2, false)?,
+        bytes_ptr: decl_rt("__ultra_bytes_ptr", 1, true)?,
+        bytes_len: decl_rt("__ultra_bytes_len", 1, true)?,
+        bytes_clear: decl_rt("__ultra_bytes_clear", 1, false)?,
+        map_new: decl_rt("__ultra_map_new", 0, true)?,
+        map_set: decl_rt("__ultra_map_set", 5, false)?,
+        map_set_i64: decl_rt("__ultra_map_set_i64", 4, false)?,
+        map_get_ptr: decl_rt("__ultra_map_get_ptr", 3, true)?,
+        map_get_len: decl_rt("__ultra_map_get_len", 3, true)?,
+        map_get_i64: decl_rt("__ultra_map_get_i64", 4, true)?,
+        map_has: decl_rt("__ultra_map_has", 3, true)?,
+        map_del: decl_rt("__ultra_map_del", 3, true)?,
+        map_len: decl_rt("__ultra_map_len", 1, true)?,
+        map_clear: decl_rt("__ultra_map_clear", 1, false)?,
         reg_get: decl_rt("__ultra_reg_get", 1, true)?,
         tbl_has: decl_rt("__ultra_tbl_has", 2, true)?,
         tbl_get: decl_rt("__ultra_tbl_get", 3, true)?,
@@ -589,6 +631,35 @@ fn collect_io_strings(
                     visit_str_arg(idx, seen, order);
                 }
                 IoExpr::ArrLen { arr } => visit_str_arg(arr, seen, order),
+                IoExpr::MemFindClass { ptr, len, .. } | IoExpr::MemHash { ptr, len } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(len, seen, order);
+                }
+                IoExpr::BytesNew { cap } => visit_str_arg(cap, seen, order),
+                IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => {
+                    visit_str_arg(buf, seen, order);
+                }
+                IoExpr::MapNew => {}
+                IoExpr::MapGetPtr { map, kptr, klen }
+                | IoExpr::MapGetLen { map, kptr, klen }
+                | IoExpr::MapHas { map, kptr, klen }
+                | IoExpr::MapDel { map, kptr, klen } => {
+                    visit_str_arg(map, seen, order);
+                    visit_str_arg(kptr, seen, order);
+                    visit_str_arg(klen, seen, order);
+                }
+                IoExpr::MapGetI64 {
+                    map,
+                    kptr,
+                    klen,
+                    default,
+                } => {
+                    visit_str_arg(map, seen, order);
+                    visit_str_arg(kptr, seen, order);
+                    visit_str_arg(klen, seen, order);
+                    visit_str_arg(default, seen, order);
+                }
+                IoExpr::MapLen { map } => visit_str_arg(map, seen, order),
                 _ => {}
             },
             IoStmt::BufSetI32 { buf, offset, val }
@@ -610,6 +681,55 @@ fn collect_io_strings(
                 visit_str_arg(idx, seen, order);
                 visit_str_arg(val, seen, order);
             }
+            IoStmt::MemCopy { dst, src, len } => {
+                visit_str_arg(dst, seen, order);
+                visit_str_arg(src, seen, order);
+                visit_str_arg(len, seen, order);
+            }
+            IoStmt::MemSet { dst, byte, len } => {
+                visit_str_arg(dst, seen, order);
+                visit_str_arg(byte, seen, order);
+                visit_str_arg(len, seen, order);
+            }
+            IoStmt::BytesPush { buf, ptr, len } => {
+                visit_str_arg(buf, seen, order);
+                visit_str_arg(ptr, seen, order);
+                visit_str_arg(len, seen, order);
+            }
+            IoStmt::BytesPushU8 { buf, byte } => {
+                visit_str_arg(buf, seen, order);
+                visit_str_arg(byte, seen, order);
+            }
+            IoStmt::BytesPushI64 { buf, val } => {
+                visit_str_arg(buf, seen, order);
+                visit_str_arg(val, seen, order);
+            }
+            IoStmt::BytesClear { buf } => visit_str_arg(buf, seen, order),
+            IoStmt::MapSet {
+                map,
+                kptr,
+                klen,
+                vptr,
+                vlen,
+            } => {
+                visit_str_arg(map, seen, order);
+                visit_str_arg(kptr, seen, order);
+                visit_str_arg(klen, seen, order);
+                visit_str_arg(vptr, seen, order);
+                visit_str_arg(vlen, seen, order);
+            }
+            IoStmt::MapSetI64 {
+                map,
+                kptr,
+                klen,
+                val,
+            } => {
+                visit_str_arg(map, seen, order);
+                visit_str_arg(kptr, seen, order);
+                visit_str_arg(klen, seen, order);
+                visit_str_arg(val, seen, order);
+            }
+            IoStmt::MapClear { map } => visit_str_arg(map, seen, order),
             IoStmt::If {
                 cond,
                 body,
@@ -754,7 +874,13 @@ fn emit_aot_const_get(
 fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
     stmts.iter().any(|s| match s {
         IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
-            matches!(expr, IoExpr::BufAlloc { .. } | IoExpr::ArrAlloc { .. })
+            matches!(
+                expr,
+                IoExpr::BufAlloc { .. }
+                    | IoExpr::ArrAlloc { .. }
+                    | IoExpr::BytesNew { .. }
+                    | IoExpr::MapNew
+            )
         }
         IoStmt::If {
             body, else_body, ..
@@ -833,6 +959,27 @@ struct AotRtRefs {
     mem_count_u8: FuncRef,
     mem_count_class: FuncRef,
     mem_count_runs: FuncRef,
+    mem_find_class: FuncRef,
+    mem_hash: FuncRef,
+    mem_copy: FuncRef,
+    mem_set: FuncRef,
+    bytes_new: FuncRef,
+    bytes_push: FuncRef,
+    bytes_push_u8: FuncRef,
+    bytes_push_i64: FuncRef,
+    bytes_ptr: FuncRef,
+    bytes_len: FuncRef,
+    bytes_clear: FuncRef,
+    map_new: FuncRef,
+    map_set: FuncRef,
+    map_set_i64: FuncRef,
+    map_get_ptr: FuncRef,
+    map_get_len: FuncRef,
+    map_get_i64: FuncRef,
+    map_has: FuncRef,
+    map_del: FuncRef,
+    map_len: FuncRef,
+    map_clear: FuncRef,
     reg_get: FuncRef,
     tbl_has: FuncRef,
     tbl_get: FuncRef,
@@ -887,6 +1034,27 @@ fn define_aot_io_fn(
         mem_count_u8: obj.declare_func_in_func(rt.mem_count_u8, &mut ctx.func),
         mem_count_class: obj.declare_func_in_func(rt.mem_count_class, &mut ctx.func),
         mem_count_runs: obj.declare_func_in_func(rt.mem_count_runs, &mut ctx.func),
+        mem_find_class: obj.declare_func_in_func(rt.mem_find_class, &mut ctx.func),
+        mem_hash: obj.declare_func_in_func(rt.mem_hash, &mut ctx.func),
+        mem_copy: obj.declare_func_in_func(rt.mem_copy, &mut ctx.func),
+        mem_set: obj.declare_func_in_func(rt.mem_set, &mut ctx.func),
+        bytes_new: obj.declare_func_in_func(rt.bytes_new, &mut ctx.func),
+        bytes_push: obj.declare_func_in_func(rt.bytes_push, &mut ctx.func),
+        bytes_push_u8: obj.declare_func_in_func(rt.bytes_push_u8, &mut ctx.func),
+        bytes_push_i64: obj.declare_func_in_func(rt.bytes_push_i64, &mut ctx.func),
+        bytes_ptr: obj.declare_func_in_func(rt.bytes_ptr, &mut ctx.func),
+        bytes_len: obj.declare_func_in_func(rt.bytes_len, &mut ctx.func),
+        bytes_clear: obj.declare_func_in_func(rt.bytes_clear, &mut ctx.func),
+        map_new: obj.declare_func_in_func(rt.map_new, &mut ctx.func),
+        map_set: obj.declare_func_in_func(rt.map_set, &mut ctx.func),
+        map_set_i64: obj.declare_func_in_func(rt.map_set_i64, &mut ctx.func),
+        map_get_ptr: obj.declare_func_in_func(rt.map_get_ptr, &mut ctx.func),
+        map_get_len: obj.declare_func_in_func(rt.map_get_len, &mut ctx.func),
+        map_get_i64: obj.declare_func_in_func(rt.map_get_i64, &mut ctx.func),
+        map_has: obj.declare_func_in_func(rt.map_has, &mut ctx.func),
+        map_del: obj.declare_func_in_func(rt.map_del, &mut ctx.func),
+        map_len: obj.declare_func_in_func(rt.map_len, &mut ctx.func),
+        map_clear: obj.declare_func_in_func(rt.map_clear, &mut ctx.func),
         reg_get: obj.declare_func_in_func(rt.reg_get, &mut ctx.func),
         tbl_has: obj.declare_func_in_func(rt.tbl_has, &mut ctx.func),
         tbl_get: obj.declare_func_in_func(rt.tbl_get, &mut ctx.func),
@@ -1153,6 +1321,48 @@ fn import_io_refs(
                 IoExpr::ArrLen { arr } => {
                     import_str_arg(arr, obj, func, str_data_ids, str_gvs);
                 }
+                IoExpr::MemFindClass { ptr, len, lut } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                    if !const_gvs.contains_key(lut) {
+                        let (did, clen) = const_data_ids[lut];
+                        let gv = obj.declare_data_in_func(did, func);
+                        const_gvs.insert(lut.clone(), (gv, clen));
+                    }
+                }
+                IoExpr::MemHash { ptr, len } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::BytesNew { cap } => {
+                    import_str_arg(cap, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => {
+                    import_str_arg(buf, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::MapNew => {}
+                IoExpr::MapGetPtr { map, kptr, klen }
+                | IoExpr::MapGetLen { map, kptr, klen }
+                | IoExpr::MapHas { map, kptr, klen }
+                | IoExpr::MapDel { map, kptr, klen } => {
+                    import_str_arg(map, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(kptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(klen, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::MapGetI64 {
+                    map,
+                    kptr,
+                    klen,
+                    default,
+                } => {
+                    import_str_arg(map, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(kptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(klen, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(default, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::MapLen { map } => {
+                    import_str_arg(map, obj, func, str_data_ids, str_gvs);
+                }
                 _ => {}
             },
             IoStmt::BufSetI32 { buf, offset, val }
@@ -1173,6 +1383,59 @@ fn import_io_refs(
                 import_str_arg(arr, obj, func, str_data_ids, str_gvs);
                 import_str_arg(idx, obj, func, str_data_ids, str_gvs);
                 import_str_arg(val, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::MemCopy { dst, src, len } => {
+                import_str_arg(dst, obj, func, str_data_ids, str_gvs);
+                import_str_arg(src, obj, func, str_data_ids, str_gvs);
+                import_str_arg(len, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::MemSet { dst, byte, len } => {
+                import_str_arg(dst, obj, func, str_data_ids, str_gvs);
+                import_str_arg(byte, obj, func, str_data_ids, str_gvs);
+                import_str_arg(len, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::BytesPush { buf, ptr, len } => {
+                import_str_arg(buf, obj, func, str_data_ids, str_gvs);
+                import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                import_str_arg(len, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::BytesPushU8 { buf, byte } => {
+                import_str_arg(buf, obj, func, str_data_ids, str_gvs);
+                import_str_arg(byte, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::BytesPushI64 { buf, val } => {
+                import_str_arg(buf, obj, func, str_data_ids, str_gvs);
+                import_str_arg(val, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::BytesClear { buf } => {
+                import_str_arg(buf, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::MapSet {
+                map,
+                kptr,
+                klen,
+                vptr,
+                vlen,
+            } => {
+                import_str_arg(map, obj, func, str_data_ids, str_gvs);
+                import_str_arg(kptr, obj, func, str_data_ids, str_gvs);
+                import_str_arg(klen, obj, func, str_data_ids, str_gvs);
+                import_str_arg(vptr, obj, func, str_data_ids, str_gvs);
+                import_str_arg(vlen, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::MapSetI64 {
+                map,
+                kptr,
+                klen,
+                val,
+            } => {
+                import_str_arg(map, obj, func, str_data_ids, str_gvs);
+                import_str_arg(kptr, obj, func, str_data_ids, str_gvs);
+                import_str_arg(klen, obj, func, str_data_ids, str_gvs);
+                import_str_arg(val, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::MapClear { map } => {
+                import_str_arg(map, obj, func, str_data_ids, str_gvs);
             }
             IoStmt::If {
                 cond,
@@ -1348,6 +1611,81 @@ impl AotIoCtx<'_, '_> {
                     let vi = self.eval_arg(idx);
                     let vv = self.eval_arg(val);
                     crate::io_jit::emit_arr_set(self.b, va, vi, vv, *elem_size);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::MemCopy { dst, src, len } => {
+                    let vd = self.eval_arg(dst);
+                    let vs = self.eval_arg(src);
+                    let vl = self.eval_arg(len);
+                    self.b.ins().call(self.rt_refs.mem_copy, &[vd, vs, vl]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::MemSet { dst, byte, len } => {
+                    let vd = self.eval_arg(dst);
+                    let vb = self.eval_arg(byte);
+                    let vl = self.eval_arg(len);
+                    self.b.ins().call(self.rt_refs.mem_set, &[vd, vb, vl]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::BytesPush { buf, ptr, len } => {
+                    let vb = self.eval_arg(buf);
+                    let vp = self.eval_arg(ptr);
+                    let vl = self.eval_arg(len);
+                    self.b.ins().call(self.rt_refs.bytes_push, &[vb, vp, vl]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::BytesPushU8 { buf, byte } => {
+                    let vb = self.eval_arg(buf);
+                    let vc = self.eval_arg(byte);
+                    self.b.ins().call(self.rt_refs.bytes_push_u8, &[vb, vc]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::BytesPushI64 { buf, val } => {
+                    let vb = self.eval_arg(buf);
+                    let vv = self.eval_arg(val);
+                    self.b.ins().call(self.rt_refs.bytes_push_i64, &[vb, vv]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::BytesClear { buf } => {
+                    let vb = self.eval_arg(buf);
+                    self.b.ins().call(self.rt_refs.bytes_clear, &[vb]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::MapSet {
+                    map,
+                    kptr,
+                    klen,
+                    vptr,
+                    vlen,
+                } => {
+                    let vm = self.eval_arg(map);
+                    let vkp = self.eval_arg(kptr);
+                    let vkl = self.eval_arg(klen);
+                    let vvp = self.eval_arg(vptr);
+                    let vvl = self.eval_arg(vlen);
+                    self.b
+                        .ins()
+                        .call(self.rt_refs.map_set, &[vm, vkp, vkl, vvp, vvl]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::MapSetI64 {
+                    map,
+                    kptr,
+                    klen,
+                    val,
+                } => {
+                    let vm = self.eval_arg(map);
+                    let vkp = self.eval_arg(kptr);
+                    let vkl = self.eval_arg(klen);
+                    let vv = self.eval_arg(val);
+                    self.b
+                        .ins()
+                        .call(self.rt_refs.map_set_i64, &[vm, vkp, vkl, vv]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::MapClear { map } => {
+                    let vm = self.eval_arg(map);
+                    self.b.ins().call(self.rt_refs.map_clear, &[vm]);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::Break => {
@@ -1828,6 +2166,91 @@ impl AotIoCtx<'_, '_> {
                 let va = self.eval_arg(arr);
                 Ok(crate::io_jit::emit_arr_len(self.b, va))
             }
+            IoExpr::MemFindClass { ptr, len, lut } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let (gv, _) = self.const_gvs[lut];
+                let vlp = self.b.ins().symbol_value(self.ptr_ty, gv);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.mem_find_class, &[vp, vl, vlp]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MemHash { ptr, len } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let inst = self.b.ins().call(self.rt_refs.mem_hash, &[vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::BytesNew { cap } => {
+                let vc = self.eval_arg(cap);
+                let inst = self.b.ins().call(self.rt_refs.bytes_new, &[vc]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::BytesPtr { buf } => {
+                let vb = self.eval_arg(buf);
+                let inst = self.b.ins().call(self.rt_refs.bytes_ptr, &[vb]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::BytesLen { buf } => {
+                let vb = self.eval_arg(buf);
+                let inst = self.b.ins().call(self.rt_refs.bytes_len, &[vb]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapNew => {
+                let inst = self.b.ins().call(self.rt_refs.map_new, &[]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapGetPtr { map, kptr, klen } => {
+                let vm = self.eval_arg(map);
+                let vkp = self.eval_arg(kptr);
+                let vkl = self.eval_arg(klen);
+                let inst = self.b.ins().call(self.rt_refs.map_get_ptr, &[vm, vkp, vkl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapGetLen { map, kptr, klen } => {
+                let vm = self.eval_arg(map);
+                let vkp = self.eval_arg(kptr);
+                let vkl = self.eval_arg(klen);
+                let inst = self.b.ins().call(self.rt_refs.map_get_len, &[vm, vkp, vkl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapGetI64 {
+                map,
+                kptr,
+                klen,
+                default,
+            } => {
+                let vm = self.eval_arg(map);
+                let vkp = self.eval_arg(kptr);
+                let vkl = self.eval_arg(klen);
+                let vd = self.eval_arg(default);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.map_get_i64, &[vm, vkp, vkl, vd]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapHas { map, kptr, klen } => {
+                let vm = self.eval_arg(map);
+                let vkp = self.eval_arg(kptr);
+                let vkl = self.eval_arg(klen);
+                let inst = self.b.ins().call(self.rt_refs.map_has, &[vm, vkp, vkl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapDel { map, kptr, klen } => {
+                let vm = self.eval_arg(map);
+                let vkp = self.eval_arg(kptr);
+                let vkl = self.eval_arg(klen);
+                let inst = self.b.ins().call(self.rt_refs.map_del, &[vm, vkp, vkl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapLen { map } => {
+                let vm = self.eval_arg(map);
+                let inst = self.b.ins().call(self.rt_refs.map_len, &[vm]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::HotswapPoll => Ok(self.b.ins().iconst(types::I64, 0)),
         }
     }
@@ -1944,23 +2367,28 @@ int64_t __ultra_arg_ptr(int64_t idx) {
     return (int64_t)(uintptr_t)g_argv[idx];
 }
 
-typedef struct { uint8_t *raw; uint8_t *ptr; size_t len; } UltraBuf;
+typedef struct { uint8_t *raw; uint8_t *ptr; size_t len; uint8_t kind; } UltraBuf;
 static UltraBuf *g_bufs = NULL;
 static size_t g_buf_len = 0, g_buf_cap = 0;
 
-int64_t __ultra_buf_alloc(int64_t bytes) {
-    size_t sz = bytes > 0 ? (size_t)bytes : 1;
-    uint8_t *p = (uint8_t *)calloc(1, sz);
-    if (!p) return 0;
+static void __ultra_arena_push(uint8_t *raw, uint8_t *ptr, size_t len, uint8_t kind) {
     if (g_buf_len == g_buf_cap) {
         size_t nc = g_buf_cap ? g_buf_cap * 2 : 64;
         g_bufs = (UltraBuf *)realloc(g_bufs, nc * sizeof(UltraBuf));
         g_buf_cap = nc;
     }
-    g_bufs[g_buf_len].raw = p;
-    g_bufs[g_buf_len].ptr = p;
-    g_bufs[g_buf_len].len = sz;
+    g_bufs[g_buf_len].raw = raw;
+    g_bufs[g_buf_len].ptr = ptr;
+    g_bufs[g_buf_len].len = len;
+    g_bufs[g_buf_len].kind = kind;
     g_buf_len++;
+}
+
+int64_t __ultra_buf_alloc(int64_t bytes) {
+    size_t sz = bytes > 0 ? (size_t)bytes : 1;
+    uint8_t *p = (uint8_t *)calloc(1, sz);
+    if (!p) return 0;
+    __ultra_arena_push(p, p, sz, 0);
     return (int64_t)(uintptr_t)p;
 }
 int64_t __ultra_arr_alloc(int64_t elem_size, int64_t count) {
@@ -1972,16 +2400,19 @@ int64_t __ultra_arr_alloc(int64_t elem_size, int64_t count) {
     int64_t hdr[2] = { (int64_t)cnt, (int64_t)esz };
     memcpy(raw, hdr, 16);
     uint8_t *data = raw + 16;
-    if (g_buf_len == g_buf_cap) {
-        size_t nc = g_buf_cap ? g_buf_cap * 2 : 64;
-        g_bufs = (UltraBuf *)realloc(g_bufs, nc * sizeof(UltraBuf));
-        g_buf_cap = nc;
-    }
-    g_bufs[g_buf_len].raw = raw;
-    g_bufs[g_buf_len].ptr = data;
-    g_bufs[g_buf_len].len = data_sz;
-    g_buf_len++;
+    __ultra_arena_push(raw, data, data_sz, 0);
     return (int64_t)(uintptr_t)data;
+}
+typedef struct { uint8_t *data; size_t len; size_t cap; } UltraBytes;
+typedef struct { uint8_t *key; size_t klen; uint8_t *val; size_t vlen; int64_t ival; uint64_t hash; uint8_t state; uint8_t is_int; } UltraMapSlot;
+typedef struct { UltraMapSlot *slots; size_t cap; size_t len; size_t used; } UltraMap;
+static void __ultra_map_free_body(UltraMap *m) {
+    if (!m) return;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) { free(m->slots[i].key); free(m->slots[i].val); }
+    }
+    free(m->slots);
+    free(m);
 }
 int64_t __ultra_buf_mark(void) { return (int64_t)g_buf_len; }
 void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
@@ -1990,6 +2421,11 @@ void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
     for (size_t i = m; i < g_buf_len; i++) {
         if ((int64_t)(uintptr_t)g_bufs[i].ptr == ret_ptr) {
             g_bufs[keep++] = g_bufs[i];
+        } else if (g_bufs[i].kind == 1) {
+            UltraBytes *ub = (UltraBytes *)g_bufs[i].raw;
+            free(ub->data); free(ub);
+        } else if (g_bufs[i].kind == 2) {
+            __ultra_map_free_body((UltraMap *)g_bufs[i].raw);
         } else {
             free(g_bufs[i].raw);
         }
@@ -2265,6 +2701,250 @@ int64_t __ultra_mem_count_runs(int64_t ptr, int64_t len, int64_t lut_ptr, int64_
         in_run = cur;
     }
     return ((int64_t)runs << 1) | (int64_t)in_run;
+}
+int64_t __ultra_mem_find_class(int64_t ptr, int64_t len, int64_t lut_ptr) {
+    if (!ptr || len <= 0 || !lut_ptr) return -1;
+    const uint8_t *s = (const uint8_t *)(uintptr_t)ptr;
+    const int64_t *lut = (const int64_t *)(uintptr_t)lut_ptr;
+    uint8_t tbl[256];
+    int hi_zero = 1, hi_one = 1;
+    for (int k = 0; k < 256; k++) {
+        uint8_t v = lut[k] != 0 ? 1 : 0;
+        tbl[k] = v;
+        if (k >= 64) { if (v) hi_zero = 0; else hi_one = 0; }
+    }
+    size_t n = (size_t)len, i = 0;
+#ifdef __aarch64__
+    if (hi_zero) {
+        uint8x16x4_t t0 = { { vld1q_u8(tbl), vld1q_u8(tbl+16), vld1q_u8(tbl+32), vld1q_u8(tbl+48) } };
+        while (i + 16 <= n) {
+            uint8x16_t m = vqtbl4q_u8(t0, vld1q_u8(s + i));
+            uint8x16_t mask = vtstq_u8(m, m);
+            uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
+            if (bits) return (int64_t)(i + ((size_t)__builtin_ctzll(bits) >> 2));
+            i += 16;
+        }
+    } else if (hi_one) {
+        uint8_t inv[64];
+        for (int k = 0; k < 64; k++) inv[k] = 1 - tbl[k];
+        uint8x16x4_t it0 = { { vld1q_u8(inv), vld1q_u8(inv+16), vld1q_u8(inv+32), vld1q_u8(inv+48) } };
+        uint8x16_t ones = vdupq_n_u8(1);
+        while (i + 16 <= n) {
+            uint8x16_t m = veorq_u8(ones, vqtbl4q_u8(it0, vld1q_u8(s + i)));
+            uint8x16_t mask = vtstq_u8(m, m);
+            uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
+            if (bits) return (int64_t)(i + ((size_t)__builtin_ctzll(bits) >> 2));
+            i += 16;
+        }
+    } else {
+        uint8x16x4_t t0 = { { vld1q_u8(tbl), vld1q_u8(tbl+16), vld1q_u8(tbl+32), vld1q_u8(tbl+48) } };
+        uint8x16x4_t t1 = { { vld1q_u8(tbl+64), vld1q_u8(tbl+80), vld1q_u8(tbl+96), vld1q_u8(tbl+112) } };
+        uint8x16x4_t t2 = { { vld1q_u8(tbl+128), vld1q_u8(tbl+144), vld1q_u8(tbl+160), vld1q_u8(tbl+176) } };
+        uint8x16x4_t t3 = { { vld1q_u8(tbl+192), vld1q_u8(tbl+208), vld1q_u8(tbl+224), vld1q_u8(tbl+240) } };
+        uint8x16_t c64 = vdupq_n_u8(64), c128 = vdupq_n_u8(128), c192 = vdupq_n_u8(192);
+        while (i + 16 <= n) {
+            uint8x16_t v = vld1q_u8(s + i);
+            uint8x16_t m = vorrq_u8(
+                vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, c64))),
+                vorrq_u8(vqtbl4q_u8(t2, vsubq_u8(v, c128)), vqtbl4q_u8(t3, vsubq_u8(v, c192)))
+            );
+            uint8x16_t mask = vtstq_u8(m, m);
+            uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
+            if (bits) return (int64_t)(i + ((size_t)__builtin_ctzll(bits) >> 2));
+            i += 16;
+        }
+    }
+#else
+    (void)hi_zero; (void)hi_one;
+#endif
+    while (i < n) { if (tbl[s[i]]) return (int64_t)i; i++; }
+    return -1;
+}
+static uint64_t __ultra_hash_u64(const uint8_t *s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) { h ^= s[i]; h *= 1099511628211ULL; }
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+int64_t __ultra_mem_hash(int64_t ptr, int64_t len) {
+    return (int64_t)__ultra_hash_u64((ptr && len > 0) ? (const uint8_t *)(uintptr_t)ptr : NULL, (ptr && len > 0) ? (size_t)len : 0);
+}
+void __ultra_mem_copy(int64_t dst, int64_t src, int64_t len) {
+    if (dst && src && len > 0) memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, (size_t)len);
+}
+void __ultra_mem_set(int64_t dst, int64_t byte, int64_t len) {
+    if (dst && len > 0) memset((void *)(uintptr_t)dst, (int)(byte & 0xFF), (size_t)len);
+}
+static void __ultra_bytes_grow(UltraBytes *ub, size_t need) {
+    if (ub->len + need <= ub->cap) return;
+    size_t nc = ub->cap ? ub->cap * 2 : 64;
+    while (nc < ub->len + need) nc *= 2;
+    ub->data = (uint8_t *)realloc(ub->data, nc);
+    ub->cap = nc;
+}
+int64_t __ultra_bytes_new(int64_t cap) {
+    size_t c = cap > 16 ? (size_t)cap : 16;
+    UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
+    if (!ub) return 0;
+    ub->data = (uint8_t *)malloc(c);
+    ub->len = 0; ub->cap = c;
+    __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, c, 1);
+    return (int64_t)(uintptr_t)ub;
+}
+void __ultra_bytes_push(int64_t h, int64_t ptr, int64_t len) {
+    if (!h || !ptr || len <= 0) return;
+    UltraBytes *ub = (UltraBytes *)(uintptr_t)h;
+    __ultra_bytes_grow(ub, (size_t)len);
+    memcpy(ub->data + ub->len, (const void *)(uintptr_t)ptr, (size_t)len);
+    ub->len += (size_t)len;
+}
+void __ultra_bytes_push_u8(int64_t h, int64_t byte) {
+    if (!h) return;
+    UltraBytes *ub = (UltraBytes *)(uintptr_t)h;
+    __ultra_bytes_grow(ub, 1);
+    ub->data[ub->len++] = (uint8_t)(byte & 0xFF);
+}
+void __ultra_bytes_push_i64(int64_t h, int64_t val) {
+    if (!h) return;
+    uint8_t tmp[32];
+    int64_t n = __ultra_fmt_i64(val, (int64_t)(uintptr_t)tmp, 32);
+    __ultra_bytes_push(h, (int64_t)(uintptr_t)tmp, n);
+}
+int64_t __ultra_bytes_ptr(int64_t h) {
+    if (!h) return 0;
+    UltraBytes *ub = (UltraBytes *)(uintptr_t)h;
+    return (int64_t)(uintptr_t)ub->data;
+}
+int64_t __ultra_bytes_len(int64_t h) {
+    if (!h) return 0;
+    UltraBytes *ub = (UltraBytes *)(uintptr_t)h;
+    return (int64_t)ub->len;
+}
+void __ultra_bytes_clear(int64_t h) {
+    if (!h) return;
+    ((UltraBytes *)(uintptr_t)h)->len = 0;
+}
+static void __ultra_map_rehash(UltraMap *m, size_t ncap) {
+    UltraMapSlot *ns = (UltraMapSlot *)calloc(ncap, sizeof(UltraMapSlot));
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            size_t p = (size_t)m->slots[i].hash & mask;
+            while (ns[p].state == 1) p = (p + 1) & mask;
+            ns[p] = m->slots[i];
+        }
+    }
+    free(m->slots);
+    m->slots = ns; m->cap = ncap; m->used = m->len;
+}
+static UltraMapSlot *__ultra_map_find(UltraMap *m, const uint8_t *k, size_t kl, uint64_t h) {
+    if (!m || m->cap == 0) return NULL;
+    size_t mask = m->cap - 1, p = (size_t)h & mask;
+    for (;;) {
+        UltraMapSlot *s = &m->slots[p];
+        if (s->state == 0) return NULL;
+        if (s->state == 1 && s->hash == h && s->klen == kl && (kl == 0 || memcmp(s->key, k, kl) == 0)) return s;
+        p = (p + 1) & mask;
+    }
+}
+static UltraMapSlot *__ultra_map_upsert(UltraMap *m, const uint8_t *k, size_t kl) {
+    if ((m->used + 1) * 10 >= m->cap * 7) __ultra_map_rehash(m, m->cap ? m->cap * 2 : 32);
+    uint64_t h = __ultra_hash_u64(k, kl);
+    size_t mask = m->cap - 1, p = (size_t)h & mask;
+    UltraMapSlot *tomb = NULL;
+    for (;;) {
+        UltraMapSlot *s = &m->slots[p];
+        if (s->state == 0) {
+            UltraMapSlot *dst = tomb ? tomb : s;
+            if (!tomb) m->used++;
+            dst->key = (uint8_t *)malloc(kl ? kl : 1);
+            if (kl) memcpy(dst->key, k, kl);
+            dst->klen = kl; dst->val = NULL; dst->vlen = 0; dst->ival = 0;
+            dst->hash = h; dst->state = 1; dst->is_int = 0;
+            m->len++;
+            return dst;
+        }
+        if (s->state == 2 && !tomb) tomb = s;
+        else if (s->state == 1 && s->hash == h && s->klen == kl && (kl == 0 || memcmp(s->key, k, kl) == 0)) return s;
+        p = (p + 1) & mask;
+    }
+}
+int64_t __ultra_map_new(void) {
+    UltraMap *m = (UltraMap *)calloc(1, sizeof(UltraMap));
+    if (!m) return 0;
+    __ultra_map_rehash(m, 32);
+    __ultra_arena_push((uint8_t *)m, (uint8_t *)m, sizeof(UltraMap), 2);
+    return (int64_t)(uintptr_t)m;
+}
+void __ultra_map_set(int64_t h, int64_t kp, int64_t kl, int64_t vp, int64_t vl) {
+    if (!h) return;
+    const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
+    size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
+    const uint8_t *v = (vp && vl > 0) ? (const uint8_t *)(uintptr_t)vp : NULL;
+    size_t vlen = (vp && vl > 0) ? (size_t)vl : 0;
+    UltraMapSlot *s = __ultra_map_upsert((UltraMap *)(uintptr_t)h, k, klen);
+    free(s->val);
+    s->val = (uint8_t *)malloc(vlen ? vlen : 1);
+    if (vlen) memcpy(s->val, v, vlen);
+    s->vlen = vlen; s->is_int = 0;
+}
+void __ultra_map_set_i64(int64_t h, int64_t kp, int64_t kl, int64_t val) {
+    if (!h) return;
+    const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
+    size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
+    UltraMapSlot *s = __ultra_map_upsert((UltraMap *)(uintptr_t)h, k, klen);
+    free(s->val); s->val = NULL; s->vlen = 0; s->ival = val; s->is_int = 1;
+}
+int64_t __ultra_map_get_ptr(int64_t h, int64_t kp, int64_t kl) {
+    if (!h) return 0;
+    const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
+    size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
+    UltraMapSlot *s = __ultra_map_find((UltraMap *)(uintptr_t)h, k, klen, __ultra_hash_u64(k, klen));
+    return (s && !s->is_int) ? (int64_t)(uintptr_t)s->val : 0;
+}
+int64_t __ultra_map_get_len(int64_t h, int64_t kp, int64_t kl) {
+    if (!h) return -1;
+    const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
+    size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
+    UltraMapSlot *s = __ultra_map_find((UltraMap *)(uintptr_t)h, k, klen, __ultra_hash_u64(k, klen));
+    return (s && !s->is_int) ? (int64_t)s->vlen : -1;
+}
+int64_t __ultra_map_get_i64(int64_t h, int64_t kp, int64_t kl, int64_t def) {
+    if (!h) return def;
+    const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
+    size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
+    UltraMapSlot *s = __ultra_map_find((UltraMap *)(uintptr_t)h, k, klen, __ultra_hash_u64(k, klen));
+    return (s && s->is_int) ? s->ival : def;
+}
+int64_t __ultra_map_has(int64_t h, int64_t kp, int64_t kl) {
+    if (!h) return 0;
+    const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
+    size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
+    return __ultra_map_find((UltraMap *)(uintptr_t)h, k, klen, __ultra_hash_u64(k, klen)) != NULL ? 1 : 0;
+}
+int64_t __ultra_map_del(int64_t h, int64_t kp, int64_t kl) {
+    if (!h) return 0;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
+    const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
+    size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
+    UltraMapSlot *s = __ultra_map_find(m, k, klen, __ultra_hash_u64(k, klen));
+    if (!s) return 0;
+    free(s->key); free(s->val); s->key = NULL; s->val = NULL; s->state = 2; m->len--;
+    return 1;
+}
+int64_t __ultra_map_len(int64_t h) {
+    return h ? (int64_t)((UltraMap *)(uintptr_t)h)->len : 0;
+}
+void __ultra_map_clear(int64_t h) {
+    if (!h) return;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) { free(m->slots[i].key); free(m->slots[i].val); }
+        m->slots[i].key = NULL; m->slots[i].val = NULL; m->slots[i].state = 0;
+    }
+    m->len = 0; m->used = 0;
 }
 static inline int64_t u_divz(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a / b); }
 static inline int64_t u_rem(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a % b); }

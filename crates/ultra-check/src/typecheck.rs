@@ -222,6 +222,15 @@ fn check_io_stmts(
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::ArrSet { .. }
+            | IoStmt::MemCopy { .. }
+            | IoStmt::MemSet { .. }
+            | IoStmt::BytesPush { .. }
+            | IoStmt::BytesPushU8 { .. }
+            | IoStmt::BytesPushI64 { .. }
+            | IoStmt::BytesClear { .. }
+            | IoStmt::MapSet { .. }
+            | IoStmt::MapSetI64 { .. }
+            | IoStmt::MapClear { .. }
             | IoStmt::Break => {}
             IoStmt::If {
                 body, else_body, ..
@@ -391,8 +400,21 @@ fn check_io_expr(
         | IoExpr::MemCountU8 { .. }
         | IoExpr::ArrAlloc { .. }
         | IoExpr::ArrGet { .. }
-        | IoExpr::ArrLen { .. } => {}
-        IoExpr::MemCountClass { lut, .. } | IoExpr::MemCountRuns { lut, .. } => {
+        | IoExpr::ArrLen { .. }
+        | IoExpr::MemHash { .. }
+        | IoExpr::BytesNew { .. }
+        | IoExpr::BytesPtr { .. }
+        | IoExpr::BytesLen { .. }
+        | IoExpr::MapNew
+        | IoExpr::MapGetPtr { .. }
+        | IoExpr::MapGetLen { .. }
+        | IoExpr::MapGetI64 { .. }
+        | IoExpr::MapHas { .. }
+        | IoExpr::MapDel { .. }
+        | IoExpr::MapLen { .. } => {}
+        IoExpr::MemCountClass { lut, .. }
+        | IoExpr::MemCountRuns { lut, .. }
+        | IoExpr::MemFindClass { lut, .. } => {
             let Some(&(len, _)) = const_sigs.get(lut) else {
                 return Err(format!("unknown const LUT `{lut}`"));
             };

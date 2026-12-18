@@ -706,6 +706,113 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     let vv = self.eval_arg(val)?;
                     crate::io_jit::emit_arr_set(self.b, va, vi, vv, *elem_size);
                 }
+                IoStmt::MemCopy { dst, src, len } => {
+                    let vd = self.eval_arg(dst)?;
+                    let vs = self.eval_arg(src)?;
+                    let vl = self.eval_arg(len)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_mem_copy as *const () as usize,
+                        &[vd, vs, vl],
+                    );
+                }
+                IoStmt::MemSet { dst, byte, len } => {
+                    let vd = self.eval_arg(dst)?;
+                    let vb = self.eval_arg(byte)?;
+                    let vl = self.eval_arg(len)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_mem_set as *const () as usize,
+                        &[vd, vb, vl],
+                    );
+                }
+                IoStmt::BytesPush { buf, ptr, len } => {
+                    let vb = self.eval_arg(buf)?;
+                    let vp = self.eval_arg(ptr)?;
+                    let vl = self.eval_arg(len)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_bytes_push as *const () as usize,
+                        &[vb, vp, vl],
+                    );
+                }
+                IoStmt::BytesPushU8 { buf, byte } => {
+                    let vb = self.eval_arg(buf)?;
+                    let vc = self.eval_arg(byte)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_bytes_push_u8 as *const () as usize,
+                        &[vb, vc],
+                    );
+                }
+                IoStmt::BytesPushI64 { buf, val } => {
+                    let vb = self.eval_arg(buf)?;
+                    let vv = self.eval_arg(val)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_bytes_push_i64 as *const () as usize,
+                        &[vb, vv],
+                    );
+                }
+                IoStmt::BytesClear { buf } => {
+                    let vb = self.eval_arg(buf)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_bytes_clear as *const () as usize,
+                        &[vb],
+                    );
+                }
+                IoStmt::MapSet {
+                    map,
+                    kptr,
+                    klen,
+                    vptr,
+                    vlen,
+                } => {
+                    let vm = self.eval_arg(map)?;
+                    let vkp = self.eval_arg(kptr)?;
+                    let vkl = self.eval_arg(klen)?;
+                    let vvp = self.eval_arg(vptr)?;
+                    let vvl = self.eval_arg(vlen)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_map_set as *const () as usize,
+                        &[vm, vkp, vkl, vvp, vvl],
+                    );
+                }
+                IoStmt::MapSetI64 {
+                    map,
+                    kptr,
+                    klen,
+                    val,
+                } => {
+                    let vm = self.eval_arg(map)?;
+                    let vkp = self.eval_arg(kptr)?;
+                    let vkl = self.eval_arg(klen)?;
+                    let vv = self.eval_arg(val)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_map_set_i64 as *const () as usize,
+                        &[vm, vkp, vkl, vv],
+                    );
+                }
+                IoStmt::MapClear { map } => {
+                    let vm = self.eval_arg(map)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_map_clear as *const () as usize,
+                        &[vm],
+                    );
+                }
                 IoStmt::If {
                     cond,
                     body,
@@ -1225,6 +1332,131 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
             IoExpr::ArrLen { arr } => {
                 let va = self.eval_arg(arr)?;
                 Ok(crate::io_jit::emit_arr_len(self.b, va))
+            }
+            IoExpr::MemFindClass { ptr, len, lut } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                let (lut_ptr, _) = self.const_tables[lut];
+                let vlp = self.b.ins().iconst(types::I64, lut_ptr as usize as i64);
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_find_class as *const () as usize,
+                    &[vp, vl, vlp],
+                ))
+            }
+            IoExpr::MemHash { ptr, len } => {
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_mem_hash as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
+            IoExpr::BytesNew { cap } => {
+                let vc = self.eval_arg(cap)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_bytes_new as *const () as usize,
+                    &[vc],
+                ))
+            }
+            IoExpr::BytesPtr { buf } => {
+                let vb = self.eval_arg(buf)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_bytes_ptr as *const () as usize,
+                    &[vb],
+                ))
+            }
+            IoExpr::BytesLen { buf } => {
+                let vb = self.eval_arg(buf)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_bytes_len as *const () as usize,
+                    &[vb],
+                ))
+            }
+            IoExpr::MapNew => Ok(crate::io_jit::emit_intrinsic_call(
+                self.b,
+                self.ptr_ty,
+                crate::io_jit::ultra_map_new as *const () as usize,
+                &[],
+            )),
+            IoExpr::MapGetPtr { map, kptr, klen } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_get_ptr as *const () as usize,
+                    &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapGetLen { map, kptr, klen } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_get_len as *const () as usize,
+                    &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapGetI64 {
+                map,
+                kptr,
+                klen,
+                default,
+            } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                let vd = self.eval_arg(default)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_get_i64 as *const () as usize,
+                    &[vm, vkp, vkl, vd],
+                ))
+            }
+            IoExpr::MapHas { map, kptr, klen } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_has as *const () as usize,
+                    &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapDel { map, kptr, klen } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_del as *const () as usize,
+                    &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapLen { map } => {
+                let vm = self.eval_arg(map)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_len as *const () as usize,
+                    &[vm],
+                ))
             }
             IoExpr::HotswapPoll => {
                 let fptr = self.load_vtable_fn(OFF_HOTSWAP_POLL);

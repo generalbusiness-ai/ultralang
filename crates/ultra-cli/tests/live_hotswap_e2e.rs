@@ -1563,3 +1563,189 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v07_bytes_builder_hashmap_and_neon_find_class_jit_and_aot() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v07_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 3 LUTs testing all 3 ARM64 NEON vqtbl4q_u8 + ctz paths for mem_find_class:
+    //  - DELIM_LUT (hi_zero: '\r'=13, '\n'=10, ':'=58)
+    //  - NON_WS_LUT (hi_one: all >= 64 are 1, only spaces/tabs/newlines < 64 are 0)
+    //  - JSON_LUT (4-bank general: '{','}',':',',','"', plus byte 210)
+    let mut delim = [0i64; 256];
+    for &b in &[10usize, 13, 58] {
+        delim[b] = 1;
+    }
+    let mut non_ws = [1i64; 256];
+    for &b in &[9usize, 10, 13, 32] {
+        non_ws[b] = 0;
+    }
+    let mut json = [0i64; 256];
+    for &b in b"{}[],:\"" {
+        json[b as usize] = 1;
+    }
+    json[210] = 1;
+    let fmt_lut = |arr: &[i64; 256]| {
+        arr.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let src = format!(
+        r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext puts (s:str) -> i32
+
+const DELIM_LUT = [{delim}]
+const NON_WS_LUT = [{non_ws}]
+const JSON_LUT = [{json}]
+
+io build_greeting (name_ptr, name_len, code)
+  b = bytes_new 16
+  bytes_push b "HTTP/1.1 "
+  bytes_push_i64 b code
+  bytes_push b " "
+  bytes_push b name_ptr name_len
+  bytes_push_u8 b '!'
+  b
+
+io make_db ()
+  m = map_new
+  map_set m "lang" "ultralang"
+  map_set_i64 m "ver" 7
+  m
+
+io main ()
+  # 1. Auto-growing bytes builder returned across call boundary + bytes_clear
+  b = build_greeting "OK" 2 200
+  ok_b1 = (bytes_len b == 16) && (mem_eq (bytes_ptr b) "HTTP/1.1 200 OK!" 16 == 1)
+  bytes_clear b
+  bytes_push b "reused"
+  ok_b2 = (bytes_len b == 6) && (mem_eq (bytes_ptr b) "reused" 6 == 1)
+
+  # 2. Safe O(1) hash map returned across call boundary: byte vals, i64 vals, overwrite, delete, rehash
+  db = make_db
+  ok_m1 = (map_len db == 2) && (map_has db "lang" == 1) && (map_has db "nope" == 0)
+  ok_m2 = (map_get_len db "lang" == 9) && (mem_eq (map_get_ptr db "lang") "ultralang" 9 == 1)
+  ok_m3 = (map_get_i64 db "ver" -1 == 7) && (map_get_i64 db "missing" -99 == -99) && (map_get_len db "missing" == -1)
+
+  # Stress rehash across 200 distinct dynamic keys + delete half!
+  kbuf = bytes_new 32
+  for i 0 200
+    bytes_clear kbuf; bytes_push kbuf "k_"; bytes_push_i64 kbuf i
+    map_set_i64 db (bytes_ptr kbuf) (bytes_len kbuf) (i * i)
+  end
+  ok_rehash = (map_len db == 202)
+  for i 0 100
+    bytes_clear kbuf; bytes_push kbuf "k_"; bytes_push_i64 kbuf i
+    if (map_get_i64 db (bytes_ptr kbuf) (bytes_len kbuf) -1) != i * i
+      ok_rehash = 0
+    end
+    d = map_del db (bytes_ptr kbuf) (bytes_len kbuf)
+    if d != 1
+      ok_rehash = 0
+    end
+  end
+  ok_del = ok_rehash && (map_len db == 102) && (map_del db "k_0" == 0)
+  map_clear db
+  ok_clr = (map_len db == 0) && (map_has db "lang" == 0)
+
+  # 3. mem_copy, mem_set, mem_hash, and ARM64 NEON mem_find_class across all 3 LUT paths
+  arr = array u8 128
+  mem_set arr ' ' 128
+  arr[73] = ':'
+  arr[74] = 'x'
+  arr[95] = 210
+  p1 = mem_find_class arr 128 DELIM_LUT
+  p2 = mem_find_class arr 128 NON_WS_LUT
+  p3 = mem_find_class (arr + 74) 54 JSON_LUT
+  p_miss = mem_find_class arr 50 DELIM_LUT
+  # Overlapping mem_copy (memmove)
+  mem_copy (arr + 2) (arr + 73) 2
+  ok_mem = (p1 == 73) && (p2 == 73) && (p3 == 21) && (p_miss == -1) && (arr[2] == ':') && (arr[3] == 'x')
+  h1 = mem_hash "ultralang"
+  h2 = mem_hash "ultralang"
+  h3 = mem_hash "ultralang!"
+  ok_hash = (h1 == h2) && (h1 != h3)
+
+  if ok_b1 && ok_b2 && ok_m1 && ok_m2 && ok_m3 && ok_del && ok_clr && ok_mem && ok_hash
+    puts "V07_ALL_OK"
+    0
+  else
+    puts "V07_FAIL"
+    1
+  end
+"#,
+        delim = fmt_lut(&delim),
+        non_ws = fmt_lut(&non_ws),
+        json = fmt_lut(&json),
+    );
+
+    let p = tmp.join("v07.ultra");
+    std::fs::write(&p, &src).unwrap();
+
+    // 1. Check
+    let chk = Command::new(bin)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT run
+    let r_jit = Command::new(bin)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        r_jit.status.success() && String::from_utf8_lossy(&r_jit.stdout).contains("V07_ALL_OK"),
+        "JIT run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_jit.stdout),
+        String::from_utf8_lossy(&r_jit.stderr)
+    );
+
+    // 3. Pure AOT Mach-O/ELF binary + pull roundtrip
+    let exe = tmp.join("v07_aot");
+    let bld = Command::new(bin)
+        .args(["build", p.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed:\nstdout={bld_out}\nstderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let r_aot = Command::new(&exe).output().unwrap();
+    assert!(
+        r_aot.status.success() && String::from_utf8_lossy(&r_aot.stdout).contains("V07_ALL_OK"),
+        "AOT run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_aot.stdout),
+        String::from_utf8_lossy(&r_aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

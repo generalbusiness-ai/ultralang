@@ -511,6 +511,30 @@ pub enum IoExpr {
         lut: String,
         init_in: IoArg,
     },
+    /// ARM64 NEON `vqtbl4q_u8` + `ctz`: index of first byte in `ptr[0..len]` where `lut[b] != 0`, or `-1`.
+    MemFindClass { ptr: IoArg, len: IoArg, lut: String },
+    /// Fast native 64-bit hash of `ptr[0..len]`.
+    MemHash { ptr: IoArg, len: IoArg },
+    /// Safe auto-growing byte builder (`bytes_new cap` -> handle; frame-reclaimed unless returned).
+    BytesNew { cap: IoArg },
+    /// Current backing byte pointer of a `bytes` builder (valid until next push/clear).
+    BytesPtr { buf: IoArg },
+    /// Current byte length of a `bytes` builder.
+    BytesLen { buf: IoArg },
+    /// Safe O(1) native byte-key hash map (`map_new` -> handle; frame-reclaimed unless returned).
+    MapNew,
+    /// Value byte pointer for `kptr[0..klen]` (or `0` if absent).
+    MapGetPtr { map: IoArg, kptr: IoArg, klen: IoArg },
+    /// Value byte length for `kptr[0..klen]` (or `-1` if absent).
+    MapGetLen { map: IoArg, kptr: IoArg, klen: IoArg },
+    /// `i64` value for `kptr[0..klen]` (or `default` if absent).
+    MapGetI64 { map: IoArg, kptr: IoArg, klen: IoArg, default: IoArg },
+    /// `1` if key exists in map, else `0`.
+    MapHas { map: IoArg, kptr: IoArg, klen: IoArg },
+    /// Removes key from map; returns `1` if it existed, else `0`.
+    MapDel { map: IoArg, kptr: IoArg, klen: IoArg },
+    /// Number of live entries in map.
+    MapLen { map: IoArg },
     ArrAlloc { elem_size: u8, len: IoArg },
     ArrGet {
         arr: IoArg,
@@ -539,6 +563,24 @@ pub enum IoStmt {
         val: IoArg,
         elem_size: u8,
     },
+    /// Safe overlapping memory copy (`memmove`).
+    MemCopy { dst: IoArg, src: IoArg, len: IoArg },
+    /// Fast memory fill (`memset`).
+    MemSet { dst: IoArg, byte: IoArg, len: IoArg },
+    /// Appends `ptr[0..len]` to a `bytes` builder (auto-growing, zero-overflow).
+    BytesPush { buf: IoArg, ptr: IoArg, len: IoArg },
+    /// Appends a single byte to a `bytes` builder.
+    BytesPushU8 { buf: IoArg, byte: IoArg },
+    /// Formats and appends decimal `i64` directly to a `bytes` builder.
+    BytesPushI64 { buf: IoArg, val: IoArg },
+    /// Resets a `bytes` builder length to 0 (keeping capacity).
+    BytesClear { buf: IoArg },
+    /// Stores owned byte value under byte key in a `map`.
+    MapSet { map: IoArg, kptr: IoArg, klen: IoArg, vptr: IoArg, vlen: IoArg },
+    /// Stores an `i64` value under byte key in a `map`.
+    MapSetI64 { map: IoArg, kptr: IoArg, klen: IoArg, val: IoArg },
+    /// Removes all entries from a `map`.
+    MapClear { map: IoArg },
     While { cond: IoArg, body: Vec<IoStmt> },
     If {
         cond: IoArg,
@@ -993,6 +1035,15 @@ where
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::ArrSet { .. }
+            | IoStmt::MemCopy { .. }
+            | IoStmt::MemSet { .. }
+            | IoStmt::BytesPush { .. }
+            | IoStmt::BytesPushU8 { .. }
+            | IoStmt::BytesPushI64 { .. }
+            | IoStmt::BytesClear { .. }
+            | IoStmt::MapSet { .. }
+            | IoStmt::MapSetI64 { .. }
+            | IoStmt::MapClear { .. }
             | IoStmt::Break => {}
         }
     }
@@ -1084,6 +1135,15 @@ fn rewrite_io_stmts(
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::ArrSet { .. }
+            | IoStmt::MemCopy { .. }
+            | IoStmt::MemSet { .. }
+            | IoStmt::BytesPush { .. }
+            | IoStmt::BytesPushU8 { .. }
+            | IoStmt::BytesPushI64 { .. }
+            | IoStmt::BytesClear { .. }
+            | IoStmt::MapSet { .. }
+            | IoStmt::MapSetI64 { .. }
+            | IoStmt::MapClear { .. }
             | IoStmt::Break => {}
         }
     }
@@ -1347,6 +1407,15 @@ fn resolve_struct_stmts(
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::ArrSet { .. }
+            | IoStmt::MemCopy { .. }
+            | IoStmt::MemSet { .. }
+            | IoStmt::BytesPush { .. }
+            | IoStmt::BytesPushU8 { .. }
+            | IoStmt::BytesPushI64 { .. }
+            | IoStmt::BytesClear { .. }
+            | IoStmt::MapSet { .. }
+            | IoStmt::MapSetI64 { .. }
+            | IoStmt::MapClear { .. }
             | IoStmt::Break => {}
         }
     }

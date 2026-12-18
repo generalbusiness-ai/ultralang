@@ -90,19 +90,20 @@ Every major v0.3 feature came directly from watching agents trip:
   recent agent sessions for parse/type/runtime errors and compiler workarounds,
   then land minimal general-purpose fixes backed by end-to-end tests.
 
-### 5. Corpus-driven radical upgrades (`v0.4` → `v0.6`)
+### 5. Corpus-driven radical upgrades (`v0.4` → `v0.7`)
 
 Mining 48 real agent sessions and all 16 apps (73 `.ultra` files, 25,943 lines)
-uncovered systemic bottlenecks across tokens, speed, and safety — driving six
+uncovered systemic bottlenecks across tokens, speed, and safety — driving seven
 structural upgrades:
 
-| Corpus finding | `v0.4`–`v0.6` upgrade | Measured impact |
+| Corpus finding | `v0.4`–`v0.7` upgrade | Measured impact |
 | --- | --- | --- |
 | 13/13 real apps hit the 4,096-state BFS cap due to cosmetic counters; only 5 rigid invariant shapes | Exact SSA-dataflow **COI invariant slicing** + static discharge + **general `inv <name> expr <bool_expr>`** + **provable `dead_tx` detection** (`ultra-check`) | **16/16** real apps prove `exhaustive:true`; arbitrary conservation/cross-table laws & unreachable transitions verified automatically |
-| Only 14.5% of `io` routines compiled natively; standalone binaries carried 6.7 MB JIT & 34 ms startup | **100% native Cranelift `io`** (`IoHostVtable`) + **True AOT Mach-O/ELF compiler** (`cranelift-object` + `cc -O3`) | **623/623 (100%)** native; standalone binaries shrink **80×** (`6.7 MB → 84 KB`–`231 KB`), startup **9× faster** (`34 ms → 3.8 ms`), **`ultragrep` beats `ripgrep`** on 50 MB `-F -c` (`6.58 ms` vs `11.95 ms`), `-F -i -c` (`6.41 ms` vs `17.16 ms`), `-E -c` (`6.28 ms` vs `12.16 ms`), & tree `-r -F -l` (`8.15 ms` vs `12.18 ms`) |
+| Only 14.5% of `io` routines compiled natively; standalone binaries carried 6.7 MB JIT & 34 ms startup | **100% native Cranelift `io`** (`IoHostVtable`) + **True AOT Mach-O/ELF compiler** (`cranelift-object` + `cc -O3`) | **623/623 (100%)** native; standalone binaries shrink **80×** (`6.7 MB → 70 KB`–`231 KB`), startup **9× faster** (`34 ms → 3.8 ms`), **`ultragrep` beats `ripgrep`** on 50 MB `-F -c` (`6.58 ms` vs `11.95 ms`), `-F -i -c` (`6.41 ms` vs `17.16 ms`), `-E -c` (`6.28 ms` vs `12.16 ms`), & tree `-r -F -l` (`8.15 ms` vs `12.18 ms`) |
 | 2,981 `io_call`/`step`/`call` prefixes, giant `if`/`elif` & `sel` chains, verbose boilerplate | **Unified direct calls**, **`const NAME = [...]`** `.rodata` tables, **infix ops** + `+=`/`-=`/`*=`, **`match ... end`** (`a \| b =>`, `_ =>`), **`for`**, and `;` | Bit-identical BLAKE3 SSA hashes; `ultrawc/cli.ultra` shrank **49%** (`321 → 163` lines) |
 | 1,418 raw `ptr_*`/`buf_*` ops with error-prone manual byte offsets & `c_malloc`/`c_free` | First-class **typed `struct`** layouts (`alloc`, `st.field`, `sizeof`, `offsetof`) + **bounds-checked typed `array`** (`array u8\|i32\|i64`, `a[i]`, `arr_len`, `xs:T[]`) | Zero manual offsets, zero raw `malloc`/`free`, safe out-of-bounds semantics with zero UB |
-| 12 hand-rolled `itoa`s, byte-by-byte scans, UTF-8 & token counters | **SIMD byte-stream algebra**: `mem_eq`, `mem_find` (`memmem`), `mem_find_u8` (`memchr`), `mem_count_u8` (NEON 64B/iter), `mem_count_class` & `mem_count_runs` (NEON `vqtbl4q_u8` + `vextq_u8` + `vbicq_u8` over ANY 256-entry `const` LUT), `fmt_i64`, `parse_i64` | On 50 MB vs Apple `/usr/bin/wc`: **`ultrawc -l`** `7.32 ms` vs `68.17 ms` (**9.3×**), **`ultrawc -lwc`** `9.57 ms` vs `99.71 ms` (**10.4×**), **`ultrawc -m`** `16.13 ms` vs `263.95 ms` (**16.4×**), **`ultrawc -L`** `23.91 ms` vs `67.37 ms` (**2.8×**) |
+| 2,115 lines of hand-rolled string builders, open-addressing hash tables, and `c_memcpy`/`c_memset` in servers (`redis`, `http_server`, `chat_server`) | **Safe auto-growing `bytes` builders** (`bytes_new`, `bytes_push`, `bytes_push_u8/i64`, `bytes_ptr/len/clear`) + **safe O(1) native `map`** (`map_new`, `map_set[_i64]`, `map_get_ptr/len/i64`, `map_has/del/len/clear` with auto-length string literals) + `mem_copy`/`mem_set`/`mem_hash` | **9.04 M ops/sec** (200k dynamic `set` + 200k `get` + 400k key formats in `44 ms` AOT), frame-reclaimed with zero leaks & zero UB |
+| 12 hand-rolled `itoa`s, byte-by-byte scans, UTF-8 & delimiter/token scanners | **SIMD byte-stream algebra**: `mem_eq`, `mem_find` (`memmem`), `mem_find_u8` (`memchr`), `mem_count_u8` (NEON 64B/iter), `mem_count_class`, `mem_count_runs`, & **`mem_find_class`** (ARM64 NEON `vqtbl4q_u8` + `ctz` over ANY 256-entry `const` LUT), `fmt_i64`, `parse_i64` | On 50 MB vs Apple `/usr/bin/wc`: **`-l`** `7.32 ms` vs `68.17 ms` (**9.3×**), **`-lwc`** `9.57 ms` vs `99.71 ms` (**10.4×**), **`-m`** `16.13 ms` vs `263.95 ms` (**16.4×**), **`-L`** `23.91 ms` vs `67.37 ms` (**2.8×**); **`mem_find_class`** **6.91 GB/s** on 500 MB (incl. alloc+spawn) |
 
 ## Architecture
 
