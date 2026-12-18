@@ -1058,9 +1058,14 @@ fn parse_inv_kind(p: &[&str], line_no: usize) -> Result<InvKind, ParseError> {
             table: (*table).to_string(),
         }),
         ["col_implies_no_rel", table, col_s, eq_s, rel, rel_col_s] => {
+            let (col, col_name) = match col_s.parse::<usize>() {
+                Ok(idx) => (idx, None),
+                Err(_) => (0, Some((*col_s).to_string())),
+            };
             Ok(InvKind::ColImpliesNoRel {
                 table: (*table).to_string(),
-                col: parse_usize(col_s, line_no, "col")?,
+                col,
+                col_name,
                 eq_val: parse_i64(eq_s, line_no, "eq_val")?,
                 rel: (*rel).to_string(),
                 rel_col: parse_usize(rel_col_s, line_no, "rel_col")?,

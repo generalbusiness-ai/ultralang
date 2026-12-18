@@ -145,14 +145,22 @@ fn format_inv(out: &mut String, inv: &InvDef) {
         InvKind::ColImpliesNoRel {
             table,
             col,
+            col_name,
             eq_val,
             rel,
             rel_col,
         } => {
-            let _ = writeln!(
-                out,
-                "col_implies_no_rel {table} {col} {eq_val} {rel} {rel_col}"
-            );
+            if let Some(cname) = col_name {
+                let _ = writeln!(
+                    out,
+                    "col_implies_no_rel {table} {cname} {eq_val} {rel} {rel_col}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "col_implies_no_rel {table} {col} {eq_val} {rel} {rel_col}"
+                );
+            }
         }
         InvKind::CountEq { target, reg } => {
             let _ = writeln!(out, "count_eq {} {reg}", fmt_target(target));

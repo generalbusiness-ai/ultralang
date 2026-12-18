@@ -435,6 +435,7 @@ fn compile_invs(schema: &StateSchema, invs: &[InvDef]) -> Vec<CompiledInv> {
                 eq_val,
                 rel,
                 rel_col,
+                ..
             } => {
                 let (Some(&tbl_idx), Some(&rel_idx)) =
                     (tbl_map.get(table.as_str()), rel_map.get(rel.as_str()))

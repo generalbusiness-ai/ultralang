@@ -383,6 +383,8 @@ pub enum InvKind {
     ColImpliesNoRel {
         table: String,
         col: usize,
+        #[serde(default)]
+        col_name: Option<String>,
         eq_val: i64,
         rel: String,
         rel_col: usize,
@@ -690,6 +692,18 @@ impl Module {
                 {
                     *col = lookup(table, cname)?;
                 }
+            }
+        }
+        for inv in &mut self.invs {
+            if let InvKind::ColImpliesNoRel {
+                table,
+                col,
+                col_name,
+                ..
+            } = &mut inv.kind
+                && let Some(cname) = col_name.as_deref()
+            {
+                *col = lookup(table, cname)?;
             }
         }
         for io in &mut self.ios {

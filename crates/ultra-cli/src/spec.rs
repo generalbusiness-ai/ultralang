@@ -24,7 +24,7 @@ queue jobs cap 16
 ```
 Invariants (BFS model-checked at `check`/`build`/`swap`):
 - `inv <name> no_dangling <rel> <col> <tbl>`
-- `inv <name> col_implies_no_rel <tbl> <col> <val> <rel> <rel_col>`
+- `inv <name> col_implies_no_rel <tbl> <idx_or_col_name> <val> <rel> <rel_col>`
 - `inv <name> count_eq tbl|rel|queue <target> <reg>`
 - `inv <name> reg_bound <reg> ==|!=|<|<=|>|>= <lit|reg>`
 - `inv <name> count_bound tbl|rel|queue <target> ==|!=|<|<=|>|>= <lit>`
