@@ -3,6 +3,7 @@
 
 # ASCII word character: [A-Za-z0-9_]
 io ug_is_word_char (ch) -> i64
+  dummy = c_strlen "x"
   ge_a = ge ch 65
   le_z = le ch 90
   upper = and ge_a le_z
@@ -20,6 +21,7 @@ io ug_is_word_char (ch) -> i64
 
 # ASCII lowercase (non-letters unchanged)
 io ug_tolower (ch) -> i64
+  dummy = c_strlen "x"
   ge_a = ge ch 65
   le_z = le ch 90
   is_upper = and ge_a le_z
@@ -59,6 +61,7 @@ io ug_free_pattern (preg_ptr) -> i64
 
 # Fast native fixed-string search (-F). Writes (so, eo) to out_span_ptr and returns 1 on match.
 io ug_find_fixed (line_ptr, line_len, start_off, pat_ptr, pat_len, is_icase, is_word, is_line_x, out_span_ptr) -> i64
+  dummy = c_strlen "x"
   found = 0
   p = max start_off 0
   limit = sub line_len pat_len
@@ -238,3 +241,370 @@ io ug_match_line_any (line_ptr, line_len, start_off, num_pats, pat_ptrs, pat_len
     ptr_write_i64 out_span_ptr 8 best_eo
   end
   found
+
+# ---------------------------------------------------------------------------
+# Native whole-chunk helpers (pure io -> Cranelift native ARM64)
+# ---------------------------------------------------------------------------
+
+# Index of first byte of the line containing `pos`.
+io ug_line_start (buf, pos) -> i64
+  i = pos
+  done = 0
+  while eq done 0
+    if le i 0
+      done = 1
+    else
+      prev = sub i 1
+      c = ptr_read_u8 buf prev
+      if eq c '\n'
+        done = 1
+      else
+        i = prev
+      end
+    end
+  end
+  i
+
+# Index of the newline ending the line containing `pos` (or len).
+io ug_line_end (buf, len, pos) -> i64
+  i = pos
+  done = 0
+  while eq done 0
+    if ge i len
+      done = 1
+    else
+      c = ptr_read_u8 buf i
+      if eq c '\n'
+        done = 1
+      else
+        i = add i 1
+      end
+    end
+  end
+  i
+
+# Index of the last newline in buf[0..len), or -1.
+io ug_last_nl (buf, len) -> i64
+  i = sub len 1
+  res = -1
+  done = 0
+  while eq done 0
+    if lt i 0
+      done = 1
+    else
+      c = ptr_read_u8 buf i
+      if eq c '\n'
+        res = i
+        done = 1
+      else
+        i = sub i 1
+      end
+    end
+  end
+  res
+
+# Extract a safe literal prefix from a BRE/ERE pattern. Returns its byte length
+# (0 means no useful/safe prefilter). Conservative: rejects alternation, stops
+# at metacharacters, and backs off optional quantifiers.
+io ug_regex_prefix_len (pat, plen) -> i64
+  dummy = c_strlen "x"
+  i = 0
+  has_alt = 0
+  while lt i plen
+    c = ptr_read_u8 pat i
+    if eq c '|'
+      has_alt = 1
+    end
+    i = add i 1
+  end
+  if eq has_alt 1
+    id 0
+  else
+    n = 0
+    stop = 0
+    done = 0
+    while eq done 0
+      if eq stop 1
+        done = 1
+      elif ge n plen
+        done = 1
+      else
+        c = ptr_read_u8 pat n
+        ismeta = 0
+        if eq c '.'
+          ismeta = 1
+        elif eq c '['
+          ismeta = 1
+        elif eq c ']'
+          ismeta = 1
+        elif eq c '*'
+          ismeta = 1
+        elif eq c '+'
+          ismeta = 1
+        elif eq c '?'
+          ismeta = 1
+        elif eq c '('
+          ismeta = 1
+        elif eq c ')'
+          ismeta = 1
+        elif eq c '{'
+          ismeta = 1
+        elif eq c '}'
+          ismeta = 1
+        elif eq c '^'
+          ismeta = 1
+        elif eq c '$'
+          ismeta = 1
+        elif eq c '\\'
+          ismeta = 1
+        end
+        if eq ismeta 1
+          if eq c '*'
+            nm1 = sub n 1
+            n = max nm1 0
+          elif eq c '?'
+            nm1 = sub n 1
+            n = max nm1 0
+          elif eq c '{'
+            nm1 = sub n 1
+            n = max nm1 0
+          end
+          stop = 1
+        else
+          n = add n 1
+        end
+      end
+    end
+    if lt n 2
+      id 0
+    else
+      id n
+    end
+  end
+
+# Count newline bytes in buf[0..len) (native).
+io ug_count_nl (buf, len) -> i64
+  p = buf
+  rem = len
+  cnt = 0
+  while gt rem 0
+    c = ptr_read_u8 p 0
+    if eq c '\n'
+      cnt = add cnt 1
+    end
+    p = add p 1
+    rem = sub rem 1
+  end
+  cnt
+
+# Verify a full fixed-string match at buf[pos..pos+plen) with optional icase.
+io ug_match_fixed_at (buf, pos, pat, plen, icase) -> i64
+  bp = add buf pos
+  pp = pat
+  rem = plen
+  ok = 1
+  while gt rem 0
+    if eq ok 0
+      rem = 0
+    else
+      cb = ptr_read_u8 bp 0
+      pb = ptr_read_u8 pp 0
+      cbge = ge cb 65
+      cble = le cb 90
+      cbu = and cbge cble
+      cbl = add cb 32
+      cbm = sel cbu cbl cb
+      cb2 = sel icase cbm cb
+      pbge = ge pb 65
+      pble = le pb 90
+      pbu = and pbge pble
+      pbl = add pb 32
+      pbm = sel pbu pbl pb
+      pb2 = sel icase pbm pb
+      if ne cb2 pb2
+        ok = 0
+      end
+      bp = add bp 1
+      pp = add pp 1
+      rem = sub rem 1
+    end
+  end
+  ok
+
+# SWAR-accelerated fixed-string search (binary-safe, optional ASCII icase).
+# Scans 8 bytes/iteration with a has-zero first-byte filter, then verifies
+# candidate bytes. Returns match index or -1.
+io ug_find_fixed_swar (buf, len, pat, plen, start, icase) -> i64
+  found = -1
+  if le plen 0
+    id start
+  else
+    p0 = ptr_read_u8 pat 0
+    p0ge = ge p0 65
+    p0le = le p0 90
+    p0u = and p0ge p0le
+    p0low = add p0 32
+    p0m = sel p0u p0low p0
+    p0c = sel icase p0m p0
+    p0t = p0c
+    if eq icase 1
+      p0t = or p0c 0x20
+    end
+    ONE = 0x0101010101010101
+    HIGH = 0x8080808080808080
+    ORLOW = 0x2020202020202020
+    tb = mul p0t ONE
+    limit = sub len plen
+    i = max start 0
+    done = 0
+    while eq done 0
+      i8 = add i 8
+      if gt i8 len
+        done = 1
+      else
+        w = ptr_read_i64 buf i
+        wc = w
+        if eq icase 1
+          wc = or w ORLOW
+        end
+        x = xor wc tb
+        xm1 = sub x ONE
+        inv = xor x -1
+        z = and xm1 inv
+        z = and z HIGH
+        if ne z 0
+          bit = and z 0x80
+          if ne bit 0
+            pos = add i 0
+            if le pos limit
+              okm = io_call ug_match_fixed_at buf pos pat plen icase
+              if ne okm 0
+                found = pos
+              end
+            end
+          end
+          bit = and z 0x8000
+          if ne bit 0
+            pos = add i 1
+            if le pos limit
+              okm = io_call ug_match_fixed_at buf pos pat plen icase
+              if ne okm 0
+                found = pos
+              end
+            end
+          end
+          bit = and z 0x800000
+          if ne bit 0
+            pos = add i 2
+            if le pos limit
+              okm = io_call ug_match_fixed_at buf pos pat plen icase
+              if ne okm 0
+                found = pos
+              end
+            end
+          end
+          bit = and z 0x80000000
+          if ne bit 0
+            pos = add i 3
+            if le pos limit
+              okm = io_call ug_match_fixed_at buf pos pat plen icase
+              if ne okm 0
+                found = pos
+              end
+            end
+          end
+          bit = and z 0x8000000000
+          if ne bit 0
+            pos = add i 4
+            if le pos limit
+              okm = io_call ug_match_fixed_at buf pos pat plen icase
+              if ne okm 0
+                found = pos
+              end
+            end
+          end
+          bit = and z 0x800000000000
+          if ne bit 0
+            pos = add i 5
+            if le pos limit
+              okm = io_call ug_match_fixed_at buf pos pat plen icase
+              if ne okm 0
+                found = pos
+              end
+            end
+          end
+          bit = and z 0x80000000000000
+          if ne bit 0
+            pos = add i 6
+            if le pos limit
+              okm = io_call ug_match_fixed_at buf pos pat plen icase
+              if ne okm 0
+                found = pos
+              end
+            end
+          end
+          bit = and z 0x8000000000000000
+          if ne bit 0
+            pos = add i 7
+            if le pos limit
+              okm = io_call ug_match_fixed_at buf pos pat plen icase
+              if ne okm 0
+                found = pos
+              end
+            end
+          end
+          if ge found 0
+            done = 1
+          else
+            i = i8
+          end
+        else
+          i = i8
+        end
+      end
+    end
+    if lt found 0
+      tdone = 0
+      while eq tdone 0
+        if gt i limit
+          tdone = 1
+        else
+          c = ptr_read_u8 buf i
+          cge = ge c 65
+          cle = le c 90
+          cu = and cge cle
+          clow = add c 32
+          cm = sel cu clow c
+          cc = sel icase cm c
+          if eq cc p0c
+            okm = io_call ug_match_fixed_at buf i pat plen icase
+            if ne okm 0
+              found = i
+              tdone = 1
+            end
+          end
+          if lt found 0
+            i = add i 1
+          end
+        end
+      end
+    end
+    found
+  end
+
+# Count matching lines in one complete-line chunk entirely in native code.
+io ug_count_fixed_lines (buf, len, pat, plen, icase) -> i64
+  cnt = 0
+  pos = 0
+  keep = 1
+  while eq keep 1
+    hit = io_call ug_find_fixed_swar buf len pat plen pos icase
+    if lt hit 0
+      keep = 0
+    else
+      le = io_call ug_line_end buf len hit
+      cnt = add cnt 1
+      pos = add le 1
+    end
+  end
+  cnt

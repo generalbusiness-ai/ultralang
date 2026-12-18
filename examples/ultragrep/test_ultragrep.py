@@ -87,6 +87,29 @@ def main() -> int:
         (rec_dir / "sub" / "nested.txt").write_bytes(b"hay\nneedle\n")
         (rec_dir / "sub" / "other.txt").write_bytes(b"nothing\n")
 
+        # Large files for chunk-boundary / >256KB line / -n fast-path accuracy.
+        f_large = tmp / "large_lines.txt"
+        f_large.write_bytes(
+            b"\n".join(
+                [
+                    b"a" * 262140 + b"NEEDLE" + b"b" * 1000,
+                    b"short NEEDLE here",
+                    b"no match",
+                    b"x" * 300000 + b"needle" + b"y" * 100,
+                ]
+            )
+        )
+        f_many = tmp / "many_lines.txt"
+        many = []
+        for i in range(7000):
+            if i in (0, 2999, 5999, 6999):
+                many.append(f"{i:05d} target marker line".encode())
+            else:
+                many.append(f"{i:05d} filler filler filler filler filler".encode())
+        f_many.write_bytes(b"\n".join(many) + b"\n")
+        f_bin = tmp / "binary.dat"
+        f_bin.write_bytes(b"abc\x00def\nNEEDLE\x00tail\nNEEDLE line\n")
+
         # (description, args, input_bytes_or_None)
         cases: list[tuple[str, list[str], bytes | None]] = [
             ("basic BRE", ["foo"], b"foo\nbar\nfood\n"),
@@ -159,6 +182,20 @@ def main() -> int:
             ("stdin dash filename", ["foo", "-"], b"foo\nbar\n"),
             ("stdin -H label", ["-H", "foo"], b"foo\n"),
             ("no trailing newline", ["foo", str(f_no_nl)]),
+            ("large line >256KB -F -c", ["-F", "-c", "NEEDLE", str(f_large)]),
+            ("large line >256KB -F -i -c", ["-F", "-i", "-c", "needle", str(f_large)]),
+            ("large line >256KB -E -c", ["-E", "-c", "NEEDLE[0-9]?", str(f_large)]),
+            ("large line >256KB -l", ["-l", "NEEDLE", str(f_large)]),
+            ("large line >256KB -n", ["-n", "NEEDLE", str(f_large)]),
+            ("large line >256KB -F -n", ["-F", "-n", "NEEDLE", str(f_large)]),
+            ("-n fast-path accuracy many lines", ["-n", "-F", "target", str(f_many)]),
+            ("-n fast-path accuracy many lines ERE", ["-n", "target", str(f_many)]),
+            ("-c fast-path accuracy many lines", ["-F", "-c", "target", str(f_many)]),
+            ("binary file -F -c", ["-F", "-c", "NEEDLE", str(f_bin)]),
+            ("binary file -F -i -c", ["-F", "-i", "-c", "needle", str(f_bin)]),
+            ("binary file -E -c", ["-E", "-c", "NEEDLE[ ]", str(f_bin)]),
+            ("binary file -l", ["-l", "NEEDLE", str(f_bin)]),
+            ("binary file -L", ["-L", "MISSING", str(f_bin)]),
         ]
 
         for case in cases:
