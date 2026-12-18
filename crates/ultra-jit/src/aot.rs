@@ -1,0 +1,2354 @@
+//! True Ahead-of-Time (AOT) native Mach-O / ELF compiler using `cranelift-object` + system `cc`.
+//!
+//! Compiles non-hotswap UltraLang programs (`io main` without `hotswap_poll`) into tiny (~50 KB),
+//! zero-JIT standalone native executables with ~2 ms cold startup and direct native ARM64/x86_64
+//! `bl` calls for `fn`, `io`, `tx`, and C `ext` symbols — while still embedding the canonical
+//! `ULTR` payload so `ultra pull <exe>` recovers exact source with bit-identical BLAKE3 hashes.
+
+use crate::{EvalError, emit_cl_bin, emit_cl_un, is_inlinable_scalar};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, GlobalValue, InstBuilder, MemFlagsData, Signature, Value as ClVal,
+    types,
+};
+use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as ClModule};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+use ultra_check::{CheckedFn, CheckedModule};
+use ultra_ir::{
+    Arg, BinOp, FfiTy, IoArg, IoDef, IoExpr, IoStmt, Module, Op, StateSchema, TxDef, TxOp, Ty,
+    UnOp,
+};
+
+/// Returns `true` if `checked` can be compiled to a pure AOT native executable.
+pub fn is_aot_eligible(checked: &CheckedModule) -> bool {
+    let m = &checked.module;
+    // Must have an `io main` entry point.
+    if !m.ios.iter().any(|io| io.name == "main") {
+        return false;
+    }
+    // Live-hotswapping apps use the embedded live runtime instead of static AOT.
+    if m.ios.iter().any(|io| stmts_use_hotswap(&io.body)) {
+        return false;
+    }
+    // All `fn`s called by `io` or `tx` must be scalar (0..=6 args, scalar ops only).
+    let mut called_fns = HashSet::new();
+    for io in &m.ios {
+        collect_io_fn_calls(&io.body, &mut called_fns);
+    }
+    for tx in &m.txs {
+        for op in &tx.ops {
+            if let TxOp::CallFn { func, .. } = op {
+                called_fns.insert(func.clone());
+            }
+        }
+    }
+    for fname in &called_fns {
+        let Some(cf) = checked.get_fn(fname) else {
+            return false;
+        };
+        if cf.def.params.len() > 6 || !is_scalar_aot_fn(cf) {
+            return false;
+        }
+    }
+    // Check transitive scalar `fn` calls inside those `fn`s.
+    for cf in &checked.fns {
+        if called_fns.contains(&cf.def.name) && !all_transitive_fns_scalar(cf, checked) {
+            return false;
+        }
+    }
+    true
+}
+
+fn stmts_use_hotswap(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            matches!(expr, IoExpr::HotswapPoll)
+        }
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_use_hotswap(body) || stmts_use_hotswap(else_body),
+        IoStmt::While { body, .. }
+        | IoStmt::ForRange { body, .. }
+        | IoStmt::ForTbl { body, .. } => stmts_use_hotswap(body),
+        _ => false,
+    })
+}
+
+fn collect_io_fn_calls(stmts: &[IoStmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+                if let IoExpr::FnCall { func, .. } = expr {
+                    out.insert(func.clone());
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_io_fn_calls(body, out);
+                collect_io_fn_calls(else_body, out);
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => collect_io_fn_calls(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn is_scalar_aot_fn(cf: &CheckedFn) -> bool {
+    if !cf.def.params.iter().all(|p| matches!(p, Ty::Int(_)))
+        || !matches!(cf.def.ret, Ty::Int(_))
+    {
+        return false;
+    }
+    cf.def.ops.iter().all(|op| {
+        matches!(
+            op,
+            Op::Id(_)
+                | Op::Bin { .. }
+                | Op::Un { .. }
+                | Op::Sel { .. }
+                | Op::Call { .. }
+                | Op::ConstGet { .. }
+                | Op::ConstLen { .. }
+        )
+    })
+}
+
+fn all_transitive_fns_scalar(cf: &CheckedFn, checked: &CheckedModule) -> bool {
+    for op in &cf.def.ops {
+        if let Op::Call { func, .. } = op {
+            let Some(sub) = checked.get_fn(func) else {
+                return false;
+            };
+            if sub.def.params.len() > 6 || !is_scalar_aot_fn(sub) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Compiles `checked` + `packed` ULTR payload into a standalone native executable at `out_path`.
+pub fn build_aot_executable(
+    checked: &CheckedModule,
+    packed: &[u8],
+    out_path: &Path,
+) -> Result<usize, String> {
+    let obj_bytes = compile_module_to_object(checked, packed).map_err(|e| format!("aot codegen: {e}"))?;
+    let c_src = generate_c_runtime(checked);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_dir = std::env::temp_dir().join(format!("ultra_aot_{}_{}", std::process::id(), stamp));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create tmp dir: {e}"))?;
+    let obj_path = tmp_dir.join("app.o");
+    let c_path = tmp_dir.join("rt.c");
+    std::fs::write(&obj_path, &obj_bytes).map_err(|e| format!("write app.o: {e}"))?;
+    std::fs::write(&c_path, &c_src).map_err(|e| format!("write rt.c: {e}"))?;
+
+    let mut cmd = Command::new("cc");
+    cmd.arg("-O3")
+        .arg("-Wno-unused-function")
+        .arg("-Wno-unused-parameter")
+        .arg(&obj_path)
+        .arg(&c_path);
+
+    // Link any non-libc shared libraries declared via `extern "<lib>"`.
+    let mut linked_libs = HashSet::new();
+    for ext in &checked.module.externs {
+        let lib = ext.lib.as_str();
+        if lib.is_empty()
+            || lib.contains("libSystem")
+            || lib.contains("libc.so")
+            || lib == "libc"
+        {
+            continue;
+        }
+        if linked_libs.insert(lib.to_string()) {
+            cmd.arg(lib);
+        }
+    }
+    cmd.arg("-o").arg(out_path);
+
+    let output = cmd.output().map_err(|e| format!("invoke cc: {e}"))?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if !output.status.success() {
+        return Err(format!(
+            "cc link failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let size = std::fs::metadata(out_path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    Ok(size)
+}
+
+#[derive(Clone, Copy)]
+struct RtImports {
+    buf_alloc: FuncId,
+    buf_mark: FuncId,
+    buf_reset: FuncId,
+    buf_get_u8: FuncId,
+    buf_get_u32: FuncId,
+    buf_get_i64: FuncId,
+    buf_set_u8: FuncId,
+    buf_set_i32: FuncId,
+    buf_set_i64: FuncId,
+    arg_count: FuncId,
+    arg_len: FuncId,
+    arg_ptr: FuncId,
+    mem_eq: FuncId,
+    mem_find: FuncId,
+    fmt_i64: FuncId,
+    parse_i64: FuncId,
+    reg_get: FuncId,
+    tbl_has: FuncId,
+    tbl_get: FuncId,
+    tbl_count: FuncId,
+    tbl_iter_len: FuncId,
+    tbl_iter_id: FuncId,
+    rel_count: FuncId,
+}
+
+fn make_i64_sig(cc: CallConv, n_params: usize, has_ret: bool) -> Signature {
+    let mut sig = Signature::new(cc);
+    for _ in 0..n_params {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    if has_ret {
+        sig.returns.push(AbiParam::new(types::I64));
+    }
+    sig
+}
+
+fn ffi_ty_to_cl(ty: FfiTy) -> Option<types::Type> {
+    match ty {
+        FfiTy::I32 | FfiTy::U32 => Some(types::I32),
+        FfiTy::U8 => Some(types::I8),
+        FfiTy::I64 | FfiTy::Ptr | FfiTy::CStr => Some(types::I64),
+        FfiTy::Void => None,
+    }
+}
+
+fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Vec<u8>, EvalError> {
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", "speed")
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let isa_builder = cranelift_native::builder().map_err(|e| EvalError::Jit(e.to_string()))?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let frontend_cfg = isa.frontend_config();
+    let ptr_ty = isa.pointer_type();
+    let cc = isa.default_call_conv();
+
+    let obj_builder = ObjectBuilder::new(isa, "ultra_app", cranelift_module::default_libcall_names())
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let mut obj = ObjectModule::new(obj_builder);
+    let mut builder_ctx = FunctionBuilderContext::new();
+
+    // 1. Embed `ULTRA_EMBED_V1!!` + u64 len + packed ULTR bytes in `.rodata` for `ultra pull`.
+    // Construct the 16-byte magic via XOR so the literal doesn't appear in `ultra`'s own `.rodata`.
+    {
+        const MASKED: [u8; 16] = [
+            b'U' ^ 0x5A,
+            b'L' ^ 0x5A,
+            b'T' ^ 0x5A,
+            b'R' ^ 0x5A,
+            b'A' ^ 0x5A,
+            b'_' ^ 0x5A,
+            b'E' ^ 0x5A,
+            b'M' ^ 0x5A,
+            b'B' ^ 0x5A,
+            b'E' ^ 0x5A,
+            b'D' ^ 0x5A,
+            b'_' ^ 0x5A,
+            b'V' ^ 0x5A,
+            b'1' ^ 0x5A,
+            b'!' ^ 0x5A,
+            b'!' ^ 0x5A,
+        ];
+        let mut blob = Vec::with_capacity(16 + 8 + packed.len());
+        for &b in &MASKED {
+            blob.push(std::hint::black_box(b) ^ 0x5A);
+        }
+        blob.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        blob.extend_from_slice(packed);
+        let did = obj
+            .declare_data("__ultra_embed_payload", Linkage::Export, false, false)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        let mut dd = DataDescription::new();
+        dd.define(blob.into_boxed_slice());
+        dd.set_align(8);
+        obj.define_data(did, &dd)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+    }
+
+    // 2. Define `.rodata` `const` lookup tables.
+    let mut const_data_ids: HashMap<String, (DataId, usize)> = HashMap::new();
+    for (ci, c) in checked.module.consts.iter().enumerate() {
+        let mut bytes = Vec::with_capacity(c.values.len() * 8);
+        for &v in &c.values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let did = obj
+            .declare_data(&format!("__ultra_const_{ci}"), Linkage::Export, false, false)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        let mut dd = DataDescription::new();
+        dd.define(bytes.into_boxed_slice());
+        dd.set_align(8);
+        obj.define_data(did, &dd)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        const_data_ids.insert(c.name.clone(), (did, c.values.len()));
+    }
+
+    // 3. Collect & deduplicate all string literals into `.rodata`.
+    let mut str_data_ids: HashMap<String, DataId> = HashMap::new();
+    let mut all_strings = Vec::new();
+    for io in &checked.module.ios {
+        collect_io_strings(&io.body, &mut str_data_ids, &mut all_strings);
+    }
+    for (si, s) in all_strings.iter().enumerate() {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        let did = obj
+            .declare_data(&format!("__ultra_str_{si}"), Linkage::Local, false, false)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        let mut dd = DataDescription::new();
+        dd.define(bytes.into_boxed_slice());
+        obj.define_data(did, &dd)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        str_data_ids.insert(s.clone(), did);
+    }
+
+    // 4. Import C runtime helpers implemented in `rt.c`.
+    let mut decl_rt = |name: &str, n_params: usize, has_ret: bool| -> Result<FuncId, EvalError> {
+        let sig = make_i64_sig(cc, n_params, has_ret);
+        obj.declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| EvalError::Jit(e.to_string()))
+    };
+    let rt = RtImports {
+        buf_alloc: decl_rt("__ultra_buf_alloc", 1, true)?,
+        buf_mark: decl_rt("__ultra_buf_mark", 0, true)?,
+        buf_reset: decl_rt("__ultra_buf_reset", 2, false)?,
+        buf_get_u8: decl_rt("__ultra_buf_get_u8", 2, true)?,
+        buf_get_u32: decl_rt("__ultra_buf_get_u32", 2, true)?,
+        buf_get_i64: decl_rt("__ultra_buf_get_i64", 2, true)?,
+        buf_set_u8: decl_rt("__ultra_buf_set_u8", 3, false)?,
+        buf_set_i32: decl_rt("__ultra_buf_set_i32", 3, false)?,
+        buf_set_i64: decl_rt("__ultra_buf_set_i64", 3, false)?,
+        arg_count: decl_rt("__ultra_arg_count", 0, true)?,
+        arg_len: decl_rt("__ultra_arg_len", 1, true)?,
+        arg_ptr: decl_rt("__ultra_arg_ptr", 1, true)?,
+        mem_eq: decl_rt("__ultra_mem_eq", 3, true)?,
+        mem_find: decl_rt("__ultra_mem_find", 4, true)?,
+        fmt_i64: decl_rt("__ultra_fmt_i64", 3, true)?,
+        parse_i64: decl_rt("__ultra_parse_i64", 2, true)?,
+        reg_get: decl_rt("__ultra_reg_get", 1, true)?,
+        tbl_has: decl_rt("__ultra_tbl_has", 2, true)?,
+        tbl_get: decl_rt("__ultra_tbl_get", 3, true)?,
+        tbl_count: decl_rt("__ultra_tbl_count", 1, true)?,
+        tbl_iter_len: decl_rt("__ultra_tbl_iter_len", 1, true)?,
+        tbl_iter_id: decl_rt("__ultra_tbl_iter_id", 2, true)?,
+        rel_count: decl_rt("__ultra_rel_count", 1, true)?,
+    };
+
+    // 5. Declare direct C `ext` symbols (`Linkage::Import`).
+    let mut ext_ids: HashMap<String, (FuncId, Vec<FfiTy>, FfiTy)> = HashMap::new();
+    let mut sym_ids: HashMap<String, FuncId> = HashMap::new();
+    for ext in &checked.module.externs {
+        let fid = if let Some(&existing) = sym_ids.get(&ext.symbol) {
+            existing
+        } else {
+            let mut sig = Signature::new(cc);
+            for &p in &ext.params {
+                if let Some(t) = ffi_ty_to_cl(p) {
+                    sig.params.push(AbiParam::new(t));
+                }
+            }
+            if let Some(r) = ffi_ty_to_cl(ext.ret) {
+                sig.returns.push(AbiParam::new(r));
+            }
+            let id = obj
+                .declare_function(&ext.symbol, Linkage::Import, &sig)
+                .map_err(|e| EvalError::Jit(e.to_string()))?;
+            sym_ids.insert(ext.symbol.clone(), id);
+            id
+        };
+        ext_ids.insert(ext.alias.clone(), (fid, ext.params.clone(), ext.ret));
+    }
+
+    // 6. Declare all `tx` functions implemented in `rt.c` (`__ultra_tx_<idx>`).
+    let mut tx_ids: HashMap<String, FuncId> = HashMap::new();
+    for (ti, tx) in checked.module.txs.iter().enumerate() {
+        let sig = make_i64_sig(cc, tx.params.len(), true);
+        let fid = obj
+            .declare_function(&format!("__ultra_tx_{ti}"), Linkage::Import, &sig)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        tx_ids.insert(tx.name.clone(), fid);
+    }
+
+    // 7. Declare all scalar `fn`s (`__ultra_fn_<idx>`) & all `io`s (`__ultra_io_<idx>` + `__ultra_io_main`).
+    let mut fn_ids: HashMap<String, FuncId> = HashMap::new();
+    for (fi, cf) in checked.fns.iter().enumerate() {
+        if cf.def.params.len() <= 6 && is_scalar_aot_fn(cf) {
+            let sig = make_i64_sig(cc, cf.def.params.len(), true);
+            let fid = obj
+                .declare_function(&format!("__ultra_fn_{fi}"), Linkage::Export, &sig)
+                .map_err(|e| EvalError::Jit(e.to_string()))?;
+            fn_ids.insert(cf.def.name.clone(), fid);
+        }
+    }
+    let mut io_ids: HashMap<String, FuncId> = HashMap::new();
+    for (ii, io) in checked.module.ios.iter().enumerate() {
+        let sig = make_i64_sig(cc, io.params.len(), true);
+        let sym_name = if io.name == "main" {
+            "__ultra_io_main".to_string()
+        } else {
+            format!("__ultra_io_{ii}")
+        };
+        let linkage = if io.name == "main" {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
+        let fid = obj
+            .declare_function(&sym_name, linkage, &sig)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        io_ids.insert(io.name.clone(), fid);
+    }
+
+    // 8. Define all scalar `fn`s.
+    for cf in &checked.fns {
+        let Some(&fid) = fn_ids.get(&cf.def.name) else {
+            continue;
+        };
+        define_aot_scalar_fn(
+            &mut obj,
+            &mut builder_ctx,
+            frontend_cfg,
+            ptr_ty,
+            cc,
+            fid,
+            cf,
+            &fn_ids,
+            &const_data_ids,
+        )?;
+    }
+
+    // 9. Define all `io` routines (direct register ABI + direct native `bl` calls!).
+    for io in &checked.module.ios {
+        let fid = io_ids[&io.name];
+        define_aot_io_fn(
+            &mut obj,
+            &mut builder_ctx,
+            frontend_cfg,
+            ptr_ty,
+            cc,
+            fid,
+            io,
+            checked,
+            &rt,
+            &ext_ids,
+            &fn_ids,
+            &io_ids,
+            &tx_ids,
+            &const_data_ids,
+            &str_data_ids,
+        )?;
+    }
+
+    let product = obj.finish();
+    product.emit().map_err(|e| EvalError::Jit(e.to_string()))
+}
+
+fn visit_str_arg(a: &IoArg, seen: &mut HashMap<String, DataId>, order: &mut Vec<String>) {
+    if let IoArg::Str(s) = a
+        && !seen.contains_key(s)
+    {
+        seen.insert(s.clone(), DataId::from_u32(0));
+        order.push(s.clone());
+    }
+}
+
+fn collect_io_strings(
+    stmts: &[IoStmt],
+    seen: &mut HashMap<String, DataId>,
+    order: &mut Vec<String>,
+) {
+    for s in stmts {
+        match s {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => match expr {
+                IoExpr::Val(a) | IoExpr::Un { a, .. } => visit_str_arg(a, seen, order),
+                IoExpr::Bin { a, b, .. } => {
+                    visit_str_arg(a, seen, order);
+                    visit_str_arg(b, seen, order);
+                }
+                IoExpr::Sel { cond, t, f } => {
+                    visit_str_arg(cond, seen, order);
+                    visit_str_arg(t, seen, order);
+                    visit_str_arg(f, seen, order);
+                }
+                IoExpr::ExtCall { args, .. }
+                | IoExpr::FnCall { args, .. }
+                | IoExpr::StepTx { args, .. }
+                | IoExpr::IoCall { args, .. } => {
+                    for a in args {
+                        visit_str_arg(a, seen, order);
+                    }
+                }
+                IoExpr::BufGetU32 { buf, offset }
+                | IoExpr::BufGetI64 { buf, offset }
+                | IoExpr::BufGetU8 { buf, offset } => {
+                    visit_str_arg(buf, seen, order);
+                    visit_str_arg(offset, seen, order);
+                }
+                IoExpr::PtrReadU8 { ptr, offset }
+                | IoExpr::PtrReadI32 { ptr, offset }
+                | IoExpr::PtrReadI64 { ptr, offset } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(offset, seen, order);
+                }
+                IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => {
+                    visit_str_arg(id, seen, order)
+                }
+                IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => {
+                    visit_str_arg(index, seen, order)
+                }
+                IoExpr::ConstGet { idx, .. } => visit_str_arg(idx, seen, order),
+                IoExpr::MemEq { a, b, len } => {
+                    visit_str_arg(a, seen, order);
+                    visit_str_arg(b, seen, order);
+                    visit_str_arg(len, seen, order);
+                }
+                IoExpr::MemFind {
+                    hay,
+                    hlen,
+                    needle,
+                    nlen,
+                } => {
+                    visit_str_arg(hay, seen, order);
+                    visit_str_arg(hlen, seen, order);
+                    visit_str_arg(needle, seen, order);
+                    visit_str_arg(nlen, seen, order);
+                }
+                IoExpr::FmtI64 { val, dst, cap } => {
+                    visit_str_arg(val, seen, order);
+                    visit_str_arg(dst, seen, order);
+                    visit_str_arg(cap, seen, order);
+                }
+                IoExpr::ParseI64 { ptr, len } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(len, seen, order);
+                }
+                _ => {}
+            },
+            IoStmt::BufSetI32 { buf, offset, val }
+            | IoStmt::BufSetI64 { buf, offset, val }
+            | IoStmt::BufSetU8 { buf, offset, val } => {
+                visit_str_arg(buf, seen, order);
+                visit_str_arg(offset, seen, order);
+                visit_str_arg(val, seen, order);
+            }
+            IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                visit_str_arg(ptr, seen, order);
+                visit_str_arg(offset, seen, order);
+                visit_str_arg(val, seen, order);
+            }
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
+                visit_str_arg(cond, seen, order);
+                collect_io_strings(body, seen, order);
+                collect_io_strings(else_body, seen, order);
+            }
+            IoStmt::While { cond, body } => {
+                visit_str_arg(cond, seen, order);
+                collect_io_strings(body, seen, order);
+            }
+            IoStmt::ForRange {
+                start, end, body, ..
+            } => {
+                visit_str_arg(start, seen, order);
+                visit_str_arg(end, seen, order);
+                collect_io_strings(body, seen, order);
+            }
+            IoStmt::ForTbl { body, .. } => collect_io_strings(body, seen, order),
+            IoStmt::Break => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn define_aot_scalar_fn(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    fid: FuncId,
+    cf: &CheckedFn,
+    fn_ids: &HashMap<String, FuncId>,
+    const_data_ids: &HashMap<String, (DataId, usize)>,
+) -> Result<(), EvalError> {
+    let mut ctx = obj.make_context();
+    ctx.func.signature = make_i64_sig(cc, cf.def.params.len(), true);
+
+    let mut fn_refs: HashMap<String, FuncRef> = HashMap::new();
+    let mut const_gvs: HashMap<String, (GlobalValue, usize)> = HashMap::new();
+    for op in &cf.def.ops {
+        match op {
+            Op::Call { func, .. } if !fn_refs.contains_key(func) => {
+                let fref = obj.declare_func_in_func(fn_ids[func], &mut ctx.func);
+                fn_refs.insert(func.clone(), fref);
+            }
+            Op::ConstGet { name, .. } if !const_gvs.contains_key(name) => {
+                let (did, len) = const_data_ids[name];
+                let gv = obj.declare_data_in_func(did, &mut ctx.func);
+                const_gvs.insert(name.clone(), (gv, len));
+            }
+            _ => {}
+        }
+    }
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+
+        let mut vals: Vec<ClVal> = b.block_params(entry).to_vec();
+        let resolve = |a: &Arg, vals: &[ClVal], b: &mut FunctionBuilder| match *a {
+            Arg::Ref(i) => vals[i.0 as usize],
+            Arg::Lit(c) => b.ins().iconst(types::I64, c),
+        };
+        for op in &cf.def.ops {
+            let v = match op {
+                Op::Id(a) => resolve(a, &vals, &mut b),
+                Op::Bin { op, a, b: b_arg } => {
+                    let va = resolve(a, &vals, &mut b);
+                    let vb = resolve(b_arg, &vals, &mut b);
+                    emit_cl_bin(&mut b, *op, va, vb)
+                }
+                Op::Un { op, a } => {
+                    let va = resolve(a, &vals, &mut b);
+                    emit_cl_un(&mut b, *op, va)
+                }
+                Op::Sel { cond, t, f } => {
+                    let vc = resolve(cond, &vals, &mut b);
+                    let vt = resolve(t, &vals, &mut b);
+                    let vf = resolve(f, &vals, &mut b);
+                    let z = b.ins().iconst(types::I64, 0);
+                    let nz = b.ins().icmp(IntCC::NotEqual, vc, z);
+                    b.ins().select(nz, vt, vf)
+                }
+                Op::Call { func, args } => {
+                    let av: Vec<ClVal> = args.iter().map(|a| resolve(a, &vals, &mut b)).collect();
+                    let inst = b.ins().call(fn_refs[func], &av);
+                    b.inst_results(inst)[0]
+                }
+                Op::ConstGet { name, idx } => {
+                    let iv = resolve(idx, &vals, &mut b);
+                    let (gv, len) = const_gvs[name];
+                    emit_aot_const_get(&mut b, ptr_ty, gv, len, iv)
+                }
+                Op::ConstLen { name } => {
+                    let (_, len) = const_data_ids[name];
+                    b.ins().iconst(types::I64, len as i64)
+                }
+                _ => return Err(EvalError::Jit("non-scalar op in AOT fn".into())),
+            };
+            vals.push(v);
+        }
+        let ret = vals
+            .last()
+            .copied()
+            .unwrap_or_else(|| b.ins().iconst(types::I64, 0));
+        b.ins().return_(&[ret]);
+        b.finalize(frontend_cfg);
+    }
+
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(())
+}
+
+fn emit_aot_const_get(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    gv: GlobalValue,
+    len: usize,
+    idx: ClVal,
+) -> ClVal {
+    let zero = b.ins().iconst(types::I64, 0);
+    let max_i = b.ins().iconst(types::I64, len.saturating_sub(1) as i64);
+    let lt0 = b.ins().icmp(IntCC::SignedLessThan, idx, zero);
+    let c0 = b.ins().select(lt0, zero, idx);
+    let gtmax = b.ins().icmp(IntCC::SignedGreaterThan, c0, max_i);
+    let clamped = b.ins().select(gtmax, max_i, c0);
+    let byte_off = b.ins().ishl_imm_u(clamped, 3);
+    let base = b.ins().symbol_value(ptr_ty, gv);
+    let addr = b.ins().iadd(base, byte_off);
+    b.ins().load(types::I64, MemFlagsData::new(), addr, 0)
+}
+
+fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            matches!(expr, IoExpr::BufAlloc { .. })
+        }
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_use_buf_alloc(body) || stmts_use_buf_alloc(else_body),
+        IoStmt::While { body, .. }
+        | IoStmt::ForRange { body, .. }
+        | IoStmt::ForTbl { body, .. } => stmts_use_buf_alloc(body),
+        _ => false,
+    })
+}
+
+fn collect_vars(stmts: &[IoStmt], vars: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            IoStmt::Let { name, .. } | IoStmt::Set { name, .. } => {
+                if !vars.contains(name) {
+                    vars.push(name.clone());
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_vars(body, vars);
+                collect_vars(else_body, vars);
+            }
+            IoStmt::While { body, .. } => collect_vars(body, vars),
+            IoStmt::ForRange { var, body, .. } => {
+                if !vars.contains(var) {
+                    vars.push(var.clone());
+                }
+                collect_vars(body, vars);
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                if !vars.contains(id_var) {
+                    vars.push(id_var.clone());
+                }
+                collect_vars(body, vars);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct AotIoCtx<'a, 'b> {
+    b: &'a mut FunctionBuilder<'b>,
+    ptr_ty: types::Type,
+    checked: &'a CheckedModule,
+    vars: HashMap<String, Variable>,
+    non_neg_vars: HashSet<String>,
+    rt_refs: AotRtRefs,
+    ext_refs: HashMap<String, (FuncRef, Vec<FfiTy>, FfiTy)>,
+    fn_refs: HashMap<String, FuncRef>,
+    io_refs: HashMap<String, FuncRef>,
+    tx_refs: HashMap<String, FuncRef>,
+    const_gvs: HashMap<String, (GlobalValue, usize)>,
+    str_gvs: HashMap<String, GlobalValue>,
+}
+
+struct AotRtRefs {
+    buf_alloc: FuncRef,
+    buf_get_u8: FuncRef,
+    buf_get_u32: FuncRef,
+    buf_get_i64: FuncRef,
+    buf_set_u8: FuncRef,
+    buf_set_i32: FuncRef,
+    buf_set_i64: FuncRef,
+    arg_count: FuncRef,
+    arg_len: FuncRef,
+    arg_ptr: FuncRef,
+    mem_eq: FuncRef,
+    mem_find: FuncRef,
+    fmt_i64: FuncRef,
+    parse_i64: FuncRef,
+    reg_get: FuncRef,
+    tbl_has: FuncRef,
+    tbl_get: FuncRef,
+    tbl_count: FuncRef,
+    tbl_iter_len: FuncRef,
+    tbl_iter_id: FuncRef,
+    rel_count: FuncRef,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn define_aot_io_fn(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    fid: FuncId,
+    io_def: &IoDef,
+    checked: &CheckedModule,
+    rt: &RtImports,
+    ext_ids: &HashMap<String, (FuncId, Vec<FfiTy>, FfiTy)>,
+    fn_ids: &HashMap<String, FuncId>,
+    io_ids: &HashMap<String, FuncId>,
+    tx_ids: &HashMap<String, FuncId>,
+    const_data_ids: &HashMap<String, (DataId, usize)>,
+    str_data_ids: &HashMap<String, DataId>,
+) -> Result<(), EvalError> {
+    let mut ctx = obj.make_context();
+    ctx.func.signature = make_i64_sig(cc, io_def.params.len(), true);
+
+    let uses_buf = stmts_use_buf_alloc(&io_def.body);
+    let buf_mark_ref = uses_buf.then(|| obj.declare_func_in_func(rt.buf_mark, &mut ctx.func));
+    let buf_reset_ref = uses_buf.then(|| obj.declare_func_in_func(rt.buf_reset, &mut ctx.func));
+
+    let rt_refs = AotRtRefs {
+        buf_alloc: obj.declare_func_in_func(rt.buf_alloc, &mut ctx.func),
+        buf_get_u8: obj.declare_func_in_func(rt.buf_get_u8, &mut ctx.func),
+        buf_get_u32: obj.declare_func_in_func(rt.buf_get_u32, &mut ctx.func),
+        buf_get_i64: obj.declare_func_in_func(rt.buf_get_i64, &mut ctx.func),
+        buf_set_u8: obj.declare_func_in_func(rt.buf_set_u8, &mut ctx.func),
+        buf_set_i32: obj.declare_func_in_func(rt.buf_set_i32, &mut ctx.func),
+        buf_set_i64: obj.declare_func_in_func(rt.buf_set_i64, &mut ctx.func),
+        arg_count: obj.declare_func_in_func(rt.arg_count, &mut ctx.func),
+        arg_len: obj.declare_func_in_func(rt.arg_len, &mut ctx.func),
+        arg_ptr: obj.declare_func_in_func(rt.arg_ptr, &mut ctx.func),
+        mem_eq: obj.declare_func_in_func(rt.mem_eq, &mut ctx.func),
+        mem_find: obj.declare_func_in_func(rt.mem_find, &mut ctx.func),
+        fmt_i64: obj.declare_func_in_func(rt.fmt_i64, &mut ctx.func),
+        parse_i64: obj.declare_func_in_func(rt.parse_i64, &mut ctx.func),
+        reg_get: obj.declare_func_in_func(rt.reg_get, &mut ctx.func),
+        tbl_has: obj.declare_func_in_func(rt.tbl_has, &mut ctx.func),
+        tbl_get: obj.declare_func_in_func(rt.tbl_get, &mut ctx.func),
+        tbl_count: obj.declare_func_in_func(rt.tbl_count, &mut ctx.func),
+        tbl_iter_len: obj.declare_func_in_func(rt.tbl_iter_len, &mut ctx.func),
+        tbl_iter_id: obj.declare_func_in_func(rt.tbl_iter_id, &mut ctx.func),
+        rel_count: obj.declare_func_in_func(rt.rel_count, &mut ctx.func),
+    };
+
+    // Import only the referenced ext/fn/io/tx/const/str symbols into this function.
+    let mut ext_refs = HashMap::new();
+    let mut fn_refs = HashMap::new();
+    let mut io_refs = HashMap::new();
+    let mut tx_refs = HashMap::new();
+    let mut const_gvs = HashMap::new();
+    let mut str_gvs = HashMap::new();
+    import_io_refs(
+        &io_def.body,
+        obj,
+        &mut ctx.func,
+        ext_ids,
+        fn_ids,
+        io_ids,
+        tx_ids,
+        const_data_ids,
+        str_data_ids,
+        &mut ext_refs,
+        &mut fn_refs,
+        &mut io_refs,
+        &mut tx_refs,
+        &mut const_gvs,
+        &mut str_gvs,
+    );
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+
+        let mark = buf_mark_ref.map(|fref| {
+            let inst = b.ins().call(fref, &[]);
+            b.inst_results(inst)[0]
+        });
+
+        let mut all_vars: Vec<String> = io_def.params.clone();
+        collect_vars(&io_def.body, &mut all_vars);
+        let mut vars = HashMap::new();
+        let zero = b.ins().iconst(types::I64, 0);
+        for name in &all_vars {
+            let v = b.declare_var(types::I64);
+            b.def_var(v, zero);
+            vars.insert(name.clone(), v);
+        }
+        let params: Vec<ClVal> = b.block_params(entry).to_vec();
+        for (i, pname) in io_def.params.iter().enumerate() {
+            b.def_var(vars[pname], params[i]);
+        }
+
+        let mut ic = AotIoCtx {
+            b: &mut b,
+            ptr_ty,
+            checked,
+            vars,
+            non_neg_vars: HashSet::new(),
+            rt_refs,
+            ext_refs,
+            fn_refs,
+            io_refs,
+            tx_refs,
+            const_gvs,
+            str_gvs,
+        };
+        let (last_val, terminated) = ic.emit_stmts(&io_def.body, None)?;
+        if !terminated {
+            if let (Some(fref), Some(m)) = (buf_reset_ref, mark) {
+                ic.b.ins().call(fref, &[m, last_val]);
+            }
+            ic.b.ins().return_(&[last_val]);
+        }
+        b.finalize(frontend_cfg);
+    }
+
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(())
+}
+
+fn import_str_arg(
+    a: &IoArg,
+    obj: &mut ObjectModule,
+    func: &mut cranelift_codegen::ir::Function,
+    str_data_ids: &HashMap<String, DataId>,
+    str_gvs: &mut HashMap<String, GlobalValue>,
+) {
+    if let IoArg::Str(s) = a
+        && !str_gvs.contains_key(s)
+    {
+        let did = str_data_ids[s];
+        let gv = obj.declare_data_in_func(did, func);
+        str_gvs.insert(s.clone(), gv);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_io_refs(
+    stmts: &[IoStmt],
+    obj: &mut ObjectModule,
+    func: &mut cranelift_codegen::ir::Function,
+    ext_ids: &HashMap<String, (FuncId, Vec<FfiTy>, FfiTy)>,
+    fn_ids: &HashMap<String, FuncId>,
+    io_ids: &HashMap<String, FuncId>,
+    tx_ids: &HashMap<String, FuncId>,
+    const_data_ids: &HashMap<String, (DataId, usize)>,
+    str_data_ids: &HashMap<String, DataId>,
+    ext_refs: &mut HashMap<String, (FuncRef, Vec<FfiTy>, FfiTy)>,
+    fn_refs: &mut HashMap<String, FuncRef>,
+    io_refs: &mut HashMap<String, FuncRef>,
+    tx_refs: &mut HashMap<String, FuncRef>,
+    const_gvs: &mut HashMap<String, (GlobalValue, usize)>,
+    str_gvs: &mut HashMap<String, GlobalValue>,
+) {
+    for s in stmts {
+        match s {
+            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => match expr {
+                IoExpr::Val(a) | IoExpr::Un { a, .. } => {
+                    import_str_arg(a, obj, func, str_data_ids, str_gvs)
+                }
+                IoExpr::Bin { a, b, .. } => {
+                    import_str_arg(a, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(b, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::Sel { cond, t, f } => {
+                    import_str_arg(cond, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(t, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(f, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::ExtCall { name, args } => {
+                    for a in args {
+                        import_str_arg(a, obj, func, str_data_ids, str_gvs);
+                    }
+                    if !ext_refs.contains_key(name) {
+                        let (fid, ref ps, ret) = ext_ids[name];
+                        let fref = obj.declare_func_in_func(fid, func);
+                        ext_refs.insert(name.clone(), (fref, ps.clone(), ret));
+                    }
+                }
+                IoExpr::FnCall { func: fname, args } => {
+                    for a in args {
+                        import_str_arg(a, obj, func, str_data_ids, str_gvs);
+                    }
+                    if !fn_refs.contains_key(fname) {
+                        let fref = obj.declare_func_in_func(fn_ids[fname], func);
+                        fn_refs.insert(fname.clone(), fref);
+                    }
+                }
+                IoExpr::IoCall { func: iname, args } => {
+                    for a in args {
+                        import_str_arg(a, obj, func, str_data_ids, str_gvs);
+                    }
+                    if !io_refs.contains_key(iname) {
+                        let fref = obj.declare_func_in_func(io_ids[iname], func);
+                        io_refs.insert(iname.clone(), fref);
+                    }
+                }
+                IoExpr::StepTx { tx, args } => {
+                    for a in args {
+                        import_str_arg(a, obj, func, str_data_ids, str_gvs);
+                    }
+                    if !tx_refs.contains_key(tx) {
+                        let fref = obj.declare_func_in_func(tx_ids[tx], func);
+                        tx_refs.insert(tx.clone(), fref);
+                    }
+                }
+                IoExpr::ConstGet { name, idx } => {
+                    import_str_arg(idx, obj, func, str_data_ids, str_gvs);
+                    if !const_gvs.contains_key(name) {
+                        let (did, len) = const_data_ids[name];
+                        let gv = obj.declare_data_in_func(did, func);
+                        const_gvs.insert(name.clone(), (gv, len));
+                    }
+                }
+                IoExpr::BufGetU32 { buf, offset }
+                | IoExpr::BufGetI64 { buf, offset }
+                | IoExpr::BufGetU8 { buf, offset } => {
+                    import_str_arg(buf, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(offset, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::PtrReadU8 { ptr, offset }
+                | IoExpr::PtrReadI32 { ptr, offset }
+                | IoExpr::PtrReadI64 { ptr, offset } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(offset, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => {
+                    import_str_arg(id, obj, func, str_data_ids, str_gvs)
+                }
+                IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => {
+                    import_str_arg(index, obj, func, str_data_ids, str_gvs)
+                }
+                IoExpr::MemEq { a, b, len } => {
+                    import_str_arg(a, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(b, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::MemFind {
+                    hay,
+                    hlen,
+                    needle,
+                    nlen,
+                } => {
+                    import_str_arg(hay, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(hlen, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(needle, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(nlen, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::FmtI64 { val, dst, cap } => {
+                    import_str_arg(val, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(dst, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(cap, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::ParseI64 { ptr, len } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                }
+                _ => {}
+            },
+            IoStmt::BufSetI32 { buf, offset, val }
+            | IoStmt::BufSetI64 { buf, offset, val }
+            | IoStmt::BufSetU8 { buf, offset, val } => {
+                import_str_arg(buf, obj, func, str_data_ids, str_gvs);
+                import_str_arg(offset, obj, func, str_data_ids, str_gvs);
+                import_str_arg(val, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                import_str_arg(offset, obj, func, str_data_ids, str_gvs);
+                import_str_arg(val, obj, func, str_data_ids, str_gvs);
+            }
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
+                import_str_arg(cond, obj, func, str_data_ids, str_gvs);
+                import_io_refs(
+                    body,
+                    obj,
+                    func,
+                    ext_ids,
+                    fn_ids,
+                    io_ids,
+                    tx_ids,
+                    const_data_ids,
+                    str_data_ids,
+                    ext_refs,
+                    fn_refs,
+                    io_refs,
+                    tx_refs,
+                    const_gvs,
+                    str_gvs,
+                );
+                import_io_refs(
+                    else_body,
+                    obj,
+                    func,
+                    ext_ids,
+                    fn_ids,
+                    io_ids,
+                    tx_ids,
+                    const_data_ids,
+                    str_data_ids,
+                    ext_refs,
+                    fn_refs,
+                    io_refs,
+                    tx_refs,
+                    const_gvs,
+                    str_gvs,
+                );
+            }
+            IoStmt::While { cond, body } => {
+                import_str_arg(cond, obj, func, str_data_ids, str_gvs);
+                import_io_refs(
+                    body,
+                    obj,
+                    func,
+                    ext_ids,
+                    fn_ids,
+                    io_ids,
+                    tx_ids,
+                    const_data_ids,
+                    str_data_ids,
+                    ext_refs,
+                    fn_refs,
+                    io_refs,
+                    tx_refs,
+                    const_gvs,
+                    str_gvs,
+                );
+            }
+            IoStmt::ForRange {
+                start, end, body, ..
+            } => {
+                import_str_arg(start, obj, func, str_data_ids, str_gvs);
+                import_str_arg(end, obj, func, str_data_ids, str_gvs);
+                import_io_refs(
+                    body,
+                    obj,
+                    func,
+                    ext_ids,
+                    fn_ids,
+                    io_ids,
+                    tx_ids,
+                    const_data_ids,
+                    str_data_ids,
+                    ext_refs,
+                    fn_refs,
+                    io_refs,
+                    tx_refs,
+                    const_gvs,
+                    str_gvs,
+                );
+            }
+            IoStmt::ForTbl { body, .. } => import_io_refs(
+                body,
+                obj,
+                func,
+                ext_ids,
+                fn_ids,
+                io_ids,
+                tx_ids,
+                const_data_ids,
+                str_data_ids,
+                ext_refs,
+                fn_refs,
+                io_refs,
+                tx_refs,
+                const_gvs,
+                str_gvs,
+            ),
+            IoStmt::Break => {}
+        }
+    }
+}
+
+impl AotIoCtx<'_, '_> {
+    fn eval_arg(&mut self, a: &IoArg) -> ClVal {
+        match a {
+            IoArg::Lit(c) => self.b.ins().iconst(types::I64, *c),
+            IoArg::Var(name) => self.b.use_var(self.vars[name]),
+            IoArg::Str(s) => {
+                let gv = self.str_gvs[s];
+                self.b.ins().symbol_value(self.ptr_ty, gv)
+            }
+        }
+    }
+
+    fn emit_stmts(&mut self, stmts: &[IoStmt], break_blk: Option<Block>) -> Result<(ClVal, bool), EvalError> {
+        let mut last = self.b.ins().iconst(types::I64, 0);
+        for s in stmts {
+            match s {
+                IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                    let v = self.eval_expr(expr)?;
+                    self.b.def_var(self.vars[name], v);
+                    self.non_neg_vars.remove(name);
+                    last = v;
+                }
+                IoStmt::Expr(expr) => {
+                    last = self.eval_expr(expr)?;
+                }
+                IoStmt::BufSetU8 { buf, offset, val } => {
+                    let vb = self.eval_arg(buf);
+                    let vo = self.eval_arg(offset);
+                    let vv = self.eval_arg(val);
+                    self.b.ins().call(self.rt_refs.buf_set_u8, &[vb, vo, vv]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::BufSetI32 { buf, offset, val } => {
+                    let vb = self.eval_arg(buf);
+                    let vo = self.eval_arg(offset);
+                    let vv = self.eval_arg(val);
+                    self.b.ins().call(self.rt_refs.buf_set_i32, &[vb, vo, vv]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::BufSetI64 { buf, offset, val } => {
+                    let vb = self.eval_arg(buf);
+                    let vo = self.eval_arg(offset);
+                    let vv = self.eval_arg(val);
+                    self.b.ins().call(self.rt_refs.buf_set_i64, &[vb, vo, vv]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::PtrWriteU8 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 1);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::PtrWriteI32 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 4);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::PtrWriteI64 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 8);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::Break => {
+                    if let Some(target) = break_blk {
+                        self.b.ins().jump(target, &[]);
+                        return Ok((last, true));
+                    }
+                }
+                IoStmt::If {
+                    cond,
+                    body,
+                    else_body,
+                } => {
+                    let cv = self.eval_arg(cond);
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    let nz = self.b.ins().icmp(IntCC::NotEqual, cv, zero);
+                    let then_blk = self.b.create_block();
+                    let else_blk = self.b.create_block();
+                    let merge_blk = self.b.create_block();
+                    self.b.append_block_param(merge_blk, types::I64);
+                    self.b.ins().brif(nz, then_blk, &[], else_blk, &[]);
+
+                    self.b.switch_to_block(then_blk);
+                    self.b.seal_block(then_blk);
+                    let (tv, t_term) = self.emit_stmts(body, break_blk)?;
+                    if !t_term {
+                        self.b.ins().jump(merge_blk, &[tv.into()]);
+                    }
+
+                    self.b.switch_to_block(else_blk);
+                    self.b.seal_block(else_blk);
+                    let (ev, e_term) = self.emit_stmts(else_body, break_blk)?;
+                    if !e_term {
+                        self.b.ins().jump(merge_blk, &[ev.into()]);
+                    }
+
+                    self.b.switch_to_block(merge_blk);
+                    self.b.seal_block(merge_blk);
+                    if t_term && e_term {
+                        return Ok((zero, true));
+                    }
+                    last = self.b.block_params(merge_blk)[0];
+                }
+                IoStmt::While { cond, body } => {
+                    let hdr = self.b.create_block();
+                    let body_blk = self.b.create_block();
+                    let exit_blk = self.b.create_block();
+                    self.b.ins().jump(hdr, &[]);
+
+                    self.b.switch_to_block(hdr);
+                    let cv = self.eval_arg(cond);
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    let nz = self.b.ins().icmp(IntCC::NotEqual, cv, zero);
+                    self.b.ins().brif(nz, body_blk, &[], exit_blk, &[]);
+
+                    self.b.switch_to_block(body_blk);
+                    self.b.seal_block(body_blk);
+                    let (_, term) = self.emit_stmts(body, Some(exit_blk))?;
+                    if !term {
+                        self.b.ins().jump(hdr, &[]);
+                    }
+                    self.b.seal_block(hdr);
+
+                    self.b.switch_to_block(exit_blk);
+                    self.b.seal_block(exit_blk);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                } => {
+                    let sv = self.eval_arg(start);
+                    let ev = self.eval_arg(end);
+                    let loop_var = self.vars[var];
+                    self.b.def_var(loop_var, sv);
+                    let was_non_neg = self.non_neg_vars.contains(var);
+                    let start_non_neg = matches!(start, IoArg::Lit(c) if *c >= 0);
+                    if start_non_neg {
+                        self.non_neg_vars.insert(var.clone());
+                    }
+
+                    let hdr = self.b.create_block();
+                    let body_blk = self.b.create_block();
+                    let step_blk = self.b.create_block();
+                    let exit_blk = self.b.create_block();
+                    self.b.ins().jump(hdr, &[]);
+
+                    self.b.switch_to_block(hdr);
+                    let cur = self.b.use_var(loop_var);
+                    let lt = self.b.ins().icmp(IntCC::SignedLessThan, cur, ev);
+                    self.b.ins().brif(lt, body_blk, &[], exit_blk, &[]);
+
+                    self.b.switch_to_block(body_blk);
+                    self.b.seal_block(body_blk);
+                    let (_, term) = self.emit_stmts(body, Some(exit_blk))?;
+                    if !term {
+                        self.b.ins().jump(step_blk, &[]);
+                    }
+
+                    self.b.switch_to_block(step_blk);
+                    self.b.seal_block(step_blk);
+                    let cur2 = self.b.use_var(loop_var);
+                    let next = self.b.ins().iadd_imm_s(cur2, 1);
+                    self.b.def_var(loop_var, next);
+                    self.b.ins().jump(hdr, &[]);
+                    self.b.seal_block(hdr);
+
+                    self.b.switch_to_block(exit_blk);
+                    self.b.seal_block(exit_blk);
+                    if !was_non_neg {
+                        self.non_neg_vars.remove(var);
+                    }
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::ForTbl {
+                    table,
+                    id_var,
+                    body,
+                } => {
+                    let tid = self
+                        .checked
+                        .module
+                        .state
+                        .as_ref()
+                        .and_then(|s| s.tables.iter().position(|t| t.name == *table))
+                        .ok_or_else(|| EvalError::Jit(format!("unknown table `{table}`")))?
+                        as i64;
+                    let tid_v = self.b.ins().iconst(types::I64, tid);
+                    let len_inst = self.b.ins().call(self.rt_refs.tbl_iter_len, &[tid_v]);
+                    let len_v = self.b.inst_results(len_inst)[0];
+                    let idx_var = self.b.declare_var(types::I64);
+                    let z = self.b.ins().iconst(types::I64, 0);
+                    self.b.def_var(idx_var, z);
+                    let id_v = self.vars[id_var];
+
+                    let hdr = self.b.create_block();
+                    let body_blk = self.b.create_block();
+                    let step_blk = self.b.create_block();
+                    let exit_blk = self.b.create_block();
+                    self.b.ins().jump(hdr, &[]);
+
+                    self.b.switch_to_block(hdr);
+                    let idx = self.b.use_var(idx_var);
+                    let lt = self.b.ins().icmp(IntCC::SignedLessThan, idx, len_v);
+                    self.b.ins().brif(lt, body_blk, &[], exit_blk, &[]);
+
+                    self.b.switch_to_block(body_blk);
+                    self.b.seal_block(body_blk);
+                    let id_inst = self.b.ins().call(self.rt_refs.tbl_iter_id, &[tid_v, idx]);
+                    let row_id = self.b.inst_results(id_inst)[0];
+                    self.b.def_var(id_v, row_id);
+                    let (_, term) = self.emit_stmts(body, Some(exit_blk))?;
+                    if !term {
+                        self.b.ins().jump(step_blk, &[]);
+                    }
+
+                    self.b.switch_to_block(step_blk);
+                    self.b.seal_block(step_blk);
+                    let idx2 = self.b.use_var(idx_var);
+                    let next = self.b.ins().iadd_imm_s(idx2, 1);
+                    self.b.def_var(idx_var, next);
+                    self.b.ins().jump(hdr, &[]);
+                    self.b.seal_block(hdr);
+
+                    self.b.switch_to_block(exit_blk);
+                    self.b.seal_block(exit_blk);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+            }
+        }
+        Ok((last, false))
+    }
+
+    fn eval_expr(&mut self, expr: &IoExpr) -> Result<ClVal, EvalError> {
+        match expr {
+            IoExpr::Val(a) => Ok(self.eval_arg(a)),
+            IoExpr::Bin { op, a, b } => {
+                let va = self.eval_arg(a);
+                let vb = self.eval_arg(b);
+                Ok(emit_cl_bin(self.b, *op, va, vb))
+            }
+            IoExpr::Un { op, a } => {
+                let va = self.eval_arg(a);
+                Ok(emit_cl_un(self.b, *op, va))
+            }
+            IoExpr::Sel { cond, t, f } => {
+                let vc = self.eval_arg(cond);
+                let vt = self.eval_arg(t);
+                let vf = self.eval_arg(f);
+                let z = self.b.ins().iconst(types::I64, 0);
+                let nz = self.b.ins().icmp(IntCC::NotEqual, vc, z);
+                Ok(self.b.ins().select(nz, vt, vf))
+            }
+            IoExpr::ExtCall { name, args } => {
+                let (fref, ref param_tys, ret_ty) = self.ext_refs[name];
+                let param_tys = param_tys.clone();
+                let mut call_args = Vec::with_capacity(args.len());
+                for (a, pty) in args.iter().zip(param_tys.iter()) {
+                    let v = self.eval_arg(a);
+                    let cv = match pty {
+                        FfiTy::I32 | FfiTy::U32 => self.b.ins().ireduce(types::I32, v),
+                        FfiTy::U8 => self.b.ins().ireduce(types::I8, v),
+                        FfiTy::I64 | FfiTy::Ptr | FfiTy::CStr => v,
+                        FfiTy::Void => continue,
+                    };
+                    call_args.push(cv);
+                }
+                let inst = self.b.ins().call(fref, &call_args);
+                let res = match ret_ty {
+                    FfiTy::Void => self.b.ins().iconst(types::I64, 0),
+                    FfiTy::I32 => {
+                        let r = self.b.inst_results(inst)[0];
+                        self.b.ins().sextend(types::I64, r)
+                    }
+                    FfiTy::U32 | FfiTy::U8 => {
+                        let r = self.b.inst_results(inst)[0];
+                        self.b.ins().uextend(types::I64, r)
+                    }
+                    FfiTy::I64 | FfiTy::Ptr | FfiTy::CStr => self.b.inst_results(inst)[0],
+                };
+                Ok(res)
+            }
+            IoExpr::FnCall { func, args } => {
+                let fref = self.fn_refs[func];
+                let av: Vec<ClVal> = args.iter().map(|a| self.eval_arg(a)).collect();
+                let inst = self.b.ins().call(fref, &av);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::IoCall { func, args } => {
+                let fref = self.io_refs[func];
+                let av: Vec<ClVal> = args.iter().map(|a| self.eval_arg(a)).collect();
+                let inst = self.b.ins().call(fref, &av);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::StepTx { tx, args } => {
+                let fref = self.tx_refs[tx];
+                let av: Vec<ClVal> = args.iter().map(|a| self.eval_arg(a)).collect();
+                let inst = self.b.ins().call(fref, &av);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::BufAlloc { size } => {
+                let sv = self.b.ins().iconst(types::I64, *size as i64);
+                let inst = self.b.ins().call(self.rt_refs.buf_alloc, &[sv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::BufGetU8 { buf, offset } => {
+                let vb = self.eval_arg(buf);
+                let vo = self.eval_arg(offset);
+                let inst = self.b.ins().call(self.rt_refs.buf_get_u8, &[vb, vo]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::BufGetU32 { buf, offset } => {
+                let vb = self.eval_arg(buf);
+                let vo = self.eval_arg(offset);
+                let inst = self.b.ins().call(self.rt_refs.buf_get_u32, &[vb, vo]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::BufGetI64 { buf, offset } => {
+                let vb = self.eval_arg(buf);
+                let vo = self.eval_arg(offset);
+                let inst = self.b.ins().call(self.rt_refs.buf_get_i64, &[vb, vo]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::PtrReadU8 { ptr, offset } => Ok(self.emit_ptr_read(ptr, offset, 1)),
+            IoExpr::PtrReadI32 { ptr, offset } => Ok(self.emit_ptr_read(ptr, offset, 4)),
+            IoExpr::PtrReadI64 { ptr, offset } => Ok(self.emit_ptr_read(ptr, offset, 8)),
+            IoExpr::RegGet { reg } => {
+                let rid = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.regs.iter().position(|r| r.name == *reg))
+                    .ok_or_else(|| EvalError::Jit(format!("unknown reg `{reg}`")))?
+                    as i64;
+                let rv = self.b.ins().iconst(types::I64, rid);
+                let inst = self.b.ins().call(self.rt_refs.reg_get, &[rv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::TblHas { table, id } => {
+                let tid = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.tables.iter().position(|t| t.name == *table))
+                    .ok_or_else(|| EvalError::Jit(format!("unknown table `{table}`")))?
+                    as i64;
+                let tv = self.b.ins().iconst(types::I64, tid);
+                let iv = self.eval_arg(id);
+                let inst = self.b.ins().call(self.rt_refs.tbl_has, &[tv, iv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::TblGet {
+                table,
+                id,
+                col,
+                col_name,
+            } => {
+                let s = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .ok_or_else(|| EvalError::Jit("tbl_get without state".into()))?;
+                let tid = s
+                    .tables
+                    .iter()
+                    .position(|t| t.name == *table)
+                    .ok_or_else(|| EvalError::Jit(format!("unknown table `{table}`")))?;
+                let cidx = if let Some(cn) = col_name {
+                    s.tables[tid]
+                        .col_names
+                        .iter()
+                        .position(|c| c == cn)
+                        .unwrap_or(*col)
+                } else {
+                    *col
+                };
+                let tv = self.b.ins().iconst(types::I64, tid as i64);
+                let iv = self.eval_arg(id);
+                let cv = self.b.ins().iconst(types::I64, cidx as i64);
+                let inst = self.b.ins().call(self.rt_refs.tbl_get, &[tv, iv, cv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::TblCount { table } => {
+                let tid = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.tables.iter().position(|t| t.name == *table))
+                    .ok_or_else(|| EvalError::Jit(format!("unknown table `{table}`")))?
+                    as i64;
+                let tv = self.b.ins().iconst(types::I64, tid);
+                let inst = self.b.ins().call(self.rt_refs.tbl_count, &[tv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::RelCount { rel } => {
+                let rid = self
+                    .checked
+                    .module
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.rels.iter().position(|r| r.name == *rel))
+                    .ok_or_else(|| EvalError::Jit(format!("unknown rel `{rel}`")))?
+                    as i64;
+                let rv = self.b.ins().iconst(types::I64, rid);
+                let inst = self.b.ins().call(self.rt_refs.rel_count, &[rv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ArgCount => {
+                let inst = self.b.ins().call(self.rt_refs.arg_count, &[]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ArgLen { index } => {
+                let iv = self.eval_arg(index);
+                let inst = self.b.ins().call(self.rt_refs.arg_len, &[iv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ArgPtr { index } => {
+                let iv = self.eval_arg(index);
+                let inst = self.b.ins().call(self.rt_refs.arg_ptr, &[iv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ConstGet { name, idx } => {
+                let iv = self.eval_arg(idx);
+                let (gv, len) = self.const_gvs[name];
+                Ok(emit_aot_const_get(self.b, self.ptr_ty, gv, len, iv))
+            }
+            IoExpr::ConstLen { name } => {
+                let (_, len) = self
+                    .checked
+                    .module
+                    .consts
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .map(|c| (0usize, c.values.len()))
+                    .unwrap_or((0, 0));
+                Ok(self.b.ins().iconst(types::I64, len as i64))
+            }
+            IoExpr::MemEq { a, b, len } => {
+                let va = self.eval_arg(a);
+                let vb = self.eval_arg(b);
+                let vl = self.eval_arg(len);
+                let inst = self.b.ins().call(self.rt_refs.mem_eq, &[va, vb, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MemFind {
+                hay,
+                hlen,
+                needle,
+                nlen,
+            } => {
+                let vh = self.eval_arg(hay);
+                let vhl = self.eval_arg(hlen);
+                let vn = self.eval_arg(needle);
+                let vnl = self.eval_arg(nlen);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.mem_find, &[vh, vhl, vn, vnl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::FmtI64 { val, dst, cap } => {
+                let vv = self.eval_arg(val);
+                let vd = self.eval_arg(dst);
+                let vc = self.eval_arg(cap);
+                let inst = self.b.ins().call(self.rt_refs.fmt_i64, &[vv, vd, vc]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ParseI64 { ptr, len } => {
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let inst = self.b.ins().call(self.rt_refs.parse_i64, &[vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::HotswapPoll => Ok(self.b.ins().iconst(types::I64, 0)),
+        }
+    }
+
+    fn emit_ptr_read(&mut self, ptr: &IoArg, offset: &IoArg, width: u8) -> ClVal {
+        let p = self.eval_arg(ptr);
+        let off = self.eval_arg(offset);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let p_ok = self.b.ins().icmp(IntCC::NotEqual, p, zero);
+        let off_known_non_neg = match offset {
+            IoArg::Lit(c) => *c >= 0,
+            IoArg::Var(v) => self.non_neg_vars.contains(v),
+            IoArg::Str(_) => false,
+        };
+        let ok = if off_known_non_neg {
+            p_ok
+        } else {
+            let o_ok = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, zero);
+            self.b.ins().band(p_ok, o_ok)
+        };
+        let load_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, types::I64);
+        self.b.ins().brif(ok, load_blk, &[], merge_blk, &[zero.into()]);
+        self.b.switch_to_block(load_blk);
+        self.b.seal_block(load_blk);
+        let addr = self.b.ins().iadd(p, off);
+        let loaded = match width {
+            1 => {
+                let raw = self.b.ins().load(types::I8, MemFlagsData::new(), addr, 0);
+                self.b.ins().uextend(types::I64, raw)
+            }
+            4 => {
+                let raw = self.b.ins().load(types::I32, MemFlagsData::new(), addr, 0);
+                self.b.ins().sextend(types::I64, raw)
+            }
+            _ => self.b.ins().load(types::I64, MemFlagsData::new(), addr, 0),
+        };
+        self.b.ins().jump(merge_blk, &[loaded.into()]);
+        self.b.switch_to_block(merge_blk);
+        self.b.seal_block(merge_blk);
+        self.b.block_params(merge_blk)[0]
+    }
+
+    fn emit_ptr_write(&mut self, ptr: &IoArg, offset: &IoArg, val: &IoArg, width: u8) {
+        let p = self.eval_arg(ptr);
+        let off = self.eval_arg(offset);
+        let v = self.eval_arg(val);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let p_ok = self.b.ins().icmp(IntCC::NotEqual, p, zero);
+        let off_known_non_neg = match offset {
+            IoArg::Lit(c) => *c >= 0,
+            IoArg::Var(var) => self.non_neg_vars.contains(var),
+            IoArg::Str(_) => false,
+        };
+        let ok = if off_known_non_neg {
+            p_ok
+        } else {
+            let o_ok = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, off, zero);
+            self.b.ins().band(p_ok, o_ok)
+        };
+        let store_blk = self.b.create_block();
+        let done_blk = self.b.create_block();
+        self.b.ins().brif(ok, store_blk, &[], done_blk, &[]);
+        self.b.switch_to_block(store_blk);
+        self.b.seal_block(store_blk);
+        let addr = self.b.ins().iadd(p, off);
+        match width {
+            1 => {
+                let b8 = self.b.ins().ireduce(types::I8, v);
+                self.b.ins().store(MemFlagsData::new(), b8, addr, 0);
+            }
+            4 => {
+                let w32 = self.b.ins().ireduce(types::I32, v);
+                self.b.ins().store(MemFlagsData::new(), w32, addr, 0);
+            }
+            _ => {
+                self.b.ins().store(MemFlagsData::new(), v, addr, 0);
+            }
+        }
+        self.b.ins().jump(done_blk, &[]);
+        self.b.switch_to_block(done_blk);
+        self.b.seal_block(done_blk);
+    }
+}
+
+/// Generates the tiny self-contained C99 runtime shim (`rt.c`) linked with `app.o`.
+fn generate_c_runtime(checked: &CheckedModule) -> String {
+    let m = &checked.module;
+    let mut c = String::with_capacity(8192);
+    c.push_str(
+        r#"#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern const unsigned char __ultra_embed_payload[];
+volatile const void *__ultra_keep_embed = (const void *)__ultra_embed_payload;
+extern int64_t __ultra_io_main(void);
+
+static int g_argc = 0;
+static char **g_argv = NULL;
+
+int64_t __ultra_arg_count(void) { return (int64_t)g_argc; }
+int64_t __ultra_arg_len(int64_t idx) {
+    if (idx < 0 || idx >= g_argc) return 0;
+    return (int64_t)strlen(g_argv[idx]);
+}
+int64_t __ultra_arg_ptr(int64_t idx) {
+    if (idx < 0 || idx >= g_argc) return 0;
+    return (int64_t)(uintptr_t)g_argv[idx];
+}
+
+typedef struct { uint8_t *ptr; size_t len; } UltraBuf;
+static UltraBuf *g_bufs = NULL;
+static size_t g_buf_len = 0, g_buf_cap = 0;
+
+int64_t __ultra_buf_alloc(int64_t bytes) {
+    size_t sz = bytes > 0 ? (size_t)bytes : 1;
+    uint8_t *p = (uint8_t *)calloc(1, sz);
+    if (!p) return 0;
+    if (g_buf_len == g_buf_cap) {
+        size_t nc = g_buf_cap ? g_buf_cap * 2 : 64;
+        g_bufs = (UltraBuf *)realloc(g_bufs, nc * sizeof(UltraBuf));
+        g_buf_cap = nc;
+    }
+    g_bufs[g_buf_len].ptr = p;
+    g_bufs[g_buf_len].len = sz;
+    g_buf_len++;
+    return (int64_t)(uintptr_t)p;
+}
+int64_t __ultra_buf_mark(void) { return (int64_t)g_buf_len; }
+void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
+    size_t m = mark >= 0 ? (size_t)mark : 0;
+    size_t keep = m;
+    for (size_t i = m; i < g_buf_len; i++) {
+        if ((int64_t)(uintptr_t)g_bufs[i].ptr == ret_ptr) {
+            g_bufs[keep++] = g_bufs[i];
+        } else {
+            free(g_bufs[i].ptr);
+        }
+    }
+    g_buf_len = keep;
+}
+static inline UltraBuf *find_buf(int64_t p) {
+    uint8_t *up = (uint8_t *)(uintptr_t)p;
+    for (size_t i = g_buf_len; i > 0; i--) {
+        if (g_bufs[i - 1].ptr == up) return &g_bufs[i - 1];
+    }
+    return NULL;
+}
+int64_t __ultra_buf_get_u8(int64_t buf, int64_t off) {
+    if (!buf || off < 0) return 0;
+    UltraBuf *b = find_buf(buf);
+    if (b && (size_t)off >= b->len) return 0;
+    return (int64_t)((const uint8_t *)(uintptr_t)buf)[off];
+}
+int64_t __ultra_buf_get_u32(int64_t buf, int64_t off) {
+    if (!buf || off < 0) return 0;
+    UltraBuf *b = find_buf(buf);
+    if (b && (size_t)off + 4 > b->len) return 0;
+    uint32_t v = 0;
+    memcpy(&v, (const uint8_t *)(uintptr_t)buf + off, 4);
+    return (int64_t)v;
+}
+int64_t __ultra_buf_get_i64(int64_t buf, int64_t off) {
+    if (!buf || off < 0) return 0;
+    UltraBuf *b = find_buf(buf);
+    if (b && (size_t)off + 8 > b->len) return 0;
+    int64_t v = 0;
+    memcpy(&v, (const uint8_t *)(uintptr_t)buf + off, 8);
+    return v;
+}
+void __ultra_buf_set_u8(int64_t buf, int64_t off, int64_t val) {
+    if (!buf || off < 0) return;
+    UltraBuf *b = find_buf(buf);
+    if (b && (size_t)off >= b->len) return;
+    ((uint8_t *)(uintptr_t)buf)[off] = (uint8_t)val;
+}
+void __ultra_buf_set_i32(int64_t buf, int64_t off, int64_t val) {
+    if (!buf || off < 0) return;
+    UltraBuf *b = find_buf(buf);
+    if (b && (size_t)off + 4 > b->len) return;
+    int32_t v = (int32_t)val;
+    memcpy((uint8_t *)(uintptr_t)buf + off, &v, 4);
+}
+void __ultra_buf_set_i64(int64_t buf, int64_t off, int64_t val) {
+    if (!buf || off < 0) return;
+    UltraBuf *b = find_buf(buf);
+    if (b && (size_t)off + 8 > b->len) return;
+    memcpy((uint8_t *)(uintptr_t)buf + off, &val, 8);
+}
+
+int64_t __ultra_mem_eq(int64_t a, int64_t b, int64_t len) {
+    if (len <= 0) return 1;
+    if (!a || !b) return 0;
+    return memcmp((const void *)(uintptr_t)a, (const void *)(uintptr_t)b, (size_t)len) == 0 ? 1 : 0;
+}
+int64_t __ultra_mem_find(int64_t hay, int64_t hlen, int64_t needle, int64_t nlen) {
+    if (nlen <= 0) return 0;
+    if (hlen < nlen || !hay || !needle) return -1;
+    const void *p = memmem((const void *)(uintptr_t)hay, (size_t)hlen, (const void *)(uintptr_t)needle, (size_t)nlen);
+    return p ? (int64_t)((const uint8_t *)p - (const uint8_t *)(uintptr_t)hay) : -1;
+}
+int64_t __ultra_fmt_i64(int64_t val, int64_t dst, int64_t cap) {
+    if (!dst || cap <= 0) return 0;
+    char tmp[24];
+    int pos = 24;
+    int neg = val < 0;
+    uint64_t u = neg ? (uint64_t)(-(val + 1)) + 1ULL : (uint64_t)val;
+    if (u == 0) { tmp[--pos] = '0'; }
+    else { while (u > 0) { tmp[--pos] = (char)('0' + (u % 10)); u /= 10; } }
+    if (neg) tmp[--pos] = '-';
+    size_t n = (size_t)(24 - pos);
+    if (n > (size_t)cap) n = (size_t)cap;
+    memcpy((void *)(uintptr_t)dst, tmp + pos, n);
+    return (int64_t)n;
+}
+int64_t __ultra_parse_i64(int64_t ptr, int64_t len) {
+    if (!ptr || len <= 0) return 0;
+    const uint8_t *s = (const uint8_t *)(uintptr_t)ptr;
+    size_t i = 0, n = (size_t)len;
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+    if (i >= n) return 0;
+    int neg = 0;
+    if (s[i] == '-') { neg = 1; i++; } else if (s[i] == '+') { i++; }
+    uint64_t acc = 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9') { acc = acc * 10 + (uint64_t)(s[i] - '0'); i++; }
+    return neg ? -(int64_t)acc : (int64_t)acc;
+}
+static inline int64_t u_divz(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a / b); }
+static inline int64_t u_rem(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a % b); }
+static inline int64_t u_mod(int64_t a, int64_t b) {
+    if (b == 0) return 0;
+    if (a == INT64_MIN && b == -1) return 0;
+    int64_t r = a % b;
+    return r < 0 ? r + (b < 0 ? -b : b) : r;
+}
+static inline int64_t u_clamp(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
+"#,
+    );
+
+    // Declare exported scalar `fn`s & `const` tables from `app.o` so `tx` functions can call them!
+    for (fi, cf) in checked.fns.iter().enumerate() {
+        if cf.def.params.len() <= 6 && is_scalar_aot_fn(cf) {
+            let params: Vec<String> = (0..cf.def.params.len())
+                .map(|i| format!("int64_t p{i}"))
+                .collect();
+            let plist = if params.is_empty() {
+                "void".to_string()
+            } else {
+                params.join(", ")
+            };
+            let _ = writeln!(c, "extern int64_t __ultra_fn_{fi}({plist});");
+        }
+    }
+    for (ci, _) in m.consts.iter().enumerate() {
+        let _ = writeln!(c, "extern const int64_t __ultra_const_{ci}[];");
+    }
+
+    // Emit bounded `state` storage + `tx` functions.
+    if let Some(schema) = &m.state {
+        emit_c_state_and_txs(&mut c, m, checked, schema);
+    } else {
+        c.push_str(
+            r#"
+int64_t __ultra_reg_get(int64_t r) { return 0; }
+int64_t __ultra_tbl_has(int64_t t, int64_t id) { return 0; }
+int64_t __ultra_tbl_get(int64_t t, int64_t id, int64_t col) { return 0; }
+int64_t __ultra_tbl_count(int64_t t) { return 0; }
+int64_t __ultra_tbl_iter_len(int64_t t) { return 0; }
+int64_t __ultra_tbl_iter_id(int64_t t, int64_t idx) { return 0; }
+int64_t __ultra_rel_count(int64_t r) { return 0; }
+static void ultra_state_init(void) {}
+"#,
+        );
+    }
+
+    c.push_str(
+        r#"
+int main(int argc, char **argv) {
+    g_argc = argc > 1 ? argc - 1 : 0;
+    g_argv = argc > 1 ? argv + 1 : NULL;
+    ultra_state_init();
+    (void)__ultra_io_main();
+    return 0;
+}
+"#,
+    );
+    c
+}
+
+fn emit_c_state_and_txs(c: &mut String, m: &Module, checked: &CheckedModule, s: &StateSchema) {
+    let _ = writeln!(c, "\ntypedef struct {{");
+    let _ = writeln!(c, "    int64_t regs[{}];", s.regs.len().max(1));
+    for (ti, t) in s.tables.iter().enumerate() {
+        let cap = t.cap.max(1);
+        let ncols = t.cols.max(1);
+        let _ = writeln!(c, "    uint8_t t{ti}_has[{cap}];");
+        let _ = writeln!(c, "    int64_t t{ti}_cols[{cap}][{ncols}];");
+        let _ = writeln!(c, "    int64_t t{ti}_cnt;");
+    }
+    for (ri, r) in s.rels.iter().enumerate() {
+        let cap = r.cap.max(1);
+        let ar = r.arity.max(1);
+        let _ = writeln!(c, "    int64_t r{ri}_rows[{cap}][{ar}];");
+        let _ = writeln!(c, "    int64_t r{ri}_cnt;");
+    }
+    for (qi, q) in s.queues.iter().enumerate() {
+        let cap = q.cap.max(1);
+        let _ = writeln!(c, "    int64_t q{qi}_buf[{cap}];");
+        let _ = writeln!(c, "    int64_t q{qi}_head, q{qi}_len;");
+    }
+    let _ = writeln!(c, "}} UltraState;\nstatic UltraState g_st;");
+
+    // Init function.
+    let _ = writeln!(c, "static void ultra_state_init(void) {{");
+    let _ = writeln!(c, "    memset(&g_st, 0, sizeof(g_st));");
+    for (ri, r) in s.regs.iter().enumerate() {
+        let _ = writeln!(c, "    g_st.regs[{ri}] = {}LL;", r.init);
+    }
+    let _ = writeln!(c, "}}");
+
+    // Read helpers for `io`.
+    let _ = writeln!(
+        c,
+        "int64_t __ultra_reg_get(int64_t r) {{ return (r >= 0 && r < {}) ? g_st.regs[r] : 0; }}",
+        s.regs.len()
+    );
+    let _ = writeln!(c, "int64_t __ultra_tbl_has(int64_t t, int64_t id) {{");
+    let _ = writeln!(c, "    switch (t) {{");
+    for (ti, t) in s.tables.iter().enumerate() {
+        let _ = writeln!(
+            c,
+            "    case {ti}: return (id >= 0 && id < {}) ? (int64_t)g_st.t{ti}_has[id] : 0;",
+            t.cap
+        );
+    }
+    let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
+
+    let _ = writeln!(c, "int64_t __ultra_tbl_get(int64_t t, int64_t id, int64_t col) {{");
+    let _ = writeln!(c, "    switch (t) {{");
+    for (ti, t) in s.tables.iter().enumerate() {
+        let _ = writeln!(
+            c,
+            "    case {ti}: return (id >= 0 && id < {} && g_st.t{ti}_has[id] && col >= 0 && col < {}) ? g_st.t{ti}_cols[id][col] : 0;",
+            t.cap, t.cols
+        );
+    }
+    let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
+
+    let _ = writeln!(c, "int64_t __ultra_tbl_count(int64_t t) {{");
+    let _ = writeln!(c, "    switch (t) {{");
+    for (ti, _) in s.tables.iter().enumerate() {
+        let _ = writeln!(c, "    case {ti}: return g_st.t{ti}_cnt;");
+    }
+    let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
+
+    // Table iteration cache (per table).
+    let max_cap = s.tables.iter().map(|t| t.cap).max().unwrap_or(1).max(1);
+    let _ = writeln!(c, "static int64_t g_iter_ids[{max_cap}];");
+    let _ = writeln!(c, "int64_t __ultra_tbl_iter_len(int64_t t) {{");
+    let _ = writeln!(c, "    int64_t n = 0; switch (t) {{");
+    for (ti, t) in s.tables.iter().enumerate() {
+        let _ = writeln!(
+            c,
+            "    case {ti}: for (int64_t i = 0; i < {}; i++) if (g_st.t{ti}_has[i]) g_iter_ids[n++] = i; return n;",
+            t.cap
+        );
+    }
+    let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
+    let _ = writeln!(
+        c,
+        "int64_t __ultra_tbl_iter_id(int64_t t, int64_t idx) {{ return (idx >= 0 && idx < {max_cap}) ? g_iter_ids[idx] : 0; }}"
+    );
+
+    let _ = writeln!(c, "int64_t __ultra_rel_count(int64_t r) {{");
+    let _ = writeln!(c, "    switch (r) {{");
+    for (ri, _) in s.rels.iter().enumerate() {
+        let _ = writeln!(c, "    case {ri}: return g_st.r{ri}_cnt;");
+    }
+    let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
+
+    // Emit each `tx` as an atomic C function `__ultra_tx_<idx>`.
+    for (tx_idx, tx) in m.txs.iter().enumerate() {
+        emit_c_tx(c, tx_idx, tx, m, checked, s);
+    }
+}
+
+fn emit_c_tx(
+    c: &mut String,
+    tx_idx: usize,
+    tx: &TxDef,
+    m: &Module,
+    checked: &CheckedModule,
+    s: &StateSchema,
+) {
+    let params: Vec<String> = (0..tx.params.len())
+        .map(|i| format!("int64_t v{i}"))
+        .collect();
+    let plist = if params.is_empty() {
+        "void".to_string()
+    } else {
+        params.join(", ")
+    };
+    let _ = writeln!(c, "int64_t __ultra_tx_{tx_idx}({plist}) {{");
+    let has_guard = tx.ops.iter().any(|op| matches!(op, TxOp::Guard(_)));
+    if has_guard {
+        let _ = writeln!(c, "    UltraState saved = g_st;");
+    }
+    // Clamp tx params to declared bounds (matching ultra-rt semantics).
+    for (pi, p) in tx.params.iter().enumerate() {
+        let _ = writeln!(
+            c,
+            "    v{pi} = u_clamp(v{pi}, {}LL, {}LL);",
+            p.range.lo(),
+            p.range.hi()
+        );
+    }
+    let arg_s = |a: &Arg| -> String {
+        match *a {
+            Arg::Ref(i) => format!("v{}", i.0),
+            Arg::Lit(k) => {
+                if k == i64::MIN {
+                    "INT64_MIN".to_string()
+                } else {
+                    format!("{k}LL")
+                }
+            }
+        }
+    };
+    let base = tx.params.len();
+    for (oi, op) in tx.ops.iter().enumerate() {
+        let dst = format!("v{}", base + oi);
+        match op {
+            TxOp::Id(a) => {
+                let _ = writeln!(c, "    int64_t {dst} = {};", arg_s(a));
+            }
+            TxOp::Bin { op: bop, a, b } => {
+                let sa = arg_s(a);
+                let sb = arg_s(b);
+                let expr = match bop {
+                    BinOp::Add => format!("(int64_t)((uint64_t){sa} + (uint64_t){sb})"),
+                    BinOp::Sub => format!("(int64_t)((uint64_t){sa} - (uint64_t){sb})"),
+                    BinOp::Mul => format!("(int64_t)((uint64_t){sa} * (uint64_t){sb})"),
+                    BinOp::Div | BinOp::Divz => format!("u_divz({sa}, {sb})"),
+                    BinOp::Rem => format!("u_rem({sa}, {sb})"),
+                    BinOp::Mod => format!("u_mod({sa}, {sb})"),
+                    BinOp::Min => format!("({sa} < {sb} ? {sa} : {sb})"),
+                    BinOp::Max => format!("({sa} > {sb} ? {sa} : {sb})"),
+                    BinOp::Eq => format!("({sa} == {sb} ? 1LL : 0LL)"),
+                    BinOp::Ne => format!("({sa} != {sb} ? 1LL : 0LL)"),
+                    BinOp::Lt => format!("({sa} < {sb} ? 1LL : 0LL)"),
+                    BinOp::Le => format!("({sa} <= {sb} ? 1LL : 0LL)"),
+                    BinOp::Gt => format!("({sa} > {sb} ? 1LL : 0LL)"),
+                    BinOp::Ge => format!("({sa} >= {sb} ? 1LL : 0LL)"),
+                    BinOp::And => format!("({sa} & {sb})"),
+                    BinOp::Or => format!("({sa} | {sb})"),
+                    BinOp::Xor => format!("({sa} ^ {sb})"),
+                    BinOp::Shl => format!("(int64_t)((uint64_t){sa} << ((uint64_t){sb} & 63ULL))"),
+                    BinOp::Shr => format!("({sa} >> ((uint64_t){sb} & 63ULL))"),
+                };
+                let _ = writeln!(c, "    int64_t {dst} = {expr};");
+            }
+            TxOp::Un { op: uop, a } => {
+                let sa = arg_s(a);
+                let expr = match uop {
+                    UnOp::Neg => format!("(int64_t)(-(uint64_t){sa})"),
+                    UnOp::Abs => format!("({sa} < 0 ? (int64_t)(-(uint64_t){sa}) : {sa})"),
+                    UnOp::Not => format!("({sa} == 0 ? 1LL : 0LL)"),
+                };
+                let _ = writeln!(c, "    int64_t {dst} = {expr};");
+            }
+            TxOp::Sel { cond, t, f } => {
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = ({} != 0 ? {} : {});",
+                    arg_s(cond),
+                    arg_s(t),
+                    arg_s(f)
+                );
+            }
+            TxOp::RegGet { reg } => {
+                let ri = s.regs.iter().position(|r| r.name == *reg).unwrap_or(0);
+                let _ = writeln!(c, "    int64_t {dst} = g_st.regs[{ri}];");
+            }
+            TxOp::RegSet { reg, val } => {
+                let ri = s.regs.iter().position(|r| r.name == *reg).unwrap_or(0);
+                let rg = &s.regs[ri].range;
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = u_clamp({}, {}LL, {}LL); g_st.regs[{ri}] = {dst};",
+                    arg_s(val),
+                    rg.lo(),
+                    rg.hi()
+                );
+            }
+            TxOp::TblHas { table, id } => {
+                let ti = s.tables.iter().position(|t| t.name == *table).unwrap_or(0);
+                let cap = s.tables[ti].cap;
+                let sid = arg_s(id);
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = ({sid} >= 0 && {sid} < {cap}) ? (int64_t)g_st.t{ti}_has[{sid}] : 0;"
+                );
+            }
+            TxOp::TblGet {
+                table,
+                id,
+                col,
+                col_name,
+            } => {
+                let ti = s.tables.iter().position(|t| t.name == *table).unwrap_or(0);
+                let cap = s.tables[ti].cap;
+                let cidx = col_name
+                    .as_ref()
+                    .and_then(|cn| s.tables[ti].col_names.iter().position(|x| x == cn))
+                    .unwrap_or(*col);
+                let sid = arg_s(id);
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = ({sid} >= 0 && {sid} < {cap} && g_st.t{ti}_has[{sid}]) ? g_st.t{ti}_cols[{sid}][{cidx}] : 0;"
+                );
+            }
+            TxOp::TblPut { table, id, cols } => {
+                let ti = s.tables.iter().position(|t| t.name == *table).unwrap_or(0);
+                let cap = s.tables[ti].cap;
+                let sid = arg_s(id);
+                let _ = writeln!(c, "    int64_t {dst} = 0;");
+                let _ = writeln!(c, "    if ({sid} >= 0 && {sid} < {cap}) {{");
+                let _ = writeln!(c, "        if (!g_st.t{ti}_has[{sid}]) {{ g_st.t{ti}_has[{sid}] = 1; g_st.t{ti}_cnt++; }}");
+                for (ci, v) in cols.iter().enumerate() {
+                    let _ = writeln!(c, "        g_st.t{ti}_cols[{sid}][{ci}] = {};", arg_s(v));
+                }
+                let _ = writeln!(c, "        {dst} = 1;\n    }}");
+            }
+            TxOp::TblDel { table, id } => {
+                let ti = s.tables.iter().position(|t| t.name == *table).unwrap_or(0);
+                let cap = s.tables[ti].cap;
+                let sid = arg_s(id);
+                let _ = writeln!(c, "    int64_t {dst} = 0;");
+                let _ = writeln!(
+                    c,
+                    "    if ({sid} >= 0 && {sid} < {cap} && g_st.t{ti}_has[{sid}]) {{ g_st.t{ti}_has[{sid}] = 0; g_st.t{ti}_cnt--; {dst} = 1; }}"
+                );
+            }
+            TxOp::TblCount { table } => {
+                let ti = s.tables.iter().position(|t| t.name == *table).unwrap_or(0);
+                let _ = writeln!(c, "    int64_t {dst} = g_st.t{ti}_cnt;");
+            }
+            TxOp::RelHas { rel, vals } => {
+                let ri = s.rels.iter().position(|r| r.name == *rel).unwrap_or(0);
+                let conds: Vec<String> = vals
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| format!("g_st.r{ri}_rows[_k][{k}] == {}", arg_s(v)))
+                    .collect();
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = 0; for (int64_t _k = 0; _k < g_st.r{ri}_cnt; _k++) {{ if ({}) {{ {dst} = 1; break; }} }}",
+                    conds.join(" && ")
+                );
+            }
+            TxOp::RelAdd { rel, vals } => {
+                let ri = s.rels.iter().position(|r| r.name == *rel).unwrap_or(0);
+                let cap = s.rels[ri].cap;
+                let conds: Vec<String> = vals
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| format!("g_st.r{ri}_rows[_k][{k}] == {}", arg_s(v)))
+                    .collect();
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = 0; int _ex_{oi} = 0; for (int64_t _k = 0; _k < g_st.r{ri}_cnt; _k++) {{ if ({}) {{ _ex_{oi} = 1; break; }} }}",
+                    conds.join(" && ")
+                );
+                let _ = writeln!(c, "    if (!_ex_{oi} && g_st.r{ri}_cnt < {cap}) {{");
+                for (k, v) in vals.iter().enumerate() {
+                    let _ = writeln!(c, "        g_st.r{ri}_rows[g_st.r{ri}_cnt][{k}] = {};", arg_s(v));
+                }
+                let _ = writeln!(c, "        g_st.r{ri}_cnt++; {dst} = 1;\n    }}");
+            }
+            TxOp::RelDel { rel, vals } => {
+                let ri = s.rels.iter().position(|r| r.name == *rel).unwrap_or(0);
+                let ar = s.rels[ri].arity;
+                let conds: Vec<String> = vals
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| format!("g_st.r{ri}_rows[_k][{k}] == {}", arg_s(v)))
+                    .collect();
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = 0; for (int64_t _k = 0; _k < g_st.r{ri}_cnt; _k++) {{ if ({}) {{ g_st.r{ri}_cnt--; for (int _c = 0; _c < {ar}; _c++) g_st.r{ri}_rows[_k][_c] = g_st.r{ri}_rows[g_st.r{ri}_cnt][_c]; {dst} = 1; break; }} }}",
+                    conds.join(" && ")
+                );
+            }
+            TxOp::RelDelWhere { rel, col, val } => {
+                let ri = s.rels.iter().position(|r| r.name == *rel).unwrap_or(0);
+                let ar = s.rels[ri].arity;
+                let sv = arg_s(val);
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = 0; for (int64_t _k = 0; _k < g_st.r{ri}_cnt; ) {{ if (g_st.r{ri}_rows[_k][{col}] == {sv}) {{ g_st.r{ri}_cnt--; for (int _c = 0; _c < {ar}; _c++) g_st.r{ri}_rows[_k][_c] = g_st.r{ri}_rows[g_st.r{ri}_cnt][_c]; {dst}++; }} else {{ _k++; }} }}"
+                );
+            }
+            TxOp::RelCount { rel } => {
+                let ri = s.rels.iter().position(|r| r.name == *rel).unwrap_or(0);
+                let _ = writeln!(c, "    int64_t {dst} = g_st.r{ri}_cnt;");
+            }
+            TxOp::QLen { queue } => {
+                let qi = s.queues.iter().position(|q| q.name == *queue).unwrap_or(0);
+                let _ = writeln!(c, "    int64_t {dst} = g_st.q{qi}_len;");
+            }
+            TxOp::QFull { queue } => {
+                let qi = s.queues.iter().position(|q| q.name == *queue).unwrap_or(0);
+                let cap = s.queues[qi].cap;
+                let _ = writeln!(c, "    int64_t {dst} = (g_st.q{qi}_len >= {cap}) ? 1LL : 0LL;");
+            }
+            TxOp::QPush { queue, val } => {
+                let qi = s.queues.iter().position(|q| q.name == *queue).unwrap_or(0);
+                let cap = s.queues[qi].cap.max(1);
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = 0; if (g_st.q{qi}_len < {cap}) {{ g_st.q{qi}_buf[(g_st.q{qi}_head + g_st.q{qi}_len) % {cap}] = {}; g_st.q{qi}_len++; {dst} = 1; }}",
+                    arg_s(val)
+                );
+            }
+            TxOp::QPeek { queue } => {
+                let qi = s.queues.iter().position(|q| q.name == *queue).unwrap_or(0);
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = g_st.q{qi}_len > 0 ? g_st.q{qi}_buf[g_st.q{qi}_head] : 0;"
+                );
+            }
+            TxOp::QPop { queue } => {
+                let qi = s.queues.iter().position(|q| q.name == *queue).unwrap_or(0);
+                let cap = s.queues[qi].cap.max(1);
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = 0; if (g_st.q{qi}_len > 0) {{ {dst} = g_st.q{qi}_buf[g_st.q{qi}_head]; g_st.q{qi}_head = (g_st.q{qi}_head + 1) % {cap}; g_st.q{qi}_len--; }}"
+                );
+            }
+            TxOp::Guard(cond) => {
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = {}; if ({dst} == 0) {{ g_st = saved; return 0; }}",
+                    arg_s(cond)
+                );
+            }
+            TxOp::Emit { .. } => {
+                let _ = writeln!(c, "    int64_t {dst} = 0;");
+            }
+            TxOp::CallFn { func, args } => {
+                let fi = checked
+                    .fns
+                    .iter()
+                    .position(|cf| cf.def.name == *func)
+                    .unwrap_or(0);
+                let av: Vec<String> = args.iter().map(&arg_s).collect();
+                let _ = writeln!(c, "    int64_t {dst} = __ultra_fn_{fi}({});", av.join(", "));
+            }
+            TxOp::ConstGet { name, idx } => {
+                let ci = m.consts.iter().position(|x| x.name == *name).unwrap_or(0);
+                let max_i = m.consts[ci].values.len().saturating_sub(1);
+                let _ = writeln!(
+                    c,
+                    "    int64_t {dst} = __ultra_const_{ci}[u_clamp({}, 0LL, {max_i}LL)];",
+                    arg_s(idx)
+                );
+            }
+            TxOp::ConstLen { name } => {
+                let len = m
+                    .consts
+                    .iter()
+                    .find(|x| x.name == *name)
+                    .map_or(0, |x| x.values.len());
+                let _ = writeln!(c, "    int64_t {dst} = {len}LL;");
+            }
+        }
+    }
+    let _ = writeln!(c, "    return 1;\n}}");
+}
+
+// Keep `is_inlinable_scalar` imported without unused warning if needed later.
+#[allow(dead_code)]
+fn _use_helper(cf: &CheckedFn) -> bool {
+    is_inlinable_scalar(cf)
+}

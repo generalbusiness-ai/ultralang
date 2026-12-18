@@ -1,5 +1,6 @@
 //! Sub-millisecond Cranelift native JIT compiler and array kernel executor for ultralang.
 
+pub mod aot;
 pub mod array_jit;
 pub mod io_host_jit;
 pub mod io_jit;

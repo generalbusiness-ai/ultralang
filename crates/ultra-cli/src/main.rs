@@ -612,14 +612,30 @@ fn cmd_build(args: &[String]) {
             process::exit(1);
         }
     };
-    let exe_len = write_standalone_exe(&packed, &out_path).unwrap_or_else(|e| {
-        eprintln!("ERR build: {e}");
-        process::exit(1);
-    });
+    let (mode_tag, exe_len) = if ultra_jit::aot::is_aot_eligible(&checked) {
+        match ultra_jit::aot::build_aot_executable(&checked, &packed, &out_path) {
+            Ok(sz) => ("aot", sz),
+            Err(_) => (
+                "jit",
+                write_standalone_exe(&packed, &out_path).unwrap_or_else(|e| {
+                    eprintln!("ERR build: {e}");
+                    process::exit(1);
+                }),
+            ),
+        }
+    } else {
+        (
+            "jit",
+            write_standalone_exe(&packed, &out_path).unwrap_or_else(|e| {
+                eprintln!("ERR build: {e}");
+                process::exit(1);
+            }),
+        )
+    };
 
     let elapsed_us = start.elapsed().as_micros();
     println!(
-        "OK built `{}` from `{input}` ({hash} | payload:{}B exe:{exe_len}B mc:{} states | {elapsed_us}us)",
+        "OK built `{}` from `{input}` ({mode_tag} | {hash} | payload:{}B exe:{exe_len}B mc:{} states | {elapsed_us}us)",
         out_path.display(),
         packed.len(),
         mc.states_explored
