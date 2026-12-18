@@ -14,8 +14,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std/fmt", include_str!("../../../std/fmt.ultra")),
     ("std/glob", include_str!("../../../std/glob.ultra")),
     ("std/math", include_str!("../../../std/math.ultra")),
+    ("std/parse", include_str!("../../../std/parse.ultra")),
     ("std/sort", include_str!("../../../std/sort.ultra")),
     ("std/str", include_str!("../../../std/str.ultra")),
+    ("std/utf8", include_str!("../../../std/utf8.ultra")),
 ];
 
 fn lookup_std_module(name: &str) -> Option<&'static str> {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use ultra_ir::{
     Arg, BinOp, ContentHash, CountTarget, Dim, ExtFnDef, FnDef, Interval, InvKind, IoDef, IoExpr,
@@ -164,8 +164,16 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
         .collect();
 
     for io in &module.ios {
-        let mut bound_vars: std::collections::HashSet<String> =
-            io.params.iter().cloned().collect();
+        let mut seen_params: HashSet<&str> = HashSet::with_capacity(io.params.len());
+        for p in &io.params {
+            if !seen_params.insert(p.as_str()) {
+                return Err(CheckError::IoError {
+                    io: io.name.clone(),
+                    msg: format!("duplicate parameter `{p}`"),
+                });
+            }
+        }
+        let mut bound_vars: HashSet<String> = io.params.iter().cloned().collect();
         collect_io_bound_vars(&io.body, &mut bound_vars);
         check_io_stmts(
             &io.name,
@@ -699,27 +707,73 @@ fn check_io_expr(
             }
         }
         IoExpr::FnCall { func, args } => {
-            let (params, _) = fn_sigs
-                .get(func)
-                .ok_or_else(|| format!("unknown fn `{func}`"))?;
+            let (params, _) = fn_sigs.get(func).ok_or_else(|| {
+                if io_sigs.contains_key(func) {
+                    format!(
+                        "unknown fn `{func}` (hint: `{func}` is an `io` routine — use `io_call {func} ...`)"
+                    )
+                } else if tx_sigs.contains_key(func) {
+                    format!("unknown fn `{func}` (hint: `{func}` is a `tx` — use `step {func} ...`)")
+                } else if ext_sigs.contains_key(func) {
+                    format!(
+                        "unknown fn `{func}` (hint: `{func}` is an `ext` — call `{func} ...` directly)"
+                    )
+                } else {
+                    format!("unknown fn `{func}`")
+                }
+            })?;
             if params.len() != args.len() {
-                return Err(format!("fn `{func}` expects {} arg(s)", params.len()));
+                return Err(format!(
+                    "fn `{func}` expects {} arg(s), got {}",
+                    params.len(),
+                    args.len()
+                ));
             }
         }
         IoExpr::StepTx { tx, args } => {
-            let expected = tx_sigs
-                .get(tx)
-                .ok_or_else(|| format!("unknown tx `{tx}`"))?;
+            let expected = tx_sigs.get(tx).ok_or_else(|| {
+                if io_sigs.contains_key(tx) {
+                    format!(
+                        "unknown tx `{tx}` (hint: `{tx}` is an `io` routine — use `io_call {tx} ...`)"
+                    )
+                } else if fn_sigs.contains_key(tx) {
+                    format!("unknown tx `{tx}` (hint: `{tx}` is a pure `fn` — use `call {tx} ...`)")
+                } else if ext_sigs.contains_key(tx) {
+                    format!(
+                        "unknown tx `{tx}` (hint: `{tx}` is an `ext` — call `{tx} ...` directly)"
+                    )
+                } else {
+                    format!("unknown tx `{tx}`")
+                }
+            })?;
             if *expected != args.len() {
-                return Err(format!("tx `{tx}` expects {expected} arg(s), got {}", args.len()));
+                return Err(format!(
+                    "tx `{tx}` expects {expected} arg(s), got {}",
+                    args.len()
+                ));
             }
         }
         IoExpr::IoCall { func, args } => {
-            let expected = io_sigs
-                .get(func)
-                .ok_or_else(|| format!("unknown io `{func}`"))?;
+            let expected = io_sigs.get(func).ok_or_else(|| {
+                if fn_sigs.contains_key(func) {
+                    format!(
+                        "unknown io `{func}` (hint: `{func}` is a pure `fn` — use `call {func} ...`)"
+                    )
+                } else if tx_sigs.contains_key(func) {
+                    format!("unknown io `{func}` (hint: `{func}` is a `tx` — use `step {func} ...`)")
+                } else if ext_sigs.contains_key(func) {
+                    format!(
+                        "unknown io `{func}` (hint: `{func}` is an `ext` — call `{func} ...` directly)"
+                    )
+                } else {
+                    format!("unknown io `{func}`")
+                }
+            })?;
             if *expected != args.len() {
-                return Err(format!("io `{func}` expects {expected} arg(s), got {}", args.len()));
+                return Err(format!(
+                    "io `{func}` expects {expected} arg(s), got {}",
+                    args.len()
+                ));
             }
         }
         IoExpr::RegGet { reg } => {
@@ -1349,6 +1403,16 @@ fn check_tx(
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
     const_sigs: &HashMap<String, (usize, Interval)>,
 ) -> Result<CheckedTx, CheckError> {
+    let mut seen_params: HashSet<&str> = HashSet::with_capacity(tx.params.len());
+    for (idx, p) in tx.params.iter().enumerate() {
+        if !seen_params.insert(p.name.as_str()) {
+            return Err(CheckError::TxError {
+                tx: tx.name.clone(),
+                slot: idx,
+                msg: format!("duplicate parameter `{}`", p.name),
+            });
+        }
+    }
     let mut slots: Vec<Interval> = tx.params.iter().map(|p| p.range).collect();
     for (idx, op) in tx.ops.iter().enumerate() {
         let slot = tx.params.len() + idx;
@@ -1521,7 +1585,11 @@ fn check_tx_op(
                 .get(func)
                 .ok_or_else(|| format!("unknown fn `{func}`"))?;
             if params.len() != args.len() {
-                return Err(format!("call `{func}` expects {} args", params.len()));
+                return Err(format!(
+                    "call `{func}` expects {} arg(s), got {}",
+                    params.len(),
+                    args.len()
+                ));
             }
             if ret.rank() != 0 {
                 return Err(format!("tx call `{func}` must return scalar"));
@@ -1662,4 +1730,151 @@ fn find_queue<'a>(state: &'a StateSchema, name: &str) -> Result<&'a ultra_ir::Qu
         .iter()
         .find(|q| q.name == name)
         .ok_or_else(|| format!("unknown queue `{name}`"))
+}
+
+#[cfg(test)]
+mod v038_tests {
+    use super::*;
+    use ultra_ir::parse_module;
+
+    #[test]
+    fn rejects_undefined_io_fn_tx_ext_calls() {
+        let undef_io = r#"
+io main ()
+  x = io_call missing_io 1 2
+  return x
+"#;
+        let err = check_module(parse_module(undef_io).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("unknown io `missing_io`"), "{err}");
+
+        let undef_fn = r#"
+io main ()
+  x = call missing_fn 1
+  return x
+"#;
+        let err = check_module(parse_module(undef_fn).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("unknown fn `missing_fn`"), "{err}");
+
+        let undef_tx = r#"
+state S
+reg x 0..10 0
+io main ()
+  r = step MISSING_TX 1
+  return r
+"#;
+        let err = check_module(parse_module(undef_tx).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("unknown tx `MISSING_TX`"), "{err}");
+
+        let undef_ext = r#"
+io main ()
+  x = missing_ext 1 2
+  return x
+"#;
+        let err = check_module(parse_module(undef_ext).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("unknown extern `missing_ext`"), "{err}");
+    }
+
+    #[test]
+    fn rejects_arity_mismatches_for_io_fn_tx_ext_calls() {
+        let bad_io = r#"
+io add2 (a, b)
+  return a + b
+
+io main ()
+  x = add2 1
+  return x
+"#;
+        let err = check_module(parse_module(bad_io).unwrap()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("expects 2 arg(s), got 1"), "{msg}");
+
+        let bad_fn = r#"
+fn add2 (a:i64, b:i64) -> i64
+  add a b
+
+io main ()
+  x = call add2 1 2 3
+  return x
+"#;
+        let err = check_module(parse_module(bad_fn).unwrap()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("expects 2 arg(s), got 3"), "{msg}");
+
+        let bad_tx = r#"
+state S
+reg x 0..10 0
+
+tx SET (v:0..10)
+  reg_set x v
+
+io main ()
+  r = step SET 1 2
+  return r
+"#;
+        let err = check_module(parse_module(bad_tx).unwrap()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("expects 1 arg(s), got 2"), "{msg}");
+
+        let bad_ext = r#"
+extern "libc"
+ext my_c_fn = c_impl (i64, i64) -> i64
+
+io main ()
+  x = my_c_fn 42
+  return x
+"#;
+        let err = check_module(parse_module(bad_ext).unwrap()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("expects 2 arg(s), got 1"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_duplicate_params_in_io_and_tx() {
+        let dup_io = r#"
+io foo (x, x)
+  return x
+"#;
+        let err = check_module(parse_module(dup_io).unwrap()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("duplicate parameter `x`"), "{msg}");
+
+        let dup_tx = r#"
+state S
+reg r 0..10 0
+
+tx BAD (a:0..5, a:0..5)
+  reg_set r a
+"#;
+        let err = check_module(parse_module(dup_tx).unwrap()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("duplicate parameter `a`"), "{msg}");
+    }
+
+    #[test]
+    fn accepts_valid_calls_and_unique_params() {
+        let ok = r#"
+state S
+reg r 0..10 0
+
+extern "libc"
+ext ext_add = c_add (i64, i64) -> i64
+
+fn pure_add (a:i64, b:i64) -> i64
+  add a b
+
+tx SET (v:0..10)
+  reg_set r v
+
+io helper (x, y)
+  return x + y
+
+io main ()
+  a = helper 1 2
+  b = call pure_add a 3
+  c = step SET 4
+  d = ext_add b c
+  return d
+"#;
+        check_module(parse_module(ok).unwrap()).unwrap();
+    }
 }

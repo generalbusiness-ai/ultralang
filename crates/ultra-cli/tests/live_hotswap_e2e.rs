@@ -5506,3 +5506,304 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v038_checker_safety_licm_and_std_parse_utf8() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v038_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Part 1: Static checker rejects io arity mismatch, undefined io call, and duplicate io param.
+    let bad_arity = tmp.join("bad_arity.ultra");
+    std::fs::write(
+        &bad_arity,
+        r#"io add2 (a, b)
+  return a + b
+
+io main ()
+  x = add2 1
+  return x
+"#,
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["check", bad_arity.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success() && msg.contains("expects 2 arg(s), got 1"),
+        "expected io arity mismatch diagnostic, got: {msg}"
+    );
+
+    let undef_io = tmp.join("undef_io.ultra");
+    std::fs::write(
+        &undef_io,
+        r#"io main ()
+  x = io_call missing_helper 1 2
+  return x
+"#,
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["check", undef_io.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success() && msg.contains("unknown io `missing_helper`"),
+        "expected undefined io call diagnostic, got: {msg}"
+    );
+
+    let dup_param = tmp.join("dup_param.ultra");
+    std::fs::write(
+        &dup_param,
+        r#"io bad_dup (x, x)
+  return x
+"#,
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["check", dup_param.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success() && msg.contains("duplicate parameter `x`"),
+        "expected duplicate io parameter diagnostic, got: {msg}"
+    );
+
+    // Part 2: `use std/parse` + `use std/utf8` + LICM (`bytes[i]`/`vec[i]`) + guard-clause inlining
+    let src = r#"use std/parse
+use std/utf8
+
+io main ()
+  ok = 1
+
+  # 1. std/parse ASCII classifiers (early-return guard-clause helpers)
+  ok = ok && ((is_ascii_digit '0') == 1) && ((is_ascii_digit '9') == 1)
+  ok = ok && ((is_ascii_digit 'a') == 0) && ((is_ascii_digit '/') == 0)
+  ok = ok && ((is_ascii_alpha 'a') == 1) && ((is_ascii_alpha 'Z') == 1)
+  ok = ok && ((is_ascii_alpha '5') == 0) && ((is_ascii_alpha '_') == 0)
+  ok = ok && ((is_ascii_alnum '7') == 1) && ((is_ascii_alnum 'M') == 1)
+  ok = ok && ((is_ascii_alnum '-') == 0)
+  ok = ok && ((is_ascii_space ' ') == 1) && ((is_ascii_space '\t') == 1)
+  ok = ok && ((is_ascii_space '\n') == 1) && ((is_ascii_space '\r') == 1)
+  ok = ok && ((is_ascii_space 'x') == 0)
+
+  # 2. std/parse: parse_hex_u64 & parse_u64_strict
+  h1 = bytes_new 16
+  bytes_push h1 "0xdeadBEEF"
+  ok = ok && ((parse_hex_u64 (bytes_ptr h1) (bytes_len h1)) == 3735928559)
+  h2 = bytes_new 16
+  bytes_push h2 "FF"
+  ok = ok && ((parse_hex_u64 (bytes_ptr h2) (bytes_len h2)) == 255)
+  h3 = bytes_new 16
+  bytes_push h3 "0X"
+  ok = ok && ((parse_hex_u64 (bytes_ptr h3) (bytes_len h3)) == -1)
+  h4 = bytes_new 16
+  bytes_push h4 "12g4"
+  ok = ok && ((parse_hex_u64 (bytes_ptr h4) (bytes_len h4)) == -1)
+
+  u1 = bytes_new 32
+  bytes_push u1 "9223372036854775807"
+  ok = ok && ((parse_u64_strict (bytes_ptr u1) (bytes_len u1)) == 9223372036854775807)
+  u2 = bytes_new 32
+  bytes_push u2 "9223372036854775808"
+  ok = ok && ((parse_u64_strict (bytes_ptr u2) (bytes_len u2)) == -1)
+  u3 = bytes_new 16
+  bytes_push u3 "12a4"
+  ok = ok && ((parse_u64_strict (bytes_ptr u3) (bytes_len u3)) == -1)
+  u4 = bytes_new 8
+  ok = ok && ((parse_u64_strict (bytes_ptr u4) (bytes_len u4)) == -1)
+
+  # 3. std/utf8: valid 1B-4B UTF-8 + emoji (A + é + € + 🚀 = 4 chars, 10 bytes)
+  valid = bytes_new 16
+  bytes_push_u8 valid 65
+  bytes_push_u8 valid 195
+  bytes_push_u8 valid 169
+  bytes_push_u8 valid 226
+  bytes_push_u8 valid 130
+  bytes_push_u8 valid 172
+  bytes_push_u8 valid 240
+  bytes_push_u8 valid 159
+  bytes_push_u8 valid 154
+  bytes_push_u8 valid 128
+  ok = ok && ((utf8_is_valid valid) == 1)
+  ok = ok && ((utf8_char_count valid) == 4)
+
+  # Invalid: overlong 2B (0xC0 0xAF)
+  ov2 = bytes_new 4
+  bytes_push_u8 ov2 192
+  bytes_push_u8 ov2 175
+  ok = ok && ((utf8_is_valid ov2) == 0)
+
+  # Invalid: overlong 3B (0xE0 0x80 0xAF)
+  ov3 = bytes_new 4
+  bytes_push_u8 ov3 224
+  bytes_push_u8 ov3 128
+  bytes_push_u8 ov3 175
+  ok = ok && ((utf8_is_valid ov3) == 0)
+
+  # Invalid: UTF-16 surrogate U+D800 (0xED 0xA0 0x80)
+  surr = bytes_new 4
+  bytes_push_u8 surr 237
+  bytes_push_u8 surr 160
+  bytes_push_u8 surr 128
+  ok = ok && ((utf8_is_valid surr) == 0)
+
+  # Invalid: above U+10FFFF (0xF4 0x90 0x80 0x80)
+  hi4 = bytes_new 4
+  bytes_push_u8 hi4 244
+  bytes_push_u8 hi4 144
+  bytes_push_u8 hi4 128
+  bytes_push_u8 hi4 128
+  ok = ok && ((utf8_is_valid hi4) == 0)
+
+  # Invalid: truncated 4B sequence (0xF0 0x9F 0x9A)
+  trunc4 = bytes_new 4
+  bytes_push_u8 trunc4 240
+  bytes_push_u8 trunc4 159
+  bytes_push_u8 trunc4 154
+  ok = ok && ((utf8_is_valid trunc4) == 0)
+
+  # Invalid: stray continuation byte (0x80)
+  stray = bytes_new 4
+  bytes_push_u8 stray 128
+  ok = ok && ((utf8_is_valid stray) == 0)
+
+  # 4. Tight loops exercising AOT BCE+LICM (`bytes[i]` & `vec[i]`) + early-return inlining
+  buf = bytes_new 256
+  v = vec_new 256
+  for i in 0..200
+    c = '0' + (i % 10)
+    bytes_push_u8 buf c
+    vec_push v (i + 1)
+  end
+  digits = 0
+  n_buf = bytes_len buf
+  for i in 0..n_buf
+    digits += is_ascii_digit (buf[i])
+  end
+  ok = ok && (digits == 200)
+
+  vsum = 0
+  n_v = vec_len v
+  for i in 0..n_v
+    vsum += v[i]
+  end
+  ok = ok && (vsum == 20100)
+
+  u_hits = 0
+  for k in 0..500
+    u_hits += utf8_char_count valid
+  end
+  ok = ok && (u_hits == 2000)
+
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("v038_app.ultra");
+    let exe_path = tmp.join("v038_bin");
+    std::fs::write(&app_path, src).unwrap();
+
+    // 1. Check (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v038 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "v038 JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v038 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "v038 AOT run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v038_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v038 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original `use std/parse+utf8` module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "v038 pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
