@@ -601,7 +601,28 @@ fn format_tx_op(out: &mut String, op: &TxOp) {
 }
 
 fn format_io(out: &mut String, io: &IoDef) {
-    let _ = writeln!(out, "io {} ({})", io.name, io.params.join(", "));
+    let params: Vec<String> = io
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if let Some(Some(st)) = io.param_structs.get(i) {
+                format!("{p}:{st}")
+            } else if let Some(Some(arr)) = io.param_arrays.get(i) {
+                match *arr {
+                    1 => format!("{p}:u8[]"),
+                    4 => format!("{p}:i32[]"),
+                    8 => format!("{p}:i64[]"),
+                    9 => format!("{p}:vec"),
+                    10 => format!("{p}:bytes"),
+                    _ => p.clone(),
+                }
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    let _ = writeln!(out, "io {} ({})", io.name, params.join(", "));
     format_io_stmts(out, &io.body, 0);
 }
 
@@ -794,6 +815,15 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
             }
             IoStmt::BytesClear { buf } => {
                 let _ = writeln!(out, "{pad}bytes_clear {}", fmt_io_arg(buf));
+            }
+            IoStmt::BytesSet { buf, idx, byte } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}bytes_set {} {} {}",
+                    fmt_io_arg(buf),
+                    fmt_io_arg(idx),
+                    fmt_io_arg(byte)
+                );
             }
             IoStmt::MapSet {
                 map,
@@ -1048,6 +1078,9 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::BytesNew { cap } => format!("bytes_new {}", fmt_io_arg(cap)),
         IoExpr::BytesPtr { buf } => format!("bytes_ptr {}", fmt_io_arg(buf)),
         IoExpr::BytesLen { buf } => format!("bytes_len {}", fmt_io_arg(buf)),
+        IoExpr::BytesGet { buf, idx } => {
+            format!("bytes_get {} {}", fmt_io_arg(buf), fmt_io_arg(idx))
+        }
         IoExpr::MapNew => "map_new".into(),
         IoExpr::MapGetPtr { map, kptr, klen } => format!(
             "map_get_ptr {} {} {}",

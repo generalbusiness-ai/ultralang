@@ -829,6 +829,17 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                         &[vb],
                     );
                 }
+                IoStmt::BytesSet { buf, idx, byte } => {
+                    let vb = self.eval_arg(buf)?;
+                    let vi = self.eval_arg(idx)?;
+                    let vc = self.eval_arg(byte)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_bytes_set as *const () as usize,
+                        &[vb, vi, vc],
+                    );
+                }
                 IoStmt::MapSet {
                     map,
                     kptr,
@@ -1578,6 +1589,16 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     self.ptr_ty,
                     crate::io_jit::ultra_bytes_len as *const () as usize,
                     &[vb],
+                ))
+            }
+            IoExpr::BytesGet { buf, idx } => {
+                let vb = self.eval_arg(buf)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_bytes_get as *const () as usize,
+                    &[vb, vi],
                 ))
             }
             IoExpr::MapNew => Ok(crate::io_jit::emit_intrinsic_call(

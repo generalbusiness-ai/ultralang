@@ -4358,3 +4358,375 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v035_safe_bytes_indexing_and_bce() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v035_bytes_bce_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Create a >100 KB file so AOT `file_read` uses read-only `mmap` (`is_mmap = 1`).
+    let big_file = tmp.join("big_mmap.bin");
+    let big_data = vec![b'a'; 128 * 1024];
+    std::fs::write(&big_file, &big_data).unwrap();
+
+    let src = r#"
+io sum_bytes (b:bytes) -> i64
+  acc = 0
+  n = bytes_len b
+  for i in 0..n
+    acc += b[i]
+  end
+  return acc
+
+io main ()
+  # 1. In-place ASCII uppercasing inside a BCE loop (`n = bytes_len b; for i in 0..n`)
+  b = bytes_new 32
+  bytes_push b "hello, Ultra 123!"
+  n = bytes_len b
+  for i in 0..n
+    c = b[i]
+    if c >= 'a' && c <= 'z'
+      b[i] = c - 32
+    end
+  end
+  ok_upper = str_eq (bytes_ptr b) (bytes_len b) "HELLO, ULTRA 123!"
+
+  # 2. Out-of-bounds reads safely return 0 (never crash)
+  oob1 = b[-1]
+  oob2 = b[n]
+  oob3 = b[999999]
+  oob4 = bytes_get 0 0
+  ok_oob_r = (oob1 == 0) && (oob2 == 0) && (oob3 == 0) && (oob4 == 0)
+
+  # 3. Out-of-bounds writes safely no-op without corrupting memory
+  b[-1] = 65
+  b[n] = 65
+  bytes_set 0 0 65
+  ok_oob_w = str_eq (bytes_ptr b) (bytes_len b) "HELLO, ULTRA 123!"
+
+  # 4. Writing to a >100 KB mmap'd `file_read` buffer does NOT crash (safe no-op)
+  mf = file_read (arg_ptr 0) (arg_len 0)
+  mn = bytes_len mf
+  before0 = mf[0]
+  bytes_set mf 0 90
+  mf[1] = 90
+  # Also exercise BCE `emit_bytes_set_unchecked` on read-only mmap buffer
+  for i in 0..mn
+    if i < 4
+      mf[i] = 88
+    end
+  end
+  after0 = mf[0]
+  after1 = mf[1]
+  ok_mmap = (mf != 0) && (mn == 131072) && (before0 == 'a') && (after0 == 'a') && (after1 == 'a')
+
+  # 5. Helper with `:bytes` parameter annotation using `b[i]`
+  s_hi = bytes_new 8
+  bytes_push s_hi "ABC"
+  # 65 + 66 + 67 = 198
+  ok_helper = (sum_bytes s_hi) == 198
+
+  ok = ok_upper && ok_oob_r && ok_oob_w && ok_mmap && ok_helper
+  out = bytes_new 64
+  bytes_push out b
+  bytes_push_u8 out '\n'
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let src_path = tmp.join("bytes_bce.ultra");
+    let exe_path = tmp.join("bytes_bce_bin");
+    std::fs::write(&src_path, src).unwrap();
+    let expected = "HELLO, ULTRA 123!\n1\n";
+
+    // 1. `ultra check`
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args([
+            "run",
+            src_path.to_str().unwrap(),
+            "--",
+            big_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout) == expected,
+        "JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path)
+        .arg(big_file.to_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout) == expected,
+        "AOT failed: status={:?} stdout={:?} stderr={}",
+        aot.status,
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip (pull from AOT exe -> verify canonical ops -> re-check -> re-run)
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let pulled_src = std::fs::read_to_string(&pulled).unwrap();
+    assert!(
+        pulled_src.contains("bytes_get ") && pulled_src.contains("bytes_set "),
+        "pulled source should contain canonical bytes_get & bytes_set:\n{pulled_src}"
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args([
+            "run",
+            pulled.to_str().unwrap(),
+            "--",
+            big_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout) == expected,
+        "pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v035_pure_ultra_stdlib_use() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v035_stdlib_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let proj = tmp.join("app");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    // 1. Unknown stdlib module produces a clear parse error listing available modules
+    let bad_path = tmp.join("bad_use.ultra");
+    std::fs::write(&bad_path, "use std/foo\nio main ()\n  id 0\n").unwrap();
+    let bad = Command::new(bin)
+        .args(["check", bad_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        !bad.status.success()
+            && bad_err.contains("unknown stdlib module `std/foo`")
+            && bad_err.contains("std/str")
+            && bad_err.contains("std/math"),
+        "expected unknown stdlib error listing available modules, got: {bad_err}"
+    );
+
+    // 2. Multi-file project with repeated `use std/str` across files + `use std/math`
+    let helper_src = r#"
+use std/str
+
+io normalize_upper (b:bytes)
+  str_upper_in_place b
+"#;
+    let main_src = r#"
+use std/str
+use std/str
+use std/math
+
+io main ()
+  # str_lower_in_place & str_upper_in_place (via helper across files)
+  b = bytes_new 32
+  bytes_push b "HeLLo, Ultra 42!"
+  str_lower_in_place b
+  ok_lo = str_eq (bytes_ptr b) (bytes_len b) "hello, ultra 42!"
+  normalize_upper b
+  ok_hi = str_eq (bytes_ptr b) (bytes_len b) "HELLO, ULTRA 42!"
+
+  # str_starts_with & str_ends_with
+  bp = bytes_ptr b
+  bn = bytes_len b
+  ok_sw = (str_starts_with bp bn "HELLO" 5) == 1 && (str_starts_with bp bn "WORLD" 5) == 0 && (str_starts_with bp bn "" 0) == 1 && (str_starts_with bp bn "HELLO, ULTRA 42! EXTRA" 22) == 0
+  ok_ew = (str_ends_with bp bn "42!" 3) == 1 && (str_ends_with bp bn "99!" 3) == 0 && (str_ends_with bp bn "" 0) == 1 && (str_ends_with bp bn "01234567890123456789" 20) == 0
+
+  # str_trim_start & str_trim_len
+  t = bytes_new 32
+  bytes_push t " \t\r\n  ultra lang \n\t "
+  tp = bytes_ptr t
+  tn = bytes_len t
+  off = str_trim_start tp tn
+  tlen = str_trim_len tp tn
+  ok_trim = (off == 6) && (tlen == 10) && (str_eq (tp + off) tlen "ultra lang")
+
+  # all-whitespace & empty trim edge cases
+  ws = bytes_new 8
+  bytes_push ws " \t\r\n"
+  ok_ws = (str_trim_start (bytes_ptr ws) (bytes_len ws)) == 4 && (str_trim_len (bytes_ptr ws) (bytes_len ws)) == 0 && (str_trim_len tp 0) == 0
+
+  # std/math pure `fn` helpers
+  ok_math = (abs_i64 (-42)) == 42 && (abs_i64 0) == 0 && (abs_i64 17) == 17 && (clamp_i64 (-5) 0 100) == 0 && (clamp_i64 55 0 100) == 55 && (clamp_i64 999 0 100) == 100 && (min_i64 7 (-3)) == -3 && (max_i64 7 (-3)) == 7
+
+  ok = ok_lo && ok_hi && ok_sw && ok_ew && ok_trim && ok_ws && ok_math
+  out = bytes_new 64
+  bytes_push out (tp + off) tlen
+  bytes_push_u8 out '\n'
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    std::fs::write(proj.join("helper.ultra"), helper_src).unwrap();
+    std::fs::write(proj.join("main.ultra"), main_src).unwrap();
+    let expected = "ultra lang\n1\n";
+
+    // 3. `ultra check` (verifies zero externs and valid IR/types)
+    let chk = Command::new(bin)
+        .args(["check", proj.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 4. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", proj.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout) == expected,
+        "JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 5. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let exe_path = tmp.join("stdlib_app_bin");
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            proj.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout) == expected,
+        "AOT failed: status={:?} stdout={:?} stderr={}",
+        aot.status,
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 6. `ultra pull` roundtrip: verify canonical IR & identical BLAKE3 content hash!
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (orig_mod, _) = ultra_ir::load_module_path(&proj).expect("load orig dir");
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled file");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original `use std/...` module"
+    );
+
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout) == expected,
+        "pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

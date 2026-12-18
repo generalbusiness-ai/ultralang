@@ -208,6 +208,10 @@ pub enum FastExpr {
     BytesLen {
         buf: FastArg,
     },
+    BytesGet {
+        buf: FastArg,
+        idx: FastArg,
+    },
     MapNew,
     MapGetPtr {
         map: FastArg,
@@ -472,6 +476,11 @@ pub enum FastStmt {
     },
     BytesClear {
         buf: FastArg,
+    },
+    BytesSet {
+        buf: FastArg,
+        idx: FastArg,
+        byte: FastArg,
     },
     MapSet {
         map: FastArg,
@@ -828,6 +837,13 @@ impl<'a> SlotCompiler<'a> {
                 IoStmt::BytesClear { buf } => {
                     out.push(FastStmt::BytesClear {
                         buf: self.resolve_int_arg(buf)?,
+                    });
+                }
+                IoStmt::BytesSet { buf, idx, byte } => {
+                    out.push(FastStmt::BytesSet {
+                        buf: self.resolve_int_arg(buf)?,
+                        idx: self.resolve_int_arg(idx)?,
+                        byte: self.resolve_int_arg(byte)?,
                     });
                 }
                 IoStmt::MapSet {
@@ -1306,6 +1322,10 @@ impl<'a> SlotCompiler<'a> {
             }),
             IoExpr::BytesLen { buf } => Ok(FastExpr::BytesLen {
                 buf: self.resolve_int_arg(buf)?,
+            }),
+            IoExpr::BytesGet { buf, idx } => Ok(FastExpr::BytesGet {
+                buf: self.resolve_int_arg(buf)?,
+                idx: self.resolve_int_arg(idx)?,
             }),
             IoExpr::MapNew => Ok(FastExpr::MapNew),
             IoExpr::MapGetPtr { map, kptr, klen } => Ok(FastExpr::MapGetPtr {

@@ -15,7 +15,7 @@ pub use binary::{
 pub use format::format_module;
 pub use hash::ContentHash;
 pub use interval::Interval;
-pub use parser::{ParseError, parse_module};
+pub use parser::{ParseError, STD_MODULES, parse_module, parse_module_with_std};
 pub use patch::{PatchError, PatchKind};
 
 use serde::{Deserialize, Serialize};
@@ -529,6 +529,8 @@ pub enum IoExpr {
     BytesPtr { buf: IoArg },
     /// Current byte length of a `bytes` builder.
     BytesLen { buf: IoArg },
+    /// Safe bounds-checked unsigned byte read `b[idx]` -> `0..=255` (returns `0` if `buf == 0` or OOB).
+    BytesGet { buf: IoArg, idx: IoArg },
     /// Safe O(1) native byte-key hash map (`map_new` -> handle; frame-reclaimed unless returned).
     MapNew,
     /// Value byte pointer for `kptr[0..klen]` (or `0` if absent).
@@ -679,6 +681,8 @@ pub enum IoStmt {
     BytesPushI64 { buf: IoArg, val: IoArg },
     /// Resets a `bytes` builder length to 0 (keeping capacity).
     BytesClear { buf: IoArg },
+    /// Safe bounds-checked + mmap-safe byte write `b[idx] = byte & 0xFF` (no-op if null/OOB/mmap).
+    BytesSet { buf: IoArg, idx: IoArg, byte: IoArg },
     /// Stores owned byte value under byte key in a `map`.
     MapSet { map: IoArg, kptr: IoArg, klen: IoArg, vptr: IoArg, vlen: IoArg },
     /// Stores an `i64` value under byte key in a `map`.
@@ -1169,6 +1173,7 @@ where
             | IoStmt::BytesPushU8 { .. }
             | IoStmt::BytesPushI64 { .. }
             | IoStmt::BytesClear { .. }
+            | IoStmt::BytesSet { .. }
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
@@ -1280,6 +1285,7 @@ fn rewrite_io_stmts(
             | IoStmt::BytesPushU8 { .. }
             | IoStmt::BytesPushI64 { .. }
             | IoStmt::BytesClear { .. }
+            | IoStmt::BytesSet { .. }
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
@@ -1366,13 +1372,15 @@ fn resolve_struct_expr(
                 };
                 let Some(&elem_size) = arr_types.get(var) else {
                     return Err(format!(
-                        "in io `{io_name}`: `{var}[...]` requires a typed array or vec (use `{var} = array i64 N`, `{var} = vec_new`, or annotate param `{var}:i64[]` / `{var}:vec`)"
+                        "in io `{io_name}`: `{var}[...]` requires a typed array, vec, or bytes (use `{var} = array i64 N`, `{var} = vec_new`, `{var} = bytes_new`, or annotate param `{var}:i64[]` / `{var}:vec` / `{var}:bytes`)"
                     ));
                 };
                 let arr = IoArg::Var(var.clone());
                 let idx = idx_arg.clone();
                 if elem_size == 9 {
                     *expr = IoExpr::VecGet { vec: arr, idx };
+                } else if elem_size == 10 {
+                    *expr = IoExpr::BytesGet { buf: arr, idx };
                 } else {
                     *expr = IoExpr::ArrGet {
                         arr,
@@ -1439,6 +1447,10 @@ fn resolve_struct_expr(
                     *expr = IoExpr::Val(v);
                     return Ok(Some(InferredVarTy::Array(9)));
                 }
+                if sname == "bytes" {
+                    *expr = IoExpr::Val(v);
+                    return Ok(Some(InferredVarTy::Array(10)));
+                }
                 if let Some(elem) = sname.strip_suffix("[]") {
                     let esz = match elem {
                         "u8" => 1u8,
@@ -1467,6 +1479,20 @@ fn resolve_struct_expr(
     }
     if matches!(expr, IoExpr::VecNew { .. }) {
         return Ok(Some(InferredVarTy::Array(9)));
+    }
+    if matches!(
+        expr,
+        IoExpr::BytesNew { .. }
+            | IoExpr::FileRead { .. }
+            | IoExpr::IoReadAll { .. }
+            | IoExpr::DirList { .. }
+            | IoExpr::DirListTyped { .. }
+            | IoExpr::EnvGet { .. }
+            | IoExpr::MemSha256 { .. }
+            | IoExpr::MemCompress { .. }
+            | IoExpr::MemDecompress { .. }
+    ) {
+        return Ok(Some(InferredVarTy::Array(10)));
     }
     if let IoExpr::Val(IoArg::Var(src)) = expr {
         if let Some(s) = var_types.get(src) {
@@ -1539,7 +1565,7 @@ fn resolve_struct_stmts(
                         };
                         let Some(&elem_size) = arr_types.get(var) else {
                             return Err(format!(
-                                "in io `{io_name}`: `{var}[...] = ...` requires a typed array or vec (use `{var} = array i64 N`, `{var} = vec_new`, or annotate param `{var}:i64[]` / `{var}:vec`)"
+                                "in io `{io_name}`: `{var}[...] = ...` requires a typed array, vec, or bytes (use `{var} = array i64 N`, `{var} = vec_new`, `{var} = bytes_new`, or annotate param `{var}:i64[]` / `{var}:vec` / `{var}:bytes`)"
                             ));
                         };
                         let arr = IoArg::Var(var.clone());
@@ -1547,6 +1573,12 @@ fn resolve_struct_stmts(
                         let val = val_arg.clone();
                         if elem_size == 9 {
                             *stmt = IoStmt::VecSet { vec: arr, idx, val };
+                        } else if elem_size == 10 {
+                            *stmt = IoStmt::BytesSet {
+                                buf: arr,
+                                idx,
+                                byte: val,
+                            };
                         } else {
                             *stmt = IoStmt::ArrSet {
                                 arr,
@@ -1593,6 +1625,7 @@ fn resolve_struct_stmts(
             | IoStmt::BytesPushU8 { .. }
             | IoStmt::BytesPushI64 { .. }
             | IoStmt::BytesClear { .. }
+            | IoStmt::BytesSet { .. }
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }

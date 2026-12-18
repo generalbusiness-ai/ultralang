@@ -1,8 +1,9 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.34 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.35 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted).
+Stdlib (`use std/<mod>`, pure UltraLang, zero C): `use std/str` (`str_lower_in_place b`, `str_upper_in_place b`, `str_starts_with p n pp pn`, `str_ends_with p n sp sn`, `str_trim_start p n`, `str_trim_len p n`), `use std/math` (`abs_i64`, `clamp_i64`, `min_i64`, `max_i64`).
 
 ## 1. `fn` (Pure, Total, Interval-Typed)
 `fn name (p0:ty,..) -> ret` (or `(ty,..)`). Types: i64|b1(0..1)|u8(0..255)|lo..hi|[N]iv|[H,W]iv.
@@ -35,13 +36,13 @@ Invariants (BFS; flags `dead_tx`):
 - Return: last expr or `return e` is `return_val`; `emit tag val` emits event & yields 1 (never put `emit` last for custom `return_val`!).
 
 ## 3. `io` (JIT + AOT Mach-O/ELF)
-`io name (p0, st:MyStruct, xs:i64[], v:vec)`
+`io name (p0, st:MyStruct, xs:i64[], v:vec, b:bytes)`
 - Control: `x = e`, `x +=|-=|*= e`, if c..[elif..] [else..] end, inline `if c then a [elif..] else b end`, match e (`a|b => ..`/`_ => ..`) end, while c..end, for i s e..end, for_lines p l in buf|p n..end, for_split p l in buf|p n d..end, for_tbl t id..end, break, continue, return [e], exit code.
 - Literals/calls: `"str"` (NUL ptr), `'a'`/`'\n'`/`'\0'`, `0xFF`; direct fn/io/tx/ext calls.
 - Structs: struct S (a, b:i32, c:u8), `s = alloc S`, `s:S = p`, s.a, `s.a = v`, `s.a += 1`, sizeof S, offsetof S a.
 - Arrays (BCE): `a = array u8|i32|i64 n`, a[i], `a[i] = v`, `a[i] += v`, arr_len a.
 - Vec<i64>: `v = vec_new [cap]`, `v:vec = e`, v[i], `v[i] = x`, `v[i] += x`, vec_push v x, vec_pop v, vec_len v, vec_ptr v, vec_trunc v n, vec_sort v, vec_clear v.
-- bytes: `b = bytes_new [cap]`, bytes_push b "s"|bytes|p n, bytes_push_u8 b c, bytes_push_i64 b n, bytes_clear b, bytes_ptr b, bytes_len b.
+- bytes (BCE): `b = bytes_new [cap]`, `b:bytes = e`, b[i] (u8/0 OOB), `b[i] = c` (mmap-safe), bytes_get b i, bytes_set b i c, bytes_push b "s"|bytes|p n, bytes_push_u8 b c, bytes_push_i64 b n, bytes_clear b, bytes_ptr b, bytes_len b.
 - map: `m = map_new`, map_set m kp kl vp vl (or `"k" "v"`), map_set_i64 m kp kl v, map_add_i64 m kp kl d (upsert+add->i64), map_get_ptr/map_get_len/map_has/map_del m kp kl, map_get_i64 m kp kl def, map_len m, map_clear m, map_sort m [mode] (0=k+,1=k-,2=v+k+,3=v-k+), map_key_ptr/map_key_len/map_val_ptr/map_val_len/map_val_i64 m i.
   Handles auto-reclaim on return unless returned/stored in caller.
 - Zero-extern I/O/TCP/FS/Proc/Regex/CLI (`$S` = `"s"|bytes|p n`):

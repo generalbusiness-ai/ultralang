@@ -1,4 +1,5 @@
-use crate::{ContentHash, IR_VERSION, Module, ParseError, parse_module};
+use crate::{ContentHash, IR_VERSION, Module, ParseError, parse_module_with_std};
+use std::collections::HashSet;
 use thiserror::Error;
 
 pub const ULTRA_MAGIC: &[u8; 4] = b"ULTR";
@@ -67,14 +68,24 @@ pub fn unpack_module(bytes: &[u8]) -> Result<Module, BinaryError> {
     serde_json::from_slice(payload).map_err(|e| BinaryError::Serde(e.to_string()))
 }
 
-/// Auto-detects binary (`ULTR` magic) vs UTF-8 text `.ultra` input (raw, before cross-file merge).
-pub fn load_module_bytes_raw(bytes: &[u8]) -> Result<(Module, bool), BinaryError> {
+/// Auto-detects binary (`ULTR` magic) vs UTF-8 text `.ultra` input (raw, before cross-file merge),
+/// sharing the set of already-loaded `use std/<mod>` imports across files in a directory.
+pub fn load_module_bytes_raw_with_std(
+    bytes: &[u8],
+    loaded_std: &mut HashSet<String>,
+) -> Result<(Module, bool), BinaryError> {
     if bytes.len() >= 4 && &bytes[..4] == ULTRA_MAGIC {
         Ok((unpack_module(bytes)?, true))
     } else {
         let src = std::str::from_utf8(bytes).map_err(|e| BinaryError::Utf8(e.to_string()))?;
-        Ok((parse_module(src)?, false))
+        Ok((parse_module_with_std(src, loaded_std)?, false))
     }
+}
+
+/// Auto-detects binary (`ULTR` magic) vs UTF-8 text `.ultra` input (raw, before cross-file merge).
+pub fn load_module_bytes_raw(bytes: &[u8]) -> Result<(Module, bool), BinaryError> {
+    let mut loaded_std = HashSet::new();
+    load_module_bytes_raw_with_std(bytes, &mut loaded_std)
 }
 
 /// Auto-detects binary (`ULTR` magic) vs UTF-8 text `.ultra` input and finalizes cross-refs.
@@ -103,16 +114,18 @@ pub fn load_module_path(path: &std::path::Path) -> Result<(Module, bool), Binary
             .collect();
         files.sort();
         let mut merged = Module::default();
+        let mut loaded_std = HashSet::new();
         let mut all_bin = true;
         for f in files {
             let bytes = std::fs::read(&f)
                 .map_err(|e| BinaryError::Io(format!("read `{}`: {e}", f.display())))?;
-            let (part, is_bin) = load_module_bytes_raw(&bytes).map_err(|e| {
-                BinaryError::Merge(format!(
-                    "in `{}`: {e}",
-                    f.file_name().unwrap_or_default().to_string_lossy()
-                ))
-            })?;
+            let (part, is_bin) =
+                load_module_bytes_raw_with_std(&bytes, &mut loaded_std).map_err(|e| {
+                    BinaryError::Merge(format!(
+                        "in `{}`: {e}",
+                        f.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                })?;
             all_bin &= is_bin;
             let fname = f.file_name().unwrap_or_default().to_string_lossy();
             merged
@@ -135,6 +148,7 @@ pub fn binary_hash_tag(module: &Module) -> ContentHash {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse_module;
 
     #[test]
     fn pack_unpack_roundtrip_and_auto_detect() {

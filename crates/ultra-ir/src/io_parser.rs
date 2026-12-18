@@ -244,6 +244,9 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
                     } else if pty == "vec" {
                         pstructs.push(None);
                         parrays.push(Some(9));
+                    } else if pty == "bytes" {
+                        pstructs.push(None);
+                        parrays.push(Some(10));
                     } else if !pty.is_empty() && !is_prim_ty(pty) {
                         pstructs.push(Some(pty.to_string()));
                         parrays.push(None);
@@ -1464,15 +1467,39 @@ fn parse_io_stmts_until(
                 let fis_assign = flat.len() >= 3 && flat[1] == "=";
                 match if fis_assign { "" } else { fhead } {
                     "for" | "for_range" => {
-                        if flat.len() != 4 {
+                        let (var, start, end) = if flat.len() == 4 && flat[2] == "in" {
+                            let Some((s_str, e_str)) = flat[3].split_once("..") else {
+                                return Err(ParseError {
+                                    line: *line_no,
+                                    message: "for expects: for <var> <start> <end> OR for <var> in <start>..<end>".into(),
+                                });
+                            };
+                            (
+                                flat[1].clone(),
+                                parse_io_arg(s_str, *line_no)?,
+                                parse_io_arg(e_str, *line_no)?,
+                            )
+                        } else if flat.len() == 5
+                            && flat[2] == "in"
+                            && let Some(s_str) = flat[3].strip_suffix("..")
+                        {
+                            (
+                                flat[1].clone(),
+                                parse_io_arg(s_str, *line_no)?,
+                                parse_io_arg(&flat[4], *line_no)?,
+                            )
+                        } else if flat.len() == 4 {
+                            (
+                                flat[1].clone(),
+                                parse_io_arg(&flat[2], *line_no)?,
+                                parse_io_arg(&flat[3], *line_no)?,
+                            )
+                        } else {
                             return Err(ParseError {
                                 line: *line_no,
-                                message: "for_range expects: for_range <var> <start> <end>".into(),
+                                message: "for_range expects: for_range <var> <start> <end> OR for <var> in <start>..<end>".into(),
                             });
-                        }
-                        let var = flat[1].clone();
-                        let start = parse_io_arg(&flat[2], *line_no)?;
-                        let end = parse_io_arg(&flat[3], *line_no)?;
+                        };
                         let (body, _) =
                             parse_io_stmts_until(lines, pos, true, false, tmp_counter)?;
                         out.push(IoStmt::ForRange {
@@ -1882,6 +1909,19 @@ fn parse_io_stmts_until(
                         }
                         out.push(IoStmt::BytesClear {
                             buf: parse_io_arg(&flat[1], *line_no)?,
+                        });
+                    }
+                    "bytes_set" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "bytes_set expects: bytes_set <buf> <idx> <byte>".into(),
+                            });
+                        }
+                        out.push(IoStmt::BytesSet {
+                            buf: parse_io_arg(&flat[1], *line_no)?,
+                            idx: parse_io_arg(&flat[2], *line_no)?,
+                            byte: parse_io_arg(&flat[3], *line_no)?,
                         });
                     }
                     "map_set" => {
@@ -2818,6 +2858,18 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             }
             Ok(IoExpr::BytesLen {
                 buf: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "bytes_get" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "bytes_get expects: bytes_get <buf> <idx>".into(),
+                });
+            }
+            Ok(IoExpr::BytesGet {
+                buf: parse_io_arg(&toks[1], line_no)?,
+                idx: parse_io_arg(&toks[2], line_no)?,
             })
         }
         "map_new" => Ok(IoExpr::MapNew),

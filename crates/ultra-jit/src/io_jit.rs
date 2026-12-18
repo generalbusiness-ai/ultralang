@@ -755,12 +755,7 @@ pub extern "C" fn ultra_mem_sha256(ptr: i64, len: i64) -> i64 {
             out.push(HEX[(byte & 0x0f) as usize]);
         }
     }
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(out));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    alloc_bytes_handle(out, false)
 }
 
 #[repr(C)]
@@ -910,12 +905,7 @@ pub extern "C" fn ultra_mem_compress(ptr: i64, len: i64, mode: i64) -> i64 {
     if !ok {
         return 0;
     }
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(out));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    alloc_bytes_handle(out, false)
 }
 
 /// Native intrinsic: portable decompression (mode & 0xF: 0=raw DEFLATE, 1=zlib, 2=gzip),
@@ -1008,12 +998,7 @@ pub extern "C" fn ultra_mem_decompress(ptr: i64, len: i64, mode: i64) -> i64 {
     if !ok {
         return 0;
     }
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(out));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    alloc_bytes_handle(out, false)
 }
 
 /// Native intrinsic: safe overlapping memory copy (`memmove`).
@@ -1711,11 +1696,25 @@ impl UltraMap {
     }
 }
 
+struct BytesBuf {
+    data: Vec<u8>,
+    is_mmap: bool,
+}
+
 thread_local! {
-    static BYTES_ARENA: RefCell<Vec<Option<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+    static BYTES_ARENA: RefCell<Vec<Option<BytesBuf>>> = const { RefCell::new(Vec::new()) };
     static MAPS_ARENA: RefCell<Vec<Option<UltraMap>>> = const { RefCell::new(Vec::new()) };
     static VECS_ARENA: RefCell<Vec<Option<Vec<i64>>>> = const { RefCell::new(Vec::new()) };
     static REGEX_ARENA: RefCell<Vec<Option<CompiledRegex>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn alloc_bytes_handle(data: Vec<u8>, is_mmap: bool) -> i64 {
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(BytesBuf { data, is_mmap }));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
 }
 
 #[inline]
@@ -1815,12 +1814,7 @@ pub fn ultra_collections_reclaim(mark: (usize, usize, usize, usize), returned_va
 
 pub extern "C" fn ultra_bytes_new(cap: i64) -> i64 {
     let c = cap.clamp(0, 64 * 1024 * 1024) as usize;
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(Vec::with_capacity(c.max(16))));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    alloc_bytes_handle(Vec::with_capacity(c.max(16)), false)
 }
 
 #[allow(unsafe_code)]
@@ -1835,7 +1829,8 @@ pub extern "C" fn ultra_bytes_push(h: i64, ptr: i64, len: i64) -> i64 {
     BYTES_ARENA.with(|a| {
         let mut v = a.borrow_mut();
         if let Some(Some(buf)) = v.get_mut(idx) {
-            buf.extend_from_slice(slice);
+            buf.is_mmap = false;
+            buf.data.extend_from_slice(slice);
         }
     });
     0
@@ -1848,7 +1843,8 @@ pub extern "C" fn ultra_bytes_push_u8(h: i64, byte: i64) -> i64 {
     BYTES_ARENA.with(|a| {
         let mut v = a.borrow_mut();
         if let Some(Some(buf)) = v.get_mut(idx) {
-            buf.push((byte & 0xFF) as u8);
+            buf.is_mmap = false;
+            buf.data.push((byte & 0xFF) as u8);
         }
     });
     0
@@ -1863,7 +1859,8 @@ pub extern "C" fn ultra_bytes_push_i64(h: i64, val: i64) -> i64 {
     BYTES_ARENA.with(|a| {
         let mut v = a.borrow_mut();
         if let Some(Some(buf)) = v.get_mut(idx) {
-            buf.extend_from_slice(&tmp[..n]);
+            buf.is_mmap = false;
+            buf.data.extend_from_slice(&tmp[..n]);
         }
     });
     0
@@ -1876,7 +1873,7 @@ pub extern "C" fn ultra_bytes_ptr(h: i64) -> i64 {
     BYTES_ARENA.with(|a| {
         let v = a.borrow();
         match v.get(idx) {
-            Some(Some(buf)) => buf.as_ptr() as usize as i64,
+            Some(Some(buf)) => buf.data.as_ptr() as usize as i64,
             _ => 0,
         }
     })
@@ -1889,10 +1886,45 @@ pub extern "C" fn ultra_bytes_len(h: i64) -> i64 {
     BYTES_ARENA.with(|a| {
         let v = a.borrow();
         match v.get(idx) {
-            Some(Some(buf)) => buf.len() as i64,
+            Some(Some(buf)) => buf.data.len() as i64,
             _ => 0,
         }
     })
+}
+
+pub extern "C" fn ultra_bytes_get(h: i64, i: i64) -> i64 {
+    let Some(idx) = decode_handle(h, BYTES_HANDLE_TAG) else {
+        return 0;
+    };
+    if i < 0 {
+        return 0;
+    }
+    BYTES_ARENA.with(|a| {
+        let v = a.borrow();
+        v.get(idx)
+            .and_then(|o| o.as_ref())
+            .and_then(|buf| buf.data.get(i as usize).copied())
+            .map_or(0, i64::from)
+    })
+}
+
+pub extern "C" fn ultra_bytes_set(h: i64, i: i64, byte: i64) -> i64 {
+    let Some(idx) = decode_handle(h, BYTES_HANDLE_TAG) else {
+        return 0;
+    };
+    if i < 0 {
+        return 0;
+    }
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(buf)) = v.get_mut(idx)
+            && !buf.is_mmap
+            && let Some(slot) = buf.data.get_mut(i as usize)
+        {
+            *slot = (byte & 0xFF) as u8;
+        }
+    });
+    0
 }
 
 pub extern "C" fn ultra_bytes_clear(h: i64) -> i64 {
@@ -1902,7 +1934,7 @@ pub extern "C" fn ultra_bytes_clear(h: i64) -> i64 {
     BYTES_ARENA.with(|a| {
         let mut v = a.borrow_mut();
         if let Some(Some(buf)) = v.get_mut(idx) {
-            buf.clear();
+            buf.data.clear();
         }
     });
     0
@@ -2263,12 +2295,7 @@ pub extern "C" fn ultra_io_read_all(fd: i64) -> i64 {
         }
         data.extend_from_slice(&chunk[..n as usize]);
     }
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(data));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    alloc_bytes_handle(data, false)
 }
 
 #[allow(unsafe_code)]
@@ -2537,12 +2564,8 @@ pub extern "C" fn ultra_file_read(path_ptr: i64, path_len: i64) -> i64 {
         }
         buf
     };
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(data));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    let is_mmap = md.is_file() && data.len() >= 65536;
+    alloc_bytes_handle(data, is_mmap)
 }
 
 /// Portable POSIX directory listing (`\n`-delimited entry names, skips `.`/`..`, returns `bytes` handle or `0`).
@@ -2567,12 +2590,7 @@ pub extern "C" fn ultra_dir_list(path_ptr: i64, path_len: i64) -> i64 {
         out.extend_from_slice(bytes);
         out.push(b'\n');
     }
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(out));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    alloc_bytes_handle(out, false)
 }
 
 /// Zero-`lstat` typed directory listing (`f\tname\n`, `d\tname\n`, `l\tname\n`, `?\tname\n`).
@@ -2605,12 +2623,7 @@ pub extern "C" fn ultra_dir_list_typed(path_ptr: i64, path_len: i64) -> i64 {
         out.extend_from_slice(bytes);
         out.push(b'\n');
     }
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(out));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    alloc_bytes_handle(out, false)
 }
 
 /// Portable POSIX `lstat`: `>= 0` regular file size, `-2` directory, `-3` symlink/other, `-1` error/missing.
@@ -2713,12 +2726,7 @@ pub extern "C" fn ultra_env_get(name_ptr: i64, name_len: i64) -> i64 {
         return 0;
     };
     let data = val.as_encoded_bytes().to_vec();
-    BYTES_ARENA.with(|a| {
-        let mut v = a.borrow_mut();
-        let idx = v.len();
-        v.push(Some(data));
-        (BYTES_HANDLE_TAG | (idx as u64)) as i64
-    })
+    alloc_bytes_handle(data, false)
 }
 
 /// Portable POSIX subprocess execution via `/bin/sh -c <cmd>`.
@@ -2776,7 +2784,8 @@ pub extern "C" fn ultra_proc_exec(cmd_ptr: i64, cmd_len: i64, out_buf: i64) -> i
             BYTES_ARENA.with(|a| {
                 let mut v = a.borrow_mut();
                 if let Some(Some(buf)) = v.get_mut(idx) {
-                    buf.extend_from_slice(&captured);
+                    buf.is_mmap = false;
+                    buf.data.extend_from_slice(&captured);
                 }
             });
         }
@@ -3563,6 +3572,11 @@ fn stmts_eligible(
             arg_is_non_buf_int(buf, local_bufs) && arg_is_non_buf_int(val, local_bufs)
         }
         IoStmt::BytesClear { buf } => arg_is_non_buf_int(buf, local_bufs),
+        IoStmt::BytesSet { buf, idx, byte } => {
+            arg_is_non_buf_int(buf, local_bufs)
+                && arg_is_non_buf_int(idx, local_bufs)
+                && arg_is_non_buf_int(byte, local_bufs)
+        }
         IoStmt::MapSet {
             map,
             kptr,
@@ -3736,6 +3750,9 @@ fn expr_eligible(
         | IoExpr::MemDecompress { .. } => false,
         IoExpr::BytesNew { .. } | IoExpr::MapNew => false,
         IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => arg_is_non_buf_int(buf, local_bufs),
+        IoExpr::BytesGet { buf, idx } => {
+            arg_is_non_buf_int(buf, local_bufs) && arg_is_non_buf_int(idx, local_bufs)
+        }
         IoExpr::MapGetPtr { map, kptr, klen }
         | IoExpr::MapGetLen { map, kptr, klen }
         | IoExpr::MapHas { map, kptr, klen }
@@ -4409,6 +4426,17 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         &[vb],
                     );
                 }
+                IoStmt::BytesSet { buf, idx, byte } => {
+                    let vb = self.eval_arg(buf)?;
+                    let vi = self.eval_arg(idx)?;
+                    let vc = self.eval_arg(byte)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_bytes_set as *const () as usize,
+                        &[vb, vi, vc],
+                    );
+                }
                 IoStmt::MapSet {
                     map,
                     kptr,
@@ -4970,6 +4998,16 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     self.ptr_ty,
                     ultra_bytes_len as *const () as usize,
                     &[vb],
+                ))
+            }
+            IoExpr::BytesGet { buf, idx } => {
+                let vb = self.eval_arg(buf)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_bytes_get as *const () as usize,
+                    &[vb, vi],
                 ))
             }
             IoExpr::MapGetPtr { map, kptr, klen } => {

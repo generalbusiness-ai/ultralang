@@ -4,8 +4,30 @@ use crate::{
     NominalId, Op, QueueDef, RegDef, RegRhs, RelDef, StateSchema, TableDef, TxDef, TxOp, TxParam,
     Ty, UnOp, ValRef,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
+
+/// Built-in pure-UltraLang standard library modules (`use std/<name>`).
+/// Embedded at compile time so `use std/<mod>` works from any working directory.
+pub const STD_MODULES: &[(&str, &str)] = &[
+    ("std/math", include_str!("../../../std/math.ultra")),
+    ("std/str", include_str!("../../../std/str.ultra")),
+];
+
+fn lookup_std_module(name: &str) -> Option<&'static str> {
+    STD_MODULES
+        .iter()
+        .find(|(k, _)| *k == name)
+        .map(|(_, src)| *src)
+}
+
+fn available_std_modules() -> String {
+    STD_MODULES
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("line {line}: {message}")]
@@ -36,6 +58,16 @@ enum Section {
 
 /// Parses an ultralang flat text module into a validated AST.
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
+    let mut loaded_std = HashSet::new();
+    parse_module_with_std(src, &mut loaded_std)
+}
+
+/// Parses an ultralang flat text module while sharing the set of already-imported
+/// `use std/<mod>` modules across files in a multi-file directory.
+pub fn parse_module_with_std(
+    src: &str,
+    loaded_std: &mut HashSet<String>,
+) -> Result<Module, ParseError> {
     let mut module = Module::default();
     let mut section = Section::None;
     let mut current_extern_lib = String::new();
@@ -66,6 +98,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                         | "io"
                         | "extern"
                         | "ext"
+                        | "use"
                 )
             {
                 flush_section(&mut module, &mut section, line_no)?;
@@ -115,6 +148,37 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let first = ws.next().unwrap_or("");
         let is_assign = ws.next() == Some("=");
         match if is_assign { "" } else { first } {
+            "use" => {
+                flush_section(&mut module, &mut section, line_no)?;
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() != 2 {
+                    return Err(ParseError::new(
+                        line_no,
+                        format!(
+                            "expected: use std/<module> (available: {})",
+                            available_std_modules()
+                        ),
+                    ));
+                }
+                let mod_name = parts[1];
+                let Some(std_src) = lookup_std_module(mod_name) else {
+                    return Err(ParseError::new(
+                        line_no,
+                        format!(
+                            "unknown stdlib module `{mod_name}` (available: {})",
+                            available_std_modules()
+                        ),
+                    ));
+                };
+                if loaded_std.insert(mod_name.to_string()) {
+                    let std_mod = parse_module_with_std(std_src, loaded_std).map_err(|e| {
+                        ParseError::new(line_no, format!("in stdlib `{mod_name}`: {e}"))
+                    })?;
+                    module
+                        .merge(std_mod)
+                        .map_err(|e| ParseError::new(line_no, e))?;
+                }
+            }
             "const" => {
                 flush_section(&mut module, &mut section, line_no)?;
                 parse_const_start(line, line_no, &mut module, &mut section)?;

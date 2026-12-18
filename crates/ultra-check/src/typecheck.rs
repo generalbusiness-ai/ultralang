@@ -327,6 +327,10 @@ fn check_io_expr_vars(
         IoExpr::ArrLen { arr } => check_io_arg(arr, bound_vars),
         IoExpr::BytesNew { cap } | IoExpr::VecNew { cap } => check_io_arg(cap, bound_vars),
         IoExpr::BytesPtr { buf } | IoExpr::BytesLen { buf } => check_io_arg(buf, bound_vars),
+        IoExpr::BytesGet { buf, idx } => {
+            check_io_arg(buf, bound_vars)?;
+            check_io_arg(idx, bound_vars)
+        }
         IoExpr::MapGetPtr { map, kptr, klen }
         | IoExpr::MapGetLen { map, kptr, klen }
         | IoExpr::MapHas { map, kptr, klen }
@@ -509,6 +513,11 @@ fn check_io_stmts(
             }
             IoStmt::BytesClear { buf } => {
                 check_io_arg(buf, bound_vars).map_err(err)?;
+            }
+            IoStmt::BytesSet { buf, idx, byte } => {
+                check_io_arg(buf, bound_vars).map_err(err)?;
+                check_io_arg(idx, bound_vars).map_err(err)?;
+                check_io_arg(byte, bound_vars).map_err(err)?;
             }
             IoStmt::MapSet { map, kptr, klen, vptr, vlen } => {
                 check_io_arg(map, bound_vars).map_err(err)?;
@@ -754,6 +763,7 @@ fn check_io_expr(
         | IoExpr::BytesNew { .. }
         | IoExpr::BytesPtr { .. }
         | IoExpr::BytesLen { .. }
+        | IoExpr::BytesGet { .. }
         | IoExpr::MapNew
         | IoExpr::MapGetPtr { .. }
         | IoExpr::MapGetLen { .. }

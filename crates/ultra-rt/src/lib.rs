@@ -798,6 +798,12 @@ impl LiveRuntime {
                     let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
                     ultra_jit::io_jit::ultra_bytes_clear(vb);
                 }
+                FastStmt::BytesSet { buf, idx, byte } => {
+                    let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
+                    let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                    let vc = resolve_fast_int(*byte, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_bytes_set(vb, vi, vc);
+                }
                 FastStmt::MapSet {
                     map,
                     kptr,
@@ -1375,6 +1381,11 @@ impl LiveRuntime {
             FastExpr::BytesLen { buf } => {
                 let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_bytes_len(vb))
+            }
+            FastExpr::BytesGet { buf, idx } => {
+                let vb = resolve_fast_int(*buf, base, stack, &prog.cstrings);
+                let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_bytes_get(vb, vi))
             }
             FastExpr::MapNew => Ok(ultra_jit::io_jit::ultra_map_new()),
             FastExpr::MapGetPtr { map, kptr, klen } => {
