@@ -196,6 +196,10 @@ def main() -> int:
             ("binary file -E -c", ["-E", "-c", "NEEDLE[ ]", str(f_bin)]),
             ("binary file -l", ["-l", "NEEDLE", str(f_bin)]),
             ("binary file -L", ["-L", "MISSING", str(f_bin)]),
+            ("simple regex class+ suffix", ["-E", "-c", "foo[0-9]+bar"], b"foo123bar\nfooXbar\nfoo1bar foo2bar\nxfoo3bar\n"),
+            ("simple regex range class", ["-E", "-c", "a[b-d]+z"], b"abz\nabcbdz\naez\n"),
+            ("simple regex digits+", ["-E", "-c", "a[0-9]+z"], b"a1z\na12z\naXz\n"),
+            ("simple regex prefix+suffix -n", ["-E", "-n", "tx [A-Z_]+"], b"tx FOO\nnope\ntx _BAR\n"),
         ]
 
         for case in cases:
