@@ -263,6 +263,26 @@ fn check_io_expr(
                     format!("unknown extern `{name}` (hint: `{name}` is a pure `fn` — use `call {name} ...`)")
                 } else if tx_sigs.contains_key(name) {
                     format!("unknown extern `{name}` (hint: `{name}` is a `tx` — use `step {name} ...`)")
+                } else if matches!(
+                    name.as_str(),
+                    "reg_set"
+                        | "tbl_put"
+                        | "tbl_del"
+                        | "rel_has"
+                        | "rel_add"
+                        | "rel_del"
+                        | "rel_del_where"
+                        | "q_len"
+                        | "q_full"
+                        | "q_push"
+                        | "q_peek"
+                        | "q_pop"
+                        | "guard"
+                        | "emit"
+                ) {
+                    format!(
+                        "unknown extern `{name}` (hint: `{name}` is a `tx`-only state op; declare a `tx` and call it from `io` via `step <TX> ...`)"
+                    )
                 } else {
                     format!("unknown extern `{name}`")
                 }

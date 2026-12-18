@@ -1047,5 +1047,21 @@ fn test_multi_agent_duplicate_symbol_and_diagnostic_hints() {
         "expected io_call hint, got: {e2}"
     );
 
+    let hint3 = tmp.join("hint_txonly.ultra");
+    std::fs::write(
+        &hint3,
+        "state S\nreg x 0..10 0\nio main ()\nreg_set x 5\n",
+    )
+    .unwrap();
+    let r3 = Command::new(bin)
+        .args(["check", hint3.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let e3 = String::from_utf8_lossy(&r3.stderr);
+    assert!(
+        !r3.status.success() && e3.contains("`tx`-only state op"),
+        "expected tx-only hint, got: {e3}"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
