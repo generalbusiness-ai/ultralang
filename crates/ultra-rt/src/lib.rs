@@ -1435,6 +1435,32 @@ impl LiveRuntime {
                 let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_io_read_all(vf))
             }
+            FastExpr::IoClose { fd } => {
+                let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_io_close(vf))
+            }
+            FastExpr::TcpListen { port } => {
+                let vp = resolve_fast_int(*port, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_tcp_listen(vp))
+            }
+            FastExpr::TcpPort { fd } => {
+                let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_tcp_port(vf))
+            }
+            FastExpr::TcpAccept { fd } => {
+                let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_tcp_accept(vf))
+            }
+            FastExpr::TcpConnect {
+                host_ptr,
+                host_len,
+                port,
+            } => {
+                let vhp = resolve_fast_int(*host_ptr, base, stack, &prog.cstrings);
+                let vhl = resolve_fast_int(*host_len, base, stack, &prog.cstrings);
+                let vp = resolve_fast_int(*port, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_tcp_connect(vhp, vhl, vp))
+            }
             FastExpr::FileRead { path_ptr, path_len } => {
                 let vp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
                 let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);

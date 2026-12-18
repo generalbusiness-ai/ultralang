@@ -1694,6 +1694,57 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vf],
                 ))
             }
+            IoExpr::IoClose { fd } => {
+                let vf = self.eval_arg(fd)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_io_close as *const () as usize,
+                    &[vf],
+                ))
+            }
+            IoExpr::TcpListen { port } => {
+                let vp = self.eval_arg(port)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_tcp_listen as *const () as usize,
+                    &[vp],
+                ))
+            }
+            IoExpr::TcpPort { fd } => {
+                let vf = self.eval_arg(fd)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_tcp_port as *const () as usize,
+                    &[vf],
+                ))
+            }
+            IoExpr::TcpAccept { fd } => {
+                let vf = self.eval_arg(fd)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_tcp_accept as *const () as usize,
+                    &[vf],
+                ))
+            }
+            IoExpr::TcpConnect {
+                host_ptr,
+                host_len,
+                port,
+            } => {
+                let vhp = self.eval_arg(host_ptr)?;
+                let vhl = self.eval_arg(host_len)?;
+                let vp = self.eval_arg(port)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_tcp_connect as *const () as usize,
+                    &[vhp, vhl, vp],
+                ))
+            }
             IoExpr::FileRead { path_ptr, path_len } => {
                 let vp = self.eval_arg(path_ptr)?;
                 let vl = self.eval_arg(path_len)?;

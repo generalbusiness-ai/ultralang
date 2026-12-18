@@ -642,6 +642,21 @@ fn desugar_infix(
         let (p_var, l_var) = emit_bytes_slice(src, tmp_counter, pre);
         return Ok(vec![toks[0].clone(), toks[1].clone(), p_var, l_var]);
     }
+    // Bytes-handle shorthand for `tcp_connect <host_buf> <port>`
+    if toks.len() == 3
+        && toks[0] == "tcp_connect"
+        && !toks[1..].iter().any(|t| infix_op(t).is_some())
+        && !matches!(parse_io_arg(&toks[1], line_no), Ok(IoArg::Str(_)))
+    {
+        let host = parse_io_arg(&toks[1], line_no)?;
+        let (p_var, l_var) = emit_bytes_slice(host, tmp_counter, pre);
+        return Ok(vec![
+            "tcp_connect".to_string(),
+            p_var,
+            l_var,
+            toks[2].clone(),
+        ]);
+    }
     if toks.len() == 2 && toks[0] == "!" {
         return Ok(vec!["not".to_string(), toks[1].clone()]);
     }
@@ -2783,6 +2798,79 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             }
             Ok(IoExpr::IoReadAll {
                 fd: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "io_close" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "io_close expects: io_close <fd>".into(),
+                });
+            }
+            Ok(IoExpr::IoClose {
+                fd: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "tcp_listen" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "tcp_listen expects: tcp_listen <port>".into(),
+                });
+            }
+            Ok(IoExpr::TcpListen {
+                port: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "tcp_port" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "tcp_port expects: tcp_port <listen_fd>".into(),
+                });
+            }
+            Ok(IoExpr::TcpPort {
+                fd: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "tcp_accept" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "tcp_accept expects: tcp_accept <listen_fd>".into(),
+                });
+            }
+            Ok(IoExpr::TcpAccept {
+                fd: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "tcp_connect" => {
+            let (host_ptr, host_len, port) = if toks.len() == 3 {
+                let h = parse_io_arg(&toks[1], line_no)?;
+                let IoArg::Str(ref s) = h else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "tcp_connect expects: tcp_connect <\"host\"|host_buf> <port> OR tcp_connect <hptr> <hlen> <port>".into(),
+                    });
+                };
+                let l = IoArg::Lit(s.len() as i64);
+                (h, l, parse_io_arg(&toks[2], line_no)?)
+            } else if toks.len() == 4 {
+                (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    parse_io_arg(&toks[3], line_no)?,
+                )
+            } else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "tcp_connect expects: tcp_connect <\"host\"|host_buf> <port> OR tcp_connect <hptr> <hlen> <port>".into(),
+                });
+            };
+            Ok(IoExpr::TcpConnect {
+                host_ptr,
+                host_len,
+                port,
             })
         }
         "file_read" | "dir_list" | "dir_list_typed" | "path_stat" | "env_get" => {

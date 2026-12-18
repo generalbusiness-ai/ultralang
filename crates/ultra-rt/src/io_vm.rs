@@ -252,6 +252,23 @@ pub enum FastExpr {
     IoReadAll {
         fd: FastArg,
     },
+    IoClose {
+        fd: FastArg,
+    },
+    TcpListen {
+        port: FastArg,
+    },
+    TcpPort {
+        fd: FastArg,
+    },
+    TcpAccept {
+        fd: FastArg,
+    },
+    TcpConnect {
+        host_ptr: FastArg,
+        host_len: FastArg,
+        port: FastArg,
+    },
     FileRead {
         path_ptr: FastArg,
         path_len: FastArg,
@@ -1291,6 +1308,27 @@ impl<'a> SlotCompiler<'a> {
             }),
             IoExpr::IoReadAll { fd } => Ok(FastExpr::IoReadAll {
                 fd: self.resolve_int_arg(fd)?,
+            }),
+            IoExpr::IoClose { fd } => Ok(FastExpr::IoClose {
+                fd: self.resolve_int_arg(fd)?,
+            }),
+            IoExpr::TcpListen { port } => Ok(FastExpr::TcpListen {
+                port: self.resolve_int_arg(port)?,
+            }),
+            IoExpr::TcpPort { fd } => Ok(FastExpr::TcpPort {
+                fd: self.resolve_int_arg(fd)?,
+            }),
+            IoExpr::TcpAccept { fd } => Ok(FastExpr::TcpAccept {
+                fd: self.resolve_int_arg(fd)?,
+            }),
+            IoExpr::TcpConnect {
+                host_ptr,
+                host_len,
+                port,
+            } => Ok(FastExpr::TcpConnect {
+                host_ptr: self.resolve_int_arg(host_ptr)?,
+                host_len: self.resolve_int_arg(host_len)?,
+                port: self.resolve_int_arg(port)?,
             }),
             IoExpr::FileRead { path_ptr, path_len } => Ok(FastExpr::FileRead {
                 path_ptr: self.resolve_int_arg(path_ptr)?,

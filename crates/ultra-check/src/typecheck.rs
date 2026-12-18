@@ -348,7 +348,20 @@ fn check_io_expr_vars(
             check_io_arg(ptr, bound_vars)?;
             check_io_arg(len, bound_vars)
         }
-        IoExpr::IoReadAll { fd } => check_io_arg(fd, bound_vars),
+        IoExpr::IoReadAll { fd }
+        | IoExpr::IoClose { fd }
+        | IoExpr::TcpPort { fd }
+        | IoExpr::TcpAccept { fd } => check_io_arg(fd, bound_vars),
+        IoExpr::TcpListen { port } => check_io_arg(port, bound_vars),
+        IoExpr::TcpConnect {
+            host_ptr,
+            host_len,
+            port,
+        } => {
+            check_io_arg(host_ptr, bound_vars)?;
+            check_io_arg(host_len, bound_vars)?;
+            check_io_arg(port, bound_vars)
+        }
         IoExpr::FileWrite { path_ptr, path_len, data_ptr, data_len }
         | IoExpr::FileAppend { path_ptr, path_len, data_ptr, data_len } => {
             check_io_arg(path_ptr, bound_vars)?;
@@ -726,6 +739,11 @@ fn check_io_expr(
         | IoExpr::IoWrite { .. }
         | IoExpr::IoRead { .. }
         | IoExpr::IoReadAll { .. }
+        | IoExpr::IoClose { .. }
+        | IoExpr::TcpListen { .. }
+        | IoExpr::TcpPort { .. }
+        | IoExpr::TcpAccept { .. }
+        | IoExpr::TcpConnect { .. }
         | IoExpr::FileRead { .. }
         | IoExpr::DirList { .. }
         | IoExpr::DirListTyped { .. }

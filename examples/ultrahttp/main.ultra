@@ -1,0 +1,450 @@
+# examples/ultrahttp/main.ultra — 100% pure ext:0 portable HTTP/1.1 static file + KV API server.
+#
+# CLI:
+#   ultrahttp [--port <N>] [--root <dir>] [--max-reqs <N>]
+#   Default: --port 8080 --root . (0 binds an ephemeral OS port)
+#   Prints "LISTENING <port>\n" to stdout immediately after binding.
+#
+# Routes:
+#   GET/HEAD /health     -> 200 application/json {"ok":true,"requests":<n>}
+#   GET/PUT/DELETE /kv/k -> in-memory map_new KV store (200/201/204/404)
+#   GET/HEAD /<path>     -> static file server under --root (index.html, MIME, 403 on "..", 404)
+
+io detect_mime_kind (pp, pl) -> i64
+  dot = -1
+  i = pl - 1
+  while i >= 0
+    c = ptr_read_u8 pp i
+    if c == '.'
+      dot = i
+      break
+    end
+    if c == '/'
+      break
+    end
+    i -= 1
+  end
+  if dot < 0
+    return 8
+  end
+  ep = pp + dot
+  el = pl - dot
+  if mem_cmp_ci ep el ".html" == 0 || mem_cmp_ci ep el ".htm" == 0
+    return 1
+  elif mem_cmp_ci ep el ".css" == 0
+    return 2
+  elif mem_cmp_ci ep el ".js" == 0
+    return 3
+  elif mem_cmp_ci ep el ".json" == 0
+    return 4
+  elif mem_cmp_ci ep el ".txt" == 0
+    return 5
+  elif mem_cmp_ci ep el ".svg" == 0
+    return 6
+  elif mem_cmp_ci ep el ".png" == 0
+    return 7
+  end
+  8
+
+io write_headers (resp, code, ct_kind, body_len, keep_alive)
+  bytes_clear resp
+  match code
+    200 => bytes_push resp "HTTP/1.1 200 OK\r\n"
+    201 => bytes_push resp "HTTP/1.1 201 Created\r\n"
+    204 => bytes_push resp "HTTP/1.1 204 No Content\r\n"
+    400 => bytes_push resp "HTTP/1.1 400 Bad Request\r\n"
+    403 => bytes_push resp "HTTP/1.1 403 Forbidden\r\n"
+    404 => bytes_push resp "HTTP/1.1 404 Not Found\r\n"
+    405 => bytes_push resp "HTTP/1.1 405 Method Not Allowed\r\n"
+    413 => bytes_push resp "HTTP/1.1 413 Payload Too Large\r\n"
+    _ => bytes_push resp "HTTP/1.1 500 Internal Server Error\r\n"
+  end
+  match ct_kind
+    1 => bytes_push resp "Content-Type: text/html; charset=utf-8\r\n"
+    2 => bytes_push resp "Content-Type: text/css; charset=utf-8\r\n"
+    3 => bytes_push resp "Content-Type: application/javascript; charset=utf-8\r\n"
+    4 => bytes_push resp "Content-Type: application/json\r\n"
+    5 => bytes_push resp "Content-Type: text/plain; charset=utf-8\r\n"
+    6 => bytes_push resp "Content-Type: image/svg+xml\r\n"
+    7 => bytes_push resp "Content-Type: image/png\r\n"
+    8 => bytes_push resp "Content-Type: application/octet-stream\r\n"
+    _ => bytes_push resp ""
+  end
+  if code != 204
+    bytes_push resp "Content-Length: "
+    bytes_push_i64 resp body_len
+    bytes_push resp "\r\n"
+  end
+  if keep_alive != 0
+    bytes_push resp "Connection: keep-alive\r\n\r\n"
+  else
+    bytes_push resp "Connection: close\r\n\r\n"
+  end
+
+io send_error (cfd, resp, code, is_head, keep_alive) -> i64
+  blen = 0
+  match code
+    400 => blen = 12
+    403 => blen = 10
+    404 => blen = 10
+    405 => blen = 19
+    413 => blen = 18
+    _ => blen = 22
+  end
+  write_headers resp code 5 blen keep_alive
+  if is_head == 0
+    match code
+      400 => bytes_push resp "Bad Request\n"
+      403 => bytes_push resp "Forbidden\n"
+      404 => bytes_push resp "Not Found\n"
+      405 => bytes_push resp "Method Not Allowed\n"
+      413 => bytes_push resp "Payload Too Large\n"
+      _ => bytes_push resp "Internal Server Error\n"
+    end
+  end
+  io_write cfd resp
+
+io serve_health (cfd, cfg:ServerCfg, resp, is_head, keep_alive) -> i64
+  body = bytes_new 64
+  bytes_push body "{\"ok\":true,\"requests\":"
+  bytes_push_i64 body cfg.total_reqs
+  bytes_push_u8 body '}'
+  write_headers resp 200 4 (bytes_len body) keep_alive
+  if is_head == 0
+    bytes_push resp body
+  end
+  io_write cfd resp
+
+io serve_kv (cfd, cfg:ServerCfg, resp, meth, kp, kl, body_p, body_l, keep_alive) -> i64
+  if kl <= 0
+    return send_error cfd resp 400 (meth == 2) keep_alive
+  end
+  kv = cfg.kv
+  if meth == 1 || meth == 2
+    if map_has kv kp kl == 0
+      return send_error cfd resp 404 (meth == 2) keep_alive
+    end
+    vp = map_get_ptr kv kp kl
+    vl = map_get_len kv kp kl
+    write_headers resp 200 8 vl keep_alive
+    if meth == 1 && vl > 0
+      bytes_push resp vp vl
+    end
+    return io_write cfd resp
+  elif meth == 3
+    existed = map_has kv kp kl
+    map_set kv kp kl body_p body_l
+    code = if existed == 0 then 201 else 200 end
+    write_headers resp code 0 0 keep_alive
+    return io_write cfd resp
+  elif meth == 4
+    deleted = map_del kv kp kl
+    if deleted == 0
+      return send_error cfd resp 404 0 keep_alive
+    end
+    write_headers resp 204 0 0 keep_alive
+    return io_write cfd resp
+  end
+  send_error cfd resp 405 0 keep_alive
+
+io serve_static (cfd, cfg:ServerCfg, resp, path_p, path_l, is_head, keep_alive) -> i64
+  if path_l <= 0 || ptr_read_u8 path_p 0 != '/'
+    return send_error cfd resp 400 is_head keep_alive
+  end
+  if mem_find path_p path_l ".." >= 0 || mem_find_u8 path_p path_l 0 >= 0 || mem_find_u8 path_p path_l '\\' >= 0
+    return send_error cfd resp 403 is_head keep_alive
+  end
+  if mem_find path_p path_l "%2e" >= 0 || mem_find path_p path_l "%2E" >= 0
+    return send_error cfd resp 403 is_head keep_alive
+  end
+  fpath = bytes_new 256
+  bytes_push fpath cfg.root_p cfg.root_l
+  bytes_push fpath path_p path_l
+  if ptr_read_u8 path_p (path_l - 1) == '/'
+    bytes_push fpath "index.html"
+  end
+  if is_head != 0
+    st = path_stat fpath
+    if st == -2
+      bytes_push fpath "/index.html"
+      st = path_stat fpath
+    end
+    if st == -1 || st == -2
+      return send_error cfd resp 404 1 keep_alive
+    end
+    mime = detect_mime_kind (bytes_ptr fpath) (bytes_len fpath)
+    if st >= 0
+      write_headers resp 200 mime st keep_alive
+      return io_write cfd resp
+    end
+    fb = file_read fpath
+    if fb == 0
+      return send_error cfd resp 404 1 keep_alive
+    end
+    write_headers resp 200 mime (bytes_len fb) keep_alive
+    return io_write cfd resp
+  end
+  fb = file_read fpath
+  if fb == 0
+    if path_stat fpath == -2
+      bytes_push fpath "/index.html"
+      fb = file_read fpath
+    end
+  end
+  if fb == 0
+    return send_error cfd resp 404 0 keep_alive
+  end
+  mime = detect_mime_kind (bytes_ptr fpath) (bytes_len fpath)
+  flen = bytes_len fb
+  write_headers resp 200 mime flen keep_alive
+  if flen <= 65536
+    bytes_push resp fb
+    return io_write cfd resp
+  end
+  w1 = io_write cfd resp
+  if w1 < 0
+    return -1
+  end
+  io_write cfd fb
+
+io handle_request (cfd, cfg:ServerCfg, resp, meth_p, meth_l, target_p, target_l, body_p, body_l, keep_alive) -> i64
+  # Method code: 1=GET, 2=HEAD, 3=PUT, 4=DELETE, 0=other
+  meth = 0
+  if str_eq meth_p meth_l "GET"
+    meth = 1
+  elif str_eq meth_p meth_l "HEAD"
+    meth = 2
+  elif str_eq meth_p meth_l "PUT"
+    meth = 3
+  elif str_eq meth_p meth_l "DELETE"
+    meth = 4
+  end
+  # Strip query string if present
+  path_p = target_p
+  path_l = target_l
+  qpos = mem_find_u8 path_p path_l '?'
+  if qpos >= 0
+    path_l = qpos
+  end
+  if str_eq path_p path_l "/health"
+    if meth == 1 || meth == 2
+      return serve_health cfd cfg resp (meth == 2) keep_alive
+    end
+    return send_error cfd resp 405 0 keep_alive
+  end
+  if path_l >= 4 && mem_eq path_p "/kv/" 4
+    return serve_kv cfd cfg resp meth (path_p + 4) (path_l - 4) body_p body_l keep_alive
+  end
+  if str_eq path_p path_l "/kv"
+    return send_error cfd resp 400 (meth == 2) keep_alive
+  end
+  if meth == 1 || meth == 2
+    return serve_static cfd cfg resp path_p path_l (meth == 2) keep_alive
+  end
+  send_error cfd resp 405 0 keep_alive
+
+io handle_conn (cfd, cfg:ServerCfg, rbuf, buf_cap, resp)
+  buf_len = 0
+  keep_alive = 1
+  while keep_alive != 0
+    if cfg.max_reqs > 0 && cfg.total_reqs >= cfg.max_reqs
+      break
+    end
+    # 1. Read until "\r\n\r\n" header terminator
+    hdr_end = -1
+    while hdr_end < 0
+      if buf_len >= 4
+        hdr_end = mem_find rbuf buf_len "\r\n\r\n"
+      end
+      if hdr_end >= 0
+        break
+      end
+      if buf_len >= buf_cap
+        send_error cfd resp 413 0 0
+        return
+      end
+      nr = io_read cfd (rbuf + buf_len) (buf_cap - buf_len)
+      if nr <= 0
+        return
+      end
+      buf_len += nr
+    end
+    # 2. Parse request line: METHOD SP TARGET SP VERSION
+    line_end = mem_find rbuf hdr_end "\r\n"
+    if line_end < 0
+      line_end = hdr_end
+    end
+    sp1 = mem_find_u8 rbuf line_end ' '
+    if sp1 <= 0
+      send_error cfd resp 400 0 0
+      return
+    end
+    meth_p = rbuf
+    meth_l = sp1
+    rem_p = rbuf + sp1 + 1
+    rem_l = line_end - sp1 - 1
+    sp2 = mem_find_u8 rem_p rem_l ' '
+    if sp2 <= 0
+      send_error cfd resp 400 0 0
+      return
+    end
+    target_p = rem_p
+    target_l = sp2
+    ver_p = rem_p + sp2 + 1
+    ver_l = rem_l - sp2 - 1
+    if str_eq ver_p ver_l "HTTP/1.0"
+      keep_alive = 0
+    else
+      keep_alive = 1
+    end
+    # 3. Parse headers (Content-Length & Connection)
+    content_len = 0
+    pos = line_end + 2
+    while pos < hdr_end
+      nl = mem_find_u8 (rbuf + pos) (hdr_end - pos) '\n'
+      hl = if nl < 0 then hdr_end - pos else nl end
+      if hl > 0 && ptr_read_u8 (rbuf + pos) (hl - 1) == '\r'
+        hl -= 1
+      end
+      col = mem_find_u8 (rbuf + pos) hl ':'
+      if col > 0
+        np = rbuf + pos
+        nl_len = col
+        vp = rbuf + pos + col + 1
+        vl = hl - col - 1
+        while vl > 0 && (ptr_read_u8 vp 0 == ' ' || ptr_read_u8 vp 0 == '\t')
+          vp += 1
+          vl -= 1
+        end
+        while vl > 0 && (ptr_read_u8 vp (vl - 1) == ' ' || ptr_read_u8 vp (vl - 1) == '\t')
+          vl -= 1
+        end
+        if mem_cmp_ci np nl_len "content-length" == 0
+          content_len = parse_i64 vp vl
+        elif mem_cmp_ci np nl_len "connection" == 0
+          if mem_cmp_ci vp vl "close" == 0
+            keep_alive = 0
+          elif mem_cmp_ci vp vl "keep-alive" == 0
+            keep_alive = 1
+          end
+        end
+      end
+      if nl < 0
+        break
+      end
+      pos += nl + 1
+    end
+    if content_len < 0
+      send_error cfd resp 400 0 0
+      return
+    end
+    body_start = hdr_end + 4
+    req_total = body_start + content_len
+    if req_total > buf_cap
+      send_error cfd resp 413 0 0
+      return
+    end
+    # 4. Read remaining request body bytes if needed
+    while buf_len < req_total
+      nr = io_read cfd (rbuf + buf_len) (buf_cap - buf_len)
+      if nr <= 0
+        return
+      end
+      buf_len += nr
+    end
+    # 5. Enforce --max-reqs graceful close on final request
+    if cfg.max_reqs > 0 && cfg.total_reqs + 1 >= cfg.max_reqs
+      keep_alive = 0
+    end
+    cfg.total_reqs += 1
+    SERVE_REQ
+    wr = handle_request cfd cfg resp meth_p meth_l target_p target_l (rbuf + body_start) content_len keep_alive
+    if wr < 0
+      return
+    end
+    # 6. Shift any pipelined bytes to start of buffer
+    rem = buf_len - req_total
+    if rem > 0
+      mem_copy rbuf (rbuf + req_total) rem
+    end
+    buf_len = rem
+  end
+
+io main ()
+  cfg = alloc ServerCfg
+  cfg.port = 8080
+  cfg.root_p = "."
+  cfg.root_l = 1
+  cfg.max_reqs = 0
+  cfg.total_reqs = 0
+  cfg.kv = map_new
+
+  # Parse CLI arguments: --port <N>, --root <dir>, --max-reqs <N>
+  argc = arg_count
+  i = 0
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if str_eq ap al "--port" && i + 1 < argc
+      i += 1
+      cfg.port = parse_i64 (arg_ptr i) (arg_len i)
+    elif str_eq ap al "--root" && i + 1 < argc
+      i += 1
+      cfg.root_p = arg_ptr i
+      cfg.root_l = arg_len i
+    elif str_eq ap al "--max-reqs" && i + 1 < argc
+      i += 1
+      cfg.max_reqs = parse_i64 (arg_ptr i) (arg_len i)
+    else
+      io_write 2 "usage: ultrahttp [--port <N>] [--root <dir>] [--max-reqs <N>]\n"
+      BIND_ERROR
+      exit 2
+    end
+    i += 1
+  end
+  # Strip trailing '/' from root unless root is "/"
+  while cfg.root_l > 1 && ptr_read_u8 cfg.root_p (cfg.root_l - 1) == '/'
+    cfg.root_l -= 1
+  end
+
+  lfd = tcp_listen cfg.port
+  if lfd < 0
+    io_write 2 "ultrahttp: failed to bind TCP port\n"
+    BIND_ERROR
+    exit 1
+  end
+  actual_port = tcp_port lfd
+  if actual_port < 0
+    io_close lfd
+    io_write 2 "ultrahttp: failed to query bound TCP port\n"
+    BIND_ERROR
+    exit 1
+  end
+  START_LISTEN
+
+  # Announce listening port immediately to stdout (unbuffered write syscall)
+  banner = bytes_new 32
+  bytes_push banner "LISTENING "
+  bytes_push_i64 banner actual_port
+  bytes_push_u8 banner '\n'
+  io_write 1 banner
+
+  buf_cap = 65536
+  rbuf = buf_alloc 65536
+  resp = bytes_new 4096
+
+  while cfg.max_reqs == 0 || cfg.total_reqs < cfg.max_reqs
+    cfd = tcp_accept lfd
+    if cfd < 0
+      STOP_ERROR
+      io_close lfd
+      exit 1
+    end
+    ACCEPT_CONN
+    handle_conn cfd cfg rbuf buf_cap resp
+    io_close cfd
+    CLOSE_CONN
+  end
+
+  io_close lfd
+  STOP_CLEAN

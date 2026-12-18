@@ -551,6 +551,20 @@ pub enum IoExpr {
     IoRead { fd: IoArg, ptr: IoArg, cap: IoArg },
     /// Reads all remaining bytes from `fd` (e.g. `0`=stdin) into a frame-reclaimed `bytes` handle (`0` on err).
     IoReadAll { fd: IoArg },
+    /// Closes POSIX file descriptor `fd`; returns `0` on success, `-1` on error.
+    IoClose { fd: IoArg },
+    /// Binds IPv4 `0.0.0.0:<port>` (`0` = ephemeral OS port) with `SO_REUSEADDR` and `listen(fd, 128)`; returns listening fd `>= 0` or `-1`.
+    TcpListen { port: IoArg },
+    /// Returns bound IPv4 port (`1..=65535`) of socket `fd` via `getsockname`, or `-1`.
+    TcpPort { fd: IoArg },
+    /// Accepts next connection on listening `fd` (retrying `EINTR`), sets `TCP_NODELAY=1`, returns client fd `>= 0` or `-1`.
+    TcpAccept { fd: IoArg },
+    /// Connects to IPv4 or hostname `host_ptr[0..host_len]:port`, sets `TCP_NODELAY=1`, returns connected fd `>= 0` or `-1`.
+    TcpConnect {
+        host_ptr: IoArg,
+        host_len: IoArg,
+        port: IoArg,
+    },
     /// Reads entire file into a frame-reclaimed `bytes` handle, or returns `0` on error.
     FileRead { path_ptr: IoArg, path_len: IoArg },
     /// Portable POSIX directory listing into a `\n`-delimited `bytes` handle (skips `.`/`..`, `0` on error).

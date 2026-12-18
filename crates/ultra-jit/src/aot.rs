@@ -278,6 +278,11 @@ struct RtImports {
     io_write: FuncId,
     io_read: FuncId,
     io_read_all: FuncId,
+    io_close: FuncId,
+    tcp_listen: FuncId,
+    tcp_port: FuncId,
+    tcp_accept: FuncId,
+    tcp_connect: FuncId,
     file_read: FuncId,
     dir_list: FuncId,
     dir_list_typed: FuncId,
@@ -470,6 +475,11 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         io_write: decl_rt("__ultra_io_write", 3, true)?,
         io_read: decl_rt("__ultra_io_read", 3, true)?,
         io_read_all: decl_rt("__ultra_io_read_all", 1, true)?,
+        io_close: decl_rt("__ultra_io_close", 1, true)?,
+        tcp_listen: decl_rt("__ultra_tcp_listen", 1, true)?,
+        tcp_port: decl_rt("__ultra_tcp_port", 1, true)?,
+        tcp_accept: decl_rt("__ultra_tcp_accept", 1, true)?,
+        tcp_connect: decl_rt("__ultra_tcp_connect", 3, true)?,
         file_read: decl_rt("__ultra_file_read", 2, true)?,
         dir_list: decl_rt("__ultra_dir_list", 2, true)?,
         dir_list_typed: decl_rt("__ultra_dir_list_typed", 2, true)?,
@@ -757,8 +767,23 @@ fn collect_io_strings(
                     visit_str_arg(ptr, seen, order);
                     visit_str_arg(cap, seen, order);
                 }
-                IoExpr::IoReadAll { fd } => {
+                IoExpr::IoReadAll { fd }
+                | IoExpr::IoClose { fd }
+                | IoExpr::TcpPort { fd }
+                | IoExpr::TcpAccept { fd } => {
                     visit_str_arg(fd, seen, order);
+                }
+                IoExpr::TcpListen { port } => {
+                    visit_str_arg(port, seen, order);
+                }
+                IoExpr::TcpConnect {
+                    host_ptr,
+                    host_len,
+                    port,
+                } => {
+                    visit_str_arg(host_ptr, seen, order);
+                    visit_str_arg(host_len, seen, order);
+                    visit_str_arg(port, seen, order);
                 }
                 IoExpr::FileRead { path_ptr, path_len }
                 | IoExpr::DirList { path_ptr, path_len }
@@ -1195,6 +1220,11 @@ struct AotRtRefs {
     io_write: FuncRef,
     io_read: FuncRef,
     io_read_all: FuncRef,
+    io_close: FuncRef,
+    tcp_listen: FuncRef,
+    tcp_port: FuncRef,
+    tcp_accept: FuncRef,
+    tcp_connect: FuncRef,
     file_read: FuncRef,
     dir_list: FuncRef,
     dir_list_typed: FuncRef,
@@ -1290,6 +1320,11 @@ fn define_aot_io_fn(
         io_write: obj.declare_func_in_func(rt.io_write, &mut ctx.func),
         io_read: obj.declare_func_in_func(rt.io_read, &mut ctx.func),
         io_read_all: obj.declare_func_in_func(rt.io_read_all, &mut ctx.func),
+        io_close: obj.declare_func_in_func(rt.io_close, &mut ctx.func),
+        tcp_listen: obj.declare_func_in_func(rt.tcp_listen, &mut ctx.func),
+        tcp_port: obj.declare_func_in_func(rt.tcp_port, &mut ctx.func),
+        tcp_accept: obj.declare_func_in_func(rt.tcp_accept, &mut ctx.func),
+        tcp_connect: obj.declare_func_in_func(rt.tcp_connect, &mut ctx.func),
         file_read: obj.declare_func_in_func(rt.file_read, &mut ctx.func),
         dir_list: obj.declare_func_in_func(rt.dir_list, &mut ctx.func),
         dir_list_typed: obj.declare_func_in_func(rt.dir_list_typed, &mut ctx.func),
@@ -1647,8 +1682,23 @@ fn import_io_refs(
                     import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(cap, obj, func, str_data_ids, str_gvs);
                 }
-                IoExpr::IoReadAll { fd } => {
+                IoExpr::IoReadAll { fd }
+                | IoExpr::IoClose { fd }
+                | IoExpr::TcpPort { fd }
+                | IoExpr::TcpAccept { fd } => {
                     import_str_arg(fd, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::TcpListen { port } => {
+                    import_str_arg(port, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::TcpConnect {
+                    host_ptr,
+                    host_len,
+                    port,
+                } => {
+                    import_str_arg(host_ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(host_len, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(port, obj, func, str_data_ids, str_gvs);
                 }
                 IoExpr::FileRead { path_ptr, path_len }
                 | IoExpr::DirList { path_ptr, path_len }
@@ -2821,6 +2871,37 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.io_read_all, &[vf]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::IoClose { fd } => {
+                let vf = self.eval_arg(fd);
+                let inst = self.b.ins().call(self.rt_refs.io_close, &[vf]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::TcpListen { port } => {
+                let vp = self.eval_arg(port);
+                let inst = self.b.ins().call(self.rt_refs.tcp_listen, &[vp]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::TcpPort { fd } => {
+                let vf = self.eval_arg(fd);
+                let inst = self.b.ins().call(self.rt_refs.tcp_port, &[vf]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::TcpAccept { fd } => {
+                let vf = self.eval_arg(fd);
+                let inst = self.b.ins().call(self.rt_refs.tcp_accept, &[vf]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::TcpConnect {
+                host_ptr,
+                host_len,
+                port,
+            } => {
+                let vhp = self.eval_arg(host_ptr);
+                let vhl = self.eval_arg(host_len);
+                let vp = self.eval_arg(port);
+                let inst = self.b.ins().call(self.rt_refs.tcp_connect, &[vhp, vhl, vp]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::FileRead { path_ptr, path_len } => {
                 let vp = self.eval_arg(path_ptr);
                 let vl = self.eval_arg(path_len);
@@ -3527,8 +3608,14 @@ const STATIC_RT_C: &str = r#"#define _GNU_SOURCE
 #include <fcntl.h>
 #include <dirent.h>
 #include <regex.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <time.h>
 #ifdef __aarch64__
 #include <arm_neon.h>
@@ -3543,6 +3630,7 @@ static int g_argc = 0;
 static char **g_argv = NULL;
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     g_argc = argc > 1 ? argc - 1 : 0;
     g_argv = argc > 1 ? argv + 1 : NULL;
     ultra_state_init();
@@ -4393,6 +4481,91 @@ int64_t __ultra_io_read_all(int64_t fd) {
     ub->data = data; ub->len = len; ub->cap = cap; ub->is_mmap = 0;
     __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, cap, 1);
     return (int64_t)(uintptr_t)ub;
+}
+int64_t __ultra_io_close(int64_t fd) {
+    if (fd < 0 || fd > 2147483647LL) return -1;
+    return close((int)fd) == 0 ? 0 : -1;
+}
+int64_t __ultra_tcp_listen(int64_t port) {
+    if (port < 0 || port > 65535) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
+    if (listen(fd, 128) != 0) { close(fd); return -1; }
+    return (int64_t)fd;
+}
+int64_t __ultra_tcp_port(int64_t fd) {
+    if (fd < 0 || fd > 2147483647LL) return -1;
+    struct sockaddr_in addr;
+    socklen_t len = (socklen_t)sizeof(addr);
+    memset(&addr, 0, sizeof(addr));
+    if (getsockname((int)fd, (struct sockaddr *)&addr, &len) != 0) return -1;
+    if (addr.sin_family != AF_INET) return -1;
+    uint16_t port = ntohs(addr.sin_port);
+    return port ? (int64_t)port : -1;
+}
+int64_t __ultra_tcp_accept(int64_t fd) {
+    if (fd < 0 || fd > 2147483647LL) return -1;
+    for (;;) {
+        int cfd = accept((int)fd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        int one = 1;
+        (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        return (int64_t)cfd;
+    }
+}
+int64_t __ultra_tcp_connect(int64_t host_ptr, int64_t host_len, int64_t port) {
+    if (!host_ptr || host_len <= 0 || host_len > 1024 || port < 1 || port > 65535) return -1;
+    char host[1025];
+    memcpy(host, (const void *)(uintptr_t)host_ptr, (size_t)host_len);
+    host[host_len] = '\0';
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    if (inet_pton(AF_INET, host, &addr.sin_addr) == 1) {
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)port);
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        return (int64_t)fd;
+    }
+    char pbuf[24];
+    size_t ppos = __ultra_fmt_i64_buf(port, pbuf);
+    char port_str[16];
+    size_t plen = 24 - ppos;
+    if (plen >= sizeof(port_str)) return -1;
+    memcpy(port_str, pbuf + ppos, plen);
+    port_str[plen] = '\0';
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+            int one = 1;
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            freeaddrinfo(res);
+            return (int64_t)fd;
+        }
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return -1;
 }
 int64_t __ultra_file_read(int64_t path_ptr, int64_t path_len) {
     if (!path_ptr || path_len <= 0) return 0;

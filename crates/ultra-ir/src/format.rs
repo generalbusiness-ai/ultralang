@@ -1087,6 +1087,20 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(cap)
         ),
         IoExpr::IoReadAll { fd } => format!("io_read_all {}", fmt_io_arg(fd)),
+        IoExpr::IoClose { fd } => format!("io_close {}", fmt_io_arg(fd)),
+        IoExpr::TcpListen { port } => format!("tcp_listen {}", fmt_io_arg(port)),
+        IoExpr::TcpPort { fd } => format!("tcp_port {}", fmt_io_arg(fd)),
+        IoExpr::TcpAccept { fd } => format!("tcp_accept {}", fmt_io_arg(fd)),
+        IoExpr::TcpConnect {
+            host_ptr,
+            host_len,
+            port,
+        } => format!(
+            "tcp_connect {} {} {}",
+            fmt_io_arg(host_ptr),
+            fmt_io_arg(host_len),
+            fmt_io_arg(port)
+        ),
         IoExpr::FileRead { path_ptr, path_len } => format!(
             "file_read {} {}",
             fmt_io_arg(path_ptr),

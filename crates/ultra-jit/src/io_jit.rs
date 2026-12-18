@@ -1834,6 +1834,95 @@ pub extern "C" fn ultra_io_read_all(fd: i64) -> i64 {
 }
 
 #[allow(unsafe_code)]
+pub extern "C" fn ultra_io_close(fd: i64) -> i64 {
+    if fd < 0 || fd > i32::MAX as i64 {
+        return -1;
+    }
+    let rc = unsafe { libc::close(fd as libc::c_int) };
+    if rc == 0 { 0 } else { -1 }
+}
+
+pub extern "C" fn ultra_tcp_listen(port: i64) -> i64 {
+    if !(0..=65535).contains(&port) {
+        return -1;
+    }
+    let Ok(listener) = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port as u16))
+    else {
+        return -1;
+    };
+    std::os::fd::IntoRawFd::into_raw_fd(listener) as i64
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_tcp_port(fd: i64) -> i64 {
+    if fd < 0 || fd > i32::MAX as i64 {
+        return -1;
+    }
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockname(
+            fd as libc::c_int,
+            (&mut addr as *mut libc::sockaddr_in).cast::<libc::sockaddr>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || addr.sin_family as libc::c_int != libc::AF_INET {
+        return -1;
+    }
+    let port = u16::from_be(addr.sin_port);
+    if port == 0 { -1 } else { port as i64 }
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_tcp_accept(fd: i64) -> i64 {
+    if fd < 0 || fd > i32::MAX as i64 {
+        return -1;
+    }
+    loop {
+        let cfd = unsafe {
+            libc::accept(
+                fd as libc::c_int,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if cfd < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return -1;
+        }
+        let one: libc::c_int = 1;
+        unsafe {
+            let _ = libc::setsockopt(
+                cfd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&one as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        return cfd as i64;
+    }
+}
+
+pub extern "C" fn ultra_tcp_connect(host_ptr: i64, host_len: i64, port: i64) -> i64 {
+    if host_ptr == 0 || host_len <= 0 || !(1..=65535).contains(&port) {
+        return -1;
+    }
+    let slice = slice_from_raw(host_ptr, host_len);
+    let Ok(host) = std::str::from_utf8(slice) else {
+        return -1;
+    };
+    let Ok(stream) = std::net::TcpStream::connect((host, port as u16)) else {
+        return -1;
+    };
+    let _ = stream.set_nodelay(true);
+    std::os::fd::IntoRawFd::into_raw_fd(stream) as i64
+}
+
+#[allow(unsafe_code)]
 pub extern "C" fn ultra_file_read(path_ptr: i64, path_len: i64) -> i64 {
     if path_ptr == 0 || path_len <= 0 {
         return 0;
@@ -2930,6 +3019,11 @@ fn expr_eligible(
         IoExpr::IoWrite { .. }
         | IoExpr::IoRead { .. }
         | IoExpr::IoReadAll { .. }
+        | IoExpr::IoClose { .. }
+        | IoExpr::TcpListen { .. }
+        | IoExpr::TcpPort { .. }
+        | IoExpr::TcpAccept { .. }
+        | IoExpr::TcpConnect { .. }
         | IoExpr::FileRead { .. }
         | IoExpr::DirList { .. }
         | IoExpr::DirListTyped { .. }

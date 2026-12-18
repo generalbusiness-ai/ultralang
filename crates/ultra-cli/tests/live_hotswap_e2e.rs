@@ -3228,3 +3228,140 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v028_portable_tcp_listen_connect_accept_close() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v028_tcp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"io main ()
+  # 1. Bind ephemeral port 0 and discover assigned port via tcp_port
+  lfd = tcp_listen 0
+  port = tcp_port lfd
+  ok_listen = (lfd >= 0) && (port >= 1) && (port <= 65535)
+
+  # 2. Connect via string literal `"127.0.0.1"` -> accept -> PING / PONG -> close
+  cfd = tcp_connect "127.0.0.1" port
+  sfd = tcp_accept lfd
+  w1 = io_write cfd "PING"
+  sbuf = buf_alloc 64
+  r1 = io_read sfd sbuf 64
+  ok_ping = (cfd >= 0) && (sfd >= 0) && (w1 == 4) && (r1 == 4) && (str_eq sbuf r1 "PING")
+
+  w2 = io_write sfd "PONG"
+  cbuf = buf_alloc 64
+  r2 = io_read cfd cbuf 64
+  ok_pong = (w2 == 4) && (r2 == 4) && (str_eq cbuf r2 "PONG")
+
+  # Close both expression form (`rc = io_close ...`) and statement form (`io_close ...`)
+  rc_c = io_close cfd
+  io_close sfd
+
+  # 3. Connect via bytes-handle shorthand (`localhost`) AND explicit `ptr len` form (`127.0.0.1`)
+  hbuf = bytes_new 16
+  bytes_push hbuf "localhost"
+  c2 = tcp_connect hbuf port
+  s2 = tcp_accept lfd
+  ok_buf = (c2 >= 0) && (s2 >= 0)
+  io_close c2
+  io_close s2
+
+  hraw = bytes_new 16
+  bytes_push hraw "127.0.0.1"
+  c3 = tcp_connect (bytes_ptr hraw) (bytes_len hraw) port
+  s3 = tcp_accept lfd
+  ok_ptr = (c3 >= 0) && (s3 >= 0)
+  io_close c3
+  io_close s3
+
+  # 4. Close listener + verify error paths
+  rc_l = io_close lfd
+  ok_close = (rc_c == 0) && (rc_l == 0) && ((io_close -1) == -1) && ((tcp_port -1) == -1)
+
+  ok = (ok_listen == 1) && (ok_ping == 1) && (ok_pong == 1) && (ok_buf == 1) && (ok_ptr == 1) && (ok_close == 1)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let src_path = tmp.join("v028_tcp.ultra");
+    let exe_path = tmp.join("v028_tcp_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 1. JIT run (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 3. `ultra pull` roundtrip (pull from AOT exe -> re-check -> re-run)
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "pulled re-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
