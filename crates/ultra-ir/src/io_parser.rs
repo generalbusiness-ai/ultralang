@@ -513,6 +513,87 @@ fn desugar_infix(
         });
         return Ok(vec![res_var]);
     }
+    // Safe short-circuiting slice-vs-slice equality: `str_eq <p1> <l1> <p2> <l2>`
+    if toks.len() == 5
+        && toks[0] == "str_eq"
+        && !toks[1..].iter().any(|t| infix_op(t).is_some())
+    {
+        let p1 = parse_io_arg(&toks[1], line_no)?;
+        let l1 = parse_io_arg(&toks[2], line_no)?;
+        let p2 = parse_io_arg(&toks[3], line_no)?;
+        let l2 = parse_io_arg(&toks[4], line_no)?;
+        let len_ok = format!("__se_l_{}", *tmp_counter);
+        let is_zero = format!("__se_z_{}", *tmp_counter);
+        let res_var = format!("__se_r_{}", *tmp_counter);
+        *tmp_counter += 1;
+        pre.push(IoStmt::Let {
+            name: len_ok.clone(),
+            expr: IoExpr::Bin {
+                op: BinOp::Eq,
+                a: l1.clone(),
+                b: l2,
+            },
+        });
+        pre.push(IoStmt::Let {
+            name: res_var.clone(),
+            expr: IoExpr::Val(IoArg::Lit(0)),
+        });
+        pre.push(IoStmt::If {
+            cond: IoArg::Var(len_ok),
+            body: vec![
+                IoStmt::Let {
+                    name: is_zero.clone(),
+                    expr: IoExpr::Bin {
+                        op: BinOp::Eq,
+                        a: l1.clone(),
+                        b: IoArg::Lit(0),
+                    },
+                },
+                IoStmt::If {
+                    cond: IoArg::Var(is_zero),
+                    body: vec![IoStmt::Set {
+                        name: res_var.clone(),
+                        expr: IoExpr::Val(IoArg::Lit(1)),
+                    }],
+                    else_body: vec![IoStmt::Set {
+                        name: res_var.clone(),
+                        expr: IoExpr::MemEq {
+                            a: p1,
+                            b: p2,
+                            len: l1,
+                        },
+                    }],
+                },
+            ],
+            else_body: Vec::new(),
+        });
+        return Ok(vec![res_var]);
+    }
+    // Bytes-handle shorthand: `io_write <fd> <src_bytes>` (works as both statement and expression)
+    if toks.len() == 3
+        && toks[0] == "io_write"
+        && !toks[1..].iter().any(|t| infix_op(t).is_some())
+        && !matches!(parse_io_arg(&toks[2], line_no), Ok(IoArg::Str(_)))
+    {
+        let src = parse_io_arg(&toks[2], line_no)?;
+        let p_var = format!("__iw_p_{}", *tmp_counter);
+        let l_var = format!("__iw_l_{}", *tmp_counter);
+        *tmp_counter += 1;
+        pre.push(IoStmt::Let {
+            name: p_var.clone(),
+            expr: IoExpr::BytesPtr { buf: src.clone() },
+        });
+        pre.push(IoStmt::Let {
+            name: l_var.clone(),
+            expr: IoExpr::BytesLen { buf: src },
+        });
+        return Ok(vec![
+            "io_write".to_string(),
+            toks[1].clone(),
+            p_var,
+            l_var,
+        ]);
+    }
     if toks.len() == 2 && toks[0] == "!" {
         return Ok(vec!["not".to_string(), toks[1].clone()]);
     }
@@ -1627,14 +1708,23 @@ fn parse_io_stmts_until(
                         let (buf, ptr, len) = if flat.len() == 3 {
                             let b = parse_io_arg(&flat[1], *line_no)?;
                             let p = parse_io_arg(&flat[2], *line_no)?;
-                            let IoArg::Str(ref s) = p else {
-                                return Err(ParseError {
-                                    line: *line_no,
-                                    message: "bytes_push expects: bytes_push <buf> <\"lit\"> OR bytes_push <buf> <ptr> <len>".into(),
+                            if let IoArg::Str(ref s) = p {
+                                let l = IoArg::Lit(s.len() as i64);
+                                (b, p, l)
+                            } else {
+                                let p_var = format!("__bp_p_{}", *tmp_counter);
+                                let l_var = format!("__bp_l_{}", *tmp_counter);
+                                *tmp_counter += 1;
+                                out.push(IoStmt::Let {
+                                    name: p_var.clone(),
+                                    expr: IoExpr::BytesPtr { buf: p.clone() },
                                 });
-                            };
-                            let l = IoArg::Lit(s.len() as i64);
-                            (b, p, l)
+                                out.push(IoStmt::Let {
+                                    name: l_var.clone(),
+                                    expr: IoExpr::BytesLen { buf: p },
+                                });
+                                (b, IoArg::Var(p_var), IoArg::Var(l_var))
+                            }
                         } else if flat.len() == 4 {
                             (
                                 parse_io_arg(&flat[1], *line_no)?,
@@ -1644,7 +1734,7 @@ fn parse_io_stmts_until(
                         } else {
                             return Err(ParseError {
                                 line: *line_no,
-                                message: "bytes_push expects: bytes_push <buf> <\"lit\"> OR bytes_push <buf> <ptr> <len>".into(),
+                                message: "bytes_push expects: bytes_push <buf> <\"lit\"|src_bytes> OR bytes_push <buf> <ptr> <len>".into(),
                             });
                         };
                         out.push(IoStmt::BytesPush { buf, ptr, len });
@@ -2585,7 +2675,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 let IoArg::Str(ref s) = p else {
                     return Err(ParseError {
                         line: line_no,
-                        message: "io_write expects: io_write <fd> <\"lit\"> OR io_write <fd> <ptr> <len>".into(),
+                        message: "io_write expects: io_write <fd> <\"lit\"|src_bytes> OR io_write <fd> <ptr> <len>".into(),
                     });
                 };
                 let l = IoArg::Lit(s.len() as i64);
@@ -2599,7 +2689,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             } else {
                 return Err(ParseError {
                     line: line_no,
-                    message: "io_write expects: io_write <fd> <ptr> <len>".into(),
+                    message: "io_write expects: io_write <fd> <\"lit\"|src_bytes> OR io_write <fd> <ptr> <len>".into(),
                 });
             };
             Ok(IoExpr::IoWrite { fd, ptr, len })

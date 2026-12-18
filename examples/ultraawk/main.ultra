@@ -1,0 +1,253 @@
+# CLI entry point & lifecycle driver for examples/ultraawk (100% pure `ext:0`).
+# Supports: -F<sep> / -F <sep>, -v var=val / -vvar=val, -f file / -ffile, --, stdin, multiple files.
+
+io awk_err (mp, ml)
+  io_write 2 "ultraawk: "
+  io_write 2 mp ml
+  io_write 2 "\n"
+
+# Unescape POSIX backslash escapes (\n, \t, \r, \\, \") for -F and -v values into `dst`.
+io awk_unescape_into (p, l, dst)
+  bytes_clear dst
+  i = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c == '\\' && i + 1 < l
+      nx = ptr_read_u8 p (i + 1)
+      if nx == 'n'
+        bytes_push_u8 dst 10
+      elif nx == 't'
+        bytes_push_u8 dst 9
+      elif nx == 'r'
+        bytes_push_u8 dst 13
+      elif nx == '\\'
+        bytes_push_u8 dst '\\'
+      elif nx == '"'
+        bytes_push_u8 dst '"'
+      elif nx == 'a'
+        bytes_push_u8 dst 7
+      elif nx == 'b'
+        bytes_push_u8 dst 8
+      elif nx == 'f'
+        bytes_push_u8 dst 12
+      elif nx == 'v'
+        bytes_push_u8 dst 11
+      else
+        bytes_push_u8 dst nx
+      end
+      i += 2
+    else
+      bytes_push_u8 dst c
+      i += 1
+    end
+  end
+
+io main ()
+  ENTER_BEGIN
+  argc = arg_count
+
+  has_fs = 0
+  fs_p = 0
+  fs_l = 0
+  v_args_p = vec_new 8
+  v_args_l = vec_new 8
+  f_args_p = vec_new 4
+  f_args_l = vec_new 4
+  files_p = vec_new 8
+  files_l = vec_new 8
+  prog_inline_p = 0
+  prog_inline_l = 0
+  has_prog = 0
+
+  i = 0
+  opts_done = 0
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if opts_done == 0 && al >= 2 && (ptr_read_u8 ap 0) == '-'
+      c1 = ptr_read_u8 ap 1
+      if al == 2 && c1 == '-'
+        opts_done = 1
+        i += 1
+        continue
+      elif c1 == 'F'
+        if al > 2
+          has_fs = 1; fs_p = ap + 2; fs_l = al - 2
+          i += 1
+        elif i + 1 < argc
+          has_fs = 1; fs_p = arg_ptr (i + 1); fs_l = arg_len (i + 1)
+          i += 2
+        else
+          awk_err "option -F requires an argument" 30
+          RECORD_ERR; FINISH; exit 2
+        end
+        continue
+      elif c1 == 'v'
+        if al > 2
+          vec_push v_args_p (ap + 2); vec_push v_args_l (al - 2)
+          i += 1
+        elif i + 1 < argc
+          vec_push v_args_p (arg_ptr (i + 1)); vec_push v_args_l (arg_len (i + 1))
+          i += 2
+        else
+          awk_err "option -v requires var=val" 26
+          RECORD_ERR; FINISH; exit 2
+        end
+        continue
+      elif c1 == 'f'
+        if al > 2
+          vec_push f_args_p (ap + 2); vec_push f_args_l (al - 2)
+          i += 1
+        elif i + 1 < argc
+          vec_push f_args_p (arg_ptr (i + 1)); vec_push f_args_l (arg_len (i + 1))
+          i += 2
+        else
+          awk_err "option -f requires a program file" 32
+          RECORD_ERR; FINISH; exit 2
+        end
+        continue
+      end
+    end
+    # First non-option argument is the program text if no -f was given
+    if has_prog == 0 && (vec_len f_args_p) == 0
+      prog_inline_p = ap
+      prog_inline_l = al
+      has_prog = 1
+      opts_done = 1
+      i += 1
+    else
+      opts_done = 1
+      vec_push files_p ap
+      vec_push files_l al
+      i += 1
+    end
+  end
+
+  if has_prog == 0 && (vec_len f_args_p) == 0
+    awk_err "usage: ultraawk [-F fs] [-v var=val] [-f progfile | 'prog'] [file ...]" 70
+    RECORD_ERR; FINISH; exit 2
+  end
+
+  # Assemble full program source (either inline or concatenated -f files)
+  prog_src = bytes_new 256
+  if (vec_len f_args_p) > 0
+    for fi 0 (vec_len f_args_p)
+      fb = file_read f_args_p[fi] f_args_l[fi]
+      if fb == 0
+        awk_err "cannot read program file" 24
+        RECORD_ERR; FINISH; exit 2
+      end
+      if (bytes_len fb) > 0
+        bytes_push prog_src (bytes_ptr fb) (bytes_len fb)
+      end
+      bytes_push_u8 prog_src '\n'
+    end
+  else
+    if prog_inline_l > 0
+      bytes_push prog_src prog_inline_p prog_inline_l
+    end
+  end
+
+  prog = alloc AwkProg
+  prog_init prog
+  if (parse_program prog (bytes_ptr prog_src) (bytes_len prog_src)) != 0
+    RECORD_ERR; FINISH; exit 2
+  end
+
+  # Pre-intern any `-v var=val` variable names before vm_init allocates variable slots!
+  nv = vec_len v_args_p
+  v_vids = vec_new (if nv > 0 then nv else 1 end)
+  v_val_p = vec_new (if nv > 0 then nv else 1 end)
+  v_val_l = vec_new (if nv > 0 then nv else 1 end)
+  for vi 0 nv
+    vp = v_args_p[vi]
+    vl = v_args_l[vi]
+    eq = mem_find_u8 vp vl '='
+    if eq <= 0
+      awk_err "invalid -v assignment (expected var=val)" 40
+      RECORD_ERR; FINISH; exit 2
+    end
+    vid = prog_intern_var prog vp eq
+    vec_push v_vids vid
+    vec_push v_val_p (vp + eq + 1)
+    vec_push v_val_l (vl - eq - 1)
+  end
+
+  vm = alloc AwkVm
+  vm_init vm prog
+
+  # Apply -F option
+  unesc = bytes_new 64
+  if has_fs != 0
+    awk_unescape_into fs_p fs_l unesc
+    vm_set_fs vm (bytes_ptr unesc) (bytes_len unesc)
+  end
+
+  # Apply -v var=val assignments (in order, before BEGIN)
+  for vi 0 nv
+    awk_unescape_into v_val_p[vi] v_val_l[vi] unesc
+    vm_set_var_cli vm v_vids[vi] (bytes_ptr unesc) (bytes_len unesc)
+  end
+
+  # Phase 1: Execute all BEGIN blocks
+  rb_v:vec = prog.rules_begin
+  nbegin = vec_len prog.rules_begin
+  for bi 0 nbegin
+    bytes_clear vm.str_tmp
+    exec_stmt vm prog rb_v[bi]
+    if vm.flow == 4; break; end
+  end
+
+  # Phase 2: Execute main rules across stdin / input files (unless `exit` or BEGIN-only)
+  if vm.flow == 0 && prog.has_main_or_end != 0
+    ENTER_EXEC
+    nfiles = vec_len files_p
+    if nfiles == 0
+      bytes_clear vm.fn_b
+      vm.fnr = 0
+      in_b = io_read_all 0
+      if in_b == 0
+        awk_err "cannot read stdin" 17
+        RECORD_ERR; FINISH; exit 1
+      end
+      vm_exec_input vm prog (bytes_ptr in_b) (bytes_len in_b)
+    else
+      for fi 0 nfiles
+        fp = files_p[fi]
+        fl = files_l[fi]
+        bytes_clear vm.fn_b
+        if fl > 0; bytes_push vm.fn_b fp fl; end
+        vm.fnr = 0
+        in_b = 0
+        if (str_eq fp fl "-") != 0
+          in_b = io_read_all 0
+        else
+          in_b = file_read fp fl
+        end
+        if in_b == 0
+          awk_err "cannot open input file" 22
+          RECORD_ERR; FINISH; exit 1
+        end
+        vm_exec_input vm prog (bytes_ptr in_b) (bytes_len in_b)
+        if vm.flow == 4; break; end
+      end
+    end
+  end
+
+  # Phase 3: Execute all END blocks (even if `exit` was called in BEGIN or EXEC!)
+  re_v:vec = prog.rules_end
+  nend = vec_len prog.rules_end
+  if nend > 0
+    ENTER_END
+    vm.in_end = 1
+    vm.flow = 0
+    for ei 0 nend
+      bytes_clear vm.str_tmp
+      exec_stmt vm prog re_v[ei]
+      if vm.flow == 4; break; end
+    end
+  end
+
+  vm_flush vm
+  FINISH
+  exit (vm.exit_code & 255)

@@ -2817,3 +2817,135 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v025_slice_str_eq_and_bytes_handle_shorthands() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v025_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+io make_chunk () -> i64
+  c = bytes_new 16
+  bytes_push c "_world"
+  c
+
+io main ()
+  # 1. 5-token `str_eq p1 l1 p2 l2` (equal, unequal content, unequal lengths, empty/null slices)
+  a = bytes_new 16
+  bytes_push a "hello"
+  b = bytes_new 16
+  bytes_push b "hello"
+  c = bytes_new 16
+  bytes_push c "hxllo"
+  d = bytes_new 16
+  bytes_push d "hello!"
+  e1 = bytes_new 8
+  e2 = bytes_new 8
+
+  eq_same = str_eq (bytes_ptr a) (bytes_len a) (bytes_ptr b) (bytes_len b)
+  eq_diff = str_eq (bytes_ptr a) (bytes_len a) (bytes_ptr c) (bytes_len c)
+  eq_len  = str_eq (bytes_ptr a) (bytes_len a) (bytes_ptr d) (bytes_len d)
+  eq_emp  = str_eq (bytes_ptr e1) (bytes_len e1) (bytes_ptr e2) (bytes_len e2)
+  eq_null = str_eq 0 0 0 0
+  eq_n0   = str_eq 0 0 (bytes_ptr a) 0
+  eq_ne1  = str_eq 0 0 (bytes_ptr a) (bytes_len a)
+  eq_ne2  = str_eq (bytes_ptr a) (bytes_len a) 0 0
+
+  # Inside `if (str_eq p1 l1 p2 l2) != 0` and bare `if str_eq p1 l1 p2 l2`
+  cond_ok = 0
+  if (str_eq (bytes_ptr a) (bytes_len a) (bytes_ptr b) (bytes_len b)) != 0
+    if str_eq 0 0 0 0
+      cond_ok = 1
+    end
+  end
+  if (str_eq (bytes_ptr a) (bytes_len a) (bytes_ptr d) (bytes_len d)) != 0
+    cond_ok = 0
+  end
+
+  # 2. `bytes_push dst src_bytes` (non-empty handle, empty handle, paren call handle, literal)
+  dst = bytes_new 32
+  bytes_push dst a
+  bytes_push dst e1
+  bytes_push dst (make_chunk)
+  bytes_push dst "!"
+  bp_ok = str_eq (bytes_ptr dst) (bytes_len dst) "hello_world!"
+
+  # 3. `io_write fd src_bytes` in BOTH statement and expression positions (+ empty bytes handle)
+  s1 = bytes_new 16
+  bytes_push s1 "STMT:"
+  io_write 1 s1
+
+  s2 = bytes_new 16
+  bytes_push s2 "EXPR:"
+  n2 = io_write 1 s2
+
+  n0 = io_write 1 e1
+
+  s3 = bytes_new 16
+  bytes_push s3 "VAL="
+  w3_ok = (io_write 1 s3) == 4
+
+  ok = (eq_same == 1) && (eq_diff == 0) && (eq_len == 0) && (eq_emp == 1) && (eq_null == 1) && (eq_n0 == 1) && (eq_ne1 == 0) && (eq_ne2 == 0) && (cond_ok == 1) && (bp_ok == 1) && (n2 == 5) && (n0 == 0) && (w3_ok == 1)
+  res = bytes_new 8
+  bytes_push_i64 res ok
+  bytes_push_u8 res '\n'
+  io_write 1 res
+"#;
+
+    let src_path = tmp.join("v025.ultra");
+    let exe_path = tmp.join("v025_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "check failed: {}", String::from_utf8_lossy(&chk.stderr));
+
+    // 1. JIT run (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let jit_out = String::from_utf8_lossy(&jit.stdout);
+    assert!(
+        jit.status.success() && jit_out == "STMT:EXPR:VAL=1\n",
+        "JIT failed: stdout={jit_out:?} stderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. Native AOT (`ultra build`, asserting `(aot |`) + run + pull roundtrip
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    let aot_out = String::from_utf8_lossy(&aot.stdout);
+    assert!(
+        aot.status.success() && aot_out == "STMT:EXPR:VAL=1\n",
+        "AOT failed: stdout={aot_out:?} stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
