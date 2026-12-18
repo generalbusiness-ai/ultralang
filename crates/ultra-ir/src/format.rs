@@ -1107,6 +1107,24 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(name_ptr),
             fmt_io_arg(name_len)
         ),
+        IoExpr::ReCompile { pat_ptr, pat_len, flags } => format!(
+            "re_compile {} {} {}",
+            fmt_io_arg(pat_ptr),
+            fmt_io_arg(pat_len),
+            fmt_io_arg(flags)
+        ),
+        IoExpr::ReMatch { re, ptr, len } => format!(
+            "re_match {} {} {}",
+            fmt_io_arg(re),
+            fmt_io_arg(ptr),
+            fmt_io_arg(len)
+        ),
+        IoExpr::ReFind { re, ptr, len } => format!(
+            "re_find {} {} {}",
+            fmt_io_arg(re),
+            fmt_io_arg(ptr),
+            fmt_io_arg(len)
+        ),
         IoExpr::FileWrite {
             path_ptr,
             path_len,

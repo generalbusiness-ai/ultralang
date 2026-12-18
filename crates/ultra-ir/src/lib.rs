@@ -559,6 +559,13 @@ pub enum IoExpr {
     PathStat { path_ptr: IoArg, path_len: IoArg },
     /// Portable environment variable read into a `bytes` handle (`0` if unset).
     EnvGet { name_ptr: IoArg, name_len: IoArg },
+    /// Portable POSIX regex compile into a frame-reclaimed handle (`0` on error).
+    /// `flags`: bit 0 (`1`)=ERE, bit 1 (`2`)=ICASE, bit 2 (`4`)=NEWLINE.
+    ReCompile { pat_ptr: IoArg, pat_len: IoArg, flags: IoArg },
+    /// Returns `1` if compiled regex `re` matches anywhere in `ptr[0..len]`, else `0`.
+    ReMatch { re: IoArg, ptr: IoArg, len: IoArg },
+    /// Finds first match of compiled regex `re` in `ptr[0..len]`: returns `(start << 32) | match_len`, or `-1`.
+    ReFind { re: IoArg, ptr: IoArg, len: IoArg },
     /// Writes `data_ptr[0..data_len]` to file path (truncating); returns `0` on success, `-1` on error.
     FileWrite { path_ptr: IoArg, path_len: IoArg, data_ptr: IoArg, data_len: IoArg },
     /// Appends `data_ptr[0..data_len]` to file path (`O_CREAT|O_APPEND`); returns `0` on success, `-1` on error.
@@ -1575,6 +1582,7 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 | IoExpr::FileRead { .. }
                 | IoExpr::DirList { .. }
                 | IoExpr::EnvGet { .. }
+                | IoExpr::ReCompile { .. }
                 | IoExpr::IoReadAll { .. }
         )
     }

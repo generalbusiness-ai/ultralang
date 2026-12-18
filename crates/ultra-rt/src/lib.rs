@@ -1455,6 +1455,24 @@ impl LiveRuntime {
                 let vl = resolve_fast_int(*name_len, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_env_get(vp, vl))
             }
+            FastExpr::ReCompile { pat_ptr, pat_len, flags } => {
+                let vp = resolve_fast_int(*pat_ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*pat_len, base, stack, &prog.cstrings);
+                let vf = resolve_fast_int(*flags, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_re_compile(vp, vl, vf))
+            }
+            FastExpr::ReMatch { re, ptr, len } => {
+                let vr = resolve_fast_int(*re, base, stack, &prog.cstrings);
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_re_match(vr, vp, vl))
+            }
+            FastExpr::ReFind { re, ptr, len } => {
+                let vr = resolve_fast_int(*re, base, stack, &prog.cstrings);
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_re_find(vr, vp, vl))
+            }
             FastExpr::FileWrite {
                 path_ptr,
                 path_len,

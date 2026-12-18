@@ -2658,6 +2658,76 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 _ => IoExpr::EnvGet { name_ptr: p_arg, name_len: l_arg },
             })
         }
+        "re_compile" => {
+            // `re_compile "pat" [flags]` (2 or 3 toks) OR `re_compile ptr len flags` (4 toks)
+            match toks.len() {
+                2 => {
+                    let p = parse_io_arg(&toks[1], line_no)?;
+                    let IoArg::Str(ref s) = p else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: "re_compile expects: re_compile <\"pat\"> [flags] OR re_compile <ptr> <len> <flags>".into(),
+                        });
+                    };
+                    let l = IoArg::Lit(s.len() as i64);
+                    Ok(IoExpr::ReCompile { pat_ptr: p, pat_len: l, flags: IoArg::Lit(1) })
+                }
+                3 => {
+                    let p = parse_io_arg(&toks[1], line_no)?;
+                    let IoArg::Str(ref s) = p else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: "re_compile expects: re_compile <\"pat\"> [flags] OR re_compile <ptr> <len> <flags>".into(),
+                        });
+                    };
+                    let l = IoArg::Lit(s.len() as i64);
+                    let flags = parse_io_arg(&toks[2], line_no)?;
+                    Ok(IoExpr::ReCompile { pat_ptr: p, pat_len: l, flags })
+                }
+                4 => Ok(IoExpr::ReCompile {
+                    pat_ptr: parse_io_arg(&toks[1], line_no)?,
+                    pat_len: parse_io_arg(&toks[2], line_no)?,
+                    flags: parse_io_arg(&toks[3], line_no)?,
+                }),
+                _ => Err(ParseError {
+                    line: line_no,
+                    message: "re_compile expects: re_compile <\"pat\"> [flags] OR re_compile <ptr> <len> <flags>".into(),
+                }),
+            }
+        }
+        "re_match" | "re_find" => {
+            let is_find = toks[0] == "re_find";
+            let (re, ptr, len) = match toks.len() {
+                3 => {
+                    let re = parse_io_arg(&toks[1], line_no)?;
+                    let p = parse_io_arg(&toks[2], line_no)?;
+                    let IoArg::Str(ref s) = p else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: format!("{} expects: {} <re> <\"text\"> OR <re> <ptr> <len>", toks[0], toks[0]),
+                        });
+                    };
+                    let l = IoArg::Lit(s.len() as i64);
+                    (re, p, l)
+                }
+                4 => (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    parse_io_arg(&toks[3], line_no)?,
+                ),
+                _ => {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: format!("{} expects: {} <re> <ptr> <len>", toks[0], toks[0]),
+                    });
+                }
+            };
+            if is_find {
+                Ok(IoExpr::ReFind { re, ptr, len })
+            } else {
+                Ok(IoExpr::ReMatch { re, ptr, len })
+            }
+        }
         "file_write" | "file_append" => {
             let is_append = toks[0] == "file_append";
             let (path_ptr, path_len, data_ptr, data_len) = match toks.len() {

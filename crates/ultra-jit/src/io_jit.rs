@@ -631,8 +631,50 @@ pub extern "C" fn ultra_mem_set(dst: i64, byte: i64, len: i64) -> i64 {
 const BYTES_HANDLE_TAG: u64 = 0x5542_0000_0000_0000;
 const MAPS_HANDLE_TAG: u64 = 0x554D_0000_0000_0000;
 const VECS_HANDLE_TAG: u64 = 0x5556_0000_0000_0000;
+const REGEX_HANDLE_TAG: u64 = 0x5552_0000_0000_0000;
 const HANDLE_MASK: u64 = 0xFFFF_0000_0000_0000;
 const INDEX_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+#[repr(C)]
+struct PosixRegexBuf([u64; 16]);
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct PosixRegMatch {
+    rm_so: i64,
+    rm_eo: i64,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[repr(C)]
+struct PosixRegMatch {
+    rm_so: i32,
+    rm_eo: i32,
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn regcomp(preg: *mut PosixRegexBuf, pattern: *const libc::c_char, cflags: libc::c_int) -> libc::c_int;
+    fn regexec(
+        preg: *const PosixRegexBuf,
+        string: *const libc::c_char,
+        nmatch: libc::size_t,
+        pmatch: *mut PosixRegMatch,
+        eflags: libc::c_int,
+    ) -> libc::c_int;
+    fn regfree(preg: *mut PosixRegexBuf);
+}
+
+struct CompiledRegex {
+    inner: Box<PosixRegexBuf>,
+}
+
+impl Drop for CompiledRegex {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        unsafe { regfree(&mut *self.inner) };
+    }
+}
 
 enum UltraMapVal {
     Bytes(Vec<u8>),
@@ -692,6 +734,7 @@ thread_local! {
     static BYTES_ARENA: RefCell<Vec<Option<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
     static MAPS_ARENA: RefCell<Vec<Option<UltraMap>>> = const { RefCell::new(Vec::new()) };
     static VECS_ARENA: RefCell<Vec<Option<Vec<i64>>>> = const { RefCell::new(Vec::new()) };
+    static REGEX_ARENA: RefCell<Vec<Option<CompiledRegex>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -703,17 +746,18 @@ fn decode_handle(h: i64, expected_tag: u64) -> Option<usize> {
     Some((u & INDEX_MASK) as usize)
 }
 
-/// Snapshot current `(bytes_len, maps_len, vecs_len)` watermarks for frame-scoped reclamation.
-pub fn ultra_collections_mark() -> (usize, usize, usize) {
+/// Snapshot current `(bytes_len, maps_len, vecs_len, regex_len)` watermarks for frame-scoped reclamation.
+pub fn ultra_collections_mark() -> (usize, usize, usize, usize) {
     let b = BYTES_ARENA.with(|a| a.borrow().len());
     let m = MAPS_ARENA.with(|a| a.borrow().len());
     let v = VECS_ARENA.with(|a| a.borrow().len());
-    (b, m, v)
+    let r = REGEX_ARENA.with(|a| a.borrow().len());
+    (b, m, v, r)
 }
 
-/// Reclaims temporary `bytes`/`map`/`vec` handles created since `mark` unless returned by the routine.
-pub fn ultra_collections_reclaim(mark: (usize, usize, usize), returned_val: i64) {
-    let (bm, mm, vm) = mark;
+/// Reclaims temporary `bytes`/`map`/`vec`/`regex` handles created since `mark` unless returned by the routine.
+pub fn ultra_collections_reclaim(mark: (usize, usize, usize, usize), returned_val: i64) {
+    let (bm, mm, vm, rm) = mark;
     let keep_b = decode_handle(returned_val, BYTES_HANDLE_TAG);
     BYTES_ARENA.with(|a| {
         let mut v = a.borrow_mut();
@@ -766,6 +810,24 @@ pub fn ultra_collections_reclaim(mark: (usize, usize, usize), returned_val: i64)
                 return;
             }
             v.truncate(vm);
+        }
+    });
+    let keep_r = decode_handle(returned_val, REGEX_HANDLE_TAG);
+    REGEX_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if v.len() > rm {
+            if let Some(kr) = keep_r
+                && kr >= rm
+                && kr < v.len()
+            {
+                for (i, slot) in v.iter_mut().enumerate().skip(rm) {
+                    if i != kr {
+                        *slot = None;
+                    }
+                }
+                return;
+            }
+            v.truncate(rm);
         }
     });
 }
@@ -1303,6 +1365,112 @@ pub extern "C" fn ultra_env_get(name_ptr: i64, name_len: i64) -> i64 {
         v.push(Some(data));
         (BYTES_HANDLE_TAG | (idx as u64)) as i64
     })
+}
+
+/// Portable POSIX regex compile: `flags` bit 0=ERE, bit 1=ICASE, bit 2=NEWLINE. Returns handle or `0`.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_re_compile(pat_ptr: i64, pat_len: i64, flags: i64) -> i64 {
+    if pat_ptr == 0 || pat_len < 0 {
+        return 0;
+    }
+    let slice = slice_from_raw(pat_ptr, pat_len);
+    let mut cpat = Vec::with_capacity(slice.len() + 1);
+    cpat.extend_from_slice(slice);
+    cpat.push(0);
+    #[cfg(target_os = "macos")]
+    let (f_ere, f_icase, f_nl) = (1i32, 2i32, 8i32);
+    #[cfg(not(target_os = "macos"))]
+    let (f_ere, f_icase, f_nl) = (1i32, 2i32, 4i32);
+    let mut cflags: libc::c_int = 0;
+    if (flags & 1) != 0 {
+        cflags |= f_ere;
+    }
+    if (flags & 2) != 0 {
+        cflags |= f_icase;
+    }
+    if (flags & 4) != 0 {
+        cflags |= f_nl;
+    }
+    let mut inner = Box::new(PosixRegexBuf([0u64; 16]));
+    let rc = unsafe { regcomp(&mut *inner, cpat.as_ptr() as *const libc::c_char, cflags) };
+    if rc != 0 {
+        return 0;
+    }
+    REGEX_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(CompiledRegex { inner }));
+        (REGEX_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
+#[allow(unsafe_code)]
+fn re_exec_span(re_h: i64, ptr: i64, len: i64) -> Option<(i64, i64)> {
+    let idx = decode_handle(re_h, REGEX_HANDLE_TAG)?;
+    if ptr == 0 || len < 0 {
+        return None;
+    }
+    let slice = slice_from_raw(ptr, len);
+    REGEX_ARENA.with(|a| {
+        let v = a.borrow();
+        let cre = v.get(idx)?.as_ref()?;
+        #[cfg(target_os = "macos")]
+        {
+            const REG_STARTEND: libc::c_int = 4;
+            let mut pm = PosixRegMatch {
+                rm_so: 0,
+                rm_eo: slice.len() as i64,
+            };
+            let rc = unsafe {
+                regexec(
+                    &*cre.inner,
+                    slice.as_ptr() as *const libc::c_char,
+                    1,
+                    &mut pm,
+                    REG_STARTEND,
+                )
+            };
+            if rc == 0 {
+                Some((pm.rm_so, pm.rm_eo))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut tmp = Vec::with_capacity(slice.len() + 1);
+            tmp.extend_from_slice(slice);
+            tmp.push(0);
+            let mut pm = PosixRegMatch { rm_so: 0, rm_eo: 0 };
+            let rc = unsafe {
+                regexec(
+                    &*cre.inner,
+                    tmp.as_ptr() as *const libc::c_char,
+                    1,
+                    &mut pm,
+                    0,
+                )
+            };
+            if rc == 0 {
+                Some((i64::from(pm.rm_so), i64::from(pm.rm_eo)))
+            } else {
+                None
+            }
+        }
+    })
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_re_match(re_h: i64, ptr: i64, len: i64) -> i64 {
+    if re_exec_span(re_h, ptr, len).is_some() { 1 } else { 0 }
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_re_find(re_h: i64, ptr: i64, len: i64) -> i64 {
+    match re_exec_span(re_h, ptr, len) {
+        Some((s, e)) if s >= 0 && e >= s => (s << 32) | ((e - s) & 0xFFFF_FFFF),
+        _ => -1,
+    }
 }
 
 #[allow(unsafe_code)]
@@ -2121,6 +2289,9 @@ fn expr_eligible(
         | IoExpr::DirList { .. }
         | IoExpr::PathStat { .. }
         | IoExpr::EnvGet { .. }
+        | IoExpr::ReCompile { .. }
+        | IoExpr::ReMatch { .. }
+        | IoExpr::ReFind { .. }
         | IoExpr::FileWrite { .. }
         | IoExpr::FileAppend { .. }
         | IoExpr::ClockNs

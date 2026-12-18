@@ -137,6 +137,43 @@ fn all_transitive_fns_scalar(cf: &CheckedFn, checked: &CheckedModule) -> bool {
     true
 }
 
+/// Ensures the shared static AOT C runtime object (`rt_<hash>.o`) is compiled once and cached.
+fn ensure_cached_static_rt_obj(tmp_dir: &Path) -> Result<std::path::PathBuf, String> {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in STATIC_RT_C.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let cache_dir = std::env::temp_dir().join("ultra_rt_cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("create rt cache dir: {e}"))?;
+    let cached_o = cache_dir.join(format!("rt_{h:016x}.o"));
+    if cached_o.exists() {
+        return Ok(cached_o);
+    }
+    let c_path = tmp_dir.join("rt_static.c");
+    let o_tmp = cache_dir.join(format!("rt_{h:016x}_{}.tmp.o", std::process::id()));
+    std::fs::write(&c_path, STATIC_RT_C).map_err(|e| format!("write rt_static.c: {e}"))?;
+    let out = Command::new("cc")
+        .arg("-O3")
+        .arg("-Wno-unused-function")
+        .arg("-Wno-unused-parameter")
+        .arg("-c")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&o_tmp)
+        .output()
+        .map_err(|e| format!("invoke cc -c rt_static.c: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&o_tmp);
+        return Err(format!(
+            "cc compile rt_static.c failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let _ = std::fs::rename(&o_tmp, &cached_o);
+    Ok(if cached_o.exists() { cached_o } else { o_tmp })
+}
+
 /// Compiles `checked` + `packed` ULTR payload into a standalone native executable at `out_path`.
 pub fn build_aot_executable(
     checked: &CheckedModule,
@@ -144,24 +181,26 @@ pub fn build_aot_executable(
     out_path: &Path,
 ) -> Result<usize, String> {
     let obj_bytes = compile_module_to_object(checked, packed).map_err(|e| format!("aot codegen: {e}"))?;
-    let c_src = generate_c_runtime(checked);
+    let glue_src = generate_c_glue(checked);
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let tmp_dir = std::env::temp_dir().join(format!("ultra_aot_{}_{}", std::process::id(), stamp));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create tmp dir: {e}"))?;
+    let rt_obj = ensure_cached_static_rt_obj(&tmp_dir)?;
     let obj_path = tmp_dir.join("app.o");
-    let c_path = tmp_dir.join("rt.c");
+    let glue_path = tmp_dir.join("glue.c");
     std::fs::write(&obj_path, &obj_bytes).map_err(|e| format!("write app.o: {e}"))?;
-    std::fs::write(&c_path, &c_src).map_err(|e| format!("write rt.c: {e}"))?;
+    std::fs::write(&glue_path, &glue_src).map_err(|e| format!("write glue.c: {e}"))?;
 
     let mut cmd = Command::new("cc");
-    cmd.arg("-O3")
+    cmd.arg("-O2")
         .arg("-Wno-unused-function")
         .arg("-Wno-unused-parameter")
         .arg(&obj_path)
-        .arg(&c_path);
+        .arg(&rt_obj)
+        .arg(&glue_path);
 
     // Link any non-libc shared libraries declared via `extern "<lib>"`.
     let mut linked_libs = HashSet::new();
@@ -243,6 +282,9 @@ struct RtImports {
     dir_list: FuncId,
     path_stat: FuncId,
     env_get: FuncId,
+    re_compile: FuncId,
+    re_match: FuncId,
+    re_find: FuncId,
     file_write: FuncId,
     file_append: FuncId,
     map_add_i64: FuncId,
@@ -431,6 +473,9 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         dir_list: decl_rt("__ultra_dir_list", 2, true)?,
         path_stat: decl_rt("__ultra_path_stat", 2, true)?,
         env_get: decl_rt("__ultra_env_get", 2, true)?,
+        re_compile: decl_rt("__ultra_re_compile", 3, true)?,
+        re_match: decl_rt("__ultra_re_match", 3, true)?,
+        re_find: decl_rt("__ultra_re_find", 3, true)?,
         file_write: decl_rt("__ultra_file_write", 4, true)?,
         file_append: decl_rt("__ultra_file_append", 4, true)?,
         map_add_i64: decl_rt("__ultra_map_add_i64", 4, true)?,
@@ -719,6 +764,13 @@ fn collect_io_strings(
                 | IoExpr::EnvGet { name_ptr: path_ptr, name_len: path_len } => {
                     visit_str_arg(path_ptr, seen, order);
                     visit_str_arg(path_len, seen, order);
+                }
+                IoExpr::ReCompile { pat_ptr: a, pat_len: b, flags: c }
+                | IoExpr::ReMatch { re: a, ptr: b, len: c }
+                | IoExpr::ReFind { re: a, ptr: b, len: c } => {
+                    visit_str_arg(a, seen, order);
+                    visit_str_arg(b, seen, order);
+                    visit_str_arg(c, seen, order);
                 }
                 IoExpr::FileWrite {
                     path_ptr,
@@ -1031,6 +1083,7 @@ fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
                     | IoExpr::FileRead { .. }
                     | IoExpr::DirList { .. }
                     | IoExpr::EnvGet { .. }
+                    | IoExpr::ReCompile { .. }
                     | IoExpr::IoReadAll { .. }
                     | IoExpr::VecNew { .. }
             )
@@ -1142,6 +1195,9 @@ struct AotRtRefs {
     dir_list: FuncRef,
     path_stat: FuncRef,
     env_get: FuncRef,
+    re_compile: FuncRef,
+    re_match: FuncRef,
+    re_find: FuncRef,
     file_write: FuncRef,
     file_append: FuncRef,
     map_add_i64: FuncRef,
@@ -1233,6 +1289,9 @@ fn define_aot_io_fn(
         dir_list: obj.declare_func_in_func(rt.dir_list, &mut ctx.func),
         path_stat: obj.declare_func_in_func(rt.path_stat, &mut ctx.func),
         env_get: obj.declare_func_in_func(rt.env_get, &mut ctx.func),
+        re_compile: obj.declare_func_in_func(rt.re_compile, &mut ctx.func),
+        re_match: obj.declare_func_in_func(rt.re_match, &mut ctx.func),
+        re_find: obj.declare_func_in_func(rt.re_find, &mut ctx.func),
         file_write: obj.declare_func_in_func(rt.file_write, &mut ctx.func),
         file_append: obj.declare_func_in_func(rt.file_append, &mut ctx.func),
         map_add_i64: obj.declare_func_in_func(rt.map_add_i64, &mut ctx.func),
@@ -1591,6 +1650,13 @@ fn import_io_refs(
                 | IoExpr::EnvGet { name_ptr: path_ptr, name_len: path_len } => {
                     import_str_arg(path_ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(path_len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::ReCompile { pat_ptr: a, pat_len: b, flags: c }
+                | IoExpr::ReMatch { re: a, ptr: b, len: c }
+                | IoExpr::ReFind { re: a, ptr: b, len: c } => {
+                    import_str_arg(a, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(b, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(c, obj, func, str_data_ids, str_gvs);
                 }
                 IoExpr::FileWrite {
                     path_ptr,
@@ -2772,6 +2838,27 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.env_get, &[vp, vl]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::ReCompile { pat_ptr, pat_len, flags } => {
+                let vp = self.eval_arg(pat_ptr);
+                let vl = self.eval_arg(pat_len);
+                let vf = self.eval_arg(flags);
+                let inst = self.b.ins().call(self.rt_refs.re_compile, &[vp, vl, vf]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ReMatch { re, ptr, len } => {
+                let vr = self.eval_arg(re);
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let inst = self.b.ins().call(self.rt_refs.re_match, &[vr, vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ReFind { re, ptr, len } => {
+                let vr = self.eval_arg(re);
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let inst = self.b.ins().call(self.rt_refs.re_find, &[vr, vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::FileWrite {
                 path_ptr,
                 path_len,
@@ -3417,12 +3504,8 @@ impl AotIoCtx<'_, '_> {
     }
 }
 
-/// Generates the tiny self-contained C99 runtime shim (`rt.c`) linked with `app.o`.
-fn generate_c_runtime(checked: &CheckedModule) -> String {
-    let m = &checked.module;
-    let mut c = String::with_capacity(8192);
-    c.push_str(
-        r#"#define _GNU_SOURCE
+/// Shared static C99 runtime compiled ONCE and cached across all AOT builds (`rt_<hash>.o`).
+const STATIC_RT_C: &str = r#"#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3430,6 +3513,7 @@ fn generate_c_runtime(checked: &CheckedModule) -> String {
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <regex.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -3439,10 +3523,19 @@ fn generate_c_runtime(checked: &CheckedModule) -> String {
 
 extern const unsigned char __ultra_embed_payload[];
 volatile const void *__ultra_keep_embed = (const void *)__ultra_embed_payload;
+extern void ultra_state_init(void);
 extern int64_t __ultra_io_main(void);
 
 static int g_argc = 0;
 static char **g_argv = NULL;
+
+int main(int argc, char **argv) {
+    g_argc = argc > 1 ? argc - 1 : 0;
+    g_argv = argc > 1 ? argv + 1 : NULL;
+    ultra_state_init();
+    (void)__ultra_io_main();
+    return 0;
+}
 
 int64_t __ultra_arg_count(void) { return (int64_t)g_argc; }
 int64_t __ultra_arg_len(int64_t idx) {
@@ -3536,6 +3629,9 @@ void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
         } else if (g_bufs[i].kind == 3) {
             UltraVec *uv = (UltraVec *)g_bufs[i].raw;
             free(uv->data); free(uv);
+        } else if (g_bufs[i].kind == 4) {
+            regex_t *rx = (regex_t *)g_bufs[i].raw;
+            regfree(rx); free(rx);
         } else {
             free(g_bufs[i].raw);
         }
@@ -4381,6 +4477,54 @@ int64_t __ultra_env_get(int64_t name_ptr, int64_t name_len) {
     __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, cap, 1);
     return (int64_t)(uintptr_t)ub;
 }
+int64_t __ultra_re_compile(int64_t pat_ptr, int64_t pat_len, int64_t flags) {
+    if (!pat_ptr || pat_len < 0) return 0;
+    char sbuf[256];
+    char *pat = (size_t)pat_len < sizeof(sbuf) ? sbuf : (char *)malloc((size_t)pat_len + 1);
+    if (!pat) return 0;
+    if (pat_len > 0) memcpy(pat, (const void *)(uintptr_t)pat_ptr, (size_t)pat_len);
+    pat[pat_len] = 0;
+    int cflags = 0;
+    if (flags & 1) cflags |= REG_EXTENDED;
+    if (flags & 2) cflags |= REG_ICASE;
+    if (flags & 4) cflags |= REG_NEWLINE;
+    regex_t *rx = (regex_t *)malloc(sizeof(regex_t));
+    if (!rx) { if (pat != sbuf) free(pat); return 0; }
+    int rc = regcomp(rx, pat, cflags);
+    if (pat != sbuf) free(pat);
+    if (rc != 0) { free(rx); return 0; }
+    __ultra_arena_push((uint8_t *)rx, (uint8_t *)rx, sizeof(regex_t), 4);
+    return (int64_t)(uintptr_t)rx;
+}
+static int __ultra_re_exec(int64_t re_h, int64_t ptr, int64_t len, regmatch_t *pm) {
+    if (!re_h || !ptr || len < 0) return 0;
+    const regex_t *rx = (const regex_t *)(uintptr_t)re_h;
+#ifdef REG_STARTEND
+    pm->rm_so = 0;
+    pm->rm_eo = (regoff_t)len;
+    return regexec(rx, (const char *)(uintptr_t)ptr, 1, pm, REG_STARTEND) == 0;
+#else
+    char sbuf[1024];
+    char *tmp = (size_t)len < sizeof(sbuf) ? sbuf : (char *)malloc((size_t)len + 1);
+    if (!tmp) return 0;
+    if (len > 0) memcpy(tmp, (const void *)(uintptr_t)ptr, (size_t)len);
+    tmp[len] = 0;
+    int ok = regexec(rx, tmp, 1, pm, 0) == 0;
+    if (tmp != sbuf) free(tmp);
+    return ok;
+#endif
+}
+int64_t __ultra_re_match(int64_t re_h, int64_t ptr, int64_t len) {
+    regmatch_t pm;
+    return __ultra_re_exec(re_h, ptr, len, &pm) ? 1 : 0;
+}
+int64_t __ultra_re_find(int64_t re_h, int64_t ptr, int64_t len) {
+    regmatch_t pm;
+    if (!__ultra_re_exec(re_h, ptr, len, &pm) || pm.rm_so < 0 || pm.rm_eo < pm.rm_so) return -1;
+    uint64_t st = (uint64_t)pm.rm_so;
+    uint64_t ml = (uint64_t)(pm.rm_eo - pm.rm_so);
+    return (int64_t)((st << 32) | (ml & 0xFFFFFFFFULL));
+}
 static int64_t __ultra_file_write_flags(int64_t path_ptr, int64_t path_len, int64_t data_ptr, int64_t data_len, int flags) {
     if (!path_ptr || path_len <= 0) return -1;
     char *path = (char *)malloc((size_t)path_len + 1);
@@ -4555,6 +4699,16 @@ void __ultra_vec_sort(int64_t h) {
     UltraVec *uv = (UltraVec *)(uintptr_t)h;
     if (uv->len > 1) __ultra_introsort_i64(uv->data, uv->len, 48);
 }
+"#;
+
+/// Generates the tiny per-module C99 state/tx glue (`glue.c`) linked with cached `rt_<hash>.o` + `app.o`.
+fn generate_c_glue(checked: &CheckedModule) -> String {
+    let m = &checked.module;
+    let mut c = String::with_capacity(2048);
+    c.push_str(
+        r#"#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
 static inline int64_t u_divz(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a / b); }
 static inline int64_t u_rem(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a % b); }
 static inline int64_t u_mod(int64_t a, int64_t b) {
@@ -4598,22 +4752,11 @@ int64_t __ultra_tbl_count(int64_t t) { return 0; }
 int64_t __ultra_tbl_iter_len(int64_t t) { return 0; }
 int64_t __ultra_tbl_iter_id(int64_t t, int64_t idx) { return 0; }
 int64_t __ultra_rel_count(int64_t r) { return 0; }
-static void ultra_state_init(void) {}
+void ultra_state_init(void) {}
 "#,
         );
     }
 
-    c.push_str(
-        r#"
-int main(int argc, char **argv) {
-    g_argc = argc > 1 ? argc - 1 : 0;
-    g_argv = argc > 1 ? argv + 1 : NULL;
-    ultra_state_init();
-    (void)__ultra_io_main();
-    return 0;
-}
-"#,
-    );
     c
 }
 
@@ -4641,7 +4784,7 @@ fn emit_c_state_and_txs(c: &mut String, m: &Module, checked: &CheckedModule, s: 
     let _ = writeln!(c, "}} UltraState;\nstatic UltraState g_st;");
 
     // Init function.
-    let _ = writeln!(c, "static void ultra_state_init(void) {{");
+    let _ = writeln!(c, "void ultra_state_init(void) {{");
     let _ = writeln!(c, "    memset(&g_st, 0, sizeof(g_st));");
     for (ri, r) in s.regs.iter().enumerate() {
         let _ = writeln!(c, "    g_st.regs[{ri}] = {}LL;", r.init);

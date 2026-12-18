@@ -1734,6 +1734,39 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vp, vl],
                 ))
             }
+            IoExpr::ReCompile { pat_ptr, pat_len, flags } => {
+                let vp = self.eval_arg(pat_ptr)?;
+                let vl = self.eval_arg(pat_len)?;
+                let vf = self.eval_arg(flags)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_re_compile as *const () as usize,
+                    &[vp, vl, vf],
+                ))
+            }
+            IoExpr::ReMatch { re, ptr, len } => {
+                let vr = self.eval_arg(re)?;
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_re_match as *const () as usize,
+                    &[vr, vp, vl],
+                ))
+            }
+            IoExpr::ReFind { re, ptr, len } => {
+                let vr = self.eval_arg(re)?;
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_re_find as *const () as usize,
+                    &[vr, vp, vl],
+                ))
+            }
             IoExpr::FileWrite {
                 path_ptr,
                 path_len,

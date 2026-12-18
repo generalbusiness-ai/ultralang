@@ -2716,3 +2716,90 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v021_portable_regex_compile_match_find() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v021_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+io make_re () -> i64
+  # Escaping regex handle must survive frame reclamation!
+  re_compile "[0-9]+" 1
+
+io main ()
+  r_num = make_re
+  r_ci = re_compile "hello[[:space:]]+world" 3
+  r_bad = re_compile "[unclosed" 1
+
+  m1 = re_match r_num "abc 4291 xyz"
+  m2 = re_match r_num "no digits here"
+  m3 = re_match r_ci "Say HELLO   WoRLd!"
+
+  span = re_find r_num "abc 4291 xyz"
+  st = span >> 32
+  ml = span & 0xFFFFFFFF
+  miss = re_find r_num "only letters"
+
+  # Slice form (non-NUL-terminated sub-slice inside larger buffer!)
+  b = bytes_new 32
+  bytes_push b "xx987yy"
+  s2 = re_find r_num ((bytes_ptr b) + 1) 4
+  st2 = s2 >> 32
+  ml2 = s2 & 0xFFFFFFFF
+
+  ok = (r_num != 0) && (r_ci != 0) && (r_bad == 0) && (m1 == 1) && (m2 == 0) && (m3 == 1) && (st == 4) && (ml == 4) && (miss == -1) && (st2 == 1) && (ml2 == 3)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 (bytes_ptr out) (bytes_len out)
+"#;
+
+    let src_path = tmp.join("v021.ultra");
+    let exe_path = tmp.join("v021_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    let chk = Command::new(bin).args(["check", src_path.to_str().unwrap()]).output().unwrap();
+    assert!(chk.status.success(), "check failed: {}", String::from_utf8_lossy(&chk.stderr));
+
+    // 1. JIT run
+    let jit = Command::new(bin).args(["run", src_path.to_str().unwrap()]).output().unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. AOT build + run + pull roundtrip
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin).args(["check", pulled.to_str().unwrap()]).output().unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -268,6 +268,21 @@ pub enum FastExpr {
         name_ptr: FastArg,
         name_len: FastArg,
     },
+    ReCompile {
+        pat_ptr: FastArg,
+        pat_len: FastArg,
+        flags: FastArg,
+    },
+    ReMatch {
+        re: FastArg,
+        ptr: FastArg,
+        len: FastArg,
+    },
+    ReFind {
+        re: FastArg,
+        ptr: FastArg,
+        len: FastArg,
+    },
     FileWrite {
         path_ptr: FastArg,
         path_len: FastArg,
@@ -1288,6 +1303,21 @@ impl<'a> SlotCompiler<'a> {
             IoExpr::EnvGet { name_ptr, name_len } => Ok(FastExpr::EnvGet {
                 name_ptr: self.resolve_int_arg(name_ptr)?,
                 name_len: self.resolve_int_arg(name_len)?,
+            }),
+            IoExpr::ReCompile { pat_ptr, pat_len, flags } => Ok(FastExpr::ReCompile {
+                pat_ptr: self.resolve_int_arg(pat_ptr)?,
+                pat_len: self.resolve_int_arg(pat_len)?,
+                flags: self.resolve_int_arg(flags)?,
+            }),
+            IoExpr::ReMatch { re, ptr, len } => Ok(FastExpr::ReMatch {
+                re: self.resolve_int_arg(re)?,
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+            }),
+            IoExpr::ReFind { re, ptr, len } => Ok(FastExpr::ReFind {
+                re: self.resolve_int_arg(re)?,
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
             }),
             IoExpr::FileWrite {
                 path_ptr,

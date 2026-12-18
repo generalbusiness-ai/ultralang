@@ -297,7 +297,11 @@ fn check_io_expr_vars(
             check_io_arg(ptr, bound_vars)?;
             check_io_arg(len, bound_vars)
         }
-        IoExpr::MemFindU8 { ptr, len, byte } | IoExpr::MemCountU8 { ptr, len, byte } => {
+        IoExpr::MemFindU8 { ptr, len, byte }
+        | IoExpr::MemCountU8 { ptr, len, byte }
+        | IoExpr::ReCompile { pat_ptr: ptr, pat_len: len, flags: byte }
+        | IoExpr::ReMatch { re: byte, ptr, len }
+        | IoExpr::ReFind { re: byte, ptr, len } => {
             check_io_arg(ptr, bound_vars)?;
             check_io_arg(len, bound_vars)?;
             check_io_arg(byte, bound_vars)
@@ -725,6 +729,9 @@ fn check_io_expr(
         | IoExpr::DirList { .. }
         | IoExpr::PathStat { .. }
         | IoExpr::EnvGet { .. }
+        | IoExpr::ReCompile { .. }
+        | IoExpr::ReMatch { .. }
+        | IoExpr::ReFind { .. }
         | IoExpr::FileWrite { .. }
         | IoExpr::FileAppend { .. }
         | IoExpr::MapAddI64 { .. }
