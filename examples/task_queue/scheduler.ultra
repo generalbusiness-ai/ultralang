@@ -1,0 +1,251 @@
+# Model-checked job scheduler and lease engine for examples/task_queue.
+# Agent C owns this file: scheduler.ultra
+
+# ---------- Model-checked transitions on state TaskQueue ----------
+
+tx TQ_TICK ()
+t = reg_get tick
+t1 = add t 1
+t2 = min t1 1000000000
+reg_set tick t2
+id 1
+
+tx TQ_STOP ()
+reg_set running 0
+id 1
+
+tx TQ_WORKER_REG (wid:1..32)
+tbl_put workers wid 1
+wc = tbl_count workers
+reg_set worker_count wc
+id 1
+
+tx TQ_WORKER_UNREG (wid:1..32)
+rel_del_where leases 1 wid
+tbl_del workers wid
+wc = tbl_count workers
+reg_set worker_count wc
+lc = rel_count leases
+reg_set lease_count lc
+id 1
+
+tx TQ_ENQUEUE (jid:1..128, prio:0..9, max_att:1..10, pptr:i64, plen:i64)
+has = tbl_has jobs jid
+ok = not has
+guard ok
+tbl_put jobs jid 0 prio 0 max_att 0 pptr plen
+jc = tbl_count jobs
+reg_set job_count jc
+id 1
+
+tx TQ_LEASE (jid:1..128, wid:1..32, exp_ms:i64)
+has_j = tbl_has jobs jid
+has_w = tbl_has workers wid
+guard has_j
+guard has_w
+st = tbl_get jobs jid status
+ready = eq st 0
+guard ready
+at = tbl_get jobs jid attempts
+ma = tbl_get jobs jid max_attempts
+can_try = lt at ma
+guard can_try
+lc0 = rel_count leases
+room = lt lc0 128
+guard room
+pr = tbl_get jobs jid priority
+pt = tbl_get jobs jid payload_ptr
+pl = tbl_get jobs jid payload_len
+at1 = add at 1
+tbl_put jobs jid 1 pr at1 ma exp_ms pt pl
+rel_add leases jid wid
+lc = rel_count leases
+reg_set lease_count lc
+id 1
+
+tx TQ_ACK (jid:1..128, wid:1..32)
+has_j = tbl_has jobs jid
+guard has_j
+leased = rel_has leases jid wid
+guard leased
+rel_del_where leases 0 jid
+pr = tbl_get jobs jid priority
+at = tbl_get jobs jid attempts
+ma = tbl_get jobs jid max_attempts
+exp = tbl_get jobs jid lease_exp_ms
+pt = tbl_get jobs jid payload_ptr
+pl = tbl_get jobs jid payload_len
+tbl_put jobs jid 2 pr at ma exp pt pl
+a = reg_get acked_total
+a1 = add a 1
+a2 = min a1 10000000
+reg_set acked_total a2
+lc = rel_count leases
+reg_set lease_count lc
+id 1
+
+tx TQ_NACK (jid:1..128, wid:1..32)
+has_j = tbl_has jobs jid
+guard has_j
+leased = rel_has leases jid wid
+guard leased
+rel_del_where leases 0 jid
+pr = tbl_get jobs jid priority
+at = tbl_get jobs jid attempts
+ma = tbl_get jobs jid max_attempts
+exp = tbl_get jobs jid lease_exp_ms
+pt = tbl_get jobs jid payload_ptr
+pl = tbl_get jobs jid payload_len
+dead = ge at ma
+nst = sel dead 3 0
+tbl_put jobs jid nst pr at ma exp pt pl
+dt = reg_get dead_total
+inc = sel dead 1 0
+dt1 = add dt inc
+dt2 = min dt1 10000000
+reg_set dead_total dt2
+lc = rel_count leases
+reg_set lease_count lc
+sel dead 2 1
+
+tx TQ_RECLAIM (jid:1..128)
+has_j = tbl_has jobs jid
+guard has_j
+st = tbl_get jobs jid status
+leased = eq st 1
+guard leased
+rel_del_where leases 0 jid
+pr = tbl_get jobs jid priority
+at = tbl_get jobs jid attempts
+ma = tbl_get jobs jid max_attempts
+exp = tbl_get jobs jid lease_exp_ms
+pt = tbl_get jobs jid payload_ptr
+pl = tbl_get jobs jid payload_len
+dead = ge at ma
+nst = sel dead 3 0
+tbl_put jobs jid nst pr at ma exp pt pl
+dt = reg_get dead_total
+inc = sel dead 1 0
+dt1 = add dt inc
+dt2 = min dt1 10000000
+reg_set dead_total dt2
+lc = rel_count leases
+reg_set lease_count lc
+id 1
+
+tx TQ_DELETE_JOB (jid:1..128)
+rel_del_where leases 0 jid
+tbl_del jobs jid
+jc = tbl_count jobs
+reg_set job_count jc
+lc = rel_count leases
+reg_set lease_count lc
+id 1
+
+# ---------- Effectful helpers for server.ultra ----------
+
+io tq_now_ms () -> i64
+  tv = buf_alloc 16
+  c_gettimeofday tv 0
+  sec = buf_get_i64 tv 0
+  usec = buf_get_u32 tv 8
+  ms = mul sec 1000
+  ums = divz usec 1000
+  res = add ms ums
+  res
+
+io tq_enqueue (prio, max_att, pptr, plen) -> i64
+  free_id = 0
+  for_range i 1 129
+    if eq free_id 0
+      h = tbl_has jobs i
+      if eq h 0
+        set free_id i
+      end
+    end
+  end
+  res = -1
+  if gt free_id 0
+    n = max plen 1
+    buf = c_malloc n
+    gt0 = gt plen 0
+    if gt0
+      c_memcpy buf pptr plen
+    end
+    ok = step TQ_ENQUEUE free_id prio max_att buf plen
+    if ok
+      set res free_id
+    else
+      c_free buf
+    end
+  end
+  res
+
+io tq_reap_expired () -> i64
+  now = io_call tq_now_ms
+  count = 0
+  for_range jid 1 129
+    has = tbl_has jobs jid
+    if has
+      st = tbl_get jobs jid status
+      if eq st 1
+        exp = tbl_get jobs jid lease_exp_ms
+        if le exp now
+          ok = step TQ_RECLAIM jid
+          if ok
+            set count add count 1
+          end
+        end
+      end
+    end
+  end
+  count
+
+io tq_lease_best (wid, ttl_ms) -> i64
+  io_call tq_reap_expired
+  now = io_call tq_now_ms
+  exp_ms = add now ttl_ms
+  best = 0
+  best_prio = -1
+  for_range jid 1 129
+    has = tbl_has jobs jid
+    if has
+      st = tbl_get jobs jid status
+      if eq st 0
+        pr = tbl_get jobs jid priority
+        if gt pr best_prio
+          set best jid
+          set best_prio pr
+        end
+      end
+    end
+  end
+  res = 0
+  if gt best 0
+    ok = step TQ_LEASE best wid exp_ms
+    if ok
+      set res best
+    end
+  end
+  res
+
+io tq_ack (jid, wid) -> i64
+  r = step TQ_ACK jid wid
+  r
+
+io tq_nack (jid, wid) -> i64
+  r = step TQ_NACK jid wid
+  r
+
+io tq_unregister_worker (wid) -> i64
+  for_range jid 1 129
+    has = tbl_has jobs jid
+    if has
+      st = tbl_get jobs jid status
+      if eq st 1
+        r = step TQ_NACK jid wid
+      end
+    end
+  end
+  u = step TQ_WORKER_UNREG wid
+  u

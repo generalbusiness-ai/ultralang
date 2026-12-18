@@ -1,0 +1,653 @@
+# Multi-client TCP server for examples/task_queue (Agent D).
+# 32-client c_poll event loop (10ms), line-oriented job queue protocol,
+# hotswap_poll + tq_reap_expired every tick, worker registration per slot.
+
+io tqs_eq_lit (buf, off, len, lit) -> i64
+  n = c_strlen lit
+  ok = 0
+  if eq len n
+    set ok 1
+    i = 0
+    while lt i len
+      p = add off i
+      c = ptr_read_u8 buf p
+      l = ptr_read_u8 lit i
+      if ne c l
+        set ok 0
+      end
+      set i add i 1
+    end
+  end
+  ok
+
+io tqs_parse_uint (buf, start, end) -> i64
+  res = -1
+  if gt end start
+    acc = 0
+    ok = 1
+    i = start
+    while lt i end
+      ch = ptr_read_u8 buf i
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+      else
+        set ok 0
+      end
+      set i add i 1
+    end
+    if ok
+      set res acc
+    end
+  end
+  res
+
+io tqs_skip_spaces (buf, pos, end) -> i64
+  p = pos
+  go = 1
+  while go
+    if lt p end
+      ch = ptr_read_u8 buf p
+      if eq ch 32
+        set p add p 1
+      else
+        set go 0
+      end
+    else
+      set go 0
+    end
+  end
+  p
+
+io tqs_token_end (buf, start, end) -> i64
+  p = start
+  res = end
+  go = 1
+  while go
+    if lt p end
+      ch = ptr_read_u8 buf p
+      if eq ch 32
+        set res p
+        set go 0
+      else
+        set p add p 1
+      end
+    else
+      set go 0
+    end
+  end
+  res
+
+io tqs_parse_ipv4 (ptr, len, out) -> i64
+  oct = 0
+  acc = 0
+  digits = 0
+  i = 0
+  ok = 1
+  while lt i len
+    ch = ptr_read_u8 ptr i
+    if eq ch 46
+      if lt oct 4
+        ptr_write_u8 out oct acc
+        set oct add oct 1
+        set acc 0
+        set digits 0
+      else
+        set ok 0
+      end
+    else
+      ge0 = ge ch 48
+      le9 = le ch 57
+      isd = and ge0 le9
+      if isd
+        d = sub ch 48
+        ten = mul acc 10
+        set acc add ten d
+        set digits add digits 1
+      else
+        set ok 0
+      end
+    end
+    set i add i 1
+  end
+  if ok
+    if lt oct 4
+      if gt digits 0
+        ptr_write_u8 out oct acc
+        set oct add oct 1
+      else
+        set ok 0
+      end
+    else
+      set ok 0
+    end
+  end
+  if ne oct 4
+    set ok 0
+  end
+  ok
+
+io tqs_fmt_num (out, v) -> i64
+  val = v
+  negf = lt val 0
+  if negf
+    set val neg val
+  end
+  n = 0
+  if eq val 0
+    ptr_write_u8 out 0 48
+    set n 1
+  end
+  cur = val
+  more = gt cur 0
+  while more
+    d = mod cur 10
+    ch = add d 48
+    ptr_write_u8 out n ch
+    set n add n 1
+    set cur div cur 10
+    set more gt cur 0
+  end
+  i = 0
+  j = sub n 1
+  while lt i j
+    bi = ptr_read_u8 out i
+    bj = ptr_read_u8 out j
+    ptr_write_u8 out i bj
+    ptr_write_u8 out j bi
+    set i add i 1
+    set j sub j 1
+  end
+  if negf
+    k = n
+    while gt k 0
+      src = sub k 1
+      b = ptr_read_u8 out src
+      ptr_write_u8 out k b
+      set k sub k 1
+    end
+    ptr_write_u8 out 0 45
+    set n add n 1
+  end
+  n
+
+io tqs_write_str (fd, s) -> i64
+  n = c_strlen s
+  c_write fd s n
+  n
+
+io tqs_write_num (fd, v) -> i64
+  tmp = buf_alloc 32
+  n = io_call tqs_fmt_num tmp v
+  c_write fd tmp n
+  n
+
+io tqs_cmd_enqueue (fd, line, ce, len) -> i64
+  p1s = io_call tqs_skip_spaces line ce len
+  p1e = io_call tqs_token_end line p1s len
+  prio = io_call tqs_parse_uint line p1s p1e
+  p2s = io_call tqs_skip_spaces line p1e len
+  p2e = io_call tqs_token_end line p2s len
+  matt = io_call tqs_parse_uint line p2s p2e
+  valid = 0
+  if ge prio 0
+    if le prio 9
+      if ge matt 1
+        if le matt 10
+          set valid 1
+        end
+      end
+    end
+  end
+  if valid
+    pay_start = len
+    if lt p2e len
+      set pay_start add p2e 1
+    end
+    pay_len = sub len pay_start
+    pay_ptr = add line pay_start
+    jid = io_call tq_enqueue prio matt pay_ptr pay_len
+    if gt jid 0
+      io_call tqs_write_str fd "JOB "
+      io_call tqs_write_num fd jid
+      io_call tqs_write_str fd "\n"
+    else
+      io_call tqs_write_str fd "ERR FULL\n"
+    end
+  else
+    io_call tqs_write_str fd "ERR BAD_ARGS\n"
+  end
+  0
+
+io tqs_cmd_lease (fd, line, ce, len, wid) -> i64
+  ttl = 5000
+  p1s = io_call tqs_skip_spaces line ce len
+  if lt p1s len
+    p1e = io_call tqs_token_end line p1s len
+    tv = io_call tqs_parse_uint line p1s p1e
+    if gt tv 0
+      set ttl tv
+    end
+  end
+  jid = io_call tq_lease_best wid ttl
+  if gt jid 0
+    prio = tbl_get jobs jid 1
+    att = tbl_get jobs jid 2
+    pptr = tbl_get jobs jid 5
+    plen = tbl_get jobs jid 6
+    io_call tqs_write_str fd "LEASED "
+    io_call tqs_write_num fd jid
+    io_call tqs_write_str fd " "
+    io_call tqs_write_num fd prio
+    io_call tqs_write_str fd " "
+    io_call tqs_write_num fd att
+    io_call tqs_write_str fd " "
+    if gt plen 0
+      c_write fd pptr plen
+    end
+    io_call tqs_write_str fd "\n"
+  else
+    io_call tqs_write_str fd "EMPTY\n"
+  end
+  0
+
+io tqs_cmd_ack (fd, line, ce, len, wid) -> i64
+  s = io_call tqs_skip_spaces line ce len
+  e = io_call tqs_token_end line s len
+  jid = io_call tqs_parse_uint line s e
+  ok = 0
+  if ge jid 1
+    if le jid 128
+      r = io_call tq_ack jid wid
+      if eq r 1
+        set ok 1
+      end
+    end
+  end
+  if ok
+    io_call tqs_write_str fd "OK\n"
+  else
+    io_call tqs_write_str fd "ERR NOT_LEASED\n"
+  end
+  0
+
+io tqs_cmd_nack (fd, line, ce, len, wid) -> i64
+  s = io_call tqs_skip_spaces line ce len
+  e = io_call tqs_token_end line s len
+  jid = io_call tqs_parse_uint line s e
+  res = 0
+  if ge jid 1
+    if le jid 128
+      r = io_call tq_nack jid wid
+      if eq r 1
+        set res 1
+      elif eq r 2
+        set res 2
+      end
+    end
+  end
+  if eq res 1
+    io_call tqs_write_str fd "REQUEUED\n"
+  elif eq res 2
+    io_call tqs_write_str fd "DEADLETTERED\n"
+  else
+    io_call tqs_write_str fd "ERR NOT_LEASED\n"
+  end
+  0
+
+io tqs_cmd_stats (fd) -> i64
+  jc = reg_get job_count
+  wc = reg_get worker_count
+  lc = reg_get lease_count
+  ac = reg_get acked_total
+  dc = reg_get dead_total
+  io_call tqs_write_str fd "JOBS "
+  io_call tqs_write_num fd jc
+  io_call tqs_write_str fd " WORKERS "
+  io_call tqs_write_num fd wc
+  io_call tqs_write_str fd " LEASES "
+  io_call tqs_write_num fd lc
+  io_call tqs_write_str fd " ACKED "
+  io_call tqs_write_num fd ac
+  io_call tqs_write_str fd " DEAD "
+  io_call tqs_write_num fd dc
+  io_call tqs_write_str fd "\n"
+  0
+
+io tqs_process_line (fd, line, len, wid) -> i64
+  ce = len
+  fi = 0
+  has_sp = 0
+  while lt fi len
+    ch = ptr_read_u8 line fi
+    if eq ch 32
+      if eq has_sp 0
+        set ce fi
+        set has_sp 1
+      end
+    end
+    set fi add fi 1
+  end
+  m_ping = io_call tqs_eq_lit line 0 ce "PING"
+  m_enq = io_call tqs_eq_lit line 0 ce "ENQUEUE"
+  m_lease = io_call tqs_eq_lit line 0 ce "LEASE"
+  m_ack = io_call tqs_eq_lit line 0 ce "ACK"
+  m_nack = io_call tqs_eq_lit line 0 ce "NACK"
+  m_stats = io_call tqs_eq_lit line 0 ce "STATS"
+  m_quit = io_call tqs_eq_lit line 0 ce "QUIT"
+  m_shutdown = io_call tqs_eq_lit line 0 ce "SHUTDOWN"
+  action = 0
+  if m_ping
+    io_call tqs_write_str fd "PONG\n"
+  elif m_enq
+    act = io_call tqs_cmd_enqueue fd line ce len
+    set action act
+  elif m_lease
+    act = io_call tqs_cmd_lease fd line ce len wid
+    set action act
+  elif m_ack
+    act = io_call tqs_cmd_ack fd line ce len wid
+    set action act
+  elif m_nack
+    act = io_call tqs_cmd_nack fd line ce len wid
+    set action act
+  elif m_stats
+    act = io_call tqs_cmd_stats fd
+    set action act
+  elif m_quit
+    set action 1
+  elif m_shutdown
+    io_call tqs_write_str fd "BYE\n"
+    step TQ_STOP
+    set action 2
+  else
+    io_call tqs_write_str fd "ERR UNKNOWN\n"
+  end
+  action
+
+io tqs_handle_read (fd, slot, cbuf_base, clients) -> i64
+  off = mul slot 64
+  loff = add off 8
+  inlen = ptr_read_i64 clients loff
+  sb = mul slot 8192
+  cbase = add cbuf_base sb
+  room = sub 8192 inlen
+  act = 0
+  if le room 0
+    set act 1
+  else
+    dst = add cbase inlen
+    n = c_read fd dst room
+    if le n 0
+      set act 1
+    else
+      set inlen add inlen n
+      start = 0
+      go = 1
+      while go
+        if ge start inlen
+          set go 0
+        else
+          nl = -1
+          j = start
+          searching = 1
+          while searching
+            if lt j inlen
+              ch = ptr_read_u8 cbase j
+              if eq ch 10
+                set nl j
+                set searching 0
+              else
+                set j add j 1
+              end
+            else
+              set searching 0
+            end
+          end
+          if ge nl 0
+            line_end = nl
+            if gt line_end start
+              prev = sub line_end 1
+              pb = ptr_read_u8 cbase prev
+              if eq pb 13
+                set line_end prev
+              end
+            end
+            llen = sub line_end start
+            lptr = add cbase start
+            wid = add slot 1
+            pa = io_call tqs_process_line fd lptr llen wid
+            set start add nl 1
+            if ne pa 0
+              set act pa
+              set go 0
+            end
+          else
+            set go 0
+          end
+        end
+      end
+      if eq act 0
+        remaining = sub inlen start
+        if gt start 0
+          if gt remaining 0
+            k = 0
+            while lt k remaining
+              src = add start k
+              b = ptr_read_u8 cbase src
+              ptr_write_u8 cbase k b
+              set k add k 1
+            end
+          end
+        end
+        ptr_write_i64 clients loff remaining
+      end
+    end
+  end
+  act
+
+io tq_server_main ()
+  port = 11300
+  envp = getenv "TQ_PORT"
+  if ne envp 0
+    el = c_strlen envp
+    ep = io_call tqs_parse_uint envp 0 el
+    if gt ep 0
+      set port ep
+    end
+  end
+  bindbuf = buf_alloc 4
+  ptr_write_u8 bindbuf 0 127
+  ptr_write_u8 bindbuf 1 0
+  ptr_write_u8 bindbuf 2 0
+  ptr_write_u8 bindbuf 3 1
+  nargs = arg_count
+  ai = 0
+  while lt ai nargs
+    al = arg_len ai
+    ap = arg_ptr ai
+    is_port = 0
+    is_bind = 0
+    if eq al 6
+      mp = io_call tqs_eq_lit ap 0 al "--port"
+      if mp
+        set is_port 1
+      end
+      mb = io_call tqs_eq_lit ap 0 al "--bind"
+      if mb
+        set is_bind 1
+      end
+    end
+    if eq al 2
+      mp2 = io_call tqs_eq_lit ap 0 al "-p"
+      if mp2
+        set is_port 1
+      end
+    end
+    if is_port
+      nxt = add ai 1
+      if lt nxt nargs
+        pp = arg_ptr nxt
+        pl = arg_len nxt
+        pv = io_call tqs_parse_uint pp 0 pl
+        if gt pv 0
+          set port pv
+        end
+      end
+      set ai add ai 1
+    end
+    if is_bind
+      nxt2 = add ai 1
+      if lt nxt2 nargs
+        bp = arg_ptr nxt2
+        bl = arg_len nxt2
+        okb = io_call tqs_parse_ipv4 bp bl bindbuf
+      end
+      set ai add ai 1
+    end
+    set ai add ai 1
+  end
+  lfd = c_socket 2 1 0
+  if lt lfd 0
+    c_exit 1
+  end
+  one = buf_alloc 4
+  ptr_write_i32 one 0 1
+  c_setsockopt lfd 0xFFFF 4 one 4
+  addr = buf_alloc 16
+  ptr_write_u8 addr 0 16
+  ptr_write_u8 addr 1 2
+  hi = div port 256
+  lo = mod port 256
+  ptr_write_u8 addr 2 hi
+  ptr_write_u8 addr 3 lo
+  b0 = ptr_read_u8 bindbuf 0
+  b1 = ptr_read_u8 bindbuf 1
+  b2 = ptr_read_u8 bindbuf 2
+  b3 = ptr_read_u8 bindbuf 3
+  ptr_write_u8 addr 4 b0
+  ptr_write_u8 addr 5 b1
+  ptr_write_u8 addr 6 b2
+  ptr_write_u8 addr 7 b3
+  bindres = c_bind lfd addr 16
+  if lt bindres 0
+    c_close lfd
+    c_exit 1
+  end
+  listenres = c_listen lfd 128
+  if lt listenres 0
+    c_close lfd
+    c_exit 1
+  end
+  cbuf_base = c_malloc 262144
+  clients = buf_alloc 2048
+  pollfds = buf_alloc 264
+  pollslots = buf_alloc 264
+  s = 0
+  while lt s 32
+    soff = mul s 64
+    ptr_write_i64 clients soff -1
+    slen = add soff 8
+    ptr_write_i64 clients slen 0
+    set s add s 1
+  end
+  running = reg_get running
+  while running
+    hotswap_poll
+    step TQ_TICK
+    io_call tq_reap_expired
+    ptr_write_i32 pollfds 0 lfd
+    ptr_write_i32 pollfds 4 1
+    ptr_write_i64 pollslots 0 -1
+    npoll = 1
+    slot = 0
+    while lt slot 32
+      poff = mul slot 64
+      pfd = ptr_read_i64 clients poff
+      if ge pfd 0
+        pbase = mul npoll 8
+        ptr_write_i32 pollfds pbase pfd
+        peo = add pbase 4
+        ptr_write_i32 pollfds peo 1
+        ptr_write_i64 pollslots pbase slot
+        set npoll add npoll 1
+      end
+      set slot add slot 1
+    end
+    ready = c_poll pollfds npoll 10
+    if gt ready 0
+      lrev = ptr_read_i32 pollfds 4
+      if ne lrev 1
+        cfd = c_accept lfd 0 0
+        if ge cfd 0
+          free = -1
+          fs = 0
+          while lt fs 32
+            foff = mul fs 64
+            ffd = ptr_read_i64 clients foff
+            if eq ffd -1
+              if eq free -1
+                set free fs
+              end
+            end
+            set fs add fs 1
+          end
+          if ge free 0
+            nfoff = mul free 64
+            ptr_write_i64 clients nfoff cfd
+            nlenoff = add nfoff 8
+            ptr_write_i64 clients nlenoff 0
+            nwid = add free 1
+            step TQ_WORKER_REG nwid
+          else
+            c_close cfd
+          end
+        end
+      end
+      pidx = 1
+      while lt pidx npoll
+        pbase2 = mul pidx 8
+        eo2 = add pbase2 4
+        rev = ptr_read_i32 pollfds eo2
+        if ne rev 1
+          cslot = ptr_read_i64 pollslots pbase2
+          coff2 = mul cslot 64
+          cfd2 = ptr_read_i64 clients coff2
+          if ge cfd2 0
+            hact = io_call tqs_handle_read cfd2 cslot cbuf_base clients
+            if ne hact 0
+              ptr_write_i64 clients coff2 -1
+              cloff = add coff2 8
+              ptr_write_i64 clients cloff 0
+              c_close cfd2
+              uwid = add cslot 1
+              io_call tq_unregister_worker uwid
+            end
+          end
+        end
+        set pidx add pidx 1
+      end
+    end
+    set running reg_get running
+  end
+  cs = 0
+  while lt cs 32
+    coff3 = mul cs 64
+    cfd3 = ptr_read_i64 clients coff3
+    if ge cfd3 0
+      ptr_write_i64 clients coff3 -1
+      cloff3 = add coff3 8
+      ptr_write_i64 clients cloff3 0
+      c_close cfd3
+      fwid = add cs 1
+      io_call tq_unregister_worker fwid
+    end
+    set cs add cs 1
+  end
+  c_close lfd
+  c_free cbuf_base
+  0
