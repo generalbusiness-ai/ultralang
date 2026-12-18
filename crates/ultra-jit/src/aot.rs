@@ -245,8 +245,11 @@ struct RtImports {
     map_val_i64: FuncId,
     io_write: FuncId,
     io_read: FuncId,
+    io_read_all: FuncId,
     file_read: FuncId,
     file_write: FuncId,
+    file_append: FuncId,
+    map_add_i64: FuncId,
     clock_ns: FuncId,
     sleep_us: FuncId,
     proc_exit: FuncId,
@@ -435,8 +438,11 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         map_val_i64: decl_rt("__ultra_map_val_i64", 2, true)?,
         io_write: decl_rt("__ultra_io_write", 3, true)?,
         io_read: decl_rt("__ultra_io_read", 3, true)?,
+        io_read_all: decl_rt("__ultra_io_read_all", 1, true)?,
         file_read: decl_rt("__ultra_file_read", 2, true)?,
         file_write: decl_rt("__ultra_file_write", 4, true)?,
+        file_append: decl_rt("__ultra_file_append", 4, true)?,
+        map_add_i64: decl_rt("__ultra_map_add_i64", 4, true)?,
         clock_ns: decl_rt("__ultra_clock_ns", 0, true)?,
         sleep_us: decl_rt("__ultra_sleep_us", 1, true)?,
         proc_exit: decl_rt("__ultra_proc_exit", 1, false)?,
@@ -714,6 +720,9 @@ fn collect_io_strings(
                     visit_str_arg(ptr, seen, order);
                     visit_str_arg(cap, seen, order);
                 }
+                IoExpr::IoReadAll { fd } => {
+                    visit_str_arg(fd, seen, order);
+                }
                 IoExpr::FileRead { path_ptr, path_len } => {
                     visit_str_arg(path_ptr, seen, order);
                     visit_str_arg(path_len, seen, order);
@@ -723,11 +732,28 @@ fn collect_io_strings(
                     path_len,
                     data_ptr,
                     data_len,
+                }
+                | IoExpr::FileAppend {
+                    path_ptr,
+                    path_len,
+                    data_ptr,
+                    data_len,
                 } => {
                     visit_str_arg(path_ptr, seen, order);
                     visit_str_arg(path_len, seen, order);
                     visit_str_arg(data_ptr, seen, order);
                     visit_str_arg(data_len, seen, order);
+                }
+                IoExpr::MapAddI64 {
+                    map,
+                    kptr,
+                    klen,
+                    delta,
+                } => {
+                    visit_str_arg(map, seen, order);
+                    visit_str_arg(kptr, seen, order);
+                    visit_str_arg(klen, seen, order);
+                    visit_str_arg(delta, seen, order);
                 }
                 IoExpr::ClockNs => {}
                 IoExpr::SleepUs { us } => visit_str_arg(us, seen, order),
@@ -1010,6 +1036,7 @@ fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
                     | IoExpr::BytesNew { .. }
                     | IoExpr::MapNew
                     | IoExpr::FileRead { .. }
+                    | IoExpr::IoReadAll { .. }
                     | IoExpr::VecNew { .. }
             )
         }
@@ -1122,8 +1149,11 @@ struct AotRtRefs {
     map_val_i64: FuncRef,
     io_write: FuncRef,
     io_read: FuncRef,
+    io_read_all: FuncRef,
     file_read: FuncRef,
     file_write: FuncRef,
+    file_append: FuncRef,
+    map_add_i64: FuncRef,
     clock_ns: FuncRef,
     sleep_us: FuncRef,
     proc_exit: FuncRef,
@@ -1215,8 +1245,11 @@ fn define_aot_io_fn(
         map_val_i64: obj.declare_func_in_func(rt.map_val_i64, &mut ctx.func),
         io_write: obj.declare_func_in_func(rt.io_write, &mut ctx.func),
         io_read: obj.declare_func_in_func(rt.io_read, &mut ctx.func),
+        io_read_all: obj.declare_func_in_func(rt.io_read_all, &mut ctx.func),
         file_read: obj.declare_func_in_func(rt.file_read, &mut ctx.func),
         file_write: obj.declare_func_in_func(rt.file_write, &mut ctx.func),
+        file_append: obj.declare_func_in_func(rt.file_append, &mut ctx.func),
+        map_add_i64: obj.declare_func_in_func(rt.map_add_i64, &mut ctx.func),
         clock_ns: obj.declare_func_in_func(rt.clock_ns, &mut ctx.func),
         sleep_us: obj.declare_func_in_func(rt.sleep_us, &mut ctx.func),
         proc_exit: obj.declare_func_in_func(rt.proc_exit, &mut ctx.func),
@@ -1564,6 +1597,9 @@ fn import_io_refs(
                     import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(cap, obj, func, str_data_ids, str_gvs);
                 }
+                IoExpr::IoReadAll { fd } => {
+                    import_str_arg(fd, obj, func, str_data_ids, str_gvs);
+                }
                 IoExpr::FileRead { path_ptr, path_len } => {
                     import_str_arg(path_ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(path_len, obj, func, str_data_ids, str_gvs);
@@ -1573,11 +1609,28 @@ fn import_io_refs(
                     path_len,
                     data_ptr,
                     data_len,
+                }
+                | IoExpr::FileAppend {
+                    path_ptr,
+                    path_len,
+                    data_ptr,
+                    data_len,
                 } => {
                     import_str_arg(path_ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(path_len, obj, func, str_data_ids, str_gvs);
                     import_str_arg(data_ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(data_len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::MapAddI64 {
+                    map,
+                    kptr,
+                    klen,
+                    delta,
+                } => {
+                    import_str_arg(map, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(kptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(klen, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(delta, obj, func, str_data_ids, str_gvs);
                 }
                 IoExpr::ClockNs => {}
                 IoExpr::SleepUs { us } => {
@@ -2701,6 +2754,11 @@ impl AotIoCtx<'_, '_> {
                 let inst = self.b.ins().call(self.rt_refs.io_read, &[vf, vp, vc]);
                 Ok(self.b.inst_results(inst)[0])
             }
+            IoExpr::IoReadAll { fd } => {
+                let vf = self.eval_arg(fd);
+                let inst = self.b.ins().call(self.rt_refs.io_read_all, &[vf]);
+                Ok(self.b.inst_results(inst)[0])
+            }
             IoExpr::FileRead { path_ptr, path_len } => {
                 let vp = self.eval_arg(path_ptr);
                 let vl = self.eval_arg(path_len);
@@ -2721,6 +2779,35 @@ impl AotIoCtx<'_, '_> {
                     .b
                     .ins()
                     .call(self.rt_refs.file_write, &[vpp, vpl, vdp, vdl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::FileAppend {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            } => {
+                let vpp = self.eval_arg(path_ptr);
+                let vpl = self.eval_arg(path_len);
+                let vdp = self.eval_arg(data_ptr);
+                let vdl = self.eval_arg(data_len);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.file_append, &[vpp, vpl, vdp, vdl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapAddI64 {
+                map,
+                kptr,
+                klen,
+                delta,
+            } => {
+                let vm = self.eval_arg(map);
+                let vkp = self.eval_arg(kptr);
+                let vkl = self.eval_arg(klen);
+                let vd = self.eval_arg(delta);
+                let inst = self.b.ins().call(self.rt_refs.map_add_i64, &[vm, vkp, vkl, vd]);
                 Ok(self.b.inst_results(inst)[0])
             }
             IoExpr::ClockNs => {
@@ -3188,6 +3275,7 @@ fn generate_c_runtime(checked: &CheckedModule) -> String {
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -3925,11 +4013,42 @@ int64_t __ultra_map_val_i64(int64_t h, int64_t idx) {
 }
 int64_t __ultra_io_write(int64_t fd, int64_t ptr, int64_t len) {
     if (!ptr || len <= 0) return 0;
-    return (int64_t)write((int)fd, (const void *)(uintptr_t)ptr, (size_t)len);
+    const uint8_t *src = (const uint8_t *)(uintptr_t)ptr;
+    size_t total = (size_t)len, off = 0;
+    while (off < total) {
+        ssize_t w = write((int)fd, src + off, total - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return off > 0 ? (int64_t)off : -1;
+        }
+        if (w == 0) break;
+        off += (size_t)w;
+    }
+    return (int64_t)off;
 }
 int64_t __ultra_io_read(int64_t fd, int64_t ptr, int64_t cap) {
     if (!ptr || cap <= 0) return 0;
     return (int64_t)read((int)fd, (void *)(uintptr_t)ptr, (size_t)cap);
+}
+int64_t __ultra_io_read_all(int64_t fd) {
+    size_t cap = 65536, len = 0;
+    uint8_t *data = (uint8_t *)malloc(cap);
+    if (!data) return 0;
+    for (;;) {
+        if (len == cap) { cap *= 2; data = (uint8_t *)realloc(data, cap); if (!data) return 0; }
+        ssize_t n = read((int)fd, data + len, cap - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(data); return 0;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
+    if (!ub) { free(data); return 0; }
+    ub->data = data; ub->len = len; ub->cap = cap; ub->is_mmap = 0;
+    __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, cap, 1);
+    return (int64_t)(uintptr_t)ub;
 }
 int64_t __ultra_file_read(int64_t path_ptr, int64_t path_len) {
     if (!path_ptr || path_len <= 0) return 0;
@@ -3974,24 +4093,39 @@ int64_t __ultra_file_read(int64_t path_ptr, int64_t path_len) {
     __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, cap, 1);
     return (int64_t)(uintptr_t)ub;
 }
-int64_t __ultra_file_write(int64_t path_ptr, int64_t path_len, int64_t data_ptr, int64_t data_len) {
+static int64_t __ultra_file_write_flags(int64_t path_ptr, int64_t path_len, int64_t data_ptr, int64_t data_len, int flags) {
     if (!path_ptr || path_len <= 0) return -1;
     char *path = (char *)malloc((size_t)path_len + 1);
     if (!path) return -1;
     memcpy(path, (const void *)(uintptr_t)path_ptr, (size_t)path_len);
     path[path_len] = 0;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(path, flags, 0644);
     free(path);
     if (fd < 0) return -1;
     const uint8_t *src = (data_ptr && data_len > 0) ? (const uint8_t *)(uintptr_t)data_ptr : NULL;
     size_t rem = (data_ptr && data_len > 0) ? (size_t)data_len : 0, off = 0;
     while (off < rem) {
         ssize_t w = write(fd, src + off, rem - off);
-        if (w < 0) { close(fd); return -1; }
+        if (w < 0) { if (errno == EINTR) continue; close(fd); return -1; }
         off += (size_t)w;
     }
     close(fd);
     return 0;
+}
+int64_t __ultra_file_write(int64_t path_ptr, int64_t path_len, int64_t data_ptr, int64_t data_len) {
+    return __ultra_file_write_flags(path_ptr, path_len, data_ptr, data_len, O_WRONLY | O_CREAT | O_TRUNC);
+}
+int64_t __ultra_file_append(int64_t path_ptr, int64_t path_len, int64_t data_ptr, int64_t data_len) {
+    return __ultra_file_write_flags(path_ptr, path_len, data_ptr, data_len, O_WRONLY | O_CREAT | O_APPEND);
+}
+int64_t __ultra_map_add_i64(int64_t h, int64_t kp, int64_t kl, int64_t delta) {
+    if (!h) return 0;
+    const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
+    size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
+    UltraMapEntry *e = __ultra_map_upsert((UltraMap *)(uintptr_t)h, k, klen);
+    if (!e->is_int) { free(e->val); e->val = NULL; e->vlen = 0; e->ival = delta; e->is_int = 1; }
+    else { e->ival += delta; }
+    return e->ival;
 }
 int64_t __ultra_clock_ns(void) {
     struct timespec ts;

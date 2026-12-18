@@ -249,6 +249,9 @@ pub enum FastExpr {
         ptr: FastArg,
         cap: FastArg,
     },
+    IoReadAll {
+        fd: FastArg,
+    },
     FileRead {
         path_ptr: FastArg,
         path_len: FastArg,
@@ -258,6 +261,18 @@ pub enum FastExpr {
         path_len: FastArg,
         data_ptr: FastArg,
         data_len: FastArg,
+    },
+    FileAppend {
+        path_ptr: FastArg,
+        path_len: FastArg,
+        data_ptr: FastArg,
+        data_len: FastArg,
+    },
+    MapAddI64 {
+        map: FastArg,
+        kptr: FastArg,
+        klen: FastArg,
+        delta: FastArg,
     },
     ClockNs,
     SleepUs {
@@ -1243,6 +1258,9 @@ impl<'a> SlotCompiler<'a> {
                 ptr: self.resolve_int_arg(ptr)?,
                 cap: self.resolve_int_arg(cap)?,
             }),
+            IoExpr::IoReadAll { fd } => Ok(FastExpr::IoReadAll {
+                fd: self.resolve_int_arg(fd)?,
+            }),
             IoExpr::FileRead { path_ptr, path_len } => Ok(FastExpr::FileRead {
                 path_ptr: self.resolve_int_arg(path_ptr)?,
                 path_len: self.resolve_int_arg(path_len)?,
@@ -1257,6 +1275,28 @@ impl<'a> SlotCompiler<'a> {
                 path_len: self.resolve_int_arg(path_len)?,
                 data_ptr: self.resolve_int_arg(data_ptr)?,
                 data_len: self.resolve_int_arg(data_len)?,
+            }),
+            IoExpr::FileAppend {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            } => Ok(FastExpr::FileAppend {
+                path_ptr: self.resolve_int_arg(path_ptr)?,
+                path_len: self.resolve_int_arg(path_len)?,
+                data_ptr: self.resolve_int_arg(data_ptr)?,
+                data_len: self.resolve_int_arg(data_len)?,
+            }),
+            IoExpr::MapAddI64 {
+                map,
+                kptr,
+                klen,
+                delta,
+            } => Ok(FastExpr::MapAddI64 {
+                map: self.resolve_int_arg(map)?,
+                kptr: self.resolve_int_arg(kptr)?,
+                klen: self.resolve_int_arg(klen)?,
+                delta: self.resolve_int_arg(delta)?,
             }),
             IoExpr::ClockNs => Ok(FastExpr::ClockNs),
             IoExpr::SleepUs { us } => Ok(FastExpr::SleepUs {

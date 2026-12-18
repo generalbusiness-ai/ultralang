@@ -340,11 +340,19 @@ fn check_io_expr_vars(
             check_io_arg(ptr, bound_vars)?;
             check_io_arg(len, bound_vars)
         }
-        IoExpr::FileWrite { path_ptr, path_len, data_ptr, data_len } => {
+        IoExpr::IoReadAll { fd } => check_io_arg(fd, bound_vars),
+        IoExpr::FileWrite { path_ptr, path_len, data_ptr, data_len }
+        | IoExpr::FileAppend { path_ptr, path_len, data_ptr, data_len } => {
             check_io_arg(path_ptr, bound_vars)?;
             check_io_arg(path_len, bound_vars)?;
             check_io_arg(data_ptr, bound_vars)?;
             check_io_arg(data_len, bound_vars)
+        }
+        IoExpr::MapAddI64 { map, kptr, klen, delta } => {
+            check_io_arg(map, bound_vars)?;
+            check_io_arg(kptr, bound_vars)?;
+            check_io_arg(klen, bound_vars)?;
+            check_io_arg(delta, bound_vars)
         }
         IoExpr::SleepUs { us } => check_io_arg(us, bound_vars),
         IoExpr::MemCmp { a, alen, b, blen } | IoExpr::MemCmpCi { a, alen, b, blen } => {
@@ -709,8 +717,11 @@ fn check_io_expr(
         | IoExpr::MapValI64 { .. }
         | IoExpr::IoWrite { .. }
         | IoExpr::IoRead { .. }
+        | IoExpr::IoReadAll { .. }
         | IoExpr::FileRead { .. }
         | IoExpr::FileWrite { .. }
+        | IoExpr::FileAppend { .. }
+        | IoExpr::MapAddI64 { .. }
         | IoExpr::ClockNs
         | IoExpr::SleepUs { .. }
         | IoExpr::MemCmp { .. }

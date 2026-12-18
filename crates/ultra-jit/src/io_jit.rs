@@ -1124,7 +1124,28 @@ pub extern "C" fn ultra_io_write(fd: i64, ptr: i64, len: i64) -> i64 {
     if ptr == 0 || len <= 0 {
         return 0;
     }
-    unsafe { libc::write(fd as libc::c_int, ptr as *const libc::c_void, len as usize) as i64 }
+    let total = len as usize;
+    let mut off = 0usize;
+    while off < total {
+        let n = unsafe {
+            libc::write(
+                fd as libc::c_int,
+                (ptr as usize + off) as *const libc::c_void,
+                total - off,
+            )
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return if off > 0 { off as i64 } else { -1 };
+        }
+        if n == 0 {
+            break;
+        }
+        off += n as usize;
+    }
+    off as i64
 }
 
 #[allow(unsafe_code)]
@@ -1133,6 +1154,37 @@ pub extern "C" fn ultra_io_read(fd: i64, ptr: i64, cap: i64) -> i64 {
         return 0;
     }
     unsafe { libc::read(fd as libc::c_int, ptr as *mut libc::c_void, cap as usize) as i64 }
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_io_read_all(fd: i64) -> i64 {
+    let mut data: Vec<u8> = Vec::with_capacity(65536);
+    let mut chunk = [0u8; 65536];
+    loop {
+        let n = unsafe {
+            libc::read(
+                fd as libc::c_int,
+                chunk.as_mut_ptr() as *mut libc::c_void,
+                chunk.len(),
+            )
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return 0;
+        }
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n as usize]);
+    }
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(data));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
 }
 
 #[allow(unsafe_code)]
@@ -1169,6 +1221,59 @@ pub extern "C" fn ultra_file_write(path_ptr: i64, path_len: i64, data_ptr: i64, 
     } else {
         -1
     }
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_file_append(path_ptr: i64, path_len: i64, data_ptr: i64, data_len: i64) -> i64 {
+    use std::io::Write;
+    if path_ptr == 0 || path_len <= 0 {
+        return -1;
+    }
+    let Ok(path) = std::str::from_utf8(slice_from_raw(path_ptr, path_len)) else {
+        return -1;
+    };
+    let data = slice_from_raw(data_ptr, data_len);
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return -1;
+    };
+    if f.write_all(data).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+pub extern "C" fn ultra_map_add_i64(h: i64, kptr: i64, klen: i64, delta: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    let key = slice_from_raw(kptr, klen);
+    MAPS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(m)) = v.get_mut(idx) {
+            if let Some(&pos) = m.index.get(key) {
+                let nv = match m.entries[pos].val {
+                    UltraMapVal::Int(x) => x.wrapping_add(delta),
+                    UltraMapVal::Bytes(_) => delta,
+                };
+                m.entries[pos].val = UltraMapVal::Int(nv);
+                return nv;
+            }
+            let pos = m.entries.len();
+            let kvec = key.to_vec();
+            m.index.insert(kvec.clone(), pos);
+            m.entries.push(UltraMapEntry {
+                key: kvec,
+                val: UltraMapVal::Int(delta),
+            });
+            return delta;
+        }
+        0
+    })
 }
 
 #[allow(unsafe_code, clippy::unnecessary_cast)]
@@ -1900,10 +2005,23 @@ fn expr_eligible(
         | IoExpr::MapValI64 { map, idx } => {
             arg_is_non_buf_int(map, local_bufs) && arg_is_non_buf_int(idx, local_bufs)
         }
+        IoExpr::MapAddI64 {
+            map,
+            kptr,
+            klen,
+            delta,
+        } => {
+            arg_is_non_buf_int(map, local_bufs)
+                && arg_is_non_buf_int(kptr, local_bufs)
+                && arg_is_non_buf_int(klen, local_bufs)
+                && arg_is_non_buf_int(delta, local_bufs)
+        }
         IoExpr::IoWrite { .. }
         | IoExpr::IoRead { .. }
+        | IoExpr::IoReadAll { .. }
         | IoExpr::FileRead { .. }
         | IoExpr::FileWrite { .. }
+        | IoExpr::FileAppend { .. }
         | IoExpr::ClockNs
         | IoExpr::SleepUs { .. }
         | IoExpr::VecNew { .. } => false,
@@ -3126,6 +3244,23 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     self.ptr_ty,
                     ultra_map_del as *const () as usize,
                     &[vm, vkp, vkl],
+                ))
+            }
+            IoExpr::MapAddI64 {
+                map,
+                kptr,
+                klen,
+                delta,
+            } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                let vd = self.eval_arg(delta)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_add_i64 as *const () as usize,
+                    &[vm, vkp, vkl, vd],
                 ))
             }
             IoExpr::MapLen { map } => {

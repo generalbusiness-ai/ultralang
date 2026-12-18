@@ -1086,6 +1086,7 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(ptr),
             fmt_io_arg(cap)
         ),
+        IoExpr::IoReadAll { fd } => format!("io_read_all {}", fmt_io_arg(fd)),
         IoExpr::FileRead { path_ptr, path_len } => format!(
             "file_read {} {}",
             fmt_io_arg(path_ptr),
@@ -1102,6 +1103,30 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(path_len),
             fmt_io_arg(data_ptr),
             fmt_io_arg(data_len)
+        ),
+        IoExpr::FileAppend {
+            path_ptr,
+            path_len,
+            data_ptr,
+            data_len,
+        } => format!(
+            "file_append {} {} {} {}",
+            fmt_io_arg(path_ptr),
+            fmt_io_arg(path_len),
+            fmt_io_arg(data_ptr),
+            fmt_io_arg(data_len)
+        ),
+        IoExpr::MapAddI64 {
+            map,
+            kptr,
+            klen,
+            delta,
+        } => format!(
+            "map_add_i64 {} {} {} {}",
+            fmt_io_arg(map),
+            fmt_io_arg(kptr),
+            fmt_io_arg(klen),
+            fmt_io_arg(delta)
         ),
         IoExpr::ClockNs => "clock_ns".into(),
         IoExpr::SleepUs { us } => format!("sleep_us {}", fmt_io_arg(us)),

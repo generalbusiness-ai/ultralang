@@ -1685,6 +1685,15 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vf, vp, vc],
                 ))
             }
+            IoExpr::IoReadAll { fd } => {
+                let vf = self.eval_arg(fd)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_io_read_all as *const () as usize,
+                    &[vf],
+                ))
+            }
             IoExpr::FileRead { path_ptr, path_len } => {
                 let vp = self.eval_arg(path_ptr)?;
                 let vl = self.eval_arg(path_len)?;
@@ -1710,6 +1719,40 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     self.ptr_ty,
                     crate::io_jit::ultra_file_write as *const () as usize,
                     &[vpp, vpl, vdp, vdl],
+                ))
+            }
+            IoExpr::FileAppend {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            } => {
+                let vpp = self.eval_arg(path_ptr)?;
+                let vpl = self.eval_arg(path_len)?;
+                let vdp = self.eval_arg(data_ptr)?;
+                let vdl = self.eval_arg(data_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_file_append as *const () as usize,
+                    &[vpp, vpl, vdp, vdl],
+                ))
+            }
+            IoExpr::MapAddI64 {
+                map,
+                kptr,
+                klen,
+                delta,
+            } => {
+                let vm = self.eval_arg(map)?;
+                let vkp = self.eval_arg(kptr)?;
+                let vkl = self.eval_arg(klen)?;
+                let vd = self.eval_arg(delta)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_add_i64 as *const () as usize,
+                    &[vm, vkp, vkl, vd],
                 ))
             }
             IoExpr::ClockNs => Ok(crate::io_jit::emit_intrinsic_call(

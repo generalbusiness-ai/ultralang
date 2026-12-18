@@ -1431,6 +1431,10 @@ impl LiveRuntime {
                 let vc = resolve_fast_int(*cap, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_io_read(vf, vp, vc))
             }
+            FastExpr::IoReadAll { fd } => {
+                let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_io_read_all(vf))
+            }
             FastExpr::FileRead { path_ptr, path_len } => {
                 let vp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
                 let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
@@ -1447,6 +1451,30 @@ impl LiveRuntime {
                 let vdp = resolve_fast_int(*data_ptr, base, stack, &prog.cstrings);
                 let vdl = resolve_fast_int(*data_len, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_file_write(vpp, vpl, vdp, vdl))
+            }
+            FastExpr::FileAppend {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            } => {
+                let vpp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
+                let vpl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
+                let vdp = resolve_fast_int(*data_ptr, base, stack, &prog.cstrings);
+                let vdl = resolve_fast_int(*data_len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_file_append(vpp, vpl, vdp, vdl))
+            }
+            FastExpr::MapAddI64 {
+                map,
+                kptr,
+                klen,
+                delta,
+            } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vkp = resolve_fast_int(*kptr, base, stack, &prog.cstrings);
+                let vkl = resolve_fast_int(*klen, base, stack, &prog.cstrings);
+                let vd = resolve_fast_int(*delta, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_add_i64(vm, vkp, vkl, vd))
             }
             FastExpr::ClockNs => Ok(ultra_jit::io_jit::ultra_clock_ns()),
             FastExpr::SleepUs { us } => {

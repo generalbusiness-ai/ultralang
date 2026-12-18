@@ -549,10 +549,16 @@ pub enum IoExpr {
     IoWrite { fd: IoArg, ptr: IoArg, len: IoArg },
     /// Portable read from file descriptor into buffer; returns bytes read (`0`=EOF, `<0`=err).
     IoRead { fd: IoArg, ptr: IoArg, cap: IoArg },
+    /// Reads all remaining bytes from `fd` (e.g. `0`=stdin) into a frame-reclaimed `bytes` handle (`0` on err).
+    IoReadAll { fd: IoArg },
     /// Reads entire file into a frame-reclaimed `bytes` handle, or returns `0` on error.
     FileRead { path_ptr: IoArg, path_len: IoArg },
-    /// Writes `data_ptr[0..data_len]` to file path; returns `0` on success, `-1` on error.
+    /// Writes `data_ptr[0..data_len]` to file path (truncating); returns `0` on success, `-1` on error.
     FileWrite { path_ptr: IoArg, path_len: IoArg, data_ptr: IoArg, data_len: IoArg },
+    /// Appends `data_ptr[0..data_len]` to file path (`O_CREAT|O_APPEND`); returns `0` on success, `-1` on error.
+    FileAppend { path_ptr: IoArg, path_len: IoArg, data_ptr: IoArg, data_len: IoArg },
+    /// Single-probe atomic integer upsert+add in `map`: adds `delta` (default 0 if absent) and returns new `i64`.
+    MapAddI64 { map: IoArg, kptr: IoArg, klen: IoArg, delta: IoArg },
     /// Monotonic clock in nanoseconds (`i64`).
     ClockNs,
     /// Lexicographical byte-slice comparison (`memcmp`); returns `-1`, `0`, or `1`.
@@ -1561,6 +1567,7 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 | IoExpr::MapNew
                 | IoExpr::VecNew { .. }
                 | IoExpr::FileRead { .. }
+                | IoExpr::IoReadAll { .. }
         )
     }
 

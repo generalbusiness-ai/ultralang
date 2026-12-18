@@ -2414,3 +2414,99 @@ tx DEL (id:0..7)
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v015_file_append_io_read_all_and_map_add_i64() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v015_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let log_path = tmp.join("app.log");
+    let src_path = tmp.join("main.ultra");
+    let exe_path = tmp.join("v015_exe");
+    let src = r#"
+io main ()
+  p = arg_ptr 0
+  pl = arg_len 0
+  r1 = file_write p pl "hello" 5
+  r2 = file_append p pl "_world" 6
+  fb = file_read p pl
+  stdin_b = io_read_all 0
+
+  m = map_new
+  v1 = map_add_i64 m "alpha" 10
+  v2 = map_add_i64 m "alpha" 5
+  v3 = map_add_i64 m "beta" -3
+  map_sort m 3
+  top_is_alpha = str_eq (map_key_ptr m 0) (map_key_len m 0) "alpha"
+
+  ok_f = str_eq (bytes_ptr fb) (bytes_len fb) "hello_world"
+  ok_s = str_eq (bytes_ptr stdin_b) (bytes_len stdin_b) "from_stdin_123"
+  ok = (r1 == 0) && (r2 == 0) && (ok_f == 1) && (ok_s == 1) && (v1 == 10) && (v2 == 15) && (v3 == -3) && (top_is_alpha == 1)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 (bytes_ptr out) (bytes_len out)
+"#;
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. JIT run with piped stdin
+    let mut child = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap(), "--", log_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child.stdin.as_mut().unwrap().write_all(b"from_stdin_123").unwrap();
+    }
+    let jit_out = child.wait_with_output().unwrap();
+    assert!(
+        jit_out.status.success() && String::from_utf8_lossy(&jit_out.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit_out.stdout),
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+
+    // 2. AOT build + run with piped stdin + pull roundtrip
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(bld.status.success(), "AOT build failed: {}", String::from_utf8_lossy(&bld.stderr));
+    let mut child2 = Command::new(&exe_path)
+        .arg(log_path.to_str().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child2.stdin.as_mut().unwrap().write_all(b"from_stdin_123").unwrap();
+    }
+    let aot_out = child2.wait_with_output().unwrap();
+    assert!(
+        aot_out.status.success() && String::from_utf8_lossy(&aot_out.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot_out.stdout),
+        String::from_utf8_lossy(&aot_out.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
