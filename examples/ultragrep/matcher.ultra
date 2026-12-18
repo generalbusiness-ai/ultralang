@@ -1,0 +1,240 @@
+# Regex & fast fixed-string matcher engine for examples/ultragrep.
+# Owned by Agent E. Uses externs declared in schema.ultra.
+
+# ASCII word character: [A-Za-z0-9_]
+io ug_is_word_char (ch) -> i64
+  ge_a = ge ch 65
+  le_z = le ch 90
+  upper = and ge_a le_z
+  ge_l = ge ch 97
+  le_l = le ch 122
+  lower = and ge_l le_l
+  ge_d = ge ch 48
+  le_d = le ch 57
+  digit = and ge_d le_d
+  under = eq ch 95
+  letters = or upper lower
+  alnum = or letters digit
+  res = or alnum under
+  res
+
+# ASCII lowercase (non-letters unchanged)
+io ug_tolower (ch) -> i64
+  ge_a = ge ch 65
+  le_z = le ch 90
+  is_upper = and ge_a le_z
+  lowered = add ch 32
+  res = sel is_upper lowered ch
+  res
+
+# Compile POSIX BRE/ERE into 32-byte regex_t at preg_dst.
+# Returns 0 on success, nonzero on invalid regex.
+io ug_compile_pattern (preg_dst, pat_ptr, pat_len, is_ere, is_icase, is_line_x) -> i64
+  plen = max pat_len 0
+  n2 = add plen 2
+  tmp = c_malloc n2
+  if plen
+    for_range i 0 plen
+      b = ptr_read_u8 pat_ptr i
+      ptr_write_u8 tmp i b
+    end
+    ptr_write_u8 tmp plen 0
+  else
+    # macOS regcomp rejects empty patterns; `^` matches empty at line start.
+    ptr_write_u8 tmp 0 94
+    ptr_write_u8 tmp 1 0
+  end
+  ere_bit = sel is_ere 1 0
+  icase_bit = sel is_icase 2 0
+  flags0 = or ere_bit icase_bit
+  # REG_NEWLINE=8 gives grep-style line-oriented . / [^...] / anchors.
+  cflags = or flags0 8
+  rc = c_regcomp preg_dst tmp cflags
+  c_free tmp
+  rc
+
+io ug_free_pattern (preg_ptr) -> i64
+  c_regfree preg_ptr
+  0
+
+# Fast native fixed-string search (-F). Writes (so, eo) to out_span_ptr and returns 1 on match.
+io ug_find_fixed (line_ptr, line_len, start_off, pat_ptr, pat_len, is_icase, is_word, is_line_x, out_span_ptr) -> i64
+  found = 0
+  p = max start_off 0
+  limit = sub line_len pat_len
+  while le p limit
+    j = 0
+    ok = 1
+    while lt j pat_len
+      poff = add p j
+      ca0 = ptr_read_u8 line_ptr poff
+      cb0 = ptr_read_u8 pat_ptr j
+      ca_l = io_call ug_tolower ca0
+      cb_l = io_call ug_tolower cb0
+      ca = sel is_icase ca_l ca0
+      cb = sel is_icase cb_l cb0
+      neq = ne ca cb
+      j1 = add j 1
+      j = sel neq pat_len j1
+      ok = sel neq 0 ok
+    end
+    if ok
+      eo = add p pat_len
+      prev_idx = sub p 1
+      prev_raw = ptr_read_u8 line_ptr prev_idx
+      prev = sel p prev_raw 0
+      prev_w = io_call ug_is_word_char prev
+      eo_in = lt eo line_len
+      next_idx = sel eo_in eo -1
+      next_raw = ptr_read_u8 line_ptr next_idx
+      nextc = sel eo_in next_raw 0
+      next_w = io_call ug_is_word_char nextc
+      prev_ok = eq prev_w 0
+      next_ok = eq next_w 0
+      word_ok = and prev_ok next_ok
+      word_valid = sel is_word word_ok 1
+      p_zero = eq p 0
+      eo_end = eq eo line_len
+      full = and p_zero eo_end
+      line_valid = sel is_line_x full 1
+      valid = and word_valid line_valid
+      if valid
+        ptr_write_i64 out_span_ptr 0 p
+        ptr_write_i64 out_span_ptr 8 eo
+        found = 1
+        break
+      end
+    end
+    p = add p 1
+  end
+  found
+
+# POSIX regex search (-E/-G). Caller guarantees NUL at line_ptr + line_len.
+# Enforces -w word boundaries (retrying) and -x full-line span.
+io ug_find_regex (preg_ptr, line_ptr, line_len, start_off, is_word, is_line_x, out_span_ptr) -> i64
+  found = 0
+  cur = max start_off 0
+  pmatch = buf_alloc 16
+  done = 0
+  while eq done 0
+    too_far = gt cur line_len
+    if too_far
+      done = 1
+    else
+      if is_line_x
+        cur_gt0 = gt cur 0
+        if cur_gt0
+          done = 1
+        else
+          rc = c_regexec preg_ptr line_ptr 1 pmatch 0
+          rc_ne = ne rc 0
+          if rc_ne
+            done = 1
+          else
+            so_rel = ptr_read_i64 pmatch 0
+            eo_rel = ptr_read_i64 pmatch 8
+            abs_so = add cur so_rel
+            abs_eo = add cur eo_rel
+            so_zero = eq abs_so 0
+            eo_end = eq abs_eo line_len
+            full = and so_zero eo_end
+            if full
+              ptr_write_i64 out_span_ptr 0 abs_so
+              ptr_write_i64 out_span_ptr 8 abs_eo
+              found = 1
+            end
+            done = 1
+          end
+        end
+      else
+        base = add line_ptr cur
+        cur_gt0 = gt cur 0
+        eflags = sel cur_gt0 1 0
+        rc = c_regexec preg_ptr base 1 pmatch eflags
+        rc_ne = ne rc 0
+        if rc_ne
+          done = 1
+        else
+          so_rel = ptr_read_i64 pmatch 0
+          eo_rel = ptr_read_i64 pmatch 8
+          abs_so = add cur so_rel
+          abs_eo = add cur eo_rel
+          valid = 1
+          if is_word
+            so_gt0 = gt abs_so 0
+            prev_idx = sub abs_so 1
+            prev_raw = ptr_read_u8 line_ptr prev_idx
+            prev = sel so_gt0 prev_raw 0
+            prev_w = io_call ug_is_word_char prev
+            eo_in = lt abs_eo line_len
+            next_raw = ptr_read_u8 line_ptr abs_eo
+            nextc = sel eo_in next_raw 0
+            next_w = io_call ug_is_word_char nextc
+            prev_ok = eq prev_w 0
+            next_ok = eq next_w 0
+            word_ok = and prev_ok next_ok
+            valid = sel word_ok 1 0
+          end
+          if valid
+            ptr_write_i64 out_span_ptr 0 abs_so
+            ptr_write_i64 out_span_ptr 8 abs_eo
+            found = 1
+            done = 1
+          else
+            cur = add abs_so 1
+          end
+        end
+      end
+    end
+  end
+  found
+
+# Try every pattern, return earliest match (smallest so, tie-break longest eo).
+io ug_match_line_any (line_ptr, line_len, start_off, num_pats, pat_ptrs, pat_lens, preg_arr, is_fixed, is_icase, is_word, is_line_x, out_span_ptr) -> i64
+  found = 0
+  best_so = 0
+  best_eo = 0
+  cand = buf_alloc 16
+  i = 0
+  while lt i num_pats
+    hit = 0
+    if is_fixed
+      off = mul i 8
+      pp = ptr_read_i64 pat_ptrs off
+      pl = ptr_read_i64 pat_lens off
+      hit = io_call ug_find_fixed line_ptr line_len start_off pp pl is_icase is_word is_line_x cand
+    else
+      poff = mul i 32
+      preg = add preg_arr poff
+      hit = io_call ug_find_regex preg line_ptr line_len start_off is_word is_line_x cand
+    end
+    if hit
+      so = ptr_read_i64 cand 0
+      eo = ptr_read_i64 cand 8
+      take = 0
+      if eq found 0
+        take = 1
+      else
+        so_lt = lt so best_so
+        if so_lt
+          take = 1
+        else
+          so_eq = eq so best_so
+          eo_gt = gt eo best_eo
+          tie = and so_eq eo_gt
+          take = tie
+        end
+      end
+      if take
+        best_so = so
+        best_eo = eo
+        found = 1
+      end
+    end
+    i = add i 1
+  end
+  if found
+    ptr_write_i64 out_span_ptr 0 best_so
+    ptr_write_i64 out_span_ptr 8 best_eo
+  end
+  found

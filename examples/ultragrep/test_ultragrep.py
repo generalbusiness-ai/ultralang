@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Differential end-to-end tests for examples/ultragrep against /usr/bin/grep."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+GREP = "/usr/bin/grep"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def resolve_ultra(argv: list[str]) -> Path:
+    raw = argv[1] if len(argv) > 1 else "./target/release/ultra"
+    p = Path(raw)
+    if p.is_absolute():
+        return p
+    cwd_p = Path.cwd() / p
+    if cwd_p.exists():
+        return cwd_p.resolve()
+    root_p = REPO_ROOT / p
+    if root_p.exists():
+        return root_p.resolve()
+    return cwd_p
+
+
+def run(cmd: list[str], *, input_bytes: bytes | None = None, cwd: Path | None = None):
+    return subprocess.run(
+        cmd,
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(cwd) if cwd else None,
+    )
+
+
+def main() -> int:
+    ultra = resolve_ultra(sys.argv)
+    if not ultra.exists():
+        print(f"error: ultra binary not found: {ultra}", file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="ultragrep_e2e_") as tmp_s:
+        tmp = Path(tmp_s)
+        bin_path = tmp / "ultragrep"
+        build = run(
+            [
+                str(ultra),
+                "build",
+                str(SCRIPT_DIR),
+                "-o",
+                str(bin_path),
+            ],
+            cwd=REPO_ROOT,
+        )
+        if build.returncode != 0:
+            print("error: ultra build failed", file=sys.stderr)
+            print(build.stdout.decode("utf-8", "replace"), file=sys.stderr)
+            print(build.stderr.decode("utf-8", "replace"), file=sys.stderr)
+            return 1
+
+        # Fixtures
+        f_alpha = tmp / "alpha.txt"
+        f_beta = tmp / "beta.txt"
+        f_no_match = tmp / "none.txt"
+        f_ctx = tmp / "ctx.txt"
+        f_groups = tmp / "groups.txt"
+        f_long = tmp / "long.txt"
+        f_no_nl = tmp / "no_nl.txt"
+        f_dash = tmp / "dash.txt"
+        f_alpha.write_bytes(b"foo\nbar\nFOO\nfood\n")
+        f_beta.write_bytes(b"foo\nqux\n")
+        f_no_match.write_bytes(b"one\ntwo\nthree\n")
+        f_ctx.write_bytes(b"a\nb\nc\nd\ne\n")
+        f_groups.write_bytes(b"a\nb\nc\nd\ne\nf\ng\n")
+        f_long.write_bytes(b"foo\nbar\nbaz\nfoo\n")
+        f_no_nl.write_bytes(b"no newline at end")
+        f_dash.write_bytes(b"-foo\nbar\n-foo\n")
+
+        rec_dir = tmp / "tree"
+        (rec_dir / "sub").mkdir(parents=True)
+        (rec_dir / "top.txt").write_bytes(b"needle\n")
+        (rec_dir / "sub" / "nested.txt").write_bytes(b"hay\nneedle\n")
+        (rec_dir / "sub" / "other.txt").write_bytes(b"nothing\n")
+
+        # (description, args, input_bytes_or_None)
+        cases: list[tuple[str, list[str], bytes | None]] = [
+            ("basic BRE", ["foo"], b"foo\nbar\nfood\n"),
+            ("-E ERE", ["-E", "f(o+)d"], b"foo\nfood\nfod\n"),
+            ("-F fixed", ["-F", "f.o"], b"f.o\nfoo\n"),
+            ("-i ignore case", ["-i", "foo"], b"foo\nFOO\nbar\n"),
+            ("-v invert", ["-v", "foo"], b"foo\nbar\nfood\n"),
+            ("-n line numbers", ["-n", "foo"], b"foo\nbar\nfoo\n"),
+            ("-c count", ["-c", "foo"], b"foo\nbar\nfoo\n"),
+            ("-l files with matches", ["-l", "foo", str(f_alpha), str(f_beta)]),
+            ("-L files without match", ["-L", "zzz", str(f_alpha), str(f_no_match)]),
+            ("-H with filename", ["-H", "foo", str(f_alpha)]),
+            ("-h no filename", ["-h", "foo", str(f_alpha), str(f_beta)]),
+            ("-o only matching", ["-o", "o", str(f_alpha)]),
+            ("-o -n only matching numbered", ["-on", "o", str(f_alpha)]),
+            ("-q quiet match", ["-q", "foo", str(f_alpha)]),
+            ("-q quiet no match", ["-q", "zzz", str(f_alpha)]),
+            ("-w word regexp", ["-w", "foo"], b"foo\nfoobar\nbar foo baz\n"),
+            ("-x line regexp", ["-x", "foo"], b"foo\nfoo bar\n"),
+            ("-m 2 max count", ["-m", "2", "foo"], b"foo\nfoo\nfoo\nfoo\n"),
+            ("multiple -e patterns", ["-e", "foo", "-e", "qux", str(f_alpha), str(f_beta)]),
+            ("combined -ni", ["-ni", "foo"], b"foo\nFOO\nbar\n"),
+            ("combined -Fvc", ["-Fvc", "foo", str(f_alpha), str(f_beta)]),
+            ("combined -cH", ["-cH", "foo", str(f_alpha), str(f_beta)]),
+            ("combined -ePAT", ["-nefoo", str(f_alpha)]),
+            ("combined -m1", ["-m1", "foo", str(f_long)]),
+            ("stdin piping", ["foo"], b"foo\nbar\n"),
+            ("multi-file prefixing", ["foo", str(f_alpha), str(f_beta)]),
+            ("recursive -r", ["-r", "needle", str(rec_dir)]),
+            ("recursive -rl", ["-rl", "needle", str(rec_dir)]),
+            ("-A 1 -B 1 context", ["-A", "1", "-B", "1", "c", str(f_ctx)]),
+            ("-C 1 context", ["-C", "1", "c", str(f_ctx)]),
+            ("-C 1 -n context numbered", ["-C", "1", "-n", "c", str(f_ctx)]),
+            ("-C 1 multiple groups", ["-C", "1", "-e", "a", "-e", "g", str(f_groups)]),
+            ("-C 1 multi-file context", ["-C", "1", "-n", "b", str(f_ctx), str(f_groups)]),
+            ("no-match exit 1", ["zzz", str(f_no_match)]),
+            ("missing-file exit 2", ["foo", str(tmp / "does_not_exist.txt")]),
+            ("missing-file -s silent", ["-s", "foo", str(tmp / "does_not_exist.txt")]),
+            (
+                "missing-file continues",
+                ["foo", str(tmp / "does_not_exist.txt"), str(f_alpha)],
+            ),
+            ("invalid-regex exit 2", ["[", str(f_alpha)]),
+            ("invalid-regex ERE exit 2", ["-E", "(", str(f_alpha)]),
+            ("-- end of options", ["--", "-foo", str(f_dash)]),
+            ("--extended-regexp", ["--extended-regexp", "f(o+)d", str(f_alpha)]),
+            ("--fixed-strings", ["--fixed-strings", "f.o", str(f_alpha)]),
+            ("--ignore-case", ["--ignore-case", "FOO", str(f_alpha)]),
+            ("--invert-match", ["--invert-match", "foo", str(f_alpha)]),
+            ("--line-number", ["--line-number", "foo", str(f_alpha)]),
+            ("--count", ["--count", "foo", str(f_alpha)]),
+            ("--files-with-matches", ["--files-with-matches", "foo", str(f_alpha)]),
+            ("--files-without-match", ["--files-without-match", "zzz", str(f_no_match)]),
+            ("--with-filename", ["--with-filename", "foo", str(f_alpha)]),
+            (
+                "--no-filename",
+                ["--no-filename", "foo", str(f_alpha), str(f_beta)],
+            ),
+            ("--only-matching", ["--only-matching", "o", str(f_alpha)]),
+            ("--quiet", ["--quiet", "foo", str(f_alpha)]),
+            ("--silent", ["--silent", "zzz", str(f_alpha)]),
+            ("--word-regexp", ["--word-regexp", "foo", str(f_alpha)]),
+            ("--line-regexp", ["--line-regexp", "foo", str(f_alpha)]),
+            ("--recursive", ["--recursive", "needle", str(rec_dir)]),
+            (
+                "--no-messages",
+                ["--no-messages", "foo", str(tmp / "does_not_exist.txt")],
+            ),
+            ("--max-count=2", ["--max-count=2", "foo", str(f_long)]),
+            ("stdin dash filename", ["foo", "-"], b"foo\nbar\n"),
+            ("stdin -H label", ["-H", "foo"], b"foo\n"),
+            ("no trailing newline", ["foo", str(f_no_nl)]),
+        ]
+
+        for case in cases:
+            desc, args = case[0], case[1]
+            input_bytes = case[2] if len(case) > 2 else None
+            g = run([GREP, *args], input_bytes=input_bytes)
+            u = run([str(bin_path), *args], input_bytes=input_bytes)
+            ok = (
+                g.returncode == u.returncode
+                and g.stdout == u.stdout
+                and bool(g.stderr) == bool(u.stderr)
+            )
+            if not ok:
+                print(f"FAIL: {desc}", file=sys.stderr)
+                print(f"  args: {args!r}", file=sys.stderr)
+                print(f"  grep  rc={g.returncode} stdout={g.stdout!r} stderr={g.stderr!r}", file=sys.stderr)
+                print(f"  ultra rc={u.returncode} stdout={u.stdout!r} stderr={u.stderr!r}", file=sys.stderr)
+                return 1
+
+        # Color semantics per spec (BSD grep adds extra EL sequences, so check
+        # the exact requested wrap bytes directly rather than diffing it).
+        color_cases = [
+            (
+                ["--color=always", "foo"],
+                b"foo bar foo\n",
+                b"\x1b[01;31mfoo\x1b[m bar \x1b[01;31mfoo\x1b[m\n",
+            ),
+            (
+                ["--color=always", "-o", "o"],
+                b"foo\n",
+                b"\x1b[01;31mo\x1b[m\n\x1b[01;31mo\x1b[m\n",
+            ),
+            (["--color=never", "foo"], b"foo\n", b"foo\n"),
+            (["--color=auto", "foo"], b"foo\n", b"foo\n"),
+        ]
+        for args, inp, expected in color_cases:
+            u = run([str(bin_path), *args], input_bytes=inp)
+            if u.returncode != 0 or u.stdout != expected or u.stderr:
+                print(f"FAIL: color {args!r}", file=sys.stderr)
+                print(f"  expected={expected!r}", file=sys.stderr)
+                print(
+                    f"  ultra rc={u.returncode} stdout={u.stdout!r} stderr={u.stderr!r}",
+                    file=sys.stderr,
+                )
+                return 1
+
+        # Explicit error message contract for missing files.
+        missing = run([str(bin_path), "foo", str(tmp / "does_not_exist.txt")])
+        expected_err = f"ultragrep: {tmp / 'does_not_exist.txt'}: No such file or directory\n".encode()
+        if missing.returncode != 2 or missing.stderr != expected_err:
+            print("FAIL: missing-file stderr message", file=sys.stderr)
+            print(
+                f"  rc={missing.returncode} stderr={missing.stderr!r}",
+                file=sys.stderr,
+            )
+            return 1
+
+        print(f"ran {len(cases)} differential + {len(color_cases)} color + error message checks")
+        print("ultragrep differential e2e passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

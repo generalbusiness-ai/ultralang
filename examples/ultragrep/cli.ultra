@@ -1,0 +1,1365 @@
+# UltraGrep CLI, recursive walker, line reader and output formatter.
+# Owned by Agent F. Calls the matcher contract in matcher.ultra.
+
+extern "/usr/lib/libSystem.B.dylib"
+ext c_strcmp = strcmp (a:ptr, b:ptr) -> i32
+ext c_strncmp = strncmp (a:ptr, b:ptr, n:i64) -> i32
+
+# ---------------------------------------------------------------------------
+# Small output / error helpers
+# ---------------------------------------------------------------------------
+
+io ug_err_noent (ptr, len)
+c_write 2 "ultragrep: " 11
+c_write 2 ptr len
+s = c_strlen ": No such file or directory\n"
+c_write 2 ": No such file or directory\n" s
+id 0
+
+io ug_err_isdir (ptr, len)
+c_write 2 "ultragrep: " 11
+c_write 2 ptr len
+s = c_strlen ": Is a directory\n"
+c_write 2 ": Is a directory\n" s
+id 0
+
+io ug_err_invalid_regex ()
+s = c_strlen "ultragrep: invalid regular expression\n"
+c_write 2 "ultragrep: invalid regular expression\n" s
+id 0
+
+io ug_err_invalid_option ()
+s = c_strlen "ultragrep: invalid option or missing option argument\n"
+c_write 2 "ultragrep: invalid option or missing option argument\n" s
+id 0
+
+io ug_err_missing_pattern ()
+s = c_strlen "ultragrep: missing pattern\n"
+c_write 2 "ultragrep: missing pattern\n" s
+id 0
+
+io ug_write_name (name_ptr, name_len)
+if eq name_ptr 0
+  s = c_strlen "(standard input)"
+  c_write 1 "(standard input)" s
+else
+  c_write 1 name_ptr name_len
+end
+id 0
+
+io ug_write_num (fd, n)
+buf = buf_alloc 32
+if eq n 0
+  buf_set_u8 buf 0 '0'
+  c_write fd buf 1
+  id 0
+else
+  neg = lt n 0
+  v = n
+  if eq neg 1
+    v = neg n
+  end
+  pos = 31
+  while gt v 0
+    d = mod v 10
+    pos = sub pos 1
+    ch = add d '0'
+    buf_set_u8 buf pos ch
+    v = divz v 10
+  end
+  if eq neg 1
+    pos = sub pos 1
+    buf_set_u8 buf pos '-'
+  end
+  len = sub 31 pos
+  p = add buf pos
+  c_write fd p len
+  id 0
+end
+
+io ug_write_match_prefix (show_name, name_ptr, name_len, line_num, ln)
+if eq show_name 1
+  io_call ug_write_name name_ptr name_len
+  c_write 1 ":" 1
+end
+if eq line_num 1
+  io_call ug_write_num 1 ln
+  c_write 1 ":" 1
+end
+id 0
+
+io ug_write_context_prefix (show_name, name_ptr, name_len, line_num, ln)
+if eq show_name 1
+  io_call ug_write_name name_ptr name_len
+  c_write 1 "-" 1
+end
+if eq line_num 1
+  io_call ug_write_num 1 ln
+  c_write 1 "-" 1
+end
+id 0
+
+# Emit one output line in context mode, managing group separators and
+# suppressing lines already printed. Returns the new last_printed line number.
+io ug_emit_ctx_line (cfg, show_name, name_ptr, name_len, line_num, line_no, ptr, len, last_printed, is_match)
+if gt line_no last_printed
+  ctx_any = ptr_read_i64 cfg 216
+  if eq last_printed 0
+    if ne ctx_any 0
+      c_write 1 "--\n" 3
+    end
+  else
+    expected = add last_printed 1
+    if gt line_no expected
+      c_write 1 "--\n" 3
+    end
+  end
+  if eq is_match 1
+    io_call ug_write_match_prefix show_name name_ptr name_len line_num line_no
+  else
+    io_call ug_write_context_prefix show_name name_ptr name_len line_num line_no
+  end
+  c_write 1 ptr len
+  c_write 1 "\n" 1
+  ptr_write_i64 cfg 216 1
+  id line_no
+else
+  id last_printed
+end
+
+# ---------------------------------------------------------------------------
+# Numeric / argument helpers
+# ---------------------------------------------------------------------------
+
+io ug_parse_int (ptr, len)
+if le len 0
+  id -1
+else
+  i = 0
+  v = 0
+  ok = 1
+  while lt i len
+    c = ptr_read_u8 ptr i
+    if lt c '0'
+      ok = 0
+    elif gt c '9'
+      ok = 0
+    else
+      d = sub c '0'
+      v10 = mul v 10
+      v = add v10 d
+    end
+    i = add i 1
+  end
+  if eq ok 0
+    id -1
+  else
+    id v
+  end
+end
+
+io ug_add_pattern (cfg, p, l)
+count = ptr_read_i64 cfg 160
+ptrs = ptr_read_i64 cfg 168
+lens = ptr_read_i64 cfg 176
+off = mul count 8
+ptr_write_i64 ptrs off p
+ptr_write_i64 lens off l
+ncount = add count 1
+ptr_write_i64 cfg 160 ncount
+ptr_write_i64 cfg 272 1
+id 0
+
+io ug_add_pos (cfg, p, l)
+count = ptr_read_i64 cfg 232
+ptrs = ptr_read_i64 cfg 240
+lens = ptr_read_i64 cfg 248
+off = mul count 8
+ptr_write_i64 ptrs off p
+ptr_write_i64 lens off l
+ncount = add count 1
+ptr_write_i64 cfg 232 ncount
+id 0
+
+io ug_take_num_arg (cfg, p, l, j, i, n, f1, f2)
+j1 = add j 1
+rem = sub l j1
+if gt rem 0
+  vp = add p j1
+  vlen = rem
+  val = io_call ug_parse_int vp vlen
+  if lt val 0
+    id -1
+  else
+    ptr_write_i64 cfg f1 val
+    ptr_write_i64 cfg f2 val
+    id i
+  end
+else
+  ni = add i 1
+  if ge ni n
+    id -1
+  else
+    vp = arg_ptr ni
+    vlen = arg_len ni
+    val = io_call ug_parse_int vp vlen
+    if lt val 0
+      id -1
+    else
+      ptr_write_i64 cfg f1 val
+      ptr_write_i64 cfg f2 val
+      id ni
+    end
+  end
+end
+
+io ug_parse_short (cfg, p, l, i, n)
+j = 1
+next_i = i
+keep = 1
+while eq keep 1
+  if ge j l
+    keep = 0
+  else
+    ch = ptr_read_u8 p j
+    if eq ch 'E'
+      ptr_write_i64 cfg 0 1
+      j = add j 1
+    elif eq ch 'F'
+      ptr_write_i64 cfg 8 1
+      j = add j 1
+    elif eq ch 'i'
+      ptr_write_i64 cfg 16 1
+      j = add j 1
+    elif eq ch 'v'
+      ptr_write_i64 cfg 24 1
+      j = add j 1
+    elif eq ch 'n'
+      ptr_write_i64 cfg 32 1
+      j = add j 1
+    elif eq ch 'c'
+      ptr_write_i64 cfg 40 1
+      j = add j 1
+    elif eq ch 'l'
+      ptr_write_i64 cfg 48 1
+      j = add j 1
+    elif eq ch 'L'
+      ptr_write_i64 cfg 56 1
+      j = add j 1
+    elif eq ch 'H'
+      ptr_write_i64 cfg 64 1
+      j = add j 1
+    elif eq ch 'h'
+      ptr_write_i64 cfg 64 2
+      j = add j 1
+    elif eq ch 'o'
+      ptr_write_i64 cfg 72 1
+      j = add j 1
+    elif eq ch 'q'
+      ptr_write_i64 cfg 80 1
+      j = add j 1
+    elif eq ch 'w'
+      ptr_write_i64 cfg 88 1
+      j = add j 1
+    elif eq ch 'x'
+      ptr_write_i64 cfg 96 1
+      j = add j 1
+    elif eq ch 'r'
+      ptr_write_i64 cfg 104 1
+      j = add j 1
+    elif eq ch 'R'
+      ptr_write_i64 cfg 104 1
+      j = add j 1
+    elif eq ch 's'
+      ptr_write_i64 cfg 112 1
+      j = add j 1
+    elif eq ch 'e'
+      j1 = add j 1
+      rem = sub l j1
+      if gt rem 0
+        rp = add p j1
+        io_call ug_add_pattern cfg rp rem
+        j = l
+        keep = 0
+      else
+        ni = add i 1
+        if ge ni n
+          next_i = -1
+          j = l
+          keep = 0
+        else
+          np = arg_ptr ni
+          nl = arg_len ni
+          io_call ug_add_pattern cfg np nl
+          next_i = ni
+          j = l
+          keep = 0
+        end
+      end
+    elif eq ch 'm'
+      ni = io_call ug_take_num_arg cfg p l j i n 136 136
+      if lt ni 0
+        next_i = -1
+      else
+        next_i = ni
+      end
+      j = l
+      keep = 0
+    elif eq ch 'A'
+      ni = io_call ug_take_num_arg cfg p l j i n 144 144
+      if lt ni 0
+        next_i = -1
+      else
+        next_i = ni
+      end
+      j = l
+      keep = 0
+    elif eq ch 'B'
+      ni = io_call ug_take_num_arg cfg p l j i n 152 152
+      if lt ni 0
+        next_i = -1
+      else
+        next_i = ni
+      end
+      j = l
+      keep = 0
+    elif eq ch 'C'
+      ni = io_call ug_take_num_arg cfg p l j i n 144 152
+      if lt ni 0
+        next_i = -1
+      else
+        next_i = ni
+      end
+      j = l
+      keep = 0
+    else
+      next_i = -1
+      j = l
+      keep = 0
+    end
+  end
+end
+id next_i
+
+io ug_parse_long (cfg, p, l, i, n)
+ni = i
+matched = 0
+
+c = c_strcmp p "--extended-regexp"
+if eq c 0
+  ptr_write_i64 cfg 0 1
+  matched = 1
+end
+if eq matched 0
+  c = c_strcmp p "--fixed-strings"
+  if eq c 0
+    ptr_write_i64 cfg 8 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--ignore-case"
+  if eq c 0
+    ptr_write_i64 cfg 16 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--invert-match"
+  if eq c 0
+    ptr_write_i64 cfg 24 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--line-number"
+  if eq c 0
+    ptr_write_i64 cfg 32 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--count"
+  if eq c 0
+    ptr_write_i64 cfg 40 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--files-with-matches"
+  if eq c 0
+    ptr_write_i64 cfg 48 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--files-without-match"
+  if eq c 0
+    ptr_write_i64 cfg 56 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--with-filename"
+  if eq c 0
+    ptr_write_i64 cfg 64 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--no-filename"
+  if eq c 0
+    ptr_write_i64 cfg 64 2
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--only-matching"
+  if eq c 0
+    ptr_write_i64 cfg 72 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--quiet"
+  if eq c 0
+    ptr_write_i64 cfg 80 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--silent"
+  if eq c 0
+    ptr_write_i64 cfg 80 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--word-regexp"
+  if eq c 0
+    ptr_write_i64 cfg 88 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--line-regexp"
+  if eq c 0
+    ptr_write_i64 cfg 96 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--recursive"
+  if eq c 0
+    ptr_write_i64 cfg 104 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--no-messages"
+  if eq c 0
+    ptr_write_i64 cfg 112 1
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--color"
+  if eq c 0
+    ptr_write_i64 cfg 120 2
+    matched = 1
+  end
+end
+if eq matched 0
+  c = c_strncmp p "--color=" 8
+  if eq c 0
+    vp = add p 8
+    a = c_strcmp vp "always"
+    if eq a 0
+      ptr_write_i64 cfg 120 1
+      matched = 1
+    else
+      b = c_strcmp vp "never"
+      if eq b 0
+        ptr_write_i64 cfg 120 0
+        matched = 1
+      else
+        d = c_strcmp vp "auto"
+        if eq d 0
+          ptr_write_i64 cfg 120 2
+          matched = 1
+        end
+      end
+    end
+  end
+end
+if eq matched 0
+  c = c_strncmp p "--max-count=" 12
+  if eq c 0
+    vp = add p 12
+    vlen = sub l 12
+    val = io_call ug_parse_int vp vlen
+    if ge val 0
+      ptr_write_i64 cfg 136 val
+      matched = 1
+    end
+  end
+end
+if eq matched 0
+  c = c_strcmp p "--max-count"
+  if eq c 0
+    nxt = add i 1
+    if lt nxt n
+      vp = arg_ptr nxt
+      vlen = arg_len nxt
+      val = io_call ug_parse_int vp vlen
+      if ge val 0
+        ptr_write_i64 cfg 136 val
+        ni = nxt
+        matched = 1
+      end
+    end
+  end
+end
+if eq matched 0
+  ni = -1
+end
+id ni
+
+# ---------------------------------------------------------------------------
+# Buffered line reader (chunked, arbitrary-length lines, NUL terminated)
+# Layout of reader struct (80 bytes):
+#   0 src, 8 is_fp, 16 chunk, 24 chunk_len, 32 chunk_pos, 40 eof,
+#   48 line_ptr, 56 line_len, 64 line_cap, 72 reserved
+# ---------------------------------------------------------------------------
+
+io ug_reader_new (src, is_fp)
+rd = c_malloc 96
+ptr_write_i64 rd 0 src
+ptr_write_i64 rd 8 is_fp
+chunk = c_malloc 65536
+ptr_write_i64 rd 16 chunk
+ptr_write_i64 rd 24 0
+ptr_write_i64 rd 32 0
+ptr_write_i64 rd 40 0
+line = c_malloc 256
+ptr_write_i64 rd 48 line
+ptr_write_i64 rd 56 0
+ptr_write_i64 rd 64 256
+ptr_write_i64 rd 72 0
+id rd
+
+io ug_reader_free (rd)
+chunk = ptr_read_i64 rd 16
+line = ptr_read_i64 rd 48
+c_free chunk
+c_free line
+c_free rd
+id 0
+
+io ug_reader_next (rd)
+src = ptr_read_i64 rd 0
+is_fp = ptr_read_i64 rd 8
+chunk = ptr_read_i64 rd 16
+line = ptr_read_i64 rd 48
+llen = 0
+any = 0
+done = 0
+while eq done 0
+  clen = ptr_read_i64 rd 24
+  cpos = ptr_read_i64 rd 32
+  if ge cpos clen
+    if eq is_fp 1
+      got = c_fread chunk 1 65536 src
+    else
+      got = c_read src chunk 65536
+    end
+    if le got 0
+      ptr_write_i64 rd 40 1
+      done = 1
+    else
+      ptr_write_i64 rd 24 got
+      ptr_write_i64 rd 32 0
+    end
+  else
+    ch = ptr_read_u8 chunk cpos
+    cpos = add cpos 1
+    ptr_write_i64 rd 32 cpos
+    any = 1
+    if eq ch '\n'
+      done = 1
+    else
+      cap = ptr_read_i64 rd 64
+      if ge llen cap
+        ncap = mul cap 2
+        nline = c_realloc line ncap
+        line = nline
+        ptr_write_i64 rd 48 line
+        ptr_write_i64 rd 64 ncap
+      end
+      ptr_write_u8 line llen ch
+      llen = add llen 1
+    end
+  end
+end
+if eq any 0
+  id -1
+else
+  cap = ptr_read_i64 rd 64
+  if ge llen cap
+    ncap = mul cap 2
+    nline = c_realloc line ncap
+    line = nline
+    ptr_write_i64 rd 48 line
+    ptr_write_i64 rd 64 ncap
+  end
+  ptr_write_u8 line llen 0
+  ptr_write_i64 rd 56 llen
+  id llen
+end
+
+# ---------------------------------------------------------------------------
+# Path joining and recursive directory traversal
+# ---------------------------------------------------------------------------
+
+io ug_join_path (pp, pl, np, nl)
+addslash = 1
+if gt pl 0
+  loff = sub pl 1
+  last = ptr_read_u8 pp loff
+  if eq last '/'
+    addslash = 0
+  end
+end
+clen = add pl addslash
+clen = add clen nl
+sz = add clen 1
+p = c_malloc sz
+c_memcpy p pp pl
+off = pl
+if eq addslash 1
+  ptr_write_u8 p off '/'
+  off = add off 1
+end
+dst = add p off
+c_memcpy dst np nl
+endoff = add off nl
+ptr_write_u8 p endoff 0
+id p
+
+io ug_walk_dir (cfg, path_ptr, path_len)
+no_messages = ptr_read_i64 cfg 112
+dir = c_opendir path_ptr
+if eq dir 0
+  if eq no_messages 0
+    io_call ug_err_noent path_ptr path_len
+  end
+  ptr_write_i64 cfg 200 1
+  step SET_ERROR
+  id 0
+else
+  done = 0
+  while eq done 0
+    ent = c_readdir dir
+    if eq ent 0
+      done = 1
+    else
+      rawlen = ptr_read_i32 ent 18
+      nlen = and rawlen 0xFFFF
+      name_ptr = add ent 21
+      skip = 0
+      if eq nlen 1
+        b0 = ptr_read_u8 name_ptr 0
+        if eq b0 '.'
+          skip = 1
+        end
+      end
+      if eq nlen 2
+        b0 = ptr_read_u8 name_ptr 0
+        b1 = ptr_read_u8 name_ptr 1
+        if eq b0 '.'
+          if eq b1 '.'
+            skip = 1
+          end
+        end
+      end
+      if eq skip 0
+        addslash = 1
+        if gt path_len 0
+          loff = sub path_len 1
+          lastp = ptr_read_u8 path_ptr loff
+          if eq lastp '/'
+            addslash = 0
+          end
+        end
+        clen = add path_len addslash
+        clen = add clen nlen
+        child = io_call ug_join_path path_ptr path_len name_ptr nlen
+        io_call ug_process_file cfg child clen 0
+        c_free child
+      end
+    end
+  end
+  c_closedir dir
+  id 0
+end
+
+# ---------------------------------------------------------------------------
+# File / stream processing
+# ---------------------------------------------------------------------------
+
+io ug_process_file (cfg, path_ptr, path_len, is_stdin)
+recursive = ptr_read_i64 cfg 104
+no_messages = ptr_read_i64 cfg 112
+with_mode = ptr_read_i64 cfg 64
+files_count = ptr_read_i64 cfg 232
+file_start = ptr_read_i64 cfg 256
+nfiles = sub files_count file_start
+show = 0
+if eq with_mode 1
+  show = 1
+elif eq with_mode 2
+  show = 0
+else
+  if eq recursive 1
+    show = 1
+  elif gt nfiles 1
+    show = 1
+  else
+    show = 0
+  end
+end
+if eq is_stdin 1
+  rd = io_call ug_reader_new 0 0
+  io_call ug_process_stream cfg rd 0 0 show
+  io_call ug_reader_free rd
+  id 0
+else
+  st = buf_alloc 144
+  src = c_stat path_ptr st
+  if ne src 0
+    if eq no_messages 0
+      io_call ug_err_noent path_ptr path_len
+    end
+    ptr_write_i64 cfg 200 1
+    step SET_ERROR
+    id 0
+  else
+    mode = ptr_read_i32 st 4
+    fmt = and mode 0xF000
+    if eq fmt 0x4000
+      if eq recursive 1
+        io_call ug_walk_dir cfg path_ptr path_len
+      else
+        if eq no_messages 0
+          io_call ug_err_isdir path_ptr path_len
+        end
+        ptr_write_i64 cfg 200 1
+        step SET_ERROR
+      end
+      id 0
+    else
+      fp = c_fopen path_ptr "rb"
+      if eq fp 0
+        if eq no_messages 0
+          io_call ug_err_noent path_ptr path_len
+        end
+        ptr_write_i64 cfg 200 1
+        step SET_ERROR
+        id 0
+      else
+        rd = io_call ug_reader_new fp 1
+        io_call ug_process_stream cfg rd path_ptr path_len show
+        io_call ug_reader_free rd
+        c_fclose fp
+        id 0
+      end
+    end
+  end
+end
+
+io ug_process_stream (cfg, rd, name_ptr, name_len, show_name)
+is_fixed = ptr_read_i64 cfg 8
+is_icase = ptr_read_i64 cfg 16
+invert = ptr_read_i64 cfg 24
+line_num = ptr_read_i64 cfg 32
+count_mode = ptr_read_i64 cfg 40
+list_match = ptr_read_i64 cfg 48
+list_nomatch = ptr_read_i64 cfg 56
+only_matching = ptr_read_i64 cfg 72
+quiet = ptr_read_i64 cfg 80
+word = ptr_read_i64 cfg 88
+line_x = ptr_read_i64 cfg 96
+color_eff = ptr_read_i64 cfg 128
+max_count = ptr_read_i64 cfg 136
+after_ctx = ptr_read_i64 cfg 144
+before_ctx = ptr_read_i64 cfg 152
+num_pats = ptr_read_i64 cfg 160
+pat_ptrs = ptr_read_i64 cfg 168
+pat_lens = ptr_read_i64 cfg 176
+pregs = ptr_read_i64 cfg 184
+
+ln = 0
+matched_lines = 0
+last_printed = 0
+pending_after = 0
+stopping = 0
+ctx_mode = 0
+if gt after_ctx 0
+  ctx_mode = 1
+end
+if gt before_ctx 0
+  ctx_mode = 1
+end
+
+span = buf_alloc 16
+cstart = buf_alloc 8
+buf_set_u8 cstart 0 0x1b
+buf_set_u8 cstart 1 '['
+buf_set_u8 cstart 2 '0'
+buf_set_u8 cstart 3 '1'
+buf_set_u8 cstart 4 ';'
+buf_set_u8 cstart 5 '3'
+buf_set_u8 cstart 6 '1'
+buf_set_u8 cstart 7 'm'
+cend = buf_alloc 3
+buf_set_u8 cend 0 0x1b
+buf_set_u8 cend 1 '['
+buf_set_u8 cend 2 'm'
+
+hist_ptrs = 0
+hist_lens = 0
+hcount = 0
+hpos = 0
+if gt before_ctx 0
+  hbytes = mul before_ctx 8
+  hist_ptrs = c_malloc hbytes
+  hist_lens = c_malloc hbytes
+  for_range hi 0 before_ctx
+    hoff = mul hi 8
+    ptr_write_i64 hist_ptrs hoff 0
+    ptr_write_i64 hist_lens hoff 0
+  end
+end
+
+done = 0
+while eq done 0
+  llen = io_call ug_reader_next rd
+  if lt llen 0
+    done = 1
+  else
+    ln = add ln 1
+    line_ptr = ptr_read_i64 rd 48
+    if eq stopping 1
+      if eq ctx_mode 1
+        if eq only_matching 0
+          if eq count_mode 0
+            if eq list_match 0
+              if eq list_nomatch 0
+                if eq quiet 0
+                  if gt pending_after 0
+                    last_printed = io_call ug_emit_ctx_line cfg show_name name_ptr name_len line_num ln line_ptr llen last_printed 0
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      pending_after = sub pending_after 1
+      if le pending_after 0
+        done = 1
+      end
+    else
+      ret = io_call ug_match_line_any line_ptr llen 0 num_pats pat_ptrs pat_lens pregs is_fixed is_icase word line_x span
+      selected = 0
+      if ne ret 0
+        if eq invert 0
+          selected = 1
+        end
+      else
+        if eq invert 1
+          selected = 1
+        end
+      end
+      if eq selected 1
+        matched_lines = add matched_lines 1
+        if eq quiet 1
+          c_exit 0
+        end
+        if eq list_match 1
+          io_call ug_write_name name_ptr name_len
+          c_write 1 "\n" 1
+          done = 1
+        elif eq only_matching 1
+          if eq invert 1
+            io_call ug_write_match_prefix show_name name_ptr name_len line_num ln
+            c_write 1 line_ptr llen
+            c_write 1 "\n" 1
+          else
+            start = 0
+            keep = 1
+            while eq keep 1
+              if ge start llen
+                keep = 0
+              else
+                r = io_call ug_match_line_any line_ptr llen start num_pats pat_ptrs pat_lens pregs is_fixed is_icase word line_x span
+                if eq r 0
+                  keep = 0
+                else
+                  so = ptr_read_i64 span 0
+                  eo = ptr_read_i64 span 8
+                  if le eo so
+                    start = add so 1
+                  else
+                    io_call ug_write_match_prefix show_name name_ptr name_len line_num ln
+                    if eq color_eff 1
+                      c_write 1 cstart 8
+                    end
+                    mptr = add line_ptr so
+                    mlen = sub eo so
+                    c_write 1 mptr mlen
+                    if eq color_eff 1
+                      c_write 1 cend 3
+                    end
+                    c_write 1 "\n" 1
+                    start = eo
+                  end
+                end
+              end
+            end
+          end
+          if ge max_count 0
+            nxt = add matched_lines 1
+            if ge matched_lines max_count
+              done = 1
+            end
+          end
+        elif eq list_nomatch 1
+          done = 1
+        elif eq count_mode 1
+          if ge max_count 0
+            if ge matched_lines max_count
+              done = 1
+            end
+          end
+        else
+          # Normal matching line output
+          if eq ctx_mode 1
+            if gt before_ctx 0
+              j = 0
+              while lt j hcount
+                hbase = add hpos before_ctx
+                hbase = sub hbase hcount
+                idx = add hbase j
+                slot = mod idx before_ctx
+                hoff = mul slot 8
+                hptr = ptr_read_i64 hist_ptrs hoff
+                hlen = ptr_read_i64 hist_lens hoff
+                hline_no = sub ln hcount
+                hline_no = add hline_no j
+                if gt hline_no last_printed
+                  last_printed = io_call ug_emit_ctx_line cfg show_name name_ptr name_len line_num hline_no hptr hlen last_printed 0
+                end
+                j = add j 1
+              end
+            end
+            last_printed = io_call ug_emit_ctx_line cfg show_name name_ptr name_len line_num ln line_ptr llen last_printed 1
+          else
+            if eq only_matching 0
+              io_call ug_write_match_prefix show_name name_ptr name_len line_num ln
+              if eq color_eff 1
+                if eq invert 0
+                  prev = 0
+                  start = 0
+                  keep = 1
+                  while eq keep 1
+                    if ge start llen
+                      keep = 0
+                    else
+                      r = io_call ug_match_line_any line_ptr llen start num_pats pat_ptrs pat_lens pregs is_fixed is_icase word line_x span
+                      if eq r 0
+                        keep = 0
+                      else
+                        so = ptr_read_i64 span 0
+                        eo = ptr_read_i64 span 8
+                        if le eo so
+                          start = add so 1
+                        else
+                          if gt so prev
+                            seglen = sub so prev
+                            segptr = add line_ptr prev
+                            c_write 1 segptr seglen
+                          end
+                          c_write 1 cstart 8
+                          mptr = add line_ptr so
+                          mlen = sub eo so
+                          c_write 1 mptr mlen
+                          c_write 1 cend 3
+                          prev = eo
+                          start = eo
+                        end
+                      end
+                    end
+                  end
+                  if gt llen prev
+                    seglen = sub llen prev
+                    segptr = add line_ptr prev
+                    c_write 1 segptr seglen
+                  end
+                else
+                  c_write 1 line_ptr llen
+                end
+              else
+                c_write 1 line_ptr llen
+              end
+              c_write 1 "\n" 1
+            end
+          end
+          if eq after_ctx 1
+            pending_after = after_ctx
+          elif gt after_ctx 0
+            pending_after = after_ctx
+          end
+          if ge max_count 0
+            if ge matched_lines max_count
+              if eq ctx_mode 1
+                if gt after_ctx 0
+                  if eq only_matching 0
+                    if eq count_mode 0
+                      if eq list_match 0
+                        if eq list_nomatch 0
+                          if eq quiet 0
+                            stopping = 1
+                          else
+                            done = 1
+                          end
+                        else
+                          done = 1
+                        end
+                      else
+                        done = 1
+                      end
+                    else
+                      done = 1
+                    end
+                  else
+                    done = 1
+                  end
+                else
+                  done = 1
+                end
+              else
+                done = 1
+              end
+            end
+          end
+        end
+      else
+        # Not selected
+        if eq stopping 1
+          if eq ctx_mode 1
+            if eq only_matching 0
+              if eq count_mode 0
+                if eq list_match 0
+                  if eq list_nomatch 0
+                    if eq quiet 0
+                      if gt pending_after 0
+                        last_printed = io_call ug_emit_ctx_line cfg show_name name_ptr name_len line_num ln line_ptr llen last_printed 0
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+          pending_after = sub pending_after 1
+          if le pending_after 0
+            done = 1
+          end
+        else
+          if eq ctx_mode 1
+            if gt pending_after 0
+              if eq only_matching 0
+                if eq count_mode 0
+                  if eq list_match 0
+                    if eq list_nomatch 0
+                      if eq quiet 0
+                        last_printed = io_call ug_emit_ctx_line cfg show_name name_ptr name_len line_num ln line_ptr llen last_printed 0
+                      end
+                    end
+                  end
+                end
+              end
+              pending_after = sub pending_after 1
+            end
+          end
+        end
+      end
+
+      # Push current line into before-context history ring.
+      if eq done 0
+        if gt before_ctx 0
+          hoff = mul hpos 8
+          old = ptr_read_i64 hist_ptrs hoff
+          ncap = add llen 1
+          newp = c_realloc old ncap
+          c_memcpy newp line_ptr llen
+          ptr_write_u8 newp llen 0
+          ptr_write_i64 hist_ptrs hoff newp
+          ptr_write_i64 hist_lens hoff llen
+          hnext = add hpos 1
+          hpos = mod hnext before_ctx
+          if lt hcount before_ctx
+            hcount = add hcount 1
+          end
+        end
+      end
+    end
+  end
+end
+
+# Final per-file actions: -l already printed, -L / -c emit here.
+if eq quiet 0
+  if eq list_match 0
+    if eq list_nomatch 1
+      if eq matched_lines 0
+        io_call ug_write_name name_ptr name_len
+        c_write 1 "\n" 1
+      end
+    elif eq count_mode 1
+      if eq show_name 1
+        io_call ug_write_name name_ptr name_len
+        c_write 1 ":" 1
+      end
+      io_call ug_write_num 1 matched_lines
+      c_write 1 "\n" 1
+    end
+  end
+end
+
+if gt matched_lines 0
+  ptr_write_i64 cfg 192 1
+end
+
+if gt before_ctx 0
+  for_range hi 0 before_ctx
+    hoff = mul hi 8
+    old = ptr_read_i64 hist_ptrs hoff
+    c_free old
+  end
+  c_free hist_ptrs
+  c_free hist_lens
+end
+id 0
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+io ug_cli_main ()
+n = arg_count
+cfg = c_malloc 320
+for_range zi 0 40
+  zoff = mul zi 8
+  ptr_write_i64 cfg zoff 0
+end
+ptr_write_i64 cfg 136 -1
+
+n1 = add n 1
+arrbytes = mul n1 8
+pat_ptrs = c_malloc arrbytes
+pat_lens = c_malloc arrbytes
+pos_ptrs = c_malloc arrbytes
+pos_lens = c_malloc arrbytes
+pregbytes = mul n1 32
+pregs = c_malloc pregbytes
+ptr_write_i64 cfg 168 pat_ptrs
+ptr_write_i64 cfg 176 pat_lens
+ptr_write_i64 cfg 184 pregs
+ptr_write_i64 cfg 240 pos_ptrs
+ptr_write_i64 cfg 248 pos_lens
+
+i = 0
+end_opts = 0
+parse_ok = 1
+while lt i n
+  p = arg_ptr i
+  l = arg_len i
+  if eq end_opts 1
+    io_call ug_add_pos cfg p l
+  else
+    if gt l 0
+      c0 = ptr_read_u8 p 0
+      if ne c0 '-'
+        io_call ug_add_pos cfg p l
+      else
+        if eq l 1
+          io_call ug_add_pos cfg p l
+        else
+          c1 = ptr_read_u8 p 1
+          if eq c1 '-'
+            if eq l 2
+              end_opts = 1
+            else
+              ni = io_call ug_parse_long cfg p l i n
+              if lt ni 0
+                parse_ok = 0
+                break
+              end
+              i = ni
+            end
+          else
+            ni = io_call ug_parse_short cfg p l i n
+            if lt ni 0
+              parse_ok = 0
+              break
+            end
+            i = ni
+          end
+        end
+      end
+    else
+      io_call ug_add_pos cfg p l
+    end
+  end
+  i = add i 1
+end
+
+if eq parse_ok 0
+  io_call ug_err_invalid_option
+  id 2
+else
+  e_used = ptr_read_i64 cfg 272
+  num_pats = ptr_read_i64 cfg 160
+  pos_count = ptr_read_i64 cfg 232
+  if eq e_used 0
+    if le pos_count 0
+      io_call ug_err_missing_pattern
+      id 2
+    else
+      p0 = ptr_read_i64 pos_ptrs 0
+      l0 = ptr_read_i64 pos_lens 0
+      ptr_write_i64 pat_ptrs 0 p0
+      ptr_write_i64 pat_lens 0 l0
+      ptr_write_i64 cfg 160 1
+      ptr_write_i64 cfg 256 1
+      num_pats = 1
+    end
+  else
+    ptr_write_i64 cfg 256 0
+  end
+  if eq num_pats 0
+    io_call ug_err_missing_pattern
+    id 2
+  else
+    is_fixed = ptr_read_i64 cfg 8
+    is_ere = ptr_read_i64 cfg 0
+    is_icase = ptr_read_i64 cfg 16
+    line_x = ptr_read_i64 cfg 96
+    compile_ok = 1
+    j = 0
+    while lt j num_pats
+      joff = mul j 8
+      pp = ptr_read_i64 pat_ptrs joff
+      pl = ptr_read_i64 pat_lens joff
+      poff = mul j 32
+      preg = add pregs poff
+      if eq is_fixed 1
+        ptr_write_i64 preg 0 0
+        ptr_write_i64 preg 8 0
+        ptr_write_i64 preg 16 0
+        ptr_write_i64 preg 24 0
+      else
+        rc = io_call ug_compile_pattern preg pp pl is_ere is_icase line_x
+        if ne rc 0
+          compile_ok = 0
+          k = 0
+          while lt k j
+            koff = mul k 32
+            kpreg = add pregs koff
+            io_call ug_free_pattern kpreg
+            k = add k 1
+          end
+          io_call ug_err_invalid_regex
+          j = num_pats
+        else
+          j = add j 1
+        end
+      end
+      if eq is_fixed 1
+        j = add j 1
+      end
+    end
+    if eq compile_ok 0
+      id 2
+    else
+      cmode = ptr_read_i64 cfg 120
+      color_eff = 0
+      if eq cmode 1
+        color_eff = 1
+      elif eq cmode 2
+        tty = c_isatty 1
+        if ne tty 0
+          color_eff = 1
+        end
+      end
+      ptr_write_i64 cfg 128 color_eff
+
+      files_count = ptr_read_i64 cfg 232
+      file_start = ptr_read_i64 cfg 256
+      nfiles = sub files_count file_start
+      recursive = ptr_read_i64 cfg 104
+      if le nfiles 0
+        if eq recursive 1
+          dp = c_malloc 2
+          ptr_write_u8 dp 0 '.'
+          ptr_write_u8 dp 1 0
+          io_call ug_process_file cfg dp 1 0
+          c_free dp
+        else
+          io_call ug_process_file cfg 0 0 1
+        end
+      else
+        idx = file_start
+        while lt idx files_count
+          off = mul idx 8
+          fp = ptr_read_i64 pos_ptrs off
+          fl = ptr_read_i64 pos_lens off
+          is_stdin = 0
+          if eq fl 1
+            b0 = ptr_read_u8 fp 0
+            if eq b0 '-'
+              is_stdin = 1
+            end
+          end
+          if eq is_stdin 1
+            io_call ug_process_file cfg 0 0 1
+          else
+            io_call ug_process_file cfg fp fl 0
+          end
+          idx = add idx 1
+        end
+      end
+
+      if eq is_fixed 0
+        k = 0
+        while lt k num_pats
+          koff = mul k 32
+          kpreg = add pregs koff
+          io_call ug_free_pattern kpreg
+          k = add k 1
+        end
+      end
+
+      any = ptr_read_i64 cfg 192
+      had_err = ptr_read_i64 cfg 200
+      if ne had_err 0
+        id 2
+      elif ne any 0
+        id 0
+      else
+        id 1
+      end
+    end
+  end
+end
