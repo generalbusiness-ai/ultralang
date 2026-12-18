@@ -27,6 +27,7 @@ enum Section {
     None,
     State(StateSchema),
     Const(String, Vec<i64>),
+    Struct(String, Vec<(String, crate::FieldTy)>),
     Fn(FnDef, HashMap<String, ValRef>),
     Tx(TxDef, HashMap<String, ValRef>),
     Inv(String),
@@ -49,12 +50,21 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             }
             let mut ws = trimmed.split_whitespace();
             let first = ws.next().unwrap_or("");
-            let is_assign = ws.next() == Some("=");
+            let is_assign = matches!(ws.next(), Some("=" | "+=" | "-=" | "*="));
             if *depth == 0
                 && !is_assign
                 && matches!(
                     first,
-                    "end" | "state" | "const" | "fn" | "tx" | "inv" | "io" | "extern" | "ext"
+                    "end"
+                        | "state"
+                        | "const"
+                        | "struct"
+                        | "fn"
+                        | "tx"
+                        | "inv"
+                        | "io"
+                        | "extern"
+                        | "ext"
                 )
             {
                 flush_section(&mut module, &mut section, line_no)?;
@@ -88,6 +98,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             "const" => {
                 flush_section(&mut module, &mut section, line_no)?;
                 parse_const_start(line, line_no, &mut module, &mut section)?;
+            }
+            "struct" => {
+                flush_section(&mut module, &mut section, line_no)?;
+                parse_struct_start(line, line_no, &mut module, &mut section)?;
             }
             "extern" => {
                 flush_section(&mut module, &mut section, line_no)?;
@@ -205,6 +219,14 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                             values: cvals,
                         });
                         section = Section::None;
+                    }
+                }
+                Section::Struct(_, fields) => {
+                    for part in line.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            fields.push(parse_struct_field_spec(p, line_no)?);
+                        }
                     }
                 }
                 Section::Io(_, _, _) => unreachable!("handled above"),
@@ -422,6 +444,16 @@ fn flush_section(
         Section::None => Ok(()),
         Section::State(s) => {
             module.state = Some(s);
+            Ok(())
+        }
+        Section::Struct(name, fields) => {
+            if fields.is_empty() {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("struct `{name}` must declare at least one field"),
+                ));
+            }
+            module.structs.push(build_struct_def(name, fields, line_no)?);
             Ok(())
         }
         Section::Fn(f, _) => {
@@ -1304,6 +1336,123 @@ fn parse_tx_op_inner(
     }
 }
 
+fn parse_struct_field_spec(
+    spec: &str,
+    line_no: usize,
+) -> Result<(String, crate::FieldTy), ParseError> {
+    let (fname, fty) = if let Some((l, r)) = spec.split_once(':') {
+        let ty = match r.trim() {
+            "u8" => crate::FieldTy::U8,
+            "i32" | "u32" => crate::FieldTy::I32,
+            "i64" | "int" | "ptr" => crate::FieldTy::I64,
+            other => {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("unknown struct field type `{other}` (expected u8, i32, or i64)"),
+                ));
+            }
+        };
+        (l.trim(), ty)
+    } else {
+        (spec.trim(), crate::FieldTy::I64)
+    };
+    if fname.is_empty() || !fname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(ParseError::new(
+            line_no,
+            format!("invalid struct field name `{fname}`"),
+        ));
+    }
+    Ok((fname.to_string(), fty))
+}
+
+fn build_struct_def(
+    name: String,
+    raw_fields: Vec<(String, crate::FieldTy)>,
+    line_no: usize,
+) -> Result<crate::StructDef, ParseError> {
+    let mut fields = Vec::with_capacity(raw_fields.len());
+    let mut offset = 0usize;
+    let mut max_align = 1usize;
+    for (fname, ty) in raw_fields {
+        if fields.iter().any(|f: &crate::StructField| f.name == fname) {
+            return Err(ParseError::new(
+                line_no,
+                format!("duplicate field `{fname}` in struct `{name}`"),
+            ));
+        }
+        let align = ty.align();
+        max_align = max_align.max(align);
+        let rem = offset % align;
+        if rem != 0 {
+            offset += align - rem;
+        }
+        fields.push(crate::StructField {
+            name: fname,
+            ty,
+            offset,
+        });
+        offset += ty.size();
+    }
+    let rem = offset % max_align;
+    if rem != 0 {
+        offset += max_align - rem;
+    }
+    Ok(crate::StructDef {
+        name,
+        fields,
+        size: offset.max(1),
+    })
+}
+
+fn parse_struct_start(
+    line: &str,
+    line_no: usize,
+    module: &mut Module,
+    section: &mut Section,
+) -> Result<(), ParseError> {
+    let rest = line
+        .strip_prefix("struct")
+        .ok_or_else(|| ParseError::new(line_no, "expected `struct`"))?
+        .trim();
+    if let Some((name_part, fields_part)) = rest.split_once('(') {
+        let name = name_part.trim();
+        let inner = fields_part
+            .trim()
+            .strip_suffix(')')
+            .ok_or_else(|| ParseError::new(line_no, "struct field list missing `)`"))?
+            .trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(ParseError::new(line_no, format!("invalid struct name `{name}`")));
+        }
+        let mut raw = Vec::new();
+        for part in inner.split(',') {
+            let p = part.trim();
+            if !p.is_empty() {
+                raw.push(parse_struct_field_spec(p, line_no)?);
+            }
+        }
+        if raw.is_empty() {
+            return Err(ParseError::new(
+                line_no,
+                format!("struct `{name}` must declare at least one field"),
+            ));
+        }
+        module
+            .structs
+            .push(build_struct_def(name.to_string(), raw, line_no)?);
+    } else {
+        let name = rest.trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(ParseError::new(
+                line_no,
+                "expected: struct <Name> (f1, f2:i32, ...) or multi-line `struct <Name>`",
+            ));
+        }
+        *section = Section::Struct(name.to_string(), Vec::new());
+    }
+    Ok(())
+}
+
 fn parse_const_start(
     line: &str,
     line_no: usize,
@@ -1417,6 +1566,23 @@ fn parse_inv_kind(p: &[&str], line_no: usize) -> Result<InvKind, ParseError> {
             cmp: parse_cmp(cmp_s, line_no)?,
             bound: parse_i64(bound_s, line_no, "count_bound")?,
         }),
+        ["expr", rest @ ..] if !rest.is_empty() => {
+            let expr_src = rest.join(" ");
+            let mut env: HashMap<String, ValRef> = HashMap::new();
+            let mut ops: Vec<TxOp> = Vec::new();
+            for sub in expand_parens_lines(&expr_src, line_no)? {
+                let slot = ValRef(ops.len() as u16);
+                let (binding, op) = parse_tx_op(&sub, &env, line_no)?;
+                ops.push(op);
+                if let Some(bname) = binding {
+                    env.insert(bname, slot);
+                }
+            }
+            if ops.is_empty() {
+                return Err(ParseError::new(line_no, "empty `inv expr` predicate"));
+            }
+            Ok(InvKind::Expr { ops })
+        }
         _ => Err(ParseError::new(
             line_no,
             format!("invalid invariant predicate `{}`", p.join(" ")),

@@ -1,16 +1,11 @@
-# UltraWC drop-in macOS/POSIX `wc` CLI — idiomatic UltraLang v0.4!
-# Uses infix expressions, unified calls, native `fmt_i64`, and 256KB streaming chunks.
-#
-# Flags/config layout (64-byte heap buffer):
-#   0: -l lines   8: -w words   16: -c bytes   24: -m chars   32: -L max_line   40: mode
-#   mode: 0 = bytes-only, 1 = lines/bytes (SIMD), 2 = lwc (branchless), 3 = full (-m/-L)
+# UltraWC drop-in macOS/POSIX `wc` CLI — idiomatic UltraLang v0.5!
+# Zero manual byte offsets, zero struct malloc/free leaks, typed `WcState`/`WcCfg`, `+=`, `fmt_i64`.
 
 io wc_err_open (ptr, len)
   c_write 2 "wc: " 4
   c_write 2 ptr len
   msg = ": open: No such file or directory\n"
   c_write 2 msg (c_strlen msg)
-  0
 
 io wc_err_opt (ch)
   pre = "wc: illegal option -- "
@@ -20,9 +15,7 @@ io wc_err_opt (ch)
   c_write 2 b 1
   msg = "\nusage: wc [-Lclmw] [file ...]\n"
   c_write 2 msg (c_strlen msg)
-  0
 
-# Write one count right-aligned in a fixed width-8 field using native `fmt_i64`.
 io wc_print_num (n)
   buf = buf_alloc 32
   digits = fmt_i64 n buf 32
@@ -32,35 +25,32 @@ io wc_print_num (n)
     c_write 1 "        " pad
   end
   c_write 1 buf digits
-  0
 
-# Emit one result row in fixed POSIX column order: lines words bytes/chars max_line.
-io wc_emit (res, cfg, label_ptr, label_len)
-  if (ptr_read_i64 cfg 0) != 0
-    wc_print_num (ptr_read_i64 res 0)
+io wc_emit (res:WcState, cfg:WcCfg, label_ptr, label_len)
+  if cfg.do_l != 0
+    wc_print_num res.lines
   end
-  if (ptr_read_i64 cfg 8) != 0
-    wc_print_num (ptr_read_i64 res 8)
+  if cfg.do_w != 0
+    wc_print_num res.words
   end
-  if (ptr_read_i64 cfg 16) != 0
-    wc_print_num (ptr_read_i64 res 16)
+  if cfg.do_c != 0
+    wc_print_num res.bytes
   end
-  if (ptr_read_i64 cfg 24) != 0
-    wc_print_num (ptr_read_i64 res 24)
+  if cfg.do_m != 0
+    wc_print_num res.chars
   end
-  if (ptr_read_i64 cfg 32) != 0
-    wc_print_num (ptr_read_i64 res 32)
+  if cfg.do_L != 0
+    wc_print_num res.max_line
   end
   if label_len > 0
     c_write 1 " " 1
     c_write 1 label_ptr label_len
   end
   c_write 1 "\n" 1
-  0
 
-io wc_dispatch_chunk (chunk, got, st, mode, nl_ptr)
+io wc_dispatch_chunk (chunk, got, st:WcState, mode, nl_ptr)
   if mode == 0
-    ptr_write_i64 st 16 ((ptr_read_i64 st 16) + got)
+    st.bytes += got
   elif mode == 1
     wc_scan_lines_chunk chunk got st nl_ptr
   elif mode == 2
@@ -68,10 +58,8 @@ io wc_dispatch_chunk (chunk, got, st, mode, nl_ptr)
   else
     wc_scan_chunk chunk got st
   end
-  0
 
-# Stream a stdio FILE* in 256KB chunks through the optimal scanner kernel.
-io wc_scan_fp (fp, chunk, st, mode)
+io wc_scan_fp (fp, chunk, st:WcState, mode)
   wc_state_init st
   nl = "\n"
   got = 1
@@ -82,10 +70,8 @@ io wc_scan_fp (fp, chunk, st, mode)
     end
   end
   wc_state_finish st
-  0
 
-# Stream an fd (stdin) in 256KB chunks through the optimal scanner kernel.
-io wc_scan_fd (fd, chunk, st, mode)
+io wc_scan_fd (fd, chunk, st:WcState, mode)
   wc_state_init st
   nl = "\n"
   got = 1
@@ -96,29 +82,19 @@ io wc_scan_fd (fd, chunk, st, mode)
     end
   end
   wc_state_finish st
-  0
 
-# Accumulate one file's counts into the totals buffer (max_line takes max).
-io wc_accum (tot, st)
-  ptr_write_i64 tot 0 ((ptr_read_i64 tot 0) + (ptr_read_i64 st 0))
-  ptr_write_i64 tot 8 ((ptr_read_i64 tot 8) + (ptr_read_i64 st 8))
-  ptr_write_i64 tot 16 ((ptr_read_i64 tot 16) + (ptr_read_i64 st 16))
-  ptr_write_i64 tot 24 ((ptr_read_i64 tot 24) + (ptr_read_i64 st 24))
-  am = ptr_read_i64 tot 32
-  bm = ptr_read_i64 st 32
-  if bm > am
-    ptr_write_i64 tot 32 bm
+io wc_accum (tot:WcState, st:WcState)
+  tot.lines += st.lines
+  tot.words += st.words
+  tot.bytes += st.bytes
+  tot.chars += st.chars
+  if st.max_line > tot.max_line
+    tot.max_line = st.max_line
   end
-  0
 
 io wc_cli_main ()
   n = arg_count
-  cfg = c_malloc 64
-  do_l = 0
-  do_w = 0
-  do_c = 0
-  do_m = 0
-  do_L = 0
+  cfg = alloc WcCfg
   any_flag = 0
   end_opts = 0
   parse_ok = 1
@@ -131,10 +107,10 @@ io wc_cli_main ()
     l = arg_len i
     if end_opts == 1
       ptr_write_i64 files (fcount * 8) i
-      fcount = fcount + 1
+      fcount += 1
     elif l == 0 || (ptr_read_u8 p 0) != '-' || l == 1
       ptr_write_i64 files (fcount * 8) i
-      fcount = fcount + 1
+      fcount += 1
       end_opts = 1
     else
       c1 = ptr_read_u8 p 1
@@ -150,65 +126,58 @@ io wc_cli_main ()
         while j < l
           ch = ptr_read_u8 p j
           if ch == 'l'
-            do_l = 1
+            cfg.do_l = 1
             any_flag = 1
           elif ch == 'w'
-            do_w = 1
+            cfg.do_w = 1
             any_flag = 1
           elif ch == 'c'
-            do_c = 1
-            do_m = 0
+            cfg.do_c = 1
+            cfg.do_m = 0
             any_flag = 1
           elif ch == 'm'
-            do_m = 1
-            do_c = 0
+            cfg.do_m = 1
+            cfg.do_c = 0
             any_flag = 1
           elif ch == 'L'
-            do_L = 1
+            cfg.do_L = 1
             any_flag = 1
           else
             wc_err_opt ch
             parse_ok = 0
             break
           end
-          j = j + 1
+          j += 1
         end
       end
     end
-    i = i + 1
+    i += 1
   end
 
   if parse_ok == 0
     c_free files
-    c_free cfg
     1
   else
     if any_flag == 0
-      do_l = 1
-      do_w = 1
-      do_c = 1
+      cfg.do_l = 1
+      cfg.do_w = 1
+      cfg.do_c = 1
     end
     mode = 3
-    if do_m == 0 && do_L == 0
-      if do_w == 0 && do_l == 0
+    if cfg.do_m == 0 && cfg.do_L == 0
+      if cfg.do_w == 0 && cfg.do_l == 0
         mode = 0
-      elif do_w == 0
+      elif cfg.do_w == 0
         mode = 1
       else
         mode = 2
       end
     end
-    ptr_write_i64 cfg 0 do_l
-    ptr_write_i64 cfg 8 do_w
-    ptr_write_i64 cfg 16 do_c
-    ptr_write_i64 cfg 24 do_m
-    ptr_write_i64 cfg 32 do_L
-    ptr_write_i64 cfg 40 mode
+    cfg.mode = mode
 
     chunk = c_malloc 262144
-    st = c_malloc 64
-    tot = c_malloc 64
-    wc_state_init tot
+    st = alloc WcState
+    tot = alloc WcState
 
     had_err = 0
     if fcount == 0
@@ -244,9 +213,6 @@ io wc_cli_main ()
     end
 
     c_free chunk
-    c_free st
-    c_free tot
     c_free files
-    c_free cfg
     had_err
   end

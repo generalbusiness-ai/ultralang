@@ -77,9 +77,12 @@ impl CheckedModule {
 }
 
 pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
-    // Ensure unified calls (`foo a b` -> `io_call`/`call`/`step`/`ext`) are resolved even if
-    // a caller passed a manually constructed or un-finalized `Module`.
-    module.resolve_unified_io_calls();
+    // Ensure structs, unified calls, and named columns are resolved even if a caller
+    // passed a manually constructed or un-finalized `Module`.
+    module.finalize().map_err(|msg| CheckError::IoError {
+        io: "<module>".into(),
+        msg,
+    })?;
 
     let mut const_sigs: HashMap<String, (usize, Interval)> = HashMap::new();
     for c in &module.consts {
@@ -132,7 +135,7 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
             checked_txs.push(check_tx(tx, state, &fn_sigs, &const_sigs)?);
         }
         for inv in &module.invs {
-            check_inv(&inv.name, &inv.kind, state)?;
+            check_inv(&inv.name, &inv.kind, state, &fn_sigs, &const_sigs)?;
         }
     }
 
@@ -1111,7 +1114,13 @@ fn check_tx_op(
     }
 }
 
-fn check_inv(name: &str, kind: &InvKind, state: &StateSchema) -> Result<(), CheckError> {
+fn check_inv(
+    name: &str,
+    kind: &InvKind,
+    state: &StateSchema,
+    fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
+    const_sigs: &HashMap<String, (usize, Interval)>,
+) -> Result<(), CheckError> {
     let err = |msg: String| CheckError::InvError {
         inv: name.to_string(),
         msg,
@@ -1152,6 +1161,28 @@ fn check_inv(name: &str, kind: &InvKind, state: &StateSchema) -> Result<(), Chec
         }
         InvKind::CountBound { target, .. } => {
             check_target(target, state).map_err(err)?;
+        }
+        InvKind::Expr { ops } => {
+            let mut slots: Vec<Interval> = Vec::with_capacity(ops.len());
+            for op in ops {
+                match op {
+                    TxOp::RegSet { .. }
+                    | TxOp::TblPut { .. }
+                    | TxOp::TblDel { .. }
+                    | TxOp::RelAdd { .. }
+                    | TxOp::RelDel { .. }
+                    | TxOp::RelDelWhere { .. }
+                    | TxOp::QPush { .. }
+                    | TxOp::QPop { .. }
+                    | TxOp::Guard(_)
+                    | TxOp::Emit { .. } => {
+                        return Err(err("`inv expr` must be strictly read-only (no state mutations)".into()));
+                    }
+                    _ => {}
+                }
+                let iv = check_tx_op(op, &slots, state, fn_sigs, const_sigs).map_err(err)?;
+                slots.push(iv);
+            }
         }
     }
     Ok(())

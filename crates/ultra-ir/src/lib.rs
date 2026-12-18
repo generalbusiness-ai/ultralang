@@ -418,6 +418,9 @@ pub enum InvKind {
         cmp: CmpOp,
         bound: i64,
     },
+    /// General read-only boolean expression over state registers, counts, consts, and pure `fn`s.
+    /// Holds iff the final `TxOp` evaluates to non-zero (`!= 0`).
+    Expr { ops: Vec<TxOp> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,11 +538,51 @@ pub enum IoStmt {
     Break,
 }
 
+/// Field storage width inside a typed `struct` layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FieldTy {
+    U8,
+    I32,
+    I64,
+}
+
+impl FieldTy {
+    pub const fn size(self) -> usize {
+        match self {
+            FieldTy::U8 => 1,
+            FieldTy::I32 => 4,
+            FieldTy::I64 => 8,
+        }
+    }
+
+    pub const fn align(self) -> usize {
+        self.size()
+    }
+}
+
+/// Named field inside a `struct` layout with compile-time computed natural byte offset.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StructField {
+    pub name: String,
+    pub ty: FieldTy,
+    pub offset: usize,
+}
+
+/// Top-level typed memory layout (`struct WcState (lines, words, bytes)`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<StructField>,
+    pub size: usize,
+}
+
 /// Effectful entry point or live-swappable frame/render routine (`io <name> (p0, ...)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IoDef {
     pub name: String,
     pub params: Vec<String>,
+    #[serde(default)]
+    pub param_structs: Vec<Option<String>>,
     pub body: Vec<IoStmt>,
 }
 
@@ -549,6 +592,8 @@ pub struct Module {
     pub state: Option<StateSchema>,
     #[serde(default)]
     pub consts: Vec<ConstDef>,
+    #[serde(default)]
+    pub structs: Vec<StructDef>,
     pub externs: Vec<ExtFnDef>,
     pub fns: Vec<FnDef>,
     pub txs: Vec<TxDef>,
@@ -578,6 +623,18 @@ impl Module {
                 }
             } else {
                 self.consts.push(c);
+            }
+        }
+        for s in other.structs {
+            if let Some(existing) = self.structs.iter().find(|x| x.name == s.name) {
+                if existing != &s {
+                    return Err(format!(
+                        "conflicting `struct` definition `{}` across files",
+                        s.name
+                    ));
+                }
+            } else {
+                self.structs.push(s);
             }
         }
         for ext in other.externs {
@@ -637,6 +694,13 @@ impl Module {
                 out.consts.push(c);
             }
         }
+        for s in patch.structs {
+            if let Some(existing) = out.structs.iter_mut().find(|x| x.name == s.name) {
+                *existing = s;
+            } else {
+                out.structs.push(s);
+            }
+        }
         for ext in patch.externs {
             if let Some(existing) = out.externs.iter_mut().find(|e| e.alias == ext.alias) {
                 *existing = ext;
@@ -677,11 +741,40 @@ impl Module {
     }
 
     /// Runs post-parse/post-merge resolution:
-    /// 1. Resolves unified calls in `io` (`foo a b` -> `io_call`/`call`/`step`/`ext`) and 0-arg calls.
-    /// 2. Resolves named table columns (`tbl_get enemies eid bx`) to dense column indices.
+    /// 1. Resolves typed `struct` ops (`alloc`, `sizeof`, `offsetof`, `st.field`, `st.field = v`).
+    /// 2. Resolves unified calls in `io` (`foo a b` -> `io_call`/`call`/`step`/`ext`) and 0-arg calls.
+    /// 3. Resolves named table columns (`tbl_get enemies eid bx`) to dense column indices.
     pub fn finalize(&mut self) -> Result<(), String> {
+        self.resolve_structs()?;
         self.resolve_unified_io_calls();
         self.resolve_named_columns()
+    }
+
+    /// Lowers typed `struct` allocations, `sizeof`/`offsetof`, and `var.field` reads/writes into
+    /// canonical `BufAlloc` / `Lit` / `PtrRead*` / `PtrWrite*` IR with compile-time type & field checks.
+    pub fn resolve_structs(&mut self) -> Result<(), String> {
+        let struct_map: std::collections::HashMap<String, StructDef> = self
+            .structs
+            .iter()
+            .map(|s| (s.name.clone(), s.clone()))
+            .collect();
+        for io in &mut self.ios {
+            let mut var_types: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (p, ps) in io.params.iter().zip(io.param_structs.iter()) {
+                if let Some(sname) = ps {
+                    if !struct_map.contains_key(sname) {
+                        return Err(format!(
+                            "io `{}` param `{p}` references unknown struct `{sname}`",
+                            io.name
+                        ));
+                    }
+                    var_types.insert(p.clone(), sname.clone());
+                }
+            }
+            resolve_struct_stmts(&mut io.body, &io.name, &struct_map, &mut var_types)?;
+        }
+        Ok(())
     }
 
     /// Resolves bare calls in `io` (`foo a b` or 0-arg `foo` when `foo` is not a local variable)
@@ -955,4 +1048,195 @@ fn rewrite_io_stmts(
             | IoStmt::Break => {}
         }
     }
+}
+
+fn lookup_struct_field<'a>(
+    io_name: &str,
+    var: &str,
+    field: &str,
+    structs: &'a std::collections::HashMap<String, StructDef>,
+    var_types: &std::collections::HashMap<String, String>,
+) -> Result<&'a StructField, String> {
+    let Some(sname) = var_types.get(var) else {
+        return Err(format!(
+            "in io `{io_name}`: `{var}.{field}` requires a typed struct variable (use `{var} = alloc MyStruct`, `{var}:MyStruct = ...`, or annotate param `{var}:MyStruct`)"
+        ));
+    };
+    let Some(sdef) = structs.get(sname) else {
+        return Err(format!(
+            "in io `{io_name}`: unknown struct `{sname}` for variable `{var}`"
+        ));
+    };
+    sdef.fields.iter().find(|f| f.name == field).ok_or_else(|| {
+        let valid: Vec<&str> = sdef.fields.iter().map(|f| f.name.as_str()).collect();
+        format!(
+            "in io `{io_name}`: struct `{sname}` has no field `{field}` (valid fields: {})",
+            valid.join(", ")
+        )
+    })
+}
+
+fn resolve_struct_expr(
+    expr: &mut IoExpr,
+    io_name: &str,
+    structs: &std::collections::HashMap<String, StructDef>,
+    var_types: &std::collections::HashMap<String, String>,
+) -> Result<Option<String>, String> {
+    if let IoExpr::ExtCall { name, args } = expr {
+        match name.as_str() {
+            "__struct_alloc" => {
+                let Some(IoArg::Str(sname)) = args.first() else {
+                    return Err(format!("in io `{io_name}`: `alloc` expects a struct name"));
+                };
+                let Some(sdef) = structs.get(sname) else {
+                    return Err(format!("in io `{io_name}`: unknown struct `{sname}` in `alloc`"));
+                };
+                let sname_owned = sname.clone();
+                let sz = sdef.size.max(1);
+                *expr = IoExpr::BufAlloc { size: sz };
+                return Ok(Some(sname_owned));
+            }
+            "__struct_sizeof" => {
+                let Some(IoArg::Str(sname)) = args.first() else {
+                    return Err(format!("in io `{io_name}`: `sizeof` expects a struct name"));
+                };
+                let Some(sdef) = structs.get(sname) else {
+                    return Err(format!("in io `{io_name}`: unknown struct `{sname}` in `sizeof`"));
+                };
+                *expr = IoExpr::Val(IoArg::Lit(sdef.size as i64));
+                return Ok(None);
+            }
+            "__struct_offsetof" => {
+                let (Some(IoArg::Str(sname)), Some(IoArg::Str(fname))) =
+                    (args.first(), args.get(1))
+                else {
+                    return Err(format!(
+                        "in io `{io_name}`: `offsetof` expects `offsetof <Struct> <field>`"
+                    ));
+                };
+                let Some(sdef) = structs.get(sname) else {
+                    return Err(format!(
+                        "in io `{io_name}`: unknown struct `{sname}` in `offsetof`"
+                    ));
+                };
+                let Some(f) = sdef.fields.iter().find(|f| f.name == *fname) else {
+                    let valid: Vec<&str> = sdef.fields.iter().map(|f| f.name.as_str()).collect();
+                    return Err(format!(
+                        "in io `{io_name}`: struct `{sname}` has no field `{fname}` (valid: {})",
+                        valid.join(", ")
+                    ));
+                };
+                *expr = IoExpr::Val(IoArg::Lit(f.offset as i64));
+                return Ok(None);
+            }
+            "__struct_get" => {
+                let (Some(IoArg::Var(var)), Some(IoArg::Str(field))) = (args.first(), args.get(1))
+                else {
+                    return Err(format!("in io `{io_name}`: invalid struct field access"));
+                };
+                let f = lookup_struct_field(io_name, var, field, structs, var_types)?;
+                let ptr = IoArg::Var(var.clone());
+                let off = IoArg::Lit(f.offset as i64);
+                *expr = match f.ty {
+                    FieldTy::U8 => IoExpr::PtrReadU8 { ptr, offset: off },
+                    FieldTy::I32 => IoExpr::PtrReadI32 { ptr, offset: off },
+                    FieldTy::I64 => IoExpr::PtrReadI64 { ptr, offset: off },
+                };
+                return Ok(None);
+            }
+            "__struct_cast" => {
+                let (Some(IoArg::Str(sname)), Some(val_arg)) = (args.first(), args.get(1)) else {
+                    return Err(format!("in io `{io_name}`: invalid struct type annotation"));
+                };
+                if !structs.contains_key(sname) {
+                    return Err(format!(
+                        "in io `{io_name}`: unknown struct `{sname}` in type annotation"
+                    ));
+                }
+                let sname_owned = sname.clone();
+                let v = val_arg.clone();
+                *expr = IoExpr::Val(v);
+                return Ok(Some(sname_owned));
+            }
+            _ => {}
+        }
+    }
+    if let IoExpr::Val(IoArg::Var(src)) = expr {
+        return Ok(var_types.get(src).cloned());
+    }
+    Ok(None)
+}
+
+fn resolve_struct_stmts(
+    stmts: &mut [IoStmt],
+    io_name: &str,
+    structs: &std::collections::HashMap<String, StructDef>,
+    var_types: &mut std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                let inferred = resolve_struct_expr(expr, io_name, structs, var_types)?;
+                if let Some(sname) = inferred {
+                    var_types.insert(name.clone(), sname);
+                }
+            }
+            IoStmt::Expr(expr) => {
+                if let IoExpr::ExtCall { name, args } = expr
+                    && name == "__struct_set"
+                {
+                    let (Some(IoArg::Var(var)), Some(IoArg::Str(field)), Some(val)) =
+                        (args.first(), args.get(1), args.get(2))
+                    else {
+                        return Err(format!("in io `{io_name}`: invalid struct field write"));
+                    };
+                    let f = lookup_struct_field(io_name, var, field, structs, var_types)?;
+                    let ptr = IoArg::Var(var.clone());
+                    let off = IoArg::Lit(f.offset as i64);
+                    let v = val.clone();
+                    *stmt = match f.ty {
+                        FieldTy::U8 => IoStmt::PtrWriteU8 {
+                            ptr,
+                            offset: off,
+                            val: v,
+                        },
+                        FieldTy::I32 => IoStmt::PtrWriteI32 {
+                            ptr,
+                            offset: off,
+                            val: v,
+                        },
+                        FieldTy::I64 => IoStmt::PtrWriteI64 {
+                            ptr,
+                            offset: off,
+                            val: v,
+                        },
+                    };
+                    continue;
+                }
+                let _ = resolve_struct_expr(expr, io_name, structs, var_types)?;
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut b_types = var_types.clone();
+                resolve_struct_stmts(body, io_name, structs, &mut b_types)?;
+                let mut e_types = var_types.clone();
+                resolve_struct_stmts(else_body, io_name, structs, &mut e_types)?;
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                let mut b_types = var_types.clone();
+                resolve_struct_stmts(body, io_name, structs, &mut b_types)?;
+            }
+            IoStmt::BufSetI32 { .. }
+            | IoStmt::BufSetI64 { .. }
+            | IoStmt::BufSetU8 { .. }
+            | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::Break => {}
+        }
+    }
+    Ok(())
 }

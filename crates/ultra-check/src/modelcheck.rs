@@ -197,6 +197,9 @@ enum CompiledInvKind {
         cmp: CmpOp,
         bound: i64,
     },
+    Expr {
+        ops: Vec<CompiledTxOp>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -503,6 +506,73 @@ fn compile_invs(schema: &StateSchema, invs: &[InvDef]) -> Vec<CompiledInv> {
                     cmp: *cmp,
                     bound: *bound,
                 }
+            }
+            InvKind::Expr { ops } => {
+                let c_ops: Vec<CompiledTxOp> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        TxOp::Id(a) => Some(CompiledTxOp::Id(*a)),
+                        TxOp::Bin { op, a, b } => Some(CompiledTxOp::Bin {
+                            op: *op,
+                            a: *a,
+                            b: *b,
+                        }),
+                        TxOp::Un { op, a } => Some(CompiledTxOp::Un { op: *op, a: *a }),
+                        TxOp::Sel { cond, t, f } => Some(CompiledTxOp::Sel {
+                            cond: *cond,
+                            t: *t,
+                            f: *f,
+                        }),
+                        TxOp::RegGet { reg } => Some(CompiledTxOp::RegGet {
+                            idx: *reg_map.get(reg.as_str())?,
+                        }),
+                        TxOp::TblHas { table, id } => Some(CompiledTxOp::TblHas {
+                            idx: *tbl_map.get(table.as_str())?,
+                            id: *id,
+                        }),
+                        TxOp::TblGet { table, id, col, .. } => Some(CompiledTxOp::TblGet {
+                            idx: *tbl_map.get(table.as_str())?,
+                            id: *id,
+                            col: *col,
+                        }),
+                        TxOp::TblCount { table } => Some(CompiledTxOp::TblCount {
+                            idx: *tbl_map.get(table.as_str())?,
+                        }),
+                        TxOp::RelHas { rel, vals } => Some(CompiledTxOp::RelHas {
+                            idx: *rel_map.get(rel.as_str())?,
+                            vals: vals.clone(),
+                        }),
+                        TxOp::RelCount { rel } => Some(CompiledTxOp::RelCount {
+                            idx: *rel_map.get(rel.as_str())?,
+                        }),
+                        TxOp::QLen { queue } => Some(CompiledTxOp::QLen {
+                            idx: *q_map.get(queue.as_str())?,
+                        }),
+                        TxOp::QFull { queue } => {
+                            let idx = *q_map.get(queue.as_str())?;
+                            Some(CompiledTxOp::QFull {
+                                idx,
+                                cap: schema.queues[idx].cap,
+                            })
+                        }
+                        TxOp::QPeek { queue } => Some(CompiledTxOp::QPeek {
+                            idx: *q_map.get(queue.as_str())?,
+                        }),
+                        TxOp::CallFn { func, args } => Some(CompiledTxOp::CallFn {
+                            func: func.clone(),
+                            args: args.clone(),
+                        }),
+                        TxOp::ConstGet { name, idx } => Some(CompiledTxOp::ConstGet {
+                            name: name.clone(),
+                            idx: *idx,
+                        }),
+                        TxOp::ConstLen { name } => Some(CompiledTxOp::ConstLen {
+                            name: name.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                CompiledInvKind::Expr { ops: c_ops }
             }
         };
         out.push(CompiledInv {
@@ -934,7 +1004,12 @@ pub fn model_check(
         .collect();
 
     let init = StateSnapshot::initial(schema);
-    if let Some((inv_name, reason)) = check_compiled_invs(&compiled_invs, &init) {
+    let fns_ref_init = &checked.module.fns;
+    let init_eval_fn = |fn_name: &str, fn_args: &[i64]| {
+        eval_scalar_fn(fns_ref_init, &fn_map, &consts_map, fn_name, fn_args, 0)
+    };
+    if let Some((inv_name, reason)) = check_compiled_invs_with(&compiled_invs, &init, &init_eval_fn)
+    {
         return Err(ModelCheckFailure {
             invariant: inv_name,
             reason,
@@ -1369,6 +1444,31 @@ fn seed_slice_from_inv(inv: &CompiledInv, schema: &StateSchema) -> CoiSlice {
             CompiledCountTarget::Rel(i) => s.rels[i] = true,
             CompiledCountTarget::Queue(i) => s.queues[i] = true,
         },
+        CompiledInvKind::Expr { ops } => {
+            for op in ops {
+                match op {
+                    CompiledTxOp::RegGet { idx } => s.regs[*idx] = true,
+                    CompiledTxOp::TblHas { idx, .. } | CompiledTxOp::TblCount { idx } => {
+                        s.tables[*idx] = true;
+                    }
+                    CompiledTxOp::TblGet { idx, col, .. } => {
+                        s.tables[*idx] = true;
+                        if *col < s.tbl_cols[*idx].len() {
+                            s.tbl_cols[*idx][*col] = true;
+                        }
+                    }
+                    CompiledTxOp::RelHas { idx, .. } | CompiledTxOp::RelCount { idx } => {
+                        s.rels[*idx] = true;
+                    }
+                    CompiledTxOp::QLen { idx }
+                    | CompiledTxOp::QFull { idx, .. }
+                    | CompiledTxOp::QPeek { idx } => {
+                        s.queues[*idx] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     s
 }
@@ -1477,8 +1577,11 @@ fn run_coi_bfs(
                 // Project onto COI before checking invariants & deduplicating visited states.
                 slice.project(&mut next, init);
 
+                let eval_fn = |fn_name: &str, fn_args: &[i64]| {
+                    eval_scalar_fn(fns_ref, fn_map, consts_map, fn_name, fn_args, 0)
+                };
                 for inv in group_invs {
-                    if let Some(reason) = check_single_compiled_inv(&inv.kind, &next) {
+                    if let Some(reason) = check_single_compiled_inv(&inv.kind, &next, &eval_fn) {
                         let trace = reconstruct_trace(
                             &nodes,
                             cur_node,
@@ -1547,13 +1650,24 @@ fn enumerate_tx_args(tx: &TxDef, max_domain: i64) -> Vec<Vec<i64>> {
     combos
 }
 
-fn check_compiled_invs(invs: &[CompiledInv], state: &StateSnapshot) -> Option<(String, String)> {
+fn check_compiled_invs_with<F>(
+    invs: &[CompiledInv],
+    state: &StateSnapshot,
+    call_fn: &F,
+) -> Option<(String, String)>
+where
+    F: Fn(&str, &[i64]) -> i64,
+{
     for inv in invs {
-        if let Some(reason) = check_single_compiled_inv(&inv.kind, state) {
+        if let Some(reason) = check_single_compiled_inv(&inv.kind, state, call_fn) {
             return Some((inv.name.clone(), reason));
         }
     }
     None
+}
+
+fn check_compiled_invs(invs: &[CompiledInv], state: &StateSnapshot) -> Option<(String, String)> {
+    check_compiled_invs_with(invs, state, &|_, _| 0)
 }
 
 fn compiled_target_count(target: CompiledCountTarget, state: &StateSnapshot) -> i64 {
@@ -1564,7 +1678,14 @@ fn compiled_target_count(target: CompiledCountTarget, state: &StateSnapshot) -> 
     }
 }
 
-fn check_single_compiled_inv(kind: &CompiledInvKind, state: &StateSnapshot) -> Option<String> {
+fn check_single_compiled_inv<F>(
+    kind: &CompiledInvKind,
+    state: &StateSnapshot,
+    call_fn: &F,
+) -> Option<String>
+where
+    F: Fn(&str, &[i64]) -> i64,
+{
     match kind {
         CompiledInvKind::NoDangling {
             rel_idx,
@@ -1651,6 +1772,68 @@ fn check_single_compiled_inv(kind: &CompiledInvKind, state: &StateSnapshot) -> O
                 Some(format!(
                     "count({target_label}) ({actual}) failed {cmp:?} {bound}"
                 ))
+            } else {
+                None
+            }
+        }
+        CompiledInvKind::Expr { ops } => {
+            let mut slots: Vec<i64> = Vec::with_capacity(ops.len());
+            for op in ops {
+                let v = match op {
+                    CompiledTxOp::Id(a) => eval_arg(*a, &slots),
+                    CompiledTxOp::Bin { op, a, b } => {
+                        eval_bin(*op, eval_arg(*a, &slots), eval_arg(*b, &slots))
+                    }
+                    CompiledTxOp::Un { op, a } => eval_un(*op, eval_arg(*a, &slots)),
+                    CompiledTxOp::Sel { cond, t, f } => {
+                        if eval_arg(*cond, &slots) != 0 {
+                            eval_arg(*t, &slots)
+                        } else {
+                            eval_arg(*f, &slots)
+                        }
+                    }
+                    CompiledTxOp::RegGet { idx } => state.regs[*idx],
+                    CompiledTxOp::TblHas { idx, id } => {
+                        let k = eval_arg(*id, &slots);
+                        i64::from(state.tables[*idx].contains_key(&k))
+                    }
+                    CompiledTxOp::TblGet { idx, id, col } => {
+                        let k = eval_arg(*id, &slots);
+                        state.tables[*idx]
+                            .get(&k)
+                            .and_then(|r| r.get(*col))
+                            .copied()
+                            .unwrap_or(0)
+                    }
+                    CompiledTxOp::TblCount { idx } => state.tables[*idx].len() as i64,
+                    CompiledTxOp::RelHas { idx, vals } => {
+                        let tup: Vec<i64> = vals.iter().map(|a| eval_arg(*a, &slots)).collect();
+                        i64::from(state.rels[*idx].contains(&tup))
+                    }
+                    CompiledTxOp::RelCount { idx } => state.rels[*idx].len() as i64,
+                    CompiledTxOp::QLen { idx } => state.queues[*idx].len() as i64,
+                    CompiledTxOp::QFull { idx, cap } => i64::from(state.queues[*idx].len() >= *cap),
+                    CompiledTxOp::QPeek { idx } => {
+                        state.queues[*idx].front().copied().unwrap_or(0)
+                    }
+                    CompiledTxOp::CallFn { func, args } => {
+                        let av: Vec<i64> = args.iter().map(|a| eval_arg(*a, &slots)).collect();
+                        call_fn(func, &av)
+                    }
+                    CompiledTxOp::ConstGet { name, idx } => {
+                        let i = eval_arg(*idx, &slots);
+                        call_fn(&format!("__const_get:{name}"), &[i])
+                    }
+                    CompiledTxOp::ConstLen { name } => {
+                        call_fn(&format!("__const_len:{name}"), &[])
+                    }
+                    _ => 0,
+                };
+                slots.push(v);
+            }
+            let ok = slots.last().copied().unwrap_or(0) != 0;
+            if !ok {
+                Some("invariant expr evaluated to 0 (false)".to_string())
             } else {
                 None
             }

@@ -90,17 +90,19 @@ Every major v0.3 feature came directly from watching agents trip:
   recent agent sessions for parse/type/runtime errors and compiler workarounds,
   then land minimal general-purpose fixes backed by end-to-end tests.
 
-### 5. Corpus-driven radical upgrades (`v0.4`)
+### 5. Corpus-driven radical upgrades (`v0.4` → `v0.5`)
 
 Mining 48 real agent sessions and all 16 apps (73 `.ultra` files, 25,943 lines)
-uncovered four systemic bottlenecks — and led to four structural upgrades:
+uncovered systemic bottlenecks across tokens, speed, and safety — driving five
+structural upgrades:
 
-| Corpus finding | `v0.4` upgrade | Measured impact |
+| Corpus finding | `v0.4` / `v0.5` upgrade | Measured impact |
 | --- | --- | --- |
-| 13/13 real apps hit the 4,096-state BFS cap due to cosmetic counters (`tick`, `score`, `x`) | Exact SSA-dataflow **Cone-of-Influence (COI) invariant slicing** + static schema discharge (`ultra-check`) | **16/16** real apps now prove `exhaustive:true` in milliseconds |
-| Only 82/566 `io` routines (14.5%) compiled natively; 85.5% fell back to `io_vm` | **100% native Cranelift ARM64/x86_64 `io`** (`IoHostVtable` trampolines) + batched `finalize_definitions` + 2-tier lazy fast-boot for standalone CLIs | **623/623 (100%)** native coverage; standalone startup **2.8× faster** (`34 ms → 12 ms`) |
-| 2,981 `io_call`/`step`/`call` dispatch prefixes + 45 functions with 6–96 `sel` chains + prefix arithmetic bloat | **Unified direct calls**, first-class **`const NAME = [...]`** `.rodata` tables (`const_get`/`const_len`), and full **infix expressions** (`+ - * / % == != < <= > >= && \|\| & \| ^ << >> !`) across `fn`/`tx`/`io` | Bit-identical BLAKE3 SSA hashes; `ultrawc/cli.ultra` shrank **24%** |
-| 12 hand-rolled `itoa`s, 12 string comparers, and byte-by-byte scans across apps | Built-in native intrinsics: `mem_eq`, `mem_find` (SIMD `memmem`), `fmt_i64`, `parse_i64` | **`ultrawc -l`** runs **3.5× faster** than macOS `/usr/bin/wc -l` (`18.6 ms` vs `65.7 ms` on 50 MB); **`ultrawc -lwc`** beats `/usr/bin/wc` by **1.38×** (`69.0 ms` vs `95.3 ms`); **`ultragrep`** beats `/usr/bin/grep` on **all 5 benchmarks** (up to **23× faster** on 50 MB `-F -i -c`) |
+| 13/13 real apps hit the 4,096-state BFS cap due to cosmetic counters; only 5 rigid invariant shapes | Exact SSA-dataflow **COI invariant slicing** + static discharge + **general `inv <name> expr <bool_expr>`** predicates (`ultra-check`) | **16/16** real apps now prove `exhaustive:true`; arbitrary conservation & cross-table laws verified automatically |
+| Only 14.5% of `io` routines compiled natively; standalone binaries carried 6.7 MB JIT & 34 ms startup | **100% native Cranelift `io`** (`IoHostVtable`) + **True AOT Mach-O/ELF compiler** (`cranelift-object` + `cc -O3`) | **623/623 (100%)** native; standalone binaries shrink **80×** (`6.7 MB → 84 KB`–`231 KB`), startup **9× faster** (`34 ms → 3.8 ms`), **`ultragrep` beats `ripgrep`** on 50 MB `-F -c` (`6.58 ms` vs `11.95 ms`), `-F -i -c` (`6.70 ms` vs `17.16 ms`), `-E -c` (`11.36 ms` vs `12.16 ms`), & tree `-r -F -l` (`8.89 ms` vs `12.18 ms`) |
+| 2,981 `io_call`/`step`/`call` prefixes, 45 giant `sel` chains, prefix arithmetic bloat | **Unified direct calls**, top-level **`const NAME = [...]`** `.rodata` tables, **infix expressions** (`+ - * / % == != < <= > >= && \|\| & \| ^ << >> !`) & **`+=`/`-=`/`*=`** | Bit-identical BLAKE3 SSA hashes |
+| 1,418 raw `ptr_*`/`buf_*` ops with error-prone manual byte offsets & `c_malloc`/`c_free` | First-class **typed `struct`** layouts (`struct WcState (...)`, `alloc`, `st.field`, `st.field += 1`, `sizeof`, `offsetof`) with compile-time field & type checks | Zero manual offsets, zero struct memory leaks, `ultrawc/cli.ultra` shrank **35%** (`321 → 209` lines) |
+| 12 hand-rolled `itoa`s, 12 string comparers, byte-by-byte scans | Built-in native intrinsics: `mem_eq`, `mem_find` (SIMD `memmem`), `fmt_i64`, `parse_i64` | **`ultrawc -l`** runs **4.5× faster** than Apple `/usr/bin/wc -l` (`14.6 ms` vs `65.6 ms` on 50 MB); **`ultrawc -lwc`** beats `/usr/bin/wc` by **1.48×** (`64.5 ms` vs `95.7 ms`) |
 
 ## Architecture
 

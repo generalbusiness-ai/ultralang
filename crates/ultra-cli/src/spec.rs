@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.4 — Complete Agent Specification
+pub const AGENT_SPEC: &str = r#"# ultralang v0.5 — Complete Agent Specification
 Flat line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
 Files: single `.ultra` OR project directory containing `main.ultra` + sibling `*.ultra` (merged in sorted order).
 
@@ -29,6 +29,7 @@ Invariants (BFS model-checked at `check`/`build`/`swap`):
 - `inv <name> count_eq tbl|rel|queue <target> <reg>`
 - `inv <name> reg_bound <reg> ==|!=|<|<=|>|>= <lit|reg>`
 - `inv <name> count_bound tbl|rel|queue <target> ==|!=|<|<=|>|>= <lit>`
+- `inv <name> expr <bool_expr>` — arbitrary read-only predicate (e.g. `inv conservation expr (reg_get a + reg_get b == 100)` or `inv cap_ok expr (tbl_count active + q_len pending <= 32)`); automatically COI-sliced & exhaustively BFS-verified!
 
 Transactions (`tx <name> (p0:lo..hi, ...)` — atomic, clamped writes, no externs, pure scalar `call fn` faithfully evaluated during BFS model checking; inline parens like `guard (not (tbl_has t id))` and `reg_set n (tbl_count t)` work!):
 - Scalar ops + `reg_get r`, `reg_set r v`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_put t id c0 ...`, `tbl_del t id`, `tbl_count t`, `rel_has/rel_add/rel_del r v0 ...`, `rel_del_where r col v`, `rel_count r`, `q_len/q_full/q_push/q_peek/q_pop q`, `guard cond` (aborts tx cleanly if 0; put guards BEFORE writes), `emit tag val`, `call fn args...`.
@@ -43,7 +44,8 @@ NOTE (Apple Silicon ARM64): Only declare NON-VARIADIC C symbols (use `poll`/`rea
 Identical `ext` declarations across files deduplicate automatically; 0-arg extern calls work in any file order.
 
 `io <name> (p0, p1, ...)` (100% Cranelift-JITted native ARM64/x86_64 with direct C FFI + 2-tier fast-boot for standalone binaries):
-- Statements: `x = <expr>` (works for both init and reassignment; `set x <expr>` also supported), `buf_set_i32/buf_set_i64/buf_set_u8 buf off val`, `ptr_write_u8/ptr_write_i32/ptr_write_i64 ptr off val`, `if <cond_or_expr> ... [elif/else if <cond_or_expr> ...] [else ...] end`, `while <cond_or_expr> ... end`, `for_range i start end ... end`, `for_tbl <tbl> id ... end`, `break`.
+- Statements: `x = <expr>` / `x += <expr>` / `x -= <expr>` / `x *= <expr>` (no trailing dummy `0` needed for void helpers; `set x <expr>` also supported), typed struct fields (`st = alloc MyStruct`, `st:MyStruct = ptr`, `st.field`, `st.field = v`, `st.field += 1`, `sizeof MyStruct`, `offsetof MyStruct field`), `buf_set_i32/i64/u8`, `ptr_write_u8/i32/i64`, `if <cond_or_expr> ... [elif/else if ...] [else ...] end`, `while <cond_or_expr> ... end`, `for_range i start end ... end`, `for_tbl <tbl> id ... end`, `break`.
+- Typed structs (`struct WcState (lines, words, bytes)` or `struct Pkt (tag:u8, len:i32, data:i64)` or multi-line `struct Name ... end`): natural C alignment, compile-time field checking, zero-init bounds-safe `alloc Name` (auto-reclaimed on return unless returned), zero runtime overhead!
   - Infix expressions & inline parens work everywhere: `if ch >= 'a' && ch <= 'z'`, `while i < n && ch != '\n'`, `tot = tot + x * 2`, `for_range i 0 (n - 1)`!
   - Character literals (`'a'`, `'/'`, `' '`, `'\n'`, `'\0'`, `'\\'`, `'\''`) and hex literals (`0xFF`) work in `fn`, `tx`, and `io`!
   - String literals `"..."` are first-class NUL-terminated pointers EVERYWHERE in `io` (bind to vars `s = "+OK\r\n"`, pass to functions, `mem_eq`/`mem_find`, `ptr_read_u8`, or `ext` calls). Escapes: `\"`, `\\`, `\n`, `\r`, `\t`.
@@ -56,7 +58,7 @@ Identical `ext` declarations across files deduplicate automatically; 0-arg exter
 - `ultra spec` — print this specification
 - `ultra check [--against <pid|sock>] <file.ultra | dir>` — typecheck + model-check + JIT verify (use `--against` to check a single file against a live process without being blocked by teammates)
 - `ultra run <file.ultra | dir> [io_entry] [-- <args...>]` — run `io main` (or `io_entry`) watching path + live Unix control socket (or `ultra run <path> <fn> <json_args>` for pure `fn`, `--repl <path>` for JSON-lines REPL, `--bench <N> <path> <fn> <json_args>`)
-- `ultra build <file.ultra | dir | --from <pid|sock>> [-o <exe>]` — compile verified standalone native executable from source or snapshot a live process
+- `ultra build <file.ultra | dir | --from <pid|sock>> [-o <exe>]` — compiles non-hotswap apps to tiny (~80 KB) true AOT Mach-O/ELF native executables via Cranelift+`cc` (~3.8 ms startup, beats `rg`/`grep`/`wc`!), or live-swappable binaries when `hotswap_poll` is used
 - `ultra inspect <pid|sock>` — view live epoch, hash, and state snapshot
 - `ultra swap <pid|sock> <file.ultra | dir>` — live hot-swap! Single component files auto-patch only their own `fn`/`tx`/`io`/`inv` + additive `state` without disturbing teammates! (Override with `--patch` or `--replace`.)
 - `ultra rollback <pid|sock>` — atomic O(1) rollback

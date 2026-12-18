@@ -26,7 +26,7 @@ pub fn format_module(m: &Module) -> String {
         format_ext(&mut out, ext);
     }
 
-    // 1.5. Top-level immutable `const` lookup tables.
+    // 1.5. Top-level immutable `const` lookup tables & typed `struct` layouts.
     if !m.consts.is_empty() {
         if !out.is_empty() {
             out.push('\n');
@@ -34,6 +34,23 @@ pub fn format_module(m: &Module) -> String {
         for c in &m.consts {
             let vals: Vec<String> = c.values.iter().map(ToString::to_string).collect();
             let _ = writeln!(out, "const {} = [{}]", c.name, vals.join(", "));
+        }
+    }
+    if !m.structs.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        for s in &m.structs {
+            let fs: Vec<String> = s
+                .fields
+                .iter()
+                .map(|f| match f.ty {
+                    crate::FieldTy::I64 => f.name.clone(),
+                    crate::FieldTy::I32 => format!("{}:i32", f.name),
+                    crate::FieldTy::U8 => format!("{}:u8", f.name),
+                })
+                .collect();
+            let _ = writeln!(out, "struct {} ({})", s.name, fs.join(", "));
         }
     }
 
@@ -191,7 +208,75 @@ fn format_inv(out: &mut String, inv: &InvDef) {
                 fmt_cmp(*cmp)
             );
         }
+        InvKind::Expr { ops } => {
+            let expr = fmt_inv_expr_ops(ops);
+            let _ = writeln!(out, "expr {expr}");
+        }
     }
+}
+
+fn fmt_inv_expr_ops(ops: &[TxOp]) -> String {
+    let mut rendered: Vec<String> = Vec::with_capacity(ops.len());
+    let arg_str = |a: Arg, prev: &[String]| -> String {
+        match a {
+            Arg::Lit(v) => v.to_string(),
+            Arg::Ref(r) => {
+                let s = &prev[r.0 as usize];
+                if s.contains(' ') {
+                    format!("({s})")
+                } else {
+                    s.clone()
+                }
+            }
+        }
+    };
+    for op in ops {
+        let s = match op {
+            TxOp::Id(a) => arg_str(*a, &rendered),
+            TxOp::Bin { op, a, b } => format!(
+                "{} {} {}",
+                fmt_bin(*op),
+                arg_str(*a, &rendered),
+                arg_str(*b, &rendered)
+            ),
+            TxOp::Un { op, a } => format!("{} {}", fmt_un(*op), arg_str(*a, &rendered)),
+            TxOp::Sel { cond, t, f } => format!(
+                "sel {} {} {}",
+                arg_str(*cond, &rendered),
+                arg_str(*t, &rendered),
+                arg_str(*f, &rendered)
+            ),
+            TxOp::RegGet { reg } => format!("reg_get {reg}"),
+            TxOp::TblHas { table, id } => format!("tbl_has {table} {}", arg_str(*id, &rendered)),
+            TxOp::TblGet { table, id, col, .. } => {
+                format!("tbl_get {table} {} {col}", arg_str(*id, &rendered))
+            }
+            TxOp::TblCount { table } => format!("tbl_count {table}"),
+            TxOp::RelHas { rel, vals } => {
+                let vs: Vec<String> = vals.iter().map(|v| arg_str(*v, &rendered)).collect();
+                format!("rel_has {rel} {}", vs.join(" "))
+            }
+            TxOp::RelCount { rel } => format!("rel_count {rel}"),
+            TxOp::QLen { queue } => format!("q_len {queue}"),
+            TxOp::QFull { queue } => format!("q_full {queue}"),
+            TxOp::QPeek { queue } => format!("q_peek {queue}"),
+            TxOp::CallFn { func, args } => {
+                if args.is_empty() {
+                    format!("call {func}")
+                } else {
+                    let vs: Vec<String> = args.iter().map(|v| arg_str(*v, &rendered)).collect();
+                    format!("call {func} {}", vs.join(" "))
+                }
+            }
+            TxOp::ConstGet { name, idx } => {
+                format!("const_get {name} {}", arg_str(*idx, &rendered))
+            }
+            TxOp::ConstLen { name } => format!("const_len {name}"),
+            _ => "0".to_string(),
+        };
+        rendered.push(s);
+    }
+    rendered.pop().unwrap_or_else(|| "0".to_string())
 }
 
 fn fmt_target(t: &CountTarget) -> String {

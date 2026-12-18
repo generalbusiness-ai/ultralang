@@ -1,12 +1,6 @@
-# Streaming wc counter core for examples/ultrawc — idiomatic UltraLang v0.4!
-# Uses a static 256-entry `const WS_LUT` (.rodata), branchless native ARM64 loops,
-# and SIMD `mem_find` fast-path for `-l` line counting.
-#
-# state_ptr layout (64 bytes, i64 slots):
-#   0: lines   8: words   16: bytes   24: chars
-#   32: max_line   40: in_word   48: cur_line_len
+# Streaming wc counter core — idiomatic UltraLang v0.5!
+# Typed `WcState` fields, `.rodata` `const WS_LUT`, branchless ARM64 loops, and SIMD `mem_find`.
 
-# 256-byte POSIX ASCII whitespace lookup table (1 at 9, 10, 11, 12, 13, 32).
 const WS_LUT = [
   0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -26,91 +20,83 @@ const WS_LUT = [
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 ]
 
-io wc_state_init (st)
-  ptr_write_i64 st 0 0
-  ptr_write_i64 st 8 0
-  ptr_write_i64 st 16 0
-  ptr_write_i64 st 24 0
-  ptr_write_i64 st 32 0
-  ptr_write_i64 st 40 0
-  ptr_write_i64 st 48 0
-  0
+io wc_state_init (st:WcState)
+  st.lines = 0
+  st.words = 0
+  st.bytes = 0
+  st.chars = 0
+  st.max_line = 0
+  st.in_word = 0
+  st.cur_line = 0
 
 # SIMD fast-path for `-l` / `-lc` (counts newlines via native NEON `mem_find`).
-io wc_scan_lines_chunk (buf, len, st, nl_ptr) -> i64
-  lines = ptr_read_i64 st 0
-  bytes = ptr_read_i64 st 16
+io wc_scan_lines_chunk (buf, len, st:WcState, nl_ptr) -> i64
+  lines = st.lines
   off = 0
   while off < len
-    rem = len - off
-    hit = mem_find (buf + off) rem nl_ptr 1
+    hit = mem_find (buf + off) (len - off) nl_ptr 1
     if hit < 0
       break
     end
-    lines = lines + 1
-    off = off + hit + 1
+    lines += 1
+    off += hit + 1
   end
-  ptr_write_i64 st 0 lines
-  ptr_write_i64 st 16 (bytes + len)
+  st.lines = lines
+  st.bytes += len
   len
 
 # Branchless native ARM64 fast-path for default `-lwc` (zero branches in inner loop!).
-io wc_scan_lwc_chunk (buf, len, st) -> i64
-  lines = ptr_read_i64 st 0
-  words = ptr_read_i64 st 8
-  bytes = ptr_read_i64 st 16
-  in_word = ptr_read_i64 st 40
+io wc_scan_lwc_chunk (buf, len, st:WcState) -> i64
+  lines = st.lines
+  words = st.words
+  in_word = st.in_word
   for_range i 0 len
     b = ptr_read_u8 buf i
     nw = 1 - (const_get WS_LUT b)
-    words = words + (nw & (1 - in_word))
+    words += nw & (1 - in_word)
     in_word = nw
-    lines = lines + (b == 10)
+    lines += b == 10
   end
-  ptr_write_i64 st 0 lines
-  ptr_write_i64 st 8 words
-  ptr_write_i64 st 16 (bytes + len)
-  ptr_write_i64 st 40 in_word
+  st.lines = lines
+  st.words = words
+  st.bytes += len
+  st.in_word = in_word
   len
 
 # Full scanner for `-m` (UTF-8 chars) and/or `-L` (max line length).
-io wc_scan_chunk (buf, len, st) -> i64
-  lines = ptr_read_i64 st 0
-  words = ptr_read_i64 st 8
-  bytes = ptr_read_i64 st 16
-  chars = ptr_read_i64 st 24
-  max_line = ptr_read_i64 st 32
-  in_word = ptr_read_i64 st 40
-  cur_line = ptr_read_i64 st 48
+io wc_scan_chunk (buf, len, st:WcState) -> i64
+  lines = st.lines
+  words = st.words
+  chars = st.chars
+  max_line = st.max_line
+  in_word = st.in_word
+  cur_line = st.cur_line
   for_range i 0 len
     b = ptr_read_u8 buf i
-    chars = chars + ((b & 192) != 128)
+    chars += (b & 192) != 128
     nw = 1 - (const_get WS_LUT b)
-    words = words + (nw & (1 - in_word))
+    words += nw & (1 - in_word)
     in_word = nw
     if b == 10
-      lines = lines + 1
+      lines += 1
       if cur_line > max_line
         max_line = cur_line
       end
       cur_line = 0
     else
-      cur_line = cur_line + 1
+      cur_line += 1
     end
   end
-  ptr_write_i64 st 0 lines
-  ptr_write_i64 st 8 words
-  ptr_write_i64 st 16 (bytes + len)
-  ptr_write_i64 st 24 chars
-  ptr_write_i64 st 32 max_line
-  ptr_write_i64 st 40 in_word
-  ptr_write_i64 st 48 cur_line
+  st.lines = lines
+  st.words = words
+  st.bytes += len
+  st.chars = chars
+  st.max_line = max_line
+  st.in_word = in_word
+  st.cur_line = cur_line
   len
 
-io wc_state_finish (st) -> i64
-  cur_line = ptr_read_i64 st 48
-  max_line = ptr_read_i64 st 32
-  if cur_line > max_line
-    ptr_write_i64 st 32 cur_line
+io wc_state_finish (st:WcState)
+  if st.cur_line > st.max_line
+    st.max_line = st.cur_line
   end
-  0

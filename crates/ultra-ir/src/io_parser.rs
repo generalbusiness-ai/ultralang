@@ -198,7 +198,13 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
         .trim();
     // Allow optional trailing `-> <ret_ty>` return annotation (io always returns i64).
     let rest_no_ret = rest.split_once("->").map_or(rest, |(lhs, _)| lhs.trim());
-    let (name, params) = if let Some((np, pp)) = rest_no_ret.split_once('(') {
+    let is_prim_ty = |t: &str| {
+        matches!(
+            t,
+            "i64" | "int" | "i32" | "u32" | "u8" | "ptr" | "str" | "cstr" | "void" | "b1"
+        )
+    };
+    let (name, params, param_structs) = if let Some((np, pp)) = rest_no_ret.split_once('(') {
         let inner = pp
             .trim()
             .strip_suffix(')')
@@ -207,22 +213,29 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
                 message: "io params missing `)`".into(),
             })?
             .trim();
-        let params: Vec<String> = if inner.is_empty() {
-            Vec::new()
-        } else {
-            inner
-                .split(',')
-                .map(|p| {
-                    p.trim()
-                        .split_once(':')
-                        .map_or(p.trim(), |(l, _)| l.trim())
-                        .to_string()
-                })
-                .collect()
-        };
-        (np.trim().to_string(), params)
+        let mut params = Vec::new();
+        let mut pstructs = Vec::new();
+        if !inner.is_empty() {
+            for p in inner.split(',') {
+                let p = p.trim();
+                if let Some((l, r)) = p.split_once(':') {
+                    let pname = l.trim().to_string();
+                    let pty = r.trim();
+                    params.push(pname);
+                    if !pty.is_empty() && !is_prim_ty(pty) {
+                        pstructs.push(Some(pty.to_string()));
+                    } else {
+                        pstructs.push(None);
+                    }
+                } else {
+                    params.push(p.to_string());
+                    pstructs.push(None);
+                }
+            }
+        }
+        (np.trim().to_string(), params, pstructs)
     } else {
-        (rest_no_ret.to_string(), Vec::new())
+        (rest_no_ret.to_string(), Vec::new(), Vec::new())
     };
     if name.is_empty()
         || name
@@ -239,6 +252,7 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
     Ok(IoDef {
         name,
         params,
+        param_structs,
         body: Vec::new(),
     })
 }
@@ -345,8 +359,28 @@ fn desugar_infix(
     Ok(vec![op_name.to_string(), lhs_arg, rhs_arg])
 }
 
-/// Recursively desugars inline parenthesized sub-expressions `(op a b ...)` and `(a + b)` into
-/// flat SSA temp bindings appended to `pre`, returning a flat token list with no remaining parens.
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn split_field_access(tok: &str) -> Option<(&str, &str)> {
+    if tok.starts_with('"') || tok.starts_with('\'') {
+        return None;
+    }
+    let (var, field) = tok.split_once('.')?;
+    if field.contains('.') || !is_ident(var) || !is_ident(field) {
+        return None;
+    }
+    Some((var, field))
+}
+
+/// Recursively desugars inline parenthesized sub-expressions `(op a b ...)` and `(a + b)` AND
+/// struct field reads (`st.field`) into flat SSA temp bindings appended to `pre`.
 fn desugar_parens(
     toks: &[String],
     line_no: usize,
@@ -398,6 +432,18 @@ fn desugar_parens(
             });
             flat.push(tmp);
             i = j + 1;
+        } else if let Some((var, field)) = split_field_access(&toks[i]) {
+            let tmp = format!("__sf_{}", *tmp_counter);
+            *tmp_counter += 1;
+            pre.push(IoStmt::Let {
+                name: tmp.clone(),
+                expr: IoExpr::ExtCall {
+                    name: "__struct_get".to_string(),
+                    args: vec![IoArg::Var(var.to_string()), IoArg::Str(field.to_string())],
+                },
+            });
+            flat.push(tmp);
+            i += 1;
         } else {
             flat.push(toks[i].clone());
             i += 1;
@@ -471,7 +517,7 @@ fn parse_io_stmts_until(
             continue;
         }
         let head = toks[0].as_str();
-        let is_assign = toks.len() >= 3 && toks[1] == "=";
+        let is_assign = toks.len() >= 3 && matches!(toks[1].as_str(), "=" | "+=" | "-=" | "*=");
         if !is_assign && head == "end" {
             if expect_end {
                 return Ok((out, BlockTerm::End));
@@ -558,6 +604,119 @@ fn parse_io_stmts_until(
             "if" => {
                 let chain = parse_if_chain(&toks[1..], *line_no, lines, pos, tmp_counter)?;
                 out.extend(chain);
+            }
+            "" => {
+                // Assignment / compound assignment / typed local / struct field write.
+                let lhs = toks[0].as_str();
+                let op_tok = toks[1].as_str();
+                let rhs_p = desugar_parens(&toks[2..], *line_no, tmp_counter, &mut out)?;
+                let rhs_in = desugar_infix(&rhs_p, *line_no, tmp_counter, &mut out)?;
+                let rhs_expr = parse_io_expr(&rhs_in, *line_no)?;
+                let compound_op = match op_tok {
+                    "+=" => Some(BinOp::Add),
+                    "-=" => Some(BinOp::Sub),
+                    "*=" => Some(BinOp::Mul),
+                    _ => None,
+                };
+                if let Some((var, field)) = split_field_access(lhs) {
+                    let mut val_arg = match rhs_expr {
+                        IoExpr::Val(a) => a,
+                        other => {
+                            let tmp = format!("__sv_{}", *tmp_counter);
+                            *tmp_counter += 1;
+                            out.push(IoStmt::Let {
+                                name: tmp.clone(),
+                                expr: other,
+                            });
+                            IoArg::Var(tmp)
+                        }
+                    };
+                    if let Some(bop) = compound_op {
+                        let old_tmp = format!("__so_{}", *tmp_counter);
+                        *tmp_counter += 1;
+                        out.push(IoStmt::Let {
+                            name: old_tmp.clone(),
+                            expr: IoExpr::ExtCall {
+                                name: "__struct_get".to_string(),
+                                args: vec![
+                                    IoArg::Var(var.to_string()),
+                                    IoArg::Str(field.to_string()),
+                                ],
+                            },
+                        });
+                        let upd_tmp = format!("__su_{}", *tmp_counter);
+                        *tmp_counter += 1;
+                        out.push(IoStmt::Let {
+                            name: upd_tmp.clone(),
+                            expr: IoExpr::Bin {
+                                op: bop,
+                                a: IoArg::Var(old_tmp),
+                                b: val_arg,
+                            },
+                        });
+                        val_arg = IoArg::Var(upd_tmp);
+                    }
+                    out.push(IoStmt::Expr(IoExpr::ExtCall {
+                        name: "__struct_set".to_string(),
+                        args: vec![
+                            IoArg::Var(var.to_string()),
+                            IoArg::Str(field.to_string()),
+                            val_arg,
+                        ],
+                    }));
+                } else if let Some((vname, sname)) = lhs.split_once(':') {
+                    if compound_op.is_some() || !is_ident(vname) || !is_ident(sname) {
+                        return Err(ParseError {
+                            line: *line_no,
+                            message: format!("invalid typed binding `{lhs} {op_tok} ...`"),
+                        });
+                    }
+                    let val_arg = match rhs_expr {
+                        IoExpr::Val(a) => a,
+                        other => {
+                            let tmp = format!("__sc_{}", *tmp_counter);
+                            *tmp_counter += 1;
+                            out.push(IoStmt::Let {
+                                name: tmp.clone(),
+                                expr: other,
+                            });
+                            IoArg::Var(tmp)
+                        }
+                    };
+                    out.push(IoStmt::Let {
+                        name: vname.to_string(),
+                        expr: IoExpr::ExtCall {
+                            name: "__struct_cast".to_string(),
+                            args: vec![IoArg::Str(sname.to_string()), val_arg],
+                        },
+                    });
+                } else if let Some(bop) = compound_op {
+                    let rhs_arg = match rhs_expr {
+                        IoExpr::Val(a) => a,
+                        other => {
+                            let tmp = format!("__ca_{}", *tmp_counter);
+                            *tmp_counter += 1;
+                            out.push(IoStmt::Let {
+                                name: tmp.clone(),
+                                expr: other,
+                            });
+                            IoArg::Var(tmp)
+                        }
+                    };
+                    out.push(IoStmt::Set {
+                        name: lhs.to_string(),
+                        expr: IoExpr::Bin {
+                            op: bop,
+                            a: IoArg::Var(lhs.to_string()),
+                            b: rhs_arg,
+                        },
+                    });
+                } else {
+                    out.push(IoStmt::Let {
+                        name: lhs.to_string(),
+                        expr: rhs_expr,
+                    });
+                }
             }
             _ => {
                 let flat = desugar_parens(&toks, *line_no, tmp_counter, &mut out)?;
@@ -1022,6 +1181,42 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             Ok(IoExpr::ParseI64 {
                 ptr: parse_io_arg(&toks[1], line_no)?,
                 len: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "alloc" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "alloc expects: alloc <StructName>".into(),
+                });
+            }
+            Ok(IoExpr::ExtCall {
+                name: "__struct_alloc".to_string(),
+                args: vec![IoArg::Str(toks[1].clone())],
+            })
+        }
+        "sizeof" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "sizeof expects: sizeof <StructName>".into(),
+                });
+            }
+            Ok(IoExpr::ExtCall {
+                name: "__struct_sizeof".to_string(),
+                args: vec![IoArg::Str(toks[1].clone())],
+            })
+        }
+        "offsetof" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "offsetof expects: offsetof <StructName> <field>".into(),
+                });
+            }
+            Ok(IoExpr::ExtCall {
+                name: "__struct_offsetof".to_string(),
+                args: vec![IoArg::Str(toks[1].clone()), IoArg::Str(toks[2].clone())],
             })
         }
         "hotswap_poll" => Ok(IoExpr::HotswapPoll),

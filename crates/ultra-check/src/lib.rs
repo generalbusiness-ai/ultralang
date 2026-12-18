@@ -162,4 +162,52 @@ inv tick_nonneg reg_bound tick >= 0
         let fail = model_check(&checked_bug, ModelCheckConfig::default()).unwrap_err();
         assert_eq!(fail.invariant, "no_ghosts");
     }
+
+    #[test]
+    fn general_expr_invariants_prove_conservation_and_catch_violation_with_coi() {
+        let good = r#"
+state Ledger
+reg alice 0..10 6
+reg bob 0..10 4
+reg cosmetic_tick 0..1000000 0
+tbl active cap 4 (status)
+queue pending cap 4
+
+inv conservation expr (reg_get alice + reg_get bob == 10)
+inv total_cap expr (tbl_count active + q_len pending <= 4)
+
+tx TICK ()
+reg_set cosmetic_tick (min (reg_get cosmetic_tick + 1) 1000000)
+
+tx TRANSFER (amt:1..3)
+a = reg_get alice
+b = reg_get bob
+guard a >= amt && b + amt <= 10
+reg_set alice (a - amt)
+reg_set bob (b + amt)
+
+tx ENQUEUE (id:0..3)
+guard (tbl_count active + q_len pending < 4)
+q_push pending id
+
+tx PROMOTE ()
+guard (q_len pending > 0)
+id = q_pop pending
+tbl_put active id 1
+"#;
+        let m = parse_module(good).unwrap();
+        let checked = check_module(m).unwrap();
+        let proof = model_check(&checked, ModelCheckConfig::default()).unwrap();
+        assert!(
+            proof.exhaustive,
+            "COI should prove general expr invariants exhaustively"
+        );
+
+        // Break conservation by leaking 1 unit on transfer — checker must catch it!
+        let bad = good.replace("reg_set bob (b + amt)", "reg_set bob (b + amt - 1)");
+        let m_bad = parse_module(&bad).unwrap();
+        let checked_bad = check_module(m_bad).unwrap();
+        let fail = model_check(&checked_bad, ModelCheckConfig::default()).unwrap_err();
+        assert_eq!(fail.invariant, "conservation");
+    }
 }

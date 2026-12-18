@@ -1264,3 +1264,103 @@ end
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_typed_structs_dot_fields_compound_assign_and_compile_time_safety() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_structs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+extern "/usr/lib/libSystem.B.dylib"
+ext puts (s:str) -> i32
+
+struct Packet (tag:u8, flags:u8, len:i32, payload:i64)
+
+io bump_packet (p:Packet, delta)
+  p.len += delta
+  p.payload *= 2
+  p.payload -= 1
+
+io main ()
+  pkt = alloc Packet
+  pkt.tag = 7
+  pkt.flags = 3
+  pkt.len = 10
+  pkt.payload = 21
+  bump_packet pkt 5
+  sz = sizeof Packet
+  off_len = offsetof Packet len
+  off_pay = offsetof Packet payload
+  acc = 0
+  acc += pkt.tag + pkt.flags + pkt.len + pkt.payload
+  if sz == 16 && off_len == 4 && off_pay == 8 && acc == 66
+    puts "STRUCT_AOT_OK"
+  else
+    puts "STRUCT_AOT_BAD"
+  end
+"#;
+    let p = tmp.join("app.ultra");
+    std::fs::write(&p, src).unwrap();
+
+    // 1. Check + Run (JIT native) + Build (AOT Mach-O) + Pull roundtrip
+    let chk = Command::new(bin)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    let r1 = Command::new(bin)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        r1.status.success() && String::from_utf8_lossy(&r1.stdout).contains("STRUCT_AOT_OK"),
+        "run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let exe = tmp.join("pkt_aot");
+    let bld = Command::new(bin)
+        .args(["build", p.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        bld.status.success() && String::from_utf8_lossy(&bld.stdout).contains("(aot |"),
+        "build aot failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&bld.stdout),
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let r2 = Command::new(&exe).output().unwrap();
+    assert!(
+        r2.status.success() && String::from_utf8_lossy(&r2.stdout).contains("STRUCT_AOT_OK"),
+        "aot run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    // 2. Compile-time safety: unknown field must be rejected naming valid fields!
+    let bad = tmp.join("bad.ultra");
+    std::fs::write(
+        &bad,
+        "struct Point (x, y)\nio main ()\np = alloc Point\np.z = 1\n",
+    )
+    .unwrap();
+    let bad_chk = Command::new(bin)
+        .args(["check", bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bad_err = String::from_utf8_lossy(&bad_chk.stderr);
+    assert!(
+        !bad_chk.status.success()
+            && bad_err.contains("has no field `z`")
+            && bad_err.contains("valid fields: x, y"),
+        "expected compile-time unknown field error, got: {bad_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
