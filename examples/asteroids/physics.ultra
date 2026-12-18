@@ -1,0 +1,669 @@
+# Asteroids physics, fixed-point trig lookup, collisions, rock splitting, and wave flow.
+# Owned by Agent A. Uses only state declared in schema.ultra.
+
+# ---------------------------------------------------------------------------
+# Pure Cranelift-JITted trig lookup: 32-step circle, angle 0=up, 8=right,
+# 16=down, 24=left, scaled by 128 (-128..128).
+# ---------------------------------------------------------------------------
+fn ast_sin32 (ang:i64) -> i64
+  a = mod ang 32
+  q = ge a 16
+  a2 = sel q (sub a 16) a
+  r0 = min a2 (sub 16 a2)
+  # table for r0 = 0..8: sin(r0 * 11.25 deg) * 128
+  v = 0
+  v = sel (eq r0 1) 25 v
+  v = sel (eq r0 2) 49 v
+  v = sel (eq r0 3) 71 v
+  v = sel (eq r0 4) 91 v
+  v = sel (eq r0 5) 106 v
+  v = sel (eq r0 6) 118 v
+  v = sel (eq r0 7) 126 v
+  v = sel (eq r0 8) 128 v
+  nv = neg v
+  sel q nv v
+
+fn dir_dx (ang:i64) -> i64
+  call ast_sin32 ang
+
+fn dir_dy (ang:i64) -> i64
+  s = call ast_sin32 (add ang 8)
+  neg s
+
+# ---------------------------------------------------------------------------
+# Transactions on state Asteroids (all writes clamped inside declared bounds).
+# ---------------------------------------------------------------------------
+tx AST_TICK ()
+  t = reg_get tick
+  t1 = add t 1
+  t2 = min t1 1000000000
+  reg_set tick t2
+  fc = reg_get fire_cd
+  fc1 = sub fc 1
+  fc2 = max fc1 0
+  reg_set fire_cd fc2
+  hc = reg_get hyper_cd
+  hc1 = sub hc 1
+  hc2 = max hc1 0
+  reg_set hyper_cd hc2
+  iv = reg_get invuln
+  iv1 = sub iv 1
+  iv2 = max iv1 0
+  reg_set invuln iv2
+  id 1
+
+tx AST_RESET ()
+  reg_set tick 0
+  reg_set score 0
+  reg_set lives 3
+  reg_set wave 1
+  reg_set game_over 0
+  reg_set ship_x16 5120
+  reg_set ship_y16 3840
+  reg_set ship_vx16 0
+  reg_set ship_vy16 0
+  reg_set ship_ang 0
+  reg_set thrusting 0
+  reg_set invuln 60
+  reg_set fire_cd 0
+  reg_set hyper_cd 0
+  reg_set next_bul 0
+  reg_set next_rock 0
+  reg_set next_spark 0
+  reg_set sfx_req 0
+  id 1
+
+tx AST_ROTATE (d:-1..1)
+  ang = reg_get ship_ang
+  na = mod (add ang d) 32
+  reg_set ship_ang na
+  id 1
+
+tx AST_DAMP ()
+  vx = reg_get ship_vx16
+  vy = reg_get ship_vy16
+  nvx0 = divz (mul vx 15) 16
+  nvy0 = divz (mul vy 15) 16
+  nvx1 = max nvx0 -128
+  nvx2 = min nvx1 128
+  nvy1 = max nvy0 -128
+  nvy2 = min nvy1 128
+  reg_set ship_vx16 nvx2
+  reg_set ship_vy16 nvy2
+  id 1
+
+tx AST_THRUST ()
+  ang = reg_get ship_ang
+  dx = call dir_dx ang
+  dy = call dir_dy ang
+  ax = divz dx 8
+  ay = divz dy 8
+  vx = reg_get ship_vx16
+  vy = reg_get ship_vy16
+  nvx0 = add vx ax
+  nvy0 = add vy ay
+  nvx1 = max nvx0 -128
+  nvx2 = min nvx1 128
+  nvy1 = max nvy0 -128
+  nvy2 = min nvy1 128
+  reg_set ship_vx16 nvx2
+  reg_set ship_vy16 nvy2
+  reg_set thrusting 1
+  id 1
+
+tx AST_COAST ()
+  reg_set thrusting 0
+  id 1
+
+tx AST_MOVE_SHIP ()
+  x = reg_get ship_x16
+  y = reg_get ship_y16
+  vx = reg_get ship_vx16
+  vy = reg_get ship_vy16
+  nx = mod (add x vx) 10240
+  ny = mod (add y vy) 7680
+  reg_set ship_x16 nx
+  reg_set ship_y16 ny
+  id 1
+
+tx AST_SET_SHIP (x:0..10240, y:0..7680, ang:0..31, vx:-128..128, vy:-128..128)
+  x1 = max x 0
+  x2 = min x1 10240
+  y1 = max y 0
+  y2 = min y1 7680
+  a1 = mod ang 32
+  vx1 = max vx -128
+  vx2 = min vx1 128
+  vy1 = max vy -128
+  vy2 = min vy1 128
+  reg_set ship_x16 x2
+  reg_set ship_y16 y2
+  reg_set ship_ang a1
+  reg_set ship_vx16 vx2
+  reg_set ship_vy16 vy2
+  reg_set thrusting 0
+  id 1
+
+tx AST_SET_INVULN (v:0..120)
+  v1 = max v 0
+  v2 = min v1 120
+  reg_set invuln v2
+  id 1
+
+tx AST_HYPERSPACE (x:0..10240, y:0..7680)
+  x1 = max x 0
+  x2 = min x1 10240
+  y1 = max y 0
+  y2 = min y1 7680
+  reg_set ship_x16 x2
+  reg_set ship_y16 y2
+  reg_set ship_vx16 0
+  reg_set ship_vy16 0
+  reg_set hyper_cd 90
+  iv = reg_get invuln
+  iv1 = max iv 30
+  iv2 = min iv1 120
+  reg_set invuln iv2
+  id 1
+
+tx AST_RESPAWN_SHIP ()
+  reg_set ship_x16 5120
+  reg_set ship_y16 3840
+  reg_set ship_vx16 0
+  reg_set ship_vy16 0
+  reg_set ship_ang 0
+  reg_set thrusting 0
+  reg_set invuln 90
+  id 1
+
+tx AST_FIRE_BULLET ()
+  ang = reg_get ship_ang
+  x = reg_get ship_x16
+  y = reg_get ship_y16
+  vx = reg_get ship_vx16
+  vy = reg_get ship_vy16
+  dx = call dir_dx ang
+  dy = call dir_dy ang
+  ox = divz dx 4
+  oy = divz dy 4
+  bx = mod (add x ox) 10240
+  by = mod (add y oy) 7680
+  d3x = sub dx (divz dx 4)
+  d3y = sub dy (divz dy 4)
+  bvx0 = add d3x (divz vx 2)
+  bvy0 = add d3y (divz vy 2)
+  bvx1 = max bvx0 -256
+  bvx2 = min bvx1 256
+  bvy1 = max bvy0 -256
+  bvy2 = min bvy1 256
+  slot = reg_get next_bul
+  tbl_put bullets slot bx by bvx2 bvy2 60
+  n = add slot 1
+  n2 = mod n 16
+  reg_set next_bul n2
+  reg_set fire_cd 8
+  id slot
+
+tx AST_MOVE_BULLET (id:0..15, x:0..10240, y:0..7680, ttl:0..60)
+  has = tbl_has bullets id
+  guard has
+  vx = tbl_get bullets id 2
+  vy = tbl_get bullets id 3
+  x1 = max x 0
+  x2 = min x1 10240
+  y1 = max y 0
+  y2 = min y1 7680
+  t1 = max ttl 0
+  t2 = min t1 60
+  tbl_put bullets id x2 y2 vx vy t2
+  id 1
+
+tx AST_DEL_BULLET (id:0..15)
+  tbl_del bullets id
+  id 1
+
+tx AST_SPAWN_ROCK (x:0..10240, y:0..7680, vx:-128..128, vy:-128..128, size:1..3, spin:0..31)
+  x1 = max x 0
+  x2 = min x1 10240
+  y1 = max y 0
+  y2 = min y1 7680
+  vx1 = max vx -128
+  vx2 = min vx1 128
+  vy1 = max vy -128
+  vy2 = min vy1 128
+  s1 = max size 1
+  s2 = min s1 3
+  sp = mod spin 32
+  slot = reg_get next_rock
+  tbl_put rocks slot x2 y2 vx2 vy2 s2 sp
+  n = add slot 1
+  n2 = mod n 32
+  reg_set next_rock n2
+  id slot
+
+tx AST_MOVE_ROCK (id:0..31, x:0..10240, y:0..7680, vx:-128..128, vy:-128..128, spin:0..31)
+  has = tbl_has rocks id
+  guard has
+  size = tbl_get rocks id 4
+  x1 = max x 0
+  x2 = min x1 10240
+  y1 = max y 0
+  y2 = min y1 7680
+  vx1 = max vx -128
+  vx2 = min vx1 128
+  vy1 = max vy -128
+  vy2 = min vy1 128
+  sp = mod spin 32
+  tbl_put rocks id x2 y2 vx2 vy2 size sp
+  id 1
+
+tx AST_DEL_ROCK (id:0..31)
+  tbl_del rocks id
+  id 1
+
+tx AST_SPAWN_SPARK (x:0..640, y:0..480, vx:-8..8, vy:-8..8, ttl:0..30)
+  x1 = max x 0
+  x2 = min x1 640
+  y1 = max y 0
+  y2 = min y1 480
+  vx1 = max vx -8
+  vx2 = min vx1 8
+  vy1 = max vy -8
+  vy2 = min vy1 8
+  t1 = max ttl 0
+  t2 = min t1 30
+  slot = reg_get next_spark
+  tbl_put sparks slot x2 y2 vx2 vy2 t2
+  n = add slot 1
+  n2 = mod n 32
+  reg_set next_spark n2
+  id slot
+
+tx AST_MOVE_SPARK (id:0..31, x:0..640, y:0..480, ttl:0..30)
+  has = tbl_has sparks id
+  guard has
+  vx = tbl_get sparks id 2
+  vy = tbl_get sparks id 3
+  x1 = max x 0
+  x2 = min x1 640
+  y1 = max y 0
+  y2 = min y1 480
+  t1 = max ttl 0
+  t2 = min t1 30
+  tbl_put sparks id x2 y2 vx vy t2
+  id 1
+
+tx AST_DEL_SPARK (id:0..31)
+  tbl_del sparks id
+  id 1
+
+tx AST_ADD_SCORE (pts:0..1000)
+  p1 = max pts 0
+  p2 = min p1 1000
+  s = reg_get score
+  ns = add s p2
+  ns1 = max ns 0
+  ns2 = min ns1 999999
+  reg_set score ns2
+  id 1
+
+tx AST_LOSE_LIFE ()
+  l = reg_get lives
+  l1 = sub l 1
+  l2 = max l1 0
+  reg_set lives l2
+  id l2
+
+tx AST_GAME_OVER ()
+  reg_set game_over 1
+  id 1
+
+tx AST_ADVANCE_WAVE ()
+  w = reg_get wave
+  w1 = add w 1
+  w2 = max w1 1
+  w3 = min w2 99
+  reg_set wave w3
+  id w3
+
+# ---------------------------------------------------------------------------
+# IO helpers.
+# ---------------------------------------------------------------------------
+io ast_clear_tables ()
+  for_tbl rocks id
+    step AST_DEL_ROCK id
+  end
+  for_tbl bullets id
+    step AST_DEL_BULLET id
+  end
+  for_tbl sparks id
+    step AST_DEL_SPARK id
+  end
+  0
+
+io ast_spawn_wave (n)
+  cnt = max n 1
+  cnt = min cnt 32
+  stp = divz 32 cnt
+  for_range i 0 cnt
+    ang = mod (mul i stp) 32
+    dx = call dir_dx ang
+    dy = call dir_dy ang
+    ox = mul dx 20
+    oy = mul dy 16
+    x = mod (add 5120 ox) 10240
+    y = mod (add 3840 oy) 7680
+    w = reg_get wave
+    vang = mod (add (mul i 5) (mul w 7)) 32
+    vdx = call dir_dx vang
+    vdy = call dir_dy vang
+    vx = divz vdx 4
+    vy = divz vdy 4
+    spin = mod (add (mul i 7) w) 32
+    step AST_SPAWN_ROCK x y vx vy 3 spin
+  end
+  0
+
+io ast_spawn_sparks (px, py, n)
+  x = max px 0
+  x = min x 640
+  y = max py 0
+  y = min y 480
+  for_range j 0 n
+    ang = mod (mul j 3) 32
+    dx = call dir_dx ang
+    dy = call dir_dy ang
+    vx = divz dx 16
+    vy = divz dy 16
+    step AST_SPAWN_SPARK x y vx vy 20
+  end
+  0
+
+io ast_hyperspace ()
+  tk = reg_get tick
+  found = 0
+  px = 5120
+  py = 3840
+  for_range i 0 8
+    if eq found 0
+      cx = mod (add (mul tk 977) (mul i 1237)) 10240
+      cy = mod (add (mul tk 613) (mul i 719)) 7680
+      safe = 1
+      for_tbl rocks rid
+        if eq safe 1
+          hasr = tbl_has rocks rid
+          if hasr
+            rx = tbl_get rocks rid 0
+            ry = tbl_get rocks rid 1
+            rsize = tbl_get rocks rid 4
+            is3 = eq rsize 3
+            is2 = eq rsize 2
+            r16a = sel is2 256 144
+            r16 = sel is3 448 r16a
+            lim = add r16 512
+            ddx = abs (sub cx rx)
+            ddy = abs (sub cy ry)
+            inx = le ddx lim
+            iny = le ddy lim
+            if and inx iny
+              set safe 0
+            end
+          end
+        end
+      end
+      if safe
+        set px cx
+        set py cy
+        set found 1
+      end
+    end
+  end
+  step AST_HYPERSPACE px py
+  0
+
+# ---------------------------------------------------------------------------
+# Required exports: init_asteroids / update_asteroids.
+# ---------------------------------------------------------------------------
+io init_asteroids ()
+  io_call ast_clear_tables
+  step AST_RESET
+  io_call ast_spawn_wave 4
+  0
+
+io update_asteroids (keys)
+  step AST_TICK
+  go = reg_get game_over
+  if go
+    rkey = ptr_read_u8 keys 21
+    if rkey
+      io_call init_asteroids
+    end
+  else
+    # Rotation: Left/A CCW, Right/D CW.
+    left0 = ptr_read_u8 keys 80
+    left1 = ptr_read_u8 keys 4
+    lft = or left0 left1
+    if lft
+      step AST_ROTATE -1
+    end
+    right0 = ptr_read_u8 keys 79
+    right1 = ptr_read_u8 keys 7
+    rgt = or right0 right1
+    if rgt
+      step AST_ROTATE 1
+    end
+
+    # Thrust / coast, damping, move & wrap.
+    step AST_DAMP
+    up0 = ptr_read_u8 keys 82
+    up1 = ptr_read_u8 keys 26
+    upk = or up0 up1
+    if upk
+      step AST_THRUST
+    else
+      step AST_COAST
+    end
+    step AST_MOVE_SHIP
+
+    # Fire bullet.
+    spkey = ptr_read_u8 keys 44
+    fcd = reg_get fire_cd
+    fcd0 = eq fcd 0
+    bcnt = tbl_count bullets
+    canb = lt bcnt 16
+    wantf = and spkey fcd0
+    wantf2 = and wantf canb
+    if wantf2
+      step AST_FIRE_BULLET
+      step REQ_SFX 1
+    end
+
+    # Hyperspace: Shift/H when ready.
+    sh0 = ptr_read_u8 keys 225
+    sh1 = ptr_read_u8 keys 11
+    hk = or sh0 sh1
+    hcd = reg_get hyper_cd
+    hcd0 = eq hcd 0
+    wanth = and hk hcd0
+    if wanth
+      io_call ast_hyperspace
+    end
+
+    # Move bullets (wrap, ttl decay).
+    for_tbl bullets bid
+      hasb = tbl_has bullets bid
+      if hasb
+        bx = tbl_get bullets bid 0
+        by = tbl_get bullets bid 1
+        bvx = tbl_get bullets bid 2
+        bvy = tbl_get bullets bid 3
+        bttl = tbl_get bullets bid 4
+        if le bttl 1
+          step AST_DEL_BULLET bid
+        else
+          nbx = mod (add bx bvx) 10240
+          nby = mod (add by bvy) 7680
+          nt = sub bttl 1
+          step AST_MOVE_BULLET bid nbx nby nt
+        end
+      end
+    end
+
+    # Move rocks (wrap, spin).
+    for_tbl rocks rid
+      hasr = tbl_has rocks rid
+      if hasr
+        rx = tbl_get rocks rid 0
+        ry = tbl_get rocks rid 1
+        rvx = tbl_get rocks rid 2
+        rvy = tbl_get rocks rid 3
+        rspin = tbl_get rocks rid 5
+        nrx = mod (add rx rvx) 10240
+        nry = mod (add ry rvy) 7680
+        nspin = mod (add rspin 1) 32
+        step AST_MOVE_ROCK rid nrx nry rvx rvy nspin
+      end
+    end
+
+    # Bullets vs rocks: destroy, score, sparks, SFX 2, and split.
+    for_tbl bullets bid
+      hasb = tbl_has bullets bid
+      if hasb
+        bx = tbl_get bullets bid 0
+        by = tbl_get bullets bid 1
+        hit = 0
+        for_tbl rocks rid
+          if eq hit 0
+            hasr = tbl_has rocks rid
+            if hasr
+              rx = tbl_get rocks rid 0
+              ry = tbl_get rocks rid 1
+              rvx = tbl_get rocks rid 2
+              rvy = tbl_get rocks rid 3
+              rsize = tbl_get rocks rid 4
+              rspin = tbl_get rocks rid 5
+              rdx = abs (sub bx rx)
+              rdy = abs (sub by ry)
+              is3 = eq rsize 3
+              is2 = eq rsize 2
+              r16a = sel is2 256 144
+              r16 = sel is3 448 r16a
+              lim = add r16 48
+              inx = le rdx lim
+              iny = le rdy lim
+              hb = and inx iny
+              if hb
+                set hit 1
+                step AST_DEL_BULLET bid
+                step AST_DEL_ROCK rid
+                px = divz rx 16
+                py = divz ry 16
+                io_call ast_spawn_sparks px py 6
+                pts1 = sel is2 50 100
+                pts = sel is3 20 pts1
+                step AST_ADD_SCORE pts
+                step REQ_SFX 2
+                can_split = ge rsize 2
+                if can_split
+                  csize = sel is3 2 1
+                  spd = sel is3 40 56
+                  half = divz spd 2
+                  vx1a = add rvx spd
+                  vy1a = add rvy half
+                  vx2a = sub rvx spd
+                  vy2a = sub rvy half
+                  vx1 = max (min vx1a 128) -128
+                  vy1 = max (min vy1a 128) -128
+                  vx2 = max (min vx2a 128) -128
+                  vy2 = max (min vy2a 128) -128
+                  spin2 = mod (add rspin 16) 32
+                  step AST_SPAWN_ROCK rx ry vx1 vy1 csize rspin
+                  step AST_SPAWN_ROCK rx ry vx2 vy2 csize spin2
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+
+    # Ship vs rocks (only when vulnerable).
+    inv = reg_get invuln
+    vuln = eq inv 0
+    if vuln
+      sx = reg_get ship_x16
+      sy = reg_get ship_y16
+      shit = 0
+      for_tbl rocks rid
+        if eq shit 0
+          hasr = tbl_has rocks rid
+          if hasr
+            rx = tbl_get rocks rid 0
+            ry = tbl_get rocks rid 1
+            rsize = tbl_get rocks rid 4
+            sdx = abs (sub sx rx)
+            sdy = abs (sub sy ry)
+            is3 = eq rsize 3
+            is2 = eq rsize 2
+            r16a = sel is2 256 144
+            r16 = sel is3 448 r16a
+            lim = add r16 192
+            inx = le sdx lim
+            iny = le sdy lim
+            hb = and inx iny
+            if hb
+              set shit 1
+            end
+          end
+        end
+      end
+      if shit
+        spx = divz sx 16
+        spy = divz sy 16
+        io_call ast_spawn_sparks spx spy 12
+        step AST_LOSE_LIFE
+        step REQ_SFX 3
+        lv = reg_get lives
+        if gt lv 0
+          step AST_RESPAWN_SHIP
+        else
+          step AST_GAME_OVER
+        end
+      end
+    end
+
+    # Wave clear: advance and spawn min(4 + wave, 12) large rocks.
+    rc = tbl_count rocks
+    go2 = reg_get game_over
+    if eq rc 0
+      if eq go2 0
+        step AST_ADVANCE_WAVE
+        wv = reg_get wave
+        n0 = add wv 4
+        n = min n0 12
+        io_call ast_spawn_wave n
+        step REQ_SFX 5
+      end
+    end
+  end
+
+  # Sparks decay/move regardless of game over.
+  for_tbl sparks sid
+    hass = tbl_has sparks sid
+    if hass
+      spx = tbl_get sparks sid 0
+      spy = tbl_get sparks sid 1
+      svx = tbl_get sparks sid 2
+      svy = tbl_get sparks sid 3
+      sttl = tbl_get sparks sid 4
+      if le sttl 1
+        step AST_DEL_SPARK sid
+      else
+        nsx = max 0 (min (add spx svx) 640)
+        nsy = max 0 (min (add spy svy) 480)
+        nst = sub sttl 1
+        step AST_MOVE_SPARK sid nsx nsy nst
+      end
+    end
+  end
+  0
