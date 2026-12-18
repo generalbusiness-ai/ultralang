@@ -1,10 +1,12 @@
 //! Sub-millisecond Cranelift native JIT compiler and array kernel executor for ultralang.
 
 pub mod array_jit;
+pub mod io_host_jit;
 pub mod io_jit;
 pub mod runtime_ops;
 
 pub use array_jit::{CompiledArrayKernel, CompiledPipelineKernel, NativeArrayFn, NativePipelineFn};
+pub use io_host_jit::{IoHostVtable, NativeEffectfulIoFn};
 pub use io_jit::NativeIoFn;
 pub use runtime_ops::{EvalError, Value};
 
@@ -66,8 +68,10 @@ pub struct UltraJit {
     array_cache: HashMap<ContentHash, CompiledArrayKernel>,
     pipeline_cache: HashMap<ContentHash, CompiledPipelineKernel>,
     io_cache: HashMap<ContentHash, (FuncId, NativeIoFn)>,
+    eff_io_cache: HashMap<ContentHash, (FuncId, NativeEffectfulIoFn)>,
     const_tables: HashMap<String, (*const i64, usize)>,
     const_arena: Vec<Box<[i64]>>,
+    cstring_arena: Vec<std::ffi::CString>,
     fn_counter: u64,
 }
 
@@ -90,8 +94,10 @@ impl UltraJit {
             array_cache: HashMap::new(),
             pipeline_cache: HashMap::new(),
             io_cache: HashMap::new(),
+            eff_io_cache: HashMap::new(),
             const_tables: HashMap::new(),
             const_arena: Vec::new(),
+            cstring_arena: Vec::new(),
             fn_counter: 0,
         })
     }
@@ -278,6 +284,36 @@ impl UltraJit {
                     break;
                 }
             }
+
+            // Pass 5: Compile ALL remaining effectful `io` routines to native ARM64/x86_64 via
+            // `IoHostVtable` trampolines so 100% of `io` code executes natively!
+            let uses_hotswap = checked
+                .module
+                .ios
+                .iter()
+                .any(|d| stmts_use_hotswap(&d.body));
+            for io_def in io_rem {
+                let key = io_cache_key(mod_hash, &io_def.name);
+                if self.eff_io_cache.contains_key(&key) {
+                    cache_hits += 1;
+                    continue;
+                }
+                if let Ok((fid, native_eff)) = io_host_jit::compile_io_def_effectful(
+                    &mut self.module,
+                    &mut self.builder_ctx,
+                    &mut self.fn_counter,
+                    io_def,
+                    checked,
+                    &scalar_ids,
+                    &io_ids,
+                    !uses_hotswap,
+                    &self.const_tables,
+                    &mut self.cstring_arena,
+                ) {
+                    self.eff_io_cache.insert(key, (fid, native_eff));
+                    newly_compiled_native += 1;
+                }
+            }
         }
 
         Ok(CompileStats {
@@ -302,6 +338,15 @@ impl UltraJit {
     pub fn get_native_io(&self, module_hash: ContentHash, io_name: &str) -> Option<NativeIoFn> {
         let key = io_cache_key(module_hash, io_name);
         self.io_cache.get(&key).map(|(_, f)| *f)
+    }
+
+    pub fn get_native_effectful_io(
+        &self,
+        module_hash: ContentHash,
+        io_name: &str,
+    ) -> Option<NativeEffectfulIoFn> {
+        let key = io_cache_key(module_hash, io_name);
+        self.eff_io_cache.get(&key).map(|(_, f)| *f)
     }
 
     /// Executes any `CheckedFn` in `checked`: uses direct Cranelift native ARM64/x86_64 code for
@@ -1124,7 +1169,12 @@ fn io_cache_key(module_hash: ContentHash, io_name: &str) -> ContentHash {
 pub(crate) fn is_inlinable_scalar(f: &CheckedFn) -> bool {
     is_native_scalar_eligible(f)
         && f.def.ops.len() <= 64
-        && f.def.ops.iter().all(|op| !matches!(op, Op::Fix { .. }))
+        && f.def.ops.iter().all(|op| {
+            !matches!(
+                op,
+                Op::Fix { .. } | Op::ConstGet { .. } | Op::ConstLen { .. }
+            )
+        })
 }
 
 pub(crate) fn emit_scalar_fn_inline(
@@ -1193,6 +1243,34 @@ pub(crate) fn emit_cl_un(b: &mut FunctionBuilder, op: UnOp, x: ClVal) -> ClVal {
             b.ins().uextend(types::I64, cmp)
         }
     }
+}
+
+fn stmts_use_hotswap(stmts: &[ultra_ir::IoStmt]) -> bool {
+    for s in stmts {
+        match s {
+            ultra_ir::IoStmt::Let {
+                expr: ultra_ir::IoExpr::HotswapPoll,
+                ..
+            }
+            | ultra_ir::IoStmt::Set {
+                expr: ultra_ir::IoExpr::HotswapPoll,
+                ..
+            }
+            | ultra_ir::IoStmt::Expr(ultra_ir::IoExpr::HotswapPoll) => return true,
+            ultra_ir::IoStmt::If {
+                body, else_body, ..
+            } if stmts_use_hotswap(body) || stmts_use_hotswap(else_body) => return true,
+            ultra_ir::IoStmt::While { body, .. }
+            | ultra_ir::IoStmt::ForRange { body, .. }
+            | ultra_ir::IoStmt::ForTbl { body, .. }
+                if stmts_use_hotswap(body) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_native_scalar_eligible(f: &CheckedFn) -> bool {

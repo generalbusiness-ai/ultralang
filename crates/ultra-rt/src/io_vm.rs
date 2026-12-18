@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use ultra_check::CheckedModule;
 use ultra_ir::{BinOp, FfiTy, IoArg, IoDef, IoExpr, IoStmt, UnOp};
-use ultra_jit::{NativeIoFn, NativeScalarFn, UltraJit};
+use ultra_jit::{NativeEffectfulIoFn, NativeIoFn, NativeScalarFn, UltraJit};
 
 #[derive(Debug, Clone, Copy)]
 pub enum FastArg {
@@ -188,6 +188,8 @@ pub struct CompiledIoFn {
     pub body: Vec<FastStmt>,
     /// Native Cranelift machine code for eligible pure-compute `io` routines.
     pub native: Option<NativeIoFn>,
+    /// Native Cranelift machine code for effectful `io` routines (dispatches effects via `IoHostVtable`).
+    pub native_eff: Option<NativeEffectfulIoFn>,
 }
 
 #[derive(Debug)]
@@ -198,6 +200,14 @@ pub struct CompiledIoProgram {
     pub cstrings: Vec<CString>,
     /// Pre-resolved C symbol pointers indexed by `checked.module.externs` index (0 = unresolved).
     pub ext_ptrs: Vec<*mut c_void>,
+    /// Return FFI types indexed by `checked.module.externs` index.
+    pub ext_ret_tys: Vec<FfiTy>,
+    /// Name tables captured at this epoch so a running native frame survives live hot-swaps.
+    pub reg_names: Vec<String>,
+    pub tbl_names: Vec<String>,
+    pub rel_names: Vec<String>,
+    pub tx_names: Vec<String>,
+    pub fn_names: Vec<String>,
 }
 
 // SAFETY: CompiledIoProgram is only used on the thread owning `LiveRuntime`.
@@ -215,12 +225,14 @@ impl CompiledIoProgram {
 
         let mut ext_name_to_idx = HashMap::with_capacity(checked.module.externs.len());
         let mut ext_ptrs = Vec::with_capacity(checked.module.externs.len());
+        let mut ext_ret_tys = Vec::with_capacity(checked.module.externs.len());
         for (i, ext) in checked.module.externs.iter().enumerate() {
             ext_name_to_idx.insert(ext.alias.clone(), i);
             // Resolve eagerly if library is present; keep null on failure so unused externs
             // don't break headless checks/tests without that shared library.
             let ptr = ffi.resolve(ext).unwrap_or(std::ptr::null_mut());
             ext_ptrs.push(ptr);
+            ext_ret_tys.push(ext.ret);
         }
 
         let mut tx_name_to_idx = HashMap::with_capacity(checked.txs.len());
@@ -243,8 +255,20 @@ impl CompiledIoProgram {
                 &mut cstrings,
             )?;
             compiled.native = jit.get_native_io(mod_hash, &io_def.name);
+            compiled.native_eff = jit.get_native_effectful_io(mod_hash, &io_def.name);
             routines.push(compiled);
         }
+
+        let (reg_names, tbl_names, rel_names) = match &checked.module.state {
+            Some(s) => (
+                s.regs.iter().map(|r| r.name.clone()).collect(),
+                s.tables.iter().map(|t| t.name.clone()).collect(),
+                s.rels.iter().map(|r| r.name.clone()).collect(),
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        let tx_names = checked.txs.iter().map(|t| t.def.name.clone()).collect();
+        let fn_names = checked.fns.iter().map(|f| f.def.name.clone()).collect();
 
         Ok(Self {
             epoch,
@@ -252,6 +276,12 @@ impl CompiledIoProgram {
             name_to_idx,
             cstrings,
             ext_ptrs,
+            ext_ret_tys,
+            reg_names,
+            tbl_names,
+            rel_names,
+            tx_names,
+            fn_names,
         })
     }
 
@@ -677,6 +707,7 @@ fn compile_io_def(
         num_slots: compiler.next_slot as usize,
         body,
         native: None,
+        native_eff: None,
     })
 }
 

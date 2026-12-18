@@ -595,8 +595,8 @@ id got
         .unwrap();
     let chk_s = String::from_utf8_lossy(&chk.stdout);
     assert!(
-        chk.status.success() && chk_s.contains("native:1"),
-        "expected native:1 in check output, got: {chk_s}"
+        chk.status.success() && chk_s.contains("native:2"),
+        "expected native:2 in check output, got: {chk_s}"
     );
 
     // Round-trip build -> unpack -> run
@@ -674,8 +674,8 @@ id res
         .unwrap();
     let chk_s = String::from_utf8_lossy(&chk.stdout);
     assert!(
-        chk.status.success() && chk_s.contains("native:2"),
-        "expected native:2 (sum_to + batch_sum), got: {chk_s} {}",
+        chk.status.success() && chk_s.contains("native:3"),
+        "expected native:3 (all 3 io routines native), got: {chk_s} {}",
         String::from_utf8_lossy(&chk.stderr)
     );
 
@@ -799,8 +799,8 @@ id all
         .unwrap();
     let chk_s = String::from_utf8_lossy(&chk.stdout);
     assert!(
-        chk.status.success() && chk_s.contains("native:4"),
-        "expected native:4, got: {chk_s} {}",
+        chk.status.success() && chk_s.contains("native:5"),
+        "expected native:5 (all 2 fns + 3 ios native), got: {chk_s} {}",
         String::from_utf8_lossy(&chk.stderr)
     );
 
@@ -884,8 +884,8 @@ c_exit 1
         .unwrap();
     let chk_s = String::from_utf8_lossy(&chk.stdout);
     assert!(
-        chk.status.success() && chk_s.contains("native:1"),
-        "expected native:1, got: {chk_s} {}",
+        chk.status.success() && chk_s.contains("native:2"),
+        "expected native:2 (all 2 ios native), got: {chk_s} {}",
         String::from_utf8_lossy(&chk.stderr)
     );
 
@@ -974,8 +974,8 @@ id v
         .unwrap();
     let chk_s = String::from_utf8_lossy(&chk.stdout);
     assert!(
-        chk.status.success() && chk_s.contains("native:1"),
-        "expected native:1, got: {chk_s} {}",
+        chk.status.success() && chk_s.contains("native:3"),
+        "expected native:3 (all 3 ios native), got: {chk_s} {}",
         String::from_utf8_lossy(&chk.stderr)
     );
 
@@ -1129,7 +1129,7 @@ end
         .unwrap();
     let chk_out = String::from_utf8_lossy(&chk.stdout);
     assert!(
-        chk.status.success() && chk_out.contains("native:2") && chk_out.contains("exhaustive:true"),
+        chk.status.success() && chk_out.contains("native:3") && chk_out.contains("exhaustive:true"),
         "check failed:\nstdout={chk_out}\nstderr={}",
         String::from_utf8_lossy(&chk.stderr)
     );

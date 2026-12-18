@@ -27,7 +27,7 @@ use ultra_ir::{
     BinaryError, ContentHash, Module, ParseError, StateSchema, load_module_bytes,
     load_module_bytes_raw, load_module_path,
 };
-use ultra_jit::{CompileStats, EvalError, UltraJit, Value, runtime_ops};
+use ultra_jit::{CompileStats, EvalError, IoHostVtable, UltraJit, Value, runtime_ops};
 
 #[derive(Debug, Error)]
 pub enum RtError {
@@ -489,9 +489,41 @@ impl LiveRuntime {
             )));
         }
 
-        // Fast path: 100% Cranelift native machine code for pure-compute `io` routines!
+        // Fast path 1: 100% Cranelift native machine code for pure-compute `io` routines!
         if let Some(native_fn) = routine.native {
             return Ok(native_fn(args.as_ptr()));
+        }
+
+        // Fast path 2: 100% Cranelift native machine code for effectful `io` routines (vtable trampolines)!
+        if let Some(native_eff) = routine.native_eff {
+            let buf_mark = buffers.len();
+            let mut host_ctx = NativeHostCtx {
+                rt: self,
+                prog: Rc::clone(&prog),
+                stack,
+                buffers,
+                watch_state,
+                control_sock,
+                for_tbl_stack: Vec::new(),
+                err: None,
+            };
+            let ret = native_eff(
+                (&mut host_ctx as *mut NativeHostCtx<'_>).cast(),
+                &HOST_VTABLE,
+                args.as_ptr(),
+            );
+            let err = host_ctx.err.take();
+            let buffers_ref = host_ctx.buffers;
+            return match err {
+                Some(e) => {
+                    buffers_ref.reclaim_since(buf_mark, 0);
+                    Err(e)
+                }
+                None => {
+                    buffers_ref.reclaim_since(buf_mark, ret);
+                    Ok(ret)
+                }
+            };
         }
 
         let base = stack.len();
@@ -990,46 +1022,490 @@ impl LiveRuntime {
                 Ok(vals[clamped])
             }
             FastExpr::ConstLen { len } => Ok(*len),
-            FastExpr::HotswapPoll => {
-                let mut swapped = false;
-                #[cfg(unix)]
-                if let Some(sock) = control_sock
-                    && sock.poll(self)
-                {
-                    swapped = true;
-                }
-                if let Some((path, last_stamp, last_check)) = watch_state.as_mut()
-                    && last_check.elapsed().as_millis() >= 100
-                {
-                    *last_check = Instant::now();
-                    let cur_stamp = path_watch_stamp(path);
-                    if cur_stamp != *last_stamp {
-                        *last_stamp = cur_stamp;
-                        match self.hotswap_path(path, ModelCheckConfig::default()) {
-                            Ok(rep) => {
-                                eprintln!(
-                                    "[ultra hotswap] OK epoch={} {} -> {} (mc:{} states, {}us)",
-                                    rep.epoch,
-                                    rep.prev_hash.unwrap_or_default(),
-                                    rep.new_hash,
-                                    rep.model_check.states_explored,
-                                    rep.total_us
-                                );
-                                swapped = true;
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[ultra hotswap] REJECTED (kept live epoch {}): {e}",
-                                    self.epoch
-                                );
-                            }
-                        }
-                    }
-                }
-                Ok(i64::from(swapped))
-            }
+            FastExpr::HotswapPoll => Ok(self.poll_hotswap(watch_state, control_sock)),
         }
     }
+
+    fn poll_hotswap(
+        &mut self,
+        watch_state: &mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
+        #[cfg(unix)] control_sock: Option<&ControlSocket>,
+        #[cfg(not(unix))] control_sock: Option<&()>,
+    ) -> i64 {
+        let mut swapped = false;
+        #[cfg(unix)]
+        if let Some(sock) = control_sock
+            && sock.poll(self)
+        {
+            swapped = true;
+        }
+        if let Some((path, last_stamp, last_check)) = watch_state.as_mut()
+            && last_check.elapsed().as_millis() >= 100
+        {
+            *last_check = Instant::now();
+            let cur_stamp = path_watch_stamp(path);
+            if cur_stamp != *last_stamp {
+                *last_stamp = cur_stamp;
+                match self.hotswap_path(path, ModelCheckConfig::default()) {
+                    Ok(rep) => {
+                        eprintln!(
+                            "[ultra hotswap] OK epoch={} {} -> {} (mc:{} states, {}us)",
+                            rep.epoch,
+                            rep.prev_hash.unwrap_or_default(),
+                            rep.new_hash,
+                            rep.model_check.states_explored,
+                            rep.total_us
+                        );
+                        swapped = true;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[ultra hotswap] REJECTED (kept live epoch {}): {e}",
+                            self.epoch
+                        );
+                    }
+                }
+            }
+        }
+        i64::from(swapped)
+    }
+}
+
+struct NativeHostCtx<'a> {
+    rt: &'a mut LiveRuntime,
+    prog: Rc<CompiledIoProgram>,
+    stack: &'a mut Vec<i64>,
+    buffers: &'a mut BufPool,
+    watch_state: &'a mut Option<(std::path::PathBuf, Option<SystemTime>, Instant)>,
+    #[cfg(unix)]
+    control_sock: Option<&'a ControlSocket>,
+    #[cfg(not(unix))]
+    control_sock: Option<&'a ()>,
+    for_tbl_stack: Vec<Vec<i64>>,
+    err: Option<RtError>,
+}
+
+static HOST_VTABLE: IoHostVtable = IoHostVtable {
+    reg_get: cb_reg_get,
+    tbl_has: cb_tbl_has,
+    tbl_get: cb_tbl_get,
+    tbl_count: cb_tbl_count,
+    rel_count: cb_rel_count,
+    step_tx: cb_step_tx,
+    ext_call: cb_ext_call,
+    io_call: cb_io_call,
+    fn_call: cb_fn_call,
+    buf_alloc: cb_buf_alloc,
+    buf_op: cb_buf_op,
+    arg_op: cb_arg_op,
+    hotswap_poll: cb_hotswap_poll,
+    for_tbl_begin: cb_for_tbl_begin,
+    for_tbl_end: cb_for_tbl_end,
+};
+
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn host_ctx<'a>(raw: *mut std::ffi::c_void) -> &'a mut NativeHostCtx<'a> {
+    unsafe { &mut *(raw.cast::<NativeHostCtx<'a>>()) }
+}
+
+extern "C" fn cb_reg_get(raw: *mut std::ffi::c_void, reg_idx: usize) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let Some(snap) = ctx.rt.state.as_ref() else {
+        ctx.err = Some(RtError::NoState);
+        return 0;
+    };
+    if ctx.prog.epoch == ctx.rt.compiled_io.epoch {
+        snap.regs[reg_idx]
+    } else if let Some(schema) = ctx.rt.active.module.state.as_ref()
+        && let Some(name) = ctx.prog.reg_names.get(reg_idx)
+        && let Some(i) = schema.regs.iter().position(|r| r.name == *name)
+    {
+        snap.regs[i]
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn resolve_live_tbl_idx(ctx: &NativeHostCtx<'_>, tbl_idx: usize) -> Option<usize> {
+    if ctx.prog.epoch == ctx.rt.compiled_io.epoch {
+        Some(tbl_idx)
+    } else {
+        let schema = ctx.rt.active.module.state.as_ref()?;
+        let name = ctx.prog.tbl_names.get(tbl_idx)?;
+        schema.tables.iter().position(|t| t.name == *name)
+    }
+}
+
+extern "C" fn cb_tbl_has(raw: *mut std::ffi::c_void, tbl_idx: usize, id: i64) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let Some(snap) = ctx.rt.state.as_ref() else {
+        ctx.err = Some(RtError::NoState);
+        return 0;
+    };
+    let Some(i) = resolve_live_tbl_idx(ctx, tbl_idx) else {
+        return 0;
+    };
+    i64::from(snap.tables[i].contains_key(&id))
+}
+
+extern "C" fn cb_tbl_get(raw: *mut std::ffi::c_void, tbl_idx: usize, id: i64, col: usize) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let Some(snap) = ctx.rt.state.as_ref() else {
+        ctx.err = Some(RtError::NoState);
+        return 0;
+    };
+    let Some(i) = resolve_live_tbl_idx(ctx, tbl_idx) else {
+        return 0;
+    };
+    snap.tables[i]
+        .get(&id)
+        .and_then(|row| row.get(col))
+        .copied()
+        .unwrap_or(0)
+}
+
+extern "C" fn cb_tbl_count(raw: *mut std::ffi::c_void, tbl_idx: usize) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let Some(snap) = ctx.rt.state.as_ref() else {
+        ctx.err = Some(RtError::NoState);
+        return 0;
+    };
+    let Some(i) = resolve_live_tbl_idx(ctx, tbl_idx) else {
+        return 0;
+    };
+    snap.tables[i].len() as i64
+}
+
+extern "C" fn cb_rel_count(raw: *mut std::ffi::c_void, rel_idx: usize) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let Some(snap) = ctx.rt.state.as_ref() else {
+        ctx.err = Some(RtError::NoState);
+        return 0;
+    };
+    let idx = if ctx.prog.epoch == ctx.rt.compiled_io.epoch {
+        Some(rel_idx)
+    } else {
+        ctx.rt.active.module.state.as_ref().and_then(|s| {
+            let name = ctx.prog.rel_names.get(rel_idx)?;
+            s.rels.iter().position(|r| r.name == *name)
+        })
+    };
+    idx.map_or(0, |i| snap.rels[i].len() as i64)
+}
+
+extern "C" fn cb_step_tx(
+    raw: *mut std::ffi::c_void,
+    tx_idx: usize,
+    args_ptr: *const i64,
+    nargs: usize,
+) -> i64 {
+    #[allow(unsafe_code)]
+    let (ctx, args) = unsafe {
+        (
+            host_ctx(raw),
+            if nargs == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(args_ptr, nargs)
+            },
+        )
+    };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let res = if ctx.prog.epoch == ctx.rt.compiled_io.epoch {
+        ctx.rt.step_by_idx(tx_idx, args)
+    } else if let Some(name) = ctx.prog.tx_names.get(tx_idx).cloned() {
+        ctx.rt.step(&name, args).map(|o| o.return_val)
+    } else {
+        Err(RtError::UnknownTx(format!("tx#{tx_idx}")))
+    };
+    match res {
+        Ok(v) => v,
+        Err(e) => {
+            ctx.err = Some(e);
+            0
+        }
+    }
+}
+
+extern "C" fn cb_ext_call(
+    raw: *mut std::ffi::c_void,
+    ext_idx: usize,
+    args_ptr: *const i64,
+    nargs: usize,
+) -> i64 {
+    #[allow(unsafe_code)]
+    let (ctx, args) = unsafe {
+        (
+            host_ctx(raw),
+            if nargs == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(args_ptr.cast::<u64>(), nargs)
+            },
+        )
+    };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let ptr = ctx.prog.ext_ptrs[ext_idx];
+    let ret_ty = ctx.prog.ext_ret_tys[ext_idx];
+    let res = if !ptr.is_null() {
+        #[allow(unsafe_code)]
+        unsafe {
+            FfiRegistry::call_resolved(ptr, ret_ty, args).map_err(RtError::Io)
+        }
+    } else {
+        let ext = ctx.rt.active.module.externs[ext_idx].clone();
+        ctx.rt.ffi.call(&ext, args).map_err(RtError::Io)
+    };
+    match res {
+        Ok(v) => v,
+        Err(e) => {
+            ctx.err = Some(e);
+            0
+        }
+    }
+}
+
+extern "C" fn cb_io_call(
+    raw: *mut std::ffi::c_void,
+    io_idx: usize,
+    args_ptr: *const i64,
+    nargs: usize,
+) -> i64 {
+    #[allow(unsafe_code)]
+    let (ctx, args) = unsafe {
+        (
+            host_ctx(raw),
+            if nargs == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(args_ptr, nargs)
+            },
+        )
+    };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let target_idx = if ctx.prog.epoch == ctx.rt.compiled_io.epoch {
+        io_idx
+    } else {
+        let name = &ctx.prog.routines[io_idx].name;
+        match ctx.rt.compiled_io.lookup_idx(name) {
+            Some(i) => i,
+            None => {
+                ctx.err = Some(RtError::UnknownIo(name.clone()));
+                return 0;
+            }
+        }
+    };
+    let live_prog = Rc::clone(&ctx.rt.compiled_io);
+    let routine = &live_prog.routines[target_idx];
+    if let Some(native_fn) = routine.native {
+        return native_fn(args.as_ptr());
+    }
+    if let Some(native_eff) = routine.native_eff {
+        let buf_mark = ctx.buffers.len();
+        let prev_prog = std::mem::replace(&mut ctx.prog, live_prog);
+        let ret = native_eff(raw, &HOST_VTABLE, args.as_ptr());
+        ctx.prog = prev_prog;
+        if ctx.err.is_some() {
+            ctx.buffers.reclaim_since(buf_mark, 0);
+            return 0;
+        }
+        ctx.buffers.reclaim_since(buf_mark, ret);
+        return ret;
+    }
+    match ctx.rt.exec_io_by_idx(
+        target_idx,
+        args,
+        ctx.stack,
+        ctx.buffers,
+        ctx.watch_state,
+        ctx.control_sock,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            ctx.err = Some(e);
+            0
+        }
+    }
+}
+
+extern "C" fn cb_fn_call(
+    raw: *mut std::ffi::c_void,
+    fn_idx: usize,
+    args_ptr: *const i64,
+    nargs: usize,
+) -> i64 {
+    #[allow(unsafe_code)]
+    let (ctx, args) = unsafe {
+        (
+            host_ctx(raw),
+            if nargs == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(args_ptr, nargs)
+            },
+        )
+    };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    let Some(name) = ctx.prog.fn_names.get(fn_idx).cloned() else {
+        return 0;
+    };
+    let vals: Vec<Value> = args.iter().copied().map(Value::Scalar).collect();
+    match ctx.rt.call_fn(&name, &vals).and_then(|v| Ok(v.as_scalar()?)) {
+        Ok(v) => v,
+        Err(e) => {
+            ctx.err = Some(e);
+            0
+        }
+    }
+}
+
+extern "C" fn cb_buf_alloc(raw: *mut std::ffi::c_void, size: usize) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    ctx.buffers.alloc(size)
+}
+
+extern "C" fn cb_buf_op(
+    raw: *mut std::ffi::c_void,
+    kind: u32,
+    buf_ptr: i64,
+    off: i64,
+    val: i64,
+) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    if off < 0 {
+        ctx.err = Some(RtError::Io(format!("buf_op negative offset {off}")));
+        return 0;
+    }
+    let ptr = buf_ptr as usize;
+    let uoff = off as usize;
+    let res = match kind {
+        0 => ctx.buffers.set_i32(ptr, uoff, val as i32).map(|()| 0),
+        1 => ctx.buffers.set_i64(ptr, uoff, val).map(|()| 0),
+        2 => ctx.buffers.set_u8(ptr, uoff, (val & 0xFF) as u8).map(|()| 0),
+        3 => ctx.buffers.get_u32(ptr, uoff),
+        4 => ctx.buffers.get_i64(ptr, uoff),
+        5 => ctx.buffers.get_u8(ptr, uoff),
+        _ => Err(RtError::Io(format!("unknown buf_op kind {kind}"))),
+    };
+    match res {
+        Ok(v) => v,
+        Err(e) => {
+            ctx.err = Some(e);
+            0
+        }
+    }
+}
+
+extern "C" fn cb_arg_op(raw: *mut std::ffi::c_void, kind: u32, idx: i64) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    match kind {
+        0 => ctx.rt.cli_args.len() as i64,
+        1 => {
+            if idx < 0 {
+                0
+            } else {
+                ctx.rt
+                    .cli_args
+                    .get(idx as usize)
+                    .map_or(0, |s| s.as_bytes().len() as i64)
+            }
+        }
+        2 => {
+            if idx < 0 {
+                0
+            } else {
+                ctx.rt
+                    .cli_args
+                    .get(idx as usize)
+                    .map_or(0, |s| s.as_ptr() as usize as i64)
+            }
+        }
+        _ => 0,
+    }
+}
+
+extern "C" fn cb_hotswap_poll(raw: *mut std::ffi::c_void) -> i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    if ctx.err.is_some() {
+        return 0;
+    }
+    ctx.rt.poll_hotswap(ctx.watch_state, ctx.control_sock)
+}
+
+extern "C" fn cb_for_tbl_begin(
+    raw: *mut std::ffi::c_void,
+    tbl_idx: usize,
+    out_len: *mut i64,
+) -> *const i64 {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    let keys: Vec<i64> = if ctx.err.is_some() {
+        Vec::new()
+    } else if let (Some(snap), Some(i)) = (ctx.rt.state.as_ref(), resolve_live_tbl_idx(ctx, tbl_idx)) {
+        snap.tables[i].keys().copied().collect()
+    } else {
+        Vec::new()
+    };
+    let len = keys.len() as i64;
+    ctx.for_tbl_stack.push(keys);
+    let ptr = ctx
+        .for_tbl_stack
+        .last()
+        .map_or(std::ptr::null(), Vec::as_ptr);
+    #[allow(unsafe_code)]
+    unsafe {
+        *out_len = len;
+    }
+    ptr
+}
+
+extern "C" fn cb_for_tbl_end(raw: *mut std::ffi::c_void) {
+    #[allow(unsafe_code)]
+    let ctx = unsafe { host_ctx(raw) };
+    ctx.for_tbl_stack.pop();
 }
 
 fn path_watch_stamp(path: &Path) -> Option<SystemTime> {
