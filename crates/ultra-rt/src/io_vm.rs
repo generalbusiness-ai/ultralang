@@ -219,6 +219,50 @@ pub enum FastExpr {
     MapLen {
         map: FastArg,
     },
+    MapKeyPtr {
+        map: FastArg,
+        idx: FastArg,
+    },
+    MapKeyLen {
+        map: FastArg,
+        idx: FastArg,
+    },
+    MapValPtr {
+        map: FastArg,
+        idx: FastArg,
+    },
+    MapValLen {
+        map: FastArg,
+        idx: FastArg,
+    },
+    MapValI64 {
+        map: FastArg,
+        idx: FastArg,
+    },
+    IoWrite {
+        fd: FastArg,
+        ptr: FastArg,
+        len: FastArg,
+    },
+    IoRead {
+        fd: FastArg,
+        ptr: FastArg,
+        cap: FastArg,
+    },
+    FileRead {
+        path_ptr: FastArg,
+        path_len: FastArg,
+    },
+    FileWrite {
+        path_ptr: FastArg,
+        path_len: FastArg,
+        data_ptr: FastArg,
+        data_len: FastArg,
+    },
+    ClockNs,
+    SleepUs {
+        us: FastArg,
+    },
     HotswapPoll,
 }
 
@@ -1057,6 +1101,55 @@ impl<'a> SlotCompiler<'a> {
             }),
             IoExpr::MapLen { map } => Ok(FastExpr::MapLen {
                 map: self.resolve_int_arg(map)?,
+            }),
+            IoExpr::MapKeyPtr { map, idx } => Ok(FastExpr::MapKeyPtr {
+                map: self.resolve_int_arg(map)?,
+                idx: self.resolve_int_arg(idx)?,
+            }),
+            IoExpr::MapKeyLen { map, idx } => Ok(FastExpr::MapKeyLen {
+                map: self.resolve_int_arg(map)?,
+                idx: self.resolve_int_arg(idx)?,
+            }),
+            IoExpr::MapValPtr { map, idx } => Ok(FastExpr::MapValPtr {
+                map: self.resolve_int_arg(map)?,
+                idx: self.resolve_int_arg(idx)?,
+            }),
+            IoExpr::MapValLen { map, idx } => Ok(FastExpr::MapValLen {
+                map: self.resolve_int_arg(map)?,
+                idx: self.resolve_int_arg(idx)?,
+            }),
+            IoExpr::MapValI64 { map, idx } => Ok(FastExpr::MapValI64 {
+                map: self.resolve_int_arg(map)?,
+                idx: self.resolve_int_arg(idx)?,
+            }),
+            IoExpr::IoWrite { fd, ptr, len } => Ok(FastExpr::IoWrite {
+                fd: self.resolve_int_arg(fd)?,
+                ptr: self.resolve_int_arg(ptr)?,
+                len: self.resolve_int_arg(len)?,
+            }),
+            IoExpr::IoRead { fd, ptr, cap } => Ok(FastExpr::IoRead {
+                fd: self.resolve_int_arg(fd)?,
+                ptr: self.resolve_int_arg(ptr)?,
+                cap: self.resolve_int_arg(cap)?,
+            }),
+            IoExpr::FileRead { path_ptr, path_len } => Ok(FastExpr::FileRead {
+                path_ptr: self.resolve_int_arg(path_ptr)?,
+                path_len: self.resolve_int_arg(path_len)?,
+            }),
+            IoExpr::FileWrite {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            } => Ok(FastExpr::FileWrite {
+                path_ptr: self.resolve_int_arg(path_ptr)?,
+                path_len: self.resolve_int_arg(path_len)?,
+                data_ptr: self.resolve_int_arg(data_ptr)?,
+                data_len: self.resolve_int_arg(data_len)?,
+            }),
+            IoExpr::ClockNs => Ok(FastExpr::ClockNs),
+            IoExpr::SleepUs { us } => Ok(FastExpr::SleepUs {
+                us: self.resolve_int_arg(us)?,
             }),
             IoExpr::HotswapPoll => Ok(FastExpr::HotswapPoll),
         }

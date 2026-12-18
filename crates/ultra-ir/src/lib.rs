@@ -535,6 +535,28 @@ pub enum IoExpr {
     MapDel { map: IoArg, kptr: IoArg, klen: IoArg },
     /// Number of live entries in map.
     MapLen { map: IoArg },
+    /// O(1) key pointer of live map entry `idx` (`0 <= idx < map_len m`, else `0`).
+    MapKeyPtr { map: IoArg, idx: IoArg },
+    /// O(1) key length of live map entry `idx` (`0 <= idx < map_len m`, else `-1`).
+    MapKeyLen { map: IoArg, idx: IoArg },
+    /// O(1) byte-value pointer of live map entry `idx` (or `0`).
+    MapValPtr { map: IoArg, idx: IoArg },
+    /// O(1) byte-value length of live map entry `idx` (or `-1`).
+    MapValLen { map: IoArg, idx: IoArg },
+    /// O(1) `i64` value of live map entry `idx` (or `0`).
+    MapValI64 { map: IoArg, idx: IoArg },
+    /// Portable write to file descriptor (`1`=stdout, `2`=stderr, or socket/file fd).
+    IoWrite { fd: IoArg, ptr: IoArg, len: IoArg },
+    /// Portable read from file descriptor into buffer; returns bytes read (`0`=EOF, `<0`=err).
+    IoRead { fd: IoArg, ptr: IoArg, cap: IoArg },
+    /// Reads entire file into a frame-reclaimed `bytes` handle, or returns `0` on error.
+    FileRead { path_ptr: IoArg, path_len: IoArg },
+    /// Writes `data_ptr[0..data_len]` to file path; returns `0` on success, `-1` on error.
+    FileWrite { path_ptr: IoArg, path_len: IoArg, data_ptr: IoArg, data_len: IoArg },
+    /// Monotonic clock in nanoseconds (`i64`).
+    ClockNs,
+    /// Portable microsecond sleep; returns `0`.
+    SleepUs { us: IoArg },
     ArrAlloc { elem_size: u8, len: IoArg },
     ArrGet {
         arr: IoArg,

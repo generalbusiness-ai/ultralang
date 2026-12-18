@@ -239,6 +239,17 @@ struct RtImports {
     map_del: FuncId,
     map_len: FuncId,
     map_clear: FuncId,
+    map_key_ptr: FuncId,
+    map_key_len: FuncId,
+    map_val_ptr: FuncId,
+    map_val_len: FuncId,
+    map_val_i64: FuncId,
+    io_write: FuncId,
+    io_read: FuncId,
+    file_read: FuncId,
+    file_write: FuncId,
+    clock_ns: FuncId,
+    sleep_us: FuncId,
     reg_get: FuncId,
     tbl_has: FuncId,
     tbl_get: FuncId,
@@ -412,6 +423,17 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         map_del: decl_rt("__ultra_map_del", 3, true)?,
         map_len: decl_rt("__ultra_map_len", 1, true)?,
         map_clear: decl_rt("__ultra_map_clear", 1, false)?,
+        map_key_ptr: decl_rt("__ultra_map_key_ptr", 2, true)?,
+        map_key_len: decl_rt("__ultra_map_key_len", 2, true)?,
+        map_val_ptr: decl_rt("__ultra_map_val_ptr", 2, true)?,
+        map_val_len: decl_rt("__ultra_map_val_len", 2, true)?,
+        map_val_i64: decl_rt("__ultra_map_val_i64", 2, true)?,
+        io_write: decl_rt("__ultra_io_write", 3, true)?,
+        io_read: decl_rt("__ultra_io_read", 3, true)?,
+        file_read: decl_rt("__ultra_file_read", 2, true)?,
+        file_write: decl_rt("__ultra_file_write", 4, true)?,
+        clock_ns: decl_rt("__ultra_clock_ns", 0, true)?,
+        sleep_us: decl_rt("__ultra_sleep_us", 1, true)?,
         reg_get: decl_rt("__ultra_reg_get", 1, true)?,
         tbl_has: decl_rt("__ultra_tbl_has", 2, true)?,
         tbl_get: decl_rt("__ultra_tbl_get", 3, true)?,
@@ -660,6 +682,41 @@ fn collect_io_strings(
                     visit_str_arg(default, seen, order);
                 }
                 IoExpr::MapLen { map } => visit_str_arg(map, seen, order),
+                IoExpr::MapKeyPtr { map, idx }
+                | IoExpr::MapKeyLen { map, idx }
+                | IoExpr::MapValPtr { map, idx }
+                | IoExpr::MapValLen { map, idx }
+                | IoExpr::MapValI64 { map, idx } => {
+                    visit_str_arg(map, seen, order);
+                    visit_str_arg(idx, seen, order);
+                }
+                IoExpr::IoWrite { fd, ptr, len } => {
+                    visit_str_arg(fd, seen, order);
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(len, seen, order);
+                }
+                IoExpr::IoRead { fd, ptr, cap } => {
+                    visit_str_arg(fd, seen, order);
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(cap, seen, order);
+                }
+                IoExpr::FileRead { path_ptr, path_len } => {
+                    visit_str_arg(path_ptr, seen, order);
+                    visit_str_arg(path_len, seen, order);
+                }
+                IoExpr::FileWrite {
+                    path_ptr,
+                    path_len,
+                    data_ptr,
+                    data_len,
+                } => {
+                    visit_str_arg(path_ptr, seen, order);
+                    visit_str_arg(path_len, seen, order);
+                    visit_str_arg(data_ptr, seen, order);
+                    visit_str_arg(data_len, seen, order);
+                }
+                IoExpr::ClockNs => {}
+                IoExpr::SleepUs { us } => visit_str_arg(us, seen, order),
                 _ => {}
             },
             IoStmt::BufSetI32 { buf, offset, val }
@@ -880,6 +937,7 @@ fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
                     | IoExpr::ArrAlloc { .. }
                     | IoExpr::BytesNew { .. }
                     | IoExpr::MapNew
+                    | IoExpr::FileRead { .. }
             )
         }
         IoStmt::If {
@@ -930,6 +988,8 @@ struct AotIoCtx<'a, 'b> {
     checked: &'a CheckedModule,
     vars: HashMap<String, Variable>,
     non_neg_vars: HashSet<String>,
+    arr_len_vars: HashMap<String, String>,
+    proven_arr_bounds: HashSet<(String, String)>,
     rt_refs: AotRtRefs,
     ext_refs: HashMap<String, (FuncRef, Vec<FfiTy>, FfiTy)>,
     fn_refs: HashMap<String, FuncRef>,
@@ -980,6 +1040,17 @@ struct AotRtRefs {
     map_del: FuncRef,
     map_len: FuncRef,
     map_clear: FuncRef,
+    map_key_ptr: FuncRef,
+    map_key_len: FuncRef,
+    map_val_ptr: FuncRef,
+    map_val_len: FuncRef,
+    map_val_i64: FuncRef,
+    io_write: FuncRef,
+    io_read: FuncRef,
+    file_read: FuncRef,
+    file_write: FuncRef,
+    clock_ns: FuncRef,
+    sleep_us: FuncRef,
     reg_get: FuncRef,
     tbl_has: FuncRef,
     tbl_get: FuncRef,
@@ -1055,6 +1126,17 @@ fn define_aot_io_fn(
         map_del: obj.declare_func_in_func(rt.map_del, &mut ctx.func),
         map_len: obj.declare_func_in_func(rt.map_len, &mut ctx.func),
         map_clear: obj.declare_func_in_func(rt.map_clear, &mut ctx.func),
+        map_key_ptr: obj.declare_func_in_func(rt.map_key_ptr, &mut ctx.func),
+        map_key_len: obj.declare_func_in_func(rt.map_key_len, &mut ctx.func),
+        map_val_ptr: obj.declare_func_in_func(rt.map_val_ptr, &mut ctx.func),
+        map_val_len: obj.declare_func_in_func(rt.map_val_len, &mut ctx.func),
+        map_val_i64: obj.declare_func_in_func(rt.map_val_i64, &mut ctx.func),
+        io_write: obj.declare_func_in_func(rt.io_write, &mut ctx.func),
+        io_read: obj.declare_func_in_func(rt.io_read, &mut ctx.func),
+        file_read: obj.declare_func_in_func(rt.file_read, &mut ctx.func),
+        file_write: obj.declare_func_in_func(rt.file_write, &mut ctx.func),
+        clock_ns: obj.declare_func_in_func(rt.clock_ns, &mut ctx.func),
+        sleep_us: obj.declare_func_in_func(rt.sleep_us, &mut ctx.func),
         reg_get: obj.declare_func_in_func(rt.reg_get, &mut ctx.func),
         tbl_has: obj.declare_func_in_func(rt.tbl_has, &mut ctx.func),
         tbl_get: obj.declare_func_in_func(rt.tbl_get, &mut ctx.func),
@@ -1121,6 +1203,8 @@ fn define_aot_io_fn(
             checked,
             vars,
             non_neg_vars: HashSet::new(),
+            arr_len_vars: HashMap::new(),
+            proven_arr_bounds: HashSet::new(),
             rt_refs,
             ext_refs,
             fn_refs,
@@ -1363,6 +1447,43 @@ fn import_io_refs(
                 IoExpr::MapLen { map } => {
                     import_str_arg(map, obj, func, str_data_ids, str_gvs);
                 }
+                IoExpr::MapKeyPtr { map, idx }
+                | IoExpr::MapKeyLen { map, idx }
+                | IoExpr::MapValPtr { map, idx }
+                | IoExpr::MapValLen { map, idx }
+                | IoExpr::MapValI64 { map, idx } => {
+                    import_str_arg(map, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(idx, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::IoWrite { fd, ptr, len } => {
+                    import_str_arg(fd, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::IoRead { fd, ptr, cap } => {
+                    import_str_arg(fd, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(cap, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::FileRead { path_ptr, path_len } => {
+                    import_str_arg(path_ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(path_len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::FileWrite {
+                    path_ptr,
+                    path_len,
+                    data_ptr,
+                    data_len,
+                } => {
+                    import_str_arg(path_ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(path_len, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(data_ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(data_len, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::ClockNs => {}
+                IoExpr::SleepUs { us } => {
+                    import_str_arg(us, obj, func, str_data_ids, str_gvs);
+                }
                 _ => {}
             },
             IoStmt::BufSetI32 { buf, offset, val }
@@ -1563,6 +1684,11 @@ impl AotIoCtx<'_, '_> {
                     let v = self.eval_expr(expr)?;
                     self.b.def_var(self.vars[name], v);
                     self.non_neg_vars.remove(name);
+                    self.arr_len_vars.remove(name);
+                    self.arr_len_vars.retain(|_, a| a != name);
+                    if let IoExpr::ArrLen { arr: IoArg::Var(a) } = expr {
+                        self.arr_len_vars.insert(name.clone(), a.clone());
+                    }
                     last = v;
                 }
                 IoStmt::Expr(expr) => {
@@ -1610,7 +1736,13 @@ impl AotIoCtx<'_, '_> {
                     let va = self.eval_arg(arr);
                     let vi = self.eval_arg(idx);
                     let vv = self.eval_arg(val);
-                    crate::io_jit::emit_arr_set(self.b, va, vi, vv, *elem_size);
+                    if let (IoArg::Var(a), IoArg::Var(i)) = (arr, idx)
+                        && self.proven_arr_bounds.contains(&(a.clone(), i.clone()))
+                    {
+                        crate::io_jit::emit_arr_set_unchecked(self.b, va, vi, vv, *elem_size);
+                    } else {
+                        crate::io_jit::emit_arr_set(self.b, va, vi, vv, *elem_size);
+                    }
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::MemCopy { dst, src, len } => {
@@ -1768,6 +1900,17 @@ impl AotIoCtx<'_, '_> {
                     if start_non_neg {
                         self.non_neg_vars.insert(var.clone());
                     }
+                    let proven_pair = if matches!(start, IoArg::Lit(0))
+                        && !crate::io_jit::stmt_list_mutates_var(body, var)
+                        && let IoArg::Var(end_var) = end
+                        && let Some(arr_var) = self.arr_len_vars.get(end_var).cloned()
+                        && !crate::io_jit::stmt_list_mutates_var(body, &arr_var)
+                        && self.proven_arr_bounds.insert((arr_var.clone(), var.clone()))
+                    {
+                        Some((arr_var, var.clone()))
+                    } else {
+                        None
+                    };
 
                     let hdr = self.b.create_block();
                     let body_blk = self.b.create_block();
@@ -1797,6 +1940,9 @@ impl AotIoCtx<'_, '_> {
 
                     self.b.switch_to_block(exit_blk);
                     self.b.seal_block(exit_blk);
+                    if let Some(pair) = proven_pair {
+                        self.proven_arr_bounds.remove(&pair);
+                    }
                     if !was_non_neg {
                         self.non_neg_vars.remove(var);
                     }
@@ -2160,7 +2306,15 @@ impl AotIoCtx<'_, '_> {
             } => {
                 let va = self.eval_arg(arr);
                 let vi = self.eval_arg(idx);
-                Ok(crate::io_jit::emit_arr_get(self.b, va, vi, *elem_size))
+                if let (IoArg::Var(a), IoArg::Var(i)) = (arr, idx)
+                    && self.proven_arr_bounds.contains(&(a.clone(), i.clone()))
+                {
+                    Ok(crate::io_jit::emit_arr_get_unchecked(
+                        self.b, va, vi, *elem_size,
+                    ))
+                } else {
+                    Ok(crate::io_jit::emit_arr_get(self.b, va, vi, *elem_size))
+                }
             }
             IoExpr::ArrLen { arr } => {
                 let va = self.eval_arg(arr);
@@ -2249,6 +2403,81 @@ impl AotIoCtx<'_, '_> {
             IoExpr::MapLen { map } => {
                 let vm = self.eval_arg(map);
                 let inst = self.b.ins().call(self.rt_refs.map_len, &[vm]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapKeyPtr { map, idx } => {
+                let vm = self.eval_arg(map);
+                let vi = self.eval_arg(idx);
+                let inst = self.b.ins().call(self.rt_refs.map_key_ptr, &[vm, vi]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapKeyLen { map, idx } => {
+                let vm = self.eval_arg(map);
+                let vi = self.eval_arg(idx);
+                let inst = self.b.ins().call(self.rt_refs.map_key_len, &[vm, vi]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapValPtr { map, idx } => {
+                let vm = self.eval_arg(map);
+                let vi = self.eval_arg(idx);
+                let inst = self.b.ins().call(self.rt_refs.map_val_ptr, &[vm, vi]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapValLen { map, idx } => {
+                let vm = self.eval_arg(map);
+                let vi = self.eval_arg(idx);
+                let inst = self.b.ins().call(self.rt_refs.map_val_len, &[vm, vi]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::MapValI64 { map, idx } => {
+                let vm = self.eval_arg(map);
+                let vi = self.eval_arg(idx);
+                let inst = self.b.ins().call(self.rt_refs.map_val_i64, &[vm, vi]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::IoWrite { fd, ptr, len } => {
+                let vf = self.eval_arg(fd);
+                let vp = self.eval_arg(ptr);
+                let vl = self.eval_arg(len);
+                let inst = self.b.ins().call(self.rt_refs.io_write, &[vf, vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::IoRead { fd, ptr, cap } => {
+                let vf = self.eval_arg(fd);
+                let vp = self.eval_arg(ptr);
+                let vc = self.eval_arg(cap);
+                let inst = self.b.ins().call(self.rt_refs.io_read, &[vf, vp, vc]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::FileRead { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr);
+                let vl = self.eval_arg(path_len);
+                let inst = self.b.ins().call(self.rt_refs.file_read, &[vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::FileWrite {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            } => {
+                let vpp = self.eval_arg(path_ptr);
+                let vpl = self.eval_arg(path_len);
+                let vdp = self.eval_arg(data_ptr);
+                let vdl = self.eval_arg(data_len);
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.file_write, &[vpp, vpl, vdp, vdl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ClockNs => {
+                let inst = self.b.ins().call(self.rt_refs.clock_ns, &[]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::SleepUs { us } => {
+                let vu = self.eval_arg(us);
+                let inst = self.b.ins().call(self.rt_refs.sleep_us, &[vu]);
                 Ok(self.b.inst_results(inst)[0])
             }
             IoExpr::HotswapPoll => Ok(self.b.ins().iconst(types::I64, 0)),
@@ -2346,6 +2575,11 @@ fn generate_c_runtime(checked: &CheckedModule) -> String {
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <time.h>
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
@@ -2403,16 +2637,13 @@ int64_t __ultra_arr_alloc(int64_t elem_size, int64_t count) {
     __ultra_arena_push(raw, data, data_sz, 0);
     return (int64_t)(uintptr_t)data;
 }
-typedef struct { uint8_t *data; size_t len; size_t cap; } UltraBytes;
-typedef struct { uint8_t *key; size_t klen; uint8_t *val; size_t vlen; int64_t ival; uint64_t hash; uint8_t state; uint8_t is_int; } UltraMapSlot;
-typedef struct { UltraMapSlot *slots; size_t cap; size_t len; size_t used; } UltraMap;
+typedef struct { uint8_t *data; size_t len; size_t cap; uint8_t is_mmap; } UltraBytes;
+typedef struct { uint8_t *key; size_t klen; uint8_t *val; size_t vlen; int64_t ival; uint64_t hash; uint8_t is_int; } UltraMapEntry;
+typedef struct { UltraMapEntry *entries; size_t elen; size_t ecap; size_t *buckets; size_t bcap; size_t bused; } UltraMap;
 static void __ultra_map_free_body(UltraMap *m) {
     if (!m) return;
-    for (size_t i = 0; i < m->cap; i++) {
-        if (m->slots[i].state == 1) { free(m->slots[i].key); free(m->slots[i].val); }
-    }
-    free(m->slots);
-    free(m);
+    for (size_t i = 0; i < m->elen; i++) { free(m->entries[i].key); free(m->entries[i].val); }
+    free(m->entries); free(m->buckets); free(m);
 }
 int64_t __ultra_buf_mark(void) { return (int64_t)g_buf_len; }
 void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
@@ -2423,7 +2654,9 @@ void __ultra_buf_reset(int64_t mark, int64_t ret_ptr) {
             g_bufs[keep++] = g_bufs[i];
         } else if (g_bufs[i].kind == 1) {
             UltraBytes *ub = (UltraBytes *)g_bufs[i].raw;
-            free(ub->data); free(ub);
+            if (ub->is_mmap) { if (ub->data && ub->cap) munmap(ub->data, ub->cap); }
+            else { free(ub->data); }
+            free(ub);
         } else if (g_bufs[i].kind == 2) {
             __ultra_map_free_body((UltraMap *)g_bufs[i].raw);
         } else {
@@ -2778,6 +3011,15 @@ void __ultra_mem_set(int64_t dst, int64_t byte, int64_t len) {
     if (dst && len > 0) memset((void *)(uintptr_t)dst, (int)(byte & 0xFF), (size_t)len);
 }
 static void __ultra_bytes_grow(UltraBytes *ub, size_t need) {
+    if (ub->is_mmap) {
+        size_t nc = ub->len + need;
+        if (nc < 64) nc = 64;
+        uint8_t *cp = (uint8_t *)malloc(nc);
+        if (ub->len) memcpy(cp, ub->data, ub->len);
+        if (ub->data && ub->cap) munmap(ub->data, ub->cap);
+        ub->data = cp; ub->cap = nc; ub->is_mmap = 0;
+        return;
+    }
     if (ub->len + need <= ub->cap) return;
     size_t nc = ub->cap ? ub->cap * 2 : 64;
     while (nc < ub->len + need) nc *= 2;
@@ -2789,7 +3031,7 @@ int64_t __ultra_bytes_new(int64_t cap) {
     UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
     if (!ub) return 0;
     ub->data = (uint8_t *)malloc(c);
-    ub->len = 0; ub->cap = c;
+    ub->len = 0; ub->cap = c; ub->is_mmap = 0;
     __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, c, 1);
     return (int64_t)(uintptr_t)ub;
 }
@@ -2826,48 +3068,58 @@ void __ultra_bytes_clear(int64_t h) {
     if (!h) return;
     ((UltraBytes *)(uintptr_t)h)->len = 0;
 }
+#define ULTRA_MAP_TOMB ((size_t)-1)
 static void __ultra_map_rehash(UltraMap *m, size_t ncap) {
-    UltraMapSlot *ns = (UltraMapSlot *)calloc(ncap, sizeof(UltraMapSlot));
+    size_t *nb = (size_t *)calloc(ncap, sizeof(size_t));
     size_t mask = ncap - 1;
-    for (size_t i = 0; i < m->cap; i++) {
-        if (m->slots[i].state == 1) {
-            size_t p = (size_t)m->slots[i].hash & mask;
-            while (ns[p].state == 1) p = (p + 1) & mask;
-            ns[p] = m->slots[i];
-        }
+    for (size_t i = 0; i < m->elen; i++) {
+        size_t p = (size_t)m->entries[i].hash & mask;
+        while (nb[p] != 0) p = (p + 1) & mask;
+        nb[p] = i + 1;
     }
-    free(m->slots);
-    m->slots = ns; m->cap = ncap; m->used = m->len;
+    free(m->buckets);
+    m->buckets = nb; m->bcap = ncap; m->bused = m->elen;
 }
-static UltraMapSlot *__ultra_map_find(UltraMap *m, const uint8_t *k, size_t kl, uint64_t h) {
-    if (!m || m->cap == 0) return NULL;
-    size_t mask = m->cap - 1, p = (size_t)h & mask;
+static size_t __ultra_map_find_idx(UltraMap *m, const uint8_t *k, size_t kl, uint64_t h) {
+    if (!m || m->bcap == 0) return ULTRA_MAP_TOMB;
+    size_t mask = m->bcap - 1, p = (size_t)h & mask;
     for (;;) {
-        UltraMapSlot *s = &m->slots[p];
-        if (s->state == 0) return NULL;
-        if (s->state == 1 && s->hash == h && s->klen == kl && (kl == 0 || memcmp(s->key, k, kl) == 0)) return s;
+        size_t b = m->buckets[p];
+        if (b == 0) return ULTRA_MAP_TOMB;
+        if (b != ULTRA_MAP_TOMB) {
+            UltraMapEntry *e = &m->entries[b - 1];
+            if (e->hash == h && e->klen == kl && (kl == 0 || memcmp(e->key, k, kl) == 0)) return b - 1;
+        }
         p = (p + 1) & mask;
     }
 }
-static UltraMapSlot *__ultra_map_upsert(UltraMap *m, const uint8_t *k, size_t kl) {
-    if ((m->used + 1) * 10 >= m->cap * 7) __ultra_map_rehash(m, m->cap ? m->cap * 2 : 32);
+static UltraMapEntry *__ultra_map_upsert(UltraMap *m, const uint8_t *k, size_t kl) {
+    if ((m->bused + 1) * 10 >= m->bcap * 7) __ultra_map_rehash(m, m->bcap ? m->bcap * 2 : 32);
     uint64_t h = __ultra_hash_u64(k, kl);
-    size_t mask = m->cap - 1, p = (size_t)h & mask;
-    UltraMapSlot *tomb = NULL;
+    size_t mask = m->bcap - 1, p = (size_t)h & mask;
+    size_t tomb_pos = ULTRA_MAP_TOMB;
     for (;;) {
-        UltraMapSlot *s = &m->slots[p];
-        if (s->state == 0) {
-            UltraMapSlot *dst = tomb ? tomb : s;
-            if (!tomb) m->used++;
-            dst->key = (uint8_t *)malloc(kl ? kl : 1);
-            if (kl) memcpy(dst->key, k, kl);
-            dst->klen = kl; dst->val = NULL; dst->vlen = 0; dst->ival = 0;
-            dst->hash = h; dst->state = 1; dst->is_int = 0;
-            m->len++;
-            return dst;
+        size_t b = m->buckets[p];
+        if (b == 0) {
+            if (m->elen == m->ecap) {
+                size_t nc = m->ecap ? m->ecap * 2 : 16;
+                m->entries = (UltraMapEntry *)realloc(m->entries, nc * sizeof(UltraMapEntry));
+                m->ecap = nc;
+            }
+            size_t idx = m->elen++;
+            UltraMapEntry *e = &m->entries[idx];
+            e->key = (uint8_t *)malloc(kl ? kl : 1);
+            if (kl) memcpy(e->key, k, kl);
+            e->klen = kl; e->val = NULL; e->vlen = 0; e->ival = 0; e->hash = h; e->is_int = 0;
+            if (tomb_pos != ULTRA_MAP_TOMB) { m->buckets[tomb_pos] = idx + 1; }
+            else { m->buckets[p] = idx + 1; m->bused++; }
+            return e;
         }
-        if (s->state == 2 && !tomb) tomb = s;
-        else if (s->state == 1 && s->hash == h && s->klen == kl && (kl == 0 || memcmp(s->key, k, kl) == 0)) return s;
+        if (b == ULTRA_MAP_TOMB) { if (tomb_pos == ULTRA_MAP_TOMB) tomb_pos = p; }
+        else {
+            UltraMapEntry *e = &m->entries[b - 1];
+            if (e->hash == h && e->klen == kl && (kl == 0 || memcmp(e->key, k, kl) == 0)) return e;
+        }
         p = (p + 1) & mask;
     }
 }
@@ -2884,67 +3136,198 @@ void __ultra_map_set(int64_t h, int64_t kp, int64_t kl, int64_t vp, int64_t vl) 
     size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
     const uint8_t *v = (vp && vl > 0) ? (const uint8_t *)(uintptr_t)vp : NULL;
     size_t vlen = (vp && vl > 0) ? (size_t)vl : 0;
-    UltraMapSlot *s = __ultra_map_upsert((UltraMap *)(uintptr_t)h, k, klen);
-    free(s->val);
-    s->val = (uint8_t *)malloc(vlen ? vlen : 1);
-    if (vlen) memcpy(s->val, v, vlen);
-    s->vlen = vlen; s->is_int = 0;
+    UltraMapEntry *e = __ultra_map_upsert((UltraMap *)(uintptr_t)h, k, klen);
+    free(e->val);
+    e->val = (uint8_t *)malloc(vlen ? vlen : 1);
+    if (vlen) memcpy(e->val, v, vlen);
+    e->vlen = vlen; e->is_int = 0;
 }
 void __ultra_map_set_i64(int64_t h, int64_t kp, int64_t kl, int64_t val) {
     if (!h) return;
     const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
     size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
-    UltraMapSlot *s = __ultra_map_upsert((UltraMap *)(uintptr_t)h, k, klen);
-    free(s->val); s->val = NULL; s->vlen = 0; s->ival = val; s->is_int = 1;
+    UltraMapEntry *e = __ultra_map_upsert((UltraMap *)(uintptr_t)h, k, klen);
+    free(e->val); e->val = NULL; e->vlen = 0; e->ival = val; e->is_int = 1;
 }
 int64_t __ultra_map_get_ptr(int64_t h, int64_t kp, int64_t kl) {
     if (!h) return 0;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
     const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
     size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
-    UltraMapSlot *s = __ultra_map_find((UltraMap *)(uintptr_t)h, k, klen, __ultra_hash_u64(k, klen));
-    return (s && !s->is_int) ? (int64_t)(uintptr_t)s->val : 0;
+    size_t idx = __ultra_map_find_idx(m, k, klen, __ultra_hash_u64(k, klen));
+    return (idx != ULTRA_MAP_TOMB && !m->entries[idx].is_int) ? (int64_t)(uintptr_t)m->entries[idx].val : 0;
 }
 int64_t __ultra_map_get_len(int64_t h, int64_t kp, int64_t kl) {
     if (!h) return -1;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
     const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
     size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
-    UltraMapSlot *s = __ultra_map_find((UltraMap *)(uintptr_t)h, k, klen, __ultra_hash_u64(k, klen));
-    return (s && !s->is_int) ? (int64_t)s->vlen : -1;
+    size_t idx = __ultra_map_find_idx(m, k, klen, __ultra_hash_u64(k, klen));
+    return (idx != ULTRA_MAP_TOMB && !m->entries[idx].is_int) ? (int64_t)m->entries[idx].vlen : -1;
 }
 int64_t __ultra_map_get_i64(int64_t h, int64_t kp, int64_t kl, int64_t def) {
     if (!h) return def;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
     const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
     size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
-    UltraMapSlot *s = __ultra_map_find((UltraMap *)(uintptr_t)h, k, klen, __ultra_hash_u64(k, klen));
-    return (s && s->is_int) ? s->ival : def;
+    size_t idx = __ultra_map_find_idx(m, k, klen, __ultra_hash_u64(k, klen));
+    return (idx != ULTRA_MAP_TOMB && m->entries[idx].is_int) ? m->entries[idx].ival : def;
 }
 int64_t __ultra_map_has(int64_t h, int64_t kp, int64_t kl) {
     if (!h) return 0;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
     const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
     size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
-    return __ultra_map_find((UltraMap *)(uintptr_t)h, k, klen, __ultra_hash_u64(k, klen)) != NULL ? 1 : 0;
+    return __ultra_map_find_idx(m, k, klen, __ultra_hash_u64(k, klen)) != ULTRA_MAP_TOMB ? 1 : 0;
 }
 int64_t __ultra_map_del(int64_t h, int64_t kp, int64_t kl) {
     if (!h) return 0;
     UltraMap *m = (UltraMap *)(uintptr_t)h;
     const uint8_t *k = (kp && kl > 0) ? (const uint8_t *)(uintptr_t)kp : NULL;
     size_t klen = (kp && kl > 0) ? (size_t)kl : 0;
-    UltraMapSlot *s = __ultra_map_find(m, k, klen, __ultra_hash_u64(k, klen));
-    if (!s) return 0;
-    free(s->key); free(s->val); s->key = NULL; s->val = NULL; s->state = 2; m->len--;
+    uint64_t hh = __ultra_hash_u64(k, klen);
+    size_t mask = m->bcap - 1, p = (size_t)hh & mask;
+    size_t idx = ULTRA_MAP_TOMB;
+    for (;;) {
+        size_t b = m->buckets[p];
+        if (b == 0) return 0;
+        if (b != ULTRA_MAP_TOMB) {
+            UltraMapEntry *e = &m->entries[b - 1];
+            if (e->hash == hh && e->klen == klen && (klen == 0 || memcmp(e->key, k, klen) == 0)) {
+                idx = b - 1;
+                m->buckets[p] = ULTRA_MAP_TOMB;
+                break;
+            }
+        }
+        p = (p + 1) & mask;
+    }
+    free(m->entries[idx].key); free(m->entries[idx].val);
+    size_t last = m->elen - 1;
+    if (idx < last) {
+        m->entries[idx] = m->entries[last];
+        uint64_t mh = m->entries[idx].hash;
+        size_t mp = (size_t)mh & mask;
+        for (;;) {
+            if (m->buckets[mp] == last + 1) { m->buckets[mp] = idx + 1; break; }
+            mp = (mp + 1) & mask;
+        }
+    }
+    m->elen--;
     return 1;
 }
 int64_t __ultra_map_len(int64_t h) {
-    return h ? (int64_t)((UltraMap *)(uintptr_t)h)->len : 0;
+    return h ? (int64_t)((UltraMap *)(uintptr_t)h)->elen : 0;
 }
 void __ultra_map_clear(int64_t h) {
     if (!h) return;
     UltraMap *m = (UltraMap *)(uintptr_t)h;
-    for (size_t i = 0; i < m->cap; i++) {
-        if (m->slots[i].state == 1) { free(m->slots[i].key); free(m->slots[i].val); }
-        m->slots[i].key = NULL; m->slots[i].val = NULL; m->slots[i].state = 0;
+    for (size_t i = 0; i < m->elen; i++) { free(m->entries[i].key); free(m->entries[i].val); }
+    m->elen = 0; m->bused = 0;
+    memset(m->buckets, 0, m->bcap * sizeof(size_t));
+}
+int64_t __ultra_map_key_ptr(int64_t h, int64_t idx) {
+    if (!h || idx < 0) return 0;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
+    return (size_t)idx < m->elen ? (int64_t)(uintptr_t)m->entries[idx].key : 0;
+}
+int64_t __ultra_map_key_len(int64_t h, int64_t idx) {
+    if (!h || idx < 0) return -1;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
+    return (size_t)idx < m->elen ? (int64_t)m->entries[idx].klen : -1;
+}
+int64_t __ultra_map_val_ptr(int64_t h, int64_t idx) {
+    if (!h || idx < 0) return 0;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
+    return ((size_t)idx < m->elen && !m->entries[idx].is_int) ? (int64_t)(uintptr_t)m->entries[idx].val : 0;
+}
+int64_t __ultra_map_val_len(int64_t h, int64_t idx) {
+    if (!h || idx < 0) return -1;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
+    return ((size_t)idx < m->elen && !m->entries[idx].is_int) ? (int64_t)m->entries[idx].vlen : -1;
+}
+int64_t __ultra_map_val_i64(int64_t h, int64_t idx) {
+    if (!h || idx < 0) return 0;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
+    return ((size_t)idx < m->elen && m->entries[idx].is_int) ? m->entries[idx].ival : 0;
+}
+int64_t __ultra_io_write(int64_t fd, int64_t ptr, int64_t len) {
+    if (!ptr || len <= 0) return 0;
+    return (int64_t)write((int)fd, (const void *)(uintptr_t)ptr, (size_t)len);
+}
+int64_t __ultra_io_read(int64_t fd, int64_t ptr, int64_t cap) {
+    if (!ptr || cap <= 0) return 0;
+    return (int64_t)read((int)fd, (void *)(uintptr_t)ptr, (size_t)cap);
+}
+int64_t __ultra_file_read(int64_t path_ptr, int64_t path_len) {
+    if (!path_ptr || path_len <= 0) return 0;
+    char *path = (char *)malloc((size_t)path_len + 1);
+    if (!path) return 0;
+    memcpy(path, (const void *)(uintptr_t)path_ptr, (size_t)path_len);
+    path[path_len] = 0;
+    int fd = open(path, O_RDONLY);
+    free(path);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) { close(fd); return 0; }
+    if (S_ISREG(st.st_mode) && st.st_size >= 65536) {
+        size_t sz = (size_t)st.st_size;
+        void *mp = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (mp != MAP_FAILED) {
+            madvise(mp, sz, MADV_SEQUENTIAL);
+            UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
+            if (!ub) { munmap(mp, sz); return 0; }
+            ub->data = (uint8_t *)mp; ub->len = sz; ub->cap = sz; ub->is_mmap = 1;
+            __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, sz, 1);
+            return (int64_t)(uintptr_t)ub;
+        }
+        return 0;
     }
-    m->len = 0; m->used = 0;
+    size_t cap = (st.st_size > 0) ? (size_t)st.st_size : 4096;
+    uint8_t *data = (uint8_t *)malloc(cap ? cap : 1);
+    if (!data) { close(fd); return 0; }
+    size_t len = 0;
+    for (;;) {
+        if (len == cap) { cap = cap ? cap * 2 : 4096; data = (uint8_t *)realloc(data, cap); }
+        ssize_t n = read(fd, data + len, cap - len);
+        if (n < 0) { free(data); close(fd); return 0; }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    close(fd);
+    UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
+    if (!ub) { free(data); return 0; }
+    ub->data = data; ub->len = len; ub->cap = cap; ub->is_mmap = 0;
+    __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, cap, 1);
+    return (int64_t)(uintptr_t)ub;
+}
+int64_t __ultra_file_write(int64_t path_ptr, int64_t path_len, int64_t data_ptr, int64_t data_len) {
+    if (!path_ptr || path_len <= 0) return -1;
+    char *path = (char *)malloc((size_t)path_len + 1);
+    if (!path) return -1;
+    memcpy(path, (const void *)(uintptr_t)path_ptr, (size_t)path_len);
+    path[path_len] = 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    free(path);
+    if (fd < 0) return -1;
+    const uint8_t *src = (data_ptr && data_len > 0) ? (const uint8_t *)(uintptr_t)data_ptr : NULL;
+    size_t rem = (data_ptr && data_len > 0) ? (size_t)data_len : 0, off = 0;
+    while (off < rem) {
+        ssize_t w = write(fd, src + off, rem - off);
+        if (w < 0) { close(fd); return -1; }
+        off += (size_t)w;
+    }
+    close(fd);
+    return 0;
+}
+int64_t __ultra_clock_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+int64_t __ultra_sleep_us(int64_t us) {
+    if (us > 0) usleep((useconds_t)us);
+    return 0;
 }
 static inline int64_t u_divz(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a / b); }
 static inline int64_t u_rem(int64_t a, int64_t b) { return b == 0 ? 0 : (a == INT64_MIN && b == -1 ? 0 : a % b); }

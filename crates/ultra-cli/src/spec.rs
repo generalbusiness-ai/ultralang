@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.7 — Complete Agent Specification
+pub const AGENT_SPEC: &str = r#"# ultralang v0.8 — Complete Agent Specification
 Flat line-oriented SSA IR. Zero braces, zero parens around call args, `#` or `//` comments.
 Files: single `.ultra` OR project directory containing `main.ultra` + sibling `*.ultra` (merged in sorted order).
 
@@ -58,7 +58,9 @@ Identical `ext` declarations across files deduplicate automatically; 0-arg exter
   - `mem_find_class ptr len CONST_LUT` (ARM64 NEON `vqtbl4q_u8`+`ctz` first byte matching 256-entry `const` LUT, or `-1` — ~7–15 GB/s for JSON/HTTP/RESP/CSV scanning!)
   - `mem_hash ptr len` (or `mem_hash "lit"` — deterministic 64-bit hash)
   - `bytes_new [cap]`, `bytes_ptr b`, `bytes_len b` (auto-growing, zero-overflow, auto-reclaimed unless returned)
-  - `map_new`, `map_get_ptr m kp kl`, `map_get_len m kp kl` (`-1` if absent), `map_get_i64 m kp kl def`, `map_has m kp kl`, `map_del m kp kl`, `map_len m` (string literal keys auto-expand to `ptr + exact len`! Auto-reclaimed unless returned)
+  - `map_new`, `map_get_ptr m kp kl`, `map_get_len m kp kl` (`-1` if absent), `map_get_i64 m kp kl def`, `map_has m kp kl`, `map_del m kp kl`, `map_len m`, plus O(1) dense indexed iteration `map_key_ptr m i`, `map_key_len m i`, `map_val_ptr m i`, `map_val_len m i`, `map_val_i64 m i` (`0 <= i < map_len m`; string literal keys auto-expand to `ptr + exact len`! Auto-reclaimed unless returned)
+  - **Portable zero-`extern` system I/O & clock** (macOS + Linux, JIT + AOT): `io_write fd "lit" | ptr len`, `io_read fd ptr cap`, `file_read "path" | ptr len` (returns frame-reclaimed `bytes` handle or `0` on error), `file_write "path" "data" | ptr len dptr dlen` (`0` ok / `-1` err), `clock_ns` (monotonic ns), `sleep_us us`
+  - **Provable BCE:** `for i 0 (arr_len a)` (or `n = arr_len a; for i 0 n`) automatically eliminates inner array bounds checks into single-instruction loads/stores while preserving 100% memory safety!
   - `fmt_i64 val dst cap`, `parse_i64 ptr len`
   - Plus `reg_get r`, `tbl_has t id`, `tbl_get t id <idx_or_col_name>`, `tbl_count t`, `rel_count r`, `buf_alloc <const_bytes>`, `buf_get_u32/i64/u8 buf off`, `ptr_read_u8/i32/i64 ptr off`, `arg_count`, `arg_len i`, `arg_ptr i`, and `hotswap_poll`.
 - Static lookup tables: `const SIN32 = [0, 25, 49, 71, 91, 106, 118, 126, 128]` (single- or multi-line, supports negative/hex/char literals; `const_get NAME idx` clamps `idx` to `0..len-1` with exact `[min..max]` interval typing — replaces giant `sel` chains!).

@@ -1022,6 +1022,52 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(klen)
         ),
         IoExpr::MapLen { map } => format!("map_len {}", fmt_io_arg(map)),
+        IoExpr::MapKeyPtr { map, idx } => {
+            format!("map_key_ptr {} {}", fmt_io_arg(map), fmt_io_arg(idx))
+        }
+        IoExpr::MapKeyLen { map, idx } => {
+            format!("map_key_len {} {}", fmt_io_arg(map), fmt_io_arg(idx))
+        }
+        IoExpr::MapValPtr { map, idx } => {
+            format!("map_val_ptr {} {}", fmt_io_arg(map), fmt_io_arg(idx))
+        }
+        IoExpr::MapValLen { map, idx } => {
+            format!("map_val_len {} {}", fmt_io_arg(map), fmt_io_arg(idx))
+        }
+        IoExpr::MapValI64 { map, idx } => {
+            format!("map_val_i64 {} {}", fmt_io_arg(map), fmt_io_arg(idx))
+        }
+        IoExpr::IoWrite { fd, ptr, len } => format!(
+            "io_write {} {} {}",
+            fmt_io_arg(fd),
+            fmt_io_arg(ptr),
+            fmt_io_arg(len)
+        ),
+        IoExpr::IoRead { fd, ptr, cap } => format!(
+            "io_read {} {} {}",
+            fmt_io_arg(fd),
+            fmt_io_arg(ptr),
+            fmt_io_arg(cap)
+        ),
+        IoExpr::FileRead { path_ptr, path_len } => format!(
+            "file_read {} {}",
+            fmt_io_arg(path_ptr),
+            fmt_io_arg(path_len)
+        ),
+        IoExpr::FileWrite {
+            path_ptr,
+            path_len,
+            data_ptr,
+            data_len,
+        } => format!(
+            "file_write {} {} {} {}",
+            fmt_io_arg(path_ptr),
+            fmt_io_arg(path_len),
+            fmt_io_arg(data_ptr),
+            fmt_io_arg(data_len)
+        ),
+        IoExpr::ClockNs => "clock_ns".into(),
+        IoExpr::SleepUs { us } => format!("sleep_us {}", fmt_io_arg(us)),
         IoExpr::ArrAlloc { elem_size, len } => {
             let ty = match *elem_size {
                 1 => "u8",

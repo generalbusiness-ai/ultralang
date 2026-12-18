@@ -415,6 +415,8 @@ pub fn define_io_def_effectful(
             ptr_ty,
             loop_exits: Vec::new(),
             non_neg_vars: HashSet::new(),
+            arr_len_vars: HashMap::new(),
+            proven_arr_bounds: HashSet::new(),
         };
 
         let terminated = emitter.emit_stmts(&io_def.body)?;
@@ -474,6 +476,8 @@ struct EffIoEmitter<'a, 'b> {
     ptr_ty: types::Type,
     loop_exits: Vec<LoopExit>,
     non_neg_vars: HashSet<String>,
+    arr_len_vars: HashMap<String, String>,
+    proven_arr_bounds: HashSet<(String, String)>,
 }
 
 impl<'a, 'b> EffIoEmitter<'a, 'b> {
@@ -672,6 +676,12 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     let var = self.vars[name];
                     self.b.def_var(var, val);
                     self.b.def_var(self.last_var, val);
+                    self.non_neg_vars.remove(name);
+                    self.arr_len_vars.remove(name);
+                    self.arr_len_vars.retain(|_, a| a != name);
+                    if let IoExpr::ArrLen { arr: IoArg::Var(a) } = expr {
+                        self.arr_len_vars.insert(name.clone(), a.clone());
+                    }
                 }
                 IoStmt::Expr(expr) => {
                     let val = self.emit_expr(expr)?;
@@ -704,7 +714,13 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     let va = self.eval_arg(arr)?;
                     let vi = self.eval_arg(idx)?;
                     let vv = self.eval_arg(val)?;
-                    crate::io_jit::emit_arr_set(self.b, va, vi, vv, *elem_size);
+                    if let (IoArg::Var(a), IoArg::Var(i)) = (arr, idx)
+                        && self.proven_arr_bounds.contains(&(a.clone(), i.clone()))
+                    {
+                        crate::io_jit::emit_arr_set_unchecked(self.b, va, vi, vv, *elem_size);
+                    } else {
+                        crate::io_jit::emit_arr_set(self.b, va, vi, vv, *elem_size);
+                    }
                 }
                 IoStmt::MemCopy { dst, src, len } => {
                     let vd = self.eval_arg(dst)?;
@@ -902,12 +918,26 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     let inserted_non_neg = matches!(start, IoArg::Lit(s) if *s >= 0)
                         && !stmt_list_mutates_var(body, var)
                         && self.non_neg_vars.insert(var.clone());
+                    let proven_pair = if matches!(start, IoArg::Lit(0))
+                        && !stmt_list_mutates_var(body, var)
+                        && let IoArg::Var(end_var) = end
+                        && let Some(arr_var) = self.arr_len_vars.get(end_var).cloned()
+                        && !stmt_list_mutates_var(body, &arr_var)
+                        && self.proven_arr_bounds.insert((arr_var.clone(), var.clone()))
+                    {
+                        Some((arr_var, var.clone()))
+                    } else {
+                        None
+                    };
                     self.loop_exits.push(LoopExit {
                         exit_blk,
                         for_tbl_depth: 0,
                     });
                     let term = self.emit_stmts(body)?;
                     self.loop_exits.pop();
+                    if let Some(pair) = proven_pair {
+                        self.proven_arr_bounds.remove(&pair);
+                    }
                     if inserted_non_neg {
                         self.non_neg_vars.remove(var);
                     }
@@ -1327,7 +1357,15 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
             } => {
                 let va = self.eval_arg(arr)?;
                 let vi = self.eval_arg(idx)?;
-                Ok(crate::io_jit::emit_arr_get(self.b, va, vi, *elem_size))
+                if let (IoArg::Var(a), IoArg::Var(i)) = (arr, idx)
+                    && self.proven_arr_bounds.contains(&(a.clone(), i.clone()))
+                {
+                    Ok(crate::io_jit::emit_arr_get_unchecked(
+                        self.b, va, vi, *elem_size,
+                    ))
+                } else {
+                    Ok(crate::io_jit::emit_arr_get(self.b, va, vi, *elem_size))
+                }
             }
             IoExpr::ArrLen { arr } => {
                 let va = self.eval_arg(arr)?;
@@ -1456,6 +1494,120 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     self.ptr_ty,
                     crate::io_jit::ultra_map_len as *const () as usize,
                     &[vm],
+                ))
+            }
+            IoExpr::MapKeyPtr { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_key_ptr as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::MapKeyLen { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_key_len as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::MapValPtr { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_val_ptr as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::MapValLen { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_val_len as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::MapValI64 { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_map_val_i64 as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::IoWrite { fd, ptr, len } => {
+                let vf = self.eval_arg(fd)?;
+                let vp = self.eval_arg(ptr)?;
+                let vl = self.eval_arg(len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_io_write as *const () as usize,
+                    &[vf, vp, vl],
+                ))
+            }
+            IoExpr::IoRead { fd, ptr, cap } => {
+                let vf = self.eval_arg(fd)?;
+                let vp = self.eval_arg(ptr)?;
+                let vc = self.eval_arg(cap)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_io_read as *const () as usize,
+                    &[vf, vp, vc],
+                ))
+            }
+            IoExpr::FileRead { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr)?;
+                let vl = self.eval_arg(path_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_file_read as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
+            IoExpr::FileWrite {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            } => {
+                let vpp = self.eval_arg(path_ptr)?;
+                let vpl = self.eval_arg(path_len)?;
+                let vdp = self.eval_arg(data_ptr)?;
+                let vdl = self.eval_arg(data_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_file_write as *const () as usize,
+                    &[vpp, vpl, vdp, vdl],
+                ))
+            }
+            IoExpr::ClockNs => Ok(crate::io_jit::emit_intrinsic_call(
+                self.b,
+                self.ptr_ty,
+                crate::io_jit::ultra_clock_ns as *const () as usize,
+                &[],
+            )),
+            IoExpr::SleepUs { us } => {
+                let vu = self.eval_arg(us)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_sleep_us as *const () as usize,
+                    &[vu],
                 ))
             }
             IoExpr::HotswapPoll => {

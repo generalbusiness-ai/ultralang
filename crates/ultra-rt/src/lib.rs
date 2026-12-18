@@ -1317,6 +1317,65 @@ impl LiveRuntime {
                 let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_map_len(vm))
             }
+            FastExpr::MapKeyPtr { map, idx } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_key_ptr(vm, vi))
+            }
+            FastExpr::MapKeyLen { map, idx } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_key_len(vm, vi))
+            }
+            FastExpr::MapValPtr { map, idx } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_val_ptr(vm, vi))
+            }
+            FastExpr::MapValLen { map, idx } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_val_len(vm, vi))
+            }
+            FastExpr::MapValI64 { map, idx } => {
+                let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                let vi = resolve_fast_int(*idx, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_map_val_i64(vm, vi))
+            }
+            FastExpr::IoWrite { fd, ptr, len } => {
+                let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_io_write(vf, vp, vl))
+            }
+            FastExpr::IoRead { fd, ptr, cap } => {
+                let vf = resolve_fast_int(*fd, base, stack, &prog.cstrings);
+                let vp = resolve_fast_int(*ptr, base, stack, &prog.cstrings);
+                let vc = resolve_fast_int(*cap, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_io_read(vf, vp, vc))
+            }
+            FastExpr::FileRead { path_ptr, path_len } => {
+                let vp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_file_read(vp, vl))
+            }
+            FastExpr::FileWrite {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            } => {
+                let vpp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
+                let vpl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
+                let vdp = resolve_fast_int(*data_ptr, base, stack, &prog.cstrings);
+                let vdl = resolve_fast_int(*data_len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_file_write(vpp, vpl, vdp, vdl))
+            }
+            FastExpr::ClockNs => Ok(ultra_jit::io_jit::ultra_clock_ns()),
+            FastExpr::SleepUs { us } => {
+                let vu = resolve_fast_int(*us, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_sleep_us(vu))
+            }
             FastExpr::HotswapPoll => Ok(self.poll_hotswap(watch_state, control_sock)),
         }
     }

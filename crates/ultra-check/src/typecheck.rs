@@ -411,7 +411,18 @@ fn check_io_expr(
         | IoExpr::MapGetI64 { .. }
         | IoExpr::MapHas { .. }
         | IoExpr::MapDel { .. }
-        | IoExpr::MapLen { .. } => {}
+        | IoExpr::MapLen { .. }
+        | IoExpr::MapKeyPtr { .. }
+        | IoExpr::MapKeyLen { .. }
+        | IoExpr::MapValPtr { .. }
+        | IoExpr::MapValLen { .. }
+        | IoExpr::MapValI64 { .. }
+        | IoExpr::IoWrite { .. }
+        | IoExpr::IoRead { .. }
+        | IoExpr::FileRead { .. }
+        | IoExpr::FileWrite { .. }
+        | IoExpr::ClockNs
+        | IoExpr::SleepUs { .. } => {}
         IoExpr::MemCountClass { lut, .. }
         | IoExpr::MemCountRuns { lut, .. }
         | IoExpr::MemFindClass { lut, .. } => {

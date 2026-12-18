@@ -603,7 +603,54 @@ enum UltraMapVal {
     Int(i64),
 }
 
-type UltraMap = HashMap<Vec<u8>, UltraMapVal>;
+struct UltraMapEntry {
+    key: Vec<u8>,
+    val: UltraMapVal,
+}
+
+/// Dense-entry O(1) map: O(1) insert/lookup/swap-remove + cache-linear O(1) indexed iteration!
+#[derive(Default)]
+struct UltraMap {
+    entries: Vec<UltraMapEntry>,
+    index: HashMap<Vec<u8>, usize>,
+}
+
+impl UltraMap {
+    fn insert(&mut self, key: Vec<u8>, val: UltraMapVal) {
+        if let Some(&pos) = self.index.get(&key) {
+            self.entries[pos].val = val;
+        } else {
+            let pos = self.entries.len();
+            self.index.insert(key.clone(), pos);
+            self.entries.push(UltraMapEntry { key, val });
+        }
+    }
+    fn get(&self, key: &[u8]) -> Option<&UltraMapVal> {
+        self.index.get(key).map(|&pos| &self.entries[pos].val)
+    }
+    fn contains_key(&self, key: &[u8]) -> bool {
+        self.index.contains_key(key)
+    }
+    fn remove(&mut self, key: &[u8]) -> bool {
+        let Some(pos) = self.index.remove(key) else {
+            return false;
+        };
+        let last = self.entries.len() - 1;
+        self.entries.swap_remove(pos);
+        if pos < last {
+            let moved_key = self.entries[pos].key.clone();
+            self.index.insert(moved_key, pos);
+        }
+        true
+    }
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+    }
+}
 
 thread_local! {
     static BYTES_ARENA: RefCell<Vec<Option<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
@@ -766,7 +813,7 @@ pub extern "C" fn ultra_map_new() -> i64 {
     MAPS_ARENA.with(|a| {
         let mut v = a.borrow_mut();
         let idx = v.len();
-        v.push(Some(HashMap::new()));
+        v.push(Some(UltraMap::default()));
         (MAPS_HANDLE_TAG | (idx as u64)) as i64
     })
 }
@@ -876,7 +923,7 @@ pub extern "C" fn ultra_map_del(h: i64, kptr: i64, klen: i64) -> i64 {
         i64::from(
             v.get_mut(idx)
                 .and_then(|o| o.as_mut())
-                .is_some_and(|m| m.remove(key).is_some()),
+                .is_some_and(|m| m.remove(key)),
         )
     })
 }
@@ -904,6 +951,239 @@ pub extern "C" fn ultra_map_clear(h: i64) -> i64 {
         }
     });
     0
+}
+
+pub extern "C" fn ultra_map_key_ptr(h: i64, entry_idx: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    if entry_idx < 0 {
+        return 0;
+    }
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        v.get(idx)
+            .and_then(|o| o.as_ref())
+            .and_then(|m| m.entries.get(entry_idx as usize))
+            .map_or(0, |e| e.key.as_ptr() as usize as i64)
+    })
+}
+
+pub extern "C" fn ultra_map_key_len(h: i64, entry_idx: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return -1;
+    };
+    if entry_idx < 0 {
+        return -1;
+    }
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        v.get(idx)
+            .and_then(|o| o.as_ref())
+            .and_then(|m| m.entries.get(entry_idx as usize))
+            .map_or(-1, |e| e.key.len() as i64)
+    })
+}
+
+pub extern "C" fn ultra_map_val_ptr(h: i64, entry_idx: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    if entry_idx < 0 {
+        return 0;
+    }
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        match v
+            .get(idx)
+            .and_then(|o| o.as_ref())
+            .and_then(|m| m.entries.get(entry_idx as usize))
+        {
+            Some(UltraMapEntry {
+                val: UltraMapVal::Bytes(b),
+                ..
+            }) => b.as_ptr() as usize as i64,
+            _ => 0,
+        }
+    })
+}
+
+pub extern "C" fn ultra_map_val_len(h: i64, entry_idx: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return -1;
+    };
+    if entry_idx < 0 {
+        return -1;
+    }
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        match v
+            .get(idx)
+            .and_then(|o| o.as_ref())
+            .and_then(|m| m.entries.get(entry_idx as usize))
+        {
+            Some(UltraMapEntry {
+                val: UltraMapVal::Bytes(b),
+                ..
+            }) => b.len() as i64,
+            _ => -1,
+        }
+    })
+}
+
+pub extern "C" fn ultra_map_val_i64(h: i64, entry_idx: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    if entry_idx < 0 {
+        return 0;
+    }
+    MAPS_ARENA.with(|a| {
+        let v = a.borrow();
+        match v
+            .get(idx)
+            .and_then(|o| o.as_ref())
+            .and_then(|m| m.entries.get(entry_idx as usize))
+        {
+            Some(UltraMapEntry {
+                val: UltraMapVal::Int(n),
+                ..
+            }) => *n,
+            _ => 0,
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Portable zero-`extern` system I/O, file, and monotonic clock primitives
+// ---------------------------------------------------------------------------
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_io_write(fd: i64, ptr: i64, len: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return 0;
+    }
+    unsafe { libc::write(fd as libc::c_int, ptr as *const libc::c_void, len as usize) as i64 }
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_io_read(fd: i64, ptr: i64, cap: i64) -> i64 {
+    if ptr == 0 || cap <= 0 {
+        return 0;
+    }
+    unsafe { libc::read(fd as libc::c_int, ptr as *mut libc::c_void, cap as usize) as i64 }
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_file_read(path_ptr: i64, path_len: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 {
+        return 0;
+    }
+    let slice = slice_from_raw(path_ptr, path_len);
+    let Ok(path) = std::str::from_utf8(slice) else {
+        return 0;
+    };
+    let Ok(data) = std::fs::read(path) else {
+        return 0;
+    };
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(data));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_file_write(path_ptr: i64, path_len: i64, data_ptr: i64, data_len: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 {
+        return -1;
+    }
+    let Ok(path) = std::str::from_utf8(slice_from_raw(path_ptr, path_len)) else {
+        return -1;
+    };
+    let data = slice_from_raw(data_ptr, data_len);
+    if std::fs::write(path, data).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+#[allow(unsafe_code, clippy::unnecessary_cast)]
+pub extern "C" fn ultra_clock_ns() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    (ts.tv_sec as i64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.tv_nsec as i64)
+}
+
+pub extern "C" fn ultra_sleep_us(us: i64) -> i64 {
+    if us > 0 {
+        std::thread::sleep(std::time::Duration::from_micros(us as u64));
+    }
+    0
+}
+
+/// Unchecked single-instruction array read when compiler has proven `0 <= idx < arr_len(arr)`.
+pub(crate) fn emit_arr_get_unchecked(
+    b: &mut FunctionBuilder,
+    arr: ClVal,
+    idx: ClVal,
+    elem_size: u8,
+) -> ClVal {
+    let off = match elem_size {
+        1 => idx,
+        4 => b.ins().ishl_imm_u(idx, 2),
+        _ => b.ins().ishl_imm_u(idx, 3),
+    };
+    let addr = b.ins().iadd(arr, off);
+    match elem_size {
+        1 => {
+            let raw = b.ins().load(types::I8, MemFlagsData::new(), addr, 0);
+            b.ins().uextend(types::I64, raw)
+        }
+        4 => {
+            let raw = b.ins().load(types::I32, MemFlagsData::new(), addr, 0);
+            b.ins().sextend(types::I64, raw)
+        }
+        _ => b.ins().load(types::I64, MemFlagsData::new(), addr, 0),
+    }
+}
+
+/// Unchecked single-instruction array store when compiler has proven `0 <= idx < arr_len(arr)`.
+pub(crate) fn emit_arr_set_unchecked(
+    b: &mut FunctionBuilder,
+    arr: ClVal,
+    idx: ClVal,
+    val: ClVal,
+    elem_size: u8,
+) {
+    let off = match elem_size {
+        1 => idx,
+        4 => b.ins().ishl_imm_u(idx, 2),
+        _ => b.ins().ishl_imm_u(idx, 3),
+    };
+    let addr = b.ins().iadd(arr, off);
+    match elem_size {
+        1 => {
+            let v8 = b.ins().ireduce(types::I8, val);
+            b.ins().store(MemFlagsData::new(), v8, addr, 0);
+        }
+        4 => {
+            let v32 = b.ins().ireduce(types::I32, val);
+            b.ins().store(MemFlagsData::new(), v32, addr, 0);
+        }
+        _ => {
+            b.ins().store(MemFlagsData::new(), val, addr, 0);
+        }
+    }
 }
 
 /// Inline native bounds-checked typed array read (`arr[-16]` = len, `arr[idx * elem_size]`).
@@ -1367,6 +1647,19 @@ fn expr_eligible(
                 && arg_is_non_buf_int(default, local_bufs)
         }
         IoExpr::MapLen { map } => arg_is_non_buf_int(map, local_bufs),
+        IoExpr::MapKeyPtr { map, idx }
+        | IoExpr::MapKeyLen { map, idx }
+        | IoExpr::MapValPtr { map, idx }
+        | IoExpr::MapValLen { map, idx }
+        | IoExpr::MapValI64 { map, idx } => {
+            arg_is_non_buf_int(map, local_bufs) && arg_is_non_buf_int(idx, local_bufs)
+        }
+        IoExpr::IoWrite { .. }
+        | IoExpr::IoRead { .. }
+        | IoExpr::FileRead { .. }
+        | IoExpr::FileWrite { .. }
+        | IoExpr::ClockNs
+        | IoExpr::SleepUs { .. } => false,
         IoExpr::ExtCall { .. }
         | IoExpr::StepTx { .. }
         | IoExpr::BufAlloc { .. }
@@ -1559,6 +1852,8 @@ pub fn define_io_def_native(
             ptr_ty,
             loop_exits: Vec::new(),
             non_neg_vars: HashSet::new(),
+            arr_len_vars: HashMap::new(),
+            proven_arr_bounds: HashSet::new(),
         };
 
         let terminated = emitter.emit_stmts(&io_def.body)?;
@@ -1615,7 +1910,7 @@ pub fn define_io_def_native(
     Ok((direct_id, wrap_id))
 }
 
-fn stmt_list_mutates_var(stmts: &[IoStmt], target: &str) -> bool {
+pub(crate) fn stmt_list_mutates_var(stmts: &[IoStmt], target: &str) -> bool {
     stmts.iter().any(|s| match s {
         IoStmt::Let { name, .. } | IoStmt::Set { name, .. } => name == target,
         IoStmt::If {
@@ -1642,6 +1937,8 @@ struct IoEmitter<'a, 'b> {
     ptr_ty: types::Type,
     loop_exits: Vec<Block>,
     non_neg_vars: HashSet<String>,
+    arr_len_vars: HashMap<String, String>,
+    proven_arr_bounds: HashSet<(String, String)>,
 }
 
 impl<'a, 'b> IoEmitter<'a, 'b> {
@@ -1734,6 +2031,12 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     let var = self.vars[name];
                     self.b.def_var(var, val);
                     self.b.def_var(self.last_var, val);
+                    self.non_neg_vars.remove(name);
+                    self.arr_len_vars.remove(name);
+                    self.arr_len_vars.retain(|_, a| a != name);
+                    if let IoExpr::ArrLen { arr: IoArg::Var(a) } = expr {
+                        self.arr_len_vars.insert(name.clone(), a.clone());
+                    }
                 }
                 IoStmt::Expr(expr) => {
                     let val = self.emit_expr(expr)?;
@@ -1844,7 +2147,13 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     let va = self.eval_arg(arr)?;
                     let vi = self.eval_arg(idx)?;
                     let vv = self.eval_arg(val)?;
-                    emit_arr_set(self.b, va, vi, vv, *elem_size);
+                    if let (IoArg::Var(a), IoArg::Var(i)) = (arr, idx)
+                        && self.proven_arr_bounds.contains(&(a.clone(), i.clone()))
+                    {
+                        emit_arr_set_unchecked(self.b, va, vi, vv, *elem_size);
+                    } else {
+                        emit_arr_set(self.b, va, vi, vv, *elem_size);
+                    }
                 }
                 IoStmt::MemCopy { dst, src, len } => {
                     let vd = self.eval_arg(dst)?;
@@ -2037,9 +2346,23 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     let inserted_non_neg = matches!(start, IoArg::Lit(s) if *s >= 0)
                         && !stmt_list_mutates_var(body, var)
                         && self.non_neg_vars.insert(var.clone());
+                    let proven_pair = if matches!(start, IoArg::Lit(0))
+                        && !stmt_list_mutates_var(body, var)
+                        && let IoArg::Var(end_var) = end
+                        && let Some(arr_var) = self.arr_len_vars.get(end_var).cloned()
+                        && !stmt_list_mutates_var(body, &arr_var)
+                        && self.proven_arr_bounds.insert((arr_var.clone(), var.clone()))
+                    {
+                        Some((arr_var, var.clone()))
+                    } else {
+                        None
+                    };
                     self.loop_exits.push(exit_blk);
                     let term = self.emit_stmts(body)?;
                     self.loop_exits.pop();
+                    if let Some(pair) = proven_pair {
+                        self.proven_arr_bounds.remove(&pair);
+                    }
                     if inserted_non_neg {
                         self.non_neg_vars.remove(var);
                     }
@@ -2326,7 +2649,13 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             } => {
                 let va = self.eval_arg(arr)?;
                 let vi = self.eval_arg(idx)?;
-                Ok(emit_arr_get(self.b, va, vi, *elem_size))
+                if let (IoArg::Var(a), IoArg::Var(i)) = (arr, idx)
+                    && self.proven_arr_bounds.contains(&(a.clone(), i.clone()))
+                {
+                    Ok(emit_arr_get_unchecked(self.b, va, vi, *elem_size))
+                } else {
+                    Ok(emit_arr_get(self.b, va, vi, *elem_size))
+                }
             }
             IoExpr::ArrLen { arr } => {
                 let va = self.eval_arg(arr)?;
@@ -2440,6 +2769,56 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                     self.ptr_ty,
                     ultra_map_len as *const () as usize,
                     &[vm],
+                ))
+            }
+            IoExpr::MapKeyPtr { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_key_ptr as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::MapKeyLen { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_key_len as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::MapValPtr { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_val_ptr as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::MapValLen { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_val_len as *const () as usize,
+                    &[vm, vi],
+                ))
+            }
+            IoExpr::MapValI64 { map, idx } => {
+                let vm = self.eval_arg(map)?;
+                let vi = self.eval_arg(idx)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_map_val_i64 as *const () as usize,
+                    &[vm, vi],
                 ))
             }
             _ => unreachable!("is_io_native_eligible checked"),

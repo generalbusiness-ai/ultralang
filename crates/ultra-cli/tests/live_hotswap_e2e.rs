@@ -1749,3 +1749,136 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v08_portable_io_map_iter_and_bce_jit_and_aot() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v08_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fpath = tmp.join("hello.txt");
+    let fpath_s = fpath.to_str().unwrap();
+
+    // ZERO `extern` / `ext` declarations! 100% OS-portable UltraLang v0.8!
+    let src = format!(
+        r#"
+io fill_and_sum (n)
+  a = array i64 n
+  # Provable BCE: `for i 0 (arr_len a)` eliminates ALL bounds checks!
+  len_a = arr_len a
+  for i 0 len_a
+    a[i] = i * 2 + 1
+  end
+  s = 0
+  for i 0 (arr_len a)
+    s += a[i]
+  end
+  # Out-of-bounds outside BCE loop must STILL be checked and return 0!
+  s + a[-1] + a[len_a]
+
+io main ()
+  # 1. Portable file_write + file_read (zero extern!)
+  rc = file_write "{fpath}" "ultra_v08_file_data"
+  data = file_read "{fpath}"
+  missing = file_read "{fpath}.nope"
+  ok_file = (rc == 0) && (data != 0) && (bytes_len data == 19) && (mem_eq (bytes_ptr data) "ultra_v08_file_data" 19 == 1) && (missing == 0)
+
+  # 2. Dense O(1) indexed map iteration after inserts + swap-remove delete
+  m = map_new
+  map_set_i64 m "a" 10
+  map_set_i64 m "b" 20
+  map_set_i64 m "c" 30
+  map_del m "b"
+  sum_v = 0; sum_kl = 0
+  ml = map_len m
+  for i 0 ml
+    sum_v += map_val_i64 m i
+    sum_kl += map_key_len m i
+  end
+  # Also test byte-value map iteration
+  mb = map_new
+  map_set mb "k1" "hello"
+  map_set mb "k2" "world!"
+  ok_map = (ml == 2) && (sum_v == 40) && (sum_kl == 2) && (map_key_len m 99 == -1) && (map_val_len mb 0 + map_val_len mb 1 == 11)
+
+  # 3. Provable BCE array loop (sum of first 100 odd numbers = 100^2 = 10000)
+  ok_bce = (fill_and_sum 100 == 10000)
+
+  # 4. Monotonic clock_ns + sleep_us
+  t0 = clock_ns
+  sleep_us 1000
+  t1 = clock_ns
+  ok_clk = (t1 > t0)
+
+  if ok_file && ok_map && ok_bce && ok_clk
+    io_write 1 "V08_PORTABLE_OK\n"
+    0
+  else
+    io_write 1 "V08_FAIL\n"
+    1
+  end
+"#,
+        fpath = fpath_s,
+    );
+
+    let p = tmp.join("v08.ultra");
+    std::fs::write(&p, &src).unwrap();
+
+    // 1. Check (zero externs!)
+    let chk = Command::new(bin)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "expected ext:0 check pass, got:\nstdout={chk_out}\nstderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT run
+    let r_jit = Command::new(bin)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        r_jit.status.success() && String::from_utf8_lossy(&r_jit.stdout).contains("V08_PORTABLE_OK"),
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_jit.stdout),
+        String::from_utf8_lossy(&r_jit.stderr)
+    );
+
+    // 3. AOT Mach-O binary + pull roundtrip
+    let exe = tmp.join("v08_aot");
+    let bld = Command::new(bin)
+        .args(["build", p.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let r_aot = Command::new(&exe).output().unwrap();
+    assert!(
+        r_aot.status.success() && String::from_utf8_lossy(&r_aot.stdout).contains("V08_PORTABLE_OK"),
+        "AOT run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_aot.stdout),
+        String::from_utf8_lossy(&r_aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

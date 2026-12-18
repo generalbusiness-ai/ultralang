@@ -1475,6 +1475,9 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
         if toks[0] == "map_new" {
             return Ok(IoExpr::MapNew);
         }
+        if toks[0] == "clock_ns" {
+            return Ok(IoExpr::ClockNs);
+        }
         if toks[0] == "bytes_new" {
             return Ok(IoExpr::BytesNew {
                 cap: IoArg::Lit(64),
@@ -2071,6 +2074,148 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 kptr,
                 klen,
                 default,
+            })
+        }
+        "map_key_ptr" | "map_key_len" | "map_val_ptr" | "map_val_len" | "map_val_i64" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: format!("{} expects: {} <map> <idx>", toks[0], toks[0]),
+                });
+            }
+            let map = parse_io_arg(&toks[1], line_no)?;
+            let idx = parse_io_arg(&toks[2], line_no)?;
+            Ok(match toks[0].as_str() {
+                "map_key_ptr" => IoExpr::MapKeyPtr { map, idx },
+                "map_key_len" => IoExpr::MapKeyLen { map, idx },
+                "map_val_ptr" => IoExpr::MapValPtr { map, idx },
+                "map_val_len" => IoExpr::MapValLen { map, idx },
+                _ => IoExpr::MapValI64 { map, idx },
+            })
+        }
+        "io_write" => {
+            let (fd, ptr, len) = if toks.len() == 3 {
+                let fd = parse_io_arg(&toks[1], line_no)?;
+                let p = parse_io_arg(&toks[2], line_no)?;
+                let IoArg::Str(ref s) = p else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "io_write expects: io_write <fd> <\"lit\"> OR io_write <fd> <ptr> <len>".into(),
+                    });
+                };
+                let l = IoArg::Lit(s.len() as i64);
+                (fd, p, l)
+            } else if toks.len() == 4 {
+                (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    parse_io_arg(&toks[3], line_no)?,
+                )
+            } else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "io_write expects: io_write <fd> <ptr> <len>".into(),
+                });
+            };
+            Ok(IoExpr::IoWrite { fd, ptr, len })
+        }
+        "io_read" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "io_read expects: io_read <fd> <ptr> <cap>".into(),
+                });
+            }
+            Ok(IoExpr::IoRead {
+                fd: parse_io_arg(&toks[1], line_no)?,
+                ptr: parse_io_arg(&toks[2], line_no)?,
+                cap: parse_io_arg(&toks[3], line_no)?,
+            })
+        }
+        "file_read" => {
+            let (path_ptr, path_len) = if toks.len() == 2 {
+                let p = parse_io_arg(&toks[1], line_no)?;
+                let IoArg::Str(ref s) = p else {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "file_read expects: file_read <\"path\"> OR file_read <ptr> <len>".into(),
+                    });
+                };
+                let l = IoArg::Lit(s.len() as i64);
+                (p, l)
+            } else if toks.len() == 3 {
+                (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                )
+            } else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "file_read expects: file_read <ptr> <len>".into(),
+                });
+            };
+            Ok(IoExpr::FileRead { path_ptr, path_len })
+        }
+        "file_write" => {
+            let (path_ptr, path_len, data_ptr, data_len) = match toks.len() {
+                3 => {
+                    let pp = parse_io_arg(&toks[1], line_no)?;
+                    let dp = parse_io_arg(&toks[2], line_no)?;
+                    let (IoArg::Str(ps), IoArg::Str(ds)) = (&pp, &dp) else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: "3-token file_write requires string literals for path and data".into(),
+                        });
+                    };
+                    let (pl, dl) = (IoArg::Lit(ps.len() as i64), IoArg::Lit(ds.len() as i64));
+                    (pp, pl, dp, dl)
+                }
+                4 => {
+                    let a1 = parse_io_arg(&toks[1], line_no)?;
+                    let a3 = parse_io_arg(&toks[3], line_no)?;
+                    if let IoArg::Str(ps) = &a1 {
+                        let pl = IoArg::Lit(ps.len() as i64);
+                        (a1, pl, parse_io_arg(&toks[2], line_no)?, a3)
+                    } else if let IoArg::Str(ds) = &a3 {
+                        let dl = IoArg::Lit(ds.len() as i64);
+                        (a1, parse_io_arg(&toks[2], line_no)?, a3, dl)
+                    } else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: "4-token file_write requires either path or data to be a string literal".into(),
+                        });
+                    }
+                }
+                5 => (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    parse_io_arg(&toks[3], line_no)?,
+                    parse_io_arg(&toks[4], line_no)?,
+                ),
+                _ => {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "file_write expects: file_write <path_ptr> <path_len> <data_ptr> <data_len>".into(),
+                    });
+                }
+            };
+            Ok(IoExpr::FileWrite {
+                path_ptr,
+                path_len,
+                data_ptr,
+                data_len,
+            })
+        }
+        "clock_ns" => Ok(IoExpr::ClockNs),
+        "sleep_us" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "sleep_us expects: sleep_us <microseconds>".into(),
+                });
+            }
+            Ok(IoExpr::SleepUs {
+                us: parse_io_arg(&toks[1], line_no)?,
             })
         }
         "hotswap_poll" => Ok(IoExpr::HotswapPoll),
