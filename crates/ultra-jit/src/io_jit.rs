@@ -312,14 +312,11 @@ fn collect_callees(
     }
 }
 
-/// Compiles a single eligible `IoDef` into Cranelift native machine code.
-///
-/// Emits two functions:
-/// 1. `direct_id`: direct-register Cranelift ABI `(i64, ... [params.len()]) -> i64` used for
-///    zero-overhead native-to-native `io_call`s (no stack arg marshaling!).
-/// 2. Entry trampoline `extern "C" fn(*const i64) -> i64` used by runtime dispatch.
+/// Defines both the direct-register native `io` function (`direct_id`) and its `NativeIoFn`
+/// wrapper (`wrap_id`) in `module` without calling `finalize_definitions()` yet (so callers can
+/// batch finalization across all newly defined functions).
 #[allow(clippy::too_many_arguments)]
-pub fn compile_io_def_native(
+pub fn define_io_def_native(
     module: &mut JITModule,
     builder_ctx: &mut FunctionBuilderContext,
     fn_counter: &mut u64,
@@ -328,7 +325,7 @@ pub fn compile_io_def_native(
     scalar_ids: &HashMap<ContentHash, FuncId>,
     io_ids: &HashMap<String, FuncId>,
     const_tables: &HashMap<String, (*const i64, usize)>,
-) -> Result<(FuncId, NativeIoFn), EvalError> {
+) -> Result<(FuncId, FuncId), EvalError> {
     let ptr_ty = module.target_config().pointer_type();
 
     // 1) Direct-register signature: (i64, i64, ...) -> i64
@@ -480,14 +477,7 @@ pub fn compile_io_def_native(
         .define_function(wrap_id, &mut ctx)
         .map_err(|e| EvalError::Jit(e.to_string()))?;
     module.clear_context(&mut ctx);
-    module
-        .finalize_definitions()
-        .map_err(|e| EvalError::Jit(e.to_string()))?;
-
-    let ptr = module.get_finalized_function(wrap_id);
-    #[allow(unsafe_code)]
-    let native: NativeIoFn = unsafe { std::mem::transmute(ptr) };
-    Ok((direct_id, native))
+    Ok((direct_id, wrap_id))
 }
 
 fn stmt_list_mutates_var(stmts: &[IoStmt], target: &str) -> bool {

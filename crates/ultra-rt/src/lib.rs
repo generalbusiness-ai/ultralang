@@ -106,21 +106,39 @@ impl LiveRuntime {
     /// Boots a new live runtime from UTF-8 text or binary (`ULTR`) `.ultra` bytes.
     pub fn boot_bytes(bytes: &[u8], mc_cfg: ModelCheckConfig) -> Result<(Self, SwapReport), RtError> {
         let (module, _) = load_module_bytes(bytes)?;
-        Self::boot_module(module, mc_cfg)
+        Self::boot_module(module, mc_cfg, false)
+    }
+
+    /// Fast-boot mode for standalone `ultra build` binaries: compiles pure compute kernels eagerly
+    /// and tiers up hot effectful `io` routines to native ARM64 on demand (instant CLI startup!).
+    pub fn boot_bytes_lazy(
+        bytes: &[u8],
+        mc_cfg: ModelCheckConfig,
+    ) -> Result<(Self, SwapReport), RtError> {
+        let (module, _) = load_module_bytes(bytes)?;
+        Self::boot_module(module, mc_cfg, true)
     }
 
     /// Boots from a single `.ultra` file or a project directory containing `main.ultra`.
     pub fn boot_path(path: &Path, mc_cfg: ModelCheckConfig) -> Result<(Self, SwapReport), RtError> {
         let (module, _) = load_module_path(path)?;
-        Self::boot_module(module, mc_cfg)
+        Self::boot_module(module, mc_cfg, false)
     }
 
-    fn boot_module(module: Module, mc_cfg: ModelCheckConfig) -> Result<(Self, SwapReport), RtError> {
+    fn boot_module(
+        module: Module,
+        mc_cfg: ModelCheckConfig,
+        lazy_effectful: bool,
+    ) -> Result<(Self, SwapReport), RtError> {
         let start = Instant::now();
         let checked = check_module(module)?;
         let proof = model_check(&checked, mc_cfg).map_err(RtError::ModelCheck)?;
         let mut jit = UltraJit::new()?;
-        let compile_stats: CompileStats = jit.compile_module(&checked)?;
+        let compile_stats: CompileStats = if lazy_effectful {
+            jit.compile_module_lazy(&checked)?
+        } else {
+            jit.compile_module(&checked)?
+        };
         let hash = checked.module.content_hash();
         let state = checked.module.state.as_ref().map(StateSnapshot::initial);
 
@@ -494,8 +512,23 @@ impl LiveRuntime {
             return Ok(native_fn(args.as_ptr()));
         }
 
+        // Tier-up: in fast-boot lazy mode, compile hot effectful `io` routines to native ARM64 on 3rd call.
+        let mut eff_fn = routine.native_eff.get();
+        if eff_fn.is_none() {
+            let calls = routine.call_count.get().saturating_add(1);
+            routine.call_count.set(calls);
+            if calls >= 32
+                && let Some(compiled) = self
+                    .jit
+                    .compile_single_effectful_io(&self.active, &routine.name)
+            {
+                routine.native_eff.set(Some(compiled));
+                eff_fn = Some(compiled);
+            }
+        }
+
         // Fast path 2: 100% Cranelift native machine code for effectful `io` routines (vtable trampolines)!
-        if let Some(native_eff) = routine.native_eff {
+        if let Some(native_eff) = eff_fn {
             let buf_mark = buffers.len();
             let mut host_ctx = NativeHostCtx {
                 rt: self,
@@ -1328,7 +1361,21 @@ extern "C" fn cb_io_call(
     if let Some(native_fn) = routine.native {
         return native_fn(args.as_ptr());
     }
-    if let Some(native_eff) = routine.native_eff {
+    let mut eff_fn = routine.native_eff.get();
+    if eff_fn.is_none() {
+        let calls = routine.call_count.get().saturating_add(1);
+        routine.call_count.set(calls);
+        if calls >= 32
+            && let Some(compiled) = ctx
+                .rt
+                .jit
+                .compile_single_effectful_io(&ctx.rt.active, &routine.name)
+        {
+            routine.native_eff.set(Some(compiled));
+            eff_fn = Some(compiled);
+        }
+    }
+    if let Some(native_eff) = eff_fn {
         let buf_mark = ctx.buffers.len();
         let prev_prog = std::mem::replace(&mut ctx.prog, live_prog);
         let ret = native_eff(raw, &HOST_VTABLE, args.as_ptr());

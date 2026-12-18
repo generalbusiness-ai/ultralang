@@ -134,7 +134,7 @@ fn run_embedded(payload: &[u8], cli_args: &[String]) {
         max_states: 0,
         ..ModelCheckConfig::default()
     };
-    let (mut rt, boot) = LiveRuntime::boot_bytes(payload, fast_mc).unwrap_or_else(|e| {
+    let (mut rt, boot) = LiveRuntime::boot_bytes_lazy(payload, fast_mc).unwrap_or_else(|e| {
         eprintln!("ERR boot embedded program: {e}");
         process::exit(1);
     });

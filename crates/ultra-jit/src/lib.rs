@@ -103,8 +103,76 @@ impl UltraJit {
     }
 
     /// Compiles all eligible pure scalar `fn`s, fused 1D array `fn`s (with NEON/SSE2 SIMD),
-    /// multi-stage 1D pipelines, and pure-compute `io` routines to native machine code.
+    /// multi-stage 1D pipelines, and `io` routines to native machine code (batched into a single
+    /// `finalize_definitions()` call!).
     pub fn compile_module(&mut self, checked: &CheckedModule) -> Result<CompileStats, EvalError> {
+        self.compile_module_inner(checked, false)
+    }
+
+    /// Fast-boot mode for standalone `ultra build` executables: compiles pure scalar/array/io
+    /// kernels eagerly and compiles effectful `io` routines lazily on first call.
+    pub fn compile_module_lazy(
+        &mut self,
+        checked: &CheckedModule,
+    ) -> Result<CompileStats, EvalError> {
+        self.compile_module_inner(checked, true)
+    }
+
+    /// On-demand native compilation of a single effectful `io` routine (used by lazy fast-boot).
+    pub fn compile_single_effectful_io(
+        &mut self,
+        checked: &CheckedModule,
+        io_name: &str,
+    ) -> Option<NativeEffectfulIoFn> {
+        let mod_hash = checked.module.content_hash();
+        let key = io_cache_key(mod_hash, io_name);
+        if let Some(&(_, f)) = self.eff_io_cache.get(&key) {
+            return Some(f);
+        }
+        let io_def = checked.module.ios.iter().find(|d| d.name == io_name)?;
+        let scalar_ids: HashMap<ContentHash, FuncId> = self
+            .scalar_cache
+            .iter()
+            .map(|(h, (fid, _))| (*h, *fid))
+            .collect();
+        let mut pure_io_ids: HashMap<String, FuncId> = HashMap::new();
+        for d in &checked.module.ios {
+            let k = io_cache_key(mod_hash, &d.name);
+            if let Some(&(fid, _)) = self.io_cache.get(&k) {
+                pure_io_ids.insert(d.name.clone(), fid);
+            }
+        }
+        let uses_hotswap = checked
+            .module
+            .ios
+            .iter()
+            .any(|d| stmts_use_hotswap(&d.body));
+        let fid = io_host_jit::define_io_def_effectful(
+            &mut self.module,
+            &mut self.builder_ctx,
+            &mut self.fn_counter,
+            io_def,
+            checked,
+            &scalar_ids,
+            &pure_io_ids,
+            !uses_hotswap,
+            &self.const_tables,
+            &mut self.cstring_arena,
+        )
+        .ok()?;
+        self.module.finalize_definitions().ok()?;
+        let ptr = self.module.get_finalized_function(fid);
+        #[allow(unsafe_code)]
+        let native_eff: NativeEffectfulIoFn = unsafe { std::mem::transmute(ptr) };
+        self.eff_io_cache.insert(key, (fid, native_eff));
+        Some(native_eff)
+    }
+
+    fn compile_module_inner(
+        &mut self,
+        checked: &CheckedModule,
+        lazy_effectful: bool,
+    ) -> Result<CompileStats, EvalError> {
         let start = Instant::now();
         let mut newly_compiled_native = 0usize;
         let mut cache_hits = 0usize;
@@ -246,6 +314,7 @@ impl UltraJit {
                 .filter(|d| !io_compiled_names.contains(&d.name))
                 .collect();
 
+            let mut pending_pure: Vec<(ContentHash, FuncId, FuncId)> = Vec::new();
             for _ in 0..=io_rem.len() {
                 if io_rem.is_empty() {
                     break;
@@ -259,7 +328,7 @@ impl UltraJit {
                         &scalar_set,
                         &io_compiled_names,
                     ) {
-                        let (fid, native) = io_jit::compile_io_def_native(
+                        let (direct_id, wrap_id) = io_jit::define_io_def_native(
                             &mut self.module,
                             &mut self.builder_ctx,
                             &mut self.fn_counter,
@@ -270,8 +339,8 @@ impl UltraJit {
                             &self.const_tables,
                         )?;
                         let key = io_cache_key(mod_hash, &io_def.name);
-                        self.io_cache.insert(key, (fid, native));
-                        io_ids.insert(io_def.name.clone(), fid);
+                        pending_pure.push((key, direct_id, wrap_id));
+                        io_ids.insert(io_def.name.clone(), direct_id);
                         io_compiled_names.insert(io_def.name.clone());
                         newly_compiled_native += 1;
                         progressed = true;
@@ -286,32 +355,54 @@ impl UltraJit {
             }
 
             // Pass 5: Compile ALL remaining effectful `io` routines to native ARM64/x86_64 via
-            // `IoHostVtable` trampolines so 100% of `io` code executes natively!
-            let uses_hotswap = checked
-                .module
-                .ios
-                .iter()
-                .any(|d| stmts_use_hotswap(&d.body));
-            for io_def in io_rem {
-                let key = io_cache_key(mod_hash, &io_def.name);
-                if self.eff_io_cache.contains_key(&key) {
-                    cache_hits += 1;
-                    continue;
+            // `IoHostVtable` trampolines (batched into a single `finalize_definitions()`!).
+            let mut pending_eff: Vec<(ContentHash, FuncId)> = Vec::new();
+            if !lazy_effectful {
+                let uses_hotswap = checked
+                    .module
+                    .ios
+                    .iter()
+                    .any(|d| stmts_use_hotswap(&d.body));
+                for io_def in io_rem {
+                    let key = io_cache_key(mod_hash, &io_def.name);
+                    if self.eff_io_cache.contains_key(&key) {
+                        cache_hits += 1;
+                        continue;
+                    }
+                    if let Ok(fid) = io_host_jit::define_io_def_effectful(
+                        &mut self.module,
+                        &mut self.builder_ctx,
+                        &mut self.fn_counter,
+                        io_def,
+                        checked,
+                        &scalar_ids,
+                        &io_ids,
+                        !uses_hotswap,
+                        &self.const_tables,
+                        &mut self.cstring_arena,
+                    ) {
+                        pending_eff.push((key, fid));
+                        newly_compiled_native += 1;
+                    }
                 }
-                if let Ok((fid, native_eff)) = io_host_jit::compile_io_def_effectful(
-                    &mut self.module,
-                    &mut self.builder_ctx,
-                    &mut self.fn_counter,
-                    io_def,
-                    checked,
-                    &scalar_ids,
-                    &io_ids,
-                    !uses_hotswap,
-                    &self.const_tables,
-                    &mut self.cstring_arena,
-                ) {
+            }
+
+            // Single batched finalize + I-cache flush for all newly defined `io` routines!
+            if !pending_pure.is_empty() || !pending_eff.is_empty() {
+                self.module
+                    .finalize_definitions()
+                    .map_err(|e| EvalError::Jit(e.to_string()))?;
+                for (key, direct_id, wrap_id) in pending_pure {
+                    let ptr = self.module.get_finalized_function(wrap_id);
+                    #[allow(unsafe_code)]
+                    let native: NativeIoFn = unsafe { std::mem::transmute(ptr) };
+                    self.io_cache.insert(key, (direct_id, native));
+                }
+                for (key, fid) in pending_eff {
+                    let ptr = self.module.get_finalized_function(fid);
+                    #[allow(unsafe_code)]
+                    let native_eff: NativeEffectfulIoFn = unsafe { std::mem::transmute(ptr) };
                     self.eff_io_cache.insert(key, (fid, native_eff));
-                    newly_compiled_native += 1;
                 }
             }
         }

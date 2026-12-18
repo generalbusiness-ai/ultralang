@@ -154,9 +154,10 @@ fn stmt_list_mutates_var(stmts: &[IoStmt], var: &str) -> bool {
     false
 }
 
-/// Compiles any effectful `io` routine to native ARM64/x86_64 machine code using `IoHostVtable`.
+/// Defines an effectful `io` routine in `module` without calling `finalize_definitions()` yet
+/// (callers batch a single `finalize_definitions()` across all newly defined functions).
 #[allow(clippy::too_many_arguments)]
-pub fn compile_io_def_effectful(
+pub fn define_io_def_effectful(
     module: &mut JITModule,
     builder_ctx: &mut FunctionBuilderContext,
     fn_counter: &mut u64,
@@ -167,7 +168,7 @@ pub fn compile_io_def_effectful(
     direct_pure_io_ok: bool,
     const_tables: &HashMap<String, (*const i64, usize)>,
     cstring_arena: &mut Vec<CString>,
-) -> Result<(FuncId, NativeEffectfulIoFn), EvalError> {
+) -> Result<FuncId, EvalError> {
     let ptr_ty = module.target_config().pointer_type();
     if ptr_ty != types::I64 {
         return Err(EvalError::Jit(
@@ -428,15 +429,7 @@ pub fn compile_io_def_effectful(
         .define_function(func_id, &mut ctx)
         .map_err(|e| EvalError::Jit(e.to_string()))?;
     module.clear_context(&mut ctx);
-    module
-        .finalize_definitions()
-        .map_err(|e| EvalError::Jit(e.to_string()))?;
-
-    let ptr = module.get_finalized_function(func_id);
-    // SAFETY: Signature matches `NativeEffectfulIoFn` exactly.
-    #[allow(unsafe_code)]
-    let native: NativeEffectfulIoFn = unsafe { std::mem::transmute(ptr) };
-    Ok((func_id, native))
+    Ok(func_id)
 }
 
 struct VtableSigs {

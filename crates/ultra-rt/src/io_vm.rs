@@ -5,6 +5,7 @@
 
 use crate::RtError;
 use crate::ffi::FfiRegistry;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use ultra_check::CheckedModule;
@@ -188,8 +189,10 @@ pub struct CompiledIoFn {
     pub body: Vec<FastStmt>,
     /// Native Cranelift machine code for eligible pure-compute `io` routines.
     pub native: Option<NativeIoFn>,
-    /// Native Cranelift machine code for effectful `io` routines (dispatches effects via `IoHostVtable`).
-    pub native_eff: Option<NativeEffectfulIoFn>,
+    /// Native Cranelift machine code for effectful `io` routines (eager or tiered-up lazily).
+    pub native_eff: Cell<Option<NativeEffectfulIoFn>>,
+    /// Call counter for lazy tier-up in fast-boot standalone binaries.
+    pub call_count: Cell<u32>,
 }
 
 #[derive(Debug)]
@@ -255,7 +258,9 @@ impl CompiledIoProgram {
                 &mut cstrings,
             )?;
             compiled.native = jit.get_native_io(mod_hash, &io_def.name);
-            compiled.native_eff = jit.get_native_effectful_io(mod_hash, &io_def.name);
+            compiled
+                .native_eff
+                .set(jit.get_native_effectful_io(mod_hash, &io_def.name));
             routines.push(compiled);
         }
 
@@ -707,7 +712,8 @@ fn compile_io_def(
         num_slots: compiler.next_slot as usize,
         body,
         native: None,
-        native_eff: None,
+        native_eff: Cell::new(None),
+        call_count: Cell::new(0),
     })
 }
 
