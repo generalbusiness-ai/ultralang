@@ -2628,13 +2628,14 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 fd: parse_io_arg(&toks[1], line_no)?,
             })
         }
-        "file_read" => {
-            let (path_ptr, path_len) = if toks.len() == 2 {
+        "file_read" | "dir_list" | "path_stat" | "env_get" => {
+            let head = toks[0].as_str();
+            let (p_arg, l_arg) = if toks.len() == 2 {
                 let p = parse_io_arg(&toks[1], line_no)?;
                 let IoArg::Str(ref s) = p else {
                     return Err(ParseError {
                         line: line_no,
-                        message: "file_read expects: file_read <\"path\"> OR file_read <ptr> <len>".into(),
+                        message: format!("{head} expects: {head} <\"lit\"> OR {head} <ptr> <len>"),
                     });
                 };
                 let l = IoArg::Lit(s.len() as i64);
@@ -2647,10 +2648,15 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             } else {
                 return Err(ParseError {
                     line: line_no,
-                    message: "file_read expects: file_read <ptr> <len>".into(),
+                    message: format!("{head} expects: {head} <ptr> <len>"),
                 });
             };
-            Ok(IoExpr::FileRead { path_ptr, path_len })
+            Ok(match head {
+                "file_read" => IoExpr::FileRead { path_ptr: p_arg, path_len: l_arg },
+                "dir_list" => IoExpr::DirList { path_ptr: p_arg, path_len: l_arg },
+                "path_stat" => IoExpr::PathStat { path_ptr: p_arg, path_len: l_arg },
+                _ => IoExpr::EnvGet { name_ptr: p_arg, name_len: l_arg },
+            })
         }
         "file_write" | "file_append" => {
             let is_append = toks[0] == "file_append";

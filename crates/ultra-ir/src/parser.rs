@@ -74,19 +74,28 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 }
             } else {
                 let code_part = strip_comment(trimmed).trim();
-                let is_inline_if = first == "if"
-                    && code_part.split_whitespace().last() == Some("end")
-                    && code_part.split_whitespace().any(|t| t == "then");
-                if !is_assign
-                    && !is_inline_if
-                    && matches!(
-                        first,
-                        "while" | "if" | "for" | "for_range" | "for_tbl" | "for_lines" | "for_split" | "match"
-                    )
-                {
-                    *depth += 1;
-                } else if !is_assign && first == "end" {
-                    *depth = depth.saturating_sub(1);
+                for sub in split_semicolon_top(code_part) {
+                    let s = sub.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let mut sws = s.split_whitespace();
+                    let sf = sws.next().unwrap_or("");
+                    let s_assign = matches!(sws.next(), Some("=" | "+=" | "-=" | "*="));
+                    let is_inline_if = sf == "if"
+                        && s.split_whitespace().last() == Some("end")
+                        && s.split_whitespace().any(|t| t == "then");
+                    if !s_assign
+                        && !is_inline_if
+                        && matches!(
+                            sf,
+                            "while" | "if" | "for" | "for_range" | "for_tbl" | "for_lines" | "for_split" | "match"
+                        )
+                    {
+                        *depth += 1;
+                    } else if !s_assign && sf == "end" {
+                        *depth = depth.saturating_sub(1);
+                    }
                 }
                 io_lines.push((line_no, raw_line.to_string()));
                 continue;
@@ -526,6 +535,33 @@ fn flush_section(
             Ok(())
         }
     }
+}
+
+fn split_semicolon_top(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (in_dq || in_sq) && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if !in_sq && b == b'"' {
+            in_dq = !in_dq;
+        } else if !in_dq && b == b'\'' {
+            in_sq = !in_sq;
+        } else if !in_dq && !in_sq && b == b';' {
+            parts.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 fn strip_comment(line: &str) -> &str {

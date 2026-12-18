@@ -2617,3 +2617,102 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v018_dir_list_path_stat_and_env_get() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v018_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let tree = tmp.join("tree");
+    let sub = tree.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(tree.join("a.txt"), b"hello").unwrap();
+    std::fs::write(sub.join("b.txt"), b"1234567890").unwrap();
+
+    let src = r#"
+io main ()
+  root_p = arg_ptr 0
+  root_l = arg_len 0
+  st_dir = path_stat root_p root_l
+  st_miss = path_stat "/definitely_nonexistent_ultra_v018_path"
+
+  # Build "<root>/a.txt" and stat it
+  pb = bytes_new 128
+  bytes_push pb root_p root_l
+  bytes_push pb "/a.txt"
+  st_file = path_stat (bytes_ptr pb) (bytes_len pb)
+
+  # List root directory using dir_list + for_lines
+  dl = dir_list root_p root_l
+  saw_a = 0
+  saw_sub = 0
+  cnt = 0
+  for_lines np nl in dl
+    cnt += 1
+    if (str_eq np nl "a.txt") != 0; saw_a = 1; end
+    if (str_eq np nl "sub") != 0; saw_sub = 1; end
+  end
+
+  # Portable env_get (set + unset)
+  ev = env_get "ULTRA_V018_TOKEN"
+  ev_ok = (ev != 0) && (str_eq (bytes_ptr ev) (bytes_len ev) "ok_42") != 0
+  ev_miss = env_get "ULTRA_V018_UNSET_999"
+
+  ok = (st_dir == -2) && (st_miss == -1) && (st_file == 5) && (cnt == 2) && (saw_a == 1) && (saw_sub == 1) && (ev_ok == 1) && (ev_miss == 0)
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 (bytes_ptr out) (bytes_len out)
+"#;
+
+    let src_path = tmp.join("v018.ultra");
+    let exe_path = tmp.join("v018_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    let chk = Command::new(bin).args(["check", src_path.to_str().unwrap()]).output().unwrap();
+    assert!(chk.status.success(), "check failed: {}", String::from_utf8_lossy(&chk.stderr));
+
+    // 1. JIT run
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap(), "--", tree.to_str().unwrap()])
+        .env("ULTRA_V018_TOKEN", "ok_42")
+        .env_remove("ULTRA_V018_UNSET_999")
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. AOT build + run + pull roundtrip
+    let bld = Command::new(bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(bld.status.success(), "AOT build failed: {}", String::from_utf8_lossy(&bld.stderr));
+    let aot = Command::new(&exe_path)
+        .arg(tree.to_str().unwrap())
+        .env("ULTRA_V018_TOKEN", "ok_42")
+        .env_remove("ULTRA_V018_UNSET_999")
+        .output()
+        .unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args(["pull", exe_path.to_str().unwrap(), "-o", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pl.status.success(), "pull failed: {}", String::from_utf8_lossy(&pl.stderr));
+    let chk2 = Command::new(bin).args(["check", pulled.to_str().unwrap()]).output().unwrap();
+    assert!(chk2.status.success(), "pulled re-check failed: {}", String::from_utf8_lossy(&chk2.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

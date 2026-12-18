@@ -1704,6 +1704,36 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vp, vl],
                 ))
             }
+            IoExpr::DirList { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr)?;
+                let vl = self.eval_arg(path_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_dir_list as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
+            IoExpr::PathStat { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr)?;
+                let vl = self.eval_arg(path_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_path_stat as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
+            IoExpr::EnvGet { name_ptr, name_len } => {
+                let vp = self.eval_arg(name_ptr)?;
+                let vl = self.eval_arg(name_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_env_get as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
             IoExpr::FileWrite {
                 path_ptr,
                 path_len,

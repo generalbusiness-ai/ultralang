@@ -1232,6 +1232,79 @@ pub extern "C" fn ultra_file_read(path_ptr: i64, path_len: i64) -> i64 {
     })
 }
 
+/// Portable POSIX directory listing (`\n`-delimited entry names, skips `.`/`..`, returns `bytes` handle or `0`).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_dir_list(path_ptr: i64, path_len: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 {
+        return 0;
+    }
+    let Ok(path) = std::str::from_utf8(slice_from_raw(path_ptr, path_len)) else {
+        return 0;
+    };
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut out = Vec::with_capacity(256);
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        out.extend_from_slice(bytes);
+        out.push(b'\n');
+    }
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(out));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
+/// Portable POSIX `lstat`: `>= 0` regular file size, `-2` directory, `-3` symlink/other, `-1` error/missing.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_path_stat(path_ptr: i64, path_len: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 {
+        return -1;
+    }
+    let Ok(path) = std::str::from_utf8(slice_from_raw(path_ptr, path_len)) else {
+        return -1;
+    };
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return -1;
+    };
+    let ft = md.file_type();
+    if ft.is_dir() {
+        -2
+    } else if ft.is_file() {
+        md.len() as i64
+    } else {
+        -3
+    }
+}
+
+/// Portable environment variable lookup into a frame-reclaimed `bytes` handle (`0` if unset).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_env_get(name_ptr: i64, name_len: i64) -> i64 {
+    if name_ptr == 0 || name_len <= 0 {
+        return 0;
+    }
+    let Ok(name) = std::str::from_utf8(slice_from_raw(name_ptr, name_len)) else {
+        return 0;
+    };
+    let Some(val) = std::env::var_os(name) else {
+        return 0;
+    };
+    let data = val.as_encoded_bytes().to_vec();
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(data));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_file_write(path_ptr: i64, path_len: i64, data_ptr: i64, data_len: i64) -> i64 {
     if path_ptr == 0 || path_len <= 0 {
@@ -2045,6 +2118,9 @@ fn expr_eligible(
         | IoExpr::IoRead { .. }
         | IoExpr::IoReadAll { .. }
         | IoExpr::FileRead { .. }
+        | IoExpr::DirList { .. }
+        | IoExpr::PathStat { .. }
+        | IoExpr::EnvGet { .. }
         | IoExpr::FileWrite { .. }
         | IoExpr::FileAppend { .. }
         | IoExpr::ClockNs

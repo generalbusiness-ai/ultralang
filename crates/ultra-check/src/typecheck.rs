@@ -290,7 +290,10 @@ fn check_io_expr_vars(
         | IoExpr::MemHash { ptr, len }
         | IoExpr::MemCountClass { ptr, len, .. }
         | IoExpr::MemFindClass { ptr, len, .. }
-        | IoExpr::FileRead { path_ptr: ptr, path_len: len } => {
+        | IoExpr::FileRead { path_ptr: ptr, path_len: len }
+        | IoExpr::DirList { path_ptr: ptr, path_len: len }
+        | IoExpr::PathStat { path_ptr: ptr, path_len: len }
+        | IoExpr::EnvGet { name_ptr: ptr, name_len: len } => {
             check_io_arg(ptr, bound_vars)?;
             check_io_arg(len, bound_vars)
         }
@@ -719,6 +722,9 @@ fn check_io_expr(
         | IoExpr::IoRead { .. }
         | IoExpr::IoReadAll { .. }
         | IoExpr::FileRead { .. }
+        | IoExpr::DirList { .. }
+        | IoExpr::PathStat { .. }
+        | IoExpr::EnvGet { .. }
         | IoExpr::FileWrite { .. }
         | IoExpr::FileAppend { .. }
         | IoExpr::MapAddI64 { .. }

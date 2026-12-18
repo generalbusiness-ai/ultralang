@@ -553,6 +553,12 @@ pub enum IoExpr {
     IoReadAll { fd: IoArg },
     /// Reads entire file into a frame-reclaimed `bytes` handle, or returns `0` on error.
     FileRead { path_ptr: IoArg, path_len: IoArg },
+    /// Portable POSIX directory listing into a `\n`-delimited `bytes` handle (skips `.`/`..`, `0` on error).
+    DirList { path_ptr: IoArg, path_len: IoArg },
+    /// Portable POSIX `lstat`: `>= 0` regular file byte size, `-2` directory, `-3` symlink/other, `-1` error/missing.
+    PathStat { path_ptr: IoArg, path_len: IoArg },
+    /// Portable environment variable read into a `bytes` handle (`0` if unset).
+    EnvGet { name_ptr: IoArg, name_len: IoArg },
     /// Writes `data_ptr[0..data_len]` to file path (truncating); returns `0` on success, `-1` on error.
     FileWrite { path_ptr: IoArg, path_len: IoArg, data_ptr: IoArg, data_len: IoArg },
     /// Appends `data_ptr[0..data_len]` to file path (`O_CREAT|O_APPEND`); returns `0` on success, `-1` on error.
@@ -1567,6 +1573,8 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 | IoExpr::MapNew
                 | IoExpr::VecNew { .. }
                 | IoExpr::FileRead { .. }
+                | IoExpr::DirList { .. }
+                | IoExpr::EnvGet { .. }
                 | IoExpr::IoReadAll { .. }
         )
     }

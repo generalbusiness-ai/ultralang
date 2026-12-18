@@ -1,0 +1,349 @@
+# Drop-in recursive file finder (`examples/ultrafind`) — 100% `ext:0`, AOT, macOS+Linux portable!
+# Supports: multiple roots, `-type f|d|l`, `-name <glob>`, `-iname <glob>`,
+#           `-maxdepth N`, `-mindepth N`, `-size [+-]N[c|k|M]`, `-empty`, `-count`, `-du`.
+
+io uf_lower (c) -> i64
+  if c >= 'A' && c <= 'Z' then (c + 32) else c end
+
+# Iterative O(N*M) glob matcher supporting `*`, `?`, and `[a-z]`/`[!a-z]` char classes.
+io glob_match (pp, pl, sp, sl, icase) -> i64
+  pi = 0
+  si = 0
+  star_p = -1
+  star_s = 0
+  while si < sl
+    if pi < pl && (ptr_read_u8 pp pi) == '*'
+      star_p = pi
+      star_s = si
+      pi += 1
+    elif pi < pl && (ptr_read_u8 pp pi) == '?'
+      pi += 1
+      si += 1
+    elif pi < pl && (ptr_read_u8 pp pi) == '['
+      sc = ptr_read_u8 sp si
+      if icase != 0; sc = uf_lower sc; end
+      j = pi + 1
+      neg = 0
+      if j < pl && ((ptr_read_u8 pp j) == '!' || (ptr_read_u8 pp j) == '^')
+        neg = 1
+        j += 1
+      end
+      hit = 0
+      closed = 0
+      while j < pl
+        c = ptr_read_u8 pp j
+        if c == ']' && j > pi + 1 + neg
+          closed = j
+          break
+        end
+        if j + 2 < pl && (ptr_read_u8 pp (j + 1)) == '-' && (ptr_read_u8 pp (j + 2)) != ']'
+          lo = ptr_read_u8 pp j
+          hi = ptr_read_u8 pp (j + 2)
+          if icase != 0; lo = uf_lower lo; hi = uf_lower hi; end
+          if sc >= lo && sc <= hi; hit = 1; end
+          j += 3
+        else
+          cc = if icase != 0 then (uf_lower c) else c end
+          if sc == cc; hit = 1; end
+          j += 1
+        end
+      end
+      if closed > 0 && ((neg == 0 && hit != 0) || (neg != 0 && hit == 0))
+        pi = closed + 1
+        si += 1
+      elif star_p >= 0
+        pi = star_p + 1
+        star_s += 1
+        si = star_s
+      else
+        return 0
+      end
+    elif pi < pl
+      pc = ptr_read_u8 pp pi
+      sc = ptr_read_u8 sp si
+      if icase != 0; pc = uf_lower pc; sc = uf_lower sc; end
+      if pc == sc
+        pi += 1
+        si += 1
+      elif star_p >= 0
+        pi = star_p + 1
+        star_s += 1
+        si = star_s
+      else
+        return 0
+      end
+    elif star_p >= 0
+      pi = star_p + 1
+      star_s += 1
+      si = star_s
+    else
+      return 0
+    end
+  end
+  while pi < pl && (ptr_read_u8 pp pi) == '*'
+    pi += 1
+  end
+  if pi == pl then 1 else 0 end
+
+# Return pointer/len of basename inside path via two tiny helpers.
+io basename_start (p, n) -> i64
+  # Trim trailing slashes (except "/")
+  e = n
+  while e > 1 && (ptr_read_u8 p (e - 1)) == '/'
+    e -= 1
+  end
+  i = e - 1
+  while i >= 0 && (ptr_read_u8 p i) != '/'
+    i -= 1
+  end
+  i + 1
+
+io basename_end (p, n) -> i64
+  e = n
+  while e > 1 && (ptr_read_u8 p (e - 1)) == '/'
+    e -= 1
+  end
+  e
+
+# Evaluate predicates for one entry (st: >=0 file bytes, -2 dir, -3 symlink/other).
+io entry_matches (cfg:FindCfg, p, n, st, depth, is_empty_dir) -> i64
+  if depth < cfg.min_depth
+    return 0
+  end
+  if cfg.type_filter == 1 && st < 0
+    return 0
+  end
+  if cfg.type_filter == 2 && st != -2
+    return 0
+  end
+  if cfg.type_filter == 3 && st != -3
+    return 0
+  end
+  if cfg.only_empty != 0
+    if st >= 0 && st != 0
+      return 0
+    end
+    if st == -2 && is_empty_dir == 0
+      return 0
+    end
+    if st == -3
+      return 0
+    end
+  end
+  if cfg.size_mode != 0
+    if st < 0
+      return 0
+    end
+    if cfg.size_mode == 1 && st <= cfg.size_bytes
+      return 0
+    end
+    if cfg.size_mode == 2 && st >= cfg.size_bytes
+      return 0
+    end
+    if cfg.size_mode == 3 && st != cfg.size_bytes
+      return 0
+    end
+  end
+  if cfg.name_len > 0
+    bs = basename_start p n
+    be = basename_end p n
+    if (glob_match cfg.name_ptr cfg.name_len (p + bs) (be - bs) cfg.name_icase) == 0
+      return 0
+    end
+  end
+  1
+
+# Recursively traverse `path` (depth >= 0) using portable `path_stat` + `dir_list` + `for_lines`!
+io walk (cfg:FindCfg, p, n, depth)
+  st = path_stat p n
+  if st == -1
+    io_write 2 "ultrafind: "
+    io_write 2 p n
+    io_write 2 ": No such file or directory\n"
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+
+  # List directory entries if needed for recursion or `-empty`
+  need_list = st == -2 && ((cfg.max_depth < 0 || depth < cfg.max_depth) || cfg.only_empty != 0)
+  entries = 0
+  is_empty_dir = 0
+  if need_list != 0
+    entries = dir_list p n
+    if entries != 0 && (bytes_len entries) == 0
+      is_empty_dir = 1
+    end
+  end
+
+  if (entry_matches cfg p n st depth is_empty_dir) != 0
+    cfg.matched += 1
+    if st > 0; cfg.total_bytes += st; end
+    if cfg.count_only == 0 && cfg.show_du == 0
+      out = cfg.out
+      bytes_push out p n
+      bytes_push_u8 out '\n'
+      if (bytes_len out) >= 65536
+        io_write 1 (bytes_ptr out) (bytes_len out)
+        bytes_clear out
+      end
+    end
+  end
+
+  if st == -2 && entries != 0 && (cfg.max_depth < 0 || depth < cfg.max_depth)
+    child = bytes_new (n + 64)
+    has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
+    for_lines np nl in entries
+      if nl == 0; continue; end
+      bytes_clear child
+      bytes_push child p n
+      if has_slash == 0
+        bytes_push_u8 child '/'
+      end
+      bytes_push child np nl
+      walk cfg (bytes_ptr child) (bytes_len child) (depth + 1)
+    end
+  end
+  0
+
+io parse_size_spec (cfg:FindCfg, p, n) -> i64
+  if n <= 0; return -1; end
+  off = 0
+  mode = 3
+  c0 = ptr_read_u8 p 0
+  if c0 == '+'
+    mode = 1; off = 1
+  elif c0 == '-'
+    mode = 2; off = 1
+  end
+  end_i = n
+  mult = 512
+  last = ptr_read_u8 p (n - 1)
+  if last == 'c'
+    mult = 1; end_i -= 1
+  elif last == 'k'
+    mult = 1024; end_i -= 1
+  elif last == 'M'
+    mult = 1048576; end_i -= 1
+  elif last == 'G'
+    mult = 1073741824; end_i -= 1
+  end
+  if end_i <= off; return -1; end
+  val = parse_i64 (p + off) (end_i - off)
+  cfg.size_mode = mode
+  cfg.size_bytes = val * mult
+  0
+
+io main ()
+  START
+  cfg:FindCfg = buf_alloc 128
+  cfg.type_filter = 0
+  cfg.name_ptr = 0
+  cfg.name_len = 0
+  cfg.name_icase = 0
+  cfg.min_depth = 0
+  cfg.max_depth = -1
+  cfg.size_mode = 0
+  cfg.size_bytes = 0
+  cfg.only_empty = 0
+  cfg.count_only = 0
+  cfg.show_du = 0
+  cfg.matched = 0
+  cfg.total_bytes = 0
+  cfg.had_err = 0
+  cfg.out = bytes_new 65536
+
+  argc = arg_count
+  roots_p = vec_new 8
+  roots_l = vec_new 8
+  i = 0
+  parsing_roots = 1
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if parsing_roots != 0 && (al == 0 || (ptr_read_u8 ap 0) != '-')
+      vec_push roots_p ap
+      vec_push roots_l al
+      i += 1
+      continue
+    end
+    parsing_roots = 0
+    if (str_eq ap al "-type") != 0 && i + 1 < argc
+      tp = arg_ptr (i + 1)
+      tl = arg_len (i + 1)
+      if (str_eq tp tl "f") != 0
+        cfg.type_filter = 1
+      elif (str_eq tp tl "d") != 0
+        cfg.type_filter = 2
+      elif (str_eq tp tl "l") != 0
+        cfg.type_filter = 3
+      else
+        io_write 2 "ultrafind: unsupported -type\n"
+        exit 2
+      end
+      i += 2
+    elif (str_eq ap al "-name") != 0 && i + 1 < argc
+      cfg.name_ptr = arg_ptr (i + 1)
+      cfg.name_len = arg_len (i + 1)
+      cfg.name_icase = 0
+      i += 2
+    elif (str_eq ap al "-iname") != 0 && i + 1 < argc
+      cfg.name_ptr = arg_ptr (i + 1)
+      cfg.name_len = arg_len (i + 1)
+      cfg.name_icase = 1
+      i += 2
+    elif (str_eq ap al "-maxdepth") != 0 && i + 1 < argc
+      cfg.max_depth = parse_i64 (arg_ptr (i + 1)) (arg_len (i + 1))
+      i += 2
+    elif (str_eq ap al "-mindepth") != 0 && i + 1 < argc
+      cfg.min_depth = parse_i64 (arg_ptr (i + 1)) (arg_len (i + 1))
+      i += 2
+    elif (str_eq ap al "-size") != 0 && i + 1 < argc
+      if (parse_size_spec cfg (arg_ptr (i + 1)) (arg_len (i + 1))) != 0
+        io_write 2 "ultrafind: invalid -size\n"
+        exit 2
+      end
+      i += 2
+    elif (str_eq ap al "-empty") != 0
+      cfg.only_empty = 1
+      i += 1
+    elif (str_eq ap al "-count") != 0
+      cfg.count_only = 1
+      i += 1
+    elif (str_eq ap al "-du") != 0
+      cfg.show_du = 1
+      i += 1
+    else
+      io_write 2 "ultrafind: unknown option: "
+      io_write 2 ap al
+      io_write 2 "\n"
+      exit 2
+    end
+  end
+
+  nroots = vec_len roots_p
+  if nroots == 0
+    walk cfg "." 1 0
+  else
+    for r 0 nroots
+      walk cfg roots_p[r] roots_l[r] 0
+    end
+  end
+
+  out = cfg.out
+  if cfg.count_only != 0
+    bytes_push_i64 out cfg.matched
+    bytes_push_u8 out '\n'
+  elif cfg.show_du != 0
+    bytes_push_i64 out cfg.total_bytes
+    bytes_push_u8 out '\t'
+    bytes_push_i64 out cfg.matched
+    bytes_push_u8 out '\n'
+  end
+  if (bytes_len out) > 0
+    io_write 1 (bytes_ptr out) (bytes_len out)
+  end
+  FINISH
+  if cfg.had_err != 0
+    exit 1
+  end

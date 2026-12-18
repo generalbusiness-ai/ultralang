@@ -1092,6 +1092,21 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(path_ptr),
             fmt_io_arg(path_len)
         ),
+        IoExpr::DirList { path_ptr, path_len } => format!(
+            "dir_list {} {}",
+            fmt_io_arg(path_ptr),
+            fmt_io_arg(path_len)
+        ),
+        IoExpr::PathStat { path_ptr, path_len } => format!(
+            "path_stat {} {}",
+            fmt_io_arg(path_ptr),
+            fmt_io_arg(path_len)
+        ),
+        IoExpr::EnvGet { name_ptr, name_len } => format!(
+            "env_get {} {}",
+            fmt_io_arg(name_ptr),
+            fmt_io_arg(name_len)
+        ),
         IoExpr::FileWrite {
             path_ptr,
             path_len,

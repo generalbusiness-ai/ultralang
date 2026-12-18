@@ -256,6 +256,18 @@ pub enum FastExpr {
         path_ptr: FastArg,
         path_len: FastArg,
     },
+    DirList {
+        path_ptr: FastArg,
+        path_len: FastArg,
+    },
+    PathStat {
+        path_ptr: FastArg,
+        path_len: FastArg,
+    },
+    EnvGet {
+        name_ptr: FastArg,
+        name_len: FastArg,
+    },
     FileWrite {
         path_ptr: FastArg,
         path_len: FastArg,
@@ -1264,6 +1276,18 @@ impl<'a> SlotCompiler<'a> {
             IoExpr::FileRead { path_ptr, path_len } => Ok(FastExpr::FileRead {
                 path_ptr: self.resolve_int_arg(path_ptr)?,
                 path_len: self.resolve_int_arg(path_len)?,
+            }),
+            IoExpr::DirList { path_ptr, path_len } => Ok(FastExpr::DirList {
+                path_ptr: self.resolve_int_arg(path_ptr)?,
+                path_len: self.resolve_int_arg(path_len)?,
+            }),
+            IoExpr::PathStat { path_ptr, path_len } => Ok(FastExpr::PathStat {
+                path_ptr: self.resolve_int_arg(path_ptr)?,
+                path_len: self.resolve_int_arg(path_len)?,
+            }),
+            IoExpr::EnvGet { name_ptr, name_len } => Ok(FastExpr::EnvGet {
+                name_ptr: self.resolve_int_arg(name_ptr)?,
+                name_len: self.resolve_int_arg(name_len)?,
             }),
             IoExpr::FileWrite {
                 path_ptr,
