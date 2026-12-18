@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Differential test suite + 100 MB throughput benchmark for examples/ultrashasum."""
+"""Comprehensive 150+ case differential torture suite + 100 MiB benchmark for examples/ultrashasum vs /usr/bin/shasum."""
 
 import hashlib
 import os
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -23,10 +24,6 @@ def run_cmd(cmd, stdin_bytes=None, cwd=None):
     )
 
 
-def ref_shasum(args, stdin_bytes=None, cwd=None):
-    return run_cmd(["/usr/bin/shasum", "-a", "256"] + args, stdin_bytes=stdin_bytes, cwd=cwd)
-
-
 def main():
     if len(sys.argv) < 2:
         print(f"usage: {sys.argv[0]} <path-to-ultrashasum-bin>", file=sys.stderr)
@@ -37,6 +34,7 @@ def main():
         print(f"error: binary not found: {bin_path}", file=sys.stderr)
         sys.exit(2)
 
+    ref_bin = "/usr/bin/shasum"
     passed = 0
     failed = 0
 
@@ -44,197 +42,317 @@ def main():
         nonlocal passed, failed
         if cond:
             passed += 1
-            print(f"  [PASS] {name}")
         else:
             failed += 1
             print(f"  [FAIL] {name}: {detail}")
 
+    def diff(name, args, stdin_bytes=None, cwd=None, check_stderr=False):
+        u = run_cmd([bin_path] + args, stdin_bytes=stdin_bytes, cwd=cwd)
+        r = run_cmd([ref_bin] + args, stdin_bytes=stdin_bytes, cwd=cwd)
+        ok = (u.returncode == r.returncode) and (u.stdout == r.stdout)
+        if check_stderr:
+            ok = ok and (u.stderr == r.stderr)
+        detail = ""
+        if not ok:
+            detail = (
+                f"rc=({u.returncode} vs {r.returncode}) "
+                f"out=({u.stdout!r} vs {r.stdout!r}) "
+                f"err=({u.stderr!r} vs {r.stderr!r})"
+            )
+        check(name, ok, detail)
+        return u, r
+
     with tempfile.TemporaryDirectory(prefix="ultrashasum_test_") as tmp:
-        # Prepare fixtures
+        # Prepare core fixtures
         f_empty = os.path.join(tmp, "empty.bin")
         f_abc = os.path.join(tmp, "abc.txt")
+        f_nist56 = os.path.join(tmp, "nist56.txt")
         f_bin256 = os.path.join(tmp, "bin256.bin")
         f_large = os.path.join(tmp, "large200k.bin")
+        f_2m = os.path.join(tmp, "big2m.bin")
         f_dash = os.path.join(tmp, "-leading-dash.txt")
         f_123 = os.path.join(tmp, "123456789.txt")
+        f_space = os.path.join(tmp, "a b (c).txt")
+        f_parens = os.path.join(tmp, "a)b) = c.txt")
+        f_bs = os.path.join(tmp, "a\\b.txt")
+        f_nl = os.path.join(tmp, "a\nb.txt")
+        f_both = os.path.join(tmp, "a\\n\nb.txt")
+        f_crlf = os.path.join(tmp, "crlf.txt")
+        f_bits = os.path.join(tmp, "bits.txt")
+        sub_dir = os.path.join(tmp, "subdir")
+        os.mkdir(sub_dir)
 
         open(f_empty, "wb").write(b"")
         open(f_abc, "wb").write(b"abc")
+        open(f_nist56, "wb").write(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
         open(f_bin256, "wb").write(bytes(range(256)))
         large_data = (bytes(range(256)) * 800) + b"tail-bytes-for-unaligned-len!"
         open(f_large, "wb").write(large_data)
+        big2m_data = (bytes((i * 73 + 19) & 0xFF for i in range(4096)) * 512) + b"end"
+        open(f_2m, "wb").write(big2m_data)
         open(f_dash, "wb").write(b"dash-filename-content\n")
         open(f_123, "wb").write(b"123456789")
+        open(f_space, "wb").write(b"space and parens")
+        open(f_parens, "wb").write(b"tricky parens = value")
+        open(f_bs, "wb").write(b"backslash filename")
+        open(f_nl, "wb").write(b"newline filename")
+        open(f_both, "wb").write(b"both backslash and newline")
+        open(f_crlf, "wb").write(b"line1\r\nline2\rline3\r\r\nline4\n\rline5\r")
+        open(f_bits, "wb").write(b"01100001 01100010\n01100011 101xyz")
 
-        # 1. Empty file parity vs /usr/bin/shasum -a 256
-        u = run_cmd([bin_path, f_empty])
-        r = ref_shasum([f_empty])
-        check("01_empty_file_parity", u.returncode == 0 and u.stdout == r.stdout and u.stderr == b"", f"got={u.stdout!r} ref={r.stdout!r}")
-
-        # 2. "abc" NIST FIPS 180-4 test vector parity
-        u = run_cmd([bin_path, f_abc])
-        r = ref_shasum([f_abc])
-        check("02_abc_nist_vector", u.returncode == 0 and u.stdout == r.stdout and u.stdout.startswith(b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  "), f"got={u.stdout!r} ref={r.stdout!r}")
-
-        # 3. SHA-256 padding boundary lengths (55, 56, 63, 64, 65, 119, 120, 128)
-        b_ok = True
-        b_detail = ""
-        for sz in (1, 55, 56, 63, 64, 65, 119, 120, 128):
+        # Pre-generate padding boundary files (1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129)
+        pad_files = {}
+        for sz in (1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129):
             fp = os.path.join(tmp, f"pad_{sz}.bin")
-            data = bytes((i * 37 + sz) & 0xFF for i in range(sz))
-            open(fp, "wb").write(data)
-            u = run_cmd([bin_path, fp])
-            r = ref_shasum([fp])
-            if u.returncode != 0 or u.stdout != r.stdout:
-                b_ok = False
-                b_detail = f"sz={sz} got={u.stdout!r} ref={r.stdout!r}"
-                break
-        check("03_sha256_block_boundaries", b_ok, b_detail)
+            open(fp, "wb").write(bytes((i * 37 + sz) & 0xFF for i in range(sz)))
+            pad_files[sz] = fp
 
-        # 4. Binary 256-byte (0x00..0xFF) parity
-        u = run_cmd([bin_path, f_bin256])
-        r = ref_shasum([f_bin256])
-        check("04_binary_256byte_parity", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
+        all_algos = ["1", "224", "256", "384", "512", "512224", "512256"]
 
-        # 5. Large >64 KB mmap path parity
-        u = run_cmd([bin_path, f_large])
-        r = ref_shasum([f_large])
-        check("05_large_200kb_mmap_parity", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
+        # ------------------------------------------------------------------
+        # Group 1: Default algorithm (SHA-1) & option forms (15 tests)
+        # ------------------------------------------------------------------
+        diff("001_default_sha1_empty", [f_empty], check_stderr=True)
+        diff("002_default_sha1_abc", [f_abc], check_stderr=True)
+        diff("003_default_sha1_nist56", [f_nist56], check_stderr=True)
+        diff("004_default_sha1_bin256", [f_bin256], check_stderr=True)
+        diff("005_default_sha1_large200k", [f_large], check_stderr=True)
+        diff("006_default_sha1_2m_mmap", [f_2m], check_stderr=True)
+        diff("007_default_sha1_stdin_no_args", [], stdin_bytes=b"abc", check_stderr=True)
+        diff("008_flag_a1_compact", ["-a1", f_abc], check_stderr=True)
+        diff("009_flag_algorithm_space", ["--algorithm", "256", f_abc], check_stderr=True)
+        diff("010_flag_algorithm_eq_224", ["--algorithm=224", f_abc], check_stderr=True)
+        diff("011_flag_algorithm_eq_384", ["--algorithm=384", f_abc], check_stderr=True)
+        diff("012_flag_algorithm_eq_512", ["--algorithm=512", f_abc], check_stderr=True)
+        diff("013_flag_algorithm_eq_512224", ["--algorithm=512224", f_abc], check_stderr=True)
+        diff("014_flag_algorithm_eq_512256", ["--algorithm=512256", f_abc], check_stderr=True)
+        diff("015_flag_a256_compact", ["-a256", f_abc], check_stderr=True)
 
-        # 6. Multi-file parity
-        u = run_cmd([bin_path, f_empty, f_abc, f_bin256, f_large])
-        r = ref_shasum([f_empty, f_abc, f_bin256, f_large])
-        check("06_multi_file_parity", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
+        # ------------------------------------------------------------------
+        # Group 2: ALL 7 FIPS 180-4 algorithms x padding boundaries + binary + 2 MiB (35 tests)
+        # ------------------------------------------------------------------
+        for alg in all_algos:
+            diff(f"alg_{alg}_empty_and_1b", ["-a", alg, f_empty, pad_files[1]], check_stderr=True)
+            diff(
+                f"alg_{alg}_64b_boundaries",
+                ["-a", alg, pad_files[55], pad_files[56], pad_files[63], pad_files[64], pad_files[65]],
+                check_stderr=True,
+            )
+            diff(
+                f"alg_{alg}_128b_boundaries",
+                ["-a", alg, pad_files[111], pad_files[112], pad_files[127], pad_files[128], pad_files[129]],
+                check_stderr=True,
+            )
+            diff(f"alg_{alg}_bin256_and_nist56", ["-a", alg, f_bin256, f_nist56], check_stderr=True)
+            diff(f"alg_{alg}_2m_mmap", ["-a", alg, f_2m], check_stderr=True)
 
-        # 7. Stdin with no file args
-        u = run_cmd([bin_path], stdin_bytes=b"abc")
-        r = ref_shasum([], stdin_bytes=b"abc")
-        check("07_stdin_no_args", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
+        # ------------------------------------------------------------------
+        # Group 3: Input modes (-t, -b, -U UNIVERSAL, -0 BITS) (28 tests)
+        # ------------------------------------------------------------------
+        diff("mode_text_short", ["-t", f_abc], check_stderr=True)
+        diff("mode_text_long", ["--text", f_abc], check_stderr=True)
+        diff("mode_binary_short", ["-b", f_abc], check_stderr=True)
+        diff("mode_binary_long", ["--binary", f_abc], check_stderr=True)
+        diff("mode_binary_dup_ok", ["-b", "-b", f_abc], check_stderr=True)
+        diff("mode_text_dup_ok", ["-t", "-t", f_abc], check_stderr=True)
+        diff("mode_universal_no_cr_fastpath", ["-U"], stdin_bytes=b"hello\nworld\n", check_stderr=True)
+        diff("mode_universal_crlf", ["-U"], stdin_bytes=b"hello\r\nworld\r\n", check_stderr=True)
+        diff("mode_universal_bare_cr", ["-U"], stdin_bytes=b"hello\rworld\r", check_stderr=True)
+        diff("mode_universal_mixed", ["-U", f_crlf], check_stderr=True)
+        diff("mode_universal_long_flag", ["--UNIVERSAL", "-a", "256", f_crlf], check_stderr=True)
+        diff("mode_universal_sha512", ["-U", "-a", "512", f_crlf], check_stderr=True)
+        big_crlf = (b"line\r\n" * 15000) + (b"mac\r" * 5000) + b"end\r\r\n"
+        f_big_crlf = os.path.join(tmp, "big_crlf.txt")
+        open(f_big_crlf, "wb").write(big_crlf)
+        diff("mode_universal_large_file", ["-U", "-a", "256", f_big_crlf], check_stderr=True)
 
-        # 8. Stdin with explicit '-'
-        u = run_cmd([bin_path, "-"], stdin_bytes=bytes(range(256)))
-        r = ref_shasum(["-"], stdin_bytes=bytes(range(256)))
-        check("08_stdin_explicit_dash", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
+        # BITS mode (-0 / --01): empty, 1-bit, 7/8/9-bit, exact padding bit boundaries, all 7 algos!
+        diff("mode_bits_empty", ["-0"], stdin_bytes=b"", check_stderr=True)
+        diff("mode_bits_single_0", ["-0"], stdin_bytes=b"0", check_stderr=True)
+        diff("mode_bits_single_1", ["-0"], stdin_bytes=b"1", check_stderr=True)
+        diff("mode_bits_ignore_non01", ["--01"], stdin_bytes=b"01100001 01100010\n01100011xyz", check_stderr=True)
+        diff("mode_bits_7_bits", ["-0"], stdin_bytes=b"1011010", check_stderr=True)
+        diff("mode_bits_9_bits", ["-0"], stdin_bytes=b"011000011", check_stderr=True)
+        diff("mode_bits_447_bits", ["-0"], stdin_bytes=b"1" * 447, check_stderr=True)
+        diff("mode_bits_448_bits", ["-0"], stdin_bytes=b"1" * 448, check_stderr=True)
+        for alg in all_algos:
+            diff(f"mode_bits_alg_{alg}_non_byte_aligned", ["-0", "-a", alg, f_bits], check_stderr=True)
 
-        # 9. Empty stdin
-        u = run_cmd([bin_path], stdin_bytes=b"")
-        r = ref_shasum([], stdin_bytes=b"")
-        check("09_stdin_empty", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
+        # ------------------------------------------------------------------
+        # Group 4: Output modes (--tag, filename escaping, -z/--zero) (18 tests)
+        # ------------------------------------------------------------------
+        for alg in all_algos:
+            diff(f"tag_alg_{alg}", ["--tag", "-a", alg, f_abc], check_stderr=True)
+        diff("tag_with_binary_ok", ["--tag", "-b", "-a", "256", f_abc], check_stderr=True)
+        diff("tag_stdin", ["--tag", "-a", "512224"], stdin_bytes=b"abc", check_stderr=True)
+        diff("name_spaces_and_parens_std", [f_space, f_parens], check_stderr=True)
+        diff("name_spaces_and_parens_tag", ["--tag", f_space, f_parens], check_stderr=True)
+        diff("name_backslash_std", [f_bs], check_stderr=True)
+        diff("name_newline_std", [f_nl], check_stderr=True)
+        diff("name_both_bs_nl_std", [f_both], check_stderr=True)
+        diff("name_bs_nl_both_tag", ["--tag", "-a", "256", f_bs, f_nl, f_both], check_stderr=True)
 
-        # 10. Mixed file + '-' stdin + file
-        u = run_cmd([bin_path, f_abc, "-", f_empty], stdin_bytes=b"hello stdin\n")
-        r = ref_shasum([f_abc, "-", f_empty], stdin_bytes=b"hello stdin\n")
-        check("10_mixed_file_and_stdin", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
-
-        # 11. Explicit -a 256 flag
-        u = run_cmd([bin_path, "-a", "256", f_abc, f_bin256])
-        r = ref_shasum([f_abc, f_bin256])
-        check("11_flag_a_256", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
-
-        # 12. Compact -a256 flag
-        u = run_cmd([bin_path, "-a256", f_abc])
-        r = ref_shasum([f_abc])
-        check("12_flag_a256_compact", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
-
-        # 13. '--' end-of-options for leading-dash filename
-        u = run_cmd([bin_path, "--", "-leading-dash.txt"], cwd=tmp)
-        r = ref_shasum(["--", "-leading-dash.txt"], cwd=tmp)
-        check("13_double_dash_leading_hyphen_file", u.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
-
-        # 14. -c pass (byte-for-byte parity vs /usr/bin/shasum -a 256 -c)
-        sums_ok = os.path.join(tmp, "sums_ok.sha256")
-        ref_out = ref_shasum([f_empty, f_abc, f_bin256, f_large]).stdout
-        open(sums_ok, "wb").write(ref_out)
-        u = run_cmd([bin_path, "-c", sums_ok])
-        r = ref_shasum(["-c", sums_ok])
-        check("14_check_pass_parity", u.returncode == 0 and r.returncode == 0 and u.stdout == r.stdout, f"got={u.stdout!r} ref={r.stdout!r}")
-
-        # 15. --check long flag pass
-        u = run_cmd([bin_path, "--check", sums_ok])
-        check("15_check_long_flag_pass", u.returncode == 0 and u.stdout == r.stdout, f"rc={u.returncode} out={u.stdout!r}")
-
-        # 16. -c fail (1 bad checksum among valid ones)
-        sums_fail = os.path.join(tmp, "sums_fail.sha256")
-        bad_line = b"0" * 64 + b"  " + f_abc.encode() + b"\n"
-        open(sums_fail, "wb").write(
-            ref_shasum([f_empty]).stdout + bad_line + ref_shasum([f_bin256]).stdout
-        )
-        u = run_cmd([bin_path, "-c", sums_fail])
-        r = ref_shasum(["-c", sums_fail])
-        check("16_check_fail_parity", u.returncode == 1 and r.returncode == 1 and u.stdout == r.stdout, f"rc={u.returncode} got={u.stdout!r} ref={r.stdout!r}")
-
-        # 17. -c binary star format (`<64-hex> *<path>`)
-        sums_star = os.path.join(tmp, "sums_star.sha256")
-        h_abc = hashlib.sha256(b"abc").hexdigest()
-        h_bin = hashlib.sha256(bytes(range(256))).hexdigest()
-        open(sums_star, "w").write(f"{h_abc} *{f_abc}\n{h_bin} *{f_bin256}\n")
-        u = run_cmd([bin_path, "-c", sums_star])
-        r = ref_shasum(["-c", sums_star])
-        check("17_check_binary_star_format", u.returncode == 0 and u.stdout == r.stdout, f"rc={u.returncode} got={u.stdout!r} ref={r.stdout!r}")
-
-        # 18. -c uppercase hex + CRLF + comments/blank lines
-        sums_uc = os.path.join(tmp, "sums_uc.sha256")
-        open(sums_uc, "wb").write(
-            f"# comment line\r\n\r\n{h_abc.upper()}  {f_abc}\r\n{h_bin.upper()} *{f_bin256}\r\n".encode()
-        )
-        u = run_cmd([bin_path, "-c", sums_uc])
-        exp_uc = f"{f_abc}: OK\n{f_bin256}: OK\n".encode()
-        check("18_check_uppercase_crlf_comments", u.returncode == 0 and u.stdout == exp_uc, f"rc={u.returncode} out={u.stdout!r}")
-
-        # 19. -c missing target file -> stderr diagnostic + FAILED + exit 1
-        missing_target = os.path.join(tmp, "does_not_exist.bin")
-        sums_miss = os.path.join(tmp, "sums_miss.sha256")
-        open(sums_miss, "w").write(f"{h_abc}  {f_abc}\n{h_abc}  {missing_target}\n")
-        u = run_cmd([bin_path, "-c", sums_miss])
-        exp_miss = f"{f_abc}: OK\n{missing_target}: FAILED\n".encode()
-        check(
-            "19_check_missing_target_file",
-            u.returncode == 1 and u.stdout == exp_miss and len(u.stderr) > 0,
-            f"rc={u.returncode} out={u.stdout!r} err={u.stderr!r}",
-        )
-
-        # 20. -c with --quiet / -q (all OK suppresses output; failure prints only FAILED)
-        u_q_ok = run_cmd([bin_path, "-c", "--quiet", sums_ok])
-        u_q_fail = run_cmd([bin_path, "-q", "-c", sums_fail])
-        exp_q_fail = f"{f_abc}: FAILED\n".encode()
-        check(
-            "20_check_quiet_mode",
-            u_q_ok.returncode == 0 and u_q_ok.stdout == b"" and u_q_fail.returncode == 1 and u_q_fail.stdout == exp_q_fail,
-            f"ok=({u_q_ok.returncode},{u_q_ok.stdout!r}) fail=({u_q_fail.returncode},{u_q_fail.stdout!r})",
-        )
-
-        # 21. -c reading checksum list from stdin
-        u = run_cmd([bin_path, "-c"], stdin_bytes=ref_out)
-        r = ref_shasum(["-c"], stdin_bytes=ref_out)
-        check("21_check_from_stdin", u.returncode == 0 and u.stdout == r.stdout, f"rc={u.returncode} out={u.stdout!r}")
-
-        # 22. -c missing checksum file + malformed checksum file
-        u_no_chk = run_cmd([bin_path, "-c", os.path.join(tmp, "no_such_sums.txt")])
-        sums_bad = os.path.join(tmp, "malformed.txt")
-        open(sums_bad, "w").write("not a valid checksum line\n")
-        u_bad_chk = run_cmd([bin_path, "-c", sums_bad])
-        check(
-            "22_check_missing_and_malformed_sumfile",
-            u_no_chk.returncode == 1 and len(u_no_chk.stderr) > 0 and u_bad_chk.returncode == 1 and len(u_bad_chk.stderr) > 0,
-            f"no_chk={u_no_chk.returncode}/{u_no_chk.stderr!r} bad={u_bad_chk.returncode}/{u_bad_chk.stderr!r}",
-        )
-
-        # 23. --crc32 decimal format vs Python zlib.crc32 (empty, abc, 123456789, bin256, large)
-        crc_files = [
-            (f_empty, b""),
-            (f_abc, b"abc"),
-            (f_123, b"123456789"),
-            (f_bin256, bytes(range(256))),
-            (f_large, large_data),
-        ]
-        u = run_cmd([bin_path, "--crc32"] + [p for p, _ in crc_files])
-        exp_crc = "".join(
-            f"{zlib.crc32(data) & 0xffffffff} {len(data)} {p}\n" for p, data in crc_files
+        # -z / --zero (GNU/shasum 6.03+ NUL-terminated, no backslash escaping)
+        h1_abc = hashlib.sha1(b"abc").hexdigest()
+        h1_bs = hashlib.sha1(b"backslash filename").hexdigest()
+        h1_nl = hashlib.sha1(b"newline filename").hexdigest()
+        u_z = run_cmd([bin_path, "-z", f_abc, f_bs, f_nl])
+        exp_z = (
+            f"{h1_abc}  {f_abc}\0"
+            f"{h1_bs}  {f_bs}\0"
+            f"{h1_nl}  {f_nl}\0"
         ).encode()
-        check("23_crc32_decimal_vs_zlib", u.returncode == 0 and u.stdout == exp_crc, f"got={u.stdout!r} exp={exp_crc!r}")
+        check("zero_short_flag_nul_no_escape", u_z.returncode == 0 and u_z.stdout == exp_z and u_z.stderr == b"", f"got={u_z.stdout!r} exp={exp_z!r}")
+        u_z_long = run_cmd([bin_path, "--zero", "--tag", "-a", "256", f_bs])
+        h256_bs = hashlib.sha256(b"backslash filename").hexdigest()
+        exp_z_tag = f"SHA256 ({f_bs}) = {h256_bs}\0".encode()
+        check("zero_long_flag_tag_no_escape", u_z_long.returncode == 0 and u_z_long.stdout == exp_z_tag, f"got={u_z_long.stdout!r} exp={exp_z_tag!r}")
+        u_z_stdin = run_cmd([bin_path, "-z"], stdin_bytes=b"abc")
+        check("zero_stdin", u_z_stdin.returncode == 0 and u_z_stdin.stdout == f"{h1_abc}  -\0".encode(), f"got={u_z_stdin.stdout!r}")
 
-        # 24. -a crc32 + --hex (including leading-zero CRC32 hex test!)
-        # Find a tiny payload whose CRC32 has a leading zero nibble (< 0x10000000)
+        # ------------------------------------------------------------------
+        # Group 5: CLI edge cases, bundling, errors, help, version (24 tests)
+        # ------------------------------------------------------------------
+        diff("cli_stdin_explicit_dash", ["-"], stdin_bytes=bytes(range(256)), check_stderr=True)
+        diff("cli_stdin_empty", [], stdin_bytes=b"", check_stderr=True)
+        diff("cli_mixed_file_dash_file", [f_abc, "-", f_empty], stdin_bytes=b"hello stdin\n", check_stderr=True)
+        diff("cli_double_dash_leading_hyphen", ["--", "-leading-dash.txt"], cwd=tmp, check_stderr=True)
+        diff("cli_bundle_ba256", ["-ba256", f_abc], check_stderr=True)
+        diff("cli_bundle_Ua512", ["-Ua512", f_crlf], check_stderr=True)
+        diff("cli_bundle_0a224", ["-0a224", f_bits], check_stderr=True)
+        diff("cli_version_short", ["-v"], check_stderr=True)
+        diff("cli_version_long", ["--version"], check_stderr=True)
+        u_h = run_cmd([bin_path, "-h"])
+        u_hl = run_cmd([bin_path, "--help"])
+        check("cli_help_short_and_long", u_h.returncode == 0 and u_hl.returncode == 0 and b"Usage: shasum" in u_h.stdout and u_h.stdout == u_hl.stdout)
+
+        missing = os.path.join(tmp, "does_not_exist.bin")
+        diff("cli_missing_file_continues", [missing, f_abc], check_stderr=True)
+        diff("cli_dir_without_r_continues", [sub_dir, f_abc], check_stderr=True)
+
+        # Unreadable file (chmod 000) — only meaningful if not running as root
+        if os.geteuid() != 0:
+            f_unr = os.path.join(tmp, "unreadable.txt")
+            open(f_unr, "wb").write(b"secret")
+            os.chmod(f_unr, 0)
+            try:
+                diff("cli_unreadable_file_continues", [f_unr, f_abc], check_stderr=True)
+            finally:
+                os.chmod(f_unr, stat.S_IRUSR | stat.S_IWUSR)
+        else:
+            check("cli_unreadable_file_continues", True)
+
+        # Invalid options & conflicting flags — exact exit code + stderr parity!
+        diff("err_unknown_long_opt", ["--bogus-flag"], check_stderr=True)
+        diff("err_unknown_short_opt", ["-X"], check_stderr=True)
+        diff("err_a_missing_arg", ["-a"], check_stderr=True)
+        diff("err_a_zero", ["-a", "0", f_abc], check_stderr=True)
+        diff("err_a_999", ["-a", "999", f_abc], check_stderr=True)
+        diff("err_a_non_numeric", ["-a", "md5", f_abc], check_stderr=True)
+        diff("err_ambiguous_bt", ["-bt", f_abc], check_stderr=True)
+        diff("err_ambiguous_bU", ["-bU", f_abc], check_stderr=True)
+        diff("err_ambiguous_U0", ["-U", "-0", f_abc], check_stderr=True)
+        diff("err_q_without_c", ["-q", f_abc], check_stderr=True)
+        diff("err_s_without_c", ["-s", f_abc], check_stderr=True)
+        diff("err_w_without_c", ["-w", f_abc], check_stderr=True)
+        diff("err_strict_without_c", ["--strict", f_abc], check_stderr=True)
+        diff("err_ignore_missing_without_c", ["--ignore-missing", f_abc], check_stderr=True)
+        diff("err_tag_with_text", ["--tag", "-t", f_abc], check_stderr=True)
+        diff("err_tag_with_universal", ["--tag", "-U", f_abc], check_stderr=True)
+        diff("err_tag_with_bits", ["--tag", "-0", f_abc], check_stderr=True)
+
+        # ------------------------------------------------------------------
+        # Group 6: -c / --check mode comprehensive parity (40 tests)
+        # ------------------------------------------------------------------
+        # 6a. Standard roundtrip across ALL 7 algos
+        for alg in all_algos:
+            sums = run_cmd([ref_bin, "-a", alg, f_empty, f_abc, f_bin256, f_large]).stdout
+            extra = ["-a", alg] if alg in ("512224", "512256") else []
+            diff(f"check_std_alg_{alg}", extra + ["-c"], stdin_bytes=sums, check_stderr=True)
+
+        # 6b. BSD --tag roundtrip across ALL 7 algos (NO -a needed even for 512/224 & 512/256!)
+        for alg in all_algos:
+            sums = run_cmd([ref_bin, "-a", alg, "--tag", f_empty, f_abc, f_bin256]).stdout
+            diff(f"check_tag_alg_{alg}", ["-c"], stdin_bytes=sums, check_stderr=True)
+
+        # 6c. Mode markers: *, ' ', U, ^
+        sums_modes = (
+            run_cmd([ref_bin, "-b", f_abc]).stdout
+            + run_cmd([ref_bin, "-t", f_bin256]).stdout
+            + run_cmd([ref_bin, "-U", f_crlf]).stdout
+            + run_cmd([ref_bin, "-0", f_bits]).stdout
+        )
+        diff("check_all_4_mode_markers", ["-c"], stdin_bytes=sums_modes, check_stderr=True)
+
+        # 6d. Special filenames (spaces, parens, backslashes, newlines) in std AND --tag
+        sums_spec_std = run_cmd([ref_bin, f_space, f_parens, f_bs, f_nl, f_both]).stdout
+        sums_spec_tag = run_cmd([ref_bin, "--tag", "-a", "256", f_space, f_parens, f_bs, f_nl, f_both]).stdout
+        diff("check_special_filenames_std", ["-c"], stdin_bytes=sums_spec_std, check_stderr=True)
+        diff("check_special_filenames_tag", ["-c"], stdin_bytes=sums_spec_tag, check_stderr=True)
+
+        # 6e. Uppercase hex, leading spaces/tabs, tab separator, # comments
+        h256_abc = hashlib.sha256(b"abc").hexdigest()
+        h1_empty = hashlib.sha1(b"").hexdigest()
+        chk_misc = (
+            f"# header comment\n"
+            f"  \t{h256_abc.upper()}  {f_abc}\n"
+            f"{h1_empty.upper()}\t*{f_empty}\n"
+            f"# footer comment\n"
+        ).encode()
+        diff("check_upper_leading_ws_tab_comments", ["-c", "--strict"], stdin_bytes=chk_misc, check_stderr=True)
+
+        # 6f. Blank & malformed lines: default, -w, --strict, -s --strict, 2 bad lines, no valid lines
+        h1_line = run_cmd([ref_bin, f_abc]).stdout.decode()
+        diff("check_1_blank_line_default", ["-c"], stdin_bytes=(h1_line + "\n").encode(), check_stderr=True)
+        diff("check_1_blank_line_warn", ["-c", "-w"], stdin_bytes=(h1_line + "\n").encode(), check_stderr=True)
+        diff("check_1_blank_line_strict", ["-c", "--strict"], stdin_bytes=(h1_line + "\n").encode(), check_stderr=True)
+        diff("check_1_blank_line_status_strict", ["-cs", "--strict"], stdin_bytes=(h1_line + "\n").encode(), check_stderr=True)
+        diff("check_2_bad_lines_plural_warn", ["-cw"], stdin_bytes=(h1_line + "bad1\n # not a comment\n").encode(), check_stderr=True)
+        diff("check_only_comments_no_valid", ["-c"], stdin_bytes=b"# comment only\n", check_stderr=True)
+        diff("check_empty_sumfile", ["-c"], stdin_bytes=b"", check_stderr=True)
+
+        # 6g. Mismatches (1 singular vs 2 plural), missing target, directory target
+        bad1 = f"{'0' * 40}  {f_abc}\n{h1_empty}  {f_empty}\n".encode()
+        bad2 = f"{'0' * 40}  {f_abc}\n{'f' * 40}  {f_empty}\n".encode()
+        diff("check_1_mismatch_singular", ["-c"], stdin_bytes=bad1, check_stderr=True)
+        diff("check_2_mismatches_plural", ["-c"], stdin_bytes=bad2, check_stderr=True)
+        diff("check_1_missing_target", ["-c"], stdin_bytes=f"{h1_abc}  {missing}\n".encode(), check_stderr=True)
+        diff("check_missing_and_dir_and_mismatch", ["-c"], stdin_bytes=f"{'a'*40}  {missing}\n{'a'*40}  {sub_dir}\n{'0'*40}  {f_abc}\n".encode(), check_stderr=True)
+
+        # 6h. --quiet / -q and --status / -s
+        sums_ok_file = os.path.join(tmp, "ok.sha1")
+        open(sums_ok_file, "wb").write(run_cmd([ref_bin, f_empty, f_abc]).stdout)
+        diff("check_quiet_all_ok", ["-cq", sums_ok_file], check_stderr=True)
+        diff("check_quiet_with_fail", ["-c", "--quiet"], stdin_bytes=bad1, check_stderr=True)
+        diff("check_status_all_ok", ["-cs", sums_ok_file], check_stderr=True)
+        diff("check_status_with_fail", ["-c", "--status"], stdin_bytes=bad1, check_stderr=True)
+        diff("check_status_with_missing", ["-cs"], stdin_bytes=f"{'a'*40}  {missing}\n".encode(), check_stderr=True)
+
+        # 6i. --ignore-missing combinations
+        diff("check_ignore_missing_1_ok_1_miss", ["-c", "--ignore-missing"], stdin_bytes=(h1_line + f"{'a'*40}  {missing}\n").encode(), check_stderr=True)
+        diff("check_ignore_missing_1_fail_1_miss", ["-c", "--ignore-missing"], stdin_bytes=f"{'0'*40}  {f_abc}\n{'a'*40}  {missing}\n".encode(), check_stderr=True)
+        diff("check_ignore_missing_all_miss", ["-c", "--ignore-missing"], stdin_bytes=f"{'a'*40}  {missing}\n".encode(), check_stderr=True)
+        diff("check_ignore_missing_all_miss_status", ["-cs", "--ignore-missing"], stdin_bytes=f"{'a'*40}  {missing}\n".encode(), check_stderr=True)
+
+        # 6j. Edge cases: 512224 without -a (must fail as 224), tag short digest, multiple checkfiles, missing checkfile
+        sums_512224 = run_cmd([ref_bin, "-a", "512224", f_abc]).stdout
+        diff("check_512224_without_a_fails", ["-c"], stdin_bytes=sums_512224, check_stderr=True)
+        diff("check_tag_short_digest_fails", ["-c", "-w"], stdin_bytes=f"SHA256 ({f_abc}) = {'0'*40}\n".encode(), check_stderr=True)
+        sums_ok2_file = os.path.join(tmp, "ok2.sha256")
+        open(sums_ok2_file, "wb").write(run_cmd([ref_bin, "-a", "256", f_bin256]).stdout)
+        diff("check_multiple_sumfiles", ["--check", sums_ok_file, sums_ok2_file], check_stderr=True)
+        diff("check_explicit_dash_stdin", ["-c", "-"], stdin_bytes=run_cmd([ref_bin, f_abc]).stdout, check_stderr=True)
+        u_no_chk = run_cmd([bin_path, "-c", os.path.join(tmp, "no_such_sums.txt")])
+        check("check_missing_sumfile_errors", u_no_chk.returncode == 1 and b"No such file or directory" in u_no_chk.stderr, f"rc={u_no_chk.returncode} err={u_no_chk.stderr!r}")
+
+        # ------------------------------------------------------------------
+        # Group 7: UltraLang Extensions (--crc32, --hex, -r recursive) (5 tests)
+        # ------------------------------------------------------------------
+        crc_files = [(f_empty, b""), (f_abc, b"abc"), (f_123, b"123456789"), (f_bin256, bytes(range(256))), (f_large, large_data)]
+        u_crc = run_cmd([bin_path, "--crc32"] + [p for p, _ in crc_files])
+        exp_crc = "".join(f"{zlib.crc32(d) & 0xffffffff} {len(d)} {p}\n" for p, d in crc_files).encode()
+        check("ext_crc32_decimal", u_crc.returncode == 0 and u_crc.stdout == exp_crc, f"got={u_crc.stdout!r}")
+
         lz_data = b"a"
         for k in range(1000):
             cand = f"lz_{k}".encode()
@@ -249,14 +367,11 @@ def main():
             f"{zlib.crc32(lz_data) & 0xffffffff:08x} {len(lz_data)} {f_lz}\n"
             f"{zlib.crc32(b'') & 0xffffffff:08x} 0 {f_empty}\n"
         ).encode()
-        check("24_crc32_hex_and_leading_zero", u_hex.returncode == 0 and u_hex.stdout == exp_hex, f"got={u_hex.stdout!r} exp={exp_hex!r}")
+        check("ext_crc32_hex_leading_zero", u_hex.returncode == 0 and u_hex.stdout == exp_hex, f"got={u_hex.stdout!r}")
 
-        # 25. --crc32 from stdin
-        u_stdin_crc = run_cmd([bin_path, "--crc32"], stdin_bytes=b"123456789")
-        exp_stdin_crc = f"{zlib.crc32(b'123456789') & 0xffffffff} 9 -\n".encode()
-        check("25_crc32_stdin", u_stdin_crc.returncode == 0 and u_stdin_crc.stdout == exp_stdin_crc, f"got={u_stdin_crc.stdout!r} exp={exp_stdin_crc!r}")
+        u_crc_stdin = run_cmd([bin_path, "--crc32"], stdin_bytes=b"123456789")
+        check("ext_crc32_stdin", u_crc_stdin.returncode == 0 and u_crc_stdin.stdout == f"{zlib.crc32(b'123456789') & 0xffffffff} 9 -\n".encode())
 
-        # 26. -r recursive directory tree (sorted, nested dirs, empty dir, trailing slash)
         tree = os.path.join(tmp, "tree")
         os.makedirs(os.path.join(tree, "b_dir", "nested"))
         os.makedirs(os.path.join(tree, "a_dir"))
@@ -271,76 +386,39 @@ def main():
         for p, d in tree_files.items():
             open(p, "wb").write(d)
         sorted_paths = sorted(tree_files.keys())
-        u_rec = run_cmd([bin_path, "-r", tree])
-        r_rec = ref_shasum(sorted_paths)
-        u_rec_slash = run_cmd([bin_path, "-r", tree + "/"])
-        check(
-            "26_recursive_sha256_sorted",
-            u_rec.returncode == 0 and u_rec.stdout == r_rec.stdout and u_rec_slash.stdout == r_rec.stdout,
-            f"got={u_rec.stdout!r} ref={r_rec.stdout!r}",
-        )
+        u_rec1 = run_cmd([bin_path, "-r", tree])
+        r_rec1 = run_cmd([ref_bin] + sorted_paths)
+        u_rec256 = run_cmd([bin_path, "-r", "-a", "256", tree + "/"])
+        r_rec256 = run_cmd([ref_bin, "-a", "256"] + sorted_paths)
+        check("ext_recursive_sha1_and_sha256", u_rec1.returncode == 0 and u_rec1.stdout == r_rec1.stdout and u_rec256.stdout == r_rec256.stdout)
 
-        # 27. -r with --crc32
         u_rec_crc = run_cmd([bin_path, "-r", "--crc32", tree])
-        exp_rec_crc = "".join(
-            f"{zlib.crc32(tree_files[p]) & 0xffffffff} {len(tree_files[p])} {p}\n" for p in sorted_paths
-        ).encode()
-        check("27_recursive_crc32_sorted", u_rec_crc.returncode == 0 and u_rec_crc.stdout == exp_rec_crc, f"got={u_rec_crc.stdout!r} exp={exp_rec_crc!r}")
+        exp_rec_crc = "".join(f"{zlib.crc32(tree_files[p]) & 0xffffffff} {len(tree_files[p])} {p}\n" for p in sorted_paths).encode()
+        check("ext_recursive_crc32", u_rec_crc.returncode == 0 and u_rec_crc.stdout == exp_rec_crc)
 
-        # 28. Missing file -> stderr diagnostic + non-zero exit + continues remaining files
-        missing = os.path.join(tmp, "no_such_file.bin")
-        u_miss = run_cmd([bin_path, missing, f_abc])
-        r_abc = ref_shasum([f_abc])
-        check(
-            "28_missing_file_diag_and_continue",
-            u_miss.returncode == 1 and len(u_miss.stderr) > 0 and u_miss.stdout == r_abc.stdout,
-            f"rc={u_miss.returncode} out={u_miss.stdout!r} err={u_miss.stderr!r}",
-        )
-
-        # 29. Directory passed without -r -> stderr diagnostic + non-zero exit
-        u_dir = run_cmd([bin_path, tree])
-        check(
-            "29_dir_without_r_errors",
-            u_dir.returncode == 1 and b"Is a directory" in u_dir.stderr,
-            f"rc={u_dir.returncode} err={u_dir.stderr!r}",
-        )
-
-        # 30. Invalid option & unsupported algorithm -> stderr + non-zero exit
-        u_bad_opt = run_cmd([bin_path, "--bogus-flag"])
-        u_bad_alg = run_cmd([bin_path, "-a", "md5", f_abc])
-        check(
-            "30_invalid_flags_error",
-            u_bad_opt.returncode == 1 and len(u_bad_opt.stderr) > 0 and u_bad_alg.returncode == 1 and len(u_bad_alg.stderr) > 0,
-            f"opt={u_bad_opt.returncode} alg={u_bad_alg.returncode}",
-        )
-
-        print(f"\nDifferential tests: {passed}/{passed + failed} passed")
+        total = passed + failed
+        print(f"\nDifferential torture suite: {passed}/{total} passed")
         if failed > 0:
             sys.exit(1)
 
         # ------------------------------------------------------------------
-        # Head-to-head 100 MB Throughput Benchmark
+        # Head-to-head 100 MiB Throughput Benchmark (5-run median)
         # ------------------------------------------------------------------
-        print("\n=== 100 MB Throughput Benchmark ===")
-        bench_size = 100 * 1024 * 1024  # 100 MiB = 104,857,600 bytes
+        print("\n=== 100 MiB Throughput Benchmark (5-run median) ===")
+        bench_size = 100 * 1024 * 1024  # 100 MiB
         bench_mb = bench_size / (1024 * 1024)
         f_100m = os.path.join(tmp, "bench_100mb.bin")
 
-        # Fast deterministic 100 MiB file (1 MiB chunk repeated 100x with varying byte)
         base_chunk = bytearray(os.urandom(1024 * 1024))
-        py_sha = hashlib.sha256()
         py_crc = 0
         with open(f_100m, "wb") as fp:
             for i in range(100):
                 base_chunk[0] = i & 0xFF
                 fp.write(base_chunk)
-                py_sha.update(base_chunk)
                 py_crc = zlib.crc32(base_chunk, py_crc)
-        exp_sha256 = py_sha.hexdigest()
         exp_crc32 = py_crc & 0xFFFFFFFF
 
         def bench(cmd, runs=5):
-            # 1 warmup run to populate OS page cache & verify exit status
             warm = run_cmd(cmd)
             assert warm.returncode == 0, f"bench cmd failed: {cmd}: {warm.stderr!r}"
             times = []
@@ -350,40 +428,28 @@ def main():
                 dt = time.perf_counter() - t0
                 assert res.returncode == 0
                 times.append(dt)
-            med = statistics.median(times)
-            return med, warm.stdout.decode().strip()
+            return statistics.median(times), warm.stdout.decode().strip()
 
-        u_sha_t, u_sha_out = bench([bin_path, f_100m], runs=5)
-        u_sha_dig = u_sha_out.split()[0]
-        assert u_sha_dig == exp_sha256, f"ultrashasum SHA-256 mismatch: {u_sha_dig} != {exp_sha256}"
-
-        sys_sha_t, sys_sha_out = bench(["/usr/bin/shasum", "-a", "256", f_100m], runs=3)
-        sys_sha_dig = sys_sha_out.split()[0]
-        assert sys_sha_dig == exp_sha256, f"/usr/bin/shasum mismatch: {sys_sha_dig} != {exp_sha256}"
-        assert u_sha_out == sys_sha_out, f"stdout mismatch: {u_sha_out!r} != {sys_sha_out!r}"
-
-        u_sha_mbs = bench_mb / u_sha_t
-        sys_sha_mbs = bench_mb / sys_sha_t
-        speedup_shasum = sys_sha_t / u_sha_t
-
-        print(f"  100 MiB SHA-256 digest : {u_sha_dig} (EXACT parity vs /usr/bin/shasum & hashlib)")
-        print(f"  ultrashasum SHA-256    : {u_sha_t * 1000:7.2f} ms ({u_sha_mbs:8.1f} MiB/s)")
-        print(f"  /usr/bin/shasum -a 256 : {sys_sha_t * 1000:7.2f} ms ({sys_sha_mbs:8.1f} MiB/s)  -> ultrashasum is {speedup_shasum:.2f}x faster")
-
-        openssl_bin = shutil.which("openssl") or ("/usr/bin/openssl" if os.path.exists("/usr/bin/openssl") else None)
-        if openssl_bin:
-            ossl_t, ossl_out = bench([openssl_bin, "dgst", "-sha256", f_100m], runs=5)
-            ossl_dig = ossl_out.split()[-1]
-            assert ossl_dig == exp_sha256, f"openssl mismatch: {ossl_dig} != {exp_sha256}"
-            ossl_mbs = bench_mb / ossl_t
-            print(f"  openssl dgst -sha256   : {ossl_t * 1000:7.2f} ms ({ossl_mbs:8.1f} MiB/s)  -> ultrashasum is {ossl_t / u_sha_t:.2f}x")
+        for alg, label in [("1", "pure UltraLang"), ("224", "pure UltraLang"), ("256", "HW mem_sha256"), ("512", "pure UltraLang")]:
+            ut, uo = bench([bin_path, "-a", alg, f_100m], runs=5)
+            rt, ro = bench([ref_bin, "-a", alg, f_100m], runs=5)
+            assert uo == ro, f"100 MiB SHA-{alg} mismatch: {uo!r} != {ro!r}"
+            print(
+                f"  SHA-{alg:3s} ({label:14s}) | "
+                f"ultrashasum: {ut * 1000:7.2f} ms ({bench_mb / ut:7.1f} MiB/s) | "
+                f"/usr/bin/shasum: {rt * 1000:7.2f} ms ({bench_mb / rt:7.1f} MiB/s) | "
+                f"ratio: {rt / ut:.2f}x"
+            )
 
         u_crc_t, u_crc_out = bench([bin_path, "--crc32", f_100m], runs=5)
         u_crc_val = int(u_crc_out.split()[0])
         u_crc_sz = int(u_crc_out.split()[1])
-        assert u_crc_val == exp_crc32 and u_crc_sz == bench_size, f"CRC-32 mismatch: {u_crc_out!r} != {exp_crc32} {bench_size}"
-        u_crc_mbs = bench_mb / u_crc_t
-        print(f"  ultrashasum --crc32    : {u_crc_t * 1000:7.2f} ms ({u_crc_mbs:8.1f} MiB/s)  (CRC32={u_crc_val}, EXACT parity vs zlib)")
+        assert u_crc_val == exp_crc32 and u_crc_sz == bench_size
+        print(
+            f"  CRC-32  (HW mem_crc32   ) | "
+            f"ultrashasum: {u_crc_t * 1000:7.2f} ms ({bench_mb / u_crc_t:7.1f} MiB/s) | "
+            f"(EXACT parity vs zlib)"
+        )
 
 
 if __name__ == "__main__":

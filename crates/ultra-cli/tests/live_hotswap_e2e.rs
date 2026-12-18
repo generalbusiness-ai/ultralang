@@ -6543,3 +6543,310 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v042_aot_const_bytes_push_and_const_get_bce() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v042_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Create a >= 64 KiB file so `file_read` returns a read-only mmap UltraBytes (`is_mmap == 1`).
+    let mmap_path = tmp.join("ro_mmap_v042.bin");
+    let mut mmap_bytes = vec![b'X'; 70_000];
+    mmap_bytes[0] = b'A';
+    mmap_bytes[69_999] = b'Z';
+    std::fs::write(&mmap_path, &mmap_bytes).unwrap();
+    let mmap_path_str = mmap_path.to_str().unwrap();
+
+    // 16-entry and 64-entry const tables for `const_get` range BCE + OOB safety tests.
+    let t16 = (0..16)
+        .map(|i| (i * 11 + 5).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let t64 = (0..64)
+        .map(|i| (i * 7 + 3).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let src = format!(
+        r#"const T16 = [{t16}]
+const T64 = [{t64}]
+
+fn lut_masked (x:i64) -> i64
+  m = x & 63
+  const_get T64 m
+
+io test_const_get_bce_and_safety (flag, neg_oob, hi_oob)
+  ok = 1
+
+  # 1a. Proven in-bounds lookups from `b[i]` (0..255), `& 63` (0..63), `ptr_read_u8`, and `for i 0 64`
+  b = bytes_new 64
+  for i 0 64
+    bytes_push_u8 b i
+  end
+  s_bytes = 0
+  s_ptr = 0
+  p = bytes_ptr b
+  for i 0 64
+    c = b[i]
+    k = c & 63
+    s_bytes += const_get T64 k
+    u = ptr_read_u8 p i
+    s_ptr += const_get T64 (u & 63)
+  end
+  # Sum(i=0..63) of (7*i + 3) = 7*(63*64/2) + 3*64 = 14112 + 192 = 14304
+  ok = ok && (s_bytes == 14304) && (s_ptr == 14304)
+
+  # 1b. Inlined fn const_get + literal in-bounds & out-of-bounds clamping (clamps to [0, len-1])
+  ok = ok && (lut_masked 19 == (19 * 7 + 3))
+  ok = ok && (const_get T16 0 == 5) && (const_get T16 15 == 170)
+  ok = ok && (const_get T16 -1 == 5) && (const_get T16 16 == 170) && (const_get T16 999 == 170)
+
+  # 1c. Runtime OOB safety (clamping) & branch merge (both branches bounded)
+  ok = ok && (const_get T64 neg_oob == 3) && (const_get T64 hi_oob == 444)
+  idx = 0
+  if flag != 0
+    idx = (neg_oob & 15)
+  else
+    idx = (hi_oob & 63)
+  end
+  # Both branches bounded (< 64) -> valid lookup
+  ok = ok && (const_get T64 idx == (idx * 7 + 3))
+
+  # 1d. Loop mutation invalidation: `k` starts bounded (0), then gets mutated past 15 in loop.
+  # Range tracking MUST invalidate `k` inside the loop so OOB reads clamp safely to T16[15]=170!
+  k = 0
+  l_sum = 0
+  for step 0 25
+    l_sum += const_get T16 k
+    k += 1
+  end
+  # Sum(k=0..15) of (11*k + 5) = 1400; k=16..24 (9 iters) clamp to 170 -> 1400 + 1530 = 2930.
+  ok = ok && (l_sum == 2930)
+
+  # Also test negative mutation inside while loop: m=-1..-5 (5 iters) clamp to T16[0]=5
+  m = 5
+  n_sum = 0
+  while m >= -5
+    n_sum += const_get T16 m
+    m -= 1
+  end
+  # Sum(m=0..5) of (11*m + 5) = 195; m=-1..-5 clamp to 5 -> 195 + 25 = 220.
+  ok = ok && (n_sum == 220)
+
+  ok
+
+io test_bytes_push_const_inline_and_promoted ()
+  ok = 1
+
+  # 2a. All constant lengths 1..=16 via Str literals (inline fast path + realloc from cap=4)
+  s = bytes_new 4
+  bytes_push s "1" 1
+  bytes_push s "22" 2
+  bytes_push s "333" 3
+  bytes_push s "4444" 4
+  bytes_push s "55555" 5
+  bytes_push s "666666" 6
+  bytes_push s "7777777" 7
+  bytes_push s "88888888" 8
+  bytes_push s "999999999" 9
+  bytes_push s "aaaaaaaaaa" 10
+  bytes_push s "bbbbbbbbbbb" 11
+  bytes_push s "cccccccccccc" 12
+  bytes_push s "ddddddddddddd" 13
+  bytes_push s "eeeeeeeeeeeeee" 14
+  bytes_push s "fffffffffffffff" 15
+  bytes_push s "0123456789abcdef" 16
+  # Total = 1+2+...+16 = 136
+  ok = ok && (bytes_len s == 136)
+  ok = ok && (s[0] == '1') && (s[1] == '2') && (s[3] == '3') && (s[6] == '4')
+  ok = ok && (s[10] == '5') && (s[15] == '6') && (s[21] == '7') && (s[28] == '8')
+  ok = ok && (s[36] == '9') && (s[45] == 'a') && (s[55] == 'b') && (s[66] == 'c')
+  ok = ok && (s[78] == 'd') && (s[91] == 'e') && (s[105] == 'f')
+  ok = ok && (s[120] == '0') && (s[135] == 'f')
+
+  # 2b. Runtime `ptr` constant-length pushes 1..=16 (realloc from cap=4)
+  src = bytes_new 64
+  bytes_push src "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" 36
+  sp = bytes_ptr src
+  r = bytes_new 4
+  bytes_push r (sp + 0) 1
+  bytes_push r (sp + 1) 2
+  bytes_push r (sp + 3) 3
+  bytes_push r (sp + 6) 4
+  bytes_push r (sp + 10) 5
+  bytes_push r (sp + 15) 6
+  bytes_push r (sp + 21) 7
+  bytes_push r (sp + 0) 8
+  bytes_push r (sp + 8) 9
+  bytes_push r (sp + 17) 10
+  bytes_push r (sp + 0) 12
+  bytes_push r (sp + 12) 15
+  bytes_push r (sp + 20) 16
+  # Total = 1+2+3+4+5+6+7+8+9+10+12+15+16 = 98
+  ok = ok && (bytes_len r == 98)
+  ok = ok && (r[0] == 'A') && (r[27] == '1') && (r[28] == 'A') && (r[82] == 'U') && (r[97] == '9')
+
+  # 2c. NULL handle `h` and NULL `ptr` safety (both outside & inside promoted loop)
+  z = 0
+  bytes_push z "hello" 5
+  bytes_push z (sp + 0) 8
+  ok = ok && (bytes_len z == 0)
+
+  null_p = 0
+  np_b = bytes_new 8
+  bytes_push np_b "ok" 2
+  bytes_push np_b null_p 4
+  bytes_push np_b null_p 16
+  ok = ok && (bytes_len np_b == 2) && (np_b[0] == 'o') && (np_b[1] == 'k')
+
+  # 2d. Promoted loop combining `bytes_push_u8` + const-len `bytes_push` (Str + runtime ptr + NULL ptr)
+  # Starts with tiny cap=8 and grows past 20 KB across multiple reallocs!
+  lp = bytes_new 8
+  for i 0 800
+    bytes_push_u8 lp '['
+    bytes_push lp "k=" 2
+    bytes_push lp (sp + (i & 15)) 5
+    bytes_push lp null_p 4
+    bytes_push lp ",tail=0123456789" 16
+    bytes_push_u8 lp ']'
+  end
+  # Each iteration pushes 1 + 2 + 5 + 0 + 16 + 1 = 25 bytes => 800 * 25 = 20000 bytes
+  ok = ok && (bytes_len lp == 20000)
+  ok = ok && (lp[0] == '[') && (lp[1] == 'k') && (lp[2] == '=') && (lp[3] == 'A') && (lp[24] == ']')
+  # Last iteration i=799 -> i&15 = 15 -> 'P'
+  last = 799 * 25
+  ok = ok && (lp[last] == '[') && (lp[last + 3] == 'P') && (lp[last + 23] == '9') && (lp[last + 24] == ']')
+
+  # 2e. Read-only `mmap` handle: direct inline const push AND promoted loop const push
+  m1 = file_read "{mmap_path_str}"
+  ok = ok && (bytes_len m1 == 70000) && (m1[0] == 'A') && (m1[69999] == 'Z')
+  bytes_push m1 "TAIL!" 5
+  bytes_push m1 (sp + 0) 16
+  ok = ok && (bytes_len m1 == 70021)
+  ok = ok && (m1[0] == 'A') && (m1[69999] == 'Z') && (m1[70000] == 'T') && (m1[70004] == '!') && (m1[70005] == 'A') && (m1[70020] == 'P')
+
+  m2 = file_read "{mmap_path_str}"
+  for i 0 20
+    bytes_push_u8 m2 ':'
+    bytes_push m2 "abc" 3
+    bytes_push m2 (sp + 26) 8
+  end
+  # 70000 + 20 * 12 = 70240
+  ok = ok && (bytes_len m2 == 70240)
+  ok = ok && (m2[69999] == 'Z') && (m2[70000] == ':') && (m2[70001] == 'a') && (m2[70004] == '0') && (m2[70239] == '7')
+
+  # 2f. Early break write-back in promoted loop with mixed `bytes_push_u8` + const `bytes_push`
+  eb = bytes_new 4
+  for i 0 500
+    bytes_push eb "row:" 4
+    bytes_push_u8 eb ('0' + (i & 7))
+    if i == 31
+      break
+    end
+  end
+  ok = ok && (bytes_len eb == 160) && (eb[0] == 'r') && (eb[159] == '7')
+
+  ok
+
+io main ()
+  ok1 = test_const_get_bce_and_safety 1 -17 1000
+  ok2 = test_const_get_bce_and_safety 0 -17 1000
+  ok3 = test_bytes_push_const_inline_and_promoted
+  ok = ok1 && ok2 && ok3
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#
+    );
+
+    let app_path = tmp.join("v042_app.ultra");
+    let exe_path = tmp.join("v042_bin");
+    std::fs::write(&app_path, &src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+
+    // 1. `ultra check` (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v042 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "v042 JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v042 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "v042 AOT run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v042_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v042 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v042 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "v042 pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

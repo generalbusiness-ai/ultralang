@@ -1,11 +1,6 @@
-# examples/ultrashasum — 100% pure zero-`extern` (`ext:0`) drop-in `shasum -a 256` / `sha256sum`
-# + hardware-accelerated `--crc32` utility in UltraLang.
-# Supports:
-#   - Default / `-a 256`: `<64-hex>  <filename>\n` (stdin `-` when no files or `-` given)
-#   - `--crc32` / `-a crc32`: `<unsigned-decimal-crc32> <size> <filename>\n` (`--hex` for 8-hex)
-#   - `-c` / `--check`: verifies `<64-hex>  <path>` and `<64-hex> *<path>` lines (`<path>: OK|FAILED`)
-#   - `-r`: recursive directory hashing via zero-`lstat` `dir_list_typed`, sorted lexicographically
-#   - `-q` / `--quiet`: suppress `OK` lines in `-c` mode
+# examples/ultrashasum — 100% pure zero-`extern` (`ext:0`) drop-in replacement for
+# macOS `/usr/bin/shasum` (all 7 FIPS 180-4 SHA algorithms in pure UltraLang,
+# hardware-accelerated `mem_sha256` for byte-aligned SHA-256, plus `--crc32` & `-r`).
 
 const HEX_DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
 
@@ -37,23 +32,178 @@ io push_hex32 (out, v)
 io is_hex_char (c) -> i64
   if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') then 1 else 0 end
 
-io is_hex64 (p) -> i64
-  for i 0 64
-    if (is_hex_char (ptr_read_u8 p i)) == 0
-      return 0
+io write_i64_stderr (n)
+  b = bytes_new 32
+  bytes_push_i64 b n
+  io_write 2 b
+  0
+
+io write_open_err (p, n)
+  st = path_stat p n
+  io_write 2 "shasum: "
+  io_write 2 p n
+  if st == -2
+    io_write 2 ": Is a directory\n"
+  elif st == -1
+    io_write 2 ": No such file or directory\n"
+  else
+    io_write 2 ": Permission denied\n"
+  end
+  0
+
+io push_escaped_name (out, p, n)
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c == '\\'
+      bytes_push out "\\\\"
+    elif c == '\n'
+      bytes_push out "\\n"
+    else
+      bytes_push_u8 out c
     end
   end
-  1
+  0
+
+io unescape_name (dst, p, n)
+  bytes_clear dst
+  i = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if c == '\\' && i + 1 < n
+      nx = ptr_read_u8 p (i + 1)
+      if nx == '\\'
+        bytes_push_u8 dst '\\'
+        i += 2
+        continue
+      elif nx == 'n'
+        bytes_push_u8 dst '\n'
+        i += 2
+        continue
+      end
+    end
+    bytes_push_u8 dst c
+    i += 1
+  end
+  0
+
+io push_tag_name (out, algo)
+  if algo == 1
+    bytes_push out "SHA1"
+  elif algo == 224
+    bytes_push out "SHA224"
+  elif algo == 256
+    bytes_push out "SHA256"
+  elif algo == 384
+    bytes_push out "SHA384"
+  elif algo == 512
+    bytes_push out "SHA512"
+  elif algo == 512224
+    bytes_push out "SHA512/224"
+  elif algo == 512256
+    bytes_push out "SHA512/256"
+  end
+  0
+
+io mode_char (input_mode) -> i64
+  if input_mode == 1
+    return '*'
+  elif input_mode == 2
+    return 'U'
+  elif input_mode == 3
+    return '^'
+  end
+  ' '
+
+# Dispatch SHA digest computation to hardware SHA-256 (byte-aligned) or pure UltraLang FIPS 180-4.
+io compute_sha_raw (out, algo, dp, bit_len)
+  if algo == 256
+    if (bit_len & 7) == 0
+      hex = mem_sha256 dp (bit_len >> 3)
+      bytes_push out hex
+    else
+      sha256_family_hash out 0 dp bit_len
+    end
+  elif algo == 1
+    sha1_hash out dp bit_len
+  elif algo == 224
+    sha256_family_hash out 1 dp bit_len
+  else
+    sha512_family_hash out algo dp bit_len
+  end
+  0
+
+# Compute SHA digest with input mode transform (text/binary/UNIVERSAL/BITS).
+# Separate `io` function so any temporary transform buffer auto-reclaims on return.
+io compute_sha_mode (out, algo, input_mode, data_p, data_len)
+  if input_mode == 2
+    # Universal Newlines (-U): normalize CRLF and bare CR to LF.
+    # Zero-copy fast path when no '\r' is present!
+    cr = mem_find_u8 data_p data_len '\r'
+    if cr < 0
+      compute_sha_raw out algo data_p (data_len << 3)
+      return 0
+    end
+    norm = bytes_new data_len
+    if cr > 0
+      bytes_push norm data_p cr
+    end
+    i = cr
+    while i < data_len
+      c = ptr_read_u8 data_p i
+      if c == '\r'
+        bytes_push_u8 norm '\n'
+        if i + 1 < data_len && (ptr_read_u8 data_p (i + 1)) == '\n'
+          i += 2
+        else
+          i += 1
+        end
+      else
+        bytes_push_u8 norm c
+        i += 1
+      end
+    end
+    compute_sha_raw out algo (bytes_ptr norm) ((bytes_len norm) << 3)
+    return 0
+  elif input_mode == 3
+    # BITS mode (-0): ASCII '0' = 0-bit, ASCII '1' = 1-bit, all other bytes ignored.
+    packed = bytes_new ((data_len >> 3) + 2)
+    acc = 0
+    nbits = 0
+    total_bits = 0
+    for i 0 data_len
+      c = ptr_read_u8 data_p i
+      if c == '0'
+        acc = acc << 1
+        nbits += 1
+        total_bits += 1
+        if nbits == 8
+          bytes_push_u8 packed acc
+          acc = 0
+          nbits = 0
+        end
+      elif c == '1'
+        acc = (acc << 1) | 1
+        nbits += 1
+        total_bits += 1
+        if nbits == 8
+          bytes_push_u8 packed acc
+          acc = 0
+          nbits = 0
+        end
+      end
+    end
+    if nbits > 0
+      bytes_push_u8 packed (acc << (8 - nbits))
+    end
+    compute_sha_raw out algo (bytes_ptr packed) total_bits
+    return 0
+  end
+  compute_sha_raw out algo data_p (data_len << 3)
+  0
 
 io emit_digest (cfg:ShaCfg, fb, name_p, name_l)
   out = cfg.out
-  if cfg.algo == 0
-    hex = mem_sha256 fb
-    bytes_push out hex
-    bytes_push out "  "
-    bytes_push out name_p name_l
-    bytes_push_u8 out '\n'
-  else
+  if cfg.algo == 999
     crc = mem_crc32 fb
     if cfg.crc_hex != 0
       push_hex32 out crc
@@ -64,16 +214,59 @@ io emit_digest (cfg:ShaCfg, fb, name_p, name_l)
     bytes_push_i64 out (bytes_len fb)
     bytes_push_u8 out ' '
     bytes_push out name_p name_l
+    if cfg.zero != 0
+      bytes_push_u8 out '\0'
+    else
+      bytes_push_u8 out '\n'
+    end
+    flush_if_full cfg
+    return 0
+  end
+
+  needs_esc = 0
+  if cfg.zero == 0
+    if (mem_find_u8 name_p name_l '\\') >= 0 || (mem_find_u8 name_p name_l '\n') >= 0
+      needs_esc = 1
+    end
+  end
+  if needs_esc != 0
+    bytes_push_u8 out '\\'
+  end
+
+  if cfg.tag != 0
+    push_tag_name out cfg.algo
+    bytes_push out " ("
+    if needs_esc != 0
+      push_escaped_name out name_p name_l
+    else
+      bytes_push out name_p name_l
+    end
+    bytes_push out ") = "
+    compute_sha_mode out cfg.algo cfg.input_mode (bytes_ptr fb) (bytes_len fb)
+  else
+    compute_sha_mode out cfg.algo cfg.input_mode (bytes_ptr fb) (bytes_len fb)
+    bytes_push_u8 out ' '
+    bytes_push_u8 out (mode_char cfg.input_mode)
+    if needs_esc != 0
+      push_escaped_name out name_p name_l
+    else
+      bytes_push out name_p name_l
+    end
+  end
+
+  if cfg.zero != 0
+    bytes_push_u8 out '\0'
+  else
     bytes_push_u8 out '\n'
   end
   flush_if_full cfg
   0
 
-# Hash stdin (`-`). Separate `io` function so `io_read_all` & `mem_sha256` buffers auto-reclaim on return.
+# Hash stdin (`-`). Separate `io` function so `io_read_all` auto-reclaims on return.
 io hash_stdin (cfg:ShaCfg)
   fb = io_read_all 0
   if fb == 0
-    io_write 2 "ultrashasum: -: Read error\n"
+    io_write 2 "shasum: -: Read error\n"
     cfg.had_err = 1
     RECORD_ERR
     return 0
@@ -81,18 +274,12 @@ io hash_stdin (cfg:ShaCfg)
   emit_digest cfg fb "-" 1
   0
 
-# Hash one regular file path. Separate `io` function so `file_read` (`mmap`) & `mem_sha256` auto-reclaim per file!
+# Hash one regular file path. Separate `io` function so `file_read` (`mmap`) auto-reclaims per file!
 io hash_file (cfg:ShaCfg, p, n)
   fb = file_read p n
   if fb == 0
-    st = path_stat p n
-    io_write 2 "ultrashasum: "
-    io_write 2 p n
-    if st == -2
-      io_write 2 ": Is a directory\n"
-    else
-      io_write 2 ": No such file or directory\n"
-    end
+    flush_out cfg
+    write_open_err p n
     cfg.had_err = 1
     RECORD_ERR
     return 0
@@ -104,7 +291,8 @@ io hash_file (cfg:ShaCfg, p, n)
 io collect_dir (cfg:ShaCfg, files_map, p, n)
   entries = dir_list_typed p n
   if entries == 0
-    io_write 2 "ultrashasum: "
+    flush_out cfg
+    io_write 2 "shasum: "
     io_write 2 p n
     io_write 2 ": Cannot read directory\n"
     cfg.had_err = 1
@@ -142,7 +330,8 @@ io collect_dir (cfg:ShaCfg, files_map, p, n)
 io hash_recursive_root (cfg:ShaCfg, p, n)
   st = path_stat p n
   if st == -1
-    io_write 2 "ultrashasum: "
+    flush_out cfg
+    io_write 2 "shasum: "
     io_write 2 p n
     io_write 2 ": No such file or directory\n"
     cfg.had_err = 1
@@ -164,68 +353,276 @@ io hash_recursive_root (cfg:ShaCfg, p, n)
   end
   0
 
-# Verify one target file against expected 64-byte hex digest.
-# Separate `io` function so `file_read` (`mmap`) & `mem_sha256` buffers auto-reclaim per file!
-io verify_entry (cfg:ShaCfg, exp_p, path_p, path_l)
-  out = cfg.out
-  fb = file_read path_p path_l
-  if fb == 0
-    io_write 2 "ultrashasum: "
-    io_write 2 path_p path_l
-    io_write 2 ": No such file or directory\n"
-    bytes_push out path_p path_l
-    bytes_push out ": FAILED\n"
-    flush_if_full cfg
-    cfg.had_err = 1
-    RECORD_ERR
-    return 0
+# Parse tag algorithm name (stripping `/`, e.g., `512/224` -> `512224`). Returns algo id or 0.
+io parse_tag_algo (p, n) -> i64
+  if (str_eq p n "1") != 0
+    return 1
+  elif (str_eq p n "224") != 0
+    return 224
+  elif (str_eq p n "256") != 0
+    return 256
+  elif (str_eq p n "384") != 0
+    return 384
+  elif (str_eq p n "512") != 0
+    return 512
+  elif (str_eq p n "512/224") != 0 || (str_eq p n "512224") != 0
+    return 512224
+  elif (str_eq p n "512/256") != 0 || (str_eq p n "512256") != 0
+    return 512256
   end
-  got = mem_sha256 fb
-  ok = (mem_cmp_ci (bytes_ptr got) 64 exp_p 64) == 0
+  0
+
+# Verify one file in `-c` mode. Returns: 0=OK, 1=FAILED mismatch, 2=FAILED open or read.
+# Separate `io` function so `file_read` (`mmap`) auto-reclaims per file!
+io verify_entry (cfg:ShaCfg, line_algo, line_mode, exp_p, exp_l, path_p, path_l) -> i64
+  out = cfg.out
+  fb = 0
+  if (str_eq path_p path_l "-") != 0
+    fb = io_read_all 0
+  else
+    fb = file_read path_p path_l
+  end
+  if fb == 0
+    flush_out cfg
+    write_open_err path_p path_l
+    if cfg.status == 0
+      bytes_push out path_p path_l
+      bytes_push out ": FAILED open or read\n"
+      flush_out cfg
+    end
+    return 2
+  end
+  got = bytes_new 128
+  compute_sha_mode got line_algo line_mode (bytes_ptr fb) (bytes_len fb)
+  ok = (bytes_len got) == exp_l && (mem_cmp_ci (bytes_ptr got) (bytes_len got) exp_p exp_l) == 0
   if ok != 0
-    if cfg.quiet == 0
+    if cfg.status == 0 && cfg.quiet == 0
       bytes_push out path_p path_l
       bytes_push out ": OK\n"
       flush_if_full cfg
     end
-  else
+    return 0
+  end
+  if cfg.status == 0
     bytes_push out path_p path_l
     bytes_push out ": FAILED\n"
     flush_if_full cfg
-    cfg.had_mismatch = 1
-    RECORD_MISMATCH
   end
-  0
+  1
 
 io check_buf (cfg:ShaCfg, cb, label_p, label_l)
-  valid_lines = 0
+  err = 0
+  fmt_errs = 0
+  read_errs = 0
+  match_errs = 0
+  num_fmt_ok = 0
+  num_ok = 0
+  line_no = 0
+  unesc_buf = bytes_new 256
+
   for_lines lp ll in cb
-    n = ll
-    if n > 0 && (ptr_read_u8 lp (n - 1)) == '\r'
-      n -= 1
+    line_no += 1
+    if ll > 0 && (ptr_read_u8 lp 0) == '#'
+      continue
     end
-    if n == 0; continue; end
-    if (ptr_read_u8 lp 0) == '#'; continue; end
-    if n >= 67 && (is_hex64 lp) != 0 && (ptr_read_u8 lp 64) == ' '
-      sep = ptr_read_u8 lp 65
-      if sep == ' ' || sep == '*'
-        valid_lines += 1
-        verify_entry cfg lp (lp + 66) (n - 66)
-        continue
+
+    # Skip leading spaces/tabs
+    pos = 0
+    while pos < ll
+      c = ptr_read_u8 lp pos
+      if c == ' ' || c == '\t'
+        pos += 1
+      else
+        break
       end
     end
-    io_write 2 "ultrashasum: "
-    io_write 2 label_p label_l
-    io_write 2 ": improperly formatted SHA-256 checksum line\n"
-    cfg.had_err = 1
-    RECORD_ERR
+
+    bslash = 0
+    if pos < ll && (ptr_read_u8 lp pos) == '\\'
+      bslash = 1
+      pos += 1
+    end
+
+    parsed = 0
+    line_algo = 0
+    line_mode = 0
+    sum_p = 0
+    sum_l = 0
+    fn_p = 0
+    fn_l = 0
+
+    # BSD `--tag` line: `^[ \t]*\\?SHA(\S+) \((.+)\) = ([\da-fA-F]+)`
+    if pos + 3 <= ll && (ptr_read_u8 lp pos) == 'S' && (ptr_read_u8 lp (pos + 1)) == 'H' && (ptr_read_u8 lp (pos + 2)) == 'A'
+      alg_start = pos + 3
+      alg_end = alg_start
+      while alg_end < ll
+        c = ptr_read_u8 lp alg_end
+        if c == ' ' || c == '\t'
+          break
+        end
+        alg_end += 1
+      end
+      tag_algo = parse_tag_algo (lp + alg_start) (alg_end - alg_start)
+      if tag_algo != 0 && alg_end + 2 <= ll && (ptr_read_u8 lp alg_end) == ' ' && (ptr_read_u8 lp (alg_end + 1)) == '('
+        fn_start = alg_end + 2
+        # Scan backwards for greedy `(.+)\) = ([\da-fA-F]+)`
+        k = ll - 5
+        while k > fn_start
+          if (ptr_read_u8 lp k) == ')' && (ptr_read_u8 lp (k + 1)) == ' ' && (ptr_read_u8 lp (k + 2)) == '=' && (ptr_read_u8 lp (k + 3)) == ' ' && (is_hex_char (ptr_read_u8 lp (k + 4))) != 0
+            s_start = k + 4
+            s_end = s_start + 1
+            while s_end < ll && (is_hex_char (ptr_read_u8 lp s_end)) != 0
+              s_end += 1
+            end
+            line_algo = tag_algo
+            line_mode = 1
+            fn_p = lp + fn_start
+            fn_l = k - fn_start
+            sum_p = lp + s_start
+            sum_l = s_end - s_start
+            parsed = 1
+            break
+          end
+          k -= 1
+        end
+      end
+    else
+      # Standard line: `^[ \t]*(\\?)([\da-fA-F]+)[ \t]([ *^U])(.+)`
+      s_start = pos
+      s_end = s_start
+      while s_end < ll && (is_hex_char (ptr_read_u8 lp s_end)) != 0
+        s_end += 1
+      end
+      sl = s_end - s_start
+      if sl > 0 && s_end + 2 < ll
+        sep1 = ptr_read_u8 lp s_end
+        sep2 = ptr_read_u8 lp (s_end + 1)
+        if sep1 == ' ' || sep1 == '\t'
+          m_ok = 1
+          if sep2 == ' '
+            line_mode = 0
+          elif sep2 == '*'
+            line_mode = 1
+          elif sep2 == 'U'
+            line_mode = 2
+          elif sep2 == '^'
+            line_mode = 3
+          else
+            m_ok = 0
+          end
+          if m_ok != 0
+            if sl == 40
+              line_algo = 1
+            elif sl == 56
+              line_algo = if cfg.algo == 512224 then 512224 else 224 end
+            elif sl == 64
+              line_algo = if cfg.algo == 512256 then 512256 else 256 end
+            elif sl == 96
+              line_algo = 384
+            elif sl == 128
+              line_algo = 512
+            else
+              line_algo = 0
+            end
+            if line_algo != 0
+              sum_p = lp + s_start
+              sum_l = sl
+              fn_p = lp + s_end + 2
+              fn_l = ll - (s_end + 2)
+              parsed = 1
+            end
+          end
+        end
+      end
+    end
+
+    if parsed == 0
+      if cfg.warn != 0
+        flush_out cfg
+        io_write 2 "shasum: "
+        io_write 2 label_p label_l
+        io_write 2 ": "
+        write_i64_stderr line_no
+        io_write 2 ": improperly formatted SHA checksum line\n"
+      end
+      fmt_errs += 1
+      if cfg.strict != 0
+        err = 1
+      end
+      continue
+    end
+
+    num_fmt_ok += 1
+    if bslash != 0
+      unescape_name unesc_buf fn_p fn_l
+      fn_p = bytes_ptr unesc_buf
+      fn_l = bytes_len unesc_buf
+    end
+
+    if cfg.ignore_missing != 0 && (path_stat fn_p fn_l) == -1
+      continue
+    end
+
+    rc = verify_entry cfg line_algo line_mode sum_p sum_l fn_p fn_l
+    if rc == 0
+      num_ok += 1
+    elif rc == 1
+      err = 1
+      match_errs += 1
+    else
+      err = 1
+      read_errs += 1
+    end
   end
-  if valid_lines == 0
-    io_write 2 "ultrashasum: "
+
+  flush_out cfg
+  if num_fmt_ok == 0
+    io_write 2 "shasum: "
     io_write 2 label_p label_l
-    io_write 2 ": no properly formatted SHA-256 checksum lines found\n"
-    cfg.had_err = 1
-    RECORD_ERR
+    io_write 2 ": no properly formatted SHA checksum lines found\n"
+    err = 1
+  elif cfg.status == 0
+    if fmt_errs > 0
+      io_write 2 "shasum: WARNING: "
+      write_i64_stderr fmt_errs
+      if fmt_errs > 1
+        io_write 2 " lines are improperly formatted\n"
+      else
+        io_write 2 " line is improperly formatted\n"
+      end
+    end
+    if read_errs > 0
+      io_write 2 "shasum: WARNING: "
+      write_i64_stderr read_errs
+      if read_errs > 1
+        io_write 2 " listed files could not be read\n"
+      else
+        io_write 2 " listed file could not be read\n"
+      end
+    end
+    if match_errs > 0
+      io_write 2 "shasum: WARNING: "
+      write_i64_stderr match_errs
+      if match_errs > 1
+        io_write 2 " computed checksums did NOT match\n"
+      else
+        io_write 2 " computed checksum did NOT match\n"
+      end
+    end
+  end
+
+  if cfg.ignore_missing != 0 && num_ok == 0 && num_fmt_ok > 0
+    if cfg.status == 0
+      io_write 2 "shasum: "
+      io_write 2 label_p label_l
+      io_write 2 ": no file was verified\n"
+    end
+    err = 1
+  end
+
+  if err != 0
+    cfg.had_mismatch = 1
+    RECORD_MISMATCH
   end
   0
 
@@ -233,19 +630,18 @@ io check_file (cfg:ShaCfg, p, n)
   if (str_eq p n "-") != 0
     cb = io_read_all 0
     if cb == 0
-      io_write 2 "ultrashasum: -: Read error\n"
+      io_write 2 "shasum: standard input: Read error\n"
       cfg.had_err = 1
       RECORD_ERR
       return 0
     end
-    check_buf cfg cb "-" 1
+    check_buf cfg cb "standard input" 14
     return 0
   end
   cb = file_read p n
   if cb == 0
-    io_write 2 "ultrashasum: "
-    io_write 2 p n
-    io_write 2 ": No such file or directory\n"
+    flush_out cfg
+    write_open_err p n
     cfg.had_err = 1
     RECORD_ERR
     return 0
@@ -253,20 +649,69 @@ io check_file (cfg:ShaCfg, p, n)
   check_buf cfg cb p n
   0
 
+# Parse `-a` / `--algorithm` value.
+# Returns: valid algo id (1, 224, 256, 384, 512, 512224, 512256, 999=crc32),
+#          -1 if numeric but unrecognized, -2 if non-numeric.
+io parse_algo_val (vp, vl) -> i64
+  if vl <= 0
+    return -2
+  end
+  if (str_eq vp vl "crc32") != 0
+    return 999
+  end
+  # Check integer syntax (optional leading '+' or '-', digits)
+  k = 0
+  if (ptr_read_u8 vp 0) == '+' || (ptr_read_u8 vp 0) == '-'
+    k = 1
+  end
+  if k >= vl
+    return -2
+  end
+  for j k vl
+    c = ptr_read_u8 vp j
+    if c < '0' || c > '9'
+      return -2
+    end
+  end
+  v = parse_i64 vp vl
+  if v == 1 || v == 224 || v == 256 || v == 384 || v == 512 || v == 512224 || v == 512256
+    return v
+  end
+  -1
+
 io print_usage ()
-  io_write 2 "usage: ultrashasum [-a 256|crc32] [--crc32] [--hex] [-c|--check] [-r] [-q|--quiet] [file ...]\n"
+  io_write 1 "Usage: shasum [OPTION]... [FILE]...\nPrint or check SHA checksums.\nWith no FILE, or when FILE is -, read standard input.\n\n  -a, --algorithm   1 (default), 224, 256, 384, 512, 512224, 512256\n  -b, --binary      read in binary mode\n  -c, --check       read SHA sums from the FILEs and check them\n      --tag         create a BSD-style checksum\n  -t, --text        read in text mode (default)\n  -U, --UNIVERSAL   read in Universal Newlines mode\n                        produces same digest on Windows/Unix/Mac\n  -0, --01          read in BITS mode\n                        ASCII '0' interpreted as 0-bit,\n                        ASCII '1' interpreted as 1-bit,\n                        all other characters ignored\n  -z, --zero        end each output line with NUL, not newline,\n                        and disable file name escaping\n\nThe following five options are useful only when verifying checksums:\n      --ignore-missing  don't fail or report status for missing files\n  -q, --quiet           don't print OK for each successfully verified file\n  -s, --status          don't output anything, status code shows success\n      --strict          exit non-zero for improperly formatted checksum lines\n  -w, --warn            warn about improperly formatted checksum lines\n\n  -h, --help        display this help and exit\n  -v, --version     output version information and exit\n\nWhen verifying SHA-512/224 or SHA-512/256 checksums, indicate the\nalgorithm explicitly using the -a option, e.g.\n\n  shasum -a 512224 -c checksumfile\n\nThe sums are computed as described in FIPS PUB 180-4.  When checking,\nthe input should be a former output of this program.  The default\nmode is to print a line with checksum, a character indicating type\n(`*' for binary, ` ' for text, `U' for UNIVERSAL, `^' for BITS),\nand name for each FILE.  The line starts with a `\\' character if the\nFILE name contains either newlines or backslashes, which are then\nreplaced by the two-character sequences `\\n' and `\\\\' respectively.\n\nReport shasum bugs to mshelor@cpan.org\n"
+  0
+
+io fail_usage_end ()
+  io_write 2 "Type shasum -h for help\n"
   0
 
 io main ()
   cfg = alloc ShaCfg
   cfg.mode = 1
-  cfg.algo = 0
+  cfg.algo = 1
+  cfg.input_mode = 0
+  cfg.tag = 0
+  cfg.zero = 0
   cfg.crc_hex = 0
   cfg.recursive = 0
   cfg.quiet = 0
+  cfg.status = 0
+  cfg.warn = 0
+  cfg.strict = 0
+  cfg.ignore_missing = 0
   cfg.had_err = 0
   cfg.had_mismatch = 0
   cfg.out = bytes_new 4096
+
+  opt_binary = 0
+  opt_text = 0
+  opt_universal = 0
+  opt_bits = 0
+  opt_help = 0
+  opt_version = 0
+  algo_err = 0
 
   argc = arg_count
   file_ptrs = vec_new 16
@@ -281,50 +726,159 @@ io main ()
     if end_opts == 0 && al >= 2 && (ptr_read_u8 ap 0) == '-'
       if (str_eq ap al "--") != 0
         end_opts = 1
-      elif (str_eq ap al "-a") != 0
-        if i + 1 >= argc
-          io_write 2 "ultrashasum: option '-a' requires an argument\n"
-          parse_err = 1
-          break
-        end
-        i += 1
-        vp = arg_ptr i
-        vl = arg_len i
-        if (str_eq vp vl "256") != 0
-          cfg.algo = 0
-        elif (str_eq vp vl "crc32") != 0
-          cfg.algo = 1
+      elif (ptr_read_u8 ap 1) == '-'
+        # Long options
+        if (str_eq ap al "--binary") != 0
+          opt_binary = 1
+        elif (str_eq ap al "--text") != 0
+          opt_text = 1
+        elif (str_eq ap al "--UNIVERSAL") != 0
+          opt_universal = 1
+        elif (str_eq ap al "--01") != 0
+          opt_bits = 1
+        elif (str_eq ap al "--check") != 0
+          cfg.mode = 2
+        elif (str_eq ap al "--tag") != 0
+          cfg.tag = 1
+        elif (str_eq ap al "--zero") != 0
+          cfg.zero = 1
+        elif (str_eq ap al "--ignore-missing") != 0
+          cfg.ignore_missing = 1
+        elif (str_eq ap al "--quiet") != 0
+          cfg.quiet = 1
+        elif (str_eq ap al "--status") != 0
+          cfg.status = 1
+        elif (str_eq ap al "--strict") != 0
+          cfg.strict = 1
+        elif (str_eq ap al "--warn") != 0
+          cfg.warn = 1
+        elif (str_eq ap al "--help") != 0
+          opt_help = 1
+        elif (str_eq ap al "--version") != 0
+          opt_version = 1
+        elif (str_eq ap al "--crc32") != 0
+          cfg.algo = 999
+        elif (str_eq ap al "--hex") != 0
+          cfg.crc_hex = 1
+        elif (str_eq ap al "--recursive") != 0
+          cfg.recursive = 1
+        elif (str_eq ap al "--algorithm") != 0
+          if i + 1 >= argc
+            io_write 2 "Option algorithm requires an argument\n"
+            parse_err = 1
+            break
+          end
+          i += 1
+          vp = arg_ptr i
+          vl = arg_len i
+          av = parse_algo_val vp vl
+          if av == -2
+            io_write 2 "Value \""
+            io_write 2 vp vl
+            io_write 2 "\" invalid for option algorithm (number expected)\n"
+            parse_err = 1
+            break
+          elif av == -1
+            algo_err = 1
+          else
+            cfg.algo = av
+            algo_err = 0
+          end
+        elif al >= 12 && (mem_eq ap "--algorithm=" 12) != 0
+          vp = ap + 12
+          vl = al - 12
+          av = parse_algo_val vp vl
+          if av == -2
+            io_write 2 "Value \""
+            io_write 2 vp vl
+            io_write 2 "\" invalid for option algorithm (number expected)\n"
+            parse_err = 1
+            break
+          elif av == -1
+            algo_err = 1
+          else
+            cfg.algo = av
+            algo_err = 0
+          end
         else
-          io_write 2 "ultrashasum: unsupported algorithm: "
-          io_write 2 vp vl
+          io_write 2 "Unknown option: "
+          io_write 2 (ap + 2) (al - 2)
           io_write 2 "\n"
           parse_err = 1
           break
         end
-      elif (str_eq ap al "-a256") != 0 || (str_eq ap al "--algorithm=256") != 0
-        cfg.algo = 0
-      elif (str_eq ap al "--crc32") != 0 || (str_eq ap al "-acrc32") != 0 || (str_eq ap al "--algorithm=crc32") != 0
-        cfg.algo = 1
-      elif (str_eq ap al "--hex") != 0
-        cfg.crc_hex = 1
-      elif (str_eq ap al "-c") != 0 || (str_eq ap al "--check") != 0
-        cfg.mode = 2
-      elif (str_eq ap al "-r") != 0 || (str_eq ap al "-R") != 0 || (str_eq ap al "--recursive") != 0
-        cfg.recursive = 1
-      elif (str_eq ap al "-q") != 0 || (str_eq ap al "--quiet") != 0
-        cfg.quiet = 1
-      elif (str_eq ap al "-b") != 0 || (str_eq ap al "--binary") != 0 || (str_eq ap al "-t") != 0 || (str_eq ap al "--text") != 0
-        # Accepted for shasum CLI compatibility
-        end_opts = end_opts
-      elif (str_eq ap al "-h") != 0 || (str_eq ap al "--help") != 0
-        print_usage
-        exit 0
       else
-        io_write 2 "ultrashasum: unknown option: "
-        io_write 2 ap al
-        io_write 2 "\n"
-        parse_err = 1
-        break
+        # Short options (with bundling, e.g. `-ba256`, `-cq`, `-cs`, `-cw`)
+        k = 1
+        while k < al
+          ch = ptr_read_u8 ap k
+          if ch == 'b'
+            opt_binary = 1
+          elif ch == 't'
+            opt_text = 1
+          elif ch == 'U'
+            opt_universal = 1
+          elif ch == '0'
+            opt_bits = 1
+          elif ch == 'c'
+            cfg.mode = 2
+          elif ch == 'z'
+            cfg.zero = 1
+          elif ch == 'q'
+            cfg.quiet = 1
+          elif ch == 's'
+            cfg.status = 1
+          elif ch == 'w'
+            cfg.warn = 1
+          elif ch == 'h'
+            opt_help = 1
+          elif ch == 'v'
+            opt_version = 1
+          elif ch == 'r' || ch == 'R'
+            cfg.recursive = 1
+          elif ch == 'a'
+            vp = 0
+            vl = 0
+            if k + 1 < al
+              vp = ap + k + 1
+              vl = al - (k + 1)
+              k = al
+            else
+              if i + 1 >= argc
+                io_write 2 "Option a requires an argument\n"
+                parse_err = 1
+                break
+              end
+              i += 1
+              vp = arg_ptr i
+              vl = arg_len i
+            end
+            av = parse_algo_val vp vl
+            if av == -2
+              io_write 2 "Value \""
+              io_write 2 vp vl
+              io_write 2 "\" invalid for option a (number expected)\n"
+              parse_err = 1
+              break
+            elif av == -1
+              algo_err = 1
+            else
+              cfg.algo = av
+              algo_err = 0
+            end
+            break
+          else
+            io_write 2 "Unknown option: "
+            io_write 2 (ap + k) 1
+            io_write 2 "\n"
+            parse_err = 1
+            break
+          end
+          k += 1
+        end
+        if parse_err != 0
+          break
+        end
       end
     else
       vec_push file_ptrs ap
@@ -333,14 +887,129 @@ io main ()
     i += 1
   end
 
-  START cfg.mode
   if parse_err != 0
+    fail_usage_end
+    START cfg.mode
     cfg.had_err = 1
     RECORD_ERR
     FINISH
     exit (reg_get exit_code)
   end
 
+  if opt_help != 0
+    print_usage
+    exit 0
+  end
+
+  # Option validation matching `/usr/bin/shasum` exact order and wording
+  mode_cnt = opt_binary + opt_text + opt_universal + opt_bits
+  if mode_cnt > 1
+    io_write 2 "shasum: Ambiguous file mode\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if cfg.warn != 0 && cfg.mode != 2
+    io_write 2 "shasum: --warn option used only when verifying checksums\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if cfg.status != 0 && cfg.mode != 2
+    io_write 2 "shasum: --status option used only when verifying checksums\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if cfg.quiet != 0 && cfg.mode != 2
+    io_write 2 "shasum: --quiet option used only when verifying checksums\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if cfg.ignore_missing != 0 && cfg.mode != 2
+    io_write 2 "shasum: --ignore-missing option used only when verifying checksums\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if cfg.strict != 0 && cfg.mode != 2
+    io_write 2 "shasum: --strict option used only when verifying checksums\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if cfg.tag != 0 && opt_text != 0
+    io_write 2 "shasum: --tag does not support --text mode\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if cfg.tag != 0 && opt_universal != 0
+    io_write 2 "shasum: --tag does not support Universal Newlines mode\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if cfg.tag != 0 && opt_bits != 0
+    io_write 2 "shasum: --tag does not support BITS mode\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if algo_err != 0
+    io_write 2 "shasum: Unrecognized algorithm\n"
+    fail_usage_end
+    START cfg.mode
+    cfg.had_err = 1
+    RECORD_ERR
+    FINISH
+    exit (reg_get exit_code)
+  end
+
+  if opt_version != 0
+    io_write 1 "6.02\n"
+    exit 0
+  end
+
+  if opt_binary != 0
+    cfg.input_mode = 1
+  elif opt_universal != 0
+    cfg.input_mode = 2
+  elif opt_bits != 0
+    cfg.input_mode = 3
+  else
+    cfg.input_mode = 0
+  end
+
+  START cfg.mode
   nf = vec_len file_ptrs
   if cfg.mode == 2
     if nf == 0

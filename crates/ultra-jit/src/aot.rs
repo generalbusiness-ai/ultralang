@@ -1122,22 +1122,47 @@ fn define_aot_scalar_fn(
         b.switch_to_block(entry);
         b.seal_block(entry);
 
+        let mut const_ptrs: HashMap<String, ClVal> = HashMap::with_capacity(const_gvs.len());
+        let mut const_names: Vec<&String> = const_gvs.keys().collect();
+        const_names.sort();
+        for name in const_names {
+            let &(gv, _) = &const_gvs[name];
+            let base = b.ins().symbol_value(ptr_ty, gv);
+            const_ptrs.insert(name.clone(), base);
+        }
+
         let mut vals: Vec<ClVal> = b.block_params(entry).to_vec();
+        let mut val_bounds: Vec<Option<u64>> = vec![None; vals.len()];
         let resolve = |a: &Arg, vals: &[ClVal], b: &mut FunctionBuilder| match *a {
             Arg::Ref(i) => vals[i.0 as usize],
             Arg::Lit(c) => b.ins().iconst(types::I64, c),
         };
+        let resolve_bound = |a: &Arg, bounds: &[Option<u64>]| match *a {
+            Arg::Ref(i) => bounds[i.0 as usize],
+            Arg::Lit(c) if c >= 0 => Some((c as u64) + 1),
+            Arg::Lit(_) => None,
+        };
         for op in &cf.def.ops {
-            let v = match op {
-                Op::Id(a) => resolve(a, &vals, &mut b),
+            let (v, vb_opt) = match op {
+                Op::Id(a) => (resolve(a, &vals, &mut b), resolve_bound(a, &val_bounds)),
                 Op::Bin { op, a, b: b_arg } => {
                     let va = resolve(a, &vals, &mut b);
                     let vb = resolve(b_arg, &vals, &mut b);
-                    emit_cl_bin(&mut b, *op, va, vb)
+                    let b_lit = match *b_arg {
+                        Arg::Lit(c) => Some(c),
+                        Arg::Ref(_) => None,
+                    };
+                    let bnd = bin_upper_bound(
+                        *op,
+                        resolve_bound(a, &val_bounds),
+                        resolve_bound(b_arg, &val_bounds),
+                        b_lit,
+                    );
+                    (emit_cl_bin(&mut b, *op, va, vb), bnd)
                 }
                 Op::Un { op, a } => {
                     let va = resolve(a, &vals, &mut b);
-                    emit_cl_un(&mut b, *op, va)
+                    (emit_cl_un(&mut b, *op, va), None)
                 }
                 Op::Sel { cond, t, f } => {
                     let vc = resolve(cond, &vals, &mut b);
@@ -1145,25 +1170,41 @@ fn define_aot_scalar_fn(
                     let vf = resolve(f, &vals, &mut b);
                     let z = b.ins().iconst(types::I64, 0);
                     let nz = b.ins().icmp(IntCC::NotEqual, vc, z);
-                    b.ins().select(nz, vt, vf)
+                    let bnd = match (
+                        resolve_bound(t, &val_bounds),
+                        resolve_bound(f, &val_bounds),
+                    ) {
+                        (Some(kt), Some(kf)) => Some(kt.max(kf)),
+                        _ => None,
+                    };
+                    (b.ins().select(nz, vt, vf), bnd)
                 }
                 Op::Call { func, args } => {
                     let av: Vec<ClVal> = args.iter().map(|a| resolve(a, &vals, &mut b)).collect();
                     let inst = b.ins().call(fn_refs[func], &av);
-                    b.inst_results(inst)[0]
+                    (b.inst_results(inst)[0], None)
                 }
                 Op::ConstGet { name, idx } => {
                     let iv = resolve(idx, &vals, &mut b);
-                    let (gv, len) = const_gvs[name];
-                    emit_aot_const_get(&mut b, ptr_ty, gv, len, iv)
+                    let (_, len) = const_gvs[name];
+                    let base = const_ptrs[name];
+                    let proven = len > 0
+                        && resolve_bound(idx, &val_bounds).is_some_and(|k| k <= len as u64);
+                    let val = if proven {
+                        emit_aot_const_get_unchecked(&mut b, ptr_ty, base, iv)
+                    } else {
+                        emit_aot_const_get_ptr(&mut b, ptr_ty, base, len, iv)
+                    };
+                    (val, None)
                 }
                 Op::ConstLen { name } => {
                     let (_, len) = const_data_ids[name];
-                    b.ins().iconst(types::I64, len as i64)
+                    (b.ins().iconst(types::I64, len as i64), Some(len as u64 + 1))
                 }
                 _ => return Err(EvalError::Jit("non-scalar op in AOT fn".into())),
             };
             vals.push(v);
+            val_bounds.push(vb_opt);
         }
         let ret = vals
             .last()
@@ -1179,23 +1220,289 @@ fn define_aot_scalar_fn(
     Ok(())
 }
 
-fn emit_aot_const_get(
+/// Computes a sound exclusive upper bound `K` (`0 <= result < K <= i64::MAX as u64 + 1`)
+/// for a binary integer op given optional bounds on its operands.
+fn bin_upper_bound(
+    op: BinOp,
+    a_bound: Option<u64>,
+    b_bound: Option<u64>,
+    b_lit: Option<i64>,
+) -> Option<u64> {
+    const MAX_I64_U: u64 = i64::MAX as u64;
+    match op {
+        BinOp::And => match (a_bound, b_bound) {
+            (Some(ka), Some(kb)) => Some(ka.min(kb)),
+            (Some(k), None) | (None, Some(k)) => Some(k),
+            (None, None) => None,
+        },
+        BinOp::Shr => {
+            if let (Some(ka), Some(sh)) = (a_bound, b_lit)
+                && (0..63).contains(&sh)
+            {
+                let max_a = ka - 1;
+                Some((max_a >> (sh as u32)) + 1)
+            } else {
+                None
+            }
+        }
+        BinOp::Shl => {
+            if let (Some(ka), Some(sh)) = (a_bound, b_lit)
+                && (0..63).contains(&sh)
+            {
+                let max_a = ka - 1;
+                if max_a <= (MAX_I64_U >> (sh as u32)) {
+                    Some((max_a << (sh as u32)) + 1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        BinOp::Or => {
+            if let (Some(ka), Some(kb)) = (a_bound, b_bound) {
+                let max_a = ka - 1;
+                let max_b = kb - 1;
+                let m = max_a | max_b;
+                let bit_bound = if m == 0 {
+                    0
+                } else {
+                    u64::MAX >> m.leading_zeros()
+                };
+                let max_v = max_a.saturating_add(max_b).min(bit_bound);
+                Some(max_v + 1)
+            } else {
+                None
+            }
+        }
+        BinOp::Xor => {
+            if let (Some(ka), Some(kb)) = (a_bound, b_bound) {
+                let max_a = ka - 1;
+                let max_b = kb - 1;
+                let m = max_a | max_b;
+                let bit_bound = if m == 0 {
+                    0
+                } else {
+                    u64::MAX >> m.leading_zeros()
+                };
+                Some(bit_bound + 1)
+            } else {
+                None
+            }
+        }
+        BinOp::Add => {
+            if let (Some(ka), Some(kb)) = (a_bound, b_bound)
+                && let Some(max_v) = (ka - 1).checked_add(kb - 1)
+                && max_v <= MAX_I64_U
+            {
+                Some(max_v + 1)
+            } else {
+                None
+            }
+        }
+        BinOp::Mod => {
+            if let Some(m) = b_lit
+                && m > 0
+            {
+                Some(m as u64)
+            } else {
+                None
+            }
+        }
+        BinOp::Rem => {
+            if let (Some(ka), Some(m)) = (a_bound, b_lit)
+                && m > 0
+            {
+                Some((m as u64).min(ka))
+            } else {
+                None
+            }
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some(2),
+        _ => None,
+    }
+}
+
+/// Unchecked single-load `const_get` using a function-entry hoisted `base` pointer when `idx`
+/// is statically proven `0 <= idx < K <= const_len` (compiles to one ARM64 `ldr xD, [xBase, xIdx, lsl #3]`).
+fn emit_aot_const_get_unchecked(
     b: &mut FunctionBuilder,
     ptr_ty: types::Type,
-    gv: GlobalValue,
+    base: ClVal,
+    idx: ClVal,
+) -> ClVal {
+    let byte_off = b.ins().ishl_imm_u(idx, 3);
+    let off_p = if ptr_ty == types::I64 {
+        byte_off
+    } else {
+        b.ins().ireduce(ptr_ty, byte_off)
+    };
+    let addr = b.ins().iadd(base, off_p);
+    b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0)
+}
+
+/// Bounds-clamped `const_get` using a function-entry hoisted `base` pointer.
+fn emit_aot_const_get_ptr(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    base: ClVal,
     len: usize,
     idx: ClVal,
 ) -> ClVal {
+    if len == 0 {
+        return b.ins().iconst(types::I64, 0);
+    }
     let zero = b.ins().iconst(types::I64, 0);
-    let max_i = b.ins().iconst(types::I64, len.saturating_sub(1) as i64);
+    let max_i = b.ins().iconst(types::I64, (len - 1) as i64);
     let lt0 = b.ins().icmp(IntCC::SignedLessThan, idx, zero);
     let c0 = b.ins().select(lt0, zero, idx);
     let gtmax = b.ins().icmp(IntCC::SignedGreaterThan, c0, max_i);
     let clamped = b.ins().select(gtmax, max_i, c0);
     let byte_off = b.ins().ishl_imm_u(clamped, 3);
-    let base = b.ins().symbol_value(ptr_ty, gv);
-    let addr = b.ins().iadd(base, byte_off);
-    b.ins().load(types::I64, MemFlagsData::new(), addr, 0)
+    let off_p = if ptr_ty == types::I64 {
+        byte_off
+    } else {
+        b.ins().ireduce(ptr_ty, byte_off)
+    };
+    let addr = b.ins().iadd(base, off_p);
+    b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0)
+}
+
+/// Emits 1–2 immediate integer stores writing `bytes` (`1 <= bytes.len() <= 16`) at `dst`
+/// with zero `.rodata` loads and zero C calls.
+fn emit_store_const_bytes(b: &mut FunctionBuilder, dst: ClVal, bytes: &[u8]) {
+    let mf = MemFlagsData::new();
+    let n = bytes.len();
+    debug_assert!((1..=16).contains(&n));
+    match n {
+        1 => {
+            let v = b.ins().iconst(types::I64, i64::from(bytes[0]));
+            b.ins().istore8(mf, v, dst, 0);
+        }
+        2 => {
+            let v = b
+                .ins()
+                .iconst(types::I64, i64::from(u16::from_ne_bytes([bytes[0], bytes[1]])));
+            b.ins().istore16(mf, v, dst, 0);
+        }
+        3 => {
+            let v0 = b
+                .ins()
+                .iconst(types::I64, i64::from(u16::from_ne_bytes([bytes[0], bytes[1]])));
+            let v1 = b.ins().iconst(types::I64, i64::from(bytes[2]));
+            b.ins().istore16(mf, v0, dst, 0);
+            b.ins().istore8(mf, v1, dst, 2);
+        }
+        4 => {
+            let w = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let v = b.ins().iconst(types::I64, i64::from(w));
+            b.ins().istore32(mf, v, dst, 0);
+        }
+        5 => {
+            let w0 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let v0 = b.ins().iconst(types::I64, i64::from(w0));
+            let v1 = b.ins().iconst(types::I64, i64::from(bytes[4]));
+            b.ins().istore32(mf, v0, dst, 0);
+            b.ins().istore8(mf, v1, dst, 4);
+        }
+        6 => {
+            let w0 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let w1 = u16::from_ne_bytes([bytes[4], bytes[5]]);
+            let v0 = b.ins().iconst(types::I64, i64::from(w0));
+            let v1 = b.ins().iconst(types::I64, i64::from(w1));
+            b.ins().istore32(mf, v0, dst, 0);
+            b.ins().istore16(mf, v1, dst, 4);
+        }
+        7 => {
+            let w0 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let w1 = u32::from_ne_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+            let v0 = b.ins().iconst(types::I64, i64::from(w0));
+            let v1 = b.ins().iconst(types::I64, i64::from(w1));
+            b.ins().istore32(mf, v0, dst, 0);
+            b.ins().istore32(mf, v1, dst, 3);
+        }
+        8 => {
+            let w = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let v = b.ins().iconst(types::I64, w as i64);
+            b.ins().store(mf, v, dst, 0);
+        }
+        9 => {
+            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let v0 = b.ins().iconst(types::I64, w0 as i64);
+            let v1 = b.ins().iconst(types::I64, i64::from(bytes[8]));
+            b.ins().store(mf, v0, dst, 0);
+            b.ins().istore8(mf, v1, dst, 8);
+        }
+        10 => {
+            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let w1 = u16::from_ne_bytes([bytes[8], bytes[9]]);
+            let v0 = b.ins().iconst(types::I64, w0 as i64);
+            let v1 = b.ins().iconst(types::I64, i64::from(w1));
+            b.ins().store(mf, v0, dst, 0);
+            b.ins().istore16(mf, v1, dst, 8);
+        }
+        11 | 12 => {
+            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let w1 = u32::from_ne_bytes([bytes[n - 4], bytes[n - 3], bytes[n - 2], bytes[n - 1]]);
+            let v0 = b.ins().iconst(types::I64, w0 as i64);
+            let v1 = b.ins().iconst(types::I64, i64::from(w1));
+            b.ins().store(mf, v0, dst, 0);
+            b.ins().istore32(mf, v1, dst, (n - 4) as i32);
+        }
+        13..=16 => {
+            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let w1 = u64::from_ne_bytes(bytes[n - 8..n].try_into().unwrap());
+            let v0 = b.ins().iconst(types::I64, w0 as i64);
+            let v1 = b.ins().iconst(types::I64, w1 as i64);
+            b.ins().store(mf, v0, dst, 0);
+            b.ins().store(mf, v1, dst, (n - 8) as i32);
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Emits 1–2 unaligned load+store pairs copying `n` bytes (`1 <= n <= 16`) from `src` to `dst`
+/// (all loads issued before stores for overlap safety and ILP).
+fn emit_copy_const_bytes(b: &mut FunctionBuilder, dst: ClVal, src: ClVal, n: usize) {
+    let mf = MemFlagsData::new();
+    debug_assert!((1..=16).contains(&n));
+    match n {
+        1 => {
+            let v = b.ins().load(types::I8, mf, src, 0);
+            b.ins().store(mf, v, dst, 0);
+        }
+        2 => {
+            let v = b.ins().load(types::I16, mf, src, 0);
+            b.ins().store(mf, v, dst, 0);
+        }
+        3 => {
+            let v0 = b.ins().load(types::I16, mf, src, 0);
+            let v1 = b.ins().load(types::I8, mf, src, 2);
+            b.ins().store(mf, v0, dst, 0);
+            b.ins().store(mf, v1, dst, 2);
+        }
+        4 => {
+            let v = b.ins().load(types::I32, mf, src, 0);
+            b.ins().store(mf, v, dst, 0);
+        }
+        5..=7 => {
+            let v0 = b.ins().load(types::I32, mf, src, 0);
+            let v1 = b.ins().load(types::I32, mf, src, (n - 4) as i32);
+            b.ins().store(mf, v0, dst, 0);
+            b.ins().store(mf, v1, dst, (n - 4) as i32);
+        }
+        8 => {
+            let v = b.ins().load(types::I64, mf, src, 0);
+            b.ins().store(mf, v, dst, 0);
+        }
+        9..=16 => {
+            let v0 = b.ins().load(types::I64, mf, src, 0);
+            let v1 = b.ins().load(types::I64, mf, src, (n - 8) as i32);
+            b.ins().store(mf, v0, dst, 0);
+            b.ins().store(mf, v1, dst, (n - 8) as i32);
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn stmts_may_resize_vec_var(
@@ -1470,8 +1777,9 @@ fn compute_fresh_handles(io_def: &IoDef) -> (HashSet<String>, HashSet<String>) {
     (bytes_cand, vec_cand)
 }
 
-/// Checks if `target` appears in `stmts` ONLY as the `buf` of `BytesPushU8` (when `is_bytes`)
-/// or `vec` of `VecPush` (when `!is_bytes`), returning the number of push sites if valid.
+/// Checks if `target` appears in `stmts` ONLY as the `buf` of `BytesPushU8` or constant-length
+/// `1..=16` `BytesPush` (when `is_bytes`), or `vec` of `VecPush` (when `!is_bytes`), returning
+/// the number of push sites if valid.
 fn count_exclusive_push_uses(stmts: &[IoStmt], target: &str, is_bytes: bool) -> Option<usize> {
     let mut count = 0usize;
     let mut ok = true;
@@ -1491,6 +1799,20 @@ fn count_exclusive_push_uses(stmts: &[IoStmt], target: &str, is_bytes: bool) -> 
                         *count += 1;
                     }
                     if let IoArg::Var(v) = byte
+                        && v == target
+                    {
+                        *ok = false;
+                    }
+                }
+                IoStmt::BytesPush { buf, ptr, len }
+                    if is_bytes && matches!(len, IoArg::Lit(n) if (1..=16).contains(n)) =>
+                {
+                    if let IoArg::Var(b) = buf
+                        && b == target
+                    {
+                        *count += 1;
+                    }
+                    if let IoArg::Var(v) = ptr
                         && v == target
                     {
                         *ok = false;
@@ -1656,6 +1978,13 @@ fn collect_non_fresh_push_aliases(
                     IoStmt::BytesPushU8 {
                         buf: IoArg::Var(b), ..
                     } if self.is_bytes && (b == self.target || self.fresh_same.contains(b)) => {}
+                    IoStmt::BytesPush {
+                        buf: IoArg::Var(b),
+                        len: IoArg::Lit(n),
+                        ..
+                    } if self.is_bytes
+                        && (1..=16).contains(n)
+                        && (b == self.target || self.fresh_same.contains(b)) => {}
                     IoStmt::VecPush {
                         vec: IoArg::Var(v), ..
                     } if !self.is_bytes && (v == self.target || self.fresh_same.contains(v)) => {}
@@ -1723,13 +2052,23 @@ fn collect_bytes_get_vars(stmts: &[IoStmt], out: &mut Vec<String>) {
     }
 }
 
-/// Collects distinct `bytes`/`vec` variable names pushed via `BytesPushU8`/`VecPush` in `stmts`.
+/// Collects distinct `bytes`/`vec` variable names pushed via `BytesPushU8`, constant-length
+/// `1..=16` `BytesPush`, or `VecPush` in `stmts`.
 fn collect_push_target_vars(stmts: &[IoStmt], is_bytes: bool, out: &mut Vec<String>) {
     for s in stmts {
         match s {
             IoStmt::BytesPushU8 {
                 buf: IoArg::Var(b), ..
             } if is_bytes => {
+                if !out.contains(b) {
+                    out.push(b.clone());
+                }
+            }
+            IoStmt::BytesPush {
+                buf: IoArg::Var(b),
+                len: IoArg::Lit(n),
+                ..
+            } if is_bytes && (1..=16).contains(n) => {
                 if !out.contains(b) {
                     out.push(b.clone());
                 }
@@ -1852,6 +2191,8 @@ struct AotIoCtx<'a, 'b> {
     promoted_push_bytes: HashMap<String, PromotedPush>,
     promoted_push_vec: HashMap<String, PromotedPush>,
     non_neg_vars: HashSet<String>,
+    /// Sound compile-time exclusive upper bounds: `name -> K` means `0 <= var < K <= i64::MAX + 1`.
+    var_upper_bound: HashMap<String, u64>,
     lt_cond_vars: HashMap<String, (String, String)>,
     arr_len_vars: HashMap<String, String>,
     proven_arr_bounds: HashSet<(String, String)>,
@@ -1867,6 +2208,8 @@ struct AotIoCtx<'a, 'b> {
     io_refs: HashMap<String, FuncRef>,
     tx_refs: HashMap<String, FuncRef>,
     const_gvs: HashMap<String, (GlobalValue, usize)>,
+    /// Function-entry hoisted base pointers for every referenced `const` table (zero `adrp+add` in loops).
+    const_ptrs: HashMap<String, ClVal>,
     str_gvs: HashMap<String, GlobalValue>,
 }
 
@@ -2124,6 +2467,17 @@ fn define_aot_io_fn(
 
         let (fresh_bytes_vars, fresh_vec_vars) = compute_fresh_handles(io_def);
 
+        // Hoist `const` table base pointers once in `entry` (sorted for deterministic builds)
+        // so every `const_get` inside loops reuses a single live register with zero `adrp+add`.
+        let mut const_ptrs: HashMap<String, ClVal> = HashMap::with_capacity(const_gvs.len());
+        let mut const_names: Vec<&String> = const_gvs.keys().collect();
+        const_names.sort();
+        for cname in const_names {
+            let &(gv, _) = &const_gvs[cname];
+            let base = b.ins().symbol_value(ptr_ty, gv);
+            const_ptrs.insert(cname.clone(), base);
+        }
+
         let mut ic = AotIoCtx {
             b: &mut b,
             ptr_ty,
@@ -2137,6 +2491,7 @@ fn define_aot_io_fn(
             promoted_push_bytes: HashMap::new(),
             promoted_push_vec: HashMap::new(),
             non_neg_vars: HashSet::new(),
+            var_upper_bound: HashMap::new(),
             lt_cond_vars: HashMap::new(),
             arr_len_vars: HashMap::new(),
             proven_arr_bounds: HashSet::new(),
@@ -2152,6 +2507,7 @@ fn define_aot_io_fn(
             io_refs,
             tx_refs,
             const_gvs,
+            const_ptrs,
             str_gvs,
         };
         let (last_val, terminated) = ic.emit_stmts(&io_def.body, None, None)?;
@@ -2855,6 +3211,37 @@ impl AotIoCtx<'_, '_> {
         }
     }
 
+    fn arg_upper_bound(&self, a: &IoArg) -> Option<u64> {
+        match a {
+            IoArg::Lit(c) if *c >= 0 => Some((*c as u64) + 1),
+            IoArg::Var(name) => self.var_upper_bound.get(name).copied(),
+            _ => None,
+        }
+    }
+
+    fn expr_upper_bound(&self, expr: &IoExpr) -> Option<u64> {
+        match expr {
+            IoExpr::BytesGet { .. } | IoExpr::PtrReadU8 { .. } | IoExpr::BufGetU8 { .. } => {
+                Some(256)
+            }
+            IoExpr::Val(arg) => self.arg_upper_bound(arg),
+            IoExpr::Bin { op, a, b } => {
+                let b_lit = match b {
+                    IoArg::Lit(c) => Some(*c),
+                    _ => None,
+                };
+                bin_upper_bound(*op, self.arg_upper_bound(a), self.arg_upper_bound(b), b_lit)
+            }
+            IoExpr::Sel { cond: _, t, f } => {
+                match (self.arg_upper_bound(t), self.arg_upper_bound(f)) {
+                    (Some(kt), Some(kf)) => Some(kt.max(kf)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn emit_stmts(
         &mut self,
         stmts: &[IoStmt],
@@ -2879,19 +3266,26 @@ impl AotIoCtx<'_, '_> {
                         _ => (self.eval_expr(expr)?, None, None),
                     };
                     self.b.def_var(self.vars[name], v);
-                    let expr_is_non_neg = match expr {
-                        IoExpr::Val(IoArg::Lit(c)) => *c >= 0,
-                        IoExpr::Val(IoArg::Var(src)) => self.non_neg_vars.contains(src),
-                        IoExpr::BytesLen { .. }
-                        | IoExpr::VecLen { .. }
-                        | IoExpr::ArrLen { .. }
-                        | IoExpr::MapLen { .. }
-                        | IoExpr::ConstLen { .. }
-                        | IoExpr::ArgCount
-                        | IoExpr::BytesGet { .. }
-                        | IoExpr::PtrReadU8 { .. } => true,
-                        _ => false,
-                    };
+                    let new_upper_bound = self.expr_upper_bound(expr);
+                    let expr_is_non_neg = new_upper_bound.is_some()
+                        || match expr {
+                            IoExpr::Val(IoArg::Lit(c)) => *c >= 0,
+                            IoExpr::Val(IoArg::Var(src)) => self.non_neg_vars.contains(src),
+                            IoExpr::BytesLen { .. }
+                            | IoExpr::VecLen { .. }
+                            | IoExpr::ArrLen { .. }
+                            | IoExpr::MapLen { .. }
+                            | IoExpr::ConstLen { .. }
+                            | IoExpr::ArgCount
+                            | IoExpr::BytesGet { .. }
+                            | IoExpr::PtrReadU8 { .. } => true,
+                            _ => false,
+                        };
+                    if let Some(k) = new_upper_bound {
+                        self.var_upper_bound.insert(name.clone(), k);
+                    } else {
+                        self.var_upper_bound.remove(name);
+                    }
                     if expr_is_non_neg {
                         self.non_neg_vars.insert(name.clone());
                     } else {
@@ -3016,10 +3410,24 @@ impl AotIoCtx<'_, '_> {
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::BytesPush { buf, ptr, len } => {
-                    let vb = self.eval_arg(buf);
-                    let vp = self.eval_arg(ptr);
-                    let vl = self.eval_arg(len);
-                    self.b.ins().call(self.rt_refs.bytes_push, &[vb, vp, vl]);
+                    if let IoArg::Lit(n) = *len
+                        && (1..=16).contains(&n)
+                    {
+                        let n = n as usize;
+                        if let IoArg::Var(b) = buf
+                            && let Some(&p) = self.promoted_push_bytes.get(b)
+                        {
+                            self.emit_promoted_bytes_push_const(p, ptr, n);
+                        } else {
+                            let vb = self.eval_arg(buf);
+                            self.emit_bytes_push_const_inline(vb, ptr, n);
+                        }
+                    } else {
+                        let vb = self.eval_arg(buf);
+                        let vp = self.eval_arg(ptr);
+                        let vl = self.eval_arg(len);
+                        self.b.ins().call(self.rt_refs.bytes_push, &[vb, vp, vl]);
+                    }
                     self.invalidate_bytes_len(buf);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
@@ -3235,6 +3643,7 @@ impl AotIoCtx<'_, '_> {
                     let saved_vec_len = self.vec_len_vars.clone();
                     let saved_bytes_len = self.bytes_len_vars.clone();
                     let saved_non_neg = self.non_neg_vars.clone();
+                    let saved_upper_bound = self.var_upper_bound.clone();
                     let saved_lt_cond = self.lt_cond_vars.clone();
                     let saved_proven_arr = self.proven_arr_bounds.clone();
                     let saved_proven_vec = self.proven_vec_bounds.clone();
@@ -3253,6 +3662,8 @@ impl AotIoCtx<'_, '_> {
                         std::mem::replace(&mut self.bytes_len_vars, saved_bytes_len);
                     let after_then_non_neg =
                         std::mem::replace(&mut self.non_neg_vars, saved_non_neg);
+                    let after_then_upper_bound =
+                        std::mem::replace(&mut self.var_upper_bound, saved_upper_bound);
                     let after_then_lt_cond =
                         std::mem::replace(&mut self.lt_cond_vars, saved_lt_cond);
                     let after_then_proven_arr =
@@ -3285,6 +3696,7 @@ impl AotIoCtx<'_, '_> {
                         self.vec_len_vars = after_then_vec_len;
                         self.bytes_len_vars = after_then_bytes_len;
                         self.non_neg_vars = after_then_non_neg;
+                        self.var_upper_bound = after_then_upper_bound;
                         self.lt_cond_vars = after_then_lt_cond;
                         self.proven_arr_bounds = after_then_proven_arr;
                         self.proven_vec_bounds = after_then_proven_vec;
@@ -3298,6 +3710,14 @@ impl AotIoCtx<'_, '_> {
                             .retain(|k, v| after_then_bytes_len.get(k) == Some(v));
                         self.non_neg_vars
                             .retain(|k| after_then_non_neg.contains(k));
+                        self.var_upper_bound.retain(|k, else_bound| {
+                            if let Some(&then_bound) = after_then_upper_bound.get(k) {
+                                *else_bound = (*else_bound).max(then_bound);
+                                true
+                            } else {
+                                false
+                            }
+                        });
                         self.lt_cond_vars
                             .retain(|k, v| after_then_lt_cond.get(k) == Some(v));
                         self.proven_arr_bounds
@@ -3467,12 +3887,15 @@ impl AotIoCtx<'_, '_> {
                                 self.non_neg_vars.retain(|v| {
                                     v == &idx_var || !crate::io_jit::stmt_list_mutates_var(body, v)
                                 });
+                                self.var_upper_bound
+                                    .retain(|v, _| !crate::io_jit::stmt_list_mutates_var(body, v));
 
                                 let post_arr_len = self.arr_len_vars.clone();
                                 let post_vec_len = self.vec_len_vars.clone();
                                 let post_bytes_len = self.bytes_len_vars.clone();
                                 let post_lt_cond = self.lt_cond_vars.clone();
                                 let post_non_neg = self.non_neg_vars.clone();
+                                let post_upper_bound = self.var_upper_bound.clone();
                                 let post_proven_arr = self.proven_arr_bounds.clone();
                                 let post_proven_vec = self.proven_vec_bounds.clone();
                                 let post_proven_bytes = self.proven_bytes_bounds.clone();
@@ -3634,6 +4057,7 @@ impl AotIoCtx<'_, '_> {
                                 self.bytes_len_vars = post_bytes_len;
                                 self.lt_cond_vars = post_lt_cond;
                                 self.non_neg_vars = post_non_neg;
+                                self.var_upper_bound = post_upper_bound;
                                 self.proven_arr_bounds = post_proven_arr;
                                 self.proven_vec_bounds = post_proven_vec;
                                 self.proven_bytes_bounds = post_proven_bytes;
@@ -3678,11 +4102,14 @@ impl AotIoCtx<'_, '_> {
                         });
                         self.non_neg_vars
                             .retain(|v| !crate::io_jit::stmt_list_mutates_var(body, v));
+                        self.var_upper_bound
+                            .retain(|v, _| !crate::io_jit::stmt_list_mutates_var(body, v));
                         let post_arr_len = self.arr_len_vars.clone();
                         let post_vec_len = self.vec_len_vars.clone();
                         let post_bytes_len = self.bytes_len_vars.clone();
                         let post_lt_cond = self.lt_cond_vars.clone();
                         let post_non_neg = self.non_neg_vars.clone();
+                        let post_upper_bound = self.var_upper_bound.clone();
                         let post_proven_arr = self.proven_arr_bounds.clone();
                         let post_proven_vec = self.proven_vec_bounds.clone();
                         let post_proven_bytes = self.proven_bytes_bounds.clone();
@@ -3714,6 +4141,7 @@ impl AotIoCtx<'_, '_> {
                         self.bytes_len_vars = post_bytes_len;
                         self.lt_cond_vars = post_lt_cond;
                         self.non_neg_vars = post_non_neg;
+                        self.var_upper_bound = post_upper_bound;
                         self.proven_arr_bounds = post_proven_arr;
                         self.proven_vec_bounds = post_proven_vec;
                         self.proven_bytes_bounds = post_proven_bytes;
@@ -3765,6 +4193,8 @@ impl AotIoCtx<'_, '_> {
                     });
                     self.non_neg_vars
                         .retain(|v| v == var || !crate::io_jit::stmt_list_mutates_var(body, v));
+                    self.var_upper_bound
+                        .retain(|v, _| v != var && !crate::io_jit::stmt_list_mutates_var(body, v));
                     if start_non_neg && !crate::io_jit::stmt_list_mutates_var(body, var) {
                         self.non_neg_vars.insert(var.clone());
                     } else {
@@ -3775,6 +4205,14 @@ impl AotIoCtx<'_, '_> {
                     let post_proven_bytes = self.proven_bytes_bounds.clone();
                     let post_lt_cond = self.lt_cond_vars.clone();
                     let post_non_neg = self.non_neg_vars.clone();
+                    let post_upper_bound = self.var_upper_bound.clone();
+                    if start_non_neg
+                        && !crate::io_jit::stmt_list_mutates_var(body, var)
+                        && let IoArg::Lit(end_c) = *end
+                        && end_c > 0
+                    {
+                        self.var_upper_bound.insert(var.clone(), end_c as u64);
+                    }
                     let proven_pair = if matches!(start, IoArg::Lit(0))
                         && !crate::io_jit::stmt_list_mutates_var(body, var)
                         && let IoArg::Var(end_var) = end
@@ -3951,6 +4389,7 @@ impl AotIoCtx<'_, '_> {
                     self.proven_bytes_bounds = post_proven_bytes;
                     self.lt_cond_vars = post_lt_cond;
                     self.non_neg_vars = post_non_neg;
+                    self.var_upper_bound = post_upper_bound;
                     self.arr_len_vars = post_arr_len;
                     self.vec_len_vars = post_vec_len;
                     self.bytes_len_vars = post_bytes_len;
@@ -4012,11 +4451,15 @@ impl AotIoCtx<'_, '_> {
                     self.non_neg_vars.retain(|v| {
                         v != id_var && !crate::io_jit::stmt_list_mutates_var(body, v)
                     });
+                    self.var_upper_bound.retain(|v, _| {
+                        v != id_var && !crate::io_jit::stmt_list_mutates_var(body, v)
+                    });
                     let post_arr_len = self.arr_len_vars.clone();
                     let post_vec_len = self.vec_len_vars.clone();
                     let post_bytes_len = self.bytes_len_vars.clone();
                     let post_lt_cond = self.lt_cond_vars.clone();
                     let post_non_neg = self.non_neg_vars.clone();
+                    let post_upper_bound = self.var_upper_bound.clone();
                     let post_proven_arr = self.proven_arr_bounds.clone();
                     let post_proven_vec = self.proven_vec_bounds.clone();
                     let post_proven_bytes = self.proven_bytes_bounds.clone();
@@ -4074,6 +4517,7 @@ impl AotIoCtx<'_, '_> {
                     self.bytes_len_vars = post_bytes_len;
                     self.lt_cond_vars = post_lt_cond;
                     self.non_neg_vars = post_non_neg;
+                    self.var_upper_bound = post_upper_bound;
                     self.proven_arr_bounds = post_proven_arr;
                     self.proven_vec_bounds = post_proven_vec;
                     self.proven_bytes_bounds = post_proven_bytes;
@@ -4139,8 +4583,10 @@ impl AotIoCtx<'_, '_> {
                     && cf.def.params.len() == av.len()
                     && is_inlineable_aot_fn(cf, self.checked)
                 {
+                    let arg_bounds: Vec<Option<u64>> =
+                        args.iter().map(|a| self.arg_upper_bound(a)).collect();
                     let mut budget = MAX_INLINE_FN_EXPANDED_OPS;
-                    self.emit_inline_fn_call(cf, av, 0, &mut budget)
+                    self.emit_inline_fn_call(cf, av, arg_bounds, 0, &mut budget)
                 } else {
                     let fref = self.fn_refs[func];
                     let inst = self.b.ins().call(fref, &av);
@@ -4286,8 +4732,15 @@ impl AotIoCtx<'_, '_> {
             }
             IoExpr::ConstGet { name, idx } => {
                 let iv = self.eval_arg(idx);
-                let (gv, len) = self.const_gvs[name];
-                Ok(emit_aot_const_get(self.b, self.ptr_ty, gv, len, iv))
+                let (_, len) = self.const_gvs[name];
+                let base = self.const_ptrs[name];
+                let proven_in_bounds =
+                    len > 0 && self.arg_upper_bound(idx).is_some_and(|k| k <= len as u64);
+                if proven_in_bounds {
+                    Ok(emit_aot_const_get_unchecked(self.b, self.ptr_ty, base, iv))
+                } else {
+                    Ok(emit_aot_const_get_ptr(self.b, self.ptr_ty, base, len, iv))
+                }
             }
             IoExpr::ConstLen { name } => {
                 let (_, len) = self
@@ -4360,8 +4813,7 @@ impl AotIoCtx<'_, '_> {
             IoExpr::MemCountClass { ptr, len, lut } => {
                 let vp = self.eval_arg(ptr);
                 let vl = self.eval_arg(len);
-                let (gv, _) = self.const_gvs[lut];
-                let vlp = self.b.ins().symbol_value(self.ptr_ty, gv);
+                let vlp = self.const_ptrs[lut];
                 let inst = self
                     .b
                     .ins()
@@ -4376,8 +4828,7 @@ impl AotIoCtx<'_, '_> {
             } => {
                 let vp = self.eval_arg(ptr);
                 let vl = self.eval_arg(len);
-                let (gv, _) = self.const_gvs[lut];
-                let vlp = self.b.ins().symbol_value(self.ptr_ty, gv);
+                let vlp = self.const_ptrs[lut];
                 let vin = self.eval_arg(init_in);
                 let inst = self
                     .b
@@ -4415,8 +4866,7 @@ impl AotIoCtx<'_, '_> {
             IoExpr::MemFindClass { ptr, len, lut } => {
                 let vp = self.eval_arg(ptr);
                 let vl = self.eval_arg(len);
-                let (gv, _) = self.const_gvs[lut];
-                let vlp = self.b.ins().symbol_value(self.ptr_ty, gv);
+                let vlp = self.const_ptrs[lut];
                 let inst = self
                     .b
                     .ins()
@@ -4878,18 +5328,30 @@ impl AotIoCtx<'_, '_> {
         &mut self,
         cf: &CheckedFn,
         arg_vals: Vec<ClVal>,
+        arg_bounds: Vec<Option<u64>>,
         depth: usize,
         remaining_ops: &mut usize,
     ) -> Result<ClVal, EvalError> {
         *remaining_ops = remaining_ops.saturating_sub(cf.def.ops.len());
         let mut vals: Vec<ClVal> = Vec::with_capacity(arg_vals.len() + cf.def.ops.len());
+        let mut val_bounds: Vec<Option<u64>> =
+            Vec::with_capacity(arg_vals.len() + cf.def.ops.len());
         vals.extend(arg_vals);
+        val_bounds.extend(arg_bounds);
+        let arg_bound = |a: &Arg, bounds: &[Option<u64>]| match *a {
+            Arg::Ref(i) => bounds[i.0 as usize],
+            Arg::Lit(c) if c >= 0 => Some((c as u64) + 1),
+            Arg::Lit(_) => None,
+        };
         for op in &cf.def.ops {
-            let v = match op {
-                Op::Id(a) => match *a {
-                    Arg::Ref(i) => vals[i.0 as usize],
-                    Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
-                },
+            let (v, bnd) = match op {
+                Op::Id(a) => (
+                    match *a {
+                        Arg::Ref(i) => vals[i.0 as usize],
+                        Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
+                    },
+                    arg_bound(a, &val_bounds),
+                ),
                 Op::Bin { op, a, b: b_arg } => {
                     let va = match *a {
                         Arg::Ref(i) => vals[i.0 as usize],
@@ -4899,14 +5361,24 @@ impl AotIoCtx<'_, '_> {
                         Arg::Ref(i) => vals[i.0 as usize],
                         Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
                     };
-                    emit_cl_bin(self.b, *op, va, vb)
+                    let b_lit = match *b_arg {
+                        Arg::Lit(c) => Some(c),
+                        Arg::Ref(_) => None,
+                    };
+                    let bnd = bin_upper_bound(
+                        *op,
+                        arg_bound(a, &val_bounds),
+                        arg_bound(b_arg, &val_bounds),
+                        b_lit,
+                    );
+                    (emit_cl_bin(self.b, *op, va, vb), bnd)
                 }
                 Op::Un { op, a } => {
                     let va = match *a {
                         Arg::Ref(i) => vals[i.0 as usize],
                         Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
                     };
-                    emit_cl_un(self.b, *op, va)
+                    (emit_cl_un(self.b, *op, va), None)
                 }
                 Op::Sel { cond, t, f } => {
                     let vc = match *cond {
@@ -4923,7 +5395,11 @@ impl AotIoCtx<'_, '_> {
                     };
                     let z = self.b.ins().iconst(types::I64, 0);
                     let nz = self.b.ins().icmp(IntCC::NotEqual, vc, z);
-                    self.b.ins().select(nz, vt, vf)
+                    let bnd = match (arg_bound(t, &val_bounds), arg_bound(f, &val_bounds)) {
+                        (Some(kt), Some(kf)) => Some(kt.max(kf)),
+                        _ => None,
+                    };
+                    (self.b.ins().select(nz, vt, vf), bnd)
                 }
                 Op::Call { func, args } => {
                     let av: Vec<ClVal> = args
@@ -4933,33 +5409,48 @@ impl AotIoCtx<'_, '_> {
                             Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
                         })
                         .collect();
-                    if depth < MAX_INLINE_FN_DEPTH
+                    let val = if depth < MAX_INLINE_FN_DEPTH
                         && let Some(sub) = self.checked.get_fn(func)
                         && sub.def.params.len() == av.len()
                         && sub.def.ops.len() <= *remaining_ops
                         && is_inlineable_aot_fn(sub, self.checked)
                     {
-                        self.emit_inline_fn_call(sub, av, depth + 1, remaining_ops)?
+                        let ab: Vec<Option<u64>> =
+                            args.iter().map(|a| arg_bound(a, &val_bounds)).collect();
+                        self.emit_inline_fn_call(sub, av, ab, depth + 1, remaining_ops)?
                     } else {
                         let inst = self.b.ins().call(self.fn_refs[func], &av);
                         self.b.inst_results(inst)[0]
-                    }
+                    };
+                    (val, None)
                 }
                 Op::ConstGet { name, idx } => {
                     let iv = match *idx {
                         Arg::Ref(i) => vals[i.0 as usize],
                         Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
                     };
-                    let (gv, len) = self.const_gvs[name];
-                    emit_aot_const_get(self.b, self.ptr_ty, gv, len, iv)
+                    let (_, len) = self.const_gvs[name];
+                    let base = self.const_ptrs[name];
+                    let proven = len > 0
+                        && arg_bound(idx, &val_bounds).is_some_and(|k| k <= len as u64);
+                    let val = if proven {
+                        emit_aot_const_get_unchecked(self.b, self.ptr_ty, base, iv)
+                    } else {
+                        emit_aot_const_get_ptr(self.b, self.ptr_ty, base, len, iv)
+                    };
+                    (val, None)
                 }
                 Op::ConstLen { name } => {
                     let (_, len) = self.const_gvs[name];
-                    self.b.ins().iconst(types::I64, len as i64)
+                    (
+                        self.b.ins().iconst(types::I64, len as i64),
+                        Some(len as u64 + 1),
+                    )
                 }
                 _ => return Err(EvalError::Jit("non-scalar op in inline AOT fn".into())),
             };
             vals.push(v);
+            val_bounds.push(bnd);
         }
         Ok(vals
             .last()
@@ -5916,6 +6407,108 @@ impl AotIoCtx<'_, '_> {
         }
     }
 
+    /// Loop-promoted constant-length `bytes_push(h, ptr, n)` (`1 <= n <= 16`):
+    /// - For `IoArg::Str(s)` with `s.len() >= n`: packs constant bytes into 1–2 immediate integer
+    ///   stores directly at `data + len` (zero `.rodata` load, zero `adrp+add`, zero C call!).
+    /// - For general `ptr`: copies `n` bytes via 1–2 unaligned load+store pairs (branching to cold
+    ///   fallback if `len + n > cap_eff` or `ptr == 0`).
+    fn emit_promoted_bytes_push_const(&mut self, p: PromotedPush, ptr: &IoArg, n: usize) {
+        let mf = MemFlagsData::new();
+        let const_bytes: Option<&[u8]> = match ptr {
+            IoArg::Str(s) if s.len() >= n => Some(&s.as_bytes()[..n]),
+            _ => None,
+        };
+        let rt_ptr = if const_bytes.is_none() {
+            Some(self.eval_arg(ptr))
+        } else {
+            None
+        };
+
+        let len = self.b.use_var(p.len_var);
+        let cap = self.b.use_var(p.cap_var);
+        let new_len = self.b.ins().iadd_imm_s(len, n as i64);
+        let full = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, new_len, cap);
+        let need_slow = if let Some(vp) = rt_ptr {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            let ptr_null = self.b.ins().icmp(IntCC::Equal, vp, zero);
+            self.b.ins().bor(full, ptr_null)
+        } else {
+            full
+        };
+        let fast_blk = self.new_block();
+        let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
+        let join = self.new_block();
+        self.b.ins().brif(need_slow, slow_blk, &[], fast_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        self.b.seal_block(fast_blk);
+        let data = self.b.use_var(p.data_var);
+        let off_p = if self.ptr_ty == types::I64 {
+            len
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, len)
+        };
+        let dst = self.b.ins().iadd(data, off_p);
+        if let Some(bytes) = const_bytes {
+            emit_store_const_bytes(self.b, dst, bytes);
+        } else {
+            let vp = rt_ptr.unwrap();
+            let src = if self.ptr_ty == types::I64 {
+                vp
+            } else {
+                self.b.ins().ireduce(self.ptr_ty, vp)
+            };
+            emit_copy_const_bytes(self.b, dst, src, n);
+        }
+        self.b.def_var(p.len_var, new_len);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        let h = self.b.use_var(p.handle_var);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let can_grow = if let Some(vp) = rt_ptr {
+            let h_ok = self.b.ins().icmp(IntCC::NotEqual, h, zero);
+            let p_ok = self.b.ins().icmp(IntCC::NotEqual, vp, zero);
+            self.b.ins().band(h_ok, p_ok)
+        } else {
+            self.b.ins().icmp(IntCC::NotEqual, h, zero)
+        };
+        let grow_blk = self.b.create_block();
+        self.b.set_cold_block(grow_blk);
+        self.b.ins().brif(can_grow, grow_blk, &[], join, &[]);
+
+        self.b.switch_to_block(grow_blk);
+        self.b.seal_block(grow_blk);
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        self.b.ins().store(mf, len, hp, 8);
+        let vp = rt_ptr.unwrap_or_else(|| self.eval_arg(ptr));
+        let vl = self.b.ins().iconst(types::I64, n as i64);
+        self.b.ins().call(self.rt_refs.bytes_push, &[h, vp, vl]);
+        let r_data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
+        let r_len = self.b.ins().load(types::I64, mf, hp, 8);
+        let raw_cap = self.b.ins().load(types::I64, mf, hp, 16);
+        let r_cap = match p.no_alias_ok {
+            Some(ok) => self.b.ins().select(ok, raw_cap, zero),
+            None => raw_cap,
+        };
+        self.b.def_var(p.data_var, r_data);
+        self.b.def_var(p.len_var, r_len);
+        self.b.def_var(p.cap_var, r_cap);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+    }
+
     /// Loop-promoted `bytes_push_u8(h, byte)`: 4-instruction register fast path (`cmp len, cap;
     /// b.hs slow; strb; add len, 1`) with cold out-of-line grow/mmap/null fallback.
     fn emit_promoted_bytes_push_u8(&mut self, p: PromotedPush, byte: ClVal) {
@@ -6155,6 +6748,94 @@ impl AotIoCtx<'_, '_> {
         self.b.switch_to_block(st_blk);
         self.b.seal_block(st_blk);
         self.b.ins().store(mf, clamped, hp, 8);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+    }
+
+    /// Inline fast-path constant-length `bytes_push(h, ptr, n)` (`1 <= n <= 16`):
+    /// straight-line fallthrough when `!is_mmap && len + n <= cap` (with immediate packed stores
+    /// for `IoArg::Str` literals and 1–2 unaligned load+store copies for runtime pointers);
+    /// cold slow path calls `__ultra_bytes_push`.
+    fn emit_bytes_push_const_inline(&mut self, h: ClVal, ptr: &IoArg, n: usize) {
+        let mf = MemFlagsData::new();
+        let const_bytes: Option<&[u8]> = match ptr {
+            IoArg::Str(s) if s.len() >= n => Some(&s.as_bytes()[..n]),
+            _ => None,
+        };
+        let rt_ptr = if const_bytes.is_none() {
+            Some(self.eval_arg(ptr))
+        } else {
+            None
+        };
+
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let skip = if let Some(vp) = rt_ptr {
+            let h_null = self.b.ins().icmp(IntCC::Equal, h, zero);
+            let p_null = self.b.ins().icmp(IntCC::Equal, vp, zero);
+            self.b.ins().bor(h_null, p_null)
+        } else {
+            self.b.ins().icmp(IntCC::Equal, h, zero)
+        };
+        let chk_blk = self.new_block();
+        let mmap_blk = self.new_block();
+        let fast_blk = self.new_block();
+        let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
+        let join = self.new_block();
+        self.b.ins().brif(skip, join, &[], chk_blk, &[]);
+
+        self.b.switch_to_block(chk_blk);
+        self.b.seal_block(chk_blk);
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        let len = self.b.ins().load(types::I64, mf, hp, 8);
+        let cap = self.b.ins().load(types::I64, mf, hp, 16);
+        let new_len = self.b.ins().iadd_imm_s(len, n as i64);
+        let full = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, new_len, cap);
+        self.b.ins().brif(full, slow_blk, &[], mmap_blk, &[]);
+
+        self.b.switch_to_block(mmap_blk);
+        self.b.seal_block(mmap_blk);
+        let is_mmap = self.b.ins().uload8(types::I64, mf, hp, 24);
+        let ro = self.b.ins().icmp(IntCC::NotEqual, is_mmap, zero);
+        self.b.ins().brif(ro, slow_blk, &[], fast_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        self.b.seal_block(fast_blk);
+        let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
+        let off_p = if self.ptr_ty == types::I64 {
+            len
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, len)
+        };
+        let dst = self.b.ins().iadd(data, off_p);
+        if let Some(bytes) = const_bytes {
+            emit_store_const_bytes(self.b, dst, bytes);
+        } else {
+            let vp = rt_ptr.unwrap();
+            let src = if self.ptr_ty == types::I64 {
+                vp
+            } else {
+                self.b.ins().ireduce(self.ptr_ty, vp)
+            };
+            emit_copy_const_bytes(self.b, dst, src, n);
+        }
+        self.b.ins().store(mf, new_len, hp, 8);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        let vp = rt_ptr.unwrap_or_else(|| self.eval_arg(ptr));
+        let vl = self.b.ins().iconst(types::I64, n as i64);
+        self.b.ins().call(self.rt_refs.bytes_push, &[h, vp, vl]);
         self.b.ins().jump(join, &[]);
 
         self.b.switch_to_block(join);
@@ -13360,5 +14041,529 @@ io main ()
             got, expected,
             "AOT inline/promoted push+clear must match JIT bit-for-bit"
         );
+    }
+
+    #[test]
+    fn aot_const_get_range_bce_hoisted_base_and_sound_invalidation() {
+        // 1. Direct unit checks on `bin_upper_bound` algebra & overflow guards.
+        assert_eq!(bin_upper_bound(BinOp::And, None, Some(64), Some(63)), Some(64));
+        assert_eq!(bin_upper_bound(BinOp::And, Some(64), None, None), Some(64));
+        assert_eq!(bin_upper_bound(BinOp::And, Some(256), Some(16), Some(15)), Some(16));
+        assert_eq!(bin_upper_bound(BinOp::Shr, Some(256), Some(3), Some(2)), Some(64));
+        assert_eq!(bin_upper_bound(BinOp::Shr, None, Some(3), Some(2)), None);
+        assert_eq!(bin_upper_bound(BinOp::Shl, Some(4), Some(5), Some(4)), Some(49));
+        assert_eq!(bin_upper_bound(BinOp::Or, Some(49), Some(16), None), Some(64));
+        assert_eq!(bin_upper_bound(BinOp::Or, Some(61), Some(4), None), Some(64));
+        assert_eq!(bin_upper_bound(BinOp::Or, Some(5), Some(5), None), Some(8));
+        assert_eq!(bin_upper_bound(BinOp::Mod, None, Some(65), Some(64)), Some(64));
+        assert_eq!(bin_upper_bound(BinOp::Rem, Some(256), Some(65), Some(64)), Some(64));
+        assert_eq!(bin_upper_bound(BinOp::Rem, None, Some(65), Some(64)), None);
+        assert_eq!(bin_upper_bound(BinOp::Shl, Some(1u64 << 60), Some(11), Some(10)), None);
+
+        // 2. End-to-end native AOT test covering proven BCE lookups, hoisted const bases,
+        // `If`/`Else` merges, loop-mutation invalidation, inlined `fn` const_get, and OOB safety.
+        let tbl64: String = (0..64)
+            .map(|i| ((i * 13 + 7) % 97 + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tbl256: String = (0..256)
+            .map(|i| ((i * 31 + 17) % 251 + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let src = format!(
+            r#"
+const T64 = [{tbl64}]
+const T256 = [{tbl256}]
+
+fn lut64_fn (x:i64) -> i64
+  m = and x 63
+  const_get T64 m
+
+fn lut64_raw_fn (x:i64) -> i64
+  const_get T64 x
+
+io bce_bytes_and_ptr ()
+  b = bytes_new 256
+  for i in 0..256
+    bytes_push_u8 b i
+  end
+  n = bytes_len b
+  p = bytes_ptr b
+  s1 = 0
+  for i in 0..n
+    c = b[i]
+    s1 = s1 + (const_get T256 c)
+  end
+  s2 = 0
+  for i in 0..n
+    c = ptr_read_u8 p i
+    s2 = s2 + (const_get T256 c)
+  end
+  # Base64-style 6-bit index expressions: shr, bitand, shl+or
+  s3 = 0
+  i = 0
+  while i + 3 <= n
+    x0 = b[i]
+    x1 = b[i + 1]
+    x2 = b[i + 2]
+    k0 = x0 >> 2
+    k1 = ((x0 & 3) << 4) | ((x1 >> 4) & 15)
+    k2 = ((x1 & 15) << 2) | (x2 >> 6)
+    k3 = 63 & x2
+    s3 = s3 + (const_get T64 k0) + (const_get T64 k1) + (const_get T64 k2) + (const_get T64 k3)
+    i += 3
+  end
+  s1 * 1000000 + s2 * 1000 + (s3 & 1023)
+
+io branch_and_loop_invalidation (flag, neg_val, big_val)
+  # Both branches bounded -> merge keeps max(16, 64) = 64 <= 64 (still BCE!)
+  idx = 0
+  if flag != 0
+    idx = neg_val & 15
+  else
+    idx = big_val & 63
+  end
+  v_both = const_get T64 idx
+
+  # One branch unbounded -> merge MUST drop bound and clamp safely at runtime!
+  u = 5
+  if flag != 0
+    u = neg_val
+  else
+    u = big_val & 31
+  end
+  v_unb_neg = const_get T64 u
+
+  u2 = 5
+  if flag == 0
+    u2 = big_val
+  end
+  v_unb_big = const_get T64 u2
+
+  # Loop-mutated variable starts at 0 (bounded!) before loop, then goes negative & > 63 inside loop:
+  # pre-loop bound MUST be invalidated so runtime clamping protects every iteration!
+  k = 0
+  lacc = 0
+  for step in 0..10
+    if step == 3
+      k = -50
+    elif step == 6
+      k = 999
+    else
+      k = step * 7
+    end
+    lacc = lacc + (const_get T64 k)
+  end
+
+  # Literal in-bounds & out-of-bounds + inlined fn bounded & OOB
+  lit_ok = const_get T64 0
+  lit_hi = const_get T64 63
+  lit_lo_oob = const_get T64 -7
+  lit_hi_oob = const_get T64 500
+  fn_ok = lut64_fn -12345
+  fn_oob_lo = lut64_raw_fn -99
+  fn_oob_hi = lut64_raw_fn 777
+
+  v_both + v_unb_neg * 100 + v_unb_big * 10000 + lacc + lit_ok + lit_hi + lit_lo_oob + lit_hi_oob + fn_ok + fn_oob_lo + fn_oob_hi
+
+io main ()
+  out = bytes_new 256
+  bytes_push_i64 out (bce_bytes_and_ptr); bytes_push_u8 out 10
+  bytes_push_i64 out (branch_and_loop_invalidation 1 -17 1000); bytes_push_u8 out 10
+  bytes_push_i64 out (branch_and_loop_invalidation 0 -17 1000); bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  0
+"#
+        );
+
+        let m = ultra_ir::parse_module(&src).expect("parse module");
+        let checked = ultra_check::check_module(m).expect("check module");
+
+        let t64: Vec<i64> = (0..64).map(|i| (i * 13 + 7) % 97 + 1).collect();
+        let t256: Vec<i64> = (0..256).map(|i| (i * 31 + 17) % 251 + 1).collect();
+        let get64 = |i: i64| t64[i.clamp(0, 63) as usize];
+
+        let s1: i64 = (0..256).map(|i| t256[i]).sum();
+        let s2 = s1;
+        let mut s3 = 0i64;
+        let mut i = 0usize;
+        while i + 3 <= 256 {
+            let (x0, x1, x2) = (i as i64, (i + 1) as i64, (i + 2) as i64);
+            s3 += get64(x0 >> 2)
+                + get64(((x0 & 3) << 4) | ((x1 >> 4) & 15))
+                + get64(((x1 & 15) << 2) | (x2 >> 6))
+                + get64(63 & x2);
+            i += 3;
+        }
+        let exp0 = s1 * 1_000_000 + s2 * 1_000 + (s3 & 1023);
+
+        let calc_branch = |flag: i64, neg_val: i64, big_val: i64| -> i64 {
+            let idx = if flag != 0 { neg_val & 15 } else { big_val & 63 };
+            let v_both = get64(idx);
+            let u = if flag != 0 { neg_val } else { big_val & 31 };
+            let v_unb_neg = get64(u);
+            let u2 = if flag == 0 { big_val } else { 5 };
+            let v_unb_big = get64(u2);
+            let mut lacc = 0i64;
+            for step in 0..10i64 {
+                let k = if step == 3 {
+                    -50
+                } else if step == 6 {
+                    999
+                } else {
+                    step * 7
+                };
+                lacc += get64(k);
+            }
+            v_both
+                + v_unb_neg * 100
+                + v_unb_big * 10000
+                + lacc
+                + get64(0)
+                + get64(63)
+                + get64(-7)
+                + get64(500)
+                + get64(-12345 & 63)
+                + get64(-99)
+                + get64(777)
+        };
+        let expected = vec![exp0, calc_branch(1, -17, 1000), calc_branch(0, -17, 1000)];
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v042_const_get_bce_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT executable");
+        let output = Command::new(&tmp).output().expect("run AOT executable");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "AOT binary failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let got: Vec<i64> = String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .lines()
+            .map(|l| l.parse::<i64>().expect("parse i64"))
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn aot_const_len_bytes_push_inline_promoted_all_lengths_and_edge_cases() {
+        // 1. Verify loop-promotion analysis accepts mixed `bytes_push_u8` + const `1..=16` `bytes_push`
+        //    and rejects non-const or `len > 16` `bytes_push` on the same target.
+        let analysis_src = r#"
+io ok_mixed ()
+  out = bytes_new 16
+  for i in 0..10
+    bytes_push_u8 out 65
+    bytes_push out ", " 2
+    bytes_push out "0123456789abcdef" 16
+  end
+  bytes_len out
+
+io bad_len17 ()
+  out = bytes_new 16
+  for i in 0..10
+    bytes_push_u8 out 65
+    bytes_push out "0123456789abcdefg" 17
+  end
+  bytes_len out
+
+io main ()
+  (ok_mixed) + (bad_len17)
+"#;
+        let analysis_ios = parse_ios(analysis_src);
+        let ok_loop = match &analysis_ios[0].body[1] {
+            IoStmt::ForRange { body, .. } => body,
+            other => panic!("expected ForRange, got {other:?}"),
+        };
+        assert_eq!(
+            count_exclusive_push_uses(ok_loop, "out", true),
+            Some(3),
+            "mixed bytes_push_u8 + const 1..=16 bytes_push must be loop-promotable"
+        );
+        let bad_loop = match &analysis_ios[1].body[1] {
+            IoStmt::ForRange { body, .. } => body,
+            other => panic!("expected ForRange, got {other:?}"),
+        };
+        assert_eq!(
+            count_exclusive_push_uses(bad_loop, "out", true),
+            None,
+            "bytes_push with len=17 must disqualify loop promotion"
+        );
+
+        // 2. End-to-end native AOT test exercising all lengths n=1,2,3,4,5,7,8,9,12,16 (Str & ptr),
+        //    realloc growth boundaries, NULL h, NULL ptr, read-only mmap (including NULL ptr then
+        //    valid ptr inside a promoted loop!), mixed promoted loops with bytes_push_u8,
+        //    break/early-return, and non-fresh handle aliasing.
+        let mmap_path = std::env::temp_dir().join(format!(
+            "ultra_v042_mmap_const_push_{}.bin",
+            std::process::id()
+        ));
+        let fixture: Vec<u8> = (0..80_000usize).map(|i| ((i * 19 + 5) & 255) as u8).collect();
+        std::fs::write(&mmap_path, &fixture).expect("write mmap fixture");
+        let mmap_path_str = mmap_path.to_str().unwrap().replace('\\', "\\\\");
+
+        let src = format!(
+            r#"
+io all_const_str_inline ()
+  out = bytes_new 0
+  bytes_push out "A" 1
+  bytes_push out "\r\n" 2
+  bytes_push out "xyz" 3
+  bytes_push out "null" 4
+  bytes_push out "hello" 5
+  bytes_push out "abcdefg" 7
+  bytes_push out "12345678" 8
+  bytes_push out "123456789" 9
+  bytes_push out "0123456789ab" 12
+  bytes_push out "0123456789abcdef" 16
+  bytes_push out "abcdefghij" 5
+  mem_crc32 (bytes_ptr out) (bytes_len out)
+
+io all_const_ptr_inline ()
+  src = bytes_new 64
+  bytes_push src "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" 62
+  p = bytes_ptr src
+  out = bytes_new 0
+  bytes_push out (p + 0) 1
+  bytes_push out (p + 1) 2
+  bytes_push out (p + 3) 3
+  bytes_push out (p + 5) 4
+  bytes_push out (p + 7) 5
+  bytes_push out (p + 9) 7
+  bytes_push out (p + 11) 8
+  bytes_push out (p + 13) 9
+  bytes_push out (p + 15) 12
+  bytes_push out (p + 17) 16
+  mem_crc32 (bytes_ptr out) (bytes_len out)
+
+io promoted_loop_growth (init_cap)
+  src = bytes_new 32
+  bytes_push src "PQRSTUVWX0123456789abcdef" 25
+  p = bytes_ptr src
+  out = bytes_new init_cap
+  for i in 0..4000
+    bytes_push_u8 out (65 + (i & 15))
+    bytes_push out ", " 2
+    bytes_push out "abc" 3
+    bytes_push out "WXYZ" 4
+    bytes_push out "55555" 5
+    bytes_push out (p + (i & 7)) 7
+    bytes_push out (p + 1) 8
+    bytes_push out (p + 2) 9
+    bytes_push out "0123456789ab" 12
+    bytes_push out (p + 3) 16
+  end
+  mem_crc32 (bytes_ptr out) (bytes_len out)
+
+io null_h_and_null_ptr ()
+  z = 0
+  bytes_push z "abcd" 4
+  bytes_push z z 8
+  out = bytes_new 8
+  bytes_push out "hi" 2
+  bytes_push out z 4
+  bytes_push out z 16
+  # Also inside promoted loops!
+  for i in 0..16
+    bytes_push z "12345678" 8
+  end
+  for i in 0..8
+    if (i & 1) == 0
+      bytes_push out z 8
+    else
+      bytes_push out "OK!" 3
+    end
+  end
+  (bytes_len out) * 100000 + ((mem_crc32 (bytes_ptr out) (bytes_len out)) & 65535)
+
+io mmap_const_push_safety ()
+  # 1. Inline const Str & runtime ptr (including NULL ptr before real ptr) on mmap
+  m1 = file_read "{mmap_path_str}"
+  z = 0
+  bytes_push m1 z 4
+  bytes_push m1 "\r\n" 2
+  bytes_push m1 "0123456789abcdef" 16
+  # 2. Promoted loop on mmap: NULL ptr on iter 0 must NOT unlock cap_eff before mmap->malloc!
+  m2 = file_read "{mmap_path_str}"
+  src = bytes_new 16
+  bytes_push src "ABCDEFGH12345678" 16
+  p = bytes_ptr src
+  for i in 0..5
+    q = if i == 0 then 0 else (p + i) end
+    bytes_push m2 q 8
+    bytes_push m2 "::" 2
+  end
+  c1 = mem_crc32 (bytes_ptr m1) (bytes_len m1)
+  c2 = mem_crc32 (bytes_ptr m2) (bytes_len m2)
+  (bytes_len m1) + (bytes_len m2) + (((c1 ^ c2) & 65535))
+
+io promoted_break_return_and_alias (src:bytes, dst:bytes)
+  n = bytes_len src
+  i = 0
+  while i < n
+    c = src[i]
+    bytes_push_u8 dst c
+    bytes_push dst "::" 2
+    i += 1
+  end
+  bytes_len dst
+
+io test_alias_and_early_exit ()
+  a = bytes_new 8
+  bytes_push a "abcdefgh" 8
+  b = bytes_new 8
+  l1 = promoted_break_return_and_alias a b
+  l2 = promoted_break_return_and_alias a a
+  out = bytes_new 4
+  for i in 0..100
+    bytes_push out "xy" 2
+    if i == 9
+      return l1 * 1000 + l2 * 10 + (bytes_len out) + ((mem_crc32 (bytes_ptr b) (bytes_len b)) & 255) + ((mem_crc32 (bytes_ptr a) (bytes_len a)) & 255)
+    end
+  end
+  0
+
+io main ()
+  out = bytes_new 256
+  bytes_push_i64 out (all_const_str_inline); bytes_push_u8 out 10
+  bytes_push_i64 out (all_const_ptr_inline); bytes_push_u8 out 10
+  bytes_push_i64 out (promoted_loop_growth 0); bytes_push_u8 out 10
+  bytes_push_i64 out (promoted_loop_growth 16); bytes_push_u8 out 10
+  bytes_push_i64 out (null_h_and_null_ptr); bytes_push_u8 out 10
+  bytes_push_i64 out (mmap_const_push_safety); bytes_push_u8 out 10
+  bytes_push_i64 out (test_alias_and_early_exit); bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  0
+"#
+        );
+
+        let m = ultra_ir::parse_module(&src).expect("parse module");
+        let checked = ultra_check::check_module(m).expect("check module");
+
+        let ieee_crc32 = |data: &[u8]| -> u32 {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = (c >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(c & 1));
+                }
+            }
+            !c
+        };
+
+        let mut e0 = Vec::new();
+        for s in [
+            "A",
+            "\r\n",
+            "xyz",
+            "null",
+            "hello",
+            "abcdefg",
+            "12345678",
+            "123456789",
+            "0123456789ab",
+            "0123456789abcdef",
+            "abcde",
+        ] {
+            e0.extend_from_slice(s.as_bytes());
+        }
+        let exp0 = ieee_crc32(&e0) as i64;
+
+        let src_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let mut e1 = Vec::new();
+        for &(off, len) in &[
+            (0usize, 1usize),
+            (1, 2),
+            (3, 3),
+            (5, 4),
+            (7, 5),
+            (9, 7),
+            (11, 8),
+            (13, 9),
+            (15, 12),
+            (17, 16),
+        ] {
+            e1.extend_from_slice(&src_bytes[off..off + len]);
+        }
+        let exp1 = ieee_crc32(&e1) as i64;
+
+        let p_bytes = b"PQRSTUVWX0123456789abcdef";
+        let mut e2 = Vec::new();
+        for i in 0..4000usize {
+            e2.push((65 + (i & 15)) as u8);
+            e2.extend_from_slice(b", ");
+            e2.extend_from_slice(b"abc");
+            e2.extend_from_slice(b"WXYZ");
+            e2.extend_from_slice(b"55555");
+            let o = i & 7;
+            e2.extend_from_slice(&p_bytes[o..o + 7]);
+            e2.extend_from_slice(&p_bytes[1..9]);
+            e2.extend_from_slice(&p_bytes[2..11]);
+            e2.extend_from_slice(b"0123456789ab");
+            e2.extend_from_slice(&p_bytes[3..19]);
+        }
+        let exp2 = ieee_crc32(&e2) as i64;
+
+        let mut e4 = b"hi".to_vec();
+        for _ in 0..4 {
+            e4.extend_from_slice(b"OK!");
+        }
+        let exp4 = (e4.len() as i64) * 100_000 + ((ieee_crc32(&e4) as i64) & 65535);
+
+        let mut m1 = fixture.clone();
+        m1.extend_from_slice(b"\r\n0123456789abcdef");
+        let mut m2 = fixture.clone();
+        let src_m2 = b"ABCDEFGH12345678";
+        for i in 0..5usize {
+            if i != 0 {
+                m2.extend_from_slice(&src_m2[i..i + 8]);
+            }
+            m2.extend_from_slice(b"::");
+        }
+        let exp5 = (m1.len() + m2.len()) as i64
+            + (((ieee_crc32(&m1) ^ ieee_crc32(&m2)) as i64) & 65535);
+
+        let mut b_ref = Vec::new();
+        for &c in b"abcdefgh" {
+            b_ref.push(c);
+            b_ref.extend_from_slice(b"::");
+        }
+        let mut a_ref = b"abcdefgh".to_vec();
+        for i in 0..8usize {
+            let c = a_ref[i];
+            a_ref.push(c);
+            a_ref.extend_from_slice(b"::");
+        }
+        let exp6 = (b_ref.len() as i64) * 1000
+            + (a_ref.len() as i64) * 10
+            + 20
+            + ((ieee_crc32(&b_ref) as i64) & 255)
+            + ((ieee_crc32(&a_ref) as i64) & 255);
+
+        let expected = vec![exp0, exp1, exp2, exp2, exp4, exp5, exp6];
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v042_const_push_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT executable");
+        let output = Command::new(&tmp).output().expect("run AOT executable");
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&mmap_path);
+        assert!(
+            output.status.success(),
+            "AOT binary failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let got: Vec<i64> = String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .lines()
+            .map(|l| l.parse::<i64>().expect("parse i64"))
+            .collect();
+        assert_eq!(got, expected);
     }
 }
