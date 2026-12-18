@@ -6612,18 +6612,22 @@ fn emit_c_tx(
         params.join(", ")
     };
     let _ = writeln!(c, "int64_t __ultra_tx_{tx_idx}({plist}) {{");
+    // Enforce declared tx parameter domain bounds (abort with 0 on out-of-range, matching ultra-rt).
+    for (pi, p) in tx.params.iter().enumerate() {
+        let mut conds = Vec::new();
+        if p.range.lo() > i64::MIN {
+            conds.push(format!("v{pi} < {}LL", p.range.lo()));
+        }
+        if p.range.hi() < i64::MAX {
+            conds.push(format!("v{pi} > {}LL", p.range.hi()));
+        }
+        if !conds.is_empty() {
+            let _ = writeln!(c, "    if ({}) return 0;", conds.join(" || "));
+        }
+    }
     let has_guard = tx.ops.iter().any(|op| matches!(op, TxOp::Guard(_)));
     if has_guard {
         let _ = writeln!(c, "    UltraState saved = g_st;");
-    }
-    // Clamp tx params to declared bounds (matching ultra-rt semantics).
-    for (pi, p) in tx.params.iter().enumerate() {
-        let _ = writeln!(
-            c,
-            "    v{pi} = u_clamp(v{pi}, {}LL, {}LL);",
-            p.range.lo(),
-            p.range.hi()
-        );
     }
     let arg_s = |a: &Arg| -> String {
         match *a {

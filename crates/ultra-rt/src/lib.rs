@@ -243,6 +243,31 @@ impl LiveRuntime {
             .ok_or_else(|| RtError::UnknownTx(tx_name.to_string()))?;
         let state = self.state.as_mut().ok_or(RtError::NoState)?;
 
+        let tx_def = &self.active.module.txs[tx_idx];
+        if args.len() != tx_def.params.len() {
+            return Err(RtError::TxRuntime(format!(
+                "tx `{}` expects {} args, got {}",
+                tx_def.name,
+                tx_def.params.len(),
+                args.len()
+            )));
+        }
+        // Soundness: enforce declared tx parameter domain bounds (matching model checker).
+        if args
+            .iter()
+            .zip(&tx_def.params)
+            .any(|(&v, p)| v < p.range.lo() || v > p.range.hi())
+        {
+            self.steps_executed += 1;
+            return Ok(StepReport {
+                epoch: self.epoch,
+                committed: false,
+                return_val: 0,
+                emitted: Vec::new(),
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
+
         let active_ref = &self.active;
         let jit_ref = &self.jit;
         let tx = &self.compiled_txs[tx_idx];
@@ -426,6 +451,24 @@ impl LiveRuntime {
             .compiled_txs
             .get(tx_idx)
             .ok_or_else(|| RtError::UnknownTx(format!("tx#{tx_idx}")))?;
+        let tx_def = &self.active.module.txs[tx_idx];
+        if args.len() != tx_def.params.len() {
+            return Err(RtError::TxRuntime(format!(
+                "tx `{}` expects {} args, got {}",
+                tx_def.name,
+                tx_def.params.len(),
+                args.len()
+            )));
+        }
+        // Soundness: enforce declared tx parameter domain bounds (matching model checker).
+        if args
+            .iter()
+            .zip(&tx_def.params)
+            .any(|(&v, p)| v < p.range.lo() || v > p.range.hi())
+        {
+            self.steps_executed += 1;
+            return Ok(0);
+        }
         let active_ref = &self.active;
         let jit_ref = &self.jit;
         let outcome = exec_compiled_tx(

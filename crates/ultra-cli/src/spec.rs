@@ -1,22 +1,24 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.35 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.36 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted).
-Stdlib (`use std/<mod>`, pure UltraLang, zero C): `use std/str` (`str_lower_in_place b`, `str_upper_in_place b`, `str_starts_with p n pp pn`, `str_ends_with p n sp sn`, `str_trim_start p n`, `str_trim_len p n`), `use std/math` (`abs_i64`, `clamp_i64`, `min_i64`, `max_i64`).
+Stdlib (`use std/<mod>`, pure UltraLang, zero C): `use std/str` (`str_lower_in_place b`, `str_upper_in_place b`, `str_starts_with p n pp pn`, `str_ends_with p n sp sn`, `str_trim_start p n`, `str_trim_len p n`), `use std/math` (`abs_i64`, `clamp_i64`, `min_i64`, `max_i64`), `use std/glob` (`glob_match pp pl sp sl`).
 
 ## 1. `fn` (Pure, Total, Interval-Typed)
 `fn name (p0:ty,..) -> ret` (or `(ty,..)`). Types: i64|b1(0..1)|u8(0..255)|lo..hi|[N]iv|[H,W]iv.
 Bind: `x = op..` or `@0,@1,..`. Last line returns. Infix (`+ - * / % == != < <= > >= && || & | ^ << >> !x`) & parens work in fn/tx/io.
 - Scalar & auto-broadcast ops (no `zip`): id add sub mul div(rhs!=0) divz(x/0=0) rem mod(Euclid) min max eq ne lt le gt ge and or xor shl shr neg abs not sel(c t f)
-- Arrays: iota n, fill n v, len a, rows a, cols a, at a i d, at2 a r c d, slice a s n, shift1 a d fill (d>0 right `[fill,a[0],..]`, e.g. `scan_min (shift1 p 1 0)`), shift2 a dr dc fill, win_sum1 w a, win_sum2 kh kw a, rev a, sort a, keep mask a, where a, hist a bins
+- Arrays: iota n, fill n v, len a, rows a, cols a, at a i d, at2 a r c d, slice a s n, shift1 a d fill (len N, drops last; d>0 right `[fill,a[0],..]`), shift2 a dr dc fill, win_sum1 w a, win_sum2 kh kw a, rev a, sort a, keep mask a, where a, hist a bins
 - Reduce: sum sum_rows sum_cols prod amin amax scan_add scan_max scan_min dot(a b) matmul(a b)
 - Higher-order: map f a, zip f a b, fold f init a, scan f init a, gen f n, gen2 f h w, fix max f init, call f args..
 ```
 fn life_step (g:[H,W]b1) -> [H,W]b1
   n = win_sum2 3 3 g - g; (n == 3) | (g & (n == 2))
-fn trap (h:[N]i64) -> i64
-  sum (max (min (scan_max h) (rev (scan_max (rev h))) - h) 0)
+fn step (acc:i64, x:i64) -> i64
+  max 0 (acc + x)
+fn kadane (a:[N]i64) -> i64
+  amax (scan step 0 a)
 ```
 
 ## 2. `state`, `tx`, `inv`
@@ -24,16 +26,19 @@ Additive `state SameName` merges across files:
 ```
 state App
 reg bal 0..1000 100
-tbl users cap 32 (role, score)
-rel links cap 64 arity 2
+tbl clients cap 16 (authed)
+rel members cap 64 arity 2
 queue jobs cap 16
+inv no_dangling members 0 clients
+tx JOIN (c:0..15, ch:0..7)
+  guard tbl_has clients c; rel_add members c ch
 ```
-Invariants (BFS; flags `dead_tx`):
-`inv n` + no_dangling rel col tbl | col_implies_no_rel tbl col val rel rcol | count_eq tbl|rel|queue t reg | reg_bound reg op lit|reg | count_bound tbl|rel|queue t op lit | expr e (direct regs e.g. `inv cons expr a + b == 100`, COI-sliced).
+Invariants (BFS; flags `dead_tx`; anonymous `inv <pred>` -> `inv_<idx>`):
+`inv [n]` + no_dangling rel col tbl | col_implies_no_rel tbl col val rel rcol | count_eq tbl|rel|queue t reg | reg_bound reg op lit|reg | count_bound tbl|rel|queue t op lit | expr e (e.g. `inv cons expr a + b == 100`, COI-sliced).
 
-`tx name (p0:lo..hi,..)` (atomic, clamped writes, pure `fn` in BFS; **guard BEFORE writes**):
-- Regs (`r = e`, `r +=|-=|*= e`, reg_get r, reg_set r v), tbl_has t id, tbl_get t id col, tbl_put t id c0.., tbl_del t id, tbl_count t, rel_has/rel_add/rel_del r v0.., rel_del_where r col v, rel_count r, q_len/q_full/q_push/q_peek/q_pop q, guard e, emit tag val, call fn args..
-- Return: last expr or `return e` is `return_val`; `emit tag val` emits event & yields 1 (never put `emit` last for custom `return_val`!).
+`tx name (p0:lo..hi,..)` (atomic; param domains `lo..hi` enforced at runtime — OOB aborts w/ 0; clamped regs; pure `fn` in BFS; **guard BEFORE writes**):
+- Regs (`r = e`, `r +=|-=|*= e`, reg_get/reg_set), tbl_has/tbl_get/tbl_put/tbl_del/tbl_count, rel_has/rel_add/rel_del/rel_del_where/rel_count, q_len/q_full/q_push/q_peek/q_pop, guard e, emit tag val, call fn args..
+- `guard e` aborts tx & returns 0. Return: last expr or `return e` -> `return_val`; `emit tag val` yields 1 (never put `emit` last for custom `return_val`!).
 
 ## 3. `io` (JIT + AOT Mach-O/ELF)
 `io name (p0, st:MyStruct, xs:i64[], v:vec, b:bytes)`
@@ -42,8 +47,8 @@ Invariants (BFS; flags `dead_tx`):
 - Structs: struct S (a, b:i32, c:u8), `s = alloc S`, `s:S = p`, s.a, `s.a = v`, `s.a += 1`, sizeof S, offsetof S a.
 - Arrays (BCE): `a = array u8|i32|i64 n`, a[i], `a[i] = v`, `a[i] += v`, arr_len a.
 - Vec<i64>: `v = vec_new [cap]`, `v:vec = e`, v[i], `v[i] = x`, `v[i] += x`, vec_push v x, vec_pop v, vec_len v, vec_ptr v, vec_trunc v n, vec_sort v, vec_clear v.
-- bytes (BCE): `b = bytes_new [cap]`, `b:bytes = e`, b[i] (u8/0 OOB), `b[i] = c` (mmap-safe), bytes_get b i, bytes_set b i c, bytes_push b "s"|bytes|p n, bytes_push_u8 b c, bytes_push_i64 b n, bytes_clear b, bytes_ptr b, bytes_len b.
-- map: `m = map_new`, map_set m kp kl vp vl (or `"k" "v"`), map_set_i64 m kp kl v, map_add_i64 m kp kl d (upsert+add->i64), map_get_ptr/map_get_len/map_has/map_del m kp kl, map_get_i64 m kp kl def, map_len m, map_clear m, map_sort m [mode] (0=k+,1=k-,2=v+k+,3=v-k+), map_key_ptr/map_key_len/map_val_ptr/map_val_len/map_val_i64 m i.
+- bytes (BCE): `b = bytes_new [cap]`, `b:bytes = e`, b[i] (u8/0 OOB), `b[i] = c` (mmap-safe), bytes_get b i, bytes_set b i c, bytes_push b $S, bytes_push_u8 b c, bytes_push_i64 b n, bytes_clear b, bytes_ptr b, bytes_len b.
+- map (`$S`=`"s"|bytes|p n`): `m = map_new`, map_set m $S $S, map_set_i64 m $S v, map_add_i64 m $S d (->i64), map_get_i64 m $S [def], map_get_ptr/map_get_len/map_has/map_del m $S, map_len/map_clear m, map_sort m [mode] (0=k+,1=k-,2=v+k+,3=v-k+), map_key_ptr/map_key_len/map_val_ptr/map_val_len/map_val_i64 m i.
   Handles auto-reclaim on return unless returned/stored in caller.
 - Zero-extern I/O/TCP/FS/Proc/Regex/CLI (`$S` = `"s"|bytes|p n`):
   io_write fd $S | io_read fd p cap (>0,0 EOF,-2 EAGAIN,-1 err) | io_read_all fd (bytes) | io_close fd | io_set_nonblock fd 0|1 | io_poll fds ready ms (POLLIN; fills ready; cnt/-1)
@@ -69,7 +74,7 @@ io main ()
 ```
 
 ## 4. CLI (`ultra`)
-spec | check [--against pid|sock] path | run path [entry] [-- args..] (`path fn json` | `--repl path` | `--bench N path fn json`)
+spec | check [--against pid|sock] path | run path [entry] [-- args..] | run f.ultra fn '[[1,2]]' | run --repl path | run --bench N f fn '[[1,2]]'
 --repl JSON: `{"cmd":"step","tx":"NAME","args":[1]}` / `{"cmd":"state"}`
 build path|--from pid|sock [-o exe] (AOT unless hotswap_poll) | inspect|swap|rollback pid|sock [path] | pull pid|sock|exe [-o out.ultra]
 "#;

@@ -4730,3 +4730,405 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v036_anon_inv_map_bytes_and_tx_domain_guards() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v036_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+state Room
+reg active 0..16 0
+tbl clients cap 16 cols 1
+rel members cap 64 arity 2
+
+inv no_dangling members 0 clients
+inv reg_bound active >= 0
+inv count_eq tbl clients active
+
+tx CONNECT (cid:0..15)
+  guard !tbl_has clients cid
+  tbl_put clients cid 1
+  active += 1
+  1
+
+tx JOIN (cid:0..15, ch:0..7)
+  guard tbl_has clients cid
+  rel_add members cid ch
+  1
+
+tx DISCONNECT (cid:0..15)
+  guard tbl_has clients cid && active > 0
+  rel_del_where members 0 cid
+  tbl_del clients cid
+  active -= 1
+  1
+
+io main ()
+  # 1. Sound tx parameter domain enforcement (cid:0..15)
+  r_hi = CONNECT 99
+  r_lo = CONNECT (-1)
+  c_before = tbl_count clients
+  r_ok = CONNECT 5
+  c_after = tbl_count clients
+  j_oob = JOIN 5 99
+  j_ok = JOIN 5 3
+  ok_tx = (r_hi == 0) && (r_lo == 0) && (c_before == 0) && (r_ok == 1) && (c_after == 1) && (j_oob == 0) && (j_ok == 1) && (rel_count members == 1)
+
+  # 2. Uniform $S (bytes handle) polymorphism for ALL map_* ops
+  m = map_new
+  kb = bytes_new 16
+  bytes_push kb "alpha"
+  mb = bytes_new 16
+  bytes_push mb "missing"
+  vb = bytes_new 16
+  bytes_push vb "hello_val"
+
+  # map_add_i64 (expr & stmt), map_set_i64, map_get_i64 (default 0 & explicit def), map_has, map_del
+  c1 = map_add_i64 m kb 3
+  map_add_i64 m kb 4
+  g1 = map_get_i64 m kb
+  map_set_i64 m kb 10
+  g2 = map_get_i64 m kb -1
+  gm0 = map_get_i64 m mb
+  gm9 = map_get_i64 m mb -9
+  h1 = 0
+  if (map_has m kb) != 0
+    h1 = 1
+  end
+  d1 = map_del m kb
+  h2 = map_has m kb
+  ok_i64 = (c1 == 3) && (g1 == 7) && (g2 == 10) && (gm0 == 0) && (gm9 == -9) && (h1 == 1) && (d1 == 1) && (h2 == 0)
+
+  # map_set m kb vb, map_set m kb "lit", map_set m "lit" vb, map_get_ptr/len m kb
+  map_set m kb vb
+  p1 = map_get_ptr m kb
+  l1 = map_get_len m kb
+  ok_sv1 = (l1 == 9) && (str_eq p1 l1 "hello_val")
+  map_set m kb "lit_val"
+  ok_sv2 = (map_get_len m kb == 7) && (str_eq (map_get_ptr m kb) (map_get_len m kb) "lit_val")
+  map_set m "lit_key" vb
+  ok_sv3 = (map_get_len m "lit_key" == 9) && (str_eq (map_get_ptr m "lit_key") (map_get_len m "lit_key") "hello_val")
+
+  ok = ok_tx && ok_i64 && ok_sv1 && ok_sv2 && ok_sv3
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let src_path = tmp.join("v036.ultra");
+    let exe_path = tmp.join("v036_bin");
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. `ultra check`: anonymous invariants must be exhaustively proven!
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("exhaustive:true"),
+        "check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. `--repl`: out-of-range tx args abort cleanly without mutating state; in-range commits!
+    let mut child = Command::new(bin)
+        .args(["run", "--repl"])
+        .arg(&src_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ultra run --repl");
+    let repl_script = [
+        serde_json::json!({"cmd": "step", "tx": "CONNECT", "args": [99]}).to_string(),
+        serde_json::json!({"cmd": "step", "tx": "CONNECT", "args": [-1]}).to_string(),
+        serde_json::json!({"cmd": "state"}).to_string(),
+        serde_json::json!({"cmd": "step", "tx": "CONNECT", "args": [5]}).to_string(),
+        serde_json::json!({"cmd": "state"}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(repl_script.as_bytes())
+        .unwrap();
+    let repl_out = child.wait_with_output().unwrap();
+    assert!(
+        repl_out.status.success(),
+        "repl failed: {}",
+        String::from_utf8_lossy(&repl_out.stderr)
+    );
+    let rlines: Vec<serde_json::Value> = String::from_utf8(repl_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rlines.len(), 6, "expected 1 boot + 5 repl responses: {rlines:?}");
+    // CONNECT(99) -> aborted, return_val 0
+    assert_eq!(rlines[1]["ok"], true);
+    assert_eq!(rlines[1]["step"]["committed"], false);
+    assert_eq!(rlines[1]["step"]["return_val"], 0);
+    // CONNECT(-1) -> aborted, return_val 0
+    assert_eq!(rlines[2]["ok"], true);
+    assert_eq!(rlines[2]["step"]["committed"], false);
+    assert_eq!(rlines[2]["step"]["return_val"], 0);
+    // State unchanged after OOB aborts
+    let s3 = rlines[3]["state"].as_str().unwrap_or("");
+    assert!(
+        s3.contains("active=0") && s3.contains("clients={}"),
+        "expected empty state after OOB aborts, got: {s3:?}"
+    );
+    // CONNECT(5) -> committed, return_val 1
+    assert_eq!(rlines[4]["ok"], true);
+    assert_eq!(rlines[4]["step"]["committed"], true);
+    assert_eq!(rlines[4]["step"]["return_val"], 1);
+    let s5 = rlines[5]["state"].as_str().unwrap_or("");
+    assert!(
+        s5.contains("active=1") && s5.contains("5: [1]"),
+        "expected client 5 in state, got: {s5:?}"
+    );
+
+    // 3. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 4. Native AOT (`ultra build`, asserting `(aot |`) + run
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "AOT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 5. `ultra pull` roundtrip
+    let pulled = tmp.join("pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v036_cli_ux_and_std_glob() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v036_ux_glob_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. `ultra --help`, `ultra -h`, `ultra help` -> exit 0 listing all 8 subcommands
+    for flag in ["--help", "-h", "help"] {
+        let out = Command::new(bin).arg(flag).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "ultra {flag} failed: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for sub in [
+            "spec", "check", "run", "build", "inspect", "swap", "rollback", "pull",
+        ] {
+            assert!(
+                stdout.contains(sub),
+                "ultra {flag} missing subcommand `{sub}` in:\n{stdout}"
+            );
+        }
+    }
+
+    // 2. `ultra run <path> <fn> '{"a":[40,41]}'` -> clear JSON-array error & exit 1
+    let fn_path = tmp.join("pure.ultra");
+    std::fs::write(&fn_path, "fn sum_all (a:[N]i64) -> i64\n  sum a\n").unwrap();
+    let bad_run = Command::new(bin)
+        .args(["run", fn_path.to_str().unwrap(), "sum_all", r#"{"a":[40,41]}"#])
+        .output()
+        .unwrap();
+    assert_eq!(bad_run.status.code(), Some(1), "expected exit 1 on JSON object args");
+    let bad_err = String::from_utf8_lossy(&bad_run.stderr);
+    assert!(
+        bad_err.contains("ERR run: sum_all expects a JSON array of positional args")
+            && bad_err.contains("got JSON object"),
+        "unexpected stderr for JSON object args: {bad_err:?}"
+    );
+
+    // 3. `std/glob.ultra` itself passes `ultra check` with `ext:0`
+    let std_glob = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../std/glob.ultra");
+    let chk_std = Command::new(bin)
+        .args(["check", std_glob.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_std_out = String::from_utf8_lossy(&chk_std.stdout);
+    assert!(
+        chk_std.status.success() && chk_std_out.contains("ext:0"),
+        "std/glob.ultra check failed: stdout={chk_std_out} stderr={}",
+        String::from_utf8_lossy(&chk_std.stderr)
+    );
+
+    // 4. `use std/glob` (`glob_match`) across JIT, native AOT `(aot |`, and `ultra pull` roundtrip
+    let app_src = r#"use std/glob
+
+io main ()
+  ok1 = (glob_match "*.ultra" 7 "main.ultra" 10) == 1 && (glob_match "*.ultra" 7 "main.rs" 7) == 0
+  ok2 = (glob_match "a?c" 3 "abc" 3) == 1 && (glob_match "a?c" 3 "ac" 2) == 0 && (glob_match "a?c" 3 "abbc" 4) == 0
+  ok3 = (glob_match "[a-z][0-9]" 10 "k7" 2) == 1 && (glob_match "[a-z][0-9]" 10 "K7" 2) == 0
+  ok4 = (glob_match "[!0-9]*" 7 "foo" 3) == 1 && (glob_match "[!0-9]*" 7 "9foo" 4) == 0
+  ok5 = (glob_match "[^a-c]*" 7 "z9" 2) == 1 && (glob_match "[^a-c]*" 7 "b9" 2) == 0
+  ok6 = (glob_match "\\*\\?\\[a\\]" 9 "*?[a]" 5) == 1 && (glob_match "\\*\\?\\[a\\]" 9 "xyz" 3) == 0
+  ok7 = (glob_match "*" 1 "" 0) == 1 && (glob_match "" 0 "" 0) == 1 && (glob_match "" 0 "x" 1) == 0
+  ok8 = (glob_match "a*b*c" 5 "axxxbyyyc" 9) == 1 && (glob_match "[]a]" 4 "]" 1) == 1 && (glob_match "[abc" 4 "[abc" 4) == 1
+  ok = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8
+  out = bytes_new 16
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+    let app_path = tmp.join("glob_app.ultra");
+    let exe_path = tmp.join("glob_app_bin");
+    std::fs::write(&app_path, app_src).unwrap();
+
+    // Check
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "glob_app check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // JIT
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "glob_app JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // Native AOT (`(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "glob_app AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "glob_app AOT run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // `ultra pull` roundtrip & identical BLAKE3 content hash
+    let pulled = tmp.join("glob_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "glob_app pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original `use std/glob` module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "glob_app pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

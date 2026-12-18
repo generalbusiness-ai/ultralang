@@ -10,6 +10,7 @@ use thiserror::Error;
 /// Built-in pure-UltraLang standard library modules (`use std/<name>`).
 /// Embedded at compile time so `use std/<mod>` works from any working directory.
 pub const STD_MODULES: &[(&str, &str)] = &[
+    ("std/glob", include_str!("../../../std/glob.ultra")),
     ("std/math", include_str!("../../../std/math.ultra")),
     ("std/str", include_str!("../../../std/str.ultra")),
 ];
@@ -243,11 +244,18 @@ pub fn parse_module_with_std(
                 if parts.len() == 2 {
                     section = Section::Inv(parts[1].to_string());
                 } else if parts.len() > 2 {
-                    // Single-line form: `inv <name> <kind ...>`
+                    // Single-line form: `inv <name> <kind ...>` OR anonymous `inv <kind ...>`
                     let reg_names = state_reg_names(&module);
-                    let kind = parse_inv_kind(&parts[2..], &reg_names, line_no)?;
+                    let (inv_name, pred_parts) = if is_inv_predicate_kw(parts[1])
+                        && !parts.get(2).is_some_and(|t| is_inv_predicate_kw(t))
+                    {
+                        (format!("inv_{}", module.invs.len()), &parts[1..])
+                    } else {
+                        (parts[1].to_string(), &parts[2..])
+                    };
+                    let kind = parse_inv_kind(pred_parts, &reg_names, line_no)?;
                     module.invs.push(InvDef {
-                        name: parts[1].to_string(),
+                        name: inv_name,
                         kind,
                     });
                 } else {
@@ -2011,6 +2019,18 @@ fn parse_const_items(text: &str, vals: &mut Vec<i64>, line_no: usize) -> Result<
     Ok(closed)
 }
 
+fn is_inv_predicate_kw(tok: &str) -> bool {
+    matches!(
+        tok,
+        "no_dangling"
+            | "col_implies_no_rel"
+            | "count_eq"
+            | "reg_bound"
+            | "count_bound"
+            | "expr"
+    )
+}
+
 fn parse_inv_kind(
     p: &[&str],
     reg_names: &std::collections::HashSet<String>,
@@ -2488,5 +2508,46 @@ return 0
         let bad = "state S\ntx BAD ()\nreturn\n";
         let err = parse_module(bad).unwrap_err();
         assert!(err.message.contains("requires an expression"));
+    }
+
+    #[test]
+    fn v036_anon_invariant_parses_identically() {
+        let named = r#"
+state Room
+reg bal 0..100 0
+reg cnt 0..16 0
+tbl clients cap 16 cols 1
+rel members cap 64 arity 2
+
+inv inv_0 no_dangling members 0 clients
+inv inv_1 reg_bound bal >= 0
+inv inv_2 count_bound rel members <= 64
+inv inv_3 col_implies_no_rel clients 0 0 members 0
+inv inv_4 count_eq tbl clients cnt
+inv inv_5 expr bal >= 0
+inv my_custom no_dangling members 0 clients
+"#;
+        let anon = r#"
+state Room
+reg bal 0..100 0
+reg cnt 0..16 0
+tbl clients cap 16 cols 1
+rel members cap 64 arity 2
+
+inv no_dangling members 0 clients
+inv reg_bound bal >= 0
+inv count_bound rel members <= 64
+inv col_implies_no_rel clients 0 0 members 0
+inv count_eq tbl clients cnt
+inv expr bal >= 0
+inv my_custom no_dangling members 0 clients
+"#;
+        let m1 = parse_module(named).unwrap();
+        let m2 = parse_module(anon).unwrap();
+        assert_eq!(m1.invs.len(), 7);
+        assert_eq!(m2.invs[0].name, "inv_0");
+        assert_eq!(m2.invs[5].name, "inv_5");
+        assert_eq!(m2.invs[6].name, "my_custom");
+        assert_eq!(m1.content_hash(), m2.content_hash());
     }
 }

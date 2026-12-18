@@ -183,6 +183,24 @@ fn run_embedded(payload: &[u8], cli_args: &[String]) {
     }
 }
 
+fn print_help() {
+    println!(
+        "ultra — ultralang compiler, model checker & live runtime\n\
+         \n\
+         usage: ultra <subcommand> [args...]\n\
+         \n\
+         subcommands:\n\
+         \x20 spec                              Print compact agent language specification\n\
+         \x20 check [--against pid|sock] <path> Typecheck, model-check & JIT-verify\n\
+         \x20 run <path> [entry] [-- args..]    Run io live | <path> <fn> '<json_arr>' | --repl | --bench\n\
+         \x20 build <path|--from pid|sock> [-o] Build standalone executable\n\
+         \x20 inspect <pid|sock>                Inspect live running process state\n\
+         \x20 swap <pid|sock> <path>            Hot-swap / patch live process\n\
+         \x20 rollback <pid|sock>               Roll back live process to previous epoch\n\
+         \x20 pull <pid|sock|exe> [-o out]      Recover canonical .ultra source"
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(payload) = embedded_payload() {
@@ -198,6 +216,7 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "--help" | "-h" | "help" => print_help(),
         "spec" => print!("{}", spec::AGENT_SPEC),
         "check" => cmd_check(&args[2..]),
         "run" => cmd_run(&args[2..]),
@@ -807,6 +826,16 @@ fn cmd_run(args: &[String]) {
     if args[0] == "--bench" {
         run_bench(&args[1..]);
         return;
+    }
+    if args.len() == 3
+        && args[1] != "--"
+        && args[2].trim_start().starts_with('{')
+    {
+        eprintln!(
+            "ERR run: {} expects a JSON array of positional args, e.g. '[[1,2,3]]' (got JSON object)",
+            args[1]
+        );
+        process::exit(1);
     }
     let is_pure_fn_call = args.len() == 3
         && args[1] != "--"
