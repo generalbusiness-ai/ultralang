@@ -817,6 +817,9 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
             IoStmt::MapClear { map } => {
                 let _ = writeln!(out, "{pad}map_clear {}", fmt_io_arg(map));
             }
+            IoStmt::MapSort { map, mode } => {
+                let _ = writeln!(out, "{pad}map_sort {} {}", fmt_io_arg(map), fmt_io_arg(mode));
+            }
             IoStmt::VecPush { vec, val } => {
                 let _ = writeln!(out, "{pad}vec_push {} {}", fmt_io_arg(vec), fmt_io_arg(val));
             }

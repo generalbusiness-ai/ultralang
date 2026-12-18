@@ -2029,6 +2029,10 @@ fn test_v010_vec_indexing_sort_trunc_str_eq_inline_if_and_bce_jit_and_aot() {
     //  3. Short-circuiting `str_eq ptr len "lit"`, auto-length `mem_cmp`/`mem_cmp_ci`/`mem_find`
     //  4. Short-circuiting inline `if <cond> then <a> [elif ...] else <b> end` expressions
     let src = r#"
+lut NON_WS = ~[' ', '\t', '\n', '\r']
+lut DIGITS = ['0'..'9']
+const HEX_CH = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
 io sum_vec (v:vec) -> i64
   s = 0
   n = vec_len v
@@ -2067,7 +2071,33 @@ io main ()
   ci1 = mem_cmp_ci "Beta" 4 "alpha"
   mf = mem_find s 10 "World"
 
-  ok = (s_all == 187) && (s_tr == 45) && (p_last == 40) && (vec_len v == 2) && (safe_r == 99) && (c_neg == -1) && (c_z == 0) && (c_pos == 1) && (se1 == 1) && (se2 == 1) && (se3 == 0) && (ci0 == 0) && (ci1 == 1) && (mf == 5)
+  # v0.11: 1-line lut + const char literals + unary -(expr) + v:vec = expr cast
+  neg_p = -(s_tr + 5)
+  v2:vec = v
+  v2_sum = v2[0] + v2[1]
+  hit_ws = mem_find_class "   abc" 6 NON_WS
+  hit_d = mem_find_class "abc7def" 7 DIGITS
+  hex_a = const_get HEX_CH 10
+
+  # v0.12: map_sort (modes 0=key asc, 1=key desc, 2=val_i64 asc, 3=val_i64 desc) + hash index integrity
+  m = map_new
+  map_set_i64 m "pear" 2
+  map_set_i64 m "apple" 5
+  map_set_i64 m "banana" 2
+  map_sort m 0
+  ms0 = str_eq (map_key_ptr m 0) (map_key_len m 0) "apple"
+  ms1 = str_eq (map_key_ptr m 2) (map_key_len m 2) "pear"
+  map_sort m 1
+  ms2 = str_eq (map_key_ptr m 0) (map_key_len m 0) "pear"
+  map_sort m 2
+  ms3 = str_eq (map_key_ptr m 0) (map_key_len m 0) "banana"
+  ms4 = str_eq (map_key_ptr m 1) (map_key_len m 1) "pear"
+  map_sort m 3
+  ms5 = str_eq (map_key_ptr m 0) (map_key_len m 0) "apple"
+  ms6 = str_eq (map_key_ptr m 1) (map_key_len m 1) "banana"
+  ms_lu = map_get_i64 m "pear" -1
+
+  ok = (s_all == 187) && (s_tr == 45) && (p_last == 40) && (vec_len v == 2) && (safe_r == 99) && (c_neg == -1) && (c_z == 0) && (c_pos == 1) && (se1 == 1) && (se2 == 1) && (se3 == 0) && (ci0 == 0) && (ci1 == 1) && (mf == 5) && (neg_p == -50) && (v2_sum == 5) && (hit_ws == 3) && (hit_d == 3) && (hex_a == 'a') && (ms0 == 1) && (ms1 == 1) && (ms2 == 1) && (ms3 == 1) && (ms4 == 1) && (ms5 == 1) && (ms6 == 1) && (ms_lu == 2)
   if ok != 0
     io_write 1 "V010_ALL_OK\n"
     0

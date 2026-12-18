@@ -516,6 +516,9 @@ fn desugar_infix(
     if toks.len() == 2 && toks[0] == "!" {
         return Ok(vec!["not".to_string(), toks[1].clone()]);
     }
+    if toks.len() == 2 && toks[0] == "-" {
+        return Ok(vec!["neg".to_string(), toks[1].clone()]);
+    }
     if toks.len() < 3 {
         return Ok(toks.to_vec());
     }
@@ -1548,6 +1551,23 @@ fn parse_io_stmts_until(
                         }
                         out.push(IoStmt::MapClear {
                             map: parse_io_arg(&flat[1], *line_no)?,
+                        });
+                    }
+                    "map_sort" => {
+                        if flat.len() != 2 && flat.len() != 3 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "map_sort expects: map_sort <map> [mode]  (0=key asc, 1=key desc, 2=val_i64 asc, 3=val_i64 desc)".into(),
+                            });
+                        }
+                        let mode = if flat.len() == 3 {
+                            parse_io_arg(&flat[2], *line_no)?
+                        } else {
+                            IoArg::Lit(0)
+                        };
+                        out.push(IoStmt::MapSort {
+                            map: parse_io_arg(&flat[1], *line_no)?,
+                            mode,
                         });
                     }
                     "vec_push" => {

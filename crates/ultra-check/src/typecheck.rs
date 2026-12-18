@@ -231,6 +231,7 @@ fn check_io_stmts(
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
+            | IoStmt::MapSort { .. }
             | IoStmt::VecPush { .. }
             | IoStmt::VecSet { .. }
             | IoStmt::VecClear { .. }

@@ -237,6 +237,7 @@ struct RtImports {
     map_del: FuncId,
     map_len: FuncId,
     map_clear: FuncId,
+    map_sort: FuncId,
     map_key_ptr: FuncId,
     map_key_len: FuncId,
     map_val_ptr: FuncId,
@@ -425,6 +426,7 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         map_del: decl_rt("__ultra_map_del", 3, true)?,
         map_len: decl_rt("__ultra_map_len", 1, true)?,
         map_clear: decl_rt("__ultra_map_clear", 1, false)?,
+        map_sort: decl_rt("__ultra_map_sort", 2, false)?,
         map_key_ptr: decl_rt("__ultra_map_key_ptr", 2, true)?,
         map_key_len: decl_rt("__ultra_map_key_len", 2, true)?,
         map_val_ptr: decl_rt("__ultra_map_val_ptr", 2, true)?,
@@ -811,6 +813,10 @@ fn collect_io_strings(
                 visit_str_arg(val, seen, order);
             }
             IoStmt::MapClear { map } => visit_str_arg(map, seen, order),
+            IoStmt::MapSort { map, mode } => {
+                visit_str_arg(map, seen, order);
+                visit_str_arg(mode, seen, order);
+            }
             IoStmt::VecPush { vec, val } => {
                 visit_str_arg(vec, seen, order);
                 visit_str_arg(val, seen, order);
@@ -1095,6 +1101,7 @@ struct AotRtRefs {
     map_del: FuncRef,
     map_len: FuncRef,
     map_clear: FuncRef,
+    map_sort: FuncRef,
     map_key_ptr: FuncRef,
     map_key_len: FuncRef,
     map_val_ptr: FuncRef,
@@ -1186,6 +1193,7 @@ fn define_aot_io_fn(
         map_del: obj.declare_func_in_func(rt.map_del, &mut ctx.func),
         map_len: obj.declare_func_in_func(rt.map_len, &mut ctx.func),
         map_clear: obj.declare_func_in_func(rt.map_clear, &mut ctx.func),
+        map_sort: obj.declare_func_in_func(rt.map_sort, &mut ctx.func),
         map_key_ptr: obj.declare_func_in_func(rt.map_key_ptr, &mut ctx.func),
         map_key_len: obj.declare_func_in_func(rt.map_key_len, &mut ctx.func),
         map_val_ptr: obj.declare_func_in_func(rt.map_val_ptr, &mut ctx.func),
@@ -1642,6 +1650,10 @@ fn import_io_refs(
             IoStmt::MapClear { map } => {
                 import_str_arg(map, obj, func, str_data_ids, str_gvs);
             }
+            IoStmt::MapSort { map, mode } => {
+                import_str_arg(map, obj, func, str_data_ids, str_gvs);
+                import_str_arg(mode, obj, func, str_data_ids, str_gvs);
+            }
             IoStmt::VecPush { vec, val } => {
                 import_str_arg(vec, obj, func, str_data_ids, str_gvs);
                 import_str_arg(val, obj, func, str_data_ids, str_gvs);
@@ -1926,6 +1938,12 @@ impl AotIoCtx<'_, '_> {
                 IoStmt::MapClear { map } => {
                     let vm = self.eval_arg(map);
                     self.b.ins().call(self.rt_refs.map_clear, &[vm]);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::MapSort { map, mode } => {
+                    let vm = self.eval_arg(map);
+                    let vmode = self.eval_arg(mode);
+                    self.b.ins().call(self.rt_refs.map_sort, &[vm, vmode]);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::VecPush { vec, val } => {
@@ -3768,6 +3786,42 @@ void __ultra_map_clear(int64_t h) {
     for (size_t i = 0; i < m->elen; i++) { free(m->entries[i].key); free(m->entries[i].val); }
     m->elen = 0; m->bused = 0;
     memset(m->buckets, 0, m->bcap * sizeof(size_t));
+}
+static int __ultra_me_cmp_key(const UltraMapEntry *a, const UltraMapEntry *b) {
+    size_t ml = a->klen < b->klen ? a->klen : b->klen;
+    int r = ml ? memcmp(a->key, b->key, ml) : 0;
+    if (r != 0) return r;
+    return (a->klen > b->klen) - (a->klen < b->klen);
+}
+static int __ultra_me_cmp_kasc(const void *pa, const void *pb) {
+    return __ultra_me_cmp_key((const UltraMapEntry *)pa, (const UltraMapEntry *)pb);
+}
+static int __ultra_me_cmp_kdesc(const void *pa, const void *pb) {
+    return -__ultra_me_cmp_key((const UltraMapEntry *)pa, (const UltraMapEntry *)pb);
+}
+static int __ultra_me_cmp_vasc(const void *pa, const void *pb) {
+    const UltraMapEntry *a = (const UltraMapEntry *)pa, *b = (const UltraMapEntry *)pb;
+    int64_t va = a->is_int ? a->ival : 0, vb = b->is_int ? b->ival : 0;
+    if (va != vb) return va < vb ? -1 : 1;
+    return __ultra_me_cmp_key(a, b);
+}
+static int __ultra_me_cmp_vdesc(const void *pa, const void *pb) {
+    const UltraMapEntry *a = (const UltraMapEntry *)pa, *b = (const UltraMapEntry *)pb;
+    int64_t va = a->is_int ? a->ival : 0, vb = b->is_int ? b->ival : 0;
+    if (va != vb) return va > vb ? -1 : 1;
+    return __ultra_me_cmp_key(a, b);
+}
+void __ultra_map_sort(int64_t h, int64_t mode) {
+    if (!h) return;
+    UltraMap *m = (UltraMap *)(uintptr_t)h;
+    if (m->elen > 1) {
+        int (*cmp)(const void *, const void *) = __ultra_me_cmp_kasc;
+        if (mode == 1) cmp = __ultra_me_cmp_kdesc;
+        else if (mode == 2) cmp = __ultra_me_cmp_vasc;
+        else if (mode == 3) cmp = __ultra_me_cmp_vdesc;
+        qsort(m->entries, m->elen, sizeof(UltraMapEntry), cmp);
+        __ultra_map_rehash(m, m->bcap ? m->bcap : 32);
+    }
 }
 int64_t __ultra_map_key_ptr(int64_t h, int64_t idx) {
     if (!h || idx < 0) return 0;

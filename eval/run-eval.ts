@@ -15,10 +15,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-const ULTRA_BIN = process.env.ULTRA_BIN ?? "/tmp/ultra-bin/ultra";
+const ULTRA_BIN = resolve(process.env.ULTRA_BIN ?? resolve(import.meta.dir, "../target/release/ultra"));
 const PROVIDER = process.env.EVAL_PROVIDER ?? "opencode-cf";
 const MODEL = process.env.EVAL_MODEL ?? "@cf/deepseek-ai/deepseek-v4.1-flash-1214";
 const THINKING = process.env.EVAL_THINKING ?? "off";
+const EVAL_TAG = process.env.EVAL_TAG ?? "";
 const TASK_FILTER = process.env.EVAL_TASKS?.split(",").filter(Boolean) ?? null;
 const ARMS: Array<"c" | "ultra"> = (process.env.EVAL_ARMS?.split(",").filter(Boolean) as Array<
   "c" | "ultra"
@@ -728,7 +729,283 @@ int main(void) {
         return { passed: passed === ircTraces.length, testsPassed: passed, testsTotal: ircTraces.length, execUs, sanitizerError: false, error: lastErr };
       },
     },
+    // Task 6: Escrow Ledger (Conservation-law `inv expr` state machine)
+    {
+      id: "escrow_ledger",
+      description: [
+        "Implement a bounded atomic escrow ledger with 3 non-negative balances:",
+        "- Initial state: `alice = 500`, `bob = 500`, `escrow = 0` (each bounded in `0..1000`).",
+        "- `DEPOSIT(amt)` (amt in 1..100): if `alice >= amt`, move `amt` from `alice` to `escrow` and return 1; else abort/no-op (return 0).",
+        "- `RELEASE(amt)` (amt in 1..100): if `escrow >= amt`, move `amt` from `escrow` to `bob` and return 1; else abort/no-op (return 0).",
+        "- `REFUND(amt)` (amt in 1..100): if `escrow >= amt`, move `amt` from `escrow` to `alice` and return 1; else abort/no-op (return 0).",
+        "- `BALANCES()` / query: must always preserve conservation law `alice + bob + escrow == 1000`!",
+      ].join("\n"),
+      cHeader: [
+        "#pragma once",
+        "#include <stdint.h>",
+        "typedef struct { int64_t alice, bob, escrow; } EscrowState;",
+        "void escrow_init(EscrowState *s);",
+        "int escrow_deposit(EscrowState *s, int64_t amt);",
+        "int escrow_release(EscrowState *s, int64_t amt);",
+        "int escrow_refund(EscrowState *s, int64_t amt);",
+      ].join("\n"),
+      cTemplate: [
+        '#include "solution.h"',
+        "void escrow_init(EscrowState *s) { s->alice = 500; s->bob = 500; s->escrow = 0; }",
+        "int escrow_deposit(EscrowState *s, int64_t amt) { (void)s; (void)amt; return 0; }",
+        "int escrow_release(EscrowState *s, int64_t amt) { (void)s; (void)amt; return 0; }",
+        "int escrow_refund(EscrowState *s, int64_t amt) { (void)s; (void)amt; return 0; }",
+      ].join("\n"),
+      cDriver: [
+        "#include <stdio.h>",
+        "#include <string.h>",
+        '#include "solution.h"',
+        "int main(void) {",
+        "  EscrowState s; escrow_init(&s);",
+        "  char op[16]; long long a;",
+        "  while (scanf(\"%15s %lld\", op, &a) == 2) {",
+        "    if (strcmp(op, \"DEPOSIT\") == 0) escrow_deposit(&s, a);",
+        "    else if (strcmp(op, \"RELEASE\") == 0) escrow_release(&s, a);",
+        "    else if (strcmp(op, \"REFUND\") == 0) escrow_refund(&s, a);",
+        "    printf(\"%lld %lld %lld\\n\", (long long)s.alice, (long long)s.bob, (long long)s.escrow);",
+        "  }",
+        "  return 0;",
+        "}",
+      ].join("\n"),
+      ultraSignatureHint: [
+        "Define `state Escrow` with `reg alice 0..1000 500`, `reg bob 0..1000 500`, `reg escrow 0..1000 0`,",
+        "invariant `inv total_conserved expr (reg_get alice + reg_get bob + reg_get escrow == 1000)`,",
+        "and transitions `tx DEPOSIT (amt:1..100)`, `tx RELEASE (amt:1..100)`, `tx REFUND (amt:1..100)` (returning `1` on success) in `solution.ultra`.",
+      ].join("\n"),
+      gradeC: (workdir) => {
+        const comp = compileC(workdir);
+        if (!comp.ok) return { passed: false, testsPassed: 0, testsTotal: 6, execUs: 0, sanitizerError: false, error: comp.stderr };
+        const traces = [
+          [["DEPOSIT", 100], ["RELEASE", 60], ["REFUND", 40], ["REFUND", 10]],
+          [["DEPOSIT", 100], ["DEPOSIT", 100], ["DEPOSIT", 100], ["DEPOSIT", 100], ["DEPOSIT", 100], ["DEPOSIT", 1], ["RELEASE", 100]],
+          [["RELEASE", 50], ["REFUND", 50], ["DEPOSIT", 75], ["RELEASE", 75], ["RELEASE", 1]],
+        ];
+        const rng2 = mulberry32(4242);
+        const ops = ["DEPOSIT", "RELEASE", "REFUND"] as const;
+        for (let t = 0; t < 3; t++) {
+          const tr: Array<[string, number]> = [];
+          for (let i = 0; i < 60; i++) tr.push([ops[Math.floor(rng2() * 3)], 1 + Math.floor(rng2() * 100)]);
+          traces.push(tr);
+        }
+        let passed = 0, execUs = 0, sanitizerError = false;
+        let lastErr: string | undefined;
+        for (const tr of traces) {
+          let a = 500, b = 500, e = 0;
+          const exp: string[] = [];
+          for (const [op, amt] of tr) {
+            const v = Number(amt);
+            if (op === "DEPOSIT" && a >= v) { a -= v; e += v; }
+            else if (op === "RELEASE" && e >= v) { e -= v; b += v; }
+            else if (op === "REFUND" && e >= v) { e -= v; a += v; }
+            exp.push(`${a} ${b} ${e}`);
+          }
+          const stdin = tr.map(([op, amt]) => `${op} ${amt}`).join("\n") + "\n";
+          const t0 = performance.now();
+          const res = spawnSync(comp.bin, [], { input: stdin, encoding: "utf8", timeout: 5000 });
+          execUs += Math.round((performance.now() - t0) * 1000);
+          if (res.status !== 0) {
+            if (/AddressSanitizer|UndefinedBehaviorSanitizer/.test(res.stderr ?? "")) sanitizerError = true;
+            lastErr = (res.stderr ?? "").slice(0, 200);
+            continue;
+          }
+          const got = res.stdout.trim().split("\n");
+          if (JSON.stringify(got) === JSON.stringify(exp)) passed++;
+          else lastErr = `mismatch: got ${got[got.length - 1]} exp ${exp[exp.length - 1]}`;
+        }
+        return { passed: passed === traces.length && !sanitizerError, testsPassed: passed, testsTotal: traces.length, execUs, sanitizerError, error: lastErr };
+      },
+      gradeUltra: (workdir) => {
+        const chk = spawnSync(ULTRA_BIN, ["check", join(workdir, "solution.ultra")], { encoding: "utf8", timeout: 10000 });
+        if (chk.status !== 0) return { passed: false, testsPassed: 0, testsTotal: 6, execUs: 0, sanitizerError: false, error: (chk.stderr || chk.stdout).trim().slice(0, 300) };
+        const traces = [
+          [["DEPOSIT", 100], ["RELEASE", 60], ["REFUND", 40], ["REFUND", 10]],
+          [["DEPOSIT", 100], ["DEPOSIT", 100], ["DEPOSIT", 100], ["DEPOSIT", 100], ["DEPOSIT", 100], ["DEPOSIT", 1], ["RELEASE", 100]],
+          [["RELEASE", 50], ["REFUND", 50], ["DEPOSIT", 75], ["RELEASE", 75], ["RELEASE", 1]],
+        ];
+        const rng2 = mulberry32(4242);
+        const ops = ["DEPOSIT", "RELEASE", "REFUND"] as const;
+        for (let t = 0; t < 3; t++) {
+          const tr: Array<[string, number]> = [];
+          for (let i = 0; i < 60; i++) tr.push([ops[Math.floor(rng2() * 3)], 1 + Math.floor(rng2() * 100)]);
+          traces.push(tr);
+        }
+        let passed = 0, execUs = 0;
+        let lastErr: string | undefined;
+        for (const tr of traces) {
+          let a = 500, b = 500, e = 0;
+          for (const [op, amt] of tr) {
+            const v = Number(amt);
+            if (op === "DEPOSIT" && a >= v) { a -= v; e += v; }
+            else if (op === "RELEASE" && e >= v) { e -= v; b += v; }
+            else if (op === "REFUND" && e >= v) { e -= v; a += v; }
+          }
+          const cmds = tr.map(([op, amt]) => JSON.stringify({ cmd: "step", tx: op, args: [amt] })).join("\n") + '\n{"cmd":"state"}\n';
+          const t0 = performance.now();
+          const res = spawnSync(ULTRA_BIN, ["run", "--repl", join(workdir, "solution.ultra")], { input: cmds, encoding: "utf8", timeout: 5000 });
+          execUs += Math.round((performance.now() - t0) * 1000);
+          if (res.status !== 0) { lastErr = (res.stderr || res.stdout).trim().slice(0, 200); continue; }
+          const lines = res.stdout.trim().split("\n");
+          try {
+            const st = JSON.parse(lines[lines.length - 1]);
+            const regs: Record<string, number> = {};
+            if (typeof st.state === "string") {
+              for (const part of st.state.split(",")) {
+                const m = part.trim().match(/^(\w+)=(-?\d+)$/);
+                if (m) regs[m[1]] = Number(m[2]);
+              }
+            }
+            if (regs.alice === a && regs.bob === b && regs.escrow === e) passed++;
+            else lastErr = `final state mismatch: got ${JSON.stringify(regs)} (raw=${JSON.stringify(st.state)}) exp {alice:${a},bob:${b},escrow:${e}}`;
+          } catch (err) {
+            lastErr = `parse error: ${err}`;
+          }
+        }
+        return { passed: passed === traces.length, testsPassed: passed, testsTotal: traces.length, execUs, sanitizerError: false, error: lastErr };
+      },
+    },
+    // Task 7: Standalone CLI — Word Frequency Counter (file_read + map + sort + io_write vs C11)
+    {
+      id: "word_freq_cli",
+      description: [
+        "Build a standalone CLI program that takes ONE input file path as argv[1] (first CLI arg).",
+        "Split the file into lowercase ASCII words: maximal contiguous runs of ASCII letters (`a-z`, `A-Z`, lowercased).",
+        "Count occurrences of each distinct word and print `<word> <count>\\n` to stdout sorted lexicographically by `<word>`.",
+        "If the file has no words, print nothing. Must handle up to 50,000 words cleanly.",
+      ].join("\n"),
+      cHeader: "#pragma once\nint run_word_freq(const char *path);\n",
+      cTemplate: '#include "solution.h"\n#include <stdio.h>\nint run_word_freq(const char *path) { (void)path; return 0; }\n',
+      cDriver: '#include "solution.h"\nint main(int argc, char **argv) { if (argc < 2) return 1; return run_word_freq(argv[1]); }\n',
+      ultraSignatureHint: [
+        "Define `io main ()` in `solution.ultra` using `arg_ptr 0` / `arg_len 0`, `file_read`, `map_new`, `bytes_new`, `vec_new`, `mem_cmp`, and `io_write 1 ...` (ZERO `extern` needed!).",
+        `Test with \`${ULTRA_BIN} build solution.ultra -o test_bin && ./test_bin <file>\` (or \`${ULTRA_BIN} run solution.ultra -- <file>\`).`,
+      ].join("\n"),
+      gradeC: (workdir) => {
+        const comp = compileC(workdir);
+        if (!comp.ok) return { passed: false, testsPassed: 0, testsTotal: 4, execUs: 0, sanitizerError: false, error: comp.stderr };
+        return gradeWordFreqExe(comp.bin, workdir);
+      },
+      gradeUltra: (workdir) => {
+        const bin = join(workdir, "wf_ultra");
+        const bld = spawnSync(ULTRA_BIN, ["build", join(workdir, "solution.ultra"), "-o", bin], { encoding: "utf8", timeout: 15000 });
+        if (bld.status !== 0) return { passed: false, testsPassed: 0, testsTotal: 4, execUs: 0, sanitizerError: false, error: (bld.stderr || bld.stdout).trim().slice(0, 300) };
+        return gradeWordFreqExe(bin, workdir);
+      },
+    },
+    // Task 8: Standalone CLI — CSV Key-Value Aggregator (file_read + mem_find_u8 + parse_i64 + map + io_write vs C11)
+    {
+      id: "csv_sum_cli",
+      description: [
+        "Build a standalone CLI program that takes ONE input file path as argv[1] (first CLI arg).",
+        "Each line has the format `<key>,<signed_int>\\n` (no header, no quotes; keys are non-empty ASCII strings without commas; values are signed 64-bit integers).",
+        "Sum all integer values per distinct `<key>` and print `<key>,<total>\\n` to stdout sorted lexicographically by `<key>`.",
+        "Must handle up to 100,000 rows cleanly.",
+      ].join("\n"),
+      cHeader: "#pragma once\nint run_csv_sum(const char *path);\n",
+      cTemplate: '#include "solution.h"\n#include <stdio.h>\nint run_csv_sum(const char *path) { (void)path; return 0; }\n',
+      cDriver: '#include "solution.h"\nint main(int argc, char **argv) { if (argc < 2) return 1; return run_csv_sum(argv[1]); }\n',
+      ultraSignatureHint: [
+        "Define `io main ()` in `solution.ultra` using `arg_ptr 0` / `arg_len 0`, `file_read`, `mem_find_u8`, `parse_i64`, `map_new`, `bytes_new`, `vec_new`, `mem_cmp`, and `io_write 1 ...` (ZERO `extern` needed!).",
+        `Test with \`${ULTRA_BIN} build solution.ultra -o test_bin && ./test_bin <file>\` (or \`${ULTRA_BIN} run solution.ultra -- <file>\`).`,
+      ].join("\n"),
+      gradeC: (workdir) => {
+        const comp = compileC(workdir);
+        if (!comp.ok) return { passed: false, testsPassed: 0, testsTotal: 4, execUs: 0, sanitizerError: false, error: comp.stderr };
+        return gradeCsvSumExe(comp.bin, workdir);
+      },
+      gradeUltra: (workdir) => {
+        const bin = join(workdir, "csv_ultra");
+        const bld = spawnSync(ULTRA_BIN, ["build", join(workdir, "solution.ultra"), "-o", bin], { encoding: "utf8", timeout: 15000 });
+        if (bld.status !== 0) return { passed: false, testsPassed: 0, testsTotal: 4, execUs: 0, sanitizerError: false, error: (bld.stderr || bld.stdout).trim().slice(0, 300) };
+        return gradeCsvSumExe(bin, workdir);
+      },
+    },
   ];
+}
+
+function gradeWordFreqExe(exe: string, workdir: string): GradeResult {
+  const rng = mulberry32(9911);
+  const vocab = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "ultra", "lang", "fast", "safe"];
+  const bigWords: string[] = [];
+  for (let i = 0; i < 40000; i++) {
+    const w = vocab[Math.floor(rng() * vocab.length)];
+    bigWords.push(i % 5 === 0 ? w.toUpperCase() : w);
+  }
+  const cases = [
+    "",
+    "Hello, world! HELLO... world? 123 foo_bar Foo\n",
+    "z a b a z z c\n",
+    bigWords.join(" ") + "\n",
+  ];
+  let passed = 0, execUs = 0, sanitizerError = false;
+  let lastErr: string | undefined;
+  for (let i = 0; i < cases.length; i++) {
+    const f = join(workdir, `wf_${i}.txt`);
+    writeFileSync(f, cases[i]);
+    const counts = new Map<string, number>();
+    for (const m of cases[i].toLowerCase().matchAll(/[a-z]+/g)) {
+      counts.set(m[0], (counts.get(m[0]) ?? 0) + 1);
+    }
+    const exp = [...counts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([k, v]) => `${k} ${v}\n`).join("");
+    const t0 = performance.now();
+    const res = spawnSync(exe, [f], { encoding: "utf8", timeout: 10000 });
+    execUs += Math.round((performance.now() - t0) * 1000);
+    if (res.status !== 0) {
+      if (/AddressSanitizer|UndefinedBehaviorSanitizer/.test(res.stderr ?? "")) sanitizerError = true;
+      lastErr = (res.stderr ?? "").slice(0, 200);
+      continue;
+    }
+    if (res.stdout === exp) passed++;
+    else lastErr = `case ${i} mismatch: got ${JSON.stringify(res.stdout.slice(0, 120))} exp ${JSON.stringify(exp.slice(0, 120))}`;
+  }
+  return { passed: passed === cases.length && !sanitizerError, testsPassed: passed, testsTotal: cases.length, execUs, sanitizerError, error: lastErr };
+}
+
+function gradeCsvSumExe(exe: string, workdir: string): GradeResult {
+  const rng = mulberry32(7733);
+  const keys = Array.from({ length: 200 }, (_, i) => `acct_${String(i).padStart(3, "0")}`);
+  const bigRows: string[] = [];
+  for (let i = 0; i < 80000; i++) {
+    const k = keys[Math.floor(rng() * keys.length)];
+    const v = Math.floor(rng() * 2000) - 1000;
+    bigRows.push(`${k},${v}\n`);
+  }
+  const cases = [
+    "",
+    "b,10\na,-5\nb,25\na,5\nc,0\n",
+    "zebra,100000000000\napple,-99999999999\nzebra,-1\n",
+    bigRows.join(""),
+  ];
+  let passed = 0, execUs = 0, sanitizerError = false;
+  let lastErr: string | undefined;
+  for (let i = 0; i < cases.length; i++) {
+    const f = join(workdir, `csv_${i}.csv`);
+    writeFileSync(f, cases[i]);
+    const sums = new Map<string, bigint>();
+    for (const line of cases[i].split("\n")) {
+      if (!line) continue;
+      const idx = line.indexOf(",");
+      const k = line.slice(0, idx);
+      const v = BigInt(line.slice(idx + 1));
+      sums.set(k, (sums.get(k) ?? 0n) + v);
+    }
+    const exp = [...sums.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([k, v]) => `${k},${v}\n`).join("");
+    const t0 = performance.now();
+    const res = spawnSync(exe, [f], { encoding: "utf8", timeout: 10000 });
+    execUs += Math.round((performance.now() - t0) * 1000);
+    if (res.status !== 0) {
+      if (/AddressSanitizer|UndefinedBehaviorSanitizer/.test(res.stderr ?? "")) sanitizerError = true;
+      lastErr = (res.stderr ?? "").slice(0, 200);
+      continue;
+    }
+    if (res.stdout === exp) passed++;
+    else lastErr = `case ${i} mismatch: got ${JSON.stringify(res.stdout.slice(0, 120))} exp ${JSON.stringify(exp.slice(0, 120))}`;
+  }
+  return { passed: passed === cases.length && !sanitizerError, testsPassed: passed, testsTotal: cases.length, execUs, sanitizerError, error: lastErr };
 }
 
 function grade1dScalarC(
@@ -804,7 +1081,7 @@ function runTrial(task: TaskSpec, arm: "c" | "ultra", ultraSpec: string): TrialR
       writeFileSync(join(workdir, "solution.ultra"), "");
       prompt = [
         `Solve the following task in \`ultralang\` by writing \`solution.ultra\`.`,
-        `Verify with: \`${ULTRA_BIN} check solution.ultra\` and test with \`${ULTRA_BIN} run solution.ultra <fn> '<json_args>'\` (or \`${ULTRA_BIN} live solution.ultra\` for state machines).`,
+        `Verify with: \`${ULTRA_BIN} check solution.ultra\` and test with \`${ULTRA_BIN} run solution.ultra <fn> '<json_args>'\` (or \`${ULTRA_BIN} run --repl solution.ultra\` for state machines, or \`${ULTRA_BIN} build solution.ultra -o test_bin\` for standalone CLI tasks).`,
         `Be concise and finish once verified.`,
         "",
         "## ultralang Spec",
@@ -937,7 +1214,8 @@ for (const task of tasks) {
 
 const outDir = resolve(import.meta.dir, "results");
 mkdirSync(outDir, { recursive: true });
-const outFile = join(outDir, `eval-${Date.now()}.json`);
+const tagPart = EVAL_TAG ? `${EVAL_TAG}-` : "";
+const outFile = join(outDir, `eval-${tagPart}${Date.now()}.json`);
 writeFileSync(outFile, JSON.stringify({ model: `${PROVIDER}/${MODEL}`, thinking: THINKING, results }, null, 2));
 
 // Print concise comparison table

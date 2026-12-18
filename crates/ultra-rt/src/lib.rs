@@ -796,6 +796,11 @@ impl LiveRuntime {
                     let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
                     ultra_jit::io_jit::ultra_map_clear(vm);
                 }
+                FastStmt::MapSort { map, mode } => {
+                    let vm = resolve_fast_int(*map, base, stack, &prog.cstrings);
+                    let vmode = resolve_fast_int(*mode, base, stack, &prog.cstrings);
+                    ultra_jit::io_jit::ultra_map_sort(vm, vmode);
+                }
                 FastStmt::VecPush { vec, val } => {
                     let vv = resolve_fast_int(*vec, base, stack, &prog.cstrings);
                     let vx = resolve_fast_int(*val, base, stack, &prog.cstrings);

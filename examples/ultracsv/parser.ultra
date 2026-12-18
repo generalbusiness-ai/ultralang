@@ -1,0 +1,671 @@
+# High-speed RFC 4180 CSV parser, NEON row counter, CSV writer, & NDJSON writer.
+# Uses ARM64 NEON `mem_find_class`, `mem_find_u8`, `mem_count_u8` with zero-copy field slicing.
+
+# 1-line NEON byte-class LUTs (compile to bit-identical 256-entry .rodata tables!)
+lut CSV_UNQUOTED_STOP_LUT = ['\n', '\r', ',']
+lut CSV_QUOTE_NL_LUT = ['\n', '\r', '"']
+lut CSV_NEEDS_QUOTE_LUT = ['\n', '\r', '"', ',']
+lut CSV_JSON_ESC_LUT = [0..31, '"', '\\']
+
+const CSV_HEX_LOWER = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+
+io csv_reader_init (r:CsvReader, ptr, len)
+  r.ptr = ptr
+  r.len = len
+  r.pos = 0
+  r.eof = 0
+
+io csv_row_init (row:CsvRow)
+  row.ptrs = vec_new 32
+  row.lens = vec_new 32
+  row.count = 0
+  row.scratch = bytes_new 256
+  row.had_quote = 0
+  row.row_start = 0
+  row.row_end = 0
+
+io csv_field_ptr (row:CsvRow, idx) -> i64
+  p = vec_get row.ptrs idx
+  if p < 0
+    (bytes_ptr row.scratch) + (0 - p - 1)
+  else
+    p
+  end
+
+io csv_field_len (row:CsvRow, idx) -> i64
+  vec_get row.lens idx
+
+# Parse next RFC 4180 record into `row`. Returns 1 if a record was read, 0 on EOF.
+# Unquoted fields & non-escaped quoted fields are zero-copy slices into `r.ptr`!
+# Escaped quoted fields store `-(scratch_off + 1)` in `row.ptrs` to avoid a separate flags vec.
+io csv_next_row (r:CsvReader, row:CsvRow) -> i64
+  ptrs = row.ptrs
+  lens = row.lens
+  vec_trunc ptrs 0
+  vec_trunc lens 0
+  bytes_clear row.scratch
+  row.count = 0
+  row.had_quote = 0
+
+  if r.pos >= r.len
+    r.eof = 1
+    0
+  else
+    ptr = r.ptr
+    len = r.len
+    pos = r.pos
+    row.row_start = pos
+    c0 = ptr_read_u8 ptr pos
+
+    # Blank line -> empty row (0 fields), matching Python csv.reader
+    if c0 == '\n'
+      row.row_end = pos
+      r.pos = pos + 1
+      1
+    elif c0 == '\r'
+      row.row_end = pos
+      pos += 1
+      if pos < len && (ptr_read_u8 ptr pos) == '\n'
+        pos += 1
+      end
+      r.pos = pos
+      1
+    else
+      done = 0
+      row_end = pos
+      while done == 0
+        if pos >= len
+          # Trailing comma at EOF produces a final empty field
+          vec_push ptrs (ptr + pos)
+          vec_push lens 0
+          row_end = pos
+          done = 1
+          break
+        end
+
+        ch = ptr_read_u8 ptr pos
+        if ch == '"'
+          row.had_quote = 1
+          pos += 1
+          hit = mem_find_u8 (ptr + pos) (len - pos) '"'
+          if hit < 0
+            # Unclosed quote at EOF: take remainder as field
+            vec_push ptrs (ptr + pos)
+            vec_push lens (len - pos)
+            pos = len
+            row_end = pos
+            done = 1
+          else
+            qpos = pos + hit
+            after = qpos + 1
+            # Fast zero-copy path: closing '"' followed by ',', '\n', '\r', or EOF (no "" escape)
+            is_clean = 0
+            if after >= len
+              is_clean = 1
+            else
+              nc = ptr_read_u8 ptr after
+              if nc == ',' || nc == '\n' || nc == '\r'
+                is_clean = 1
+              end
+            end
+
+            if is_clean != 0
+              vec_push ptrs (ptr + pos)
+              vec_push lens hit
+              pos = after
+            else
+              # Unescape "" (and any non-standard trailing chars before delimiter) into scratch
+              sb = row.scratch
+              soff = bytes_len sb
+              in_q = 1
+              while in_q != 0
+                if hit > 0
+                  bytes_push sb (ptr + pos) hit
+                  pos += hit
+                end
+                if pos >= len
+                  in_q = 0
+                elif pos + 1 < len && (ptr_read_u8 ptr (pos + 1)) == '"'
+                  bytes_push_u8 sb '"'
+                  pos += 2
+                  if pos >= len
+                    in_q = 0
+                  else
+                    hit = mem_find_u8 (ptr + pos) (len - pos) '"'
+                    if hit < 0
+                      bytes_push sb (ptr + pos) (len - pos)
+                      pos = len
+                      in_q = 0
+                    end
+                  end
+                else
+                  pos += 1
+                  in_q = 0
+                end
+              end
+              if pos < len
+                tc = ptr_read_u8 ptr pos
+                if tc != ',' && tc != '\n' && tc != '\r'
+                  thit = mem_find_class (ptr + pos) (len - pos) CSV_UNQUOTED_STOP_LUT
+                  if thit < 0
+                    bytes_push sb (ptr + pos) (len - pos)
+                    pos = len
+                  else
+                    if thit > 0
+                      bytes_push sb (ptr + pos) thit
+                    end
+                    pos += thit
+                  end
+                end
+              end
+              vec_push ptrs (0 - soff - 1)
+              vec_push lens ((bytes_len sb) - soff)
+            end
+
+            # Consume delimiter after quoted field
+            if pos >= len
+              row_end = pos
+              done = 1
+            else
+              dc = ptr_read_u8 ptr pos
+              if dc == ','
+                pos += 1
+              elif dc == '\n'
+                row_end = pos
+                pos += 1
+                done = 1
+              elif dc == '\r'
+                row_end = pos
+                pos += 1
+                if pos < len && (ptr_read_u8 ptr pos) == '\n'
+                  pos += 1
+                end
+                done = 1
+              else
+                row_end = pos
+                done = 1
+              end
+            end
+          end
+        else
+          # Unquoted field: NEON mem_find_class stops at ',', '\n', '\r'
+          hit = mem_find_class (ptr + pos) (len - pos) CSV_UNQUOTED_STOP_LUT
+          if hit < 0
+            vec_push ptrs (ptr + pos)
+            vec_push lens (len - pos)
+            pos = len
+            row_end = pos
+            done = 1
+          else
+            vec_push ptrs (ptr + pos)
+            vec_push lens hit
+            pos += hit
+            dc = ptr_read_u8 ptr pos
+            if dc == ','
+              pos += 1
+            elif dc == '\n'
+              row_end = pos
+              pos += 1
+              done = 1
+            else
+              row_end = pos
+              pos += 1
+              if pos < len && (ptr_read_u8 ptr pos) == '\n'
+                pos += 1
+              end
+              done = 1
+            end
+          end
+        end
+      end
+
+      r.pos = pos
+      row.row_end = row_end
+      row.count = vec_len ptrs
+      1
+    end
+  end
+
+# Fast single-column RFC 4180 row extractor for `stats` and `filter` (zero vec_push!).
+# Populates out_box[0]=field_ptr, out_box[1]=field_len (-1 if missing), out_box[2]=had_quote, out_box[3]=row_end.
+# Returns 1 if a record was read, 0 on EOF.
+io csv_next_col (r:CsvReader, target_col, scratch, out_box:i64[]) -> i64
+  if r.pos >= r.len
+    r.eof = 1
+    0
+  else
+    ptr = r.ptr
+    len = r.len
+    pos = r.pos
+    c0 = ptr_read_u8 ptr pos
+
+    if c0 == '\n'
+      out_box[0] = ptr + pos
+      out_box[1] = -1
+      out_box[2] = 0
+      out_box[3] = pos
+      r.pos = pos + 1
+      1
+    elif c0 == '\r'
+      out_box[0] = ptr + pos
+      out_box[1] = -1
+      out_box[2] = 0
+      out_box[3] = pos
+      pos += 1
+      if pos < len && (ptr_read_u8 ptr pos) == '\n'
+        pos += 1
+      end
+      r.pos = pos
+      1
+    else
+      col = 0
+      found = 0
+      had_q = 0
+      row_end = pos
+      done = 0
+
+      while done == 0
+        if pos >= len
+          if col == target_col
+            out_box[0] = ptr + pos
+            out_box[1] = 0
+            found = 1
+          end
+          row_end = pos
+          done = 1
+          break
+        end
+
+        if col > target_col
+          # Fast-skip rest of row using NEON CSV_QUOTE_NL_LUT
+          while pos < len
+            hit = mem_find_class (ptr + pos) (len - pos) CSV_QUOTE_NL_LUT
+            if hit < 0
+              pos = len
+              row_end = pos
+              done = 1
+              break
+            end
+            pos += hit
+            sc = ptr_read_u8 ptr pos
+            if sc == '\n'
+              row_end = pos
+              pos += 1
+              done = 1
+              break
+            elif sc == '\r'
+              row_end = pos
+              pos += 1
+              if pos < len && (ptr_read_u8 ptr pos) == '\n'
+                pos += 1
+              end
+              done = 1
+              break
+            else
+              is_fs = (ptr_read_u8 ptr (pos - 1)) == ','
+              pos += 1
+              if is_fs != 0
+                had_q = 1
+                in_q = 1
+                while in_q != 0 && pos < len
+                  qh = mem_find_u8 (ptr + pos) (len - pos) '"'
+                  if qh < 0
+                    pos = len; in_q = 0
+                  else
+                    pos += qh + 1
+                    if pos < len && (ptr_read_u8 ptr pos) == '"'
+                      pos += 1
+                    else
+                      in_q = 0
+                    end
+                  end
+                end
+              end
+            end
+          end
+          if done == 0
+            row_end = pos
+            done = 1
+          end
+          break
+        end
+
+        ch = ptr_read_u8 ptr pos
+        if ch == '"'
+          had_q = 1
+          pos += 1
+          hit = mem_find_u8 (ptr + pos) (len - pos) '"'
+          if hit < 0
+            if col == target_col
+              out_box[0] = ptr + pos
+              out_box[1] = len - pos
+              found = 1
+            end
+            pos = len
+            row_end = pos
+            done = 1
+          else
+            qpos = pos + hit
+            after = qpos + 1
+            is_clean = 0
+            if after >= len
+              is_clean = 1
+            else
+              nc = ptr_read_u8 ptr after
+              if nc == ',' || nc == '\n' || nc == '\r'
+                is_clean = 1
+              end
+            end
+
+            if is_clean != 0
+              if col == target_col
+                out_box[0] = ptr + pos
+                out_box[1] = hit
+                found = 1
+              end
+              pos = after
+            else
+              want = (col == target_col)
+              if want != 0
+                bytes_clear scratch
+              end
+              in_q = 1
+              while in_q != 0
+                if hit > 0
+                  if want != 0
+                    bytes_push scratch (ptr + pos) hit
+                  end
+                  pos += hit
+                end
+                if pos >= len
+                  in_q = 0
+                elif pos + 1 < len && (ptr_read_u8 ptr (pos + 1)) == '"'
+                  if want != 0
+                    bytes_push_u8 scratch '"'
+                  end
+                  pos += 2
+                  if pos >= len
+                    in_q = 0
+                  else
+                    hit = mem_find_u8 (ptr + pos) (len - pos) '"'
+                    if hit < 0
+                      if want != 0
+                        bytes_push scratch (ptr + pos) (len - pos)
+                      end
+                      pos = len
+                      in_q = 0
+                    end
+                  end
+                else
+                  pos += 1
+                  in_q = 0
+                end
+              end
+              if pos < len
+                tc = ptr_read_u8 ptr pos
+                if tc != ',' && tc != '\n' && tc != '\r'
+                  thit = mem_find_class (ptr + pos) (len - pos) CSV_UNQUOTED_STOP_LUT
+                  if thit < 0
+                    if want != 0
+                      bytes_push scratch (ptr + pos) (len - pos)
+                    end
+                    pos = len
+                  else
+                    if thit > 0 && want != 0
+                      bytes_push scratch (ptr + pos) thit
+                    end
+                    pos += thit
+                  end
+                end
+              end
+              if want != 0
+                out_box[0] = bytes_ptr scratch
+                out_box[1] = bytes_len scratch
+                found = 1
+              end
+            end
+
+            if pos >= len
+              row_end = pos; done = 1
+            else
+              dc = ptr_read_u8 ptr pos
+              if dc == ','
+                pos += 1; col += 1
+              elif dc == '\n'
+                row_end = pos; pos += 1; done = 1
+              elif dc == '\r'
+                row_end = pos; pos += 1
+                if pos < len && (ptr_read_u8 ptr pos) == '\n'
+                  pos += 1
+                end
+                done = 1
+              else
+                row_end = pos; done = 1
+              end
+            end
+          end
+        else
+          hit = mem_find_class (ptr + pos) (len - pos) CSV_UNQUOTED_STOP_LUT
+          if hit < 0
+            if col == target_col
+              out_box[0] = ptr + pos
+              out_box[1] = len - pos
+              found = 1
+            end
+            pos = len; row_end = pos; done = 1
+          else
+            if col == target_col
+              out_box[0] = ptr + pos
+              out_box[1] = hit
+              found = 1
+            end
+            pos += hit
+            dc = ptr_read_u8 ptr pos
+            if dc == ','
+              pos += 1; col += 1
+            elif dc == '\n'
+              row_end = pos; pos += 1; done = 1
+            else
+              row_end = pos; pos += 1
+              if pos < len && (ptr_read_u8 ptr pos) == '\n'
+                pos += 1
+              end
+              done = 1
+            end
+          end
+        end
+      end
+
+      if found == 0
+        out_box[0] = ptr
+        out_box[1] = -1
+      end
+      out_box[2] = had_q
+      out_box[3] = row_end
+      r.pos = pos
+      1
+    end
+  end
+
+# Parse & persist the header row into `CsvHeader` (with O(1) name -> 0-based col map).
+# Returns 1 if a header was present, 0 if empty file.
+io csv_parse_header (r:CsvReader, hdr:CsvHeader, tmp_row:CsvRow) -> i64
+  hdr.buf = bytes_new 256
+  hdr.offs = vec_new 32
+  hdr.lens = vec_new 32
+  hdr.count = 0
+  hdr.name_map = map_new
+
+  got = csv_next_row r tmp_row
+  if got == 0
+    0
+  else
+    nc = tmp_row.count
+    for i 0 nc
+      fp = csv_field_ptr tmp_row i
+      fl = csv_field_len tmp_row i
+      off = bytes_len hdr.buf
+      if fl > 0
+        bytes_push hdr.buf fp fl
+      end
+      vec_push hdr.offs off
+      vec_push hdr.lens fl
+      # Store first occurrence (or overwrite — map_set_i64 gives O(1) lookup)
+      if (map_has hdr.name_map fp fl) == 0
+        map_set_i64 hdr.name_map fp fl i
+      end
+    end
+    hdr.count = nc
+    1
+  end
+
+io csv_hdr_ptr (hdr:CsvHeader, idx) -> i64
+  (bytes_ptr hdr.buf) + (vec_get hdr.offs idx)
+
+io csv_hdr_len (hdr:CsvHeader, idx) -> i64
+  vec_get hdr.lens idx
+
+# Ultra-fast RFC 4180 data row counter (excludes header row).
+# Uses ARM64 NEON `mem_count_u8` when no quotes/CR exist, else NEON `mem_find_class` quote-aware scanner!
+io csv_count_data_rows (ptr, len) -> i64
+  if len <= 0
+    0
+  else
+    has_q = mem_find_u8 ptr len '"'
+    has_cr = mem_find_u8 ptr len '\r'
+    if has_q < 0 && has_cr < 0
+      nl = mem_count_u8 ptr len '\n'
+      last = ptr_read_u8 ptr (len - 1)
+      tot = nl + (if last != '\n' then 1 else 0 end)
+      if tot > 0 then (tot - 1) else 0 end
+    else
+      # Quote- and CRLF-aware RFC 4180 NEON row scanner
+      pos = 0
+      tot = 0
+      row_start = 0
+      while pos < len
+        hit = mem_find_class (ptr + pos) (len - pos) CSV_QUOTE_NL_LUT
+        if hit < 0
+          pos = len
+          if pos > row_start
+            tot += 1
+          end
+          break
+        end
+        pos += hit
+        ch = ptr_read_u8 ptr pos
+        if ch == '\n'
+          tot += 1
+          pos += 1
+          row_start = pos
+        elif ch == '\r'
+          tot += 1
+          pos += 1
+          if pos < len && (ptr_read_u8 ptr pos) == '\n'
+            pos += 1
+          end
+          row_start = pos
+        else
+          # '"' only opens a quoted field at start-of-field (start of row or right after ',')
+          at_field_start = if pos == row_start then 1 else ((ptr_read_u8 ptr (pos - 1)) == ',') end
+          pos += 1
+          if at_field_start != 0
+            in_q = 1
+            while in_q != 0 && pos < len
+              qh = mem_find_u8 (ptr + pos) (len - pos) '"'
+              if qh < 0
+                pos = len
+                in_q = 0
+              else
+                pos += qh + 1
+                if pos < len && (ptr_read_u8 ptr pos) == '"'
+                  pos += 1
+                else
+                  in_q = 0
+                end
+              end
+            end
+            if pos >= len && pos > row_start
+              tot += 1
+            end
+          else
+            if pos >= len && pos > row_start
+              tot += 1
+            end
+          end
+        end
+      end
+      if tot > 0 then (tot - 1) else 0 end
+    end
+  end
+
+# Write one RFC 4180 CSV field (QUOTE_MINIMAL: quotes only if containing ',', '"', '\n', or '\r').
+io csv_write_field (out, ptr, len)
+  if len <= 0
+    0
+  else
+    need = mem_find_class ptr len CSV_NEEDS_QUOTE_LUT
+    if need < 0
+      bytes_push out ptr len
+    else
+      bytes_push_u8 out '"'
+      p = 0
+      while p < len
+        qh = mem_find_u8 (ptr + p) (len - p) '"'
+        if qh < 0
+          bytes_push out (ptr + p) (len - p)
+          break
+        else
+          if qh > 0
+            bytes_push out (ptr + p) qh
+          end
+          bytes_push out "\"\"" 2
+          p += qh + 1
+        end
+      end
+      bytes_push_u8 out '"'
+    end
+  end
+
+# Write JSON-escaped string body (without surrounding quotes).
+io csv_write_json_body (out, ptr, len)
+  if len > 0
+    hit = mem_find_class ptr len CSV_JSON_ESC_LUT
+    if hit < 0
+      bytes_push out ptr len
+    else
+      p = 0
+      while p < len
+        h = if p == 0 then hit else (mem_find_class (ptr + p) (len - p) CSV_JSON_ESC_LUT) end
+        if h < 0
+          bytes_push out (ptr + p) (len - p)
+          break
+        end
+        if h > 0
+          bytes_push out (ptr + p) h
+          p += h
+        end
+        ch = ptr_read_u8 ptr p
+        p += 1
+        match ch
+          '"' => bytes_push out "\\\"" 2
+          '\\' => bytes_push out "\\\\" 2
+          '\n' => bytes_push out "\\n" 2
+          '\r' => bytes_push out "\\r" 2
+          '\t' => bytes_push out "\\t" 2
+          8 => bytes_push out "\\b" 2
+          12 => bytes_push out "\\f" 2
+          _ =>
+            bytes_push out "\\u00" 4
+            bytes_push_u8 out (const_get CSV_HEX_LOWER ((ch >> 4) & 15))
+            bytes_push_u8 out (const_get CSV_HEX_LOWER (ch & 15))
+        end
+      end
+    end
+  end
+
+# Write one JSON-escaped string literal `"..."` (matching Python `json.dumps(..., ensure_ascii=False)`).
+io csv_write_json_str (out, ptr, len)
+  bytes_push_u8 out '"'
+  csv_write_json_body out ptr len
+  bytes_push_u8 out '"'

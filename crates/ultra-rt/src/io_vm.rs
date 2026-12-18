@@ -379,6 +379,10 @@ pub enum FastStmt {
     MapClear {
         map: FastArg,
     },
+    MapSort {
+        map: FastArg,
+        mode: FastArg,
+    },
     VecPush {
         vec: FastArg,
         val: FastArg,
@@ -727,6 +731,12 @@ impl<'a> SlotCompiler<'a> {
                 IoStmt::MapClear { map } => {
                     out.push(FastStmt::MapClear {
                         map: self.resolve_int_arg(map)?,
+                    });
+                }
+                IoStmt::MapSort { map, mode } => {
+                    out.push(FastStmt::MapSort {
+                        map: self.resolve_int_arg(map)?,
+                        mode: self.resolve_int_arg(mode)?,
                     });
                 }
                 IoStmt::VecPush { vec, val } => {

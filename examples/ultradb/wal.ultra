@@ -1,0 +1,169 @@
+# Crash-safe binary WAL engine for examples/ultradb.
+#
+# Binary WAL record layout (little-endian):
+#   [0..4]                magic    = "UW01" (0x31305755 LE)
+#   [4]                   op       = 1 (PUT) | 2 (DEL)
+#   [5..9]                klen     = u32 LE key byte length
+#   [9..13]               vlen     = u32 LE value byte length (0 for DEL)
+#   [13..13+klen]         key      = raw key bytes
+#   [13+klen..13+k+v]     val      = raw value bytes
+#   [13+k+v..21+k+v]      checksum = i64 LE `mem_hash` over bytes [0..13+k+v]
+#
+# Truncated or checksum-mismatched tail records are safely ignored during replay.
+
+# Little-endian encoders into `bytes`.
+io wal_push_u32_le (b, v)
+  bytes_push_u8 b (v & 0xFF)
+  bytes_push_u8 b ((v >> 8) & 0xFF)
+  bytes_push_u8 b ((v >> 16) & 0xFF)
+  bytes_push_u8 b ((v >> 24) & 0xFF)
+
+io wal_push_i64_le (b, v)
+  bytes_push_u8 b (v & 0xFF)
+  bytes_push_u8 b ((v >> 8) & 0xFF)
+  bytes_push_u8 b ((v >> 16) & 0xFF)
+  bytes_push_u8 b ((v >> 24) & 0xFF)
+  bytes_push_u8 b ((v >> 32) & 0xFF)
+  bytes_push_u8 b ((v >> 40) & 0xFF)
+  bytes_push_u8 b ((v >> 48) & 0xFF)
+  bytes_push_u8 b ((v >> 56) & 0xFF)
+
+# Append one checksummed binary WAL record (op=1 PUT, op=2 DEL) to `b`.
+io wal_encode_record (b, op, kp, kl, vp, vl)
+  rec_start = bytes_len b
+  # Magic "UW01" = 0x31305755 LE
+  bytes_push_u8 b 'U'
+  bytes_push_u8 b 'W'
+  bytes_push_u8 b '0'
+  bytes_push_u8 b '1'
+  bytes_push_u8 b op
+  wal_push_u32_le b kl
+  wal_push_u32_le b vl
+  if kl > 0
+    bytes_push b kp kl
+  end
+  if vl > 0
+    bytes_push b vp vl
+  end
+  payload_len = 13 + kl + vl
+  h = mem_hash ((bytes_ptr b) + rec_start) payload_len
+  wal_push_i64_le b h
+
+# Replay raw WAL buffer (raw_ptr, raw_len) into `db.kv`.
+# When `keep_wal != 0`, also copies the valid prefix [0..pos] into `db.wal_buf` for appending.
+# Any truncated or corrupt tail record stops replay cleanly without losing prior committed records.
+io wal_replay (db:DbState, raw_ptr, raw_len, keep_wal)
+  kv = db.kv
+  wb = db.wal_buf
+  pos = 0
+  recs = 0
+  corrupt = 0
+
+  while pos < raw_len
+    rem = raw_len - pos
+    # Minimum record size is 13 header bytes + 8 checksum bytes = 21 bytes
+    if rem < 21
+      corrupt = 1
+      break
+    end
+
+    # Verify 4-byte magic "UW01"
+    m0 = ptr_read_u8 raw_ptr pos
+    m1 = ptr_read_u8 raw_ptr (pos + 1)
+    m2 = ptr_read_u8 raw_ptr (pos + 2)
+    m3 = ptr_read_u8 raw_ptr (pos + 3)
+    if m0 != 'U' || m1 != 'W' || m2 != '0' || m3 != '1'
+      corrupt = 1
+      break
+    end
+
+    op = ptr_read_u8 raw_ptr (pos + 4)
+    if op != 1 && op != 2
+      corrupt = 1
+      break
+    end
+
+    kl = (ptr_read_i32 raw_ptr (pos + 5)) & 0xFFFFFFFF
+    vl = (ptr_read_i32 raw_ptr (pos + 9)) & 0xFFFFFFFF
+
+    if (op == 2 && vl != 0) || kl > rem || vl > rem
+      corrupt = 1
+      break
+    end
+
+    payload_len = 13 + kl + vl
+    rec_len = payload_len + 8
+    if rec_len > rem
+      corrupt = 1
+      break
+    end
+
+    expected = mem_hash (raw_ptr + pos) payload_len
+    stored = ptr_read_i64 raw_ptr (pos + payload_len)
+    if expected != stored
+      corrupt = 1
+      break
+    end
+
+    kp = raw_ptr + pos + 13
+    if op == 1
+      vp = kp + kl
+      map_set kv kp kl vp vl
+    else
+      map_del kv kp kl
+    end
+
+    recs += 1
+    pos += rec_len
+  end
+
+  if keep_wal != 0 && pos > 0
+    bytes_push wb raw_ptr pos
+  end
+  db.wal_records = recs
+  db.valid_bytes = pos
+  db.total_bytes = raw_len
+  db.corrupt_tail = corrupt
+  DB_OPEN corrupt
+
+# Apply a PUT mutation in memory and append checksummed PUT record to `db.wal_buf`.
+io wal_put (db:DbState, kp, kl, vp, vl)
+  kv = db.kv
+  wb = db.wal_buf
+  map_set kv kp kl vp vl
+  wal_encode_record wb 1 kp kl vp vl
+  db.wal_records += 1
+  db.valid_bytes = bytes_len wb
+  db.dirty = 1
+
+# Apply a DEL mutation in memory and append checksummed DEL tombstone record to `db.wal_buf`.
+io wal_del (db:DbState, kp, kl)
+  kv = db.kv
+  wb = db.wal_buf
+  map_del kv kp kl
+  wal_encode_record wb 2 kp kl 0 0
+  db.wal_records += 1
+  db.valid_bytes = bytes_len wb
+  db.dirty = 1
+
+# Compact `db.wal_buf` to contain only live keys from `db.kv` (removing overwrites & tombstones).
+io wal_compact_into (db:DbState, out_buf)
+  kv = db.kv
+  n = map_len kv
+  for i 0 n
+    kp = map_key_ptr kv i
+    kl = map_key_len kv i
+    vp = map_val_ptr kv i
+    vl = map_val_len kv i
+    wal_encode_record out_buf 1 kp kl vp vl
+  end
+  db.wal_records = n
+  db.valid_bytes = bytes_len out_buf
+  db.total_bytes = db.valid_bytes
+  db.corrupt_tail = 0
+  db.dirty = 1
+  WAL_COMPACT
+
+# Flush `buf` to disk at (db_ptr, db_len). Returns 0 on success, -1 on error.
+io wal_flush_buf (db_ptr, db_len, buf) -> i64
+  file_write db_ptr db_len (bytes_ptr buf) (bytes_len buf)

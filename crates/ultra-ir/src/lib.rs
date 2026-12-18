@@ -617,6 +617,9 @@ pub enum IoStmt {
     MapSetI64 { map: IoArg, kptr: IoArg, klen: IoArg, val: IoArg },
     /// Removes all entries from a `map`.
     MapClear { map: IoArg },
+    /// Sorts dense `map` entries in-place and rebuilds the hash index.
+    /// `mode`: 0 = key asc (default), 1 = key desc, 2 = val_i64 asc + key asc, 3 = val_i64 desc + key asc.
+    MapSort { map: IoArg, mode: IoArg },
     /// Appends `val` to an auto-growing `vec`.
     VecPush { vec: IoArg, val: IoArg },
     /// Bounds-checked write `v[idx] = val` (no-op if out of bounds).
@@ -1090,6 +1093,7 @@ where
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
+            | IoStmt::MapSort { .. }
             | IoStmt::VecPush { .. }
             | IoStmt::VecSet { .. }
             | IoStmt::VecClear { .. }
@@ -1195,6 +1199,7 @@ fn rewrite_io_stmts(
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
+            | IoStmt::MapSort { .. }
             | IoStmt::VecPush { .. }
             | IoStmt::VecSet { .. }
             | IoStmt::VecClear { .. }
@@ -1340,15 +1345,33 @@ fn resolve_struct_expr(
             }
             "__struct_cast" => {
                 let (Some(IoArg::Str(sname)), Some(val_arg)) = (args.first(), args.get(1)) else {
-                    return Err(format!("in io `{io_name}`: invalid struct type annotation"));
+                    return Err(format!("in io `{io_name}`: invalid type annotation"));
                 };
+                let v = val_arg.clone();
+                if sname == "vec" {
+                    *expr = IoExpr::Val(v);
+                    return Ok(Some(InferredVarTy::Array(9)));
+                }
+                if let Some(elem) = sname.strip_suffix("[]") {
+                    let esz = match elem {
+                        "u8" => 1u8,
+                        "i32" | "u32" => 4u8,
+                        "i64" | "int" | "ptr" => 8u8,
+                        _ => {
+                            return Err(format!(
+                                "in io `{io_name}`: unknown array type `{sname}` in type annotation"
+                            ));
+                        }
+                    };
+                    *expr = IoExpr::Val(v);
+                    return Ok(Some(InferredVarTy::Array(esz)));
+                }
                 if !structs.contains_key(sname) {
                     return Err(format!(
                         "in io `{io_name}`: unknown struct `{sname}` in type annotation"
                     ));
                 }
                 let sname_owned = sname.clone();
-                let v = val_arg.clone();
                 *expr = IoExpr::Val(v);
                 return Ok(Some(InferredVarTy::Struct(sname_owned)));
             }
@@ -1483,6 +1506,7 @@ fn resolve_struct_stmts(
             | IoStmt::MapSet { .. }
             | IoStmt::MapSetI64 { .. }
             | IoStmt::MapClear { .. }
+            | IoStmt::MapSort { .. }
             | IoStmt::VecPush { .. }
             | IoStmt::VecSet { .. }
             | IoStmt::VecClear { .. }

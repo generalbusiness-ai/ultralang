@@ -829,6 +829,16 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                         &[vm],
                     );
                 }
+                IoStmt::MapSort { map, mode } => {
+                    let vm = self.eval_arg(map)?;
+                    let vmode = self.eval_arg(mode)?;
+                    let _ = crate::io_jit::emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        crate::io_jit::ultra_map_sort as *const () as usize,
+                        &[vm, vmode],
+                    );
+                }
                 IoStmt::VecPush { vec, val } => {
                     let vv = self.eval_arg(vec)?;
                     let vx = self.eval_arg(val)?;

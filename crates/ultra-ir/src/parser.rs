@@ -58,6 +58,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     "end"
                         | "state"
                         | "const"
+                        | "lut"
                         | "struct"
                         | "fn"
                         | "tx"
@@ -108,6 +109,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             "const" => {
                 flush_section(&mut module, &mut section, line_no)?;
                 parse_const_start(line, line_no, &mut module, &mut section)?;
+            }
+            "lut" => {
+                flush_section(&mut module, &mut section, line_no)?;
+                parse_lut_decl(line, line_no, &mut module)?;
             }
             "struct" => {
                 flush_section(&mut module, &mut section, line_no)?;
@@ -1536,8 +1541,159 @@ fn parse_const_start(
     Ok(())
 }
 
+fn parse_const_atom(tok: &str, line_no: usize) -> Result<i64, ParseError> {
+    if tok.len() >= 3 && tok.starts_with('\'') && tok.ends_with('\'') {
+        let inner = &tok[1..tok.len() - 1];
+        let b = match inner {
+            "\\n" => b'\n',
+            "\\r" => b'\r',
+            "\\t" => b'\t',
+            "\\0" => 0u8,
+            "\\\\" => b'\\',
+            "\\'" => b'\'',
+            "\\\"" => b'"',
+            s if s.len() == 1 => s.as_bytes()[0],
+            _ => {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("invalid char literal `{tok}` in const/lut"),
+                ));
+            }
+        };
+        return Ok(b as i64);
+    }
+    parse_i64(tok, line_no, "const value")
+}
+
+/// Splits a comma/whitespace-separated list while preserving `' '` / `','` / `'\''` char literals.
+fn split_const_tokens(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            // Handle char range `'a'..'z'` as a single token!
+            if i + 2 <= bytes.len() && &bytes[i..i + 2] == b".." {
+                i += 2;
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                }
+            }
+            out.push(body[start..i].to_string());
+        } else {
+            while i < bytes.len() && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push(body[start..i].to_string());
+        }
+    }
+    out
+}
+
+/// Parses 1-line byte-class LUT sugar:
+///   `lut NAME = [',', '\n', '\r', '"']`
+///   `lut NAME = [0..31, '"', '\\']`
+///   `lut NAME = ~[' ', '\t', '\n', '\r']`
+/// Compiles directly into a canonical 256-entry `ConstDef` (zero new IR variants!).
+fn parse_lut_decl(line: &str, line_no: usize, module: &mut Module) -> Result<(), ParseError> {
+    let rest = line
+        .strip_prefix("lut")
+        .ok_or_else(|| ParseError::new(line_no, "expected: lut <NAME> = [~][items...]"))?
+        .trim();
+    let (name_part, rhs_raw) = rest
+        .split_once('=')
+        .ok_or_else(|| ParseError::new(line_no, "expected: lut <NAME> = [items...]"))?;
+    let name = name_part.trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return Err(ParseError::new(
+            line_no,
+            format!("invalid lut name `{name}`"),
+        ));
+    }
+    let rhs = rhs_raw.trim();
+    let (invert, bracketed) = if let Some(r) = rhs.strip_prefix('~') {
+        (true, r.trim())
+    } else {
+        (false, rhs)
+    };
+    let inner = bracketed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| {
+            ParseError::new(
+                line_no,
+                "lut expects: lut <NAME> = [a, b..c, ...] or ~[a, b..c, ...]",
+            )
+        })?;
+    let mut table = vec![if invert { 1i64 } else { 0i64 }; 256];
+    let set_val = if invert { 0i64 } else { 1i64 };
+    for tok in split_const_tokens(inner) {
+        if let Some((lo_s, hi_s)) = tok.split_once("..") {
+            let lo = parse_const_atom(lo_s.trim(), line_no)?;
+            let hi = parse_const_atom(hi_s.trim(), line_no)?;
+            if !(0..=255).contains(&lo) || !(0..=255).contains(&hi) || lo > hi {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("lut byte range `{tok}` must be within 0..255 with lo <= hi"),
+                ));
+            }
+            for b in lo..=hi {
+                table[b as usize] = set_val;
+            }
+        } else {
+            let v = parse_const_atom(&tok, line_no)?;
+            if !(0..=255).contains(&v) {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("lut byte value `{tok}` out of range 0..255"),
+                ));
+            }
+            table[v as usize] = set_val;
+        }
+    }
+    module.consts.push(crate::ConstDef {
+        name: name.to_string(),
+        values: table,
+    });
+    Ok(())
+}
+
 fn parse_const_items(text: &str, vals: &mut Vec<i64>, line_no: usize) -> Result<bool, ParseError> {
-    let (body, closed) = match text.find(']') {
+    let (body, closed) = match text.rfind(']') {
         Some(pos) => {
             let tail = text[pos + 1..].trim();
             if !tail.is_empty() {
@@ -1550,12 +1706,8 @@ fn parse_const_items(text: &str, vals: &mut Vec<i64>, line_no: usize) -> Result<
         }
         None => (text, false),
     };
-    for raw in body.split(|c: char| c == ',' || c.is_whitespace()) {
-        let tok = raw.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        vals.push(parse_i64(tok, line_no, "const value")?);
+    for tok in split_const_tokens(body) {
+        vals.push(parse_const_atom(&tok, line_no)?);
     }
     Ok(closed)
 }

@@ -984,6 +984,36 @@ pub extern "C" fn ultra_map_clear(h: i64) -> i64 {
     0
 }
 
+pub extern "C" fn ultra_map_sort(h: i64, mode: i64) -> i64 {
+    let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
+        return 0;
+    };
+    MAPS_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        if let Some(Some(m)) = v.get_mut(idx) {
+            let val_i64 = |val: &UltraMapVal| match val {
+                UltraMapVal::Int(x) => *x,
+                UltraMapVal::Bytes(_) => 0,
+            };
+            match mode {
+                1 => m.entries.sort_unstable_by(|x, y| y.key.cmp(&x.key)),
+                2 => m
+                    .entries
+                    .sort_unstable_by(|x, y| val_i64(&x.val).cmp(&val_i64(&y.val)).then_with(|| x.key.cmp(&y.key))),
+                3 => m
+                    .entries
+                    .sort_unstable_by(|x, y| val_i64(&y.val).cmp(&val_i64(&x.val)).then_with(|| x.key.cmp(&y.key))),
+                _ => m.entries.sort_unstable_by(|x, y| x.key.cmp(&y.key)),
+            }
+            m.index.clear();
+            for (i, e) in m.entries.iter().enumerate() {
+                m.index.insert(e.key.clone(), i);
+            }
+        }
+    });
+    0
+}
+
 pub extern "C" fn ultra_map_key_ptr(h: i64, entry_idx: i64) -> i64 {
     let Some(idx) = decode_handle(h, MAPS_HANDLE_TAG) else {
         return 0;
@@ -1695,6 +1725,9 @@ fn stmts_eligible(
                 && arg_is_non_buf_int(val, local_bufs)
         }
         IoStmt::MapClear { map } => arg_is_non_buf_int(map, local_bufs),
+        IoStmt::MapSort { map, mode } => {
+            arg_is_non_buf_int(map, local_bufs) && arg_is_non_buf_int(mode, local_bufs)
+        }
         IoStmt::VecPush { vec, val } => {
             arg_is_non_buf_int(vec, local_bufs) && arg_is_non_buf_int(val, local_bufs)
         }
@@ -2478,6 +2511,16 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         self.ptr_ty,
                         ultra_map_clear as *const () as usize,
                         &[vm],
+                    );
+                }
+                IoStmt::MapSort { map, mode } => {
+                    let vm = self.eval_arg(map)?;
+                    let vmode = self.eval_arg(mode)?;
+                    let _ = emit_intrinsic_call(
+                        self.b,
+                        self.ptr_ty,
+                        ultra_map_sort as *const () as usize,
+                        &[vm, vmode],
                     );
                 }
                 IoStmt::VecPush { vec, val } => {
