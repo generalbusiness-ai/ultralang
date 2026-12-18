@@ -90,6 +90,18 @@ Every major v0.3 feature came directly from watching agents trip:
   recent agent sessions for parse/type/runtime errors and compiler workarounds,
   then land minimal general-purpose fixes backed by end-to-end tests.
 
+### 5. Corpus-driven radical upgrades (`v0.4`)
+
+Mining 48 real agent sessions and all 16 apps (73 `.ultra` files, 25,943 lines)
+uncovered four systemic bottlenecks — and led to four structural upgrades:
+
+| Corpus finding | `v0.4` upgrade | Measured impact |
+| --- | --- | --- |
+| 13/13 real apps hit the 4,096-state BFS cap due to cosmetic counters (`tick`, `score`, `x`) | Exact SSA-dataflow **Cone-of-Influence (COI) invariant slicing** + static schema discharge (`ultra-check`) | **16/16** real apps now prove `exhaustive:true` in milliseconds |
+| Only 82/566 `io` routines (14.5%) compiled natively; 85.5% fell back to `io_vm` | **100% native Cranelift ARM64/x86_64 `io`** (`IoHostVtable` trampolines) + batched `finalize_definitions` + 2-tier lazy fast-boot for standalone CLIs | **623/623 (100%)** native coverage; standalone startup **2.8× faster** (`34 ms → 12 ms`) |
+| 2,981 `io_call`/`step`/`call` dispatch prefixes + 45 functions with 6–96 `sel` chains + prefix arithmetic bloat | **Unified direct calls**, first-class **`const NAME = [...]`** `.rodata` tables (`const_get`/`const_len`), and full **infix expressions** (`+ - * / % == != < <= > >= && \|\| & \| ^ << >> !`) across `fn`/`tx`/`io` | Bit-identical BLAKE3 SSA hashes; `ultrawc/cli.ultra` shrank **24%** |
+| 12 hand-rolled `itoa`s, 12 string comparers, and byte-by-byte scans across apps | Built-in native intrinsics: `mem_eq`, `mem_find` (SIMD `memmem`), `fmt_i64`, `parse_i64` | **`ultrawc -l`** runs **3.5× faster** than macOS `/usr/bin/wc -l` (`18.6 ms` vs `65.7 ms` on 50 MB); **`ultrawc -lwc`** beats `/usr/bin/wc` by **1.38×** (`69.0 ms` vs `95.3 ms`); **`ultragrep`** beats `/usr/bin/grep` on **all 5 benchmarks** (up to **23× faster** on 50 MB `-F -i -c`) |
+
 ## Architecture
 
 - `crates/ultra-ir` — Flat SSA IR, parser, canonical formatter, BLAKE3 hashing, binary codec
@@ -115,8 +127,8 @@ Every major v0.3 feature came directly from watching agents trip:
 ### Drop-In Unix CLIs & Network Services (Standalone Binaries + Formal Invariants)
 - `examples/harness` — 4-agent live-swappable CLI coding harness with HTTP tool loop and wake-inbox handoffs
 - `examples/redis` — Drop-in RESP2 Redis server (Strings, Lists, Hashes, Sets, multi-DB `SELECT`, ms TTL, globs, `WRONGTYPE`, 32-client `poll` + pipelining, `--port`/`--bind`; `test_redis.py`)
-- `examples/ultragrep` — 100% drop-in POSIX/GNU `grep` standalone binary (BRE/ERE + Cranelift-native `-F`, recursive walk, exit `0`/`1`/`2`; 61 differential tests byte-for-byte vs `/usr/bin/grep`, `test_ultragrep.py`)
-- `examples/ultrawc` — 100% drop-in POSIX/macOS `wc` standalone binary (Cranelift-native streaming scanner, `-l/-w/-c/-m/-L`, stdin/multi-file totals; 65 differential tests byte-for-byte vs `/usr/bin/wc`, `test_ultrawc.py`)
+- `examples/ultragrep` — 100% drop-in POSIX/GNU `grep` standalone binary (BRE/ERE + Cranelift-native `-F`, recursive walk, exit `0`/`1`/`2`; 75+ differential tests byte-for-byte vs `/usr/bin/grep`, beats `/usr/bin/grep` on all 5 benchmarks up to 23×; `test_ultragrep.py`)
+- `examples/ultrawc` — 100% drop-in POSIX/macOS `wc` standalone binary (UltraLang v0.4 `const WS_LUT` + SIMD `mem_find` + `fmt_i64`, `-l/-w/-c/-m/-L`, stdin/multi-file totals; 65 differential tests byte-for-byte vs `/usr/bin/wc`, 3.5× faster on `-l` & 1.38× faster on `-lwc`; `test_ultrawc.py`)
 - `examples/http_server` — Drop-in HTTP/1.1 static + REST server with Keep-Alive, `/health`, and Prometheus `/metrics` (`test_http.py`)
 - `examples/chat_server` — Drop-in RFC 1459/2812 IRC server (`--port 6667`, 32 concurrent clients, proving RFD0001's 8 `no_ghost_member` / `unreg_no_channels` invariants live; `test_irc.py`)
 - `examples/task_queue` — 32-client TCP job queue proving 10 relational invariants (`no_dangling`, `col_implies_no_rel`, `count_eq`; `test_tq.py`)
