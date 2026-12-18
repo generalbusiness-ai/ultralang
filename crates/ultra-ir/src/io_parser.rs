@@ -2628,7 +2628,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
                 fd: parse_io_arg(&toks[1], line_no)?,
             })
         }
-        "file_read" | "dir_list" | "path_stat" | "env_get" => {
+        "file_read" | "dir_list" | "dir_list_typed" | "path_stat" | "env_get" => {
             let head = toks[0].as_str();
             let (p_arg, l_arg) = if toks.len() == 2 {
                 let p = parse_io_arg(&toks[1], line_no)?;
@@ -2654,6 +2654,7 @@ fn parse_io_expr(toks: &[String], line_no: usize) -> Result<IoExpr, ParseError> 
             Ok(match head {
                 "file_read" => IoExpr::FileRead { path_ptr: p_arg, path_len: l_arg },
                 "dir_list" => IoExpr::DirList { path_ptr: p_arg, path_len: l_arg },
+                "dir_list_typed" => IoExpr::DirListTyped { path_ptr: p_arg, path_len: l_arg },
                 "path_stat" => IoExpr::PathStat { path_ptr: p_arg, path_len: l_arg },
                 _ => IoExpr::EnvGet { name_ptr: p_arg, name_len: l_arg },
             })

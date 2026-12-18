@@ -555,6 +555,8 @@ pub enum IoExpr {
     FileRead { path_ptr: IoArg, path_len: IoArg },
     /// Portable POSIX directory listing into a `\n`-delimited `bytes` handle (skips `.`/`..`, `0` on error).
     DirList { path_ptr: IoArg, path_len: IoArg },
+    /// Zero-`lstat` typed directory listing (`f\tname\n`, `d\tname\n`, `l\tname\n`, `?\tname\n`, skips `.`/`..`).
+    DirListTyped { path_ptr: IoArg, path_len: IoArg },
     /// Portable POSIX `lstat`: `>= 0` regular file byte size, `-2` directory, `-3` symlink/other, `-1` error/missing.
     PathStat { path_ptr: IoArg, path_len: IoArg },
     /// Portable environment variable read into a `bytes` handle (`0` if unset).
@@ -1581,6 +1583,7 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 | IoExpr::VecNew { .. }
                 | IoExpr::FileRead { .. }
                 | IoExpr::DirList { .. }
+                | IoExpr::DirListTyped { .. }
                 | IoExpr::EnvGet { .. }
                 | IoExpr::ReCompile { .. }
                 | IoExpr::IoReadAll { .. }

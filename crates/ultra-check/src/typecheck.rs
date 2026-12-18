@@ -292,6 +292,7 @@ fn check_io_expr_vars(
         | IoExpr::MemFindClass { ptr, len, .. }
         | IoExpr::FileRead { path_ptr: ptr, path_len: len }
         | IoExpr::DirList { path_ptr: ptr, path_len: len }
+        | IoExpr::DirListTyped { path_ptr: ptr, path_len: len }
         | IoExpr::PathStat { path_ptr: ptr, path_len: len }
         | IoExpr::EnvGet { name_ptr: ptr, name_len: len } => {
             check_io_arg(ptr, bound_vars)?;
@@ -727,6 +728,7 @@ fn check_io_expr(
         | IoExpr::IoReadAll { .. }
         | IoExpr::FileRead { .. }
         | IoExpr::DirList { .. }
+        | IoExpr::DirListTyped { .. }
         | IoExpr::PathStat { .. }
         | IoExpr::EnvGet { .. }
         | IoExpr::ReCompile { .. }

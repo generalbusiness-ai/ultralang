@@ -260,6 +260,10 @@ pub enum FastExpr {
         path_ptr: FastArg,
         path_len: FastArg,
     },
+    DirListTyped {
+        path_ptr: FastArg,
+        path_len: FastArg,
+    },
     PathStat {
         path_ptr: FastArg,
         path_len: FastArg,
@@ -1293,6 +1297,10 @@ impl<'a> SlotCompiler<'a> {
                 path_len: self.resolve_int_arg(path_len)?,
             }),
             IoExpr::DirList { path_ptr, path_len } => Ok(FastExpr::DirList {
+                path_ptr: self.resolve_int_arg(path_ptr)?,
+                path_len: self.resolve_int_arg(path_len)?,
+            }),
+            IoExpr::DirListTyped { path_ptr, path_len } => Ok(FastExpr::DirListTyped {
                 path_ptr: self.resolve_int_arg(path_ptr)?,
                 path_len: self.resolve_int_arg(path_len)?,
             }),

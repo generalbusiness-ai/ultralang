@@ -280,6 +280,7 @@ struct RtImports {
     io_read_all: FuncId,
     file_read: FuncId,
     dir_list: FuncId,
+    dir_list_typed: FuncId,
     path_stat: FuncId,
     env_get: FuncId,
     re_compile: FuncId,
@@ -471,6 +472,7 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         io_read_all: decl_rt("__ultra_io_read_all", 1, true)?,
         file_read: decl_rt("__ultra_file_read", 2, true)?,
         dir_list: decl_rt("__ultra_dir_list", 2, true)?,
+        dir_list_typed: decl_rt("__ultra_dir_list_typed", 2, true)?,
         path_stat: decl_rt("__ultra_path_stat", 2, true)?,
         env_get: decl_rt("__ultra_env_get", 2, true)?,
         re_compile: decl_rt("__ultra_re_compile", 3, true)?,
@@ -760,6 +762,7 @@ fn collect_io_strings(
                 }
                 IoExpr::FileRead { path_ptr, path_len }
                 | IoExpr::DirList { path_ptr, path_len }
+                | IoExpr::DirListTyped { path_ptr, path_len }
                 | IoExpr::PathStat { path_ptr, path_len }
                 | IoExpr::EnvGet { name_ptr: path_ptr, name_len: path_len } => {
                     visit_str_arg(path_ptr, seen, order);
@@ -1082,6 +1085,7 @@ fn stmts_use_buf_alloc(stmts: &[IoStmt]) -> bool {
                     | IoExpr::MapNew
                     | IoExpr::FileRead { .. }
                     | IoExpr::DirList { .. }
+                    | IoExpr::DirListTyped { .. }
                     | IoExpr::EnvGet { .. }
                     | IoExpr::ReCompile { .. }
                     | IoExpr::IoReadAll { .. }
@@ -1193,6 +1197,7 @@ struct AotRtRefs {
     io_read_all: FuncRef,
     file_read: FuncRef,
     dir_list: FuncRef,
+    dir_list_typed: FuncRef,
     path_stat: FuncRef,
     env_get: FuncRef,
     re_compile: FuncRef,
@@ -1287,6 +1292,7 @@ fn define_aot_io_fn(
         io_read_all: obj.declare_func_in_func(rt.io_read_all, &mut ctx.func),
         file_read: obj.declare_func_in_func(rt.file_read, &mut ctx.func),
         dir_list: obj.declare_func_in_func(rt.dir_list, &mut ctx.func),
+        dir_list_typed: obj.declare_func_in_func(rt.dir_list_typed, &mut ctx.func),
         path_stat: obj.declare_func_in_func(rt.path_stat, &mut ctx.func),
         env_get: obj.declare_func_in_func(rt.env_get, &mut ctx.func),
         re_compile: obj.declare_func_in_func(rt.re_compile, &mut ctx.func),
@@ -1646,6 +1652,7 @@ fn import_io_refs(
                 }
                 IoExpr::FileRead { path_ptr, path_len }
                 | IoExpr::DirList { path_ptr, path_len }
+                | IoExpr::DirListTyped { path_ptr, path_len }
                 | IoExpr::PathStat { path_ptr, path_len }
                 | IoExpr::EnvGet { name_ptr: path_ptr, name_len: path_len } => {
                     import_str_arg(path_ptr, obj, func, str_data_ids, str_gvs);
@@ -2824,6 +2831,12 @@ impl AotIoCtx<'_, '_> {
                 let vp = self.eval_arg(path_ptr);
                 let vl = self.eval_arg(path_len);
                 let inst = self.b.ins().call(self.rt_refs.dir_list, &[vp, vl]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::DirListTyped { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr);
+                let vl = self.eval_arg(path_len);
+                let inst = self.b.ins().call(self.rt_refs.dir_list_typed, &[vp, vl]);
                 Ok(self.b.inst_results(inst)[0])
             }
             IoExpr::PathStat { path_ptr, path_len } => {
@@ -4436,6 +4449,47 @@ int64_t __ultra_dir_list(int64_t path_ptr, int64_t path_len) {
         memcpy(data + len, nm, nl);
         data[len + nl] = '\n';
         len += nl + 1;
+    }
+    closedir(d);
+    UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));
+    if (!ub) { free(data); return 0; }
+    ub->data = data; ub->len = len; ub->cap = cap; ub->is_mmap = 0;
+    __ultra_arena_push((uint8_t *)ub, (uint8_t *)ub, cap, 1);
+    return (int64_t)(uintptr_t)ub;
+}
+int64_t __ultra_dir_list_typed(int64_t path_ptr, int64_t path_len) {
+    if (!path_ptr || path_len <= 0) return 0;
+    char sbuf[512];
+    char *path = (size_t)path_len < sizeof(sbuf) ? sbuf : (char *)malloc((size_t)path_len + 1);
+    if (!path) return 0;
+    memcpy(path, (const void *)(uintptr_t)path_ptr, (size_t)path_len);
+    path[path_len] = 0;
+    DIR *d = opendir(path);
+    if (path != sbuf) free(path);
+    if (!d) return 0;
+    size_t cap = 1024, len = 0;
+    uint8_t *data = (uint8_t *)malloc(cap);
+    if (!data) { closedir(d); return 0; }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) continue;
+        size_t nl = strlen(nm);
+        if (len + nl + 3 > cap) {
+            while (len + nl + 3 > cap) cap *= 2;
+            data = (uint8_t *)realloc(data, cap);
+        }
+        uint8_t kind = '?';
+#ifdef DT_REG
+        if (ent->d_type == DT_REG) kind = 'f';
+        else if (ent->d_type == DT_DIR) kind = 'd';
+        else if (ent->d_type == DT_LNK) kind = 'l';
+#endif
+        data[len++] = kind;
+        data[len++] = '\t';
+        memcpy(data + len, nm, nl);
+        len += nl;
+        data[len++] = '\n';
     }
     closedir(d);
     UltraBytes *ub = (UltraBytes *)malloc(sizeof(UltraBytes));

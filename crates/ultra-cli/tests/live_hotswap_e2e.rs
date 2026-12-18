@@ -2642,7 +2642,7 @@ io main ()
   bytes_push pb "/a.txt"
   st_file = path_stat (bytes_ptr pb) (bytes_len pb)
 
-  # List root directory using dir_list + for_lines
+  # List root directory using dir_list + dir_list_typed + for_lines
   dl = dir_list root_p root_l
   saw_a = 0
   saw_sub = 0
@@ -2652,13 +2652,20 @@ io main ()
     if (str_eq np nl "a.txt") != 0; saw_a = 1; end
     if (str_eq np nl "sub") != 0; saw_sub = 1; end
   end
+  dt = dir_list_typed root_p root_l
+  saw_tf = 0
+  saw_td = 0
+  for_lines lp ll in dt
+    if (str_eq lp ll "f\ta.txt") != 0; saw_tf = 1; end
+    if (str_eq lp ll "d\tsub") != 0; saw_td = 1; end
+  end
 
   # Portable env_get (set + unset)
   ev = env_get "ULTRA_V018_TOKEN"
   ev_ok = (ev != 0) && (str_eq (bytes_ptr ev) (bytes_len ev) "ok_42") != 0
   ev_miss = env_get "ULTRA_V018_UNSET_999"
 
-  ok = (st_dir == -2) && (st_miss == -1) && (st_file == 5) && (cnt == 2) && (saw_a == 1) && (saw_sub == 1) && (ev_ok == 1) && (ev_miss == 0)
+  ok = (st_dir == -2) && (st_miss == -1) && (st_file == 5) && (cnt == 2) && (saw_a == 1) && (saw_sub == 1) && (saw_tf == 1) && (saw_td == 1) && (ev_ok == 1) && (ev_miss == 0)
   out = bytes_new 16
   bytes_push_i64 out ok
   bytes_push_u8 out '\n'

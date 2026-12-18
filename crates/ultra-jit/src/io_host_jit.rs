@@ -1714,6 +1714,16 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                     &[vp, vl],
                 ))
             }
+            IoExpr::DirListTyped { path_ptr, path_len } => {
+                let vp = self.eval_arg(path_ptr)?;
+                let vl = self.eval_arg(path_len)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_dir_list_typed as *const () as usize,
+                    &[vp, vl],
+                ))
+            }
             IoExpr::PathStat { path_ptr, path_len } => {
                 let vp = self.eval_arg(path_ptr)?;
                 let vl = self.eval_arg(path_len)?;

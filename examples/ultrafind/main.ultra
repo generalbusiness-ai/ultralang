@@ -153,7 +153,94 @@ io entry_matches (cfg:FindCfg, p, n, st, depth, is_empty_dir) -> i64
   end
   1
 
-# Recursively traverse `path` (depth >= 0) using portable `path_stat` + `dir_list` + `for_lines`!
+# Emit one matched path into cfg.out (flushing in 64 KB chunks).
+io emit_match (cfg:FindCfg, p, n, st)
+  cfg.matched += 1
+  if st > 0; cfg.total_bytes += st; end
+  if cfg.count_only == 0 && cfg.show_du == 0
+    out = cfg.out
+    bytes_push out p n
+    bytes_push_u8 out '\n'
+    if (bytes_len out) >= 65536
+      io_write 1 (bytes_ptr out) (bytes_len out)
+      bytes_clear out
+    end
+  end
+  0
+
+# Recursively traverse directory `p[0..n]` using zero-`lstat` `dir_list_typed` + `for_lines`!
+# Regular files & symlinks are filtered inline with ZERO `lstat()` syscalls unless `-size`/`-empty`/`-du` needs size.
+io walk_dir (cfg:FindCfg, p, n, depth)
+  need_list = (cfg.max_depth < 0 || depth < cfg.max_depth) || cfg.only_empty != 0
+  entries = 0
+  is_empty_dir = 0
+  if need_list != 0
+    entries = dir_list_typed p n
+    if entries != 0 && (bytes_len entries) == 0
+      is_empty_dir = 1
+    end
+  end
+
+  if (entry_matches cfg p n -2 depth is_empty_dir) != 0
+    emit_match cfg p n -2
+  end
+
+  if entries != 0 && (cfg.max_depth < 0 || depth < cfg.max_depth)
+    need_file_stat = (cfg.size_mode != 0) || (cfg.only_empty != 0) || (cfg.show_du != 0)
+    child_depth = depth + 1
+    has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
+    child = bytes_new (n + 64)
+    for_lines lp ll in entries
+      if ll < 3; continue; end
+      kind = ptr_read_u8 lp 0
+      np = lp + 2
+      nl = ll - 2
+      if kind == 'd'
+        bytes_clear child
+        bytes_push child p n
+        if has_slash == 0; bytes_push_u8 child '/'; end
+        bytes_push child np nl
+        walk_dir cfg (bytes_ptr child) (bytes_len child) child_depth
+      elif kind == 'f' || kind == 'l'
+        # Fast inline leaf path: check cheap filters BEFORE building child path or calling `path_stat`!
+        if child_depth < cfg.min_depth; continue; end
+        if cfg.type_filter == 2; continue; end
+        if cfg.type_filter == 1 && kind != 'f'; continue; end
+        if cfg.type_filter == 3 && kind != 'l'; continue; end
+        if cfg.name_len > 0 && (glob_match cfg.name_ptr cfg.name_len np nl cfg.name_icase) == 0
+          continue
+        end
+        bytes_clear child
+        bytes_push child p n
+        if has_slash == 0; bytes_push_u8 child '/'; end
+        bytes_push child np nl
+        cp = bytes_ptr child
+        cl = bytes_len child
+        if kind == 'l'
+          if cfg.only_empty == 0 && cfg.size_mode == 0
+            emit_match cfg cp cl -3
+          end
+        elif need_file_stat == 0
+          emit_match cfg cp cl 0
+        else
+          fst = path_stat cp cl
+          if fst >= 0 && (entry_matches cfg cp cl fst child_depth 0) != 0
+            emit_match cfg cp cl fst
+          end
+        end
+      else
+        # Fallback for filesystems returning DT_UNKNOWN (`?`)
+        bytes_clear child
+        bytes_push child p n
+        if has_slash == 0; bytes_push_u8 child '/'; end
+        bytes_push child np nl
+        walk cfg (bytes_ptr child) (bytes_len child) child_depth
+      end
+    end
+  end
+  0
+
+# Entry point for any root path (file, dir, symlink, or missing).
 io walk (cfg:FindCfg, p, n, depth)
   st = path_stat p n
   if st == -1
@@ -164,45 +251,12 @@ io walk (cfg:FindCfg, p, n, depth)
     RECORD_ERR
     return 0
   end
-
-  # List directory entries if needed for recursion or `-empty`
-  need_list = st == -2 && ((cfg.max_depth < 0 || depth < cfg.max_depth) || cfg.only_empty != 0)
-  entries = 0
-  is_empty_dir = 0
-  if need_list != 0
-    entries = dir_list p n
-    if entries != 0 && (bytes_len entries) == 0
-      is_empty_dir = 1
-    end
+  if st == -2
+    walk_dir cfg p n depth
+    return 0
   end
-
-  if (entry_matches cfg p n st depth is_empty_dir) != 0
-    cfg.matched += 1
-    if st > 0; cfg.total_bytes += st; end
-    if cfg.count_only == 0 && cfg.show_du == 0
-      out = cfg.out
-      bytes_push out p n
-      bytes_push_u8 out '\n'
-      if (bytes_len out) >= 65536
-        io_write 1 (bytes_ptr out) (bytes_len out)
-        bytes_clear out
-      end
-    end
-  end
-
-  if st == -2 && entries != 0 && (cfg.max_depth < 0 || depth < cfg.max_depth)
-    child = bytes_new (n + 64)
-    has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
-    for_lines np nl in entries
-      if nl == 0; continue; end
-      bytes_clear child
-      bytes_push child p n
-      if has_slash == 0
-        bytes_push_u8 child '/'
-      end
-      bytes_push child np nl
-      walk cfg (bytes_ptr child) (bytes_len child) (depth + 1)
-    end
+  if (entry_matches cfg p n st depth 0) != 0
+    emit_match cfg p n st
   end
   0
 

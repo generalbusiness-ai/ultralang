@@ -1445,6 +1445,11 @@ impl LiveRuntime {
                 let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
                 Ok(ultra_jit::io_jit::ultra_dir_list(vp, vl))
             }
+            FastExpr::DirListTyped { path_ptr, path_len } => {
+                let vp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
+                let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_dir_list_typed(vp, vl))
+            }
             FastExpr::PathStat { path_ptr, path_len } => {
                 let vp = resolve_fast_int(*path_ptr, base, stack, &prog.cstrings);
                 let vl = resolve_fast_int(*path_len, base, stack, &prog.cstrings);

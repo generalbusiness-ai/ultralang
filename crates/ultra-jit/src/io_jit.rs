@@ -1390,6 +1390,44 @@ pub extern "C" fn ultra_dir_list(path_ptr: i64, path_len: i64) -> i64 {
     })
 }
 
+/// Zero-`lstat` typed directory listing (`f\tname\n`, `d\tname\n`, `l\tname\n`, `?\tname\n`).
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_dir_list_typed(path_ptr: i64, path_len: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 {
+        return 0;
+    }
+    let Ok(path) = std::str::from_utf8(slice_from_raw(path_ptr, path_len)) else {
+        return 0;
+    };
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut out = Vec::with_capacity(512);
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            Ok(ft) if ft.is_file() => b'f',
+            Ok(ft) if ft.is_dir() => b'd',
+            Ok(ft) if ft.is_symlink() => b'l',
+            _ => b'?',
+        };
+        out.push(kind);
+        out.push(b'\t');
+        out.extend_from_slice(bytes);
+        out.push(b'\n');
+    }
+    BYTES_ARENA.with(|a| {
+        let mut v = a.borrow_mut();
+        let idx = v.len();
+        v.push(Some(out));
+        (BYTES_HANDLE_TAG | (idx as u64)) as i64
+    })
+}
+
 /// Portable POSIX `lstat`: `>= 0` regular file size, `-2` directory, `-3` symlink/other, `-1` error/missing.
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_path_stat(path_ptr: i64, path_len: i64) -> i64 {
@@ -2388,6 +2426,7 @@ fn expr_eligible(
         | IoExpr::IoReadAll { .. }
         | IoExpr::FileRead { .. }
         | IoExpr::DirList { .. }
+        | IoExpr::DirListTyped { .. }
         | IoExpr::PathStat { .. }
         | IoExpr::EnvGet { .. }
         | IoExpr::ReCompile { .. }

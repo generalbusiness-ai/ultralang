@@ -1097,6 +1097,11 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
             fmt_io_arg(path_ptr),
             fmt_io_arg(path_len)
         ),
+        IoExpr::DirListTyped { path_ptr, path_len } => format!(
+            "dir_list_typed {} {}",
+            fmt_io_arg(path_ptr),
+            fmt_io_arg(path_len)
+        ),
         IoExpr::PathStat { path_ptr, path_len } => format!(
             "path_stat {} {}",
             fmt_io_arg(path_ptr),
