@@ -3860,6 +3860,634 @@ io __u_opt_inline (u:UltraEnv)
 
   return (n_const_fold << 32) | n_leaf_inl
 
+# Helper: count defs & uses of all non-NOP instructions in `[s_pc, s_pc + 4*n_insns)`.
+io __u_opt_cnt_du (cv:vec, s_pc, n_insns, nl, def_cnt:i64[], use_cnt:i64[])
+  for s in 0..nl
+    def_cnt[s] = 0
+    use_cnt[s] = 0
+  end
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    if op == 0; continue; end
+    dst = cv[ip + 1]
+    a = cv[ip + 2]
+    b = cv[ip + 3]
+    if op == 1 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46
+      if dst >= 0 && dst < nl; def_cnt[dst] = def_cnt[dst] + 1; end
+    elif op == 2 || (op >= 23 && op <= 25) || op == 43
+      if a >= 0 && a < nl; use_cnt[a] = use_cnt[a] + 1; end
+      if dst >= 0 && dst < nl; def_cnt[dst] = def_cnt[dst] + 1; end
+    elif (op >= 3 && op <= 22) || op == 37 || op == 39 || op == 41
+      if a >= 0 && a < nl; use_cnt[a] = use_cnt[a] + 1; end
+      if b >= 0 && b < nl; use_cnt[b] = use_cnt[b] + 1; end
+      if dst >= 0 && dst < nl; def_cnt[dst] = def_cnt[dst] + 1; end
+    elif op == 27 || op == 30 || op == 33
+      if dst >= 0 && dst < nl; use_cnt[dst] = use_cnt[dst] + 1; end
+    elif op == 28 || op == 32
+      if a >= 0 && a < nl; use_cnt[a] = use_cnt[a] + 1; end
+    elif op == 35
+      if b >= 0 && b < nl; use_cnt[b] = use_cnt[b] + 1; end
+      if dst >= 0 && dst < nl; def_cnt[dst] = def_cnt[dst] + 1; end
+    elif op == 38 || op == 40 || op == 42
+      if dst >= 0 && dst < nl; use_cnt[dst] = use_cnt[dst] + 1; end
+      if a >= 0 && a < nl; use_cnt[a] = use_cnt[a] + 1; end
+      if b >= 0 && b < nl; use_cnt[b] = use_cnt[b] + 1; end
+    elif op == 44
+      if dst >= 0 && dst < nl; use_cnt[dst] = use_cnt[dst] + 1; end
+      if b >= 0 && b < nl; use_cnt[b] = use_cnt[b] + 1; end
+    end
+  end
+  return 0
+
+# Helper: resolve active intra-BB copy alias iff source version is unchanged.
+io __u_opt_res (s, nl, bb_gen, copy_gen:i64[], copy_of:i64[], copy_ver:i64[], ver:i64[])
+  if s >= 0 && s < nl && copy_gen[s] == bb_gen
+    orig = copy_of[s]
+    if orig >= 0 && orig < nl && ver[orig] == copy_ver[s]
+      return orig
+    end
+  end
+  return s
+
+# Pass 1.5: Sound O(N) Intra-BB IR Simplifier (`__u_opt_simplify`).
+# Runs right after `__u_opt_inline` so ALL 6 zero-`cc` targets + C99 + VM benefit identically:
+#   1. Pre-fusion of single-use temp `OP -> MOV`
+#   2. Constant folding (all pure unary/binary ops + `CONST_LEN` + `CONST_GET` + `MOV const`)
+#   3. Algebraic identities & bit-exact power-of-2 multiply strength reduction (`MUL -> SHL`)
+#   4. Versioned intra-BB copy propagation (`ver[slot]` prevents stale aliases in O(1))
+#   5. 128-entry 2-way intra-BB Local Value Numbering (CSE) with constant-value + commutative keys
+#   6. Constant branch folding (`JZ -> NOP / JMP`) + unreachable/dead pure-def compaction
+io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
+  nf = u.fn_count
+  if nf <= 0
+    return 0
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  cvals:vec = u.const_vals
+  coff:vec = u.const_off
+  clen:vec = u.const_len
+
+  max_nl = 16
+  max_ni = 16
+  for f in 0..nf
+    nl = floc[f]
+    ni = (fepc[f] - fpc[f]) >> 2
+    if nl > max_nl; max_nl = nl; end
+    if ni > max_ni; max_ni = ni; end
+  end
+  max_nl += 4
+  max_ni += 4
+
+  is_leader = array i64 max_ni
+  def_cnt = array i64 max_nl
+  use_cnt = array i64 max_nl
+  ver = array i64 max_nl
+  const_gen = array i64 max_nl
+  const_val = array i64 max_nl
+  const_def_pc = array i64 max_nl
+  copy_gen = array i64 max_nl
+  copy_of = array i64 max_nl
+  copy_ver = array i64 max_nl
+  reach = array i64 max_ni
+  workq = array i64 max_ni
+  pc_map = array i64 max_ni
+
+  lvn_gen = array i64 128
+  lvn_op = array i64 128
+  lvn_a = array i64 128
+  lvn_va = array i64 128
+  lvn_b = array i64 128
+  lvn_vb = array i64 128
+  lvn_dst = array i64 128
+  lvn_dv = array i64 128
+
+  kslot_gen = array i64 64
+  kslot_id = array i64 64
+  kslot_ver = array i64 64
+
+  min_i64 = (-9223372036854775807) - 1
+  bb_gen = 1
+  next_ver = 1
+
+  n_const_fold = 0
+  n_alg_id = 0
+  n_str_red = 0
+  n_copy_prop = 0
+  n_cse_hit = 0
+  n_br_fold = 0
+  n_dead_elim = 0
+  n_self_mov = 0
+
+  for f in 0..nf
+    s_pc = fpc[f]
+    e_pc = fepc[f]
+    n_insns = (e_pc - s_pc) >> 2
+    nl = floc[f]
+    ar = far[f]
+    if n_insns <= 0 || nl <= 0
+      continue
+    end
+
+    # 0. Exact basic-block boundary detection
+    for i in 0..(n_insns + 1)
+      is_leader[i] = 0
+    end
+    is_leader[0] = 1
+    for i in 0..n_insns
+      ip = s_pc + (i << 2)
+      op = cv[ip]
+      if op == 26 || op == 27
+        ti = (cv[ip + 2] - s_pc) >> 2
+        if ti >= 0 && ti <= n_insns; is_leader[ti] = 1; end
+        if i + 1 < n_insns; is_leader[i + 1] = 1; end
+      elif op == 30
+        if i + 1 < n_insns; is_leader[i + 1] = 1; end
+      end
+    end
+
+    # 1. Pre-fusion of single-def/single-use temp `t = OP ...; x = MOV t` -> `x = OP ...`
+    __u_opt_cnt_du cv s_pc n_insns nl def_cnt use_cnt
+    fused_any = 0
+    i = 0
+    while i + 1 < n_insns
+      ip = s_pc + (i << 2)
+      if is_leader[i + 1] == 0 && cv[ip + 4] == 2
+        op = cv[ip]
+        dst = cv[ip + 1]
+        if dst >= ar && dst < nl && dst == cv[ip + 6] && def_cnt[dst] == 1 && use_cnt[dst] == 1
+          if (op >= 1 && op <= 25) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46
+            cv[ip + 1] = cv[ip + 5]
+            cv[ip + 4] = 0
+            n_dead_elim += 1
+            fused_any = 1
+            i += 2
+            continue
+          end
+        end
+      end
+      i += 1
+    end
+    if fused_any != 0
+      __u_opt_cnt_du cv s_pc n_insns nl def_cnt use_cnt
+    end
+
+    # 2. Intra-BB Forward Simplify (O(N) via monotonic `bb_gen` & `ver[slot]`)
+    for s in 0..nl
+      next_ver += 1
+      ver[s] = next_ver
+      const_def_pc[s] = -1
+    end
+    bb_gen += 1
+    has_neg_shl = 0
+
+    for i in 0..n_insns
+      if is_leader[i] != 0; bb_gen += 1; end
+      ip = s_pc + (i << 2)
+      op = cv[ip]
+      if op == 0; continue; end
+      dst = cv[ip + 1]
+      a = cv[ip + 2]
+      b = cv[ip + 3]
+
+      # 2A. Operand copy propagation on ALL USE slots of this opcode
+      rd = 0; ra = 0; rb = 0
+      if op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44; rd = 1; end
+      if (op >= 2 && op <= 25) || op == 28 || op == 32 || (op >= 37 && op <= 43); ra = 1; end
+      if (op >= 3 && op <= 22) || op == 35 || (op >= 37 && op <= 42) || op == 44; rb = 1; end
+      if rd != 0
+        nv = __u_opt_res dst nl bb_gen copy_gen copy_of copy_ver ver
+        if nv != dst; dst = nv; cv[ip + 1] = dst; n_copy_prop += 1; end
+      end
+      if ra != 0
+        nv = __u_opt_res a nl bb_gen copy_gen copy_of copy_ver ver
+        if nv != a; a = nv; cv[ip + 2] = a; n_copy_prop += 1; end
+      end
+      if rb != 0
+        nv = __u_opt_res b nl bb_gen copy_gen copy_of copy_ver ver
+        if nv != b; b = nv; cv[ip + 3] = b; n_copy_prop += 1; end
+      end
+
+      # 2B. Constant folding, algebraic identities, power-of-2 strength reduction, branch folding
+      if op == 36
+        op = 1; a = clen[a]; b = 0
+        cv[ip] = 1; cv[ip + 2] = a; cv[ip + 3] = 0
+        n_const_fold += 1
+      elif op == 35
+        if b >= 0 && b < nl && const_gen[b] == bb_gen
+          idx = const_val[b]
+          op = 1; a = if idx >= 0 && idx < clen[a] then cvals[coff[a] + idx] else 0 end; b = 0
+          cv[ip] = 1; cv[ip + 2] = a; cv[ip + 3] = 0
+          n_const_fold += 1
+        end
+      elif op == 2
+        if a >= 0 && a < nl && const_gen[a] == bb_gen
+          op = 1; a = const_val[a]; b = 0
+          cv[ip] = 1; cv[ip + 2] = a; cv[ip + 3] = 0
+          n_const_fold += 1
+        end
+      elif op >= 3 && op <= 22
+        ac = if a >= 0 && a < nl && const_gen[a] == bb_gen then 1 else 0 end
+        bc = if b >= 0 && b < nl && const_gen[b] == bb_gen then 1 else 0 end
+        av = if ac != 0 then const_val[a] else 0 end
+        bv = if bc != 0 then const_val[b] else 0 end
+        if ac != 0 && bc != 0
+          if !((op == 6 || op == 7) && (bv == 0 || (av == min_i64 && bv == -1)))
+            res = 0
+            if op == 3; res = av + bv
+            elif op == 4; res = av - bv
+            elif op == 5; res = av * bv
+            elif op == 6; res = av / bv
+            elif op == 7; res = av % bv
+            elif op == 8; res = if av == bv then 1 else 0 end
+            elif op == 9; res = if av != bv then 1 else 0 end
+            elif op == 10; res = if av < bv then 1 else 0 end
+            elif op == 11; res = if av <= bv then 1 else 0 end
+            elif op == 12; res = if av > bv then 1 else 0 end
+            elif op == 13; res = if av >= bv then 1 else 0 end
+            elif op == 14; res = av & bv
+            elif op == 15; res = av | bv
+            elif op == 16; res = av ^ bv
+            elif op == 17; res = av << (bv & 63)
+            elif op == 18; res = av >> (bv & 63)
+            elif op == 19; res = if av != 0 && bv != 0 then 1 else 0 end
+            elif op == 20; res = if av != 0 || bv != 0 then 1 else 0 end
+            elif op == 21; res = if av < bv then av else bv end
+            else; res = if av > bv then av else bv end
+            end
+            op = 1; a = res; b = 0
+            cv[ip] = 1; cv[ip + 2] = a; cv[ip + 3] = 0
+            n_const_fold += 1
+          end
+        else
+          rew = 0
+          if op == 3
+            if bc != 0 && bv == 0; op = 2; b = 0; rew = 1
+            elif ac != 0 && av == 0; op = 2; a = b; b = 0; rew = 1
+            end
+          elif op == 4
+            if bc != 0 && bv == 0; op = 2; b = 0; rew = 1
+            elif a == b; op = 1; a = 0; b = 0; rew = 1
+            elif ac != 0 && av == 0; op = 23; a = b; b = 0; rew = 1
+            end
+          elif op == 5
+            if (bc != 0 && bv == 0) || (ac != 0 && av == 0); op = 1; a = 0; b = 0; rew = 1
+            elif bc != 0 && bv == 1; op = 2; b = 0; rew = 1
+            elif ac != 0 && av == 1; op = 2; a = b; b = 0; rew = 1
+            elif bc != 0 && bv == -1; op = 23; b = 0; rew = 1
+            elif ac != 0 && av == -1; op = 23; a = b; b = 0; rew = 1
+            else
+              p2_x = -1; p2_c = -1; p2_v = 0
+              if bc != 0 && bv > 1 && (bv & (bv - 1)) == 0
+                p2_x = a; p2_c = b; p2_v = bv
+              elif ac != 0 && av > 1 && (av & (av - 1)) == 0
+                p2_x = b; p2_c = a; p2_v = av
+              end
+              if p2_x >= 0
+                sh_k = 0; tmpv = p2_v
+                while tmpv > 1; tmpv = tmpv >> 1; sh_k += 1; end
+                ks = -1
+                if kslot_gen[sh_k] == bb_gen && ver[kslot_id[sh_k]] == kslot_ver[sh_k]
+                  ks = kslot_id[sh_k]
+                elif p2_c >= 0 && p2_c < nl && def_cnt[p2_c] == 1 && use_cnt[p2_c] == 1 && const_def_pc[p2_c] >= s_pc && cv[const_def_pc[p2_c]] == 1 && cv[const_def_pc[p2_c] + 1] == p2_c
+                  cv[const_def_pc[p2_c] + 2] = sh_k
+                  const_val[p2_c] = sh_k
+                  kslot_gen[sh_k] = bb_gen; kslot_id[sh_k] = p2_c; kslot_ver[sh_k] = ver[p2_c]
+                  ks = p2_c
+                end
+                op = 17; a = p2_x
+                if ks >= 0; b = ks; else; b = 0 - sh_k; has_neg_shl = 1; end
+                cv[ip] = 17; cv[ip + 2] = a; cv[ip + 3] = b
+                n_str_red += 1
+              end
+            end
+          elif op == 6
+            if bc != 0 && bv == 1; op = 2; b = 0; rew = 1; end
+          elif op == 7
+            if bc != 0 && bv == 1; op = 1; a = 0; b = 0; rew = 1; end
+          elif op == 8 || op == 11 || op == 13
+            if a == b; op = 1; a = 1; b = 0; rew = 1; end
+          elif op == 9 || op == 10 || op == 12
+            if a == b; op = 1; a = 0; b = 0; rew = 1; end
+          elif op == 14
+            if (bc != 0 && bv == 0) || (ac != 0 && av == 0); op = 1; a = 0; b = 0; rew = 1
+            elif bc != 0 && bv == -1; op = 2; b = 0; rew = 1
+            elif ac != 0 && av == -1; op = 2; a = b; b = 0; rew = 1
+            elif a == b; op = 2; b = 0; rew = 1
+            end
+          elif op == 15
+            if (bc != 0 && bv == -1) || (ac != 0 && av == -1); op = 1; a = -1; b = 0; rew = 1
+            elif bc != 0 && bv == 0; op = 2; b = 0; rew = 1
+            elif ac != 0 && av == 0; op = 2; a = b; b = 0; rew = 1
+            elif a == b; op = 2; b = 0; rew = 1
+            end
+          elif op == 16
+            if bc != 0 && bv == 0; op = 2; b = 0; rew = 1
+            elif ac != 0 && av == 0; op = 2; a = b; b = 0; rew = 1
+            elif a == b; op = 1; a = 0; b = 0; rew = 1
+            end
+          elif op == 17
+            if bc != 0 && (bv & 63) == 0; op = 2; b = 0; rew = 1
+            elif ac != 0 && av == 0; op = 1; a = 0; b = 0; rew = 1
+            end
+          elif op == 18
+            if bc != 0 && (bv & 63) == 0; op = 2; b = 0; rew = 1
+            elif ac != 0 && av == 0; op = 1; a = 0; b = 0; rew = 1
+            elif ac != 0 && av == -1; op = 1; a = -1; b = 0; rew = 1
+            end
+          elif op == 19
+            if (bc != 0 && bv == 0) || (ac != 0 && av == 0); op = 1; a = 0; b = 0; rew = 1; end
+          elif op == 20
+            if (bc != 0 && bv != 0) || (ac != 0 && av != 0); op = 1; a = 1; b = 0; rew = 1; end
+          elif op == 21 || op == 22
+            if a == b; op = 2; b = 0; rew = 1; end
+          end
+          if rew != 0
+            cv[ip] = op; cv[ip + 2] = a; cv[ip + 3] = b
+            n_alg_id += 1
+          end
+        end
+      elif op >= 23 && op <= 25
+        if a >= 0 && a < nl && const_gen[a] == bb_gen
+          av = const_val[a]
+          if !((op == 23 || op == 25) && av == min_i64)
+            res = if op == 23 then (0 - av) elif op == 24 then (if av == 0 then 1 else 0 end) else (if av < 0 then (0 - av) else av end) end
+            op = 1; a = res; b = 0
+            cv[ip] = 1; cv[ip + 2] = a; cv[ip + 3] = 0
+            n_const_fold += 1
+          end
+        end
+      elif op == 26
+        if a == ip + 4
+          cv[ip] = 0; n_br_fold += 1; continue
+        end
+      elif op == 27
+        if a == ip + 4
+          cv[ip] = 0; n_br_fold += 1; continue
+        elif dst >= 0 && dst < nl && const_gen[dst] == bb_gen
+          if const_val[dst] != 0
+            cv[ip] = 0
+          else
+            cv[ip] = 26; cv[ip + 1] = 0; cv[ip + 2] = a; cv[ip + 3] = 0
+          end
+          n_br_fold += 1
+          continue
+        end
+      end
+
+      # 2C. Intra-BB Local Value Numbering (CSE) with constant-value + commutative canonicalization
+      lvn_cand = 0
+      kop = 0; ka = 0; kva = 0; kb = 0; kvb = 0; lvn_h = 0
+      if (op >= 3 && op <= 22 && !(op == 17 && b < 0)) || (op >= 23 && op <= 25) || op == 35
+        lvn_cand = 1
+        kop = op
+        if op == 35
+          ka = a; kva = 0
+          kb = b; kvb = if b >= 0 && b < nl then ver[b] else 0 end
+        elif op >= 23 && op <= 25
+          ka = a; kva = if a >= 0 && a < nl then ver[a] else 0 end
+          kb = -1; kvb = 0
+        else
+          if a >= 0 && a < nl && const_gen[a] == bb_gen
+            ka = -2; kva = const_val[a]
+          else
+            ka = a; kva = if a >= 0 && a < nl then ver[a] else 0 end
+          end
+          if b >= 0 && b < nl && const_gen[b] == bb_gen
+            kb = -2; kvb = const_val[b]
+          else
+            kb = b; kvb = if b >= 0 && b < nl then ver[b] else 0 end
+          end
+          do_swap = 0
+          if op == 12; kop = 10; do_swap = 1
+          elif op == 13; kop = 11; do_swap = 1
+          elif op == 3 || op == 5 || op == 8 || op == 9 || op == 14 || op == 15 || op == 16 || op == 19 || op == 20 || op == 21 || op == 22
+            if ka > kb || (ka == kb && kva > kvb); do_swap = 1; end
+          end
+          if do_swap != 0
+            t1 = ka; ka = kb; kb = t1
+            t2 = kva; kva = kvb; kvb = t2
+          end
+        end
+        lvn_h = (((kop * 1315423911) ^ (ka * 2654435761) ^ (kva * 40503) ^ (kb * 2246822519) ^ (kvb * 65537)) & 127)
+        hit = -1
+        for pr in 0..2
+          pi = (lvn_h + pr) & 127
+          if lvn_gen[pi] == bb_gen && lvn_op[pi] == kop && lvn_a[pi] == ka && lvn_va[pi] == kva && lvn_b[pi] == kb && lvn_vb[pi] == kvb
+            cand = lvn_dst[pi]
+            if cand >= 0 && cand < nl && ver[cand] == lvn_dv[pi]
+              hit = cand
+              break
+            end
+          end
+        end
+        if hit >= 0
+          op = 2; a = hit; b = 0
+          cv[ip] = 2; cv[ip + 2] = a; cv[ip + 3] = 0
+          lvn_cand = 0
+          n_cse_hit += 1
+        end
+      end
+
+      # 2D. Update version & intra-BB facts for dst-defining instructions
+      if op == 1
+        if dst >= 0 && dst < nl
+          next_ver += 1; ver[dst] = next_ver
+          const_gen[dst] = bb_gen; const_val[dst] = a; const_def_pc[dst] = ip
+          copy_gen[dst] = 0
+          if a >= 1 && a <= 62
+            kslot_gen[a] = bb_gen; kslot_id[a] = dst; kslot_ver[a] = next_ver
+          end
+        end
+      elif op == 2
+        if dst == a
+          cv[ip] = 0; n_self_mov += 1
+        elif dst >= 0 && dst < nl
+          src_v = if a >= 0 && a < nl then ver[a] else 0 end
+          next_ver += 1; ver[dst] = next_ver
+          const_gen[dst] = 0; const_def_pc[dst] = -1
+          if a >= 0 && a < nl
+            copy_gen[dst] = bb_gen; copy_of[dst] = a; copy_ver[dst] = src_v
+          else
+            copy_gen[dst] = 0
+          end
+        end
+      elif (op >= 3 && op <= 25) || op == 29 || op == 31 || op == 34 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46
+        if dst >= 0 && dst < nl
+          next_ver += 1; ver[dst] = next_ver
+          const_gen[dst] = 0; const_def_pc[dst] = -1; copy_gen[dst] = 0
+          if lvn_cand != 0 && dst != a && (op == 35 || (op >= 23 && op <= 25) || dst != b) && !(op == 35 && dst == b)
+            ins = lvn_h
+            if lvn_gen[ins] == bb_gen
+              p1 = (lvn_h + 1) & 127
+              if lvn_gen[p1] != bb_gen; ins = p1; end
+            end
+            lvn_gen[ins] = bb_gen; lvn_op[ins] = kop
+            lvn_a[ins] = ka; lvn_va[ins] = kva
+            lvn_b[ins] = kb; lvn_vb[ins] = kvb
+            lvn_dst[ins] = dst; lvn_dv[ins] = next_ver
+          end
+        end
+      end
+    end
+
+    # 3A. CFG reachability from instruction 0 -> eliminate unreachable dead blocks
+    for i in 0..n_insns; reach[i] = 0; end
+    reach[0] = 1; workq[0] = 0; qh = 0; qt = 1
+    while qh < qt
+      ci = workq[qh]; qh += 1
+      cip = s_pc + (ci << 2)
+      cop = cv[cip]
+      if cop == 26 || cop == 27
+        ti = (cv[cip + 2] - s_pc) >> 2
+        if ti >= 0 && ti < n_insns && reach[ti] == 0
+          reach[ti] = 1; workq[qt] = ti; qt += 1
+        end
+      end
+      if cop != 26 && cop != 30 && ci + 1 < n_insns && reach[ci + 1] == 0
+        reach[ci + 1] = 1; workq[qt] = ci + 1; qt += 1
+      end
+    end
+    for i in 0..n_insns
+      if reach[i] == 0
+        ip = s_pc + (i << 2)
+        if cv[ip] != 0; cv[ip] = 0; n_dead_elim += 1; end
+      end
+    end
+
+    # 3B. Iterative dead pure-def elimination (up to 3 O(N) rounds, early exit)
+    for round in 0..3
+      __u_opt_cnt_du cv s_pc n_insns nl def_cnt use_cnt
+      del_any = 0
+      for i in 0..n_insns
+        ip = s_pc + (i << 2)
+        op = cv[ip]
+        if (op >= 1 && op <= 5) || (op >= 8 && op <= 25) || op == 34 || op == 35 || op == 36 || op == 46
+          dst = cv[ip + 1]
+          if dst >= 0 && dst < nl && use_cnt[dst] == 0
+            cv[ip] = 0; n_dead_elim += 1; del_any = 1
+          end
+        end
+      end
+      if del_any == 0; break; end
+    end
+
+    # 3C. Eliminate `JMP` / `JZ` that now target the very next live instruction
+    next_live = n_insns
+    bi = n_insns - 1
+    while bi >= 0
+      ip = s_pc + (bi << 2)
+      op = cv[ip]
+      if op == 26 || op == 27
+        if ((cv[ip + 2] - s_pc) >> 2) == next_live
+          cv[ip] = 0; n_br_fold += 1
+        else
+          next_live = bi
+        end
+      elif op != 0
+        next_live = bi
+      end
+      bi -= 1
+    end
+
+    # 3D. Compact out NOPs (in-place when no pending Case-3 `SHL`, append-only if any)
+    has_nop = 0; need_append = 0
+    for i in 0..n_insns
+      op = cv[s_pc + (i << 2)]
+      if op == 0; has_nop = 1
+      elif has_neg_shl != 0 && op == 17 && cv[s_pc + (i << 2) + 3] < 0; need_append = 1
+      end
+    end
+    if has_nop == 0 && need_append == 0; continue; end
+
+    if need_append == 0
+      w_pc = s_pc
+      for i in 0..n_insns
+        pc_map[i] = w_pc
+        if cv[s_pc + (i << 2)] != 0; w_pc += 4; end
+      end
+      pc_map[n_insns] = w_pc
+      w_pc = s_pc
+      for i in 0..n_insns
+        ip = s_pc + (i << 2)
+        op = cv[ip]
+        if op != 0
+          a = cv[ip + 2]
+          if op == 26 || op == 27
+            ti = (a - s_pc) >> 2
+            if ti >= 0 && ti <= n_insns; a = pc_map[ti]; end
+          end
+          cv[w_pc] = op; cv[w_pc + 1] = cv[ip + 1]; cv[w_pc + 2] = a; cv[w_pc + 3] = cv[ip + 3]
+          w_pc += 4
+        end
+      end
+      fepc[f] = w_pc
+    else
+      new_s_pc = vec_len cv
+      w_pc = new_s_pc
+      for i in 0..n_insns
+        pc_map[i] = w_pc
+        ip = s_pc + (i << 2)
+        op = cv[ip]
+        if op == 17 && cv[ip + 3] < 0; w_pc += 8
+        elif op != 0; w_pc += 4
+        end
+      end
+      pc_map[n_insns] = w_pc
+      cur_locals = nl
+      for i in 0..n_insns
+        ip = s_pc + (i << 2)
+        op = cv[ip]
+        if op == 0; continue; end
+        dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+        if op == 17 && b < 0
+          ks = cur_locals; cur_locals += 1
+          vec_push cv 1; vec_push cv ks; vec_push cv (0 - b); vec_push cv 0
+          vec_push cv 17; vec_push cv dst; vec_push cv a; vec_push cv ks
+        else
+          if op == 26 || op == 27
+            ti = (a - s_pc) >> 2
+            if ti >= 0 && ti <= n_insns; a = pc_map[ti]; end
+          end
+          vec_push cv op; vec_push cv dst; vec_push cv a; vec_push cv b
+        end
+      end
+      fpc[f] = new_s_pc
+      fepc[f] = vec_len cv
+      floc[f] = cur_locals
+    end
+  end
+
+  stats[0] = n_const_fold
+  stats[1] = n_alg_id
+  stats[2] = n_str_red
+  stats[3] = n_copy_prop
+  stats[4] = n_cse_hit
+  stats[5] = n_br_fold
+  stats[6] = n_dead_elim
+  stats[7] = n_self_mov
+  return n_const_fold + n_alg_id + n_str_red + n_copy_prop + n_cse_hit + n_br_fold + n_dead_elim + n_self_mov
+
+io __u_opt_simplify (u:UltraEnv)
+  st = array i64 8
+  return __u_opt_simplify_core u st
+
+io ultra_opt_simplify_stats (src_p, src_l, stats:i64[])
+  u:UltraEnv = ultra_new
+  c:__UComp = __u_compile_raw src_p src_l u.err_buf
+  if c.had_err != 0; return 0; end
+  u.code = c.code; u.fn_pc = c.fn_pc; u.fn_end_pc = c.fn_end_pc
+  u.fn_arity = c.fn_arity; u.fn_locals = c.fn_locals; u.fn_count = c.fn_count
+  u.const_vals = c.const_vals; u.const_off = c.const_off
+  u.const_len = c.const_len; u.const_count = c.const_count
+  __u_opt_inline u
+  __u_opt_simplify_core u stats
+  return 1
+
 # Pass 2: Whole-program call-graph reachability DCE (`__u_opt_dce`).
 # Returns a `vec` of length `u.fn_count` (`1` = reachable/live, `0` = dead).
 # Library modules with no `main` (and `is_test == 0`) keep ALL functions live.
@@ -3994,6 +4622,7 @@ io __u_activate (u:UltraEnv, c:__UComp, save_prev)
   u.canon_src = __u_build_canon c
   u.hash_hex = blake3_bytes_hex u.canon_src
   __u_opt_inline u
+  __u_opt_simplify u
   u.epoch = u.epoch + 1
   return 1
 

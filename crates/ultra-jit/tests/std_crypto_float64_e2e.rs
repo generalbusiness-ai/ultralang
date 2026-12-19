@@ -1,13 +1,56 @@
 use std::path::PathBuf;
 use std::process::Command;
+use ultra_ir::{IoDef, IoExpr, IoStmt, Module};
+use ultra_jit::UltraJit;
 use ultra_jit::aot::build_aot_executable;
 
 const CRYPTO_LIB_SRC: &str = include_str!("../../../std/crypto/lib.ultra");
+const CRYPTO_HMAC_SRC: &str = include_str!("../../../std/crypto/hmac.ultra");
 const CRYPTO_MD5_SRC: &str = include_str!("../../../std/crypto/md5.ultra");
 const CRYPTO_SHA1_SRC: &str = include_str!("../../../std/crypto/sha1.ultra");
 const CRYPTO_SHA256_SRC: &str = include_str!("../../../std/crypto/sha256.ultra");
 const CRYPTO_SHA512_SRC: &str = include_str!("../../../std/crypto/sha512.ultra");
+const ENCODING_LIB_SRC: &str = include_str!("../../../std/encoding/lib.ultra");
+const ENCODING_HEX_SRC: &str = include_str!("../../../std/encoding/hex.ultra");
+const ENCODING_B64_SRC: &str = include_str!("../../../std/encoding/base64.ultra");
 const FLOAT64_SRC: &str = include_str!("../../../std/float64.ultra");
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn promote_tests_to_main(mut module: Module) -> (Module, Vec<String>) {
+    let tests = std::mem::take(&mut module.tests);
+    let mut main_body = Vec::new();
+    let mut ran_names = Vec::new();
+
+    for mut t in tests {
+        let orig_name = t.name.clone();
+        let fn_name = format!("__e2e_inline_test_{orig_name}");
+        t.name = fn_name.clone();
+        module.ios.push(t);
+        main_body.push(IoStmt::Expr(IoExpr::IoCall {
+            func: fn_name,
+            args: Vec::new(),
+        }));
+        ran_names.push(orig_name);
+    }
+
+    module.ios.retain(|io| io.name != "main");
+    module.ios.push(IoDef {
+        name: "main".to_string(),
+        params: Vec::new(),
+        param_structs: Vec::new(),
+        param_arrays: Vec::new(),
+        body: main_body,
+    });
+    (module, ran_names)
+}
 
 fn unique_tmp(label: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now()
@@ -24,10 +67,14 @@ fn unique_tmp(label: &str) -> PathBuf {
 fn std_crypto_and_float64_purity_and_zero_collision_composition() {
     // 1. Verify all std/crypto/* and std/float64 are 100% pure UltraLang (`ext:0`, zero C builtins).
     for (name, src) in [
+        ("std/crypto/hmac", CRYPTO_HMAC_SRC),
         ("std/crypto/md5", CRYPTO_MD5_SRC),
         ("std/crypto/sha1", CRYPTO_SHA1_SRC),
         ("std/crypto/sha256", CRYPTO_SHA256_SRC),
         ("std/crypto/sha512", CRYPTO_SHA512_SRC),
+        ("std/encoding/lib", ENCODING_LIB_SRC),
+        ("std/encoding/hex", ENCODING_HEX_SRC),
+        ("std/encoding/base64", ENCODING_B64_SRC),
     ] {
         assert!(
             !src.contains("mem_sha256"),
@@ -37,6 +84,7 @@ fn std_crypto_and_float64_purity_and_zero_collision_composition() {
 
     let crypto_total_tests = [
         CRYPTO_LIB_SRC,
+        CRYPTO_HMAC_SRC,
         CRYPTO_MD5_SRC,
         CRYPTO_SHA1_SRC,
         CRYPTO_SHA256_SRC,
@@ -50,8 +98,21 @@ fn std_crypto_and_float64_purity_and_zero_collision_composition() {
     })
     .sum::<usize>();
     assert!(
-        crypto_total_tests >= 8,
-        "std/crypto/* must contain >= 8 inline tests (found {crypto_total_tests})"
+        crypto_total_tests >= 12,
+        "std/crypto/* must contain >= 12 inline tests (found {crypto_total_tests})"
+    );
+
+    let encoding_total_tests = [ENCODING_LIB_SRC, ENCODING_HEX_SRC, ENCODING_B64_SRC]
+        .iter()
+        .map(|s| {
+            s.lines()
+                .filter(|l| l.trim_start().starts_with("test "))
+                .count()
+        })
+        .sum::<usize>();
+    assert!(
+        encoding_total_tests >= 7,
+        "std/encoding/* must contain >= 7 inline tests (found {encoding_total_tests})"
     );
 
     let f64_mod = ultra_ir::parse_module(FLOAT64_SRC).expect("parse std/float64.ultra");
@@ -63,9 +124,11 @@ fn std_crypto_and_float64_purity_and_zero_collision_composition() {
     );
     ultra_check::check_module(f64_mod).expect("check std/float64.ultra");
 
-    // 2. Verify zero-collision simultaneous composition with `std/crypto`, `std/blake3`,
-    //    `std/macho`, and `std/float64` in the same module!
+    // 2. Verify zero-collision simultaneous composition with `std/crypto`, `std/encoding`,
+    //    `std/base64`, `std/blake3`, `std/macho`, and `std/float64` in the same module!
     let composed_src = r#"use std/crypto
+use std/encoding
+use std/base64
 use std/blake3
 use std/macho
 use std/float64
@@ -80,11 +143,20 @@ io main ()
   s512 = sha512_hex "abc" 3
   b3 = blake3_hex "abc" 3
   f = f64_sqrt (f64_from_i64 4)
+  raw = bytes_new 4; bytes_push raw "abc" 3
+  hx = hex_encode raw
+  b64_a = b64_encode raw
+  b64_b = base64_encode raw
+  b64u = b64url_encode raw
+  hm = hmac_sha256_hex raw raw
   if (str_eq (bytes_ptr s256) (bytes_len s256) (bytes_ptr s256_macho) (bytes_len s256_macho)) == 0
     exit 1
   end
-  if (bytes_len m) != 32 || (bytes_len s1) != 40 || (bytes_len s224) != 56 || (bytes_len s384) != 96 || (bytes_len s512) != 128 || (bytes_len b3) != 64
+  if (bytes_len m) != 32 || (bytes_len s1) != 40 || (bytes_len s224) != 56 || (bytes_len s384) != 96 || (bytes_len s512) != 128 || (bytes_len b3) != 64 || (bytes_len hm) != 64
     exit 2
+  end
+  if (ct_eq b64_a b64_b) == 0 || (bytes_len hx) != 6 || (bytes_len b64u) != 4
+    exit 4
   end
   if (f64_to_i64 f) != 2
     exit 3
@@ -488,5 +560,386 @@ print(f"FLOAT64_DIFF_OK:{cases}")
     assert!(
         stdout.contains("FLOAT64_DIFF_OK:"),
         "expected FLOAT64_DIFF_OK, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn std_encoding_and_hmac_inline_tests_jit_and_aot() {
+    let root = repo_root();
+    let targets = [
+        ("std_encoding_hex", root.join("std/encoding/hex.ultra"), 3usize),
+        ("std_encoding_base64", root.join("std/encoding/base64.ultra"), 3usize),
+        ("std_encoding_lib", root.join("std/encoding/lib.ultra"), 1usize),
+        ("std_crypto_hmac", root.join("std/crypto/hmac.ultra"), 3usize),
+        ("std_crypto_lib", root.join("std/crypto/lib.ultra"), 3usize),
+    ];
+
+    let work_dir = unique_tmp("enc_hmac_inline");
+    std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+    let host_ultra = root.join("target").join("release").join("ultra");
+
+    for (label, path, min_tests) in &targets {
+        let (module, _) = ultra_ir::load_module_path(path)
+            .unwrap_or_else(|e| panic!("load {}: {e}", path.display()));
+        assert!(
+            module.externs.is_empty(),
+            "{} must be 100% pure UltraLang (ext:0)",
+            path.display()
+        );
+        assert!(
+            module.tests.len() >= *min_tests,
+            "{} expected >= {min_tests} inline tests (found {})",
+            path.display(),
+            module.tests.len()
+        );
+
+        // 1. Cranelift JIT compile verification
+        let (runnable, names) = promote_tests_to_main(module);
+        let checked = ultra_check::check_module(runnable)
+            .unwrap_or_else(|e| panic!("check {}: {e}", path.display()));
+        let mut jit = UltraJit::new().expect("init UltraJit");
+        let stats = jit
+            .compile_module(&checked)
+            .unwrap_or_else(|e| panic!("JIT compile {}: {e}", path.display()));
+        assert!(
+            stats.newly_compiled_native > 0,
+            "{label}: expected Cranelift JIT native compilation"
+        );
+
+        // 2. Cranelift AOT executable build & run of all inline tests
+        let exe = work_dir.join(format!("{label}_aot"));
+        build_aot_executable(&checked, &[], &exe)
+            .unwrap_or_else(|e| panic!("build AOT {label}: {e}"));
+        let out = Command::new(&exe)
+            .output()
+            .unwrap_or_else(|e| panic!("run AOT {label}: {e}"));
+        assert!(
+            out.status.success(),
+            "{label} AOT inline tests ({names:?}) failed!\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 3. If host `ultra` binary is built, verify both `ultra test` (JIT) and `ultra test --aot`.
+        if host_ultra.exists() {
+            for mode in [&[][..], &["--aot"][..]] {
+                let mut cmd = Command::new(&host_ultra);
+                cmd.arg("test");
+                for m in mode {
+                    cmd.arg(m);
+                }
+                cmd.arg(path);
+                let res = cmd.output().expect("run host ultra test");
+                assert!(
+                    res.status.success(),
+                    "host `ultra test {:?} {}` failed!\nstdout:\n{}\nstderr:\n{}",
+                    mode,
+                    path.display(),
+                    String::from_utf8_lossy(&res.stdout),
+                    String::from_utf8_lossy(&res.stderr)
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn std_encoding_and_hmac_differential_vs_python() {
+    let work_dir = unique_tmp("enc_hmac_diff");
+    std::fs::create_dir_all(&work_dir).expect("create work dir");
+    let helper_exe = work_dir.join("ultra_enc_hmac_cli");
+
+    let driver_src = r#"use std/encoding
+use std/crypto
+use std/parse
+
+io _write_raw (b:bytes)
+  if b != 0 && (bytes_len b) > 0
+    io_write 1 (bytes_ptr b) (bytes_len b)
+  end
+  0
+
+io _read_file_or_empty (p, l) -> bytes
+  if l == 0 || (str_eq p l "-") != 0
+    return bytes_new 0
+  end
+  fb = file_read p l
+  if fb == 0
+    exit 2
+  end
+  return fb
+
+io main ()
+  argc = arg_count
+  if argc < 2
+    exit 1
+  end
+  op_p = arg_ptr 0
+  op_l = arg_len 0
+
+  if (str_eq op_p op_l "hex_enc") != 0
+    d = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    _write_raw (hex_encode d)
+    exit 0
+  elif (str_eq op_p op_l "hex_enc_upper") != 0
+    d = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    _write_raw (hex_encode_upper d)
+    exit 0
+  elif (str_eq op_p op_l "hex_dec") != 0
+    d = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    out = bytes_new 1024
+    rc = hex_decode d out
+    if rc != 0
+      exit 10
+    end
+    _write_raw out
+    exit 0
+  elif (str_eq op_p op_l "b64_enc") != 0
+    d = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    _write_raw (b64_encode d)
+    exit 0
+  elif (str_eq op_p op_l "b64_dec") != 0
+    d = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    out = bytes_new 1024
+    rc = b64_decode d out
+    if rc != 0
+      exit 10
+    end
+    _write_raw out
+    exit 0
+  elif (str_eq op_p op_l "b64url_enc") != 0
+    d = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    _write_raw (b64url_encode d)
+    exit 0
+  elif (str_eq op_p op_l "b64url_dec") != 0
+    d = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    out = bytes_new 1024
+    rc = b64url_decode d out
+    if rc != 0
+      exit 10
+    end
+    _write_raw out
+    exit 0
+  elif (str_eq op_p op_l "hmac256") != 0
+    k = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    m = _read_file_or_empty (arg_ptr 2) (arg_len 2)
+    h = hmac_sha256_hex k m
+    raw = hmac_sha256 k m
+    hx_check = hex_encode raw
+    if (ct_eq h hx_check) == 0
+      exit 11
+    end
+    _write_raw h
+    exit 0
+  elif (str_eq op_p op_l "hmac512") != 0
+    k = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    m = _read_file_or_empty (arg_ptr 2) (arg_len 2)
+    h = hmac_sha512_hex k m
+    raw = hmac_sha512 k m
+    hx_check = hex_encode raw
+    if (ct_eq h hx_check) == 0
+      exit 11
+    end
+    _write_raw h
+    exit 0
+  elif (str_eq op_p op_l "hkdf256") != 0
+    salt = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    ikm = _read_file_or_empty (arg_ptr 2) (arg_len 2)
+    info = _read_file_or_empty (arg_ptr 3) (arg_len 3)
+    out_len = parse_u64_strict (arg_ptr 4) (arg_len 4)
+    okm = hkdf_sha256 salt ikm info out_len
+    if okm == 0
+      exit 12
+    end
+    _write_raw (hex_encode okm)
+    exit 0
+  elif (str_eq op_p op_l "ct_eq") != 0
+    a = _read_file_or_empty (arg_ptr 1) (arg_len 1)
+    b = _read_file_or_empty (arg_ptr 2) (arg_len 2)
+    eq = ct_eq a b
+    if eq != 0
+      io_write 1 "1" 1
+    else
+      io_write 1 "0" 1
+    end
+    exit 0
+  end
+  exit 3
+"#;
+
+    let parsed = ultra_ir::parse_module(driver_src).expect("parse encoding+hmac AOT driver");
+    assert!(parsed.externs.is_empty(), "driver must be ext:0");
+    let checked = ultra_check::check_module(parsed).expect("check encoding+hmac AOT driver");
+    build_aot_executable(&checked, &[], &helper_exe).expect("build encoding+hmac AOT driver");
+
+    let py_script = r#"
+import base64, hashlib, hmac, os, random, subprocess, sys
+
+exe = sys.argv[1]
+work = sys.argv[2]
+rng = random.Random(0x554C54524173)
+
+def write_tmp(name, data):
+    p = os.path.join(work, name)
+    with open(p, "wb") as f:
+        f.write(data)
+    return p
+
+def run_bytes(*args):
+    return subprocess.run([exe, *args], capture_output=True)
+
+def hkdf_sha256(salt, ikm, info, length):
+    if not salt:
+        salt = b"\x00" * 32
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    n = (length + 31) // 32
+    okm = bytearray()
+    t = b""
+    for i in range(1, n + 1):
+        t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        okm.extend(t)
+    return bytes(okm[:length])
+
+cases = 0
+
+# 1. Differential Hex + Base64 + Base64URL on deterministic + 50 random binary payloads
+payloads = [b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", bytes(range(256)), b"\xfb\xef\xfe\xff\x00"]
+for i in range(50):
+    n = rng.randint(0, 260)
+    payloads.append(bytes(rng.getrandbits(8) for _ in range(n)))
+
+for idx, data in enumerate(payloads):
+    dp = write_tmp(f"enc_{idx}.bin", data)
+
+    # Hex lower & upper + decode
+    exp_hex = data.hex().encode()
+    exp_hex_u = data.hex().upper().encode()
+    r = run_bytes("hex_enc", dp); assert r.returncode == 0 and r.stdout == exp_hex, f"hex_enc {idx}"
+    r = run_bytes("hex_enc_upper", dp); assert r.returncode == 0 and r.stdout == exp_hex_u, f"hex_enc_upper {idx}"
+    hp = write_tmp(f"enc_{idx}.hex", exp_hex)
+    r = run_bytes("hex_dec", hp); assert r.returncode == 0 and r.stdout == data, f"hex_dec {idx}"
+
+    # Standard Base64 encode + decode
+    exp_b64 = base64.b64encode(data)
+    r = run_bytes("b64_enc", dp); assert r.returncode == 0 and r.stdout == exp_b64, f"b64_enc {idx}"
+    bp = write_tmp(f"enc_{idx}.b64", exp_b64)
+    r = run_bytes("b64_dec", bp); assert r.returncode == 0 and r.stdout == data, f"b64_dec {idx}"
+
+    # URL-safe Base64 encode (no pad) + decode (both unpadded AND padded!)
+    exp_b64u_pad = base64.urlsafe_b64encode(data)
+    exp_b64u = exp_b64u_pad.rstrip(b"=")
+    r = run_bytes("b64url_enc", dp); assert r.returncode == 0 and r.stdout == exp_b64u, f"b64url_enc {idx}"
+    up = write_tmp(f"enc_{idx}.b64u", exp_b64u)
+    r = run_bytes("b64url_dec", up); assert r.returncode == 0 and r.stdout == data, f"b64url_dec unpad {idx}"
+    upp = write_tmp(f"enc_{idx}.b64up", exp_b64u_pad)
+    r = run_bytes("b64url_dec", upp); assert r.returncode == 0 and r.stdout == data, f"b64url_dec pad {idx}"
+    cases += 8
+
+# 2. Malformed input rejections
+for idx, bad in enumerate([b"a", b"abc", b"0g", b"ZZ", b"de ad", b"\x000"]):
+    bp = write_tmp(f"bad_hex_{idx}", bad)
+    r = run_bytes("hex_dec", bp); assert r.returncode == 10, f"expected hex reject for {bad!r}"
+    cases += 1
+
+for idx, bad in enumerate([b"A", b"Zg", b"====", b"Z===", b"Zg=", b"Zh==", b"Zm9=", b"--_-", b"Zm 9"]):
+    bp = write_tmp(f"bad_b64_{idx}", bad)
+    r = run_bytes("b64_dec", bp); assert r.returncode == 10, f"expected b64 reject for {bad!r}"
+    cases += 1
+
+for idx, bad in enumerate([b"A", b"====", b"Z===", b"Zg=", b"Zm8==", b"Zh", b"Zm9", b"++/+", b"Zm 9"]):
+    bp = write_tmp(f"bad_b64u_{idx}", bad)
+    r = run_bytes("b64url_dec", bp); assert r.returncode == 10, f"expected b64url reject for {bad!r}"
+    cases += 1
+
+# 3. Differential HMAC-SHA256 & HMAC-SHA512 across boundary key/msg sizes + 40 random pairs
+key_lens = [0, 1, 20, 63, 64, 65, 127, 128, 129, 200]
+msg_lens = [0, 1, 55, 64, 128, 300]
+hmac_pairs = []
+for kl in key_lens:
+    for ml in msg_lens:
+        k = bytes((i * 37 + kl) & 0xFF for i in range(kl))
+        m = bytes((i * 53 + ml) & 0xFF for i in range(ml))
+        hmac_pairs.append((k, m))
+for _ in range(40):
+    k = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 200)))
+    m = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 400)))
+    hmac_pairs.append((k, m))
+
+for idx, (k, m) in enumerate(hmac_pairs):
+    kp = write_tmp(f"hk_{idx}.bin", k)
+    mp = write_tmp(f"hm_{idx}.bin", m)
+    exp256 = hmac.new(k, m, hashlib.sha256).hexdigest().encode()
+    exp512 = hmac.new(k, m, hashlib.sha512).hexdigest().encode()
+    r256 = run_bytes("hmac256", kp, mp)
+    assert r256.returncode == 0 and r256.stdout == exp256, f"hmac256 {idx} klen={len(k)} mlen={len(m)}"
+    r512 = run_bytes("hmac512", kp, mp)
+    assert r512.returncode == 0 and r512.stdout == exp512, f"hmac512 {idx} klen={len(k)} mlen={len(m)}"
+    cases += 2
+
+# 4. Differential HKDF-SHA256 across 30 randomized + boundary cases
+hkdf_cases = [
+    (b"", b"\x0b" * 22, b"", 42),
+    (b"salt", b"ikm", b"info", 0),
+    (b"salt", b"ikm", b"info", 1),
+    (b"salt", b"ikm", b"info", 32),
+    (b"salt", b"ikm", b"info", 33),
+    (bytes(range(80)), bytes(range(80)), bytes(range(80)), 255),
+]
+for _ in range(24):
+    salt = bytes(rng.getrandbits(8) for _ in range(rng.choice([0, 1, 16, 32, 80])))
+    ikm = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 100)))
+    info = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 100)))
+    out_len = rng.choice([0, 1, 15, 31, 32, 33, 42, 64, 82, 128, 255])
+    hkdf_cases.append((salt, ikm, info, out_len))
+
+for idx, (salt, ikm, info, out_len) in enumerate(hkdf_cases):
+    sp = write_tmp(f"hs_{idx}.bin", salt)
+    ip = write_tmp(f"hi_{idx}.bin", ikm)
+    fp = write_tmp(f"hf_{idx}.bin", info)
+    exp = hkdf_sha256(salt, ikm, info, out_len).hex().encode()
+    r = run_bytes("hkdf256", sp, ip, fp, str(out_len))
+    assert r.returncode == 0 and r.stdout == exp, f"hkdf256 {idx} out_len={out_len}"
+    cases += 1
+
+# 5. ct_eq differential checks
+for idx, (a, b) in enumerate([
+    (b"", b""),
+    (b"abc", b"abc"),
+    (b"abc", b"abd"),
+    (b"abc", b"Xbc"),
+    (b"abc", b"ab"),
+    (bytes(range(64)), bytes(range(64))),
+    (bytes(range(64)), bytes(range(63)) + b"\x00"),
+]):
+    ap = write_tmp(f"cta_{idx}.bin", a)
+    bp = write_tmp(f"ctb_{idx}.bin", b)
+    r = run_bytes("ct_eq", ap, bp)
+    exp = b"1" if a == b else b"0"
+    assert r.returncode == 0 and r.stdout == exp, f"ct_eq {idx}"
+    cases += 1
+
+print(f"ENCODING_HMAC_DIFF_OK:{cases}")
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py_script)
+        .arg(&helper_exe)
+        .arg(&work_dir)
+        .output()
+        .expect("run python3 encoding+hmac differential verifier");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&work_dir);
+    assert!(
+        out.status.success(),
+        "std/encoding + std/crypto/hmac differential vs Python failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("ENCODING_HMAC_DIFF_OK:"),
+        "expected ENCODING_HMAC_DIFF_OK, got:\n{stdout}"
     );
 }

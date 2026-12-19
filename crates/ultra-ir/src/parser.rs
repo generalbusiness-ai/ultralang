@@ -39,6 +39,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ),
     ("std/crypto", include_str!("../../../std/crypto/lib.ultra")),
     (
+        "std/crypto/hmac",
+        include_str!("../../../std/crypto/hmac.ultra"),
+    ),
+    (
         "std/crypto/md5",
         include_str!("../../../std/crypto/md5.ultra"),
     ),
@@ -57,6 +61,15 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std/csv", include_str!("../../../std/csv.ultra")),
     ("std/dst", include_str!("../../../std/dst.ultra")),
     ("std/elf", include_str!("../../../std/elf.ultra")),
+    ("std/encoding", include_str!("../../../std/encoding/lib.ultra")),
+    (
+        "std/encoding/base64",
+        include_str!("../../../std/encoding/base64.ultra"),
+    ),
+    (
+        "std/encoding/hex",
+        include_str!("../../../std/encoding/hex.ultra"),
+    ),
     ("std/float64", include_str!("../../../std/float64.ultra")),
     ("std/fmt", include_str!("../../../std/fmt.ultra")),
     ("std/glob", include_str!("../../../std/glob.ultra")),
@@ -101,7 +114,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
 fn is_std_dir_lib(key: &str) -> bool {
     matches!(
         key,
-        "std/lib" | "std/compiler" | "std/crypto" | "std/net" | "std/net/http"
+        "std/lib" | "std/compiler" | "std/crypto" | "std/encoding" | "std/net" | "std/net/http"
     )
 }
 

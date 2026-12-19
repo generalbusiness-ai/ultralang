@@ -4158,16 +4158,16 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
     run_ok(&nat_s3, &["pull", bin.to_str().unwrap(), "-o", pulled.to_str().unwrap()]);
     assert!(std::fs::read_to_string(&pulled).unwrap().contains("V68:"));
 
-    // 4. Recursive `test --native std` (`202/202` unique tests) + `--dst`
+    // 4. Recursive `test --native std` (`213/213` unique tests) + `--dst`
     let std_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", std_s, "--std-dir", std_s])).unwrap();
     let pass_names: Vec<&str> = std_out.lines().filter_map(|l| l.strip_prefix("  PASS ").map(str::trim)).collect();
     let fail_cnt = std_out.lines().filter(|l| l.starts_with("  FAIL ")).count();
     let uniq: HashSet<&str> = pass_names.iter().copied().collect();
     assert_eq!(fail_cnt, 0, "std tests had failures:\n{std_out}");
-    assert_eq!(pass_names.len(), 202, "expected 202 std tests, got {}", pass_names.len());
-    assert_eq!(uniq.len(), 202, "duplicate test names detected in recursive std scan");
-    assert!(std_out.contains("202/202 tests passed"));
-    for req in ["crypto_umbrella_empty_vectors", "md5_rfc1321_empty_and_short", "sha512_nist_vectors", "oracle_run_pair_match_and_mismatch", "http_parse_get_request_and_headers"] {
+    assert_eq!(pass_names.len(), 213, "expected 213 std tests, got {}", pass_names.len());
+    assert_eq!(uniq.len(), 213, "duplicate test names detected in recursive std scan");
+    assert!(std_out.contains("213/213 tests passed"));
+    for req in ["crypto_umbrella_empty_vectors", "crypto_umbrella_hmac_and_hkdf", "encoding_umbrella_roundtrip", "md5_rfc1321_empty_and_short", "sha512_nist_vectors", "oracle_run_pair_match_and_mismatch", "http_parse_get_request_and_headers"] {
         assert!(uniq.contains(req), "missing recursive std test `{req}`");
     }
 
@@ -4865,5 +4865,248 @@ end
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn v073_ir_simplify_cse_and_strength_reduction_e2e() {
+    use cranelift_object::object::{Architecture, LittleEndian as LE, Object, pe, read::pe::PeFile64};
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let work_dir = std::env::temp_dir().join(format!("ultra_v073_simplify_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let arm64_out = work_dir.join("target_arm64");
+    let x64_out = work_dir.join("target_linux_x64");
+    let pe_out = work_dir.join("target_win64.exe");
+    let wasm_out = work_dir.join("target.wasm");
+
+    let driver_src = format!(
+        r#"
+use std/compiler
+
+io main ()
+  prog = bytes_new 2048
+  bytes_push prog "io f_const ()\n"
+  bytes_push prog "  a = (10 + 20 * 3 - 5) / 5\n"
+  bytes_push prog "  b = 29 % 6\n"
+  bytes_push prog "  c = (3 << 66) + ((-16) >> 66)\n"
+  bytes_push prog "  d = (240 & 60) | (5 ^ 3)\n"
+  bytes_push prog "  e = (5 == 5) + (5 != 5) * 10 + ((-3) < 2) * 2 + (3 <= 3) * 4 + (7 > 2) * 8 + (2 >= 9) * 16\n"
+  bytes_push prog "  f = (-7) + (abs (-9)) + (!0) + (!5)\n"
+  bytes_push prog "  z0 = 0\n  g = (10 / z0) + (10 % z0)\n"
+  bytes_push prog "  return a + b + c + d + e + f + g\n"
+  bytes_push prog "end\n"
+  bytes_push prog "io f_div_edge (flag)\n"
+  bytes_push prog "  m = (-9223372036854775807) - 1\n  n = -1\n"
+  bytes_push prog "  if flag != 0\n    return m / n\n  end\n  return 77\nend\n"
+  bytes_push prog "io f_alg (x)\n"
+  bytes_push prog "  r = (x + 0) + (0 + x) + (x - 0) + (x * 1) + (1 * x) + (x / 1) + (x | 0) + (0 | x) + (x ^ 0) + (0 ^ x) + (x & (-1)) + ((-1) & x) + (x << 0) + (x >> 0)\n"
+  bytes_push prog "  z = (x * 0) + (0 * x) + (x & 0) + (0 & x) + (x - x) + (x ^ x) + (x != x) + (x < x) + (x > x)\n"
+  bytes_push prog "  o = (x == x) + (x <= x) + (x >= x)\n"
+  bytes_push prog "  n = (0 - x) + (x * (-1))\n"
+  bytes_push prog "  return r + z + o + n\n"
+  bytes_push prog "end\n"
+  bytes_push prog "io f_copy_mut (x, y)\n"
+  bytes_push prog "  a = x\n  b = a\n  x = x + 100\n  c = b + a\n  d = x\n"
+  bytes_push prog "  if y > 0\n    a = a + 5\n  end\n"
+  bytes_push prog "  return c * 1000 + d * 10 + a\n"
+  bytes_push prog "end\n"
+  bytes_push prog "io f_lvn (x, y)\n"
+  bytes_push prog "  t1 = x + y\n  t2 = y + x\n  t3 = (x + 7) + (7 + x)\n  t4 = (x << 3) + (x << 3)\n"
+  bytes_push prog "  x = x + 1\n  t5 = x + y\n"
+  bytes_push prog "  return t1 + t2 + t3 + t4 + t5\n"
+  bytes_push prog "end\n"
+  bytes_push prog "io f_pow2 (x)\n"
+  bytes_push prog "  stride = 8\n  a = x * stride\n  b = 16 * x\n  c = x * 2\n"
+  bytes_push prog "  return a + b + c + stride\n"
+  bytes_push prog "end\n"
+  bytes_push prog "io f_pow2_wrap ()\n"
+  bytes_push prog "  big = 4611686018427387905\n  w = big * 2\n  return w - ((-9223372036854775807) - 1)\n"
+  bytes_push prog "end\n"
+  bytes_push prog "io f_br (x)\n"
+  bytes_push prog "  acc = 0\n  if 1 == 1\n    acc = x + 10\n  else\n    acc = x + 999\n  end\n"
+  bytes_push prog "  if 2 == 3\n    acc = acc + 777\n  else\n    acc = acc + 5\n  end\n"
+  bytes_push prog "  return acc\n"
+  bytes_push prog "end\n"
+  bytes_push prog "io main ()\n"
+  bytes_push prog "  r = (f_const) + (f_alg 7) + (f_alg (-4)) + (f_copy_mut 3 1) + (f_copy_mut 3 0) + (f_lvn 5 9) + (f_pow2 5) + (f_pow2 (-5)) + (f_pow2_wrap) + (f_br 4)\n"
+  bytes_push prog "  print_i64 r\n  return 0\n"
+  bytes_push prog "end\n"
+
+  # 1. Verify exact optimizer counters fire across all categories
+  st = array i64 8
+  if (ultra_opt_simplify_stats (bytes_ptr prog) (bytes_len prog) st) != 1; exit 10; end
+  if st[0] < 10; exit 11; end
+  if st[1] < 15; exit 12; end
+  if st[2] < 3; exit 13; end
+  if st[3] < 1; exit 14; end
+  if st[4] < 3; exit 15; end
+  if st[5] < 2; exit 16; end
+  if st[6] < 10; exit 17; end
+
+  # 2. Compile & inspect IR invariants directly
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr prog) (bytes_len prog)) != 1; exit 20; end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+
+  # f_pow2 must have 0 OP_MUL (5) and >= 3 OP_SHL (17)
+  fid_p2 = map_get_i64 u.fn_map "f_pow2" 6 (-1)
+  if fid_p2 < 0; exit 21; end
+  p2_mul = 0; p2_shl = 0
+  pc = fpc[fid_p2]; epc = fepc[fid_p2]
+  while pc < epc
+    if cv[pc] == 5; p2_mul += 1; end
+    if cv[pc] == 17; p2_shl += 1; end
+    pc += 4
+  end
+  if p2_mul != 0 || p2_shl < 3; exit 22; end
+
+  # f_br must have 0 OP_JZ (27) after constant branch folding + compaction
+  fid_br = map_get_i64 u.fn_map "f_br" 4 (-1)
+  if fid_br < 0; exit 23; end
+  br_jz = 0
+  pc = fpc[fid_br]; epc = fepc[fid_br]
+  while pc < epc
+    if cv[pc] == 27; br_jz += 1; end
+    pc += 4
+  end
+  if br_jz != 0; exit 24; end
+
+  # f_alg must have 0 OP_MUL (5)
+  fid_alg = map_get_i64 u.fn_map "f_alg" 5 (-1)
+  if fid_alg < 0; exit 25; end
+  alg_mul = 0
+  pc = fpc[fid_alg]; epc = fepc[fid_alg]
+  while pc < epc
+    if cv[pc] == 5; alg_mul += 1; end
+    pc += 4
+  end
+  if alg_mul != 0; exit 26; end
+
+  # 3. Verify exact VM execution of every single function
+  if (ultra_call0 u "f_const" 7) != 98; exit 30; end
+  if (ultra_call1 u "f_div_edge" 10 0) != 77; exit 29; end
+  if (ultra_call1 u "f_alg" 5 7) != 87; exit 31; end
+  if (ultra_call1 u "f_alg" 5 (-4)) != (-45); exit 32; end
+  if (ultra_call2 u "f_copy_mut" 10 3 1) != 7038; exit 33; end
+  if (ultra_call2 u "f_copy_mut" 10 3 0) != 7033; exit 34; end
+  if (ultra_call2 u "f_lvn" 5 5 9) != 147; exit 35; end
+  if (ultra_call1 u "f_pow2" 6 5) != 138; exit 36; end
+  if (ultra_call1 u "f_pow2" 6 (-5)) != (-122); exit 37; end
+  if (ultra_call0 u "f_pow2_wrap" 11) != 2; exit 38; end
+  if (ultra_call1 u "f_br" 4 4) != 19; exit 39; end
+
+  # 4. Emit macOS ARM64, Linux x86-64 ELF64, Windows x86-64 PE32+, and WASM 1.0!
+  if (ultra_build_native_arm64 u "{arm}" {arm_len}) != 1; exit 40; end
+  if (ultra_build_native_x86_64 u "{x64}" {x64_len}) != 1; exit 41; end
+  if (ultra_build_native_pe_x86_64 u "{pe}" {pe_len}) != 1; exit 42; end
+  if (ultra_build_native_wasm u "{wsm}" {wsm_len}) != 1; exit 43; end
+  return 0
+end
+"#,
+        arm = arm64_out.display(),
+        arm_len = arm64_out.to_str().unwrap().len(),
+        x64 = x64_out.display(),
+        x64_len = x64_out.to_str().unwrap().len(),
+        pe = pe_out.display(),
+        pe_len = pe_out.to_str().unwrap().len(),
+        wsm = wasm_out.display(),
+        wsm_len = wasm_out.to_str().unwrap().len(),
+    );
+
+    let module = ultra_ir::parse_module(&driver_src).expect("parse v073 simplify driver");
+    let checked = ultra_check::check_module(module).expect("check v073 simplify driver");
+    let driver_exe = work_dir.join("driver");
+    build_aot_executable(&checked, &[], &driver_exe).expect("build v073 driver AOT");
+    let drv_out = Command::new(&driver_exe).output().expect("run v073 driver");
+    assert!(
+        drv_out.status.success(),
+        "v073 driver failed rc={:?} stdout={} stderr={}",
+        drv_out.status.code(),
+        String::from_utf8_lossy(&drv_out.stdout),
+        String::from_utf8_lossy(&drv_out.stderr),
+    );
+
+    // Expected combined sum: 98 + 87 + (-45) + 7038 + 7033 + 147 + 138 + (-122) + 2 + 19 = 14395
+    let expected_sum = "14395\n";
+
+    // A. Execute native macOS ARM64 binary directly on host!
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let out = Command::new(&arm64_out).output().expect("exec target_arm64");
+        assert!(out.status.success(), "arm64 exec failed: {:?}", out.status.code());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_sum);
+    }
+
+    // B. Validate Linux x86-64 ELF64 + Win64 PE32+ via object & llvm-mc!
+    let x64_bytes = std::fs::read(&x64_out).expect("read linux x64");
+    assert_eq!(&x64_bytes[0..4], b"\x7fELF");
+    let pe_bytes = std::fs::read(&pe_out).expect("read win64 pe");
+    let pe = PeFile64::parse(pe_bytes.as_slice()).expect("parse win64 pe");
+    assert_eq!(pe.architecture(), Architecture::X86_64);
+    assert_eq!(pe.nt_headers().signature.get(LE), pe::IMAGE_NT_SIGNATURE);
+
+    let llvm_mc: Option<PathBuf> = [
+        "/opt/homebrew/opt/llvm/bin/llvm-mc",
+        "/usr/local/opt/llvm/bin/llvm-mc",
+        "/usr/bin/llvm-mc",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file());
+    if let Some(mc) = llvm_mc {
+        let text_hdr = pe.section_table().iter().find(|s| s.raw_name() == b".text").unwrap();
+        let tv = text_hdr.virtual_size.get(LE) as usize;
+        let to = text_hdr.pointer_to_raw_data.get(LE) as usize;
+        let pe_text = &pe_bytes[to..to + tv];
+        let mut hx = String::with_capacity(pe_text.len() * 5);
+        for (i, &b) in pe_text.iter().enumerate() {
+            if i > 0 { hx.push(' '); }
+            let _ = write!(hx, "0x{b:02x}");
+        }
+        let mut ch = Command::new(&mc)
+            .args(["--disassemble", "--triple=x86_64-pc-windows-msvc", "--show-encoding"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        ch.stdin.as_mut().unwrap().write_all(hx.as_bytes()).unwrap();
+        let out = ch.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "PE llvm-mc failed");
+        let mut addr = 0usize;
+        let mut addrs = HashSet::new();
+        for ln in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((_, enc)) = ln.trim().split_once("# encoding: [") {
+                addrs.insert(addr);
+                addr += enc.split(']').next().unwrap().split(',').count();
+            }
+        }
+        assert_eq!(addr, pe_text.len());
+    }
+
+    // C. Execute WebAssembly 1.0 module LIVE in `bun` (if available) + verify WASM magic!
+    let wasm_bytes = std::fs::read(&wasm_out).expect("read wasm");
+    assert_eq!(&wasm_bytes[0..4], b"\x00asm");
+    if let Ok(st) = Command::new("bun").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status()
+        && st.success()
+    {
+        let js = format!(
+            "const b=await Bun.file({:?}).arrayBuffer();const m=await WebAssembly.instantiate(b);const e=m.instance.exports;\
+             const r=e.f_const()+e.f_alg(7n)+e.f_alg(-4n)+e.f_copy_mut(3n,1n)+e.f_copy_mut(3n,0n)+e.f_lvn(5n,9n)+e.f_pow2(5n)+e.f_pow2(-5n)+e.f_pow2_wrap()+e.f_br(4n);\
+             console.log(r.toString());",
+            wasm_out.to_str().unwrap()
+        );
+        let bout = Command::new("bun").args(["-e", &js]).output().expect("run bun wasm");
+        assert!(bout.status.success(), "bun wasm failed: {}", String::from_utf8_lossy(&bout.stderr));
+        assert_eq!(String::from_utf8_lossy(&bout.stdout), expected_sum);
+    }
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
 
 
