@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.46 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.47 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted).
 Stdlib (`use std/<mod>`, pure UltraLang, zero C): `use std/str` (`str_lower_in_place b`, `str_upper_in_place b`, `str_starts_with p n pp pn`, `str_ends_with p n sp sn`, `str_trim_start p n`, `str_trim_len p n`), `use std/math` (`abs_i64`, `clamp_i64`, `min_i64`, `max_i64`), `use std/glob` (`glob_match pp pl sp sl`), `use std/bytes` (`bytes_eq a b`, `bytes_index_u8 b c`, `bytes_count_u8 b c`, `bytes_reverse_in_place b`, `bytes_slice_copy b s n`), `use std/fmt` (`fmt_push_repeat o c n`, `fmt_push_hex_u64 o v`, `fmt_push_pad_i64 o v w c`), `use std/sort` (`vec_is_sorted v`, `vec_binary_search v x`, `vec_dedup_in_place v`), `use std/parse` (`is_ascii_digit`, `is_ascii_alpha`, `is_ascii_alnum`, `is_ascii_space`, `parse_hex_u64 p n`, `parse_u64_strict p n`), `use std/utf8` (`utf8_char_count b`, `utf8_is_valid b`), `use std/base64` (`base64_encode b`, `base64_decode b`), `use std/csv` (`csv_write_field o p n`, `csv_next_field b pos o`).
@@ -41,12 +41,12 @@ Invariants (BFS; flags `dead_tx`; anonymous `inv <pred>` -> `inv_<idx>`):
 
 `tx name (p0:lo..hi,..)` (atomic; param domains `lo..hi` enforced at runtime — OOB aborts w/ 0; clamped regs; pure `fn` in BFS; **guard BEFORE writes**):
 - Named cols: `tbl_get`/`tbl_set`/`tbl_put` & `inv col_implies_no_rel` accept declared column names (e.g. `authed`) OR numeric index (`0`).
-- Regs (`r = e`, `r +=|-=|*= e`, reg_get/reg_set), tbl_has/tbl_get/tbl_set/tbl_put/tbl_del/tbl_count, rel_has/rel_add/rel_del/rel_del_where/rel_count, q_len/q_full/q_push/q_peek/q_pop, guard e, emit tag val, call fn args..
+- Regs (`r = e`, `r += -= *= |= &= ^= <<= >>= e`, reg_get/reg_set), tbl_has/tbl_get/tbl_set/tbl_put/tbl_del/tbl_count, rel_has/rel_add/rel_del/rel_del_where/rel_count, q_len/q_full/q_push/q_peek/q_pop, guard e, emit tag val, call fn args..
 - `guard e` aborts tx & returns 0. Return: last expr or `return e` -> `return_val`; `emit tag val` yields 1 (never put `emit` last for custom `return_val`!).
 
 ## 3. `io` (JIT + AOT Mach-O/ELF)
 `io name (p0, st:MyStruct, xs:i64[], v:vec, b:bytes)`
-- Control: `x = e`, `x +=|-=|*= e`, if c..[elif..] [else..] end, inline `if c then a [elif..] else b end`, match e (`a|b => ..`/`_ => ..`) end, while c..end, for i s e..end, for_lines p l in buf|p n..end, for_split p l in buf|p n d..end, for_runs p l in buf|p n LUT..end (SIMD contiguous LUT runs — ideal for words/idents/tokens), for_tbl t id..end, break, continue, return [e], exit code.
+- Control: `x = e`, `x += -= *= |= &= ^= <<= >>= e`, if c..[elif..] [else..] end, inline `if c then a [elif..] else b end`, match e (`a|b => ..`/`_ => ..`) end, while c..end, for i s e..end, for_lines p l in buf|p n..end, for_split p l in buf|p n d..end, for_runs p l in buf|p n LUT..end (SIMD contiguous LUT runs — ideal for words/idents/tokens), for_tbl t id..end, break, continue, return [e], exit code.
 - Literals/calls: `"str"` (NUL ptr), `'a'`/`'\n'`/`'\0'`, `0xFF`; direct fn/io/tx/ext calls.
 - Structs: struct S (a, b:i32, c:u8), `s = alloc S`, `s:S = p`, s.a, `s.a = v`, `s.a += 1`, sizeof S, offsetof S a.
 - Arrays (BCE): `a = array u8|i32|i64 n`, a[i], `a[i] = v`, `a[i] += v`, arr_len a.

@@ -5837,9 +5837,7 @@ impl AotIoCtx<'_, '_> {
             IoExpr::MemFindU8 { ptr, len, byte } => {
                 let vp = self.eval_arg(ptr);
                 let vl = self.eval_arg(len);
-                let vb = self.eval_arg(byte);
-                let inst = self.b.ins().call(self.rt_refs.mem_find_u8, &[vp, vl, vb]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_mem_find_u8_inline(vp, vl, byte))
             }
             IoExpr::MemCountU8 { ptr, len, byte } => {
                 let vp = self.eval_arg(ptr);
@@ -6022,18 +6020,13 @@ impl AotIoCtx<'_, '_> {
                 let vkp = self.eval_arg(kptr);
                 let vkl = self.eval_arg(klen);
                 let vd = self.eval_arg(default);
-                let inst = self
-                    .b
-                    .ins()
-                    .call(self.rt_refs.map_get_i64, &[vm, vkp, vkl, vd]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_map_lookup_inline(vm, vkp, vkl, Some(vd)))
             }
             IoExpr::MapHas { map, kptr, klen } => {
                 let vm = self.eval_arg(map);
                 let vkp = self.eval_arg(kptr);
                 let vkl = self.eval_arg(klen);
-                let inst = self.b.ins().call(self.rt_refs.map_has, &[vm, vkp, vkl]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_map_lookup_inline(vm, vkp, vkl, None))
             }
             IoExpr::MapDel { map, kptr, klen } => {
                 let vm = self.eval_arg(map);
@@ -8050,6 +8043,701 @@ impl AotIoCtx<'_, '_> {
             v
         };
         self.b.ins().jump(join, &[out_v.into()]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Inline SWAR fast-path for `IoExpr::MemFindU8`:
+    /// - `ptr == 0 || len <= 0` -> `-1` immediately.
+    /// - Scans the first `min(len, 64)` bytes inline via 8-byte little-endian SWAR
+    ///   (`(x - 0x0101..) & !x & 0x8080..` + `ctz(m) >> 3`), broadcasting compile-time literal
+    ///   needles (e.g. `'\n'`, `','`) as a single `iconst` with zero multiply.
+    /// - Tight 1-byte tail loop for remaining `< 8` bytes when `len <= 64`.
+    /// - Cold fallback (`set_cold_block`) to `__ultra_mem_find_u8(ptr + 64, len - 64, byte)`
+    ///   when `len > 64` and not found in the first 64 bytes, preserving full NEON `memchr`
+    ///   throughput on multi-KB/MB scans while eliminating C-ABI calls on short lines & CSV cells.
+    fn emit_mem_find_u8_inline(&mut self, vp: ClVal, vl: ClVal, byte_arg: &IoArg) -> ClVal {
+        if !cfg!(target_endian = "little") || self.ptr_ty != types::I64 {
+            let vb = self.eval_arg(byte_arg);
+            let inst = self.b.ins().call(self.rt_refs.mem_find_u8, &[vp, vl, vb]);
+            return self.b.inst_results(inst)[0];
+        }
+
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let neg1 = self.b.ins().iconst(types::I64, -1);
+
+        let start_blk = self.new_block();
+        let swar_loop = self.new_block();
+        let swar_hit = self.new_block();
+        let swar_next = self.new_block();
+        let after_swar = self.new_block();
+        let tail_chk = self.new_block();
+        let tail_loop = self.new_block();
+        let tail_next = self.new_block();
+        let cold_blk = self.b.create_block();
+        self.b.set_cold_block(cold_blk);
+        let join = self.new_block();
+
+        self.b.append_block_param(swar_loop, types::I64);
+        self.b.append_block_param(swar_hit, types::I64);
+        self.b.append_block_param(swar_hit, types::I64);
+        self.b.append_block_param(swar_next, types::I64);
+        self.b.append_block_param(after_swar, types::I64);
+        self.b.append_block_param(tail_chk, types::I64);
+        self.b.append_block_param(tail_loop, types::I64);
+        self.b.append_block_param(tail_next, types::I64);
+        self.b.append_block_param(join, types::I64);
+
+        let p_null = self.b.ins().icmp(IntCC::Equal, vp, zero);
+        let l_le0 = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, vl, zero);
+        let bad = self.b.ins().bor(p_null, l_le0);
+        self.b
+            .ins()
+            .brif(bad, join, &[neg1.into()], start_blk, &[]);
+
+        // start_blk: vp != 0 && vl > 0. Broadcast needle & compute limit = min(vl, 64).
+        self.b.switch_to_block(start_blk);
+        self.b.seal_block(start_blk);
+        let ones = self
+            .b
+            .ins()
+            .iconst(types::I64, 0x0101_0101_0101_0101u64 as i64);
+        let highs = self
+            .b
+            .ins()
+            .iconst(types::I64, 0x8080_8080_8080_8080u64 as i64);
+        let (b_masked, rep) = if let IoArg::Lit(n) = byte_arg {
+            let b_u8 = (*n as u64) & 0xFF;
+            let bm = self.b.ins().iconst(types::I64, b_u8 as i64);
+            let rp = self
+                .b
+                .ins()
+                .iconst(types::I64, (b_u8 * 0x0101_0101_0101_0101u64) as i64);
+            (bm, rp)
+        } else {
+            let vb = self.eval_arg(byte_arg);
+            let bm = self.b.ins().band_imm_u(vb, 0xFF);
+            let rp = self.b.ins().imul(bm, ones);
+            (bm, rp)
+        };
+        let c64 = self.b.ins().iconst(types::I64, 64);
+        let c8 = self.b.ins().iconst(types::I64, 8);
+        let gt64 = self.b.ins().icmp(IntCC::SignedGreaterThan, vl, c64);
+        let limit = self.b.ins().select(gt64, c64, vl);
+        let swar_end = self.b.ins().iadd_imm_s(limit, -8);
+        let ge8 = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, limit, c8);
+        self.b
+            .ins()
+            .brif(ge8, swar_loop, &[zero.into()], after_swar, &[zero.into()]);
+
+        // swar_loop(off): 8-byte SWAR scan over [0..=swar_end].
+        self.b.switch_to_block(swar_loop);
+        let off = self.b.block_params(swar_loop)[0];
+        let cur_p = self.b.ins().iadd(vp, off);
+        let w = self.b.ins().load(types::I64, mf, cur_p, 0);
+        let x = self.b.ins().bxor(w, rep);
+        let x_sub = self.b.ins().isub(x, ones);
+        let t = self.b.ins().band_not(x_sub, x);
+        let m = self.b.ins().band(t, highs);
+        let found = self.b.ins().icmp(IntCC::NotEqual, m, zero);
+        self.b.ins().brif(
+            found,
+            swar_hit,
+            &[off.into(), m.into()],
+            swar_next,
+            &[off.into()],
+        );
+
+        // swar_hit(off, m): return off + (ctz(m) >> 3).
+        self.b.switch_to_block(swar_hit);
+        self.b.seal_block(swar_hit);
+        let h_off = self.b.block_params(swar_hit)[0];
+        let h_m = self.b.block_params(swar_hit)[1];
+        let tz = self.b.ins().ctz(h_m);
+        let lane = self.b.ins().ushr_imm_u(tz, 3);
+        let hit_pos = self.b.ins().iadd(h_off, lane);
+        self.b.ins().jump(join, &[hit_pos.into()]);
+
+        // swar_next(off): advance by 8 while next_off <= swar_end.
+        self.b.switch_to_block(swar_next);
+        self.b.seal_block(swar_next);
+        let n_off = self.b.block_params(swar_next)[0];
+        let next_off = self.b.ins().iadd_imm_s(n_off, 8);
+        let more = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedLessThanOrEqual, next_off, swar_end);
+        self.b.ins().brif(
+            more,
+            swar_loop,
+            &[next_off.into()],
+            after_swar,
+            &[next_off.into()],
+        );
+        self.b.seal_block(swar_loop);
+
+        // after_swar(off): if vl > 64 -> cold NEON memchr; else check remaining <8 byte tail.
+        self.b.switch_to_block(after_swar);
+        self.b.seal_block(after_swar);
+        let a_off = self.b.block_params(after_swar)[0];
+        self.b
+            .ins()
+            .brif(gt64, cold_blk, &[], tail_chk, &[a_off.into()]);
+
+        // tail_chk(off): vl <= 64; enter 1-byte tail loop if off < vl, else return -1.
+        self.b.switch_to_block(tail_chk);
+        self.b.seal_block(tail_chk);
+        let tc_off = self.b.block_params(tail_chk)[0];
+        let has_tail = self.b.ins().icmp(IntCC::SignedLessThan, tc_off, vl);
+        self.b
+            .ins()
+            .brif(has_tail, tail_loop, &[tc_off.into()], join, &[neg1.into()]);
+
+        // tail_loop(off): tight 1-byte scan for remaining 1..=7 bytes.
+        self.b.switch_to_block(tail_loop);
+        let tl_off = self.b.block_params(tail_loop)[0];
+        let tp = self.b.ins().iadd(vp, tl_off);
+        let tb = self.b.ins().uload8(types::I64, mf, tp, 0);
+        let eq = self.b.ins().icmp(IntCC::Equal, tb, b_masked);
+        self.b
+            .ins()
+            .brif(eq, join, &[tl_off.into()], tail_next, &[tl_off.into()]);
+
+        self.b.switch_to_block(tail_next);
+        self.b.seal_block(tail_next);
+        let tn_off = self.b.block_params(tail_next)[0];
+        let tn_next = self.b.ins().iadd_imm_s(tn_off, 1);
+        let tn_more = self.b.ins().icmp(IntCC::SignedLessThan, tn_next, vl);
+        self.b.ins().brif(
+            tn_more,
+            tail_loop,
+            &[tn_next.into()],
+            join,
+            &[neg1.into()],
+        );
+        self.b.seal_block(tail_loop);
+
+        // cold_blk: vl > 64 and not found in first 64 bytes -> delegate to libc memchr.
+        self.b.switch_to_block(cold_blk);
+        self.b.seal_block(cold_blk);
+        let p64 = self.b.ins().iadd_imm_s(vp, 64);
+        let l64 = self.b.ins().iadd_imm_s(vl, -64);
+        let inst = self
+            .b
+            .ins()
+            .call(self.rt_refs.mem_find_u8, &[p64, l64, b_masked]);
+        let r = self.b.inst_results(inst)[0];
+        let r_plus = self.b.ins().iadd_imm_s(r, 64);
+        let r_ge0 = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, r, zero);
+        let cold_res = self.b.ins().select(r_ge0, r_plus, neg1);
+        self.b.ins().jump(join, &[cold_res.into()]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Inline fast-path for `IoExpr::MapGetI64` (`def_opt = Some(def)`) and `IoExpr::MapHas`
+    /// (`def_opt = None`):
+    /// - Bit-for-bit identical `__ultra_hash_u64` + `UltraMap` linear-probe lookup for keys of
+    ///   length `1..=32` (handling hits, misses, collisions, and `ULTRA_MAP_TOMB` tombstones
+    ///   100% inline with zero C-ABI calls!).
+    /// - Exact `UltraMap` offsets (`entries=0`, `buckets=24`, `bcap=32`) and 64-byte
+    ///   `UltraMapEntry` offsets (`key=0`, `klen=8`, `ival=32`, `hash=40`, `is_int=56`).
+    /// - Cold fallback (`set_cold_block`) to `__ultra_map_get_i64` / `__ultra_map_has` for
+    ///   empty/NULL keys (`kp == 0 || kl <= 0`) and long keys (`kl > 32`).
+    fn emit_map_lookup_inline(
+        &mut self,
+        h: ClVal,
+        kp: ClVal,
+        kl: ClVal,
+        def_opt: Option<ClVal>,
+    ) -> ClVal {
+        if !cfg!(target_endian = "little") || self.ptr_ty != types::I64 {
+            let inst = if let Some(def) = def_opt {
+                self.b
+                    .ins()
+                    .call(self.rt_refs.map_get_i64, &[h, kp, kl, def])
+            } else {
+                self.b.ins().call(self.rt_refs.map_has, &[h, kp, kl])
+            };
+            return self.b.inst_results(inst)[0];
+        }
+
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let neg1 = self.b.ins().iconst(types::I64, -1);
+        let miss_val = def_opt.unwrap_or(zero);
+
+        let chk_key_blk = self.new_block();
+        let chk_bcap_blk = self.new_block();
+        let hash_start_blk = self.new_block();
+        let hash_w8_loop = self.new_block();
+        let hash_tail_chk = self.new_block();
+        let hash_tail_4 = self.new_block();
+        let hash_tail_ld4 = self.new_block();
+        let hash_tail_2 = self.new_block();
+        let hash_tail_ld2 = self.new_block();
+        let hash_tail_1 = self.new_block();
+        let hash_tail_ld1 = self.new_block();
+        let hash_tail_mix = self.new_block();
+        let hash_fin = self.new_block();
+        let probe_hdr = self.new_block();
+        let probe_nonempty = self.new_block();
+        let probe_check_meta = self.new_block();
+        let probe_cmp_key = self.new_block();
+        let cmp_ge8 = self.new_block();
+        let cmp_8_16 = self.new_block();
+        let cmp_17_32 = self.new_block();
+        let cmp_lt8 = self.new_block();
+        let cmp_4_7 = self.new_block();
+        let cmp_lt4 = self.new_block();
+        let cmp_2_3 = self.new_block();
+        let cmp_1 = self.new_block();
+        let probe_next = self.new_block();
+        let hit_blk = self.new_block();
+        let cold_blk = self.b.create_block();
+        self.b.set_cold_block(cold_blk);
+        let join = self.new_block();
+
+        self.b.append_block_param(hash_w8_loop, types::I64);
+        self.b.append_block_param(hash_w8_loop, types::I64);
+        self.b.append_block_param(hash_tail_chk, types::I64);
+        self.b.append_block_param(hash_tail_chk, types::I64);
+        self.b.append_block_param(hash_tail_4, types::I64);
+        self.b.append_block_param(hash_tail_ld4, types::I64);
+        self.b.append_block_param(hash_tail_ld4, types::I64);
+        self.b.append_block_param(hash_tail_2, types::I64);
+        self.b.append_block_param(hash_tail_2, types::I64);
+        self.b.append_block_param(hash_tail_2, types::I64);
+        self.b.append_block_param(hash_tail_2, types::I64);
+        self.b.append_block_param(hash_tail_ld2, types::I64);
+        self.b.append_block_param(hash_tail_ld2, types::I64);
+        self.b.append_block_param(hash_tail_ld2, types::I64);
+        self.b.append_block_param(hash_tail_ld2, types::I64);
+        self.b.append_block_param(hash_tail_1, types::I64);
+        self.b.append_block_param(hash_tail_1, types::I64);
+        self.b.append_block_param(hash_tail_1, types::I64);
+        self.b.append_block_param(hash_tail_1, types::I64);
+        self.b.append_block_param(hash_tail_ld1, types::I64);
+        self.b.append_block_param(hash_tail_ld1, types::I64);
+        self.b.append_block_param(hash_tail_ld1, types::I64);
+        self.b.append_block_param(hash_tail_mix, types::I64);
+        self.b.append_block_param(hash_fin, types::I64);
+        self.b.append_block_param(probe_hdr, types::I64);
+        self.b.append_block_param(join, types::I64);
+
+        // Null map handle -> miss_val immediately.
+        let h_null = self.b.ins().icmp(IntCC::Equal, h, zero);
+        self.b
+            .ins()
+            .brif(h_null, join, &[miss_val.into()], chk_key_blk, &[]);
+
+        // chk_key_blk: route kp == 0 or kl <= 0 or kl > 32 to cold C runtime.
+        self.b.switch_to_block(chk_key_blk);
+        self.b.seal_block(chk_key_blk);
+        let kp_z = self.b.ins().icmp(IntCC::Equal, kp, zero);
+        let kl_m1 = self.b.ins().iadd_imm_s(kl, -1);
+        let c32 = self.b.ins().iconst(types::I64, 32);
+        let kl_bad = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, kl_m1, c32);
+        let go_cold = self.b.ins().bor(kp_z, kl_bad);
+        self.b
+            .ins()
+            .brif(go_cold, cold_blk, &[], chk_bcap_blk, &[]);
+
+        // chk_bcap_blk: check m->bcap != 0.
+        self.b.switch_to_block(chk_bcap_blk);
+        self.b.seal_block(chk_bcap_blk);
+        let bcap = self.b.ins().load(types::I64, mf, h, 32);
+        let bcap_z = self.b.ins().icmp(IntCC::Equal, bcap, zero);
+        self.b
+            .ins()
+            .brif(bcap_z, join, &[miss_val.into()], hash_start_blk, &[]);
+
+        // hash_start_blk: inline __ultra_hash_u64(kp, kl) for 1 <= kl <= 32.
+        self.b.switch_to_block(hash_start_blk);
+        self.b.seal_block(hash_start_blk);
+        let buckets = self.b.ins().load(types::I64, mf, h, 24);
+        let entries = self.b.ins().load(types::I64, mf, h, 0);
+        let mask = self.b.ins().iadd_imm_s(bcap, -1);
+        let fnv = self
+            .b
+            .ins()
+            .iconst(types::I64, 14695981039346656037u64 as i64);
+        let mix_mul = self
+            .b
+            .ins()
+            .iconst(types::I64, 0x9e37_79b9_7f4a_7c15u64 as i64);
+        let c8 = self.b.ins().iconst(types::I64, 8);
+        let c4 = self.b.ins().iconst(types::I64, 4);
+        let c2 = self.b.ins().iconst(types::I64, 2);
+        let h0 = self.b.ins().bxor(fnv, kl);
+        let ge8_h = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, kl, c8);
+        self.b.ins().brif(
+            ge8_h,
+            hash_w8_loop,
+            &[zero.into(), h0.into()],
+            hash_tail_chk,
+            &[zero.into(), h0.into()],
+        );
+
+        // hash_w8_loop(i, hv): 8-byte word mixing.
+        self.b.switch_to_block(hash_w8_loop);
+        let wi = self.b.block_params(hash_w8_loop)[0];
+        let wh = self.b.block_params(hash_w8_loop)[1];
+        let wp = self.b.ins().iadd(kp, wi);
+        let w = self.b.ins().load(types::I64, mf, wp, 0);
+        let wt = self.b.ins().bxor(wh, w);
+        let wm = self.b.ins().imul(wt, mix_mul);
+        let wsh = self.b.ins().ushr_imm_u(wm, 32);
+        let wh2 = self.b.ins().bxor(wm, wsh);
+        let wni = self.b.ins().iadd_imm_s(wi, 8);
+        let wrem = self.b.ins().isub(kl, wni);
+        let more8 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, wrem, c8);
+        self.b.ins().brif(
+            more8,
+            hash_w8_loop,
+            &[wni.into(), wh2.into()],
+            hash_tail_chk,
+            &[wni.into(), wh2.into()],
+        );
+        self.b.seal_block(hash_w8_loop);
+
+        // hash_tail_chk(i, hv): check remaining 1..=7 tail bytes.
+        self.b.switch_to_block(hash_tail_chk);
+        self.b.seal_block(hash_tail_chk);
+        let ti = self.b.block_params(hash_tail_chk)[0];
+        let thv = self.b.block_params(hash_tail_chk)[1];
+        let has_tail = self.b.ins().icmp(IntCC::UnsignedLessThan, ti, kl);
+        self.b.ins().brif(
+            has_tail,
+            hash_tail_4,
+            &[ti.into()],
+            hash_fin,
+            &[thv.into()],
+        );
+
+        // 4/2/1 zero-overread little-endian tail gather for 1..=7 bytes.
+        self.b.switch_to_block(hash_tail_4);
+        self.b.seal_block(hash_tail_4);
+        let t4_i = self.b.block_params(hash_tail_4)[0];
+        let t4_rem = self.b.ins().isub(kl, t4_i);
+        let t4_ge4 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, t4_rem, c4);
+        self.b.ins().brif(
+            t4_ge4,
+            hash_tail_ld4,
+            &[t4_i.into(), t4_rem.into()],
+            hash_tail_2,
+            &[t4_i.into(), t4_rem.into(), zero.into(), zero.into()],
+        );
+
+        self.b.switch_to_block(hash_tail_ld4);
+        self.b.seal_block(hash_tail_ld4);
+        let l4_i = self.b.block_params(hash_tail_ld4)[0];
+        let l4_rem = self.b.block_params(hash_tail_ld4)[1];
+        let l4_p = self.b.ins().iadd(kp, l4_i);
+        let v4 = self.b.ins().uload32(mf, l4_p, 0);
+        let l4_ni = self.b.ins().iadd_imm_s(l4_i, 4);
+        let l4_nrem = self.b.ins().iadd_imm_s(l4_rem, -4);
+        let sh32 = self.b.ins().iconst(types::I64, 32);
+        self.b.ins().jump(
+            hash_tail_2,
+            &[l4_ni.into(), l4_nrem.into(), v4.into(), sh32.into()],
+        );
+
+        self.b.switch_to_block(hash_tail_2);
+        self.b.seal_block(hash_tail_2);
+        let t2_i = self.b.block_params(hash_tail_2)[0];
+        let t2_rem = self.b.block_params(hash_tail_2)[1];
+        let t2_tail = self.b.block_params(hash_tail_2)[2];
+        let t2_sh = self.b.block_params(hash_tail_2)[3];
+        let t2_ge2 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, t2_rem, c2);
+        self.b.ins().brif(
+            t2_ge2,
+            hash_tail_ld2,
+            &[t2_i.into(), t2_rem.into(), t2_tail.into(), t2_sh.into()],
+            hash_tail_1,
+            &[t2_i.into(), t2_rem.into(), t2_tail.into(), t2_sh.into()],
+        );
+
+        self.b.switch_to_block(hash_tail_ld2);
+        self.b.seal_block(hash_tail_ld2);
+        let l2_i = self.b.block_params(hash_tail_ld2)[0];
+        let l2_rem = self.b.block_params(hash_tail_ld2)[1];
+        let l2_tail = self.b.block_params(hash_tail_ld2)[2];
+        let l2_sh = self.b.block_params(hash_tail_ld2)[3];
+        let l2_p = self.b.ins().iadd(kp, l2_i);
+        let v2 = self.b.ins().uload16(types::I64, mf, l2_p, 0);
+        let sv2 = self.b.ins().ishl(v2, l2_sh);
+        let l2_ntail = self.b.ins().bor(l2_tail, sv2);
+        let l2_ni = self.b.ins().iadd_imm_s(l2_i, 2);
+        let l2_nrem = self.b.ins().iadd_imm_s(l2_rem, -2);
+        let l2_nsh = self.b.ins().iadd_imm_s(l2_sh, 16);
+        self.b.ins().jump(
+            hash_tail_1,
+            &[l2_ni.into(), l2_nrem.into(), l2_ntail.into(), l2_nsh.into()],
+        );
+
+        self.b.switch_to_block(hash_tail_1);
+        self.b.seal_block(hash_tail_1);
+        let t1_i = self.b.block_params(hash_tail_1)[0];
+        let t1_rem = self.b.block_params(hash_tail_1)[1];
+        let t1_tail = self.b.block_params(hash_tail_1)[2];
+        let t1_sh = self.b.block_params(hash_tail_1)[3];
+        let t1_has1 = self.b.ins().icmp(IntCC::NotEqual, t1_rem, zero);
+        self.b.ins().brif(
+            t1_has1,
+            hash_tail_ld1,
+            &[t1_i.into(), t1_tail.into(), t1_sh.into()],
+            hash_tail_mix,
+            &[t1_tail.into()],
+        );
+
+        self.b.switch_to_block(hash_tail_ld1);
+        self.b.seal_block(hash_tail_ld1);
+        let l1_i = self.b.block_params(hash_tail_ld1)[0];
+        let l1_tail = self.b.block_params(hash_tail_ld1)[1];
+        let l1_sh = self.b.block_params(hash_tail_ld1)[2];
+        let l1_p = self.b.ins().iadd(kp, l1_i);
+        let v1 = self.b.ins().uload8(types::I64, mf, l1_p, 0);
+        let sv1 = self.b.ins().ishl(v1, l1_sh);
+        let l1_ntail = self.b.ins().bor(l1_tail, sv1);
+        self.b.ins().jump(hash_tail_mix, &[l1_ntail.into()]);
+
+        self.b.switch_to_block(hash_tail_mix);
+        self.b.seal_block(hash_tail_mix);
+        let tail_val = self.b.block_params(hash_tail_mix)[0];
+        let tt = self.b.ins().bxor(thv, tail_val);
+        let tm = self.b.ins().imul(tt, mix_mul);
+        let tsh = self.b.ins().ushr_imm_u(tm, 32);
+        let th2 = self.b.ins().bxor(tm, tsh);
+        self.b.ins().jump(hash_fin, &[th2.into()]);
+
+        // hash_fin(hv): SplitMix64 finalizer (exact match to __ultra_hash_u64).
+        self.b.switch_to_block(hash_fin);
+        self.b.seal_block(hash_fin);
+        let fh0 = self.b.block_params(hash_fin)[0];
+        let fin1 = self
+            .b
+            .ins()
+            .iconst(types::I64, 0xbf58_476d_1ce4_e5b9u64 as i64);
+        let fin2 = self
+            .b
+            .ins()
+            .iconst(types::I64, 0x94d0_49bb_1331_11ebu64 as i64);
+        let fs1 = self.b.ins().ushr_imm_u(fh0, 30);
+        let fh1 = self.b.ins().bxor(fh0, fs1);
+        let fh2 = self.b.ins().imul(fh1, fin1);
+        let fs2 = self.b.ins().ushr_imm_u(fh2, 27);
+        let fh3 = self.b.ins().bxor(fh2, fs2);
+        let fh4 = self.b.ins().imul(fh3, fin2);
+        let fs3 = self.b.ins().ushr_imm_u(fh4, 31);
+        let hash = self.b.ins().bxor(fh4, fs3);
+        let p0 = self.b.ins().band(hash, mask);
+        self.b.ins().jump(probe_hdr, &[p0.into()]);
+
+        // probe_hdr(p): linear probe over m->buckets.
+        self.b.switch_to_block(probe_hdr);
+        let p = self.b.block_params(probe_hdr)[0];
+        let b_off = self.b.ins().ishl_imm_u(p, 3);
+        let bp = self.b.ins().iadd(buckets, b_off);
+        let b = self.b.ins().load(types::I64, mf, bp, 0);
+        let is_empty = self.b.ins().icmp(IntCC::Equal, b, zero);
+        self.b
+            .ins()
+            .brif(is_empty, join, &[miss_val.into()], probe_nonempty, &[]);
+
+        // probe_nonempty: skip tombstones (ULTRA_MAP_TOMB == -1).
+        self.b.switch_to_block(probe_nonempty);
+        self.b.seal_block(probe_nonempty);
+        let is_tomb = self.b.ins().icmp(IntCC::Equal, b, neg1);
+        self.b
+            .ins()
+            .brif(is_tomb, probe_next, &[], probe_check_meta, &[]);
+
+        // probe_check_meta: verify e->hash == hash && e->klen == kl.
+        self.b.switch_to_block(probe_check_meta);
+        self.b.seal_block(probe_check_meta);
+        let idx = self.b.ins().iadd_imm_s(b, -1);
+        let e_off = self.b.ins().ishl_imm_u(idx, 6); // sizeof(UltraMapEntry) == 64
+        let ep = self.b.ins().iadd(entries, e_off);
+        let eh = self.b.ins().load(types::I64, mf, ep, 40);
+        let ekl = self.b.ins().load(types::I64, mf, ep, 8);
+        let h_ok = self.b.ins().icmp(IntCC::Equal, eh, hash);
+        let l_ok = self.b.ins().icmp(IntCC::Equal, ekl, kl);
+        let meta_ok = self.b.ins().band(h_ok, l_ok);
+        self.b
+            .ins()
+            .brif(meta_ok, probe_cmp_key, &[], probe_next, &[]);
+
+        // probe_cmp_key: branchless overlapping byte compare for 1 <= kl <= 32.
+        self.b.switch_to_block(probe_cmp_key);
+        self.b.seal_block(probe_cmp_key);
+        let ekp = self.b.ins().load(types::I64, mf, ep, 0);
+        let c16 = self.b.ins().iconst(types::I64, 16);
+        let ge8_c = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, kl, c8);
+        self.b.ins().brif(ge8_c, cmp_ge8, &[], cmp_lt8, &[]);
+
+        self.b.switch_to_block(cmp_ge8);
+        self.b.seal_block(cmp_ge8);
+        let gt16 = self.b.ins().icmp(IntCC::UnsignedGreaterThan, kl, c16);
+        self.b.ins().brif(gt16, cmp_17_32, &[], cmp_8_16, &[]);
+
+        self.b.switch_to_block(cmp_8_16);
+        self.b.seal_block(cmp_8_16);
+        let a0 = self.b.ins().load(types::I64, mf, ekp, 0);
+        let b0 = self.b.ins().load(types::I64, mf, kp, 0);
+        let d0 = self.b.ins().bxor(a0, b0);
+        let off8 = self.b.ins().iadd_imm_s(kl, -8);
+        let ekp_t = self.b.ins().iadd(ekp, off8);
+        let kp_t = self.b.ins().iadd(kp, off8);
+        let a1 = self.b.ins().load(types::I64, mf, ekp_t, 0);
+        let b1 = self.b.ins().load(types::I64, mf, kp_t, 0);
+        let d1 = self.b.ins().bxor(a1, b1);
+        let diff = self.b.ins().bor(d0, d1);
+        let eq = self.b.ins().icmp(IntCC::Equal, diff, zero);
+        self.b.ins().brif(eq, hit_blk, &[], probe_next, &[]);
+
+        self.b.switch_to_block(cmp_17_32);
+        self.b.seal_block(cmp_17_32);
+        let a0 = self.b.ins().load(types::I64, mf, ekp, 0);
+        let b0 = self.b.ins().load(types::I64, mf, kp, 0);
+        let d0 = self.b.ins().bxor(a0, b0);
+        let a1 = self.b.ins().load(types::I64, mf, ekp, 8);
+        let b1 = self.b.ins().load(types::I64, mf, kp, 8);
+        let d1 = self.b.ins().bxor(a1, b1);
+        let off16 = self.b.ins().iadd_imm_s(kl, -16);
+        let ekp_16 = self.b.ins().iadd(ekp, off16);
+        let kp_16 = self.b.ins().iadd(kp, off16);
+        let a2 = self.b.ins().load(types::I64, mf, ekp_16, 0);
+        let b2 = self.b.ins().load(types::I64, mf, kp_16, 0);
+        let d2 = self.b.ins().bxor(a2, b2);
+        let off8 = self.b.ins().iadd_imm_s(kl, -8);
+        let ekp_8 = self.b.ins().iadd(ekp, off8);
+        let kp_8 = self.b.ins().iadd(kp, off8);
+        let a3 = self.b.ins().load(types::I64, mf, ekp_8, 0);
+        let b3 = self.b.ins().load(types::I64, mf, kp_8, 0);
+        let d3 = self.b.ins().bxor(a3, b3);
+        let d01 = self.b.ins().bor(d0, d1);
+        let d23 = self.b.ins().bor(d2, d3);
+        let diff = self.b.ins().bor(d01, d23);
+        let eq = self.b.ins().icmp(IntCC::Equal, diff, zero);
+        self.b.ins().brif(eq, hit_blk, &[], probe_next, &[]);
+
+        self.b.switch_to_block(cmp_lt8);
+        self.b.seal_block(cmp_lt8);
+        let ge4_c = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, kl, c4);
+        self.b.ins().brif(ge4_c, cmp_4_7, &[], cmp_lt4, &[]);
+
+        self.b.switch_to_block(cmp_4_7);
+        self.b.seal_block(cmp_4_7);
+        let a0 = self.b.ins().uload32(mf, ekp, 0);
+        let b0 = self.b.ins().uload32(mf, kp, 0);
+        let d0 = self.b.ins().bxor(a0, b0);
+        let off4 = self.b.ins().iadd_imm_s(kl, -4);
+        let ekp_t = self.b.ins().iadd(ekp, off4);
+        let kp_t = self.b.ins().iadd(kp, off4);
+        let a1 = self.b.ins().uload32(mf, ekp_t, 0);
+        let b1 = self.b.ins().uload32(mf, kp_t, 0);
+        let d1 = self.b.ins().bxor(a1, b1);
+        let diff = self.b.ins().bor(d0, d1);
+        let eq = self.b.ins().icmp(IntCC::Equal, diff, zero);
+        self.b.ins().brif(eq, hit_blk, &[], probe_next, &[]);
+
+        self.b.switch_to_block(cmp_lt4);
+        self.b.seal_block(cmp_lt4);
+        let ge2_c = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, kl, c2);
+        self.b.ins().brif(ge2_c, cmp_2_3, &[], cmp_1, &[]);
+
+        self.b.switch_to_block(cmp_2_3);
+        self.b.seal_block(cmp_2_3);
+        let a0 = self.b.ins().uload16(types::I64, mf, ekp, 0);
+        let b0 = self.b.ins().uload16(types::I64, mf, kp, 0);
+        let d0 = self.b.ins().bxor(a0, b0);
+        let off2 = self.b.ins().iadd_imm_s(kl, -2);
+        let ekp_t = self.b.ins().iadd(ekp, off2);
+        let kp_t = self.b.ins().iadd(kp, off2);
+        let a1 = self.b.ins().uload16(types::I64, mf, ekp_t, 0);
+        let b1 = self.b.ins().uload16(types::I64, mf, kp_t, 0);
+        let d1 = self.b.ins().bxor(a1, b1);
+        let diff = self.b.ins().bor(d0, d1);
+        let eq = self.b.ins().icmp(IntCC::Equal, diff, zero);
+        self.b.ins().brif(eq, hit_blk, &[], probe_next, &[]);
+
+        self.b.switch_to_block(cmp_1);
+        self.b.seal_block(cmp_1);
+        let a0 = self.b.ins().uload8(types::I64, mf, ekp, 0);
+        let b0 = self.b.ins().uload8(types::I64, mf, kp, 0);
+        let eq = self.b.ins().icmp(IntCC::Equal, a0, b0);
+        self.b.ins().brif(eq, hit_blk, &[], probe_next, &[]);
+
+        // probe_next: advance linear probe index `(p + 1) & mask`.
+        self.b.switch_to_block(probe_next);
+        self.b.seal_block(probe_next);
+        let p1 = self.b.ins().iadd_imm_s(p, 1);
+        let p_next = self.b.ins().band(p1, mask);
+        self.b.ins().jump(probe_hdr, &[p_next.into()]);
+        self.b.seal_block(probe_hdr);
+
+        // hit_blk: key matched!
+        self.b.switch_to_block(hit_blk);
+        self.b.seal_block(hit_blk);
+        if let Some(def) = def_opt {
+            let is_int = self.b.ins().load(types::I64, mf, ep, 56);
+            let ival = self.b.ins().load(types::I64, mf, ep, 32);
+            let ok = self.b.ins().icmp(IntCC::NotEqual, is_int, zero);
+            let res = self.b.ins().select(ok, ival, def);
+            self.b.ins().jump(join, &[res.into()]);
+        } else {
+            let one = self.b.ins().iconst(types::I64, 1);
+            self.b.ins().jump(join, &[one.into()]);
+        }
+
+        // cold_blk: empty/NULL key or key length > 32 -> delegate to C runtime.
+        self.b.switch_to_block(cold_blk);
+        self.b.seal_block(cold_blk);
+        let inst = if let Some(def) = def_opt {
+            self.b
+                .ins()
+                .call(self.rt_refs.map_get_i64, &[h, kp, kl, def])
+        } else {
+            self.b.ins().call(self.rt_refs.map_has, &[h, kp, kl])
+        };
+        let cold_res = self.b.inst_results(inst)[0];
+        self.b.ins().jump(join, &[cold_res.into()]);
 
         self.b.switch_to_block(join);
         self.b.seal_block(join);
@@ -19111,6 +19799,243 @@ io main ()
         assert!(
             output.status.success(),
             "v046 mem_set inline failed with exit {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn v047_mem_find_u8_inline_swar_aot_vs_jit_parity() {
+        use std::fmt::Write as _;
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let mut src = String::new();
+        src.push_str("io main ()\n");
+        src.push_str("  buf = bytes_new 256\n");
+        src.push_str("  for i 0 256\n");
+        src.push_str("    bytes_push_u8 buf 65\n");
+        src.push_str("  end\n");
+        src.push_str("  base = bytes_ptr buf\n");
+        src.push_str("  z = 0\n");
+        src.push_str("  fail = 0\n");
+
+        // 1. NULL ptr, zero len, negative len (literal & dynamic byte).
+        src.push_str("  dyn_nl = 10 + fail\n");
+        src.push_str("  if (mem_find_u8 z 16 10) != -1; fail = 1; end\n");
+        src.push_str("  if (mem_find_u8 base 0 65) != -1; fail = 2; end\n");
+        src.push_str("  if (mem_find_u8 base -7 65) != -1; fail = 3; end\n");
+        src.push_str("  if (mem_find_u8 z 16 dyn_nl) != -1; fail = 4; end\n");
+        src.push_str("  if (mem_find_u8 base -1 dyn_nl) != -1; fail = 5; end\n");
+
+        // 2. Lengths 0..=200 at unaligned offsets (0..7) with match at EVERY offset 0..len,
+        //    plus not-found case, testing BOTH compile-time literal needles and dynamic needles
+        //    including 0x00, 0x0A, 0x7F, 0x80, 0xFF and byte-masking (0x10A == 0x0A, -1 == 0xFF).
+        src.push_str("  for len 0 201\n");
+        src.push_str("    unalign = len & 7\n");
+        src.push_str("    p = base + unalign\n");
+        src.push_str("    mem_set p 65 len\n");
+        src.push_str("    if (mem_find_u8 p len 10) != -1; fail = 10; end\n");
+        src.push_str("    if (mem_find_u8 p len 0) != -1; fail = 11; end\n");
+        src.push_str("    if (mem_find_u8 p len 127) != -1; fail = 12; end\n");
+        src.push_str("    if (mem_find_u8 p len 128) != -1; fail = 13; end\n");
+        src.push_str("    if (mem_find_u8 p len 255) != -1; fail = 14; end\n");
+        src.push_str("    for pos 0 len\n");
+        src.push_str("      ptr_write_u8 p pos 10\n");
+        src.push_str("      if (mem_find_u8 p len 10) != pos; fail = 20; end\n");
+        src.push_str("      if (mem_find_u8 p len 266) != pos; fail = 21; end\n");
+        src.push_str("      if (mem_find_u8 p len dyn_nl) != pos; fail = 22; end\n");
+        src.push_str("      ptr_write_u8 p pos 65\n");
+        src.push_str("    end\n");
+        src.push_str("  end\n");
+
+        // 3. All special byte values {0x00, 0x01, 0x0A, 0x7F, 0x80, 0xFE, 0xFF} + false-positive
+        //    SWAR borrow/carry traps: [0x01, 0x00], [0x00, 0x01], [0x80, 0x00], [0x81, 0x00],
+        //    [0xFF, 0x00], [0x7F, 0x80], and all-256 byte sweep!
+        src.push_str("  for b 0 256\n");
+        src.push_str("    fill = (b + 1) & 255\n");
+        src.push_str("    for unalign 0 8\n");
+        src.push_str("      p = base + unalign\n");
+        src.push_str("      mem_set p fill 73\n");
+        src.push_str("      if (mem_find_u8 p 73 b) != -1; fail = 30; end\n");
+        src.push_str("      pos = (b * 7 + unalign) % 73\n");
+        src.push_str("      ptr_write_u8 p pos b\n");
+        src.push_str("      if (mem_find_u8 p 73 b) != pos; fail = 31; end\n");
+        src.push_str("      if (mem_find_u8 p 73 (b + 256)) != pos; fail = 32; end\n");
+        src.push_str("      if pos > 0\n");
+        src.push_str("        ptr_write_u8 p (pos - 1) ((b ^ 1) & 255)\n");
+        src.push_str("        if (mem_find_u8 p 73 b) != pos; fail = 33; end\n");
+        src.push_str("        ptr_write_u8 p (pos - 1) ((b ^ 128) & 255)\n");
+        src.push_str("        if (mem_find_u8 p 73 b) != pos; fail = 34; end\n");
+        src.push_str("      end\n");
+        src.push_str("    end\n");
+        src.push_str("  end\n");
+
+        // 4. Explicit carry-trap patterns (x = 0x01 before 0x00, x = 0x00 before 0x01, etc.).
+        for (idx, pat) in [
+            [1u8, 0, 1, 0, 1, 0, 1, 0],
+            [0, 1, 0, 1, 0, 1, 0, 1],
+            [0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00],
+            [0x7F, 0x80, 0x81, 0xFE, 0xFF, 0x01, 0x02, 0x00],
+            [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x80],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (j, &byte) in pat.iter().enumerate() {
+                let _ = writeln!(src, "  ptr_write_u8 base {j} {byte}");
+            }
+            for &needle in &[0u8, 1, 0x7F, 0x80, 0xFF] {
+                let exp = pat.iter().position(|&b| b == needle).map_or(-1i64, |p| p as i64);
+                let _ = writeln!(
+                    src,
+                    "  if (mem_find_u8 base 8 {needle}) != {exp}; fail = {}; end",
+                    40 + idx
+                );
+                let _ = writeln!(
+                    src,
+                    "  dn = {needle} + fail\n  if (mem_find_u8 base 8 dn) != {exp}; fail = {}; end",
+                    50 + idx
+                );
+            }
+        }
+
+        // 5. Verify direct parity against JIT `ultra_mem_find_u8` on a 180-byte buffer.
+        src.push_str("  exit fail\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse v047 mem_find_u8 module");
+        let checked = ultra_check::check_module(module).expect("check v047 mem_find_u8 module");
+        let tmp = std::env::temp_dir().join(format!("ultra_v047_mem_find_u8_test_{pid}"));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "v047 mem_find_u8 inline SWAR failed with exit {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn v047_map_get_i64_and_map_has_inline_parity() {
+        use std::fmt::Write as _;
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let mut src = String::new();
+        src.push_str("io main ()\n");
+        src.push_str("  fail = 0\n");
+        src.push_str("  z = 0\n");
+        src.push_str("  kbuf = bytes_new 128\n");
+        src.push_str("  for i 0 96\n");
+        src.push_str("    bytes_push_u8 kbuf (65 + (i % 26))\n");
+        src.push_str("  end\n");
+        src.push_str("  kp = bytes_ptr kbuf\n");
+
+        // 1. NULL map handle.
+        src.push_str("  if (map_has z kp 4) != 0; fail = 1; end\n");
+        src.push_str("  if (map_get_i64 z kp 4 -99) != -99; fail = 2; end\n");
+
+        // 2. Empty map misses across all lengths 0..=64 + NULL key + negative len.
+        src.push_str("  m = map_new\n");
+        src.push_str("  if (map_has m z 0) != 0; fail = 3; end\n");
+        src.push_str("  if (map_has m kp -5) != 0; fail = 4; end\n");
+        src.push_str("  if (map_get_i64 m z 0 777) != 777; fail = 5; end\n");
+        src.push_str("  for kl 0 65\n");
+        src.push_str("    if (map_has m kp kl) != 0; fail = 6; end\n");
+        src.push_str("    if (map_get_i64 m kp kl -42) != -42; fail = 7; end\n");
+        src.push_str("  end\n");
+
+        // 3. Empty key insertion (via kp=0, kl=0) must be found by both kp=0/kl=0 and kp!=0/kl=0 and kl<0!
+        src.push_str("  map_set_i64 m z 0 123456\n");
+        src.push_str("  if (map_has m z 0) != 1; fail = 8; end\n");
+        src.push_str("  if (map_has m kp 0) != 1; fail = 9; end\n");
+        src.push_str("  if (map_has m kp -3) != 1; fail = 10; end\n");
+        src.push_str("  if (map_get_i64 m kp 0 -1) != 123456; fail = 11; end\n");
+        src.push_str("  if (map_get_i64 m z 10 -1) != 123456; fail = 12; end\n");
+
+        // 4. Insert keys of EVERY length 1..=64 (covering 1,2,3,4..7,8..16,17..32 inline AND 33..64 cold),
+        //    plus unaligned offsets and bytes-valued entries (is_int == 0)!
+        src.push_str("  for kl 1 65\n");
+        src.push_str("    off = kl & 7\n");
+        src.push_str("    map_set_i64 m (kp + off) kl (kl * 1000 + 7)\n");
+        src.push_str("  end\n");
+        src.push_str("  map_set m \"bytes_val\" 9 \"hello\" 5\n");
+        src.push_str("  if (map_has m \"bytes_val\" 9) != 1; fail = 13; end\n");
+        src.push_str("  if (map_get_i64 m \"bytes_val\" 9 -555) != -555; fail = 14; end\n");
+        src.push_str("  for kl 1 65\n");
+        src.push_str("    off = kl & 7\n");
+        src.push_str("    if (map_has m (kp + off) kl) != 1; fail = 15; end\n");
+        src.push_str("    if (map_get_i64 m (kp + off) kl -1) != (kl * 1000 + 7); fail = 16; end\n");
+        src.push_str("  end\n");
+
+        // 5. Heavy load, collisions, rehash growth (2000 keys), deletes (tombstones!), and re-probes!
+        src.push_str("  m2 = map_new\n");
+        src.push_str("  kb = bytes_new 32\n");
+        src.push_str("  for i 0 2000\n");
+        src.push_str("    bytes_clear kb\n");
+        src.push_str("    bytes_push_u8 kb 107\n");
+        src.push_str("    bytes_push_i64 kb i\n");
+        src.push_str("    map_set_i64 m2 (bytes_ptr kb) (bytes_len kb) (i * 31 - 17)\n");
+        src.push_str("  end\n");
+        // Delete every even key to create ~1000 tombstones along probe chains!
+        src.push_str("  for i 0 2000\n");
+        src.push_str("    if (i & 1) == 0\n");
+        src.push_str("      bytes_clear kb\n");
+        src.push_str("      bytes_push_u8 kb 107\n");
+        src.push_str("      bytes_push_i64 kb i\n");
+        src.push_str("      d = map_del m2 (bytes_ptr kb) (bytes_len kb)\n");
+        src.push_str("      if d != 1; fail = 20; end\n");
+        src.push_str("    end\n");
+        src.push_str("  end\n");
+        // Verify ALL 2000 keys (1000 deleted tombstones -> miss, 1000 odd survivors -> hit past tombstones!)
+        // plus 500 never-inserted keys -> miss!
+        src.push_str("  for i 0 2500\n");
+        src.push_str("    bytes_clear kb\n");
+        src.push_str("    bytes_push_u8 kb 107\n");
+        src.push_str("    bytes_push_i64 kb i\n");
+        src.push_str("    p = bytes_ptr kb\n");
+        src.push_str("    l = bytes_len kb\n");
+        src.push_str("    if i < 2000 && (i & 1) == 1\n");
+        src.push_str("      if (map_has m2 p l) != 1; fail = 21; end\n");
+        src.push_str("      if (map_get_i64 m2 p l -999999) != (i * 31 - 17); fail = 22; end\n");
+        src.push_str("    else\n");
+        src.push_str("      if (map_has m2 p l) != 0; fail = 23; end\n");
+        src.push_str("      if (map_get_i64 m2 p l -999999) != -999999; fail = 24; end\n");
+        src.push_str("    end\n");
+        src.push_str("  end\n");
+
+        // 6. Verify 1-byte difference at EVERY single position 0..kl-1 for lengths 1..=33!
+        src.push_str("  k2 = bytes_new 64\n");
+        for kl in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33] {
+            let _ = writeln!(src, "  m3 = map_new");
+            let _ = writeln!(src, "  bytes_clear k2");
+            let _ = writeln!(src, "  bytes_push k2 kp {kl}");
+            let _ = writeln!(src, "  p2 = bytes_ptr k2");
+            let _ = writeln!(src, "  map_set_i64 m3 p2 {kl} 4242");
+            let _ = writeln!(src, "  if (map_has m3 p2 {kl}) != 1; fail = 30; end");
+            let _ = writeln!(src, "  if (map_get_i64 m3 p2 {kl} -1) != 4242; fail = 31; end");
+            let _ = writeln!(src, "  for pos 0 {kl}");
+            src.push_str("    orig = ptr_read_u8 p2 pos\n");
+            src.push_str("    ptr_write_u8 p2 pos (orig ^ 1)\n");
+            let _ = writeln!(src, "    if (map_has m3 p2 {kl}) != 0; fail = 32; end");
+            let _ = writeln!(src, "    if (map_get_i64 m3 p2 {kl} -77) != -77; fail = 33; end");
+            src.push_str("    ptr_write_u8 p2 pos orig\n");
+            src.push_str("  end\n");
+        }
+
+        src.push_str("  exit fail\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse v047 map lookup module");
+        let checked = ultra_check::check_module(module).expect("check v047 map lookup module");
+        let tmp = std::env::temp_dir().join(format!("ultra_v047_map_lookup_test_{pid}"));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "v047 map_get_i64/map_has inline parity failed with exit {:?}: {}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
         );

@@ -888,6 +888,27 @@ fn emit_bytes_slice(
     (p_var, l_var)
 }
 
+fn is_assign_op(tok: &str) -> bool {
+    matches!(
+        tok,
+        "=" | "+=" | "-=" | "*=" | "|=" | "&=" | "^=" | "<<=" | ">>="
+    )
+}
+
+fn compound_bin_op(tok: &str) -> Option<BinOp> {
+    match tok {
+        "+=" => Some(BinOp::Add),
+        "-=" => Some(BinOp::Sub),
+        "*=" => Some(BinOp::Mul),
+        "|=" => Some(BinOp::Or),
+        "&=" => Some(BinOp::And),
+        "^=" => Some(BinOp::Xor),
+        "<<=" => Some(BinOp::Shl),
+        ">>=" => Some(BinOp::Shr),
+        _ => None,
+    }
+}
+
 fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
@@ -1169,7 +1190,7 @@ fn parse_match_block(
                 }
                 let mut ws = bt.split_whitespace();
                 let f = ws.next().unwrap_or("");
-                let is_a = matches!(ws.next(), Some("=" | "+=" | "-=" | "*="));
+                let is_a = ws.next().is_some_and(is_assign_op);
                 if !is_a
                     && matches!(
                         f,
@@ -1268,7 +1289,7 @@ fn parse_io_stmts_until(
             continue;
         }
         let head = toks[0].as_str();
-        // Check for indexed array assignment: `arr[idx...] =|+=|-=|*= rhs...`
+        // Check for indexed array assignment: `arr[idx...] =|+=|-=|*=||=|&=|^=|<<=|>>= rhs...`
         let arr_assign = if is_ident(head) && toks.len() >= 5 && toks[1] == "[" {
             let mut d = 1usize;
             let mut j = 2usize;
@@ -1282,10 +1303,7 @@ fn parse_io_stmts_until(
                     j += 1;
                 }
             }
-            if d == 0
-                && j + 2 < toks.len()
-                && matches!(toks[j + 1].as_str(), "=" | "+=" | "-=" | "*=")
-            {
+            if d == 0 && j + 2 < toks.len() && is_assign_op(toks[j + 1].as_str()) {
                 Some(j)
             } else {
                 None
@@ -1339,12 +1357,7 @@ fn parse_io_stmts_until(
                     IoArg::Var(vt)
                 }
             };
-            let compound_op = match op_tok {
-                "+=" => Some(BinOp::Add),
-                "-=" => Some(BinOp::Sub),
-                "*=" => Some(BinOp::Mul),
-                _ => None,
-            };
+            let compound_op = compound_bin_op(op_tok);
             if let Some(bop) = compound_op {
                 let old_tmp = format!("__ao_{}", ctx.tmp_counter);
                 ctx.tmp_counter += 1;
@@ -1373,7 +1386,7 @@ fn parse_io_stmts_until(
             }));
             continue;
         }
-        let is_assign = toks.len() >= 3 && matches!(toks[1].as_str(), "=" | "+=" | "-=" | "*=");
+        let is_assign = toks.len() >= 3 && is_assign_op(toks[1].as_str());
         if !is_assign && head == "end" {
             if expect_end {
                 return Ok((out, BlockTerm::End));
@@ -1585,12 +1598,7 @@ fn parse_io_stmts_until(
                     &mut out,
                 )?;
                 let rhs_expr = parse_io_expr(&rhs_in, *line_no, ctx.state)?;
-                let compound_op = match op_tok {
-                    "+=" => Some(BinOp::Add),
-                    "-=" => Some(BinOp::Sub),
-                    "*=" => Some(BinOp::Mul),
-                    _ => None,
-                };
+                let compound_op = compound_bin_op(op_tok);
                 if let Some((var, field)) = split_field_access(lhs) {
                     let mut val_arg = match rhs_expr {
                         IoExpr::Val(a) => a,

@@ -8120,3 +8120,438 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v047_bit_compound_assign_and_aot_memfind_map() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v047_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+state V047
+reg mask 0..63 5
+inv mask_ok reg_bound mask <= 63
+
+tx BITOPS (a:0..7, s:0..2)
+  t = a
+  t |= 2
+  t &= 15
+  t ^= 3
+  t <<= s
+  t >>= 1
+  mask |= t
+  mask &= 63
+  mask ^= a
+  mask <<= 1
+  mask >>= 1
+  return mask
+
+struct Bits (bits:i64, tag:u8)
+
+io make_key (dst:bytes, klen, seed)
+  bytes_clear dst
+  for i 0 klen
+    bytes_push_u8 dst (33 + ((seed * 31 + i * 17) % 90))
+  end
+
+io main ()
+  out = bytes_new 16384
+
+  # 1. Bitwise & shift compound assignments across tx regs, io locals, struct.field, b[i]/v[i]/a[i]
+  r0 = BITOPS 3 1
+  r1 = BITOPS 6 2
+  r2 = BITOPS 5 0
+  rm = reg_get mask
+  bytes_push out "tx="
+  bytes_push_i64 out r0; bytes_push_u8 out ','
+  bytes_push_i64 out r1; bytes_push_u8 out ','
+  bytes_push_i64 out r2; bytes_push_u8 out ','
+  bytes_push_i64 out rm; bytes_push_u8 out '\n'
+
+  # io local (positive + negative arithmetic shift)
+  x = 13
+  x |= 0x60
+  x &= 0x77
+  x ^= 0x15
+  x <<= 3
+  x >>= 2
+  nx = -128
+  nx >>= 3
+  nx |= 5
+  nx &= -2
+  nx ^= 3
+  nx <<= 1
+
+  # struct.field (i64 + u8)
+  st = alloc Bits
+  st.bits = 0x1234
+  st.bits |= 0x00F0
+  st.bits &= 0x0FFF
+  st.bits ^= 0x0555
+  st.bits <<= 4
+  st.bits >>= 2
+  st.tag = 0x15
+  st.tag |= 0x42
+  st.tag &= 0x7F
+  st.tag ^= 0x0F
+  st.tag <<= 1
+  st.tag >>= 2
+
+  # bytes b[i]
+  b = bytes_new 8
+  bytes_push_u8 b 0x25
+  bytes_push_u8 b 0x80
+  b[0] |= 0x18
+  b[0] &= 0x3F
+  b[0] ^= 0x05
+  b[0] <<= 2
+  b[0] >>= 1
+  b[1] >>= 2
+  b[1] |= 0x03
+
+  # vec v[i]
+  v = vec_new 4
+  vec_push v 0x111
+  vec_push v -64
+  v[0] |= 0x0F0
+  v[0] &= 0x1FF
+  v[0] ^= 0x055
+  v[0] <<= 3
+  v[0] >>= 1
+  v[1] >>= 2
+  v[1] ^= 7
+
+  # array a[i] (i64[] + u8[])
+  ai = array i64 4
+  ai[2] = 0x305
+  ai[2] |= 0x0FA
+  ai[2] &= 0x3FF
+  ai[2] ^= 0x123
+  ai[2] <<= 2
+  ai[2] >>= 1
+  au = array u8 4
+  au[1] = 0x2A
+  au[1] |= 0x51
+  au[1] &= 0x7F
+  au[1] ^= 0x11
+  au[1] <<= 1
+  au[1] >>= 1
+
+  bytes_push out "io="
+  bytes_push_i64 out x; bytes_push_u8 out ','
+  bytes_push_i64 out nx; bytes_push_u8 out ','
+  bytes_push_i64 out st.bits; bytes_push_u8 out ','
+  bytes_push_i64 out st.tag; bytes_push_u8 out ','
+  bytes_push_i64 out b[0]; bytes_push_u8 out ','
+  bytes_push_i64 out b[1]; bytes_push_u8 out ','
+  bytes_push_i64 out v[0]; bytes_push_u8 out ','
+  bytes_push_i64 out v[1]; bytes_push_u8 out ','
+  bytes_push_i64 out ai[2]; bytes_push_u8 out ','
+  bytes_push_i64 out au[1]; bytes_push_u8 out '\n'
+
+  # 2. Inline SWAR mem_find_u8 (0..=200B, carry traps, high bytes, >255/neg targets, NULL)
+  buf = bytes_new 256
+  for i 0 224
+    bytes_push_u8 buf 0x55
+  end
+  bp = bytes_ptr buf
+  mf_hash = 1469598103934665603
+
+  # Every length 0..=200 with start/mid/end/absent targets (both dynamic byte and literal '\n')
+  for n 0 201
+    off = n & 7
+    p = bp + off
+    mem_set p 0x55 n
+    # Absent
+    r_abs = mem_find_u8 p n '\n'
+    mf_hash = (mf_hash ^ (r_abs + 7)) * 1099511628211
+    if n > 0
+      # Start
+      ptr_write_u8 p 0 '\n'
+      r_s = mem_find_u8 p n '\n'
+      mf_hash = (mf_hash ^ (r_s + 13)) * 1099511628211
+      ptr_write_u8 p 0 0x55
+      # Mid
+      mid = n / 2
+      ptr_write_u8 p mid 0xAB
+      tc = 0xAB
+      r_m = mem_find_u8 p n tc
+      mf_hash = (mf_hash ^ (r_m + 29)) * 1099511628211
+      ptr_write_u8 p mid 0x55
+      # End
+      last = n - 1
+      ptr_write_u8 p last 0x00
+      r_e = mem_find_u8 p n 0
+      mf_hash = (mf_hash ^ (r_e + 41)) * 1099511628211
+      ptr_write_u8 p last 0x55
+    end
+  end
+
+  # SWAR carry/borrow trap patterns (0x00/0x01/0x7F/0x80/0x81/0xFE/0xFF adjacent pairs)
+  traps = vec_new 8
+  vec_push traps 0x00
+  vec_push traps 0x01
+  vec_push traps 0x02
+  vec_push traps 0x7F
+  vec_push traps 0x80
+  vec_push traps 0x81
+  vec_push traps 0xFE
+  vec_push traps 0xFF
+  tn = vec_len traps
+  trap_bad = 0
+  for fi 0 tn
+    fill_b = traps[fi]
+    for ti 0 tn
+      if fi != ti
+        targ = traps[ti]
+        for ln 1 73
+          mem_set bp fill_b ln
+          if (mem_find_u8 bp ln targ) != -1
+            trap_bad += 1
+          end
+          pos = ln - 1
+          ptr_write_u8 bp pos targ
+          if (mem_find_u8 bp ln targ) != pos
+            trap_bad += 1
+          end
+          if ln > 9
+            ptr_write_u8 bp 7 targ
+            if (mem_find_u8 bp ln targ) != 7
+              trap_bad += 1
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # Masked target values (>255 / negative) & NULL / negative length guards
+  mem_set bp 0x55 32
+  ptr_write_u8 bp 11 0x41
+  ptr_write_u8 bp 19 0xFF
+  z = 0
+  c_hi = 0x141
+  c_neg = -1
+  mf_edge = 0
+  if (mem_find_u8 bp 32 c_hi) == 11; mf_edge |= 1; end
+  if (mem_find_u8 bp 32 c_neg) == 19; mf_edge |= 2; end
+  if (mem_find_u8 z 0 0x41) == -1; mf_edge |= 4; end
+  if (mem_find_u8 z 16 0x41) == -1; mf_edge |= 8; end
+  if (mem_find_u8 z -5 0x41) == -1; mf_edge |= 16; end
+  if (mem_find_u8 bp -1 0x41) == -1; mf_edge |= 32; end
+  if (mem_find_u8 bp 0 0x41) == -1; mf_edge |= 64; end
+
+  bytes_push out "mf="
+  bytes_push_i64 out mf_hash; bytes_push_u8 out ','
+  bytes_push_i64 out trap_bad; bytes_push_u8 out ','
+  bytes_push_i64 out mf_edge; bytes_push_u8 out '\n'
+
+  # 3. Inline map_get_i64 / map_has (empty, 0..=64B keys, collisions, tombstones, zero/neg vals, NULL)
+  m = map_new
+  map_bad = 0
+  if (map_has m "missing") != 0; map_bad |= 1; end
+  if (map_get_i64 m "missing" -77) != -77; map_bad |= 2; end
+  if (map_has z "missing") != 0; map_bad |= 4; end
+  if (map_get_i64 z "missing" 99) != 99; map_bad |= 8; end
+
+  # Empty key (0B) + NULL key ptr with len 0 / >0 / <0 (before & after inserting "") + string-valued key
+  if (map_has m z 5) != 0; map_bad |= 16; end
+  if (map_get_i64 m z 5 -9) != -9; map_bad |= 32; end
+  if (map_has m z -3) != 0; map_bad |= 64; end
+  map_set_i64 m "" 12345
+  if (map_has m "") != 1; map_bad |= 128; end
+  if (map_get_i64 m "" -1) != 12345; map_bad |= 256; end
+  if (map_has m z 0) != 1; map_bad |= 512; end
+  if (map_get_i64 m z 0 -1) != 12345; map_bad |= 1024; end
+  if (map_has m z 5) != 1; map_bad |= 2048; end
+  if (map_get_i64 m z 5 -9) != 12345; map_bad |= 4096; end
+  if (map_has m z -3) != 1; map_bad |= 8192; end
+  map_set m "str_only" "hello"
+  if (map_has m "str_only") != 1; map_bad |= 16384; end
+  if (map_get_i64 m "str_only" -88) != -88; map_bad |= 32768; end
+
+  # Insert 260 keys across lengths 1..=64 (forcing resizes + probe chains), including val=0 & negative vals
+  kb = bytes_new 80
+  for idx 0 260
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 1)
+    val = if idx % 13 == 0 then 0 elif idx % 3 == 0 then -1000000 - idx else idx * 1000 + klen end
+    map_set_i64 m kb val
+  end
+
+  # Verify all 260 hits + near-miss mutations (first/mid/last byte flipped)
+  for idx 0 260
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 1)
+    exp = if idx % 13 == 0 then 0 elif idx % 3 == 0 then -1000000 - idx else idx * 1000 + klen end
+    if (map_has m kb) != 1; map_bad += 10000; end
+    if (map_get_i64 m kb -999999) != exp; map_bad += 10000; end
+    # Flip last byte -> guaranteed miss (ASCII 33..122 flipped to 0x01)
+    orig = kb[klen - 1]
+    kb[klen - 1] = 1
+    if (map_has m kb) != 0; map_bad += 10000; end
+    if (map_get_i64 m kb -555) != -555; map_bad += 10000; end
+    kb[klen - 1] = orig
+    # Flip first byte -> guaranteed miss
+    orig0 = kb[0]
+    kb[0] = 2
+    if (map_has m (bytes_ptr kb) (bytes_len kb)) != 0; map_bad += 10000; end
+    if (map_get_i64 m (bytes_ptr kb) (bytes_len kb) 777) != 777; map_bad += 10000; end
+    kb[0] = orig0
+  end
+
+  # Delete all even keys -> create dense tombstones across probe chains
+  for idx 0 260
+    if (idx & 1) == 0
+      klen = 1 + (idx % 64)
+      make_key kb klen (idx + 1)
+      map_del m kb
+    end
+  end
+
+  # Verify deleted even keys miss, surviving odd keys behind tombstones still hit
+  for idx 0 260
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 1)
+    if (idx & 1) == 0
+      if (map_has m kb) != 0; map_bad += 100000; end
+      if (map_get_i64 m kb -4242) != -4242; map_bad += 100000; end
+    else
+      exp = if idx % 13 == 0 then 0 elif idx % 3 == 0 then -1000000 - idx else idx * 1000 + klen end
+      if (map_has m kb) != 1; map_bad += 100000; end
+      if (map_get_i64 m kb -999999) != exp; map_bad += 100000; end
+    end
+  end
+
+  # Re-insert every 4th key (reusing tombstones) with fresh values including 0
+  for idx 0 260
+    if (idx & 3) == 0
+      klen = 1 + (idx % 64)
+      make_key kb klen (idx + 1)
+      nval = if idx == 0 then 0 else idx * -77 end
+      map_set_i64 m kb nval
+    end
+  end
+
+  sum_map = 0
+  for idx 0 260
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 1)
+    h = map_has m kb
+    gv = map_get_i64 m kb -31337
+    if (idx & 3) == 0
+      nval = if idx == 0 then 0 else idx * -77 end
+      if h != 1 || gv != nval; map_bad += 1000000; end
+    elif (idx & 1) == 0
+      if h != 0 || gv != -31337; map_bad += 1000000; end
+    else
+      exp = if idx % 13 == 0 then 0 elif idx % 3 == 0 then -1000000 - idx else idx * 1000 + klen end
+      if h != 1 || gv != exp; map_bad += 1000000; end
+    end
+    sum_map += gv + h
+  end
+
+  bytes_push out "map="
+  bytes_push_i64 out map_bad; bytes_push_u8 out ','
+  bytes_push_i64 out sum_map; bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("v047_app.ultra");
+    let exe_path = tmp.join("v047_bin");
+    std::fs::write(&app_path, src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+
+    // 1. `ultra check` (`ext:0` and `exhaustive:true`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success()
+            && chk_out.contains("ext:0")
+            && chk_out.contains("exhaustive:true"),
+        "v047 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success(),
+        "v047 JIT failed: stderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+    let jit_stdout = String::from_utf8(jit.stdout).expect("utf8 JIT stdout");
+    assert!(
+        jit_stdout.contains(",0,127\n") && jit_stdout.contains("map=0,"),
+        "v047 JIT output missing expected zero-error markers: {jit_stdout:?}"
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) & byte-for-byte parity with JIT
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v047 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success(),
+        "v047 AOT run failed: stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+    let aot_stdout = String::from_utf8(aot.stdout).expect("utf8 AOT stdout");
+    assert_eq!(
+        aot_stdout, jit_stdout,
+        "v047 AOT output must match JIT byte-for-byte"
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v047_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v047 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v047 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8(jit2.stdout).unwrap() == jit_stdout,
+        "v047 pulled re-run failed: stderr={}",
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

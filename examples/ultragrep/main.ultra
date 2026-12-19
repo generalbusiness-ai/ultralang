@@ -1,20 +1,40 @@
-# Drop-in POSIX `grep` CLI (`examples/ultragrep`) — 100% portable `ext:0`, AOT, macOS+Linux!
-# Uses built-in `file_read` (mmap), `dir_list_typed` (zero-lstat), `path_stat`, `io_read_all`,
-# `io_write`, `re_compile`/`re_match`/`re_find`, `for_lines`, `mem_find`, `mem_find_u8`,
-# `mem_count_u8`, `mem_cmp_ci`, `bytes`, `vec`, and `exit` — ZERO C `extern`s!
+use std/glob
 
-io ug_err (msg_p, msg_l)
-  io_write 2 "ultragrep: "
+# Drop-in macOS `/usr/bin/grep` CLI (`examples/ultragrep`) — 100% portable `ext:0`, AOT, macOS+Linux!
+# Supports:
+#   - argv[0] personalities: `egrep` (-E), `fgrep` (-F), `rgrep` (-r), `zgrep`/`zegrep`/`zfgrep` (-Z)
+#   - Matcher flags: -E/--extended-regexp, -F/--fixed-strings, -G/--basic-regexp,
+#     -i/-y/--ignore-case, -v/--invert-match, -w/--word-regexp, -x/--line-regexp,
+#     repeatable -e/--regexp & -f/--file (including -f -)
+#   - Output & context: -c/--count, -l/--files-with-matches, -L/--files-without-match,
+#     -q/--quiet/--silent, -s/--no-messages, -n/--line-number, -b/--byte-offset,
+#     -H/--with-filename, -h/--no-filename, --null, --label, -o/--only-matching,
+#     -m/--max-count, -A/--after-context, -B/--before-context, -C/--context, BSD -NUM
+#   - Files, dirs, binary, color, delim: -r/-R/--recursive, -S/-p/-O, -d/--directories,
+#     -D/--devices, --include/--exclude/--include-dir/--exclude-dir, -a/--text, -I, -U,
+#     --binary-files, -z/--null-data, -Z/--decompress, --color/--colour + GREP_COLOR,
+#     --line-buffered, --mmap, -V/--version, --help, --, -
+
+io ug_err (cfg:GrepCfg, msg_p, msg_l)
+  io_write 2 cfg.prog_name
+  io_write 2 ": "
   io_write 2 msg_p msg_l
   io_write 2 "\n"
   0
 
-io ug_err_file (fp, fl, msg_p, msg_l)
-  io_write 2 "ultragrep: "
+io ug_err_file (cfg:GrepCfg, fp, fl, msg_p, msg_l)
+  io_write 2 cfg.prog_name
+  io_write 2 ": "
   io_write 2 fp fl
   io_write 2 ": "
   io_write 2 msg_p msg_l
   io_write 2 "\n"
+  0
+
+io ug_usage (cfg:GrepCfg)
+  io_write 2 "usage: "
+  io_write 2 cfg.prog_name
+  io_write 2 " [-abcdDEFGHhIiLmnOopqRSsUVvwXxZz] [-A num] [-B num] [-C[num]]\n\t[-e pattern] [-f file] [--binary-files=value] [--color=when]\n\t[--context[=num]] [--directories=action] [--label] [--line-buffered]\n\t[--null] [pattern] [file ...]\n"
   0
 
 # Parse non-negative decimal integer. Returns >= 0 on success, -1 on invalid input.
@@ -33,43 +53,214 @@ io ug_starts_with (s, n, pre, plen) -> i64
   if n < plen; return 0; end
   mem_eq s pre plen
 
+# Compute basename offset of path p[0..n] (ignoring trailing '/').
+io ug_basename_off (p, n) -> i64
+  eff = n
+  while eff > 1 && (ptr_read_u8 p (eff - 1)) == '/'
+    eff -= 1
+  end
+  i = eff - 1
+  while i >= 0
+    if (ptr_read_u8 p i) == '/'
+      return i + 1
+    end
+    i -= 1
+  end
+  0
+
+# Match glob pattern against path (full path; also basename if pattern has no '/').
+io ug_match_glob_path (pat_p, pat_l, path_p, path_l) -> i64
+  if (glob_match pat_p pat_l path_p path_l) != 0
+    return 1
+  end
+  if (mem_find_u8 pat_p pat_l '/') < 0
+    eff = path_l
+    while eff > 1 && (ptr_read_u8 path_p (eff - 1)) == '/'
+      eff -= 1
+    end
+    boff = 0
+    i = eff - 1
+    while i >= 0
+      if (ptr_read_u8 path_p i) == '/'
+        boff = i + 1
+        break
+      end
+      i -= 1
+    end
+    if boff > 0 && (glob_match pat_p pat_l (path_p + boff) (eff - boff)) != 0
+      return 1
+    end
+    if eff < path_l && (glob_match pat_p pat_l path_p eff) != 0
+      return 1
+    end
+  end
+  0
+
+# Evaluate ordered --include/--exclude rules for a file path (latest matching rule wins).
+io ug_file_allowed (cfg:GrepCfg, fp, fl) -> i64
+  rp_v:vec = cfg.frule_p
+  rl_v:vec = cfg.frule_l
+  ri_v:vec = cfg.frule_inc
+  nr = vec_len rp_v
+  if nr == 0; return 1; end
+  ok = if cfg.has_finc != 0 then 0 else 1 end
+  for i 0 nr
+    if (ug_match_glob_path rp_v[i] rl_v[i] fp fl) != 0
+      ok = ri_v[i]
+    end
+  end
+  ok
+
+# Evaluate ordered --include-dir/--exclude-dir rules for a directory path (latest matching rule wins).
+io ug_dir_allowed (cfg:GrepCfg, dp, dl) -> i64
+  rp_v:vec = cfg.drule_p
+  rl_v:vec = cfg.drule_l
+  ri_v:vec = cfg.drule_inc
+  nr = vec_len rp_v
+  if nr == 0; return 1; end
+  ok = if cfg.has_dinc != 0 then 0 else 1 end
+  for i 0 nr
+    if (ug_match_glob_path rp_v[i] rl_v[i] dp dl) != 0
+      ok = ri_v[i]
+    end
+  end
+  ok
+
+# Parse --binary-files value. Returns 0=binary, 1=text, 2=without-match, -1=invalid.
+io ug_parse_bin_mode (p, n) -> i64
+  if (str_eq p n "binary") != 0; return 0; end
+  if (str_eq p n "text") != 0; return 1; end
+  if (str_eq p n "without-match") != 0; return 2; end
+  -1
+
+# Parse -d / --directories value. Returns 0=read, 1=skip, 2=recurse, -1=invalid.
+io ug_parse_dir_action (p, n) -> i64
+  if (str_eq p n "read") != 0; return 0; end
+  if (str_eq p n "skip") != 0; return 1; end
+  if (str_eq p n "recurse") != 0; return 2; end
+  -1
+
+# Parse --color / --colour value. Returns 0=never, 1=auto, 2=always, -1=invalid.
+io ug_parse_color_mode (p, n) -> i64
+  if (str_eq p n "never") != 0; return 0; end
+  if (str_eq p n "auto") != 0; return 1; end
+  if (str_eq p n "always") != 0; return 2; end
+  -1
+
+# Detect argv[0] personality (`egrep` -> -E, `fgrep` -> -F, `rgrep` -> -r, `zgrep`/`zegrep`/`zfgrep` -> -Z)
+# via `ps -o comm= -p $PPID`. Invoked ONLY when argv[0] can actually affect execution (zero fork on hot paths!).
+io ug_detect_personality (cfg:GrepCfg)
+  out = bytes_new 256
+  rc = proc_exec "ps -o comm= -p $PPID" out
+  if rc != 0; return 0; end
+  p = bytes_ptr out
+  n = bytes_len out
+  while n > 0
+    last = ptr_read_u8 p (n - 1)
+    if last == '\n' || last == '\r' || last == ' ' || last == '\t'
+      n -= 1
+    else
+      break
+    end
+  end
+  boff = ug_basename_off p n
+  bp = p + boff
+  bl = n - boff
+  if bl <= 0; return 0; end
+  if (str_eq bp bl "egrep") != 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "egrep"
+    if cfg.mode_explicit == 0
+      cfg.is_ere = 1; cfg.is_fixed = 0
+    end
+  elif (str_eq bp bl "fgrep") != 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "fgrep"
+    if cfg.mode_explicit == 0
+      cfg.is_fixed = 1; cfg.is_ere = 0
+    end
+  elif (str_eq bp bl "rgrep") != 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "rgrep"
+    if cfg.dir_action == 0
+      cfg.dir_action = 2
+    end
+  elif (str_eq bp bl "zegrep") != 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "zegrep"
+    cfg.decompress = 1
+    if cfg.mode_explicit == 0
+      cfg.is_ere = 1; cfg.is_fixed = 0
+    end
+  elif (str_eq bp bl "zfgrep") != 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "zfgrep"
+    cfg.decompress = 1
+    if cfg.mode_explicit == 0
+      cfg.is_fixed = 1; cfg.is_ere = 0
+    end
+  elif (str_eq bp bl "zgrep") != 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "zgrep"
+    cfg.decompress = 1
+  end
+  0
+
+# Transparently decompress gzip input under -Z/--decompress when magic 0x1F 0x8B is present.
+io ug_scan_bytes_maybe_z (cfg:GrepCfg, buf, fn_p, fn_l, show_fn) -> i64
+  bp = bytes_ptr buf
+  bl = bytes_len buf
+  if cfg.decompress != 0 && bl >= 2 && (ptr_read_u8 bp 0) == 0x1F && (ptr_read_u8 bp 1) == 0x8B
+    db = mem_decompress bp bl 2
+    if db != 0
+      return ug_scan_buf cfg (bytes_ptr db) (bytes_len db) fn_p fn_l show_fn
+    end
+  end
+  ug_scan_buf cfg bp bl fn_p fn_l show_fn
+
 # Scan one regular file (mmap via file_read, auto-reclaimed on return).
 io ug_scan_file (cfg:GrepCfg, fp, fl, show_fn) -> i64
+  if (ug_file_allowed cfg fp fl) == 0
+    return 0
+  end
   fb = file_read fp fl
   if fb == 0
     st = path_stat fp fl
     if cfg.no_msgs == 0
       if st == -2
-        ug_err_file fp fl "Is a directory" 14
+        ug_err_file cfg fp fl "Is a directory" 14
       else
-        ug_err_file fp fl "No such file or directory" 25
+        ug_err_file cfg fp fl "No such file or directory" 25
       end
     end
     cfg.had_err = 1
     RECORD_ERR
     return 0
   end
-  ug_scan_buf cfg (bytes_ptr fb) (bytes_len fb) fp fl show_fn
+  ug_scan_bytes_maybe_z cfg fb fp fl show_fn
 
 # Scan stdin (auto-reclaimed on return).
 io ug_scan_stdin (cfg:GrepCfg, show_fn) -> i64
   sb = io_read_all 0
   if sb == 0
     if cfg.no_msgs == 0
-      ug_err "failed to read stdin" 20
+      ug_err cfg "failed to read stdin" 20
     end
     cfg.had_err = 1
     RECORD_ERR
     return 0
   end
-  ug_scan_buf cfg (bytes_ptr sb) (bytes_len sb) "(standard input)" 16 show_fn
+  ug_scan_bytes_maybe_z cfg sb cfg.stdin_label_p cfg.stdin_label_l show_fn
 
 # Zero-lstat recursive directory walk using `dir_list_typed`.
 io ug_walk_dir (cfg:GrepCfg, dp, dl, show_fn) -> i64
+  if (ug_dir_allowed cfg dp dl) == 0
+    return 0
+  end
   entries = dir_list_typed dp dl
   if entries == 0
     if cfg.no_msgs == 0
-      ug_err_file dp dl "Cannot open directory" 21
+      ug_err_file cfg dp dl "Cannot open directory" 21
     end
     cfg.had_err = 1
     RECORD_ERR
@@ -95,6 +286,22 @@ io ug_walk_dir (cfg:GrepCfg, dp, dl, show_fn) -> i64
       if has_slash == 0; bytes_push_u8 child '/'; end
       bytes_push child np nl
       ug_walk_dir cfg (bytes_ptr child) (bytes_len child) show_fn
+    elif kind == 'l'
+      if cfg.follow_links == 2
+        bytes_clear child
+        bytes_push child dp dl
+        if has_slash == 0; bytes_push_u8 child '/'; end
+        bytes_push child np nl
+        cp = bytes_ptr child
+        cl = bytes_len child
+        # path_stat uses lstat (returns -3 on symlinks); probe via dir_list_typed (opendir follows symlinks) then file_read
+        sub_e = dir_list_typed cp cl
+        if sub_e != 0
+          ug_walk_dir cfg cp cl show_fn
+        else
+          ug_scan_file cfg cp cl show_fn
+        end
+      end
     elif kind == '?'
       bytes_clear child
       bytes_push child dp dl
@@ -112,21 +319,26 @@ io ug_walk_dir (cfg:GrepCfg, dp, dl, show_fn) -> i64
   end
   0
 
-# Dispatch one CLI file operand (stdin "-", directory under -r/-R, or regular file).
+# Dispatch one CLI file operand (stdin "-", directory under -d/-r/-R, or regular file).
 io ug_scan_path (cfg:GrepCfg, fp, fl, show_fn) -> i64
   if (str_eq fp fl "-") != 0
     return ug_scan_stdin cfg show_fn
   end
-  if cfg.recursive != 0
+  if cfg.dir_action == 2
     st = path_stat fp fl
     if st == -2
       return ug_walk_dir cfg fp fl show_fn
     elif st == -1
       if cfg.no_msgs == 0
-        ug_err_file fp fl "No such file or directory" 25
+        ug_err_file cfg fp fl "No such file or directory" 25
       end
       cfg.had_err = 1
       RECORD_ERR
+      return 0
+    end
+  elif cfg.dir_action == 1
+    st = path_stat fp fl
+    if st == -2
       return 0
     end
   end
@@ -136,35 +348,66 @@ io main ()
   cfg:GrepCfg = alloc GrepCfg
   cfg.is_ere = 0
   cfg.is_fixed = 0
+  cfg.mode_explicit = 0
   cfg.icase = 0
   cfg.invert = 0
   cfg.word = 0
   cfg.line_x = 0
   cfg.count_only = 0
   cfg.line_num = 0
+  cfg.byte_off = 0
   cfg.files_with = 0
   cfg.files_without = 0
   cfg.quiet = 0
   cfg.only_match = 0
   cfg.show_fn = -1
-  cfg.recursive = 0
+  cfg.null_sep = 0
+  cfg.null_data = 0
+  cfg.decompress = 0
+  cfg.bin_mode = 0
+  cfg.bin_hit_only = 0
+  cfg.dir_action = 0
+  cfg.follow_links = 0
   cfg.no_msgs = 0
   cfg.has_max = 0
   cfg.max_count = 0
+  cfg.before_ctx = 0
+  cfg.after_ctx = 0
+  cfg.color_mode = 0
+  cfg.line_buf = 0
   cfg.num_pats = 0
+  cfg.has_empty_pat = 0
   cfg.pat_p = vec_new 8
   cfg.pat_l = vec_new 8
   cfg.pat_re = vec_new 8
   cfg.pat_kind = vec_new 8
   cfg.pat_bol = vec_new 8
+  cfg.frule_p = vec_new 4
+  cfg.frule_l = vec_new 4
+  cfg.frule_inc = vec_new 4
+  cfg.has_finc = 0
+  cfg.drule_p = vec_new 4
+  cfg.drule_l = vec_new 4
+  cfg.drule_inc = vec_new 4
+  cfg.has_dinc = 0
   cfg.fast_mode = 0
   cfg.fast_p = 0
   cfg.fast_l = 0
+  cfg.fast_pre_re = 0
   cfg.ci_anchor_idx = 0
   cfg.ci_anchor_lo = 0
   cfg.ci_anchor_hi = 0
   cfg.cs_check_idx = 0
   cfg.cs_check_byte = 0
+  default_label = bytes_new 24
+  bytes_push default_label "(standard input)"
+  cfg.stdin_label_p = bytes_ptr default_label
+  cfg.stdin_label_l = bytes_len default_label
+  cfg.color_start = bytes_new 32
+  cfg.color_end = bytes_new 16
+  cfg.prog_name = bytes_new 16
+  bytes_push cfg.prog_name "ultragrep"
+  cfg.ctx_had_output = 0
   cfg.matched_any = 0
   cfg.had_err = 0
   cfg.out = bytes_new 65536
@@ -197,11 +440,11 @@ io main ()
     # Long options (`--...`)
     if (ptr_read_u8 ap 1) == '-'
       if (str_eq ap al "--extended-regexp") != 0
-        cfg.is_ere = 1; cfg.is_fixed = 0; i += 1
+        cfg.is_ere = 1; cfg.is_fixed = 0; cfg.mode_explicit = 1; i += 1
       elif (str_eq ap al "--fixed-strings") != 0
-        cfg.is_fixed = 1; cfg.is_ere = 0; i += 1
+        cfg.is_fixed = 1; cfg.is_ere = 0; cfg.mode_explicit = 1; i += 1
       elif (str_eq ap al "--basic-regexp") != 0
-        cfg.is_ere = 0; cfg.is_fixed = 0; i += 1
+        cfg.is_ere = 0; cfg.is_fixed = 0; cfg.mode_explicit = 1; i += 1
       elif (str_eq ap al "--ignore-case") != 0
         cfg.icase = 1; i += 1
       elif (str_eq ap al "--invert-match") != 0
@@ -214,6 +457,8 @@ io main ()
         cfg.count_only = 1; i += 1
       elif (str_eq ap al "--line-number") != 0
         cfg.line_num = 1; i += 1
+      elif (str_eq ap al "--byte-offset") != 0
+        cfg.byte_off = 1; i += 1
       elif (str_eq ap al "--files-with-matches") != 0
         cfg.files_with = 1; cfg.files_without = 0; i += 1
       elif (str_eq ap al "--files-without-match") != 0
@@ -226,33 +471,231 @@ io main ()
         cfg.show_fn = 0; i += 1
       elif (str_eq ap al "--with-filename") != 0
         cfg.show_fn = 1; i += 1
+      elif (str_eq ap al "--null") != 0
+        cfg.null_sep = 1; i += 1
+      elif (str_eq ap al "--null-data") != 0
+        cfg.null_data = 1; i += 1
+      elif (str_eq ap al "--decompress") != 0
+        cfg.decompress = 1; i += 1
+      elif (str_eq ap al "--text") != 0
+        cfg.bin_mode = 1; i += 1
+      elif (str_eq ap al "--binary") != 0
+        cfg.bin_mode = 0; i += 1
       elif (str_eq ap al "--recursive") != 0
-        cfg.recursive = 1; i += 1
+        cfg.dir_action = 2; i += 1
       elif (str_eq ap al "--dereference-recursive") != 0
-        cfg.recursive = 2; i += 1
+        cfg.dir_action = 2; cfg.follow_links = 2; i += 1
       elif (str_eq ap al "--no-messages") != 0
         cfg.no_msgs = 1; i += 1
+      elif (str_eq ap al "--line-buffered") != 0
+        cfg.line_buf = 1; i += 1
+      elif (str_eq ap al "--mmap") != 0
+        i += 1
+      elif (str_eq ap al "--version") != 0
+        io_write 1 "ultragrep (UltraLang drop-in BSD/GNU grep) 2.6.0-UltraLang\n"
+        exit 0
+      elif (str_eq ap al "--help") != 0
+        ug_usage cfg
+        exit 2
+      elif (str_eq ap al "--color") != 0 || (str_eq ap al "--colour") != 0
+        cfg.color_mode = 1; i += 1
+      elif (ug_starts_with ap al "--color=" 8) != 0
+        cm = ug_parse_color_mode (ap + 8) (al - 8)
+        if cm < 0
+          ug_err cfg "unknown --color option" 22
+          exit 2
+        end
+        cfg.color_mode = cm; i += 1
+      elif (ug_starts_with ap al "--colour=" 9) != 0
+        cm = ug_parse_color_mode (ap + 9) (al - 9)
+        if cm < 0
+          ug_err cfg "unknown --color option" 22
+          exit 2
+        end
+        cfg.color_mode = cm; i += 1
+      elif (str_eq ap al "--binary-files") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--binary-files' requires an argument" 44
+          exit 2
+        end
+        bm = ug_parse_bin_mode (arg_ptr (i + 1)) (arg_len (i + 1))
+        if bm < 0
+          ug_err cfg "unknown --binary-files option" 29
+          exit 2
+        end
+        cfg.bin_mode = bm; i += 2
+      elif (ug_starts_with ap al "--binary-files=" 15) != 0
+        bm = ug_parse_bin_mode (ap + 15) (al - 15)
+        if bm < 0
+          ug_err cfg "unknown --binary-files option" 29
+          exit 2
+        end
+        cfg.bin_mode = bm; i += 1
+      elif (str_eq ap al "--directories") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--directories' requires an argument" 43
+          exit 2
+        end
+        da = ug_parse_dir_action (arg_ptr (i + 1)) (arg_len (i + 1))
+        if da < 0
+          ug_err cfg "unknown --directories option" 28
+          exit 2
+        end
+        cfg.dir_action = da; i += 2
+      elif (ug_starts_with ap al "--directories=" 14) != 0
+        da = ug_parse_dir_action (ap + 14) (al - 14)
+        if da < 0
+          ug_err cfg "unknown --directories option" 28
+          exit 2
+        end
+        cfg.dir_action = da; i += 1
+      elif (str_eq ap al "--devices") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--devices' requires an argument" 39
+          exit 2
+        end
+        dp = arg_ptr (i + 1); dl = arg_len (i + 1)
+        if (str_eq dp dl "read") == 0 && (str_eq dp dl "skip") == 0
+          ug_err cfg "unknown --devices option" 24
+          exit 2
+        end
+        i += 2
+      elif (ug_starts_with ap al "--devices=" 10) != 0
+        if (str_eq (ap + 10) (al - 10) "read") == 0 && (str_eq (ap + 10) (al - 10) "skip") == 0
+          ug_err cfg "unknown --devices option" 24
+          exit 2
+        end
+        i += 1
+      elif (str_eq ap al "--include") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--include' requires an argument" 39
+          exit 2
+        end
+        vec_push cfg.frule_p (arg_ptr (i + 1))
+        vec_push cfg.frule_l (arg_len (i + 1))
+        vec_push cfg.frule_inc 1
+        cfg.has_finc = 1; i += 2
+      elif (ug_starts_with ap al "--include=" 10) != 0
+        vec_push cfg.frule_p (ap + 10)
+        vec_push cfg.frule_l (al - 10)
+        vec_push cfg.frule_inc 1
+        cfg.has_finc = 1; i += 1
+      elif (str_eq ap al "--exclude") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--exclude' requires an argument" 39
+          exit 2
+        end
+        vec_push cfg.frule_p (arg_ptr (i + 1))
+        vec_push cfg.frule_l (arg_len (i + 1))
+        vec_push cfg.frule_inc 0; i += 2
+      elif (ug_starts_with ap al "--exclude=" 10) != 0
+        vec_push cfg.frule_p (ap + 10)
+        vec_push cfg.frule_l (al - 10)
+        vec_push cfg.frule_inc 0; i += 1
+      elif (str_eq ap al "--include-dir") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--include-dir' requires an argument" 43
+          exit 2
+        end
+        vec_push cfg.drule_p (arg_ptr (i + 1))
+        vec_push cfg.drule_l (arg_len (i + 1))
+        vec_push cfg.drule_inc 1
+        cfg.has_dinc = 1; i += 2
+      elif (ug_starts_with ap al "--include-dir=" 14) != 0
+        vec_push cfg.drule_p (ap + 14)
+        vec_push cfg.drule_l (al - 14)
+        vec_push cfg.drule_inc 1
+        cfg.has_dinc = 1; i += 1
+      elif (str_eq ap al "--exclude-dir") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--exclude-dir' requires an argument" 43
+          exit 2
+        end
+        vec_push cfg.drule_p (arg_ptr (i + 1))
+        vec_push cfg.drule_l (arg_len (i + 1))
+        vec_push cfg.drule_inc 0; i += 2
+      elif (ug_starts_with ap al "--exclude-dir=" 14) != 0
+        vec_push cfg.drule_p (ap + 14)
+        vec_push cfg.drule_l (al - 14)
+        vec_push cfg.drule_inc 0; i += 1
+      elif (str_eq ap al "--label") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--label' requires an argument" 37
+          exit 2
+        end
+        cfg.stdin_label_p = arg_ptr (i + 1)
+        cfg.stdin_label_l = arg_len (i + 1)
+        i += 2
+      elif (ug_starts_with ap al "--label=" 8) != 0
+        cfg.stdin_label_p = ap + 8
+        cfg.stdin_label_l = al - 8
+        i += 1
+      elif (str_eq ap al "--after-context") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--after-context' requires an argument" 45
+          exit 2
+        end
+        av = ug_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
+        if av < 0
+          ug_err cfg "Invalid argument" 16
+          exit 2
+        end
+        cfg.after_ctx = av; i += 2
+      elif (ug_starts_with ap al "--after-context=" 16) != 0
+        av = ug_parse_uint (ap + 16) (al - 16)
+        if av < 0
+          ug_err cfg "Invalid argument" 16
+          exit 2
+        end
+        cfg.after_ctx = av; i += 1
+      elif (str_eq ap al "--before-context") != 0
+        if i + 1 >= argc
+          ug_err cfg "option '--before-context' requires an argument" 46
+          exit 2
+        end
+        bv = ug_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
+        if bv < 0
+          ug_err cfg "Invalid argument" 16
+          exit 2
+        end
+        cfg.before_ctx = bv; i += 2
+      elif (ug_starts_with ap al "--before-context=" 17) != 0
+        bv = ug_parse_uint (ap + 17) (al - 17)
+        if bv < 0
+          ug_err cfg "Invalid argument" 16
+          exit 2
+        end
+        cfg.before_ctx = bv; i += 1
+      elif (str_eq ap al "--context") != 0
+        cfg.before_ctx = 2; cfg.after_ctx = 2; i += 1
+      elif (ug_starts_with ap al "--context=" 10) != 0
+        cv = ug_parse_uint (ap + 10) (al - 10)
+        if cv < 0
+          ug_err cfg "Invalid argument" 16
+          exit 2
+        end
+        cfg.before_ctx = cv; cfg.after_ctx = cv; i += 1
       elif (str_eq ap al "--max-count") != 0
         if i + 1 >= argc
-          ug_err "option '--max-count' requires an argument" 41
+          ug_err cfg "option '--max-count' requires an argument" 41
           exit 2
         end
         mv = ug_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
         if mv < 0
-          ug_err "invalid max count" 17
+          ug_err cfg "invalid max count" 17
           exit 2
         end
         cfg.has_max = 1; cfg.max_count = mv; i += 2
       elif (ug_starts_with ap al "--max-count=" 12) != 0
         mv = ug_parse_uint (ap + 12) (al - 12)
         if mv < 0
-          ug_err "invalid max count" 17
+          ug_err cfg "invalid max count" 17
           exit 2
         end
         cfg.has_max = 1; cfg.max_count = mv; i += 1
       elif (str_eq ap al "--regexp") != 0
         if i + 1 >= argc
-          ug_err "option '--regexp' requires an argument" 38
+          ug_err cfg "option '--regexp' requires an argument" 38
           exit 2
         end
         vec_push raw_pats_p (arg_ptr (i + 1))
@@ -264,7 +707,7 @@ io main ()
         has_explicit_pat = 1; i += 1
       elif (str_eq ap al "--file") != 0
         if i + 1 >= argc
-          ug_err "option '--file' requires an argument" 36
+          ug_err cfg "option '--file' requires an argument" 36
           exit 2
         end
         vec_push patfiles_p (arg_ptr (i + 1))
@@ -275,7 +718,8 @@ io main ()
         vec_push patfiles_l (al - 7)
         has_explicit_pat = 1; i += 1
       else
-        io_write 2 "ultragrep: unrecognized option '"
+        io_write 2 cfg.prog_name
+        io_write 2 ": unrecognized option '"
         io_write 2 ap al
         io_write 2 "'\n"
         exit 2
@@ -283,18 +727,30 @@ io main ()
       continue
     end
 
-    # Short flags (supports bundling like `-in`, `-rn`, `-ivc`, `-m2`, `-ePAT`, `-fFILE`)
+    # Short flags (supports bundling like `-in`, `-rn`, `-ivc`, `-2n`, `-n2`, `-m2`, `-A2`, `-C1`, `-ePAT`, `-fFILE`)
     k = 1
     step = 1
     while k < al
       fc = ptr_read_u8 ap k
-      if fc == 'E'
-        cfg.is_ere = 1; cfg.is_fixed = 0
+      if fc >= '0' && fc <= '9'
+        # BSD numeric context shorthand (-0..-999, e.g. -2, -12, -2n, -n2)
+        cnum = 0
+        while k < al
+          dc = ptr_read_u8 ap k
+          if dc < '0' || dc > '9'; break; end
+          cnum = cnum * 10 + (dc - '0')
+          k += 1
+        end
+        cfg.before_ctx = cnum
+        cfg.after_ctx = cnum
+        continue
+      elif fc == 'E'
+        cfg.is_ere = 1; cfg.is_fixed = 0; cfg.mode_explicit = 1
       elif fc == 'F'
-        cfg.is_fixed = 1; cfg.is_ere = 0
+        cfg.is_fixed = 1; cfg.is_ere = 0; cfg.mode_explicit = 1
       elif fc == 'G'
-        cfg.is_ere = 0; cfg.is_fixed = 0
-      elif fc == 'i'
+        cfg.is_ere = 0; cfg.is_fixed = 0; cfg.mode_explicit = 1
+      elif fc == 'i' || fc == 'y'
         cfg.icase = 1
       elif fc == 'v'
         cfg.invert = 1
@@ -306,6 +762,8 @@ io main ()
         cfg.count_only = 1
       elif fc == 'n'
         cfg.line_num = 1
+      elif fc == 'b'
+        cfg.byte_off = 1
       elif fc == 'l'
         cfg.files_with = 1; cfg.files_without = 0
       elif fc == 'L'
@@ -318,12 +776,32 @@ io main ()
         cfg.show_fn = 0
       elif fc == 'H'
         cfg.show_fn = 1
-      elif fc == 'r'
-        cfg.recursive = 1
-      elif fc == 'R'
-        cfg.recursive = 2
+      elif fc == 'r' || fc == 'R'
+        cfg.dir_action = 2
+      elif fc == 'S'
+        cfg.follow_links = 2
+      elif fc == 'p'
+        cfg.follow_links = 0
+      elif fc == 'O'
+        cfg.follow_links = 1
       elif fc == 's'
         cfg.no_msgs = 1
+      elif fc == 'a'
+        cfg.bin_mode = 1
+      elif fc == 'I'
+        cfg.bin_mode = 2
+      elif fc == 'U'
+        cfg.bin_mode = 0
+      elif fc == 'u'
+        # GNU compat no-op
+        step = step
+      elif fc == 'z'
+        cfg.null_data = 1
+      elif fc == 'Z'
+        cfg.decompress = 1
+      elif fc == 'V'
+        io_write 1 "ultragrep (UltraLang drop-in BSD/GNU grep) 2.6.0-UltraLang\n"
+        exit 0
       elif fc == 'e'
         if k + 1 < al
           vec_push raw_pats_p (ap + k + 1)
@@ -333,7 +811,7 @@ io main ()
           vec_push raw_pats_l (arg_len (i + 1))
           step = 2
         else
-          ug_err "option '-e' requires an argument" 32
+          ug_err cfg "option '-e' requires an argument" 32
           exit 2
         end
         has_explicit_pat = 1
@@ -347,35 +825,114 @@ io main ()
           vec_push patfiles_l (arg_len (i + 1))
           step = 2
         else
-          ug_err "option '-f' requires an argument" 32
+          ug_err cfg "option '-f' requires an argument" 32
           exit 2
         end
         has_explicit_pat = 1
         break
       elif fc == 'm'
-        mp = 0
-        ml = 0
+        mp = 0; ml = 0
         if k + 1 < al
-          mp = ap + k + 1
-          ml = al - k - 1
+          mp = ap + k + 1; ml = al - k - 1
         elif i + 1 < argc
-          mp = arg_ptr (i + 1)
-          ml = arg_len (i + 1)
-          step = 2
+          mp = arg_ptr (i + 1); ml = arg_len (i + 1); step = 2
         else
-          ug_err "option '-m' requires an argument" 32
+          ug_err cfg "option '-m' requires an argument" 32
           exit 2
         end
         mv = ug_parse_uint mp ml
         if mv < 0
-          ug_err "invalid max count" 17
+          ug_err cfg "invalid max count" 17
           exit 2
         end
-        cfg.has_max = 1
-        cfg.max_count = mv
+        cfg.has_max = 1; cfg.max_count = mv
+        break
+      elif fc == 'A'
+        vp = 0; vl = 0
+        if k + 1 < al
+          vp = ap + k + 1; vl = al - k - 1
+        elif i + 1 < argc
+          vp = arg_ptr (i + 1); vl = arg_len (i + 1); step = 2
+        else
+          ug_err cfg "option '-A' requires an argument" 32
+          exit 2
+        end
+        av = ug_parse_uint vp vl
+        if av < 0
+          ug_err cfg "Invalid argument" 16
+          exit 2
+        end
+        cfg.after_ctx = av
+        break
+      elif fc == 'B'
+        vp = 0; vl = 0
+        if k + 1 < al
+          vp = ap + k + 1; vl = al - k - 1
+        elif i + 1 < argc
+          vp = arg_ptr (i + 1); vl = arg_len (i + 1); step = 2
+        else
+          ug_err cfg "option '-B' requires an argument" 32
+          exit 2
+        end
+        bv = ug_parse_uint vp vl
+        if bv < 0
+          ug_err cfg "Invalid argument" 16
+          exit 2
+        end
+        cfg.before_ctx = bv
+        break
+      elif fc == 'C'
+        vp = 0; vl = 0
+        if k + 1 < al
+          vp = ap + k + 1; vl = al - k - 1
+        elif i + 1 < argc
+          vp = arg_ptr (i + 1); vl = arg_len (i + 1); step = 2
+        else
+          ug_err cfg "option '-C' requires an argument" 32
+          exit 2
+        end
+        cv = ug_parse_uint vp vl
+        if cv < 0
+          ug_err cfg "Invalid argument" 16
+          exit 2
+        end
+        cfg.before_ctx = cv; cfg.after_ctx = cv
+        break
+      elif fc == 'd'
+        vp = 0; vl = 0
+        if k + 1 < al
+          vp = ap + k + 1; vl = al - k - 1
+        elif i + 1 < argc
+          vp = arg_ptr (i + 1); vl = arg_len (i + 1); step = 2
+        else
+          ug_err cfg "option '-d' requires an argument" 32
+          exit 2
+        end
+        da = ug_parse_dir_action vp vl
+        if da < 0
+          ug_err cfg "unknown --directories option" 28
+          exit 2
+        end
+        cfg.dir_action = da
+        break
+      elif fc == 'D'
+        vp = 0; vl = 0
+        if k + 1 < al
+          vp = ap + k + 1; vl = al - k - 1
+        elif i + 1 < argc
+          vp = arg_ptr (i + 1); vl = arg_len (i + 1); step = 2
+        else
+          ug_err cfg "option '-D' requires an argument" 32
+          exit 2
+        end
+        if (str_eq vp vl "read") == 0 && (str_eq vp vl "skip") == 0
+          ug_err cfg "unknown --devices option" 24
+          exit 2
+        end
         break
       else
-        io_write 2 "ultragrep: invalid option -- '"
+        io_write 2 cfg.prog_name
+        io_write 2 ": invalid option -- '"
         io_write 2 (ap + k) 1
         io_write 2 "'\n"
         exit 2
@@ -385,13 +942,18 @@ io main ()
     i += step
   end
 
+  # In BSD/POSIX grep, -w has no effect if -x is also specified.
+  if cfg.line_x != 0
+    cfg.word = 0
+  end
+
   # Determine patterns vs file operands
   files_p = vec_new 8
   files_l = vec_new 8
   npos = vec_len pos_p
   if has_explicit_pat == 0
     if npos == 0
-      ug_err "usage: ultragrep [-EFGivwxclLqohHrRsn] [-e pat] [-f file] [-m num] [pat] [file ...]" 85
+      ug_usage cfg
       exit 2
     end
     vec_push raw_pats_p pos_p[0]
@@ -422,14 +984,24 @@ io main ()
         vec_push exp_p pp
         vec_push exp_l pl
       end
+      # In BSD grep, trailing '\n' in -e / positional pattern adds a trailing empty pattern
+      if (ptr_read_u8 rp (rl - 1)) == '\n'
+        vec_push exp_p (rp + rl)
+        vec_push exp_l 0
+      end
     end
   end
   for pfi 0 (vec_len patfiles_p)
     pfp = patfiles_p[pfi]
     pfl = patfiles_l[pfi]
-    pbuf = if (str_eq pfp pfl "-") != 0 then (io_read_all 0) else (file_read pfp pfl) end
+    pbuf = 0
+    if (str_eq pfp pfl "-") != 0
+      pbuf = io_read_all 0
+    else
+      pbuf = file_read pfp pfl
+    end
     if pbuf == 0
-      ug_err_file pfp pfl "No such file or directory" 25
+      ug_err_file cfg pfp pfl "No such file or directory" 25
       exit 2
     end
     if (bytes_len pbuf) > 0
@@ -438,6 +1010,60 @@ io main ()
         vec_push exp_l pl
       end
     end
+  end
+
+  # Detect argv[0] personality (`egrep`, `fgrep`, `rgrep`, `zgrep`) ONLY when it can change behavior!
+  # Zero fork overhead for explicit -E/-F/-G and for pure-literal patterns on regular files!
+  need_pers = 0
+  if cfg.mode_explicit == 0
+    for pi 0 (vec_len exp_p)
+      pl = exp_l[pi]
+      if pl > 0 && (mem_find_class exp_p[pi] pl UG_ERE_META) >= 0
+        need_pers = 1
+        break
+      end
+    end
+  end
+  if need_pers == 0 && cfg.dir_action == 0
+    for fi 0 (vec_len files_p)
+      fp = files_p[fi]; fl = files_l[fi]
+      if (str_eq fp fl "-") == 0 && (path_stat fp fl) == -2
+        need_pers = 1
+        break
+      end
+    end
+  end
+  if need_pers == 0 && cfg.decompress == 0
+    for fi 0 (vec_len files_p)
+      fp = files_p[fi]; fl = files_l[fi]
+      if fl >= 3 && (mem_eq (fp + fl - 3) ".gz" 3) != 0
+        need_pers = 1
+        break
+      end
+    end
+  end
+  if need_pers != 0
+    ug_detect_personality cfg
+  end
+
+  # Build ANSI color escape sequences when --color=always
+  if cfg.color_mode == 2
+    bytes_push_u8 cfg.color_start 27
+    bytes_push_u8 cfg.color_start '['
+    gc = env_get "GREP_COLOR"
+    if gc != 0 && (bytes_len gc) > 0
+      bytes_push cfg.color_start gc
+    else
+      bytes_push cfg.color_start "01;31"
+    end
+    bytes_push_u8 cfg.color_start 'm'
+    bytes_push_u8 cfg.color_start 27
+    bytes_push cfg.color_start "[K"
+
+    bytes_push_u8 cfg.color_end 27
+    bytes_push cfg.color_end "[m"
+    bytes_push_u8 cfg.color_end 27
+    bytes_push cfg.color_end "[K"
   end
 
   # Compile all patterns directly in `main`'s arena frame
@@ -451,28 +1077,43 @@ io main ()
       vec_push cfg.pat_re 0
       vec_push cfg.pat_kind 0
       vec_push cfg.pat_bol 0
+      cfg.has_empty_pat = 1
     elif cfg.is_fixed != 0 || (ug_is_pure_lit pp pl cfg.is_ere) != 0
+      ci_re = 0
+      if pl >= 2 && (ug_is_ascii pp pl) != 0 && (ug_is_pure_lit pp pl 1) != 0
+        c0 = ptr_read_u8 pp 0
+        if cfg.icase != 0 || (c0 >= 'a' && c0 <= 'z' && pl >= 3)
+          ci_re = re_compile pp pl 7
+        end
+      end
       vec_push cfg.pat_p pp
       vec_push cfg.pat_l pl
-      vec_push cfg.pat_re 0
+      vec_push cfg.pat_re ci_re
       vec_push cfg.pat_kind 1
       vec_push cfg.pat_bol 0
     else
       re = re_compile pp pl reflags
       if re == 0
-        ug_err "invalid regular expression" 26
+        ug_err cfg "invalid regular expression" 26
         exit 2
       end
       vec_push cfg.pat_p pp
       vec_push cfg.pat_l pl
       vec_push cfg.pat_re re
       vec_push cfg.pat_kind 2
-      vec_push cfg.pat_bol (ug_is_bol_only pp pl cfg.is_ere)
+      pbol = if cfg.null_data != 0 then 0 else (ug_is_bol_only pp pl cfg.is_ere) end
+      vec_push cfg.pat_bol pbol
     end
     cfg.num_pats += 1
   end
 
   ug_setup_fast_path cfg
+  if cfg.fast_mode == 3 && cfg.fast_l >= 3
+    fp0 = ptr_read_u8 cfg.fast_p 0
+    if fp0 >= 'a' && fp0 <= 'z' && (ug_is_ascii cfg.fast_p cfg.fast_l) != 0 && (ug_is_pure_lit cfg.fast_p cfg.fast_l 1) != 0
+      cfg.fast_pre_re = re_compile cfg.fast_p cfg.fast_l 7
+    end
+  end
 
   # Enter verified SCAN phase
   START_SCAN
@@ -480,18 +1121,35 @@ io main ()
   nfiles = vec_len files_p
   show_fn = cfg.show_fn
   if show_fn < 0
-    show_fn = if nfiles > 1 || cfg.recursive != 0 then 1 else 0 end
+    show_fn = if nfiles > 1 || cfg.dir_action == 2 then 1 else 0 end
   end
 
   if nfiles == 0
-    if cfg.recursive != 0
+    if cfg.dir_action == 2
       ug_walk_dir cfg "." 1 show_fn
     else
       ug_scan_stdin cfg show_fn
     end
   else
     for fi 0 nfiles
-      if cfg.quiet != 0 && cfg.matched_any != 0; break; end
+      if cfg.quiet != 0 && cfg.matched_any != 0
+        if cfg.no_msgs != 0; break; end
+        # Match macOS grep -q: still diagnose missing/unreadable subsequent CLI operands without reading existing files
+        fp = files_p[fi]; fl = files_l[fi]
+        if (str_eq fp fl "-") == 0
+          st = path_stat fp fl
+          if st == -1
+            ug_err_file cfg fp fl "No such file or directory" 25
+            cfg.had_err = 1
+            RECORD_ERR
+          elif st == -2 && cfg.dir_action == 0
+            ug_err_file cfg fp fl "Is a directory" 14
+            cfg.had_err = 1
+            RECORD_ERR
+          end
+        end
+        continue
+      end
       ug_scan_path cfg files_p[fi] files_l[fi] show_fn
     end
   end

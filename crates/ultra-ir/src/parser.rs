@@ -72,6 +72,13 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
 
 /// Parses an ultralang flat text module while sharing the set of already-imported
 /// `use std/<mod>` modules across files in a multi-file directory.
+fn is_assign_op(tok: &str) -> bool {
+    matches!(
+        tok,
+        "=" | "+=" | "-=" | "*=" | "|=" | "&=" | "^=" | "<<=" | ">>="
+    )
+}
+
 pub fn parse_module_with_std(
     src: &str,
     loaded_std: &mut HashSet<String>,
@@ -90,7 +97,7 @@ pub fn parse_module_with_std(
             }
             let mut ws = trimmed.split_whitespace();
             let first = ws.next().unwrap_or("");
-            let is_assign = matches!(ws.next(), Some("=" | "+=" | "-=" | "*="));
+            let is_assign = ws.next().is_some_and(is_assign_op);
             if *depth == 0
                 && !is_assign
                 && matches!(
@@ -122,7 +129,7 @@ pub fn parse_module_with_std(
                     }
                     let mut sws = s.split_whitespace();
                     let sf = sws.next().unwrap_or("");
-                    let s_assign = matches!(sws.next(), Some("=" | "+=" | "-=" | "*="));
+                    let s_assign = sws.next().is_some_and(is_assign_op);
                     let is_inline_if = sf == "if"
                         && s.split_whitespace().last() == Some("end")
                         && s.split_whitespace().any(|t| t == "then");
@@ -162,7 +169,7 @@ pub fn parse_module_with_std(
 
         let mut ws = line.split_whitespace();
         let first = ws.next().unwrap_or("");
-        let is_assign = ws.next() == Some("=");
+        let is_assign = ws.next().is_some_and(is_assign_op);
         match if is_assign { "" } else { first } {
             "use" => {
                 flush_section(&mut module, &mut section, line_no)?;
@@ -1371,19 +1378,15 @@ fn strip_tx_return<'a>(
     }
     if rest.starts_with(char::is_whitespace) || rest.starts_with('(') {
         let expr = rest.trim();
-        if !expr.is_empty()
-            && !matches!(
-                expr.split_whitespace().next(),
-                Some("=" | "+=" | "-=" | "*=")
-            )
-        {
+        if !expr.is_empty() && !expr.split_whitespace().next().is_some_and(is_assign_op) {
             return Ok(expr);
         }
     }
     Ok(stmt)
 }
 
-/// Desugars register assignments (`phase = 1`, `released += balance`, `balance -= amt`)
+/// Desugars register assignments (`phase = 1`, `released += balance`, `balance -= amt`,
+/// `flags |= mask`, `flags &= mask`, `flags ^= mask`, `bits <<= n`, `bits >>= n`)
 /// and compound local assignments inside `tx` blocks into canonical `reg_set` / infix form.
 fn desugar_tx_reg_stmt(
     stmt: &str,
@@ -1404,8 +1407,8 @@ fn desugar_tx_reg_stmt(
     let rhs = rest.join(" ");
     let is_reg = reg_names.contains(lhs) && !param_names.contains(lhs);
     match op {
-        "+=" | "-=" | "*=" => {
-            let bin = &op[..1];
+        "+=" | "-=" | "*=" | "|=" | "&=" | "^=" | "<<=" | ">>=" => {
+            let bin = &op[..op.len() - 1];
             let rhs_wrapped = if rhs.contains(' ') {
                 format!("({rhs})")
             } else {
@@ -2994,5 +2997,131 @@ end
         let err = parse_module(bad).unwrap_err();
         assert!(err.message.contains("unknown LUT 'MISSING'"));
         assert!(err.message.contains("WORD"));
+    }
+
+    #[test]
+    fn v047_bitwise_compound_assign_hashes_identically() {
+        // 1. `tx` registers + `tx` locals: |=, &=, ^=, <<=, >>= must hash identically to explicit ops.
+        let tx_explicit = r#"
+state Bits
+reg mask 0..65535 0
+
+tx APPLY (a:0..255, s:0..7)
+  tmp = a
+  tmp = tmp | (a + 1)
+  tmp = tmp & 255
+  tmp = tmp ^ (a + 2)
+  tmp = tmp << s
+  tmp = tmp >> 1
+  mask = mask | tmp
+  mask = mask & (65535 - a)
+  mask = mask ^ (a + 3)
+  mask = mask << (s & 3)
+  mask = mask >> 1
+"#;
+        let tx_sugar = r#"
+state Bits
+reg mask 0..65535 0
+
+tx APPLY (a:0..255, s:0..7)
+  tmp = a
+  tmp |= a + 1
+  tmp &= 255
+  tmp ^= a + 2
+  tmp <<= s
+  tmp >>= 1
+  mask |= tmp
+  mask &= 65535 - a
+  mask ^= a + 3
+  mask <<= s & 3
+  mask >>= 1
+"#;
+        let m_tx_exp = parse_module(tx_explicit).unwrap();
+        let m_tx_sug = parse_module(tx_sugar).unwrap();
+        assert_eq!(
+            m_tx_exp.content_hash(),
+            m_tx_sug.content_hash(),
+            "tx bitwise/shift compound assignments must hash identically to explicit forms"
+        );
+
+        // 2. `io` local vars: |=, &=, ^=, <<=, >>= produce bit-identical hashes to explicit `set x (x op rhs)`.
+        let io_explicit = r#"
+io f (a, s)
+  x = a
+  set x x | 15
+  set x x & 255
+  set x x ^ a
+  set x x << s
+  set x x >> 1
+  return x
+end
+"#;
+        let io_sugar = r#"
+io f (a, s)
+  x = a
+  x |= 15
+  x &= 255
+  x ^= a
+  x <<= s
+  x >>= 1
+  return x
+end
+"#;
+        let m_io_exp = parse_module(io_explicit).unwrap();
+        let m_io_sug = parse_module(io_sugar).unwrap();
+        assert_eq!(
+            m_io_exp.content_hash(),
+            m_io_sug.content_hash(),
+            "io local bitwise/shift compound assignments must hash identically to explicit set forms"
+        );
+
+        // 3. `io` struct.field, bytes b[i], vec v[i], array a[i], and keyword-named vars inside match/blocks.
+        let io_containers = r#"
+struct Flags
+  bits: i64
+  tag: u8
+end
+
+io containers (p:Flags, b:bytes, v:vec, a:i64[], i, m)
+  p.bits |= m + 1
+  p.bits &= 65535
+  p.bits ^= m
+  p.bits <<= 2
+  p.bits >>= 1
+  p.tag |= 4
+  b[i] |= 32
+  b[i] &= 127
+  b[i] ^= 1
+  b[i] <<= 1
+  b[i] >>= 1
+  v[i] |= m
+  v[i] &= 255
+  v[i] ^= 7
+  v[i] <<= 3
+  v[i] >>= 2
+  a[i] |= m
+  a[i] &= 1023
+  a[i] ^= 15
+  a[i] <<= 4
+  a[i] >>= 1
+  match i
+    0 =>
+      if m != 0
+        p.bits |= 1
+      end
+    _ =>
+      p.bits ^= 2
+  end
+  return p.bits
+end
+"#;
+        let m_cont = parse_module(io_containers).unwrap();
+        let formatted = crate::format_module(&m_cont);
+        let m_cont2 = parse_module(&formatted).unwrap();
+        assert_eq!(
+            m_cont.content_hash(),
+            m_cont2.content_hash(),
+            "container bitwise/shift compound assignments must round-trip losslessly"
+        );
     }
 }

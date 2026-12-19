@@ -1,10 +1,19 @@
-# Matching engine & whole-buffer SIMD fast paths for examples/ultragrep (100% `ext:0`).
+# Matching engine, whole-buffer SIMD fast paths, context/color/-o/-b/-z scanner for examples/ultragrep (100% `ext:0`).
 
 io ug_lower (c) -> i64
   if c >= 'A' && c <= 'Z' then (c + 32) else c end
 
 io ug_upper (c) -> i64
   if c >= 'a' && c <= 'z' then (c - 32) else c end
+
+# Return 1 iff p[0..n] (n > 0) contains only printable/ASCII bytes (< 128) and no '\n'.
+io ug_is_ascii (p, n) -> i64
+  if n <= 0; return 0; end
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c >= 128 || c == '\n'; return 0; end
+  end
+  1
 
 # Return 1 iff p[0..n] (n > 0) contains no regex metacharacters for BRE/ERE.
 io ug_is_pure_lit (p, n, is_ere) -> i64
@@ -64,13 +73,62 @@ io ug_has_alt (p, n, is_ere) -> i64
   end
   0
 
-# Return 1 if regex is strictly BOL-anchored (`^...` with no top-level alternation).
+# Return 1 if every top-level alternative of regex is BOL-anchored (`^...`).
 io ug_is_bol_only (p, n, is_ere) -> i64
   if n <= 0 || (ptr_read_u8 p 0) != '^'
     return 0
   end
-  if (ug_has_alt p n is_ere) != 0
-    return 0
+  in_brk = 0
+  brk_start = 0
+  depth = 0
+  i = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if in_brk != 0
+      if c == ']' && i > brk_start
+        in_brk = 0
+      end
+      i += 1
+      continue
+    end
+    if c == '['
+      in_brk = 1
+      brk_start = i + 1
+      if brk_start < n && (ptr_read_u8 p brk_start) == '^'
+        brk_start += 1
+      end
+      i += 1
+      continue
+    end
+    if is_ere != 0
+      if c == '\\'
+        i += 2; continue
+      elif c == '('
+        depth += 1
+      elif c == ')' && depth > 0
+        depth -= 1
+      elif c == '|' && depth == 0
+        if i + 1 >= n || (ptr_read_u8 p (i + 1)) != '^'
+          return 0
+        end
+      end
+      i += 1
+    else
+      if c == '\\' && i + 1 < n
+        nx = ptr_read_u8 p (i + 1)
+        if nx == '('
+          depth += 1
+        elif nx == ')' && depth > 0
+          depth -= 1
+        elif nx == '|' && depth == 0
+          if i + 2 >= n || (ptr_read_u8 p (i + 2)) != '^'
+            return 0
+          end
+        end
+        i += 2; continue
+      end
+      i += 1
+    end
   end
   1
 
@@ -190,6 +248,9 @@ io ug_setup_fast_path (cfg:GrepCfg)
   if cfg.num_pats != 1 || cfg.invert != 0 || cfg.only_match != 0
     return 0
   end
+  if cfg.before_ctx > 0 || cfg.after_ctx > 0 || cfg.null_data != 0 || cfg.color_mode == 2
+    return 0
+  end
   pk_v:vec = cfg.pat_kind
   pp_v:vec = cfg.pat_p
   pl_v:vec = cfg.pat_l
@@ -225,34 +286,54 @@ io ug_setup_fast_path (cfg:GrepCfg)
   end
   0
 
-# Flush 64 KB stdout buffer if threshold reached.
+# Flush 64 KB stdout buffer if threshold reached (or immediately under --line-buffered).
 io ug_flush_if_full (cfg:GrepCfg)
   out = cfg.out
-  if (bytes_len out) >= 65536
+  if cfg.line_buf != 0 || (bytes_len out) >= 65536
     io_write 1 (bytes_ptr out) (bytes_len out)
     bytes_clear out
   end
   0
 
-# Emit one line or -o span with optional `filename:` and `lno:` prefixes.
-io ug_emit_line (cfg:GrepCfg, fn_p, fn_l, show_fn, lno, lp, ll)
-  out = cfg.out
+# Push optional filename, line number, and byte offset prefixes with separator `sep` (':' or '-').
+io ug_push_prefix (cfg:GrepCfg, out, fn_p, fn_l, show_fn, lno, boff, sep)
   if show_fn != 0
     bytes_push out fn_p fn_l
-    bytes_push_u8 out ':'
+    if cfg.null_sep != 0
+      bytes_push_u8 out 0
+    else
+      bytes_push_u8 out sep
+    end
   end
   if cfg.line_num != 0
     bytes_push_i64 out lno
-    bytes_push_u8 out ':'
+    bytes_push_u8 out sep
   end
+  if cfg.byte_off != 0
+    bytes_push_i64 out boff
+    bytes_push_u8 out sep
+  end
+  0
+
+# Emit one line with optional `filename:`, `lno:`, `boff:` prefixes, custom separator and eol byte.
+io ug_emit_line (cfg:GrepCfg, fn_p, fn_l, show_fn, lno, boff, lp, ll, sep, eol)
+  out = cfg.out
+  ug_push_prefix cfg out fn_p fn_l show_fn lno boff sep
   if ll > 0
     bytes_push out lp ll
   end
-  bytes_push_u8 out '\n'
+  bytes_push_u8 out eol
   ug_flush_if_full cfg
   0
 
-# Record per-file summary (-c / -l / -L) and update global matched_any state.
+# Emit context group separator `--\n`.
+io ug_emit_group_sep (cfg:GrepCfg)
+  out = cfg.out
+  bytes_push out "--\n"
+  ug_flush_if_full cfg
+  0
+
+# Record per-file summary (-c / -l / -L / binary default) and update global matched_any state.
 io ug_finish_file (cfg:GrepCfg, count, fn_p, fn_l, show_fn) -> i64
   if count > 0
     if cfg.matched_any == 0
@@ -264,6 +345,15 @@ io ug_finish_file (cfg:GrepCfg, count, fn_p, fn_l, show_fn) -> i64
     return if count > 0 then 1 else 0 end
   end
   out = cfg.out
+  if cfg.bin_hit_only != 0
+    if count > 0
+      bytes_push out "Binary file "
+      bytes_push out fn_p fn_l
+      bytes_push out " matches\n"
+      ug_flush_if_full cfg
+    end
+    return if count > 0 then 1 else 0 end
+  end
   if cfg.count_only != 0
     if show_fn != 0
       bytes_push out fn_p fn_l
@@ -273,13 +363,14 @@ io ug_finish_file (cfg:GrepCfg, count, fn_p, fn_l, show_fn) -> i64
     bytes_push_u8 out '\n'
     ug_flush_if_full cfg
   end
+  fn_eol = if cfg.null_sep != 0 then 0 else '\n' end
   if cfg.files_with != 0 && count > 0
     bytes_push out fn_p fn_l
-    bytes_push_u8 out '\n'
+    bytes_push_u8 out fn_eol
     ug_flush_if_full cfg
   elif cfg.files_without != 0 && count == 0
     bytes_push out fn_p fn_l
-    bytes_push_u8 out '\n'
+    bytes_push_u8 out fn_eol
     ug_flush_if_full cfg
   end
   if count > 0 then 1 else 0 end
@@ -353,7 +444,6 @@ io ug_find_re_line (re, is_bol, lp, ll, start, word, line_x) -> i64
     so = sp >> 32
     ml = sp & 0xFFFFFFFF
     if so == 0 && ml == ll
-      if word != 0 && ml == 0; return -1; end
       return sp
     end
     return -1
@@ -419,6 +509,80 @@ io ug_match_line_any (cfg:GrepCfg, lp, ll, start) -> i64
   end
   if best_so < 0 then -1 else ((best_so << 32) | best_ml) end
 
+# Emit all non-overlapping non-empty matches on one line for `-o` (with optional `--color=always` and `-b`).
+io ug_emit_only_matches (cfg:GrepCfg, fn_p, fn_l, show_fn, lno, boff, lp, ll, first_sp)
+  if cfg.has_empty_pat != 0 && cfg.word == 0 && cfg.line_x == 0
+    return 0
+  end
+  out = cfg.out
+  color_on = if cfg.color_mode == 2 then 1 else 0 end
+  cs = cfg.color_start
+  ce = cfg.color_end
+  cur_sp = first_sp
+  while cur_sp >= 0
+    so = cur_sp >> 32
+    ml = cur_sp & 0xFFFFFFFF
+    if ml > 0
+      ug_push_prefix cfg out fn_p fn_l show_fn lno (boff + so) ':'
+      if color_on != 0
+        bytes_push out cs
+      end
+      bytes_push out (lp + so) ml
+      if color_on != 0
+        bytes_push out ce
+      end
+      bytes_push_u8 out '\n'
+      ug_flush_if_full cfg
+      nxt = so + ml
+    else
+      nxt = so + 1
+    end
+    if nxt > ll; break; end
+    cur_sp = ug_match_line_any cfg lp ll nxt
+  end
+  0
+
+# Emit one matching line with ANSI color highlighting on every non-empty non-overlapping match.
+io ug_emit_colored_line (cfg:GrepCfg, fn_p, fn_l, show_fn, lno, boff, lp, ll, first_sp)
+  out = cfg.out
+  ug_push_prefix cfg out fn_p fn_l show_fn lno boff ':'
+  if cfg.has_empty_pat != 0 && cfg.word == 0 && cfg.line_x == 0
+    if ll > 0
+      bytes_push out lp ll
+    end
+    bytes_push_u8 out '\n'
+    ug_flush_if_full cfg
+    return 0
+  end
+  cs = cfg.color_start
+  ce = cfg.color_end
+  emitted = 0
+  cur_sp = first_sp
+  while cur_sp >= 0
+    so = cur_sp >> 32
+    ml = cur_sp & 0xFFFFFFFF
+    if ml > 0
+      if so > emitted
+        bytes_push out (lp + emitted) (so - emitted)
+      end
+      bytes_push out cs
+      bytes_push out (lp + so) ml
+      bytes_push out ce
+      emitted = so + ml
+      nxt = so + ml
+    else
+      nxt = so + 1
+    end
+    if nxt > ll; break; end
+    cur_sp = ug_match_line_any cfg lp ll nxt
+  end
+  if emitted < ll
+    bytes_push out (lp + emitted) (ll - emitted)
+  end
+  bytes_push_u8 out '\n'
+  ug_flush_if_full cfg
+  0
+
 # Fast Path 1: Whole-buffer SIMD literal case-sensitive scan (rarest-byte NEON `mem_find_u8` + inline 2nd-byte check + `mem_eq`).
 # Jumps directly between matches in mmap'ed buffer — zero line splitting on non-matching bytes!
 io ug_scan_lit_cs (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
@@ -441,20 +605,35 @@ io ug_scan_lit_cs (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   line_num = cfg.line_num
   has_max = cfg.has_max
   max_c = cfg.max_count
-  early_stop = (cfg.count_only == 0) && ((cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.files_without != 0))
+  early_stop = (cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.bin_hit_only != 0) || ((cfg.count_only == 0) && (cfg.files_without != 0))
   need_line = (cfg.count_only == 0) && (early_stop == 0)
 
+  # Fast Path 1: Whole-buffer SIMD literal case-sensitive scan.
+  # Uses 32B/iter NEON `LiteralIcase` prefilter + `mem_eq` when available (zero false-positive returns),
+  # else rarest-byte NEON `mem_find_u8` + inline 2nd-byte check + `mem_eq`.
+  re_v:vec = cfg.pat_re
+  pre_re = re_v[0]
   while pos + pat_l <= len
-    rem = (len - pat_l - pos) + 1
-    off = mem_find_u8 (base + pos + aidx) rem abyte
-    if off < 0; break; end
-    hit = pos + off
-    if pat_l > 1
-      if (ptr_read_u8 base (hit + cidx)) != cbyte
+    hit = -1
+    if pre_re != 0
+      sp = re_find pre_re (base + pos) (len - pos)
+      if sp < 0; break; end
+      hit = pos + (sp >> 32)
+      if (mem_eq (base + hit) pat_p pat_l) == 0
         pos = hit + 1; continue
       end
-      if pat_l > 2 && (mem_eq (base + hit) pat_p pat_l) == 0
-        pos = hit + 1; continue
+    else
+      rem = (len - pat_l - pos) + 1
+      off = mem_find_u8 (base + pos + aidx) rem abyte
+      if off < 0; break; end
+      hit = pos + off
+      if pat_l > 1
+        if (ptr_read_u8 base (hit + cidx)) != cbyte
+          pos = hit + 1; continue
+        end
+        if pat_l > 2 && (mem_eq (base + hit) pat_p pat_l) == 0
+          pos = hit + 1; continue
+        end
       end
     end
     hend = hit + pat_l
@@ -494,7 +673,7 @@ io ug_scan_lit_cs (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
         end
         last_nl_pos = ls
       end
-      ug_emit_line cfg fn_p fn_l show_fn lno (base + ls) (le - ls)
+      ug_emit_line cfg fn_p fn_l show_fn lno ls (base + ls) (le - ls) ':' '\n'
     end
 
     pos = le + 1
@@ -523,23 +702,32 @@ io ug_scan_lit_ci (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   line_num = cfg.line_num
   has_max = cfg.has_max
   max_c = cfg.max_count
-  early_stop = (cfg.count_only == 0) && ((cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.files_without != 0))
+  early_stop = (cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.bin_hit_only != 0) || ((cfg.count_only == 0) && (cfg.files_without != 0))
   need_line = (cfg.count_only == 0) && (early_stop == 0)
 
+  re_v:vec = cfg.pat_re
+  ci_re = re_v[0]
   while pos + pat_l <= len
-    apos = pos + aidx
-    rem = (len - pat_l - pos) + 1
-    off1 = mem_find_u8 (base + apos) rem alo
-    aoff = off1
-    if ahi != alo
-      lim2 = if off1 < 0 then rem else off1 end
-      off2 = mem_find_u8 (base + apos) lim2 ahi
-      if off2 >= 0; aoff = off2; end
-    end
-    if aoff < 0; break; end
-    hit = pos + aoff
-    if (mem_cmp_ci (base + hit) pat_l pat_p pat_l) != 0
-      pos = hit + 1; continue
+    hit = -1
+    if ci_re != 0
+      sp = re_find ci_re (base + pos) (len - pos)
+      if sp < 0; break; end
+      hit = pos + (sp >> 32)
+    else
+      apos = pos + aidx
+      rem = (len - pat_l - pos) + 1
+      off1 = mem_find_u8 (base + apos) rem alo
+      aoff = off1
+      if ahi != alo
+        lim2 = if off1 < 0 then rem else off1 end
+        off2 = mem_find_u8 (base + apos) lim2 ahi
+        if off2 >= 0; aoff = off2; end
+      end
+      if aoff < 0; break; end
+      hit = pos + aoff
+      if (mem_cmp_ci (base + hit) pat_l pat_p pat_l) != 0
+        pos = hit + 1; continue
+      end
     end
     hend = hit + pat_l
     if word != 0
@@ -578,7 +766,7 @@ io ug_scan_lit_ci (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
         end
         last_nl_pos = ls
       end
-      ug_emit_line cfg fn_p fn_l show_fn lno (base + ls) (le - ls)
+      ug_emit_line cfg fn_p fn_l show_fn lno ls (base + ls) (le - ls) ':' '\n'
     end
 
     pos = le + 1
@@ -602,6 +790,7 @@ io ug_scan_re_prefilter (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   bol_v:vec = cfg.pat_bol
   re = re_v[0]
   is_bol = bol_v[0]
+  pre_re = cfg.fast_pre_re
   pos = 0
   prev_le = 0
   count = 0
@@ -612,19 +801,29 @@ io ug_scan_re_prefilter (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   line_num = cfg.line_num
   has_max = cfg.has_max
   max_c = cfg.max_count
-  early_stop = (cfg.count_only == 0) && ((cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.files_without != 0))
+  early_stop = (cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.bin_hit_only != 0) || ((cfg.count_only == 0) && (cfg.files_without != 0))
   need_line = (cfg.count_only == 0) && (early_stop == 0)
 
   while pos + pre_l <= len
-    rem = (len - pre_l - pos) + 1
-    off = mem_find_u8 (base + pos + aidx) rem abyte
-    if off < 0; break; end
-    hit = pos + off
-    if (ptr_read_u8 base (hit + cidx)) != cbyte
-      pos = hit + 1; continue
-    end
-    if pre_l > 2 && (mem_eq (base + hit) pre_p pre_l) == 0
-      pos = hit + 1; continue
+    hit = -1
+    if pre_re != 0
+      sp = re_find pre_re (base + pos) (len - pos)
+      if sp < 0; break; end
+      hit = pos + (sp >> 32)
+      if (mem_eq (base + hit) pre_p pre_l) == 0
+        pos = hit + 1; continue
+      end
+    else
+      rem = (len - pre_l - pos) + 1
+      off = mem_find_u8 (base + pos + aidx) rem abyte
+      if off < 0; break; end
+      hit = pos + off
+      if (ptr_read_u8 base (hit + cidx)) != cbyte
+        pos = hit + 1; continue
+      end
+      if pre_l > 2 && (mem_eq (base + hit) pre_p pre_l) == 0
+        pos = hit + 1; continue
+      end
     end
     hend = hit + pre_l
     nl_off = mem_find_u8 (base + hend) (len - hend) '\n'
@@ -660,78 +859,9 @@ io ug_scan_re_prefilter (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
         end
         last_nl_pos = ls
       end
-      ug_emit_line cfg fn_p fn_l show_fn lno (base + ls) (le - ls)
+      ug_emit_line cfg fn_p fn_l show_fn lno ls (base + ls) (le - ls) ':' '\n'
     end
     if has_max != 0 && count >= max_c; break; end
-  end
-  ug_finish_file cfg count fn_p fn_l show_fn
-
-# General Path: Zero-alloc SIMD `for_lines` loop supporting all flags (-v, -o, multi-pattern, etc.).
-io ug_scan_lines (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
-  if len == 0 || (cfg.has_max != 0 && cfg.max_count <= 0)
-    return ug_finish_file cfg 0 fn_p fn_l show_fn
-  end
-  invert = cfg.invert
-  only_m = cfg.only_match
-  has_max = cfg.has_max
-  max_c = cfg.max_count
-  early_stop = (cfg.count_only == 0) && ((cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.files_without != 0))
-  need_line = (cfg.count_only == 0) && (early_stop == 0)
-  # Special fast inline path for single compiled regex without -w/-x/-o
-  fast_re = 0
-  if cfg.num_pats == 1 && cfg.word == 0 && cfg.line_x == 0 && only_m == 0
-    pk_v:vec = cfg.pat_kind
-    if pk_v[0] == 2
-      re_v:vec = cfg.pat_re
-      fast_re = re_v[0]
-    end
-  end
-
-  count = 0
-  lno = 0
-  for_lines lp ll in base len
-    lno += 1
-    if fast_re != 0
-      raw_hit = re_match fast_re lp ll
-      selected = if invert != 0 then (if raw_hit == 0 then 1 else 0 end) else raw_hit end
-      if selected != 0
-        count += 1
-        if early_stop != 0; break; end
-        if need_line != 0
-          ug_emit_line cfg fn_p fn_l show_fn lno lp ll
-        end
-        if has_max != 0 && count >= max_c; break; end
-      end
-    else
-      sp = ug_match_line_any cfg lp ll 0
-      raw_hit = if sp >= 0 then 1 else 0 end
-      selected = if invert != 0 then (if raw_hit == 0 then 1 else 0 end) else raw_hit end
-      if selected != 0
-        count += 1
-        if early_stop != 0; break; end
-        if need_line != 0
-          if only_m != 0 && invert == 0
-            # Emit every non-empty non-overlapping match on this line
-            cur_sp = sp
-            while cur_sp >= 0
-              so = cur_sp >> 32
-              ml = cur_sp & 0xFFFFFFFF
-              if ml > 0
-                ug_emit_line cfg fn_p fn_l show_fn lno (lp + so) ml
-                nxt = so + ml
-              else
-                nxt = so + 1
-              end
-              if nxt > ll; break; end
-              cur_sp = ug_match_line_any cfg lp ll nxt
-            end
-          else
-            ug_emit_line cfg fn_p fn_l show_fn lno lp ll
-          end
-        end
-        if has_max != 0 && count >= max_c; break; end
-      end
-    end
   end
   ug_finish_file cfg count fn_p fn_l show_fn
 
@@ -750,7 +880,7 @@ io ug_scan_re_wholebuf (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   line_num = cfg.line_num
   has_max = cfg.has_max
   max_c = cfg.max_count
-  early_stop = (cfg.count_only == 0) && ((cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.files_without != 0))
+  early_stop = (cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.bin_hit_only != 0) || ((cfg.count_only == 0) && (cfg.files_without != 0))
   need_line = (cfg.count_only == 0) && (early_stop == 0)
 
   while pos < len
@@ -775,7 +905,7 @@ io ug_scan_re_wholebuf (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
         end
         last_nl_pos = ls
       end
-      ug_emit_line cfg fn_p fn_l show_fn lno (base + ls) (le - ls)
+      ug_emit_line cfg fn_p fn_l show_fn lno ls (base + ls) (le - ls) ':' '\n'
     end
 
     pos = le + 1
@@ -784,8 +914,165 @@ io ug_scan_re_wholebuf (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   end
   ug_finish_file cfg count fn_p fn_l show_fn
 
-# Top-level buffer scanner dispatching to the fastest valid path.
-io ug_scan_buf (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
+# General Path: Record scanner supporting ALL flags (-v, -o, -A/-B/-C, --color=always, -z, -b, -m + -A, multi-pattern).
+io ug_scan_lines (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
+  if len == 0 || (cfg.has_max != 0 && cfg.max_count <= 0)
+    return ug_finish_file cfg 0 fn_p fn_l show_fn
+  end
+  invert = cfg.invert
+  only_m = cfg.only_match
+  color_on = if cfg.color_mode == 2 then 1 else 0 end
+  has_max = cfg.has_max
+  max_c = cfg.max_count
+  early_stop = (cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.bin_hit_only != 0) || ((cfg.count_only == 0) && (cfg.files_without != 0))
+  need_line = (cfg.count_only == 0) && (early_stop == 0)
+  bctx = if need_line != 0 then cfg.before_ctx else 0 end
+  actx = if need_line != 0 then cfg.after_ctx else 0 end
+  has_ctx = if bctx > 0 || actx > 0 then 1 else 0 end
+  delim = if cfg.null_data != 0 then 0 else '\n' end
+
+  # Special fast inline path for single compiled regex without -w/-x/-o/--color=always
+  fast_re = 0
+  if cfg.num_pats == 1 && cfg.word == 0 && cfg.line_x == 0 && only_m == 0 && color_on == 0
+    pk_v:vec = cfg.pat_kind
+    if pk_v[0] == 2
+      re_v:vec = cfg.pat_re
+      fast_re = re_v[0]
+    end
+  end
+
+  # Before-context circular buffer (allocated only when -B/-C > 0)
+  rcap = if bctx > 0 then bctx else 1 end
+  ring_p = array i64 rcap
+  ring_l = array i64 rcap
+  ring_n = array i64 rcap
+  ring_b = array i64 rcap
+  ring_head = 0
+  ring_cnt = 0
+
+  need_sep = if has_ctx != 0 && cfg.ctx_had_output != 0 then 1 else 0 end
+  last_printed = 0
+  after_rem = 0
+  hit_max = 0
+
+  count = 0
+  lno = 0
+  pos = 0
+  while pos < len
+    nl = mem_find_u8 (base + pos) (len - pos) delim
+    lp = base + pos
+    ll = if nl < 0 then (len - pos) else nl end
+    boff = pos
+    pos = if nl < 0 then len else (pos + nl + 1) end
+    lno += 1
+
+    if hit_max != 0
+      # Already reached -m max_count; emit remaining -A trailing context lines only
+      ug_emit_line cfg fn_p fn_l show_fn lno boff lp ll '-' delim
+      last_printed = lno
+      after_rem -= 1
+      if after_rem <= 0; break; end
+      continue
+    end
+
+    sp = -1
+    raw_hit = 0
+    if fast_re != 0
+      raw_hit = re_match fast_re lp ll
+    else
+      sp = ug_match_line_any cfg lp ll 0
+      raw_hit = if sp >= 0 then 1 else 0 end
+    end
+    selected = if invert != 0 then (if raw_hit == 0 then 1 else 0 end) else raw_hit end
+
+    if selected != 0
+      count += 1
+      if early_stop != 0; break; end
+      if need_line != 0
+        if has_ctx != 0
+          # Determine earliest unprinted line number in this match's group
+          first_lno = lno
+          if ring_cnt > 0
+            for ri 0 ring_cnt
+              idx = (ring_head + ri) % rcap
+              rn = ring_n[idx]
+              if rn > last_printed
+                first_lno = rn
+                break
+              end
+            end
+          end
+          if last_printed == 0
+            if need_sep != 0
+              ug_emit_group_sep cfg
+              need_sep = 0
+            end
+          elif first_lno > last_printed + 1
+            ug_emit_group_sep cfg
+          end
+          # Flush queued before-context lines
+          if ring_cnt > 0
+            for ri 0 ring_cnt
+              idx = (ring_head + ri) % rcap
+              rn = ring_n[idx]
+              if rn > last_printed
+                ug_emit_line cfg fn_p fn_l show_fn rn ring_b[idx] ring_p[idx] ring_l[idx] '-' delim
+                last_printed = rn
+              end
+            end
+            ring_head = 0
+            ring_cnt = 0
+          end
+          cfg.ctx_had_output = 1
+        end
+
+        if only_m != 0 && invert == 0
+          ug_emit_only_matches cfg fn_p fn_l show_fn lno boff lp ll sp
+        elif color_on != 0 && invert == 0
+          ug_emit_colored_line cfg fn_p fn_l show_fn lno boff lp ll sp
+        else
+          ug_emit_line cfg fn_p fn_l show_fn lno boff lp ll ':' delim
+        end
+        last_printed = lno
+        after_rem = actx
+      end
+
+      if has_max != 0 && count >= max_c
+        if need_line != 0 && after_rem > 0
+          hit_max = 1
+        else
+          break
+        end
+      end
+    else
+      if need_line != 0
+        if after_rem > 0
+          ug_emit_line cfg fn_p fn_l show_fn lno boff lp ll '-' delim
+          last_printed = lno
+          after_rem -= 1
+        elif bctx > 0
+          if ring_cnt < rcap
+            slot = (ring_head + ring_cnt) % rcap
+            ring_p[slot] = lp
+            ring_l[slot] = ll
+            ring_n[slot] = lno
+            ring_b[slot] = boff
+            ring_cnt += 1
+          else
+            ring_p[ring_head] = lp
+            ring_l[ring_head] = ll
+            ring_n[ring_head] = lno
+            ring_b[ring_head] = boff
+            ring_head = (ring_head + 1) % rcap
+          end
+        end
+      end
+    end
+  end
+  ug_finish_file cfg count fn_p fn_l show_fn
+
+# Dispatch to the fastest valid scanner for the current pattern & flags.
+io ug_dispatch_scan (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   fm = cfg.fast_mode
   if fm == 1
     return ug_scan_lit_cs cfg base len fn_p fn_l show_fn
@@ -797,3 +1084,24 @@ io ug_scan_buf (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
     return ug_scan_re_wholebuf cfg base len fn_p fn_l show_fn
   end
   ug_scan_lines cfg base len fn_p fn_l show_fn
+
+# Top-level buffer scanner: binary detection (first 32 KB NUL check) + fast-path dispatch.
+io ug_scan_buf (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
+  is_bin = 0
+  if cfg.null_data == 0 && cfg.bin_mode != 1 && len > 0
+    chk = if len > 32768 then 32768 else len end
+    if (mem_find_u8 base chk 0) >= 0
+      is_bin = 1
+    end
+  end
+  if is_bin != 0 && cfg.bin_mode == 2
+    # -I / --binary-files=without-match: silently ignore binary file (no match, no -L/-c output)
+    return 0
+  end
+  if is_bin != 0 && cfg.bin_mode == 0 && cfg.count_only == 0 && cfg.files_with == 0 && cfg.files_without == 0 && cfg.quiet == 0
+    cfg.bin_hit_only = 1
+    rc = ug_dispatch_scan cfg base len fn_p fn_l show_fn
+    cfg.bin_hit_only = 0
+    return rc
+  end
+  ug_dispatch_scan cfg base len fn_p fn_l show_fn
