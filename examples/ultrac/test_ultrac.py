@@ -94,7 +94,7 @@ def test_stage3_cli_subcommands(s3: Path, tmp: Path):
     for flag in ("--help", "-h"):
         p, _ = run([str(s3), flag])
         out = p.stdout.decode()
-        assert "ultrac check" in out and "ultrac build" in out and "ultrac test" in out and "ultrac emit-c" in out, out
+        assert "ultrac check" in out and "ultrac build [--native]" in out and "ultrac test" in out and "ultrac emit-c" in out, out
 
     # check (valid single file + canonical hash + fn/io counts)
     f_ok = tmp / "ok_prog.ultra"
@@ -465,11 +465,16 @@ def test_stage3_ultrac_test_runner(s3: Path, tmp: Path):
 
     assert total_passed == 51, f"expected 51 stdlib inline tests, got {total_passed}"
 
-    # Also test directory mode: `ultrac_s3 test std`
+    # Also test directory mode: `ultrac_s3 test std` (accepts >= 51 if new std modules add tests)
     p_dir, dt_dir = run([str(s3), "test", str(STD_DIR)])
     dir_out = p_dir.stdout.decode()
-    assert "51/51 tests passed" in dir_out, f"`ultrac_s3 test std` unexpected output:\n{dir_out}"
-    print(f"  PASS  ultrac_s3 test std              -> 51/51 ({dt_dir*1000:6.1f} ms)")
+    dir_pass_lines = [ln for ln in dir_out.splitlines() if ln.startswith("  PASS ")]
+    dir_fail_lines = [ln for ln in dir_out.splitlines() if ln.startswith("  FAIL ")]
+    dir_n = len(dir_pass_lines)
+    assert not dir_fail_lines and dir_n >= total_passed and f"{dir_n}/{dir_n} tests passed" in dir_out, (
+        f"`ultrac_s3 test std` unexpected output:\n{dir_out}"
+    )
+    print(f"  PASS  ultrac_s3 test std              -> {dir_n}/{dir_n} ({dt_dir*1000:6.1f} ms)")
 
     # Deliberately failing test: must exit 1, report FAIL, continue running remaining tests, and report 1/2 passed!
     f_fail = tmp / "fail_test.ultra"
@@ -544,6 +549,102 @@ def test_stage3_builtins_and_flagship_ultrawc(s3: Path, tmp: Path):
     print(f"  PASS  Stage 3 compiled `examples/ultrawc`: {wc_line} ({dt_wc*1000:.1f} ms)")
 
 
+def test_stage3_zero_cc_native_arm64(s3: Path, tmp: Path):
+    print("\n=== 8. Stage 3 TRUE ZERO-`cc`, ZERO-`ld`, ZERO-`codesign` Native ARM64 Backend (`ultrac_s3 build --native`) ===")
+
+    # Proof 1: Multi-function recursion `fib(20) = 6765` + `bytes_push_i64` + `io_write`
+    fib_src = tmp / "native_fib20.ultra"
+    fib_exe = tmp / "native_fib20_exe"
+    fib_src.write_text(
+        "fn fib (n:i64) -> i64\n"
+        "  if n <= 1\n"
+        "    return n\n"
+        "  end\n"
+        "  return (fib (n - 1)) + (fib (n - 2))\n"
+        "end\n"
+        "io main ()\n"
+        "  out = bytes_new 64\n"
+        '  bytes_push out "fib(20)="\n'
+        "  bytes_push_i64 out (fib 20)\n"
+        "  bytes_push_u8 out 10\n"
+        "  io_write 1 (bytes_ptr out) (bytes_len out)\n"
+        "  return 0\n"
+        "end\n"
+    )
+    fib_times = []
+    for _ in range(3):
+        _, dt = run([str(s3), "build", "--native", str(fib_src), "-o", str(fib_exe)])
+        fib_times.append(dt * 1000.0)
+    fib_sz = fib_exe.stat().st_size
+    assert fib_sz < 32_768, f"expected compact <32KB fib20 binary, got {fib_sz} B"
+    assert min(fib_times) < 10.0, f"expected <10ms native compile, got {fib_times}"
+    run(["codesign", "-v", str(fib_exe)])
+    p_fib, _ = run([str(fib_exe)])
+    assert p_fib.stdout == b"fib(20)=6765\n", f"unexpected fib20 stdout: {p_fib.stdout!r}"
+    print(
+        f"  PASS  Proof 1 (fib(20) recursive): {fib_sz:,} B in {min(fib_times):.2f} ms, "
+        f"codesign -v OK, stdout='fib(20)=6765'"
+    )
+
+    # Proof 2: Real pure-UltraLang crypto `std/blake3.ultra` compiled with ZERO `cc`!
+    b3_src = tmp / "native_blake3.ultra"
+    b3_exe = tmp / "native_blake3_exe"
+    b3_cc_exe = tmp / "cc_blake3_exe"
+    b3_src.write_text(
+        "use std/blake3\n"
+        "io main ()\n"
+        "  out = bytes_new 256\n"
+        "  h0 = blake3_hex 0 0\n"
+        "  bytes_push out (bytes_ptr h0) (bytes_len h0)\n"
+        "  bytes_push_u8 out 10\n"
+        "  abc = bytes_new 8\n"
+        '  bytes_push abc "abc"\n'
+        "  h1 = blake3_bytes_hex abc\n"
+        "  bytes_push out (bytes_ptr h1) (bytes_len h1)\n"
+        "  bytes_push_u8 out 10\n"
+        "  buf = bytes_new 1025\n"
+        "  for i in 0..1025\n"
+        "    bytes_push_u8 buf (((i * 251) + 17) & 255)\n"
+        "  end\n"
+        "  h2 = blake3_hex (bytes_ptr buf) 1025\n"
+        "  bytes_push out (bytes_ptr h2) (bytes_len h2)\n"
+        "  bytes_push_u8 out 10\n"
+        "  io_write 1 (bytes_ptr out) (bytes_len out)\n"
+        "  return 0\n"
+        "end\n"
+    )
+    b3_times = []
+    for _ in range(3):
+        _, dt = run([str(s3), "build", "--native", str(b3_src), "-o", str(b3_exe), "--std-dir", str(STD_DIR)])
+        b3_times.append(dt * 1000.0)
+    b3_sz = b3_exe.stat().st_size
+    assert b3_sz <= 32_768, f"expected <=32KB zero-cc std/blake3 binary, got {b3_sz} B"
+    assert min(b3_times) < 10.0, f"expected <10ms native std/blake3 compile, got {b3_times}"
+    run(["codesign", "-v", str(b3_exe)])
+    p_b3, _ = run([str(b3_exe)])
+    b3_lines = p_b3.stdout.decode().splitlines()
+    assert len(b3_lines) == 3, b3_lines
+    assert b3_lines[0] == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", b3_lines[0]
+    assert b3_lines[1] == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85", b3_lines[1]
+    assert b3_lines[2] == "baf25a63fda4c436b4473e5251b1184067dbdf7093a77454b98eb524e42aee60", b3_lines[2]
+
+    # Proof 3: Compare speed & size against C99 `cc` backend AND verify exact parity!
+    _, dt_cc = run([str(s3), "build", str(b3_src), "-o", str(b3_cc_exe), "--std-dir", str(STD_DIR)])
+    p_b3_cc, _ = run([str(b3_cc_exe)])
+    assert p_b3.stdout == p_b3_cc.stdout, "native ARM64 vs C99 std/blake3 output diverged!"
+    cc_sz = b3_cc_exe.stat().st_size
+    cc_ms = dt_cc * 1000.0
+    nat_ms = min(b3_times)
+    print(
+        f"  PASS  Proof 2 (std/blake3 zero-cc): {b3_sz:,} B in {nat_ms:.2f} ms, "
+        f"codesign -v OK, 3/3 hashes exact ('' + 'abc' + 1025B multi-chunk)"
+    )
+    print(
+        f"  PASS  Proof 3 (benchmark): --native {nat_ms:.2f} ms ({b3_sz:,} B) vs "
+        f"cc {cc_ms:.1f} ms ({cc_sz:,} B) -> {cc_ms/nat_ms:.1f}x faster, {cc_sz/b3_sz:.1f}x smaller!"
+    )
+
+
 def main():
     host_ultra = resolve_host_ultra()
     print(f"Host ultra: {host_ultra}")
@@ -604,8 +705,9 @@ def main():
         test_stage3_std_modules(s3, tmp)
         test_stage3_ultrac_test_runner(s3, tmp)
         test_stage3_builtins_and_flagship_ultrawc(s3, tmp)
+        test_stage3_zero_cc_native_arm64(s3, tmp)
 
-    print("\nALL 3-STAGE SELF-COMPILATION, 14/14 STDLIB, 51/51 TESTS & FLAGSHIP ULTRAWC CHECKS PASSED!")
+    print("\nALL 3-STAGE SELF-COMPILATION, 14/14 STDLIB, 51/51 TESTS, ULTRAWC & ZERO-CC NATIVE ARM64 CHECKS PASSED!")
 
 
 if __name__ == "__main__":

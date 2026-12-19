@@ -614,6 +614,7 @@ fn stage2_to_stage3_true_self_hosting_fixed_point() {
     let pid = std::process::id();
     let blake3_src = include_str!("../../../std/blake3.ultra");
     let arm64_src = include_str!("../../../std/arm64.ultra");
+    let macho_src = include_str!("../../../std/macho.ultra");
     let ultra_src = include_str!("../../../std/ultra.ultra");
 
     // Self-contained compiler CLI entry point:
@@ -658,11 +659,18 @@ end
 "#;
 
     let mut compiler_src = String::with_capacity(
-        blake3_src.len() + arm64_src.len() + ultra_src.len() + cli_main.len() + 16,
+        blake3_src.len()
+            + arm64_src.len()
+            + macho_src.len()
+            + ultra_src.len()
+            + cli_main.len()
+            + 24,
     );
     compiler_src.push_str(blake3_src);
     compiler_src.push('\n');
     compiler_src.push_str(arm64_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(macho_src);
     compiler_src.push('\n');
     compiler_src.push_str(ultra_src);
     compiler_src.push('\n');
@@ -996,4 +1004,344 @@ end
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "flagship_ok\n");
     assert_eq!(String::from_utf8_lossy(&run.stderr), "stderr_ok");
+}
+
+/// Runs the compiled `std/ultra.ultra` compiler using its TRUE ZERO-`cc`, ZERO-`ld`,
+/// ZERO-`codesign` native ARM64 Mach-O backend (`ultra_build_native_arm64`).
+/// Returns `(out_exe_path, in_process_compile_ns)`.
+fn self_compile_native_arm64(target_src: &str, tag: &str) -> (std::path::PathBuf, u64) {
+    let pid = std::process::id();
+    let driver_exe = std::env::temp_dir().join(format!("ultra_native_driver_{tag}_{pid}"));
+    let src_file = std::env::temp_dir().join(format!("ultra_native_src_{tag}_{pid}.ultra"));
+    let out_exe = std::env::temp_dir().join(format!("ultra_native_out_{tag}_{pid}"));
+
+    std::fs::write(&src_file, target_src).expect("write native target source");
+
+    let driver_src = r#"
+use std/ultra
+
+io main ()
+  argc = arg_count
+  if argc < 2
+    io_write 2 "usage: driver <src.ultra> <out_exe>\n"
+    exit 2
+  end
+  src = file_read (arg_ptr 0) (arg_len 0)
+  if src == 0 || (bytes_len src) == 0
+    io_write 2 "failed to read source file\n"
+    exit 3
+  end
+  t0 = clock_ns
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr src) (bytes_len src)) != 1
+    io_write 2 "ultra_compile error: "
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    exit 4
+  end
+  exe = ultra_emit_native_arm64 u
+  t1 = clock_ns
+  if (bytes_len exe) <= 0
+    io_write 2 "ultra_emit_native_arm64 failed\n"
+    exit 5
+  end
+  if (ultra_build_native_arm64 u (arg_ptr 1) (arg_len 1)) != 1
+    io_write 2 "ultra_build_native_arm64 failed\n"
+    exit 6
+  end
+  rep = bytes_new 32
+  bytes_push_i64 rep (t1 - t0)
+  bytes_push_u8 rep 10
+  io_write 1 (bytes_ptr rep) (bytes_len rep)
+  return 0
+end
+"#;
+
+    let module = ultra_ir::parse_module(driver_src).expect("parse native arm64 driver");
+    let checked = ultra_check::check_module(module).expect("check native arm64 driver");
+    build_aot_executable(&checked, &[], &driver_exe).expect("build native arm64 driver AOT");
+
+    let run = Command::new(&driver_exe)
+        .arg(&src_file)
+        .arg(&out_exe)
+        .output()
+        .expect("run native arm64 driver");
+    let _ = std::fs::remove_file(&driver_exe);
+    let _ = std::fs::remove_file(&src_file);
+    assert!(
+        run.status.success(),
+        "ultra_build_native_arm64 failed for `{tag}` (exit {:?}):\nstderr: {}\nstdout: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr),
+        String::from_utf8_lossy(&run.stdout),
+    );
+    let ns: u64 = String::from_utf8_lossy(&run.stdout)
+        .trim()
+        .parse()
+        .expect("parse compile ns");
+    (out_exe, ns)
+}
+
+#[test]
+fn stage2_zero_cc_native_arm64_multi_fn_structs_bytes_vec_and_syscalls() {
+    let prog_src = r#"
+state NativeState
+reg acc 0..100000 10
+
+const PRIMES = [2, 3, 5, 7, 11, 13]
+
+struct Node
+  a: i64
+  b: i64
+end
+
+fn fib (n:i64) -> i64
+  if n <= 1
+    return n
+  end
+  return (fib (n - 1)) + (fib (n - 2))
+end
+
+# Forward-call + >8 AAPCS64 stack arguments (10 params!)
+io call_forward ()
+  return sum10 1 2 3 4 5 6 7 8 9 10
+end
+
+io sum10 (x0, x1, x2, x3, x4, x5, x6, x7, x8, x9)
+  return x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9
+end
+
+io classify (v)
+  r = 0
+  match v
+    1 => r = 100
+    2 => r = 200
+    _ => r = 300
+  end
+  return r
+end
+
+io bump_acc (d)
+  acc += d
+  return acc
+end
+
+io main ()
+  # Multi-function recursion, forward call, 10-arg stack call, match, state/reg
+  assert_eq (fib 20) 6765
+  assert_eq (call_forward) 55
+  assert_eq (classify 2) 200
+  assert_eq (classify 9) 300
+  assert_eq (bump_acc 32) 42
+
+  # Arithmetic, bitwise, shifts, min/max/abs/neg/not, div/mod
+  assert_eq ((100 / 7) * 7 + (100 % 7)) 100
+  assert_eq (min 9 3) 3
+  assert_eq (max -5 7) 7
+  assert_eq (abs -99) 99
+  assert_eq (((0xF0 & 0x3C) | 0x01) ^ 0x10) 0x21
+  assert_eq ((1 << 10) >> 3) 128
+
+  # Loops with break & continue
+  s = 0
+  for i in 0..20
+    if (i & 1) != 0
+      continue
+    end
+    if i > 10
+      break
+    end
+    s += i
+  end
+  assert_eq s 30
+
+  # Const array & bare pointer
+  assert_eq (const_len PRIMES) 6
+  assert_eq (const_get PRIMES 4) 11
+  assert_eq (const_get PRIMES 99) 0
+  assert_eq (ptr_read_i64 PRIMES 40) 13
+
+  # Structs + buf_alloc + ptr_read/write
+  nd = alloc Node
+  nd.a = 19
+  nd.b = 23
+  assert_eq (nd.a + nd.b) 42
+
+  raw = buf_alloc 64
+  mem_set raw 0x5A 8
+  assert_eq (buf_get_u8 raw 5) 0x5A
+  buf_set_i32 raw 8 0x12345678
+  buf_set_i64 raw 16 0x1122334455667788
+  assert_eq (buf_get_u32 raw 8) 0x12345678
+  assert_eq (buf_get_i64 raw 16) 0x1122334455667788
+  ptr_write_i32 raw 24 -77
+  assert_eq (ptr_read_i32 raw 24) -77
+
+  # Vec with auto-growth & sort
+  v = vec_new 4
+  for k in 0..20
+    vec_push v (20 - k)
+  end
+  assert_eq (vec_len v) 20
+  vec_sort v
+  assert_eq v[0] 1
+  assert_eq v[19] 20
+
+  # Bytes with auto-growth, bytes_push_i64, mem_eq, str_eq, parse_i64
+  out = bytes_new 16
+  bytes_push out "fib(20)="
+  bytes_push_i64 out (fib 20)
+  bytes_push out "|neg="
+  bytes_push_i64 out -42
+  bytes_push out "|arg="
+  if arg_count >= 1
+    bytes_push out (arg_ptr 0) (arg_len 0)
+  end
+  bytes_push_u8 out 10
+  assert_eq (parse_i64 "  -1337" 7) -1337
+  assert (str_eq (bytes_ptr out) (bytes_len out) "fib(20)=6765|neg=-42|arg=zero-cc\n")
+  io_write_err "err_ok"
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  return 0
+end
+"#;
+
+    let (exe, compile_ns) = self_compile_native_arm64(prog_src, "multi_fn");
+    let sz = std::fs::metadata(&exe).expect("stat native exe").len();
+    assert!(
+        sz < 32_768,
+        "native ARM64 binary should be compact (< 32 KB), got {sz} B"
+    );
+    assert!(
+        compile_ns < 20_000_000,
+        "in-process native ARM64 compile took {compile_ns} ns"
+    );
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let cs = Command::new("codesign")
+            .args(["-v", exe.to_str().unwrap()])
+            .output()
+            .expect("run codesign -v");
+        assert!(
+            cs.status.success(),
+            "codesign -v failed on zero-cc binary: {}",
+            String::from_utf8_lossy(&cs.stderr)
+        );
+
+        let run = Command::new(&exe)
+            .arg("zero-cc")
+            .output()
+            .expect("run zero-cc multi_fn binary");
+        assert!(
+            run.status.success(),
+            "zero-cc multi_fn failed (exit {:?}): stderr={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "fib(20)=6765|neg=-42|arg=zero-cc\n"
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stderr), "err_ok");
+    }
+
+    let _ = std::fs::remove_file(&exe);
+}
+
+#[test]
+fn stage2_zero_cc_native_arm64_std_blake3_bit_for_bit_parity() {
+    let blake3_src = include_str!("../../../std/blake3.ultra");
+    let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
+    let lens = [0usize, 64, 1024, 1025, 5000];
+
+    let mut full_src = String::with_capacity(blake3_src.len() + 2048);
+    full_src.push_str(blake3_src);
+    full_src.push_str("\nio main ()\n");
+    full_src.push_str("  out = bytes_new 1024\n");
+    full_src.push_str("  h0 = blake3_hex 0 0\n");
+    full_src.push_str("  bytes_push out (bytes_ptr h0) (bytes_len h0)\n");
+    full_src.push_str("  bytes_push_u8 out 10\n");
+    full_src.push_str("  abc = bytes_new 8\n");
+    full_src.push_str("  bytes_push abc \"abc\"\n");
+    full_src.push_str("  h1 = blake3_bytes_hex abc\n");
+    full_src.push_str("  bytes_push out (bytes_ptr h1) (bytes_len h1)\n");
+    full_src.push_str("  bytes_push_u8 out 10\n");
+    full_src.push_str("  buf = bytes_new 5016\n");
+    let _ = writeln!(full_src, "  bytes_push_u8 buf {}", ir_ver[0]);
+    let _ = writeln!(full_src, "  bytes_push_u8 buf {}", ir_ver[1]);
+    full_src.push_str("  bytes_push buf \"mod\"\n");
+    full_src.push_str("  bytes_push_u8 buf 0\n");
+    full_src.push_str("  for i in 0..5000\n");
+    full_src.push_str("    bytes_push_u8 buf (((i * 251) + 17) & 255)\n");
+    full_src.push_str("  end\n");
+    full_src.push_str("  p = bytes_ptr buf\n");
+    for &n in &lens {
+        let total = 6 + n;
+        let _ = writeln!(full_src, "  hn = blake3_hex p {total}");
+        full_src.push_str("  bytes_push out (bytes_ptr hn) (bytes_len hn)\n");
+        full_src.push_str("  bytes_push_u8 out 10\n");
+    }
+    full_src.push_str("  io_write 1 (bytes_ptr out) (bytes_len out)\n");
+    full_src.push_str("  return 0\nend\n");
+
+    let (exe, compile_ns) = self_compile_native_arm64(&full_src, "blake3");
+    let sz = std::fs::metadata(&exe).expect("stat native blake3 exe").len();
+    assert!(
+        sz <= 40_000,
+        "native ARM64 std/blake3 binary should be <= 40 KB (~16-33 KB), got {sz} B"
+    );
+    assert!(
+        compile_ns < 20_000_000,
+        "in-process native ARM64 std/blake3 compile took {compile_ns} ns"
+    );
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let cs = Command::new("codesign")
+            .args(["-v", exe.to_str().unwrap()])
+            .output()
+            .expect("run codesign -v on blake3");
+        assert!(
+            cs.status.success(),
+            "codesign -v failed on zero-cc std/blake3 binary: {}",
+            String::from_utf8_lossy(&cs.stderr)
+        );
+
+        let run = Command::new(&exe)
+            .output()
+            .expect("run zero-cc std/blake3 binary");
+        assert!(
+            run.status.success(),
+            "zero-cc std/blake3 failed (exit {:?}): {}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let got = String::from_utf8(run.stdout).expect("utf8 stdout");
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines.len(), 2 + lens.len(), "unexpected output:\n{got}");
+        assert_eq!(
+            lines[0],
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            "zero-cc std/blake3 empty vector mismatch"
+        );
+        assert_eq!(
+            lines[1],
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+            "zero-cc std/blake3 'abc' vector mismatch"
+        );
+        let data: Vec<u8> = (0..5000usize)
+            .map(|i| ((i * 251 + 17) & 255) as u8)
+            .collect();
+        for (&n, &got_hex) in lens.iter().zip(lines[2..].iter()) {
+            let exp_hex = ultra_ir::ContentHash::hash_bytes("mod", &data[..n]).full_hex();
+            assert_eq!(
+                got_hex, exp_hex,
+                "zero-cc std/blake3 mismatch at payload length {n}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_file(&exe);
 }
