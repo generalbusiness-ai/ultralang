@@ -4343,10 +4343,24 @@ impl AotIoCtx<'_, '_> {
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::MemSet { dst, byte, len } => {
-                    let vd = self.eval_arg(dst);
-                    let vb = self.eval_arg(byte);
-                    let vl = self.eval_arg(len);
-                    self.b.ins().call(self.rt_refs.mem_set, &[vd, vb, vl]);
+                    if let IoArg::Lit(n) = *len {
+                        if n <= 0 {
+                            // `len <= 0` is a guaranteed no-op matching `__ultra_mem_set`.
+                        } else if n <= 32 {
+                            let vd = self.eval_arg(dst);
+                            self.emit_mem_set_const_inline(vd, byte, n as usize);
+                        } else {
+                            let vd = self.eval_arg(dst);
+                            let vb = self.eval_arg(byte);
+                            let vl = self.b.ins().iconst(types::I64, n);
+                            self.b.ins().call(self.rt_refs.mem_set, &[vd, vb, vl]);
+                        }
+                    } else {
+                        let vd = self.eval_arg(dst);
+                        let vb = self.eval_arg(byte);
+                        let vl = self.eval_arg(len);
+                        self.b.ins().call(self.rt_refs.mem_set, &[vd, vb, vl]);
+                    }
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::BytesPush { buf, ptr, len } => {
@@ -5775,18 +5789,22 @@ impl AotIoCtx<'_, '_> {
                 Ok(self.b.ins().iconst(types::I64, len as i64))
             }
             IoExpr::MemEq { a, b, len } => {
-                if let IoArg::Lit(n) = len
-                    && matches!(n, 0 | 1 | 2 | 4 | 8)
-                {
-                    let va = self.eval_arg(a);
-                    let vb = self.eval_arg(b);
-                    return Ok(self.emit_mem_eq_const_inline(va, vb, *n));
+                if let IoArg::Lit(n) = *len {
+                    if n <= 16 {
+                        return Ok(self.emit_mem_eq_const_inline(a, b, n));
+                    }
+                    if n > 64 {
+                        let va = self.eval_arg(a);
+                        let vb = self.eval_arg(b);
+                        let vl = self.b.ins().iconst(types::I64, n);
+                        let inst = self.b.ins().call(self.rt_refs.mem_eq, &[va, vb, vl]);
+                        return Ok(self.b.inst_results(inst)[0]);
+                    }
                 }
                 let va = self.eval_arg(a);
                 let vb = self.eval_arg(b);
                 let vl = self.eval_arg(len);
-                let inst = self.b.ins().call(self.rt_refs.mem_eq, &[va, vb, vl]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_mem_eq_inline(va, vb, vl))
             }
             IoExpr::MemFind {
                 hay,
@@ -6269,19 +6287,14 @@ impl AotIoCtx<'_, '_> {
                 let val = self.eval_arg(alen);
                 let vb = self.eval_arg(b);
                 let vbl = self.eval_arg(blen);
-                let inst = self.b.ins().call(self.rt_refs.mem_cmp, &[va, val, vb, vbl]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_mem_cmp_inline(va, val, vb, vbl))
             }
             IoExpr::MemCmpCi { a, alen, b, blen } => {
                 let va = self.eval_arg(a);
                 let val = self.eval_arg(alen);
                 let vb = self.eval_arg(b);
                 let vbl = self.eval_arg(blen);
-                let inst = self
-                    .b
-                    .ins()
-                    .call(self.rt_refs.mem_cmp_ci, &[va, val, vb, vbl]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_mem_cmp_ci_inline(va, val, vb, vbl))
             }
             IoExpr::VecNew { cap } => {
                 let vc = self.eval_arg(cap);
@@ -6953,22 +6966,257 @@ impl AotIoCtx<'_, '_> {
         self.b.seal_block(join);
     }
 
-    /// Inline `mem_eq(a, b, const_len)` for small constant lengths 0, 1, 2, 4, 8 (1 load+cmp, zero C call).
-    fn emit_mem_eq_const_inline(&mut self, a: ClVal, b: ClVal, len: i64) -> ClVal {
-        if len == 0 {
+    /// Inline `mem_eq(a, b, const_len)` for small constant lengths `<= 16` (1–2 unaligned loads,
+    /// immediate constants for `IoArg::Str` literals, zero C call, zero loop).
+    fn emit_mem_eq_const_inline(&mut self, a: &IoArg, b: &IoArg, len: i64) -> ClVal {
+        if len <= 0 {
             return self.b.ins().iconst(types::I64, 1);
+        }
+        let n = len as usize;
+        let a_bytes = match a {
+            IoArg::Str(s) if s.len() >= n => Some(&s.as_bytes()[..n]),
+            _ => None,
+        };
+        let b_bytes = match b {
+            IoArg::Str(s) if s.len() >= n => Some(&s.as_bytes()[..n]),
+            _ => None,
+        };
+        if let (Some(sa), Some(sb)) = (a_bytes, b_bytes) {
+            return self.b.ins().iconst(types::I64, i64::from(sa == sb));
         }
         let mf = MemFlagsData::new();
         let zero = self.b.ins().iconst(types::I64, 0);
-        let a_ok = self.b.ins().icmp(IntCC::NotEqual, a, zero);
-        let b_ok = self.b.ins().icmp(IntCC::NotEqual, b, zero);
-        let both_ok = self.b.ins().band(a_ok, b_ok);
-        let cmp_blk = self.b.create_block();
-        let join = self.b.create_block();
+        let cmp_blk = self.new_block();
+        let join = self.new_block();
         self.b.append_block_param(join, types::I64);
-        self.b.ins().brif(both_ok, cmp_blk, &[], join, &[zero.into()]);
+
+        // If one side is a string literal of length >= n, compare directly against immediate
+        // constants with only a single null check on the runtime pointer.
+        if let Some((rt_arg, bytes)) = match (a_bytes, b_bytes) {
+            (Some(bytes), None) => Some((b, bytes)),
+            (None, Some(bytes)) => Some((a, bytes)),
+            _ => None,
+        } {
+            let vp = self.eval_arg(rt_arg);
+            let ok = self.b.ins().icmp(IntCC::NotEqual, vp, zero);
+            self.b.ins().brif(ok, cmp_blk, &[], join, &[zero.into()]);
+            self.b.switch_to_block(cmp_blk);
+            self.b.seal_block(cmp_blk);
+            let p = if self.ptr_ty == types::I64 {
+                vp
+            } else {
+                self.b.ins().ireduce(self.ptr_ty, vp)
+            };
+            let eq = match n {
+                1 => {
+                    let v = self.b.ins().uload8(types::I64, mf, p, 0);
+                    let c = self.b.ins().iconst(types::I64, i64::from(bytes[0]));
+                    self.b.ins().icmp(IntCC::Equal, v, c)
+                }
+                2 => {
+                    let v = self.b.ins().uload16(types::I64, mf, p, 0);
+                    let c = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, i64::from(u16::from_ne_bytes([bytes[0], bytes[1]])));
+                    self.b.ins().icmp(IntCC::Equal, v, c)
+                }
+                3 => {
+                    let v0 = self.b.ins().uload16(types::I64, mf, p, 0);
+                    let v1 = self.b.ins().uload8(types::I64, mf, p, 2);
+                    let c0 = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, i64::from(u16::from_ne_bytes([bytes[0], bytes[1]])));
+                    let c1 = self.b.ins().iconst(types::I64, i64::from(bytes[2]));
+                    let d0 = self.b.ins().bxor(v0, c0);
+                    let d1 = self.b.ins().bxor(v1, c1);
+                    let d = self.b.ins().bor(d0, d1);
+                    self.b.ins().icmp(IntCC::Equal, d, zero)
+                }
+                4 => {
+                    let v = self.b.ins().uload32(mf, p, 0);
+                    let w = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let c = self.b.ins().iconst(types::I64, i64::from(w));
+                    self.b.ins().icmp(IntCC::Equal, v, c)
+                }
+                5..=7 => {
+                    let off = (n - 4) as i32;
+                    let v0 = self.b.ins().uload32(mf, p, 0);
+                    let v1 = self.b.ins().uload32(mf, p, off);
+                    let w0 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let w1 = u32::from_ne_bytes([
+                        bytes[n - 4],
+                        bytes[n - 3],
+                        bytes[n - 2],
+                        bytes[n - 1],
+                    ]);
+                    let c0 = self.b.ins().iconst(types::I64, i64::from(w0));
+                    let c1 = self.b.ins().iconst(types::I64, i64::from(w1));
+                    let d0 = self.b.ins().bxor(v0, c0);
+                    let d1 = self.b.ins().bxor(v1, c1);
+                    let d = self.b.ins().bor(d0, d1);
+                    self.b.ins().icmp(IntCC::Equal, d, zero)
+                }
+                8 => {
+                    let v = self.b.ins().load(types::I64, mf, p, 0);
+                    let w = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+                    let c = self.b.ins().iconst(types::I64, w as i64);
+                    self.b.ins().icmp(IntCC::Equal, v, c)
+                }
+                9..=16 => {
+                    let off = (n - 8) as i32;
+                    let v0 = self.b.ins().load(types::I64, mf, p, 0);
+                    let v1 = self.b.ins().load(types::I64, mf, p, off);
+                    let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+                    let w1 = u64::from_ne_bytes(bytes[n - 8..n].try_into().unwrap());
+                    let c0 = self.b.ins().iconst(types::I64, w0 as i64);
+                    let c1 = self.b.ins().iconst(types::I64, w1 as i64);
+                    let d0 = self.b.ins().bxor(v0, c0);
+                    let d1 = self.b.ins().bxor(v1, c1);
+                    let d = self.b.ins().bor(d0, d1);
+                    self.b.ins().icmp(IntCC::Equal, d, zero)
+                }
+                _ => unreachable!(),
+            };
+            let res = self.b.ins().uextend(types::I64, eq);
+            self.b.ins().jump(join, &[res.into()]);
+            self.b.switch_to_block(join);
+            self.b.seal_block(join);
+            return self.b.block_params(join)[0];
+        }
+
+        let va = self.eval_arg(a);
+        let vb = self.eval_arg(b);
+        let a_ok = self.b.ins().icmp(IntCC::NotEqual, va, zero);
+        let b_ok = self.b.ins().icmp(IntCC::NotEqual, vb, zero);
+        let both_ok = self.b.ins().band(a_ok, b_ok);
+        self.b
+            .ins()
+            .brif(both_ok, cmp_blk, &[], join, &[zero.into()]);
         self.b.switch_to_block(cmp_blk);
         self.b.seal_block(cmp_blk);
+        let ap = if self.ptr_ty == types::I64 {
+            va
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, va)
+        };
+        let bp = if self.ptr_ty == types::I64 {
+            vb
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, vb)
+        };
+        let eq = match n {
+            1 => {
+                let x = self.b.ins().load(types::I8, mf, ap, 0);
+                let y = self.b.ins().load(types::I8, mf, bp, 0);
+                self.b.ins().icmp(IntCC::Equal, x, y)
+            }
+            2 => {
+                let x = self.b.ins().load(types::I16, mf, ap, 0);
+                let y = self.b.ins().load(types::I16, mf, bp, 0);
+                self.b.ins().icmp(IntCC::Equal, x, y)
+            }
+            3 => {
+                let x0 = self.b.ins().uload16(types::I64, mf, ap, 0);
+                let y0 = self.b.ins().uload16(types::I64, mf, bp, 0);
+                let x1 = self.b.ins().uload8(types::I64, mf, ap, 2);
+                let y1 = self.b.ins().uload8(types::I64, mf, bp, 2);
+                let d0 = self.b.ins().bxor(x0, y0);
+                let d1 = self.b.ins().bxor(x1, y1);
+                let d = self.b.ins().bor(d0, d1);
+                self.b.ins().icmp(IntCC::Equal, d, zero)
+            }
+            4 => {
+                let x = self.b.ins().load(types::I32, mf, ap, 0);
+                let y = self.b.ins().load(types::I32, mf, bp, 0);
+                self.b.ins().icmp(IntCC::Equal, x, y)
+            }
+            5..=7 => {
+                let off = (n - 4) as i32;
+                let x0 = self.b.ins().uload32(mf, ap, 0);
+                let y0 = self.b.ins().uload32(mf, bp, 0);
+                let x1 = self.b.ins().uload32(mf, ap, off);
+                let y1 = self.b.ins().uload32(mf, bp, off);
+                let d0 = self.b.ins().bxor(x0, y0);
+                let d1 = self.b.ins().bxor(x1, y1);
+                let d = self.b.ins().bor(d0, d1);
+                self.b.ins().icmp(IntCC::Equal, d, zero)
+            }
+            8 => {
+                let x = self.b.ins().load(types::I64, mf, ap, 0);
+                let y = self.b.ins().load(types::I64, mf, bp, 0);
+                self.b.ins().icmp(IntCC::Equal, x, y)
+            }
+            9..=16 => {
+                let off = (n - 8) as i32;
+                let x0 = self.b.ins().load(types::I64, mf, ap, 0);
+                let y0 = self.b.ins().load(types::I64, mf, bp, 0);
+                let x1 = self.b.ins().load(types::I64, mf, ap, off);
+                let y1 = self.b.ins().load(types::I64, mf, bp, off);
+                let d0 = self.b.ins().bxor(x0, y0);
+                let d1 = self.b.ins().bxor(x1, y1);
+                let d = self.b.ins().bor(d0, d1);
+                self.b.ins().icmp(IntCC::Equal, d, zero)
+            }
+            _ => unreachable!(),
+        };
+        let res = self.b.ins().uextend(types::I64, eq);
+        self.b.ins().jump(join, &[res.into()]);
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Inline dynamic `mem_eq(a, b, len)` fast path matching `__ultra_mem_eq` bit-for-bit:
+    /// - `len <= 0 -> 1`, `a == 0 || b == 0 -> 0`, `a == b -> 1`
+    /// - 1-byte mismatch early-exit (`*(u8*)a != *(u8*)b -> 0`)
+    /// - `len <= 64`: 8-byte `u64` word loop + overlapping tail `u64` (for `8..=64`), or
+    ///   branchless overlapping `u32`/`u16` (for `1..=7`)
+    /// - `len > 64`: cold fallback to `__ultra_mem_eq` (SIMD `memcmp`).
+    fn emit_mem_eq_inline(&mut self, a: ClVal, b: ClVal, len: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let one = self.b.ins().iconst(types::I64, 1);
+
+        let cold_edge_blk = self.b.create_block();
+        self.b.set_cold_block(cold_edge_blk);
+        let chk_b0 = self.new_block();
+        let chk_same = self.new_block();
+        let chk_len = self.new_block();
+        let chk_ge8 = self.new_block();
+        let ge8_blk = self.new_block();
+        let loop_hdr = self.new_block();
+        let loop_next = self.new_block();
+        let tail8 = self.new_block();
+        let lt8_blk = self.new_block();
+        let ge4_blk = self.new_block();
+        let lt4_blk = self.new_block();
+        let ge2_blk = self.new_block();
+        let cold_blk = self.b.create_block();
+        self.b.set_cold_block(cold_blk);
+        let join = self.new_block();
+
+        self.b.append_block_param(loop_hdr, self.ptr_ty);
+        self.b.append_block_param(join, types::I64);
+
+        let le0 = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, len, zero);
+        let a_z = self.b.ins().icmp(IntCC::Equal, a, zero);
+        let b_z = self.b.ins().icmp(IntCC::Equal, b, zero);
+        let any_z = self.b.ins().bor(a_z, b_z);
+        let edge = self.b.ins().bor(le0, any_z);
+        self.b
+            .ins()
+            .brif(edge, cold_edge_blk, &[], chk_b0, &[]);
+
+        self.b.switch_to_block(cold_edge_blk);
+        self.b.seal_block(cold_edge_blk);
+        let edge_res = self.b.ins().select(le0, one, zero);
+        self.b.ins().jump(join, &[edge_res.into()]);
+
+        // chk_b0: len >= 1, a != 0, b != 0. 1-byte mismatch early-exit.
+        self.b.switch_to_block(chk_b0);
+        self.b.seal_block(chk_b0);
         let ap = if self.ptr_ty == types::I64 {
             a
         } else {
@@ -6979,20 +7227,751 @@ impl AotIoCtx<'_, '_> {
         } else {
             self.b.ins().ireduce(self.ptr_ty, b)
         };
-        let ty = match len {
-            1 => types::I8,
-            2 => types::I16,
-            4 => types::I32,
-            _ => types::I64,
+        let len_p = if self.ptr_ty == types::I64 {
+            len
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, len)
         };
-        let va = self.b.ins().load(ty, mf, ap, 0);
-        let vb = self.b.ins().load(ty, mf, bp, 0);
-        let eq = self.b.ins().icmp(IntCC::Equal, va, vb);
-        let res = self.b.ins().uextend(types::I64, eq);
-        self.b.ins().jump(join, &[res.into()]);
+        let ba0 = self.b.ins().uload8(types::I64, mf, ap, 0);
+        let bb0 = self.b.ins().uload8(types::I64, mf, bp, 0);
+        let b0_eq = self.b.ins().icmp(IntCC::Equal, ba0, bb0);
+        self.b
+            .ins()
+            .brif(b0_eq, chk_same, &[], join, &[zero.into()]);
+
+        self.b.switch_to_block(chk_same);
+        self.b.seal_block(chk_same);
+        let same = self.b.ins().icmp(IntCC::Equal, a, b);
+        self.b
+            .ins()
+            .brif(same, join, &[one.into()], chk_len, &[]);
+
+        self.b.switch_to_block(chk_len);
+        self.b.seal_block(chk_len);
+        let c64 = self.b.ins().iconst(types::I64, 64);
+        let gt64 = self.b.ins().icmp(IntCC::UnsignedGreaterThan, len, c64);
+        self.b.ins().brif(gt64, cold_blk, &[], chk_ge8, &[]);
+
+        self.b.switch_to_block(chk_ge8);
+        self.b.seal_block(chk_ge8);
+        let c8 = self.b.ins().iconst(types::I64, 8);
+        let ge8 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, len, c8);
+        self.b.ins().brif(ge8, ge8_blk, &[], lt8_blk, &[]);
+
+        // ge8_blk: 8 <= len <= 64. 8-byte u64 loop + overlapping u64 tail at `len - 8`.
+        self.b.switch_to_block(ge8_blk);
+        self.b.seal_block(ge8_blk);
+        let end_off = self.b.ins().iadd_imm_s(len_p, -8);
+        let zero_p = self.b.ins().iconst(self.ptr_ty, 0);
+        self.b.ins().jump(loop_hdr, &[zero_p.into()]);
+
+        self.b.switch_to_block(loop_hdr);
+        let off = self.b.block_params(loop_hdr)[0];
+        let pa = self.b.ins().iadd(ap, off);
+        let pb = self.b.ins().iadd(bp, off);
+        let wa = self.b.ins().load(types::I64, mf, pa, 0);
+        let wb = self.b.ins().load(types::I64, mf, pb, 0);
+        let weq = self.b.ins().icmp(IntCC::Equal, wa, wb);
+        self.b
+            .ins()
+            .brif(weq, loop_next, &[], join, &[zero.into()]);
+
+        self.b.switch_to_block(loop_next);
+        self.b.seal_block(loop_next);
+        let next_off = self.b.ins().iadd_imm_s(off, 8);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, next_off, end_off);
+        self.b
+            .ins()
+            .brif(more, loop_hdr, &[next_off.into()], tail8, &[]);
+        self.b.seal_block(loop_hdr);
+
+        self.b.switch_to_block(tail8);
+        self.b.seal_block(tail8);
+        let pa_t = self.b.ins().iadd(ap, end_off);
+        let pb_t = self.b.ins().iadd(bp, end_off);
+        let wa_t = self.b.ins().load(types::I64, mf, pa_t, 0);
+        let wb_t = self.b.ins().load(types::I64, mf, pb_t, 0);
+        let eq_t = self.b.ins().icmp(IntCC::Equal, wa_t, wb_t);
+        let res_t = self.b.ins().uextend(types::I64, eq_t);
+        self.b.ins().jump(join, &[res_t.into()]);
+
+        // lt8_blk: 1 <= len <= 7 and a[0] == b[0].
+        self.b.switch_to_block(lt8_blk);
+        self.b.seal_block(lt8_blk);
+        let c4 = self.b.ins().iconst(types::I64, 4);
+        let ge4 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, len, c4);
+        self.b.ins().brif(ge4, ge4_blk, &[], lt4_blk, &[]);
+
+        self.b.switch_to_block(ge4_blk);
+        self.b.seal_block(ge4_blk);
+        let wa0 = self.b.ins().uload32(mf, ap, 0);
+        let wb0 = self.b.ins().uload32(mf, bp, 0);
+        let off4 = self.b.ins().iadd_imm_s(len_p, -4);
+        let pa1 = self.b.ins().iadd(ap, off4);
+        let pb1 = self.b.ins().iadd(bp, off4);
+        let wa1 = self.b.ins().uload32(mf, pa1, 0);
+        let wb1 = self.b.ins().uload32(mf, pb1, 0);
+        let d0 = self.b.ins().bxor(wa0, wb0);
+        let d1 = self.b.ins().bxor(wa1, wb1);
+        let d = self.b.ins().bor(d0, d1);
+        let eq4 = self.b.ins().icmp(IntCC::Equal, d, zero);
+        let res4 = self.b.ins().uextend(types::I64, eq4);
+        self.b.ins().jump(join, &[res4.into()]);
+
+        self.b.switch_to_block(lt4_blk);
+        self.b.seal_block(lt4_blk);
+        let c2 = self.b.ins().iconst(types::I64, 2);
+        let ge2 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, len, c2);
+        self.b
+            .ins()
+            .brif(ge2, ge2_blk, &[], join, &[one.into()]);
+
+        self.b.switch_to_block(ge2_blk);
+        self.b.seal_block(ge2_blk);
+        let ha0 = self.b.ins().uload16(types::I64, mf, ap, 0);
+        let hb0 = self.b.ins().uload16(types::I64, mf, bp, 0);
+        let off2 = self.b.ins().iadd_imm_s(len_p, -2);
+        let pa2 = self.b.ins().iadd(ap, off2);
+        let pb2 = self.b.ins().iadd(bp, off2);
+        let ha1 = self.b.ins().uload16(types::I64, mf, pa2, 0);
+        let hb1 = self.b.ins().uload16(types::I64, mf, pb2, 0);
+        let hd0 = self.b.ins().bxor(ha0, hb0);
+        let hd1 = self.b.ins().bxor(ha1, hb1);
+        let hd = self.b.ins().bor(hd0, hd1);
+        let eq2 = self.b.ins().icmp(IntCC::Equal, hd, zero);
+        let res2 = self.b.ins().uextend(types::I64, eq2);
+        self.b.ins().jump(join, &[res2.into()]);
+
+        self.b.switch_to_block(cold_blk);
+        self.b.seal_block(cold_blk);
+        let inst = self.b.ins().call(self.rt_refs.mem_eq, &[a, b, len]);
+        let r_cold = self.b.inst_results(inst)[0];
+        self.b.ins().jump(join, &[r_cold.into()]);
+
         self.b.switch_to_block(join);
         self.b.seal_block(join);
         self.b.block_params(join)[0]
+    }
+
+    /// Inline `mem_cmp(a, alen, b, blen)` fast path matching `__ultra_mem_cmp` bit-for-bit:
+    /// - Branchless NULL/negative length clamping (`la`, `lb`, `m = min(la, lb)`)
+    /// - 1-byte mismatch early-exit (`b1 != b2 -> b1 < b2 ? -1 : 1`)
+    /// - `m <= 64`: 8-byte `u64` loop + overlapping tail `u64` with `bswap` big-endian unsigned
+    ///   compare, or overlapping `u32` (`4..=7`) / byte compare (`1..=3`), then length tie-break
+    /// - `m > 64`: cold fallback to `__ultra_mem_cmp` (SIMD `memcmp`).
+    fn emit_mem_cmp_inline(&mut self, a: ClVal, alen: ClVal, b: ClVal, blen: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+
+        let a_nz = self.b.ins().icmp(IntCC::NotEqual, a, zero);
+        let al_pos = self.b.ins().icmp(IntCC::SignedGreaterThan, alen, zero);
+        let a_ok = self.b.ins().band(a_nz, al_pos);
+        let la = self.b.ins().select(a_ok, alen, zero);
+
+        let b_nz = self.b.ins().icmp(IntCC::NotEqual, b, zero);
+        let bl_pos = self.b.ins().icmp(IntCC::SignedGreaterThan, blen, zero);
+        let b_ok = self.b.ins().band(b_nz, bl_pos);
+        let lb = self.b.ins().select(b_ok, blen, zero);
+
+        let la_lt_lb = self.b.ins().icmp(IntCC::UnsignedLessThan, la, lb);
+        let m = self.b.ins().select(la_lt_lb, la, lb);
+
+        let chk_b0 = self.new_block();
+        let chk_same = self.new_block();
+        let chk_len = self.new_block();
+        let chk_ge8 = self.new_block();
+        let ge8_blk = self.new_block();
+        let loop_hdr = self.new_block();
+        let loop_next = self.new_block();
+        let tail8 = self.new_block();
+        let word_diff_blk = self.new_block();
+        let lt8_blk = self.new_block();
+        let ge4_blk = self.new_block();
+        let ge4_second = self.new_block();
+        let u32_diff_blk = self.new_block();
+        let lt4_blk = self.new_block();
+        let b1_blk = self.new_block();
+        let b2_chk_blk = self.new_block();
+        let b2_blk = self.new_block();
+        let diff_ret_blk = self.new_block();
+        let len_tie_blk = self.new_block();
+        let cold_blk = self.b.create_block();
+        self.b.set_cold_block(cold_blk);
+        let join = self.new_block();
+
+        self.b.append_block_param(loop_hdr, self.ptr_ty);
+        self.b.append_block_param(word_diff_blk, types::I64);
+        self.b.append_block_param(word_diff_blk, types::I64);
+        self.b.append_block_param(u32_diff_blk, types::I32);
+        self.b.append_block_param(u32_diff_blk, types::I32);
+        self.b.append_block_param(diff_ret_blk, types::I64);
+        self.b.append_block_param(diff_ret_blk, types::I64);
+        self.b.append_block_param(join, types::I64);
+
+        let m_eq0 = self.b.ins().icmp(IntCC::Equal, m, zero);
+        self.b.ins().brif(m_eq0, len_tie_blk, &[], chk_b0, &[]);
+
+        // chk_b0: m >= 1 (so a != 0 and b != 0). 1-byte mismatch early-exit.
+        self.b.switch_to_block(chk_b0);
+        self.b.seal_block(chk_b0);
+        let ap = if self.ptr_ty == types::I64 {
+            a
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, a)
+        };
+        let bp = if self.ptr_ty == types::I64 {
+            b
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, b)
+        };
+        let m_p = if self.ptr_ty == types::I64 {
+            m
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, m)
+        };
+        let ba0 = self.b.ins().uload8(types::I64, mf, ap, 0);
+        let bb0 = self.b.ins().uload8(types::I64, mf, bp, 0);
+        let b0_eq = self.b.ins().icmp(IntCC::Equal, ba0, bb0);
+        self.b
+            .ins()
+            .brif(b0_eq, chk_same, &[], diff_ret_blk, &[ba0.into(), bb0.into()]);
+
+        self.b.switch_to_block(chk_same);
+        self.b.seal_block(chk_same);
+        let same = self.b.ins().icmp(IntCC::Equal, a, b);
+        self.b.ins().brif(same, len_tie_blk, &[], chk_len, &[]);
+
+        self.b.switch_to_block(chk_len);
+        self.b.seal_block(chk_len);
+        let c64 = self.b.ins().iconst(types::I64, 64);
+        let gt64 = self.b.ins().icmp(IntCC::UnsignedGreaterThan, m, c64);
+        self.b.ins().brif(gt64, cold_blk, &[], chk_ge8, &[]);
+
+        self.b.switch_to_block(chk_ge8);
+        self.b.seal_block(chk_ge8);
+        let c8 = self.b.ins().iconst(types::I64, 8);
+        let ge8 = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, m, c8);
+        self.b.ins().brif(ge8, ge8_blk, &[], lt8_blk, &[]);
+
+        // ge8_blk: 8 <= m <= 64. 8-byte u64 loop + overlapping u64 tail at `m - 8`.
+        self.b.switch_to_block(ge8_blk);
+        self.b.seal_block(ge8_blk);
+        let end_off = self.b.ins().iadd_imm_s(m_p, -8);
+        let zero_p = self.b.ins().iconst(self.ptr_ty, 0);
+        self.b.ins().jump(loop_hdr, &[zero_p.into()]);
+
+        self.b.switch_to_block(loop_hdr);
+        let off = self.b.block_params(loop_hdr)[0];
+        let pa = self.b.ins().iadd(ap, off);
+        let pb = self.b.ins().iadd(bp, off);
+        let wa = self.b.ins().load(types::I64, mf, pa, 0);
+        let wb = self.b.ins().load(types::I64, mf, pb, 0);
+        let weq = self.b.ins().icmp(IntCC::Equal, wa, wb);
+        self.b
+            .ins()
+            .brif(weq, loop_next, &[], word_diff_blk, &[wa.into(), wb.into()]);
+
+        self.b.switch_to_block(loop_next);
+        self.b.seal_block(loop_next);
+        let next_off = self.b.ins().iadd_imm_s(off, 8);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, next_off, end_off);
+        self.b
+            .ins()
+            .brif(more, loop_hdr, &[next_off.into()], tail8, &[]);
+        self.b.seal_block(loop_hdr);
+
+        self.b.switch_to_block(tail8);
+        self.b.seal_block(tail8);
+        let pa_t = self.b.ins().iadd(ap, end_off);
+        let pb_t = self.b.ins().iadd(bp, end_off);
+        let wa_t = self.b.ins().load(types::I64, mf, pa_t, 0);
+        let wb_t = self.b.ins().load(types::I64, mf, pb_t, 0);
+        let eq_t = self.b.ins().icmp(IntCC::Equal, wa_t, wb_t);
+        self.b.ins().brif(
+            eq_t,
+            len_tie_blk,
+            &[],
+            word_diff_blk,
+            &[wa_t.into(), wb_t.into()],
+        );
+
+        self.b.switch_to_block(word_diff_blk);
+        self.b.seal_block(word_diff_blk);
+        let dwa = self.b.block_params(word_diff_blk)[0];
+        let dwb = self.b.block_params(word_diff_blk)[1];
+        let (sa, sb) = if cfg!(target_endian = "little") {
+            (self.b.ins().bswap(dwa), self.b.ins().bswap(dwb))
+        } else {
+            (dwa, dwb)
+        };
+        self.b.ins().jump(diff_ret_blk, &[sa.into(), sb.into()]);
+
+        // lt8_blk: 1 <= m <= 7 and a[0] == b[0].
+        self.b.switch_to_block(lt8_blk);
+        self.b.seal_block(lt8_blk);
+        let c4 = self.b.ins().iconst(types::I64, 4);
+        let ge4 = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, m, c4);
+        self.b.ins().brif(ge4, ge4_blk, &[], lt4_blk, &[]);
+
+        self.b.switch_to_block(ge4_blk);
+        self.b.seal_block(ge4_blk);
+        let wa0 = self.b.ins().load(types::I32, mf, ap, 0);
+        let wb0 = self.b.ins().load(types::I32, mf, bp, 0);
+        let eq4_0 = self.b.ins().icmp(IntCC::Equal, wa0, wb0);
+        self.b.ins().brif(
+            eq4_0,
+            ge4_second,
+            &[],
+            u32_diff_blk,
+            &[wa0.into(), wb0.into()],
+        );
+
+        self.b.switch_to_block(ge4_second);
+        self.b.seal_block(ge4_second);
+        let off4 = self.b.ins().iadd_imm_s(m_p, -4);
+        let pa1 = self.b.ins().iadd(ap, off4);
+        let pb1 = self.b.ins().iadd(bp, off4);
+        let wa1 = self.b.ins().load(types::I32, mf, pa1, 0);
+        let wb1 = self.b.ins().load(types::I32, mf, pb1, 0);
+        let eq4_1 = self.b.ins().icmp(IntCC::Equal, wa1, wb1);
+        self.b.ins().brif(
+            eq4_1,
+            len_tie_blk,
+            &[],
+            u32_diff_blk,
+            &[wa1.into(), wb1.into()],
+        );
+
+        self.b.switch_to_block(u32_diff_blk);
+        self.b.seal_block(u32_diff_blk);
+        let d32a = self.b.block_params(u32_diff_blk)[0];
+        let d32b = self.b.block_params(u32_diff_blk)[1];
+        let (s32a, s32b) = if cfg!(target_endian = "little") {
+            (self.b.ins().bswap(d32a), self.b.ins().bswap(d32b))
+        } else {
+            (d32a, d32b)
+        };
+        let s32a64 = self.b.ins().uextend(types::I64, s32a);
+        let s32b64 = self.b.ins().uextend(types::I64, s32b);
+        self.b
+            .ins()
+            .jump(diff_ret_blk, &[s32a64.into(), s32b64.into()]);
+
+        self.b.switch_to_block(lt4_blk);
+        self.b.seal_block(lt4_blk);
+        let c1 = self.b.ins().iconst(types::I64, 1);
+        let is1 = self.b.ins().icmp(IntCC::Equal, m, c1);
+        self.b.ins().brif(is1, len_tie_blk, &[], b1_blk, &[]);
+
+        self.b.switch_to_block(b1_blk);
+        self.b.seal_block(b1_blk);
+        let ba1 = self.b.ins().uload8(types::I64, mf, ap, 1);
+        let bb1 = self.b.ins().uload8(types::I64, mf, bp, 1);
+        let eq1 = self.b.ins().icmp(IntCC::Equal, ba1, bb1);
+        self.b.ins().brif(
+            eq1,
+            b2_chk_blk,
+            &[],
+            diff_ret_blk,
+            &[ba1.into(), bb1.into()],
+        );
+
+        self.b.switch_to_block(b2_chk_blk);
+        self.b.seal_block(b2_chk_blk);
+        let c2 = self.b.ins().iconst(types::I64, 2);
+        let is2 = self.b.ins().icmp(IntCC::Equal, m, c2);
+        self.b.ins().brif(is2, len_tie_blk, &[], b2_blk, &[]);
+
+        self.b.switch_to_block(b2_blk);
+        self.b.seal_block(b2_blk);
+        let ba2 = self.b.ins().uload8(types::I64, mf, ap, 2);
+        let bb2 = self.b.ins().uload8(types::I64, mf, bp, 2);
+        let eq2 = self.b.ins().icmp(IntCC::Equal, ba2, bb2);
+        self.b.ins().brif(
+            eq2,
+            len_tie_blk,
+            &[],
+            diff_ret_blk,
+            &[ba2.into(), bb2.into()],
+        );
+
+        // diff_ret_blk(x, y): x != y unsigned -> x < y ? -1 : 1.
+        self.b.switch_to_block(diff_ret_blk);
+        self.b.seal_block(diff_ret_blk);
+        let dx = self.b.block_params(diff_ret_blk)[0];
+        let dy = self.b.block_params(diff_ret_blk)[1];
+        let d_lt = self.b.ins().icmp(IntCC::UnsignedLessThan, dx, dy);
+        let neg1 = self.b.ins().iconst(types::I64, -1);
+        let pos1 = self.b.ins().iconst(types::I64, 1);
+        let d_res = self.b.ins().select(d_lt, neg1, pos1);
+        self.b.ins().jump(join, &[d_res.into()]);
+
+        // len_tie_blk: all `m` bytes match -> la < lb ? -1 : (la > lb ? 1 : 0).
+        self.b.switch_to_block(len_tie_blk);
+        self.b.seal_block(len_tie_blk);
+        let l_gt = self.b.ins().icmp(IntCC::UnsignedGreaterThan, la, lb);
+        let l_lt = self.b.ins().icmp(IntCC::UnsignedLessThan, la, lb);
+        let l_gt64 = self.b.ins().uextend(types::I64, l_gt);
+        let l_lt64 = self.b.ins().uextend(types::I64, l_lt);
+        let l_res = self.b.ins().isub(l_gt64, l_lt64);
+        self.b.ins().jump(join, &[l_res.into()]);
+
+        self.b.switch_to_block(cold_blk);
+        self.b.seal_block(cold_blk);
+        let inst = self.b.ins().call(self.rt_refs.mem_cmp, &[a, alen, b, blen]);
+        let r_cold = self.b.inst_results(inst)[0];
+        self.b.ins().jump(join, &[r_cold.into()]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Branchless ASCII lowercase fold for a single zero-extended byte in `I64`:
+    /// `'A'..='Z' (65..=90) -> 'a'..='z' (+32)`, all other bytes `0..=255` unchanged.
+    fn emit_ascii_lower_byte(&mut self, c: ClVal) -> ClVal {
+        let d = self.b.ins().iadd_imm_s(c, -65);
+        let c26 = self.b.ins().iconst(types::I64, 26);
+        let is_up = self.b.ins().icmp(IntCC::UnsignedLessThan, d, c26);
+        let folded = self.b.ins().iadd_imm_s(c, 32);
+        self.b.ins().select(is_up, folded, c)
+    }
+
+    /// Exact 8-byte SWAR ASCII lowercase fold on a `u64` word (`'A'..='Z'` -> `'a'..='z'`,
+    /// zero cross-byte carry, all other bytes `0x00..=0xFF` unchanged).
+    fn emit_ascii_lower_u64(
+        &mut self,
+        w: ClVal,
+        c7f: ClVal,
+        c3f: ClVal,
+        c25: ClVal,
+        c80: ClVal,
+    ) -> ClVal {
+        let x7 = self.b.ins().band(w, c7f);
+        let ge_a = self.b.ins().iadd(x7, c3f);
+        let gt_z = self.b.ins().iadd(x7, c25);
+        let not_ok = self.b.ins().bor(w, gt_z);
+        let ok = self.b.ins().band_not(ge_a, not_ok);
+        let mask = self.b.ins().band(ok, c80);
+        let bit20 = self.b.ins().ushr_imm_u(mask, 2);
+        self.b.ins().bor(w, bit20)
+    }
+
+    /// Inline `mem_cmp_ci(a, alen, b, blen)` fast path matching `__ultra_mem_cmp_ci` bit-for-bit:
+    /// - Branchless NULL/negative length clamping (`la`, `lb`, `m = min(la, lb)`)
+    /// - 1-byte case-folded mismatch early-exit (`fold(a[0]) != fold(b[0]) -> -1/1`)
+    /// - `m <= 64`: 8-byte SWAR ASCII-lowercase `u64` loop + overlapping tail `u64` with `bswap`
+    ///   big-endian unsigned compare (`8..=64`), or tight byte loop (`1..=7`), then length tie-break
+    /// - `m > 64`: cold fallback to `__ultra_mem_cmp_ci`.
+    fn emit_mem_cmp_ci_inline(&mut self, a: ClVal, alen: ClVal, b: ClVal, blen: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+
+        let a_nz = self.b.ins().icmp(IntCC::NotEqual, a, zero);
+        let al_pos = self.b.ins().icmp(IntCC::SignedGreaterThan, alen, zero);
+        let a_ok = self.b.ins().band(a_nz, al_pos);
+        let la = self.b.ins().select(a_ok, alen, zero);
+
+        let b_nz = self.b.ins().icmp(IntCC::NotEqual, b, zero);
+        let bl_pos = self.b.ins().icmp(IntCC::SignedGreaterThan, blen, zero);
+        let b_ok = self.b.ins().band(b_nz, bl_pos);
+        let lb = self.b.ins().select(b_ok, blen, zero);
+
+        let la_lt_lb = self.b.ins().icmp(IntCC::UnsignedLessThan, la, lb);
+        let m = self.b.ins().select(la_lt_lb, la, lb);
+
+        let chk_b0 = self.new_block();
+        let chk_same = self.new_block();
+        let chk_len = self.new_block();
+        let chk_ge8 = self.new_block();
+        let ge8_blk = self.new_block();
+        let loop_hdr = self.new_block();
+        let loop_next = self.new_block();
+        let tail8 = self.new_block();
+        let word_diff_blk = self.new_block();
+        let lt8_blk = self.new_block();
+        let byte_loop = self.new_block();
+        let byte_next = self.new_block();
+        let diff_ret_blk = self.new_block();
+        let len_tie_blk = self.new_block();
+        let cold_blk = self.b.create_block();
+        self.b.set_cold_block(cold_blk);
+        let join = self.new_block();
+
+        self.b.append_block_param(loop_hdr, self.ptr_ty);
+        self.b.append_block_param(word_diff_blk, types::I64);
+        self.b.append_block_param(word_diff_blk, types::I64);
+        self.b.append_block_param(byte_loop, self.ptr_ty);
+        self.b.append_block_param(diff_ret_blk, types::I64);
+        self.b.append_block_param(diff_ret_blk, types::I64);
+        self.b.append_block_param(join, types::I64);
+
+        let m_eq0 = self.b.ins().icmp(IntCC::Equal, m, zero);
+        self.b.ins().brif(m_eq0, len_tie_blk, &[], chk_b0, &[]);
+
+        // chk_b0: m >= 1; case-folded 1-byte early-exit.
+        self.b.switch_to_block(chk_b0);
+        self.b.seal_block(chk_b0);
+        let ap = if self.ptr_ty == types::I64 {
+            a
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, a)
+        };
+        let bp = if self.ptr_ty == types::I64 {
+            b
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, b)
+        };
+        let m_p = if self.ptr_ty == types::I64 {
+            m
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, m)
+        };
+        let ba0 = self.b.ins().uload8(types::I64, mf, ap, 0);
+        let bb0 = self.b.ins().uload8(types::I64, mf, bp, 0);
+        let fa0 = self.emit_ascii_lower_byte(ba0);
+        let fb0 = self.emit_ascii_lower_byte(bb0);
+        let b0_eq = self.b.ins().icmp(IntCC::Equal, fa0, fb0);
+        self.b
+            .ins()
+            .brif(b0_eq, chk_same, &[], diff_ret_blk, &[fa0.into(), fb0.into()]);
+
+        self.b.switch_to_block(chk_same);
+        self.b.seal_block(chk_same);
+        let same = self.b.ins().icmp(IntCC::Equal, a, b);
+        self.b.ins().brif(same, len_tie_blk, &[], chk_len, &[]);
+
+        self.b.switch_to_block(chk_len);
+        self.b.seal_block(chk_len);
+        let c64 = self.b.ins().iconst(types::I64, 64);
+        let gt64 = self.b.ins().icmp(IntCC::UnsignedGreaterThan, m, c64);
+        self.b.ins().brif(gt64, cold_blk, &[], chk_ge8, &[]);
+
+        self.b.switch_to_block(chk_ge8);
+        self.b.seal_block(chk_ge8);
+        let c8 = self.b.ins().iconst(types::I64, 8);
+        let ge8 = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, m, c8);
+        self.b.ins().brif(ge8, ge8_blk, &[], lt8_blk, &[]);
+
+        // ge8_blk: 8 <= m <= 64. Hoist SWAR constants and run 8-byte folded word loop + tail8.
+        self.b.switch_to_block(ge8_blk);
+        self.b.seal_block(ge8_blk);
+        let c7f = self.b.ins().iconst(types::I64, 0x7F7F_7F7F_7F7F_7F7F_u64 as i64);
+        let c3f = self.b.ins().iconst(types::I64, 0x3F3F_3F3F_3F3F_3F3F_u64 as i64);
+        let c25 = self.b.ins().iconst(types::I64, 0x2525_2525_2525_2525_u64 as i64);
+        let c80 = self.b.ins().iconst(types::I64, 0x8080_8080_8080_8080_u64 as i64);
+        let end_off = self.b.ins().iadd_imm_s(m_p, -8);
+        let zero_p = self.b.ins().iconst(self.ptr_ty, 0);
+        self.b.ins().jump(loop_hdr, &[zero_p.into()]);
+
+        self.b.switch_to_block(loop_hdr);
+        let off = self.b.block_params(loop_hdr)[0];
+        let pa = self.b.ins().iadd(ap, off);
+        let pb = self.b.ins().iadd(bp, off);
+        let wa = self.b.ins().load(types::I64, mf, pa, 0);
+        let wb = self.b.ins().load(types::I64, mf, pb, 0);
+        let fa = self.emit_ascii_lower_u64(wa, c7f, c3f, c25, c80);
+        let fb = self.emit_ascii_lower_u64(wb, c7f, c3f, c25, c80);
+        let weq = self.b.ins().icmp(IntCC::Equal, fa, fb);
+        self.b
+            .ins()
+            .brif(weq, loop_next, &[], word_diff_blk, &[fa.into(), fb.into()]);
+
+        self.b.switch_to_block(loop_next);
+        self.b.seal_block(loop_next);
+        let next_off = self.b.ins().iadd_imm_s(off, 8);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, next_off, end_off);
+        self.b
+            .ins()
+            .brif(more, loop_hdr, &[next_off.into()], tail8, &[]);
+        self.b.seal_block(loop_hdr);
+
+        self.b.switch_to_block(tail8);
+        self.b.seal_block(tail8);
+        let pa_t = self.b.ins().iadd(ap, end_off);
+        let pb_t = self.b.ins().iadd(bp, end_off);
+        let wa_t = self.b.ins().load(types::I64, mf, pa_t, 0);
+        let wb_t = self.b.ins().load(types::I64, mf, pb_t, 0);
+        let fa_t = self.emit_ascii_lower_u64(wa_t, c7f, c3f, c25, c80);
+        let fb_t = self.emit_ascii_lower_u64(wb_t, c7f, c3f, c25, c80);
+        let eq_t = self.b.ins().icmp(IntCC::Equal, fa_t, fb_t);
+        self.b.ins().brif(
+            eq_t,
+            len_tie_blk,
+            &[],
+            word_diff_blk,
+            &[fa_t.into(), fb_t.into()],
+        );
+
+        self.b.switch_to_block(word_diff_blk);
+        self.b.seal_block(word_diff_blk);
+        let dwa = self.b.block_params(word_diff_blk)[0];
+        let dwb = self.b.block_params(word_diff_blk)[1];
+        let (sa, sb) = if cfg!(target_endian = "little") {
+            (self.b.ins().bswap(dwa), self.b.ins().bswap(dwb))
+        } else {
+            (dwa, dwb)
+        };
+        self.b.ins().jump(diff_ret_blk, &[sa.into(), sb.into()]);
+
+        // lt8_blk: 1 <= m <= 7 and byte 0 already matched case-insensitively.
+        self.b.switch_to_block(lt8_blk);
+        self.b.seal_block(lt8_blk);
+        let c1 = self.b.ins().iconst(types::I64, 1);
+        let is1 = self.b.ins().icmp(IntCC::Equal, m, c1);
+        let one_p = self.b.ins().iconst(self.ptr_ty, 1);
+        self.b
+            .ins()
+            .brif(is1, len_tie_blk, &[], byte_loop, &[one_p.into()]);
+
+        self.b.switch_to_block(byte_loop);
+        let idx = self.b.block_params(byte_loop)[0];
+        let pa_b = self.b.ins().iadd(ap, idx);
+        let pb_b = self.b.ins().iadd(bp, idx);
+        let ba_b = self.b.ins().uload8(types::I64, mf, pa_b, 0);
+        let bb_b = self.b.ins().uload8(types::I64, mf, pb_b, 0);
+        let fa_b = self.emit_ascii_lower_byte(ba_b);
+        let fb_b = self.emit_ascii_lower_byte(bb_b);
+        let beq = self.b.ins().icmp(IntCC::Equal, fa_b, fb_b);
+        self.b.ins().brif(
+            beq,
+            byte_next,
+            &[],
+            diff_ret_blk,
+            &[fa_b.into(), fb_b.into()],
+        );
+
+        self.b.switch_to_block(byte_next);
+        self.b.seal_block(byte_next);
+        let next_idx = self.b.ins().iadd_imm_s(idx, 1);
+        let more_b = self.b.ins().icmp(IntCC::UnsignedLessThan, next_idx, m_p);
+        self.b
+            .ins()
+            .brif(more_b, byte_loop, &[next_idx.into()], len_tie_blk, &[]);
+        self.b.seal_block(byte_loop);
+
+        self.b.switch_to_block(diff_ret_blk);
+        self.b.seal_block(diff_ret_blk);
+        let dx = self.b.block_params(diff_ret_blk)[0];
+        let dy = self.b.block_params(diff_ret_blk)[1];
+        let d_lt = self.b.ins().icmp(IntCC::UnsignedLessThan, dx, dy);
+        let neg1 = self.b.ins().iconst(types::I64, -1);
+        let pos1 = self.b.ins().iconst(types::I64, 1);
+        let d_res = self.b.ins().select(d_lt, neg1, pos1);
+        self.b.ins().jump(join, &[d_res.into()]);
+
+        self.b.switch_to_block(len_tie_blk);
+        self.b.seal_block(len_tie_blk);
+        let l_gt = self.b.ins().icmp(IntCC::UnsignedGreaterThan, la, lb);
+        let l_lt = self.b.ins().icmp(IntCC::UnsignedLessThan, la, lb);
+        let l_gt64 = self.b.ins().uextend(types::I64, l_gt);
+        let l_lt64 = self.b.ins().uextend(types::I64, l_lt);
+        let l_res = self.b.ins().isub(l_gt64, l_lt64);
+        self.b.ins().jump(join, &[l_res.into()]);
+
+        self.b.switch_to_block(cold_blk);
+        self.b.seal_block(cold_blk);
+        let inst = self
+            .b
+            .ins()
+            .call(self.rt_refs.mem_cmp_ci, &[a, alen, b, blen]);
+        let r_cold = self.b.inst_results(inst)[0];
+        self.b.ins().jump(join, &[r_cold.into()]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Inline constant-length `mem_set(dst, byte, n)` for `1 <= n <= 32` using 1–4 unaligned
+    /// stores guarded by `dst != 0` — zero C call, zero register spills.
+    fn emit_mem_set_const_inline(&mut self, dst: ClVal, byte: &IoArg, n: usize) {
+        debug_assert!((1..=32).contains(&n));
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let non_null = self.b.ins().icmp(IntCC::NotEqual, dst, zero);
+        let store_blk = self.new_block();
+        let join = self.new_block();
+        self.b.ins().brif(non_null, store_blk, &[], join, &[]);
+
+        self.b.switch_to_block(store_blk);
+        self.b.seal_block(store_blk);
+        let dp = if self.ptr_ty == types::I64 {
+            dst
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, dst)
+        };
+        let v = match byte {
+            IoArg::Lit(c) => {
+                let b = (*c & 0xFF) as u8;
+                let b8 = u64::from_ne_bytes([b; 8]) as i64;
+                self.b.ins().iconst(types::I64, b8)
+            }
+            _ => {
+                let vb = self.eval_arg(byte);
+                if n == 1 {
+                    vb
+                } else {
+                    let b1 = self.b.ins().band_imm_u(vb, 0xFF);
+                    let mult = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, 0x0101_0101_0101_0101_u64 as i64);
+                    self.b.ins().imul(b1, mult)
+                }
+            }
+        };
+        match n {
+            1 => {
+                self.b.ins().istore8(mf, v, dp, 0);
+            }
+            2 => {
+                self.b.ins().istore16(mf, v, dp, 0);
+            }
+            3 => {
+                self.b.ins().istore16(mf, v, dp, 0);
+                self.b.ins().istore8(mf, v, dp, 2);
+            }
+            4 => {
+                self.b.ins().istore32(mf, v, dp, 0);
+            }
+            5..=7 => {
+                self.b.ins().istore32(mf, v, dp, 0);
+                self.b.ins().istore32(mf, v, dp, (n - 4) as i32);
+            }
+            8 => {
+                self.b.ins().store(mf, v, dp, 0);
+            }
+            9..=16 => {
+                self.b.ins().store(mf, v, dp, 0);
+                self.b.ins().store(mf, v, dp, (n - 8) as i32);
+            }
+            17..=24 => {
+                self.b.ins().store(mf, v, dp, 0);
+                self.b.ins().store(mf, v, dp, 8);
+                self.b.ins().store(mf, v, dp, (n - 8) as i32);
+            }
+            25..=32 => {
+                self.b.ins().store(mf, v, dp, 0);
+                self.b.ins().store(mf, v, dp, 8);
+                self.b.ins().store(mf, v, dp, 16);
+                self.b.ins().store(mf, v, dp, (n - 8) as i32);
+            }
+            _ => unreachable!(),
+        }
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
     }
 
     /// Inline fast-path `map_len(h)`: `h == 0 ? 0 : ((UltraMap*)h)->elen` (offset 8).
@@ -17749,6 +18728,389 @@ io main ()
         assert!(
             output.status.success(),
             "v045 branchless if-conversion E2E failed with exit {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn v046_mem_eq_mem_cmp_mem_cmp_ci_exhaustive_aot_vs_jit_parity() {
+        use std::fmt::Write as _;
+        use std::process::Command;
+
+        // Build a binary fixture holding pairs of raw byte slices with varying alignment (0..7)
+        // and sentinel bytes right after every slice to detect any over-read past `len`.
+        let mut blob: Vec<u8> = Vec::new();
+        // Each test entry: (a_off_or_null, a_len, b_off_or_null, b_len, eq_len)
+        // where `None` offset means NULL pointer (0).
+        let mut push_slice = |data: &[u8], pad: usize, sentinel: u8| -> usize {
+            blob.extend(std::iter::repeat_n(0xEEu8, pad));
+            let off = blob.len();
+            blob.extend_from_slice(data);
+            blob.push(sentinel);
+            off
+        };
+
+        let lengths: &[usize] = &[
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128,
+        ];
+
+        type MemCase = (Option<usize>, i64, Option<usize>, i64, i64);
+        let mut cases: Vec<MemCase> = Vec::new();
+
+        // 1. Lengths 0..=128: equal, mismatch at every critical offset (both < and >),
+        //    and unequal lengths (prefix match: shorter < longer and longer > shorter).
+        for (idx, &len) in lengths.iter().enumerate() {
+            let base: Vec<u8> = (0..len)
+                .map(|i| b'a' + ((i * 7 + idx) % 26) as u8)
+                .collect();
+            let a_off = push_slice(&base, idx % 8, 0x11);
+            let b_off = push_slice(&base, (idx + 3) % 8, 0x22);
+            // Equal slices (distinct pointers)
+            cases.push((Some(a_off), len as i64, Some(b_off), len as i64, len as i64));
+            // Same pointer (p1 == p2)
+            cases.push((Some(a_off), len as i64, Some(a_off), len as i64, len as i64));
+            // Same pointer, unequal lengths
+            if len > 0 {
+                cases.push((
+                    Some(a_off),
+                    (len - 1) as i64,
+                    Some(a_off),
+                    len as i64,
+                    (len - 1) as i64,
+                ));
+                cases.push((
+                    Some(a_off),
+                    len as i64,
+                    Some(a_off),
+                    (len - 1) as i64,
+                    (len - 1) as i64,
+                ));
+                // Distinct pointers, prefix equal, unequal lengths
+                cases.push((
+                    Some(a_off),
+                    (len - 1) as i64,
+                    Some(b_off),
+                    len as i64,
+                    (len - 1) as i64,
+                ));
+                cases.push((
+                    Some(a_off),
+                    len as i64,
+                    Some(b_off),
+                    (len - 1) as i64,
+                    (len - 1) as i64,
+                ));
+            }
+            // Mismatch at critical offsets: 0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 31, 32, 63, 64, last.
+            let mut offsets: Vec<usize> = vec![0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 31, 32, 63, 64];
+            if len > 0 {
+                offsets.push(len - 1);
+            }
+            offsets.sort_unstable();
+            offsets.dedup();
+            for off in offsets {
+                if off >= len {
+                    continue;
+                }
+                let mut hi = base.clone();
+                hi[off] = hi[off].wrapping_add(1);
+                let hi_off = push_slice(&hi, (idx + off) % 8, 0x33);
+                cases.push((Some(a_off), len as i64, Some(hi_off), len as i64, len as i64));
+                cases.push((Some(hi_off), len as i64, Some(a_off), len as i64, len as i64));
+            }
+        }
+
+        // 2. High bytes 0x80..0xFF (unsigned comparison) at byte 0, byte 3, byte 7, byte 8, byte 11.
+        for &(ba, bb) in &[
+            (0x00u8, 0x01u8),
+            (0x7Fu8, 0x80u8),
+            (0x80u8, 0xFFu8),
+            (0x00u8, 0xFFu8),
+            (0xFEu8, 0xFFu8),
+            (0x41u8, 0xC1u8),
+            (0x61u8, 0xE1u8),
+        ] {
+            for &pos in &[0usize, 1, 2, 3, 4, 7, 8, 11] {
+                let len = pos + 4;
+                let mut va = vec![0x55u8; len];
+                let mut vb = vec![0x55u8; len];
+                va[pos] = ba;
+                vb[pos] = bb;
+                let oa = push_slice(&va, pos % 8, 0x44);
+                let ob = push_slice(&vb, (pos + 5) % 8, 0x55);
+                cases.push((Some(oa), len as i64, Some(ob), len as i64, len as i64));
+                cases.push((Some(ob), len as i64, Some(oa), len as i64, len as i64));
+            }
+        }
+
+        // 3. ASCII case boundaries: '@'(64), 'A'(65), 'Z'(90), '['(91), '_'(95), '`'(96),
+        //    'a'(97), 'z'(122), '{'(123), 0x00, 0x7F, 0x80, 0xFF — across lengths 1, 3, 7, 8, 12, 17, 65.
+        let boundary_bytes: &[u8] = &[
+            0x00, b'@', b'A', b'M', b'Z', b'[', b'\\', b'_', b'`', b'a', b'm', b'z', b'{', 0x7F,
+            0x80, 0xC1, 0xFF,
+        ];
+        for (i, &c1) in boundary_bytes.iter().enumerate() {
+            for &c2 in boundary_bytes {
+                // Single-byte pair
+                let oa1 = push_slice(&[c1], i % 8, 0x66);
+                let ob1 = push_slice(&[c2], (i + 1) % 8, 0x77);
+                cases.push((Some(oa1), 1, Some(ob1), 1, 1));
+            }
+        }
+        // Mixed-case equal & differing strings across short (3, 7), SWAR (8, 12, 17, 64), and cold (65).
+        for &len in &[3usize, 7, 8, 12, 17, 64, 65] {
+            let mut up = Vec::with_capacity(len);
+            let mut lo = Vec::with_capacity(len);
+            for k in 0..len {
+                let b = b'A' + (k % 26) as u8;
+                up.push(if k % 2 == 0 { b } else { b + 32 });
+                lo.push(if k % 2 == 0 { b + 32 } else { b });
+            }
+            let o_up = push_slice(&up, len % 8, 0x12);
+            let o_lo = push_slice(&lo, (len + 2) % 8, 0x34);
+            cases.push((Some(o_up), len as i64, Some(o_lo), len as i64, len as i64));
+            // Differ only at last byte by case-boundary chars '[' vs 'A' and '`' vs 'a' and 'Z' vs '{'
+            for &(x, y) in &[(b'[', b'A'), (b'`', b'a'), (b'Z', b'{'), (b'@', b'A'), (b'A', 0x80)] {
+                let mut m1 = up.clone();
+                let mut m2 = lo.clone();
+                m1[len - 1] = x;
+                m2[len - 1] = y;
+                let o1 = push_slice(&m1, 1, 0x56);
+                let o2 = push_slice(&m2, 3, 0x78);
+                cases.push((Some(o1), len as i64, Some(o2), len as i64, len as i64));
+                cases.push((Some(o2), len as i64, Some(o1), len as i64, len as i64));
+            }
+        }
+
+        // 4. NULL pointers and negative / zero lengths.
+        let sample_off = push_slice(b"HelloWorld123456", 0, 0x99);
+        for &(oa, al, ob, bl, el) in &[
+            (None, 0i64, None, 0i64, 0i64),
+            (None, 5, None, 5, 5),
+            (None, 5, None, 3, 0),
+            (None, -5, None, -3, -5),
+            (None, 5, Some(sample_off), 5, 5),
+            (Some(sample_off), 5, None, 5, 5),
+            (None, 5, Some(sample_off), 0, 0),
+            (Some(sample_off), 0, None, 5, 0),
+            (Some(sample_off), -1, Some(sample_off), 0, -1),
+            (Some(sample_off), -10, Some(sample_off), 5, -10),
+            (Some(sample_off), 5, Some(sample_off), -10, -10),
+            (Some(sample_off), 0, Some(sample_off), 5, 0),
+            (None, 0, Some(sample_off), 5, -1),
+        ] {
+            cases.push((oa, al, ob, bl, el));
+        }
+
+        // Pack case table (5 i64s per case: a_off_or_neg1, alen, b_off_or_neg1, blen, eq_len)
+        // so AOT iterates dynamically (preventing constant folding on the dynamic paths!).
+        let mut table_bytes = Vec::with_capacity(cases.len() * 40);
+        for &(oa, al, ob, bl, el) in &cases {
+            let a_enc: i64 = oa.map_or(-1, |o| o as i64);
+            let b_enc: i64 = ob.map_or(-1, |o| o as i64);
+            for v in [a_enc, al, b_enc, bl, el] {
+                table_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        let pid = std::process::id();
+        let data_file = std::env::temp_dir().join(format!("ultra_v046_mem_data_{pid}.bin"));
+        let tbl_file = std::env::temp_dir().join(format!("ultra_v046_mem_tbl_{pid}.bin"));
+        std::fs::write(&data_file, &blob).expect("write data blob");
+        std::fs::write(&tbl_file, &table_bytes).expect("write table blob");
+        let data_path = data_file.to_string_lossy().replace('\\', "/");
+        let tbl_path = tbl_file.to_string_lossy().replace('\\', "/");
+
+        let n_cases = cases.len();
+        let mut src = String::new();
+        src.push_str("io main ()\n");
+        let _ = writeln!(src, "  f = file_read \"{data_path}\"");
+        let _ = writeln!(src, "  t = file_read \"{tbl_path}\"");
+        src.push_str("  p = bytes_ptr f\n");
+        src.push_str("  tp = bytes_ptr t\n");
+        src.push_str("  out = bytes_new 65536\n");
+        let _ = writeln!(src, "  for i 0 {n_cases}");
+        src.push_str("    base = i * 40\n");
+        src.push_str("    ao = ptr_read_i64 tp base\n");
+        src.push_str("    al = ptr_read_i64 tp (base + 8)\n");
+        src.push_str("    bo = ptr_read_i64 tp (base + 16)\n");
+        src.push_str("    bl = ptr_read_i64 tp (base + 24)\n");
+        src.push_str("    el = ptr_read_i64 tp (base + 32)\n");
+        src.push_str("    pa = if ao < 0 then 0 else p + ao end\n");
+        src.push_str("    pb = if bo < 0 then 0 else p + bo end\n");
+        src.push_str("    bytes_push_i64 out (mem_eq pa pb el)\n");
+        src.push_str("    bytes_push_u8 out 44\n");
+        src.push_str("    bytes_push_i64 out (mem_cmp pa al pb bl)\n");
+        src.push_str("    bytes_push_u8 out 44\n");
+        src.push_str("    bytes_push_i64 out (mem_cmp_ci pa al pb bl)\n");
+        src.push_str("    bytes_push_u8 out 10\n");
+        src.push_str("  end\n");
+        // Also test constant-length `mem_eq` (0..=16, 17, 32, 64, 65) with both runtime pointers
+        // and `IoArg::Str` literals!
+        src.push_str("  s16 = bytes_new 64\n");
+        src.push_str("  bytes_push s16 \"0123456789abcdef\" 16\n");
+        src.push_str("  q = bytes_ptr s16\n");
+        src.push_str("  z = 0\n");
+        for clen in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16] {
+            let lit = &"0123456789abcdef"[..clen];
+            let mut bad = lit.as_bytes().to_vec();
+            if !bad.is_empty() {
+                let last = bad.len() - 1;
+                bad[last] = b'Z';
+            }
+            let bad_s = std::str::from_utf8(&bad).unwrap();
+            let _ = writeln!(src, "  bytes_push_i64 out (mem_eq q \"{lit}\" {clen})");
+            src.push_str("  bytes_push_u8 out 44\n");
+            let _ = writeln!(src, "  bytes_push_i64 out (mem_eq \"{lit}\" q {clen})");
+            src.push_str("  bytes_push_u8 out 44\n");
+            let _ = writeln!(src, "  bytes_push_i64 out (mem_eq q \"{bad_s}\" {clen})");
+            src.push_str("  bytes_push_u8 out 44\n");
+            let _ = writeln!(src, "  bytes_push_i64 out (mem_eq z \"{lit}\" {clen})");
+            src.push_str("  bytes_push_u8 out 44\n");
+            let _ = writeln!(src, "  bytes_push_i64 out (mem_eq q q {clen})");
+            src.push_str("  bytes_push_u8 out 10\n");
+        }
+        src.push_str("  io_write 1 (bytes_ptr out) (bytes_len out)\n");
+        src.push_str("  0\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse v046 mem ops module");
+        let checked = ultra_check::check_module(module).expect("check v046 mem ops module");
+        let tmp = std::env::temp_dir().join(format!("ultra_v046_mem_ops_test_{pid}"));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&data_file);
+        let _ = std::fs::remove_file(&tbl_file);
+        assert!(
+            output.status.success(),
+            "AOT failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // Compute exact reference results via JIT `ultra_mem_eq`, `ultra_mem_cmp`, `ultra_mem_cmp_ci`.
+        let mut expected = String::new();
+        for &(oa, al, ob, bl, el) in &cases {
+            let pa = oa.map_or(0i64, |o| blob[o..].as_ptr() as usize as i64);
+            let pb = ob.map_or(0i64, |o| blob[o..].as_ptr() as usize as i64);
+            let r_eq = crate::io_jit::ultra_mem_eq(pa, pb, el);
+            let r_cmp = crate::io_jit::ultra_mem_cmp(pa, al, pb, bl);
+            let r_ci = crate::io_jit::ultra_mem_cmp_ci(pa, al, pb, bl);
+            let _ = writeln!(expected, "{r_eq},{r_cmp},{r_ci}");
+        }
+        for clen in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16] {
+            let eq_bad = if clen == 0 { 1 } else { 0 };
+            let eq_null = if clen == 0 { 1 } else { 0 };
+            let _ = writeln!(expected, "1,1,{eq_bad},{eq_null},1");
+        }
+
+        let got = String::from_utf8(output.stdout).expect("utf8 stdout");
+        if got != expected {
+            for (line_idx, (g, e)) in got.lines().zip(expected.lines()).enumerate() {
+                if g != e {
+                    panic!(
+                        "v046 mem_eq/mem_cmp/mem_cmp_ci mismatch at line {line_idx}: got={g}, expected={e}, case={:?}",
+                        cases.get(line_idx)
+                    );
+                }
+            }
+            panic!(
+                "v046 line count mismatch: got {} vs expected {}",
+                got.lines().count(),
+                expected.lines().count()
+            );
+        }
+    }
+
+    #[test]
+    fn v046_mem_set_const_inline_exhaustive_aot_vs_jit_parity() {
+        use std::fmt::Write as _;
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let mut src = String::new();
+        src.push_str("io main ()\n");
+        src.push_str("  buf = bytes_new 128\n");
+        src.push_str("  for i 0 64\n");
+        src.push_str("    bytes_push_u8 buf 204\n");
+        src.push_str("  end\n");
+        src.push_str("  p = bytes_ptr buf\n");
+        src.push_str("  z = 0\n");
+        src.push_str("  ok = 0\n");
+
+        // NULL pointer and non-positive lengths must be safe no-ops.
+        for n in [-5i64, 0, 1, 4, 8, 16, 32] {
+            let _ = writeln!(src, "  mem_set z 65 {n}");
+        }
+        src.push_str("  mem_set p 65 0\n");
+        src.push_str("  mem_set p 65 -4\n");
+
+        // Verify buffer still all 0xCC (204) after no-op calls.
+        src.push_str("  for i 0 64\n");
+        src.push_str("    if (ptr_read_u8 p i) != 204; ok = 1; end\n");
+        src.push_str("  end\n");
+
+        // Test every constant length 1..=33 with both literal byte and dynamic variable byte,
+        // at unaligned offsets `off = n % 7 + 1` surrounded by 0xCC canaries.
+        let mut case_id = 2i64;
+        for n in 1usize..=33 {
+            let off = (n % 7) + 1;
+            let lit_byte: i64 = match n % 5 {
+                0 => 0,
+                1 => 0x5A,
+                2 => 0xFF,
+                3 => -1,
+                _ => 0x1AB,
+            };
+            let exp_lit = lit_byte & 0xFF;
+            let dyn_byte: i64 = match n % 4 {
+                0 => 0x41,
+                1 => 0x80,
+                2 => -2,
+                _ => 0x2345,
+            };
+            let exp_dyn = dyn_byte & 0xFF;
+
+            // Literal byte test
+            src.push_str("  mem_set p 204 64\n");
+            let _ = writeln!(src, "  mem_set (p + {off}) {lit_byte} {n}");
+            let _ = writeln!(src, "  for i 0 64");
+            let _ = writeln!(src, "    got = ptr_read_u8 p i");
+            let _ = writeln!(
+                src,
+                "    exp = if i >= {off} && i < {} then {exp_lit} else 204 end",
+                off + n
+            );
+            let _ = writeln!(src, "    if got != exp; ok = {case_id}; end");
+            src.push_str("  end\n");
+            case_id += 1;
+
+            // Dynamic runtime byte test (prevent constant folding via `if ok < 0` or buf load)
+            src.push_str("  mem_set p 204 64\n");
+            let _ = writeln!(src, "  rb = {dyn_byte} + ok");
+            let _ = writeln!(src, "  mem_set (p + {off}) rb {n}");
+            let _ = writeln!(src, "  for i 0 64");
+            let _ = writeln!(src, "    got = ptr_read_u8 p i");
+            let _ = writeln!(
+                src,
+                "    exp = if i >= {off} && i < {} then {exp_dyn} else 204 end",
+                off + n
+            );
+            let _ = writeln!(src, "    if got != exp; ok = {case_id}; end");
+            src.push_str("  end\n");
+            case_id += 1;
+        }
+        src.push_str("  exit ok\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse v046 mem_set module");
+        let checked = ultra_check::check_module(module).expect("check v046 mem_set module");
+        let tmp = std::env::temp_dir().join(format!("ultra_v046_mem_set_test_{pid}"));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "v046 mem_set inline failed with exit {:?}: {}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
         );

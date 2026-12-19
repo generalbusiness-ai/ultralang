@@ -7756,3 +7756,367 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v046_aot_inline_mem_eq_cmp_and_memset() {
+    use std::fmt::Write as _;
+
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v046_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut src = String::from(
+        r#"
+io emit_tri (out:bytes, a, al, b, bl, el)
+  e = mem_eq a b el
+  c = mem_cmp a al b bl
+  ci = mem_cmp_ci a al b bl
+  bytes_push_i64 out e
+  bytes_push_u8 out ','
+  bytes_push_i64 out c
+  bytes_push_u8 out ','
+  bytes_push_i64 out ci
+  bytes_push_u8 out '\n'
+
+io check_canary (p, off, n, exp_fill)
+  bad = 0
+  for i 0 64
+    got = ptr_read_u8 p i
+    exp = if i >= off && i < off + n then exp_fill else 204 end
+    if got != exp
+      bad += 1
+    end
+  end
+  bad
+
+io main ()
+  out = bytes_new 65536
+
+  # 1. Dynamic mem_eq / mem_cmp / mem_cmp_ci across lengths 0..=128
+  #    with varying alignment (n % 7) and sentinel tail bytes (0xAA vs 0x55).
+  a_buf = bytes_new 256
+  b_buf = bytes_new 256
+  for i 0 160
+    bytes_push_u8 a_buf 0
+    bytes_push_u8 b_buf 0
+  end
+  ap0 = bytes_ptr a_buf
+  bp0 = bytes_ptr b_buf
+
+  for n 0 129
+    off_a = n % 7
+    off_b = (n * 3 + 1) % 7
+    pa = ap0 + off_a
+    pb = bp0 + off_b
+    for k 0 n
+      ch = 33 + ((k * 17 + n) % 90)
+      ptr_write_u8 pa k ch
+      ptr_write_u8 pb k ch
+    end
+    # Differing sentinels right after slice to catch any over-read past len
+    ptr_write_u8 pa n 170
+    ptr_write_u8 pb n 85
+
+    # Equal distinct ptrs, p1 == p2, and unequal lengths (prefix)
+    emit_tri out pa n pb n n
+    emit_tri out pa n pa n n
+    if n > 0
+      emit_tri out pa (n - 1) pb n (n - 1)
+      emit_tri out pa n pb (n - 1) (n - 1)
+      emit_tri out pa (n - 1) pa n (n - 1)
+      emit_tri out pa n pa (n - 1) (n - 1)
+    end
+
+    # Single-byte mismatch at 0, mid, last (both < and >)
+    if n > 0
+      orig0 = ptr_read_u8 pb 0
+      ptr_write_u8 pb 0 (orig0 + 1)
+      emit_tri out pa n pb n n
+      emit_tri out pb n pa n n
+      ptr_write_u8 pb 0 orig0
+
+      mid = n / 2
+      origm = ptr_read_u8 pb mid
+      ptr_write_u8 pb mid (origm + 1)
+      emit_tri out pa n pb n n
+      emit_tri out pb n pa n n
+      ptr_write_u8 pb mid origm
+
+      last = n - 1
+      origl = ptr_read_u8 pb last
+      ptr_write_u8 pb last (origl + 1)
+      emit_tri out pa n pb n n
+      emit_tri out pb n pa n n
+      ptr_write_u8 pb last origl
+    end
+  end
+
+  # 2. High bytes 0x80..0xFF (unsigned ordering) across short, SWAR, and cold lengths
+  hi_lens = vec_new 8
+  vec_push hi_lens 1
+  vec_push hi_lens 3
+  vec_push hi_lens 7
+  vec_push hi_lens 8
+  vec_push hi_lens 12
+  vec_push hi_lens 64
+  vec_push hi_lens 65
+  for li 0 (vec_len hi_lens)
+    n = hi_lens[li]
+    for k 0 n
+      ptr_write_u8 ap0 k 128
+      ptr_write_u8 bp0 k 128
+    end
+    pos = n - 1
+    # 0x7F (127) < 0x80 (128) < 0xFE (254) < 0xFF (255)
+    ptr_write_u8 ap0 pos 127
+    ptr_write_u8 bp0 pos 128
+    emit_tri out ap0 n bp0 n n
+    emit_tri out bp0 n ap0 n n
+    ptr_write_u8 ap0 pos 128
+    ptr_write_u8 bp0 pos 255
+    emit_tri out ap0 n bp0 n n
+    emit_tri out bp0 n ap0 n n
+    ptr_write_u8 ap0 pos 0
+    ptr_write_u8 bp0 pos 255
+    emit_tri out ap0 n bp0 n n
+    ptr_write_u8 ap0 pos 254
+    ptr_write_u8 bp0 pos 255
+    emit_tri out ap0 n bp0 n n
+  end
+
+  # 3. ASCII case boundaries ('@', 'A', 'Z', '[', '`', 'a', 'z', '{', 0x00, 0x7F, 0x80, 0xFF)
+  bnd = vec_new 16
+  vec_push bnd 0
+  vec_push bnd 64
+  vec_push bnd 65
+  vec_push bnd 90
+  vec_push bnd 91
+  vec_push bnd 96
+  vec_push bnd 97
+  vec_push bnd 122
+  vec_push bnd 123
+  vec_push bnd 127
+  vec_push bnd 128
+  vec_push bnd 255
+  bn = vec_len bnd
+  for i 0 bn
+    for j 0 bn
+      ptr_write_u8 ap0 0 bnd[i]
+      ptr_write_u8 bp0 0 bnd[j]
+      emit_tri out ap0 1 bp0 1 1
+    end
+  end
+
+  # Mixed-case equal & boundary-differing strings across 3, 7, 8, 12, 17, 64, 65, 80
+  ci_lens = vec_new 8
+  vec_push ci_lens 3
+  vec_push ci_lens 7
+  vec_push ci_lens 8
+  vec_push ci_lens 12
+  vec_push ci_lens 17
+  vec_push ci_lens 64
+  vec_push ci_lens 65
+  vec_push ci_lens 80
+  for li 0 (vec_len ci_lens)
+    n = ci_lens[li]
+    for k 0 n
+      base = 65 + (k % 26)
+      ptr_write_u8 ap0 k base
+      ptr_write_u8 bp0 k (base + 32)
+    end
+    emit_tri out ap0 n bp0 n n
+    emit_tri out bp0 n ap0 n n
+    # Boundary diff at last byte: '[' (91) vs 'a' (97), '`' (96) vs 'A' (65), '{' (123) vs 'Z' (90)
+    ptr_write_u8 ap0 (n - 1) 91
+    ptr_write_u8 bp0 (n - 1) 97
+    emit_tri out ap0 n bp0 n n
+    ptr_write_u8 ap0 (n - 1) 96
+    ptr_write_u8 bp0 (n - 1) 65
+    emit_tri out ap0 n bp0 n n
+    ptr_write_u8 ap0 (n - 1) 123
+    ptr_write_u8 bp0 (n - 1) 90
+    emit_tri out ap0 n bp0 n n
+  end
+
+  # 4. NULL pointers, zero & negative lengths, p1 == p2 edge cases
+  z = 0
+  emit_tri out z 0 z 0 0
+  emit_tri out z 5 z 5 5
+  emit_tri out z 5 ap0 5 5
+  emit_tri out ap0 5 z 5 5
+  emit_tri out z -3 z -1 -2
+  emit_tri out z 0 ap0 4 0
+  emit_tri out ap0 4 z 0 0
+  emit_tri out ap0 -5 bp0 -5 -5
+  emit_tri out ap0 -1 bp0 3 0
+  emit_tri out ap0 3 bp0 -1 0
+  emit_tri out z 0 z 0 -1
+  emit_tri out ap0 0 ap0 0 0
+
+  # 5. Constant-length mem_eq (1..=16) with string literals & runtime pointers
+  lit = "0123456789abcdef"
+  bytes_push_i64 out (mem_eq lit "0123456789abcdef" 16)
+  bytes_push_i64 out (mem_eq lit "0123456789abcdeX" 16)
+  bytes_push_i64 out (mem_eq lit "01234567" 8)
+  bytes_push_i64 out (mem_eq lit "0123456X" 8)
+  bytes_push_i64 out (mem_eq lit "0123" 4)
+  bytes_push_i64 out (mem_eq lit "012X" 4)
+  bytes_push_i64 out (mem_eq lit "0" 1)
+  bytes_push_i64 out (mem_eq lit "X" 1)
+  bytes_push_i64 out (mem_eq z "01234567" 8)
+  bytes_push_u8 out '\n'
+
+  # 6. Small constant mem_set (1..=32, plus 0, -3, 33, and NULL)
+  sb = bytes_new 64
+  for i 0 64
+    bytes_push_u8 sb 204
+  end
+  sp = bytes_ptr sb
+  mem_set z 65 1
+  mem_set z 65 8
+  mem_set z 65 32
+  mem_set sp 65 0
+  mem_set sp 65 -3
+  bad_total = check_canary sp 0 0 204
+"#,
+    );
+
+    // Emit constant-length mem_set checks for every n in 1..=33 (both literal and dynamic byte)
+    for n in 1usize..=33 {
+        let off = (n % 7) + 1;
+        let lit_byte: i64 = match n % 5 {
+            0 => 0,
+            1 => 0x5A,
+            2 => 0xFF,
+            3 => -1,
+            _ => 0x1AB,
+        };
+        let exp_lit = lit_byte & 0xFF;
+        let dyn_byte: i64 = match n % 4 {
+            0 => 0x41,
+            1 => 0x80,
+            2 => -2,
+            _ => 0x2345,
+        };
+        let exp_dyn = dyn_byte & 0xFF;
+        let _ = writeln!(src, "  mem_set sp 204 64");
+        let _ = writeln!(src, "  mem_set (sp + {off}) {lit_byte} {n}");
+        let _ = writeln!(src, "  bad_total += check_canary sp {off} {n} {exp_lit}");
+        let _ = writeln!(src, "  mem_set sp 204 64");
+        let _ = writeln!(src, "  rb = {dyn_byte} + bad_total");
+        let _ = writeln!(src, "  mem_set (sp + {off}) rb {n}");
+        let _ = writeln!(src, "  bad_total += check_canary sp {off} {n} {exp_dyn}");
+    }
+
+    src.push_str(
+        r#"  bytes_push out "memset_bad="
+  bytes_push_i64 out bad_total
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#,
+    );
+
+    let app_path = tmp.join("v046_app.ultra");
+    let exe_path = tmp.join("v046_bin");
+    std::fs::write(&app_path, &src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+
+    // 1. `ultra check` (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v046 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success(),
+        "v046 JIT failed: stderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+    let jit_stdout = String::from_utf8(jit.stdout).expect("utf8 JIT stdout");
+    assert!(
+        jit_stdout.contains("101010100\n") && jit_stdout.ends_with("memset_bad=0\n"),
+        "v046 JIT output missing expected markers: tail={:?}",
+        &jit_stdout[jit_stdout.len().saturating_sub(240)..]
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) & byte-for-byte parity with JIT
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v046 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success(),
+        "v046 AOT run failed: stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+    let aot_stdout = String::from_utf8(aot.stdout).expect("utf8 AOT stdout");
+    assert_eq!(
+        aot_stdout, jit_stdout,
+        "v046 AOT output must match JIT byte-for-byte"
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v046_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v046 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v046 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8(jit2.stdout).unwrap() == jit_stdout,
+        "v046 pulled re-run failed: stderr={}",
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

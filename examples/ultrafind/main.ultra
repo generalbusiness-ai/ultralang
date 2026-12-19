@@ -1,250 +1,178 @@
-# Drop-in recursive file finder (`examples/ultrafind`) — 100% `ext:0`, AOT, macOS+Linux portable!
-# Supports: multiple roots, `-type f|d|l`, `-name <glob>`, `-iname <glob>`,
-#           `-maxdepth N`, `-mindepth N`, `-size [+-]N[c|k|M]`, `-empty`, `-count`, `-du`.
+# Drop-in macOS/POSIX `find` (`examples/ultrafind`) — 100% `ext:0`, `exhaustive:true`, AOT native!
+# Full pre-path options (-H/-L/-P/-E/-X/-d/-s/-x/-f/--), recursive-descent boolean AST
+# (( ), !/-not, -a/-and/implicit, -o/-or, ,), all predicates (-name/-iname/-path/-ipath/
+# -wholename/-iwholename/-regex/-iregex/-type/-maxdepth/-mindepth/-depth/-size/-empty/
+# -mtime/-mmin/-newer/-perm/-true/-false/-xdev/-follow), all actions (-print/-print0/
+# -prune/-quit/-delete/-exec ;/-exec +/-execdir/-ls/-count/-du), and zero-`lstat` fast path!
 
-io uf_lower (c) -> i64
-  if c >= 'A' && c <= 'Z' then (c + 32) else c end
+io uf_usage_exit ()
+  io_write 2 "usage: find [-H | -L | -P] [-EXdsx] [-f path] path ... [expression]\n"
+  io_write 2 "       find [-H | -L | -P] [-EXdsx] -f path [path ...] [expression]\n"
+  exit 1
 
-# Iterative O(N*M) glob matcher supporting `*`, `?`, and `[a-z]`/`[!a-z]` char classes.
-io glob_match (pp, pl, sp, sl, icase) -> i64
-  pi = 0
-  si = 0
-  star_p = -1
-  star_s = 0
-  while si < sl
-    if pi < pl && (ptr_read_u8 pp pi) == '*'
-      star_p = pi
-      star_s = si
-      pi += 1
-    elif pi < pl && (ptr_read_u8 pp pi) == '?'
-      pi += 1
-      si += 1
-    elif pi < pl && (ptr_read_u8 pp pi) == '['
-      sc = ptr_read_u8 sp si
-      if icase != 0; sc = uf_lower sc; end
-      j = pi + 1
-      neg = 0
-      if j < pl && ((ptr_read_u8 pp j) == '!' || (ptr_read_u8 pp j) == '^')
-        neg = 1
-        j += 1
-      end
-      hit = 0
-      closed = 0
-      while j < pl
-        c = ptr_read_u8 pp j
-        if c == ']' && j > pi + 1 + neg
-          closed = j
-          break
-        end
-        if j + 2 < pl && (ptr_read_u8 pp (j + 1)) == '-' && (ptr_read_u8 pp (j + 2)) != ']'
-          lo = ptr_read_u8 pp j
-          hi = ptr_read_u8 pp (j + 2)
-          if icase != 0; lo = uf_lower lo; hi = uf_lower hi; end
-          if sc >= lo && sc <= hi; hit = 1; end
-          j += 3
-        else
-          cc = if icase != 0 then (uf_lower c) else c end
-          if sc == cc; hit = 1; end
-          j += 1
-        end
-      end
-      if closed > 0 && ((neg == 0 && hit != 0) || (neg != 0 && hit == 0))
-        pi = closed + 1
-        si += 1
-      elif star_p >= 0
-        pi = star_p + 1
-        star_s += 1
-        si = star_s
-      else
-        return 0
-      end
-    elif pi < pl
-      pc = ptr_read_u8 pp pi
-      sc = ptr_read_u8 sp si
-      if icase != 0; pc = uf_lower pc; sc = uf_lower sc; end
-      if pc == sc
-        pi += 1
-        si += 1
-      elif star_p >= 0
-        pi = star_p + 1
-        star_s += 1
-        si = star_s
-      else
-        return 0
-      end
-    elif star_p >= 0
-      pi = star_p + 1
-      star_s += 1
-      si = star_s
-    else
-      return 0
-    end
+# Fast-path helper: check single fast size predicate on regular file size `sz`.
+io uf_fast_size_ok (cfg:FindCfg, sz) -> i64
+  m = cfg.fast_size_mode
+  if m == 0; return 1; end
+  v = if cfg.fast_size_blocks != 0 then ((sz + 511) / 512) else sz end
+  if m == 1
+    if v == cfg.fast_size_val then 1 else 0 end
+  elif m == 2
+    if v > cfg.fast_size_val then 1 else 0 end
+  else
+    if v < cfg.fast_size_val then 1 else 0 end
   end
-  while pi < pl && (ptr_read_u8 pp pi) == '*'
-    pi += 1
-  end
-  if pi == pl then 1 else 0 end
 
-# Return pointer/len of basename inside path via two tiny helpers.
-io basename_start (p, n) -> i64
-  # Trim trailing slashes (except "/")
-  e = n
-  while e > 1 && (ptr_read_u8 p (e - 1)) == '/'
-    e -= 1
-  end
-  i = e - 1
-  while i >= 0 && (ptr_read_u8 p i) != '/'
-    i -= 1
-  end
-  i + 1
-
-io basename_end (p, n) -> i64
-  e = n
-  while e > 1 && (ptr_read_u8 p (e - 1)) == '/'
-    e -= 1
-  end
-  e
-
-# Evaluate predicates for one entry (st: >=0 file bytes, -2 dir, -3 symlink/other).
-io entry_matches (cfg:FindCfg, p, n, st, depth, is_empty_dir) -> i64
-  if depth < cfg.min_depth
-    return 0
-  end
-  if cfg.type_filter == 1 && st < 0
-    return 0
-  end
-  if cfg.type_filter == 2 && st != -2
-    return 0
-  end
-  if cfg.type_filter == 3 && st != -3
-    return 0
-  end
-  if cfg.only_empty != 0
-    if st >= 0 && st != 0
-      return 0
-    end
-    if st == -2 && is_empty_dir == 0
-      return 0
-    end
-    if st == -3
-      return 0
-    end
-  end
-  if cfg.size_mode != 0
-    if st < 0
-      return 0
-    end
-    if cfg.size_mode == 1 && st <= cfg.size_bytes
-      return 0
-    end
-    if cfg.size_mode == 2 && st >= cfg.size_bytes
-      return 0
-    end
-    if cfg.size_mode == 3 && st != cfg.size_bytes
-      return 0
-    end
-  end
-  if cfg.name_len > 0
-    bs = basename_start p n
-    be = basename_end p n
-    if (glob_match cfg.name_ptr cfg.name_len (p + bs) (be - bs) cfg.name_icase) == 0
-      return 0
-    end
-  end
-  1
-
-# Emit one matched path into cfg.out (flushing in 64 KB chunks).
-io emit_match (cfg:FindCfg, p, n, st)
-  cfg.matched += 1
-  if st > 0; cfg.total_bytes += st; end
-  if cfg.count_only == 0 && cfg.show_du == 0
-    out = cfg.out
-    bytes_push out p n
-    bytes_push_u8 out '\n'
-    if (bytes_len out) >= 65536
-      io_write 1 (bytes_ptr out) (bytes_len out)
-      bytes_clear out
-    end
+io uf_fast_emit (cfg:FindCfg, p, n, sz)
+  act = cfg.fast_action
+  if act == 0
+    uf_emit_path cfg p n '\n'
+  elif act == 1
+    uf_emit_path cfg p n '\0'
+  elif act == 2
+    cfg.matched += 1
+  else
+    cfg.matched += 1
+    if sz > 0; cfg.total_bytes += sz; end
   end
   0
 
-# Recursively traverse directory `p[0..n]` using zero-`lstat` `dir_list_typed` + `for_lines`!
-# Regular files & symlinks are filtered inline with ZERO `lstat()` syscalls unless `-size`/`-empty`/`-du` needs size.
-io walk_dir (cfg:FindCfg, p, n, depth)
-  need_list = (cfg.max_depth < 0 || depth < cfg.max_depth) || cfg.only_empty != 0
+# Emit `p + '/' (if !has_slash) + np + term` directly into `cfg.out` without intermediate copy!
+io uf_fast_emit_joined (cfg:FindCfg, p, n, has_slash, np, nl, term)
+  out = cfg.out
+  bytes_push out p n
+  if has_slash == 0; bytes_push_u8 out '/'; end
+  bytes_push out np nl
+  bytes_push_u8 out term
+  if (bytes_len out) >= 65536
+    io_write 1 (bytes_ptr out) (bytes_len out)
+    bytes_clear out
+  end
+  0
+
+# Ultra-fast zero-`lstat` recursive directory traversal (when `cfg.fast_mode != 0`).
+io uf_walk_dir_fast (cfg:FindCfg, p, n, depth)
+  need_descend = cfg.max_depth < 0 || depth < cfg.max_depth
+  need_list = need_descend != 0 || cfg.fast_empty != 0
   entries = 0
   is_empty_dir = 0
   if need_list != 0
     entries = dir_list_typed p n
-    if entries != 0 && (bytes_len entries) == 0
+    if entries == 0
+      io_write 2 "find: "
+      io_write 2 p n
+      io_write 2 ": Permission denied\n"
+      cfg.had_err = 1
+      RECORD_ERR
+    elif (bytes_len entries) == 0
       is_empty_dir = 1
     end
   end
 
-  if (entry_matches cfg p n -2 depth is_empty_dir) != 0
-    emit_match cfg p n -2
+  # Check directory entry itself
+  if depth >= cfg.min_depth
+    dir_ok = 1
+    if cfg.fast_type_mask != 0 && cfg.fast_type_mask != 2; dir_ok = 0; end
+    if dir_ok != 0 && cfg.fast_empty != 0 && is_empty_dir == 0; dir_ok = 0; end
+    if dir_ok != 0 && cfg.fast_name_len >= 0
+      bs = uf_basename_start p n
+      be = uf_basename_end p n
+      if (uf_glob_match cfg.fast_name_ptr cfg.fast_name_len (p + bs) (be - bs) cfg.fast_name_icase) == 0
+        dir_ok = 0
+      end
+    end
+    if dir_ok != 0
+      uf_fast_emit cfg p n 0
+    end
   end
 
-  if entries != 0 && (cfg.max_depth < 0 || depth < cfg.max_depth)
-    need_file_stat = (cfg.size_mode != 0) || (cfg.only_empty != 0) || (cfg.show_du != 0)
-    child_depth = depth + 1
-    has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
-    child = bytes_new (n + 64)
-    for_lines lp ll in entries
-      if ll < 3; continue; end
-      kind = ptr_read_u8 lp 0
-      np = lp + 2
-      nl = ll - 2
-      if kind == 'd'
-        bytes_clear child
-        bytes_push child p n
-        if has_slash == 0; bytes_push_u8 child '/'; end
-        bytes_push child np nl
-        walk_dir cfg (bytes_ptr child) (bytes_len child) child_depth
-      elif kind == 'f' || kind == 'l'
-        # Fast inline leaf path: check cheap filters BEFORE building child path or calling `path_stat`!
-        if child_depth < cfg.min_depth; continue; end
-        if cfg.type_filter == 2; continue; end
-        if cfg.type_filter == 1 && kind != 'f'; continue; end
-        if cfg.type_filter == 3 && kind != 'l'; continue; end
-        if cfg.name_len > 0 && (glob_match cfg.name_ptr cfg.name_len np nl cfg.name_icase) == 0
-          continue
+  if entries == 0 || need_descend == 0
+    return 0
+  end
+
+  need_file_stat = (cfg.fast_size_mode != 0) || (cfg.fast_empty != 0) || (cfg.fast_action == 3)
+  child_depth = depth + 1
+  has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
+  term = if cfg.fast_action == 1 then '\0' else '\n' end
+  child = bytes_new (n + 64)
+  for_lines lp ll in entries
+    if ll < 3; continue; end
+    kind = ptr_read_u8 lp 0
+    np = lp + 2
+    nl = ll - 2
+    if kind == 'd'
+      bytes_clear child
+      bytes_push child p n
+      if has_slash == 0; bytes_push_u8 child '/'; end
+      bytes_push child np nl
+      uf_walk_dir_fast cfg (bytes_ptr child) (bytes_len child) child_depth
+    elif kind == 'f' || kind == 'l'
+      # Zero-allocation inline leaf filtering before any path join or lstat!
+      if child_depth < cfg.min_depth; continue; end
+      if cfg.fast_type_mask == 2; continue; end
+      if cfg.fast_type_mask == 1 && kind != 'f'; continue; end
+      if cfg.fast_type_mask == 4 && kind != 'l'; continue; end
+      if kind == 'l' && cfg.fast_empty != 0; continue; end
+      if cfg.fast_name_len >= 0 && (uf_glob_match cfg.fast_name_ptr cfg.fast_name_len np nl cfg.fast_name_icase) == 0
+        continue
+      end
+      if kind == 'l'
+        if cfg.fast_action <= 1
+          uf_fast_emit_joined cfg p n has_slash np nl term
+        else
+          cfg.matched += 1
         end
+      elif need_file_stat == 0
+        if cfg.fast_action <= 1
+          uf_fast_emit_joined cfg p n has_slash np nl term
+        else
+          cfg.matched += 1
+        end
+      else
         bytes_clear child
         bytes_push child p n
         if has_slash == 0; bytes_push_u8 child '/'; end
         bytes_push child np nl
         cp = bytes_ptr child
         cl = bytes_len child
-        if kind == 'l'
-          if cfg.only_empty == 0 && cfg.size_mode == 0
-            emit_match cfg cp cl -3
-          end
-        elif need_file_stat == 0
-          emit_match cfg cp cl 0
-        else
-          fst = path_stat cp cl
-          if fst >= 0 && (entry_matches cfg cp cl fst child_depth 0) != 0
-            emit_match cfg cp cl fst
-          end
+        fst = path_stat cp cl
+        if fst >= 0
+          if cfg.fast_empty != 0 && fst != 0; continue; end
+          if (uf_fast_size_ok cfg fst) == 0; continue; end
+          uf_fast_emit cfg cp cl fst
         end
-      else
-        # Fallback for filesystems returning DT_UNKNOWN (`?`)
-        bytes_clear child
-        bytes_push child p n
-        if has_slash == 0; bytes_push_u8 child '/'; end
-        bytes_push child np nl
-        walk cfg (bytes_ptr child) (bytes_len child) child_depth
+      end
+    else
+      # Fallback for DT_UNKNOWN ('?')
+      bytes_clear child
+      bytes_push child p n
+      if has_slash == 0; bytes_push_u8 child '/'; end
+      bytes_push child np nl
+      cp = bytes_ptr child
+      cl = bytes_len child
+      st = path_stat cp cl
+      if st == -2
+        uf_walk_dir_fast cfg cp cl child_depth
+      elif st != -1 && child_depth >= cfg.min_depth
+        is_f = st >= 0
+        if cfg.fast_type_mask == 2; continue; end
+        if cfg.fast_type_mask == 1 && is_f == 0; continue; end
+        if cfg.fast_type_mask == 4 && is_f != 0; continue; end
+        if cfg.fast_name_len >= 0 && (uf_glob_match cfg.fast_name_ptr cfg.fast_name_len np nl cfg.fast_name_icase) == 0
+          continue
+        end
+        if cfg.fast_empty != 0 && (is_f == 0 || st != 0); continue; end
+        if cfg.fast_size_mode != 0 && (is_f == 0 || (uf_fast_size_ok cfg st) == 0); continue; end
+        uf_fast_emit cfg cp cl (if is_f != 0 then st else 0 end)
       end
     end
   end
   0
 
-# Entry point for any root path (file, dir, symlink, or missing).
-io walk (cfg:FindCfg, p, n, depth)
+io uf_walk_root_fast (cfg:FindCfg, p, n)
   st = path_stat p n
   if st == -1
-    io_write 2 "ultrafind: "
+    io_write 2 "find: "
     io_write 2 p n
     io_write 2 ": No such file or directory\n"
     cfg.had_err = 1
@@ -252,138 +180,636 @@ io walk (cfg:FindCfg, p, n, depth)
     return 0
   end
   if st == -2
-    walk_dir cfg p n depth
+    uf_walk_dir_fast cfg p n 0
     return 0
   end
-  if (entry_matches cfg p n st depth 0) != 0
-    emit_match cfg p n st
+  if cfg.min_depth > 0; return 0; end
+  is_f = st >= 0
+  if cfg.fast_type_mask == 2; return 0; end
+  if cfg.fast_type_mask == 1 && is_f == 0; return 0; end
+  if cfg.fast_type_mask == 4 && is_f != 0; return 0; end
+  if cfg.fast_name_len >= 0
+    bs = uf_basename_start p n
+    be = uf_basename_end p n
+    if (uf_glob_match cfg.fast_name_ptr cfg.fast_name_len (p + bs) (be - bs) cfg.fast_name_icase) == 0
+      return 0
+    end
+  end
+  if cfg.fast_empty != 0 && (is_f == 0 || st != 0); return 0; end
+  if cfg.fast_size_mode != 0 && (is_f == 0 || (uf_fast_size_ok cfg st) == 0); return 0; end
+  uf_fast_emit cfg p n (if is_f != 0 then st else 0 end)
+  0
+
+# Initialize an EntryCtx cleanly.
+io uf_init_entry (e:EntryCtx, pp, pl, np, nl, kind, depth, follow)
+  e.path_p = pp
+  e.path_l = pl
+  e.name_p = np
+  e.name_l = nl
+  e.kind = kind
+  e.depth = depth
+  e.file_size = -1
+  e.is_empty_dir = -1
+  e.dir_entries = 0
+  e.meta_loaded = 0
+  e.dev = 0
+  e.ino = 0
+  e.mode = 0
+  e.mtime_sec = 0
+  e.mtime_nsec = 0
+  e.follow_sym = follow
+  0
+
+# General AST recursive directory walk (supports all options, predicates, actions, -d, -s, -L, -H, -x, -X, -prune, -delete, -exec).
+io uf_walk_dir_ast (cfg:FindCfg, e:EntryCtx)
+  if cfg.quit_flag != 0; return 0; end
+
+  if cfg.xargs_safe != 0 && (uf_has_xargs_bad e.path_p e.path_l) != 0
+    io_write 2 "find: "
+    io_write 2 e.path_p e.path_l
+    io_write 2 ": illegal path\n"
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+
+  # Check -x (same filesystem): evaluate mountpoint itself, but do NOT descend if dev != root_dev!
+  skip_descend = 0
+  if cfg.same_fs != 0 && e.depth > 0
+    if e.meta_loaded == 0; uf_ensure_meta cfg e; end
+    if e.meta_loaded != 0 && e.dev != cfg.root_dev
+      skip_descend = 1
+    end
+  end
+
+  # Check -L symlink cycle detection via ancestor (dev, ino) stack
+  pushed_anc = 0
+  if cfg.symlink_mode == 2
+    if e.meta_loaded == 0; uf_ensure_meta cfg e; end
+    if e.meta_loaded != 0
+      if (uf_anc_contains cfg e.dev e.ino) != 0
+        # Cycle detected: evaluate this entry itself, do NOT descend!
+        if e.depth >= cfg.min_depth
+          uf_eval_node cfg cfg.root_expr e
+        end
+        return 0
+      end
+      uf_anc_push cfg e.dev e.ino
+      pushed_anc = 1
+    end
+  end
+
+  # Pre-order evaluation (default when depth_first == 0)
+  if cfg.depth_first == 0
+    cfg.pruned = 0
+    if e.depth >= cfg.min_depth
+      uf_eval_node cfg cfg.root_expr e
+    end
+    if cfg.quit_flag != 0
+      if pushed_anc != 0; uf_anc_pop cfg; end
+      return 0
+    end
+    if cfg.pruned != 0
+      cfg.pruned = 0
+      if pushed_anc != 0; uf_anc_pop cfg; end
+      return 0
+    end
+  end
+
+  # Descend into children if allowed by -maxdepth and -x
+  if skip_descend == 0 && (cfg.max_depth < 0 || e.depth < cfg.max_depth)
+    entries = e.dir_entries
+    if entries == 0
+      entries = dir_list_typed e.path_p e.path_l
+    end
+    if entries == 0
+      io_write 2 "find: "
+      io_write 2 e.path_p e.path_l
+      io_write 2 ": Permission denied\n"
+      cfg.had_err = 1
+      RECORD_ERR
+    else
+      p = e.path_p
+      n = e.path_l
+      child_depth = e.depth + 1
+      has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
+      child_follow = if cfg.symlink_mode == 2 then 1 else 0 end
+      child = bytes_new (n + 64)
+      ce:EntryCtx = alloc EntryCtx
+
+      if cfg.sort_entries == 0 && cfg.needs_batch_meta == 0 && cfg.symlink_mode != 2
+        # If `-size` is present without full batch_meta, pre-batch-stat ONLY subdirs/symlinks
+        # in one `/usr/bin/stat` call so 100 subdirs take 1 fork instead of 100 forks, while all
+        # regular files stay on zero-fork native `path_stat`!
+        nonf_p = vec_new 1
+        nonf_l = vec_new 1
+        nonf_ok = 0
+        nf_dev = vec_new 1
+        nf_ino = vec_new 1
+        nf_kind = vec_new 1
+        nf_mode = vec_new 1
+        nf_size = vec_new 1
+        nf_msec = vec_new 1
+        nf_mnsec = vec_new 1
+        if cfg.needs_size_dir_meta != 0
+          nonf_p = vec_new 16
+          nonf_l = vec_new 16
+          for_lines lp0 ll0 in entries
+            if ll0 < 3; continue; end
+            k0 = ptr_read_u8 lp0 0
+            if k0 == 'd' || k0 == 'l'
+              vec_push nonf_p lp0
+              vec_push nonf_l ll0
+            end
+          end
+          nnf = vec_len nonf_p
+          if nnf > 1
+            nf_dev = vec_new nnf
+            nf_ino = vec_new nnf
+            nf_kind = vec_new nnf
+            nf_mode = vec_new nnf
+            nf_size = vec_new nnf
+            nf_msec = vec_new nnf
+            nf_mnsec = vec_new nnf
+            all_ok = 1
+            pos0 = 0
+            while pos0 < nnf
+              cnt0 = nnf - pos0
+              if cnt0 > 200; cnt0 = 200; end
+              if (uf_stat_batch cfg p n has_slash nonf_p nonf_l pos0 cnt0 0 nf_dev nf_ino nf_kind nf_mode nf_size nf_msec nf_mnsec) == 0
+                all_ok = 0
+                break
+              end
+              pos0 += cnt0
+            end
+            if all_ok != 0 && (vec_len nf_size) == nnf
+              nonf_ok = 1
+            end
+          end
+        end
+        nf_cursor = 0
+        # Unsorted zero-lstat AST loop!
+        for_lines lp ll in entries
+          if cfg.quit_flag != 0; break; end
+          if ll < 3; continue; end
+          kind = ptr_read_u8 lp 0
+          np = lp + 2
+          nl = ll - 2
+          bytes_clear child
+          bytes_push child p n
+          if has_slash == 0; bytes_push_u8 child '/'; end
+          bytes_push child np nl
+          cp = bytes_ptr child
+          cl = bytes_len child
+          if kind == 'd'
+            uf_init_entry ce cp cl np nl 'd' child_depth 0
+            if nonf_ok != 0
+              ce.dev = nf_dev[nf_cursor]
+              ce.ino = nf_ino[nf_cursor]
+              ce.mode = nf_mode[nf_cursor]
+              ce.file_size = nf_size[nf_cursor]
+              ce.mtime_sec = nf_msec[nf_cursor]
+              ce.mtime_nsec = nf_mnsec[nf_cursor]
+              ce.meta_loaded = 1
+              nf_cursor += 1
+            end
+            uf_walk_dir_ast cfg ce
+          elif kind == 'f' || kind == 'l'
+            cur_nf = -1
+            if kind == 'l' && nonf_ok != 0
+              cur_nf = nf_cursor
+              nf_cursor += 1
+            end
+            if child_depth >= cfg.min_depth
+              if cfg.xargs_safe != 0 && (uf_has_xargs_bad cp cl) != 0
+                io_write 2 "find: "
+                io_write 2 cp cl
+                io_write 2 ": illegal path\n"
+                cfg.had_err = 1
+                RECORD_ERR
+                continue
+              end
+              uf_init_entry ce cp cl np nl kind child_depth 0
+              if cur_nf >= 0
+                ce.dev = nf_dev[cur_nf]
+                ce.ino = nf_ino[cur_nf]
+                ce.mode = nf_mode[cur_nf]
+                ce.file_size = nf_size[cur_nf]
+                ce.mtime_sec = nf_msec[cur_nf]
+                ce.mtime_nsec = nf_mnsec[cur_nf]
+                ce.meta_loaded = 1
+              end
+              uf_eval_node cfg cfg.root_expr ce
+            end
+          else
+            # DT_UNKNOWN fallback
+            uf_init_entry ce cp cl np nl '?' child_depth 0
+            if (uf_stat_one cfg cp cl 0 ce) != 0
+              if ce.kind == 'd'
+                uf_walk_dir_ast cfg ce
+              elif child_depth >= cfg.min_depth
+                if cfg.xargs_safe != 0 && (uf_has_xargs_bad cp cl) != 0
+                  io_write 2 "find: "
+                  io_write 2 cp cl
+                  io_write 2 ": illegal path\n"
+                  cfg.had_err = 1
+                  RECORD_ERR
+                  continue
+                end
+                uf_eval_node cfg cfg.root_expr ce
+              end
+            end
+          end
+        end
+      else
+        # Collected loop for `-s` sorting, batched `/usr/bin/stat`, and `-L` symlink following!
+        ent_p = vec_new 32
+        ent_l = vec_new 32
+        for_lines lp ll in entries
+          if ll < 3; continue; end
+          vec_push ent_p lp
+          vec_push ent_l ll
+        end
+        nent = vec_len ent_p
+        if cfg.sort_entries != 0 && nent > 1
+          uf_sort_entries ent_p ent_l 0 (nent - 1)
+        end
+
+        # Optionally batch-stat entries in chunks of 200
+        use_batch = cfg.needs_batch_meta != 0 && nent > 0
+        b_ok = vec_new 1
+        b_dev = vec_new 1
+        b_ino = vec_new 1
+        b_kind = vec_new 1
+        b_mode = vec_new 1
+        b_size = vec_new 1
+        b_msec = vec_new 1
+        b_mnsec = vec_new 1
+        if use_batch != 0
+          b_ok = vec_new nent
+          b_dev = vec_new nent
+          b_ino = vec_new nent
+          b_kind = vec_new nent
+          b_mode = vec_new nent
+          b_size = vec_new nent
+          b_msec = vec_new nent
+          b_mnsec = vec_new nent
+          pos = 0
+          while pos < nent
+            cnt = nent - pos
+            if cnt > 200; cnt = 200; end
+            c_dev = vec_new cnt
+            c_ino = vec_new cnt
+            c_kind = vec_new cnt
+            c_mode = vec_new cnt
+            c_size = vec_new cnt
+            c_msec = vec_new cnt
+            c_mnsec = vec_new cnt
+            ok = uf_stat_batch cfg p n has_slash ent_p ent_l pos cnt child_follow c_dev c_ino c_kind c_mode c_size c_msec c_mnsec
+            if ok != 0
+              for k 0 cnt
+                vec_push b_ok 1
+                vec_push b_dev c_dev[k]
+                vec_push b_ino c_ino[k]
+                vec_push b_kind c_kind[k]
+                vec_push b_mode c_mode[k]
+                vec_push b_size c_size[k]
+                vec_push b_msec c_msec[k]
+                vec_push b_mnsec c_mnsec[k]
+              end
+            else
+              for k 0 cnt
+                vec_push b_ok 0
+                vec_push b_dev 0
+                vec_push b_ino 0
+                vec_push b_kind 0
+                vec_push b_mode 0
+                vec_push b_size 0
+                vec_push b_msec 0
+                vec_push b_mnsec 0
+              end
+            end
+            pos += cnt
+          end
+        end
+
+        for idx 0 nent
+          if cfg.quit_flag != 0; break; end
+          lp = ent_p[idx]
+          ll = ent_l[idx]
+          kind = ptr_read_u8 lp 0
+          np = lp + 2
+          nl = ll - 2
+          bytes_clear child
+          bytes_push child p n
+          if has_slash == 0; bytes_push_u8 child '/'; end
+          bytes_push child np nl
+          cp = bytes_ptr child
+          cl = bytes_len child
+          uf_init_entry ce cp cl np nl kind child_depth child_follow
+          if use_batch != 0 && b_ok[idx] != 0
+            ce.dev = b_dev[idx]
+            ce.ino = b_ino[idx]
+            ce.kind = b_kind[idx]
+            ce.mode = b_mode[idx]
+            ce.file_size = b_size[idx]
+            ce.mtime_sec = b_msec[idx]
+            ce.mtime_nsec = b_mnsec[idx]
+            ce.meta_loaded = 1
+          elif kind == '?' || (child_follow != 0 && (kind == 'l' || kind == 'd'))
+            if (uf_stat_one cfg cp cl child_follow ce) == 0
+              continue
+            end
+          end
+
+          if ce.kind == 'd'
+            uf_walk_dir_ast cfg ce
+          else
+            if child_depth >= cfg.min_depth
+              if cfg.xargs_safe != 0 && (uf_has_xargs_bad cp cl) != 0
+                io_write 2 "find: "
+                io_write 2 cp cl
+                io_write 2 ": illegal path\n"
+                cfg.had_err = 1
+                RECORD_ERR
+                continue
+              end
+              uf_eval_node cfg cfg.root_expr ce
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # Post-order evaluation (-d / -depth / -delete)
+  if cfg.depth_first != 0 && cfg.quit_flag == 0
+    if e.depth >= cfg.min_depth
+      uf_eval_node cfg cfg.root_expr e
+    end
+  end
+
+  if pushed_anc != 0
+    uf_anc_pop cfg
   end
   0
 
-io parse_size_spec (cfg:FindCfg, p, n) -> i64
-  if n <= 0; return -1; end
-  off = 0
-  mode = 3
-  c0 = ptr_read_u8 p 0
-  if c0 == '+'
-    mode = 1; off = 1
-  elif c0 == '-'
-    mode = 2; off = 1
+# Walk one command-line root path in general AST mode.
+io uf_walk_root_ast (cfg:FindCfg, p, n)
+  if cfg.quit_flag != 0; return 0; end
+  follow = if cfg.symlink_mode != 0 then 1 else 0 end
+  bs = uf_basename_start p n
+  be = uf_basename_end p n
+  e:EntryCtx = alloc EntryCtx
+  uf_init_entry e p n (p + bs) (be - bs) '?' 0 follow
+
+  if follow != 0 || cfg.needs_batch_meta != 0 || cfg.same_fs != 0
+    if (uf_stat_one cfg p n follow e) == 0
+      io_write 2 "find: "
+      io_write 2 p n
+      io_write 2 ": No such file or directory\n"
+      cfg.had_err = 1
+      RECORD_ERR
+      return 0
+    end
+    if cfg.same_fs != 0
+      cfg.root_dev = e.dev
+    end
+  else
+    st = path_stat p n
+    if st == -1
+      io_write 2 "find: "
+      io_write 2 p n
+      io_write 2 ": No such file or directory\n"
+      cfg.had_err = 1
+      RECORD_ERR
+      return 0
+    end
+    if st == -2
+      e.kind = 'd'
+    elif st >= 0
+      e.kind = 'f'
+      e.file_size = st
+    else
+      # Symlink or special file
+      e.kind = 'l'
+      # If AST checks special types or needs exact kind, lazy stat will resolve it if needed
+      if (uf_stat_one cfg p n 0 e) == 0
+        e.kind = 'l'
+      end
+    end
   end
-  end_i = n
-  mult = 512
-  last = ptr_read_u8 p (n - 1)
-  if last == 'c'
-    mult = 1; end_i -= 1
-  elif last == 'k'
-    mult = 1024; end_i -= 1
-  elif last == 'M'
-    mult = 1048576; end_i -= 1
-  elif last == 'G'
-    mult = 1073741824; end_i -= 1
+
+  if e.kind == 'd'
+    uf_walk_dir_ast cfg e
+  else
+    if cfg.min_depth <= 0
+      if cfg.xargs_safe != 0 && (uf_has_xargs_bad p n) != 0
+        io_write 2 "find: "
+        io_write 2 p n
+        io_write 2 ": illegal path\n"
+        cfg.had_err = 1
+        RECORD_ERR
+        return 0
+      end
+      uf_eval_node cfg cfg.root_expr e
+    end
   end
-  if end_i <= off; return -1; end
-  val = parse_i64 (p + off) (end_i - off)
-  cfg.size_mode = mode
-  cfg.size_bytes = val * mult
   0
 
 io main ()
   START
-  cfg:FindCfg = buf_alloc 128
-  cfg.type_filter = 0
-  cfg.name_ptr = 0
-  cfg.name_len = 0
-  cfg.name_icase = 0
+  cfg:FindCfg = alloc FindCfg
+  cfg.symlink_mode = 0
+  cfg.regex_ere = 0
+  cfg.sort_entries = 0
+  cfg.depth_first = 0
+  cfg.same_fs = 0
+  cfg.xargs_safe = 0
   cfg.min_depth = 0
   cfg.max_depth = -1
-  cfg.size_mode = 0
-  cfg.size_bytes = 0
-  cfg.only_empty = 0
-  cfg.count_only = 0
-  cfg.show_du = 0
+  cfg.fast_mode = 0
+  cfg.fast_type_mask = 0
+  cfg.fast_name_ptr = 0
+  cfg.fast_name_len = -1
+  cfg.fast_name_icase = 0
+  cfg.fast_size_mode = 0
+  cfg.fast_size_val = 0
+  cfg.fast_size_blocks = 0
+  cfg.fast_empty = 0
+  cfg.fast_action = 0
+  cfg.needs_batch_meta = 0
+  cfg.needs_size_dir_meta = 0
+  cfg.needs_empty = 0
+  cfg.needs_now = 0
+  cfg.has_delete = 0
+  cfg.has_action = 0
+  cfg.has_prune = 0
+  cfg.has_exec = 0
+  cfg.root_expr = -1
+  cfg.ast_op = vec_new 32
+  cfg.ast_a = vec_new 32
+  cfg.ast_b = vec_new 32
+  cfg.ast_c = vec_new 32
+  cfg.ast_d = vec_new 32
+  cfg.exec_arg_start = vec_new 4
+  cfg.exec_arg_count = vec_new 4
+  cfg.exec_is_plus = vec_new 4
+  cfg.exec_is_dir = vec_new 4
+  cfg.exec_batch_buf = vec_new 4
+  cfg.exec_batch_cnt = vec_new 4
+  cfg.exec_args_p = vec_new 16
+  cfg.exec_args_l = vec_new 16
+  cfg.tok_idx = 0
+  cfg.tok_end = 0
+  cfg.now_sec = 0
+  cfg.root_dev = 0
+  cfg.pruned = 0
+  cfg.quit_flag = 0
+  cfg.had_err = 0
   cfg.matched = 0
   cfg.total_bytes = 0
-  cfg.had_err = 0
+  cfg.count_only = 0
+  cfg.show_du = 0
   cfg.out = bytes_new 65536
+  cfg.tmp_cmd = bytes_new 1024
+  cfg.anc_dev = vec_new 16
+  cfg.anc_ino = vec_new 16
 
   argc = arg_count
   roots_p = vec_new 8
   roots_l = vec_new 8
+
+  # Stage 1: Parse pre-path options ([-H|-L|-P] [-EXdsx] [-f path] [--])
   i = 0
-  parsing_roots = 1
   while i < argc
     ap = arg_ptr i
     al = arg_len i
-    if parsing_roots != 0 && (al == 0 || (ptr_read_u8 ap 0) != '-')
-      vec_push roots_p ap
-      vec_push roots_l al
-      i += 1
-      continue
+    if al <= 1 || (ptr_read_u8 ap 0) != '-'
+      break
     end
-    parsing_roots = 0
-    if (str_eq ap al "-type") != 0 && i + 1 < argc
-      tp = arg_ptr (i + 1)
-      tl = arg_len (i + 1)
-      if (str_eq tp tl "f") != 0
-        cfg.type_filter = 1
-      elif (str_eq tp tl "d") != 0
-        cfg.type_filter = 2
-      elif (str_eq tp tl "l") != 0
-        cfg.type_filter = 3
+    if (str_eq ap al "--") != 0
+      i += 1
+      break
+    end
+    k = 1
+    while k < al
+      c = ptr_read_u8 ap k
+      if c == 'H'
+        cfg.symlink_mode = 1
+      elif c == 'L'
+        cfg.symlink_mode = 2
+      elif c == 'P'
+        cfg.symlink_mode = 0
+      elif c == 'E'
+        cfg.regex_ere = 1
+      elif c == 'X'
+        cfg.xargs_safe = 1
+      elif c == 'd'
+        cfg.depth_first = 1
+      elif c == 's'
+        cfg.sort_entries = 1
+      elif c == 'x'
+        cfg.same_fs = 1
+      elif c == 'f'
+        if k + 1 < al
+          vec_push roots_p (ap + k + 1)
+          vec_push roots_l (al - k - 1)
+          k = al
+          break
+        elif i + 1 < argc
+          i += 1
+          vec_push roots_p (arg_ptr i)
+          vec_push roots_l (arg_len i)
+          break
+        else
+          io_write 2 "find: option requires an argument -- f\n"
+          uf_usage_exit
+        end
       else
-        io_write 2 "ultrafind: unsupported -type\n"
-        exit 2
+        io_write 2 "find: illegal option -- "
+        io_write 2 (ap + k) 1
+        io_write 2 "\n"
+        uf_usage_exit
       end
-      i += 2
-    elif (str_eq ap al "-name") != 0 && i + 1 < argc
-      cfg.name_ptr = arg_ptr (i + 1)
-      cfg.name_len = arg_len (i + 1)
-      cfg.name_icase = 0
-      i += 2
-    elif (str_eq ap al "-iname") != 0 && i + 1 < argc
-      cfg.name_ptr = arg_ptr (i + 1)
-      cfg.name_len = arg_len (i + 1)
-      cfg.name_icase = 1
-      i += 2
-    elif (str_eq ap al "-maxdepth") != 0 && i + 1 < argc
-      cfg.max_depth = parse_i64 (arg_ptr (i + 1)) (arg_len (i + 1))
-      i += 2
-    elif (str_eq ap al "-mindepth") != 0 && i + 1 < argc
-      cfg.min_depth = parse_i64 (arg_ptr (i + 1)) (arg_len (i + 1))
-      i += 2
-    elif (str_eq ap al "-size") != 0 && i + 1 < argc
-      if (parse_size_spec cfg (arg_ptr (i + 1)) (arg_len (i + 1))) != 0
-        io_write 2 "ultrafind: invalid -size\n"
-        exit 2
-      end
-      i += 2
-    elif (str_eq ap al "-empty") != 0
-      cfg.only_empty = 1
-      i += 1
-    elif (str_eq ap al "-count") != 0
-      cfg.count_only = 1
-      i += 1
-    elif (str_eq ap al "-du") != 0
-      cfg.show_du = 1
-      i += 1
-    else
-      io_write 2 "ultrafind: unknown option: "
-      io_write 2 ap al
-      io_write 2 "\n"
-      exit 2
+      k += 1
     end
+    i += 1
+  end
+
+  # Stage 2: Collect starting paths (stops at first arg starting with '-', '!', or '(')
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if al > 0
+      c0 = ptr_read_u8 ap 0
+      if c0 == '-' || c0 == '!' || c0 == '('
+        break
+      end
+    end
+    vec_push roots_p ap
+    vec_push roots_l al
+    i += 1
   end
 
   nroots = vec_len roots_p
   if nroots == 0
-    walk cfg "." 1 0
+    uf_usage_exit
+  end
+  if cfg.sort_entries != 0 && nroots > 1
+    uf_sort_roots roots_p roots_l 0 (nroots - 1)
+  end
+
+  if cfg.same_fs != 0 || cfg.symlink_mode == 2
+    cfg.needs_batch_meta = 1
+  end
+
+  # Stage 3: Parse expression AST
+  cfg.tok_idx = i
+  cfg.tok_end = argc
+  if i < argc
+    root_id = uf_parse_comma cfg
+    if cfg.tok_idx < cfg.tok_end
+      uf_err_arg_exit (arg_ptr cfg.tok_idx) (arg_len cfg.tok_idx) "unexpected token" 16
+    end
+    if cfg.has_action == 0
+      pnode = uf_ast_new cfg 17 0 0 0 0
+      root_id = uf_ast_new cfg 3 root_id pnode 0 0
+    end
+    cfg.root_expr = root_id
+  else
+    cfg.root_expr = uf_ast_new cfg 17 0 0 0 0
+  end
+
+  # Reject -delete with -L (matches macOS find)
+  if cfg.has_delete != 0 && cfg.symlink_mode == 2
+    uf_err_exit "-delete: -L is not allowed" 26
+  end
+
+  # Fetch current epoch time once if -mtime / -mmin used
+  if cfg.needs_now != 0
+    uf_get_now_sec cfg
+  end
+
+  # Enable zero-lstat fast path when eligible!
+  uf_try_enable_fast_path cfg
+
+  # Stage 4: Traverse all roots
+  if cfg.fast_mode != 0
+    for r 0 nroots
+      uf_walk_root_fast cfg roots_p[r] roots_l[r]
+    end
   else
     for r 0 nroots
-      walk cfg roots_p[r] roots_l[r] 0
+      if cfg.quit_flag != 0; break; end
+      uf_walk_root_ast cfg roots_p[r] roots_l[r]
     end
   end
 
+  # Flush any pending -exec ... {} + batches
+  uf_flush_all_exec cfg
+
+  # Emit summary for -count / -du extensions
   out = cfg.out
   if cfg.count_only != 0
     bytes_push_i64 out cfg.matched
@@ -394,9 +820,7 @@ io main ()
     bytes_push_i64 out cfg.matched
     bytes_push_u8 out '\n'
   end
-  if (bytes_len out) > 0
-    io_write 1 (bytes_ptr out) (bytes_len out)
-  end
+  uf_flush_out cfg
   FINISH
   if cfg.had_err != 0
     exit 1

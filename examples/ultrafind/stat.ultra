@@ -1,0 +1,380 @@
+# Lazy & batched `/usr/bin/stat` metadata fetcher (100% `ext:0`, zero C additions!),
+# only invoked when expression/options actually need mtime/perm/dev/ino/symlink-target/special-type.
+# Also includes `-L` ancestor cycle stack and `-s` O(N log N) lexicographical entry sorter.
+
+io uf_parse_octal (p, n) -> i64
+  v = 0
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '7'
+      return -1
+    end
+    v = (v << 3) | (c - '0')
+  end
+  v
+
+io uf_parse_dec_signed (p, n) -> i64
+  if n <= 0; return 0; end
+  neg = 0
+  i = 0
+  if (ptr_read_u8 p 0) == '-'
+    neg = 1
+    i = 1
+  elif (ptr_read_u8 p 0) == '+'
+    i = 1
+  end
+  v = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if c >= '0' && c <= '9'
+      v = v * 10 + (c - '0')
+    end
+    i += 1
+  end
+  if neg != 0 then (0 - v) else v end
+
+io uf_mode_char_to_kind (c) -> i64
+  if c == '-'
+    return 'f'
+  elif c == 'd'
+    return 'd'
+  elif c == 'l'
+    return 'l'
+  elif c == 'b'
+    return 'b'
+  elif c == 'c'
+    return 'c'
+  elif c == 'p'
+    return 'p'
+  elif c == 's'
+    return 's'
+  end
+  '?'
+
+# Parse one stat line: "<dev> <ino> <Sp> <Op> <size> <sec.nsec>" into EntryCtx.
+# Returns 1 on success, 0 on parse error.
+io uf_parse_stat_line (lp, ll, e:EntryCtx) -> i64
+  pos = 0
+  # Field 0: dev
+  s0 = pos
+  while pos < ll && (ptr_read_u8 lp pos) != ' '; pos += 1; end
+  if pos <= s0 || pos >= ll; return 0; end
+  dev = uf_parse_dec_signed (lp + s0) (pos - s0)
+  pos += 1
+
+  # Field 1: ino
+  s1 = pos
+  while pos < ll && (ptr_read_u8 lp pos) != ' '; pos += 1; end
+  if pos <= s1 || pos >= ll; return 0; end
+  ino = uf_parse_dec_signed (lp + s1) (pos - s1)
+  pos += 1
+
+  # Field 2: Sp (e.g. -rw-r--r--)
+  s2 = pos
+  while pos < ll && (ptr_read_u8 lp pos) != ' '; pos += 1; end
+  if pos <= s2 || pos >= ll; return 0; end
+  kind = uf_mode_char_to_kind (ptr_read_u8 lp s2)
+  pos += 1
+
+  # Field 3: Op (octal mode)
+  s3 = pos
+  while pos < ll && (ptr_read_u8 lp pos) != ' '; pos += 1; end
+  if pos <= s3 || pos >= ll; return 0; end
+  omode = uf_parse_octal (lp + s3) (pos - s3)
+  if omode < 0; omode = 0; end
+  pos += 1
+
+  # Field 4: size
+  s4 = pos
+  while pos < ll && (ptr_read_u8 lp pos) != ' '; pos += 1; end
+  if pos <= s4 || pos >= ll; return 0; end
+  sz = uf_parse_dec_signed (lp + s4) (pos - s4)
+  pos += 1
+
+  # Field 5: sec[.nsec]
+  s5 = pos
+  dot = -1
+  while pos < ll && (ptr_read_u8 lp pos) != ' ' && (ptr_read_u8 lp pos) != '\r'
+    if (ptr_read_u8 lp pos) == '.' && dot < 0
+      dot = pos
+    end
+    pos += 1
+  end
+  if pos <= s5; return 0; end
+  msec = 0
+  mnsec = 0
+  if dot >= 0
+    msec = uf_parse_dec_signed (lp + s5) (dot - s5)
+    # Pad/truncate fractional digits to 9 digits (nanoseconds)
+    frac_p = lp + dot + 1
+    frac_l = pos - (dot + 1)
+    scale = 100000000
+    k = 0
+    while k < frac_l && scale > 0
+      d = (ptr_read_u8 frac_p k) - '0'
+      if d >= 0 && d <= 9
+        mnsec += d * scale
+      end
+      scale = scale / 10
+      k += 1
+    end
+  else
+    msec = uf_parse_dec_signed (lp + s5) (pos - s5)
+  end
+
+  e.dev = dev
+  e.ino = ino
+  e.kind = kind
+  e.mode = omode & 4095
+  e.file_size = sz
+  e.mtime_sec = msec
+  e.mtime_nsec = mnsec
+  e.meta_loaded = 1
+  1
+
+# Stat one path via `/usr/bin/stat`. If follow != 0, tries `-L` first and falls back to lstat on broken symlink.
+io uf_stat_one (cfg:FindCfg, p, n, follow, e:EntryCtx) -> i64
+  cmd = cfg.tmp_cmd
+  out = bytes_new 128
+  need_dev = cfg.same_fs != 0 || cfg.symlink_mode == 2
+  if follow != 0
+    bytes_clear cmd
+    if need_dev != 0
+      bytes_push cmd "/usr/bin/stat -L -f '%d %i %Sp %Op %z %Fm' -- "
+    else
+      bytes_push cmd "/usr/bin/stat -L -f '0 %i %Sp %Op %z %Fm' -- "
+    end
+    uf_push_shell_quoted cmd p n
+    bytes_push cmd " 2>/dev/null"
+    bytes_clear out
+    rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) out
+    if rc == 0 && (bytes_len out) > 0
+      for_lines lp ll in out
+        if ll > 0
+          if (uf_parse_stat_line lp ll e) != 0
+            return 1
+          end
+        end
+      end
+    end
+  end
+  bytes_clear cmd
+  if need_dev != 0
+    bytes_push cmd "/usr/bin/stat -f '%d %i %Sp %Op %z %Fm' -- "
+  else
+    bytes_push cmd "/usr/bin/stat -f '0 %i %Sp %Op %z %Fm' -- "
+  end
+  uf_push_shell_quoted cmd p n
+  bytes_push cmd " 2>/dev/null"
+  bytes_clear out
+  rc2 = proc_exec (bytes_ptr cmd) (bytes_len cmd) out
+  if rc2 == 0 && (bytes_len out) > 0
+    for_lines lp ll in out
+      if ll > 0
+        if (uf_parse_stat_line lp ll e) != 0
+          return 1
+        end
+      end
+    end
+  end
+  0
+
+# Ensure EntryCtx has full metadata loaded (dev/ino/kind/mode/size/mtime).
+io uf_ensure_meta (cfg:FindCfg, e:EntryCtx) -> i64
+  if e.meta_loaded != 0
+    return 1
+  end
+  uf_stat_one cfg e.path_p e.path_l e.follow_sym e
+
+# Batch-stat `count` entries starting at `start_idx` in one `/usr/bin/stat` call.
+# Returns 1 if all `count` entries succeeded and were pushed to out_* vecs, else 0.
+io uf_stat_batch (cfg:FindCfg, dp, dl, has_slash, ent_p:vec, ent_l:vec, start_idx, count, follow, out_dev:vec, out_ino:vec, out_kind:vec, out_mode:vec, out_size:vec, out_msec:vec, out_mnsec:vec) -> i64
+  if count <= 0; return 1; end
+  cmd = cfg.tmp_cmd
+  bytes_clear cmd
+  need_dev = cfg.same_fs != 0 || cfg.symlink_mode == 2
+  if follow != 0
+    if need_dev != 0
+      bytes_push cmd "/usr/bin/stat -L -f '%d %i %Sp %Op %z %Fm' --"
+    else
+      bytes_push cmd "/usr/bin/stat -L -f '0 %i %Sp %Op %z %Fm' --"
+    end
+  else
+    if need_dev != 0
+      bytes_push cmd "/usr/bin/stat -f '%d %i %Sp %Op %z %Fm' --"
+    else
+      bytes_push cmd "/usr/bin/stat -f '0 %i %Sp %Op %z %Fm' --"
+    end
+  end
+  child = bytes_new (dl + 64)
+  for k 0 count
+    idx = start_idx + k
+    lp = ent_p[idx]
+    ll = ent_l[idx]
+    np = lp + 2
+    nl = ll - 2
+    bytes_clear child
+    bytes_push child dp dl
+    if has_slash == 0; bytes_push_u8 child '/'; end
+    bytes_push child np nl
+    bytes_push_u8 cmd ' '
+    uf_push_shell_quoted cmd (bytes_ptr child) (bytes_len child)
+  end
+  bytes_push cmd " 2>/dev/null"
+  out = bytes_new (count * 64)
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) out
+  if rc != 0
+    return 0
+  end
+  tmp_e:EntryCtx = alloc EntryCtx
+  parsed = 0
+  for_lines lp ll in out
+    if ll <= 0; continue; end
+    if (uf_parse_stat_line lp ll tmp_e) == 0
+      return 0
+    end
+    vec_push out_dev tmp_e.dev
+    vec_push out_ino tmp_e.ino
+    vec_push out_kind tmp_e.kind
+    vec_push out_mode tmp_e.mode
+    vec_push out_size tmp_e.file_size
+    vec_push out_msec tmp_e.mtime_sec
+    vec_push out_mnsec tmp_e.mtime_nsec
+    parsed += 1
+  end
+  if parsed != count
+    return 0
+  end
+  1
+
+# Fetch current wall-clock epoch seconds once at startup (only when -mtime/-mmin used).
+io uf_get_now_sec (cfg:FindCfg) -> i64
+  if cfg.now_sec != 0
+    return cfg.now_sec
+  end
+  out = bytes_new 32
+  rc = proc_exec "/bin/date +%s" out
+  if rc == 0 && (bytes_len out) > 0
+    # Trim trailing newline
+    n = bytes_len out
+    p = bytes_ptr out
+    while n > 0 && ((ptr_read_u8 p (n - 1)) == '\n' || (ptr_read_u8 p (n - 1)) == '\r')
+      n -= 1
+    end
+    cfg.now_sec = uf_parse_dec_signed p n
+  end
+  cfg.now_sec
+
+# Ancestor (dev, ino) stack for `-L` symlink loop detection.
+io uf_anc_contains (cfg:FindCfg, dev, ino) -> i64
+  ad:vec = cfg.anc_dev
+  ai:vec = cfg.anc_ino
+  n = vec_len ad
+  for i 0 n
+    if ad[i] == dev && ai[i] == ino
+      return 1
+    end
+  end
+  0
+
+io uf_anc_push (cfg:FindCfg, dev, ino)
+  vec_push cfg.anc_dev dev
+  vec_push cfg.anc_ino ino
+  0
+
+io uf_anc_pop (cfg:FindCfg)
+  vec_pop cfg.anc_dev
+  vec_pop cfg.anc_ino
+  0
+
+# Compare two `dir_list_typed` entries by their basename (starting at offset 2).
+io uf_ent_cmp (p1, l1, p2, l2) -> i64
+  mem_cmp (p1 + 2) (l1 - 2) (p2 + 2) (l2 - 2)
+
+# In-place quicksort + insertion sort for `-s` root paths (raw pointer/len vecs).
+io uf_sort_roots (rp:vec, rl:vec, lo, hi)
+  if hi - lo <= 16
+    i = lo + 1
+    while i <= hi
+      kp = rp[i]
+      kl = rl[i]
+      j = i - 1
+      while j >= lo && (mem_cmp rp[j] rl[j] kp kl) > 0
+        rp[j + 1] = rp[j]
+        rl[j + 1] = rl[j]
+        j -= 1
+      end
+      rp[j + 1] = kp
+      rl[j + 1] = kl
+      i += 1
+    end
+    return 0
+  end
+  mid = lo + ((hi - lo) >> 1)
+  pp = rp[mid]
+  pl = rl[mid]
+  i = lo
+  j = hi
+  while i <= j
+    while (mem_cmp rp[i] rl[i] pp pl) < 0; i += 1; end
+    while (mem_cmp rp[j] rl[j] pp pl) > 0; j -= 1; end
+    if i <= j
+      tp = rp[i]
+      tl = rl[i]
+      rp[i] = rp[j]
+      rl[i] = rl[j]
+      rp[j] = tp
+      rl[j] = tl
+      i += 1
+      j -= 1
+    end
+  end
+  if lo < j; uf_sort_roots rp rl lo j; end
+  if i < hi; uf_sort_roots rp rl i hi; end
+  0
+
+# In-place quicksort + insertion sort for `-s` lexicographical directory order.
+io uf_sort_entries (ent_p:vec, ent_l:vec, lo, hi)
+  if hi - lo <= 16
+    i = lo + 1
+    while i <= hi
+      kp = ent_p[i]
+      kl = ent_l[i]
+      j = i - 1
+      while j >= lo && (uf_ent_cmp ent_p[j] ent_l[j] kp kl) > 0
+        ent_p[j + 1] = ent_p[j]
+        ent_l[j + 1] = ent_l[j]
+        j -= 1
+      end
+      ent_p[j + 1] = kp
+      ent_l[j + 1] = kl
+      i += 1
+    end
+    return 0
+  end
+  mid = lo + ((hi - lo) >> 1)
+  pp = ent_p[mid]
+  pl = ent_l[mid]
+  i = lo
+  j = hi
+  while i <= j
+    while (uf_ent_cmp ent_p[i] ent_l[i] pp pl) < 0
+      i += 1
+    end
+    while (uf_ent_cmp ent_p[j] ent_l[j] pp pl) > 0
+      j -= 1
+    end
+    if i <= j
+      tp = ent_p[i]
+      tl = ent_l[i]
+      ent_p[i] = ent_p[j]
+      ent_l[i] = ent_l[j]
+      ent_p[j] = tp
+      ent_l[j] = tl
+      i += 1
+      j -= 1
+    end
+  end
+  if lo < j; uf_sort_entries ent_p ent_l lo j; end
+  if i < hi; uf_sort_entries ent_p ent_l i hi; end
+  0

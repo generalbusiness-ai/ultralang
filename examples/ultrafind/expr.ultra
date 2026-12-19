@@ -1,0 +1,1138 @@
+# Recursive-descent POSIX expression parser + short-circuiting AST evaluator + -exec/-execdir engine.
+# Opcodes:
+#  1=TRUE, 2=FALSE, 3=AND, 4=OR, 5=NOT, 6=COMMA,
+#  7=NAME(a=p,b=l,c=icase), 8=PATH(a=p,b=l,c=icase), 9=REGEX(a=re_h),
+# 10=TYPE(a=kind_char), 11=SIZE(a=val,b=cmp,c=is_blocks), 12=EMPTY,
+# 13=MTIME(a=val,b=cmp,c=has_units), 14=MMIN(a=mins,b=cmp), 15=NEWER(a=sec,b=nsec),
+# 16=PERM(a=mask,b=mode), 17=PRINT, 18=PRINT0, 19=PRUNE, 20=QUIT, 21=DELETE,
+# 22=EXEC(a=exec_idx), 23=DEPTH_TEST(a=val,b=cmp), 24=LS, 25=COUNT, 26=DU
+
+io uf_err_exit (msg_p, msg_l)
+  io_write 2 "find: "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  exit 1
+
+io uf_err_arg_exit (arg_p, arg_l, msg_p, msg_l)
+  io_write 2 "find: "
+  io_write 2 arg_p arg_l
+  io_write 2 ": "
+  io_write 2 msg_p msg_l
+  io_write 2 "\n"
+  exit 1
+
+io uf_ast_new (cfg:FindCfg, op, a, b, c, d) -> i64
+  idx = vec_len cfg.ast_op
+  vec_push cfg.ast_op op
+  vec_push cfg.ast_a a
+  vec_push cfg.ast_b b
+  vec_push cfg.ast_c c
+  vec_push cfg.ast_d d
+  idx
+
+io uf_is_strict_uint (p, n) -> i64
+  if n <= 0; return 0; end
+  for i 0 n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'
+      return 0
+    end
+  end
+  1
+
+# Parse `[+-]N` (cmp: 0=eq, 1=gt+, 2=lt-). Returns 1 on success, writes val into out[0] and cmp into out[1].
+io uf_parse_cmp_uint (p, n, out_val:vec) -> i64
+  if n <= 0; return 0; end
+  off = 0
+  cmp = 0
+  c0 = ptr_read_u8 p 0
+  if c0 == '+'
+    cmp = 1; off = 1
+  elif c0 == '-'
+    cmp = 2; off = 1
+  end
+  if off >= n; return 0; end
+  if (uf_is_strict_uint (p + off) (n - off)) == 0
+    return 0
+  end
+  v = parse_i64 (p + off) (n - off)
+  vec_clear out_val
+  vec_push out_val v
+  vec_push out_val cmp
+  1
+
+# Parse `-size [+-]N[c|k|M|G|T|P|b]`. Writes [val, cmp, is_blocks] into out_val. Returns 1 on ok.
+io uf_parse_size (p, n, out_val:vec) -> i64
+  if n <= 0; return 0; end
+  off = 0
+  cmp = 0
+  c0 = ptr_read_u8 p 0
+  if c0 == '+'
+    cmp = 1; off = 1
+  elif c0 == '-'
+    cmp = 2; off = 1
+  end
+  if off >= n; return 0; end
+  end_i = n
+  is_blocks = 1
+  mult = 1
+  last = ptr_read_u8 p (n - 1)
+  if last < '0' || last > '9'
+    end_i = n - 1
+    if last == 'b'
+      is_blocks = 1; mult = 1
+    elif last == 'c'
+      is_blocks = 0; mult = 1
+    elif last == 'k'
+      is_blocks = 0; mult = 1024
+    elif last == 'M'
+      is_blocks = 0; mult = 1048576
+    elif last == 'G'
+      is_blocks = 0; mult = 1073741824
+    elif last == 'T'
+      is_blocks = 0; mult = 1099511627776
+    elif last == 'P'
+      is_blocks = 0; mult = 1125899906842624
+    else
+      return 0
+    end
+  end
+  if end_i <= off; return 0; end
+  if (uf_is_strict_uint (p + off) (end_i - off)) == 0
+    return 0
+  end
+  v = parse_i64 (p + off) (end_i - off)
+  vec_clear out_val
+  vec_push out_val (v * mult)
+  vec_push out_val cmp
+  vec_push out_val is_blocks
+  1
+
+# Parse `-mtime [+-]N[smhdw]...`. Writes [val, cmp, has_units] into out_val. Returns 1 on ok.
+io uf_parse_mtime (p, n, out_val:vec) -> i64
+  if n <= 0; return 0; end
+  off = 0
+  cmp = 0
+  c0 = ptr_read_u8 p 0
+  if c0 == '+'
+    cmp = 1; off = 1
+  elif c0 == '-'
+    cmp = 2; off = 1
+  end
+  if off >= n; return 0; end
+  # Pure integer => days (24h periods)
+  if (uf_is_strict_uint (p + off) (n - off)) != 0
+    v = parse_i64 (p + off) (n - off)
+    vec_clear out_val
+    vec_push out_val v
+    vec_push out_val cmp
+    vec_push out_val 0
+    return 1
+  end
+  # Compound units: e.g. 1h30m, 2d, 1w
+  total_sec = 0
+  i = off
+  while i < n
+    ds = i
+    while i < n && (ptr_read_u8 p i) >= '0' && (ptr_read_u8 p i) <= '9'
+      i += 1
+    end
+    if i == ds || i >= n; return 0; end
+    num = parse_i64 (p + ds) (i - ds)
+    u = ptr_read_u8 p i
+    i += 1
+    if u == 's'
+      total_sec += num
+    elif u == 'm'
+      total_sec += num * 60
+    elif u == 'h'
+      total_sec += num * 3600
+    elif u == 'd'
+      total_sec += num * 86400
+    elif u == 'w'
+      total_sec += num * 604800
+    else
+      return 0
+    end
+  end
+  vec_clear out_val
+  vec_push out_val total_sec
+  vec_push out_val cmp
+  vec_push out_val 1
+  1
+
+# Parse symbolic permission string (starting from 0, comma-separated clauses like u+rx,go-w,a=r).
+# Returns 0..07777 on success, or -1 on invalid syntax.
+io uf_parse_sym_perm (p, n) -> i64
+  if n <= 0; return -1; end
+  mode = 0
+  i = 0
+  while i < n
+    who = 0
+    while i < n
+      c = ptr_read_u8 p i
+      if c == 'u'; who = who | 1; i += 1
+      elif c == 'g'; who = who | 2; i += 1
+      elif c == 'o'; who = who | 4; i += 1
+      elif c == 'a'; who = who | 7; i += 1
+      else; break
+      end
+    end
+    if who == 0; who = 7; end
+    if i >= n; return -1; end
+    has_op = 0
+    while i < n
+      op = ptr_read_u8 p i
+      if op != '+' && op != '-' && op != '='
+        break
+      end
+      has_op = 1
+      i += 1
+      bits = 0
+      while i < n
+        pc = ptr_read_u8 p i
+        if pc == 'r'
+          if (who & 1) != 0; bits = bits | 256; end
+          if (who & 2) != 0; bits = bits | 32; end
+          if (who & 4) != 0; bits = bits | 4; end
+          i += 1
+        elif pc == 'w'
+          if (who & 1) != 0; bits = bits | 128; end
+          if (who & 2) != 0; bits = bits | 16; end
+          if (who & 4) != 0; bits = bits | 2; end
+          i += 1
+        elif pc == 'x' || pc == 'X'
+          if (who & 1) != 0; bits = bits | 64; end
+          if (who & 2) != 0; bits = bits | 8; end
+          if (who & 4) != 0; bits = bits | 1; end
+          i += 1
+        elif pc == 's'
+          if (who & 1) != 0; bits = bits | 2048; end
+          if (who & 2) != 0; bits = bits | 1024; end
+          i += 1
+        elif pc == 't'
+          bits = bits | 512
+          i += 1
+        else
+          break
+        end
+      end
+      if op == '+'
+        mode = mode | bits
+      elif op == '-'
+        mode = mode & (4095 ^ bits)
+      else
+        clr = 0
+        if (who & 1) != 0; clr = clr | 2496; end
+        if (who & 2) != 0; clr = clr | 1080; end
+        if (who & 4) != 0; clr = clr | 519; end
+        mode = (mode & (4095 ^ clr)) | bits
+      end
+    end
+    if has_op == 0; return -1; end
+    if i < n
+      if (ptr_read_u8 p i) == ','
+        i += 1
+      else
+        return -1
+      end
+    end
+  end
+  mode & 4095
+
+# Parse `-perm [-|+|/]MODE`. Writes [mask, pmode] into out_val. Returns 1 on ok.
+io uf_parse_perm (p, n, out_val:vec) -> i64
+  if n <= 0; return 0; end
+  off = 0
+  pmode = 0
+  c0 = ptr_read_u8 p 0
+  if c0 == '-'
+    pmode = 1; off = 1
+  elif c0 == '+' || c0 == '/'
+    pmode = 2; off = 1
+  end
+  if off >= n; return 0; end
+  oct = uf_parse_octal (p + off) (n - off)
+  mask = -1
+  if oct >= 0
+    if oct > 4095; return 0; end
+    mask = oct
+  else
+    mask = uf_parse_sym_perm (p + off) (n - off)
+    if mask < 0; return 0; end
+  end
+  vec_clear out_val
+  vec_push out_val mask
+  vec_push out_val pmode
+  1
+
+# Compile full-path anchored regex for `-regex`/`-iregex`. Returns handle or 0 on error.
+io uf_compile_regex (cfg:FindCfg, pat_p, pat_l, icase) -> i64
+  cmd = cfg.tmp_cmd
+  bytes_clear cmd
+  if cfg.regex_ere != 0
+    bytes_push cmd "^("
+    bytes_push cmd pat_p pat_l
+    bytes_push cmd ")$"
+  else
+    bytes_push_u8 cmd '^'
+    bytes_push cmd pat_p pat_l
+    bytes_push_u8 cmd '$'
+  end
+  flags = 0
+  if cfg.regex_ere != 0; flags = flags | 1; end
+  if icase != 0; flags = flags | 2; end
+  re_compile (bytes_ptr cmd) (bytes_len cmd) flags
+
+# Check if token at `idx` is an expression-ending delimiter for implicit AND.
+io uf_is_and_stopper (idx, end_idx) -> i64
+  if idx >= end_idx; return 1; end
+  p = arg_ptr idx
+  l = arg_len idx
+  if (str_eq p l ")") != 0; return 1; end
+  if (str_eq p l "-o") != 0; return 1; end
+  if (str_eq p l "-or") != 0; return 1; end
+  if (str_eq p l ",") != 0; return 1; end
+  0
+
+# Parse a primary expression (leaves `cfg.tok_idx` advanced past consumed tokens).
+io uf_parse_primary (cfg:FindCfg) -> i64
+  if cfg.tok_idx >= cfg.tok_end
+    uf_err_exit "missing expression" 18
+  end
+  ap = arg_ptr cfg.tok_idx
+  al = arg_len cfg.tok_idx
+
+  if (str_eq ap al "(") != 0
+    cfg.tok_idx += 1
+    if cfg.tok_idx < cfg.tok_end && (str_eq (arg_ptr cfg.tok_idx) (arg_len cfg.tok_idx) ")") != 0
+      uf_err_exit "(): empty inner expression" 26
+    end
+    inner = uf_parse_comma cfg
+    if cfg.tok_idx >= cfg.tok_end || (str_eq (arg_ptr cfg.tok_idx) (arg_len cfg.tok_idx) ")") == 0
+      uf_err_exit "(: missing closing ')'" 22
+    end
+    cfg.tok_idx += 1
+    return inner
+  end
+
+  if (str_eq ap al ")") != 0 || (str_eq ap al "-o") != 0 || (str_eq ap al "-or") != 0 || (str_eq ap al "-a") != 0 || (str_eq ap al "-and") != 0 || (str_eq ap al ",") != 0
+    uf_err_arg_exit ap al "unexpected operator" 19
+  end
+
+  cfg.tok_idx += 1
+
+  if (str_eq ap al "-true") != 0 || (str_eq ap al "-noleaf") != 0
+    return (uf_ast_new cfg 1 0 0 0 0)
+  elif (str_eq ap al "-false") != 0
+    return (uf_ast_new cfg 2 0 0 0 0)
+  elif (str_eq ap al "-print") != 0
+    cfg.has_action = 1
+    return (uf_ast_new cfg 17 0 0 0 0)
+  elif (str_eq ap al "-print0") != 0
+    cfg.has_action = 1
+    return (uf_ast_new cfg 18 0 0 0 0)
+  elif (str_eq ap al "-prune") != 0
+    cfg.has_prune = 1
+    return (uf_ast_new cfg 19 0 0 0 0)
+  elif (str_eq ap al "-quit") != 0
+    cfg.has_action = 1
+    return (uf_ast_new cfg 20 0 0 0 0)
+  elif (str_eq ap al "-delete") != 0
+    cfg.has_action = 1
+    cfg.has_delete = 1
+    cfg.depth_first = 1
+    return (uf_ast_new cfg 21 0 0 0 0)
+  elif (str_eq ap al "-ls") != 0
+    cfg.has_action = 1
+    return (uf_ast_new cfg 24 0 0 0 0)
+  elif (str_eq ap al "-count") != 0
+    cfg.has_action = 1
+    cfg.count_only = 1
+    return (uf_ast_new cfg 25 0 0 0 0)
+  elif (str_eq ap al "-du") != 0
+    cfg.has_action = 1
+    cfg.show_du = 1
+    return (uf_ast_new cfg 26 0 0 0 0)
+  elif (str_eq ap al "-empty") != 0
+    cfg.needs_empty = 1
+    return (uf_ast_new cfg 12 0 0 0 0)
+  elif (str_eq ap al "-xdev") != 0 || (str_eq ap al "-mount") != 0
+    cfg.same_fs = 1
+    cfg.needs_batch_meta = 1
+    return (uf_ast_new cfg 1 0 0 0 0)
+  elif (str_eq ap al "-follow") != 0
+    cfg.symlink_mode = 2
+    cfg.needs_batch_meta = 1
+    return (uf_ast_new cfg 1 0 0 0 0)
+  elif (str_eq ap al "-depth") != 0 || (str_eq ap al "-d") != 0
+    # Check if followed by numeric `[+-]N` (BSD `-depth n` predicate)
+    if (str_eq ap al "-depth") != 0 && cfg.tok_idx < cfg.tok_end
+      np = arg_ptr cfg.tok_idx
+      nl = arg_len cfg.tok_idx
+      tmpv = vec_new 4
+      if (uf_parse_cmp_uint np nl tmpv) != 0
+        cfg.tok_idx += 1
+        return (uf_ast_new cfg 23 tmpv[0] tmpv[1] 0 0)
+      end
+    end
+    cfg.depth_first = 1
+    return (uf_ast_new cfg 1 0 0 0 0)
+  elif (str_eq ap al "-name") != 0 || (str_eq ap al "-iname") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    pp = arg_ptr cfg.tok_idx
+    pl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    ic = if (str_eq ap al "-iname") != 0 then 1 else 0 end
+    return (uf_ast_new cfg 7 pp pl ic 0)
+  elif (str_eq ap al "-path") != 0 || (str_eq ap al "-wholename") != 0 || (str_eq ap al "-ipath") != 0 || (str_eq ap al "-iwholename") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    pp = arg_ptr cfg.tok_idx
+    pl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    ic = if ((str_eq ap al "-ipath") != 0 || (str_eq ap al "-iwholename") != 0) then 1 else 0 end
+    return (uf_ast_new cfg 8 pp pl ic 0)
+  elif (str_eq ap al "-regex") != 0 || (str_eq ap al "-iregex") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    pp = arg_ptr cfg.tok_idx
+    pl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    ic = if (str_eq ap al "-iregex") != 0 then 1 else 0 end
+    reh = uf_compile_regex cfg pp pl ic
+    if reh == 0; uf_err_arg_exit ap al "invalid regular expression" 26; end
+    return (uf_ast_new cfg 9 reh 0 0 0)
+  elif (str_eq ap al "-type") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    tp = arg_ptr cfg.tok_idx
+    tl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    if tl != 1; uf_err_arg_exit ap al "unknown type" 12; end
+    tc = ptr_read_u8 tp 0
+    if tc != 'f' && tc != 'd' && tc != 'l' && tc != 'b' && tc != 'c' && tc != 'p' && tc != 's'
+      uf_err_arg_exit ap al "unknown type" 12
+    end
+    if tc == 'b' || tc == 'c' || tc == 'p' || tc == 's'
+      cfg.needs_batch_meta = 1
+    end
+    return (uf_ast_new cfg 10 tc 0 0 0)
+  elif (str_eq ap al "-maxdepth") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    np = arg_ptr cfg.tok_idx
+    nl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    if (uf_is_strict_uint np nl) == 0; uf_err_arg_exit ap al "illegal value" 13; end
+    cfg.max_depth = parse_i64 np nl
+    return (uf_ast_new cfg 1 0 0 0 0)
+  elif (str_eq ap al "-mindepth") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    np = arg_ptr cfg.tok_idx
+    nl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    if (uf_is_strict_uint np nl) == 0; uf_err_arg_exit ap al "illegal value" 13; end
+    cfg.min_depth = parse_i64 np nl
+    return (uf_ast_new cfg 1 0 0 0 0)
+  elif (str_eq ap al "-size") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    sp = arg_ptr cfg.tok_idx
+    sl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    tmpv = vec_new 4
+    if (uf_parse_size sp sl tmpv) == 0; uf_err_arg_exit ap al "illegal size" 12; end
+    cfg.needs_size_dir_meta = 1
+    return (uf_ast_new cfg 11 tmpv[0] tmpv[1] tmpv[2] 0)
+  elif (str_eq ap al "-mtime") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    sp = arg_ptr cfg.tok_idx
+    sl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    tmpv = vec_new 4
+    if (uf_parse_mtime sp sl tmpv) == 0; uf_err_arg_exit ap al "illegal time value" 18; end
+    cfg.needs_batch_meta = 1
+    cfg.needs_now = 1
+    return (uf_ast_new cfg 13 tmpv[0] tmpv[1] tmpv[2] 0)
+  elif (str_eq ap al "-mmin") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    sp = arg_ptr cfg.tok_idx
+    sl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    tmpv = vec_new 4
+    if (uf_parse_cmp_uint sp sl tmpv) == 0; uf_err_arg_exit ap al "illegal time value" 18; end
+    cfg.needs_batch_meta = 1
+    cfg.needs_now = 1
+    return (uf_ast_new cfg 14 tmpv[0] tmpv[1] 0 0)
+  elif (str_eq ap al "-newer") != 0 || (str_eq ap al "-mnewer") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    fp = arg_ptr cfg.tok_idx
+    fl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    re:EntryCtx = alloc EntryCtx
+    if (uf_stat_one cfg fp fl 1 re) == 0
+      uf_err_arg_exit fp fl "No such file or directory" 25
+    end
+    cfg.needs_batch_meta = 1
+    return (uf_ast_new cfg 15 re.mtime_sec re.mtime_nsec 0 0)
+  elif (str_eq ap al "-perm") != 0
+    if cfg.tok_idx >= cfg.tok_end; uf_err_arg_exit ap al "requires additional arguments" 29; end
+    pp = arg_ptr cfg.tok_idx
+    pl = arg_len cfg.tok_idx
+    cfg.tok_idx += 1
+    tmpv = vec_new 4
+    if (uf_parse_perm pp pl tmpv) == 0; uf_err_arg_exit ap al "illegal mode string" 19; end
+    cfg.needs_batch_meta = 1
+    return (uf_ast_new cfg 16 tmpv[0] tmpv[1] 0 0)
+  elif (str_eq ap al "-exec") != 0 || (str_eq ap al "-execdir") != 0
+    is_dir = if (str_eq ap al "-execdir") != 0 then 1 else 0 end
+    start_a = vec_len cfg.exec_args_p
+    found = 0
+    is_plus = 0
+    cnt = 0
+    while cfg.tok_idx < cfg.tok_end
+      tp = arg_ptr cfg.tok_idx
+      tl = arg_len cfg.tok_idx
+      if (str_eq tp tl ";") != 0
+        cfg.tok_idx += 1
+        found = 1
+        break
+      end
+      if (str_eq tp tl "+") != 0 && cnt >= 2
+        # Check previous pushed arg is literally "{}"
+        prev_idx = start_a + cnt - 1
+        eap:vec = cfg.exec_args_p
+        eal:vec = cfg.exec_args_l
+        if (str_eq eap[prev_idx] eal[prev_idx] "{}") != 0
+          vec_pop cfg.exec_args_p
+          vec_pop cfg.exec_args_l
+          cnt -= 1
+          cfg.tok_idx += 1
+          found = 1
+          is_plus = 1
+          break
+        end
+      end
+      vec_push cfg.exec_args_p tp
+      vec_push cfg.exec_args_l tl
+      cnt += 1
+      cfg.tok_idx += 1
+    end
+    if found == 0 || cnt == 0
+      uf_err_arg_exit ap al "no terminating \";\" or \"+\"" 26
+    end
+    eidx = vec_len cfg.exec_arg_start
+    vec_push cfg.exec_arg_start start_a
+    vec_push cfg.exec_arg_count cnt
+    vec_push cfg.exec_is_plus is_plus
+    vec_push cfg.exec_is_dir is_dir
+    if is_plus != 0
+      bb = bytes_new 4096
+      vec_push cfg.exec_batch_buf bb
+    else
+      vec_push cfg.exec_batch_buf 0
+    end
+    vec_push cfg.exec_batch_cnt 0
+    cfg.has_action = 1
+    cfg.has_exec = 1
+    return (uf_ast_new cfg 22 eidx 0 0 0)
+  else
+    uf_err_arg_exit ap al "unknown primary or operator" 27
+  end
+  0
+
+io uf_parse_not (cfg:FindCfg) -> i64
+  if cfg.tok_idx < cfg.tok_end
+    ap = arg_ptr cfg.tok_idx
+    al = arg_len cfg.tok_idx
+    if (str_eq ap al "!") != 0 || (str_eq ap al "-not") != 0
+      cfg.tok_idx += 1
+      if cfg.tok_idx >= cfg.tok_end
+        uf_err_arg_exit ap al "no expression after !" 21
+      end
+      sub = uf_parse_not cfg
+      return (uf_ast_new cfg 5 sub 0 0 0)
+    end
+  end
+  uf_parse_primary cfg
+
+io uf_parse_and (cfg:FindCfg) -> i64
+  # macOS BSD find ignores leading `-a`/`-and` before a primary
+  while cfg.tok_idx < cfg.tok_end
+    ap0 = arg_ptr cfg.tok_idx
+    al0 = arg_len cfg.tok_idx
+    if (str_eq ap0 al0 "-a") != 0 || (str_eq ap0 al0 "-and") != 0
+      cfg.tok_idx += 1
+    else
+      break
+    end
+  end
+  lhs = uf_parse_not cfg
+  while (uf_is_and_stopper cfg.tok_idx cfg.tok_end) == 0
+    ap = arg_ptr cfg.tok_idx
+    al = arg_len cfg.tok_idx
+    if (str_eq ap al "-a") != 0 || (str_eq ap al "-and") != 0
+      cfg.tok_idx += 1
+      # macOS BSD find allows trailing `-a` before end or `)` / `-o` / `,`
+      if (uf_is_and_stopper cfg.tok_idx cfg.tok_end) != 0
+        break
+      end
+    end
+    rhs = uf_parse_not cfg
+    lhs = uf_ast_new cfg 3 lhs rhs 0 0
+  end
+  lhs
+
+io uf_parse_or (cfg:FindCfg) -> i64
+  lhs = uf_parse_and cfg
+  while cfg.tok_idx < cfg.tok_end
+    ap = arg_ptr cfg.tok_idx
+    al = arg_len cfg.tok_idx
+    if (str_eq ap al "-o") != 0 || (str_eq ap al "-or") != 0
+      cfg.tok_idx += 1
+      if cfg.tok_idx >= cfg.tok_end
+        uf_err_arg_exit ap al "no expression after -o" 22
+      end
+      rhs = uf_parse_and cfg
+      lhs = uf_ast_new cfg 4 lhs rhs 0 0
+    else
+      break
+    end
+  end
+  lhs
+
+io uf_parse_comma (cfg:FindCfg) -> i64
+  lhs = uf_parse_or cfg
+  while cfg.tok_idx < cfg.tok_end
+    ap = arg_ptr cfg.tok_idx
+    al = arg_len cfg.tok_idx
+    if (str_eq ap al ",") != 0
+      cfg.tok_idx += 1
+      if cfg.tok_idx >= cfg.tok_end
+        uf_err_arg_exit ap al "no expression after ," 21
+      end
+      rhs = uf_parse_or cfg
+      lhs = uf_ast_new cfg 6 lhs rhs 0 0
+    else
+      break
+    end
+  end
+  lhs
+
+# Flush buffered stdout `cfg.out` immediately (must happen before proc_exec or exit).
+io uf_flush_out (cfg:FindCfg)
+  out = cfg.out
+  if (bytes_len out) > 0
+    io_write 1 (bytes_ptr out) (bytes_len out)
+    bytes_clear out
+  end
+  0
+
+# Emit one path with terminator ('\n' or '\0') into 64 KB buffer.
+io uf_emit_path (cfg:FindCfg, p, n, term)
+  out = cfg.out
+  bytes_push out p n
+  bytes_push_u8 out term
+  if (bytes_len out) >= 65536
+    io_write 1 (bytes_ptr out) (bytes_len out)
+    bytes_clear out
+  end
+  0
+
+# Append template arg `ap[0..al]` with EVERY `{}` replaced by `rep_p[0..rep_l]`, single-quoted.
+io uf_push_subst_arg (cmd, ap, al, rep_p, rep_l)
+  bytes_push_u8 cmd '\''
+  i = 0
+  while i < al
+    if i + 1 < al && (ptr_read_u8 ap i) == '{' && (ptr_read_u8 ap (i + 1)) == '}'
+      for k 0 rep_l
+        rc = ptr_read_u8 rep_p k
+        if rc == '\''
+          bytes_push cmd "'\\''" 4
+        else
+          bytes_push_u8 cmd rc
+        end
+      end
+      i += 2
+    else
+      c = ptr_read_u8 ap i
+      if c == '\''
+        bytes_push cmd "'\\''" 4
+      else
+        bytes_push_u8 cmd c
+      end
+      i += 1
+    end
+  end
+  bytes_push_u8 cmd '\''
+  0
+
+# Flush one `-exec ... {} +` batch descriptor `eidx`.
+io uf_flush_exec_one (cfg:FindCfg, eidx)
+  bcnt:vec = cfg.exec_batch_cnt
+  if bcnt[eidx] <= 0
+    return 0
+  end
+  uf_flush_out cfg
+  estart:vec = cfg.exec_arg_start
+  ecnt:vec = cfg.exec_arg_count
+  ebuf:vec = cfg.exec_batch_buf
+  eap:vec = cfg.exec_args_p
+  eal:vec = cfg.exec_args_l
+  start_a = estart[eidx]
+  nargs = ecnt[eidx]
+  bb = ebuf[eidx]
+  cmd = cfg.tmp_cmd
+  bytes_clear cmd
+  for k 0 nargs
+    if k > 0; bytes_push_u8 cmd ' '; end
+    uf_push_shell_quoted cmd eap[start_a + k] eal[start_a + k]
+  end
+  bytes_push cmd (bytes_ptr bb) (bytes_len bb)
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) 0
+  if rc != 0
+    cfg.had_err = 1
+  end
+  bytes_clear bb
+  bcnt[eidx] = 0
+  0
+
+# Flush all pending `-exec ... {} +` batches.
+io uf_flush_all_exec (cfg:FindCfg)
+  n = vec_len cfg.exec_arg_start
+  for i 0 n
+    uf_flush_exec_one cfg i
+  end
+  0
+
+# Execute `-exec` / `-execdir` node `eidx` on entry `e`.
+io uf_run_exec (cfg:FindCfg, eidx, e:EntryCtx) -> i64
+  eplus:vec = cfg.exec_is_plus
+  edir:vec = cfg.exec_is_dir
+  estart:vec = cfg.exec_arg_start
+  ecnt:vec = cfg.exec_arg_count
+  eap:vec = cfg.exec_args_p
+  eal:vec = cfg.exec_args_l
+  start_a = estart[eidx]
+  nargs = ecnt[eidx]
+
+  if eplus[eidx] != 0 && edir[eidx] == 0
+    # Batched `-exec cmd ... {} +`
+    ebuf:vec = cfg.exec_batch_buf
+    bcnt:vec = cfg.exec_batch_cnt
+    bb = ebuf[eidx]
+    bytes_push_u8 bb ' '
+    uf_push_shell_quoted bb e.path_p e.path_l
+    bcnt[eidx] = bcnt[eidx] + 1
+    if (bytes_len bb) >= 131072
+      uf_flush_exec_one cfg eidx
+    end
+    return 1
+  end
+
+  # Single invocation (`-exec ;` or `-execdir ;` or `-execdir +`)
+  uf_flush_out cfg
+  cmd = cfg.tmp_cmd
+  bytes_clear cmd
+  rep_p = e.path_p
+  rep_l = e.path_l
+  if edir[eidx] != 0
+    # Run from parent directory with basename as `{}`
+    dl = uf_dirname_len e.path_p e.path_l
+    bytes_push cmd "cd "
+    if dl > 0
+      uf_push_shell_quoted cmd e.path_p dl
+    else
+      bytes_push cmd "'.'"
+    end
+    bytes_push cmd " && "
+    bs = uf_basename_start e.path_p e.path_l
+    be = uf_basename_end e.path_p e.path_l
+    rep_p = e.path_p + bs
+    rep_l = be - bs
+  end
+  for k 0 nargs
+    if k > 0; bytes_push_u8 cmd ' '; end
+    uf_push_subst_arg cmd eap[start_a + k] eal[start_a + k] rep_p rep_l
+  end
+  if eplus[eidx] != 0
+    # `-execdir ... {} +` single-entry execution
+    bytes_push_u8 cmd ' '
+    uf_push_shell_quoted cmd rep_p rep_l
+    rcp = proc_exec (bytes_ptr cmd) (bytes_len cmd) 0
+    if rcp != 0; cfg.had_err = 1; end
+    return 1
+  end
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) 0
+  if rc == 0 then 1 else 0 end
+
+# Compare `actual` against `target` with `cmp` (0=eq, 1=gt+, 2=lt-).
+io uf_cmp_i64 (actual, target, cmp) -> i64
+  if cmp == 1
+    if actual > target then 1 else 0 end
+  elif cmp == 2
+    if actual < target then 1 else 0 end
+  else
+    if actual == target then 1 else 0 end
+  end
+
+# Evaluate AST node `nid` on entry `e`. Exact POSIX short-circuiting!
+io uf_eval_node (cfg:FindCfg, nid, e:EntryCtx) -> i64
+  ops:vec = cfg.ast_op
+  va:vec = cfg.ast_a
+  vb:vec = cfg.ast_b
+  vc:vec = cfg.ast_c
+  op = ops[nid]
+
+  if op == 1; return 1; end
+  if op == 2; return 0; end
+
+  if op == 3
+    # AND (short-circuit)
+    if (uf_eval_node cfg va[nid] e) == 0
+      return 0
+    end
+    if cfg.quit_flag != 0; return 0; end
+    return (uf_eval_node cfg vb[nid] e)
+  end
+
+  if op == 4
+    # OR (short-circuit)
+    if (uf_eval_node cfg va[nid] e) != 0
+      return 1
+    end
+    if cfg.quit_flag != 0; return 0; end
+    return (uf_eval_node cfg vb[nid] e)
+  end
+
+  if op == 5
+    # NOT
+    r = uf_eval_node cfg va[nid] e
+    return (if r == 0 then 1 else 0 end)
+  end
+
+  if op == 6
+    # COMMA (eval left, discard, return right)
+    uf_eval_node cfg va[nid] e
+    if cfg.quit_flag != 0; return 0; end
+    return (uf_eval_node cfg vb[nid] e)
+  end
+
+  if op == 7
+    # NAME / INAME (basename)
+    return (uf_glob_match va[nid] vb[nid] e.name_p e.name_l vc[nid])
+  end
+
+  if op == 8
+    # PATH / IPATH (full path)
+    return (uf_glob_match va[nid] vb[nid] e.path_p e.path_l vc[nid])
+  end
+
+  if op == 9
+    # REGEX / IREGEX (anchored full path)
+    span = re_find va[nid] e.path_p e.path_l
+    if span < 0; return 0; end
+    st = span >> 32
+    ln = span & 4294967295
+    return (if st == 0 && ln == e.path_l then 1 else 0 end)
+  end
+
+  if op == 10
+    # TYPE
+    want = va[nid]
+    if e.kind == '?'
+      uf_ensure_meta cfg e
+    end
+    return (if e.kind == want then 1 else 0 end)
+  end
+
+  if op == 11
+    # SIZE
+    sz = e.file_size
+    if sz < 0
+      if e.kind == 'f' && e.follow_sym == 0
+        pst = path_stat e.path_p e.path_l
+        if pst >= 0
+          sz = pst
+          e.file_size = sz
+        else
+          if (uf_ensure_meta cfg e) == 0; return 0; end
+          sz = e.file_size
+        end
+      else
+        if (uf_ensure_meta cfg e) == 0; return 0; end
+        sz = e.file_size
+      end
+    end
+    if vc[nid] != 0
+      # 512-byte blocks rounded up
+      blocks = (sz + 511) / 512
+      return (uf_cmp_i64 blocks va[nid] vb[nid])
+    else
+      return (uf_cmp_i64 sz va[nid] vb[nid])
+    end
+  end
+
+  if op == 12
+    # EMPTY
+    if e.kind == '?'
+      uf_ensure_meta cfg e
+    end
+    if e.kind == 'f'
+      sz = e.file_size
+      if sz < 0
+        if e.follow_sym == 0
+          sz = path_stat e.path_p e.path_l
+          if sz >= 0; e.file_size = sz; end
+        else
+          uf_ensure_meta cfg e
+          sz = e.file_size
+        end
+      end
+      return (if sz == 0 then 1 else 0 end)
+    elif e.kind == 'd'
+      if e.is_empty_dir < 0
+        ent = dir_list_typed e.path_p e.path_l
+        e.dir_entries = ent
+        if ent != 0 && (bytes_len ent) == 0
+          e.is_empty_dir = 1
+        else
+          e.is_empty_dir = 0
+        end
+      end
+      return e.is_empty_dir
+    else
+      return 0
+    end
+  end
+
+  if op == 13
+    # MTIME
+    if (uf_ensure_meta cfg e) == 0; return 0; end
+    age = cfg.now_sec - e.mtime_sec
+    if vc[nid] != 0
+      return (uf_cmp_i64 age va[nid] vb[nid])
+    else
+      days = age / 86400
+      return (uf_cmp_i64 days va[nid] vb[nid])
+    end
+  end
+
+  if op == 14
+    # MMIN (exact macOS find semantics)
+    if (uf_ensure_meta cfg e) == 0; return 0; end
+    age = cfg.now_sec - e.mtime_sec
+    n = va[nid]
+    cmp = vb[nid]
+    if cmp == 1
+      return (if age > n * 60 then 1 else 0 end)
+    elif cmp == 2
+      return (if age <= n * 60 then 1 else 0 end)
+    else
+      mins = (age + 59) / 60
+      return (if mins == n then 1 else 0 end)
+    end
+  end
+
+  if op == 15
+    # NEWER
+    if (uf_ensure_meta cfg e) == 0; return 0; end
+    rsec = va[nid]
+    rnsec = vb[nid]
+    if e.mtime_sec > rsec
+      return 1
+    elif e.mtime_sec == rsec && e.mtime_nsec > rnsec
+      return 1
+    end
+    return 0
+  end
+
+  if op == 16
+    # PERM
+    if (uf_ensure_meta cfg e) == 0; return 0; end
+    m = e.mode & 4095
+    mask = va[nid]
+    pm = vb[nid]
+    if pm == 1
+      return (if (m & mask) == mask then 1 else 0 end)
+    elif pm == 2
+      return (if (m & mask) != 0 then 1 else 0 end)
+    else
+      return (if m == mask then 1 else 0 end)
+    end
+  end
+
+  if op == 17
+    # PRINT
+    uf_emit_path cfg e.path_p e.path_l '\n'
+    return 1
+  end
+
+  if op == 18
+    # PRINT0
+    uf_emit_path cfg e.path_p e.path_l '\0'
+    return 1
+  end
+
+  if op == 19
+    # PRUNE (only takes effect if not depth_first!)
+    if cfg.depth_first == 0 && e.kind == 'd'
+      cfg.pruned = 1
+    end
+    return 1
+  end
+
+  if op == 20
+    # QUIT
+    cfg.quit_flag = 1
+    return 1
+  end
+
+  if op == 21
+    # DELETE
+    if (uf_is_dot_or_root e.path_p e.path_l) == 0
+      path_remove e.path_p e.path_l
+    end
+    return 1
+  end
+
+  if op == 22
+    # EXEC / EXECDIR
+    return (uf_run_exec cfg va[nid] e)
+  end
+
+  if op == 23
+    # DEPTH_TEST
+    return (uf_cmp_i64 e.depth va[nid] vb[nid])
+  end
+
+  if op == 24
+    # LS
+    uf_flush_out cfg
+    cmd = cfg.tmp_cmd
+    bytes_clear cmd
+    bytes_push cmd "/bin/ls -dgils -- "
+    uf_push_shell_quoted cmd e.path_p e.path_l
+    proc_exec (bytes_ptr cmd) (bytes_len cmd) 0
+    return 1
+  end
+
+  if op == 25
+    # COUNT
+    cfg.matched += 1
+    return 1
+  end
+
+  if op == 26
+    # DU
+    cfg.matched += 1
+    if e.kind == 'f'
+      sz = e.file_size
+      if sz < 0
+        sz = path_stat e.path_p e.path_l
+        if sz >= 0; e.file_size = sz; end
+      end
+      if sz > 0; cfg.total_bytes += sz; end
+    end
+    return 1
+  end
+
+  0
+
+# Analyze parsed AST to see if the ultra-fast zero-`lstat` inline leaf fast path applies!
+# Sets `cfg.fast_mode = 1` and populates `cfg.fast_*` fields when safe.
+io uf_try_enable_fast_path (cfg:FindCfg) -> i64
+  if cfg.symlink_mode != 0 || cfg.sort_entries != 0 || cfg.depth_first != 0 || cfg.same_fs != 0 || cfg.xargs_safe != 0
+    return 0
+  end
+  if cfg.needs_batch_meta != 0 || cfg.has_prune != 0 || cfg.has_exec != 0 || cfg.has_delete != 0
+    return 0
+  end
+
+  ops:vec = cfg.ast_op
+  va:vec = cfg.ast_a
+  vb:vec = cfg.ast_b
+  vc:vec = cfg.ast_c
+
+  # Flatten AND chain into stack
+  stk = vec_new 16
+  vec_push stk cfg.root_expr
+  has_type = 0
+  type_mask = 0
+  has_name = 0
+  name_p = 0
+  name_l = -1
+  name_ic = 0
+  has_size = 0
+  size_mode = 0
+  size_val = 0
+  size_blk = 0
+  has_empty = 0
+  action = -1
+
+  while (vec_len stk) > 0
+    nid = vec_pop stk
+    op = ops[nid]
+    if op == 3
+      vec_push stk vb[nid]
+      vec_push stk va[nid]
+    elif op == 1
+      # TRUE (e.g. -maxdepth/-mindepth/-true) — no-op
+      continue
+    elif op == 10
+      tc = va[nid]
+      bit = 0
+      if tc == 'f'; bit = 1
+      elif tc == 'd'; bit = 2
+      elif tc == 'l'; bit = 4
+      else; return 0
+      end
+      if has_type != 0 && type_mask != bit
+        return 0
+      end
+      has_type = 1
+      type_mask = bit
+    elif op == 7
+      if has_name != 0; return 0; end
+      has_name = 1
+      name_p = va[nid]
+      name_l = vb[nid]
+      name_ic = vc[nid]
+    elif op == 11
+      if has_size != 0; return 0; end
+      has_size = 1
+      size_val = va[nid]
+      size_mode = vb[nid]
+      size_blk = vc[nid]
+    elif op == 12
+      has_empty = 1
+    elif op == 17
+      if action >= 0; return 0; end
+      action = 0
+    elif op == 18
+      if action >= 0; return 0; end
+      action = 1
+    elif op == 25
+      if action >= 0; return 0; end
+      action = 2
+    elif op == 26
+      if action >= 0; return 0; end
+      action = 3
+    else
+      return 0
+    end
+  end
+
+  if action < 0; return 0; end
+  # Only use fast path for `-size` when `-type f` is also present (so dirs/symlinks don't need stat!).
+  if has_size != 0 && type_mask != 1
+    return 0
+  end
+
+  cfg.fast_mode = 1
+  cfg.fast_type_mask = type_mask
+  cfg.fast_name_ptr = name_p
+  cfg.fast_name_len = name_l
+  cfg.fast_name_icase = name_ic
+  cfg.fast_size_mode = if has_size != 0 then (size_mode + 1) else 0 end
+  cfg.fast_size_val = size_val
+  cfg.fast_size_blocks = size_blk
+  cfg.fast_empty = has_empty
+  cfg.fast_action = action
+  1
