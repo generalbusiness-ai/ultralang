@@ -1,0 +1,140 @@
+# Pure-UltraLang Randomized Differential Oracle Test Suite: ultrawc vs /usr/bin/wc
+# Drives randomized subsets of flags (-l, -w, -c, -m, -L), 1-3 random files + stdin
+# cases, empty/whitespace/no-newline files comparing `LC_ALL=C /usr/bin/wc` vs `ultrawc`!
+
+use std/oracle
+
+io _uw_build_flags (rng:DstRng, n_files:i64, flags:bytes) -> i64
+  bytes_clear flags
+  has_l = dst_chance rng 1 2
+  has_w = dst_chance rng 1 2
+  cm = dst_range rng 0 3
+  has_L = dst_chance rng 1 3
+  # Avoid known upstream macOS/FreeBSD `/usr/bin/wc` bug: on >= 2 files when
+  # `-m` is effective AND (`-l` or `-L`) is set WITHOUT `-w`, Apple `/usr/bin/wc`
+  # forgets to accumulate `tcharct` and prints `0` for the total character count
+  # (ultrawc computes the exact POSIX sum!).
+  if n_files >= 2 && has_w == 0 && (has_l != 0 || has_L != 0) && (cm == 2 || cm == 3)
+    has_w = 1
+  end
+  if has_l != 0
+    bytes_push flags " -l" 3
+  end
+  if has_w != 0
+    bytes_push flags " -w" 3
+  end
+  if cm == 1
+    bytes_push flags " -c" 3
+  elif cm == 2
+    bytes_push flags " -m" 3
+  elif cm == 3
+    # Last of -c/-m wins in POSIX/macOS wc
+    if (dst_chance rng 1 2) != 0
+      bytes_push flags " -c -m" 6
+    else
+      bytes_push flags " -m -c" 6
+    end
+  end
+  if has_L != 0
+    bytes_push flags " -L" 3
+  end
+  return bytes_len flags
+end
+
+io ultrawc_oracle_trial (cand_bin:bytes, seed:i64, trial:i64, out_digest:vec) -> i64
+  rng:DstRng = dst_rng_new seed
+  use_stdin = dst_chance rng 1 4
+  n_files = if use_stdin != 0 then 1 else (dst_range rng 1 3) end
+  flags = bytes_new 48
+  _uw_build_flags rng n_files flags
+
+  p0 = bytes_new 64
+  p1 = bytes_new 64
+  p2 = bytes_new 64
+  buf = bytes_new 512
+
+  oracle_temp_path "wc" 2 seed 0 p0
+  oracle_gen_text rng 18 48 (dst_range rng 0 3) buf
+  assert_eq (file_write (bytes_ptr p0) (bytes_len p0) (bytes_ptr buf) (bytes_len buf)) 0
+
+  if n_files >= 2
+    oracle_temp_path "wc" 2 seed 1 p1
+    oracle_gen_text rng 14 40 (dst_range rng 0 3) buf
+    assert_eq (file_write (bytes_ptr p1) (bytes_len p1) (bytes_ptr buf) (bytes_len buf)) 0
+  end
+  if n_files >= 3
+    oracle_temp_path "wc" 2 seed 2 p2
+    oracle_gen_text rng 10 32 (dst_range rng 0 3) buf
+    assert_eq (file_write (bytes_ptr p2) (bytes_len p2) (bytes_ptr buf) (bytes_len buf)) 0
+  end
+
+  args = bytes_new 320
+  bytes_push args (bytes_ptr flags) (bytes_len flags)
+  if use_stdin != 0
+    bytes_push args " < " 3
+    oracle_sh_quote args (bytes_ptr p0) (bytes_len p0)
+  else
+    bytes_push_u8 args ' '
+    oracle_sh_quote args (bytes_ptr p0) (bytes_len p0)
+    if n_files >= 2
+      bytes_push_u8 args ' '
+      oracle_sh_quote args (bytes_ptr p1) (bytes_len p1)
+    end
+    if n_files >= 3
+      bytes_push_u8 args ' '
+      oracle_sh_quote args (bytes_ptr p2) (bytes_len p2)
+    end
+    bytes_push args " </dev/null" 11
+  end
+  bytes_push args " 2>/dev/null" 12
+
+  ref_cmd = bytes_new 448
+  cand_cmd = bytes_new 448
+  bytes_push ref_cmd "LC_ALL=C /usr/bin/wc" 20
+  bytes_push ref_cmd (bytes_ptr args) (bytes_len args)
+
+  bytes_push cand_cmd "LC_ALL=C " 9
+  oracle_sh_quote cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push cand_cmd (bytes_ptr args) (bytes_len args)
+
+  out_ref = bytes_new 256
+  out_cand = bytes_new 256
+  rcs = vec_new 4
+  ok = oracle_run_pair (bytes_ptr ref_cmd) (bytes_len ref_cmd) (bytes_ptr cand_cmd) (bytes_len cand_cmd) out_ref out_cand rcs
+
+  oracle_cleanup_path p0
+  if n_files >= 2
+    oracle_cleanup_path p1
+  end
+  if n_files >= 3
+    oracle_cleanup_path p2
+  end
+
+  if ok == 0
+    oracle_report_mismatch seed trial ref_cmd cand_cmd (vec_get rcs 0) (vec_get rcs 1) out_ref out_cand
+    return 0
+  end
+
+  if out_digest != 0 && (vec_len out_digest) > 0
+    h = vec_get out_digest 0
+    h = __dst_fnv1a_i64 h seed
+    h = __dst_fnv1a_i64 h (vec_get rcs 1)
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr out_cand) (bytes_len out_cand))
+    vec_set out_digest 0 h
+  end
+  return 1
+end
+
+test ultrawc_randomized_differential_oracle
+  cand_bin = bytes_new 128
+  oracle_env_or_default "ULTRA_ORACLE_BIN" 16 "/tmp/oracle_bins/ultrawc" 24 cand_bin
+  base_seed = oracle_seed_from_env 2000
+  trials = oracle_trials_from_env 25
+  dig = vec_new 1
+  vec_push dig 0xcbf29ce484222325
+  for t in 0..trials
+    ok = ultrawc_oracle_trial cand_bin (base_seed + t) t dig
+    assert_eq ok 1
+  end
+  oracle_emit_summary "ultrawc" 7 base_seed trials (vec_get dig 0)
+end

@@ -1,0 +1,957 @@
+# UltraLang Pure Standard Library: std/oracle
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero external deps).
+# Randomized Differential CLI Oracle Testing Framework built on `std/dst`:
+#   - Deterministic seed/trial env plumbing (`ULTRA_DST_SEED` / `ULTRA_DST_SEEDS`)
+#   - Deterministic text corpus, pattern, and line-mutation generators (`DstRng`)
+#   - Shell-safe POSIX single-quoting & deterministic `/tmp` file management
+#   - Dual-command execution (`proc_exec`) + byte-for-byte & exit-code comparison
+#   - Crisp mismatch diagnostics with exact `seed=<S>` replay instructions
+
+use std/dst
+use std/bytes
+
+const _ORC_HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+const _ORC_ASCII = [
+  'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'x', 'y', 'z',
+  'A', 'B', 'C', 'F', 'X',
+  '0', '1', '2', '5', '9',
+  ' ', ' ', ' ', '\t', '-', '_', '.', ',', ':', ';', '/', '!', '+'
+]
+
+# =============================================================================
+# 1. Seed, Trials & Environment Helpers
+# =============================================================================
+
+# Parses optional signed decimal integer from `ptr[0..len]`, returning `fallback`
+# if empty or invalid.
+io _orc_parse_i64_or (ptr:i64, len:i64, fallback:i64) -> i64
+  if ptr == 0 || len <= 0
+    return fallback
+  end
+  i = 0
+  while i < len
+    c = ptr_read_u8 ptr i
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r'
+      i += 1
+    else
+      break
+    end
+  end
+  if i >= len
+    return fallback
+  end
+  neg = 0
+  c0 = ptr_read_u8 ptr i
+  if c0 == '-'
+    neg = 1
+    i += 1
+  elif c0 == '+'
+    i += 1
+  end
+  if i >= len
+    return fallback
+  end
+  digits = 0
+  val = 0
+  while i < len
+    c = ptr_read_u8 ptr i
+    if c >= '0' && c <= '9'
+      val = val * 10 + (c - '0')
+      digits += 1
+      i += 1
+    else
+      break
+    end
+  end
+  if digits == 0
+    return fallback
+  end
+  if neg != 0
+    return 0 - val
+  end
+  return val
+end
+
+# Reads starting seed from `ULTRA_DST_SEED` (falling back to `default_seed`).
+io oracle_seed_from_env (default_seed:i64) -> i64
+  eb = env_get "ULTRA_DST_SEED"
+  if eb != 0 && (bytes_len eb) > 0
+    return _orc_parse_i64_or (bytes_ptr eb) (bytes_len eb) default_seed
+  end
+  return default_seed
+end
+
+# Reads trial count from `ULTRA_ORACLE_TRIALS` or `ULTRA_DST_SEEDS`
+# (falling back to `default_trials`). Clamps result to >= 1.
+io oracle_trials_from_env (default_trials:i64) -> i64
+  n = default_trials
+  eb_t = env_get "ULTRA_ORACLE_TRIALS"
+  if eb_t != 0 && (bytes_len eb_t) > 0
+    n = _orc_parse_i64_or (bytes_ptr eb_t) (bytes_len eb_t) default_trials
+  else
+    eb_s = env_get "ULTRA_DST_SEEDS"
+    if eb_s != 0 && (bytes_len eb_s) > 0
+      n = _orc_parse_i64_or (bytes_ptr eb_s) (bytes_len eb_s) default_trials
+    end
+  end
+  if n < 1
+    return 1
+  end
+  return n
+end
+
+# Reads env var `name_p[0..name_l]` into `out`, or copies `def_p[0..def_l]` if unset/empty.
+io oracle_env_or_default (name_p:i64, name_l:i64, def_p:i64, def_l:i64, out:bytes) -> i64
+  bytes_clear out
+  eb = env_get name_p name_l
+  if eb != 0 && (bytes_len eb) > 0
+    bytes_push out (bytes_ptr eb) (bytes_len eb)
+    return bytes_len out
+  end
+  if def_p != 0 && def_l > 0
+    bytes_push out def_p def_l
+  end
+  return bytes_len out
+end
+
+# =============================================================================
+# 2. Shell Quoting & Deterministic Temp File Paths
+# =============================================================================
+
+# Appends POSIX shell-safe single-quoted form of `ptr[0..len]` to `out`.
+io oracle_sh_quote (out:bytes, ptr:i64, len:i64) -> i64
+  start = bytes_len out
+  bytes_push_u8 out '\''
+  if ptr != 0 && len > 0
+    for i in 0..len
+      b = ptr_read_u8 ptr i
+      if b == '\''
+        bytes_push out "'\\''" 4
+      else
+        bytes_push_u8 out b
+      end
+    end
+  end
+  bytes_push_u8 out '\''
+  return (bytes_len out) - start
+end
+
+# Writes deterministic temp path `/tmp/ultra_oracle_<tag>_<seed>_<idx>` into `out`.
+io oracle_temp_path (tag_p:i64, tag_l:i64, seed:i64, idx:i64, out:bytes) -> i64
+  bytes_clear out
+  bytes_push out "/tmp/ultra_oracle_" 18
+  if tag_p != 0 && tag_l > 0
+    bytes_push out tag_p tag_l
+  else
+    bytes_push out "tmp" 3
+  end
+  bytes_push_u8 out '_'
+  bytes_push_i64 out seed
+  bytes_push_u8 out '_'
+  bytes_push_i64 out idx
+  return bytes_len out
+end
+
+# Removes a temp file path created by `oracle_temp_path`.
+io oracle_cleanup_path (path:bytes) -> i64
+  if path == 0 || (bytes_len path) == 0
+    return 0
+  end
+  return path_remove (bytes_ptr path) (bytes_len path)
+end
+
+# =============================================================================
+# 3. Deterministic Corpus, Pattern & Mutation Generators
+# =============================================================================
+
+io _orc_push_vocab_word (rng:DstRng, out:bytes, rem:i64) -> i64
+  if rem <= 0
+    return 0
+  end
+  w = dst_range rng 0 19
+  tmp = bytes_new 16
+  match w
+    0 => bytes_push tmp "foo" 3
+    1 => bytes_push tmp "bar" 3
+    2 => bytes_push tmp "baz" 3
+    3 => bytes_push tmp "qux" 3
+    4 => bytes_push tmp "alpha" 5
+    5 => bytes_push tmp "beta" 4
+    6 => bytes_push tmp "Alpha" 5
+    7 => bytes_push tmp "FOO" 3
+    8 => bytes_push tmp "BAR" 3
+    9 => bytes_push tmp "foo_bar" 7
+    10 => bytes_push tmp "0" 1
+    11 => bytes_push tmp "7" 1
+    12 => bytes_push tmp "12" 2
+    13 => bytes_push tmp "99" 2
+    14 => bytes_push tmp "-5" 2
+    15 => bytes_push tmp "a" 1
+    16 => bytes_push tmp "ab" 2
+    17 => bytes_push tmp "abc" 3
+    18 => bytes_push tmp "xyz" 3
+    _ => bytes_push tmp "a1b2" 4
+  end
+  take = bytes_len tmp
+  if take > rem
+    take = rem
+  end
+  bytes_push out (bytes_ptr tmp) take
+  return take
+end
+
+io _orc_push_sep (rng:DstRng, out:bytes) -> i64
+  k = dst_range rng 0 9
+  if k <= 4
+    bytes_push_u8 out ' '
+  elif k == 5
+    bytes_push_u8 out '\t'
+  elif k == 6
+    bytes_push_u8 out ','
+  elif k == 7
+    bytes_push_u8 out ':'
+  elif k == 8
+    bytes_push_u8 out '-'
+  else
+    bytes_push_u8 out '.'
+  end
+  return 1
+end
+
+io _orc_push_csv_cell (rng:DstRng, out:bytes, rem:i64) -> i64
+  if rem <= 0
+    return 0
+  end
+  tmp = bytes_new 24
+  kind = dst_range rng 0 7
+  if kind == 0
+    # Signed integer
+    v = dst_range rng (-25) 120
+    bytes_push_i64 tmp v
+  elif kind == 1
+    # Leading whitespace + integer
+    if (dst_chance rng 1 2) != 0
+      bytes_push_u8 tmp ' '
+    else
+      bytes_push_u8 tmp '\t'
+    end
+    bytes_push_i64 tmp (dst_range rng (-9) 40)
+  elif kind == 2
+    # Zero-padded / decimal number
+    if (dst_chance rng 1 3) != 0
+      bytes_push_u8 tmp '-'
+    end
+    bytes_push_i64 tmp (dst_range rng 0 15)
+    bytes_push_u8 tmp '.'
+    bytes_push_i64 tmp (dst_range rng 0 99)
+  elif kind == 3
+    # Vocabulary word (mixed case)
+    _orc_push_vocab_word rng tmp rem
+  elif kind == 4
+    # Leading space + word
+    bytes_push_u8 tmp ' '
+    _orc_push_vocab_word rng tmp (rem - 1)
+  elif kind == 5
+    # Punctuation + word (exercises -d / -i)
+    bytes_push_u8 tmp '-'
+    _orc_push_vocab_word rng tmp (rem - 1)
+  elif kind == 6
+    # Empty cell
+    return 0
+  else
+    # Small constant pool for high tie-breaking density
+    c = dst_range rng 0 5
+    match c
+      0 => bytes_push tmp "0" 1
+      1 => bytes_push tmp "-0" 2
+      2 => bytes_push tmp "00" 2
+      3 => bytes_push tmp "10" 2
+      4 => bytes_push tmp "2" 1
+      _ => bytes_push tmp "foo" 3
+    end
+  end
+  take = bytes_len tmp
+  if take > rem
+    take = rem
+  end
+  if take > 0
+    bytes_push out (bytes_ptr tmp) take
+  end
+  return take
+end
+
+# Generates deterministic rich text corpus into `out`.
+# `alphabet_mode`:
+#   0 = mixed vocabulary words, numbers, punctuation, blank & repeated lines
+#   1 = dense mixed-case ASCII + digits + tabs/spaces + punctuation
+#   2 = structured CSV rows (3-4 cols: numbers, decimals, words, leading spaces)
+#   3 = whitespace-heavy stress (blank lines, spaces/tabs, single chars, words)
+io oracle_gen_text (rng:DstRng, max_lines:i64, max_line_len:i64, alphabet_mode:i64, out:bytes) -> i64
+  bytes_clear out
+  if rng == 0 || max_lines <= 0
+    return 0
+  end
+  # ~1/12 empty files
+  if (dst_chance rng 1 12) != 0
+    return 0
+  end
+  lim_len = if max_line_len < 0 then 0 else max_line_len end
+  n_lines = dst_range rng 1 max_lines
+  prev_line = bytes_new 64
+  cur_line = bytes_new 64
+
+  for li in 0..n_lines
+    bytes_clear cur_line
+    # ~1/8 repeated previous line (for sort -u, diff LCS, grep -c/-m)
+    if li > 0 && (bytes_len prev_line) > 0 && (dst_chance rng 1 8) != 0
+      bytes_push cur_line (bytes_ptr prev_line) (bytes_len prev_line)
+    elif (dst_chance rng 1 9) != 0
+      # Blank line
+    elif alphabet_mode == 1
+      # Dense ASCII mix
+      target = if lim_len == 0 then 0 else (dst_range rng 1 lim_len) end
+      alen = const_len _ORC_ASCII
+      for ci in 0..target
+        ch = const_get _ORC_ASCII (dst_range rng 0 (alen - 1))
+        bytes_push_u8 cur_line ch
+      end
+    elif alphabet_mode == 2
+      # Structured CSV rows
+      ncols = dst_range rng 2 4
+      for ci in 0..ncols
+        if ci > 0 && (bytes_len cur_line) < lim_len
+          bytes_push_u8 cur_line ','
+        end
+        rem = lim_len - (bytes_len cur_line)
+        if rem > 0
+          _orc_push_csv_cell rng cur_line rem
+        end
+      end
+    elif alphabet_mode == 3
+      # Whitespace-heavy stress
+      ntoks = dst_range rng 1 6
+      for ti in 0..ntoks
+        rem = lim_len - (bytes_len cur_line)
+        if rem <= 0
+          break
+        end
+        r = dst_range rng 0 5
+        if r == 0
+          bytes_push_u8 cur_line ' '
+        elif r == 1
+          bytes_push_u8 cur_line '\t'
+        elif r == 2 && rem >= 2
+          bytes_push cur_line "  " 2
+        else
+          _orc_push_vocab_word rng cur_line rem
+        end
+      end
+    else
+      # Default mode 0: vocabulary words + separators
+      ntoks = dst_range rng 1 6
+      for ti in 0..ntoks
+        rem = lim_len - (bytes_len cur_line)
+        if rem <= 0
+          break
+        end
+        if ti > 0
+          if rem <= 1
+            break
+          end
+          _orc_push_sep rng cur_line
+          rem -= 1
+        end
+        _orc_push_vocab_word rng cur_line rem
+      end
+    end
+
+    bytes_push out (bytes_ptr cur_line) (bytes_len cur_line)
+    bytes_clear prev_line
+    bytes_push prev_line (bytes_ptr cur_line) (bytes_len cur_line)
+
+    if li + 1 < n_lines
+      bytes_push_u8 out '\n'
+    else
+      # 3/4 trailing newline, 1/4 missing trailing newline
+      if (dst_chance rng 3 4) != 0
+        bytes_push_u8 out '\n'
+      end
+    end
+  end
+  return bytes_len out
+end
+
+# Generates deterministic pattern into `out`:
+#   mode == 0: literal token/substring (safe in -F, BRE, ERE)
+#   mode == 1: POSIX ERE pattern
+#   mode == 2: POSIX BRE pattern
+io oracle_gen_pattern (rng:DstRng, mode:i64, out:bytes) -> i64
+  bytes_clear out
+  if rng == 0
+    return 0
+  end
+  if mode == 1
+    p = dst_range rng 0 15
+    match p
+      0 => bytes_push out "foo|bar" 7
+      1 => bytes_push out "alpha|beta" 10
+      2 => bytes_push out "[a-z]+" 6
+      3 => bytes_push out "[0-9]+" 6
+      4 => bytes_push out "^foo" 4
+      5 => bytes_push out "bar$" 4
+      6 => bytes_push out "a.b" 3
+      7 => bytes_push out "f.o" 3
+      8 => bytes_push out "(foo|baz)" 9
+      9 => bytes_push out "[A-Z][a-z]+" 11
+      10 => bytes_push out "foo.*bar" 8
+      11 => bytes_push out "[^0-9 ]+" 8
+      12 => bytes_push out "al(pha|fa)" 10
+      13 => bytes_push out "[0-9]{1,2}" 10
+      14 => bytes_push out "^$" 2
+      _ => bytes_push out "[a-z0-9_]+" 10
+    end
+  elif mode == 2
+    p = dst_range rng 0 13
+    match p
+      0 => bytes_push out "^foo" 4
+      1 => bytes_push out "bar$" 4
+      2 => bytes_push out "a.b" 3
+      3 => bytes_push out "f.o" 3
+      4 => bytes_push out "[a-z][0-9]" 10
+      5 => bytes_push out "foo.*" 5
+      6 => bytes_push out "[A-Z]" 5
+      7 => bytes_push out "[^ ]" 4
+      8 => bytes_push out "ba*" 3
+      9 => bytes_push out "^$" 2
+      10 => bytes_push out "a[a-z]*" 7
+      11 => bytes_push out "[0-9][0-9]*" 11
+      12 => bytes_push out "foo" 3
+      _ => bytes_push out "bar" 3
+    end
+  else
+    p = dst_range rng 0 17
+    match p
+      0 => bytes_push out "foo" 3
+      1 => bytes_push out "bar" 3
+      2 => bytes_push out "baz" 3
+      3 => bytes_push out "alpha" 5
+      4 => bytes_push out "Alpha" 5
+      5 => bytes_push out "FOO" 3
+      6 => bytes_push out "a" 1
+      7 => bytes_push out "ab" 2
+      8 => bytes_push out "12" 2
+      9 => bytes_push out "99" 2
+      10 => bytes_push out "_" 1
+      11 => bytes_push out " " 1
+      12 => bytes_push out "foo_bar" 7
+      13 => bytes_push out "qux" 3
+      14 => bytes_push out "xyz" 3
+      15 => bytes_push out "nomatch_zzz" 11
+      16 => bytes_push out "0" 1
+      _ => bytes_push out "-" 1
+    end
+  end
+  return bytes_len out
+end
+
+# Deterministically mutates a multi-line buffer `src` into `out` (insertions,
+# deletions, replacements, adjacent swaps, whitespace/case tweaks, trailing NL toggle).
+io oracle_mutate_lines (rng:DstRng, src:bytes, out:bytes) -> i64
+  bytes_clear out
+  if rng == 0 || src == 0
+    return 0
+  end
+  n = bytes_len src
+  # ~1/8 keep identical (exercises rc=0 / -s identical-file paths)
+  if (dst_chance rng 1 8) != 0
+    if n > 0
+      bytes_push out (bytes_ptr src) n
+    end
+    return n
+  end
+
+  # Parse src into line spans (pool + off/len vecs)
+  pool = bytes_new (n + 128)
+  offs = vec_new 32
+  lens = vec_new 32
+  had_nl = 0
+  if n > 0
+    bytes_push pool (bytes_ptr src) n
+    if src[n - 1] == '\n'
+      had_nl = 1
+    end
+    pos = 0
+    while pos < n
+      st = pos
+      while pos < n && src[pos] != '\n'
+        pos += 1
+      end
+      vec_push offs st
+      vec_push lens (pos - st)
+      if pos < n && src[pos] == '\n'
+        pos += 1
+      end
+    end
+  end
+
+  # Apply 1..5 random line edits
+  n_edits = dst_range rng 1 5
+  tmp = bytes_new 64
+  for ei in 0..n_edits
+    cnt = vec_len offs
+    op = dst_range rng 0 5
+    if op == 0 || cnt == 0
+      # Insert a new line (vocab, blank, or whitespace)
+      bytes_clear tmp
+      if (dst_chance rng 1 4) != 0
+        # blank line
+      else
+        _orc_push_vocab_word rng tmp 24
+        if (dst_chance rng 1 2) != 0
+          bytes_push_u8 tmp ' '
+          _orc_push_vocab_word rng tmp 24
+        end
+      end
+      new_off = bytes_len pool
+      new_len = bytes_len tmp
+      if new_len > 0
+        bytes_push pool (bytes_ptr tmp) new_len
+      end
+      ins_at = if cnt == 0 then 0 else (dst_range rng 0 cnt) end
+      vec_push offs 0
+      vec_push lens 0
+      k = cnt
+      while k > ins_at
+        vec_set offs k (vec_get offs (k - 1))
+        vec_set lens k (vec_get lens (k - 1))
+        k -= 1
+      end
+      vec_set offs ins_at new_off
+      vec_set lens ins_at new_len
+    elif op == 1
+      # Delete a random line
+      del_at = dst_range rng 0 (cnt - 1)
+      k = del_at
+      while k + 1 < cnt
+        vec_set offs k (vec_get offs (k + 1))
+        vec_set lens k (vec_get lens (k + 1))
+        k += 1
+      end
+      _o = vec_pop offs
+      _l = vec_pop lens
+    elif op == 2
+      # Replace a random line
+      idx = dst_range rng 0 (cnt - 1)
+      bytes_clear tmp
+      _orc_push_vocab_word rng tmp 24
+      if (dst_chance rng 1 2) != 0
+        bytes_push_u8 tmp '_'
+        bytes_push_i64 tmp (dst_range rng 0 9)
+      end
+      new_off = bytes_len pool
+      new_len = bytes_len tmp
+      bytes_push pool (bytes_ptr tmp) new_len
+      vec_set offs idx new_off
+      vec_set lens idx new_len
+    elif op == 3 && cnt >= 2
+      # Swap two adjacent lines
+      idx = dst_range rng 0 (cnt - 2)
+      to = vec_get offs idx
+      tl = vec_get lens idx
+      vec_set offs idx (vec_get offs (idx + 1))
+      vec_set lens idx (vec_get lens (idx + 1))
+      vec_set offs (idx + 1) to
+      vec_set lens (idx + 1) tl
+    elif op == 4
+      # Case-flip a line (exercises -i)
+      idx = dst_range rng 0 (cnt - 1)
+      lo = vec_get offs idx
+      ll = vec_get lens idx
+      bytes_clear tmp
+      for j in 0..ll
+        c = pool[lo + j]
+        if c >= 'a' && c <= 'z'
+          c = c - 32
+        elif c >= 'A' && c <= 'Z'
+          c = c + 32
+        end
+        bytes_push_u8 tmp c
+      end
+      new_off = bytes_len pool
+      if ll > 0
+        bytes_push pool (bytes_ptr tmp) ll
+      end
+      vec_set offs idx new_off
+      vec_set lens idx ll
+    else
+      # Whitespace tweak on a line (exercises -b / -w)
+      idx = dst_range rng 0 (cnt - 1)
+      lo = vec_get offs idx
+      ll = vec_get lens idx
+      bytes_clear tmp
+      if (dst_chance rng 1 2) != 0
+        bytes_push tmp "  " 2
+      end
+      for j in 0..ll
+        c = pool[lo + j]
+        if c == ' '
+          bytes_push tmp "  \t" 3
+        else
+          bytes_push_u8 tmp c
+        end
+      end
+      if (dst_chance rng 1 2) != 0
+        bytes_push_u8 tmp ' '
+      end
+      new_off = bytes_len pool
+      new_len = bytes_len tmp
+      if new_len > 0
+        bytes_push pool (bytes_ptr tmp) new_len
+      end
+      vec_set offs idx new_off
+      vec_set lens idx new_len
+    end
+  end
+
+  # Reassemble mutated lines
+  out_n = vec_len offs
+  if out_n == 0
+    return 0
+  end
+  end_nl = had_nl
+  if (dst_chance rng 1 5) != 0
+    end_nl = if end_nl != 0 then 0 else 1 end
+  end
+  pp = bytes_ptr pool
+  for i in 0..out_n
+    lo = vec_get offs i
+    ll = vec_get lens i
+    if ll > 0
+      bytes_push out (pp + lo) ll
+    end
+    if i + 1 < out_n || end_nl != 0
+      bytes_push_u8 out '\n'
+    end
+  end
+  return bytes_len out
+end
+
+# =============================================================================
+# 4. Differential Pair Runner & Mismatch Diagnostics
+# =============================================================================
+
+# Executes BOTH reference command and candidate command via `proc_exec`,
+# capturing both stdout buffers into `out_ref`/`out_cand` and both exit codes
+# into `out_rcs` (`[ref_rc, cand_rc]`).
+# Returns `1` iff `ref_rc == cand_rc && bytes_eq(out_ref, out_cand) != 0`.
+io oracle_run_pair (ref_cmd_p:i64, ref_cmd_l:i64, cand_cmd_p:i64, cand_cmd_l:i64, out_ref:bytes, out_cand:bytes, out_rcs:vec) -> i64
+  bytes_clear out_ref
+  bytes_clear out_cand
+  vec_clear out_rcs
+  ref_rc = proc_exec ref_cmd_p ref_cmd_l out_ref
+  cand_rc = proc_exec cand_cmd_p cand_cmd_l out_cand
+  vec_push out_rcs ref_rc
+  vec_push out_rcs cand_rc
+  if ref_rc == cand_rc && (bytes_eq out_ref out_cand) != 0
+    return 1
+  end
+  return 0
+end
+
+# Escapes up to `max_bytes` of `src` into printable ASCII in `out`.
+io oracle_escape_sample (out:bytes, src:bytes, max_bytes:i64) -> i64
+  if src == 0
+    return 0
+  end
+  n = bytes_len src
+  lim = if n > max_bytes then max_bytes else n end
+  for i in 0..lim
+    b = src[i]
+    if b == '\n'
+      bytes_push out "\\n" 2
+    elif b == '\r'
+      bytes_push out "\\r" 2
+    elif b == '\t'
+      bytes_push out "\\t" 2
+    elif b == '\\'
+      bytes_push out "\\\\" 2
+    elif b == '"'
+      bytes_push out "\\\"" 2
+    elif b >= 32 && b <= 126
+      bytes_push_u8 out b
+    else
+      bytes_push out "\\x" 2
+      bytes_push_u8 out (const_get _ORC_HEX ((b >> 4) & 15))
+      bytes_push_u8 out (const_get _ORC_HEX (b & 15))
+    end
+  end
+  if n > lim
+    bytes_push out "..." 3
+  end
+  return lim
+end
+
+# Returns index of first differing byte between `a` and `b`, or `-1` if equal.
+io oracle_first_diff (a:bytes, b:bytes) -> i64
+  na = bytes_len a
+  nb = bytes_len b
+  mn = if na < nb then na else nb end
+  for i in 0..mn
+    if a[i] != b[i]
+      return i
+    end
+  end
+  if na != nb
+    return mn
+  end
+  return -1
+end
+
+# Formats a crisp mismatch diagnostic into `out`.
+io oracle_format_mismatch (out:bytes, seed:i64, trial:i64, ref_cmd:bytes, cand_cmd:bytes, ref_rc:i64, cand_rc:i64, out_ref:bytes, out_cand:bytes) -> i64
+  bytes_clear out
+  bytes_push out "ORACLE MISMATCH (seed=" 22
+  bytes_push_i64 out seed
+  bytes_push out " trial=" 7
+  bytes_push_i64 out trial
+  bytes_push out ")\n  ref_rc=" 11
+  bytes_push_i64 out ref_rc
+  bytes_push out " ref_len=" 9
+  bytes_push_i64 out (bytes_len out_ref)
+  bytes_push out " cmd=" 5
+  if ref_cmd != 0 && (bytes_len ref_cmd) > 0
+    bytes_push out (bytes_ptr ref_cmd) (bytes_len ref_cmd)
+  end
+  bytes_push out "\n  cand_rc=" 11
+  bytes_push_i64 out cand_rc
+  bytes_push out " cand_len=" 10
+  bytes_push_i64 out (bytes_len out_cand)
+  bytes_push out " cmd=" 5
+  if cand_cmd != 0 && (bytes_len cand_cmd) > 0
+    bytes_push out (bytes_ptr cand_cmd) (bytes_len cand_cmd)
+  end
+  fd = oracle_first_diff out_ref out_cand
+  if fd >= 0
+    bytes_push out "\n  first_diff_byte=" 19
+    bytes_push_i64 out fd
+  end
+  bytes_push out "\n  ref_out=\"" 12
+  oracle_escape_sample out out_ref 200
+  bytes_push out "\"\n  cand_out=\"" 14
+  oracle_escape_sample out out_cand 200
+  bytes_push out "\"\n  replay: ULTRA_DST_SEED=" 27
+  bytes_push_i64 out seed
+  bytes_push out " ULTRA_DST_SEEDS=1 (seed=" 25
+  bytes_push_i64 out seed
+  bytes_push out ")\n" 2
+  return bytes_len out
+end
+
+# Formats deterministic trial summary & 64-bit FNV-1a replay digest into `out`.
+io oracle_format_summary (out:bytes, tag_p:i64, tag_l:i64, base_seed:i64, trials:i64, digest:i64) -> i64
+  bytes_clear out
+  bytes_push out "ORACLE_PASS tag=" 16
+  if tag_p != 0 && tag_l > 0
+    bytes_push out tag_p tag_l
+  else
+    bytes_push out "cli" 3
+  end
+  bytes_push out " seed=" 6
+  bytes_push_i64 out base_seed
+  bytes_push out " trials=" 8
+  bytes_push_i64 out trials
+  bytes_push out " digest=0x" 10
+  __dst_push_hex16 out digest
+  bytes_push_u8 out '\n'
+  return bytes_len out
+end
+
+# Prints deterministic summary line to stdout when `ULTRA_ORACLE_VERBOSE=1` is set.
+io oracle_emit_summary (tag_p:i64, tag_l:i64, base_seed:i64, trials:i64, digest:i64) -> i64
+  eb = env_get "ULTRA_ORACLE_VERBOSE"
+  if eb == 0 || (bytes_len eb) == 0 || (str_eq (bytes_ptr eb) (bytes_len eb) "0") != 0
+    return 0
+  end
+  line = bytes_new 128
+  oracle_format_summary line tag_p tag_l base_seed trials digest
+  io_write 1 (bytes_ptr line) (bytes_len line)
+  return bytes_len line
+end
+
+# Prints crisp diagnostic + exact `seed=<S>` replay instruction to stderr (`fd 2`).
+io oracle_report_mismatch (seed:i64, trial:i64, ref_cmd:bytes, cand_cmd:bytes, ref_rc:i64, cand_rc:i64, out_ref:bytes, out_cand:bytes) -> i64
+  msg = bytes_new 1024
+  oracle_format_mismatch msg seed trial ref_cmd cand_cmd ref_rc cand_rc out_ref out_cand
+  io_write 2 (bytes_ptr msg) (bytes_len msg)
+  return 0
+end
+
+# =============================================================================
+# Inline Self-Tests (`ultra test std/oracle.ultra` / `ultrac test --native`)
+# =============================================================================
+
+test oracle_env_and_parse_defaults
+  assert_eq (_orc_parse_i64_or "42" 2 7) 42
+  assert_eq (_orc_parse_i64_or "-19" 3 7) (-19)
+  assert_eq (_orc_parse_i64_or "  123\n" 6 7) 123
+  assert_eq (_orc_parse_i64_or "abc" 3 7) 7
+  assert_eq (_orc_parse_i64_or "" 0 7) 7
+  # `oracle_env_or_default` returns default for unset var
+  out = bytes_new 32
+  n = oracle_env_or_default "ULTRA_ORACLE_UNSET_VAR_XYZ" 26 "/tmp/fallback" 13 out
+  assert_eq n 13
+  assert (str_eq (bytes_ptr out) (bytes_len out) "/tmp/fallback")
+  # `oracle_trials_from_env` always returns >= 1
+  assert ((oracle_trials_from_env 15) >= 1)
+  assert ((oracle_trials_from_env 0) >= 1)
+end
+
+test oracle_sh_quote_safety
+  q = bytes_new 64
+  oracle_sh_quote q "hello" 5
+  assert (str_eq (bytes_ptr q) (bytes_len q) "'hello'")
+
+  bytes_clear q
+  oracle_sh_quote q "a'b" 3
+  assert (str_eq (bytes_ptr q) (bytes_len q) "'a'\\''b'")
+
+  bytes_clear q
+  oracle_sh_quote q "" 0
+  assert (str_eq (bytes_ptr q) (bytes_len q) "''")
+
+  bytes_clear q
+  oracle_sh_quote q "$HOME; rm -rf /" 15
+  assert (str_eq (bytes_ptr q) (bytes_len q) "'$HOME; rm -rf /'")
+end
+
+test oracle_temp_path_and_cleanup_roundtrip
+  p = bytes_new 64
+  n = oracle_temp_path "unit" 4 1337 2 p
+  assert (n > 0)
+  assert (str_eq (bytes_ptr p) (bytes_len p) "/tmp/ultra_oracle_unit_1337_2")
+  assert_eq (file_write (bytes_ptr p) (bytes_len p) "abc\n" 4) 0
+  got = file_read (bytes_ptr p) (bytes_len p)
+  assert (got != 0)
+  assert (str_eq (bytes_ptr got) (bytes_len got) "abc\n")
+  assert_eq (oracle_cleanup_path p) 0
+  assert_eq (path_stat (bytes_ptr p) (bytes_len p)) (-1)
+end
+
+test oracle_gen_text_determinism_all_modes
+  for mode in 0..4
+    r1:DstRng = dst_rng_new (1000 + mode)
+    r2:DstRng = dst_rng_new (1000 + mode)
+    b1 = bytes_new 256
+    b2 = bytes_new 256
+    for trial in 0..8
+      oracle_gen_text r1 12 32 mode b1
+      oracle_gen_text r2 12 32 mode b2
+      assert_eq (bytes_eq b1 b2) 1
+    end
+  end
+  # Different seeds diverge across a batch
+  ra:DstRng = dst_rng_new 101
+  rb:DstRng = dst_rng_new 202
+  ba = bytes_new 256
+  bb = bytes_new 256
+  diffs = 0
+  for t in 0..10
+    oracle_gen_text ra 10 24 0 ba
+    oracle_gen_text rb 10 24 0 bb
+    if (bytes_eq ba bb) == 0
+      diffs += 1
+    end
+  end
+  assert (diffs > 0)
+end
+
+test oracle_gen_pattern_all_modes
+  for mode in 0..3
+    r1:DstRng = dst_rng_new (55 + mode)
+    r2:DstRng = dst_rng_new (55 + mode)
+    p1 = bytes_new 32
+    p2 = bytes_new 32
+    for t in 0..10
+      n1 = oracle_gen_pattern r1 mode p1
+      n2 = oracle_gen_pattern r2 mode p2
+      assert (n1 > 0)
+      assert_eq n1 n2
+      assert_eq (bytes_eq p1 p2) 1
+    end
+  end
+end
+
+test oracle_mutate_lines_determinism
+  r1:DstRng = dst_rng_new 777
+  r2:DstRng = dst_rng_new 777
+  src = bytes_new 64
+  bytes_push src "alpha\nbeta\ngamma\ndelta\n" 23
+  m1 = bytes_new 128
+  m2 = bytes_new 128
+  changed = 0
+  for t in 0..12
+    oracle_mutate_lines r1 src m1
+    oracle_mutate_lines r2 src m2
+    assert_eq (bytes_eq m1 m2) 1
+    if (bytes_eq src m1) == 0
+      changed += 1
+    end
+  end
+  assert (changed > 0)
+end
+
+test oracle_run_pair_match_and_mismatch
+  out_ref = bytes_new 64
+  out_cand = bytes_new 64
+  rcs = vec_new 4
+
+  # 1. Exact stdout + rc=0 match
+  ok1 = oracle_run_pair "printf 'hi\\n'" 13 "printf 'hi\\n'" 13 out_ref out_cand rcs
+  assert_eq ok1 1
+  assert_eq (vec_get rcs 0) 0
+  assert_eq (vec_get rcs 1) 0
+  assert (str_eq (bytes_ptr out_ref) (bytes_len out_ref) "hi\n")
+
+  # 2. Exact non-zero rc match
+  ok2 = oracle_run_pair "exit 1" 6 "exit 1" 6 out_ref out_cand rcs
+  assert_eq ok2 1
+  assert_eq (vec_get rcs 0) 1
+  assert_eq (vec_get rcs 1) 1
+
+  # 3. Stdout mismatch -> returns 0
+  ok3 = oracle_run_pair "printf 'aaa'" 12 "printf 'aab'" 12 out_ref out_cand rcs
+  assert_eq ok3 0
+  assert_eq (oracle_first_diff out_ref out_cand) 2
+
+  # 4. Exit code mismatch -> returns 0
+  ok4 = oracle_run_pair "printf 'x'; exit 0" 18 "printf 'x'; exit 2" 18 out_ref out_cand rcs
+  assert_eq ok4 0
+  assert_eq (vec_get rcs 0) 0
+  assert_eq (vec_get rcs 1) 2
+end
+
+test oracle_format_mismatch_report
+  rcmd = bytes_new 32
+  ccmd = bytes_new 32
+  oref = bytes_new 32
+  ocand = bytes_new 32
+  msg = bytes_new 512
+  bytes_push rcmd "/usr/bin/wc f" 13
+  bytes_push ccmd "/tmp/ultrawc f" 14
+  bytes_push oref "  1  2  3\n" 10
+  bytes_push ocand "  1  2  4\n" 10
+  n = oracle_format_mismatch msg 42 7 rcmd ccmd 0 1 oref ocand
+  assert (n > 0)
+  assert ((mem_find (bytes_ptr msg) n "seed=42" 7) >= 0)
+  assert ((mem_find (bytes_ptr msg) n "trial=7" 7) >= 0)
+  assert ((mem_find (bytes_ptr msg) n "first_diff_byte=8" 17) >= 0)
+  assert ((mem_find (bytes_ptr msg) n "ULTRA_DST_SEED=42" 17) >= 0)
+end
+
+test oracle_format_summary_digest
+  s = bytes_new 128
+  n = oracle_format_summary s "grep" 4 1000 30 0x123456789abcdef0
+  assert (n > 0)
+  assert (str_eq (bytes_ptr s) n "ORACLE_PASS tag=grep seed=1000 trials=30 digest=0x123456789abcdef0\n")
+end

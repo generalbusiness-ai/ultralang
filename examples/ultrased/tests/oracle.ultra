@@ -1,0 +1,174 @@
+# Pure-UltraLang Randomized Differential Oracle Test Suite: ultrased vs /usr/bin/sed
+# Drives randomized combinations of flags (-n, -E), sed commands (s/pat/rep/[gip],
+# d, p, =, y/.../.../), line & regex range addresses (1,3, 2,$, /pat/), and random
+# multi-line files comparing `LC_ALL=C /usr/bin/sed` vs `ultrased` byte-for-byte!
+
+use std/oracle
+
+io _us_push_rep (rng:DstRng, out:bytes) -> i64
+  k = dst_range rng 0 7
+  match k
+    0 => bytes_push out "REP" 3
+    1 => bytes_push out "" 0
+    2 => bytes_push out "x_y" 3
+    3 => bytes_push out "[&]" 3
+    4 => bytes_push out "00" 2
+    5 => bytes_push out "foo" 3
+    6 => bytes_push out "  " 2
+    _ => bytes_push out "Z" 1
+  end
+  return 0
+end
+
+io _us_push_addr (rng:DstRng, use_ere:i64, out:bytes) -> i64
+  k = dst_range rng 0 7
+  if k <= 2
+    # No address
+    return 0
+  elif k == 3
+    bytes_push_i64 out (dst_range rng 1 4)
+  elif k == 4
+    bytes_push_u8 out '$'
+  elif k == 5
+    a = dst_range rng 1 3
+    b = a + (dst_range rng 1 3)
+    bytes_push_i64 out a
+    bytes_push_u8 out ','
+    bytes_push_i64 out b
+  elif k == 6
+    bytes_push_i64 out (dst_range rng 1 3)
+    bytes_push out ",$" 2
+  else
+    pat = bytes_new 32
+    oracle_gen_pattern rng (if use_ere != 0 then 1 else 2 end) pat
+    bytes_push_u8 out '/'
+    bytes_push out (bytes_ptr pat) (bytes_len pat)
+    bytes_push_u8 out '/'
+  end
+  return 0
+end
+
+io _us_build_cmd (rng:DstRng, use_ere:i64, out:bytes) -> i64
+  _us_push_addr rng use_ere out
+  op = dst_range rng 0 5
+  if op <= 2
+    # s/pat/rep/[g][i][p]
+    pat = bytes_new 32
+    oracle_gen_pattern rng (if use_ere != 0 then 1 else 2 end) pat
+    bytes_push out "s/" 2
+    bytes_push out (bytes_ptr pat) (bytes_len pat)
+    bytes_push_u8 out '/'
+    _us_push_rep rng out
+    bytes_push_u8 out '/'
+    if (dst_chance rng 1 2) != 0
+      bytes_push_u8 out 'g'
+    end
+    if (dst_chance rng 1 3) != 0
+      bytes_push_u8 out 'i'
+    end
+    if (dst_chance rng 1 3) != 0
+      bytes_push_u8 out 'p'
+    end
+  elif op == 3
+    bytes_push_u8 out 'd'
+  elif op == 4
+    if (dst_chance rng 1 2) != 0
+      bytes_push_u8 out 'p'
+    else
+      bytes_push_u8 out '='
+    end
+  else
+    # Transliteration y/src/dst/ (distinct source chars)
+    yk = dst_range rng 0 3
+    match yk
+      0 => bytes_push out "y/abc/ABC/" 10
+      1 => bytes_push out "y/aeiou/12345/" 14
+      2 => bytes_push out "y/0123456789/abcdefghij/" 24
+      _ => bytes_push out "y/fbar/FBAR/" 12
+    end
+  end
+  return 0
+end
+
+io ultrased_oracle_trial (cand_bin:bytes, seed:i64, trial:i64, out_digest:vec) -> i64
+  rng:DstRng = dst_rng_new seed
+  use_n = dst_chance rng 1 3
+  use_ere = dst_chance rng 1 2
+
+  script = bytes_new 128
+  _us_build_cmd rng use_ere script
+  if (dst_chance rng 1 3) != 0
+    bytes_push_u8 script ';'
+    _us_build_cmd rng use_ere script
+  end
+
+  p1 = bytes_new 64
+  d1 = bytes_new 512
+  oracle_temp_path "sed" 3 seed 0 p1
+  oracle_gen_text rng 16 40 (dst_range rng 0 3) d1
+  assert_eq (file_write (bytes_ptr p1) (bytes_len p1) (bytes_ptr d1) (bytes_len d1)) 0
+
+  use_stdin = dst_chance rng 1 4
+  args = bytes_new 320
+  if use_n != 0
+    bytes_push args " -n" 3
+  end
+  if use_ere != 0
+    bytes_push args " -E" 3
+  end
+  bytes_push args " -e " 4
+  oracle_sh_quote args (bytes_ptr script) (bytes_len script)
+  if use_stdin != 0
+    bytes_push args " < " 3
+    oracle_sh_quote args (bytes_ptr p1) (bytes_len p1)
+  else
+    bytes_push_u8 args ' '
+    oracle_sh_quote args (bytes_ptr p1) (bytes_len p1)
+    bytes_push args " </dev/null" 11
+  end
+  bytes_push args " 2>/dev/null" 12
+
+  ref_cmd = bytes_new 448
+  cand_cmd = bytes_new 448
+  bytes_push ref_cmd "LC_ALL=C /usr/bin/sed" 21
+  bytes_push ref_cmd (bytes_ptr args) (bytes_len args)
+
+  bytes_push cand_cmd "LC_ALL=C " 9
+  oracle_sh_quote cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push cand_cmd (bytes_ptr args) (bytes_len args)
+
+  out_ref = bytes_new 1024
+  out_cand = bytes_new 1024
+  rcs = vec_new 4
+  ok = oracle_run_pair (bytes_ptr ref_cmd) (bytes_len ref_cmd) (bytes_ptr cand_cmd) (bytes_len cand_cmd) out_ref out_cand rcs
+
+  oracle_cleanup_path p1
+
+  if ok == 0
+    oracle_report_mismatch seed trial ref_cmd cand_cmd (vec_get rcs 0) (vec_get rcs 1) out_ref out_cand
+    return 0
+  end
+
+  if out_digest != 0 && (vec_len out_digest) > 0
+    h = vec_get out_digest 0
+    h = __dst_fnv1a_i64 h seed
+    h = __dst_fnv1a_i64 h (vec_get rcs 1)
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr out_cand) (bytes_len out_cand))
+    vec_set out_digest 0 h
+  end
+  return 1
+end
+
+test ultrased_randomized_differential_oracle
+  cand_bin = bytes_new 128
+  oracle_env_or_default "ULTRA_ORACLE_BIN" 16 "/tmp/oracle_bins/ultrased" 25 cand_bin
+  base_seed = oracle_seed_from_env 5000
+  trials = oracle_trials_from_env 25
+  dig = vec_new 1
+  vec_push dig 0xcbf29ce484222325
+  for t in 0..trials
+    ok = ultrased_oracle_trial cand_bin (base_seed + t) t dig
+    assert_eq ok 1
+  end
+  oracle_emit_summary "ultrased" 8 base_seed trials (vec_get dig 0)
+end

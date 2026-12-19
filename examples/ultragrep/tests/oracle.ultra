@@ -1,0 +1,168 @@
+# Pure-UltraLang Randomized Differential Oracle Test Suite: ultragrep vs /usr/bin/grep
+# Drives randomized combinations of flags (-i, -v, -n, -c, -w, -x, -F, -E, -l, -H, -h, -o, -q, -s, -m 1..3),
+# patterns (BRE, ERE, literal), and 1-2 random files (empty, blank, no-trailing-newline, mixed text)
+# comparing `LC_ALL=C /usr/bin/grep` vs `ultragrep` byte-for-byte & exit-code!
+
+use std/oracle
+
+io _ug_build_flags (rng:DstRng, flags:bytes, out_mode:vec) -> i64
+  bytes_clear flags
+  vec_clear out_mode
+
+  # Pattern mode: 0 = BRE, 1 = -E (ERE), 2 = -F (fixed literal)
+  pmode = dst_range rng 0 2
+  vec_push out_mode pmode
+  if pmode == 1
+    bytes_push flags " -E" 3
+  elif pmode == 2
+    bytes_push flags " -F" 3
+  end
+
+  if (dst_chance rng 1 3) != 0
+    bytes_push flags " -i" 3
+  end
+  inv = dst_chance rng 1 3
+  if inv != 0
+    bytes_push flags " -v" 3
+  end
+  # Avoid known upstream FreeBSD grep 2.6.0-FreeBSD bug where `-w -o` aborts
+  # scanning the rest of a line after a rejected word-boundary hit (GNU ggrep
+  # and rg agree with ultragrep). Still tests `-w` and `-o` exhaustively with
+  # all other flags!
+  has_w = dst_chance rng 1 3
+  if (dst_chance rng 1 4) != 0
+    bytes_push flags " -x" 3
+  end
+  if (dst_chance rng 1 3) != 0
+    bytes_push flags " -n" 3
+  end
+  if (dst_chance rng 1 5) != 0
+    bytes_push flags " -H" 3
+  elif (dst_chance rng 1 5) != 0
+    bytes_push flags " -h" 3
+  end
+  if (dst_chance rng 1 5) != 0
+    bytes_push flags " -s" 3
+  end
+  if (dst_chance rng 1 4) != 0
+    bytes_push flags " -m " 4
+    bytes_push_i64 flags (dst_range rng 1 3)
+  end
+
+  # Output mode: 0=normal, 1=-c, 2=-l, 3=-q, 4=-o
+  omode = dst_range rng 0 6
+  if omode == 1
+    bytes_push flags " -c" 3
+  elif omode == 2
+    bytes_push flags " -l" 3
+  elif omode == 3
+    bytes_push flags " -q" 3
+  elif omode == 4 && inv == 0
+    bytes_push flags " -o" 3
+    has_w = 0
+  end
+  if has_w != 0
+    bytes_push flags " -w" 3
+  end
+  return bytes_len flags
+end
+
+io ultragrep_oracle_trial (cand_bin:bytes, seed:i64, trial:i64, out_digest:vec) -> i64
+  rng:DstRng = dst_rng_new seed
+  flags = bytes_new 64
+  mode_v = vec_new 2
+  _ug_build_flags rng flags mode_v
+  pmode = vec_get mode_v 0
+
+  pat = bytes_new 32
+  if pmode == 2
+    oracle_gen_pattern rng 0 pat
+  elif pmode == 1
+    oracle_gen_pattern rng 1 pat
+  else
+    oracle_gen_pattern rng 2 pat
+  end
+
+  n_files = dst_range rng 1 2
+  use_stdin = if n_files == 1 then (dst_chance rng 1 4) else 0 end
+
+  p1 = bytes_new 64
+  p2 = bytes_new 64
+  d1 = bytes_new 512
+  d2 = bytes_new 512
+  oracle_temp_path "grep" 4 seed 0 p1
+  oracle_gen_text rng 16 40 (dst_range rng 0 3) d1
+  assert_eq (file_write (bytes_ptr p1) (bytes_len p1) (bytes_ptr d1) (bytes_len d1)) 0
+
+  if n_files == 2
+    oracle_temp_path "grep" 4 seed 1 p2
+    oracle_gen_text rng 14 36 (dst_range rng 0 3) d2
+    assert_eq (file_write (bytes_ptr p2) (bytes_len p2) (bytes_ptr d2) (bytes_len d2)) 0
+  end
+
+  # Build shared args suffix: <flags> -- '<pat>' [files | < f1]
+  args = bytes_new 256
+  bytes_push args (bytes_ptr flags) (bytes_len flags)
+  bytes_push args " -- " 4
+  oracle_sh_quote args (bytes_ptr pat) (bytes_len pat)
+  if use_stdin != 0
+    bytes_push args " < " 3
+    oracle_sh_quote args (bytes_ptr p1) (bytes_len p1)
+  else
+    bytes_push_u8 args ' '
+    oracle_sh_quote args (bytes_ptr p1) (bytes_len p1)
+    if n_files == 2
+      bytes_push_u8 args ' '
+      oracle_sh_quote args (bytes_ptr p2) (bytes_len p2)
+    end
+    bytes_push args " </dev/null" 11
+  end
+  bytes_push args " 2>/dev/null" 12
+
+  ref_cmd = bytes_new 384
+  cand_cmd = bytes_new 384
+  bytes_push ref_cmd "LC_ALL=C /usr/bin/grep" 22
+  bytes_push ref_cmd (bytes_ptr args) (bytes_len args)
+
+  bytes_push cand_cmd "LC_ALL=C " 9
+  oracle_sh_quote cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push cand_cmd (bytes_ptr args) (bytes_len args)
+
+  out_ref = bytes_new 512
+  out_cand = bytes_new 512
+  rcs = vec_new 4
+  ok = oracle_run_pair (bytes_ptr ref_cmd) (bytes_len ref_cmd) (bytes_ptr cand_cmd) (bytes_len cand_cmd) out_ref out_cand rcs
+
+  oracle_cleanup_path p1
+  if n_files == 2
+    oracle_cleanup_path p2
+  end
+
+  if ok == 0
+    oracle_report_mismatch seed trial ref_cmd cand_cmd (vec_get rcs 0) (vec_get rcs 1) out_ref out_cand
+    return 0
+  end
+
+  if out_digest != 0 && (vec_len out_digest) > 0
+    h = vec_get out_digest 0
+    h = __dst_fnv1a_i64 h seed
+    h = __dst_fnv1a_i64 h (vec_get rcs 1)
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr out_cand) (bytes_len out_cand))
+    vec_set out_digest 0 h
+  end
+  return 1
+end
+
+test ultragrep_randomized_differential_oracle
+  cand_bin = bytes_new 128
+  oracle_env_or_default "ULTRA_ORACLE_BIN" 16 "/tmp/oracle_bins/ultragrep" 26 cand_bin
+  base_seed = oracle_seed_from_env 1000
+  trials = oracle_trials_from_env 25
+  dig = vec_new 1
+  vec_push dig 0xcbf29ce484222325
+  for t in 0..trials
+    ok = ultragrep_oracle_trial cand_bin (base_seed + t) t dig
+    assert_eq ok 1
+  end
+  oracle_emit_summary "ultragrep" 9 base_seed trials (vec_get dig 0)
+end

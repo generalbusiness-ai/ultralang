@@ -1,0 +1,414 @@
+# Pure-UltraLang Randomized Differential Oracle Test Suite: ultradiff vs /usr/bin/diff
+# Drives randomized combinations of flags (-u, -U 0..5, -c, -e, -q, -s, -i, -b, -w, -B, -a)
+# and pairs of randomly mutated files (insertions, deletions, replacements, swaps,
+# case/whitespace tweaks, empty, missing trailing newline!) comparing
+# `LC_ALL=C /usr/bin/diff` vs `ultradiff` byte-for-byte & exit-code!
+
+use std/oracle
+
+# Strips BSD/macOS diff `\t<mtime>` suffix on `--- `, `+++ `, `*** ` header lines
+# when `-L` labels were not explicitly supplied.
+io _ud_strip_header_ts (src:bytes, out:bytes) -> i64
+  bytes_clear out
+  n = bytes_len src
+  pos = 0
+  while pos < n
+    st = pos
+    while pos < n && src[pos] != '\n'
+      pos += 1
+    end
+    ll = pos - st
+    is_hdr = 0
+    if ll >= 4
+      c0 = src[st]
+      c1 = src[st + 1]
+      c2 = src[st + 2]
+      c3 = src[st + 3]
+      if c3 == ' ' && ((c0 == '-' && c1 == '-' && c2 == '-') || (c0 == '+' && c1 == '+' && c2 == '+') || (c0 == '*' && c1 == '*' && c2 == '*'))
+        is_hdr = 1
+      end
+    end
+    copy_len = ll
+    if is_hdr != 0
+      for j in 4..ll
+        if src[st + j] == '\t'
+          copy_len = j
+          break
+        end
+      end
+    end
+    if copy_len > 0
+      bytes_push out ((bytes_ptr src) + st) copy_len
+    end
+    if pos < n && src[pos] == '\n'
+      bytes_push_u8 out '\n'
+      pos += 1
+    end
+  end
+  return bytes_len out
+end
+
+# Counts `+`/`-` edit lines in unified diff output (excluding `+++`/`---` headers).
+io _ud_count_unified_edits (buf:bytes) -> i64
+  n = bytes_len buf
+  pos = 0
+  edits = 0
+  while pos < n
+    st = pos
+    while pos < n && buf[pos] != '\n'
+      pos += 1
+    end
+    ll = pos - st
+    if ll >= 1
+      c0 = buf[st]
+      if c0 == '+'
+        if ll < 3 || buf[st + 1] != '+' || buf[st + 2] != '+'
+          edits += 1
+        end
+      elif c0 == '-'
+        if ll < 3 || buf[st + 1] != '-' || buf[st + 2] != '-'
+          edits += 1
+        end
+      end
+    end
+    if pos < n
+      pos += 1
+    end
+  end
+  return edits
+end
+
+# Generates distinct base lines (plus optional empty file and optional missing trailing newline)
+# so shortest edit scripts are uniquely determined for strict byte-for-byte differential checks.
+io _ud_gen_distinct_pair (rng:DstRng, ws_mode:i64, use_B:i64, da:bytes, db:bytes) -> i64
+  bytes_clear da
+  bytes_clear db
+  # ~1/12 empty A
+  if (dst_chance rng 1 12) != 0
+    if (dst_chance rng 1 2) != 0
+      # Both empty (identical)
+      return 0
+    end
+    bytes_push db "new0\nnew1\n" 10
+    return 0
+  end
+
+  n_lines = dst_range rng 1 14
+  keep_same = dst_chance rng 1 7
+  # Missing trailing newline tested heavily when ws_mode == 0; when -b/-w is active,
+  # macOS BSD `/usr/bin/diff -c -b` has an upstream bug where an unterminated context
+  # line collides directly into `--- 1,7 ----` without a newline (ultradiff emits a
+  # valid `\ No newline at end of file` marker!).
+  has_nl_a = if ws_mode != 0 then 1 else (if (dst_chance rng 3 4) != 0 then 1 else 0 end) end
+  has_nl_b = has_nl_a
+  if keep_same == 0 && ws_mode == 0 && (dst_chance rng 1 5) != 0
+    has_nl_b = if has_nl_a != 0 then 0 else 1 end
+  end
+
+  # Build lines of A and corresponding mutated lines of B (insert/delete/replace/case/ws/blank)
+  had_blank_a = 0
+  for i in 0..n_lines
+    line = bytes_new 32
+    cur_blank = 0
+    if use_B == 0 && had_blank_a == 0 && (dst_chance rng 1 8) != 0
+      # isolated blank line in A
+      cur_blank = 1
+      had_blank_a = 1
+    else
+      bytes_push line "L" 1
+      bytes_push_i64 line i
+      bytes_push_u8 line ' '
+      if (dst_chance rng 1 2) != 0
+        bytes_push line "Alpha " 6
+      else
+        bytes_push line "beta " 5
+      end
+      bytes_push_i64 line (dst_range rng 10 99)
+    end
+
+    # Append line to A
+    if (bytes_len da) > 0
+      bytes_push_u8 da '\n'
+    end
+    if (bytes_len line) > 0
+      bytes_push da (bytes_ptr line) (bytes_len line)
+    end
+
+    if keep_same != 0
+      if (bytes_len db) > 0
+        bytes_push_u8 db '\n'
+      end
+      if (bytes_len line) > 0
+        bytes_push db (bytes_ptr line) (bytes_len line)
+      end
+    else
+      op = dst_range rng 0 11
+      if op == 0
+        # Delete line from B
+      elif op == 1
+        # Replace line in B
+        if (bytes_len db) > 0
+          bytes_push_u8 db '\n'
+        end
+        bytes_push db "EDIT_" 5
+        bytes_push_i64 db i
+      elif op == 2
+        # Keep line AND insert an extra line after it
+        if (bytes_len db) > 0
+          bytes_push_u8 db '\n'
+        end
+        if (bytes_len line) > 0
+          bytes_push db (bytes_ptr line) (bytes_len line)
+        end
+        bytes_push_u8 db '\n'
+        if use_B != 0 && (dst_chance rng 1 2) != 0
+          # Insert blank line when -B is active (exercises -B directly!)
+        else
+          bytes_push db "INS_" 4
+          bytes_push_i64 db i
+        end
+      elif op == 3
+        # Case-flip line in B (exercises -i!)
+        if (bytes_len db) > 0
+          bytes_push_u8 db '\n'
+        end
+        ll = bytes_len line
+        for j in 0..ll
+          c = line[j]
+          if c >= 'a' && c <= 'z'
+            c = c - 32
+          elif c >= 'A' && c <= 'Z'
+            c = c + 32
+          end
+          bytes_push_u8 db c
+        end
+      elif op == 4 && ws_mode == 0
+        # Whitespace tweak when not hitting BSD -w/-b context-side quirks
+        if (bytes_len db) > 0
+          bytes_push_u8 db '\n'
+        end
+        ll = bytes_len line
+        for j in 0..ll
+          c = line[j]
+          if c == ' '
+            bytes_push db "  " 2
+          else
+            bytes_push_u8 db c
+          end
+        end
+      else
+        # Unchanged line
+        if (bytes_len db) > 0
+          bytes_push_u8 db '\n'
+        end
+        if (bytes_len line) > 0
+          bytes_push db (bytes_ptr line) (bytes_len line)
+        end
+      end
+    end
+  end
+
+  if (bytes_len da) > 0 && has_nl_a != 0
+    bytes_push_u8 da '\n'
+  end
+  if (bytes_len db) > 0 && has_nl_b != 0
+    bytes_push_u8 db '\n'
+  end
+  return 0
+end
+
+io ultradiff_oracle_trial (cand_bin:bytes, seed:i64, trial:i64, out_digest:vec) -> i64
+  rng:DstRng = dst_rng_new seed
+  flags = bytes_new 96
+
+  # Format mode: 0=normal, 1=-u, 2=-U 0..5, 3=-c, 4=-e, 5=-q
+  fmt = dst_range rng 0 5
+  strip_ts = 0
+  if fmt == 1
+    bytes_push flags " -u" 3
+    if (dst_chance rng 3 4) != 0
+      bytes_push flags " -LA -LB" 8
+    else
+      strip_ts = 1
+    end
+  elif fmt == 2
+    bytes_push flags " -U " 4
+    bytes_push_i64 flags (dst_range rng 0 5)
+    if (dst_chance rng 3 4) != 0
+      bytes_push flags " -LA -LB" 8
+    else
+      strip_ts = 1
+    end
+  elif fmt == 3
+    bytes_push flags " -c" 3
+    if (dst_chance rng 3 4) != 0
+      bytes_push flags " -LA -LB" 8
+    else
+      strip_ts = 1
+    end
+  elif fmt == 4
+    bytes_push flags " -e" 3
+  elif fmt == 5
+    bytes_push flags " -q" 3
+    if (dst_chance rng 1 3) != 0
+      bytes_push flags " -LA -LB" 8
+    end
+  end
+
+  if (dst_chance rng 1 3) != 0
+    bytes_push flags " -s" 3
+  end
+  use_i = dst_chance rng 1 3
+  if use_i != 0
+    bytes_push flags " -i" 3
+  end
+  ws = dst_range rng 0 3
+  if ws == 1
+    bytes_push flags " -b" 3
+  elif ws == 2
+    bytes_push flags " -w" 3
+  end
+  use_B = dst_chance rng 1 3
+  if use_B != 0
+    bytes_push flags " -B" 3
+  end
+  if (dst_chance rng 1 3) != 0
+    bytes_push flags " -a" 3
+  end
+
+  pa = bytes_new 64
+  pb = bytes_new 64
+  da = bytes_new 512
+  db = bytes_new 512
+  oracle_temp_path "diff" 4 seed 0 pa
+  oracle_temp_path "diff" 4 seed 1 pb
+
+  _ud_gen_distinct_pair rng ws use_B da db
+
+  assert_eq (file_write (bytes_ptr pa) (bytes_len pa) (bytes_ptr da) (bytes_len da)) 0
+  assert_eq (file_write (bytes_ptr pb) (bytes_len pb) (bytes_ptr db) (bytes_len db)) 0
+
+  args = bytes_new 256
+  bytes_push args (bytes_ptr flags) (bytes_len flags)
+  bytes_push_u8 args ' '
+  oracle_sh_quote args (bytes_ptr pa) (bytes_len pa)
+  bytes_push_u8 args ' '
+  oracle_sh_quote args (bytes_ptr pb) (bytes_len pb)
+  bytes_push args " </dev/null 2>/dev/null" 23
+
+  ref_cmd = bytes_new 384
+  cand_cmd = bytes_new 384
+  bytes_push ref_cmd "LC_ALL=C /usr/bin/diff" 22
+  bytes_push ref_cmd (bytes_ptr args) (bytes_len args)
+
+  bytes_push cand_cmd "LC_ALL=C " 9
+  oracle_sh_quote cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push cand_cmd (bytes_ptr args) (bytes_len args)
+
+  out_ref = bytes_new 1024
+  out_cand = bytes_new 1024
+  rcs = vec_new 4
+  ok = oracle_run_pair (bytes_ptr ref_cmd) (bytes_len ref_cmd) (bytes_ptr cand_cmd) (bytes_len cand_cmd) out_ref out_cand rcs
+
+  if ok == 0 && strip_ts != 0 && (vec_get rcs 0) == (vec_get rcs 1)
+    nr = bytes_new 1024
+    nc = bytes_new 1024
+    _ud_strip_header_ts out_ref nr
+    _ud_strip_header_ts out_cand nc
+    if (bytes_eq nr nc) != 0
+      ok = 1
+    end
+  end
+
+  oracle_cleanup_path pa
+  oracle_cleanup_path pb
+
+  if ok == 0
+    oracle_report_mismatch seed trial ref_cmd cand_cmd (vec_get rcs 0) (vec_get rcs 1) out_ref out_cand
+    return 0
+  end
+
+  if out_digest != 0 && (vec_len out_digest) > 0
+    h = vec_get out_digest 0
+    h = __dst_fnv1a_i64 h seed
+    h = __dst_fnv1a_i64 h (vec_get rcs 1)
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr out_cand) (bytes_len out_cand))
+    vec_set out_digest 0 h
+  end
+  return 1
+end
+
+# Also fuzzes arbitrary `oracle_mutate_lines` (including adjacent swaps & repeated lines)
+# verifying exact exit-code parity and optimal minimal Myers edit distance (`cand_edits <= ref_edits`).
+io ultradiff_swap_optimality_trial (cand_bin:bytes, seed:i64, trial:i64) -> i64
+  rng:DstRng = dst_rng_new seed
+  pa = bytes_new 64
+  pb = bytes_new 64
+  da = bytes_new 512
+  db = bytes_new 512
+  oracle_temp_path "diffsw" 6 seed 0 pa
+  oracle_temp_path "diffsw" 6 seed 1 pb
+  oracle_gen_text rng 16 32 0 da
+  oracle_mutate_lines rng da db
+  assert_eq (file_write (bytes_ptr pa) (bytes_len pa) (bytes_ptr da) (bytes_len da)) 0
+  assert_eq (file_write (bytes_ptr pb) (bytes_len pb) (bytes_ptr db) (bytes_len db)) 0
+
+  args = bytes_new 256
+  bytes_push args " -u -LA -LB " 12
+  oracle_sh_quote args (bytes_ptr pa) (bytes_len pa)
+  bytes_push_u8 args ' '
+  oracle_sh_quote args (bytes_ptr pb) (bytes_len pb)
+  bytes_push args " </dev/null 2>/dev/null" 23
+
+  ref_cmd = bytes_new 384
+  cand_cmd = bytes_new 384
+  bytes_push ref_cmd "LC_ALL=C /usr/bin/diff" 22
+  bytes_push ref_cmd (bytes_ptr args) (bytes_len args)
+  bytes_push cand_cmd "LC_ALL=C " 9
+  oracle_sh_quote cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push cand_cmd (bytes_ptr args) (bytes_len args)
+
+  out_ref = bytes_new 1024
+  out_cand = bytes_new 1024
+  rcs = vec_new 4
+  ok = oracle_run_pair (bytes_ptr ref_cmd) (bytes_len ref_cmd) (bytes_ptr cand_cmd) (bytes_len cand_cmd) out_ref out_cand rcs
+
+  oracle_cleanup_path pa
+  oracle_cleanup_path pb
+
+  ref_rc = vec_get rcs 0
+  cand_rc = vec_get rcs 1
+  if ref_rc != cand_rc
+    oracle_report_mismatch seed trial ref_cmd cand_cmd ref_rc cand_rc out_ref out_cand
+    return 0
+  end
+  if ok == 0
+    er = _ud_count_unified_edits out_ref
+    ec = _ud_count_unified_edits out_cand
+    if ec > er
+      oracle_report_mismatch seed trial ref_cmd cand_cmd ref_rc cand_rc out_ref out_cand
+      return 0
+    end
+  end
+  return 1
+end
+
+test ultradiff_randomized_differential_oracle
+  cand_bin = bytes_new 128
+  oracle_env_or_default "ULTRA_ORACLE_BIN" 16 "/tmp/oracle_bins/ultradiff" 26 cand_bin
+  base_seed = oracle_seed_from_env 4000
+  trials = oracle_trials_from_env 25
+  dig = vec_new 1
+  vec_push dig 0xcbf29ce484222325
+  for t in 0..trials
+    ok = ultradiff_oracle_trial cand_bin (base_seed + t) t dig
+    assert_eq ok 1
+  end
+  # Also run swap/repeated-line optimality checks
+  sw_trials = if trials > 20 then 20 else trials end
+  for t in 0..sw_trials
+    ok2 = ultradiff_swap_optimality_trial cand_bin (base_seed + 90000 + t) t
+    assert_eq ok2 1
+  end
+  oracle_emit_summary "ultradiff" 9 base_seed trials (vec_get dig 0)
+end

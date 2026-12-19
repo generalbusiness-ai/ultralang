@@ -84,6 +84,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
         "std/net/http/url",
         include_str!("../../../std/net/http/url.ultra"),
     ),
+    ("std/oracle", include_str!("../../../std/oracle.ultra")),
     ("std/parse", include_str!("../../../std/parse.ultra")),
     ("std/pe", include_str!("../../../std/pe.ultra")),
     ("std/pull", include_str!("../../../std/pull.ultra")),
