@@ -1,0 +1,682 @@
+# UltraLang Pure Standard Library: lib/actor/link
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero external deps).
+# Erlang/OTP-style bidirectional Links, Trap-Exit conversion, and Unidirectional
+# Monitors directly over `lib/actor/actor`:
+#   - Exit reasons: `EXIT_NORMAL (0)`, `EXIT_KILL (1)`, `EXIT_CRASH (2)`,
+#     `EXIT_SHUTDOWN (3)`, `EXIT_NOPROC (4)`
+#   - Signal message tags:
+#       * `MSG_EXIT (-100)` : `arg0 = dead_aid`, `arg1 = reason`
+#       * `MSG_DOWN (-101)` : `arg0 = mon_ref`, `arg1 = dead_aid`, `reply_id = reason`
+#   - `OtpSignals` table:
+#       * Bidirectional Links (`otp_link`, `otp_unlink`, `otp_set_trap_exit`)
+#       * Iterative, cycle-safe BFS crash cascade (`otp_notify_exit`, zero recursion /
+#         zero stack overflow even on cyclic `A<->B<->C<->A` graphs, zero double-kills)
+#       * Unidirectional Monitors (`otp_monitor`, `otp_demonitor`) with immediate
+#         `MSG_DOWN(..., EXIT_NOPROC)` delivery when monitoring an already-dead actor
+
+use ./actor
+
+# =============================================================================
+# 0. Exit Reason & Signal Message Tag Constants
+# =============================================================================
+
+io EXIT_NORMAL () -> i64
+  return 0
+
+io EXIT_KILL () -> i64
+  return 1
+
+io EXIT_CRASH () -> i64
+  return 2
+
+io EXIT_SHUTDOWN () -> i64
+  return 3
+
+io EXIT_NOPROC () -> i64
+  return 4
+
+# Delivered to trapping linked peers: `(tag=MSG_EXIT, arg0=dead_aid, arg1=reason)`
+io MSG_EXIT () -> i64
+  return -100
+
+# Delivered to monitoring watchers: `(tag=MSG_DOWN, arg0=mon_ref, arg1=dead_aid, reply_id=reason)`
+io MSG_DOWN () -> i64
+  return -101
+
+# =============================================================================
+# 1. OtpSignals Table (Bidirectional Links, Trap-Exit & Unidirectional Monitors)
+# =============================================================================
+
+struct OtpSignals
+  # Bidirectional links stored as canonical deduplicated pairs `(link_a[i] < link_b[i])`
+  link_a:i64
+  link_b:i64
+  # Per-ActorId trap_exit flag (`0` = propagate crash, `1` = convert to MSG_EXIT)
+  trap_flags:i64
+  # Unidirectional monitors `(mon_refs[i], mon_watchers[i], mon_targets[i])`
+  next_mon_ref:i64
+  mon_refs:i64
+  mon_watchers:i64
+  mon_targets:i64
+  # Telemetry counters
+  total_exits_delivered:i64
+  total_downs_delivered:i64
+  total_cascades:i64
+end
+
+# Creates a fresh `OtpSignals` table for links, trap-exit flags, and monitors.
+io otp_signals_new () -> OtpSignals
+  sig = alloc OtpSignals
+  sig.link_a = vec_new 16
+  sig.link_b = vec_new 16
+  sig.trap_flags = vec_new 16
+  sig.next_mon_ref = 1
+  sig.mon_refs = vec_new 16
+  sig.mon_watchers = vec_new 16
+  sig.mon_targets = vec_new 16
+  sig.total_exits_delivered = 0
+  sig.total_downs_delivered = 0
+  sig.total_cascades = 0
+  return sig
+
+io _otp_swap_remove (v:vec, idx:i64) -> i64
+  n = vec_len v
+  last = n - 1
+  if idx < last
+    vec_set v idx (vec_get v last)
+  end
+  _drop = vec_pop v
+  return 1
+
+io _otp_vec_contains (v:vec, val:i64) -> i64
+  n = vec_len v
+  for i in 0..n
+    if (vec_get v i) == val
+      return 1
+    end
+  end
+  return 0
+
+# Delivers `MSG_EXIT` `(tag=MSG_EXIT, arg0=dead_aid, arg1=reason)` to `target_aid`.
+io _otp_deliver_exit (sig:OtpSignals, sys:ActorSystem, target_aid:i64, dead_aid:i64, reason:i64) -> i64
+  if (asys_is_alive sys target_aid) == 0
+    return MB_CLOSED
+  end
+  rc = asys_send sys target_aid (MSG_EXIT) dead_aid reason
+  if rc == (MB_OK)
+    sig.total_exits_delivered = sig.total_exits_delivered + 1
+  end
+  return rc
+
+# Delivers `MSG_DOWN` `(tag=MSG_DOWN, arg0=mon_ref, arg1=dead_aid, reply_actor=-1, reply_id=reason)`
+# directly into `watcher_aid`'s mailbox, waking a parked watcher fiber.
+io _otp_deliver_down (sig:OtpSignals, sys:ActorSystem, watcher_aid:i64, mon_ref:i64, dead_aid:i64, reason:i64) -> i64
+  if (asys_is_alive sys watcher_aid) == 0
+    return MB_CLOSED
+  end
+  s = asys_sched sys
+  mb = asys_mailbox sys watcher_aid
+  rc = mb_send mb s (MSG_DOWN) mon_ref dead_aid -1 reason
+  if rc == (MB_OK)
+    sys.msg_count = sys.msg_count + 1
+    sig.total_downs_delivered = sig.total_downs_delivered + 1
+  else
+    sys.dead_letters = sys.dead_letters + 1
+  end
+  return rc
+
+# Creates an idempotent bidirectional link between actors `a` and `b`.
+# Returns `1` on success (or if already linked), `0` on invalid/self link.
+io otp_link (sig:OtpSignals, a:i64, b:i64) -> i64
+  if sig == 0 || a < 0 || b < 0 || a == b
+    return 0
+  end
+  lo = if a < b then a else b end
+  hi = if a < b then b else a end
+  n = vec_len sig.link_a
+  for i in 0..n
+    if (vec_get sig.link_a i) == lo && (vec_get sig.link_b i) == hi
+      return 1
+    end
+  end
+  vec_push sig.link_a lo
+  vec_push sig.link_b hi
+  return 1
+
+# Removes the bidirectional link between actors `a` and `b`.
+# Returns `1` if removed, `0` if not linked or invalid.
+io otp_unlink (sig:OtpSignals, a:i64, b:i64) -> i64
+  if sig == 0 || a < 0 || b < 0 || a == b
+    return 0
+  end
+  lo = if a < b then a else b end
+  hi = if a < b then b else a end
+  n = vec_len sig.link_a
+  for i in 0..n
+    if (vec_get sig.link_a i) == lo && (vec_get sig.link_b i) == hi
+      _r1 = _otp_swap_remove sig.link_a i
+      _r2 = _otp_swap_remove sig.link_b i
+      return 1
+    end
+  end
+  return 0
+
+# Enables (`on != 0`) or disables (`on == 0`) Erlang-style `trap_exit` on `aid`.
+# When enabled, linked peer exits are converted into `MSG_EXIT` mailbox messages
+# instead of crashing `aid`. Returns `1` on success, `0` on invalid args.
+io otp_set_trap_exit (sig:OtpSignals, aid:i64, on:i64) -> i64
+  if sig == 0 || aid < 0
+    return 0
+  end
+  while (vec_len sig.trap_flags) <= aid
+    vec_push sig.trap_flags 0
+  end
+  flag = if on != 0 then 1 else 0 end
+  vec_set sig.trap_flags aid flag
+  return 1
+
+# Establishes a unidirectional monitor from `watcher` watching `target`.
+# Returns a unique monitor reference `mon_ref >= 1` (or `-1` on invalid args).
+# Just like Erlang `erlang:monitor/2`, if `target` is already dead, immediately
+# delivers `MSG_DOWN(mon_ref, target, reply_id=EXIT_NOPROC)` to `watcher`.
+io otp_monitor (sig:OtpSignals, sys:ActorSystem, watcher:i64, target:i64) -> i64
+  if sig == 0 || sys == 0 || watcher < 0 || target < 0
+    return -1
+  end
+  mref = sig.next_mon_ref
+  sig.next_mon_ref = mref + 1
+  if (asys_is_alive sys target) == 0
+    _d = _otp_deliver_down sig sys watcher mref target (EXIT_NOPROC)
+    return mref
+  end
+  vec_push sig.mon_refs mref
+  vec_push sig.mon_watchers watcher
+  vec_push sig.mon_targets target
+  return mref
+
+# Cancels an active monitor by `mon_ref`.
+# Returns `1` if removed, `0` if absent/already fired.
+io otp_demonitor (sig:OtpSignals, mon_ref:i64) -> i64
+  if sig == 0 || mon_ref <= 0
+    return 0
+  end
+  n = vec_len sig.mon_refs
+  for i in 0..n
+    if (vec_get sig.mon_refs i) == mon_ref
+      _r1 = _otp_swap_remove sig.mon_refs i
+      _r2 = _otp_swap_remove sig.mon_watchers i
+      _r3 = _otp_swap_remove sig.mon_targets i
+      return 1
+    end
+  end
+  return 0
+
+# Notifies the signal table that `dead_aid` has exited with `reason`.
+# If `dead_aid` is still marked alive in `sys`, terminates it first (`asys_stop` for
+# `EXIT_NORMAL`, `asys_crash` otherwise).
+# Runs an iterative, cycle-safe BFS worklist:
+#   - Removes all links touching each exited actor
+#   - For each live linked peer `p`:
+#       * If `p` traps exits -> delivers `MSG_EXIT(cur, reason)` to `p`
+#       * Else if `reason != EXIT_NORMAL` -> cascade-crashes `p` and enqueues `p`
+#   - For each active monitor watching `cur`: delivers `MSG_DOWN(ref, cur, reply_id=reason)`
+#     to live watchers and removes fired monitors (plus monitors whose watcher died)
+# Returns total number of actor exits processed in the BFS cascade (`>= 1`, or `0` on error).
+io otp_notify_exit (sig:OtpSignals, sys:ActorSystem, dead_aid:i64, reason:i64) -> i64
+  if sig == 0 || sys == 0 || dead_aid < 0
+    return 0
+  end
+
+  # Ensure initial exiting actor is terminated in ActorSystem
+  if (asys_is_alive sys dead_aid) != 0
+    if reason == (EXIT_NORMAL)
+      _s = asys_stop sys dead_aid
+    else
+      err = if reason > 0 then (0 - reason) else -1 end
+      _c = asys_crash sys dead_aid err
+    end
+  end
+
+  q_aid = vec_new 16
+  q_reason = vec_new 16
+  seen = vec_new 16
+  peers = vec_new 16
+
+  vec_push q_aid dead_aid
+  vec_push q_reason reason
+  vec_push seen dead_aid
+
+  head = 0
+  processed = 0
+
+  while head < (vec_len q_aid)
+    cur = vec_get q_aid head
+    cur_reason = vec_get q_reason head
+    head += 1
+    processed += 1
+
+    # Step 1: Collect all peers linked to `cur` and remove every link touching `cur`
+    vec_clear peers
+    li = 0
+    while li < (vec_len sig.link_a)
+      la = vec_get sig.link_a li
+      lb = vec_get sig.link_b li
+      if la == cur || lb == cur
+        peer = if la == cur then lb else la end
+        vec_push peers peer
+        _r1 = _otp_swap_remove sig.link_a li
+        _r2 = _otp_swap_remove sig.link_b li
+      else
+        li += 1
+      end
+    end
+
+    # Step 2: Propagate exit signal to each linked live peer
+    pcount = vec_len peers
+    for pi in 0..pcount
+      p = vec_get peers pi
+      if (asys_is_alive sys p) != 0
+        if (otp_is_trapping_exit sig p) != 0
+          _ex = _otp_deliver_exit sig sys p cur cur_reason
+        elif cur_reason != (EXIT_NORMAL)
+          err = if cur_reason > 0 then (0 - cur_reason) else -1 end
+          cr = asys_crash sys p err
+          if cr != 0
+            sig.total_cascades = sig.total_cascades + 1
+            if (_otp_vec_contains seen p) == 0
+              vec_push seen p
+              vec_push q_aid p
+              vec_push q_reason cur_reason
+            end
+          end
+        end
+      end
+    end
+
+    # Step 3: Fire active monitors targeting `cur` and purge monitors owned by `cur`
+    mi = 0
+    while mi < (vec_len sig.mon_refs)
+      mref = vec_get sig.mon_refs mi
+      watcher = vec_get sig.mon_watchers mi
+      target = vec_get sig.mon_targets mi
+      if target == cur
+        _r1 = _otp_swap_remove sig.mon_refs mi
+        _r2 = _otp_swap_remove sig.mon_watchers mi
+        _r3 = _otp_swap_remove sig.mon_targets mi
+        if watcher != cur && (asys_is_alive sys watcher) != 0
+          _dn = _otp_deliver_down sig sys watcher mref cur cur_reason
+        end
+      elif watcher == cur
+        _r1 = _otp_swap_remove sig.mon_refs mi
+        _r2 = _otp_swap_remove sig.mon_watchers mi
+        _r3 = _otp_swap_remove sig.mon_targets mi
+      else
+        mi += 1
+      end
+    end
+  end
+
+  return processed
+
+# --- Inspection Accessors ---
+
+io otp_is_linked (sig:OtpSignals, a:i64, b:i64) -> i64
+  if sig == 0 || a < 0 || b < 0 || a == b
+    return 0
+  end
+  lo = if a < b then a else b end
+  hi = if a < b then b else a end
+  n = vec_len sig.link_a
+  for i in 0..n
+    if (vec_get sig.link_a i) == lo && (vec_get sig.link_b i) == hi
+      return 1
+    end
+  end
+  return 0
+
+io otp_is_trapping_exit (sig:OtpSignals, aid:i64) -> i64
+  if sig == 0 || aid < 0 || aid >= (vec_len sig.trap_flags)
+    return 0
+  end
+  return vec_get sig.trap_flags aid
+
+io otp_is_monitoring (sig:OtpSignals, mon_ref:i64) -> i64
+  if sig == 0 || mon_ref <= 0
+    return 0
+  end
+  n = vec_len sig.mon_refs
+  for i in 0..n
+    if (vec_get sig.mon_refs i) == mon_ref
+      return 1
+    end
+  end
+  return 0
+
+io otp_link_count (sig:OtpSignals) -> i64
+  if sig == 0
+    return 0
+  end
+  return vec_len sig.link_a
+
+io otp_monitor_count (sig:OtpSignals) -> i64
+  if sig == 0
+    return 0
+  end
+  return vec_len sig.mon_refs
+
+io otp_total_exits_delivered (sig:OtpSignals) -> i64
+  if sig == 0
+    return 0
+  end
+  return sig.total_exits_delivered
+
+io otp_total_downs_delivered (sig:OtpSignals) -> i64
+  if sig == 0
+    return 0
+  end
+  return sig.total_downs_delivered
+
+io otp_total_cascades (sig:OtpSignals) -> i64
+  if sig == 0
+    return 0
+  end
+  return sig.total_cascades
+
+# =============================================================================
+# 2. Inline Tests (Links, Normal Exit, Trap-Exit, Cyclic Graphs, Monitors)
+# =============================================================================
+
+test otp_link_bidirectional_crash_cascade_and_unlink
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+
+  a = asys_spawn sys 1 0 8
+  b = asys_spawn sys 2 0 8
+  c = asys_spawn sys 3 0 8
+  d = asys_spawn sys 4 0 8
+
+  # Chain a <-> b <-> c, plus temporary link b <-> d that we unlink before crash
+  assert_eq (otp_link sig a b) 1
+  assert_eq (otp_link sig b a) 1
+  assert_eq (otp_link sig b c) 1
+  assert_eq (otp_link sig b d) 1
+  assert_eq (otp_link_count sig) 3
+  assert_eq (otp_is_linked sig a b) 1
+  assert_eq (otp_is_linked sig b a) 1
+
+  # Self-link is rejected cleanly
+  assert_eq (otp_link sig a a) 0
+
+  # Unlink b <-> d before crashing a
+  assert_eq (otp_unlink sig d b) 1
+  assert_eq (otp_unlink sig d b) 0
+  assert_eq (otp_is_linked sig b d) 0
+  assert_eq (otp_link_count sig) 2
+
+  # Crash a -> cascades through b to c, leaves unlinked d alive!
+  assert_eq (asys_crash sys a -2) 1
+  n = otp_notify_exit sig sys a (EXIT_CRASH)
+  assert_eq n 3
+  assert_eq (asys_is_alive sys a) 0
+  assert_eq (asys_is_alive sys b) 0
+  assert_eq (asys_is_alive sys c) 0
+  assert_eq (asys_state sys a) (ACTOR_STATE_CRASHED)
+  assert_eq (asys_state sys b) (ACTOR_STATE_CRASHED)
+  assert_eq (asys_state sys c) (ACTOR_STATE_CRASHED)
+  assert_eq (asys_is_alive sys d) 1
+  assert_eq (asys_live_count sys) 1
+  assert_eq (otp_link_count sig) 0
+  assert_eq (otp_total_cascades sig) 2
+end
+
+test otp_link_exit_normal_does_not_kill_linked_peer
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+
+  a = asys_spawn sys 1 0 8
+  b = asys_spawn sys 2 0 8
+  c = asys_spawn sys 3 0 8
+
+  assert_eq (otp_link sig a b) 1
+  assert_eq (otp_link sig a c) 1
+  # Only c traps exits; b does NOT trap
+  assert_eq (otp_set_trap_exit sig c 1) 1
+  assert_eq (otp_is_trapping_exit sig b) 0
+  assert_eq (otp_is_trapping_exit sig c) 1
+
+  # Normal exit on a must NOT kill b, must remove all links touching a,
+  # and delivers MSG_EXIT(a, EXIT_NORMAL) only to trapping peer c
+  assert_eq (asys_stop sys a) 1
+  n = otp_notify_exit sig sys a (EXIT_NORMAL)
+  assert_eq n 1
+  assert_eq (asys_is_alive sys a) 0
+  assert_eq (asys_is_alive sys b) 1
+  assert_eq (asys_is_alive sys c) 1
+  assert_eq (otp_link_count sig) 0
+  assert_eq (otp_total_cascades sig) 0
+
+  env = vec_new 5
+  assert_eq (asys_try_recv sys b env) (MB_EMPTY)
+  assert_eq (asys_try_recv sys c env) (MB_OK)
+  assert_eq (vec_get env 0) (MSG_EXIT)
+  assert_eq (vec_get env 1) a
+  assert_eq (vec_get env 2) (EXIT_NORMAL)
+  assert_eq (otp_total_exits_delivered sig) 1
+end
+
+test otp_trap_exit_converts_crash_into_msg_exit
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+
+  sup_actor = asys_spawn sys 1 0 8
+  w1 = asys_spawn sys 2 0 8
+  w2 = asys_spawn sys 2 0 8
+
+  assert_eq (otp_set_trap_exit sig sup_actor 1) 1
+  assert_eq (otp_link sig sup_actor w1) 1
+  assert_eq (otp_link sig sup_actor w2) 1
+
+  # Crash w1 with EXIT_CRASH: sup_actor stays alive and receives MSG_EXIT
+  assert_eq (otp_notify_exit sig sys w1 (EXIT_CRASH)) 1
+  assert_eq (asys_is_alive sys w1) 0
+  assert_eq (asys_is_alive sys sup_actor) 1
+  assert_eq (asys_is_alive sys w2) 1
+  assert_eq (otp_link_count sig) 1
+
+  env = vec_new 5
+  assert_eq (asys_try_recv sys sup_actor env) (MB_OK)
+  assert_eq (vec_get env 0) (MSG_EXIT)
+  assert_eq (vec_get env 1) w1
+  assert_eq (vec_get env 2) (EXIT_CRASH)
+
+  # Turning trap_exit OFF restores crash propagation on w2's EXIT_SHUTDOWN
+  assert_eq (otp_set_trap_exit sig sup_actor 0) 1
+  assert_eq (otp_notify_exit sig sys w2 (EXIT_SHUTDOWN)) 2
+  assert_eq (asys_is_alive sys w2) 0
+  assert_eq (asys_is_alive sys sup_actor) 0
+  assert_eq (otp_total_cascades sig) 1
+  assert_eq (otp_link_count sig) 0
+end
+
+test otp_link_cyclic_triangle_terminates_cleanly_zero_double_kill
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+
+  a = asys_spawn sys 1 0 8
+  b = asys_spawn sys 2 0 8
+  c = asys_spawn sys 3 0 8
+  watcher = asys_spawn sys 4 0 16
+
+  # Triangular cycle A <-> B <-> C <-> A
+  assert_eq (otp_link sig a b) 1
+  assert_eq (otp_link sig b c) 1
+  assert_eq (otp_link sig c a) 1
+  assert_eq (otp_link_count sig) 3
+
+  # Watcher monitors all 3 nodes in the cycle
+  ra = otp_monitor sig sys watcher a
+  rb = otp_monitor sig sys watcher b
+  rc = otp_monitor sig sys watcher c
+  assert_eq (otp_monitor_count sig) 3
+
+  # Crash A: BFS terminates in exact 3 unique exits, 2 cascades, zero double-kills!
+  n = otp_notify_exit sig sys a (EXIT_CRASH)
+  assert_eq n 3
+  assert_eq (asys_is_alive sys a) 0
+  assert_eq (asys_is_alive sys b) 0
+  assert_eq (asys_is_alive sys c) 0
+  assert_eq (asys_is_alive sys watcher) 1
+  assert_eq (asys_live_count sys) 1
+  assert_eq (otp_link_count sig) 0
+  assert_eq (otp_monitor_count sig) 0
+  assert_eq (otp_total_cascades sig) 2
+  assert_eq (otp_total_downs_delivered sig) 3
+
+  # Watcher received exactly 3 distinct MSG_DOWN envelopes (one per node)
+  env = vec_new 5
+  seen_mask = 0
+  for k in 0..3
+    assert_eq (asys_try_recv sys watcher env) (MB_OK)
+    assert_eq (vec_get env 0) (MSG_DOWN)
+    ref = vec_get env 1
+    dead = vec_get env 2
+    reason = vec_get env 4
+    assert_eq reason (EXIT_CRASH)
+    if dead == a
+      assert_eq ref ra
+      seen_mask |= 1
+    elif dead == b
+      assert_eq ref rb
+      seen_mask |= 2
+    elif dead == c
+      assert_eq ref rc
+      seen_mask |= 4
+    end
+  end
+  assert_eq seen_mask 7
+  assert_eq (asys_try_recv sys watcher env) (MB_EMPTY)
+end
+
+test otp_link_cyclic_graph_with_trapping_barrier
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+
+  a = asys_spawn sys 1 0 8
+  b = asys_spawn sys 2 0 8
+  c = asys_spawn sys 3 0 8
+
+  # Cycle A <-> B <-> C <-> A where C traps exits
+  assert_eq (otp_link sig a b) 1
+  assert_eq (otp_link sig b c) 1
+  assert_eq (otp_link sig c a) 1
+  assert_eq (otp_set_trap_exit sig c 1) 1
+
+  # Crash A with EXIT_KILL -> cascades to B, C survives and receives BOTH MSG_EXITs
+  n = otp_notify_exit sig sys a (EXIT_KILL)
+  assert_eq n 2
+  assert_eq (asys_is_alive sys a) 0
+  assert_eq (asys_is_alive sys b) 0
+  assert_eq (asys_is_alive sys c) 1
+  assert_eq (otp_link_count sig) 0
+  assert_eq (otp_total_cascades sig) 1
+
+  env = vec_new 5
+  assert_eq (asys_try_recv sys c env) (MB_OK)
+  assert_eq (vec_get env 0) (MSG_EXIT)
+  assert_eq (vec_get env 1) a
+  assert_eq (vec_get env 2) (EXIT_KILL)
+
+  assert_eq (asys_try_recv sys c env) (MB_OK)
+  assert_eq (vec_get env 0) (MSG_EXIT)
+  assert_eq (vec_get env 1) b
+  assert_eq (vec_get env 2) (EXIT_KILL)
+
+  assert_eq (asys_try_recv sys c env) (MB_EMPTY)
+end
+
+test otp_monitor_down_delivery_and_noproc_on_dead_target
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+
+  watcher = asys_spawn sys 1 0 16
+  t_live = asys_spawn sys 2 0 8
+  t_dead = asys_spawn sys 3 0 8
+
+  # 1. Monitor live actor -> receives MSG_DOWN on crash, watcher stays alive
+  mref1 = otp_monitor sig sys watcher t_live
+  assert (mref1 >= 1)
+  assert_eq (otp_is_monitoring sig mref1) 1
+  assert_eq (otp_monitor_count sig) 1
+
+  assert_eq (otp_notify_exit sig sys t_live (EXIT_CRASH)) 1
+  assert_eq (asys_is_alive sys t_live) 0
+  assert_eq (asys_is_alive sys watcher) 1
+  assert_eq (otp_is_monitoring sig mref1) 0
+  assert_eq (otp_monitor_count sig) 0
+
+  env = vec_new 5
+  assert_eq (asys_try_recv sys watcher env) (MB_OK)
+  assert_eq (vec_get env 0) (MSG_DOWN)
+  assert_eq (vec_get env 1) mref1
+  assert_eq (vec_get env 2) t_live
+  assert_eq (vec_get env 4) (EXIT_CRASH)
+
+  # 2. Monitor already-dead actor -> immediate MSG_DOWN with EXIT_NOPROC (Erlang semantics!)
+  assert_eq (asys_stop sys t_dead) 1
+  mref2 = otp_monitor sig sys watcher t_dead
+  assert (mref2 > mref1)
+  assert_eq (otp_is_monitoring sig mref2) 0
+  assert_eq (otp_monitor_count sig) 0
+
+  assert_eq (asys_try_recv sys watcher env) (MB_OK)
+  assert_eq (vec_get env 0) (MSG_DOWN)
+  assert_eq (vec_get env 1) mref2
+  assert_eq (vec_get env 2) t_dead
+  assert_eq (vec_get env 4) (EXIT_NOPROC)
+  assert_eq (otp_total_downs_delivered sig) 2
+end
+
+test otp_demonitor_suppresses_down_and_dead_watcher_cleanup
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+
+  w1 = asys_spawn sys 1 0 8
+  w2 = asys_spawn sys 1 0 8
+  w3 = asys_spawn sys 1 0 8
+  target = asys_spawn sys 2 0 8
+  other = asys_spawn sys 2 0 8
+
+  r1 = otp_monitor sig sys w1 target
+  r2 = otp_monitor sig sys w2 target
+  r3 = otp_monitor sig sys w3 other
+  assert_eq (otp_monitor_count sig) 3
+
+  # Demonitor r1 suppresses delivery to w1; second demonitor is a safe no-op
+  assert_eq (otp_demonitor sig r1) 1
+  assert_eq (otp_demonitor sig r1) 0
+  assert_eq (otp_is_monitoring sig r1) 0
+  assert_eq (otp_monitor_count sig) 2
+
+  # Exit target -> w1 gets NOTHING, w2 gets MSG_DOWN(r2, target, EXIT_SHUTDOWN)
+  assert_eq (otp_notify_exit sig sys target (EXIT_SHUTDOWN)) 1
+  env = vec_new 5
+  assert_eq (asys_try_recv sys w1 env) (MB_EMPTY)
+  assert_eq (asys_try_recv sys w2 env) (MB_OK)
+  assert_eq (vec_get env 0) (MSG_DOWN)
+  assert_eq (vec_get env 1) r2
+  assert_eq (vec_get env 2) target
+  assert_eq (vec_get env 4) (EXIT_SHUTDOWN)
+  assert_eq (otp_monitor_count sig) 1
+
+  # When watcher w3 exits before `other`, its stale monitor r3 is automatically purged
+  assert_eq (otp_notify_exit sig sys w3 (EXIT_NORMAL)) 1
+  assert_eq (otp_is_monitoring sig r3) 0
+  assert_eq (otp_monitor_count sig) 0
+end

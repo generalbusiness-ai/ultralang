@@ -789,7 +789,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     nt_pass = [ln for ln in nt_out.splitlines() if ln.startswith("  PASS ")]
     nt_fail = [ln for ln in nt_out.splitlines() if ln.startswith("  FAIL ")]
     nt_n = len(nt_pass)
-    assert not nt_fail and nt_n == 246 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
+    assert not nt_fail and nt_n == 302 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
 
     f_nfail = tmp / "native_fail_test.ultra"
     f_nfail.write_text(
@@ -2000,14 +2000,14 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_r9, dt_r9 = run([str(nat_s3), "run", "--native", str(f_9n), "--", "ok9"], env=env_empty)
     assert p_r9.stdout == b"P9:1:ok9\n", p_r9.stdout
 
-    # 10N.4: Recursive `ultrac test --native lib` (`246/246` unique tests) + `--dst`
+    # 10N.4: Recursive `ultrac test --native lib` (`302/302` unique tests) + `--dst`
     p_t202, dt_t202 = run([str(nat_s3), "test", "--native", str(STD_DIR), "--lib-dir", str(STD_DIR)], env=env_empty)
     t202_out = p_t202.stdout.decode()
     t202_names = [ln[7:].strip() for ln in t202_out.splitlines() if ln.startswith("  PASS ")]
     t202_fails = [ln for ln in t202_out.splitlines() if ln.startswith("  FAIL ")]
     t202_n = len(t202_names)
-    assert not t202_fails and t202_n == 246 and len(set(t202_names)) == t202_n, (
-        f"expected 246 unique lib tests, got {t202_n} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
+    assert not t202_fails and t202_n == 302 and len(set(t202_names)) == t202_n, (
+        f"expected 302 unique lib tests, got {t202_n} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
     )
     assert f"{t202_n}/{t202_n} tests passed" in t202_out, t202_out[-200:]
     for req_t in (
@@ -2023,6 +2023,8 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "http_parse_get_request_and_headers",
         "fiber_umbrella_channel_under_dst_deterministic_replay",
         "actor_umbrella_supervised_worker_crash_recovery_under_dst",
+        "net_umbrella_dns_and_http_server_e2e",
+        "auth_umbrella_jwt_and_totp_roundtrip",
     ):
         assert req_t in t202_names, f"missing recursive lib test `{req_t}`"
     p_d9, _ = run(
@@ -2068,9 +2070,9 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert p_rb0.returncode == 1
 
     print(
-        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 246/246 `test --native lib`, PATH=''): "
+        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 302/302 `test --native lib`, PATH=''): "
         f"spec ({dt_spec*1000:.1f} ms) | check (36 states exhaustive:true) | run --native ({dt_r9*1000:.1f} ms) | "
-        f"test --native lib 246/246 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
+        f"test --native lib 302/302 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
         f"inspect -> swap -> reject(buggy+narrow) -> rollback(epoch 0) | pull + tamper-reject OK!"
     )
 

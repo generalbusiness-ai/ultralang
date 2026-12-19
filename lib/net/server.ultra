@@ -1,0 +1,621 @@
+# UltraLang Pure Standard Library: lib/net/server
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero external deps).
+# Reusable HTTP/1.1 response builder and non-blocking route-table dispatcher
+# built directly over `use web/http`, `use fiber`, and `use actor`.
+
+use web/http
+use fiber
+use actor
+
+# =============================================================================
+# 1. Public Server & Router Constants
+# =============================================================================
+
+io HTTP_ROUTE_EXACT () -> i64
+  return 0
+
+io HTTP_ROUTE_PREFIX () -> i64
+  return 1
+
+io HTTP_SRV_MSG_REQ () -> i64
+  return 100
+
+io HTTP_SRV_MSG_RESP () -> i64
+  return 101
+
+io HTTP_SRV_MSG_STOP () -> i64
+  return 199
+
+io HTTP_DISPATCH_BAD_REQ () -> i64
+  return -1
+
+io HTTP_DISPATCH_INCOMPLETE () -> i64
+  return -2
+
+io HTTP_DISPATCH_BACKPRESSURE () -> i64
+  return -3
+
+io HTTP_DISPATCH_NOT_FOUND () -> i64
+  return -404
+
+# =============================================================================
+# 2. Data Structures (`HttpResponse`, `HttpRouter`)
+# =============================================================================
+
+struct HttpResponse
+  status:i64
+  reason:i64
+  content_type:i64
+  extra_hdrs:i64
+  body:i64
+  keep_alive:i64
+end
+
+struct HttpRouter
+  count:i64
+  methods:i64
+  paths:i64
+  handler_ids:i64
+  prefix_flags:i64
+  default_handler:i64
+end
+
+# =============================================================================
+# 3. File-Private Helpers
+# =============================================================================
+
+io _fill_reason (status:i64, out:bytes) -> i64
+  bytes_clear out
+  match status
+    200 => bytes_push out "OK" 2
+    201 => bytes_push out "Created" 7
+    202 => bytes_push out "Accepted" 8
+    204 => bytes_push out "No Content" 10
+    301 => bytes_push out "Moved Permanently" 17
+    302 => bytes_push out "Found" 5
+    304 => bytes_push out "Not Modified" 12
+    400 => bytes_push out "Bad Request" 11
+    401 => bytes_push out "Unauthorized" 12
+    403 => bytes_push out "Forbidden" 9
+    404 => bytes_push out "Not Found" 9
+    405 => bytes_push out "Method Not Allowed" 18
+    409 => bytes_push out "Conflict" 8
+    429 => bytes_push out "Too Many Requests" 17
+    500 => bytes_push out "Internal Server Error" 21
+    502 => bytes_push out "Bad Gateway" 11
+    503 => bytes_push out "Service Unavailable" 19
+    _ => bytes_push out "OK" 2
+  end
+  return bytes_len out
+
+io _bytes_eq_slice (b:bytes, ptr, slen:i64) -> i64
+  if b == 0 || slen < 0 || (slen > 0 && ptr == 0)
+    return 0
+  end
+  blen = bytes_len b
+  if blen != slen
+    return 0
+  end
+  if blen == 0
+    return 1
+  end
+  return mem_eq (bytes_ptr b) ptr blen
+
+io _bytes_prefix_slice (prefix:bytes, ptr, slen:i64) -> i64
+  if prefix == 0 || slen < 0 || (slen > 0 && ptr == 0)
+    return 0
+  end
+  plen = bytes_len prefix
+  if plen > slen
+    return 0
+  end
+  if plen == 0
+    return 1
+  end
+  return mem_eq (bytes_ptr prefix) ptr plen
+
+# =============================================================================
+# 4. HTTP/1.1 Response Builder & CRLF-Guarded Formatter
+# =============================================================================
+
+io http_res_new (status:i64) -> HttpResponse
+  res = alloc HttpResponse
+  res.status = status
+  r = bytes_new 24
+  _fill_reason status r
+  res.reason = r
+  res.content_type = bytes_new 32
+  res.extra_hdrs = bytes_new 64
+  res.body = bytes_new 64
+  res.keep_alive = 1
+  return res
+
+io http_res_set_header (res:HttpResponse, name_ptr, name_len, val_ptr, val_len) -> i64
+  if res == 0
+    return 0
+  end
+  eh:bytes = res.extra_hdrs
+  return http_write_header eh name_ptr name_len val_ptr val_len
+
+io http_res_set_keep_alive (res:HttpResponse, keep_alive:i64) -> i64
+  if res == 0
+    return 0
+  end
+  res.keep_alive = if keep_alive != 0 then 1 else 0 end
+  return 1
+
+# Builds a `200 OK` plain-text HTTP/1.1 response.
+io http_res_ok (body_ptr, body_len) -> HttpResponse
+  res:HttpResponse = http_res_new (HTTP_STATUS_OK)
+  ct:bytes = res.content_type
+  bd:bytes = res.body
+  bytes_push ct "text/plain; charset=utf-8" 25
+  if body_len > 0 && body_ptr != 0
+    bytes_push bd body_ptr body_len
+  end
+  res.keep_alive = 1
+  return res
+
+# Builds a JSON (`application/json`) HTTP/1.1 response with the given status code.
+io http_res_json (status:i64, json_ptr, json_len) -> HttpResponse
+  res:HttpResponse = http_res_new status
+  ct:bytes = res.content_type
+  bd:bytes = res.body
+  bytes_push ct "application/json" 16
+  if json_len > 0 && json_ptr != 0
+    bytes_push bd json_ptr json_len
+  end
+  res.keep_alive = 1
+  return res
+
+# Builds a `404 Not Found` HTTP/1.1 response (defaults body to `"Not Found"` if empty).
+io http_res_404 (body_ptr, body_len) -> HttpResponse
+  res:HttpResponse = http_res_new (HTTP_STATUS_NOT_FOUND)
+  ct:bytes = res.content_type
+  bd:bytes = res.body
+  bytes_push ct "text/plain; charset=utf-8" 25
+  if body_len > 0 && body_ptr != 0
+    bytes_push bd body_ptr body_len
+  else
+    bytes_push bd "Not Found" 9
+  end
+  res.keep_alive = 1
+  return res
+
+# Builds a `400 Bad Request` HTTP/1.1 response with `Connection: close`.
+io http_res_400 (body_ptr, body_len) -> HttpResponse
+  res:HttpResponse = http_res_new (HTTP_STATUS_BAD_REQUEST)
+  ct:bytes = res.content_type
+  bd:bytes = res.body
+  bytes_push ct "text/plain; charset=utf-8" 25
+  if body_len > 0 && body_ptr != 0
+    bytes_push bd body_ptr body_len
+  else
+    bytes_push bd "Bad Request" 11
+  end
+  res.keep_alive = 0
+  return res
+
+# Serializes `res` into `out` via `web/http::http_write_resp` (strict RFC 9110/9112
+# CRLF-injection guarded). Returns serialized byte length (> 0) or -1 on error.
+io http_format_response (res:HttpResponse, out:bytes) -> i64
+  if res == 0 || out == 0
+    return -1
+  end
+  reason:bytes = res.reason
+  ct:bytes = res.content_type
+  eh:bytes = res.extra_hdrs
+  bd:bytes = res.body
+
+  hdrs = bytes_new 128
+  if (bytes_len ct) > 0
+    ok_ct = http_write_header hdrs "Content-Type" 12 (bytes_ptr ct) (bytes_len ct)
+    if ok_ct == 0
+      return -1
+    end
+  end
+  if res.keep_alive != 0
+    http_write_header hdrs "Connection" 10 "keep-alive" 10
+  else
+    http_write_header hdrs "Connection" 10 "close" 5
+  end
+  if (bytes_len eh) > 0
+    bytes_push hdrs (bytes_ptr eh) (bytes_len eh)
+  end
+
+  ok = http_write_resp out res.status (bytes_ptr reason) (bytes_len reason) (bytes_ptr hdrs) (bytes_len hdrs) (bytes_ptr bd) (bytes_len bd)
+  if ok == 0
+    return -1
+  end
+  return bytes_len out
+
+# =============================================================================
+# 5. Route-Table Dispatcher (`HttpRouter`)
+# =============================================================================
+
+io http_router_new () -> HttpRouter
+  r = alloc HttpRouter
+  r.count = 0
+  r.methods = vec_new 16
+  r.paths = vec_new 16
+  r.handler_ids = vec_new 16
+  r.prefix_flags = vec_new 16
+  r.default_handler = -1
+  return r
+
+io http_router_count (r:HttpRouter) -> i64
+  if r == 0
+    return 0
+  end
+  return r.count
+
+io _router_push_entry (r:HttpRouter, method_ptr, method_len:i64, path_ptr, path_len:i64, handler_id:i64, is_prefix:i64) -> i64
+  if r == 0 || method_ptr == 0 || method_len <= 0 || path_ptr == 0 || path_len <= 0
+    return -1
+  end
+  mb = bytes_new method_len
+  bytes_push mb method_ptr method_len
+  pb = bytes_new path_len
+  bytes_push pb path_ptr path_len
+
+  ms:vec = r.methods
+  ps:vec = r.paths
+  hs:vec = r.handler_ids
+  pf:vec = r.prefix_flags
+
+  idx = r.count
+  vec_push ms mb
+  vec_push ps pb
+  vec_push hs handler_id
+  vec_push pf is_prefix
+  r.count = idx + 1
+  return idx
+
+# Registers a route `(method, path) -> handler_id`.
+# Use method `"*"` to match any HTTP method; use a trailing `/*` path (e.g. `"/static/*"`)
+# for prefix matching, otherwise exact path matching is used.
+# Returns the route index (>= 0) or -1 on invalid arguments.
+io http_router_add (r:HttpRouter, method_ptr, method_len:i64, path_ptr, path_len:i64, handler_id:i64) -> i64
+  if r == 0 || method_ptr == 0 || method_len <= 0 || path_ptr == 0 || path_len <= 0
+    return -1
+  end
+  if path_len >= 2 && (ptr_read_u8 path_ptr (path_len - 1)) == '*' && (ptr_read_u8 path_ptr (path_len - 2)) == '/'
+    return _router_push_entry r method_ptr method_len path_ptr (path_len - 1) handler_id (HTTP_ROUTE_PREFIX)
+  end
+  return _router_push_entry r method_ptr method_len path_ptr path_len handler_id (HTTP_ROUTE_EXACT)
+
+# Explicitly registers a prefix-match route `(method, prefix) -> handler_id`.
+io http_router_add_prefix (r:HttpRouter, method_ptr, method_len:i64, prefix_ptr, prefix_len:i64, handler_id:i64) -> i64
+  return _router_push_entry r method_ptr method_len prefix_ptr prefix_len handler_id (HTTP_ROUTE_PREFIX)
+
+# Matches `(method, path)` against registered routes in registration order.
+# Returns the first matching `handler_id`, or `r.default_handler` (-1) if unmatched.
+io http_router_match (r:HttpRouter, method_ptr, method_len:i64, path_ptr, path_len:i64) -> i64
+  if r == 0 || method_ptr == 0 || method_len <= 0 || path_ptr == 0 || path_len <= 0
+    return -1
+  end
+  ms:vec = r.methods
+  ps:vec = r.paths
+  hs:vec = r.handler_ids
+  pf:vec = r.prefix_flags
+  cnt = r.count
+
+  for i in 0..cnt
+    mb:bytes = vec_get ms i
+    method_ok = 0
+    if (bytes_len mb) == 1 && mb[0] == '*'
+      method_ok = 1
+    elif (_bytes_eq_slice mb method_ptr method_len) != 0
+      method_ok = 1
+    end
+
+    if method_ok != 0
+      pb:bytes = vec_get ps i
+      is_pref = vec_get pf i
+      path_ok = 0
+      if is_pref != 0
+        path_ok = _bytes_prefix_slice pb path_ptr path_len
+      else
+        path_ok = _bytes_eq_slice pb path_ptr path_len
+      end
+      if path_ok != 0
+        return vec_get hs i
+      end
+    end
+  end
+  return r.default_handler
+
+# Matches a parsed `web/http::HttpMsg` against `r`.
+io http_router_match_msg (r:HttpRouter, raw_ptr, msg:HttpMsg) -> i64
+  if r == 0 || raw_ptr == 0 || msg == 0
+    return -1
+  end
+  return http_router_match r (raw_ptr + msg.method_off) msg.method_len (raw_ptr + msg.path_off) msg.path_len
+
+# =============================================================================
+# 6. Non-Blocking HTTP/1.1 Parse + Route + Actor Dispatch (`web/http` + `fiber` + `actor`)
+# =============================================================================
+
+# Parses raw HTTP/1.1 bytes and resolves the route:
+#   - Incomplete frame: leaves `out_resp` empty, returns `HTTP_DISPATCH_INCOMPLETE` (-2).
+#   - Malformed / smuggled frame: formats `400 Bad Request` into `out_resp`, returns `HTTP_DISPATCH_BAD_REQ` (-1).
+#   - Unmatched route: formats `404 Not Found` into `out_resp`, returns `HTTP_DISPATCH_NOT_FOUND` (-404).
+#   - Matched route: returns matched `handler_id` (>= 0) with `out_msg` populated.
+io http_dispatch_req (r:HttpRouter, raw_ptr, raw_len:i64, out_msg:HttpMsg, out_resp:bytes) -> i64
+  if r == 0 || raw_ptr == 0 || out_msg == 0 || out_resp == 0
+    return (HTTP_DISPATCH_BAD_REQ)
+  end
+  n = http_parse_req raw_ptr raw_len out_msg
+  if n == 0
+    return (HTTP_DISPATCH_INCOMPLETE)
+  end
+  if n < 0
+    bad = http_res_400 "Malformed HTTP/1.1 Request" 26
+    http_format_response bad out_resp
+    return (HTTP_DISPATCH_BAD_REQ)
+  end
+  hid = http_router_match_msg r raw_ptr out_msg
+  if hid < 0
+    nf = http_res_404 "Route Not Found" 15
+    http_format_response nf out_resp
+    return (HTTP_DISPATCH_NOT_FOUND)
+  end
+  return hid
+
+# Non-blocking actor-backed HTTP/1.1 dispatch:
+# Parses `raw_ptr[0..raw_len]` with `web/http`, resolves target handler actor ID via `router`,
+# and sends an `asys_call` envelope (`HTTP_SRV_MSG_REQ`) over `ActorSystem` (scheduled by `FiberSched`).
+# Returns:
+#   > 0  : correlation ID from `asys_call`
+#   -2   : incomplete HTTP/1.1 request (need more bytes)
+#   -1   : malformed / smuggled HTTP/1.1 request (`400` written to `out_err_resp`)
+#   -404 : route not found (`404` written to `out_err_resp`)
+#   -3   : target actor mailbox full / stopped (backpressure)
+io http_actor_dispatch (sys:ActorSystem, client_aid:i64, router:HttpRouter, raw_ptr, raw_len:i64, out_msg:HttpMsg, out_err_resp:bytes) -> i64
+  if sys == 0 || router == 0 || out_msg == 0 || out_err_resp == 0
+    return (HTTP_DISPATCH_BAD_REQ)
+  end
+  hid = http_dispatch_req router raw_ptr raw_len out_msg out_err_resp
+  if hid < 0
+    return hid
+  end
+  cid = asys_call sys client_aid hid (HTTP_SRV_MSG_REQ) raw_ptr raw_len
+  if cid < 0
+    return (HTTP_DISPATCH_BACKPRESSURE)
+  end
+  return cid
+
+# =============================================================================
+# 7. Inline Unit & Actor/Fiber Integration Tests (6 Tests)
+# =============================================================================
+
+test server_response_builders_and_format
+  out = bytes_new 256
+  msg:HttpMsg = http_msg_new
+  span = vec_new 2
+
+  # 1. http_res_ok + custom header
+  r_ok = http_res_ok "hello world" 11
+  assert_eq (http_res_set_header r_ok "X-Powered-By" 12 "UltraLang" 9) 1
+  n_ok = http_format_response r_ok out
+  assert (n_ok > 0)
+  assert_eq (http_parse_resp (bytes_ptr out) (bytes_len out) msg) (bytes_len out)
+  assert_eq msg.status_code 200
+  assert_eq msg.keep_alive 1
+  assert (str_eq ((bytes_ptr out) + msg.body_off) msg.body_len "hello world")
+  assert_eq (http_header_get msg (bytes_ptr out) "content-type" 12 span) 1
+  assert (str_eq ((bytes_ptr out) + (vec_get span 0)) (vec_get span 1) "text/plain; charset=utf-8")
+  assert_eq (http_header_get msg (bytes_ptr out) "x-powered-by" 12 span) 1
+  assert (str_eq ((bytes_ptr out) + (vec_get span 0)) (vec_get span 1) "UltraLang")
+
+  # 2. http_res_json
+  r_json = http_res_json 200 "{\"ok\":true}" 11
+  n_json = http_format_response r_json out
+  assert (n_json > 0)
+  assert_eq (http_parse_resp (bytes_ptr out) (bytes_len out) msg) (bytes_len out)
+  assert_eq msg.status_code 200
+  assert_eq (http_header_get msg (bytes_ptr out) "content-type" 12 span) 1
+  assert (str_eq ((bytes_ptr out) + (vec_get span 0)) (vec_get span 1) "application/json")
+  assert (str_eq ((bytes_ptr out) + msg.body_off) msg.body_len "{\"ok\":true}")
+
+  # 3. http_res_404 (default body)
+  r_404 = http_res_404 0 0
+  assert ((http_format_response r_404 out) > 0)
+  assert_eq (http_parse_resp (bytes_ptr out) (bytes_len out) msg) (bytes_len out)
+  assert_eq msg.status_code 404
+  assert (str_eq ((bytes_ptr out) + msg.body_off) msg.body_len "Not Found")
+
+  # 4. http_res_400 (forces Connection: close)
+  r_400 = http_res_400 "bad input" 9
+  assert ((http_format_response r_400 out) > 0)
+  assert_eq (http_parse_resp (bytes_ptr out) (bytes_len out) msg) (bytes_len out)
+  assert_eq msg.status_code 400
+  assert_eq msg.keep_alive 0
+  assert (str_eq ((bytes_ptr out) + msg.body_off) msg.body_len "bad input")
+end
+
+test server_router_exact_wildcard_and_prefix_matching
+  r = http_router_new
+  assert_eq (http_router_add r "GET" 3 "/health" 7 10) 0
+  assert_eq (http_router_add r "POST" 4 "/api/items" 10 20) 1
+  assert_eq (http_router_add r "GET" 3 "/static/*" 9 30) 2
+  assert_eq (http_router_add r "*" 1 "/ping" 5 40) 3
+  assert_eq (http_router_add_prefix r "GET" 3 "/v1/" 4 50) 4
+  assert_eq (http_router_count r) 5
+
+  # Exact matches
+  assert_eq (http_router_match r "GET" 3 "/health" 7) 10
+  assert_eq (http_router_match r "POST" 4 "/health" 7) -1
+  assert_eq (http_router_match r "POST" 4 "/api/items" 10) 20
+  assert_eq (http_router_match r "GET" 3 "/api/items" 10) -1
+
+  # Prefix matches (`/static/*` -> prefix `/static/`)
+  assert_eq (http_router_match r "GET" 3 "/static/app.js" 14) 30
+  assert_eq (http_router_match r "GET" 3 "/static/" 8) 30
+  assert_eq (http_router_match r "POST" 4 "/static/app.js" 14) -1
+  assert_eq (http_router_match r "GET" 3 "/v1/users/42" 12) 50
+
+  # Wildcard method `*`
+  assert_eq (http_router_match r "GET" 3 "/ping" 5) 40
+  assert_eq (http_router_match r "DELETE" 6 "/ping" 5) 40
+
+  # Unmatched
+  assert_eq (http_router_match r "GET" 3 "/missing" 8) -1
+end
+
+test server_dispatch_rejects_smuggled_and_unmatched_requests
+  r = http_router_new
+  http_router_add r "GET" 3 "/ok" 3 1
+
+  msg:HttpMsg = http_msg_new
+  resp = bytes_new 256
+  parsed_resp:HttpMsg = http_msg_new
+
+  # 1. Incomplete request -> HTTP_DISPATCH_INCOMPLETE (-2)
+  part = "GET /ok HTTP/1.1\r\nHost: a"
+  assert_eq (http_dispatch_req r part 25 msg resp) (HTTP_DISPATCH_INCOMPLETE)
+
+  # 2. CL+TE smuggling attack -> -1 & formatted 400 Bad Request (Connection: close)
+  smug = "POST /ok HTTP/1.1\r\nHost: victim\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+  assert_eq (http_dispatch_req r smug 87 msg resp) -1
+  assert_eq (http_parse_resp (bytes_ptr resp) (bytes_len resp) parsed_resp) (bytes_len resp)
+  assert_eq parsed_resp.status_code 400
+  assert_eq parsed_resp.keep_alive 0
+
+  # 3. Valid request to unknown route -> -404 & formatted 404 Not Found
+  miss = "GET /nope HTTP/1.1\r\nHost: a\r\n\r\n"
+  assert_eq (http_dispatch_req r miss 31 msg resp) -404
+  assert_eq (http_parse_resp (bytes_ptr resp) (bytes_len resp) parsed_resp) (bytes_len resp)
+  assert_eq parsed_resp.status_code 404
+
+  # 4. Valid matched route -> handler_id == 1
+  good = "GET /ok HTTP/1.1\r\nHost: a\r\n\r\n"
+  assert_eq (http_dispatch_req r good 29 msg resp) 1
+end
+
+test server_response_crlf_injection_blocked
+  r = http_res_ok "ok" 2
+  # CRLF in header value or name MUST be rejected by `http_write_header`
+  assert_eq (http_res_set_header r "X-Test" 6 "good\r\nEvil: 1" 13) 0
+  assert_eq (http_res_set_header r "Bad\r\nName" 9 "val" 3) 0
+  # Valid header succeeds and formats cleanly
+  assert_eq (http_res_set_header r "X-Safe" 6 "yes" 3) 1
+  out = bytes_new 128
+  assert ((http_format_response r out) > 0)
+end
+
+test server_keep_alive_and_custom_status_json
+  out = bytes_new 256
+  msg:HttpMsg = http_msg_new
+
+  r201 = http_res_json 201 "{\"id\":42}" 9
+  http_res_set_keep_alive r201 0
+  assert ((http_format_response r201 out) > 0)
+  assert_eq (http_parse_resp (bytes_ptr out) (bytes_len out) msg) (bytes_len out)
+  assert_eq msg.status_code 201
+  assert_eq msg.keep_alive 0
+  assert (str_eq ((bytes_ptr out) + msg.reason_off) msg.reason_len "Created")
+  assert (str_eq ((bytes_ptr out) + msg.body_off) msg.body_len "{\"id\":42}")
+end
+
+test server_nonblocking_actor_fiber_dispatch_under_dst
+  # End-to-end non-blocking HTTP/1.1 router + FiberSched + FiberDst + ActorSystem:
+  # Dispatches 2 concurrent requests (`GET /health` -> health actor, `POST /api/echo` -> echo actor)
+  # plus 1 unmatched `GET /nope` (404), verifying deterministic DST replay digest across 2 runs!
+  d_first = 0
+  for run in 0..2
+    sched = fsched_new 16
+    sys = asys_new sched 16
+    dst = fdst_new sched 78078 256
+
+    client = asys_spawn sys 1 0 16
+    health_actor = asys_spawn sys 2 0 16
+    echo_actor = asys_spawn sys 3 0 16
+
+    router = http_router_new
+    http_router_add router "GET" 3 "/health" 7 health_actor
+    http_router_add router "POST" 4 "/api/echo" 9 echo_actor
+
+    req1 = "GET /health HTTP/1.1\r\nHost: local\r\n\r\n"
+    req2 = "POST /api/echo HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\nPING"
+    req3 = "GET /nope HTTP/1.1\r\nHost: local\r\n\r\n"
+
+    m1:HttpMsg = http_msg_new
+    m2:HttpMsg = http_msg_new
+    m3:HttpMsg = http_msg_new
+    err_buf = bytes_new 256
+
+    c1 = http_actor_dispatch sys client router req1 37 m1 err_buf
+    c2 = http_actor_dispatch sys client router req2 63 m2 err_buf
+    c3 = http_actor_dispatch sys client router req3 35 m3 err_buf
+    assert (c1 > 0)
+    assert (c2 > 0)
+    assert_eq c3 (HTTP_DISPATCH_NOT_FOUND)
+
+    env = vec_new 5
+    resp1 = bytes_new 256
+    resp2 = bytes_new 256
+    got_replies = 0
+
+    while (asys_live_count sys) > 0
+      fid = fdst_pick_next dst
+      assert (fid >= 0)
+      aid = asys_aid_from_fid sys fid
+      if aid == client
+        rc = asys_recv_reply sys client 0 env
+        if rc == (MB_OK)
+          status = vec_get env 1
+          assert_eq status 200
+          got_replies += 1
+          if got_replies >= 2
+            asys_send sys health_actor (HTTP_SRV_MSG_STOP) 0 0
+            asys_send sys echo_actor (HTTP_SRV_MSG_STOP) 0 0
+            asys_stop sys client
+          else
+            fdst_record_outcome dst fid (FIBER_YIELD) got_replies
+          end
+        end
+      elif aid == health_actor
+        rc = asys_recv sys aid env
+        if rc == (MB_OK)
+          tag = vec_get env 0
+          if tag == (HTTP_SRV_MSG_REQ)
+            res = http_res_json 200 "{\"status\":\"ok\"}" 15
+            assert ((http_format_response res resp1) > 0)
+            asys_reply sys (vec_get env 3) (vec_get env 4) (HTTP_SRV_MSG_RESP) 200 (bytes_len resp1)
+            fdst_record_outcome dst fid (FIBER_YIELD) 200
+          else
+            asys_stop sys aid
+          end
+        end
+      else
+        rc = asys_recv sys aid env
+        if rc == (MB_OK)
+          tag = vec_get env 0
+          if tag == (HTTP_SRV_MSG_REQ)
+            res = http_res_ok "PING" 4
+            assert ((http_format_response res resp2) > 0)
+            asys_reply sys (vec_get env 3) (vec_get env 4) (HTTP_SRV_MSG_RESP) 200 (bytes_len resp2)
+            fdst_record_outcome dst fid (FIBER_YIELD) 200
+          else
+            asys_stop sys aid
+          end
+        end
+      end
+    end
+
+    assert_eq got_replies 2
+    pmsg:HttpMsg = http_msg_new
+    assert_eq (http_parse_resp (bytes_ptr resp1) (bytes_len resp1) pmsg) (bytes_len resp1)
+    assert (str_eq ((bytes_ptr resp1) + pmsg.body_off) pmsg.body_len "{\"status\":\"ok\"}")
+    assert_eq (http_parse_resp (bytes_ptr resp2) (bytes_len resp2) pmsg) (bytes_len resp2)
+    assert (str_eq ((bytes_ptr resp2) + pmsg.body_off) pmsg.body_len "PING")
+
+    dig = fdst_digest dst
+    if run == 0
+      d_first = dig
+    else
+      assert_eq dig d_first
+    end
+  end
+end

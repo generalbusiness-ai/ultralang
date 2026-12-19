@@ -6,7 +6,7 @@ Verifies:
   1. Zero-`cc` `ultrac_native_s3` bootstrap in `/tmp/v077_ultrac` (`env -i PATH=""`, `nm -u` empty).
   2. Spock formal verification (`ultrac check` + host `ultra check schema.ultra`):
      `ext:0`, `exhaustive:true`, `167` COI states.
-  3. Zero-`cc` native inline tests (`39/39`) + CLI `--dst` deterministic concurrent replay.
+  3. Zero-`cc` native inline tests (`59/59`) + CLI `--dst` deterministic concurrent replay.
   4. Zero-`cc` macOS ARM64 Mach-O build (`env -i PATH=""`), `nm -u` 100% empty, `codesign -v` valid.
   5. Live macOS `kqueue` concurrent stress:
        - 64 simultaneous keep-alive TCP clients x 10 requests = 640 HTTP/1.1 requests
@@ -465,7 +465,7 @@ def main():
     tst_out = p_tst.stdout.decode().strip()
     last_line = tst_out.splitlines()[-1]
     print(f"  ultrac test --native ({dt_tst*1000:.1f} ms): {last_line}")
-    assert "39/39 tests passed" in last_line, tst_out
+    assert "59/59 tests passed" in last_line, tst_out
 
     print("\n=== 4. Zero-`cc` macOS ARM64 Build (`env -i PATH=\"\"`, `nm -u` EMPTY) ===")
     mac_bin = WORK_DIR / "ultrahttp_actors_macos"

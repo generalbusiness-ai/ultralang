@@ -1,0 +1,461 @@
+# UltraLang Pure Standard Library: lib/actor/registry
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero external deps).
+# Erlang/OTP-style Named Process Registry (`ActorRegistry`) over `lib/actor/actor`
+# and `lib/actor/link`:
+#   - `reg_register (r, sys, sig, name:bytes, aid) -> i64`:
+#       `0` (REG_OK), `-1` (REG_ERR_DUPLICATE live name), `-2` (REG_ERR_DEAD actor/invalid)
+#   - `reg_unregister (r, name:bytes) -> i64`
+#   - `reg_whereis (r, sys, name:bytes) -> aid` (`-1` if absent or dead)
+#   - `reg_send (r, sys, name:bytes, tag, a0, a1) -> i64`
+#   - `reg_call (r, sys, from_aid, name:bytes, tag, a0, a1) -> req_id`
+#   - `reg_on_exit (r, dead_aid) -> i64` (purges all names owned by `dead_aid` so a
+#     supervisor-restarted worker can immediately re-register the exact same name)
+#   - `reg_notify_exit (r, sig, sys, dead_aid, reason) -> i64` (runs `otp_notify_exit`
+#     and prunes all dead actors' names, including linked cascade casualties)
+#   - `reg_count (r) -> i64`
+
+use ./actor
+use ./link
+
+# =============================================================================
+# 0. Registry Status Constants
+# =============================================================================
+
+io REG_OK () -> i64
+  return 0
+
+io REG_ERR_DUPLICATE () -> i64
+  return -1
+
+io REG_ERR_DEAD () -> i64
+  return -2
+
+# =============================================================================
+# 1. Named Process Registry (`ActorRegistry`)
+# =============================================================================
+
+struct ActorRegistry
+  # Map: name bytes -> ActorId (`i64`)
+  by_name:i64
+  # Reusable scratch buffer for aliasing-safe key deletion during scans
+  scratch:i64
+  # Optional associated `OtpSignals` table
+  sig:i64
+  # Telemetry counters
+  total_registrations:i64
+  total_cleanups:i64
+end
+
+# Creates a new empty `ActorRegistry`.
+io reg_new () -> ActorRegistry
+  r = alloc ActorRegistry
+  r.by_name = map_new
+  r.scratch = bytes_new 64
+  r.sig = 0
+  r.total_registrations = 0
+  r.total_cleanups = 0
+  return r
+
+# Registers `name` -> `aid` in `r`.
+# Returns:
+#   `0`  (`REG_OK`)            : registered cleanly
+#   `-1` (`REG_ERR_DUPLICATE`) : `name` is already bound to a LIVE actor
+#   `-2` (`REG_ERR_DEAD`)      : `aid` is dead/invalid (or `r`/`sys`/`name` invalid/empty)
+# If `name` was previously bound to a now-dead actor, its stale binding is cleanly replaced.
+io reg_register (r:ActorRegistry, sys:ActorSystem, sig:OtpSignals, name:bytes, aid:i64) -> i64
+  if r == 0 || sys == 0 || name == 0
+    return REG_ERR_DEAD
+  end
+  nlen = bytes_len name
+  if nlen <= 0 || (asys_is_alive sys aid) == 0
+    return REG_ERR_DEAD
+  end
+  nptr = bytes_ptr name
+  if (map_has r.by_name nptr nlen) != 0
+    existing = map_get_i64 r.by_name nptr nlen -1
+    if (asys_is_alive sys existing) != 0
+      return REG_ERR_DUPLICATE
+    end
+  end
+  map_set_i64 r.by_name nptr nlen aid
+  if sig != 0
+    r.sig = sig
+  end
+  r.total_registrations = r.total_registrations + 1
+  return REG_OK
+
+# Removes `name` from `r`. Returns `1` if removed, `0` if absent/invalid.
+io reg_unregister (r:ActorRegistry, name:bytes) -> i64
+  if r == 0 || name == 0 || (bytes_len name) <= 0
+    return 0
+  end
+  return map_del r.by_name (bytes_ptr name) (bytes_len name)
+
+# Looks up the live `ActorId` registered under `name`.
+# Returns `aid >= 0` if present and alive in `sys`, or `-1` if absent or dead.
+io reg_whereis (r:ActorRegistry, sys:ActorSystem, name:bytes) -> i64
+  if r == 0 || sys == 0 || name == 0 || (bytes_len name) <= 0
+    return -1
+  end
+  nptr = bytes_ptr name
+  nlen = bytes_len name
+  if (map_has r.by_name nptr nlen) == 0
+    return -1
+  end
+  aid = map_get_i64 r.by_name nptr nlen -1
+  if (asys_is_alive sys aid) == 0
+    return -1
+  end
+  return aid
+
+# Fire-and-forget send to the actor registered under `name`.
+# Returns `MB_OK (0)`, `MB_FULL (-1)`, or `MB_CLOSED (-2)` if absent/dead.
+io reg_send (r:ActorRegistry, sys:ActorSystem, name:bytes, tag:i64, a0:i64, a1:i64) -> i64
+  aid = reg_whereis r sys name
+  return asys_send sys aid tag a0 a1
+
+# Request/response RPC call from `from_aid` to the actor registered under `name`.
+# Returns correlation `req_id >= 1`, or `MB_FULL (-1)` / `MB_CLOSED (-2)` on error.
+io reg_call (r:ActorRegistry, sys:ActorSystem, from_aid:i64, name:bytes, tag:i64, a0:i64, a1:i64) -> i64
+  aid = reg_whereis r sys name
+  return asys_call sys from_aid aid tag a0 a1
+
+# Removes all registered names currently owned by `dead_aid` so a restarted or
+# replacement worker can immediately re-register the exact same name(s).
+# Returns number of names removed (`>= 0`).
+io reg_on_exit (r:ActorRegistry, dead_aid:i64) -> i64
+  if r == 0 || dead_aid < 0
+    return 0
+  end
+  removed = 0
+  i = 0
+  while i < (map_len r.by_name)
+    if (map_val_i64 r.by_name i) == dead_aid
+      kp = map_key_ptr r.by_name i
+      kl = map_key_len r.by_name i
+      bytes_clear r.scratch
+      bytes_push r.scratch kp kl
+      _d = map_del r.by_name (bytes_ptr r.scratch) (bytes_len r.scratch)
+      removed += 1
+    else
+      i += 1
+    end
+  end
+  r.total_cleanups = r.total_cleanups + removed
+  return removed
+
+# Prunes all registered names whose owning actor is no longer alive in `sys`.
+# Useful after multi-actor link cascades; returns count of pruned entries.
+io reg_prune_dead (r:ActorRegistry, sys:ActorSystem) -> i64
+  if r == 0 || sys == 0
+    return 0
+  end
+  removed = 0
+  i = 0
+  while i < (map_len r.by_name)
+    aid = map_val_i64 r.by_name i
+    if (asys_is_alive sys aid) == 0
+      kp = map_key_ptr r.by_name i
+      kl = map_key_len r.by_name i
+      bytes_clear r.scratch
+      bytes_push r.scratch kp kl
+      _d = map_del r.by_name (bytes_ptr r.scratch) (bytes_len r.scratch)
+      removed += 1
+    else
+      i += 1
+    end
+  end
+  r.total_cleanups = r.total_cleanups + removed
+  return removed
+
+# Integrated exit notification: propagates links & monitors via `otp_notify_exit`
+# and automatically purges all names owned by `dead_aid` and any cascade-killed peers.
+# Returns the `otp_notify_exit` cascade count.
+io reg_notify_exit (r:ActorRegistry, sig:OtpSignals, sys:ActorSystem, dead_aid:i64, reason:i64) -> i64
+  n = otp_notify_exit sig sys dead_aid reason
+  _p = reg_prune_dead r sys
+  return n
+
+# Returns the number of currently registered name entries in `r`.
+io reg_count (r:ActorRegistry) -> i64
+  if r == 0
+    return 0
+  end
+  return map_len r.by_name
+
+io reg_total_registrations (r:ActorRegistry) -> i64
+  if r == 0
+    return 0
+  end
+  return r.total_registrations
+
+io reg_total_cleanups (r:ActorRegistry) -> i64
+  if r == 0
+    return 0
+  end
+  return r.total_cleanups
+
+# =============================================================================
+# 2. Inline Tests (Name Lookup, Send/Call, Duplicates, Crash Cleanup & Restart)
+# =============================================================================
+
+test reg_register_whereis_send_and_call_by_name
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+  reg = reg_new
+
+  client = asys_spawn sys 1 0 16
+  calc = asys_spawn sys 2 0 16
+
+  name_calc = bytes_new 16
+  bytes_push name_calc "calc_svc"
+  name_missing = bytes_new 16
+  bytes_push name_missing "no_such_svc"
+
+  assert_eq (reg_count reg) 0
+  assert_eq (reg_whereis reg sys name_calc) -1
+
+  # Register calc_svc -> calc
+  assert_eq (reg_register reg sys sig name_calc calc) (REG_OK)
+  assert_eq (reg_count reg) 1
+  assert_eq (reg_whereis reg sys name_calc) calc
+  assert_eq (reg_whereis reg sys name_missing) -1
+
+  # Fire-and-forget send by name
+  assert_eq (reg_send reg sys name_calc 7 11 22) (MB_OK)
+  env = vec_new 5
+  assert_eq (asys_try_recv sys calc env) (MB_OK)
+  assert_eq (vec_get env 0) 7
+  assert_eq (vec_get env 1) 11
+  assert_eq (vec_get env 2) 22
+
+  # Request/response RPC call by name
+  req_id = reg_call reg sys client name_calc 10 19 23
+  assert (req_id >= 1)
+  assert_eq (asys_try_recv sys calc env) (MB_OK)
+  assert_eq (vec_get env 0) 10
+  assert_eq (vec_get env 1) 19
+  assert_eq (vec_get env 2) 23
+  assert_eq (vec_get env 3) client
+  assert_eq (vec_get env 4) req_id
+
+  # Worker replies and client correlates by req_id
+  assert_eq (asys_reply sys (vec_get env 3) (vec_get env 4) 0 ((vec_get env 1) + (vec_get env 2)) 0) (MB_OK)
+  assert_eq (asys_recv_reply sys client req_id env) (MB_OK)
+  assert_eq (vec_get env 1) 42
+  assert_eq (vec_get env 4) req_id
+
+  # Send/call to absent name fails cleanly with MB_CLOSED
+  assert_eq (reg_send reg sys name_missing 1 0 0) (MB_CLOSED)
+  assert_eq (reg_call reg sys client name_missing 1 0 0) (MB_CLOSED)
+
+  # Unregister removes name cleanly
+  assert_eq (reg_unregister reg name_calc) 1
+  assert_eq (reg_unregister reg name_calc) 0
+  assert_eq (reg_count reg) 0
+  assert_eq (reg_whereis reg sys name_calc) -1
+end
+
+test reg_duplicate_live_name_and_dead_actor_rejection
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+  reg = reg_new
+
+  w1 = asys_spawn sys 1 0 8
+  w2 = asys_spawn sys 1 0 8
+
+  name_auth = bytes_new 16
+  bytes_push name_auth "auth_worker"
+  name_dead = bytes_new 16
+  bytes_push name_dead "dead_worker"
+  name_empty = bytes_new 8
+
+  # Register auth_worker -> w1 succeeds
+  assert_eq (reg_register reg sys sig name_auth w1) (REG_OK)
+  assert_eq (reg_count reg) 1
+
+  # Duplicate live name rejected (-1) for both another actor and same actor
+  assert_eq (reg_register reg sys sig name_auth w2) (REG_ERR_DUPLICATE)
+  assert_eq (reg_register reg sys sig name_auth w1) (REG_ERR_DUPLICATE)
+  assert_eq (reg_whereis reg sys name_auth) w1
+  assert_eq (reg_count reg) 1
+
+  # Dead actor rejected (-2)
+  assert_eq (asys_stop sys w2) 1
+  assert_eq (reg_register reg sys sig name_dead w2) (REG_ERR_DEAD)
+  assert_eq (reg_whereis reg sys name_dead) -1
+
+  # Empty name rejected (-2)
+  assert_eq (reg_register reg sys sig name_empty w1) (REG_ERR_DEAD)
+  assert_eq (reg_count reg) 1
+end
+
+test reg_on_exit_cleans_multiple_aliases_for_dead_actor
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+  reg = reg_new
+
+  w1 = asys_spawn sys 1 0 8
+  w2 = asys_spawn sys 2 0 8
+
+  n_primary = bytes_new 16
+  bytes_push n_primary "primary"
+  n_leader = bytes_new 16
+  bytes_push n_leader "leader"
+  n_cache = bytes_new 16
+  bytes_push n_cache "cache"
+
+  assert_eq (reg_register reg sys sig n_primary w1) (REG_OK)
+  assert_eq (reg_register reg sys sig n_leader w1) (REG_OK)
+  assert_eq (reg_register reg sys sig n_cache w2) (REG_OK)
+  assert_eq (reg_count reg) 3
+
+  # Crash w1: whereis immediately returns -1 for dead actor
+  assert_eq (asys_crash sys w1 -3) 1
+  assert_eq (reg_whereis reg sys n_primary) -1
+  assert_eq (reg_whereis reg sys n_leader) -1
+  assert_eq (reg_whereis reg sys n_cache) w2
+
+  # reg_on_exit removes both aliases of w1 while leaving w2 untouched
+  assert_eq (reg_on_exit reg w1) 2
+  assert_eq (reg_on_exit reg w1) 0
+  assert_eq (reg_count reg) 1
+  assert_eq (reg_whereis reg sys n_cache) w2
+  assert_eq (reg_total_cleanups reg) 2
+end
+
+test reg_crash_cleanup_and_seamless_reregistration_new_worker
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+  reg = reg_new
+
+  # End-to-end OTP pattern: client only ever addresses "db_worker" by name!
+  client = asys_spawn sys 1 0 16
+  sup_watcher = asys_spawn sys 2 0 16
+  w1 = asys_spawn sys 3 0 16
+
+  db_name = bytes_new 16
+  bytes_push db_name "db_worker"
+
+  assert_eq (reg_register reg sys sig db_name w1) (REG_OK)
+  mref = otp_monitor sig sys sup_watcher w1
+
+  # Request #1 handled by w1 via reg_call
+  env = vec_new 5
+  req1 = reg_call reg sys client db_name 100 10 0
+  assert (req1 >= 1)
+  assert_eq (asys_try_recv sys w1 env) (MB_OK)
+  assert_eq (vec_get env 1) 10
+  assert_eq (asys_reply sys (vec_get env 3) (vec_get env 4) 100 ((vec_get env 1) * 10) 0) (MB_OK)
+  assert_eq (asys_recv_reply sys client req1 env) (MB_OK)
+  assert_eq (vec_get env 1) 100
+
+  # w1 crashes! Signal table notifies monitor and registry cleans up "db_worker"
+  assert_eq (otp_notify_exit sig sys w1 (EXIT_CRASH)) 1
+  assert_eq (reg_on_exit reg w1) 1
+  assert_eq (reg_count reg) 0
+  assert_eq (reg_whereis reg sys db_name) -1
+  assert_eq (reg_send reg sys db_name 100 99 0) (MB_CLOSED)
+
+  # Supervisor watcher receives MSG_DOWN and spawns replacement worker w2 (new ActorId!)
+  assert_eq (asys_try_recv sys sup_watcher env) (MB_OK)
+  assert_eq (vec_get env 0) (MSG_DOWN)
+  assert_eq (vec_get env 1) mref
+  assert_eq (vec_get env 2) w1
+  assert_eq (vec_get env 4) (EXIT_CRASH)
+
+  w2 = asys_spawn sys 3 0 16
+  assert_ne w2 w1
+  assert_eq (reg_register reg sys sig db_name w2) (REG_OK)
+  assert_eq (reg_whereis reg sys db_name) w2
+  assert_eq (reg_count reg) 1
+
+  # Client transparently calls & sends to "db_worker" — lands on w2 seamlessly!
+  req2 = reg_call reg sys client db_name 100 25 0
+  assert (req2 > req1)
+  assert_eq (asys_try_recv sys w2 env) (MB_OK)
+  assert_eq (vec_get env 0) 100
+  assert_eq (vec_get env 1) 25
+  assert_eq (asys_reply sys (vec_get env 3) (vec_get env 4) 100 ((vec_get env 1) * 10) 0) (MB_OK)
+  assert_eq (asys_recv_reply sys client req2 env) (MB_OK)
+  assert_eq (vec_get env 1) 250
+
+  assert_eq (reg_send reg sys db_name 200 77 88) (MB_OK)
+  assert_eq (asys_try_recv sys w2 env) (MB_OK)
+  assert_eq (vec_get env 0) 200
+  assert_eq (vec_get env 1) 77
+  assert_eq (vec_get env 2) 88
+end
+
+test reg_in_place_restart_and_stale_dead_overwrite
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+  reg = reg_new
+
+  # 1. In-place supervisor restart (`asys_restart` preserving aid, gen 1 -> gen 2)
+  w1 = asys_spawn sys 1 0 8
+  n_a = bytes_new 16
+  bytes_push n_a "worker_a"
+  assert_eq (reg_register reg sys sig n_a w1) (REG_OK)
+  assert_eq (asys_crash sys w1 -1) 1
+  assert_eq (reg_on_exit reg w1) 1
+  assert (asys_restart sys w1 >= 0)
+  assert_eq (asys_generation sys w1) 2
+  assert_eq (reg_register reg sys sig n_a w1) (REG_OK)
+  assert_eq (reg_send reg sys n_a 55 123 456) (MB_OK)
+  env = vec_new 5
+  assert_eq (asys_try_recv sys w1 env) (MB_OK)
+  assert_eq (vec_get env 0) 55
+  assert_eq (vec_get env 1) 123
+
+  # 2. Stale dead entry can be cleanly overwritten by a new live worker even before reg_on_exit
+  w2 = asys_spawn sys 2 0 8
+  w3 = asys_spawn sys 2 0 8
+  n_b = bytes_new 16
+  bytes_push n_b "worker_b"
+  assert_eq (reg_register reg sys sig n_b w2) (REG_OK)
+  assert_eq (asys_crash sys w2 -9) 1
+  assert_eq (reg_whereis reg sys n_b) -1
+  assert_eq (reg_register reg sys sig n_b w3) (REG_OK)
+  assert_eq (reg_whereis reg sys n_b) w3
+  assert_eq (reg_count reg) 2
+end
+
+test reg_notify_exit_purges_linked_cascade_names
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  sig = otp_signals_new
+  reg = reg_new
+
+  a = asys_spawn sys 1 0 8
+  b = asys_spawn sys 2 0 8
+  c = asys_spawn sys 3 0 8
+  assert_eq (otp_link sig a b) 1
+
+  na = bytes_new 16
+  bytes_push na "svc_a"
+  nb = bytes_new 16
+  bytes_push nb "svc_b"
+  nc = bytes_new 16
+  bytes_push nc "svc_c"
+
+  assert_eq (reg_register reg sys sig na a) (REG_OK)
+  assert_eq (reg_register reg sys sig nb b) (REG_OK)
+  assert_eq (reg_register reg sys sig nc c) (REG_OK)
+  assert_eq (reg_count reg) 3
+
+  # Crashing a cascades to linked b and prunes BOTH svc_a and svc_b while keeping svc_c
+  assert_eq (reg_notify_exit reg sig sys a (EXIT_CRASH)) 2
+  assert_eq (asys_is_alive sys a) 0
+  assert_eq (asys_is_alive sys b) 0
+  assert_eq (asys_is_alive sys c) 1
+  assert_eq (reg_count reg) 1
+  assert_eq (reg_whereis reg sys na) -1
+  assert_eq (reg_whereis reg sys nb) -1
+  assert_eq (reg_whereis reg sys nc) c
+end

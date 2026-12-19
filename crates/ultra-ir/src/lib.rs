@@ -1732,9 +1732,14 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
         matches!(a, IoArg::Var(v) if handles.contains(v))
     }
 
-    fn expr_produces_handle(e: &IoExpr, handles: &HashSet<String>) -> bool {
+    fn expr_produces_handle(
+        e: &IoExpr,
+        handles: &HashSet<String>,
+        returns_handle: &HashSet<String>,
+    ) -> bool {
         expr_is_alloc(e)
             || match e {
+                IoExpr::IoCall { func, .. } => returns_handle.contains(func),
                 IoExpr::Val(a) => arg_is_handle(a, handles),
                 IoExpr::Sel { t, f, .. } => {
                     arg_is_handle(t, handles) || arg_is_handle(f, handles)
@@ -1745,23 +1750,60 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
             }
     }
 
-    fn collect_local_handles(stmts: &[IoStmt], handles: &mut HashSet<String>) {
+    fn collect_local_handles(
+        stmts: &[IoStmt],
+        handles: &mut HashSet<String>,
+        returns_handle: &HashSet<String>,
+    ) {
         for s in stmts {
             match s {
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
-                    if expr_produces_handle(expr, handles) {
+                    if expr_produces_handle(expr, handles, returns_handle) {
                         handles.insert(name.clone());
                     }
                 }
                 IoStmt::If {
                     body, else_body, ..
                 } => {
-                    collect_local_handles(body, handles);
-                    collect_local_handles(else_body, handles);
+                    collect_local_handles(body, handles, returns_handle);
+                    collect_local_handles(else_body, handles, returns_handle);
                 }
                 IoStmt::While { body, .. }
                 | IoStmt::ForRange { body, .. }
-                | IoStmt::ForTbl { body, .. } => collect_local_handles(body, handles),
+                | IoStmt::ForTbl { body, .. } => {
+                    collect_local_handles(body, handles, returns_handle);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_alias_vars(stmts: &[IoStmt], vars: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                    let is_alias = match expr {
+                        IoExpr::Val(a) => arg_is_handle(a, vars),
+                        IoExpr::Sel { t, f, .. } => {
+                            arg_is_handle(t, vars) || arg_is_handle(f, vars)
+                        }
+                        IoExpr::BytesPtr { buf } => arg_is_handle(buf, vars),
+                        IoExpr::VecPtr { vec } => arg_is_handle(vec, vars),
+                        _ => false,
+                    };
+                    if is_alias {
+                        vars.insert(name.clone());
+                    }
+                }
+                IoStmt::If {
+                    body, else_body, ..
+                } => {
+                    collect_alias_vars(body, vars);
+                    collect_alias_vars(else_body, vars);
+                }
+                IoStmt::While { body, .. }
+                | IoStmt::ForRange { body, .. }
+                | IoStmt::ForTbl { body, .. } => collect_alias_vars(body, vars),
                 _ => {}
             }
         }
@@ -1782,6 +1824,53 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 IoStmt::While { body, .. }
                 | IoStmt::ForRange { body, .. }
                 | IoStmt::ForTbl { body, .. } => stmts_store_handle(body, handles),
+                _ => false,
+            };
+            if escaped {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn expr_passes_handle_to_storing_call(
+        e: &IoExpr,
+        handles: &HashSet<String>,
+        stores_param: &HashSet<String>,
+    ) -> bool {
+        match e {
+            IoExpr::IoCall { func, args } => {
+                stores_param.contains(func) && args.iter().any(|a| arg_is_handle(a, handles))
+            }
+            IoExpr::ExtCall { args, .. } => args.iter().any(|a| arg_is_handle(a, handles)),
+            _ => false,
+        }
+    }
+
+    fn stmts_pass_handle_to_storing_call(
+        stmts: &[IoStmt],
+        handles: &HashSet<String>,
+        stores_param: &HashSet<String>,
+    ) -> bool {
+        for s in stmts {
+            let escaped = match s {
+                IoStmt::Let { expr, .. }
+                | IoStmt::Set { expr, .. }
+                | IoStmt::Expr(expr)
+                | IoStmt::Return { expr: Some(expr) } => {
+                    expr_passes_handle_to_storing_call(expr, handles, stores_param)
+                }
+                IoStmt::If {
+                    body, else_body, ..
+                } => {
+                    stmts_pass_handle_to_storing_call(body, handles, stores_param)
+                        || stmts_pass_handle_to_storing_call(else_body, handles, stores_param)
+                }
+                IoStmt::While { body, .. }
+                | IoStmt::ForRange { body, .. }
+                | IoStmt::ForTbl { body, .. } => {
+                    stmts_pass_handle_to_storing_call(body, handles, stores_param)
+                }
                 _ => false,
             };
             if escaped {
@@ -1821,23 +1910,29 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
         false
     }
 
-    fn tail_returns_handle(stmts: &[IoStmt], handles: &HashSet<String>) -> bool {
+    fn tail_returns_handle(
+        stmts: &[IoStmt],
+        handles: &HashSet<String>,
+        returns_handle: &HashSet<String>,
+    ) -> bool {
         for s in stmts {
             match s {
-                IoStmt::Return { expr: Some(e) } if expr_produces_handle(e, handles) => {
+                IoStmt::Return { expr: Some(e) }
+                    if expr_produces_handle(e, handles, returns_handle) =>
+                {
                     return true;
                 }
                 IoStmt::If {
                     body, else_body, ..
-                } if tail_returns_handle(body, handles)
-                    || tail_returns_handle(else_body, handles) =>
+                } if tail_returns_handle(body, handles, returns_handle)
+                    || tail_returns_handle(else_body, handles, returns_handle) =>
                 {
                     return true;
                 }
                 IoStmt::While { body, .. }
                 | IoStmt::ForRange { body, .. }
                 | IoStmt::ForTbl { body, .. }
-                    if tail_returns_handle(body, handles) =>
+                    if tail_returns_handle(body, handles, returns_handle) =>
                 {
                     return true;
                 }
@@ -1845,34 +1940,81 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
             }
         }
         match stmts.last() {
-            Some(IoStmt::Expr(e)) => expr_produces_handle(e, handles),
+            Some(IoStmt::Expr(e)) => expr_produces_handle(e, handles, returns_handle),
             Some(IoStmt::Let { expr, .. }) | Some(IoStmt::Set { expr, .. }) => {
-                expr_produces_handle(expr, handles)
+                expr_produces_handle(expr, handles, returns_handle)
             }
             _ => false,
         }
     }
 
-    let mut escaping: HashSet<String> = HashSet::new();
-    let mut handle_sets: Vec<HashSet<String>> = Vec::with_capacity(module.ios.len());
+    // Pass 1: Fixed-point of routines that may return a newly allocated handle (directly or transitively).
+    let mut returns_handle: HashSet<String> = HashSet::new();
+    let mut handle_sets: Vec<HashSet<String>> = vec![HashSet::new(); module.ios.len()];
+    loop {
+        let before = returns_handle.len();
+        for (io, handles) in module.ios.iter().zip(handle_sets.iter_mut()) {
+            loop {
+                let h_before = handles.len();
+                collect_local_handles(&io.body, handles, &returns_handle);
+                if handles.len() == h_before {
+                    break;
+                }
+            }
+            if !returns_handle.contains(&io.name)
+                && tail_returns_handle(&io.body, handles, &returns_handle)
+            {
+                returns_handle.insert(io.name.clone());
+            }
+        }
+        if returns_handle.len() == before {
+            break;
+        }
+    }
 
-    // Base pass: routines that directly store a local handle into memory or a collection.
+    // Pass 2: Fixed-point of routines that may store a parameter into memory/collections (or pass it to one).
+    let mut param_sets: Vec<HashSet<String>> = Vec::with_capacity(module.ios.len());
     for io in &module.ios {
-        let mut handles = HashSet::new();
+        let mut pvars: HashSet<String> = io.params.iter().cloned().collect();
         loop {
-            let before = handles.len();
-            collect_local_handles(&io.body, &mut handles);
-            if handles.len() == before {
+            let before = pvars.len();
+            collect_alias_vars(&io.body, &mut pvars);
+            if pvars.len() == before {
                 break;
             }
         }
-        if io.name != "main" && stmts_store_handle(&io.body, &handles) {
-            escaping.insert(io.name.clone());
+        param_sets.push(pvars);
+    }
+    let mut stores_param: HashSet<String> = HashSet::new();
+    loop {
+        let before = stores_param.len();
+        for (io, pvars) in module.ios.iter().zip(param_sets.iter()) {
+            if stores_param.contains(&io.name) || pvars.is_empty() {
+                continue;
+            }
+            if stmts_store_handle(&io.body, pvars)
+                || stmts_pass_handle_to_storing_call(&io.body, pvars, &stores_param)
+            {
+                stores_param.insert(io.name.clone());
+            }
         }
-        handle_sets.push(handles);
+        if stores_param.len() == before {
+            break;
+        }
     }
 
-    // Call-graph fixed-point: propagate to non-`main` callers that pass params or return handles.
+    // Pass 3: Routines that store a local handle (or pass it to a param-storing callee) escape.
+    let mut escaping: HashSet<String> = HashSet::new();
+    for (io, handles) in module.ios.iter().zip(handle_sets.iter()) {
+        if io.name != "main"
+            && (stmts_store_handle(&io.body, handles)
+                || stmts_pass_handle_to_storing_call(&io.body, handles, &stores_param))
+        {
+            escaping.insert(io.name.clone());
+        }
+    }
+
+    // Pass 4: Call-graph fixed-point: propagate to non-`main` callers that pass params or return handles.
     loop {
         let before = escaping.len();
         for (io, handles) in module.ios.iter().zip(handle_sets.iter()) {
@@ -1880,7 +2022,8 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 continue;
             }
             if stmts_call_any_in(&io.body, &escaping)
-                && (!io.params.is_empty() || tail_returns_handle(&io.body, handles))
+                && (!io.params.is_empty()
+                    || tail_returns_handle(&io.body, handles, &returns_handle))
             {
                 escaping.insert(io.name.clone());
             }

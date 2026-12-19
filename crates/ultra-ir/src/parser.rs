@@ -14,8 +14,17 @@ pub const BUILTIN_LIBS: &[(&str, &str)] = &[
     ("actor", include_str!("../../../lib/actor/lib.ultra")),
     ("actor/actor", include_str!("../../../lib/actor/actor.ultra")),
     (
+        "actor/dynamic_sup",
+        include_str!("../../../lib/actor/dynamic_sup.ultra"),
+    ),
+    ("actor/link", include_str!("../../../lib/actor/link.ultra")),
+    (
         "actor/mailbox",
         include_str!("../../../lib/actor/mailbox.ultra"),
+    ),
+    (
+        "actor/registry",
+        include_str!("../../../lib/actor/registry.ultra"),
     ),
     (
         "actor/supervise",

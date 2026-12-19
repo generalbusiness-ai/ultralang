@@ -70,4 +70,12 @@ for runtime in bun node; do
   fi
 done
 
+CF_ASSETS="$SITE_DIR/.cloudflare/output/v1/workers/default/assets"
+if [[ -d "$CF_ASSETS" ]]; then
+  echo "==> Syncing prebuilt Cloudflare assets ($CF_ASSETS)"
+  mkdir -p "$CF_ASSETS/wasm"
+  cp "$SITE_DIR/index.html" "$SITE_DIR/styles.css" "$SITE_DIR/boot.js" "$SITE_DIR/cosmic.js" "$SITE_DIR/install.sh" "$SITE_DIR/install.ps1" "$SITE_DIR/.assetsignore" "$CF_ASSETS/"
+  cp "$WASM_DIR/app.wasm" "$WASM_DIR/checker.wasm" "$WASM_DIR/ultrac_compiler.wasm" "$CF_ASSETS/wasm/"
+fi
+
 echo "==> Done! Pure-UltraLang site built cleanly."

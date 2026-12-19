@@ -1,0 +1,520 @@
+# UltraLang Pure Standard Library: auth/jwt
+# 100% pure UltraLang RFC 7519 / RFC 7515 HS256 JSON Web Token (JWT) codec & verifier
+# (ext:0, zero C calls, zero compiler registration).
+# Composes `encoding/base64`, `crypto/hmac` (strict constant-time `ct_eq`), and `std/json`.
+
+use encoding/base64
+use crypto/hmac
+use std/json
+
+# =============================================================================
+# 1. Public Verification Status / Typed Error Codes
+# =============================================================================
+
+io JWT_OK () -> i64
+  return 0
+
+io JWT_ERR_MALFORMED () -> i64
+  return -1
+
+io JWT_ERR_BAD_B64 () -> i64
+  return -2
+
+io JWT_ERR_BAD_JSON () -> i64
+  return -3
+
+io JWT_ERR_BAD_ALG () -> i64
+  return -4
+
+io JWT_ERR_BAD_SIG () -> i64
+  return -5
+
+io JWT_ERR_EXPIRED () -> i64
+  return -6
+
+io JWT_ERR_NOT_BEFORE () -> i64
+  return -7
+
+# =============================================================================
+# 2. File-Private Helpers (`_`-prefixed, 0-token visibility)
+# =============================================================================
+
+# Copies slice `src[start .. start + len]` into a fresh `bytes` handle.
+io _jwt_slice (src:bytes, start, len) -> bytes
+  out = bytes_new len
+  if len > 0
+    bytes_push out ((bytes_ptr src) + start) len
+  end
+  return out
+
+# Strict unpadded Base64URL decode (RFC 7515 §2 rejects '=' padding in JWT segments).
+# Returns 0 on success, -1 on error (leaving `out` cleared).
+io _jwt_b64url_decode_strict (seg:bytes, out:bytes) -> i64
+  if out != 0
+    bytes_clear out
+  end
+  if seg == 0 || out == 0
+    return -1
+  end
+  n = bytes_len seg
+  for i in 0..n
+    if seg[i] == '='
+      return -1
+    end
+  end
+  return b64url_decode seg out
+
+# Checks whether `nid` is a JSON integer representable as exact `i64`.
+# Distinguishes non-integer numbers / overflow via two-sentinel `json_as_i64`.
+io _jwt_num_is_i64 (doc:JsonDoc, nid) -> i64
+  if (json_kind doc nid) != (JSON_NUM)
+    return 0
+  end
+  v0 = json_as_i64 doc nid 0
+  v1 = json_as_i64 doc nid 1
+  if v0 != v1
+    return 0
+  end
+  return 1
+
+# =============================================================================
+# 3. Public HS256 JWT Signing & Verification API
+# =============================================================================
+
+# Signs `payload_json` with `secret` using RFC 7519 HS256 (HMAC-SHA256).
+# Emits canonical `base64url({"alg":"HS256","typ":"JWT"}).base64url(payload).base64url(HMAC-SHA256)`.
+# Returns 0 if `payload_json` or `secret` is 0.
+io jwt_sign_hs256 (payload_json:bytes, secret:bytes) -> bytes
+  if payload_json == 0 || secret == 0
+    return 0
+  end
+
+  hdr = bytes_new 27
+  bytes_push hdr "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" 27
+  hdr_b64 = b64url_encode hdr
+  pay_b64 = b64url_encode payload_json
+
+  hlen = bytes_len hdr_b64
+  plen = bytes_len pay_b64
+  signing_input = bytes_new (hlen + 1 + plen)
+  bytes_push signing_input (bytes_ptr hdr_b64) hlen
+  bytes_push_u8 signing_input '.'
+  if plen > 0
+    bytes_push signing_input (bytes_ptr pay_b64) plen
+  end
+
+  sig_raw = hmac_sha256 secret signing_input
+  if sig_raw == 0
+    return 0
+  end
+  sig_b64 = b64url_encode sig_raw
+  slen = bytes_len sig_b64
+
+  tok = bytes_new (hlen + 1 + plen + 1 + slen)
+  bytes_push tok (bytes_ptr signing_input) (bytes_len signing_input)
+  bytes_push_u8 tok '.'
+  bytes_push tok (bytes_ptr sig_b64) slen
+  return tok
+
+# Strictly verifies an HS256 JWT `token` against `secret` at timestamp `now_unix`.
+# Always clears `out_payload` (if non-null) and only writes decoded payload bytes on `JWT_OK` (0).
+# Returns:
+#    0 (`JWT_OK`)             Valid HS256 signature, JSON header/payload, and time claims
+#   -1 (`JWT_ERR_MALFORMED`)  Null args, missing/extra '.' framing, or empty header/payload segment
+#   -2 (`JWT_ERR_BAD_B64`)    Invalid or padded Base64URL in header, payload, or signature segment
+#   -3 (`JWT_ERR_BAD_JSON`)   Invalid RFC 8259 JSON object in header/payload, or non-integer exp/nbf
+#   -4 (`JWT_ERR_BAD_ALG`)    Missing, non-string, or non-"HS256" header `alg` (blocks "alg":"none")
+#   -5 (`JWT_ERR_BAD_SIG`)    HMAC-SHA256 mismatch (strictly checked via constant-time `ct_eq`)
+#   -6 (`JWT_ERR_EXPIRED`)    Claim `exp <= now_unix`
+#   -7 (`JWT_ERR_NOT_BEFORE`) Claim `nbf > now_unix`
+io jwt_verify_hs256 (token:bytes, secret:bytes, now_unix, out_payload:bytes) -> i64
+  if out_payload != 0
+    bytes_clear out_payload
+  end
+  if token == 0 || secret == 0
+    return (JWT_ERR_MALFORMED)
+  end
+
+  # 1. Exact 3-part dot framing: find exactly 2 '.' separators.
+  tlen = bytes_len token
+  dot1 = -1
+  dot2 = -1
+  dots = 0
+  for i in 0..tlen
+    if token[i] == '.'
+      if dots == 0
+        dot1 = i
+      elif dots == 1
+        dot2 = i
+      end
+      dots += 1
+    end
+  end
+  if dots != 2
+    return (JWT_ERR_MALFORMED)
+  end
+  hdr_len = dot1
+  pay_start = dot1 + 1
+  pay_len = dot2 - pay_start
+  sig_start = dot2 + 1
+  sig_len = tlen - sig_start
+  if hdr_len <= 0 || pay_len <= 0
+    return (JWT_ERR_MALFORMED)
+  end
+
+  # 2. Decode and strictly validate header Base64URL + JSON + `alg == "HS256"`.
+  # Checked before rejecting empty signature so `"alg":"none"` tokens (`hdr.pay.`)
+  # are classified explicitly as `JWT_ERR_BAD_ALG`.
+  hdr_seg = _jwt_slice token 0 hdr_len
+  hdr_raw = bytes_new hdr_len
+  if (_jwt_b64url_decode_strict hdr_seg hdr_raw) != 0
+    return (JWT_ERR_BAD_B64)
+  end
+
+  hdr_doc = json_parse (bytes_ptr hdr_raw) (bytes_len hdr_raw)
+  if (json_ok hdr_doc) == 0
+    return (JWT_ERR_BAD_JSON)
+  end
+  hdr_root = json_root hdr_doc
+  if (json_kind hdr_doc hdr_root) != (JSON_OBJ)
+    return (JWT_ERR_BAD_JSON)
+  end
+
+  alg_nid = json_get hdr_doc hdr_root "alg" 3
+  if alg_nid < 0 || (json_kind hdr_doc alg_nid) != (JSON_STR)
+    return (JWT_ERR_BAD_ALG)
+  end
+  alg_buf = bytes_new 16
+  if (json_as_str hdr_doc alg_nid alg_buf) == 0
+    return (JWT_ERR_BAD_ALG)
+  end
+  if (str_eq (bytes_ptr alg_buf) (bytes_len alg_buf) "HS256") == 0
+    return (JWT_ERR_BAD_ALG)
+  end
+
+  # 3. Decode payload and signature segments strictly as unpadded Base64URL.
+  pay_seg = _jwt_slice token pay_start pay_len
+  pay_raw = bytes_new pay_len
+  if (_jwt_b64url_decode_strict pay_seg pay_raw) != 0
+    return (JWT_ERR_BAD_B64)
+  end
+
+  sig_seg = _jwt_slice token sig_start sig_len
+  sig_actual = bytes_new 64
+  if (_jwt_b64url_decode_strict sig_seg sig_actual) != 0
+    return (JWT_ERR_BAD_B64)
+  end
+
+  # 4. Constant-time HMAC-SHA256 verification over exact ASCII `hdr_seg.pay_seg`.
+  signing_input = _jwt_slice token 0 dot2
+  sig_expected = hmac_sha256 secret signing_input
+  if sig_expected == 0
+    return (JWT_ERR_BAD_SIG)
+  end
+  if (ct_eq sig_expected sig_actual) == 0
+    return (JWT_ERR_BAD_SIG)
+  end
+
+  # 5. Parse verified payload JSON object and enforce `exp` and `nbf` time claims.
+  pay_doc = json_parse (bytes_ptr pay_raw) (bytes_len pay_raw)
+  if (json_ok pay_doc) == 0
+    return (JWT_ERR_BAD_JSON)
+  end
+  pay_root = json_root pay_doc
+  if (json_kind pay_doc pay_root) != (JSON_OBJ)
+    return (JWT_ERR_BAD_JSON)
+  end
+
+  exp_nid = json_get pay_doc pay_root "exp" 3
+  if exp_nid >= 0
+    if (_jwt_num_is_i64 pay_doc exp_nid) == 0
+      return (JWT_ERR_BAD_JSON)
+    end
+    exp_val = json_as_i64 pay_doc exp_nid 0
+    if exp_val <= now_unix
+      return (JWT_ERR_EXPIRED)
+    end
+  end
+
+  nbf_nid = json_get pay_doc pay_root "nbf" 3
+  if nbf_nid >= 0
+    if (_jwt_num_is_i64 pay_doc nbf_nid) == 0
+      return (JWT_ERR_BAD_JSON)
+    end
+    nbf_val = json_as_i64 pay_doc nbf_nid 0
+    if nbf_val > now_unix
+      return (JWT_ERR_NOT_BEFORE)
+    end
+  end
+
+  if out_payload != 0
+    bytes_push out_payload (bytes_ptr pay_raw) (bytes_len pay_raw)
+  end
+  return (JWT_OK)
+
+# =============================================================================
+# 4. Inline Unit & RFC / Security Test Suite
+# =============================================================================
+
+test jwt_sign_and_verify_roundtrip
+  payload = bytes_new 64
+  bytes_push payload "{\"sub\":\"alice\",\"role\":\"admin\",\"nbf\":1700000000,\"exp\":1700003600}" 64
+  secret = bytes_new 32
+  bytes_push secret "ultra-super-secret-hs256-key!" 29
+
+  tok = jwt_sign_hs256 payload secret
+  assert (tok != 0)
+  assert ((bytes_len tok) > 60)
+
+  out = bytes_new 64
+  assert_eq (jwt_verify_hs256 tok secret 1700000100 out) (JWT_OK)
+  assert_eq (bytes_len out) 64
+  assert_eq (ct_eq out payload) 1
+
+  # Null `out_payload` still verifies cleanly
+  assert_eq (jwt_verify_hs256 tok secret 1700000100 0) (JWT_OK)
+end
+
+test jwt_official_jwt_io_hs256_vector
+  # Official RFC 7519 / jwt.io HS256 vector
+  payload = bytes_new 64
+  bytes_push payload "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}" 55
+  secret = bytes_new 32
+  bytes_push secret "your-256-bit-secret" 19
+
+  tok = jwt_sign_hs256 payload secret
+  assert (str_eq (bytes_ptr tok) (bytes_len tok) "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+
+  out = bytes_new 64
+  assert_eq (jwt_verify_hs256 tok secret 1700000000 out) (JWT_OK)
+  assert (str_eq (bytes_ptr out) (bytes_len out) "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}")
+end
+
+test jwt_official_rfc7515_appendix_a1_vector
+  # Official RFC 7515 Appendix A.1 HS256 vector (header has whitespace + `typ` before `alg`,
+  # payload has `exp`: 1300819380).
+  key_b64 = bytes_new 96
+  bytes_push key_b64 "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow" 86
+  secret = bytes_new 64
+  assert_eq (b64url_decode key_b64 secret) 0
+
+  tok = bytes_new 256
+  bytes_push tok "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" 179
+
+  out = bytes_new 128
+  # Valid 1 second before `exp` (1300819380)
+  assert_eq (jwt_verify_hs256 tok secret 1300819379 out) (JWT_OK)
+  doc = json_parse (bytes_ptr out) (bytes_len out)
+  assert_eq (json_ok doc) 1
+  r = json_root doc
+  iss_buf = bytes_new 16
+  assert_eq (json_as_str doc (json_get doc r "iss" 3) iss_buf) 1
+  assert (str_eq (bytes_ptr iss_buf) (bytes_len iss_buf) "joe")
+
+  # Expired at exact `exp` boundary (1300819380 <= 1300819380)
+  assert_eq (jwt_verify_hs256 tok secret 1300819380 out) (JWT_ERR_EXPIRED)
+  assert_eq (bytes_len out) 0
+end
+
+test jwt_rejects_wrong_secret
+  payload = bytes_new 32
+  bytes_push payload "{\"sub\":\"bob\"}" 13
+  good_sec = bytes_new 32; bytes_push good_sec "correct-secret-key" 18
+  bad_sec = bytes_new 32; bytes_push bad_sec "correct-secret-kez" 18
+  empty_sec = bytes_new 0
+
+  tok = jwt_sign_hs256 payload good_sec
+  out = bytes_new 32
+  bytes_push out "stale" 5
+
+  assert_eq (jwt_verify_hs256 tok bad_sec 1000 out) (JWT_ERR_BAD_SIG)
+  assert_eq (bytes_len out) 0
+  assert_eq (jwt_verify_hs256 tok empty_sec 1000 out) (JWT_ERR_BAD_SIG)
+  assert_eq (bytes_len out) 0
+end
+
+test jwt_rejects_one_bit_payload_and_signature_tamper
+  payload = bytes_new 64
+  bytes_push payload "{\"sub\":\"user-42\",\"admin\":false}" 31
+  secret = bytes_new 32
+  bytes_push secret "tamper-test-secret" 18
+
+  tok:bytes = jwt_sign_hs256 payload secret
+  out = bytes_new 64
+  assert_eq (jwt_verify_hs256 tok secret 1000 out) (JWT_OK)
+
+  # Locate the two dots
+  d1 = -1
+  d2 = -1
+  n = bytes_len tok
+  for i in 0..n
+    if tok[i] == '.'
+      if d1 < 0
+        d1 = i
+      else
+        d2 = i
+      end
+    end
+  end
+
+  # Flip 1 bit in the Base64URL payload segment (keeps valid Base64URL char: 'A' <-> 'B')
+  tampered_pay = bytes_new n
+  bytes_push tampered_pay (bytes_ptr tok) n
+  idx_p = d1 + 2
+  ch_p = tampered_pay[idx_p]
+  tampered_pay[idx_p] = if ch_p == 'A' then 'B' else 'A' end
+  assert_eq (jwt_verify_hs256 tampered_pay secret 1000 out) (JWT_ERR_BAD_SIG)
+  assert_eq (bytes_len out) 0
+
+  # Flip 1 bit in the Base64URL signature segment (keeps valid canonical Base64URL)
+  tampered_sig = bytes_new n
+  bytes_push tampered_sig (bytes_ptr tok) n
+  idx_s = d2 + 2
+  ch_s = tampered_sig[idx_s]
+  tampered_sig[idx_s] = if ch_s == 'A' then 'B' else 'A' end
+  assert_eq (jwt_verify_hs256 tampered_sig secret 1000 out) (JWT_ERR_BAD_SIG)
+  assert_eq (bytes_len out) 0
+end
+
+test jwt_rejects_alg_none_and_algorithm_confusion_attacks
+  secret = bytes_new 32
+  bytes_push secret "hmac-key-256" 12
+  pay = bytes_new 32
+  bytes_push pay "{\"sub\":\"admin\"}" 15
+  pay_b64 = b64url_encode pay
+  out = bytes_new 32
+
+  # Attack 1: Classic `"alg":"none"` with empty signature (`hdr.pay.`)
+  h_none = bytes_new 32; bytes_push h_none "{\"alg\":\"none\",\"typ\":\"JWT\"}" 26
+  h_none_b64 = b64url_encode h_none
+  t_none_empty = bytes_new 128
+  bytes_push t_none_empty (bytes_ptr h_none_b64) (bytes_len h_none_b64)
+  bytes_push_u8 t_none_empty '.'
+  bytes_push t_none_empty (bytes_ptr pay_b64) (bytes_len pay_b64)
+  bytes_push_u8 t_none_empty '.'
+  assert_eq (jwt_verify_hs256 t_none_empty secret 1000 out) (JWT_ERR_BAD_ALG)
+  assert_eq (bytes_len out) 0
+
+  # Attack 2: `"alg":"none"` WITH a real HMAC-SHA256 signature attached
+  si_none = _jwt_slice t_none_empty 0 ((bytes_len t_none_empty) - 1)
+  sig_none = b64url_encode (hmac_sha256 secret si_none)
+  t_none_signed = bytes_new 256
+  bytes_push t_none_signed (bytes_ptr t_none_empty) (bytes_len t_none_empty)
+  bytes_push t_none_signed (bytes_ptr sig_none) (bytes_len sig_none)
+  assert_eq (jwt_verify_hs256 t_none_signed secret 1000 out) (JWT_ERR_BAD_ALG)
+  assert_eq (bytes_len out) 0
+
+  # Attack 3: Mixed-case `"alg":"None"`
+  h_None = bytes_new 32; bytes_push h_None "{\"alg\":\"None\"}" 14
+  h_None_b64 = b64url_encode h_None
+  t_None = bytes_new 128
+  bytes_push t_None (bytes_ptr h_None_b64) (bytes_len h_None_b64)
+  bytes_push_u8 t_None '.'
+  bytes_push t_None (bytes_ptr pay_b64) (bytes_len pay_b64)
+  bytes_push_u8 t_None '.'
+  assert_eq (jwt_verify_hs256 t_None secret 1000 out) (JWT_ERR_BAD_ALG)
+
+  # Attack 4: Algorithm confusion `"alg":"RS256"` signed with HMAC secret
+  h_rs = bytes_new 32; bytes_push h_rs "{\"alg\":\"RS256\",\"typ\":\"JWT\"}" 27
+  h_rs_b64 = b64url_encode h_rs
+  si_rs = bytes_new 128
+  bytes_push si_rs (bytes_ptr h_rs_b64) (bytes_len h_rs_b64)
+  bytes_push_u8 si_rs '.'
+  bytes_push si_rs (bytes_ptr pay_b64) (bytes_len pay_b64)
+  sig_rs = b64url_encode (hmac_sha256 secret si_rs)
+  t_rs = bytes_new 256
+  bytes_push t_rs (bytes_ptr si_rs) (bytes_len si_rs)
+  bytes_push_u8 t_rs '.'
+  bytes_push t_rs (bytes_ptr sig_rs) (bytes_len sig_rs)
+  assert_eq (jwt_verify_hs256 t_rs secret 1000 out) (JWT_ERR_BAD_ALG)
+
+  # Attack 5: Missing `"alg"` field
+  h_missing = bytes_new 16; bytes_push h_missing "{\"typ\":\"JWT\"}" 13
+  h_m_b64 = b64url_encode h_missing
+  t_m = bytes_new 128
+  bytes_push t_m (bytes_ptr h_m_b64) (bytes_len h_m_b64)
+  bytes_push_u8 t_m '.'
+  bytes_push t_m (bytes_ptr pay_b64) (bytes_len pay_b64)
+  bytes_push_u8 t_m '.'
+  assert_eq (jwt_verify_hs256 t_m secret 1000 out) (JWT_ERR_BAD_ALG)
+end
+
+test jwt_rejects_expired_exp_and_future_nbf
+  secret = bytes_new 16
+  bytes_push secret "time-claims-key" 15
+  out = bytes_new 64
+
+  # Combined `nbf` = 1000 and `exp` = 2000
+  pay = bytes_new 64
+  bytes_push pay "{\"sub\":\"u1\",\"nbf\":1000,\"exp\":2000}" 34
+  tok = jwt_sign_hs256 pay secret
+
+  # Before `nbf` (`nbf > now`) -> JWT_ERR_NOT_BEFORE
+  assert_eq (jwt_verify_hs256 tok secret 999 out) (JWT_ERR_NOT_BEFORE)
+  assert_eq (bytes_len out) 0
+
+  # Exact `nbf` boundary (`nbf == now`) -> OK
+  assert_eq (jwt_verify_hs256 tok secret 1000 out) (JWT_OK)
+  assert_eq (bytes_len out) 34
+
+  # Strictly inside [nbf, exp) -> OK
+  assert_eq (jwt_verify_hs256 tok secret 1999 out) (JWT_OK)
+  assert_eq (bytes_len out) 34
+
+  # Exact `exp` boundary (`exp <= now`) -> JWT_ERR_EXPIRED
+  assert_eq (jwt_verify_hs256 tok secret 2000 out) (JWT_ERR_EXPIRED)
+  assert_eq (bytes_len out) 0
+
+  # After `exp` -> JWT_ERR_EXPIRED
+  assert_eq (jwt_verify_hs256 tok secret 2500 out) (JWT_ERR_EXPIRED)
+  assert_eq (bytes_len out) 0
+end
+
+test jwt_rejects_malformed_framing_bad_b64_and_bad_json
+  secret = bytes_new 16
+  bytes_push secret "framing-secret" 14
+  out = bytes_new 64
+
+  # Null args
+  assert_eq (jwt_verify_hs256 0 secret 0 out) (JWT_ERR_MALFORMED)
+  assert_eq (jwt_sign_hs256 0 secret) 0
+
+  # Bad dot framing: 0 dots, 1 dot, 3 dots, empty header, empty payload
+  m0 = bytes_new 16; bytes_push m0 "nodots" 6
+  m1 = bytes_new 16; bytes_push m1 "one.dot" 7
+  m3 = bytes_new 16; bytes_push m3 "a.b.c.d" 7
+  mh = bytes_new 16; bytes_push mh ".b.c" 4
+  mp = bytes_new 16; bytes_push mp "a..c" 4
+  assert_eq (jwt_verify_hs256 m0 secret 0 out) (JWT_ERR_MALFORMED)
+  assert_eq (jwt_verify_hs256 m1 secret 0 out) (JWT_ERR_MALFORMED)
+  assert_eq (jwt_verify_hs256 m3 secret 0 out) (JWT_ERR_MALFORMED)
+  assert_eq (jwt_verify_hs256 mh secret 0 out) (JWT_ERR_MALFORMED)
+  assert_eq (jwt_verify_hs256 mp secret 0 out) (JWT_ERR_MALFORMED)
+
+  # Invalid Base64URL characters ('+', '!') and '=' padding
+  b_inv = bytes_new 32; bytes_push b_inv "!!!.eyJhIjoxfQ.AAAA" 19
+  assert_eq (jwt_verify_hs256 b_inv secret 0 out) (JWT_ERR_BAD_B64)
+  b_pad = bytes_new 64; bytes_push b_pad "eyJhbGciOiJIUzI1NiJ9==.eyJhIjoxfQ.AAAA" 38
+  assert_eq (jwt_verify_hs256 b_pad secret 0 out) (JWT_ERR_BAD_B64)
+
+  # Non-JSON header
+  not_json = bytes_new 16; bytes_push not_json "not-json" 8
+  nj_b64 = b64url_encode not_json
+  t_nj = bytes_new 64
+  bytes_push t_nj (bytes_ptr nj_b64) (bytes_len nj_b64)
+  bytes_push t_nj ".eyJhIjoxfQ.AAAA" 16
+  assert_eq (jwt_verify_hs256 t_nj secret 0 out) (JWT_ERR_BAD_JSON)
+
+  # Signed token whose payload is non-object JSON or has string `exp`
+  arr_pay = bytes_new 16; bytes_push arr_pay "[1,2,3]" 7
+  t_arr = jwt_sign_hs256 arr_pay secret
+  assert_eq (jwt_verify_hs256 t_arr secret 1000 out) (JWT_ERR_BAD_JSON)
+
+  bad_exp = bytes_new 32; bytes_push bad_exp "{\"exp\":\"never\"}" 15
+  t_be = jwt_sign_hs256 bad_exp secret
+  assert_eq (jwt_verify_hs256 t_be secret 1000 out) (JWT_ERR_BAD_JSON)
+
+  float_exp = bytes_new 32; bytes_push float_exp "{\"exp\":1000.5}" 14
+  t_fe = jwt_sign_hs256 float_exp secret
+  assert_eq (jwt_verify_hs256 t_fe secret 500 out) (JWT_ERR_BAD_JSON)
+end

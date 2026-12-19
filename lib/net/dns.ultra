@@ -1,0 +1,1143 @@
+# UltraLang Pure Standard Library: lib/net/dns
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero external deps).
+# RFC 1035 DNS wire protocol encoder, header parser, anti-loop compression-safe
+# domain name decoder, and A / AAAA / CNAME / NS / PTR / MX / TXT answer parser.
+
+const _DNS_HEX_LOWER = [
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+]
+
+# =============================================================================
+# 1. Public RFC 1035 Constants & Error Codes
+# =============================================================================
+
+io DNS_HEADER_LEN () -> i64
+  return 12
+
+io DNS_MAX_LABEL_LEN () -> i64
+  return 63
+
+io DNS_MAX_NAME_LEN () -> i64
+  return 253
+
+io DNS_MAX_WIRE_NAME () -> i64
+  return 255
+
+io DNS_MAX_JUMPS () -> i64
+  return 16
+
+io DNS_TYPE_A () -> i64
+  return 1
+
+io DNS_TYPE_NS () -> i64
+  return 2
+
+io DNS_TYPE_CNAME () -> i64
+  return 5
+
+io DNS_TYPE_SOA () -> i64
+  return 6
+
+io DNS_TYPE_PTR () -> i64
+  return 12
+
+io DNS_TYPE_MX () -> i64
+  return 15
+
+io DNS_TYPE_TXT () -> i64
+  return 16
+
+io DNS_TYPE_AAAA () -> i64
+  return 28
+
+io DNS_TYPE_SRV () -> i64
+  return 33
+
+io DNS_TYPE_ANY () -> i64
+  return 255
+
+io DNS_CLASS_IN () -> i64
+  return 1
+
+io DNS_FLAG_QR () -> i64
+  return 0x8000
+
+io DNS_FLAG_AA () -> i64
+  return 0x0400
+
+io DNS_FLAG_TC () -> i64
+  return 0x0200
+
+io DNS_FLAG_RD () -> i64
+  return 0x0100
+
+io DNS_FLAG_RA () -> i64
+  return 0x0080
+
+io DNS_RCODE_OK () -> i64
+  return 0
+
+io DNS_RCODE_FORMERR () -> i64
+  return 1
+
+io DNS_RCODE_SERVFAIL () -> i64
+  return 2
+
+io DNS_RCODE_NXDOMAIN () -> i64
+  return 3
+
+io DNS_RCODE_NOTIMP () -> i64
+  return 4
+
+io DNS_RCODE_REFUSED () -> i64
+  return 5
+
+io DNS_ERR_TRUNCATED () -> i64
+  return -1
+
+io DNS_ERR_BAD_NAME () -> i64
+  return -2
+
+io DNS_ERR_LOOP () -> i64
+  return -3
+
+io DNS_ERR_BAD_RDATA () -> i64
+  return -4
+
+io DNS_ERR_INVALID () -> i64
+  return -5
+
+# =============================================================================
+# 2. Data Structures (`DnsHeader`, `DnsRecord`)
+# =============================================================================
+
+struct DnsHeader
+  id:i64
+  flags:i64
+  qr:i64
+  opcode:i64
+  aa:i64
+  tc:i64
+  rd:i64
+  ra:i64
+  rcode:i64
+  qdcount:i64
+  ancount:i64
+  nscount:i64
+  arcount:i64
+end
+
+struct DnsRecord
+  name:i64
+  rtype:i64
+  rclass:i64
+  ttl:i64
+  rdlength:i64
+  mx_pref:i64
+  rdata:i64
+end
+
+io dns_header_new () -> DnsHeader
+  h = alloc DnsHeader
+  h.id = 0
+  h.flags = 0
+  h.qr = 0
+  h.opcode = 0
+  h.aa = 0
+  h.tc = 0
+  h.rd = 0
+  h.ra = 0
+  h.rcode = 0
+  h.qdcount = 0
+  h.ancount = 0
+  h.nscount = 0
+  h.arcount = 0
+  return h
+
+io dns_record_new () -> DnsRecord
+  rec = alloc DnsRecord
+  rec.name = bytes_new 64
+  rec.rtype = 0
+  rec.rclass = 0
+  rec.ttl = 0
+  rec.rdlength = 0
+  rec.mx_pref = 0
+  rec.rdata = bytes_new 64
+  return rec
+
+io dns_record_name (rec:DnsRecord) -> bytes
+  if rec == 0
+    return 0
+  end
+  nm:bytes = rec.name
+  return nm
+
+io dns_record_rdata (rec:DnsRecord) -> bytes
+  if rec == 0
+    return 0
+  end
+  rd:bytes = rec.rdata
+  return rd
+
+# =============================================================================
+# 3. File-Private Wire Helpers
+# =============================================================================
+
+io _push_be16 (out:bytes, v:i64) -> i64
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out (v & 255)
+  return 2
+
+io _read_be16 (pkt:bytes, off:i64) -> i64
+  return (pkt[off] << 8) | pkt[off + 1]
+
+io _read_be32 (pkt:bytes, off:i64) -> i64
+  b0 = pkt[off]
+  b1 = pkt[off + 1]
+  b2 = pkt[off + 2]
+  b3 = pkt[off + 3]
+  return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+
+io _vec_contains (v:vec, target:i64) -> i64
+  n = vec_len v
+  for i in 0..n
+    if (vec_get v i) == target
+      return 1
+    end
+  end
+  return 0
+
+# =============================================================================
+# 4. RFC 1035 Domain Name Wire Encoder & Query Builder
+# =============================================================================
+
+# Encodes a human-readable domain name (`qname`) in RFC 1035 wire label format
+# into `out` (appends wire bytes without clearing `out`).
+# Rejects labels > 63 bytes, names > 253 bytes, leading/double dots, and NUL bytes.
+# Returns encoded wire byte count (> 0), or negative `DNS_ERR_*` on failure.
+io dns_encode_name (qname:bytes, out:bytes) -> i64
+  if qname == 0 || out == 0
+    return (DNS_ERR_INVALID)
+  end
+  n = bytes_len qname
+  if n == 0
+    bytes_push_u8 out 0
+    return 1
+  end
+  if n == 1 && qname[0] == '.'
+    bytes_push_u8 out 0
+    return 1
+  end
+
+  # Strip single optional trailing dot (FQDN form `example.com.`).
+  eff_len = n
+  if qname[eff_len - 1] == '.'
+    eff_len -= 1
+  end
+  if eff_len <= 0 || eff_len > (DNS_MAX_NAME_LEN)
+    return (DNS_ERR_BAD_NAME)
+  end
+  if qname[0] == '.'
+    return (DNS_ERR_BAD_NAME)
+  end
+
+  # Pass 1: validate every label before writing any bytes to `out`.
+  wire_total = 0
+  pos = 0
+  while pos < eff_len
+    lbl_start = pos
+    while pos < eff_len && qname[pos] != '.'
+      c = qname[pos]
+      if c == 0
+        return (DNS_ERR_BAD_NAME)
+      end
+      pos += 1
+    end
+    lbl_len = pos - lbl_start
+    if lbl_len <= 0 || lbl_len > (DNS_MAX_LABEL_LEN)
+      return (DNS_ERR_BAD_NAME)
+    end
+    wire_total += 1 + lbl_len
+    if wire_total + 1 > (DNS_MAX_WIRE_NAME)
+      return (DNS_ERR_BAD_NAME)
+    end
+    if pos < eff_len
+      # Trailing empty label (e.g. `a..`) caught if pos + 1 >= eff_len
+      if pos + 1 >= eff_len
+        return (DNS_ERR_BAD_NAME)
+      end
+      pos += 1
+    end
+  end
+
+  # Pass 2: emit validated length-prefixed labels + root 0x00.
+  pos = 0
+  while pos < eff_len
+    lbl_start = pos
+    while pos < eff_len && qname[pos] != '.'
+      pos += 1
+    end
+    lbl_len = pos - lbl_start
+    bytes_push_u8 out lbl_len
+    bytes_push out ((bytes_ptr qname) + lbl_start) lbl_len
+    if pos < eff_len
+      pos += 1
+    end
+  end
+  bytes_push_u8 out 0
+  return wire_total + 1
+
+# Builds a complete RFC 1035 standard recursive DNS query (`RD=1`, `QDCOUNT=1`,
+# `QCLASS=IN`) for `qname` and `qtype`.
+# Rejects labels > 63 B, names > 253 B, malformed names, or invalid `qtype` (returns 0).
+io dns_build_query (txid:i64, qname:bytes, qtype:i64) -> bytes
+  if qname == 0 || qtype <= 0 || qtype > 65535
+    return 0
+  end
+  out = bytes_new 64
+  # 12-byte RFC 1035 header: ID, Flags (0x0100 = RD), QDCOUNT=1, AN/NS/AR=0.
+  _push_be16 out (txid & 65535)
+  _push_be16 out (DNS_FLAG_RD)
+  _push_be16 out 1
+  _push_be16 out 0
+  _push_be16 out 0
+  _push_be16 out 0
+
+  enc = dns_encode_name qname out
+  if enc < 0
+    return 0
+  end
+  _push_be16 out qtype
+  _push_be16 out (DNS_CLASS_IN)
+  return out
+
+# =============================================================================
+# 5. RFC 1035 Header Parser & Anti-Loop Compressed Name Decoder
+# =============================================================================
+
+# Parses the 12-byte RFC 1035 DNS header from `pkt` into `out_hdr`.
+# Returns 12 on success, or negative `DNS_ERR_*` on truncated/invalid input.
+io dns_parse_header (pkt:bytes, out_hdr:DnsHeader) -> i64
+  if pkt == 0 || out_hdr == 0
+    return (DNS_ERR_INVALID)
+  end
+  if (bytes_len pkt) < (DNS_HEADER_LEN)
+    return (DNS_ERR_TRUNCATED)
+  end
+  id = _read_be16 pkt 0
+  flags = _read_be16 pkt 2
+  out_hdr.id = id
+  out_hdr.flags = flags
+  out_hdr.qr = (flags >> 15) & 1
+  out_hdr.opcode = (flags >> 11) & 15
+  out_hdr.aa = (flags >> 10) & 1
+  out_hdr.tc = (flags >> 9) & 1
+  out_hdr.rd = (flags >> 8) & 1
+  out_hdr.ra = (flags >> 7) & 1
+  out_hdr.rcode = flags & 15
+  out_hdr.qdcount = _read_be16 pkt 4
+  out_hdr.ancount = _read_be16 pkt 6
+  out_hdr.nscount = _read_be16 pkt 8
+  out_hdr.arcount = _read_be16 pkt 10
+  return (DNS_HEADER_LEN)
+
+# Decodes an RFC 1035 wire domain name starting at `off` in `pkt` into `out_name`.
+# Supports full RFC 1035 §4.1.4 compression pointers (`0xC0..`) with:
+#   - Strict visited-pointer cycle detection (immediate `DNS_ERR_LOOP` on any cycle)
+#   - Strict jump budget (`DNS_MAX_JUMPS = 16`)
+#   - Strict out-of-bounds rejection (`DNS_ERR_TRUNCATED`)
+#   - Strict wire-length (`<= 255 B`) and label-length (`<= 63 B`) enforcement
+#   - Rejection of reserved label tags (`0x40..0xBF`)
+# Returns the next byte offset immediately after the wire name in `pkt`, or `< 0` on error.
+io dns_decode_name (pkt:bytes, off:i64, out_name:bytes) -> i64
+  if pkt == 0 || out_name == 0
+    return (DNS_ERR_INVALID)
+  end
+  bytes_clear out_name
+  pkt_len = bytes_len pkt
+  if off < 0 || off >= pkt_len
+    return (DNS_ERR_TRUNCATED)
+  end
+
+  cur = off
+  next_off = -1
+  jumped = 0
+  jumps = 0
+  steps = 0
+  wire_len = 0
+  visited = vec_new 16
+
+  while 1 == 1
+    if cur < 0 || cur >= pkt_len
+      bytes_clear out_name
+      return (DNS_ERR_TRUNCATED)
+    end
+    steps += 1
+    if steps > 128
+      bytes_clear out_name
+      return (DNS_ERR_LOOP)
+    end
+
+    tag = pkt[cur]
+    if tag == 0
+      # Root terminator
+      wire_len += 1
+      if wire_len > (DNS_MAX_WIRE_NAME)
+        bytes_clear out_name
+        return (DNS_ERR_BAD_NAME)
+      end
+      if jumped == 0
+        next_off = cur + 1
+      end
+      return next_off
+    end
+
+    hi_bits = tag & 0xC0
+    if hi_bits == 0xC0
+      # Compression pointer: 2 bytes `(tag & 0x3F) << 8 | pkt[cur + 1]`
+      if cur + 1 >= pkt_len
+        bytes_clear out_name
+        return (DNS_ERR_TRUNCATED)
+      end
+      ptr_off = ((tag & 0x3F) << 8) | pkt[cur + 1]
+      if ptr_off >= pkt_len
+        bytes_clear out_name
+        return (DNS_ERR_TRUNCATED)
+      end
+      # Direct self-loop or revisit of an already-traversed compression pointer -> loop bomb!
+      if ptr_off == cur || (_vec_contains visited cur) != 0
+        bytes_clear out_name
+        return (DNS_ERR_LOOP)
+      end
+      jumps += 1
+      if jumps > (DNS_MAX_JUMPS)
+        bytes_clear out_name
+        return (DNS_ERR_LOOP)
+      end
+      vec_push visited cur
+      if jumped == 0
+        next_off = cur + 2
+        jumped = 1
+      end
+      cur = ptr_off
+    elif hi_bits != 0
+      # Reserved label types (`0x40..0xBF`) are forbidden by RFC 1035.
+      bytes_clear out_name
+      return (DNS_ERR_BAD_NAME)
+    else
+      # Standard label: `1 <= tag <= 63`
+      llen = tag
+      if cur + 1 + llen > pkt_len
+        bytes_clear out_name
+        return (DNS_ERR_TRUNCATED)
+      end
+      wire_len += 1 + llen
+      # Leave room for final root zero byte (`wire_len + 1 <= 255`)
+      if wire_len + 1 > (DNS_MAX_WIRE_NAME)
+        bytes_clear out_name
+        return (DNS_ERR_BAD_NAME)
+      end
+      if (bytes_len out_name) > 0
+        bytes_push_u8 out_name '.'
+      end
+      bytes_push out_name ((bytes_ptr pkt) + cur + 1) llen
+      cur += 1 + llen
+    end
+  end
+  return (DNS_ERR_LOOP)
+
+# =============================================================================
+# 6. RFC 1035 Answer Section Parser (A, AAAA, CNAME, NS, PTR, MX, TXT)
+# =============================================================================
+
+# Parses the question section and all `ANCOUNT` answer resource records from `pkt`
+# into `out_records` (a `vec` of `DnsRecord` structs).
+# Clears `out_records` first. Returns parsed answer count (`>= 0`) or `< 0` on error.
+io dns_parse_answers (pkt:bytes, out_records:vec) -> i64
+  if pkt == 0 || out_records == 0
+    return (DNS_ERR_INVALID)
+  end
+  vec_clear out_records
+  pkt_len = bytes_len pkt
+
+  hdr:DnsHeader = dns_header_new
+  off = dns_parse_header pkt hdr
+  if off < 0
+    return off
+  end
+
+  # Skip all QDCOUNT questions (validating every QNAME & QTYPE/QCLASS).
+  qname_tmp = bytes_new 64
+  qd = hdr.qdcount
+  for qi in 0..qd
+    next_q = dns_decode_name pkt off qname_tmp
+    if next_q < 0
+      vec_clear out_records
+      return next_q
+    end
+    off = next_q
+    if off + 4 > pkt_len
+      vec_clear out_records
+      return (DNS_ERR_TRUNCATED)
+    end
+    off += 4
+  end
+
+  # Parse all ANCOUNT answer records.
+  an = hdr.ancount
+  for ai in 0..an
+    rec:DnsRecord = dns_record_new
+    nm:bytes = rec.name
+    rd:bytes = rec.rdata
+
+    next_a = dns_decode_name pkt off nm
+    if next_a < 0
+      vec_clear out_records
+      return next_a
+    end
+    off = next_a
+    if off + 10 > pkt_len
+      vec_clear out_records
+      return (DNS_ERR_TRUNCATED)
+    end
+
+    rtype = _read_be16 pkt off
+    rclass = _read_be16 pkt (off + 2)
+    ttl = _read_be32 pkt (off + 4)
+    rdlength = _read_be16 pkt (off + 8)
+    off += 10
+
+    if off + rdlength > pkt_len
+      vec_clear out_records
+      return (DNS_ERR_TRUNCATED)
+    end
+
+    rdata_start = off
+    rdata_end = off + rdlength
+    rec.rtype = rtype
+    rec.rclass = rclass
+    rec.ttl = ttl
+    rec.rdlength = rdlength
+    rec.mx_pref = 0
+
+    if rtype == (DNS_TYPE_A)
+      if rdlength != 4
+        vec_clear out_records
+        return (DNS_ERR_BAD_RDATA)
+      end
+      bytes_push rd ((bytes_ptr pkt) + rdata_start) 4
+    elif rtype == (DNS_TYPE_AAAA)
+      if rdlength != 16
+        vec_clear out_records
+        return (DNS_ERR_BAD_RDATA)
+      end
+      bytes_push rd ((bytes_ptr pkt) + rdata_start) 16
+    elif rtype == (DNS_TYPE_CNAME) || rtype == (DNS_TYPE_NS) || rtype == (DNS_TYPE_PTR)
+      end_nm = dns_decode_name pkt rdata_start rd
+      if end_nm < 0
+        vec_clear out_records
+        return end_nm
+      end
+      if end_nm != rdata_end
+        vec_clear out_records
+        return (DNS_ERR_BAD_RDATA)
+      end
+    elif rtype == (DNS_TYPE_MX)
+      if rdlength < 3
+        vec_clear out_records
+        return (DNS_ERR_BAD_RDATA)
+      end
+      rec.mx_pref = _read_be16 pkt rdata_start
+      end_mx = dns_decode_name pkt (rdata_start + 2) rd
+      if end_mx < 0
+        vec_clear out_records
+        return end_mx
+      end
+      if end_mx != rdata_end
+        vec_clear out_records
+        return (DNS_ERR_BAD_RDATA)
+      end
+    elif rtype == (DNS_TYPE_TXT)
+      if rdlength < 1
+        vec_clear out_records
+        return (DNS_ERR_BAD_RDATA)
+      end
+      pos = rdata_start
+      while pos < rdata_end
+        slen = pkt[pos]
+        pos += 1
+        if pos + slen > rdata_end
+          vec_clear out_records
+          return (DNS_ERR_BAD_RDATA)
+        end
+        if slen > 0
+          bytes_push rd ((bytes_ptr pkt) + pos) slen
+        end
+        pos += slen
+      end
+    else
+      if rdlength > 0
+        bytes_push rd ((bytes_ptr pkt) + rdata_start) rdlength
+      end
+    end
+
+    off = rdata_end
+    vec_push out_records rec
+  end
+
+  return vec_len out_records
+
+# =============================================================================
+# 7. IPv4 & IPv6 RDATA Formatters
+# =============================================================================
+
+# Formats a 4-byte IPv4 `rdata` into dotted-decimal ASCII in `out`.
+# Returns 1 on success, 0 on invalid input.
+io dns_format_ipv4 (rdata:bytes, out:bytes) -> i64
+  if rdata == 0 || out == 0 || (bytes_len rdata) != 4
+    return 0
+  end
+  bytes_clear out
+  for i in 0..4
+    if i > 0
+      bytes_push_u8 out '.'
+    end
+    bytes_push_i64 out rdata[i]
+  end
+  return 1
+
+# Formats a 16-byte IPv6 `rdata` into canonical 8-group 4-hex-digit colon notation in `out`.
+# Returns 1 on success, 0 on invalid input.
+io dns_format_ipv6 (rdata:bytes, out:bytes) -> i64
+  if rdata == 0 || out == 0 || (bytes_len rdata) != 16
+    return 0
+  end
+  bytes_clear out
+  for g in 0..8
+    if g > 0
+      bytes_push_u8 out ':'
+    end
+    hi = rdata[g * 2]
+    lo = rdata[g * 2 + 1]
+    bytes_push_u8 out (const_get _DNS_HEX_LOWER ((hi >> 4) & 15))
+    bytes_push_u8 out (const_get _DNS_HEX_LOWER (hi & 15))
+    bytes_push_u8 out (const_get _DNS_HEX_LOWER ((lo >> 4) & 15))
+    bytes_push_u8 out (const_get _DNS_HEX_LOWER (lo & 15))
+  end
+  return 1
+
+# =============================================================================
+# 8. Inline RFC 1035 Unit & Security Tests (10 Tests)
+# =============================================================================
+
+test dns_query_build_and_roundtrip
+  qn = bytes_new 32
+  bytes_push qn "example.com" 11
+  pkt:bytes = dns_build_query 0x1234 qn (DNS_TYPE_A)
+  assert (pkt != 0)
+  # 12 header + (1+7+1+3+1 = 13) qname + 4 qtype/qclass = 29 bytes
+  assert_eq (bytes_len pkt) 29
+
+  hdr:DnsHeader = dns_header_new
+  assert_eq (dns_parse_header pkt hdr) 12
+  assert_eq hdr.id 0x1234
+  assert_eq hdr.qr 0
+  assert_eq hdr.opcode 0
+  assert_eq hdr.rd 1
+  assert_eq hdr.qdcount 1
+  assert_eq hdr.ancount 0
+  assert_eq hdr.nscount 0
+  assert_eq hdr.arcount 0
+
+  decoded = bytes_new 32
+  nxt = dns_decode_name pkt 12 decoded
+  assert_eq nxt 25
+  assert (str_eq (bytes_ptr decoded) (bytes_len decoded) "example.com")
+  # QTYPE = A (1), QCLASS = IN (1)
+  assert_eq pkt[25] 0
+  assert_eq pkt[26] 1
+  assert_eq pkt[27] 0
+  assert_eq pkt[28] 1
+
+  # Trailing-dot FQDN produces identical wire name
+  qn_fqdn = bytes_new 32
+  bytes_push qn_fqdn "example.com." 12
+  pkt2:bytes = dns_build_query 0x1234 qn_fqdn (DNS_TYPE_A)
+  assert_eq (bytes_len pkt2) 29
+  for i in 0..29
+    assert_eq pkt[i] pkt2[i]
+  end
+
+  # Root query `.` encodes single 0x00 byte
+  root = bytes_new 4
+  bytes_push root "." 1
+  rpkt:bytes = dns_build_query 0x0042 root (DNS_TYPE_NS)
+  assert_eq (bytes_len rpkt) 17
+  assert_eq rpkt[12] 0
+  assert_eq rpkt[14] 2
+end
+
+test dns_parse_real_a_response
+  # RFC 1035 captured A response: example.com -> 93.184.216.34 (TTL=86400)
+  pkt = bytes_new 64
+  # Header: ID=0x1234, Flags=0x8180 (QR=1,RD=1,RA=1), QD=1, AN=1, NS=0, AR=0
+  _push_be16 pkt 0x1234
+  _push_be16 pkt 0x8180
+  _push_be16 pkt 1
+  _push_be16 pkt 1
+  _push_be16 pkt 0
+  _push_be16 pkt 0
+  # Question @ 12: 7 example 3 com 0, QTYPE=A(1), QCLASS=IN(1)
+  bytes_push_u8 pkt 7; bytes_push pkt "example" 7
+  bytes_push_u8 pkt 3; bytes_push pkt "com" 3
+  bytes_push_u8 pkt 0
+  _push_be16 pkt 1
+  _push_be16 pkt 1
+  # Answer: NAME ptr 0xC00C (-> offset 12), TYPE=A(1), CLASS=IN(1), TTL=86400, RDLEN=4, 93.184.216.34
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x0C
+  _push_be16 pkt 1
+  _push_be16 pkt 1
+  bytes_push_u8 pkt 0; bytes_push_u8 pkt 1; bytes_push_u8 pkt 0x51; bytes_push_u8 pkt 0x80
+  _push_be16 pkt 4
+  bytes_push_u8 pkt 93; bytes_push_u8 pkt 184; bytes_push_u8 pkt 216; bytes_push_u8 pkt 34
+
+  hdr:DnsHeader = dns_header_new
+  assert_eq (dns_parse_header pkt hdr) 12
+  assert_eq hdr.qr 1
+  assert_eq hdr.rd 1
+  assert_eq hdr.ra 1
+  assert_eq hdr.rcode 0
+  assert_eq hdr.ancount 1
+
+  recs = vec_new 4
+  cnt = dns_parse_answers pkt recs
+  assert_eq cnt 1
+  r:DnsRecord = vec_get recs 0
+  nm:bytes = dns_record_name r
+  rd:bytes = dns_record_rdata r
+  assert (str_eq (bytes_ptr nm) (bytes_len nm) "example.com")
+  assert_eq r.rtype (DNS_TYPE_A)
+  assert_eq r.rclass (DNS_CLASS_IN)
+  assert_eq r.ttl 86400
+  assert_eq (bytes_len rd) 4
+  assert_eq rd[0] 93
+  assert_eq rd[1] 184
+  assert_eq rd[2] 216
+  assert_eq rd[3] 34
+
+  ip_str = bytes_new 16
+  assert_eq (dns_format_ipv4 rd ip_str) 1
+  assert (str_eq (bytes_ptr ip_str) (bytes_len ip_str) "93.184.216.34")
+end
+
+test dns_parse_real_aaaa_response
+  # RFC 1035 AAAA response: example.com -> 2606:2800:0220:0001:0248:1893:25c8:1946
+  pkt = bytes_new 80
+  _push_be16 pkt 0xABCD
+  _push_be16 pkt 0x8180
+  _push_be16 pkt 1
+  _push_be16 pkt 1
+  _push_be16 pkt 0
+  _push_be16 pkt 0
+  bytes_push_u8 pkt 7; bytes_push pkt "example" 7
+  bytes_push_u8 pkt 3; bytes_push pkt "com" 3
+  bytes_push_u8 pkt 0
+  _push_be16 pkt 28
+  _push_be16 pkt 1
+  # Answer
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x0C
+  _push_be16 pkt 28
+  _push_be16 pkt 1
+  bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 0x0E; bytes_push_u8 pkt 0x10
+  _push_be16 pkt 16
+  bytes_push_u8 pkt 0x26; bytes_push_u8 pkt 0x06
+  bytes_push_u8 pkt 0x28; bytes_push_u8 pkt 0x00
+  bytes_push_u8 pkt 0x02; bytes_push_u8 pkt 0x20
+  bytes_push_u8 pkt 0x00; bytes_push_u8 pkt 0x01
+  bytes_push_u8 pkt 0x02; bytes_push_u8 pkt 0x48
+  bytes_push_u8 pkt 0x18; bytes_push_u8 pkt 0x93
+  bytes_push_u8 pkt 0x25; bytes_push_u8 pkt 0xC8
+  bytes_push_u8 pkt 0x19; bytes_push_u8 pkt 0x46
+
+  recs = vec_new 4
+  assert_eq (dns_parse_answers pkt recs) 1
+  r:DnsRecord = vec_get recs 0
+  rd:bytes = dns_record_rdata r
+  assert_eq r.rtype (DNS_TYPE_AAAA)
+  assert_eq r.ttl 3600
+  assert_eq (bytes_len rd) 16
+
+  v6 = bytes_new 40
+  assert_eq (dns_format_ipv6 rd v6) 1
+  assert (str_eq (bytes_ptr v6) (bytes_len v6) "2606:2800:0220:0001:0248:1893:25c8:1946")
+end
+
+test dns_parse_cname_ns_ptr_and_a_chain
+  # Multi-answer packet: CNAME + NS + PTR + A all exercising compression pointers!
+  pkt = bytes_new 160
+  _push_be16 pkt 0x55AA
+  _push_be16 pkt 0x8580
+  _push_be16 pkt 1
+  _push_be16 pkt 4
+  _push_be16 pkt 0
+  _push_be16 pkt 0
+  # Question @ 12: 3 www (@12), 7 example (@16), 3 com (@24), 0 (@28), QTYPE=A, QCLASS=IN
+  bytes_push_u8 pkt 3; bytes_push pkt "www" 3
+  bytes_push_u8 pkt 7; bytes_push pkt "example" 7
+  bytes_push_u8 pkt 3; bytes_push pkt "com" 3
+  bytes_push_u8 pkt 0
+  _push_be16 pkt 1
+  _push_be16 pkt 1
+
+  # Answer 1: CNAME www.example.com (0xC00C) -> example.com (0xC010)
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x0C
+  _push_be16 pkt (DNS_TYPE_CNAME)
+  _push_be16 pkt 1
+  bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 1; bytes_push_u8 pkt 0x2C
+  _push_be16 pkt 2
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x10
+
+  # Answer 2: NS example.com (0xC010) -> ns1.example.com ([3,"ns1", 0xC0, 0x10] = 6 B)
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x10
+  _push_be16 pkt (DNS_TYPE_NS)
+  _push_be16 pkt 1
+  bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 2; bytes_push_u8 pkt 0x58
+  _push_be16 pkt 6
+  bytes_push_u8 pkt 3; bytes_push pkt "ns1" 3
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x10
+
+  # Answer 3: PTR example.com (0xC010) -> host.example.com ([4,"host", 0xC0, 0x10] = 7 B)
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x10
+  _push_be16 pkt (DNS_TYPE_PTR)
+  _push_be16 pkt 1
+  bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 60
+  _push_be16 pkt 7
+  bytes_push_u8 pkt 4; bytes_push pkt "host" 4
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x10
+
+  # Answer 4: A example.com (0xC010) -> 1.1.1.1
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x10
+  _push_be16 pkt (DNS_TYPE_A)
+  _push_be16 pkt 1
+  bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 30
+  _push_be16 pkt 4
+  bytes_push_u8 pkt 1; bytes_push_u8 pkt 1; bytes_push_u8 pkt 1; bytes_push_u8 pkt 1
+
+  recs = vec_new 8
+  assert_eq (dns_parse_answers pkt recs) 4
+
+  r0:DnsRecord = vec_get recs 0
+  assert_eq r0.rtype (DNS_TYPE_CNAME)
+  assert_eq r0.ttl 300
+  n0:bytes = dns_record_name r0
+  d0:bytes = dns_record_rdata r0
+  assert (str_eq (bytes_ptr n0) (bytes_len n0) "www.example.com")
+  assert (str_eq (bytes_ptr d0) (bytes_len d0) "example.com")
+
+  r1:DnsRecord = vec_get recs 1
+  assert_eq r1.rtype (DNS_TYPE_NS)
+  d1:bytes = dns_record_rdata r1
+  assert (str_eq (bytes_ptr d1) (bytes_len d1) "ns1.example.com")
+
+  r2:DnsRecord = vec_get recs 2
+  assert_eq r2.rtype (DNS_TYPE_PTR)
+  d2:bytes = dns_record_rdata r2
+  assert (str_eq (bytes_ptr d2) (bytes_len d2) "host.example.com")
+
+  r3:DnsRecord = vec_get recs 3
+  assert_eq r3.rtype (DNS_TYPE_A)
+  d3:bytes = dns_record_rdata r3
+  ip = bytes_new 16
+  assert_eq (dns_format_ipv4 d3 ip) 1
+  assert (str_eq (bytes_ptr ip) (bytes_len ip) "1.1.1.1")
+end
+
+test dns_parse_mx_and_txt_records
+  pkt = bytes_new 160
+  _push_be16 pkt 0x7777
+  _push_be16 pkt 0x8180
+  _push_be16 pkt 1
+  _push_be16 pkt 2
+  _push_be16 pkt 0
+  _push_be16 pkt 0
+  # Question @ 12: example.com
+  bytes_push_u8 pkt 7; bytes_push pkt "example" 7
+  bytes_push_u8 pkt 3; bytes_push pkt "com" 3
+  bytes_push_u8 pkt 0
+  _push_be16 pkt (DNS_TYPE_MX)
+  _push_be16 pkt 1
+
+  # Answer 1: MX pref=10, exchange=mail.example.com ([4,"mail", 0xC0, 0x0C] = 7 B -> RDLEN=9)
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x0C
+  _push_be16 pkt (DNS_TYPE_MX)
+  _push_be16 pkt 1
+  bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 0x07; bytes_push_u8 pkt 0x08
+  _push_be16 pkt 9
+  _push_be16 pkt 10
+  bytes_push_u8 pkt 4; bytes_push pkt "mail" 4
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x0C
+
+  # Answer 2: TXT with two <character-string> segments: "v=spf1 " (7) + "include:a.b ~all" (16) -> RDLEN = 1+7+1+16 = 25
+  bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 0x0C
+  _push_be16 pkt (DNS_TYPE_TXT)
+  _push_be16 pkt 1
+  bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 0; bytes_push_u8 pkt 120
+  _push_be16 pkt 25
+  bytes_push_u8 pkt 7; bytes_push pkt "v=spf1 " 7
+  bytes_push_u8 pkt 16; bytes_push pkt "include:a.b ~all" 16
+
+  recs = vec_new 4
+  assert_eq (dns_parse_answers pkt recs) 2
+
+  mx:DnsRecord = vec_get recs 0
+  assert_eq mx.rtype (DNS_TYPE_MX)
+  assert_eq mx.mx_pref 10
+  assert_eq mx.ttl 1800
+  mx_ex:bytes = dns_record_rdata mx
+  assert (str_eq (bytes_ptr mx_ex) (bytes_len mx_ex) "mail.example.com")
+
+  txt:DnsRecord = vec_get recs 1
+  assert_eq txt.rtype (DNS_TYPE_TXT)
+  assert_eq txt.ttl 120
+  txt_val:bytes = dns_record_rdata txt
+  assert (str_eq (bytes_ptr txt_val) (bytes_len txt_val) "v=spf1 include:a.b ~all")
+end
+
+test dns_compression_pointer_chain
+  # 3-hop valid compression chain:
+  #   @12: 3 com 0                     (5 bytes: 12..16)
+  #   @17: 7 example 0xC0 0x0C         (10 bytes: 17..26) -> example.com
+  #   @27: 3 api 0xC0 0x11             (6 bytes: 27..32)  -> api.example.com
+  #   @33: 2 v2 0xC0 0x1B              (5 bytes: 33..37)  -> v2.api.example.com
+  pkt = bytes_new 64
+  for i in 0..12
+    bytes_push_u8 pkt 0
+  end
+  bytes_push_u8 pkt 3; bytes_push pkt "com" 3; bytes_push_u8 pkt 0
+  bytes_push_u8 pkt 7; bytes_push pkt "example" 7; bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 12
+  bytes_push_u8 pkt 3; bytes_push pkt "api" 3; bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 17
+  bytes_push_u8 pkt 2; bytes_push pkt "v2" 2; bytes_push_u8 pkt 0xC0; bytes_push_u8 pkt 27
+
+  out = bytes_new 64
+  nxt = dns_decode_name pkt 33 out
+  assert_eq nxt 38
+  assert (str_eq (bytes_ptr out) (bytes_len out) "v2.api.example.com")
+end
+
+test dns_compression_loop_bomb_rejected
+  out = bytes_new 64
+
+  # 1. Direct self-loop: @12 -> 0xC0 0x0C
+  b1 = bytes_new 24
+  for i in 0..12
+    bytes_push_u8 b1 0
+  end
+  bytes_push_u8 b1 0xC0; bytes_push_u8 b1 12
+  assert_eq (dns_decode_name b1 12 out) (DNS_ERR_LOOP)
+  assert_eq (bytes_len out) 0
+
+  # 2. Mutual 2-node loop: @12 -> @14, @14 -> @12
+  b2 = bytes_new 24
+  for i in 0..12
+    bytes_push_u8 b2 0
+  end
+  bytes_push_u8 b2 0xC0; bytes_push_u8 b2 14
+  bytes_push_u8 b2 0xC0; bytes_push_u8 b2 12
+  assert_eq (dns_decode_name b2 12 out) (DNS_ERR_LOOP)
+
+  # 3. Label-then-backpointer loop bomb: @12: [3,"foo", 0xC0, 0x0C]
+  b3 = bytes_new 24
+  for i in 0..12
+    bytes_push_u8 b3 0
+  end
+  bytes_push_u8 b3 3; bytes_push b3 "foo" 3; bytes_push_u8 b3 0xC0; bytes_push_u8 b3 12
+  assert_eq (dns_decode_name b3 12 out) (DNS_ERR_LOOP)
+  assert_eq (bytes_len out) 0
+
+  # 4. Excessive jump-chain bomb (20 chained pointers > DNS_MAX_JUMPS = 16)
+  b4 = bytes_new 64
+  for i in 0..12
+    bytes_push_u8 b4 0
+  end
+  # @12 + 2*k points to @12 + 2*(k+1), for k=0..19, ending in 0x00 at @52
+  for k in 0..20
+    nxt_off = 12 + (k + 1) * 2
+    bytes_push_u8 b4 0xC0
+    bytes_push_u8 b4 nxt_off
+  end
+  bytes_push_u8 b4 0
+  assert_eq (dns_decode_name b4 12 out) (DNS_ERR_LOOP)
+
+  # 5. Out-of-bounds compression pointer -> DNS_ERR_TRUNCATED
+  b5 = bytes_new 24
+  for i in 0..12
+    bytes_push_u8 b5 0
+  end
+  bytes_push_u8 b5 0xC0; bytes_push_u8 b5 200
+  assert_eq (dns_decode_name b5 12 out) (DNS_ERR_TRUNCATED)
+
+  # 6. Reserved label tag bits (`0x40`, `0x80`) -> DNS_ERR_BAD_NAME
+  b6 = bytes_new 24
+  for i in 0..12
+    bytes_push_u8 b6 0
+  end
+  bytes_push_u8 b6 0x41; bytes_push_u8 b6 0
+  assert_eq (dns_decode_name b6 12 out) (DNS_ERR_BAD_NAME)
+  b6[12] = 0x80
+  assert_eq (dns_decode_name b6 12 out) (DNS_ERR_BAD_NAME)
+end
+
+test dns_truncated_packets_rejected
+  hdr:DnsHeader = dns_header_new
+  recs = vec_new 4
+  out = bytes_new 32
+
+  # Truncated header (< 12 bytes)
+  short = bytes_new 11
+  for i in 0..11
+    bytes_push_u8 short 0
+  end
+  assert_eq (dns_parse_header short hdr) (DNS_ERR_TRUNCATED)
+  assert_eq (dns_parse_answers short recs) (DNS_ERR_TRUNCATED)
+
+  # Truncated label inside name (says length 10, only 3 bytes remain)
+  t_lbl = bytes_new 16
+  for i in 0..12
+    bytes_push_u8 t_lbl 0
+  end
+  bytes_push_u8 t_lbl 10; bytes_push t_lbl "abc" 3
+  assert_eq (dns_decode_name t_lbl 12 out) (DNS_ERR_TRUNCATED)
+
+  # Truncated A record RDATA (RDLENGTH=4, only 2 bytes present)
+  t_a = bytes_new 48
+  _push_be16 t_a 1; _push_be16 t_a 0x8180; _push_be16 t_a 0; _push_be16 t_a 1; _push_be16 t_a 0; _push_be16 t_a 0
+  bytes_push_u8 t_a 1; bytes_push_u8 t_a 'a'; bytes_push_u8 t_a 0
+  _push_be16 t_a 1; _push_be16 t_a 1
+  bytes_push_u8 t_a 0; bytes_push_u8 t_a 0; bytes_push_u8 t_a 0; bytes_push_u8 t_a 60
+  _push_be16 t_a 4
+  bytes_push_u8 t_a 127; bytes_push_u8 t_a 0
+  assert_eq (dns_parse_answers t_a recs) (DNS_ERR_TRUNCATED)
+
+  # Bad A record RDLENGTH (3 instead of 4)
+  bad_a = bytes_new 48
+  _push_be16 bad_a 1; _push_be16 bad_a 0x8180; _push_be16 bad_a 0; _push_be16 bad_a 1; _push_be16 bad_a 0; _push_be16 bad_a 0
+  bytes_push_u8 bad_a 1; bytes_push_u8 bad_a 'a'; bytes_push_u8 bad_a 0
+  _push_be16 bad_a 1; _push_be16 bad_a 1
+  bytes_push_u8 bad_a 0; bytes_push_u8 bad_a 0; bytes_push_u8 bad_a 0; bytes_push_u8 bad_a 60
+  _push_be16 bad_a 3
+  bytes_push_u8 bad_a 127; bytes_push_u8 bad_a 0; bytes_push_u8 bad_a 1
+  assert_eq (dns_parse_answers bad_a recs) (DNS_ERR_BAD_RDATA)
+
+  # Bad TXT chunk length exceeding RDLENGTH
+  bad_txt = bytes_new 48
+  _push_be16 bad_txt 1; _push_be16 bad_txt 0x8180; _push_be16 bad_txt 0; _push_be16 bad_txt 1; _push_be16 bad_txt 0; _push_be16 bad_txt 0
+  bytes_push_u8 bad_txt 1; bytes_push_u8 bad_txt 'a'; bytes_push_u8 bad_txt 0
+  _push_be16 bad_txt (DNS_TYPE_TXT); _push_be16 bad_txt 1
+  bytes_push_u8 bad_txt 0; bytes_push_u8 bad_txt 0; bytes_push_u8 bad_txt 0; bytes_push_u8 bad_txt 60
+  _push_be16 bad_txt 4
+  bytes_push_u8 bad_txt 10; bytes_push bad_txt "abc" 3
+  assert_eq (dns_parse_answers bad_txt recs) (DNS_ERR_BAD_RDATA)
+end
+
+test dns_oversized_label_and_name_rejected
+  # Exactly 63-byte label -> VALID
+  lbl63 = bytes_new 64
+  for i in 0..63
+    bytes_push_u8 lbl63 'a'
+  end
+  q63:bytes = dns_build_query 1 lbl63 (DNS_TYPE_A)
+  assert (q63 != 0)
+  assert_eq (bytes_len q63) (12 + 65 + 4)
+
+  # 64-byte label (> 63) -> REJECTED (returns 0)
+  lbl64 = bytes_new 65
+  for i in 0..64
+    bytes_push_u8 lbl64 'a'
+  end
+  assert_eq (dns_build_query 1 lbl64 (DNS_TYPE_A)) 0
+
+  # Exactly 253-byte name (4 labels of 62 + 3 dots = 251? Let's make 63+1+63+1+63+1+61 = 253) -> VALID
+  nm253 = bytes_new 260
+  for seg in 0..3
+    for i in 0..63
+      bytes_push_u8 nm253 'x'
+    end
+    bytes_push_u8 nm253 '.'
+  end
+  for i in 0..61
+    bytes_push_u8 nm253 'y'
+  end
+  assert_eq (bytes_len nm253) 253
+  q253:bytes = dns_build_query 2 nm253 (DNS_TYPE_A)
+  assert (q253 != 0)
+  # Wire name is 255 bytes -> total packet = 12 + 255 + 4 = 271
+  assert_eq (bytes_len q253) 271
+
+  # 254-byte name (> 253) -> REJECTED (returns 0)
+  bytes_push_u8 nm253 'z'
+  assert_eq (bytes_len nm253) 254
+  assert_eq (dns_build_query 2 nm253 (DNS_TYPE_A)) 0
+
+  # Empty label `a..b` and leading dot `.example.com` -> REJECTED
+  bad1 = bytes_new 8; bytes_push bad1 "a..b" 4
+  assert_eq (dns_build_query 3 bad1 (DNS_TYPE_A)) 0
+  bad2 = bytes_new 16; bytes_push bad2 ".example.com" 12
+  assert_eq (dns_build_query 3 bad2 (DNS_TYPE_A)) 0
+end
+
+test dns_nxdomain_and_multiple_a_records
+  # 1. NXDOMAIN with ANCOUNT=0
+  nx = bytes_new 40
+  _push_be16 nx 0x9999
+  _push_be16 nx 0x8183
+  _push_be16 nx 1
+  _push_be16 nx 0
+  _push_be16 nx 0
+  _push_be16 nx 0
+  bytes_push_u8 nx 4; bytes_push nx "nope" 4
+  bytes_push_u8 nx 3; bytes_push nx "tld" 3
+  bytes_push_u8 nx 0
+  _push_be16 nx 1
+  _push_be16 nx 1
+
+  hdr:DnsHeader = dns_header_new
+  assert_eq (dns_parse_header nx hdr) 12
+  assert_eq hdr.rcode (DNS_RCODE_NXDOMAIN)
+  recs = vec_new 4
+  assert_eq (dns_parse_answers nx recs) 0
+
+  # 2. Round-robin 2 A records
+  rr = bytes_new 80
+  _push_be16 rr 0x2222
+  _push_be16 rr 0x8180
+  _push_be16 rr 1
+  _push_be16 rr 2
+  _push_be16 rr 0
+  _push_be16 rr 0
+  bytes_push_u8 rr 3; bytes_push rr "cdn" 3
+  bytes_push_u8 rr 2; bytes_push rr "io" 2
+  bytes_push_u8 rr 0
+  _push_be16 rr 1; _push_be16 rr 1
+  # A #1: 10.0.0.1
+  bytes_push_u8 rr 0xC0; bytes_push_u8 rr 0x0C
+  _push_be16 rr 1; _push_be16 rr 1
+  bytes_push_u8 rr 0; bytes_push_u8 rr 0; bytes_push_u8 rr 0; bytes_push_u8 rr 60
+  _push_be16 rr 4
+  bytes_push_u8 rr 10; bytes_push_u8 rr 0; bytes_push_u8 rr 0; bytes_push_u8 rr 1
+  # A #2: 10.0.0.2
+  bytes_push_u8 rr 0xC0; bytes_push_u8 rr 0x0C
+  _push_be16 rr 1; _push_be16 rr 1
+  bytes_push_u8 rr 0; bytes_push_u8 rr 0; bytes_push_u8 rr 0; bytes_push_u8 rr 60
+  _push_be16 rr 4
+  bytes_push_u8 rr 10; bytes_push_u8 rr 0; bytes_push_u8 rr 0; bytes_push_u8 rr 2
+
+  assert_eq (dns_parse_answers rr recs) 2
+  r0:DnsRecord = vec_get recs 0
+  r1:DnsRecord = vec_get recs 1
+  ip0 = bytes_new 16
+  ip1 = bytes_new 16
+  assert_eq (dns_format_ipv4 (dns_record_rdata r0) ip0) 1
+  assert_eq (dns_format_ipv4 (dns_record_rdata r1) ip1) 1
+  assert (str_eq (bytes_ptr ip0) (bytes_len ip0) "10.0.0.1")
+  assert (str_eq (bytes_ptr ip1) (bytes_len ip1) "10.0.0.2")
+end

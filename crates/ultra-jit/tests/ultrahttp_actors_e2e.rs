@@ -2,7 +2,7 @@
 //! concurrent stackless-fiber + typed-actor HTTP/1.1 server):
 //!   1. Spock COI formal verification (`ext:0`, `167` reachable states, `exhaustive:true`).
 //!   2. Zero-`cc` `ultrac_native_s3` (`env -i PATH=""`, `S2 == S3`, `nm -u` empty) build of
-//!      `examples/ultrahttp_actors` + `ultrac check` parity + `ultrac test --native` (`39/39`).
+//!      `examples/ultrahttp_actors` + `ultrac check` parity + `ultrac test --native` (`59/59`).
 //!   3. Deterministic `--dst 77077` replay (exact across repeated runs; distinct across seeds).
 //!   4. Live concurrent HTTP/1.1 `GET /health` + `POST /echo` + `GET /stats` + graceful `/quit`
 //!      round-trip against the zero-`cc` non-blocking server.
@@ -187,7 +187,7 @@ fn ultrahttp_actors_zero_cc_dst_and_live_http_e2e() {
         "unexpected ultrac check output: {chk_out:?}"
     );
 
-    // 3. Zero-`cc` native inline tests (`39/39`) via `ultrac test --native`.
+    // 3. Zero-`cc` native inline tests (`59/59`) via `ultrac test --native`.
     let p_tst = Command::new(&nat_s3)
         .env_clear()
         .env("PATH", "")
@@ -208,8 +208,8 @@ fn ultrahttp_actors_zero_cc_dst_and_live_http_e2e() {
     );
     let tst_out = String::from_utf8_lossy(&p_tst.stdout);
     assert!(
-        tst_out.contains("39/39 tests passed"),
-        "expected 39/39 native tests passed, got:\n{tst_out}"
+        tst_out.contains("59/59 tests passed"),
+        "expected 59/59 native tests passed, got:\n{tst_out}"
     );
 
     // 4. Build `examples/ultrahttp_actors` via zero-`cc` `ultrac_native_s3` (`env -i PATH=""`).
