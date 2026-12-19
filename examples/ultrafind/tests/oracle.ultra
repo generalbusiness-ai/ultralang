@@ -1,0 +1,385 @@
+# Pure-UltraLang Randomized Differential Oracle Test Suite: ultrafind vs /usr/bin/find
+# Randomly generates nested directory trees (empty dirs, deep dirs, hidden dotfiles,
+# symlinks, empty/small/multi-block files) and randomized boolean predicate expressions
+# (-name, -iname, -type f|d|l, -maxdepth, -mindepth, -empty, -size, -not, -a, -o,
+# \( ... \), -print0) comparing sorted output & exit code of `/usr/bin/find` vs `ultrafind`!
+
+use std/oracle
+
+io _uf_sort_records (src:bytes, delim:i64, dst:bytes) -> i64
+  bytes_clear dst
+  n = bytes_len src
+  if n == 0
+    return 0
+  end
+  sp = bytes_ptr src
+  offs = vec_new 32
+  lens = vec_new 32
+  pos = 0
+  while pos < n
+    st = pos
+    while pos < n && (ptr_read_u8 sp pos) != delim
+      pos += 1
+    end
+    vec_push offs st
+    vec_push lens (pos - st)
+    if pos < n && (ptr_read_u8 sp pos) == delim
+      pos += 1
+    end
+  end
+  cnt = vec_len offs
+  # Insertion sort by exact lexicographical byte order (preserves duplicates!)
+  for i in 1..cnt
+    ko = vec_get offs i
+    kl = vec_get lens i
+    j = i - 1
+    while j >= 0
+      jo = vec_get offs j
+      jl = vec_get lens j
+      if (mem_cmp (sp + jo) jl (sp + ko) kl) > 0
+        vec_set offs (j + 1) jo
+        vec_set lens (j + 1) jl
+        j -= 1
+      else
+        break
+      end
+    end
+    vec_set offs (j + 1) ko
+    vec_set lens (j + 1) kl
+  end
+  for i in 0..cnt
+    lo = vec_get offs i
+    ll = vec_get lens i
+    if ll > 0
+      bytes_push dst (sp + lo) ll
+    end
+    bytes_push_u8 dst delim
+  end
+  return bytes_len dst
+end
+
+io _uf_rm_rf (dir:bytes) -> i64
+  cmd = bytes_new 160
+  bytes_push cmd "rm -rf " 7
+  oracle_sh_quote cmd (bytes_ptr dir) (bytes_len dir)
+  tmp = bytes_new 16
+  return proc_exec (bytes_ptr cmd) (bytes_len cmd) tmp
+end
+
+io _uf_push_name (rng:DstRng, out:bytes) -> i64
+  k = dst_range rng 0 11
+  match k
+    0 => bytes_push out "foo.txt" 7
+    1 => bytes_push out "BAR.TXT" 7
+    2 => bytes_push out "alpha.log" 9
+    3 => bytes_push out "beta.c" 6
+    4 => bytes_push out ".dotfile" 8
+    5 => bytes_push out ".env" 4
+    6 => bytes_push out "a1.tmp" 6
+    7 => bytes_push out "README.md" 9
+    8 => bytes_push out "empty.dat" 9
+    9 => bytes_push out "Foo_2.txt" 9
+    10 => bytes_push out "data.bin" 8
+    _ => bytes_push out "z.log" 5
+  end
+  return 0
+end
+
+io _uf_write_sized_file (rng:DstRng, path:bytes) -> i64
+  sk = dst_range rng 0 4
+  buf = bytes_new 2048
+  if sk == 0
+    # Empty file (0 bytes)
+  elif sk == 1
+    # Small file (1..64 bytes)
+    sz = dst_range rng 1 64
+    for i in 0..sz
+      bytes_push_u8 buf ('a' + (i % 26))
+    end
+  elif sk == 2
+    # Near 512B boundary (500..530 bytes)
+    sz = dst_range rng 500 530
+    for i in 0..sz
+      bytes_push_u8 buf ('A' + (i % 26))
+    end
+  else
+    # Multi-block file (1025..1800 bytes)
+    sz = dst_range rng 1025 1800
+    for i in 0..sz
+      bytes_push_u8 buf ('0' + (i % 10))
+    end
+  end
+  return file_write (bytes_ptr path) (bytes_len path) (bytes_ptr buf) (bytes_len buf)
+end
+
+io _uf_gen_tree (rng:DstRng, root:bytes) -> i64
+  assert_eq (dir_create (bytes_ptr root) (bytes_len root)) 0
+
+  # Create a random subset of nested dirs (including hidden dir & empty dir)
+  d1 = bytes_new 128
+  d2 = bytes_new 128
+  d3 = bytes_new 128
+  d4 = bytes_new 128
+  d5 = bytes_new 128
+
+  bytes_push d1 (bytes_ptr root) (bytes_len root)
+  bytes_push d1 "/a" 2
+  bytes_push d2 (bytes_ptr root) (bytes_len root)
+  bytes_push d2 "/a/deep" 7
+  bytes_push d3 (bytes_ptr root) (bytes_len root)
+  bytes_push d3 "/B_dir" 6
+  bytes_push d4 (bytes_ptr root) (bytes_len root)
+  bytes_push d4 "/.hidden_dir" 12
+  bytes_push d5 (bytes_ptr root) (bytes_len root)
+  bytes_push d5 "/empty_dir" 10
+
+  assert_eq (dir_create (bytes_ptr d1) (bytes_len d1)) 0
+  if (dst_chance rng 3 4) != 0
+    assert_eq (dir_create (bytes_ptr d2) (bytes_len d2)) 0
+  end
+  if (dst_chance rng 3 4) != 0
+    assert_eq (dir_create (bytes_ptr d3) (bytes_len d3)) 0
+  end
+  if (dst_chance rng 2 3) != 0
+    assert_eq (dir_create (bytes_ptr d4) (bytes_len d4)) 0
+  end
+  if (dst_chance rng 2 3) != 0
+    assert_eq (dir_create (bytes_ptr d5) (bytes_len d5)) 0
+  end
+
+  # Populate 4..10 files across the non-empty directories
+  nfiles = dst_range rng 4 10
+  fp = bytes_new 160
+  for fi in 0..nfiles
+    bytes_clear fp
+    dk = dst_range rng 0 4
+    if dk == 0
+      bytes_push fp (bytes_ptr root) (bytes_len root)
+    elif dk == 1
+      bytes_push fp (bytes_ptr d1) (bytes_len d1)
+    elif dk == 2 && (path_stat (bytes_ptr d2) (bytes_len d2)) == -2
+      bytes_push fp (bytes_ptr d2) (bytes_len d2)
+    elif dk == 3 && (path_stat (bytes_ptr d3) (bytes_len d3)) == -2
+      bytes_push fp (bytes_ptr d3) (bytes_len d3)
+    elif dk == 4 && (path_stat (bytes_ptr d4) (bytes_len d4)) == -2
+      bytes_push fp (bytes_ptr d4) (bytes_len d4)
+    else
+      bytes_push fp (bytes_ptr root) (bytes_len root)
+    end
+    bytes_push_u8 fp '/'
+    _uf_push_name rng fp
+    assert_eq (_uf_write_sized_file rng fp) 0
+  end
+
+  # Optional symlinks (valid relative + dangling)
+  if (dst_chance rng 2 3) != 0
+    cmd = bytes_new 256
+    bytes_push cmd "ln -sf foo.txt " 15
+    oracle_sh_quote cmd (bytes_ptr root) (bytes_len root)
+    bytes_push cmd "/sym_a && ln -sf no_such_target " 32
+    oracle_sh_quote cmd (bytes_ptr d1) (bytes_len d1)
+    bytes_push cmd "/sym_dangling" 13
+    tmp = bytes_new 16
+    assert_eq (proc_exec (bytes_ptr cmd) (bytes_len cmd) tmp) 0
+  end
+  return 0
+end
+
+# Note: Apple macOS/BSD `/usr/bin/find` has an upstream global-flag bug in `c_size()`
+# where mixing a byte-unit `-size ...c` primary and a 512B-block `-size N` primary in
+# the same expression clobbers ALL `-size` primaries to byte units (`ultrafind` tracks
+# per-primary units cleanly per POSIX). Each trial selects either byte-unit or
+# block-unit `-size` primaries consistently so both modes are fuzzed exhaustively!
+io _uf_push_atom (rng:DstRng, sz_blocks:i64, out:bytes) -> i64
+  k = dst_range rng 0 13
+  if k == 9
+    if sz_blocks != 0
+      bytes_push out "-size 0" 7
+    else
+      bytes_push out "-size 0c" 8
+    end
+    return 0
+  elif k == 10
+    if sz_blocks != 0
+      bytes_push out "-size 1" 7
+    else
+      bytes_push out "-size +100c" 11
+    end
+    return 0
+  elif k == 11
+    if sz_blocks != 0
+      bytes_push out "-size +1" 8
+    else
+      bytes_push out "-size -600c" 11
+    end
+    return 0
+  end
+  match k
+    0 => bytes_push out "-name '*.txt'" 13
+    1 => bytes_push out "-iname '*.txt'" 14
+    2 => bytes_push out "-name '.*'" 10
+    3 => bytes_push out "-iname '*foo*'" 14
+    4 => bytes_push out "-name '*.log'" 13
+    5 => bytes_push out "-type f" 7
+    6 => bytes_push out "-type d" 7
+    7 => bytes_push out "-type l" 7
+    8 => bytes_push out "-empty" 6
+    12 => bytes_push out "-path '*/a*'" 12
+    _ => bytes_push out "-ipath '*/b*'" 13
+  end
+  return 0
+end
+
+io _uf_build_expr (rng:DstRng, out:bytes, out_is_z:vec) -> i64
+  bytes_clear out
+  vec_clear out_is_z
+  sz_blocks = dst_range rng 0 1
+
+  # Optional -mindepth / -maxdepth (always placed before predicates for BSD find)
+  if (dst_chance rng 1 2) != 0
+    bytes_push out " -mindepth " 11
+    bytes_push_i64 out (dst_range rng 0 2)
+  end
+  if (dst_chance rng 1 2) != 0
+    bytes_push out " -maxdepth " 11
+    bytes_push_i64 out (dst_range rng 0 3)
+  end
+
+  # Build boolean expression AST:
+  # 0 = single atom (possibly negated)
+  # 1 = A -a B
+  # 2 = \( A -o B \)
+  # 3 = \( A -o B \) -a C
+  # 4 = -not \( A -o B \)
+  # 5 = \( A -a B \) -o \( C -a D \)
+  ek = dst_range rng 0 5
+  if ek == 0
+    bytes_push_u8 out ' '
+    if (dst_chance rng 1 3) != 0
+      bytes_push out "-not " 5
+    end
+    _uf_push_atom rng sz_blocks out
+  elif ek == 1
+    bytes_push_u8 out ' '
+    if (dst_chance rng 1 3) != 0
+      bytes_push out "-not " 5
+    end
+    _uf_push_atom rng sz_blocks out
+    if (dst_chance rng 1 2) != 0
+      bytes_push out " -a " 4
+    else
+      bytes_push_u8 out ' '
+    end
+    _uf_push_atom rng sz_blocks out
+  elif ek == 2
+    bytes_push out " \\( " 4
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " -o " 4
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " \\)" 3
+  elif ek == 3
+    bytes_push out " \\( " 4
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " -o " 4
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " \\) -a " 7
+    if (dst_chance rng 1 3) != 0
+      bytes_push out "-not " 5
+    end
+    _uf_push_atom rng sz_blocks out
+  elif ek == 4
+    bytes_push out " -not \\( " 9
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " -o " 4
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " \\)" 3
+  else
+    bytes_push out " \\( \\( " 7
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " -a " 4
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " \\) -o \\( " 10
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " -a " 4
+    _uf_push_atom rng sz_blocks out
+    bytes_push out " \\) \\)" 6
+  end
+
+  use_z = dst_chance rng 1 3
+  if use_z != 0
+    bytes_push out " -print0" 8
+  end
+  vec_push out_is_z use_z
+  return bytes_len out
+end
+
+io ultrafind_oracle_trial (cand_bin:bytes, seed:i64, trial:i64, out_digest:vec) -> i64
+  rng:DstRng = dst_rng_new seed
+  root = bytes_new 64
+  oracle_temp_path "find" 4 seed 0 root
+  _uf_rm_rf root
+  _uf_gen_tree rng root
+
+  expr = bytes_new 256
+  zv = vec_new 2
+  _uf_build_expr rng expr zv
+  use_z = vec_get zv 0
+  delim = if use_z != 0 then 0 else '\n' end
+
+  args = bytes_new 384
+  bytes_push_u8 args ' '
+  oracle_sh_quote args (bytes_ptr root) (bytes_len root)
+  bytes_push args (bytes_ptr expr) (bytes_len expr)
+  bytes_push args " </dev/null 2>/dev/null" 23
+
+  ref_cmd = bytes_new 512
+  cand_cmd = bytes_new 512
+  bytes_push ref_cmd "LC_ALL=C /usr/bin/find" 22
+  bytes_push ref_cmd (bytes_ptr args) (bytes_len args)
+
+  bytes_push cand_cmd "LC_ALL=C " 9
+  oracle_sh_quote cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push cand_cmd (bytes_ptr args) (bytes_len args)
+
+  out_ref = bytes_new 1024
+  out_cand = bytes_new 1024
+  rcs = vec_new 4
+  _raw_ok = oracle_run_pair (bytes_ptr ref_cmd) (bytes_len ref_cmd) (bytes_ptr cand_cmd) (bytes_len cand_cmd) out_ref out_cand rcs
+
+  _uf_rm_rf root
+
+  s_ref = bytes_new 1024
+  s_cand = bytes_new 1024
+  _uf_sort_records out_ref delim s_ref
+  _uf_sort_records out_cand delim s_cand
+
+  ref_rc = vec_get rcs 0
+  cand_rc = vec_get rcs 1
+  if ref_rc != cand_rc || (bytes_eq s_ref s_cand) == 0
+    oracle_report_mismatch seed trial ref_cmd cand_cmd ref_rc cand_rc s_ref s_cand
+    return 0
+  end
+
+  if out_digest != 0 && (vec_len out_digest) > 0
+    h = vec_get out_digest 0
+    h = __dst_fnv1a_i64 h seed
+    h = __dst_fnv1a_i64 h cand_rc
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr s_cand) (bytes_len s_cand))
+    vec_set out_digest 0 h
+  end
+  return 1
+end
+
+test ultrafind_randomized_differential_oracle
+  cand_bin = bytes_new 128
+  oracle_env_or_default "ULTRA_ORACLE_BIN" 16 "/tmp/oracle_bins/ultrafind" 26 cand_bin
+  base_seed = oracle_seed_from_env 9000
+  trials = oracle_trials_from_env 25
+  dig = vec_new 1
+  vec_push dig 0xcbf29ce484222325
+  for t in 0..trials
+    ok = ultrafind_oracle_trial cand_bin (base_seed + t) t dig
+    assert_eq ok 1
+  end
+  oracle_emit_summary "ultrafind" 9 base_seed trials (vec_get dig 0)
+end

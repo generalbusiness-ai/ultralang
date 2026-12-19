@@ -789,7 +789,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     nt_pass = [ln for ln in nt_out.splitlines() if ln.startswith("  PASS ")]
     nt_fail = [ln for ln in nt_out.splitlines() if ln.startswith("  FAIL ")]
     nt_n = len(nt_pass)
-    assert not nt_fail and nt_n >= 60 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
+    assert not nt_fail and nt_n == 202 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
 
     f_nfail = tmp / "native_fail_test.ultra"
     f_nfail.write_text(
@@ -1948,6 +1948,122 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     print(
         f"             lib.ultra + ./rel + ../rel + as alias + _private + export + diamond + cycle OK ({dt_mod*1000:.1f} ms) | "
         f"DST buggy fails@seed={failing_seed} & replays bit-for-bit | DST fixed 100/100 seeds PASS ({dt_dst_ok*1000:.1f} ms)!"
+    )
+
+    # 10N. FULL 9/9 SELF-HOSTED CLI SUBCOMMAND PARITY (`PATH=""`, ZERO Rust/C/cc/libc)
+    #      + RECURSIVE `ultrac_native_s3 test --native std` (`202/202` tests, zero duplicates!)
+    # 10N.1: `ultrac spec`
+    p_spec, dt_spec = run([str(nat_s3), "spec"], env=env_empty)
+    spec_txt = p_spec.stdout.decode()
+    for tok in (
+        "# ultralang v0.68",
+        "lib.ultra",
+        "_private",
+        "as alias",
+        "state",
+        "inv",
+        "tx",
+        "std/crypto",
+        "std/oracle",
+        "windows-x86_64",
+        "--dst",
+        "inspect",
+        "swap",
+        "rollback",
+        "pull",
+    ):
+        assert tok in spec_txt, f"missing `{tok}` in `ultrac spec` output"
+
+    # 10N.2: `ultrac check`
+    p_c9, _ = run([str(nat_s3), "check", str(ULTRAC_DIR), "--std-dir", str(STD_DIR)], env=env_empty)
+    c9_out = p_c9.stdout.decode().strip()
+    assert "OK hash:" in c9_out and "states:36" in c9_out and "exhaustive:true" in c9_out, c9_out
+
+    # 10N.3: `ultrac run --native`
+    f_9n = tmp / "parity9_app.ultra"
+    f_9n.write_text(
+        "io main ()\n"
+        "  o = bytes_new 64\n"
+        "  bytes_push o \"P9:\"\n"
+        "  bytes_push_i64 o arg_count\n"
+        "  if arg_count > 0\n"
+        "    bytes_push_u8 o ':'\n"
+        "    bytes_push o (arg_ptr 0) (arg_len 0)\n"
+        "  end\n"
+        "  bytes_push_u8 o 10\n"
+        "  io_write 1 (bytes_ptr o) (bytes_len o)\n"
+        "  return 0\n"
+        "end\n"
+    )
+    p_r9, dt_r9 = run([str(nat_s3), "run", "--native", str(f_9n), "--", "ok9"], env=env_empty)
+    assert p_r9.stdout == b"P9:1:ok9\n", p_r9.stdout
+
+    # 10N.4: Recursive `ultrac test --native std` (`202/202` unique tests) + `--dst`
+    p_t202, dt_t202 = run([str(nat_s3), "test", "--native", str(STD_DIR), "--std-dir", str(STD_DIR)], env=env_empty)
+    t202_out = p_t202.stdout.decode()
+    t202_names = [ln[7:].strip() for ln in t202_out.splitlines() if ln.startswith("  PASS ")]
+    t202_fails = [ln for ln in t202_out.splitlines() if ln.startswith("  FAIL ")]
+    assert not t202_fails and len(t202_names) == 202 and len(set(t202_names)) == 202, (
+        f"expected 202 unique std tests, got {len(t202_names)} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
+    )
+    assert "202/202 tests passed" in t202_out, t202_out[-200:]
+    for req_t in (
+        "crypto_umbrella_empty_vectors",
+        "md5_rfc1321_empty_and_short",
+        "sha1_nist_empty_and_abc",
+        "sha256_nist_vectors",
+        "sha512_nist_vectors",
+        "oracle_run_pair_match_and_mismatch",
+        "http_parse_get_request_and_headers",
+    ):
+        assert req_t in t202_names, f"missing recursive std test `{req_t}`"
+    p_d9, _ = run(
+        [str(nat_s3), "test", "--native", "--dst", "--seeds", "25", str(dst_fixed), "--std-dir", str(STD_DIR)],
+        env=env_empty,
+    )
+    assert b"DST PASS: 25/25 seeds (0..24)" in p_d9.stdout, p_d9.stdout
+
+    # 10N.5: `ultrac build --native` + `ultrac pull` + 1-bit tamper rejection
+    b9_bin = tmp / "parity9_bin"
+    _, dt_b9 = run([str(nat_s3), "build", "--native", str(f_9n), "-o", str(b9_bin)], env=env_empty)
+    p_b9_run, _ = run([str(b9_bin), "built9"], env=env_empty)
+    assert p_b9_run.stdout == b"P9:1:built9\n", p_b9_run.stdout
+    b9_pull = tmp / "parity9_pulled.ultra"
+    run([str(nat_s3), "pull", str(b9_bin), "-o", str(b9_pull)], env=env_empty)
+    assert "P9:" in b9_pull.read_text(), b9_pull.read_text()
+    b9_tamp = tmp / "parity9_tamp"
+    tb = bytearray(b9_bin.read_bytes())
+    up = tb.find(b"UPUL")
+    assert up > 0
+    tb[up + 52] ^= 1
+    b9_tamp.write_bytes(bytes(tb))
+    p_t9, _ = run([str(nat_s3), "pull", str(b9_tamp)], env=env_empty, check=False)
+    assert p_t9.returncode == 1
+
+    # 10N.6-8: Direct top-level `ultrac inspect` / `ultrac swap` / `ultrac rollback` (`PATH=""`)
+    ck9 = tmp / "parity9.uliv"
+    j9_init = json.loads(run([str(nat_s3), "live", "init", str(ck9), str(lv1)], env=env_empty)[0].stdout.decode())
+    run([str(nat_s3), "live", "set", str(ck9), "count", "8"], env=env_empty)
+    j9_ins = json.loads(run([str(nat_s3), "inspect", str(ck9)], env=env_empty)[0].stdout.decode())
+    assert j9_ins["epoch"] == 0 and j9_ins["regs"] == {"count": 8} and len(j9_ins["hash"]) == 64, j9_ins
+    j9_sw = json.loads(run([str(nat_s3), "swap", str(ck9), str(lv2)], env=env_empty)[0].stdout.decode())
+    assert j9_sw["epoch"] == 1 and j9_sw["history"] == 1 and j9_sw["regs"] == {"count": 8, "bonus": 7}, j9_sw
+    # Buggy invariant & incompatible narrow schema MUST be rejected without corrupting state
+    p_sw_bug, _ = run([str(nat_s3), "swap", str(ck9), str(lv_buggy)], env=env_empty, check=False)
+    p_sw_nar, _ = run([str(nat_s3), "swap", str(ck9), str(lv_narrow)], env=env_empty, check=False)
+    assert p_sw_bug.returncode == 1 and p_sw_nar.returncode == 1
+    j9_after = json.loads(run([str(nat_s3), "inspect", str(ck9)], env=env_empty)[0].stdout.decode())
+    assert j9_after["epoch"] == 1 and j9_after["regs"] == {"count": 8, "bonus": 7}, j9_after
+    j9_rb = json.loads(run([str(nat_s3), "rollback", str(ck9)], env=env_empty)[0].stdout.decode())
+    assert j9_rb["epoch"] == 0 and j9_rb["history"] == 0 and j9_rb["regs"] == {"count": 8} and j9_rb["hash"] == j9_init["hash"], j9_rb
+    p_rb0, _ = run([str(nat_s3), "rollback", str(ck9)], env=env_empty, check=False)
+    assert p_rb0.returncode == 1
+
+    print(
+        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 202/202 `test --native std`, PATH=''): "
+        f"spec ({dt_spec*1000:.1f} ms) | check (36 states exhaustive:true) | run --native ({dt_r9*1000:.1f} ms) | "
+        f"test --native std 202/202 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
+        f"inspect -> swap -> reject(buggy+narrow) -> rollback(epoch 0) | pull + tamper-reject OK!"
     )
 
 

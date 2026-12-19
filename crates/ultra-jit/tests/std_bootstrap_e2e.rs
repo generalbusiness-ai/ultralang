@@ -4074,3 +4074,133 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    let pid = std::process::id();
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tmp = std::env::temp_dir().join(format!("ultrac_v068_e2e_{pid}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let run_ok_env = |bin: &PathBuf, args: &[&str], empty_path: bool| -> Vec<u8> {
+        let mut cmd = Command::new(bin);
+        if empty_path {
+            cmd.env("PATH", "");
+        }
+        let out = cmd.args(args).output().expect("spawn");
+        assert!(
+            out.status.success(),
+            "cmd {:?} {:?} failed: rc={:?}\nstdout={}\nstderr={}",
+            bin,
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let run_ok = |bin: &PathBuf, args: &[&str]| -> Vec<u8> { run_ok_env(bin, args, true) };
+
+    // Bootstrap S1 (host AOT) -> S2 -> S3 zero-cc native ARM64 (`PATH=""`, S2 == S3!)
+    let s1_exe = tmp.join("ultrac_s1");
+    let nat_s2 = tmp.join("ultrac_s2");
+    let nat_s3 = tmp.join("ultrac_s3");
+    let uc_dir = repo.join("examples/ultrac");
+    let std_dir = repo.join("std");
+    let uc_s = uc_dir.to_str().unwrap();
+    let std_s = std_dir.to_str().unwrap();
+
+    let mut merged = String::new();
+    merged.push_str(&std::fs::read_to_string(uc_dir.join("schema.ultra")).unwrap());
+    merged.push('\n');
+    merged.push_str(&std::fs::read_to_string(uc_dir.join("main.ultra")).unwrap());
+    let module = ultra_ir::parse_module(&merged).expect("parse examples/ultrac");
+    assert!(module.externs.is_empty(), "examples/ultrac must remain ext:0");
+    let checked = ultra_check::check_module(module).expect("check examples/ultrac");
+    let proof = ultra_check::model_check(&checked, ultra_check::ModelCheckConfig::default())
+        .expect("model check examples/ultrac");
+    assert!(proof.exhaustive && proof.states_explored == 36);
+    build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac S1");
+    run_ok_env(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--std-dir", std_s], false);
+    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--std-dir", std_s]);
+    assert_eq!(std::fs::read(&nat_s2).unwrap(), std::fs::read(&nat_s3).unwrap(), "ultrac S2 != S3");
+
+    // 1. `spec`
+    let spec_out = String::from_utf8(run_ok(&nat_s3, &["spec"])).unwrap();
+    for tok in ["# ultralang v0.68", "lib.ultra", "_private", "as alias", "std/crypto", "std/oracle", "windows-x86_64", "--dst", "inspect", "swap", "rollback", "pull"] {
+        assert!(spec_out.contains(tok), "missing `{tok}` in `ultrac spec`");
+    }
+
+    // 2. `check`
+    let chk_out = String::from_utf8(run_ok(&nat_s3, &["check", uc_s, "--std-dir", std_s])).unwrap();
+    assert!(chk_out.contains("OK hash:") && chk_out.contains("states:36") && chk_out.contains("exhaustive:true"), "bad check: {chk_out}");
+
+    // 3. `run --native` + 5. `build --native` + 9. `pull`
+    let app = tmp.join("p9.ultra");
+    std::fs::write(
+        &app,
+        "io main ()\n  o = bytes_new 32\n  bytes_push o \"V68:\"\n  if arg_count > 0\n    bytes_push o (arg_ptr 0) (arg_len 0)\n  end\n  bytes_push_u8 o 10\n  io_write 1 (bytes_ptr o) (bytes_len o)\n  return 0\nend\n",
+    )
+    .unwrap();
+    let run_out = String::from_utf8(run_ok(&nat_s3, &["run", "--native", app.to_str().unwrap(), "--", "ok"])).unwrap();
+    assert_eq!(run_out, "V68:ok\n");
+
+    let bin = tmp.join("p9_bin");
+    run_ok(&nat_s3, &["build", "--native", app.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(String::from_utf8(run_ok(&bin, &["bin"])).unwrap(), "V68:bin\n");
+
+    let pulled = tmp.join("p9_pulled.ultra");
+    run_ok(&nat_s3, &["pull", bin.to_str().unwrap(), "-o", pulled.to_str().unwrap()]);
+    assert!(std::fs::read_to_string(&pulled).unwrap().contains("V68:"));
+
+    // 4. Recursive `test --native std` (`202/202` unique tests) + `--dst`
+    let std_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", std_s, "--std-dir", std_s])).unwrap();
+    let pass_names: Vec<&str> = std_out.lines().filter_map(|l| l.strip_prefix("  PASS ").map(str::trim)).collect();
+    let fail_cnt = std_out.lines().filter(|l| l.starts_with("  FAIL ")).count();
+    let uniq: HashSet<&str> = pass_names.iter().copied().collect();
+    assert_eq!(fail_cnt, 0, "std tests had failures:\n{std_out}");
+    assert_eq!(pass_names.len(), 202, "expected 202 std tests, got {}", pass_names.len());
+    assert_eq!(uniq.len(), 202, "duplicate test names detected in recursive std scan");
+    assert!(std_out.contains("202/202 tests passed"));
+    for req in ["crypto_umbrella_empty_vectors", "md5_rfc1321_empty_and_short", "sha512_nist_vectors", "oracle_run_pair_match_and_mismatch", "http_parse_get_request_and_headers"] {
+        assert!(uniq.contains(req), "missing recursive std test `{req}`");
+    }
+
+    let dst_src = tmp.join("dst_p9.ultra");
+    std::fs::write(
+        &dst_src,
+        "use std/dst\ntest dst_p9_det\n  eb = env_get \"ULTRA_DST_SEED\"\n  s = if eb != 0 && (bytes_len eb) > 0 then parse_i64 (bytes_ptr eb) (bytes_len eb) else 0 end\n  r1:DstRng = dst_rng_new s\n  r2:DstRng = dst_rng_new s\n  assert_eq (dst_range r1 0 1000) (dst_range r2 0 1000)\nend\n",
+    )
+    .unwrap();
+    let dst_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", "--dst", "--seeds", "20", dst_src.to_str().unwrap(), "--std-dir", std_s])).unwrap();
+    assert!(dst_out.contains("DST PASS: 20/20 seeds (0..19)"), "bad dst: {dst_out}");
+
+    // 6-8. Direct `inspect`, `swap`, `rollback` (`PATH=""`)
+    let ckpt = tmp.join("p9.uliv");
+    let v1 = tmp.join("v1.ultra");
+    let v2 = tmp.join("v2.ultra");
+    let v_bad = tmp.join("v_bad.ultra");
+    std::fs::write(&v1, "state S\nreg c 0..10 0\ninv ok reg_bound c <= 10\ntx INC ()\nguard c < 10\nc = c + 1\n").unwrap();
+    std::fs::write(&v2, "state S\nreg c 0..20 0\nreg b 0..50 7\ninv ok reg_bound c <= 20\ninv bok reg_bound b <= 50\ntx INC ()\nguard c < 20\nc = c + 1\n").unwrap();
+    std::fs::write(&v_bad, "state S\nreg c 0..20 0\ninv bad reg_bound c <= 5\ntx INC ()\nguard c < 20\nc = c + 1\n").unwrap();
+
+    run_ok(&nat_s3, &["live", "init", ckpt.to_str().unwrap(), v1.to_str().unwrap()]);
+    run_ok(&nat_s3, &["live", "set", ckpt.to_str().unwrap(), "c", "8"]);
+    let ins0 = String::from_utf8(run_ok(&nat_s3, &["inspect", ckpt.to_str().unwrap()])).unwrap();
+    assert!(ins0.contains("\"epoch\":0") && ins0.contains("\"c\":8"), "bad inspect: {ins0}");
+    let sw1 = String::from_utf8(run_ok(&nat_s3, &["swap", ckpt.to_str().unwrap(), v2.to_str().unwrap()])).unwrap();
+    assert!(sw1.contains("\"epoch\":1") && sw1.contains("\"c\":8") && sw1.contains("\"b\":7"), "bad swap: {sw1}");
+    let bad_rc = Command::new(&nat_s3).env("PATH", "").args(["swap", ckpt.to_str().unwrap(), v_bad.to_str().unwrap()]).output().unwrap();
+    assert!(!bad_rc.status.success(), "buggy schema swap must fail");
+    let ins_still = String::from_utf8(run_ok(&nat_s3, &["inspect", ckpt.to_str().unwrap()])).unwrap();
+    assert!(ins_still.contains("\"epoch\":1") && ins_still.contains("\"b\":7"), "failed swap corrupted state: {ins_still}");
+    let rb0 = String::from_utf8(run_ok(&nat_s3, &["rollback", ckpt.to_str().unwrap()])).unwrap();
+    assert!(rb0.contains("\"epoch\":0") && rb0.contains("\"history\":0") && rb0.contains("\"c\":8"), "bad rollback: {rb0}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

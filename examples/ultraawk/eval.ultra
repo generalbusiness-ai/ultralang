@@ -1088,6 +1088,79 @@ io eval_regex_handle (vm:AwkVm, prog:AwkProg, nid) -> i64
   rv_push_to vm vm.fmt_tmp
   vm_get_dyn_re vm (bytes_ptr vm.fmt_tmp) (bytes_len vm.fmt_tmp)
 
+# If regex pattern `p[0..l]` has an unescaped `^` anchor outside `[...]`, compile a NOTBOL
+# variant where each such `^` is replaced by `($.)` (unmatchable at `pos > 0`).
+# Returns 0 if no BOL anchor is present (caller reuses original handle).
+io awk_compile_notbol_re (p, l) -> i64
+  if p == 0 || l <= 0 || (mem_find_u8 p l '^') < 0
+    return 0
+  end
+  has_bol = 0
+  in_brk = 0
+  brk_first = 0
+  i = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if in_brk != 0
+      if c == ']' && brk_first == 0
+        in_brk = 0
+      elif c == '^' && brk_first == 1
+        brk_first = 2
+      else
+        brk_first = 0
+      end
+      i += 1
+    elif c == '\\' && i + 1 < l
+      i += 2
+    elif c == '['
+      in_brk = 1
+      brk_first = 1
+      i += 1
+    elif c == '^'
+      has_bol = 1
+      break
+    else
+      i += 1
+    end
+  end
+  if has_bol == 0
+    return 0
+  end
+  nb = bytes_new (l + 16)
+  in_brk = 0
+  brk_first = 0
+  i = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if in_brk != 0
+      if c == ']' && brk_first == 0
+        in_brk = 0
+      elif c == '^' && brk_first == 1
+        brk_first = 2
+      else
+        brk_first = 0
+      end
+      bytes_push_u8 nb c
+      i += 1
+    elif c == '\\' && i + 1 < l
+      bytes_push_u8 nb c
+      bytes_push_u8 nb (ptr_read_u8 p (i + 1))
+      i += 2
+    elif c == '['
+      in_brk = 1
+      brk_first = 1
+      bytes_push_u8 nb c
+      i += 1
+    elif c == '^'
+      bytes_push nb "($.)" 4
+      i += 1
+    else
+      bytes_push_u8 nb c
+      i += 1
+    end
+  end
+  re_compile (bytes_ptr nb) (bytes_len nb) 1
+
 # Fast-path integer evaluator (truncated i64, used for field indices, int(), %d, etc.).
 io eval_int (vm:AwkVm, prog:AwkProg, nid) -> i64
   op_v:vec = prog.op
@@ -2027,7 +2100,19 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
       vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0
       return
     end
-    re_h = eval_regex_handle vm prog el_v[arg_st]
+    re_nid = el_v[arg_st]
+    re_h = eval_regex_handle vm prog re_nid
+    re_notbol = 0
+    if is_global != 0 && re_h > 0
+      op_re:vec = prog.op
+      b_re:vec = prog.b
+      c_re:vec = prog.c
+      if op_re[re_nid] == 3
+        re_notbol = awk_compile_notbol_re ((bytes_ptr prog.strbuf) + b_re[re_nid]) c_re[re_nid]
+      else
+        re_notbol = awk_compile_notbol_re (bytes_ptr vm.fmt_tmp) (bytes_len vm.fmt_tmp)
+      end
+    end
     eval_expr vm prog el_v[arg_st + 1]
     r_pk = rv_save_str_off vm
     r_off = r_pk >> 32
@@ -2079,7 +2164,8 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
       bytes_clear vm.sub_tmp
       pos = 0
       while pos <= t_len
-        sp = if re_h < 0 then 0 else re_find re_h (tp + pos) (t_len - pos) end
+        cur_re = if pos > 0 && re_notbol != 0 then re_notbol else re_h end
+        sp = if cur_re < 0 then 0 else re_find cur_re (tp + pos) (t_len - pos) end
         if sp < 0; break; end
         rel_st = sp >> 32
         ml = sp & 0xFFFFFFFF

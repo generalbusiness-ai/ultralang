@@ -1,0 +1,347 @@
+# Pure-UltraLang Randomized Differential Oracle Test Suite: ultrashasum vs /usr/bin/shasum
+# Drives randomized algorithms (-a 1, 224, 256, 384, 512, 512224, 512256, default),
+# input modes (-b, -t, -U, --tag), binary/text/empty/SHA-block-boundary/multi-file/stdin
+# inputs, AND --check mode (valid, tampered content, tampered digest, missing file,
+# --quiet, --status, --strict) comparing `/usr/bin/shasum` vs `ultrashasum` byte-for-byte!
+
+use std/oracle
+
+io _ush_gen_payload (rng:DstRng, out:bytes) -> i64
+  bytes_clear out
+  kind = dst_range rng 0 5
+  if kind == 0
+    # Empty file
+    return 0
+  elif kind == 1
+    # SHA-1/256/512 block-boundary exact sizes (55, 56, 63, 64, 65, 111, 112, 119, 120, 127, 128, 129, 256)
+    bk = dst_range rng 0 12
+    sz = 64
+    match bk
+      0 => sz = 1
+      1 => sz = 55
+      2 => sz = 56
+      3 => sz = 63
+      4 => sz = 64
+      5 => sz = 65
+      6 => sz = 111
+      7 => sz = 112
+      8 => sz = 119
+      9 => sz = 120
+      10 => sz = 127
+      11 => sz = 128
+      _ => sz = 129
+    end
+    for i in 0..sz
+      bytes_push_u8 out ((dst_next_u64 rng) & 255)
+    end
+  elif kind == 2
+    # Arbitrary binary payload (including NULs, 0xFF, random bytes)
+    sz = dst_range rng 1 2048
+    for i in 0..sz
+      bytes_push_u8 out ((dst_next_u64 rng) & 255)
+    end
+  elif kind == 3
+    # CRLF / CR / LF mixed text (stresses -U universal newline mode)
+    nlines = dst_range rng 1 20
+    for li in 0..nlines
+      wlen = dst_range rng 0 16
+      for ci in 0..wlen
+        bytes_push_u8 out ('a' + (dst_range rng 0 25))
+      end
+      ek = dst_range rng 0 3
+      if ek == 0
+        bytes_push out "\r\n" 2
+      elif ek == 1
+        bytes_push_u8 out '\r'
+      elif ek == 2
+        bytes_push_u8 out '\n'
+      end
+    end
+  else
+    # Standard oracle text corpus
+    oracle_gen_text rng 16 48 (dst_range rng 0 3) out
+  end
+  return bytes_len out
+end
+
+io _ush_push_algo (rng:DstRng, out:bytes) -> i64
+  ak = dst_range rng 0 7
+  match ak
+    0 => bytes_push out "" 0
+    1 => bytes_push out " -a 1" 5
+    2 => bytes_push out " -a 224" 7
+    3 => bytes_push out " -a 256" 7
+    4 => bytes_push out " -a 384" 7
+    5 => bytes_push out " -a 512" 7
+    6 => bytes_push out " -a 512224" 10
+    _ => bytes_push out " -a 512256" 10
+  end
+  return ak
+end
+
+io _ush_hash_trial (cand_bin:bytes, rng:DstRng, seed:i64, trial:i64, out_digest:vec) -> i64
+  flags = bytes_new 64
+  _ush_push_algo rng flags
+
+  use_tag = dst_chance rng 1 5
+  if use_tag != 0
+    bytes_push flags " --tag" 6
+  else
+    mk = dst_range rng 0 4
+    if mk == 1
+      bytes_push flags " -b" 3
+    elif mk == 2
+      bytes_push flags " -t" 3
+    elif mk == 3
+      bytes_push flags " -U" 3
+    end
+  end
+
+  use_stdin = dst_chance rng 1 4
+  n_files = if use_stdin != 0 then 1 else (dst_range rng 1 3) end
+
+  p0 = bytes_new 64
+  p1 = bytes_new 64
+  p2 = bytes_new 64
+  buf = bytes_new 2048
+
+  oracle_temp_path "sha" 3 seed 0 p0
+  _ush_gen_payload rng buf
+  assert_eq (file_write (bytes_ptr p0) (bytes_len p0) (bytes_ptr buf) (bytes_len buf)) 0
+
+  if n_files >= 2
+    oracle_temp_path "sha" 3 seed 1 p1
+    _ush_gen_payload rng buf
+    assert_eq (file_write (bytes_ptr p1) (bytes_len p1) (bytes_ptr buf) (bytes_len buf)) 0
+  end
+  if n_files >= 3
+    oracle_temp_path "sha" 3 seed 2 p2
+    _ush_gen_payload rng buf
+    assert_eq (file_write (bytes_ptr p2) (bytes_len p2) (bytes_ptr buf) (bytes_len buf)) 0
+  end
+
+  args = bytes_new 384
+  bytes_push args (bytes_ptr flags) (bytes_len flags)
+  if use_stdin != 0
+    if (dst_chance rng 1 2) != 0
+      bytes_push args " -" 2
+    end
+    bytes_push args " < " 3
+    oracle_sh_quote args (bytes_ptr p0) (bytes_len p0)
+  else
+    bytes_push_u8 args ' '
+    oracle_sh_quote args (bytes_ptr p0) (bytes_len p0)
+    if n_files >= 2
+      bytes_push_u8 args ' '
+      oracle_sh_quote args (bytes_ptr p1) (bytes_len p1)
+    end
+    if n_files >= 3
+      bytes_push_u8 args ' '
+      oracle_sh_quote args (bytes_ptr p2) (bytes_len p2)
+    end
+    bytes_push args " </dev/null" 11
+  end
+  bytes_push args " 2>/dev/null" 12
+
+  ref_cmd = bytes_new 512
+  cand_cmd = bytes_new 512
+  bytes_push ref_cmd "LC_ALL=C /usr/bin/shasum" 24
+  bytes_push ref_cmd (bytes_ptr args) (bytes_len args)
+
+  bytes_push cand_cmd "LC_ALL=C " 9
+  oracle_sh_quote cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push cand_cmd (bytes_ptr args) (bytes_len args)
+
+  out_ref = bytes_new 512
+  out_cand = bytes_new 512
+  rcs = vec_new 4
+  ok = oracle_run_pair (bytes_ptr ref_cmd) (bytes_len ref_cmd) (bytes_ptr cand_cmd) (bytes_len cand_cmd) out_ref out_cand rcs
+
+  oracle_cleanup_path p0
+  if n_files >= 2
+    oracle_cleanup_path p1
+  end
+  if n_files >= 3
+    oracle_cleanup_path p2
+  end
+
+  if ok == 0
+    oracle_report_mismatch seed trial ref_cmd cand_cmd (vec_get rcs 0) (vec_get rcs 1) out_ref out_cand
+    return 0
+  end
+
+  if out_digest != 0 && (vec_len out_digest) > 0
+    h = vec_get out_digest 0
+    h = __dst_fnv1a_i64 h seed
+    h = __dst_fnv1a_i64 h (vec_get rcs 1)
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr out_cand) (bytes_len out_cand))
+    vec_set out_digest 0 h
+  end
+  return 1
+end
+
+io _ush_check_trial (cand_bin:bytes, rng:DstRng, seed:i64, trial:i64, out_digest:vec) -> i64
+  algo_flags = bytes_new 32
+  _ush_push_algo rng algo_flags
+  use_tag = dst_chance rng 1 4
+  if use_tag != 0
+    bytes_push algo_flags " --tag" 6
+  elif (dst_chance rng 1 3) != 0
+    bytes_push algo_flags " -b" 3
+  end
+
+  n_files = dst_range rng 1 3
+  p0 = bytes_new 64
+  p1 = bytes_new 64
+  p2 = bytes_new 64
+  pm = bytes_new 64
+  buf0 = bytes_new 1024
+  buf1 = bytes_new 1024
+  buf2 = bytes_new 1024
+
+  oracle_temp_path "shac" 4 seed 0 p0
+  _ush_gen_payload rng buf0
+  assert_eq (file_write (bytes_ptr p0) (bytes_len p0) (bytes_ptr buf0) (bytes_len buf0)) 0
+
+  if n_files >= 2
+    oracle_temp_path "shac" 4 seed 1 p1
+    _ush_gen_payload rng buf1
+    assert_eq (file_write (bytes_ptr p1) (bytes_len p1) (bytes_ptr buf1) (bytes_len buf1)) 0
+  end
+  if n_files >= 3
+    oracle_temp_path "shac" 4 seed 2 p2
+    _ush_gen_payload rng buf2
+    assert_eq (file_write (bytes_ptr p2) (bytes_len p2) (bytes_ptr buf2) (bytes_len buf2)) 0
+  end
+
+  # Generate valid manifest with reference /usr/bin/shasum
+  gen_cmd = bytes_new 384
+  bytes_push gen_cmd "LC_ALL=C /usr/bin/shasum" 24
+  bytes_push gen_cmd (bytes_ptr algo_flags) (bytes_len algo_flags)
+  bytes_push_u8 gen_cmd ' '
+  oracle_sh_quote gen_cmd (bytes_ptr p0) (bytes_len p0)
+  if n_files >= 2
+    bytes_push_u8 gen_cmd ' '
+    oracle_sh_quote gen_cmd (bytes_ptr p1) (bytes_len p1)
+  end
+  if n_files >= 3
+    bytes_push_u8 gen_cmd ' '
+    oracle_sh_quote gen_cmd (bytes_ptr p2) (bytes_len p2)
+  end
+  manifest = bytes_new 512
+  assert_eq (proc_exec (bytes_ptr gen_cmd) (bytes_len gen_cmd) manifest) 0
+
+  # Tamper mode: 0=valid, 1=tamper file byte, 2=tamper digest hex char, 3=delete target file, 4=bad manifest line
+  tamper = dst_range rng 0 4
+  if tamper == 1
+    # Mutate file 0 content
+    if (bytes_len buf0) == 0
+      bytes_push_u8 buf0 'X'
+    else
+      pos = dst_range rng 0 ((bytes_len buf0) - 1)
+      buf0[pos] = buf0[pos] ^ 1
+    end
+    assert_eq (file_write (bytes_ptr p0) (bytes_len p0) (bytes_ptr buf0) (bytes_len buf0)) 0
+  elif tamper == 2
+    # Flip a hex character in the manifest
+    mlen = bytes_len manifest
+    for i in 0..mlen
+      c = manifest[i]
+      if c >= '0' && c <= '9'
+        manifest[i] = if c == '9' then '0' else (c + 1) end
+        break
+      elif c >= 'a' && c <= 'f'
+        manifest[i] = if c == 'f' then 'a' else (c + 1) end
+        break
+      end
+    end
+  elif tamper == 3
+    # Remove file 0 to trigger FAILED open or read
+    oracle_cleanup_path p0
+  elif tamper == 4
+    bytes_push manifest "not a valid checksum line\n" 26
+  end
+
+  oracle_temp_path "sham" 4 seed 9 pm
+  assert_eq (file_write (bytes_ptr pm) (bytes_len pm) (bytes_ptr manifest) (bytes_len manifest)) 0
+
+  cflags = bytes_new 48
+  if (dst_chance rng 1 2) != 0
+    bytes_push cflags " --check" 8
+  else
+    bytes_push cflags " -c" 3
+  end
+  cm = dst_range rng 0 3
+  if cm == 1
+    bytes_push cflags " --quiet" 8
+  elif cm == 2
+    bytes_push cflags " --status" 9
+  elif cm == 3
+    bytes_push cflags " --strict" 9
+  end
+
+  args = bytes_new 256
+  bytes_push args (bytes_ptr cflags) (bytes_len cflags)
+  bytes_push_u8 args ' '
+  oracle_sh_quote args (bytes_ptr pm) (bytes_len pm)
+  bytes_push args " </dev/null 2>/dev/null" 23
+
+  ref_cmd = bytes_new 384
+  cand_cmd = bytes_new 384
+  bytes_push ref_cmd "LC_ALL=C /usr/bin/shasum" 24
+  bytes_push ref_cmd (bytes_ptr args) (bytes_len args)
+
+  bytes_push cand_cmd "LC_ALL=C " 9
+  oracle_sh_quote cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push cand_cmd (bytes_ptr args) (bytes_len args)
+
+  out_ref = bytes_new 512
+  out_cand = bytes_new 512
+  rcs = vec_new 4
+  ok = oracle_run_pair (bytes_ptr ref_cmd) (bytes_len ref_cmd) (bytes_ptr cand_cmd) (bytes_len cand_cmd) out_ref out_cand rcs
+
+  oracle_cleanup_path p0
+  if n_files >= 2
+    oracle_cleanup_path p1
+  end
+  if n_files >= 3
+    oracle_cleanup_path p2
+  end
+  oracle_cleanup_path pm
+
+  if ok == 0
+    oracle_report_mismatch seed trial ref_cmd cand_cmd (vec_get rcs 0) (vec_get rcs 1) out_ref out_cand
+    return 0
+  end
+
+  if out_digest != 0 && (vec_len out_digest) > 0
+    h = vec_get out_digest 0
+    h = __dst_fnv1a_i64 h seed
+    h = __dst_fnv1a_i64 h (vec_get rcs 1)
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr out_cand) (bytes_len out_cand))
+    vec_set out_digest 0 h
+  end
+  return 1
+end
+
+io ultrashasum_oracle_trial (cand_bin:bytes, seed:i64, trial:i64, out_digest:vec) -> i64
+  rng:DstRng = dst_rng_new seed
+  if (dst_chance rng 1 3) != 0
+    return _ush_check_trial cand_bin rng seed trial out_digest
+  end
+  return _ush_hash_trial cand_bin rng seed trial out_digest
+end
+
+test ultrashasum_randomized_differential_oracle
+  cand_bin = bytes_new 128
+  oracle_env_or_default "ULTRA_ORACLE_BIN" 16 "/tmp/oracle_bins/ultrashasum" 28 cand_bin
+  base_seed = oracle_seed_from_env 6000
+  trials = oracle_trials_from_env 25
+  dig = vec_new 1
+  vec_push dig 0xcbf29ce484222325
+  for t in 0..trials
+    ok = ultrashasum_oracle_trial cand_bin (base_seed + t) t dig
+    assert_eq ok 1
+  end
+  oracle_emit_summary "ultrashasum" 11 base_seed trials (vec_get dig 0)
+end

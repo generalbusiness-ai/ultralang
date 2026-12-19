@@ -204,42 +204,49 @@ fn std_oracle_pure_ext0_and_inline_tests_jit_and_aot() {
 }
 
 #[test]
-fn oracle_dst_e2e_five_clis_randomized_and_seed_replay_determinism() {
+fn oracle_dst_e2e_all_ten_clis_randomized_and_seed_replay_determinism() {
     let root = repo_root();
-    let work_dir = unique_tmp("five_clis");
+    let work_dir = unique_tmp("ten_clis");
     std::fs::create_dir_all(&work_dir).expect("create temp dir");
 
-    // On macOS, verify all 5 CLIs byte-for-byte against BSD `/usr/bin/{grep,sed,wc,sort,diff}`.
-    // On Linux, GNU coreutils/sed/diff differ from BSD formatting/POSIX extensions (e.g., GNU `wc`
-    // padding and `-m -c`, GNU `sed` trailing-newline `p`), so verify GNU-compatible `ultragrep`.
+    // On macOS, verify ALL 10/10 CLIs byte-for-byte against Apple `/usr/bin/*`
+    // (`grep`, `sed`, `wc`, `sort`, `diff`, `shasum`, `gzip`, `awk`, `find`, `tar`).
+    // On Linux, GNU coreutils/sed/diff/tar/awk differ from BSD formatting/POSIX extensions,
+    // so verify GNU-compatible `ultragrep`.
     #[cfg(target_os = "macos")]
     let apps: &[(&str, i64)] = &[
         ("ultragrep", 1000),
-        ("ultrased", 5000),
         ("ultrawc", 2000),
         ("ultrasort", 3000),
         ("ultradiff", 4000),
+        ("ultrased", 5000),
+        ("ultrashasum", 6000),
+        ("ultragzip", 7000),
+        ("ultraawk", 8000),
+        ("ultrafind", 9000),
+        ("ultratar", 10000),
     ];
     #[cfg(not(target_os = "macos"))]
     let apps: &[(&str, i64)] = &[("ultragrep", 1000)];
-    let expected_total_trials = (apps.len() as i64) * 30;
+    let trials_per_cli = 20_i64;
+    let expected_total_trials = (apps.len() as i64) * trials_per_cli;
 
     let mut total_trials = 0_i64;
     for &(app, default_seed) in apps {
         let cli_bin = build_example_cli(&root, app, &work_dir);
         let oracle_bin = build_oracle_runner(&root, app, &work_dir);
 
-        // 1. Run 30 deterministic randomized differential trials per CLI (= 150 total in Cargo CI!).
+        // 1. Run 20 deterministic randomized differential trials per CLI (= 200 fast CI trials!).
         let run1 = Command::new(&oracle_bin)
             .env("ULTRA_ORACLE_BIN", &cli_bin)
             .env("ULTRA_DST_SEED", default_seed.to_string())
-            .env("ULTRA_DST_SEEDS", "30")
+            .env("ULTRA_DST_SEEDS", trials_per_cli.to_string())
             .env("ULTRA_ORACLE_VERBOSE", "1")
             .output()
             .unwrap_or_else(|e| panic!("run oracle_{app}: {e}"));
         assert!(
             run1.status.success(),
-            "oracle_{app} (30 randomized trials) FAILED!\nstdout:\n{}\nstderr:\n{}",
+            "oracle_{app} ({trials_per_cli} randomized trials) FAILED!\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&run1.stdout),
             String::from_utf8_lossy(&run1.stderr)
         );
@@ -251,7 +258,7 @@ fn oracle_dst_e2e_five_clis_randomized_and_seed_replay_determinism() {
         );
         let (seed1, trials1, digest1) = parse_oracle_summary(&stdout1, app);
         assert_eq!(seed1, default_seed);
-        assert_eq!(trials1, 30);
+        assert_eq!(trials1, trials_per_cli);
         total_trials += trials1;
 
         // 2. Verify strict seed-replay determinism: identical seed => identical trial count & digest!
@@ -292,7 +299,7 @@ fn oracle_dst_e2e_five_clis_randomized_and_seed_replay_determinism() {
         );
 
         println!(
-            "  PASS {app:<10} | 30/30 randomized trials (seed={seed1} digest={digest1}) | replay@777={da} (bit-for-bit identical)"
+            "  PASS {app:<11} | {trials_per_cli}/{trials_per_cli} randomized trials (seed={seed1} digest={digest1}) | replay@777={da} (bit-for-bit identical)"
         );
     }
 

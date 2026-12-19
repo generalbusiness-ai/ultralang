@@ -1,0 +1,603 @@
+# Pure-UltraLang Randomized Differential Oracle Test Suite: ultratar vs /usr/bin/tar
+# Randomly generates nested directory trees (empty dirs, deep dirs, hidden dotfiles,
+# 511/512/513/1024B tar block-boundary binary/text files, executable chmod 0755 files,
+# long USTAR/PAX paths, symlinks) and tests bidirectional interop across
+# -cf/-czf/-tf/-tzf/-xf/-xzf/-C/--exclude/stdin-stdout `-` pipes between
+# `ultratar` and `COPYFILE_DISABLE=1 /usr/bin/tar`, verifying exact sorted member
+# listings AND exact extracted directory trees byte-for-byte!
+
+use std/oracle
+
+io _ut_rm_rf (dir:bytes) -> i64
+  cmd = bytes_new 160
+  bytes_push cmd "rm -rf " 7
+  oracle_sh_quote cmd (bytes_ptr dir) (bytes_len dir)
+  tmp = bytes_new 16
+  return proc_exec (bytes_ptr cmd) (bytes_len cmd) tmp
+end
+
+io _ut_sort_lines (src:bytes, dst:bytes) -> i64
+  bytes_clear dst
+  n = bytes_len src
+  if n == 0
+    return 0
+  end
+  sp = bytes_ptr src
+  offs = vec_new 32
+  lens = vec_new 32
+  pos = 0
+  while pos < n
+    st = pos
+    while pos < n && (ptr_read_u8 sp pos) != '\n'
+      pos += 1
+    end
+    ll = pos - st
+    if ll > 0
+      vec_push offs st
+      vec_push lens ll
+    end
+    if pos < n && (ptr_read_u8 sp pos) == '\n'
+      pos += 1
+    end
+  end
+  cnt = vec_len offs
+  for i in 1..cnt
+    ko = vec_get offs i
+    kl = vec_get lens i
+    j = i - 1
+    while j >= 0
+      jo = vec_get offs j
+      jl = vec_get lens j
+      if (mem_cmp (sp + jo) jl (sp + ko) kl) > 0
+        vec_set offs (j + 1) jo
+        vec_set lens (j + 1) jl
+        j -= 1
+      else
+        break
+      end
+    end
+    vec_set offs (j + 1) ko
+    vec_set lens (j + 1) kl
+  end
+  for i in 0..cnt
+    lo = vec_get offs i
+    ll = vec_get lens i
+    bytes_push dst (sp + lo) ll
+    bytes_push_u8 dst '\n'
+  end
+  return bytes_len dst
+end
+
+# Deterministically snapshots a directory tree (sorted lexicographically) into `out`:
+#   D <rel>\n
+#   F <rel> <len>:<raw_bytes>\n
+#   L <rel>\n
+io _ut_snapshot_dir (base:bytes, rel:bytes, out:bytes) -> i64
+  cur = bytes_new 256
+  bytes_push cur (bytes_ptr base) (bytes_len base)
+  if (bytes_len rel) > 0
+    bytes_push_u8 cur '/'
+    bytes_push cur (bytes_ptr rel) (bytes_len rel)
+  end
+  entries = dir_list_typed (bytes_ptr cur) (bytes_len cur)
+  if entries == 0 || (bytes_len entries) == 0
+    return 0
+  end
+
+  # Sort typed entries by name (bytes after "k\t")
+  ep = bytes_ptr entries
+  en = bytes_len entries
+  offs = vec_new 16
+  lens = vec_new 16
+  pos = 0
+  while pos < en
+    st = pos
+    while pos < en && (ptr_read_u8 ep pos) != '\n'
+      pos += 1
+    end
+    ll = pos - st
+    if ll >= 3
+      vec_push offs st
+      vec_push lens ll
+    end
+    if pos < en && (ptr_read_u8 ep pos) == '\n'
+      pos += 1
+    end
+  end
+  cnt = vec_len offs
+  for i in 1..cnt
+    ko = vec_get offs i
+    kl = vec_get lens i
+    j = i - 1
+    while j >= 0
+      jo = vec_get offs j
+      jl = vec_get lens j
+      if (mem_cmp (ep + jo + 2) (jl - 2) (ep + ko + 2) (kl - 2)) > 0
+        vec_set offs (j + 1) jo
+        vec_set lens (j + 1) jl
+        j -= 1
+      else
+        break
+      end
+    end
+    vec_set offs (j + 1) ko
+    vec_set lens (j + 1) kl
+  end
+
+  child_rel = bytes_new 256
+  child_full = bytes_new 256
+  for i in 0..cnt
+    lo = vec_get offs i
+    ll = vec_get lens i
+    kind = ptr_read_u8 ep lo
+    np = ep + lo + 2
+    nl = ll - 2
+
+    bytes_clear child_rel
+    if (bytes_len rel) > 0
+      bytes_push child_rel (bytes_ptr rel) (bytes_len rel)
+      bytes_push_u8 child_rel '/'
+    end
+    bytes_push child_rel np nl
+
+    bytes_clear child_full
+    bytes_push child_full (bytes_ptr base) (bytes_len base)
+    bytes_push_u8 child_full '/'
+    bytes_push child_full (bytes_ptr child_rel) (bytes_len child_rel)
+
+    if kind == 'd'
+      bytes_push out "D " 2
+      bytes_push out (bytes_ptr child_rel) (bytes_len child_rel)
+      bytes_push_u8 out '\n'
+      _ut_snapshot_dir base child_rel out
+    elif kind == 'f'
+      data = file_read (bytes_ptr child_full) (bytes_len child_full)
+      dlen = if data != 0 then (bytes_len data) else (-1) end
+      bytes_push out "F " 2
+      bytes_push out (bytes_ptr child_rel) (bytes_len child_rel)
+      bytes_push_u8 out ' '
+      bytes_push_i64 out dlen
+      bytes_push_u8 out ':'
+      if data != 0 && dlen > 0
+        bytes_push out (bytes_ptr data) dlen
+      end
+      bytes_push_u8 out '\n'
+    elif kind == 'l'
+      bytes_push out "L " 2
+      bytes_push out (bytes_ptr child_rel) (bytes_len child_rel)
+      bytes_push out " -> " 4
+      lcmd = bytes_new 320
+      bytes_push lcmd "readlink " 9
+      oracle_sh_quote lcmd (bytes_ptr child_full) (bytes_len child_full)
+      ltgt = bytes_new 128
+      _lrc = proc_exec (bytes_ptr lcmd) (bytes_len lcmd) ltgt
+      bytes_push out (bytes_ptr ltgt) (bytes_len ltgt)
+      if (bytes_len ltgt) == 0 || ltgt[(bytes_len ltgt) - 1] != '\n'
+        bytes_push_u8 out '\n'
+      end
+    end
+  end
+  return 0
+end
+
+io _ut_write_payload (rng:DstRng, path:bytes) -> i64
+  buf = bytes_new 2048
+  pk = dst_range rng 0 5
+  if pk == 0
+    # Empty file
+  elif pk == 1
+    # Exact 512-byte tar block boundary sizes (511, 512, 513, 1024)
+    bk = dst_range rng 0 3
+    sz = 512
+    match bk
+      0 => sz = 511
+      1 => sz = 512
+      2 => sz = 513
+      _ => sz = 1024
+    end
+    for i in 0..sz
+      bytes_push_u8 buf ((dst_next_u64 rng) & 255)
+    end
+  elif pk == 2
+    # Binary payload with NULs & high bytes
+    sz = dst_range rng 1 700
+    for i in 0..sz
+      bytes_push_u8 buf ((dst_next_u64 rng) & 255)
+    end
+  elif pk == 3
+    # Repetitive text (exercises gzip compression inside -czf)
+    reps = dst_range rng 10 80
+    for r in 0..reps
+      bytes_push buf "ultratar_line_data_" 19
+      bytes_push_i64 buf r
+      bytes_push_u8 buf '\n'
+    end
+  else
+    oracle_gen_text rng 12 36 (dst_range rng 0 3) buf
+  end
+  return file_write (bytes_ptr path) (bytes_len path) (bytes_ptr buf) (bytes_len buf)
+end
+
+io _ut_push_fname (rng:DstRng, out:bytes) -> i64
+  k = dst_range rng 0 9
+  match k
+    0 => bytes_push out "alpha.txt" 9
+    1 => bytes_push out "beta.bin" 8
+    2 => bytes_push out "cache.tmp" 9
+    3 => bytes_push out "debug.log" 9
+    4 => bytes_push out ".hidden" 7
+    5 => bytes_push out "empty.dat" 9
+    6 => bytes_push out "notes.md" 8
+    7 => bytes_push out "skip.tmp" 8
+    8 => bytes_push out "app.log" 7
+    _ => bytes_push out "data_01.bin" 11
+  end
+  return 0
+end
+
+io _ut_gen_tree (rng:DstRng, src_root:bytes) -> i64
+  tree = bytes_new 128
+  bytes_push tree (bytes_ptr src_root) (bytes_len src_root)
+  bytes_push tree "/root" 5
+  assert_eq (dir_create (bytes_ptr tree) (bytes_len tree)) 0
+
+  d1 = bytes_new 160
+  d2 = bytes_new 160
+  d3 = bytes_new 160
+  d4 = bytes_new 160
+  bytes_push d1 (bytes_ptr tree) (bytes_len tree)
+  bytes_push d1 "/sub" 4
+  bytes_push d2 (bytes_ptr tree) (bytes_len tree)
+  bytes_push d2 "/sub/deep" 9
+  bytes_push d3 (bytes_ptr tree) (bytes_len tree)
+  bytes_push d3 "/empty_dir" 10
+  bytes_push d4 (bytes_ptr tree) (bytes_len tree)
+  bytes_push d4 "/.dotdir" 8
+
+  assert_eq (dir_create (bytes_ptr d1) (bytes_len d1)) 0
+  if (dst_chance rng 3 4) != 0
+    assert_eq (dir_create (bytes_ptr d2) (bytes_len d2)) 0
+  end
+  if (dst_chance rng 3 4) != 0
+    assert_eq (dir_create (bytes_ptr d3) (bytes_len d3)) 0
+  end
+  if (dst_chance rng 2 3) != 0
+    assert_eq (dir_create (bytes_ptr d4) (bytes_len d4)) 0
+  end
+
+  # Populate 4..9 random files across directories
+  nfiles = dst_range rng 4 9
+  fp = bytes_new 256
+  for fi in 0..nfiles
+    bytes_clear fp
+    dk = dst_range rng 0 3
+    if dk == 0
+      bytes_push fp (bytes_ptr tree) (bytes_len tree)
+    elif dk == 1
+      bytes_push fp (bytes_ptr d1) (bytes_len d1)
+    elif dk == 2 && (path_stat (bytes_ptr d2) (bytes_len d2)) == -2
+      bytes_push fp (bytes_ptr d2) (bytes_len d2)
+    elif dk == 3 && (path_stat (bytes_ptr d4) (bytes_len d4)) == -2
+      bytes_push fp (bytes_ptr d4) (bytes_len d4)
+    else
+      bytes_push fp (bytes_ptr tree) (bytes_len tree)
+    end
+    bytes_push_u8 fp '/'
+    _ut_push_fname rng fp
+    assert_eq (_ut_write_payload rng fp) 0
+  end
+
+  # Optional executable script (exercises file mode preservation!)
+  if (dst_chance rng 1 2) != 0
+    shf = bytes_new 192
+    bytes_push shf (bytes_ptr tree) (bytes_len tree)
+    bytes_push shf "/run.sh" 7
+    assert_eq (file_write (bytes_ptr shf) (bytes_len shf) "#!/bin/sh\necho ok\n" 18) 0
+    cmd = bytes_new 256
+    bytes_push cmd "chmod 0755 " 11
+    oracle_sh_quote cmd (bytes_ptr shf) (bytes_len shf)
+    tmp = bytes_new 16
+    assert_eq (proc_exec (bytes_ptr cmd) (bytes_len cmd) tmp) 0
+  end
+
+  # Optional long nested path (>100 bytes, exercises USTAR prefix / PAX!)
+  if (dst_chance rng 1 3) != 0
+    ldir = bytes_new 256
+    bytes_push ldir (bytes_ptr tree) (bytes_len tree)
+    bytes_push ldir "/long_dir_segment_aaaaaaaaaa/long_dir_segment_bbbbbbbbbb/long_dir_segment_cccccccccc" 84
+    assert_eq (dir_create (bytes_ptr ldir) (bytes_len ldir)) 0
+    lfile = bytes_new 320
+    bytes_push lfile (bytes_ptr ldir) (bytes_len ldir)
+    bytes_push lfile "/long_filename_payload_0123456789.txt" 37
+    assert_eq (_ut_write_payload rng lfile) 0
+  end
+
+  # Optional symlink
+  if (dst_chance rng 1 2) != 0
+    cmd = bytes_new 256
+    bytes_push cmd "ln -sf alpha.txt " 17
+    oracle_sh_quote cmd (bytes_ptr tree) (bytes_len tree)
+    bytes_push cmd "/sym_link" 9
+    tmp = bytes_new 16
+    assert_eq (proc_exec (bytes_ptr cmd) (bytes_len cmd) tmp) 0
+  end
+  return 0
+end
+
+io ultratar_oracle_trial (cand_bin:bytes, seed:i64, trial:i64, out_digest:vec) -> i64
+  rng:DstRng = dst_rng_new seed
+  work = bytes_new 64
+  oracle_temp_path "tar" 3 seed 0 work
+  _ut_rm_rf work
+  assert_eq (dir_create (bytes_ptr work) (bytes_len work)) 0
+
+  src_dir = bytes_new 96
+  ext_ref = bytes_new 96
+  ext_cand = bytes_new 96
+  arch = bytes_new 96
+
+  bytes_push src_dir (bytes_ptr work) (bytes_len work)
+  bytes_push src_dir "/src" 4
+  bytes_push ext_ref (bytes_ptr work) (bytes_len work)
+  bytes_push ext_ref "/ext_ref" 8
+  bytes_push ext_cand (bytes_ptr work) (bytes_len work)
+  bytes_push ext_cand "/ext_cand" 9
+
+  assert_eq (dir_create (bytes_ptr src_dir) (bytes_len src_dir)) 0
+  assert_eq (dir_create (bytes_ptr ext_ref) (bytes_len ext_ref)) 0
+  assert_eq (dir_create (bytes_ptr ext_cand) (bytes_len ext_cand)) 0
+  _ut_gen_tree rng src_dir
+
+  use_gz = dst_chance rng 1 2
+  bytes_push arch (bytes_ptr work) (bytes_len work)
+  if use_gz != 0
+    bytes_push arch "/a.tar.gz" 9
+  else
+    bytes_push arch "/a.tar" 6
+  end
+
+  # Direction: 0 = ultratar creates -> bsdtar & ultratar list+extract
+  #            1 = bsdtar creates (ustar/pax/gnutar/default) -> bsdtar & ultratar list+extract
+  #            2 = streaming pipe (`-c[z]f - | ... -x[z]f -`) in random direction
+  dir = dst_range rng 0 2
+
+  excl_flag = bytes_new 48
+  exk = dst_range rng 0 2
+  if exk == 1
+    bytes_push excl_flag " --exclude '*.tmp'" 18
+  elif exk == 2
+    bytes_push excl_flag " --exclude '*.log'" 18
+  end
+
+  tmp_out = bytes_new 128
+
+  if dir == 2
+    # Streaming pipe bidirectional interop: -cf - / -czf - <-> -xf - / -xzf -
+    pipe_cmd = bytes_new 640
+    ref_ext_cmd = bytes_new 512
+    pdir = dst_range rng 0 1
+
+    # Always extract a reference copy via bsdtar -> bsdtar (handles --exclude cleanly)
+    bytes_push ref_ext_cmd "COPYFILE_DISABLE=1 /usr/bin/tar -C " 35
+    oracle_sh_quote ref_ext_cmd (bytes_ptr src_dir) (bytes_len src_dir)
+    bytes_push ref_ext_cmd (bytes_ptr excl_flag) (bytes_len excl_flag)
+    if use_gz != 0
+      bytes_push ref_ext_cmd " -czf - root | /usr/bin/tar -C " 31
+    else
+      bytes_push ref_ext_cmd " -cf - root | /usr/bin/tar -C " 30
+    end
+    oracle_sh_quote ref_ext_cmd (bytes_ptr ext_ref) (bytes_len ext_ref)
+    if use_gz != 0
+      bytes_push ref_ext_cmd " -xzf - 2>/dev/null" 19
+    else
+      bytes_push ref_ext_cmd " -xf - 2>/dev/null" 18
+    end
+
+    if pdir == 0
+      # ultratar create -> /usr/bin/tar extract
+      oracle_sh_quote pipe_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+      bytes_push pipe_cmd " -C " 4
+      oracle_sh_quote pipe_cmd (bytes_ptr src_dir) (bytes_len src_dir)
+      bytes_push pipe_cmd (bytes_ptr excl_flag) (bytes_len excl_flag)
+      if use_gz != 0
+        bytes_push pipe_cmd " -czf - root | /usr/bin/tar -C " 31
+      else
+        bytes_push pipe_cmd " -cf - root | /usr/bin/tar -C " 30
+      end
+      oracle_sh_quote pipe_cmd (bytes_ptr ext_cand) (bytes_len ext_cand)
+      if use_gz != 0
+        bytes_push pipe_cmd " -xzf - 2>/dev/null" 19
+      else
+        bytes_push pipe_cmd " -xf - 2>/dev/null" 18
+      end
+    else
+      # /usr/bin/tar create -> ultratar extract
+      bytes_push pipe_cmd "COPYFILE_DISABLE=1 /usr/bin/tar -C " 35
+      oracle_sh_quote pipe_cmd (bytes_ptr src_dir) (bytes_len src_dir)
+      bytes_push pipe_cmd (bytes_ptr excl_flag) (bytes_len excl_flag)
+      if use_gz != 0
+        bytes_push pipe_cmd " -czf - root | " 15
+      else
+        bytes_push pipe_cmd " -cf - root | " 14
+      end
+      oracle_sh_quote pipe_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+      bytes_push pipe_cmd " -C " 4
+      oracle_sh_quote pipe_cmd (bytes_ptr ext_cand) (bytes_len ext_cand)
+      if use_gz != 0
+        bytes_push pipe_cmd " -xzf - 2>/dev/null" 19
+      else
+        bytes_push pipe_cmd " -xf - 2>/dev/null" 18
+      end
+    end
+
+    rc_r = proc_exec (bytes_ptr ref_ext_cmd) (bytes_len ref_ext_cmd) tmp_out
+    rc_c = proc_exec (bytes_ptr pipe_cmd) (bytes_len pipe_cmd) tmp_out
+
+    snap_ref = bytes_new 4096
+    snap_cand = bytes_new 4096
+    empty_rel = bytes_new 1
+    _ut_snapshot_dir ext_ref empty_rel snap_ref
+    _ut_snapshot_dir ext_cand empty_rel snap_cand
+
+    _ut_rm_rf work
+
+    if rc_r != 0 || rc_c != 0 || (bytes_eq snap_ref snap_cand) == 0
+      oracle_report_mismatch seed trial ref_ext_cmd pipe_cmd rc_r rc_c snap_ref snap_cand
+      return 0
+    end
+
+    if out_digest != 0 && (vec_len out_digest) > 0
+      h = vec_get out_digest 0
+      h = __dst_fnv1a_i64 h seed
+      h = __dst_fnv1a_i64 h rc_c
+      h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr snap_cand) (bytes_len snap_cand))
+      vec_set out_digest 0 h
+    end
+    return 1
+  end
+
+  # Step 1: Create archive (either ultratar or /usr/bin/tar)
+  create_cmd = bytes_new 512
+  if dir == 0
+    oracle_sh_quote create_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  else
+    bytes_push create_cmd "COPYFILE_DISABLE=1 /usr/bin/tar" 31
+    fk = dst_range rng 0 3
+    if fk == 1
+      bytes_push create_cmd " --format ustar" 15
+    elif fk == 2
+      bytes_push create_cmd " --format pax" 13
+    elif fk == 3
+      bytes_push create_cmd " --format gnutar" 16
+    end
+  end
+  bytes_push create_cmd (bytes_ptr excl_flag) (bytes_len excl_flag)
+  bytes_push create_cmd " -C " 4
+  oracle_sh_quote create_cmd (bytes_ptr src_dir) (bytes_len src_dir)
+  if use_gz != 0
+    bytes_push create_cmd " -czf " 6
+  else
+    bytes_push create_cmd " -cf " 5
+  end
+  oracle_sh_quote create_cmd (bytes_ptr arch) (bytes_len arch)
+  bytes_push create_cmd " root </dev/null 2>/dev/null" 28
+
+  rc_create = proc_exec (bytes_ptr create_cmd) (bytes_len create_cmd) tmp_out
+  if rc_create != 0
+    _ut_rm_rf work
+    oracle_report_mismatch seed trial create_cmd create_cmd 0 rc_create tmp_out tmp_out
+    return 0
+  end
+
+  # Step 2: Compare sorted `-tf` / `-tzf` member listings between /usr/bin/tar and ultratar
+  list_ref_cmd = bytes_new 384
+  list_cand_cmd = bytes_new 384
+  tflag = if use_gz != 0 && (dst_chance rng 2 3) != 0 then 1 else 0 end
+
+  bytes_push list_ref_cmd "/usr/bin/tar " 13
+  if tflag != 0
+    bytes_push list_ref_cmd "-tzf " 5
+  else
+    bytes_push list_ref_cmd "-tf " 4
+  end
+  oracle_sh_quote list_ref_cmd (bytes_ptr arch) (bytes_len arch)
+  bytes_push list_ref_cmd " </dev/null 2>/dev/null" 23
+
+  oracle_sh_quote list_cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  if tflag != 0
+    bytes_push list_cand_cmd " -tzf " 6
+  else
+    bytes_push list_cand_cmd " -tf " 5
+  end
+  oracle_sh_quote list_cand_cmd (bytes_ptr arch) (bytes_len arch)
+  bytes_push list_cand_cmd " </dev/null 2>/dev/null" 23
+
+  list_ref = bytes_new 1024
+  list_cand = bytes_new 1024
+  lrcs = vec_new 4
+  _lok = oracle_run_pair (bytes_ptr list_ref_cmd) (bytes_len list_ref_cmd) (bytes_ptr list_cand_cmd) (bytes_len list_cand_cmd) list_ref list_cand lrcs
+
+  slist_ref = bytes_new 1024
+  slist_cand = bytes_new 1024
+  _ut_sort_lines list_ref slist_ref
+  _ut_sort_lines list_cand slist_cand
+
+  if (vec_get lrcs 0) != (vec_get lrcs 1) || (vec_get lrcs 0) != 0 || (bytes_eq slist_ref slist_cand) == 0
+    _ut_rm_rf work
+    oracle_report_mismatch seed trial list_ref_cmd list_cand_cmd (vec_get lrcs 0) (vec_get lrcs 1) slist_ref slist_cand
+    return 0
+  end
+
+  # Step 3: Extract with BOTH /usr/bin/tar and ultratar (-C ext_ref / ext_cand) & compare trees!
+  x_excl = bytes_new 48
+  if (dst_chance rng 1 3) != 0
+    bytes_push x_excl " --exclude '*.md'" 17
+  end
+
+  x_ref_cmd = bytes_new 448
+  x_cand_cmd = bytes_new 448
+  bytes_push x_ref_cmd "/usr/bin/tar -C " 16
+  oracle_sh_quote x_ref_cmd (bytes_ptr ext_ref) (bytes_len ext_ref)
+  bytes_push x_ref_cmd (bytes_ptr x_excl) (bytes_len x_excl)
+  if tflag != 0
+    bytes_push x_ref_cmd " -xzf " 6
+  else
+    bytes_push x_ref_cmd " -xf " 5
+  end
+  oracle_sh_quote x_ref_cmd (bytes_ptr arch) (bytes_len arch)
+  bytes_push x_ref_cmd " </dev/null 2>/dev/null" 23
+
+  oracle_sh_quote x_cand_cmd (bytes_ptr cand_bin) (bytes_len cand_bin)
+  bytes_push x_cand_cmd " -C " 4
+  oracle_sh_quote x_cand_cmd (bytes_ptr ext_cand) (bytes_len ext_cand)
+  bytes_push x_cand_cmd (bytes_ptr x_excl) (bytes_len x_excl)
+  if tflag != 0
+    bytes_push x_cand_cmd " -xzf " 6
+  else
+    bytes_push x_cand_cmd " -xf " 5
+  end
+  oracle_sh_quote x_cand_cmd (bytes_ptr arch) (bytes_len arch)
+  bytes_push x_cand_cmd " </dev/null 2>/dev/null" 23
+
+  xout_r = bytes_new 64
+  xout_c = bytes_new 64
+  xrcs = vec_new 4
+  _xok = oracle_run_pair (bytes_ptr x_ref_cmd) (bytes_len x_ref_cmd) (bytes_ptr x_cand_cmd) (bytes_len x_cand_cmd) xout_r xout_c xrcs
+
+  snap_ref = bytes_new 4096
+  snap_cand = bytes_new 4096
+  empty_rel = bytes_new 1
+  _ut_snapshot_dir ext_ref empty_rel snap_ref
+  _ut_snapshot_dir ext_cand empty_rel snap_cand
+
+  _ut_rm_rf work
+
+  if (vec_get xrcs 0) != (vec_get xrcs 1) || (vec_get xrcs 0) != 0 || (bytes_eq snap_ref snap_cand) == 0
+    oracle_report_mismatch seed trial x_ref_cmd x_cand_cmd (vec_get xrcs 0) (vec_get xrcs 1) snap_ref snap_cand
+    return 0
+  end
+
+  if out_digest != 0 && (vec_len out_digest) > 0
+    h = vec_get out_digest 0
+    h = __dst_fnv1a_i64 h seed
+    h = __dst_fnv1a_i64 h dir
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr slist_cand) (bytes_len slist_cand))
+    h = __dst_fnv1a_i64 h (dst_fnv1a_bytes (bytes_ptr snap_cand) (bytes_len snap_cand))
+    vec_set out_digest 0 h
+  end
+  return 1
+end
+
+test ultratar_randomized_differential_oracle
+  cand_bin = bytes_new 128
+  oracle_env_or_default "ULTRA_ORACLE_BIN" 16 "/tmp/oracle_bins/ultratar" 25 cand_bin
+  base_seed = oracle_seed_from_env 10000
+  trials = oracle_trials_from_env 25
+  dig = vec_new 1
+  vec_push dig 0xcbf29ce484222325
+  for t in 0..trials
+    ok = ultratar_oracle_trial cand_bin (base_seed + t) t dig
+    assert_eq ok 1
+  end
+  oracle_emit_summary "ultratar" 8 base_seed trials (vec_get dig 0)
+end
