@@ -90,7 +90,7 @@ ultrac live init|inspect|set|swap|rollback ...            # COI-verified live st
 - `crates/ultra-rt` — Bounded state arena, C FFI, slot-indexed `io` VM, Unix-socket live hot-swap/rollback runtime.
 - `crates/ultra-cli` — Thin `ultra` CLI shim (`spec`, `check`, `test`, `run`, `build`, `inspect`, `swap`, `rollback`, `pull`).
 - `crates/ultra-web` — Web/WASM showcase integration crate.
-- `std/` — Pure-UltraLang standard library (26+ zero-extern, zero-C modules + hierarchical `std/net/http/` tree).
+- `std/` — Pure-UltraLang standard library (45 zero-extern, zero-C modules including hierarchical `std/net/http/`, `std/crypto/`, and `std/compiler/` trees).
 - `eval/` — Double-blinded `ultralang` vs. C11 LLM eval harness and recorded JSON results.
 - `docs/rfds/` — Architecture Decision Records (`RFD0001` architecture, `RFD0002` wake-inbox harness, `RFD0003` Wasm/JS backends, `RFD0004` self-hosting compiler).
 - `sites/ultra.leostera.dev/` — Interactive web showcase & canvas demo.
@@ -144,9 +144,9 @@ UltraLang's module system is designed for minimum agent token overhead (~10× fe
 
 ## 4. Complete Pure-UltraLang `std/` Module Catalog
 
-All modules in `std/` are **pure UltraLang (`ext:0`, zero C runtime additions)**, embedded in `ultra-ir`, deduplicated across module graphs, and verified with inline `test` blocks (`173+` tests across JIT, Cranelift `--aot`, C99 `ultrac_s3`, and zero-`cc` `ultrac_native_s3`).
+All modules in `std/` are **pure UltraLang (`ext:0`, zero C runtime additions)**, embedded in `ultra-ir`, deduplicated across module graphs, and verified with inline `test` blocks (`193/193` tests across JIT & Cranelift `--aot`; `183/183` in `std/` via C99 `ultrac_s3` & zero-`cc` `ultrac_native_s3`).
 
-### Umbrella & Hierarchical `std/net/http/` Tree
+### Umbrella & Hierarchical Trees (`std/net/http/`, `std/crypto/`, `std/compiler/`)
 | Module | Purpose & Exports |
 | --- | --- |
 | `std/lib.ultra` | Root `use std` umbrella re-exporting `math`, `str`, `bytes`, `fmt`, `parse`, `sort`, `utf8`, `base64`, `blake3`, `csv`, `glob`, `net` |
@@ -156,12 +156,24 @@ All modules in `std/` are **pure UltraLang (`ext:0`, zero C runtime additions)**
 | `std/net/http/url.ultra` | RFC 3986 `url_encode`, `url_decode`, `url_query_get` |
 | `std/net/http/chunked.ultra` | Strict RFC 9112 `http_decode_chunked` transfer-encoding decoder |
 | `std/net/http/parser.ultra` | Zero-copy `HttpMsg` struct, `http_msg_new`/`reset`, `http_parse_req`/`resp`, header accessors, anti-smuggling & CRLF-guarded writer |
+| `std/crypto/lib.ultra` | `use std/crypto` pure-UltraLang cryptographic hash umbrella (`md5`, `sha1`, `sha256`, `sha512`) — zero collisions with `std/blake3` & `std/macho` |
+| `std/crypto/md5.ultra` | RFC 1321 MD5 (`md5_raw`, `md5_push_hex`, `md5_hex`, `md5_bytes_hex`) |
+| `std/crypto/sha1.ultra` | FIPS 180-4 SHA-1 (`sha1_bits_hex`, `sha1_raw`, `sha1_hex`, `sha1_bytes_hex`) |
+| `std/crypto/sha256.ultra` | FIPS 180-4 SHA-224 & SHA-256 (`sha256_family_bits_hex`, `sha224_raw`/`hex`/`bytes_hex`, `crypto_sha256_raw`/`hex`/`bytes_hex`) |
+| `std/crypto/sha512.ultra` | FIPS 180-4 SHA-384, SHA-512, SHA-512/224 & SHA-512/256 (`sha512_family_bits_hex`, `sha384_*`, `sha512_*`, `sha512_224_hex`, `sha512_256_hex`) |
+| `std/compiler/lib.ultra` | `use std/compiler` modular self-hosting compiler umbrella (`ir`, `c99`, `arm64`, `x86_64`, `wasm`), re-exported by 1-line `std/ultra.ultra` |
+| `std/compiler/ir.ultra` | Core `UltraEnv` IR, lexer, parser, optimizer, canonical formatter, BLAKE3 hasher, live bytecode VM, hot-swap/rollback (`3,830` LOC) |
+| `std/compiler/c99.ultra` | Self-hosted C99 AOT emitter & test runner backend (`775` LOC) |
+| `std/compiler/arm64.ultra` | Zero-`cc` native ARM64 register-allocated backend: macOS Mach-O + Linux static ELF64 (`6,778` LOC) |
+| `std/compiler/x86_64.ultra` | Zero-`cc` native x86-64 register-allocated backend: Linux static ELF64 + Windows PE32+ `.exe` (`6,174` LOC) |
+| `std/compiler/wasm.ultra` | Zero-`cc` 5-pass optimized WebAssembly 1.0 & WASI Preview 1 backend (`6,718` LOC) |
 
-### All 26 Pure-UltraLang Modules (`use std/<mod>`)
+### All 27 Flat Pure-UltraLang Modules (`use std/<mod>`)
 | Category | Module | Key APIs & Verification |
 | --- | --- | --- |
 | **Text & Core** | `std/str` | `str_lower_in_place`, `str_upper_in_place`, `str_starts_with`, `str_ends_with`, `str_trim_start`, `str_trim_len` |
 | | `std/math` | `abs_i64`, `clamp_i64`, `min_i64`, `max_i64` |
+| | `std/float64` | Pure-UltraLang IEEE-754 software binary64 (`f64_from_i64`/`to_i64`/`add`/`sub`/`mul`/`div`/`mod`/`sqrt`/`exp`/`log`/`sin`/`cos`/`atan2`/`pow`/`parse`/`fmt`/`fmt_spec`/`fmt_awk`, differential-verified vs Python IEEE-754) |
 | | `std/bytes` | `bytes_eq`, `bytes_index_u8`, `bytes_count_u8`, `bytes_reverse_in_place`, `bytes_slice_copy` |
 | | `std/fmt` | `fmt_push_repeat`, `fmt_push_hex_u64`, `fmt_push_pad_i64` |
 | | `std/parse` | `is_ascii_digit`, `is_ascii_alpha`, `is_ascii_alnum`, `is_ascii_space`, `parse_hex_u64`, `parse_u64_strict` |
@@ -185,7 +197,7 @@ All modules in `std/` are **pure UltraLang (`ext:0`, zero C runtime additions)**
 | | `std/macho` | Pure-UltraLang FIPS 180-4 SHA-256 + ARM64 Mach-O 64-bit executable + inline ad-hoc `LC_CODE_SIGNATURE` emitter |
 | | `std/elf` | Pure-UltraLang static Linux AArch64 (`EM_AARCH64`) ELF64 executable builder, `svc #0` syscalls & structural verifier |
 | | `std/pe` | Pure-UltraLang Windows x86-64 PE32+ `.exe` + `kernel32.dll` IAT builder & structural validator (`object::PeFile64` + `llvm-mc` + `llvm-readobj` + x64 step-emulator verified) |
-| **Compiler** | `std/ultra` | Complete Stage-2/Stage-3 self-hosting compiler: lexer, parser, checker, canonical formatter, BLAKE3 IR hasher, live reflective VM, C99 emitter, and native ARM64 Mach-O / Linux ARM64 ELF64 / Linux x86-64 ELF64 / Windows x86-64 PE32+ `.exe` / WebAssembly 1.0 / WASI Preview 1 backends |
+| **Compiler** | `std/ultra` | 1-line compatibility re-export (`use std/compiler`) of the modular 6-file `std/compiler/` Stage-2/Stage-3 self-hosting compiler (lexer, parser, canonical formatter, BLAKE3 IR hasher, live reflective VM, C99 emitter, and 6 zero-`cc` native targets) |
 
 ---
 
@@ -203,7 +215,7 @@ All 10 compile natively via `ultrac_native_s3 build --native` (`PATH=""`, `nm -u
 | `examples/ultragzip` | **`144/144`** vs `/usr/bin/gzip` | `16.20 ms` / `115.7 KB` | **`3,889 MiB/s`** decompress / **`3,968 MiB/s`** test on 50 MiB text; full RFC 1952 metadata + multi-member |
 | `examples/ultrased` | **`315/315`** vs `/usr/bin/sed` | `27.32 ms` / `198.3 KB` | **`2.4×–18.2×`** faster (200k `-E s/[0-9]+/NUM/g`: `18.22×`, `/row_123/d`: `11.90×`, `s/alice/bob/g`: `9.48×`) |
 | `examples/ultragrep` | **`318/318`** vs `/usr/bin/grep` (`egrep`/`fgrep`) | `29.54 ms` / `214.8 KB` | **`7.1×–108.3×`** faster than `/usr/bin/grep` AND beats **`ripgrep (rg)` on 9/10** benchmarks (`-Fi`: `1.73× rg`, `-F`: `1.31× rg`, `-E` alt: `1.28× rg`, `-r`: `1.12× rg`) |
-| `examples/ultraawk` | **`202/202`** vs `/usr/bin/awk` | `49.94 ms` / `396.4 KB` | **`12.62×–14.54×`** faster across all 5 100k-line workloads (pure-UltraLang IEEE-754 `float64.ultra`, recursive fns, `getline`, pipes) |
+| `examples/ultraawk` | **`202/202`** vs `/usr/bin/awk` | `51.73 ms` / `412.9 KB` | **`12.62×–14.54×`** faster across all 5 100k-line workloads (powered by `std/float64`, recursive fns, `getline`, pipes) |
 | `examples/ultrafind` | **`232/232`** vs `/usr/bin/find` | `24.60 ms` / `181.7 KB` | **`1.70×–2.41×`** faster on 10k-file zero-`lstat` trees (`dir_list_typed`, full boolean AST, `-exec`/`-delete`/`-prune`) |
 | `examples/ultratar` | **`211/211`** vs `/usr/bin/tar` | `23.11 ms` / `165.2 KB` | Beats `/usr/bin/tar` on **6/6** 1k-file ops (`-cf`: `4.07×`, `-czf`: `3.02×`, `-tf`: `2.18×`, `-xf`: `1.71×`); USTAR + PAX + GNU + `-z` |
 
@@ -233,7 +245,7 @@ UltraLang never fakes proofs or hides bounds. As of `v0.64`, **ALL 5/5 Firecrack
 
 ---
 
-## 7. Empirical Discovery & Complete Release History Ledger (`v0.1` → `v0.65`)
+## 7. Empirical Discovery & Complete Release History Ledger (`v0.1` → `v0.66`)
 
 ### How UltraLang Was Discovered (`v0.1` → `v0.3`)
 `ultralang` was discovered empirically by putting real LLM agents in the loop — running double-blinded evals, live-evolving interactive apps in parallel, mining transcripts for real friction, and landing only strictly general-purpose fixes:
@@ -242,7 +254,7 @@ UltraLang never fakes proofs or hides bounds. As of `v0.64`, **ALL 5/5 Firecrack
 - **Live-evolving real software:** Booted blank SDL2 windows and live-evolved `examples/galaga` (3 parallel agents), `examples/doomlike`, and `examples/harness` (4 parallel agents, [RFD0002](docs/rfds/RFD0002-harness-wake-inbox.md)) via Unix-socket `ultra swap`/`rollback`/`inspect`/`pull` without restarting processes.
 - **`v0.3` (Multi-agent friction fixes & JIT/checker soundness):** Added multi-file merging & additive `state`, `ultra check --against <pid|sock>`, single-file `ultra swap`, named table columns, explicit non-variadic ARM64 FFI contract, inline `if`/`elif`/`while` & parenthesized sub-expressions, char/hex/first-class string literals, `buf_*`/`ptr_*`/`arg_*` ops, standalone `ultra build`, duplicate-symbol & smart diagnostic hints, 15.6× faster slot-indexed `io` VM + Cranelift `io_jit` (Levenshtein within `1.2×–1.6×` of `clang -O3 -mcpu=native` on M4 Pro; 963 GCUPS via Metal FFI), and sound `call <fn>` evaluation in `tx` (`6139dbc`, `1.55×–2.96×` faster zero-alloc BFS).
 
-### Corpus-Driven Radical Upgrades Ledger (`v0.4` → `v0.64`)
+### Corpus-Driven Radical Upgrades Ledger (`v0.4` → `v0.66`)
 
 | Version / Focus | Empirical Finding | Architectural / Language Upgrade | Measured Impact |
 | --- | --- | --- | --- |
@@ -257,3 +269,4 @@ UltraLang never fakes proofs or hides bounds. As of `v0.64`, **ALL 5/5 Firecrack
 | **`v0.61`–`v0.63`** WASM-in-WASM Fixed-Point, 5-Pass WASM Opt, x86-64 Regalloc, **5th Target WASI Preview 1**, `std/zlib`, `std/regex`, `std/http` | Needed WASM-compiling-WASM fixed-point, x86-64 regalloc, WASI CLI target, and pure-UltraLang DEFLATE/regex/HTTP libraries | Pure-WASM `UltraMap` + 256 MiB heap + 5-pass WASM optimizer (`-47.6%` `CODE`, `5.16×` faster); loop-weighted x86-64 regalloc (`-38.9%` `.text`, `-31%` insns); WASI Preview 1 (`--target wasi`); `std/zlib`, `std/regex`, `std/http` | **Cross-arch `S1[ARM64] == S2[WASM]` fixed-point** (`ultrac_compiler.wasm` `1.36–1.42 MB`, self-compiles in `651–665 ms` in `bun` and emits **4/4 targets bit-for-bit identical** to native!); **WASI `ultrac.wasi.wasm` `S1 == S2` fixed-point** (`241.2 ms`) + **`ultrawc.wasi.wasm` 9/9 live on `bun`+`node`** + WASI->Apple Silicon Mach-O bit-for-bit cross-compile (`54.9 ms`)! `std/regex` `159/159` + ReDoS `<0.5 ms`; `std/http` `132/132` + `47/47` smuggling attacks blocked |
 | **`v0.64`** **5/5 Firecracker Soundness Fixes**, Cross-Platform CI/Release, **`std/pe`** (Windows PE32+), **`std/dst`** (Deterministic Sim Testing) | Soundness audit found 5 gaps (bounded checks marked `exhaustive:true`, stubbed array `fn`s, AOT `tbl` cap parity, forged raw-int handles); needed CI/release matrix, Windows PE32+, and DST | **ALL 5/5 soundness fixes** in BOTH Rust `ultra-check`/`aot` & self-hosted `std/checker.ultra`; cross-platform GitHub Actions CI & release matrix (`macos-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`, WASI seeds); **`std/pe`** (25th `std/`, Windows x86-64 PE32+ `.exe`); **`std/dst`** (26th `std/`, FoundationDB/TigerBeetle DST + delta shrinker) | **Exact 34/34 parity (`27,931/27,931` states: 29 `exhaustive:true`, 5 honestly `exhaustive:false`)**; `std/pe` verified (`object::PeFile64` + `llvm-mc` + `llvm-readobj` + x64 emulator); `std/dst` shrinks buggy WAL `24 → 2` steps & passes `1,000/1,000` seeds; `ultrac_native_s3` (`2,097,138 B`, `248.98 ms` = `62.5×` `cc`, `S2 == S3`), `165/165` Cargo tests, `173/173` `ultra test std/` (JIT, `--aot`, `ultrac_s3`, `ultrac_native_s3`), 0 clippy warnings, **0 C runtime additions**, **0 new IR opcodes** |
 | **`v0.65`** **Zero-Ceremony Hierarchical Libraries (`lib.ultra`)**, **6th Zero-`cc` Target Windows PE32+ `.exe`**, First-Class **`ultrac test --dst`**, Human-First `README.md` + `.agents/AGENTS.md` | Flat `std/` lacked hierarchical namespaces, relative/aliased imports, and 0-token file-private visibility; `std/pe` was not yet wired as a full `ultrac` target (`S2 == S3`); DST lacked a first-class CLI runner; README mixed human value prop with agent manual | **Hierarchical `lib.ultra` module graph** (`use ./rel`, `use ../rel`, `use ... as alias`, `_private` 0-token file-private mangling, optional `export` whitelist, diamond dedup, cycle diagnostics) in **BOTH Rust `ultra-ir` & self-hosted `ultrac`**; split `std/http.ultra` -> `std/lib.ultra`, `std/net/lib.ultra`, `std/net/http/{lib,errors,url,chunked,parser}.ultra`; wired **6th zero-`cc` target `--target windows-x86_64`** (`ultra_build_native_pe_x86_64`); added **`ultrac test --dst [--seeds N] [--seed S]`**; split human-first `README.md` from `.agents/AGENTS.md` | **~10× fewer module tokens than Rust** & **1-shot 4/4 pass on DeepSeek v4.1-flash**; **`5/5` `module_graph_e2e`**; **6/6 zero-`cc` targets `S2 == S3` + `UPUL` `pull`** (`ultrac.exe` `2,961,408 B` in `230.2 ms`, `pe_validate_x86_64 == 1` 4/4, `llvm-mc` Win64 0 errors across `329,742` insns); `ultrac test --dst` catches buggy WAL `@seed=9` with bit-for-bit replay & passes `100/100` fixed seeds; `ultrac_native_s3` (`2,245,746 B`, `265.66 ms` = `62.2×` `cc`, `S2 == S3`); **`171/171` Cargo tests**, **33/33 `std/` (`ext:0`)**, **34/34 examples (`27,931` states)**, **173/173 `std/` tests (JIT, `--aot`, `ultrac_s3`, `ultrac_native_s3`)**, **10/10 drop-ins (`2,273/2,273`)**, 0 clippy warnings, **0 C runtime additions** |
+| **`v0.66`** **The Great `std/` Extraction & Dogfooding Wave** (`std/crypto/`, `std/float64`, **`std/compiler/`** 6-module split, **`-3,412 LOC`** deleted across 6 flagship apps) | Flagship CLIs duplicated ~3.4k LOC of pure crypto, IEEE-754 binary64, glob, gzip, and CSV/JSON logic; `std/ultra.ultra` had grown into a 24,251-line monolith; `ultrac` Pass 2 `use` stripping skipped relative `./` directives inside embedded `UPUL` capsules | Extracted **`std/crypto/{lib,md5,sha1,sha256,sha512}.ultra`** (MD5/SHA-1/224/256/384/512, zero collisions with `std/blake3`/`std/macho`) & **`std/float64.ultra`** (full IEEE-754 binary64 + transcendentals + printf/awk formatting); dogfooded `std/{crypto,float64,glob,zlib,csv,json}` across 6 flagship apps (`ultrashasum`, `ultraawk`, `ultrafind`, `ultratar`, `ultracsv`, `ultragzip`); split 24,251-line `std/ultra.ultra` monolith into **`std/compiler/{lib,ir,c99,arm64,x86_64,wasm}.ultra`** + 1-line `std/ultra.ultra` (`use std/compiler`); fixed `ultrac` Pass 2 relative-`use` stripping for hierarchical `UPUL` quines | **`-3,412 LOC`** deleted (`98+ / 3,510-`) across 6 flagship apps (`ultrashasum` `-1,852`, `ultraawk` `-1,362`, `ultrafind` `-107`, `ultratar` `-40`, `ultracsv` `-29`, `ultragzip` `-22`) with **`1,014/1,014`** torture parity on host `--aot` & zero-`cc` `ultrac_native_s3`; **6/6 targets `S2 == S3` + closed-loop `UPUL` quine** (`ultrac_native_s3` `2,245,746 B` in `265.73 ms` = `59.8×` `cc`); **`174/174` Cargo tests** (`std_crypto_float64_e2e` differential vs Python `hashlib` + IEEE-754), **`45/45` `std/` (`ext:0`)**, **`34/34` examples (`27,931` states)**, **`193/193` inline tests** (JIT & `--aot`; `183/183` `std/` on `ultrac_native_s3` in `675.1 ms`), **10/10 zero-`cc` drop-ins (`2,273/2,273`)**, 0 clippy warnings, **0 C runtime additions** |

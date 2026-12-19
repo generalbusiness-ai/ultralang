@@ -16,9 +16,48 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std/blake3", include_str!("../../../std/blake3.ultra")),
     ("std/bytes", include_str!("../../../std/bytes.ultra")),
     ("std/checker", include_str!("../../../std/checker.ultra")),
+    ("std/compiler", include_str!("../../../std/compiler/lib.ultra")),
+    (
+        "std/compiler/arm64",
+        include_str!("../../../std/compiler/arm64.ultra"),
+    ),
+    (
+        "std/compiler/c99",
+        include_str!("../../../std/compiler/c99.ultra"),
+    ),
+    (
+        "std/compiler/ir",
+        include_str!("../../../std/compiler/ir.ultra"),
+    ),
+    (
+        "std/compiler/wasm",
+        include_str!("../../../std/compiler/wasm.ultra"),
+    ),
+    (
+        "std/compiler/x86_64",
+        include_str!("../../../std/compiler/x86_64.ultra"),
+    ),
+    ("std/crypto", include_str!("../../../std/crypto/lib.ultra")),
+    (
+        "std/crypto/md5",
+        include_str!("../../../std/crypto/md5.ultra"),
+    ),
+    (
+        "std/crypto/sha1",
+        include_str!("../../../std/crypto/sha1.ultra"),
+    ),
+    (
+        "std/crypto/sha256",
+        include_str!("../../../std/crypto/sha256.ultra"),
+    ),
+    (
+        "std/crypto/sha512",
+        include_str!("../../../std/crypto/sha512.ultra"),
+    ),
     ("std/csv", include_str!("../../../std/csv.ultra")),
     ("std/dst", include_str!("../../../std/dst.ultra")),
     ("std/elf", include_str!("../../../std/elf.ultra")),
+    ("std/float64", include_str!("../../../std/float64.ultra")),
     ("std/fmt", include_str!("../../../std/fmt.ultra")),
     ("std/glob", include_str!("../../../std/glob.ultra")),
     ("std/http", include_str!("../../../std/http.ultra")),
@@ -59,7 +98,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
 ];
 
 fn is_std_dir_lib(key: &str) -> bool {
-    matches!(key, "std/lib" | "std/net" | "std/net/http")
+    matches!(
+        key,
+        "std/lib" | "std/compiler" | "std/crypto" | "std/net" | "std/net/http"
+    )
 }
 
 fn std_virtual_dir(key: &str) -> &str {

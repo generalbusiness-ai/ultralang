@@ -624,7 +624,11 @@ fn stage2_to_stage3_true_self_hosting_fixed_point() {
     let pe_src = include_str!("../../../std/pe.ultra");
     let wasm_src = include_str!("../../../std/wasm.ultra");
     let pull_src = include_str!("../../../std/pull.ultra");
-    let ultra_src = include_str!("../../../std/ultra.ultra");
+    let compiler_ir_src = include_str!("../../../std/compiler/ir.ultra");
+    let compiler_c99_src = include_str!("../../../std/compiler/c99.ultra");
+    let compiler_arm64_src = include_str!("../../../std/compiler/arm64.ultra");
+    let compiler_x86_64_src = include_str!("../../../std/compiler/x86_64.ultra");
+    let compiler_wasm_src = include_str!("../../../std/compiler/wasm.ultra");
 
     // Self-contained compiler CLI entry point:
     //   <compiler> <src.ultra> <out_exe> [out_c] [out_hash]
@@ -676,9 +680,13 @@ end
             + pe_src.len()
             + wasm_src.len()
             + pull_src.len()
-            + ultra_src.len()
+            + compiler_ir_src.len()
+            + compiler_c99_src.len()
+            + compiler_arm64_src.len()
+            + compiler_x86_64_src.len()
+            + compiler_wasm_src.len()
             + cli_main.len()
-            + 32,
+            + 64,
     );
     compiler_src.push_str(blake3_src);
     compiler_src.push('\n');
@@ -696,7 +704,15 @@ end
     compiler_src.push('\n');
     compiler_src.push_str(pull_src);
     compiler_src.push('\n');
-    compiler_src.push_str(ultra_src);
+    compiler_src.push_str(compiler_ir_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(compiler_c99_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(compiler_arm64_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(compiler_x86_64_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(compiler_wasm_src);
     compiler_src.push('\n');
     compiler_src.push_str(cli_main);
 

@@ -1,5 +1,8 @@
-# Pure UltraLang RFC 1952 (GZIP file format) framing, header validation,
-# zero-copy compression writer, and `-lv` datetime formatting. Zero `extern`.
+# Pure UltraLang RFC 1952 (GZIP file format) framing & header validation backed by
+# `std/zlib` (`deflate_compress`/`decompress`, `gzip_decompress`, `zlib_compress`/`decompress`,
+# `crc32_ieee`), plus `-lv` datetime formatting. Zero `extern`.
+
+use std/zlib
 
 const GZ_HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
 const GZ_MONTHS = [
@@ -28,14 +31,11 @@ io gz_push_u32le (out, v)
   0
 
 io gz_push_hex32 (out, v)
-  bytes_push_u8 out (const_get GZ_HEX ((v >> 28) & 15))
-  bytes_push_u8 out (const_get GZ_HEX ((v >> 24) & 15))
-  bytes_push_u8 out (const_get GZ_HEX ((v >> 20) & 15))
-  bytes_push_u8 out (const_get GZ_HEX ((v >> 16) & 15))
-  bytes_push_u8 out (const_get GZ_HEX ((v >> 12) & 15))
-  bytes_push_u8 out (const_get GZ_HEX ((v >> 8) & 15))
-  bytes_push_u8 out (const_get GZ_HEX ((v >> 4) & 15))
-  bytes_push_u8 out (const_get GZ_HEX (v & 15))
+  sh = 28
+  while sh >= 0
+    bytes_push_u8 out (const_get GZ_HEX ((v >> sh) & 15))
+    sh -= 4
+  end
   0
 
 # Return offset of basename (byte right after last '/'), or 0 if no '/'.
@@ -140,7 +140,7 @@ io gz_parse_header (p, n, off, hdr:GzHdr) -> i64
       return 4
     end
     stored_crc16 = gz_read_u16le p pos
-    calc_crc16 = (mem_crc32 (p + off) (pos - off) 0) & 65535
+    calc_crc16 = (crc32_ieee (p + off) (pos - off)) & 65535
     if calc_crc16 != stored_crc16
       return 5
     end
@@ -195,58 +195,38 @@ io gz_build_header (out, level, no_name, fname_p, fname_l)
   end
   0
 
-# Build 8-byte RFC 1952 trailer (CRC32 + ISIZE mod 2^32) into `out`.
-io gz_build_trailer (out, crc, isize)
-  gz_push_u32le out crc
-  gz_push_u32le out (isize & 4294967295)
-  0
+# Build complete RFC 1952 gzip member (header + level-aware DEFLATE + `std/zlib` CRC32 + ISIZE) into `out`.
+io gz_compress_member (out, dp, dl, level, no_name, fname_p, fname_l) -> i64
+  body = mem_compress dp dl (level << 4)
+  if body == 0; return 0; end
+  gz_build_header out level no_name fname_p fname_l
+  if (bytes_len body) > 0; bytes_push out (bytes_ptr body) (bytes_len body); end
+  gz_push_u32le out (crc32_ieee dp dl)
+  gz_push_u32le out (dl & 4294967295)
+  1
 
-# Compress (dp, dl) as RFC 1952 gzip and write directly to `fd` (zero-copy on body).
-# Returns total compressed byte count, or -1 on compression error.
+# Decompress (dp, dl) in raw DEFLATE (0), ZLIB (1), or GZIP (2) via `std/zlib`.
+io gz_decompress_any (dp, dl, format) -> i64
+  out = bytes_new (if dl * 4 > 64 then dl * 4 else 64 end)
+  ok = 0
+  if format == 2; ok = gzip_decompress dp dl out
+  elif format == 1; ok = zlib_decompress dp dl out
+  else; ok = deflate_decompress dp dl out
+  end
+  if ok == 0 then 0 else out end
+
+# Compress (dp, dl) as RFC 1952 gzip and write to `fd` (if `out_path == 0`) or `out_path`.
 io gz_compress_to_fd (fd, dp, dl, level, no_name, fname_p, fname_l) -> i64
-  cmode = 0 | (level << 4)
-  body = mem_compress dp dl cmode
-  if body == 0
-    return -1
-  end
-  crc = mem_crc32 dp dl 0
-  hdr = bytes_new 64
-  gz_build_header hdr level no_name fname_p fname_l
-  trl = bytes_new 8
-  gz_build_trailer trl crc dl
-  io_write fd hdr
-  io_write fd body
-  io_write fd trl
-  (bytes_len hdr) + (bytes_len body) + 8
+  out = bytes_new (if dl > 64 then dl else 64 end)
+  if (gz_compress_member out dp dl level no_name fname_p fname_l) == 0; return -1; end
+  io_write fd out
+  bytes_len out
 
-# Compress (dp, dl) as RFC 1952 gzip and write to `out_path` (zero-copy on body).
-# Returns total compressed byte count, or -1 on compression/write error (cleans up partial file).
 io gz_compress_to_file (out_path, dp, dl, level, no_name, fname_p, fname_l) -> i64
-  cmode = 0 | (level << 4)
-  body = mem_compress dp dl cmode
-  if body == 0
-    return -1
-  end
-  crc = mem_crc32 dp dl 0
-  hdr = bytes_new 64
-  gz_build_header hdr level no_name fname_p fname_l
-  trl = bytes_new 8
-  gz_build_trailer trl crc dl
-  rc1 = file_write out_path hdr
-  if rc1 != 0
-    return -2
-  end
-  rc2 = file_append out_path body
-  if rc2 != 0
-    path_remove out_path
-    return -2
-  end
-  rc3 = file_append out_path trl
-  if rc3 != 0
-    path_remove out_path
-    return -2
-  end
-  (bytes_len hdr) + (bytes_len body) + 8
+  out = bytes_new (if dl > 64 then dl else 64 end)
+  if (gz_compress_member out dp dl level no_name fname_p fname_l) == 0; return -1; end
+  if (file_write out_path out) != 0; path_remove out_path; return -2; end
+  bytes_len out
 
 # Push 2-digit integer with leading pad char (' ' or '0').
 io gz_push_2d (out, v, pad_c)
