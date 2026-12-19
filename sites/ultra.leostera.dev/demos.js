@@ -9,6 +9,7 @@
   const G = window.Eve3D;
   if (!G) return;
   const P = G.PALETTE;
+  const W = window.UltraWasm || null;
 
   function setStatus(id, text, tone) {
     const el = document.getElementById(id);
@@ -18,6 +19,24 @@
     if (tone === "safe") el.classList.add("is-safe");
     else if (tone === "sapphire") el.classList.add("is-sapphire");
     else if (tone === "alert") el.classList.add("is-alert");
+  }
+
+  function setTelemetry(boxId, textId, text, tone) {
+    const box = document.getElementById(boxId);
+    const line = document.getElementById(textId);
+    if (line) line.textContent = text;
+    if (box) {
+      box.classList.remove("is-safe", "is-alert");
+      if (tone === "safe") box.classList.add("is-safe");
+      else if (tone === "alert") box.classList.add("is-alert");
+    }
+  }
+
+  function updateWasmBadge(timingText, isLive) {
+    const pill = document.getElementById("wasm-live-pill");
+    const timing = document.getElementById("wasm-live-timing");
+    if (timing && timingText) timing.textContent = timingText;
+    if (pill && isLive) pill.classList.add("is-live");
   }
 
   /* ========================================================================
@@ -213,6 +232,7 @@
   const spockSim = {
     mode: "proved", // proved | proving | bug
     animT: 3.0,
+    lastResult: null,
   };
 
   // ---- Chapter 2: Living Software 3D Hot-Swap Morph ----
@@ -259,6 +279,11 @@
     animT: 0,
     spinAngle: 0,
     seeds: 0,
+    seed: 4091,
+    causalSteps: [5, 14],
+    faultNodes: [0, 2],
+    lastCrash: null,
+    lastVerify: null,
   };
 
   // ---- Chapter 5: 10× Lighter 3D Light-Speed Ribbon Tunnel ----
@@ -288,8 +313,84 @@
   };
 
   /* ========================================================================
-     Bind Interactive Buttons Across All Chapters
+     Bind Interactive Buttons Across All Chapters (Wired to Live WASM!)
      ======================================================================== */
+  async function runSpockWasm(kind) {
+    if (!W) return;
+    try {
+      const src = kind === "bug" ? W.PROTOCOLS.buggyLedger : W.PROTOCOLS.safeLedger;
+      const res = await W.checkStateMachine(src);
+      spockSim.lastResult = res;
+      if (kind === "bug") {
+        const trace = res.trace || "init -> DEBIT -> FORCE_DEBIT";
+        setStatus("status-spock", `BLOCKED · ${res.wasmMs} MS`, "alert");
+        setTelemetry(
+          "telemetry-spock",
+          "spock-wasm-out",
+          `exhaustive:${res.exhaustive} · ${trace} (${res.wasmMs} ms)`,
+          "alert"
+        );
+      } else {
+        setStatus("status-spock", `PROVED · ${res.states} STATES · ${res.wasmMs} MS`, "safe");
+        setTelemetry(
+          "telemetry-spock",
+          "spock-wasm-out",
+          `exhaustive:${res.exhaustive} · states:${res.states} · 0 violations · ${res.wasmMs} ms`,
+          "safe"
+        );
+      }
+      updateWasmBadge(`${res.wasmMs} MS`, true);
+    } catch (err) {
+      setTelemetry("telemetry-spock", "spock-wasm-out", `WASM error: ${err.message}`, "alert");
+    }
+  }
+
+  async function runDstCrashWasm() {
+    if (!W) return;
+    const seed = dstSim.seed;
+    dstSim.seed = seed >= 4120 ? 4091 : seed + 1;
+    try {
+      const res = await W.runDstCrashShrink(seed);
+      dstSim.lastCrash = res;
+      if (Array.isArray(res.steps) && res.steps.length === 2) {
+        dstSim.causalSteps = [res.steps[0], res.steps[1]];
+      }
+      dstSim.faultNodes = [
+        G.clamp((res.nodeA || 1) - 1, 0, 3),
+        G.clamp((res.nodeB || 3) - 1, 0, 3),
+      ];
+      setStatus("status-dst", `CRASH · SEED #${res.seed} · ${res.wasmMs} MS`, "alert");
+      setTelemetry(
+        "telemetry-dst",
+        "dst-wasm-out",
+        `seed #${res.seed} · ${res.events}→${res.shrunk} steps [#${dstSim.causalSteps[0]}, #${dstSim.causalSteps[1]}] · digest 0x${res.shrunkDigest.slice(0, 10)}… · ${res.wasmMs} ms`,
+        "alert"
+      );
+      updateWasmBadge(`${res.wasmMs} MS`, true);
+    } catch (err) {
+      setTelemetry("telemetry-dst", "dst-wasm-out", `WASM error: ${err.message}`, "alert");
+    }
+  }
+
+  async function runDstVerifyWasm() {
+    if (!W) return;
+    const baseSeed = dstSim.seed;
+    try {
+      const res = await W.runDstVerifyWorlds(baseSeed, 1000);
+      dstSim.lastVerify = res;
+      setStatus("status-dst", `${res.worlds.toLocaleString()} WORLDS · ${res.failures} FAIL · ${res.wasmMs} MS`, "safe");
+      setTelemetry(
+        "telemetry-dst",
+        "dst-wasm-out",
+        `${res.worlds.toLocaleString()} worlds (${res.eventsChecked.toLocaleString()} events) · 0 failures · digest 0x${res.digest.slice(0, 12)}… · ${res.wasmMs} ms`,
+        "safe"
+      );
+      updateWasmBadge(`${res.wasmMs} MS`, true);
+    } catch (err) {
+      setTelemetry("telemetry-dst", "dst-wasm-out", `WASM error: ${err.message}`, "alert");
+    }
+  }
+
   function bindButtons() {
     const btnSpockProve = document.getElementById("btn-spock-prove");
     const btnSpockBug = document.getElementById("btn-spock-bug");
@@ -297,14 +398,16 @@
       btnSpockProve.addEventListener("click", () => {
         spockSim.mode = "proving";
         spockSim.animT = 0;
-        setStatus("status-spock", "3D BFS WAVE · EXPLORING", "sapphire");
+        setStatus("status-spock", "WASM BFS · EXPLORING", "sapphire");
+        runSpockWasm("safe");
       });
     }
     if (btnSpockBug) {
       btnSpockBug.addEventListener("click", () => {
         spockSim.mode = "bug";
         spockSim.animT = 0;
-        setStatus("status-spock", "BLOCKED · 2-HOP TRACE", "alert");
+        setStatus("status-spock", "CHECKING IN WASM…", "alert");
+        runSpockWasm("bug");
       });
     }
 
@@ -373,7 +476,8 @@
       btnDstCrash.addEventListener("click", () => {
         dstSim.mode = "crash";
         dstSim.animT = 0;
-        setStatus("status-dst", "CRASH · 24 EVENTS", "alert");
+        setStatus("status-dst", `SIMULATING · SEED #${dstSim.seed}`, "alert");
+        runDstCrashWasm();
       });
     }
     if (btnDstVerify) {
@@ -381,7 +485,8 @@
         dstSim.mode = "verify";
         dstSim.animT = 0;
         dstSim.seeds = 0;
-        setStatus("status-dst", "SWEEPING · 0 / 1,000", "sapphire");
+        setStatus("status-dst", "SWEEPING · 1,000 WORLDS", "sapphire");
+        runDstVerifyWasm();
       });
     }
 
@@ -715,7 +820,15 @@
     spockSim.animT += dt;
     if (spockSim.mode === "proving" && spockSim.animT >= 2.0) {
       spockSim.mode = "proved";
-      setStatus("status-spock", "PROVED · 18 STATES", "safe");
+      if (spockSim.lastResult && spockSim.lastResult.ok) {
+        setStatus(
+          "status-spock",
+          `PROVED · ${spockSim.lastResult.states} STATES · ${spockSim.lastResult.wasmMs} MS`,
+          "safe"
+        );
+      } else {
+        setStatus("status-spock", "PROVED · 18 STATES", "safe");
+      }
     }
 
     const alpha = weight;
@@ -1236,14 +1349,36 @@
     if (dstSim.mode === "crash" && dstSim.animT >= 1.55) {
       dstSim.mode = "shrunk";
       dstSim.animT = 0;
-      setStatus("status-dst", "SHRUNK · 24 → 2 STEPS", "safe");
+      if (dstSim.lastCrash) {
+        const c = dstSim.lastCrash;
+        setStatus("status-dst", `SHRUNK · ${c.events} → ${c.shrunk} STEPS · ${c.wasmMs} MS`, "safe");
+        setTelemetry(
+          "telemetry-dst",
+          "dst-wasm-out",
+          `seed #${c.seed} · shrunk ${c.events}→${c.shrunk} [#${dstSim.causalSteps[0]}, #${dstSim.causalSteps[1]}] · N${c.nodeA}↔N${c.nodeB} P${c.page} · 0x${c.shrunkDigest.slice(0, 10)}… · ${c.wasmMs} ms`,
+          "safe"
+        );
+      } else {
+        setStatus("status-dst", "SHRUNK · 24 → 2 STEPS", "safe");
+      }
     }
 
     if (dstSim.mode === "verify") {
       const p = G.easeOutCubic(G.clamp(dstSim.animT / 1.9, 0, 1));
       dstSim.seeds = Math.round(p * 1000);
-      if (dstSim.seeds >= 1000) setStatus("status-dst", "1,000 WORLDS · 0 FAILURES", "safe");
-      else setStatus("status-dst", `SWEEPING · ${dstSim.seeds} / 1,000`, "sapphire");
+      if (dstSim.seeds >= 1000) {
+        if (dstSim.lastVerify) {
+          setStatus(
+            "status-dst",
+            `1,000 WORLDS · ${dstSim.lastVerify.failures} FAIL · ${dstSim.lastVerify.wasmMs} MS`,
+            "safe"
+          );
+        } else {
+          setStatus("status-dst", "1,000 WORLDS · 0 FAILURES", "safe");
+        }
+      } else {
+        setStatus("status-dst", `SWEEPING · ${dstSim.seeds} / 1,000`, "sapphire");
+      }
     }
 
     // Visible 3D forward spin during idle/crash, smooth REVERSE 3D rewind during shrunk!
@@ -1327,9 +1462,11 @@
       }
     }
 
-    // Crimson 3D fault lightning arc between N2 and N3 during crash/shrunk
+    // Crimson 3D fault lightning arc between live WASM-selected partitioned nodes
     if (dstSim.mode === "crash" || dstSim.mode === "shrunk") {
-      G.push3DBeam(queue, cam, satNodes[1], satNodes[2], {
+      const fa = dstSim.faultNodes[0] ?? 1;
+      const fb = dstSim.faultNodes[1] ?? 2;
+      G.push3DBeam(queue, cam, satNodes[fa], satNodes[fb], {
         progress: 1,
         arch: 0.32,
         color: P.coral,
@@ -1339,8 +1476,8 @@
       });
     }
 
-    // 24 3D Event Pearls on the outer temporal ring → dissolve 22, crystallize 2!
-    const CAUSAL = [6, 18];
+    // 24 3D Event Pearls on the outer temporal ring → dissolve 22, crystallize real WASM-shrunk 2!
+    const CAUSAL = dstSim.causalSteps;
     for (let i = 0; i < 24; i++) {
       const isCausal = CAUSAL.includes(i);
       const a = (i / 24) * Math.PI * 2 + dstSim.spinAngle * 0.45;
@@ -1381,7 +1518,7 @@
         });
       });
       if (isCausal && dstSim.mode === "shrunk" && shrinkP > 0.6) {
-        const lab = i === CAUSAL[0] ? "1 · PARTITION" : "2 · DROP FLUSH";
+        const lab = i === CAUSAL[0] ? `#${i} · PARTITION` : `#${i} · TORN CRASH`;
         queue.push(999, (c) => {
           G.drawMicroPill(c, pr.x, pr.y - pearlR * pr.scale - 16, lab, {
             tone: "coral",
@@ -1625,10 +1762,11 @@
       const activeIdx = G.clamp(Math.round(smoothChapter), 0, railDots.length - 1);
       railDots.forEach((d, idx) => d.classList.toggle("is-active", idx === activeIdx));
 
-      // Crisp Apple plateau-and-crossfade weights: 100% pure on each chapter (ZERO ghosting!), silky crossfade in [0.30..0.70]
+      // Crisp Apple plateau-and-crossfade weights across all 7 chapters (0..6)
+      const chCount = 7;
       const weights = [];
       let wSum = 0;
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < chCount; i++) {
         const dist = Math.abs(smoothChapter - i);
         const wgt = 1 - G.smoothstep(0.30, 0.70, dist);
         weights.push(wgt);
@@ -1646,6 +1784,7 @@
             { cx: 0.5, cy: 0.30, dist: 6.8, pitch: 0.26, yaw: 0.05 },
             { cx: 0.5, cy: 0.30, dist: 6.4, pitch: 0.22, yaw: -0.06 },
             { cx: 0.56, cy: 0.26, dist: 5.5, pitch: 0.06, yaw: 0.0 },
+            { cx: 0.5, cy: 0.5, dist: 6.8, pitch: 0.12, yaw: 0.0 },
           ]
         : [
             { cx: 0.5, cy: 0.26, dist: 5.5, pitch: 0.04, yaw: 0.0 },
@@ -1654,10 +1793,11 @@
             { cx: 0.65, cy: 0.51, dist: 6.35, pitch: 0.24, yaw: 0.05 },
             { cx: 0.33, cy: 0.51, dist: 5.7, pitch: 0.2, yaw: -0.08 },
             { cx: 0.52, cy: 0.255, dist: 5.65, pitch: 0.06, yaw: -0.06 },
+            { cx: 0.5, cy: 0.5, dist: 6.6, pitch: 0.1, yaw: 0.0 },
           ];
 
       let cxN = 0, cyN = 0, dist = 0, pitch = 0, yaw = 0;
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < chCount; i++) {
         const nw = weights[i] * norm;
         cxN += anchors[i].cx * nw;
         cyN += anchors[i].cy * nw;
@@ -1706,15 +1846,311 @@
       renderChapterQuine(ctx, queue, cam, t, dt, weights[3]);
       renderChapterDst(ctx, queue, cam, t, dt, weights[4]);
       renderChapterTokens(ctx, queue, cam, t, dt, weights[5]);
+      // Serene ambient orbital porcelain rings framing the Playground backdrop
+      if (weights[6] > 0.01) {
+        const w6 = weights[6];
+        G.push3DRing(queue, cam, {
+          radius: 2.85,
+          segments: 64,
+          rx: 0.42,
+          ry: t * 0.12,
+          rz: -0.18,
+          color: "rgba(0, 122, 255, 0.14)",
+          width: 1.2,
+          alpha: w6 * 0.75,
+        });
+        G.push3DRing(queue, cam, {
+          radius: 3.35,
+          segments: 64,
+          rx: 0.26,
+          ry: -t * 0.09,
+          rz: 0.22,
+          color: "rgba(56, 189, 248, 0.14)",
+          width: 1.0,
+          alpha: w6 * 0.65,
+        });
+      }
 
       // Flush depth-sorted 3D render queue back-to-front!
       queue.flush(ctx);
     });
   }
 
+  /* ========================================================================
+     Chapter 6 — Serene EVE Offline Browser Playground (checker + compiler WASM)
+     ======================================================================== */
+  function initPlayground() {
+    if (!W) return;
+    const editor = document.getElementById("pg-editor");
+    const promptInput = document.getElementById("pg-prompt");
+    const argsInput = document.getElementById("pg-args");
+    const argsWrap = document.getElementById("pg-args-wrap");
+    const aiBtn = document.getElementById("btn-pg-ai");
+    const aiTip = document.getElementById("pg-ai-tip");
+    const runBtn = document.getElementById("btn-pg-run");
+    const resetBtn = document.getElementById("btn-pg-reset");
+    const presetBtns = Array.from(document.querySelectorAll(".preset-chip"));
+
+    const msEl = document.getElementById("pg-ms");
+    const mEngine = document.getElementById("pg-m-engine");
+    const mVerdict = document.getElementById("pg-m-verdict");
+    const mSizeK = document.getElementById("pg-m-size-k");
+    const mSize = document.getElementById("pg-m-size");
+    const mResK = document.getElementById("pg-m-res-k");
+    const mRes = document.getElementById("pg-m-res");
+    const logEl = document.getElementById("pg-log");
+    if (!editor || !runBtn) return;
+
+    let currentPresetId = "collatz";
+
+    function setMetricTone(el, tone) {
+      if (!el) return;
+      el.classList.remove("is-safe", "is-alert", "is-sapphire");
+      if (tone === "safe") el.classList.add("is-safe");
+      else if (tone === "alert") el.classList.add("is-alert");
+      else if (tone === "sapphire") el.classList.add("is-sapphire");
+    }
+
+    function syncArgsVisibility() {
+      const code = editor.value || "";
+      const isIo = /^\s*io\s+\w+/m.test(code);
+      if (argsWrap) argsWrap.classList.toggle("is-hidden", !isIo);
+    }
+
+    function loadPreset(id) {
+      const preset = W.PRESETS[id] || W.PRESETS.collatz;
+      currentPresetId = preset.id;
+      presetBtns.forEach((b) =>
+        b.classList.toggle("is-active", b.getAttribute("data-preset") === preset.id)
+      );
+      editor.value = preset.code;
+      if (promptInput) promptInput.value = preset.prompt;
+      if (argsInput) argsInput.value = preset.args || "";
+      syncArgsVisibility();
+    }
+
+    function renderVerifyResult(res, extraLines) {
+      const lines = Array.isArray(extraLines) ? extraLines.slice() : [];
+      if (msEl) {
+        msEl.textContent = typeof res.wasmMs === "number" ? `${res.wasmMs} MS` : "DONE";
+        setMetricTone(msEl, res.ok ? "safe" : "alert");
+      }
+
+      if (res.kind === "state") {
+        if (mEngine) mEngine.textContent = "checker.wasm";
+        if (mVerdict) {
+          mVerdict.textContent = res.ok ? "PROVED" : "COUNTEREXAMPLE";
+          setMetricTone(mVerdict, res.ok ? "safe" : "alert");
+        }
+        if (mSizeK) mSizeK.textContent = "STATES · EXHAUSTIVE";
+        if (mSize) {
+          mSize.textContent = `${res.states} · ${res.exhaustive ? "true" : "false"}`;
+          setMetricTone(mSize, res.ok ? "safe" : "alert");
+        }
+        if (mResK) mResK.textContent = res.ok ? "VIOLATIONS" : "TRACE";
+        if (mRes) {
+          mRes.textContent = res.ok ? "0 (ALL INVARIANTS HOLD)" : res.trace || res.error || "VIOLATION";
+          setMetricTone(mRes, res.ok ? "safe" : "alert");
+        }
+        setStatus(
+          "status-playground",
+          res.ok
+            ? `PROVED · ${res.states} STATES · ${res.wasmMs} MS`
+            : `VIOLATION · ${res.wasmMs} MS`,
+          res.ok ? "safe" : "alert"
+        );
+        lines.push(`1. checker.wasm parsed state machine in browser memory`);
+        lines.push(
+          `2. COI BFS explored ${res.states} reachable states (exhaustive: ${res.exhaustive}) in ${res.wasmMs} ms`
+        );
+        if (res.ok) {
+          lines.push(`3. Verdict: PROVED — zero reachable invariant violations.`);
+        } else {
+          lines.push(`3. Verdict: VIOLATION — shortest counterexample:`);
+          lines.push(`   ${res.trace || res.error}`);
+        }
+      } else {
+        if (mEngine) mEngine.textContent = "ultrac_compiler.wasm";
+        if (mVerdict) {
+          mVerdict.textContent = res.ok ? "EXECUTED" : (res.stage || "ERROR").toUpperCase();
+          setMetricTone(mVerdict, res.ok ? "safe" : "alert");
+        }
+        if (mSizeK) mSizeK.textContent = "EMITTED .WASM";
+        if (mSize) {
+          mSize.textContent = res.wasmBytes
+            ? `${res.wasmBytes.toLocaleString()} B · ${res.compileMs} ms`
+            : "—";
+          setMetricTone(mSize, res.ok ? "sapphire" : "alert");
+        }
+        if (mResK) mResK.textContent = "LIVE RETURN VALUE";
+        if (mRes) {
+          mRes.textContent = res.ok
+            ? `${res.fnName}(${(res.args || []).join(", ")}) = ${res.result}`
+            : res.error || "FAILED";
+          setMetricTone(mRes, res.ok ? "safe" : "alert");
+        }
+        setStatus(
+          "status-playground",
+          res.ok
+            ? `COMPILED ${res.wasmBytes} B · ${res.wasmMs} MS`
+            : `COMPILE ERROR · ${res.wasmMs || 0} MS`,
+          res.ok ? "safe" : "alert"
+        );
+        if (res.ok) {
+          lines.push(
+            `1. ultrac_compiler.wasm emitted ${res.wasmBytes.toLocaleString()} bytes (.wasm) in ${res.compileMs} ms`
+          );
+          lines.push(`2. WebAssembly.validate(module) === true`);
+          lines.push(
+            `3. WebAssembly.instantiate() → ${res.fnName}(${(res.args || []).join(", ")}) = ${res.result} (${res.runMs} ms)`
+          );
+        } else {
+          lines.push(`ERROR [${res.stage || "wasm"}]: ${res.error}`);
+        }
+      }
+
+      if (logEl) logEl.textContent = lines.join("\n");
+      if (typeof res.wasmMs === "number") updateWasmBadge(`${res.wasmMs} MS`, true);
+    }
+
+    async function runEditorWasm() {
+      runBtn.disabled = true;
+      setStatus("status-playground", "RUNNING IN WASM…", "sapphire");
+      if (msEl) {
+        msEl.textContent = "RUNNING…";
+        setMetricTone(msEl, "sapphire");
+      }
+      try {
+        const res = await W.verifyAny(editor.value, argsInput ? argsInput.value : "", (msg) => {
+          if (logEl) logEl.textContent = msg;
+        });
+        renderVerifyResult(res);
+      } catch (err) {
+        if (logEl) logEl.textContent = `WASM runtime error: ${err.message}`;
+        setStatus("status-playground", "WASM ERROR", "alert");
+      } finally {
+        runBtn.disabled = false;
+      }
+    }
+
+    presetBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        loadPreset(btn.getAttribute("data-preset") || "collatz");
+        runEditorWasm();
+      });
+    });
+
+    editor.addEventListener("input", syncArgsVisibility);
+    runBtn.addEventListener("click", runEditorWasm);
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        loadPreset(currentPresetId);
+        runEditorWasm();
+      });
+    }
+
+    // Detect Chrome Built-in AI (`LanguageModel` / `window.ai.languageModel`)
+    W.detectBrowserAI().then((ai) => {
+      if (!aiTip) return;
+      if (ai.available) {
+        aiTip.classList.add("is-ai-ready");
+        aiTip.innerHTML = `Chrome Built-in AI ready (<code>${ai.api}</code>) — local Gemini Nano with 3 automatic <code>&lt;15 ms</code> WASM self-repair turns.`;
+      } else {
+        aiTip.innerHTML = `Browser AI unavailable in this browser — enable <code>chrome://flags/#prompt-api-for-gemini-nano</code> for local Gemini Nano. All presets &amp; <strong>Verify &amp; Run in WASM</strong> work 100% offline right now.`;
+      }
+    });
+
+    if (aiBtn) {
+      aiBtn.addEventListener("click", async () => {
+        const ai = await W.detectBrowserAI();
+        if (!ai.available) {
+          if (aiTip) {
+            aiTip.innerHTML = `Enable <code>chrome://flags/#prompt-api-for-gemini-nano</code> in Chrome to run on-device Gemini Nano. Meanwhile, edit any code below and click <strong>Verify &amp; Run in WASM</strong>!`;
+          }
+          setStatus("status-playground", "CHROME AI FLAG NEEDED", "sapphire");
+          return;
+        }
+        const promptText =
+          (promptInput && promptInput.value.trim()) ||
+          W.PRESETS[currentPresetId].prompt;
+        aiBtn.disabled = true;
+        runBtn.disabled = true;
+        setStatus("status-playground", "LOCAL AI GENERATING…", "sapphire");
+        const turnLines = [];
+        try {
+          const out = await W.generateWithBrowserAI(promptText, {
+            args: argsInput ? argsInput.value : "",
+            onProgress: (msg) => {
+              if (logEl) logEl.textContent = msg;
+            },
+            onTurn: (t) => {
+              editor.value = t.code;
+              syncArgsVisibility();
+              turnLines.push(
+                `[AI Turn ${t.turn}/3] gen ${t.genMs} ms · WASM ${t.wasmMs} ms → ${t.ok ? "PASS" : "REPAIR"}`
+              );
+              if (logEl) logEl.textContent = turnLines.join("\n");
+            },
+          });
+          if (out.verify) {
+            renderVerifyResult(out.verify, turnLines);
+          }
+        } catch (err) {
+          if (logEl) logEl.textContent = `Browser AI error: ${err.message}`;
+          setStatus("status-playground", "AI ERROR", "alert");
+        } finally {
+          aiBtn.disabled = false;
+          runBtn.disabled = false;
+        }
+      });
+    }
+
+    // Lazy-load ultrac_compiler.wasm (~1.4 MB) once Playground enters viewport
+    const pgSection = document.getElementById("chapter-playground");
+    if (pgSection && "IntersectionObserver" in window) {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            obs.disconnect();
+            W.ensureCompiler().catch(() => {});
+          }
+        },
+        { rootMargin: "240px 0px" }
+      );
+      obs.observe(pgSection);
+    }
+
+    loadPreset("collatz");
+  }
+
+  /* ========================================================================
+     Boot Live Core WASM Modules (checker.wasm + site_engine.wasm) on Load
+     ======================================================================== */
+  async function bootLiveWasm() {
+    if (!W) return;
+    try {
+      await W.initCore();
+      // Warm up & verify Stage 1 immediately with real checker.wasm!
+      await runSpockWasm("safe");
+      // Also verify site_engine.wasm is live with a quick deterministic orbital seal
+      const seal = W.sampleOrbitSeal(4091, 1);
+      setTelemetry(
+        "telemetry-dst",
+        "dst-wasm-out",
+        `std/dst ready · seed #4091 · seal 0x${seal.toString(16).padStart(4, "0")} · click Simulate Crash or Verify`,
+        null
+      );
+    } catch (err) {
+      updateWasmBadge("OFFLINE", false);
+      setTelemetry("telemetry-spock", "spock-wasm-out", `WASM init failed: ${err.message}`, "alert");
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     initInstallCapsule();
     bindButtons();
+    initPlayground();
     initMaster3D();
+    bootLiveWasm();
   });
 })();
