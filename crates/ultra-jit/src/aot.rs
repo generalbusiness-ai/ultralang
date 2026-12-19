@@ -3048,6 +3048,21 @@ struct LoopOptGuard {
     hoisted_ro_bytes: Vec<(String, Option<HoistedBytes>)>,
 }
 
+#[derive(Clone, Copy)]
+enum MapLookupKind {
+    GetI64(ClVal),
+    Has,
+    GetPtr,
+    GetLen,
+}
+
+#[derive(Clone, Copy)]
+enum MapInlineOp {
+    Lookup(MapLookupKind),
+    AddI64(ClVal),
+    SetI64(ClVal),
+}
+
 struct AotIoCtx<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     ptr_ty: types::Type,
@@ -4471,9 +4486,7 @@ impl AotIoCtx<'_, '_> {
                     let vkp = self.eval_arg(kptr);
                     let vkl = self.eval_arg(klen);
                     let vv = self.eval_arg(val);
-                    self.b
-                        .ins()
-                        .call(self.rt_refs.map_set_i64, &[vm, vkp, vkl, vv]);
+                    self.emit_map_set_i64_inline(vm, vkp, vkl, vv);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::MapClear { map } => {
@@ -6000,15 +6013,13 @@ impl AotIoCtx<'_, '_> {
                 let vm = self.eval_arg(map);
                 let vkp = self.eval_arg(kptr);
                 let vkl = self.eval_arg(klen);
-                let inst = self.b.ins().call(self.rt_refs.map_get_ptr, &[vm, vkp, vkl]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_map_lookup_inline(vm, vkp, vkl, MapLookupKind::GetPtr))
             }
             IoExpr::MapGetLen { map, kptr, klen } => {
                 let vm = self.eval_arg(map);
                 let vkp = self.eval_arg(kptr);
                 let vkl = self.eval_arg(klen);
-                let inst = self.b.ins().call(self.rt_refs.map_get_len, &[vm, vkp, vkl]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_map_lookup_inline(vm, vkp, vkl, MapLookupKind::GetLen))
             }
             IoExpr::MapGetI64 {
                 map,
@@ -6020,13 +6031,13 @@ impl AotIoCtx<'_, '_> {
                 let vkp = self.eval_arg(kptr);
                 let vkl = self.eval_arg(klen);
                 let vd = self.eval_arg(default);
-                Ok(self.emit_map_lookup_inline(vm, vkp, vkl, Some(vd)))
+                Ok(self.emit_map_lookup_inline(vm, vkp, vkl, MapLookupKind::GetI64(vd)))
             }
             IoExpr::MapHas { map, kptr, klen } => {
                 let vm = self.eval_arg(map);
                 let vkp = self.eval_arg(kptr);
                 let vkl = self.eval_arg(klen);
-                Ok(self.emit_map_lookup_inline(vm, vkp, vkl, None))
+                Ok(self.emit_map_lookup_inline(vm, vkp, vkl, MapLookupKind::Has))
             }
             IoExpr::MapDel { map, kptr, klen } => {
                 let vm = self.eval_arg(map);
@@ -6263,8 +6274,7 @@ impl AotIoCtx<'_, '_> {
                 let vkp = self.eval_arg(kptr);
                 let vkl = self.eval_arg(klen);
                 let vd = self.eval_arg(delta);
-                let inst = self.b.ins().call(self.rt_refs.map_add_i64, &[vm, vkp, vkl, vd]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_map_add_i64_inline(vm, vkp, vkl, vd))
             }
             IoExpr::ClockNs => {
                 let inst = self.b.ins().call(self.rt_refs.clock_ns, &[]);
@@ -8246,39 +8256,117 @@ impl AotIoCtx<'_, '_> {
         self.b.block_params(join)[0]
     }
 
-    /// Inline fast-path for `IoExpr::MapGetI64` (`def_opt = Some(def)`) and `IoExpr::MapHas`
-    /// (`def_opt = None`):
-    /// - Bit-for-bit identical `__ultra_hash_u64` + `UltraMap` linear-probe lookup for keys of
-    ///   length `1..=32` (handling hits, misses, collisions, and `ULTRA_MAP_TOMB` tombstones
-    ///   100% inline with zero C-ABI calls!).
-    /// - Exact `UltraMap` offsets (`entries=0`, `buckets=24`, `bcap=32`) and 64-byte
-    ///   `UltraMapEntry` offsets (`key=0`, `klen=8`, `ival=32`, `hash=40`, `is_int=56`).
-    /// - Cold fallback (`set_cold_block`) to `__ultra_map_get_i64` / `__ultra_map_has` for
-    ///   empty/NULL keys (`kp == 0 || kl <= 0`) and long keys (`kl > 32`).
+    fn emit_map_op_call(
+        &mut self,
+        h: ClVal,
+        kp: ClVal,
+        kl: ClVal,
+        op: MapInlineOp,
+    ) -> Option<ClVal> {
+        match op {
+            MapInlineOp::Lookup(MapLookupKind::GetI64(def)) => {
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.map_get_i64, &[h, kp, kl, def]);
+                Some(self.b.inst_results(inst)[0])
+            }
+            MapInlineOp::Lookup(MapLookupKind::Has) => {
+                let inst = self.b.ins().call(self.rt_refs.map_has, &[h, kp, kl]);
+                Some(self.b.inst_results(inst)[0])
+            }
+            MapInlineOp::Lookup(MapLookupKind::GetPtr) => {
+                let inst = self.b.ins().call(self.rt_refs.map_get_ptr, &[h, kp, kl]);
+                Some(self.b.inst_results(inst)[0])
+            }
+            MapInlineOp::Lookup(MapLookupKind::GetLen) => {
+                let inst = self.b.ins().call(self.rt_refs.map_get_len, &[h, kp, kl]);
+                Some(self.b.inst_results(inst)[0])
+            }
+            MapInlineOp::AddI64(delta) => {
+                let inst = self
+                    .b
+                    .ins()
+                    .call(self.rt_refs.map_add_i64, &[h, kp, kl, delta]);
+                Some(self.b.inst_results(inst)[0])
+            }
+            MapInlineOp::SetI64(val) => {
+                self.b
+                    .ins()
+                    .call(self.rt_refs.map_set_i64, &[h, kp, kl, val]);
+                None
+            }
+        }
+    }
+
+    /// Inline fast-path for `IoExpr::MapGetI64`, `IoExpr::MapHas`, `IoExpr::MapGetPtr`,
+    /// and `IoExpr::MapGetLen`.
     fn emit_map_lookup_inline(
         &mut self,
         h: ClVal,
         kp: ClVal,
         kl: ClVal,
-        def_opt: Option<ClVal>,
+        kind: MapLookupKind,
     ) -> ClVal {
+        self.emit_map_op_inline(h, kp, kl, MapInlineOp::Lookup(kind))
+            .expect("map lookup returns i64")
+    }
+
+    /// Inline hit fast-path for `IoExpr::MapAddI64`: existing occupied `is_int != 0` slots
+    /// perform wrapping `slot.ival += delta` and return `new_val` with zero C-ABI calls;
+    /// misses, `is_int == 0` transitions, and NULL/empty/`kl > 32` keys fall back via
+    /// `set_cold_block` to `__ultra_map_add_i64`.
+    fn emit_map_add_i64_inline(
+        &mut self,
+        h: ClVal,
+        kp: ClVal,
+        kl: ClVal,
+        delta: ClVal,
+    ) -> ClVal {
+        self.emit_map_op_inline(h, kp, kl, MapInlineOp::AddI64(delta))
+            .expect("map_add_i64 returns i64")
+    }
+
+    /// Inline hit fast-path for `IoStmt::MapSetI64`: existing occupied `is_int != 0` slots
+    /// store `val` directly to `slot.ival` with zero C-ABI calls; misses, `is_int == 0`
+    /// transitions, and NULL/empty/`kl > 32` keys fall back via `set_cold_block` to
+    /// `__ultra_map_set_i64`.
+    fn emit_map_set_i64_inline(&mut self, h: ClVal, kp: ClVal, kl: ClVal, val: ClVal) {
+        let _ = self.emit_map_op_inline(h, kp, kl, MapInlineOp::SetI64(val));
+    }
+
+    /// Shared inline `__ultra_hash_u64` + `UltraMap` linear-probe fast-path for keys of
+    /// length `1..=32`:
+    /// - Exact `UltraMap` offsets (`entries=0`, `buckets=24`, `bcap=32`) and 64-byte
+    ///   `UltraMapEntry` offsets (`key=0`, `klen=8`, `val=16`, `vlen=24`, `ival=32`,
+    ///   `hash=40`, `is_int=56`).
+    /// - Handles hits, misses, collisions, and `ULTRA_MAP_TOMB` (`-1`) tombstones inline.
+    /// - Cold fallback (`set_cold_block`) to the C runtime for NULL handles, empty/NULL
+    ///   keys (`kp == 0 || kl <= 0`), long keys (`kl > 32`), and mutating misses /
+    ///   string-to-int transitions.
+    fn emit_map_op_inline(
+        &mut self,
+        h: ClVal,
+        kp: ClVal,
+        kl: ClVal,
+        op: MapInlineOp,
+    ) -> Option<ClVal> {
         if !cfg!(target_endian = "little") || self.ptr_ty != types::I64 {
-            let inst = if let Some(def) = def_opt {
-                self.b
-                    .ins()
-                    .call(self.rt_refs.map_get_i64, &[h, kp, kl, def])
-            } else {
-                self.b.ins().call(self.rt_refs.map_has, &[h, kp, kl])
-            };
-            return self.b.inst_results(inst)[0];
+            return self.emit_map_op_call(h, kp, kl, op);
         }
 
         let mf = MemFlagsData::new();
         let zero = self.b.ins().iconst(types::I64, 0);
         let neg1 = self.b.ins().iconst(types::I64, -1);
-        let miss_val = def_opt.unwrap_or(zero);
+        let miss_val = match op {
+            MapInlineOp::Lookup(MapLookupKind::GetI64(def)) => Some(def),
+            MapInlineOp::Lookup(MapLookupKind::Has) => Some(zero),
+            MapInlineOp::Lookup(MapLookupKind::GetPtr) => Some(zero),
+            MapInlineOp::Lookup(MapLookupKind::GetLen) => Some(neg1),
+            MapInlineOp::AddI64(_) | MapInlineOp::SetI64(_) => None,
+        };
+        let returns_val = !matches!(op, MapInlineOp::SetI64(_));
 
-        let chk_key_blk = self.new_block();
         let chk_bcap_blk = self.new_block();
         let hash_start_blk = self.new_block();
         let hash_w8_loop = self.new_block();
@@ -8334,17 +8422,12 @@ impl AotIoCtx<'_, '_> {
         self.b.append_block_param(hash_tail_mix, types::I64);
         self.b.append_block_param(hash_fin, types::I64);
         self.b.append_block_param(probe_hdr, types::I64);
-        self.b.append_block_param(join, types::I64);
+        if returns_val {
+            self.b.append_block_param(join, types::I64);
+        }
 
-        // Null map handle -> miss_val immediately.
-        let h_null = self.b.ins().icmp(IntCC::Equal, h, zero);
-        self.b
-            .ins()
-            .brif(h_null, join, &[miss_val.into()], chk_key_blk, &[]);
-
-        // chk_key_blk: route kp == 0 or kl <= 0 or kl > 32 to cold C runtime.
-        self.b.switch_to_block(chk_key_blk);
-        self.b.seal_block(chk_key_blk);
+        // Single fast-path guard: route h == 0, kp == 0, kl <= 0, or kl > 32 to cold C runtime.
+        let h_z = self.b.ins().icmp(IntCC::Equal, h, zero);
         let kp_z = self.b.ins().icmp(IntCC::Equal, kp, zero);
         let kl_m1 = self.b.ins().iadd_imm_s(kl, -1);
         let c32 = self.b.ins().iconst(types::I64, 32);
@@ -8352,7 +8435,8 @@ impl AotIoCtx<'_, '_> {
             .b
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, kl_m1, c32);
-        let go_cold = self.b.ins().bor(kp_z, kl_bad);
+        let ptr_bad = self.b.ins().bor(h_z, kp_z);
+        let go_cold = self.b.ins().bor(ptr_bad, kl_bad);
         self.b
             .ins()
             .brif(go_cold, cold_blk, &[], chk_bcap_blk, &[]);
@@ -8362,16 +8446,19 @@ impl AotIoCtx<'_, '_> {
         self.b.seal_block(chk_bcap_blk);
         let bcap = self.b.ins().load(types::I64, mf, h, 32);
         let bcap_z = self.b.ins().icmp(IntCC::Equal, bcap, zero);
-        self.b
-            .ins()
-            .brif(bcap_z, join, &[miss_val.into()], hash_start_blk, &[]);
+        if let Some(mv) = miss_val {
+            self.b
+                .ins()
+                .brif(bcap_z, join, &[mv.into()], hash_start_blk, &[]);
+        } else {
+            self.b
+                .ins()
+                .brif(bcap_z, cold_blk, &[], hash_start_blk, &[]);
+        }
 
         // hash_start_blk: inline __ultra_hash_u64(kp, kl) for 1 <= kl <= 32.
         self.b.switch_to_block(hash_start_blk);
         self.b.seal_block(hash_start_blk);
-        let buckets = self.b.ins().load(types::I64, mf, h, 24);
-        let entries = self.b.ins().load(types::I64, mf, h, 0);
-        let mask = self.b.ins().iadd_imm_s(bcap, -1);
         let fnv = self
             .b
             .ins()
@@ -8537,7 +8624,8 @@ impl AotIoCtx<'_, '_> {
         let th2 = self.b.ins().bxor(tm, tsh);
         self.b.ins().jump(hash_fin, &[th2.into()]);
 
-        // hash_fin(hv): SplitMix64 finalizer (exact match to __ultra_hash_u64).
+        // hash_fin(hv): SplitMix64 finalizer (exact match to __ultra_hash_u64), plus load
+        // buckets/entries right before probing to minimize live register pressure during hash.
         self.b.switch_to_block(hash_fin);
         self.b.seal_block(hash_fin);
         let fh0 = self.b.block_params(hash_fin)[0];
@@ -8557,6 +8645,9 @@ impl AotIoCtx<'_, '_> {
         let fh4 = self.b.ins().imul(fh3, fin2);
         let fs3 = self.b.ins().ushr_imm_u(fh4, 31);
         let hash = self.b.ins().bxor(fh4, fs3);
+        let buckets = self.b.ins().load(types::I64, mf, h, 24);
+        let entries = self.b.ins().load(types::I64, mf, h, 0);
+        let mask = self.b.ins().iadd_imm_s(bcap, -1);
         let p0 = self.b.ins().band(hash, mask);
         self.b.ins().jump(probe_hdr, &[p0.into()]);
 
@@ -8567,9 +8658,15 @@ impl AotIoCtx<'_, '_> {
         let bp = self.b.ins().iadd(buckets, b_off);
         let b = self.b.ins().load(types::I64, mf, bp, 0);
         let is_empty = self.b.ins().icmp(IntCC::Equal, b, zero);
-        self.b
-            .ins()
-            .brif(is_empty, join, &[miss_val.into()], probe_nonempty, &[]);
+        if let Some(mv) = miss_val {
+            self.b
+                .ins()
+                .brif(is_empty, join, &[mv.into()], probe_nonempty, &[]);
+        } else {
+            self.b
+                .ins()
+                .brif(is_empty, cold_blk, &[], probe_nonempty, &[]);
+        }
 
         // probe_nonempty: skip tombstones (ULTRA_MAP_TOMB == -1).
         self.b.switch_to_block(probe_nonempty);
@@ -8715,33 +8812,72 @@ impl AotIoCtx<'_, '_> {
         // hit_blk: key matched!
         self.b.switch_to_block(hit_blk);
         self.b.seal_block(hit_blk);
-        if let Some(def) = def_opt {
-            let is_int = self.b.ins().load(types::I64, mf, ep, 56);
-            let ival = self.b.ins().load(types::I64, mf, ep, 32);
-            let ok = self.b.ins().icmp(IntCC::NotEqual, is_int, zero);
-            let res = self.b.ins().select(ok, ival, def);
-            self.b.ins().jump(join, &[res.into()]);
-        } else {
-            let one = self.b.ins().iconst(types::I64, 1);
-            self.b.ins().jump(join, &[one.into()]);
+        match op {
+            MapInlineOp::Lookup(MapLookupKind::GetI64(def)) => {
+                let is_int = self.b.ins().load(types::I64, mf, ep, 56);
+                let ival = self.b.ins().load(types::I64, mf, ep, 32);
+                let ok = self.b.ins().icmp(IntCC::NotEqual, is_int, zero);
+                let res = self.b.ins().select(ok, ival, def);
+                self.b.ins().jump(join, &[res.into()]);
+            }
+            MapInlineOp::Lookup(MapLookupKind::Has) => {
+                let one = self.b.ins().iconst(types::I64, 1);
+                self.b.ins().jump(join, &[one.into()]);
+            }
+            MapInlineOp::Lookup(MapLookupKind::GetPtr) => {
+                let is_int = self.b.ins().load(types::I64, mf, ep, 56);
+                let val = self.b.ins().load(types::I64, mf, ep, 16);
+                let ok = self.b.ins().icmp(IntCC::Equal, is_int, zero);
+                let res = self.b.ins().select(ok, val, zero);
+                self.b.ins().jump(join, &[res.into()]);
+            }
+            MapInlineOp::Lookup(MapLookupKind::GetLen) => {
+                let is_int = self.b.ins().load(types::I64, mf, ep, 56);
+                let vlen = self.b.ins().load(types::I64, mf, ep, 24);
+                let ok = self.b.ins().icmp(IntCC::Equal, is_int, zero);
+                let res = self.b.ins().select(ok, vlen, neg1);
+                self.b.ins().jump(join, &[res.into()]);
+            }
+            MapInlineOp::AddI64(delta) => {
+                let is_int = self.b.ins().load(types::I64, mf, ep, 56);
+                let ok = self.b.ins().icmp(IntCC::NotEqual, is_int, zero);
+                let hit_int_blk = self.new_block();
+                self.b.ins().brif(ok, hit_int_blk, &[], cold_blk, &[]);
+                self.b.switch_to_block(hit_int_blk);
+                self.b.seal_block(hit_int_blk);
+                let old_val = self.b.ins().load(types::I64, mf, ep, 32);
+                let new_val = self.b.ins().iadd(old_val, delta);
+                self.b.ins().store(mf, new_val, ep, 32);
+                self.b.ins().jump(join, &[new_val.into()]);
+            }
+            MapInlineOp::SetI64(val) => {
+                let is_int = self.b.ins().load(types::I64, mf, ep, 56);
+                let ok = self.b.ins().icmp(IntCC::NotEqual, is_int, zero);
+                let hit_int_blk = self.new_block();
+                self.b.ins().brif(ok, hit_int_blk, &[], cold_blk, &[]);
+                self.b.switch_to_block(hit_int_blk);
+                self.b.seal_block(hit_int_blk);
+                self.b.ins().store(mf, val, ep, 32);
+                self.b.ins().jump(join, &[]);
+            }
         }
 
-        // cold_blk: empty/NULL key or key length > 32 -> delegate to C runtime.
+        // cold_blk: fallback to C runtime.
         self.b.switch_to_block(cold_blk);
         self.b.seal_block(cold_blk);
-        let inst = if let Some(def) = def_opt {
-            self.b
-                .ins()
-                .call(self.rt_refs.map_get_i64, &[h, kp, kl, def])
+        if let Some(cold_res) = self.emit_map_op_call(h, kp, kl, op) {
+            self.b.ins().jump(join, &[cold_res.into()]);
         } else {
-            self.b.ins().call(self.rt_refs.map_has, &[h, kp, kl])
-        };
-        let cold_res = self.b.inst_results(inst)[0];
-        self.b.ins().jump(join, &[cold_res.into()]);
+            self.b.ins().jump(join, &[]);
+        }
 
         self.b.switch_to_block(join);
         self.b.seal_block(join);
-        self.b.block_params(join)[0]
+        if returns_val {
+            Some(self.b.block_params(join)[0])
+        } else {
+            None
+        }
     }
 
     fn invalidate_bytes_len(&mut self, buf: &IoArg) {
@@ -20038,6 +20174,287 @@ io main ()
             "v047 map_get_i64/map_has inline parity failed with exit {:?}: {}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn v048_map_add_set_i64_and_str_get_inline_parity() {
+        use std::fmt::Write as _;
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let mut src = String::new();
+        src.push_str(
+            "io run_v048_map_ops (kbuf, s_abc, s_empty, s_str, s_val, kb, vb, m0, m1, m2, ms)\n",
+        );
+        src.push_str("  fail = 0\n");
+        src.push_str("  acc = 0\n");
+        src.push_str("  z = 0\n");
+        src.push_str("  imax = 9223372036854775807\n");
+        src.push_str("  imin = (0 - imax) - 1\n");
+        src.push_str("  for i 0 96\n");
+        src.push_str("    bytes_push_u8 kbuf (65 + ((i * 7) % 26))\n");
+        src.push_str("  end\n");
+        src.push_str("  kp = bytes_ptr kbuf\n");
+
+        // 1. NULL map handle across all 4 ops.
+        src.push_str("  if (map_add_i64 z kp 4 10) != 0; fail = 1; end\n");
+        src.push_str("  map_set_i64 z kp 4 99\n");
+        src.push_str("  if (map_get_ptr z kp 4) != 0; fail = 2; end\n");
+        src.push_str("  if (map_get_len z kp 4) != -1; fail = 3; end\n");
+
+        // 2. NULL / empty / negative-length keys across all 4 ops.
+        src.push_str("  if (map_get_ptr m0 z 0) != 0; fail = 4; end\n");
+        src.push_str("  if (map_get_len m0 z 0) != -1; fail = 5; end\n");
+        src.push_str("  if (map_get_ptr m0 kp -5) != 0; fail = 6; end\n");
+        src.push_str("  if (map_get_len m0 kp -5) != -1; fail = 7; end\n");
+        src.push_str("  r0 = map_add_i64 m0 z 0 41\n");
+        src.push_str("  if r0 != 41; fail = 8; end\n");
+        src.push_str("  r1 = map_add_i64 m0 kp 0 1\n");
+        src.push_str("  if r1 != 42; fail = 9; end\n");
+        src.push_str("  r2 = map_add_i64 m0 z 10 -2\n");
+        src.push_str("  if r2 != 40; fail = 10; end\n");
+        src.push_str("  r3 = map_add_i64 m0 kp -3 5\n");
+        src.push_str("  if r3 != 45; fail = 11; end\n");
+        src.push_str("  map_set_i64 m0 kp 0 777\n");
+        src.push_str("  if (map_get_i64 m0 z 0 -1) != 777; fail = 12; end\n");
+        // Empty key holding a string value, then empty string value.
+        src.push_str("  bytes_push_u8 s_abc 97\n");
+        src.push_str("  bytes_push_u8 s_abc 98\n");
+        src.push_str("  bytes_push_u8 s_abc 99\n");
+        src.push_str("  bytes_push_u8 s_str 115\n");
+        src.push_str("  bytes_push_u8 s_str 116\n");
+        src.push_str("  bytes_push_u8 s_str 114\n");
+        src.push_str("  map_set m0 z 0 (bytes_ptr s_abc) 3\n");
+        src.push_str("  if (map_get_len m0 kp 0) != 3; fail = 13; end\n");
+        src.push_str("  ep0 = map_get_ptr m0 kp -1\n");
+        src.push_str("  if ep0 == 0 || (mem_eq ep0 (bytes_ptr s_abc) 3) != 1; fail = 14; end\n");
+        // Overwrite string-valued empty key via map_add_i64 (is_int 0 -> 1).
+        src.push_str("  if (map_add_i64 m0 z 0 13) != 13; fail = 15; end\n");
+        src.push_str("  if (map_get_ptr m0 z 0) != 0; fail = 16; end\n");
+        src.push_str("  if (map_get_len m0 z 0) != -1; fail = 17; end\n");
+        src.push_str("  acc = acc + r0 + r1 + r2 + r3\n");
+
+        // 3. Key lengths 0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64:
+        //    map_add_i64 miss -> hit (pos, neg, 0, wrapping overflow!),
+        //    map_set_i64 hit, string overwrite (is_int 1 -> 0), map_get_ptr/len,
+        //    and map_set_i64 / map_add_i64 overwriting string slot (is_int 0 -> 1).
+        for kl in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64] {
+            let off = kl & 7;
+            let _ = writeln!(src, "  p = kp + {off}");
+            // Miss -> insert with positive delta.
+            let _ = writeln!(src, "  v = map_add_i64 m1 p {kl} 100");
+            let _ = writeln!(src, "  if v != 100; fail = 20; end");
+            // Hit with positive, negative, and zero deltas.
+            let _ = writeln!(src, "  v = map_add_i64 m1 p {kl} 25");
+            let _ = writeln!(src, "  if v != 125; fail = 21; end");
+            let _ = writeln!(src, "  v = map_add_i64 m1 p {kl} -40");
+            let _ = writeln!(src, "  if v != 85; fail = 22; end");
+            let _ = writeln!(src, "  v = map_add_i64 m1 p {kl} 0");
+            let _ = writeln!(src, "  if v != 85; fail = 23; end");
+            // Wrapping i64 overflow: imax + 1 == imin, imin + (-1) == imax.
+            let _ = writeln!(src, "  map_set_i64 m1 p {kl} imax");
+            let _ = writeln!(src, "  v = map_add_i64 m1 p {kl} 1");
+            let _ = writeln!(src, "  if v != imin; fail = 24; end");
+            let _ = writeln!(src, "  v = map_add_i64 m1 p {kl} -1");
+            let _ = writeln!(src, "  if v != imax; fail = 25; end");
+            // Int slot -> map_get_ptr == 0 and map_get_len == -1.
+            let _ = writeln!(src, "  if (map_get_ptr m1 p {kl}) != 0; fail = 26; end");
+            let _ = writeln!(src, "  if (map_get_len m1 p {kl}) != -1; fail = 27; end");
+            // Overwrite int slot with empty string "" (vlen == 0, ptr != 0!).
+            let _ = writeln!(src, "  map_set m1 p {kl} (bytes_ptr s_empty) 0");
+            let _ = writeln!(src, "  if (map_get_len m1 p {kl}) != 0; fail = 28; end");
+            let _ = writeln!(src, "  if (map_get_ptr m1 p {kl}) == 0; fail = 29; end");
+            // Overwrite with non-empty string value and verify bytes + len.
+            let _ = writeln!(src, "  bytes_clear s_val");
+            let _ = writeln!(src, "  bytes_push_u8 s_val 118");
+            let _ = writeln!(src, "  bytes_push_i64 s_val {kl}");
+            let _ = writeln!(src, "  vlen = bytes_len s_val");
+            let _ = writeln!(src, "  map_set m1 p {kl} (bytes_ptr s_val) vlen");
+            let _ = writeln!(src, "  gl = map_get_len m1 p {kl}");
+            let _ = writeln!(src, "  gp = map_get_ptr m1 p {kl}");
+            let _ = writeln!(src, "  if gl != vlen; fail = 30; end");
+            let _ = writeln!(src, "  if gp == 0 || (mem_eq gp (bytes_ptr s_val) vlen) != 1; fail = 31; end");
+            // Transition string -> int via map_set_i64 (cold path when is_int == 0).
+            let _ = writeln!(src, "  map_set_i64 m1 p {kl} {}", (kl as i64) * 17 - 3);
+            let _ = writeln!(src, "  if (map_get_i64 m1 p {kl} -999) != {}; fail = 32; end", (kl as i64) * 17 - 3);
+            let _ = writeln!(src, "  if (map_get_ptr m1 p {kl}) != 0; fail = 33; end");
+            let _ = writeln!(src, "  if (map_get_len m1 p {kl}) != -1; fail = 34; end");
+            // Transition string -> int via map_add_i64 (cold path when is_int == 0).
+            let _ = writeln!(src, "  map_set m1 p {kl} (bytes_ptr s_str) 3");
+            let _ = writeln!(src, "  v = map_add_i64 m1 p {kl} -7");
+            let _ = writeln!(src, "  if v != -7; fail = 35; end");
+            let _ = writeln!(src, "  v = map_add_i64 m1 p {kl} 19");
+            let _ = writeln!(src, "  if v != 12; fail = 36; end");
+            let _ = writeln!(src, "  acc = acc + gl + v");
+        }
+
+        // 4. Heavy rehash stress (2000 keys), repeated map_add_i64 / map_set_i64 hits,
+        //    tombstones via map_del, probing past tombstones, re-inserting deleted keys,
+        //    string map lookups past tombstones, and map_clear!
+        // Insert 2000 keys via map_add_i64 (triggers multiple rehashes: 32 -> 64 -> ... -> 4096).
+        src.push_str("  for i 0 2000\n");
+        src.push_str("    bytes_clear kb\n");
+        src.push_str("    bytes_push_u8 kb 107\n");
+        src.push_str("    bytes_push_i64 kb i\n");
+        src.push_str("    r = map_add_i64 m2 (bytes_ptr kb) (bytes_len kb) (i + 1)\n");
+        src.push_str("    if r != (i + 1); fail = 40; end\n");
+        src.push_str("    bytes_clear vb\n");
+        src.push_str("    bytes_push_u8 vb 118\n");
+        src.push_str("    bytes_push_i64 vb (i * 3)\n");
+        src.push_str("    map_set ms (bytes_ptr kb) (bytes_len kb) (bytes_ptr vb) (bytes_len vb)\n");
+        src.push_str("  end\n");
+        // Repeated inline hits via map_add_i64 (3 rounds) + map_set_i64 on every 5th key.
+        src.push_str("  for round 0 3\n");
+        src.push_str("    for i 0 2000\n");
+        src.push_str("      bytes_clear kb\n");
+        src.push_str("      bytes_push_u8 kb 107\n");
+        src.push_str("      bytes_push_i64 kb i\n");
+        src.push_str("      d = (round - 1) * 10 + 7\n");
+        src.push_str("      r = map_add_i64 m2 (bytes_ptr kb) (bytes_len kb) d\n");
+        src.push_str("      acc = acc + r\n");
+        src.push_str("    end\n");
+        src.push_str("  end\n");
+        // Delete all even keys from m2 and ms to fill buckets with ~1000 tombstones!
+        src.push_str("  for i 0 2000\n");
+        src.push_str("    if (i & 1) == 0\n");
+        src.push_str("      bytes_clear kb\n");
+        src.push_str("      bytes_push_u8 kb 107\n");
+        src.push_str("      bytes_push_i64 kb i\n");
+        src.push_str("      if (map_del m2 (bytes_ptr kb) (bytes_len kb)) != 1; fail = 41; end\n");
+        src.push_str("      if (map_del ms (bytes_ptr kb) (bytes_len kb)) != 1; fail = 42; end\n");
+        src.push_str("    end\n");
+        src.push_str("  end\n");
+        // Probe past tombstones:
+        // - Odd keys: inline hit on map_add_i64, map_set_i64, map_get_ptr, map_get_len!
+        // - Even keys: miss -> map_get_ptr==0, map_get_len==-1, then re-insert via map_add_i64 / map_set_i64!
+        src.push_str("  for i 0 2000\n");
+        src.push_str("    bytes_clear kb\n");
+        src.push_str("    bytes_push_u8 kb 107\n");
+        src.push_str("    bytes_push_i64 kb i\n");
+        src.push_str("    p = bytes_ptr kb\n");
+        src.push_str("    l = bytes_len kb\n");
+        src.push_str("    if (i & 1) == 1\n");
+        // Initial (i+1) + (-3 + 7 + 17) = i + 22, now add 5 -> i + 27.
+        src.push_str("      r = map_add_i64 m2 p l 5\n");
+        src.push_str("      if r != (i + 27); fail = 43; end\n");
+        src.push_str("      if (i % 5) == 0\n");
+        src.push_str("        map_set_i64 m2 p l (i * 11)\n");
+        src.push_str("        if (map_get_i64 m2 p l -1) != (i * 11); fail = 44; end\n");
+        src.push_str("      end\n");
+        // String map hit past tombstones.
+        src.push_str("      bytes_clear vb\n");
+        src.push_str("      bytes_push_u8 vb 118\n");
+        src.push_str("      bytes_push_i64 vb (i * 3)\n");
+        src.push_str("      sl = map_get_len ms p l\n");
+        src.push_str("      sp = map_get_ptr ms p l\n");
+        src.push_str("      if sl != (bytes_len vb); fail = 45; end\n");
+        src.push_str("      if sp == 0 || (mem_eq sp (bytes_ptr vb) sl) != 1; fail = 46; end\n");
+        src.push_str("      acc = acc + r + sl\n");
+        src.push_str("    else\n");
+        src.push_str("      if (map_get_ptr ms p l) != 0; fail = 47; end\n");
+        src.push_str("      if (map_get_len ms p l) != -1; fail = 48; end\n");
+        // Re-insert deleted even key via map_add_i64 or map_set_i64 (cold miss path).
+        src.push_str("      if (i & 2) == 0\n");
+        src.push_str("        r = map_add_i64 m2 p l (0 - i)\n");
+        src.push_str("        if r != (0 - i); fail = 49; end\n");
+        src.push_str("      else\n");
+        src.push_str("        map_set_i64 m2 p l (i + 5000)\n");
+        src.push_str("        if (map_get_i64 m2 p l -1) != (i + 5000); fail = 50; end\n");
+        src.push_str("      end\n");
+        src.push_str("    end\n");
+        src.push_str("  end\n");
+
+        // 5. map_clear resets everything cleanly.
+        src.push_str("  map_clear m2\n");
+        src.push_str("  map_clear ms\n");
+        src.push_str("  bytes_clear kb\n");
+        src.push_str("  bytes_push_u8 kb 107\n");
+        src.push_str("  bytes_push_i64 kb 1\n");
+        src.push_str("  p = bytes_ptr kb\n");
+        src.push_str("  l = bytes_len kb\n");
+        src.push_str("  if (map_get_ptr ms p l) != 0; fail = 51; end\n");
+        src.push_str("  if (map_get_len ms p l) != -1; fail = 52; end\n");
+        src.push_str("  if (map_add_i64 m2 p l 33) != 33; fail = 53; end\n");
+        src.push_str("  if (map_add_i64 m2 p l 9) != 42; fail = 54; end\n");
+        src.push_str("  map_set_i64 m2 p l 1234\n");
+        src.push_str("  if (map_get_i64 m2 p l -1) != 1234; fail = 55; end\n");
+
+        src.push_str("  if fail != 0\n");
+        src.push_str("    return (0 - fail)\n");
+        src.push_str("  end\n");
+        src.push_str("  return (acc & 4611686018427387903)\n");
+
+        src.push_str("io main ()\n");
+        src.push_str("  kbuf = bytes_new 128\n");
+        src.push_str("  s_abc = bytes_new 8\n");
+        src.push_str("  s_empty = bytes_new 4\n");
+        src.push_str("  s_str = bytes_new 8\n");
+        src.push_str("  s_val = bytes_new 32\n");
+        src.push_str("  kb = bytes_new 32\n");
+        src.push_str("  vb = bytes_new 32\n");
+        src.push_str("  m0 = map_new\n");
+        src.push_str("  m1 = map_new\n");
+        src.push_str("  m2 = map_new\n");
+        src.push_str("  ms = map_new\n");
+        src.push_str("  r = run_v048_map_ops kbuf s_abc s_empty s_str s_val kb vb m0 m1 m2 ms\n");
+        src.push_str("  if r < 0\n");
+        src.push_str("    exit (0 - r)\n");
+        src.push_str("  end\n");
+        src.push_str("  out = bytes_new 32\n");
+        src.push_str("  bytes_push_i64 out r\n");
+        src.push_str("  bytes_push_u8 out 10\n");
+        src.push_str("  _ = io_write 1 (bytes_ptr out) (bytes_len out)\n");
+        src.push_str("  exit 0\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse v048 map ops module");
+        let checked = ultra_check::check_module(module).expect("check v048 map ops module");
+
+        // Run through JIT first as ground truth.
+        let mut jit = crate::UltraJit::new().expect("create UltraJit");
+        jit.compile_module(&checked).expect("compile JIT");
+        let jit_fn = jit
+            .get_native_io(checked.module.content_hash(), "run_v048_map_ops")
+            .expect("JIT run_v048_map_ops");
+        let jit_args = [
+            crate::io_jit::ultra_bytes_new(128),
+            crate::io_jit::ultra_bytes_new(8),
+            crate::io_jit::ultra_bytes_new(4),
+            crate::io_jit::ultra_bytes_new(8),
+            crate::io_jit::ultra_bytes_new(32),
+            crate::io_jit::ultra_bytes_new(32),
+            crate::io_jit::ultra_bytes_new(32),
+            crate::io_jit::ultra_map_new(),
+            crate::io_jit::ultra_map_new(),
+            crate::io_jit::ultra_map_new(),
+            crate::io_jit::ultra_map_new(),
+        ];
+        let jit_res = jit_fn(jit_args.as_ptr());
+        assert!(
+            jit_res >= 0,
+            "JIT run_v048_map_ops failed with code {}",
+            -jit_res
+        );
+
+        // Build and run through AOT and verify exact bit-for-bit parity with JIT!
+        let tmp = std::env::temp_dir().join(format!("ultra_v048_map_ops_test_{pid}"));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "v048 map_add/set_i64 & get_ptr/len inline parity failed with exit {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let aot_res: i64 = String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .trim()
+            .parse()
+            .expect("parse AOT checksum");
+        assert_eq!(
+            aot_res, jit_res,
+            "AOT inline map_add_i64/map_set_i64/map_get_ptr/map_get_len must match JIT bit-for-bit!"
         );
     }
 }

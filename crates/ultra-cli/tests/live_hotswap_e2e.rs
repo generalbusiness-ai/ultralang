@@ -8555,3 +8555,396 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v048_aot_inline_map_add_set_and_str_get() {
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v048_map_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bin = env!("CARGO_BIN_EXE_ultra");
+
+    let src = r#"
+io make_key (b:bytes, klen, seed)
+  bytes_clear b
+  for i 0 klen
+    ch = 33 + ((seed * 31 + i * 17 + klen * 7) % 89)
+    bytes_push_u8 b ch
+  end
+
+io make_val (b:bytes, vlen, seed)
+  bytes_clear b
+  for i 0 vlen
+    ch = 48 + ((seed * 13 + i * 23 + vlen * 5) % 74)
+    bytes_push_u8 b ch
+  end
+
+io main ()
+  out = bytes_new 256
+  z = 0
+  bad = 0
+
+  # 1. NULL handle guards (map_add_i64, map_set_i64, map_get_ptr, map_get_len)
+  if (map_add_i64 z "k" 5) != 0; bad |= 1; end
+  map_set_i64 z "k" 5
+  if (map_get_ptr z "k") != 0; bad |= 2; end
+  if (map_get_len z "k") != -1; bad |= 4; end
+
+  # 2. Empty string vlen == 0 vs miss -1, plus NULL key ptr / 0B key / negative len
+  m = map_new
+  if (map_get_len m "absent") != -1; bad |= 8; end
+  if (map_get_ptr m "absent") != 0; bad |= 16; end
+  if (map_get_len m z 0) != -1; bad |= 32; end
+  if (map_get_ptr m z 0) != 0; bad |= 64; end
+  if (map_get_len m z 5) != -1; bad |= 128; end
+  if (map_get_len m z -3) != -1; bad |= 256; end
+
+  map_set m "empty" ""
+  if (map_get_len m "empty") != 0; bad |= 512; end
+  if (map_get_ptr m "empty") == 0; bad |= 1024; end
+  if (map_has m "empty") != 1; bad |= 2048; end
+  if (map_get_i64 m "empty" -77) != -77; bad |= 4096; end
+
+  map_set m "hello" "world!"
+  hp = map_get_ptr m "hello"
+  hl = map_get_len m "hello"
+  if hl != 6 || hp == 0 || (mem_eq hp "world!" 6) != 1; bad |= 8192; end
+
+  # Empty 0B key & NULL key aliasing (before & after setting "")
+  map_set m "" ""
+  if (map_get_len m "") != 0 || (map_get_ptr m "") == 0; bad |= 16384; end
+  if (map_get_len m z 0) != 0 || (map_get_ptr m z 0) == 0; bad |= 32768; end
+  if (map_get_len m z 9) != 0 || (map_get_len m z -4) != 0; bad |= 65536; end
+  map_set_i64 m z 5 77
+  if (map_get_i64 m "" -1) != 77 || (map_get_len m "") != -1 || (map_get_ptr m "") != 0; bad |= 131072; end
+  if (map_add_i64 m z -2 3) != 80 || (map_get_i64 m z 0 -1) != 80; bad |= 262144; end
+
+  # 3. is_int transitions (string -> set_i64 -> string -> add_i64 -> empty string -> add_i64)
+  # Test both inline (<=32B) and cold (>32B) keys
+  tr_bad = 0
+  tk = bytes_new 64
+  for mode 0 2
+    tlen = if mode == 0 then 9 else 44 end
+    make_key tk tlen (900 + mode)
+    map_set m tk "alpha"
+    tp0 = map_get_ptr m tk
+    tl0 = map_get_len m tk
+    if tl0 != 5 || tp0 == 0 || (mem_eq tp0 "alpha" 5) != 1; tr_bad |= 1; end
+    if (map_get_i64 m tk -99) != -99; tr_bad |= 2; end
+
+    # string -> int via map_set_i64
+    map_set_i64 m tk 42
+    if (map_get_i64 m tk -99) != 42; tr_bad |= 4; end
+    if (map_get_len m tk) != -1 || (map_get_ptr m tk) != 0; tr_bad |= 8; end
+
+    # int -> int inline via map_set_i64 & map_add_i64
+    map_set_i64 m tk -15
+    if (map_get_i64 m tk 0) != -15; tr_bad |= 16; end
+    if (map_add_i64 m tk 20) != 5 || (map_get_i64 m tk 0) != 5; tr_bad |= 32; end
+
+    # int -> string -> int via map_add_i64
+    map_set m tk "beta99"
+    tp1 = map_get_ptr m tk
+    tl1 = map_get_len m tk
+    if tl1 != 6 || tp1 == 0 || (mem_eq tp1 "beta99" 6) != 1; tr_bad |= 64; end
+    if (map_add_i64 m tk 7) != 7 || (map_get_i64 m tk -1) != 7; tr_bad |= 128; end
+    if (map_get_len m tk) != -1 || (map_get_ptr m tk) != 0; tr_bad |= 256; end
+
+    # int -> empty string -> int via map_add_i64
+    map_set m tk ""
+    if (map_get_len m tk) != 0 || (map_get_ptr m tk) == 0; tr_bad |= 512; end
+    if (map_add_i64 m tk -11) != -11 || (map_get_i64 m tk 0) != -11; tr_bad |= 1024; end
+    if (map_get_len m tk) != -1 || (map_get_ptr m tk) != 0; tr_bad |= 2048; end
+  end
+
+  # 4. Wrapping i64 overflow on inline & cold keys
+  ovf_bad = 0
+  max_i64 = 9223372036854775807
+  min_i64 = max_i64 + 1
+  for mode 0 2
+    olen = if mode == 0 then 8 else 40 end
+    make_key tk olen (1200 + mode)
+    map_set_i64 m tk max_i64
+    r1 = map_add_i64 m tk 1
+    if r1 != min_i64 || (map_get_i64 m tk 0) != min_i64; ovf_bad |= 1; end
+    r2 = map_add_i64 m tk -1
+    if r2 != max_i64 || (map_get_i64 m tk 0) != max_i64; ovf_bad |= 2; end
+    r3 = map_add_i64 m tk max_i64
+    if r3 != -2 || (map_get_i64 m tk 0) != -2; ovf_bad |= 4; end
+    r4 = map_add_i64 m tk 2
+    if r4 != 0 || (map_get_i64 m tk -1) != 0; ovf_bad |= 8; end
+  end
+
+  # 5. Exhaustive key lengths 0..=64 (inline 1..=32 + cold 0 and 33..=64)
+  len_bad = 0
+  lm = map_new
+  sm = map_new
+  kb = bytes_new 80
+  vb = bytes_new 80
+  for klen 0 65
+    make_key kb klen (3000 + klen)
+    # First insert via map_add_i64 (miss -> cold), then hit inline via map_add_i64 & map_set_i64
+    a1 = map_add_i64 lm kb (klen + 10)
+    a2 = map_add_i64 lm kb (klen * 2)
+    if a1 != klen + 10 || a2 != klen * 3 + 10; len_bad += 1; end
+    map_set_i64 lm kb (klen * 100 - 50)
+    if (map_get_i64 lm kb -1) != klen * 100 - 50; len_bad += 1; end
+    if (map_add_i64 lm kb 50) != klen * 100; len_bad += 1; end
+    # String map across all key lengths 0..=64 (including empty vals every 8th length)
+    vlen = if (klen & 7) == 0 then 0 else (klen % 29) + 1 end
+    make_val vb vlen (4000 + klen)
+    map_set sm kb vb
+    gp = map_get_ptr sm kb
+    gl = map_get_len sm kb
+    if gl != vlen || gp == 0; len_bad += 1; end
+    if vlen > 0 && (mem_eq gp (bytes_ptr vb) vlen) != 1; len_bad += 1; end
+  end
+  if (map_len lm) != 65 || (map_len sm) != 65; len_bad += 100; end
+
+  # 6. 2,000-key multi-rehash + tombstones after map_del + re-insert + map_clear
+  big = map_new
+  sbig = map_new
+  rehash_bad = 0
+  for idx 0 2000
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 17)
+    r = map_add_i64 big kb (idx + 1)
+    if r != idx + 1; rehash_bad += 1; end
+  end
+  if (map_len big) != 2000; rehash_bad += 1000; end
+
+  # Second pass: inline hit map_add_i64 on all 2,000 keys, then inline map_set_i64 on every 3rd
+  for idx 0 2000
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 17)
+    r = map_add_i64 big kb 10
+    if r != idx + 11; rehash_bad += 1; end
+    if (idx % 3) == 0
+      map_set_i64 big kb (idx * -5)
+    end
+  end
+
+  # Verify all 2,000 keys
+  for idx 0 2000
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 17)
+    exp = if (idx % 3) == 0 then idx * -5 else idx + 11 end
+    if (map_get_i64 big kb -999999) != exp; rehash_bad += 1; end
+  end
+
+  # Populate 256 string keys in sbig (including empty values every 7th)
+  for idx 0 256
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 5000)
+    vlen = if (idx % 7) == 0 then 0 else (idx % 37) + 1 end
+    make_val vb vlen (idx + 6000)
+    map_set sbig kb vb
+  end
+
+  # Delete all even keys from big (1,000 tombstones) and sbig (128 tombstones)
+  for idx 0 2000
+    if (idx & 1) == 0
+      klen = 1 + (idx % 64)
+      make_key kb klen (idx + 17)
+      map_del big kb
+    end
+  end
+  for idx 0 256
+    if (idx & 1) == 0
+      klen = 1 + (idx % 64)
+      make_key kb klen (idx + 5000)
+      map_del sbig kb
+    end
+  end
+
+  # Update surviving odd keys behind tombstones inline (map_add_i64 / map_set_i64)
+  # and re-insert every 4th deleted key via map_add_i64 / map_set_i64
+  tomb_bad = 0
+  for idx 0 2000
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 17)
+    if (idx & 1) == 1
+      prev = if (idx % 3) == 0 then idx * -5 else idx + 11 end
+      if (idx % 5) == 0
+        map_set_i64 big kb (prev + 1000)
+        if (map_get_i64 big kb -999999) != prev + 1000; tomb_bad += 1; end
+      else
+        nv = map_add_i64 big kb 7
+        if nv != prev + 7 || (map_get_i64 big kb -999999) != prev + 7; tomb_bad += 1; end
+      end
+    elif (idx & 3) == 0
+      if (idx & 4) == 0
+        nv = map_add_i64 big kb (idx + 3)
+        if nv != idx + 3; tomb_bad += 1; end
+        nv2 = map_add_i64 big kb 1
+        if nv2 != idx + 4; tomb_bad += 1; end
+      else
+        map_set_i64 big kb (idx * 2)
+        if (map_get_i64 big kb -999999) != idx * 2; tomb_bad += 1; end
+        map_set_i64 big kb (idx * 2 + 1)
+        if (map_get_i64 big kb -999999) != idx * 2 + 1; tomb_bad += 1; end
+      end
+    else
+      if (map_has big kb) != 0 || (map_get_len big kb) != -1 || (map_get_ptr big kb) != 0; tomb_bad += 1; end
+    end
+  end
+  if (map_len big) != 1500; tomb_bad += 1000; end
+
+  # Verify sbig behind tombstones (deleted even -> -1/0, surviving odd -> exact bytes incl vlen==0)
+  for idx 0 256
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 5000)
+    gp = map_get_ptr sbig kb
+    gl = map_get_len sbig kb
+    if (idx & 1) == 0
+      if gl != -1 || gp != 0; tomb_bad += 1; end
+    else
+      vlen = if (idx % 7) == 0 then 0 else (idx % 37) + 1 end
+      make_val vb vlen (idx + 6000)
+      if gl != vlen || gp == 0; tomb_bad += 1; end
+      if vlen > 0 && (mem_eq gp (bytes_ptr vb) vlen) != 1; tomb_bad += 1; end
+    end
+  end
+
+  # Rolling checksum over surviving big values
+  chk = 0
+  for idx 0 2000
+    klen = 1 + (idx % 64)
+    make_key kb klen (idx + 17)
+    chk += map_get_i64 big kb -13
+  end
+
+  # 7. map_clear + post-clear miss checks + fresh repopulation
+  clr_bad = 0
+  map_clear big
+  map_clear sbig
+  if (map_len big) != 0 || (map_len sbig) != 0; clr_bad |= 1; end
+  make_key kb 10 18
+  if (map_has big kb) != 0 || (map_get_i64 big kb -55) != -55; clr_bad |= 2; end
+  make_key kb 10 5001
+  if (map_get_len sbig kb) != -1 || (map_get_ptr sbig kb) != 0; clr_bad |= 4; end
+
+  # Repopulate after map_clear
+  if (map_add_i64 big "fresh" 10) != 10; clr_bad |= 8; end
+  if (map_add_i64 big "fresh" 25) != 35; clr_bad |= 16; end
+  map_set_i64 big "fresh" 99
+  if (map_get_i64 big "fresh" 0) != 99; clr_bad |= 32; end
+  map_set sbig "e" ""
+  map_set sbig "s" "ok!"
+  if (map_get_len sbig "e") != 0 || (map_get_ptr sbig "e") == 0; clr_bad |= 64; end
+  sp = map_get_ptr sbig "s"
+  if (map_get_len sbig "s") != 3 || sp == 0 || (mem_eq sp "ok!" 3) != 1; clr_bad |= 128; end
+  if (map_len big) != 1 || (map_len sbig) != 2; clr_bad |= 256; end
+
+  bytes_push out "v048="
+  bytes_push_i64 out bad; bytes_push_u8 out ','
+  bytes_push_i64 out tr_bad; bytes_push_u8 out ','
+  bytes_push_i64 out ovf_bad; bytes_push_u8 out ','
+  bytes_push_i64 out len_bad; bytes_push_u8 out ','
+  bytes_push_i64 out rehash_bad; bytes_push_u8 out ','
+  bytes_push_i64 out tomb_bad; bytes_push_u8 out ','
+  bytes_push_i64 out clr_bad; bytes_push_u8 out ','
+  bytes_push_i64 out chk; bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("v048_app.ultra");
+    let exe_path = tmp.join("v048_bin");
+    std::fs::write(&app_path, src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+
+    // 1. `ultra check` (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v048 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success(),
+        "v048 JIT failed: stderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+    let jit_stdout = String::from_utf8(jit.stdout).expect("utf8 JIT stdout");
+    assert!(
+        jit_stdout.starts_with("v048=0,0,0,0,0,0,0,"),
+        "v048 JIT output missing expected zero-error prefix: {jit_stdout:?}"
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) & byte-for-byte parity with JIT
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v048 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success(),
+        "v048 AOT run failed: stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+    let aot_stdout = String::from_utf8(aot.stdout).expect("utf8 AOT stdout");
+    assert_eq!(
+        aot_stdout, jit_stdout,
+        "v048 AOT output must match JIT byte-for-byte"
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v048_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v048 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v048 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8(jit2.stdout).unwrap() == jit_stdout,
+        "v048 pulled re-run failed: stderr={}",
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

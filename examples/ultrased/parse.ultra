@@ -1,0 +1,998 @@
+# examples/ultrased/parse.ultra — CLI & full macOS BSD sed script parser + fast-path classifier.
+
+io sed_err (msg_ptr, msg_len)
+  io_write 2 "ultrased: "
+  io_write 2 msg_ptr msg_len
+  io_write 2 "\n"
+  0
+
+io is_digit (c) -> i64
+  if c >= '0' && c <= '9'
+    return 1
+  end
+  0
+
+io is_blank (c) -> i64
+  if c == ' ' || c == '\t' || c == '\r'
+    return 1
+  end
+  0
+
+# Find unescaped `delim` in a sed regex (respecting `[...]` bracket expressions).
+# Returns index of closing `delim`, or -1 if unterminated or raw newline hit.
+io find_re_delim (p, n, start, delim) -> i64
+  i = start
+  in_brk = 0
+  brk_first = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if c == '\n'
+      return -1
+    end
+    if in_brk != 0
+      if c == ']' && brk_first == 0
+        in_brk = 0
+        i += 1
+        continue
+      end
+      if brk_first != 0 && c == '^' && i == brk_first
+        # `[^...]` — next char after `^` can still be literal `]`
+        i += 1
+        continue
+      end
+      brk_first = 0
+      # Skip POSIX class `[:...:]` inside bracket
+      if c == '[' && i + 1 < n && (ptr_read_u8 p (i + 1)) == ':'
+        k = i + 2
+        while k + 1 < n
+          if (ptr_read_u8 p k) == ':' && (ptr_read_u8 p (k + 1)) == ']'
+            i = k + 2
+            break
+          end
+          k += 1
+        end
+        if k + 1 < n && i == k + 2
+          continue
+        end
+      end
+      if c == '\\' && i + 1 < n && (ptr_read_u8 p (i + 1)) == delim
+        i += 2
+        continue
+      end
+      i += 1
+      continue
+    end
+    if c == '\\' && i + 1 < n
+      nx = ptr_read_u8 p (i + 1)
+      if nx == '\n'; return -1; end
+      i += 2
+      continue
+    end
+    if c == delim
+      return i
+    end
+    if c == '['
+      in_brk = 1
+      brk_first = i + 1
+    end
+    i += 1
+  end
+  -1
+
+# Find unescaped `delim` in `s` replacement or `y` string.
+# `allow_esc_nl`: 1 for `s` replacement (allows `\<newline>`), 0 for `y`.
+io find_repl_delim (p, n, start, delim, allow_esc_nl) -> i64
+  i = start
+  while i < n
+    c = ptr_read_u8 p i
+    if c == '\n'
+      return -1
+    end
+    if c == '\\' && i + 1 < n
+      nx = ptr_read_u8 p (i + 1)
+      if nx == '\n' && allow_esc_nl == 0
+        return -1
+      end
+      i += 2
+      continue
+    end
+    if c == delim
+      return i
+    end
+    i += 1
+  end
+  -1
+
+# Register or lookup a `w` output file. Returns wf_id >= 0.
+io register_wfile (cfg:SedCfg, pp, pl) -> i64
+  wm = cfg.wf_map
+  if (map_has wm pp pl) != 0
+    return map_get_i64 wm pp pl 0
+  end
+  pb = bytes_new (pl + 1)
+  if pl > 0; bytes_push pb pp pl; end
+  wf_id = vec_len cfg.wf_paths_b
+  vec_push cfg.wf_paths_b pb
+  vec_push cfg.wf_opened 0
+  vec_push cfg.wf_bufs (bytes_new 256)
+  map_set_i64 wm pp pl wf_id
+  wf_id
+
+# Preprocess sed regex `raw_p[0..raw_l]` with delimiter `delim`, compile, and add to cfg regex table.
+# Returns re_id >= 0 on success, -1 on syntax error.
+io compile_sed_re (cfg:SedCfg, raw_p, raw_l, delim, icase, need_cap) -> i64
+  pb = bytes_new (raw_l + 4)
+  i = 0
+  in_brk = 0
+  brk_first = 0
+  while i < raw_l
+    c = ptr_read_u8 raw_p i
+    if in_brk != 0
+      if c == ']' && brk_first == 0
+        in_brk = 0
+        bytes_push_u8 pb ']'
+        i += 1
+        continue
+      end
+      if brk_first != 0 && c == '^' && i == brk_first
+        bytes_push_u8 pb '^'
+        i += 1
+        continue
+      end
+      brk_first = 0
+      if c == '\\' && i + 1 < raw_l && (ptr_read_u8 raw_p (i + 1)) == delim
+        bytes_push_u8 pb delim
+        i += 2
+        continue
+      end
+      bytes_push_u8 pb c
+      i += 1
+      continue
+    end
+    if c == '\\' && i + 1 < raw_l
+      nx = ptr_read_u8 raw_p (i + 1)
+      if nx == delim
+        bytes_push_u8 pb delim
+      elif nx == 'n'
+        bytes_push_u8 pb '\n'
+      else
+        bytes_push_u8 pb '\\'
+        bytes_push_u8 pb nx
+      end
+      i += 2
+      continue
+    end
+    if c == '['
+      in_brk = 1
+      brk_first = i + 1
+    end
+    bytes_push_u8 pb c
+    i += 1
+  end
+
+  pp = bytes_ptr pb
+  pl = bytes_len pb
+  ext = cfg.extended
+  enh = cfg.enhanced
+
+  # Analyze preprocessed pattern:
+  # - ngroups: count capture groups
+  # - is_literal: pure non-empty literal ASCII bytes (safe for NEON mem_find)
+  # - starts_bol / has_mid_bol
+  # - can_match_nl: conservative check for whole-buffer regex fast path
+  # - has_pat_backref: \1..\9 in pattern
+  ngroups = 0
+  is_lit = if icase == 0 && pl > 0 then 1 else 0 end
+  has_pipe = 0
+  has_caret_0 = if pl > 0 && (ptr_read_u8 pp 0) == '^' then 1 else 0 end
+  has_caret_after0 = 0
+  can_match_nl = 0
+  has_pat_br = 0
+  in_brk = 0
+  brk_first = 0
+  k = 0
+  while k < pl
+    c = ptr_read_u8 pp k
+    if in_brk != 0
+      if c == ']' && brk_first == 0
+        in_brk = 0
+        k += 1
+        continue
+      end
+      if brk_first != 0 && c == '^' && k == brk_first
+        can_match_nl = 1
+        k += 1
+        continue
+      end
+      brk_first = 0
+      if c == '\n' || c == '['
+        can_match_nl = 1
+      end
+      if k + 2 < pl && (ptr_read_u8 pp (k + 1)) == '-' && (ptr_read_u8 pp (k + 2)) != ']'
+        hi_c = ptr_read_u8 pp (k + 2)
+        if c <= '\n' && hi_c >= '\n'
+          can_match_nl = 1
+        end
+      end
+      k += 1
+      continue
+    end
+    if c == '\\' && k + 1 < pl
+      is_lit = 0
+      nx = ptr_read_u8 pp (k + 1)
+      if ext == 0 && nx == '('
+        ngroups += 1
+      elif nx >= '1' && nx <= '9' && (ext == 0 || enh != 0)
+        has_pat_br = 1
+        can_match_nl = 1
+      elif nx == '\n'
+        can_match_nl = 1
+      end
+      k += 2
+      continue
+    end
+    if c == '['
+      is_lit = 0
+      in_brk = 1
+      brk_first = k + 1
+    elif c == '\n' || c == '.' || c == '^' || c == '$'
+      is_lit = 0
+      can_match_nl = 1
+      if c == '^' && k > 0 && ext != 0
+        has_caret_after0 = 1
+      end
+    elif c == '*'
+      is_lit = 0
+    elif ext != 0 && (c == '+' || c == '?' || c == '(' || c == ')' || c == '{' || c == '}' || c == '|')
+      is_lit = 0
+      if c == '('
+        ngroups += 1
+      elif c == '|'
+        has_pipe = 1
+      end
+    elif c == '\\'
+      is_lit = 0
+    end
+    k += 1
+  end
+
+  starts_bol = if has_caret_0 != 0 && has_pipe == 0 then 1 else 0 end
+  has_mid_bol = if has_caret_after0 != 0 || (has_caret_0 != 0 && has_pipe != 0) then 1 else 0 end
+
+  # Compile regex
+  re_fast_h = 0
+  re_cap_h = 0
+  use_cap = if need_cap != 0 || has_mid_bol != 0 || (ext != 0 && enh != 0 && has_pat_br != 0) then 1 else 0 end
+  if use_cap != 0
+    re_cap_h = re_cap_compile pp pl ext icase enh
+    if re_cap_h == 0
+      return -1
+    end
+  else
+    rf = ext
+    if icase != 0; rf = rf | 2; end
+    re_fast_h = re_compile pp pl rf
+    if re_fast_h == 0
+      # Fallback to re_cap_compile (in case of valid POSIX construct)
+      re_cap_h = re_cap_compile pp pl ext icase enh
+      if re_cap_h == 0
+        return -1
+      end
+    end
+  end
+
+  rflags = ext | (icase << 1) | (starts_bol << 2) | (has_mid_bol << 3) | (is_lit << 4) | (can_match_nl << 5) | (enh << 6)
+  re_id = vec_len cfg.re_fast
+  vec_push cfg.re_fast re_fast_h
+  vec_push cfg.re_cap re_cap_h
+  vec_push cfg.re_pat_b pb
+  vec_push cfg.re_flags rflags
+  vec_push cfg.re_ngroups ngroups
+  re_id
+
+# Lazily ensure ReProg is compiled for re_id (used when empty regex `s//\1/` reuses a prior regex).
+io ensure_re_cap (cfg:SedCfg, re_id) -> i64
+  rc_v:vec = cfg.re_cap
+  if rc_v[re_id] != 0
+    return rc_v[re_id]
+  end
+  pb_v:vec = cfg.re_pat_b
+  rf_v:vec = cfg.re_flags
+  pb = pb_v[re_id]
+  rf = rf_v[re_id]
+  ext = rf & 1
+  ic = (rf >> 1) & 1
+  enh = (rf >> 6) & 1
+  prog = re_cap_compile (bytes_ptr pb) (bytes_len pb) ext ic enh
+  rc_v[re_id] = prog
+  prog
+
+# Append a command row to cfg's parallel vecs. Returns cmd_idx.
+io push_cmd (cfg:SedCfg, kind, naddr, neg, a1k, a1v, a2k, a2v, arg1, arg2, arg3, arg4, sp, sl) -> i64
+  idx = cfg.cmd_count
+  vec_push cfg.c_kind kind
+  vec_push cfg.c_naddr naddr
+  vec_push cfg.c_neg neg
+  vec_push cfg.c_a1k a1k
+  vec_push cfg.c_a1v a1v
+  vec_push cfg.c_a2k a2k
+  vec_push cfg.c_a2v a2v
+  vec_push cfg.c_arg1 arg1
+  vec_push cfg.c_arg2 arg2
+  vec_push cfg.c_arg3 arg3
+  vec_push cfg.c_arg4 arg4
+  vec_push cfg.c_str_p sp
+  vec_push cfg.c_str_l sl
+  cfg.cmd_count += 1
+  idx
+
+# Parse a single address at `sp[i..sn]`. Stores (kind, val, next_i) in `out_v[0..2]`.
+# `allow_plus`: 1 if parsing second address (allows `+N`).
+# Returns 1 if address parsed, 0 if no address present, -1 on syntax error.
+io parse_one_addr (cfg:SedCfg, sp, sn, start_i, allow_plus, out_v:vec) -> i64
+  i = start_i
+  while i < sn && (is_blank (ptr_read_u8 sp i)) != 0; i += 1; end
+  if i >= sn; return 0; end
+  c = ptr_read_u8 sp i
+  if (is_digit c) != 0
+    ns = i
+    while i < sn && (is_digit (ptr_read_u8 sp i)) != 0; i += 1; end
+    val = parse_i64 (sp + ns) (i - ns)
+    out_v[0] = 1
+    out_v[1] = val
+    out_v[2] = i
+    return 1
+  elif c == '$'
+    out_v[0] = 2
+    out_v[1] = 0
+    out_v[2] = i + 1
+    return 1
+  elif allow_plus != 0 && c == '+'
+    i += 1
+    if i >= sn || (is_digit (ptr_read_u8 sp i)) == 0
+      sed_err "invalid +N address" 18
+      return -1
+    end
+    ns = i
+    while i < sn && (is_digit (ptr_read_u8 sp i)) != 0; i += 1; end
+    val = parse_i64 (sp + ns) (i - ns)
+    out_v[0] = 4
+    out_v[1] = val
+    out_v[2] = i
+    return 1
+  elif c == '/' || c == '\\'
+    delim = '/'
+    re_start = i + 1
+    if c == '\\'
+      if i + 1 >= sn
+        sed_err "unterminated address delimiter" 30
+        return -1
+      end
+      delim = ptr_read_u8 sp (i + 1)
+      if delim == '\\' || delim == '\n'
+        sed_err "invalid address delimiter" 25
+        return -1
+      end
+      re_start = i + 2
+    end
+    re_end = find_re_delim sp sn re_start delim
+    if re_end < 0
+      sed_err "unterminated context address" 28
+      return -1
+    end
+    ni = re_end + 1
+    icase = 0
+    if ni < sn && (ptr_read_u8 sp ni) == 'I'
+      icase = 1
+      ni += 1
+    end
+    re_len = re_end - re_start
+    re_id = -1
+    if re_len > 0
+      re_id = compile_sed_re cfg (sp + re_start) re_len delim icase 0
+      if re_id < 0
+        sed_err "invalid address regex" 21
+        return -1
+      end
+    end
+    out_v[0] = 3
+    out_v[1] = re_id
+    out_v[2] = ni
+    return 1
+  end
+  0
+
+# Parse a/i/c text block starting at `sp[i..sn]` (just after command char).
+# Returns next index in script, or -1 on error. Stores text bytes handle in `out_b[0]`.
+io parse_text_cmd (sp, sn, start_i, out_b:vec) -> i64
+  i = start_i
+  # Expect '\' followed by '\n' (or EOF)
+  if i >= sn || (ptr_read_u8 sp i) != '\\'
+    sed_err "command expects \\ followed by text" 34
+    return -1
+  end
+  i += 1
+  if i < sn
+    if (ptr_read_u8 sp i) != '\n'
+      sed_err "extra characters after \\ at end of command" 42
+      return -1
+    end
+    i += 1
+  end
+  tb = bytes_new 64
+  while i < sn
+    c = ptr_read_u8 sp i
+    if c == '\\'
+      if i + 1 < sn
+        nx = ptr_read_u8 sp (i + 1)
+        bytes_push_u8 tb nx
+        i += 2
+        continue
+      else
+        # Trailing backslash at EOF
+        i += 1
+        break
+      end
+    elif c == '\n'
+      bytes_push_u8 tb '\n'
+      i += 1
+      return_done = 1
+      out_b[0] = tb
+      return i
+    else
+      bytes_push_u8 tb c
+      i += 1
+    end
+  end
+  # Reached end of script chunk: ensure trailing newline
+  bytes_push_u8 tb '\n'
+  out_b[0] = tb
+  i
+
+# Parse `y` escape string `raw_p[0..raw_l]` into `dst_b`.
+io unescape_y_str (raw_p, raw_l, delim, dst_b)
+  i = 0
+  while i < raw_l
+    c = ptr_read_u8 raw_p i
+    if c == '\\' && i + 1 < raw_l
+      nx = ptr_read_u8 raw_p (i + 1)
+      if nx == 'n'
+        bytes_push_u8 dst_b '\n'
+      elif nx == 't'
+        bytes_push_u8 dst_b '\t'
+      elif nx == 'r'
+        bytes_push_u8 dst_b '\r'
+      else
+        bytes_push_u8 dst_b nx
+      end
+      i += 2
+    else
+      bytes_push_u8 dst_b c
+      i += 1
+    end
+  end
+  0
+
+# Parse label after `:`, `b`, or `t`. Returns next index in script, or -1 on error.
+# Writes label bytes handle (may be empty for b/t) into `out_b[0]`.
+io parse_label_arg (sp, sn, start_i, is_def, out_b:vec) -> i64
+  i = start_i
+  while i < sn && (is_blank (ptr_read_u8 sp i)) != 0; i += 1; end
+  lstart = i
+  while i < sn && (ptr_read_u8 sp i) != '\n'
+    i += 1
+  end
+  lend = i
+  if i < sn && (ptr_read_u8 sp i) == '\n'; i += 1; end
+  # Check for trailing or internal whitespace in label (BSD sed rejects whitespace after label)
+  if lend > lstart
+    k = lstart
+    while k < lend
+      if (is_blank (ptr_read_u8 sp k)) != 0
+        sed_err "whitespace in label" 19
+        return -1
+      end
+      k += 1
+    end
+  end
+  lb = bytes_new (lend - lstart + 1)
+  if lend > lstart
+    bytes_push lb (sp + lstart) (lend - lstart)
+  end
+  if is_def != 0 && (bytes_len lb) == 0
+    sed_err "empty label" 11
+    return -1
+  end
+  out_b[0] = lb
+  i
+
+# Parse filename after `r` or `w` (or `s///w`). Returns next index or -1 on error.
+io parse_filename_arg (sp, sn, start_i, out_b:vec) -> i64
+  i = start_i
+  while i < sn && (is_blank (ptr_read_u8 sp i)) != 0; i += 1; end
+  fstart = i
+  while i < sn && (ptr_read_u8 sp i) != '\n'
+    i += 1
+  end
+  fend = i
+  if i < sn && (ptr_read_u8 sp i) == '\n'; i += 1; end
+  # Trim trailing \r if any
+  while fend > fstart && (ptr_read_u8 sp (fend - 1)) == '\r'
+    fend -= 1
+  end
+  if fend == fstart
+    sed_err "missing filename" 16
+    return -1
+  end
+  fb = bytes_new (fend - fstart + 1)
+  bytes_push fb (sp + fstart) (fend - fstart)
+  out_b[0] = fb
+  i
+
+# Parse one script chunk `sp[0..sn]` into `cfg`. `blk_stack` tracks open `{` across chunks.
+# `is_first_chunk`: 1 for the very first script chunk (for `#n` check).
+io parse_script_chunk (cfg:SedCfg, sp, sn, blk_stack:vec, is_first_chunk) -> i64
+  i = 0
+  # Check `#n` on very first 2 bytes of the first script
+  if is_first_chunk != 0 && sn >= 2 && (ptr_read_u8 sp 0) == '#' && (ptr_read_u8 sp 1) == 'n'
+    cfg.quiet = 1
+    while i < sn && (ptr_read_u8 sp i) != '\n'; i += 1; end
+    if i < sn; i += 1; end
+  end
+
+  aout = vec_new 4
+  vec_push aout 0; vec_push aout 0; vec_push aout 0
+  bout = vec_new 2
+  vec_push bout 0
+
+  while i < sn
+    # Skip whitespace, semicolons, newlines
+    while i < sn
+      c = ptr_read_u8 sp i
+      if (is_blank c) != 0 || c == ';' || c == '\n'
+        i += 1
+      else
+        break
+      end
+    end
+    if i >= sn; break; end
+
+    c0 = ptr_read_u8 sp i
+    # Comment `#`
+    if c0 == '#'
+      while i < sn && (ptr_read_u8 sp i) != '\n'; i += 1; end
+      if i < sn; i += 1; end
+      continue
+    end
+    # Closing brace `}`
+    if c0 == '}'
+      if (vec_len blk_stack) == 0
+        sed_err "unexpected }" 12
+        return -1
+      end
+      blk_pc = vec_pop blk_stack
+      arg1_v:vec = cfg.c_arg1
+      arg1_v[blk_pc] = cfg.cmd_count
+      i += 1
+      continue
+    end
+
+    # Parse 0, 1, or 2 addresses
+    naddr = 0
+    a1k = 0; a1v = 0
+    a2k = 0; a2v = 0
+    r1 = parse_one_addr cfg sp sn i 0 aout
+    if r1 < 0; return -1; end
+    if r1 > 0
+      naddr = 1
+      a1k = aout[0]
+      a1v = aout[1]
+      i = aout[2]
+      while i < sn && (is_blank (ptr_read_u8 sp i)) != 0; i += 1; end
+      if i < sn && (ptr_read_u8 sp i) == ','
+        i += 1
+        r2 = parse_one_addr cfg sp sn i 1 aout
+        if r2 <= 0
+          if r2 == 0; sed_err "missing second address" 22; end
+          return -1
+        end
+        naddr = 2
+        a2k = aout[0]
+        a2v = aout[1]
+        i = aout[2]
+      end
+    end
+
+    # Skip whitespace & optional `!` negation (BSD sed: one or more `!` sets neg=1)
+    while i < sn && (is_blank (ptr_read_u8 sp i)) != 0; i += 1; end
+    neg = 0
+    while i < sn && (ptr_read_u8 sp i) == '!'
+      neg = 1
+      i += 1
+      while i < sn && (is_blank (ptr_read_u8 sp i)) != 0; i += 1; end
+    end
+
+    if i >= sn
+      sed_err "missing command" 15
+      return -1
+    end
+
+    cmd_c = ptr_read_u8 sp i
+    i += 1
+
+    # Dispatch command letter
+    if cmd_c == '{'
+      blk_pc = push_cmd cfg 24 naddr neg a1k a1v a2k a2v 0 0 0 0 0 0
+      vec_push blk_stack blk_pc
+    elif cmd_c == ':'
+      if naddr != 0
+        sed_err ": accepts no address" 20
+        return -1
+      end
+      ni = parse_label_arg sp sn i 1 bout
+      if ni < 0; return -1; end
+      lb = bout[0]
+      vec_push cfg.owned_bufs lb
+      map_set_i64 cfg.lbl_map (bytes_ptr lb) (bytes_len lb) cfg.cmd_count
+      i = ni
+    elif cmd_c == 'b' || cmd_c == 't'
+      ni = parse_label_arg sp sn i 0 bout
+      if ni < 0; return -1; end
+      lb = bout[0]
+      ck = if cmd_c == 'b' then 17 else 18 end
+      cid = push_cmd cfg ck naddr neg a1k a1v a2k a2v (-1) 0 0 0 0 0
+      if (bytes_len lb) > 0
+        vec_push cfg.owned_bufs lb
+        vec_push cfg.br_cmds cid
+        vec_push cfg.br_lbls lb
+      end
+      i = ni
+    elif cmd_c == 'd' || cmd_c == 'D' || cmd_c == 'p' || cmd_c == 'P' || cmd_c == 'n' || cmd_c == 'N' || cmd_c == 'h' || cmd_c == 'H' || cmd_c == 'g' || cmd_c == 'G' || cmd_c == 'x' || cmd_c == 'l'
+      ck = 2
+      if cmd_c == 'd'; ck = 2
+      elif cmd_c == 'D'; ck = 3
+      elif cmd_c == 'p'; ck = 4
+      elif cmd_c == 'P'; ck = 5
+      elif cmd_c == 'n'; ck = 7
+      elif cmd_c == 'N'; ck = 8
+      elif cmd_c == 'h'; ck = 9
+      elif cmd_c == 'H'; ck = 10
+      elif cmd_c == 'g'; ck = 11
+      elif cmd_c == 'G'; ck = 12
+      elif cmd_c == 'x'; ck = 13
+      elif cmd_c == 'l'; ck = 15
+      end
+      push_cmd cfg ck naddr neg a1k a1v a2k a2v 0 0 0 0 0 0
+    elif cmd_c == '=' || cmd_c == 'q'
+      if naddr > 1
+        sed_err "command expects at most 1 address" 33
+        return -1
+      end
+      ck = if cmd_c == '=' then 6 else 14 end
+      push_cmd cfg ck naddr neg a1k a1v a2k a2v 0 0 0 0 0 0
+    elif cmd_c == 'a' || cmd_c == 'i' || cmd_c == 'c'
+      if (cmd_c == 'a' || cmd_c == 'i') && naddr > 1
+        sed_err "command expects at most 1 address" 33
+        return -1
+      end
+      ni = parse_text_cmd sp sn i bout
+      if ni < 0; return -1; end
+      tb = bout[0]
+      vec_push cfg.owned_bufs tb
+      ck = if cmd_c == 'a' then 19 elif cmd_c == 'i' then 20 else 21 end
+      push_cmd cfg ck naddr neg a1k a1v a2k a2v 0 0 0 0 (bytes_ptr tb) (bytes_len tb)
+      i = ni
+    elif cmd_c == 'r' || cmd_c == 'w'
+      if cmd_c == 'r' && naddr > 1
+        sed_err "r expects at most 1 address" 27
+        return -1
+      end
+      ni = parse_filename_arg sp sn i bout
+      if ni < 0; return -1; end
+      fb = bout[0]
+      vec_push cfg.owned_bufs fb
+      if cmd_c == 'r'
+        push_cmd cfg 22 naddr neg a1k a1v a2k a2v 0 0 0 0 (bytes_ptr fb) (bytes_len fb)
+      else
+        wf_id = register_wfile cfg (bytes_ptr fb) (bytes_len fb)
+        push_cmd cfg 23 naddr neg a1k a1v a2k a2v wf_id 0 0 0 0 0
+      end
+      i = ni
+    elif cmd_c == 'y'
+      if i >= sn
+        sed_err "incomplete y command" 20
+        return -1
+      end
+      delim = ptr_read_u8 sp i
+      if delim == '\\' || delim == '\n'
+        sed_err "invalid y delimiter" 19
+        return -1
+      end
+      i += 1
+      s_end = find_repl_delim sp sn i delim 0
+      if s_end < 0
+        sed_err "unterminated y source" 21
+        return -1
+      end
+      d_start = s_end + 1
+      d_end = find_repl_delim sp sn d_start delim 0
+      if d_end < 0
+        sed_err "unterminated y dest" 19
+        return -1
+      end
+      sb = bytes_new (s_end - i + 1)
+      db = bytes_new (d_end - d_start + 1)
+      unescape_y_str (sp + i) (s_end - i) delim sb
+      unescape_y_str (sp + d_start) (d_end - d_start) delim db
+      if (bytes_len sb) != (bytes_len db)
+        sed_err "y transform strings not same length" 35
+        return -1
+      end
+      lut = bytes_new 256
+      for c 0 256; bytes_push_u8 lut c; end
+      yl = bytes_len sb
+      has_nl_map = 0
+      for k 0 yl
+        sc = bytes_get sb k
+        dc = bytes_get db k
+        bytes_set lut sc dc
+        if sc == '\n'; has_nl_map = 1; end
+      end
+      vec_push cfg.owned_bufs lut
+      push_cmd cfg 16 naddr neg a1k a1v a2k a2v lut has_nl_map 0 0 0 0
+      i = d_end + 1
+    elif cmd_c == 's'
+      if i >= sn
+        sed_err "incomplete s command" 20
+        return -1
+      end
+      delim = ptr_read_u8 sp i
+      if delim == '\\' || delim == '\n'
+        sed_err "substitute pattern cannot be delimited by newline or backslash" 62
+        return -1
+      end
+      i += 1
+      p_end = find_re_delim sp sn i delim
+      if p_end < 0
+        sed_err "unterminated s pattern" 22
+        return -1
+      end
+      pat_p = sp + i
+      pat_l = p_end - i
+      r_start = p_end + 1
+      r_end = find_repl_delim sp sn r_start delim 1
+      if r_end < 0
+        sed_err "unterminated s replacement" 26
+        return -1
+      end
+      repl_p = sp + r_start
+      repl_l = r_end - r_start
+      i = r_end + 1
+
+      # Parse flags: g, N (1..999), p, i/I, w file
+      sflags = 0
+      seen_g = 0
+      seen_nth = 0
+      nth = 1
+      wf_id = -1
+      while i < sn
+        fc = ptr_read_u8 sp i
+        if fc == 'g'
+          if seen_g != 0 || seen_nth != 0
+            sed_err "more than one number or g in s flags" 36
+            return -1
+          end
+          sflags = sflags | 1
+          seen_g = 1
+          nth = 0
+          i += 1
+        elif fc >= '1' && fc <= '9'
+          if seen_g != 0 || seen_nth != 0
+            sed_err "more than one number or g in s flags" 36
+            return -1
+          end
+          ns = i
+          while i < sn && (is_digit (ptr_read_u8 sp i)) != 0; i += 1; end
+          nth = parse_i64 (sp + ns) (i - ns)
+          seen_nth = 1
+        elif fc == 'i' || fc == 'I'
+          sflags = sflags | 2
+          i += 1
+        elif fc == 'p'
+          sflags = sflags | 4
+          i += 1
+        elif fc == 'w'
+          sflags = sflags | 8
+          i += 1
+          ni = parse_filename_arg sp sn i bout
+          if ni < 0; return -1; end
+          fb = bout[0]
+          vec_push cfg.owned_bufs fb
+          wf_id = register_wfile cfg (bytes_ptr fb) (bytes_len fb)
+          i = ni
+          break
+        elif (is_blank fc) != 0
+          i += 1
+        elif fc == ';' || fc == '\n' || fc == '}' || fc == '#'
+          break
+        else
+          sed_err "bad flag in substitute command" 30
+          return -1
+        end
+      end
+
+      # Inspect replacement string for backrefs \1..\9 and whether replacement is pure literal
+      max_br = 0
+      repl_lit = 1
+      rk = 0
+      while rk < repl_l
+        rc = ptr_read_u8 repl_p rk
+        if rc == '&'
+          repl_lit = 0
+          rk += 1
+        elif rc == '\\' && rk + 1 < repl_l
+          repl_lit = 0
+          nx = ptr_read_u8 repl_p (rk + 1)
+          if nx >= '1' && nx <= '9'
+            gn = nx - '0'
+            if gn > max_br; max_br = gn; end
+          end
+          rk += 2
+        else
+          rk += 1
+        end
+      end
+      if max_br > 0
+        sflags = sflags | 16
+      end
+      if repl_lit != 0
+        sflags = sflags | 32
+      end
+
+      icase = if (sflags & 2) != 0 then 1 else 0 end
+      re_id = -1
+      if pat_l > 0
+        need_cap = if max_br > 0 then 1 else 0 end
+        re_id = compile_sed_re cfg pat_p pat_l delim icase need_cap
+        if re_id < 0
+          sed_err "invalid substitution regex" 26
+          return -1
+        end
+        ng_v:vec = cfg.re_ngroups
+        if max_br > ng_v[re_id]
+          sed_err "backreference not defined in RE" 31
+          return -1
+        end
+      end
+      push_cmd cfg 1 naddr neg a1k a1v a2k a2v re_id sflags nth wf_id repl_p repl_l
+    else
+      sed_err "invalid command code" 20
+      return -1
+    end
+  end
+  0
+
+# Resolve all branch/test targets after all script chunks have been parsed.
+io resolve_labels (cfg:SedCfg) -> i64
+  arg1_v:vec = cfg.c_arg1
+  ck_v:vec = cfg.c_kind
+  nc = cfg.cmd_count
+  # First resolve empty-label branches (arg1 == -1) -> jump to end (cmd_count)
+  for ci 0 nc
+    ck = ck_v[ci]
+    if (ck == 17 || ck == 18) && arg1_v[ci] == -1
+      arg1_v[ci] = nc
+    end
+  end
+  # Now resolve named branches
+  bcs:vec = cfg.br_cmds
+  bls:vec = cfg.br_lbls
+  nb = vec_len bcs
+  for k 0 nb
+    lb = bls[k]
+    lp = bytes_ptr lb
+    ll = bytes_len lb
+    if (map_has cfg.lbl_map lp ll) == 0
+      sed_err "undefined label" 15
+      return -1
+    end
+    arg1_v[bcs[k]] = map_get_i64 cfg.lbl_map lp ll nc
+  end
+  0
+
+# Classify whether this script qualifies for a whole-buffer SIMD fast path!
+io classify_fastpath (cfg:SedCfg) -> i64
+  if cfg.cmd_count != 1
+    cfg.fast_kind = 0
+    return 0
+  end
+  ck_v:vec = cfg.c_kind
+  na_v:vec = cfg.c_naddr
+  ng_v:vec = cfg.c_neg
+  a1k_v:vec = cfg.c_a1k
+  a1v_v:vec = cfg.c_a1v
+  a2k_v:vec = cfg.c_a2k
+  a2v_v:vec = cfg.c_a2v
+  arg1_v:vec = cfg.c_arg1
+  arg2_v:vec = cfg.c_arg2
+  arg3_v:vec = cfg.c_arg3
+  rf_v:vec = cfg.re_flags
+  re_fast_v:vec = cfg.re_fast
+
+  ck = ck_v[0]
+  na = na_v[0]
+  neg = ng_v[0]
+
+  # Fast Path 1/2/3: single 0-addr `s` without -n, p, w, or backrefs
+  if ck == 1 && na == 0 && cfg.quiet == 0
+    re_id = arg1_v[0]
+    sf = arg2_v[0]
+    nth = arg3_v[0]
+    if re_id >= 0 && (sf & (2 | 4 | 8 | 16)) == 0
+      rf = rf_v[re_id]
+      is_lit = (rf >> 4) & 1
+      can_nl = (rf >> 5) & 1
+      repl_lit = (sf >> 5) & 1
+      is_g = sf & 1
+      if is_lit != 0 && repl_lit != 0
+        if is_g != 0
+          cfg.fast_kind = 1
+          return 1
+        elif nth == 1
+          cfg.fast_kind = 2
+          return 2
+        end
+      end
+      # Whole-buffer regex s///g: when re_fast exists, cannot match \n, and pattern doesn't match empty string
+      if is_g != 0 && can_nl == 0 && re_fast_v[re_id] != 0
+        # Test that regex doesn't match empty string ""
+        if (re_find re_fast_v[re_id] "" 0) < 0
+          cfg.fast_kind = 3
+          return 3
+        end
+      end
+    end
+  end
+
+  # Fast Path 4: single 0-addr `y` without -n and not mapping '\n'
+  if ck == 16 && na == 0 && cfg.quiet == 0 && arg2_v[0] == 0
+    cfg.fast_kind = 4
+    return 4
+  end
+
+  # Fast Path 5: single `A,Bd` (numeric range, A >= 1, not negated, not -n)
+  if ck == 2 && na == 2 && neg == 0 && cfg.quiet == 0
+    if a1k_v[0] == 1 && a1v_v[0] >= 1 && (a2k_v[0] == 1 || a2k_v[0] == 2)
+      cfg.fast_kind = 5
+      return 5
+    end
+  end
+
+  # Fast Path 6: single `-n A,Bp` (numeric range, A >= 1, not negated, quiet)
+  if ck == 4 && na == 2 && neg == 0 && cfg.quiet != 0
+    if a1k_v[0] == 1 && a1v_v[0] >= 1 && (a2k_v[0] == 1 || a2k_v[0] == 2)
+      cfg.fast_kind = 6
+      return 6
+    end
+  end
+
+  # Fast Path 7: single `/pat/d` (1-addr regex, not -n)
+  if ck == 2 && na == 1 && cfg.quiet == 0 && a1k_v[0] == 3 && a1v_v[0] >= 0
+    re_id = a1v_v[0]
+    if re_fast_v[re_id] != 0
+      cfg.fast_kind = 7
+      return 7
+    end
+  end
+
+  # Fast Path 8: single `-n /pat/p` (1-addr regex, quiet)
+  if ck == 4 && na == 1 && cfg.quiet != 0 && a1k_v[0] == 3 && a1v_v[0] >= 0
+    re_id = a1v_v[0]
+    if re_fast_v[re_id] != 0
+      cfg.fast_kind = 8
+      return 8
+    end
+  end
+
+  cfg.fast_kind = 0
+  0

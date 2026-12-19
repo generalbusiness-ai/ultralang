@@ -1,0 +1,833 @@
+# examples/ultrased/regex_cap.ultra — Pure-UltraLang POSIX BRE/ERE regex engine
+# with capture groups \1..\9, backreferences \1..\9, char classes, quantifiers {m,n}, icase.
+# Zero C externs (ext:0). Uses explicit backtracking stack with undo log.
+
+# Opcodes:
+#   0 = OP_MATCH
+#   1 = OP_CHAR (a=byte, b=icase)
+#   2 = OP_ANY
+#   3 = OP_CLASS (a=word_offset into cbits, 4 x i64 = 256 bits)
+#   4 = OP_BOL
+#   5 = OP_EOL
+#   6 = OP_SAVE (a=slot 0..19)
+#   7 = OP_BACKREF (a=group 1..9, b=icase)
+#   8 = OP_JMP (a=target)
+#   9 = OP_SPLIT (a=first, b=second)
+#  10 = OP_MARK_PROG (a=prog_slot)
+#  11 = OP_CHECK_PROG (a=prog_slot)
+
+io rc_ascii_lower (c) -> i64
+  if c >= 'A' && c <= 'Z'
+    return c + 32
+  end
+  c
+
+io rc_ascii_upper (c) -> i64
+  if c >= 'a' && c <= 'z'
+    return c - 32
+  end
+  c
+
+io rc_emit (prog:ReProg, op, a, b) -> i64
+  ops:vec = prog.ops
+  aa:vec = prog.arg_a
+  ab:vec = prog.arg_b
+  pc = vec_len ops
+  vec_push ops op
+  vec_push aa a
+  vec_push ab b
+  pc
+
+# Insert `delta` placeholder ops at `at_pc`, shifting [at_pc..old_len) right by `delta`
+# and relocating internal jump targets within the shifted slice.
+io rc_insert_gap (prog:ReProg, at_pc, delta)
+  ops:vec = prog.ops
+  aa:vec = prog.arg_a
+  ab:vec = prog.arg_b
+  old_len = vec_len ops
+  for k 0 delta
+    vec_push ops 0
+    vec_push aa 0
+    vec_push ab 0
+  end
+  i = old_len - 1
+  while i >= at_pc
+    op = ops[i]
+    a = aa[i]
+    b = ab[i]
+    if op == 8
+      if a >= at_pc; a += delta; end
+    elif op == 9
+      if a >= at_pc; a += delta; end
+      if b >= at_pc; b += delta; end
+    end
+    ops[i + delta] = op
+    aa[i + delta] = a
+    ab[i + delta] = b
+    i -= 1
+  end
+  0
+
+io rc_set_op (prog:ReProg, pc, op, a, b)
+  ops:vec = prog.ops
+  aa:vec = prog.arg_a
+  ab:vec = prog.arg_b
+  ops[pc] = op
+  aa[pc] = a
+  ab[pc] = b
+  0
+
+io rc_bitset_set (cb:vec, base, c)
+  w = (c >> 6) & 3
+  bit = 1 << (c & 63)
+  cb[base + w] = cb[base + w] | bit
+  0
+
+io rc_bitset_test (cb:vec, base, c) -> i64
+  w = (c >> 6) & 3
+  bit = 1 << (c & 63)
+  if (cb[base + w] & bit) != 0
+    return 1
+  end
+  0
+
+io rc_add_char_cls (cb:vec, base, c, icase)
+  rc_bitset_set cb base c
+  if icase != 0
+    rc_bitset_set cb base (rc_ascii_lower c)
+    rc_bitset_set cb base (rc_ascii_upper c)
+  end
+  0
+
+io rc_add_range_cls (cb:vec, base, lo, hi, icase)
+  c = lo
+  while c <= hi
+    rc_add_char_cls cb base c icase
+    c += 1
+  end
+  0
+
+io rc_add_posix_cls (cb:vec, base, np, nl, icase) -> i64
+  if (str_eq np nl "digit") != 0
+    rc_add_range_cls cb base '0' '9' 0
+    return 1
+  elif (str_eq np nl "lower") != 0
+    rc_add_range_cls cb base 'a' 'z' icase
+    return 1
+  elif (str_eq np nl "upper") != 0
+    rc_add_range_cls cb base 'A' 'Z' icase
+    return 1
+  elif (str_eq np nl "alpha") != 0
+    rc_add_range_cls cb base 'a' 'z' 0
+    rc_add_range_cls cb base 'A' 'Z' 0
+    return 1
+  elif (str_eq np nl "alnum") != 0
+    rc_add_range_cls cb base '0' '9' 0
+    rc_add_range_cls cb base 'a' 'z' 0
+    rc_add_range_cls cb base 'A' 'Z' 0
+    return 1
+  elif (str_eq np nl "xdigit") != 0
+    rc_add_range_cls cb base '0' '9' 0
+    rc_add_range_cls cb base 'a' 'f' 0
+    rc_add_range_cls cb base 'A' 'F' 0
+    return 1
+  elif (str_eq np nl "space") != 0
+    rc_bitset_set cb base ' '
+    rc_bitset_set cb base '\t'
+    rc_bitset_set cb base '\n'
+    rc_bitset_set cb base 11
+    rc_bitset_set cb base 12
+    rc_bitset_set cb base '\r'
+    return 1
+  elif (str_eq np nl "blank") != 0
+    rc_bitset_set cb base ' '
+    rc_bitset_set cb base '\t'
+    return 1
+  elif (str_eq np nl "cntrl") != 0
+    rc_add_range_cls cb base 0 31 0
+    rc_bitset_set cb base 127
+    return 1
+  elif (str_eq np nl "print") != 0
+    rc_add_range_cls cb base 32 126 0
+    return 1
+  elif (str_eq np nl "graph") != 0
+    rc_add_range_cls cb base 33 126 0
+    return 1
+  elif (str_eq np nl "punct") != 0
+    rc_add_range_cls cb base 33 47 0
+    rc_add_range_cls cb base 58 64 0
+    rc_add_range_cls cb base 91 96 0
+    rc_add_range_cls cb base 123 126 0
+    return 1
+  end
+  0
+
+# Parse bracket expression `[...]` starting right after `[`.
+io rc_parse_bracket (prog:ReProg, pp, pl, pst:vec) -> i64
+  cb:vec = prog.cbits
+  base = vec_len cb
+  vec_push cb 0
+  vec_push cb 0
+  vec_push cb 0
+  vec_push cb 0
+
+  pos = pst[0]
+  neg = 0
+  if pos < pl && (ptr_read_u8 pp pos) == '^'
+    neg = 1
+    pos += 1
+  end
+
+  first = 1
+  closed = 0
+  while pos < pl
+    c = ptr_read_u8 pp pos
+    if c == ']' && first == 0
+      pos += 1
+      closed = 1
+      break
+    end
+    first = 0
+    # Check POSIX class [:name:]
+    if c == '[' && pos + 1 < pl && (ptr_read_u8 pp (pos + 1)) == ':'
+      k = pos + 2
+      found_end = -1
+      while k + 1 < pl
+        if (ptr_read_u8 pp k) == ':' && (ptr_read_u8 pp (k + 1)) == ']'
+          found_end = k
+          break
+        end
+        k += 1
+      end
+      if found_end >= 0
+        ok = rc_add_posix_cls cb base (pp + pos + 2) (found_end - (pos + 2)) prog.icase
+        if ok == 0
+          pst[1] = 1
+          return -1
+        end
+        pos = found_end + 2
+        continue
+      end
+    end
+
+    # Check range c-end (unless next is ']')
+    if pos + 2 < pl && (ptr_read_u8 pp (pos + 1)) == '-' && (ptr_read_u8 pp (pos + 2)) != ']'
+      hi = ptr_read_u8 pp (pos + 2)
+      if c <= hi
+        rc_add_range_cls cb base c hi prog.icase
+      end
+      pos += 3
+    else
+      rc_add_char_cls cb base c prog.icase
+      pos += 1
+    end
+  end
+
+  if closed == 0
+    pst[1] = 1
+    return -1
+  end
+  if neg != 0
+    for w 0 4
+      cb[base + w] = cb[base + w] ^ (-1)
+    end
+  end
+  pst[0] = pos
+  rc_emit prog 3 base 0
+  0
+
+io rc_emit_star (prog:ReProg, atom_start)
+  ops:vec = prog.ops
+  atom_end = vec_len ops
+  pslot = prog.nprog
+  prog.nprog += 1
+  rc_insert_gap prog atom_start 2
+  # atom now at [atom_start+2 .. atom_end+1]
+  rc_set_op prog atom_start 9 (atom_start + 1) (atom_end + 4)
+  rc_set_op prog (atom_start + 1) 10 pslot 0
+  rc_emit prog 11 pslot 0
+  rc_emit prog 8 atom_start 0
+  0
+
+io rc_emit_plus (prog:ReProg, atom_start)
+  ops:vec = prog.ops
+  atom_end = vec_len ops
+  pslot = prog.nprog
+  prog.nprog += 1
+  rc_insert_gap prog atom_start 1
+  # atom now at [atom_start+1 .. atom_end]
+  rc_set_op prog atom_start 10 pslot 0
+  rc_emit prog 9 (atom_end + 2) (atom_end + 4)
+  rc_emit prog 11 pslot 0
+  rc_emit prog 8 atom_start 0
+  0
+
+io rc_emit_opt (prog:ReProg, atom_start)
+  ops:vec = prog.ops
+  atom_end = vec_len ops
+  rc_insert_gap prog atom_start 1
+  rc_set_op prog atom_start 9 (atom_start + 1) (atom_end + 1)
+  0
+
+# Append a cloned copy of template (t_op, t_a, t_b) to prog; returns start pc of copy.
+io rc_append_clone (prog:ReProg, t_op:vec, t_a:vec, t_b:vec) -> i64
+  ops:vec = prog.ops
+  dst = vec_len ops
+  n = vec_len t_op
+  for k 0 n
+    op = t_op[k]
+    a = t_a[k]
+    b = t_b[k]
+    if op == 8
+      a += dst
+    elif op == 9
+      a += dst
+      b += dst
+    end
+    rc_emit prog op a b
+  end
+  dst
+
+io rc_emit_bounds (prog:ReProg, atom_start, min_r, max_r)
+  ops:vec = prog.ops
+  aa:vec = prog.arg_a
+  ab:vec = prog.arg_b
+  atom_end = vec_len ops
+  if min_r == 0 && max_r == 0
+    vec_trunc ops atom_start
+    vec_trunc aa atom_start
+    vec_trunc ab atom_start
+    return 0
+  end
+  if min_r == 0 && max_r < 0
+    rc_emit_star prog atom_start
+    return 0
+  end
+  if min_r == 1 && max_r < 0
+    rc_emit_plus prog atom_start
+    return 0
+  end
+  if min_r == 0 && max_r == 1
+    rc_emit_opt prog atom_start
+    return 0
+  end
+  if min_r == 1 && max_r == 1
+    return 0
+  end
+  # Save template relative to 0
+  t_op = vec_new (atom_end - atom_start)
+  t_a = vec_new (atom_end - atom_start)
+  t_b = vec_new (atom_end - atom_start)
+  for k atom_start atom_end
+    op = ops[k]
+    a = aa[k]
+    b = ab[k]
+    if op == 8
+      a -= atom_start
+    elif op == 9
+      a -= atom_start
+      b -= atom_start
+    end
+    vec_push t_op op
+    vec_push t_a a
+    vec_push t_b b
+  end
+  vec_trunc ops atom_start
+  vec_trunc aa atom_start
+  vec_trunc ab atom_start
+  # Emit min_r mandatory copies
+  for r 0 min_r
+    rc_append_clone prog t_op t_a t_b
+  end
+  if max_r < 0
+    c_start = rc_append_clone prog t_op t_a t_b
+    rc_emit_star prog c_start
+  elif max_r > min_r
+    extra = max_r - min_r
+    for r 0 extra
+      c_start = rc_append_clone prog t_op t_a t_b
+      rc_emit_opt prog c_start
+    end
+  end
+  0
+
+# Parse `{m}`, `{m,}`, `{m,n}` starting after `{` (or `\{`). Returns 1 if parsed, 0 if error.
+io rc_parse_brace_quant (pp, pl, start, is_bre, out_v:vec) -> i64
+  p = start
+  if p >= pl; return 0; end
+  c = ptr_read_u8 pp p
+  if c < '0' || c > '9'; return 0; end
+  min_r = 0
+  while p < pl && (ptr_read_u8 pp p) >= '0' && (ptr_read_u8 pp p) <= '9'
+    min_r = min_r * 10 + ((ptr_read_u8 pp p) - '0')
+    p += 1
+  end
+  max_r = min_r
+  if p < pl && (ptr_read_u8 pp p) == ','
+    p += 1
+    if p < pl && (ptr_read_u8 pp p) >= '0' && (ptr_read_u8 pp p) <= '9'
+      max_r = 0
+      while p < pl && (ptr_read_u8 pp p) >= '0' && (ptr_read_u8 pp p) <= '9'
+        max_r = max_r * 10 + ((ptr_read_u8 pp p) - '0')
+        p += 1
+      end
+    else
+      max_r = -1
+    end
+  end
+  if is_bre != 0
+    if p + 1 >= pl || (ptr_read_u8 pp p) != '\\' || (ptr_read_u8 pp (p + 1)) != '}'
+      return 0
+    end
+    p += 2
+  else
+    if p >= pl || (ptr_read_u8 pp p) != '}'
+      return 0
+    end
+    p += 1
+  end
+  if max_r >= 0 && max_r < min_r; return 0; end
+  if min_r > 255 || max_r > 255; return 0; end
+  out_v[0] = p
+  out_v[1] = min_r
+  out_v[2] = max_r
+  1
+
+# Parse sequence of atoms + quantifiers until `|`, `)` (ERE), `\)` (BRE), or EOF.
+io rc_parse_seq (prog:ReProg, pp, pl, pst:vec) -> i64
+  ops:vec = prog.ops
+  seq_start_pos = pst[0]
+  qout = vec_new 4
+  vec_push qout 0
+  vec_push qout 0
+  vec_push qout 0
+
+  while pst[0] < pl && pst[1] == 0
+    pos = pst[0]
+    c = ptr_read_u8 pp pos
+    # Stop tokens
+    if prog.extended != 0
+      if c == '|' || c == ')'
+        break
+      end
+    else
+      if c == '\\' && pos + 1 < pl && (ptr_read_u8 pp (pos + 1)) == ')'
+        break
+      end
+    end
+
+    atom_start = vec_len ops
+    quantifiable = 1
+
+    if c == '^'
+      if prog.extended != 0 || pos == seq_start_pos
+        rc_emit prog 4 0 0
+        pst[0] = pos + 1
+        quantifiable = if prog.extended != 0 then 1 else 0 end
+      else
+        rc_emit prog 1 '^' prog.icase
+        pst[0] = pos + 1
+      end
+    elif c == '$'
+      is_bre_eol = 0
+      if prog.extended == 0
+        if pos + 1 == pl
+          is_bre_eol = 1
+        elif pos + 2 < pl && (ptr_read_u8 pp (pos + 1)) == '\\' && (ptr_read_u8 pp (pos + 2)) == ')'
+          is_bre_eol = 1
+        end
+      end
+      if prog.extended != 0 || is_bre_eol != 0
+        rc_emit prog 5 0 0
+        pst[0] = pos + 1
+        quantifiable = if prog.extended != 0 then 1 else 0 end
+      else
+        rc_emit prog 1 '$' prog.icase
+        pst[0] = pos + 1
+      end
+    elif c == '.'
+      rc_emit prog 2 0 0
+      pst[0] = pos + 1
+    elif c == '['
+      pst[0] = pos + 1
+      if (rc_parse_bracket prog pp pl pst) != 0
+        return -1
+      end
+    elif prog.extended != 0 && c == '('
+      pst[0] = pos + 1
+      gid = pst[2]
+      pst[2] = gid + 1
+      if gid <= 9
+        rc_emit prog 6 (gid * 2) 0
+      end
+      pst[3] = pst[3] + 1
+      if (rc_parse_alt prog pp pl pst) != 0
+        return -1
+      end
+      pst[3] = pst[3] - 1
+      if pst[0] >= pl || (ptr_read_u8 pp pst[0]) != ')'
+        pst[1] = 1
+        return -1
+      end
+      pst[0] = pst[0] + 1
+      if gid <= 9
+        rc_emit prog 6 (gid * 2 + 1) 0
+      end
+    elif prog.extended == 0 && c == '\\' && pos + 1 < pl && (ptr_read_u8 pp (pos + 1)) == '('
+      pst[0] = pos + 2
+      gid = pst[2]
+      pst[2] = gid + 1
+      if gid <= 9
+        rc_emit prog 6 (gid * 2) 0
+      end
+      pst[3] = pst[3] + 1
+      if (rc_parse_seq prog pp pl pst) != 0
+        return -1
+      end
+      pst[3] = pst[3] - 1
+      if pst[0] + 1 >= pl || (ptr_read_u8 pp pst[0]) != '\\' || (ptr_read_u8 pp (pst[0] + 1)) != ')'
+        pst[1] = 1
+        return -1
+      end
+      pst[0] = pst[0] + 2
+      if gid <= 9
+        rc_emit prog 6 (gid * 2 + 1) 0
+      end
+    elif c == '\\' && pos + 1 < pl
+      nx = ptr_read_u8 pp (pos + 1)
+      if nx >= '1' && nx <= '9' && (prog.extended == 0 || prog.enhanced != 0)
+        gref = nx - '0'
+        if gref >= pst[2]
+          pst[1] = 1
+          return -1
+        end
+        rc_emit prog 7 gref prog.icase
+        pst[0] = pos + 2
+      elif prog.extended == 0 && nx == '{'
+        # Unattached \{ in BRE -> syntax error
+        pst[1] = 1
+        return -1
+      else
+        rc_emit prog 1 nx prog.icase
+        pst[0] = pos + 2
+      end
+    elif c == '\\'
+      # Trailing lone backslash
+      pst[1] = 1
+      return -1
+    elif prog.extended == 0 && c == '*' && (pos == seq_start_pos || (pos == seq_start_pos + 1 && (ptr_read_u8 pp seq_start_pos) == '^'))
+      # Literal '*' at start of BRE or right after leading '^'
+      rc_emit prog 1 '*' prog.icase
+      pst[0] = pos + 1
+    else
+      rc_emit prog 1 c prog.icase
+      pst[0] = pos + 1
+    end
+
+    # Parse optional postfix quantifier(s)
+    if quantifiable != 0 && pst[0] < pl && pst[1] == 0
+      qpos = pst[0]
+      qc = ptr_read_u8 pp qpos
+      if qc == '*'
+        pst[0] = qpos + 1
+        rc_emit_star prog atom_start
+      elif prog.extended != 0 && qc == '+'
+        pst[0] = qpos + 1
+        rc_emit_plus prog atom_start
+      elif prog.extended != 0 && qc == '?'
+        pst[0] = qpos + 1
+        rc_emit_opt prog atom_start
+      elif prog.extended != 0 && qc == '{'
+        if (rc_parse_brace_quant pp pl (qpos + 1) 0 qout) != 0
+          pst[0] = qout[0]
+          rc_emit_bounds prog atom_start qout[1] qout[2]
+        end
+      elif prog.extended == 0 && qc == '\\' && qpos + 1 < pl && (ptr_read_u8 pp (qpos + 1)) == '{'
+        if (rc_parse_brace_quant pp pl (qpos + 2) 1 qout) == 0
+          pst[1] = 1
+          return -1
+        end
+        pst[0] = qout[0]
+        rc_emit_bounds prog atom_start qout[1] qout[2]
+      end
+    end
+  end
+  0
+
+io rc_parse_alt (prog:ReProg, pp, pl, pst:vec) -> i64
+  ops:vec = prog.ops
+  alt_start = vec_len ops
+  if (rc_parse_seq prog pp pl pst) != 0
+    return -1
+  end
+  if prog.extended == 0
+    return 0
+  end
+  # Chain ERE '|' alternatives
+  jmp_pcs = vec_new 4
+  while pst[0] < pl && (ptr_read_u8 pp pst[0]) == '|'
+    prog.has_alt = 1
+    pst[0] = pst[0] + 1
+    # Insert SPLIT at alt_start, JMP at end of first branch
+    b1_end = vec_len ops
+    rc_insert_gap prog alt_start 1
+    # branch 1 now at [alt_start+1 .. b1_end]
+    jpc = rc_emit prog 8 0 0
+    vec_push jmp_pcs jpc
+    b2_start = vec_len ops
+    rc_set_op prog alt_start 9 (alt_start + 1) b2_start
+    alt_start = b2_start
+    if (rc_parse_seq prog pp pl pst) != 0
+      return -1
+    end
+  end
+  end_pc = vec_len ops
+  aa:vec = prog.arg_a
+  for k 0 (vec_len jmp_pcs)
+    aa[jmp_pcs[k]] = end_pc
+  end
+  0
+
+# Compile preprocessed sed regex `pp[0..pl]` into a ReProg handle (or 0 on syntax error).
+io re_cap_compile (pp, pl, extended, icase, enhanced) -> i64
+  prog:ReProg = alloc ReProg
+  prog.ops = vec_new 32
+  prog.arg_a = vec_new 32
+  prog.arg_b = vec_new 32
+  prog.cbits = vec_new 16
+  prog.ngroups = 0
+  prog.nprog = 0
+  prog.icase = icase
+  prog.extended = extended
+  prog.enhanced = enhanced
+  prog.has_alt = 0
+  prog.slots = vec_new 20
+  prog.best_slots = vec_new 20
+  for k 0 20
+    vec_push prog.slots (-1)
+    vec_push prog.best_slots (-1)
+  end
+  prog.prog_pos = vec_new 8
+  prog.bt_pc = vec_new 64
+  prog.bt_pos = vec_new 64
+  prog.bt_undo = vec_new 64
+  prog.undo_k = vec_new 64
+  prog.undo_v = vec_new 64
+
+  # Save group 0 start
+  rc_emit prog 6 0 0
+
+  pst = vec_new 4
+  vec_push pst 0   # pos
+  vec_push pst 0   # err
+  vec_push pst 1   # next group id
+  vec_push pst 0   # depth
+
+  if (rc_parse_alt prog pp pl pst) != 0 || pst[1] != 0 || pst[0] != pl
+    return 0
+  end
+
+  # Save group 0 end + OP_MATCH
+  rc_emit prog 6 1 0
+  rc_emit prog 0 0 0
+  prog.ngroups = pst[2] - 1
+  for k 0 prog.nprog
+    vec_push prog.prog_pos (-1)
+  end
+  prog
+
+# Run backtracking VM anchored at `start_pos` on `sp[0..sl]`. Returns 1 on match, 0 on fail.
+io rc_exec_at (prog:ReProg, sp, sl, start_pos) -> i64
+  ops:vec = prog.ops
+  aa:vec = prog.arg_a
+  ab:vec = prog.arg_b
+  cb:vec = prog.cbits
+  slots:vec = prog.slots
+  bslots:vec = prog.best_slots
+  ppos:vec = prog.prog_pos
+  bt_pc:vec = prog.bt_pc
+  bt_pos:vec = prog.bt_pos
+  bt_undo:vec = prog.bt_undo
+  undo_k:vec = prog.undo_k
+  undo_v:vec = prog.undo_v
+
+  for k 0 20; slots[k] = -1; end
+  nprog = prog.nprog
+  for k 0 nprog; ppos[k] = -1; end
+  vec_clear bt_pc
+  vec_clear bt_pos
+  vec_clear bt_undo
+  vec_clear undo_k
+  vec_clear undo_v
+
+  pc = 0
+  pos = start_pos
+  steps = 0
+  found = 0
+  best_end = -1
+  has_alt = prog.has_alt
+
+  while 1 == 1
+    steps += 1
+    if steps > 2000000
+      break
+    end
+    op = ops[pc]
+    if op == 0
+      # OP_MATCH
+      if found == 0 || pos > best_end
+        found = 1
+        best_end = pos
+        for k 0 20; bslots[k] = slots[k]; end
+      end
+      if has_alt == 0 || pos == sl
+        for k 0 20; slots[k] = bslots[k]; end
+        return 1
+      end
+      # Fall through to backtrack for POSIX leftmost-longest alternation
+    elif op == 1
+      # OP_CHAR
+      if pos < sl
+        c = ptr_read_u8 sp pos
+        want = aa[pc]
+        ok = if ab[pc] != 0 then (rc_ascii_lower c) == (rc_ascii_lower want) else c == want end
+        if ok != 0
+          pos += 1
+          pc += 1
+          continue
+        end
+      end
+    elif op == 2
+      # OP_ANY
+      if pos < sl
+        pos += 1
+        pc += 1
+        continue
+      end
+    elif op == 3
+      # OP_CLASS
+      if pos < sl
+        c = ptr_read_u8 sp pos
+        if (rc_bitset_test cb aa[pc] c) != 0
+          pos += 1
+          pc += 1
+          continue
+        end
+      end
+    elif op == 4
+      # OP_BOL
+      if pos == 0
+        pc += 1
+        continue
+      end
+    elif op == 5
+      # OP_EOL
+      if pos == sl
+        pc += 1
+        continue
+      end
+    elif op == 6
+      # OP_SAVE
+      s = aa[pc]
+      vec_push undo_k s
+      vec_push undo_v slots[s]
+      slots[s] = pos
+      pc += 1
+      continue
+    elif op == 7
+      # OP_BACKREF
+      g = aa[pc]
+      gs = slots[g * 2]
+      ge = slots[g * 2 + 1]
+      if gs >= 0 && ge >= gs
+        gl = ge - gs
+        if pos + gl <= sl
+          matched = 1
+          if ab[pc] != 0
+            for k 0 gl
+              if (rc_ascii_lower (ptr_read_u8 sp (pos + k))) != (rc_ascii_lower (ptr_read_u8 sp (gs + k)))
+                matched = 0
+                break
+              end
+            end
+          else
+            if gl > 0 && (mem_eq (sp + pos) (sp + gs) gl) == 0
+              matched = 0
+            end
+          end
+          if matched != 0
+            pos += gl
+            pc += 1
+            continue
+          end
+        end
+      end
+    elif op == 8
+      # OP_JMP
+      pc = aa[pc]
+      continue
+    elif op == 9
+      # OP_SPLIT
+      vec_push bt_pc ab[pc]
+      vec_push bt_pos pos
+      vec_push bt_undo (vec_len undo_k)
+      pc = aa[pc]
+      continue
+    elif op == 10
+      # OP_MARK_PROG
+      ps = aa[pc]
+      vec_push undo_k (0 - ps - 1)
+      vec_push undo_v ppos[ps]
+      ppos[ps] = pos
+      pc += 1
+      continue
+    elif op == 11
+      # OP_CHECK_PROG
+      ps = aa[pc]
+      if pos > ppos[ps]
+        pc += 1
+        continue
+      end
+    end
+
+    # Current path failed: backtrack
+    if (vec_len bt_pc) == 0
+      if found != 0
+        for k 0 20; slots[k] = bslots[k]; end
+        return 1
+      end
+      return 0
+    end
+    pc = vec_pop bt_pc
+    pos = vec_pop bt_pos
+    utop = vec_pop bt_undo
+    while (vec_len undo_k) > utop
+      uk = vec_pop undo_k
+      uv = vec_pop undo_v
+      if uk >= 0
+        slots[uk] = uv
+      else
+        ppos[0 - uk - 1] = uv
+      end
+    end
+  end
+  if found != 0
+    for k 0 20; slots[k] = bslots[k]; end
+    return 1
+  end
+  0
+
+# Find leftmost match in `sp[0..sl]` starting at or after `start_min`.
+# Returns ((start << 32) | len) on match (and populates prog.slots), or -1 on no match.
+io re_cap_find (prog:ReProg, sp, sl, start_min) -> i64
+  s = start_min
+  while s <= sl
+    if (rc_exec_at prog sp sl s) != 0
+      slots:vec = prog.slots
+      ms = slots[0]
+      me = slots[1]
+      return (ms << 32) | (me - ms)
+    end
+    s += 1
+  end
+  -1

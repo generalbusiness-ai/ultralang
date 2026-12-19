@@ -1,183 +1,30 @@
-# Drop-in POSIX `sed` stream editor (`examples/ultrased`) — 100% `ext:0`, AOT, macOS+Linux portable!
-# Supports: `-E`, `-n`, `-e <script>`, `-i`, multiple files / stdin,
-#           `[addr]s<delim><pat><delim><repl><delim>[g][i][p]` (with `&` backreference & `\n`/`\t`),
-#           `[addr]d`, `[addr]p`, `[addr]q`, line / range / `$` / `/regex/` addresses, `;`-chained commands!
+# examples/ultrased/main.ultra — Full macOS BSD /usr/bin/sed compatible stream editor.
+# 100% ext:0, exhaustive:true, AOT native, with whole-buffer NEON SIMD fast paths!
 
-io sed_err (msg_ptr, msg_len)
-  io_write 2 "ultrased: "
-  io_write 2 msg_ptr msg_len
-  io_write 2 "\n"
-
-io is_digit (c) -> i64
-  (c >= '0') && (c <= '9')
-
-io is_space (c) -> i64
-  (c == ' ') || (c == '\t') || (c == '\r')
-
-# Find unescaped `delim` starting at `start` in `p[0..n]`. Returns index or -1.
-io find_unescaped (p, n, start, delim) -> i64
-  i = start
-  while i < n
-    c = ptr_read_u8 p i
-    if c == '\\' && i + 1 < n
-      i += 2
-      continue
-    end
-    if c == delim
-      return i
-    end
-    i += 1
-  end
-  -1
-
-# Parse one or more `;`-separated sed commands from script `sp[0..sn]`. Returns 0 on ok, -1 on error.
-io parse_script (cfg:SedCfg, sp, sn) -> i64
-  i = 0
-  while i < sn
-    while i < sn && ((is_space (ptr_read_u8 sp i)) != 0 || (ptr_read_u8 sp i) == ';' || (ptr_read_u8 sp i) == '\n')
-      i += 1
-    end
-    if i >= sn; break; end
-
-    # 1. Optional address: line number, `$`, range `a1,a2`, or `/regex/`
-    akind = 0
-    a1 = 0
-    a2 = 0
-    are = 0
-    c0 = ptr_read_u8 sp i
-    if (is_digit c0) != 0
-      ns = i
-      while i < sn && (is_digit (ptr_read_u8 sp i)) != 0; i += 1; end
-      a1 = parse_i64 (sp + ns) (i - ns)
-      akind = 1
-      if i < sn && (ptr_read_u8 sp i) == ','
-        i += 1
-        akind = 2
-        if i < sn && (ptr_read_u8 sp i) == '$'
-          a2 = -1
-          i += 1
-        elif i < sn && (is_digit (ptr_read_u8 sp i)) != 0
-          ns2 = i
-          while i < sn && (is_digit (ptr_read_u8 sp i)) != 0; i += 1; end
-          a2 = parse_i64 (sp + ns2) (i - ns2)
-        else
-          sed_err "invalid range address" 21
-          return -1
-        end
-      end
-    elif c0 == '$'
-      akind = 4
-      i += 1
-    elif c0 == '/'
-      end_re = find_unescaped sp sn (i + 1) '/'
-      if end_re < 0
-        sed_err "unterminated /regex/ address" 28
-        return -1
-      end
-      are = re_compile (sp + i + 1) (end_re - i - 1) cfg.extended
-      if are == 0
-        sed_err "invalid address regex" 21
-        return -1
-      end
-      akind = 3
-      i = end_re + 1
-    end
-
-    while i < sn && (is_space (ptr_read_u8 sp i)) != 0; i += 1; end
-    if i >= sn
-      sed_err "missing command" 15
-      return -1
-    end
-
-    cmd_c = ptr_read_u8 sp i
-    i += 1
-    if cmd_c == 'd' || cmd_c == 'p' || cmd_c == 'q'
-      ck = if cmd_c == 'd' then 2 elif cmd_c == 'p' then 3 else 4 end
-      vec_push cfg.c_kind ck
-      vec_push cfg.c_akind akind
-      vec_push cfg.c_a1 a1
-      vec_push cfg.c_a2 a2
-      vec_push cfg.c_are are
-      vec_push cfg.c_sre 0
-      vec_push cfg.c_repl_p 0
-      vec_push cfg.c_repl_l 0
-      vec_push cfg.c_flags 0
-      cfg.cmd_count += 1
-    elif cmd_c == 's'
-      if i >= sn
-        sed_err "incomplete s command" 20
-        return -1
-      end
-      delim = ptr_read_u8 sp i
-      i += 1
-      p_end = find_unescaped sp sn i delim
-      if p_end < 0
-        sed_err "unterminated s pattern" 22
-        return -1
-      end
-      pat_p = sp + i
-      pat_l = p_end - i
-      r_start = p_end + 1
-      r_end = find_unescaped sp sn r_start delim
-      if r_end < 0
-        sed_err "unterminated s replacement" 26
-        return -1
-      end
-      repl_p = sp + r_start
-      repl_l = r_end - r_start
-      i = r_end + 1
-      # Parse flags: g (bit 0), i/I (bit 1), p (bit 2)
-      sflags = 0
-      while i < sn
-        fc = ptr_read_u8 sp i
-        if fc == 'g'
-          sflags = sflags | 1; i += 1
-        elif fc == 'i' || fc == 'I'
-          sflags = sflags | 2; i += 1
-        elif fc == 'p'
-          sflags = sflags | 4; i += 1
-        else
-          break
-        end
-      end
-      reflags = cfg.extended
-      if (sflags & 2) != 0; reflags = reflags | 2; end
-      sre = re_compile pat_p pat_l reflags
-      if sre == 0
-        sed_err "invalid substitution regex" 26
-        return -1
-      end
-      vec_push cfg.c_kind 1
-      vec_push cfg.c_akind akind
-      vec_push cfg.c_a1 a1
-      vec_push cfg.c_a2 a2
-      vec_push cfg.c_are are
-      vec_push cfg.c_sre sre
-      vec_push cfg.c_repl_p repl_p
-      vec_push cfg.c_repl_l repl_l
-      vec_push cfg.c_flags sflags
-      cfg.cmd_count += 1
-    else
-      sed_err "unsupported sed command" 23
-      return -1
-    end
-  end
-  0
-
-# Append replacement template `rp[0..rl]` to `dst`, expanding `&` to `mp[0..ml]` and `\&`/`\\`/`\n`/`\t`.
-io push_repl (dst, rp, rl, mp, ml)
+# Push replacement template with full capture-group \1..\9, &, \n, \t, \r, \\, \& support.
+io push_repl_cap (dst, rp, rl, lp, ms, ml, prog:ReProg, use_cap)
   i = 0
   while i < rl
     c = ptr_read_u8 rp i
     if c == '&'
-      if ml > 0; bytes_push dst mp ml; end
+      if ml > 0; bytes_push dst (lp + ms) ml; end
       i += 1
     elif c == '\\' && i + 1 < rl
       nx = ptr_read_u8 rp (i + 1)
-      if nx == 'n'
+      if nx >= '1' && nx <= '9' && use_cap != 0
+        g = nx - '0'
+        slots:vec = prog.slots
+        gs = slots[g * 2]
+        ge = slots[g * 2 + 1]
+        if gs >= 0 && ge > gs
+          bytes_push dst (lp + gs) (ge - gs)
+        end
+      elif nx == 'n' || nx == '\n'
         bytes_push_u8 dst '\n'
       elif nx == 't'
         bytes_push_u8 dst '\t'
+      elif nx == 'r'
+        bytes_push_u8 dst '\r'
       else
         bytes_push_u8 dst nx
       end
@@ -189,198 +36,930 @@ io push_repl (dst, rp, rl, mp, ml)
   end
   0
 
-# Apply `s` substitution on `line_b`, writing result into `tmp_b` and returning 1 if any match occurred.
-io apply_sub (sre, rp, rl, sflags, line_b, tmp_b) -> i64
+# Execute `s` substitution on `rc.line_b` using `rc.tmp_b`.
+# Returns 1 if substitution made, 0 if no match, -1 on runtime error.
+io exec_sub (cfg:SedCfg, rc:RunCtx, re_id, sflags, nth, rp, rl) -> i64
+  eff_re = re_id
+  if eff_re < 0
+    if rc.last_re < 0
+      sed_err "first RE may not be empty" 25
+      rc.had_rt_err = 1
+      return -1
+    end
+    eff_re = rc.last_re
+  else
+    rc.last_re = eff_re
+  end
+
+  re_fast_v:vec = cfg.re_fast
+  rf_v:vec = cfg.re_flags
+  sre = re_fast_v[eff_re]
+  rf = rf_v[eff_re]
+  starts_bol = (rf >> 2) & 1
+  has_br = (sflags >> 4) & 1
+  is_global = sflags & 1
+
+  use_cap = if has_br != 0 || sre == 0 then 1 else 0 end
+  prog:ReProg = 0
+  if use_cap != 0
+    prog = ensure_re_cap cfg eff_re
+    if prog == 0
+      sed_err "invalid regex" 13
+      rc.had_rt_err = 1
+      return -1
+    end
+    # Runtime backref bounds check for empty-regex reuse `s//\N/`
+    if re_id < 0 && has_br != 0
+      rk = 0
+      while rk + 1 < rl
+        if (ptr_read_u8 rp rk) == '\\'
+          nx = ptr_read_u8 rp (rk + 1)
+          if nx >= '1' && nx <= '9' && (nx - '0') > prog.ngroups
+            sed_err "backreference not defined in RE" 31
+            rc.had_rt_err = 1
+            return -1
+          end
+          rk += 2
+        else
+          rk += 1
+        end
+      end
+    end
+  end
+
+  line_b = rc.line_b
+  tmp_b = rc.tmp_b
   lp = bytes_ptr line_b
   ll = bytes_len line_b
-  is_global = (sflags & 1) != 0
-  sp = re_find sre lp ll
-  if sp < 0
-    return 0
-  end
-  bytes_clear tmp_b
+
+  # Fast check for first match
   pos = 0
-  while sp >= 0
-    rel_st = sp >> 32
-    ml = sp & 0xFFFFFFFF
-    if rel_st > 0
-      bytes_push tmp_b (lp + pos) rel_st
+  lastempty = 1
+  n_seen = 0
+  did_sub = 0
+  bytes_clear tmp_b
+
+  while pos <= ll
+    # Find next match at or after `pos`
+    abs_st = -1
+    ml = 0
+    if use_cap != 0
+      sp = re_cap_find prog lp ll pos
+      if sp >= 0
+        abs_st = sp >> 32
+        ml = sp & 0xFFFFFFFF
+      end
+    else
+      if starts_bol != 0 && pos > 0
+        abs_st = -1
+      else
+        sp = re_find sre (lp + pos) (ll - pos)
+        if sp >= 0
+          abs_st = pos + (sp >> 32)
+          ml = sp & 0xFFFFFFFF
+        end
+      end
     end
-    push_repl tmp_b rp rl (lp + pos + rel_st) ml
-    pos += rel_st + ml
-    if is_global == 0
+
+    if abs_st < 0
+      break
+    end
+
+    # BSD/POSIX rule: skip zero-length match immediately following a non-empty match
+    if abs_st == pos && ml == 0 && lastempty == 0
+      if pos >= ll
+        break
+      end
+      bytes_push_u8 tmp_b (ptr_read_u8 lp pos)
+      pos += 1
+      lastempty = 1
+      continue
+    end
+
+    n_seen += 1
+    if abs_st > pos
+      bytes_push tmp_b (lp + pos) (abs_st - pos)
+    end
+    if is_global != 0 || n_seen == nth
+      push_repl_cap tmp_b rp rl lp abs_st ml prog use_cap
+      did_sub = 1
+    else
+      if ml > 0
+        bytes_push tmp_b (lp + abs_st) ml
+      end
+    end
+
+    pos = abs_st + ml
+    if is_global == 0 && n_seen == nth
       break
     end
     if ml == 0
-      if pos < ll
-        bytes_push_u8 tmp_b (ptr_read_u8 lp pos)
+      if pos >= ll
+        break
       end
+      bytes_push_u8 tmp_b (ptr_read_u8 lp pos)
       pos += 1
+      lastempty = 1
+    else
+      lastempty = 0
     end
-    if pos > ll
-      break
-    end
-    sp = re_find sre (lp + pos) (ll - pos)
+  end
+
+  if did_sub == 0
+    return 0
   end
   if pos < ll
     bytes_push tmp_b (lp + pos) (ll - pos)
   end
   bytes_clear line_b
-  if (bytes_len tmp_b) > 0
-    bytes_push line_b (bytes_ptr tmp_b) (bytes_len tmp_b)
+  tl = bytes_len tmp_b
+  if tl > 0
+    bytes_push line_b (bytes_ptr tmp_b) tl
   end
   1
 
-# Process input `in_buf` into `out_buf` (handles trailing newline preservation & `$` address).
-io process_buf (cfg:SedCfg, in_buf, out_buf) -> i64
-  ip = bytes_ptr in_buf
-  il = bytes_len in_buf
-  if il == 0; return 0; end
-  has_final_nl = (ptr_read_u8 ip (il - 1)) == '\n'
+# Match a single address `(ak, av)` against current pattern space & line number.
+# Returns 1 on match, 0 on no match, -1 on runtime error.
+io match_addr (cfg:SedCfg, rc:RunCtx, ak, av) -> i64
+  if ak == 1
+    if rc.lno == av; return 1; end
+    return 0
+  elif ak == 2
+    if rc.lno == rc.total_lines; return 1; end
+    return 0
+  elif ak == 3
+    eff_re = av
+    if eff_re < 0
+      if rc.last_re < 0
+        sed_err "first RE may not be empty" 25
+        rc.had_rt_err = 1
+        return -1
+      end
+      eff_re = rc.last_re
+    else
+      rc.last_re = eff_re
+    end
+    re_fast_v:vec = cfg.re_fast
+    sre = re_fast_v[eff_re]
+    lp = bytes_ptr rc.line_b
+    ll = bytes_len rc.line_b
+    if sre != 0
+      return re_match sre lp ll
+    end
+    prog:ReProg = ensure_re_cap cfg eff_re
+    if prog == 0
+      return 0
+    end
+    if (re_cap_find prog lp ll 0) >= 0
+      return 1
+    end
+    return 0
+  end
+  0
 
-  # Pre-count total lines for `$` address accuracy (O(N) NEON mem_count_u8!)
-  total_lines = mem_count_u8 ip il '\n'
-  if has_final_nl == 0; total_lines += 1; end
+# Evaluate command `ci` address selection (updating 2-address range state).
+# Returns bitmask: bit0 = selected, bit1 = raw_end (for `c\`), or -1 on runtime error.
+io eval_cmd_addr (cfg:SedCfg, rc:RunCtx, ci) -> i64
+  na_v:vec = cfg.c_naddr
+  ng_v:vec = cfg.c_neg
+  na = na_v[ci]
+  neg = ng_v[ci]
+  if na == 0
+    sel = 1 - neg
+    return sel | 2
+  end
+
+  a1k_v:vec = cfg.c_a1k
+  a1v_v:vec = cfg.c_a1v
+  if na == 1
+    h = match_addr cfg rc a1k_v[ci] a1v_v[ci]
+    if h < 0; return -1; end
+    sel = h ^ neg
+    return sel | 2
+  end
+
+  # 2-address range
+  a2k_v:vec = cfg.c_a2k
+  a2v_v:vec = cfg.c_a2v
+  in_r:vec = rc.r_in_range
+  end_l:vec = rc.r_end_line
+  a2k = a2k_v[ci]
+  a2v = a2v_v[ci]
+  is_last = if rc.lno == rc.total_lines then 1 else 0 end
+
+  raw_hit = 0
+  raw_end = 0
+  if in_r[ci] != 0
+    raw_hit = 1
+    ended = 0
+    if a2k == 1
+      if rc.lno >= a2v; ended = 1; end
+    elif a2k == 2
+      if is_last != 0; ended = 1; end
+    elif a2k == 4
+      if rc.lno >= end_l[ci]; ended = 1; end
+    elif a2k == 3
+      h2 = match_addr cfg rc 3 a2v
+      if h2 < 0; return -1; end
+      if h2 != 0; ended = 1; end
+    end
+    if ended != 0
+      in_r[ci] = 0
+      raw_end = 1
+    end
+  else
+    h1 = match_addr cfg rc a1k_v[ci] a1v_v[ci]
+    if h1 < 0; return -1; end
+    if h1 != 0
+      raw_hit = 1
+      if a2k == 1
+        if a2v <= rc.lno
+          raw_end = 1
+        else
+          in_r[ci] = 1
+        end
+      elif a2k == 4
+        if a2v <= 0
+          raw_end = 1
+        else
+          in_r[ci] = 1
+          end_l[ci] = rc.lno + a2v
+        end
+      elif a2k == 2
+        if is_last != 0
+          raw_end = 1
+        else
+          in_r[ci] = 1
+        end
+      elif a2k == 3
+        # BSD/POSIX: regex addr2 is never tested on the line that matched addr1
+        in_r[ci] = 1
+      end
+    end
+  end
+
+  sel = raw_hit ^ neg
+  sel | (raw_end << 1)
+
+# Emit `l` command unambiguous listing (matching macOS BSD sed).
+io emit_list_cmd (rc:RunCtx, out_buf)
+  lp = bytes_ptr rc.line_b
+  ll = bytes_len rc.line_b
+  tw = rc.term_width
+  if tw < 8; tw = 60; end
+  col = 0
+  for i 0 ll
+    c = ptr_read_u8 lp i
+    if c == '\n'
+      if col + 1 >= tw
+        bytes_push out_buf "\\\n" 2
+        col = 0
+      end
+      bytes_push out_buf "$\n" 2
+      col = 0
+    elif c == 7 || c == 8 || c == 9 || c == 11 || c == 12 || c == 13
+      if col + 2 >= tw
+        bytes_push out_buf "\\\n" 2
+        col = 0
+      end
+      bytes_push_u8 out_buf '\\'
+      ec = if c == 7 then 'a' elif c == 8 then 'b' elif c == 9 then 't' elif c == 11 then 'v' elif c == 12 then 'f' else 'r' end
+      bytes_push_u8 out_buf ec
+      col += 2
+    elif c >= 32 && c <= 126
+      if col + 1 >= tw
+        bytes_push out_buf "\\\n" 2
+        col = 0
+      end
+      bytes_push_u8 out_buf c
+      col += 1
+    else
+      if col + 4 >= tw
+        bytes_push out_buf "\\\n" 2
+        col = 0
+      end
+      bytes_push_u8 out_buf '\\'
+      bytes_push_u8 out_buf ('0' + ((c >> 6) & 7))
+      bytes_push_u8 out_buf ('0' + ((c >> 3) & 7))
+      bytes_push_u8 out_buf ('0' + (c & 7))
+      col += 4
+    end
+  end
+  if col + 1 >= tw
+    bytes_push out_buf "\\\n" 2
+  end
+  bytes_push out_buf "$\n" 2
+  0
+
+io emit_pat_space (rc:RunCtx, out_buf)
+  ll = bytes_len rc.line_b
+  if ll > 0
+    bytes_push out_buf (bytes_ptr rc.line_b) ll
+  end
+  if rc.line_has_nl != 0
+    bytes_push_u8 out_buf '\n'
+  end
+  0
+
+io flush_app_queue (rc:RunCtx, out_buf)
+  al = bytes_len rc.app_b
+  if al > 0
+    bytes_push out_buf (bytes_ptr rc.app_b) al
+    bytes_clear rc.app_b
+  end
+  0
+
+io write_to_wfile (cfg:SedCfg, wf_id, line_b)
+  opened_v:vec = cfg.wf_opened
+  bufs_v:vec = cfg.wf_bufs
+  opened_v[wf_id] = 1
+  wb = bufs_v[wf_id]
+  ll = bytes_len line_b
+  if ll > 0
+    bytes_push wb (bytes_ptr line_b) ll
+  end
+  bytes_push_u8 wb '\n'
+  0
+
+io init_run_ctx (cfg:SedCfg, total_lines) -> i64
+  rc:RunCtx = alloc RunCtx
+  rc.line_b = bytes_new 256
+  rc.hold_b = bytes_new 256
+  rc.tmp_b = bytes_new 256
+  rc.app_b = bytes_new 256
+  rc.r_in_range = vec_new (cfg.cmd_count + 1)
+  rc.r_end_line = vec_new (cfg.cmd_count + 1)
+  for k 0 cfg.cmd_count
+    vec_push rc.r_in_range 0
+    vec_push rc.r_end_line 0
+  end
+  rc.last_re = -1
+  rc.sub_made = 0
+  rc.lno = 0
+  rc.total_lines = total_lines
+  rc.has_final_nl = 1
+  rc.line_has_nl = 1
+  rc.quit_now = 0
+  rc.had_rt_err = 0
+  tw = 60
+  cb = env_get "COLUMNS" 7
+  if cb != 0 && (bytes_len cb) > 0
+    v = parse_i64 (bytes_ptr cb) (bytes_len cb)
+    if v >= 8; tw = v; end
+  end
+  rc.term_width = tw
+  rc
+
+# General sed VM execution over input slice `ip[0..il]`, writing to `out_buf`.
+# `rc` is passed in so `-I` can preserve state across files!
+io run_vm_buf (cfg:SedCfg, rc:RunCtx, ip, il, out_buf) -> i64
+  if il == 0; return 0; end
 
   ck_v:vec = cfg.c_kind
-  ak_v:vec = cfg.c_akind
-  a1_v:vec = cfg.c_a1
-  a2_v:vec = cfg.c_a2
-  are_v:vec = cfg.c_are
-  sre_v:vec = cfg.c_sre
-  rp_v:vec = cfg.c_repl_p
-  rl_v:vec = cfg.c_repl_l
-  fl_v:vec = cfg.c_flags
+  na_v:vec = cfg.c_naddr
+  arg1_v:vec = cfg.c_arg1
+  arg2_v:vec = cfg.c_arg2
+  arg3_v:vec = cfg.c_arg3
+  arg4_v:vec = cfg.c_arg4
+  sp_v:vec = cfg.c_str_p
+  sl_v:vec = cfg.c_str_l
   ncmds = cfg.cmd_count
 
-  line_b = bytes_new 256
-  tmp_b = bytes_new 256
-  lno = 0
-  quit_now = 0
+  in_pos = 0
+  while in_pos < il && rc.quit_now == 0 && rc.had_rt_err == 0
+    # Read next line into pattern space
+    nl = mem_find_u8 (ip + in_pos) (il - in_pos) '\n'
+    bytes_clear rc.line_b
+    if nl < 0
+      rem = il - in_pos
+      if rem > 0; bytes_push rc.line_b (ip + in_pos) rem; end
+      in_pos = il
+      rc.line_has_nl = 0
+    else
+      if nl > 0; bytes_push rc.line_b (ip + in_pos) nl; end
+      in_pos += nl + 1
+      rc.line_has_nl = 1
+    end
+    rc.lno += 1
+    rc.sub_made = 0
 
-  for_lines lp ll in ip il
-    lno += 1
-    is_last = lno == total_lines
-    bytes_clear line_b
-    if ll > 0; bytes_push line_b lp ll; end
-    deleted = 0
-
-    for ci 0 ncmds
-      ak = ak_v[ci]
-      hit = 1
-      if ak == 1
-        hit = if lno == a1_v[ci] then 1 else 0 end
-      elif ak == 2
-        hi = a2_v[ci]
-        hit = if lno >= a1_v[ci] && (hi < 0 || lno <= hi) then 1 else 0 end
-      elif ak == 3
-        hit = re_match are_v[ci] (bytes_ptr line_b) (bytes_len line_b)
-      elif ak == 4
-        hit = if is_last != 0 then 1 else 0 end
-      end
-      if hit == 0; continue; end
-
-      ck = ck_v[ci]
-      if ck == 1
-        did = apply_sub sre_v[ci] rp_v[ci] rl_v[ci] fl_v[ci] line_b tmp_b
-        if did != 0 && (fl_v[ci] & 4) != 0
-          if (bytes_len line_b) > 0; bytes_push out_buf (bytes_ptr line_b) (bytes_len line_b); end
-          bytes_push_u8 out_buf '\n'
+    # Inner loop allows `D` to restart script without reading next line
+    restart_cycle = 1
+    while restart_cycle != 0 && rc.quit_now == 0 && rc.had_rt_err == 0
+      restart_cycle = 0
+      deleted = 0
+      pc = 0
+      while pc < ncmds
+        ev = eval_cmd_addr cfg rc pc
+        if ev < 0
+          rc.had_rt_err = 1
+          return -1
         end
-      elif ck == 2
-        deleted = 1
-        break
-      elif ck == 3
-        if (bytes_len line_b) > 0; bytes_push out_buf (bytes_ptr line_b) (bytes_len line_b); end
-        bytes_push_u8 out_buf '\n'
-      elif ck == 4
-        quit_now = 1
-        break
-      end
-    end
+        sel = ev & 1
+        raw_end = (ev >> 1) & 1
+        ck = ck_v[pc]
 
-    if deleted == 0 && cfg.quiet == 0
-      if (bytes_len line_b) > 0; bytes_push out_buf (bytes_ptr line_b) (bytes_len line_b); end
-      if is_last == 0 || has_final_nl != 0
-        bytes_push_u8 out_buf '\n'
+        if sel == 0
+          if ck == 24
+            # Skip entire `{ ... }` block
+            pc = arg1_v[pc]
+          else
+            pc += 1
+          end
+          continue
+        end
+
+        if ck == 24
+          # Enter `{ ... }` block
+          pc += 1
+        elif ck == 1
+          # s///
+          did = exec_sub cfg rc arg1_v[pc] arg2_v[pc] arg3_v[pc] sp_v[pc] sl_v[pc]
+          if did < 0
+            return -1
+          end
+          if did != 0
+            rc.sub_made = 1
+            sf = arg2_v[pc]
+            if (sf & 4) != 0
+              emit_pat_space rc out_buf
+            end
+            if (sf & 8) != 0
+              write_to_wfile cfg arg4_v[pc] rc.line_b
+            end
+          end
+          pc += 1
+        elif ck == 2
+          # d: delete & start next cycle
+          deleted = 1
+          break
+        elif ck == 3
+          # D: delete up to first \n; if non-empty remaining, restart cycle without reading
+          lp = bytes_ptr rc.line_b
+          ll = bytes_len rc.line_b
+          dnl = mem_find_u8 lp ll '\n'
+          if dnl < 0
+            bytes_clear rc.line_b
+            deleted = 1
+            break
+          else
+            rem_off = dnl + 1
+            rem_len = ll - rem_off
+            bytes_clear rc.tmp_b
+            if rem_len > 0
+              bytes_push rc.tmp_b (lp + rem_off) rem_len
+            end
+            bytes_clear rc.line_b
+            if rem_len > 0
+              bytes_push rc.line_b (bytes_ptr rc.tmp_b) rem_len
+            end
+            deleted = 1
+            restart_cycle = 1
+            break
+          end
+        elif ck == 4
+          # p
+          emit_pat_space rc out_buf
+          pc += 1
+        elif ck == 5
+          # P: print up to first \n
+          lp = bytes_ptr rc.line_b
+          ll = bytes_len rc.line_b
+          pnl = mem_find_u8 lp ll '\n'
+          if pnl >= 0
+            bytes_push out_buf lp (pnl + 1)
+          else
+            emit_pat_space rc out_buf
+          end
+          pc += 1
+        elif ck == 6
+          # =: print line number + \n
+          bytes_push_i64 out_buf rc.lno
+          bytes_push_u8 out_buf '\n'
+          pc += 1
+        elif ck == 7
+          # n: auto-print unless -n, flush app_b, read next line; exit cleanly on EOF
+          if cfg.quiet == 0
+            emit_pat_space rc out_buf
+          end
+          flush_app_queue rc out_buf
+          if in_pos >= il
+            deleted = 1
+            rc.quit_now = 1
+            break
+          end
+          nl2 = mem_find_u8 (ip + in_pos) (il - in_pos) '\n'
+          bytes_clear rc.line_b
+          if nl2 < 0
+            rem = il - in_pos
+            if rem > 0; bytes_push rc.line_b (ip + in_pos) rem; end
+            in_pos = il
+            rc.line_has_nl = 0
+          else
+            if nl2 > 0; bytes_push rc.line_b (ip + in_pos) nl2; end
+            in_pos += nl2 + 1
+            rc.line_has_nl = 1
+          end
+          rc.lno += 1
+          rc.sub_made = 0
+          pc += 1
+        elif ck == 8
+          # N: flush app_b, append \n + next line; on EOF quit WITHOUT printing pat space!
+          flush_app_queue rc out_buf
+          if in_pos >= il
+            deleted = 1
+            rc.quit_now = 1
+            break
+          end
+          bytes_push_u8 rc.line_b '\n'
+          nl2 = mem_find_u8 (ip + in_pos) (il - in_pos) '\n'
+          if nl2 < 0
+            rem = il - in_pos
+            if rem > 0; bytes_push rc.line_b (ip + in_pos) rem; end
+            in_pos = il
+            rc.line_has_nl = 0
+          else
+            if nl2 > 0; bytes_push rc.line_b (ip + in_pos) nl2; end
+            in_pos += nl2 + 1
+            rc.line_has_nl = 1
+          end
+          rc.lno += 1
+          rc.sub_made = 0
+          pc += 1
+        elif ck == 9
+          # h: hold = pat
+          bytes_clear rc.hold_b
+          ll = bytes_len rc.line_b
+          if ll > 0; bytes_push rc.hold_b (bytes_ptr rc.line_b) ll; end
+          pc += 1
+        elif ck == 10
+          # H: hold += \n + pat
+          bytes_push_u8 rc.hold_b '\n'
+          ll = bytes_len rc.line_b
+          if ll > 0; bytes_push rc.hold_b (bytes_ptr rc.line_b) ll; end
+          pc += 1
+        elif ck == 11
+          # g: pat = hold
+          bytes_clear rc.line_b
+          hl = bytes_len rc.hold_b
+          if hl > 0; bytes_push rc.line_b (bytes_ptr rc.hold_b) hl; end
+          pc += 1
+        elif ck == 12
+          # G: pat += \n + hold
+          bytes_push_u8 rc.line_b '\n'
+          hl = bytes_len rc.hold_b
+          if hl > 0; bytes_push rc.line_b (bytes_ptr rc.hold_b) hl; end
+          pc += 1
+        elif ck == 13
+          # x: swap pat and hold
+          tmp = rc.line_b
+          rc.line_b = rc.hold_b
+          rc.hold_b = tmp
+          pc += 1
+        elif ck == 14
+          # q: auto-print unless -n, flush app_b, quit
+          if cfg.quiet == 0
+            emit_pat_space rc out_buf
+          end
+          flush_app_queue rc out_buf
+          deleted = 1
+          rc.quit_now = 1
+          break
+        elif ck == 15
+          # l: unambiguous listing
+          emit_list_cmd rc out_buf
+          pc += 1
+        elif ck == 16
+          # y: translate bytes in pattern space via 256-byte LUT
+          lut = arg1_v[pc]
+          lut_p = bytes_ptr lut
+          lp = bytes_ptr rc.line_b
+          ll = bytes_len rc.line_b
+          for k 0 ll
+            c = ptr_read_u8 lp k
+            ptr_write_u8 lp k (ptr_read_u8 lut_p c)
+          end
+          pc += 1
+        elif ck == 17
+          # b [label]
+          pc = arg1_v[pc]
+        elif ck == 18
+          # t [label]
+          if rc.sub_made != 0
+            rc.sub_made = 0
+            pc = arg1_v[pc]
+          else
+            pc += 1
+          end
+        elif ck == 19
+          # a\: queue text in app_b
+          if sl_v[pc] > 0
+            bytes_push rc.app_b sp_v[pc] sl_v[pc]
+          end
+          pc += 1
+        elif ck == 20
+          # i\: write text immediately to stdout
+          if sl_v[pc] > 0
+            bytes_push out_buf sp_v[pc] sl_v[pc]
+          end
+          pc += 1
+        elif ck == 21
+          # c\: delete pat space; emit text if 0/1-addr, end of 2-addr range, or last line
+          is_last = if rc.lno == rc.total_lines then 1 else 0 end
+          if na_v[pc] < 2 || raw_end != 0 || is_last != 0
+            if sl_v[pc] > 0
+              bytes_push out_buf sp_v[pc] sl_v[pc]
+            end
+          end
+          bytes_clear rc.line_b
+          deleted = 1
+          break
+        elif ck == 22
+          # r file: queue file contents into app_b (silently ignore missing file)
+          rfb = file_read sp_v[pc] sl_v[pc]
+          if rfb != 0 && (bytes_len rfb) > 0
+            bytes_push rc.app_b (bytes_ptr rfb) (bytes_len rfb)
+          end
+          pc += 1
+        elif ck == 23
+          # w file
+          write_to_wfile cfg arg1_v[pc] rc.line_b
+          pc += 1
+        else
+          pc += 1
+        end
+      end
+
+      if deleted == 0 && cfg.quiet == 0 && rc.quit_now == 0
+        emit_pat_space rc out_buf
+      end
+      if restart_cycle == 0 && rc.quit_now == 0
+        flush_app_queue rc out_buf
       end
     end
-    if quit_now != 0
-      break
+  end
+  0
+
+io count_lines_in_buf (ip, il) -> i64
+  if il == 0; return 0; end
+  n = mem_count_u8 ip il '\n'
+  if (ptr_read_u8 ip (il - 1)) != '\n'
+    n += 1
+  end
+  n
+
+io process_single_stream (cfg:SedCfg, ip, il, out_buf) -> i64
+  if il == 0; return 0; end
+  if (try_fastpath cfg ip il out_buf) != 0
+    return 0
+  end
+  total_lines = count_lines_in_buf ip il
+  rc:RunCtx = init_run_ctx cfg total_lines
+  run_vm_buf cfg rc ip il out_buf
+
+# Pre-create/truncate all `w` files unless `-a` was specified.
+io prepare_wfiles (cfg:SedCfg) -> i64
+  if cfg.delay_open != 0
+    return 0
+  end
+  paths_v:vec = cfg.wf_paths_b
+  opened_v:vec = cfg.wf_opened
+  nw = vec_len paths_v
+  for k 0 nw
+    pb = paths_v[k]
+    if (file_write (bytes_ptr pb) (bytes_len pb) "" 0) != 0
+      sed_err "cannot create output file" 25
+      return -1
     end
+    opened_v[k] = 1
+  end
+  0
+
+io flush_wfiles (cfg:SedCfg) -> i64
+  paths_v:vec = cfg.wf_paths_b
+  opened_v:vec = cfg.wf_opened
+  bufs_v:vec = cfg.wf_bufs
+  nw = vec_len paths_v
+  for k 0 nw
+    if opened_v[k] != 0
+      pb = paths_v[k]
+      wb = bufs_v[k]
+      if (file_write (bytes_ptr pb) (bytes_len pb) (bytes_ptr wb) (bytes_len wb)) != 0
+        sed_err "cannot write output file" 24
+        return -1
+      end
+    end
+  end
+  0
+
+io write_inplace_file (cfg:SedCfg, fp, fl, orig_b, out_b) -> i64
+  if cfg.ip_ext_l > 0
+    bk = bytes_new (fl + cfg.ip_ext_l + 1)
+    bytes_push bk fp fl
+    bytes_push bk cfg.ip_ext_p cfg.ip_ext_l
+    if (file_write (bytes_ptr bk) (bytes_len bk) (bytes_ptr orig_b) (bytes_len orig_b)) != 0
+      sed_err "cannot write backup file" 24
+      return -1
+    end
+  end
+  if (file_write fp fl (bytes_ptr out_b) (bytes_len out_b)) != 0
+    sed_err "cannot write file" 17
+    return -1
   end
   0
 
 io main ()
   START
-  cfg:SedCfg = buf_alloc 160
+  cfg:SedCfg = alloc SedCfg
   cfg.quiet = 0
   cfg.extended = 0
+  cfg.enhanced = 0
+  cfg.delay_open = 0
   cfg.in_place = 0
+  cfg.ip_ext_p = 0
+  cfg.ip_ext_l = 0
   cfg.cmd_count = 0
-  cfg.c_kind = vec_new 8
-  cfg.c_akind = vec_new 8
-  cfg.c_a1 = vec_new 8
-  cfg.c_a2 = vec_new 8
-  cfg.c_are = vec_new 8
-  cfg.c_sre = vec_new 8
-  cfg.c_repl_p = vec_new 8
-  cfg.c_repl_l = vec_new 8
-  cfg.c_flags = vec_new 8
+  cfg.c_kind = vec_new 16
+  cfg.c_naddr = vec_new 16
+  cfg.c_neg = vec_new 16
+  cfg.c_a1k = vec_new 16
+  cfg.c_a1v = vec_new 16
+  cfg.c_a2k = vec_new 16
+  cfg.c_a2v = vec_new 16
+  cfg.c_arg1 = vec_new 16
+  cfg.c_arg2 = vec_new 16
+  cfg.c_arg3 = vec_new 16
+  cfg.c_arg4 = vec_new 16
+  cfg.c_str_p = vec_new 16
+  cfg.c_str_l = vec_new 16
+  cfg.re_fast = vec_new 8
+  cfg.re_cap = vec_new 8
+  cfg.re_pat_b = vec_new 8
+  cfg.re_flags = vec_new 8
+  cfg.re_ngroups = vec_new 8
+  cfg.wf_paths_b = vec_new 4
+  cfg.wf_opened = vec_new 4
+  cfg.wf_bufs = vec_new 4
+  cfg.wf_map = map_new
+  cfg.lbl_map = map_new
+  cfg.br_cmds = vec_new 8
+  cfg.br_lbls = vec_new 8
+  cfg.owned_bufs = vec_new 16
+  cfg.fast_kind = 0
 
   argc = arg_count
-  scripts_p = vec_new 8
-  scripts_l = vec_new 8
+  # Script sources in command-line order: kind 0=inline (-e / positional), 1=file (-f)
+  src_kind = vec_new 8
+  src_p = vec_new 8
+  src_l = vec_new 8
   files_p = vec_new 8
   files_l = vec_new 8
-  has_e = 0
+  had_ef = 0
+
+  # Parse BSD/POSIX CLI options (`-EHalnru`, `-e script`, `-f file`, `-i ext`, `-I ext`, `--`)
   i = 0
   while i < argc
     ap = arg_ptr i
     al = arg_len i
-    if (str_eq ap al "-n") != 0
-      cfg.quiet = 1; i += 1
-    elif (str_eq ap al "-E") != 0 || (str_eq ap al "-r") != 0
-      cfg.extended = 1; i += 1
-    elif (str_eq ap al "-i") != 0
-      cfg.in_place = 1; i += 1
-    elif (str_eq ap al "-e") != 0 && i + 1 < argc
-      vec_push scripts_p (arg_ptr (i + 1))
-      vec_push scripts_l (arg_len (i + 1))
-      has_e = 1; i += 2
-    elif (str_eq ap al "--") != 0
-      i += 1
-      while i < argc
-        vec_push files_p (arg_ptr i); vec_push files_l (arg_len i); i += 1
-      end
-    elif has_e == 0 && (vec_len scripts_p) == 0 && (al == 0 || (ptr_read_u8 ap 0) != '-')
-      vec_push scripts_p ap; vec_push scripts_l al; i += 1
-    else
-      vec_push files_p ap; vec_push files_l al; i += 1
+    if al == 0 || (ptr_read_u8 ap 0) != '-' || al == 1
+      # Non-option or lone `-` ends option parsing (BSD getopt)
+      break
     end
+    if (str_eq ap al "--") != 0
+      i += 1
+      break
+    end
+    # Walk bundled short flags inside `ap[1..al]`
+    j = 1
+    while j < al
+      fc = ptr_read_u8 ap j
+      if fc == 'n'
+        cfg.quiet = 1; j += 1
+      elif fc == 'E' || fc == 'r'
+        cfg.extended = 1; j += 1
+      elif fc == 'H'
+        cfg.enhanced = 1; j += 1
+      elif fc == 'a'
+        cfg.delay_open = 1; j += 1
+      elif fc == 'l' || fc == 'u'
+        j += 1
+      elif fc == 'e' || fc == 'f' || fc == 'i' || fc == 'I'
+        # Option requires an argument (rest of current argv or next argv)
+        opt_p = 0
+        opt_l = 0
+        if j + 1 < al
+          opt_p = ap + j + 1
+          opt_l = al - (j + 1)
+        elif i + 1 < argc
+          i += 1
+          opt_p = arg_ptr i
+          opt_l = arg_len i
+        else
+          sed_err "option requires an argument" 27
+          RECORD_ERR; FINISH; exit 1
+        end
+        if fc == 'e'
+          vec_push src_kind 0
+          vec_push src_p opt_p
+          vec_push src_l opt_l
+          had_ef = 1
+        elif fc == 'f'
+          vec_push src_kind 1
+          vec_push src_p opt_p
+          vec_push src_l opt_l
+          had_ef = 1
+        elif fc == 'i'
+          cfg.in_place = 1
+          cfg.ip_ext_p = opt_p
+          cfg.ip_ext_l = opt_l
+        elif fc == 'I'
+          cfg.in_place = 2
+          cfg.ip_ext_p = opt_p
+          cfg.ip_ext_l = opt_l
+        end
+        j = al
+      else
+        sed_err "illegal option" 14
+        RECORD_ERR; FINISH; exit 1
+      end
+    end
+    i += 1
   end
 
-  if (vec_len scripts_p) == 0
-    sed_err "usage: ultrased [-n] [-E] [-i] [-e script] [script] [file ...]" 61
-    exit 2
+  # Positional script (if no -e or -f) + remaining file args
+  if had_ef == 0 && i < argc
+    vec_push src_kind 0
+    vec_push src_p (arg_ptr i)
+    vec_push src_l (arg_len i)
+    i += 1
+  end
+  while i < argc
+    vec_push files_p (arg_ptr i)
+    vec_push files_l (arg_len i)
+    i += 1
   end
 
-  for si 0 (vec_len scripts_p)
-    if (parse_script cfg scripts_p[si] scripts_l[si]) != 0
+  # Parse all scripts in order
+  blk_stack = vec_new 8
+  nsrc = vec_len src_kind
+  stdin_consumed_by_f = 0
+  for si 0 nsrc
+    sk = src_kind[si]
+    sp = src_p[si]
+    sl = src_l[si]
+    if sk == 1
+      sfb = 0
+      if (str_eq sp sl "-") != 0
+        sfb = io_read_all 0
+        stdin_consumed_by_f = 1
+      else
+        sfb = file_read sp sl
+      end
+      if sfb == 0
+        sed_err "cannot read script file" 23
+        RECORD_ERR; FINISH; exit 1
+      end
+      vec_push cfg.owned_bufs sfb
+      sp = bytes_ptr sfb
+      sl = bytes_len sfb
+    end
+    is_first = if si == 0 then 1 else 0 end
+    if (parse_script_chunk cfg sp sl blk_stack is_first) != 0
       RECORD_ERR; FINISH; exit 1
     end
   end
 
+  if (vec_len blk_stack) != 0
+    sed_err "unclosed {" 10
+    RECORD_ERR; FINISH; exit 1
+  end
+  if (resolve_labels cfg) != 0
+    RECORD_ERR; FINISH; exit 1
+  end
+  classify_fastpath cfg
+
+  if (prepare_wfiles cfg) != 0
+    RECORD_ERR; FINISH; exit 1
+  end
+
+  exit_code = 0
   nfiles = vec_len files_p
+
   if nfiles == 0
-    in_b = io_read_all 0
-    if in_b == 0; RECORD_ERR; FINISH; exit 1; end
+    # Read stdin (empty if -f - already consumed stdin)
+    in_b = if stdin_consumed_by_f != 0 then bytes_new 1 else io_read_all 0 end
+    if in_b == 0
+      RECORD_ERR; FINISH; exit 1
+    end
     out_b = bytes_new 65536
-    process_buf cfg in_b out_b
+    if (process_single_stream cfg (bytes_ptr in_b) (bytes_len in_b) out_b) != 0
+      RECORD_ERR; FINISH; exit 1
+    end
     if (bytes_len out_b) > 0
       io_write 1 (bytes_ptr out_b) (bytes_len out_b)
     end
-  else
+  elif cfg.in_place == 1
+    # `-i ext`: edit each file independently (line numbers & $ reset per file!)
     out_b = bytes_new 65536
     for fi 0 nfiles
       fp = files_p[fi]
@@ -388,21 +967,93 @@ io main ()
       fb = file_read fp fl
       if fb == 0
         sed_err "cannot read file" 16
+        exit_code = 1
+        continue
+      end
+      bytes_clear out_b
+      if (process_single_stream cfg (bytes_ptr fb) (bytes_len fb) out_b) != 0
         RECORD_ERR; FINISH; exit 1
       end
-      if cfg.in_place != 0
-        bytes_clear out_b
-        process_buf cfg fb out_b
-        if (file_write fp fl (bytes_ptr out_b) (bytes_len out_b)) != 0
-          sed_err "cannot write file" 17
-          RECORD_ERR; FINISH; exit 1
-        end
-      else
-        process_buf cfg fb out_b
+      if (write_inplace_file cfg fp fl fb out_b) != 0
+        RECORD_ERR; FINISH; exit 1
       end
     end
-    if cfg.in_place == 0 && (bytes_len out_b) > 0
+  elif cfg.in_place == 2
+    # `-I ext`: edit each file in-place with CONTINUOUS line numbers across files!
+    fbufs = vec_new nfiles
+    total_lines = 0
+    for fi 0 nfiles
+      fb = file_read files_p[fi] files_l[fi]
+      if fb == 0
+        sed_err "cannot read file" 16
+        exit_code = 1
+        vec_push fbufs 0
+      else
+        vec_push fbufs fb
+        total_lines += count_lines_in_buf (bytes_ptr fb) (bytes_len fb)
+      end
+    end
+    rc:RunCtx = init_run_ctx cfg total_lines
+    out_b = bytes_new 65536
+    for fi 0 nfiles
+      fb = fbufs[fi]
+      if fb == 0; continue; end
+      bytes_clear out_b
+      if rc.quit_now == 0
+        if (run_vm_buf cfg rc (bytes_ptr fb) (bytes_len fb) out_b) != 0
+          RECORD_ERR; FINISH; exit 1
+        end
+      end
+      if (write_inplace_file cfg files_p[fi] files_l[fi] fb out_b) != 0
+        RECORD_ERR; FINISH; exit 1
+      end
+    end
+  elif nfiles == 1
+    # Single input file -> zero-copy direct processing (fastest path!)
+    fb = file_read files_p[0] files_l[0]
+    if fb == 0
+      sed_err "cannot read file" 16
+      RECORD_ERR; FINISH; exit 1
+    end
+    out_b = bytes_new 65536
+    if (process_single_stream cfg (bytes_ptr fb) (bytes_len fb) out_b) != 0
+      RECORD_ERR; FINISH; exit 1
+    end
+    if (bytes_len out_b) > 0
       io_write 1 (bytes_ptr out_b) (bytes_len out_b)
     end
+  else
+    # Multiple input files -> continuous stream (inserting \n between non-empty files if needed)
+    comb = bytes_new 65536
+    for fi 0 nfiles
+      fb = file_read files_p[fi] files_l[fi]
+      if fb == 0
+        sed_err "cannot read file" 16
+        exit_code = 1
+        continue
+      end
+      fl = bytes_len fb
+      if fl > 0
+        cl = bytes_len comb
+        if cl > 0 && (bytes_get comb (cl - 1)) != '\n'
+          bytes_push_u8 comb '\n'
+        end
+        bytes_push comb (bytes_ptr fb) fl
+      end
+    end
+    out_b = bytes_new 65536
+    if (process_single_stream cfg (bytes_ptr comb) (bytes_len comb) out_b) != 0
+      RECORD_ERR; FINISH; exit 1
+    end
+    if (bytes_len out_b) > 0
+      io_write 1 (bytes_ptr out_b) (bytes_len out_b)
+    end
+  end
+
+  if (flush_wfiles cfg) != 0
+    RECORD_ERR; FINISH; exit 1
+  end
+  if exit_code != 0
+    RECORD_ERR; FINISH; exit exit_code
   end
   FINISH
