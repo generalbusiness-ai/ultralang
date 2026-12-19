@@ -1,8 +1,8 @@
 use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 
-const PULL_STD_SRC: &str = include_str!("../../../std/pull.ultra");
-const BLAKE3_STD_SRC: &str = include_str!("../../../std/blake3.ultra");
+const PULL_STD_SRC: &str = include_str!("../../../lib/std/pull.ultra");
+const BLAKE3_STD_SRC: &str = include_str!("../../../lib/crypto/blake3.ultra");
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn make_executable(path: &std::path::Path) {
@@ -73,7 +73,7 @@ fn std_pull_zero_cc_macho_embedded_and_trailer_e2e() {
     //   - Extracts & verifies both with `std/pull.ultra` (`pull_extract_capsule` +
     //     `pull_capsule_hash_hex`) and writes recovered sources + BLAKE3 hex digests.
     let driver_src = format!(
-        r#"use std/macho
+        r#"use binfmt/macho
 {PULL_STD_SRC}
 
 io main ()
@@ -421,7 +421,7 @@ fn std_pull_single_bit_tamper_rejection_e2e() {
     //   2. Host `ultra build` AOT `ULTR` blobs (payload byte + digest byte), plus clean
     //      recovery once the flipped bit is restored.
     let driver_src = format!(
-        r#"use std/macho
+        r#"use binfmt/macho
 {PULL_STD_SRC}
 
 io fail (code)

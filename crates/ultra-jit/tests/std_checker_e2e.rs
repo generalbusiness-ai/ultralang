@@ -5,7 +5,7 @@ use std::time::Instant;
 use ultra_check::{ModelCheckConfig, check_module, model_check};
 use ultra_jit::{IoHostVtable, NativeEffectfulIoFn, NativeIoFn, UltraJit};
 
-const CHECKER_STD_SRC: &str = include_str!("../../../std/checker.ultra");
+const CHECKER_STD_SRC: &str = include_str!("../../../lib/std/checker.ultra");
 
 const REAL_SCHEMAS: &[(&str, &str, usize)] = &[
     (

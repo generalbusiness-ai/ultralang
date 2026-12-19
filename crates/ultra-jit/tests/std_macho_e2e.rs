@@ -1,7 +1,7 @@
 use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 
-const MACHO_STD_SRC: &str = include_str!("../../../std/macho.ultra");
+const MACHO_STD_SRC: &str = include_str!("../../../lib/binfmt/macho.ultra");
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn make_executable(path: &std::path::Path) {

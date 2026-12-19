@@ -4,16 +4,16 @@ use ultra_ir::{IoDef, IoExpr, IoStmt, Module};
 use ultra_jit::UltraJit;
 use ultra_jit::aot::build_aot_executable;
 
-const CRYPTO_LIB_SRC: &str = include_str!("../../../std/crypto/lib.ultra");
-const CRYPTO_HMAC_SRC: &str = include_str!("../../../std/crypto/hmac.ultra");
-const CRYPTO_MD5_SRC: &str = include_str!("../../../std/crypto/md5.ultra");
-const CRYPTO_SHA1_SRC: &str = include_str!("../../../std/crypto/sha1.ultra");
-const CRYPTO_SHA256_SRC: &str = include_str!("../../../std/crypto/sha256.ultra");
-const CRYPTO_SHA512_SRC: &str = include_str!("../../../std/crypto/sha512.ultra");
-const ENCODING_LIB_SRC: &str = include_str!("../../../std/encoding/lib.ultra");
-const ENCODING_HEX_SRC: &str = include_str!("../../../std/encoding/hex.ultra");
-const ENCODING_B64_SRC: &str = include_str!("../../../std/encoding/base64.ultra");
-const FLOAT64_SRC: &str = include_str!("../../../std/float64.ultra");
+const CRYPTO_LIB_SRC: &str = include_str!("../../../lib/crypto/lib.ultra");
+const CRYPTO_HMAC_SRC: &str = include_str!("../../../lib/crypto/hmac.ultra");
+const CRYPTO_MD5_SRC: &str = include_str!("../../../lib/crypto/md5.ultra");
+const CRYPTO_SHA1_SRC: &str = include_str!("../../../lib/crypto/sha1.ultra");
+const CRYPTO_SHA256_SRC: &str = include_str!("../../../lib/crypto/sha256.ultra");
+const CRYPTO_SHA512_SRC: &str = include_str!("../../../lib/crypto/sha512.ultra");
+const ENCODING_LIB_SRC: &str = include_str!("../../../lib/encoding/lib.ultra");
+const ENCODING_HEX_SRC: &str = include_str!("../../../lib/encoding/hex.ultra");
+const ENCODING_B64_SRC: &str = include_str!("../../../lib/encoding/base64.ultra");
+const FLOAT64_SRC: &str = include_str!("../../../lib/std/float64.ultra");
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -126,11 +126,11 @@ fn std_crypto_and_float64_purity_and_zero_collision_composition() {
 
     // 2. Verify zero-collision simultaneous composition with `std/crypto`, `std/encoding`,
     //    `std/base64`, `std/blake3`, `std/macho`, and `std/float64` in the same module!
-    let composed_src = r#"use std/crypto
-use std/encoding
-use std/base64
-use std/blake3
-use std/macho
+    let composed_src = r#"use crypto
+use encoding
+use encoding/base64
+use crypto/blake3
+use binfmt/macho
 use std/float64
 
 io main ()
@@ -174,7 +174,7 @@ fn std_crypto_differential_vs_python_hashlib() {
     std::fs::create_dir_all(&work_dir).expect("create work dir");
     let helper_exe = work_dir.join("ultra_crypto_cli");
 
-    let driver_src = r#"use std/crypto
+    let driver_src = r#"use crypto
 
 io main ()
   argc = arg_count
@@ -567,11 +567,11 @@ print(f"FLOAT64_DIFF_OK:{cases}")
 fn std_encoding_and_hmac_inline_tests_jit_and_aot() {
     let root = repo_root();
     let targets = [
-        ("std_encoding_hex", root.join("std/encoding/hex.ultra"), 3usize),
-        ("std_encoding_base64", root.join("std/encoding/base64.ultra"), 3usize),
-        ("std_encoding_lib", root.join("std/encoding/lib.ultra"), 1usize),
-        ("std_crypto_hmac", root.join("std/crypto/hmac.ultra"), 3usize),
-        ("std_crypto_lib", root.join("std/crypto/lib.ultra"), 3usize),
+        ("std_encoding_hex", root.join("lib/encoding/hex.ultra"), 3usize),
+        ("std_encoding_base64", root.join("lib/encoding/base64.ultra"), 3usize),
+        ("std_encoding_lib", root.join("lib/encoding/lib.ultra"), 1usize),
+        ("std_crypto_hmac", root.join("lib/crypto/hmac.ultra"), 3usize),
+        ("std_crypto_lib", root.join("lib/crypto/lib.ultra"), 3usize),
     ];
 
     let work_dir = unique_tmp("enc_hmac_inline");
@@ -652,8 +652,8 @@ fn std_encoding_and_hmac_differential_vs_python() {
     std::fs::create_dir_all(&work_dir).expect("create work dir");
     let helper_exe = work_dir.join("ultra_enc_hmac_cli");
 
-    let driver_src = r#"use std/encoding
-use std/crypto
+    let driver_src = r#"use encoding
+use crypto
 use std/parse
 
 io _write_raw (b:bytes)

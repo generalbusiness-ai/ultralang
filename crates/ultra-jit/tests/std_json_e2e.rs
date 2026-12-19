@@ -4,7 +4,7 @@ use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 use ultra_jit::{IoHostVtable, NativeEffectfulIoFn, NativeIoFn, UltraJit};
 
-const JSON_STD_SRC: &str = include_str!("../../../std/json.ultra");
+const JSON_STD_SRC: &str = include_str!("../../../lib/std/json.ultra");
 
 #[derive(Clone, Copy)]
 enum CompiledIoEntry {

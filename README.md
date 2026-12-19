@@ -36,7 +36,7 @@ UltraLang compiles itself with **0 Rust, 0 C, 0 `cc`, 0 `ld`, 0 `codesign`, 0 `l
 ### 4. Time-Travel Chaos Built In (Deterministic Simulation Testing)
 *FoundationDB & TigerBeetle-style fault injection, out of the box.*
 
-Storage engines and distributed systems fail in the ugly gaps: power loss mid-write, torn disk sectors, silent bit-rot, dropped packets, and asymmetric network partitions. UltraLang ships a pure deterministic simulation framework (`std/dst`) with a seeded PRNG, virtual clock, fault-injecting network, and crash/torn-write disk simulator.
+Storage engines and distributed systems fail in the ugly gaps: power loss mid-write, torn disk sectors, silent bit-rot, dropped packets, and asymmetric network partitions. UltraLang ships pure deterministic simulation frameworks (`lib/std/dst` and `lib/fiber/dst`) with seeded PRNGs, virtual clocks, fault-injecting networks, crash/torn-write disk simulation, and deterministic fiber/actor scheduling.
 
 When an agent hits a bug under chaos, it replays **bit-for-bit from a single seed** and automatically **delta-shrinks the failure to a minimal reproducer** (e.g., shrinking a 24-step WAL crash bug down to 2 steps, then validating the fix across `1,000/1,000` seeds).
 
@@ -44,7 +44,7 @@ When an agent hits a bug under chaos, it replays **bit-for-bit from a single see
 *Built for how LLMs actually read, edit, and iterate — without giving up native performance.*
 
 - **Drastically fewer tokens:** Zero-ceremony hierarchical modules (**~10× fewer module tokens** than Rust) and compact canonical IR produce **3.4×–3.95× smaller programs than C11** in double-blinded LLM evaluations.
-- **Instant feedback loops:** **~218–262 ms** zero-`cc` full self-compilation (**~60×–72× faster** than C99 `cc`), sub-millisecond checks, `178/178` Cargo tests, and `202/202` inline stdlib tests running natively in ~607 ms (plus first-class `ultrac test --dst`).
+- **Instant feedback loops:** **~212–226 ms** zero-`cc` full self-compilation (**~80× faster** than C99 `cc`), sub-millisecond checks, `188/188` Cargo tests, and `246/246` inline library tests across 8 pure `./lib/` packages running natively in ~612–632 ms (plus first-class `ultrac test --dst`).
 - **Proven native speed on real software:** All **10/10 POSIX/macOS drop-in Unix utilities** pass **`2,273/2,273`** byte-for-byte differential torture tests against Apple `/usr/bin/*` — compiling together in **~264 ms** with zero `libc` — and beat the system tools across the board:
   - `ultragrep` (`318/318`): **7×–108× faster** than `/usr/bin/grep` and faster than **`ripgrep`** on 9/10 benchmarks
   - `ultradiff` (`251/251`): **9.5×–40× faster** than `/usr/bin/diff`
@@ -63,7 +63,7 @@ When an agent hits a bug under chaos, it replays **bit-for-bit from a single see
 | A native, verifiable, live-evolving software substrate purpose-built for AI coding agents | A language meant for humans to hand-write in an editor |
 | Honest about formal verification (`exhaustive:true` when proven, `exhaustive:false` whenever bounded) | A magic theorem prover claiming unbounded proofs where only bounded search ran |
 | Self-hosting, zero-toolchain (`0` `cc`, `0` `libc`), deterministic across CPU and WebAssembly targets | A thin wrapper over LLVM, GCC, Python, or Node |
-| Proven on 34 real applications, 46 pure standard-library modules (`std/crypto`, `std/float64`, `std/compiler`, `std/oracle`, `std/net/http`, …), and 2,273/2,273 POSIX drop-in tests | A toy benchmark kernel or vaporware whitepaper |
+| Proven on 34 real applications, 8 pure `./lib/` packages (`std`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, `fiber`, `actor` — 56 modules, 246/246 native tests), and 2,273/2,273 POSIX drop-in tests | A toy benchmark kernel or vaporware whitepaper |
 
 Want to watch live hot-swapping, Spock-mode verification, and WebAssembly-in-the-browser execution interactively? Explore the **interactive Canvas showcase** in [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) (live at **[ultra.leostera.dev](https://ultra.leostera.dev)**).
 

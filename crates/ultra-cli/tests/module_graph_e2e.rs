@@ -56,9 +56,9 @@ fn std_net_http_unqualified_and_aliased_jit_and_aot() {
     let f = write_file(
         &tmp,
         "client.ultra",
-        r#"use std/net/http as h
-use std/net/http/errors as e
-use std/net
+        r#"use web/http as h
+use web/http/errors as e
+use web
 
 io probe_req (msg:h.HttpMsg)
   raw = "GET /hello?x=42 HTTP/1.1\r\nHost: example.com\r\n\r\n"
@@ -83,7 +83,7 @@ test aliased_http_parse_chunked_and_url
   assert_eq (h.url_query_get "a=1&x=hello+world" 17 "x" 1 qval) 1
   assert (str_eq (bytes_ptr qval) (bytes_len qval) "hello world")
 
-  # Unqualified access also works via `use std/net` (deduplicated with `std/net/http`)
+  # Unqualified access also works via `use web` (deduplicated with `web/http`)
   bad = "GET / HTTP/1.1\nHost: a\r\n\r\n"
   assert_eq (http_parse_req bad 26 msg) (e.HTTP_ERR_BAD_REQ)
 end
@@ -115,11 +115,11 @@ end
         String::from_utf8_lossy(&aot.stderr)
     );
 
-    // Verify private helper in `std/net/http` cannot be called via alias
+    // Verify private helper in `web/http` cannot be called via alias
     let bad_alias = write_file(
         &tmp,
         "bad_alias.ultra",
-        r#"use std/net/http as h
+        r#"use web/http as h
 io main ()
   x = h._hex_val 'a'
   exit x
@@ -134,11 +134,12 @@ end
         "expected crisp alias export error, got: {bad_err}"
     );
 
-    // Verify `use std` / `use std/lib` loads cleanly
+    // Verify `use std` / `use web` load cleanly and compose with zero collisions
     let std_root = write_file(
         &tmp,
         "std_root.ultra",
         r#"use std
+use web
 
 test std_root_reexports
   assert_eq (abs_i64 -7) 7
@@ -619,4 +620,270 @@ end
         e_amb.contains("ambiguous module `./foo`"),
         "expected ambiguous module error, got: {e_amb}"
     );
+}
+
+#[test]
+fn external_zero_registration_lib_discovery_ultra_and_ultrac_native_s3() {
+    let tmp = unique_tmp_dir("ext_zero_reg_lib");
+    let _guard = DirGuard(tmp.clone());
+
+    // Create a brand-new unregistered external library `<tmp>/lib/custommath/{lib,ops}.ultra`
+    // with zero manifest files and zero compiler registration!
+    write_file(
+        &tmp,
+        "lib/custommath/ops.ultra",
+        r#"const _BIAS = [5]
+
+io _offset ()
+  return const_get _BIAS 0
+end
+
+io ops_double (x)
+  return x * 2 + (_offset)
+end
+"#,
+    );
+
+    write_file(
+        &tmp,
+        "lib/custommath/lib.ultra",
+        r#"use ./ops
+
+io cm_quad (x)
+  return (ops_double x) + (ops_double x)
+end
+"#,
+    );
+
+    // App lives in nested `<tmp>/src/app.ultra`, importing `custommath` (umbrella) and
+    // `custommath/ops as co` (diamond-deduplicated aliased submodule) + `std/math`!
+    let app = write_file(
+        &tmp,
+        "src/app.ultra",
+        r#"use custommath
+use custommath/ops as co
+use std/math
+
+io compute (x)
+  # ops_double(7) = 19, cm_quad(7) = 38, abs_i64(-3) = 3 -> 60
+  return (cm_quad x) + (co.ops_double x) + (abs_i64 -3)
+end
+
+test custommath_zero_reg
+  assert_eq (co.ops_double 7) 19
+  assert_eq (cm_quad 7) 38
+  assert_eq (compute 7) 60
+end
+
+io main ()
+  res = compute 7
+  out = bytes_new 16
+  bytes_push_i64 out res
+  bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  return 0
+end
+"#,
+    );
+    let app_str = app.to_str().unwrap();
+
+    // 1. Prove Rust `ultra` discovers `<tmp>/lib/custommath` automatically (check, test JIT, test AOT, build+run)
+    let chk = run_ultra(&["check", app_str]);
+    assert!(
+        chk.status.success(),
+        "ultra check failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    for args in [vec!["test", app_str], vec!["test", "--aot", app_str]] {
+        let out = run_ultra(&args);
+        assert!(
+            out.status.success(),
+            "ultra {args:?} failed:\nstdout:{}\nstderr:{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let ultra_exe = tmp.join("app_ultra");
+    let bld = run_ultra(&["build", app_str, "-o", ultra_exe.to_str().unwrap()]);
+    assert!(
+        bld.status.success(),
+        "ultra build failed: {}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let run_out = Command::new(&ultra_exe).output().expect("run ultra_exe");
+    assert!(run_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "60");
+
+    // Also prove `ULTRA_LIB_PATH` resolves `custommath` from a completely unrelated directory!
+    let external_dir = unique_tmp_dir("ext_env_lib_caller");
+    let _ext_guard = DirGuard(external_dir.clone());
+    let env_app = write_file(
+        &external_dir,
+        "caller.ultra",
+        r#"use custommath
+use custommath/ops as co
+
+test env_lib_path_custommath
+  assert_eq ((cm_quad 4) + (co.ops_double 4)) 39
+end
+"#,
+    );
+    let env_out = Command::new(ultra_bin())
+        .env("ULTRA_LIB_PATH", tmp.join("lib"))
+        .args(["test", env_app.to_str().unwrap()])
+        .output()
+        .expect("run ultra with ULTRA_LIB_PATH");
+    assert!(
+        env_out.status.success(),
+        "ULTRA_LIB_PATH test failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&env_out.stdout),
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+
+    // 2. Prove zero-`cc` self-hosted `ultrac_native_s3` (built S1->S2->S3 with PATH="") resolves
+    //    `use custommath` and `use custommath/ops as co` automatically with ZERO compiler edits!
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repo root");
+        let ultrac_dir = repo_root.join("examples/ultrac");
+        let s1 = tmp.join("ultrac_s1");
+        let s2 = tmp.join("ultrac_s2");
+        let s3 = tmp.join("ultrac_s3");
+
+        let p1 = Command::new(ultra_bin())
+            .current_dir(&repo_root)
+            .args([
+                "build",
+                ultrac_dir.to_str().unwrap(),
+                "-o",
+                s1.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build ultrac S1");
+        assert!(
+            p1.status.success(),
+            "build ultrac S1 failed: {}",
+            String::from_utf8_lossy(&p1.stderr)
+        );
+
+        let p2 = Command::new(&s1)
+            .current_dir(&repo_root)
+            .args([
+                "build",
+                "--native",
+                ultrac_dir.to_str().unwrap(),
+                "-o",
+                s2.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build ultrac S2");
+        assert!(
+            p2.status.success(),
+            "build ultrac S2 failed: {}",
+            String::from_utf8_lossy(&p2.stderr)
+        );
+
+        let p3 = Command::new(&s2)
+            .current_dir(&repo_root)
+            .env_clear()
+            .env("PATH", "")
+            .args([
+                "build",
+                "--native",
+                ultrac_dir.to_str().unwrap(),
+                "-o",
+                s3.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build ultrac S3");
+        assert!(
+            p3.status.success(),
+            "build ultrac S3 failed: {}",
+            String::from_utf8_lossy(&p3.stderr)
+        );
+        assert_eq!(
+            fs::read(&s2).unwrap(),
+            fs::read(&s3).unwrap(),
+            "ultrac S2 != S3"
+        );
+
+        // Zero-`cc` `ultrac_native_s3`: check, test --native, and build --native on `<tmp>/src/app.ultra`
+        // with NO `--lib-dir` flag and `env -i PATH=""` (auto-discovers `<tmp>/lib/custommath` + `<repo>/lib/std`)!
+        let uc_chk = Command::new(&s3)
+            .current_dir(&repo_root)
+            .env_clear()
+            .env("PATH", "")
+            .args(["check", app_str])
+            .output()
+            .expect("ultrac_s3 check");
+        assert!(
+            uc_chk.status.success(),
+            "ultrac_s3 check failed: {}",
+            String::from_utf8_lossy(&uc_chk.stderr)
+        );
+
+        let uc_tst = Command::new(&s3)
+            .current_dir(&repo_root)
+            .env_clear()
+            .env("PATH", "")
+            .args(["test", "--native", app_str])
+            .output()
+            .expect("ultrac_s3 test --native");
+        let uc_tst_out = String::from_utf8_lossy(&uc_tst.stdout);
+        assert!(
+            uc_tst.status.success()
+                && uc_tst_out.contains("PASS custommath_zero_reg")
+                && !uc_tst_out.contains("FAIL "),
+            "ultrac_s3 test --native failed:\nstdout:{uc_tst_out}\nstderr:{}",
+            String::from_utf8_lossy(&uc_tst.stderr)
+        );
+
+        let uc_exe = tmp.join("app_ultrac_s3");
+        let uc_bld = Command::new(&s3)
+            .current_dir(&repo_root)
+            .env_clear()
+            .env("PATH", "")
+            .args(["build", "--native", app_str, "-o", uc_exe.to_str().unwrap()])
+            .output()
+            .expect("ultrac_s3 build --native");
+        assert!(
+            uc_bld.status.success(),
+            "ultrac_s3 build --native failed: {}",
+            String::from_utf8_lossy(&uc_bld.stderr)
+        );
+        let uc_run = Command::new(&uc_exe)
+            .env_clear()
+            .env("PATH", "")
+            .output()
+            .expect("run app_ultrac_s3");
+        assert!(uc_run.status.success());
+        assert_eq!(String::from_utf8_lossy(&uc_run.stdout).trim(), "60");
+
+        // Also prove `ULTRA_LIB_PATH` in zero-`cc` `ultrac_native_s3` from unrelated `external_dir`!
+        let uc_env = Command::new(&s3)
+            .current_dir(&external_dir)
+            .env_clear()
+            .env("PATH", "")
+            .env("ULTRA_LIB_PATH", tmp.join("lib"))
+            .args(["test", "--native", env_app.to_str().unwrap()])
+            .output()
+            .expect("ultrac_s3 ULTRA_LIB_PATH test");
+        assert!(
+            uc_env.status.success()
+                && String::from_utf8_lossy(&uc_env.stdout).contains("1/1 tests passed"),
+            "ultrac_s3 ULTRA_LIB_PATH test failed:\nstdout:{}\nstderr:{}",
+            String::from_utf8_lossy(&uc_env.stdout),
+            String::from_utf8_lossy(&uc_env.stderr)
+        );
+    }
 }

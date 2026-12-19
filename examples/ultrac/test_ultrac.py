@@ -36,7 +36,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ULTRAC_DIR = REPO_ROOT / "examples" / "ultrac"
-STD_DIR = REPO_ROOT / "std"
+STD_DIR = REPO_ROOT / "lib"
 
 
 def run(cmd, cwd=None, check=True, env=None):
@@ -171,7 +171,7 @@ def test_stage3_cli_subcommands(s3: Path, tmp: Path):
         "end\n"
     )
     p_run, _ = run(
-        [str(s3), "run", str(sub / "app.ultra"), "--std-dir", str(STD_DIR), "--", "hello", "with spaces"],
+        [str(s3), "run", str(sub / "app.ultra"), "--lib-dir", str(STD_DIR), "--", "hello", "with spaces"],
         cwd=Path("/tmp"),
         check=False,
     )
@@ -186,7 +186,7 @@ def test_stage3_std_modules(s3: Path, tmp: Path):
 
     harnesses = {
         "blake3": (
-            "use std/blake3\n"
+            "use crypto/blake3\n"
             "io main ()\n"
             "  out = bytes_new 256\n"
             "  h0 = blake3_hex 0 0\n"
@@ -217,7 +217,7 @@ def test_stage3_std_modules(s3: Path, tmp: Path):
             ),
         ),
         "arm64": (
-            "use std/arm64\n"
+            "use binfmt/arm64\n"
             "io main ()\n"
             "  code = bytes_new 128\n"
             "  arm64_prologue code 16\n"
@@ -242,7 +242,7 @@ def test_stage3_std_modules(s3: Path, tmp: Path):
             ],
         ),
         "ultra": (
-            "use std/ultra\n"
+            "use compiler\n"
             "io main ()\n"
             "  u:UltraEnv = ultra_new\n"
             "  s = bytes_new 128\n"
@@ -283,7 +283,7 @@ def test_stage3_std_modules(s3: Path, tmp: Path):
             lambda out: out == b"ok\n",
         ),
         "base64": (
-            "use std/base64\n"
+            "use encoding/base64\n"
             "io main ()\n"
             "  src = bytes_new 32\n"
             '  bytes_push src "UltraLang!"\n'
@@ -401,7 +401,7 @@ def test_stage3_std_modules(s3: Path, tmp: Path):
             lambda out: out == b"ok\n",
         ),
         "macho": (
-            "use std/macho\n"
+            "use binfmt/macho\n"
             "io main ()\n"
             '  h = sha256_hex "abc" 3\n'
             '  assert (str_eq (bytes_ptr h) (bytes_len h) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")\n'
@@ -422,7 +422,7 @@ def test_stage3_std_modules(s3: Path, tmp: Path):
     for mod, (src, validator) in harnesses.items():
         hf = tmp / f"harness_{mod}.ultra"
         hf.write_text(src)
-        p, dt = run([str(s3), "run", str(hf), "--std-dir", str(STD_DIR)], check=False)
+        p, dt = run([str(s3), "run", str(hf), "--lib-dir", str(STD_DIR)], check=False)
         if p.returncode == 0 and validator(p.stdout):
             passed.append(mod)
             print(f"  PASS  std/{mod:<8} ({dt*1000:6.1f} ms)")
@@ -442,30 +442,30 @@ def test_stage3_std_modules(s3: Path, tmp: Path):
 def test_stage3_ultrac_test_runner(s3: Path, tmp: Path):
     print("\n=== 6. Stage 3 Native `ultrac test` Runner (ALL 51/51 `std/` Inline Tests + Negative Test) ===")
     expected_counts = [
-        ("str", 4),
-        ("math", 4),
-        ("glob", 5),
-        ("bytes", 5),
-        ("fmt", 4),
-        ("sort", 4),
-        ("parse", 5),
-        ("utf8", 5),
-        ("base64", 5),
-        ("csv", 5),
-        ("macho", 5),
+        ("std/str", 4),
+        ("std/math", 4),
+        ("std/glob", 5),
+        ("std/bytes", 5),
+        ("std/fmt", 4),
+        ("std/sort", 4),
+        ("std/parse", 5),
+        ("std/utf8", 5),
+        ("encoding/base64", 8),
+        ("std/csv", 5),
+        ("binfmt/macho", 5),
     ]
     total_passed = 0
     for mod, exp_n in expected_counts:
         p, dt = run([str(s3), "test", str(STD_DIR / f"{mod}.ultra")])
         out = p.stdout.decode()
         summary = f"{exp_n}/{exp_n} tests passed"
-        assert summary in out, f"std/{mod}.ultra unexpected output:\n{out}"
+        assert summary in out, f"lib/{mod}.ultra unexpected output:\n{out}"
         pass_lines = [ln for ln in out.splitlines() if ln.startswith("  PASS ")]
-        assert len(pass_lines) == exp_n, f"std/{mod}.ultra expected {exp_n} PASS lines, got {len(pass_lines)}"
+        assert len(pass_lines) == exp_n, f"lib/{mod}.ultra expected {exp_n} PASS lines, got {len(pass_lines)}"
         total_passed += exp_n
-        print(f"  PASS  ultrac_s3 test std/{mod:<6}.ultra -> {exp_n}/{exp_n} ({dt*1000:6.1f} ms)")
+        print(f"  PASS  ultrac_s3 test lib/{mod:<15}.ultra -> {exp_n}/{exp_n} ({dt*1000:6.1f} ms)")
 
-    assert total_passed == 51, f"expected 51 stdlib inline tests, got {total_passed}"
+    assert total_passed == 54, f"expected 54 core library inline tests, got {total_passed}"
 
     # Also test directory mode: `ultrac_s3 test std` (accepts >= 51 if new std modules add tests)
     p_dir, dt_dir = run([str(s3), "test", str(STD_DIR)])
@@ -593,7 +593,7 @@ def test_stage3_zero_cc_native_arm64(s3: Path, tmp: Path):
     b3_exe = tmp / "native_blake3_exe"
     b3_cc_exe = tmp / "cc_blake3_exe"
     b3_src.write_text(
-        "use std/blake3\n"
+        "use crypto/blake3\n"
         "io main ()\n"
         "  out = bytes_new 256\n"
         "  h0 = blake3_hex 0 0\n"
@@ -617,7 +617,7 @@ def test_stage3_zero_cc_native_arm64(s3: Path, tmp: Path):
     )
     b3_times = []
     for _ in range(3):
-        _, dt = run([str(s3), "build", "--native", str(b3_src), "-o", str(b3_exe), "--std-dir", str(STD_DIR)])
+        _, dt = run([str(s3), "build", "--native", str(b3_src), "-o", str(b3_exe), "--lib-dir", str(STD_DIR)])
         b3_times.append(dt * 1000.0)
     b3_sz = b3_exe.stat().st_size
     assert b3_sz <= 40_000, f"expected <=40KB zero-cc std/blake3 binary, got {b3_sz} B"
@@ -631,7 +631,7 @@ def test_stage3_zero_cc_native_arm64(s3: Path, tmp: Path):
     assert b3_lines[2] == "baf25a63fda4c436b4473e5251b1184067dbdf7093a77454b98eb524e42aee60", b3_lines[2]
 
     # Proof 3: Compare speed & size against C99 `cc` backend AND verify exact parity!
-    _, dt_cc = run([str(s3), "build", str(b3_src), "-o", str(b3_cc_exe), "--std-dir", str(STD_DIR)])
+    _, dt_cc = run([str(s3), "build", str(b3_src), "-o", str(b3_cc_exe), "--lib-dir", str(STD_DIR)])
     p_b3_cc, _ = run([str(b3_cc_exe)])
     assert p_b3.stdout == p_b3_cc.stdout, "native ARM64 vs C99 std/blake3 output diverged!"
     cc_sz = b3_cc_exe.stat().st_size
@@ -656,7 +656,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
             p.unlink()
 
     # Stage 1 -> Stage 2: ultrac_s1 compiles examples/ultrac with --native (ZERO cc/ld/codesign)
-    _, dt_s2 = run([str(s1), "build", "--native", str(ULTRAC_DIR), "-o", str(nat_s2), "--std-dir", str(STD_DIR)])
+    _, dt_s2 = run([str(s1), "build", "--native", str(ULTRAC_DIR), "-o", str(nat_s2), "--lib-dir", str(STD_DIR)])
     sz_s2 = nat_s2.stat().st_size
 
     # Stage 2 -> Stage 3: ultrac_native_s2 compiles ITSELF with --native and PATH="" (ZERO Rust, ZERO C,
@@ -665,7 +665,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     nat_times = []
     for _ in range(3):
         _, dt_s3 = run(
-            [str(nat_s2), "build", "--native", str(ULTRAC_DIR), "-o", str(nat_s3), "--std-dir", str(STD_DIR)],
+            [str(nat_s2), "build", "--native", str(ULTRAC_DIR), "-o", str(nat_s3), "--lib-dir", str(STD_DIR)],
             env=env_empty,
         )
         nat_times.append(dt_s3 * 1000.0)
@@ -687,18 +687,18 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert p_nm.stdout.strip() == b"", f"expected 0 undefined/libc symbols, got: {p_nm.stdout!r}"
 
     # Verify `ultrac_native_s3 hash` & `emit-c` match `ultrac_s1` BIT-FOR-BIT (with PATH="")!
-    h1 = run([str(s1), "hash", str(ULTRAC_DIR), "--std-dir", str(STD_DIR)])[0].stdout
-    h3 = run([str(nat_s3), "hash", str(ULTRAC_DIR), "--std-dir", str(STD_DIR)], env=env_empty)[0].stdout
+    h1 = run([str(s1), "hash", str(ULTRAC_DIR), "--lib-dir", str(STD_DIR)])[0].stdout
+    h3 = run([str(nat_s3), "hash", str(ULTRAC_DIR), "--lib-dir", str(STD_DIR)], env=env_empty)[0].stdout
     assert h1 == h3, f"native s3 hash mismatch: {h1!r} vs {h3!r}"
-    c1 = run([str(s1), "emit-c", str(ULTRAC_DIR), "--std-dir", str(STD_DIR)])[0].stdout
-    c3 = run([str(nat_s3), "emit-c", str(ULTRAC_DIR), "--std-dir", str(STD_DIR)], env=env_empty)[0].stdout
+    c1 = run([str(s1), "emit-c", str(ULTRAC_DIR), "--lib-dir", str(STD_DIR)])[0].stdout
+    c3 = run([str(nat_s3), "emit-c", str(ULTRAC_DIR), "--lib-dir", str(STD_DIR)], env=env_empty)[0].stdout
     assert c1 == c3, "native s3 emit-c diverged from s1!"
 
     # Verify `ultrac_native_s3 build --native` compiles `std/blake3.ultra` -> executes -> exact vectors!
     b3_src = tmp / "hg_blake3.ultra"
     b3_exe = tmp / "hg_blake3_exe"
     b3_src.write_text(
-        "use std/blake3\n"
+        "use crypto/blake3\n"
         "io main ()\n"
         "  out = bytes_new 256\n"
         "  h0 = blake3_hex 0 0\n"
@@ -721,7 +721,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "end\n"
     )
     _, dt_b3 = run(
-        [str(nat_s3), "build", "--native", str(b3_src), "-o", str(b3_exe), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "build", "--native", str(b3_src), "-o", str(b3_exe), "--lib-dir", str(STD_DIR)],
         env=env_empty,
     )
     run(["codesign", "-v", str(b3_exe)])
@@ -752,7 +752,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     exh_true = 0
     bounded_apps = []
     for d in app_dirs:
-        p_app, _ = run([str(nat_s3), "check", str(d), "--std-dir", str(STD_DIR)], env=env_empty)
+        p_app, _ = run([str(nat_s3), "check", str(d), "--lib-dir", str(STD_DIR)], env=env_empty)
         line = p_app.stdout.decode().strip()
         m = re.search(r"states:(\d+) exhaustive:(true|false)", line)
         assert m, f"{d.name} failed check: {line!r}"
@@ -783,13 +783,13 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert "x_lt_3" in bug_err and "init -> INC -> INC -> INC" in bug_err, f"unexpected buggy schema stderr: {bug_err!r}"
     print(f"  PASS  10A: ultrac_native_s3 check (PATH='') -> 34/34 examples/*/, exact {total_states:,}/27,931 states, 29 exhaustive:true + 5 honest bounded ({dt_chk34:.1f} ms) + buggy schema counterexample caught")
 
-    # 10B. Zero-`cc` native ARM64 `ultrac_native_s3 test --native std` (PATH='') + negative assert_eq + `run --native`
-    p_ntest, dt_ntest = run([str(nat_s3), "test", "--native", str(STD_DIR), "--std-dir", str(STD_DIR)], env=env_empty)
+    # 10B. Zero-`cc` native ARM64 `ultrac_native_s3 test --native lib` (PATH='') + negative assert_eq + `run --native`
+    p_ntest, dt_ntest = run([str(nat_s3), "test", "--native", str(STD_DIR), "--lib-dir", str(STD_DIR)], env=env_empty)
     nt_out = p_ntest.stdout.decode()
     nt_pass = [ln for ln in nt_out.splitlines() if ln.startswith("  PASS ")]
     nt_fail = [ln for ln in nt_out.splitlines() if ln.startswith("  FAIL ")]
     nt_n = len(nt_pass)
-    assert not nt_fail and nt_n == 221 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
+    assert not nt_fail and nt_n == 246 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
 
     f_nfail = tmp / "native_fail_test.ultra"
     f_nfail.write_text(
@@ -862,19 +862,19 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         if p.exists():
             p.unlink()
     _, dt_lb2 = run(
-        [str(nat_s2), "build", "--native", "--os", "linux", str(b3_src), "-o", str(lin_b3_s2), "--std-dir", str(STD_DIR)],
+        [str(nat_s2), "build", "--native", "--os", "linux", str(b3_src), "-o", str(lin_b3_s2), "--lib-dir", str(STD_DIR)],
         env=env_empty,
     )
     _, dt_lb3 = run(
-        [str(nat_s3), "build", "--native", "--os", "linux", str(b3_src), "-o", str(lin_b3_s3), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "build", "--native", "--os", "linux", str(b3_src), "-o", str(lin_b3_s3), "--lib-dir", str(STD_DIR)],
         env=env_empty,
     )
     _, dt_lu2 = run(
-        [str(nat_s2), "build", "--native", "--os", "linux", str(ULTRAC_DIR), "-o", str(lin_uc_s2), "--std-dir", str(STD_DIR)],
+        [str(nat_s2), "build", "--native", "--os", "linux", str(ULTRAC_DIR), "-o", str(lin_uc_s2), "--lib-dir", str(STD_DIR)],
         env=env_empty,
     )
     _, dt_lu3 = run(
-        [str(nat_s3), "build", "--native", "--os", "linux", str(ULTRAC_DIR), "-o", str(lin_uc_s3), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "build", "--native", "--os", "linux", str(ULTRAC_DIR), "-o", str(lin_uc_s3), "--lib-dir", str(STD_DIR)],
         env=env_empty,
     )
     lb2_bytes, lb3_bytes = lin_b3_s2.read_bytes(), lin_b3_s3.read_bytes()
@@ -888,7 +888,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert "ELF 64-bit LSB executable" in file_uc and "ARM aarch64" in file_uc and "statically linked" in file_uc, file_uc
     elf_probe = tmp / "verify_elf_probe.ultra"
     elf_probe.write_text(
-        "use std/elf\n"
+        "use binfmt/elf\n"
         "io main ()\n"
         f'  b1 = file_read "{lin_b3_s3}"\n'
         f'  b2 = file_read "{lin_uc_s3}"\n'
@@ -897,7 +897,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "  return 0\n"
         "end\n"
     )
-    run([str(nat_s3), "run", "--native", str(elf_probe), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s3), "run", "--native", str(elf_probe), "--lib-dir", str(STD_DIR)], env=env_empty)
     print(f"  PASS  10D: Linux AArch64 ELF64 cross-compile (PATH=''): std/blake3 {len(lb3_bytes):,} B ({dt_lb3*1000:.1f} ms, sha={lb_sha[:16]}...), ultrac {len(lu3_bytes):,} B ({dt_lu3*1000:.1f} ms, sha={lu_sha})")
     print(f"             S2 == S3 BIT-FOR-BIT | elf_validate_arm64 == 1 | {file_uc}")
 
@@ -919,7 +919,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         btimes = []
         for _ in range(3):
             _, dt_ab = run(
-                [str(nat_s3), "build", "--native", str(REPO_ROOT / "examples" / app_name), "-o", str(app_bin), "--std-dir", str(STD_DIR)],
+                [str(nat_s3), "build", "--native", str(REPO_ROOT / "examples" / app_name), "-o", str(app_bin), "--lib-dir", str(STD_DIR)],
                 env=env_empty,
             )
             btimes.append(dt_ab * 1000.0)
@@ -995,14 +995,14 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     x64_uc_s2 = tmp / "ultrac_x86_64_s2"
     x64_uc_s3 = tmp / "ultrac_x86_64_s3"
 
-    _, dt_xf2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(x64_fib_src), "-o", str(x64_fib_s2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_xf3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(x64_fib_src), "-o", str(x64_fib_s3), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_xb2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(b3_src), "-o", str(x64_b3_s2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_xb3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(b3_src), "-o", str(x64_b3_s3), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_xw2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(x64_wc_s2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_xw3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(x64_wc_s3), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_xu2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(ULTRAC_DIR), "-o", str(x64_uc_s2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_xu3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(ULTRAC_DIR), "-o", str(x64_uc_s3), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xf2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(x64_fib_src), "-o", str(x64_fib_s2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xf3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(x64_fib_src), "-o", str(x64_fib_s3), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xb2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(b3_src), "-o", str(x64_b3_s2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xb3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(b3_src), "-o", str(x64_b3_s3), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xw2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(x64_wc_s2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xw3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(x64_wc_s3), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xu2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(ULTRAC_DIR), "-o", str(x64_uc_s2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xu3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(ULTRAC_DIR), "-o", str(x64_uc_s3), "--lib-dir", str(STD_DIR)], env=env_empty)
 
     xf2_b, xf3_b = x64_fib_s2.read_bytes(), x64_fib_s3.read_bytes()
     xb2_b, xb3_b = x64_b3_s2.read_bytes(), x64_b3_s3.read_bytes()
@@ -1024,7 +1024,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
 
     x64_val_probe = tmp / "verify_x64_elf_probe.ultra"
     x64_val_probe.write_text(
-        "use std/x86_64\n"
+        "use binfmt/x86_64\n"
         "io main ()\n"
         f'  b1 = file_read "{x64_fib_s3}"\n'
         f'  b2 = file_read "{x64_b3_s3}"\n'
@@ -1037,7 +1037,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "  return 0\n"
         "end\n"
     )
-    run([str(nat_s3), "run", "--native", str(x64_val_probe), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s3), "run", "--native", str(x64_val_probe), "--lib-dir", str(STD_DIR)], env=env_empty)
 
     # Disassemble entire `.text` section of ALL FOUR x86-64 binaries via `llvm-mc --disassemble --triple=x86_64-unknown-linux-gnu --show-encoding`
     # and verify 0 errors/warnings, 0 bad call/branch targets, and 0 calls to offset 0 (unpopulated rto)!
@@ -1163,11 +1163,11 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
 
     wb3_s2 = tmp / "blake3_s2.wasm"
     wb3_s3 = tmp / "blake3_s3.wasm"
-    run([str(nat_s2), "build", "--native", "--target", "wasm", str(b3_src), "-o", str(wb3_s2), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(b3_src), "-o", str(wb3_s2), "--lib-dir", str(STD_DIR)], env=env_empty)
     wb3_times = []
     for _ in range(3):
         _, dt_wb3 = run(
-            [str(nat_s3), "build", "--native", "--target", "wasm", str(b3_src), "-o", str(wb3_s3), "--std-dir", str(STD_DIR)],
+            [str(nat_s3), "build", "--native", "--target", "wasm", str(b3_src), "-o", str(wb3_s3), "--lib-dir", str(STD_DIR)],
             env=env_empty,
         )
         wb3_times.append(dt_wb3 * 1000.0)
@@ -1307,12 +1307,12 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     chk_w2, chk_w3 = tmp / "checker_s2.wasm", tmp / "checker_s3.wasm"
     jsn_w2, jsn_w3 = tmp / "json_s2.wasm", tmp / "json_s3.wasm"
     uc_w2, uc_w3 = tmp / "ultrac_compiler_s2.wasm", tmp / "ultrac_compiler_s3.wasm"
-    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "checker.ultra"), "-o", str(chk_w2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_cw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "checker.ultra"), "-o", str(chk_w3), "--std-dir", str(STD_DIR)], env=env_empty)
-    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "json.ultra"), "-o", str(jsn_w2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_jw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "json.ultra"), "-o", str(jsn_w3), "--std-dir", str(STD_DIR)], env=env_empty)
-    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "ultra.ultra"), "-o", str(uc_w2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_uw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "ultra.ultra"), "-o", str(uc_w3), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "std" / "checker.ultra"), "-o", str(chk_w2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_cw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "std" / "checker.ultra"), "-o", str(chk_w3), "--lib-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "std" / "json.ultra"), "-o", str(jsn_w2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_jw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "std" / "json.ultra"), "-o", str(jsn_w3), "--lib-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "compiler" / "lib.ultra"), "-o", str(uc_w2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_uw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "compiler" / "lib.ultra"), "-o", str(uc_w3), "--lib-dir", str(STD_DIR)], env=env_empty)
     chk_wb, jsn_wb, uc_wb = chk_w3.read_bytes(), jsn_w3.read_bytes(), uc_w3.read_bytes()
     assert chk_w2.read_bytes() == chk_wb, "checker.wasm S2 != S3!"
     assert jsn_w2.read_bytes() == jsn_wb, "json.wasm S2 != S3!"
@@ -1395,7 +1395,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     uc_wasm_s2 = tmp / "ultrac_compiler_from_wasm_s2.wasm"
     b3_h_raw = tmp / "blake3_10k_raw.ultra"
     b3_h_raw.write_text(
-        (STD_DIR / "blake3.ultra").read_text()
+        (STD_DIR / "crypto" / "blake3.ultra").read_text()
         + "\nio main ()\n"
         + "  h0 = blake3_hex 0 0\n"
         + "  io_write 1 (bytes_ptr h0) (bytes_len h0); io_write 1 \"\\n\" 1\n"
@@ -1534,14 +1534,14 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     wc_ref_macho = tmp / "ultrawc_ref_macho_10l"
     wc_from_wasi = tmp / "ultrawc_from_wasi_10l"
 
-    run([str(nat_s2), "build", "--native", "--target", "wasi", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_wasi_s2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_wc_wasi = run([str(nat_s3), "build", "--native", "--target", "wasi", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_wasi_s3), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s2), "build", "--native", "--target", "wasi", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_wasi_s2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_wc_wasi = run([str(nat_s3), "build", "--native", "--target", "wasi", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_wasi_s3), "--lib-dir", str(STD_DIR)], env=env_empty)
     assert wc_wasi_s2.read_bytes() == wc_wasi_s3.read_bytes(), "ultrawc.wasi.wasm S2 != S3!"
 
-    run([str(nat_s2), "build", "--native", "--target", "wasi", str(ULTRAC_DIR), "-o", str(uc_wasi_s1_s2), "--std-dir", str(STD_DIR)], env=env_empty)
-    _, dt_uc_wasi = run([str(nat_s3), "build", "--native", "--target", "wasi", str(ULTRAC_DIR), "-o", str(uc_wasi_s1), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s2), "build", "--native", "--target", "wasi", str(ULTRAC_DIR), "-o", str(uc_wasi_s1_s2), "--lib-dir", str(STD_DIR)], env=env_empty)
+    _, dt_uc_wasi = run([str(nat_s3), "build", "--native", "--target", "wasi", str(ULTRAC_DIR), "-o", str(uc_wasi_s1), "--lib-dir", str(STD_DIR)], env=env_empty)
     assert uc_wasi_s1_s2.read_bytes() == uc_wasi_s1.read_bytes(), "ultrac.wasi.wasm S2 != S3!"
-    run([str(nat_s3), "build", "--native", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_ref_macho), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s3), "build", "--native", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_ref_macho), "--lib-dir", str(STD_DIR)], env=env_empty)
 
     # 2. Run ultrawc.wasi.wasm LIVE across ALL detected WASI Preview 1 runtimes vs /usr/bin/wc!
     wf1 = tmp / "wasi_wc_1.txt"
@@ -1578,7 +1578,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_wself, dt_wself = run_wasi(
         bun_wasi_cmd,
         uc_wasi_s1,
-        ["build", "--native", "--target", "wasi", "examples/ultrac", "-o", str(uc_wasi_s2), "--std-dir", "std"],
+        ["build", "--native", "--target", "wasi", "examples/ultrac", "-o", str(uc_wasi_s2), "--lib-dir", "lib"],
     )
     assert p_wself.returncode == 0, f"ultrac.wasi.wasm self-compile failed: {p_wself.stderr.decode()}"
     uc_wasi_s1_b = uc_wasi_s1.read_bytes()
@@ -1591,7 +1591,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_wx, dt_wx = run_wasi(
         bun_wasi_cmd,
         uc_wasi_s2,
-        ["build", "--native", "examples/ultrawc", "-o", str(wc_from_wasi), "--std-dir", "std"],
+        ["build", "--native", "examples/ultrawc", "-o", str(wc_from_wasi), "--lib-dir", "lib"],
     )
     assert p_wx.returncode == 0, f"ultrac.wasi.wasm -> Mach-O failed: {p_wx.stderr.decode()}"
     assert wc_from_wasi.read_bytes() == wc_ref_macho.read_bytes(), "WASI->Apple Silicon Mach-O mismatch vs native ultrac_s3!"
@@ -1670,8 +1670,8 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     for lbl, src_arg, flags in pe_targets:
         p2 = tmp / f"pe_{lbl}_s2.exe"
         p3 = tmp / f"pe_{lbl}_s3.exe"
-        run([str(nat_s2), "build"] + flags + [src_arg, "-o", str(p2), "--std-dir", str(STD_DIR)], env=env_empty)
-        _, dt_pe = run([str(nat_s3), "build"] + flags + [src_arg, "-o", str(p3), "--std-dir", str(STD_DIR)], env=env_empty)
+        run([str(nat_s2), "build"] + flags + [src_arg, "-o", str(p2), "--lib-dir", str(STD_DIR)], env=env_empty)
+        _, dt_pe = run([str(nat_s3), "build"] + flags + [src_arg, "-o", str(p3), "--lib-dir", str(STD_DIR)], env=env_empty)
         b2, b3 = p2.read_bytes(), p3.read_bytes()
         assert b2 == b3, f"Windows PE32+ S2 != S3 for {lbl}!"
         assert b3[:2] == b"MZ" and b3[0x80:0x84] == b"PE\x00\x00", f"{lbl}.exe missing MZ/PE headers!"
@@ -1681,7 +1681,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     # 10M.1: Pure-UltraLang `pe_validate_x86_64 == 1` on ALL FOUR `.exe` binaries!
     pe_val_probe = tmp / "pe_val_probe.ultra"
     pe_val_probe.write_text(
-        "use std/pe\n"
+        "use binfmt/pe\n"
         "io main ()\n"
         f'  b1 = file_read "{pe_files["fib20"][0]}"\n'
         f'  b2 = file_read "{pe_files["blake3"][0]}"\n'
@@ -1694,7 +1694,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "  return 0\n"
         "end\n"
     )
-    run([str(nat_s3), "run", "--native", str(pe_val_probe), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s3), "run", "--native", str(pe_val_probe), "--lib-dir", str(STD_DIR)], env=env_empty)
 
     # 10M.2: Disassemble ENTIRE `.text` of ALL FOUR `.exe` binaries via `llvm-mc --triple=x86_64-pc-windows-msvc`
     #        Verifying 0 err/warn, 0 bad branch/call targets, 0 Linux `syscall` insns, & valid IAT slot RVAs!
@@ -1822,14 +1822,14 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "end\n"
     )
     # Expected: pm.add_scaled(4,5) = 40+6+107 = 153; core_eval(2) = 20+4+107 = 131; sm.abs_i64(-7) = 7 => 291
-    p_mod, dt_mod = run([str(nat_s3), "run", "--native", str(mod_app), "--std-dir", str(STD_DIR)], env=env_empty)
+    p_mod, dt_mod = run([str(nat_s3), "run", "--native", str(mod_app), "--lib-dir", str(STD_DIR)], env=env_empty)
     assert p_mod.stdout.decode().strip() == "MOD=291", f"hierarchical module tree wrong output: {p_mod.stdout!r}"
 
     # Cycle detection: `cyc_a.ultra` -> `cyc_b.ultra` -> `cyc_a.ultra`
     (mod_root / "cyc_a.ultra").write_text("use ./cyc_b\nio main ()\n  return 0\nend\n")
     (mod_root / "cyc_b.ultra").write_text("use ./cyc_a\nfn dummy () -> i64\n  return 1\nend\n")
     p_cyc = subprocess.run(
-        [str(nat_s3), "check", str(mod_root / "cyc_a.ultra"), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "check", str(mod_root / "cyc_a.ultra"), "--lib-dir", str(STD_DIR)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
     )
     assert p_cyc.returncode != 0 and b"cycle:" in p_cyc.stderr and b"->" in p_cyc.stderr, (
@@ -1840,7 +1840,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     bad_priv = mod_root / "bad_priv.ultra"
     bad_priv.write_text("use ./pkg/math as pm\nio main ()\n  return pm._scale 1\nend\n")
     p_bp = subprocess.run(
-        [str(nat_s3), "check", str(bad_priv), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "check", str(bad_priv), "--lib-dir", str(STD_DIR)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
     )
     assert p_bp.returncode != 0 and b"private" in p_bp.stderr, f"expected private error: {p_bp.stderr!r}"
@@ -1848,7 +1848,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     bad_unexp = mod_root / "bad_unexp.ultra"
     bad_unexp.write_text("use ./pkg/math as pm\nio main ()\n  return pm.internal_helper 1\nend\n")
     p_bu = subprocess.run(
-        [str(nat_s3), "check", str(bad_unexp), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "check", str(bad_unexp), "--lib-dir", str(STD_DIR)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
     )
     assert p_bu.returncode != 0 and b"not exported" in p_bu.stderr, f"expected not-exported error: {p_bu.stderr!r}"
@@ -1878,7 +1878,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "end\n"
     )
     p_dst_bug = subprocess.run(
-        [str(nat_s3), "test", "--native", "--dst", "--seeds", "100", str(dst_buggy), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "test", "--native", "--dst", "--seeds", "100", str(dst_buggy), "--lib-dir", str(STD_DIR)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
     )
     assert p_dst_bug.returncode != 0, "buggy DST fixture must fail on seed sweep!"
@@ -1889,7 +1889,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     failing_seed = int(bug_err.split("FAIL dst test (seed=", 1)[1].split(")", 1)[0])
     # Exact single-seed replay MUST reproduce bit-for-bit at the exact failing seed!
     p_dst_rep = subprocess.run(
-        [str(nat_s3), "test", "--native", "--dst", "--seed", str(failing_seed), str(dst_buggy), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "test", "--native", "--dst", "--seed", str(failing_seed), str(dst_buggy), "--lib-dir", str(STD_DIR)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
     )
     assert p_dst_rep.returncode != 0 and p_dst_rep.stderr.decode() == bug_err, (
@@ -1925,12 +1925,12 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "end\n"
     )
     p_dst_ok, dt_dst_ok = run(
-        [str(nat_s3), "test", "--native", "--dst", "--seeds", "100", str(dst_fixed), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "test", "--native", "--dst", "--seeds", "100", str(dst_fixed), "--lib-dir", str(STD_DIR)],
         env=env_empty,
     )
     assert b"DST PASS: 100/100 seeds (0..99)" in p_dst_ok.stdout, f"unexpected DST pass output: {p_dst_ok.stdout!r}"
     p_dst_s42, _ = run(
-        [str(nat_s3), "test", "--native", "--dst", "--seed", "42", str(dst_fixed), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "test", "--native", "--dst", "--seed", "42", str(dst_fixed), "--lib-dir", str(STD_DIR)],
         env=env_empty,
     )
     assert b"DST PASS: 1/1 seed (seed=42)" in p_dst_s42.stdout, f"unexpected DST seed=42 output: {p_dst_s42.stdout!r}"
@@ -1956,15 +1956,17 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_spec, dt_spec = run([str(nat_s3), "spec"], env=env_empty)
     spec_txt = p_spec.stdout.decode()
     for tok in (
-        "# ultralang v0.68",
+        "# ultralang v0.75",
         "lib.ultra",
         "_private",
         "as alias",
         "state",
         "inv",
         "tx",
-        "std/crypto",
-        "std/oracle",
+        "crypto",
+        "oracle",
+        "fiber",
+        "actor",
         "windows-x86_64",
         "--dst",
         "inspect",
@@ -1975,7 +1977,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         assert tok in spec_txt, f"missing `{tok}` in `ultrac spec` output"
 
     # 10N.2: `ultrac check`
-    p_c9, _ = run([str(nat_s3), "check", str(ULTRAC_DIR), "--std-dir", str(STD_DIR)], env=env_empty)
+    p_c9, _ = run([str(nat_s3), "check", str(ULTRAC_DIR), "--lib-dir", str(STD_DIR)], env=env_empty)
     c9_out = p_c9.stdout.decode().strip()
     assert "OK hash:" in c9_out and "states:36" in c9_out and "exhaustive:true" in c9_out, c9_out
 
@@ -1998,15 +2000,16 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_r9, dt_r9 = run([str(nat_s3), "run", "--native", str(f_9n), "--", "ok9"], env=env_empty)
     assert p_r9.stdout == b"P9:1:ok9\n", p_r9.stdout
 
-    # 10N.4: Recursive `ultrac test --native std` (`221/221` unique tests) + `--dst`
-    p_t202, dt_t202 = run([str(nat_s3), "test", "--native", str(STD_DIR), "--std-dir", str(STD_DIR)], env=env_empty)
+    # 10N.4: Recursive `ultrac test --native lib` (`246/246` unique tests) + `--dst`
+    p_t202, dt_t202 = run([str(nat_s3), "test", "--native", str(STD_DIR), "--lib-dir", str(STD_DIR)], env=env_empty)
     t202_out = p_t202.stdout.decode()
     t202_names = [ln[7:].strip() for ln in t202_out.splitlines() if ln.startswith("  PASS ")]
     t202_fails = [ln for ln in t202_out.splitlines() if ln.startswith("  FAIL ")]
-    assert not t202_fails and len(t202_names) == 221 and len(set(t202_names)) == 221, (
-        f"expected 221 unique std tests, got {len(t202_names)} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
+    t202_n = len(t202_names)
+    assert not t202_fails and t202_n == 246 and len(set(t202_names)) == t202_n, (
+        f"expected 246 unique lib tests, got {t202_n} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
     )
-    assert "221/221 tests passed" in t202_out, t202_out[-200:]
+    assert f"{t202_n}/{t202_n} tests passed" in t202_out, t202_out[-200:]
     for req_t in (
         "crypto_umbrella_empty_vectors",
         "crypto_umbrella_hmac_and_hkdf",
@@ -2018,10 +2021,12 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "sha512_nist_vectors",
         "oracle_run_pair_match_and_mismatch",
         "http_parse_get_request_and_headers",
+        "fiber_umbrella_channel_under_dst_deterministic_replay",
+        "actor_umbrella_supervised_worker_crash_recovery_under_dst",
     ):
-        assert req_t in t202_names, f"missing recursive std test `{req_t}`"
+        assert req_t in t202_names, f"missing recursive lib test `{req_t}`"
     p_d9, _ = run(
-        [str(nat_s3), "test", "--native", "--dst", "--seeds", "25", str(dst_fixed), "--std-dir", str(STD_DIR)],
+        [str(nat_s3), "test", "--native", "--dst", "--seeds", "25", str(dst_fixed), "--lib-dir", str(STD_DIR)],
         env=env_empty,
     )
     assert b"DST PASS: 25/25 seeds (0..24)" in p_d9.stdout, p_d9.stdout
@@ -2063,9 +2068,9 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert p_rb0.returncode == 1
 
     print(
-        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 221/221 `test --native std`, PATH=''): "
+        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 246/246 `test --native lib`, PATH=''): "
         f"spec ({dt_spec*1000:.1f} ms) | check (36 states exhaustive:true) | run --native ({dt_r9*1000:.1f} ms) | "
-        f"test --native std 221/221 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
+        f"test --native lib 246/246 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
         f"inspect -> swap -> reject(buggy+narrow) -> rollback(epoch 0) | pull + tamper-reject OK!"
     )
 

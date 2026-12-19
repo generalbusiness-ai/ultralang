@@ -1,7 +1,7 @@
 use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 
-const ELF_STD_SRC: &str = include_str!("../../../std/elf.ultra");
+const ELF_STD_SRC: &str = include_str!("../../../lib/binfmt/elf.ultra");
 
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
@@ -448,14 +448,14 @@ io main ()
 
 #[test]
 fn std_elf_coexists_with_std_macho_without_symbol_collisions() {
-    // Strip the `use std/arm64` line from std/elf because std/macho already imports std/arm64.
+    // Strip the `use binfmt/arm64` line from std/elf because binfmt/macho already imports std/arm64.
     let elf_body: String = ELF_STD_SRC
         .lines()
-        .filter(|line| line.trim() != "use std/arm64")
+        .filter(|line| line.trim() != "use binfmt/arm64")
         .collect::<Vec<_>>()
         .join("\n");
     let combined = format!(
-        "use std/macho\n{elf_body}\nio main ()\n  return (elf_code_offset)\n"
+        "use binfmt/macho\n{elf_body}\nio main ()\n  return (elf_code_offset)\n"
     );
     let module = ultra_ir::parse_module(&combined)
         .expect("std/macho + std/elf must parse together with zero symbol collisions");

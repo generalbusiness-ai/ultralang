@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 
-const ZLIB_STD_SRC: &str = include_str!("../../../std/zlib.ultra");
+const ZLIB_STD_SRC: &str = include_str!("../../../lib/encoding/zlib.ultra");
 
 fn unique_tmp(label: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now()
@@ -126,8 +126,8 @@ io main ()
         .join("../..")
         .canonicalize()
         .expect("canonicalize repo root");
-    let json_std_path = repo_root.join("std/json.ultra");
-    let base64_std_path = repo_root.join("std/base64.ultra");
+    let json_std_path = repo_root.join("lib/std/json.ultra");
+    let base64_std_path = repo_root.join("lib/encoding/base64.ultra");
 
     let py_script = r#"
 import gzip

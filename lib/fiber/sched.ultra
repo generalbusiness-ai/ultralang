@@ -1,0 +1,1216 @@
+# UltraLang Pure Standard Library: lib/fiber/sched
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero external deps).
+# Cooperative stackless fiber frame ABI, round-robin scheduler, timer min-heap,
+# non-blocking fd wait tables, and bounded MPSC/SPSC fiber channel (`FiberChan`)
+# per docs/rfds/RFD0006-stackless-fibers-and-actors.md.
+
+# =============================================================================
+# 0. RFD0006 Frame ABI & Status Constants
+# =============================================================================
+# Exact flat frame layout (`40 + 8*K` bytes, 16B-aligned):
+#   offset  0 : pc         (i64: 0=entry, 1..Y=resume after yield k, -1=done)
+#   offset  8 : status     (i64: FIBER_DONE..FIBER_WAIT_TIMER)
+#   offset 16 : out_val    (i64: yielded value / fd / sleep-ms / return value)
+#   offset 24 : resume_val (i64: value delivered into fiber on resume)
+#   offset 32 : kind       (i64: compile-time fiber type ID for __fiber_dispatch)
+#   offset 40+8*j : live_slot_j (i64: locals live across yield points)
+
+io FIBER_DONE () -> i64
+  return 0
+
+io FIBER_YIELD () -> i64
+  return 1
+
+io FIBER_WAIT_READ () -> i64
+  return 2
+
+io FIBER_WAIT_WRITE () -> i64
+  return 3
+
+io FIBER_WAIT_TIMER () -> i64
+  return 4
+
+# Event bitmask flags for `fsched_wake_fd` (matches RFD0006 `net_poll_wait`)
+io FIBER_EV_READ () -> i64
+  return 1
+
+io FIBER_EV_WRITE () -> i64
+  return 2
+
+io FIBER_EV_EOF () -> i64
+  return 4
+
+# Frame byte offsets (exact RFD0006 ABI)
+io FIBER_OFF_PC () -> i64
+  return 0
+
+io FIBER_OFF_STATUS () -> i64
+  return 8
+
+io FIBER_OFF_OUT () -> i64
+  return 16
+
+io FIBER_OFF_RESUME () -> i64
+  return 24
+
+io FIBER_OFF_KIND () -> i64
+  return 32
+
+io FIBER_OFF_SLOTS () -> i64
+  return 40
+
+# File-private scheduler slot states (`_`-prefixed: 0-token file-private)
+io _FS_FREE () -> i64
+  return 0
+
+io _FS_READY () -> i64
+  return 1
+
+io _FS_RUNNING () -> i64
+  return 2
+
+io _FS_WAIT_READ () -> i64
+  return 3
+
+io _FS_WAIT_WRITE () -> i64
+  return 4
+
+io _FS_WAIT_TIMER () -> i64
+  return 5
+
+io _FS_WAIT_CHAN () -> i64
+  return 6
+
+io _next_pow2 (n:i64) -> i64
+  p = 8
+  while p < n
+    p = p << 1
+  end
+  return p
+
+# =============================================================================
+# 1. Flat Fiber Frame Accessors (RFD0006 ABI: pc@0, status@8, out@16, resume@24, kind@32)
+# =============================================================================
+
+# Allocates a 16B-aligned zeroed flat fiber frame (`40 + 8*live_slots` bytes).
+io fiber_frame_new (kind:i64, live_slots:i64) -> i64
+  slots = if live_slots < 0 then 0 else live_slots end
+  words = 5 + slots
+  if (words & 1) != 0
+    words += 1
+  end
+  f = array i64 words
+  ptr_write_i64 f 0 0
+  ptr_write_i64 f 8 (FIBER_YIELD)
+  ptr_write_i64 f 16 0
+  ptr_write_i64 f 24 0
+  ptr_write_i64 f 32 kind
+  return f
+
+io fiber_pc (frame:i64) -> i64
+  if frame == 0
+    return -1
+  end
+  return ptr_read_i64 frame 0
+
+io fiber_set_pc (frame:i64, pc:i64) -> i64
+  if frame == 0
+    return 0
+  end
+  ptr_write_i64 frame 0 pc
+  return 1
+
+io fiber_status (frame:i64) -> i64
+  if frame == 0
+    return 0
+  end
+  return ptr_read_i64 frame 8
+
+io fiber_set_status (frame:i64, st:i64) -> i64
+  if frame == 0
+    return 0
+  end
+  ptr_write_i64 frame 8 st
+  return 1
+
+io fiber_out (frame:i64) -> i64
+  if frame == 0
+    return 0
+  end
+  return ptr_read_i64 frame 16
+
+io fiber_set_out (frame:i64, val:i64) -> i64
+  if frame == 0
+    return 0
+  end
+  ptr_write_i64 frame 16 val
+  return 1
+
+io fiber_resume (frame:i64) -> i64
+  if frame == 0
+    return 0
+  end
+  return ptr_read_i64 frame 24
+
+io fiber_set_resume (frame:i64, val:i64) -> i64
+  if frame == 0
+    return 0
+  end
+  ptr_write_i64 frame 24 val
+  return 1
+
+io fiber_kind (frame:i64) -> i64
+  if frame == 0
+    return -1
+  end
+  return ptr_read_i64 frame 32
+
+io fiber_slot_get (frame:i64, slot:i64) -> i64
+  if frame == 0 || slot < 0
+    return 0
+  end
+  return ptr_read_i64 frame (40 + (slot << 3))
+
+io fiber_slot_set (frame:i64, slot:i64, val:i64) -> i64
+  if frame == 0 || slot < 0
+    return 0
+  end
+  ptr_write_i64 frame (40 + (slot << 3)) val
+  return 1
+
+# =============================================================================
+# 2. Cooperative Round-Robin Fiber Scheduler (`FiberSched`)
+# =============================================================================
+
+struct FiberSched
+  max_fibers:i64
+  next_fresh:i64
+  live_count:i64
+  completed_count:i64
+  spawned_count:i64
+  ticks:i64
+  now_ms:i64
+  # Slot table (zero-leak LIFO recycling via `free_stack`)
+  frames:i64
+  states:i64
+  pending_resume:i64
+  free_stack:i64
+  # Ready queue power-of-2 ring buffer (O(1) FIFO push/pop)
+  rq_buf:i64
+  rq_cap:i64
+  rq_mask:i64
+  rq_head:i64
+  rq_tail:i64
+  rq_len:i64
+  # Wait-timer binary min-heap ordered strictly by `(due, seq)`
+  tm_due:i64
+  tm_seq:i64
+  tm_fid:i64
+  tm_next_seq:i64
+  # Wait-read / wait-write fd tables (FIFO order preserved on wakeup)
+  rd_fds:i64
+  rd_fids:i64
+  wr_fds:i64
+  wr_fids:i64
+end
+
+io fsched_new (max_fibers:i64) -> FiberSched
+  cap = if max_fibers <= 0 then 64 else max_fibers end
+  rq_cap = _next_pow2 (cap + 1)
+  s = alloc FiberSched
+  s.max_fibers = cap
+  s.next_fresh = 0
+  s.live_count = 0
+  s.completed_count = 0
+  s.spawned_count = 0
+  s.ticks = 0
+  s.now_ms = 0
+  init_cap = if cap < 64 then cap else 64 end
+  s.frames = vec_new init_cap
+  s.states = vec_new init_cap
+  s.pending_resume = vec_new init_cap
+  s.free_stack = vec_new 16
+  rq = vec_new rq_cap
+  for i in 0..rq_cap
+    vec_push rq -1
+  end
+  s.rq_buf = rq
+  s.rq_cap = rq_cap
+  s.rq_mask = rq_cap - 1
+  s.rq_head = 0
+  s.rq_tail = 0
+  s.rq_len = 0
+  s.tm_due = vec_new 16
+  s.tm_seq = vec_new 16
+  s.tm_fid = vec_new 16
+  s.tm_next_seq = 1
+  s.rd_fds = vec_new 16
+  s.rd_fids = vec_new 16
+  s.wr_fds = vec_new 16
+  s.wr_fids = vec_new 16
+  return s
+
+io _fs_valid_live (s:FiberSched, fid:i64) -> i64
+  if s == 0 || fid < 0 || fid >= s.next_fresh
+    return 0
+  end
+  if (vec_get s.states fid) == (_FS_FREE)
+    return 0
+  end
+  return 1
+
+io _fs_rq_push (s:FiberSched, fid:i64) -> i64
+  if s.rq_len >= s.rq_cap
+    return 0
+  end
+  vec_set s.rq_buf s.rq_tail fid
+  s.rq_tail = (s.rq_tail + 1) & s.rq_mask
+  s.rq_len = s.rq_len + 1
+  return 1
+
+# Enqueues a live fiber onto the ready ring-buffer (idempotent if already READY).
+io fsched_enqueue (s:FiberSched, fid:i64) -> i64
+  if (_fs_valid_live s fid) == 0
+    return 0
+  end
+  st = vec_get s.states fid
+  if st == (_FS_READY)
+    return 1
+  end
+  if (_fs_rq_push s fid) == 0
+    return 0
+  end
+  vec_set s.states fid (_FS_READY)
+  return 1
+
+# Wakes a live fiber with `resume_val`, syncing `frame.resume_val` and enqueueing it.
+io fsched_wake (s:FiberSched, fid:i64, resume_val:i64) -> i64
+  if (_fs_valid_live s fid) == 0
+    return 0
+  end
+  vec_set s.pending_resume fid resume_val
+  frame = vec_get s.frames fid
+  if frame != 0
+    fiber_set_resume frame resume_val
+  end
+  return fsched_enqueue s fid
+
+# Spawns a fiber frame into a recycled or fresh slot and enqueues it on the ready queue.
+# Returns `fid` (`0..max_fibers-1`), or `-1` if scheduler capacity is exhausted.
+io fsched_spawn (s:FiberSched, frame:i64) -> i64
+  if s == 0
+    return -1
+  end
+  fid = -1
+  if (vec_len s.free_stack) > 0
+    fid = vec_pop s.free_stack
+    vec_set s.frames fid frame
+    vec_set s.states fid (_FS_RUNNING)
+    vec_set s.pending_resume fid 0
+  elif s.next_fresh < s.max_fibers
+    fid = s.next_fresh
+    s.next_fresh = fid + 1
+    vec_push s.frames frame
+    vec_push s.states (_FS_RUNNING)
+    vec_push s.pending_resume 0
+  else
+    return -1
+  end
+  s.live_count = s.live_count + 1
+  s.spawned_count = s.spawned_count + 1
+  if (fsched_enqueue s fid) == 0
+    # Roll back on unexpected ring-buffer overflow
+    vec_set s.frames fid 0
+    vec_set s.states fid (_FS_FREE)
+    vec_push s.free_stack fid
+    s.live_count = s.live_count - 1
+    return -1
+  end
+  return fid
+
+# Marks a fiber complete and immediately recycles its slot into `free_stack` (zero leaks).
+io fsched_complete (s:FiberSched, fid:i64) -> i64
+  if (_fs_valid_live s fid) == 0
+    return 0
+  end
+  frame = vec_get s.frames fid
+  if frame != 0
+    fiber_set_pc frame -1
+    fiber_set_status frame (FIBER_DONE)
+  end
+  vec_set s.frames fid 0
+  vec_set s.states fid (_FS_FREE)
+  vec_set s.pending_resume fid 0
+  vec_push s.free_stack fid
+  s.live_count = s.live_count - 1
+  s.completed_count = s.completed_count + 1
+  return 1
+
+# Parks a live fiber in channel-wait state (internal helper for `FiberChan`).
+io fsched_park_chan (s:FiberSched, fid:i64) -> i64
+  if (_fs_valid_live s fid) == 0
+    return 0
+  end
+  vec_set s.states fid (_FS_WAIT_CHAN)
+  return 1
+
+# --- Timer Min-Heap Helpers (strict `(due, seq)` deterministic ordering) ---
+
+io _fs_tm_less (s:FiberSched, i:i64, j:i64) -> i64
+  da = vec_get s.tm_due i
+  db = vec_get s.tm_due j
+  if da < db
+    return 1
+  end
+  if da > db
+    return 0
+  end
+  sa = vec_get s.tm_seq i
+  sb = vec_get s.tm_seq j
+  if sa < sb
+    return 1
+  end
+  return 0
+
+io _fs_tm_swap (s:FiberSched, i:i64, j:i64) -> i64
+  td = vec_get s.tm_due i
+  vec_set s.tm_due i (vec_get s.tm_due j)
+  vec_set s.tm_due j td
+  ts = vec_get s.tm_seq i
+  vec_set s.tm_seq i (vec_get s.tm_seq j)
+  vec_set s.tm_seq j ts
+  tf = vec_get s.tm_fid i
+  vec_set s.tm_fid i (vec_get s.tm_fid j)
+  vec_set s.tm_fid j tf
+  return 0
+
+io _fs_tm_sift_up (s:FiberSched, idx0:i64) -> i64
+  idx = idx0
+  while idx > 0
+    parent = (idx - 1) >> 1
+    if (_fs_tm_less s idx parent) != 0
+      _fs_tm_swap s idx parent
+      idx = parent
+    else
+      break
+    end
+  end
+  return 0
+
+io _fs_tm_sift_down (s:FiberSched, idx0:i64) -> i64
+  n = vec_len s.tm_due
+  idx = idx0
+  while 1
+    left = (idx << 1) + 1
+    if left >= n
+      break
+    end
+    best = left
+    right = left + 1
+    if right < n && (_fs_tm_less s right left) != 0
+      best = right
+    end
+    if (_fs_tm_less s best idx) != 0
+      _fs_tm_swap s idx best
+      idx = best
+    else
+      break
+    end
+  end
+  return 0
+
+# Suspends `fid` on a timer expiring at `s.now_ms + max(0, delay_ms)`. Returns due timestamp.
+io fsched_wait_timer (s:FiberSched, fid:i64, delay_ms:i64) -> i64
+  if (_fs_valid_live s fid) == 0
+    return -1
+  end
+  d = if delay_ms < 0 then 0 else delay_ms end
+  due = s.now_ms + d
+  seq = s.tm_next_seq
+  s.tm_next_seq = seq + 1
+  vec_set s.states fid (_FS_WAIT_TIMER)
+  vec_push s.tm_due due
+  vec_push s.tm_seq seq
+  vec_push s.tm_fid fid
+  _fs_tm_sift_up s ((vec_len s.tm_due) - 1)
+  return due
+
+# Returns earliest pending timer timestamp, or `-1` if no timers are armed.
+io fsched_next_timer_due (s:FiberSched) -> i64
+  if s == 0 || (vec_len s.tm_due) == 0
+    return -1
+  end
+  return vec_get s.tm_due 0
+
+# Wakes all timers with `due <= now` in strict `(due, seq)` order and updates `s.now_ms`.
+# Returns number of fibers woken.
+io fsched_wake_timers (s:FiberSched, now:i64) -> i64
+  if s == 0
+    return 0
+  end
+  if now > s.now_ms
+    s.now_ms = now
+  end
+  woken = 0
+  while (vec_len s.tm_due) > 0
+    due = vec_get s.tm_due 0
+    if due > s.now_ms
+      break
+    end
+    fid = vec_get s.tm_fid 0
+    last = (vec_len s.tm_due) - 1
+    if last > 0
+      vec_set s.tm_due 0 (vec_get s.tm_due last)
+      vec_set s.tm_seq 0 (vec_get s.tm_seq last)
+      vec_set s.tm_fid 0 (vec_get s.tm_fid last)
+    end
+    _d = vec_pop s.tm_due
+    _q = vec_pop s.tm_seq
+    _f = vec_pop s.tm_fid
+    if last > 0
+      _fs_tm_sift_down s 0
+    end
+    if (_fs_valid_live s fid) != 0 && (vec_get s.states fid) == (_FS_WAIT_TIMER)
+      fsched_wake s fid s.now_ms
+      woken += 1
+    end
+  end
+  return woken
+
+# --- Wait-Read / Wait-Write FD Tables ---
+
+# Parks `fid` waiting for read readiness on `fd`. Returns `1` on success, `0` otherwise.
+io fsched_wait_read (s:FiberSched, fid:i64, fd:i64) -> i64
+  if (_fs_valid_live s fid) == 0 || fd < 0
+    return 0
+  end
+  vec_set s.states fid (_FS_WAIT_READ)
+  vec_push s.rd_fds fd
+  vec_push s.rd_fids fid
+  return 1
+
+# Parks `fid` waiting for write readiness on `fd`. Returns `1` on success, `0` otherwise.
+io fsched_wait_write (s:FiberSched, fid:i64, fd:i64) -> i64
+  if (_fs_valid_live s fid) == 0 || fd < 0
+    return 0
+  end
+  vec_set s.states fid (_FS_WAIT_WRITE)
+  vec_push s.wr_fds fd
+  vec_push s.wr_fids fid
+  return 1
+
+io _fs_wake_fd_table (s:FiberSched, fds:vec, fids:vec, want_state:i64, fd:i64, ev_mask:i64) -> i64
+  n = vec_len fds
+  if n == 0
+    return 0
+  end
+  write_i = 0
+  woken = 0
+  for i in 0..n
+    cur_fd = vec_get fds i
+    cur_fid = vec_get fids i
+    if cur_fd == fd
+      if (_fs_valid_live s cur_fid) != 0 && (vec_get s.states cur_fid) == want_state
+        fsched_wake s cur_fid ev_mask
+        woken += 1
+      end
+    else
+      if write_i != i
+        vec_set fds write_i cur_fd
+        vec_set fids write_i cur_fid
+      end
+      write_i += 1
+    end
+  end
+  if write_i < n
+    vec_trunc fds write_i
+    vec_trunc fids write_i
+  end
+  return woken
+
+# Wakes fibers waiting on `fd` matching `ev_mask` (`1=READ`, `2=WRITE`, `4=EOF/ERR`).
+# Preserves FIFO ordering for remaining waiters. Returns number of woken fibers.
+io fsched_wake_fd (s:FiberSched, fd:i64, ev_mask:i64) -> i64
+  if s == 0 || fd < 0
+    return 0
+  end
+  woken = 0
+  if (ev_mask & 1) != 0 || (ev_mask & 4) != 0
+    woken += _fs_wake_fd_table s s.rd_fds s.rd_fids (_FS_WAIT_READ) fd ev_mask
+  end
+  if (ev_mask & 2) != 0 || (ev_mask & 4) != 0
+    woken += _fs_wake_fd_table s s.wr_fds s.wr_fids (_FS_WAIT_WRITE) fd ev_mask
+  end
+  return woken
+
+# Dispatches a stepped fiber's RFD0006 status (`0..4`) into the scheduler.
+io fsched_handle_status (s:FiberSched, fid:i64, status:i64, out_val:i64) -> i64
+  if (_fs_valid_live s fid) == 0
+    return -1
+  end
+  if status == (FIBER_DONE)
+    fsched_complete s fid
+    return 0
+  elif status == (FIBER_YIELD)
+    fsched_enqueue s fid
+    return 1
+  elif status == (FIBER_WAIT_READ)
+    fsched_wait_read s fid out_val
+    return 2
+  elif status == (FIBER_WAIT_WRITE)
+    fsched_wait_write s fid out_val
+    return 3
+  elif status == (FIBER_WAIT_TIMER)
+    fsched_wait_timer s fid out_val
+    return 4
+  end
+  return -1
+
+# --- Ready Queue Pop / Inspection & Clock Accessors ---
+
+# Pops the next ready fiber ID in strict FIFO round-robin order. Returns `-1` if none ready.
+io fsched_next_ready (s:FiberSched) -> i64
+  if s == 0 || s.rq_len <= 0
+    return -1
+  end
+  fid = vec_get s.rq_buf s.rq_head
+  vec_set s.rq_buf s.rq_head -1
+  s.rq_head = (s.rq_head + 1) & s.rq_mask
+  s.rq_len = s.rq_len - 1
+  if (_fs_valid_live s fid) != 0
+    vec_set s.states fid (_FS_RUNNING)
+    s.ticks = s.ticks + 1
+    return fid
+  end
+  return -1
+
+# Removes and returns the `idx`-th ready fiber (`0 <= idx < rq_len`) while preserving
+# relative FIFO order of remaining ready fibers (used by `FiberDst` for deterministic selection).
+io fsched_ready_take_at (s:FiberSched, idx:i64) -> i64
+  if s == 0 || idx < 0 || idx >= s.rq_len
+    return -1
+  end
+  if idx == 0
+    return fsched_next_ready s
+  end
+  mask = s.rq_mask
+  pos = (s.rq_head + idx) & mask
+  fid = vec_get s.rq_buf pos
+  # Shift elements `idx+1..rq_len-1` left by 1 slot to preserve exact order
+  cur = idx
+  last = s.rq_len - 1
+  while cur < last
+    dst_i = (s.rq_head + cur) & mask
+    src_i = (s.rq_head + cur + 1) & mask
+    vec_set s.rq_buf dst_i (vec_get s.rq_buf src_i)
+    cur += 1
+  end
+  s.rq_tail = (s.rq_tail - 1) & mask
+  vec_set s.rq_buf s.rq_tail -1
+  s.rq_len = s.rq_len - 1
+  if (_fs_valid_live s fid) != 0
+    vec_set s.states fid (_FS_RUNNING)
+    s.ticks = s.ticks + 1
+    return fid
+  end
+  return -1
+
+io fsched_ready_len (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return s.rq_len
+
+io fsched_frame (s:FiberSched, fid:i64) -> i64
+  if (_fs_valid_live s fid) == 0
+    return 0
+  end
+  return vec_get s.frames fid
+
+io fsched_pending_resume (s:FiberSched, fid:i64) -> i64
+  if (_fs_valid_live s fid) == 0
+    return 0
+  end
+  return vec_get s.pending_resume fid
+
+io fsched_now (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return s.now_ms
+
+io fsched_set_now (s:FiberSched, now:i64) -> i64
+  if s == 0
+    return 0
+  end
+  if now > s.now_ms
+    s.now_ms = now
+  end
+  return s.now_ms
+
+io fsched_advance (s:FiberSched, dt:i64) -> i64
+  if s == 0
+    return 0
+  end
+  if dt > 0
+    s.now_ms = s.now_ms + dt
+  end
+  return s.now_ms
+
+io fsched_active_count (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return s.live_count
+
+io fsched_completed_count (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return s.completed_count
+
+io fsched_ticks (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return s.ticks
+
+io fsched_wait_timer_count (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return vec_len s.tm_due
+
+io fsched_wait_read_count (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return vec_len s.rd_fds
+
+io fsched_wait_write_count (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return vec_len s.wr_fds
+
+io fsched_free_slots (s:FiberSched) -> i64
+  if s == 0
+    return 0
+  end
+  return (s.max_fibers - s.next_fresh) + (vec_len s.free_stack)
+
+io fsched_is_done (s:FiberSched) -> i64
+  if s == 0
+    return 1
+  end
+  if s.live_count == 0
+    return 1
+  end
+  return 0
+
+# =============================================================================
+# 3. Bounded MPSC / SPSC Fiber Channel (`FiberChan`)
+# =============================================================================
+# Built directly on `FiberSched` wakeups with cooperative backpressure:
+#   - Fixed bounded ring-buffer of `cap` i64 slots (zero alloc in steady state)
+#   - Blocked sender wait queue (`send_wait_fids`) woken FIFO when space frees
+#   - Blocked receiver wait queue (`recv_wait_fids`) woken FIFO when data arrives
+#   - Foundation for `lib/actor/` bounded mailboxes in v0.77.
+
+struct FiberChan
+  cap:i64
+  head:i64
+  tail:i64
+  len:i64
+  closed:i64
+  buf:i64
+  send_wait_fids:i64
+  recv_wait_fids:i64
+  total_sent:i64
+  total_recv:i64
+end
+
+io fchan_new (cap:i64) -> FiberChan
+  c = if cap <= 0 then 1 else cap end
+  ch = alloc FiberChan
+  ch.cap = c
+  ch.head = 0
+  ch.tail = 0
+  ch.len = 0
+  ch.closed = 0
+  b = vec_new c
+  for i in 0..c
+    vec_push b 0
+  end
+  ch.buf = b
+  ch.send_wait_fids = vec_new 8
+  ch.recv_wait_fids = vec_new 8
+  ch.total_sent = 0
+  ch.total_recv = 0
+  return ch
+
+io _fchan_pop_front (v:vec) -> i64
+  n = vec_len v
+  if n == 0
+    return -1
+  end
+  first = vec_get v 0
+  last = n - 1
+  for i in 0..last
+    vec_set v i (vec_get v (i + 1))
+  end
+  _drop = vec_pop v
+  return first
+
+# Non-blocking bounded send.
+# Returns `1` if sent (and wakes 1 blocked receiver if waiting), `0` if full (backpressure),
+# or `-1` if channel is closed/invalid.
+io fchan_try_send (ch:FiberChan, sched:FiberSched, val:i64) -> i64
+  if ch == 0 || ch.closed != 0
+    return -1
+  end
+  if ch.len >= ch.cap
+    return 0
+  end
+  vec_set ch.buf ch.tail val
+  nt = ch.tail + 1
+  if nt >= ch.cap
+    nt = 0
+  end
+  ch.tail = nt
+  ch.len = ch.len + 1
+  ch.total_sent = ch.total_sent + 1
+  if sched != 0 && (vec_len ch.recv_wait_fids) > 0
+    rfid = _fchan_pop_front ch.recv_wait_fids
+    if rfid >= 0
+      fsched_wake sched rfid 1
+    end
+  end
+  return 1
+
+# Cooperative send with backpressure parking:
+# Returns `1` if sent, `-1` if closed, or `0` if full and `fid` was parked on `send_wait_fids`.
+io fchan_send_or_wait (ch:FiberChan, sched:FiberSched, fid:i64, val:i64) -> i64
+  rc = fchan_try_send ch sched val
+  if rc != 0
+    return rc
+  end
+  if sched != 0 && fid >= 0
+    fsched_park_chan sched fid
+    vec_push ch.send_wait_fids fid
+  end
+  return 0
+
+# Non-blocking bounded receive.
+# Writes popped item into `out_val[0]`.
+# Returns `1` if received (and wakes 1 blocked sender if waiting), `0` if empty & open,
+# or `-1` if empty & closed (or invalid).
+io fchan_try_recv (ch:FiberChan, sched:FiberSched, out_val:vec) -> i64
+  if ch == 0 || out_val == 0
+    return -1
+  end
+  if ch.len <= 0
+    if ch.closed != 0
+      return -1
+    end
+    return 0
+  end
+  val = vec_get ch.buf ch.head
+  nh = ch.head + 1
+  if nh >= ch.cap
+    nh = 0
+  end
+  ch.head = nh
+  ch.len = ch.len - 1
+  ch.total_recv = ch.total_recv + 1
+  vec_clear out_val
+  vec_push out_val val
+  if sched != 0 && (vec_len ch.send_wait_fids) > 0
+    sfid = _fchan_pop_front ch.send_wait_fids
+    if sfid >= 0
+      fsched_wake sched sfid 1
+    end
+  end
+  return 1
+
+# Cooperative receive with parking:
+# Returns `1` if received, `-1` if closed & empty, or `0` if empty and `fid` parked on `recv_wait_fids`.
+io fchan_recv_or_wait (ch:FiberChan, sched:FiberSched, fid:i64, out_val:vec) -> i64
+  rc = fchan_try_recv ch sched out_val
+  if rc != 0
+    return rc
+  end
+  if sched != 0 && fid >= 0
+    fsched_park_chan sched fid
+    vec_push ch.recv_wait_fids fid
+  end
+  return 0
+
+# Closes channel and wakes all parked senders & receivers with `resume_val = -1`.
+io fchan_close (ch:FiberChan, sched:FiberSched) -> i64
+  if ch == 0
+    return 0
+  end
+  ch.closed = 1
+  woken = 0
+  if sched != 0
+    while (vec_len ch.send_wait_fids) > 0
+      sfid = _fchan_pop_front ch.send_wait_fids
+      if sfid >= 0
+        fsched_wake sched sfid -1
+        woken += 1
+      end
+    end
+    while (vec_len ch.recv_wait_fids) > 0
+      rfid = _fchan_pop_front ch.recv_wait_fids
+      if rfid >= 0
+        fsched_wake sched rfid -1
+        woken += 1
+      end
+    end
+  else
+    vec_clear ch.send_wait_fids
+    vec_clear ch.recv_wait_fids
+  end
+  return woken
+
+io fchan_len (ch:FiberChan) -> i64
+  if ch == 0
+    return 0
+  end
+  return ch.len
+
+io fchan_cap (ch:FiberChan) -> i64
+  if ch == 0
+    return 0
+  end
+  return ch.cap
+
+io fchan_is_full (ch:FiberChan) -> i64
+  if ch == 0
+    return 0
+  end
+  if ch.len >= ch.cap
+    return 1
+  end
+  return 0
+
+io fchan_is_empty (ch:FiberChan) -> i64
+  if ch == 0
+    return 1
+  end
+  if ch.len == 0
+    return 1
+  end
+  return 0
+
+io fchan_is_closed (ch:FiberChan) -> i64
+  if ch == 0
+    return 1
+  end
+  return ch.closed
+
+io fchan_send_waiters (ch:FiberChan) -> i64
+  if ch == 0
+    return 0
+  end
+  return vec_len ch.send_wait_fids
+
+io fchan_recv_waiters (ch:FiberChan) -> i64
+  if ch == 0
+    return 0
+  end
+  return vec_len ch.recv_wait_fids
+
+# =============================================================================
+# 4. Inline Tests (Frame ABI, 128-Fiber Round-Robin, Timers, FD I/O, Channels, Zero-Leak)
+# =============================================================================
+
+test fiber_frame_abi_exact_offsets
+  assert_eq (FIBER_DONE) 0
+  assert_eq (FIBER_YIELD) 1
+  assert_eq (FIBER_WAIT_READ) 2
+  assert_eq (FIBER_WAIT_WRITE) 3
+  assert_eq (FIBER_WAIT_TIMER) 4
+
+  f = fiber_frame_new 7 4
+  assert (f != 0)
+  assert_eq (fiber_pc f) 0
+  assert_eq (fiber_status f) 1
+  assert_eq (fiber_out f) 0
+  assert_eq (fiber_resume f) 0
+  assert_eq (fiber_kind f) 7
+
+  # Verify exact RFD0006 byte offsets: pc@0, status@8, out@16, resume@24, kind@32, slots@40+8*j
+  fiber_set_pc f 3
+  fiber_set_status f (FIBER_WAIT_READ)
+  fiber_set_out f 42
+  fiber_set_resume f 99
+  fiber_slot_set f 0 111
+  fiber_slot_set f 3 444
+
+  assert_eq (ptr_read_i64 f 0) 3
+  assert_eq (ptr_read_i64 f 8) 2
+  assert_eq (ptr_read_i64 f 16) 42
+  assert_eq (ptr_read_i64 f 24) 99
+  assert_eq (ptr_read_i64 f 32) 7
+  assert_eq (ptr_read_i64 f 40) 111
+  assert_eq (ptr_read_i64 f 64) 444
+
+  assert_eq (fiber_pc f) 3
+  assert_eq (fiber_status f) 2
+  assert_eq (fiber_out f) 42
+  assert_eq (fiber_resume f) 99
+  assert_eq (fiber_kind f) 7
+  assert_eq (fiber_slot_get f 0) 111
+  assert_eq (fiber_slot_get f 3) 444
+end
+
+test fsched_fifo_round_robin_128_fibers
+  n = 128
+  s = fsched_new n
+  assert_eq (fsched_is_done s) 1
+  assert_eq (fsched_active_count s) 0
+
+  # Spawn 128 simulated fibers, each doing 3 yields before finishing.
+  # Live slot 0 stores remaining steps, live slot 1 stores accumulated sum.
+  for i in 0..n
+    fr = fiber_frame_new 1 2
+    fiber_slot_set fr 0 3
+    fiber_slot_set fr 1 0
+    fid = fsched_spawn s fr
+    assert_eq fid i
+  end
+  assert_eq (fsched_active_count s) n
+  assert_eq (fsched_is_done s) 0
+  assert_eq (fsched_ready_len s) n
+
+  # Verify strict FIFO round-robin order across all 3 waves (3 * 128 = 384 steps)
+  wave = 0
+  idx_in_wave = 0
+  total_sum = 0
+  while (fsched_is_done s) == 0
+    fid = fsched_next_ready s
+    assert_eq fid idx_in_wave
+    fr = fsched_frame s fid
+    rem = fiber_slot_get fr 0
+    acc = fiber_slot_get fr 1
+    acc = acc + (fid + 1)
+    rem = rem - 1
+    fiber_slot_set fr 0 rem
+    fiber_slot_set fr 1 acc
+    if rem > 0
+      fiber_set_status fr (FIBER_YIELD)
+      fsched_handle_status s fid (FIBER_YIELD) 0
+    else
+      fiber_set_out fr acc
+      total_sum += acc
+      fsched_handle_status s fid (FIBER_DONE) acc
+    end
+    idx_in_wave += 1
+    if idx_in_wave == n
+      idx_in_wave = 0
+      wave += 1
+    end
+  end
+
+  assert_eq wave 3
+  assert_eq (fsched_ticks s) 384
+  assert_eq (fsched_active_count s) 0
+  assert_eq (fsched_completed_count s) 128
+  assert_eq (fsched_is_done s) 1
+  # Sum of 3 * (1 + 2 + ... + 128) = 3 * 8256 = 24768
+  assert_eq total_sum 24768
+end
+
+test fsched_timer_wakeup_strict_ordering
+  s = fsched_new 16
+  f0 = fsched_spawn s (fiber_frame_new 0 0)
+  f1 = fsched_spawn s (fiber_frame_new 0 0)
+  f2 = fsched_spawn s (fiber_frame_new 0 0)
+  f3 = fsched_spawn s (fiber_frame_new 0 0)
+
+  # Pop all 4 so they are RUNNING, then arm out-of-order and equal-deadline timers
+  assert_eq (fsched_next_ready s) f0
+  assert_eq (fsched_next_ready s) f1
+  assert_eq (fsched_next_ready s) f2
+  assert_eq (fsched_next_ready s) f3
+  assert_eq (fsched_next_ready s) -1
+
+  assert_eq (fsched_wait_timer s f0 500) 500
+  assert_eq (fsched_wait_timer s f1 100) 100
+  assert_eq (fsched_wait_timer s f2 100) 100
+  assert_eq (fsched_wait_timer s f3 250) 250
+  assert_eq (fsched_wait_timer_count s) 4
+  assert_eq (fsched_next_timer_due s) 100
+
+  # Before t=100, nothing wakes
+  assert_eq (fsched_wake_timers s 99) 0
+  assert_eq (fsched_ready_len s) 0
+
+  # At t=100, f1 then f2 wake in strict (due, seq) tie-break order
+  assert_eq (fsched_wake_timers s 100) 2
+  assert_eq (fsched_now s) 100
+  assert_eq (fsched_next_ready s) f1
+  assert_eq (fsched_pending_resume s f1) 100
+  assert_eq (fsched_next_ready s) f2
+  assert_eq (fsched_pending_resume s f2) 100
+  assert_eq (fsched_next_timer_due s) 250
+
+  # At t=600, f3 (due 250) wakes BEFORE f0 (due 500)
+  assert_eq (fsched_wake_timers s 600) 2
+  assert_eq (fsched_next_ready s) f3
+  assert_eq (fsched_next_ready s) f0
+  assert_eq (fsched_next_timer_due s) -1
+  assert_eq (fsched_wait_timer_count s) 0
+end
+
+test fsched_fd_read_write_and_eof_wakeup
+  s = fsched_new 16
+  r1 = fsched_spawn s (fiber_frame_new 0 0)
+  r2 = fsched_spawn s (fiber_frame_new 0 0)
+  w1 = fsched_spawn s (fiber_frame_new 0 0)
+  r_other = fsched_spawn s (fiber_frame_new 0 0)
+
+  # Transition all to RUNNING then park on fds
+  _a = fsched_next_ready s
+  _b = fsched_next_ready s
+  _c = fsched_next_ready s
+  _d = fsched_next_ready s
+
+  assert_eq (fsched_wait_read s r1 10) 1
+  assert_eq (fsched_wait_read s r2 10) 1
+  assert_eq (fsched_wait_write s w1 10) 1
+  assert_eq (fsched_wait_read s r_other 20) 1
+  assert_eq (fsched_wait_read_count s) 3
+  assert_eq (fsched_wait_write_count s) 1
+
+  # READ event on fd=10 wakes r1, r2 (FIFO), leaves w1 and r_other parked
+  assert_eq (fsched_wake_fd s 10 (FIBER_EV_READ)) 2
+  assert_eq (fsched_wait_read_count s) 1
+  assert_eq (fsched_wait_write_count s) 1
+  assert_eq (fsched_next_ready s) r1
+  assert_eq (fiber_resume (fsched_frame s r1)) (FIBER_EV_READ)
+  assert_eq (fsched_next_ready s) r2
+
+  # WRITE event on fd=10 wakes w1
+  assert_eq (fsched_wake_fd s 10 (FIBER_EV_WRITE)) 1
+  assert_eq (fsched_wait_write_count s) 0
+  assert_eq (fsched_next_ready s) w1
+  assert_eq (fiber_resume (fsched_frame s w1)) (FIBER_EV_WRITE)
+
+  # EOF event on fd=20 wakes r_other with EOF bitmask
+  assert_eq (fsched_wake_fd s 20 (FIBER_EV_EOF)) 1
+  assert_eq (fsched_wait_read_count s) 0
+  assert_eq (fsched_next_ready s) r_other
+  assert_eq (fiber_resume (fsched_frame s r_other)) (FIBER_EV_EOF)
+end
+
+test fchan_bounded_backpressure_and_wakeups
+  s = fsched_new 16
+  ch = fchan_new 2
+  out = vec_new 2
+
+  # 2 producers (p1, p2) sending 4 items each into capacity-2 channel, 1 consumer draining all 8
+  p1 = fsched_spawn s (fiber_frame_new 1 2)
+  p2 = fsched_spawn s (fiber_frame_new 1 2)
+  c1 = fsched_spawn s (fiber_frame_new 2 1)
+  fiber_slot_set (fsched_frame s p1) 0 0
+  fiber_slot_set (fsched_frame s p1) 1 100
+  fiber_slot_set (fsched_frame s p2) 0 0
+  fiber_slot_set (fsched_frame s p2) 1 200
+  fiber_slot_set (fsched_frame s c1) 0 0
+
+  received_sum = 0
+  received_cnt = 0
+  backpressure_hits = 0
+  empty_parks = 0
+
+  while (fsched_is_done s) == 0
+    fid = fsched_next_ready s
+    assert (fid >= 0)
+    fr = fsched_frame s fid
+    kind = fiber_kind fr
+    if kind == 1
+      sent = fiber_slot_get fr 0
+      base = fiber_slot_get fr 1
+      if sent < 4
+        rc = fchan_send_or_wait ch s fid (base + sent)
+        if rc == 1
+          fiber_slot_set fr 0 (sent + 1)
+          fsched_enqueue s fid
+        else
+          # Channel full -> parked on send_wait_fids!
+          backpressure_hits += 1
+        end
+      else
+        fsched_complete s fid
+      end
+    else
+      rc = fchan_recv_or_wait ch s fid out
+      if rc == 1
+        v = vec_get out 0
+        received_sum += v
+        received_cnt += 1
+        if received_cnt >= 8
+          fsched_complete s fid
+        else
+          fsched_enqueue s fid
+        end
+      else
+        empty_parks += 1
+      end
+    end
+  end
+
+  assert_eq received_cnt 8
+  # (100+101+102+103) + (200+201+202+203) = 406 + 806 = 1212
+  assert_eq received_sum 1212
+  assert (backpressure_hits > 0)
+  assert_eq (fchan_len ch) 0
+  assert_eq (fchan_send_waiters ch) 0
+  assert_eq (fchan_recv_waiters ch) 0
+
+  # Verify close wakes parked waiters with resume_val = -1
+  w = fsched_spawn s (fiber_frame_new 2 0)
+  _w = fsched_next_ready s
+  assert_eq (fchan_recv_or_wait ch s w out) 0
+  assert_eq (fchan_recv_waiters ch) 1
+  assert_eq (fchan_close ch s) 1
+  assert_eq (fchan_is_closed ch) 1
+  assert_eq (fsched_next_ready s) w
+  assert_eq (fsched_pending_resume s w) -1
+  assert_eq (fchan_try_send ch s 99) -1
+  assert_eq (fchan_try_recv ch s out) -1
+end
+
+test fsched_zero_leak_slot_recycling
+  # Small fixed capacity of 8 slots must survive 2,000 sequential/overlapping spawns & completions
+  s:FiberSched = fsched_new 8
+  assert_eq (fsched_free_slots s) 8
+
+  for round in 0..250
+    # Fill all 8 slots completely
+    for k in 0..8
+      fid = fsched_spawn s (fiber_frame_new 0 0)
+      assert (fid >= 0 && fid < 8)
+    end
+    # 9th spawn must cleanly fail with -1 (bounded, no silent overflow)
+    assert_eq (fsched_spawn s (fiber_frame_new 0 0)) -1
+    assert_eq (fsched_active_count s) 8
+    assert_eq (fsched_free_slots s) 0
+
+    # Drain and complete all 8
+    for k in 0..8
+      fid = fsched_next_ready s
+      assert (fid >= 0 && fid < 8)
+      assert_eq (fsched_complete s fid) 1
+    end
+    assert_eq (fsched_active_count s) 0
+    assert_eq (fsched_free_slots s) 8
+  end
+
+  assert_eq (fsched_completed_count s) 2000
+  assert_eq (fsched_is_done s) 1
+  assert_eq s.next_fresh 8
+end

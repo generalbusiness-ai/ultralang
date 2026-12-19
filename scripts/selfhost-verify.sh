@@ -7,7 +7,7 @@
 #
 #   Gate 1: `ultrac spec` (non-empty v0.68+ Agent Spec)
 #   Gate 2: `ultrac check` on 7 key examples (exact COI state counts + honest exhaustive)
-#   Gate 3: `ultrac test --native std` (221/221 pure-UltraLang stdlib inline tests)
+#   Gate 3: `ultrac test --native lib` (246/246 pure-UltraLang library inline tests)
 #   Gate 4: `ultrac build --native examples/ultrac` -> sha256(seed) == sha256(snext)
 #   Gate 5: Cross-compilation of `examples/ultrac` to ALL 6 zero-cc targets (PATH="")
 #   Gate 6: Closed-loop `ultrac pull` across all 6 targets -> rebuild -> exact sha256
@@ -15,7 +15,7 @@
 #   Gate 8: `ultrac test --native --dst` (25-seed randomized DST sweep + exact seed replay)
 #
 # Usage:
-#   scripts/selfhost-verify.sh [--std-dir <dir>] [--host-target <target>] [--skip-native-test] <path-to-ultrac-binary>
+#   scripts/selfhost-verify.sh [--lib-dir <dir>] [--host-target <target>] [--skip-native-test] <path-to-ultrac-binary>
 
 set -eu
 
@@ -27,14 +27,14 @@ Proves that a standalone `ultrac` seed binary executes the entire UltraLang
 verification pipeline with `env -i PATH=""` (zero rustc, cargo, cc, ld, codesign).
 
 Options:
-  --std-dir <dir>         Path to pure-UltraLang stdlib directory (default: std)
+  --lib-dir <dir>         Path to pure-UltraLang library directory (default: lib; alias: --std-dir)
   --host-target <target>  Override host target (macos-arm64|linux-arm64|linux-x86_64)
   --skip-native-test      Skip Gate 3 & Gate 8 native test runner (for hosts without native ELF test runner)
   -h, --help              Show this help message
 EOF
 }
 
-STD_DIR="std"
+LIB_DIR="lib"
 HOST_TARGET=""
 SKIP_NATIVE_TEST=0
 ULTRAC_ARG=""
@@ -45,13 +45,16 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    --std-dir)
+    --lib-dir|--std-dir)
       shift
-      [ "$#" -gt 0 ] || { printf 'error: --std-dir requires a value\n' >&2; exit 2; }
-      STD_DIR="$1"
+      [ "$#" -gt 0 ] || { printf 'error: --lib-dir requires a value\n' >&2; exit 2; }
+      LIB_DIR="$1"
+      ;;
+    --lib-dir=*)
+      LIB_DIR="${1#--lib-dir=}"
       ;;
     --std-dir=*)
-      STD_DIR="${1#--std-dir=}"
+      LIB_DIR="${1#--std-dir=}"
       ;;
     --host-target)
       shift
@@ -103,8 +106,8 @@ case "$ULTRAC_ARG" in
   *)  ULTRAC="$(pwd)/$ULTRAC_ARG" ;;
 esac
 
-if [ ! -d "$STD_DIR" ] || [ ! -d "examples/ultrac" ]; then
-  printf 'error: must run from repository root (expected %s/ and examples/ultrac/)\n' "$STD_DIR" >&2
+if [ ! -d "$LIB_DIR" ] || [ ! -d "examples/ultrac" ]; then
+  printf 'error: must run from repository root (expected %s/ and examples/ultrac/)\n' "$LIB_DIR" >&2
   exit 2
 fi
 
@@ -211,7 +214,7 @@ printf 'UltraLang Zero-Toolchain Self-Host Verification (`env -i PATH=""`)\n'
 printf '  Seed binary : %s (%s bytes)\n' "$ULTRAC" "$SEED_BYTES"
 printf '  Seed SHA256 : %s\n' "$SEED_SHA"
 printf '  Host target : %s\n' "$HOST_TARGET"
-printf '  Stdlib dir  : %s\n' "$STD_DIR"
+printf '  Lib dir     : %s\n' "$LIB_DIR"
 printf '==============================================================================\n'
 
 # ------------------------------------------------------------------------------
@@ -261,7 +264,7 @@ check_example() {
   _want_exh="$3"
   _out_file="$WORK_DIR/chk_${G2_COUNT}.out"
   _err_file="$WORK_DIR/chk_${G2_COUNT}.err"
-  if ! run_ultrac check "$_ex" --std-dir "$STD_DIR" > "$_out_file" 2>"$_err_file"; then
+  if ! run_ultrac check "$_ex" --lib-dir "$LIB_DIR" > "$_out_file" 2>"$_err_file"; then
     G2_OK=0
     G2_FAIL_MSG="$_ex failed: $(cat "$_err_file")"
     return 1
@@ -297,18 +300,18 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# Gate 3: `ultrac test --native std` (221/221 pure-UltraLang stdlib inline tests)
+# Gate 3: `ultrac test --native lib` (246/246 pure-UltraLang library inline tests)
 # ------------------------------------------------------------------------------
 G3_T0="$(now_ms)"
-G3_OUT="$WORK_DIR/std_tests.out"
-G3_ERR="$WORK_DIR/std_tests.err"
+G3_OUT="$WORK_DIR/lib_tests.out"
+G3_ERR="$WORK_DIR/lib_tests.err"
 if [ "$SKIP_NATIVE_TEST" -eq 1 ]; then
   G3_MS=$(( $(now_ms) - G3_T0 ))
-  record_gate "3" "ultrac test --native std" "SKIP" "$G3_MS" "skipped via --skip-native-test (host=$HOST_TARGET)"
+  record_gate "3" "ultrac test --native lib" "SKIP" "$G3_MS" "skipped via --skip-native-test (host=$HOST_TARGET)"
 else
   G3_OK=1
   G3_DETAIL=""
-  if run_ultrac test --native "$STD_DIR" --std-dir "$STD_DIR" > "$G3_OUT" 2>"$G3_ERR"; then
+  if run_ultrac test --native "$LIB_DIR" --lib-dir "$LIB_DIR" > "$G3_OUT" 2>"$G3_ERR"; then
     G3_SUMMARY="$(grep -E '^[0-9]+/[0-9]+ tests passed$' "$G3_OUT" | tail -n 1 || true)"
     if [ -z "$G3_SUMMARY" ]; then
       G3_OK=0
@@ -317,22 +320,22 @@ else
       G3_RATIO="${G3_SUMMARY%% *}"
       G3_PASSED="${G3_RATIO%/*}"
       G3_TOTAL="${G3_RATIO#*/}"
-      if [ "$G3_PASSED" != "$G3_TOTAL" ] || [ "$G3_PASSED" -lt 221 ]; then
+      if [ "$G3_PASSED" != "$G3_TOTAL" ] || [ "$G3_PASSED" -lt 246 ]; then
         G3_OK=0
-        G3_DETAIL="expected >=221/221 passing, got $G3_SUMMARY"
+        G3_DETAIL="expected >=246/246 passing, got $G3_SUMMARY"
       else
-        G3_DETAIL="${G3_PASSED}/${G3_TOTAL} pure-UltraLang stdlib tests passed"
+        G3_DETAIL="${G3_PASSED}/${G3_TOTAL} pure-UltraLang lib/ tests passed"
       fi
     fi
   else
     G3_OK=0
-    G3_DETAIL="test --native std failed: $(tail -n 3 "$G3_ERR" | tr '\n' ' ')"
+    G3_DETAIL="test --native lib failed: $(tail -n 3 "$G3_ERR" | tr '\n' ' ')"
   fi
   G3_MS=$(( $(now_ms) - G3_T0 ))
   if [ "$G3_OK" -eq 1 ]; then
-    record_gate "3" "ultrac test --native std" "PASS" "$G3_MS" "$G3_DETAIL"
+    record_gate "3" "ultrac test --native lib" "PASS" "$G3_MS" "$G3_DETAIL"
   else
-    record_gate "3" "ultrac test --native std" "FAIL" "$G3_MS" "$G3_DETAIL"
+    record_gate "3" "ultrac test --native lib" "FAIL" "$G3_MS" "$G3_DETAIL"
   fi
 fi
 
@@ -343,7 +346,7 @@ G4_T0="$(now_ms)"
 G4_OUT="$WORK_DIR/ultrac_snext"
 G4_OK=1
 G4_DETAIL=""
-if run_ultrac build --native --target "$HOST_TARGET" examples/ultrac -o "$G4_OUT" --std-dir "$STD_DIR" 2>"$WORK_DIR/g4.err"; then
+if run_ultrac build --native --target "$HOST_TARGET" examples/ultrac -o "$G4_OUT" --lib-dir "$LIB_DIR" 2>"$WORK_DIR/g4.err"; then
   if [ ! -f "$G4_OUT" ] || [ ! -x "$G4_OUT" ]; then
     G4_OK=0
     G4_DETAIL="ultrac_snext not created or not executable"
@@ -387,7 +390,7 @@ MAC_BIN="$XDIR/ultrac-macos-arm64"
 if [ "$HOST_TARGET" = "macos-arm64" ] && [ -f "$G4_OUT" ]; then
   cp "$G4_OUT" "$MAC_BIN"
   _mac_rc=0
-elif run_ultrac build --native --target macos-arm64 examples/ultrac -o "$MAC_BIN" --std-dir "$STD_DIR" 2>"$WORK_DIR/g5_mac.err"; then
+elif run_ultrac build --native --target macos-arm64 examples/ultrac -o "$MAC_BIN" --lib-dir "$LIB_DIR" 2>"$WORK_DIR/g5_mac.err"; then
   _mac_rc=0
 else
   _mac_rc=$?
@@ -401,7 +404,7 @@ fi
 
 # 5b. Linux ARM64 static ELF64 (7f454c46, class=02, e_machine=00b7 LE -> b700)
 LARM_BIN="$XDIR/ultrac-linux-arm64"
-if run_ultrac build --native --target linux-arm64 examples/ultrac -o "$LARM_BIN" --std-dir "$STD_DIR" 2>"$WORK_DIR/g5_larm.err"; then
+if run_ultrac build --native --target linux-arm64 examples/ultrac -o "$LARM_BIN" --lib-dir "$LIB_DIR" 2>"$WORK_DIR/g5_larm.err"; then
   if [ "$(read_hex "$LARM_BIN" 0 5)" = "7f454c4602" ] && [ "$(read_hex "$LARM_BIN" 18 2)" = "b700" ]; then
     G5_PASS_N=$(( G5_PASS_N + 1 ))
   else
@@ -415,7 +418,7 @@ fi
 
 # 5c. Linux x86-64 static ELF64 (7f454c46, class=02, e_machine=003e LE -> 3e00)
 LX64_BIN="$XDIR/ultrac-linux-x86_64"
-if run_ultrac build --native --target linux-x86_64 examples/ultrac -o "$LX64_BIN" --std-dir "$STD_DIR" 2>"$WORK_DIR/g5_lx64.err"; then
+if run_ultrac build --native --target linux-x86_64 examples/ultrac -o "$LX64_BIN" --lib-dir "$LIB_DIR" 2>"$WORK_DIR/g5_lx64.err"; then
   if [ "$(read_hex "$LX64_BIN" 0 5)" = "7f454c4602" ] && [ "$(read_hex "$LX64_BIN" 18 2)" = "3e00" ]; then
     G5_PASS_N=$(( G5_PASS_N + 1 ))
   else
@@ -429,7 +432,7 @@ fi
 
 # 5d. Windows x86-64 PE32+ .exe (MZ + PE\0\0 at e_lfanew)
 WIN_BIN="$XDIR/ultrac-windows-x86_64.exe"
-if run_ultrac build --native --target windows-x86_64 examples/ultrac -o "$WIN_BIN" --std-dir "$STD_DIR" 2>"$WORK_DIR/g5_win.err"; then
+if run_ultrac build --native --target windows-x86_64 examples/ultrac -o "$WIN_BIN" --lib-dir "$LIB_DIR" 2>"$WORK_DIR/g5_win.err"; then
   _mz="$(read_hex "$WIN_BIN" 0 2)"
   _pe_off="$(od -An -tu4 -j60 -N4 "$WIN_BIN" | tr -d ' \t\r\n')"
   _pe_sig=""
@@ -449,7 +452,7 @@ fi
 
 # 5e. WebAssembly 1.0 (.wasm)
 WASM_BIN="$XDIR/ultrac.wasm"
-if run_ultrac build --native --target wasm examples/ultrac -o "$WASM_BIN" --std-dir "$STD_DIR" 2>"$WORK_DIR/g5_wasm.err"; then
+if run_ultrac build --native --target wasm examples/ultrac -o "$WASM_BIN" --lib-dir "$LIB_DIR" 2>"$WORK_DIR/g5_wasm.err"; then
   if [ "$(read_hex "$WASM_BIN" 0 8)" = "0061736d01000000" ]; then
     G5_PASS_N=$(( G5_PASS_N + 1 ))
   else
@@ -463,7 +466,7 @@ fi
 
 # 5f. WASI Preview 1 (.wasi.wasm)
 WASI_BIN="$XDIR/ultrac.wasi.wasm"
-if run_ultrac build --native --target wasi examples/ultrac -o "$WASI_BIN" --std-dir "$STD_DIR" 2>"$WORK_DIR/g5_wasi.err"; then
+if run_ultrac build --native --target wasi examples/ultrac -o "$WASI_BIN" --lib-dir "$LIB_DIR" 2>"$WORK_DIR/g5_wasi.err"; then
   if [ "$(read_hex "$WASI_BIN" 0 8)" = "0061736d01000000" ] && LC_ALL=C grep -a -q "wasi_snapshot_preview1" "$WASI_BIN"; then
     G5_PASS_N=$(( G5_PASS_N + 1 ))
   else
@@ -515,7 +518,7 @@ if run_ultrac pull "$ULTRAC" -o "$REC_SEED" 2>"$WORK_DIR/g6_pull.err"; then
     done
 
     if [ "$G6_OK" -eq 1 ]; then
-      if run_ultrac build --native --target "$HOST_TARGET" "$REC_SEED" -o "$QUINE_BIN" --std-dir "$STD_DIR" 2>"$WORK_DIR/g6_build.err"; then
+      if run_ultrac build --native --target "$HOST_TARGET" "$REC_SEED" -o "$QUINE_BIN" --lib-dir "$LIB_DIR" 2>"$WORK_DIR/g6_build.err"; then
         QUINE_SHA="$(sha256_of "$QUINE_BIN")"
         if [ "$QUINE_SHA" = "$SEED_SHA" ]; then
           Q_SHORT="$(printf '%s' "$QUINE_SHA" | cut -c1-16)"
@@ -583,17 +586,17 @@ guard renamed < 20
 renamed = renamed + 1
 EOF
 
-if ! run_ultrac live init "$CKPT" "$V1" --std-dir "$STD_DIR" > "$LIVE_DIR/init.json" 2>"$LIVE_DIR/err"; then
+if ! run_ultrac live init "$CKPT" "$V1" --lib-dir "$LIB_DIR" > "$LIVE_DIR/init.json" 2>"$LIVE_DIR/err"; then
   G7_OK=0; G7_DETAIL="live init failed: $(cat "$LIVE_DIR/err")"
-elif ! run_ultrac live set "$CKPT" count 7 --std-dir "$STD_DIR" > "$LIVE_DIR/set.json" 2>"$LIVE_DIR/err"; then
+elif ! run_ultrac live set "$CKPT" count 7 --lib-dir "$LIB_DIR" > "$LIVE_DIR/set.json" 2>"$LIVE_DIR/err"; then
   G7_OK=0; G7_DETAIL="live set failed: $(cat "$LIVE_DIR/err")"
 elif ! run_ultrac inspect "$CKPT" > "$LIVE_DIR/ins0.json" 2>"$LIVE_DIR/err"; then
   G7_OK=0; G7_DETAIL="inspect (epoch 0) failed: $(cat "$LIVE_DIR/err")"
 elif ! grep -q '"epoch":0' "$LIVE_DIR/ins0.json" || ! grep -q '"count":7' "$LIVE_DIR/ins0.json"; then
   G7_OK=0; G7_DETAIL="inspect (epoch 0) unexpected JSON: $(cat "$LIVE_DIR/ins0.json")"
-elif run_ultrac swap "$CKPT" "$VBAD" --std-dir "$STD_DIR" > /dev/null 2>&1; then
+elif run_ultrac swap "$CKPT" "$VBAD" --lib-dir "$LIB_DIR" > /dev/null 2>&1; then
   G7_OK=0; G7_DETAIL="incompatible swap unexpectedly succeeded"
-elif ! run_ultrac swap "$CKPT" "$V2" --std-dir "$STD_DIR" > "$LIVE_DIR/swap.json" 2>"$LIVE_DIR/err"; then
+elif ! run_ultrac swap "$CKPT" "$V2" --lib-dir "$LIB_DIR" > "$LIVE_DIR/swap.json" 2>"$LIVE_DIR/err"; then
   G7_OK=0; G7_DETAIL="valid swap failed: $(cat "$LIVE_DIR/err")"
 elif ! run_ultrac inspect "$CKPT" > "$LIVE_DIR/ins1.json" 2>"$LIVE_DIR/err"; then
   G7_OK=0; G7_DETAIL="inspect (epoch 1) failed: $(cat "$LIVE_DIR/err")"
@@ -630,13 +633,13 @@ if [ "$SKIP_NATIVE_TEST" -eq 1 ]; then
 else
   G8_OK=1
   G8_DETAIL=""
-  if ! run_ultrac test --native --dst --seeds 25 "$STD_DIR/dst.ultra" --std-dir "$STD_DIR" > "$G8_SWEEP_OUT" 2>"$G8_SWEEP_ERR"; then
+  if ! run_ultrac test --native --dst --seeds 25 "$LIB_DIR/std/dst.ultra" --lib-dir "$LIB_DIR" > "$G8_SWEEP_OUT" 2>"$G8_SWEEP_ERR"; then
     G8_OK=0
     G8_DETAIL="dst sweep failed: $(tail -n 3 "$G8_SWEEP_ERR" | tr '\n' ' ')"
   elif ! grep -q 'DST PASS: 25/25 seeds (0..24)' "$G8_SWEEP_OUT"; then
     G8_OK=0
     G8_DETAIL="unexpected dst sweep output: $(cat "$G8_SWEEP_OUT")"
-  elif ! run_ultrac test --native --dst --seed 42 "$STD_DIR/dst.ultra" --std-dir "$STD_DIR" > "$G8_REPLAY_OUT" 2>"$G8_REPLAY_ERR"; then
+  elif ! run_ultrac test --native --dst --seed 42 "$LIB_DIR/std/dst.ultra" --lib-dir "$LIB_DIR" > "$G8_REPLAY_OUT" 2>"$G8_REPLAY_ERR"; then
     G8_OK=0
     G8_DETAIL="dst replay failed: $(tail -n 3 "$G8_REPLAY_ERR" | tr '\n' ' ')"
   elif ! grep -q 'DST PASS: 1/1 seed (seed=42)' "$G8_REPLAY_OUT"; then

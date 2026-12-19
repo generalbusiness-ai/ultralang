@@ -3,7 +3,7 @@ use std::process::Command;
 use std::time::Instant;
 use ultra_jit::aot::build_aot_executable;
 
-const REGEX_STD_SRC: &str = include_str!("../../../std/regex.ultra");
+const REGEX_STD_SRC: &str = include_str!("../../../lib/std/regex.ultra");
 
 fn unique_tmp(label: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now()

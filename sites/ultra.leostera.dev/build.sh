@@ -6,7 +6,7 @@ set -euo pipefail
 
 SITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SITE_DIR/../.." && pwd)"
-STD_DIR="$REPO_ROOT/std"
+LIB_DIR="$REPO_ROOT/lib"
 WASM_DIR="$SITE_DIR/wasm"
 mkdir -p "$WASM_DIR"
 
@@ -32,28 +32,28 @@ fi
 echo "==> Using zero-cc ultrac: $ULTRAC"
 
 echo "==> [1/4] Formally verifying src/app.ultra (state SiteUI, exhaustive:true, ext:0)"
-"$ULTRAC" check "$SITE_DIR/src/app.ultra" --std-dir "$STD_DIR"
+"$ULTRAC" check "$SITE_DIR/src/app.ultra" --lib-dir "$LIB_DIR"
 
 echo "==> [2/4] Running zero-cc native inline tests on site_gen.ultra & app.ultra"
-"$ULTRAC" test --native "$SITE_DIR/src/site_gen.ultra" --std-dir "$STD_DIR"
-"$ULTRAC" test --native "$SITE_DIR/src/app.ultra" --std-dir "$STD_DIR"
+"$ULTRAC" test --native "$SITE_DIR/src/site_gen.ultra" --lib-dir "$LIB_DIR"
+"$ULTRAC" test --native "$SITE_DIR/src/app.ultra" --lib-dir "$LIB_DIR"
 
-echo "==> [3/4] Generating index.html via pure-UltraLang src/site_gen.ultra (use std/html)"
+echo "==> [3/4] Generating index.html via pure-UltraLang src/site_gen.ultra (use web/html)"
 GEN_BIN="$(mktemp -t ultra_site_gen.XXXXXX)"
 trap 'rm -f "$GEN_BIN"' EXIT
-"$ULTRAC" build --native "$SITE_DIR/src/site_gen.ultra" -o "$GEN_BIN" --std-dir "$STD_DIR"
+"$ULTRAC" build --native "$SITE_DIR/src/site_gen.ultra" -o "$GEN_BIN" --lib-dir "$LIB_DIR"
 "$GEN_BIN" "$SITE_DIR/index.html"
 
 echo "==> [4/4] Compiling src/app.ultra -> wasm/app.wasm (zero-cc WebAssembly 1.0)"
-"$ULTRAC" build --native --target wasm "$SITE_DIR/src/app.ultra" -o "$WASM_DIR/app.wasm" --std-dir "$STD_DIR"
+"$ULTRAC" build --native --target wasm "$SITE_DIR/src/app.ultra" -o "$WASM_DIR/app.wasm" --lib-dir "$LIB_DIR"
 
 if [[ "${1:-}" == "--all" || ! -f "$WASM_DIR/checker.wasm" ]]; then
   echo "==> Rebuilding wasm/checker.wasm"
-  "$ULTRAC" build --native --target wasm "$STD_DIR/checker.ultra" -o "$WASM_DIR/checker.wasm" --std-dir "$STD_DIR"
+  "$ULTRAC" build --native --target wasm "$LIB_DIR/std/checker.ultra" -o "$WASM_DIR/checker.wasm" --lib-dir "$LIB_DIR"
 fi
 if [[ "${1:-}" == "--all" || ! -f "$WASM_DIR/ultrac_compiler.wasm" ]]; then
   echo "==> Rebuilding wasm/ultrac_compiler.wasm"
-  "$ULTRAC" build --native --target wasm "$STD_DIR/ultra.ultra" -o "$WASM_DIR/ultrac_compiler.wasm" --std-dir "$STD_DIR"
+  "$ULTRAC" build --native --target wasm "$LIB_DIR/compiler/lib.ultra" -o "$WASM_DIR/ultrac_compiler.wasm" --lib-dir "$LIB_DIR"
 fi
 
 echo "==> Validating WebAssembly 1.0 artifacts (bun + node)"

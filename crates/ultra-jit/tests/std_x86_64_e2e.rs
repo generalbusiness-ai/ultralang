@@ -3,8 +3,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use ultra_jit::aot::build_aot_executable;
 
-const X86_64_STD_SRC: &str = include_str!("../../../std/x86_64.ultra");
-const ELF_STD_SRC: &str = include_str!("../../../std/elf.ultra");
+const X86_64_STD_SRC: &str = include_str!("../../../lib/binfmt/x86_64.ultra");
+const ELF_STD_SRC: &str = include_str!("../../../lib/binfmt/elf.ultra");
 
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
@@ -825,14 +825,14 @@ io main ()
 
 #[test]
 fn std_x86_64_coexists_with_arm64_macho_and_elf_without_symbol_collisions() {
-    // Strip `use std/arm64` from std/elf because std/macho already imports std/arm64.
+    // Strip `use binfmt/arm64` from std/elf because binfmt/macho already imports std/arm64.
     let elf_body: String = ELF_STD_SRC
         .lines()
-        .filter(|line| line.trim() != "use std/arm64")
+        .filter(|line| line.trim() != "use binfmt/arm64")
         .collect::<Vec<_>>()
         .join("\n");
     let combined = format!(
-        "use std/macho\n{elf_body}\n{X86_64_STD_SRC}\nio main ()\n  return (x64_elf_code_offset) + (elf_code_offset)\n"
+        "use binfmt/macho\n{elf_body}\n{X86_64_STD_SRC}\nio main ()\n  return (x64_elf_code_offset) + (elf_code_offset)\n"
     );
     let module = ultra_ir::parse_module(&combined)
         .expect("std/arm64 + std/macho + std/elf + std/x86_64 must parse with zero collisions");

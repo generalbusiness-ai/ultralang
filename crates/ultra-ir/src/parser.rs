@@ -8,142 +8,217 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Built-in pure-UltraLang standard library modules (`use std/<name>`).
-/// Embedded at compile time so `use std/<mod>` works from any working directory.
-pub const STD_MODULES: &[(&str, &str)] = &[
-    ("std/arm64", include_str!("../../../std/arm64.ultra")),
-    ("std/base64", include_str!("../../../std/base64.ultra")),
-    ("std/blake3", include_str!("../../../std/blake3.ultra")),
-    ("std/bytes", include_str!("../../../std/bytes.ultra")),
-    ("std/checker", include_str!("../../../std/checker.ultra")),
-    ("std/compiler", include_str!("../../../std/compiler/lib.ultra")),
+/// Built-in pure-UltraLang libraries (`use <pkg>` / `use <pkg>/<submod>`).
+/// Embedded at compile time as fallback so standalone `ultra` binaries work outside any repo.
+pub const BUILTIN_LIBS: &[(&str, &str)] = &[
+    ("actor", include_str!("../../../lib/actor/lib.ultra")),
+    ("actor/actor", include_str!("../../../lib/actor/actor.ultra")),
     (
-        "std/compiler/arm64",
-        include_str!("../../../std/compiler/arm64.ultra"),
+        "actor/mailbox",
+        include_str!("../../../lib/actor/mailbox.ultra"),
     ),
     (
-        "std/compiler/c99",
-        include_str!("../../../std/compiler/c99.ultra"),
+        "actor/supervise",
+        include_str!("../../../lib/actor/supervise.ultra"),
+    ),
+    ("binfmt", include_str!("../../../lib/binfmt/lib.ultra")),
+    (
+        "binfmt/arm64",
+        include_str!("../../../lib/binfmt/arm64.ultra"),
+    ),
+    ("binfmt/elf", include_str!("../../../lib/binfmt/elf.ultra")),
+    (
+        "binfmt/macho",
+        include_str!("../../../lib/binfmt/macho.ultra"),
+    ),
+    ("binfmt/pe", include_str!("../../../lib/binfmt/pe.ultra")),
+    (
+        "binfmt/wasm",
+        include_str!("../../../lib/binfmt/wasm.ultra"),
     ),
     (
-        "std/compiler/ir",
-        include_str!("../../../std/compiler/ir.ultra"),
+        "binfmt/x86_64",
+        include_str!("../../../lib/binfmt/x86_64.ultra"),
+    ),
+    ("compiler", include_str!("../../../lib/compiler/lib.ultra")),
+    (
+        "compiler/arm64",
+        include_str!("../../../lib/compiler/arm64.ultra"),
     ),
     (
-        "std/compiler/wasm",
-        include_str!("../../../std/compiler/wasm.ultra"),
+        "compiler/c99",
+        include_str!("../../../lib/compiler/c99.ultra"),
     ),
     (
-        "std/compiler/x86_64",
-        include_str!("../../../std/compiler/x86_64.ultra"),
-    ),
-    ("std/crypto", include_str!("../../../std/crypto/lib.ultra")),
-    (
-        "std/crypto/hmac",
-        include_str!("../../../std/crypto/hmac.ultra"),
+        "compiler/ir",
+        include_str!("../../../lib/compiler/ir.ultra"),
     ),
     (
-        "std/crypto/md5",
-        include_str!("../../../std/crypto/md5.ultra"),
+        "compiler/wasm",
+        include_str!("../../../lib/compiler/wasm.ultra"),
     ),
     (
-        "std/crypto/sha1",
-        include_str!("../../../std/crypto/sha1.ultra"),
+        "compiler/x86_64",
+        include_str!("../../../lib/compiler/x86_64.ultra"),
+    ),
+    ("crypto", include_str!("../../../lib/crypto/lib.ultra")),
+    (
+        "crypto/blake3",
+        include_str!("../../../lib/crypto/blake3.ultra"),
     ),
     (
-        "std/crypto/sha256",
-        include_str!("../../../std/crypto/sha256.ultra"),
+        "crypto/hmac",
+        include_str!("../../../lib/crypto/hmac.ultra"),
+    ),
+    ("crypto/md5", include_str!("../../../lib/crypto/md5.ultra")),
+    (
+        "crypto/sha1",
+        include_str!("../../../lib/crypto/sha1.ultra"),
     ),
     (
-        "std/crypto/sha512",
-        include_str!("../../../std/crypto/sha512.ultra"),
-    ),
-    ("std/csv", include_str!("../../../std/csv.ultra")),
-    ("std/dst", include_str!("../../../std/dst.ultra")),
-    ("std/elf", include_str!("../../../std/elf.ultra")),
-    ("std/encoding", include_str!("../../../std/encoding/lib.ultra")),
-    (
-        "std/encoding/base64",
-        include_str!("../../../std/encoding/base64.ultra"),
+        "crypto/sha256",
+        include_str!("../../../lib/crypto/sha256.ultra"),
     ),
     (
-        "std/encoding/hex",
-        include_str!("../../../std/encoding/hex.ultra"),
+        "crypto/sha512",
+        include_str!("../../../lib/crypto/sha512.ultra"),
     ),
-    ("std/float64", include_str!("../../../std/float64.ultra")),
-    ("std/fmt", include_str!("../../../std/fmt.ultra")),
-    ("std/glob", include_str!("../../../std/glob.ultra")),
-    ("std/html", include_str!("../../../std/html.ultra")),
-    ("std/http", include_str!("../../../std/http.ultra")),
-    ("std/json", include_str!("../../../std/json.ultra")),
-    ("std/lib", include_str!("../../../std/lib.ultra")),
-    ("std/live", include_str!("../../../std/live.ultra")),
-    ("std/macho", include_str!("../../../std/macho.ultra")),
-    ("std/math", include_str!("../../../std/math.ultra")),
-    ("std/net", include_str!("../../../std/net/lib.ultra")),
-    ("std/net/http", include_str!("../../../std/net/http/lib.ultra")),
+    ("encoding", include_str!("../../../lib/encoding/lib.ultra")),
     (
-        "std/net/http/chunked",
-        include_str!("../../../std/net/http/chunked.ultra"),
+        "encoding/base64",
+        include_str!("../../../lib/encoding/base64.ultra"),
     ),
     (
-        "std/net/http/errors",
-        include_str!("../../../std/net/http/errors.ultra"),
+        "encoding/hex",
+        include_str!("../../../lib/encoding/hex.ultra"),
     ),
     (
-        "std/net/http/parser",
-        include_str!("../../../std/net/http/parser.ultra"),
+        "encoding/zlib",
+        include_str!("../../../lib/encoding/zlib.ultra"),
+    ),
+    ("fiber", include_str!("../../../lib/fiber/lib.ultra")),
+    ("fiber/dst", include_str!("../../../lib/fiber/dst.ultra")),
+    ("fiber/sched", include_str!("../../../lib/fiber/sched.ultra")),
+    ("std", include_str!("../../../lib/std/lib.ultra")),
+    ("std/bytes", include_str!("../../../lib/std/bytes.ultra")),
+    (
+        "std/checker",
+        include_str!("../../../lib/std/checker.ultra"),
+    ),
+    ("std/csv", include_str!("../../../lib/std/csv.ultra")),
+    ("std/dst", include_str!("../../../lib/std/dst.ultra")),
+    (
+        "std/float64",
+        include_str!("../../../lib/std/float64.ultra"),
+    ),
+    ("std/fmt", include_str!("../../../lib/std/fmt.ultra")),
+    ("std/glob", include_str!("../../../lib/std/glob.ultra")),
+    ("std/json", include_str!("../../../lib/std/json.ultra")),
+    ("std/live", include_str!("../../../lib/std/live.ultra")),
+    ("std/math", include_str!("../../../lib/std/math.ultra")),
+    ("std/oracle", include_str!("../../../lib/std/oracle.ultra")),
+    ("std/parse", include_str!("../../../lib/std/parse.ultra")),
+    ("std/pull", include_str!("../../../lib/std/pull.ultra")),
+    ("std/regex", include_str!("../../../lib/std/regex.ultra")),
+    ("std/sort", include_str!("../../../lib/std/sort.ultra")),
+    ("std/str", include_str!("../../../lib/std/str.ultra")),
+    ("std/utf8", include_str!("../../../lib/std/utf8.ultra")),
+    ("web", include_str!("../../../lib/web/lib.ultra")),
+    ("web/html", include_str!("../../../lib/web/html.ultra")),
+    ("web/http", include_str!("../../../lib/web/http/lib.ultra")),
+    (
+        "web/http/chunked",
+        include_str!("../../../lib/web/http/chunked.ultra"),
     ),
     (
-        "std/net/http/url",
-        include_str!("../../../std/net/http/url.ultra"),
+        "web/http/errors",
+        include_str!("../../../lib/web/http/errors.ultra"),
     ),
-    ("std/oracle", include_str!("../../../std/oracle.ultra")),
-    ("std/parse", include_str!("../../../std/parse.ultra")),
-    ("std/pe", include_str!("../../../std/pe.ultra")),
-    ("std/pull", include_str!("../../../std/pull.ultra")),
-    ("std/regex", include_str!("../../../std/regex.ultra")),
-    ("std/sort", include_str!("../../../std/sort.ultra")),
-    ("std/str", include_str!("../../../std/str.ultra")),
-    ("std/ultra", include_str!("../../../std/ultra.ultra")),
-    ("std/utf8", include_str!("../../../std/utf8.ultra")),
-    ("std/wasm", include_str!("../../../std/wasm.ultra")),
-    ("std/x86_64", include_str!("../../../std/x86_64.ultra")),
-    ("std/zlib", include_str!("../../../std/zlib.ultra")),
+    (
+        "web/http/parser",
+        include_str!("../../../lib/web/http/parser.ultra"),
+    ),
+    (
+        "web/http/url",
+        include_str!("../../../lib/web/http/url.ultra"),
+    ),
 ];
+
+/// Compatibility alias for `BUILTIN_LIBS`.
+pub const STD_MODULES: &[(&str, &str)] = BUILTIN_LIBS;
 
 fn is_std_dir_lib(key: &str) -> bool {
     matches!(
         key,
-        "std/lib" | "std/compiler" | "std/crypto" | "std/encoding" | "std/net" | "std/net/http"
+        "std"
+            | "web"
+            | "web/http"
+            | "crypto"
+            | "encoding"
+            | "binfmt"
+            | "compiler"
+            | "fiber"
+            | "actor"
     )
 }
 
 fn std_virtual_dir(key: &str) -> &str {
-    if key == "std/lib" {
-        "std"
-    } else if is_std_dir_lib(key) {
+    if is_std_dir_lib(key) {
         key
     } else {
-        key.rsplit_once('/').map_or("std", |(d, _)| d)
+        key.rsplit_once('/').map_or(key, |(d, _)| d)
     }
+}
+
+fn legacy_std_alias(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "std/html" => "web/html",
+        "std/http" | "std/net" | "std/net/http" => "web/http",
+        "std/net/http/chunked" => "web/http/chunked",
+        "std/net/http/errors" => "web/http/errors",
+        "std/net/http/parser" => "web/http/parser",
+        "std/net/http/url" => "web/http/url",
+        "std/blake3" => "crypto/blake3",
+        "std/crypto" => "crypto",
+        "std/crypto/hmac" => "crypto/hmac",
+        "std/crypto/md5" => "crypto/md5",
+        "std/crypto/sha1" => "crypto/sha1",
+        "std/crypto/sha256" => "crypto/sha256",
+        "std/crypto/sha512" => "crypto/sha512",
+        "std/encoding" => "encoding",
+        "std/encoding/base64" | "std/base64" => "encoding/base64",
+        "std/encoding/hex" => "encoding/hex",
+        "std/zlib" => "encoding/zlib",
+        "std/arm64" => "binfmt/arm64",
+        "std/elf" => "binfmt/elf",
+        "std/macho" => "binfmt/macho",
+        "std/pe" => "binfmt/pe",
+        "std/wasm" => "binfmt/wasm",
+        "std/x86_64" => "binfmt/x86_64",
+        "std/compiler" | "std/ultra" => "compiler",
+        "std/compiler/arm64" => "compiler/arm64",
+        "std/compiler/c99" => "compiler/c99",
+        "std/compiler/ir" => "compiler/ir",
+        "std/compiler/wasm" => "compiler/wasm",
+        "std/compiler/x86_64" => "compiler/x86_64",
+        _ => return None,
+    })
 }
 
 fn canonicalize_std_key(raw: &str) -> String {
     let trimmed = raw.strip_suffix(".ultra").unwrap_or(raw);
     let trimmed = trimmed.trim_end_matches('/');
-    if trimmed == "std" || trimmed == "std/lib" {
-        "std/lib".to_string()
-    } else if let Some(prefix) = trimmed.strip_suffix("/lib") {
-        prefix.to_string()
+    let stripped = trimmed.strip_suffix("/lib").unwrap_or(trimmed);
+    if let Some(mapped) = legacy_std_alias(stripped) {
+        mapped.to_string()
     } else {
-        trimmed.to_string()
+        stripped.to_string()
     }
 }
 
 fn lookup_std_module(name: &str) -> Option<(&'static str, &'static str)> {
     let canon = canonicalize_std_key(name);
-    STD_MODULES
+    BUILTIN_LIBS
         .iter()
         .find(|(k, _)| *k == canon)
         .map(|(k, src)| (*k, *src))
@@ -165,7 +240,7 @@ fn resolve_std_relative(base_vdir: &str, rel: &str) -> Option<(&'static str, &'s
 }
 
 fn available_std_modules() -> String {
-    STD_MODULES
+    BUILTIN_LIBS
         .iter()
         .map(|(k, _)| *k)
         .collect::<Vec<_>>()
@@ -497,87 +572,29 @@ struct ResolvedTarget {
     src: String,
 }
 
-fn resolve_import_target(
-    importer: &ModuleOrigin,
-    raw_path: &str,
-    line_no: usize,
-) -> Result<ResolvedTarget, ParseError> {
-    // 1. Explicit `std` / `std/...` module path: resolve embedded STD_MODULES first.
-    if raw_path == "std" || raw_path.starts_with("std/") {
-        if let Some((key, src)) = lookup_std_module(raw_path) {
-            return Ok(ResolvedTarget {
-                origin: ModuleOrigin::Std {
-                    key,
-                    vdir: std_virtual_dir(key),
-                },
-                src: src.to_string(),
-            });
-        }
-        // Allow local filesystem fallback if a project has its own `std/` subdirectory.
-        if let ModuleOrigin::File { base_dir, .. } = importer
-            && let Ok(local) = resolve_fs_target(base_dir, raw_path, line_no)
-        {
-            return Ok(local);
-        }
-        return Err(ParseError::new(
-            line_no,
-            format!(
-                "unknown stdlib module `{raw_path}` (available: {})",
-                available_std_modules()
-            ),
-        ));
-    }
-
-    // 2. Relative or local module path resolved against the importing module's origin.
-    match importer {
-        ModuleOrigin::Std { vdir, .. } => {
-            if let Some((key, src)) = resolve_std_relative(vdir, raw_path) {
-                Ok(ResolvedTarget {
-                    origin: ModuleOrigin::Std {
-                        key,
-                        vdir: std_virtual_dir(key),
-                    },
-                    src: src.to_string(),
-                })
-            } else {
-                Err(ParseError::new(
-                    line_no,
-                    format!(
-                        "unknown stdlib module `{raw_path}` relative to `{vdir}` (available: {})",
-                        available_std_modules()
-                    ),
-                ))
-            }
-        }
-        ModuleOrigin::File { base_dir, .. } => resolve_fs_target(base_dir, raw_path, line_no),
-        ModuleOrigin::Memory { .. } => Err(ParseError::new(
-            line_no,
-            format!(
-                "cannot resolve relative/local module `{raw_path}` without a source file path (stdlib: {})",
-                available_std_modules()
-            ),
-        )),
-    }
+fn is_relative_import(raw_path: &str) -> bool {
+    raw_path.starts_with("./")
+        || raw_path.starts_with("../")
+        || raw_path == "."
+        || raw_path == ".."
+        || raw_path.starts_with('/')
 }
 
-fn resolve_fs_target(
-    base_dir: &Path,
+fn try_resolve_in_root(
+    root: &Path,
     raw_path: &str,
     line_no: usize,
-) -> Result<ResolvedTarget, ParseError> {
+) -> Result<Option<ResolvedTarget>, ParseError> {
     let resolved = if raw_path.ends_with(".ultra") {
-        let p = base_dir.join(raw_path);
+        let p = root.join(raw_path);
         if !p.is_file() {
-            return Err(ParseError::new(
-                line_no,
-                format!("module `{raw_path}` not found (`{}`)", p.display()),
-            ));
+            return Ok(None);
         }
         p
     } else {
         let clean = raw_path.trim_end_matches('/');
-        let file_cand = base_dir.join(format!("{clean}.ultra"));
-        let lib_cand = base_dir.join(clean).join("lib.ultra");
+        let file_cand = root.join(format!("{clean}.ultra"));
+        let lib_cand = root.join(clean).join("lib.ultra");
         let file_exists = file_cand.is_file();
         let lib_exists = lib_cand.is_file();
         if file_exists && lib_exists {
@@ -594,14 +611,7 @@ fn resolve_fs_target(
         } else if lib_exists {
             lib_cand
         } else {
-            return Err(ParseError::new(
-                line_no,
-                format!(
-                    "module `{raw_path}` not found (checked `{}` and `{}`)",
-                    file_cand.display(),
-                    lib_cand.display()
-                ),
-            ));
+            return Ok(None);
         }
     };
     let src = std::fs::read_to_string(&resolved).map_err(|e| {
@@ -614,16 +624,217 @@ fn resolve_fs_target(
     let next_base = canon
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| base_dir.to_path_buf());
+        .unwrap_or_else(|| root.to_path_buf());
     let label = file_display_label(&canon);
-    Ok(ResolvedTarget {
+    Ok(Some(ResolvedTarget {
         origin: ModuleOrigin::File {
             canon,
             base_dir: next_base,
             label,
         },
         src,
-    })
+    }))
+}
+
+fn try_resolve_env_lib_paths(
+    search_path: &str,
+    line_no: usize,
+) -> Result<Option<ResolvedTarget>, ParseError> {
+    if let Some(val) = std::env::var_os("ULTRA_LIB_PATH") {
+        for root in std::env::split_paths(&val) {
+            if root.as_os_str().is_empty() || !root.is_dir() {
+                continue;
+            }
+            if let Some(found) = try_resolve_in_root(&root, search_path, line_no)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn try_resolve_ancestor_libs(
+    start_dirs: &[PathBuf],
+    search_path: &str,
+    line_no: usize,
+) -> Result<Option<ResolvedTarget>, ParseError> {
+    let mut checked: HashSet<PathBuf> = HashSet::new();
+    for start in start_dirs {
+        for anc in start.ancestors() {
+            let lib_dir = anc.join("lib");
+            if !lib_dir.is_dir() {
+                continue;
+            }
+            let canon_lib = std::fs::canonicalize(&lib_dir).unwrap_or(lib_dir);
+            if !checked.insert(canon_lib.clone()) {
+                continue;
+            }
+            if let Some(found) = try_resolve_in_root(&canon_lib, search_path, line_no)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_import_target(
+    importer: &ModuleOrigin,
+    raw_path: &str,
+    line_no: usize,
+) -> Result<ResolvedTarget, ParseError> {
+    // 1. Explicit relative or absolute paths (`./...`, `../...`, `/...`).
+    if is_relative_import(raw_path) {
+        return match importer {
+            ModuleOrigin::Std { vdir, .. } => resolve_std_relative(vdir, raw_path)
+                .map(|(key, src)| ResolvedTarget {
+                    origin: ModuleOrigin::Std {
+                        key,
+                        vdir: std_virtual_dir(key),
+                    },
+                    src: src.to_string(),
+                })
+                .ok_or_else(|| {
+                    ParseError::new(
+                        line_no,
+                        format!(
+                            "unknown library module `{raw_path}` relative to `{vdir}` (available: {})",
+                            available_std_modules()
+                        ),
+                    )
+                }),
+            ModuleOrigin::File { base_dir, .. } => resolve_fs_target(base_dir, raw_path, line_no),
+            ModuleOrigin::Memory { .. } => Err(ParseError::new(
+                line_no,
+                format!(
+                    "cannot resolve relative/local module `{raw_path}` without a source file path (builtin libs: {})",
+                    available_std_modules()
+                ),
+            )),
+        };
+    }
+
+    // 2. Bare package / library path (`use <pkg>` or `use <pkg>/<subpath>`).
+    let canon = canonicalize_std_key(raw_path);
+    let search_path = if raw_path.ends_with(".ultra") {
+        raw_path
+    } else {
+        canon.as_str()
+    };
+
+    // Embedded builtin module importing another package: resolve via embedded BUILTIN_LIBS first
+    // so embedded graphs stay self-consistent without mixing File and Builtin IDs.
+    if let ModuleOrigin::Std { .. } = importer {
+        if let Some((key, src)) = lookup_std_module(&canon) {
+            return Ok(ResolvedTarget {
+                origin: ModuleOrigin::Std {
+                    key,
+                    vdir: std_virtual_dir(key),
+                },
+                src: src.to_string(),
+            });
+        }
+        return Err(ParseError::new(
+            line_no,
+            format!(
+                "unknown library module `{raw_path}` (available: {})",
+                available_std_modules()
+            ),
+        ));
+    }
+
+    // (a) Search `ULTRA_LIB_PATH` (colon/semicolon-separated roots).
+    if let Some(found) = try_resolve_env_lib_paths(search_path, line_no)? {
+        return Ok(found);
+    }
+
+    // In-memory `parse_module` / `parse_module_with_std`: check embedded BUILTIN_LIBS first
+    // (keeps `loaded_std` consistent), then fall back to CWD ancestor `lib/` discovery.
+    if let ModuleOrigin::Memory { .. } = importer {
+        if let Some((key, src)) = lookup_std_module(&canon) {
+            return Ok(ResolvedTarget {
+                origin: ModuleOrigin::Std {
+                    key,
+                    vdir: std_virtual_dir(key),
+                },
+                src: src.to_string(),
+            });
+        }
+        if let Ok(cwd) = std::env::current_dir()
+            && let Some(found) = try_resolve_ancestor_libs(&[cwd], search_path, line_no)?
+        {
+            return Ok(found);
+        }
+        return Err(ParseError::new(
+            line_no,
+            format!(
+                "unknown library module `{raw_path}` (builtin libs: {})",
+                available_std_modules()
+            ),
+        ));
+    }
+
+    // (b) File-based module: walk ancestor directories of importing file & CWD looking for `lib/`.
+    if let ModuleOrigin::File { base_dir, .. } = importer {
+        let mut starts = vec![base_dir.clone()];
+        if let Ok(cwd) = std::env::current_dir() {
+            starts.push(cwd);
+        }
+        if let Some(found) = try_resolve_ancestor_libs(&starts, search_path, line_no)? {
+            return Ok(found);
+        }
+        // Local project subdirectory fallback (`use sub/mod` relative to importing file).
+        if let Some(found) = try_resolve_in_root(base_dir, raw_path, line_no)? {
+            return Ok(found);
+        }
+    }
+
+    // (c) Fallback to embedded `BUILTIN_LIBS` so standalone `ultra` works outside the repo.
+    if let Some((key, src)) = lookup_std_module(&canon) {
+        return Ok(ResolvedTarget {
+            origin: ModuleOrigin::Std {
+                key,
+                vdir: std_virtual_dir(key),
+            },
+            src: src.to_string(),
+        });
+    }
+
+    Err(ParseError::new(
+        line_no,
+        format!(
+            "module `{raw_path}` not found in ULTRA_LIB_PATH, ancestor `lib/` directories, or builtin libs ({})",
+            available_std_modules()
+        ),
+    ))
+}
+
+fn resolve_fs_target(
+    base_dir: &Path,
+    raw_path: &str,
+    line_no: usize,
+) -> Result<ResolvedTarget, ParseError> {
+    if let Some(found) = try_resolve_in_root(base_dir, raw_path, line_no)? {
+        return Ok(found);
+    }
+    if raw_path.ends_with(".ultra") {
+        let p = base_dir.join(raw_path);
+        Err(ParseError::new(
+            line_no,
+            format!("module `{raw_path}` not found (`{}`)", p.display()),
+        ))
+    } else {
+        let clean = raw_path.trim_end_matches('/');
+        let file_cand = base_dir.join(format!("{clean}.ultra"));
+        let lib_cand = base_dir.join(clean).join("lib.ultra");
+        Err(ParseError::new(
+            line_no,
+            format!(
+                "module `{raw_path}` not found (checked `{}` and `{}`)",
+                file_cand.display(),
+                lib_cand.display()
+            ),
+        ))
+    }
 }
 
 fn file_display_label(path: &Path) -> String {

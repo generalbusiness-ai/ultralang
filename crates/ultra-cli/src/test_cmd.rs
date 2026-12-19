@@ -110,20 +110,34 @@ fn format_failure_reason(code: i64, stderr: &str) -> String {
     }
 }
 
+fn collect_ultra_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("read_dir `{}`: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for fp in entries {
+        let name = fp.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if fp.is_dir() {
+            collect_ultra_files_recursive(&fp, out)?;
+        } else if fp.is_file() && fp.extension().and_then(|e| e.to_str()) == Some("ultra") {
+            out.push(fp);
+        }
+    }
+    Ok(())
+}
+
 fn expand_test_targets(raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
     let mut targets = Vec::new();
     for raw in raw_paths {
         let p = Path::new(raw);
         if p.is_dir() && !p.join("main.ultra").is_file() {
-            let mut files: Vec<PathBuf> = fs::read_dir(p)
-                .map_err(|e| format!("read_dir `{}`: {e}", p.display()))?
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|fp| {
-                    fp.is_file() && fp.extension().and_then(|e| e.to_str()) == Some("ultra")
-                })
-                .collect();
-            files.sort();
+            let mut files = Vec::new();
+            collect_ultra_files_recursive(p, &mut files)?;
             if files.is_empty() {
                 return Err(format!("no `.ultra` files found in `{}`", p.display()));
             }

@@ -136,7 +136,7 @@ fn parse_oracle_summary(stdout: &str, expected_tag: &str) -> (i64, i64, String) 
 #[test]
 fn std_oracle_pure_ext0_and_inline_tests_jit_and_aot() {
     let root = repo_root();
-    let std_oracle_path = root.join("std").join("oracle.ultra");
+    let std_oracle_path = root.join("lib/std/oracle.ultra");
 
     // 1. Verify std/oracle.ultra is 100% pure UltraLang (`ext:0`), has >= 6 inline tests,
     //    and passes full static checking.

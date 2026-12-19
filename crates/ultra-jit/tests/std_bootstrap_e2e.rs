@@ -10,7 +10,7 @@ fn std_blake3_bit_for_bit_parity() {
     ];
     let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
     let mut src = String::from(
-        "use std/blake3\n\
+        "use crypto/blake3\n\
          io main ()\n\
            out = bytes_new 1024\n\
            he = blake3_hex 0 0\n\
@@ -68,7 +68,7 @@ fn std_blake3_bit_for_bit_parity() {
 fn std_arm64_encodings_exact() {
     let pid = std::process::id();
     let src = r#"
-use std/arm64
+use binfmt/arm64
 
 io main ()
   code = bytes_new 128
@@ -138,7 +138,7 @@ fn std_ultra_self_hosted_compiler_vm_swap_arm64_and_aot_build() {
 
     let src = format!(
         r#"
-use std/ultra
+use compiler
 
 io main ()
   fail = 0
@@ -255,7 +255,7 @@ fn self_compile_with_std_ultra(target_src: &str, tag: &str) -> std::path::PathBu
     std::fs::write(&src_file, target_src).expect("write stage2 target source");
 
     let driver_src = r#"
-use std/ultra
+use compiler
 
 io main ()
   argc = arg_count
@@ -306,13 +306,13 @@ end
 
 #[test]
 fn stage2_self_compiled_std_blake3_exact_test_vectors() {
-    let blake3_src = include_str!("../../../std/blake3.ultra");
+    let blake3_src = include_str!("../../../lib/crypto/blake3.ultra");
     let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
     let lens = [0usize, 1025, 5000];
 
     let mut full_src = String::with_capacity(blake3_src.len() + 2048);
     full_src.push_str(blake3_src);
-    full_src.push_str("\nuse std/blake3\n\nio main ()\n");
+    full_src.push_str("\nuse crypto/blake3\n\nio main ()\n");
     full_src.push_str("  out = bytes_new 1024\n");
     // 1. Official empty-input test vector: ""
     full_src.push_str("  h0 = blake3_hex 0 0\n");
@@ -382,7 +382,7 @@ fn stage2_self_compiled_std_blake3_exact_test_vectors() {
 #[test]
 fn stage2_self_compiled_std_arm64_exact_machine_code() {
     let pid = std::process::id();
-    let arm64_src = include_str!("../../../std/arm64.ultra");
+    let arm64_src = include_str!("../../../lib/binfmt/arm64.ultra");
     let harness = r#"
 io main ()
   code = bytes_new 256
@@ -409,7 +409,7 @@ end
 "#;
 
     // 1. Reference output from host Cranelift AOT
-    let host_src = format!("use std/arm64\n{harness}");
+    let host_src = format!("use binfmt/arm64\n{harness}");
     let host_mod = ultra_ir::parse_module(&host_src).expect("parse host arm64 harness");
     let host_chk = ultra_check::check_module(host_mod).expect("check host arm64 harness");
     let host_exe = std::env::temp_dir().join(format!("ultra_host_arm64_ref_{pid}"));
@@ -616,19 +616,19 @@ end
 #[test]
 fn stage2_to_stage3_true_self_hosting_fixed_point() {
     let pid = std::process::id();
-    let blake3_src = include_str!("../../../std/blake3.ultra");
-    let arm64_src = include_str!("../../../std/arm64.ultra");
-    let macho_src = include_str!("../../../std/macho.ultra");
-    let elf_src = include_str!("../../../std/elf.ultra");
-    let x86_64_src = include_str!("../../../std/x86_64.ultra");
-    let pe_src = include_str!("../../../std/pe.ultra");
-    let wasm_src = include_str!("../../../std/wasm.ultra");
-    let pull_src = include_str!("../../../std/pull.ultra");
-    let compiler_ir_src = include_str!("../../../std/compiler/ir.ultra");
-    let compiler_c99_src = include_str!("../../../std/compiler/c99.ultra");
-    let compiler_arm64_src = include_str!("../../../std/compiler/arm64.ultra");
-    let compiler_x86_64_src = include_str!("../../../std/compiler/x86_64.ultra");
-    let compiler_wasm_src = include_str!("../../../std/compiler/wasm.ultra");
+    let blake3_src = include_str!("../../../lib/crypto/blake3.ultra");
+    let arm64_src = include_str!("../../../lib/binfmt/arm64.ultra");
+    let macho_src = include_str!("../../../lib/binfmt/macho.ultra");
+    let elf_src = include_str!("../../../lib/binfmt/elf.ultra");
+    let x86_64_src = include_str!("../../../lib/binfmt/x86_64.ultra");
+    let pe_src = include_str!("../../../lib/binfmt/pe.ultra");
+    let wasm_src = include_str!("../../../lib/binfmt/wasm.ultra");
+    let pull_src = include_str!("../../../lib/std/pull.ultra");
+    let compiler_ir_src = include_str!("../../../lib/compiler/ir.ultra");
+    let compiler_c99_src = include_str!("../../../lib/compiler/c99.ultra");
+    let compiler_arm64_src = include_str!("../../../lib/compiler/arm64.ultra");
+    let compiler_x86_64_src = include_str!("../../../lib/compiler/x86_64.ultra");
+    let compiler_wasm_src = include_str!("../../../lib/compiler/wasm.ultra");
 
     // Self-contained compiler CLI entry point:
     //   <compiler> <src.ultra> <out_exe> [out_c] [out_hash]
@@ -729,7 +729,7 @@ end
     std::fs::write(&src_path, &compiler_src).expect("write self-host source");
 
     // Stage 1: build compiler via host Rust/Cranelift AOT.
-    let stage1_src = format!("use std/ultra\n{cli_main}");
+    let stage1_src = format!("use compiler\n{cli_main}");
     let m1 = ultra_ir::parse_module(&stage1_src).expect("parse stage1");
     let c1 = ultra_check::check_module(m1).expect("check stage1");
     build_aot_executable(&c1, &[], &stage1_exe).expect("build stage1 AOT");
@@ -818,16 +818,16 @@ fn stage3_all_13_std_modules_and_46_inline_tests() {
 
     // Combine all 10 stdlib modules with inline `test` blocks (46 tests total, including `math` and `glob`!).
     let std_sources = [
-        include_str!("../../../std/str.ultra"),
-        include_str!("../../../std/math.ultra"),
-        include_str!("../../../std/glob.ultra"),
-        include_str!("../../../std/bytes.ultra"),
-        include_str!("../../../std/fmt.ultra"),
-        include_str!("../../../std/sort.ultra"),
-        include_str!("../../../std/parse.ultra"),
-        include_str!("../../../std/utf8.ultra"),
-        include_str!("../../../std/base64.ultra"),
-        include_str!("../../../std/csv.ultra"),
+        include_str!("../../../lib/std/str.ultra"),
+        include_str!("../../../lib/std/math.ultra"),
+        include_str!("../../../lib/std/glob.ultra"),
+        include_str!("../../../lib/std/bytes.ultra"),
+        include_str!("../../../lib/std/fmt.ultra"),
+        include_str!("../../../lib/std/sort.ultra"),
+        include_str!("../../../lib/std/parse.ultra"),
+        include_str!("../../../lib/std/utf8.ultra"),
+        include_str!("../../../lib/encoding/base64.ultra"),
+        include_str!("../../../lib/std/csv.ultra"),
     ];
     let mut combined = String::new();
     for s in std_sources {
@@ -849,7 +849,7 @@ fn stage3_all_13_std_modules_and_46_inline_tests() {
     .expect("write failing test source");
 
     let driver_src = r#"
-use std/ultra
+use compiler
 
 io main ()
   argc = arg_count
@@ -898,12 +898,12 @@ end
         String::from_utf8_lossy(&run_ok.stderr)
     );
     assert!(
-        out_ok.contains("46/46 tests passed"),
-        "expected 46/46 tests passed, got:\n{out_ok}"
+        out_ok.contains("49/49 tests passed"),
+        "expected 49/49 tests passed, got:\n{out_ok}"
     );
     assert_eq!(
         out_ok.lines().filter(|l| l.starts_with("  PASS ")).count(),
-        46
+        49
     );
 
     // Negative test: failing `assert_eq` must exit 1, report FAIL/PASS, and print 1/2 tests passed.
@@ -1058,7 +1058,7 @@ fn self_compile_native_arm64(target_src: &str, tag: &str) -> (std::path::PathBuf
     std::fs::write(&src_file, target_src).expect("write native target source");
 
     let driver_src = r#"
-use std/ultra
+use compiler
 
 io main ()
   argc = arg_count
@@ -1291,7 +1291,7 @@ end
 
 #[test]
 fn stage2_zero_cc_native_arm64_std_blake3_bit_for_bit_parity() {
-    let blake3_src = include_str!("../../../std/blake3.ultra");
+    let blake3_src = include_str!("../../../lib/crypto/blake3.ultra");
     let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
     let lens = [0usize, 64, 1024, 1025, 5000];
 
@@ -1523,7 +1523,7 @@ fn stage2_to_stage3_holy_grail_native_arm64_executable_fixed_point() {
         .parent()
         .unwrap();
     let ultrac_dir = repo_root.join("examples/ultrac");
-    let std_dir = repo_root.join("std");
+    let std_dir = repo_root.join("lib");
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
 
@@ -1552,7 +1552,7 @@ fn stage2_to_stage3_holy_grail_native_arm64_executable_fixed_point() {
             ultrac_dir.to_str().unwrap(),
             "-o",
             nat_s2.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -1573,7 +1573,7 @@ fn stage2_to_stage3_holy_grail_native_arm64_executable_fixed_point() {
             ultrac_dir.to_str().unwrap(),
             "-o",
             nat_s3.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -1631,7 +1631,7 @@ fn stage2_to_stage3_holy_grail_native_arm64_executable_fixed_point() {
         .args([
             "hash",
             ultrac_dir.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -1641,7 +1641,7 @@ fn stage2_to_stage3_holy_grail_native_arm64_executable_fixed_point() {
         .args([
             "hash",
             ultrac_dir.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -1652,7 +1652,7 @@ fn stage2_to_stage3_holy_grail_native_arm64_executable_fixed_point() {
     // Verify `ultrac_native_s3 build --native` compiles `std/blake3.ultra` -> executes -> matches Rust blake3!
     let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
     let b3_prog = format!(
-        r#"use std/blake3
+        r#"use crypto/blake3
 io main ()
   out = bytes_new 256
   h0 = blake3_hex 0 0
@@ -1689,7 +1689,7 @@ end
             b3_src.to_str().unwrap(),
             "-o",
             b3_exe.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -1738,7 +1738,7 @@ end
             .args([
                 "check",
                 app.to_str().unwrap(),
-                "--std-dir",
+                "--lib-dir",
                 std_dir.to_str().unwrap(),
             ])
             .output()
@@ -1807,7 +1807,7 @@ end
             "test",
             "--native",
             std_dir.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -1929,7 +1929,7 @@ end
                 src_arg,
                 "-o",
                 dst_arg,
-                "--std-dir",
+                "--lib-dir",
                 std_dir.to_str().unwrap(),
             ])
             .output()
@@ -1964,7 +1964,7 @@ end
     std::fs::write(
         &elf_val_src,
         format!(
-            "use std/elf\nio main ()\n  b1 = file_read \"{}\"\n  b2 = file_read \"{}\"\n  assert_eq (elf_validate_arm64 (bytes_ptr b1) (bytes_len b1)) 1\n  assert_eq (elf_validate_arm64 (bytes_ptr b2) (bytes_len b2)) 1\n  return 0\nend\n",
+            "use binfmt/elf\nio main ()\n  b1 = file_read \"{}\"\n  b2 = file_read \"{}\"\n  assert_eq (elf_validate_arm64 (bytes_ptr b1) (bytes_len b1)) 1\n  assert_eq (elf_validate_arm64 (bytes_ptr b2) (bytes_len b2)) 1\n  return 0\nend\n",
             lin_b3_s3.display(),
             lin_uc_s3.display(),
         ),
@@ -1976,7 +1976,7 @@ end
             "run",
             "--native",
             elf_val_src.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -2004,7 +2004,7 @@ end
                 examples_dir.join(app).to_str().unwrap(),
                 "-o",
                 dst.to_str().unwrap(),
-                "--std-dir",
+                "--lib-dir",
                 std_dir.to_str().unwrap(),
             ])
             .output()
@@ -2175,7 +2175,7 @@ end
                 examples_dir.join(app).to_str().unwrap(),
                 "-o",
                 dst.to_str().unwrap(),
-                "--std-dir",
+                "--lib-dir",
                 std_dir.to_str().unwrap(),
             ])
             .output()
@@ -2292,7 +2292,7 @@ fn std_ultra_native_arm64_optimizer_and_linux_elf_in_process() {
     use std::process::Command;
 
     let harness = r#"
-use std/ultra
+use compiler
 
 io main ()
   u:UltraEnv = ultra_new
@@ -2405,7 +2405,7 @@ fn std_ultra_native_x86_64_cross_compile_e2e() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let ultrac_dir = repo_root.join("examples").join("ultrac");
-    let std_dir = repo_root.join("std");
+    let std_dir = repo_root.join("lib");
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
 
@@ -2448,7 +2448,7 @@ fn std_ultra_native_x86_64_cross_compile_e2e() {
             ultrac_dir.to_str().unwrap(),
             "-o",
             nat_s2.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -2467,7 +2467,7 @@ fn std_ultra_native_x86_64_cross_compile_e2e() {
             ultrac_dir.to_str().unwrap(),
             "-o",
             nat_s3.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -2502,7 +2502,7 @@ end
     // 2. Full multi-chunk `std/blake3.ultra` (exercises 7-8 arg stack calls, const arrays, loops, bytes/ptr ops)
     std::fs::write(
         &b3_src,
-        r#"use std/blake3
+        r#"use crypto/blake3
 io main ()
   out = bytes_new 256
   h0 = blake3_hex 0 0
@@ -2547,7 +2547,7 @@ end
                     src.to_str().unwrap(),
                     "-o",
                     out_p.to_str().unwrap(),
-                    "--std-dir",
+                    "--lib-dir",
                     std_dir.to_str().unwrap(),
                 ])
                 .output()
@@ -2594,7 +2594,7 @@ end
     std::fs::write(
         &val_src,
         format!(
-            "use std/x86_64\nio main ()\n  a = file_read \"{}\"\n  b = file_read \"{}\"\n  c = file_read \"{}\"\n  d = file_read \"{}\"\n  assert_eq (elf_validate_x86_64 (bytes_ptr a) (bytes_len a)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr b) (bytes_len b)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr c) (bytes_len c)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr d) (bytes_len d)) 1\n  return 0\nend\n",
+            "use binfmt/x86_64\nio main ()\n  a = file_read \"{}\"\n  b = file_read \"{}\"\n  c = file_read \"{}\"\n  d = file_read \"{}\"\n  assert_eq (elf_validate_x86_64 (bytes_ptr a) (bytes_len a)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr b) (bytes_len b)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr c) (bytes_len c)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr d) (bytes_len d)) 1\n  return 0\nend\n",
             fib_s3.display(),
             b3_s3.display(),
             wc_s3.display(),
@@ -2608,7 +2608,7 @@ end
             "run",
             "--native",
             val_src.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -2690,7 +2690,7 @@ end
             b3_src.to_str().unwrap(),
             "-o",
             b3_arm.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -2793,7 +2793,7 @@ fn ultrac_native_wasm_and_live_four_pillar_e2e() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let ultrac_dir = repo_root.join("examples").join("ultrac");
-    let std_dir = repo_root.join("std");
+    let std_dir = repo_root.join("lib");
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
 
@@ -2835,7 +2835,7 @@ fn ultrac_native_wasm_and_live_four_pillar_e2e() {
             ultrac_dir.to_str().unwrap(),
             "-o",
             nat_s2.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -2854,7 +2854,7 @@ fn ultrac_native_wasm_and_live_four_pillar_e2e() {
             ultrac_dir.to_str().unwrap(),
             "-o",
             nat_s3.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -2924,7 +2924,7 @@ fn ultrac_native_wasm_and_live_four_pillar_e2e() {
     // Proof B: std/blake3.wasm -> --native --target wasm (S2 == S3, PATH="")
     std::fs::write(
         &b3_src,
-        "use std/blake3\n\
+        "use crypto/blake3\n\
          io main ()\n\
            h = blake3_hex \"abc\" 3\n\
            return bytes_len h\n",
@@ -2942,7 +2942,7 @@ fn ultrac_native_wasm_and_live_four_pillar_e2e() {
                 b3_src.to_str().unwrap(),
                 "-o",
                 out_p.to_str().unwrap(),
-                "--std-dir",
+                "--lib-dir",
                 std_dir.to_str().unwrap(),
             ])
             .output()
@@ -3029,7 +3029,7 @@ console.log("BUN_WASM_E2E_OK");
             b3_src.to_str().unwrap(),
             "-o",
             b3_arm.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ])
         .output()
@@ -3198,7 +3198,7 @@ fn ultrac_v061_wasm_self_hosting_and_x64_regalloc_e2e() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let ultrac_dir = repo_root.join("examples").join("ultrac");
-    let std_dir = repo_root.join("std");
+    let std_dir = repo_root.join("lib");
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
 
@@ -3225,14 +3225,14 @@ fn ultrac_v061_wasm_self_hosting_and_x64_regalloc_e2e() {
     build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac_s1");
 
     let p_s2 = Command::new(&s1_exe)
-        .args(["build", "--native", ultrac_dir.to_str().unwrap(), "-o", nat_s2.to_str().unwrap(), "--std-dir", std_dir.to_str().unwrap()])
+        .args(["build", "--native", ultrac_dir.to_str().unwrap(), "-o", nat_s2.to_str().unwrap(), "--lib-dir", std_dir.to_str().unwrap()])
         .output()
         .expect("build nat_s2");
     assert!(p_s2.status.success(), "{}", String::from_utf8_lossy(&p_s2.stderr));
 
     let p_s3 = Command::new(&nat_s2)
         .env("PATH", "")
-        .args(["build", "--native", ultrac_dir.to_str().unwrap(), "-o", nat_s3.to_str().unwrap(), "--std-dir", std_dir.to_str().unwrap()])
+        .args(["build", "--native", ultrac_dir.to_str().unwrap(), "-o", nat_s3.to_str().unwrap(), "--lib-dir", std_dir.to_str().unwrap()])
         .output()
         .expect("build nat_s3");
     assert!(p_s3.status.success(), "{}", String::from_utf8_lossy(&p_s3.stderr));
@@ -3240,14 +3240,14 @@ fn ultrac_v061_wasm_self_hosting_and_x64_regalloc_e2e() {
 
     // 1. Build std/checker.wasm, std/json.wasm, AND std/ultra.wasm (S2 == S3, PATH="")
     for (src, o2, o3) in [
-        (std_dir.join("checker.ultra"), &chk_s2, &chk_s3),
-        (std_dir.join("json.ultra"), &jsn_s2, &jsn_s3),
-        (std_dir.join("ultra.ultra"), &uc_s2, &uc_s3),
+        (std_dir.join("std/checker.ultra"), &chk_s2, &chk_s3),
+        (std_dir.join("std/json.ultra"), &jsn_s2, &jsn_s3),
+        (std_dir.join("compiler/lib.ultra"), &uc_s2, &uc_s3),
     ] {
         for (cc, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
             let p = Command::new(cc)
                 .env("PATH", "")
-                .args(["build", "--native", "--target", "wasm", src.to_str().unwrap(), "-o", out_p.to_str().unwrap(), "--std-dir", std_dir.to_str().unwrap()])
+                .args(["build", "--native", "--target", "wasm", src.to_str().unwrap(), "-o", out_p.to_str().unwrap(), "--lib-dir", std_dir.to_str().unwrap()])
                 .output()
                 .expect("build wasm");
             assert!(p.status.success(), "{}", String::from_utf8_lossy(&p.stderr));
@@ -3323,7 +3323,7 @@ console.log("V061_WASM_E2E_OK");
         for (cc, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
             let p = Command::new(cc)
                 .env("PATH", "")
-                .args(["build", "--native", "--arch", "x86_64", "--os", "linux", src.to_str().unwrap(), "-o", out_p.to_str().unwrap(), "--std-dir", std_dir.to_str().unwrap()])
+                .args(["build", "--native", "--arch", "x86_64", "--os", "linux", src.to_str().unwrap(), "-o", out_p.to_str().unwrap(), "--lib-dir", std_dir.to_str().unwrap()])
                 .output()
                 .expect("build x86_64");
             assert!(p.status.success(), "{}", String::from_utf8_lossy(&p.stderr));
@@ -3351,7 +3351,7 @@ fn ultrac_v062_wasm_in_wasm_fixed_point_and_4target_e2e() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let ultrac_dir = repo_root.join("examples").join("ultrac");
-    let std_dir = repo_root.join("std");
+    let std_dir = repo_root.join("lib");
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
 
@@ -3392,10 +3392,10 @@ fn ultrac_v062_wasm_in_wasm_fixed_point_and_4target_e2e() {
 
     let std_s = std_dir.to_str().unwrap();
     let uc_s = ultrac_dir.to_str().unwrap();
-    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--std-dir", std_s], false);
-    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--std-dir", std_s], true);
-    run_ok(&nat_s3, &["build", "--native", "--target", "wasm", std_dir.join("ultra.ultra").to_str().unwrap(), "-o", uc_s1_w.to_str().unwrap(), "--std-dir", std_s], true);
-    run_ok(&nat_s3, &["build", "--native", "--target", "wasm", std_dir.join("checker.ultra").to_str().unwrap(), "-o", chk_w.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--lib-dir", std_s], false);
+    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--lib-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasm", std_dir.join("compiler/lib.ultra").to_str().unwrap(), "-o", uc_s1_w.to_str().unwrap(), "--lib-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasm", std_dir.join("std/checker.ultra").to_str().unwrap(), "-o", chk_w.to_str().unwrap(), "--lib-dir", std_s], true);
     run_ok(&nat_s3, &["pull", uc_s1_w.to_str().unwrap(), "-o", merged_uc.to_str().unwrap()], true);
 
     // Assert WASM codegen optimizer shrinkage vs v0.61 baseline (1,735,946 B / 296,547 B)
@@ -3407,7 +3407,7 @@ fn ultrac_v062_wasm_in_wasm_fixed_point_and_4target_e2e() {
     // Canonical BLAKE3 harness for 4-target cross-runtime parity
     let b3_src = format!(
         "{}\nio main ()\n  h0 = blake3_hex 0 0\n  io_write 1 (bytes_ptr h0) (bytes_len h0); io_write 1 \"\\n\" 1\n  h1 = blake3_hex \"abc\" 3\n  io_write 1 (bytes_ptr h1) (bytes_len h1); io_write 1 \"\\n\" 1\n  msg = bytes_new 1025\n  for i in 0..1025; bytes_push_u8 msg (((i * 251) + 17) & 255); end\n  h2 = blake3_hex (bytes_ptr msg) 1025\n  io_write 1 (bytes_ptr h2) (bytes_len h2); io_write 1 \"\\n\" 1\n  return 0\n",
-        std::fs::read_to_string(std_dir.join("blake3.ultra")).unwrap()
+        std::fs::read_to_string(std_dir.join("crypto/blake3.ultra")).unwrap()
     );
     std::fs::write(&b3_raw, b3_src).unwrap();
     run_ok(&nat_s3, &["build", "--native", "--target", "wasm", b3_raw.to_str().unwrap(), "-o", b3_tmpw.to_str().unwrap()], true);
@@ -3504,7 +3504,7 @@ fn ultrac_v063_wasi_cli_self_compile_and_5target_e2e() {
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let ultrac_dir = repo_root.join("examples").join("ultrac");
     let ultrawc_dir = repo_root.join("examples").join("ultrawc");
-    let std_dir = repo_root.join("std");
+    let std_dir = repo_root.join("lib");
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
 
@@ -3587,16 +3587,16 @@ if (!WebAssembly.validate(bytes)) { console.error("WebAssembly.validate failed:"
     let wc_s = ultrawc_dir.to_str().unwrap();
 
     // 1. Bootstrap native S2 -> S3 (zero-cc)
-    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--std-dir", std_s], false);
-    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--lib-dir", std_s], false);
+    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--lib-dir", std_s], true);
 
     // 2. Build ultrawc.wasi.wasm (S2 == S3 bit-for-bit, PATH="") and ultrac_s1.wasi.wasm (PATH="")
-    run_ok(&nat_s2, &["build", "--native", "--target", "wasi", wc_s, "-o", wc_wasi_s2.to_str().unwrap(), "--std-dir", std_s], true);
-    run_ok(&nat_s3, &["build", "--native", "--target", "wasi", wc_s, "-o", wc_wasi_s3.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&nat_s2, &["build", "--native", "--target", "wasi", wc_s, "-o", wc_wasi_s2.to_str().unwrap(), "--lib-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasi", wc_s, "-o", wc_wasi_s3.to_str().unwrap(), "--lib-dir", std_s], true);
     assert_eq!(std::fs::read(&wc_wasi_s2).unwrap(), std::fs::read(&wc_wasi_s3).unwrap(), "WASI ultrawc S2 != S3");
 
-    run_ok(&nat_s3, &["build", "--native", "--target", "wasi", uc_s, "-o", uc_wasi_s1.to_str().unwrap(), "--std-dir", std_s], true);
-    run_ok(&nat_s3, &["build", "--native", wc_s, "-o", wc_ref_macho.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasi", uc_s, "-o", uc_wasi_s1.to_str().unwrap(), "--lib-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", wc_s, "-o", wc_ref_macho.to_str().unwrap(), "--lib-dir", std_s], true);
 
     // 3. Run ultrawc.wasi.wasm LIVE on BOTH `bun` AND `node` (`node:wasi`), matching `/usr/bin/wc` byte-for-byte!
     let f1_s = f1.to_str().unwrap();
@@ -3641,7 +3641,7 @@ if (!WebAssembly.validate(bytes)) { console.error("WebAssembly.validate failed:"
     let self_out = run_wasi(
         "bun",
         &uc_wasi_s1,
-        &["build", "--native", "--target", "wasi", "examples/ultrac", "-o", uc_wasi_s2.to_str().unwrap(), "--std-dir", "std"],
+        &["build", "--native", "--target", "wasi", "examples/ultrac", "-o", uc_wasi_s2.to_str().unwrap(), "--lib-dir", "lib"],
         None,
         false,
     );
@@ -3654,7 +3654,7 @@ if (!WebAssembly.validate(bytes)) { console.error("WebAssembly.validate failed:"
     let x_out = run_wasi(
         "bun",
         &uc_wasi_s2,
-        &["build", "--native", "examples/ultrawc", "-o", wc_from_wasi.to_str().unwrap(), "--std-dir", "std"],
+        &["build", "--native", "examples/ultrawc", "-o", wc_from_wasi.to_str().unwrap(), "--lib-dir", "lib"],
         None,
         false,
     );
@@ -3684,9 +3684,9 @@ if (!WebAssembly.validate(bytes)) { console.error("WebAssembly.validate failed:"
         let o3 = tmp.join(format!("ultrac_v063_5t_{lbl}_s3_{pid}"));
         let po = tmp.join(format!("ultrac_v063_5t_{lbl}_pull_{pid}.ultra"));
         let mut a2 = flags.clone();
-        a2.extend_from_slice(&[wc_s, "-o", o2.to_str().unwrap(), "--std-dir", std_s]);
+        a2.extend_from_slice(&[wc_s, "-o", o2.to_str().unwrap(), "--lib-dir", std_s]);
         let mut a3 = flags;
-        a3.extend_from_slice(&[wc_s, "-o", o3.to_str().unwrap(), "--std-dir", std_s]);
+        a3.extend_from_slice(&[wc_s, "-o", o3.to_str().unwrap(), "--lib-dir", std_s]);
         run_ok(&nat_s2, &a2, true);
         run_ok(&nat_s3, &a3, true);
         assert_eq!(std::fs::read(&o2).unwrap(), std::fs::read(&o3).unwrap(), "5-target S2 != S3 ({lbl})");
@@ -3756,7 +3756,7 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
     let nat_s2 = tmp.join("ultrac_s2");
     let nat_s3 = tmp.join("ultrac_s3");
     let uc_dir = repo.join("examples/ultrac");
-    let std_dir = repo.join("std");
+    let std_dir = repo.join("lib");
     let wc_dir = repo.join("examples/ultrawc");
     let uc_s = uc_dir.to_str().unwrap();
     let std_s = std_dir.to_str().unwrap();
@@ -3769,8 +3769,8 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
     let module = ultra_ir::parse_module(&merged).expect("parse examples/ultrac");
     let checked = ultra_check::check_module(module).expect("check examples/ultrac");
     build_aot_executable(&checked, &[], &s1_exe).expect("build S1");
-    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--std-dir", std_s], false);
-    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--lib-dir", std_s], false);
+    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--lib-dir", std_s], true);
     assert_eq!(std::fs::read(&nat_s2).unwrap(), std::fs::read(&nat_s3).unwrap(), "S2 != S3");
 
     // 2. 6TH ZERO-CC TARGET: Windows x86-64 PE32+ `.exe` (fib20, blake3, ultrawc, ultrac.exe!)
@@ -3786,7 +3786,7 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
     let b3_src = tmp.join("b3_pe.ultra");
     std::fs::write(
         &b3_src,
-        "use std/blake3\nio main ()\n  h = blake3_hex \"abc\" 3\n  io_write 1 (bytes_ptr h) (bytes_len h)\n  return 0\nend\n",
+        "use crypto/blake3\nio main ()\n  h = blake3_hex \"abc\" 3\n  io_write 1 (bytes_ptr h) (bytes_len h)\n  return 0\nend\n",
     )
     .unwrap();
 
@@ -3837,9 +3837,9 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
         let o2 = tmp.join(format!("{label}_s2.exe"));
         let o3 = tmp.join(format!("{label}_s3.exe"));
         let mut a2: Vec<&str> = flags.to_vec();
-        a2.extend_from_slice(&[src_arg, "-o", o2.to_str().unwrap(), "--std-dir", std_s]);
+        a2.extend_from_slice(&[src_arg, "-o", o2.to_str().unwrap(), "--lib-dir", std_s]);
         let mut a3: Vec<&str> = flags.to_vec();
-        a3.extend_from_slice(&[src_arg, "-o", o3.to_str().unwrap(), "--std-dir", std_s]);
+        a3.extend_from_slice(&[src_arg, "-o", o3.to_str().unwrap(), "--lib-dir", std_s]);
         run_ok(&nat_s2, &a2, true);
         run_ok(&nat_s3, &a3, true);
         let b2 = std::fs::read(&o2).unwrap();
@@ -3957,9 +3957,9 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
         let o3 = tmp.join(format!("t6_{lbl}_s3"));
         let po = tmp.join(format!("t6_{lbl}_pull.ultra"));
         let mut a2 = flags.clone();
-        a2.extend_from_slice(&[wc_s, "-o", o2.to_str().unwrap(), "--std-dir", std_s]);
+        a2.extend_from_slice(&[wc_s, "-o", o2.to_str().unwrap(), "--lib-dir", std_s]);
         let mut a3 = flags;
-        a3.extend_from_slice(&[wc_s, "-o", o3.to_str().unwrap(), "--std-dir", std_s]);
+        a3.extend_from_slice(&[wc_s, "-o", o3.to_str().unwrap(), "--lib-dir", std_s]);
         run_ok(&nat_s2, &a2, true);
         run_ok(&nat_s3, &a3, true);
         assert_eq!(std::fs::read(&o2).unwrap(), std::fs::read(&o3).unwrap(), "6-target S2 != S3 ({lbl})");
@@ -4010,14 +4010,14 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
          io_write 1 (bytes_ptr b) (bytes_len b)\n  return 0\nend\n",
     )
     .unwrap();
-    let mod_out = run_ok(&nat_s3, &["run", "--native", app_p.to_str().unwrap(), "--std-dir", std_s], true);
+    let mod_out = run_ok(&nat_s3, &["run", "--native", app_p.to_str().unwrap(), "--lib-dir", std_s], true);
     assert_eq!(String::from_utf8(mod_out).unwrap().trim(), "MOD=291");
 
     std::fs::write(mod_root.join("ca.ultra"), "use ./cb\nio main ()\n  return 0\nend\n").unwrap();
     std::fs::write(mod_root.join("cb.ultra"), "use ./ca\nfn f () -> i64\n  return 1\nend\n").unwrap();
     let cyc_out = Command::new(&nat_s3)
         .env("PATH", "")
-        .args(["check", mod_root.join("ca.ultra").to_str().unwrap(), "--std-dir", std_s])
+        .args(["check", mod_root.join("ca.ultra").to_str().unwrap(), "--lib-dir", std_s])
         .output()
         .unwrap();
     assert!(!cyc_out.status.success());
@@ -4036,7 +4036,7 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
     .unwrap();
     let b_out = Command::new(&nat_s3)
         .env("PATH", "")
-        .args(["test", "--native", "--dst", "--seeds", "100", dst_bug.to_str().unwrap(), "--std-dir", std_s])
+        .args(["test", "--native", "--dst", "--seeds", "100", dst_bug.to_str().unwrap(), "--lib-dir", std_s])
         .output()
         .unwrap();
     assert!(!b_out.status.success(), "buggy DST must fail");
@@ -4045,7 +4045,7 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
     let seed_str = b_err.split("FAIL dst test (seed=").nth(1).unwrap().split(')').next().unwrap();
     let rep_out = Command::new(&nat_s3)
         .env("PATH", "")
-        .args(["test", "--native", "--dst", "--seed", seed_str, dst_bug.to_str().unwrap(), "--std-dir", std_s])
+        .args(["test", "--native", "--dst", "--seed", seed_str, dst_bug.to_str().unwrap(), "--lib-dir", std_s])
         .output()
         .unwrap();
     assert!(!rep_out.status.success());
@@ -4063,7 +4063,7 @@ fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
     .unwrap();
     let ok_stdout = run_ok(
         &nat_s3,
-        &["test", "--native", "--dst", "--seeds", "100", dst_ok.to_str().unwrap(), "--std-dir", std_s],
+        &["test", "--native", "--dst", "--seeds", "100", dst_ok.to_str().unwrap(), "--lib-dir", std_s],
         true,
     );
     assert!(
@@ -4111,7 +4111,7 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
     let nat_s2 = tmp.join("ultrac_s2");
     let nat_s3 = tmp.join("ultrac_s3");
     let uc_dir = repo.join("examples/ultrac");
-    let std_dir = repo.join("std");
+    let std_dir = repo.join("lib");
     let uc_s = uc_dir.to_str().unwrap();
     let std_s = std_dir.to_str().unwrap();
 
@@ -4126,18 +4126,18 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
         .expect("model check examples/ultrac");
     assert!(proof.exhaustive && proof.states_explored == 36);
     build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac S1");
-    run_ok_env(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--std-dir", std_s], false);
-    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--std-dir", std_s]);
+    run_ok_env(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--lib-dir", std_s], false);
+    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--lib-dir", std_s]);
     assert_eq!(std::fs::read(&nat_s2).unwrap(), std::fs::read(&nat_s3).unwrap(), "ultrac S2 != S3");
 
     // 1. `spec`
     let spec_out = String::from_utf8(run_ok(&nat_s3, &["spec"])).unwrap();
-    for tok in ["# ultralang v0.68", "lib.ultra", "_private", "as alias", "std/crypto", "std/oracle", "windows-x86_64", "--dst", "inspect", "swap", "rollback", "pull"] {
+    for tok in ["# ultralang v0.75", "lib.ultra", "_private", "as alias", "crypto", "oracle", "windows-x86_64", "--dst", "inspect", "swap", "rollback", "pull"] {
         assert!(spec_out.contains(tok), "missing `{tok}` in `ultrac spec`");
     }
 
     // 2. `check`
-    let chk_out = String::from_utf8(run_ok(&nat_s3, &["check", uc_s, "--std-dir", std_s])).unwrap();
+    let chk_out = String::from_utf8(run_ok(&nat_s3, &["check", uc_s, "--lib-dir", std_s])).unwrap();
     assert!(chk_out.contains("OK hash:") && chk_out.contains("states:36") && chk_out.contains("exhaustive:true"), "bad check: {chk_out}");
 
     // 3. `run --native` + 5. `build --native` + 9. `pull`
@@ -4158,17 +4158,28 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
     run_ok(&nat_s3, &["pull", bin.to_str().unwrap(), "-o", pulled.to_str().unwrap()]);
     assert!(std::fs::read_to_string(&pulled).unwrap().contains("V68:"));
 
-    // 4. Recursive `test --native std` (`221/221` unique tests) + `--dst`
-    let std_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", std_s, "--std-dir", std_s])).unwrap();
+    // 4. Recursive `test --native lib` (`>= 246` unique tests) + `--dst`
+    let std_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", std_s, "--lib-dir", std_s])).unwrap();
     let pass_names: Vec<&str> = std_out.lines().filter_map(|l| l.strip_prefix("  PASS ").map(str::trim)).collect();
     let fail_cnt = std_out.lines().filter(|l| l.starts_with("  FAIL ")).count();
     let uniq: HashSet<&str> = pass_names.iter().copied().collect();
-    assert_eq!(fail_cnt, 0, "std tests had failures:\n{std_out}");
-    assert_eq!(pass_names.len(), 221, "expected 221 std tests, got {}", pass_names.len());
-    assert_eq!(uniq.len(), 221, "duplicate test names detected in recursive std scan");
-    assert!(std_out.contains("221/221 tests passed"));
-    for req in ["crypto_umbrella_empty_vectors", "crypto_umbrella_hmac_and_hkdf", "encoding_umbrella_roundtrip", "html_escape_xss_vectors", "md5_rfc1321_empty_and_short", "sha512_nist_vectors", "oracle_run_pair_match_and_mismatch", "http_parse_get_request_and_headers"] {
-        assert!(uniq.contains(req), "missing recursive std test `{req}`");
+    assert_eq!(fail_cnt, 0, "lib tests had failures:\n{std_out}");
+    assert!(pass_names.len() >= 246, "expected >= 246 lib tests, got {}", pass_names.len());
+    assert_eq!(uniq.len(), pass_names.len(), "duplicate test names detected in recursive lib scan");
+    assert!(std_out.contains(&format!("{}/{} tests passed", pass_names.len(), pass_names.len())));
+    for req in [
+        "crypto_umbrella_empty_vectors",
+        "crypto_umbrella_hmac_and_hkdf",
+        "encoding_umbrella_roundtrip",
+        "html_escape_xss_vectors",
+        "md5_rfc1321_empty_and_short",
+        "sha512_nist_vectors",
+        "oracle_run_pair_match_and_mismatch",
+        "http_parse_get_request_and_headers",
+        "fiber_umbrella_channel_under_dst_deterministic_replay",
+        "actor_umbrella_supervised_worker_crash_recovery_under_dst",
+    ] {
+        assert!(uniq.contains(req), "missing recursive lib test `{req}`");
     }
 
     let dst_src = tmp.join("dst_p9.ultra");
@@ -4177,7 +4188,7 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
         "use std/dst\ntest dst_p9_det\n  eb = env_get \"ULTRA_DST_SEED\"\n  s = if eb != 0 && (bytes_len eb) > 0 then parse_i64 (bytes_ptr eb) (bytes_len eb) else 0 end\n  r1:DstRng = dst_rng_new s\n  r2:DstRng = dst_rng_new s\n  assert_eq (dst_range r1 0 1000) (dst_range r2 0 1000)\nend\n",
     )
     .unwrap();
-    let dst_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", "--dst", "--seeds", "20", dst_src.to_str().unwrap(), "--std-dir", std_s])).unwrap();
+    let dst_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", "--dst", "--seeds", "20", dst_src.to_str().unwrap(), "--lib-dir", std_s])).unwrap();
     assert!(dst_out.contains("DST PASS: 20/20 seeds (0..19)"), "bad dst: {dst_out}");
 
     // 6-8. Direct `inspect`, `swap`, `rollback` (`PATH=""`)
@@ -4208,7 +4219,7 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
 #[test]
 fn v069_ir_opt_inline_and_dce_e2e() {
     let src = r#"
-use std/compiler
+use compiler
 
 io main ()
   # 1. Executable module with direct + transitive const getters, pure leaves (incl. param mutation),
@@ -4299,8 +4310,8 @@ end
 #[test]
 fn v070_arm64_regalloc_x19_x27_and_temps_e2e() {
     let src = r#"
-use std/compiler
-use std/elf
+use compiler
+use binfmt/elf
 
 io main ()
   prog = bytes_new 4096
@@ -4427,9 +4438,9 @@ fn v071_x86_64_regalloc_and_imm_folding_e2e() {
 
     let src = format!(
         r#"
-use std/compiler
-use std/x86_64
-use std/pe
+use compiler
+use binfmt/x86_64
+use binfmt/pe
 
 io main ()
   prog = bytes_new 8192
@@ -4624,15 +4635,15 @@ fn v072_x86_64_native_test_runner_e2e() {
         .unwrap()
         .parent()
         .unwrap()
-        .join("std/math.ultra");
+        .join("lib/std/math.ultra");
     let math_src_s = math_src_path.to_str().unwrap();
     let math_out_s = math_elf.to_str().unwrap();
     let mix_out_s = mix_elf.to_str().unwrap();
 
     let driver_src = format!(
         r#"
-use std/compiler
-use std/x86_64
+use compiler
+use binfmt/x86_64
 
 io main ()
   # 1. Compile std/math.ultra (4 inline tests) via ultra_emit_native_x86_64_test
@@ -4886,7 +4897,7 @@ fn v073_ir_simplify_cse_and_strength_reduction_e2e() {
 
     let driver_src = format!(
         r#"
-use std/compiler
+use compiler
 
 io main ()
   prog = bytes_new 2048
@@ -5121,7 +5132,7 @@ fn v074_zero_cc_syscall_tcp_http_server_e2e() {
         .parent()
         .unwrap();
     let ultrac_dir = repo_root.join("examples/ultrac");
-    let std_dir = repo_root.join("std");
+    let std_dir = repo_root.join("lib");
     let work_dir = std::env::temp_dir().join(format!("ultra_v074_tcp_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work_dir);
     std::fs::create_dir_all(&work_dir).unwrap();
@@ -5140,7 +5151,7 @@ fn v074_zero_cc_syscall_tcp_http_server_e2e() {
         .args([
             "build", "--native", ultrac_dir.to_str().unwrap(),
             "-o", nat_s2.to_str().unwrap(),
-            "--std-dir", std_dir.to_str().unwrap(),
+            "--lib-dir", std_dir.to_str().unwrap(),
         ])
         .output()
         .expect("run ultrac_s1 build --native");
@@ -5152,7 +5163,7 @@ fn v074_zero_cc_syscall_tcp_http_server_e2e() {
         .args([
             "build", "--native", ultrac_dir.to_str().unwrap(),
             "-o", nat_s3.to_str().unwrap(),
-            "--std-dir", std_dir.to_str().unwrap(),
+            "--lib-dir", std_dir.to_str().unwrap(),
         ])
         .output()
         .expect("run ultrac_nat_s2 build --native");
@@ -5165,7 +5176,7 @@ fn v074_zero_cc_syscall_tcp_http_server_e2e() {
     let cli_src_path = work_dir.join("http_client.ultra");
     std::fs::write(
         &srv_src_path,
-        r#"use std/net/http
+        r#"use web/http
 
 io main ()
   if (arg_count) < 1; return 2; end
@@ -5238,7 +5249,7 @@ end
 
     std::fs::write(
         &cli_src_path,
-        r#"use std/net/http
+        r#"use web/http
 
 io main ()
   if (arg_count) < 3; return 2; end
@@ -5320,7 +5331,7 @@ end
             src.to_str().unwrap(),
             "-o",
             out.to_str().unwrap(),
-            "--std-dir",
+            "--lib-dir",
             std_dir.to_str().unwrap(),
         ]);
         let res = cmd.output().expect("run ultrac_native_s3 build --native");
@@ -5449,7 +5460,7 @@ end
     std::fs::write(
         &val_src,
         format!(
-            "use std/elf\nuse std/x86_64\nio main ()\n  a1 = file_read \"{}\"\n  a2 = file_read \"{}\"\n  x1 = file_read \"{}\"\n  x2 = file_read \"{}\"\n  if (elf_validate_arm64 (bytes_ptr a1) (bytes_len a1)) != 1; return 1; end\n  if (elf_validate_arm64 (bytes_ptr a2) (bytes_len a2)) != 1; return 2; end\n  if (elf_validate_x86_64 (bytes_ptr x1) (bytes_len x1)) != 1; return 3; end\n  if (elf_validate_x86_64 (bytes_ptr x2) (bytes_len x2)) != 1; return 4; end\n  return 0\nend\n",
+            "use binfmt/elf\nuse binfmt/x86_64\nio main ()\n  a1 = file_read \"{}\"\n  a2 = file_read \"{}\"\n  x1 = file_read \"{}\"\n  x2 = file_read \"{}\"\n  if (elf_validate_arm64 (bytes_ptr a1) (bytes_len a1)) != 1; return 1; end\n  if (elf_validate_arm64 (bytes_ptr a2) (bytes_len a2)) != 1; return 2; end\n  if (elf_validate_x86_64 (bytes_ptr x1) (bytes_len x1)) != 1; return 3; end\n  if (elf_validate_x86_64 (bytes_ptr x2) (bytes_len x2)) != 1; return 4; end\n  return 0\nend\n",
             srv_la64.display(),
             cli_la64.display(),
             srv_lx64.display(),

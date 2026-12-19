@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 
-const HTTP_STD_SRC: &str = include_str!("../../../std/http.ultra");
+const HTTP_STD_SRC: &str = include_str!("../../../lib/web/http/lib.ultra");
 
 fn unique_tmp(label: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now()
@@ -18,8 +18,7 @@ fn unique_tmp(label: &str) -> PathBuf {
 fn build_http_aot_helper(work_dir: &std::path::Path) -> PathBuf {
     let helper_exe = work_dir.join("ultra_http_cli");
 
-    let driver_src = format!(
-        r#"{HTTP_STD_SRC}
+    let driver_src = r#"use web/http
 
 io __e2e_read_u32_le (ptr, off)
   b0 = ptr_read_u8 ptr off
@@ -358,10 +357,9 @@ io main ()
   end
   rc = __e2e_run_batch (arg_ptr 1) (arg_len 1) (arg_ptr 2) (arg_len 2)
   exit rc
-"#
-    );
+"#;
 
-    let driver_parsed = ultra_ir::parse_module(&driver_src).expect("parse AOT http helper");
+    let driver_parsed = ultra_ir::parse_module(driver_src).expect("parse AOT http helper");
     assert!(
         driver_parsed.externs.is_empty(),
         "AOT http helper must remain ext:0"
@@ -375,7 +373,11 @@ io main ()
 fn std_http_differential_vs_python_and_anti_smuggling() {
     // 0. Verify standalone `std/http.ultra` is 100% pure UltraLang (`ext:0`),
     //    has >= 12 inline tests, and passes full static checking.
-    let parsed = ultra_ir::parse_module(HTTP_STD_SRC).expect("parse std/http.ultra");
+    let parsed = ultra_ir::parse_module_from_path(
+        HTTP_STD_SRC,
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib/web/http/lib.ultra"),
+    )
+    .expect("parse lib/web/http/lib.ultra");
     assert!(
         parsed.externs.is_empty(),
         "std/http.ultra must remain 100% pure UltraLang (ext:0)"

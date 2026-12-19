@@ -14,10 +14,10 @@ This document is the complete technical guide for **AI coding agents** working i
   cargo gc test
   cargo gc clippy --all-targets -- -D warnings
   ```
-- **Architecture decisions:** record consequential design decisions as numbered RFDs in `docs/rfds/RFD####-title.md` (`RFD0001`–`RFD0005`).
+- **Architecture decisions:** record consequential design decisions as numbered RFDs in `docs/rfds/RFD####-title.md` (`RFD0001`–`RFD0006`).
 - **Crate hygiene:** keep library crates thin and focused; keep deployable binaries/CLIs as thin shims over library crates.
 - **Executable validation:** keep all validation evidence executable (unit tests, differential torture suites, property tests, fuzzers, and scripted eval harnesses).
-- **Zero-C-runtime discipline (since `v0.35`):** keep the OS kernel runtime (`STATIC_RT_C`) frozen and minimal. Implement higher-level codecs, parsers, verification, and tooling in pure-UltraLang `std/` (`ext:0`).
+- **Zero-C-runtime discipline (since `v0.35`):** keep the OS kernel runtime (`STATIC_RT_C`) frozen and minimal. Implement higher-level codecs, parsers, verification, concurrency, and tooling in pure-UltraLang `./lib/` (`ext:0`).
 
 ### Fast Agent Workflow (`ultra` & Self-Hosted `ultrac`)
 Always inspect the compact grammar/builtin spec before writing `.ultra` code:
@@ -31,8 +31,8 @@ Always inspect the compact grammar/builtin spec before writing `.ultra` code:
 ./target/release/ultra check --against <pid|sock> <file>
 
 # 3. Run inline `test` blocks (JIT or native Cranelift AOT)
-./target/release/ultra test std/
-./target/release/ultra test --aot std/
+./target/release/ultra test lib/
+./target/release/ultra test --aot lib/
 ./target/release/ultra test <path> --filter <pat>
 
 # 4. Run programs, pure fns, benchmarks, or JSON state-machine REPL
@@ -59,8 +59,8 @@ Always inspect the compact grammar/builtin spec before writing `.ultra` code:
 
 ```sh
 ultrac spec                                               # Self-hosted compact agent spec (zero Rust)
-ultrac check <file|dir>                                   # Self-hosted COI BFS verifier (`std/checker`)
-ultrac test --native std                                  # Recursive native zero-`cc` runner (all 221/221 `std/` tests in ~558–605 ms!)
+ultrac check <file|dir>                                   # Self-hosted COI BFS verifier (`lib/std/checker`)
+ultrac test --native lib                                  # Recursive native zero-`cc` runner (all 246/246 `lib/` tests in ~612–632 ms!)
 ultrac test --native --dst [--seeds N] [--seed S] <path>  # First-class seeded DST runner & replay
 ultrac run --native <file|dir> [-- args..]                # Compile & run natively
 ultrac build --native <file|dir> -o <out>                 # macOS ARM64 Mach-O (inline ad-hoc codesign)
@@ -88,16 +88,16 @@ ultrac live init|inspect|set|swap|rollback ...            # Full `ULIV` checkpoi
 ## 2. Architecture & The 4 Core Pillars
 
 ### Workspace Layout
-- `crates/ultra-ir` — Flat SSA IR, parser, zero-ceremony hierarchical module resolver (including embedded `std/`), canonical formatter, BLAKE3 structural hashing, and binary `.ultra` codec.
+- `crates/ultra-ir` — Flat SSA IR, parser, zero-ceremony multi-library module resolver (`./lib/<pkg>/` ancestor auto-discovery, `ULTRA_LIB_PATH`, embedded `BUILTIN_LIBS` fallback, legacy `std/*` compat aliases), canonical formatter, BLAKE3 structural hashing, and binary `.ultra` codec.
 - `crates/ultra-check` — Interval/shape typechecker, handle-provenance checker, call/arity validator, and honest COI-sliced explicit-state BFS model checker.
 - `crates/ultra-jit` — Cranelift native JIT & AOT compiler (`cranelift-object` + content-addressed cached runtime), BCE/LICM/CSE/DSE/inliner/SWAR/regalloc passes.
 - `crates/ultra-rt` — Bounded state arena, C FFI, slot-indexed `io` VM, Unix-socket live hot-swap/rollback runtime.
 - `crates/ultra-cli` — Thin `ultra` CLI shim (`spec`, `check`, `test`, `run`, `build`, `inspect`, `swap`, `rollback`, `pull`).
 - `crates/ultra-web` — Web/WASM showcase integration crate.
-- `std/` — Pure-UltraLang standard library (51 zero-extern, zero-C modules including hierarchical `std/net/http/`, `std/encoding/`, `std/crypto/`, and `std/compiler/` trees, `std/html` XSS-safe HTML/SVG builder, plus `std/oracle` randomized differential testing).
+- `lib/` — Pure-UltraLang multi-library ecosystem (**8 packages**, **56 zero-extern, zero-C modules**, **`246/246`** inline tests): `lib/std/`, `lib/web/`, `lib/crypto/`, `lib/encoding/`, `lib/binfmt/`, `lib/compiler/`, `lib/fiber/`, and `lib/actor/`.
 - `eval/` — Historical double-blinded `ultralang` vs. C11 LLM eval harness and recorded JSON results.
 - `evals/` — Self-contained, reproducible LLM eval runner (`bun run evals <suite> <model>` / `bun evals/run.ts <suite> <model>`) covering `browser-llm` (5 tasks, `<= 500`-token micro-spec, live `checker.wasm` + `ultrac_compiler.wasm`) and `modules` (3 hierarchical module tasks) across local OpenAI-compatible servers, direct GGUF (`llama-server`), Cloudflare Workers AI, and `pi` providers.
-- `docs/rfds/` — Architecture Decision Records (`RFD0001` architecture, `RFD0002` wake-inbox harness, `RFD0003` Wasm/JS backends, `RFD0004` self-hosting compiler, `RFD0005` zero-toolchain bootstrap cutover).
+- `docs/rfds/` — Architecture Decision Records (`RFD0001` architecture, `RFD0002` wake-inbox harness, `RFD0003` Wasm/JS backends, `RFD0004` self-hosting compiler, `RFD0005` zero-toolchain bootstrap cutover, `RFD0006` stackless fibers & typed actors).
 - `sites/ultra.leostera.dev/` — Pure-UltraLang live showcase (`site_gen.ultra` + formally verified `app.ultra` → `app.wasm` + generic 160-LOC `boot.js`, deployed live at `https://ultra.leostera.dev`).
 
 ### The 4 Core Pillars (All 4/4 Available Both in Rust AND Self-Hosted in Pure UltraLang)
@@ -129,14 +129,14 @@ ultrac live init|inspect|set|swap|rollback ...            # Full `ULIV` checkpoi
 UltraLang's module system is designed for minimum agent token overhead (~10× fewer module tokens than Rust) with zero boilerplate:
 
 - **Directory Entry Points:**
-  - `lib.ultra` defines a library module directory (e.g., `std/lib.ultra`, `std/net/lib.ultra`, `std/net/http/lib.ultra`, `mylib/lib.ultra`); `ultra check mylib/` and `ultra test mylib/` work directly without requiring `main.ultra`.
+  - `lib.ultra` defines a library package directory (e.g., `lib/std/lib.ultra`, `lib/web/http/lib.ultra`, `lib/fiber/lib.ultra`, `lib/actor/lib.ultra`, `mylib/lib.ultra`); `ultra check mylib/` and `ultra test mylib/` work directly without requiring `main.ultra`.
   - `main.ultra` defines an executable directory entry point; multi-file directories merge additively (including additive `state SameName` declarations).
-- **Relative & Standard Library Imports (`use`):**
-  - `use std` / `use std/lib` — imports the curated standard library umbrella.
-  - `use std/<mod>` or `use std/net/http` — imports flat or hierarchical stdlib modules.
+- **Zero-Ceremony Multi-Library Discovery (`use <pkg>` / `use <pkg>/<submod>`):**
+  - Drop any `<pkg>/lib.ultra` (or `<pkg>.ultra`) inside `./lib/` or any path in `ULTRA_LIB_PATH` (or pass `--lib-dir` to `ultrac`) — **zero manifest files, zero compiler registration!**
+  - Both Rust `ultra` and zero-`cc` self-hosted `ultrac` auto-discover bare package imports (`use std`, `use web/html`, `use web/http`, `use crypto`, `use encoding`, `use binfmt`, `use compiler`, `use fiber`, `use actor`, or any user library `use custommath`) by searching: `ULTRA_LIB_PATH` -> `--lib-dir` -> ancestor `lib/` directories from importing file & CWD -> local fallback -> embedded `BUILTIN_LIBS` fallback (with legacy `std/*` compatibility aliases preserved).
   - `use ./a`, `use ./sub/mod`, `use ../shared` — relative path imports resolved from the importing file's directory; diamond imports are automatically deduplicated.
 - **Aliased Imports (`use ... as alias`):**
-  - `use std/net/http as h`, `use std/net/http/errors as e`, `use ../mylib as ml`.
+  - `use web/http as h`, `use web/http/errors as e`, `use ../mylib as ml`.
   - Access exported functions, `io`s, structs, and constants via `h.http_parse_req`, `msg:h.HttpMsg`, `e.HTTP_ERR_BAD_REQ`, `ml.combine`.
 - **0-Token File-Private Visibility (`_private`):**
   - Any symbol starting with `_` (`const _MAX`, `struct _Box`, `fn _calc`, `io _helper`) is automatically **file-private** and module-mangled.
@@ -147,68 +147,43 @@ UltraLang's module system is designed for minimum agent token overhead (~10× fe
 
 ---
 
-## 4. Complete Pure-UltraLang `std/` Module Catalog
+## 4. Complete Pure-UltraLang `./lib/` Multi-Library Catalog (8 Packages, 56 Modules, `246/246` Native Tests)
 
-All modules in `std/` are **pure UltraLang (`ext:0`, zero C runtime additions)**, embedded in `ultra-ir`, deduplicated across module graphs, and verified with inline `test` blocks (**`221/221`** tests across JIT, Cranelift `--aot`, AND recursive zero-`cc` `ultrac test --native std` in **`558–605 ms`**).
+All 8 libraries in `./lib/` are **100% pure UltraLang (`ext:0`, zero C runtime additions)**, auto-discovered from `./lib/` / `ULTRA_LIB_PATH` with embedded `BUILTIN_LIBS` fallback (and legacy `std/*` aliases), deduplicated across module graphs, and verified with inline `test` blocks (**`246/246`** tests across JIT, Cranelift `--aot`, AND recursive zero-`cc` `ultrac test --native lib` in **`612–632 ms`** with `PATH=""`).
 
-### Umbrella & Hierarchical Trees (`std/net/http/`, `std/encoding/`, `std/crypto/`, `std/compiler/`)
-| Module | Purpose & Exports |
-| --- | --- |
-| `std/lib.ultra` | Root `use std` umbrella re-exporting `math`, `str`, `bytes`, `fmt`, `parse`, `sort`, `utf8`, `base64`, `blake3`, `csv`, `glob`, `net` |
-| `std/net/lib.ultra` | `use std/net` networking umbrella (`use ./http`) |
-| `std/net/http/lib.ultra` | `use std/net/http` hierarchical RFC 9110/9112 HTTP/1.1 package (`errors`, `url`, `chunked`, `parser`) |
-| `std/net/http/errors.ultra` | `HTTP_OK`, `HTTP_ERR_BAD_REQ`, `HTTP_MAX_HEADERS`, error constants |
-| `std/net/http/url.ultra` | RFC 3986 `url_encode`, `url_decode`, `url_query_get` |
-| `std/net/http/chunked.ultra` | Strict RFC 9112 `http_decode_chunked` transfer-encoding decoder |
-| `std/net/http/parser.ultra` | Zero-copy `HttpMsg` struct, `http_msg_new`/`reset`, `http_parse_req`/`resp`, header accessors, anti-smuggling & CRLF-guarded writer |
-| `std/encoding/lib.ultra` | `use std/encoding` hierarchical RFC 4648 binary-to-text encoding umbrella (`hex`, `base64`) |
-| `std/encoding/hex.ultra` | RFC 4648 Base16 lowercase/uppercase encode & strict decode (`hex_encode`, `hex_encode_upper`, `hex_decode`) |
-| `std/encoding/base64.ultra` | RFC 4648 Standard Base64 + URL-safe Base64URL (`b64_encode`, `b64_decode`, `b64url_encode`, `b64url_decode`) |
-| `std/crypto/lib.ultra` | `use std/crypto` pure-UltraLang cryptographic hash & MAC/KDF umbrella (`md5`, `sha1`, `sha256`, `sha512`, `hmac`) — zero collisions with `std/blake3` & `std/macho` |
-| `std/crypto/md5.ultra` | RFC 1321 MD5 (`md5_raw`, `md5_push_hex`, `md5_hex`, `md5_bytes_hex`) |
-| `std/crypto/sha1.ultra` | FIPS 180-4 SHA-1 (`sha1_bits_hex`, `sha1_raw`, `sha1_hex`, `sha1_bytes_hex`) |
-| `std/crypto/sha256.ultra` | FIPS 180-4 SHA-224 & SHA-256 (`sha256_family_bits_hex`, `sha224_raw`/`hex`/`bytes_hex`, `crypto_sha256_raw`/`hex`/`bytes_hex`) |
-| `std/crypto/sha512.ultra` | FIPS 180-4 SHA-384, SHA-512, SHA-512/224 & SHA-512/256 (`sha512_family_bits_hex`, `sha384_*`, `sha512_*`, `sha512_224_hex`, `sha512_256_hex`) |
-| `std/crypto/hmac.ultra` | RFC 2104/4231 HMAC-SHA256/512 (`hmac_sha256`, `hmac_sha256_hex`, `hmac_sha512`, `hmac_sha512_hex`), constant-time `ct_eq`, and RFC 5869 HKDF-SHA256 (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hkdf_sha256`) |
-| `std/compiler/lib.ultra` | `use std/compiler` modular self-hosting compiler umbrella (`ir`, `c99`, `arm64`, `x86_64`, `wasm`), re-exported by 1-line `std/ultra.ultra` |
-| `std/compiler/ir.ultra` | Core `UltraEnv` IR, lexer, parser, IR optimizer (`__u_opt_inline` + `__u_opt_simplify` + `ultra_opt_dce`), canonical formatter, BLAKE3 hasher, live bytecode VM, hot-swap/rollback (`4,911` LOC) |
-| `std/compiler/c99.ultra` | Self-hosted C99 AOT emitter & test runner backend (`775` LOC) |
-| `std/compiler/arm64.ultra` | Zero-`cc` native ARM64 multi-tier register-allocated backend: macOS Mach-O + Linux static ELF64 (`7,135` LOC) |
-| `std/compiler/x86_64.ultra` | Zero-`cc` native x86-64 multi-tier register-allocated + CISC mem/imm-folding backend: Linux static ELF64 + Windows PE32+ `.exe` (`7,065` LOC) |
-| `std/compiler/wasm.ultra` | Zero-`cc` stackified, local-compacted WebAssembly 1.0 & WASI Preview 1 backend (`7,649` LOC) |
+### 8-Package Summary (`./lib/<pkg>/`)
+| Package | Files | Inline Tests | Verification / COI | Submodules & Purpose |
+| --- | --- | --- | --- | --- |
+| **`lib/std/`** | 18 | **123** | `ext:0`, `exhaustive:true` | Core standard library umbrella (`lib`, `math`, `str`, `bytes`, `fmt`, `parse`, `sort`, `utf8`, `glob`, `csv`, `json`, `regex`, `float64`, `dst`, `oracle`, `checker`, `live`, `pull`) |
+| **`lib/web/`** | 7 | **20** | `ext:0`, `exhaustive:true` | Web umbrella (`lib`, `html` XSS-safe HTML/SVG/CSS builder, `http/{lib,errors,url,chunked,parser}` RFC 9110/9112 anti-smuggling HTTP/1.1) |
+| **`lib/crypto/`** | 7 | **14** | `ext:0`, `exhaustive:true` | Pure-UltraLang crypto umbrella (`lib`, `blake3`, `md5`, `sha1`, `sha256`, `sha512`, `hmac` + `ct_eq` + HKDF-SHA256) |
+| **`lib/encoding/`** | 4 | **22** | `ext:0`, `exhaustive:true` | Codecs & compression (`lib`, `base64` Std+URL, `hex` Base16, `zlib` DEFLATE/GZIP/ZLIB/CRC32/Adler32) |
+| **`lib/binfmt/`** | 7 | **42** | `ext:0`, `exhaustive:true` | ISA encoders & binary containers (`lib`, `arm64`, `x86_64`, `elf`, `macho`, `pe`, `wasm`) |
+| **`lib/compiler/`** | 6 | **0** *(tested via `ultrac` bootstrap)* | `ext:0`, `exhaustive:true` | Modular Stage-2/3 self-hosting compiler (`lib`, `ir`, `c99`, `arm64`, `x86_64`, `wasm`) |
+| **`lib/fiber/`** | 3 | **11** | `ext:0`, `exhaustive:true` | RFD0006 stackless fiber scheduler & DST (`lib`, `sched`: frame ABI/`FiberSched`/`FiberChan`; `dst`: `FiberDst` SplitMix64 + virtual clock + trace digest + ddmin interleaving shrinker) |
+| **`lib/actor/`** | 4 | **14** | `ext:0`, **`118` COI states, `exhaustive:true`** | Bounded typed Actor Runtime & Erlang/OTP supervision (`lib`, `mailbox`: zero-alloc ring-buffer `ActorMailbox`; `actor`: `ActorSystem` + COI-verified `ActorLifecycle`; `supervise`: `SUP_ONE_FOR_ONE`/`ALL`/`REST_FOR_ONE` + window escalation) |
+| **Total** | **56** | **246/246** | **8/8 `ext:0`, `exhaustive:true`** | **Zero C runtime additions, zero external deps, zero manifest registration** |
 
-### All 29 Flat Pure-UltraLang Modules (`use std/<mod>`)
-| Category | Module | Key APIs & Verification |
+### Detailed Module Reference (`use <pkg>/<submod>`)
+| Package | Module | Key APIs & Verification |
 | --- | --- | --- |
-| **Text & Core** | `std/str` | `str_lower_in_place`, `str_upper_in_place`, `str_starts_with`, `str_ends_with`, `str_trim_start`, `str_trim_len` |
-| | `std/math` | `abs_i64`, `clamp_i64`, `min_i64`, `max_i64` |
+| **`std`** | `std/lib` | Root `use std` umbrella re-exporting `math`, `str`, `bytes`, `fmt`, `parse`, `sort`, `utf8`, `csv`, `glob` |
+| | `std/str`, `std/math`, `std/bytes`, `std/fmt`, `std/parse`, `std/sort`, `std/glob`, `std/utf8`, `std/csv` | Core text/numeric/slice/UTF-8 (`2.52 GB/s` AOT)/CSV/POSIX glob utilities |
 | | `std/float64` | Pure-UltraLang IEEE-754 software binary64 (`f64_from_i64`/`to_i64`/`add`/`sub`/`mul`/`div`/`mod`/`sqrt`/`exp`/`log`/`sin`/`cos`/`atan2`/`pow`/`parse`/`fmt`/`fmt_spec`/`fmt_awk`, differential-verified vs Python IEEE-754) |
-| | `std/bytes` | `bytes_eq`, `bytes_index_u8`, `bytes_count_u8`, `bytes_reverse_in_place`, `bytes_slice_copy` |
-| | `std/fmt` | `fmt_push_repeat`, `fmt_push_hex_u64`, `fmt_push_pad_i64` |
-| | `std/parse` | `is_ascii_digit`, `is_ascii_alpha`, `is_ascii_alnum`, `is_ascii_space`, `parse_hex_u64`, `parse_u64_strict` |
-| | `std/sort` | `vec_is_sorted`, `vec_binary_search`, `vec_dedup_in_place` |
-| | `std/glob` | Iterative O(N×M) POSIX `glob_match` (`*`, `?`, `[a-z]`, `[!...]`, `\`) |
-| **Codecs & Web** | `std/utf8` | Full RFC 3629 `utf8_char_count`, `utf8_is_valid` (`2.52 GB/s` ASCII / `1.75 GB/s` multibyte in AOT) |
-| | `std/base64` | Branchless LUT RFC 4648 `base64_encode` (`1.37 GiB/s`), `base64_decode` (`1.27 GiB/s`), `217/217` parity |
-| | `std/csv` | RFC 4180 `csv_write_field`, `csv_next_field` |
 | | `std/json` | Iterative O(1)-stack RFC 8259 `json_is_valid`, zero-copy `JsonDoc` DOM/query & writer (`104/104` vs `serde_json`) |
-| | `std/zlib` | Pure-UltraLang RFC 1951 DEFLATE (stored/fixed/dynamic Huffman) + RFC 1952 GZIP + RFC 1950 ZLIB + CRC-32 + Adler-32 (`72/72` + `18/18` vs Python `zlib`, 22/22 tamper rejections) |
 | | `std/regex` | Linear-time ReDoS-proof Thompson NFA / lock-step `O(N*M)` PikeVM w/ 9 captures (`159/159` vs Python `re`; 5 ReDoS bombs in `<0.5 ms` total) |
-| | `std/http` | Zero-copy RFC 9110/9112 HTTP/1.1 parser, chunked decoder, URL codec & serializer (`132/132` vs Python `http.client`/`urllib.parse`, `47/47` smuggling attacks rejected) |
-| | `std/html` | Zero-alloc XSS-safe HTML/SVG/CSS builder (`html_escape`, `html_attr`/`_s`, `html_open`/`close`/`void`/`text_el`, `html_doc`; 8/8 inline tests, `ext:0`, powers `sites/ultra.leostera.dev`) |
-| **Verification** | `std/checker` | Full relational COI BFS model checker (`tbl`/`rel`/`queue`/`fn`/all invariants, shortest counterexample traces, exact `34/34` = `27,931/27,931` parity with Rust `ultra-check`) |
+| | `std/checker` | Full relational COI BFS model checker (`tbl`/`rel`/`queue`/`fn`/all invariants, shortest counterexample traces, exact `34/34` = `27,931/27,931` parity with Rust `ultra-check`) |
 | | `std/dst` | FoundationDB/TigerBeetle-style deterministic PRNG, virtual clock/min-heap, network partition/drop/crash & disk crash/torn/bit-rot simulator, FNV-1a replay digest, delta-debug shrinker (`24 -> 2` steps, `1,000/1,000` seeds) |
-| | `std/oracle` | Pure-UltraLang randomized differential CLI oracle framework on `std/dst` (`oracle_seed_from_env`, `oracle_trials_from_env`, `oracle_sh_quote`, `oracle_temp_path`, `oracle_gen_text`/`pattern`/`mutate_lines`, `oracle_run_pair`, `oracle_first_diff`, `oracle_format_mismatch`/`summary`, `oracle_emit_summary`; 9/9 inline tests; drives **`3,300+` randomized trials** across **11/11** `examples/*/tests/oracle.ultra` CLIs: 10 POSIX drop-ins + `ultrajq` vs `jq`) |
-| **Live & Pull** | `std/live` | Epoch-tracked schema compatibility checker, atomic `live_swap`, O(1) 16-epoch `live_rollback`, `live_inspect_json`, BLAKE3-verified `ULIV` checkpoints |
-| | `std/pull` | BLAKE3-verified `UPUL` source capsule pack/append/extract (preserving Mach-O `codesign -v`) + host `ULTR` IR extraction + 1-bit tamper rejection |
-| **Crypto & Targets** | `std/blake3` | Spec-compliant pure-UltraLang BLAKE3 Merkle-tree hash (`blake3_hash`, `blake3_hex`, `blake3_bytes_hex`, bit-for-bit parity vs Rust `blake3::hash`) |
-| | `std/arm64` | Pure-UltraLang AArch64 machine-code encoder + optimizer |
-| | `std/x86_64` | Pure-UltraLang AMD64 machine-code encoder (REX/ModRM/SIB/RIP/Jcc/CMOV/syscalls) + static Linux x86-64 ELF64 builder & verifier (`llvm-mc` 0 errors) |
-| | `std/wasm` | Pure-UltraLang WebAssembly 1.0 binary encoder (ULEB/SLEB, `IMPORT`, all sections, `wasm_mod_*`, `wasm_validate_basic`) |
-| | `std/macho` | Pure-UltraLang FIPS 180-4 SHA-256 + ARM64 Mach-O 64-bit executable + inline ad-hoc `LC_CODE_SIGNATURE` emitter |
-| | `std/elf` | Pure-UltraLang static Linux AArch64 (`EM_AARCH64`) ELF64 executable builder, `svc #0` syscalls & structural verifier |
-| | `std/pe` | Pure-UltraLang Windows x86-64 PE32+ `.exe` + `kernel32.dll` IAT builder & structural validator (`object::PeFile64` + `llvm-mc` + `llvm-readobj` + x64 step-emulator verified) |
-| **Compiler** | `std/ultra` | 1-line compatibility re-export (`use std/compiler`) of the modular 6-file `std/compiler/` Stage-2/Stage-3 self-hosting compiler (lexer, parser, canonical formatter, BLAKE3 IR hasher, live reflective VM, C99 emitter, and 6 zero-`cc` native targets) |
+| | `std/oracle` | Pure-UltraLang randomized differential CLI oracle framework on `std/dst` (9/9 inline tests; drives **`3,300+` randomized trials** across **11/11** `examples/*/tests/oracle.ultra` CLIs) |
+| | `std/live`, `std/pull` | Epoch-tracked schema compatibility checker, atomic `live_swap`, O(1) 16-epoch `live_rollback`, `live_inspect_json`, BLAKE3 `ULIV` checkpoints & `UPUL`/`ULTR` signed source capsules |
+| **`web`** | `web/html` | Zero-alloc XSS-safe HTML/SVG/CSS builder (`html_escape`, `html_attr`/`_s`, `html_open`/`close`/`void`/`text_el`, `html_doc`; 8/8 inline tests, powers `sites/ultra.leostera.dev`) |
+| | `web/http/{lib,errors,url,chunked,parser}` | Zero-copy RFC 9110/9112 HTTP/1.1 parser, chunked decoder, RFC 3986 URL codec & serializer (`132/132` vs Python `http.client`/`urllib.parse`, `47/47` smuggling attacks rejected) |
+| **`crypto`** | `crypto/{lib,blake3,md5,sha1,sha256,sha512,hmac}` | Pure-UltraLang BLAKE3 Merkle-tree hash, RFC 1321 MD5, FIPS 180-4 SHA-1/224/256/384/512/512-224/512-256, RFC 2104/4231 HMAC-SHA256/512, constant-time `ct_eq`, and RFC 5869 HKDF-SHA256 (`733/733` Python differential checks) |
+| **`encoding`** | `encoding/{lib,base64,hex,zlib}` | Branchless LUT RFC 4648 Standard Base64 (`1.37 GiB/s`) + Base64URL + Base16 Hex + pure-UltraLang RFC 1951 DEFLATE / RFC 1952 GZIP / RFC 1950 ZLIB / CRC-32 / Adler-32 |
+| **`binfmt`** | `binfmt/{lib,arm64,x86_64,elf,macho,pe,wasm}` | Pure-UltraLang AArch64 & AMD64 machine-code encoders, macOS ARM64 Mach-O + inline `LC_CODE_SIGNATURE`, Linux AArch64/x86-64 static ELF64, Windows x86-64 PE32+ `.exe` + `kernel32.dll` IAT, and WebAssembly 1.0 binary encoder |
+| **`compiler`** | `compiler/{lib,ir,c99,arm64,x86_64,wasm}` | Modular 6-file Stage-2/Stage-3 self-hosting compiler (lexer, parser, IR optimizer `__u_opt_inline` + `__u_opt_simplify` + `ultra_opt_dce`, canonical formatter, BLAKE3 hasher, live bytecode VM, C99 emitter, and 6 zero-`cc` native targets) |
+| **`fiber`** | `fiber/{lib,sched,dst}` | RFD0006 cooperative stackless fiber frame ABI (`40+8*K` B), `FiberSched` ready ring-buffer + timer min-heap + fd wait tables, bounded MPSC/SPSC `FiberChan`, and `FiberDst` adversarial interleaving scheduler + FNV-1a trace digest + ddmin shrinker (`11/11` inline tests) |
+| **`actor`** | `actor/{lib,mailbox,actor,supervise}` | Bounded 5-word ring-buffer `ActorMailbox` with explicit backpressure & wake-on-send, `ActorSystem` (`asys_spawn`/`send`/`call`/`reply`/`recv`/`stop`) + Spock-verified `state ActorLifecycle` (**`118` COI states, `exhaustive:true`**, 8 `tx`, 9 `inv`), and Erlang/OTP `Supervisor` (`SUP_ONE_FOR_ONE`, `SUP_ONE_FOR_ALL`, `SUP_REST_FOR_ONE`, sliding-window restart budget & escalation; `14/14` inline tests) |
 
 ---
 
@@ -256,7 +231,7 @@ UltraLang never fakes proofs or hides bounds. As of `v0.64`, **ALL 5/5 Firecrack
 
 ---
 
-## 7. Empirical Discovery & Complete Release History Ledger (`v0.1` → `v0.74`)
+## 7. Empirical Discovery & Complete Release History Ledger (`v0.1` → `v0.75`)
 
 ### How UltraLang Was Discovered (`v0.1` → `v0.3`)
 `ultralang` was discovered empirically by putting real LLM agents in the loop — running double-blinded evals, live-evolving interactive apps in parallel, mining transcripts for real friction, and landing only strictly general-purpose fixes:
@@ -265,7 +240,7 @@ UltraLang never fakes proofs or hides bounds. As of `v0.64`, **ALL 5/5 Firecrack
 - **Live-evolving real software:** Booted blank SDL2 windows and live-evolved `examples/galaga` (3 parallel agents), `examples/doomlike`, and `examples/harness` (4 parallel agents, [RFD0002](docs/rfds/RFD0002-harness-wake-inbox.md)) via Unix-socket `ultra swap`/`rollback`/`inspect`/`pull` without restarting processes.
 - **`v0.3` (Multi-agent friction fixes & JIT/checker soundness):** Added multi-file merging & additive `state`, `ultra check --against <pid|sock>`, single-file `ultra swap`, named table columns, explicit non-variadic ARM64 FFI contract, inline `if`/`elif`/`while` & parenthesized sub-expressions, char/hex/first-class string literals, `buf_*`/`ptr_*`/`arg_*` ops, standalone `ultra build`, duplicate-symbol & smart diagnostic hints, 15.6× faster slot-indexed `io` VM + Cranelift `io_jit` (Levenshtein within `1.2×–1.6×` of `clang -O3 -mcpu=native` on M4 Pro; 963 GCUPS via Metal FFI), and sound `call <fn>` evaluation in `tx` (`6139dbc`, `1.55×–2.96×` faster zero-alloc BFS).
 
-### Corpus-Driven Radical Upgrades Ledger (`v0.4` → `v0.74`)
+### Corpus-Driven Radical Upgrades Ledger (`v0.4` → `v0.75`)
 
 | Version / Focus | Empirical Finding | Architectural / Language Upgrade | Measured Impact |
 | --- | --- | --- | --- |
@@ -289,3 +264,4 @@ UltraLang never fakes proofs or hides bounds. As of `v0.64`, **ALL 5/5 Firecrack
 | **`v0.72`** **Native Linux x86-64 & Linux ARM64 Zero-Toolchain `ultrac test --native` + `run --native` + `/proc/self/exe` Host Auto-Detect (Unlocking ALL 8/8 Zero-Toolchain `selfhost-only` CI Gates on BOTH `macos-latest` & `ubuntu-latest`) + 11th Pure-UltraLang Randomized Differential CLI Oracle (`examples/ultrajq/tests/oracle.ultra` vs `jq` — 5 Real Bugs Fixed!) + `v0.71`-WASM `ultra.leostera.dev` Refresh (`3bfe31d`)** | `ultrac test --native`, `run --native`, and default `build --native` hardcoded macOS ARM64 Mach-O, leaving `ubuntu-latest` `selfhost-only` CI at 6/8 (`--skip-native-test`); `ultrajq` lacked a randomized differential oracle (where randomized trees/filters/flags immediately uncovered 5 real `jq` parity bugs); `sites/ultra.leostera.dev` still served pre-stackifier WASM bundles | Added native Linux x86-64 ELF64 test runner (**`ultra_emit_native_x86_64_test` / `ultra_build_native_test_x86_64`**) with per-test assert recovery (`[r15+16/48/56]`), formatted stderr diagnostics & dead-fn DCE in **`std/compiler/x86_64.ultra`** + `v072_x86_64_native_test_runner_e2e` (`std_bootstrap_e2e` 25/25); added zero-toolchain `/proc/self/exe` ELF64 `e_machine` host auto-detect (`uc_detect_host`, works under `env -i PATH=""`) across `build`/`test`/`run --native` in **`examples/ultrac/main.ultra`** and flipped `native_test: true` for `ubuntu-latest` in **`.github/workflows/ci.yml`**; added 11th randomized differential oracle **`examples/ultrajq/tests/oracle.ultra`** (`use std/oracle`) + `oracle_dst_e2e` 11/11 and fixed **5 real `ultrajq` bugs** (multi-file `-s` slurp in `cli.ultra`, last-key-wins object dedup, stable merge sort for `sort`/`unique`, `//` + short-circuit `and`/`or` in `filter.ultra`, canonical sorted-key object compare in `json.ultra`); rebuilt live `sites/ultra.leostera.dev` WASM bundles with `v0.71` stackifier (`3bfe31d`) | **ALL 8/8 zero-toolchain `selfhost-only` parity across macOS ARM64, Linux x86-64, and Linux ARM64** (`scripts/selfhost-verify.sh` 8/8 PASS in **`5.08 s`** under `env -i PATH=""`); **11/11 pure-UltraLang randomized differential CLI oracles** (`oracle_dst_e2e` **11/11 = `220/220` CI trials** + 11/11 bit-for-bit seed-replay determinism + **5 real `ultrajq` bugs fixed**); `ultra.leostera.dev` live WASM rebuilt (`3bfe31d`: `checker.wasm` `250,475 → 236,123 B`, `site_engine.wasm` `78,010 → 75,332 B`, `-85%` locals); **`181/181` Cargo tests (`std_bootstrap_e2e` 25/25, `oracle_dst_e2e` 11/11)**, **34/34 examples (`27,931` states: 29 `exhaustive:true`, 5 honest `exhaustive:false`)**, **`test_ultrac.py` Sections 1–10N PASS** (`ultrac_native_s2 == ultrac_native_s3` `2,196,210 B` in `227.19 ms` = `78.2×` `cc`, `202/202` `std/` in `602.4 ms`), **6/6 zero-`cc` targets `S2 == S3` + `UPUL` `pull`**, **10/10 zero-`cc` drop-ins (`2,273/2,273`)**, 0 clippy warnings, **0 C runtime additions**, **0 new IR opcodes** |
 | **`v0.73`** **Self-Hosted `UltraIR` Pass 1.5 Simplifier (`__u_opt_simplify`: Const Folding, Algebraic Identities, Pow2 Strength Reduction, Versioned Copy Prop, LVN CSE & Const Branch Folding Across ALL 6 Zero-`cc` Targets) + Pure-UltraLang `std/encoding/{lib,base64,hex}` & `std/crypto/hmac` (`50` `std/` Modules, `213/213` Native `std/` Tests) + Live `12/12` GREEN Multi-OS CI & Live `https://ultra.leostera.dev` (`e2e8e85`)** | Post-inline `UltraIR` still carried redundant `OP_MOV` copies, un-folded constant expressions/branches, non-reduced power-of-2 multiplies, and duplicate intra-BB subexpressions into all 6 backends; `std/` lacked hierarchical RFC 4648 Base64URL/Hex codecs and RFC 2104/4231 HMAC-SHA256/512 + `ct_eq` + RFC 5869 HKDF-SHA256 | Added Pass 1.5 **`__u_opt_simplify`** in **`std/compiler/ir.ultra`** (pre-fusion of single-use `OP->MOV`, constant folding + `CONST_LEN`/`CONST_GET`, algebraic identities & bit-exact `MUL->SHL` pow2 strength reduction, `O(1)` versioned intra-BB copy propagation, 128-entry 2-way LVN CSE with commutative keys, constant `JZ` branch folding & dead-def compaction) benefiting **all 6 zero-`cc` targets + C99 + VM** + `v073_ir_simplify_cse_and_strength_reduction_e2e` (`std_bootstrap_e2e` 26/26); added pure-UltraLang (`ext:0`) **`std/encoding/{lib,base64,hex}.ultra`** (RFC 4648 Base64/Base64URL/Hex) & **`std/crypto/hmac.ultra`** (RFC 2104/4231 HMAC-SHA256/512, constant-time `ct_eq`, RFC 5869 HKDF-SHA256), registered in `STD_MODULES` (`crates/ultra-ir/src/parser.rs`) + `std_crypto_float64_e2e` (`5/5`, `733/733` Python differential checks) | **6-Target Optimizer BEFORE (`v0.72`) → AFTER (`v0.73`, fixed-v0.72-src / self-hosted w/ +629 LOC pass):** **`-94.7%` to `-98.0%` `OP_MOV`** (`std/checker` `rem_mov=199`, `std/json` `23`, `std/crypto/sha512` `15`); `macos-arm64` `__text` **`822,632 → 769,064 B` (`-6.51%` fixed; `790,352 B` = `-3.92%` self)**, build **`237.5 → 216.4 ms` (`-8.9%` fixed; `219.5 ms` self = `80.9×` `cc`)**; `linux-arm64` file **`2,169,468 → 2,115,900 B` (`-2.47%` fixed; `2,158,296 B` self)**, `-6.3%` build; `linux-x86_64` file **`2,343,324 → 2,254,860 B` (`-3.78%` fixed; `2,308,936 B` self)**, `llvm-mc` `202,185` insns (0 err/warn); `windows-x86_64` PE32+ **`.text` `995,232 → 906,768 B` (`-8.89%` fixed; `939,728 B` = `-5.58%` self!)**, `llvm-mc` Win64 `201,794` insns (0 err/warn/syscall), `-6.9%` build; `wasm`/`wasi` builds **`-7.0%` / `-7.1%` fixed (`-6.2%` / `-6.0%` self)**; **`50/50` `std/` (`ext:0`)** & **`213/213` inline tests** across JIT, `--aot`, AND recursive `ultrac test --native std` (**`590.6 ms`**, `PATH=""`); **live `12/12` GREEN Multi-OS CI (`runs/50530892814` on `e2e8e85`: `8/8` `selfhost-only` on BOTH `macos-latest` & `ubuntu-latest`!)** + **`https://ultra.leostera.dev` live (`e2e8e85`, 0 console errors)**; **`scripts/selfhost-verify.sh` 8/8 PASS in `4.89 s`** (`env -i PATH=""`); **`184/184` Cargo tests**, **34/34 examples (`27,931` states: 29 `exhaustive:true`, 5 honest `exhaustive:false`)**, **`test_ultrac.py` Sections 1–10N PASS** (`S2 == S3` `2,179,698 B`), **6/6 zero-`cc` targets `S2 == S3` + `UPUL` `pull`**, **10/10 zero-`cc` drop-ins (`2,273/2,273`)**, 0 clippy warnings, **0 C runtime additions**, **0 new IR opcodes** |
 | **`v0.74`** **Pure-UltraLang `https://ultra.leostera.dev` (`std/html.ultra` + `site_gen.ultra` + Formally Verified `app.ultra` → `app.wasm` + `160`-LOC Generic `boot.js`, Deleting `1,875` LOC of Bespoke JS!) + Direct-Syscall Zero-`cc`/Zero-`libc` TCP Sockets (`tcp_listen`, `tcp_accept`, `tcp_connect`, `tcp_read`, `tcp_write`, `tcp_close` Across macOS ARM64 `svc #0x80`, Linux ARM64 `svc #0` & Linux x86-64 `syscall`, `nm -u` EMPTY!)** | `sites/ultra.leostera.dev` still shipped `1,875` LOC of bespoke JS (`demos.js`, `scene3d.js`, `ultra-wasm.js`) plus hand-maintained HTML instead of compiling its UI state machine, syntax highlighting, Chaos Lab, visor physics, and static HTML directly from UltraLang; zero-`cc` native binaries emitted by `std/compiler/{arm64,x86_64}.ultra` still lacked direct-syscall TCP sockets for standalone `ext:0` network servers/clients without `libc` | Added pure-UltraLang (`ext:0`, `409` LOC, 8 inline tests) **`std/html.ultra`** XSS-safe HTML/SVG/CSS builder registered in `STD_MODULES` (`crates/ultra-ir/src/parser.rs`) + **`crates/ultra-jit/tests/std_html_e2e.rs`** (`2/2`); rewrote **`sites/ultra.leostera.dev`** in 100% pure UltraLang (`src/site_gen.ultra` `690` LOC static HTML generator, `src/app.ultra` `1,432` LOC formally verified UI state machine + interactive engine compiled zero-`cc` to `wasm/app.wasm` `151,399 B`, generic `160`-LOC `boot.js` DOM/canvas bridge, deleting `demos.js`/`scene3d.js`/`ultra-wasm.js`/`site_engine.*` — live deployed at `https://ultra.leostera.dev`); wired direct-syscall TCP networking (**`tcp_listen`**, **`tcp_accept`**, **`tcp_connect`**, **`tcp_read`**, **`tcp_write`**, **`tcp_close`**) in **`std/compiler/{ir,arm64,x86_64}.ultra`** across macOS ARM64 (`svc #0x80`), Linux ARM64 (`svc #0`), and Linux x86-64 (`syscall`) + **`v074_zero_cc_syscall_tcp_http_server_e2e`** (`std_bootstrap_e2e` 27/27) | **Pure-UltraLang Website (`https://ultra.leostera.dev`):** `sites/ultra.leostera.dev/src/app.ultra` verified **`148` states, `exhaustive:true`, `ext:0`**, `std/html.ultra` verified **`exhaustive:true`, `ext:0`** (`8/8` inline tests); **`-1,875` LOC** bespoke JS replaced by `160`-LOC generic `boot.js` + `wasm/app.wasm`; **Direct-Syscall Zero-`cc` TCP (`nm -u` EMPTY, ZERO `cc`/`libc`):** live pure-UltraLang `std/net/http` HTTP/1.1 server+client round-trips (`GET /hello`, `POST /echo`, `GET /quit`, Rust `TcpStream` interop) verified across **macOS ARM64, Linux ARM64 (`elf_validate_arm64 == 1` + Docker `alpine:3.20`), and Linux x86-64 (`elf_validate_x86_64 == 1` + `llvm-mc` 0 errors + Docker `alpine:3.20`)**; **`51/51` `std/` (`ext:0`)** & **`221/221` inline `std/` tests** across JIT, `--aot`, AND recursive zero-`cc` `ultrac test --native std` (**`558 ms`** in `selfhost-verify.sh` / **`605.3 ms`** in `test_ultrac.py`, `PATH=""`); **`scripts/selfhost-verify.sh` 8/8 PASS in `4.98 s`** (`env -i PATH=""`); **`187/187` Cargo tests** (`std_bootstrap_e2e` 27/27, `std_html_e2e` 2/2), **34/34 examples (`27,931` states: 29 `exhaustive:true`, 5 honest `exhaustive:false`)**, **`test_ultrac.py` Sections 1–10N PASS** (`S2 == S3` `2,212,722 B` in `224.62 ms` = `79.9×` `cc`), **6/6 zero-`cc` targets `S2 == S3` + `UPUL` `pull`**, **10/10 zero-`cc` drop-ins (`2,273/2,273`)**, 0 clippy warnings, **0 C runtime additions**, **0 new IR opcodes** |
+| **`v0.75`** **Full Multi-Library `./lib/` Architecture (8 Pure Packages: `std`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, PLUS Brand-New `lib/fiber/` [11/11 Tests] & `lib/actor/` [118 COI States, 14/14 Tests]!) + Zero-Ceremony `use <pkg>` / `use <pkg>/<submod>` Ancestor `./lib/` & `ULTRA_LIB_PATH` Auto-Discovery Across Both `ultra` and Self-Hosted `ultrac` + [RFD0006](docs/rfds/RFD0006-stackless-fibers-and-actors.md)** | Everything lived under a single flat `std/` namespace requiring hardcoded compiler registration for every new library; UltraLang also needed pure-UltraLang stackless fiber scheduling + deterministic interleaving DST and bounded typed actors + Erlang/OTP supervision trees ahead of `v0.76` syntax lowering | Split `std/` into **8 first-class zero-`extern` packages under `./lib/`** (`std`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, **`fiber`**, **`actor`** — **56** `.ultra` modules total) with embedded `BUILTIN_LIBS` fallback & legacy `std/*` compat aliases; added **zero-ceremony `use <pkg>` / `use <pkg>/<submod>`** auto-discovery via `ULTRA_LIB_PATH`, `--lib-dir`, and ancestor `lib/` directory walking in **BOTH** Rust `crates/ultra-ir/src/parser.rs` & self-hosted `examples/ultrac/main.ultra` (proven by `external_zero_registration_lib_discovery_ultra_and_ultrac_native_s3`, `module_graph_e2e` 6/6) + recursive `ultra test lib/`; added **`lib/fiber/{lib,sched,dst}.ultra`** (`FiberSched`, `FiberChan`, `FiberDst` + ddmin shrinker, `11/11` tests), **`lib/actor/{lib,mailbox,actor,supervise}.ultra`** (`ActorMailbox`, `ActorSystem` + COI-verified `ActorLifecycle`, Erlang/OTP `Supervisor`, `14/14` tests), and **`docs/rfds/RFD0006-stackless-fibers-and-actors.md`**; updated CI/release workflows, `scripts/selfhost-verify.sh`, `scripts/build-release-artifacts.py`, and `sites/ultra.leostera.dev` to `./lib/` | **8/8 `./lib/*/` packages verified `ext:0` & `exhaustive:true`** (`lib/actor/` **`118` COI states, `exhaustive:true`**, 8 `tx`, 9 `inv`; `sites/ultra.leostera.dev/src/app.ultra` `148` states, `exhaustive:true`); **`246/246` pure-UltraLang `lib/` inline tests PASS** across JIT (`7,141.5 ms`), Cranelift `--aot` (`30,991.7 ms`), AND recursive zero-`cc` `ultrac test --native lib` (**`612 ms`** in `selfhost-verify.sh` / **`632.3 ms`** in `test_ultrac.py`, `PATH=""`); **zero-registration external library discovery** proven end-to-end on BOTH `ultra` & `ultrac_native_s3` (`PATH=""`, `ULTRA_LIB_PATH` + ancestor `lib/`); **`scripts/selfhost-verify.sh` 8/8 PASS in `5.05 s`** (`env -i PATH=""`); **`188/188` Cargo tests** (`module_graph_e2e` 6/6, `std_bootstrap_e2e` 27/27, `oracle_dst_e2e` 2/2), **34/34 examples (`27,931` states: 29 `exhaustive:true`, 5 honest `exhaustive:false`)**, **`test_ultrac.py` Sections 1–10N PASS** (`S2 == S3` `2,229,234 B` in `226.24 ms` = `80.1×` `cc`), **6/6 zero-`cc` targets `S2 == S3` + `UPUL` `pull`**, **10/10 zero-`cc` drop-ins (`2,273/2,273`)**, 0 clippy warnings, **0 C runtime additions**, **0 new IR opcodes** |

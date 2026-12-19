@@ -1,9 +1,9 @@
 use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 
-const WASM_STD_SRC: &str = include_str!("../../../std/wasm.ultra");
-const ELF_STD_SRC: &str = include_str!("../../../std/elf.ultra");
-const X86_64_STD_SRC: &str = include_str!("../../../std/x86_64.ultra");
+const WASM_STD_SRC: &str = include_str!("../../../lib/binfmt/wasm.ultra");
+const ELF_STD_SRC: &str = include_str!("../../../lib/binfmt/elf.ultra");
+const X86_64_STD_SRC: &str = include_str!("../../../lib/binfmt/x86_64.ultra");
 
 const EXPECTED_MEM_MSG: &str = "hello from pure-ultralang wasm!";
 
@@ -370,14 +370,14 @@ console.log(
 
 #[test]
 fn std_wasm_coexists_with_arm64_x86_64_macho_and_elf_without_symbol_collisions() {
-    // Strip `use std/arm64` from std/elf because std/macho already imports std/arm64.
+    // Strip `use binfmt/arm64` from std/elf because binfmt/macho already imports std/arm64.
     let elf_body: String = ELF_STD_SRC
         .lines()
-        .filter(|line| line.trim() != "use std/arm64")
+        .filter(|line| line.trim() != "use binfmt/arm64")
         .collect::<Vec<_>>()
         .join("\n");
     let combined = format!(
-        "use std/macho\n{elf_body}\n{X86_64_STD_SRC}\n{WASM_STD_SRC}\nio main ()\n  return (WASM_I64) + (x64_elf_code_offset) + (elf_code_offset)\n"
+        "use binfmt/macho\n{elf_body}\n{X86_64_STD_SRC}\n{WASM_STD_SRC}\nio main ()\n  return (WASM_I64) + (x64_elf_code_offset) + (elf_code_offset)\n"
     );
     let module = ultra_ir::parse_module(&combined).expect(
         "std/arm64 + std/macho + std/elf + std/x86_64 + std/wasm must parse with zero collisions",

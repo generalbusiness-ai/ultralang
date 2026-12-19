@@ -378,7 +378,7 @@ def bootstrap_and_verify_cross_seeds(
 
         print(f"  [bootstrap] Stage 1 -> Stage 2 ({' '.join(host_flags)})...")
         _, dt_s2 = run_cmd(
-            [str(s1), "build", "--native", *host_flags, str(ultrac_dir), "-o", str(s2), "--std-dir", str(std_dir)],
+            [str(s1), "build", "--native", *host_flags, str(ultrac_dir), "-o", str(s2), "--lib-dir", str(std_dir)],
             cwd=REPO_ROOT,
             label="stage2-native",
         )
@@ -387,7 +387,7 @@ def bootstrap_and_verify_cross_seeds(
 
         print(f"  [bootstrap] Stage 2 -> Stage 3 ({' '.join(host_flags)}, PATH='')...")
         _, dt_s3 = run_cmd(
-            [str(s2), "build", "--native", *host_flags, str(ultrac_dir), "-o", str(s3), "--std-dir", str(std_dir)],
+            [str(s2), "build", "--native", *host_flags, str(ultrac_dir), "-o", str(s3), "--lib-dir", str(std_dir)],
             cwd=REPO_ROOT,
             env=env_empty,
             label="stage3-native",
@@ -415,13 +415,13 @@ def bootstrap_and_verify_cross_seeds(
             t_s2 = tmp / f"{out_name}.s2"
             t_s3 = tmp / f"{out_name}.s3"
             _, dt_t2 = run_cmd(
-                [str(s2), *flags, str(ultrac_dir), "-o", str(t_s2), "--std-dir", str(std_dir)],
+                [str(s2), *flags, str(ultrac_dir), "-o", str(t_s2), "--lib-dir", str(std_dir)],
                 cwd=REPO_ROOT,
                 env=env_empty,
                 label=f"s2-{out_name}",
             )
             _, dt_t3 = run_cmd(
-                [str(s3), *flags, str(ultrac_dir), "-o", str(t_s3), "--std-dir", str(std_dir)],
+                [str(s3), *flags, str(ultrac_dir), "-o", str(t_s3), "--lib-dir", str(std_dir)],
                 cwd=REPO_ROOT,
                 env=env_empty,
                 label=f"s3-{out_name}",
@@ -465,19 +465,19 @@ def bootstrap_and_verify_cross_seeds(
             )
 
         if include_wasm:
-            # WebAssembly 1.0 library build of `std/ultra.ultra`
+            # WebAssembly 1.0 library build of `lib/compiler/lib.ultra`
             wasm_name = "ultrac-compiler.wasm"
             w_s2 = tmp / f"{wasm_name}.s2"
             w_s3 = tmp / f"{wasm_name}.s3"
-            ultra_mod = std_dir / "ultra.ultra"
+            ultra_mod = std_dir / "compiler" / "lib.ultra"
             _, dt_w2 = run_cmd(
-                [str(s2), "build", "--native", "--target", "wasm", str(ultra_mod), "-o", str(w_s2), "--std-dir", str(std_dir)],
+                [str(s2), "build", "--native", "--target", "wasm", str(ultra_mod), "-o", str(w_s2), "--lib-dir", str(std_dir)],
                 cwd=REPO_ROOT,
                 env=env_empty,
                 label="s2-wasm",
             )
             _, dt_w3 = run_cmd(
-                [str(s3), "build", "--native", "--target", "wasm", str(ultra_mod), "-o", str(w_s3), "--std-dir", str(std_dir)],
+                [str(s3), "build", "--native", "--target", "wasm", str(ultra_mod), "-o", str(w_s3), "--lib-dir", str(std_dir)],
                 cwd=REPO_ROOT,
                 env=env_empty,
                 label="s3-wasm",
@@ -567,11 +567,11 @@ def package_platform_archive(
         contents.append(f"bin/ultrac-c99{bin_suffix}")
 
     if std_dir.is_dir():
-        std_files = sorted(std_dir.rglob("*.ultra"))
-        for f in std_files:
+        lib_files = sorted(std_dir.rglob("*.ultra"))
+        for f in lib_files:
             rel = f.relative_to(std_dir).as_posix()
-            files.append((f, f"std/{rel}", False))
-        contents.append(f"std/ ({len(std_files)} modules)")
+            files.append((f, f"lib/{rel}", False))
+        contents.append(f"lib/ ({len(lib_files)} modules)")
 
     for doc_name in ("LICENSE", "README.md"):
         doc_path = REPO_ROOT / doc_name
@@ -766,7 +766,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Optional C99-compiled `ultrac` binary to include in the platform archive as `bin/ultrac-c99`",
     )
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "dist", help="Output directory (default: ./dist)")
-    parser.add_argument("--std-dir", type=Path, default=REPO_ROOT / "std", help="Path to std/ directory")
+    parser.add_argument("--lib-dir", "--std-dir", dest="std_dir", type=Path, default=REPO_ROOT / "lib", help="Path to lib/ directory")
     parser.add_argument(
         "--ultrac-dir",
         type=Path,

@@ -7,11 +7,11 @@ use cranelift_object::object::read::pe::{Import, PeFile64};
 use cranelift_object::object::{Architecture, LittleEndian as LE, Object, ObjectSection, pe};
 use ultra_jit::aot::build_aot_executable;
 
-const PE_STD_SRC: &str = include_str!("../../../std/pe.ultra");
-const X86_64_STD_SRC: &str = include_str!("../../../std/x86_64.ultra");
-const ELF_STD_SRC: &str = include_str!("../../../std/elf.ultra");
-const MACHO_STD_SRC: &str = include_str!("../../../std/macho.ultra");
-const WASM_STD_SRC: &str = include_str!("../../../std/wasm.ultra");
+const PE_STD_SRC: &str = include_str!("../../../lib/binfmt/pe.ultra");
+const X86_64_STD_SRC: &str = include_str!("../../../lib/binfmt/x86_64.ultra");
+const ELF_STD_SRC: &str = include_str!("../../../lib/binfmt/elf.ultra");
+const MACHO_STD_SRC: &str = include_str!("../../../lib/binfmt/macho.ultra");
+const WASM_STD_SRC: &str = include_str!("../../../lib/binfmt/wasm.ultra");
 
 const DEFAULT_KERNEL32_IMPORTS: [&str; 13] = [
     "ExitProcess",
@@ -622,26 +622,26 @@ fn emulate_windows_x64_pe(pe: &VerifiedPe) -> (Vec<u8>, u64) {
 
 #[test]
 fn std_pe_zero_symbol_collisions_with_all_codegen_and_binary_stdlib() {
-    // Strip `use std/x86_64` from std/pe and `use std/arm64` from std/elf because
+    // Strip `use binfmt/x86_64` from std/pe and `use binfmt/arm64` from std/elf because
     // we load all five modules together explicitly in one translation unit.
     let pe_body: String = PE_STD_SRC
         .lines()
-        .filter(|line| line.trim() != "use std/x86_64")
+        .filter(|line| line.trim() != "use binfmt/x86_64")
         .collect::<Vec<_>>()
         .join("\n");
     let elf_body: String = ELF_STD_SRC
         .lines()
-        .filter(|line| line.trim() != "use std/arm64")
+        .filter(|line| line.trim() != "use binfmt/arm64")
         .collect::<Vec<_>>()
         .join("\n");
     let macho_body: String = MACHO_STD_SRC
         .lines()
-        .filter(|line| line.trim() != "use std/arm64")
+        .filter(|line| line.trim() != "use binfmt/arm64")
         .collect::<Vec<_>>()
         .join("\n");
 
     let combined = format!(
-        "use std/arm64\n{macho_body}\n{elf_body}\n{X86_64_STD_SRC}\n{WASM_STD_SRC}\n{pe_body}\nio main ()\n  return (PE_MAGIC_PE32PLUS) + (x64_elf_code_offset) + (elf_code_offset)\n"
+        "use binfmt/arm64\n{macho_body}\n{elf_body}\n{X86_64_STD_SRC}\n{WASM_STD_SRC}\n{pe_body}\nio main ()\n  return (PE_MAGIC_PE32PLUS) + (x64_elf_code_offset) + (elf_code_offset)\n"
     );
 
     let module = ultra_ir::parse_module(&combined).expect(

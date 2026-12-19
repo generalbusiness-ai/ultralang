@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 
-const DST_STD_SRC: &str = include_str!("../../../std/dst.ultra");
+const DST_STD_SRC: &str = include_str!("../../../lib/std/dst.ultra");
 
 fn unique_tmp(label: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now()

@@ -4571,10 +4571,10 @@ fn test_v035_pure_ultra_stdlib_use() {
     let bad_err = String::from_utf8_lossy(&bad.stderr);
     assert!(
         !bad.status.success()
-            && bad_err.contains("unknown stdlib module `std/foo`")
+            && bad_err.contains("module `std/foo` not found")
             && bad_err.contains("std/str")
             && bad_err.contains("std/math"),
-        "expected unknown stdlib error listing available modules, got: {bad_err}"
+        "expected unknown module error listing available libs, got: {bad_err}"
     );
 
     // 2. Multi-file project with repeated `use std/str` across files + `use std/math`
@@ -5015,7 +5015,7 @@ fn test_v036_cli_ux_and_std_glob() {
 
     // 3. `std/glob.ultra` itself passes `ultra check` with `ext:0`
     let std_glob = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../std/glob.ultra");
+        .join("../../lib/std/glob.ultra");
     let chk_std = Command::new(bin)
         .args(["check", std_glob.to_str().unwrap()])
         .output()
@@ -5816,7 +5816,7 @@ fn test_v039_aot_constprop_while_bce_and_std_base64_csv() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let src = r#"use std/base64
+    let src = r#"use encoding/base64
 use std/csv
 use std/bytes
 use std/str
@@ -6859,7 +6859,7 @@ fn test_v043_aot_rot_ushr_and_lut_base64() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let src = r#"use std/base64
+    let src = r#"use encoding/base64
 use std/bytes
 
 fn sha512_sigma0 (x:i64) -> i64
@@ -9203,8 +9203,8 @@ end
         String::from_utf8_lossy(&pulled_t.stderr)
     );
 
-    // 5. `ultra test std/` passes ALL 10 pure-UltraLang `std/*.ultra` modules (JIT + AOT)
-    let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    // 5. `ultra test lib/` passes ALL pure-UltraLang library modules (JIT + AOT)
+    let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib");
     let std_jit = Command::new(bin)
         .args(["test", std_dir.to_str().unwrap()])
         .output()

@@ -1,7 +1,7 @@
 use std::process::Command;
 use ultra_jit::aot::build_aot_executable;
 
-const LIVE_STD_SRC: &str = include_str!("../../../std/live.ultra");
+const LIVE_STD_SRC: &str = include_str!("../../../lib/std/live.ultra");
 
 fn unique_tmp(label: &str) -> std::path::PathBuf {
     let stamp = std::time::SystemTime::now()

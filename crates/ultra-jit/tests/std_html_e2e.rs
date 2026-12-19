@@ -55,7 +55,7 @@ fn promote_tests_to_main(mut module: Module) -> (Module, Vec<String>) {
 #[test]
 fn std_html_purity_registration_and_exhaustive_check() {
     let root = repo_root();
-    let html_path = root.join("std/html.ultra");
+    let html_path = root.join("lib/web/html.ultra");
     let (module, _) = ultra_ir::load_module_path(&html_path).expect("load std/html.ultra");
     assert!(
         module.externs.is_empty(),
@@ -74,8 +74,8 @@ fn std_html_purity_registration_and_exhaustive_check() {
         "std/html.ultra must verify with exhaustive:true"
     );
 
-    // Verify `use std/html` resolves directly via embedded STD_MODULES registry.
-    let caller_src = r#"use std/html
+    // Verify `use web/html` resolves directly via embedded STD_MODULES registry.
+    let caller_src = r#"use web/html
 
 state PageTab
 reg tab 0..1 0
@@ -94,12 +94,12 @@ io build_snippet (out:bytes) -> i64
   html_text_el out tag attrs txt
   return bytes_len out
 "#;
-    let parsed = ultra_ir::parse_module(caller_src).expect("parse `use std/html` caller");
-    assert!(parsed.externs.is_empty(), "use std/html must remain ext:0");
-    let checked_caller = ultra_check::check_module(parsed).expect("check `use std/html` caller");
+    let parsed = ultra_ir::parse_module(caller_src).expect("parse `use web/html` caller");
+    assert!(parsed.externs.is_empty(), "use web/html must remain ext:0");
+    let checked_caller = ultra_check::check_module(parsed).expect("check `use web/html` caller");
     let caller_proof =
         ultra_check::model_check(&checked_caller, ultra_check::ModelCheckConfig::default())
-            .expect("model check `use std/html` caller");
+            .expect("model check `use web/html` caller");
     assert!(
         caller_proof.exhaustive,
         "caller with state machine must verify with exhaustive:true"
@@ -110,7 +110,7 @@ io build_snippet (out:bytes) -> i64
 #[test]
 fn std_html_inline_tests_jit_aot_and_zero_cc_native_parity() {
     let root = repo_root();
-    let html_path = root.join("std/html.ultra");
+    let html_path = root.join("lib/web/html.ultra");
     let work_dir = unique_tmp("inline_parity");
     std::fs::create_dir_all(&work_dir).expect("create work dir");
 
@@ -139,8 +139,8 @@ fn std_html_inline_tests_jit_aot_and_zero_cc_native_parity() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 2. End-to-end `use std/html` document + SVG generation via AOT executable
-    let driver_src = r#"use std/html
+    // 2. End-to-end `use web/html` document + SVG generation via AOT executable
+    let driver_src = r#"use web/html
 
 io main ()
   title = bytes_new 32
@@ -192,11 +192,11 @@ io main ()
         root.join("target/release/ultrac"),
     ];
     if let Some(ultrac) = ultrac_candidates.into_iter().find(|p| p.exists()) {
-        let std_dir = root.join("std");
+        let std_dir = root.join("lib");
         let t_out = Command::new(&ultrac)
             .args(["test", "--native"])
             .arg(&html_path)
-            .arg("--std-dir")
+            .arg("--lib-dir")
             .arg(&std_dir)
             .output()
             .expect("run ultrac test --native std/html.ultra");
@@ -213,7 +213,7 @@ io main ()
             .arg(&driver_path)
             .arg("-o")
             .arg(&native_exe)
-            .arg("--std-dir")
+            .arg("--lib-dir")
             .arg(&std_dir)
             .output()
             .expect("run ultrac build --native");

@@ -1,0 +1,930 @@
+# UltraLang Pure Standard Library: lib/actor/actor
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero external deps).
+# Bounded typed Actor Runtime (`ActorSystem`) built directly over `lib/fiber/sched`
+# and `lib/actor/mailbox`, paired with a Spock-verified `state ActorLifecycle` protocol
+# (`exhaustive:true`) proving actor lifecycle & bounded-restart safety.
+
+use ../fiber/sched
+use ../fiber/dst
+use ./mailbox
+
+# =============================================================================
+# 0. Spock-Verified Actor Lifecycle Protocol (`exhaustive:true`)
+# =============================================================================
+# Phases (`actor_state`):
+#   0 = INIT       (allocated, not yet started)
+#   1 = RUNNING    (active, mailbox open, accepting messages)
+#   2 = STOPPING   (graceful shutdown, mailbox closed)
+#   3 = STOPPED    (terminated / crashed; CANNOT re-enter RUNNING without explicit
+#                   supervisor authorization `SUP_AUTHORIZE_RESTART` -> `SUP_RESTART`)
+#   4 = ESCALATED  (restart budget exhausted; terminal fault state)
+#
+# Safety Properties Proved Exhaustively Across All Reachable States:
+#   1. `actor_state` stays in `0..4` and `window_restarts` NEVER exceeds budget (`3`).
+#   2. `mailbox_open == 1` iff `actor_state == 1` (no messages accepted while stopped/escalated).
+#   3. A stopped actor (`ever_stopped == 1`) can NEVER return to `RUNNING` without an
+#      explicit supervisor restart (`ever_restarted == 1`, consuming a `sup_restart_grant`).
+#   4. `sup_restart_grant` can ONLY be held while `STOPPED` with remaining budget (`< 3`).
+#   5. `ESCALATED` is reachable ONLY when restart budget is exhausted (`window_restarts == 3`),
+#      and permanently prohibits both `mailbox_open` and `sup_restart_grant`.
+
+state ActorLifecycle
+reg actor_state 0..4 0
+reg mailbox_open 0..1 0
+reg window_restarts 0..3 0
+reg sup_restart_grant 0..1 0
+reg ever_stopped 0..1 0
+reg ever_restarted 0..1 0
+reg escalated 0..1 0
+
+inv state_valid reg_bound actor_state <= 4
+inv restart_budget_never_exceeded reg_bound window_restarts <= 3
+inv mailbox_open_iff_running expr (mailbox_open == 1) == (actor_state == 1)
+inv escalated_iff_phase4 expr (escalated == 1) == (actor_state == 4)
+inv grant_only_when_stopped_under_budget expr sup_restart_grant == 0 || (actor_state == 3 && window_restarts < 3)
+inv no_restart_or_mailbox_when_escalated expr escalated == 0 || (sup_restart_grant == 0 && mailbox_open == 0)
+inv stopped_requires_explicit_restart expr ever_stopped == 0 || actor_state != 1 || ever_restarted == 1
+inv escalation_requires_exhausted_budget expr escalated == 0 || window_restarts == 3
+inv init_is_clean expr actor_state != 0 || (ever_stopped == 0 && ever_restarted == 0 && window_restarts == 0 && escalated == 0)
+
+tx ACTOR_START ()
+  guard actor_state == 0 && ever_stopped == 0
+  actor_state = 1
+  mailbox_open = 1
+
+tx ACTOR_BEGIN_STOP ()
+  guard actor_state == 1
+  actor_state = 2
+  mailbox_open = 0
+
+tx ACTOR_FINISH_STOP ()
+  guard actor_state == 2
+  actor_state = 3
+  ever_stopped = 1
+
+tx ACTOR_CRASH ()
+  guard actor_state == 1
+  actor_state = 3
+  mailbox_open = 0
+  ever_stopped = 1
+
+tx SUP_AUTHORIZE_RESTART ()
+  guard actor_state == 3 && sup_restart_grant == 0 && window_restarts < 3
+  sup_restart_grant = 1
+
+tx SUP_RESTART ()
+  guard actor_state == 3 && sup_restart_grant == 1 && window_restarts < 3
+  window_restarts += 1
+  sup_restart_grant = 0
+  ever_restarted = 1
+  actor_state = 1
+  mailbox_open = 1
+
+tx SUP_WINDOW_EXPIRE ()
+  guard actor_state == 1 && window_restarts > 0
+  window_restarts = 0
+
+tx SUP_ESCALATE ()
+  guard actor_state == 3 && sup_restart_grant == 0 && window_restarts == 3
+  actor_state = 4
+  escalated = 1
+
+# =============================================================================
+# 1. Runtime Actor Lifecycle Constants
+# =============================================================================
+
+io ACTOR_STATE_INIT () -> i64
+  return 0
+
+io ACTOR_STATE_RUNNING () -> i64
+  return 1
+
+io ACTOR_STATE_STOPPING () -> i64
+  return 2
+
+io ACTOR_STATE_STOPPED () -> i64
+  return 3
+
+io ACTOR_STATE_CRASHED () -> i64
+  return 4
+
+# =============================================================================
+# 2. ActorSystem Runtime (`ext:0`, directly over `FiberSched` + `ActorMailbox`)
+# =============================================================================
+
+struct ActorSystem
+  sched:i64
+  max_actors:i64
+  next_aid:i64
+  live_count:i64
+  msg_count:i64
+  dead_letters:i64
+  next_reply_id:i64
+  # Per-ActorId parallel tables
+  fids:i64
+  mailboxes:i64
+  reply_mbs:i64
+  states:i64
+  kinds:i64
+  live_slots:i64
+  mb_caps:i64
+  generations:i64
+  exit_codes:i64
+  # Reverse mapping: FiberSched fid -> ActorId (-1 if unmapped)
+  fid_to_aid:i64
+end
+
+io _asys_set_fid_map (sys:ActorSystem, fid:i64, aid:i64) -> i64
+  if fid < 0
+    return 0
+  end
+  while (vec_len sys.fid_to_aid) <= fid
+    vec_push sys.fid_to_aid -1
+  end
+  vec_set sys.fid_to_aid fid aid
+  return 1
+
+io _asys_valid_aid (sys:ActorSystem, aid:i64) -> i64
+  if sys == 0 || aid < 0 || aid >= sys.next_aid
+    return 0
+  end
+  return 1
+
+# Creates a new `ActorSystem` backed by `sched` with bounded capacity `max_actors`.
+io asys_new (sched:FiberSched, max_actors:i64) -> ActorSystem
+  cap = if max_actors <= 0 then 64 else max_actors end
+  init_cap = if cap < 64 then cap else 64 end
+  sys = alloc ActorSystem
+  sys.sched = sched
+  sys.max_actors = cap
+  sys.next_aid = 0
+  sys.live_count = 0
+  sys.msg_count = 0
+  sys.dead_letters = 0
+  sys.next_reply_id = 1
+  sys.fids = vec_new init_cap
+  sys.mailboxes = vec_new init_cap
+  sys.reply_mbs = vec_new init_cap
+  sys.states = vec_new init_cap
+  sys.kinds = vec_new init_cap
+  sys.live_slots = vec_new init_cap
+  sys.mb_caps = vec_new init_cap
+  sys.generations = vec_new init_cap
+  sys.exit_codes = vec_new init_cap
+  sys.fid_to_aid = vec_new init_cap
+  return sys
+
+io asys_sched (sys:ActorSystem) -> FiberSched
+  s:FiberSched = sys.sched
+  return s
+
+# Spawns a new actor with a fresh stackless fiber frame (`kind`, `live_slots`) and a
+# bounded mailbox of capacity `mb_cap` (plus a dedicated RPC reply mailbox).
+# Returns `ActorId` (`0..max_actors-1`), or `-1` on capacity exhaustion.
+io asys_spawn (sys:ActorSystem, kind:i64, live_slots:i64, mb_cap:i64) -> i64
+  if sys == 0 || sys.sched == 0 || sys.next_aid >= sys.max_actors
+    return -1
+  end
+  s:FiberSched = sys.sched
+  slots = if live_slots < 0 then 0 else live_slots end
+  cap = if mb_cap <= 0 then 16 else mb_cap end
+  rcap = if cap < 16 then 16 else cap end
+  frame = fiber_frame_new kind slots
+  fid = fsched_spawn s frame
+  if fid < 0
+    return -1
+  end
+  mb = mb_new cap fid
+  rmb = mb_new rcap fid
+  aid = sys.next_aid
+  sys.next_aid = aid + 1
+  vec_push sys.fids fid
+  vec_push sys.mailboxes mb
+  vec_push sys.reply_mbs rmb
+  vec_push sys.states (ACTOR_STATE_RUNNING)
+  vec_push sys.kinds kind
+  vec_push sys.live_slots slots
+  vec_push sys.mb_caps cap
+  vec_push sys.generations 1
+  vec_push sys.exit_codes 0
+  _asys_set_fid_map sys fid aid
+  sys.live_count = sys.live_count + 1
+  return aid
+
+# Spawns a new actor bound to a caller-allocated fiber frame (`frame`).
+io asys_spawn_with_frame (sys:ActorSystem, frame:i64, live_slots:i64, mb_cap:i64) -> i64
+  if sys == 0 || sys.sched == 0 || frame == 0 || sys.next_aid >= sys.max_actors
+    return -1
+  end
+  s:FiberSched = sys.sched
+  slots = if live_slots < 0 then 0 else live_slots end
+  cap = if mb_cap <= 0 then 16 else mb_cap end
+  rcap = if cap < 16 then 16 else cap end
+  fid = fsched_spawn s frame
+  if fid < 0
+    return -1
+  end
+  mb = mb_new cap fid
+  rmb = mb_new rcap fid
+  aid = sys.next_aid
+  sys.next_aid = aid + 1
+  vec_push sys.fids fid
+  vec_push sys.mailboxes mb
+  vec_push sys.reply_mbs rmb
+  vec_push sys.states (ACTOR_STATE_RUNNING)
+  vec_push sys.kinds (fiber_kind frame)
+  vec_push sys.live_slots slots
+  vec_push sys.mb_caps cap
+  vec_push sys.generations 1
+  vec_push sys.exit_codes 0
+  _asys_set_fid_map sys fid aid
+  sys.live_count = sys.live_count + 1
+  return aid
+
+# Returns `1` iff actor `aid` is currently RUNNING, else `0`.
+io asys_is_alive (sys:ActorSystem, aid:i64) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return 0
+  end
+  if (vec_get sys.states aid) == (ACTOR_STATE_RUNNING)
+    return 1
+  end
+  return 0
+
+# Fire-and-forget bounded send to `target_aid` (wakes parked target fiber on `FiberSched`).
+# Returns `MB_OK (0)`, `MB_FULL (-1)`, or `MB_CLOSED (-2)` (counting dead letters on failure).
+io asys_send (sys:ActorSystem, target_aid:i64, tag:i64, arg0:i64, arg1:i64) -> i64
+  if (asys_is_alive sys target_aid) == 0
+    if sys != 0
+      sys.dead_letters = sys.dead_letters + 1
+    end
+    return MB_CLOSED
+  end
+  s:FiberSched = sys.sched
+  mb:ActorMailbox = vec_get sys.mailboxes target_aid
+  rc = mb_send mb s tag arg0 arg1 -1 0
+  if rc == (MB_OK)
+    sys.msg_count = sys.msg_count + 1
+  else
+    sys.dead_letters = sys.dead_letters + 1
+  end
+  return rc
+
+# Request/response RPC send: allocates a unique correlation ID (`>= 1`) and sends
+# `(tag, arg0, arg1, caller_aid, corr_id)` to `target_aid`, waking the target fiber.
+# Returns `corr_id` (`>= 1`) on success, or `MB_FULL (-1)` / `MB_CLOSED (-2)` on error.
+io asys_call (sys:ActorSystem, caller_aid:i64, target_aid:i64, tag:i64, arg0:i64, arg1:i64) -> i64
+  if (asys_is_alive sys caller_aid) == 0 || (asys_is_alive sys target_aid) == 0
+    if sys != 0
+      sys.dead_letters = sys.dead_letters + 1
+    end
+    return MB_CLOSED
+  end
+  cid = sys.next_reply_id
+  sys.next_reply_id = cid + 1
+  s:FiberSched = sys.sched
+  mb:ActorMailbox = vec_get sys.mailboxes target_aid
+  rc = mb_send mb s tag arg0 arg1 caller_aid cid
+  if rc == (MB_OK)
+    sys.msg_count = sys.msg_count + 1
+    return cid
+  end
+  sys.dead_letters = sys.dead_letters + 1
+  return rc
+
+# Sends an RPC reply correlated by `(reply_actor, reply_id)` directly into `reply_actor`'s
+# dedicated reply mailbox, waking the caller fiber if parked awaiting the reply.
+# Returns `MB_OK (0)`, `MB_FULL (-1)`, or `MB_CLOSED (-2)`.
+io asys_reply (sys:ActorSystem, reply_actor:i64, reply_id:i64, tag:i64, arg0:i64, arg1:i64) -> i64
+  if reply_id <= 0 || (asys_is_alive sys reply_actor) == 0
+    if sys != 0
+      sys.dead_letters = sys.dead_letters + 1
+    end
+    return MB_CLOSED
+  end
+  s:FiberSched = sys.sched
+  rmb:ActorMailbox = vec_get sys.reply_mbs reply_actor
+  rc = mb_send rmb s tag arg0 arg1 reply_actor reply_id
+  if rc == (MB_OK)
+    sys.msg_count = sys.msg_count + 1
+  else
+    sys.dead_letters = sys.dead_letters + 1
+  end
+  return rc
+
+# Pops the next FIFO message from `aid`'s primary mailbox into `out_env` (`5` i64 words:
+# `[tag, arg0, arg1, reply_actor, reply_id]`), or parks `aid`'s fiber if empty.
+# Returns `MB_OK (0)`, `MB_EMPTY (-3)` (parked), or `MB_CLOSED (-2)`.
+io asys_recv (sys:ActorSystem, aid:i64, out_env:vec) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return MB_CLOSED
+  end
+  s:FiberSched = sys.sched
+  mb:ActorMailbox = vec_get sys.mailboxes aid
+  return mb_recv_or_park mb s out_env
+
+# Non-parking receive from `aid`'s primary mailbox.
+io asys_try_recv (sys:ActorSystem, aid:i64, out_env:vec) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return MB_CLOSED
+  end
+  s:FiberSched = sys.sched
+  mb:ActorMailbox = vec_get sys.mailboxes aid
+  return mb_pop mb s out_env
+
+# Receives a correlated reply from `caller_aid`'s reply mailbox into `out_env`.
+# If `expected_id > 0`, matches `reply_id == expected_id` (preserving out-of-order pipelined
+# replies via ring rotation); if `expected_id <= 0`, pops the next available reply.
+# Parks `caller_aid`'s fiber on `reply_mb` if no matching reply has arrived yet.
+io asys_recv_reply (sys:ActorSystem, caller_aid:i64, expected_id:i64, out_env:vec) -> i64
+  if (_asys_valid_aid sys caller_aid) == 0 || out_env == 0
+    return MB_CLOSED
+  end
+  s:FiberSched = sys.sched
+  rmb:ActorMailbox = vec_get sys.reply_mbs caller_aid
+  if expected_id <= 0
+    return mb_recv_or_park rmb s out_env
+  end
+  n = mb_len rmb
+  if n == 0
+    return mb_recv_or_park rmb s out_env
+  end
+  # Scan up to `n` buffered replies without losing pipelined out-of-order responses
+  found = 0
+  for i in 0..n
+    rc = mb_pop rmb s out_env
+    if rc != (MB_OK)
+      return rc
+    end
+    rid = vec_get out_env 4
+    if rid == expected_id
+      found = 1
+      break
+    end
+    # Re-enqueue non-matching reply at tail without waking
+    _re = mb_send rmb 0 (vec_get out_env 0) (vec_get out_env 1) (vec_get out_env 2) (vec_get out_env 3) rid
+  end
+  if found != 0
+    return MB_OK
+  end
+  # Matching correlation ID not yet arrived: park caller fiber until `asys_reply` wakes it
+  fid = vec_get sys.fids caller_aid
+  rmb.recv_parked = 1
+  if s != 0 && fid >= 0
+    fsched_park_chan s fid
+  end
+  return MB_EMPTY
+
+# Internal shutdown routine shared by `asys_stop` (normal) and `asys_crash` (abnormal).
+io _asys_terminate (sys:ActorSystem, aid:i64, final_state:i64, exit_code:i64) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return 0
+  end
+  cur = vec_get sys.states aid
+  if cur != (ACTOR_STATE_RUNNING) && cur != (ACTOR_STATE_STOPPING)
+    return 0
+  end
+  s:FiberSched = sys.sched
+  mb:ActorMailbox = vec_get sys.mailboxes aid
+  rmb:ActorMailbox = vec_get sys.reply_mbs aid
+  _w1 = mb_close mb s
+  _w2 = mb_close rmb s
+  # Account undelivered buffered envelopes as system dead letters
+  dropped = (mb_drain_dead mb) + (mb_drain_dead rmb)
+  sys.dead_letters = sys.dead_letters + dropped
+  fid = vec_get sys.fids aid
+  if fid >= 0
+    _asys_set_fid_map sys fid -1
+    fsched_complete s fid
+  end
+  vec_set sys.fids aid -1
+  vec_set sys.states aid final_state
+  vec_set sys.exit_codes aid exit_code
+  sys.live_count = sys.live_count - 1
+  return 1
+
+# Gracefully stops actor `aid` (exit code 0), closes mailboxes, and recycles its fiber slot.
+# Returns `1` if stopped, `0` if already stopped or invalid.
+io asys_stop (sys:ActorSystem, aid:i64) -> i64
+  return _asys_terminate sys aid (ACTOR_STATE_STOPPED) 0
+
+# Terminates actor `aid` with an abnormal crash code (`< 0`), triggering supervisor handling.
+# Returns `1` if transitioned to CRASHED, `0` if already stopped/crashed or invalid.
+io asys_crash (sys:ActorSystem, aid:i64, err_code:i64) -> i64
+  code = if err_code >= 0 then -1 else err_code end
+  return _asys_terminate sys aid (ACTOR_STATE_CRASHED) code
+
+# Explicit supervisor restart of a STOPPED or CRASHED actor `aid`.
+# Preserves `aid`, allocates a fresh fiber frame & slot on `FiberSched`, re-opens mailboxes,
+# and increments `generation`. Returns new `fid` (`>= 0`) or `-1` on failure.
+io asys_restart (sys:ActorSystem, aid:i64) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return -1
+  end
+  cur = vec_get sys.states aid
+  if cur == (ACTOR_STATE_RUNNING)
+    return -1
+  end
+  s:FiberSched = sys.sched
+  kind = vec_get sys.kinds aid
+  slots = vec_get sys.live_slots aid
+  frame = fiber_frame_new kind slots
+  fid = fsched_spawn s frame
+  if fid < 0
+    return -1
+  end
+  mb:ActorMailbox = vec_get sys.mailboxes aid
+  rmb:ActorMailbox = vec_get sys.reply_mbs aid
+  _d1 = mb_drain_dead mb
+  _d2 = mb_drain_dead rmb
+  mb_reopen mb fid
+  mb_reopen rmb fid
+  vec_set sys.fids aid fid
+  vec_set sys.states aid (ACTOR_STATE_RUNNING)
+  vec_set sys.exit_codes aid 0
+  vec_set sys.generations aid ((vec_get sys.generations aid) + 1)
+  _asys_set_fid_map sys fid aid
+  sys.live_count = sys.live_count + 1
+  return fid
+
+# --- Inspection Accessors ---
+
+io asys_state (sys:ActorSystem, aid:i64) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return ACTOR_STATE_STOPPED
+  end
+  return vec_get sys.states aid
+
+io asys_fid (sys:ActorSystem, aid:i64) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return -1
+  end
+  return vec_get sys.fids aid
+
+io asys_frame (sys:ActorSystem, aid:i64) -> i64
+  fid = asys_fid sys aid
+  if fid < 0
+    return 0
+  end
+  s:FiberSched = sys.sched
+  return fsched_frame s fid
+
+io asys_aid_from_fid (sys:ActorSystem, fid:i64) -> i64
+  if sys == 0 || fid < 0 || fid >= (vec_len sys.fid_to_aid)
+    return -1
+  end
+  return vec_get sys.fid_to_aid fid
+
+io asys_mailbox (sys:ActorSystem, aid:i64) -> ActorMailbox
+  mb:ActorMailbox = vec_get sys.mailboxes aid
+  return mb
+
+io asys_reply_mailbox (sys:ActorSystem, aid:i64) -> ActorMailbox
+  rmb:ActorMailbox = vec_get sys.reply_mbs aid
+  return rmb
+
+io asys_generation (sys:ActorSystem, aid:i64) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return 0
+  end
+  return vec_get sys.generations aid
+
+io asys_exit_code (sys:ActorSystem, aid:i64) -> i64
+  if (_asys_valid_aid sys aid) == 0
+    return 0
+  end
+  return vec_get sys.exit_codes aid
+
+io asys_live_count (sys:ActorSystem) -> i64
+  if sys == 0
+    return 0
+  end
+  return sys.live_count
+
+io asys_dead_letters (sys:ActorSystem) -> i64
+  if sys == 0
+    return 0
+  end
+  return sys.dead_letters
+
+io asys_msg_count (sys:ActorSystem) -> i64
+  if sys == 0
+    return 0
+  end
+  return sys.msg_count
+
+# =============================================================================
+# 3. File-Private DST Multi-Actor Test Harness
+# =============================================================================
+
+# Runs a 4-actor DST scenario (2 concurrent client actors sending non-atomic
+# READ + WRITE pairs to a shared state actor + 1 benign heartbeat actor) under `FiberDst`.
+# Writes `[final_val, expected_val, digest, steps]` into `out_res`.
+# Returns `1` iff an interleaved stale-read lost-update race occurred, else `0`.
+io _test_run_actor_dst_race (seed:i64, iters:i64, out_res:vec) -> i64
+  sched = fsched_new 16
+  sys = asys_new sched 16
+  d = fdst_new sched seed 512
+
+  # Actor 0: KV store actor (kind=10, slot0=value)
+  kv = asys_spawn sys 10 1 16
+  fiber_slot_set (asys_frame sys kv) 0 0
+
+  # Actors 1 & 2: Worker actors (kind=11, slot0=rem_iters, slot1=phase, slot2=corr_id, slot3=read_val)
+  w1 = asys_spawn sys 11 4 8
+  w2 = asys_spawn sys 11 4 8
+  fiber_slot_set (asys_frame sys w1) 0 iters
+  fiber_slot_set (asys_frame sys w1) 1 0
+  fiber_slot_set (asys_frame sys w2) 0 iters
+  fiber_slot_set (asys_frame sys w2) 1 0
+
+  # Actor 3: Heartbeat actor (kind=12, slot0=rem_beats)
+  hb = asys_spawn sys 12 1 8
+  fiber_slot_set (asys_frame sys hb) 0 (iters * 2)
+
+  env = vec_new 5
+  workers_done = 0
+  final_kv = 0
+
+  while (fsched_is_done sched) == 0
+    fid = fdst_pick_next d
+    if fid < 0
+      break
+    end
+    aid = asys_aid_from_fid sys fid
+    fr = fsched_frame sched fid
+    kind = fiber_kind fr
+
+    if kind == 10
+      # KV actor: tag 1 = GET (replies with current value), tag 2 = SET(arg0), tag 3 = STOP
+      rc = asys_recv sys aid env
+      if rc == (MB_OK)
+        tag = vec_get env 0
+        if tag == 1
+          cur = fiber_slot_get fr 0
+          _r = asys_reply sys (vec_get env 3) (vec_get env 4) 1 cur 0
+          fdst_record_outcome d fid (FIBER_YIELD) cur
+        elif tag == 2
+          nv = vec_get env 1
+          fiber_slot_set fr 0 nv
+          final_kv = nv
+          _r = asys_reply sys (vec_get env 3) (vec_get env 4) 2 nv 0
+          fdst_record_outcome d fid (FIBER_YIELD) nv
+        else
+          asys_stop sys aid
+        end
+      end
+    elif kind == 11
+      # Worker actor: phase 0=send GET, 1=wait GET reply, 2=send SET(v+1), 3=wait SET reply
+      ph = fiber_slot_get fr 1
+      if ph == 0
+        cid = asys_call sys aid kv 1 0 0
+        fiber_slot_set fr 2 cid
+        fiber_slot_set fr 1 1
+        fdst_record_outcome d fid (FIBER_YIELD) cid
+      elif ph == 1
+        cid = fiber_slot_get fr 2
+        rc = asys_recv_reply sys aid cid env
+        if rc == (MB_OK)
+          fiber_slot_set fr 3 (vec_get env 1)
+          fiber_slot_set fr 1 2
+          fdst_record_outcome d fid (FIBER_YIELD) (vec_get env 1)
+        end
+      elif ph == 2
+        v = fiber_slot_get fr 3
+        cid = asys_call sys aid kv 2 (v + 1) 0
+        fiber_slot_set fr 2 cid
+        fiber_slot_set fr 1 3
+        fdst_record_outcome d fid (FIBER_YIELD) (v + 1)
+      else
+        cid = fiber_slot_get fr 2
+        rc = asys_recv_reply sys aid cid env
+        if rc == (MB_OK)
+          rem = (fiber_slot_get fr 0) - 1
+          fiber_slot_set fr 0 rem
+          if rem > 0
+            fiber_slot_set fr 1 0
+            fdst_record_outcome d fid (FIBER_YIELD) rem
+          else
+            workers_done += 1
+            if workers_done == 2
+              _s = asys_send sys kv 3 0 0
+            end
+            asys_stop sys aid
+          end
+        end
+      end
+    else
+      # Heartbeat actor
+      rem = (fiber_slot_get fr 0) - 1
+      fiber_slot_set fr 0 rem
+      if rem > 0
+        fdst_record_outcome d fid (FIBER_YIELD) rem
+      else
+        asys_stop sys aid
+      end
+    end
+  end
+
+  expected = 2 * iters
+  vec_clear out_res
+  vec_push out_res final_kv
+  vec_push out_res expected
+  vec_push out_res (fdst_digest d)
+  vec_push out_res (fdst_step_count d)
+  if final_kv < expected
+    return 1
+  end
+  return 0
+end
+
+# =============================================================================
+# 4. Inline Tests (Protocol TX, 1000-Msg Ping-Pong, RPC Call/Reply, Fan-Out, DST)
+# =============================================================================
+
+test actor_lifecycle_tx_protocol_enforced
+  # Initial state: INIT(0), mailbox closed, 0 restarts
+  assert_eq (reg_get actor_state) 0
+  assert_eq (reg_get mailbox_open) 0
+
+  # Start actor: INIT -> RUNNING
+  assert_eq (ACTOR_START) 1
+  assert_eq (reg_get actor_state) 1
+  assert_eq (reg_get mailbox_open) 1
+
+  # Crash actor: RUNNING -> STOPPED, mailbox closes, ever_stopped = 1
+  assert_eq (ACTOR_CRASH) 1
+  assert_eq (reg_get actor_state) 3
+  assert_eq (reg_get mailbox_open) 0
+  assert_eq (reg_get ever_stopped) 1
+
+  # Direct restart WITHOUT supervisor authorization is REJECTED by guard!
+  assert_eq (ACTOR_START) 0
+  assert_eq (SUP_RESTART) 0
+  assert_eq (reg_get actor_state) 3
+
+  # 3 authorized supervisor restarts succeed up to bounded budget = 3
+  for r in 1..4
+    assert_eq (SUP_AUTHORIZE_RESTART) 1
+    assert_eq (SUP_RESTART) 1
+    assert_eq (reg_get actor_state) 1
+    assert_eq (reg_get mailbox_open) 1
+    assert_eq (reg_get window_restarts) r
+    assert_eq (reg_get ever_restarted) 1
+    assert_eq (ACTOR_CRASH) 1
+  end
+
+  # 4th restart exceeds budget: authorization REJECTED; must escalate!
+  assert_eq (SUP_AUTHORIZE_RESTART) 0
+  assert_eq (SUP_ESCALATE) 1
+  assert_eq (reg_get actor_state) 4
+  assert_eq (reg_get escalated) 1
+  assert_eq (reg_get mailbox_open) 0
+end
+
+test actor_ping_pong_1000_messages
+  sched = fsched_new 8
+  sys = asys_new sched 8
+
+  # Spawn Ping (kind=1, slot0=remaining_pings, slot1=pongs_got) and Pong (kind=2, slot0=pings_got)
+  ping_id = asys_spawn sys 1 2 8
+  pong_id = asys_spawn sys 2 1 8
+  assert_eq (asys_is_alive sys ping_id) 1
+  assert_eq (asys_is_alive sys pong_id) 1
+  fiber_slot_set (asys_frame sys ping_id) 0 500
+  fiber_slot_set (asys_frame sys ping_id) 1 0
+  fiber_slot_set (asys_frame sys pong_id) 0 0
+
+  # Kick off the first ping (500 pings + 500 pongs = 1,000 messages)
+  assert_eq (asys_send sys pong_id 1 1 0) (MB_OK)
+  fiber_slot_set (asys_frame sys ping_id) 0 499
+
+  env = vec_new 5
+  pongs_total = 0
+  pings_total = 0
+
+  while (asys_live_count sys) > 0
+    fid = fsched_next_ready sched
+    assert (fid >= 0)
+    aid = asys_aid_from_fid sys fid
+    fr = fsched_frame sched fid
+    rc = asys_recv sys aid env
+    if rc == (MB_OK)
+      tag = vec_get env 0
+      seq = vec_get env 1
+      if aid == pong_id
+        assert_eq tag 1
+        pings_total += 1
+        fiber_slot_set fr 0 pings_total
+        assert_eq (asys_send sys ping_id 2 seq 0) (MB_OK)
+        if pings_total >= 500
+          assert_eq (asys_stop sys pong_id) 1
+        else
+          fsched_enqueue sched fid
+        end
+      else
+        assert_eq tag 2
+        pongs_total += 1
+        assert_eq seq pongs_total
+        fiber_slot_set fr 1 pongs_total
+        rem = fiber_slot_get fr 0
+        if rem > 0
+          fiber_slot_set fr 0 (rem - 1)
+          assert_eq (asys_send sys pong_id 1 (pongs_total + 1) 0) (MB_OK)
+          fsched_enqueue sched fid
+        else
+          assert_eq (asys_stop sys ping_id) 1
+        end
+      end
+    end
+  end
+
+  assert_eq pings_total 500
+  assert_eq pongs_total 500
+  assert_eq (asys_msg_count sys) 1000
+  assert_eq (asys_dead_letters sys) 0
+  assert_eq (asys_live_count sys) 0
+  assert_eq (asys_is_alive sys ping_id) 0
+  assert_eq (asys_is_alive sys pong_id) 0
+  assert_eq (fsched_is_done sched) 1
+end
+
+test actor_call_reply_correlation_rpc
+  sched = fsched_new 8
+  sys = asys_new sched 8
+
+  client = asys_spawn sys 1 0 8
+  server = asys_spawn sys 2 0 8
+  env = vec_new 5
+
+  # Issue 3 pipelined RPC calls (tag 10 = ADD, tag 20 = MUL, tag 30 = SUB)
+  c1 = asys_call sys client server 10 17 25
+  c2 = asys_call sys client server 20 6 7
+  c3 = asys_call sys client server 30 100 37
+  assert_eq c1 1
+  assert_eq c2 2
+  assert_eq c3 3
+
+  # Server pops all 3 and replies OUT OF ORDER (c3, then c1, then c2) to prove correlation matching!
+  r1 = vec_new 5
+  r2 = vec_new 5
+  r3 = vec_new 5
+  assert_eq (asys_recv sys server r1) (MB_OK)
+  assert_eq (asys_recv sys server r2) (MB_OK)
+  assert_eq (asys_recv sys server r3) (MB_OK)
+
+  assert_eq (asys_reply sys (vec_get r3 3) (vec_get r3 4) 0 ((vec_get r3 1) - (vec_get r3 2)) 0) (MB_OK)
+  assert_eq (asys_reply sys (vec_get r1 3) (vec_get r1 4) 0 ((vec_get r1 1) + (vec_get r1 2)) 0) (MB_OK)
+  assert_eq (asys_reply sys (vec_get r2 3) (vec_get r2 4) 0 ((vec_get r2 1) * (vec_get r2 2)) 0) (MB_OK)
+
+  # Client receives by exact correlation ID in c2 -> c1 -> c3 order
+  assert_eq (asys_recv_reply sys client c2 env) (MB_OK)
+  assert_eq (vec_get env 4) c2
+  assert_eq (vec_get env 1) 42
+
+  assert_eq (asys_recv_reply sys client c1 env) (MB_OK)
+  assert_eq (vec_get env 4) c1
+  assert_eq (vec_get env 1) 42
+
+  assert_eq (asys_recv_reply sys client c3 env) (MB_OK)
+  assert_eq (vec_get env 4) c3
+  assert_eq (vec_get env 1) 63
+
+  # Replying to a stopped actor returns MB_CLOSED and increments dead_letters
+  assert_eq (asys_stop sys client) 1
+  assert_eq (asys_reply sys client 99 0 0 0) (MB_CLOSED)
+  assert_eq (asys_dead_letters sys) 1
+  assert_eq (asys_stop sys server) 1
+end
+
+test actor_fan_out_fan_in_worker_pool
+  sched = fsched_new 16
+  sys = asys_new sched 16
+
+  # 1 coordinator (kind=1, reply mailbox cap=64 for 64 pipelined calls) + 4 workers (kind=2)
+  coord = asys_spawn sys 1 2 64
+  workers = vec_new 4
+  for w in 0..4
+    wid = asys_spawn sys 2 0 32
+    vec_push workers wid
+  end
+
+  # Fan-out 64 jobs (x = 1..64) round-robin across the 4 workers via asys_call
+  cids = vec_new 64
+  expected_sum = 0
+  for x in 1..65
+    wid = vec_get workers ((x - 1) & 3)
+    cid = asys_call sys coord wid 1 x 0
+    assert (cid > 0)
+    vec_push cids cid
+    expected_sum += (x * x) + 1
+  end
+
+  # Run scheduler until all 64 worker replies arrive and coordinator sums them
+  env = vec_new 5
+  got_count = 0
+  got_sum = 0
+  worker_jobs = vec_new 4
+  for w in 0..4
+    vec_push worker_jobs 0
+  end
+
+  while (asys_live_count sys) > 0
+    fid = fsched_next_ready sched
+    assert (fid >= 0)
+    aid = asys_aid_from_fid sys fid
+    if aid == coord
+      rc = asys_recv_reply sys coord 0 env
+      if rc == (MB_OK)
+        got_sum += vec_get env 1
+        got_count += 1
+        if got_count >= 64
+          # Send shutdown tag=99 to all 4 workers and stop coordinator
+          for w in 0..4
+            _s = asys_send sys (vec_get workers w) 99 0 0
+          end
+          assert_eq (asys_stop sys coord) 1
+        else
+          fsched_enqueue sched fid
+        end
+      end
+    else
+      rc = asys_recv sys aid env
+      if rc == (MB_OK)
+        tag = vec_get env 0
+        if tag == 1
+          x = vec_get env 1
+          res = (x * x) + 1
+          widx = aid - 1
+          vec_set worker_jobs widx ((vec_get worker_jobs widx) + 1)
+          assert_eq (asys_reply sys (vec_get env 3) (vec_get env 4) 1 res x) (MB_OK)
+          fsched_enqueue sched fid
+        else
+          assert_eq (asys_stop sys aid) 1
+        end
+      end
+    end
+  end
+
+  assert_eq got_count 64
+  assert_eq got_sum expected_sum
+  # Exact round-robin balance: 16 jobs per worker
+  for w in 0..4
+    assert_eq (vec_get worker_jobs w) 16
+  end
+  assert_eq (asys_dead_letters sys) 0
+  # 64 calls + 64 replies + 4 shutdown sends = 132 messages
+  assert_eq (asys_msg_count sys) 132
+end
+
+test actor_dst_deterministic_interleaving_and_race_detection
+  # 1. Bit-identical deterministic replay for the same seed
+  r1 = vec_new 4
+  r2 = vec_new 4
+  f1 = _test_run_actor_dst_race 77001 3 r1
+  f2 = _test_run_actor_dst_race 77001 3 r2
+  assert_eq f1 f2
+  assert_eq (vec_get r1 0) (vec_get r2 0)
+  assert_eq (vec_get r1 2) (vec_get r2 2)
+  assert_eq (vec_get r1 3) (vec_get r2 3)
+
+  # 2. Sweep 30 DST seeds: verify distinct interleavings AND catch the actor GET/SET race!
+  digests = vec_new 32
+  res = vec_new 4
+  races_found = 0
+  first_race_seed = -1
+  first_race_digest = 0
+  first_race_kv = 0
+
+  for seed in 1..31
+    raced = _test_run_actor_dst_race seed 2 res
+    dig = vec_get res 2
+    vec_push digests dig
+    if raced != 0
+      races_found += 1
+      if first_race_seed < 0
+        first_race_seed = seed
+        first_race_digest = dig
+        first_race_kv = vec_get res 0
+      end
+    end
+  end
+
+  vec_sort digests
+  unique = 1
+  for i in 1..30
+    if (vec_get digests i) != (vec_get digests (i - 1))
+      unique += 1
+    end
+  end
+
+  assert (unique >= 10)
+  assert (races_found > 0)
+  assert (first_race_seed >= 1)
+
+  # 3. Replay the caught failing seed and verify bit-identical failure reproduction!
+  rep = vec_new 4
+  assert_eq (_test_run_actor_dst_race first_race_seed 2 rep) 1
+  assert_eq (vec_get rep 0) first_race_kv
+  assert_eq (vec_get rep 2) first_race_digest
+end
