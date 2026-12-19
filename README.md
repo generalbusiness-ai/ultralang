@@ -30,7 +30,7 @@ And it **never fakes a proof**: whenever a model exceeds exhaustive bounds (cont
 UltraLang compiles itself with **0 Rust, 0 C, 0 `cc`, 0 `ld`, 0 `codesign`, 0 `libc`, and `PATH=""`**. Every binary carries its own BLAKE3-verified source capsule and self-hosting compiler inside it:
 
 - **Unpack & verify (`pull`):** Recover the exact source from any running process or compiled binary (`1-bit` tampering is rejected immediately), then rebuild it to the **exact bit-for-bit identical SHA-256 hash**.
-- **6 native & portable targets:** Emit signed **macOS ARM64** Mach-O, **Linux ARM64** ELF64, **Linux x86-64** ELF64, **Windows x86-64** PE32+ `.exe`, **WebAssembly 1.0** (`.wasm`), and **WASI Preview 1** (`.wasi.wasm`) in **~230–266 ms** (all **6/6** proven bit-for-bit `S2 == S3` + universal `UPUL` `pull`).
+- **6 native & portable targets:** Emit signed **macOS ARM64** Mach-O, **Linux ARM64** ELF64, **Linux x86-64** ELF64, **Windows x86-64** PE32+ `.exe`, **WebAssembly 1.0** (`.wasm`), and **WASI Preview 1** (`.wasi.wasm`) in **~218–262 ms** (all **6/6** proven bit-for-bit `S2 == S3` + universal `UPUL` `pull`, continuously verified on a dedicated zero-toolchain `selfhost-only` CI job with `env -i PATH=""`).
 - **Bit-for-bit cross-architecture determinism:** `S2 == S3` across native targets, `S1[ARM64] == S2[WASM]` inside WebAssembly, and even a WASI/WASM build cross-compiling a signed Apple Silicon Mach-O executable bit-for-bit identically to native ARM64.
 
 ### 4. Time-Travel Chaos Built In (Deterministic Simulation Testing)
@@ -44,7 +44,7 @@ When an agent hits a bug under chaos, it replays **bit-for-bit from a single see
 *Built for how LLMs actually read, edit, and iterate — without giving up native performance.*
 
 - **Drastically fewer tokens:** Zero-ceremony hierarchical modules (**~10× fewer module tokens** than Rust) and compact canonical IR produce **3.4×–3.95× smaller programs than C11** in double-blinded LLM evaluations.
-- **Instant feedback loops:** **~266 ms** zero-`cc` full self-compilation (**60× faster** than C99 `cc`), sub-millisecond checks, `174/174` Cargo tests, and `193/193` inline stdlib tests running natively in ~675 ms (plus first-class `ultrac test --dst`).
+- **Instant feedback loops:** **~218–262 ms** zero-`cc` full self-compilation (**~60×–72× faster** than C99 `cc`), sub-millisecond checks, `178/178` Cargo tests, and `202/202` inline stdlib tests running natively in ~607 ms (plus first-class `ultrac test --dst`).
 - **Proven native speed on real software:** All **10/10 POSIX/macOS drop-in Unix utilities** pass **`2,273/2,273`** byte-for-byte differential torture tests against Apple `/usr/bin/*` — compiling together in **~264 ms** with zero `libc` — and beat the system tools across the board:
   - `ultragrep` (`318/318`): **7×–108× faster** than `/usr/bin/grep` and faster than **`ripgrep`** on 9/10 benchmarks
   - `ultradiff` (`251/251`): **9.5×–40× faster** than `/usr/bin/diff`
@@ -63,7 +63,7 @@ When an agent hits a bug under chaos, it replays **bit-for-bit from a single see
 | A native, verifiable, live-evolving software substrate purpose-built for AI coding agents | A language meant for humans to hand-write in an editor |
 | Honest about formal verification (`exhaustive:true` when proven, `exhaustive:false` whenever bounded) | A magic theorem prover claiming unbounded proofs where only bounded search ran |
 | Self-hosting, zero-toolchain (`0` `cc`, `0` `libc`), deterministic across CPU and WebAssembly targets | A thin wrapper over LLVM, GCC, Python, or Node |
-| Proven on 34 real applications, 45 pure standard-library modules (`std/crypto`, `std/float64`, `std/compiler`, `std/net/http`, …), and 2,273/2,273 POSIX drop-in tests | A toy benchmark kernel or vaporware whitepaper |
+| Proven on 34 real applications, 46 pure standard-library modules (`std/crypto`, `std/float64`, `std/compiler`, `std/oracle`, `std/net/http`, …), and 2,273/2,273 POSIX drop-in tests | A toy benchmark kernel or vaporware whitepaper |
 
 Want to watch live hot-swapping, Spock-mode verification, and WebAssembly-in-the-browser execution interactively? Explore the **interactive Canvas showcase** in [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) (live at **[ultra.leostera.dev](https://ultra.leostera.dev)**).
 

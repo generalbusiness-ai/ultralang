@@ -4204,3 +4204,94 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v069_ir_opt_inline_and_dce_e2e() {
+    let src = r#"
+use std/compiler
+
+io main ()
+  # 1. Executable module with direct + transitive const getters, pure leaves (incl. param mutation),
+  #    a loop calling leaves, and dead unreachable functions!
+  prog = bytes_new 1024
+  bytes_push prog "io C_BASE ()\n  return 40\nend\n"
+  bytes_push prog "io C_MASK ()\n  return (1 << 13) - 1\nend\n"
+  bytes_push prog "io C_NEG ()\n  return -10\nend\n"
+  bytes_push prog "io C_DERIVED ()\n  return (C_BASE) + 2\nend\n"
+  bytes_push prog "io leaf_clamp (x, lo, hi)\n  return min (max x lo) hi\nend\n"
+  bytes_push prog "io leaf_mut (x)\n  x = x + 7\n  return x * 2\nend\n"
+  bytes_push prog "io leaf_id (x)\n  return x\nend\n"
+  bytes_push prog "io dead_unused (a, b)\n  return a * b + 12345\nend\n"
+  bytes_push prog "io main ()\n  x = 10\n  y = leaf_mut x\n  acc = 0\n  for i in 0..5\n    acc += leaf_clamp (i * 10 - 15) 0 20\n  end\n  return (C_BASE) + (C_MASK) + (C_NEG) + (C_DERIVED) + x + y + (leaf_id 3) + acc\nend\n"
+
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr prog) (bytes_len prog)) != 1; return 10; end
+  # All 9 functions remain in fn_count (canonical metadata preserved).
+  if (ultra_fn_count u) != 9; return 11; end
+  # Verify ZERO OP_CALLs remain inside `main` (all 4 const getters folded + all 3 leaves inlined!).
+  main_id = map_get_i64 u.fn_map "main" 4 (-1)
+  if main_id < 0; return 12; end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  pc = fpc[main_id]
+  epc = fepc[main_id]
+  rem_calls = 0
+  while pc < epc
+    if cv[pc] == 29; rem_calls += 1; end
+    pc += 4
+  end
+  if rem_calls != 0; return 13; end
+  # Verify exact runtime result via VM:
+  # C_BASE=40, C_MASK=8191, C_NEG=-10, C_DERIVED=42, x=10 (NOT corrupted by leaf_mut!),
+  # y=(10+7)*2=34, leaf_id(3)=3, acc=clamp(-15)+clamp(-5)+clamp(5)+clamp(15)+clamp(25)=0+0+5+15+20=40
+  # total = 40 + 8191 - 10 + 42 + 10 + 34 + 3 + 40 = 8350
+  got = ultra_call0 u "main" 4
+  if got != 8350; return 14; end
+  # Verify Pass 2 DCE: only `main` is live (1/9 live, 8/9 dead including folded const getters,
+  # inlined leaves, and `dead_unused`!).
+  live:vec = ultra_opt_dce u 0
+  n_live = 0
+  for f in 0..9
+    n_live += live[f]
+  end
+  if n_live != 1 || live[main_id] != 1; return 15; end
+
+  # 2. Library module (NO `main`): Pass 2 DCE MUST keep ALL functions live!
+  lib = bytes_new 256
+  bytes_push lib "io K ()\n  return 99\nend\n"
+  bytes_push lib "io pub_a (x)\n  return x + (K)\nend\n"
+  bytes_push lib "io pub_b (x)\n  return x * 3\nend\n"
+  ul:UltraEnv = ultra_new
+  if (ultra_compile ul (bytes_ptr lib) (bytes_len lib)) != 1; return 20; end
+  if (ultra_call1 ul "pub_a" 5 1) != 100; return 21; end
+  if (ultra_call1 ul "pub_b" 5 7) != 21; return 22; end
+  llive:vec = ultra_opt_dce ul 0
+  if (llive[0] + llive[1] + llive[2]) != 3; return 23; end
+
+  # 3. Test-mode DCE (`is_test = 1`): keeps test + callees, shakes dead helpers!
+  tsrc = bytes_new 256
+  bytes_push tsrc "io used_h (x)\n  if x <= 0; return 1; end\n  return x * (used_h (x - 1))\nend\n"
+  bytes_push tsrc "io unused_h (x)\n  return x + 5\nend\n"
+  bytes_push tsrc "test t_fact\n  assert_eq (used_h 5) 120\nend\n"
+  ut:UltraEnv = ultra_new
+  if (ultra_compile ut (bytes_ptr tsrc) (bytes_len tsrc)) != 1; return 30; end
+  tlive:vec = ultra_opt_dce ut 1
+  if tlive[0] != 1 || tlive[1] != 0 || tlive[2] != 1; return 31; end
+
+  return 0
+end
+"#;
+    let module = ultra_ir::parse_module(src).expect("parse v069 opt test");
+    let checked = ultra_check::check_module(module).expect("check v069 opt test");
+    let tmp = std::env::temp_dir().join(format!("ultra_v069_opt_e2e_{}", std::process::id()));
+    build_aot_executable(&checked, &[], &tmp).expect("build v069 opt AOT");
+    let output = Command::new(&tmp).output().expect("run v069 opt AOT");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        output.status.success(),
+        "v069_ir_opt_inline_and_dce_e2e failed with code {:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

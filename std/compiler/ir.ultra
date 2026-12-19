@@ -3468,6 +3468,457 @@ io __u_compile_raw (src_p, src_l, err_buf)
 
   return c
 
+# ---- IR-Level Optimization Passes (`__u_opt_inline`, `__u_opt_dce`) ----
+
+# Pass 1: Constant-getter folding (`OP_CALL -> OP_CONST`, zero-alloc in-place)
+#         + tiny 1-BB pure leaf inliner (append-only for callers with leaf calls).
+# Returns `(folded_const_calls << 32) | inlined_leaf_calls`.
+io __u_opt_inline (u:UltraEnv)
+  nf = u.fn_count
+  if nf <= 0
+    return 0
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+
+  fn_kind = array i64 nf
+  fn_cval = array i64 nf
+  fn_ret_pc = array i64 nf
+  fn_mod_param = array i64 nf
+  fn_n_body = array i64 nf
+  cval = array i64 32
+  cdef = array i64 32
+  min_i64 = (-9223372036854775807) - 1
+  n_const_cand = 0
+
+  # Sub-pass 1A: 2-round abstract evaluation of 0-arg constant-returning functions.
+  for round in 0..2
+    for f in 0..nf
+      if fn_kind[f] != 0 || far[f] != 0
+        continue
+      end
+      nl = floc[f]
+      if nl <= 0 || nl > 32
+        continue
+      end
+      pc = fpc[f]
+      epc = fepc[f]
+      if pc >= epc
+        continue
+      end
+      for s in 0..nl
+        cdef[s] = 0
+      end
+      steps = 0
+      while pc < epc && steps <= 24
+        op = cv[pc]
+        dst = cv[pc + 1]
+        a = cv[pc + 2]
+        b = cv[pc + 3]
+        if op == 30
+          if dst >= 0 && dst < nl && cdef[dst] != 0
+            fn_kind[f] = 1
+            fn_cval[f] = cval[dst]
+            n_const_cand += 1
+          end
+          break
+        elif op == 1
+          if dst < 0 || dst >= nl; break; end
+          cval[dst] = a
+          cdef[dst] = 1
+        elif op == 2
+          if dst < 0 || dst >= nl || a < 0 || a >= nl || cdef[a] == 0; break; end
+          cval[dst] = cval[a]
+          cdef[dst] = 1
+        elif op >= 3 && op <= 22
+          if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0 || b >= nl; break; end
+          if cdef[a] == 0 || cdef[b] == 0; break; end
+          av = cval[a]
+          bv = cval[b]
+          if (op == 6 || op == 7) && (bv == 0 || (av == min_i64 && bv == -1)); break; end
+          if (op == 17 || op == 18) && (bv < 0 || bv >= 64); break; end
+          res = 0
+          if op == 3; res = av + bv
+          elif op == 4; res = av - bv
+          elif op == 5; res = av * bv
+          elif op == 6; res = av / bv
+          elif op == 7; res = av % bv
+          elif op == 8; res = if av == bv then 1 else 0 end
+          elif op == 9; res = if av != bv then 1 else 0 end
+          elif op == 10; res = if av < bv then 1 else 0 end
+          elif op == 11; res = if av <= bv then 1 else 0 end
+          elif op == 12; res = if av > bv then 1 else 0 end
+          elif op == 13; res = if av >= bv then 1 else 0 end
+          elif op == 14; res = av & bv
+          elif op == 15; res = av | bv
+          elif op == 16; res = av ^ bv
+          elif op == 17; res = av << bv
+          elif op == 18; res = av >> bv
+          elif op == 19; res = if av != 0 && bv != 0 then 1 else 0 end
+          elif op == 20; res = if av != 0 || bv != 0 then 1 else 0 end
+          elif op == 21; res = if av < bv then av else bv end
+          else; res = if av > bv then av else bv end
+          end
+          cval[dst] = res
+          cdef[dst] = 1
+        elif op >= 23 && op <= 25
+          if dst < 0 || dst >= nl || a < 0 || a >= nl || cdef[a] == 0; break; end
+          av = cval[a]
+          if (op == 23 || op == 25) && av == min_i64; break; end
+          if op == 23; cval[dst] = 0 - av
+          elif op == 24; cval[dst] = if av == 0 then 1 else 0 end
+          else; cval[dst] = if av < 0 then (0 - av) else av end
+          end
+          cdef[dst] = 1
+        elif op == 29 && b == 0
+          if a < 0 || a >= nf || fn_kind[a] != 1 || dst < 0 || dst >= nl; break; end
+          cval[dst] = fn_cval[a]
+          cdef[dst] = 1
+        else
+          break
+        end
+        pc += 4
+        steps += 1
+      end
+    end
+  end
+
+  # In-place 1-for-1 rewrite of EVERY 0-arg constant-getter `OP_CALL -> OP_CONST` (zero alloc!).
+  n_const_fold = 0
+  if n_const_cand > 0
+    clen = vec_len cv
+    p = 0
+    while p < clen
+      if cv[p] == 29 && cv[p + 3] == 0
+        tgt = cv[p + 2]
+        if tgt >= 0 && tgt < nf && fn_kind[tgt] == 1
+          cv[p] = 1
+          cv[p + 2] = fn_cval[tgt]
+          cv[p + 3] = 0
+          n_const_fold += 1
+        end
+      end
+      p += 4
+    end
+  end
+
+  # Sub-pass 1B: Identify tiny straight-line pure leaf functions (<= 10 insns, 1 BB, 0 calls/jumps).
+  n_leaf_cand = 0
+  for f in 0..nf
+    if fn_kind[f] != 0
+      continue
+    end
+    ar = far[f]
+    nl = floc[f]
+    if ar < 0 || ar > 8 || nl <= 0 || nl > 24
+      continue
+    end
+    pc = fpc[f]
+    epc = fepc[f]
+    if pc >= epc
+      continue
+    end
+    for s in 0..nl
+      cdef[s] = if s < ar then 1 else 0 end
+    end
+    nb = 0
+    mm = 0
+    while pc < epc
+      op = cv[pc]
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      b = cv[pc + 3]
+      if op == 30
+        if dst >= 0 && dst < nl && cdef[dst] != 0
+          fn_kind[f] = 2
+          fn_ret_pc[f] = pc
+          fn_mod_param[f] = mm
+          fn_n_body[f] = nb
+          n_leaf_cand += 1
+        end
+        break
+      end
+      if nb >= 10
+        break
+      end
+      if op == 1 || op == 36
+        if dst < 0 || dst >= nl; break; end
+      elif op == 2 || op == 23 || op == 24 || op == 25
+        if dst < 0 || dst >= nl || a < 0 || a >= nl || cdef[a] == 0; break; end
+      elif op >= 3 && op <= 22
+        if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0 || b >= nl; break; end
+        if cdef[a] == 0 || cdef[b] == 0; break; end
+      elif op == 35
+        if dst < 0 || dst >= nl || b < 0 || b >= nl || cdef[b] == 0; break; end
+      else
+        break
+      end
+      cdef[dst] = 1
+      if dst < ar
+        mm = mm | (1 << dst)
+      end
+      nb += 1
+      pc += 4
+    end
+  end
+
+  if n_leaf_cand == 0
+    return n_const_fold << 32
+  end
+
+  # Append-only rewrite ONLY for functions containing at least one inlineable leaf `OP_CALL`.
+  arg_slots = array i64 8
+  slot_map = array i64 24
+  n_leaf_inl = 0
+
+  for f in 0..nf
+    s_pc = fpc[f]
+    e_pc = fepc[f]
+    n_insns = (e_pc - s_pc) >> 2
+    if n_insns > 4000 || floc[f] > 2000
+      continue
+    end
+    has_rw = 0
+    sp = s_pc
+    while sp < e_pc
+      if cv[sp] == 29
+        tgt = cv[sp + 2]
+        if tgt >= 0 && tgt < nf && tgt != f && fn_kind[tgt] == 2
+          has_rw = 1
+          break
+        end
+      end
+      sp += 4
+    end
+    if has_rw == 0
+      continue
+    end
+
+    new_s_pc = vec_len cv
+    is_jt = array i64 (n_insns + 1)
+    pc_map = array i64 (n_insns + 1)
+    jmp_fix = vec_new 16
+    for i in 0..n_insns
+      ip = s_pc + (i << 2)
+      jop = cv[ip]
+      if jop == 26 || jop == 27
+        ti = (cv[ip + 2] - s_pc) >> 2
+        if ti >= 0 && ti <= n_insns
+          is_jt[ti] = 1
+        end
+      end
+    end
+
+    cur_locals = floc[f]
+    cur_insns = n_insns
+    i = 0
+    while i < n_insns
+      ip = s_pc + (i << 2)
+      op = cv[ip]
+      dst = cv[ip + 1]
+      a = cv[ip + 2]
+      b = cv[ip + 3]
+
+      inl_callee = -1
+      inl_ar = 0
+      inl_dst = 0
+      inl_end_i = i
+      if cur_insns <= 4000 && cur_locals <= 2000
+        if op == 29 && b == 0 && a >= 0 && a < nf && a != f && fn_kind[a] == 2 && far[a] == 0
+          inl_callee = a
+          inl_ar = 0
+          inl_dst = dst
+          inl_end_i = i
+        elif op == 28 && dst == 0
+          k = 0
+          while k < 8 && (i + k) < n_insns
+            if k > 0 && is_jt[i + k] != 0; break; end
+            kp = s_pc + ((i + k) << 2)
+            if cv[kp] != 28 || cv[kp + 1] != k; break; end
+            arg_slots[k] = cv[kp + 2]
+            k += 1
+          end
+          if k >= 1 && (i + k) < n_insns && is_jt[i + k] == 0
+            cp = s_pc + ((i + k) << 2)
+            if cv[cp] == 29 && cv[cp + 3] == k
+              cand = cv[cp + 2]
+              if cand >= 0 && cand < nf && cand != f && fn_kind[cand] == 2 && far[cand] == k
+                inl_callee = cand
+                inl_ar = k
+                inl_dst = cv[cp + 1]
+                inl_end_i = i + k
+              end
+            end
+          end
+        end
+      end
+
+      if inl_callee >= 0
+        pc_map[i] = vec_len cv
+        mm = fn_mod_param[inl_callee]
+        for pk in 0..inl_ar
+          if ((mm >> pk) & 1) == 0
+            slot_map[pk] = arg_slots[pk]
+          else
+            slot_map[pk] = cur_locals
+            cur_locals += 1
+            vec_push cv 2
+            vec_push cv slot_map[pk]
+            vec_push cv arg_slots[pk]
+            vec_push cv 0
+          end
+        end
+        cnl = floc[inl_callee]
+        for ls in inl_ar..cnl
+          slot_map[ls] = cur_locals
+          cur_locals += 1
+        end
+        r_pc = fn_ret_pc[inl_callee]
+        ret_slot = cv[r_pc + 1]
+        nb = fn_n_body[inl_callee]
+        fused = 0
+        cp = fpc[inl_callee]
+        while cp < r_pc
+          is_last = if (cp + 4) == r_pc then 1 else 0 end
+          cop = cv[cp]
+          cdst = cv[cp + 1]
+          ca = cv[cp + 2]
+          cb = cv[cp + 3]
+          mdst = slot_map[cdst]
+          if is_last != 0 && cdst == ret_slot && ret_slot >= inl_ar
+            mdst = inl_dst
+            fused = 1
+          end
+          if cop == 1 || cop == 36
+            vec_push cv cop
+            vec_push cv mdst
+            vec_push cv ca
+            vec_push cv 0
+          elif cop == 2 || cop == 23 || cop == 24 || cop == 25
+            vec_push cv cop
+            vec_push cv mdst
+            vec_push cv slot_map[ca]
+            vec_push cv 0
+          elif cop >= 3 && cop <= 22
+            vec_push cv cop
+            vec_push cv mdst
+            vec_push cv slot_map[ca]
+            vec_push cv slot_map[cb]
+          elif cop == 35
+            vec_push cv 35
+            vec_push cv mdst
+            vec_push cv ca
+            vec_push cv slot_map[cb]
+          end
+          cp += 4
+        end
+        if fused == 0
+          vec_push cv 2
+          vec_push cv inl_dst
+          vec_push cv slot_map[ret_slot]
+          vec_push cv 0
+        end
+        cur_insns += nb
+        n_leaf_inl += 1
+        i = inl_end_i + 1
+        continue
+      end
+
+      pc_map[i] = vec_len cv
+      if op == 26 || op == 27
+        vec_push jmp_fix (vec_len cv)
+        ti = (a - s_pc) >> 2
+        vec_push cv op
+        vec_push cv dst
+        vec_push cv ti
+        vec_push cv b
+      else
+        vec_push cv op
+        vec_push cv dst
+        vec_push cv a
+        vec_push cv b
+      end
+      i += 1
+    end
+
+    pc_map[n_insns] = vec_len cv
+    nj = vec_len jmp_fix
+    for ji in 0..nj
+      jpc = jmp_fix[ji]
+      ti = cv[jpc + 2]
+      if ti >= 0 && ti <= n_insns
+        cv[jpc + 2] = pc_map[ti]
+      end
+    end
+    fpc[f] = new_s_pc
+    fepc[f] = vec_len cv
+    floc[f] = cur_locals
+  end
+
+  return (n_const_fold << 32) | n_leaf_inl
+
+# Pass 2: Whole-program call-graph reachability DCE (`__u_opt_dce`).
+# Returns a `vec` of length `u.fn_count` (`1` = reachable/live, `0` = dead).
+# Library modules with no `main` (and `is_test == 0`) keep ALL functions live.
+io __u_opt_dce (u:UltraEnv, is_test)
+  nf = u.fn_count
+  live = vec_new (if nf > 0 then nf else 1 end)
+  if nf <= 0
+    return live
+  end
+  for f in 0..nf
+    vec_push live 0
+  end
+  q = vec_new 64
+  if is_test != 0
+    tfids:vec = u.test_fids
+    tc = u.test_count
+    for ti in 0..tc
+      tf = tfids[ti]
+      if tf >= 0 && tf < nf && live[tf] == 0
+        live[tf] = 1
+        vec_push q tf
+      end
+    end
+  else
+    main_id = map_get_i64 u.fn_map "main" 4 (-1)
+    if main_id < 0
+      for f in 0..nf
+        live[f] = 1
+      end
+      return live
+    end
+    live[main_id] = 1
+    vec_push q main_id
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  qh = 0
+  while qh < (vec_len q)
+    cur = q[qh]
+    qh += 1
+    pc = fpc[cur]
+    epc = fepc[cur]
+    while pc < epc
+      if cv[pc] == 29
+        tgt = cv[pc + 2]
+        if tgt >= 0 && tgt < nf && live[tgt] == 0
+          live[tgt] = 1
+          vec_push q tgt
+        end
+      end
+      pc += 4
+    end
+  end
+  return live
+
+io ultra_opt_dce (u:UltraEnv, is_test)
+  return __u_opt_dce u is_test
+
 # Install a validated `__UComp` into `u` (optionally snapshotting previous epoch for rollback).
 io __u_activate (u:UltraEnv, c:__UComp, save_prev)
   if save_prev != 0 && u.epoch > 0
@@ -3542,6 +3993,7 @@ io __u_activate (u:UltraEnv, c:__UComp, save_prev)
   u.reg_count = c.reg_count
   u.canon_src = __u_build_canon c
   u.hash_hex = blake3_bytes_hex u.canon_src
+  __u_opt_inline u
   u.epoch = u.epoch + 1
   return 1
 

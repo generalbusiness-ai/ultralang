@@ -5,6 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      ultrac_seed_url:
+        description: "Optional saved ultrac seed URL (supports {seed} placeholder, e.g. https://.../releases/download/v0.69.0/{seed}) to run selfhost-only standalone with ZERO Rust jobs"
+        required: false
+        default: ""
+        type: string
+      ultrac_seed_sha256:
+        description: "Optional expected SHA-256 hex digest for ULTRAC_SEED_URL"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -19,6 +30,7 @@ env:
 jobs:
   rust-matrix:
     name: Rust (${{ matrix.target }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ultrac_seed_url == '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -212,6 +224,7 @@ jobs:
 
   bootstrap-selfhost:
     name: Self-Host Bootstrap S1->S2->S3 (${{ matrix.target }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ultrac_seed_url == '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -275,12 +288,15 @@ jobs:
           print(f"Verified PE32+ header in ultrac-windows-x86_64.exe ({len(pe):,} B)")
           '
 
-      - name: Run `ultrac test --native std` (macOS ARM64 zero-cc, PATH="")
-        if: matrix.native_test
+      - name: zero-toolchain-verify
+        id: zero-toolchain-verify
         run: |
           set -euo pipefail
-          env PATH="" "./dist-seeds/${{ matrix.host_seed }}" test --native std --std-dir std
-          env PATH="" "./dist-seeds/${{ matrix.host_seed }}" check examples/ultrac --std-dir std
+          if [ "${{ matrix.native_test }}" = "true" ]; then
+            bash scripts/selfhost-verify.sh "./dist-seeds/${{ matrix.host_seed }}"
+          else
+            bash scripts/selfhost-verify.sh --skip-native-test "./dist-seeds/${{ matrix.host_seed }}"
+          fi
 
       - name: Run `ultrac check` & `ultrac test std` (Linux x86-64 self-hosted)
         if: ${{ !matrix.native_test }}
@@ -319,6 +335,98 @@ jobs:
           path: dist-seeds/*
           retention-days: 90
           if-no-files-found: error
+
+  selfhost-only:
+    name: Self-Host Only — Zero Rust/Cargo/CC (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    needs: [bootstrap-selfhost]
+    if: ${{ !cancelled() && (needs.bootstrap-selfhost.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.ultrac_seed_url != '') || vars.ULTRAC_SEED_URL != '') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            host_seed: ultrac-macos-arm64
+            native_test: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            host_seed: ultrac-linux-x86_64
+            native_test: false
+    env:
+      ULTRAC_SEED_URL: ${{ inputs.ultrac_seed_url || vars.ULTRAC_SEED_URL || '' }}
+      ULTRAC_SEED_SHA256: ${{ inputs.ultrac_seed_sha256 || vars.ULTRAC_SEED_SHA256 || '' }}
+
+    steps:
+      - name: Checkout (source only — zero Rust/C toolchain installed)
+        uses: actions/checkout@v4
+
+      - name: Download standalone `ultrac` seed artifact
+        if: ${{ env.ULTRAC_SEED_URL == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ultrac-bootstrap-seeds-${{ matrix.target }}
+          pattern: ${{ matrix.host_seed }}
+          path: seed-bin
+
+      - name: Fetch standalone `ultrac` seed from `ULTRAC_SEED_URL`
+        if: ${{ env.ULTRAC_SEED_URL != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p seed-bin
+          SEED_NAME="${{ matrix.host_seed }}"
+          URL="${ULTRAC_SEED_URL//\{seed\}/$SEED_NAME}"
+          OUT="seed-bin/${SEED_NAME}"
+          echo "Fetching standalone ultrac seed: ${URL}"
+          curl -fsSL "$URL" -o "$OUT"
+          if [ -n "${ULTRAC_SEED_SHA256}" ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+              ACTUAL="$(sha256sum "$OUT" | awk '{print $1}')"
+            else
+              ACTUAL="$(shasum -a 256 "$OUT" | awk '{print $1}')"
+            fi
+            if [ "$ACTUAL" != "${ULTRAC_SEED_SHA256}" ]; then
+              echo "ERROR: seed SHA-256 mismatch (expected ${ULTRAC_SEED_SHA256}, got ${ACTUAL})" >&2
+              exit 1
+            fi
+            echo "Verified ULTRAC_SEED_SHA256=${ACTUAL}"
+          fi
+
+      - name: Run `scripts/selfhost-verify.sh` with ZERO Rust/Cargo/CC/LD/codesign on PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          SEED="seed-bin/${{ matrix.host_seed }}"
+          chmod +x "$SEED"
+          ls -lh "$SEED"
+
+          # Construct a strict minimal-POSIX PATH containing zero compilers/linkers/toolchains.
+          SHIM_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/posix-only-bin.XXXXXX")"
+          trap 'rm -rf "$SHIM_DIR"' EXIT
+          for bin in sh bash env mktemp rm mkdir cp cat head tail grep awk od tr wc cut cmp basename uname date shasum sha256sum perl; do
+            if p="$(command -v "$bin" 2>/dev/null)"; then
+              ln -sf "$p" "$SHIM_DIR/$bin"
+            fi
+          done
+
+          # Prove ZERO external compiler/linker/signing tools exist on PATH before verifying.
+          env -i PATH="$SHIM_DIR" sh -c '
+            for forbidden in rustc cargo cc clang gcc c++ ld as ar codesign xcrun python3; do
+              if command -v "$forbidden" >/dev/null 2>&1; then
+                echo "ERROR: forbidden toolchain binary on PATH: $forbidden" >&2
+                exit 1
+              fi
+            done
+            echo "Verified zero-toolchain environment: ZERO rustc/cargo/cc/clang/gcc/ld/codesign/python3"
+          '
+
+          # Execute standalone verification (`scripts/selfhost-verify.sh` runs every ultrac call under `env -i PATH=""`).
+          if [ "${{ matrix.native_test }}" = "true" ]; then
+            env -i PATH="$SHIM_DIR" TMPDIR="${RUNNER_TEMP:-/tmp}" bash scripts/selfhost-verify.sh "$SEED"
+          else
+            env -i PATH="$SHIM_DIR" TMPDIR="${RUNNER_TEMP:-/tmp}" bash scripts/selfhost-verify.sh --skip-native-test "$SEED"
+          fi
 
   bootstrap-cross-os-parity:
     name: Cross-OS Seed Bit-for-Bit Parity (macOS ARM64 == Linux x86_64)
