@@ -958,6 +958,102 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     )
     print("             Linux ELF64 pull == macOS Mach-O pull BIT-FOR-BIT | 1-bit tamper rejected (exit 1)")
 
+    # 10G. TRUE MULTI-ARCH ZERO-`cc` CROSS-COMPILATION: Linux x86-64 ELF64 (`--arch x86_64 --os linux`, PATH='')!
+    x64_fib_src = tmp / "x64_fib20.ultra"
+    x64_fib_src.write_text(
+        "fn fib (n:i64) -> i64\n"
+        "  if n <= 1\n"
+        "    return n\n"
+        "  end\n"
+        "  return (fib (n - 1)) + (fib (n - 2))\n"
+        "end\n"
+        "io main ()\n"
+        "  out = bytes_new 64\n"
+        '  bytes_push out "fib(20)="\n'
+        "  bytes_push_i64 out (fib 20)\n"
+        "  bytes_push_u8 out 10\n"
+        "  io_write 1 (bytes_ptr out) (bytes_len out)\n"
+        "  return 0\n"
+        "end\n"
+    )
+    x64_fib_s2 = tmp / "fib20_x86_64_s2"
+    x64_fib_s3 = tmp / "fib20_x86_64_s3"
+    x64_b3_s2 = tmp / "blake3_x86_64_s2"
+    x64_b3_s3 = tmp / "blake3_x86_64_s3"
+
+    _, dt_xf2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(x64_fib_src), "-o", str(x64_fib_s2), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xf3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(x64_fib_src), "-o", str(x64_fib_s3), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xb2 = run([str(nat_s2), "build", "--native", "--arch", "x86_64", "--os", "linux", str(b3_src), "-o", str(x64_b3_s2), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_xb3 = run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(b3_src), "-o", str(x64_b3_s3), "--std-dir", str(STD_DIR)], env=env_empty)
+
+    xf2_b, xf3_b = x64_fib_s2.read_bytes(), x64_fib_s3.read_bytes()
+    xb2_b, xb3_b = x64_b3_s2.read_bytes(), x64_b3_s3.read_bytes()
+    assert xf2_b == xf3_b, "Linux x86-64 ELF64 fib(20) S2 != S3!"
+    assert xb2_b == xb3_b, "Linux x86-64 ELF64 std/blake3 S2 != S3!"
+    xf_sha = hashlib.sha256(xf3_b).hexdigest()
+    xb_sha = hashlib.sha256(xb3_b).hexdigest()
+
+    for label, xbin in [("fib(20)", x64_fib_s3), ("std/blake3", x64_b3_s3)]:
+        pf, _ = run(["file", str(xbin)])
+        fdesc = pf.stdout.decode("utf-8", "replace").strip()
+        assert "ELF 64-bit LSB executable" in fdesc and "x86-64" in fdesc and "statically linked" in fdesc, f"{label}: {fdesc}"
+
+    x64_val_probe = tmp / "verify_x64_elf_probe.ultra"
+    x64_val_probe.write_text(
+        "use std/x86_64\n"
+        "io main ()\n"
+        f'  b1 = file_read "{x64_fib_s3}"\n'
+        f'  b2 = file_read "{x64_b3_s3}"\n'
+        "  assert_eq (elf_validate_x86_64 (bytes_ptr b1) (bytes_len b1)) 1\n"
+        "  assert_eq (elf_validate_x86_64 (bytes_ptr b2) (bytes_len b2)) 1\n"
+        "  return 0\n"
+        "end\n"
+    )
+    run([str(nat_s3), "run", "--native", str(x64_val_probe), "--std-dir", str(STD_DIR)], env=env_empty)
+
+    # Disassemble entire `.text` section of BOTH x86-64 binaries via `llvm-mc --disassemble --triple=x86_64-unknown-linux-gnu`
+    llvm_mc = shutil.which("llvm-mc")
+    if not llvm_mc:
+        for cand in sorted(Path("/opt/homebrew/Cellar/llvm").glob("*/bin/llvm-mc"), reverse=True):
+            llvm_mc = str(cand)
+            break
+    mc_note = "llvm-mc skipped (not installed)"
+    if llvm_mc:
+        fib_ro = xf3_b.index(b"fib(20)=")
+        b3_ro = xb3_b.index(struct.pack("<Q", 1779033703))
+        insn_counts = {}
+        for label, xbuf, ro_off in [("fib20", xf3_b, fib_ro), ("blake3", xb3_b, b3_ro)]:
+            text = xbuf[0x100:ro_off]
+            hx = " ".join(f"0x{bb:02x}" for bb in text)
+            pm = subprocess.run(
+                [llvm_mc, "--disassemble", "--triple=x86_64-unknown-linux-gnu"],
+                input=hx.encode(),
+                capture_output=True,
+            )
+            assert pm.returncode == 0 and pm.stderr == b"", f"llvm-mc failed on {label}: {pm.stderr.decode()}"
+            insn_counts[label] = len([ln for ln in pm.stdout.decode().splitlines() if ln.strip() and not ln.strip().startswith(".")])
+        mc_note = f"llvm-mc 0 err/warn (fib20={insn_counts['fib20']} insns, blake3={insn_counts['blake3']} insns)"
+
+    # Cross-arch `ultrac pull`: recover exact canonical source from Linux x86-64 ELF64 + reject 1-bit tamper!
+    pulled_x64_b3 = tmp / "pulled_b3_from_x86_64.ultra"
+    pulled_arm_b3 = tmp / "pulled_b3_from_arm64.ultra"
+    run([str(nat_s3), "pull", str(x64_b3_s3), "-o", str(pulled_x64_b3)], env=env_empty)
+    run([str(nat_s3), "pull", str(b3_exe), "-o", str(pulled_arm_b3)], env=env_empty)
+    assert pulled_x64_b3.read_bytes() == pulled_arm_b3.read_bytes(), "x86-64 ELF64 pull diverged from ARM64 Mach-O pull!"
+    tamp_x64 = bytearray(xb3_b)
+    upul_x64 = tamp_x64.index(b"UPUL")
+    tamp_x64[upul_x64 + 48] ^= 1
+    tampered_x64_exe = tmp / "blake3_x86_64_tampered"
+    tampered_x64_exe.write_bytes(bytes(tamp_x64))
+    p_tx, _ = run([str(nat_s3), "pull", str(tampered_x64_exe)], env=env_empty, check=False)
+    assert p_tx.returncode == 1, f"expected rc=1 for 1-bit tampered x86-64 binary, got {p_tx.returncode}"
+
+    print(
+        f"  PASS  10G (MULTI-ARCH LINUX x86-64 ELF64, PATH=''): fib(20) {len(xf3_b):,} B ({dt_xf3*1000:.2f} ms, sha={xf_sha[:16]}...), "
+        f"std/blake3 {len(xb3_b):,} B ({dt_xb3*1000:.2f} ms, sha={xb_sha[:16]}...)"
+    )
+    print(f"             S2 == S3 BIT-FOR-BIT | elf_validate_x86_64 == 1 | {mc_note} | pull EXACT + tamper rejected")
+
 
 def main():
     host_ultra = resolve_host_ultra()

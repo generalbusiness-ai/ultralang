@@ -1,0 +1,1202 @@
+# UltraLang Pure Standard Library: std/live
+# 100% pure UltraLang (`ext:0`, zero C runtime additions, `use std/blake3`)
+# Self-Hosted Live Epoch State Snapshot, Schema-Compatibility Verifier,
+# Atomic Hot-Swap, Instant O(1) Rollback & BLAKE3-Verified Binary Checkpointing.
+#
+# Completes Pillar 4/4 of self-hosted UltraLang:
+#   1. Native self-hosting compiler (`std/ultra`, `std/arm64`, `std/x86_64`, `std/macho`, `std/elf`)
+#   2. Exhaustive COI model checker (`std/checker`)
+#   3. Zero-drift binary source recovery (`std/pull`)
+#   4. Live state-preserving hot-swap & instant rollback (`std/live`)
+
+use std/blake3
+
+# XOR-0x5A masked 4-byte checkpoint magic "ULIV" (U=85^90=15, L=76^90=22, I=73^90=19, V=86^90=12)
+const LIVE_ULIV_MASKED = [15, 22, 19, 12]
+
+const LIVE_HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+# Maximum rollback snapshots retained per LiveHost (bounded memory).
+const LIVE_MAX_HISTORY = [16]
+
+# =============================================================================
+# 1. Data Structures
+# =============================================================================
+
+struct LiveSchema
+  reg_count:i64
+  reg_map:i64
+  reg_name_buf:i64
+  reg_name_off:i64
+  reg_name_len:i64
+  reg_min:i64
+  reg_max:i64
+  reg_init:i64
+end
+
+struct LiveSnapshot
+  epoch:i64
+  code_hash:i64
+  reg_count:i64
+  reg_map:i64
+  reg_name_buf:i64
+  reg_name_off:i64
+  reg_name_len:i64
+  reg_min:i64
+  reg_max:i64
+  reg_init:i64
+  reg_val:i64
+end
+
+struct LiveHost
+  epoch:i64
+  code_hash:i64
+  reg_count:i64
+  reg_map:i64
+  reg_name_buf:i64
+  reg_name_off:i64
+  reg_name_len:i64
+  reg_min:i64
+  reg_max:i64
+  reg_init:i64
+  reg_val:i64
+  history:i64
+  max_history:i64
+end
+
+# =============================================================================
+# 2. Internal Binary, Hash & Copy Helpers
+# =============================================================================
+
+io __live_push_u32_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  bytes_push_u8 out ((v >> 16) & 0xFF)
+  bytes_push_u8 out ((v >> 24) & 0xFF)
+  return 0
+
+io __live_push_i64_le (out:bytes, v)
+  __live_push_u32_le out (v & 0xFFFFFFFF)
+  __live_push_u32_le out ((v >> 32) & 0xFFFFFFFF)
+  return 0
+
+io __live_read_u32_le (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+io __live_read_i64_le (p, off)
+  lo = __live_read_u32_le p off
+  hi = __live_read_u32_le p (off + 4)
+  return lo | (hi << 32)
+
+io __live_match_uliv (p, off)
+  for i in 0..4
+    if (ptr_read_u8 p (off + i)) != ((const_get LIVE_ULIV_MASKED i) ^ 0x5A)
+      return 0
+    end
+  end
+  return 1
+
+io __live_fill_hash32 (digest:bytes, src_ptr, src_len)
+  bytes_clear digest
+  for i in 0..32
+    bytes_push_u8 digest 0
+  end
+  slen = if src_ptr == 0 || src_len < 0 then 0 else src_len end
+  blake3_hash src_ptr slen (bytes_ptr digest)
+  return 32
+
+io __live_append_hex32 (hash32:bytes, out_bytes:bytes)
+  hp = bytes_ptr hash32
+  for i in 0..32
+    b = ptr_read_u8 hp i
+    bytes_push_u8 out_bytes (const_get LIVE_HEX ((b >> 4) & 15))
+    bytes_push_u8 out_bytes (const_get LIVE_HEX (b & 15))
+  end
+  return 64
+
+io __live_push_json_escaped (out_bytes:bytes, p, n)
+  bytes_push_u8 out_bytes '"'
+  for i in 0..n
+    c = ptr_read_u8 p i
+    if c == '"' || c == '\\'
+      bytes_push_u8 out_bytes '\\'
+      bytes_push_u8 out_bytes c
+    elif c == 10
+      bytes_push out_bytes "\\n" 2
+    elif c == 13
+      bytes_push out_bytes "\\r" 2
+    elif c == 9
+      bytes_push out_bytes "\\t" 2
+    else
+      bytes_push_u8 out_bytes c
+    end
+  end
+  bytes_push_u8 out_bytes '"'
+  return 0
+
+io __live_copy_vec_into (dst_vec, src_vec)
+  n = vec_len src_vec
+  for i in 0..n
+    vec_push dst_vec (vec_get src_vec i)
+  end
+  return n
+
+io __live_copy_bytes_into (dst_buf:bytes, src_buf:bytes)
+  n = bytes_len src_buf
+  if n > 0
+    bytes_push dst_buf (bytes_ptr src_buf) n
+  end
+  return n
+
+io __live_fill_name_map (m, name_buf:bytes, name_off, name_len, count)
+  nb_p = bytes_ptr name_buf
+  for i in 0..count
+    off = vec_get name_off i
+    nl = vec_get name_len i
+    map_set_i64 m (nb_p + off) nl i
+  end
+  return count
+
+io __live_snapshot_host (h:LiveHost)
+  snap = alloc LiveSnapshot
+  rc = h.reg_count
+  cap = if rc > 8 then rc else 8 end
+  nblen = bytes_len h.reg_name_buf
+  nbcap = if nblen > 16 then nblen else 16 end
+
+  ch = bytes_new 32
+  bytes_push ch (bytes_ptr h.code_hash) 32
+  nb = bytes_new nbcap
+  __live_copy_bytes_into nb h.reg_name_buf
+
+  noff = vec_new cap
+  __live_copy_vec_into noff h.reg_name_off
+  nlen = vec_new cap
+  __live_copy_vec_into nlen h.reg_name_len
+  rmin = vec_new cap
+  __live_copy_vec_into rmin h.reg_min
+  rmax = vec_new cap
+  __live_copy_vec_into rmax h.reg_max
+  rinit = vec_new cap
+  __live_copy_vec_into rinit h.reg_init
+  rval = vec_new cap
+  __live_copy_vec_into rval h.reg_val
+
+  rmap = map_new
+  __live_fill_name_map rmap nb noff nlen rc
+
+  snap.epoch = h.epoch
+  snap.code_hash = ch
+  snap.reg_count = rc
+  snap.reg_name_buf = nb
+  snap.reg_name_off = noff
+  snap.reg_name_len = nlen
+  snap.reg_min = rmin
+  snap.reg_max = rmax
+  snap.reg_init = rinit
+  snap.reg_val = rval
+  snap.reg_map = rmap
+  return snap
+
+io __live_restore_snapshot (h:LiveHost, snap:LiveSnapshot)
+  h.epoch = snap.epoch
+  h.code_hash = snap.code_hash
+  h.reg_count = snap.reg_count
+  h.reg_map = snap.reg_map
+  h.reg_name_buf = snap.reg_name_buf
+  h.reg_name_off = snap.reg_name_off
+  h.reg_name_len = snap.reg_name_len
+  h.reg_min = snap.reg_min
+  h.reg_max = snap.reg_max
+  h.reg_init = snap.reg_init
+  h.reg_val = snap.reg_val
+  return 1
+
+# =============================================================================
+# 3. LiveSchema Builder
+# =============================================================================
+
+# Allocates an empty register schema descriptor for hot-swap verification & migration.
+io live_schema_new ()
+  s = alloc LiveSchema
+  s.reg_count = 0
+  s.reg_map = map_new
+  s.reg_name_buf = bytes_new 64
+  s.reg_name_off = vec_new 8
+  s.reg_name_len = vec_new 8
+  s.reg_min = vec_new 8
+  s.reg_max = vec_new 8
+  s.reg_init = vec_new 8
+  return s
+
+# Adds a bounded register `(name, rmin..rmax, init_val)` to `LiveSchema`.
+# Returns assigned `reg_id` (>= 0), or -1 on invalid bounds / duplicate / empty name.
+io live_schema_add_reg (s:LiveSchema, name_ptr, name_len, rmin, rmax, init_val)
+  if s == 0 || name_ptr == 0 || name_len <= 0 || name_len > 1024
+    return -1
+  end
+  if rmin > rmax || init_val < rmin || init_val > rmax
+    return -1
+  end
+  if (map_has s.reg_map name_ptr name_len) != 0
+    return -1
+  end
+  rid = s.reg_count
+  nb:bytes = s.reg_name_buf
+  off = bytes_len nb
+  bytes_push nb name_ptr name_len
+  vec_push s.reg_name_off off
+  vec_push s.reg_name_len name_len
+  vec_push s.reg_min rmin
+  vec_push s.reg_max rmax
+  vec_push s.reg_init init_val
+  map_set_i64 s.reg_map ((bytes_ptr nb) + off) name_len rid
+  s.reg_count = rid + 1
+  return rid
+
+io live_schema_reg_count (s:LiveSchema)
+  if s == 0
+    return 0
+  end
+  return s.reg_count
+
+io live_schema_find_reg (s:LiveSchema, name_ptr, name_len)
+  if s == 0 || name_ptr == 0 || name_len <= 0
+    return -1
+  end
+  return map_get_i64 s.reg_map name_ptr name_len -1
+
+# =============================================================================
+# 4. LiveHost Epoch & Register Manager
+# =============================================================================
+
+# Creates a new `LiveHost` starting at `epoch = 0` with the 32-byte `std/blake3`
+# digest of `code_hash_ptr[0..code_hash_len]` and bounded rollback history (cap 16).
+io live_new (code_hash_ptr, code_hash_len)
+  h = alloc LiveHost
+  h.epoch = 0
+  ch = bytes_new 32
+  __live_fill_hash32 ch code_hash_ptr code_hash_len
+  h.code_hash = ch
+  h.reg_count = 0
+  h.reg_map = map_new
+  h.reg_name_buf = bytes_new 64
+  h.reg_name_off = vec_new 8
+  h.reg_name_len = vec_new 8
+  h.reg_min = vec_new 8
+  h.reg_max = vec_new 8
+  h.reg_init = vec_new 8
+  h.reg_val = vec_new 8
+  h.history = vec_new 16
+  h.max_history = const_get LIVE_MAX_HISTORY 0
+  return h
+
+# Registers a typed bounded register `(name, rmin..rmax, init_val)` on `LiveHost`.
+# Returns `reg_id` (>= 0), or -1 on invalid bounds / duplicate / empty name.
+io live_add_reg (h:LiveHost, name_ptr, name_len, rmin, rmax, init_val)
+  if h == 0 || name_ptr == 0 || name_len <= 0 || name_len > 1024
+    return -1
+  end
+  if rmin > rmax || init_val < rmin || init_val > rmax
+    return -1
+  end
+  if (map_has h.reg_map name_ptr name_len) != 0
+    return -1
+  end
+  rid = h.reg_count
+  nb:bytes = h.reg_name_buf
+  off = bytes_len nb
+  bytes_push nb name_ptr name_len
+  vec_push h.reg_name_off off
+  vec_push h.reg_name_len name_len
+  vec_push h.reg_min rmin
+  vec_push h.reg_max rmax
+  vec_push h.reg_init init_val
+  vec_push h.reg_val init_val
+  map_set_i64 h.reg_map ((bytes_ptr nb) + off) name_len rid
+  h.reg_count = rid + 1
+  return rid
+
+io live_find_reg (h:LiveHost, name_ptr, name_len)
+  if h == 0 || name_ptr == 0 || name_len <= 0
+    return -1
+  end
+  return map_get_i64 h.reg_map name_ptr name_len -1
+
+io live_reg_count (h:LiveHost)
+  if h == 0
+    return 0
+  end
+  return h.reg_count
+
+io live_get (h:LiveHost, reg_id)
+  if h == 0 || reg_id < 0 || reg_id >= h.reg_count
+    return 0
+  end
+  return vec_get h.reg_val reg_id
+
+io live_get_by_name (h:LiveHost, name_ptr, name_len)
+  rid = live_find_reg h name_ptr name_len
+  if rid < 0
+    return 0
+  end
+  return vec_get h.reg_val rid
+
+# Writes `val` to `reg_id` if and only if `rmin <= val <= rmax`.
+# Returns 1 on commit, 0 on atomic rejection (leaving state untouched).
+io live_set (h:LiveHost, reg_id, val)
+  if h == 0 || reg_id < 0 || reg_id >= h.reg_count
+    return 0
+  end
+  rmin = vec_get h.reg_min reg_id
+  rmax = vec_get h.reg_max reg_id
+  if val < rmin || val > rmax
+    return 0
+  end
+  vec_set h.reg_val reg_id val
+  return 1
+
+io live_set_by_name (h:LiveHost, name_ptr, name_len, val)
+  rid = live_find_reg h name_ptr name_len
+  if rid < 0
+    return 0
+  end
+  return live_set h rid val
+
+io live_reg_min (h:LiveHost, reg_id)
+  if h == 0 || reg_id < 0 || reg_id >= h.reg_count
+    return 0
+  end
+  return vec_get h.reg_min reg_id
+
+io live_reg_max (h:LiveHost, reg_id)
+  if h == 0 || reg_id < 0 || reg_id >= h.reg_count
+    return 0
+  end
+  return vec_get h.reg_max reg_id
+
+io live_reg_init (h:LiveHost, reg_id)
+  if h == 0 || reg_id < 0 || reg_id >= h.reg_count
+    return 0
+  end
+  return vec_get h.reg_init reg_id
+
+io live_epoch (h:LiveHost)
+  if h == 0
+    return 0
+  end
+  return h.epoch
+
+io live_history_len (h:LiveHost)
+  if h == 0
+    return 0
+  end
+  return vec_len h.history
+
+# Writes the 64-byte lowercase BLAKE3 hex digest of active code into `out_bytes`.
+# Returns 64 on success, 0 on invalid arguments.
+io live_hash_hex (h:LiveHost, out_bytes:bytes)
+  if h == 0 || out_bytes == 0
+    return 0
+  end
+  bytes_clear out_bytes
+  return __live_append_hex32 h.code_hash out_bytes
+
+# =============================================================================
+# 5. Schema-Compatibility Checker
+# =============================================================================
+
+# Verifies whether `new_schema` is safely live-evolution compatible with `h`:
+#   1. No existing register may be dropped (prevents silent state loss).
+#   2. Every existing register's live value must satisfy `new_min <= cur_val <= new_max`.
+#   3. Every register in `new_schema` must satisfy `new_min <= new_init <= new_max`.
+#   4. If `strict_widen != 0`, range narrowing on any existing register is rejected
+#      (`new_min <= old_min && new_max >= old_max`), even if `cur_val` fits.
+# Returns 1 if compatible, 0 otherwise.
+io live_check_compat_mode (h:LiveHost, new_schema:LiveSchema, strict_widen)
+  if h == 0 || new_schema == 0
+    return 0
+  end
+
+  # Verify all registers in `new_schema` are self-consistent.
+  ncnt = new_schema.reg_count
+  for j in 0..ncnt
+    nmin = vec_get new_schema.reg_min j
+    nmax = vec_get new_schema.reg_max j
+    ninit = vec_get new_schema.reg_init j
+    if nmin > nmax || ninit < nmin || ninit > nmax
+      return 0
+    end
+  end
+
+  # Verify every existing register in `h` is preserved and live value fits new bounds.
+  ocnt = h.reg_count
+  onb_p = bytes_ptr h.reg_name_buf
+  for i in 0..ocnt
+    off = vec_get h.reg_name_off i
+    nl = vec_get h.reg_name_len i
+    ni = map_get_i64 new_schema.reg_map (onb_p + off) nl -1
+    if ni < 0
+      return 0
+    end
+    cur_val = vec_get h.reg_val i
+    nmin = vec_get new_schema.reg_min ni
+    nmax = vec_get new_schema.reg_max ni
+    if cur_val < nmin || cur_val > nmax
+      return 0
+    end
+    if strict_widen != 0
+      omin = vec_get h.reg_min i
+      omax = vec_get h.reg_max i
+      if nmin > omin || nmax < omax
+        return 0
+      end
+    end
+  end
+  return 1
+
+# Standard UltraLang live-evolution schema compatibility check (`strict_widen = 0`).
+io live_check_compat (h:LiveHost, new_schema:LiveSchema)
+  return live_check_compat_mode h new_schema 0
+
+# =============================================================================
+# 6. Atomic Hot-Swap & Instant O(1) Rollback
+# =============================================================================
+
+# Atomically hot-swaps `h` to `new_schema` + `new_hash_ptr[0..new_hash_len]`.
+# Verifies schema compatibility AND `inv_holds != 0` FIRST (zero side effects on failure).
+# Snapshots current epoch onto bounded rollback stack, migrates existing live register
+# values by name, initializes newly added registers to their defaults, updates active
+# 32-byte BLAKE3 code digest, and increments `epoch += 1`.
+# Returns 1 on commit, 0 on atomic rejection.
+io live_swap_mode (h:LiveHost, new_schema:LiveSchema, new_hash_ptr, new_hash_len, inv_holds, strict_widen)
+  if h == 0 || new_schema == 0 || inv_holds == 0
+    return 0
+  end
+  if (live_check_compat_mode h new_schema strict_widen) == 0
+    return 0
+  end
+
+  # Build migrated register state off to the side before mutating `h`.
+  ncnt = new_schema.reg_count
+  new_map = map_new
+  new_nb = bytes_new ((bytes_len new_schema.reg_name_buf) + 16)
+  new_off = vec_new (ncnt + 4)
+  new_len = vec_new (ncnt + 4)
+  new_min = vec_new (ncnt + 4)
+  new_max = vec_new (ncnt + 4)
+  new_init = vec_new (ncnt + 4)
+  new_val = vec_new (ncnt + 4)
+
+  snb_p = bytes_ptr new_schema.reg_name_buf
+  for j in 0..ncnt
+    soff = vec_get new_schema.reg_name_off j
+    sl = vec_get new_schema.reg_name_len j
+    np = snb_p + soff
+
+    dst_off = bytes_len new_nb
+    bytes_push new_nb np sl
+    vec_push new_off dst_off
+    vec_push new_len sl
+    vec_push new_min (vec_get new_schema.reg_min j)
+    vec_push new_max (vec_get new_schema.reg_max j)
+    ninit = vec_get new_schema.reg_init j
+    vec_push new_init ninit
+
+    oi = map_get_i64 h.reg_map np sl -1
+    if oi >= 0
+      vec_push new_val (vec_get h.reg_val oi)
+    else
+      vec_push new_val ninit
+    end
+  end
+
+  # Populate `new_map` once `new_nb` has reached its final buffer address.
+  new_nb_p = bytes_ptr new_nb
+  for j in 0..ncnt
+    map_set_i64 new_map (new_nb_p + (vec_get new_off j)) (vec_get new_len j) j
+  end
+
+  new_hash = bytes_new 32
+  __live_fill_hash32 new_hash new_hash_ptr new_hash_len
+
+  # Snapshot current epoch onto bounded rollback stack (evicting oldest if > max_history).
+  snap = __live_snapshot_host h
+  vec_push h.history snap
+  hlen = vec_len h.history
+  if hlen > h.max_history
+    for k in 1..hlen
+      vec_set h.history (k - 1) (vec_get h.history k)
+    end
+    vec_trunc h.history h.max_history
+  end
+
+  # Atomic commit to `h`.
+  h.epoch = h.epoch + 1
+  h.code_hash = new_hash
+  h.reg_count = ncnt
+  h.reg_map = new_map
+  h.reg_name_buf = new_nb
+  h.reg_name_off = new_off
+  h.reg_name_len = new_len
+  h.reg_min = new_min
+  h.reg_max = new_max
+  h.reg_init = new_init
+  h.reg_val = new_val
+  return 1
+
+# Standard atomic hot-swap (`strict_widen = 0`).
+io live_swap (h:LiveHost, new_schema:LiveSchema, new_hash_ptr, new_hash_len, inv_holds)
+  return live_swap_mode h new_schema new_hash_ptr new_hash_len inv_holds 0
+
+# Pops the previous epoch snapshot atomically in O(1), restoring exact previous epoch,
+# 32-byte code hash, register schema, and live register values.
+# Returns 1 on rollback, 0 cleanly if no rollback history exists (e.g. at epoch 0).
+io live_rollback (h:LiveHost)
+  if h == 0
+    return 0
+  end
+  hlen = vec_len h.history
+  if hlen <= 0
+    return 0
+  end
+  snap = vec_get h.history (hlen - 1)
+  vec_trunc h.history (hlen - 1)
+  return __live_restore_snapshot h snap
+
+# =============================================================================
+# 7. Deterministic JSON Inspection
+# =============================================================================
+
+# Emits clean deterministic JSON:
+#   {"epoch":...,"hash":"...","history":...,"regs":{...}}
+# into `out_bytes` (clearing any previous contents). Returns byte length, or 0 on error.
+io live_inspect_json (h:LiveHost, out_bytes:bytes)
+  if h == 0 || out_bytes == 0
+    return 0
+  end
+  bytes_clear out_bytes
+  bytes_push out_bytes "{\"epoch\":" 9
+  bytes_push_i64 out_bytes h.epoch
+  bytes_push out_bytes ",\"hash\":\"" 9
+  __live_append_hex32 h.code_hash out_bytes
+  bytes_push out_bytes "\",\"history\":" 12
+  bytes_push_i64 out_bytes (vec_len h.history)
+  bytes_push out_bytes ",\"regs\":{" 9
+
+  nb_p = bytes_ptr h.reg_name_buf
+  rc = h.reg_count
+  for i in 0..rc
+    if i > 0
+      bytes_push_u8 out_bytes ','
+    end
+    off = vec_get h.reg_name_off i
+    nl = vec_get h.reg_name_len i
+    __live_push_json_escaped out_bytes (nb_p + off) nl
+    bytes_push_u8 out_bytes ':'
+    bytes_push_i64 out_bytes (vec_get h.reg_val i)
+  end
+
+  bytes_push out_bytes "}}" 2
+  return bytes_len out_bytes
+
+# =============================================================================
+# 8. BLAKE3-Verified Binary Checkpointing (`ULIV` v1)
+# =============================================================================
+# Wire layout (all integers Little-Endian):
+#   [0..4]    magic "ULIV"
+#   [4..8]    version = 1 (u32 LE)
+#   [8..16]   total_len (u64 LE, including 32-byte trailing BLAKE3 digest)
+#   [16..20]  max_history (u32 LE)
+#   [20..]    active epoch record:
+#               epoch (i64 LE) + code_hash (32B) + reg_count (u32 LE) +
+#               reg_count * (name_len u32 LE + name bytes + min i64 + max i64 + init i64 + val i64)
+#             history_len (u32 LE) +
+#             history_len * snapshot epoch record (oldest -> newest)
+#   [end-32..end] 32-byte BLAKE3(frame[0 .. total_len - 32])
+
+io __live_encode_epoch_record (out:bytes, epoch, code_hash:bytes, reg_count, name_buf:bytes, name_off, name_len, rmin, rmax, rinit, rval)
+  __live_push_i64_le out epoch
+  bytes_push out (bytes_ptr code_hash) 32
+  __live_push_u32_le out reg_count
+  nb_p = bytes_ptr name_buf
+  for i in 0..reg_count
+    off = vec_get name_off i
+    nl = vec_get name_len i
+    __live_push_u32_le out nl
+    bytes_push out (nb_p + off) nl
+    __live_push_i64_le out (vec_get rmin i)
+    __live_push_i64_le out (vec_get rmax i)
+    __live_push_i64_le out (vec_get rinit i)
+    __live_push_i64_le out (vec_get rval i)
+  end
+  return 0
+
+io __live_encode_snapshot (snap:LiveSnapshot, out:bytes)
+  return __live_encode_epoch_record out snap.epoch snap.code_hash snap.reg_count snap.reg_name_buf snap.reg_name_off snap.reg_name_len snap.reg_min snap.reg_max snap.reg_init snap.reg_val
+
+# Serializes full `LiveHost` (active epoch + registers + bounded rollback history) into
+# `out_bytes` with magic `ULIV`, version 1, length header, and 32-byte `std/blake3` digest.
+# Returns encoded byte length, or 0 on invalid arguments.
+io live_checkpoint_encode (h:LiveHost, out_bytes:bytes)
+  if h == 0 || out_bytes == 0
+    return 0
+  end
+  bytes_clear out_bytes
+
+  # Header (16 bytes): magic "ULIV" + version 1 + placeholder total_len (patched below)
+  for i in 0..4
+    bytes_push_u8 out_bytes ((const_get LIVE_ULIV_MASKED i) ^ 0x5A)
+  end
+  __live_push_u32_le out_bytes 1
+  __live_push_i64_le out_bytes 0
+
+  # Body: max_history + active epoch + rollback history
+  __live_push_u32_le out_bytes h.max_history
+  __live_encode_epoch_record out_bytes h.epoch h.code_hash h.reg_count h.reg_name_buf h.reg_name_off h.reg_name_len h.reg_min h.reg_max h.reg_init h.reg_val
+
+  hlen = vec_len h.history
+  __live_push_u32_le out_bytes hlen
+  for s in 0..hlen
+    __live_encode_snapshot (vec_get h.history s) out_bytes
+  end
+
+  # Patch exact total_len = payload_len + 32 (covering header + body + trailing digest)
+  payload_len = bytes_len out_bytes
+  total_len = payload_len + 32
+  op = bytes_ptr out_bytes
+  for k in 0..8
+    ptr_write_u8 op (8 + k) ((total_len >> (k << 3)) & 0xFF)
+  end
+
+  # Compute 32-byte BLAKE3 integrity digest over header + body (`out_bytes[0..payload_len]`)
+  digest = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 digest 0
+  end
+  blake3_hash (bytes_ptr out_bytes) payload_len (bytes_ptr digest)
+  bytes_push out_bytes (bytes_ptr digest) 32
+  return bytes_len out_bytes
+
+# Decodes one epoch record starting at `pos` inside `buf_ptr[0..payload_end]`, populating `snap`.
+# Returns new byte offset (> 0) on success, or -1 on malformed / out-of-bounds input.
+io __live_decode_epoch_into_snap (buf_ptr, pos, payload_end, snap:LiveSnapshot)
+  if pos < 0 || payload_end - pos < 44
+    return -1
+  end
+  snap.epoch = __live_read_i64_le buf_ptr pos
+  pos += 8
+
+  ch = bytes_new 32
+  bytes_push ch (buf_ptr + pos) 32
+  snap.code_hash = ch
+  pos += 32
+
+  rc = __live_read_u32_le buf_ptr pos
+  pos += 4
+  if rc < 0 || rc > 4096
+    return -1
+  end
+
+  nb = bytes_new (rc * 16 + 16)
+  noff = vec_new (rc + 4)
+  nlen = vec_new (rc + 4)
+  rmin_v = vec_new (rc + 4)
+  rmax_v = vec_new (rc + 4)
+  rinit_v = vec_new (rc + 4)
+  rval_v = vec_new (rc + 4)
+  rmap = map_new
+
+  for i in 0..rc
+    if payload_end - pos < 4
+      return -1
+    end
+    nl = __live_read_u32_le buf_ptr pos
+    pos += 4
+    if nl <= 0 || nl > 1024 || payload_end - pos < nl + 32
+      return -1
+    end
+    np = buf_ptr + pos
+    if (map_has rmap np nl) != 0
+      return -1
+    end
+    dst_off = bytes_len nb
+    bytes_push nb np nl
+    pos += nl
+
+    lo = __live_read_i64_le buf_ptr pos
+    pos += 8
+    hi = __live_read_i64_le buf_ptr pos
+    pos += 8
+    ini = __live_read_i64_le buf_ptr pos
+    pos += 8
+    val = __live_read_i64_le buf_ptr pos
+    pos += 8
+
+    if lo > hi || ini < lo || ini > hi || val < lo || val > hi
+      return -1
+    end
+
+    vec_push noff dst_off
+    vec_push nlen nl
+    vec_push rmin_v lo
+    vec_push rmax_v hi
+    vec_push rinit_v ini
+    vec_push rval_v val
+    map_set_i64 rmap np nl i
+  end
+
+  # Rebuild `owned_map` pointing into owned `nb` bytes (never borrows `buf_ptr`).
+  owned_map = map_new
+  __live_fill_name_map owned_map nb noff nlen rc
+  snap.reg_count = rc
+  snap.reg_name_buf = nb
+  snap.reg_name_off = noff
+  snap.reg_name_len = nlen
+  snap.reg_min = rmin_v
+  snap.reg_max = rmax_v
+  snap.reg_init = rinit_v
+  snap.reg_val = rval_v
+  snap.reg_map = owned_map
+  return pos
+
+# Verifies magic `ULIV`, version 1, exact byte length, 32-byte `std/blake3` integrity
+# digest, and structural/bounds invariants, restoring an exact `LiveHost`.
+# Returns restored `LiveHost` handle on success, or `0` on any tamper / truncation / error.
+io live_checkpoint_decode (buf_ptr, buf_len)
+  if buf_ptr == 0 || buf_len < 100
+    return 0
+  end
+  if (__live_match_uliv buf_ptr 0) == 0
+    return 0
+  end
+  ver = __live_read_u32_le buf_ptr 4
+  if ver != 1
+    return 0
+  end
+  total_len = __live_read_i64_le buf_ptr 8
+  if total_len != buf_len
+    return 0
+  end
+
+  # Cryptographically verify 32-byte BLAKE3 integrity digest BEFORE decoding body.
+  payload_end = buf_len - 32
+  expected = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 expected 0
+  end
+  blake3_hash buf_ptr payload_end (bytes_ptr expected)
+  if (mem_eq (bytes_ptr expected) (buf_ptr + payload_end) 32) == 0
+    return 0
+  end
+
+  pos = 16
+  if payload_end - pos < 4
+    return 0
+  end
+  max_hist = __live_read_u32_le buf_ptr pos
+  pos += 4
+  if max_hist < 1 || max_hist > 64
+    return 0
+  end
+
+  # Decode active epoch record
+  active_snap = alloc LiveSnapshot
+  pos = __live_decode_epoch_into_snap buf_ptr pos payload_end active_snap
+  if pos < 0
+    return 0
+  end
+
+  # Decode rollback history stack
+  if payload_end - pos < 4
+    return 0
+  end
+  hlen = __live_read_u32_le buf_ptr pos
+  pos += 4
+  if hlen < 0 || hlen > max_hist
+    return 0
+  end
+
+  hist = vec_new (if hlen > 16 then hlen else 16 end)
+  for s in 0..hlen
+    sn = alloc LiveSnapshot
+    pos = __live_decode_epoch_into_snap buf_ptr pos payload_end sn
+    if pos < 0
+      return 0
+    end
+    vec_push hist sn
+  end
+
+  # Require exact consumption of payload (no trailing junk before BLAKE3 digest).
+  if pos != payload_end
+    return 0
+  end
+
+  h = alloc LiveHost
+  h.max_history = max_hist
+  h.history = hist
+  __live_restore_snapshot h active_snap
+  return h
+
+# =============================================================================
+# 9. Native Inline Unit Tests (>= 8 tests)
+# =============================================================================
+
+test live_init_and_bounds_enforcement
+  h = live_new "module_v0" 9
+  assert_eq (live_epoch h) 0
+  assert_eq (live_history_len h) 0
+  assert_eq (live_reg_count h) 0
+
+  # Verify 64-char BLAKE3 hex matches std/blake3 directly
+  got_hex = bytes_new 64
+  assert_eq (live_hash_hex h got_hex) 64
+  ref_hex = blake3_hex "module_v0" 9
+  assert_eq (mem_eq (bytes_ptr got_hex) (bytes_ptr ref_hex) 64) 1
+
+  # Add bounded registers (including negative bounds)
+  r_cnt = live_add_reg h "count" 5 0 100 10
+  r_tmp = live_add_reg h "temp" 4 -50 50 0
+  assert_eq r_cnt 0
+  assert_eq r_tmp 1
+  assert_eq (live_reg_count h) 2
+  assert_eq (live_get h r_cnt) 10
+  assert_eq (live_get h r_tmp) 0
+
+  # Reject duplicate name or invalid bounds/init
+  assert_eq (live_add_reg h "count" 5 0 10 0) -1
+  assert_eq (live_add_reg h "bad1" 4 10 5 7) -1
+  assert_eq (live_add_reg h "bad2" 4 0 10 11) -1
+
+  # In-range writes commit; out-of-range writes reject atomically!
+  assert_eq (live_set h r_cnt 100) 1
+  assert_eq (live_get h r_cnt) 100
+  assert_eq (live_set h r_cnt 101) 0
+  assert_eq (live_set h r_cnt -1) 0
+  assert_eq (live_get h r_cnt) 100
+
+  assert_eq (live_set h r_tmp -50) 1
+  assert_eq (live_get h r_tmp) -50
+  assert_eq (live_set h r_tmp -51) 0
+  assert_eq (live_set h r_tmp 51) 0
+  assert_eq (live_get h r_tmp) -50
+
+  # Rollback at epoch 0 cleanly returns 0
+  assert_eq (live_rollback h) 0
+  assert_eq (live_epoch h) 0
+end
+
+test live_swap_preserves_state_and_adds_reg
+  h = live_new "v0_code" 7
+  r_msgs = live_add_reg h "msgs" 4 0 100 0
+  r_conns = live_add_reg h "conns" 5 0 16 1
+  assert_eq (live_set h r_msgs 77) 1
+  assert_eq (live_set h r_conns 9) 1
+
+  # Build v1 schema: widen msgs [0..1000], keep conns [0..16], add retries [0..5]=2
+  s1 = live_schema_new
+  assert_eq (live_schema_add_reg s1 "msgs" 4 0 1000 0) 0
+  assert_eq (live_schema_add_reg s1 "conns" 5 0 16 0) 1
+  assert_eq (live_schema_add_reg s1 "retries" 7 0 5 2) 2
+
+  assert_eq (live_check_compat h s1) 1
+  assert_eq (live_swap h s1 "v1_code" 7 1) 1
+
+  assert_eq (live_epoch h) 1
+  assert_eq (live_history_len h) 1
+  assert_eq (live_reg_count h) 3
+  assert_eq (live_get_by_name h "msgs" 4) 77
+  assert_eq (live_get_by_name h "conns" 5) 9
+  assert_eq (live_get_by_name h "retries" 7) 2
+
+  # Widened bound now accepts 500!
+  assert_eq (live_set_by_name h "msgs" 4 500) 1
+  assert_eq (live_get_by_name h "msgs" 4) 500
+
+  # Active code hash updated to BLAKE3("v1_code")
+  hhex = bytes_new 64
+  live_hash_hex h hhex
+  ref1 = blake3_hex "v1_code" 7
+  assert_eq (mem_eq (bytes_ptr hhex) (bytes_ptr ref1) 64) 1
+end
+
+test live_swap_rejects_dropped_reg_atomically
+  h = live_new "v0" 2
+  r_a = live_add_reg h "alpha" 5 0 100 10
+  r_b = live_add_reg h "beta" 4 0 100 20
+  assert_eq (live_set h r_a 42) 1
+  assert_eq (live_set h r_b 84) 1
+
+  # Schema drops "beta" -> MUST be rejected with zero side effects!
+  bad = live_schema_new
+  assert_eq (live_schema_add_reg bad "alpha" 5 0 200 0) 0
+  assert_eq (live_schema_add_reg bad "gamma" 5 0 10 1) 1
+
+  assert_eq (live_check_compat h bad) 0
+  assert_eq (live_swap h bad "v1_bad" 6 1) 0
+
+  # Host completely untouched
+  assert_eq (live_epoch h) 0
+  assert_eq (live_history_len h) 0
+  assert_eq (live_reg_count h) 2
+  assert_eq (live_get h r_a) 42
+  assert_eq (live_get h r_b) 84
+  hhex = bytes_new 64
+  live_hash_hex h hhex
+  ref0 = blake3_hex "v0" 2
+  assert_eq (mem_eq (bytes_ptr hhex) (bytes_ptr ref0) 64) 1
+end
+
+test live_swap_rejects_narrowed_out_of_range_value
+  h = live_new "v0" 2
+  r_x = live_add_reg h "load" 4 0 100 0
+  assert_eq (live_set h r_x 80) 1
+
+  # Narrowing to [0..50] while live value is 80 MUST fail!
+  narrow_bad = live_schema_new
+  assert_eq (live_schema_add_reg narrow_bad "load" 4 0 50 0) 0
+  assert_eq (live_check_compat h narrow_bad) 0
+  assert_eq (live_swap h narrow_bad "v1_narrow" 9 1) 0
+  assert_eq (live_epoch h) 0
+  assert_eq (live_get h r_x) 80
+
+  # Narrowing to [0..90] while live value is 80 succeeds in default mode,
+  # but is rejected in strict_widen=1 mode!
+  narrow_ok = live_schema_new
+  assert_eq (live_schema_add_reg narrow_ok "load" 4 0 90 0) 0
+  assert_eq (live_check_compat_mode h narrow_ok 1) 0
+  assert_eq (live_check_compat h narrow_ok) 1
+  assert_eq (live_swap h narrow_ok "v1_fit" 6 1) 1
+  assert_eq (live_epoch h) 1
+  assert_eq (live_get_by_name h "load" 4) 80
+  assert_eq (live_set_by_name h "load" 4 91) 0
+end
+
+test live_swap_rejects_invariant_violation
+  h = live_new "v0" 2
+  r_bal = live_add_reg h "balance" 7 0 1000 500
+  assert_eq (live_set h r_bal 250) 1
+
+  s1 = live_schema_new
+  assert_eq (live_schema_add_reg s1 "balance" 7 0 2000 0) 0
+  assert_eq (live_schema_add_reg s1 "fee" 3 0 50 5) 1
+
+  # Schema is compatible, but caller's invariant check returned 0 (inv_holds = 0)!
+  assert_eq (live_check_compat h s1) 1
+  assert_eq (live_swap h s1 "v1_broken_inv" 13 0) 0
+
+  # Zero side effects: epoch, history, hash, schema, and values unchanged!
+  assert_eq (live_epoch h) 0
+  assert_eq (live_history_len h) 0
+  assert_eq (live_reg_count h) 1
+  assert_eq (live_get h r_bal) 250
+  hhex = bytes_new 64
+  live_hash_hex h hhex
+  ref0 = blake3_hex "v0" 2
+  assert_eq (mem_eq (bytes_ptr hhex) (bytes_ptr ref0) 64) 1
+end
+
+test live_multi_epoch_rollback_chain
+  h = live_new "ep0" 3
+  r_a = live_add_reg h "a" 1 0 1000 1
+  assert_eq (live_set h r_a 10) 1
+
+  # Swap 0 -> 1 (add "b" = 20)
+  s1 = live_schema_new
+  live_schema_add_reg s1 "a" 1 0 1000 1
+  live_schema_add_reg s1 "b" 1 0 1000 20
+  assert_eq (live_swap h s1 "ep1" 3 1) 1
+  assert_eq (live_set_by_name h "a" 1 11) 1
+  assert_eq (live_set_by_name h "b" 1 22) 1
+
+  # Swap 1 -> 2 (add "c" = 30)
+  s2 = live_schema_new
+  live_schema_add_reg s2 "a" 1 0 1000 1
+  live_schema_add_reg s2 "b" 1 0 1000 20
+  live_schema_add_reg s2 "c" 1 0 1000 30
+  assert_eq (live_swap h s2 "ep2" 3 1) 1
+  assert_eq (live_set_by_name h "a" 1 12) 1
+  assert_eq (live_set_by_name h "c" 1 33) 1
+
+  # Swap 2 -> 3
+  assert_eq (live_swap h s2 "ep3" 3 1) 1
+  assert_eq (live_epoch h) 3
+  assert_eq (live_history_len h) 3
+  assert_eq (live_set_by_name h "a" 1 99) 1
+
+  # Rollback 3 -> 2
+  assert_eq (live_rollback h) 1
+  assert_eq (live_epoch h) 2
+  assert_eq (live_history_len h) 2
+  assert_eq (live_get_by_name h "a" 1) 12
+  assert_eq (live_get_by_name h "c" 1) 33
+  hhex = bytes_new 64
+  live_hash_hex h hhex
+  ref2 = blake3_hex "ep2" 3
+  assert_eq (mem_eq (bytes_ptr hhex) (bytes_ptr ref2) 64) 1
+
+  # Rollback 2 -> 1 (c disappears, b=22, a=11)
+  assert_eq (live_rollback h) 1
+  assert_eq (live_epoch h) 1
+  assert_eq (live_reg_count h) 2
+  assert_eq (live_find_reg h "c" 1) -1
+  assert_eq (live_get_by_name h "a" 1) 11
+  assert_eq (live_get_by_name h "b" 1) 22
+
+  # Rollback 1 -> 0 (b disappears, a=10, hash="ep0")
+  assert_eq (live_rollback h) 1
+  assert_eq (live_epoch h) 0
+  assert_eq (live_history_len h) 0
+  assert_eq (live_reg_count h) 1
+  assert_eq (live_get_by_name h "a" 1) 10
+  live_hash_hex h hhex
+  ref0 = blake3_hex "ep0" 3
+  assert_eq (mem_eq (bytes_ptr hhex) (bytes_ptr ref0) 64) 1
+
+  # Further rollback returns 0 cleanly
+  assert_eq (live_rollback h) 0
+
+  # Verify bounded history stack caps at 16 across 20 swaps
+  s0 = live_schema_new
+  live_schema_add_reg s0 "a" 1 0 1000 1
+  for step in 0..20
+    assert_eq (live_swap h s0 "ep_many" 7 1) 1
+  end
+  assert_eq (live_epoch h) 20
+  assert_eq (live_history_len h) 16
+end
+
+test live_inspect_json_format
+  h = live_new "json_v0" 7
+  live_add_reg h "msgs" 4 0 100 5
+  live_add_reg h "delta" 5 -100 100 -7
+
+  got = bytes_new 256
+  n = live_inspect_json h got
+  assert (n > 0)
+
+  ref_hex = blake3_hex "json_v0" 7
+  want = bytes_new 256
+  bytes_push want "{\"epoch\":0,\"hash\":\"" 19
+  bytes_push want (bytes_ptr ref_hex) 64
+  bytes_push want "\",\"history\":0,\"regs\":{\"msgs\":5,\"delta\":-7}}" 43
+
+  assert_eq n (bytes_len want)
+  assert_eq (mem_eq (bytes_ptr got) (bytes_ptr want) n) 1
+end
+
+test live_checkpoint_roundtrip_and_tamper_rejection
+  # Build a multi-epoch LiveHost with negative & positive values and rollback history
+  h = live_new "ckpt_v0" 7
+  live_add_reg h "jobs" 4 0 1000 3
+  live_add_reg h "temp" 4 -200 200 -42
+  assert_eq (live_set_by_name h "jobs" 4 17) 1
+
+  s1 = live_schema_new
+  live_schema_add_reg s1 "jobs" 4 0 5000 0
+  live_schema_add_reg s1 "temp" 4 -200 200 0
+  live_schema_add_reg s1 "workers" 7 1 64 4
+  assert_eq (live_swap h s1 "ckpt_v1" 7 1) 1
+  assert_eq (live_set_by_name h "jobs" 4 1234) 1
+  assert_eq (live_set_by_name h "workers" 7 12) 1
+
+  # Encode ULIV v1 checkpoint with BLAKE3 integrity digest
+  ckpt = bytes_new 512
+  clen = live_checkpoint_encode h ckpt
+  assert (clen >= 100)
+  assert_eq clen (bytes_len ckpt)
+  assert_eq (ptr_read_u8 (bytes_ptr ckpt) 0) 'U'
+  assert_eq (ptr_read_u8 (bytes_ptr ckpt) 1) 'L'
+  assert_eq (ptr_read_u8 (bytes_ptr ckpt) 2) 'I'
+  assert_eq (ptr_read_u8 (bytes_ptr ckpt) 3) 'V'
+
+  # Decode into fresh LiveHost and verify 100% state + JSON + rollback parity!
+  h2 = live_checkpoint_decode (bytes_ptr ckpt) clen
+  assert (h2 != 0)
+  j1 = bytes_new 256
+  j2 = bytes_new 256
+  live_inspect_json h j1
+  live_inspect_json h2 j2
+  assert_eq (bytes_len j1) (bytes_len j2)
+  assert_eq (mem_eq (bytes_ptr j1) (bytes_ptr j2) (bytes_len j1)) 1
+
+  # Verify bounds preserved on decoded host
+  assert_eq (live_set_by_name h2 "workers" 7 65) 0
+  assert_eq (live_set_by_name h2 "temp" 4 -201) 0
+  assert_eq (live_get_by_name h2 "temp" 4) -42
+
+  # Verify rollback history survived checkpoint roundtrip!
+  assert_eq (live_rollback h2) 1
+  assert_eq (live_epoch h2) 0
+  assert_eq (live_reg_count h2) 2
+  assert_eq (live_get_by_name h2 "jobs" 4) 17
+  assert_eq (live_get_by_name h2 "temp" 4) -42
+
+  # 1-bit tamper rejection: header, body middle, and trailing 32B BLAKE3 digest
+  cp = bytes_ptr ckpt
+  ptr_write_u8 cp 0 ((ptr_read_u8 cp 0) ^ 1)
+  assert_eq (live_checkpoint_decode cp clen) 0
+  ptr_write_u8 cp 0 ((ptr_read_u8 cp 0) ^ 1)
+
+  mid = clen >> 1
+  ptr_write_u8 cp mid ((ptr_read_u8 cp mid) ^ 0x10)
+  assert_eq (live_checkpoint_decode cp clen) 0
+  ptr_write_u8 cp mid ((ptr_read_u8 cp mid) ^ 0x10)
+
+  ptr_write_u8 cp (clen - 1) ((ptr_read_u8 cp (clen - 1)) ^ 0x80)
+  assert_eq (live_checkpoint_decode cp clen) 0
+  ptr_write_u8 cp (clen - 1) ((ptr_read_u8 cp (clen - 1)) ^ 0x80)
+
+  # Truncation rejection
+  assert_eq (live_checkpoint_decode cp (clen - 1)) 0
+  assert_eq (live_checkpoint_decode cp 32) 0
+
+  # Untampered buffer still decodes cleanly
+  h3 = live_checkpoint_decode cp clen
+  assert (h3 != 0)
+  assert_eq (live_epoch h3) 1
+
+  # Empty 0-register, 0-history checkpoint roundtrips cleanly (exact 100-byte minimum frame)
+  he = live_new "" 0
+  ec = bytes_new 128
+  elen = live_checkpoint_encode he ec
+  assert_eq elen 100
+  he2 = live_checkpoint_decode (bytes_ptr ec) elen
+  assert (he2 != 0)
+  assert_eq (live_epoch he2) 0
+  assert_eq (live_reg_count he2) 0
+  assert_eq (live_history_len he2) 0
+  # Trailing 1-byte garbage rejected
+  bytes_push_u8 ec 0
+  assert_eq (live_checkpoint_decode (bytes_ptr ec) (elen + 1)) 0
+end
+
+test live_strict_widen_compat_mode
+  h = live_new "strict_v0" 9
+  live_add_reg h "rate" 4 10 100 50
+
+  # Widening [0..200] passes strict_widen=1
+  wide = live_schema_new
+  live_schema_add_reg wide "rate" 4 0 200 50
+  assert_eq (live_check_compat_mode h wide 1) 1
+  assert_eq (live_swap_mode h wide "strict_v1" 9 1 1) 1
+  assert_eq (live_epoch h) 1
+  assert_eq (live_reg_min h 0) 0
+  assert_eq (live_reg_max h 0) 200
+
+  # Narrowing [5..200] or [0..150] fails strict_widen=1 even though val=50 fits!
+  nar_lo = live_schema_new
+  live_schema_add_reg nar_lo "rate" 4 5 200 50
+  assert_eq (live_check_compat_mode h nar_lo 1) 0
+  assert_eq (live_swap_mode h nar_lo "strict_v2" 9 1 1) 0
+
+  nar_hi = live_schema_new
+  live_schema_add_reg nar_hi "rate" 4 0 150 50
+  assert_eq (live_check_compat_mode h nar_hi 1) 0
+  assert_eq (live_swap_mode h nar_hi "strict_v2" 9 1 1) 0
+  assert_eq (live_epoch h) 1
+end

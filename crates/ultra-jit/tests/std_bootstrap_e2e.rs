@@ -620,6 +620,7 @@ fn stage2_to_stage3_true_self_hosting_fixed_point() {
     let arm64_src = include_str!("../../../std/arm64.ultra");
     let macho_src = include_str!("../../../std/macho.ultra");
     let elf_src = include_str!("../../../std/elf.ultra");
+    let x86_64_src = include_str!("../../../std/x86_64.ultra");
     let pull_src = include_str!("../../../std/pull.ultra");
     let ultra_src = include_str!("../../../std/ultra.ultra");
 
@@ -669,6 +670,7 @@ end
             + arm64_src.len()
             + macho_src.len()
             + elf_src.len()
+            + x86_64_src.len()
             + pull_src.len()
             + ultra_src.len()
             + cli_main.len()
@@ -681,6 +683,8 @@ end
     compiler_src.push_str(macho_src);
     compiler_src.push('\n');
     compiler_src.push_str(elf_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(x86_64_src);
     compiler_src.push('\n');
     compiler_src.push_str(pull_src);
     compiler_src.push('\n');
@@ -2312,4 +2316,358 @@ end
     assert_eq!(String::from_utf8_lossy(&p_run.stdout), "141\n-1\n");
     let _ = std::fs::remove_file(&driver_exe);
     let _ = std::fs::remove_file(&mac_out);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn std_ultra_native_x86_64_cross_compile_e2e() {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    fn find_llvm_mc() -> Option<PathBuf> {
+        if let Ok(out) = Command::new("which").arg("llvm-mc").output()
+            && out.status.success()
+        {
+            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for candidate in [
+            "/opt/homebrew/opt/llvm/bin/llvm-mc",
+            "/usr/local/opt/llvm/bin/llvm-mc",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/opt/homebrew/Cellar/llvm") {
+            let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+            dirs.sort();
+            dirs.reverse();
+            for d in dirs {
+                let p = d.join("bin/llvm-mc");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let ultrac_dir = repo_root.join("examples").join("ultrac");
+    let std_dir = repo_root.join("std");
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+
+    let s1_exe = tmp.join(format!("ultrac_x64_e2e_s1_{pid}"));
+    let nat_s2 = tmp.join(format!("ultrac_x64_e2e_s2_{pid}"));
+    let nat_s3 = tmp.join(format!("ultrac_x64_e2e_s3_{pid}"));
+    let fib_src = tmp.join(format!("ultrac_x64_e2e_fib_{pid}.ultra"));
+    let fib_s2 = tmp.join(format!("ultrac_x64_e2e_fib_s2_{pid}"));
+    let fib_s3 = tmp.join(format!("ultrac_x64_e2e_fib_s3_{pid}"));
+    let b3_src = tmp.join(format!("ultrac_x64_e2e_b3_{pid}.ultra"));
+    let b3_s2 = tmp.join(format!("ultrac_x64_e2e_b3_s2_{pid}"));
+    let b3_s3 = tmp.join(format!("ultrac_x64_e2e_b3_s3_{pid}"));
+    let b3_arm = tmp.join(format!("ultrac_x64_e2e_b3_arm_{pid}"));
+    let val_src = tmp.join(format!("ultrac_x64_e2e_val_{pid}.ultra"));
+    let pulled_x64 = tmp.join(format!("ultrac_x64_e2e_pulled_x64_{pid}.ultra"));
+    let pulled_arm = tmp.join(format!("ultrac_x64_e2e_pulled_arm_{pid}.ultra"));
+    let tampered = tmp.join(format!("ultrac_x64_e2e_tampered_{pid}"));
+
+    // Stage 1 -> Stage 2 -> Stage 3 native ARM64 self-hosted compiler (PATH="")
+    let schema_src =
+        std::fs::read_to_string(ultrac_dir.join("schema.ultra")).expect("read schema.ultra");
+    let main_src =
+        std::fs::read_to_string(ultrac_dir.join("main.ultra")).expect("read main.ultra");
+    let combined = format!("{schema_src}\n{main_src}");
+    let module = ultra_ir::parse_module(&combined).expect("parse examples/ultrac");
+    let checked = ultra_check::check_module(module).expect("check examples/ultrac");
+    build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac_s1");
+
+    let p_s2 = Command::new(&s1_exe)
+        .args([
+            "build",
+            "--native",
+            ultrac_dir.to_str().unwrap(),
+            "-o",
+            nat_s2.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build nat_s2");
+    assert!(
+        p_s2.status.success(),
+        "nat_s2 build failed: {}",
+        String::from_utf8_lossy(&p_s2.stderr)
+    );
+
+    let p_s3 = Command::new(&nat_s2)
+        .env("PATH", "")
+        .args([
+            "build",
+            "--native",
+            ultrac_dir.to_str().unwrap(),
+            "-o",
+            nat_s3.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build nat_s3");
+    assert!(
+        p_s3.status.success(),
+        "nat_s3 build failed: {}",
+        String::from_utf8_lossy(&p_s3.stderr)
+    );
+
+    // 1. Multi-function recursive `fib(20)` + `bytes_push_i64` + `io_write`
+    std::fs::write(
+        &fib_src,
+        r#"fn fib (n:i64) -> i64
+  if n <= 1
+    return n
+  end
+  return (fib (n - 1)) + (fib (n - 2))
+end
+io main ()
+  out = bytes_new 64
+  bytes_push out "fib(20)="
+  bytes_push_i64 out (fib 20)
+  bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  return 0
+end
+"#,
+    )
+    .expect("write fib20 source");
+
+    // 2. Full multi-chunk `std/blake3.ultra` (exercises 7-8 arg stack calls, const arrays, loops, bytes/ptr ops)
+    std::fs::write(
+        &b3_src,
+        r#"use std/blake3
+io main ()
+  out = bytes_new 256
+  h0 = blake3_hex 0 0
+  bytes_push out (bytes_ptr h0) (bytes_len h0)
+  bytes_push_u8 out 10
+  abc = bytes_new 8
+  bytes_push abc "abc"
+  h1 = blake3_bytes_hex abc
+  bytes_push out (bytes_ptr h1) (bytes_len h1)
+  bytes_push_u8 out 10
+  buf = bytes_new 1025
+  for i in 0..1025
+    bytes_push_u8 buf (((i * 251) + 17) & 255)
+  end
+  h2 = blake3_hex (bytes_ptr buf) 1025
+  bytes_push out (bytes_ptr h2) (bytes_len h2)
+  bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  return 0
+end
+"#,
+    )
+    .expect("write blake3 source");
+
+    // Cross-compile both programs using BOTH `ultrac_native_s2` AND `ultrac_native_s3` with `PATH=""`!
+    for (src, o2, o3) in [(&fib_src, &fib_s2, &fib_s3), (&b3_src, &b3_s2, &b3_s3)] {
+        for (compiler, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
+            let p = Command::new(compiler)
+                .env("PATH", "")
+                .args([
+                    "build",
+                    "--native",
+                    "--arch",
+                    "x86_64",
+                    "--os",
+                    "linux",
+                    src.to_str().unwrap(),
+                    "-o",
+                    out_p.to_str().unwrap(),
+                    "--std-dir",
+                    std_dir.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run x86_64 cross-compile");
+            assert!(
+                p.status.success(),
+                "x86_64 cross-compile failed: {}",
+                String::from_utf8_lossy(&p.stderr)
+            );
+        }
+    }
+
+    // Verify S2 == S3 BIT-FOR-BIT determinism on BOTH Linux x86-64 ELF64 executables!
+    let fib_b2 = std::fs::read(&fib_s2).expect("read fib_s2");
+    let fib_b3 = std::fs::read(&fib_s3).expect("read fib_s3");
+    let b3_b2 = std::fs::read(&b3_s2).expect("read b3_s2");
+    let b3_b3 = std::fs::read(&b3_s3).expect("read b3_s3");
+    assert_eq!(fib_b2, fib_b3, "x86-64 fib(20) S2 != S3");
+    assert_eq!(b3_b2, b3_b3, "x86-64 std/blake3 S2 != S3");
+
+    // Verify `file` confirms static Linux x86-64 ELF64!
+    for bin_p in [&fib_s3, &b3_s3] {
+        let pf = Command::new("file")
+            .arg(bin_p)
+            .output()
+            .expect("run file");
+        assert!(pf.status.success());
+        let desc = String::from_utf8_lossy(&pf.stdout);
+        assert!(
+            desc.contains("ELF 64-bit LSB executable")
+                && desc.contains("x86-64")
+                && desc.contains("statically linked"),
+            "unexpected file output: {desc}"
+        );
+    }
+
+    // Verify `elf_validate_x86_64 == 1` using pure-UltraLang `std/x86_64`!
+    std::fs::write(
+        &val_src,
+        format!(
+            "use std/x86_64\nio main ()\n  a = file_read \"{}\"\n  b = file_read \"{}\"\n  assert_eq (elf_validate_x86_64 (bytes_ptr a) (bytes_len a)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr b) (bytes_len b)) 1\n  return 0\nend\n",
+            fib_s3.display(),
+            b3_s3.display()
+        ),
+    )
+    .expect("write validator probe");
+    let p_val = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "run",
+            "--native",
+            val_src.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run elf_validate_x86_64 probe");
+    assert!(
+        p_val.status.success(),
+        "elf_validate_x86_64 failed: {}",
+        String::from_utf8_lossy(&p_val.stderr)
+    );
+
+    // Disassemble ENTIRE `.text` section of BOTH binaries via `llvm-mc --disassemble --triple=x86_64-unknown-linux-gnu`!
+    if let Some(llvm_mc) = find_llvm_mc() {
+        let fib_ro = fib_b3
+            .windows(8)
+            .position(|w| w == b"fib(20)=")
+            .expect("find fib(20)= in rodata");
+        let b3_iv0 = 1779033703u64.to_le_bytes();
+        let b3_ro = b3_b3
+            .windows(8)
+            .position(|w| w == b3_iv0)
+            .expect("find BLAKE3_IV[0] in rodata");
+        for (label, buf, ro_off) in [("fib20", &fib_b3, fib_ro), ("blake3", &b3_b3, b3_ro)] {
+            let text = &buf[0x100..ro_off];
+            assert!(!text.is_empty() && (text.len() & 15) == 0);
+            let hex_in: String = text
+                .iter()
+                .map(|b| format!("0x{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut child = Command::new(&llvm_mc)
+                .args(["--disassemble", "--triple=x86_64-unknown-linux-gnu"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn llvm-mc");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(hex_in.as_bytes())
+                .expect("write hex to llvm-mc");
+            let out = child.wait_with_output().expect("wait llvm-mc");
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "llvm-mc failed on {label} x86-64 .text: rc={:?} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let dis = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                dis.contains("syscall") && dis.contains("callq") && dis.contains("retq"),
+                "{label} disassembly missing expected x86-64 instructions"
+            );
+        }
+    }
+
+    // Verify cross-arch `ultrac pull`: Linux x86-64 ELF64 pull == macOS ARM64 pull BIT-FOR-BIT + 1-bit tamper rejected!
+    let p_arm = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "build",
+            "--native",
+            b3_src.to_str().unwrap(),
+            "-o",
+            b3_arm.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build arm64 blake3");
+    assert!(p_arm.status.success());
+
+    let p_px = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["pull", b3_s3.to_str().unwrap(), "-o", pulled_x64.to_str().unwrap()])
+        .output()
+        .expect("pull x86_64");
+    let p_pa = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["pull", b3_arm.to_str().unwrap(), "-o", pulled_arm.to_str().unwrap()])
+        .output()
+        .expect("pull arm64");
+    assert!(p_px.status.success() && p_pa.status.success());
+    assert_eq!(
+        std::fs::read(&pulled_x64).unwrap(),
+        std::fs::read(&pulled_arm).unwrap(),
+        "x86-64 ELF64 pulled source diverged from ARM64 Mach-O pulled source"
+    );
+
+    let mut tamp_bytes = b3_b3.clone();
+    let upul_pos = tamp_bytes
+        .windows(4)
+        .position(|w| w == b"UPUL")
+        .expect("UPUL capsule in x86-64 ELF64");
+    tamp_bytes[upul_pos + 48] ^= 1;
+    std::fs::write(&tampered, &tamp_bytes).expect("write tampered x86_64");
+    let p_tamp = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["pull", tampered.to_str().unwrap()])
+        .output()
+        .expect("pull tampered x86_64");
+    assert_eq!(
+        p_tamp.status.code(),
+        Some(1),
+        "1-bit tampered x86-64 ELF64 must be rejected by pull"
+    );
+
+    for p in [
+        &s1_exe,
+        &nat_s2,
+        &nat_s3,
+        &fib_src,
+        &fib_s2,
+        &fib_s3,
+        &b3_src,
+        &b3_s2,
+        &b3_s3,
+        &b3_arm,
+        &val_src,
+        &pulled_x64,
+        &pulled_arm,
+        &tampered,
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
 }
