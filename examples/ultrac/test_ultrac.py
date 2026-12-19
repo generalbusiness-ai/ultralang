@@ -1378,6 +1378,105 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "             S2 == S3 BIT-FOR-BIT | checker.wasm (36 / 19 / 2,758 states + exact counterexample) | json.wasm RFC 8259 | WASM->WASM fib(20)=6765, fib(25)=75025 | pull OK"
     )
 
+    # 10K. CROSS-ARCHITECTURE SELF-HOSTING FIXED-POINT IN WEBASSEMBLY (S1 == S2 BIT-FOR-BIT)
+    #      + 4-TARGET CROSS-RUNTIME BIT-FOR-BIT DETERMINISM FROM INSIDE `bun` WEBASSEMBLY!
+    assert len(uc_wb) < 1_450_000, f"WASM optimizer regression: ultrac_compiler.wasm={len(uc_wb)} >= 1,450,000"
+    assert len(chk_wb) < 235_000, f"WASM optimizer regression: checker.wasm={len(chk_wb)} >= 235,000"
+
+    uc_wasm_s2 = tmp / "ultrac_compiler_from_wasm_s2.wasm"
+    b3_h_raw = tmp / "blake3_10k_raw.ultra"
+    b3_h_raw.write_text(
+        (STD_DIR / "blake3.ultra").read_text()
+        + "\nio main ()\n"
+        + "  h0 = blake3_hex 0 0\n"
+        + "  io_write 1 (bytes_ptr h0) (bytes_len h0); io_write 1 \"\\n\" 1\n"
+        + "  h1 = blake3_hex \"abc\" 3\n"
+        + "  io_write 1 (bytes_ptr h1) (bytes_len h1); io_write 1 \"\\n\" 1\n"
+        + "  msg = bytes_new 1025\n"
+        + "  for i in 0..1025; bytes_push_u8 msg (((i * 251) + 17) & 255); end\n"
+        + "  h2 = blake3_hex (bytes_ptr msg) 1025\n"
+        + "  io_write 1 (bytes_ptr h2) (bytes_len h2); io_write 1 \"\\n\" 1\n"
+        + "  return 0\n"
+    )
+    b3_h_tmpw = tmp / "blake3_10k_tmp.wasm"
+    b3_h_canon = tmp / "blake3_10k_canon.ultra"
+    run([str(nat_s3), "build", "--native", "--target", "wasm", str(b3_h_raw), "-o", str(b3_h_tmpw)], env=env_empty)
+    run([str(nat_s3), "pull", str(b3_h_tmpw), "-o", str(b3_h_canon)], env=env_empty)
+
+    ref_m = tmp / "blake3_10k_arm64_macho"
+    ref_ea = tmp / "blake3_10k_arm64_elf"
+    ref_ex = tmp / "blake3_10k_x64_elf"
+    ref_w = tmp / "blake3_10k_wasm.wasm"
+    run([str(nat_s3), "build", "--native", str(b3_h_canon), "-o", str(ref_m)], env=env_empty)
+    run([str(nat_s3), "build", "--native", "--os", "linux", str(b3_h_canon), "-o", str(ref_ea)], env=env_empty)
+    run([str(nat_s3), "build", "--native", "--arch", "x86_64", "--os", "linux", str(b3_h_canon), "-o", str(ref_ex)], env=env_empty)
+    run([str(nat_s3), "build", "--native", "--target", "wasm", str(b3_h_canon), "-o", str(ref_w)], env=env_empty)
+
+    w_m = tmp / "blake3_from_wasm_macho"
+    w_ea = tmp / "blake3_from_wasm_elf_arm64"
+    w_ex = tmp / "blake3_from_wasm_elf_x64"
+    w_w = tmp / "blake3_from_wasm.wasm"
+
+    bun_10k = (
+        "const fs = require('fs');\n"
+        "const readH = (ex, h) => new Uint8Array(ex.memory.buffer, Number(ex.bytes_ptr(h)), Number(ex.bytes_len(h))).slice();\n"
+        "const putBuf = (ex, u8) => { const p = ex.alloc(BigInt(u8.length + 1)); new Uint8Array(ex.memory.buffer).set(u8, Number(p)); return p; };\n"
+        f"const s1B = fs.readFileSync({str(uc_w3)!r}), srcB = fs.readFileSync({str(pulled_uc_w)!r});\n"
+        "const t0 = performance.now();\n"
+        "const ex1 = (await WebAssembly.instantiate(s1B)).instance.exports;\n"
+        "const tInst = performance.now() - t0;\n"
+        "const p1 = putBuf(ex1, srcB); const e1 = ex1.ultra_new();\n"
+        "if (ex1.ultra_compile(e1, p1, BigInt(srcB.length)) !== 1n) throw new Error('WASM-in-WASM ultra_compile failed');\n"
+        "const s2B = readH(ex1, ex1.ultra_emit_native_wasm(e1));\n"
+        "const tSelf = performance.now() - t0;\n"
+        "if (!WebAssembly.validate(s2B)) throw new Error('s2.wasm invalid');\n"
+        f"fs.writeFileSync({str(uc_wasm_s2)!r}, s2B);\n"
+        # Instantiate S2 inside bun: verify fib(20) === 6765n AND emit all 4 targets for BLAKE3 harness!
+        "const ex2 = (await WebAssembly.instantiate(s2B)).instance.exports;\n"
+        "const fibB = new TextEncoder().encode('io fib (n)\\n  if n <= 1; return n; end\\n  a = 0; b = 1\\n  for i in 2..(n + 1); t = a + b; a = b; b = t; end\\n  return b\\n');\n"
+        "const fp = putBuf(ex2, fibB); const fe = ex2.ultra_new();\n"
+        "if (ex2.ultra_compile(fe, fp, BigInt(fibB.length)) !== 1n) throw new Error('S2 fib compile failed');\n"
+        "const fx = (await WebAssembly.instantiate(readH(ex2, ex2.ultra_emit_native_wasm(fe)))).instance.exports;\n"
+        "if (fx.fib(20n) !== 6765n) throw new Error('S2 fib(20)=' + fx.fib(20n));\n"
+        f"const b3B = fs.readFileSync({str(b3_h_canon)!r});\n"
+        "const bp = putBuf(ex2, b3B); const be = ex2.ultra_new();\n"
+        "if (ex2.ultra_compile(be, bp, BigInt(b3B.length)) !== 1n) throw new Error('S2 b3 compile failed');\n"
+        f"fs.writeFileSync({str(w_m)!r}, readH(ex2, ex2.ultra_emit_native_arm64_os(be, 0n)));\n"
+        f"fs.writeFileSync({str(w_ea)!r}, readH(ex2, ex2.ultra_emit_native_arm64_os(be, 1n)));\n"
+        f"fs.writeFileSync({str(w_ex)!r}, readH(ex2, ex2.ultra_emit_native_x86_64(be)));\n"
+        f"fs.writeFileSync({str(w_w)!r}, readH(ex2, ex2.ultra_emit_native_wasm(be)));\n"
+        "console.log('WASM_10K_OK:' + tInst.toFixed(1) + ':' + tSelf.toFixed(1) + ':' + (ex1.memory.buffer.byteLength >> 16));\n"
+    )
+    p_10k, _ = run([bun_bin, "-e", bun_10k])
+    assert b"WASM_10K_OK:" in p_10k.stdout, p_10k.stdout
+    t_inst_ms, t_self_ms, wasm_pages = p_10k.stdout.decode().split("WASM_10K_OK:")[1].strip().split(":")
+
+    uc_s2_b = uc_wasm_s2.read_bytes()
+    sha_s1 = hashlib.sha256(uc_wb).hexdigest()
+    sha_s2 = hashlib.sha256(uc_s2_b).hexdigest()
+    assert uc_s2_b == uc_wb, f"WASM-in-WASM fixed-point FAILED: S1={sha_s1} vs S2={sha_s2}"
+
+    os.chmod(w_m, 0o755)
+    run(["codesign", "-v", "--verbose=4", str(w_m)])
+    p_b3_nat, _ = run([str(w_m)])
+    b3_lines = p_b3_nat.stdout.decode().strip().splitlines()
+    assert b3_lines == [
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+        "baf25a63fda4c436b4473e5251b1184067dbdf7093a77454b98eb524e42aee60",
+    ], f"WASM-emitted Mach-O BLAKE3 vectors failed: {b3_lines}"
+
+    for lbl, pw, pn in [("Mach-O ARM64", w_m, ref_m), ("ELF64 ARM64", w_ea, ref_ea), ("ELF64 x86-64", w_ex, ref_ex), ("WASM", w_w, ref_w)]:
+        assert pw.read_bytes() == pn.read_bytes(), f"4-target cross-runtime mismatch ({lbl})!"
+
+    print(
+        f"  PASS  10K (WASM-IN-WASM S1 == S2 FIXED-POINT + 4-TARGET CROSS-RUNTIME DETERMINISM IN BUN): "
+        f"ultrac_compiler.wasm {len(uc_wb):,} B (inst {t_inst_ms} ms, self-compile {t_self_ms} ms, {wasm_pages} pages, sha256={sha_s1[:16]}...)"
+    )
+    print(
+        "             S1(ARM64) == S2(WASM) BIT-FOR-BIT | S2 fib(20)=6765 | 4/4 targets (Mach-O ARM64 + codesign -v + native 3/3 BLAKE3, Linux ARM64 ELF64, Linux x86-64 ELF64, WASM) BIT-FOR-BIT IDENTICAL!"
+    )
+
 
 def main():
     host_ultra = resolve_host_ultra()

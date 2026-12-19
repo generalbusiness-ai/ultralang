@@ -3298,3 +3298,152 @@ console.log("V061_WASM_E2E_OK");
         let _ = std::fs::remove_file(f);
     }
 }
+
+#[test]
+fn ultrac_v062_wasm_in_wasm_fixed_point_and_4target_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let ultrac_dir = repo_root.join("examples").join("ultrac");
+    let std_dir = repo_root.join("std");
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+
+    let s1_exe = tmp.join(format!("ultrac_v062_s1_{pid}"));
+    let nat_s2 = tmp.join(format!("ultrac_v062_s2_{pid}"));
+    let nat_s3 = tmp.join(format!("ultrac_v062_s3_{pid}"));
+    let uc_s1_w = tmp.join(format!("ultrac_v062_uc_s1_{pid}.wasm"));
+    let uc_s2_w = tmp.join(format!("ultrac_v062_uc_s2_{pid}.wasm"));
+    let chk_w = tmp.join(format!("ultrac_v062_chk_{pid}.wasm"));
+    let merged_uc = tmp.join(format!("ultrac_v062_merged_{pid}.ultra"));
+    let b3_raw = tmp.join(format!("ultrac_v062_b3_raw_{pid}.ultra"));
+    let b3_tmpw = tmp.join(format!("ultrac_v062_b3_tmp_{pid}.wasm"));
+    let b3_canon = tmp.join(format!("ultrac_v062_b3_canon_{pid}.ultra"));
+    let ref_m = tmp.join(format!("ultrac_v062_ref_macho_{pid}"));
+    let ref_ea = tmp.join(format!("ultrac_v062_ref_elf_arm64_{pid}"));
+    let ref_ex = tmp.join(format!("ultrac_v062_ref_elf_x64_{pid}"));
+    let ref_w = tmp.join(format!("ultrac_v062_ref_wasm_{pid}.wasm"));
+    let w_m = tmp.join(format!("ultrac_v062_wasm_macho_{pid}"));
+    let w_ea = tmp.join(format!("ultrac_v062_wasm_elf_arm64_{pid}"));
+    let w_ex = tmp.join(format!("ultrac_v062_wasm_elf_x64_{pid}"));
+    let w_w = tmp.join(format!("ultrac_v062_wasm_wasm_{pid}.wasm"));
+
+    let schema_src = std::fs::read_to_string(ultrac_dir.join("schema.ultra")).unwrap();
+    let main_src = std::fs::read_to_string(ultrac_dir.join("main.ultra")).unwrap();
+    let module = ultra_ir::parse_module(&format!("{schema_src}\n{main_src}")).unwrap();
+    let checked = ultra_check::check_module(module).unwrap();
+    build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac_s1");
+
+    let run_ok = |bin: &PathBuf, args: &[&str], empty_path: bool| {
+        let mut cmd = Command::new(bin);
+        if empty_path {
+            cmd.env("PATH", "");
+        }
+        let out = cmd.args(args).output().expect("spawn");
+        assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        out
+    };
+
+    let std_s = std_dir.to_str().unwrap();
+    let uc_s = ultrac_dir.to_str().unwrap();
+    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--std-dir", std_s], false);
+    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasm", std_dir.join("ultra.ultra").to_str().unwrap(), "-o", uc_s1_w.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasm", std_dir.join("checker.ultra").to_str().unwrap(), "-o", chk_w.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&nat_s3, &["pull", uc_s1_w.to_str().unwrap(), "-o", merged_uc.to_str().unwrap()], true);
+
+    // Assert WASM codegen optimizer shrinkage vs v0.61 baseline (1,735,946 B / 296,547 B)
+    let uc_s1_bytes = std::fs::read(&uc_s1_w).unwrap();
+    let chk_bytes = std::fs::read(&chk_w).unwrap();
+    assert!(uc_s1_bytes.len() < 1_450_000, "ultrac_compiler.wasm={} >= 1,450,000", uc_s1_bytes.len());
+    assert!(chk_bytes.len() < 235_000, "checker.wasm={} >= 235,000", chk_bytes.len());
+
+    // Canonical BLAKE3 harness for 4-target cross-runtime parity
+    let b3_src = format!(
+        "{}\nio main ()\n  h0 = blake3_hex 0 0\n  io_write 1 (bytes_ptr h0) (bytes_len h0); io_write 1 \"\\n\" 1\n  h1 = blake3_hex \"abc\" 3\n  io_write 1 (bytes_ptr h1) (bytes_len h1); io_write 1 \"\\n\" 1\n  msg = bytes_new 1025\n  for i in 0..1025; bytes_push_u8 msg (((i * 251) + 17) & 255); end\n  h2 = blake3_hex (bytes_ptr msg) 1025\n  io_write 1 (bytes_ptr h2) (bytes_len h2); io_write 1 \"\\n\" 1\n  return 0\n",
+        std::fs::read_to_string(std_dir.join("blake3.ultra")).unwrap()
+    );
+    std::fs::write(&b3_raw, b3_src).unwrap();
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasm", b3_raw.to_str().unwrap(), "-o", b3_tmpw.to_str().unwrap()], true);
+    run_ok(&nat_s3, &["pull", b3_tmpw.to_str().unwrap(), "-o", b3_canon.to_str().unwrap()], true);
+    let b3_c = b3_canon.to_str().unwrap();
+    run_ok(&nat_s3, &["build", "--native", b3_c, "-o", ref_m.to_str().unwrap()], true);
+    run_ok(&nat_s3, &["build", "--native", "--os", "linux", b3_c, "-o", ref_ea.to_str().unwrap()], true);
+    run_ok(&nat_s3, &["build", "--native", "--arch", "x86_64", "--os", "linux", b3_c, "-o", ref_ex.to_str().unwrap()], true);
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasm", b3_c, "-o", ref_w.to_str().unwrap()], true);
+
+    // Proof 1 (WASM-in-WASM S1 == S2 fixed-point) + Proof 2 (4-target emission from inside WASM)
+    let bun_script = format!(
+        r#"
+const fs = require("fs");
+const readH = (ex, h) => new Uint8Array(ex.memory.buffer, Number(ex.bytes_ptr(h)), Number(ex.bytes_len(h))).slice();
+const putBuf = (ex, u8) => {{ const p = ex.alloc(BigInt(u8.length + 1)); new Uint8Array(ex.memory.buffer).set(u8, Number(p)); return p; }};
+const ex1 = (await WebAssembly.instantiate(fs.readFileSync({s1:?}))).instance.exports;
+const srcB = fs.readFileSync({merged:?});
+const e1 = ex1.ultra_new();
+if (ex1.ultra_compile(e1, putBuf(ex1, srcB), BigInt(srcB.length)) !== 1n) throw new Error("s1 compile failed");
+const s2B = readH(ex1, ex1.ultra_emit_native_wasm(e1));
+if (!WebAssembly.validate(s2B)) throw new Error("s2 invalid");
+fs.writeFileSync({s2:?}, s2B);
+const ex2 = (await WebAssembly.instantiate(s2B)).instance.exports;
+const fibB = new TextEncoder().encode("io fib (n)\n  if n <= 1; return n; end\n  a = 0; b = 1\n  for i in 2..(n + 1); t = a + b; a = b; b = t; end\n  return b\n");
+const fe = ex2.ultra_new();
+if (ex2.ultra_compile(fe, putBuf(ex2, fibB), BigInt(fibB.length)) !== 1n) throw new Error("s2 fib failed");
+const fx = (await WebAssembly.instantiate(readH(ex2, ex2.ultra_emit_native_wasm(fe)))).instance.exports;
+if (fx.fib(20n) !== 6765n) throw new Error("fib(20) mismatch");
+const b3B = fs.readFileSync({b3c:?});
+const be = ex2.ultra_new();
+if (ex2.ultra_compile(be, putBuf(ex2, b3B), BigInt(b3B.length)) !== 1n) throw new Error("s2 b3 failed");
+fs.writeFileSync({wm:?}, readH(ex2, ex2.ultra_emit_native_arm64_os(be, 0n)));
+fs.writeFileSync({wea:?}, readH(ex2, ex2.ultra_emit_native_arm64_os(be, 1n)));
+fs.writeFileSync({wex:?}, readH(ex2, ex2.ultra_emit_native_x86_64(be)));
+fs.writeFileSync({ww:?}, readH(ex2, ex2.ultra_emit_native_wasm(be)));
+console.log("V062_WASM_FIXED_POINT_OK");
+"#,
+        s1 = uc_s1_w.to_str().unwrap(),
+        merged = merged_uc.to_str().unwrap(),
+        s2 = uc_s2_w.to_str().unwrap(),
+        b3c = b3_c,
+        wm = w_m.to_str().unwrap(),
+        wea = w_ea.to_str().unwrap(),
+        wex = w_ex.to_str().unwrap(),
+        ww = w_w.to_str().unwrap(),
+    );
+    let p_bun = Command::new("bun").args(["-e", &bun_script]).output().expect("bun");
+    assert!(p_bun.status.success(), "bun failed: {}", String::from_utf8_lossy(&p_bun.stderr));
+    assert!(String::from_utf8_lossy(&p_bun.stdout).contains("V062_WASM_FIXED_POINT_OK"));
+
+    // Assert BIT-FOR-BIT S1(ARM64) == S2(WASM) AND 4-for-4 cross-runtime bit-for-bit parity!
+    assert_eq!(uc_s1_bytes, std::fs::read(&uc_s2_w).unwrap(), "WASM-in-WASM S1 != S2");
+    assert_eq!(std::fs::read(&w_m).unwrap(), std::fs::read(&ref_m).unwrap(), "Mach-O ARM64 WASM != ARM64");
+    assert_eq!(std::fs::read(&w_ea).unwrap(), std::fs::read(&ref_ea).unwrap(), "ELF64 ARM64 WASM != ARM64");
+    assert_eq!(std::fs::read(&w_ex).unwrap(), std::fs::read(&ref_ex).unwrap(), "ELF64 x86-64 WASM != ARM64");
+    assert_eq!(std::fs::read(&w_w).unwrap(), std::fs::read(&ref_w).unwrap(), "WASM WASM != ARM64");
+
+    // Verify codesign & execute WASM-emitted Mach-O natively on Apple Silicon!
+    std::fs::set_permissions(&w_m, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cs = Command::new("codesign").args(["-v", "--verbose=4", w_m.to_str().unwrap()]).output().expect("codesign");
+    assert!(cs.status.success(), "codesign failed: {}", String::from_utf8_lossy(&cs.stderr));
+    let nat_out = Command::new(&w_m).output().expect("exec wasm-emitted macho");
+    assert!(nat_out.status.success());
+    let got = String::from_utf8(nat_out.stdout).unwrap();
+    let lines: Vec<&str> = got.trim().lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+            "baf25a63fda4c436b4473e5251b1184067dbdf7093a77454b98eb524e42aee60",
+        ]
+    );
+
+    for f in [
+        &s1_exe, &nat_s2, &nat_s3, &uc_s1_w, &uc_s2_w, &chk_w, &merged_uc,
+        &b3_raw, &b3_tmpw, &b3_canon, &ref_m, &ref_ea, &ref_ex, &ref_w,
+        &w_m, &w_ea, &w_ex, &w_w,
+    ] {
+        let _ = std::fs::remove_file(f);
+    }
+}

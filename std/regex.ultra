@@ -1,0 +1,1634 @@
+# UltraLang Pure Standard Library: std/regex
+# 100% pure UltraLang (`ext:0`, ZERO C regex calls, ZERO C runtime additions).
+# Guaranteed Linear-Time O(N * M) Thompson NFA / Lock-Step PikeVM Regular Expression
+# Engine with Capture Groups (0..9) — 100% Immune to Catastrophic Backtracking (ReDoS).
+
+# =============================================================================
+# 1. Constants: Bytecode Opcodes, AST Node Kinds & Compile Limits
+# =============================================================================
+
+io _RE_OP_LIT ()
+  return 1
+
+io _RE_OP_ANY ()
+  return 2
+
+io _RE_OP_CLASS ()
+  return 3
+
+io _RE_OP_BOL ()
+  return 4
+
+io _RE_OP_EOL ()
+  return 5
+
+io _RE_OP_JMP ()
+  return 6
+
+io _RE_OP_SPLIT ()
+  return 7
+
+io _RE_OP_SAVE ()
+  return 8
+
+io _RE_OP_MATCH ()
+  return 9
+
+io _RE_AST_EMPTY ()
+  return 1
+
+io _RE_AST_LIT ()
+  return 2
+
+io _RE_AST_ANY ()
+  return 3
+
+io _RE_AST_CLASS ()
+  return 4
+
+io _RE_AST_BOL ()
+  return 5
+
+io _RE_AST_EOL ()
+  return 6
+
+io _RE_AST_CONCAT ()
+  return 7
+
+io _RE_AST_ALT ()
+  return 8
+
+io _RE_AST_REP ()
+  return 9
+
+io _RE_AST_GROUP ()
+  return 10
+
+io _RE_MAX_QUANT ()
+  return 64
+
+io _RE_MAX_DEPTH ()
+  return 64
+
+io _RE_MAX_INSTS ()
+  return 4096
+
+io _RE_MAX_AST ()
+  return 2048
+
+# =============================================================================
+# 2. Core Data Structures
+# =============================================================================
+
+struct Regex
+  ok:i64
+  inst_count:i64
+  class_count:i64
+  group_count:i64
+  num_slots:i64
+  ops:i64
+  arg0:i64
+  arg1:i64
+  classes:i64
+  visited_gen:i64
+  gen_counter:i64
+  clist_pc:i64
+  clist_caps:i64
+  nlist_pc:i64
+  nlist_caps:i64
+  dfs_stk:i64
+  dfs_val:i64
+  work_caps:i64
+  best_caps:i64
+end
+
+struct _ReParser
+  pat_ptr:i64
+  pat_len:i64
+  pos:i64
+  err:i64
+  depth:i64
+  group_count:i64
+  ast_count:i64
+  ast_kind:i64
+  ast_a:i64
+  ast_b:i64
+  ast_c:i64
+  ast_d:i64
+  class_count:i64
+  classes:i64
+end
+
+# =============================================================================
+# 3. 256-Bit Character Class Bitmap Helpers (4 x i64 words)
+# =============================================================================
+
+io __re_bm_set (bm, ch)
+  widx = (ch >> 6) & 3
+  bit = 1 << (ch & 63)
+  vec_set bm widx ((vec_get bm widx) | bit)
+  return 0
+
+io __re_bm_set_range (bm, lo, hi)
+  ch = lo
+  while ch <= hi
+    __re_bm_set bm ch
+    ch += 1
+  end
+  return 0
+
+io __re_bm_or_inverted (dst, src)
+  for k in 0..4
+    v = (vec_get src k) ^ -1
+    vec_set dst k ((vec_get dst k) | v)
+  end
+  return 0
+
+io __re_bm_add_shorthand (bm, code)
+  if code == 'd'
+    __re_bm_set_range bm '0' '9'
+  elif code == 'D'
+    tmp = vec_new 4
+    vec_push tmp 0
+    vec_push tmp 0
+    vec_push tmp 0
+    vec_push tmp 0
+    __re_bm_set_range tmp '0' '9'
+    __re_bm_or_inverted bm tmp
+  elif code == 'w'
+    __re_bm_set_range bm '0' '9'
+    __re_bm_set_range bm 'A' 'Z'
+    __re_bm_set bm '_'
+    __re_bm_set_range bm 'a' 'z'
+  elif code == 'W'
+    tmp = vec_new 4
+    vec_push tmp 0
+    vec_push tmp 0
+    vec_push tmp 0
+    vec_push tmp 0
+    __re_bm_set_range tmp '0' '9'
+    __re_bm_set_range tmp 'A' 'Z'
+    __re_bm_set tmp '_'
+    __re_bm_set_range tmp 'a' 'z'
+    __re_bm_or_inverted bm tmp
+  elif code == 's'
+    __re_bm_set bm 32
+    __re_bm_set bm 9
+    __re_bm_set bm 10
+    __re_bm_set bm 13
+    __re_bm_set bm 12
+    __re_bm_set bm 11
+  elif code == 'S'
+    tmp = vec_new 4
+    vec_push tmp 0
+    vec_push tmp 0
+    vec_push tmp 0
+    vec_push tmp 0
+    __re_bm_set tmp 32
+    __re_bm_set tmp 9
+    __re_bm_set tmp 10
+    __re_bm_set tmp 13
+    __re_bm_set tmp 12
+    __re_bm_set tmp 11
+    __re_bm_or_inverted bm tmp
+  end
+  return 0
+
+io __re_add_class (p:_ReParser, bm)
+  cid = p.class_count
+  vec_push p.classes (vec_get bm 0)
+  vec_push p.classes (vec_get bm 1)
+  vec_push p.classes (vec_get bm 2)
+  vec_push p.classes (vec_get bm 3)
+  p.class_count = cid + 1
+  return cid
+
+io __re_is_alnum (c)
+  if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+    return 1
+  end
+  return 0
+
+io __re_is_shorthand (c)
+  if c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S'
+    return 1
+  end
+  return 0
+
+# =============================================================================
+# 4. Recursive-Descent Pattern Parser -> Compact Flat AST
+# =============================================================================
+
+io __re_ast_new (p:_ReParser, kind, a, b, c, d)
+  if p.ast_count >= (_RE_MAX_AST)
+    p.err = 1
+    return -1
+  end
+  nid = p.ast_count
+  vec_push p.ast_kind kind
+  vec_push p.ast_a a
+  vec_push p.ast_b b
+  vec_push p.ast_c c
+  vec_push p.ast_d d
+  p.ast_count = nid + 1
+  return nid
+
+# Parses a single character-class item starting at `p.pos`.
+# Returns:
+#   >= 0   : single literal byte value (0..255)
+#   <= -10 : shorthand class code encoded as `-(code + 10)`
+#   -1     : syntax error (sets `p.err = 1`)
+io __re_parse_class_item (p:_ReParser)
+  if p.pos >= p.pat_len
+    p.err = 1
+    return -1
+  end
+  c = ptr_read_u8 p.pat_ptr p.pos
+  p.pos = p.pos + 1
+  if c != '\\'
+    return c
+  end
+  if p.pos >= p.pat_len
+    p.err = 1
+    return -1
+  end
+  e = ptr_read_u8 p.pat_ptr p.pos
+  p.pos = p.pos + 1
+  if (__re_is_shorthand e) != 0
+    return (0 - e) - 10
+  elif e == 'n'
+    return 10
+  elif e == 'r'
+    return 13
+  elif e == 't'
+    return 9
+  elif e == 'f'
+    return 12
+  elif e == 'v'
+    return 11
+  elif (__re_is_alnum e) != 0
+    p.err = 1
+    return -1
+  end
+  return e
+
+# Parses `[...]` or `[^...]` after consuming opening `[`.
+io __re_parse_class (p:_ReParser)
+  neg = 0
+  if p.pos < p.pat_len && (ptr_read_u8 p.pat_ptr p.pos) == '^'
+    neg = 1
+    p.pos = p.pos + 1
+  end
+  bm = vec_new 4
+  vec_push bm 0
+  vec_push bm 0
+  vec_push bm 0
+  vec_push bm 0
+
+  first = 1
+  closed = 0
+  while p.pos < p.pat_len
+    c = ptr_read_u8 p.pat_ptr p.pos
+    if c == ']' && first == 0
+      closed = 1
+      p.pos = p.pos + 1
+      break
+    end
+    first = 0
+    item = __re_parse_class_item p
+    if p.err != 0
+      return -1
+    end
+    # Check for range `lo-hi` (only when '-' is followed by a non-']' char)
+    if p.pos + 1 < p.pat_len && (ptr_read_u8 p.pat_ptr p.pos) == '-' && (ptr_read_u8 p.pat_ptr (p.pos + 1)) != ']'
+      if item < 0
+        # Shorthand class cannot start a range (e.g. `[\d-z]`)
+        p.err = 1
+        return -1
+      end
+      p.pos = p.pos + 1
+      hi = __re_parse_class_item p
+      if p.err != 0
+        return -1
+      end
+      if hi < 0 || item > hi
+        # Shorthand class cannot end a range or reversed range `[z-a]`
+        p.err = 1
+        return -1
+      end
+      __re_bm_set_range bm item hi
+    else
+      if item < 0
+        code = (0 - item) - 10
+        __re_bm_add_shorthand bm code
+      else
+        __re_bm_set bm item
+      end
+    end
+  end
+
+  if closed == 0
+    p.err = 1
+    return -1
+  end
+  if neg != 0
+    for k in 0..4
+      vec_set bm k ((vec_get bm k) ^ -1)
+    end
+  end
+  cid = __re_add_class p bm
+  return __re_ast_new p (_RE_AST_CLASS) cid 0 0 0
+
+# Parses an escape sequence outside `[...]` after consuming `\`.
+io __re_parse_escape (p:_ReParser)
+  if p.pos >= p.pat_len
+    p.err = 1
+    return -1
+  end
+  e = ptr_read_u8 p.pat_ptr p.pos
+  p.pos = p.pos + 1
+  if (__re_is_shorthand e) != 0
+    bm = vec_new 4
+    vec_push bm 0
+    vec_push bm 0
+    vec_push bm 0
+    vec_push bm 0
+    __re_bm_add_shorthand bm e
+    cid = __re_add_class p bm
+    return __re_ast_new p (_RE_AST_CLASS) cid 0 0 0
+  elif e == 'n'
+    return __re_ast_new p (_RE_AST_LIT) 10 0 0 0
+  elif e == 'r'
+    return __re_ast_new p (_RE_AST_LIT) 13 0 0 0
+  elif e == 't'
+    return __re_ast_new p (_RE_AST_LIT) 9 0 0 0
+  elif e == 'f'
+    return __re_ast_new p (_RE_AST_LIT) 12 0 0 0
+  elif e == 'v'
+    return __re_ast_new p (_RE_AST_LIT) 11 0 0 0
+  elif (__re_is_alnum e) != 0
+    p.err = 1
+    return -1
+  end
+  return __re_ast_new p (_RE_AST_LIT) e 0 0 0
+
+# Attempts to parse a bounded quantifier `{m}`, `{m,}`, `{m,n}`, `{,n}` at `p.pos` (`pat[pos] == '{'`).
+# Writes `[min, max]` into `out_mm` (`max == -1` for unbounded `{m,}`).
+# Returns:
+#   1  : valid brace quantifier parsed (`p.pos` advanced past `}`)
+#   0  : not a brace quantifier (e.g. `{foo}` or `{`); `p.pos` unchanged -> treat `{` as literal
+#  -1  : invalid brace quantifier (e.g. `a{5,2}` or `a{100}`); sets `p.err = 1`
+io __re_try_parse_brace (p:_ReParser, out_mm)
+  save_pos = p.pos
+  i = save_pos + 1
+  n = p.pat_len
+  has_m = 0
+  m = 0
+  while i < n
+    c = ptr_read_u8 p.pat_ptr i
+    if c >= '0' && c <= '9'
+      has_m = 1
+      if m < 10000
+        m = (m * 10) + (c - '0')
+      end
+      i += 1
+    else
+      break
+    end
+  end
+  if i >= n
+    return 0
+  end
+  sep = ptr_read_u8 p.pat_ptr i
+  if sep == '}'
+    if has_m == 0
+      return 0
+    end
+    if m > (_RE_MAX_QUANT)
+      p.err = 1
+      return -1
+    end
+    p.pos = i + 1
+    vec_set out_mm 0 m
+    vec_set out_mm 1 m
+    return 1
+  end
+  if sep != ','
+    return 0
+  end
+  i += 1
+  has_hi = 0
+  hi = 0
+  while i < n
+    c = ptr_read_u8 p.pat_ptr i
+    if c >= '0' && c <= '9'
+      has_hi = 1
+      if hi < 10000
+        hi = (hi * 10) + (c - '0')
+      end
+      i += 1
+    else
+      break
+    end
+  end
+  if i >= n || (ptr_read_u8 p.pat_ptr i) != '}'
+    return 0
+  end
+  if has_m == 0 && has_hi == 0
+    return 0
+  end
+  lo = if has_m != 0 then m else 0 end
+  if has_hi != 0
+    if lo > hi || hi > (_RE_MAX_QUANT)
+      p.err = 1
+      return -1
+    end
+    p.pos = i + 1
+    vec_set out_mm 0 lo
+    vec_set out_mm 1 hi
+    return 1
+  end
+  if lo > (_RE_MAX_QUANT)
+    p.err = 1
+    return -1
+  end
+  p.pos = i + 1
+  vec_set out_mm 0 lo
+  vec_set out_mm 1 -1
+  return 1
+
+# Non-consuming check: does `p.pos` start a brace quantifier?
+io __re_peek_brace_quant (p:_ReParser)
+  if p.pos >= p.pat_len || (ptr_read_u8 p.pat_ptr p.pos) != '{'
+    return 0
+  end
+  save_pos = p.pos
+  save_err = p.err
+  mm = vec_new 2
+  vec_push mm 0
+  vec_push mm 0
+  res = __re_try_parse_brace p mm
+  p.pos = save_pos
+  p.err = save_err
+  if res != 0
+    return 1
+  end
+  return 0
+
+io __re_parse_atom (p:_ReParser)
+  if p.pos >= p.pat_len
+    p.err = 1
+    return -1
+  end
+  c = ptr_read_u8 p.pat_ptr p.pos
+  if c == '('
+    if p.depth >= (_RE_MAX_DEPTH)
+      p.err = 1
+      return -1
+    end
+    p.depth = p.depth + 1
+    p.pos = p.pos + 1
+    gid = 0
+    if p.pos < p.pat_len && (ptr_read_u8 p.pat_ptr p.pos) == '?'
+      if p.pos + 1 < p.pat_len && (ptr_read_u8 p.pat_ptr (p.pos + 1)) == ':'
+        # Non-capturing group `(?:...)`
+        p.pos = p.pos + 2
+        gid = 0
+      else
+        # Unsupported `(?...)` construct
+        p.err = 1
+        return -1
+      end
+    else
+      p.group_count = p.group_count + 1
+      if p.group_count <= 9
+        gid = p.group_count
+      else
+        gid = 0
+      end
+    end
+    inner = __re_parse_alt p
+    if p.err != 0
+      return -1
+    end
+    if p.pos >= p.pat_len || (ptr_read_u8 p.pat_ptr p.pos) != ')'
+      p.err = 1
+      return -1
+    end
+    p.pos = p.pos + 1
+    p.depth = p.depth - 1
+    if gid > 0
+      return __re_ast_new p (_RE_AST_GROUP) inner gid 0 0
+    end
+    return inner
+  elif c == '['
+    p.pos = p.pos + 1
+    return __re_parse_class p
+  elif c == '.'
+    p.pos = p.pos + 1
+    return __re_ast_new p (_RE_AST_ANY) 0 0 0 0
+  elif c == '^'
+    p.pos = p.pos + 1
+    return __re_ast_new p (_RE_AST_BOL) 0 0 0 0
+  elif c == '$'
+    p.pos = p.pos + 1
+    return __re_ast_new p (_RE_AST_EOL) 0 0 0 0
+  elif c == '\\'
+    p.pos = p.pos + 1
+    return __re_parse_escape p
+  end
+  p.pos = p.pos + 1
+  return __re_ast_new p (_RE_AST_LIT) c 0 0 0
+
+io __re_parse_concat (p:_ReParser)
+  cur = -1
+  mm = vec_new 2
+  vec_push mm 0
+  vec_push mm 0
+  while p.err == 0 && p.pos < p.pat_len
+    c = ptr_read_u8 p.pat_ptr p.pos
+    if c == '|' || c == ')'
+      break
+    end
+    if c == '*' || c == '+' || c == '?'
+      # Nothing to repeat (`*leading`, `a|+b`, etc.)
+      p.err = 1
+      return -1
+    end
+    if c == '{' && (__re_peek_brace_quant p) != 0
+      # Brace quantifier with nothing to repeat (`{2}a`, `{5,2}a`)
+      p.err = 1
+      return -1
+    end
+    atom = __re_parse_atom p
+    if p.err != 0
+      return -1
+    end
+    # Check optional trailing quantifier
+    has_q = 0
+    qmin = 0
+    qmax = 0
+    if p.pos < p.pat_len
+      qc = ptr_read_u8 p.pat_ptr p.pos
+      if qc == '*'
+        has_q = 1
+        qmin = 0
+        qmax = -1
+        p.pos = p.pos + 1
+      elif qc == '+'
+        has_q = 1
+        qmin = 1
+        qmax = -1
+        p.pos = p.pos + 1
+      elif qc == '?'
+        has_q = 1
+        qmin = 0
+        qmax = 1
+        p.pos = p.pos + 1
+      elif qc == '{'
+        br = __re_try_parse_brace p mm
+        if br < 0
+          return -1
+        elif br > 0
+          has_q = 1
+          qmin = vec_get mm 0
+          qmax = vec_get mm 1
+        end
+      end
+    end
+    if has_q != 0
+      greedy = 1
+      if p.pos < p.pat_len && (ptr_read_u8 p.pat_ptr p.pos) == '?'
+        greedy = 0
+        p.pos = p.pos + 1
+      end
+      # Reject chained / multiple quantifiers (`a**`, `a++`, `a*??`, `a{2}{3}`)
+      if p.pos < p.pat_len
+        nx = ptr_read_u8 p.pat_ptr p.pos
+        if nx == '*' || nx == '+' || nx == '?'
+          p.err = 1
+          return -1
+        end
+        if nx == '{' && (__re_peek_brace_quant p) != 0
+          p.err = 1
+          return -1
+        end
+      end
+      atom = __re_ast_new p (_RE_AST_REP) atom qmin qmax greedy
+      if p.err != 0
+        return -1
+      end
+    end
+    if cur < 0
+      cur = atom
+    else
+      cur = __re_ast_new p (_RE_AST_CONCAT) cur atom 0 0
+      if p.err != 0
+        return -1
+      end
+    end
+  end
+  if cur < 0
+    return __re_ast_new p (_RE_AST_EMPTY) 0 0 0 0
+  end
+  return cur
+
+io __re_parse_alt (p:_ReParser)
+  left = __re_parse_concat p
+  if p.err != 0
+    return -1
+  end
+  while p.err == 0 && p.pos < p.pat_len && (ptr_read_u8 p.pat_ptr p.pos) == '|'
+    p.pos = p.pos + 1
+    right = __re_parse_concat p
+    if p.err != 0
+      return -1
+    end
+    left = __re_ast_new p (_RE_AST_ALT) left right 0 0
+    if p.err != 0
+      return -1
+    end
+  end
+  return left
+
+# =============================================================================
+# 5. Thompson NFA Bytecode Emitter
+# =============================================================================
+
+io __re_push_inst (re:Regex, p:_ReParser, op, a0, a1)
+  if re.inst_count >= (_RE_MAX_INSTS)
+    p.err = 1
+    return -1
+  end
+  pc = re.inst_count
+  vec_push re.ops op
+  vec_push re.arg0 a0
+  vec_push re.arg1 a1
+  re.inst_count = pc + 1
+  return pc
+
+io __re_emit_ast (p:_ReParser, re:Regex, nid)
+  if p.err != 0 || nid < 0
+    return 0
+  end
+  if re.inst_count >= (_RE_MAX_INSTS)
+    p.err = 1
+    return 0
+  end
+  k = vec_get p.ast_kind nid
+  a = vec_get p.ast_a nid
+  b = vec_get p.ast_b nid
+  c = vec_get p.ast_c nid
+  d = vec_get p.ast_d nid
+
+  if k == (_RE_AST_EMPTY)
+    return 0
+  elif k == (_RE_AST_LIT)
+    __re_push_inst re p (_RE_OP_LIT) a 0
+    return 0
+  elif k == (_RE_AST_ANY)
+    __re_push_inst re p (_RE_OP_ANY) 0 0
+    return 0
+  elif k == (_RE_AST_CLASS)
+    __re_push_inst re p (_RE_OP_CLASS) a 0
+    return 0
+  elif k == (_RE_AST_BOL)
+    __re_push_inst re p (_RE_OP_BOL) 0 0
+    return 0
+  elif k == (_RE_AST_EOL)
+    __re_push_inst re p (_RE_OP_EOL) 0 0
+    return 0
+  elif k == (_RE_AST_CONCAT)
+    __re_emit_ast p re a
+    __re_emit_ast p re b
+    return 0
+  elif k == (_RE_AST_ALT)
+    split_pc = __re_push_inst re p (_RE_OP_SPLIT) 0 0
+    if p.err != 0
+      return 0
+    end
+    l_start = re.inst_count
+    __re_emit_ast p re a
+    jmp_pc = __re_push_inst re p (_RE_OP_JMP) 0 0
+    if p.err != 0
+      return 0
+    end
+    r_start = re.inst_count
+    __re_emit_ast p re b
+    after = re.inst_count
+    vec_set re.arg0 split_pc l_start
+    vec_set re.arg1 split_pc r_start
+    vec_set re.arg0 jmp_pc after
+    return 0
+  elif k == (_RE_AST_GROUP)
+    __re_push_inst re p (_RE_OP_SAVE) (b * 2) 0
+    __re_emit_ast p re a
+    __re_push_inst re p (_RE_OP_SAVE) ((b * 2) + 1) 0
+    return 0
+  elif k == (_RE_AST_REP)
+    # a = child, b = qmin, c = qmax (-1 = unbounded), d = greedy (1=greedy, 0=lazy)
+    if b == 0 && c == 0
+      return 0
+    end
+    if c < 0
+      # Unbounded: *, +, {m,}
+      if b == 0
+        split_pc = __re_push_inst re p (_RE_OP_SPLIT) 0 0
+        if p.err != 0
+          return 0
+        end
+        body_pc = re.inst_count
+        __re_emit_ast p re a
+        __re_push_inst re p (_RE_OP_JMP) split_pc 0
+        if p.err != 0
+          return 0
+        end
+        after = re.inst_count
+        if d != 0
+          vec_set re.arg0 split_pc body_pc
+          vec_set re.arg1 split_pc after
+        else
+          vec_set re.arg0 split_pc after
+          vec_set re.arg1 split_pc body_pc
+        end
+      else
+        # Emit (b - 1) mandatory copies, then 1 copy with trailing loop SPLIT
+        for rep_i in 0..(b - 1)
+          __re_emit_ast p re a
+          if p.err != 0
+            return 0
+          end
+        end
+        body_pc = re.inst_count
+        __re_emit_ast p re a
+        split_pc = __re_push_inst re p (_RE_OP_SPLIT) 0 0
+        if p.err != 0
+          return 0
+        end
+        after = re.inst_count
+        if d != 0
+          vec_set re.arg0 split_pc body_pc
+          vec_set re.arg1 split_pc after
+        else
+          vec_set re.arg0 split_pc after
+          vec_set re.arg1 split_pc body_pc
+        end
+      end
+      return 0
+    end
+    # Bounded: ?, {m}, {m,n}
+    for rep_i in 0..b
+      __re_emit_ast p re a
+      if p.err != 0
+        return 0
+      end
+    end
+    opt_cnt = c - b
+    if opt_cnt > 0
+      splits = vec_new opt_cnt
+      for opt_i in 0..opt_cnt
+        sp_pc = __re_push_inst re p (_RE_OP_SPLIT) 0 0
+        if p.err != 0
+          return 0
+        end
+        body_pc = re.inst_count
+        vec_push splits sp_pc
+        if d != 0
+          vec_set re.arg0 sp_pc body_pc
+        else
+          vec_set re.arg1 sp_pc body_pc
+        end
+        __re_emit_ast p re a
+        if p.err != 0
+          return 0
+        end
+      end
+      after = re.inst_count
+      for opt_i in 0..opt_cnt
+        sp_pc = vec_get splits opt_i
+        if d != 0
+          vec_set re.arg1 sp_pc after
+        else
+          vec_set re.arg0 sp_pc after
+        end
+      end
+    end
+    return 0
+  end
+  return 0
+
+# Compiles pattern `pat_ptr[0..pat_len]` into a Thompson NFA `Regex`.
+# Returns `0` on invalid syntax or resource cap exceeded (`regex_ok(re) == 0`).
+io regex_compile (pat_ptr, pat_len)
+  if pat_len < 0
+    return 0
+  end
+  if pat_len > 0 && pat_ptr == 0
+    return 0
+  end
+
+  p = alloc _ReParser
+  p.pat_ptr = pat_ptr
+  p.pat_len = pat_len
+  p.pos = 0
+  p.err = 0
+  p.depth = 0
+  p.group_count = 0
+  p.ast_count = 0
+  p.ast_kind = vec_new 32
+  p.ast_a = vec_new 32
+  p.ast_b = vec_new 32
+  p.ast_c = vec_new 32
+  p.ast_d = vec_new 32
+  p.class_count = 0
+  p.classes = vec_new 16
+
+  root = __re_parse_alt p
+  if p.err != 0 || p.pos != p.pat_len
+    return 0
+  end
+
+  re = alloc Regex
+  re.ok = 0
+  re.inst_count = 0
+  re.class_count = p.class_count
+  gcnt = if p.group_count > 9 then 9 else p.group_count end
+  re.group_count = gcnt
+  nslots = (gcnt + 1) * 2
+  re.num_slots = nslots
+  re.ops = vec_new 32
+  re.arg0 = vec_new 32
+  re.arg1 = vec_new 32
+  re.classes = p.classes
+
+  # Wrap pattern in SAVE 0 ... SAVE 1 ... MATCH
+  __re_push_inst re p (_RE_OP_SAVE) 0 0
+  __re_emit_ast p re root
+  __re_push_inst re p (_RE_OP_SAVE) 1 0
+  __re_push_inst re p (_RE_OP_MATCH) 0 0
+  if p.err != 0
+    return 0
+  end
+
+  m = re.inst_count
+  # Preallocate reusable PikeVM execution buffers once at compile time!
+  vgen = vec_new m
+  for i in 0..m
+    vec_push vgen 0
+  end
+  re.visited_gen = vgen
+  re.gen_counter = 0
+
+  re.clist_pc = vec_new m
+  re.nlist_pc = vec_new m
+
+  cap_total = m * nslots
+  ccaps = vec_new cap_total
+  ncaps = vec_new cap_total
+  for i in 0..cap_total
+    vec_push ccaps -1
+    vec_push ncaps -1
+  end
+  re.clist_caps = ccaps
+  re.nlist_caps = ncaps
+
+  re.dfs_stk = vec_new (m * 2)
+  re.dfs_val = vec_new (m * 2)
+
+  wcaps = vec_new nslots
+  bcaps = vec_new nslots
+  for i in 0..nslots
+    vec_push wcaps -1
+    vec_push bcaps -1
+  end
+  re.work_caps = wcaps
+  re.best_caps = bcaps
+
+  re.ok = 1
+  return re
+
+# Returns 1 if `re` is a validly compiled `Regex`, else 0.
+io regex_ok (re:Regex)
+  if re == 0 || re.ok == 0 || re.inst_count <= 0
+    return 0
+  end
+  return 1
+
+# =============================================================================
+# 6. Guaranteed O(N * M) Lock-Step PikeVM Executor (Iterative DFS Epsilon Closure)
+# =============================================================================
+
+# Iterative epsilon-closure with SAVE-slot undo markers.
+# Visits each NFA state `pc` AT MOST ONCE per generation `gen` -> guaranteed O(M) per byte!
+io __re_add_thread (re:Regex, dst_pc, dst_caps, start_pc, sp, txt_len, gen, track_caps)
+  vgen = re.visited_gen
+  if (vec_get vgen start_pc) == gen
+    return 0
+  end
+  ops = re.ops
+  arg0 = re.arg0
+  arg1 = re.arg1
+  stk = re.dfs_stk
+  sval = re.dfs_val
+  wcaps = re.work_caps
+  nslots = re.num_slots
+
+  vec_clear stk
+  vec_clear sval
+  vec_push stk start_pc
+  vec_push sval 0
+
+  while (vec_len stk) > 0
+    pc = vec_pop stk
+    uv = vec_pop sval
+    if pc < 0
+      # Undo SAVE slot write after exploring its DFS subtree
+      slot = (0 - pc) - 1
+      vec_set wcaps slot uv
+      continue
+    end
+    if (vec_get vgen pc) == gen
+      continue
+    end
+    vec_set vgen pc gen
+    op = vec_get ops pc
+    if op == (_RE_OP_JMP)
+      vec_push stk (vec_get arg0 pc)
+      vec_push sval 0
+    elif op == (_RE_OP_SPLIT)
+      # LIFO stack: push lower-priority branch first so higher-priority branch pops first!
+      vec_push stk (vec_get arg1 pc)
+      vec_push sval 0
+      vec_push stk (vec_get arg0 pc)
+      vec_push sval 0
+    elif op == (_RE_OP_SAVE)
+      if track_caps != 0
+        slot = vec_get arg0 pc
+        if slot < nslots
+          old_v = vec_get wcaps slot
+          vec_set wcaps slot sp
+          # Push undo marker before child so undo runs right after subtree finishes
+          vec_push stk (0 - (slot + 1))
+          vec_push sval old_v
+        end
+      end
+      vec_push stk (pc + 1)
+      vec_push sval 0
+    elif op == (_RE_OP_BOL)
+      if sp == 0
+        vec_push stk (pc + 1)
+        vec_push sval 0
+      end
+    elif op == (_RE_OP_EOL)
+      if sp == txt_len
+        vec_push stk (pc + 1)
+        vec_push sval 0
+      end
+    else
+      # Consuming instruction (LIT / ANY / CLASS) or MATCH: enqueue thread in priority order
+      tid = vec_len dst_pc
+      vec_push dst_pc pc
+      if track_caps != 0
+        base = tid * nslots
+        for k in 0..nslots
+          vec_set dst_caps (base + k) (vec_get wcaps k)
+        end
+      end
+    end
+  end
+  return 0
+
+# Core lock-step PikeVM driver.
+# Searches `txt_ptr[0..txt_len]` starting at `start_pos` with exact leftmost-first semantics.
+# If `track_caps != 0` and `caps_vec != 0`, populates `caps_vec` with 20 ints `[s0, e0, ..., s9, e9]`.
+# Returns 1 on match, 0 on no match.
+io __re_exec (re:Regex, txt_ptr, txt_len, start_pos, caps_vec, track_caps)
+  if (regex_ok re) == 0
+    if caps_vec != 0
+      vec_clear caps_vec
+      for k in 0..20
+        vec_push caps_vec -1
+      end
+    end
+    return 0
+  end
+  if txt_len < 0 || start_pos < 0 || start_pos > txt_len || (txt_len > 0 && txt_ptr == 0)
+    if caps_vec != 0
+      vec_clear caps_vec
+      for k in 0..20
+        vec_push caps_vec -1
+      end
+    end
+    return 0
+  end
+
+  # Guard against generation counter wrap after billions of bytes
+  if re.gen_counter > 1000000000000
+    vgen = re.visited_gen
+    m = re.inst_count
+    for i in 0..m
+      vec_set vgen i 0
+    end
+    re.gen_counter = 0
+  end
+
+  ops = re.ops
+  arg0 = re.arg0
+  classes = re.classes
+  nslots = re.num_slots
+  wcaps = re.work_caps
+  bcaps = re.best_caps
+
+  clist_pc = re.clist_pc
+  clist_caps = re.clist_caps
+  nlist_pc = re.nlist_pc
+  nlist_caps = re.nlist_caps
+  vec_clear clist_pc
+  vec_clear nlist_pc
+
+  gen_cur = re.gen_counter + 1
+  gen_next = gen_cur + 1
+
+  matched = 0
+  sp = start_pos
+  while sp <= txt_len
+    # Spawn a new start thread at `sp` only until a match is locked (leftmost-first!)
+    if matched == 0
+      if track_caps != 0
+        for k in 0..nslots
+          vec_set wcaps k -1
+        end
+      end
+      __re_add_thread re clist_pc clist_caps 0 sp txt_len gen_cur track_caps
+    end
+
+    clen = vec_len clist_pc
+    if clen == 0
+      if matched != 0
+        break
+      end
+    else
+      ch = if sp < txt_len then (ptr_read_u8 txt_ptr sp) else -1 end
+      for idx in 0..clen
+        pc = vec_get clist_pc idx
+        op = vec_get ops pc
+        if op == (_RE_OP_MATCH)
+          matched = 1
+          if track_caps != 0
+            base = idx * nslots
+            for k in 0..nslots
+              vec_set bcaps k (vec_get clist_caps (base + k))
+            end
+          end
+          # All threads after `idx` have strictly lower priority -> discard them!
+          break
+        end
+        if sp < txt_len
+          hit = 0
+          if op == (_RE_OP_LIT)
+            if ch == (vec_get arg0 pc)
+              hit = 1
+            end
+          elif op == (_RE_OP_ANY)
+            if ch != 10
+              hit = 1
+            end
+          elif op == (_RE_OP_CLASS)
+            cid = vec_get arg0 pc
+            w = vec_get classes ((cid << 2) + ((ch >> 6) & 3))
+            if (w & (1 << (ch & 63))) != 0
+              hit = 1
+            end
+          end
+          if hit != 0
+            if track_caps != 0
+              base = idx * nslots
+              for k in 0..nslots
+                vec_set wcaps k (vec_get clist_caps (base + k))
+              end
+            end
+            __re_add_thread re nlist_pc nlist_caps (pc + 1) (sp + 1) txt_len gen_next track_caps
+          end
+        end
+      end
+    end
+
+    if sp == txt_len
+      break
+    end
+    if matched != 0 && (vec_len nlist_pc) == 0
+      break
+    end
+
+    # Swap clist <-> nlist and advance generation counter
+    tmp_pc = clist_pc
+    clist_pc = nlist_pc
+    nlist_pc = tmp_pc
+    tmp_caps = clist_caps
+    clist_caps = nlist_caps
+    nlist_caps = tmp_caps
+    vec_clear nlist_pc
+
+    gen_cur = gen_next
+    gen_next = gen_cur + 1
+    sp += 1
+  end
+
+  re.gen_counter = gen_next
+
+  if caps_vec != 0
+    vec_clear caps_vec
+    if matched != 0
+      for k in 0..20
+        if k < nslots
+          vec_push caps_vec (vec_get bcaps k)
+        else
+          vec_push caps_vec -1
+        end
+      end
+    else
+      for k in 0..20
+        vec_push caps_vec -1
+      end
+    end
+  end
+
+  return matched
+
+# =============================================================================
+# 7. Public Search & Replace APIs
+# =============================================================================
+
+# Returns 1 if `re` matches anywhere in `txt_ptr[0..txt_len]`, else 0.
+io regex_is_match (re:Regex, txt_ptr, txt_len)
+  return __re_exec re txt_ptr txt_len 0 0 0
+
+# Finds first match of `re` in `txt_ptr[0..txt_len]`.
+# Populates `caps_vec` with 20 ints `[s0, e0, s1, e1, ..., s9, e9]` (-1 for unmatched groups).
+# Returns 1 on match, 0 on no match.
+io regex_find (re:Regex, txt_ptr, txt_len, caps_vec)
+  return __re_exec re txt_ptr txt_len 0 caps_vec 1
+
+# Finds first match of `re` in `txt_ptr[0..txt_len]` at or after `start_pos`.
+# `^` (`BOL`) matches only at index 0; `$` (`EOL`) matches only at `txt_len`.
+# Populates `caps_vec` with 20 ints `[s0, e0, s1, e1, ..., s9, e9]`.
+# Returns 1 on match, 0 on no match.
+io regex_find_at (re:Regex, txt_ptr, txt_len, start_pos, caps_vec)
+  return __re_exec re txt_ptr txt_len start_pos caps_vec 1
+
+# Expands replacement template `rep_ptr[0..rep_len]` into `out_bytes` using `caps`.
+# Supports `$0`..`$9`, `\1`..`\9`, `$$` (literal `$`), `\\`, `\n`, `\r`, `\t`.
+io __re_emit_replacement (rep_ptr, rep_len, txt_ptr, caps, out_bytes:bytes)
+  if rep_len <= 0 || rep_ptr == 0
+    return 0
+  end
+  i = 0
+  while i < rep_len
+    c = ptr_read_u8 rep_ptr i
+    if c == '$' && i + 1 < rep_len
+      nx = ptr_read_u8 rep_ptr (i + 1)
+      if nx == '$'
+        bytes_push_u8 out_bytes '$'
+        i += 2
+      elif nx >= '0' && nx <= '9'
+        g = nx - '0'
+        gs = vec_get caps (g * 2)
+        ge = vec_get caps ((g * 2) + 1)
+        if gs >= 0 && ge > gs
+          bytes_push out_bytes (txt_ptr + gs) (ge - gs)
+        end
+        i += 2
+      else
+        bytes_push_u8 out_bytes '$'
+        i += 1
+      end
+    elif c == '\\' && i + 1 < rep_len
+      nx = ptr_read_u8 rep_ptr (i + 1)
+      if nx >= '1' && nx <= '9'
+        g = nx - '0'
+        gs = vec_get caps (g * 2)
+        ge = vec_get caps ((g * 2) + 1)
+        if gs >= 0 && ge > gs
+          bytes_push out_bytes (txt_ptr + gs) (ge - gs)
+        end
+        i += 2
+      elif nx == '\\'
+        bytes_push_u8 out_bytes '\\'
+        i += 2
+      elif nx == 'n'
+        bytes_push_u8 out_bytes 10
+        i += 2
+      elif nx == 'r'
+        bytes_push_u8 out_bytes 13
+        i += 2
+      elif nx == 't'
+        bytes_push_u8 out_bytes 9
+        i += 2
+      else
+        bytes_push_u8 out_bytes '\\'
+        i += 1
+      end
+    else
+      bytes_push_u8 out_bytes c
+      i += 1
+    end
+  end
+  return 0
+
+# Replaces all non-overlapping matches of `re` in `txt_ptr[0..txt_len]` with expanded
+# `rep_ptr[0..rep_len]`, writing result to `out_bytes` (cleared first).
+# Cleanly advances on zero-length matches (matching Python 3 `re.subn` semantics).
+# Returns total number of replacements made.
+io regex_replace_all (re:Regex, txt_ptr, txt_len, rep_ptr, rep_len, out_bytes:bytes)
+  if out_bytes == 0
+    return 0
+  end
+  bytes_clear out_bytes
+  if (regex_ok re) == 0 || txt_len < 0 || (txt_len > 0 && txt_ptr == 0)
+    return 0
+  end
+  caps = vec_new 20
+  pos = 0
+  count = 0
+  while pos <= txt_len
+    found = regex_find_at re txt_ptr txt_len pos caps
+    if found == 0
+      if pos < txt_len
+        bytes_push out_bytes (txt_ptr + pos) (txt_len - pos)
+      end
+      break
+    end
+    ms = vec_get caps 0
+    me = vec_get caps 1
+    if ms > pos
+      bytes_push out_bytes (txt_ptr + pos) (ms - pos)
+    end
+    __re_emit_replacement rep_ptr rep_len txt_ptr caps out_bytes
+    count += 1
+    if me > ms
+      pos = me
+    else
+      if me >= txt_len
+        break
+      end
+      bytes_push_u8 out_bytes (ptr_read_u8 txt_ptr me)
+      pos = me + 1
+    end
+  end
+  return count
+
+# =============================================================================
+# 8. Native Inline Test Suite (12 Comprehensive Tests, Including ReDoS Proof)
+# =============================================================================
+
+test regex_literals_and_dot
+  r1 = regex_compile "hello" 5
+  assert_eq (regex_ok r1) 1
+  assert_eq (regex_is_match r1 "say hello world" 15) 1
+  assert_eq (regex_is_match r1 "say hell world" 14) 0
+  assert_eq (regex_is_match r1 "" 0) 0
+
+  caps = vec_new 20
+  assert_eq (regex_find r1 "say hello world" 15 caps) 1
+  assert_eq (vec_len caps) 20
+  assert_eq (vec_get caps 0) 4
+  assert_eq (vec_get caps 1) 9
+
+  # `.` matches any byte except `\n`
+  r2 = regex_compile "a.c" 3
+  assert_eq (regex_ok r2) 1
+  assert_eq (regex_is_match r2 "abc" 3) 1
+  assert_eq (regex_is_match r2 "a-c" 3) 1
+  assert_eq (regex_is_match r2 "a\nc" 3) 0
+  assert_eq (regex_is_match r2 "ac" 2) 0
+
+  # Escaped literal metacharacters
+  r3 = regex_compile "1\\.5\\+2\\*3\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$\\\\" 32
+  assert_eq (regex_ok r3) 1
+  assert_eq (regex_is_match r3 "1.5+2*3?()[]{}|^$\\" 18) 1
+  assert_eq (regex_is_match r3 "1X5+2*3?()[]{}|^$\\" 18) 0
+end
+
+test regex_anchors_bol_eol
+  r_bol = regex_compile "^abc" 4
+  assert_eq (regex_ok r_bol) 1
+  assert_eq (regex_is_match r_bol "abcdef" 6) 1
+  assert_eq (regex_is_match r_bol "xabc" 4) 0
+
+  # `regex_find_at` with start_pos > 0 must NOT satisfy `^`
+  caps = vec_new 20
+  assert_eq (regex_find_at r_bol "abcabc" 6 0 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 3
+  assert_eq (regex_find_at r_bol "abcabc" 6 3 caps) 0
+
+  r_eol = regex_compile "xyz$" 4
+  assert_eq (regex_ok r_eol) 1
+  assert_eq (regex_is_match r_eol "123xyz" 6) 1
+  assert_eq (regex_is_match r_eol "xyz1" 4) 0
+
+  r_full = regex_compile "^exact$" 7
+  assert_eq (regex_ok r_full) 1
+  assert_eq (regex_is_match r_full "exact" 5) 1
+  assert_eq (regex_is_match r_full "exact!" 6) 0
+  assert_eq (regex_is_match r_full " exact" 6) 0
+
+  r_empty = regex_compile "^$" 2
+  assert_eq (regex_ok r_empty) 1
+  assert_eq (regex_is_match r_empty "" 0) 1
+  assert_eq (regex_is_match r_empty "a" 1) 0
+end
+
+test regex_quantifiers_star_plus_qmark_lazy
+  caps = vec_new 20
+
+  # Greedy `*` vs lazy `*?`
+  rg = regex_compile "a.*b" 4
+  assert_eq (regex_find rg "axbyb" 5 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 5
+
+  rl = regex_compile "a.*?b" 5
+  assert_eq (regex_find rl "axbyb" 5 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 3
+
+  # Greedy `+` vs lazy `+?`
+  rp = regex_compile "a+" 2
+  assert_eq (regex_find rp "baaaac" 6 caps) 1
+  assert_eq (vec_get caps 0) 1
+  assert_eq (vec_get caps 1) 5
+
+  rpl = regex_compile "a+?" 3
+  assert_eq (regex_find rpl "baaaac" 6 caps) 1
+  assert_eq (vec_get caps 0) 1
+  assert_eq (vec_get caps 1) 2
+
+  # Greedy `?` vs lazy `??`
+  rq = regex_compile "ab?" 3
+  assert_eq (regex_find rq "ab" 2 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 2
+
+  rql = regex_compile "ab??" 4
+  assert_eq (regex_find rql "ab" 2 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 1
+end
+
+test regex_bounded_repetition_braces
+  caps = vec_new 20
+
+  r_exact = regex_compile "^a{3}$" 6
+  assert_eq (regex_ok r_exact) 1
+  assert_eq (regex_is_match r_exact "aa" 2) 0
+  assert_eq (regex_is_match r_exact "aaa" 3) 1
+  assert_eq (regex_is_match r_exact "aaaa" 4) 0
+
+  r_min = regex_compile "^a{2,}$" 7
+  assert_eq (regex_ok r_min) 1
+  assert_eq (regex_is_match r_min "a" 1) 0
+  assert_eq (regex_is_match r_min "aa" 2) 1
+  assert_eq (regex_is_match r_min "aaaaa" 5) 1
+
+  r_range = regex_compile "a{2,4}" 6
+  assert_eq (regex_find r_range "baaaaa" 6 caps) 1
+  assert_eq (vec_get caps 0) 1
+  assert_eq (vec_get caps 1) 5
+
+  # Lazy bounded `{2,4}?`
+  r_lazy = regex_compile "a{2,4}?" 7
+  assert_eq (regex_find r_lazy "baaaaa" 6 caps) 1
+  assert_eq (vec_get caps 0) 1
+  assert_eq (vec_get caps 1) 3
+
+  # `{0}` matches empty
+  r_zero = regex_compile "^ab{0}c$" 8
+  assert_eq (regex_ok r_zero) 1
+  assert_eq (regex_is_match r_zero "ac" 2) 1
+  assert_eq (regex_is_match r_zero "abc" 3) 0
+end
+
+test regex_alternation_and_precedence
+  caps = vec_new 20
+
+  # Leftmost-first branch priority: `a|ab` matches `a`, `ab|a` matches `ab`
+  r1 = regex_compile "a|ab" 4
+  assert_eq (regex_find r1 "ab" 2 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 1
+
+  r2 = regex_compile "ab|a" 4
+  assert_eq (regex_find r2 "ab" 2 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 2
+
+  # Concatenation binds tighter than alternation; non-capturing group `(?:...)`
+  r3 = regex_compile "^(?:cat|dog)s?$" 14
+  assert_eq (regex_ok r3) 1
+  assert_eq (regex_is_match r3 "cat" 3) 1
+  assert_eq (regex_is_match r3 "dogs" 4) 1
+  assert_eq (regex_is_match r3 "cats" 4) 1
+  assert_eq (regex_is_match r3 "birds" 5) 0
+end
+
+test regex_char_classes_and_negation
+  r1 = regex_compile "^[a-z0-9_]+$" 12
+  assert_eq (regex_ok r1) 1
+  assert_eq (regex_is_match r1 "ultra_42" 8) 1
+  assert_eq (regex_is_match r1 "Ultra_42" 8) 0
+  assert_eq (regex_is_match r1 "a-b" 3) 0
+
+  # Negated character class `[^...]`
+  r2 = regex_compile "^[^0-9]+$" 9
+  assert_eq (regex_ok r2) 1
+  assert_eq (regex_is_match r2 "hello!" 6) 1
+  assert_eq (regex_is_match r2 "abc3" 4) 0
+
+  # Leading `]`, trailing `-`, escaped `\]` and `\-` inside classes
+  r3 = regex_compile "^[]a-]+$" 8
+  assert_eq (regex_ok r3) 1
+  assert_eq (regex_is_match r3 "]a-]" 4) 1
+  assert_eq (regex_is_match r3 "b" 1) 0
+
+  # Shorthand escapes inside character classes
+  r4 = regex_compile "^[\\d_]+$" 8
+  assert_eq (regex_ok r4) 1
+  assert_eq (regex_is_match r4 "12_34" 5) 1
+  assert_eq (regex_is_match r4 "12a34" 5) 0
+end
+
+test regex_shorthand_escapes_d_w_s
+  caps = vec_new 20
+
+  r_d = regex_compile "\\d+" 3
+  assert_eq (regex_find r_d "id=98765!" 9 caps) 1
+  assert_eq (vec_get caps 0) 3
+  assert_eq (vec_get caps 1) 8
+
+  r_D = regex_compile "^\\D+$" 5
+  assert_eq (regex_is_match r_D "abc-_" 5) 1
+  assert_eq (regex_is_match r_D "ab3c" 4) 0
+
+  r_w = regex_compile "^\\w+$" 5
+  assert_eq (regex_is_match r_w "Abc_09" 6) 1
+  assert_eq (regex_is_match r_w "a-b" 3) 0
+
+  r_W = regex_compile "\\W+" 3
+  assert_eq (regex_find r_W "foo---bar" 9 caps) 1
+  assert_eq (vec_get caps 0) 3
+  assert_eq (vec_get caps 1) 6
+
+  r_s = regex_compile "^\\S+\\s+\\S+$" 11
+  assert_eq (regex_is_match r_s "hi \t\nbye" 8) 1
+  assert_eq (regex_is_match r_s "hibye" 5) 0
+end
+
+test regex_capture_groups_and_nested
+  caps = vec_new 20
+
+  # Date capture with 3 groups
+  rd = regex_compile "(\\d{4})-(\\d{2})-(\\d{2})" 23
+  assert_eq (regex_ok rd) 1
+  assert_eq (regex_find rd "date: 2025-12-19 ok" 19 caps) 1
+  assert_eq (vec_get caps 0) 6
+  assert_eq (vec_get caps 1) 16
+  assert_eq (vec_get caps 2) 6
+  assert_eq (vec_get caps 3) 10
+  assert_eq (vec_get caps 4) 11
+  assert_eq (vec_get caps 5) 13
+  assert_eq (vec_get caps 6) 14
+  assert_eq (vec_get caps 7) 16
+  assert_eq (vec_get caps 8) -1
+
+  # Nested groups & optional unmatched group -> -1
+  rn = regex_compile "((a+)(b)?)c" 11
+  assert_eq (regex_find rn "aaac" 4 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 4
+  assert_eq (vec_get caps 2) 0
+  assert_eq (vec_get caps 3) 3
+  assert_eq (vec_get caps 4) 0
+  assert_eq (vec_get caps 5) 3
+  assert_eq (vec_get caps 6) -1
+  assert_eq (vec_get caps 7) -1
+
+  # Mixed capturing and non-capturing groups
+  rm = regex_compile "(?:foo)-(\\w+)-(?:bar)-(\\d+)" 27
+  assert_eq (regex_find rm "foo-alpha-bar-77" 16 caps) 1
+  assert_eq (vec_get caps 2) 4
+  assert_eq (vec_get caps 3) 9
+  assert_eq (vec_get caps 4) 14
+  assert_eq (vec_get caps 5) 16
+end
+
+test regex_replace_all_with_captures
+  out = bytes_new 64
+
+  # `$1`, `$2`, `$0`, `$$`
+  r1 = regex_compile "(\\w+)=(\\d+)" 11
+  n1 = regex_replace_all r1 "x=10, y=200" 11 "$2:$1($$$0)" 11 out
+  assert_eq n1 2
+  assert (str_eq (bytes_ptr out) (bytes_len out) "10:x($x=10), 200:y($y=200)")
+
+  # `\1`..`\9` back-style substitution
+  r2 = regex_compile "(\\d{4})-(\\d{2})-(\\d{2})" 23
+  n2 = regex_replace_all r2 "A 2025-07-04 B 1999-12-31 C" 27 "\\3/\\2/\\1" 8 out
+  assert_eq n2 2
+  assert (str_eq (bytes_ptr out) (bytes_len out) "A 04/07/2025 B 31/12/1999 C")
+
+  # Unmatched optional group expands to empty string
+  r3 = regex_compile "(a)(b)?" 7
+  n3 = regex_replace_all r3 "a ab" 4 "[$1:$2]" 7 out
+  assert_eq n3 2
+  assert (str_eq (bytes_ptr out) (bytes_len out) "[a:] [a:b]")
+end
+
+test regex_zero_length_match_progress
+  out = bytes_new 64
+
+  # `a*` on `"aba"` -> `"XXbXX"` (4 matches, zero infinite loops!)
+  r1 = regex_compile "a*" 2
+  n1 = regex_replace_all r1 "aba" 3 "X" 1 out
+  assert_eq n1 4
+  assert (str_eq (bytes_ptr out) (bytes_len out) "XXbXX")
+
+  # Empty pattern `""` on `"abc"` -> `"-a-b-c-"` (4 matches)
+  r2 = regex_compile "" 0
+  assert_eq (regex_ok r2) 1
+  n2 = regex_replace_all r2 "abc" 3 "-" 1 out
+  assert_eq n2 4
+  assert (str_eq (bytes_ptr out) (bytes_len out) "-a-b-c-")
+
+  # Anchored `^` and `$` replace once
+  r3 = regex_compile "^" 1
+  n3 = regex_replace_all r3 "abc" 3 ">" 1 out
+  assert_eq n3 1
+  assert (str_eq (bytes_ptr out) (bytes_len out) ">abc")
+
+  r4 = regex_compile "$" 1
+  n4 = regex_replace_all r4 "abc" 3 "<" 1 out
+  assert_eq n4 1
+  assert (str_eq (bytes_ptr out) (bytes_len out) "abc<")
+
+  # Pathological epsilon cycle `(a*)*` must NOT infinite-loop!
+  r5 = regex_compile "(a*)*" 5
+  assert_eq (regex_ok r5) 1
+  caps = vec_new 20
+  assert_eq (regex_find r5 "aaa" 3 caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 3
+end
+
+test regex_invalid_patterns_rejected
+  assert_eq (regex_ok (regex_compile "(unclosed" 9)) 0
+  assert_eq (regex_ok (regex_compile "unopened)" 9)) 0
+  assert_eq (regex_ok (regex_compile "[unclosed" 9)) 0
+  assert_eq (regex_ok (regex_compile "[]" 2)) 0
+  assert_eq (regex_ok (regex_compile "[z-a]" 5)) 0
+  assert_eq (regex_ok (regex_compile "*leading" 8)) 0
+  assert_eq (regex_ok (regex_compile "+leading" 8)) 0
+  assert_eq (regex_ok (regex_compile "?leading" 8)) 0
+  assert_eq (regex_ok (regex_compile "{2}leading" 10)) 0
+  assert_eq (regex_ok (regex_compile "a{5,2}" 6)) 0
+  assert_eq (regex_ok (regex_compile "a{65}" 5)) 0
+  assert_eq (regex_ok (regex_compile "a**" 3)) 0
+  assert_eq (regex_ok (regex_compile "a+++" 4)) 0
+  assert_eq (regex_ok (regex_compile "a*??" 4)) 0
+  assert_eq (regex_ok (regex_compile "trailing\\" 9)) 0
+  assert_eq (regex_ok (regex_compile "(?bad)" 6)) 0
+  assert_eq (regex_ok (regex_compile 0 5)) 0
+  assert_eq (regex_ok (regex_compile "a" -1)) 0
+
+  # Calling match/find/replace on invalid handle `0` safely returns 0
+  caps = vec_new 20
+  out = bytes_new 16
+  assert_eq (regex_is_match 0 "abc" 3) 0
+  assert_eq (regex_find 0 "abc" 3 caps) 0
+  assert_eq (regex_replace_all 0 "abc" 3 "x" 1 out) 0
+end
+
+test regex_redos_catastrophic_backtracking_linear_time
+  # Classic Russ Cox ReDoS bomb #1: `(a?){25}a{25}` on 25 `a`s (2^25 steps in backtrackers!)
+  r1 = regex_compile "(a?){25}a{25}" 13
+  assert_eq (regex_ok r1) 1
+  s25 = bytes_new 32
+  for i in 0..25
+    bytes_push_u8 s25 'a'
+  end
+  caps = vec_new 20
+  assert_eq (regex_find r1 (bytes_ptr s25) (bytes_len s25) caps) 1
+  assert_eq (vec_get caps 0) 0
+  assert_eq (vec_get caps 1) 25
+
+  # Classic catastrophic backtracking bomb #2: `(a+)+b` on 200 `a`s + `c` (2^200 in backtrackers!)
+  r2 = regex_compile "(a+)+b" 6
+  assert_eq (regex_ok r2) 1
+  s200 = bytes_new 208
+  for i in 0..200
+    bytes_push_u8 s200 'a'
+  end
+  bytes_push_u8 s200 'c'
+  assert_eq (regex_is_match r2 (bytes_ptr s200) (bytes_len s200)) 0
+  assert_eq (regex_find r2 (bytes_ptr s200) (bytes_len s200) caps) 0
+end
