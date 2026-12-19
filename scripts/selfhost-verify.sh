@@ -7,7 +7,7 @@
 #
 #   Gate 1: `ultrac spec` (non-empty v0.68+ Agent Spec)
 #   Gate 2: `ultrac check` on 7 key examples (exact COI state counts + honest exhaustive)
-#   Gate 3: `ultrac test --native std` (213/213 pure-UltraLang stdlib inline tests)
+#   Gate 3: `ultrac test --native std` (221/221 pure-UltraLang stdlib inline tests)
 #   Gate 4: `ultrac build --native examples/ultrac` -> sha256(seed) == sha256(snext)
 #   Gate 5: Cross-compilation of `examples/ultrac` to ALL 6 zero-cc targets (PATH="")
 #   Gate 6: Closed-loop `ultrac pull` across all 6 targets -> rebuild -> exact sha256
@@ -297,7 +297,7 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# Gate 3: `ultrac test --native std` (213/213 pure-UltraLang stdlib inline tests)
+# Gate 3: `ultrac test --native std` (221/221 pure-UltraLang stdlib inline tests)
 # ------------------------------------------------------------------------------
 G3_T0="$(now_ms)"
 G3_OUT="$WORK_DIR/std_tests.out"
@@ -317,9 +317,9 @@ else
       G3_RATIO="${G3_SUMMARY%% *}"
       G3_PASSED="${G3_RATIO%/*}"
       G3_TOTAL="${G3_RATIO#*/}"
-      if [ "$G3_PASSED" != "$G3_TOTAL" ] || [ "$G3_PASSED" -lt 213 ]; then
+      if [ "$G3_PASSED" != "$G3_TOTAL" ] || [ "$G3_PASSED" -lt 221 ]; then
         G3_OK=0
-        G3_DETAIL="expected >=213/213 passing, got $G3_SUMMARY"
+        G3_DETAIL="expected >=221/221 passing, got $G3_SUMMARY"
       else
         G3_DETAIL="${G3_PASSED}/${G3_TOTAL} pure-UltraLang stdlib tests passed"
       fi

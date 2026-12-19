@@ -789,7 +789,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     nt_pass = [ln for ln in nt_out.splitlines() if ln.startswith("  PASS ")]
     nt_fail = [ln for ln in nt_out.splitlines() if ln.startswith("  FAIL ")]
     nt_n = len(nt_pass)
-    assert not nt_fail and nt_n == 213 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
+    assert not nt_fail and nt_n == 221 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
 
     f_nfail = tmp / "native_fail_test.ultra"
     f_nfail.write_text(
@@ -1951,7 +1951,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     )
 
     # 10N. FULL 9/9 SELF-HOSTED CLI SUBCOMMAND PARITY (`PATH=""`, ZERO Rust/C/cc/libc)
-    #      + RECURSIVE `ultrac_native_s3 test --native std` (`213/213` tests, zero duplicates!)
+    #      + RECURSIVE `ultrac_native_s3 test --native std` (`221/221` tests, zero duplicates!)
     # 10N.1: `ultrac spec`
     p_spec, dt_spec = run([str(nat_s3), "spec"], env=env_empty)
     spec_txt = p_spec.stdout.decode()
@@ -1998,19 +1998,20 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_r9, dt_r9 = run([str(nat_s3), "run", "--native", str(f_9n), "--", "ok9"], env=env_empty)
     assert p_r9.stdout == b"P9:1:ok9\n", p_r9.stdout
 
-    # 10N.4: Recursive `ultrac test --native std` (`213/213` unique tests) + `--dst`
+    # 10N.4: Recursive `ultrac test --native std` (`221/221` unique tests) + `--dst`
     p_t202, dt_t202 = run([str(nat_s3), "test", "--native", str(STD_DIR), "--std-dir", str(STD_DIR)], env=env_empty)
     t202_out = p_t202.stdout.decode()
     t202_names = [ln[7:].strip() for ln in t202_out.splitlines() if ln.startswith("  PASS ")]
     t202_fails = [ln for ln in t202_out.splitlines() if ln.startswith("  FAIL ")]
-    assert not t202_fails and len(t202_names) == 213 and len(set(t202_names)) == 213, (
-        f"expected 213 unique std tests, got {len(t202_names)} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
+    assert not t202_fails and len(t202_names) == 221 and len(set(t202_names)) == 221, (
+        f"expected 221 unique std tests, got {len(t202_names)} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
     )
-    assert "213/213 tests passed" in t202_out, t202_out[-200:]
+    assert "221/221 tests passed" in t202_out, t202_out[-200:]
     for req_t in (
         "crypto_umbrella_empty_vectors",
         "crypto_umbrella_hmac_and_hkdf",
         "encoding_umbrella_roundtrip",
+        "html_escape_xss_vectors",
         "md5_rfc1321_empty_and_short",
         "sha1_nist_empty_and_abc",
         "sha256_nist_vectors",
@@ -2062,9 +2063,9 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert p_rb0.returncode == 1
 
     print(
-        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 213/213 `test --native std`, PATH=''): "
+        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 221/221 `test --native std`, PATH=''): "
         f"spec ({dt_spec*1000:.1f} ms) | check (36 states exhaustive:true) | run --native ({dt_r9*1000:.1f} ms) | "
-        f"test --native std 213/213 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
+        f"test --native std 221/221 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
         f"inspect -> swap -> reject(buggy+narrow) -> rollback(epoch 0) | pull + tamper-reject OK!"
     )
 

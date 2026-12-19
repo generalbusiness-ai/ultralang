@@ -4158,16 +4158,16 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
     run_ok(&nat_s3, &["pull", bin.to_str().unwrap(), "-o", pulled.to_str().unwrap()]);
     assert!(std::fs::read_to_string(&pulled).unwrap().contains("V68:"));
 
-    // 4. Recursive `test --native std` (`213/213` unique tests) + `--dst`
+    // 4. Recursive `test --native std` (`221/221` unique tests) + `--dst`
     let std_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", std_s, "--std-dir", std_s])).unwrap();
     let pass_names: Vec<&str> = std_out.lines().filter_map(|l| l.strip_prefix("  PASS ").map(str::trim)).collect();
     let fail_cnt = std_out.lines().filter(|l| l.starts_with("  FAIL ")).count();
     let uniq: HashSet<&str> = pass_names.iter().copied().collect();
     assert_eq!(fail_cnt, 0, "std tests had failures:\n{std_out}");
-    assert_eq!(pass_names.len(), 213, "expected 213 std tests, got {}", pass_names.len());
-    assert_eq!(uniq.len(), 213, "duplicate test names detected in recursive std scan");
-    assert!(std_out.contains("213/213 tests passed"));
-    for req in ["crypto_umbrella_empty_vectors", "crypto_umbrella_hmac_and_hkdf", "encoding_umbrella_roundtrip", "md5_rfc1321_empty_and_short", "sha512_nist_vectors", "oracle_run_pair_match_and_mismatch", "http_parse_get_request_and_headers"] {
+    assert_eq!(pass_names.len(), 221, "expected 221 std tests, got {}", pass_names.len());
+    assert_eq!(uniq.len(), 221, "duplicate test names detected in recursive std scan");
+    assert!(std_out.contains("221/221 tests passed"));
+    for req in ["crypto_umbrella_empty_vectors", "crypto_umbrella_hmac_and_hkdf", "encoding_umbrella_roundtrip", "html_escape_xss_vectors", "md5_rfc1321_empty_and_short", "sha512_nist_vectors", "oracle_run_pair_match_and_mismatch", "http_parse_get_request_and_headers"] {
         assert!(uniq.contains(req), "missing recursive std test `{req}`");
     }
 
@@ -5105,6 +5105,455 @@ end
         assert_eq!(String::from_utf8_lossy(&bout.stdout), expected_sum);
     }
 
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn v074_zero_cc_syscall_tcp_http_server_e2e() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let ultrac_dir = repo_root.join("examples/ultrac");
+    let std_dir = repo_root.join("std");
+    let work_dir = std::env::temp_dir().join(format!("ultra_v074_tcp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Bootstrap zero-`cc` `ultrac_native_s3` (S1 -> S2 -> S3 with PATH="" and S2 == S3!)
+    let s1_exe = work_dir.join("ultrac_s1");
+    let nat_s2 = work_dir.join("ultrac_nat_s2");
+    let nat_s3 = work_dir.join("ultrac_nat_s3");
+    let schema_src = std::fs::read_to_string(ultrac_dir.join("schema.ultra")).unwrap();
+    let main_src = std::fs::read_to_string(ultrac_dir.join("main.ultra")).unwrap();
+    let module = ultra_ir::parse_module(&format!("{schema_src}\n{main_src}")).unwrap();
+    let checked = ultra_check::check_module(module).unwrap();
+    build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac_s1");
+
+    let p_s2 = Command::new(&s1_exe)
+        .args([
+            "build", "--native", ultrac_dir.to_str().unwrap(),
+            "-o", nat_s2.to_str().unwrap(),
+            "--std-dir", std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ultrac_s1 build --native");
+    assert!(p_s2.status.success(), "s1->s2 failed: {}", String::from_utf8_lossy(&p_s2.stderr));
+
+    let p_s3 = Command::new(&nat_s2)
+        .env_clear()
+        .env("PATH", "")
+        .args([
+            "build", "--native", ultrac_dir.to_str().unwrap(),
+            "-o", nat_s3.to_str().unwrap(),
+            "--std-dir", std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ultrac_nat_s2 build --native");
+    assert!(p_s3.status.success(), "s2->s3 failed: {}", String::from_utf8_lossy(&p_s3.stderr));
+    assert_eq!(std::fs::read(&nat_s2).unwrap(), std::fs::read(&nat_s3).unwrap(), "S2 != S3");
+
+    // 2. Write pure-UltraLang HTTP/1.1 server (`std/net/http` + direct-syscall TCP builtins)
+    //    and pure-UltraLang TCP/HTTP client (`tcp_connect`/`tcp_write`/`tcp_read`/`tcp_close`).
+    let srv_src_path = work_dir.join("http_server.ultra");
+    let cli_src_path = work_dir.join("http_client.ultra");
+    std::fs::write(
+        &srv_src_path,
+        r#"use std/net/http
+
+io main ()
+  if (arg_count) < 1; return 2; end
+  port = parse_i64 (arg_ptr 0) (arg_len 0)
+  lfd = tcp_listen port
+  if lfd < 0; return 10; end
+  io_write 1 "READY\n" 6
+
+  req = bytes_new 4096
+  extra = bytes_new 256
+  resp = bytes_new 4096
+  hv = vec_new 2
+  msg:HttpMsg = http_msg_new
+  running = 1
+
+  while running != 0
+    cfd = tcp_accept lfd
+    if cfd < 0; break; end
+    bytes_clear req
+    http_msg_reset msg
+    parsed = HTTP_INCOMPLETE
+    while parsed == (HTTP_INCOMPLETE)
+      n = tcp_read cfd req 4096
+      if n <= 0; break; end
+      parsed = http_parse_req (bytes_ptr req) (bytes_len req) msg
+    end
+    if parsed > 0
+      bp = bytes_ptr req
+      mp = bp + msg.method_off
+      ml = msg.method_len
+      pp = bp + msg.path_off
+      pl = msg.path_len
+      bytes_clear extra
+      http_write_header extra "X-Powered-By" 12 "UltraLang-ZeroCC" 16
+      http_write_header extra "Connection" 10 "close" 5
+      if (http_header_get msg bp "X-Client" 8 hv) != 0
+        http_write_header extra "X-Seen-Client" 13 (bp + (vec_get hv 0)) (vec_get hv 1)
+      end
+      if (str_eq mp ml "GET" 3) != 0 && (str_eq pp pl "/hello" 6) != 0
+        http_write_resp resp 200 "OK" 2 (bytes_ptr extra) (bytes_len extra) "hello zero-cc tcp" 17
+      elif (str_eq mp ml "POST" 4) != 0 && (str_eq pp pl "/echo" 5) != 0
+        http_write_resp resp 200 "OK" 2 (bytes_ptr extra) (bytes_len extra) (bp + msg.body_off) msg.body_len
+      elif (str_eq mp ml "GET" 3) != 0 && (str_eq pp pl "/quit" 5) != 0
+        http_write_resp resp 200 "OK" 2 (bytes_ptr extra) (bytes_len extra) "bye" 3
+        running = 0
+      else
+        http_write_resp resp 404 "Not Found" 9 (bytes_ptr extra) (bytes_len extra) "not found" 9
+      end
+      tcp_write cfd resp
+    else
+      dbg = bytes_new 128
+      bytes_push dbg "SRV_ERR parsed=" 15
+      bytes_push_i64 dbg parsed
+      bytes_push dbg " req_len=" 9
+      bytes_push_i64 dbg (bytes_len req)
+      bytes_push_u8 dbg ':'
+      bytes_append dbg req
+      bytes_push_u8 dbg 10
+      io_write 2 (bytes_ptr dbg) (bytes_len dbg)
+    end
+    tcp_close cfd
+  end
+
+  if (tcp_close lfd) != 0; return 11; end
+  return 0
+end
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &cli_src_path,
+        r#"use std/net/http
+
+io main ()
+  if (arg_count) < 3; return 2; end
+  port = parse_i64 (arg_ptr 0) (arg_len 0)
+  mp = arg_ptr 1; ml = arg_len 1
+  pp = arg_ptr 2; pl = arg_len 2
+  bp = 0; bl = 0
+  if (arg_count) >= 4
+    bp = arg_ptr 3; bl = arg_len 3
+  end
+  fd = tcp_connect 0x7F000001 port
+  if fd < 0; return 11; end
+  hdrs = bytes_new 128
+  http_write_header hdrs "X-Client" 8 "ultralang-tcp" 13
+  http_write_header hdrs "Connection" 10 "close" 5
+  req = bytes_new 1024
+  if (http_write_req req mp ml pp pl "127.0.0.1" 9 (bytes_ptr hdrs) (bytes_len hdrs) bp bl) != 1
+    tcp_close fd
+    return 12
+  end
+  if (tcp_write fd req) != (bytes_len req)
+    tcp_close fd
+    return 13
+  end
+  resp = bytes_new 4096
+  while 1 == 1
+    n = tcp_read fd resp 4096
+    if n <= 0; break; end
+  end
+  if (tcp_close fd) != 0; return 14; end
+  msg:HttpMsg = http_msg_new
+  if (http_parse_resp (bytes_ptr resp) (bytes_len resp) msg) <= 0
+    io_write 2 "RESP_LEN=" 9
+    dbg = bytes_new 64
+    bytes_push_i64 dbg (bytes_len resp)
+    bytes_push_u8 dbg ':'
+    bytes_append dbg resp
+    bytes_push_u8 dbg 10
+    io_write 2 (bytes_ptr dbg) (bytes_len dbg)
+    return 15
+  end
+  rp = bytes_ptr resp
+  hv = vec_new 2
+  out = bytes_new 256
+  bytes_push_i64 out msg.status_code
+  bytes_push_u8 out '|'
+  if (http_header_get msg rp "X-Powered-By" 12 hv) != 0
+    bytes_push out (rp + (vec_get hv 0)) (vec_get hv 1)
+  end
+  bytes_push_u8 out '|'
+  if (http_header_get msg rp "X-Seen-Client" 13 hv) != 0
+    bytes_push out (rp + (vec_get hv 0)) (vec_get hv 1)
+  end
+  bytes_push_u8 out '|'
+  if msg.body_len > 0
+    bytes_push out (rp + msg.body_off) msg.body_len
+  end
+  bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  return 0
+end
+"#,
+    )
+    .unwrap();
+
+    // 3. Compile server & client to macOS ARM64, Linux ARM64, and Linux x86-64 using `ultrac_native_s3` (`env -i PATH=""`)!
+    let srv_mac = work_dir.join("http_server_macos_arm64");
+    let cli_mac = work_dir.join("http_client_macos_arm64");
+    let srv_la64 = work_dir.join("http_server_linux_arm64");
+    let cli_la64 = work_dir.join("http_client_linux_arm64");
+    let srv_lx64 = work_dir.join("http_server_linux_x64");
+    let cli_lx64 = work_dir.join("http_client_linux_x64");
+
+    let build_target = |src: &std::path::Path, out: &std::path::Path, extra: &[&str]| {
+        let mut cmd = Command::new(&nat_s3);
+        cmd.env_clear().env("PATH", "").args(["build", "--native"]);
+        cmd.args(extra);
+        cmd.args([
+            src.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ]);
+        let res = cmd.output().expect("run ultrac_native_s3 build --native");
+        assert!(
+            res.status.success(),
+            "zero-cc build failed for {:?}: stdout={} stderr={}",
+            out.file_name().unwrap(),
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr),
+        );
+    };
+
+    build_target(&srv_src_path, &srv_mac, &[]);
+    build_target(&cli_src_path, &cli_mac, &[]);
+    build_target(&srv_src_path, &srv_la64, &["--os", "linux"]);
+    build_target(&cli_src_path, &cli_la64, &["--os", "linux"]);
+    build_target(&srv_src_path, &srv_lx64, &["--arch", "x86_64", "--os", "linux"]);
+    build_target(&cli_src_path, &cli_lx64, &["--arch", "x86_64", "--os", "linux"]);
+
+    // 4. Verify `nm -u` is 100% EMPTY (ZERO libc, ZERO dynamic imports) and `codesign -v` valid!
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    for bin in [&srv_mac, &cli_mac] {
+        let nm = Command::new("nm").args(["-u", bin.to_str().unwrap()]).output().expect("nm -u");
+        assert!(
+            nm.status.success() && nm.stdout.is_empty(),
+            "expected ZERO undefined symbols in {:?}, got: {}",
+            bin.file_name().unwrap(),
+            String::from_utf8_lossy(&nm.stdout)
+        );
+        let cs = Command::new("codesign")
+            .args(["-v", "--verbose=2", bin.to_str().unwrap()])
+            .output()
+            .expect("codesign -v");
+        let cs_msg = String::from_utf8_lossy(&cs.stderr);
+        assert!(
+            cs.status.success() && cs_msg.contains("valid on disk"),
+            "codesign -v failed on {:?}: {}",
+            bin.file_name().unwrap(),
+            cs_msg
+        );
+    }
+
+    // 5. LIVE macOS ARM64 TCP/HTTP/1.1 proof: zero-cc UltraLang server + zero-cc client + Rust TcpStream!
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let port_s = port.to_string();
+
+        let mut srv = Command::new(&srv_mac)
+            .env_clear()
+            .arg(&port_s)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn zero-cc http_server");
+        let mut ready = String::new();
+        BufReader::new(srv.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .expect("read READY line");
+        assert_eq!(ready, "READY\n", "server did not emit READY");
+
+        // 5a. Pure-UltraLang zero-cc client: GET /hello
+        let c1 = Command::new(&cli_mac)
+            .env_clear()
+            .args([&port_s, "GET", "/hello"])
+            .output()
+            .expect("run zero-cc client GET /hello");
+        if !c1.status.success() {
+            let _ = srv.kill();
+            let srv_out = srv.wait_with_output().unwrap();
+            panic!(
+                "client GET /hello failed rc={:?} cli_stderr={} srv_stderr={}",
+                c1.status.code(),
+                String::from_utf8_lossy(&c1.stderr),
+                String::from_utf8_lossy(&srv_out.stderr),
+            );
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&c1.stdout),
+            "200|UltraLang-ZeroCC|ultralang-tcp|hello zero-cc tcp\n"
+        );
+
+        // 5b. Pure-UltraLang zero-cc client: POST /echo
+        let c2 = Command::new(&cli_mac)
+            .env_clear()
+            .args([&port_s, "POST", "/echo", "zero-cc-syscall-tcp-payload!"])
+            .output()
+            .expect("run zero-cc client POST /echo");
+        assert!(c2.status.success(), "client POST /echo failed rc={:?}", c2.status.code());
+        assert_eq!(
+            String::from_utf8_lossy(&c2.stdout),
+            "200|UltraLang-ZeroCC|ultralang-tcp|zero-cc-syscall-tcp-payload!\n"
+        );
+
+        // 5c. Rust std::net::TcpStream: GET /hello, POST /echo, GET /quit
+        let rust_http = |req_str: &str| -> String {
+            let mut st = TcpStream::connect(("127.0.0.1", port)).expect("rust tcp connect");
+            st.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            st.write_all(req_str.as_bytes()).unwrap();
+            let mut resp = String::new();
+            st.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        let r_hello = rust_http("GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Client: rust-tcp\r\nConnection: close\r\n\r\n");
+        assert!(r_hello.starts_with("HTTP/1.1 200 OK\r\n"), "r_hello={r_hello:?}");
+        assert!(r_hello.contains("X-Powered-By: UltraLang-ZeroCC\r\n"));
+        assert!(r_hello.contains("X-Seen-Client: rust-tcp\r\n"));
+        assert!(r_hello.ends_with("\r\n\r\nhello zero-cc tcp"));
+
+        let r_echo = rust_http("POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 11\r\nConnection: close\r\n\r\nrust->ultra");
+        assert!(r_echo.starts_with("HTTP/1.1 200 OK\r\n"), "r_echo={r_echo:?}");
+        assert!(r_echo.ends_with("\r\n\r\nrust->ultra"));
+
+        let r_quit = rust_http("GET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert!(r_quit.starts_with("HTTP/1.1 200 OK\r\n") && r_quit.ends_with("\r\n\r\nbye"));
+
+        let srv_st = srv.wait().expect("wait http_server");
+        assert!(srv_st.success(), "http_server exited non-zero: {:?}", srv_st.code());
+    }
+
+    // 6. Validate Linux ARM64 ELF64 (`elf_validate_arm64 == 1`) & Linux x86-64 ELF64 (`elf_validate_x86_64 == 1`)!
+    let val_src = work_dir.join("validate_elfs.ultra");
+    let val_exe = work_dir.join("validate_elfs");
+    std::fs::write(
+        &val_src,
+        format!(
+            "use std/elf\nuse std/x86_64\nio main ()\n  a1 = file_read \"{}\"\n  a2 = file_read \"{}\"\n  x1 = file_read \"{}\"\n  x2 = file_read \"{}\"\n  if (elf_validate_arm64 (bytes_ptr a1) (bytes_len a1)) != 1; return 1; end\n  if (elf_validate_arm64 (bytes_ptr a2) (bytes_len a2)) != 1; return 2; end\n  if (elf_validate_x86_64 (bytes_ptr x1) (bytes_len x1)) != 1; return 3; end\n  if (elf_validate_x86_64 (bytes_ptr x2) (bytes_len x2)) != 1; return 4; end\n  return 0\nend\n",
+            srv_la64.display(),
+            cli_la64.display(),
+            srv_lx64.display(),
+            cli_lx64.display(),
+        ),
+    )
+    .unwrap();
+    build_target(&val_src, &val_exe, &[]);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let vr = Command::new(&val_exe).output().expect("run validate_elfs");
+        assert!(vr.status.success(), "ELF64 validation failed rc={:?}", vr.status.code());
+    }
+
+    // 7. Disassemble Linux x86-64 `.text` via `llvm-mc` verifying 0 errors!
+    let llvm_mc: Option<std::path::PathBuf> = [
+        "/opt/homebrew/opt/llvm/bin/llvm-mc",
+        "/usr/local/opt/llvm/bin/llvm-mc",
+        "/usr/bin/llvm-mc",
+    ]
+    .iter()
+    .map(std::path::PathBuf::from)
+    .find(|p| p.is_file());
+    if let Some(llvm_mc) = llvm_mc {
+        let sha256_k0 = 0x428a_2f98u32.to_le_bytes();
+        for (label, path) in [("srv_x64", &srv_lx64), ("cli_x64", &cli_lx64)] {
+            let buf = std::fs::read(path).unwrap();
+            // `std/net/http/errors.ultra` defines `const HTTP_HEX_UPPER` (16 i64s = 128 B) immediately before `SHA256_K`!
+            let k_pos = buf
+                .windows(4)
+                .position(|w| w == sha256_k0)
+                .expect("find SHA256_K[0] in x86-64 ELF64");
+            let ro_off = k_pos - 128;
+            let text = &buf[0x100..ro_off];
+            assert!(!text.is_empty() && (text.len() & 15) == 0, "{label} text_len={}", text.len());
+            let hex_in: String = text.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(" ");
+            let mut ch = Command::new(&llvm_mc)
+                .args(["--disassemble", "--triple=x86_64-unknown-linux-gnu"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn llvm-mc");
+            ch.stdin.as_mut().unwrap().write_all(hex_in.as_bytes()).unwrap();
+            let out = ch.wait_with_output().expect("wait llvm-mc");
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "llvm-mc failed on {label}: rc={:?} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let dis = String::from_utf8_lossy(&out.stdout);
+            assert!(dis.contains("syscall") && dis.contains("bswapl") && dis.contains("retq"));
+            eprintln!("[v074] llvm-mc verified {label} ({} B .text, 0 errors)", text.len());
+        }
+    }
+
+    // 8. LIVE Linux x86-64 AND Linux ARM64 Docker proof (`alpine:3.20`, ZERO libc, ZERO sleep)!
+    let mount_arg = format!("{}:/work:ro", work_dir.display());
+    for (plat, srv_name, cli_name, port, tag) in [
+        ("linux/amd64", "http_server_linux_x64", "http_client_linux_x64", 18974, "linux-x86_64"),
+        ("linux/arm64", "http_server_linux_arm64", "http_client_linux_arm64", 18975, "linux-arm64"),
+    ] {
+        let probe_dk = Command::new("docker")
+            .args(["run", "--rm", "--pull=never", "--platform", plat, "alpine:3.20", "true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Ok(st) = probe_dk
+            && st.success()
+        {
+            let sh_script = format!(
+                "set -e; mkfifo /tmp/r; /work/{srv_name} {port} > /tmp/r & SPID=$!; read line < /tmp/r; test \"$line\" = READY; \
+                 /work/{cli_name} {port} GET /hello; \
+                 /work/{cli_name} {port} POST /echo 'hello-{tag}'; \
+                 /work/{cli_name} {port} GET /quit; \
+                 wait $SPID"
+            );
+            let dk = Command::new("docker")
+                .args([
+                    "run", "--rm", "--pull=never", "--platform", plat,
+                    "-v", &mount_arg,
+                    "alpine:3.20", "/bin/sh", "-c", &sh_script,
+                ])
+                .output()
+                .expect("run docker alpine live tcp test");
+            let dk_out = String::from_utf8_lossy(&dk.stdout);
+            let dk_err = String::from_utf8_lossy(&dk.stderr);
+            assert!(
+                dk.status.success(),
+                "docker {plat} live TCP/HTTP test failed: rc={:?}\nstdout={dk_out}\nstderr={dk_err}",
+                dk.status.code(),
+            );
+            let expected = format!(
+                "200|UltraLang-ZeroCC|ultralang-tcp|hello zero-cc tcp\n\
+                 200|UltraLang-ZeroCC|ultralang-tcp|hello-{tag}\n\
+                 200|UltraLang-ZeroCC|ultralang-tcp|bye\n"
+            );
+            assert_eq!(dk_out, expected, "docker {plat} HTTP/1.1 output mismatch");
+            eprintln!("[v074] LIVE Docker {plat} (alpine:3.20) TCP/HTTP/1.1 round-trip PASSED!");
+        } else {
+            eprintln!("[v074] Docker {plat} alpine:3.20 not available on host, skipped live container run");
+        }
+    }
     let _ = std::fs::remove_dir_all(&work_dir);
 }
 

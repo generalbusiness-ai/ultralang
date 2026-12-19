@@ -73,6 +73,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std/float64", include_str!("../../../std/float64.ultra")),
     ("std/fmt", include_str!("../../../std/fmt.ultra")),
     ("std/glob", include_str!("../../../std/glob.ultra")),
+    ("std/html", include_str!("../../../std/html.ultra")),
     ("std/http", include_str!("../../../std/http.ultra")),
     ("std/json", include_str!("../../../std/json.ultra")),
     ("std/lib", include_str!("../../../std/lib.ultra")),

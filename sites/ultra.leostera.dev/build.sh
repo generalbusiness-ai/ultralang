@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Deterministic Pure-UltraLang build for https://ultra.leostera.dev
+# Zero `cc`, zero Node build tools — uses zero-`cc` self-hosted `ultrac` only.
+
+SITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SITE_DIR/../.." && pwd)"
+STD_DIR="$REPO_ROOT/std"
+WASM_DIR="$SITE_DIR/wasm"
+mkdir -p "$WASM_DIR"
+
+ULTRAC="${ULTRAC_BIN:-}"
+if [[ -z "$ULTRAC" ]]; then
+  for cand in \
+    "$(command -v ultrac 2>/dev/null || true)" \
+    "/tmp/ultrac_native_s3" \
+    "/tmp/ultrac_native_s2" \
+    "$REPO_ROOT/target/release/ultrac"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      ULTRAC="$cand"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$ULTRAC" || ! -x "$ULTRAC" ]]; then
+  echo "error: zero-cc self-hosted 'ultrac' binary not found (set ULTRAC_BIN=...)" >&2
+  exit 1
+fi
+
+echo "==> Using zero-cc ultrac: $ULTRAC"
+
+echo "==> [1/4] Formally verifying src/app.ultra (state SiteUI, exhaustive:true, ext:0)"
+"$ULTRAC" check "$SITE_DIR/src/app.ultra" --std-dir "$STD_DIR"
+
+echo "==> [2/4] Running zero-cc native inline tests on site_gen.ultra & app.ultra"
+"$ULTRAC" test --native "$SITE_DIR/src/site_gen.ultra" --std-dir "$STD_DIR"
+"$ULTRAC" test --native "$SITE_DIR/src/app.ultra" --std-dir "$STD_DIR"
+
+echo "==> [3/4] Generating index.html via pure-UltraLang src/site_gen.ultra (use std/html)"
+GEN_BIN="$(mktemp -t ultra_site_gen.XXXXXX)"
+trap 'rm -f "$GEN_BIN"' EXIT
+"$ULTRAC" build --native "$SITE_DIR/src/site_gen.ultra" -o "$GEN_BIN" --std-dir "$STD_DIR"
+"$GEN_BIN" "$SITE_DIR/index.html"
+
+echo "==> [4/4] Compiling src/app.ultra -> wasm/app.wasm (zero-cc WebAssembly 1.0)"
+"$ULTRAC" build --native --target wasm "$SITE_DIR/src/app.ultra" -o "$WASM_DIR/app.wasm" --std-dir "$STD_DIR"
+
+if [[ "${1:-}" == "--all" || ! -f "$WASM_DIR/checker.wasm" ]]; then
+  echo "==> Rebuilding wasm/checker.wasm"
+  "$ULTRAC" build --native --target wasm "$STD_DIR/checker.ultra" -o "$WASM_DIR/checker.wasm" --std-dir "$STD_DIR"
+fi
+if [[ "${1:-}" == "--all" || ! -f "$WASM_DIR/ultrac_compiler.wasm" ]]; then
+  echo "==> Rebuilding wasm/ultrac_compiler.wasm"
+  "$ULTRAC" build --native --target wasm "$STD_DIR/ultra.ultra" -o "$WASM_DIR/ultrac_compiler.wasm" --std-dir "$STD_DIR"
+fi
+
+echo "==> Validating WebAssembly 1.0 artifacts (bun + node)"
+for runtime in bun node; do
+  if command -v "$runtime" >/dev/null 2>&1; then
+    "$runtime" -e '
+      const fs = require("node:fs");
+      for (const f of ["app.wasm", "checker.wasm", "ultrac_compiler.wasm"]) {
+        const bytes = fs.readFileSync(process.argv[1] + "/" + f);
+        if (!WebAssembly.validate(bytes)) { console.error("INVALID WASM:", f); process.exit(1); }
+        console.log("  OK [" + process.argv[2] + "] " + f.padEnd(22) + " " + bytes.length + " bytes");
+      }
+    ' "$WASM_DIR" "$runtime"
+  fi
+done
+
+echo "==> Done! Pure-UltraLang site built cleanly."
