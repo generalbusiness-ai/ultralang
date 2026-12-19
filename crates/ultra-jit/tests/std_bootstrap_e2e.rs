@@ -619,6 +619,7 @@ fn stage2_to_stage3_true_self_hosting_fixed_point() {
     let blake3_src = include_str!("../../../std/blake3.ultra");
     let arm64_src = include_str!("../../../std/arm64.ultra");
     let macho_src = include_str!("../../../std/macho.ultra");
+    let elf_src = include_str!("../../../std/elf.ultra");
     let ultra_src = include_str!("../../../std/ultra.ultra");
 
     // Self-contained compiler CLI entry point:
@@ -666,15 +667,18 @@ end
         blake3_src.len()
             + arm64_src.len()
             + macho_src.len()
+            + elf_src.len()
             + ultra_src.len()
             + cli_main.len()
-            + 24,
+            + 32,
     );
     compiler_src.push_str(blake3_src);
     compiler_src.push('\n');
     compiler_src.push_str(arm64_src);
     compiler_src.push('\n');
     compiler_src.push_str(macho_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(elf_src);
     compiler_src.push('\n');
     compiler_src.push_str(ultra_src);
     compiler_src.push('\n');
@@ -1851,6 +1855,170 @@ end
         assert_eq!(got_wc.stderr, ref_wc.stderr);
     }
 
+    // 4. Zero-`cc` Linux AArch64 ELF64 cross-compilation fixed-point (S2 == S3 BIT-FOR-BIT with PATH=""!)
+    let lin_b3_s2 = tmp.join(format!("blake3_linux_s2_{pid}"));
+    let lin_b3_s3 = tmp.join(format!("blake3_linux_s3_{pid}"));
+    let lin_uc_s2 = tmp.join(format!("ultrac_linux_s2_{pid}"));
+    let lin_uc_s3 = tmp.join(format!("ultrac_linux_s3_{pid}"));
+    for (compiler, src_arg, dst_arg) in [
+        (&nat_s2, b3_src.to_str().unwrap(), lin_b3_s2.to_str().unwrap()),
+        (&nat_s3, b3_src.to_str().unwrap(), lin_b3_s3.to_str().unwrap()),
+        (&nat_s2, ultrac_dir.to_str().unwrap(), lin_uc_s2.to_str().unwrap()),
+        (&nat_s3, ultrac_dir.to_str().unwrap(), lin_uc_s3.to_str().unwrap()),
+    ] {
+        let p_lin = Command::new(compiler)
+            .env("PATH", "")
+            .args([
+                "build",
+                "--native",
+                "--os",
+                "linux",
+                src_arg,
+                "-o",
+                dst_arg,
+                "--std-dir",
+                std_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("linux cross-compile");
+        assert!(
+            p_lin.status.success(),
+            "linux --os linux build failed: {}",
+            String::from_utf8_lossy(&p_lin.stderr)
+        );
+    }
+    let lb2 = std::fs::read(&lin_b3_s2).expect("read lin_b3_s2");
+    let lb3 = std::fs::read(&lin_b3_s3).expect("read lin_b3_s3");
+    assert_eq!(lb2, lb3, "Linux ELF64 std/blake3 S2 != S3!");
+    assert_eq!(&lb3[0..4], b"\x7fELF");
+    let lu2 = std::fs::read(&lin_uc_s2).expect("read lin_uc_s2");
+    let lu3 = std::fs::read(&lin_uc_s3).expect("read lin_uc_s3");
+    assert_eq!(lu2, lu3, "Linux ELF64 ultrac S2 != S3!");
+    assert_eq!(&lu3[0..4], b"\x7fELF");
+    // Validate with `file` utility AND pure-UltraLang `elf_validate_arm64`!
+    let p_file = Command::new("file")
+        .arg(&lin_uc_s3)
+        .output()
+        .expect("file ultrac_linux");
+    let file_out = String::from_utf8_lossy(&p_file.stdout);
+    assert!(
+        file_out.contains("ELF 64-bit LSB executable")
+            && file_out.contains("ARM aarch64")
+            && file_out.contains("statically linked"),
+        "unexpected `file` output for Linux ELF64 ultrac: {file_out}"
+    );
+    let elf_val_src = tmp.join(format!("elf_val_probe_{pid}.ultra"));
+    std::fs::write(
+        &elf_val_src,
+        format!(
+            "use std/elf\nio main ()\n  b1 = file_read \"{}\"\n  b2 = file_read \"{}\"\n  assert_eq (elf_validate_arm64 (bytes_ptr b1) (bytes_len b1)) 1\n  assert_eq (elf_validate_arm64 (bytes_ptr b2) (bytes_len b2)) 1\n  return 0\nend\n",
+            lin_b3_s3.display(),
+            lin_uc_s3.display(),
+        ),
+    )
+    .expect("write elf validator probe");
+    let p_ev = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "run",
+            "--native",
+            elf_val_src.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run elf_validate_arm64 probe");
+    assert!(
+        p_ev.status.success(),
+        "elf_validate_arm64 probe failed: {}",
+        String::from_utf8_lossy(&p_ev.stderr)
+    );
+
+    // 5. Zero-`cc` native ARM64 drop-ins #2, #3, #4: `ultrashasum`, `ultradiff`, `ultrasort`!
+    let sha_exe = tmp.join(format!("ultrashasum_native_e2e_{pid}"));
+    let diff_exe = tmp.join(format!("ultradiff_native_e2e_{pid}"));
+    let sort_exe = tmp.join(format!("ultrasort_native_e2e_{pid}"));
+    for (app, dst) in [
+        ("ultrashasum", &sha_exe),
+        ("ultradiff", &diff_exe),
+        ("ultrasort", &sort_exe),
+    ] {
+        let p_b = Command::new(&nat_s3)
+            .env("PATH", "")
+            .args([
+                "build",
+                "--native",
+                examples_dir.join(app).to_str().unwrap(),
+                "-o",
+                dst.to_str().unwrap(),
+                "--std-dir",
+                std_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build native drop-in");
+        assert!(
+            p_b.status.success(),
+            "native {app} build failed: {}",
+            String::from_utf8_lossy(&p_b.stderr)
+        );
+        let cs = Command::new("codesign")
+            .args(["-v", "--verbose=4", dst.to_str().unwrap()])
+            .output()
+            .expect("codesign drop-in");
+        assert!(cs.status.success() && String::from_utf8_lossy(&cs.stderr).contains("valid on disk"));
+        let nm = Command::new("nm")
+            .args(["-u", dst.to_str().unwrap()])
+            .output()
+            .expect("nm -u drop-in");
+        assert!(nm.stdout.is_empty(), "expected 0 libc symbols in {app}_native");
+    }
+    // Live differential parity vs macOS `/usr/bin/shasum`, `/usr/bin/diff`, `LC_ALL=C /usr/bin/sort`
+    let ref_sha = Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(&wc_sample)
+        .output()
+        .expect("/usr/bin/shasum");
+    let got_sha = Command::new(&sha_exe)
+        .args(["-a", "256"])
+        .arg(&wc_sample)
+        .output()
+        .expect("ultrashasum_native");
+    assert_eq!(got_sha.status.code(), ref_sha.status.code());
+    assert_eq!(got_sha.stdout, ref_sha.stdout);
+
+    let diff_b = tmp.join(format!("ultradiff_b_{pid}.txt"));
+    std::fs::write(&diff_b, "héllo wörld\nchanged line\nalpha beta gamma\n").expect("write diff_b");
+    let ref_diff = Command::new("/usr/bin/diff")
+        .args(["-u", "-LA", "-LB"])
+        .arg(&wc_sample)
+        .arg(&diff_b)
+        .output()
+        .expect("/usr/bin/diff");
+    let got_diff = Command::new(&diff_exe)
+        .args(["-u", "-LA", "-LB"])
+        .arg(&wc_sample)
+        .arg(&diff_b)
+        .output()
+        .expect("ultradiff_native");
+    assert_eq!(got_diff.status.code(), Some(1));
+    assert_eq!(got_diff.status.code(), ref_diff.status.code());
+    assert_eq!(got_diff.stdout, ref_diff.stdout);
+
+    let ref_sort = Command::new("/usr/bin/sort")
+        .env("LC_ALL", "C")
+        .args(["-r"])
+        .arg(&wc_sample)
+        .output()
+        .expect("/usr/bin/sort");
+    let got_sort = Command::new(&sort_exe)
+        .env("LC_ALL", "C")
+        .args(["-r"])
+        .arg(&wc_sample)
+        .output()
+        .expect("ultrasort_native");
+    assert_eq!(got_sort.status.code(), ref_sort.status.code());
+    assert_eq!(got_sort.stdout, ref_sort.stdout);
+
     for p in [
         &s1_exe,
         &nat_s2,
@@ -1861,7 +2029,93 @@ end
         &fail_test_src,
         &wc_exe,
         &wc_sample,
+        &lin_b3_s2,
+        &lin_b3_s3,
+        &lin_uc_s2,
+        &lin_uc_s3,
+        &elf_val_src,
+        &sha_exe,
+        &diff_exe,
+        &sort_exe,
+        &diff_b,
     ] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn std_ultra_native_arm64_optimizer_and_linux_elf_in_process() {
+    use std::process::Command;
+
+    let harness = r#"
+use std/ultra
+
+io main ()
+  u:UltraEnv = ultra_new
+  src = bytes_new 1024
+  bytes_push src "fn opt_mix (x:i64) -> i64\n"
+  bytes_push src "  c = (20 + 22) * 2 - 42\n"
+  bytes_push src "  y = ((x + 7) - 3) * 8\n"
+  bytes_push src "  z = (y >> 2) << 1\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  for i in 0..10\n"
+  bytes_push src "    if i >= 3 && i != 5\n"
+  bytes_push src "      acc += i + 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "  end\n"
+  bytes_push src "  if x < -5\n"
+  bytes_push src "    return -1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return c + z + acc\n"
+  bytes_push src "end\n"
+  bytes_push src "io main ()\n"
+  bytes_push src "  print_i64 (opt_mix 10)\n"
+  bytes_push src "  print_i64 (opt_mix (-10))\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  # 1. macOS Mach-O build + verify compact optimized emission
+  mac_exe = ultra_emit_native_arm64_os u 0
+  assert (bytes_len mac_exe > 4096)
+  assert (bytes_len mac_exe < 20000)
+  out_p = arg_ptr 0
+  out_l = arg_len 0
+  assert_eq (ultra_build_native_arm64_os u 0 out_p out_l) 1
+
+  # 2. Linux AArch64 ELF64 cross-compile + pure-UltraLang structural verification + determinism
+  lin1 = ultra_emit_native_arm64_os u 1
+  lin2 = ultra_emit_native_arm64_os u 1
+  assert_eq (bytes_len lin1) (bytes_len lin2)
+  assert (mem_eq (bytes_ptr lin1) (bytes_ptr lin2) (bytes_len lin1))
+  assert_eq (elf_validate_arm64 (bytes_ptr lin1) (bytes_len lin1)) 1
+  return 0
+end
+"#;
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+    let mac_out = tmp.join(format!("ultra_opt_mac_{pid}"));
+    let driver_exe = tmp.join(format!("ultra_opt_driver_{pid}"));
+    let _ = std::fs::remove_file(&mac_out);
+    let _ = std::fs::remove_file(&driver_exe);
+    let module = ultra_ir::parse_module(harness).expect("parse optimizer & elf driver");
+    let checked = ultra_check::check_module(module).expect("check optimizer & elf driver");
+    build_aot_executable(&checked, &[], &driver_exe).expect("build optimizer & elf driver AOT");
+    let p_drv = Command::new(&driver_exe)
+        .arg(&mac_out)
+        .output()
+        .expect("run optimizer & elf driver");
+    assert!(
+        p_drv.status.success(),
+        "optimizer & elf driver failed: {}",
+        String::from_utf8_lossy(&p_drv.stderr)
+    );
+    let p_run = Command::new(&mac_out).output().expect("run opt_mix native exe");
+    assert!(p_run.status.success());
+    // opt_mix(10): c=42, y=(10+4)*8=112, z=(112>>2)<<1=56, acc=sum(4,5,7,8,9,10)=43 -> 42+56+43 = 141
+    // opt_mix(-10): -1
+    assert_eq!(String::from_utf8_lossy(&p_run.stdout), "141\n-1\n");
+    let _ = std::fs::remove_file(&driver_exe);
+    let _ = std::fs::remove_file(&mac_out);
 }

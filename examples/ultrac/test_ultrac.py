@@ -843,6 +843,80 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert "165/165" in wc165_line, wc165_line
     print(f"  PASS  10C: ultrac_native_s3 build --native examples/ultrawc (PATH=''): {wc_sz:,} B in {min(wc_build_times):.2f} ms, nm -u empty, codesign OK -> {wc165_line} ({dt_wc165*1000:.1f} ms)")
 
+    # 10D. Zero-`cc` Cross-Compilation to Linux AArch64 ELF64 (`--os linux`, PATH='') + BIT-FOR-BIT S2 == S3 FIXED-POINT!
+    lin_b3_s2 = tmp / "blake3_linux_s2"
+    lin_b3_s3 = tmp / "blake3_linux_s3"
+    lin_uc_s2 = Path("/tmp/ultrac_linux_from_s2")
+    lin_uc_s3 = Path("/tmp/ultrac_linux_from_s3")
+    for p in (lin_uc_s2, lin_uc_s3):
+        if p.exists():
+            p.unlink()
+    _, dt_lb2 = run(
+        [str(nat_s2), "build", "--native", "--os", "linux", str(b3_src), "-o", str(lin_b3_s2), "--std-dir", str(STD_DIR)],
+        env=env_empty,
+    )
+    _, dt_lb3 = run(
+        [str(nat_s3), "build", "--native", "--os", "linux", str(b3_src), "-o", str(lin_b3_s3), "--std-dir", str(STD_DIR)],
+        env=env_empty,
+    )
+    _, dt_lu2 = run(
+        [str(nat_s2), "build", "--native", "--os", "linux", str(ULTRAC_DIR), "-o", str(lin_uc_s2), "--std-dir", str(STD_DIR)],
+        env=env_empty,
+    )
+    _, dt_lu3 = run(
+        [str(nat_s3), "build", "--native", "--os", "linux", str(ULTRAC_DIR), "-o", str(lin_uc_s3), "--std-dir", str(STD_DIR)],
+        env=env_empty,
+    )
+    lb2_bytes, lb3_bytes = lin_b3_s2.read_bytes(), lin_b3_s3.read_bytes()
+    lu2_bytes, lu3_bytes = lin_uc_s2.read_bytes(), lin_uc_s3.read_bytes()
+    assert lb2_bytes == lb3_bytes, "Linux ELF64 std/blake3 S2 != S3!"
+    assert lu2_bytes == lu3_bytes, "Linux ELF64 ultrac S2 != S3!"
+    lb_sha = hashlib.sha256(lb3_bytes).hexdigest()
+    lu_sha = hashlib.sha256(lu3_bytes).hexdigest()
+    p_file_uc, _ = run(["file", str(lin_uc_s3)])
+    file_uc = p_file_uc.stdout.decode("utf-8", "replace").strip()
+    assert "ELF 64-bit LSB executable" in file_uc and "ARM aarch64" in file_uc and "statically linked" in file_uc, file_uc
+    elf_probe = tmp / "verify_elf_probe.ultra"
+    elf_probe.write_text(
+        "use std/elf\n"
+        "io main ()\n"
+        f'  b1 = file_read "{lin_b3_s3}"\n'
+        f'  b2 = file_read "{lin_uc_s3}"\n'
+        "  assert_eq (elf_validate_arm64 (bytes_ptr b1) (bytes_len b1)) 1\n"
+        "  assert_eq (elf_validate_arm64 (bytes_ptr b2) (bytes_len b2)) 1\n"
+        "  return 0\n"
+        "end\n"
+    )
+    run([str(nat_s3), "run", "--native", str(elf_probe), "--std-dir", str(STD_DIR)], env=env_empty)
+    print(f"  PASS  10D: Linux AArch64 ELF64 cross-compile (PATH=''): std/blake3 {len(lb3_bytes):,} B ({dt_lb3*1000:.1f} ms, sha={lb_sha[:16]}...), ultrac {len(lu3_bytes):,} B ({dt_lu3*1000:.1f} ms, sha={lu_sha})")
+    print(f"             S2 == S3 BIT-FOR-BIT | elf_validate_arm64 == 1 | {file_uc}")
+
+    # 10E. Zero-`cc` Flagship Drop-Ins #2, #3, #4: `ultrashasum` (174/174), `ultradiff` (251/251), `ultrasort` (261/261) -> 851/851!
+    for app_name, test_script, exp_marker in [
+        ("ultrashasum", "test_ultrashasum.py", "174/174 passed"),
+        ("ultradiff", "test_ultradiff.py", "251/251 PASSED"),
+        ("ultrasort", "test_ultrasort.py", "261/261 PASSED"),
+    ]:
+        app_bin = Path(f"/tmp/{app_name}_native")
+        if app_bin.exists():
+            app_bin.unlink()
+        btimes = []
+        for _ in range(3):
+            _, dt_ab = run(
+                [str(nat_s3), "build", "--native", str(REPO_ROOT / "examples" / app_name), "-o", str(app_bin), "--std-dir", str(STD_DIR)],
+                env=env_empty,
+            )
+            btimes.append(dt_ab * 1000.0)
+        asz = app_bin.stat().st_size
+        p_acs, _ = run(["codesign", "-v", "--verbose=4", str(app_bin)])
+        assert "valid on disk" in p_acs.stderr.decode("utf-8", "replace")
+        p_anm, _ = run(["nm", "-u", str(app_bin)])
+        assert p_anm.stdout.strip() == b"", f"expected 0 libc symbols in {app_name}_native, got {p_anm.stdout!r}"
+        p_at, dt_at = run(["python3", str(REPO_ROOT / "examples" / app_name / test_script), str(app_bin)])
+        at_out = p_at.stdout.decode("utf-8", "replace")
+        assert exp_marker in at_out, f"{app_name} missing {exp_marker!r}:\n{at_out[-500:]}"
+        print(f"  PASS  10E ({app_name}): {asz:,} B in {min(btimes):.2f} ms (PATH=''), nm -u empty, codesign OK -> {exp_marker} ({dt_at*1000:.0f} ms)")
+
 
 def main():
     host_ultra = resolve_host_ultra()

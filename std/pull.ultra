@@ -1,0 +1,704 @@
+# UltraLang Pure Standard Library: std/pull
+# 100% pure UltraLang zero-drift binary source embedding & `ultra pull` recovery
+# (zero extern, zero C, `use std/blake3`).
+#
+# Provides two verified extraction formats:
+#   1. `UPUL` Canonical Source Capsule (for zero-`cc` Mach-O/ELF & general binaries):
+#      [4B "UPUL"][4B version=1 LE][8B payload_len LE][32B BLAKE3(payload)]
+#      [payload_len B raw UTF-8 .ultra source]
+#      [4B "LUPU"][8B total_capsule_len LE (= 60 + payload_len)]
+#      Supports O(1) trailer lookup when appended at EOF and linear scan when
+#      embedded inside Mach-O `__TEXT/__const` or ELF `.rodata`.
+#   2. Host `ultra build` `ULTR` Binary IR Extraction (`pull_scan_ultr_magic` /
+#      `pull_extract_host_ultr`):
+#      Locates and BLAKE3-verifies the host 16-byte embed sentinel + u64 len + `ULTR`
+#      binary IR blob embedded by host `ultra build` executables (and raw `ULTR`
+#      packed `.ultra` artifacts).
+
+use std/blake3
+
+# XOR-0x5A masked host 16-byte embed sentinel so the literal never appears in `.rodata`.
+const PULL_EMBED_MASKED = [15, 22, 14, 8, 27, 5, 31, 23, 24, 31, 30, 5, 12, 107, 123, 123]
+
+# XOR-0x5A masked 4-byte magics: "UPUL", "LUPU", "ULTR".
+const PULL_UPUL_MASKED = [15, 10, 15, 22]
+const PULL_LUPU_MASKED = [22, 15, 10, 15]
+const PULL_ULTR_MASKED = [15, 22, 14, 8]
+
+const PULL_HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+# =============================================================================
+# 1. Little-Endian Binary Encoding & Reading Helpers
+# =============================================================================
+
+io __pull_push_u32_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  bytes_push_u8 out ((v >> 16) & 0xFF)
+  bytes_push_u8 out ((v >> 24) & 0xFF)
+  return 0
+
+io __pull_push_u64_le (out:bytes, v)
+  __pull_push_u32_le out (v & 0xFFFFFFFF)
+  __pull_push_u32_le out ((v >> 32) & 0xFFFFFFFF)
+  return 0
+
+io __pull_read_u32_le (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+io __pull_read_u64_le (p, off)
+  lo = __pull_read_u32_le p off
+  hi = __pull_read_u32_le p (off + 4)
+  return lo | (hi << 32)
+
+io __pull_match_upul (p, off)
+  for i in 0..4
+    if (ptr_read_u8 p (off + i)) != ((const_get PULL_UPUL_MASKED i) ^ 0x5A)
+      return 0
+    end
+  end
+  return 1
+
+io __pull_match_lupu (p, off)
+  for i in 0..4
+    if (ptr_read_u8 p (off + i)) != ((const_get PULL_LUPU_MASKED i) ^ 0x5A)
+      return 0
+    end
+  end
+  return 1
+
+io __pull_match_ultr (p, off)
+  for i in 0..4
+    if (ptr_read_u8 p (off + i)) != ((const_get PULL_ULTR_MASKED i) ^ 0x5A)
+      return 0
+    end
+  end
+  return 1
+
+io __pull_make_upul_needle ()
+  needle = bytes_new 4
+  for i in 0..4
+    bytes_push_u8 needle ((const_get PULL_UPUL_MASKED i) ^ 0x5A)
+  end
+  return needle
+
+io __pull_make_ultr_needle ()
+  needle = bytes_new 4
+  for i in 0..4
+    bytes_push_u8 needle ((const_get PULL_ULTR_MASKED i) ^ 0x5A)
+  end
+  return needle
+
+io __pull_make_embed_needle ()
+  needle = bytes_new 16
+  for i in 0..16
+    bytes_push_u8 needle ((const_get PULL_EMBED_MASKED i) ^ 0x5A)
+  end
+  return needle
+
+# =============================================================================
+# 2. `UPUL` Canonical Source Capsule Codec & Verifier
+# =============================================================================
+
+# Appends a verified `UPUL` v1 capsule for `src_ptr[0..src_len]` onto `out_bytes`.
+# Returns total capsule byte length (`60 + src_len`), or 0 on invalid inputs.
+io __pull_emit_capsule (src_ptr, src_len, out_bytes:bytes)
+  if out_bytes == 0 || src_len < 0
+    return 0
+  end
+  if src_len > 0 && src_ptr == 0
+    return 0
+  end
+
+  # Compute 32-byte pure-UltraLang BLAKE3 digest over the raw canonical source.
+  digest = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 digest 0
+  end
+  dp = bytes_ptr digest
+  blake3_hash src_ptr src_len dp
+
+  total_len = 60 + src_len
+
+  # Header (48 bytes): "UPUL" + version (1 u32 LE) + payload_len (u64 LE) + 32B BLAKE3
+  for i in 0..4
+    bytes_push_u8 out_bytes ((const_get PULL_UPUL_MASKED i) ^ 0x5A)
+  end
+  __pull_push_u32_le out_bytes 1
+  __pull_push_u64_le out_bytes src_len
+  bytes_push out_bytes dp 32
+
+  # Payload (src_len bytes)
+  if src_len > 0
+    bytes_push out_bytes src_ptr src_len
+  end
+
+  # Trailer (12 bytes): "LUPU" + total_capsule_len (u64 LE)
+  for i in 0..4
+    bytes_push_u8 out_bytes ((const_get PULL_LUPU_MASKED i) ^ 0x5A)
+  end
+  __pull_push_u64_le out_bytes total_len
+  return total_len
+
+# Builds a verified `UPUL` capsule in `out_bytes` (clearing any previous contents).
+# Returns total capsule byte length (`60 + src_len`), or 0 on invalid inputs.
+io pull_pack_capsule (src_ptr, src_len, out_bytes:bytes)
+  if out_bytes == 0 || src_len < 0
+    return 0
+  end
+  if src_len > 0 && src_ptr == 0
+    return 0
+  end
+  bytes_clear out_bytes
+  return __pull_emit_capsule src_ptr src_len out_bytes
+
+# Copies `bin_ptr[0..bin_len]` into `out_bytes` and appends a verified `UPUL` capsule.
+# Safely supports both fresh `out_bytes` and in-place append when `bin_ptr == bytes_ptr(out_bytes)`.
+# Returns new total length of `out_bytes`, or 0 on invalid inputs.
+io pull_append_capsule (bin_ptr, bin_len, src_ptr, src_len, out_bytes:bytes)
+  if out_bytes == 0 || bin_len < 0 || src_len < 0
+    return 0
+  end
+  if bin_len > 0 && bin_ptr == 0
+    return 0
+  end
+  if src_len > 0 && src_ptr == 0
+    return 0
+  end
+
+  in_place = if bin_len > 0 && bin_ptr == (bytes_ptr out_bytes) && bin_len == (bytes_len out_bytes) then 1 else 0 end
+  if in_place == 0
+    bytes_clear out_bytes
+    if bin_len > 0
+      bytes_push out_bytes bin_ptr bin_len
+    end
+  end
+
+  cap_len = __pull_emit_capsule src_ptr src_len out_bytes
+  if cap_len <= 0
+    return 0
+  end
+  return bytes_len out_bytes
+
+# Validates a candidate `UPUL` v1 capsule at `cap_off` inside `bin_ptr[0..bin_len]`,
+# including full 32-byte `std/blake3` cryptographic digest verification.
+# Returns 1 if completely valid, 0 otherwise.
+io __pull_validate_capsule (bin_ptr, bin_len, cap_off)
+  if bin_ptr == 0 || cap_off < 0 || bin_len - cap_off < 60
+    return 0
+  end
+  if (__pull_match_upul bin_ptr cap_off) == 0
+    return 0
+  end
+  ver = __pull_read_u32_le bin_ptr (cap_off + 4)
+  if ver != 1
+    return 0
+  end
+
+  # Overflow-safe payload length validation (rejects negative signed i64 & OOB lengths).
+  avail_payload = (bin_len - cap_off) - 60
+  payload_len = __pull_read_u64_le bin_ptr (cap_off + 8)
+  if payload_len < 0 || payload_len > avail_payload
+    return 0
+  end
+
+  expected_total = 60 + payload_len
+  trailer_off = cap_off + 48 + payload_len
+  if (__pull_match_lupu bin_ptr trailer_off) == 0
+    return 0
+  end
+  trailer_total = __pull_read_u64_le bin_ptr (trailer_off + 4)
+  if trailer_total != expected_total
+    return 0
+  end
+
+  # Verify 32-byte pure-UltraLang BLAKE3 integrity digest over payload.
+  actual = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 actual 0
+  end
+  ap = bytes_ptr actual
+  blake3_hash (bin_ptr + cap_off + 48) payload_len ap
+  if (mem_eq ap (bin_ptr + cap_off + 16) 32) == 0
+    return 0
+  end
+  return 1
+
+# Locates a verified `UPUL` capsule inside `bin_ptr[0..bin_len]`:
+#   1. Fast O(1) trailer check at EOF (`LUPU` + u64 total_len).
+#   2. Fallback linear scan for capsules embedded inside Mach-O `__TEXT/__const`
+#      or ELF `.rodata` segments.
+# Returns capsule start byte offset (>= 0) on success, or -1 if missing/corrupt.
+io __pull_find_capsule (bin_ptr, bin_len)
+  if bin_ptr == 0 || bin_len < 60
+    return -1
+  end
+
+  # Fast O(1) trailer check at end of buffer.
+  tr_off = bin_len - 12
+  if (__pull_match_lupu bin_ptr tr_off) != 0
+    total_len = __pull_read_u64_le bin_ptr (tr_off + 4)
+    if total_len >= 60 && total_len <= bin_len
+      cap_off = bin_len - total_len
+      if (__pull_validate_capsule bin_ptr bin_len cap_off) != 0
+        return cap_off
+      end
+    end
+  end
+
+  # Fallback linear scan for embedded capsules (e.g. Mach-O __TEXT/__const, ELF .rodata).
+  needle = __pull_make_upul_needle
+  np = bytes_ptr needle
+  pos = 0
+  while pos + 60 <= bin_len
+    rel = mem_find (bin_ptr + pos) (bin_len - pos) np 4
+    if rel < 0
+      return -1
+    end
+    cand = pos + rel
+    if cand + 60 > bin_len
+      return -1
+    end
+    if (__pull_validate_capsule bin_ptr bin_len cand) != 0
+      return cand
+    end
+    pos = cand + 1
+  end
+  return -1
+
+# Finds and BLAKE3-verifies a `UPUL` capsule inside `bin_ptr[0..bin_len]`,
+# writing exact canonical `.ultra` source into `out_src_bytes`.
+# Returns 1 on verified extraction, 0 on missing, corrupt, or tampered capsule.
+io pull_extract_capsule (bin_ptr, bin_len, out_src_bytes:bytes)
+  if out_src_bytes == 0
+    return 0
+  end
+  bytes_clear out_src_bytes
+  cap_off = __pull_find_capsule bin_ptr bin_len
+  if cap_off < 0
+    return 0
+  end
+  payload_len = __pull_read_u64_le bin_ptr (cap_off + 8)
+  if payload_len > 0
+    bytes_push out_src_bytes (bin_ptr + cap_off + 48) payload_len
+  end
+  return 1
+
+# Finds and BLAKE3-verifies a `UPUL` capsule inside `bin_ptr[0..bin_len]`,
+# writing its 64-char lowercase BLAKE3 hex digest into `out_hex_bytes`.
+# Returns 1 on verified extraction, 0 on missing, corrupt, or tampered capsule.
+io pull_capsule_hash_hex (bin_ptr, bin_len, out_hex_bytes:bytes)
+  if out_hex_bytes == 0
+    return 0
+  end
+  bytes_clear out_hex_bytes
+  cap_off = __pull_find_capsule bin_ptr bin_len
+  if cap_off < 0
+    return 0
+  end
+  digest_off = cap_off + 16
+  for i in 0..32
+    b = ptr_read_u8 bin_ptr (digest_off + i)
+    bytes_push_u8 out_hex_bytes (const_get PULL_HEX ((b >> 4) & 15))
+    bytes_push_u8 out_hex_bytes (const_get PULL_HEX (b & 15))
+  end
+  return 1
+
+# =============================================================================
+# 3. Host `ultra build` Binary IR (`ULTR`) Scanner & Extractor
+# =============================================================================
+# Host `crates/ultra-ir/src/binary.rs` `ULTR` framing:
+#   [4B "ULTR"][2B version LE][32B BLAKE3(payload)][4B payload_len LE][payload]
+# Host `crates/ultra-jit/src/aot.rs` & `crates/ultra-cli/src/main.rs` embed framing:
+#   [16B host embed sentinel][8B blob_len LE][blob_len B packed ULTR]
+
+# Validates a packed `ULTR` binary IR blob at `off` inside `buf_ptr[0..buf_len]`.
+# If `expected_len >= 0`, also requires `42 + payload_len == expected_len`.
+# Returns total `ULTR` blob length (`42 + payload_len`) if valid, or 0 if invalid.
+io __pull_validate_ultr (buf_ptr, buf_len, off, expected_len)
+  if buf_ptr == 0 || off < 0 || buf_len - off < 42
+    return 0
+  end
+  if (__pull_match_ultr buf_ptr off) == 0
+    return 0
+  end
+  payload_len = __pull_read_u32_le buf_ptr (off + 38)
+  avail_payload = (buf_len - off) - 42
+  if payload_len < 0 || payload_len > avail_payload
+    return 0
+  end
+  total_len = 42 + payload_len
+  if expected_len >= 0 && total_len != expected_len
+    return 0
+  end
+
+  # Verify 32-byte BLAKE3 digest stored at `off + 6..off + 38` over `payload`.
+  actual = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 actual 0
+  end
+  ap = bytes_ptr actual
+  blake3_hash (buf_ptr + off + 42) payload_len ap
+  if (mem_eq ap (buf_ptr + off + 6) 32) == 0
+    return 0
+  end
+  return total_len
+
+# Scans `exe_ptr[0..exe_len]` for a host `ultra build` embedded `ULTR` binary IR
+# blob (first checking the 16B embed sentinel + u64 len framing, then raw/embedded
+# BLAKE3-verified `ULTR` headers).
+# Returns the byte offset of the `"ULTR"` header on success, or -1 if not found.
+io pull_scan_ultr_magic (exe_ptr, exe_len)
+  if exe_ptr == 0 || exe_len < 42
+    return -1
+  end
+
+  # 1. Fast check: raw packed `.ultra` binary starting at offset 0.
+  if (__pull_validate_ultr exe_ptr exe_len 0 -1) > 0
+    return 0
+  end
+
+  # 2. Scan for host `ultra build` framing: 16B embed sentinel + u64 len + `ULTR`.
+  if exe_len >= 66
+    embed_needle = __pull_make_embed_needle
+    ep = bytes_ptr embed_needle
+    pos = 0
+    while pos + 66 <= exe_len
+      rel = mem_find (exe_ptr + pos) (exe_len - pos) ep 16
+      if rel < 0
+        pos = exe_len
+      else
+        slot_off = pos + rel
+        data_off = slot_off + 24
+        if data_off <= exe_len
+          blob_len = __pull_read_u64_le exe_ptr (slot_off + 16)
+          if blob_len >= 42 && blob_len <= exe_len - data_off
+            if (__pull_validate_ultr exe_ptr exe_len data_off blob_len) > 0
+              return data_off
+            end
+          end
+        end
+        pos = slot_off + 1
+      end
+    end
+  end
+
+  # 3. Fallback scan for any BLAKE3-verified embedded `ULTR` header.
+  ultr_needle = __pull_make_ultr_needle
+  up = bytes_ptr ultr_needle
+  pos = 0
+  while pos + 42 <= exe_len
+    rel = mem_find (exe_ptr + pos) (exe_len - pos) up 4
+    if rel < 0
+      return -1
+    end
+    cand = pos + rel
+    if cand + 42 > exe_len
+      return -1
+    end
+    if (__pull_validate_ultr exe_ptr exe_len cand -1) > 0
+      return cand
+    end
+    pos = cand + 1
+  end
+  return -1
+
+# Extracts the exact raw `ULTR` binary IR blob from a host `ultra build` native
+# executable (or raw packed `.ultra` binary) into `out_ir_bytes`.
+# Returns 1 on verified extraction, 0 on missing, corrupt, or tampered `ULTR` blob.
+io pull_extract_host_ultr (exe_ptr, exe_len, out_ir_bytes:bytes)
+  if out_ir_bytes == 0
+    return 0
+  end
+  bytes_clear out_ir_bytes
+  off = pull_scan_ultr_magic exe_ptr exe_len
+  if off < 0
+    return 0
+  end
+  payload_len = __pull_read_u32_le exe_ptr (off + 38)
+  total_len = 42 + payload_len
+  bytes_push out_ir_bytes (exe_ptr + off) total_len
+  return 1
+
+# =============================================================================
+# 4. Native Inline Unit Tests
+# =============================================================================
+
+test pull_roundtrip_pack_and_extract
+  src = bytes_new 128
+  bytes_push src "fn add1 (x:i64) -> i64\nadd x 1\n" 31
+
+  cap = bytes_new 256
+  cap_len = pull_pack_capsule (bytes_ptr src) (bytes_len src) cap
+  assert_eq cap_len (60 + 31)
+  assert_eq (bytes_len cap) 91
+
+  # Verify header/trailer framing without hardcoding raw magic literals.
+  assert_eq cap[0] 0x55
+  assert_eq cap[1] 0x50
+  assert_eq cap[2] 0x55
+  assert_eq cap[3] 0x4C
+  assert_eq (__pull_read_u32_le (bytes_ptr cap) 4) 1
+  assert_eq (__pull_read_u64_le (bytes_ptr cap) 8) 31
+  assert_eq cap[79] 0x4C
+  assert_eq cap[80] 0x55
+  assert_eq cap[81] 0x50
+  assert_eq cap[82] 0x55
+  assert_eq (__pull_read_u64_le (bytes_ptr cap) 83) 91
+
+  # Roundtrip extract & verify byte-for-byte equality + 64-char BLAKE3 hex parity.
+  recovered = bytes_new 128
+  ok = pull_extract_capsule (bytes_ptr cap) (bytes_len cap) recovered
+  assert_eq ok 1
+  assert_eq (bytes_len recovered) (bytes_len src)
+  assert (mem_eq (bytes_ptr recovered) (bytes_ptr src) (bytes_len src))
+
+  got_hex = bytes_new 64
+  hok = pull_capsule_hash_hex (bytes_ptr cap) (bytes_len cap) got_hex
+  assert_eq hok 1
+  assert_eq (bytes_len got_hex) 64
+  exp_hex = blake3_bytes_hex src
+  assert (mem_eq (bytes_ptr got_hex) (bytes_ptr exp_hex) 64)
+
+  # Empty source roundtrip (0-byte payload, official empty BLAKE3 digest).
+  empty_cap = bytes_new 64
+  ec_len = pull_pack_capsule 0 0 empty_cap
+  assert_eq ec_len 60
+  empty_out = bytes_new 16
+  assert_eq (pull_extract_capsule (bytes_ptr empty_cap) (bytes_len empty_cap) empty_out) 1
+  assert_eq (bytes_len empty_out) 0
+  empty_hex = bytes_new 64
+  assert_eq (pull_capsule_hash_hex (bytes_ptr empty_cap) (bytes_len empty_cap) empty_hex) 1
+  assert (str_eq (bytes_ptr empty_hex) 64 "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+end
+
+test pull_embedded_inside_binary_scan
+  # Build synthetic Mach-O/ELF binary with leading header bytes, a decoy fake
+  # UPUL header (bad version/hash), the real embedded capsule in the middle,
+  # and trailing code-signature / section padding bytes (so O(1) trailer fails
+  # and linear scan MUST locate the real verified capsule!).
+  src = bytes_new 64
+  bytes_push src "io main ()\n  return 42\n" 23
+  cap = bytes_new 128
+  pull_pack_capsule (bytes_ptr src) (bytes_len src) cap
+
+  bin = bytes_new 512
+  # Synthetic Mach-O MH_MAGIC_64 header + padding
+  bytes_push_u8 bin 0xCF
+  bytes_push_u8 bin 0xFA
+  bytes_push_u8 bin 0xED
+  bytes_push_u8 bin 0xFE
+  for i in 0..92
+    bytes_push_u8 bin ((i * 7) & 0xFF)
+  end
+  # Decoy fake UPUL magic (version = 99) to ensure scanner skips invalid matches
+  bytes_push_u8 bin 0x55
+  bytes_push_u8 bin 0x50
+  bytes_push_u8 bin 0x55
+  bytes_push_u8 bin 0x4C
+  __pull_push_u32_le bin 99
+  for i in 0..32
+    bytes_push_u8 bin 0xAA
+  end
+  # Embed real verified capsule in the middle (__TEXT/__const / .rodata simulation)
+  bytes_push bin cap
+  # Trailing signature / padding bytes
+  for i in 0..128
+    bytes_push_u8 bin ((i * 13 + 3) & 0xFF)
+  end
+
+  out_src = bytes_new 64
+  ok = pull_extract_capsule (bytes_ptr bin) (bytes_len bin) out_src
+  assert_eq ok 1
+  assert_eq (bytes_len out_src) 23
+  assert (mem_eq (bytes_ptr out_src) (bytes_ptr src) 23)
+
+  got_hex = bytes_new 64
+  assert_eq (pull_capsule_hash_hex (bytes_ptr bin) (bytes_len bin) got_hex) 1
+  exp_hex = blake3_bytes_hex src
+  assert (mem_eq (bytes_ptr got_hex) (bytes_ptr exp_hex) 64)
+end
+
+test pull_detects_single_bit_tamper
+  src = bytes_new 64
+  bytes_push src "io main ()\n  return 7\n" 22
+
+  cap = bytes_new 128
+  pull_pack_capsule (bytes_ptr src) (bytes_len src) cap
+
+  # Flip 1 bit in payload byte 5 (offset 48 + 5 = 53)
+  cap[53] = cap[53] ^ 1
+  out_src = bytes_new 64
+  out_hex = bytes_new 64
+  assert_eq (pull_extract_capsule (bytes_ptr cap) (bytes_len cap) out_src) 0
+  assert_eq (bytes_len out_src) 0
+  assert_eq (pull_capsule_hash_hex (bytes_ptr cap) (bytes_len cap) out_hex) 0
+  assert_eq (bytes_len out_hex) 0
+
+  # Restore payload bit -> passes again
+  cap[53] = cap[53] ^ 1
+  assert_eq (pull_extract_capsule (bytes_ptr cap) (bytes_len cap) out_src) 1
+
+  # Flip 1 bit in stored 32-byte BLAKE3 digest (offset 16 + 10 = 26) -> rejected
+  cap[26] = cap[26] ^ 0x80
+  assert_eq (pull_extract_capsule (bytes_ptr cap) (bytes_len cap) out_src) 0
+  assert_eq (pull_capsule_hash_hex (bytes_ptr cap) (bytes_len cap) out_hex) 0
+end
+
+test pull_detects_truncated_capsule
+  src = bytes_new 64
+  bytes_push src "fn sq (x:i64) -> i64\nmul x x\n" 29
+  cap = bytes_new 128
+  full_len = pull_pack_capsule (bytes_ptr src) (bytes_len src) cap
+  assert_eq full_len 89
+
+  out_src = bytes_new 64
+  cp = bytes_ptr cap
+  # Truncated at every partial boundary (0, 3, 47, 59, full_len - 1) -> returns 0 cleanly
+  assert_eq (pull_extract_capsule cp 0 out_src) 0
+  assert_eq (pull_extract_capsule cp 3 out_src) 0
+  assert_eq (pull_extract_capsule cp 47 out_src) 0
+  assert_eq (pull_extract_capsule cp 59 out_src) 0
+  assert_eq (pull_extract_capsule cp (full_len - 1) out_src) 0
+
+  # Corrupt payload_len to huge value (including bit 63 set = negative i64)
+  cap[8] = 0xFF
+  cap[9] = 0xFF
+  cap[15] = 0xFF
+  assert_eq (pull_extract_capsule cp full_len out_src) 0
+
+  # Corrupt trailer total_len with bit 63 set
+  bad_tr = bytes_new 128
+  pull_pack_capsule (bytes_ptr src) (bytes_len src) bad_tr
+  bad_tr[full_len - 1] = 0x80
+  assert_eq (pull_extract_capsule (bytes_ptr bad_tr) full_len out_src) 0
+end
+
+test pull_large_multi_chunk_source
+  # Build a >4 KB (5000-byte) deterministic source exercising 5x1024B Merkle-tree
+  # multi-chunk `std/blake3` hashing and verification.
+  big = bytes_new 5120
+  for i in 0..5000
+    bytes_push_u8 big (32 + ((i * 37 + 11) % 95))
+  end
+
+  prefix = bytes_new 64
+  for i in 0..64
+    bytes_push_u8 prefix (i & 0xFF)
+  end
+
+  combined = bytes_new 5300
+  tot = pull_append_capsule (bytes_ptr prefix) 64 (bytes_ptr big) 5000 combined
+  assert_eq tot (64 + 60 + 5000)
+
+  recovered = bytes_new 5120
+  assert_eq (pull_extract_capsule (bytes_ptr combined) (bytes_len combined) recovered) 1
+  assert_eq (bytes_len recovered) 5000
+  assert (mem_eq (bytes_ptr recovered) (bytes_ptr big) 5000)
+
+  got_hex = bytes_new 64
+  assert_eq (pull_capsule_hash_hex (bytes_ptr combined) (bytes_len combined) got_hex) 1
+  exp_hex = blake3_bytes_hex big
+  assert (mem_eq (bytes_ptr got_hex) (bytes_ptr exp_hex) 64)
+
+  # Flip 1 bit in chunk #4 (byte offset 4500 of payload) -> must reject!
+  flip_off = 64 + 48 + 4500
+  combined[flip_off] = combined[flip_off] ^ 0x04
+  assert_eq (pull_extract_capsule (bytes_ptr combined) (bytes_len combined) recovered) 0
+end
+
+test pull_host_ultr_blob_extraction
+  # Build a valid host `ULTR` binary IR blob:
+  #   [4B "ULTR"][2B version=0 LE][32B BLAKE3(payload)][4B payload_len LE][payload]
+  payload = bytes_new 64
+  bytes_push payload "{\"fns\":[],\"ios\":[]}" 19
+  plen = bytes_len payload
+
+  digest = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 digest 0
+  end
+  blake3_hash (bytes_ptr payload) plen (bytes_ptr digest)
+
+  ultr = bytes_new 128
+  for i in 0..4
+    bytes_push_u8 ultr ((const_get PULL_ULTR_MASKED i) ^ 0x5A)
+  end
+  bytes_push_u8 ultr 0
+  bytes_push_u8 ultr 0
+  bytes_push ultr (bytes_ptr digest) 32
+  __pull_push_u32_le ultr plen
+  bytes_push ultr payload
+  ulen = bytes_len ultr
+  assert_eq ulen (42 + 19)
+
+  # Wrap inside synthetic host `ultra build` executable with noise + decoy +
+  # 16B embed sentinel + u64 len + `ULTR` + trailing bytes.
+  exe = bytes_new 512
+  for i in 0..64
+    bytes_push_u8 exe ((i * 5) & 0xFF)
+  end
+  # Decoy unverified ULTR bytes before the real host embed slot
+  bytes_push_u8 exe 0x55
+  bytes_push_u8 exe 0x4C
+  bytes_push_u8 exe 0x54
+  bytes_push_u8 exe 0x52
+  for i in 0..48
+    bytes_push_u8 exe 0xEE
+  end
+  # Real host 16B embed sentinel + u64 len + packed ULTR blob
+  for i in 0..16
+    bytes_push_u8 exe ((const_get PULL_EMBED_MASKED i) ^ 0x5A)
+  end
+  __pull_push_u64_le exe ulen
+  expected_ultr_off = bytes_len exe
+  bytes_push exe ultr
+  for i in 0..64
+    bytes_push_u8 exe ((i * 9 + 1) & 0xFF)
+  end
+
+  found_off = pull_scan_ultr_magic (bytes_ptr exe) (bytes_len exe)
+  assert_eq found_off expected_ultr_off
+
+  out_ir = bytes_new 128
+  assert_eq (pull_extract_host_ultr (bytes_ptr exe) (bytes_len exe) out_ir) 1
+  assert_eq (bytes_len out_ir) ulen
+  assert (mem_eq (bytes_ptr out_ir) (bytes_ptr ultr) ulen)
+
+  # Raw packed ULTR file at offset 0 also extracts cleanly
+  assert_eq (pull_scan_ultr_magic (bytes_ptr ultr) ulen) 0
+  raw_out = bytes_new 128
+  assert_eq (pull_extract_host_ultr (bytes_ptr ultr) ulen raw_out) 1
+  assert (mem_eq (bytes_ptr raw_out) (bytes_ptr ultr) ulen)
+
+  # Flip 1 bit inside embedded ULTR payload -> must reject!
+  exe[expected_ultr_off + 45] = exe[expected_ultr_off + 45] ^ 1
+  assert_eq (pull_scan_ultr_magic (bytes_ptr exe) (bytes_len exe)) -1
+  assert_eq (pull_extract_host_ultr (bytes_ptr exe) (bytes_len exe) out_ir) 0
+end
+
+test pull_append_capsule_in_place_and_copy
+  bin = bytes_new 128
+  bytes_push bin "ELF_OR_MACHO_PREFIX" 19
+  src = bytes_new 64
+  bytes_push src "io main ()\n  return 0\n" 22
+
+  # Copy mode into a separate output buffer
+  out = bytes_new 256
+  sz = pull_append_capsule (bytes_ptr bin) (bytes_len bin) (bytes_ptr src) (bytes_len src) out
+  assert_eq sz (19 + 60 + 22)
+  assert (mem_eq (bytes_ptr out) (bytes_ptr bin) 19)
+
+  rec = bytes_new 64
+  assert_eq (pull_extract_capsule (bytes_ptr out) (bytes_len out) rec) 1
+  assert (mem_eq (bytes_ptr rec) (bytes_ptr src) 22)
+
+  # In-place append mode (`bin` passed as both input and output buffer)
+  sz2 = pull_append_capsule (bytes_ptr bin) (bytes_len bin) (bytes_ptr src) (bytes_len src) bin
+  assert_eq sz2 sz
+  assert (mem_eq (bytes_ptr bin) (bytes_ptr out) sz)
+end
