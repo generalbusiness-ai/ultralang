@@ -1,19 +1,21 @@
 # UltraLang Pure Standard Library: std/checker
 # 100% pure UltraLang (`ext:0`, zero C runtime additions) Self-Hosted Exhaustive BFS Model Checker
-# for UltraLang `state` / `tx` / `inv` specifications.
+# for UltraLang `state` / `tbl` / `rel` / `queue` / `fn` / `tx` / `inv` specifications.
 #
-# Matches Rust `ultra-check` (`crates/ultra-check/src/modelcheck.rs`) semantics:
-#   - Static discharge of structurally guaranteed `reg_bound` invariants
-#   - Exact Cone-of-Influence (COI) backward SSA slicing & COI group merging
-#   - Bounded parameter enumeration (`max_param_domain`, default 2, cap 256 combos/tx)
+# Matches Rust `ultra-check` (`crates/ultra-check/src/modelcheck.rs`) semantics 1:1:
+#   - Two-pass parser supporting single-file and multi-file concatenated projects in any order
+#   - Static discharge of structurally guaranteed `reg_bound` and `count_bound` invariants
+#   - Exact Cone-of-Influence (COI) backward SSA slicing with column-level table slicing & group merging
+#   - Bounded tables (`tbl`), relations (`rel`), FIFO queues (`queue`), and pure scalar helper `fn`s
+#   - Bounded parameter enumeration (`max_param_domain`, default 2, cap 256 combos/tx) & `max_cap` (default 2)
 #   - Atomic transaction execution with `guard`/`when` rollback & `reg_range_safety`
 #   - Exact exhaustive BFS over canonical packed state vectors in `UltraMap`
 #   - Shortest counterexample trace reconstruction (`init -> tx1 -> tx2 ...`)
 #
-# Supports BOTH native UltraLang schema syntax (`reg x 0..6 0`, `inv name expr ...`,
-# `inv name reg_bound ...`, `guard ...`, `reg_set`, `reg_get`, `min`, `max`, `sel`)
-# AND ergonomic syntax (`enum Light = RED | YELLOW | GREEN`, `x: 0..5 = 0`,
-# `flag: bool = false`, `light: Light = RED`, inline field enums `mode: A | B = A`,
+# Supports BOTH native UltraLang schema syntax (`reg`, `tbl`, `rel`, `queue`, `inv name expr|reg_bound|
+# count_bound|count_eq|no_dangling|col_implies_no_rel`, `guard`, `reg_set`, `reg_get`, `tbl_*`, `rel_*`,
+# `q_*`, `call`, `id`, `min`, `max`, `sel`) AND ergonomic syntax (`enum Light = RED | YELLOW | GREEN`,
+# `x: 0..5 = 0`, `flag: bool = false`, `light: Light = RED`, inline field enums `mode: A | B = A`,
 # `when ...`, `+=`, `-=`, `if ... then ... else ...`, `=>` implies).
 
 struct UltraChecker
@@ -23,6 +25,7 @@ struct UltraChecker
   transitions:i64
   exhaustive:i64
   max_param_domain:i64
+  max_cap:i64
 
   # Owned source & output buffers
   src_buf:i64
@@ -44,7 +47,36 @@ struct UltraChecker
   reg_hi:i64
   reg_init:i64
 
-  # Shared flat SSA op pool (used by both tx bodies and inv exprs)
+  # Tables
+  tbl_count:i64
+  tbl_map:i64
+  tbl_cap:i64
+  tbl_ncols:i64
+  tbl_col_off:i64
+  total_tcols:i64
+  tbl_col_map:i64
+  col_key_tmp:i64
+
+  # Relations
+  rel_count:i64
+  rel_map:i64
+  rel_cap:i64
+  rel_arity:i64
+
+  # Queues
+  q_count:i64
+  q_map:i64
+  q_cap:i64
+
+  # Pure scalar helper functions (`fn`)
+  fn_count:i64
+  fn_map:i64
+  fn_param_cnt:i64
+  fn_op_start:i64
+  fn_op_count:i64
+  fn_valid:i64
+
+  # Shared flat SSA op pool (used by tx bodies, inv exprs, and fn bodies)
   # op_kind:
   #   1=LIT(a=val)
   #   2=ID(a=slot)
@@ -54,10 +86,29 @@ struct UltraChecker
   #   6=SEL(a=cond_slot, b=t_slot, c=f_slot)
   #   7=UN(a=uop, b=arg_slot)
   #   8=BIN(a=bop, b=lhs_slot, c=rhs_slot)
+  #   9=TBL_HAS(a=tid, b=id_slot)
+  #  10=TBL_GET(a=tid, b=id_slot, c=col_idx)
+  #  11=TBL_PUT(a=tid, b=id_slot, c=arg_start, d=cond_slot_plus1)
+  #  12=TBL_DEL(a=tid, b=id_slot, c=cond_slot_plus1)
+  #  13=TBL_COUNT(a=tid)
+  #  14=REL_HAS(a=rid, b=arg_start)
+  #  15=REL_ADD(a=rid, b=arg_start, c=cond_slot_plus1)
+  #  16=REL_DEL(a=rid, b=arg_start, c=cond_slot_plus1)
+  #  17=REL_DEL_WHERE(a=rid, b=col_idx, c=val_slot, d=cond_slot_plus1)
+  #  18=REL_COUNT(a=rid)
+  #  19=Q_LEN(a=qid)
+  #  20=Q_FULL(a=qid)
+  #  21=Q_PUSH(a=qid, b=val_slot, c=cond_slot_plus1)
+  #  22=Q_PEEK(a=qid)
+  #  23=Q_POP(a=qid, b=cond_slot_plus1)
+  #  24=CALL_FN(a=fn_idx, b=arg_start, c=argc)
+  #  25=EMIT(a=tag, b=val_slot)
   op_kind:i64
   op_a:i64
   op_b:i64
   op_c:i64
+  op_d:i64
+  op_args:i64
 
   # Transactions
   tx_count:i64
@@ -72,7 +123,14 @@ struct UltraChecker
   param_hi:i64
 
   # Invariants
-  # inv_kind: 1=reg_bound_lit, 2=reg_bound_reg, 3=expr
+  # inv_kind:
+  #   1=reg_bound_lit(reg=r, cmp=cmp, rhs=lit)
+  #   2=reg_bound_reg(reg=r1, cmp=cmp, rhs=r2)
+  #   3=expr(op_start, op_count)
+  #   4=no_dangling(reg=rel_idx, cmp=rel_col, rhs=tbl_idx)
+  #   5=col_implies_no_rel(reg=tbl_idx, cmp=tbl_col, rhs=eq_val, d=rel_idx, e=rel_col)
+  #   6=count_eq(reg=reg_idx, cmp=target_kind(0=tbl,1=rel,2=q), rhs=target_idx)
+  #   7=count_bound(reg=target_idx, cmp=cmp, rhs=bound, d=target_kind)
   inv_count:i64
   inv_name_buf:i64
   inv_name_off:i64
@@ -81,6 +139,8 @@ struct UltraChecker
   inv_reg:i64
   inv_cmp:i64
   inv_rhs:i64
+  inv_d:i64
+  inv_e:i64
   inv_op_start:i64
   inv_op_count:i64
 
@@ -99,6 +159,17 @@ struct UltraChecker
   if_cslot:i64
   cur_line:i64
   has_state:i64
+  in_fn_mode:i64
+end
+
+struct ChkState
+  regs:i64
+  tbl_len:i64
+  tbl_data:i64
+  rel_len:i64
+  rel_data:i64
+  q_len:i64
+  q_data:i64
 end
 
 # ---- Internal constructor & error helpers ----
@@ -110,6 +181,7 @@ io __chk_new ()
   ch.transitions = 0
   ch.exhaustive = 0
   ch.max_param_domain = 2
+  ch.max_cap = 2
 
   ch.src_buf = bytes_new 256
   ch.err_buf = bytes_new 128
@@ -128,10 +200,37 @@ io __chk_new ()
   ch.reg_hi = vec_new 16
   ch.reg_init = vec_new 16
 
-  ch.op_kind = vec_new 128
-  ch.op_a = vec_new 128
-  ch.op_b = vec_new 128
-  ch.op_c = vec_new 128
+  ch.tbl_count = 0
+  ch.tbl_map = map_new
+  ch.tbl_cap = vec_new 8
+  ch.tbl_ncols = vec_new 8
+  ch.tbl_col_off = vec_new 8
+  ch.total_tcols = 0
+  ch.tbl_col_map = map_new
+  ch.col_key_tmp = bytes_new 64
+
+  ch.rel_count = 0
+  ch.rel_map = map_new
+  ch.rel_cap = vec_new 8
+  ch.rel_arity = vec_new 8
+
+  ch.q_count = 0
+  ch.q_map = map_new
+  ch.q_cap = vec_new 8
+
+  ch.fn_count = 0
+  ch.fn_map = map_new
+  ch.fn_param_cnt = vec_new 16
+  ch.fn_op_start = vec_new 16
+  ch.fn_op_count = vec_new 16
+  ch.fn_valid = vec_new 16
+
+  ch.op_kind = vec_new 256
+  ch.op_a = vec_new 256
+  ch.op_b = vec_new 256
+  ch.op_c = vec_new 256
+  ch.op_d = vec_new 256
+  ch.op_args = vec_new 128
 
   ch.tx_count = 0
   ch.tx_name_buf = bytes_new 128
@@ -141,8 +240,8 @@ io __chk_new ()
   ch.tx_param_count = vec_new 16
   ch.tx_op_start = vec_new 16
   ch.tx_op_count = vec_new 16
-  ch.param_lo = vec_new 16
-  ch.param_hi = vec_new 16
+  ch.param_lo = vec_new 32
+  ch.param_hi = vec_new 32
 
   ch.inv_count = 0
   ch.inv_name_buf = bytes_new 128
@@ -152,6 +251,8 @@ io __chk_new ()
   ch.inv_reg = vec_new 16
   ch.inv_cmp = vec_new 16
   ch.inv_rhs = vec_new 16
+  ch.inv_d = vec_new 16
+  ch.inv_e = vec_new 16
   ch.inv_op_start = vec_new 16
   ch.inv_op_count = vec_new 16
 
@@ -169,6 +270,7 @@ io __chk_new ()
   ch.if_cslot = vec_new 8
   ch.cur_line = 0
   ch.has_state = 0
+  ch.in_fn_mode = 0
   return ch
 
 io __chk_err (ch:UltraChecker, msg_p, msg_l)
@@ -258,6 +360,26 @@ io __chk_tokenize_slice (ch:UltraChecker, start_off, end_off)
     if c == '#'
       break
     end
+    if c == '"'
+      st = i
+      i += 1
+      while i < end_off
+        sc = ptr_read_u8 sp i
+        if sc == '\\' && i + 1 < end_off
+          i += 2
+          continue
+        end
+        i += 1
+        if sc == '"'
+          break
+        end
+      end
+      vec_push ch.tok_off st
+      vec_push ch.tok_len (i - st)
+      vec_push ch.tok_kind 4
+      vec_push ch.tok_val 0
+      continue
+    end
     if (__chk_is_ident_start c) != 0
       st = i
       i += 1
@@ -328,6 +450,8 @@ io __chk_tokenize_slice (ch:UltraChecker, start_off, end_off)
         is2 = 1
       elif (c == '+' || c == '-') && c2 == '='
         is2 = 1
+      elif c == '-' && c2 == '>'
+        is2 = 1
       end
       if is2 != 0
         vec_push ch.tok_off i
@@ -349,7 +473,7 @@ io __chk_tokenize_slice (ch:UltraChecker, start_off, end_off)
   ch.tok_end = vec_len ch.tok_off
   return ch.tok_end
 
-# ---- SSA op emitter & expression compiler ----
+# ---- SSA op emitter & column resolver ----
 
 io __chk_emit (ch:UltraChecker, kind, a, b, c)
   idx = vec_len ch.op_kind
@@ -357,10 +481,42 @@ io __chk_emit (ch:UltraChecker, kind, a, b, c)
   vec_push ch.op_a a
   vec_push ch.op_b b
   vec_push ch.op_c c
+  vec_push ch.op_d 0
   return ch.cur_param_cnt + (idx - ch.cur_op_start)
 
+io __chk_emit4 (ch:UltraChecker, kind, a, b, c, d)
+  idx = vec_len ch.op_kind
+  vec_push ch.op_kind kind
+  vec_push ch.op_a a
+  vec_push ch.op_b b
+  vec_push ch.op_c c
+  vec_push ch.op_d d
+  return ch.cur_param_cnt + (idx - ch.cur_op_start)
+
+io __chk_resolve_tbl_col (ch:UltraChecker, tid, tok_idx)
+  if tok_idx < 0 || tok_idx >= ch.tok_end
+    return -1
+  end
+  ncols = vec_get ch.tbl_ncols tid
+  k = __chk_tok_kind ch tok_idx
+  if k == 2
+    ci = vec_get ch.tok_val tok_idx
+    if ci < 0 || ci >= ncols
+      return -1
+    end
+    return ci
+  end
+  if k == 1
+    kb:bytes = ch.col_key_tmp
+    bytes_clear kb
+    bytes_push_i64 kb tid
+    bytes_push_u8 kb ':'
+    bytes_push kb (__chk_tok_ptr ch tok_idx) (__chk_tok_len ch tok_idx)
+    return map_get_i64 ch.tbl_col_map (bytes_ptr kb) (bytes_len kb) -1
+  end
+  return -1
+
 # Parses an integer constant, optional leading `-`, `true`/`false`, or enum variant.
-# Writes result to `out_val` (vec of len >= 1 at index 0) and returns 1 on success, 0 on failure.
 io __chk_try_const (ch:UltraChecker, out_val)
   p = ch.tok_pos
   if p >= ch.tok_end
@@ -422,7 +578,6 @@ io __chk_prefix_binop (ch:UltraChecker, idx)
   return 0
 
 io __chk_infix_op (ch:UltraChecker, idx)
-  # Returns (prec << 8) | bop, or 0 if not an infix operator.
   if idx >= ch.tok_end
     return 0
   end
@@ -458,6 +613,49 @@ io __chk_infix_op (ch:UltraChecker, idx)
     if c1 == '>' && c2 == '>'; return (9 << 8) | 19; end
   end
   return 0
+
+io __chk_is_resolvable_ident (ch:UltraChecker, idx)
+  if idx < 0 || idx >= ch.tok_end
+    return 0
+  end
+  k = __chk_tok_kind ch idx
+  if k == 2
+    return 1
+  end
+  if k != 1
+    return 0
+  end
+  if (__chk_tok_eq ch idx "true" 4) != 0 || (__chk_tok_eq ch idx "false" 5) != 0
+    return 1
+  end
+  tp = __chk_tok_ptr ch idx
+  tl = __chk_tok_len ch idx
+  if (map_has ch.cur_param_map tp tl) != 0
+    return 1
+  end
+  if ch.in_fn_mode == 0 && (map_has ch.reg_map tp tl) != 0
+    return 1
+  end
+  if (map_has ch.enum_val_map tp tl) != 0
+    return 1
+  end
+  return 0
+
+io __chk_emit_tbl_set (ch:UltraChecker, tid, id_slot, col_idx, val_slot)
+  ncols = vec_get ch.tbl_ncols tid
+  tmp_slots = vec_new (ncols + 1)
+  for c in 0..ncols
+    if c == col_idx
+      vec_push tmp_slots val_slot
+    else
+      vec_push tmp_slots (__chk_emit ch 10 tid id_slot c)
+    end
+  end
+  ast = vec_len ch.op_args
+  for c in 0..ncols
+    vec_push ch.op_args (vec_get tmp_slots c)
+  end
+  return __chk_emit4 ch 11 tid id_slot ast ch.cur_cond_slot
 
 io __chk_parse_primary (ch:UltraChecker)
   if ch.status == -1
@@ -549,19 +747,321 @@ io __chk_parse_primary (ch:UltraChecker)
     return __chk_emit ch 1 0 0 0
   end
 
-  # `reg_get <reg>`
-  if (__chk_tok_eq ch p "reg_get" 7) != 0
+  # `call <fn_name> <arg0> ... <arg_{k-1}>`
+  if (__chk_tok_eq ch p "call" 4) != 0
     if p + 1 >= ch.tok_end
-      return __chk_err ch "reg_get missing register name" 29
+      return __chk_err ch "call missing function name" 26
     end
-    rp = __chk_tok_ptr ch (p + 1)
-    rl = __chk_tok_len ch (p + 1)
-    ridx = map_get_i64 ch.reg_map rp rl -1
-    if ridx < 0
-      return __chk_err ch "unknown register in reg_get" 27
-    end
+    fid = map_get_i64 ch.fn_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
     ch.tok_pos = p + 2
-    return __chk_emit ch 3 ridx 0 0
+    if fid < 0
+      # Consume remaining args up to end or infix/paren
+      while ch.tok_pos < ch.tok_end
+        if (__chk_tok_eq ch ch.tok_pos ")" 1) != 0 || (__chk_infix_op ch ch.tok_pos) != 0
+          break
+        end
+        __chk_parse_primary ch
+        if ch.status == -1; return -1; end
+      end
+      return __chk_emit ch 1 0 0 0
+    end
+    argc = vec_get ch.fn_param_cnt fid
+    tmp_a = vec_new (argc + 1)
+    for _j in 0..argc
+      aslot = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      vec_push tmp_a aslot
+    end
+    ast = vec_len ch.op_args
+    for j in 0..argc
+      vec_push ch.op_args (vec_get tmp_a j)
+    end
+    return __chk_emit ch 24 fid ast argc
+  end
+
+  # State access/mutation ops (only outside pure `fn`)
+  if ch.in_fn_mode == 0
+    # `reg_get <reg>`
+    if (__chk_tok_eq ch p "reg_get" 7) != 0
+      if p + 1 >= ch.tok_end
+        return __chk_err ch "reg_get missing register name" 29
+      end
+      ridx = map_get_i64 ch.reg_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if ridx < 0
+        return __chk_err ch "unknown register in reg_get" 27
+      end
+      ch.tok_pos = p + 2
+      return __chk_emit ch 3 ridx 0 0
+    end
+
+    # `tbl_has <tbl> <id>`
+    if (__chk_tok_eq ch p "tbl_has" 7) != 0
+      if p + 2 >= ch.tok_end
+        return __chk_err ch "incomplete tbl_has" 18
+      end
+      tid = map_get_i64 ch.tbl_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if tid < 0
+        return __chk_err ch "unknown table in tbl_has" 24
+      end
+      ch.tok_pos = p + 2
+      id_s = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      return __chk_emit ch 9 tid id_s 0
+    end
+
+    # `tbl_get <tbl> <id> <col>`
+    if (__chk_tok_eq ch p "tbl_get" 7) != 0
+      if p + 3 >= ch.tok_end
+        return __chk_err ch "incomplete tbl_get" 18
+      end
+      tid = map_get_i64 ch.tbl_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if tid < 0
+        return __chk_err ch "unknown table in tbl_get" 24
+      end
+      ch.tok_pos = p + 2
+      id_s = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      ci = __chk_resolve_tbl_col ch tid ch.tok_pos
+      if ci < 0
+        return __chk_err ch "invalid column in tbl_get" 25
+      end
+      ch.tok_pos += 1
+      return __chk_emit ch 10 tid id_s ci
+    end
+
+    # `tbl_count <tbl>`
+    if (__chk_tok_eq ch p "tbl_count" 9) != 0
+      if p + 1 >= ch.tok_end
+        return __chk_err ch "incomplete tbl_count" 20
+      end
+      tid = map_get_i64 ch.tbl_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if tid < 0
+        return __chk_err ch "unknown table in tbl_count" 26
+      end
+      ch.tok_pos = p + 2
+      return __chk_emit ch 13 tid 0 0
+    end
+
+    # `tbl_set <tbl> <id> <col> <val>`
+    if (__chk_tok_eq ch p "tbl_set" 7) != 0
+      if p + 4 >= ch.tok_end
+        return __chk_err ch "incomplete tbl_set" 18
+      end
+      tid = map_get_i64 ch.tbl_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if tid < 0
+        return __chk_err ch "unknown table in tbl_set" 24
+      end
+      ch.tok_pos = p + 2
+      id_s = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      ci = __chk_resolve_tbl_col ch tid ch.tok_pos
+      if ci < 0
+        return __chk_err ch "invalid column in tbl_set" 25
+      end
+      ch.tok_pos += 1
+      vs = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      return __chk_emit_tbl_set ch tid id_s ci vs
+    end
+
+    # `tbl_put <tbl> <id> [c0 c1 ...]` OR `tbl_put <tbl> <id> <col_name> <val>`
+    if (__chk_tok_eq ch p "tbl_put" 7) != 0
+      if p + 2 >= ch.tok_end
+        return __chk_err ch "incomplete tbl_put" 18
+      end
+      tid = map_get_i64 ch.tbl_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if tid < 0
+        return __chk_err ch "unknown table in tbl_put" 24
+      end
+      ch.tok_pos = p + 2
+      id_s = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      ncols = vec_get ch.tbl_ncols tid
+      # Detect single-column named update: `tbl_put <tbl> <id> <col_name> <val>`
+      rem = ch.tok_end - ch.tok_pos
+      if rem == 2 && (__chk_tok_kind ch ch.tok_pos) == 1
+        if ncols == 1 || (__chk_is_resolvable_ident ch ch.tok_pos) == 0
+          ci = __chk_resolve_tbl_col ch tid ch.tok_pos
+          if ci >= 0
+            ch.tok_pos += 1
+            vs = __chk_parse_primary ch
+            if ch.status == -1; return -1; end
+            return __chk_emit_tbl_set ch tid id_s ci vs
+          end
+        end
+      end
+      tmp_c = vec_new (ncols + 1)
+      for _c in 0..ncols
+        cs = __chk_parse_primary ch
+        if ch.status == -1; return -1; end
+        vec_push tmp_c cs
+      end
+      ast = vec_len ch.op_args
+      for c in 0..ncols
+        vec_push ch.op_args (vec_get tmp_c c)
+      end
+      return __chk_emit4 ch 11 tid id_s ast ch.cur_cond_slot
+    end
+
+    # `tbl_del <tbl> <id>`
+    if (__chk_tok_eq ch p "tbl_del" 7) != 0
+      if p + 2 >= ch.tok_end
+        return __chk_err ch "incomplete tbl_del" 18
+      end
+      tid = map_get_i64 ch.tbl_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if tid < 0
+        return __chk_err ch "unknown table in tbl_del" 24
+      end
+      ch.tok_pos = p + 2
+      id_s = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      return __chk_emit ch 12 tid id_s ch.cur_cond_slot
+    end
+
+    # `rel_has <rel> <v0...>`
+    if (__chk_tok_eq ch p "rel_has" 7) != 0
+      if p + 2 >= ch.tok_end
+        return __chk_err ch "incomplete rel_has" 18
+      end
+      rid = map_get_i64 ch.rel_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if rid < 0
+        return __chk_err ch "unknown rel in rel_has" 22
+      end
+      ch.tok_pos = p + 2
+      ar = vec_get ch.rel_arity rid
+      tmp_v = vec_new (ar + 1)
+      for _j in 0..ar
+        vs = __chk_parse_primary ch
+        if ch.status == -1; return -1; end
+        vec_push tmp_v vs
+      end
+      ast = vec_len ch.op_args
+      for j in 0..ar
+        vec_push ch.op_args (vec_get tmp_v j)
+      end
+      return __chk_emit ch 14 rid ast 0
+    end
+
+    # `rel_add <rel> <v0...>`
+    if (__chk_tok_eq ch p "rel_add" 7) != 0
+      if p + 2 >= ch.tok_end
+        return __chk_err ch "incomplete rel_add" 18
+      end
+      rid = map_get_i64 ch.rel_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if rid < 0
+        return __chk_err ch "unknown rel in rel_add" 22
+      end
+      ch.tok_pos = p + 2
+      ar = vec_get ch.rel_arity rid
+      tmp_v = vec_new (ar + 1)
+      for _j in 0..ar
+        vs = __chk_parse_primary ch
+        if ch.status == -1; return -1; end
+        vec_push tmp_v vs
+      end
+      ast = vec_len ch.op_args
+      for j in 0..ar
+        vec_push ch.op_args (vec_get tmp_v j)
+      end
+      return __chk_emit ch 15 rid ast ch.cur_cond_slot
+    end
+
+    # `rel_del <rel> <v0...>`
+    if (__chk_tok_eq ch p "rel_del" 7) != 0
+      if p + 2 >= ch.tok_end
+        return __chk_err ch "incomplete rel_del" 18
+      end
+      rid = map_get_i64 ch.rel_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if rid < 0
+        return __chk_err ch "unknown rel in rel_del" 22
+      end
+      ch.tok_pos = p + 2
+      ar = vec_get ch.rel_arity rid
+      tmp_v = vec_new (ar + 1)
+      for _j in 0..ar
+        vs = __chk_parse_primary ch
+        if ch.status == -1; return -1; end
+        vec_push tmp_v vs
+      end
+      ast = vec_len ch.op_args
+      for j in 0..ar
+        vec_push ch.op_args (vec_get tmp_v j)
+      end
+      return __chk_emit ch 16 rid ast ch.cur_cond_slot
+    end
+
+    # `rel_del_where <rel> <col> <val>`
+    if (__chk_tok_eq ch p "rel_del_where" 13) != 0
+      if p + 3 >= ch.tok_end
+        return __chk_err ch "incomplete rel_del_where" 24
+      end
+      rid = map_get_i64 ch.rel_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if rid < 0
+        return __chk_err ch "unknown rel in rel_del_where" 28
+      end
+      if (__chk_tok_kind ch (p + 2)) != 2
+        return __chk_err ch "invalid col in rel_del_where" 28
+      end
+      rcol = vec_get ch.tok_val (p + 2)
+      ch.tok_pos = p + 3
+      vs = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      return __chk_emit4 ch 17 rid rcol vs ch.cur_cond_slot
+    end
+
+    # `rel_count <rel>`
+    if (__chk_tok_eq ch p "rel_count" 9) != 0
+      if p + 1 >= ch.tok_end
+        return __chk_err ch "incomplete rel_count" 20
+      end
+      rid = map_get_i64 ch.rel_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if rid < 0
+        return __chk_err ch "unknown rel in rel_count" 24
+      end
+      ch.tok_pos = p + 2
+      return __chk_emit ch 18 rid 0 0
+    end
+
+    # Queue ops: `q_len`, `q_full`, `q_peek`, `q_pop`, `q_push`
+    if (__chk_tok_eq ch p "q_len" 5) != 0 || (__chk_tok_eq ch p "q_full" 6) != 0 || (__chk_tok_eq ch p "q_peek" 6) != 0 || (__chk_tok_eq ch p "q_pop" 5) != 0
+      if p + 1 >= ch.tok_end
+        return __chk_err ch "incomplete queue op" 19
+      end
+      qid = map_get_i64 ch.q_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if qid < 0
+        return __chk_err ch "unknown queue" 13
+      end
+      ch.tok_pos = p + 2
+      if (__chk_tok_eq ch p "q_len" 5) != 0; return __chk_emit ch 19 qid 0 0; end
+      if (__chk_tok_eq ch p "q_full" 6) != 0; return __chk_emit ch 20 qid 0 0; end
+      if (__chk_tok_eq ch p "q_peek" 6) != 0; return __chk_emit ch 22 qid 0 0; end
+      return __chk_emit ch 23 qid ch.cur_cond_slot 0
+    end
+
+    if (__chk_tok_eq ch p "q_push" 6) != 0
+      if p + 2 >= ch.tok_end
+        return __chk_err ch "incomplete q_push" 17
+      end
+      qid = map_get_i64 ch.q_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if qid < 0
+        return __chk_err ch "unknown queue in q_push" 23
+      end
+      ch.tok_pos = p + 2
+      vs = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      return __chk_emit ch 21 qid vs ch.cur_cond_slot
+    end
+
+    if (__chk_tok_eq ch p "emit" 4) != 0
+      if p + 2 >= ch.tok_end
+        return __chk_err ch "incomplete emit" 15
+      end
+      ch.tok_pos = p + 1
+      tag_s = __chk_parse_primary ch
+      val_s = __chk_parse_primary ch
+      if ch.status == -1; return -1; end
+      return __chk_emit ch 25 tag_s val_s 0
+    end
   end
 
   # Check if identifier is a param/local, register, or enum variant BEFORE prefix keywords
@@ -572,7 +1072,7 @@ io __chk_parse_primary (ch:UltraChecker)
     ch.tok_pos = p + 1
     return slot
   end
-  if (map_has ch.reg_map tp tl) != 0
+  if ch.in_fn_mode == 0 && (map_has ch.reg_map tp tl) != 0
     ridx = map_get_i64 ch.reg_map tp tl 0
     ch.tok_pos = p + 1
     return __chk_emit ch 3 ridx 0 0
@@ -656,8 +1156,6 @@ io __chk_parse_expr (ch:UltraChecker, min_prec)
 
 # ---- Declaration parsers ----
 
-# Parses a range spec at ch.tok_pos: `lo..hi`, `bool`/`b1`, `u8`/`byte`, `i64`/`int`, `<EnumName>`.
-# Writes [lo, hi] to `out_pair` (vec len >= 2). Returns 1 on success, 0 on failure.
 io __chk_parse_range (ch:UltraChecker, out_pair)
   p = ch.tok_pos
   if p >= ch.tok_end
@@ -676,8 +1174,8 @@ io __chk_parse_range (ch:UltraChecker, out_pair)
     return 1
   end
   if (__chk_tok_eq ch p "i64" 3) != 0 || (__chk_tok_eq ch p "int" 3) != 0
-    vec_set out_pair 0 -9000000000000000000
-    vec_set out_pair 1 9000000000000000000
+    vec_set out_pair 0 (0 - 9223372036854775807 - 1)
+    vec_set out_pair 1 9223372036854775807
     ch.tok_pos = p + 1
     return 1
   end
@@ -732,8 +1230,103 @@ io __chk_add_reg (ch:UltraChecker, np, nl, lo, hi, init_v)
   vec_push ch.reg_init init_v
   return ridx
 
+io __chk_parse_tbl_decl (ch:UltraChecker)
+  # `tbl <name> cap <N> cols <C>` OR `tbl <name> cap <N> (c0, c1, ...)`
+  if ch.tok_end < 5 || (__chk_tok_kind ch 1) != 1 || (__chk_tok_eq ch 2 "cap" 3) == 0 || (__chk_tok_kind ch 3) != 2
+    return __chk_err ch "invalid tbl declaration" 23
+  end
+  np = __chk_tok_ptr ch 1
+  nl = __chk_tok_len ch 1
+  cap_v = vec_get ch.tok_val 3
+  if (map_has ch.tbl_map np nl) != 0
+    return __chk_err ch "duplicate tbl declaration" 25
+  end
+  tid = ch.tbl_count
+  ncols = 0
+  if (__chk_tok_eq ch 4 "cols" 4) != 0
+    if ch.tok_end < 6 || (__chk_tok_kind ch 5) != 2
+      return __chk_err ch "invalid tbl cols count" 22
+    end
+    ncols = vec_get ch.tok_val 5
+  elif (__chk_tok_eq ch 4 "(" 1) != 0
+    p = 5
+    while p < ch.tok_end && (__chk_tok_eq ch p ")" 1) == 0
+      if (__chk_tok_kind ch p) != 1
+        return __chk_err ch "expected column name in tbl" 27
+      end
+      kb:bytes = ch.col_key_tmp
+      bytes_clear kb
+      bytes_push_i64 kb tid
+      bytes_push_u8 kb ':'
+      bytes_push kb (__chk_tok_ptr ch p) (__chk_tok_len ch p)
+      map_set_i64 ch.tbl_col_map (bytes_ptr kb) (bytes_len kb) ncols
+      ncols += 1
+      p += 1
+      # Skip optional `:type` annotation on column
+      if p < ch.tok_end && (__chk_tok_eq ch p ":" 1) != 0
+        p += 1
+        while p < ch.tok_end && (__chk_tok_eq ch p "," 1) == 0 && (__chk_tok_eq ch p ")" 1) == 0
+          p += 1
+        end
+      end
+      if p < ch.tok_end && (__chk_tok_eq ch p "," 1) != 0
+        p += 1
+      end
+    end
+  else
+    return __chk_err ch "expected 'cols' or '(' in tbl" 29
+  end
+  if ncols <= 0
+    return __chk_err ch "table must have >= 1 column" 27
+  end
+  ch.tbl_count += 1
+  map_set_i64 ch.tbl_map np nl tid
+  vec_push ch.tbl_cap cap_v
+  vec_push ch.tbl_ncols ncols
+  vec_push ch.tbl_col_off ch.total_tcols
+  ch.total_tcols += ncols
+  return tid
+
+io __chk_parse_rel_decl (ch:UltraChecker)
+  # `rel <name> cap <N> arity <A>`
+  if ch.tok_end < 6 || (__chk_tok_kind ch 1) != 1 || (__chk_tok_eq ch 2 "cap" 3) == 0 || (__chk_tok_kind ch 3) != 2 || (__chk_tok_eq ch 4 "arity" 5) == 0 || (__chk_tok_kind ch 5) != 2
+    return __chk_err ch "invalid rel declaration" 23
+  end
+  np = __chk_tok_ptr ch 1
+  nl = __chk_tok_len ch 1
+  cap_v = vec_get ch.tok_val 3
+  arity = vec_get ch.tok_val 5
+  if arity <= 0
+    return __chk_err ch "rel arity must be >= 1" 22
+  end
+  if (map_has ch.rel_map np nl) != 0
+    return __chk_err ch "duplicate rel declaration" 25
+  end
+  rid = ch.rel_count
+  ch.rel_count += 1
+  map_set_i64 ch.rel_map np nl rid
+  vec_push ch.rel_cap cap_v
+  vec_push ch.rel_arity arity
+  return rid
+
+io __chk_parse_q_decl (ch:UltraChecker)
+  # `queue <name> cap <N>`
+  if ch.tok_end < 4 || (__chk_tok_kind ch 1) != 1 || (__chk_tok_eq ch 2 "cap" 3) == 0 || (__chk_tok_kind ch 3) != 2
+    return __chk_err ch "invalid queue declaration" 25
+  end
+  np = __chk_tok_ptr ch 1
+  nl = __chk_tok_len ch 1
+  cap_v = vec_get ch.tok_val 3
+  if (map_has ch.q_map np nl) != 0
+    return __chk_err ch "duplicate queue declaration" 27
+  end
+  qid = ch.q_count
+  ch.q_count += 1
+  map_set_i64 ch.q_map np nl qid
+  vec_push ch.q_cap cap_v
+  return qid
+
 io __chk_parse_enum (ch:UltraChecker)
-  # `enum <Name> = A | B | C` or `enum <Name> A | B | C`
   if ch.tok_end < 3 || (__chk_tok_kind ch 1) != 1
     return __chk_err ch "invalid enum declaration" 24
   end
@@ -771,9 +1364,14 @@ io __chk_parse_state_line (ch:UltraChecker)
   if ch.tok_end == 0
     return 0
   end
-  # Ignore table/rel/queue lines inside state block
-  if (__chk_tok_eq ch 0 "tbl" 3) != 0 || (__chk_tok_eq ch 0 "rel" 3) != 0 || (__chk_tok_eq ch 0 "queue" 5) != 0
-    return 0
+  if (__chk_tok_eq ch 0 "tbl" 3) != 0 || (__chk_tok_eq ch 0 "table" 5) != 0
+    return __chk_parse_tbl_decl ch
+  end
+  if (__chk_tok_eq ch 0 "rel" 3) != 0
+    return __chk_parse_rel_decl ch
+  end
+  if (__chk_tok_eq ch 0 "queue" 5) != 0
+    return __chk_parse_q_decl ch
   end
 
   pair = vec_new 2
@@ -804,7 +1402,6 @@ io __chk_parse_state_line (ch:UltraChecker)
     np = __chk_tok_ptr ch 0
     nl = __chk_tok_len ch 0
     ch.tok_pos = 2
-    # Detect inline enum (`A | B | ... = init`)
     if ch.tok_pos + 1 < ch.tok_end && (__chk_tok_kind ch ch.tok_pos) == 1 && (__chk_tok_eq ch (ch.tok_pos + 1) "|" 1) != 0
       vidx = 0
       p = ch.tok_pos
@@ -850,68 +1447,210 @@ io __chk_parse_cmp (ch:UltraChecker, idx)
   if (__chk_tok_ch2 ch idx '>' '=') != 0 || (__chk_tok_eq ch idx "ge" 2) != 0; return 14; end
   return 0
 
+io __chk_is_inv_pred_kw (ch:UltraChecker, idx)
+  if (__chk_tok_eq ch idx "no_dangling" 11) != 0; return 1; end
+  if (__chk_tok_eq ch idx "col_implies_no_rel" 18) != 0; return 1; end
+  if (__chk_tok_eq ch idx "count_eq" 8) != 0; return 1; end
+  if (__chk_tok_eq ch idx "count_bound" 11) != 0; return 1; end
+  if (__chk_tok_eq ch idx "reg_bound" 9) != 0; return 1; end
+  if (__chk_tok_eq ch idx "expr" 4) != 0; return 1; end
+  return 0
+
+io __chk_push_inv (ch:UltraChecker, noff, nl, ik, r, cmp, rhs, d, e, ost, ocnt)
+  vec_push ch.inv_name_off noff
+  vec_push ch.inv_name_len nl
+  vec_push ch.inv_kind ik
+  vec_push ch.inv_reg r
+  vec_push ch.inv_cmp cmp
+  vec_push ch.inv_rhs rhs
+  vec_push ch.inv_d d
+  vec_push ch.inv_e e
+  vec_push ch.inv_op_start ost
+  vec_push ch.inv_op_count ocnt
+  ch.inv_count += 1
+  return 0
+
+io __chk_parse_count_target (ch:UltraChecker, kind_idx, name_idx, out_pair)
+  # Writes [tkind(0=tbl,1=rel,2=q), tidx] into out_pair. Returns 1 on ok, 0 on error.
+  np = __chk_tok_ptr ch name_idx
+  nl = __chk_tok_len ch name_idx
+  if (__chk_tok_eq ch kind_idx "tbl" 3) != 0 || (__chk_tok_eq ch kind_idx "table" 5) != 0
+    tid = map_get_i64 ch.tbl_map np nl -1
+    if tid < 0; return 0; end
+    vec_set out_pair 0 0
+    vec_set out_pair 1 tid
+    return 1
+  end
+  if (__chk_tok_eq ch kind_idx "rel" 3) != 0
+    rid = map_get_i64 ch.rel_map np nl -1
+    if rid < 0; return 0; end
+    vec_set out_pair 0 1
+    vec_set out_pair 1 rid
+    return 1
+  end
+  if (__chk_tok_eq ch kind_idx "queue" 5) != 0 || (__chk_tok_eq ch kind_idx "q" 1) != 0
+    qid = map_get_i64 ch.q_map np nl -1
+    if qid < 0; return 0; end
+    vec_set out_pair 0 2
+    vec_set out_pair 1 qid
+    return 1
+  end
+  return 0
+
 io __chk_parse_inv (ch:UltraChecker)
   if ch.tok_end < 3 || (__chk_tok_kind ch 1) != 1
     return __chk_err ch "invalid inv declaration" 23
   end
-  # Skip non-register relational/table/queue invariants gracefully
-  if (__chk_tok_eq ch 2 "count_bound" 11) != 0 || (__chk_tok_eq ch 2 "count_eq" 8) != 0 || (__chk_tok_eq ch 2 "no_dangling" 11) != 0 || (__chk_tok_eq ch 2 "col_implies_no_rel" 18) != 0
-    return 0
-  end
 
-  np = __chk_tok_ptr ch 1
-  nl = __chk_tok_len ch 1
   ib:bytes = ch.inv_name_buf
   noff = bytes_len ib
-  bytes_push ib np nl
+  nl = 0
+  kpos = 2
+  if (__chk_is_inv_pred_kw ch 1) != 0
+    # Unnamed invariant: auto-name `inv_<idx>`
+    bytes_push ib "inv_"
+    bytes_push_i64 ib ch.inv_count
+    nl = (bytes_len ib) - noff
+    kpos = 1
+  else
+    np = __chk_tok_ptr ch 1
+    nl = __chk_tok_len ch 1
+    bytes_push ib np nl
+    kpos = 2
+  end
 
-  if (__chk_tok_eq ch 2 "reg_bound" 9) != 0
-    if ch.tok_end < 6
+  cval = vec_new 1
+  vec_push cval 0
+  tpair = vec_new 2
+  vec_push tpair 0
+  vec_push tpair 0
+
+  # 1. `no_dangling <rel> <col> <tbl>`
+  if (__chk_tok_eq ch kpos "no_dangling" 11) != 0
+    if ch.tok_end < kpos + 4
+      return __chk_err ch "incomplete no_dangling invariant" 32
+    end
+    rid = map_get_i64 ch.rel_map (__chk_tok_ptr ch (kpos + 1)) (__chk_tok_len ch (kpos + 1)) -1
+    if rid < 0
+      return __chk_err ch "unknown rel in no_dangling" 26
+    end
+    if (__chk_tok_kind ch (kpos + 2)) != 2
+      return __chk_err ch "invalid col in no_dangling" 26
+    end
+    rcol = vec_get ch.tok_val (kpos + 2)
+    tid = map_get_i64 ch.tbl_map (__chk_tok_ptr ch (kpos + 3)) (__chk_tok_len ch (kpos + 3)) -1
+    if tid < 0
+      return __chk_err ch "unknown tbl in no_dangling" 26
+    end
+    return __chk_push_inv ch noff nl 4 rid rcol tid 0 0 0 0
+  end
+
+  # 2. `col_implies_no_rel <tbl> <col> <eq_val> <rel> <rel_col>`
+  if (__chk_tok_eq ch kpos "col_implies_no_rel" 18) != 0
+    if ch.tok_end < kpos + 6
+      return __chk_err ch "incomplete col_implies_no_rel" 29
+    end
+    tid = map_get_i64 ch.tbl_map (__chk_tok_ptr ch (kpos + 1)) (__chk_tok_len ch (kpos + 1)) -1
+    if tid < 0
+      return __chk_err ch "unknown tbl in col_implies_no_rel" 33
+    end
+    tcol = __chk_resolve_tbl_col ch tid (kpos + 2)
+    if tcol < 0
+      return __chk_err ch "invalid col in col_implies_no_rel" 33
+    end
+    ch.tok_pos = kpos + 3
+    if (__chk_try_const ch cval) == 0
+      return __chk_err ch "invalid eq_val in col_implies_no_rel" 36
+    end
+    eq_v = vec_get cval 0
+    rp = ch.tok_pos
+    if rp + 1 >= ch.tok_end
+      return __chk_err ch "incomplete col_implies_no_rel rel" 33
+    end
+    rid = map_get_i64 ch.rel_map (__chk_tok_ptr ch rp) (__chk_tok_len ch rp) -1
+    if rid < 0
+      return __chk_err ch "unknown rel in col_implies_no_rel" 33
+    end
+    if (__chk_tok_kind ch (rp + 1)) != 2
+      return __chk_err ch "invalid rel_col in col_implies_no_rel" 37
+    end
+    rcol = vec_get ch.tok_val (rp + 1)
+    return __chk_push_inv ch noff nl 5 tid tcol eq_v rid rcol 0 0
+  end
+
+  # 3. `count_eq <tbl|rel|queue> <name> <reg>`
+  if (__chk_tok_eq ch kpos "count_eq" 8) != 0
+    if ch.tok_end < kpos + 4
+      return __chk_err ch "incomplete count_eq invariant" 29
+    end
+    if (__chk_parse_count_target ch (kpos + 1) (kpos + 2) tpair) == 0
+      return __chk_err ch "unknown target in count_eq" 26
+    end
+    ridx = map_get_i64 ch.reg_map (__chk_tok_ptr ch (kpos + 3)) (__chk_tok_len ch (kpos + 3)) -1
+    if ridx < 0
+      return __chk_err ch "unknown reg in count_eq" 23
+    end
+    return __chk_push_inv ch noff nl 6 ridx (vec_get tpair 0) (vec_get tpair 1) 0 0 0 0
+  end
+
+  # 4. `count_bound <tbl|rel|queue> <name> <cmp> <bound>`
+  if (__chk_tok_eq ch kpos "count_bound" 11) != 0
+    if ch.tok_end < kpos + 5
+      return __chk_err ch "incomplete count_bound invariant" 32
+    end
+    if (__chk_parse_count_target ch (kpos + 1) (kpos + 2) tpair) == 0
+      return __chk_err ch "unknown target in count_bound" 29
+    end
+    cmp = __chk_parse_cmp ch (kpos + 3)
+    if cmp == 0
+      return __chk_err ch "invalid comparator in count_bound" 33
+    end
+    ch.tok_pos = kpos + 4
+    if (__chk_try_const ch cval) == 0
+      return __chk_err ch "invalid bound in count_bound" 28
+    end
+    return __chk_push_inv ch noff nl 7 (vec_get tpair 1) cmp (vec_get cval 0) (vec_get tpair 0) 0 0 0
+  end
+
+  # 5. `reg_bound <reg> <cmp> <lit_or_reg>`
+  if (__chk_tok_eq ch kpos "reg_bound" 9) != 0
+    if ch.tok_end < kpos + 4
       return __chk_err ch "incomplete reg_bound invariant" 30
     end
-    ridx = map_get_i64 ch.reg_map (__chk_tok_ptr ch 3) (__chk_tok_len ch 3) -1
+    ridx = map_get_i64 ch.reg_map (__chk_tok_ptr ch (kpos + 1)) (__chk_tok_len ch (kpos + 1)) -1
     if ridx < 0
       return __chk_err ch "unknown register in reg_bound" 29
     end
-    cmp = __chk_parse_cmp ch 4
+    cmp = __chk_parse_cmp ch (kpos + 2)
     if cmp == 0
       return __chk_err ch "invalid comparator in reg_bound" 31
     end
-    ch.tok_pos = 5
-    cval = vec_new 1
-    vec_push cval 0
+    ch.tok_pos = kpos + 3
     ik = 1
     rhs = 0
     if (__chk_try_const ch cval) != 0
       ik = 1
       rhs = vec_get cval 0
     else
-      r2 = map_get_i64 ch.reg_map (__chk_tok_ptr ch 5) (__chk_tok_len ch 5) -1
+      r2 = map_get_i64 ch.reg_map (__chk_tok_ptr ch (kpos + 3)) (__chk_tok_len ch (kpos + 3)) -1
       if r2 < 0
         return __chk_err ch "invalid rhs in reg_bound" 24
       end
       ik = 2
       rhs = r2
     end
-    vec_push ch.inv_name_off noff
-    vec_push ch.inv_name_len nl
-    vec_push ch.inv_kind ik
-    vec_push ch.inv_reg ridx
-    vec_push ch.inv_cmp cmp
-    vec_push ch.inv_rhs rhs
-    vec_push ch.inv_op_start 0
-    vec_push ch.inv_op_count 0
-    ch.inv_count += 1
-    return 0
+    return __chk_push_inv ch noff nl ik ridx cmp rhs 0 0 0 0
   end
 
-  # Expression invariant: `inv <name> expr <expr>` OR `inv <name> <expr>`
-  ch.tok_pos = 2
-  if (__chk_tok_eq ch 2 "expr" 4) != 0
-    ch.tok_pos = 3
+  # 6. Expression invariant: `inv <name> expr <expr>` OR `inv <name> <expr>`
+  ch.tok_pos = kpos
+  if (__chk_tok_eq ch kpos "expr" 4) != 0
+    ch.tok_pos = kpos + 1
   end
   map_clear ch.cur_param_map
   ch.cur_param_cnt = 0
+  ch.in_fn_mode = 0
+  ch.cur_cond_slot = 0
   ch.cur_op_start = vec_len ch.op_kind
   res = __chk_parse_expr ch 1
   if ch.status == -1
@@ -920,21 +1659,133 @@ io __chk_parse_inv (ch:UltraChecker)
   if ch.tok_pos < ch.tok_end
     return __chk_err ch "trailing tokens in invariant expression" 39
   end
-  # Ensure final op produces the expression result
   if (vec_len ch.op_kind) == ch.cur_op_start
     __chk_emit ch 2 res 0 0
   end
   op_cnt = (vec_len ch.op_kind) - ch.cur_op_start
-  vec_push ch.inv_name_off noff
-  vec_push ch.inv_name_len nl
-  vec_push ch.inv_kind 3
-  vec_push ch.inv_reg 0
-  vec_push ch.inv_cmp 0
-  vec_push ch.inv_rhs 0
-  vec_push ch.inv_op_start ch.cur_op_start
-  vec_push ch.inv_op_count op_cnt
-  ch.inv_count += 1
+  return __chk_push_inv ch noff nl 3 0 0 0 0 0 ch.cur_op_start op_cnt
+
+# ---- Pure `fn` registration & compilation ----
+
+io __chk_register_fn_header (ch:UltraChecker)
+  # `fn <name> (p0:T, p1:T, ...) -> <ret>`
+  if ch.tok_end < 3 || (__chk_tok_kind ch 1) != 1 || (__chk_tok_eq ch 2 "(" 1) == 0
+    return -1
+  end
+  np = __chk_tok_ptr ch 1
+  nl = __chk_tok_len ch 1
+  if (map_has ch.fn_map np nl) != 0
+    return map_get_i64 ch.fn_map np nl -1
+  end
+  pcnt = 0
+  p = 3
+  while p < ch.tok_end && (__chk_tok_eq ch p ")" 1) == 0
+    if (__chk_tok_kind ch p) == 1
+      pcnt += 1
+      p += 1
+      while p < ch.tok_end && (__chk_tok_eq ch p "," 1) == 0 && (__chk_tok_eq ch p ")" 1) == 0
+        p += 1
+      end
+      if p < ch.tok_end && (__chk_tok_eq ch p "," 1) != 0
+        p += 1
+      end
+    else
+      p += 1
+    end
+  end
+  fid = ch.fn_count
+  ch.fn_count += 1
+  map_set_i64 ch.fn_map np nl fid
+  vec_push ch.fn_param_cnt pcnt
+  vec_push ch.fn_op_start 0
+  vec_push ch.fn_op_count 0
+  vec_push ch.fn_valid 0
+  return fid
+
+io __chk_begin_fn_body (ch:UltraChecker)
+  if ch.tok_end < 3 || (__chk_tok_kind ch 1) != 1
+    return -1
+  end
+  fid = map_get_i64 ch.fn_map (__chk_tok_ptr ch 1) (__chk_tok_len ch 1) -1
+  if fid < 0
+    return -1
+  end
+  map_clear ch.cur_param_map
+  pcnt = 0
+  p = 3
+  while p < ch.tok_end && (__chk_tok_eq ch p ")" 1) == 0
+    if (__chk_tok_kind ch p) == 1
+      map_set_i64 ch.cur_param_map (__chk_tok_ptr ch p) (__chk_tok_len ch p) pcnt
+      pcnt += 1
+      p += 1
+      while p < ch.tok_end && (__chk_tok_eq ch p "," 1) == 0 && (__chk_tok_eq ch p ")" 1) == 0
+        p += 1
+      end
+      if p < ch.tok_end && (__chk_tok_eq ch p "," 1) != 0
+        p += 1
+      end
+    else
+      p += 1
+    end
+  end
+  op_st = vec_len ch.op_kind
+  vec_set ch.fn_op_start fid op_st
+  vec_set ch.fn_op_count fid 0
+  vec_set ch.fn_valid fid 1
+  ch.cur_op_start = op_st
+  ch.cur_param_cnt = pcnt
+  ch.cur_cond_slot = 0
+  ch.in_fn_mode = 1
+  return fid
+
+io __chk_finish_cur_fn (ch:UltraChecker, cur_fn)
+  ch.in_fn_mode = 0
+  if cur_fn < 0
+    return 0
+  end
+  op_st = vec_get ch.fn_op_start cur_fn
+  vec_set ch.fn_op_count cur_fn ((vec_len ch.op_kind) - op_st)
   return 0
+
+io __chk_parse_fn_line (ch:UltraChecker, cur_fn)
+  if cur_fn < 0 || (vec_get ch.fn_valid cur_fn) == 0
+    return 0
+  end
+  before_ops = vec_len ch.op_kind
+  # Optional `<lhs> = <expr>`
+  if ch.tok_end >= 3 && (__chk_tok_kind ch 0) == 1 && (__chk_tok_eq ch 1 "=" 1) != 0
+    lp = __chk_tok_ptr ch 0
+    ll = __chk_tok_len ch 0
+    ch.tok_pos = 2
+    if (__chk_tok_eq ch 2 "id" 2) != 0 && 3 < ch.tok_end && (__chk_infix_op ch 3) == 0
+      ch.tok_pos = 3
+    end
+    vs = __chk_parse_expr ch 1
+    if ch.status == -1
+      # Non-fatal for unused/complex fn bodies: mark invalid and clear error
+      ch.status = 2
+      vec_set ch.fn_valid cur_fn 0
+      return 0
+    end
+    map_set_i64 ch.cur_param_map lp ll vs
+    return 0
+  end
+  ch.tok_pos = 0
+  if (__chk_tok_eq ch 0 "id" 2) != 0 && 1 < ch.tok_end && (__chk_infix_op ch 1) == 0
+    ch.tok_pos = 1
+  end
+  res = __chk_parse_expr ch 1
+  if ch.status == -1
+    ch.status = 2
+    vec_set ch.fn_valid cur_fn 0
+    return 0
+  end
+  if (vec_len ch.op_kind) == before_ops
+    __chk_emit ch 2 res 0 0
+  end
+  return 0
+
+# ---- Transaction header & body parser ----
 
 io __chk_finish_cur_tx (ch:UltraChecker, cur_tx)
   if cur_tx < 0
@@ -968,7 +1819,6 @@ io __chk_parse_tx_header (ch:UltraChecker)
   if p < ch.tok_end && (__chk_tok_eq ch p "(" 1) != 0
     p += 1
     while p < ch.tok_end && (__chk_tok_eq ch p ")" 1) == 0
-      # Optional `<pname> :`
       has_name = 0
       pn_idx = p
       if p + 1 < ch.tok_end && (__chk_tok_kind ch p) == 1 && (__chk_tok_eq ch (p + 1) ":" 1) != 0
@@ -1010,11 +1860,11 @@ io __chk_parse_tx_header (ch:UltraChecker)
   ch.cur_op_start = op_st
   ch.cur_param_cnt = pcnt
   ch.cur_cond_slot = 0
+  ch.in_fn_mode = 0
   vec_clear ch.if_old_cond
   vec_clear ch.if_cslot
   return tx_idx
 
-# Compiles one tx statement in tokens [st, en).
 io __chk_parse_tx_stmt (ch:UltraChecker, st, en)
   if ch.status == -1 || st >= en
     return 0
@@ -1086,9 +1936,25 @@ io __chk_parse_tx_stmt (ch:UltraChecker, st, en)
     return 0
   end
 
+  # `id <expr>` statement (disambiguated from `id = ...` or `id += ...`!)
+  if (__chk_tok_eq ch st "id" 2) != 0 && st + 1 < en
+    is_assign = 0
+    if (__chk_tok_eq ch (st + 1) "=" 1) != 0 || (__chk_tok_eq ch (st + 1) "+=" 2) != 0 || (__chk_tok_eq ch (st + 1) "-=" 2) != 0
+      is_assign = 1
+    end
+    if is_assign == 0 && (__chk_infix_op ch (st + 1)) == 0
+      ch.tok_pos = st + 1
+      vs = __chk_parse_expr ch 1
+      if ch.status != -1
+        __chk_emit ch 2 vs 0 0
+      end
+      ch.tok_end = saved_end
+      return 0
+    end
+  end
+
   # `if <cond> then <then_stmt> [else <else_stmt>]` OR multi-line `if <cond>`
   if (__chk_tok_eq ch st "if" 2) != 0
-    # Scan for top-level `then` in [st+1, en)
     then_idx = -1
     depth = 0
     j = st + 1
@@ -1104,7 +1970,6 @@ io __chk_parse_tx_stmt (ch:UltraChecker, st, en)
       j += 1
     end
     if then_idx < 0
-      # Multi-line `if <cond>` block
       ch.tok_pos = st + 1
       cs = __chk_parse_expr ch 1
       if ch.status != -1
@@ -1121,7 +1986,6 @@ io __chk_parse_tx_stmt (ch:UltraChecker, st, en)
       ch.tok_end = saved_end
       return 0
     end
-    # Single-line `if <cond> then <then_stmt> [else <else_stmt>]`
     ch.tok_end = then_idx
     ch.tok_pos = st + 1
     cs = __chk_parse_expr ch 1
@@ -1129,7 +1993,6 @@ io __chk_parse_tx_stmt (ch:UltraChecker, st, en)
       ch.tok_end = saved_end
       return -1
     end
-    # Scan for matching top-level `else` after `then`
     else_idx = -1
     depth = 0
     nested_if = 0
@@ -1186,13 +2049,15 @@ io __chk_parse_tx_stmt (ch:UltraChecker, st, en)
     ll = __chk_tok_len ch st
     if (__chk_tok_eq ch (st + 1) "=" 1) != 0
       ch.tok_pos = st + 2
+      if (__chk_tok_eq ch (st + 2) "id" 2) != 0 && st + 3 < en && (__chk_infix_op ch (st + 3)) == 0
+        ch.tok_pos = st + 3
+      end
       vs = __chk_parse_expr ch 1
       if ch.status != -1
         ridx = map_get_i64 ch.reg_map lp ll -1
         if ridx >= 0
           __chk_emit ch 4 ridx vs ch.cur_cond_slot
         else
-          # Local SSA binding inside tx
           map_set_i64 ch.cur_param_map lp ll vs
         end
       end
@@ -1220,14 +2085,13 @@ io __chk_parse_tx_stmt (ch:UltraChecker, st, en)
     end
   end
 
-  # Bare expression (e.g. final return value in tx)
+  # Bare expression (e.g. `tbl_put ...`, `rel_add ...`, `rel_del_where ...`, final return value)
   ch.tok_pos = st
   __chk_parse_expr ch 1
   ch.tok_end = saved_end
   return 0
 
 io __chk_parse_tx_line (ch:UltraChecker)
-  # Split tokens on top-level `;`
   n = ch.tok_end
   st = 0
   depth = 0
@@ -1251,19 +2115,65 @@ io __chk_parse_tx_line (ch:UltraChecker)
   end
   return 0
 
-io __chk_is_skip_kw (ch:UltraChecker)
-  if (__chk_tok_eq ch 0 "struct" 6) != 0; return 1; end
-  if (__chk_tok_eq ch 0 "const" 5) != 0; return 1; end
-  if (__chk_tok_eq ch 0 "lut" 3) != 0; return 1; end
-  if (__chk_tok_eq ch 0 "fn" 2) != 0; return 1; end
-  if (__chk_tok_eq ch 0 "io" 2) != 0; return 1; end
-  if (__chk_tok_eq ch 0 "use" 3) != 0; return 1; end
-  if (__chk_tok_eq ch 0 "test" 4) != 0; return 1; end
-  if (__chk_tok_eq ch 0 "extern" 6) != 0; return 1; end
-  if (__chk_tok_eq ch 0 "ext" 3) != 0; return 1; end
+# ---- Top-level declaration classifiers (disambiguated from local var assignments!) ----
+
+io __chk_is_state_decl (ch:UltraChecker)
+  if ch.tok_end == 2 && (__chk_tok_eq ch 0 "state" 5) != 0 && (__chk_tok_kind ch 1) == 1
+    return 1
+  end
   return 0
 
-# Public API: Parse an UltraLang schema specification into an UltraChecker handle.
+io __chk_is_enum_decl (ch:UltraChecker)
+  if ch.tok_end >= 3 && (__chk_tok_eq ch 0 "enum" 4) != 0 && (__chk_tok_kind ch 1) == 1
+    return 1
+  end
+  return 0
+
+io __chk_is_inv_decl (ch:UltraChecker)
+  if ch.tok_end >= 3 && (__chk_tok_eq ch 0 "inv" 3) != 0 && (__chk_tok_kind ch 1) == 1
+    return 1
+  end
+  return 0
+
+io __chk_is_tx_decl (ch:UltraChecker)
+  if ch.tok_end >= 2 && (__chk_tok_eq ch 0 "tx" 2) != 0 && (__chk_tok_kind ch 1) == 1
+    if ch.tok_end == 2 || (__chk_tok_eq ch 2 "(" 1) != 0
+      return 1
+    end
+  end
+  return 0
+
+io __chk_is_fn_decl (ch:UltraChecker)
+  if ch.tok_end >= 3 && (__chk_tok_eq ch 0 "fn" 2) != 0 && (__chk_tok_kind ch 1) == 1 && (__chk_tok_eq ch 2 "(" 1) != 0
+    return 1
+  end
+  return 0
+
+io __chk_is_skip_decl (ch:UltraChecker)
+  if ch.tok_end < 2
+    return 0
+  end
+  if (__chk_tok_eq ch 1 "=" 1) != 0 || (__chk_tok_eq ch 1 "+=" 2) != 0 || (__chk_tok_eq ch 1 "-=" 2) != 0
+    return 0
+  end
+  if (__chk_tok_eq ch 0 "struct" 6) != 0 && (__chk_tok_kind ch 1) == 1; return 1; end
+  if (__chk_tok_eq ch 0 "io" 2) != 0 && (__chk_tok_kind ch 1) == 1; return 1; end
+  if (__chk_tok_eq ch 0 "test" 4) != 0 && (__chk_tok_kind ch 1) == 1; return 1; end
+  if (__chk_tok_eq ch 0 "const" 5) != 0 && (__chk_tok_kind ch 1) == 1; return 1; end
+  if (__chk_tok_eq ch 0 "lut" 3) != 0 && (__chk_tok_kind ch 1) == 1; return 1; end
+  if (__chk_tok_eq ch 0 "use" 3) != 0; return 1; end
+  if (__chk_tok_eq ch 0 "extern" 6) != 0; return 1; end
+  if (__chk_tok_eq ch 0 "ext" 3) != 0 && (__chk_tok_kind ch 1) == 1; return 1; end
+  if (__chk_tok_eq ch 0 "patch" 5) != 0; return 1; end
+  return 0
+
+io __chk_maybe_top_kw (c)
+  if c == 's' || c == 'e' || c == 'i' || c == 't' || c == 'f' || c == 'c' || c == 'l' || c == 'u' || c == 'p'
+    return 1
+  end
+  return 0
+
+# Public API: Two-pass parse of single-file or multi-file concatenated UltraLang specification.
 io checker_parse (src_ptr, src_len)
   ch:UltraChecker = __chk_new
   if src_ptr == 0 || src_len <= 0
@@ -1275,12 +2185,12 @@ io checker_parse (src_ptr, src_len)
 
   sp = bytes_ptr ch.src_buf
   n = bytes_len ch.src_buf
-  # section: 0=TOP, 1=STATE, 2=TX, 3=SKIP(non-schema block)
+
+  # ---- PASS 1: `enum`, `state` (`reg`/`tbl`/`rel`/`queue`), and `fn` headers ----
+  # section: 0=TOP, 1=STATE, 3=SKIP
   section = 0
-  cur_tx = -1
   pos = 0
   line_no = 0
-
   while pos < n
     line_no += 1
     ch.cur_line = line_no
@@ -1289,10 +2199,7 @@ io checker_parse (src_ptr, src_len)
       pos += 1
     end
     le = pos
-    if pos < n
-      pos += 1
-    end
-    # Measure leading indentation
+    if pos < n; pos += 1; end
     indent = 0
     k = ls
     while k < le
@@ -1304,55 +2211,176 @@ io checker_parse (src_ptr, src_len)
         break
       end
     end
+    if k >= le
+      continue
+    end
+    fc = ptr_read_u8 sp k
+    if fc == '#' || fc == '\r'
+      continue
+    end
+    if section == 3
+      if indent > 0 || (__chk_maybe_top_kw fc) == 0
+        continue
+      end
+    end
     ntok = __chk_tokenize_slice ch ls le
     if ntok == 0
       continue
     end
 
-    # Detect top-level section switches (when at indent 0, or not inside SKIP)
     can_switch = 0
     if indent == 0 || section != 3
       can_switch = 1
     end
-
     if can_switch != 0
-      if (__chk_tok_eq ch 0 "state" 5) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
+      if (__chk_is_state_decl ch) != 0
         ch.has_state = 1
         section = 1
         continue
       end
-      if (__chk_tok_eq ch 0 "enum" 4) != 0
-        __chk_finish_cur_tx ch cur_tx
-        cur_tx = -1
+      if (__chk_is_enum_decl ch) != 0
         __chk_parse_enum ch
         if ch.status == -1; return ch; end
         if section == 3; section = 0; end
         continue
       end
-      if (__chk_tok_eq ch 0 "inv" 3) != 0
+      if (__chk_is_fn_decl ch) != 0
+        __chk_register_fn_header ch
+        section = 3
+        continue
+      end
+      if (__chk_is_inv_decl ch) != 0
+        section = 0
+        continue
+      end
+      if (__chk_is_tx_decl ch) != 0 || (__chk_is_skip_decl ch) != 0
+        section = 3
+        continue
+      end
+      if ntok == 1 && (__chk_tok_eq ch 0 "end" 3) != 0
+        if section != 3
+          section = 0
+        end
+        continue
+      end
+    end
+
+    if section == 1
+      __chk_parse_state_line ch
+      if ch.status == -1; return ch; end
+    elif section == 0
+      if (__chk_tok_eq ch 0 "reg" 3) != 0 || (__chk_tok_eq ch 0 "tbl" 3) != 0 || (__chk_tok_eq ch 0 "table" 5) != 0 || (__chk_tok_eq ch 0 "rel" 3) != 0 || (__chk_tok_eq ch 0 "queue" 5) != 0
+        __chk_parse_state_line ch
+        if ch.status == -1; return ch; end
+      end
+    end
+  end
+
+  # ---- PASS 2: `fn` bodies, `inv` declarations, `tx` declarations & bodies ----
+  # section: 0=TOP, 1=STATE(skip), 2=TX, 3=SKIP, 4=FN
+  section = 0
+  cur_tx = -1
+  cur_fn = -1
+  pos = 0
+  line_no = 0
+  while pos < n
+    line_no += 1
+    ch.cur_line = line_no
+    ls = pos
+    while pos < n && (ptr_read_u8 sp pos) != 10
+      pos += 1
+    end
+    le = pos
+    if pos < n; pos += 1; end
+    indent = 0
+    k = ls
+    while k < le
+      c = ptr_read_u8 sp k
+      if c == ' ' || c == '\t'
+        indent += 1
+        k += 1
+      else
+        break
+      end
+    end
+    if k >= le
+      continue
+    end
+    fc = ptr_read_u8 sp k
+    if fc == '#' || fc == '\r'
+      continue
+    end
+    if section == 3
+      if indent > 0 || (__chk_maybe_top_kw fc) == 0
+        continue
+      end
+    end
+    ntok = __chk_tokenize_slice ch ls le
+    if ntok == 0
+      continue
+    end
+
+    can_switch = 0
+    if indent == 0 || section != 3
+      can_switch = 1
+    end
+    if can_switch != 0
+      if (__chk_is_state_decl ch) != 0
         __chk_finish_cur_tx ch cur_tx
         cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
+        section = 1
+        continue
+      end
+      if (__chk_is_enum_decl ch) != 0
+        __chk_finish_cur_tx ch cur_tx
+        cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
+        if section == 3; section = 0; end
+        continue
+      end
+      if (__chk_is_inv_decl ch) != 0
+        __chk_finish_cur_tx ch cur_tx
+        cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
         section = 0
         __chk_parse_inv ch
         if ch.status == -1; return ch; end
         continue
       end
-      if (__chk_tok_eq ch 0 "tx" 2) != 0
+      if (__chk_is_tx_decl ch) != 0
         __chk_finish_cur_tx ch cur_tx
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
         cur_tx = __chk_parse_tx_header ch
         if ch.status == -1; return ch; end
         section = 2
         continue
       end
-      if (__chk_is_skip_kw ch) != 0
+      if (__chk_is_fn_decl ch) != 0
         __chk_finish_cur_tx ch cur_tx
         cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = __chk_begin_fn_body ch
+        section = 4
+        continue
+      end
+      if (__chk_is_skip_decl ch) != 0
+        __chk_finish_cur_tx ch cur_tx
+        cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
         section = 3
         continue
       end
       if ntok == 1 && (__chk_tok_eq ch 0 "end" 3) != 0
+        if section == 3
+          # Stay inside SKIP (`io` bodies can have indent-0 `if`/`while` ... `end`)
+          continue
+        end
         if section == 2 && (vec_len ch.if_old_cond) > 0
           __chk_parse_tx_line ch
           if ch.status == -1; return ch; end
@@ -1360,24 +2388,23 @@ io checker_parse (src_ptr, src_len)
         end
         __chk_finish_cur_tx ch cur_tx
         cur_tx = -1
+        __chk_finish_cur_fn ch cur_fn
+        cur_fn = -1
         section = 0
         continue
       end
     end
 
-    if section == 3
+    if section == 3 || section == 1
       continue
-    elif section == 1
-      __chk_parse_state_line ch
-      if ch.status == -1; return ch; end
     elif section == 2
       __chk_parse_tx_line ch
       if ch.status == -1; return ch; end
+    elif section == 4
+      __chk_parse_fn_line ch cur_fn
     else
-      # Allow stray `reg` at top level if immediately following state, else error
-      if (__chk_tok_eq ch 0 "reg" 3) != 0
-        __chk_parse_state_line ch
-        if ch.status == -1; return ch; end
+      if (__chk_tok_eq ch 0 "reg" 3) != 0 || (__chk_tok_eq ch 0 "tbl" 3) != 0 || (__chk_tok_eq ch 0 "table" 5) != 0 || (__chk_tok_eq ch 0 "rel" 3) != 0 || (__chk_tok_eq ch 0 "queue" 5) != 0
+        continue
       else
         __chk_err ch "unexpected top-level statement" 30
         return ch
@@ -1386,9 +2413,575 @@ io checker_parse (src_ptr, src_len)
   end
 
   __chk_finish_cur_tx ch cur_tx
+  __chk_finish_cur_fn ch cur_fn
   return ch
 
-# ---- SSA Evaluator & Invariant Checker ----
+# ---- Bounded State Container Operations (`ChkState`) ----
+
+io __chk_state_new (ch:UltraChecker)
+  st = alloc ChkState
+  rc = ch.reg_count
+  tc = ch.tbl_count
+  relc = ch.rel_count
+  qc = ch.q_count
+  st.regs = vec_new (rc + 1)
+  for r in 0..rc
+    vec_push st.regs (vec_get ch.reg_init r)
+  end
+  st.tbl_len = vec_new (tc + 1)
+  st.tbl_data = vec_new (tc + 1)
+  for t in 0..tc
+    vec_push st.tbl_len 0
+    stride = 1 + (vec_get ch.tbl_ncols t)
+    td = vec_new (stride * 4)
+    vec_push st.tbl_data td
+  end
+  st.rel_len = vec_new (relc + 1)
+  st.rel_data = vec_new (relc + 1)
+  for r in 0..relc
+    vec_push st.rel_len 0
+    ar = vec_get ch.rel_arity r
+    rd = vec_new (ar * 4)
+    vec_push st.rel_data rd
+  end
+  st.q_len = vec_new (qc + 1)
+  st.q_data = vec_new (qc + 1)
+  for _q in 0..qc
+    vec_push st.q_len 0
+    qd = vec_new 8
+    vec_push st.q_data qd
+  end
+  return st
+
+io __chk_state_copy (ch:UltraChecker, dst:ChkState, src:ChkState)
+  rc = ch.reg_count
+  for r in 0..rc
+    vec_set dst.regs r (vec_get src.regs r)
+  end
+  tc = ch.tbl_count
+  for t in 0..tc
+    n = vec_get src.tbl_len t
+    vec_set dst.tbl_len t n
+    if n > 0
+      stride = 1 + (vec_get ch.tbl_ncols t)
+      tot = n * stride
+      dd = vec_get dst.tbl_data t
+      sd = vec_get src.tbl_data t
+      while (vec_len dd) < tot
+        vec_push dd 0
+      end
+      for k in 0..tot
+        vec_set dd k (vec_get sd k)
+      end
+    end
+  end
+  relc = ch.rel_count
+  for r in 0..relc
+    n = vec_get src.rel_len r
+    vec_set dst.rel_len r n
+    if n > 0
+      ar = vec_get ch.rel_arity r
+      tot = n * ar
+      dd = vec_get dst.rel_data r
+      sd = vec_get src.rel_data r
+      while (vec_len dd) < tot
+        vec_push dd 0
+      end
+      for k in 0..tot
+        vec_set dd k (vec_get sd k)
+      end
+    end
+  end
+  qc = ch.q_count
+  for q in 0..qc
+    n = vec_get src.q_len q
+    vec_set dst.q_len q n
+    if n > 0
+      dd = vec_get dst.q_data q
+      sd = vec_get src.q_data q
+      while (vec_len dd) < n
+        vec_push dd 0
+      end
+      for k in 0..n
+        vec_set dd k (vec_get sd k)
+      end
+    end
+  end
+  return 0
+
+io __chk_state_project (ch:UltraChecker, st:ChkState, init_regs, slice)
+  rc = ch.reg_count
+  tc = ch.tbl_count
+  tcols = ch.total_tcols
+  relc = ch.rel_count
+  qc = ch.q_count
+  for r in 0..rc
+    if (vec_get slice r) == 0
+      vec_set st.regs r (vec_get init_regs r)
+    end
+  end
+  off_t = rc
+  off_tc = rc + tc
+  for t in 0..tc
+    if (vec_get slice (off_t + t)) == 0
+      vec_set st.tbl_len t 0
+    else
+      n = vec_get st.tbl_len t
+      if n > 0
+        ncols = vec_get ch.tbl_ncols t
+        stride = 1 + ncols
+        coff = off_tc + (vec_get ch.tbl_col_off t)
+        td = vec_get st.tbl_data t
+        for i in 0..n
+          base = i * stride + 1
+          for c in 0..ncols
+            if (vec_get slice (coff + c)) == 0
+              vec_set td (base + c) 0
+            end
+          end
+        end
+      end
+    end
+  end
+  off_r = rc + tc + tcols
+  for r in 0..relc
+    if (vec_get slice (off_r + r)) == 0
+      vec_set st.rel_len r 0
+    end
+  end
+  off_q = off_r + relc
+  for q in 0..qc
+    if (vec_get slice (off_q + q)) == 0
+      vec_set st.q_len q 0
+    end
+  end
+  return 0
+
+io __chk_state_serialize (ch:UltraChecker, st:ChkState, out_vec)
+  rc = ch.reg_count
+  for r in 0..rc
+    vec_push out_vec (vec_get st.regs r)
+  end
+  tc = ch.tbl_count
+  for t in 0..tc
+    n = vec_get st.tbl_len t
+    vec_push out_vec n
+    if n > 0
+      tot = n * (1 + (vec_get ch.tbl_ncols t))
+      td = vec_get st.tbl_data t
+      for k in 0..tot
+        vec_push out_vec (vec_get td k)
+      end
+    end
+  end
+  relc = ch.rel_count
+  for r in 0..relc
+    n = vec_get st.rel_len r
+    vec_push out_vec n
+    if n > 0
+      tot = n * (vec_get ch.rel_arity r)
+      rd = vec_get st.rel_data r
+      for k in 0..tot
+        vec_push out_vec (vec_get rd k)
+      end
+    end
+  end
+  qc = ch.q_count
+  for q in 0..qc
+    n = vec_get st.q_len q
+    vec_push out_vec n
+    if n > 0
+      qd = vec_get st.q_data q
+      for k in 0..n
+        vec_push out_vec (vec_get qd k)
+      end
+    end
+  end
+  return 0
+
+io __chk_state_deserialize (ch:UltraChecker, pool, off, st:ChkState)
+  p = off
+  rc = ch.reg_count
+  for r in 0..rc
+    vec_set st.regs r (vec_get pool p)
+    p += 1
+  end
+  tc = ch.tbl_count
+  for t in 0..tc
+    n = vec_get pool p
+    p += 1
+    vec_set st.tbl_len t n
+    if n > 0
+      tot = n * (1 + (vec_get ch.tbl_ncols t))
+      td = vec_get st.tbl_data t
+      while (vec_len td) < tot
+        vec_push td 0
+      end
+      for k in 0..tot
+        vec_set td k (vec_get pool p)
+        p += 1
+      end
+    end
+  end
+  relc = ch.rel_count
+  for r in 0..relc
+    n = vec_get pool p
+    p += 1
+    vec_set st.rel_len r n
+    if n > 0
+      tot = n * (vec_get ch.rel_arity r)
+      rd = vec_get st.rel_data r
+      while (vec_len rd) < tot
+        vec_push rd 0
+      end
+      for k in 0..tot
+        vec_set rd k (vec_get pool p)
+        p += 1
+      end
+    end
+  end
+  qc = ch.q_count
+  for q in 0..qc
+    n = vec_get pool p
+    p += 1
+    vec_set st.q_len q n
+    if n > 0
+      qd = vec_get st.q_data q
+      while (vec_len qd) < n
+        vec_push qd 0
+      end
+      for k in 0..n
+        vec_set qd k (vec_get pool p)
+        p += 1
+      end
+    end
+  end
+  return 0
+
+io __chk_state_pack_key (ch:UltraChecker, st:ChkState, key_buf:bytes)
+  # Count exact number of i64 words needed
+  rc = ch.reg_count
+  tc = ch.tbl_count
+  relc = ch.rel_count
+  qc = ch.q_count
+  nwords = rc
+  for t in 0..tc
+    tn = vec_get st.tbl_len t
+    nwords += 1 + tn * (1 + (vec_get ch.tbl_ncols t))
+  end
+  for r in 0..relc
+    rn = vec_get st.rel_len r
+    nwords += 1 + rn * (vec_get ch.rel_arity r)
+  end
+  for q in 0..qc
+    nwords += 1 + (vec_get st.q_len q)
+  end
+  need = nwords * 8
+  if need == 0; need = 1; end
+  while (bytes_len key_buf) < need
+    bytes_push_u8 key_buf 0
+  end
+  kp = bytes_ptr key_buf
+  if nwords == 0
+    ptr_write_u8 kp 0 0
+    return 1
+  end
+  off = 0
+  regs = st.regs
+  for r in 0..rc
+    ptr_write_i64 kp off (vec_get regs r)
+    off += 8
+  end
+  for t in 0..tc
+    tn = vec_get st.tbl_len t
+    ptr_write_i64 kp off tn
+    off += 8
+    if tn > 0
+      tot = tn * (1 + (vec_get ch.tbl_ncols t))
+      td = vec_get st.tbl_data t
+      for k in 0..tot
+        ptr_write_i64 kp off (vec_get td k)
+        off += 8
+      end
+    end
+  end
+  for r in 0..relc
+    rn = vec_get st.rel_len r
+    ptr_write_i64 kp off rn
+    off += 8
+    if rn > 0
+      tot = rn * (vec_get ch.rel_arity r)
+      rd = vec_get st.rel_data r
+      for k in 0..tot
+        ptr_write_i64 kp off (vec_get rd k)
+        off += 8
+      end
+    end
+  end
+  for q in 0..qc
+    qn = vec_get st.q_len q
+    ptr_write_i64 kp off qn
+    off += 8
+    if qn > 0
+      qd = vec_get st.q_data q
+      for k in 0..qn
+        ptr_write_i64 kp off (vec_get qd k)
+        off += 8
+      end
+    end
+  end
+  return need
+
+# Table operations
+io __chk_tbl_has (ch:UltraChecker, st:ChkState, tid, key)
+  n = vec_get st.tbl_len tid
+  if n == 0; return 0; end
+  stride = 1 + (vec_get ch.tbl_ncols tid)
+  td = vec_get st.tbl_data tid
+  for i in 0..n
+    if (vec_get td (i * stride)) == key
+      return 1
+    end
+  end
+  return 0
+
+io __chk_tbl_get (ch:UltraChecker, st:ChkState, tid, key, col)
+  n = vec_get st.tbl_len tid
+  if n == 0; return 0; end
+  ncols = vec_get ch.tbl_ncols tid
+  if col < 0 || col >= ncols; return 0; end
+  stride = 1 + ncols
+  td = vec_get st.tbl_data tid
+  for i in 0..n
+    base = i * stride
+    if (vec_get td base) == key
+      return vec_get td (base + 1 + col)
+    end
+  end
+  return 0
+
+io __chk_tbl_put (ch:UltraChecker, st:ChkState, tid, key, arg_st, slots)
+  ncols = vec_get ch.tbl_ncols tid
+  stride = 1 + ncols
+  n = vec_get st.tbl_len tid
+  td = vec_get st.tbl_data tid
+  eff_cap = vec_get ch.tbl_cap tid
+  if ch.max_cap < eff_cap
+    eff_cap = ch.max_cap
+  end
+
+  pos = 0
+  while pos < n && (vec_get td (pos * stride)) < key
+    pos += 1
+  end
+  if pos < n && (vec_get td (pos * stride)) == key
+    base = pos * stride
+    for c in 0..ncols
+      s = vec_get ch.op_args (arg_st + c)
+      vec_set td (base + 1 + c) (vec_get slots s)
+    end
+    return 1
+  end
+  if n >= eff_cap
+    return 0
+  end
+  need = (n + 1) * stride
+  while (vec_len td) < need
+    vec_push td 0
+  end
+  i = n - 1
+  while i >= pos
+    sbase = i * stride
+    dbase = (i + 1) * stride
+    for k in 0..stride
+      vec_set td (dbase + k) (vec_get td (sbase + k))
+    end
+    i -= 1
+  end
+  base = pos * stride
+  vec_set td base key
+  for c in 0..ncols
+    s = vec_get ch.op_args (arg_st + c)
+    vec_set td (base + 1 + c) (vec_get slots s)
+  end
+  vec_set st.tbl_len tid (n + 1)
+  return 1
+
+io __chk_tbl_del (ch:UltraChecker, st:ChkState, tid, key)
+  n = vec_get st.tbl_len tid
+  if n == 0; return 0; end
+  stride = 1 + (vec_get ch.tbl_ncols tid)
+  td = vec_get st.tbl_data tid
+  pos = -1
+  for i in 0..n
+    if (vec_get td (i * stride)) == key
+      pos = i
+      break
+    end
+  end
+  if pos < 0; return 0; end
+  i = pos + 1
+  while i < n
+    sbase = i * stride
+    dbase = (i - 1) * stride
+    for k in 0..stride
+      vec_set td (dbase + k) (vec_get td (sbase + k))
+    end
+    i += 1
+  end
+  vec_set st.tbl_len tid (n - 1)
+  return 1
+
+# Relation operations
+io __chk_rel_cmp (rd, off, arity, tup)
+  for j in 0..arity
+    a = vec_get rd (off + j)
+    b = vec_get tup j
+    if a < b; return -1; end
+    if a > b; return 1; end
+  end
+  return 0
+
+io __chk_rel_has (ch:UltraChecker, st:ChkState, rid, arg_st, slots, tmp_tup)
+  n = vec_get st.rel_len rid
+  if n == 0; return 0; end
+  ar = vec_get ch.rel_arity rid
+  vec_clear tmp_tup
+  for j in 0..ar
+    vec_push tmp_tup (vec_get slots (vec_get ch.op_args (arg_st + j)))
+  end
+  rd = vec_get st.rel_data rid
+  for i in 0..n
+    if (__chk_rel_cmp rd (i * ar) ar tmp_tup) == 0
+      return 1
+    end
+  end
+  return 0
+
+io __chk_rel_add (ch:UltraChecker, st:ChkState, rid, arg_st, slots, tmp_tup)
+  ar = vec_get ch.rel_arity rid
+  vec_clear tmp_tup
+  for j in 0..ar
+    vec_push tmp_tup (vec_get slots (vec_get ch.op_args (arg_st + j)))
+  end
+  n = vec_get st.rel_len rid
+  rd = vec_get st.rel_data rid
+  eff_cap = vec_get ch.rel_cap rid
+  if ch.max_cap < eff_cap
+    eff_cap = ch.max_cap
+  end
+  pos = 0
+  while pos < n && (__chk_rel_cmp rd (pos * ar) ar tmp_tup) < 0
+    pos += 1
+  end
+  if pos < n && (__chk_rel_cmp rd (pos * ar) ar tmp_tup) == 0
+    return 1
+  end
+  if n >= eff_cap
+    return 0
+  end
+  need = (n + 1) * ar
+  while (vec_len rd) < need
+    vec_push rd 0
+  end
+  i = n - 1
+  while i >= pos
+    sbase = i * ar
+    dbase = (i + 1) * ar
+    for j in 0..ar
+      vec_set rd (dbase + j) (vec_get rd (sbase + j))
+    end
+    i -= 1
+  end
+  base = pos * ar
+  for j in 0..ar
+    vec_set rd (base + j) (vec_get tmp_tup j)
+  end
+  vec_set st.rel_len rid (n + 1)
+  return 1
+
+io __chk_rel_del (ch:UltraChecker, st:ChkState, rid, arg_st, slots, tmp_tup)
+  n = vec_get st.rel_len rid
+  if n == 0; return 0; end
+  ar = vec_get ch.rel_arity rid
+  vec_clear tmp_tup
+  for j in 0..ar
+    vec_push tmp_tup (vec_get slots (vec_get ch.op_args (arg_st + j)))
+  end
+  rd = vec_get st.rel_data rid
+  pos = -1
+  for i in 0..n
+    if (__chk_rel_cmp rd (i * ar) ar tmp_tup) == 0
+      pos = i
+      break
+    end
+  end
+  if pos < 0; return 0; end
+  i = pos + 1
+  while i < n
+    sbase = i * ar
+    dbase = (i - 1) * ar
+    for j in 0..ar
+      vec_set rd (dbase + j) (vec_get rd (sbase + j))
+    end
+    i += 1
+  end
+  vec_set st.rel_len rid (n - 1)
+  return 1
+
+io __chk_rel_del_where (ch:UltraChecker, st:ChkState, rid, col, needle)
+  n = vec_get st.rel_len rid
+  if n == 0; return 0; end
+  ar = vec_get ch.rel_arity rid
+  rd = vec_get st.rel_data rid
+  w = 0
+  for i in 0..n
+    if (vec_get rd (i * ar + col)) != needle
+      if w != i
+        sbase = i * ar
+        dbase = w * ar
+        for j in 0..ar
+          vec_set rd (dbase + j) (vec_get rd (sbase + j))
+        end
+      end
+      w += 1
+    end
+  end
+  vec_set st.rel_len rid w
+  return n - w
+
+# Queue operations
+io __chk_q_push (ch:UltraChecker, st:ChkState, qid, val)
+  n = vec_get st.q_len qid
+  eff_cap = vec_get ch.q_cap qid
+  if ch.max_cap < eff_cap
+    eff_cap = ch.max_cap
+  end
+  if n >= eff_cap
+    return 0
+  end
+  qd = vec_get st.q_data qid
+  while (vec_len qd) <= n
+    vec_push qd 0
+  end
+  vec_set qd n val
+  vec_set st.q_len qid (n + 1)
+  return 1
+
+io __chk_q_pop (st:ChkState, qid)
+  n = vec_get st.q_len qid
+  if n == 0; return 0; end
+  qd = vec_get st.q_data qid
+  v = vec_get qd 0
+  i = 1
+  while i < n
+    vec_set qd (i - 1) (vec_get qd i)
+    i += 1
+  end
+  vec_set st.q_len qid (n - 1)
+  return v
+
+# ---- SSA Evaluator, Pure `fn` Evaluator, & Invariant Checker ----
 
 io __chk_eval_cmp (cmp, a, b)
   if cmp == 9; if a == b; return 1; end; return 0; end
@@ -1466,9 +3059,64 @@ io __chk_eval_un (uop, a)
   if uop == 4; return a ^ -1; end
   return 0
 
-# Executes tx `tx_idx` with args at `arg_pool[arg_off .. arg_off + pcnt]` on `regs`.
+io __chk_eval_fn (ch:UltraChecker, fid, fn_args, depth)
+  if depth >= 64 || fid < 0 || fid >= ch.fn_count
+    return 0
+  end
+  if (vec_get ch.fn_valid fid) == 0
+    return 0
+  end
+  pcnt = vec_get ch.fn_param_cnt fid
+  if (vec_len fn_args) != pcnt
+    return 0
+  end
+  op_st = vec_get ch.fn_op_start fid
+  op_cnt = vec_get ch.fn_op_count fid
+  fslots = vec_new (pcnt + op_cnt + 2)
+  for j in 0..pcnt
+    vec_push fslots (vec_get fn_args j)
+  end
+  ok_v = ch.op_kind
+  oa_v = ch.op_a
+  ob_v = ch.op_b
+  oc_v = ch.op_c
+  last_v = 0
+  for i in 0..op_cnt
+    idx = op_st + i
+    k = vec_get ok_v idx
+    a = vec_get oa_v idx
+    b = vec_get ob_v idx
+    c = vec_get oc_v idx
+    val = 0
+    if k == 1
+      val = a
+    elif k == 2
+      val = vec_get fslots a
+    elif k == 6
+      if (vec_get fslots a) != 0
+        val = vec_get fslots b
+      else
+        val = vec_get fslots c
+      end
+    elif k == 7
+      val = __chk_eval_un a (vec_get fslots b)
+    elif k == 8
+      val = __chk_eval_bin a (vec_get fslots b) (vec_get fslots c)
+    elif k == 24
+      sub_args = vec_new (c + 1)
+      for j in 0..c
+        vec_push sub_args (vec_get fslots (vec_get ch.op_args (b + j)))
+      end
+      val = __chk_eval_fn ch a sub_args (depth + 1)
+    end
+    vec_push fslots val
+    last_v = val
+  end
+  return last_v
+
+# Executes tx `tx_idx` with args at `arg_pool[arg_off .. arg_off + pcnt]` on `st`.
 # Returns: 1=committed, 0=guard_failed (aborted), -1=reg_range_safety violation!
-io __chk_exec_tx (ch:UltraChecker, tx_idx, arg_pool, arg_off, regs, slots)
+io __chk_exec_tx (ch:UltraChecker, tx_idx, arg_pool, arg_off, st:ChkState, slots, tmp_tup)
   vec_clear slots
   pcnt = vec_get ch.tx_param_count tx_idx
   for j in 0..pcnt
@@ -1481,8 +3129,10 @@ io __chk_exec_tx (ch:UltraChecker, tx_idx, arg_pool, arg_off, regs, slots)
   oa_v = ch.op_a
   ob_v = ch.op_b
   oc_v = ch.op_c
+  od_v = ch.op_d
   rlo = ch.reg_lo
   rhi = ch.reg_hi
+  regs = st.regs
 
   for i in 0..op_cnt
     idx = op_st + i
@@ -1490,6 +3140,7 @@ io __chk_exec_tx (ch:UltraChecker, tx_idx, arg_pool, arg_off, regs, slots)
     a = vec_get oa_v idx
     b = vec_get ob_v idx
     c = vec_get oc_v idx
+    d = vec_get od_v idx
     val = 0
     if k == 1
       val = a
@@ -1529,23 +3180,165 @@ io __chk_exec_tx (ch:UltraChecker, tx_idx, arg_pool, arg_off, regs, slots)
       val = __chk_eval_un a (vec_get slots b)
     elif k == 8
       val = __chk_eval_bin a (vec_get slots b) (vec_get slots c)
+    elif k == 9
+      val = __chk_tbl_has ch st a (vec_get slots b)
+    elif k == 10
+      val = __chk_tbl_get ch st a (vec_get slots b) c
+    elif k == 11
+      run_op = 1
+      if d > 0 && (vec_get slots (d - 1)) == 0; run_op = 0; end
+      if run_op != 0
+        val = __chk_tbl_put ch st a (vec_get slots b) c slots
+      end
+    elif k == 12
+      run_op = 1
+      if c > 0 && (vec_get slots (c - 1)) == 0; run_op = 0; end
+      if run_op != 0
+        val = __chk_tbl_del ch st a (vec_get slots b)
+      end
+    elif k == 13
+      val = vec_get st.tbl_len a
+    elif k == 14
+      val = __chk_rel_has ch st a b slots tmp_tup
+    elif k == 15
+      run_op = 1
+      if c > 0 && (vec_get slots (c - 1)) == 0; run_op = 0; end
+      if run_op != 0
+        val = __chk_rel_add ch st a b slots tmp_tup
+      end
+    elif k == 16
+      run_op = 1
+      if c > 0 && (vec_get slots (c - 1)) == 0; run_op = 0; end
+      if run_op != 0
+        val = __chk_rel_del ch st a b slots tmp_tup
+      end
+    elif k == 17
+      run_op = 1
+      if d > 0 && (vec_get slots (d - 1)) == 0; run_op = 0; end
+      if run_op != 0
+        val = __chk_rel_del_where ch st a b (vec_get slots c)
+      end
+    elif k == 18
+      val = vec_get st.rel_len a
+    elif k == 19
+      val = vec_get st.q_len a
+    elif k == 20
+      eff_c = vec_get ch.q_cap a
+      if ch.max_cap < eff_c; eff_c = ch.max_cap; end
+      if (vec_get st.q_len a) >= eff_c; val = 1; else; val = 0; end
+    elif k == 21
+      run_op = 1
+      if c > 0 && (vec_get slots (c - 1)) == 0; run_op = 0; end
+      if run_op != 0
+        val = __chk_q_push ch st a (vec_get slots b)
+      end
+    elif k == 22
+      if (vec_get st.q_len a) > 0
+        val = vec_get (vec_get st.q_data a) 0
+      else
+        val = 0
+      end
+    elif k == 23
+      run_op = 1
+      if b > 0 && (vec_get slots (b - 1)) == 0; run_op = 0; end
+      if run_op != 0
+        val = __chk_q_pop st a
+      end
+    elif k == 24
+      vec_clear tmp_tup
+      for j in 0..c
+        vec_push tmp_tup (vec_get slots (vec_get ch.op_args (b + j)))
+      end
+      val = __chk_eval_fn ch a tmp_tup 0
+    elif k == 25
+      val = 1
     end
     vec_push slots val
   end
   return 1
 
-# Evaluates invariant `inv_idx` on `regs`. Returns 1 if holds, 0 if violated.
-io __chk_eval_inv (ch:UltraChecker, inv_idx, regs, slots)
+io __chk_target_count (st:ChkState, tkind, tidx)
+  if tkind == 0; return vec_get st.tbl_len tidx; end
+  if tkind == 1; return vec_get st.rel_len tidx; end
+  return vec_get st.q_len tidx
+
+# Evaluates invariant `inv_idx` on `st`. Returns 1 if holds, 0 if violated.
+io __chk_eval_inv (ch:UltraChecker, inv_idx, st:ChkState, slots, tmp_tup)
   ik = vec_get ch.inv_kind inv_idx
   if ik == 1
-    lv = vec_get regs (vec_get ch.inv_reg inv_idx)
+    lv = vec_get st.regs (vec_get ch.inv_reg inv_idx)
     return __chk_eval_cmp (vec_get ch.inv_cmp inv_idx) lv (vec_get ch.inv_rhs inv_idx)
   end
   if ik == 2
-    lv = vec_get regs (vec_get ch.inv_reg inv_idx)
-    rv = vec_get regs (vec_get ch.inv_rhs inv_idx)
+    lv = vec_get st.regs (vec_get ch.inv_reg inv_idx)
+    rv = vec_get st.regs (vec_get ch.inv_rhs inv_idx)
     return __chk_eval_cmp (vec_get ch.inv_cmp inv_idx) lv rv
   end
+  if ik == 4
+    # no_dangling(rel_idx, rel_col, tbl_idx)
+    rid = vec_get ch.inv_reg inv_idx
+    rcol = vec_get ch.inv_cmp inv_idx
+    tid = vec_get ch.inv_rhs inv_idx
+    rn = vec_get st.rel_len rid
+    if rn == 0; return 1; end
+    ar = vec_get ch.rel_arity rid
+    rd = vec_get st.rel_data rid
+    for i in 0..rn
+      key = vec_get rd (i * ar + rcol)
+      if (__chk_tbl_has ch st tid key) == 0
+        return 0
+      end
+    end
+    return 1
+  end
+  if ik == 5
+    # col_implies_no_rel(tbl_idx, tbl_col, eq_val, rel_idx, rel_col)
+    tid = vec_get ch.inv_reg inv_idx
+    tcol = vec_get ch.inv_cmp inv_idx
+    eq_v = vec_get ch.inv_rhs inv_idx
+    rid = vec_get ch.inv_d inv_idx
+    rcol = vec_get ch.inv_e inv_idx
+    tn = vec_get st.tbl_len tid
+    rn = vec_get st.rel_len rid
+    if tn == 0 || rn == 0; return 1; end
+    stride = 1 + (vec_get ch.tbl_ncols tid)
+    td = vec_get st.tbl_data tid
+    ar = vec_get ch.rel_arity rid
+    rd = vec_get st.rel_data rid
+    for i in 0..tn
+      base = i * stride
+      if (vec_get td (base + 1 + tcol)) == eq_v
+        id = vec_get td base
+        for j in 0..rn
+          if (vec_get rd (j * ar + rcol)) == id
+            return 0
+          end
+        end
+      end
+    end
+    return 1
+  end
+  if ik == 6
+    # count_eq(reg_idx, target_kind, target_idx)
+    ridx = vec_get ch.inv_reg inv_idx
+    tkind = vec_get ch.inv_cmp inv_idx
+    tidx = vec_get ch.inv_rhs inv_idx
+    actual = __chk_target_count st tkind tidx
+    if actual == (vec_get st.regs ridx)
+      return 1
+    end
+    return 0
+  end
+  if ik == 7
+    # count_bound(target_idx, cmp, bound, target_kind)
+    tidx = vec_get ch.inv_reg inv_idx
+    cmp = vec_get ch.inv_cmp inv_idx
+    bnd = vec_get ch.inv_rhs inv_idx
+    tkind = vec_get ch.inv_d inv_idx
+    actual = __chk_target_count st tkind tidx
+    return __chk_eval_cmp cmp actual bnd
+  end
+
   # ik == 3: expression
   vec_clear slots
   op_st = vec_get ch.inv_op_start inv_idx
@@ -1567,7 +3360,7 @@ io __chk_eval_inv (ch:UltraChecker, inv_idx, regs, slots)
     elif k == 2
       val = vec_get slots a
     elif k == 3
-      val = vec_get regs a
+      val = vec_get st.regs a
     elif k == 6
       if (vec_get slots a) != 0
         val = vec_get slots b
@@ -1578,6 +3371,34 @@ io __chk_eval_inv (ch:UltraChecker, inv_idx, regs, slots)
       val = __chk_eval_un a (vec_get slots b)
     elif k == 8
       val = __chk_eval_bin a (vec_get slots b) (vec_get slots c)
+    elif k == 9
+      val = __chk_tbl_has ch st a (vec_get slots b)
+    elif k == 10
+      val = __chk_tbl_get ch st a (vec_get slots b) c
+    elif k == 13
+      val = vec_get st.tbl_len a
+    elif k == 14
+      val = __chk_rel_has ch st a b slots tmp_tup
+    elif k == 18
+      val = vec_get st.rel_len a
+    elif k == 19
+      val = vec_get st.q_len a
+    elif k == 20
+      eff_c = vec_get ch.q_cap a
+      if ch.max_cap < eff_c; eff_c = ch.max_cap; end
+      if (vec_get st.q_len a) >= eff_c; val = 1; else; val = 0; end
+    elif k == 22
+      if (vec_get st.q_len a) > 0
+        val = vec_get (vec_get st.q_data a) 0
+      else
+        val = 0
+      end
+    elif k == 24
+      vec_clear tmp_tup
+      for j in 0..c
+        vec_push tmp_tup (vec_get slots (vec_get ch.op_args (b + j)))
+      end
+      val = __chk_eval_fn ch a tmp_tup 0
     end
     vec_push slots val
     last_v = val
@@ -1589,39 +3410,81 @@ io __chk_eval_inv (ch:UltraChecker, inv_idx, regs, slots)
 
 # Static discharge check matching `is_statically_discharged` in Rust `modelcheck.rs`.
 io __chk_is_statically_discharged (ch:UltraChecker, inv_idx)
-  if (vec_get ch.inv_kind inv_idx) != 1
+  ik = vec_get ch.inv_kind inv_idx
+  if ik == 1
+    ridx = vec_get ch.inv_reg inv_idx
+    cmp = vec_get ch.inv_cmp inv_idx
+    k = vec_get ch.inv_rhs inv_idx
+    lo = vec_get ch.reg_lo ridx
+    hi = vec_get ch.reg_hi ridx
+    if cmp == 14 && lo >= k; return 1; end
+    if cmp == 13 && lo > k; return 1; end
+    if cmp == 12 && hi <= k; return 1; end
+    if cmp == 11 && hi < k; return 1; end
+    if cmp == 9 && lo == k && hi == k; return 1; end
+    if cmp == 10 && (k < lo || k > hi); return 1; end
     return 0
   end
-  ridx = vec_get ch.inv_reg inv_idx
-  cmp = vec_get ch.inv_cmp inv_idx
-  k = vec_get ch.inv_rhs inv_idx
-  lo = vec_get ch.reg_lo ridx
-  hi = vec_get ch.reg_hi ridx
-  if cmp == 14 && lo >= k; return 1; end
-  if cmp == 13 && lo > k; return 1; end
-  if cmp == 12 && hi <= k; return 1; end
-  if cmp == 11 && hi < k; return 1; end
-  if cmp == 9 && lo == k && hi == k; return 1; end
-  if cmp == 10 && (k < lo || k > hi); return 1; end
+  if ik == 7
+    tidx = vec_get ch.inv_reg inv_idx
+    cmp = vec_get ch.inv_cmp inv_idx
+    bnd = vec_get ch.inv_rhs inv_idx
+    tkind = vec_get ch.inv_d inv_idx
+    cap = 0
+    if tkind == 0; cap = vec_get ch.tbl_cap tidx;
+    elif tkind == 1; cap = vec_get ch.rel_cap tidx;
+    else; cap = vec_get ch.q_cap tidx; end
+    if cmp == 14 && 0 >= bnd; return 1; end
+    if cmp == 13 && 0 > bnd; return 1; end
+    if cmp == 12 && cap <= bnd; return 1; end
+    if cmp == 11 && cap < bnd; return 1; end
+    if cmp == 9 && cap == 0 && bnd == 0; return 1; end
+    if cmp == 10 && (bnd < 0 || bnd > cap); return 1; end
+    return 0
+  end
   return 0
 
-# ---- Exact Cone-of-Influence (COI) backward SSA slicing ----
+# ---- Exact Cone-of-Influence (COI) backward SSA slicing with column-level table masks ----
+# Flat slice vector layout (len = rc + tc + total_tcols + relc + qc):
+#   [0 .. rc)                          -> slice_regs
+#   [rc .. rc+tc)                      -> slice_tbls
+#   [rc+tc .. rc+tc+total_tcols)       -> slice_tcols (tbl_col_off[t] + c)
+#   [rc+tc+total_tcols .. +relc)       -> slice_rels
+#   [rc+tc+total_tcols+relc .. +qc)    -> slice_qs
+
+io __chk_slice_len (ch:UltraChecker)
+  return ch.reg_count + ch.tbl_count + ch.total_tcols + ch.rel_count + ch.q_count
 
 io __chk_tx_writes_slice (ch:UltraChecker, tx_idx, slice)
+  rc = ch.reg_count
+  off_t = rc
+  off_r = rc + ch.tbl_count + ch.total_tcols
+  off_q = off_r + ch.rel_count
   op_st = vec_get ch.tx_op_start tx_idx
   op_cnt = vec_get ch.tx_op_count tx_idx
   for i in 0..op_cnt
     idx = op_st + i
-    if (vec_get ch.op_kind idx) == 4
-      ridx = vec_get ch.op_a idx
-      if (vec_get slice ridx) != 0
-        return 1
-      end
+    k = vec_get ch.op_kind idx
+    a = vec_get ch.op_a idx
+    if k == 4
+      if (vec_get slice a) != 0; return 1; end
+    elif k == 11 || k == 12
+      if (vec_get slice (off_t + a)) != 0; return 1; end
+    elif k == 15 || k == 16 || k == 17
+      if (vec_get slice (off_r + a)) != 0; return 1; end
+    elif k == 21 || k == 23
+      if (vec_get slice (off_q + a)) != 0; return 1; end
     end
   end
   return 0
 
 io __chk_collect_tx_obs (ch:UltraChecker, tx_idx, slice, obs)
+  rc = ch.reg_count
+  off_t = rc
+  off_tc = rc + ch.tbl_count
+  off_r = off_tc + ch.total_tcols
+  off_q = off_r + ch.rel_count
+
   pcnt = vec_get ch.tx_param_count tx_idx
   op_st = vec_get ch.tx_op_start tx_idx
   op_cnt = vec_get ch.tx_op_count tx_idx
@@ -1631,13 +3494,14 @@ io __chk_collect_tx_obs (ch:UltraChecker, tx_idx, slice, obs)
     vec_push obs 0
   end
 
-  # Seed observable slots from guards and writes targeting `slice`
+  # Seed observable SSA slots from guards and writes targeting `slice`
   for i in 0..op_cnt
     idx = op_st + i
     k = vec_get ch.op_kind idx
     a = vec_get ch.op_a idx
     b = vec_get ch.op_b idx
     c = vec_get ch.op_c idx
+    d = vec_get ch.op_d idx
     if k == 5
       vec_set obs a 1
       if b > 0; vec_set obs (b - 1) 1; end
@@ -1645,6 +3509,45 @@ io __chk_collect_tx_obs (ch:UltraChecker, tx_idx, slice, obs)
       if (vec_get slice a) != 0
         vec_set obs b 1
         if c > 0; vec_set obs (c - 1) 1; end
+      end
+    elif k == 11
+      if (vec_get slice (off_t + a)) != 0
+        vec_set obs b 1
+        if d > 0; vec_set obs (d - 1) 1; end
+        ncols = vec_get ch.tbl_ncols a
+        coff = off_tc + (vec_get ch.tbl_col_off a)
+        for ci in 0..ncols
+          if (vec_get slice (coff + ci)) != 0
+            vec_set obs (vec_get ch.op_args (c + ci)) 1
+          end
+        end
+      end
+    elif k == 12
+      if (vec_get slice (off_t + a)) != 0
+        vec_set obs b 1
+        if c > 0; vec_set obs (c - 1) 1; end
+      end
+    elif k == 15 || k == 16
+      if (vec_get slice (off_r + a)) != 0
+        ar = vec_get ch.rel_arity a
+        for j in 0..ar
+          vec_set obs (vec_get ch.op_args (b + j)) 1
+        end
+        if c > 0; vec_set obs (c - 1) 1; end
+      end
+    elif k == 17
+      if (vec_get slice (off_r + a)) != 0
+        vec_set obs c 1
+        if d > 0; vec_set obs (d - 1) 1; end
+      end
+    elif k == 21
+      if (vec_get slice (off_q + a)) != 0
+        vec_set obs b 1
+        if c > 0; vec_set obs (c - 1) 1; end
+      end
+    elif k == 23
+      if (vec_get slice (off_q + a)) != 0
+        if b > 0; vec_set obs (b - 1) 1; end
       end
     end
   end
@@ -1671,9 +3574,75 @@ io __chk_collect_tx_obs (ch:UltraChecker, tx_idx, slice, obs)
         vec_set obs a 1
         vec_set obs b 1
         vec_set obs c 1
+      elif k == 24
+        for j in 0..c
+          vec_set obs (vec_get ch.op_args (b + j)) 1
+        end
       elif k == 3
         if (vec_get slice a) == 0
           vec_set slice a 1
+          changed = 1
+        end
+      elif k == 9
+        vec_set obs b 1
+        if (vec_get slice (off_t + a)) == 0
+          vec_set slice (off_t + a) 1
+          changed = 1
+        end
+      elif k == 10
+        vec_set obs b 1
+        if (vec_get slice (off_t + a)) == 0
+          vec_set slice (off_t + a) 1
+          changed = 1
+        end
+        cpos = off_tc + (vec_get ch.tbl_col_off a) + c
+        if (vec_get slice cpos) == 0
+          vec_set slice cpos 1
+          changed = 1
+        end
+      elif k == 13
+        if (vec_get slice (off_t + a)) == 0
+          vec_set slice (off_t + a) 1
+          changed = 1
+        end
+      elif k == 14
+        ar = vec_get ch.rel_arity a
+        for j in 0..ar
+          vec_set obs (vec_get ch.op_args (b + j)) 1
+        end
+        if (vec_get slice (off_r + a)) == 0
+          vec_set slice (off_r + a) 1
+          changed = 1
+        end
+      elif k == 18
+        if (vec_get slice (off_r + a)) == 0
+          vec_set slice (off_r + a) 1
+          changed = 1
+        end
+      elif k == 19 || k == 20 || k == 22 || k == 21 || k == 23
+        if (vec_get slice (off_q + a)) == 0
+          vec_set slice (off_q + a) 1
+          changed = 1
+        end
+      elif k == 11 || k == 12
+        vec_set obs b 1
+        if (vec_get slice (off_t + a)) == 0
+          vec_set slice (off_t + a) 1
+          changed = 1
+        end
+      elif k == 15 || k == 16
+        ar = vec_get ch.rel_arity a
+        for j in 0..ar
+          vec_set obs (vec_get ch.op_args (b + j)) 1
+        end
+        if (vec_get slice (off_r + a)) == 0
+          vec_set slice (off_r + a) 1
+          changed = 1
+        end
+      elif k == 17
+        vec_set obs c 1
+        if (vec_get slice (off_r + a)) == 0
+          vec_set slice (off_r + a) 1
           changed = 1
         end
       end
@@ -1683,10 +3652,17 @@ io __chk_collect_tx_obs (ch:UltraChecker, tx_idx, slice, obs)
   return changed
 
 io __chk_compute_coi (ch:UltraChecker, inv_idx, slice, active_txs, obs)
+  slen = __chk_slice_len ch
   vec_clear slice
-  for _r in 0..(ch.reg_count)
+  for _s in 0..slen
     vec_push slice 0
   end
+  rc = ch.reg_count
+  off_t = rc
+  off_tc = rc + ch.tbl_count
+  off_r = off_tc + ch.total_tcols
+  off_q = off_r + ch.rel_count
+
   # Seed slice from invariant
   ik = vec_get ch.inv_kind inv_idx
   if ik == 1
@@ -1694,13 +3670,48 @@ io __chk_compute_coi (ch:UltraChecker, inv_idx, slice, active_txs, obs)
   elif ik == 2
     vec_set slice (vec_get ch.inv_reg inv_idx) 1
     vec_set slice (vec_get ch.inv_rhs inv_idx) 1
+  elif ik == 4
+    vec_set slice (off_r + (vec_get ch.inv_reg inv_idx)) 1
+    vec_set slice (off_t + (vec_get ch.inv_rhs inv_idx)) 1
+  elif ik == 5
+    tid = vec_get ch.inv_reg inv_idx
+    tcol = vec_get ch.inv_cmp inv_idx
+    rid = vec_get ch.inv_d inv_idx
+    vec_set slice (off_t + tid) 1
+    vec_set slice (off_tc + (vec_get ch.tbl_col_off tid) + tcol) 1
+    vec_set slice (off_r + rid) 1
+  elif ik == 6
+    vec_set slice (vec_get ch.inv_reg inv_idx) 1
+    tk = vec_get ch.inv_cmp inv_idx
+    ti = vec_get ch.inv_rhs inv_idx
+    if tk == 0; vec_set slice (off_t + ti) 1;
+    elif tk == 1; vec_set slice (off_r + ti) 1;
+    else; vec_set slice (off_q + ti) 1; end
+  elif ik == 7
+    ti = vec_get ch.inv_reg inv_idx
+    tk = vec_get ch.inv_d inv_idx
+    if tk == 0; vec_set slice (off_t + ti) 1;
+    elif tk == 1; vec_set slice (off_r + ti) 1;
+    else; vec_set slice (off_q + ti) 1; end
   elif ik == 3
     op_st = vec_get ch.inv_op_start inv_idx
     op_cnt = vec_get ch.inv_op_count inv_idx
     for i in 0..op_cnt
       idx = op_st + i
-      if (vec_get ch.op_kind idx) == 3
-        vec_set slice (vec_get ch.op_a idx) 1
+      k = vec_get ch.op_kind idx
+      a = vec_get ch.op_a idx
+      c = vec_get ch.op_c idx
+      if k == 3
+        vec_set slice a 1
+      elif k == 9 || k == 13
+        vec_set slice (off_t + a) 1
+      elif k == 10
+        vec_set slice (off_t + a) 1
+        vec_set slice (off_tc + (vec_get ch.tbl_col_off a) + c) 1
+      elif k == 14 || k == 18
+        vec_set slice (off_r + a) 1
+      elif k == 19 || k == 20 || k == 22
+        vec_set slice (off_q + a) 1
       end
     end
   end
@@ -1728,7 +3739,7 @@ io __chk_compute_coi (ch:UltraChecker, inv_idx, slice, active_txs, obs)
   end
   return 0
 
-# ---- Parameter combo enumeration ----
+# ---- Overflow-safe Parameter Combo Enumeration ----
 
 io __chk_build_combos (ch:UltraChecker, arg_pool, tx_cstart, tx_ccount)
   vec_clear arg_pool
@@ -1738,6 +3749,7 @@ io __chk_build_combos (ch:UltraChecker, arg_pool, tx_cstart, tx_ccount)
   nxt = vec_new 64
   max_dom = ch.max_param_domain
   if max_dom < 1; max_dom = 1; end
+  dom_delta = max_dom - 1
 
   for t in 0..(ch.tx_count)
     pstart = vec_get ch.tx_param_start t
@@ -1753,26 +3765,32 @@ io __chk_build_combos (ch:UltraChecker, arg_pool, tx_cstart, tx_ccount)
       lo = vec_get ch.param_lo (pstart + p)
       hi_decl = vec_get ch.param_hi (pstart + p)
       hi = hi_decl
-      if hi_decl - lo > max_dom - 1
-        hi = lo + (max_dom - 1)
+      # Overflow-safe min(hi_decl, lo.saturating_add(max_dom - 1))
+      if lo <= 9223372036854775807 - dom_delta
+        lim = lo + dom_delta
+        if lim < hi
+          hi = lim
+        end
       end
       vec_clear nxt
       nxt_cnt = 0
       ci = 0
       while ci < cur_cnt && nxt_cnt < 256
         v = lo
-        while v <= hi && nxt_cnt < 256
+        while nxt_cnt < 256
           base = ci * p
           for j in 0..p
             vec_push nxt (vec_get cur (base + j))
           end
           vec_push nxt v
           nxt_cnt += 1
+          if v == hi
+            break
+          end
           v += 1
         end
         ci += 1
       end
-      # Copy nxt -> cur
       vec_clear cur
       nlen = vec_len nxt
       for k in 0..nlen
@@ -1840,21 +3858,6 @@ io __chk_build_trace (ch:UltraChecker, bfs_parent, bfs_tx, bfs_args, cur_node, l
   end
   return 0
 
-io __chk_pack_state (regs, reg_count, key_buf:bytes)
-  kp = bytes_ptr key_buf
-  for r in 0..reg_count
-    ptr_write_i64 kp (r * 8) (vec_get regs r)
-  end
-  return 0
-
-io __chk_project_state (regs, init_regs, slice, reg_count)
-  for r in 0..reg_count
-    if (vec_get slice r) == 0
-      vec_set regs r (vec_get init_regs r)
-    end
-  end
-  return 0
-
 # ---- Exhaustive BFS Model Checker ----
 
 # Public API: Run exhaustive BFS up to `max_states` per COI slice.
@@ -1881,15 +3884,17 @@ io checker_run (ch:UltraChecker, max_states)
   end
 
   rc = ch.reg_count
+  slen = __chk_slice_len ch
   slots = vec_new 64
-  init_regs = vec_new (rc + 1)
-  for r in 0..rc
-    vec_push init_regs (vec_get ch.reg_init r)
-  end
+  tmp_tup = vec_new 8
+  init_st:ChkState = __chk_state_new ch
+  cur_st:ChkState = __chk_state_new ch
+  nxt_st:ChkState = __chk_state_new ch
+  init_regs = init_st.regs
 
   # 1. Check ALL invariants on initial state
   for iv in 0..(ch.inv_count)
-    if (__chk_eval_inv ch iv init_regs slots) == 0
+    if (__chk_eval_inv ch iv init_st slots tmp_tup) == 0
       ch.status = 0
       ch.states = 1
       ch.exhaustive = 0
@@ -1902,19 +3907,14 @@ io checker_run (ch:UltraChecker, max_states)
   end
 
   # 2. Precompute bounded parameter combos per tx
-  arg_pool = vec_new 64
+  arg_pool = vec_new 128
   tx_cstart = vec_new (ch.tx_count + 1)
   tx_ccount = vec_new (ch.tx_count + 1)
   __chk_build_combos ch arg_pool tx_cstart tx_ccount
 
   # 3. Compute COI groups (merging invariants with identical (slice, active_txs))
-  # Group storage:
-  #   grp_slices: flat vec of `rc` flags per group
-  #   grp_tx_st / grp_tx_cnt / grp_tx_pool: active tx indices per group
-  #   grp_inv_st / grp_inv_cnt: wait—invs can be appended to existing groups, so store
-  #   `inv_group[iv]` = group_id (or -1 if statically discharged)!
   grp_count = 0
-  grp_slices = vec_new 64
+  grp_slices = vec_new 128
   grp_tx_pool = vec_new 64
   grp_tx_st = vec_new 16
   grp_tx_cnt = vec_new 16
@@ -1923,7 +3923,7 @@ io checker_run (ch:UltraChecker, max_states)
     vec_push inv_group -1
   end
 
-  tmp_slice = vec_new (rc + 1)
+  tmp_slice = vec_new (slen + 1)
   tmp_txs = vec_new (ch.tx_count + 1)
   tmp_obs = vec_new 64
   covered_tx = vec_new (ch.tx_count + 1)
@@ -1937,13 +3937,12 @@ io checker_run (ch:UltraChecker, max_states)
     end
     __chk_compute_coi ch iv tmp_slice tmp_txs tmp_obs
     nt = vec_len tmp_txs
-    # Search existing groups for identical (slice, active_txs)
     found_g = -1
     for g in 0..grp_count
       same = 1
-      sbase = g * rc
-      for r in 0..rc
-        if (vec_get grp_slices (sbase + r)) != (vec_get tmp_slice r)
+      sbase = g * slen
+      for s in 0..slen
+        if (vec_get grp_slices (sbase + s)) != (vec_get tmp_slice s)
           same = 0
           break
         end
@@ -1971,8 +3970,8 @@ io checker_run (ch:UltraChecker, max_states)
     else
       found_g = grp_count
       grp_count += 1
-      for r in 0..rc
-        vec_push grp_slices (vec_get tmp_slice r)
+      for s in 0..slen
+        vec_push grp_slices (vec_get tmp_slice s)
       end
       vec_push grp_tx_st (vec_len grp_tx_pool)
       vec_push grp_tx_cnt nt
@@ -1985,25 +3984,14 @@ io checker_run (ch:UltraChecker, max_states)
     end
   end
 
-  # Reusable key buffer (rc * 8 bytes, or 1 byte if rc == 0)
-  key_len = rc * 8
-  if key_len == 0; key_len = 1; end
-  key_buf = bytes_new (key_len + 8)
-  for _kb in 0..key_len
-    bytes_push_u8 key_buf 0
-  end
-
+  # Reusable BFS containers
   visited = map_new
-  state_pool = vec_new 256
-  bfs_parent = vec_new 64
-  bfs_tx = vec_new 64
-  bfs_args = vec_new 64
-  cur_regs = vec_new (rc + 1)
-  next_regs = vec_new (rc + 1)
-  for _r in 0..rc
-    vec_push cur_regs 0
-    vec_push next_regs 0
-  end
+  state_pool = vec_new 512
+  state_off = vec_new 128
+  key_buf = bytes_new 128
+  bfs_parent = vec_new 128
+  bfs_tx = vec_new 128
+  bfs_args = vec_new 128
   grp_invs = vec_new (ch.inv_count + 1)
 
   total_states = 0
@@ -2018,10 +4006,10 @@ io checker_run (ch:UltraChecker, max_states)
       continue
     end
     tbase = vec_get grp_tx_st g
-    sbase = g * rc
+    sbase = g * slen
     vec_clear tmp_slice
-    for r in 0..rc
-      vec_push tmp_slice (vec_get grp_slices (sbase + r))
+    for s in 0..slen
+      vec_push tmp_slice (vec_get grp_slices (sbase + s))
     end
     vec_clear grp_invs
     for iv in 0..(ch.inv_count)
@@ -2033,18 +4021,18 @@ io checker_run (ch:UltraChecker, max_states)
 
     map_clear visited
     vec_clear state_pool
+    vec_clear state_off
     vec_clear bfs_parent
     vec_clear bfs_tx
     vec_clear bfs_args
 
     # Push projected initial state
-    for r in 0..rc
-      v = vec_get init_regs r
-      vec_set cur_regs r v
-      vec_push state_pool v
-    end
-    __chk_pack_state cur_regs rc key_buf
-    map_set_i64 visited (bytes_ptr key_buf) key_len 1
+    __chk_state_copy ch cur_st init_st
+    __chk_state_project ch cur_st init_regs tmp_slice
+    klen = __chk_state_pack_key ch cur_st key_buf
+    map_set_i64 visited (bytes_ptr key_buf) klen 1
+    vec_push state_off (vec_len state_pool)
+    __chk_state_serialize ch cur_st state_pool
     vec_push bfs_parent -1
     vec_push bfs_tx 0
     vec_push bfs_args 0
@@ -2054,10 +4042,7 @@ io checker_run (ch:UltraChecker, max_states)
     exh = 1
 
     while q_head < (vec_len bfs_parent) && exh != 0
-      st_off = q_head * rc
-      for r in 0..rc
-        vec_set cur_regs r (vec_get state_pool (st_off + r))
-      end
+      __chk_state_deserialize ch state_pool (vec_get state_off q_head) cur_st
 
       for ti_i in 0..nt
         if exh == 0; break; end
@@ -2067,15 +4052,12 @@ io checker_run (ch:UltraChecker, max_states)
         pcnt = vec_get ch.tx_param_count tx_idx
 
         for ai in 0..ccnt
-          for r in 0..rc
-            vec_set next_regs r (vec_get cur_regs r)
-          end
+          __chk_state_copy ch nxt_st cur_st
           aoff = cbase + ai * pcnt
-          res = __chk_exec_tx ch tx_idx arg_pool aoff next_regs slots
+          res = __chk_exec_tx ch tx_idx arg_pool aoff nxt_st slots tmp_tup
           total_trans += 1
 
           if res < 0
-            # reg_range_safety violation!
             ch.status = 0
             ch.states = total_states + vis_cnt
             ch.transitions = total_trans
@@ -2088,12 +4070,12 @@ io checker_run (ch:UltraChecker, max_states)
             continue
           end
 
-          __chk_project_state next_regs init_regs tmp_slice rc
+          __chk_state_project ch nxt_st init_regs tmp_slice
 
           # Check all invariants in this COI group
           for gi in 0..n_ginvs
             iv = vec_get grp_invs gi
-            if (__chk_eval_inv ch iv next_regs slots) == 0
+            if (__chk_eval_inv ch iv nxt_st slots tmp_tup) == 0
               ch.status = 0
               ch.states = total_states + vis_cnt
               ch.transitions = total_trans
@@ -2106,17 +4088,16 @@ io checker_run (ch:UltraChecker, max_states)
             end
           end
 
-          __chk_pack_state next_regs rc key_buf
-          if (map_has visited (bytes_ptr key_buf) key_len) == 0
-            map_set_i64 visited (bytes_ptr key_buf) key_len 1
+          klen = __chk_state_pack_key ch nxt_st key_buf
+          if (map_has visited (bytes_ptr key_buf) klen) == 0
+            map_set_i64 visited (bytes_ptr key_buf) klen 1
             vis_cnt += 1
             if vis_cnt >= max_states
               exh = 0
               break
             end
-            for r in 0..rc
-              vec_push state_pool (vec_get next_regs r)
-            end
+            vec_push state_off (vec_len state_pool)
+            __chk_state_serialize ch nxt_st state_pool
             vec_push bfs_parent q_head
             vec_push bfs_tx tx_idx
             vec_push bfs_args ai
@@ -2141,10 +4122,8 @@ io checker_run (ch:UltraChecker, max_states)
     cbase = vec_get tx_cstart tx_idx
     pcnt = vec_get ch.tx_param_count tx_idx
     for ai in 0..ccnt
-      for r in 0..rc
-        vec_set next_regs r (vec_get init_regs r)
-      end
-      res = __chk_exec_tx ch tx_idx arg_pool (cbase + ai * pcnt) next_regs slots
+      __chk_state_copy ch nxt_st init_st
+      res = __chk_exec_tx ch tx_idx arg_pool (cbase + ai * pcnt) nxt_st slots tmp_tup
       total_trans += 1
       if res < 0
         ch.status = 0
@@ -2180,6 +4159,16 @@ io checker_set_param_domain (ch:UltraChecker, max_domain)
   ch.max_param_domain = max_domain
   return 0
 
+io checker_set_max_cap (ch:UltraChecker, cap)
+  if ch == 0
+    return -1
+  end
+  if cap < 1
+    cap = 1
+  end
+  ch.max_cap = cap
+  return 0
+
 io checker_ok (ch:UltraChecker)
   if ch == 0
     return -1
@@ -2203,6 +4192,18 @@ io checker_transitions (ch:UltraChecker)
 io checker_reg_count (ch:UltraChecker)
   if ch == 0; return 0; end
   return ch.reg_count
+
+io checker_tbl_count (ch:UltraChecker)
+  if ch == 0; return 0; end
+  return ch.tbl_count
+
+io checker_rel_count (ch:UltraChecker)
+  if ch == 0; return 0; end
+  return ch.rel_count
+
+io checker_q_count (ch:UltraChecker)
+  if ch == 0; return 0; end
+  return ch.q_count
 
 io checker_tx_count (ch:UltraChecker)
   if ch == 0; return 0; end
@@ -2425,6 +4426,9 @@ test checker_ignores_non_schema_blocks
   bytes_push spec "tx DONE ()\n"
   bytes_push spec "guard phase == 1; phase = 2\n"
   bytes_push spec "io helper (x)\n"
+  bytes_push spec "  if x > 0\n"
+  bytes_push spec "    tx = x + 1\n"
+  bytes_push spec "  end\n"
   bytes_push spec "  return x + 1\n"
   bytes_push spec "test dummy\n"
   bytes_push spec "  assert_eq 1 1\n"
@@ -2476,4 +4480,132 @@ test checker_reg_range_safety_and_init_violation
   assert_eq (checker_run ch3 4096) -1
   eb = bytes_new 128
   assert ((checker_err ch3 eb) > 0)
+end
+
+test checker_table_rel_valid_and_counterexample
+  # 1. Valid relational protocol: clients + channels + members with no_dangling & col_implies_no_rel & count_eq
+  #    Notice: tx declarations appear BEFORE `state` to verify two-pass multi-file order independence!
+  ok_spec = bytes_new 1024
+  bytes_push ok_spec "tx ADD_CLIENT (cid:1..4)\n"
+  bytes_push ok_spec "  has = tbl_has clients cid\n"
+  bytes_push ok_spec "  nhas = not has\n"
+  bytes_push ok_spec "  guard nhas\n"
+  bytes_push ok_spec "  tbl_put clients cid 0 0\n"
+  bytes_push ok_spec "  cc = tbl_count clients\n"
+  bytes_push ok_spec "  reg_set ccount cc\n"
+  bytes_push ok_spec "tx AUTH_CLIENT (cid:1..4)\n"
+  bytes_push ok_spec "  has = tbl_has clients cid\n"
+  bytes_push ok_spec "  guard has\n"
+  bytes_push ok_spec "  tbl_set clients cid authed 1\n"
+  bytes_push ok_spec "tx JOIN (cid:1..4, rid:1..4)\n"
+  bytes_push ok_spec "  has = tbl_has clients cid\n"
+  bytes_push ok_spec "  guard has\n"
+  bytes_push ok_spec "  au = tbl_get clients cid authed\n"
+  bytes_push ok_spec "  guard au\n"
+  bytes_push ok_spec "  rel_add members cid rid\n"
+  bytes_push ok_spec "tx DROP (cid:1..4)\n"
+  bytes_push ok_spec "  rel_del_where members 0 cid\n"
+  bytes_push ok_spec "  tbl_del clients cid\n"
+  bytes_push ok_spec "  cc = tbl_count clients\n"
+  bytes_push ok_spec "  reg_set ccount cc\n"
+  bytes_push ok_spec "state MiniChat\n"
+  bytes_push ok_spec "reg ccount 0..16 0\n"
+  bytes_push ok_spec "tbl clients cap 16 (authed, noise)\n"
+  bytes_push ok_spec "rel members cap 32 arity 2\n"
+  bytes_push ok_spec "inv c_cap count_bound tbl clients <= 16\n"
+  bytes_push ok_spec "inv c_sync count_eq tbl clients ccount\n"
+  bytes_push ok_spec "inv no_ghost no_dangling members 0 clients\n"
+  bytes_push ok_spec "inv authed_only col_implies_no_rel clients authed 0 members 0\n"
+
+  ch1 = checker_parse (bytes_ptr ok_spec) (bytes_len ok_spec)
+  assert_eq (checker_tbl_count ch1) 1
+  assert_eq (checker_rel_count ch1) 1
+  assert_eq (checker_run ch1 4096) 1
+  assert_eq (checker_ok ch1) 1
+  assert_eq (checker_exhaustive ch1) 1
+  assert ((checker_states ch1) > 4)
+
+  # 2. Buggy relational protocol: DROP forgets `rel_del_where` -> `no_dangling` counterexample!
+  bug1 = bytes_new 1024
+  bytes_push bug1 "state BuggyGhost\n"
+  bytes_push bug1 "tbl clients cap 16 (authed)\n"
+  bytes_push bug1 "rel members cap 32 arity 2\n"
+  bytes_push bug1 "inv no_ghost no_dangling members 0 clients\n"
+  bytes_push bug1 "tx ADD (cid:1..2)\n"
+  bytes_push bug1 "  tbl_put clients cid 1\n"
+  bytes_push bug1 "tx JOIN (cid:1..2, rid:1..2)\n"
+  bytes_push bug1 "  has = tbl_has clients cid\n"
+  bytes_push bug1 "  guard has\n"
+  bytes_push bug1 "  rel_add members cid rid\n"
+  bytes_push bug1 "tx DROP_BUG (cid:1..2)\n"
+  bytes_push bug1 "  tbl_del clients cid\n"
+
+  ch2 = checker_parse (bytes_ptr bug1) (bytes_len bug1)
+  assert_eq (checker_run ch2 4096) 0
+  assert_eq (checker_ok ch2) 0
+  vb = bytes_new 64
+  tb = bytes_new 128
+  checker_violated_inv ch2 vb
+  checker_trace ch2 tb
+  assert (str_eq (bytes_ptr vb) (bytes_len vb) "no_ghost")
+  assert (str_eq (bytes_ptr tb) (bytes_len tb) "init -> ADD(1) -> JOIN(1,1) -> DROP_BUG(1)")
+
+  # 3. Buggy `col_implies_no_rel`: unauthenticated client joins channel!
+  bug2 = bytes_new 1024
+  bytes_push bug2 "state BuggyAuthRel\n"
+  bytes_push bug2 "tbl clients cap 16 (authed)\n"
+  bytes_push bug2 "rel members cap 32 arity 2\n"
+  bytes_push bug2 "inv authed_only col_implies_no_rel clients authed 0 members 0\n"
+  bytes_push bug2 "tx ADD (cid:1..2)\n"
+  bytes_push bug2 "  tbl_put clients cid 0\n"
+  bytes_push bug2 "tx JOIN_NO_AUTH (cid:1..2, rid:1..2)\n"
+  bytes_push bug2 "  has = tbl_has clients cid\n"
+  bytes_push bug2 "  guard has\n"
+  bytes_push bug2 "  rel_add members cid rid\n"
+
+  ch3 = checker_parse (bytes_ptr bug2) (bytes_len bug2)
+  assert_eq (checker_run ch3 4096) 0
+  assert_eq (checker_ok ch3) 0
+  checker_violated_inv ch3 vb
+  checker_trace ch3 tb
+  assert (str_eq (bytes_ptr vb) (bytes_len vb) "authed_only")
+  assert (str_eq (bytes_ptr tb) (bytes_len tb) "init -> ADD(1) -> JOIN_NO_AUTH(1,1)")
+end
+
+test checker_pure_fn_and_queue_invariants
+  spec = bytes_new 1024
+  bytes_push spec "fn clamp_step (x:i64) -> i64\n"
+  bytes_push spec "  n = add x 1\n"
+  bytes_push spec "  min n 3\n"
+  bytes_push spec "state QDemo\n"
+  bytes_push spec "reg sz 0..4 0\n"
+  bytes_push spec "reg step 0..3 0\n"
+  bytes_push spec "queue jobs cap 4\n"
+  bytes_push spec "inv sz_sync count_eq queue jobs sz\n"
+  bytes_push spec "inv step_ok expr step <= 3\n"
+  bytes_push spec "tx ENQ (v:1..2)\n"
+  bytes_push spec "  full = q_full jobs\n"
+  bytes_push spec "  ok = not full\n"
+  bytes_push spec "  guard ok\n"
+  bytes_push spec "  q_push jobs v\n"
+  bytes_push spec "  l = q_len jobs\n"
+  bytes_push spec "  reg_set sz l\n"
+  bytes_push spec "tx DEQ ()\n"
+  bytes_push spec "  l0 = q_len jobs\n"
+  bytes_push spec "  has = gt l0 0\n"
+  bytes_push spec "  guard has\n"
+  bytes_push spec "  q_pop jobs\n"
+  bytes_push spec "  l = q_len jobs\n"
+  bytes_push spec "  reg_set sz l\n"
+  bytes_push spec "tx TICK ()\n"
+  bytes_push spec "  s = reg_get step\n"
+  bytes_push spec "  ns = call clamp_step s\n"
+  bytes_push spec "  reg_set step ns\n"
+
+  ch = checker_parse (bytes_ptr spec) (bytes_len spec)
+  assert_eq (checker_q_count ch) 1
+  assert_eq (checker_run ch 4096) 1
+  assert_eq (checker_ok ch) 1
+  assert_eq (checker_exhaustive ch) 1
+  assert ((checker_states ch) > 0)
 end

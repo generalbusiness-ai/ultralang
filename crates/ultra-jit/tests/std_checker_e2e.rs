@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use ultra_check::{ModelCheckConfig, check_module, model_check};
 use ultra_jit::{IoHostVtable, NativeEffectfulIoFn, NativeIoFn, UltraJit};
@@ -220,6 +221,8 @@ struct UltraCheckOutcome {
     ok: i64,
     states: usize,
     exhaustive: bool,
+    txs: usize,
+    invs: usize,
     violated_inv: String,
     trace: String,
     summary: String,
@@ -294,6 +297,8 @@ impl CompiledChecker {
         let ok = self.call("checker_ok", &[ch]);
         let states = self.call("checker_states", &[ch]) as usize;
         let exhaustive = self.call("checker_exhaustive", &[ch]) != 0;
+        let txs = self.call("checker_tx_count", &[ch]) as usize;
+        let invs = self.call("checker_inv_count", &[ch]) as usize;
         let elapsed_us = t0.elapsed().as_micros() as u64;
 
         let violated_inv = self.read_str("__e2e_get_viol", ch);
@@ -304,6 +309,8 @@ impl CompiledChecker {
             ok,
             states,
             exhaustive,
+            txs,
+            invs,
             violated_inv,
             trace,
             summary,
@@ -503,4 +510,272 @@ c = c + 1
     assert!(!rust_proof4.exhaustive);
     assert!(!ultra_res4.exhaustive);
     assert_eq!(ultra_res4.summary, "OK states:5 exhaustive:false");
+}
+
+fn examples_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("examples")
+}
+
+fn concat_example_dir(dir: &Path) -> String {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ultra"))
+        .collect();
+    files.sort();
+    let mut merged = String::new();
+    for f in files {
+        let src = std::fs::read_to_string(&f)
+            .unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
+        merged.push_str(&src);
+        merged.push('\n');
+    }
+    merged
+}
+
+#[test]
+fn std_checker_full_34_corpus_parity_with_rust_ultra_check() {
+    let mut checker = CompiledChecker::compile();
+    let cfg = ModelCheckConfig::default();
+
+    let root = examples_root();
+    let mut app_dirs: Vec<PathBuf> = std::fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("read_dir {}: {e}", root.display()))
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("schema.ultra").is_file())
+        .collect();
+    app_dirs.sort();
+
+    assert_eq!(
+        app_dirs.len(),
+        34,
+        "expected all 34 examples/*/ apps with schema.ultra, found {}",
+        app_dirs.len()
+    );
+
+    let mut total_states = 0usize;
+    let mut total_rust_us = 0u64;
+    let mut total_ultra_us = 0u64;
+    let mut total_schema_states = 0usize;
+
+    eprintln!(
+        "\n{:<16} | {:>3} {:>4} | {:>6} ({:>6}us) | {:>6} ({:>6}us) | status",
+        "example", "txs", "invs", "rust", "rust_t", "ultra", "ultr_t"
+    );
+    eprintln!("{}", "-".repeat(86));
+
+    for dir in &app_dirs {
+        let app_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf8 app dir name");
+
+        // 1. Full multi-file directory check (matches `ultra check examples/<app>`)
+        let (rust_mod, _) = ultra_ir::load_module_path(dir)
+            .unwrap_or_else(|e| panic!("Rust load_module_path failed on {app_name}: {e}"));
+        let rust_checked = check_module(rust_mod)
+            .unwrap_or_else(|e| panic!("Rust check_module failed on {app_name}: {e}"));
+        let rust_t0 = Instant::now();
+        let rust_proof = model_check(&rust_checked, cfg)
+            .unwrap_or_else(|e| panic!("Rust model_check failed on {app_name}: {e:?}"));
+        let rust_us = rust_t0.elapsed().as_micros() as u64;
+
+        let merged_src = concat_example_dir(dir);
+        let ultra_res = checker.check_spec(&merged_src, cfg.max_states);
+
+        eprintln!(
+            "{:<16} | {:>3} {:>4} | {:>6} ({:>6}us) | {:>6} ({:>6}us) | {}",
+            app_name,
+            rust_checked.module.txs.len(),
+            rust_checked.module.invs.len(),
+            rust_proof.states_explored,
+            rust_us,
+            ultra_res.states,
+            ultra_res.elapsed_us,
+            ultra_res.summary
+        );
+
+        assert_eq!(
+            ultra_res.ok, 1,
+            "std/checker.ultra failed on full project `{app_name}`: {}",
+            ultra_res.summary
+        );
+        assert_eq!(
+            ultra_res.txs,
+            rust_checked.module.txs.len(),
+            "TX COUNT MISMATCH on `{app_name}`: ultra={} vs rust={}",
+            ultra_res.txs,
+            rust_checked.module.txs.len()
+        );
+        assert_eq!(
+            ultra_res.invs,
+            rust_checked.module.invs.len(),
+            "INV COUNT MISMATCH on `{app_name}`: ultra={} vs rust={}",
+            ultra_res.invs,
+            rust_checked.module.invs.len()
+        );
+        assert_eq!(
+            ultra_res.states, rust_proof.states_explored,
+            "STATE COUNT MISMATCH on `{app_name}`: std/checker={} vs rust={}",
+            ultra_res.states, rust_proof.states_explored
+        );
+        assert_eq!(
+            ultra_res.exhaustive, rust_proof.exhaustive,
+            "EXHAUSTIVE MISMATCH on `{app_name}`: std/checker={} vs rust={}",
+            ultra_res.exhaustive, rust_proof.exhaustive
+        );
+        assert!(
+            ultra_res.exhaustive,
+            "expected exhaustive:true on `{app_name}`, got {}",
+            ultra_res.summary
+        );
+
+        total_states += ultra_res.states;
+        total_rust_us += rust_us;
+        total_ultra_us += ultra_res.elapsed_us;
+
+        // 2. Standalone `schema.ultra` check parity
+        let schema_path = dir.join("schema.ultra");
+        let schema_src = std::fs::read_to_string(&schema_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", schema_path.display()));
+        let sch_mod = ultra_ir::parse_module(&schema_src)
+            .unwrap_or_else(|e| panic!("Rust parse failed on {app_name}/schema.ultra: {e}"));
+        let sch_checked = check_module(sch_mod)
+            .unwrap_or_else(|e| panic!("Rust check failed on {app_name}/schema.ultra: {e}"));
+        let sch_proof = model_check(&sch_checked, cfg)
+            .unwrap_or_else(|e| panic!("Rust model_check failed on {app_name}/schema.ultra: {e:?}"));
+        let sch_ultra = checker.check_spec(&schema_src, cfg.max_states);
+
+        assert_eq!(
+            sch_ultra.ok, 1,
+            "std/checker.ultra failed on `{app_name}/schema.ultra`: {}",
+            sch_ultra.summary
+        );
+        assert_eq!(
+            sch_ultra.states, sch_proof.states_explored,
+            "SCHEMA STATE MISMATCH on `{app_name}/schema.ultra`: ultra={} vs rust={}",
+            sch_ultra.states, sch_proof.states_explored
+        );
+        assert_eq!(sch_ultra.exhaustive, sch_proof.exhaustive);
+        assert!(sch_ultra.exhaustive);
+        total_schema_states += sch_ultra.states;
+    }
+
+    eprintln!("{}", "-".repeat(86));
+    eprintln!(
+        "TOTAL (34/34)    |          | {:>6} ({:>6}us) | {:>6} ({:>6}us) | schema_only_states={}",
+        total_states, total_rust_us, total_states, total_ultra_us, total_schema_states
+    );
+}
+
+#[test]
+fn std_checker_table_rel_counterexample_parity() {
+    let mut checker = CompiledChecker::compile();
+    let cfg = ModelCheckConfig::default();
+
+    // Case 1: Orphan relation (`no_dangling` violation when DROP omits `rel_del_where`)
+    let buggy_orphan = r#"
+state BuggyIrc
+tbl clients cap 16 (reg_done)
+tbl channels cap 16 (active)
+rel members cap 64 arity 2
+
+inv no_ghost_member no_dangling members 0 clients
+inv no_ghost_chan no_dangling members 1 channels
+
+tx CONNECT (cid:1..2)
+  has = tbl_has clients cid
+  nhas = not has
+  guard nhas
+  tbl_put clients cid 1
+
+tx MKCHAN (chid:1..2)
+  has = tbl_has channels chid
+  nhas = not has
+  guard nhas
+  tbl_put channels chid 1
+
+tx JOIN (cid:1..2, chid:1..2)
+  hc = tbl_has clients cid
+  guard hc
+  hch = tbl_has channels chid
+  guard hch
+  rel_add members cid chid
+
+tx DROP_BUG (cid:1..2)
+  tbl_del clients cid
+"#;
+    let r1 = check_module(ultra_ir::parse_module(buggy_orphan).expect("parse orphan")).expect("chk");
+    let r1_err = model_check(&r1, cfg).expect_err("Rust must catch no_dangling");
+    let u1 = checker.check_spec(buggy_orphan, cfg.max_states);
+
+    assert_eq!(r1_err.invariant, "no_ghost_member");
+    assert_eq!(u1.ok, 0);
+    assert_eq!(u1.violated_inv, r1_err.invariant);
+    assert_eq!(
+        u1.trace,
+        "init -> CONNECT(1) -> MKCHAN(1) -> JOIN(1,1) -> DROP_BUG(1)"
+    );
+    let r1_names: Vec<&str> = r1_err.trace.iter().map(|s| s.tx.as_str()).collect();
+    assert_eq!(r1_names, vec!["CONNECT", "MKCHAN", "JOIN", "DROP_BUG"]);
+
+    // Case 2: `col_implies_no_rel` violation (unregistered client allowed to join!)
+    let buggy_col_rel = r#"
+state BuggyAuthJoin
+tbl clients cap 16 (reg_done)
+rel members cap 64 arity 2
+
+inv no_ghost no_dangling members 0 clients
+inv unreg_no_channels col_implies_no_rel clients reg_done 0 members 0
+
+tx CONNECT (cid:1..2)
+  has = tbl_has clients cid
+  nhas = not has
+  guard nhas
+  tbl_put clients cid 0
+
+tx JOIN_UNAUTH_BUG (cid:1..2, chid:1..2)
+  hc = tbl_has clients cid
+  guard hc
+  rel_add members cid chid
+"#;
+    let r2 =
+        check_module(ultra_ir::parse_module(buggy_col_rel).expect("parse col_rel")).expect("chk2");
+    let r2_err = model_check(&r2, cfg).expect_err("Rust must catch col_implies_no_rel");
+    let u2 = checker.check_spec(buggy_col_rel, cfg.max_states);
+
+    assert_eq!(r2_err.invariant, "unreg_no_channels");
+    assert_eq!(u2.ok, 0);
+    assert_eq!(u2.violated_inv, r2_err.invariant);
+    assert_eq!(u2.trace, "init -> CONNECT(1) -> JOIN_UNAUTH_BUG(1,1)");
+    let r2_names: Vec<&str> = r2_err.trace.iter().map(|s| s.tx.as_str()).collect();
+    assert_eq!(r2_names, vec!["CONNECT", "JOIN_UNAUTH_BUG"]);
+
+    // Case 3: `count_eq` desync (tbl_put without updating item_count register!)
+    let buggy_count_eq = r#"
+state BuggyCountSync
+reg item_count 0..16 0
+tbl items cap 16 (val)
+
+inv item_sync count_eq tbl items item_count
+
+tx PUT_FORGOT_COUNT (id:0..3, v:0..1)
+  tbl_put items id v
+"#;
+    let r3 = check_module(ultra_ir::parse_module(buggy_count_eq).expect("parse count_eq"))
+        .expect("chk3");
+    let r3_err = model_check(&r3, cfg).expect_err("Rust must catch count_eq desync");
+    let u3 = checker.check_spec(buggy_count_eq, cfg.max_states);
+
+    assert_eq!(r3_err.invariant, "item_sync");
+    assert_eq!(u3.ok, 0);
+    assert_eq!(u3.violated_inv, r3_err.invariant);
+    assert_eq!(u3.trace, "init -> PUT_FORGOT_COUNT(0,0)");
+    assert_eq!(r3_err.trace.len(), 1);
+    assert_eq!(r3_err.trace[0].tx, "PUT_FORGOT_COUNT");
+    assert_eq!(r3_err.trace[0].args, vec![0, 0]);
 }

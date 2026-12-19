@@ -1345,3 +1345,340 @@ fn stage2_zero_cc_native_arm64_std_blake3_bit_for_bit_parity() {
 
     let _ = std::fs::remove_file(&exe);
 }
+
+#[test]
+fn stage2_zero_cc_native_arm64_ultramap_and_raw_macos_syscalls() {
+    let pid = std::process::id();
+    let probe_dir = std::env::temp_dir().join(format!("ultra_nat_os_{pid}"));
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    std::fs::create_dir_all(&probe_dir).expect("create probe dir");
+    let dir_s = probe_dir.to_str().expect("utf8 dir");
+    let file_s = format!("{dir_s}/hello.txt");
+
+    let prog_src = format!(
+        r#"io main ()
+  # 1. Pure-ARM64 UltraMap stress: 120 keys (multiple 2x rehashes), string+i64 values, add, del+tombstones, clear
+  m = map_new
+  k = bytes_new 32
+  for i in 0..120
+    bytes_clear k
+    bytes_push k "key_"
+    bytes_push_i64 k i
+    map_set_i64 m (bytes_ptr k) (bytes_len k) (i * 7 + 3)
+  end
+  assert_eq (map_len m) 120
+  for i in 0..120
+    bytes_clear k
+    bytes_push k "key_"
+    bytes_push_i64 k i
+    assert_eq (map_has m (bytes_ptr k) (bytes_len k)) 1
+    assert_eq (map_get_i64 m (bytes_ptr k) (bytes_len k) -1) (i * 7 + 3)
+  end
+  assert_eq (map_has m "missing" 7) 0
+  assert_eq (map_get_i64 m "missing" 7 -99) -99
+  assert_eq (map_add_i64 m "key_10" 6 100) 173
+  assert_eq (map_add_i64 m "fresh" 5 42) 42
+  assert_eq (map_len m) 121
+  map_set m "greeting" 8 "ultralang_native" 16
+  assert_eq (map_get_len m "greeting" 8) 16
+  assert (mem_eq (map_get_ptr m "greeting" 8) "ultralang_native" 16)
+  assert_eq (map_get_len m "key_10" 6) -1
+
+  # Delete 40 keys (exercises tombstones + swap-with-last bucket fixup)
+  for i in 0..40
+    bytes_clear k
+    bytes_push k "key_"
+    bytes_push_i64 k (i * 2)
+    assert_eq (map_del m (bytes_ptr k) (bytes_len k)) 1
+  end
+  assert_eq (map_del m "key_0" 5) 0
+  assert_eq (map_len m) 82
+  for i in 0..40
+    bytes_clear k
+    bytes_push k "key_"
+    bytes_push_i64 k (i * 2 + 1)
+    assert_eq (map_get_i64 m (bytes_ptr k) (bytes_len k) -1) ((i * 2 + 1) * 7 + 3)
+  end
+  map_clear m
+  assert_eq (map_len m) 0
+  assert_eq (map_has m "greeting" 8) 0
+  map_set_i64 m "reborn" 6 777
+  assert_eq (map_get_i64 m "reborn" 6 0) 777
+
+  # 2. Pure-ARM64 raw macOS svc #0x80 OS syscalls: file_write, path_stat, file_size, file_read, dir_list, path_remove
+  assert_eq (file_write 0 (-755) 0 0) 755
+  assert_eq (path_stat "{dir_s}" {dir_len}) -2
+  assert_eq (path_stat "{file_s}" {file_len}) -1
+  assert_eq (file_write "{file_s}" {file_len} "pure_arm64_syscall\n" 19) 0
+  assert_eq (path_stat "{file_s}" {file_len}) 19
+  assert_eq (file_size "{file_s}" {file_len}) 19
+  rd = file_read "{file_s}" {file_len}
+  assert (rd != 0)
+  assert (str_eq (bytes_ptr rd) (bytes_len rd) "pure_arm64_syscall\n")
+
+  dl = dir_list "{dir_s}" {dir_len}
+  assert (dl != 0)
+  found_hello = 0
+  found_dot = 0
+  for_lines lp ll in (bytes_ptr dl) (bytes_len dl)
+    if (str_eq lp ll "hello.txt") != 0
+      found_hello = 1
+    end
+    if (str_eq lp ll ".") != 0 || (str_eq lp ll "..") != 0
+      found_dot = 1
+    end
+  end
+  assert_eq found_hello 1
+  assert_eq found_dot 0
+
+  assert_eq (path_remove "{file_s}" {file_len}) 0
+  assert_eq (path_stat "{file_s}" {file_len}) -1
+  io_write 1 "map_and_os_ok\n"
+  return 0
+end
+"#,
+        dir_s = dir_s,
+        dir_len = dir_s.len(),
+        file_s = file_s,
+        file_len = file_s.len(),
+    );
+
+    let (exe, _compile_ns) = self_compile_native_arm64(&prog_src, "map_os");
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let cs = Command::new("codesign")
+            .args(["-v", exe.to_str().unwrap()])
+            .output()
+            .expect("run codesign -v");
+        assert!(
+            cs.status.success(),
+            "codesign -v failed: {}",
+            String::from_utf8_lossy(&cs.stderr)
+        );
+
+        let run = Command::new(&exe)
+            .env("PATH", "")
+            .output()
+            .expect("run zero-cc map_os binary");
+        assert!(
+            run.status.success(),
+            "zero-cc map_os failed (exit {:?}): stderr={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "map_and_os_ok\n");
+    }
+
+    let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_dir_all(&probe_dir);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn stage2_to_stage3_holy_grail_native_arm64_executable_fixed_point() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let ultrac_dir = repo_root.join("examples/ultrac");
+    let std_dir = repo_root.join("std");
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+
+    let s1_exe = tmp.join(format!("ultrac_hg_s1_{pid}"));
+    let nat_s2 = tmp.join(format!("ultrac_hg_nat_s2_{pid}"));
+    let nat_s3 = tmp.join(format!("ultrac_hg_nat_s3_{pid}"));
+    let b3_src = tmp.join(format!("ultrac_hg_b3_{pid}.ultra"));
+    let b3_exe = tmp.join(format!("ultrac_hg_b3_exe_{pid}"));
+
+    // Stage 1: build `ultrac_s1` from examples/ultrac/{schema,main}.ultra using host ultra-jit AOT.
+    let schema_src =
+        std::fs::read_to_string(ultrac_dir.join("schema.ultra")).expect("read ultrac schema.ultra");
+    let main_src =
+        std::fs::read_to_string(ultrac_dir.join("main.ultra")).expect("read ultrac main.ultra");
+    let combined = format!("{schema_src}\n{main_src}");
+    let module = ultra_ir::parse_module(&combined).expect("parse examples/ultrac");
+    assert!(module.externs.is_empty(), "ultrac must have ext:0");
+    let checked = ultra_check::check_module(module).expect("check examples/ultrac");
+    build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac_s1");
+
+    // Stage 1 -> Stage 2: `ultrac_s1 build --native examples/ultrac -o ultrac_native_s2`
+    let p_s2 = Command::new(&s1_exe)
+        .args([
+            "build",
+            "--native",
+            ultrac_dir.to_str().unwrap(),
+            "-o",
+            nat_s2.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ultrac_s1 build --native");
+    assert!(
+        p_s2.status.success(),
+        "ultrac_s1 build --native failed: {}",
+        String::from_utf8_lossy(&p_s2.stderr)
+    );
+
+    // Stage 2 -> Stage 3: `ultrac_native_s2 build --native examples/ultrac -o ultrac_native_s3`
+    // Executed with empty PATH="" proving LITERAL ZERO subprocesses (no cc, ld, codesign, ls, chmod, /bin/sh)!
+    let p_s3 = Command::new(&nat_s2)
+        .env("PATH", "")
+        .args([
+            "build",
+            "--native",
+            ultrac_dir.to_str().unwrap(),
+            "-o",
+            nat_s3.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ultrac_native_s2 build --native");
+    assert!(
+        p_s3.status.success(),
+        "ultrac_native_s2 build --native failed: {}",
+        String::from_utf8_lossy(&p_s3.stderr)
+    );
+
+    // THE HOLY GRAIL: BIT-FOR-BIT EXECUTABLE FIXED-POINT IDENTITY (`ultrac_native_s2 == ultrac_native_s3`)!
+    let bytes_s2 = std::fs::read(&nat_s2).expect("read ultrac_native_s2");
+    let bytes_s3 = std::fs::read(&nat_s3).expect("read ultrac_native_s3");
+    assert!(
+        bytes_s3.len() > 200_000,
+        "unexpected native binary size: {}",
+        bytes_s3.len()
+    );
+    assert_eq!(
+        bytes_s2, bytes_s3,
+        "HOLY GRAIL FAILURE: ultrac_native_s2 ({} B) != ultrac_native_s3 ({} B)",
+        bytes_s2.len(),
+        bytes_s3.len()
+    );
+
+    // Verify Apple Silicon ad-hoc code signature on `ultrac_native_s3`!
+    let cs = Command::new("codesign")
+        .args(["-v", "--verbose=4", nat_s3.to_str().unwrap()])
+        .output()
+        .expect("codesign -v ultrac_native_s3");
+    assert!(
+        cs.status.success(),
+        "codesign -v failed on ultrac_native_s3: {}",
+        String::from_utf8_lossy(&cs.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cs.stderr).contains("valid on disk"),
+        "expected 'valid on disk' from codesign: {}",
+        String::from_utf8_lossy(&cs.stderr)
+    );
+
+    // Verify ZERO imported libc symbols (`nm -u` empty)!
+    let nm = Command::new("nm")
+        .args(["-u", nat_s3.to_str().unwrap()])
+        .output()
+        .expect("nm -u ultrac_native_s3");
+    assert!(
+        nm.stdout.is_empty(),
+        "expected ZERO undefined/libc symbols, got: {}",
+        String::from_utf8_lossy(&nm.stdout)
+    );
+
+    // Verify `ultrac_native_s3 hash examples/ultrac == ultrac_s1 hash examples/ultrac`!
+    let h1 = Command::new(&s1_exe)
+        .args([
+            "hash",
+            ultrac_dir.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ultrac_s1 hash");
+    let h3 = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "hash",
+            ultrac_dir.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ultrac_native_s3 hash");
+    assert!(h1.status.success() && h3.status.success());
+    assert_eq!(h1.stdout, h3.stdout, "ultrac_native_s3 hash != ultrac_s1 hash");
+
+    // Verify `ultrac_native_s3 build --native` compiles `std/blake3.ultra` -> executes -> matches Rust blake3!
+    let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
+    let b3_prog = format!(
+        r#"use std/blake3
+io main ()
+  out = bytes_new 256
+  h0 = blake3_hex 0 0
+  bytes_push out (bytes_ptr h0) (bytes_len h0)
+  bytes_push_u8 out 10
+  abc = bytes_new 8
+  bytes_push abc "abc"
+  h1 = blake3_bytes_hex abc
+  bytes_push out (bytes_ptr h1) (bytes_len h1)
+  bytes_push_u8 out 10
+  buf = bytes_new 1040
+  bytes_push_u8 buf {}
+  bytes_push_u8 buf {}
+  bytes_push buf "mod"
+  bytes_push_u8 buf 0
+  for i in 0..1025
+    bytes_push_u8 buf (((i * 251) + 17) & 255)
+  end
+  h2 = blake3_hex (bytes_ptr buf) 1031
+  bytes_push out (bytes_ptr h2) (bytes_len h2)
+  bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  return 0
+end
+"#,
+        ir_ver[0], ir_ver[1]
+    );
+    std::fs::write(&b3_src, &b3_prog).expect("write blake3 probe");
+    let p_b3 = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "build",
+            "--native",
+            b3_src.to_str().unwrap(),
+            "-o",
+            b3_exe.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ultrac_native_s3 build --native blake3");
+    assert!(
+        p_b3.status.success(),
+        "ultrac_native_s3 build --native blake3 failed: {}",
+        String::from_utf8_lossy(&p_b3.stderr)
+    );
+    let b3_run = Command::new(&b3_exe).output().expect("execute native blake3");
+    assert!(b3_run.status.success());
+    let b3_lines: Vec<String> = String::from_utf8_lossy(&b3_run.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(b3_lines.len(), 3, "unexpected blake3 lines: {b3_lines:?}");
+    assert_eq!(
+        b3_lines[0],
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    );
+    assert_eq!(
+        b3_lines[1],
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    );
+    let payload: Vec<u8> = (0..1025usize).map(|i| ((i * 251 + 17) & 255) as u8).collect();
+    let exp_1025 = ultra_ir::ContentHash::hash_bytes("mod", &payload).full_hex();
+    assert_eq!(b3_lines[2], exp_1025, "1025B blake3 vector mismatch");
+
+    for p in [&s1_exe, &nat_s2, &nat_s3, &b3_src, &b3_exe] {
+        let _ = std::fs::remove_file(p);
+    }
+}
