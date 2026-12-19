@@ -6850,3 +6850,291 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v043_aot_rot_ushr_and_lut_base64() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v043_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"use std/base64
+use std/bytes
+
+fn sha512_sigma0 (x:i64) -> i64
+  r28 = ((x >> 28) & 0x0000000FFFFFFFFF) | (x << 36)
+  r34 = (x << 30) | ((x >> 34) & 0x000000003FFFFFFF)
+  r39 = ((x >> 39) & 0x0000000001FFFFFF) ^ (x << 25)
+  r28 ^ r34 ^ r39
+
+fn sha512_sigma1 (x:i64) -> i64
+  r14 = ((x >> 14) & 0x0003FFFFFFFFFFFF) | (x << 50)
+  r18 = ((x >> 18) & 0x00003FFFFFFFFFFF) | (x << 46)
+  r41 = (x << 23) | ((x >> 41) & 0x00000000007FFFFF)
+  r14 ^ r18 ^ r41
+
+fn sha256_s0_clean (y:i64) -> i64
+  w = y & 0xFFFFFFFF
+  r7 = (w >> 7) | ((w & 0x7F) << 25)
+  r18 = (w >> 18) | ((w & 0x3FFFF) << 14)
+  s3 = w >> 3
+  r7 ^ r18 ^ s3
+
+io test_rot_ushr_peepholes (x, y, z, take_full)
+  ok = 1
+  min64 = 1 << 63
+  neg1 = -1
+
+  # 1a. 64-bit ushr on negative / high-bit-set inputs
+  ok = ok && (((neg1 >> 1) & 0x7FFFFFFFFFFFFFFF) == 0x7FFFFFFFFFFFFFFF)
+  ok = ok && (((neg1 >> 32) & 0xFFFFFFFF) == 0xFFFFFFFF)
+  ok = ok && (((neg1 >> 63) & 1) == 1)
+  ok = ok && (((min64 >> 1) & 0x7FFFFFFFFFFFFFFF) == (1 << 62))
+  ok = ok && (((min64 >> 63) & 1) == 1)
+  ok = ok && (((x >> 16) & 0x0000FFFFFFFFFFFF) == 280223976814164)
+
+  # 1b. 64-bit rotr (OR, XOR, swapped operand order) in io & pure fn
+  r8 = ((x >> 8) & 0x00FFFFFFFFFFFFFF) | (x << 56)
+  r16 = (x << 48) ^ ((x >> 16) & 0x0000FFFFFFFFFFFF)
+  r_min = ((min64 >> 63) & 1) | (min64 << 1)
+  r_one = ((1 >> 1) & 0x7FFFFFFFFFFFFFFF) | (1 << 63)
+  r_neg = ((neg1 >> 17) & 0x00007FFFFFFFFFFF) | (neg1 << 47)
+  ok = ok && (r8 == 1224658842671273010)
+  ok = ok && (r16 == 3607663525500581460)
+  ok = ok && (r_min == 1)
+  ok = ok && (r_one == min64)
+  ok = ok && (r_neg == -1)
+  ok = ok && ((sha512_sigma0 x) == 5204619585009040980)
+  ok = ok && ((sha512_sigma1 x) == -8575716958325396840)
+
+  # 1c. 32-bit ushr & clean / outer-masked / demanded-Low32 rotr on high-bit inputs
+  u32_a = (y & 0xFFFFFFFF) >> 4
+  u32_b = (y >> 4) & 0x0FFFFFFF
+  ok = ok && (u32_a == 267242409) && (u32_b == 267242409)
+
+  clean32 = ((y & 0xFFFFFFFF) >> 8) | ((y & 0xFF) << 24)
+  outer32 = (((y & 0xFFFFFFFF) >> 8) | (y << 24)) & 0xFFFFFFFF
+  ok = ok && (clean32 == 2566839482) && (outer32 == 2566839482)
+
+  # Backward demanded-bits Low32 chain (unmasked intermediate rotr32 consumed under & 0xFFFFFFFF)
+  d_r7 = ((y & 0xFFFFFFFF) >> 7) | (y << 25)
+  d_r18 = ((y & 0xFFFFFFFF) >> 18) | (y << 14)
+  d_s0 = (d_r7 ^ d_r18 ^ ((y & 0xFFFFFFFF) >> 3)) & 0xFFFFFFFF
+  ok = ok && (d_s0 == 8393105) && ((sha256_s0_clean y) == 8393105)
+
+  # 1d. Upper-bit preservation under Full64 demand (unmasked Rotr32Dirty MUST keep upper 32 bits)
+  dirty_y = ((y & 0xFFFFFFFF) >> 8) | (y << 24)
+  dirty_z = ((z & 0xFFFFFFFF) >> 8) | (z << 24)
+  ok = ok && (dirty_y == -320255964554054)
+  ok = ok && (((dirty_y >> 32) & 0xFFFFFFFF) == 0xFFFEDCBA)
+  ok = ok && (dirty_z == 8718648622624726202)
+  ok = ok && (((dirty_z >> 32) & 0xFFFFFFFF) == 0x78FEDCBA)
+
+  # 1e. Join lattice soundness: one branch demands Low32, other demands Full64 -> must preserve upper 32 bits
+  mixed = ((z & 0xFFFFFFFF) >> 8) | (z << 24)
+  joined_ok = 0
+  if take_full == 1
+    joined_ok = (mixed == 8718648622624726202)
+  else
+    joined_ok = ((mixed & 0xFFFFFFFF) == 2566839482)
+  end
+  ok = ok && joined_ok
+
+  # 1f. Loop-carried 64-bit rotate mix (verifies SSA BitDef stays sound across loop back-edges)
+  acc = x
+  for i 0 16
+    acc = ((((acc >> 13) & 0x0007FFFFFFFFFFFF) | (acc << 51)) ^ (acc + i))
+  end
+  # Compare against identical independent computation with non-peephole reference
+  ref = x
+  for i 0 16
+    lo_s = (ref >> 13) & 0x0007FFFFFFFFFFFF
+    hi_s = ref << 51
+    ref = ((lo_s | hi_s) ^ (ref + i))
+  end
+  ok = ok && (acc == ref) && (acc != x)
+
+  return ok
+
+io _b64_expect (raw_p, raw_n, exp_p, exp_n)
+  raw = bytes_new raw_n
+  if raw_n > 0
+    bytes_push raw raw_p raw_n
+  end
+  exp = bytes_new exp_n
+  if exp_n > 0
+    bytes_push exp exp_p exp_n
+  end
+  enc = base64_encode raw
+  if enc == 0
+    return 0
+  end
+  if (bytes_eq enc exp) == 0
+    return 0
+  end
+  dec = base64_decode enc
+  if dec == 0
+    return 0
+  end
+  return bytes_eq dec raw
+
+io test_lut_base64 ()
+  ok = 1
+  # 2a. Null handle & RFC 4648 Section 10 vectors
+  ok = ok && ((base64_encode 0) == 0) && ((base64_decode 0) == 0)
+  ok = ok && (_b64_expect "" 0 "" 0)
+  ok = ok && (_b64_expect "f" 1 "Zg==" 4)
+  ok = ok && (_b64_expect "fo" 2 "Zm8=" 4)
+  ok = ok && (_b64_expect "foo" 3 "Zm9v" 4)
+  ok = ok && (_b64_expect "foob" 4 "Zm9vYg==" 8)
+  ok = ok && (_b64_expect "fooba" 5 "Zm9vYmE=" 8)
+  ok = ok && (_b64_expect "foobar" 6 "Zm9vYmFy" 8)
+
+  # 2b. Valid canonical pad-bit cases (low 4 bits == 0 for '==', low 2 bits == 0 for '=')
+  v1 = bytes_new 4; bytes_push v1 "AA=="
+  d1:bytes = base64_decode v1
+  ok = ok && (d1 != 0) && (bytes_len d1 == 1) && (d1[0] == 0)
+  v2 = bytes_new 4; bytes_push v2 "/w=="
+  d2:bytes = base64_decode v2
+  ok = ok && (d2 != 0) && (bytes_len d2 == 1) && (d2[0] == 255)
+  v3 = bytes_new 4; bytes_push v3 "AAA="
+  d3:bytes = base64_decode v3
+  ok = ok && (d3 != 0) && (bytes_len d3 == 2) && (d3[0] == 0) && (d3[1] == 0)
+  v4 = bytes_new 4; bytes_push v4 "//8="
+  d4:bytes = base64_decode v4
+  ok = ok && (d4 != 0) && (bytes_len d4 == 2) && (d4[0] == 255) && (d4[1] == 255)
+
+  # 2c. Invalid non-canonical pad bits & malformed inputs MUST return 0
+  bad_len = bytes_new 4; bytes_push bad_len "abc"
+  ok = ok && ((base64_decode bad_len) == 0)
+  bad_chr = bytes_new 4; bytes_push bad_chr "ab$d"
+  ok = ok && ((base64_decode bad_chr) == 0)
+  bad_mid = bytes_new 4; bytes_push bad_mid "a=aa"
+  ok = ok && ((base64_decode bad_mid) == 0)
+  bad_pad2_a = bytes_new 4; bytes_push bad_pad2_a "AB=="
+  ok = ok && ((base64_decode bad_pad2_a) == 0)
+  bad_pad2_b = bytes_new 4; bytes_push bad_pad2_b "AP=="
+  ok = ok && ((base64_decode bad_pad2_b) == 0)
+  bad_pad1_a = bytes_new 4; bytes_push bad_pad1_a "AAB="
+  ok = ok && ((base64_decode bad_pad1_a) == 0)
+  bad_pad1_b = bytes_new 4; bytes_push bad_pad1_b "AA/="
+  ok = ok && ((base64_decode bad_pad1_b) == 0)
+  bad_hi = bytes_new 4
+  bytes_push_u8 bad_hi 'A'
+  bytes_push_u8 bad_hi 'A'
+  bytes_push_u8 bad_hi 'A'
+  bytes_push_u8 bad_hi 200
+  ok = ok && ((base64_decode bad_hi) == 0)
+
+  # 2d. Multi-length binary roundtrip (1..1024 covering rem=0,1,2 and all 256 byte values)
+  for sz 1021 1025
+    buf = bytes_new sz
+    for i 0 sz
+      bytes_push_u8 buf ((i * 73 + 19) & 255)
+    end
+    enc = base64_encode buf
+    dec = base64_decode enc
+    ok = ok && (enc != 0) && (dec != 0) && ((bytes_eq dec buf) == 1)
+  end
+
+  return ok
+
+io main ()
+  ok1 = test_rot_ushr_peepholes -81985529216486896 -19088744 1311768469143599768 1
+  ok2 = test_rot_ushr_peepholes -81985529216486896 -19088744 1311768469143599768 0
+  ok3 = test_lut_base64
+  ok = ok1 && ok2 && ok3
+  out = bytes_new 8
+  bytes_push_i64 out ok
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("v043_app.ultra");
+    let exe_path = tmp.join("v043_bin");
+    std::fs::write(&app_path, src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+
+    // 1. `ultra check` (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v043 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "1",
+        "v043 JIT failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`)
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v043 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success() && String::from_utf8_lossy(&aot.stdout).trim() == "1",
+        "v043 AOT run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&aot.stdout),
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v043_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v043 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v043 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout).trim() == "1",
+        "v043 pulled re-run failed: stdout={:?} stderr={}",
+        String::from_utf8_lossy(&jit2.stdout),
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1133,6 +1133,7 @@ fn define_aot_scalar_fn(
 
         let mut vals: Vec<ClVal> = b.block_params(entry).to_vec();
         let mut val_bounds: Vec<Option<u64>> = vec![None; vals.len()];
+        let mut ssa_defs: HashMap<ClVal, BitDef> = HashMap::new();
         let resolve = |a: &Arg, vals: &[ClVal], b: &mut FunctionBuilder| match *a {
             Arg::Ref(i) => vals[i.0 as usize],
             Arg::Lit(c) => b.ins().iconst(types::I64, c),
@@ -1148,17 +1149,30 @@ fn define_aot_scalar_fn(
                 Op::Bin { op, a, b: b_arg } => {
                     let va = resolve(a, &vals, &mut b);
                     let vb = resolve(b_arg, &vals, &mut b);
+                    let a_lit = match *a {
+                        Arg::Lit(c) => Some(c),
+                        Arg::Ref(_) => None,
+                    };
                     let b_lit = match *b_arg {
                         Arg::Lit(c) => Some(c),
                         Arg::Ref(_) => None,
                     };
-                    let bnd = bin_upper_bound(
+                    let a_bnd = resolve_bound(a, &val_bounds);
+                    let b_bnd = resolve_bound(b_arg, &val_bounds);
+                    let bnd = bin_upper_bound(*op, a_bnd, b_bnd, b_lit);
+                    let res = emit_cl_bin_peephole(
+                        &mut b,
                         *op,
-                        resolve_bound(a, &val_bounds),
-                        resolve_bound(b_arg, &val_bounds),
+                        va,
+                        a_lit,
+                        a_bnd,
+                        vb,
                         b_lit,
+                        b_bnd,
+                        false,
+                        &mut ssa_defs,
                     );
-                    (emit_cl_bin(&mut b, *op, va, vb), bnd)
+                    (res, bnd)
                 }
                 Op::Un { op, a } => {
                     let va = resolve(a, &vals, &mut b);
@@ -1218,6 +1232,559 @@ fn define_aot_scalar_fn(
         .map_err(|e| EvalError::Jit(e.to_string()))?;
     obj.clear_context(&mut ctx);
     Ok(())
+}
+
+/// Sound Cranelift-SSA bit-level provenance for AOT `ushr` and 64-bit / 32-bit `rotr` peepholes.
+/// Keyed strictly by Cranelift SSA `ClVal` (immutable once created -> zero aliasing or loop bugs).
+#[derive(Clone, Copy, Debug)]
+enum BitDef {
+    /// Result of arithmetic `sshr_imm_u(src, sh)` for `1 <= sh <= 63`.
+    ShrImm { src: ClVal, sh: u32 },
+    /// Result of logical `ushr_imm_u(src, sh)` for `1 <= sh <= 63`.
+    UshrImm { src: ClVal, sh: u32 },
+    /// Result of `ishl_imm_u(src, sh)` for `1 <= sh <= 63`.
+    ShlImm { src: ClVal, sh: u32 },
+    /// Result of masking `src` to its low 32 bits (`src & 0xFFFF_FFFF`), upper 32 bits == 0.
+    Mask32 { src: ClVal },
+    /// Result of masking `src` to its low `bits` bits (`1 <= bits <= 31`), upper bits == 0.
+    MaskLowBits { src: ClVal, bits: u32 },
+    /// Result of 32-bit logical right shift `(src as u32) >> sh` zero-extended to `i64` (`1 <= sh <= 31`).
+    Ushr32Imm { src: ClVal, sh: u32 },
+    /// Result of 32-bit left shift `((src as u32) << sh)` zero-extended to `i64` (`1 <= sh <= 31`).
+    Shl32Imm { src: ClVal, sh: u32 },
+    /// Result of `((src as u32) >> r) | (src << (32 - r))` whose low 32 bits equal `rotr32(src, r)`
+    /// while upper 32 bits remain dirty until masked by `& 0xFFFF_FFFF`.
+    Rotr32Dirty { src: ClVal, r: u32 },
+    /// Result whose upper 32 bits (`63..32`) are proven `0`.
+    ZeroExt32,
+}
+
+fn strip_mask32(mut v: ClVal, ssa_defs: &HashMap<ClVal, BitDef>) -> ClVal {
+    while let Some(&BitDef::Mask32 { src }) = ssa_defs.get(&v) {
+        v = src;
+    }
+    v
+}
+
+fn is_zero_ext32(v: ClVal, upper_bound: Option<u64>, ssa_defs: &HashMap<ClVal, BitDef>) -> bool {
+    if upper_bound.is_some_and(|k| k <= 0x1_0000_0000) {
+        return true;
+    }
+    match ssa_defs.get(&v) {
+        Some(
+            BitDef::Mask32 { .. }
+            | BitDef::MaskLowBits { .. }
+            | BitDef::Ushr32Imm { .. }
+            | BitDef::Shl32Imm { .. }
+            | BitDef::ZeroExt32,
+        ) => true,
+        Some(BitDef::UshrImm { sh, .. }) => *sh >= 32,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cl_bin_peephole(
+    b: &mut FunctionBuilder,
+    op: BinOp,
+    va: ClVal,
+    a_lit: Option<i64>,
+    a_bound: Option<u64>,
+    vb: ClVal,
+    b_lit: Option<i64>,
+    b_bound: Option<u64>,
+    low32_only: bool,
+    ssa_defs: &mut HashMap<ClVal, BitDef>,
+) -> ClVal {
+    match op {
+        BinOp::Shr => {
+            if let Some(sh) = b_lit
+                && (1..=63).contains(&sh)
+            {
+                let sh_u = sh as u32;
+                if sh <= 31 {
+                    if let Some(&BitDef::Mask32 { src }) = ssa_defs.get(&va) {
+                        let w = b.ins().ireduce(types::I32, src);
+                        let u = b.ins().ushr_imm_u(w, sh);
+                        let res = b.ins().uextend(types::I64, u);
+                        ssa_defs.insert(res, BitDef::Ushr32Imm { src, sh: sh_u });
+                        return res;
+                    }
+                    if is_zero_ext32(va, a_bound, ssa_defs) {
+                        let res = b.ins().ushr_imm_u(va, sh);
+                        ssa_defs.insert(res, BitDef::Ushr32Imm { src: va, sh: sh_u });
+                        return res;
+                    }
+                } else if is_zero_ext32(va, a_bound, ssa_defs) {
+                    let res = b.ins().ushr_imm_u(va, sh);
+                    ssa_defs.insert(res, BitDef::UshrImm { src: va, sh: sh_u });
+                    return res;
+                }
+                let res = b.ins().sshr_imm_u(va, sh);
+                ssa_defs.insert(res, BitDef::ShrImm { src: va, sh: sh_u });
+                return res;
+            }
+            emit_cl_bin(b, op, va, vb)
+        }
+        BinOp::Shl => {
+            if let Some(sh) = b_lit
+                && (1..=63).contains(&sh)
+            {
+                let sh_u = sh as u32;
+                if sh <= 31
+                    && let Some(&BitDef::MaskLowBits { src, bits }) = ssa_defs.get(&va)
+                    && bits + sh_u == 32
+                {
+                    let w = b.ins().ireduce(types::I32, src);
+                    let s32 = b.ins().ishl_imm_u(w, sh);
+                    let res = b.ins().uextend(types::I64, s32);
+                    ssa_defs.insert(res, BitDef::Shl32Imm { src, sh: sh_u });
+                    return res;
+                }
+                let res = b.ins().ishl_imm_u(va, sh);
+                ssa_defs.insert(res, BitDef::ShlImm { src: va, sh: sh_u });
+                return res;
+            }
+            emit_cl_bin(b, op, va, vb)
+        }
+        BinOp::And => {
+            let mask_pair = match (a_lit, b_lit) {
+                (None, Some(m)) => Some((va, a_bound, m)),
+                (Some(m), None) => Some((vb, b_bound, m)),
+                _ => None,
+            };
+            if let Some((val, val_bound, mask)) = mask_pair
+                && mask >= 0
+            {
+                let mu = mask as u64;
+                // 1. Recognize `((src >> sh) & mask)` -> native 64-bit `ushr_imm_u` or 32-bit `ushr_imm_u`!
+                // Checked BEFORE `Mask32` so `(src >> 32) & 0xFFFFFFFF` becomes `UshrImm(src, 32)`!
+                if let Some(&BitDef::ShrImm { src, sh }) = ssa_defs.get(&val) {
+                    if mu == ((1u64 << (64 - sh)) - 1) {
+                        let res = b.ins().ushr_imm_u(src, sh as i64);
+                        ssa_defs.insert(res, BitDef::UshrImm { src, sh });
+                        return res;
+                    }
+                    if sh <= 31 && mu == ((1u64 << (32 - sh)) - 1) {
+                        let w = b.ins().ireduce(types::I32, src);
+                        let u = b.ins().ushr_imm_u(w, sh as i64);
+                        let res = b.ins().uextend(types::I64, u);
+                        ssa_defs.insert(res, BitDef::Ushr32Imm { src, sh });
+                        return res;
+                    }
+                }
+                // Redundant mask on an already-logical right shift.
+                if let Some(&BitDef::UshrImm { sh, .. }) = ssa_defs.get(&val)
+                    && mu == ((1u64 << (64 - sh)) - 1)
+                {
+                    return val;
+                }
+                if let Some(&BitDef::Ushr32Imm { sh, .. }) = ssa_defs.get(&val)
+                    && (mu == ((1u64 << (32 - sh)) - 1) || mu == 0xFFFF_FFFF)
+                {
+                    return val;
+                }
+                // 2. `& 0xFFFF_FFFF`: complete outer-masked 32-bit `rotr`, `shl32`, or zero-ext32.
+                if mu == 0xFFFF_FFFF {
+                    if let Some(&BitDef::Rotr32Dirty { src, r }) = ssa_defs.get(&val) {
+                        let base = strip_mask32(src, ssa_defs);
+                        let w = b.ins().ireduce(types::I32, base);
+                        let r32 = b.ins().rotr_imm_u(w, r as i64);
+                        let res = b.ins().uextend(types::I64, r32);
+                        ssa_defs.insert(res, BitDef::ZeroExt32);
+                        return res;
+                    }
+                    if let Some(&BitDef::ShlImm { src, sh }) = ssa_defs.get(&val)
+                        && sh <= 31
+                    {
+                        let w = b.ins().ireduce(types::I32, src);
+                        let s32 = b.ins().ishl_imm_u(w, sh as i64);
+                        let res = b.ins().uextend(types::I64, s32);
+                        ssa_defs.insert(res, BitDef::Shl32Imm { src, sh });
+                        return res;
+                    }
+                    if is_zero_ext32(val, val_bound, ssa_defs) {
+                        return val;
+                    }
+                    let w = b.ins().ireduce(types::I32, val);
+                    let res = b.ins().uextend(types::I64, w);
+                    ssa_defs.insert(res, BitDef::Mask32 { src: val });
+                    return res;
+                }
+                // 3. Smaller positive mask `0 <= mask < 0xFFFF_FFFF`: track low-bit masks for `(x & mask) << sh`.
+                let res = b.ins().band(va, vb);
+                if mu < 0xFFFF_FFFF {
+                    if mu > 0 && (mu + 1).is_power_of_two() {
+                        ssa_defs.insert(
+                            res,
+                            BitDef::MaskLowBits {
+                                src: val,
+                                bits: mu.count_ones(),
+                            },
+                        );
+                    } else {
+                        ssa_defs.insert(res, BitDef::ZeroExt32);
+                    }
+                }
+                return res;
+            }
+            let res = b.ins().band(va, vb);
+            if is_zero_ext32(va, a_bound, ssa_defs) || is_zero_ext32(vb, b_bound, ssa_defs) {
+                ssa_defs.insert(res, BitDef::ZeroExt32);
+            }
+            res
+        }
+        BinOp::Or | BinOp::Xor => {
+            // Check both operand orders: `(va, vb)` and `(vb, va)` — OR and XOR are bit-identical
+            // whenever the shift bit ranges are disjoint!
+            for (lhs, rhs) in [(va, vb), (vb, va)] {
+                let d1 = ssa_defs.get(&lhs).copied();
+                let d2 = ssa_defs.get(&rhs).copied();
+                // 1. 64-bit `rotr_imm_u(a, r)`: `UshrImm(a, r) | ShlImm(a, 64 - r)`
+                if let (
+                    Some(BitDef::UshrImm { src: a, sh: r }),
+                    Some(BitDef::ShlImm { src: b_src, sh: l }),
+                ) = (d1, d2)
+                    && a == b_src
+                    && r + l == 64
+                {
+                    return b.ins().rotr_imm_u(a, r as i64);
+                }
+                // 2. Clean 32-bit `rotr_imm_u`: `Ushr32Imm(a, r) | Shl32Imm(b, 32 - r)`
+                if let (
+                    Some(BitDef::Ushr32Imm { src: a, sh: r }),
+                    Some(BitDef::Shl32Imm { src: b_src, sh: l }),
+                ) = (d1, d2)
+                    && r + l == 32
+                    && strip_mask32(a, ssa_defs) == strip_mask32(b_src, ssa_defs)
+                {
+                    let base = strip_mask32(a, ssa_defs);
+                    let w = b.ins().ireduce(types::I32, base);
+                    let r32 = b.ins().rotr_imm_u(w, r as i64);
+                    let res = b.ins().uextend(types::I64, r32);
+                    ssa_defs.insert(res, BitDef::ZeroExt32);
+                    return res;
+                }
+                // 3. Unmasked-left 32-bit rotate: `Ushr32Imm(a, r) | ShlImm(b, 32 - r)`
+                if let (
+                    Some(BitDef::Ushr32Imm { src: a, sh: r }),
+                    Some(BitDef::ShlImm { src: b_src, sh: l }),
+                ) = (d1, d2)
+                    && r + l == 32
+                    && strip_mask32(a, ssa_defs) == strip_mask32(b_src, ssa_defs)
+                {
+                    if low32_only {
+                        let base = strip_mask32(a, ssa_defs);
+                        let w = b.ins().ireduce(types::I32, base);
+                        let r32 = b.ins().rotr_imm_u(w, r as i64);
+                        let res = b.ins().uextend(types::I64, r32);
+                        ssa_defs.insert(res, BitDef::ZeroExt32);
+                        return res;
+                    }
+                    let res = emit_cl_bin(b, op, va, vb);
+                    ssa_defs.insert(res, BitDef::Rotr32Dirty { src: a, r });
+                    return res;
+                }
+            }
+            let res = emit_cl_bin(b, op, va, vb);
+            if is_zero_ext32(va, a_bound, ssa_defs) && is_zero_ext32(vb, b_bound, ssa_defs) {
+                ssa_defs.insert(res, BitDef::ZeroExt32);
+            }
+            res
+        }
+        _ => emit_cl_bin(b, op, va, vb),
+    }
+}
+
+/// Backward demanded-bits lattice (`Dead < Low32 < Full64`, absence in map == `Dead`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BitDemand {
+    Low32,
+    Full64,
+}
+
+fn add_arg_demand(arg: &IoArg, d: BitDemand, demand: &mut HashMap<String, BitDemand>) {
+    if let IoArg::Var(name) = arg {
+        demand
+            .entry(name.clone())
+            .and_modify(|cur| *cur = (*cur).max(d))
+            .or_insert(d);
+    }
+}
+
+fn join_demand(
+    mut a: HashMap<String, BitDemand>,
+    b: HashMap<String, BitDemand>,
+) -> HashMap<String, BitDemand> {
+    for (k, v) in b {
+        a.entry(k).and_modify(|cur| *cur = (*cur).max(v)).or_insert(v);
+    }
+    a
+}
+
+fn add_expr_demand(
+    expr: &IoExpr,
+    result_demand: BitDemand,
+    demand: &mut HashMap<String, BitDemand>,
+) {
+    match expr {
+        IoExpr::Val(a) => add_arg_demand(a, result_demand, demand),
+        IoExpr::Bin { op, a, b } => {
+            if *op == BinOp::And {
+                if let IoArg::Lit(m) = b
+                    && *m >= 0
+                    && (*m as u64) <= 0xFFFF_FFFF
+                {
+                    add_arg_demand(a, BitDemand::Low32, demand);
+                    return;
+                }
+                if let IoArg::Lit(m) = a
+                    && *m >= 0
+                    && (*m as u64) <= 0xFFFF_FFFF
+                {
+                    add_arg_demand(b, BitDemand::Low32, demand);
+                    return;
+                }
+            }
+            if result_demand == BitDemand::Low32 {
+                match op {
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor => {
+                        add_arg_demand(a, BitDemand::Low32, demand);
+                        add_arg_demand(b, BitDemand::Low32, demand);
+                        return;
+                    }
+                    BinOp::Shl => {
+                        if let IoArg::Lit(sh) = b
+                            && (0..=31).contains(sh)
+                        {
+                            add_arg_demand(a, BitDemand::Low32, demand);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            add_arg_demand(a, BitDemand::Full64, demand);
+            add_arg_demand(b, BitDemand::Full64, demand);
+        }
+        IoExpr::Sel { cond, t, f } => {
+            add_arg_demand(cond, BitDemand::Full64, demand);
+            add_arg_demand(t, result_demand, demand);
+            add_arg_demand(f, result_demand, demand);
+        }
+        _ => visit_io_expr_args_ref(expr, &mut |a| {
+            add_arg_demand(a, BitDemand::Full64, demand);
+        }),
+    }
+}
+
+fn analyze_low32_slice(
+    stmts: &[IoStmt],
+    exit_demand: HashMap<String, BitDemand>,
+    break_demand: &HashMap<String, BitDemand>,
+    cont_demand: &HashMap<String, BitDemand>,
+    implicit_ret_full64: bool,
+    record: bool,
+    out: &mut HashSet<usize>,
+) -> HashMap<String, BitDemand> {
+    let mut cur = exit_demand;
+    for (idx, stmt) in stmts.iter().enumerate().rev() {
+        let is_implicit_ret = implicit_ret_full64 && idx + 1 == stmts.len();
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                let live_d = cur.remove(name);
+                let res_d = if is_implicit_ret {
+                    Some(BitDemand::Full64)
+                } else {
+                    live_d
+                };
+                if res_d == Some(BitDemand::Low32) {
+                    if record {
+                        out.insert(std::ptr::from_ref(stmt) as usize);
+                    }
+                    add_expr_demand(expr, BitDemand::Low32, &mut cur);
+                } else {
+                    add_expr_demand(expr, BitDemand::Full64, &mut cur);
+                }
+            }
+            IoStmt::Expr(expr) => {
+                add_expr_demand(expr, BitDemand::Full64, &mut cur);
+            }
+            IoStmt::Return { expr } => {
+                cur.clear();
+                if let Some(e) = expr {
+                    add_expr_demand(e, BitDemand::Full64, &mut cur);
+                }
+            }
+            IoStmt::Exit { code } => {
+                cur.clear();
+                add_arg_demand(code, BitDemand::Full64, &mut cur);
+            }
+            IoStmt::Break => {
+                cur = break_demand.clone();
+            }
+            IoStmt::Continue => {
+                cur = cont_demand.clone();
+            }
+            IoStmt::If {
+                cond,
+                body,
+                else_body,
+            } => {
+                let d_then = analyze_low32_slice(
+                    body,
+                    cur.clone(),
+                    break_demand,
+                    cont_demand,
+                    is_implicit_ret,
+                    record,
+                    out,
+                );
+                let d_else = analyze_low32_slice(
+                    else_body,
+                    cur,
+                    break_demand,
+                    cont_demand,
+                    is_implicit_ret,
+                    record,
+                    out,
+                );
+                cur = join_demand(d_then, d_else);
+                add_arg_demand(cond, BitDemand::Full64, &mut cur);
+            }
+            IoStmt::While { cond, body } => {
+                let break_d = cur.clone();
+                let mut hdr_d = cur.clone();
+                add_arg_demand(cond, BitDemand::Full64, &mut hdr_d);
+                loop {
+                    let body_d = analyze_low32_slice(
+                        body,
+                        hdr_d.clone(),
+                        &break_d,
+                        &hdr_d,
+                        false,
+                        false,
+                        out,
+                    );
+                    let mut next = join_demand(cur.clone(), body_d);
+                    add_arg_demand(cond, BitDemand::Full64, &mut next);
+                    if next == hdr_d {
+                        break;
+                    }
+                    hdr_d = next;
+                }
+                if record {
+                    let _ = analyze_low32_slice(
+                        body,
+                        hdr_d.clone(),
+                        &break_d,
+                        &hdr_d,
+                        false,
+                        true,
+                        out,
+                    );
+                }
+                cur = hdr_d;
+            }
+            IoStmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                let break_d = cur.clone();
+                let mut hdr_d = cur.clone();
+                hdr_d.insert(var.clone(), BitDemand::Full64);
+                add_arg_demand(end, BitDemand::Full64, &mut hdr_d);
+                loop {
+                    let body_d = analyze_low32_slice(
+                        body,
+                        hdr_d.clone(),
+                        &break_d,
+                        &hdr_d,
+                        false,
+                        false,
+                        out,
+                    );
+                    let mut next = join_demand(cur.clone(), body_d);
+                    next.insert(var.clone(), BitDemand::Full64);
+                    add_arg_demand(end, BitDemand::Full64, &mut next);
+                    if next == hdr_d {
+                        break;
+                    }
+                    hdr_d = next;
+                }
+                if record {
+                    let _ = analyze_low32_slice(
+                        body,
+                        hdr_d.clone(),
+                        &break_d,
+                        &hdr_d,
+                        false,
+                        true,
+                        out,
+                    );
+                }
+                hdr_d.remove(var);
+                add_arg_demand(start, BitDemand::Full64, &mut hdr_d);
+                add_arg_demand(end, BitDemand::Full64, &mut hdr_d);
+                cur = hdr_d;
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                let break_d = cur.clone();
+                let mut hdr_d = cur.clone();
+                loop {
+                    let mut body_d = analyze_low32_slice(
+                        body,
+                        hdr_d.clone(),
+                        &break_d,
+                        &hdr_d,
+                        false,
+                        false,
+                        out,
+                    );
+                    body_d.remove(id_var);
+                    let next = join_demand(cur.clone(), body_d);
+                    if next == hdr_d {
+                        break;
+                    }
+                    hdr_d = next;
+                }
+                if record {
+                    let _ = analyze_low32_slice(
+                        body,
+                        hdr_d.clone(),
+                        &break_d,
+                        &hdr_d,
+                        false,
+                        true,
+                        out,
+                    );
+                }
+                cur = hdr_d;
+            }
+            _ => {
+                visit_io_stmts_args_ref(std::slice::from_ref(stmt), &mut |a| {
+                    add_arg_demand(a, BitDemand::Full64, &mut cur);
+                });
+            }
+        }
+    }
+    cur
+}
+
+/// Computes the set of `IoStmt` addresses (`Let`/`Set`) whose result only ever has its low 32 bits
+/// observed across all possible execution paths of `body`.
+fn compute_low32_stmts(body: &[IoStmt]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let empty = HashMap::new();
+    let _ = analyze_low32_slice(body, HashMap::new(), &empty, &empty, true, true, &mut out);
+    out
 }
 
 /// Computes a sound exclusive upper bound `K` (`0 <= result < K <= i64::MAX as u64 + 1`)
@@ -2193,6 +2760,10 @@ struct AotIoCtx<'a, 'b> {
     non_neg_vars: HashSet<String>,
     /// Sound compile-time exclusive upper bounds: `name -> K` means `0 <= var < K <= i64::MAX + 1`.
     var_upper_bound: HashMap<String, u64>,
+    /// Cranelift SSA bit-provenance map for native `ushr` and 64-bit / 32-bit `rotr` peepholes.
+    ssa_defs: HashMap<ClVal, BitDef>,
+    /// `IoStmt` addresses (`Let`/`Set`) whose result is proven to only have its low 32 bits read.
+    low32_stmts: HashSet<usize>,
     lt_cond_vars: HashMap<String, (String, String)>,
     arr_len_vars: HashMap<String, String>,
     proven_arr_bounds: HashSet<(String, String)>,
@@ -2478,6 +3049,8 @@ fn define_aot_io_fn(
             const_ptrs.insert(cname.clone(), base);
         }
 
+        let low32_stmts = compute_low32_stmts(&io_def.body);
+
         let mut ic = AotIoCtx {
             b: &mut b,
             ptr_ty,
@@ -2492,6 +3065,8 @@ fn define_aot_io_fn(
             promoted_push_vec: HashMap::new(),
             non_neg_vars: HashSet::new(),
             var_upper_bound: HashMap::new(),
+            ssa_defs: HashMap::new(),
+            low32_stmts,
             lt_cond_vars: HashMap::new(),
             arr_len_vars: HashMap::new(),
             proven_arr_bounds: HashSet::new(),
@@ -3252,6 +3827,7 @@ impl AotIoCtx<'_, '_> {
         for s in stmts {
             match s {
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                    let low32_only = self.low32_stmts.contains(&(std::ptr::from_ref(s) as usize));
                     let (v, loaded_vec_data, loaded_bytes_data) = match expr {
                         IoExpr::VecLen { vec: IoArg::Var(vv) } => {
                             let hv = self.eval_arg(&IoArg::Var(vv.clone()));
@@ -3263,7 +3839,7 @@ impl AotIoCtx<'_, '_> {
                             let (len, data) = self.emit_hdr_load_len_and_data(hb);
                             (len, None, Some((bb.clone(), data)))
                         }
-                        _ => (self.eval_expr(expr)?, None, None),
+                        _ => (self.eval_expr_with_demand(expr, low32_only)?, None, None),
                     };
                     self.b.def_var(self.vars[name], v);
                     let new_upper_bound = self.expr_upper_bound(expr);
@@ -4529,12 +5105,41 @@ impl AotIoCtx<'_, '_> {
     }
 
     fn eval_expr(&mut self, expr: &IoExpr) -> Result<ClVal, EvalError> {
+        self.eval_expr_with_demand(expr, false)
+    }
+
+    fn eval_expr_with_demand(
+        &mut self,
+        expr: &IoExpr,
+        low32_only: bool,
+    ) -> Result<ClVal, EvalError> {
         match expr {
             IoExpr::Val(a) => Ok(self.eval_arg(a)),
             IoExpr::Bin { op, a, b } => {
                 let va = self.eval_arg(a);
                 let vb = self.eval_arg(b);
-                Ok(emit_cl_bin(self.b, *op, va, vb))
+                let a_lit = match a {
+                    IoArg::Lit(c) => Some(*c),
+                    _ => None,
+                };
+                let b_lit = match b {
+                    IoArg::Lit(c) => Some(*c),
+                    _ => None,
+                };
+                let a_bnd = self.arg_upper_bound(a);
+                let b_bnd = self.arg_upper_bound(b);
+                Ok(emit_cl_bin_peephole(
+                    self.b,
+                    *op,
+                    va,
+                    a_lit,
+                    a_bnd,
+                    vb,
+                    b_lit,
+                    b_bnd,
+                    low32_only,
+                    &mut self.ssa_defs,
+                ))
             }
             IoExpr::Un { op, a } => {
                 let va = self.eval_arg(a);
@@ -5361,17 +5966,30 @@ impl AotIoCtx<'_, '_> {
                         Arg::Ref(i) => vals[i.0 as usize],
                         Arg::Lit(c) => self.b.ins().iconst(types::I64, c),
                     };
+                    let a_lit = match *a {
+                        Arg::Lit(c) => Some(c),
+                        Arg::Ref(_) => None,
+                    };
                     let b_lit = match *b_arg {
                         Arg::Lit(c) => Some(c),
                         Arg::Ref(_) => None,
                     };
-                    let bnd = bin_upper_bound(
+                    let a_bnd = arg_bound(a, &val_bounds);
+                    let b_bnd = arg_bound(b_arg, &val_bounds);
+                    let bnd = bin_upper_bound(*op, a_bnd, b_bnd, b_lit);
+                    let res = emit_cl_bin_peephole(
+                        self.b,
                         *op,
-                        arg_bound(a, &val_bounds),
-                        arg_bound(b_arg, &val_bounds),
+                        va,
+                        a_lit,
+                        a_bnd,
+                        vb,
                         b_lit,
+                        b_bnd,
+                        false,
+                        &mut self.ssa_defs,
                     );
-                    (emit_cl_bin(self.b, *op, va, vb), bnd)
+                    (res, bnd)
                 }
                 Op::Un { op, a } => {
                     let va = match *a {
@@ -14565,5 +15183,129 @@ io main ()
             .map(|l| l.parse::<i64>().expect("parse i64"))
             .collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn aot_ushr_and_rotr_peepholes_match_jit_bit_for_bit() {
+        // Build an UltraLang module exercising EVERY 64-bit ushr/rotr shift 1..=63 and
+        // EVERY 32-bit ushr/rotr shift 1..=31 across all idioms (masked, outer-masked,
+        // `(x & mask) << l`, `(x & 0xFFFFFFFF) >> r`, XOR variant, low-32 demanded chains,
+        // and soundness traps where upper bits MUST NOT be dropped), then compare AOT vs JIT!
+        let mut src = String::new();
+
+        // 1. 64-bit ushr & rotr (both `|` and `^`, both operand orders) for all sh in 1..=63.
+        src.push_str("io test_64 (x)\n  acc = 0\n");
+        for sh in 1u32..=63 {
+            let l = 64 - sh;
+            let mask: u64 = (1u64 << l) - 1;
+            let op_sym = if sh % 2 == 0 { "|" } else { "^" };
+            let _ = writeln!(src, "  u = (x >> {sh}) & {mask}");
+            let r_expr = if sh % 3 == 0 {
+                format!("(x << {l}) {op_sym} ((x >> {sh}) & {mask})")
+            } else {
+                format!("((x >> {sh}) & {mask}) {op_sym} (x << {l})")
+            };
+            let _ = writeln!(src, "  r = {r_expr}");
+            src.push_str("  acc = (acc * 1315423911) ^ u ^ r\n");
+        }
+        src.push_str("  acc\n\n");
+
+        // 2. 32-bit ushr & rotr across all idioms for all r in 1..=31.
+        src.push_str("io test_32 (x)\n  acc = 0\n  m = x & 0xFFFFFFFF\n");
+        for r in 1u32..=31 {
+            let l = 32 - r;
+            let mask_r: u64 = (1u64 << l) - 1;
+            let mask_l: u64 = (1u64 << r) - 1;
+            let op_sym = if r % 2 == 0 { "|" } else { "^" };
+            // Pattern A: `((x >> r) & mask_r) | ((x << l) & 0xFFFFFFFF)`
+            let _ = writeln!(
+                src,
+                "  r1 = ((x >> {r}) & {mask_r}) {op_sym} ((x << {l}) & 0xFFFFFFFF)"
+            );
+            // Pattern B: outer `& 0xFFFFFFFF`
+            let _ = writeln!(
+                src,
+                "  r2 = ((x << {l}) {op_sym} ((x >> {r}) & {mask_r})) & 0xFFFFFFFF"
+            );
+            // Pattern C: `(x & 0xFFFFFFFF) >> r` + `(x & mask_l) << l`
+            let _ = writeln!(
+                src,
+                "  r3 = (((x & 0xFFFFFFFF) >> {r}) {op_sym} ((x & {mask_l}) << {l}))"
+            );
+            // Pattern D: SHA-256 / SHA-1 style unmasked rotate on known-u32 `m` feeding into `& 0xFFFFFFFF`
+            let _ = writeln!(
+                src,
+                "  s = ((m >> {r}) | (m << {l})) ^ ((m << {l}) | (m >> {r}))"
+            );
+            let _ = writeln!(src, "  r4 = (s + m + {r}) & 0xFFFFFFFF");
+            // Pattern E: soundness trap — unmasked `x` (possibly negative / high-bit-set!) with `x >> r`
+            let _ = writeln!(src, "  trap_hi = ((x >> {r}) | (x << {l})) & 0xFFFFFFFF");
+            // Pattern F: soundness trap — unmasked `((m >> r) | (m << l))` whose upper 32 bits ARE observed!
+            let _ = writeln!(src, "  trap_full = (m >> {r}) | (m << {l})");
+            src.push_str(
+                "  acc = (acc * 2654435761) ^ r1 ^ r2 ^ r3 ^ r4 ^ trap_hi ^ trap_full\n",
+            );
+        }
+        src.push_str("  acc\n\n");
+
+        // 3. Also test inside a pure `fn` (hits `define_aot_fn` + `emit_inline_fn_call`).
+        src.push_str(
+            "fn pure_rot_mix (x:i64) -> i64\n  a0 = shr x 14\n  a1 = and a0 0x0003FFFFFFFFFFFF\n  a2 = shl x 50\n  r64 = or a1 a2\n  b0 = shr x 7\n  b1 = and b0 0x01FFFFFF\n  b2 = shl x 25\n  b3 = and b2 0xFFFFFFFF\n  r32 = or b1 b3\n  xor r64 r32\n\n",
+        );
+
+        let edge_cases: Vec<i64> = vec![
+            i64::MIN,
+            -1,
+            0x8000_0000_0000_0001u64 as i64,
+            0xFFFF_FFFF_8000_0001u64 as i64,
+            0xFFFF_FFFF_0000_0000u64 as i64,
+            0x0000_0001_0000_0000i64,
+            0x0123_4567_89AB_CDEFi64,
+            0,
+            1,
+            i64::MAX,
+        ];
+
+        src.push_str("io run_case (x)\n  a = test_64 x\n  b = test_32 x\n  c = pure_rot_mix x\n  a ^ b ^ c\n\n");
+        src.push_str("io main ()\n  out = bytes_new 256\n");
+        for &v in &edge_cases {
+            let _ = writeln!(src, "  bytes_push_i64 out (run_case ({v}))");
+            src.push_str("  bytes_push_u8 out 10\n");
+        }
+        src.push_str("  io_write 1 (bytes_ptr out) (bytes_len out)\n  0\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse bit-peephole test module");
+        let checked = ultra_check::check_module(module).expect("check bit-peephole test module");
+
+        // Run JIT reference for every edge case.
+        let mut jit = crate::UltraJit::new().expect("create UltraJit");
+        jit.compile_module(&checked).expect("compile JIT module");
+        let jit_fn = jit
+            .get_native_io(checked.module.content_hash(), "run_case")
+            .expect("JIT run_case");
+        let mut expected = Vec::with_capacity(edge_cases.len());
+        for &v in &edge_cases {
+            expected.push(jit_fn([v].as_ptr()));
+        }
+
+        // Compile & run AOT executable and verify bit-for-bit match against JIT.
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v043_bit_peepholes_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT executable");
+        let output = Command::new(&tmp).output().expect("run AOT executable");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "AOT binary failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let got: Vec<i64> = String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .lines()
+            .map(|l| l.parse::<i64>().expect("parse i64"))
+            .collect();
+        assert_eq!(got, expected, "AOT ushr/rotr peepholes must match JIT bit-for-bit!");
     }
 }

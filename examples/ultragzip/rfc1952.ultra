@@ -1,0 +1,289 @@
+# Pure UltraLang RFC 1952 (GZIP file format) framing, header validation,
+# zero-copy compression writer, and `-lv` datetime formatting. Zero `extern`.
+
+const GZ_HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+const GZ_MONTHS = [
+  'J', 'a', 'n', 'F', 'e', 'b', 'M', 'a', 'r', 'A', 'p', 'r',
+  'M', 'a', 'y', 'J', 'u', 'n', 'J', 'u', 'l', 'A', 'u', 'g',
+  'S', 'e', 'p', 'O', 'c', 't', 'N', 'o', 'v', 'D', 'e', 'c'
+]
+
+io gz_read_u16le (p, off) -> i64
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b0 | (b1 << 8)
+
+io gz_read_u32le (p, off) -> i64
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+io gz_push_u32le (out, v)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 24) & 255)
+  0
+
+io gz_push_hex32 (out, v)
+  bytes_push_u8 out (const_get GZ_HEX ((v >> 28) & 15))
+  bytes_push_u8 out (const_get GZ_HEX ((v >> 24) & 15))
+  bytes_push_u8 out (const_get GZ_HEX ((v >> 20) & 15))
+  bytes_push_u8 out (const_get GZ_HEX ((v >> 16) & 15))
+  bytes_push_u8 out (const_get GZ_HEX ((v >> 12) & 15))
+  bytes_push_u8 out (const_get GZ_HEX ((v >> 8) & 15))
+  bytes_push_u8 out (const_get GZ_HEX ((v >> 4) & 15))
+  bytes_push_u8 out (const_get GZ_HEX (v & 15))
+  0
+
+# Return offset of basename (byte right after last '/'), or 0 if no '/'.
+io gz_basename_off (p, n) -> i64
+  i = n - 1
+  while i >= 0
+    if (ptr_read_u8 p i) == '/'
+      return (i + 1)
+    end
+    i -= 1
+  end
+  0
+
+# Strict RFC 1952 header parser & validator (starting at byte offset `off`).
+# Returns:
+#   0 = valid RFC 1952 header (populates `hdr`)
+#   1 = not in gzip format (too short or bad magic 0x1f 0x8b)
+#   2 = unknown compression method (CM != 8)
+#   3 = invalid reserved flags (FLG & 0xE0 != 0)
+#   4 = truncated header (FEXTRA/FNAME/FCOMMENT/FHCRC/trailer OOB)
+#   5 = corrupt header CRC16 (FHCRC mismatch)
+io gz_parse_header (p, n, off, hdr:GzHdr) -> i64
+  hdr.valid = 0
+  hdr.flg = 0
+  hdr.mtime = 0
+  hdr.xfl = 0
+  hdr.os = 0
+  hdr.fname_off = 0
+  hdr.fname_len = 0
+  hdr.hdr_end = 0
+
+  if off + 2 > n
+    return 1
+  end
+  id1 = ptr_read_u8 p off
+  id2 = ptr_read_u8 p (off + 1)
+  if id1 != 31 || id2 != 139
+    return 1
+  end
+  if off + 10 > n
+    return 4
+  end
+  cm = ptr_read_u8 p (off + 2)
+  if cm != 8
+    return 2
+  end
+  flg = ptr_read_u8 p (off + 3)
+  if (flg & 224) != 0
+    return 3
+  end
+
+  mtime = gz_read_u32le p (off + 4)
+  xfl = ptr_read_u8 p (off + 8)
+  os_byte = ptr_read_u8 p (off + 9)
+
+  pos = off + 10
+
+  # FEXTRA (bit 2, 0x04)
+  if (flg & 4) != 0
+    if pos + 2 > n
+      return 4
+    end
+    xlen = gz_read_u16le p pos
+    pos += 2
+    if pos + xlen > n
+      return 4
+    end
+    pos += xlen
+  end
+
+  # FNAME (bit 3, 0x08)
+  fname_off = 0
+  fname_len = 0
+  if (flg & 8) != 0
+    if pos >= n
+      return 4
+    end
+    nul = mem_find_u8 (p + pos) (n - pos) 0
+    if nul < 0
+      return 4
+    end
+    fname_off = pos
+    fname_len = nul
+    pos += nul + 1
+  end
+
+  # FCOMMENT (bit 4, 0x10)
+  if (flg & 16) != 0
+    if pos >= n
+      return 4
+    end
+    nul = mem_find_u8 (p + pos) (n - pos) 0
+    if nul < 0
+      return 4
+    end
+    pos += nul + 1
+  end
+
+  # FHCRC (bit 1, 0x02): verify CRC16 of all header bytes [off..pos)
+  if (flg & 2) != 0
+    if pos + 2 > n
+      return 4
+    end
+    stored_crc16 = gz_read_u16le p pos
+    calc_crc16 = (mem_crc32 (p + off) (pos - off) 0) & 65535
+    if calc_crc16 != stored_crc16
+      return 5
+    end
+    pos += 2
+  end
+
+  # Must have at least 8 bytes left for CRC32 + ISIZE trailer
+  if pos + 8 > n
+    return 4
+  end
+
+  hdr.valid = 1
+  hdr.flg = flg
+  hdr.mtime = mtime
+  hdr.xfl = xfl
+  hdr.os = os_byte
+  hdr.fname_off = fname_off
+  hdr.fname_len = fname_len
+  hdr.hdr_end = pos
+  0
+
+# Build RFC 1952 header into `out`. Writes FNAME (basename) iff `no_name == 0 && fname_l > 0`.
+io gz_build_header (out, level, no_name, fname_p, fname_l)
+  base_off = 0
+  base_len = 0
+  if no_name == 0 && fname_l > 0
+    base_off = gz_basename_off fname_p fname_l
+    base_len = fname_l - base_off
+  end
+  flg = if base_len > 0 then 8 else 0 end
+  xfl = 0
+  if level == 9
+    xfl = 2
+  elif level == 1
+    xfl = 4
+  end
+
+  bytes_push_u8 out 31
+  bytes_push_u8 out 139
+  bytes_push_u8 out 8
+  bytes_push_u8 out flg
+  # MTIME = 0 (RFC 1952: no timestamp available; deterministic & reproducible)
+  bytes_push_u8 out 0
+  bytes_push_u8 out 0
+  bytes_push_u8 out 0
+  bytes_push_u8 out 0
+  bytes_push_u8 out xfl
+  bytes_push_u8 out 3
+  if base_len > 0
+    bytes_push out (fname_p + base_off) base_len
+    bytes_push_u8 out 0
+  end
+  0
+
+# Build 8-byte RFC 1952 trailer (CRC32 + ISIZE mod 2^32) into `out`.
+io gz_build_trailer (out, crc, isize)
+  gz_push_u32le out crc
+  gz_push_u32le out (isize & 4294967295)
+  0
+
+# Compress (dp, dl) as RFC 1952 gzip and write directly to `fd` (zero-copy on body).
+# Returns total compressed byte count, or -1 on compression error.
+io gz_compress_to_fd (fd, dp, dl, level, no_name, fname_p, fname_l) -> i64
+  cmode = 0 | (level << 4)
+  body = mem_compress dp dl cmode
+  if body == 0
+    return -1
+  end
+  crc = mem_crc32 dp dl 0
+  hdr = bytes_new 64
+  gz_build_header hdr level no_name fname_p fname_l
+  trl = bytes_new 8
+  gz_build_trailer trl crc dl
+  io_write fd hdr
+  io_write fd body
+  io_write fd trl
+  (bytes_len hdr) + (bytes_len body) + 8
+
+# Compress (dp, dl) as RFC 1952 gzip and write to `out_path` (zero-copy on body).
+# Returns total compressed byte count, or -1 on compression/write error (cleans up partial file).
+io gz_compress_to_file (out_path, dp, dl, level, no_name, fname_p, fname_l) -> i64
+  cmode = 0 | (level << 4)
+  body = mem_compress dp dl cmode
+  if body == 0
+    return -1
+  end
+  crc = mem_crc32 dp dl 0
+  hdr = bytes_new 64
+  gz_build_header hdr level no_name fname_p fname_l
+  trl = bytes_new 8
+  gz_build_trailer trl crc dl
+  rc1 = file_write out_path hdr
+  if rc1 != 0
+    return -2
+  end
+  rc2 = file_append out_path body
+  if rc2 != 0
+    path_remove out_path
+    return -2
+  end
+  rc3 = file_append out_path trl
+  if rc3 != 0
+    path_remove out_path
+    return -2
+  end
+  (bytes_len hdr) + (bytes_len body) + 8
+
+# Push 2-digit integer with leading pad char (' ' or '0').
+io gz_push_2d (out, v, pad_c)
+  t = v / 10
+  u = v % 10
+  if t == 0
+    bytes_push_u8 out pad_c
+  else
+    bytes_push_u8 out ('0' + t)
+  end
+  bytes_push_u8 out ('0' + u)
+  0
+
+# Format 32-bit Unix epoch `mtime` as exact 12-char UTC `"Mmm DD HH:MM"` (for `-lv`).
+io gz_push_datetime (out, mtime)
+  days = mtime / 86400
+  rem = mtime % 86400
+  hh = rem / 3600
+  mm = (rem % 3600) / 60
+
+  z = days + 719468
+  era = z / 146097
+  doe = z - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  day = doy - (153 * mp + 2) / 5 + 1
+  mon = if mp < 10 then (mp + 3) else (mp - 9) end
+
+  mbase = (mon - 1) * 3
+  bytes_push_u8 out (const_get GZ_MONTHS mbase)
+  bytes_push_u8 out (const_get GZ_MONTHS (mbase + 1))
+  bytes_push_u8 out (const_get GZ_MONTHS (mbase + 2))
+  bytes_push_u8 out ' '
+  gz_push_2d out day ' '
+  bytes_push_u8 out ' '
+  gz_push_2d out hh '0'
+  bytes_push_u8 out ':'
+  gz_push_2d out mm '0'
+  0

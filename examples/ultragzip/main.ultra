@@ -1,24 +1,43 @@
-# examples/ultragzip — 100% pure zero-`extern` (`ext:0`) drop-in `gzip` / `gunzip` / `zcat`
-# utility in UltraLang.
+# examples/ultragzip — 100% pure zero-`extern` (`ext:0`) drop-in replacement for
+# macOS `/usr/bin/gzip` (`gzip` / `gunzip` / `zcat` / `gzcat`) in UltraLang.
+#
 # Supports:
-#   - Default: compress `<file>` -> `<file>.gz` and remove original (unless `-k` or `-c`);
-#              refuses to overwrite existing output unless `-f`
-#   - `-d` / `--decompress`: decompress `<file>.gz` -> `<file>` and remove `.gz` (unless `-k` or `-c`)
-#   - `-c` / `--stdout`: write to stdout, keep original; supports stdin (no files or `-`)
-#   - `-t` / `--test`: verify compressed stream integrity without writing output
-#   - `-l` / `--list`: print compressed/uncompressed/ratio/uncompressed_name table (+ totals)
-#   - `-1`..`-9`, `--fast`, `--best` (default 6): compression level via `mode = format | (level << 4)`
-#   - `--zlib` (RFC 1950 mode 1), `--raw` (RFC 1951 mode 0), `--gzip` (RFC 1952 mode 2, default)
-#   - Combined short flags (`-dc`, `-dk`, `-cf`, `-9kf`, etc.) and `--` end-of-options
+#   - argv[0] personalities: `gunzip` -> default `-d`; `zcat` / `gzcat` -> default `-dc`
+#   - Full RFC 1952 gzip compliance: concatenated multi-member streams (`-dc`, `-t`, `-l`),
+#     FTEXT, FHCRC (CRC16 verified), FEXTRA, FNAME (write unless `-n`; restore under `-N`),
+#     FCOMMENT, reserved flag rejection, XFL (`-1`/`-9`), OS=3, CRC32 + ISIZE verification
+#   - All macOS `/usr/bin/gzip` flags (short, bundled `-dkf`, long `--...`, `--`, `-`):
+#     `-1`..`-9`, `--fast`, `--best`, `-c`/`--stdout`/`--to-stdout`, `-d`/`--decompress`/
+#     `--uncompress`, `-f`/`--force`, `-h`/`--help`, `-k`/`--keep`, `-l`/`--list`,
+#     `-L`/`--license`, `-n`/`--no-name`, `-N`/`--name`, `-q`/`--quiet`, `-r`/`--recursive`,
+#     `-S .suf`/`--suffix .suf`/`--suffix=.suf`, `-t`/`--test`, `-v`/`--verbose`,
+#     `-V`/`--version`, `-a`/`--ascii`, plus `--gzip`/`--zlib`/`--raw` and `GZIP` env var
 
 io err_msg (cfg:GzipCfg, name_p, name_l, msg_p, msg_l)
-  io_write 2 "ultragzip: "
-  io_write 2 name_p name_l
-  io_write 2 ": "
-  io_write 2 msg_p msg_l
-  io_write 2 "\n"
+  if cfg.quiet == 0
+    io_write 2 cfg.prog_name
+    io_write 2 ": "
+    io_write 2 name_p name_l
+    io_write 2 ": "
+    io_write 2 msg_p msg_l
+    io_write 2 "\n"
+  end
   cfg.had_err = 1
   RECORD_ERR
+  0
+
+io emit_gz_hdr_err (cfg:GzipCfg, name_p, name_l, herr)
+  if herr == 1
+    err_msg cfg name_p name_l "not in gzip format" 18
+  elif herr == 2
+    err_msg cfg name_p name_l "unknown compression method" 26
+  elif herr == 3
+    err_msg cfg name_p name_l "invalid header flags" 20
+  elif herr == 4
+    err_msg cfg name_p name_l "unexpected end of file" 22
+  else
+    err_msg cfg name_p name_l "corrupt header CRC16" 20
+  end
   0
 
 io push_right_i64 (out, val, width)
@@ -36,7 +55,11 @@ io push_right_i64 (out, val, width)
 io push_ratio (out, comp, uncomp)
   tmp = bytes_new 16
   if uncomp == 0
-    bytes_push tmp "0.0%"
+    if comp == 0
+      bytes_push tmp "0.0%"
+    else
+      bytes_push tmp "-99.9%"
+    end
   else
     diff = uncomp - comp
     neg = 0
@@ -45,6 +68,9 @@ io push_ratio (out, comp, uncomp)
       diff = 0 - diff
     end
     r10 = (diff * 1000 + (uncomp / 2)) / uncomp
+    if neg != 0 && r10 > 999
+      r10 = 999
+    end
     if neg != 0 && r10 > 0
       bytes_push_u8 tmp '-'
     end
@@ -62,11 +88,50 @@ io push_ratio (out, comp, uncomp)
   bytes_push out tmp
   0
 
-io emit_list_row (cfg:GzipCfg, comp, uncomp, name_p, name_l)
-  out = bytes_new 128
+io emit_verbose_ratio (cfg:GzipCfg, in_p, in_l, out_p, out_l, comp, uncomp)
+  if cfg.verbose == 0 || cfg.quiet != 0
+    return 0
+  end
+  b = bytes_new 128
+  if in_l > 0
+    bytes_push b in_p in_l
+    bytes_push b ":\t  "
+  end
+  push_ratio b comp uncomp
+  if out_l > 0
+    bytes_push b " -- replaced with "
+    bytes_push b out_p out_l
+  end
+  bytes_push_u8 b '\n'
+  io_write 2 b
+  0
+
+io emit_verbose_ok (cfg:GzipCfg, name_p, name_l)
+  if cfg.verbose == 0 || cfg.quiet != 0
+    return 0
+  end
+  b = bytes_new 128
+  bytes_push b name_p name_l
+  bytes_push b ":\t  OK\n"
+  io_write 2 b
+  0
+
+io emit_list_row (cfg:GzipCfg, comp, uncomp, crc, mtime, name_p, name_l)
+  out = bytes_new 160
   if cfg.list_hdr == 0
-    bytes_push out "  compressed uncompressed  ratio uncompressed_name\n"
+    if cfg.verbose != 0
+      bytes_push out "method  crc     date  time    compressed uncompressed  ratio uncompressed_name\n"
+    else
+      bytes_push out "  compressed uncompressed  ratio uncompressed_name\n"
+    end
     cfg.list_hdr = 1
+  end
+  if cfg.verbose != 0
+    bytes_push out "defla "
+    gz_push_hex32 out crc
+    bytes_push_u8 out ' '
+    gz_push_datetime out mtime
+    bytes_push_u8 out ' '
   end
   push_right_i64 out comp 12
   bytes_push_u8 out ' '
@@ -79,122 +144,250 @@ io emit_list_row (cfg:GzipCfg, comp, uncomp, name_p, name_l)
   io_write 1 out
   0
 
-# Returns number of suffix bytes to strip for decompress/list, or 0 if no recognized suffix.
-io strip_suffix_len (fmt, p, n) -> i64
-  if fmt == 2
-    if n > 3 && (str_eq (p + n - 3) 3 ".gz") != 0
-      return 3
+io emit_list_totals (cfg:GzipCfg)
+  out = bytes_new 128
+  if cfg.verbose != 0
+    bytes_push out "                            "
+  end
+  push_right_i64 out cfg.list_comp 12
+  bytes_push_u8 out ' '
+  push_right_i64 out cfg.list_uncomp 12
+  bytes_push_u8 out ' '
+  push_ratio out cfg.list_comp cfg.list_uncomp
+  bytes_push out " (totals)\n"
+  io_write 1 out
+  0
+
+# Append the active compression suffix to `dst`.
+io append_active_suffix (cfg:GzipCfg, dst)
+  if cfg.has_custom_suf != 0
+    bytes_push dst cfg.custom_suf
+  elif cfg.format == 2
+    bytes_push dst ".gz"
+  elif cfg.format == 1
+    bytes_push dst ".zlib"
+  else
+    bytes_push dst ".deflate"
+  end
+  0
+
+# Returns 1 if `(p, n)` already ends with the active compression suffix.
+io has_active_suffix (cfg:GzipCfg, p, n) -> i64
+  if cfg.has_custom_suf != 0
+    sl = bytes_len cfg.custom_suf
+    if sl > 0 && n >= sl && (str_eq (p + n - sl) sl (bytes_ptr cfg.custom_suf) sl) != 0
+      return 1
     end
     return 0
-  elif fmt == 1
+  elif cfg.format == 2
+    if n >= 3 && (str_eq (p + n - 3) 3 ".gz") != 0
+      return 1
+    end
+    return 0
+  elif cfg.format == 1
+    if n >= 5 && (str_eq (p + n - 5) 5 ".zlib") != 0
+      return 1
+    end
+    return 0
+  else
+    if n >= 8 && (str_eq (p + n - 8) 8 ".deflate") != 0
+      return 1
+    end
+    return 0
+  end
+
+# Build decompressed output filename into `out_path` (cleared first).
+# Returns 1 if a recognized suffix was stripped/mapped, 0 otherwise.
+io build_decomp_out_path (cfg:GzipCfg, out_path, p, n) -> i64
+  bytes_clear out_path
+  if cfg.has_custom_suf != 0
+    sl = bytes_len cfg.custom_suf
+    if sl > 0 && n > sl && (str_eq (p + n - sl) sl (bytes_ptr cfg.custom_suf) sl) != 0
+      bytes_push out_path p (n - sl)
+      return 1
+    end
+    return 0
+  end
+  if cfg.format == 2
+    if n > 3 && (str_eq (p + n - 3) 3 ".gz") != 0
+      bytes_push out_path p (n - 3)
+      return 1
+    elif n > 4 && (str_eq (p + n - 4) 4 ".tgz") != 0
+      bytes_push out_path p (n - 4)
+      bytes_push out_path ".tar"
+      return 1
+    elif n > 4 && (str_eq (p + n - 4) 4 ".taz") != 0
+      bytes_push out_path p (n - 4)
+      bytes_push out_path ".tar"
+      return 1
+    elif n > 2 && (str_eq (p + n - 2) 2 ".z") != 0
+      bytes_push out_path p (n - 2)
+      return 1
+    elif n > 2 && (str_eq (p + n - 2) 2 ".Z") != 0
+      bytes_push out_path p (n - 2)
+      return 1
+    end
+    return 0
+  elif cfg.format == 1
     if n > 5 && (str_eq (p + n - 5) 5 ".zlib") != 0
-      return 5
+      bytes_push out_path p (n - 5)
+      return 1
     elif n > 3 && (str_eq (p + n - 3) 3 ".zz") != 0
-      return 3
+      bytes_push out_path p (n - 3)
+      return 1
     elif n > 3 && (str_eq (p + n - 3) 3 ".gz") != 0
-      return 3
+      bytes_push out_path p (n - 3)
+      return 1
     end
     return 0
   else
     if n > 8 && (str_eq (p + n - 8) 8 ".deflate") != 0
-      return 8
+      bytes_push out_path p (n - 8)
+      return 1
     elif n > 4 && (str_eq (p + n - 4) 4 ".raw") != 0
-      return 4
+      bytes_push out_path p (n - 4)
+      return 1
     elif n > 3 && (str_eq (p + n - 3) 3 ".gz") != 0
-      return 3
+      bytes_push out_path p (n - 3)
+      return 1
     end
     return 0
   end
 
-# Handle stdin (`-` or no file arguments). Separate `io` so `io_read_all` & compress/decompress
-# buffers auto-reclaim on return.
+# Build restored path = dirname(orig_path) + basename(fname) into `dst` (cleared first).
+# Prevents path traversal if stored FNAME contains '/' segments.
+io build_restored_name (dst, orig_p, orig_l, fname_p, fname_l) -> i64
+  bytes_clear dst
+  fbase = gz_basename_off fname_p fname_l
+  flen = fname_l - fbase
+  if flen <= 0
+    return 0
+  end
+  fp = fname_p + fbase
+  if (str_eq fp flen ".") != 0 || (str_eq fp flen "..") != 0
+    return 0
+  end
+  dir_end = gz_basename_off orig_p orig_l
+  if dir_end > 0
+    bytes_push dst orig_p dir_end
+  end
+  bytes_push dst fp flen
+  1
+
+# Handle stdin (`-` or no file arguments). Separate `io` so buffers auto-reclaim on return.
 io process_stdin (cfg:GzipCfg)
   fb = io_read_all 0
   if fb == 0
-    err_msg cfg "-" 1 "read error" 10
+    err_msg cfg "(stdin)" 7 "read error" 10
     return 0
   end
+  fp = bytes_ptr fb
+  fl = bytes_len fb
   m = cfg.mode
+
   if m == 1
-    cmode = cfg.format | (cfg.level << 4)
-    out = mem_compress (bytes_ptr fb) (bytes_len fb) cmode
-    if out == 0
-      err_msg cfg "-" 1 "compression failed" 18
-      return 0
+    if cfg.format == 2
+      comp = gz_compress_to_fd 1 fp fl cfg.level cfg.no_name 0 0
+      if comp < 0
+        err_msg cfg "(stdin)" 7 "compression failed" 18
+        return 0
+      end
+      emit_verbose_ratio cfg 0 0 0 0 comp fl
+    else
+      cmode = cfg.format | (cfg.level << 4)
+      out = mem_compress fp fl cmode
+      if out == 0
+        err_msg cfg "(stdin)" 7 "compression failed" 18
+        return 0
+      end
+      io_write 1 out
+      emit_verbose_ratio cfg 0 0 0 0 (bytes_len out) fl
     end
-    io_write 1 out
   elif m == 2
-    out = mem_decompress (bytes_ptr fb) (bytes_len fb) cfg.format
+    if fl == 0
+      err_msg cfg "(stdin)" 7 "unexpected end of file" 22
+      return 0
+    end
+    hdr = alloc GzHdr
+    if cfg.format == 2
+      herr = gz_parse_header fp fl 0 hdr
+      if herr == 1 && cfg.force != 0
+        io_write 1 fb
+        return 0
+      end
+      if herr != 0
+        emit_gz_hdr_err cfg "(stdin)" 7 herr
+        return 0
+      end
+    end
+    out = mem_decompress fp fl cfg.format
     if out == 0
-      err_msg cfg "-" 1 "invalid or corrupt compressed data" 34
+      err_msg cfg "(stdin)" 7 "invalid or corrupt compressed data" 34
       return 0
     end
     io_write 1 out
+    emit_verbose_ratio cfg 0 0 0 0 fl (bytes_len out)
   elif m == 3
-    out = mem_decompress (bytes_ptr fb) (bytes_len fb) cfg.format
-    if out == 0
-      err_msg cfg "-" 1 "invalid or corrupt compressed data" 34
+    if fl == 0
+      err_msg cfg "(stdin)" 7 "unexpected end of file" 22
       return 0
     end
-  else
-    comp = bytes_len fb
-    out = mem_decompress (bytes_ptr fb) comp cfg.format
+    hdr = alloc GzHdr
+    if cfg.format == 2
+      herr = gz_parse_header fp fl 0 hdr
+      if herr != 0
+        emit_gz_hdr_err cfg "(stdin)" 7 herr
+        return 0
+      end
+    end
+    out = mem_decompress fp fl cfg.format
     if out == 0
-      err_msg cfg "-" 1 "invalid or corrupt compressed data" 34
+      err_msg cfg "(stdin)" 7 "invalid or corrupt compressed data" 34
+      return 0
+    end
+    emit_verbose_ok cfg "(stdin)" 7
+  else
+    if fl == 0
+      err_msg cfg "(stdin)" 7 "unexpected end of file" 22
+      return 0
+    end
+    hdr = alloc GzHdr
+    if cfg.format == 2
+      herr = gz_parse_header fp fl 0 hdr
+      if herr != 0
+        emit_gz_hdr_err cfg "(stdin)" 7 herr
+        return 0
+      end
+    end
+    out = mem_decompress fp fl cfg.format
+    if out == 0
+      err_msg cfg "(stdin)" 7 "invalid or corrupt compressed data" 34
       return 0
     end
     uncomp = bytes_len out
-    emit_list_row cfg comp uncomp "stdout" 6
+    crc = if cfg.format == 2 && fl >= 8 then (gz_read_u32le fp (fl - 8)) else (mem_crc32 (bytes_ptr out) uncomp 0) end
+    emit_list_row cfg fl uncomp crc hdr.mtime "(stdin)" 7
     cfg.list_cnt += 1
-    cfg.list_comp += comp
+    cfg.list_comp += fl
     cfg.list_uncomp += uncomp
   end
   0
 
-# Handle a single file path. Separate `io` so `file_read` (`mmap`) & compressed/decompressed
-# buffers auto-reclaim after each file!
-io process_file (cfg:GzipCfg, p, n)
-  if (str_eq p n "-") != 0
-    process_stdin cfg
-    return 0
-  end
-
-  st = path_stat p n
-  if st == -1
-    err_msg cfg p n "No such file or directory" 25
-    return 0
-  end
-  if st == -2
-    err_msg cfg p n "Is a directory" 14
-    return 0
-  end
-
+# Process a single concrete file path (already resolved for directories / implicit suffix).
+# Separate `io` so `file_read` (`mmap`) & compress/decompress buffers auto-reclaim after each file!
+io process_regular_file (cfg:GzipCfg, p, n)
   m = cfg.mode
-
-  # Check suffix & target overwrite BEFORE reading/compressing large files!
-  out_path = bytes_new (n + 16)
+  out_path = bytes_new (n + 32)
   write_file = 0
+
   if m == 1 && cfg.to_stdout == 0
-    write_file = 1
-    bytes_push out_path p n
-    if cfg.format == 2
-      bytes_push out_path ".gz"
-    elif cfg.format == 1
-      bytes_push out_path ".zlib"
-    else
-      bytes_push out_path ".deflate"
-    end
-  elif m == 2 && cfg.to_stdout == 0
-    suf = strip_suffix_len cfg.format p n
-    if suf == 0
-      err_msg cfg p n "unknown suffix -- ignored" 25
+    if (has_active_suffix cfg p n) != 0 && cfg.force == 0
+      err_msg cfg p n "already has suffix -- unchanged" 31
       return 0
     end
     write_file = 1
-    bytes_push out_path p (n - suf)
-  end
-
-  if write_file != 0
+    bytes_push out_path p n
+    append_active_suffix cfg out_path
     ost = path_stat out_path
     if ost == -2
       err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "Is a directory" 14
@@ -204,6 +397,24 @@ io process_file (cfg:GzipCfg, p, n)
       err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "already exists; not overwritten" 31
       return 0
     end
+  elif m == 2 && cfg.to_stdout == 0 && cfg.restore_name == 0
+    has_suf = build_decomp_out_path cfg out_path p n
+    if has_suf == 0
+      err_msg cfg p n "unknown suffix -- ignored" 25
+      return 0
+    end
+    write_file = 1
+    ost = path_stat out_path
+    if ost == -2
+      err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "Is a directory" 14
+      return 0
+    end
+    if ost != -1 && cfg.force == 0
+      err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "already exists; not overwritten" 31
+      return 0
+    end
+  elif m == 2 && cfg.to_stdout == 0
+    write_file = 1
   end
 
   fb = file_read p n
@@ -211,64 +422,513 @@ io process_file (cfg:GzipCfg, p, n)
     err_msg cfg p n "cannot read file" 16
     return 0
   end
+  fp = bytes_ptr fb
+  fl = bytes_len fb
 
   if m == 1
-    cmode = cfg.format | (cfg.level << 4)
-    out = mem_compress (bytes_ptr fb) (bytes_len fb) cmode
-    if out == 0
-      err_msg cfg p n "compression failed" 18
-      return 0
-    end
-    if write_file == 0
-      io_write 1 out
+    if cfg.format == 2
+      if write_file == 0
+        comp = gz_compress_to_fd 1 fp fl cfg.level cfg.no_name p n
+        if comp < 0
+          err_msg cfg p n "compression failed" 18
+          return 0
+        end
+        emit_verbose_ratio cfg p n 0 0 comp fl
+      else
+        comp = gz_compress_to_file out_path fp fl cfg.level cfg.no_name p n
+        if comp == -1
+          err_msg cfg p n "compression failed" 18
+          return 0
+        elif comp == -2
+          err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+          return 0
+        end
+        if cfg.keep == 0
+          path_remove p n
+        end
+        emit_verbose_ratio cfg p n (bytes_ptr out_path) (bytes_len out_path) comp fl
+      end
     else
-      rc = file_write out_path out
-      if rc != 0
-        err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+      cmode = cfg.format | (cfg.level << 4)
+      out = mem_compress fp fl cmode
+      if out == 0
+        err_msg cfg p n "compression failed" 18
         return 0
       end
-      if cfg.keep == 0
-        path_remove p n
+      comp = bytes_len out
+      if write_file == 0
+        io_write 1 out
+        emit_verbose_ratio cfg p n 0 0 comp fl
+      else
+        rc = file_write out_path out
+        if rc != 0
+          err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+          return 0
+        end
+        if cfg.keep == 0
+          path_remove p n
+        end
+        emit_verbose_ratio cfg p n (bytes_ptr out_path) (bytes_len out_path) comp fl
       end
     end
   elif m == 2
-    out = mem_decompress (bytes_ptr fb) (bytes_len fb) cfg.format
-    if out == 0
-      err_msg cfg p n "invalid or corrupt compressed data" 34
+    if fl == 0
+      err_msg cfg p n "unexpected end of file" 22
       return 0
     end
-    if write_file == 0
-      io_write 1 out
-    else
-      rc = file_write out_path out
-      if rc != 0
-        err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+    hdr = alloc GzHdr
+    if cfg.format == 2
+      herr = gz_parse_header fp fl 0 hdr
+      if herr == 1 && cfg.to_stdout != 0 && cfg.force != 0
+        io_write 1 fb
         return 0
       end
-      if cfg.keep == 0
-        path_remove p n
+      if herr != 0
+        emit_gz_hdr_err cfg p n herr
+        return 0
       end
     end
-  elif m == 3
-    out = mem_decompress (bytes_ptr fb) (bytes_len fb) cfg.format
-    if out == 0
-      err_msg cfg p n "invalid or corrupt compressed data" 34
-      return 0
+
+    # Resolve -N restored output path & overwrite protection BEFORE decompressing/writing
+    if write_file != 0 && cfg.restore_name != 0
+      restored = 0
+      if cfg.format == 2 && hdr.fname_len > 0
+        restored = build_restored_name out_path p n (fp + hdr.fname_off) hdr.fname_len
+      end
+      if restored == 0
+        has_suf = build_decomp_out_path cfg out_path p n
+        if has_suf == 0
+          err_msg cfg p n "unknown suffix -- ignored" 25
+          return 0
+        end
+      end
+      ost = path_stat out_path
+      if ost == -2
+        err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "Is a directory" 14
+        return 0
+      end
+      if ost != -1 && cfg.force == 0
+        err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "already exists; not overwritten" 31
+        return 0
+      end
     end
-  else
-    comp = bytes_len fb
-    out = mem_decompress (bytes_ptr fb) comp cfg.format
+
+    out = mem_decompress fp fl cfg.format
     if out == 0
       err_msg cfg p n "invalid or corrupt compressed data" 34
       return 0
     end
     uncomp = bytes_len out
-    suf = strip_suffix_len cfg.format p n
-    disp_len = if suf > 0 then (n - suf) else n end
-    emit_list_row cfg comp uncomp p disp_len
+    if write_file == 0
+      io_write 1 out
+      emit_verbose_ratio cfg p n 0 0 fl uncomp
+    else
+      rc = file_write out_path out
+      if rc != 0
+        err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+        return 0
+      end
+      if cfg.keep == 0
+        path_remove p n
+      end
+      emit_verbose_ratio cfg p n (bytes_ptr out_path) (bytes_len out_path) fl uncomp
+    end
+  elif m == 3
+    if fl == 0
+      err_msg cfg p n "unexpected end of file" 22
+      return 0
+    end
+    hdr = alloc GzHdr
+    if cfg.format == 2
+      herr = gz_parse_header fp fl 0 hdr
+      if herr != 0
+        emit_gz_hdr_err cfg p n herr
+        return 0
+      end
+    end
+    out = mem_decompress fp fl cfg.format
+    if out == 0
+      err_msg cfg p n "invalid or corrupt compressed data" 34
+      return 0
+    end
+    emit_verbose_ok cfg p n
+  else
+    if fl == 0
+      err_msg cfg p n "unexpected end of file" 22
+      return 0
+    end
+    hdr = alloc GzHdr
+    if cfg.format == 2
+      herr = gz_parse_header fp fl 0 hdr
+      if herr != 0
+        emit_gz_hdr_err cfg p n herr
+        return 0
+      end
+    end
+    out = mem_decompress fp fl cfg.format
+    if out == 0
+      err_msg cfg p n "invalid or corrupt compressed data" 34
+      return 0
+    end
+    uncomp = bytes_len out
+    crc = if cfg.format == 2 && fl >= 8 then (gz_read_u32le fp (fl - 8)) else (mem_crc32 (bytes_ptr out) uncomp 0) end
+    disp = bytes_new (n + 64)
+    got_disp = 0
+    if cfg.restore_name != 0 && cfg.format == 2 && hdr.fname_len > 0
+      got_disp = build_restored_name disp p n (fp + hdr.fname_off) hdr.fname_len
+    end
+    if got_disp == 0
+      got_disp = build_decomp_out_path cfg disp p n
+    end
+    if got_disp == 0
+      bytes_clear disp
+      bytes_push disp p n
+    end
+    emit_list_row cfg fl uncomp crc hdr.mtime (bytes_ptr disp) (bytes_len disp)
     cfg.list_cnt += 1
-    cfg.list_comp += comp
+    cfg.list_comp += fl
     cfg.list_uncomp += uncomp
+  end
+  0
+
+# Recursively walk directory `p` via `dir_list_typed`, skipping symlinks & specials.
+io process_dir (cfg:GzipCfg, p, n)
+  listing = dir_list_typed p n
+  if listing == 0
+    err_msg cfg p n "cannot open directory" 21
+    return 0
+  end
+  entries = map_new
+  for_lines lp ll in listing
+    if ll >= 3 && (ptr_read_u8 lp 1) == '\t'
+      kind = ptr_read_u8 lp 0
+      if kind == 'f' || kind == 'd'
+        map_set_i64 entries (lp + 2) (ll - 2) kind
+      end
+    end
+  end
+  map_sort entries 0
+
+  has_slash = if n > 0 && (ptr_read_u8 p (n - 1)) == '/' then 1 else 0 end
+  child = bytes_new (n + 64)
+  cnt = map_len entries
+  for i 0 cnt
+    kp = map_key_ptr entries i
+    kl = map_key_len entries i
+    kind = map_val_i64 entries i
+    bytes_clear child
+    bytes_push child p n
+    if has_slash == 0
+      bytes_push_u8 child '/'
+    end
+    bytes_push child kp kl
+    if kind == 'd'
+      process_dir cfg (bytes_ptr child) (bytes_len child)
+    else
+      process_regular_file cfg (bytes_ptr child) (bytes_len child)
+    end
+  end
+  0
+
+# Entry point for each top-level file/dir/stdin operand.
+io process_operand (cfg:GzipCfg, p, n)
+  if (str_eq p n "-") != 0
+    process_stdin cfg
+    return 0
+  end
+
+  st = path_stat p n
+  m = cfg.mode
+
+  # In decompress/test/list mode, if `foo` doesn't exist, check `foo<suf>` (like macOS gzip)
+  if st == -1 && m != 1
+    alt = bytes_new (n + 16)
+    bytes_push alt p n
+    append_active_suffix cfg alt
+    ast = path_stat alt
+    if ast >= 0
+      process_regular_file cfg (bytes_ptr alt) (bytes_len alt)
+      return 0
+    elif ast == -3 && (cfg.to_stdout != 0 || cfg.force != 0 || m == 3 || m == 4)
+      process_regular_file cfg (bytes_ptr alt) (bytes_len alt)
+      return 0
+    end
+  end
+
+  if st == -1
+    err_msg cfg p n "No such file or directory" 25
+    return 0
+  end
+  if st == -2
+    if cfg.recursive != 0
+      process_dir cfg p n
+    else
+      err_msg cfg p n "is a directory" 14
+    end
+    return 0
+  end
+  if st == -3
+    if cfg.to_stdout == 0 && cfg.force == 0 && m != 3 && m != 4
+      err_msg cfg p n "is not a regular file" 21
+      return 0
+    end
+  end
+
+  process_regular_file cfg p n
+  0
+
+io print_help (cfg:GzipCfg)
+  io_write 2 "ultragzip 0.43 (macOS gzip drop-in, RFC 1952)\n"
+  io_write 2 "usage: "
+  io_write 2 cfg.prog_name
+  io_write 2 " [-123456789acdfhklLNnqrtVv] [-S .suffix] [<file> [<file> ...]]\n"
+  io_write 2 " -1 --fast            fastest (worst) compression\n"
+  io_write 2 " -2 .. -8             set compression level\n"
+  io_write 2 " -9 --best            best (slowest) compression\n"
+  io_write 2 " -c --stdout          write to stdout, keep original files\n"
+  io_write 2 "    --to-stdout\n"
+  io_write 2 " -d --decompress      uncompress files\n"
+  io_write 2 "    --uncompress\n"
+  io_write 2 " -f --force           force overwriting & compress links\n"
+  io_write 2 " -h --help            display this help\n"
+  io_write 2 " -k --keep            don't delete input files during operation\n"
+  io_write 2 " -l --list            list compressed file contents\n"
+  io_write 2 " -L --license         display program license\n"
+  io_write 2 " -N --name            save or restore original file name\n"
+  io_write 2 " -n --no-name         don't save original file name or time stamp\n"
+  io_write 2 " -q --quiet           output no warnings\n"
+  io_write 2 " -r --recursive       recursively compress files in directories\n"
+  io_write 2 " -S .suf              use suffix .suf instead of .gz\n"
+  io_write 2 "    --suffix .suf\n"
+  io_write 2 " -t --test            test compressed file\n"
+  io_write 2 " -V --version         display program version\n"
+  io_write 2 " -v --verbose         print extra statistics\n"
+  0
+
+io print_version ()
+  io_write 2 "ultragzip 0.43 (RFC 1952 compatible with Apple gzip)\n"
+  0
+
+io print_license ()
+  io_write 2 "ultragzip 0.43 (UltraLang pure zero-extern RFC 1952 gzip implementation)\n"
+  0
+
+# Detect argv[0] personality (`gunzip` -> -d, `zcat`/`gzcat` -> -dc) via `ps -o comm= -p $PPID`.
+# Returns: 0 = gzip (default), 1 = gunzip, 2 = zcat/gzcat.
+io detect_personality (cfg:GzipCfg) -> i64
+  out = bytes_new 256
+  rc = proc_exec "ps -o comm= -p $PPID" out
+  if rc != 0
+    return 0
+  end
+  p = bytes_ptr out
+  n = bytes_len out
+  while n > 0
+    last = ptr_read_u8 p (n - 1)
+    if last == '\n' || last == '\r' || last == ' ' || last == '\t'
+      n -= 1
+    else
+      break
+    end
+  end
+  boff = gz_basename_off p n
+  bp = p + boff
+  bl = n - boff
+  if bl <= 0
+    return 0
+  end
+  if (mem_find bp bl "gunzip" 6) >= 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "gunzip"
+    return 1
+  elif (mem_find bp bl "gzcat" 5) >= 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "gzcat"
+    return 2
+  elif (mem_find bp bl "zcat" 4) >= 0
+    bytes_clear cfg.prog_name
+    bytes_push cfg.prog_name "zcat"
+    return 2
+  end
+  0
+
+# Set custom suffix into `cfg`, returning 0 on OK or 1 on invalid (empty) suffix.
+io set_suffix (cfg:GzipCfg, sp, sl) -> i64
+  if sl <= 0
+    io_write 2 cfg.prog_name
+    io_write 2 ": invalid empty suffix\n"
+    return 1
+  end
+  bytes_clear cfg.custom_suf
+  bytes_push cfg.custom_suf sp sl
+  cfg.has_custom_suf = 1
+  0
+
+# Parse options from a single option token `(ap, al)`.
+# `flags` is an i64[6] array:
+#   flags[0] = flag_d, flags[1] = flag_t, flags[2] = flag_l,
+#   flags[3] = flag_h, flags[4] = flag_V, flags[5] = flag_L
+# Returns:
+#   0 = OK
+#   1 = CLI error
+#   2 = needs next token as `-S` / `--suffix` argument
+io parse_option_token (cfg:GzipCfg, flags:i64[], ap, al) -> i64
+  if al >= 2 && (ptr_read_u8 ap 1) == '-'
+    if (str_eq ap al "--decompress") != 0 || (str_eq ap al "--uncompress") != 0
+      flags[0] = 1
+    elif (str_eq ap al "--stdout") != 0 || (str_eq ap al "--to-stdout") != 0
+      cfg.to_stdout = 1
+    elif (str_eq ap al "--keep") != 0
+      cfg.keep = 1
+    elif (str_eq ap al "--force") != 0
+      cfg.force = 1
+    elif (str_eq ap al "--test") != 0
+      flags[1] = 1
+    elif (str_eq ap al "--list") != 0
+      flags[2] = 1
+    elif (str_eq ap al "--quiet") != 0
+      cfg.quiet = 1
+    elif (str_eq ap al "--verbose") != 0
+      cfg.verbose = 1
+    elif (str_eq ap al "--no-name") != 0
+      cfg.no_name = 1
+      cfg.restore_name = 0
+    elif (str_eq ap al "--name") != 0
+      cfg.no_name = 0
+      cfg.restore_name = 1
+    elif (str_eq ap al "--recursive") != 0
+      cfg.recursive = 1
+    elif (str_eq ap al "--fast") != 0
+      cfg.level = 1
+    elif (str_eq ap al "--best") != 0
+      cfg.level = 9
+    elif (str_eq ap al "--ascii") != 0
+      # accepted and ignored on Unix
+      cfg.level = cfg.level
+    elif (str_eq ap al "--help") != 0
+      flags[3] = 1
+    elif (str_eq ap al "--version") != 0
+      flags[4] = 1
+    elif (str_eq ap al "--license") != 0
+      flags[5] = 1
+    elif (str_eq ap al "--suffix") != 0
+      return 2
+    elif al >= 9 && (str_eq ap 9 "--suffix=") != 0
+      return (set_suffix cfg (ap + 9) (al - 9))
+    elif (str_eq ap al "--zlib") != 0
+      cfg.format = 1
+    elif (str_eq ap al "--raw") != 0
+      cfg.format = 0
+    elif (str_eq ap al "--gzip") != 0
+      cfg.format = 2
+    else
+      io_write 2 cfg.prog_name
+      io_write 2 ": unrecognized option '"
+      io_write 2 ap al
+      io_write 2 "'\n"
+      return 1
+    end
+    return 0
+  end
+
+  j = 1
+  while j < al
+    c = ptr_read_u8 ap j
+    if c == 'S'
+      if j + 1 < al
+        return (set_suffix cfg (ap + j + 1) (al - j - 1))
+      else
+        return 2
+      end
+    end
+    match c
+      'd' => flags[0] = 1
+      'c' => cfg.to_stdout = 1
+      'k' => cfg.keep = 1
+      'f' => cfg.force = 1
+      't' => flags[1] = 1
+      'l' => flags[2] = 1
+      'q' => cfg.quiet = 1
+      'v' => cfg.verbose = 1
+      'n' =>
+        cfg.no_name = 1
+        cfg.restore_name = 0
+      'N' =>
+        cfg.no_name = 0
+        cfg.restore_name = 1
+      'r' => cfg.recursive = 1
+      'a' => cfg.level = cfg.level
+      'h' => flags[3] = 1
+      'V' => flags[4] = 1
+      'L' => flags[5] = 1
+      '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => cfg.level = c - '0'
+      _ =>
+        io_write 2 cfg.prog_name
+        io_write 2 ": invalid option -- '"
+        b = bytes_new 4
+        bytes_push_u8 b c
+        io_write 2 b
+        io_write 2 "'\n"
+        return 1
+    end
+    j += 1
+  end
+  0
+
+# Parse whitespace-separated options from the `GZIP` environment variable (if set).
+io parse_gzip_env (cfg:GzipCfg, flags:i64[]) -> i64
+  ev = env_get "GZIP"
+  if ev == 0
+    return 0
+  end
+  ep = bytes_ptr ev
+  el = bytes_len ev
+  pos = 0
+  need_suf = 0
+  while pos < el
+    while pos < el
+      ch = ptr_read_u8 ep pos
+      if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+        pos += 1
+      else
+        break
+      end
+    end
+    if pos >= el
+      break
+    end
+    start = pos
+    while pos < el
+      ch = ptr_read_u8 ep pos
+      if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+        break
+      end
+      pos += 1
+    end
+    tlen = pos - start
+    tp = ep + start
+    if need_suf != 0
+      rc = set_suffix cfg tp tlen
+      if rc != 0
+        return 1
+      end
+      need_suf = 0
+    elif tlen >= 2 && (ptr_read_u8 tp 0) == '-'
+      if tlen == 2 && (ptr_read_u8 tp 1) == '-'
+        break
+      end
+      prc = parse_option_token cfg flags tp tlen
+      if prc == 1
+        return 1
+      elif prc == 2
+        need_suf = 1
+      end
+    end
+  end
+  if need_suf != 0
+    io_write 2 cfg.prog_name
+    io_write 2 ": option requires an argument -- 'S'\n"
+    return 1
   end
   0
 
@@ -280,75 +940,49 @@ io main ()
   cfg.to_stdout = 0
   cfg.keep = 0
   cfg.force = 0
+  cfg.no_name = 0
+  cfg.restore_name = 0
+  cfg.quiet = 0
+  cfg.verbose = 0
+  cfg.recursive = 0
+  cfg.has_custom_suf = 0
+  cfg.custom_suf = bytes_new 16
+  cfg.prog_name = bytes_new 16
+  bytes_push cfg.prog_name "ultragzip"
   cfg.had_err = 0
   cfg.list_hdr = 0
   cfg.list_cnt = 0
   cfg.list_comp = 0
   cfg.list_uncomp = 0
 
+  # flags: [0]=d, [1]=t, [2]=l, [3]=h, [4]=V, [5]=L
+  flags = array i64 6
+  cli_err = parse_gzip_env cfg flags
+
   argc = arg_count
   files = vec_new 16
   end_opts = 0
-  flag_d = 0
-  flag_t = 0
-  flag_l = 0
-  cli_err = 0
+  need_suf = 0
 
   i = 0
   while i < argc
     ap = arg_ptr i
     al = arg_len i
-    if end_opts == 0 && al >= 2 && (ptr_read_u8 ap 0) == '-'
+    if need_suf != 0
+      src = set_suffix cfg ap al
+      if src != 0
+        cli_err = 1
+      end
+      need_suf = 0
+    elif end_opts == 0 && al >= 2 && (ptr_read_u8 ap 0) == '-'
       if al == 2 && (ptr_read_u8 ap 1) == '-'
         end_opts = 1
-      elif (ptr_read_u8 ap 1) == '-'
-        if (str_eq ap al "--decompress") != 0 || (str_eq ap al "--uncompress") != 0
-          flag_d = 1
-        elif (str_eq ap al "--stdout") != 0 || (str_eq ap al "--to-stdout") != 0
-          cfg.to_stdout = 1
-        elif (str_eq ap al "--keep") != 0
-          cfg.keep = 1
-        elif (str_eq ap al "--force") != 0
-          cfg.force = 1
-        elif (str_eq ap al "--test") != 0
-          flag_t = 1
-        elif (str_eq ap al "--list") != 0
-          flag_l = 1
-        elif (str_eq ap al "--fast") != 0
-          cfg.level = 1
-        elif (str_eq ap al "--best") != 0
-          cfg.level = 9
-        elif (str_eq ap al "--zlib") != 0
-          cfg.format = 1
-        elif (str_eq ap al "--raw") != 0
-          cfg.format = 0
-        elif (str_eq ap al "--gzip") != 0
-          cfg.format = 2
-        else
-          io_write 2 "ultragzip: unrecognized option '"
-          io_write 2 ap al
-          io_write 2 "'\n"
-          cli_err = 1
-        end
       else
-        for j 1 al
-          c = ptr_read_u8 ap j
-          match c
-            'd' => flag_d = 1
-            'c' => cfg.to_stdout = 1
-            'k' => cfg.keep = 1
-            'f' => cfg.force = 1
-            't' => flag_t = 1
-            'l' => flag_l = 1
-            '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => cfg.level = c - '0'
-            _ =>
-              io_write 2 "ultragzip: invalid option -- '"
-              b = bytes_new 4
-              bytes_push_u8 b c
-              io_write 2 b
-              io_write 2 "'\n"
-              cli_err = 1
-          end
+        prc = parse_option_token cfg flags ap al
+        if prc == 1
+          cli_err = 1
+        elif prc == 2
+          need_suf = 1
         end
       end
     else
@@ -357,11 +991,49 @@ io main ()
     i += 1
   end
 
-  if flag_l != 0
+  if need_suf != 0
+    io_write 2 cfg.prog_name
+    io_write 2 ": option requires an argument -- 'S'\n"
+    cli_err = 1
+  end
+
+  if flags[3] != 0
+    START 1
+    detect_personality cfg
+    print_help cfg
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if flags[4] != 0
+    START 1
+    print_version
+    FINISH
+    exit (reg_get exit_code)
+  end
+  if flags[5] != 0
+    START 1
+    print_license
+    FINISH
+    exit (reg_get exit_code)
+  end
+
+  # Detect argv[0] personality (`gunzip`, `zcat`, `gzcat`) only when mode isn't already fixed.
+  # Zero fork overhead for `-dc`, `-t`, `-l`!
+  if cli_err == 0 && flags[1] == 0 && flags[2] == 0 && (flags[0] == 0 || cfg.to_stdout == 0)
+    pers = detect_personality cfg
+    if pers == 1
+      flags[0] = 1
+    elif pers == 2
+      flags[0] = 1
+      cfg.to_stdout = 1
+    end
+  end
+
+  if flags[2] != 0
     cfg.mode = 4
-  elif flag_t != 0
+  elif flags[1] != 0
     cfg.mode = 3
-  elif flag_d != 0
+  elif flags[0] != 0
     cfg.mode = 2
   else
     cfg.mode = 1
@@ -382,12 +1054,12 @@ io main ()
   else
     for k 0 nfiles
       idx = files[k]
-      process_file cfg (arg_ptr idx) (arg_len idx)
+      process_operand cfg (arg_ptr idx) (arg_len idx)
     end
   end
 
   if cfg.mode == 4 && cfg.list_cnt >= 2
-    emit_list_row cfg cfg.list_comp cfg.list_uncomp "(totals)" 8
+    emit_list_totals cfg
   end
 
   FINISH
