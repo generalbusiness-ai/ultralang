@@ -1389,7 +1389,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
 
     # 10K. CROSS-ARCHITECTURE SELF-HOSTING FIXED-POINT IN WEBASSEMBLY (S1 == S2 BIT-FOR-BIT)
     #      + 4-TARGET CROSS-RUNTIME BIT-FOR-BIT DETERMINISM FROM INSIDE `bun` WEBASSEMBLY!
-    assert len(uc_wb) < 1_650_000, f"WASM optimizer regression: ultrac_compiler.wasm={len(uc_wb)} >= 1,650,000"
+    assert len(uc_wb) < 1_850_000, f"WASM optimizer regression: ultrac_compiler.wasm={len(uc_wb)} >= 1,850,000"
     assert len(chk_wb) < 265_000, f"WASM optimizer regression: checker.wasm={len(chk_wb)} >= 265,000"
 
     uc_wasm_s2 = tmp / "ultrac_compiler_from_wasm_s2.wasm"

@@ -390,6 +390,7 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
                         | "inv"
                         | "io"
                         | "test"
+                        | "fiber"
                         | "extern"
                         | "ext"
                         | "use"
@@ -467,6 +468,7 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
                         | "inv"
                         | "io"
                         | "test"
+                        | "fiber"
                         | "extern"
                         | "ext"
                         | "use"
@@ -482,7 +484,7 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
             continue;
         }
         match first {
-            "io" | "test" => {
+            "io" | "test" | "fiber" => {
                 in_io = true;
                 io_depth = 0;
             }
@@ -1118,8 +1120,21 @@ fn collect_local_defined_syms(module: &Module) -> HashSet<String> {
     }
     for io in &module.ios {
         syms.insert(io.name.clone());
+        if let Some(fname) = io.name.strip_prefix("__finit_") {
+            syms.insert(fname.to_string());
+        }
     }
     syms
+}
+
+fn parse_fiber_lower_error(msg: String) -> ParseError {
+    if let Some(rest) = msg.strip_prefix("line ")
+        && let Some((num_str, tail)) = rest.split_once(": ")
+        && let Ok(line) = num_str.parse::<usize>()
+    {
+        return ParseError::new(line, tail.to_string());
+    }
+    ParseError::new(1, msg)
 }
 
 /// Parses an ultralang flat text module into a validated AST.
@@ -1292,8 +1307,31 @@ fn parse_module_in_graph(
         }
     };
 
+    // 2.5. Lower stackless `fiber` declarations and `fiber_new`/`fiber_step`/`fiber_result`
+    //      intrinsics cleanly after `use` expansion so imported and local fibers share one
+    //      consistent dispatch & arity table before parsing into standard UltraIR.
+    let imported_fibers: HashMap<String, usize> = deps_merged
+        .ios
+        .iter()
+        .filter_map(|io| {
+            io.name
+                .strip_prefix("__finit_")
+                .map(|fname| (fname.to_string(), io.params.len()))
+        })
+        .collect();
+    let lowered_src = match crate::fiber_lower::lower_fibers_source_with_imported(
+        &rewritten_src,
+        &imported_fibers,
+    ) {
+        Ok((s, _)) => s,
+        Err(e) => {
+            graph.visiting.pop();
+            return Err(parse_fiber_lower_error(e));
+        }
+    };
+
     // 3. Parse this module's own body (skipping `use`/`export` already processed above).
-    let mut local_mod = match parse_single_module_body(&rewritten_src, deps_merged.state.as_ref()) {
+    let mut local_mod = match parse_single_module_body(&lowered_src, deps_merged.state.as_ref()) {
         Ok(m) => m,
         Err(e) => {
             graph.visiting.pop();
@@ -1317,6 +1355,18 @@ fn parse_module_in_graph(
         }
         let mut privs = HashSet::new();
         for sym in &defined_local {
+            if sym == "__fiber_dispatch" {
+                continue;
+            }
+            if let Some(fname) = sym
+                .strip_prefix("__finit_")
+                .or_else(|| sym.strip_prefix("__fstep_"))
+            {
+                if !exp_set.contains(fname) {
+                    privs.insert(sym.clone());
+                }
+                continue;
+            }
             if !exp_set.contains(sym) && !(is_root && sym == "main") {
                 privs.insert(sym.clone());
             }
@@ -1326,6 +1376,20 @@ fn parse_module_in_graph(
         let mut privs = HashSet::new();
         let mut exp_set = all_imported_exports;
         for sym in &defined_local {
+            if sym == "__fiber_dispatch" {
+                continue;
+            }
+            if let Some(fname) = sym
+                .strip_prefix("__finit_")
+                .or_else(|| sym.strip_prefix("__fstep_"))
+            {
+                if is_file_private_name(fname) {
+                    privs.insert(sym.clone());
+                } else {
+                    exp_set.insert(sym.clone());
+                }
+                continue;
+            }
             if is_file_private_name(sym) {
                 privs.insert(sym.clone());
             } else {

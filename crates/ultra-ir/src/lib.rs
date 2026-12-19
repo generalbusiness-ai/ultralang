@@ -1,6 +1,7 @@
 //! Canonical flat SSA intermediate representation for ultralang.
 
 pub mod binary;
+pub mod fiber_lower;
 pub mod format;
 pub mod hash;
 pub mod interval;
@@ -867,11 +868,21 @@ impl Module {
             }
             self.invs.push(inv);
         }
+        let mut merged_fiber_dispatch = false;
         for io in other.ios {
+            if io.name == "__fiber_dispatch"
+                && self.ios.iter().any(|x| x.name == "__fiber_dispatch")
+            {
+                merged_fiber_dispatch = true;
+                continue;
+            }
             if self.ios.iter().any(|x| x.name == io.name) {
                 return Err(format!("duplicate `io` definition `{}` across files", io.name));
             }
             self.ios.push(io);
+        }
+        if merged_fiber_dispatch {
+            fiber_lower::rebuild_fiber_dispatch_in_module(self);
         }
         for t in other.tests {
             if self.tests.iter().any(|x| x.name == t.name) {

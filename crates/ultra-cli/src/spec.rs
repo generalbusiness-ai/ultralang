@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.75 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.76 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted, OR library dir `lib.ultra`).
 Modules (Rust + self-hosted `ultrac`, 10x fewer tokens, zero manifest/registration): `use <pkg>` / `use <pkg>/<submod>` auto-discovered via `ULTRA_LIB_PATH`, `--lib-dir`, and ancestor `./lib/` dirs (`use std`, `use web/html`, `use web/http`, `use crypto`, `use encoding`, `use binfmt`, `use compiler`, `use fiber`, `use actor`), plus `use ./rel`, `use ../rel`, `use ... as alias` (`alias.fn`/`x:alias.Struct`/`alias.CONST`), `_private` (0-token file-private mangling), optional `export sym` whitelist.
@@ -71,6 +71,7 @@ Invariants (BFS; flags `dead_tx`; anonymous `inv <pred>` -> `inv_<idx>`; honest 
   env_get $S (bytes/0) | proc_exec "cmd"|buf [out_buf] / proc_exec ptr len out_buf (/bin/sh -c; out_buf!=0 appends stdout to bytes, stderr inherited; 0 inherits stdio; rc 0..255/128+sig/-1)
   re_compile "pat"|buf [f] / re_compile p n f (1=ERE,2=ICASE,4=NL; h/0) | re_match re $S (0/1) | re_find re $S ((start<<32)|len/-1)
   clock_ns | sleep_us us | exit code | arg_count | arg_len i | arg_ptr i (**PITFALL: arg_ptr 0 = 1st user arg, NOT argv[0]!**) | hotswap_poll
+- Fibers & direct-syscall reactor: `fiber <name> (<params>)` with `yield [v]` / `yield_wait_read fd` / `yield_wait_write fd` / `yield_sleep ms` -> `fiber_new name args..`, `fiber_step f [v]` (0=DONE,1=YIELD,2=READ,3=WRITE,4=TIMER), `fiber_result f`; zero-`cc` `net_set_nonblock fd`, `net_poll_new`, `net_poll_add pfd fd mask` (1=R,2=W), `net_poll_wait pfd fds evs ms`, `net_poll_close pfd` (kqueue/epoll, `EAGAIN -> -2`).
 - SIMD/LUTs: `const T = [0,'a',0xFF]` (const_get T i, const_len T); `lut STOP = [0..31,'"','\\']` | `lut NON_WS = ~[' ','\t','\n','\r']`.
   str_eq p n "lit"|str_eq p1 l1 p2 l2, mem_eq a b n, mem_cmp a al b bl, mem_cmp_ci a al b bl, mem_find h hl n nl, mem_find_u8 p n c, mem_count_u8 p n c, mem_count_class p n LUT, mem_count_runs p n LUT in, mem_find_class p n LUT, mem_hash p n, mem_crc32 $S [seed] (IEEE 32b), mem_sha256 $S (64B hex bytes), mem_compress $S [m] / mem_decompress $S [m] (bytes/0; m&0xF: 0=raw DEFLATE,1=zlib,2=gzip; m>>4: lvl 0|1..9), mem_copy d s n, mem_set d b n, fmt_i64 v d cap, parse_i64 p n.
 - Low-level/state: ptr_read_u8/i32/i64 p off, ptr_write_u8/i32/i64 p off v, buf_alloc N, buf_get_u8/u32/i64, buf_set_u8/i32/i64, reg_get r, tbl_has/tbl_get/tbl_count, rel_count.
