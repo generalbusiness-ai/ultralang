@@ -24,6 +24,7 @@ Verifies:
 
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -738,6 +739,109 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     print(f"  PASS  EXACT EXECUTABLE FIXED-POINT: sha256(ultrac_native_s2) == sha256(ultrac_native_s3) == {sha3}")
     print(f"  PASS  codesign -v --verbose=4: valid on disk | nm -u: 0 libc symbols | ZERO subprocesses")
     print(f"  PASS  ultrac_native_s3 hash & emit-c == ultrac_s1 BIT-FOR-BIT | std/blake3 --native ({dt_b3*1000:.1f} ms) 3/3 vectors EXACT")
+
+    print("\n=== 10. Zero-Rust, Zero-C, Zero-`cc`, Zero-`libc` Self-Hosted Toolchain Proofs (`ultrac_native_s3`, PATH='') ===")
+
+    # 10A. Self-hosted formal verification (`std/checker` embedded in `ultrac_native_s3 check`) across ALL 34/34 examples/*/
+    examples_root = REPO_ROOT / "examples"
+    app_dirs = sorted(d for d in examples_root.iterdir() if d.is_dir() and (d / "schema.ultra").is_file())
+    assert len(app_dirs) == 34, f"expected 34 examples/*/ apps, found {len(app_dirs)}"
+    t0_chk = time.perf_counter()
+    total_states = 0
+    for d in app_dirs:
+        p_app, _ = run([str(nat_s3), "check", str(d), "--std-dir", str(STD_DIR)], env=env_empty)
+        line = p_app.stdout.decode().strip()
+        m = re.search(r"states:(\d+) exhaustive:(true|false)", line)
+        assert m and m.group(2) == "true", f"{d.name} failed exhaustive check: {line!r}"
+        total_states += int(m.group(1))
+    dt_chk34 = (time.perf_counter() - t0_chk) * 1000.0
+    assert total_states == 11159, f"expected exact 11,159 reachable states across 34/34 apps, got {total_states}"
+
+    # Negative formal-verification check: deliberately buggy schema.ultra MUST exit 1 with exact counterexample trace
+    bug_schema = tmp / "buggy_schema.ultra"
+    bug_schema.write_text(
+        "state Buggy\n"
+        "reg x 0..10 0\n"
+        "inv x_lt_3 expr x < 3\n"
+        "tx INC ()\n"
+        "guard x < 10\n"
+        "x = x + 1\n"
+    )
+    p_bug, _ = run([str(nat_s3), "check", str(bug_schema)], env=env_empty, check=False)
+    assert p_bug.returncode == 1, f"expected rc=1 on buggy schema, got {p_bug.returncode}"
+    bug_err = p_bug.stderr.decode()
+    assert "x_lt_3" in bug_err and "init -> INC -> INC -> INC" in bug_err, f"unexpected buggy schema stderr: {bug_err!r}"
+    print(f"  PASS  10A: ultrac_native_s3 check (PATH='') -> 34/34 examples/*/, exact {total_states:,}/11,159 states, exhaustive:true ({dt_chk34:.1f} ms) + buggy schema counterexample caught")
+
+    # 10B. Zero-`cc` native ARM64 `ultrac_native_s3 test --native std` (PATH='') + negative assert_eq + `run --native`
+    p_ntest, dt_ntest = run([str(nat_s3), "test", "--native", str(STD_DIR), "--std-dir", str(STD_DIR)], env=env_empty)
+    nt_out = p_ntest.stdout.decode()
+    nt_pass = [ln for ln in nt_out.splitlines() if ln.startswith("  PASS ")]
+    nt_fail = [ln for ln in nt_out.splitlines() if ln.startswith("  FAIL ")]
+    nt_n = len(nt_pass)
+    assert not nt_fail and nt_n >= 60 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
+
+    f_nfail = tmp / "native_fail_test.ultra"
+    f_nfail.write_text(
+        "test native_fail\n"
+        "  assert_eq 2 3\n"
+        "end\n"
+        "test native_pass\n"
+        "  assert (1 < 2)\n"
+        "  assert_eq 42 42\n"
+        "  assert_ne 1 2\n"
+        "end\n"
+    )
+    p_nf, _ = run([str(nat_s3), "test", "--native", str(f_nfail)], env=env_empty, check=False)
+    assert p_nf.returncode == 1, f"expected rc=1 for failing native test, got {p_nf.returncode}"
+    nf_out = p_nf.stdout.decode()
+    nf_err = p_nf.stderr.decode()
+    assert "  FAIL native_fail" in nf_out and "  PASS native_pass" in nf_out and "1/2 tests passed" in nf_out, nf_out
+    assert "assert_eq failed at line 2: got 2 != expected 3" in nf_err, nf_err
+
+    f_nrun = tmp / "native_run_args.ultra"
+    f_nrun.write_text(
+        "io main ()\n"
+        "  out = bytes_new 64\n"
+        "  bytes_push_i64 out arg_count\n"
+        "  for i in 0..arg_count\n"
+        "    bytes_push_u8 out 124\n"
+        "    bytes_push out (arg_ptr i) (arg_len i)\n"
+        "  end\n"
+        "  bytes_push_u8 out 10\n"
+        "  io_write 1 (bytes_ptr out) (bytes_len out)\n"
+        "  return 9\n"
+        "end\n"
+    )
+    p_nr, _ = run([str(nat_s3), "run", "--native", str(f_nrun), "--", "alpha", "hello world", "it's ok"], env=env_empty, check=False)
+    assert p_nr.returncode == 9 and p_nr.stdout == b"3|alpha|hello world|it's ok\n", (p_nr.returncode, p_nr.stdout, p_nr.stderr)
+    print(f"  PASS  10B: ultrac_native_s3 test --native std (PATH='') -> {nt_n}/{nt_n} tests passed ({dt_ntest*1000:.1f} ms) + failing assert_eq isolation + run --native args")
+
+    # 10C. Zero-`cc` native ARM64 build of flagship drop-in `examples/ultrawc` + 165/165 `/usr/bin/wc` parity!
+    wc_nat = Path("/tmp/ultrawc_native")
+    if wc_nat.exists():
+        wc_nat.unlink()
+    wc_build_times = []
+    for _ in range(3):
+        _, dt_wb = run(
+            [str(nat_s3), "build", "--native", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_nat)],
+            env=env_empty,
+        )
+        wc_build_times.append(dt_wb * 1000.0)
+    wc_sz = wc_nat.stat().st_size
+    assert min(wc_build_times) < 50.0, f"expected fast native ultrawc compile, got {wc_build_times}"
+    p_wcs, _ = run(["codesign", "-v", "--verbose=4", str(wc_nat)])
+    assert "valid on disk" in p_wcs.stderr.decode("utf-8", "replace")
+    p_wnm, _ = run(["nm", "-u", str(wc_nat)])
+    assert p_wnm.stdout.strip() == b"", f"expected 0 libc symbols in ultrawc_native, got {p_wnm.stdout!r}"
+
+    wc_shim = tmp / "ultrawc_native_shim.sh"
+    wc_shim.write_text(f'#!/bin/sh\ncp "{wc_nat}" "$4"\nchmod +x "$4"\n')
+    wc_shim.chmod(0o755)
+    p_wc165, dt_wc165 = run(["python3", str(REPO_ROOT / "examples" / "ultrawc" / "test_ultrawc.py"), str(wc_shim)])
+    wc165_line = p_wc165.stdout.decode().strip()
+    assert "165/165" in wc165_line, wc165_line
+    print(f"  PASS  10C: ultrac_native_s3 build --native examples/ultrawc (PATH=''): {wc_sz:,} B in {min(wc_build_times):.2f} ms, nm -u empty, codesign OK -> {wc165_line} ({dt_wc165*1000:.1f} ms)")
 
 
 def main():

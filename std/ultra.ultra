@@ -2339,7 +2339,7 @@ io __u_is_top_decl (c:__UComp)
   if c.tcnt == 0 || (__u_tok_kind c 0) != 1
     return 0
   end
-  if (__u_tok_eq c 0 "use" 3) != 0; return 1; end
+  if (__u_tok_eq c 0 "use" 3) != 0 && c.tcnt >= 2 && ((__u_tok_kind c 1) == 1 || (__u_tok_kind c 1) == 8); return 1; end
   if (__u_tok_eq c 0 "state" 5) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "reg" 3) != 0 && c.tcnt >= 3 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "inv" 3) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
@@ -2468,15 +2468,22 @@ io __u_compile_raw (src_p, src_l, err_buf)
         s_fields = 0
         continue
       end
-      if (__u_tok_kind c 0) == 1
-        bytes_clear fk_buf
-        bytes_push_i64 fk_buf in_struct
-        bytes_push_u8 fk_buf ':'
-        bytes_push fk_buf (__u_tok_ptr c 0) (__u_tok_len c 0)
-        map_set_i64 c.field_map (bytes_ptr fk_buf) (bytes_len fk_buf) (s_fields << 3)
-        s_fields += 1
+      if (__u_is_top_decl c) != 0
+        ssv:vec = c.struct_size
+        ssv[in_struct] = if s_fields > 0 then (s_fields << 3) else 8 end
+        in_struct = -1
+        s_fields = 0
+      else
+        if (__u_tok_kind c 0) == 1
+          bytes_clear fk_buf
+          bytes_push_i64 fk_buf in_struct
+          bytes_push_u8 fk_buf ':'
+          bytes_push fk_buf (__u_tok_ptr c 0) (__u_tok_len c 0)
+          map_set_i64 c.field_map (bytes_ptr fk_buf) (bytes_len fk_buf) (s_fields << 3)
+          s_fields += 1
+        end
+        continue
       end
-      continue
     end
     if (__u_tok_eq c 0 "use" 3) != 0
       continue
@@ -2653,6 +2660,12 @@ io __u_compile_raw (src_p, src_l, err_buf)
       c.fn_count = fid + 1
     end
   end
+  if in_struct >= 0
+    ssv:vec = c.struct_size
+    ssv[in_struct] = if s_fields > 0 then (s_fields << 3) else 8 end
+    in_struct = -1
+    s_fields = 0
+  end
 
   # Pass 2: Compile every function and `test` body into 3-address register bytecode.
   cur_fn = -1
@@ -2698,8 +2711,13 @@ io __u_compile_raw (src_p, src_l, err_buf)
     if in_struct != 0
       if (__u_tok_eq c 0 "end" 3) != 0
         in_struct = 0
+        continue
       end
-      continue
+      if (__u_is_top_decl c) != 0
+        in_struct = 0
+      else
+        continue
+      end
     end
     # Skip top-level use / state / reg / inv / tx / enum / table / rel / const / struct declarations
     is_top_skip = 0
@@ -4018,6 +4036,15 @@ io __na_emit_bl (na:__UNative, target_id)
   arm64_bl code 0
   return 0
 
+io __na_add_rostr (na:__UNative, p, l)
+  data:bytes = na.data
+  off = bytes_len data
+  if l > 0
+    bytes_push data p l
+  end
+  bytes_push_u8 data 0
+  return off
+
 io __na_emit_data_addr (na:__UNative, rd, doff)
   code:bytes = na.code
   dfo:vec = na.data_fix_off
@@ -4891,18 +4918,113 @@ io __na_emit_runtime (na:__UNative)
   arm64_movz code 0 0 0
   arm64_ret code
 
-  # --- rid 27: __rt_assert_fail(...) -> writes "assert failed\n" to stderr, exit(1) ---
+  # --- rid 27: __rt_assert_fail(x0=kind, x1=a, x2=b, x3=line) ---
+  # Formats exact assertion diagnostic to stderr. In native test mode (`[x28+16] != 0`),
+  # marks `[x28+16] = 2`, restores test harness SP `[x28+48]`, and jumps to `[x28+56]`.
   rto[27] = bytes_len code
-  arm64_sub_imm code 31 31 16
-  arm64_mov_imm64 code 9 0x6620747265737361
-  arm64_str code 9 31 0
-  arm64_mov_imm64 code 9 0x00000a64656c6961
-  arm64_str code 9 31 8
+  s_ind = __na_add_rostr na "    " 4
+  s_af1 = __na_add_rostr na "assert failed at line " 22
+  s_af2 = __na_add_rostr na "assert_eq failed at line " 25
+  s_got = __na_add_rostr na ": got " 6
+  s_neq = __na_add_rostr na " != expected " 13
+  s_af3 = __na_add_rostr na "assert_ne failed at line " 25
+  s_beq = __na_add_rostr na ": both equal " 13
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_stp_pre code 23 24 31 (-16)
+  arm64_mov_reg code 19 0
+  arm64_mov_reg code 20 1
+  arm64_mov_reg code 21 2
+  arm64_mov_reg code 22 3
+  arm64_movz code 0 128 0
+  __na_emit_bl na (-2)
+  arm64_mov_reg code 23 0
+  arm64_ldr code 24 28 16
+  j_af_noind = bytes_len code
+  arm64_cbz code 24 0
+  arm64_mov_reg code 0 23
+  __na_emit_data_addr na 1 s_ind
+  arm64_movz code 2 4 0
+  __na_emit_bl na (-6)
+  arm64_patch_cbz code j_af_noind 24 (bytes_len code)
+  arm64_cmp_imm code 19 1
+  j_af_n1 = bytes_len code
+  arm64_b_cond code 1 0
+  # kind == 1: assert failed at line <line>
+  arm64_mov_reg code 0 23
+  __na_emit_data_addr na 1 s_af1
+  arm64_movz code 2 22 0
+  __na_emit_bl na (-6)
+  arm64_mov_reg code 0 23
+  arm64_mov_reg code 1 22
+  __na_emit_bl na (-9)
+  j_af_done1 = bytes_len code
+  arm64_b code 0
+  arm64_patch_b_cond code j_af_n1 1 (bytes_len code)
+  arm64_cmp_imm code 19 2
+  j_af_n2 = bytes_len code
+  arm64_b_cond code 1 0
+  # kind == 2: assert_eq failed at line <line>: got <a> != expected <b>
+  arm64_mov_reg code 0 23
+  __na_emit_data_addr na 1 s_af2
+  arm64_movz code 2 25 0
+  __na_emit_bl na (-6)
+  arm64_mov_reg code 0 23
+  arm64_mov_reg code 1 22
+  __na_emit_bl na (-9)
+  arm64_mov_reg code 0 23
+  __na_emit_data_addr na 1 s_got
+  arm64_movz code 2 6 0
+  __na_emit_bl na (-6)
+  arm64_mov_reg code 0 23
+  arm64_mov_reg code 1 20
+  __na_emit_bl na (-9)
+  arm64_mov_reg code 0 23
+  __na_emit_data_addr na 1 s_neq
+  arm64_movz code 2 13 0
+  __na_emit_bl na (-6)
+  arm64_mov_reg code 0 23
+  arm64_mov_reg code 1 21
+  __na_emit_bl na (-9)
+  j_af_done2 = bytes_len code
+  arm64_b code 0
+  arm64_patch_b_cond code j_af_n2 1 (bytes_len code)
+  # kind == 3: assert_ne failed at line <line>: both equal <a>
+  arm64_mov_reg code 0 23
+  __na_emit_data_addr na 1 s_af3
+  arm64_movz code 2 25 0
+  __na_emit_bl na (-6)
+  arm64_mov_reg code 0 23
+  arm64_mov_reg code 1 22
+  __na_emit_bl na (-9)
+  arm64_mov_reg code 0 23
+  __na_emit_data_addr na 1 s_beq
+  arm64_movz code 2 13 0
+  __na_emit_bl na (-6)
+  arm64_mov_reg code 0 23
+  arm64_mov_reg code 1 20
+  __na_emit_bl na (-9)
+  af_wr = bytes_len code
+  arm64_patch_b code j_af_done1 af_wr
+  arm64_patch_b code j_af_done2 af_wr
+  arm64_mov_reg code 0 23
+  arm64_movz code 1 10 0
+  __na_emit_bl na (-7)
   arm64_movz code 0 2 0
-  arm64_add_imm code 1 31 0
-  arm64_movz code 2 14 0
-  arm64_movz code 16 4 0
-  arm64_svc code 0x80
+  arm64_ldr code 1 23 0
+  arm64_ldr code 2 23 8
+  __na_emit_bl na (-18)
+  j_af_exit = bytes_len code
+  arm64_cbz code 24 0
+  # Native test isolation: mark failed (`2`), restore harness SP, jump to resume PC!
+  arm64_movz code 9 2 0
+  arm64_str code 9 28 16
+  arm64_ldr code 9 28 48
+  arm64_add_imm code 31 9 0
+  arm64_ldr code 30 28 56
+  arm64_ret code
+  arm64_patch_cbz code j_af_exit 24 (bytes_len code)
   arm64_emit_exit code 1
 
   # --- rid 28: __rt_bytes_append(x0=dst, x1=src) -> 0 ---
@@ -5789,6 +5911,7 @@ io __na_emit_runtime_os (na:__UNative)
   arm64_b_cond code 13 0
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
   arm64_sub_imm code 31 31 160
   __na_emit_bl na (-46)
   # SYS_open(cpath, O_RDONLY=0, 0)
@@ -5813,9 +5936,49 @@ io __na_emit_runtime_os (na:__UNative)
   arm64_cmp code 9 10
   j_fr_isdir = bytes_len code
   arm64_b_cond code 0 0
+  # Fast path for regular files with st_size > 0: single pre-sized allocation, zero reallocs!
+  arm64_movz code 10 0x8000 0
+  arm64_cmp code 9 10
+  j_fr_slow1 = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_ldr code 21 31 96
+  arm64_cmp_imm code 21 0
+  j_fr_slow2 = bytes_len code
+  arm64_b_cond code 13 0
+  arm64_mov_reg code 0 21
+  __na_emit_bl na (-2)
+  arm64_mov_reg code 20 0
+  arm64_movz code 22 0 0
+  fr_reg_lp = bytes_len code
+  arm64_cmp code 22 21
+  j_fr_reg_done = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_sub code 2 21 22
+  arm64_mov_imm64 code 9 0x1000000
+  arm64_cmp code 2 9
+  arm64_csel code 2 9 2 12
+  arm64_mov_reg code 0 19
+  arm64_ldr code 1 20 0
+  arm64_add code 1 1 22
+  __na_emit_bl na (-19)
+  arm64_cmp_imm code 0 0
+  j_fr_reg_eof = bytes_len code
+  arm64_b_cond code 13 0
+  arm64_add code 22 22 0
+  arm64_b code (fr_reg_lp - (bytes_len code))
+  fr_reg_fin = bytes_len code
+  arm64_patch_b_cond code j_fr_reg_done 10 fr_reg_fin
+  arm64_patch_b_cond code j_fr_reg_eof 13 fr_reg_fin
+  arm64_str code 22 20 8
+  j_fr_doclose = bytes_len code
+  arm64_b code 0
+  fr_slow = bytes_len code
+  arm64_patch_b_cond code j_fr_slow1 1 fr_slow
+  arm64_patch_b_cond code j_fr_slow2 13 fr_slow
   arm64_mov_reg code 0 19
   __na_emit_bl na (-47)
   arm64_mov_reg code 20 0
+  arm64_patch_b code j_fr_doclose (bytes_len code)
   # SYS_close(fd)
   arm64_mov_reg code 0 19
   arm64_movz code 16 6 0
@@ -5833,6 +5996,7 @@ io __na_emit_runtime_os (na:__UNative)
   arm64_movz code 0 0 0
   arm64_patch_b code j_fr_ep (bytes_len code)
   arm64_add_imm code 31 31 160
+  arm64_ldp_post code 21 22 31 16
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
@@ -6178,6 +6342,682 @@ io __na_emit_runtime_os (na:__UNative)
   arm64_patch_b_cond code j_dl1 13 dl_z
   arm64_movz code 0 0 0
   arm64_ret code
+
+  # --- rid 54: __rt_env_get(x0=np, x1=nl) -> x0=UBytes*|0 ---
+  rto[54] = bytes_len code
+  j_eg0 = bytes_len code
+  arm64_cbz code 0 0
+  arm64_cmp_imm code 1 0
+  j_eg1 = bytes_len code
+  arm64_b_cond code 13 0
+  arm64_ldr code 9 28 40
+  j_eg_noenv = bytes_len code
+  arm64_cbz code 9 0
+  eg_outer = bytes_len code
+  arm64_ldr code 10 9 0
+  j_eg_end = bytes_len code
+  arm64_cbz code 10 0
+  arm64_movz code 11 0 0
+  eg_inner = bytes_len code
+  arm64_cmp code 11 1
+  j_eg_chk_eq = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 12 10 11
+  j_eg_next0 = bytes_len code
+  arm64_cbz code 12 0
+  arm64_ldrb_reg code 13 0 11
+  arm64_cmp code 12 13
+  j_eg_next1 = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_add_imm code 11 11 1
+  arm64_b code (eg_inner - (bytes_len code))
+  arm64_patch_b_cond code j_eg_chk_eq 10 (bytes_len code)
+  arm64_ldrb_reg code 12 10 1
+  arm64_cmp_imm code 12 61
+  j_eg_next2 = bytes_len code
+  arm64_b_cond code 1 0
+  # Match! Value C-string starts at x10 + x1 + 1
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_add code 19 10 1
+  arm64_add_imm code 19 19 1
+  arm64_mov_reg code 0 19
+  __na_emit_bl na (-25)
+  arm64_mov_reg code 20 0
+  arm64_cmp_imm code 20 0
+  arm64_movz code 9 1 0
+  arm64_csel code 0 9 20 13
+  __na_emit_bl na (-2)
+  arm64_mov_reg code 21 0
+  j_eg_emptyv = bytes_len code
+  arm64_cbz code 20 0
+  arm64_mov_reg code 0 21
+  arm64_mov_reg code 1 19
+  arm64_mov_reg code 2 20
+  __na_emit_bl na (-6)
+  arm64_patch_cbz code j_eg_emptyv 20 (bytes_len code)
+  arm64_mov_reg code 0 21
+  arm64_ldp_post code 21 22 31 16
+  arm64_ldp_post code 19 20 31 16
+  arm64_ldp_post code 29 30 31 16
+  arm64_ret code
+  eg_next = bytes_len code
+  arm64_patch_cbz code j_eg_next0 12 eg_next
+  arm64_patch_b_cond code j_eg_next1 1 eg_next
+  arm64_patch_b_cond code j_eg_next2 1 eg_next
+  arm64_add_imm code 9 9 8
+  arm64_b code (eg_outer - (bytes_len code))
+  eg_ret0 = bytes_len code
+  arm64_patch_cbz code j_eg0 0 eg_ret0
+  arm64_patch_b_cond code j_eg1 13 eg_ret0
+  arm64_patch_cbz code j_eg_noenv 9 eg_ret0
+  arm64_patch_cbz code j_eg_end 10 eg_ret0
+  arm64_movz code 0 0 0
+  arm64_ret code
+
+  # --- rid 55: __rt_mem_cmp_ci(x0=a, x1=al, x2=b, x3=bl) -> x0=-1|0|1 ---
+  rto[55] = bytes_len code
+  arm64_cmp_imm code 0 0
+  arm64_csel code 1 31 1 0
+  arm64_cmp_imm code 1 0
+  arm64_csel code 1 31 1 11
+  arm64_cmp_imm code 2 0
+  arm64_csel code 3 31 3 0
+  arm64_cmp_imm code 3 0
+  arm64_csel code 3 31 3 11
+  arm64_cmp code 1 3
+  arm64_csel code 12 1 3 11
+  arm64_movz code 9 0 0
+  mci_lp = bytes_len code
+  arm64_cmp code 9 12
+  j_mci_len = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 10 0 9
+  arm64_sub_imm code 13 10 65
+  arm64_cmp_imm code 13 25
+  arm64_add_imm code 14 10 32
+  arm64_csel code 10 14 10 9
+  arm64_ldrb_reg code 11 2 9
+  arm64_sub_imm code 13 11 65
+  arm64_cmp_imm code 13 25
+  arm64_add_imm code 14 11 32
+  arm64_csel code 11 14 11 9
+  arm64_cmp code 10 11
+  j_mci_lt = bytes_len code
+  arm64_b_cond code 11 0
+  j_mci_gt = bytes_len code
+  arm64_b_cond code 12 0
+  arm64_add_imm code 9 9 1
+  arm64_b code (mci_lp - (bytes_len code))
+  arm64_patch_b_cond code j_mci_len 10 (bytes_len code)
+  arm64_cmp code 1 3
+  j_mci_lt2 = bytes_len code
+  arm64_b_cond code 11 0
+  j_mci_gt2 = bytes_len code
+  arm64_b_cond code 12 0
+  arm64_movz code 0 0 0
+  arm64_ret code
+  mci_ret_lt = bytes_len code
+  arm64_patch_b_cond code j_mci_lt 11 mci_ret_lt
+  arm64_patch_b_cond code j_mci_lt2 11 mci_ret_lt
+  arm64_movn code 0 0 0
+  arm64_ret code
+  mci_ret_gt = bytes_len code
+  arm64_patch_b_cond code j_mci_gt 12 mci_ret_gt
+  arm64_patch_b_cond code j_mci_gt2 12 mci_ret_gt
+  arm64_movz code 0 1 0
+  arm64_ret code
+
+  # --- rid 56: __rt_clock_ns() -> x0=monotonic nanoseconds via CNTVCT_EL0/CNTFRQ_EL0 ---
+  rto[56] = bytes_len code
+  arm64_mrs_cntvct code 9
+  arm64_mrs_cntfrq code 10
+  j_clk0 = bytes_len code
+  arm64_cbz code 10 0
+  arm64_udiv code 11 9 10
+  arm64_msub code 12 11 10 9
+  arm64_mov_imm64 code 13 1000000000
+  arm64_mul code 11 11 13
+  arm64_mul code 12 12 13
+  arm64_udiv code 12 12 10
+  arm64_add code 0 11 12
+  arm64_ret code
+  arm64_patch_cbz code j_clk0 10 (bytes_len code)
+  arm64_movz code 0 0 0
+  arm64_ret code
+
+  # --- rid 57: __rt_mem_count_u8(x0=ptr, x1=len, x2=byte) -> x0=count ---
+  rto[57] = bytes_len code
+  j_mcu0 = bytes_len code
+  arm64_cbz code 0 0
+  arm64_cmp_imm code 1 0
+  j_mcu1 = bytes_len code
+  arm64_b_cond code 13 0
+  arm64_movz code 9 255 0
+  arm64_and code 2 2 9
+  arm64_movz code 9 0 0
+  arm64_movz code 10 0 0
+  mcu_lp = bytes_len code
+  arm64_cmp code 10 1
+  j_mcu_done = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 11 0 10
+  arm64_cmp code 11 2
+  arm64_cset code 12 0
+  arm64_add code 9 9 12
+  arm64_add_imm code 10 10 1
+  arm64_b code (mcu_lp - (bytes_len code))
+  arm64_patch_b_cond code j_mcu_done 10 (bytes_len code)
+  arm64_mov_reg code 0 9
+  arm64_ret code
+  mcu_z = bytes_len code
+  arm64_patch_cbz code j_mcu0 0 mcu_z
+  arm64_patch_b_cond code j_mcu1 13 mcu_z
+  arm64_movz code 0 0 0
+  arm64_ret code
+
+  # --- rid 58: __rt_mem_count_runs(x0=ptr, x1=len, x2=lut_ptr, x3=init_in) -> (runs<<1)|in_run ---
+  rto[58] = bytes_len code
+  arm64_cmp_imm code 3 0
+  arm64_cset code 9 1
+  j_mcr0 = bytes_len code
+  arm64_cbz code 0 0
+  arm64_cmp_imm code 1 0
+  j_mcr1 = bytes_len code
+  arm64_b_cond code 13 0
+  j_mcr2 = bytes_len code
+  arm64_cbz code 2 0
+  arm64_movz code 10 0 0
+  arm64_movz code 11 0 0
+  arm64_movz code 15 1 0
+  mcr_lp = bytes_len code
+  arm64_cmp code 11 1
+  j_mcr_done = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 12 0 11
+  arm64_ldr_reg_lsl3 code 13 2 12
+  arm64_cmp_imm code 13 0
+  arm64_cset code 13 1
+  arm64_sub code 14 15 9
+  arm64_and code 14 13 14
+  arm64_add code 10 10 14
+  arm64_mov_reg code 9 13
+  arm64_add_imm code 11 11 1
+  arm64_b code (mcr_lp - (bytes_len code))
+  arm64_patch_b_cond code j_mcr_done 10 (bytes_len code)
+  arm64_add code 0 10 10
+  arm64_orr code 0 0 9
+  arm64_ret code
+  mcr_z = bytes_len code
+  arm64_patch_cbz code j_mcr0 0 mcr_z
+  arm64_patch_b_cond code j_mcr1 13 mcr_z
+  arm64_patch_cbz code j_mcr2 2 mcr_z
+  arm64_mov_reg code 0 9
+  arm64_ret code
+
+  # --- rid 59: __rt_mem_find_class(x0=ptr, x1=len, x2=lut_ptr) -> idx|-1 ---
+  rto[59] = bytes_len code
+  j_mfc0 = bytes_len code
+  arm64_cbz code 0 0
+  arm64_cmp_imm code 1 0
+  j_mfc1 = bytes_len code
+  arm64_b_cond code 13 0
+  j_mfc2 = bytes_len code
+  arm64_cbz code 2 0
+  arm64_movz code 9 0 0
+  mfc_lp = bytes_len code
+  arm64_cmp code 9 1
+  j_mfc_nf = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 10 0 9
+  arm64_ldr_reg_lsl3 code 11 2 10
+  j_mfc_hit = bytes_len code
+  arm64_cbnz code 11 0
+  arm64_add_imm code 9 9 1
+  arm64_b code (mfc_lp - (bytes_len code))
+  arm64_patch_cbnz code j_mfc_hit 11 (bytes_len code)
+  arm64_mov_reg code 0 9
+  arm64_ret code
+  mfc_nf = bytes_len code
+  arm64_patch_cbz code j_mfc0 0 mfc_nf
+  arm64_patch_b_cond code j_mfc1 13 mfc_nf
+  arm64_patch_cbz code j_mfc2 2 mfc_nf
+  arm64_patch_b_cond code j_mfc_nf 10 mfc_nf
+  arm64_movn code 0 0 0
+  arm64_ret code
+
+  # --- rid 60: __rt_mem_count_class(x0=ptr, x1=len, x2=lut_ptr) -> count ---
+  rto[60] = bytes_len code
+  j_mcc0 = bytes_len code
+  arm64_cbz code 0 0
+  arm64_cmp_imm code 1 0
+  j_mcc1 = bytes_len code
+  arm64_b_cond code 13 0
+  j_mcc2 = bytes_len code
+  arm64_cbz code 2 0
+  arm64_movz code 9 0 0
+  arm64_movz code 10 0 0
+  mcc_lp = bytes_len code
+  arm64_cmp code 10 1
+  j_mcc_done = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 11 0 10
+  arm64_ldr_reg_lsl3 code 12 2 11
+  arm64_cmp_imm code 12 0
+  arm64_cset code 12 1
+  arm64_add code 9 9 12
+  arm64_add_imm code 10 10 1
+  arm64_b code (mcc_lp - (bytes_len code))
+  arm64_patch_b_cond code j_mcc_done 10 (bytes_len code)
+  arm64_mov_reg code 0 9
+  arm64_ret code
+  mcc_z = bytes_len code
+  arm64_patch_cbz code j_mcc0 0 mcc_z
+  arm64_patch_b_cond code j_mcc1 13 mcc_z
+  arm64_patch_cbz code j_mcc2 2 mcc_z
+  arm64_movz code 0 0 0
+  arm64_ret code
+
+  # --- rid 61: __rt_proc_exec(x0=cp, x1=cl, x2=out_h) -> x0=exit_code|-1 ---
+  # Zero-`/bin/sh` direct `SYS_fork`+`SYS_execve`+`SYS_wait4` when `out_h == 0` and
+  # command invokes an absolute binary path with no shell metacharacters; otherwise
+  # falls back to `SYS_pipe` + `SYS_fork` + `SYS_execve("/bin/sh", ["-c", cmd])` + `SYS_wait4`.
+  rto[61] = bytes_len code
+  j_pe_bad0 = bytes_len code
+  arm64_cbz code 0 0
+  arm64_cmp_imm code 1 0
+  j_pe_bad1 = bytes_len code
+  arm64_b_cond code 11 0
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_stp_pre code 23 24 31 (-16)
+  arm64_stp_pre code 25 26 31 (-16)
+  arm64_mov_reg code 19 0
+  arm64_mov_reg code 20 1
+  arm64_mov_reg code 21 2
+
+  # Check if direct-exec fast path applies: out_h == 0 && cl > 0 && no unquoted shell metachars
+  j_pe_sh0 = bytes_len code
+  arm64_cbnz code 21 0
+  j_pe_sh1 = bytes_len code
+  arm64_cbz code 20 0
+  # Scan cp[0..cl] for unquoted shell metacharacters
+  arm64_movz code 9 0 0
+  arm64_movz code 10 0 0
+  pe_chk_lp = bytes_len code
+  arm64_cmp code 9 20
+  j_pe_chk_ok = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 11 19 9
+  j_pe_insq = bytes_len code
+  arm64_cbnz code 10 0
+  # Outside single quotes
+  arm64_cmp_imm code 11 39
+  j_pe_es = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_movz code 10 1 0
+  j_pe_cn1 = bytes_len code
+  arm64_b code 0
+  arm64_patch_b_cond code j_pe_es 1 (bytes_len code)
+  arm64_cmp_imm code 11 92
+  j_pe_nbs = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_add_imm code 9 9 2
+  arm64_b code (pe_chk_lp - (bytes_len code))
+  arm64_patch_b_cond code j_pe_nbs 1 (bytes_len code)
+  # Reject shell metachars: ; | & > < ` $ ( ) * ? " \n \r ~
+  arm64_cmp_imm code 11 59; j_pe_m1 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 124; j_pe_m2 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 38; j_pe_m3 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 62; j_pe_m4 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 60; j_pe_m5 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 96; j_pe_m6 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 36; j_pe_m7 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 40; j_pe_m8 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 41; j_pe_m9 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 42; j_pe_m10 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 63; j_pe_m11 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 34; j_pe_m12 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 10; j_pe_m13 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 13; j_pe_m14 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 11 126; j_pe_m15 = bytes_len code; arm64_b_cond code 0 0
+  j_pe_cn2 = bytes_len code
+  arm64_b code 0
+  # Inside single quotes
+  arm64_patch_cbnz code j_pe_insq 10 (bytes_len code)
+  arm64_cmp_imm code 11 39
+  j_pe_cn3 = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_movz code 10 0 0
+  pe_cn = bytes_len code
+  arm64_patch_b code j_pe_cn1 pe_cn
+  arm64_patch_b code j_pe_cn2 pe_cn
+  arm64_patch_b_cond code j_pe_cn3 1 pe_cn
+  arm64_add_imm code 9 9 1
+  arm64_b code (pe_chk_lp - (bytes_len code))
+  arm64_patch_b_cond code j_pe_chk_ok 10 (bytes_len code)
+  # Unclosed single quote -> shell fallback
+  j_pe_uncl = bytes_len code
+  arm64_cbnz code 10 0
+
+  # Parse POSIX whitespace/single-quote tokens into UVec `x23` (argv[])
+  arm64_movz code 0 16 0
+  __na_emit_bl na (-11)
+  arm64_mov_reg code 23 0
+  arm64_movz code 24 0 0
+  pe_tok_outer = bytes_len code
+  # Skip spaces/tabs
+  pe_skip_ws = bytes_len code
+  arm64_cmp code 24 20
+  j_pe_tok_done = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 9 19 24
+  arm64_cmp_imm code 9 32
+  j_pe_ws_inc1 = bytes_len code
+  arm64_b_cond code 0 0
+  arm64_cmp_imm code 9 9
+  j_pe_ws_done = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_patch_b_cond code j_pe_ws_inc1 0 (bytes_len code)
+  arm64_add_imm code 24 24 1
+  arm64_b code (pe_skip_ws - (bytes_len code))
+  arm64_patch_b_cond code j_pe_ws_done 1 (bytes_len code)
+  # Allocate token UBytes in x25
+  arm64_movz code 0 64 0
+  __na_emit_bl na (-2)
+  arm64_mov_reg code 25 0
+  pe_tok_inner = bytes_len code
+  arm64_cmp code 24 20
+  j_pe_tok_end1 = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 26 19 24
+  arm64_cmp_imm code 26 32
+  j_pe_tok_end2 = bytes_len code
+  arm64_b_cond code 0 0
+  arm64_cmp_imm code 26 9
+  j_pe_tok_end3 = bytes_len code
+  arm64_b_cond code 0 0
+  arm64_cmp_imm code 26 39
+  j_pe_notsq = bytes_len code
+  arm64_b_cond code 1 0
+  # Consume '...'
+  arm64_add_imm code 24 24 1
+  pe_sq_lp = bytes_len code
+  arm64_cmp code 24 20
+  j_pe_sq_done1 = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 26 19 24
+  arm64_cmp_imm code 26 39
+  j_pe_sq_done2 = bytes_len code
+  arm64_b_cond code 0 0
+  arm64_mov_reg code 0 25
+  arm64_mov_reg code 1 26
+  __na_emit_bl na (-7)
+  arm64_add_imm code 24 24 1
+  arm64_b code (pe_sq_lp - (bytes_len code))
+  arm64_patch_b_cond code j_pe_sq_done2 0 (bytes_len code)
+  arm64_add_imm code 24 24 1
+  arm64_patch_b_cond code j_pe_sq_done1 10 (bytes_len code)
+  arm64_b code (pe_tok_inner - (bytes_len code))
+  arm64_patch_b_cond code j_pe_notsq 1 (bytes_len code)
+  arm64_cmp_imm code 26 92
+  j_pe_notbs = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_add_imm code 9 24 1
+  arm64_cmp code 9 20
+  j_pe_bs_eof = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_ldrb_reg code 26 19 9
+  arm64_mov_reg code 0 25
+  arm64_mov_reg code 1 26
+  __na_emit_bl na (-7)
+  arm64_add_imm code 24 24 2
+  arm64_b code (pe_tok_inner - (bytes_len code))
+  arm64_patch_b_cond code j_pe_bs_eof 10 (bytes_len code)
+  arm64_patch_b_cond code j_pe_notbs 1 (bytes_len code)
+  arm64_mov_reg code 0 25
+  arm64_mov_reg code 1 26
+  __na_emit_bl na (-7)
+  arm64_add_imm code 24 24 1
+  arm64_b code (pe_tok_inner - (bytes_len code))
+  pe_tok_fin = bytes_len code
+  arm64_patch_b_cond code j_pe_tok_end1 10 pe_tok_fin
+  arm64_patch_b_cond code j_pe_tok_end2 0 pe_tok_fin
+  arm64_patch_b_cond code j_pe_tok_end3 0 pe_tok_fin
+  arm64_mov_reg code 0 25
+  arm64_movz code 1 0 0
+  __na_emit_bl na (-7)
+  arm64_mov_reg code 0 23
+  arm64_ldr code 1 25 0
+  __na_emit_bl na (-14)
+  arm64_b code (pe_tok_outer - (bytes_len code))
+  arm64_patch_b_cond code j_pe_tok_done 10 (bytes_len code)
+  # Require >= 1 arg and argv[0][0] == '/' (47) for direct exec!
+  arm64_ldr code 9 23 8
+  j_pe_noarg = bytes_len code
+  arm64_cbz code 9 0
+  arm64_ldr code 24 23 0
+  arm64_ldr code 25 24 0
+  arm64_ldrb code 9 25 0
+  arm64_cmp_imm code 9 47
+  j_pe_notabs = bytes_len code
+  arm64_b_cond code 1 0
+  # Append NULL terminator to argv vec
+  arm64_mov_reg code 0 23
+  arm64_movz code 1 0 0
+  __na_emit_bl na (-14)
+  arm64_ldr code 24 23 0
+  arm64_ldr code 25 24 0
+  # Direct SYS_fork (2) -> child: SYS_execve(argv[0], argv, envp) (59), ZERO /bin/sh!
+  arm64_movz code 16 2 0
+  arm64_svc code 0x80
+  j_pe_dfail = bytes_len code
+  arm64_b_cond code 2 0
+  j_pe_dchild = bytes_len code
+  arm64_cbnz code 1 0
+  arm64_mov_reg code 22 0
+  j_pe_towait1 = bytes_len code
+  arm64_b code 0
+  arm64_patch_cbnz code j_pe_dchild 1 (bytes_len code)
+  arm64_mov_reg code 0 25
+  arm64_mov_reg code 1 24
+  arm64_ldr code 2 28 40
+  j_pe_denv = bytes_len code
+  arm64_cbnz code 2 0
+  arm64_ldr code 9 23 8
+  arm64_sub_imm code 9 9 1
+  arm64_movz code 10 3 0
+  arm64_lsl code 9 9 10
+  arm64_add code 2 24 9
+  arm64_patch_cbnz code j_pe_denv 2 (bytes_len code)
+  arm64_movz code 16 59 0
+  arm64_svc code 0x80
+  arm64_emit_exit code 127
+
+  # Shell fallback path: /bin/sh -c <cmd> (with optional stdout pipe to out_h)
+  pe_sh_fb = bytes_len code
+  arm64_patch_cbnz code j_pe_sh0 21 pe_sh_fb
+  arm64_patch_cbz code j_pe_sh1 20 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m1 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m2 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m3 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m4 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m5 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m6 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m7 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m8 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m9 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m10 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m11 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m12 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m13 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m14 0 pe_sh_fb
+  arm64_patch_b_cond code j_pe_m15 0 pe_sh_fb
+  arm64_patch_cbnz code j_pe_uncl 10 pe_sh_fb
+  arm64_patch_cbz code j_pe_noarg 9 pe_sh_fb
+  arm64_patch_b_cond code j_pe_notabs 1 pe_sh_fb
+  arm64_mov_reg code 0 19
+  arm64_mov_reg code 1 20
+  __na_emit_bl na (-46)
+  arm64_mov_reg code 23 0
+  arm64_movn code 25 0 0
+  arm64_movn code 26 0 0
+  j_pe_nopipe = bytes_len code
+  arm64_cbz code 21 0
+  # SYS_pipe (42) -> x0=rfd, x1=wfd
+  arm64_movz code 16 42 0
+  arm64_svc code 0x80
+  j_pe_pfail = bytes_len code
+  arm64_b_cond code 2 0
+  arm64_mov_reg code 25 0
+  arm64_mov_reg code 26 1
+  arm64_patch_cbz code j_pe_nopipe 21 (bytes_len code)
+  # SYS_fork (2)
+  arm64_movz code 16 2 0
+  arm64_svc code 0x80
+  j_pe_ffail = bytes_len code
+  arm64_b_cond code 2 0
+  j_pe_schild = bytes_len code
+  arm64_cbnz code 1 0
+  # Shell parent: drain pipe if out_h != 0
+  arm64_mov_reg code 22 0
+  j_pe_p_npipe = bytes_len code
+  arm64_cbz code 21 0
+  arm64_mov_reg code 0 26
+  arm64_movz code 16 6 0
+  arm64_svc code 0x80
+  arm64_sub_imm_lsl12 code 31 31 1
+  pe_rd_lp = bytes_len code
+  arm64_mov_reg code 0 25
+  arm64_add_imm code 1 31 0
+  arm64_movz code 2 4096 0
+  __na_emit_bl na (-19)
+  arm64_cmp_imm code 0 0
+  j_pe_rd_done = bytes_len code
+  arm64_b_cond code 13 0
+  arm64_mov_reg code 2 0
+  arm64_mov_reg code 0 21
+  arm64_add_imm code 1 31 0
+  __na_emit_bl na (-6)
+  arm64_b code (pe_rd_lp - (bytes_len code))
+  arm64_patch_b_cond code j_pe_rd_done 13 (bytes_len code)
+  arm64_add_imm_lsl12 code 31 31 1
+  arm64_mov_reg code 0 25
+  arm64_movz code 16 6 0
+  arm64_svc code 0x80
+  arm64_patch_cbz code j_pe_p_npipe 21 (bytes_len code)
+  j_pe_towait2 = bytes_len code
+  arm64_b code 0
+  # Shell child: dup2(wfd, 1), execve("/bin/sh", ["/bin/sh", "-c", cmd, NULL], envp)
+  arm64_patch_cbnz code j_pe_schild 1 (bytes_len code)
+  j_pe_c_npipe = bytes_len code
+  arm64_cbz code 21 0
+  arm64_mov_reg code 0 25
+  arm64_movz code 16 6 0
+  arm64_svc code 0x80
+  arm64_mov_reg code 0 26
+  arm64_movz code 1 1 0
+  arm64_movz code 16 90 0
+  arm64_svc code 0x80
+  arm64_cmp_imm code 26 1
+  j_pe_c_eq1 = bytes_len code
+  arm64_b_cond code 0 0
+  arm64_mov_reg code 0 26
+  arm64_movz code 16 6 0
+  arm64_svc code 0x80
+  arm64_patch_b_cond code j_pe_c_eq1 0 (bytes_len code)
+  arm64_patch_cbz code j_pe_c_npipe 21 (bytes_len code)
+  arm64_sub_imm code 31 31 64
+  arm64_mov_imm64 code 9 0x0068732f6e69622f
+  arm64_str code 9 31 0
+  arm64_mov_imm64 code 9 0x000000000000632d
+  arm64_str code 9 31 8
+  arm64_add_imm code 9 31 0
+  arm64_str code 9 31 16
+  arm64_add_imm code 9 31 8
+  arm64_str code 9 31 24
+  arm64_str code 23 31 32
+  arm64_str code 31 31 40
+  arm64_movz code 9 0 0
+  arm64_str code 9 31 40
+  arm64_add_imm code 0 31 0
+  arm64_add_imm code 1 31 16
+  arm64_ldr code 2 28 40
+  j_pe_senv = bytes_len code
+  arm64_cbnz code 2 0
+  arm64_add_imm code 2 31 40
+  arm64_patch_cbnz code j_pe_senv 2 (bytes_len code)
+  arm64_movz code 16 59 0
+  arm64_svc code 0x80
+  arm64_emit_exit code 127
+
+  # Shared SYS_wait4(child_pid=x22, &status, 0, 0)
+  pe_wait = bytes_len code
+  arm64_patch_b code j_pe_towait1 pe_wait
+  arm64_patch_b code j_pe_towait2 pe_wait
+  arm64_sub_imm code 31 31 16
+  arm64_movz code 9 0 0
+  arm64_str code 9 31 0
+  pe_wlp = bytes_len code
+  arm64_mov_reg code 0 22
+  arm64_add_imm code 1 31 0
+  arm64_movz code 2 0 0
+  arm64_movz code 3 0 0
+  arm64_movz code 16 7 0
+  arm64_svc code 0x80
+  j_pe_wok = bytes_len code
+  arm64_b_cond code 3 0
+  arm64_cmp_imm code 0 4
+  arm64_b_cond code 0 (pe_wlp - (bytes_len code))
+  arm64_add_imm code 31 31 16
+  arm64_movn code 0 0 0
+  j_pe_ep1 = bytes_len code
+  arm64_b code 0
+  arm64_patch_b_cond code j_pe_wok 3 (bytes_len code)
+  arm64_ldr_w code 9 31 0
+  arm64_add_imm code 31 31 16
+  arm64_movz code 10 127 0
+  arm64_and code 10 9 10
+  arm64_movz code 11 8 0
+  arm64_lsr code 11 9 11
+  arm64_movz code 12 255 0
+  arm64_and code 11 11 12
+  arm64_add_imm code 12 10 128
+  arm64_cmp_imm code 10 0
+  arm64_csel code 0 11 12 0
+  j_pe_ep2 = bytes_len code
+  arm64_b code 0
+  # Fork failed after pipe
+  arm64_patch_b_cond code j_pe_ffail 2 (bytes_len code)
+  j_pe_f_npipe = bytes_len code
+  arm64_cbz code 21 0
+  arm64_mov_reg code 0 25
+  arm64_movz code 16 6 0
+  arm64_svc code 0x80
+  arm64_mov_reg code 0 26
+  arm64_movz code 16 6 0
+  arm64_svc code 0x80
+  arm64_patch_cbz code j_pe_f_npipe 21 (bytes_len code)
+  pe_fail = bytes_len code
+  arm64_patch_b_cond code j_pe_dfail 2 pe_fail
+  arm64_patch_b_cond code j_pe_pfail 2 pe_fail
+  arm64_movn code 0 0 0
+  pe_ep = bytes_len code
+  arm64_patch_b code j_pe_ep1 pe_ep
+  arm64_patch_b code j_pe_ep2 pe_ep
+  arm64_ldp_post code 25 26 31 16
+  arm64_ldp_post code 23 24 31 16
+  arm64_ldp_post code 21 22 31 16
+  arm64_ldp_post code 19 20 31 16
+  arm64_ldp_post code 29 30 31 16
+  arm64_ret code
+  pe_bad = bytes_len code
+  arm64_patch_cbz code j_pe_bad0 0 pe_bad
+  arm64_patch_b_cond code j_pe_bad1 11 pe_bad
+  arm64_movn code 0 0 0
+  arm64_ret code
   return 0
 
 io __na_emit_builtin (na:__UNative, bid, argc, arg_slots:i64[], out_args)
@@ -6449,6 +7289,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, arg_slots:i64[], out_args)
   if bid == 50; __na_emit_bl na (-50); return 0; end
   if bid == 52; __na_emit_bl na (-30); return 0; end
   if bid == 53; __na_emit_bl na (-31); return 0; end
+  if bid == 54; __na_emit_bl na (-61); return 0; end
   if bid == 55; __na_emit_bl na (-20); return 0; end
   if bid == 56; __na_emit_bl na (-24); return 0; end
   if bid == 57; __na_emit_bl na (-23); return 0; end
@@ -6460,6 +7301,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, arg_slots:i64[], out_args)
   if bid == 64; __na_emit_bl na (-51); return 0; end
   if bid == 65; __na_emit_bl na (-52); return 0; end
   if bid == 66; __na_emit_bl na (-53); return 0; end
+  if bid == 67; __na_emit_bl na (-54); return 0; end
   if bid == 68
     # io_write_err(ptr, len) -> io_write(2, ptr, len)
     arm64_mov_reg code 2 1
@@ -6468,9 +7310,15 @@ io __na_emit_builtin (na:__UNative, bid, argc, arg_slots:i64[], out_args)
     __na_emit_bl na (-18)
     return 0
   end
+  if bid == 69; __na_emit_bl na (-55); return 0; end
   if bid == 70; __na_emit_bl na (-28); return 0; end
   if bid == 71; __na_emit_bl na (-25); return 0; end
+  if bid == 72; __na_emit_bl na (-56); return 0; end
   if bid == 73; __na_emit_bl na (-8); return 0; end
+  if bid == 74; __na_emit_bl na (-57); return 0; end
+  if bid == 75; __na_emit_bl na (-58); return 0; end
+  if bid == 76; __na_emit_bl na (-59); return 0; end
+  if bid == 77; __na_emit_bl na (-60); return 0; end
   arm64_movz code 0 0 0
   return 0
 
@@ -6835,8 +7683,9 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
   return 0
 
 # Compiles an entire `UltraEnv` directly into a signed Apple Silicon ARM64 Mach-O
-# executable in memory (`bytes`). Zero `cc`, zero `ld`, zero `codesign`!
-io ultra_emit_native_arm64 (u:UltraEnv)
+# executable in memory (`bytes`). When `is_test != 0`, emits a self-contained native
+# test runner for every `test <name> ... end` block with zero `cc`/`ld`/`codesign`/`libc`!
+io __na_emit_native_arm64_ex (u:UltraEnv, is_test)
   na = alloc __UNative
   na.code = bytes_new 65536
   na.data = bytes_new 4096
@@ -6848,10 +7697,10 @@ io ultra_emit_native_arm64 (u:UltraEnv)
   na.data_fix_off = vec_new 64
   na.data_fix_rd = vec_new 64
   na.data_fix_doff = vec_new 64
-  na.rt_offs = vec_new 64
+  na.rt_offs = vec_new 72
 
   rto:vec = na.rt_offs
-  for i in 0..64
+  for i in 0..72
     vec_push rto 0
   end
   foffs:vec = na.fn_offs
@@ -6897,10 +7746,11 @@ io ultra_emit_native_arm64 (u:UltraEnv)
   end
 
   # 2. Emit _start (LC_MAIN entry at code offset 0 / Mach-O file offset 0x400):
-  #    Saves argc/argv, mmaps 64 MiB virtual anonymous bump slab into x28, initializes global regs, calls main(), SYS_exit!
+  #    Saves argc/argv/envp, mmaps 64 MiB virtual anonymous bump slab into x28, initializes global regs!
   code:bytes = na.code
   arm64_mov_reg code 19 0
   arm64_mov_reg code 20 1
+  arm64_mov_reg code 21 2
   slab_sz = 0x4000000
   hdr_sz = (64 + (u.reg_count << 3) + 15) & (-16)
   if hdr_sz + 65536 > slab_sz
@@ -6923,6 +7773,7 @@ io ultra_emit_native_arm64 (u:UltraEnv)
   arm64_str code 9 28 8
   arm64_str code 19 28 24
   arm64_str code 20 28 32
+  arm64_str code 21 28 40
 
   rn:bytes = u.reg_names
   rno:vec = u.reg_name_off
@@ -6942,13 +7793,99 @@ io ultra_emit_native_arm64 (u:UltraEnv)
     end
   end
 
-  main_id = map_get_i64 u.fn_map "main" 4 (-1)
-  if main_id >= 0
-    __na_emit_bl na main_id
+  if is_test != 0
+    tfids:vec = u.test_fids
+    tnb:bytes = u.test_names
+    tno:vec = u.test_name_off
+    tnl:vec = u.test_name_len
+    tc = u.test_count
+    # Stack slot [sp, #0] holds `passed` count (preserved across test isolation jumps!).
+    arm64_sub_imm code 31 31 16
+    arm64_movz code 9 0 0
+    arm64_str code 9 31 0
+    msg_tmp = bytes_new 128
+    for ti in 0..tc
+      tfid = tfids[ti]
+      tp = (bytes_ptr tnb) + tno[ti]
+      tl = tnl[ti]
+      bytes_clear msg_tmp
+      bytes_push msg_tmp "  PASS "
+      bytes_push msg_tmp tp tl
+      bytes_push_u8 msg_tmp 10
+      pass_doff = __na_add_rostr na (bytes_ptr msg_tmp) (bytes_len msg_tmp)
+      pass_len = bytes_len msg_tmp
+      bytes_clear msg_tmp
+      bytes_push msg_tmp "  FAIL "
+      bytes_push msg_tmp tp tl
+      bytes_push_u8 msg_tmp 10
+      fail_doff = __na_add_rostr na (bytes_ptr msg_tmp) (bytes_len msg_tmp)
+      fail_len = bytes_len msg_tmp
+
+      # Arm native test isolation: [x28+16]=1 (in_test), [x28+48]=sp, [x28+56]=after_call
+      arm64_movz code 9 1 0
+      arm64_str code 9 28 16
+      arm64_add_imm code 9 31 0
+      arm64_str code 9 28 48
+      arm64_adr code 9 12
+      arm64_str code 9 28 56
+      __na_emit_bl na tfid
+      # after_call (PC + 12 from adr above):
+      arm64_ldr code 9 28 16
+      arm64_cmp_imm code 9 1
+      j_tfail = bytes_len code
+      arm64_b_cond code 1 0
+      arm64_ldr code 9 31 0
+      arm64_add_imm code 9 9 1
+      arm64_str code 9 31 0
+      arm64_movz code 0 1 0
+      __na_emit_data_addr na 1 pass_doff
+      arm64_mov_imm64 code 2 pass_len
+      __na_emit_bl na (-18)
+      j_tnext = bytes_len code
+      arm64_b code 0
+      arm64_patch_b_cond code j_tfail 1 (bytes_len code)
+      arm64_movz code 0 1 0
+      __na_emit_data_addr na 1 fail_doff
+      arm64_mov_imm64 code 2 fail_len
+      __na_emit_bl na (-18)
+      arm64_patch_b code j_tnext (bytes_len code)
+    end
+    # Disarm test mode & print "<passed>/<tc> tests passed\n"
+    arm64_movz code 9 0 0
+    arm64_str code 9 28 16
+    bytes_clear msg_tmp
+    bytes_push_u8 msg_tmp '/'
+    bytes_push_i64 msg_tmp tc
+    bytes_push msg_tmp " tests passed\n"
+    tail_doff = __na_add_rostr na (bytes_ptr msg_tmp) (bytes_len msg_tmp)
+    tail_len = bytes_len msg_tmp
+    arm64_movz code 0 64 0
+    __na_emit_bl na (-2)
+    arm64_mov_reg code 19 0
+    arm64_ldr code 1 31 0
+    __na_emit_bl na (-9)
+    arm64_mov_reg code 0 19
+    __na_emit_data_addr na 1 tail_doff
+    arm64_mov_imm64 code 2 tail_len
+    __na_emit_bl na (-6)
+    arm64_movz code 0 1 0
+    arm64_ldr code 1 19 0
+    arm64_ldr code 2 19 8
+    __na_emit_bl na (-18)
+    arm64_ldr code 9 31 0
+    arm64_mov_imm64 code 10 tc
+    arm64_cmp code 9 10
+    arm64_cset code 0 1
+    arm64_emit_exit_reg code 0
   else
-    arm64_movz code 0 0 0
+    main_id = map_get_i64 u.fn_map "main" 4 (-1)
+    if main_id >= 0
+      __na_emit_bl na main_id
+    else
+      arm64_movz code 0 0 0
+    end
+    arm64_emit_exit_reg code 0
   end
-  arm64_emit_exit_reg code 0
 
   # 3. Emit all user functions.
   for f in 0.._lim_f
@@ -6990,13 +7927,16 @@ io ultra_emit_native_arm64 (u:UltraEnv)
   macho_build_arm64_exe code data exe
   return exe
 
-# Compiles `u` directly into a signed, executable Apple Silicon ARM64 Mach-O binary at `out_p[0..out_l]`.
-# Zero `cc`, zero `ld`, zero `codesign`! Returns 1 on success, 0 on failure.
-io ultra_build_native_arm64 (u:UltraEnv, out_p, out_l)
+io ultra_emit_native_arm64 (u:UltraEnv)
+  return __na_emit_native_arm64_ex u 0
+
+io ultra_emit_native_test_arm64 (u:UltraEnv)
+  return __na_emit_native_arm64_ex u 1
+
+io __u_write_native_exe (exe:bytes, out_p, out_l)
   if out_p == 0 || out_l <= 0
     return 0
   end
-  exe = ultra_emit_native_arm64 u
   sz = bytes_len exe
   if sz <= 0
     return 0
@@ -7005,7 +7945,7 @@ io ultra_build_native_arm64 (u:UltraEnv, out_p, out_l)
   if (file_write out_p out_l (bytes_ptr exe) sz) < 0
     return 0
   end
-  # On Stage 2/3 (`std/ultra` C99 runtime), `file_write` already sets 0755 for MH_MAGIC_64 (0 subprocesses!).
+  # On Stage 2/3 (`std/ultra` C99/native runtime), `file_write` already sets 0755 for MH_MAGIC_64 (0 subprocesses!).
   # On Stage 1 (host Cranelift AOT), fall back to `chmod +x` so the emitted binary is directly executable.
   if (file_write 0 (-755) 0 0) != 755
     cmd = bytes_new 256
@@ -7024,3 +7964,21 @@ io ultra_build_native_arm64 (u:UltraEnv, out_p, out_l)
     end
   end
   return 1
+
+# Compiles `u` directly into a signed, executable Apple Silicon ARM64 Mach-O binary at `out_p[0..out_l]`.
+# Zero `cc`, zero `ld`, zero `codesign`! Returns 1 on success, 0 on failure.
+io ultra_build_native_arm64 (u:UltraEnv, out_p, out_l)
+  if out_p == 0 || out_l <= 0
+    return 0
+  end
+  exe = ultra_emit_native_arm64 u
+  return __u_write_native_exe exe out_p out_l
+
+# Compiles all `test <name> ... end` blocks of `u` directly into a signed ARM64 Mach-O test binary.
+# Zero `cc`, zero `ld`, zero `codesign`, zero `libc`! Returns 1 on success, 0 on failure.
+io ultra_build_native_test_arm64 (u:UltraEnv, out_p, out_l)
+  if out_p == 0 || out_l <= 0
+    return 0
+  end
+  exe = ultra_emit_native_test_arm64 u
+  return __u_write_native_exe exe out_p out_l

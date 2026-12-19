@@ -1,0 +1,617 @@
+# UltraLang Pure Standard Library: std/elf
+# 100% pure UltraLang Linux AArch64 (ARM64) static ELF64 executable builder,
+# Linux `svc #0` syscall encoder, and ELF64 structural verifier
+# (zero extern, zero C, zero cc, zero ld, zero cross-toolchain).
+
+use std/arm64
+
+# =============================================================================
+# 1. Linux AArch64 Syscall Constants & ELF Layout Constants (asm-generic/unistd.h)
+# =============================================================================
+
+io ELF_SYS_OPENAT ()
+  return 56
+
+io ELF_SYS_CLOSE ()
+  return 57
+
+io ELF_SYS_READ ()
+  return 63
+
+io ELF_SYS_WRITE ()
+  return 64
+
+io ELF_SYS_EXIT_GROUP ()
+  return 94
+
+io ELF_SYS_MMAP ()
+  return 222
+
+# Default load virtual address for static Linux AArch64 executables (64 KB aligned).
+io elf_default_vaddr ()
+  return 0x400000
+
+# Fixed file offset of machine code in emitted ELF64 executables (`0x100`).
+# Because `p_offset = 0` and `p_vaddr = base_vaddr`, entry vaddr is `base_vaddr + 0x100`
+# and PC-relative `ADR`/`ADRP` offsets match `code` + `data` file offsets directly.
+io elf_code_offset ()
+  return 0x100
+
+# 16-byte aligned byte offset of rodata relative to the start of `code_buf`.
+io elf_data_rel_offset (code_len)
+  n = if code_len < 0 then 0 else code_len end
+  return (n + 15) & -16
+
+# 16-byte aligned file offset of rodata right after `code_buf` (`0x100 + align16(code_len)`).
+io elf_data_offset (code_len)
+  return (elf_code_offset) + (elf_data_rel_offset code_len)
+
+# =============================================================================
+# 2. Little-Endian Binary Encoding & Reading Helpers
+# =============================================================================
+
+io __elf_u16_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  return 0
+
+io __elf_u32_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  bytes_push_u8 out ((v >> 16) & 0xFF)
+  bytes_push_u8 out ((v >> 24) & 0xFF)
+  return 0
+
+io __elf_u64_le (out:bytes, v)
+  __elf_u32_le out (v & 0xFFFFFFFF)
+  __elf_u32_le out ((v >> 32) & 0xFFFFFFFF)
+  return 0
+
+io __elf_zeros (out:bytes, count)
+  for i in 0..count
+    bytes_push_u8 out 0
+  end
+  return 0
+
+io __elf_ptr_read_u16_le (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  return b0 | (b1 << 8)
+
+io __elf_ptr_read_u32_le (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+io __elf_ptr_read_u64_le (p, off)
+  lo = __elf_ptr_read_u32_le p off
+  hi = __elf_ptr_read_u32_le p (off + 4)
+  return lo | (hi << 32)
+
+io __elf_read_u16_le (b:bytes, off)
+  return b[off] | (b[off + 1] << 8)
+
+io __elf_read_u32_le (b:bytes, off)
+  return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+
+io __elf_read_u64_le (b:bytes, off)
+  lo = __elf_read_u32_le b off
+  hi = __elf_read_u32_le b (off + 4)
+  return lo | (hi << 32)
+
+# =============================================================================
+# 3. Linux AArch64 `svc #0` Syscall & PC-Relative Helpers
+# =============================================================================
+
+# Emits `SVC #0` (`0xD4000001`), the Linux AArch64 supervisor call instruction
+# (syscall number in `x8`, arguments in `x0..x5`, return value in `x0`).
+io arm64_svc0 (code:bytes)
+  arm64_emit code 0xD4000001
+  return 0
+
+# Emits `ADR Xd, #byte_off` (PC-relative address within +-1 MiB).
+# Named `elf_adr` to avoid symbol collision when combined with `std/macho`.
+io elf_adr (code:bytes, rd, byte_off)
+  immlo = byte_off & 3
+  immhi = (byte_off >> 2) & 0x7FFFF
+  insn = 0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+  arm64_emit code insn
+  return 0
+
+# Patches a previously emitted `ADR Xd, #...` at `adr_off` so it targets `target_off`
+# (both offsets measured from the start of `code`). Preserves destination register `Xd`.
+io elf_patch_adr (code:bytes, adr_off, target_off)
+  rd = code[adr_off] & 31
+  rel = target_off - adr_off
+  immlo = rel & 3
+  immhi = (rel >> 2) & 0x7FFFF
+  insn = 0x10000000 | (immlo << 29) | (immhi << 5) | rd
+  arm64_patch_u32 code adr_off insn
+  return 0
+
+# Emits Linux AArch64 `SYS_write(1, entry + pc_rel_off, len)` via `svc #0`.
+# Returns the byte offset of the `ADR X1` instruction so callers can optionally
+# re-target it once final code size is known with:
+#   `elf_patch_adr code adr_off (elf_data_rel_offset (bytes_len code))`
+io elf_emit_write_stdout (code:bytes, pc_rel_off, len)
+  arm64_movz code 0 1 0
+  adr_off = bytes_len code
+  elf_adr code 1 (pc_rel_off - adr_off)
+  arm64_mov_imm64 code 2 len
+  arm64_movz code 8 (ELF_SYS_WRITE) 0
+  arm64_svc0 code
+  return adr_off
+
+# Emits Linux AArch64 `SYS_exit_group(status)` via `svc #0` for an immediate status code.
+io elf_emit_exit (code:bytes, status)
+  arm64_mov_imm64 code 0 status
+  arm64_movz code 8 (ELF_SYS_EXIT_GROUP) 0
+  arm64_svc0 code
+  return 0
+
+# Emits Linux AArch64 `SYS_exit_group(Xreg)` via `svc #0` for a runtime register status code.
+io elf_emit_exit_reg (code:bytes, reg)
+  if reg != 0
+    arm64_mov_reg code 0 reg
+  end
+  arm64_movz code 8 (ELF_SYS_EXIT_GROUP) 0
+  arm64_svc0 code
+  return 0
+
+# Emits Linux AArch64 anonymous RW mapping:
+#   `SYS_mmap(NULL, size, PROT_READ|PROT_WRITE (3), MAP_PRIVATE|MAP_ANONYMOUS (0x22), -1, 0)`
+# Returns pointer (or negative errno) in `x0`.
+io elf_emit_mmap_anon (code:bytes, size)
+  arm64_movz code 0 0 0
+  arm64_mov_imm64 code 1 size
+  arm64_movz code 2 3 0
+  arm64_movz code 3 0x22 0
+  arm64_mov_imm64 code 4 -1
+  arm64_movz code 5 0 0
+  arm64_movz code 8 (ELF_SYS_MMAP) 0
+  arm64_svc0 code
+  return 0
+
+# =============================================================================
+# 4. Static Linux AArch64 ELF64 Executable Builder
+# =============================================================================
+
+# Emits a complete, standalone, static Linux AArch64 ELF64 executable (`ET_EXEC`,
+# `EM_AARCH64`) into `out_buf` mapped at `base_vaddr` (must be > 0 and 4 KB aligned;
+# 64 KB alignment uses `p_align = 0x10000` for universal 4 KB / 64 KB kernel support).
+# - `code_buf`: ARM64 machine code placed at file offset `0x100` (`e_entry = base_vaddr + 0x100`).
+# - `data_buf`: optional read-only data (may be 0 or empty) placed at 16-byte aligned
+#               file offset `elf_data_offset(bytes_len(code_buf))`.
+# - `out_buf`:  cleared and populated with the complete ELF64 binary.
+# Returns total binary size in bytes (0 on invalid input).
+io elf_build_arm64_exe_vaddr (code_buf:bytes, data_buf:bytes, base_vaddr, out_buf:bytes)
+  if code_buf == 0 || out_buf == 0
+    return 0
+  end
+  if base_vaddr <= 0 || (base_vaddr & 4095) != 0
+    return 0
+  end
+  bytes_clear out_buf
+
+  code_off = elf_code_offset
+  code_len = bytes_len code_buf
+  data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
+  data_off = elf_data_offset code_len
+  data_pad = if data_len > 0 then (data_off - (code_off + code_len)) else 0 end
+  total_size = if data_len > 0 then (data_off + data_len) else (code_off + code_len) end
+  p_align = if (base_vaddr & 65535) == 0 then 0x10000 else 0x1000 end
+  e_entry = base_vaddr + code_off
+
+  # --- Elf64_Ehdr (64 bytes) ---
+  # e_ident[0..16]: magic "\x7fELF", ELFCLASS64(2), ELFDATA2LSB(1), EV_CURRENT(1), ELFOSABI_NONE(0)
+  bytes_push_u8 out_buf 0x7F
+  bytes_push_u8 out_buf 'E'
+  bytes_push_u8 out_buf 'L'
+  bytes_push_u8 out_buf 'F'
+  bytes_push_u8 out_buf 2              # EI_CLASS   = ELFCLASS64
+  bytes_push_u8 out_buf 1              # EI_DATA    = ELFDATA2LSB
+  bytes_push_u8 out_buf 1              # EI_VERSION = EV_CURRENT
+  bytes_push_u8 out_buf 0              # EI_OSABI   = ELFOSABI_NONE (SYSV)
+  __elf_zeros out_buf 8                # EI_ABIVERSION + EI_PAD[7]
+
+  __elf_u16_le out_buf 2               # e_type      = ET_EXEC
+  __elf_u16_le out_buf 183             # e_machine   = EM_AARCH64
+  __elf_u32_le out_buf 1               # e_version   = EV_CURRENT
+  __elf_u64_le out_buf e_entry         # e_entry     = base_vaddr + 0x100
+  __elf_u64_le out_buf 64              # e_phoff     = 64 (immediately after Ehdr)
+  __elf_u64_le out_buf 0               # e_shoff     = 0 (no section headers)
+  __elf_u32_le out_buf 0               # e_flags     = 0
+  __elf_u16_le out_buf 64              # e_ehsize    = sizeof(Elf64_Ehdr)
+  __elf_u16_le out_buf 56              # e_phentsize = sizeof(Elf64_Phdr)
+  __elf_u16_le out_buf 1               # e_phnum     = 1 (PT_LOAD RX)
+  __elf_u16_le out_buf 0               # e_shentsize = 0
+  __elf_u16_le out_buf 0               # e_shnum     = 0
+  __elf_u16_le out_buf 0               # e_shstrndx  = SHN_UNDEF
+
+  # --- Elf64_Phdr 0: PT_LOAD RX (56 bytes, file offset 64..120) ---
+  __elf_u32_le out_buf 1               # p_type   = PT_LOAD
+  __elf_u32_le out_buf 5               # p_flags  = PF_R | PF_X (4 | 1)
+  __elf_u64_le out_buf 0               # p_offset = 0
+  __elf_u64_le out_buf base_vaddr      # p_vaddr  = base_vaddr
+  __elf_u64_le out_buf base_vaddr      # p_paddr  = base_vaddr
+  __elf_u64_le out_buf total_size      # p_filesz = total_size
+  __elf_u64_le out_buf total_size      # p_memsz  = total_size
+  __elf_u64_le out_buf p_align         # p_align  = 0x10000 (64 KB) or 0x1000
+
+  # Zero-pad from end of headers (120) to `code_off` (0x100 = 256).
+  __elf_zeros out_buf (code_off - (bytes_len out_buf))
+
+  # Emit AArch64 machine code.
+  if code_len > 0
+    bytes_push out_buf code_buf
+  end
+
+  # Emit optional 16-byte aligned read-only data.
+  if data_len > 0
+    if data_pad > 0
+      __elf_zeros out_buf data_pad
+    end
+    bytes_push out_buf data_buf
+  end
+
+  return bytes_len out_buf
+
+# Convenience wrapper using the standard static Linux AArch64 base vaddr (`0x400000`).
+io elf_build_arm64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes)
+  return elf_build_arm64_exe_vaddr code_buf data_buf (elf_default_vaddr) out_buf
+
+# =============================================================================
+# 5. Pure-UltraLang ELF64 AArch64 Structural Verifier
+# =============================================================================
+
+# Verifies that `buf_ptr[0..buf_len]` is a structurally valid static Linux AArch64
+# ELF64 executable (`ET_EXEC`, `EM_AARCH64`, valid program headers, page-congruent
+# `PT_LOAD` bounds, and 4-byte aligned `e_entry` within an executable `PT_LOAD` segment).
+# Returns 1 if valid, 0 otherwise.
+io elf_validate_arm64 (buf_ptr, buf_len)
+  if buf_ptr == 0 || buf_len < 64
+    return 0
+  end
+
+  # ELF magic "\x7fELF", ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1)
+  if (ptr_read_u8 buf_ptr 0) != 0x7F
+    return 0
+  end
+  if (ptr_read_u8 buf_ptr 1) != 'E' || (ptr_read_u8 buf_ptr 2) != 'L' || (ptr_read_u8 buf_ptr 3) != 'F'
+    return 0
+  end
+  if (ptr_read_u8 buf_ptr 4) != 2 || (ptr_read_u8 buf_ptr 5) != 1 || (ptr_read_u8 buf_ptr 6) != 1
+    return 0
+  end
+  osabi = ptr_read_u8 buf_ptr 7
+  if osabi != 0 && osabi != 3
+    return 0
+  end
+
+  # Elf64_Ehdr core fields
+  e_type = __elf_ptr_read_u16_le buf_ptr 16
+  e_machine = __elf_ptr_read_u16_le buf_ptr 18
+  e_version = __elf_ptr_read_u32_le buf_ptr 20
+  e_entry = __elf_ptr_read_u64_le buf_ptr 24
+  e_phoff = __elf_ptr_read_u64_le buf_ptr 32
+  e_ehsize = __elf_ptr_read_u16_le buf_ptr 52
+  e_phentsize = __elf_ptr_read_u16_le buf_ptr 54
+  e_phnum = __elf_ptr_read_u16_le buf_ptr 56
+
+  if e_type != 2 || e_machine != 183 || e_version != 1
+    return 0
+  end
+  if e_ehsize != 64 || e_phentsize != 56 || e_phnum < 1 || e_phnum > 1024
+    return 0
+  end
+  if e_phoff < 64 || e_phoff >= buf_len
+    return 0
+  end
+  ph_table_bytes = e_phnum * 56
+  if ph_table_bytes > buf_len - e_phoff
+    return 0
+  end
+  if e_entry <= 0 || (e_entry & 3) != 0
+    return 0
+  end
+
+  # Validate all PT_LOAD segments and ensure e_entry maps into an RX PT_LOAD segment.
+  load_count = 0
+  entry_ok = 0
+  for i in 0..e_phnum
+    ph = e_phoff + (i * 56)
+    p_type = __elf_ptr_read_u32_le buf_ptr ph
+    if p_type == 1
+      load_count += 1
+      p_flags = __elf_ptr_read_u32_le buf_ptr (ph + 4)
+      p_offset = __elf_ptr_read_u64_le buf_ptr (ph + 8)
+      p_vaddr = __elf_ptr_read_u64_le buf_ptr (ph + 16)
+      p_filesz = __elf_ptr_read_u64_le buf_ptr (ph + 32)
+      p_memsz = __elf_ptr_read_u64_le buf_ptr (ph + 40)
+      p_align = __elf_ptr_read_u64_le buf_ptr (ph + 48)
+
+      if p_offset < 0 || p_vaddr <= 0 || p_filesz < 0 || p_memsz < p_filesz
+        return 0
+      end
+      if p_offset > buf_len || p_filesz > buf_len - p_offset
+        return 0
+      end
+      if p_align < 4096 || (p_align & (p_align - 1)) != 0
+        return 0
+      end
+      if (p_offset & 4095) != (p_vaddr & 4095)
+        return 0
+      end
+      if (p_offset & (p_align - 1)) != (p_vaddr & (p_align - 1))
+        return 0
+      end
+
+      # Executable + readable PT_LOAD segment containing e_entry (at least 1 ARM64 insn)
+      if (p_flags & 5) == 5
+        if e_entry >= p_vaddr && (e_entry - p_vaddr) + 4 <= p_filesz
+          entry_ok = 1
+        end
+      end
+    end
+  end
+
+  if load_count < 1 || entry_ok != 1
+    return 0
+  end
+  return 1
+
+# =============================================================================
+# 6. Native Inline Unit Tests
+# =============================================================================
+
+test elf_header_magic_and_aarch64_fields
+  code = bytes_new 32
+  elf_emit_exit code 42
+  exe = bytes_new 512
+  sz = elf_build_arm64_exe code 0 exe
+
+  # 256 (headers + pad to 0x100) + 12 (3 instructions) = 268 bytes
+  assert_eq sz 268
+  assert_eq (bytes_len exe) 268
+
+  # e_ident
+  assert_eq exe[0] 0x7F
+  assert_eq exe[1] 'E'
+  assert_eq exe[2] 'L'
+  assert_eq exe[3] 'F'
+  assert_eq exe[4] 2                   # ELFCLASS64
+  assert_eq exe[5] 1                   # ELFDATA2LSB
+  assert_eq exe[6] 1                   # EV_CURRENT
+  assert_eq exe[7] 0                   # ELFOSABI_NONE
+
+  # Elf64_Ehdr core fields
+  assert_eq (__elf_read_u16_le exe 16) 2         # ET_EXEC
+  assert_eq (__elf_read_u16_le exe 18) 183       # EM_AARCH64
+  assert_eq (__elf_read_u32_le exe 20) 1         # EV_CURRENT
+  assert_eq (__elf_read_u64_le exe 24) 0x400100  # e_entry
+  assert_eq (__elf_read_u64_le exe 32) 64        # e_phoff
+  assert_eq (__elf_read_u64_le exe 40) 0         # e_shoff
+  assert_eq (__elf_read_u32_le exe 48) 0         # e_flags
+  assert_eq (__elf_read_u16_le exe 52) 64        # e_ehsize
+  assert_eq (__elf_read_u16_le exe 54) 56        # e_phentsize
+  assert_eq (__elf_read_u16_le exe 56) 1         # e_phnum
+  assert_eq (elf_validate_arm64 (bytes_ptr exe) sz) 1
+
+  # Custom base vaddr variant
+  exe2 = bytes_new 512
+  sz2 = elf_build_arm64_exe_vaddr code 0 0x800000 exe2
+  assert_eq sz2 268
+  assert_eq (__elf_read_u64_le exe2 24) 0x800100
+  assert_eq (__elf_read_u64_le exe2 80) 0x800000
+  assert_eq (elf_validate_arm64 (bytes_ptr exe2) sz2) 1
+end
+
+test elf_pt_load_alignment_and_bounds
+  assert_eq (elf_code_offset) 256
+  assert_eq (elf_data_offset 0) 256
+  assert_eq (elf_data_offset 12) 272
+  assert_eq (elf_data_offset 32) 288
+  assert_eq (elf_data_offset 36) 304
+
+  code = bytes_new 32
+  elf_emit_exit code 0                 # 12 bytes -> rodata aligns to 272 (0x110)
+  data = bytes_new 16
+  bytes_push data "ok\n" 3
+
+  exe = bytes_new 512
+  sz = elf_build_arm64_exe code data exe
+  assert_eq sz 275                     # 272 + 3
+
+  # Elf64_Phdr at offset 64
+  assert_eq (__elf_read_u32_le exe 64) 1         # PT_LOAD
+  assert_eq (__elf_read_u32_le exe 68) 5         # PF_R | PF_X
+  assert_eq (__elf_read_u64_le exe 72) 0         # p_offset
+  assert_eq (__elf_read_u64_le exe 80) 0x400000  # p_vaddr
+  assert_eq (__elf_read_u64_le exe 88) 0x400000  # p_paddr
+  assert_eq (__elf_read_u64_le exe 96) 275       # p_filesz
+  assert_eq (__elf_read_u64_le exe 104) 275      # p_memsz
+  assert_eq (__elf_read_u64_le exe 112) 0x10000  # p_align (64 KB)
+
+  # Verify rodata lands at exact 16-byte aligned file offset 272
+  assert_eq exe[272] 'o'
+  assert_eq exe[273] 'k'
+  assert_eq exe[274] 10
+  assert_eq (elf_validate_arm64 (bytes_ptr exe) sz) 1
+
+  # Unaligned base_vaddr must be rejected
+  bad = bytes_new 64
+  assert_eq (elf_build_arm64_exe_vaddr code data 0x400001 bad) 0
+  assert_eq (elf_build_arm64_exe_vaddr code data 0 bad) 0
+end
+
+test elf_hello_syscall_encoding
+  # Verify named Linux AArch64 syscall constants
+  assert_eq (ELF_SYS_OPENAT) 56
+  assert_eq (ELF_SYS_CLOSE) 57
+  assert_eq (ELF_SYS_READ) 63
+  assert_eq (ELF_SYS_WRITE) 64
+  assert_eq (ELF_SYS_EXIT_GROUP) 94
+  assert_eq (ELF_SYS_MMAP) 222
+
+  # Emit write(1, msg, 5) + exit_group(42) and patch ADR to aligned rodata offset
+  code = bytes_new 64
+  adr_off = elf_emit_write_stdout code 0 5
+  elf_emit_exit code 42
+  data_rel = elf_data_rel_offset (bytes_len code)
+  elf_patch_adr code adr_off data_rel
+
+  assert_eq (bytes_len code) 32
+  assert_eq data_rel 32
+  assert_eq adr_off 4
+  assert_eq (__elf_read_u32_le code 0) 0xD2800020   # movz x0, #1
+  assert_eq (__elf_read_u32_le code 4) 0x100000E1   # adr x1, #+28 (32 - 4)
+  assert_eq (__elf_read_u32_le code 8) 0xD28000A2   # movz x2, #5
+  assert_eq (__elf_read_u32_le code 12) 0xD2800808  # movz x8, #64 (SYS_write)
+  assert_eq (__elf_read_u32_le code 16) 0xD4000001  # svc #0
+  assert_eq (__elf_read_u32_le code 20) 0xD2800540  # movz x0, #42
+  assert_eq (__elf_read_u32_le code 24) 0xD2800BC8  # movz x8, #94 (SYS_exit_group)
+  assert_eq (__elf_read_u32_le code 28) 0xD4000001  # svc #0
+
+  # Verify mmap anonymous RW helper encoding
+  mm = bytes_new 64
+  elf_emit_mmap_anon mm 4096
+  assert_eq (bytes_len mm) 32
+  assert_eq (__elf_read_u32_le mm 0) 0xD2800000     # movz x0, #0 (NULL)
+  assert_eq (__elf_read_u32_le mm 4) 0xD2820001     # movz x1, #4096
+  assert_eq (__elf_read_u32_le mm 8) 0xD2800062     # movz x2, #3 (PROT_RW)
+  assert_eq (__elf_read_u32_le mm 12) 0xD2800443    # movz x3, #0x22 (MAP_PRIVATE|ANON)
+  assert_eq (__elf_read_u32_le mm 16) 0x92800004    # movn x4, #0 (-1)
+  assert_eq (__elf_read_u32_le mm 20) 0xD2800005    # movz x5, #0
+  assert_eq (__elf_read_u32_le mm 24) 0xD2801BC8    # movz x8, #222 (SYS_mmap)
+  assert_eq (__elf_read_u32_le mm 28) 0xD4000001    # svc #0
+end
+
+test elf_fib_loop_executable_layout
+  code = bytes_new 128
+  # x0 = a = 0, x1 = b = 1, x2 = n = 10
+  arm64_movz code 0 0 0
+  arm64_movz code 1 1 0
+  arm64_movz code 2 10 0
+
+  loop_off = bytes_len code
+  cbz_off = bytes_len code
+  arm64_cbz code 2 0
+  arm64_add code 3 0 1
+  arm64_mov_reg code 0 1
+  arm64_mov_reg code 1 3
+  arm64_sub_imm code 2 2 1
+  arm64_b code (loop_off - (bytes_len code))
+
+  done_off = bytes_len code
+  arm64_patch_cbz code cbz_off 2 done_off
+  elf_emit_exit_reg code 0
+
+  # 3 init + 6 loop + 2 exit_reg (x0 already holds result) = 11 insns = 44 bytes
+  assert_eq (bytes_len code) 44
+
+  exe = bytes_new 512
+  sz = elf_build_arm64_exe code 0 exe
+  assert_eq sz 300                                  # 256 + 44
+  assert_eq (__elf_read_u64_le exe 24) 0x400100     # e_entry
+  assert_eq (__elf_read_u32_le exe 256) 0xD2800000  # movz x0, #0
+  assert_eq (__elf_read_u32_le exe 264) 0xD2800142  # movz x2, #10
+  assert_eq (__elf_read_u32_le exe 292) 0xD2800BC8  # movz x8, #94
+  assert_eq (__elf_read_u32_le exe 296) 0xD4000001  # svc #0
+  assert_eq (elf_validate_arm64 (bytes_ptr exe) sz) 1
+end
+
+test elf_multi_page_code_and_rodata
+  # Multi-page code (2048 NOPs = 8192 bytes) + exit (12 bytes) + multi-page rodata (17000 bytes)
+  code = bytes_new 9000
+  for i in 0..2048
+    arm64_nop code
+  end
+  elf_emit_exit code 0
+  assert_eq (bytes_len code) 8204
+
+  big_data = bytes_new 17000
+  for i in 0..17000
+    bytes_push_u8 big_data (i & 255)
+  end
+
+  exe = bytes_new 30000
+  sz = elf_build_arm64_exe code big_data exe
+  expected_data_off = elf_data_offset 8204          # 256 + 8208 = 8464
+  assert_eq expected_data_off 8464
+  assert_eq sz (expected_data_off + 17000)          # 25464
+  assert_eq (__elf_read_u64_le exe 96) 25464        # p_filesz
+  assert_eq (__elf_read_u64_le exe 104) 25464       # p_memsz
+  assert_eq exe[8464] 0
+  assert_eq exe[8465] 1
+  assert_eq exe[8464 + 16999] (16999 & 255)
+  assert_eq (elf_validate_arm64 (bytes_ptr exe) sz) 1
+end
+
+test elf_validator_rejects_corrupt_header
+  code = bytes_new 32
+  elf_emit_exit code 0
+  exe = bytes_new 512
+  sz = elf_build_arm64_exe code 0 exe
+  ep = bytes_ptr exe
+  assert_eq (elf_validate_arm64 ep sz) 1
+
+  # Null pointer & truncated header
+  assert_eq (elf_validate_arm64 0 sz) 0
+  assert_eq (elf_validate_arm64 ep 63) 0
+  assert_eq (elf_validate_arm64 ep 119) 0
+
+  # Corrupt ELF magic
+  exe[0] = 0x00
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[0] = 0x7F
+
+  # Wrong EI_CLASS (32-bit instead of 64-bit)
+  exe[4] = 1
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[4] = 2
+
+  # Wrong EI_DATA (big-endian instead of little-endian)
+  exe[5] = 2
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[5] = 1
+
+  # Wrong e_type (ET_REL = 1 instead of ET_EXEC = 2)
+  exe[16] = 1
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[16] = 2
+
+  # Wrong e_machine (EM_X86_64 = 62 instead of EM_AARCH64 = 183)
+  exe[18] = 62
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[18] = 183
+
+  # Wrong e_phentsize (32 instead of 56)
+  exe[54] = 32
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[54] = 56
+
+  # Non-executable PT_LOAD (PF_R only = 4)
+  exe[68] = 4
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[68] = 5
+
+  # Misaligned p_offset vs p_vaddr (p_offset = 1 -> 1 % 4096 != 0 % 4096)
+  exe[72] = 1
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[72] = 0
+
+  # e_entry outside PT_LOAD range (set byte 25 = 0xFF -> e_entry = 0x40FF00)
+  exe[25] = 0xFF
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[25] = 0x01
+
+  # p_filesz larger than buffer length
+  exe[98] = 0x10
+  assert_eq (elf_validate_arm64 ep sz) 0
+  exe[98] = 0x00
+
+  # Restored buffer is valid again
+  assert_eq (elf_validate_arm64 ep sz) 1
+end

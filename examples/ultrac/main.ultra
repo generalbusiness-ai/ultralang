@@ -5,6 +5,7 @@
 use std/blake3
 use std/arm64
 use std/macho
+use std/checker
 use std/ultra
 
 io uc_usage ()
@@ -12,8 +13,8 @@ io uc_usage ()
   io_write 1 "Usage:\n"
   io_write 1 "  ultrac check <file.ultra | dir> [--std-dir <dir>]\n"
   io_write 1 "  ultrac build [--native] <file.ultra | dir> -o <out> [--std-dir <dir>]\n"
-  io_write 1 "  ultrac run <file.ultra | dir> [--std-dir <dir>] [-- args...]\n"
-  io_write 1 "  ultrac test <file.ultra | dir> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac run [--native] <file.ultra | dir> [--std-dir <dir>] [-- args...]\n"
+  io_write 1 "  ultrac test [--native] <file.ultra | dir> [--std-dir <dir>]\n"
   io_write 1 "  ultrac hash <file.ultra | dir> [--std-dir <dir>]\n"
   io_write 1 "  ultrac format <file.ultra | dir> [--std-dir <dir>]\n"
   io_write 1 "  ultrac emit-c <file.ultra | dir> [--std-dir <dir>]\n"
@@ -220,7 +221,7 @@ end
 
 # Load a single .ultra file, recursively resolving `use std/<mod>` and `use "path"`,
 # deduplicating modules via `ld.visited` (by logical key, resolved path, and canonical `std/<mod>` key).
-io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l)
+io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l, proj:bytes, is_std)
   skey = bytes_new 64
   has_skey = uc_std_key path_p path_l skey
   if (map_has ld.visited key_p key_l) != 0 || (map_has ld.visited path_p path_l) != 0
@@ -288,7 +289,7 @@ io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l)
       bytes_push_u8 mpath '/'
       bytes_push mpath (lp + j + 4) ml
       bytes_push mpath ".ultra"
-      if (uc_load_file ld (bytes_ptr mpath) (bytes_len mpath) (bytes_ptr mkey) (bytes_len mkey)) == 0
+      if (uc_load_file ld (bytes_ptr mpath) (bytes_len mpath) (bytes_ptr mkey) (bytes_len mkey) proj 1) == 0
         return 0
       end
       continue
@@ -321,7 +322,7 @@ io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l)
       if probe == 0 && (uc_ends_with_ultra (bytes_ptr mpath) (bytes_len mpath)) == 0
         bytes_push mpath ".ultra"
       end
-      if (uc_load_file ld (bytes_ptr mpath) (bytes_len mpath) (bytes_ptr mpath) (bytes_len mpath)) == 0
+      if (uc_load_file ld (bytes_ptr mpath) (bytes_len mpath) (bytes_ptr mpath) (bytes_len mpath) proj is_std) == 0
         return 0
       end
       continue
@@ -329,17 +330,19 @@ io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l)
   end
 
   # Pass 2: Append declarations to `ld.merged` (stripping resolved `use` lines) and count fn/io headers.
-  # `std/ultra.ultra` natively parses/skips `state`, `inv`, `tx`, `enum`, `table`, and `rel` blocks!
+  # Also append non-`std/` project sources to `proj` for fast `std/checker` formal verification.
   out:bytes = ld.merged
   for_lines lp ll in rp rl
     s = uc_skip_ws lp ll 0
     if s >= ll
       bytes_push_u8 out 10
+      if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
       continue
     end
     c0 = ptr_read_u8 lp s
     if c0 == '#' || (c0 == '/' && s + 1 < ll && (ptr_read_u8 lp (s + 1)) == '/')
       bytes_push_u8 out 10
+      if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
       continue
     end
     we = s
@@ -352,6 +355,7 @@ io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l)
     # Skip `use` lines (already resolved above)
     if is_col0 != 0 && wl == 3 && (mem_eq (lp + s) "use" 3) != 0 && next_op == 0
       bytes_push_u8 out 10
+      if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
       continue
     end
     # Count top-level fn / io definitions for `ultrac check` reporting
@@ -364,11 +368,15 @@ io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l)
     end
     bytes_push out lp ll
     bytes_push_u8 out 10
+    if is_std == 0 && proj != 0
+      bytes_push proj lp ll
+      bytes_push_u8 proj 10
+    end
   end
   return 1
 end
 
-io uc_load_target (ld:UltracLoader, tp, tl)
+io uc_load_target (ld:UltracLoader, tp, tl, proj:bytes)
   if (uc_is_dir tp tl) != 0
     # Strip trailing '/' if present (except root "/")
     eff_l = tl
@@ -429,7 +437,7 @@ io uc_load_target (ld:UltracLoader, tp, tl)
           bytes_push_u8 full '/'
         end
         bytes_push full np nl
-        if (uc_load_file ld (bytes_ptr full) (bytes_len full) (bytes_ptr full) (bytes_len full)) == 0
+        if (uc_load_file ld (bytes_ptr full) (bytes_len full) (bytes_ptr full) (bytes_len full) proj 0) == 0
           return 0
         end
       end
@@ -445,14 +453,37 @@ io uc_load_target (ld:UltracLoader, tp, tl)
           bytes_push_u8 full '/'
         end
         bytes_push full np nl
-        if (uc_load_file ld (bytes_ptr full) (bytes_len full) (bytes_ptr full) (bytes_len full)) == 0
+        if (uc_load_file ld (bytes_ptr full) (bytes_len full) (bytes_ptr full) (bytes_len full) proj 0) == 0
           return 0
         end
       end
     end
     return 1
   end
-  return uc_load_file ld tp tl tp tl
+  return uc_load_file ld tp tl tp tl proj 0
+end
+
+io uc_contains_sub (hp, hl, np, nl)
+  if nl <= 0 || hl < nl
+    return 0
+  end
+  lim = hl - nl + 1
+  for i in 0..lim
+    if (mem_eq (hp + i) np nl) != 0
+      return 1
+    end
+  end
+  return 0
+end
+
+io uc_is_static_arith_err (ep, el)
+  if (uc_contains_sub ep el "division by zero" 16) != 0
+    return 1
+  end
+  if (uc_contains_sub ep el "modulo by zero" 14) != 0
+    return 1
+  end
+  return 0
 end
 
 io main ()
@@ -561,7 +592,8 @@ io main ()
 
   # Phase 1-2: Load & merge target + resolved `use` dependencies
   ld:UltracLoader = uc_loader_new (bytes_ptr std_dir) (bytes_len std_dir)
-  if (uc_load_target ld tgt_p tgt_l) == 0
+  proj_src = bytes_new 4096
+  if (uc_load_target ld tgt_p tgt_l proj_src) == 0
     eb:bytes = ld.err_buf
     io_write 2 "ultrac: "
     io_write 2 (bytes_ptr eb) (bytes_len eb)
@@ -569,32 +601,90 @@ io main ()
     exit 1
   end
 
-  # Phase 3: Compile & verify with `std/ultra`
+  # Phase 3: Compile & verify with `std/ultra` (+ `std/checker` for `ultrac check`!)
   u:UltraEnv = ultra_new
   msrc:bytes = ld.merged
+
+  if cmd_id == 1
+    # Self-hosted formal verification (`std/checker`) + compiler verification (`std/ultra`)
+    ch:UltraChecker = checker_parse (bytes_ptr proj_src) (bytes_len proj_src)
+    chk_rc = checker_run ch 4096
+    if chk_rc == -1
+      ceb = bytes_new 256
+      checker_err ch ceb
+      io_write 2 "ultrac: model-check error: "
+      io_write 2 (bytes_ptr ceb) (bytes_len ceb)
+      io_write 2 "\n"
+      exit 1
+    end
+    if chk_rc == 0
+      vbuf = bytes_new 128
+      tbuf = bytes_new 256
+      checker_violated_inv ch vbuf
+      checker_trace ch tbuf
+      frep = bytes_new 512
+      bytes_push frep "FAIL invariant:"
+      bytes_push frep (bytes_ptr vbuf) (bytes_len vbuf)
+      bytes_push frep " states:"
+      bytes_push_i64 frep (checker_states ch)
+      bytes_push frep "\ntrace: "
+      bytes_push frep (bytes_ptr tbuf) (bytes_len tbuf)
+      bytes_push_u8 frep 10
+      io_write 2 (bytes_ptr frep) (bytes_len frep)
+      exit 1
+    end
+
+    comp_ok = ultra_compile u (bytes_ptr msrc) (bytes_len msrc)
+    has_spec = 0
+    if (checker_reg_count ch) > 0 || (checker_tbl_count ch) > 0 || (checker_rel_count ch) > 0 || (checker_q_count ch) > 0 || (checker_tx_count ch) > 0 || (checker_inv_count ch) > 0
+      has_spec = 1
+    end
+    if comp_ok != 1
+      if has_spec == 0 || (uc_is_static_arith_err (ultra_err_ptr u) (ultra_err_len u)) != 0
+        io_write 2 "ultrac: compile error: "
+        io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+        io_write 2 "\n"
+        exit 1
+      end
+    end
+
+    rep = bytes_new 256
+    bytes_push rep "OK hash:"
+    if comp_ok == 1
+      hh:bytes = ultra_hash u
+      bytes_push rep (bytes_ptr hh) (bytes_len hh)
+      bytes_push rep " fn:"
+      bytes_push_i64 rep ld.fn_n
+      bytes_push rep " io:"
+      bytes_push_i64 rep ld.io_n
+      bytes_push rep " total:"
+      bytes_push_i64 rep (ultra_fn_count u)
+    else
+      hh:bytes = blake3_bytes_hex msrc
+      bytes_push rep (bytes_ptr hh) (bytes_len hh)
+      bytes_push rep " fn:"
+      bytes_push_i64 rep ld.fn_n
+      bytes_push rep " io:"
+      bytes_push_i64 rep ld.io_n
+    end
+    bytes_push rep " states:"
+    bytes_push_i64 rep (checker_states ch)
+    bytes_push rep " exhaustive:"
+    if (checker_exhaustive ch) != 0
+      bytes_push rep "true"
+    else
+      bytes_push rep "false"
+    end
+    bytes_push_u8 rep 10
+    io_write 1 (bytes_ptr rep) (bytes_len rep)
+    return 0
+  end
+
   if (ultra_compile u (bytes_ptr msrc) (bytes_len msrc)) != 1
     io_write 2 "ultrac: compile error: "
     io_write 2 (ultra_err_ptr u) (ultra_err_len u)
     io_write 2 "\n"
     exit 1
-  end
-
-  # Dispatch subcommand
-  if cmd_id == 1
-    # check
-    hh:bytes = ultra_hash u
-    rep = bytes_new 256
-    bytes_push rep "OK hash:"
-    bytes_push rep (bytes_ptr hh) (bytes_len hh)
-    bytes_push rep " fn:"
-    bytes_push_i64 rep ld.fn_n
-    bytes_push rep " io:"
-    bytes_push_i64 rep ld.io_n
-    bytes_push rep " total:"
-    bytes_push_i64 rep (ultra_fn_count u)
-    bytes_push_u8 rep 10
-    io_write 1 (bytes_ptr rep) (bytes_len rep)
-    return 0
   end
 
   if cmd_id == 4
@@ -637,8 +727,22 @@ io main ()
   end
 
   if cmd_id == 7
-    # test: compile and execute all `test <name> ... end` blocks via `ultra_build_test_exe`
+    # test: compile and execute all `test <name> ... end` blocks
+    # `--native` emits a signed ARM64 Mach-O test binary (ZERO cc/ld/codesign/libc/sh!)
     tpath = bytes_new 128
+    if native_mode != 0
+      ts = clock_ns
+      bytes_push tpath "/tmp/ultrac_test_"
+      bytes_push_i64 tpath ts
+      if (ultra_build_native_test_arm64 u (bytes_ptr tpath) (bytes_len tpath)) != 1
+        path_remove (bytes_ptr tpath) (bytes_len tpath)
+        io_write 2 "ultrac: native build failed for test\n"
+        exit 1
+      end
+      test_rc = proc_exec (bytes_ptr tpath) (bytes_len tpath) 0
+      path_remove (bytes_ptr tpath) (bytes_len tpath)
+      exit test_rc
+    end
     mk_rc = proc_exec "mktemp /tmp/ultrac_test_XXXXXX" tpath
     if mk_rc != 0 || (bytes_len tpath) == 0
       bytes_clear tpath
@@ -664,27 +768,37 @@ io main ()
     exit test_rc
   end
 
-  # cmd_id == 3: run
+  # cmd_id == 3: run (`--native` = zero-cc/ld/codesign/libc/sh!)
   tpath = bytes_new 128
-  mk_rc = proc_exec "mktemp /tmp/ultrac_run_XXXXXX" tpath
-  if mk_rc != 0 || (bytes_len tpath) == 0
-    bytes_clear tpath
-    bytes_push tpath "/tmp/ultrac_run_tmp"
-  else
-    # Trim trailing newline/CR from mktemp output
-    tl = bytes_len tpath
-    while tl > 0 && ((ptr_read_u8 (bytes_ptr tpath) (tl - 1)) == 10 || (ptr_read_u8 (bytes_ptr tpath) (tl - 1)) == 13)
-      tl -= 1
+  if native_mode != 0
+    ts = clock_ns
+    bytes_push tpath "/tmp/ultrac_run_"
+    bytes_push_i64 tpath ts
+    if (ultra_build_native_arm64 u (bytes_ptr tpath) (bytes_len tpath)) != 1
+      path_remove (bytes_ptr tpath) (bytes_len tpath)
+      io_write 2 "ultrac: native build failed for run\n"
+      exit 1
     end
-    clean_tp = bytes_new tl
-    bytes_push clean_tp (bytes_ptr tpath) tl
-    tpath = clean_tp
-  end
-
-  if (ultra_build_exe u (bytes_ptr tpath) (bytes_len tpath)) != 1
-    path_remove (bytes_ptr tpath) (bytes_len tpath)
-    io_write 2 "ultrac: build failed for run\n"
-    exit 1
+  else
+    mk_rc = proc_exec "mktemp /tmp/ultrac_run_XXXXXX" tpath
+    if mk_rc != 0 || (bytes_len tpath) == 0
+      bytes_clear tpath
+      bytes_push tpath "/tmp/ultrac_run_tmp"
+    else
+      # Trim trailing newline/CR from mktemp output
+      tl = bytes_len tpath
+      while tl > 0 && ((ptr_read_u8 (bytes_ptr tpath) (tl - 1)) == 10 || (ptr_read_u8 (bytes_ptr tpath) (tl - 1)) == 13)
+        tl -= 1
+      end
+      clean_tp = bytes_new tl
+      bytes_push clean_tp (bytes_ptr tpath) tl
+      tpath = clean_tp
+    end
+    if (ultra_build_exe u (bytes_ptr tpath) (bytes_len tpath)) != 1
+      path_remove (bytes_ptr tpath) (bytes_len tpath)
+      io_write 2 "ultrac: build failed for run\n"
+      exit 1
+    end
   end
 
   rcmd = bytes_new 512

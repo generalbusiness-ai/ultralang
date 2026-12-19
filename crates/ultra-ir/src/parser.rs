@@ -16,6 +16,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std/bytes", include_str!("../../../std/bytes.ultra")),
     ("std/checker", include_str!("../../../std/checker.ultra")),
     ("std/csv", include_str!("../../../std/csv.ultra")),
+    ("std/elf", include_str!("../../../std/elf.ultra")),
     ("std/fmt", include_str!("../../../std/fmt.ultra")),
     ("std/glob", include_str!("../../../std/glob.ultra")),
     ("std/macho", include_str!("../../../std/macho.ultra")),

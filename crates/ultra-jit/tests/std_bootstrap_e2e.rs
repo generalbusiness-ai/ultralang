@@ -82,6 +82,8 @@ io main ()
   arm64_mov_imm64 code 10 -1
   arm64_cbz code 0 8
   arm64_b code -4
+  arm64_mrs_cntvct code 0
+  arm64_mrs_cntfrq code 1
   arm64_epilogue code 16
   io_write 1 (bytes_ptr code) (bytes_len code)
   0
@@ -112,6 +114,8 @@ end
         0x9280_000A, // movn x10, #0 (-1)
         0xB400_0040, // cbz x0, #+8
         0x17FF_FFFF, // b #-4
+        0xD53B_E040, // mrs x0, cntvct_el0
+        0xD53B_E001, // mrs x1, cntfrq_el0
         0x9100_43FF, // add sp, sp, #16
         0xA8C1_7BFD, // ldp x29, x30, [sp], #16
         0xD65F_03C0, // ret
@@ -1678,7 +1682,186 @@ end
     let exp_1025 = ultra_ir::ContentHash::hash_bytes("mod", &payload).full_hex();
     assert_eq!(b3_lines[2], exp_1025, "1025B blake3 vector mismatch");
 
-    for p in [&s1_exe, &nat_s2, &nat_s3, &b3_src, &b3_exe] {
+    // 1. Self-hosted formal verification (`ultrac_native_s3 check`, PATH="") across ALL 34/34 examples/*/!
+    let examples_dir = repo_root.join("examples");
+    let mut app_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&examples_dir)
+        .expect("read examples/")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("schema.ultra").is_file())
+        .collect();
+    app_dirs.sort();
+    assert_eq!(app_dirs.len(), 34, "expected 34 examples/*/ apps");
+    let mut total_states: usize = 0;
+    for app in &app_dirs {
+        let p_chk = Command::new(&nat_s3)
+            .env("PATH", "")
+            .args([
+                "check",
+                app.to_str().unwrap(),
+                "--std-dir",
+                std_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("ultrac_native_s3 check app");
+        let out = String::from_utf8_lossy(&p_chk.stdout);
+        assert!(
+            p_chk.status.success() && out.contains("exhaustive:true"),
+            "ultrac_native_s3 check failed on {}: stdout={:?} stderr={:?}",
+            app.display(),
+            out,
+            String::from_utf8_lossy(&p_chk.stderr)
+        );
+        let st_tok = out
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("states:"))
+            .expect("missing states:<N>");
+        let st_n: usize = st_tok.parse().expect("valid state count");
+        total_states += st_n;
+    }
+    assert_eq!(
+        total_states, 11_159,
+        "expected exact 11,159 reachable states across 34/34 examples/*/"
+    );
+
+    // Deliberately buggy schema.ultra MUST exit 1 with exact violated invariant + shortest trace!
+    let buggy_schema = tmp.join(format!("ultra_buggy_schema_{pid}.ultra"));
+    std::fs::write(
+        &buggy_schema,
+        "state Buggy\nreg x 0..10 0\ninv x_lt_3 expr x < 3\ntx INC ()\nguard x < 10\nx = x + 1\n",
+    )
+    .expect("write buggy schema");
+    let p_bug = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["check", buggy_schema.to_str().unwrap()])
+        .output()
+        .expect("ultrac_native_s3 check buggy");
+    assert_eq!(p_bug.status.code(), Some(1), "buggy schema must exit 1");
+    let bug_err = String::from_utf8_lossy(&p_bug.stderr);
+    assert!(
+        bug_err.contains("x_lt_3") && bug_err.contains("init -> INC -> INC -> INC"),
+        "unexpected buggy schema diagnostic: {bug_err}"
+    );
+
+    // 2. Zero-`cc` native ARM64 `ultrac_native_s3 test --native std` (PATH="") + failing assert_eq!
+    let p_ntest = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "test",
+            "--native",
+            std_dir.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ultrac_native_s3 test --native std");
+    let nt_out = String::from_utf8_lossy(&p_ntest.stdout);
+    assert!(
+        p_ntest.status.success(),
+        "ultrac_native_s3 test --native std failed: stdout={nt_out} stderr={}",
+        String::from_utf8_lossy(&p_ntest.stderr)
+    );
+    let pass_cnt = nt_out.lines().filter(|l| l.starts_with("  PASS ")).count();
+    let fail_cnt = nt_out.lines().filter(|l| l.starts_with("  FAIL ")).count();
+    assert_eq!(fail_cnt, 0);
+    assert!(
+        pass_cnt >= 60 && nt_out.contains(&format!("{pass_cnt}/{pass_cnt} tests passed")),
+        "expected >=60/60 native std tests passed, got: {nt_out}"
+    );
+
+    let fail_test_src = tmp.join(format!("ultra_native_fail_test_{pid}.ultra"));
+    std::fs::write(
+        &fail_test_src,
+        "test should_fail\n  assert_eq 2 3\nend\ntest should_pass\n  assert_eq 7 7\nend\n",
+    )
+    .expect("write failing test");
+    let p_nfail = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["test", "--native", fail_test_src.to_str().unwrap()])
+        .output()
+        .expect("ultrac_native_s3 test --native fail");
+    assert_eq!(p_nfail.status.code(), Some(1));
+    let nf_out = String::from_utf8_lossy(&p_nfail.stdout);
+    let nf_err = String::from_utf8_lossy(&p_nfail.stderr);
+    assert!(
+        nf_out.contains("  FAIL should_fail")
+            && nf_out.contains("  PASS should_pass")
+            && nf_out.contains("1/2 tests passed"),
+        "unexpected failing native test stdout: {nf_out}"
+    );
+    assert!(
+        nf_err.contains("assert_eq failed at line 2: got 2 != expected 3"),
+        "unexpected failing native test stderr: {nf_err}"
+    );
+
+    // 3. Zero-`cc` native ARM64 build of drop-in #1 `examples/ultrawc` + parity vs `/usr/bin/wc`!
+    let wc_dir = examples_dir.join("ultrawc");
+    let wc_exe = tmp.join(format!("ultrawc_native_e2e_{pid}"));
+    let p_wc_build = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "build",
+            "--native",
+            wc_dir.to_str().unwrap(),
+            "-o",
+            wc_exe.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ultrac_native_s3 build --native examples/ultrawc");
+    assert!(
+        p_wc_build.status.success(),
+        "native ultrawc build failed: {}",
+        String::from_utf8_lossy(&p_wc_build.stderr)
+    );
+    let wc_cs = Command::new("codesign")
+        .args(["-v", "--verbose=4", wc_exe.to_str().unwrap()])
+        .output()
+        .expect("codesign -v ultrawc");
+    assert!(
+        wc_cs.status.success() && String::from_utf8_lossy(&wc_cs.stderr).contains("valid on disk")
+    );
+    let wc_nm = Command::new("nm")
+        .args(["-u", wc_exe.to_str().unwrap()])
+        .output()
+        .expect("nm -u ultrawc");
+    assert!(
+        wc_nm.stdout.is_empty(),
+        "expected 0 libc symbols in ultrawc_native"
+    );
+    let wc_sample = tmp.join(format!("ultrawc_sample_{pid}.txt"));
+    std::fs::write(&wc_sample, "héllo wörld\n日本語\nalpha beta gamma\n").expect("write wc sample");
+    for (loc, flags) in [
+        ("en_US.UTF-8", &["-lwmL"][..]),
+        ("C", &["-lwcL"][..]),
+    ] {
+        let ref_wc = Command::new("/usr/bin/wc")
+            .env("LC_ALL", loc)
+            .args(flags)
+            .arg(&wc_sample)
+            .output()
+            .expect("run /usr/bin/wc");
+        let got_wc = Command::new(&wc_exe)
+            .env("LC_ALL", loc)
+            .args(flags)
+            .arg(&wc_sample)
+            .output()
+            .expect("run ultrawc_native");
+        assert_eq!(got_wc.status.code(), ref_wc.status.code());
+        assert_eq!(got_wc.stdout, ref_wc.stdout, "ultrawc mismatch for {loc} {flags:?}");
+        assert_eq!(got_wc.stderr, ref_wc.stderr);
+    }
+
+    for p in [
+        &s1_exe,
+        &nat_s2,
+        &nat_s3,
+        &b3_src,
+        &b3_exe,
+        &buggy_schema,
+        &fail_test_src,
+        &wc_exe,
+        &wc_sample,
+    ] {
         let _ = std::fs::remove_file(p);
     }
 }
