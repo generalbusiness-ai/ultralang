@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""
+True 3-Stage CLI Self-Compilation & Fixed-Point Verification Suite for `examples/ultrac`.
+
+Verifies:
+  1. Host `ultra check examples/ultrac` (`exhaustive:true`, `ext:0`).
+  2. Stage 1: host `ultra build examples/ultrac -o /tmp/ultrac_s1`
+  3. Stage 2: `/tmp/ultrac_s1 build examples/ultrac -o /tmp/ultrac_s2`
+  4. Stage 3: `/tmp/ultrac_s2 build examples/ultrac -o /tmp/ultrac_s3`
+  5. Bit-for-bit fixed-point identity across Stage 1, Stage 2, Stage 3:
+       - `emit-c` C99 output (exact byte-for-byte equality)
+       - `hash` 64-char BLAKE3 canonical IR hash
+       - `format` canonical IR output
+  6. All `ultrac` CLI subcommands (`check`, `build`, `run`, `test`, `hash`, `format`, `emit-c`,
+     `--help`, `--std-dir`, relative `use "path"`, error handling, forwarded args & exit codes).
+  7. Stage 3 compiles & executes real harnesses for ALL 14/14 `std/*.ultra` modules (`blake3`,
+     `arm64`, `macho`, `ultra`, `math`, `str`, `base64`, `utf8`, `csv`, `parse`, `sort`, `bytes`,
+     `fmt`, `glob`) with zero gaps.
+  8. Stage 3 runs `ultrac test` across ALL 11 stdlib modules with inline tests (51/51 PASS per-file
+     AND via `ultrac test std`), plus verifies failing assertions return exit 1 with diagnostics.
+  9. Stage 3 compiles real flagship app `examples/ultrawc` and passes `test_ultrawc.py` (165/165
+     byte-for-byte `/usr/bin/wc` parity) + verifies native schema skipping and new C99 builtins.
+"""
+
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ULTRAC_DIR = REPO_ROOT / "examples" / "ultrac"
+STD_DIR = REPO_ROOT / "std"
+
+
+def run(cmd, cwd=None, check=True):
+    t0 = time.perf_counter()
+    p = subprocess.run(cmd, cwd=cwd or REPO_ROOT, capture_output=True)
+    dt = time.perf_counter() - t0
+    if check and p.returncode != 0:
+        raise AssertionError(
+            f"command failed (rc={p.returncode}): {cmd}\n"
+            f"stdout:\n{p.stdout.decode('utf-8', 'replace')}\n"
+            f"stderr:\n{p.stderr.decode('utf-8', 'replace')}"
+        )
+    return p, dt
+
+
+def supports_std_ultra(bin_path: Path) -> bool:
+    if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        return False
+    p = subprocess.run(
+        [str(bin_path), "check", str(ULTRAC_DIR)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+    )
+    return p.returncode == 0 and b"exhaustive:true" in p.stdout
+
+
+def resolve_host_ultra() -> Path:
+    requested = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/ultra_v051_eval")
+    if supports_std_ultra(requested):
+        return requested
+
+    # If the default/requested binary is still being built by a parallel worker, wait up to 30s
+    # while checking for readiness. If `target/release/ultra` is already valid and the requested
+    # path doesn't exist at all when no explicit arg was passed, wait briefly or fall back cleanly.
+    local_rel = REPO_ROOT / "target" / "release" / "ultra"
+    deadline = time.monotonic() + (30.0 if len(sys.argv) > 1 or not supports_std_ultra(local_rel) else 2.0)
+    while time.monotonic() < deadline:
+        if supports_std_ultra(requested):
+            return requested
+        time.sleep(0.5)
+
+    if supports_std_ultra(local_rel):
+        print(f"[info] {requested} not present; falling back to {local_rel}")
+        return local_rel
+
+    # Final fallback: build ultra-cli via cargo gc
+    print(f"[info] {requested} not present; building host ultra via `cargo gc build --release -p ultra-cli`...")
+    run(["cargo", "gc", "build", "--release", "-p", "ultra-cli"], cwd=REPO_ROOT)
+    assert supports_std_ultra(local_rel), f"built {local_rel} still failed `ultra check examples/ultrac`"
+    return local_rel
+
+
+def test_stage3_cli_subcommands(s3: Path, tmp: Path):
+    print("\n=== 4. Stage 3 CLI Subcommand & Feature Tests ===")
+
+    # --help / -h
+    for flag in ("--help", "-h"):
+        p, _ = run([str(s3), flag])
+        out = p.stdout.decode()
+        assert "ultrac check" in out and "ultrac build" in out and "ultrac test" in out and "ultrac emit-c" in out, out
+
+    # check (valid single file + canonical hash + fn/io counts)
+    f_ok = tmp / "ok_prog.ultra"
+    f_ok.write_text(
+        "fn sq (x:i64) -> i64\n"
+        "  return x * x\n"
+        "end\n"
+        "io main ()\n"
+        "  print_i64 (sq 7)\n"
+        "  return 0\n"
+        "end\n"
+    )
+    p, _ = run([str(s3), "check", str(f_ok)])
+    chk = p.stdout.decode().strip()
+    assert chk.startswith("OK hash:") and "fn:1 io:1 total:2" in chk, chk
+
+    # check (compile error -> exit 1 + exact line error)
+    f_bad = tmp / "bad_prog.ultra"
+    f_bad.write_text("io main ()\n  x = 10 / 0\n  return x\nend\n")
+    p_bad, _ = run([str(s3), "check", str(f_bad)], check=False)
+    assert p_bad.returncode == 1, f"expected rc=1, got {p_bad.returncode}"
+    err = p_bad.stderr.decode()
+    assert "line 2:" in err and "division by zero" in err, f"unexpected error: {err!r}"
+
+    # check (missing file -> exit 1)
+    p_miss, _ = run([str(s3), "check", str(tmp / "does_not_exist.ultra")], check=False)
+    assert p_miss.returncode == 1
+    assert "cannot read file" in p_miss.stderr.decode()
+
+    # hash canonical identity: `x += 1` == `x = x + 1`
+    f_a = tmp / "canon_a.ultra"
+    f_b = tmp / "canon_b.ultra"
+    f_a.write_text("io f (x)\n  x += 1\n  return x\nend\n")
+    f_b.write_text("io f (x)\n  x = x + 1\n  return x\nend\n")
+    ha = run([str(s3), "hash", str(f_a)])[0].stdout.decode().strip()
+    hb = run([str(s3), "hash", str(f_b)])[0].stdout.decode().strip()
+    assert len(ha) == 64 and ha == hb, f"canonical hash mismatch: {ha} vs {hb}"
+
+    # format
+    fmt_out = run([str(s3), "format", str(f_a)])[0].stdout.decode()
+    assert "io f (v0)" in fmt_out and "@0:" in fmt_out, fmt_out
+
+    # build -o <exe> + execute built binary
+    built_exe = tmp / "ok_prog_exe"
+    run([str(s3), "build", str(f_ok), "-o", str(built_exe)])
+    p_exe, _ = run([str(built_exe)])
+    assert p_exe.stdout.decode() == "49\n", p_exe.stdout.decode()
+
+    # relative `use "path"` + `--std-dir` from a DIFFERENT cwd (/tmp)
+    sub = tmp / "rel_proj"
+    sub.mkdir(exist_ok=True)
+    (sub / "helper.ultra").write_text(
+        "fn triple (n:i64) -> i64\n  return n * 3\nend\n"
+    )
+    (sub / "app.ultra").write_text(
+        'use "helper.ultra"\n'
+        "use std/parse\n"
+        "io main ()\n"
+        "  out = bytes_new 64\n"
+        '  bytes_push_i64 out (triple (parse_u64_strict "14" 2))\n'
+        '  bytes_push out "|"\n'
+        "  bytes_push_i64 out arg_count\n"
+        "  if arg_count >= 2\n"
+        '    bytes_push out "|"\n'
+        "    bytes_push out (arg_ptr 0) (arg_len 0)\n"
+        '    bytes_push out "|"\n'
+        "    bytes_push out (arg_ptr 1) (arg_len 1)\n"
+        "  end\n"
+        "  bytes_push_u8 out 10\n"
+        "  io_write 1 (bytes_ptr out) (bytes_len out)\n"
+        "  exit 7\n"
+        "end\n"
+    )
+    p_run, _ = run(
+        [str(s3), "run", str(sub / "app.ultra"), "--std-dir", str(STD_DIR), "--", "hello", "with spaces"],
+        cwd=Path("/tmp"),
+        check=False,
+    )
+    assert p_run.returncode == 7, f"expected child rc=7, got {p_run.returncode}: {p_run.stderr.decode()}"
+    assert p_run.stdout.decode() == "42|2|hello|with spaces\n", p_run.stdout.decode()
+
+    print("  PASS: --help, check (ok+err+missing), hash (canonical), format, relative use, --std-dir, run (-- args & exit code)")
+
+
+def test_stage3_std_modules(s3: Path, tmp: Path):
+    print("\n=== 5. Stage 3 Compilation & Execution Matrix across ALL 14 `std/*.ultra` Modules ===")
+
+    harnesses = {
+        "blake3": (
+            "use std/blake3\n"
+            "io main ()\n"
+            "  out = bytes_new 256\n"
+            "  h0 = blake3_hex 0 0\n"
+            "  bytes_push out (bytes_ptr h0) (bytes_len h0)\n"
+            "  bytes_push_u8 out 10\n"
+            "  abc = bytes_new 8\n"
+            '  bytes_push abc "abc"\n'
+            "  h1 = blake3_bytes_hex abc\n"
+            "  bytes_push out (bytes_ptr h1) (bytes_len h1)\n"
+            "  bytes_push_u8 out 10\n"
+            "  buf = bytes_new 5000\n"
+            "  for i in 0..5000\n"
+            "    bytes_push_u8 buf (((i * 251) + 17) & 255)\n"
+            "  end\n"
+            "  h2 = blake3_hex (bytes_ptr buf) 1025\n"
+            "  bytes_push out (bytes_ptr h2) (bytes_len h2)\n"
+            "  bytes_push_u8 out 10\n"
+            "  io_write 1 (bytes_ptr out) (bytes_len out)\n"
+            "  return 0\n"
+            "end\n",
+            lambda out: (
+                len(out.decode().splitlines()) == 3
+                and out.decode().splitlines()[0]
+                == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+                and out.decode().splitlines()[1]
+                == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+                and len(out.decode().splitlines()[2]) == 64
+            ),
+        ),
+        "arm64": (
+            "use std/arm64\n"
+            "io main ()\n"
+            "  code = bytes_new 128\n"
+            "  arm64_prologue code 16\n"
+            "  arm64_add code 0 0 1\n"
+            "  arm64_sub code 0 0 2\n"
+            "  arm64_mul code 0 0 3\n"
+            "  arm64_cmp code 0 1\n"
+            "  arm64_cset code 0 11\n"
+            "  arm64_mov_imm64 code 9 42\n"
+            "  arm64_mov_imm64 code 10 -1\n"
+            "  arm64_cbz code 0 8\n"
+            "  arm64_b code -4\n"
+            "  arm64_epilogue code 16\n"
+            "  io_write 1 (bytes_ptr code) (bytes_len code)\n"
+            "  return 0\n"
+            "end\n",
+            lambda out: list(struct.unpack(f"<{len(out)//4}I", out))
+            == [
+                0xA9BF7BFD, 0x910003FD, 0xD10043FF, 0x8B010000, 0xCB020000,
+                0x9B037C00, 0xEB01001F, 0x9A9FA7E0, 0xD2800549, 0x9280000A,
+                0xB4000040, 0x17FFFFFF, 0x910043FF, 0xA8C17BFD, 0xD65F03C0,
+            ],
+        ),
+        "ultra": (
+            "use std/ultra\n"
+            "io main ()\n"
+            "  u:UltraEnv = ultra_new\n"
+            "  s = bytes_new 128\n"
+            '  bytes_push s "fn add2 (a:i64, b:i64) -> i64\\n  return a + b\\nend\\n"\n'
+            "  assert_eq (ultra_compile u (bytes_ptr s) (bytes_len s)) 1\n"
+            '  assert_eq (ultra_call2 u "add2" 4 19 23) 42\n'
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "math": (
+            "use std/math\n"
+            "io main ()\n"
+            "  assert_eq (abs_i64 -42) 42\n"
+            "  assert_eq (clamp_i64 250 0 100) 100\n"
+            "  assert_eq (min_i64 9 3) 3\n"
+            "  assert_eq (max_i64 -5 7) 7\n"
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "str": (
+            "use std/str\n"
+            "io main ()\n"
+            "  b = bytes_new 32\n"
+            '  bytes_push b "HeLLo"\n'
+            "  str_lower_in_place b\n"
+            '  assert (str_eq (bytes_ptr b) (bytes_len b) "hello")\n'
+            "  str_upper_in_place b\n"
+            '  assert (str_eq (bytes_ptr b) (bytes_len b) "HELLO")\n'
+            '  assert_eq (str_starts_with (bytes_ptr b) (bytes_len b) "HEL" 3) 1\n'
+            '  assert_eq (str_ends_with (bytes_ptr b) (bytes_len b) "LLO" 3) 1\n'
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "base64": (
+            "use std/base64\n"
+            "io main ()\n"
+            "  src = bytes_new 32\n"
+            '  bytes_push src "UltraLang!"\n'
+            "  enc = base64_encode src\n"
+            '  assert (str_eq (bytes_ptr enc) (bytes_len enc) "VWx0cmFMYW5nIQ==")\n'
+            "  dec = base64_decode enc\n"
+            '  assert (str_eq (bytes_ptr dec) (bytes_len dec) "UltraLang!")\n'
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "utf8": (
+            "use std/utf8\n"
+            "io main ()\n"
+            "  b = bytes_new 32\n"
+            '  bytes_push b "hi"\n'
+            "  bytes_push_u8 b 0xE2\n"
+            "  bytes_push_u8 b 0x9C\n"
+            "  bytes_push_u8 b 0x93\n"
+            "  assert_eq (utf8_is_valid b) 1\n"
+            "  assert_eq (utf8_char_count b) 3\n"
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "csv": (
+            "use std/csv\n"
+            "io main ()\n"
+            "  row = bytes_new 64\n"
+            '  csv_write_field row "a,b" 3\n'
+            "  bytes_push_u8 row ','\n"
+            '  csv_write_field row "plain" 5\n'
+            '  assert (str_eq (bytes_ptr row) (bytes_len row) "\\"a,b\\",plain")\n'
+            "  f = bytes_new 32\n"
+            "  nxt = csv_next_field row 0 f\n"
+            '  assert (str_eq (bytes_ptr f) (bytes_len f) "a,b")\n'
+            "  nxt2 = csv_next_field row nxt f\n"
+            '  assert (str_eq (bytes_ptr f) (bytes_len f) "plain")\n'
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "parse": (
+            "use std/parse\n"
+            "io main ()\n"
+            "  assert_eq (is_ascii_digit '7') 1\n"
+            "  assert_eq (is_ascii_alpha 'Z') 1\n"
+            "  assert_eq (is_ascii_space ' ') 1\n"
+            '  assert_eq (parse_hex_u64 "0x1a2B" 6) 6699\n'
+            '  assert_eq (parse_u64_strict "12345" 5) 12345\n'
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "sort": (
+            "use std/sort\n"
+            "io main ()\n"
+            "  v = vec_new 8\n"
+            "  vec_push v 10\n"
+            "  vec_push v 20\n"
+            "  vec_push v 20\n"
+            "  vec_push v 30\n"
+            "  assert_eq (vec_is_sorted v) 1\n"
+            "  assert_eq (vec_binary_search v 30) 3\n"
+            "  n = vec_dedup_in_place v\n"
+            "  assert_eq n 3\n"
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "bytes": (
+            "use std/bytes\n"
+            "io main ()\n"
+            "  a = bytes_new 16\n"
+            '  bytes_push a "abcd"\n'
+            "  b = bytes_slice_copy a 1 2\n"
+            '  assert (str_eq (bytes_ptr b) (bytes_len b) "bc")\n'
+            "  bytes_reverse_in_place a\n"
+            '  assert (str_eq (bytes_ptr a) (bytes_len a) "dcba")\n'
+            "  assert_eq (bytes_index_u8 a 'c') 1\n"
+            "  assert_eq (bytes_count_u8 a 'a') 1\n"
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "fmt": (
+            "use std/fmt\n"
+            "io main ()\n"
+            "  out = bytes_new 64\n"
+            "  fmt_push_repeat out '*' 3\n"
+            "  bytes_push_u8 out ':'\n"
+            "  fmt_push_hex_u64 out 0xdeadbeef\n"
+            "  bytes_push_u8 out ':'\n"
+            "  fmt_push_pad_i64 out 42 5 '0'\n"
+            '  assert (str_eq (bytes_ptr out) (bytes_len out) "***:deadbeef:00042")\n'
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "glob": (
+            "use std/glob\n"
+            "io main ()\n"
+            '  assert_eq (glob_match "*.ultra" 7 "main.ultra" 10) 1\n'
+            '  assert_eq (glob_match "[a-z]?" 6 "k7" 2) 1\n'
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+        "macho": (
+            "use std/macho\n"
+            "io main ()\n"
+            '  h = sha256_hex "abc" 3\n'
+            '  assert (str_eq (bytes_ptr h) (bytes_len h) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")\n'
+            "  code = bytes_new 32\n"
+            "  arm64_emit_exit code 42\n"
+            "  exe = bytes_new 20000\n"
+            "  sz = macho_build_arm64_exe code 0 exe\n"
+            "  assert (sz > 16384)\n"
+            '  io_write 1 "ok\\n"\n'
+            "  return 0\n"
+            "end\n",
+            lambda out: out == b"ok\n",
+        ),
+    }
+
+    passed = []
+    gaps = []
+    for mod, (src, validator) in harnesses.items():
+        hf = tmp / f"harness_{mod}.ultra"
+        hf.write_text(src)
+        p, dt = run([str(s3), "run", str(hf), "--std-dir", str(STD_DIR)], check=False)
+        if p.returncode == 0 and validator(p.stdout):
+            passed.append(mod)
+            print(f"  PASS  std/{mod:<8} ({dt*1000:6.1f} ms)")
+        else:
+            reason = (p.stderr.decode("utf-8", "replace").strip() or f"rc={p.returncode}, out={p.stdout!r}")
+            first_line = reason.splitlines()[0] if reason else reason
+            gaps.append((mod, first_line))
+            print(f"  GAP   std/{mod:<8} -> {first_line}")
+
+    # ALL 14/14 `std/*.ultra` modules MUST compile & execute cleanly on Stage 3!
+    assert len(passed) == len(harnesses) and not gaps, (
+        f"Stage 3 stdlib failures ({len(passed)}/{len(harnesses)}): gaps={gaps}"
+    )
+    print(f"\n  Summary: {len(passed)}/{len(harnesses)} std/*.ultra modules compile & execute cleanly on Stage 3!")
+
+
+def test_stage3_ultrac_test_runner(s3: Path, tmp: Path):
+    print("\n=== 6. Stage 3 Native `ultrac test` Runner (ALL 51/51 `std/` Inline Tests + Negative Test) ===")
+    expected_counts = [
+        ("str", 4),
+        ("math", 4),
+        ("glob", 5),
+        ("bytes", 5),
+        ("fmt", 4),
+        ("sort", 4),
+        ("parse", 5),
+        ("utf8", 5),
+        ("base64", 5),
+        ("csv", 5),
+        ("macho", 5),
+    ]
+    total_passed = 0
+    for mod, exp_n in expected_counts:
+        p, dt = run([str(s3), "test", str(STD_DIR / f"{mod}.ultra")])
+        out = p.stdout.decode()
+        summary = f"{exp_n}/{exp_n} tests passed"
+        assert summary in out, f"std/{mod}.ultra unexpected output:\n{out}"
+        pass_lines = [ln for ln in out.splitlines() if ln.startswith("  PASS ")]
+        assert len(pass_lines) == exp_n, f"std/{mod}.ultra expected {exp_n} PASS lines, got {len(pass_lines)}"
+        total_passed += exp_n
+        print(f"  PASS  ultrac_s3 test std/{mod:<6}.ultra -> {exp_n}/{exp_n} ({dt*1000:6.1f} ms)")
+
+    assert total_passed == 51, f"expected 51 stdlib inline tests, got {total_passed}"
+
+    # Also test directory mode: `ultrac_s3 test std`
+    p_dir, dt_dir = run([str(s3), "test", str(STD_DIR)])
+    dir_out = p_dir.stdout.decode()
+    assert "51/51 tests passed" in dir_out, f"`ultrac_s3 test std` unexpected output:\n{dir_out}"
+    print(f"  PASS  ultrac_s3 test std              -> 51/51 ({dt_dir*1000:6.1f} ms)")
+
+    # Deliberately failing test: must exit 1, report FAIL, continue running remaining tests, and report 1/2 passed!
+    f_fail = tmp / "fail_test.ultra"
+    f_fail.write_text(
+        "test should_fail\n"
+        "  assert_eq 2 3\n"
+        "end\n"
+        "test should_pass\n"
+        "  assert (1 < 2)\n"
+        "  assert_eq 42 42\n"
+        "  assert_ne 1 2\n"
+        "end\n"
+    )
+    p_fail, _ = run([str(s3), "test", str(f_fail)], check=False)
+    assert p_fail.returncode == 1, f"expected rc=1 for failing test, got {p_fail.returncode}"
+    fout = p_fail.stdout.decode()
+    ferr = p_fail.stderr.decode()
+    assert "  FAIL should_fail" in fout and "  PASS should_pass" in fout and "1/2 tests passed" in fout, fout
+    assert "assert_eq failed" in ferr and "got 2 != expected 3" in ferr, ferr
+    print("  PASS  deliberate assert_eq failure -> rc=1, FAIL/PASS + exact diagnostics + 1/2 tests passed")
+
+
+def test_stage3_builtins_and_flagship_ultrawc(s3: Path, tmp: Path):
+    print("\n=== 7. Stage 3 Native Schema/Builtins + Flagship `examples/ultrawc` (165/165 `/usr/bin/wc` Parity) ===")
+
+    # Verify native schema (`state`/`inv`/`tx`/`enum`/`table`/`rel`) + new C99 builtins
+    probe_f = tmp / "builtins_probe.ultra"
+    probe_f.write_text(
+        "state Probe\n"
+        "reg cnt 0..100 0\n"
+        "inv cnt_ok reg_bound cnt >= 0\n"
+        "enum Color (RED, GREEN, BLUE)\n"
+        "table Items (id: i64)\n"
+        "rel Edges (a: i64, b: i64)\n"
+        "tx BUMP ()\n"
+        "guard cnt < 100\n"
+        "cnt += 1\n"
+        "struct Pair (x, y)\n"
+        "io main ()\n"
+        "  BUMP\n"
+        "  p = alloc Pair\n"
+        "  p.x = 10; p.y = 32\n"
+        "  assert_eq (p.x + p.y) 42\n"
+        "  assert_eq (mem_cmp_ci \"AbC\" 3 \"aBc\" 3) 0\n"
+        "  assert_eq (mem_cmp_ci \"abc\" 3 \"abd\" 3) -1\n"
+        "  assert_eq (str_len \"ultralang\") 9\n"
+        "  t0 = clock_ns\n"
+        "  assert (t0 > 0)\n"
+        "  a = bytes_new 16\n"
+        "  bytes_push_slice a \"hello\"\n"
+        "  b = bytes_new 16\n"
+        "  bytes_push b \"_world\"\n"
+        "  bytes_append a b\n"
+        "  assert (str_eq (bytes_ptr a) (bytes_len a) \"hello_world\")\n"
+        "  assert_eq (path_stat \"/\" 1) -2\n"
+        "  assert (dir_list \"/\" 1 != 0)\n"
+        "  assert (env_get \"PATH\" != 0)\n"
+        "  io_write_err \"err_ok\"\n"
+        "  io_write 1 \"builtins_ok\\n\"\n"
+        "  return 0\n"
+        "end\n"
+    )
+    p_pr, dt_pr = run([str(s3), "run", str(probe_f)])
+    assert p_pr.stdout == b"builtins_ok\n" and p_pr.stderr == b"err_ok", (p_pr.stdout, p_pr.stderr)
+    print(f"  PASS  native schema skipping + C99 builtins probe ({dt_pr*1000:.1f} ms)")
+
+    # Compile & torture-test flagship `examples/ultrawc` using Stage 3 (`ultrac_s3`)!
+    wc_suite = REPO_ROOT / "examples" / "ultrawc" / "test_ultrawc.py"
+    p_wc, dt_wc = run(["python3", str(wc_suite), str(s3)])
+    wc_line = p_wc.stdout.decode().strip()
+    assert "165/165" in wc_line, wc_line
+    print(f"  PASS  Stage 3 compiled `examples/ultrawc`: {wc_line} ({dt_wc*1000:.1f} ms)")
+
+
+def main():
+    host_ultra = resolve_host_ultra()
+    print(f"Host ultra: {host_ultra}")
+
+    print("\n=== 1. Host Verification (`ultra check examples/ultrac`) ===")
+    p_chk, dt_chk = run([str(host_ultra), "check", str(ULTRAC_DIR)])
+    chk_line = p_chk.stdout.decode().strip()
+    print(f"  {chk_line} ({dt_chk*1000:.1f} ms)")
+    assert "exhaustive:true" in chk_line, f"expected exhaustive:true, got: {chk_line}"
+    assert "ext:0" in chk_line, f"expected ext:0, got: {chk_line}"
+
+    s1 = Path("/tmp/ultrac_s1")
+    s2 = Path("/tmp/ultrac_s2")
+    s3 = Path("/tmp/ultrac_s3")
+    for p in (s1, s2, s3):
+        if p.exists():
+            p.unlink()
+
+    print("\n=== 2. True 3-Stage CLI Self-Compilation (Stage 1 -> Stage 2 -> Stage 3) ===")
+    _, dt1 = run([str(host_ultra), "build", str(ULTRAC_DIR), "-o", str(s1)])
+    sz1 = s1.stat().st_size
+    print(f"  Stage 1 (host ultra -> ultrac_s1): {sz1:,} B in {dt1*1000:.1f} ms")
+
+    _, dt2 = run([str(s1), "build", str(ULTRAC_DIR), "-o", str(s2)])
+    sz2 = s2.stat().st_size
+    print(f"  Stage 2 (ultrac_s1  -> ultrac_s2): {sz2:,} B in {dt2*1000:.1f} ms")
+
+    _, dt3 = run([str(s2), "build", str(ULTRAC_DIR), "-o", str(s3)])
+    sz3 = s3.stat().st_size
+    print(f"  Stage 3 (ultrac_s2  -> ultrac_s3): {sz3:,} B in {dt3*1000:.1f} ms")
+
+    print("\n=== 3. Fixed-Point Identity Verification (S1 == S2 == S3) ===")
+    c1, dtc1 = run([str(s1), "emit-c", str(ULTRAC_DIR)])
+    c2, dtc2 = run([str(s2), "emit-c", str(ULTRAC_DIR)])
+    c3, dtc3 = run([str(s3), "emit-c", str(ULTRAC_DIR)])
+    assert len(c1.stdout) > 50_000, f"unexpectedly short C99 output: {len(c1.stdout)} B"
+    assert c1.stdout == c2.stdout, "Stage 1 vs Stage 2 emitted C99 diverged!"
+    assert c2.stdout == c3.stdout, "Stage 2 vs Stage 3 emitted C99 diverged!"
+    c_sha = hashlib.sha256(c3.stdout).hexdigest()
+    print(f"  emit-c: BIT-FOR-BIT IDENTICAL across S1/S2/S3 ({len(c3.stdout):,} B, sha256={c_sha[:16]}...)")
+    print(f"          timings: S1={dtc1*1000:.1f}ms  S2={dtc2*1000:.1f}ms  S3={dtc3*1000:.1f}ms")
+
+    h1 = run([str(s1), "hash", str(ULTRAC_DIR)])[0].stdout.decode().strip()
+    h2 = run([str(s2), "hash", str(ULTRAC_DIR)])[0].stdout.decode().strip()
+    h3 = run([str(s3), "hash", str(ULTRAC_DIR)])[0].stdout.decode().strip()
+    assert len(h1) == 64 and h1 == h2 == h3, f"BLAKE3 hash mismatch: {h1} / {h2} / {h3}"
+    print(f"  hash  : IDENTICAL 64-char BLAKE3 across S1/S2/S3: {h3}")
+
+    fmt1 = run([str(s1), "format", str(ULTRAC_DIR)])[0].stdout
+    fmt2 = run([str(s2), "format", str(ULTRAC_DIR)])[0].stdout
+    fmt3 = run([str(s3), "format", str(ULTRAC_DIR)])[0].stdout
+    assert fmt1 == fmt2 == fmt3 and len(fmt3) > 10_000
+    print(f"  format: BIT-FOR-BIT IDENTICAL canonical IR across S1/S2/S3 ({len(fmt3):,} B)")
+
+    with tempfile.TemporaryDirectory(prefix="ultrac_test_") as td:
+        tmp = Path(td)
+        test_stage3_cli_subcommands(s3, tmp)
+        test_stage3_std_modules(s3, tmp)
+        test_stage3_ultrac_test_runner(s3, tmp)
+        test_stage3_builtins_and_flagship_ultrawc(s3, tmp)
+
+    print("\nALL 3-STAGE SELF-COMPILATION, 14/14 STDLIB, 51/51 TESTS & FLAGSHIP ULTRAWC CHECKS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

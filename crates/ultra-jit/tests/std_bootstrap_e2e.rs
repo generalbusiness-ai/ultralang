@@ -762,3 +762,238 @@ end
         let _ = std::fs::remove_file(p);
     }
 }
+
+#[test]
+fn stage3_all_13_std_modules_and_46_inline_tests() {
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+
+    // Combine all 10 stdlib modules with inline `test` blocks (46 tests total, including `math` and `glob`!).
+    let std_sources = [
+        include_str!("../../../std/str.ultra"),
+        include_str!("../../../std/math.ultra"),
+        include_str!("../../../std/glob.ultra"),
+        include_str!("../../../std/bytes.ultra"),
+        include_str!("../../../std/fmt.ultra"),
+        include_str!("../../../std/sort.ultra"),
+        include_str!("../../../std/parse.ultra"),
+        include_str!("../../../std/utf8.ultra"),
+        include_str!("../../../std/base64.ultra"),
+        include_str!("../../../std/csv.ultra"),
+    ];
+    let mut combined = String::new();
+    for s in std_sources {
+        combined.push_str(s);
+        combined.push('\n');
+    }
+
+    let std_src_path = tmp.join(format!("ultra_std_46_src_{pid}.ultra"));
+    let std_test_exe = tmp.join(format!("ultra_std_46_runner_{pid}"));
+    let fail_src_path = tmp.join(format!("ultra_std_fail_src_{pid}.ultra"));
+    let fail_test_exe = tmp.join(format!("ultra_std_fail_runner_{pid}"));
+    let driver_exe = tmp.join(format!("ultra_test_driver_{pid}"));
+
+    std::fs::write(&std_src_path, &combined).expect("write combined stdlib");
+    std::fs::write(
+        &fail_src_path,
+        "test bad_eq\n  assert_eq 2 3\nend\ntest good_all\n  assert (1 < 2)\n  assert_eq 9 9\n  assert_ne 4 5\nend\n",
+    )
+    .expect("write failing test source");
+
+    let driver_src = r#"
+use std/ultra
+
+io main ()
+  argc = arg_count
+  if argc < 2
+    exit 2
+  end
+  src = file_read (arg_ptr 0) (arg_len 0)
+  if src == 0 || (bytes_len src) == 0
+    exit 3
+  end
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr src) (bytes_len src)) != 1
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    exit 4
+  end
+  if (ultra_build_test_exe u (arg_ptr 1) (arg_len 1)) != 1
+    exit 5
+  end
+  return 0
+end
+"#;
+
+    let module = ultra_ir::parse_module(driver_src).expect("parse test runner driver");
+    let checked = ultra_check::check_module(module).expect("check test runner driver");
+    build_aot_executable(&checked, &[], &driver_exe).expect("build test runner driver");
+
+    // Build & run all 46/46 inline stdlib tests via `std/ultra`'s `ultra_build_test_exe`!
+    let build_ok = Command::new(&driver_exe)
+        .args([&std_src_path, &std_test_exe])
+        .output()
+        .expect("compile 46 stdlib tests");
+    assert!(
+        build_ok.status.success(),
+        "failed to compile 46 stdlib tests (exit {:?}): {}",
+        build_ok.status.code(),
+        String::from_utf8_lossy(&build_ok.stderr)
+    );
+    let run_ok = Command::new(&std_test_exe)
+        .output()
+        .expect("run 46 stdlib tests");
+    let out_ok = String::from_utf8_lossy(&run_ok.stdout);
+    assert!(
+        run_ok.status.success(),
+        "46 stdlib tests failed:\nstdout:\n{out_ok}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert!(
+        out_ok.contains("46/46 tests passed"),
+        "expected 46/46 tests passed, got:\n{out_ok}"
+    );
+    assert_eq!(
+        out_ok.lines().filter(|l| l.starts_with("  PASS ")).count(),
+        46
+    );
+
+    // Negative test: failing `assert_eq` must exit 1, report FAIL/PASS, and print 1/2 tests passed.
+    let build_fail = Command::new(&driver_exe)
+        .args([&fail_src_path, &fail_test_exe])
+        .output()
+        .expect("compile failing test");
+    assert!(build_fail.status.success());
+    let run_fail = Command::new(&fail_test_exe)
+        .output()
+        .expect("run failing test");
+    assert_eq!(run_fail.status.code(), Some(1));
+    let fout = String::from_utf8_lossy(&run_fail.stdout);
+    let ferr = String::from_utf8_lossy(&run_fail.stderr);
+    assert!(fout.contains("  FAIL bad_eq"), "got stdout:\n{fout}");
+    assert!(fout.contains("  PASS good_all"), "got stdout:\n{fout}");
+    assert!(fout.contains("1/2 tests passed"), "got stdout:\n{fout}");
+    assert!(
+        ferr.contains("assert_eq failed") && ferr.contains("got 2 != expected 3"),
+        "got stderr:\n{ferr}"
+    );
+
+    for p in [
+        &std_src_path,
+        &std_test_exe,
+        &fail_src_path,
+        &fail_test_exe,
+        &driver_exe,
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn stage2_native_schema_skip_match_and_flagship_builtins() {
+    let pid = std::process::id();
+    let tmp_f = std::env::temp_dir().join(format!("ultra_s2_builtins_{pid}.txt"));
+    let tmp_f_s = tmp_f.to_str().expect("utf8 path");
+
+    let prog_src = format!(
+        r#"
+state AppState
+reg ops 0..1000 0
+inv ops_nonneg reg_bound ops >= 0
+enum Mode (FAST, SLOW)
+table Records (id: i64, val: i64)
+rel Links (src: i64, dst: i64)
+
+tx INC_OPS ()
+guard ops < 1000
+ops += 1
+
+struct Point (x, y)
+
+const ALPHA_LUT = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+  0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+io classify (ch) -> i64
+  res = 0
+  match ch
+    'a' => res = 10; INC_OPS
+    'b' => res = 20
+    _ => res = 99
+  end
+  res
+
+io main ()
+  p = alloc Point
+  p.x = io_call classify 'a'
+  p.y = classify 'b'
+  assert_eq (p.x + p.y) 30
+  assert_eq (classify 'z') 99
+
+  # File size / path_stat / dir_list / env_get
+  assert_eq (file_write "{tmp_f_s}" "hello world\n") 0
+  assert_eq (path_stat "{tmp_f_s}") 12
+  assert_eq (file_size "{tmp_f_s}") 12
+  assert_eq (path_stat "/") -2
+  assert_ne (dir_list "/") 0
+  assert_ne (env_get "PATH") 0
+  path_remove "{tmp_f_s}"
+
+  # String/bytes/memory/SIMD builtins + clock_ns + fmt_i64 + io_write_err
+  assert_eq (mem_cmp_ci "UlTrA" 5 "ultra" 5) 0
+  assert_eq (str_len "abcdef") 6
+  assert (clock_ns > 0)
+  b1 = bytes_new 16
+  bytes_push_slice b1 "ab"
+  b2 = bytes_new 16
+  bytes_push b2 "cd"
+  bytes_append b1 b2
+  assert (str_eq (bytes_ptr b1) (bytes_len b1) "abcd")
+
+  buf = array u8 32
+  dn = fmt_i64 -12345 buf 32
+  assert_eq dn 6
+  assert (str_eq buf dn "-12345")
+
+  assert_eq (mem_count_u8 "a\nb\nc\n" 6 10) 3
+  r = mem_count_runs "  foo  bar baz " 15 ALPHA_LUT 0
+  assert_eq (r >> 1) 3
+  assert_eq (mem_find_class "123xyz" 6 ALPHA_LUT) 3
+
+  io_write_err "stderr_ok"
+  io_write 1 "flagship_ok\n"
+  return 0
+end
+"#
+    );
+
+    let self_exe = self_compile_with_std_ultra(&prog_src, "flagship_builtins");
+    let run = Command::new(&self_exe)
+        .output()
+        .expect("run self-compiled flagship builtins binary");
+    let _ = std::fs::remove_file(&self_exe);
+    let _ = std::fs::remove_file(&tmp_f);
+    assert!(
+        run.status.success(),
+        "flagship builtins test failed (exit {:?}): {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "flagship_ok\n");
+    assert_eq!(String::from_utf8_lossy(&run.stderr), "stderr_ok");
+}

@@ -1,0 +1,645 @@
+# examples/ultrac/main.ultra — Standalone 100% pure-UltraLang self-hosted CLI (`ultrac`)
+# Zero externs (`ext:0`), built on `std/blake3`, `std/arm64`, and `std/ultra`, and
+# strictly self-compilable across Stage 1 -> Stage 2 -> Stage 3 fixed-point bootstrap!
+
+use std/blake3
+use std/arm64
+use std/ultra
+
+io uc_usage ()
+  io_write 1 "ultrac - standalone self-hosted UltraLang compiler (pure UltraLang)\n\n"
+  io_write 1 "Usage:\n"
+  io_write 1 "  ultrac check <file.ultra | dir> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac build <file.ultra | dir> -o <out> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac run <file.ultra | dir> [--std-dir <dir>] [-- args...]\n"
+  io_write 1 "  ultrac test <file.ultra | dir> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac hash <file.ultra | dir> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac format <file.ultra | dir> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac emit-c <file.ultra | dir> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac --help | -h\n"
+  return 0
+end
+
+io uc_set_err (ld:UltracLoader, p, l)
+  if ld.had_err != 0
+    return 0
+  end
+  ld.had_err = 1
+  eb:bytes = ld.err_buf
+  bytes_clear eb
+  bytes_push eb p l
+  return 0
+end
+
+io uc_set_err2 (ld:UltracLoader, p1, l1, p2, l2)
+  if ld.had_err != 0
+    return 0
+  end
+  ld.had_err = 1
+  eb:bytes = ld.err_buf
+  bytes_clear eb
+  bytes_push eb p1 l1
+  bytes_push eb p2 l2
+  return 0
+end
+
+io uc_loader_new (sd_p, sd_l)
+  ld = alloc UltracLoader
+  eff_l = sd_l
+  while eff_l > 1 && (ptr_read_u8 sd_p (eff_l - 1)) == '/'
+    eff_l -= 1
+  end
+  sd = bytes_new 64
+  bytes_push sd sd_p eff_l
+  ld.std_dir = sd
+  ld.visited = map_new
+  ld.merged = bytes_new 4096
+  ld.err_buf = bytes_new 256
+  ld.had_err = 0
+  ld.fn_n = 0
+  ld.io_n = 0
+  ld.file_n = 0
+  return ld
+end
+
+# POSIX single-quote shell escaping: wraps in '...' and replaces ' with '\''
+io uc_push_sh_quoted (dst:bytes, p, l)
+  bytes_push_u8 dst '\''
+  for i in 0..l
+    c = ptr_read_u8 p i
+    if c == '\''
+      bytes_push dst "'\\''"
+    else
+      bytes_push_u8 dst c
+    end
+  end
+  bytes_push_u8 dst '\''
+  return 0
+end
+
+io uc_is_dir (p, l)
+  cmd = bytes_new 256
+  bytes_push cmd "test -d "
+  uc_push_sh_quoted cmd p l
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) 0
+  if rc == 0
+    return 1
+  end
+  return 0
+end
+
+io uc_dirname (p, l, out:bytes)
+  bytes_clear out
+  last_sl = -1
+  for i in 0..l
+    if (ptr_read_u8 p i) == '/'
+      last_sl = i
+    end
+  end
+  if last_sl < 0
+    bytes_push_u8 out '.'
+    return 0
+  end
+  if last_sl == 0
+    bytes_push_u8 out '/'
+    return 0
+  end
+  bytes_push out p last_sl
+  return 0
+end
+
+io uc_basename_eq (p, l, np, nl)
+  last_sl = -1
+  for i in 0..l
+    if (ptr_read_u8 p i) == '/'
+      last_sl = i
+    end
+  end
+  bs = last_sl + 1
+  bl = l - bs
+  if bl != nl
+    return 0
+  end
+  return mem_eq (p + bs) np nl
+end
+
+io uc_ends_with_ultra (p, l)
+  if l < 6
+    return 0
+  end
+  return mem_eq (p + (l - 6)) ".ultra" 6
+end
+
+io uc_is_ident_ch (ch)
+  if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+    return 1
+  end
+  return 0
+end
+
+io uc_skip_ws (p, l, start_i)
+  i = start_i
+  while i < l
+    c = ptr_read_u8 p i
+    if c == ' ' || c == '\t'
+      i += 1
+    else
+      break
+    end
+  end
+  return i
+end
+
+io uc_next_non_ws_is_op (p, l, start_i)
+  i = uc_skip_ws p l start_i
+  if i >= l
+    return 0
+  end
+  c = ptr_read_u8 p i
+  if c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '|' || c == '&' || c == '^' || c == '<' || c == '>' || c == '[' || c == '.' || c == '!'
+    return 1
+  end
+  return 0
+end
+
+io uc_line_has_lparen (p, l, start_i)
+  i = start_i
+  while i < l
+    c = ptr_read_u8 p i
+    if c == '#'
+      return 0
+    end
+    if c == '/' && i + 1 < l && (ptr_read_u8 p (i + 1)) == '/'
+      return 0
+    end
+    if c == '('
+      return 1
+    end
+    i += 1
+  end
+  return 0
+end
+
+io uc_is_top_decl_kw (wp, wl)
+  if wl == 5 && (mem_eq wp "state" 5) != 0; return 1; end
+  if wl == 3 && (mem_eq wp "reg" 3) != 0; return 1; end
+  if wl == 6 && (mem_eq wp "struct" 6) != 0; return 1; end
+  if wl == 5 && (mem_eq wp "const" 5) != 0; return 1; end
+  if wl == 4 && (mem_eq wp "test" 4) != 0; return 1; end
+  return 0
+end
+
+# If `p[0..l]` is `std/<mod>.ultra` or `.../std/<mod>.ultra`, writes `std/<mod>` into `out` and returns 1.
+io uc_std_key (p, l, out:bytes)
+  bytes_clear out
+  if (uc_ends_with_ultra p l) == 0
+    return 0
+  end
+  last_sl = -1
+  for i in 0..l
+    if (ptr_read_u8 p i) == '/'
+      last_sl = i
+    end
+  end
+  if last_sl < 3
+    return 0
+  end
+  # Check parent dir is `std` (either exact `std/...` or `.../std/...`)
+  if (mem_eq (p + (last_sl - 3)) "std" 3) == 0
+    return 0
+  end
+  if last_sl > 3 && (ptr_read_u8 p (last_sl - 4)) != '/'
+    return 0
+  end
+  mod_s = last_sl + 1
+  mod_l = (l - 6) - mod_s
+  if mod_l <= 0
+    return 0
+  end
+  bytes_push out "std/"
+  bytes_push out (p + mod_s) mod_l
+  return 1
+end
+
+# Load a single .ultra file, recursively resolving `use std/<mod>` and `use "path"`,
+# deduplicating modules via `ld.visited` (by logical key, resolved path, and canonical `std/<mod>` key).
+io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l)
+  skey = bytes_new 64
+  has_skey = uc_std_key path_p path_l skey
+  if (map_has ld.visited key_p key_l) != 0 || (map_has ld.visited path_p path_l) != 0
+    return 1
+  end
+  if has_skey != 0 && (map_has ld.visited (bytes_ptr skey) (bytes_len skey)) != 0
+    return 1
+  end
+  map_set_i64 ld.visited key_p key_l 1
+  map_set_i64 ld.visited path_p path_l 1
+  if has_skey != 0
+    map_set_i64 ld.visited (bytes_ptr skey) (bytes_len skey) 1
+  end
+  raw = file_read path_p path_l
+  if raw == 0
+    uc_set_err2 ld "cannot read file: " 18 path_p path_l
+    return 0
+  end
+  ld.file_n = ld.file_n + 1
+  basedir = bytes_new 128
+  uc_dirname path_p path_l basedir
+  rp = bytes_ptr raw
+  rl = bytes_len raw
+
+  # Pass 1: Resolve and inline all `use std/<mod>` and `use "rel/path"` dependencies first.
+  mkey = bytes_new 128
+  mpath = bytes_new 256
+  for_lines lp ll in rp rl
+    s = uc_skip_ws lp ll 0
+    if s + 4 >= ll
+      continue
+    end
+    if (mem_eq (lp + s) "use" 3) == 0
+      continue
+    end
+    c3 = ptr_read_u8 lp (s + 3)
+    if c3 != ' ' && c3 != '\t'
+      continue
+    end
+    j = uc_skip_ws lp ll (s + 3)
+    if j >= ll
+      continue
+    end
+    # Case 1: `use std/<mod>`
+    if j + 4 < ll && (mem_eq (lp + j) "std/" 4) != 0
+      k = j + 4
+      while k < ll
+        ck = ptr_read_u8 lp k
+        if ck == ' ' || ck == '\t' || ck == '\r' || ck == '#'
+          break
+        end
+        k += 1
+      end
+      ml = k - (j + 4)
+      if ml <= 0
+        uc_set_err ld "invalid use std/<mod> directive" 31
+        return 0
+      end
+      bytes_clear mkey
+      bytes_push mkey "std/"
+      bytes_push mkey (lp + j + 4) ml
+      sd:bytes = ld.std_dir
+      bytes_clear mpath
+      bytes_push mpath (bytes_ptr sd) (bytes_len sd)
+      bytes_push_u8 mpath '/'
+      bytes_push mpath (lp + j + 4) ml
+      bytes_push mpath ".ultra"
+      if (uc_load_file ld (bytes_ptr mpath) (bytes_len mpath) (bytes_ptr mkey) (bytes_len mkey)) == 0
+        return 0
+      end
+      continue
+    end
+    # Case 2: `use "relative/or/abs/path"`
+    if (ptr_read_u8 lp j) == '"'
+      k = j + 1
+      while k < ll && (ptr_read_u8 lp k) != '"'
+        k += 1
+      end
+      if k >= ll
+        uc_set_err ld "unterminated string in use directive" 36
+        return 0
+      end
+      up = lp + j + 1
+      ul = k - (j + 1)
+      if ul <= 0
+        uc_set_err ld "empty path in use directive" 27
+        return 0
+      end
+      bytes_clear mpath
+      if (ptr_read_u8 up 0) == '/'
+        bytes_push mpath up ul
+      else
+        bytes_push mpath (bytes_ptr basedir) (bytes_len basedir)
+        bytes_push_u8 mpath '/'
+        bytes_push mpath up ul
+      end
+      probe = file_read (bytes_ptr mpath) (bytes_len mpath)
+      if probe == 0 && (uc_ends_with_ultra (bytes_ptr mpath) (bytes_len mpath)) == 0
+        bytes_push mpath ".ultra"
+      end
+      if (uc_load_file ld (bytes_ptr mpath) (bytes_len mpath) (bytes_ptr mpath) (bytes_len mpath)) == 0
+        return 0
+      end
+      continue
+    end
+  end
+
+  # Pass 2: Append declarations to `ld.merged` (stripping resolved `use` lines) and count fn/io headers.
+  # `std/ultra.ultra` natively parses/skips `state`, `inv`, `tx`, `enum`, `table`, and `rel` blocks!
+  out:bytes = ld.merged
+  for_lines lp ll in rp rl
+    s = uc_skip_ws lp ll 0
+    if s >= ll
+      bytes_push_u8 out 10
+      continue
+    end
+    c0 = ptr_read_u8 lp s
+    if c0 == '#' || (c0 == '/' && s + 1 < ll && (ptr_read_u8 lp (s + 1)) == '/')
+      bytes_push_u8 out 10
+      continue
+    end
+    we = s
+    while we < ll && (uc_is_ident_ch (ptr_read_u8 lp we)) != 0
+      we += 1
+    end
+    wl = we - s
+    is_col0 = if s == 0 then 1 else 0 end
+    next_op = uc_next_non_ws_is_op lp ll we
+    # Skip `use` lines (already resolved above)
+    if is_col0 != 0 && wl == 3 && (mem_eq (lp + s) "use" 3) != 0 && next_op == 0
+      bytes_push_u8 out 10
+      continue
+    end
+    # Count top-level fn / io definitions for `ultrac check` reporting
+    if is_col0 != 0 && wl == 2 && ((mem_eq (lp + s) "fn" 2) != 0 || (mem_eq (lp + s) "io" 2) != 0) && next_op == 0 && (uc_line_has_lparen lp ll we) != 0
+      if (mem_eq (lp + s) "fn" 2) != 0
+        ld.fn_n = ld.fn_n + 1
+      else
+        ld.io_n = ld.io_n + 1
+      end
+    end
+    bytes_push out lp ll
+    bytes_push_u8 out 10
+  end
+  return 1
+end
+
+io uc_load_target (ld:UltracLoader, tp, tl)
+  if (uc_is_dir tp tl) != 0
+    # Strip trailing '/' if present (except root "/")
+    eff_l = tl
+    while eff_l > 1 && (ptr_read_u8 tp (eff_l - 1)) == '/'
+      eff_l -= 1
+    end
+    cmd = bytes_new 256
+    bytes_push cmd "for f in "
+    uc_push_sh_quoted cmd tp eff_l
+    bytes_push cmd "/*.ultra; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done | LC_ALL=C sort"
+    list_b = bytes_new 512
+    proc_exec (bytes_ptr cmd) (bytes_len cmd) list_b
+    if (bytes_len list_b) == 0
+      uc_set_err2 ld "no .ultra files found in directory: " 36 tp tl
+      return 0
+    end
+    lbp = bytes_ptr list_b
+    lbl = bytes_len list_b
+    # Load schema.ultra first (deterministic ordering matching host `ultra`)
+    for_lines fp fl in lbp lbl
+      if fl > 0 && (uc_basename_eq fp fl "schema.ultra" 12) != 0
+        if (uc_load_file ld fp fl fp fl) == 0
+          return 0
+        end
+      end
+    end
+    # Load all remaining *.ultra files in deterministic sorted order
+    for_lines fp fl in lbp lbl
+      if fl > 0 && (uc_basename_eq fp fl "schema.ultra" 12) == 0
+        if (uc_load_file ld fp fl fp fl) == 0
+          return 0
+        end
+      end
+    end
+    return 1
+  end
+  return uc_load_file ld tp tl tp tl
+end
+
+io main ()
+  argc = arg_count
+  if argc == 0
+    uc_usage
+    return 0
+  end
+  a0p = arg_ptr 0
+  a0l = arg_len 0
+  if (str_eq a0p a0l "-h") != 0 || (str_eq a0p a0l "--help") != 0 || (str_eq a0p a0l "help") != 0
+    uc_usage
+    return 0
+  end
+
+  # Command dispatch: 1=check, 2=build, 3=run, 4=hash, 5=format, 6=emit-c, 7=test
+  cmd_id = 0
+  if (str_eq a0p a0l "check") != 0; cmd_id = 1; end
+  if (str_eq a0p a0l "build") != 0; cmd_id = 2; end
+  if (str_eq a0p a0l "run") != 0; cmd_id = 3; end
+  if (str_eq a0p a0l "hash") != 0; cmd_id = 4; end
+  if (str_eq a0p a0l "format") != 0; cmd_id = 5; end
+  if (str_eq a0p a0l "emit-c") != 0; cmd_id = 6; end
+  if (str_eq a0p a0l "test") != 0; cmd_id = 7; end
+  if cmd_id == 0
+    io_write 2 "ultrac: unknown command '"
+    io_write 2 a0p a0l
+    io_write 2 "' (try `ultrac --help`)\n"
+    exit 1
+  end
+
+  std_dir = bytes_new 64
+  bytes_push std_dir "std"
+  tgt_p = 0
+  tgt_l = 0
+  out_p = 0
+  out_l = 0
+  run_args_start = argc
+
+  i = 1
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if (str_eq ap al "--") != 0
+      run_args_start = i + 1
+      break
+    end
+    if (str_eq ap al "-h") != 0 || (str_eq ap al "--help") != 0
+      uc_usage
+      return 0
+    end
+    if (str_eq ap al "--std-dir") != 0
+      if i + 1 >= argc
+        io_write 2 "ultrac: --std-dir requires a directory argument\n"
+        exit 1
+      end
+      i += 1
+      bytes_clear std_dir
+      bytes_push std_dir (arg_ptr i) (arg_len i)
+      i += 1
+      continue
+    end
+    if al > 10 && (mem_eq ap "--std-dir=" 10) != 0
+      bytes_clear std_dir
+      bytes_push std_dir (ap + 10) (al - 10)
+      i += 1
+      continue
+    end
+    if (str_eq ap al "-o") != 0
+      if i + 1 >= argc
+        io_write 2 "ultrac: -o requires an output path\n"
+        exit 1
+      end
+      i += 1
+      out_p = arg_ptr i
+      out_l = arg_len i
+      i += 1
+      continue
+    end
+    if tgt_p == 0
+      tgt_p = ap
+      tgt_l = al
+      i += 1
+      continue
+    end
+    io_write 2 "ultrac: unexpected argument '"
+    io_write 2 ap al
+    io_write 2 "'\n"
+    exit 1
+  end
+
+  if tgt_p == 0 || tgt_l == 0
+    io_write 2 "ultrac: missing <file.ultra | dir> argument\n"
+    exit 1
+  end
+  if cmd_id == 2 && (out_p == 0 || out_l == 0)
+    io_write 2 "ultrac: build requires -o <out>\n"
+    exit 1
+  end
+
+  # Phase 1-2: Load & merge target + resolved `use` dependencies
+  ld:UltracLoader = uc_loader_new (bytes_ptr std_dir) (bytes_len std_dir)
+  if (uc_load_target ld tgt_p tgt_l) == 0
+    eb:bytes = ld.err_buf
+    io_write 2 "ultrac: "
+    io_write 2 (bytes_ptr eb) (bytes_len eb)
+    io_write 2 "\n"
+    exit 1
+  end
+
+  # Phase 3: Compile & verify with `std/ultra`
+  u:UltraEnv = ultra_new
+  msrc:bytes = ld.merged
+  if (ultra_compile u (bytes_ptr msrc) (bytes_len msrc)) != 1
+    io_write 2 "ultrac: compile error: "
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    exit 1
+  end
+
+  # Dispatch subcommand
+  if cmd_id == 1
+    # check
+    hh:bytes = ultra_hash u
+    rep = bytes_new 256
+    bytes_push rep "OK hash:"
+    bytes_push rep (bytes_ptr hh) (bytes_len hh)
+    bytes_push rep " fn:"
+    bytes_push_i64 rep ld.fn_n
+    bytes_push rep " io:"
+    bytes_push_i64 rep ld.io_n
+    bytes_push rep " total:"
+    bytes_push_i64 rep (ultra_fn_count u)
+    bytes_push_u8 rep 10
+    io_write 1 (bytes_ptr rep) (bytes_len rep)
+    return 0
+  end
+
+  if cmd_id == 4
+    # hash
+    hh:bytes = ultra_hash u
+    io_write 1 (bytes_ptr hh) (bytes_len hh)
+    io_write 1 "\n"
+    return 0
+  end
+
+  if cmd_id == 5
+    # format
+    cf:bytes = ultra_format u
+    io_write 1 (bytes_ptr cf) (bytes_len cf)
+    return 0
+  end
+
+  if cmd_id == 6
+    # emit-c
+    cs:bytes = ultra_emit_c u
+    io_write 1 (bytes_ptr cs) (bytes_len cs)
+    return 0
+  end
+
+  if cmd_id == 2
+    # build
+    if (ultra_build_exe u out_p out_l) != 1
+      io_write 2 "ultrac: build failed: "
+      io_write 2 out_p out_l
+      io_write 2 "\n"
+      exit 1
+    end
+    return 0
+  end
+
+  if cmd_id == 7
+    # test: compile and execute all `test <name> ... end` blocks via `ultra_build_test_exe`
+    tpath = bytes_new 128
+    mk_rc = proc_exec "mktemp /tmp/ultrac_test_XXXXXX" tpath
+    if mk_rc != 0 || (bytes_len tpath) == 0
+      bytes_clear tpath
+      bytes_push tpath "/tmp/ultrac_test_tmp"
+    else
+      tl = bytes_len tpath
+      while tl > 0 && ((ptr_read_u8 (bytes_ptr tpath) (tl - 1)) == 10 || (ptr_read_u8 (bytes_ptr tpath) (tl - 1)) == 13)
+        tl -= 1
+      end
+      clean_tp = bytes_new tl
+      bytes_push clean_tp (bytes_ptr tpath) tl
+      tpath = clean_tp
+    end
+    if (ultra_build_test_exe u (bytes_ptr tpath) (bytes_len tpath)) != 1
+      path_remove (bytes_ptr tpath) (bytes_len tpath)
+      io_write 2 "ultrac: build failed for test\n"
+      exit 1
+    end
+    rcmd = bytes_new 256
+    uc_push_sh_quoted rcmd (bytes_ptr tpath) (bytes_len tpath)
+    test_rc = proc_exec (bytes_ptr rcmd) (bytes_len rcmd) 0
+    path_remove (bytes_ptr tpath) (bytes_len tpath)
+    exit test_rc
+  end
+
+  # cmd_id == 3: run
+  tpath = bytes_new 128
+  mk_rc = proc_exec "mktemp /tmp/ultrac_run_XXXXXX" tpath
+  if mk_rc != 0 || (bytes_len tpath) == 0
+    bytes_clear tpath
+    bytes_push tpath "/tmp/ultrac_run_tmp"
+  else
+    # Trim trailing newline/CR from mktemp output
+    tl = bytes_len tpath
+    while tl > 0 && ((ptr_read_u8 (bytes_ptr tpath) (tl - 1)) == 10 || (ptr_read_u8 (bytes_ptr tpath) (tl - 1)) == 13)
+      tl -= 1
+    end
+    clean_tp = bytes_new tl
+    bytes_push clean_tp (bytes_ptr tpath) tl
+    tpath = clean_tp
+  end
+
+  if (ultra_build_exe u (bytes_ptr tpath) (bytes_len tpath)) != 1
+    path_remove (bytes_ptr tpath) (bytes_len tpath)
+    io_write 2 "ultrac: build failed for run\n"
+    exit 1
+  end
+
+  rcmd = bytes_new 512
+  uc_push_sh_quoted rcmd (bytes_ptr tpath) (bytes_len tpath)
+  ri = run_args_start
+  while ri < argc
+    bytes_push_u8 rcmd ' '
+    uc_push_sh_quoted rcmd (arg_ptr ri) (arg_len ri)
+    ri += 1
+  end
+  run_rc = proc_exec (bytes_ptr rcmd) (bytes_len rcmd) 0
+  path_remove (bytes_ptr tpath) (bytes_len tpath)
+  exit run_rc
+end
