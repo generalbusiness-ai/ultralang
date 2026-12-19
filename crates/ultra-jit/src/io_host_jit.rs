@@ -112,7 +112,10 @@ fn max_call_arity(stmts: &[IoStmt]) -> usize {
     }
     for s in stmts {
         match s {
-            IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => {
+            IoStmt::Let { expr, .. }
+            | IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => {
                 check_expr(expr, &mut best);
             }
             IoStmt::If {

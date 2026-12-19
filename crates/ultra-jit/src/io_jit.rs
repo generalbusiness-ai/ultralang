@@ -3543,7 +3543,11 @@ pub(crate) fn emit_intrinsic_call(
     fn_addr: usize,
     args: &[ClVal],
 ) -> ClVal {
-    let mut sig = cranelift_codegen::ir::Signature::new(cranelift_codegen::isa::CallConv::SystemV);
+    #[cfg(windows)]
+    let cc = cranelift_codegen::isa::CallConv::WindowsFastcall;
+    #[cfg(not(windows))]
+    let cc = cranelift_codegen::isa::CallConv::SystemV;
+    let mut sig = cranelift_codegen::ir::Signature::new(cc);
     for _ in 0..args.len() {
         sig.params.push(AbiParam::new(types::I64));
     }
