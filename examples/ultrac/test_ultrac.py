@@ -1294,6 +1294,90 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "init -> set(8) -> oob-reject -> swap(v2, epoch=1, bonus=7, count=8) -> buggy-inv-reject -> narrow-reject -> rollback(epoch=0) -> tamper-reject OK!"
     )
 
+    # 10J. PURE-WASM `UltraMap` + 128 MiB `memory.grow` + LIVE `std/checker.wasm`, `std/json.wasm`, AND WASM-COMPILING-WASM `ultrac_compiler.wasm`!
+    chk_w2, chk_w3 = tmp / "checker_s2.wasm", tmp / "checker_s3.wasm"
+    jsn_w2, jsn_w3 = tmp / "json_s2.wasm", tmp / "json_s3.wasm"
+    uc_w2, uc_w3 = tmp / "ultrac_compiler_s2.wasm", tmp / "ultrac_compiler_s3.wasm"
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "checker.ultra"), "-o", str(chk_w2), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_cw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "checker.ultra"), "-o", str(chk_w3), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "json.ultra"), "-o", str(jsn_w2), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_jw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "json.ultra"), "-o", str(jsn_w3), "--std-dir", str(STD_DIR)], env=env_empty)
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(STD_DIR / "ultra.ultra"), "-o", str(uc_w2), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_uw3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(STD_DIR / "ultra.ultra"), "-o", str(uc_w3), "--std-dir", str(STD_DIR)], env=env_empty)
+    chk_wb, jsn_wb, uc_wb = chk_w3.read_bytes(), jsn_w3.read_bytes(), uc_w3.read_bytes()
+    assert chk_w2.read_bytes() == chk_wb, "checker.wasm S2 != S3!"
+    assert jsn_w2.read_bytes() == jsn_wb, "json.wasm S2 != S3!"
+    assert uc_w2.read_bytes() == uc_wb, "ultrac_compiler.wasm S2 != S3!"
+
+    # Verify `ultrac pull` recovers canonical source from checker.wasm & ultrac_compiler.wasm
+    pulled_chk_w = tmp / "pulled_checker_from_wasm.ultra"
+    pulled_uc_w = tmp / "pulled_ultra_from_wasm.ultra"
+    run([str(nat_s3), "pull", str(chk_w3), "-o", str(pulled_chk_w)], env=env_empty)
+    run([str(nat_s3), "pull", str(uc_w3), "-o", str(pulled_uc_w)], env=env_empty)
+    assert pulled_chk_w.stat().st_size > 100_000 and pulled_uc_w.stat().st_size > 500_000
+
+    # Execute ALL THREE live in `bun` WebAssembly.instantiate() — including WASM-COMPILING-WASM!
+    bun_10j = (
+        "const fs = require('fs');\n"
+        "function writeStr(ex, str) {\n"
+        "  const b = new TextEncoder().encode(str);\n"
+        "  const h = ex.bytes_new(BigInt(b.length + 1));\n"
+        "  for (let i = 0; i < b.length; i++) ex.bytes_push_u8(h, BigInt(b[i]));\n"
+        "  return { h, ptr: ex.bytes_ptr(h), len: ex.bytes_len(h) };\n"
+        "}\n"
+        "function readBytes(ex, h) {\n"
+        "  return new Uint8Array(ex.memory.buffer, Number(ex.bytes_ptr(h)), Number(ex.bytes_len(h))).slice();\n"
+        "}\n"
+        "function readStr(ex, h) { return new TextDecoder().decode(readBytes(ex, h)); }\n"
+        f"const chkB = fs.readFileSync({str(chk_w3)!r}), jsnB = fs.readFileSync({str(jsn_w3)!r}), ucB = fs.readFileSync({str(uc_w3)!r});\n"
+        "if (!WebAssembly.validate(chkB) || !WebAssembly.validate(jsnB) || !WebAssembly.validate(ucB)) throw new Error('validate failed');\n"
+        "const chk = (await WebAssembly.instantiate(chkB)).instance.exports;\n"
+        f"const root = {str(REPO_ROOT)!r};\n"
+        "const tqSrc = fs.readdirSync(root + '/examples/task_queue').filter(f => f.endsWith('.ultra')).sort().map(f => fs.readFileSync(root + '/examples/task_queue/' + f, 'utf8')).join('\\n');\n"
+        "for (const [nm, src, exp] of [['ultrac', fs.readFileSync(root + '/examples/ultrac/schema.ultra', 'utf8'), 36n], ['ultratar', fs.readFileSync(root + '/examples/ultratar/schema.ultra', 'utf8'), 19n], ['task_queue', tqSrc, 2758n]]) {\n"
+        "  const s = writeStr(chk, src); const ch = chk.checker_parse(s.ptr, s.len);\n"
+        "  if (chk.checker_run(ch, 50000n) !== 1n || chk.checker_exhaustive(ch) !== 1n || chk.checker_states(ch) !== exp) throw new Error('checker mismatch: ' + nm);\n"
+        "}\n"
+        "const buggy = 'state AuthBug\\nreg connected 0..1 0\\nreg authed 0..1 0\\nreg secret_read 0..2 0\\ninv no_unauth_secret expr secret_read <= 1 || authed == 1\\ntx CONNECT ()\\nguard connected == 0\\nconnected = 1\\ntx AUTH ()\\nguard connected == 1 && authed == 0\\nauthed = 1\\ntx SKIP_AUTH_BUG ()\\nguard connected == 1 && authed == 0\\nsecret_read = 1\\ntx ACCESS_SECRET ()\\nguard connected == 1 && secret_read == 1\\nsecret_read = 2\\n';\n"
+        "{ const s = writeStr(chk, buggy); const ch = chk.checker_parse(s.ptr, s.len);\n"
+        "  if (chk.checker_run(ch, 10000n) !== 0n) throw new Error('buggy passed');\n"
+        "  const tr = chk.bytes_new(256n); chk.checker_trace(ch, tr);\n"
+        "  if (readStr(chk, tr) !== 'init -> CONNECT -> SKIP_AUTH_BUG -> ACCESS_SECRET') throw new Error('bad trace: ' + readStr(chk, tr)); }\n"
+        "const js = (await WebAssembly.instantiate(jsnB)).instance.exports;\n"
+        "{ const sv = writeStr(js, '{\"lang\":\"UltraLang\",\"ver\":61,\"arr\":[10,20,30]}'); const si = writeStr(js, '{\"bad\":[1,]}');\n"
+        "  if (js.json_is_valid(sv.ptr, sv.len) !== 1n || js.json_is_valid(si.ptr, si.len) !== 0n) throw new Error('json valid mismatch');\n"
+        "  const doc = js.json_parse(sv.ptr, sv.len); const rt = js.json_root(doc);\n"
+        "  const kv = writeStr(js, 'ver'), ka = writeStr(js, 'arr'), kl = writeStr(js, 'lang');\n"
+        "  if (js.json_as_i64(doc, js.json_get(doc, rt, kv.ptr, kv.len), -1n) !== 61n) throw new Error('json ver');\n"
+        "  if (js.json_as_i64(doc, js.json_at(doc, js.json_get(doc, rt, ka.ptr, ka.len), 2n), -1n) !== 30n) throw new Error('json arr');\n"
+        "  const ob = js.bytes_new(32n); js.json_as_str(doc, js.json_get(doc, rt, kl.ptr, kl.len), ob);\n"
+        "  if (readStr(js, ob) !== 'UltraLang') throw new Error('json lang'); }\n"
+        "const ux = (await WebAssembly.instantiate(ucB)).instance.exports;\n"
+        "const tgtSrc = 'io fib (n)\\n  if n <= 1; return n; end\\n  a = 0; b = 1\\n  for i in 2..(n + 1); t = a + b; a = b; b = t; end\\n  return b\\nio bytes_checksum (n)\\n  b = bytes_new 32\\n  bytes_push b \"wasm:\" 5\\n  bytes_push_i64 b n\\n  s = 0\\n  for i in 0..(bytes_len b); s += bytes_get b i; end\\n  return s\\n';\n"
+        "const env = ux.ultra_new(); const ss = writeStr(ux, tgtSrc);\n"
+        "if (ux.ultra_compile(env, ss.ptr, ss.len) !== 1n) throw new Error('ultra_compile inside WASM failed');\n"
+        "const hStr = readStr(ux, ux.ultra_hash(env)); if (hStr.length !== 64) throw new Error('bad hash');\n"
+        "const synth = readBytes(ux, ux.ultra_emit_native_wasm(env));\n"
+        "if (!WebAssembly.validate(synth)) throw new Error('synth wasm invalid');\n"
+        "const sx = (await WebAssembly.instantiate(synth)).instance.exports;\n"
+        "if (sx.fib(20n) !== 6765n || sx.fib(25n) !== 75025n || sx.bytes_checksum(42n) !== 600n) throw new Error('WASM-compiled-WASM result mismatch');\n"
+        "const mp = ux.map_new(); const mk = writeStr(ux, 'k1'); ux.map_set_i64(mp, mk.ptr, mk.len, 40n); ux.map_add_i64(mp, mk.ptr, mk.len, 2n);\n"
+        "if (ux.map_get_i64(mp, mk.ptr, mk.len, -1n) !== 42n || ux.map_len(mp) !== 1n || ux.map_del(mp, mk.ptr, mk.len) !== 1n || ux.map_len(mp) !== 0n) throw new Error('UltraMap failed');\n"
+        "console.log('WASM_10J_OK:' + synth.length);\n"
+    )
+    p_10j, dt_10j = run([bun_bin, "-e", bun_10j])
+    assert b"WASM_10J_OK:" in p_10j.stdout, p_10j.stdout
+    synth_sz = int(p_10j.stdout.decode().split("WASM_10J_OK:")[1].strip())
+    assert len(xu3_b) < 2_700_000 and len(xw3_b) < 75_000, f"x86-64 regalloc regression: ultrac={len(xu3_b)}, ultrawc={len(xw3_b)}"
+    print(
+        f"  PASS  10J (WASM-COMPILING-WASM & LIVE COI MODEL CHECKER IN BUN, PATH=''): "
+        f"checker.wasm {len(chk_wb):,} B ({dt_cw3*1000:.1f} ms), json.wasm {len(jsn_wb):,} B ({dt_jw3*1000:.1f} ms), "
+        f"ultrac_compiler.wasm {len(uc_wb):,} B ({dt_uw3*1000:.1f} ms) -> synth.wasm {synth_sz:,} B ({dt_10j*1000:.1f} ms)"
+    )
+    print(
+        "             S2 == S3 BIT-FOR-BIT | checker.wasm (36 / 19 / 2,758 states + exact counterexample) | json.wasm RFC 8259 | WASM->WASM fib(20)=6765, fib(25)=75025 | pull OK"
+    )
+
 
 def main():
     host_ultra = resolve_host_ultra()

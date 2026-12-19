@@ -15188,118 +15188,198 @@ io __nx_emit_runtime_ext (nx:__UX64)
   x64_ret code
   return 0
 
-io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
+# x86-64 register-allocator & intra-BB peephole helpers (`rbx=3, r12=12, r13=13, r14=14`).
+io __nx_cs_reg (k)
+  if k == 0; return X64_RBX; end
+  if k == 1; return X64_R12; end
+  if k == 2; return X64_R13; end
+  return X64_R14
+
+io __nx_is_i32 (v)
+  if v >= (-2147483648) && v <= 2147483647
+    return 1
+  end
+  return 0
+
+io __nx_pow2_shift (v)
+  if v == 2; return 1; end
+  if v == 4; return 2; end
+  if v == 8; return 3; end
+  if v == 16; return 4; end
+  if v == 32; return 5; end
+  if v == 64; return 6; end
+  if v == 128; return 7; end
+  if v == 256; return 8; end
+  return 0
+
+# Loads `slot` into `fallback_reg` ONLY if it isn't already live in a callee-saved reg or `rax`.
+# Returns the physical register holding `slot`.
+io __nx_load_op (code:bytes, slot, fallback_reg, cache_slot, const_seen:i64[], const_val:i64[], const_gen, reg_of_slot:i64[], slot_off:i64[])
+  r = reg_of_slot[slot]
+  if r >= 0
+    return r
+  end
+  if slot == cache_slot
+    if fallback_reg == (X64_RAX)
+      return X64_RAX
+    end
+    x64_mov_rr code fallback_reg (X64_RAX)
+    return fallback_reg
+  end
+  if const_seen[slot] == const_gen
+    x64_mov_ri code fallback_reg const_val[slot]
+    return fallback_reg
+  end
+  x64_load_i64 code fallback_reg (X64_RBP) slot_off[slot]
+  return fallback_reg
+
+# Materializes `slot` specifically into `dst_reg` (zero instructions if already in `dst_reg`).
+io __nx_load_into (code:bytes, dst_reg, slot, cache_slot, const_seen:i64[], const_val:i64[], const_gen, reg_of_slot:i64[], slot_off:i64[])
+  r = reg_of_slot[slot]
+  if r >= 0
+    if r != dst_reg
+      x64_mov_rr code dst_reg r
+    end
+    return 0
+  end
+  if slot == cache_slot
+    if dst_reg != (X64_RAX)
+      x64_mov_rr code dst_reg (X64_RAX)
+    end
+    return 0
+  end
+  if const_seen[slot] == const_gen
+    x64_mov_ri code dst_reg const_val[slot]
+    return 0
+  end
+  x64_load_i64 code dst_reg (X64_RBP) slot_off[slot]
+  return 0
+
+# Commits result in `src_reg` to `dst` (reg-allocated, `rax`-carried temp, or spilled slot).
+# Returns updated `cache_slot` (`dst` if `rax` now holds `dst`, else `-1`).
+io __nx_store_res (code:bytes, dst, src_reg, skip_slot:i64[], reg_of_slot:i64[], slot_off:i64[])
+  if skip_slot[dst] != 0
+    if src_reg != (X64_RAX)
+      x64_mov_rr code (X64_RAX) src_reg
+    end
+    return dst
+  end
+  r = reg_of_slot[dst]
+  if r >= 0
+    if src_reg != r
+      x64_mov_rr code r src_reg
+    end
+    return -1
+  end
+  x64_store_i64 code (X64_RBP) slot_off[dst] src_reg
+  if src_reg == (X64_RAX)
+    return dst
+  end
+  return -1
+
+io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[], cache_slot, const_seen:i64[], const_val:i64[], const_gen, reg_of_slot:i64[], slot_off:i64[])
   code:bytes = nx.code
-  # Inline ultra-hot builtins first!
+  # Inline ultra-hot builtins directly from callee-saved regs / `rax` cache / immediates!
   if bid == 2 || bid == 11 || bid == 30
     # bytes_len / vec_len / map_len: [h + 8]
-    __nx_load_slot code (X64_RCX) arg_slots[0]
-    x64_mov_ri32 code (X64_RAX) 0
-    x64_test_rr code (X64_RCX) (X64_RCX)
+    hr = __nx_load_op code arg_slots[0] (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    if hr != (X64_RAX)
+      x64_mov_ri32 code (X64_RAX) 0
+    end
+    x64_test_rr code hr hr
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
-    x64_load_i64 code (X64_RAX) (X64_RCX) 8
+    x64_load_i64 code (X64_RAX) hr 8
     x64_patch_rel32 code j0 (bytes_len code)
     return 0
   end
   if bid == 3 || bid == 12
     # bytes_ptr / vec_ptr: [h + 0]
-    __nx_load_slot code (X64_RCX) arg_slots[0]
-    x64_mov_ri32 code (X64_RAX) 0
-    x64_test_rr code (X64_RCX) (X64_RCX)
+    hr = __nx_load_op code arg_slots[0] (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    if hr != (X64_RAX)
+      x64_mov_ri32 code (X64_RAX) 0
+    end
+    x64_test_rr code hr hr
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
-    x64_load_i64 code (X64_RAX) (X64_RCX) 0
+    x64_load_i64 code (X64_RAX) hr 0
     x64_patch_rel32 code j0 (bytes_len code)
     return 0
   end
   if bid == 9 || bid == 17
     # bytes_clear / vec_clear: [h + 8] = 0
-    __nx_load_slot code (X64_RCX) arg_slots[0]
+    hr = __nx_load_op code arg_slots[0] (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    if hr == (X64_RAX)
+      x64_mov_rr code (X64_RCX) (X64_RAX)
+      hr = X64_RCX
+    end
     x64_mov_ri32 code (X64_RAX) 0
-    x64_test_rr code (X64_RCX) (X64_RCX)
+    x64_test_rr code hr hr
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
-    x64_store_i64 code (X64_RCX) 8 (X64_RAX)
+    x64_store_i64 code hr 8 (X64_RAX)
     x64_patch_rel32 code j0 (bytes_len code)
     return 0
   end
-  if bid == 31
-    # ptr_read_u8(p, o)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
-    x64_mov_ri32 code (X64_RAX) 0
-    x64_test_rr code (X64_R10) (X64_R10)
-    j0 = x64_jcc_rel32 code (X64_CC_E) 0
-    x64_add_rr code (X64_R10) (X64_R11)
-    x64_load_u8 code (X64_RAX) (X64_R10) 0
-    x64_patch_rel32 code j0 (bytes_len code)
-    return 0
-  end
-  if bid == 32
-    # ptr_read_i32(p, o)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
-    x64_mov_ri32 code (X64_RAX) 0
-    x64_test_rr code (X64_R10) (X64_R10)
-    j0 = x64_jcc_rel32 code (X64_CC_E) 0
-    x64_add_rr code (X64_R10) (X64_R11)
-    x64_load_i32 code (X64_RAX) (X64_R10) 0
-    x64_patch_rel32 code j0 (bytes_len code)
-    return 0
-  end
-  if bid == 33
-    # ptr_read_i64(p, o)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
+  if bid == 31 || bid == 32 || bid == 33
+    # ptr_read_{u8,i32,i64}(p, o) — fold constant i32 offset directly into `[p + disp]`!
+    s1 = arg_slots[1]
+    if const_seen[s1] == const_gen && (__nx_is_i32 const_val[s1]) != 0
+      disp = const_val[s1]
+      pr = __nx_load_op code arg_slots[0] (X64_R10) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if pr != (X64_RAX)
+        x64_mov_ri32 code (X64_RAX) 0
+      end
+      x64_test_rr code pr pr
+      j0 = x64_jcc_rel32 code (X64_CC_E) 0
+      if bid == 31; x64_load_u8 code (X64_RAX) pr disp; end
+      if bid == 32; x64_load_i32 code (X64_RAX) pr disp; end
+      if bid == 33; x64_load_i64 code (X64_RAX) pr disp; end
+      x64_patch_rel32 code j0 (bytes_len code)
+      return 0
+    end
+    __nx_load_into code (X64_R10) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    __nx_load_into code (X64_R11) s1 cache_slot const_seen const_val const_gen reg_of_slot slot_off
     x64_mov_ri32 code (X64_RAX) 0
     x64_test_rr code (X64_R10) (X64_R10)
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
     x64_add_rr code (X64_R10) (X64_R11)
-    x64_load_i64 code (X64_RAX) (X64_R10) 0
+    if bid == 31; x64_load_u8 code (X64_RAX) (X64_R10) 0; end
+    if bid == 32; x64_load_i32 code (X64_RAX) (X64_R10) 0; end
+    if bid == 33; x64_load_i64 code (X64_RAX) (X64_R10) 0; end
     x64_patch_rel32 code j0 (bytes_len code)
     return 0
   end
-  if bid == 34
-    # ptr_write_u8(p, o, v)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
-    __nx_load_slot code (X64_RCX) arg_slots[2]
+  if bid == 34 || bid == 35 || bid == 36
+    # ptr_write_{u8,i32,i64}(p, o, v) — fold constant i32 offset directly into `[p + disp]`!
+    s1 = arg_slots[1]
+    if const_seen[s1] == const_gen && (__nx_is_i32 const_val[s1]) != 0
+      disp = const_val[s1]
+      pr = __nx_load_op code arg_slots[0] (X64_R10) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      vr = __nx_load_op code arg_slots[2] (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_test_rr code pr pr
+      j0 = x64_jcc_rel32 code (X64_CC_E) 0
+      if bid == 34; x64_store_u8 code pr disp vr; end
+      if bid == 35; x64_store_i32 code pr disp vr; end
+      if bid == 36; x64_store_i64 code pr disp vr; end
+      x64_patch_rel32 code j0 (bytes_len code)
+      x64_mov_ri32 code (X64_RAX) 0
+      return 0
+    end
+    __nx_load_into code (X64_R10) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    __nx_load_into code (X64_R11) s1 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    vr = __nx_load_op code arg_slots[2] (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
     x64_test_rr code (X64_R10) (X64_R10)
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
     x64_add_rr code (X64_R10) (X64_R11)
-    x64_store_u8 code (X64_R10) 0 (X64_RCX)
-    x64_patch_rel32 code j0 (bytes_len code)
-    x64_mov_ri32 code (X64_RAX) 0
-    return 0
-  end
-  if bid == 35
-    # ptr_write_i32(p, o, v)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
-    __nx_load_slot code (X64_RCX) arg_slots[2]
-    x64_test_rr code (X64_R10) (X64_R10)
-    j0 = x64_jcc_rel32 code (X64_CC_E) 0
-    x64_add_rr code (X64_R10) (X64_R11)
-    x64_store_i32 code (X64_R10) 0 (X64_RCX)
-    x64_patch_rel32 code j0 (bytes_len code)
-    x64_mov_ri32 code (X64_RAX) 0
-    return 0
-  end
-  if bid == 36
-    # ptr_write_i64(p, o, v)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
-    __nx_load_slot code (X64_RCX) arg_slots[2]
-    x64_test_rr code (X64_R10) (X64_R10)
-    j0 = x64_jcc_rel32 code (X64_CC_E) 0
-    x64_add_rr code (X64_R10) (X64_R11)
-    x64_store_i64 code (X64_R10) 0 (X64_RCX)
+    if bid == 34; x64_store_u8 code (X64_R10) 0 vr; end
+    if bid == 35; x64_store_i32 code (X64_R10) 0 vr; end
+    if bid == 36; x64_store_i64 code (X64_R10) 0 vr; end
     x64_patch_rel32 code j0 (bytes_len code)
     x64_mov_ri32 code (X64_RAX) 0
     return 0
   end
   if bid == 38 || bid == 39 || bid == 40
     # buf_get_u8 / buf_get_u32 / buf_get_i64(b, o)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
+    __nx_load_into code (X64_R10) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    __nx_load_into code (X64_R11) arg_slots[1] cache_slot const_seen const_val const_gen reg_of_slot slot_off
     x64_mov_ri32 code (X64_RAX) 0
     x64_test_rr code (X64_R10) (X64_R10)
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
@@ -15316,9 +15396,9 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
   end
   if bid == 41 || bid == 42 || bid == 43
     # buf_set_u8 / buf_set_i32 / buf_set_i64(b, o, v)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
-    __nx_load_slot code (X64_RCX) arg_slots[2]
+    __nx_load_into code (X64_R10) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    __nx_load_into code (X64_R11) arg_slots[1] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    __nx_load_into code (X64_RCX) arg_slots[2] cache_slot const_seen const_val const_gen reg_of_slot slot_off
     x64_test_rr code (X64_R10) (X64_R10)
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
     x64_cmp_ri32 code (X64_R11) 0
@@ -15343,9 +15423,8 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
     return 0
   end
   if bid == 80 || bid == 81
-    # map_key_ptr / map_key_len(m, idx): (m && idx>=0 && idx<m.elen) ? m.ent[idx].key/klen : 0
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
+    __nx_load_into code (X64_R10) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    __nx_load_into code (X64_R11) arg_slots[1] cache_slot const_seen const_val const_gen reg_of_slot slot_off
     x64_mov_ri32 code (X64_RAX) 0
     x64_test_rr code (X64_R10) (X64_R10)
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
@@ -15369,9 +15448,8 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
     return 0
   end
   if bid == 82
-    # map_val_i64(m, idx): (m && idx>=0 && idx<m.elen && m.ent[idx].is_int) ? m.ent[idx].ival : 0
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
+    __nx_load_into code (X64_R10) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    __nx_load_into code (X64_R11) arg_slots[1] cache_slot const_seen const_val const_gen reg_of_slot slot_off
     x64_mov_ri32 code (X64_RAX) 0
     x64_test_rr code (X64_R10) (X64_R10)
     j0 = x64_jcc_rel32 code (X64_CC_E) 0
@@ -15395,9 +15473,8 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
     return 0
   end
   if bid == 87 || bid == 88
-    # map_val_ptr / map_val_len(m, idx)
-    __nx_load_slot code (X64_R10) arg_slots[0]
-    __nx_load_slot code (X64_R11) arg_slots[1]
+    __nx_load_into code (X64_R10) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    __nx_load_into code (X64_R11) arg_slots[1] cache_slot const_seen const_val const_gen reg_of_slot slot_off
     if bid == 87
       x64_mov_ri32 code (X64_RAX) 0
     else
@@ -15437,8 +15514,7 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
     return 0
   end
   if bid == 62
-    # exit(code)
-    __nx_load_slot code (X64_RDI) arg_slots[0]
+    __nx_load_into code (X64_RDI) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
     x64_emit_exit_reg code (X64_RDI)
     return 0
   end
@@ -15446,7 +15522,7 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
   # Load up to 6 System V AMD64 argument registers: rdi, rsi, rdx, rcx, r8, r9
   nreg = if argc < 6 then argc else 6 end
   for ai in 0..nreg
-    __nx_load_slot code (__nx_arg_reg ai) arg_slots[ai]
+    __nx_load_into code (__nx_arg_reg ai) arg_slots[ai] cache_slot const_seen const_val const_gen reg_of_slot slot_off
   end
 
   if bid == 1; __nx_emit_call nx (-2); return 0; end
@@ -15474,7 +15550,6 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
   if bid == 29; __nx_emit_call nx (-45); return 0; end
   if bid == 37; __nx_emit_call nx (-1); return 0; end
   if bid == 44
-    # arr_alloc(esz, cnt) -> __xrt_alloc(esz * cnt)
     x64_imul_rr code (X64_RDI) (X64_RSI)
     __nx_emit_call nx (-1)
     return 0
@@ -15501,7 +15576,6 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
   if bid == 66; __nx_emit_call nx (-53); return 0; end
   if bid == 67; __nx_emit_call nx (-54); return 0; end
   if bid == 68
-    # io_write_err(ptr, len) -> io_write(2, ptr, len)
     x64_mov_rr code (X64_RDX) (X64_RSI)
     x64_mov_rr code (X64_RSI) (X64_RDI)
     x64_mov_ri32 code (X64_RDI) 2
@@ -15529,7 +15603,10 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, arg_slots:i64[])
   x64_mov_ri32 code (X64_RAX) 0
   return 0
 
-# Compiles a single function `fid` into System V AMD64 machine code in `nx.code`.
+# Compiles a single function `fid` into System V AMD64 machine code in `nx.code` with:
+#   1. Loop-weighted (1 / 8 / 64) callee-saved register allocation (`rbx, r12, r13, r14`, top <= 4)
+#   2. Constant folding + intra-BB deferred constant elision + immediate folding (add/sub/cmp/and/or/xor/shl/sar)
+#   3. Fused CMP+JZ, NOT+JZ, Op+MOV, Op+RET, and `rax` last-written-slot reload elision
 io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
   code:bytes = nx.code
   cv:vec = u.code
@@ -15552,9 +15629,12 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
     nl = ar
   end
 
-  # Pre-scan max outgoing call arity for stack args (> 6)
+  # Pass 1: max outgoing call arity + basic-block leader targets + loop back-edges.
+  is_target = array i64 (n_insns + 1)
+  back_end = array i64 (n_insns + 1)
   max_out = 0
   scan = start_pc
+  s_idx = 0
   while scan < end_pc
     sop = cv[scan]
     if sop == 29 || sop == 45
@@ -15562,29 +15642,263 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
       if sargc > max_out
         max_out = sargc
       end
+    elif sop == 26 || sop == 27
+      ti = (cv[scan + 2] - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        is_target[ti] = 1
+        if ti <= s_idx && (s_idx + 1) > back_end[ti]
+          back_end[ti] = s_idx + 1
+        end
+      end
     end
     scan += 4
+    s_idx += 1
   end
 
-  out_args = if max_out > 6 then (((max_out - 6) + 1) & (-2)) << 3 else 0 end
-  locals_bytes = nl << 3
-  frame = x64_prologue code (locals_bytes + out_args)
-
-  # Zero-initialize non-arg local slots [rbp - (a+1)*8 .. rbp - nl*8]
-  if nl > ar
-    x64_mov_ri32 code (X64_RAX) 0
-    for si in ar..nl
-      __nx_store_slot code si (X64_RAX)
+  # Compute per-instruction loop nesting depth -> weight (1 outside, 8 depth 1, 64 depth 2+).
+  loop_delta = array i64 (n_insns + 2)
+  for ti in 0..n_insns
+    be = back_end[ti]
+    if be > 0
+      loop_delta[ti] = loop_delta[ti] + 1
+      loop_delta[be] = loop_delta[be] - 1
+    end
+  end
+  loop_wt = array i64 (n_insns + 1)
+  cur_ld = 0
+  for li in 0..n_insns
+    cur_ld += loop_delta[li]
+    if cur_ld <= 0
+      loop_wt[li] = 1
+    elif cur_ld == 1
+      loop_wt[li] = 8
+    else
+      loop_wt[li] = 64
     end
   end
 
-  # Store incoming System V AMD64 arguments (rdi, rsi, rdx, rcx, r8, r9, then stack [rbp + 16 + (a-6)*8])
+  # Pass 2: per-slot def_cnt / use_cnt / use_bb / first_use_idx / loop-weighted slot_wt.
+  nl_sz = if nl > 0 then nl else 1 end
+  def_cnt = array i64 nl_sz
+  use_cnt = array i64 nl_sz
+  use_bb = array i64 nl_sz
+  first_use_idx = array i64 nl_sz
+  slot_wt = array i64 nl_sz
+  elide_cand = array i64 nl_sz
+  dead_imm = array i64 nl_sz
+  const_def_bb = array i64 nl_sz
+  const_def_idx = array i64 nl_sz
+  def_bb = array i64 nl_sz
+  def_idx = array i64 nl_sz
+  for si in 0..nl
+    use_bb[si] = (-2)
+    first_use_idx[si] = (-1)
+    const_def_bb[si] = (-2)
+    const_def_idx[si] = (-1)
+    def_bb[si] = (-2)
+    def_idx[si] = (-1)
+  end
   for a in 0..ar
+    def_cnt[a] = 1
+    slot_wt[a] = 1
+  end
+  s_bb = 0
+  s_idx = 0
+  scan = start_pc
+  while scan < end_pc
+    if is_target[s_idx] != 0
+      s_bb += 1
+    end
+    w = loop_wt[s_idx]
+    sop = cv[scan]
+    sdst = cv[scan + 1]
+    sa = cv[scan + 2]
+    sb = cv[scan + 3]
+    if sop == 1 || sop == 36
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        const_def_bb[sdst] = s_bb
+        const_def_idx[sdst] = s_idx
+        def_bb[sdst] = s_bb
+      end
+    elif sop == 31 || sop == 34 || sop == 46
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+      end
+    elif sop == 2 || (sop >= 23 && sop <= 25) || sop == 43
+      __na_mark_use sa s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        if sop != 2
+          def_idx[sdst] = s_idx
+        end
+      end
+    elif (sop >= 3 && sop <= 22) || sop == 37 || sop == 39 || sop == 41
+      __na_mark_use sa s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+      __na_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+      end
+    elif sop == 27 || sop == 30 || sop == 33
+      __na_mark_use sdst s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+    elif sop == 28 || sop == 32
+      __na_mark_use sa s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+    elif sop == 29 || sop == 45
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+      end
+    elif sop == 35
+      __na_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+      end
+    elif sop == 38 || sop == 40 || sop == 42
+      __na_mark_use sdst s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+      __na_mark_use sa s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+      __na_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+    elif sop == 44
+      __na_mark_use sdst s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+      __na_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx slot_wt
+    end
+    # Detect single-use fused temps & immediate `rax`-carried temps so we don't waste regs or stack slots.
+    if sdst >= ar && sdst < nl && s_idx + 1 < n_insns && is_target[s_idx + 1] == 0
+      s_val = 0
+      if sop == 1 || (sop >= 3 && sop <= 25) || sop == 29 || sop == 31 || sop == 34 || sop == 35 || sop == 36 || sop == 37 || sop == 39 || sop == 41 || sop == 43 || sop == 45 || sop == 46
+        s_val = 1
+      end
+      if s_val != 0
+        nsop = cv[scan + 4]
+        if (nsop == 2 && cv[scan + 6] == sdst) || (nsop == 30 && cv[scan + 5] == sdst)
+          elide_cand[sdst] = 1
+        elif ((sop >= 8 && sop <= 13) || sop == 24) && nsop == 27 && cv[scan + 5] == sdst
+          elide_cand[sdst] = 1
+        elif sop != 1 && sop != 36 && nsop != 28 && nsop != 26 && nsop != 29 && nsop != 45
+          n_uses_sdst = 0
+          if (nsop == 2 || (nsop >= 23 && nsop <= 25) || nsop == 43) && cv[scan + 6] == sdst; n_uses_sdst = 1; end
+          if ((nsop >= 3 && nsop <= 22) || nsop == 37 || nsop == 39 || nsop == 41) && (cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
+          if (nsop == 27 || nsop == 30 || nsop == 33) && cv[scan + 5] == sdst; n_uses_sdst = 1; end
+          if nsop == 32 && cv[scan + 6] == sdst; n_uses_sdst = 1; end
+          if nsop == 35 && cv[scan + 7] == sdst; n_uses_sdst = 1; end
+          if (nsop == 38 || nsop == 40 || nsop == 42) && (cv[scan + 5] == sdst || cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
+          if nsop == 44 && (cv[scan + 5] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
+          if n_uses_sdst != 0
+            dead_imm[sdst] = s_idx + 1
+          end
+        end
+      end
+    end
+    if sop == 26 || sop == 27 || sop == 30
+      s_bb += 1
+    end
+    scan += 4
+    s_idx += 1
+  end
+
+  # Filter skipped slots (deferred constants, fused temps, immediate `rax`-carried temps)
+  # and greedily allocate top <= 4 hottest remaining locals to callee-saved `rbx, r12, r13, r14`.
+  reg_of_slot = array i64 nl_sz
+  slot_off = array i64 nl_sz
+  skip_slot = array i64 nl_sz
+  for si in 0..nl
+    reg_of_slot[si] = (-1)
+    if si >= ar && def_cnt[si] == 1 && const_def_bb[si] >= 0 && use_bb[si] == const_def_bb[si] && first_use_idx[si] > const_def_idx[si]
+      skip_slot[si] = 1
+    elif si >= ar && elide_cand[si] != 0 && def_cnt[si] == 1 && use_cnt[si] == 1 && def_bb[si] >= 0 && use_bb[si] == def_bb[si] && first_use_idx[si] == def_idx[si] + 1
+      skip_slot[si] = 1
+    elif si >= ar && dead_imm[si] > 0 && def_cnt[si] == 1 && use_cnt[si] == 1 && def_bb[si] >= 0 && use_bb[si] == def_bb[si] && first_use_idx[si] == dead_imm[si]
+      skip_slot[si] = 1
+    end
+  end
+
+  k_saved = 0
+  for ri in 0..4
+    best_s = -1
+    best_w = 1
+    for si in 0..nl
+      if skip_slot[si] == 0 && reg_of_slot[si] < 0 && slot_wt[si] > best_w
+        best_w = slot_wt[si]
+        best_s = si
+      end
+    end
+    if best_s >= 0
+      reg_of_slot[best_s] = __nx_cs_reg ri
+      k_saved += 1
+    end
+  end
+
+  # Assign compact stack offsets below saved callee-saved registers: `[rbp - (k_saved + 1 + spill_i)*8]`
+  n_spill = 0
+  for si in 0..nl
+    if skip_slot[si] == 0 && reg_of_slot[si] < 0
+      n_spill += 1
+      slot_off[si] = 0 - ((k_saved + n_spill) << 3)
+    end
+  end
+
+  # System V AMD64 prologue: 16B-aligned `rsp` ALWAYS (`push rbp; mov rbp, rsp; push saved...; sub rsp, sub_bytes`)
+  out_args = if max_out > 6 then ((max_out - 6) << 3) else 0 end
+  raw_below_rbp = ((k_saved + n_spill) << 3) + out_args
+  aligned_below_rbp = (raw_below_rbp + 15) & (-16)
+  sub_bytes = aligned_below_rbp - (k_saved << 3)
+
+  x64_push_r code (X64_RBP)
+  x64_mov_rr code (X64_RBP) (X64_RSP)
+  for ki in 0..k_saved
+    x64_push_r code (__nx_cs_reg ki)
+  end
+  if sub_bytes > 0
+    x64_sub_ri32 code (X64_RSP) sub_bytes
+  end
+
+  # Zero-initialize non-skipped non-arg locals (`ar..nl`)
+  zeroed_rax = 0
+  for si in ar..nl
+    if skip_slot[si] == 0
+      r = reg_of_slot[si]
+      if r >= 0
+        x64_mov_ri32 code r 0
+      else
+        if zeroed_rax == 0
+          x64_mov_ri32 code (X64_RAX) 0
+          zeroed_rax = 1
+        end
+        x64_store_i64 code (X64_RBP) slot_off[si] (X64_RAX)
+      end
+    end
+  end
+
+  # Move incoming System V AMD64 arguments into their allocated registers or stack slots.
+  for a in 0..ar
+    r = reg_of_slot[a]
     if a < 6
-      __nx_store_slot code a (__nx_arg_reg a)
+      areg = __nx_arg_reg a
+      if r >= 0
+        x64_mov_rr code r areg
+      elif skip_slot[a] == 0
+        x64_store_i64 code (X64_RBP) slot_off[a] areg
+      end
     else
-      x64_load_i64 code (X64_RAX) (X64_RBP) (16 + ((a - 6) << 3))
-      __nx_store_slot code a (X64_RAX)
+      if r >= 0
+        x64_load_i64 code r (X64_RBP) (16 + ((a - 6) << 3))
+      elif skip_slot[a] == 0
+        x64_load_i64 code (X64_RAX) (X64_RBP) (16 + ((a - 6) << 3))
+        x64_store_i64 code (X64_RBP) slot_off[a] (X64_RAX)
+      end
     end
   end
 
@@ -15593,37 +15907,317 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
   fix_tgt = vec_new 32
   ret_fix = vec_new 8
   arg_slots = array i64 32
+  const_seen = array i64 nl_sz
+  const_val = array i64 nl_sz
+  const_gen = 1
+  cache_slot = -1
 
   pc = start_pc
   idx = 0
   while pc < end_pc
+    if is_target[idx] != 0
+      cache_slot = -1
+      const_gen += 1
+    end
     pc_offs[idx] = bytes_len code
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
     b = cv[pc + 3]
 
-    if op == 1
-      # CONST dst, imm
-      x64_mov_ri code (X64_RAX) a
-      __nx_store_slot code dst (X64_RAX)
+    # Check single-use Op+MOV / Op+RET fusion with immediately following instruction in same BB
+    fuse_mov = 0
+    fuse_ret = 0
+    eff_dst = dst
+    if dst >= ar && dst < nl && skip_slot[dst] != 0 && idx + 1 < n_insns && is_target[idx + 1] == 0
+      if op == 1 || (op >= 3 && op <= 25) || op == 29 || op == 31 || op == 34 || op == 35 || op == 36 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46
+        nop = cv[pc + 4]
+        if nop == 2 && cv[pc + 6] == dst
+          fuse_mov = 1
+          eff_dst = cv[pc + 5]
+        elif nop == 30 && cv[pc + 5] == dst
+          fuse_ret = 1
+        end
+      end
+    end
+
+    if op == 1 || op == 36
+      # CONST / CONST_LEN
+      imm = if op == 1 then a else clen[a] end
+      if fuse_ret != 0
+        x64_mov_ri code (X64_RAX) imm
+        rdisp = x64_jmp_rel32 code 0
+        vec_push ret_fix rdisp
+        cache_slot = -1
+        pc += 4; idx += 1
+        pc_offs[idx] = bytes_len code
+      elif fuse_mov == 0 && skip_slot[dst] != 0
+        const_seen[dst] = const_gen
+        const_val[dst] = imm
+      else
+        dreg = reg_of_slot[eff_dst]
+        if dreg >= 0
+          x64_mov_ri code dreg imm
+        else
+          x64_mov_ri code (X64_RAX) imm
+          x64_store_i64 code (X64_RBP) slot_off[eff_dst] (X64_RAX)
+          cache_slot = eff_dst
+        end
+        const_seen[eff_dst] = const_gen
+        const_val[eff_dst] = imm
+        if fuse_mov != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        end
+      end
     elif op == 2
       # MOV dst, a
       if dst != a
-        __nx_load_slot code (X64_RAX) a
-        __nx_store_slot code dst (X64_RAX)
+        if const_seen[a] == const_gen
+          cv_a = const_val[a]
+          dreg = reg_of_slot[dst]
+          if dreg >= 0
+            x64_mov_ri code dreg cv_a
+          else
+            x64_mov_ri code (X64_RAX) cv_a
+            x64_store_i64 code (X64_RBP) slot_off[dst] (X64_RAX)
+            cache_slot = dst
+          end
+          const_seen[dst] = const_gen
+          const_val[dst] = cv_a
+        else
+          dreg = reg_of_slot[dst]
+          if dreg >= 0
+            __nx_load_into code dreg a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          else
+            areg = reg_of_slot[a]
+            if areg >= 0
+              x64_store_i64 code (X64_RBP) slot_off[dst] areg
+              if cache_slot == dst; cache_slot = -1; end
+            else
+              __nx_load_into code (X64_RAX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+              x64_store_i64 code (X64_RBP) slot_off[dst] (X64_RAX)
+              cache_slot = dst
+            end
+          end
+          const_seen[dst] = 0
+        end
       end
+    elif op >= 8 && op <= 13 && dst >= ar && dst < nl && skip_slot[dst] != 0 && idx + 1 < n_insns && is_target[idx + 1] == 0 && cv[pc + 4] == 27 && cv[pc + 5] == dst
+      # FUSED CMP + JZ -> `cmp areg, imm32/breg; jcc_inv target`!
+      j_tgt = (cv[pc + 6] - start_pc) >> 2
+      inv_cc = X64_CC_NE
+      if op == 9; inv_cc = X64_CC_E; end
+      if op == 10; inv_cc = X64_CC_GE; end
+      if op == 11; inv_cc = X64_CC_G; end
+      if op == 12; inv_cc = X64_CC_LE; end
+      if op == 13; inv_cc = X64_CC_L; end
+      a_is_c = if const_seen[a] == const_gen then 1 else 0 end
+      b_is_c = if const_seen[b] == const_gen then 1 else 0 end
+      if a_is_c != 0 && b_is_c != 0
+        av = const_val[a]; bv = const_val[b]
+        take = 0
+        if op == 8 && av != bv; take = 1; end
+        if op == 9 && av == bv; take = 1; end
+        if op == 10 && av >= bv; take = 1; end
+        if op == 11 && av > bv; take = 1; end
+        if op == 12 && av <= bv; take = 1; end
+        if op == 13 && av < bv; take = 1; end
+        if take != 0
+          disp = x64_jmp_rel32 code 0
+          vec_push fix_disp disp
+          vec_push fix_tgt j_tgt
+        end
+      elif b_is_c != 0 && (__nx_is_i32 const_val[b]) != 0
+        areg = __nx_load_op code a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        bv = const_val[b]
+        if bv == 0 && (op == 8 || op == 9)
+          x64_test_rr code areg areg
+        else
+          x64_cmp_ri32 code areg bv
+        end
+        disp = x64_jcc_rel32 code inv_cc 0
+        vec_push fix_disp disp
+        vec_push fix_tgt j_tgt
+      else
+        breg = __nx_load_op code b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        areg = __nx_load_op code a (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        x64_cmp_rr code areg breg
+        disp = x64_jcc_rel32 code inv_cc 0
+        vec_push fix_disp disp
+        vec_push fix_tgt j_tgt
+      end
+      pc += 4; idx += 1
+      pc_offs[idx] = bytes_len code
     elif op >= 3 && op <= 22
-      __nx_load_slot code (X64_RAX) a
-      __nx_load_slot code (X64_RCX) b
-      if op == 3
-        x64_add_rr code (X64_RAX) (X64_RCX)
-      elif op == 4
-        x64_sub_rr code (X64_RAX) (X64_RCX)
+      # Pure binary ops: constant fold, immediate fold, direct in-place reg-reg, & `rax` elision!
+      a_is_c = if const_seen[a] == const_gen then 1 else 0 end
+      b_is_c = if const_seen[b] == const_gen then 1 else 0 end
+      folded = 0
+      fval = 0
+      if a_is_c != 0 && b_is_c != 0
+        av = const_val[a]; bv = const_val[b]
+        if op == 3; fval = av + bv; folded = 1; end
+        if op == 4; fval = av - bv; folded = 1; end
+        if op == 5; fval = av * bv; folded = 1; end
+        if op == 6 && bv != 0 && !(av == (1 << 63) && bv == (-1)); fval = av / bv; folded = 1; end
+        if op == 7 && bv != 0 && !(av == (1 << 63) && bv == (-1)); fval = av % bv; folded = 1; end
+        if op == 8; fval = if av == bv then 1 else 0 end; folded = 1; end
+        if op == 9; fval = if av != bv then 1 else 0 end; folded = 1; end
+        if op == 10; fval = if av < bv then 1 else 0 end; folded = 1; end
+        if op == 11; fval = if av <= bv then 1 else 0 end; folded = 1; end
+        if op == 12; fval = if av > bv then 1 else 0 end; folded = 1; end
+        if op == 13; fval = if av >= bv then 1 else 0 end; folded = 1; end
+        if op == 14; fval = av & bv; folded = 1; end
+        if op == 15; fval = av | bv; folded = 1; end
+        if op == 16; fval = av ^ bv; folded = 1; end
+        if op == 17; fval = av << (bv & 63); folded = 1; end
+        if op == 18; fval = av >> (bv & 63); folded = 1; end
+        if op == 19; fval = if av != 0 && bv != 0 then 1 else 0 end; folded = 1; end
+        if op == 20; fval = if av != 0 || bv != 0 then 1 else 0 end; folded = 1; end
+        if op == 21; fval = if av < bv then av else bv end; folded = 1; end
+        if op == 22; fval = if av > bv then av else bv end; folded = 1; end
+      end
+      if folded != 0
+        if fuse_ret != 0
+          x64_mov_ri code (X64_RAX) fval
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        else
+          dreg = reg_of_slot[eff_dst]
+          if skip_slot[eff_dst] != 0
+            x64_mov_ri code (X64_RAX) fval
+            cache_slot = eff_dst
+          elif dreg >= 0
+            x64_mov_ri code dreg fval
+          else
+            x64_mov_ri code (X64_RAX) fval
+            x64_store_i64 code (X64_RBP) slot_off[eff_dst] (X64_RAX)
+            cache_slot = eff_dst
+          end
+          const_seen[eff_dst] = const_gen
+          const_val[eff_dst] = fval
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
+      elif op == 3 || op == 4 || op == 14 || op == 15 || op == 16
+        # ADD / SUB / AND / OR / XOR with direct in-place reg & immediate folding!
+        is_comm = if op != 4 then 1 else 0 end
+        dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+        # Pick destination work register `out_reg` without clobbering `b`
+        b_reg_fixed = reg_of_slot[b]
+        # Swap operands if commutative and `b` is in `dreg` (for in-place 1-insn `op dreg, a`) or `a` is i32 const
+        use_a = a
+        use_b = b
+        use_b_c = b_is_c
+        if is_comm != 0
+          if (dreg >= 0 && b_reg_fixed == dreg && reg_of_slot[a] != dreg) || (a_is_c != 0 && b_is_c == 0)
+            use_a = b
+            use_b = a
+            use_b_c = a_is_c
+          end
+        end
+        ub_imm = if use_b_c != 0 && (__nx_is_i32 const_val[use_b]) != 0 then 1 else 0 end
+        ub_reg = reg_of_slot[use_b]
+        # Choose `out_reg`: directly `dreg` when safe (`dreg != ub_reg`), else `X64_RAX`
+        out_reg = X64_RAX
+        if dreg >= 0 && (ub_imm != 0 || ub_reg != dreg)
+          out_reg = dreg
+        end
+        # Load `use_b` into `RCX` BEFORE loading `use_a` into `out_reg` (protects `cache_slot` in `RAX`!)
+        rhs_reg = -1
+        if ub_imm == 0
+          rhs_reg = __nx_load_op code use_b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        end
+        __nx_load_into code out_reg use_a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if ub_imm != 0
+          iv = const_val[use_b]
+          if op == 3
+            if iv != 0; x64_add_ri32 code out_reg iv; end
+          elif op == 4
+            if iv != 0; x64_sub_ri32 code out_reg iv; end
+          elif op == 14
+            x64_and_ri32 code out_reg iv
+          elif op == 15
+            if iv != 0; x64_or_ri32 code out_reg iv; end
+          else
+            if iv != 0; x64_xor_ri32 code out_reg iv; end
+          end
+        else
+          if op == 3; x64_add_rr code out_reg rhs_reg; end
+          if op == 4; x64_sub_rr code out_reg rhs_reg; end
+          if op == 14; x64_and_rr code out_reg rhs_reg; end
+          if op == 15; x64_or_rr code out_reg rhs_reg; end
+          if op == 16; x64_xor_rr code out_reg rhs_reg; end
+        end
+        if fuse_ret != 0
+          if out_reg != (X64_RAX); x64_mov_rr code (X64_RAX) out_reg; end
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        else
+          if out_reg == (X64_RAX)
+            cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+          else
+            # Computed directly in `dreg` without touching `RAX`! Keep `cache_slot` valid unless it was `eff_dst`.
+            if cache_slot == eff_dst; cache_slot = -1; end
+          end
+          const_seen[eff_dst] = 0
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
       elif op == 5
-        x64_imul_rr code (X64_RAX) (X64_RCX)
+        # MUL (power-of-2 -> `shl imm8`, else `imul`)
+        dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+        sh = if b_is_c != 0 then (__nx_pow2_shift const_val[b]) else 0 end
+        use_a = a
+        use_b = b
+        if sh == 0 && a_is_c != 0
+          sh = __nx_pow2_shift const_val[a]
+          if sh != 0; use_a = b; use_b = a; end
+        end
+        if sh != 0
+          out_reg = if dreg >= 0 then dreg else X64_RAX end
+          __nx_load_into code out_reg use_a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          x64_shl_imm code out_reg sh
+        else
+          rhs_reg = __nx_load_op code use_b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          out_reg = if dreg >= 0 && rhs_reg != dreg then dreg else X64_RAX end
+          __nx_load_into code out_reg use_a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          x64_imul_rr code out_reg rhs_reg
+        end
+        if fuse_ret != 0
+          if out_reg != (X64_RAX); x64_mov_rr code (X64_RAX) out_reg; end
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        else
+          if out_reg == (X64_RAX)
+            cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+          else
+            if cache_slot == eff_dst; cache_slot = -1; end
+          end
+          const_seen[eff_dst] = 0
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
       elif op == 6 || op == 7
-        # Safe signed DIV/MOD: guard divisor == 0 -> 0
+        # Safe signed DIV/MOD: load divisor into RCX first, dividend into RAX!
+        __nx_load_into code (X64_RCX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        __nx_load_into code (X64_RAX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
         x64_test_rr code (X64_RCX) (X64_RCX)
         j_dz = x64_jcc_rel32 code (X64_CC_E) 0
         x64_cqo code
@@ -15635,71 +16229,231 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
         x64_patch_rel32 code j_dz (bytes_len code)
         x64_mov_ri32 code (X64_RAX) 0
         x64_patch_rel32 code j_ddone (bytes_len code)
+        if fuse_ret != 0
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        else
+          cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+          const_seen[eff_dst] = 0
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
       elif op >= 8 && op <= 13
-        x64_cmp_rr code (X64_RAX) (X64_RCX)
+        # Non-fused CMP -> `cmp areg, imm32/breg; setcc al; movzx out, al`
         cc = X64_CC_E
         if op == 9; cc = X64_CC_NE; end
         if op == 10; cc = X64_CC_L; end
         if op == 11; cc = X64_CC_LE; end
         if op == 12; cc = X64_CC_G; end
         if op == 13; cc = X64_CC_GE; end
+        if b_is_c != 0 && (__nx_is_i32 const_val[b]) != 0
+          areg = __nx_load_op code a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          bv = const_val[b]
+          if bv == 0 && (op == 8 || op == 9)
+            x64_test_rr code areg areg
+          else
+            x64_cmp_ri32 code areg bv
+          end
+        else
+          breg = __nx_load_op code b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          areg = __nx_load_op code a (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          x64_cmp_rr code areg breg
+        end
         x64_setcc code cc (X64_RAX)
-        x64_movzx_r8 code (X64_RAX) (X64_RAX)
-      elif op == 14
-        x64_and_rr code (X64_RAX) (X64_RCX)
-      elif op == 15
-        x64_or_rr code (X64_RAX) (X64_RCX)
-      elif op == 16
-        x64_xor_rr code (X64_RAX) (X64_RCX)
-      elif op == 17
-        x64_shl_cl code (X64_RAX)
-      elif op == 18
-        x64_sar_cl code (X64_RAX)
-      elif op == 19
-        x64_test_rr code (X64_RAX) (X64_RAX)
-        x64_setcc code (X64_CC_NE) (X64_RAX)
-        x64_movzx_r8 code (X64_RAX) (X64_RAX)
-        x64_test_rr code (X64_RCX) (X64_RCX)
-        x64_setcc code (X64_CC_NE) (X64_RCX)
-        x64_movzx_r8 code (X64_RCX) (X64_RCX)
-        x64_and_rr code (X64_RAX) (X64_RCX)
-      elif op == 20
-        x64_or_rr code (X64_RAX) (X64_RCX)
-        x64_test_rr code (X64_RAX) (X64_RAX)
-        x64_setcc code (X64_CC_NE) (X64_RAX)
-        x64_movzx_r8 code (X64_RAX) (X64_RAX)
-      elif op == 21
-        x64_cmp_rr code (X64_RAX) (X64_RCX)
-        x64_cmovcc code (X64_CC_G) (X64_RAX) (X64_RCX)
-      elif op == 22
-        x64_cmp_rr code (X64_RAX) (X64_RCX)
-        x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
+        dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+        if fuse_ret != 0
+          x64_movzx_r8 code (X64_RAX) (X64_RAX)
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        elif dreg >= 0
+          x64_movzx_r8 code dreg (X64_RAX)
+          cache_slot = -1
+          const_seen[eff_dst] = 0
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        else
+          x64_movzx_r8 code (X64_RAX) (X64_RAX)
+          cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+          const_seen[eff_dst] = 0
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
+      elif op == 17 || op == 18
+        # SHL / SAR — fold constant shift amount into `shl/sar reg, imm8`!
+        dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+        out_reg = if dreg >= 0 then dreg else X64_RAX end
+        if b_is_c != 0
+          __nx_load_into code out_reg a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          sh = const_val[b] & 63
+          if sh != 0
+            if op == 17; x64_shl_imm code out_reg sh; else; x64_sar_imm code out_reg sh; end
+          end
+        else
+          __nx_load_into code (X64_RCX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          __nx_load_into code out_reg a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          if op == 17; x64_shl_cl code out_reg; else; x64_sar_cl code out_reg; end
+        end
+        if fuse_ret != 0
+          if out_reg != (X64_RAX); x64_mov_rr code (X64_RAX) out_reg; end
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        else
+          if out_reg == (X64_RAX)
+            cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+          else
+            if cache_slot == eff_dst; cache_slot = -1; end
+          end
+          const_seen[eff_dst] = 0
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
+      else
+        # op 19 (LAND), 20 (LOR), 21 (MIN), 22 (MAX)
+        __nx_load_into code (X64_RCX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        __nx_load_into code (X64_RAX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if op == 19
+          x64_test_rr code (X64_RAX) (X64_RAX)
+          x64_setcc code (X64_CC_NE) (X64_RAX)
+          x64_movzx_r8 code (X64_RAX) (X64_RAX)
+          x64_test_rr code (X64_RCX) (X64_RCX)
+          x64_setcc code (X64_CC_NE) (X64_RCX)
+          x64_movzx_r8 code (X64_RCX) (X64_RCX)
+          x64_and_rr code (X64_RAX) (X64_RCX)
+        elif op == 20
+          x64_or_rr code (X64_RAX) (X64_RCX)
+          x64_test_rr code (X64_RAX) (X64_RAX)
+          x64_setcc code (X64_CC_NE) (X64_RAX)
+          x64_movzx_r8 code (X64_RAX) (X64_RAX)
+        elif op == 21
+          x64_cmp_rr code (X64_RAX) (X64_RCX)
+          x64_cmovcc code (X64_CC_G) (X64_RAX) (X64_RCX)
+        else
+          x64_cmp_rr code (X64_RAX) (X64_RCX)
+          x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
+        end
+        if fuse_ret != 0
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        else
+          cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+          const_seen[eff_dst] = 0
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
       end
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 23
-      __nx_load_slot code (X64_RAX) a
-      x64_neg_r code (X64_RAX)
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 24
-      __nx_load_slot code (X64_RAX) a
-      x64_test_rr code (X64_RAX) (X64_RAX)
-      x64_setcc code (X64_CC_E) (X64_RAX)
-      x64_movzx_r8 code (X64_RAX) (X64_RAX)
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 25
-      __nx_load_slot code (X64_RAX) a
-      x64_mov_rr code (X64_RCX) (X64_RAX)
-      x64_neg_r code (X64_RCX)
-      x64_test_rr code (X64_RAX) (X64_RAX)
-      x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
-      __nx_store_slot code dst (X64_RAX)
+    elif op == 24 && dst >= ar && dst < nl && skip_slot[dst] != 0 && idx + 1 < n_insns && is_target[idx + 1] == 0 && cv[pc + 4] == 27 && cv[pc + 5] == dst
+      # FUSED NOT + JZ -> `test areg, areg; jnz target`!
+      j_tgt = (cv[pc + 6] - start_pc) >> 2
+      areg = __nx_load_op code a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_test_rr code areg areg
+      disp = x64_jcc_rel32 code (X64_CC_NE) 0
+      vec_push fix_disp disp
+      vec_push fix_tgt j_tgt
+      pc += 4; idx += 1
+      pc_offs[idx] = bytes_len code
+    elif op == 23 || op == 24 || op == 25
+      # NEG / NOT / ABS
+      if const_seen[a] == const_gen
+        av = const_val[a]
+        uv = if op == 23 then (0 - av) else (if op == 24 then (if av == 0 then 1 else 0 end) else (if av < 0 then (0 - av) else av end) end) end
+        if fuse_ret != 0
+          x64_mov_ri code (X64_RAX) uv
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        else
+          dreg = reg_of_slot[eff_dst]
+          if skip_slot[eff_dst] != 0
+            x64_mov_ri code (X64_RAX) uv
+            cache_slot = eff_dst
+          elif dreg >= 0
+            x64_mov_ri code dreg uv
+          else
+            x64_mov_ri code (X64_RAX) uv
+            x64_store_i64 code (X64_RBP) slot_off[eff_dst] (X64_RAX)
+            cache_slot = eff_dst
+          end
+          const_seen[eff_dst] = const_gen
+          const_val[eff_dst] = uv
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
+      else
+        dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+        if op == 23
+          out_reg = if dreg >= 0 then dreg else X64_RAX end
+          __nx_load_into code out_reg a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          x64_neg_r code out_reg
+        elif op == 24
+          areg = __nx_load_op code a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          x64_test_rr code areg areg
+          x64_setcc code (X64_CC_E) (X64_RAX)
+          out_reg = if dreg >= 0 then dreg else X64_RAX end
+          x64_movzx_r8 code out_reg (X64_RAX)
+          if out_reg != (X64_RAX); cache_slot = -1; end
+        else
+          out_reg = X64_RAX
+          __nx_load_into code (X64_RAX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          x64_mov_rr code (X64_RCX) (X64_RAX)
+          x64_neg_r code (X64_RCX)
+          x64_test_rr code (X64_RAX) (X64_RAX)
+          x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
+        end
+        if fuse_ret != 0
+          if out_reg != (X64_RAX); x64_mov_rr code (X64_RAX) out_reg; end
+          rdisp = x64_jmp_rel32 code 0
+          vec_push ret_fix rdisp
+          cache_slot = -1
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        else
+          if out_reg == (X64_RAX)
+            cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+          else
+            if cache_slot == eff_dst; cache_slot = -1; end
+          end
+          const_seen[eff_dst] = 0
+          if fuse_mov != 0
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+        end
+      end
     elif op == 26
       disp = x64_jmp_rel32 code 0
       vec_push fix_disp disp
       vec_push fix_tgt ((a - start_pc) >> 2)
+      cache_slot = -1
+      const_gen += 1
     elif op == 27
-      __nx_load_slot code (X64_RAX) dst
-      x64_test_rr code (X64_RAX) (X64_RAX)
+      areg = __nx_load_op code dst (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_test_rr code areg areg
       disp = x64_jcc_rel32 code (X64_CC_E) 0
       vec_push fix_disp disp
       vec_push fix_tgt ((a - start_pc) >> 2)
@@ -15708,38 +16462,93 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
         arg_slots[dst] = a
       end
     elif op == 29
-      # Outgoing stack args (>= 6) placed at [rsp + (ai - 6)*8]
+      # Outgoing stack args (>= 6) via R10 (preserves RAX `cache_slot`!)
       if b > 6
         for ai in 6..b
-          __nx_load_slot code (X64_RAX) arg_slots[ai]
-          x64_store_i64 code (X64_RSP) ((ai - 6) << 3) (X64_RAX)
+          __nx_load_into code (X64_R10) arg_slots[ai] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          x64_store_i64 code (X64_RSP) ((ai - 6) << 3) (X64_R10)
         end
       end
       nreg = if b < 6 then b else 6 end
       for ai in 0..nreg
-        __nx_load_slot code (__nx_arg_reg ai) arg_slots[ai]
+        __nx_load_into code (__nx_arg_reg ai) arg_slots[ai] cache_slot const_seen const_val const_gen reg_of_slot slot_off
       end
       __nx_emit_call nx a
-      __nx_store_slot code dst (X64_RAX)
+      if fuse_ret != 0
+        rdisp = x64_jmp_rel32 code 0
+        vec_push ret_fix rdisp
+        cache_slot = -1
+        pc += 4; idx += 1
+        pc_offs[idx] = bytes_len code
+      else
+        cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+        const_seen[eff_dst] = 0
+        if fuse_mov != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        end
+      end
     elif op == 30
-      __nx_load_slot code (X64_RAX) dst
+      __nx_load_into code (X64_RAX) dst cache_slot const_seen const_val const_gen reg_of_slot slot_off
       rdisp = x64_jmp_rel32 code 0
       vec_push ret_fix rdisp
+      cache_slot = -1
+      const_gen += 1
     elif op == 31
-      x64_load_i64 code (X64_RAX) (X64_R15) (64 + (a << 3))
-      __nx_store_slot code dst (X64_RAX)
+      dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+      out_reg = if dreg >= 0 then dreg else X64_RAX end
+      x64_load_i64 code out_reg (X64_R15) (64 + (a << 3))
+      if fuse_ret != 0
+        rdisp = x64_jmp_rel32 code 0
+        vec_push ret_fix rdisp
+        cache_slot = -1
+        pc += 4; idx += 1
+        pc_offs[idx] = bytes_len code
+      else
+        if out_reg == (X64_RAX)
+          cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+        else
+          if cache_slot == eff_dst; cache_slot = -1; end
+        end
+        const_seen[eff_dst] = 0
+        if fuse_mov != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        end
+      end
     elif op == 32
-      __nx_load_slot code (X64_RAX) a
-      x64_store_i64 code (X64_R15) (64 + (dst << 3)) (X64_RAX)
+      areg = __nx_load_op code a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_store_i64 code (X64_R15) (64 + (dst << 3)) areg
     elif op == 33
-      __nx_load_slot code (X64_RDI) dst
+      __nx_load_into code (X64_RDI) dst cache_slot const_seen const_val const_gen reg_of_slot slot_off
       __nx_emit_call nx (-10)
-    elif op == 34
-      __nx_emit_data_addr nx (X64_RAX) sdoff[a]
-      __nx_store_slot code dst (X64_RAX)
+      cache_slot = -1
+    elif op == 34 || op == 46
+      doff = if op == 34 then sdoff[a] else cdoff[a] end
+      dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+      out_reg = if dreg >= 0 then dreg else X64_RAX end
+      __nx_emit_data_addr nx out_reg doff
+      if fuse_ret != 0
+        rdisp = x64_jmp_rel32 code 0
+        vec_push ret_fix rdisp
+        cache_slot = -1
+        pc += 4; idx += 1
+        pc_offs[idx] = bytes_len code
+      else
+        if out_reg == (X64_RAX)
+          cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+        else
+          if cache_slot == eff_dst; cache_slot = -1; end
+        end
+        const_seen[eff_dst] = 0
+        if fuse_mov != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        end
+      end
     elif op == 35
       # CONST_GET dst, cid=a, idx_slot=b
-      __nx_load_slot code (X64_RCX) b
+      __nx_load_into code (X64_RCX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
       x64_mov_ri32 code (X64_RAX) 0
       x64_cmp_ri32 code (X64_RCX) 0
       j_c0 = x64_jcc_rel32 code (X64_CC_L) 0
@@ -15753,100 +16562,151 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
       c_fin = bytes_len code
       x64_patch_rel32 code j_c0 c_fin
       x64_patch_rel32 code j_c1 c_fin
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 36
-      x64_mov_ri code (X64_RAX) clen[a]
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 37
-      # ARR_GET_I64
-      __nx_load_slot code (X64_R10) a
-      __nx_load_slot code (X64_RCX) b
-      x64_mov_ri32 code (X64_RAX) 0
-      x64_test_rr code (X64_R10) (X64_R10)
-      j0 = x64_jcc_rel32 code (X64_CC_E) 0
-      x64_shl_imm code (X64_RCX) 3
-      x64_add_rr code (X64_R10) (X64_RCX)
-      x64_load_i64 code (X64_RAX) (X64_R10) 0
-      x64_patch_rel32 code j0 (bytes_len code)
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 38
-      # ARR_SET_I64
-      __nx_load_slot code (X64_R10) dst
-      __nx_load_slot code (X64_RCX) a
-      __nx_load_slot code (X64_R11) b
-      x64_test_rr code (X64_R10) (X64_R10)
-      j0 = x64_jcc_rel32 code (X64_CC_E) 0
-      x64_shl_imm code (X64_RCX) 3
-      x64_add_rr code (X64_R10) (X64_RCX)
-      x64_store_i64 code (X64_R10) 0 (X64_R11)
-      x64_patch_rel32 code j0 (bytes_len code)
-    elif op == 39
-      # ARR_GET_U8
-      __nx_load_slot code (X64_R10) a
-      __nx_load_slot code (X64_RCX) b
-      x64_mov_ri32 code (X64_RAX) 0
-      x64_test_rr code (X64_R10) (X64_R10)
-      j0 = x64_jcc_rel32 code (X64_CC_E) 0
-      x64_add_rr code (X64_R10) (X64_RCX)
-      x64_load_u8 code (X64_RAX) (X64_R10) 0
-      x64_patch_rel32 code j0 (bytes_len code)
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 40
-      # ARR_SET_U8
-      __nx_load_slot code (X64_R10) dst
-      __nx_load_slot code (X64_RCX) a
-      __nx_load_slot code (X64_R11) b
-      x64_test_rr code (X64_R10) (X64_R10)
-      j0 = x64_jcc_rel32 code (X64_CC_E) 0
-      x64_add_rr code (X64_R10) (X64_RCX)
-      x64_store_u8 code (X64_R10) 0 (X64_R11)
-      x64_patch_rel32 code j0 (bytes_len code)
-    elif op == 41
-      # ARR_GET_I32
-      __nx_load_slot code (X64_R10) a
-      __nx_load_slot code (X64_RCX) b
-      x64_mov_ri32 code (X64_RAX) 0
-      x64_test_rr code (X64_R10) (X64_R10)
-      j0 = x64_jcc_rel32 code (X64_CC_E) 0
-      x64_shl_imm code (X64_RCX) 2
-      x64_add_rr code (X64_R10) (X64_RCX)
-      x64_load_i32 code (X64_RAX) (X64_R10) 0
-      x64_patch_rel32 code j0 (bytes_len code)
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 42
-      # ARR_SET_I32
-      __nx_load_slot code (X64_R10) dst
-      __nx_load_slot code (X64_RCX) a
-      __nx_load_slot code (X64_R11) b
-      x64_test_rr code (X64_R10) (X64_R10)
-      j0 = x64_jcc_rel32 code (X64_CC_E) 0
-      x64_shl_imm code (X64_RCX) 2
-      x64_add_rr code (X64_R10) (X64_RCX)
-      x64_store_i32 code (X64_R10) 0 (X64_R11)
-      x64_patch_rel32 code j0 (bytes_len code)
+      if fuse_ret != 0
+        rdisp = x64_jmp_rel32 code 0
+        vec_push ret_fix rdisp
+        cache_slot = -1
+        pc += 4; idx += 1
+        pc_offs[idx] = bytes_len code
+      else
+        cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+        const_seen[eff_dst] = 0
+        if fuse_mov != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        end
+      end
+    elif op == 37 || op == 39 || op == 41
+      # ARR_GET_{I64,U8,I32}: fold constant i32 index directly into `[base + disp]`!
+      sh = if op == 37 then 3 else (if op == 41 then 2 else 0 end) end
+      dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+      if const_seen[b] == const_gen && const_val[b] >= (-268435456) && const_val[b] <= 268435455
+        disp = const_val[b] << sh
+        pr = __nx_load_op code a (X64_R10) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        out_reg = if dreg >= 0 then dreg else X64_RAX end
+        if out_reg != pr
+          x64_mov_ri32 code out_reg 0
+        end
+        x64_test_rr code pr pr
+        j0 = x64_jcc_rel32 code (X64_CC_E) 0
+        if op == 37; x64_load_i64 code out_reg pr disp; end
+        if op == 39; x64_load_u8 code out_reg pr disp; end
+        if op == 41; x64_load_i32 code out_reg pr disp; end
+        x64_patch_rel32 code j0 (bytes_len code)
+      else
+        __nx_load_into code (X64_RCX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        __nx_load_into code (X64_R10) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        out_reg = if dreg >= 0 then dreg else X64_RAX end
+        x64_mov_ri32 code out_reg 0
+        x64_test_rr code (X64_R10) (X64_R10)
+        j0 = x64_jcc_rel32 code (X64_CC_E) 0
+        if sh != 0; x64_shl_imm code (X64_RCX) sh; end
+        x64_add_rr code (X64_R10) (X64_RCX)
+        if op == 37; x64_load_i64 code out_reg (X64_R10) 0; end
+        if op == 39; x64_load_u8 code out_reg (X64_R10) 0; end
+        if op == 41; x64_load_i32 code out_reg (X64_R10) 0; end
+        x64_patch_rel32 code j0 (bytes_len code)
+      end
+      if fuse_ret != 0
+        if out_reg != (X64_RAX); x64_mov_rr code (X64_RAX) out_reg; end
+        rdisp = x64_jmp_rel32 code 0
+        vec_push ret_fix rdisp
+        cache_slot = -1
+        pc += 4; idx += 1
+        pc_offs[idx] = bytes_len code
+      else
+        if out_reg == (X64_RAX)
+          cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+        else
+          if cache_slot == eff_dst; cache_slot = -1; end
+        end
+        const_seen[eff_dst] = 0
+        if fuse_mov != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        end
+      end
+    elif op == 38 || op == 40 || op == 42
+      # ARR_SET_{I64,U8,I32}: fold constant i32 index directly into `[base + disp]`!
+      sh = if op == 38 then 3 else (if op == 42 then 2 else 0 end) end
+      if const_seen[a] == const_gen && const_val[a] >= (-268435456) && const_val[a] <= 268435455
+        disp = const_val[a] << sh
+        pr = __nx_load_op code dst (X64_R10) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        vr = __nx_load_op code b (X64_R11) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        x64_test_rr code pr pr
+        j0 = x64_jcc_rel32 code (X64_CC_E) 0
+        if op == 38; x64_store_i64 code pr disp vr; end
+        if op == 40; x64_store_u8 code pr disp vr; end
+        if op == 42; x64_store_i32 code pr disp vr; end
+        x64_patch_rel32 code j0 (bytes_len code)
+      else
+        __nx_load_into code (X64_R10) dst cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        __nx_load_into code (X64_RCX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        vr = __nx_load_op code b (X64_R11) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        x64_test_rr code (X64_R10) (X64_R10)
+        j0 = x64_jcc_rel32 code (X64_CC_E) 0
+        if sh != 0; x64_shl_imm code (X64_RCX) sh; end
+        x64_add_rr code (X64_R10) (X64_RCX)
+        if op == 38; x64_store_i64 code (X64_R10) 0 vr; end
+        if op == 40; x64_store_u8 code (X64_R10) 0 vr; end
+        if op == 42; x64_store_i32 code (X64_R10) 0 vr; end
+        x64_patch_rel32 code j0 (bytes_len code)
+      end
     elif op == 43
-      # FIELD_GET dst, ptr_slot=a, byte_off=b
-      __nx_load_slot code (X64_R10) a
-      x64_mov_ri32 code (X64_RAX) 0
-      x64_test_rr code (X64_R10) (X64_R10)
+      # FIELD_GET dst, ptr_slot=a, byte_off=b — direct `[pr + b]` into `dreg`!
+      dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+      pr = __nx_load_op code a (X64_R10) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      out_reg = if dreg >= 0 then dreg else X64_RAX end
+      if out_reg != pr
+        x64_mov_ri32 code out_reg 0
+      end
+      x64_test_rr code pr pr
       j0 = x64_jcc_rel32 code (X64_CC_E) 0
-      x64_load_i64 code (X64_RAX) (X64_R10) b
+      x64_load_i64 code out_reg pr b
       x64_patch_rel32 code j0 (bytes_len code)
-      __nx_store_slot code dst (X64_RAX)
+      if fuse_ret != 0
+        if out_reg != (X64_RAX); x64_mov_rr code (X64_RAX) out_reg; end
+        rdisp = x64_jmp_rel32 code 0
+        vec_push ret_fix rdisp
+        cache_slot = -1
+        pc += 4; idx += 1
+        pc_offs[idx] = bytes_len code
+      else
+        if out_reg == (X64_RAX)
+          cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+        else
+          if cache_slot == eff_dst; cache_slot = -1; end
+        end
+        const_seen[eff_dst] = 0
+        if fuse_mov != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        end
+      end
     elif op == 44
       # FIELD_SET ptr_slot=dst, byte_off=a, val_slot=b
-      __nx_load_slot code (X64_R10) dst
-      __nx_load_slot code (X64_RCX) b
-      x64_test_rr code (X64_R10) (X64_R10)
+      pr = __nx_load_op code dst (X64_R10) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      vr = __nx_load_op code b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_test_rr code pr pr
       j0 = x64_jcc_rel32 code (X64_CC_E) 0
-      x64_store_i64 code (X64_R10) a (X64_RCX)
+      x64_store_i64 code pr a vr
       x64_patch_rel32 code j0 (bytes_len code)
     elif op == 45
-      __nx_emit_builtin nx a b arg_slots
-      __nx_store_slot code dst (X64_RAX)
-    elif op == 46
-      __nx_emit_data_addr nx (X64_RAX) cdoff[a]
-      __nx_store_slot code dst (X64_RAX)
+      __nx_emit_builtin nx a b arg_slots cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if fuse_ret != 0
+        rdisp = x64_jmp_rel32 code 0
+        vec_push ret_fix rdisp
+        cache_slot = -1
+        pc += 4; idx += 1
+        pc_offs[idx] = bytes_len code
+      else
+        cache_slot = __nx_store_res code eff_dst (X64_RAX) skip_slot reg_of_slot slot_off
+        const_seen[eff_dst] = 0
+        if fuse_mov != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+        end
+      end
     end
 
     pc += 4
@@ -15854,10 +16714,19 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
   end
   pc_offs[n_insns] = bytes_len code
 
-  # Fallthrough return 0 + shared System V AMD64 epilogue
+  # Fallthrough return 0 + shared System V AMD64 epilogue restoring callee-saved regs
   x64_mov_ri32 code (X64_RAX) 0
   epilogue_off = bytes_len code
-  x64_epilogue code frame
+  if sub_bytes > 0
+    x64_add_ri32 code (X64_RSP) sub_bytes
+  end
+  ki = k_saved
+  while ki > 0
+    ki -= 1
+    x64_pop_r code (__nx_cs_reg ki)
+  end
+  x64_pop_r code (X64_RBP)
+  x64_ret code
 
   # Backpatch all intra-function JMP/Jcc and RET displacements
   nfix = vec_len fix_disp
@@ -17535,7 +18404,1782 @@ io __nw_emit_runtime (nw:__UWasm)
   wasm_unreachable c
   wasm_mod_add_func wm t4 0 c
 
-  return 45
+  return __nw_emit_runtime_map nw
+
+# Emits pure-WASM FNV-1a open-addressed `UltraMap` + `mem_cmp_ci` runtime helpers (indices 45..68).
+# UMap header (48B): [0=ent, 8=elen, 16=ecap, 24=bkt, 32=bcap, 40=bused]
+# UMapEnt (64B, stride << 6): [0=key, 8=klen, 16=val, 24=vlen, 32=ival, 40=hash, 48=is_int, 56=pad]
+io __nw_emit_runtime_map (nw:__UWasm)
+  wm:WasmMod = nw.wm
+  t0 = __nw_type_for_arity nw 0
+  t1 = __nw_type_for_arity nw 1
+  t2 = __nw_type_for_arity nw 2
+  t3 = __nw_type_for_arity nw 3
+  t4 = __nw_type_for_arity nw 4
+  t5 = __nw_type_for_arity nw 5
+
+  # 45: __mhash / mem_hash(p, l) -> FNV-1a 64-bit hash
+  # locals: 2=h(i64), 3=base(i32), 4=n(i32), 5=i(i32)
+  c = bytes_new 160
+  wasm_i64_const c (-3750763034362895579)
+  wasm_local_set c 2
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 1
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 3
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 4
+  wasm_i32_const c 0
+  wasm_local_set c 5
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_local_get c 4
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 2
+  wasm_local_get c 3
+  wasm_local_get c 5
+  wasm_i32_add c
+  wasm_i64_load8_u c 0 0
+  wasm_i64_xor c
+  wasm_i64_const c 1099511628211
+  wasm_i64_mul c
+  wasm_local_set c 2
+  wasm_local_get c 5
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 5
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 2
+  wasm_mod_add_func wm t2 (__nw_locals 1 3) c
+
+  # 46: __mrehash(m, nc) -> 0
+  # locals: 2=nb(i64), 3=mask(i64), 4=elen(i64), 5=ent(i64), 6=i(i64), 7=p(i64)
+  c = bytes_new 256
+  wasm_local_get c 1
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_call c 0
+  wasm_local_set c 2
+  wasm_local_get c 1
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 3
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_set c 4
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_set c 5
+  wasm_i64_const c 0
+  wasm_local_set c 6
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 4
+  wasm_i64_ge_s c
+  wasm_br_if c 1
+  wasm_local_get c 5
+  wasm_local_get c 6
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 40
+  wasm_local_get c 3
+  wasm_i64_and c
+  wasm_local_set c 7
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_local_get c 7
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_i64_eqz c
+  wasm_br_if c 1
+  wasm_local_get c 7
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_get c 3
+  wasm_i64_and c
+  wasm_local_set c 7
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 2
+  wasm_local_get c 7
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 6
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_store c 3 0
+  wasm_local_get c 6
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_set c 6
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 2
+  wasm_i64_store c 3 24
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 1
+  wasm_i64_store c 3 32
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 4
+  wasm_i64_store c 3 40
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 (__nw_locals 6 0) c
+
+  # 47: __mfind(m, kp, kl, h) -> idx or -1
+  # locals: 4=bcap(i64), 5=mask(i64), 6=bkt(i64), 7=ent(i64), 8=p(i64), 9=b(i64), 10=ep(i64)
+  c = bytes_new 320
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_local_tee c 4
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_i64_const c 0
+  wasm_local_set c 2
+  wasm_end c
+  wasm_local_get c 4
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 5
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 24
+  wasm_local_set c 6
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_set c 7
+  wasm_local_get c 3
+  wasm_local_get c 5
+  wasm_i64_and c
+  wasm_local_set c 8
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 8
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_tee c 9
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 9
+  wasm_i64_const c (-1)
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 7
+  wasm_local_get c 9
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 40
+  wasm_local_get c 3
+  wasm_i64_eq c
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_get c 2
+  wasm_i64_eq c
+  wasm_i32_and c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 9
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 4
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 9
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_return c
+  wasm_end c
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 8
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_get c 5
+  wasm_i64_and c
+  wasm_local_set c 8
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c (-1)
+  wasm_mod_add_func wm t4 (__nw_locals 7 0) c
+
+  # 48: __mupsert(m, kp, kl) -> UMapEnt*
+  # locals: 3=h, 4=mask, 5=bkt, 6=ent, 7=p, 8=tp, 9=b, 10=ep, 11=elen, 12=ecap, 13=nc, 14=ne, 15=kd
+  c = bytes_new 640
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_i64_const c 0
+  wasm_local_set c 2
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 40
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_const c 10
+  wasm_i64_mul c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_i64_const c 7
+  wasm_i64_mul c
+  wasm_i64_ge_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_local_tee c 13
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 32
+  wasm_else c
+  wasm_local_get c 13
+  wasm_i64_const c 1
+  wasm_i64_shl c
+  wasm_end c
+  wasm_local_set c 13
+  wasm_local_get c 0
+  wasm_local_get c 13
+  wasm_call c 46
+  wasm_drop c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 45
+  wasm_local_set c 3
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 4
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 24
+  wasm_local_set c 5
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_set c 6
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_i64_and c
+  wasm_local_set c 7
+  wasm_i64_const c (-1)
+  wasm_local_set c 8
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_local_get c 7
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_tee c 9
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_set c 11
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 16
+  wasm_local_set c 12
+  wasm_local_get c 11
+  wasm_local_get c 12
+  wasm_i64_ge_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 12
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 16
+  wasm_else c
+  wasm_local_get c 12
+  wasm_i64_const c 1
+  wasm_i64_shl c
+  wasm_end c
+  wasm_local_tee c 13
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_call c 0
+  wasm_local_set c 14
+  wasm_local_get c 11
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 14
+  wasm_local_get c 6
+  wasm_local_get c 11
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_call c 2
+  wasm_drop c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 14
+  wasm_i64_store c 3 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 13
+  wasm_i64_store c 3 16
+  wasm_local_get c 14
+  wasm_local_set c 6
+  wasm_end c
+  wasm_local_get c 6
+  wasm_local_get c 11
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_set c 10
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 2
+  wasm_else c
+  wasm_i64_const c 1
+  wasm_end c
+  wasm_call c 0
+  wasm_local_set c 15
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 15
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 2
+  wasm_drop c
+  wasm_end c
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 15
+  wasm_i64_store c 3 0
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 2
+  wasm_i64_store c 3 8
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 16
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 24
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 32
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 3
+  wasm_i64_store c 3 40
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 48
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 11
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_store c 3 8
+  wasm_local_get c 8
+  wasm_i64_const c (-1)
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_local_get c 8
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 11
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_store c 3 0
+  wasm_else c
+  wasm_local_get c 5
+  wasm_local_get c 7
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 11
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_store c 3 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 40
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_store c 3 40
+  wasm_end c
+  wasm_local_get c 10
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 9
+  wasm_i64_const c (-1)
+  wasm_i64_eq c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 8
+  wasm_i64_const c (-1)
+  wasm_i64_eq c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 7
+  wasm_local_set c 8
+  wasm_end c
+  wasm_else c
+  wasm_local_get c 6
+  wasm_local_get c 9
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 40
+  wasm_local_get c 3
+  wasm_i64_eq c
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_get c 2
+  wasm_i64_eq c
+  wasm_i32_and c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 10
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 4
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 10
+  wasm_return c
+  wasm_end c
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 7
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_get c 4
+  wasm_i64_and c
+  wasm_local_set c 7
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t3 (__nw_locals 13 0) c
+
+  # 49: map_new() -> m
+  # locals: 0=m(i64)
+  c = bytes_new 48
+  wasm_i64_const c 48
+  wasm_call c 0
+  wasm_local_tee c 0
+  wasm_i64_const c 32
+  wasm_call c 46
+  wasm_drop c
+  wasm_local_get c 0
+  wasm_mod_add_func wm t0 (__nw_locals 1 0) c
+
+  # 50: map_set(m, kp, kl, vp, vl) -> 0
+  # locals: 5=ep(i64), 6=vd(i64)
+  c = bytes_new 160
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 3
+  wasm_i64_eqz c
+  wasm_local_get c 4
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 3
+  wasm_i64_const c 0
+  wasm_local_set c 4
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 48
+  wasm_local_set c 5
+  wasm_local_get c 4
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 4
+  wasm_else c
+  wasm_i64_const c 1
+  wasm_end c
+  wasm_call c 0
+  wasm_local_set c 6
+  wasm_local_get c 4
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_call c 2
+  wasm_drop c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 6
+  wasm_i64_store c 3 16
+  wasm_local_get c 5
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 4
+  wasm_i64_store c 3 24
+  wasm_local_get c 5
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 48
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t5 (__nw_locals 2 0) c
+
+  # 51: map_set_i64(m, kp, kl, val) -> 0
+  # locals: 4=ep(i64)
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 48
+  wasm_local_set c 4
+  wasm_local_get c 4
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 3
+  wasm_i64_store c 3 32
+  wasm_local_get c 4
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 1
+  wasm_i64_store c 3 48
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t4 (__nw_locals 1 0) c
+
+  # 52: map_get_ptr(m, kp, kl) -> val_ptr or 0
+  # locals: 3=idx(i64), 4=ep(i64)
+  c = bytes_new 128
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_i64_const c 0
+  wasm_local_set c 2
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 45
+  wasm_call c 47
+  wasm_local_tee c 3
+  wasm_i64_const c 0
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 3
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 4
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 4
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 16
+  wasm_mod_add_func wm t3 (__nw_locals 2 0) c
+
+  # 53: map_get_len(m, kp, kl) -> vlen or -1
+  # locals: 3=idx(i64), 4=ep(i64)
+  c = bytes_new 128
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_i64_const c 0
+  wasm_local_set c 2
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 45
+  wasm_call c 47
+  wasm_local_tee c 3
+  wasm_i64_const c 0
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 3
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 4
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 4
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 24
+  wasm_mod_add_func wm t3 (__nw_locals 2 0) c
+
+  # 54: map_get_i64(m, kp, kl, def) -> ival or def
+  # locals: 4=idx(i64), 5=ep(i64)
+  c = bytes_new 128
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_i64_const c 0
+  wasm_local_set c 2
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 45
+  wasm_call c 47
+  wasm_local_tee c 4
+  wasm_i64_const c 0
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 4
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 5
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_mod_add_func wm t4 (__nw_locals 2 0) c
+
+  # 55: map_add_i64(m, kp, kl, delta) -> new ival
+  # locals: 4=ep(i64), 5=nv(i64)
+  c = bytes_new 112
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 48
+  wasm_local_tee c 4
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_local_set c 5
+  wasm_local_get c 4
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 1
+  wasm_i64_store c 3 48
+  wasm_else c
+  wasm_local_get c 4
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_local_get c 3
+  wasm_i64_add c
+  wasm_local_set c 5
+  wasm_end c
+  wasm_local_get c 4
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 5
+  wasm_i64_store c 3 32
+  wasm_local_get c 5
+  wasm_mod_add_func wm t4 (__nw_locals 2 0) c
+
+  # 56: map_has(m, kp, kl) -> 1 or 0
+  c = bytes_new 96
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_i64_const c 0
+  wasm_local_set c 2
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 45
+  wasm_call c 47
+  wasm_i64_const c 0
+  wasm_i64_ge_s c
+  wasm_i64_extend_i32_u c
+  wasm_mod_add_func wm t3 0 c
+
+  # 57: map_del(m, kp, kl) -> 1 or 0
+  # locals: 3=h, 4=bcap, 5=mask, 6=bkt, 7=ent, 8=p, 9=b, 10=ep, 11=idx, 12=last, 13=mp
+  c = bytes_new 384
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_local_tee c 4
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_i64_const c 0
+  wasm_local_set c 2
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 45
+  wasm_local_set c 3
+  wasm_local_get c 4
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 5
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 24
+  wasm_local_set c 6
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_set c 7
+  wasm_local_get c 3
+  wasm_local_get c 5
+  wasm_i64_and c
+  wasm_local_set c 8
+  wasm_i64_const c (-1)
+  wasm_local_set c 11
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 8
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_tee c 9
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 9
+  wasm_i64_const c (-1)
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 7
+  wasm_local_get c 9
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 40
+  wasm_local_get c 3
+  wasm_i64_eq c
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_get c 2
+  wasm_i64_eq c
+  wasm_i32_and c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 9
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 11
+  wasm_local_get c 6
+  wasm_local_get c 8
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c (-1)
+  wasm_i64_store c 3 0
+  wasm_br c 4
+  wasm_end c
+  wasm_local_get c 10
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 4
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 9
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 11
+  wasm_local_get c 6
+  wasm_local_get c 8
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c (-1)
+  wasm_i64_store c 3 0
+  wasm_br c 4
+  wasm_end c
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 8
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_get c 5
+  wasm_i64_and c
+  wasm_local_set c 8
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 12
+  wasm_local_get c 11
+  wasm_local_get c 12
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 7
+  wasm_local_get c 11
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_get c 7
+  wasm_local_get c 12
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i64_const c 64
+  wasm_call c 2
+  wasm_drop c
+  wasm_local_get c 7
+  wasm_local_get c 11
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 40
+  wasm_local_get c 5
+  wasm_i64_and c
+  wasm_local_set c 13
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 13
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 12
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_eq c
+  wasm_br_if c 1
+  wasm_local_get c 13
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_get c 5
+  wasm_i64_and c
+  wasm_local_set c 13
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 6
+  wasm_local_get c 13
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 11
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_store c 3 0
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 12
+  wasm_i64_store c 3 8
+  wasm_i64_const c 1
+  wasm_mod_add_func wm t3 (__nw_locals 11 0) c
+
+  # 58: map_clear(m) -> 0
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 8
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 40
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 24
+  wasm_i64_const c 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_call c 3
+  wasm_drop c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t1 0 c
+
+  # 59: map_len(m) -> elen
+  c = bytes_new 40
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 0
+  wasm_else c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_end c
+  wasm_mod_add_func wm t1 0 c
+
+  # 60: map_key_ptr(m, i) -> key ptr or 0
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_mod_add_func wm t2 0 c
+
+  # 61: map_key_len(m, i) -> klen or -1
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_else c
+  wasm_i64_const c (-1)
+  wasm_end c
+  wasm_mod_add_func wm t2 0 c
+
+  # 62: map_val_i64(m, i) -> ival or 0
+  # locals: 2=ep(i64)
+  c = bytes_new 96
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 2
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_return c
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 (__nw_locals 1 0) c
+
+  # 63: map_val_ptr(m, i) -> val ptr or 0
+  # locals: 2=ep(i64)
+  c = bytes_new 96
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 2
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 16
+  wasm_return c
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 (__nw_locals 1 0) c
+
+  # 64: map_val_len(m, i) -> vlen or -1
+  # locals: 2=ep(i64)
+  c = bytes_new 96
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_tee c 2
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 24
+  wasm_return c
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c (-1)
+  wasm_mod_add_func wm t2 (__nw_locals 1 0) c
+
+  # 65: __mcmp_ent(ea, eb, mode) -> -1 / 0 / 1
+  # locals: 3=vx(i64), 4=vy(i64), 5=r(i64)
+  c = bytes_new 192
+  wasm_local_get c 2
+  wasm_i64_const c 2
+  wasm_i64_ge_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_local_set c 3
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 48
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_local_set c 4
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_i64_lt_s c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c (-1)
+  wasm_else c
+  wasm_i64_const c 1
+  wasm_end c
+  wasm_local_set c 5
+  wasm_local_get c 2
+  wasm_i64_const c 3
+  wasm_i64_eq c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_get c 5
+  wasm_i64_sub c
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_return c
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_call c 5
+  wasm_local_set c 5
+  wasm_local_get c 2
+  wasm_i64_const c 1
+  wasm_i64_eq c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_get c 5
+  wasm_i64_sub c
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_mod_add_func wm t3 (__nw_locals 3 0) c
+
+  # 66: __msift(ent, root, end, mode) -> 0 (max-heap sift-down with 64B entry swap)
+  # locals: 4=child(i64), 5=sw(i64), 6=ea(i64), 7=eb(i64), 8=tmp(i64), 9=wi(i32)
+  c = bytes_new 320
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 1
+  wasm_i64_const c 1
+  wasm_i64_shl c
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_tee c 4
+  wasm_local_get c 2
+  wasm_i64_ge_s c
+  wasm_br_if c 1
+  wasm_local_get c 1
+  wasm_local_set c 5
+  wasm_local_get c 0
+  wasm_local_get c 5
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_get c 0
+  wasm_local_get c 4
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_get c 3
+  wasm_call c 65
+  wasm_i64_const c 0
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 4
+  wasm_local_set c 5
+  wasm_end c
+  wasm_local_get c 4
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_get c 2
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_local_get c 5
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_get c 0
+  wasm_local_get c 4
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_get c 3
+  wasm_call c 65
+  wasm_i64_const c 0
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 4
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_set c 5
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_local_get c 1
+  wasm_i64_eq c
+  wasm_br_if c 1
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_set c 6
+  wasm_local_get c 0
+  wasm_local_get c 5
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_set c 7
+  wasm_i32_const c 0
+  wasm_local_set c 9
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 9
+  wasm_i32_const c 64
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 6
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 9
+  wasm_i32_add c
+  wasm_i64_load c 3 0
+  wasm_local_set c 8
+  wasm_local_get c 6
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 9
+  wasm_i32_add c
+  wasm_local_get c 7
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 9
+  wasm_i32_add c
+  wasm_i64_load c 3 0
+  wasm_i64_store c 3 0
+  wasm_local_get c 7
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 9
+  wasm_i32_add c
+  wasm_local_get c 8
+  wasm_i64_store c 3 0
+  wasm_local_get c 9
+  wasm_i32_const c 8
+  wasm_i32_add c
+  wasm_local_set c 9
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_local_set c 1
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t4 (__nw_locals 5 1) c
+
+  # 67: map_sort(m, mode) -> 0 (in-place O(n log n) heapsort + rehash)
+  # locals: 2=elen, 3=ent, 4=i, 5=ea, 6=eb, 7=tmp, 8=wi(i32)
+  c = bytes_new 288
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_tee c 2
+  wasm_i64_const c 1
+  wasm_i64_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_set c 3
+  wasm_local_get c 2
+  wasm_i64_const c 1
+  wasm_i64_shr_s c
+  wasm_local_set c 4
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 4
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_br_if c 1
+  wasm_local_get c 4
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 4
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_local_get c 2
+  wasm_local_get c 1
+  wasm_call c 66
+  wasm_drop c
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 2
+  wasm_local_set c 4
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 4
+  wasm_i64_const c 1
+  wasm_i64_le_s c
+  wasm_br_if c 1
+  wasm_local_get c 4
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 4
+  wasm_local_get c 3
+  wasm_local_set c 5
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_i64_const c 6
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_local_set c 6
+  wasm_i32_const c 0
+  wasm_local_set c 8
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 8
+  wasm_i32_const c 64
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 5
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 8
+  wasm_i32_add c
+  wasm_i64_load c 3 0
+  wasm_local_set c 7
+  wasm_local_get c 5
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 8
+  wasm_i32_add c
+  wasm_local_get c 6
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 8
+  wasm_i32_add c
+  wasm_i64_load c 3 0
+  wasm_i64_store c 3 0
+  wasm_local_get c 6
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 8
+  wasm_i32_add c
+  wasm_local_get c 7
+  wasm_i64_store c 3 0
+  wasm_local_get c 8
+  wasm_i32_const c 8
+  wasm_i32_add c
+  wasm_local_set c 8
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 3
+  wasm_i64_const c 0
+  wasm_local_get c 4
+  wasm_local_get c 1
+  wasm_call c 66
+  wasm_drop c
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 32
+  wasm_call c 46
+  wasm_drop c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 (__nw_locals 6 1) c
+
+  # 68: mem_cmp_ci(a, al, b, bl) -> -1 / 0 / 1 (ASCII case-insensitive)
+  # locals: 4=la(i64), 5=lb(i64), 6=m(i32), 7=i(i32), 8=ca(i32), 9=cb(i32)
+  c = bytes_new 320
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_local_get c 1
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_i32_and c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 1
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_local_set c 4
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_local_get c 3
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_i32_and c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 3
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_local_set c 5
+  wasm_local_get c 4
+  wasm_local_get c 5
+  wasm_local_get c 4
+  wasm_local_get c 5
+  wasm_i64_lt_s c
+  wasm_select c
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 6
+  wasm_i32_const c 0
+  wasm_local_set c 7
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 7
+  wasm_local_get c 6
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 7
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_tee c 8
+  wasm_i32_const c 65
+  wasm_i32_ge_s c
+  wasm_local_get c 8
+  wasm_i32_const c 90
+  wasm_i32_le_s c
+  wasm_i32_and c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 8
+  wasm_i32_const c 32
+  wasm_i32_add c
+  wasm_local_set c 8
+  wasm_end c
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 7
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_tee c 9
+  wasm_i32_const c 65
+  wasm_i32_ge_s c
+  wasm_local_get c 9
+  wasm_i32_const c 90
+  wasm_i32_le_s c
+  wasm_i32_and c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 9
+  wasm_i32_const c 32
+  wasm_i32_add c
+  wasm_local_set c 9
+  wasm_end c
+  wasm_local_get c 8
+  wasm_local_get c 9
+  wasm_i32_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 8
+  wasm_local_get c 9
+  wasm_i32_gt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 1
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 7
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 7
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 4
+  wasm_local_get c 5
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 4
+  wasm_local_get c 5
+  wasm_i64_gt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 1
+  wasm_return c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t4 (__nw_locals 2 4) c
+
+  return 69
 
 io __nw_builtin_rt (bid)
   if bid == 1; return 10; end
@@ -17556,6 +20200,17 @@ io __nw_builtin_rt (bid)
   if bid == 16; return 28; end
   if bid == 17; return 29; end
   if bid == 18; return 30; end
+  if bid == 20; return 49; end
+  if bid == 21; return 50; end
+  if bid == 22; return 51; end
+  if bid == 23; return 52; end
+  if bid == 24; return 53; end
+  if bid == 25; return 54; end
+  if bid == 26; return 55; end
+  if bid == 27; return 56; end
+  if bid == 28; return 57; end
+  if bid == 29; return 58; end
+  if bid == 30; return 59; end
   if bid == 31; return 31; end
   if bid == 32; return 32; end
   if bid == 33; return 33; end
@@ -17578,20 +20233,34 @@ io __nw_builtin_rt (bid)
   if bid == 60; return 43; end
   if bid == 61; return 8; end
   if bid == 63; return 44; end
+  if bid == 69; return 68; end
   if bid == 70; return 21; end
   if bid == 71; return 9; end
   if bid == 73; return 18; end
+  if bid == 79; return 67; end
+  if bid == 80; return 60; end
+  if bid == 81; return 61; end
+  if bid == 82; return 62; end
+  if bid == 83; return 45; end
   if bid == 86; return 7; end
+  if bid == 87; return 63; end
+  if bid == 88; return 64; end
   return -1
 
 io __nw_rt_arity (rt_id)
-  if rt_id == 0 || rt_id == 9 || rt_id == 10 || rt_id == 11 || rt_id == 12 || rt_id == 20 || rt_id == 22 || rt_id == 23 || rt_id == 24 || rt_id == 28 || rt_id == 29
+  if rt_id == 49
+    return 0
+  end
+  if rt_id == 50
+    return 5
+  end
+  if rt_id == 0 || rt_id == 9 || rt_id == 10 || rt_id == 11 || rt_id == 12 || rt_id == 20 || rt_id == 22 || rt_id == 23 || rt_id == 24 || rt_id == 28 || rt_id == 29 || rt_id == 58 || rt_id == 59
     return 1
   end
-  if rt_id == 1 || rt_id == 13 || rt_id == 15 || rt_id == 17 || rt_id == 19 || rt_id == 21 || rt_id == 25 || rt_id == 27 || rt_id == 30 || rt_id == 31 || rt_id == 32 || rt_id == 33 || rt_id == 37 || rt_id == 38 || rt_id == 39 || rt_id == 43
+  if rt_id == 1 || rt_id == 13 || rt_id == 15 || rt_id == 17 || rt_id == 19 || rt_id == 21 || rt_id == 25 || rt_id == 27 || rt_id == 30 || rt_id == 31 || rt_id == 32 || rt_id == 33 || rt_id == 37 || rt_id == 38 || rt_id == 39 || rt_id == 43 || rt_id == 45 || rt_id == 46 || rt_id == 60 || rt_id == 61 || rt_id == 62 || rt_id == 63 || rt_id == 64 || rt_id == 67
     return 2
   end
-  if rt_id == 2 || rt_id == 3 || rt_id == 4 || rt_id == 6 || rt_id == 14 || rt_id == 16 || rt_id == 18 || rt_id == 26 || rt_id == 34 || rt_id == 35 || rt_id == 36 || rt_id == 40 || rt_id == 41 || rt_id == 42
+  if rt_id == 2 || rt_id == 3 || rt_id == 4 || rt_id == 6 || rt_id == 14 || rt_id == 16 || rt_id == 18 || rt_id == 26 || rt_id == 34 || rt_id == 35 || rt_id == 36 || rt_id == 40 || rt_id == 41 || rt_id == 42 || rt_id == 48 || rt_id == 52 || rt_id == 53 || rt_id == 56 || rt_id == 57 || rt_id == 65
     return 3
   end
   return 4
@@ -18200,14 +20869,14 @@ io ultra_emit_native_wasm (u:UltraEnv)
   end
   nw.heap_start = heap_start
 
-  # 2. Configure linear memory (16 pages = 1 MiB initial, 256 pages = 16 MiB max),
+  # 2. Configure linear memory (16 pages = 1 MiB initial, 2048 pages = 128 MiB max),
   #    mutable `$hp` global 0, `"memory"` export, and active DATA segment.
   min_pages = 16
   need_pages = (heap_start >> 16) + 2
   if need_pages > min_pages
     min_pages = need_pages
   end
-  max_pages = if min_pages > 256 then min_pages else 256 end
+  max_pages = if min_pages > 2048 then min_pages else 2048 end
   wasm_mod_set_memory wm min_pages max_pages
   wasm_mod_export_memory wm
   wasm_mod_add_global_i32 wm 1 heap_start
@@ -18258,7 +20927,27 @@ io ultra_emit_native_wasm (u:UltraEnv)
   __nw_export_rt_if_free wm exported "mem_eq" 6 4
   __nw_export_rt_if_free wm exported "mem_copy" 8 2
   __nw_export_rt_if_free wm exported "mem_set" 7 3
+  __nw_export_rt_if_free wm exported "mem_cmp_ci" 10 68
+  __nw_export_rt_if_free wm exported "str_eq" 6 8
+  __nw_export_rt_if_free wm exported "str_len" 7 9
+  __nw_export_rt_if_free wm exported "bytes_append" 12 21
+  __nw_export_rt_if_free wm exported "vec_pop" 7 28
   __nw_export_rt_if_free wm exported "fmt_i64" 7 18
+  __nw_export_rt_if_free wm exported "map_new" 7 49
+  __nw_export_rt_if_free wm exported "map_set" 7 50
+  __nw_export_rt_if_free wm exported "map_set_i64" 11 51
+  __nw_export_rt_if_free wm exported "map_get_ptr" 11 52
+  __nw_export_rt_if_free wm exported "map_get_len" 11 53
+  __nw_export_rt_if_free wm exported "map_get_i64" 11 54
+  __nw_export_rt_if_free wm exported "map_add_i64" 11 55
+  __nw_export_rt_if_free wm exported "map_has" 7 56
+  __nw_export_rt_if_free wm exported "map_del" 7 57
+  __nw_export_rt_if_free wm exported "map_clear" 9 58
+  __nw_export_rt_if_free wm exported "map_len" 7 59
+  __nw_export_rt_if_free wm exported "map_sort" 8 67
+  __nw_export_rt_if_free wm exported "map_key_ptr" 11 60
+  __nw_export_rt_if_free wm exported "map_key_len" 11 61
+  __nw_export_rt_if_free wm exported "map_val_i64" 11 62
 
   # 5. Append WebAssembly custom section ("ultralang") carrying a BLAKE3-verified `UPUL`
   #    canonical source capsule so `ultrac pull <out.wasm>` recovers exact verified source!

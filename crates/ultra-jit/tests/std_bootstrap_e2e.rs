@@ -3147,3 +3147,154 @@ console.log("BUN_WASM_E2E_OK");
         let _ = std::fs::remove_file(f);
     }
 }
+
+#[test]
+fn ultrac_v061_wasm_self_hosting_and_x64_regalloc_e2e() {
+    use std::path::PathBuf;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let ultrac_dir = repo_root.join("examples").join("ultrac");
+    let std_dir = repo_root.join("std");
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+
+    let s1_exe = tmp.join(format!("ultrac_v061_s1_{pid}"));
+    let nat_s2 = tmp.join(format!("ultrac_v061_s2_{pid}"));
+    let nat_s3 = tmp.join(format!("ultrac_v061_s3_{pid}"));
+    let chk_s2 = tmp.join(format!("ultrac_v061_chk_s2_{pid}.wasm"));
+    let chk_s3 = tmp.join(format!("ultrac_v061_chk_s3_{pid}.wasm"));
+    let jsn_s2 = tmp.join(format!("ultrac_v061_jsn_s2_{pid}.wasm"));
+    let jsn_s3 = tmp.join(format!("ultrac_v061_jsn_s3_{pid}.wasm"));
+    let uc_s2 = tmp.join(format!("ultrac_v061_uc_s2_{pid}.wasm"));
+    let uc_s3 = tmp.join(format!("ultrac_v061_uc_s3_{pid}.wasm"));
+    let pulled_chk = tmp.join(format!("ultrac_v061_pull_chk_{pid}.ultra"));
+    let pulled_uc = tmp.join(format!("ultrac_v061_pull_uc_{pid}.ultra"));
+    let x64_wc_s2 = tmp.join(format!("ultrac_v061_wc_x64_s2_{pid}"));
+    let x64_wc_s3 = tmp.join(format!("ultrac_v061_wc_x64_s3_{pid}"));
+    let x64_uc_s2 = tmp.join(format!("ultrac_v061_uc_x64_s2_{pid}"));
+    let x64_uc_s3 = tmp.join(format!("ultrac_v061_uc_x64_s3_{pid}"));
+
+    let schema_src = std::fs::read_to_string(ultrac_dir.join("schema.ultra")).unwrap();
+    let main_src = std::fs::read_to_string(ultrac_dir.join("main.ultra")).unwrap();
+    let module = ultra_ir::parse_module(&format!("{schema_src}\n{main_src}")).unwrap();
+    let checked = ultra_check::check_module(module).unwrap();
+    build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac_s1");
+
+    let p_s2 = Command::new(&s1_exe)
+        .args(["build", "--native", ultrac_dir.to_str().unwrap(), "-o", nat_s2.to_str().unwrap(), "--std-dir", std_dir.to_str().unwrap()])
+        .output()
+        .expect("build nat_s2");
+    assert!(p_s2.status.success(), "{}", String::from_utf8_lossy(&p_s2.stderr));
+
+    let p_s3 = Command::new(&nat_s2)
+        .env("PATH", "")
+        .args(["build", "--native", ultrac_dir.to_str().unwrap(), "-o", nat_s3.to_str().unwrap(), "--std-dir", std_dir.to_str().unwrap()])
+        .output()
+        .expect("build nat_s3");
+    assert!(p_s3.status.success(), "{}", String::from_utf8_lossy(&p_s3.stderr));
+    assert_eq!(std::fs::read(&nat_s2).unwrap(), std::fs::read(&nat_s3).unwrap(), "ARM64 S2 != S3");
+
+    // 1. Build std/checker.wasm, std/json.wasm, AND std/ultra.wasm (S2 == S3, PATH="")
+    for (src, o2, o3) in [
+        (std_dir.join("checker.ultra"), &chk_s2, &chk_s3),
+        (std_dir.join("json.ultra"), &jsn_s2, &jsn_s3),
+        (std_dir.join("ultra.ultra"), &uc_s2, &uc_s3),
+    ] {
+        for (cc, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
+            let p = Command::new(cc)
+                .env("PATH", "")
+                .args(["build", "--native", "--target", "wasm", src.to_str().unwrap(), "-o", out_p.to_str().unwrap(), "--std-dir", std_dir.to_str().unwrap()])
+                .output()
+                .expect("build wasm");
+            assert!(p.status.success(), "{}", String::from_utf8_lossy(&p.stderr));
+        }
+        assert_eq!(std::fs::read(o2).unwrap(), std::fs::read(o3).unwrap(), "WASM S2 != S3 for {}", src.display());
+    }
+
+    // Pull source from checker.wasm & ultrac_compiler.wasm
+    for (w, o) in [(&chk_s3, &pulled_chk), (&uc_s3, &pulled_uc)] {
+        let p = Command::new(&nat_s3)
+            .env("PATH", "")
+            .args(["pull", w.to_str().unwrap(), "-o", o.to_str().unwrap()])
+            .output()
+            .expect("pull wasm");
+        assert!(p.status.success(), "{}", String::from_utf8_lossy(&p.stderr));
+        assert!(std::fs::metadata(o).unwrap().len() > 100_000);
+    }
+
+    // Execute ALL THREE live in `bun` WebAssembly.instantiate() — including WASM-COMPILING-WASM!
+    let bun_script = format!(
+        r#"
+const fs = require("fs");
+function writeStr(ex, str) {{
+  const b = new TextEncoder().encode(str);
+  const h = ex.bytes_new(BigInt(b.length + 1));
+  for (let i = 0; i < b.length; i++) ex.bytes_push_u8(h, BigInt(b[i]));
+  return {{ h, ptr: ex.bytes_ptr(h), len: ex.bytes_len(h) }};
+}}
+function readBytes(ex, h) {{
+  return new Uint8Array(ex.memory.buffer, Number(ex.bytes_ptr(h)), Number(ex.bytes_len(h))).slice();
+}}
+function readStr(ex, h) {{ return new TextDecoder().decode(readBytes(ex, h)); }}
+const chk = (await WebAssembly.instantiate(fs.readFileSync({chk:?}))).instance.exports;
+const tqSrc = fs.readdirSync({root:?} + "/examples/task_queue").filter(f => f.endsWith(".ultra")).sort().map(f => fs.readFileSync({root:?} + "/examples/task_queue/" + f, "utf8")).join("\n");
+for (const [src, exp] of [[fs.readFileSync({root:?} + "/examples/ultrac/schema.ultra", "utf8"), 36n], [fs.readFileSync({root:?} + "/examples/ultratar/schema.ultra", "utf8"), 19n], [tqSrc, 2758n]]) {{
+  const s = writeStr(chk, src); const ch = chk.checker_parse(s.ptr, s.len);
+  if (chk.checker_run(ch, 50000n) !== 1n || chk.checker_exhaustive(ch) !== 1n || chk.checker_states(ch) !== exp) throw new Error("checker mismatch");
+}}
+const buggy = "state AuthBug\nreg connected 0..1 0\nreg authed 0..1 0\nreg secret_read 0..2 0\ninv no_unauth_secret expr secret_read <= 1 || authed == 1\ntx CONNECT ()\nguard connected == 0\nconnected = 1\ntx AUTH ()\nguard connected == 1 && authed == 0\nauthed = 1\ntx SKIP_AUTH_BUG ()\nguard connected == 1 && authed == 0\nsecret_read = 1\ntx ACCESS_SECRET ()\nguard connected == 1 && secret_read == 1\nsecret_read = 2\n";
+{{ const s = writeStr(chk, buggy); const ch = chk.checker_parse(s.ptr, s.len);
+  if (chk.checker_run(ch, 10000n) !== 0n) throw new Error("buggy passed");
+  const tr = chk.bytes_new(256n); chk.checker_trace(ch, tr);
+  if (readStr(chk, tr) !== "init -> CONNECT -> SKIP_AUTH_BUG -> ACCESS_SECRET") throw new Error("trace mismatch"); }}
+const js = (await WebAssembly.instantiate(fs.readFileSync({jsn:?}))).instance.exports;
+{{ const sv = writeStr(js, '{{"lang":"UltraLang","ver":61,"arr":[10,20,30]}}'); const si = writeStr(js, '{{"bad":[1,]}}');
+  if (js.json_is_valid(sv.ptr, sv.len) !== 1n || js.json_is_valid(si.ptr, si.len) !== 0n) throw new Error("json valid");
+  const doc = js.json_parse(sv.ptr, sv.len); const rt = js.json_root(doc);
+  const kv = writeStr(js, "ver");
+  if (js.json_as_i64(doc, js.json_get(doc, rt, kv.ptr, kv.len), -1n) !== 61n) throw new Error("json ver"); }}
+const ux = (await WebAssembly.instantiate(fs.readFileSync({uc:?}))).instance.exports;
+const tgt = 'io fib (n)\n  if n <= 1; return n; end\n  a = 0; b = 1\n  for i in 2..(n + 1); t = a + b; a = b; b = t; end\n  return b\nio main ()\n  return fib 20\n';
+const env = ux.ultra_new(); const ss = writeStr(ux, tgt);
+if (ux.ultra_compile(env, ss.ptr, ss.len) !== 1n) throw new Error("ultra_compile failed");
+const synth = readBytes(ux, ux.ultra_emit_native_wasm(env));
+const sx = (await WebAssembly.instantiate(synth)).instance.exports;
+if (sx.fib(20n) !== 6765n || sx.fib(25n) !== 75025n) throw new Error("WASM->WASM fib failed");
+console.log("V061_WASM_E2E_OK");
+"#,
+        chk = chk_s3.to_str().unwrap(),
+        jsn = jsn_s3.to_str().unwrap(),
+        uc = uc_s3.to_str().unwrap(),
+        root = repo_root.to_str().unwrap(),
+    );
+    let p_bun = Command::new("bun").args(["-e", &bun_script]).output().expect("run bun");
+    assert!(p_bun.status.success(), "bun failed: {}", String::from_utf8_lossy(&p_bun.stderr));
+    assert!(String::from_utf8_lossy(&p_bun.stdout).contains("V061_WASM_E2E_OK"));
+
+    // 2. Linux x86-64 regalloc shrinkage + S2 == S3 bit-for-bit!
+    for (src, o2, o3, max_sz) in [
+        (repo_root.join("examples").join("ultrawc"), &x64_wc_s2, &x64_wc_s3, 75_000usize),
+        (ultrac_dir.clone(), &x64_uc_s2, &x64_uc_s3, 2_700_000usize),
+    ] {
+        for (cc, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
+            let p = Command::new(cc)
+                .env("PATH", "")
+                .args(["build", "--native", "--arch", "x86_64", "--os", "linux", src.to_str().unwrap(), "-o", out_p.to_str().unwrap(), "--std-dir", std_dir.to_str().unwrap()])
+                .output()
+                .expect("build x86_64");
+            assert!(p.status.success(), "{}", String::from_utf8_lossy(&p.stderr));
+        }
+        let b2 = std::fs::read(o2).unwrap();
+        let b3 = std::fs::read(o3).unwrap();
+        assert_eq!(b2, b3, "x86-64 S2 != S3");
+        assert!(b3.len() < max_sz, "x86-64 regalloc size {} >= {}", b3.len(), max_sz);
+    }
+
+    for f in [
+        &s1_exe, &nat_s2, &nat_s3, &chk_s2, &chk_s3, &jsn_s2, &jsn_s3, &uc_s2, &uc_s3,
+        &pulled_chk, &pulled_uc, &x64_wc_s2, &x64_wc_s3, &x64_uc_s2, &x64_uc_s3,
+    ] {
+        let _ = std::fs::remove_file(f);
+    }
+}
