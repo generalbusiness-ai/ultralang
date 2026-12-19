@@ -203,18 +203,39 @@ fn std_oracle_pure_ext0_and_inline_tests_jit_and_aot() {
     );
 }
 
+fn find_jq_binary() -> Option<PathBuf> {
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join("jq");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for fallback in ["/opt/homebrew/bin/jq", "/usr/local/bin/jq", "/usr/bin/jq"] {
+        let p = PathBuf::from(fallback);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 #[test]
-fn oracle_dst_e2e_all_ten_clis_randomized_and_seed_replay_determinism() {
+fn oracle_dst_e2e_all_eleven_clis_randomized_and_seed_replay_determinism() {
     let root = repo_root();
-    let work_dir = unique_tmp("ten_clis");
+    let work_dir = unique_tmp("eleven_clis");
     std::fs::create_dir_all(&work_dir).expect("create temp dir");
 
-    // On macOS, verify ALL 10/10 CLIs byte-for-byte against Apple `/usr/bin/*`
-    // (`grep`, `sed`, `wc`, `sort`, `diff`, `shasum`, `gzip`, `awk`, `find`, `tar`).
+    let jq_bin = find_jq_binary();
+
+    // On macOS, verify ALL 10 BSD CLIs byte-for-byte against Apple `/usr/bin/*`
+    // (`grep`, `sed`, `wc`, `sort`, `diff`, `shasum`, `gzip`, `awk`, `find`, `tar`),
+    // plus `ultrajq` as the 11th CLI whenever system `jq` is available on PATH.
     // On Linux, GNU coreutils/sed/diff/tar/awk differ from BSD formatting/POSIX extensions,
-    // so verify GNU-compatible `ultragrep`.
+    // so verify GNU-compatible `ultragrep` plus `ultrajq` (when `jq` is installed).
     #[cfg(target_os = "macos")]
-    let apps: &[(&str, i64)] = &[
+    let mut apps: Vec<(&str, i64)> = vec![
         ("ultragrep", 1000),
         ("ultrawc", 2000),
         ("ultrasort", 3000),
@@ -227,21 +248,34 @@ fn oracle_dst_e2e_all_ten_clis_randomized_and_seed_replay_determinism() {
         ("ultratar", 10000),
     ];
     #[cfg(not(target_os = "macos"))]
-    let apps: &[(&str, i64)] = &[("ultragrep", 1000)];
+    let mut apps: Vec<(&str, i64)> = vec![("ultragrep", 1000)];
+
+    if jq_bin.is_some() {
+        apps.push(("ultrajq", 11000));
+    } else {
+        println!("  SKIP ultrajq     | system `jq` not found on PATH");
+    }
+
     let trials_per_cli = 20_i64;
     let expected_total_trials = (apps.len() as i64) * trials_per_cli;
 
     let mut total_trials = 0_i64;
-    for &(app, default_seed) in apps {
+    for &(app, default_seed) in &apps {
         let cli_bin = build_example_cli(&root, app, &work_dir);
         let oracle_bin = build_oracle_runner(&root, app, &work_dir);
 
-        // 1. Run 20 deterministic randomized differential trials per CLI (= 200 fast CI trials!).
-        let run1 = Command::new(&oracle_bin)
-            .env("ULTRA_ORACLE_BIN", &cli_bin)
+        // 1. Run 20 deterministic randomized differential trials per CLI (= 220 fast CI trials!).
+        let mut cmd1 = Command::new(&oracle_bin);
+        cmd1.env("ULTRA_ORACLE_BIN", &cli_bin)
             .env("ULTRA_DST_SEED", default_seed.to_string())
             .env("ULTRA_DST_SEEDS", trials_per_cli.to_string())
-            .env("ULTRA_ORACLE_VERBOSE", "1")
+            .env("ULTRA_ORACLE_VERBOSE", "1");
+        if app == "ultrajq"
+            && let Some(ref jq_path) = jq_bin
+        {
+            cmd1.env("ULTRA_JQ_REF", jq_path);
+        }
+        let run1 = cmd1
             .output()
             .unwrap_or_else(|e| panic!("run oracle_{app}: {e}"));
         assert!(
@@ -262,11 +296,18 @@ fn oracle_dst_e2e_all_ten_clis_randomized_and_seed_replay_determinism() {
         total_trials += trials1;
 
         // 2. Verify strict seed-replay determinism: identical seed => identical trial count & digest!
-        let replay_a = Command::new(&oracle_bin)
+        let mut cmd_a = Command::new(&oracle_bin);
+        cmd_a
             .env("ULTRA_ORACLE_BIN", &cli_bin)
             .env("ULTRA_DST_SEED", "777")
             .env("ULTRA_DST_SEEDS", "5")
-            .env("ULTRA_ORACLE_VERBOSE", "1")
+            .env("ULTRA_ORACLE_VERBOSE", "1");
+        if app == "ultrajq"
+            && let Some(ref jq_path) = jq_bin
+        {
+            cmd_a.env("ULTRA_JQ_REF", jq_path);
+        }
+        let replay_a = cmd_a
             .output()
             .unwrap_or_else(|e| panic!("replay A oracle_{app}: {e}"));
         assert!(
@@ -274,11 +315,18 @@ fn oracle_dst_e2e_all_ten_clis_randomized_and_seed_replay_determinism() {
             "replay A oracle_{app} failed:\n{}",
             String::from_utf8_lossy(&replay_a.stderr)
         );
-        let replay_b = Command::new(&oracle_bin)
+        let mut cmd_b = Command::new(&oracle_bin);
+        cmd_b
             .env("ULTRA_ORACLE_BIN", &cli_bin)
             .env("ULTRA_DST_SEED", "777")
             .env("ULTRA_DST_SEEDS", "5")
-            .env("ULTRA_ORACLE_VERBOSE", "1")
+            .env("ULTRA_ORACLE_VERBOSE", "1");
+        if app == "ultrajq"
+            && let Some(ref jq_path) = jq_bin
+        {
+            cmd_b.env("ULTRA_JQ_REF", jq_path);
+        }
+        let replay_b = cmd_b
             .output()
             .unwrap_or_else(|e| panic!("replay B oracle_{app}: {e}"));
         assert!(

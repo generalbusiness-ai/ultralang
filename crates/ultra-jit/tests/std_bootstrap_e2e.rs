@@ -4606,4 +4606,264 @@ end
     }
 }
 
+#[test]
+fn v072_x86_64_native_test_runner_e2e() {
+    use std::collections::HashSet;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let pid = std::process::id();
+    let work_dir = std::env::temp_dir().join(format!("ultra_v072_x64_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).expect("create v072 work dir");
+    let math_elf = work_dir.join("std_math_test_x86_64");
+    let mix_elf = work_dir.join("mix_pass_fail_x86_64");
+    let math_src_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("std/math.ultra");
+    let math_src_s = math_src_path.to_str().unwrap();
+    let math_out_s = math_elf.to_str().unwrap();
+    let mix_out_s = mix_elf.to_str().unwrap();
+
+    let driver_src = format!(
+        r#"
+use std/compiler
+use std/x86_64
+
+io main ()
+  # 1. Compile std/math.ultra (4 inline tests) via ultra_emit_native_x86_64_test
+  msrc:bytes = file_read "{math_src_s}" {math_src_len}
+  if msrc == 0; exit 10; end
+  u1:UltraEnv = ultra_new
+  if (ultra_compile u1 (bytes_ptr msrc) (bytes_len msrc)) != 1; exit 11; end
+  if (ultra_test_count u1) != 4; exit 12; end
+  elf1:bytes = ultra_emit_native_x86_64_test u1
+  if (elf_validate_x86_64 (bytes_ptr elf1) (bytes_len elf1)) != 1; exit 13; end
+  if (file_write "{math_out_s}" {math_out_len} (bytes_ptr elf1) (bytes_len elf1)) != 0; exit 14; end
+
+  # 2. Compile custom multi-test pass/fail/isolation module + dead helper (DCE check)
+  prog = bytes_new 2048
+  bytes_push prog "fn helper_double (x:i64) -> i64\n  return x * 2\nend\n"
+  bytes_push prog "fn unused_dead_fn (x:i64) -> i64\n  return x + 123456\nend\n"
+  bytes_push prog "test alpha_pass\n  assert_eq (helper_double 21) 42\n  assert (1 < 2)\nend\n"
+  bytes_push prog "test beta_fail\n  assert_eq (helper_double 10) 999\nend\n"
+  bytes_push prog "test gamma_after_fail\n  assert_ne (helper_double 7) 0\n  assert_eq (helper_double 5) 10\nend\n"
+  u2:UltraEnv = ultra_new
+  if (ultra_compile u2 (bytes_ptr prog) (bytes_len prog)) != 1; exit 20; end
+  if (ultra_test_count u2) != 3; exit 21; end
+  elf2:bytes = ultra_emit_native_x86_64_test u2
+  if (elf_validate_x86_64 (bytes_ptr elf2) (bytes_len elf2)) != 1; exit 22; end
+  if (file_write "{mix_out_s}" {mix_out_len} (bytes_ptr elf2) (bytes_len elf2)) != 0; exit 23; end
+  return 0
+end
+"#,
+        math_src_s = math_src_s,
+        math_src_len = math_src_s.len(),
+        math_out_s = math_out_s,
+        math_out_len = math_out_s.len(),
+        mix_out_s = mix_out_s,
+        mix_out_len = mix_out_s.len(),
+    );
+
+    let module = ultra_ir::parse_module(&driver_src).expect("parse v072 x86_64 test driver");
+    let checked = ultra_check::check_module(module).expect("check v072 x86_64 test driver");
+    let driver_bin = work_dir.join("driver");
+    build_aot_executable(&checked, &[], &driver_bin).expect("build v072 x86_64 driver");
+    let out = Command::new(&driver_bin).output().expect("run v072 x86_64 driver");
+    assert!(
+        out.status.success(),
+        "v072_x86_64 driver failed rc={:?} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let math_bytes = std::fs::read(&math_elf).expect("read std_math_test_x86_64");
+    let mix_bytes = std::fs::read(&mix_elf).expect("read mix_pass_fail_x86_64");
+
+    // 1. Structural ELF64 + test-runner `.rodata` verification for BOTH binaries.
+    let sha256_k01: [u8; 8] = [0x98, 0x2f, 0x8a, 0x42, 0x91, 0x44, 0x37, 0x71];
+    let mut texts: Vec<(&str, &[u8])> = Vec::new();
+    for (label, bytes, expected_ro) in [
+        (
+            "std_math",
+            math_bytes.as_slice(),
+            &[
+                "  PASS math_abs_i64\n",
+                "  PASS math_clamp_i64\n",
+                "  PASS math_min_i64\n",
+                "  PASS math_max_i64\n",
+                "/4 tests passed\n",
+            ][..],
+        ),
+        (
+            "mix_pass_fail",
+            mix_bytes.as_slice(),
+            &[
+                "  PASS alpha_pass\n",
+                "  FAIL beta_fail\n",
+                "  PASS gamma_after_fail\n",
+                "/3 tests passed\n",
+                "assert_eq failed at line ",
+            ][..],
+        ),
+    ] {
+        assert_eq!(&bytes[0..5], b"\x7fELF\x02", "{label}: bad ELF64 magic/class");
+        assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 62, "{label}: expected EM_X86_64 (62)");
+        let ro_off = bytes[0x100..]
+            .windows(8)
+            .position(|w| w == sha256_k01)
+            .unwrap_or_else(|| panic!("{label}: missing SHA256_K .rodata boundary"))
+            + 0x100;
+        let text = &bytes[0x100..ro_off];
+        let rodata = &bytes[ro_off..];
+        for needle in expected_ro {
+            assert!(
+                rodata.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "{label}: missing test-runner rodata string {needle:?}"
+            );
+        }
+        // Test binaries omit UPUL capsule.
+        assert!(
+            !bytes.windows(4).any(|w| w == b"UPUL"),
+            "{label}: test binary unexpectedly embedded UPUL capsule"
+        );
+        texts.push((label, text));
+    }
+
+    // 2. Disassemble ENTIRE `.text` of BOTH test binaries via `llvm-mc` (0 errors, 0 invalid branch/call targets).
+    let llvm_mc: Option<PathBuf> = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join("llvm-mc"))
+        .find(|p| p.is_file())
+        .or_else(|| {
+            ["/opt/homebrew/opt/llvm/bin/llvm-mc", "/usr/local/opt/llvm/bin/llvm-mc"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+        })
+        .or_else(|| {
+            std::fs::read_dir("/opt/homebrew/Cellar/llvm").ok().and_then(|rd| {
+                let mut vs: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path().join("bin/llvm-mc"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                vs.sort();
+                vs.pop()
+            })
+        });
+    if let Some(mc) = llvm_mc {
+        for (label, text) in &texts {
+            let hx = text.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(" ");
+            let mut child = Command::new(&mc)
+                .args(["--disassemble", "--triple=x86_64-unknown-linux-gnu", "--show-encoding"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn llvm-mc");
+            child.stdin.as_mut().unwrap().write_all(hx.as_bytes()).unwrap();
+            let mc_out = child.wait_with_output().unwrap();
+            assert!(
+                mc_out.status.success() && mc_out.stderr.is_empty(),
+                "{label} llvm-mc failed: {}",
+                String::from_utf8_lossy(&mc_out.stderr)
+            );
+            let asm = String::from_utf8(mc_out.stdout).unwrap();
+            let mut addr = 0usize;
+            let mut addrs = HashSet::new();
+            let mut tgts = Vec::new();
+            for ln in asm.lines() {
+                let s = ln.trim();
+                let Some((_, enc)) = s.split_once("# encoding: [") else { continue };
+                let nbytes = enc.split(']').next().unwrap().split(',').count();
+                addrs.insert(addr);
+                let body = s.split('#').next().unwrap().trim();
+                let mut parts = body.split_whitespace();
+                let mnem = parts.next().unwrap_or("");
+                if (mnem == "callq" || mnem.starts_with('j'))
+                    && !body.contains("(%rip)")
+                    && let Some(arg) = parts.next()
+                    && let Ok(rel) = arg.parse::<isize>()
+                {
+                    let tgt = (addr as isize + nbytes as isize + rel) as usize;
+                    assert!(!(mnem == "callq" && tgt == 0), "{label}: callq to 0 at {addr}");
+                    tgts.push(tgt);
+                }
+                addr += nbytes;
+            }
+            assert_eq!(addr, text.len(), "{label}: decoded bytes mismatch");
+            assert!(tgts.iter().all(|t| addrs.contains(t)), "{label}: invalid branch/call target");
+        }
+    }
+
+    // 3. Live execution on native Linux x86-64 OR via local Docker/OrbStack `linux/amd64` container.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&math_elf, &mix_elf] {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+    }
+
+    let run_x64 = |bin_name: &str| -> Option<std::process::Output> {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Some(Command::new(work_dir.join(bin_name)).output().expect("exec linux x86_64 binary"));
+        }
+        // Only use Docker if a local `alpine:3.20` image is already cached (never pull from network).
+        let has_img = Command::new("docker")
+            .args(["image", "inspect", "alpine:3.20"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_img {
+            return None;
+        }
+        let mount = format!("{}:/work:ro", work_dir.display());
+        let out = Command::new("docker")
+            .args(["run", "--rm", "--platform", "linux/amd64", "-v", &mount, "alpine:3.20", &format!("/work/{bin_name}")])
+            .output()
+            .ok()?;
+        Some(out)
+    };
+
+    if let Some(m_out) = run_x64("std_math_test_x86_64") {
+        let m_stdout = String::from_utf8_lossy(&m_out.stdout);
+        let m_stderr = String::from_utf8_lossy(&m_out.stderr);
+        assert!(
+            m_out.status.success(),
+            "std_math x86_64 live exec failed rc={:?} stdout={m_stdout} stderr={m_stderr}",
+            m_out.status.code()
+        );
+        assert!(m_stdout.contains("  PASS math_abs_i64\n"), "stdout={m_stdout}");
+        assert!(m_stdout.contains("  PASS math_clamp_i64\n"), "stdout={m_stdout}");
+        assert!(m_stdout.contains("  PASS math_min_i64\n"), "stdout={m_stdout}");
+        assert!(m_stdout.contains("  PASS math_max_i64\n"), "stdout={m_stdout}");
+        assert!(m_stdout.contains("4/4 tests passed\n"), "stdout={m_stdout}");
+
+        let f_out = run_x64("mix_pass_fail_x86_64").expect("run mix_pass_fail_x86_64");
+        let f_stdout = String::from_utf8_lossy(&f_out.stdout);
+        let f_stderr = String::from_utf8_lossy(&f_out.stderr);
+        assert_eq!(f_out.status.code(), Some(1), "expected exit 1, stdout={f_stdout} stderr={f_stderr}");
+        assert!(f_stdout.contains("  PASS alpha_pass\n"), "stdout={f_stdout}");
+        assert!(f_stdout.contains("  FAIL beta_fail\n"), "stdout={f_stdout}");
+        assert!(f_stdout.contains("  PASS gamma_after_fail\n"), "stdout={f_stdout}");
+        assert!(f_stdout.contains("2/3 tests passed\n"), "stdout={f_stdout}");
+        assert!(
+            f_stderr.contains("    assert_eq failed at line ") && f_stderr.contains(": got 20 != expected 999"),
+            "unexpected stderr={f_stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
 

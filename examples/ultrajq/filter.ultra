@@ -520,26 +520,80 @@ io jq_arr_from_vec (ar:JqArena, v) -> i64
   end
   jq_mk_node ar 6 start cnt
 
-io jq_sort_nodes_vec (ar:JqArena, v)
-  cnt = vec_len v
-  gap = cnt / 2
-  while gap > 0
-    for i gap cnt
-      cur = vec_get v i
-      j = i
-      while j >= gap
-        prev = vec_get v (j - gap)
-        if (jq_val_cmp ar prev cur) > 0
-          vec_set v j prev
-          j -= gap
-        else
-          break
-        end
+io jq_obj_from_pairs_dedup (ar:JqArena, pairs_v) -> i64
+  # Builds an object node from flat `[k0, v0, k1, v1, ...]` with jq's last-key-wins dedup.
+  np = (vec_len pairs_v) / 2
+  dedup = vec_new (np * 2)
+  for i 0 np
+    k = vec_get pairs_v (i * 2)
+    v = vec_get pairs_v (i * 2 + 1)
+    kp = jq_str_ptr ar k; kl = jq_str_len ar k
+    dn = (vec_len dedup) / 2
+    hit = -1
+    for j 0 dn
+      ek = vec_get dedup (j * 2)
+      if (jq_str_len ar ek) == kl && (mem_eq (jq_str_ptr ar ek) kp kl == 1)
+        hit = j; break
       end
-      vec_set v j cur
     end
-    gap = gap / 2
+    if hit >= 0
+      vec_set dedup (hit * 2 + 1) v
+    else
+      vec_push dedup k; vec_push dedup v
+    end
   end
+  tot = vec_len dedup
+  ps = vec_len ar.elems
+  for i 0 tot
+    vec_push ar.elems (vec_get dedup i)
+  end
+  jq_mk_node ar 7 ps (tot / 2)
+
+io jq_sort_nodes_vec (ar:JqArena, v)
+  # Stable bottom-up O(N log N) merge sort matching jq's stable `sort`/`unique`.
+  cnt = vec_len v
+  if cnt <= 1
+    return 0
+  end
+  tmp = vec_new cnt
+  for i 0 cnt
+    vec_push tmp 0
+  end
+  width = 1
+  while width < cnt
+    left = 0
+    while left < cnt
+      mid = min (left + width) cnt
+      right = min (left + width * 2) cnt
+      i = left; j = mid; k = left
+      while i < mid && j < right
+        vi = vec_get v i
+        vj = vec_get v j
+        if (jq_val_cmp ar vi vj) <= 0
+          vec_set tmp k vi
+          i += 1
+        else
+          vec_set tmp k vj
+          j += 1
+        end
+        k += 1
+      end
+      while i < mid
+        vec_set tmp k (vec_get v i)
+        i += 1; k += 1
+      end
+      while j < right
+        vec_set tmp k (vec_get v j)
+        j += 1; k += 1
+      end
+      left += width * 2
+    end
+    for i 0 cnt
+      vec_set v i (vec_get tmp i)
+    end
+    width = width * 2
+  end
+  0
 
 io jq_eval_binop (ar:JqArena, code, lv, rv) -> i64
   lt = jq_node_tag ar lv; rt = jq_node_tag ar rv
@@ -988,11 +1042,7 @@ io jq_eval_builtin (ar:JqArena, ast:JqAst, arg_id, np, nl, cur, out)
         v = jq_obj_lookup ar el "value" 5
         vec_push tmp k; vec_push tmp v
       end
-      ps = vec_len ar.elems; tot = vec_len tmp
-      for i 0 tot
-        vec_push ar.elems (vec_get tmp i)
-      end
-      vec_push out (jq_mk_node ar 7 ps (tot / 2))
+      vec_push out (jq_obj_from_pairs_dedup ar tmp)
     end
   else
     vec_push out 0
@@ -1123,7 +1173,7 @@ io jq_eval (ar:JqArena, ast:JqAst, eid, cur, out)
       end
       vec_push out (jq_arr_from_vec ar rv)
     9 =>
-      # Object constructor {k: v, ...}
+      # Object constructor {k: v, ...} with jq last-key-wins deduplication
       tmp = vec_new (vb * 2)
       for i 0 vb
         ke = vec_get ast.elems (va + i * 2)
@@ -1134,20 +1184,71 @@ io jq_eval (ar:JqArena, ast:JqAst, eid, cur, out)
         vv = sel ((vec_len vr) > 0) (vec_get vr 0) 0
         vec_push tmp kv; vec_push tmp vv
       end
-      tot = vec_len tmp; ps = vec_len ar.elems
-      for i 0 tot
-        vec_push ar.elems (vec_get tmp i)
-      end
-      vec_push out (jq_mk_node ar 7 ps (tot / 2))
+      vec_push out (jq_obj_from_pairs_dedup ar tmp)
     10 =>
-      lr = vec_new 4; rr = vec_new 4
-      jq_eval ar ast va cur lr
-      jq_eval ar ast vb cur rr
-      nl = vec_len lr; nr = vec_len rr
-      for i 0 nl
-        lv = vec_get lr i
-        for j 0 nr
-          vec_push out (jq_eval_binop ar vc lv (vec_get rr j))
+      if vc == 14
+        # jq alternative operator `lhs // rhs`: emit all truthy outputs of `lhs`;
+        # only if `lhs` yields zero truthy outputs (including `empty`), emit `rhs`.
+        lr = vec_new 4
+        jq_eval ar ast va cur lr
+        nl = vec_len lr
+        any_truthy = 0
+        for i 0 nl
+          lv = vec_get lr i
+          if (jq_is_truthy ar lv) != 0
+            vec_push out lv
+            any_truthy = 1
+          end
+        end
+        if any_truthy == 0
+          jq_eval ar ast vb cur out
+        end
+      elif vc == 1
+        # jq `or` (short-circuiting per lhs value)
+        lr = vec_new 4
+        jq_eval ar ast va cur lr
+        nl = vec_len lr
+        for i 0 nl
+          lv = vec_get lr i
+          if (jq_is_truthy ar lv) != 0
+            vec_push out 2
+          else
+            rr = vec_new 4
+            jq_eval ar ast vb cur rr
+            nr = vec_len rr
+            for j 0 nr
+              vec_push out (sel ((jq_is_truthy ar (vec_get rr j)) != 0) 2 1)
+            end
+          end
+        end
+      elif vc == 2
+        # jq `and` (short-circuiting per lhs value)
+        lr = vec_new 4
+        jq_eval ar ast va cur lr
+        nl = vec_len lr
+        for i 0 nl
+          lv = vec_get lr i
+          if (jq_is_truthy ar lv) == 0
+            vec_push out 1
+          else
+            rr = vec_new 4
+            jq_eval ar ast vb cur rr
+            nr = vec_len rr
+            for j 0 nr
+              vec_push out (sel ((jq_is_truthy ar (vec_get rr j)) != 0) 2 1)
+            end
+          end
+        end
+      else
+        lr = vec_new 4; rr = vec_new 4
+        jq_eval ar ast va cur lr
+        jq_eval ar ast vb cur rr
+        nl = vec_len lr; nr = vec_len rr
+        for i 0 nl
+          lv = vec_get lr i
+          for j 0 nr
+            vec_push out (jq_eval_binop ar vc lv (vec_get rr j))
+          end
         end
       end
     11 =>
