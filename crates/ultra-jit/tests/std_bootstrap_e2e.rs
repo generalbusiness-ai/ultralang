@@ -621,6 +621,7 @@ fn stage2_to_stage3_true_self_hosting_fixed_point() {
     let macho_src = include_str!("../../../std/macho.ultra");
     let elf_src = include_str!("../../../std/elf.ultra");
     let x86_64_src = include_str!("../../../std/x86_64.ultra");
+    let pe_src = include_str!("../../../std/pe.ultra");
     let wasm_src = include_str!("../../../std/wasm.ultra");
     let pull_src = include_str!("../../../std/pull.ultra");
     let ultra_src = include_str!("../../../std/ultra.ultra");
@@ -672,6 +673,7 @@ end
             + macho_src.len()
             + elf_src.len()
             + x86_64_src.len()
+            + pe_src.len()
             + wasm_src.len()
             + pull_src.len()
             + ultra_src.len()
@@ -687,6 +689,8 @@ end
     compiler_src.push_str(elf_src);
     compiler_src.push('\n');
     compiler_src.push_str(x86_64_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(pe_src);
     compiler_src.push('\n');
     compiler_src.push_str(wasm_src);
     compiler_src.push('\n');
@@ -3296,7 +3300,7 @@ console.log("V061_WASM_E2E_OK");
     // 2. Linux x86-64 regalloc shrinkage + S2 == S3 bit-for-bit!
     for (src, o2, o3, max_sz) in [
         (repo_root.join("examples").join("ultrawc"), &x64_wc_s2, &x64_wc_s3, 75_000usize),
-        (ultrac_dir.clone(), &x64_uc_s2, &x64_uc_s3, 2_900_000usize),
+        (ultrac_dir.clone(), &x64_uc_s2, &x64_uc_s3, 3_300_000usize),
     ] {
         for (cc, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
             let p = Command::new(cc)
@@ -3378,7 +3382,7 @@ fn ultrac_v062_wasm_in_wasm_fixed_point_and_4target_e2e() {
     // Assert WASM codegen optimizer shrinkage vs v0.61 baseline (1,735,946 B / 296,547 B)
     let uc_s1_bytes = std::fs::read(&uc_s1_w).unwrap();
     let chk_bytes = std::fs::read(&chk_w).unwrap();
-    assert!(uc_s1_bytes.len() < 1_450_000, "ultrac_compiler.wasm={} >= 1,450,000", uc_s1_bytes.len());
+    assert!(uc_s1_bytes.len() < 1_650_000, "ultrac_compiler.wasm={} >= 1,650,000", uc_s1_bytes.len());
     assert!(chk_bytes.len() < 265_000, "checker.wasm={} >= 265,000", chk_bytes.len());
 
     // Canonical BLAKE3 harness for 4-target cross-runtime parity
@@ -3691,4 +3695,362 @@ if (!WebAssembly.validate(bytes)) { console.error("WebAssembly.validate failed:"
     ] {
         let _ = std::fs::remove_file(f);
     }
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ultrac_v065_windows_pe_6target_and_dst_cli_e2e() {
+    use cranelift_object::object::read::pe::{Import, PeFile64};
+    use cranelift_object::object::{Architecture, LittleEndian as LE, Object, ObjectSection, pe};
+    use std::collections::{HashMap, HashSet};
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let pid = std::process::id();
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tmp = std::env::temp_dir().join(format!("ultrac_v065_e2e_{pid}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let run_ok = |bin: &PathBuf, args: &[&str], empty_path: bool| -> Vec<u8> {
+        let mut cmd = Command::new(bin);
+        if empty_path {
+            cmd.env("PATH", "");
+        }
+        let out = cmd.args(args).output().expect("spawn");
+        assert!(
+            out.status.success(),
+            "cmd {:?} {:?} failed: rc={:?}\nstdout={}\nstderr={}",
+            bin,
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    // 1. Build Stage 1 (host AOT) -> Stage 2 -> Stage 3 zero-cc native ARM64 (`PATH=""`, S2 == S3!)
+    let s1_exe = tmp.join("ultrac_s1");
+    let nat_s2 = tmp.join("ultrac_s2");
+    let nat_s3 = tmp.join("ultrac_s3");
+    let uc_dir = repo.join("examples/ultrac");
+    let std_dir = repo.join("std");
+    let wc_dir = repo.join("examples/ultrawc");
+    let uc_s = uc_dir.to_str().unwrap();
+    let std_s = std_dir.to_str().unwrap();
+    let wc_s = wc_dir.to_str().unwrap();
+
+    let mut merged = String::new();
+    merged.push_str(&std::fs::read_to_string(uc_dir.join("schema.ultra")).unwrap());
+    merged.push('\n');
+    merged.push_str(&std::fs::read_to_string(uc_dir.join("main.ultra")).unwrap());
+    let module = ultra_ir::parse_module(&merged).expect("parse examples/ultrac");
+    let checked = ultra_check::check_module(module).expect("check examples/ultrac");
+    build_aot_executable(&checked, &[], &s1_exe).expect("build S1");
+    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--std-dir", std_s], false);
+    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--std-dir", std_s], true);
+    assert_eq!(std::fs::read(&nat_s2).unwrap(), std::fs::read(&nat_s3).unwrap(), "S2 != S3");
+
+    // 2. 6TH ZERO-CC TARGET: Windows x86-64 PE32+ `.exe` (fib20, blake3, ultrawc, ultrac.exe!)
+    //    Build with S2 and S3 (PATH=""), verify S2 == S3, PeFile64::parse + import_table(), llvm-mc!
+    let fib_src = tmp.join("fib20.ultra");
+    std::fs::write(
+        &fib_src,
+        "fn fib (n:i64) -> i64\n  if n <= 1; return n; end\n  return (fib (n - 1)) + (fib (n - 2))\nend\n\
+         io main ()\n  b = bytes_new 32\n  bytes_push b \"fib(20)=\"\n  bytes_push_i64 b (fib 20)\n\
+         bytes_push_u8 b 10\n  io_write 1 (bytes_ptr b) (bytes_len b)\n  return 0\nend\n",
+    )
+    .unwrap();
+    let b3_src = tmp.join("b3_pe.ultra");
+    std::fs::write(
+        &b3_src,
+        "use std/blake3\nio main ()\n  h = blake3_hex \"abc\" 3\n  io_write 1 (bytes_ptr h) (bytes_len h)\n  return 0\nend\n",
+    )
+    .unwrap();
+
+    let expected_k32 = [
+        "ExitProcess",
+        "GetStdHandle",
+        "WriteFile",
+        "ReadFile",
+        "CreateFileA",
+        "CloseHandle",
+        "GetFileSizeEx",
+        "GetFileAttributesA",
+        "GetCommandLineA",
+        "GetEnvironmentVariableA",
+        "VirtualAlloc",
+        "QueryPerformanceCounter",
+        "QueryPerformanceFrequency",
+    ];
+    let llvm_mc = {
+        let mut found = None;
+        if let Ok(out) = Command::new("which").arg("llvm-mc").output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                found = Some(PathBuf::from(s));
+            }
+        }
+        if found.is_none() {
+            for cand in ["/opt/homebrew/opt/llvm/bin/llvm-mc", "/usr/local/opt/llvm/bin/llvm-mc"] {
+                if PathBuf::from(cand).exists() {
+                    found = Some(PathBuf::from(cand));
+                    break;
+                }
+            }
+        }
+        found
+    };
+
+    let pe_cases: &[(&str, &str, &[&str])] = &[
+        ("fib20", fib_src.to_str().unwrap(), &["build", "--native", "--target", "windows-x86_64"]),
+        ("blake3", b3_src.to_str().unwrap(), &["build", "--native", "--os", "windows", "--arch", "x86_64"]),
+        ("ultrawc", wc_s, &["build", "--native", "--target", "windows-x86_64"]),
+        ("ultrac", uc_s, &["build", "--native", "--os", "windows", "--arch", "x86_64"]),
+    ];
+    let mut pe_paths: HashMap<&str, PathBuf> = HashMap::new();
+    for &(label, src_arg, flags) in pe_cases {
+        let o2 = tmp.join(format!("{label}_s2.exe"));
+        let o3 = tmp.join(format!("{label}_s3.exe"));
+        let mut a2: Vec<&str> = flags.to_vec();
+        a2.extend_from_slice(&[src_arg, "-o", o2.to_str().unwrap(), "--std-dir", std_s]);
+        let mut a3: Vec<&str> = flags.to_vec();
+        a3.extend_from_slice(&[src_arg, "-o", o3.to_str().unwrap(), "--std-dir", std_s]);
+        run_ok(&nat_s2, &a2, true);
+        run_ok(&nat_s3, &a3, true);
+        let b2 = std::fs::read(&o2).unwrap();
+        let b3 = std::fs::read(&o3).unwrap();
+        assert_eq!(b2, b3, "{label}.exe S2 != S3");
+
+        // Independent Rust `object::read::pe::PeFile64::parse` + `import_table()` verification!
+        let pe = PeFile64::parse(b3.as_slice()).unwrap_or_else(|e| panic!("{label}.exe PeFile64::parse: {e}"));
+        assert_eq!(pe.architecture(), Architecture::X86_64);
+        let nt = pe.nt_headers();
+        assert_eq!(nt.signature.get(LE), pe::IMAGE_NT_SIGNATURE);
+        assert_eq!(nt.file_header.machine.get(LE), pe::IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(nt.optional_header.magic.get(LE), pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        assert_eq!(nt.optional_header.image_base.get(LE), 0x1_4000_0000);
+        assert_eq!(nt.optional_header.subsystem.get(LE), pe::IMAGE_SUBSYSTEM_WINDOWS_CUI);
+        let sec_names: Vec<String> = pe.sections().map(|s| s.name().unwrap().to_string()).collect();
+        assert_eq!(sec_names, vec![".text", ".rdata"], "{label}.exe sections");
+
+        let imp_tbl = pe.import_table().unwrap().expect("import table");
+        let mut descs = imp_tbl.descriptors().unwrap();
+        let desc = descs.next().unwrap().expect("kernel32 descriptor");
+        assert!(descs.next().unwrap().is_none(), "{label}: single DLL descriptor");
+        let dll = std::str::from_utf8(imp_tbl.name(desc.name.get(LE)).unwrap()).unwrap();
+        assert_eq!(dll, "kernel32.dll");
+        let iat_rva = desc.first_thunk.get(LE);
+        let mut iat_thunks = imp_tbl.thunks(iat_rva).unwrap();
+        let mut names = Vec::new();
+        while let Some(th) = iat_thunks.next::<pe::ImageNtHeaders64>().unwrap() {
+            let Import::Name(_, nm) = imp_tbl.import::<pe::ImageNtHeaders64>(th).unwrap() else {
+                panic!("{label}: ordinal import");
+            };
+            names.push(std::str::from_utf8(nm).unwrap().to_string());
+        }
+        assert_eq!(names, expected_k32, "{label}.exe kernel32.dll imports mismatch");
+
+        if let Some(ref mc) = llvm_mc {
+            let text_hdr = pe.section_table().iter().find(|s| s.raw_name() == b".text").unwrap();
+            let text_rva = u64::from(text_hdr.virtual_address.get(LE));
+            let text_vsize = text_hdr.virtual_size.get(LE) as usize;
+            let text_raw_off = text_hdr.pointer_to_raw_data.get(LE) as usize;
+            let text = &b3[text_raw_off..text_raw_off + text_vsize];
+            let valid_iat: HashSet<u64> = (0..13u64).map(|k| u64::from(iat_rva) + k * 8).collect();
+            let mut hx = String::with_capacity(text.len() * 5);
+            for (idx, &byte) in text.iter().enumerate() {
+                if idx > 0 {
+                    hx.push(' ');
+                }
+                let _ = write!(hx, "0x{byte:02x}");
+            }
+            let mut ch = Command::new(mc)
+                .args(["--disassemble", "--triple=x86_64-pc-windows-msvc", "--show-encoding"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn llvm-mc");
+            ch.stdin.as_mut().unwrap().write_all(hx.as_bytes()).unwrap();
+            let out = ch.wait_with_output().unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{label} llvm-mc: {}", String::from_utf8_lossy(&out.stderr));
+            let mut addr = 0usize;
+            let mut insn_addrs = HashSet::new();
+            let mut rel_targets = Vec::new();
+            let mut iat_hits = 0usize;
+            for ln in String::from_utf8_lossy(&out.stdout).lines() {
+                let s = ln.trim();
+                let Some((_, enc)) = s.split_once("# encoding: [") else { continue };
+                let nbytes = enc.split(']').next().unwrap().split(',').count();
+                insn_addrs.insert(addr);
+                let body = s.split('#').next().unwrap().trim();
+                let mnem = body.split_whitespace().next().unwrap_or("");
+                assert_ne!(mnem, "syscall", "{label}.exe has Linux syscall at {addr}");
+                if mnem == "callq" && body.contains("(%rip)") {
+                    let arg = body.split_whitespace().nth(1).unwrap().trim_start_matches('*');
+                    let disp_s = arg.split('(').next().unwrap();
+                    let disp: i64 = if let Some(h) = disp_s.strip_prefix("0x") {
+                        i64::from_str_radix(h, 16).unwrap()
+                    } else if let Some(h) = disp_s.strip_prefix("-0x") {
+                        -i64::from_str_radix(h, 16).unwrap()
+                    } else {
+                        disp_s.parse().unwrap()
+                    };
+                    let tgt_rva = (text_rva as i64 + (addr + nbytes) as i64 + disp) as u64;
+                    assert!(valid_iat.contains(&tgt_rva), "{label}.exe bad IAT RVA 0x{tgt_rva:x}");
+                    iat_hits += 1;
+                } else if mnem == "callq" || mnem == "jmp" || mnem.starts_with('j') {
+                    let parts: Vec<&str> = body.split_whitespace().collect();
+                    if parts.len() == 2 && let Ok(d) = parts[1].parse::<isize>() {
+                        let tgt = ((addr + nbytes) as isize + d) as usize;
+                        assert!(!(mnem == "callq" && tgt == 0), "{label}.exe call to 0");
+                        rel_targets.push((addr, tgt));
+                    }
+                }
+                addr += nbytes;
+            }
+            assert_eq!(addr, text.len(), "{label}.exe decoded bytes mismatch");
+            for (a, t) in rel_targets {
+                assert!(insn_addrs.contains(&t), "{label}.exe bad branch/call target {t} from {a}");
+            }
+            assert!(iat_hits >= 10, "{label}.exe expected >= 10 IAT calls, got {iat_hits}");
+        }
+        pe_paths.insert(label, o3);
+    }
+
+    // 3. 6-TARGET S2 == S3 + 6-TARGET `ultrac pull` + 1-bit tamper rejection!
+    let mut pulled_ref: Option<Vec<u8>> = None;
+    for (lbl, flags) in [
+        ("macos-arm64", vec!["build", "--native"]),
+        ("linux-arm64", vec!["build", "--native", "--os", "linux"]),
+        ("linux-x86_64", vec!["build", "--native", "--arch", "x86_64", "--os", "linux"]),
+        ("windows-x86_64", vec!["build", "--native", "--target", "windows-x86_64"]),
+        ("wasm", vec!["build", "--native", "--target", "wasm"]),
+        ("wasi", vec!["build", "--native", "--target", "wasi"]),
+    ] {
+        let o2 = tmp.join(format!("t6_{lbl}_s2"));
+        let o3 = tmp.join(format!("t6_{lbl}_s3"));
+        let po = tmp.join(format!("t6_{lbl}_pull.ultra"));
+        let mut a2 = flags.clone();
+        a2.extend_from_slice(&[wc_s, "-o", o2.to_str().unwrap(), "--std-dir", std_s]);
+        let mut a3 = flags;
+        a3.extend_from_slice(&[wc_s, "-o", o3.to_str().unwrap(), "--std-dir", std_s]);
+        run_ok(&nat_s2, &a2, true);
+        run_ok(&nat_s3, &a3, true);
+        assert_eq!(std::fs::read(&o2).unwrap(), std::fs::read(&o3).unwrap(), "6-target S2 != S3 ({lbl})");
+        run_ok(&nat_s3, &["pull", o3.to_str().unwrap(), "-o", po.to_str().unwrap()], true);
+        let pbytes = std::fs::read(&po).unwrap();
+        assert!(!pbytes.is_empty());
+        if let Some(ref r) = pulled_ref {
+            assert_eq!(&pbytes, r, "6-target pull mismatch ({lbl})");
+        } else {
+            pulled_ref = Some(pbytes);
+        }
+    }
+    let mut bad_pe = std::fs::read(&pe_paths["blake3"]).unwrap();
+    let upul_pos = bad_pe.windows(4).position(|w| w == b"UPUL").expect("UPUL in .exe");
+    bad_pe[upul_pos + 52] ^= 0x01;
+    let bad_pe_p = tmp.join("tampered.exe");
+    std::fs::write(&bad_pe_p, &bad_pe).unwrap();
+    let tamp_out = Command::new(&nat_s3).env("PATH", "").args(["pull", bad_pe_p.to_str().unwrap()]).output().unwrap();
+    assert!(!tamp_out.status.success(), "1-bit tampered .exe must fail pull!");
+
+    // 4. Self-hosted hierarchical `lib.ultra` + `./rel` + `../rel` + `as alias` + `_private` + `export` + cycle detection!
+    let mod_root = tmp.join("mods");
+    std::fs::create_dir_all(mod_root.join("pkg/math")).unwrap();
+    std::fs::create_dir_all(mod_root.join("pkg/core")).unwrap();
+    std::fs::write(
+        mod_root.join("pkg/math/util.ultra"),
+        "fn _scale (x:i64) -> i64\n  return x + 100\nend\nfn util_bias () -> i64\n  return _scale 7\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mod_root.join("pkg/math/lib.ultra"),
+        "use ./util\nexport add_scaled\nfn _scale (x:i64) -> i64\n  return x * 10\nend\n\
+         fn internal_helper (x:i64) -> i64\n  return x + 1\nend\n\
+         fn add_scaled (a:i64, b:i64) -> i64\n  return (_scale a) + (internal_helper b) + (util_bias)\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mod_root.join("pkg/core/lib.ultra"),
+        "use ../math as m\nfn core_eval (x:i64) -> i64\n  return m.add_scaled x 3\nend\n",
+    )
+    .unwrap();
+    let app_p = mod_root.join("app.ultra");
+    std::fs::write(
+        &app_p,
+        "use ./pkg/math as pm\nuse ./pkg/core\nuse std/math as sm\n\
+         io main ()\n  r = (pm.add_scaled 4 5) + (core_eval 2) + (sm.abs_i64 (-7))\n\
+         b = bytes_new 32\n  bytes_push b \"MOD=\"\n  bytes_push_i64 b r\n  bytes_push_u8 b 10\n\
+         io_write 1 (bytes_ptr b) (bytes_len b)\n  return 0\nend\n",
+    )
+    .unwrap();
+    let mod_out = run_ok(&nat_s3, &["run", "--native", app_p.to_str().unwrap(), "--std-dir", std_s], true);
+    assert_eq!(String::from_utf8(mod_out).unwrap().trim(), "MOD=291");
+
+    std::fs::write(mod_root.join("ca.ultra"), "use ./cb\nio main ()\n  return 0\nend\n").unwrap();
+    std::fs::write(mod_root.join("cb.ultra"), "use ./ca\nfn f () -> i64\n  return 1\nend\n").unwrap();
+    let cyc_out = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["check", mod_root.join("ca.ultra").to_str().unwrap(), "--std-dir", std_s])
+        .output()
+        .unwrap();
+    assert!(!cyc_out.status.success());
+    let cyc_err = String::from_utf8_lossy(&cyc_out.stderr);
+    assert!(cyc_err.contains("cycle:") && cyc_err.contains("->"), "unexpected cycle stderr: {cyc_err}");
+
+    // 5. First-class `ultrac test --native --dst [--seeds N] [--seed S]` (`PATH=""`)!
+    let dst_bug = tmp.join("dst_bug.ultra");
+    std::fs::write(
+        &dst_bug,
+        "use std/dst\n\
+         io _seed () -> i64\n  eb = env_get \"ULTRA_DST_SEED\"\n  if eb != 0 && (bytes_len eb) > 0\n\
+           return parse_i64 (bytes_ptr eb) (bytes_len eb)\n  end\n  return 0\nend\n\
+         test dst_bug_case\n  s = _seed\n  r:DstRng = dst_rng_new s\n  assert_ne (dst_range r 0 20) 13\nend\n",
+    )
+    .unwrap();
+    let b_out = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["test", "--native", "--dst", "--seeds", "100", dst_bug.to_str().unwrap(), "--std-dir", std_s])
+        .output()
+        .unwrap();
+    assert!(!b_out.status.success(), "buggy DST must fail");
+    let b_err = String::from_utf8_lossy(&b_out.stderr).to_string();
+    assert!(b_err.contains("FAIL dst test (seed="), "bad DST fail err: {b_err}");
+    let seed_str = b_err.split("FAIL dst test (seed=").nth(1).unwrap().split(')').next().unwrap();
+    let rep_out = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["test", "--native", "--dst", "--seed", seed_str, dst_bug.to_str().unwrap(), "--std-dir", std_s])
+        .output()
+        .unwrap();
+    assert!(!rep_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&rep_out.stderr), b_err, "DST --seed replay diverged");
+
+    let dst_ok = tmp.join("dst_ok.ultra");
+    std::fs::write(
+        &dst_ok,
+        "use std/dst\n\
+         io _seed () -> i64\n  eb = env_get \"ULTRA_DST_SEED\"\n  if eb != 0 && (bytes_len eb) > 0\n\
+           return parse_i64 (bytes_ptr eb) (bytes_len eb)\n  end\n  return 0\nend\n\
+         test dst_ok_case\n  s = _seed\n  r1:DstRng = dst_rng_new s\n  r2:DstRng = dst_rng_new s\n\
+         assert_eq (dst_range r1 0 1000) (dst_range r2 0 1000)\nend\n",
+    )
+    .unwrap();
+    let ok_stdout = run_ok(
+        &nat_s3,
+        &["test", "--native", "--dst", "--seeds", "100", dst_ok.to_str().unwrap(), "--std-dir", std_s],
+        true,
+    );
+    assert!(
+        String::from_utf8_lossy(&ok_stdout).contains("DST PASS: 100/100 seeds (0..99)"),
+        "unexpected DST pass stdout: {}",
+        String::from_utf8_lossy(&ok_stdout)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

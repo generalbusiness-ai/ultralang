@@ -7,6 +7,7 @@ use std/arm64
 use std/macho
 use std/elf
 use std/x86_64
+use std/pe
 use std/wasm
 use std/checker
 use std/pull
@@ -17,9 +18,9 @@ io uc_usage ()
   io_write 1 "ultrac - standalone self-hosted UltraLang compiler (pure UltraLang)\n\n"
   io_write 1 "Usage:\n"
   io_write 1 "  ultrac check <file.ultra | dir> [--std-dir <dir>]\n"
-  io_write 1 "  ultrac build [--native] [--target wasm|wasi] [--arch arm64|x86_64] [--os macos|linux] <file.ultra | dir> -o <out> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac build [--native] [--target wasm|wasi|windows-x86_64] [--arch arm64|x86_64] [--os macos|linux|windows] <file.ultra | dir> -o <out> [--std-dir <dir>]\n"
   io_write 1 "  ultrac run [--native] <file.ultra | dir> [--std-dir <dir>] [-- args...]\n"
-  io_write 1 "  ultrac test [--native] <file.ultra | dir> [--std-dir <dir>]\n"
+  io_write 1 "  ultrac test [--native] [--dst [--seeds N] [--seed S]] <file.ultra | dir> [--std-dir <dir>]\n"
   io_write 1 "  ultrac hash <file.ultra | dir> [--std-dir <dir>]\n"
   io_write 1 "  ultrac format <file.ultra | dir> [--std-dir <dir>]\n"
   io_write 1 "  ultrac emit-c <file.ultra | dir> [--std-dir <dir>]\n"
@@ -194,151 +195,633 @@ io uc_is_top_decl_kw (wp, wl)
   return 0
 end
 
-# If `p[0..l]` is `std/<mod>.ultra` or `.../std/<mod>.ultra`, writes `std/<mod>` into `out` and returns 1.
-io uc_std_key (p, l, out:bytes)
+io uc_is_ident_start (ch)
+  if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+    return 1
+  end
+  return 0
+end
+
+# Normalizes slash-separated path `p[0..l]` (collapsing `//`, `.`, `a/..`).
+io uc_norm_path (p, l, out:bytes)
+  bytes_clear out
+  if l <= 0
+    bytes_push_u8 out '.'
+    return 0
+  end
+  is_abs = if (ptr_read_u8 p 0) == '/' then 1 else 0 end
+  soff:vec = vec_new 16
+  slen:vec = vec_new 16
+  i = 0
+  while i < l
+    while i < l && (ptr_read_u8 p i) == '/'
+      i += 1
+    end
+    if i >= l
+      break
+    end
+    st = i
+    while i < l && (ptr_read_u8 p i) != '/'
+      i += 1
+    end
+    cl = i - st
+    if cl == 1 && (ptr_read_u8 p st) == '.'
+      continue
+    end
+    if cl == 2 && (ptr_read_u8 p st) == '.' && (ptr_read_u8 p (st + 1)) == '.'
+      n = vec_len soff
+      if n > 0
+        lo = soff[n - 1]
+        ll = slen[n - 1]
+        if ll != 2 || (ptr_read_u8 p lo) != '.' || (ptr_read_u8 p (lo + 1)) != '.'
+          vec_pop soff
+          vec_pop slen
+          continue
+        end
+      end
+      if is_abs != 0
+        continue
+      end
+    end
+    vec_push soff st
+    vec_push slen cl
+  end
+  if is_abs != 0
+    bytes_push_u8 out '/'
+  end
+  n = vec_len soff
+  if n == 0
+    if is_abs == 0
+      bytes_push_u8 out '.'
+    end
+    return 0
+  end
+  for k in 0..n
+    if k > 0
+      bytes_push_u8 out '/'
+    end
+    bytes_push out (p + soff[k]) slen[k]
+  end
+  return 0
+end
+
+# Canonical `std/<subpath>` key for paths under `<std_dir>/...` or `.../std/...`.
+# Handles `<mod>.ultra`, `<dir>/lib.ultra`, and `<dir>/<submod>.ultra`.
+io uc_std_key_ex (sd_p, sd_l, p, l, out:bytes)
   bytes_clear out
   if (uc_ends_with_ultra p l) == 0
     return 0
   end
-  last_sl = -1
-  for i in 0..l
-    if (ptr_read_u8 p i) == '/'
-      last_sl = i
+  sub_s = -1
+  if sd_l > 0 && l > sd_l + 1 && (mem_eq p sd_p sd_l) != 0 && (ptr_read_u8 p sd_l) == '/'
+    sub_s = sd_l + 1
+  elif l > 4 && (mem_eq p "std/" 4) != 0
+    sub_s = 4
+  else
+    # Scan for `/std/` segment
+    for i in 0..l
+      if i + 5 <= l && (mem_eq (p + i) "/std/" 5) != 0
+        sub_s = i + 5
+        break
+      end
     end
   end
-  if last_sl < 3
+  if sub_s < 0 || sub_s >= l - 6
     return 0
   end
-  # Check parent dir is `std` (either exact `std/...` or `.../std/...`)
-  if (mem_eq (p + (last_sl - 3)) "std" 3) == 0
-    return 0
+  sub_l = (l - 6) - sub_s
+  # Strip trailing `/lib` so `std/net/lib.ultra` maps to canonical key `std/net`.
+  if sub_l > 4 && (mem_eq (p + sub_s + (sub_l - 4)) "/lib" 4) != 0
+    sub_l -= 4
   end
-  if last_sl > 3 && (ptr_read_u8 p (last_sl - 4)) != '/'
-    return 0
-  end
-  mod_s = last_sl + 1
-  mod_l = (l - 6) - mod_s
-  if mod_l <= 0
+  if sub_l <= 0
     return 0
   end
   bytes_push out "std/"
-  bytes_push out (p + mod_s) mod_l
+  bytes_push out (p + sub_s) sub_l
   return 1
 end
 
-# Load a single .ultra file, recursively resolving `use std/<mod>` and `use "path"`,
-# deduplicating modules via `ld.visited` (by logical key, resolved path, and canonical `std/<mod>` key).
-io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l, proj:bytes, is_std)
+# Parses col-0 `use <spec> [as <alias>]` or `use "<spec>" [as <alias>]`.
+# Returns 0=not a use line, 1=bare spec, 2=quoted spec, -1=syntax error.
+io uc_parse_use_line (lp, ll, spec_out:bytes, alias_out:bytes)
+  bytes_clear spec_out
+  bytes_clear alias_out
+  if ll < 5
+    return 0
+  end
+  if (mem_eq lp "use" 3) == 0
+    return 0
+  end
+  c3 = ptr_read_u8 lp 3
+  if c3 != ' ' && c3 != '\t'
+    return 0
+  end
+  j = uc_skip_ws lp ll 3
+  if j >= ll
+    return 0
+  end
+  c0 = ptr_read_u8 lp j
+  if c0 == '=' || c0 == '+' || c0 == '-' || c0 == '*' || c0 == '(' || c0 == '#'
+    return 0
+  end
+  kind = 1
+  k = j
+  if c0 == '"'
+    kind = 2
+    k = j + 1
+    while k < ll && (ptr_read_u8 lp k) != '"'
+      k += 1
+    end
+    if k >= ll
+      return -1
+    end
+    ul = k - (j + 1)
+    if ul <= 0
+      return -1
+    end
+    bytes_push spec_out (lp + j + 1) ul
+    k += 1
+  else
+    while k < ll
+      ck = ptr_read_u8 lp k
+      if ck == ' ' || ck == '\t' || ck == '\r' || ck == '#'
+        break
+      end
+      if ck == '/' && k + 1 < ll && (ptr_read_u8 lp (k + 1)) == '/'
+        break
+      end
+      k += 1
+    end
+    sl = k - j
+    if sl <= 0
+      return -1
+    end
+    bytes_push spec_out (lp + j) sl
+  end
+  # Optional `as <alias>`
+  a = uc_skip_ws lp ll k
+  if a + 3 <= ll && (mem_eq (lp + a) "as" 2) != 0
+    ca = ptr_read_u8 lp (a + 2)
+    if ca == ' ' || ca == '\t'
+      b = uc_skip_ws lp ll (a + 2)
+      if b >= ll || (uc_is_ident_start (ptr_read_u8 lp b)) == 0
+        return -1
+      end
+      be = b
+      while be < ll && (uc_is_ident_ch (ptr_read_u8 lp be)) != 0
+        be += 1
+      end
+      bytes_push alias_out (lp + b) (be - b)
+    end
+  end
+  return kind
+end
+
+# Resolves `spec` (bare `std/...`, `./rel`, `../rel`, `<dir>/<submod>`, or quoted `"..."`)
+# to an existing normalized path `<path>.ultra`, `<path>/lib.ultra`, or `<path>`.
+# Returns 1 if found, 0 otherwise; sets `out_is_std[0] = 1` for `std/` imports.
+io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_path:bytes, out_is_std:i64[])
+  cand = bytes_new 256
+  probe = bytes_new 256
+  if is_quoted == 0 && sp_l > 4 && (mem_eq sp_p "std/" 4) != 0
+    out_is_std[0] = 1
+    sd:bytes = ld.std_dir
+    bytes_push cand (bytes_ptr sd) (bytes_len sd)
+    bytes_push_u8 cand '/'
+    bytes_push cand (sp_p + 4) (sp_l - 4)
+  else
+    out_is_std[0] = 0
+    if (ptr_read_u8 sp_p 0) == '/'
+      bytes_push cand sp_p sp_l
+    else
+      bytes_push cand bd_p bd_l
+      bytes_push_u8 cand '/'
+      bytes_push cand sp_p sp_l
+    end
+  end
+  cp = bytes_ptr cand
+  cl = bytes_len cand
+  if (uc_ends_with_ultra cp cl) != 0
+    uc_norm_path cp cl out_path
+    if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
+      return 1
+    end
+    return 0
+  end
+  # 1. Try `<cand>.ultra`
+  bytes_clear probe
+  bytes_push probe cp cl
+  bytes_push probe ".ultra"
+  uc_norm_path (bytes_ptr probe) (bytes_len probe) out_path
+  if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
+    return 1
+  end
+  # 2. Try `<cand>/lib.ultra`
+  bytes_clear probe
+  bytes_push probe cp cl
+  bytes_push probe "/lib.ultra"
+  uc_norm_path (bytes_ptr probe) (bytes_len probe) out_path
+  if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
+    return 1
+  end
+  # 3. Try exact `<cand>`
+  uc_norm_path cp cl out_path
+  if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
+    return 1
+  end
+  return 0
+end
+
+# Parses col-0 `export sym1 sym2 ...` (space or comma separated). Returns 1 if export line, else 0.
+io uc_parse_export_line (lp, ll, exp_map)
+  if ll < 7
+    return 0
+  end
+  if (mem_eq lp "export" 6) == 0
+    return 0
+  end
+  c6 = ptr_read_u8 lp 6
+  if c6 != ' ' && c6 != '\t'
+    return 0
+  end
+  i = uc_skip_ws lp ll 6
+  if i >= ll || (uc_next_non_ws_is_op lp ll 6) != 0
+    return 0
+  end
+  while i < ll
+    c = ptr_read_u8 lp i
+    if c == '#'
+      break
+    end
+    if c == '/' && i + 1 < ll && (ptr_read_u8 lp (i + 1)) == '/'
+      break
+    end
+    if c == ' ' || c == '\t' || c == ',' || c == '\r'
+      i += 1
+      continue
+    end
+    if (uc_is_ident_start c) != 0
+      s = i
+      while i < ll && (uc_is_ident_ch (ptr_read_u8 lp i)) != 0
+        i += 1
+      end
+      map_set_i64 exp_map (lp + s) (i - s) 1
+    else
+      break
+    end
+  end
+  return 1
+end
+
+# Extracts top-level declared symbol name from `fn|io|const|struct <name>` at col 0.
+# Returns 1 if matched (writing name into `name_out`), else 0.
+io uc_extract_top_decl_name (lp, ll, name_out:bytes)
+  bytes_clear name_out
+  if ll < 4
+    return 0
+  end
+  kw_l = 0
+  need_lparen = 0
+  if (mem_eq lp "fn" 2) != 0 && ((ptr_read_u8 lp 2) == ' ' || (ptr_read_u8 lp 2) == '\t')
+    kw_l = 2
+    need_lparen = 1
+  elif (mem_eq lp "io" 2) != 0 && ((ptr_read_u8 lp 2) == ' ' || (ptr_read_u8 lp 2) == '\t')
+    kw_l = 2
+    need_lparen = 1
+  elif ll >= 7 && (mem_eq lp "const" 5) != 0 && ((ptr_read_u8 lp 5) == ' ' || (ptr_read_u8 lp 5) == '\t')
+    kw_l = 5
+  elif ll >= 8 && (mem_eq lp "struct" 6) != 0 && ((ptr_read_u8 lp 6) == ' ' || (ptr_read_u8 lp 6) == '\t')
+    kw_l = 6
+  else
+    return 0
+  end
+  if need_lparen != 0 && (uc_line_has_lparen lp ll kw_l) == 0
+    return 0
+  end
+  j = uc_skip_ws lp ll kw_l
+  if j >= ll || (uc_is_ident_start (ptr_read_u8 lp j)) == 0
+    return 0
+  end
+  k = j
+  while k < ll && (uc_is_ident_ch (ptr_read_u8 lp k)) != 0
+    k += 1
+  end
+  bytes_push name_out (lp + j) (k - j)
+  return 1
+end
+
+# Formats `cycle: a -> b -> a` from the active DFS stack `stack:vec` of `bytes`.
+io uc_set_cycle_err (ld:UltracLoader, stack:vec, np, nl)
+  msg = bytes_new 256
+  bytes_push msg "cycle: "
+  sn = vec_len stack
+  started = 0
+  for si in 0..sn
+    sb:bytes = stack[si]
+    sp = bytes_ptr sb
+    sl = bytes_len sb
+    if started == 0 && sl == nl && (mem_eq sp np nl) != 0
+      started = 1
+    end
+    if started != 0
+      bytes_push msg sp sl
+      bytes_push msg " -> "
+    end
+  end
+  bytes_push msg np nl
+  uc_set_err ld (bytes_ptr msg) (bytes_len msg)
+  return 0
+end
+
+# Token-aware rewriter for file-private `_name`/non-exported mangling & `alias.sym` resolution.
+# Preserves string/char literals, comments, and struct field accesses (`.field`) verbatim.
+# Returns 1 on success, 0 on private/unexported symbol access error.
+io uc_emit_rewritten_line (ld:UltracLoader, lp, ll, mod_id, priv_map, aliases, mod_privs:vec, mod_has_exp:vec, mod_exps:vec, out:bytes, proj:bytes, is_std)
+  lbuf = bytes_new (ll + 32)
+  pos = 0
+  prev_ch = 0
+  while pos < ll
+    c = ptr_read_u8 lp pos
+    # Comments: copy rest of line verbatim
+    if c == '#' || (c == '/' && pos + 1 < ll && (ptr_read_u8 lp (pos + 1)) == '/')
+      bytes_push lbuf (lp + pos) (ll - pos)
+      break
+    end
+    # String literal `"..."`
+    if c == '"'
+      bytes_push_u8 lbuf c
+      pos += 1
+      while pos < ll
+        sc = ptr_read_u8 lp pos
+        bytes_push_u8 lbuf sc
+        pos += 1
+        if sc == '\\' && pos < ll
+          bytes_push_u8 lbuf (ptr_read_u8 lp pos)
+          pos += 1
+          continue
+        end
+        if sc == '"'
+          break
+        end
+      end
+      prev_ch = '"'
+      continue
+    end
+    # Char literal `'...'`
+    if c == '\''
+      bytes_push_u8 lbuf c
+      pos += 1
+      while pos < ll
+        sc = ptr_read_u8 lp pos
+        bytes_push_u8 lbuf sc
+        pos += 1
+        if sc == '\\' && pos < ll
+          bytes_push_u8 lbuf (ptr_read_u8 lp pos)
+          pos += 1
+          continue
+        end
+        if sc == '\''
+          break
+        end
+      end
+      prev_ch = '\''
+      continue
+    end
+    # Identifier
+    if (uc_is_ident_start c) != 0
+      we = pos
+      while we < ll && (uc_is_ident_ch (ptr_read_u8 lp we)) != 0
+        we += 1
+      end
+      il = we - pos
+      if prev_ch == '.'
+        bytes_push lbuf (lp + pos) il
+        pos = we
+        prev_ch = 'a'
+        continue
+      end
+      # Check `alias.sym`
+      if aliases != 0 && we + 1 < ll && (ptr_read_u8 lp we) == '.' && (uc_is_ident_start (ptr_read_u8 lp (we + 1))) != 0 && (map_has aliases (lp + pos) il) != 0
+        se = we + 1
+        while se < ll && (uc_is_ident_ch (ptr_read_u8 lp se)) != 0
+          se += 1
+        end
+        sym_p = lp + we + 1
+        sym_l = se - (we + 1)
+        t_mid = map_get_i64 aliases (lp + pos) il 0
+        if t_mid > 0
+          if sym_l >= 2 && (ptr_read_u8 sym_p 0) == '_' && (ptr_read_u8 sym_p 1) != '_'
+            uc_set_err2 ld "cannot access private symbol: " 30 (lp + pos) (se - pos)
+            return 0
+          end
+          if mod_has_exp[t_mid] != 0
+            t_em = mod_exps[t_mid]
+            if t_em == 0 || (map_has t_em sym_p sym_l) == 0
+              uc_set_err2 ld "symbol not exported: " 21 (lp + pos) (se - pos)
+              return 0
+            end
+          end
+          t_pm = mod_privs[t_mid]
+          if t_pm != 0 && (map_has t_pm sym_p sym_l) != 0
+            uc_set_err2 ld "cannot access private symbol: " 30 (lp + pos) (se - pos)
+            return 0
+          end
+        end
+        bytes_push lbuf sym_p sym_l
+        pos = se
+        prev_ch = 'a'
+        continue
+      end
+      # Check file-private symbol mangling (`__m<mod_id>_<ident>`)
+      if priv_map != 0 && (map_has priv_map (lp + pos) il) != 0
+        bytes_push lbuf "__m"
+        bytes_push_i64 lbuf mod_id
+        bytes_push_u8 lbuf '_'
+        bytes_push lbuf (lp + pos) il
+        pos = we
+        prev_ch = 'a'
+        continue
+      end
+      bytes_push lbuf (lp + pos) il
+      pos = we
+      prev_ch = 'a'
+      continue
+    end
+    bytes_push_u8 lbuf c
+    prev_ch = c
+    pos += 1
+  end
+  bytes_push out (bytes_ptr lbuf) (bytes_len lbuf)
+  bytes_push_u8 out 10
+  if is_std == 0 && proj != 0
+    bytes_push proj (bytes_ptr lbuf) (bytes_len lbuf)
+    bytes_push_u8 proj 10
+  end
+  return 1
+end
+
+io uc_ctx_new (ld:UltracLoader)
+  ctx:vec = vec_new 8
+  vec_push ctx (vec_new 16)
+  vec_push ctx (map_new)
+  mp:vec = vec_new 32
+  mhe:vec = vec_new 32
+  me:vec = vec_new 32
+  vec_push mp 0
+  vec_push mhe 0
+  vec_push me 0
+  vec_push ctx mp
+  vec_push ctx mhe
+  vec_push ctx me
+  sd_norm = bytes_new 64
+  sd:bytes = ld.std_dir
+  uc_norm_path (bytes_ptr sd) (bytes_len sd) sd_norm
+  vec_push ctx sd_norm
+  return ctx
+end
+
+# Load a single .ultra file with 3-color DFS (diamond dedup + cycle detection),
+# hierarchical `lib.ultra` + `./rel` + `../rel` + `std/...` + `as alias` + `_private` + `export`!
+io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std)
+  stack:vec = ctx[0]
+  mod_ids = ctx[1]
+  mod_privs:vec = ctx[2]
+  mod_has_exp:vec = ctx[3]
+  mod_exps:vec = ctx[4]
+  sd_norm:bytes = ctx[5]
+
+  norm = bytes_new 256
+  uc_norm_path path_p path_l norm
+  np = bytes_ptr norm
+  nl = bytes_len norm
+
   skey = bytes_new 64
-  has_skey = uc_std_key path_p path_l skey
-  if (map_has ld.visited key_p key_l) != 0 || (map_has ld.visited path_p path_l) != 0
+  has_skey = uc_std_key_ex (bytes_ptr sd_norm) (bytes_len sd_norm) np nl skey
+  st = map_get_i64 ld.visited np nl 0
+  if st == 0 && has_skey != 0
+    st = map_get_i64 ld.visited (bytes_ptr skey) (bytes_len skey) 0
+  end
+  if st == 1
+    uc_set_cycle_err ld stack np nl
+    return 0
+  end
+  if st == 2
     return 1
   end
-  if has_skey != 0 && (map_has ld.visited (bytes_ptr skey) (bytes_len skey)) != 0
-    return 1
+
+  raw = file_read np nl
+  if raw == 0
+    uc_set_err2 ld "cannot read file: " 18 np nl
+    return 0
   end
-  map_set_i64 ld.visited key_p key_l 1
-  map_set_i64 ld.visited path_p path_l 1
+
+  # Mark IN-PROGRESS (1) and push onto DFS stack
+  map_set_i64 ld.visited np nl 1
   if has_skey != 0
     map_set_i64 ld.visited (bytes_ptr skey) (bytes_len skey) 1
   end
-  raw = file_read path_p path_l
-  if raw == 0
-    uc_set_err2 ld "cannot read file: " 18 path_p path_l
-    return 0
-  end
-  ld.file_n = ld.file_n + 1
+  vec_push stack norm
+
   basedir = bytes_new 128
-  uc_dirname path_p path_l basedir
+  uc_dirname np nl basedir
   rp = bytes_ptr raw
   rl = bytes_len raw
 
-  # Pass 1: Resolve and inline all `use std/<mod>` and `use "rel/path"` dependencies first.
-  mkey = bytes_new 128
+  # Pass 1: Resolve and recursively load all `use` dependencies first; collect `as <alias>` bindings.
+  aliases = map_new
+  alias_cnt = 0
+  uspec = bytes_new 128
+  ualias = bytes_new 64
   mpath = bytes_new 256
+  mskey = bytes_new 64
+  is_std_flag = array i64 1
   for_lines lp ll in rp rl
-    s = uc_skip_ws lp ll 0
-    if s + 4 >= ll
+    ukind = uc_parse_use_line lp ll uspec ualias
+    if ukind == 0
       continue
     end
-    if (mem_eq (lp + s) "use" 3) == 0
-      continue
+    if ukind < 0
+      uc_set_err ld "invalid use directive" 21
+      return 0
     end
-    c3 = ptr_read_u8 lp (s + 3)
-    if c3 != ' ' && c3 != '\t'
-      continue
+    is_q = if ukind == 2 then 1 else 0 end
+    if (uc_resolve_module ld (bytes_ptr basedir) (bytes_len basedir) (bytes_ptr uspec) (bytes_len uspec) is_q mpath is_std_flag) == 0
+      uc_set_err2 ld "cannot resolve module: " 23 (bytes_ptr uspec) (bytes_len uspec)
+      return 0
     end
-    j = uc_skip_ws lp ll (s + 3)
-    if j >= ll
-      continue
+    sub_std = if is_std != 0 || is_std_flag[0] != 0 then 1 else 0 end
+    if (uc_load_file_ex ld ctx (bytes_ptr mpath) (bytes_len mpath) proj sub_std) == 0
+      return 0
     end
-    # Case 1: `use std/<mod>`
-    if j + 4 < ll && (mem_eq (lp + j) "std/" 4) != 0
-      k = j + 4
-      while k < ll
-        ck = ptr_read_u8 lp k
-        if ck == ' ' || ck == '\t' || ck == '\r' || ck == '#'
-          break
-        end
-        k += 1
+    if (bytes_len ualias) > 0
+      t_mid = map_get_i64 mod_ids (bytes_ptr mpath) (bytes_len mpath) 0
+      if t_mid == 0 && (uc_std_key_ex (bytes_ptr sd_norm) (bytes_len sd_norm) (bytes_ptr mpath) (bytes_len mpath) mskey) != 0
+        t_mid = map_get_i64 mod_ids (bytes_ptr mskey) (bytes_len mskey) 0
       end
-      ml = k - (j + 4)
-      if ml <= 0
-        uc_set_err ld "invalid use std/<mod> directive" 31
-        return 0
-      end
-      bytes_clear mkey
-      bytes_push mkey "std/"
-      bytes_push mkey (lp + j + 4) ml
-      sd:bytes = ld.std_dir
-      bytes_clear mpath
-      bytes_push mpath (bytes_ptr sd) (bytes_len sd)
-      bytes_push_u8 mpath '/'
-      bytes_push mpath (lp + j + 4) ml
-      bytes_push mpath ".ultra"
-      if (uc_load_file ld (bytes_ptr mpath) (bytes_len mpath) (bytes_ptr mkey) (bytes_len mkey) proj 1) == 0
-        return 0
-      end
-      continue
-    end
-    # Case 2: `use "relative/or/abs/path"`
-    if (ptr_read_u8 lp j) == '"'
-      k = j + 1
-      while k < ll && (ptr_read_u8 lp k) != '"'
-        k += 1
-      end
-      if k >= ll
-        uc_set_err ld "unterminated string in use directive" 36
-        return 0
-      end
-      up = lp + j + 1
-      ul = k - (j + 1)
-      if ul <= 0
-        uc_set_err ld "empty path in use directive" 27
-        return 0
-      end
-      bytes_clear mpath
-      if (ptr_read_u8 up 0) == '/'
-        bytes_push mpath up ul
-      else
-        bytes_push mpath (bytes_ptr basedir) (bytes_len basedir)
-        bytes_push_u8 mpath '/'
-        bytes_push mpath up ul
-      end
-      probe = file_read (bytes_ptr mpath) (bytes_len mpath)
-      if probe == 0 && (uc_ends_with_ultra (bytes_ptr mpath) (bytes_len mpath)) == 0
-        bytes_push mpath ".ultra"
-      end
-      if (uc_load_file ld (bytes_ptr mpath) (bytes_len mpath) (bytes_ptr mpath) (bytes_len mpath) proj is_std) == 0
-        return 0
-      end
-      continue
+      map_set_i64 aliases (bytes_ptr ualias) (bytes_len ualias) t_mid
+      alias_cnt += 1
     end
   end
 
-  # Pass 2: Append declarations to `ld.merged` (stripping resolved `use` lines) and count fn/io headers.
-  # Also append non-`std/` project sources to `proj` for fast `std/checker` formal verification.
+  # Assign unique 1-based module id and scan `export` + top-level declarations for privacy mangling.
+  ld.file_n = ld.file_n + 1
+  mod_id = ld.file_n
+  exp_map = map_new
+  has_exp = 0
+  decl_names:vec = vec_new 16
+  dname = bytes_new 64
+  for_lines lp ll in rp rl
+    if (uc_parse_export_line lp ll exp_map) != 0
+      has_exp = 1
+      continue
+    end
+    if (uc_extract_top_decl_name lp ll dname) != 0
+      nb = bytes_new (bytes_len dname)
+      bytes_push nb (bytes_ptr dname) (bytes_len dname)
+      vec_push decl_names nb
+    end
+  end
+
+  priv_map = map_new
+  priv_cnt = 0
+  dn = vec_len decl_names
+  for di in 0..dn
+    db:bytes = decl_names[di]
+    dp = bytes_ptr db
+    dl = bytes_len db
+    is_priv = 0
+    # Single-leading-underscore `_name` (NOT `__name`) is file-private
+    if dl >= 2 && (ptr_read_u8 dp 0) == '_' && (ptr_read_u8 dp 1) != '_'
+      is_priv = 1
+    end
+    # Explicit `export`: non-exported top-level declarations (except `main`) are file-private
+    if has_exp != 0 && (str_eq dp dl "main") == 0 && (map_has exp_map dp dl) == 0
+      is_priv = 1
+    end
+    if is_priv != 0
+      map_set_i64 priv_map dp dl 1
+      priv_cnt += 1
+    end
+  end
+
+  while (vec_len mod_privs) <= mod_id
+    vec_push mod_privs 0
+    vec_push mod_has_exp 0
+    vec_push mod_exps 0
+  end
+  mod_privs[mod_id] = if priv_cnt > 0 then priv_map else 0 end
+  mod_has_exp[mod_id] = has_exp
+  mod_exps[mod_id] = if has_exp != 0 then exp_map else 0 end
+  map_set_i64 mod_ids np nl mod_id
+  if has_skey != 0
+    map_set_i64 mod_ids (bytes_ptr skey) (bytes_len skey) mod_id
+  end
+
+  # Pass 2: Emit declarations into `ld.merged` (stripping `use` and `export` lines),
+  # applying token-aware `_private` mangling & `alias.sym` rewriting when needed (0 overhead fast path otherwise!).
   out:bytes = ld.merged
+  need_rw = if priv_cnt > 0 || alias_cnt > 0 then 1 else 0 end
   for_lines lp ll in rp rl
     s = uc_skip_ws lp ll 0
     if s >= ll
@@ -359,8 +842,8 @@ io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l, proj:bytes, is_s
     wl = we - s
     is_col0 = if s == 0 then 1 else 0 end
     next_op = uc_next_non_ws_is_op lp ll we
-    # Skip `use` lines (already resolved above)
-    if is_col0 != 0 && wl == 3 && (mem_eq (lp + s) "use" 3) != 0 && next_op == 0
+    # Skip `use` and `export` directives (already resolved above)
+    if is_col0 != 0 && next_op == 0 && ((wl == 3 && (mem_eq (lp + s) "use" 3) != 0) || (wl == 6 && (mem_eq (lp + s) "export" 6) != 0))
       bytes_push_u8 out 10
       if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
       continue
@@ -373,17 +856,33 @@ io uc_load_file (ld:UltracLoader, path_p, path_l, key_p, key_l, proj:bytes, is_s
         ld.io_n = ld.io_n + 1
       end
     end
-    bytes_push out lp ll
-    bytes_push_u8 out 10
-    if is_std == 0 && proj != 0
-      bytes_push proj lp ll
-      bytes_push_u8 proj 10
+    if need_rw != 0
+      pm_arg = if priv_cnt > 0 then priv_map else 0 end
+      al_arg = if alias_cnt > 0 then aliases else 0 end
+      if (uc_emit_rewritten_line ld lp ll mod_id pm_arg al_arg mod_privs mod_has_exp mod_exps out proj is_std) == 0
+        return 0
+      end
+    else
+      bytes_push out lp ll
+      bytes_push_u8 out 10
+      if is_std == 0 && proj != 0
+        bytes_push proj lp ll
+        bytes_push_u8 proj 10
+      end
     end
+  end
+
+  # Pop DFS stack and mark DONE (2) for diamond deduplication
+  vec_pop stack
+  map_set_i64 ld.visited np nl 2
+  if has_skey != 0
+    map_set_i64 ld.visited (bytes_ptr skey) (bytes_len skey) 2
   end
   return 1
 end
 
 io uc_load_target (ld:UltracLoader, tp, tl, proj:bytes)
+  ctx:vec = uc_ctx_new ld
   if (uc_is_dir tp tl) != 0
     # Strip trailing '/' if present (except root "/")
     eff_l = tl
@@ -444,7 +943,7 @@ io uc_load_target (ld:UltracLoader, tp, tl, proj:bytes)
           bytes_push_u8 full '/'
         end
         bytes_push full np nl
-        if (uc_load_file ld (bytes_ptr full) (bytes_len full) (bytes_ptr full) (bytes_len full) proj 0) == 0
+        if (uc_load_file_ex ld ctx (bytes_ptr full) (bytes_len full) proj 0) == 0
           return 0
         end
       end
@@ -460,14 +959,14 @@ io uc_load_target (ld:UltracLoader, tp, tl, proj:bytes)
           bytes_push_u8 full '/'
         end
         bytes_push full np nl
-        if (uc_load_file ld (bytes_ptr full) (bytes_len full) (bytes_ptr full) (bytes_len full) proj 0) == 0
+        if (uc_load_file_ex ld ctx (bytes_ptr full) (bytes_len full) proj 0) == 0
           return 0
         end
       end
     end
     return 1
   end
-  return uc_load_file ld tp tl tp tl proj 0
+  return uc_load_file_ex ld ctx tp tl proj 0
 end
 
 io uc_contains_sub (hp, hl, np, nl)
@@ -753,6 +1252,66 @@ io uc_cmd_live (argc)
   exit 1
 end
 
+# Runs a compiled test binary in Deterministic Simulation Testing (`--dst`) mode:
+# sweeps `0..dst_seeds-1` (or replays exact `--seed S`), passing seed via both
+# `ULTRA_DST_SEED` / `ULTRA_DST_SEEDS` env vars AND argv[1], stopping on first failure
+# with an exact copy-pasteable reproduction command!
+io uc_run_dst_tests (tpath:bytes, tgt_p, tgt_l, native_mode, dst_seeds, dst_has_seed, dst_seed)
+  start_s = if dst_has_seed != 0 then dst_seed else 0 end
+  count_s = if dst_has_seed != 0 then 1 else dst_seeds end
+  cmd = bytes_new 512
+  iter_out = bytes_new 512
+  for k in 0..count_s
+    s = start_s + k
+    bytes_clear cmd
+    bytes_push cmd "ULTRA_DST_SEED="
+    bytes_push_i64 cmd s
+    bytes_push cmd " ULTRA_DST_SEEDS="
+    bytes_push_i64 cmd count_s
+    bytes_push_u8 cmd ' '
+    uc_push_sh_quoted cmd (bytes_ptr tpath) (bytes_len tpath)
+    bytes_push_u8 cmd ' '
+    bytes_push_i64 cmd s
+    bytes_clear iter_out
+    rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) iter_out
+    if rc != 0
+      if (bytes_len iter_out) > 0
+        io_write 2 (bytes_ptr iter_out) (bytes_len iter_out)
+      end
+      msg = bytes_new 256
+      bytes_push msg "FAIL dst test (seed="
+      bytes_push_i64 msg s
+      bytes_push msg ") — replay with: ultrac test "
+      if native_mode != 0
+        bytes_push msg "--native "
+      end
+      bytes_push msg "--dst --seed "
+      bytes_push_i64 msg s
+      bytes_push_u8 msg ' '
+      bytes_push msg tgt_p tgt_l
+      bytes_push_u8 msg 10
+      io_write 2 (bytes_ptr msg) (bytes_len msg)
+      return rc
+    end
+  end
+  ok_msg = bytes_new 128
+  if dst_has_seed != 0
+    bytes_push ok_msg "DST PASS: 1/1 seed (seed="
+    bytes_push_i64 ok_msg dst_seed
+    bytes_push ok_msg ")\n"
+  else
+    bytes_push ok_msg "DST PASS: "
+    bytes_push_i64 ok_msg count_s
+    bytes_push_u8 ok_msg '/'
+    bytes_push_i64 ok_msg count_s
+    bytes_push ok_msg " seeds (0.."
+    bytes_push_i64 ok_msg (count_s - 1)
+    bytes_push ok_msg ")\n"
+  end
+  io_write 1 (bytes_ptr ok_msg) (bytes_len ok_msg)
+  return 0
+end
+
 io main ()
   argc = arg_count
   if argc == 0
@@ -796,7 +1355,12 @@ io main ()
   target_os = 0
   os_explicit = 0
   target_arch = 0
+  arch_explicit = 0
   target_wasm = 0
+  dst_mode = 0
+  dst_seeds = 100
+  dst_has_seed = 0
+  dst_seed = 0
   run_args_start = argc
 
   i = 1
@@ -816,6 +1380,81 @@ io main ()
       i += 1
       continue
     end
+    if (str_eq ap al "--dst") != 0
+      dst_mode = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--seeds") != 0
+      if i + 1 >= argc
+        io_write 2 "ultrac: --seeds requires a positive integer\n"
+        exit 1
+      end
+      i += 1
+      sp = arg_ptr i
+      sl = arg_len i
+      if (uc_is_valid_i64_str sp sl) == 0
+        io_write 2 "ultrac: invalid --seeds value\n"
+        exit 1
+      end
+      sv = parse_i64 sp sl
+      if sv < 1
+        io_write 2 "ultrac: --seeds must be >= 1\n"
+        exit 1
+      end
+      dst_mode = 1
+      dst_seeds = sv
+      i += 1
+      continue
+    end
+    if al > 8 && (mem_eq ap "--seeds=" 8) != 0
+      sp = ap + 8
+      sl = al - 8
+      if (uc_is_valid_i64_str sp sl) == 0
+        io_write 2 "ultrac: invalid --seeds value\n"
+        exit 1
+      end
+      sv = parse_i64 sp sl
+      if sv < 1
+        io_write 2 "ultrac: --seeds must be >= 1\n"
+        exit 1
+      end
+      dst_mode = 1
+      dst_seeds = sv
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--seed") != 0
+      if i + 1 >= argc
+        io_write 2 "ultrac: --seed requires an integer\n"
+        exit 1
+      end
+      i += 1
+      sp = arg_ptr i
+      sl = arg_len i
+      if (uc_is_valid_i64_str sp sl) == 0
+        io_write 2 "ultrac: invalid --seed value\n"
+        exit 1
+      end
+      dst_mode = 1
+      dst_has_seed = 1
+      dst_seed = parse_i64 sp sl
+      i += 1
+      continue
+    end
+    if al > 7 && (mem_eq ap "--seed=" 7) != 0
+      sp = ap + 7
+      sl = al - 7
+      if (uc_is_valid_i64_str sp sl) == 0
+        io_write 2 "ultrac: invalid --seed value\n"
+        exit 1
+      end
+      dst_mode = 1
+      dst_has_seed = 1
+      dst_seed = parse_i64 sp sl
+      i += 1
+      continue
+    end
     if (str_eq ap al "--target") != 0
       if i + 1 >= argc
         io_write 2 "ultrac: --target requires wasm, wasi, arm64, or x86_64\n"
@@ -831,13 +1470,43 @@ io main ()
       elif (str_eq tp tl "arm64") != 0 || (str_eq tp tl "aarch64") != 0
         target_wasm = 0
         target_arch = 0
+        arch_explicit = 1
       elif (str_eq tp tl "x86_64") != 0 || (str_eq tp tl "amd64") != 0
         target_wasm = 0
         target_arch = 1
+        arch_explicit = 1
+      elif (str_eq tp tl "windows-x86_64") != 0 || (str_eq tp tl "windows-amd64") != 0 || (str_eq tp tl "win64") != 0 || (str_eq tp tl "windows") != 0 || (str_eq tp tl "pe") != 0
+        target_wasm = 0
+        target_arch = 1
+        arch_explicit = 1
+        target_os = 2
+        os_explicit = 1
+        native_mode = 1
+      elif (str_eq tp tl "linux-x86_64") != 0 || (str_eq tp tl "linux-amd64") != 0
+        target_wasm = 0
+        target_arch = 1
+        arch_explicit = 1
+        target_os = 1
+        os_explicit = 1
+        native_mode = 1
+      elif (str_eq tp tl "linux-arm64") != 0 || (str_eq tp tl "linux-aarch64") != 0
+        target_wasm = 0
+        target_arch = 0
+        arch_explicit = 1
+        target_os = 1
+        os_explicit = 1
+        native_mode = 1
+      elif (str_eq tp tl "macos-arm64") != 0 || (str_eq tp tl "darwin-arm64") != 0
+        target_wasm = 0
+        target_arch = 0
+        arch_explicit = 1
+        target_os = 0
+        os_explicit = 1
+        native_mode = 1
       else
         io_write 2 "ultrac: unknown --target '"
         io_write 2 tp tl
-        io_write 2 "' (expected wasm, wasi, arm64, or x86_64)\n"
+        io_write 2 "' (expected wasm, wasi, windows-x86_64, linux-x86_64, linux-arm64, macos-arm64, arm64, or x86_64)\n"
         exit 1
       end
       i += 1
@@ -853,13 +1522,43 @@ io main ()
       elif (str_eq tp tl "arm64") != 0 || (str_eq tp tl "aarch64") != 0
         target_wasm = 0
         target_arch = 0
+        arch_explicit = 1
       elif (str_eq tp tl "x86_64") != 0 || (str_eq tp tl "amd64") != 0
         target_wasm = 0
         target_arch = 1
+        arch_explicit = 1
+      elif (str_eq tp tl "windows-x86_64") != 0 || (str_eq tp tl "windows-amd64") != 0 || (str_eq tp tl "win64") != 0 || (str_eq tp tl "windows") != 0 || (str_eq tp tl "pe") != 0
+        target_wasm = 0
+        target_arch = 1
+        arch_explicit = 1
+        target_os = 2
+        os_explicit = 1
+        native_mode = 1
+      elif (str_eq tp tl "linux-x86_64") != 0 || (str_eq tp tl "linux-amd64") != 0
+        target_wasm = 0
+        target_arch = 1
+        arch_explicit = 1
+        target_os = 1
+        os_explicit = 1
+        native_mode = 1
+      elif (str_eq tp tl "linux-arm64") != 0 || (str_eq tp tl "linux-aarch64") != 0
+        target_wasm = 0
+        target_arch = 0
+        arch_explicit = 1
+        target_os = 1
+        os_explicit = 1
+        native_mode = 1
+      elif (str_eq tp tl "macos-arm64") != 0 || (str_eq tp tl "darwin-arm64") != 0
+        target_wasm = 0
+        target_arch = 0
+        arch_explicit = 1
+        target_os = 0
+        os_explicit = 1
+        native_mode = 1
       else
         io_write 2 "ultrac: unknown --target '"
         io_write 2 tp tl
-        io_write 2 "' (expected wasm, wasi, arm64, or x86_64)\n"
+        io_write 2 "' (expected wasm, wasi, windows-x86_64, linux-x86_64, linux-arm64, macos-arm64, arm64, or x86_64)\n"
         exit 1
       end
       i += 1
@@ -875,8 +1574,10 @@ io main ()
       archl = arg_len i
       if (str_eq archp archl "arm64") != 0 || (str_eq archp archl "aarch64") != 0
         target_arch = 0
+        arch_explicit = 1
       elif (str_eq archp archl "x86_64") != 0 || (str_eq archp archl "amd64") != 0
         target_arch = 1
+        arch_explicit = 1
       else
         io_write 2 "ultrac: unknown --arch target '"
         io_write 2 archp archl
@@ -891,8 +1592,10 @@ io main ()
       archl = al - 7
       if (str_eq archp archl "arm64") != 0 || (str_eq archp archl "aarch64") != 0
         target_arch = 0
+        arch_explicit = 1
       elif (str_eq archp archl "x86_64") != 0 || (str_eq archp archl "amd64") != 0
         target_arch = 1
+        arch_explicit = 1
       else
         io_write 2 "ultrac: unknown --arch target '"
         io_write 2 archp archl
@@ -904,7 +1607,7 @@ io main ()
     end
     if (str_eq ap al "--os") != 0
       if i + 1 >= argc
-        io_write 2 "ultrac: --os requires macos or linux\n"
+        io_write 2 "ultrac: --os requires macos, linux, or windows\n"
         exit 1
       end
       i += 1
@@ -916,10 +1619,13 @@ io main ()
       elif (str_eq osp osl "linux") != 0
         target_os = 1
         os_explicit = 1
+      elif (str_eq osp osl "windows") != 0 || (str_eq osp osl "win") != 0 || (str_eq osp osl "win64") != 0
+        target_os = 2
+        os_explicit = 1
       else
         io_write 2 "ultrac: unknown --os target '"
         io_write 2 osp osl
-        io_write 2 "' (expected macos or linux)\n"
+        io_write 2 "' (expected macos, linux, or windows)\n"
         exit 1
       end
       i += 1
@@ -934,10 +1640,13 @@ io main ()
       elif (str_eq osp osl "linux") != 0
         target_os = 1
         os_explicit = 1
+      elif (str_eq osp osl "windows") != 0 || (str_eq osp osl "win") != 0 || (str_eq osp osl "win64") != 0
+        target_os = 2
+        os_explicit = 1
       else
         io_write 2 "ultrac: unknown --os target '"
         io_write 2 osp osl
-        io_write 2 "' (expected macos or linux)\n"
+        io_write 2 "' (expected macos, linux, or windows)\n"
         exit 1
       end
       i += 1
@@ -1145,16 +1854,23 @@ io main ()
   end
 
   if cmd_id == 2
-    # build (--native = zero-cc ARM64 Mach-O, Linux AArch64 ELF64, Linux x86-64 ELF64, WASM 1.0, or WASI Preview 1!)
+    # build (--native = zero-cc ARM64 Mach-O, Linux AArch64 ELF64, Linux x86-64 ELF64,
+    # Windows x86-64 PE32+ .exe, WASM 1.0, or WASI Preview 1!)
     ok = 0
     if target_wasm == 2
       ok = ultra_build_native_wasi u out_p out_l
     elif target_wasm != 0
       ok = ultra_build_native_wasm u out_p out_l
     elif native_mode != 0
-      if target_arch == 1
+      if target_os == 2
+        if arch_explicit != 0 && target_arch == 0
+          io_write 2 "ultrac: --os windows native target requires --arch x86_64\n"
+          exit 1
+        end
+        ok = ultra_build_native_pe_x86_64 u out_p out_l
+      elif target_arch == 1
         if os_explicit != 0 && target_os == 0
-          io_write 2 "ultrac: --arch x86_64 native target currently requires --os linux\n"
+          io_write 2 "ultrac: --arch x86_64 native target currently requires --os linux or --os windows\n"
           exit 1
         end
         ok = ultra_build_native_x86_64 u out_p out_l
@@ -1174,7 +1890,7 @@ io main ()
   end
 
   if cmd_id == 7
-    # test: compile and execute all `test <name> ... end` blocks
+    # test: compile and execute all `test <name> ... end` blocks (optionally with `--dst [--seeds N] [--seed S]`)
     # `--native` emits a signed ARM64 Mach-O test binary (ZERO cc/ld/codesign/libc/sh!)
     tpath = bytes_new 128
     if native_mode != 0
@@ -1186,7 +1902,12 @@ io main ()
         io_write 2 "ultrac: native build failed for test\n"
         exit 1
       end
-      test_rc = proc_exec (bytes_ptr tpath) (bytes_len tpath) 0
+      test_rc = 0
+      if dst_mode != 0
+        test_rc = uc_run_dst_tests tpath tgt_p tgt_l 1 dst_seeds dst_has_seed dst_seed
+      else
+        test_rc = proc_exec (bytes_ptr tpath) (bytes_len tpath) 0
+      end
       path_remove (bytes_ptr tpath) (bytes_len tpath)
       exit test_rc
     end
@@ -1208,9 +1929,14 @@ io main ()
       io_write 2 "ultrac: build failed for test\n"
       exit 1
     end
-    rcmd = bytes_new 256
-    uc_push_sh_quoted rcmd (bytes_ptr tpath) (bytes_len tpath)
-    test_rc = proc_exec (bytes_ptr rcmd) (bytes_len rcmd) 0
+    test_rc = 0
+    if dst_mode != 0
+      test_rc = uc_run_dst_tests tpath tgt_p tgt_l 0 dst_seeds dst_has_seed dst_seed
+    else
+      rcmd = bytes_new 256
+      uc_push_sh_quoted rcmd (bytes_ptr tpath) (bytes_len tpath)
+      test_rc = proc_exec (bytes_ptr rcmd) (bytes_len rcmd) 0
+    end
     path_remove (bytes_ptr tpath) (bytes_len tpath)
     exit test_rc
   end

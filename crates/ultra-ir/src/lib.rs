@@ -15,7 +15,10 @@ pub use binary::{
 pub use format::format_module;
 pub use hash::ContentHash;
 pub use interval::Interval;
-pub use parser::{ParseError, STD_MODULES, parse_module, parse_module_with_std};
+pub use parser::{
+    ModuleGraph, ParseError, STD_MODULES, parse_module, parse_module_from_path,
+    parse_module_from_path_in_graph, parse_module_with_std,
+};
 pub use patch::{PatchError, PatchKind};
 
 use serde::{Deserialize, Serialize};

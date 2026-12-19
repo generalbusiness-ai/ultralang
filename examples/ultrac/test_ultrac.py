@@ -1377,7 +1377,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_10j, dt_10j = run([bun_bin, "-e", bun_10j])
     assert b"WASM_10J_OK:" in p_10j.stdout, p_10j.stdout
     synth_sz = int(p_10j.stdout.decode().split("WASM_10J_OK:")[1].strip())
-    assert len(xu3_b) < 2_900_000 and len(xw3_b) < 75_000, f"x86-64 regalloc regression: ultrac={len(xu3_b)}, ultrawc={len(xw3_b)}"
+    assert len(xu3_b) < 3_300_000 and len(xw3_b) < 75_000, f"x86-64 regalloc regression: ultrac={len(xu3_b)}, ultrawc={len(xw3_b)}"
     print(
         f"  PASS  10J (WASM-COMPILING-WASM & LIVE COI MODEL CHECKER IN BUN, PATH=''): "
         f"checker.wasm {len(chk_wb):,} B ({dt_cw3*1000:.1f} ms), json.wasm {len(jsn_wb):,} B ({dt_jw3*1000:.1f} ms), "
@@ -1389,7 +1389,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
 
     # 10K. CROSS-ARCHITECTURE SELF-HOSTING FIXED-POINT IN WEBASSEMBLY (S1 == S2 BIT-FOR-BIT)
     #      + 4-TARGET CROSS-RUNTIME BIT-FOR-BIT DETERMINISM FROM INSIDE `bun` WEBASSEMBLY!
-    assert len(uc_wb) < 1_450_000, f"WASM optimizer regression: ultrac_compiler.wasm={len(uc_wb)} >= 1,450,000"
+    assert len(uc_wb) < 1_650_000, f"WASM optimizer regression: ultrac_compiler.wasm={len(uc_wb)} >= 1,650,000"
     assert len(chk_wb) < 265_000, f"WASM optimizer regression: checker.wasm={len(chk_wb)} >= 265,000"
 
     uc_wasm_s2 = tmp / "ultrac_compiler_from_wasm_s2.wasm"
@@ -1640,6 +1640,314 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     )
     print(
         f"             S1 == S2 BIT-FOR-BIT | ultrawc.wasi.wasm 9/9 vs /usr/bin/wc ({rt_names}) | WASI->Apple Silicon Mach-O ({dt_wx*1000:.1f} ms, codesign -v + BIT-FOR-BIT!) | 5/5 targets S2==S3 + pull + 1-bit tamper OK"
+    )
+
+    # 10M. 6TH ZERO-`cc` TARGET (WINDOWS x86-64 PE32+ `.exe`), SELF-HOSTED HIERARCHICAL
+    #      `lib.ultra` + `./rel` + `as alias` + `_private` + `export` LOADER, AND FIRST-CLASS `ultrac test --dst`!
+    pe_fib_src = tmp / "pe_fib20.ultra"
+    pe_fib_src.write_text(
+        "fn fib (n:i64) -> i64\n"
+        "  if n <= 1; return n; end\n"
+        "  return (fib (n - 1)) + (fib (n - 2))\n"
+        "end\n"
+        "io main ()\n"
+        "  b = bytes_new 32\n"
+        "  bytes_push b \"fib(20)=\"\n"
+        "  bytes_push_i64 b (fib 20)\n"
+        "  bytes_push_u8 b 10\n"
+        "  io_write 1 (bytes_ptr b) (bytes_len b)\n"
+        "  return 0\n"
+        "end\n"
+    )
+    pe_targets = [
+        ("fib20", str(pe_fib_src), ["--native", "--target", "windows-x86_64"]),
+        ("blake3", str(t5_src), ["--native", "--os", "windows", "--arch", "x86_64"]),
+        ("ultrawc", str(REPO_ROOT / "examples" / "ultrawc"), ["--native", "--target", "windows-x86_64"]),
+        ("ultrac", str(ULTRAC_DIR), ["--native", "--os", "windows", "--arch", "x86_64"]),
+    ]
+    pe_files = {}
+    pe_times = {}
+    for lbl, src_arg, flags in pe_targets:
+        p2 = tmp / f"pe_{lbl}_s2.exe"
+        p3 = tmp / f"pe_{lbl}_s3.exe"
+        run([str(nat_s2), "build"] + flags + [src_arg, "-o", str(p2), "--std-dir", str(STD_DIR)], env=env_empty)
+        _, dt_pe = run([str(nat_s3), "build"] + flags + [src_arg, "-o", str(p3), "--std-dir", str(STD_DIR)], env=env_empty)
+        b2, b3 = p2.read_bytes(), p3.read_bytes()
+        assert b2 == b3, f"Windows PE32+ S2 != S3 for {lbl}!"
+        assert b3[:2] == b"MZ" and b3[0x80:0x84] == b"PE\x00\x00", f"{lbl}.exe missing MZ/PE headers!"
+        pe_files[lbl] = (p3, b3)
+        pe_times[lbl] = dt_pe
+
+    # 10M.1: Pure-UltraLang `pe_validate_x86_64 == 1` on ALL FOUR `.exe` binaries!
+    pe_val_probe = tmp / "pe_val_probe.ultra"
+    pe_val_probe.write_text(
+        "use std/pe\n"
+        "io main ()\n"
+        f'  b1 = file_read "{pe_files["fib20"][0]}"\n'
+        f'  b2 = file_read "{pe_files["blake3"][0]}"\n'
+        f'  b3 = file_read "{pe_files["ultrawc"][0]}"\n'
+        f'  b4 = file_read "{pe_files["ultrac"][0]}"\n'
+        "  if (pe_validate_x86_64 (bytes_ptr b1) (bytes_len b1)) != 1; exit 11; end\n"
+        "  if (pe_validate_x86_64 (bytes_ptr b2) (bytes_len b2)) != 1; exit 12; end\n"
+        "  if (pe_validate_x86_64 (bytes_ptr b3) (bytes_len b3)) != 1; exit 13; end\n"
+        "  if (pe_validate_x86_64 (bytes_ptr b4) (bytes_len b4)) != 1; exit 14; end\n"
+        "  return 0\n"
+        "end\n"
+    )
+    run([str(nat_s3), "run", "--native", str(pe_val_probe), "--std-dir", str(STD_DIR)], env=env_empty)
+
+    # 10M.2: Disassemble ENTIRE `.text` of ALL FOUR `.exe` binaries via `llvm-mc --triple=x86_64-pc-windows-msvc`
+    #        Verifying 0 err/warn, 0 bad branch/call targets, 0 Linux `syscall` insns, & valid IAT slot RVAs!
+    pe_mc_note = "llvm-mc skipped"
+    if llvm_mc:
+        pe_insns = {}
+        pe_iat_calls = {}
+        for lbl, (_, peb) in pe_files.items():
+            # Parse `.text` and `.rdata` section headers (at 0x188 and 0x1B0) + DataDirectory[12] (IAT)
+            text_vsize, text_vaddr, text_raw_sz, text_raw_off = struct.unpack_from("<IIII", peb, 0x188 + 8)
+            assert text_vaddr == 0x1000 and text_raw_off == 0x200 and (text_vsize & 15) == 0
+            iat_rva, iat_sz = struct.unpack_from("<II", peb, 0x98 + 112 + 12 * 8)
+            assert iat_sz == 14 * 8, f"{lbl}: expected 13+1 IAT entries, got {iat_sz}"
+            valid_iat_rvas = {iat_rva + k * 8 for k in range(13)}
+            text = peb[text_raw_off : text_raw_off + text_vsize]
+            hx = " ".join(f"0x{bb:02x}" for bb in text)
+            pm = subprocess.run(
+                [llvm_mc, "--disassemble", "--triple=x86_64-pc-windows-msvc", "--show-encoding"],
+                input=hx.encode(),
+                capture_output=True,
+            )
+            assert pm.returncode == 0 and pm.stderr == b"", f"llvm-mc PE failed on {lbl}: {pm.stderr.decode()}"
+            addr = 0
+            insn_addrs = set()
+            rel_targets = []
+            iat_hits = 0
+            for ln in pm.stdout.decode().splitlines():
+                s = ln.strip()
+                if not s or s.startswith(".") or "# encoding: [" not in s:
+                    continue
+                nbytes = len(s.split("# encoding: [", 1)[1].split("]", 1)[0].split(","))
+                insn_addrs.add(addr)
+                body = s.split("#")[0].strip()
+                mnem = body.split()[0]
+                assert mnem != "syscall", f"{lbl}.exe contains Linux syscall at offset {addr}!"
+                if mnem == "callq" and "(%rip)" in body:
+                    disp = int(body.split()[1].lstrip("*").split("(")[0], 0)
+                    tgt_rva = text_vaddr + addr + nbytes + disp
+                    assert tgt_rva in valid_iat_rvas, f"{lbl}.exe bad IAT call at {addr}: RVA 0x{tgt_rva:x}"
+                    iat_hits += 1
+                elif mnem in ("callq", "jmp") or (mnem.startswith("j") and mnem != "jmp"):
+                    parts = body.split()
+                    if len(parts) == 2:
+                        try:
+                            tgt = addr + nbytes + int(parts[1], 0)
+                            assert not (mnem == "callq" and tgt == 0), f"{lbl}.exe callq to 0 at {addr}"
+                            rel_targets.append((addr, mnem, tgt))
+                        except ValueError:
+                            pass
+                addr += nbytes
+            assert addr == len(text), f"{lbl}.exe decoded {addr} != {len(text)}"
+            bad = [(a, m, t) for (a, m, t) in rel_targets if t not in insn_addrs]
+            assert not bad, f"{lbl}.exe bad branch/call targets: {bad[:5]}"
+            assert iat_hits >= 10, f"{lbl}.exe expected >= 10 IAT calls, got {iat_hits}"
+            pe_insns[lbl] = len(insn_addrs)
+            pe_iat_calls[lbl] = iat_hits
+        pe_mc_note = (
+            f"llvm-mc Win64 0 err/warn/bad-tgt/syscall "
+            f"(fib20={pe_insns['fib20']:,}, blake3={pe_insns['blake3']:,}, "
+            f"ultrawc={pe_insns['ultrawc']:,}, ultrac={pe_insns['ultrac']:,} insns)"
+        )
+
+    # 10M.3: 6-target `ultrac pull` parity + 1-bit tamper rejection on Windows `.exe`!
+    pulled_pe_b3 = tmp / "pulled_b3_from_pe.ultra"
+    run([str(nat_s3), "pull", str(pe_files["blake3"][0]), "-o", str(pulled_pe_b3)], env=env_empty)
+    assert pulled_pe_b3.read_bytes() == t5_src.read_bytes(), "6th-target Windows PE pull mismatch!"
+    pulled_pe_uc = tmp / "pulled_ultrac_from_pe.ultra"
+    pulled_macho_uc = tmp / "pulled_ultrac_from_macho_10m.ultra"
+    run([str(nat_s3), "pull", str(pe_files["ultrac"][0]), "-o", str(pulled_pe_uc)], env=env_empty)
+    run([str(nat_s3), "pull", str(nat_s3), "-o", str(pulled_macho_uc)], env=env_empty)
+    assert pulled_pe_uc.read_bytes() == pulled_macho_uc.read_bytes(), "ultrac.exe pull != macOS Mach-O pull!"
+    tamp_pe = bytearray(pe_files["blake3"][1])
+    upul_pe = tamp_pe.index(b"UPUL")
+    tamp_pe[upul_pe + 52] ^= 0x01
+    tamp_pe_p = tmp / "blake3_pe_tampered.exe"
+    tamp_pe_p.write_bytes(bytes(tamp_pe))
+    p_tpe = subprocess.run([str(nat_s3), "pull", str(tamp_pe_p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty)
+    assert p_tpe.returncode != 0, "1-bit tampered Windows PE .exe must fail pull!"
+
+    # 10M.4: Self-Hosted Hierarchical `lib.ultra` + `use ./rel` + `use ../rel` + `as alias`
+    #        + `_private` + `export` + Diamond Dedup + Cycle Detection (`PATH=""`)!
+    mod_root = tmp / "mod_tree"
+    (mod_root / "pkg" / "math").mkdir(parents=True)
+    (mod_root / "pkg" / "core").mkdir(parents=True)
+    (mod_root / "pkg" / "math" / "util.ultra").write_text(
+        "fn _scale (x:i64) -> i64\n"
+        "  return x + 100\n"
+        "end\n"
+        "fn util_bias () -> i64\n"
+        "  return _scale 7\n"
+        "end\n"
+    )
+    (mod_root / "pkg" / "math" / "lib.ultra").write_text(
+        "use ./util\n"
+        "export add_scaled\n"
+        "fn _scale (x:i64) -> i64\n"
+        "  return x * 10\n"
+        "end\n"
+        "fn internal_helper (x:i64) -> i64\n"
+        "  return x + 1\n"
+        "end\n"
+        "fn add_scaled (a:i64, b:i64) -> i64\n"
+        "  return (_scale a) + (internal_helper b) + (util_bias)\n"
+        "end\n"
+    )
+    (mod_root / "pkg" / "core" / "lib.ultra").write_text(
+        "use ../math as m\n"
+        "fn core_eval (x:i64) -> i64\n"
+        "  return m.add_scaled x 3\n"
+        "end\n"
+    )
+    mod_app = mod_root / "app.ultra"
+    mod_app.write_text(
+        "use ./pkg/math as pm\n"
+        "use ./pkg/core\n"
+        "use std/math as sm\n"
+        "io main ()\n"
+        "  r = (pm.add_scaled 4 5) + (core_eval 2) + (sm.abs_i64 (-7))\n"
+        "  b = bytes_new 32\n"
+        "  bytes_push b \"MOD=\"\n"
+        "  bytes_push_i64 b r\n"
+        "  bytes_push_u8 b 10\n"
+        "  io_write 1 (bytes_ptr b) (bytes_len b)\n"
+        "  return 0\n"
+        "end\n"
+    )
+    # Expected: pm.add_scaled(4,5) = 40+6+107 = 153; core_eval(2) = 20+4+107 = 131; sm.abs_i64(-7) = 7 => 291
+    p_mod, dt_mod = run([str(nat_s3), "run", "--native", str(mod_app), "--std-dir", str(STD_DIR)], env=env_empty)
+    assert p_mod.stdout.decode().strip() == "MOD=291", f"hierarchical module tree wrong output: {p_mod.stdout!r}"
+
+    # Cycle detection: `cyc_a.ultra` -> `cyc_b.ultra` -> `cyc_a.ultra`
+    (mod_root / "cyc_a.ultra").write_text("use ./cyc_b\nio main ()\n  return 0\nend\n")
+    (mod_root / "cyc_b.ultra").write_text("use ./cyc_a\nfn dummy () -> i64\n  return 1\nend\n")
+    p_cyc = subprocess.run(
+        [str(nat_s3), "check", str(mod_root / "cyc_a.ultra"), "--std-dir", str(STD_DIR)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
+    )
+    assert p_cyc.returncode != 0 and b"cycle:" in p_cyc.stderr and b"->" in p_cyc.stderr, (
+        f"expected cycle error, got rc={p_cyc.returncode} stderr={p_cyc.stderr!r}"
+    )
+
+    # Privacy enforcement: `pm._scale` (single-underscore private) & `pm.internal_helper` (non-exported) MUST fail!
+    bad_priv = mod_root / "bad_priv.ultra"
+    bad_priv.write_text("use ./pkg/math as pm\nio main ()\n  return pm._scale 1\nend\n")
+    p_bp = subprocess.run(
+        [str(nat_s3), "check", str(bad_priv), "--std-dir", str(STD_DIR)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
+    )
+    assert p_bp.returncode != 0 and b"private" in p_bp.stderr, f"expected private error: {p_bp.stderr!r}"
+
+    bad_unexp = mod_root / "bad_unexp.ultra"
+    bad_unexp.write_text("use ./pkg/math as pm\nio main ()\n  return pm.internal_helper 1\nend\n")
+    p_bu = subprocess.run(
+        [str(nat_s3), "check", str(bad_unexp), "--std-dir", str(STD_DIR)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
+    )
+    assert p_bu.returncode != 0 and b"not exported" in p_bu.stderr, f"expected not-exported error: {p_bu.stderr!r}"
+
+    # 10M.5: First-Class `ultrac test --native --dst [--seeds N] [--seed S]` CLI (`PATH=""`)!
+    dst_buggy = tmp / "dst_buggy_test.ultra"
+    dst_buggy.write_text(
+        "use std/dst\n"
+        "io _dst_read_seed () -> i64\n"
+        "  eb = env_get \"ULTRA_DST_SEED\"\n"
+        "  if eb != 0 && (bytes_len eb) > 0\n"
+        "    return parse_i64 (bytes_ptr eb) (bytes_len eb)\n"
+        "  end\n"
+        "  if (arg_count) > 0\n"
+        "    return parse_i64 (arg_ptr 0) (arg_len 0)\n"
+        "  end\n"
+        "  return 0\n"
+        "end\n"
+        "test dst_replicated_kv_bug\n"
+        "  seed = _dst_read_seed\n"
+        "  rng:DstRng = dst_rng_new seed\n"
+        "  tr:DstTrace = dst_trace_new seed\n"
+        "  v = dst_range rng 0 20\n"
+        "  dst_trace_push tr 1 seed v 0\n"
+        "  # Intentional rare invariant bug triggered deterministically when v == 13\n"
+        "  assert_ne v 13\n"
+        "end\n"
+    )
+    p_dst_bug = subprocess.run(
+        [str(nat_s3), "test", "--native", "--dst", "--seeds", "100", str(dst_buggy), "--std-dir", str(STD_DIR)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
+    )
+    assert p_dst_bug.returncode != 0, "buggy DST fixture must fail on seed sweep!"
+    bug_err = p_dst_bug.stderr.decode()
+    assert "FAIL dst test (seed=" in bug_err and "replay with: ultrac test --native --dst --seed " in bug_err, (
+        f"unexpected DST failure output: {bug_err!r}"
+    )
+    failing_seed = int(bug_err.split("FAIL dst test (seed=", 1)[1].split(")", 1)[0])
+    # Exact single-seed replay MUST reproduce bit-for-bit at the exact failing seed!
+    p_dst_rep = subprocess.run(
+        [str(nat_s3), "test", "--native", "--dst", "--seed", str(failing_seed), str(dst_buggy), "--std-dir", str(STD_DIR)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty,
+    )
+    assert p_dst_rep.returncode != 0 and p_dst_rep.stderr.decode() == bug_err, (
+        f"DST --seed {failing_seed} replay diverged: {p_dst_rep.stderr.decode()!r} vs {bug_err!r}"
+    )
+
+    dst_fixed = tmp / "dst_fixed_test.ultra"
+    dst_fixed.write_text(
+        "use std/dst\n"
+        "io _dst_read_seed () -> i64\n"
+        "  eb = env_get \"ULTRA_DST_SEED\"\n"
+        "  if eb != 0 && (bytes_len eb) > 0\n"
+        "    return parse_i64 (bytes_ptr eb) (bytes_len eb)\n"
+        "  end\n"
+        "  if (arg_count) > 0\n"
+        "    return parse_i64 (arg_ptr 0) (arg_len 0)\n"
+        "  end\n"
+        "  return 0\n"
+        "end\n"
+        "test dst_cluster_consensus_invariant\n"
+        "  seed = _dst_read_seed\n"
+        "  rng:DstRng = dst_rng_new seed\n"
+        "  clk:DstClock = dst_clock_new\n"
+        "  net:DstNet = dst_net_new 3 10 5 15 100 1000\n"
+        "  tr:DstTrace = dst_trace_new seed\n"
+        "  v = dst_range rng 0 100\n"
+        "  assert (v >= 0 && v <= 100)\n"
+        "  dst_net_send net rng clk 0 1 7 \"ping\" 4\n"
+        "  dst_trace_push tr 1 seed v (dst_net_pending net)\n"
+        "  # Deterministic replay check: fresh RNG with same seed produces identical value\n"
+        "  rng2:DstRng = dst_rng_new seed\n"
+        "  assert_eq (dst_range rng2 0 100) v\n"
+        "end\n"
+    )
+    p_dst_ok, dt_dst_ok = run(
+        [str(nat_s3), "test", "--native", "--dst", "--seeds", "100", str(dst_fixed), "--std-dir", str(STD_DIR)],
+        env=env_empty,
+    )
+    assert b"DST PASS: 100/100 seeds (0..99)" in p_dst_ok.stdout, f"unexpected DST pass output: {p_dst_ok.stdout!r}"
+    p_dst_s42, _ = run(
+        [str(nat_s3), "test", "--native", "--dst", "--seed", "42", str(dst_fixed), "--std-dir", str(STD_DIR)],
+        env=env_empty,
+    )
+    assert b"DST PASS: 1/1 seed (seed=42)" in p_dst_s42.stdout, f"unexpected DST seed=42 output: {p_dst_s42.stdout!r}"
+
+    print(
+        f"  PASS  10M (6TH ZERO-CC TARGET WINDOWS PE32+ .exe + HIERARCHICAL lib.ultra LOADER + `ultrac test --dst`, PATH=''): "
+        f"fib20.exe {len(pe_files['fib20'][1]):,} B ({pe_times['fib20']*1000:.1f} ms), "
+        f"blake3.exe {len(pe_files['blake3'][1]):,} B ({pe_times['blake3']*1000:.1f} ms), "
+        f"ultrawc.exe {len(pe_files['ultrawc'][1]):,} B ({pe_times['ultrawc']*1000:.1f} ms), "
+        f"ultrac.exe {len(pe_files['ultrac'][1]):,} B ({pe_times['ultrac']*1000:.1f} ms)"
+    )
+    print(
+        f"             6/6 TARGETS S2 == S3 BIT-FOR-BIT | pe_validate_x86_64 == 1 (4/4) | {pe_mc_note} | 6-target pull + tamper OK"
+    )
+    print(
+        f"             lib.ultra + ./rel + ../rel + as alias + _private + export + diamond + cycle OK ({dt_mod*1000:.1f} ms) | "
+        f"DST buggy fails@seed={failing_seed} & replays bit-for-bit | DST fixed 100/100 seeds PASS ({dt_dst_ok*1000:.1f} ms)!"
     )
 
 

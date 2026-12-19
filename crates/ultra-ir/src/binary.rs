@@ -1,4 +1,7 @@
-use crate::{ContentHash, IR_VERSION, Module, ParseError, parse_module_with_std};
+use crate::{
+    ContentHash, IR_VERSION, Module, ModuleGraph, ParseError, parse_module_from_path,
+    parse_module_from_path_in_graph, parse_module_with_std,
+};
 use std::collections::HashSet;
 use thiserror::Error;
 
@@ -95,49 +98,77 @@ pub fn load_module_bytes(bytes: &[u8]) -> Result<(Module, bool), BinaryError> {
     Ok((m, is_bin))
 }
 
-/// Loads either a single `.ultra` file (binary or UTF-8) or a project directory containing
-/// `main.ultra` (merging all `*.ultra` files in the directory in deterministic sorted order).
+/// Loads either a single `.ultra` file (binary or UTF-8, resolving relative/local `use` imports
+/// against its parent directory) or a project directory containing `main.ultra` (flat multi-file
+/// merge) or `lib.ultra` (hierarchical library graph).
 pub fn load_module_path(path: &std::path::Path) -> Result<(Module, bool), BinaryError> {
     if path.is_dir() {
         let main_file = path.join("main.ultra");
-        if !main_file.is_file() {
-            return Err(BinaryError::Io(format!(
-                "directory `{}` must contain `main.ultra`",
+        let lib_file = path.join("lib.ultra");
+        if main_file.is_file() {
+            let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(path)
+                .map_err(|e| BinaryError::Io(format!("read_dir `{}`: {e}", path.display())))?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ultra")
+                })
+                .collect();
+            files.sort();
+            let mut merged = Module::default();
+            let mut graph = ModuleGraph::new();
+            let mut all_bin = true;
+            for f in files {
+                if graph.contains_file(&f) {
+                    continue;
+                }
+                let bytes = std::fs::read(&f)
+                    .map_err(|e| BinaryError::Io(format!("read `{}`: {e}", f.display())))?;
+                let (part, is_bin) = if bytes.len() >= 4 && &bytes[..4] == ULTRA_MAGIC {
+                    (unpack_module(&bytes)?, true)
+                } else {
+                    let src = std::str::from_utf8(&bytes)
+                        .map_err(|e| BinaryError::Utf8(e.to_string()))?;
+                    let parsed = parse_module_from_path_in_graph(src, &f, &mut graph).map_err(
+                        |e| {
+                            BinaryError::Merge(format!(
+                                "in `{}`: {e}",
+                                f.file_name().unwrap_or_default().to_string_lossy()
+                            ))
+                        },
+                    )?;
+                    (parsed, false)
+                };
+                all_bin &= is_bin;
+                let fname = f.file_name().unwrap_or_default().to_string_lossy();
+                merged
+                    .merge(part)
+                    .map_err(|e| BinaryError::Merge(format!("in `{fname}`: {e}")))?;
+            }
+            merged.finalize().map_err(BinaryError::Merge)?;
+            Ok((merged, all_bin))
+        } else if lib_file.is_file() {
+            load_module_path(&lib_file)
+        } else {
+            Err(BinaryError::Io(format!(
+                "directory `{}` must contain `main.ultra` or `lib.ultra`",
                 path.display()
-            )));
+            )))
         }
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(path)
-            .map_err(|e| BinaryError::Io(format!("read_dir `{}`: {e}", path.display())))?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ultra"))
-            .collect();
-        files.sort();
-        let mut merged = Module::default();
-        let mut loaded_std = HashSet::new();
-        let mut all_bin = true;
-        for f in files {
-            let bytes = std::fs::read(&f)
-                .map_err(|e| BinaryError::Io(format!("read `{}`: {e}", f.display())))?;
-            let (part, is_bin) =
-                load_module_bytes_raw_with_std(&bytes, &mut loaded_std).map_err(|e| {
-                    BinaryError::Merge(format!(
-                        "in `{}`: {e}",
-                        f.file_name().unwrap_or_default().to_string_lossy()
-                    ))
-                })?;
-            all_bin &= is_bin;
-            let fname = f.file_name().unwrap_or_default().to_string_lossy();
-            merged
-                .merge(part)
-                .map_err(|e| BinaryError::Merge(format!("in `{fname}`: {e}")))?;
-        }
-        merged.finalize().map_err(BinaryError::Merge)?;
-        Ok((merged, all_bin))
     } else {
         let bytes = std::fs::read(path)
             .map_err(|e| BinaryError::Io(format!("read `{}`: {e}", path.display())))?;
-        load_module_bytes(&bytes)
+        if bytes.len() >= 4 && &bytes[..4] == ULTRA_MAGIC {
+            let mut m = unpack_module(&bytes)?;
+            m.finalize().map_err(BinaryError::Merge)?;
+            Ok((m, true))
+        } else {
+            let src =
+                std::str::from_utf8(&bytes).map_err(|e| BinaryError::Utf8(e.to_string()))?;
+            let mut m = parse_module_from_path(src, path)?;
+            m.finalize().map_err(BinaryError::Merge)?;
+            Ok((m, false))
+        }
     }
 }
 

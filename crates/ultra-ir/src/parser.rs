@@ -1,10 +1,11 @@
 use crate::io_parser;
 use crate::{
-    Arg, BinOp, CmpOp, CountTarget, Dim, FnDef, Interval, InvDef, InvKind, IoDef, Module,
-    NominalId, Op, QueueDef, RegDef, RegRhs, RelDef, StateSchema, TableDef, TxDef, TxOp, TxParam,
-    Ty, UnOp, ValRef,
+    Arg, BinOp, CmpOp, CountTarget, Dim, FnDef, Interval, InvDef, InvKind, IoArg, IoDef, IoExpr,
+    IoStmt, Module, NominalId, Op, QueueDef, RegDef, RegRhs, RelDef, StateSchema, TableDef, TxDef,
+    TxOp, TxParam, Ty, UnOp, ValRef,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Built-in pure-UltraLang standard library modules (`use std/<name>`).
@@ -22,9 +23,28 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std/glob", include_str!("../../../std/glob.ultra")),
     ("std/http", include_str!("../../../std/http.ultra")),
     ("std/json", include_str!("../../../std/json.ultra")),
+    ("std/lib", include_str!("../../../std/lib.ultra")),
     ("std/live", include_str!("../../../std/live.ultra")),
     ("std/macho", include_str!("../../../std/macho.ultra")),
     ("std/math", include_str!("../../../std/math.ultra")),
+    ("std/net", include_str!("../../../std/net/lib.ultra")),
+    ("std/net/http", include_str!("../../../std/net/http/lib.ultra")),
+    (
+        "std/net/http/chunked",
+        include_str!("../../../std/net/http/chunked.ultra"),
+    ),
+    (
+        "std/net/http/errors",
+        include_str!("../../../std/net/http/errors.ultra"),
+    ),
+    (
+        "std/net/http/parser",
+        include_str!("../../../std/net/http/parser.ultra"),
+    ),
+    (
+        "std/net/http/url",
+        include_str!("../../../std/net/http/url.ultra"),
+    ),
     ("std/parse", include_str!("../../../std/parse.ultra")),
     ("std/pe", include_str!("../../../std/pe.ultra")),
     ("std/pull", include_str!("../../../std/pull.ultra")),
@@ -38,11 +58,53 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std/zlib", include_str!("../../../std/zlib.ultra")),
 ];
 
-fn lookup_std_module(name: &str) -> Option<&'static str> {
+fn is_std_dir_lib(key: &str) -> bool {
+    matches!(key, "std/lib" | "std/net" | "std/net/http")
+}
+
+fn std_virtual_dir(key: &str) -> &str {
+    if key == "std/lib" {
+        "std"
+    } else if is_std_dir_lib(key) {
+        key
+    } else {
+        key.rsplit_once('/').map_or("std", |(d, _)| d)
+    }
+}
+
+fn canonicalize_std_key(raw: &str) -> String {
+    let trimmed = raw.strip_suffix(".ultra").unwrap_or(raw);
+    let trimmed = trimmed.trim_end_matches('/');
+    if trimmed == "std" || trimmed == "std/lib" {
+        "std/lib".to_string()
+    } else if let Some(prefix) = trimmed.strip_suffix("/lib") {
+        prefix.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn lookup_std_module(name: &str) -> Option<(&'static str, &'static str)> {
+    let canon = canonicalize_std_key(name);
     STD_MODULES
         .iter()
-        .find(|(k, _)| *k == name)
-        .map(|(_, src)| *src)
+        .find(|(k, _)| *k == canon)
+        .map(|(k, src)| (*k, *src))
+}
+
+fn resolve_std_relative(base_vdir: &str, rel: &str) -> Option<(&'static str, &'static str)> {
+    let mut segs: Vec<&str> = base_vdir.split('/').filter(|s| !s.is_empty()).collect();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            other => segs.push(other),
+        }
+    }
+    let joined = segs.join("/");
+    lookup_std_module(&joined)
 }
 
 fn available_std_modules() -> String {
@@ -80,10 +142,758 @@ enum Section {
     Io(IoDef, Vec<(usize, String)>, usize, bool),
 }
 
+/// Shared module DAG loader state for diamond deduplication and cycle detection across
+/// nested `use` graphs and multi-file directories.
+#[derive(Debug, Default)]
+pub struct ModuleGraph {
+    /// Active DFS stack of `(canonical_id, display_label)` for exact cycle diagnostics.
+    visiting: Vec<(String, String)>,
+    /// Fully loaded canonical module IDs mapped to their publicly exported symbol names.
+    loaded: HashMap<String, HashSet<String>>,
+}
+
+impl ModuleGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns true if a file path has already been loaded into this graph.
+    pub fn contains_file(&self, path: &Path) -> bool {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let id = format!("file:{}", canon.display());
+        self.loaded.contains_key(&id)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ModuleOrigin {
+    Memory { id: String, label: String },
+    Std { key: &'static str, vdir: &'static str },
+    File { canon: PathBuf, base_dir: PathBuf, label: String },
+}
+
+impl ModuleOrigin {
+    fn canonical_id(&self) -> String {
+        match self {
+            Self::Memory { id, .. } => id.clone(),
+            Self::Std { key, .. } => format!("std:{key}"),
+            Self::File { canon, .. } => format!("file:{}", canon.display()),
+        }
+    }
+
+    fn display_label(&self) -> String {
+        match self {
+            Self::Memory { label, .. } => label.clone(),
+            Self::Std { key, .. } => (*key).to_string(),
+            Self::File { label, .. } => label.clone(),
+        }
+    }
+}
+
+struct UseDirective {
+    line: usize,
+    raw_path: String,
+    alias: Option<String>,
+}
+
+struct ScannedHeaders {
+    uses: Vec<UseDirective>,
+    exports: Option<Vec<(usize, String)>>,
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_file_private_name(name: &str) -> bool {
+    name.starts_with('_') && !name.starts_with("__")
+}
+
+fn module_mangle_prefix(canonical_id: &str) -> String {
+    let h = blake3::hash(canonical_id.as_bytes());
+    let b = h.as_bytes();
+    format!("__m{:02x}{:02x}{:02x}{:02x}__", b[0], b[1], b[2], b[3])
+}
+
+/// 1-pass top-level scanner for `use` edges and optional `export` whitelists.
+/// Skips function/io/test bodies without parsing statements so module DAG edges
+/// are discovered in a single linear pass.
+fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
+    let mut uses = Vec::new();
+    let mut exports: Option<Vec<(usize, String)>> = None;
+    let mut seen_aliases: HashSet<String> = HashSet::new();
+    let mut in_io = false;
+    let mut io_depth = 0usize;
+    let mut in_const = false;
+    let mut in_struct = false;
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        if in_io {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            let mut ws = trimmed.split_whitespace();
+            let first = ws.next().unwrap_or("");
+            let is_assign = ws.next().is_some_and(is_assign_op);
+            if io_depth == 0
+                && !is_assign
+                && matches!(
+                    first,
+                    "end"
+                        | "state"
+                        | "const"
+                        | "lut"
+                        | "struct"
+                        | "fn"
+                        | "tx"
+                        | "inv"
+                        | "io"
+                        | "test"
+                        | "extern"
+                        | "ext"
+                        | "use"
+                        | "export"
+                )
+            {
+                in_io = false;
+                if first == "end" {
+                    continue;
+                }
+            } else {
+                let code_part = strip_comment(trimmed).trim();
+                for sub in split_semicolon_top(code_part) {
+                    let s = sub.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let mut sws = s.split_whitespace();
+                    let sf = sws.next().unwrap_or("");
+                    let s_assign = sws.next().is_some_and(is_assign_op);
+                    let is_inline_if = sf == "if"
+                        && s.split_whitespace().last() == Some("end")
+                        && s.split_whitespace().any(|t| t == "then");
+                    if !s_assign
+                        && !is_inline_if
+                        && matches!(
+                            sf,
+                            "while"
+                                | "if"
+                                | "for"
+                                | "for_range"
+                                | "for_tbl"
+                                | "for_lines"
+                                | "for_split"
+                                | "for_runs"
+                                | "match"
+                        )
+                    {
+                        io_depth += 1;
+                    } else if !s_assign && sf == "end" {
+                        io_depth = io_depth.saturating_sub(1);
+                    }
+                }
+                continue;
+            }
+        }
+
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_const {
+            if line.contains(']') {
+                in_const = false;
+            }
+            continue;
+        }
+        let mut ws = line.split_whitespace();
+        let first = ws.next().unwrap_or("");
+        let is_assign = ws.next().is_some_and(is_assign_op);
+        if in_struct {
+            if first == "end" {
+                in_struct = false;
+                continue;
+            }
+            if !is_assign
+                && matches!(
+                    first,
+                    "state"
+                        | "const"
+                        | "lut"
+                        | "struct"
+                        | "fn"
+                        | "tx"
+                        | "inv"
+                        | "io"
+                        | "test"
+                        | "extern"
+                        | "ext"
+                        | "use"
+                        | "export"
+                )
+            {
+                in_struct = false;
+            } else {
+                continue;
+            }
+        }
+        if is_assign {
+            continue;
+        }
+        match first {
+            "io" | "test" => {
+                in_io = true;
+                io_depth = 0;
+            }
+            "const" => {
+                if !line.contains(']') {
+                    in_const = true;
+                }
+            }
+            "struct" => {
+                if !line.contains('(') {
+                    in_struct = true;
+                }
+            }
+            "use" => {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                match parts.as_slice() {
+                    ["use", path] => {
+                        uses.push(UseDirective {
+                            line: line_no,
+                            raw_path: (*path).to_string(),
+                            alias: None,
+                        });
+                    }
+                    ["use", path, "as", alias] => {
+                        if !is_valid_ident(alias) {
+                            return Err(ParseError::new(
+                                line_no,
+                                format!("invalid module alias `{alias}` in `use` directive"),
+                            ));
+                        }
+                        if !seen_aliases.insert((*alias).to_string()) {
+                            return Err(ParseError::new(
+                                line_no,
+                                format!("duplicate module alias `{alias}` in same file"),
+                            ));
+                        }
+                        uses.push(UseDirective {
+                            line: line_no,
+                            raw_path: (*path).to_string(),
+                            alias: Some((*alias).to_string()),
+                        });
+                    }
+                    _ => {
+                        return Err(ParseError::new(
+                            line_no,
+                            format!(
+                                "expected: use <path> [as <alias>] (stdlib: {})",
+                                available_std_modules()
+                            ),
+                        ));
+                    }
+                }
+            }
+            "export" => {
+                let rest = line.strip_prefix("export").unwrap_or("").trim();
+                let mut names = Vec::new();
+                for tok in rest.split(|c: char| c.is_whitespace() || c == ',') {
+                    let t = tok.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if !is_valid_ident(t) {
+                        return Err(ParseError::new(
+                            line_no,
+                            format!("invalid symbol `{t}` in `export` directive"),
+                        ));
+                    }
+                    names.push((line_no, t.to_string()));
+                }
+                if names.is_empty() {
+                    return Err(ParseError::new(
+                        line_no,
+                        "expected: export <sym1> [sym2 ...]",
+                    ));
+                }
+                exports.get_or_insert_with(Vec::new).extend(names);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ScannedHeaders { uses, exports })
+}
+
+struct ResolvedTarget {
+    origin: ModuleOrigin,
+    src: String,
+}
+
+fn resolve_import_target(
+    importer: &ModuleOrigin,
+    raw_path: &str,
+    line_no: usize,
+) -> Result<ResolvedTarget, ParseError> {
+    // 1. Explicit `std` / `std/...` module path: resolve embedded STD_MODULES first.
+    if raw_path == "std" || raw_path.starts_with("std/") {
+        if let Some((key, src)) = lookup_std_module(raw_path) {
+            return Ok(ResolvedTarget {
+                origin: ModuleOrigin::Std {
+                    key,
+                    vdir: std_virtual_dir(key),
+                },
+                src: src.to_string(),
+            });
+        }
+        // Allow local filesystem fallback if a project has its own `std/` subdirectory.
+        if let ModuleOrigin::File { base_dir, .. } = importer
+            && let Ok(local) = resolve_fs_target(base_dir, raw_path, line_no)
+        {
+            return Ok(local);
+        }
+        return Err(ParseError::new(
+            line_no,
+            format!(
+                "unknown stdlib module `{raw_path}` (available: {})",
+                available_std_modules()
+            ),
+        ));
+    }
+
+    // 2. Relative or local module path resolved against the importing module's origin.
+    match importer {
+        ModuleOrigin::Std { vdir, .. } => {
+            if let Some((key, src)) = resolve_std_relative(vdir, raw_path) {
+                Ok(ResolvedTarget {
+                    origin: ModuleOrigin::Std {
+                        key,
+                        vdir: std_virtual_dir(key),
+                    },
+                    src: src.to_string(),
+                })
+            } else {
+                Err(ParseError::new(
+                    line_no,
+                    format!(
+                        "unknown stdlib module `{raw_path}` relative to `{vdir}` (available: {})",
+                        available_std_modules()
+                    ),
+                ))
+            }
+        }
+        ModuleOrigin::File { base_dir, .. } => resolve_fs_target(base_dir, raw_path, line_no),
+        ModuleOrigin::Memory { .. } => Err(ParseError::new(
+            line_no,
+            format!(
+                "cannot resolve relative/local module `{raw_path}` without a source file path (stdlib: {})",
+                available_std_modules()
+            ),
+        )),
+    }
+}
+
+fn resolve_fs_target(
+    base_dir: &Path,
+    raw_path: &str,
+    line_no: usize,
+) -> Result<ResolvedTarget, ParseError> {
+    let resolved = if raw_path.ends_with(".ultra") {
+        let p = base_dir.join(raw_path);
+        if !p.is_file() {
+            return Err(ParseError::new(
+                line_no,
+                format!("module `{raw_path}` not found (`{}`)", p.display()),
+            ));
+        }
+        p
+    } else {
+        let clean = raw_path.trim_end_matches('/');
+        let file_cand = base_dir.join(format!("{clean}.ultra"));
+        let lib_cand = base_dir.join(clean).join("lib.ultra");
+        let file_exists = file_cand.is_file();
+        let lib_exists = lib_cand.is_file();
+        if file_exists && lib_exists {
+            return Err(ParseError::new(
+                line_no,
+                format!(
+                    "ambiguous module `{raw_path}`: both `{}` and `{}` exist",
+                    file_cand.display(),
+                    lib_cand.display()
+                ),
+            ));
+        } else if file_exists {
+            file_cand
+        } else if lib_exists {
+            lib_cand
+        } else {
+            return Err(ParseError::new(
+                line_no,
+                format!(
+                    "module `{raw_path}` not found (checked `{}` and `{}`)",
+                    file_cand.display(),
+                    lib_cand.display()
+                ),
+            ));
+        }
+    };
+    let src = std::fs::read_to_string(&resolved).map_err(|e| {
+        ParseError::new(
+            line_no,
+            format!("read module `{}`: {e}", resolved.display()),
+        )
+    })?;
+    let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    let next_base = canon
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| base_dir.to_path_buf());
+    let label = file_display_label(&canon);
+    Ok(ResolvedTarget {
+        origin: ModuleOrigin::File {
+            canon,
+            base_dir: next_base,
+            label,
+        },
+        src,
+    })
+}
+
+fn file_display_label(path: &Path) -> String {
+    if path.file_name().and_then(|n| n.to_str()) == Some("lib.ultra")
+        && let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+    {
+        return format!("{parent}/lib.ultra");
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Rewrites `<alias>.<sym>` references across the module source (skipping string/char
+/// literals, comments, and `use`/`export` lines) while validating that `<sym>` is
+/// publicly exported by the aliased module.
+fn rewrite_module_aliases(
+    src: &str,
+    aliases: &HashMap<String, (String, HashSet<String>)>,
+) -> Result<String, ParseError> {
+    if aliases.is_empty() {
+        return Ok(src.to_string());
+    }
+    let mut out = String::with_capacity(src.len());
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim_start();
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        if matches!(first_word, "use" | "export") {
+            out.push_str(raw_line);
+            out.push('\n');
+            continue;
+        }
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            // String literal: copy verbatim
+            if b == b'"' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&raw_line[start..i]);
+                continue;
+            }
+            // Char literal: copy verbatim
+            if b == b'\'' {
+                let start = i;
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if i < bytes.len() {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                out.push_str(&raw_line[start..i]);
+                continue;
+            }
+            // Comment: copy remainder of line verbatim
+            if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+                out.push_str(&raw_line[i..]);
+                break;
+            }
+            // Identifier start: check for `<alias>.<sym>`
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let id1_start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let id1 = &raw_line[id1_start..i];
+                if i < bytes.len()
+                    && bytes[i] == b'.'
+                    && i + 1 < bytes.len()
+                    && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                {
+                    let id2_start = i + 1;
+                    let mut j = id2_start + 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    let followed_by_dot = j < bytes.len() && bytes[j] == b'.';
+                    if !followed_by_dot && let Some((mod_path, exports)) = aliases.get(id1) {
+                        let id2 = &raw_line[id2_start..j];
+                        if !exports.contains(id2) {
+                            return Err(ParseError::new(
+                                line_no,
+                                format!(
+                                    "module alias `{id1}` (`{mod_path}`) does not export `{id2}`"
+                                ),
+                            ));
+                        }
+                        out.push_str(id2);
+                        i = j;
+                        continue;
+                    }
+                }
+                out.push_str(id1);
+                continue;
+            }
+            out.push(b as char);
+            i += 1;
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn remap_name(name: &mut String, mangle: &HashMap<String, String>) {
+    if let Some(mangled) = mangle.get(name.as_str()) {
+        *name = mangled.clone();
+    }
+}
+
+fn mangle_tx_ops(ops: &mut [TxOp], mangle: &HashMap<String, String>) {
+    for op in ops {
+        match op {
+            TxOp::CallFn { func, .. } => remap_name(func, mangle),
+            TxOp::ConstGet { name, .. } | TxOp::ConstLen { name } => remap_name(name, mangle),
+            _ => {}
+        }
+    }
+}
+
+fn mangle_io_expr(
+    expr: &mut IoExpr,
+    mangle: &HashMap<String, String>,
+    locals: &HashSet<String>,
+) {
+    match expr {
+        IoExpr::IoCall { func, .. } | IoExpr::FnCall { func, .. } => remap_name(func, mangle),
+        IoExpr::StepTx { tx, .. } => remap_name(tx, mangle),
+        IoExpr::ConstGet { name, .. } | IoExpr::ConstLen { name } => remap_name(name, mangle),
+        IoExpr::MemCountClass { lut, .. }
+        | IoExpr::MemCountRuns { lut, .. }
+        | IoExpr::MemFindClass { lut, .. } => remap_name(lut, mangle),
+        IoExpr::ExtCall { name, args } => {
+            if matches!(
+                name.as_str(),
+                "__struct_alloc" | "__struct_sizeof" | "__struct_offsetof" | "__struct_cast"
+            ) {
+                if let Some(IoArg::Str(sname)) = args.first_mut() {
+                    remap_name(sname, mangle);
+                }
+            } else {
+                remap_name(name, mangle);
+            }
+        }
+        IoExpr::Val(IoArg::Var(v)) if !locals.contains(v.as_str()) => {
+            remap_name(v, mangle);
+        }
+        _ => {}
+    }
+}
+
+fn mangle_io_stmts(
+    stmts: &mut [IoStmt],
+    mangle: &HashMap<String, String>,
+    locals: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { name, expr } => {
+                mangle_io_expr(expr, mangle, locals);
+                locals.insert(name.clone());
+            }
+            IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => {
+                mangle_io_expr(expr, mangle, locals);
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut b_locals = locals.clone();
+                mangle_io_stmts(body, mangle, &mut b_locals);
+                let mut e_locals = locals.clone();
+                mangle_io_stmts(else_body, mangle, &mut e_locals);
+            }
+            IoStmt::While { body, .. } => {
+                let mut b_locals = locals.clone();
+                mangle_io_stmts(body, mangle, &mut b_locals);
+            }
+            IoStmt::ForRange { var, body, .. } => {
+                let mut b_locals = locals.clone();
+                b_locals.insert(var.clone());
+                mangle_io_stmts(body, mangle, &mut b_locals);
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                let mut b_locals = locals.clone();
+                b_locals.insert(id_var.clone());
+                mangle_io_stmts(body, mangle, &mut b_locals);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mangle_module_symbols(module: &mut Module, mangle: &HashMap<String, String>) {
+    if mangle.is_empty() {
+        return;
+    }
+    for c in &mut module.consts {
+        remap_name(&mut c.name, mangle);
+    }
+    for s in &mut module.structs {
+        remap_name(&mut s.name, mangle);
+    }
+    for e in &mut module.externs {
+        remap_name(&mut e.alias, mangle);
+    }
+    for f in &mut module.fns {
+        remap_name(&mut f.name, mangle);
+        for op in &mut f.ops {
+            match op {
+                Op::Map { func, .. }
+                | Op::Zip { func, .. }
+                | Op::Fold { func, .. }
+                | Op::Scan { func, .. }
+                | Op::Gen { func, .. }
+                | Op::Gen2 { func, .. }
+                | Op::Fix { func, .. }
+                | Op::Call { func, .. } => remap_name(func, mangle),
+                Op::ConstGet { name, .. } | Op::ConstLen { name } => remap_name(name, mangle),
+                _ => {}
+            }
+        }
+    }
+    for tx in &mut module.txs {
+        remap_name(&mut tx.name, mangle);
+        mangle_tx_ops(&mut tx.ops, mangle);
+    }
+    for inv in &mut module.invs {
+        if let InvKind::Expr { ops } = &mut inv.kind {
+            mangle_tx_ops(ops, mangle);
+        }
+    }
+    for io in module.ios.iter_mut().chain(module.tests.iter_mut()) {
+        for sname in io.param_structs.iter_mut().flatten() {
+            remap_name(sname, mangle);
+        }
+        let mut locals: HashSet<String> = io.params.iter().cloned().collect();
+        mangle_io_stmts(&mut io.body, mangle, &mut locals);
+    }
+    // Rename `io` declarations after rewriting bodies (test names are never mangled).
+    for io in &mut module.ios {
+        remap_name(&mut io.name, mangle);
+    }
+}
+
+fn collect_local_defined_syms(module: &Module) -> HashSet<String> {
+    let mut syms = HashSet::new();
+    for c in &module.consts {
+        if !c.name.starts_with("__lut_") {
+            syms.insert(c.name.clone());
+        }
+    }
+    for s in &module.structs {
+        syms.insert(s.name.clone());
+    }
+    for e in &module.externs {
+        syms.insert(e.alias.clone());
+    }
+    for f in &module.fns {
+        syms.insert(f.name.clone());
+    }
+    for tx in &module.txs {
+        syms.insert(tx.name.clone());
+    }
+    for io in &module.ios {
+        syms.insert(io.name.clone());
+    }
+    syms
+}
+
 /// Parses an ultralang flat text module into a validated AST.
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
-    let mut loaded_std = HashSet::new();
-    parse_module_with_std(src, &mut loaded_std)
+    let mut graph = ModuleGraph::new();
+    let hash = blake3::hash(src.as_bytes());
+    let origin = ModuleOrigin::Memory {
+        id: format!("mem:{}", hash.to_hex()),
+        label: "<module>".to_string(),
+    };
+    let (module, _) = parse_module_in_graph(src, origin, &mut graph, true)?;
+    Ok(module)
+}
+
+/// Parses an ultralang source string associated with a filesystem `path` so relative
+/// (`use ./foo`, `use ../bar`) and local (`use libs/codec`) imports resolve against
+/// `path.parent()` with diamond deduplication and cycle detection.
+pub fn parse_module_from_path(src: &str, path: &Path) -> Result<Module, ParseError> {
+    let mut graph = ModuleGraph::new();
+    parse_module_from_path_in_graph(src, path, &mut graph)
+}
+
+/// Parses an ultralang source string at `path` sharing an existing `ModuleGraph`
+/// (used across files in a multi-file project directory).
+pub fn parse_module_from_path_in_graph(
+    src: &str,
+    path: &Path,
+    graph: &mut ModuleGraph,
+) -> Result<Module, ParseError> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let base_dir = canon
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let label = file_display_label(&canon);
+    let origin = ModuleOrigin::File {
+        canon,
+        base_dir,
+        label,
+    };
+    let (module, _) = parse_module_in_graph(src, origin, graph, true)?;
+    Ok(module)
 }
 
 /// Parses an ultralang flat text module while sharing the set of already-imported
@@ -98,6 +908,191 @@ fn is_assign_op(tok: &str) -> bool {
 pub fn parse_module_with_std(
     src: &str,
     loaded_std: &mut HashSet<String>,
+) -> Result<Module, ParseError> {
+    let mut graph = ModuleGraph::new();
+    for k in loaded_std.iter() {
+        let canon_k = canonicalize_std_key(k);
+        let id = format!("std:{canon_k}");
+        // Populate export set for pre-loaded std modules so `use ... as alias` still works.
+        if let Some((std_key, std_src)) = lookup_std_module(&canon_k) {
+            let mut probe = ModuleGraph::new();
+            let probe_origin = ModuleOrigin::Std {
+                key: std_key,
+                vdir: std_virtual_dir(std_key),
+            };
+            let exports = parse_module_in_graph(std_src, probe_origin, &mut probe, false)
+                .map(|(_, e)| e)
+                .unwrap_or_default();
+            graph.loaded.insert(id, exports);
+        } else {
+            graph.loaded.insert(id, HashSet::new());
+        }
+    }
+    let hash = blake3::hash(src.as_bytes());
+    let origin = ModuleOrigin::Memory {
+        id: format!("mem:{}", hash.to_hex()),
+        label: "<module>".to_string(),
+    };
+    let (module, _) = parse_module_in_graph(src, origin, &mut graph, true)?;
+    for id in graph.loaded.keys() {
+        if let Some(std_k) = id.strip_prefix("std:") {
+            loaded_std.insert(std_k.to_string());
+        }
+    }
+    Ok(module)
+}
+
+fn parse_module_in_graph(
+    src: &str,
+    origin: ModuleOrigin,
+    graph: &mut ModuleGraph,
+    is_root: bool,
+) -> Result<(Module, HashSet<String>), ParseError> {
+    let mod_id = origin.canonical_id();
+    let mod_label = origin.display_label();
+
+    // 1. 1-pass scan for top-level `use` edges and optional `export` whitelist.
+    let headers = scan_module_headers(src)?;
+
+    // Push current module onto active DFS stack for cycle detection.
+    graph.visiting.push((mod_id.clone(), mod_label.clone()));
+
+    let mut deps_merged = Module::default();
+    let mut all_imported_exports: HashSet<String> = HashSet::new();
+    let mut aliases: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+
+    for u in &headers.uses {
+        let target = match resolve_import_target(&origin, &u.raw_path, u.line) {
+            Ok(t) => t,
+            Err(e) => {
+                graph.visiting.pop();
+                return Err(e);
+            }
+        };
+        let target_id = target.origin.canonical_id();
+        let target_label = target.origin.display_label();
+
+        // Cycle detection: check if target is currently on the active DFS stack.
+        if let Some(pos) = graph.visiting.iter().position(|(id, _)| id == &target_id) {
+            let mut chain: Vec<String> = graph.visiting[pos..]
+                .iter()
+                .map(|(_, lbl)| lbl.clone())
+                .collect();
+            chain.push(target_label);
+            graph.visiting.pop();
+            return Err(ParseError::new(
+                u.line,
+                format!("import cycle detected: {}", chain.join(" -> ")),
+            ));
+        }
+
+        // Diamond deduplication: reuse exports if already loaded, else parse once.
+        let dep_exports = if let Some(cached_exports) = graph.loaded.get(&target_id) {
+            cached_exports.clone()
+        } else {
+            let (mut dep_mod, exports) =
+                match parse_module_in_graph(&target.src, target.origin, graph, false) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        graph.visiting.pop();
+                        return Err(ParseError::new(
+                            u.line,
+                            format!("in module `{}`: {e}", u.raw_path),
+                        ));
+                    }
+                };
+            dep_mod.tests.clear();
+            if let Err(e) = deps_merged.merge(dep_mod) {
+                graph.visiting.pop();
+                return Err(ParseError::new(u.line, e));
+            }
+            exports
+        };
+
+        all_imported_exports.extend(dep_exports.iter().cloned());
+        if let Some(alias) = &u.alias {
+            aliases.insert(alias.clone(), (u.raw_path.clone(), dep_exports));
+        }
+    }
+
+    // 2. Rewrite `<alias>.<sym>` references against validated exported sets.
+    let rewritten_src = match rewrite_module_aliases(src, &aliases) {
+        Ok(s) => s,
+        Err(e) => {
+            graph.visiting.pop();
+            return Err(e);
+        }
+    };
+
+    // 3. Parse this module's own body (skipping `use`/`export` already processed above).
+    let mut local_mod = match parse_single_module_body(&rewritten_src, deps_merged.state.as_ref()) {
+        Ok(m) => m,
+        Err(e) => {
+            graph.visiting.pop();
+            return Err(e);
+        }
+    };
+
+    // 4. Compute visibility, validate explicit `export` whitelist, and mangle private symbols.
+    let defined_local = collect_local_defined_syms(&local_mod);
+    let (private_syms, exported_syms) = if let Some(export_list) = &headers.exports {
+        let mut exp_set = HashSet::new();
+        for (line_no, sym) in export_list {
+            if !defined_local.contains(sym) && !all_imported_exports.contains(sym) {
+                graph.visiting.pop();
+                return Err(ParseError::new(
+                    *line_no,
+                    format!("cannot export `{sym}`: not defined or imported in this module"),
+                ));
+            }
+            exp_set.insert(sym.clone());
+        }
+        let mut privs = HashSet::new();
+        for sym in &defined_local {
+            if !exp_set.contains(sym) && !(is_root && sym == "main") {
+                privs.insert(sym.clone());
+            }
+        }
+        (privs, exp_set)
+    } else {
+        let mut privs = HashSet::new();
+        let mut exp_set = all_imported_exports;
+        for sym in &defined_local {
+            if is_file_private_name(sym) {
+                privs.insert(sym.clone());
+            } else {
+                exp_set.insert(sym.clone());
+            }
+        }
+        (privs, exp_set)
+    };
+
+    if !private_syms.is_empty() {
+        let prefix = module_mangle_prefix(&mod_id);
+        let mangle_map: HashMap<String, String> = private_syms
+            .into_iter()
+            .map(|sym| (sym.clone(), format!("{prefix}{sym}")))
+            .collect();
+        mangle_module_symbols(&mut local_mod, &mangle_map);
+    }
+
+    // 5. Merge dependencies + local module in topological order.
+    if !is_root {
+        local_mod.tests.clear();
+    }
+    if let Err(e) = deps_merged.merge(local_mod) {
+        graph.visiting.pop();
+        return Err(ParseError::new(1, e));
+    }
+
+    graph.visiting.pop();
+    graph.loaded.insert(mod_id, exported_syms.clone());
+    Ok((deps_merged, exported_syms))
+}
+
+fn parse_single_module_body(
+    src: &str,
+    imported_state: Option<&StateSchema>,
 ) -> Result<Module, ParseError> {
     let mut module = Module::default();
     let mut section = Section::None;
@@ -131,9 +1126,10 @@ pub fn parse_module_with_std(
                         | "extern"
                         | "ext"
                         | "use"
+                        | "export"
                 )
             {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 if first == "end" {
                     continue;
                 }
@@ -180,7 +1176,7 @@ pub fn parse_module_with_std(
             continue;
         }
         if line == "end" {
-            flush_section(&mut module, &mut section, line_no)?;
+            flush_section(&mut module, &mut section, imported_state, line_no)?;
             continue;
         }
 
@@ -188,66 +1184,38 @@ pub fn parse_module_with_std(
         let first = ws.next().unwrap_or("");
         let is_assign = ws.next().is_some_and(is_assign_op);
         match if is_assign { "" } else { first } {
-            "use" => {
-                flush_section(&mut module, &mut section, line_no)?;
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() != 2 {
-                    return Err(ParseError::new(
-                        line_no,
-                        format!(
-                            "expected: use std/<module> (available: {})",
-                            available_std_modules()
-                        ),
-                    ));
-                }
-                let mod_name = parts[1];
-                let Some(std_src) = lookup_std_module(mod_name) else {
-                    return Err(ParseError::new(
-                        line_no,
-                        format!(
-                            "unknown stdlib module `{mod_name}` (available: {})",
-                            available_std_modules()
-                        ),
-                    ));
-                };
-                if loaded_std.insert(mod_name.to_string()) {
-                    let mut std_mod = parse_module_with_std(std_src, loaded_std).map_err(|e| {
-                        ParseError::new(line_no, format!("in stdlib `{mod_name}`: {e}"))
-                    })?;
-                    std_mod.tests.clear();
-                    module
-                        .merge(std_mod)
-                        .map_err(|e| ParseError::new(line_no, e))?;
-                }
+            "use" | "export" => {
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
+                // Already processed during the 1-pass module graph header phase.
             }
             "const" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 parse_const_start(line, line_no, &mut module, &mut section)?;
             }
             "lut" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 parse_lut_decl(line, line_no, &mut module)?;
             }
             "struct" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 parse_struct_start(line, line_no, &mut module, &mut section)?;
             }
             "extern" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 current_extern_lib = io_parser::parse_extern_lib(raw_line.trim(), line_no)?;
             }
             "ext" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 let ext = io_parser::parse_ext_decl(line, &current_extern_lib, line_no)?;
                 module.externs.push(ext);
             }
             "io" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 let io = io_parser::parse_io_header(line, line_no)?;
                 section = Section::Io(io, Vec::new(), 0, false);
             }
             "test" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 let test_def = io_parser::parse_test_header(line, line_no)?;
                 if module.tests.iter().any(|t| t.name == test_def.name) {
                     return Err(ParseError::new(
@@ -258,7 +1226,7 @@ pub fn parse_module_with_std(
                 section = Section::Io(test_def, Vec::new(), 0, true);
             }
             "state" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 if module.state.is_some() {
                     return Err(ParseError::new(
                         line_no,
@@ -280,23 +1248,24 @@ pub fn parse_module_with_std(
                 });
             }
             "fn" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 let (f, env) = parse_fn_header(line, line_no)?;
                 section = Section::Fn(f, env);
             }
             "tx" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 let (tx, env) = parse_tx_header(line, line_no)?;
                 section = Section::Tx(tx, env);
             }
             "inv" => {
-                flush_section(&mut module, &mut section, line_no)?;
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() == 2 {
                     section = Section::Inv(parts[1].to_string());
                 } else if parts.len() > 2 {
                     // Single-line form: `inv <name> <kind ...>` OR anonymous `inv <kind ...>`
-                    let reg_names = state_reg_names(&module);
+                    let eff_state = module.state.as_ref().or(imported_state);
+                    let reg_names = state_reg_names_opt(eff_state);
                     let (inv_name, pred_parts) = if is_inv_predicate_kw(parts[1])
                         && !parts.get(2).is_some_and(|t| is_inv_predicate_kw(t))
                     {
@@ -304,12 +1273,7 @@ pub fn parse_module_with_std(
                     } else {
                         (parts[1].to_string(), &parts[2..])
                     };
-                    let kind = parse_inv_kind(
-                        pred_parts,
-                        &reg_names,
-                        module.state.as_ref(),
-                        line_no,
-                    )?;
+                    let kind = parse_inv_kind(pred_parts, &reg_names, eff_state, line_no)?;
                     module.invs.push(InvDef {
                         name: inv_name,
                         kind,
@@ -340,7 +1304,8 @@ pub fn parse_module_with_std(
                     }
                 }
                 Section::Tx(tx, env) => {
-                    let reg_names = state_reg_names(&module);
+                    let eff_state = module.state.as_ref().or(imported_state);
+                    let reg_names = state_reg_names_opt(eff_state);
                     let param_names: std::collections::HashSet<&str> =
                         tx.params.iter().map(|p| p.name.as_str()).collect();
                     let param_count = tx.params.len();
@@ -356,7 +1321,7 @@ pub fn parse_module_with_std(
                                 &sub,
                                 env,
                                 &reg_names,
-                                module.state.as_ref(),
+                                eff_state,
                                 &mut tx.ops,
                                 param_count,
                                 line_no,
@@ -371,9 +1336,9 @@ pub fn parse_module_with_std(
                 }
                 Section::Inv(name) => {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    let reg_names = state_reg_names(&module);
-                    let kind =
-                        parse_inv_kind(&parts, &reg_names, module.state.as_ref(), line_no)?;
+                    let eff_state = module.state.as_ref().or(imported_state);
+                    let reg_names = state_reg_names_opt(eff_state);
+                    let kind = parse_inv_kind(&parts, &reg_names, eff_state, line_no)?;
                     let inv_name = std::mem::take(name);
                     module.invs.push(InvDef {
                         name: inv_name,
@@ -413,7 +1378,7 @@ pub fn parse_module_with_std(
     }
 
     let last_line = src.lines().count().max(1);
-    flush_section(&mut module, &mut section, last_line)?;
+    flush_section(&mut module, &mut section, imported_state, last_line)?;
     resolve_deferred_table_cols(&mut module, last_line)?;
     Ok(module)
 }
@@ -662,6 +1627,7 @@ fn expand_infix_line(line: &str, line_no: usize, in_idx: &mut usize, out: &mut V
 fn flush_section(
     module: &mut Module,
     section: &mut Section,
+    imported_state: Option<&StateSchema>,
     line_no: usize,
 ) -> Result<(), ParseError> {
     match std::mem::replace(section, Section::None) {
@@ -705,7 +1671,7 @@ fn flush_section(
         Section::Io(mut io, io_lines, _, is_test) => {
             io.body = io_parser::parse_io_block_with_ctx(
                 &io_lines,
-                module.state.as_ref(),
+                module.state.as_ref().or(imported_state),
                 &mut module.consts,
             )?;
             if is_test {
@@ -1386,10 +2352,8 @@ fn parse_fn_op_inner(
     }
 }
 
-fn state_reg_names(module: &Module) -> std::collections::HashSet<String> {
-    module
-        .state
-        .as_ref()
+fn state_reg_names_opt(state: Option<&StateSchema>) -> std::collections::HashSet<String> {
+    state
         .map(|s| s.regs.iter().map(|r| r.name.clone()).collect())
         .unwrap_or_default()
 }
