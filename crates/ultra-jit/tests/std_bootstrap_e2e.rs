@@ -4411,3 +4411,199 @@ end
     );
 }
 
+#[test]
+fn v071_x86_64_regalloc_and_imm_folding_e2e() {
+    use cranelift_object::object::read::pe::PeFile64;
+    use std::collections::HashSet;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let pid = std::process::id();
+    let elf_out = std::env::temp_dir().join(format!("ultra_v071_x64_linux_{pid}"));
+    let pe_out = std::env::temp_dir().join(format!("ultra_v071_x64_win_{pid}.exe"));
+    let elf_s = elf_out.to_str().unwrap();
+    let pe_s = pe_out.to_str().unwrap();
+
+    let src = format!(
+        r#"
+use std/compiler
+use std/x86_64
+use std/pe
+
+io main ()
+  prog = bytes_new 8192
+  bytes_push prog "const KTAB = [11, 22, 33, 44, 55, 66, 77, 88]\n"
+  bytes_push prog "io tiny_leaf (a, b)\n  return ((a + b) ^ (a - b)) + (a + 7) + (b - 3)\nend\n"
+  bytes_push prog "io leaf_shift_div (a, b, c, d, e, f)\n"
+  bytes_push prog "  v0 = a + 1\n  v1 = b + 2\n  v2 = c + 3\n  v3 = d + 4\n"
+  bytes_push prog "  v4 = e + 5\n  v5 = f + 6\n  v6 = a ^ b\n  v7 = c ^ d\n"
+  bytes_push prog "  v8 = e ^ f\n  v9 = a + c\n  v10 = e + a\n  v11 = c + e\n"
+  bytes_push prog "  mask = 0xFFFF\n  lim = 8\n"
+  bytes_push prog "  for i in 0..lim\n"
+  bytes_push prog "    sh = (i & 5) + 1\n    dv = (i & 3) + 2\n"
+  bytes_push prog "    t0 = ((v0 << sh) ^ (v1 >> sh)) + (v2 / dv) + (v3 % dv)\n"
+  bytes_push prog "    t1 = ((v4 << sh) ^ (v5 >> sh)) + (v6 / dv) + (v7 % dv)\n"
+  bytes_push prog "    v0 = (v0 + v4 + t0 + i) & mask\n    v1 = (v1 + v5 + t1) & mask\n"
+  bytes_push prog "    v2 = (v2 + v6 + (v8 ^ v9)) & mask\n    v3 = (v3 + v7 + (v10 ^ v11)) & mask\n"
+  bytes_push prog "    v4 = (v4 + v8 + v11) & mask\n    v5 = (v5 + v9 + v0) & mask\n"
+  bytes_push prog "    v6 = (v6 + v10 + v1) & mask\n    v7 = (v7 + v11 + v2) & mask\n"
+  bytes_push prog "    v8 = (v8 + v0 + v3) & mask\n    v9 = (v9 + v1 + v4) & mask\n"
+  bytes_push prog "    v10 = (v10 + v2 + v5) & mask\n    v11 = (v11 + v3 + v6) & mask\n"
+  bytes_push prog "  end\n"
+  bytes_push prog "  return (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + (const_get KTAB 3)) & mask\n"
+  bytes_push prog "end\n"
+  bytes_push prog "io arg_perm (a0, a1, a2, a3, a4, a5)\n"
+  bytes_push prog "  return (a0 * 3) + (a1 * 5) + (a2 * 7) + (a3 * 11) + (a4 * 13) + (a5 * 17)\nend\n"
+  bytes_push prog "io many_args (p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11)\n"
+  bytes_push prog "  acc = 0\n"
+  bytes_push prog "  for i in 0..5\n"
+  bytes_push prog "    x0 = p0 + i + 1\n    x1 = p1 + p8 + 2\n    x2 = p2 + p9 + 3\n"
+  bytes_push prog "    x3 = p3 + p10 + 4\n    x4 = p4 + p11 + 5\n    x5 = p5 + p6 + 6\n"
+  bytes_push prog "    m1 = arg_perm x1 x0 x3 x2 x5 x4\n    m2 = arg_perm x5 x4 x1 x0 x3 x2\n"
+  bytes_push prog "    m3 = leaf_shift_div x0 x1 x2 x3 x4 x5\n    m4 = tiny_leaf (p7 + i) (p11 - i)\n"
+  bytes_push prog "    acc = (acc + m1 + m2 + m3 + m4 + p0 + p6 + p11) & 0xFFFFFF\n"
+  bytes_push prog "  end\n  return acc\nend\n"
+  bytes_push prog "io rec_stress (n, seed)\n"
+  bytes_push prog "  if n <= 0\n    return leaf_shift_div seed (seed + 1) (seed + 2) (seed + 3) (seed + 4) (seed + 5)\n  end\n"
+  bytes_push prog "  a0 = seed + 1\n  a1 = seed + 3\n  a2 = seed + 5\n  a3 = seed + 7\n"
+  bytes_push prog "  a4 = seed + 11\n  a5 = seed + 13\n  a6 = seed + 17\n  a7 = seed + 19\n"
+  bytes_push prog "  a8 = seed + 23\n  a9 = seed + 29\n  a10 = seed + 31\n  a11 = seed + 37\n"
+  bytes_push prog "  tot = 0\n"
+  bytes_push prog "  for k in 0..3\n"
+  bytes_push prog "    sub = rec_stress (n - 1) ((seed + k + a0 + a1) & 0xFF)\n"
+  bytes_push prog "    ma = many_args a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11\n"
+  bytes_push prog "    dv = k + 3\n"
+  bytes_push prog "    a0 = (a0 + sub + (a1 ^ a2) + (ma / dv)) & 0xFFFF\n"
+  bytes_push prog "    a1 = (a1 + ma + (a3 ^ a4) + (sub % dv)) & 0xFFFF\n"
+  bytes_push prog "    a2 = (a2 + a0 + a5) & 0xFFFF\n    a3 = (a3 + a1 + a6) & 0xFFFF\n"
+  bytes_push prog "    a4 = (a4 + a2 + a7) & 0xFFFF\n    a5 = (a5 + a3 + a8) & 0xFFFF\n"
+  bytes_push prog "    a6 = (a6 + a4 + a9) & 0xFFFF\n    a7 = (a7 + a5 + a10) & 0xFFFF\n"
+  bytes_push prog "    a8 = (a8 + a6 + a11) & 0xFFFF\n    a9 = (a9 + a7 + a0) & 0xFFFF\n"
+  bytes_push prog "    a10 = (a10 + a8 + a1) & 0xFFFF\n    a11 = (a11 + a9 + a2) & 0xFFFF\n"
+  bytes_push prog "    tot = (tot + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11) & 0xFFFFFF\n"
+  bytes_push prog "  end\n  return tot\nend\n"
+  bytes_push prog "io main ()\n  print_i64 (rec_stress 2 42)\n  return 0\nend\n"
+
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr prog) (bytes_len prog)) != 1; exit 10; end
+  if (ultra_call2 u "rec_stress" 10 2 42) <= 0; exit 11; end
+
+  elf_b:bytes = ultra_emit_native_x86_64 u
+  if (elf_validate_x86_64 (bytes_ptr elf_b) (bytes_len elf_b)) != 1; exit 12; end
+  if (file_write "{elf_s}" {elf_len} (bytes_ptr elf_b) (bytes_len elf_b)) != 0; exit 13; end
+
+  pe_b:bytes = ultra_emit_native_pe_x86_64 u
+  if (pe_validate_x86_64 (bytes_ptr pe_b) (bytes_len pe_b)) != 1; exit 14; end
+  if (file_write "{pe_s}" {pe_len} (bytes_ptr pe_b) (bytes_len pe_b)) != 0; exit 15; end
+  return 0
+end
+"#,
+        elf_s = elf_s,
+        elf_len = elf_s.len(),
+        pe_s = pe_s,
+        pe_len = pe_s.len(),
+    );
+
+    let module = ultra_ir::parse_module(&src).expect("parse v071 x86_64 test");
+    let checked = ultra_check::check_module(module).expect("check v071 x86_64 test");
+    let tmp = std::env::temp_dir().join(format!("ultra_v071_x64_driver_{pid}"));
+    build_aot_executable(&checked, &[], &tmp).expect("build v071 x86_64 driver");
+    let output = Command::new(&tmp).output().expect("run v071 x86_64 driver");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        output.status.success(),
+        "v071_x86_64 driver failed rc={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let elf_bytes = std::fs::read(&elf_out).expect("read Linux ELF64");
+    let pe_bytes = std::fs::read(&pe_out).expect("read Windows PE32+");
+    let _ = std::fs::remove_file(&elf_out);
+    let _ = std::fs::remove_file(&pe_out);
+
+    // 1. Validate Windows PE32+ via independent `object::read::pe::PeFile64` + `import_table()`!
+    let pe = PeFile64::parse(pe_bytes.as_slice()).expect("PeFile64::parse v071 .exe");
+    let imports = pe.import_table().expect("PE import_table").expect("PE has imports");
+    let mut descs = imports.descriptors().expect("PE descriptors");
+    let d0 = descs.next().expect("descriptor").expect("kernel32 descriptor");
+    let dll = std::str::from_utf8(imports.name(d0.name.get(cranelift_object::object::LittleEndian)).unwrap()).unwrap();
+    assert_eq!(dll.to_ascii_lowercase(), "kernel32.dll");
+
+    // Extract exact `.text` slices for BOTH Windows PE32+ and Linux ELF64!
+    let t_vsz = u32::from_le_bytes(pe_bytes[0x190..0x194].try_into().unwrap()) as usize;
+    let t_roff = u32::from_le_bytes(pe_bytes[0x19C..0x1A0].try_into().unwrap()) as usize;
+    let r_roff = u32::from_le_bytes(pe_bytes[0x1C4..0x1C8].try_into().unwrap()) as usize;
+    let pe_text = &pe_bytes[t_roff..t_roff + t_vsz];
+    let ktab_pat = 11i64.to_le_bytes();
+    let pe_ro_rel = pe_bytes[r_roff..].windows(8).position(|w| w == ktab_pat).unwrap();
+    assert_eq!(pe_ro_rel, 0);
+    let elf_ro = elf_bytes[0x100..].windows(8).position(|w| w == ktab_pat).unwrap() + 0x100;
+    let elf_text = &elf_bytes[0x100..elf_ro];
+
+    // 2. Disassemble ENTIRE `.text` of BOTH Linux ELF64 and Windows PE32+ via `llvm-mc` (0 errors, 0 bad targets)!
+    let llvm_mc: Option<PathBuf> = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join("llvm-mc"))
+        .find(|p| p.is_file())
+        .or_else(|| {
+            std::fs::read_dir("/opt/homebrew/Cellar/llvm").ok().and_then(|rd| {
+                let mut vs: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path().join("bin/llvm-mc")).filter(|p| p.is_file()).collect();
+                vs.sort();
+                vs.pop()
+            })
+        });
+    if let Some(mc) = llvm_mc {
+        for (label, text, triple, forbid_syscall) in [
+            ("linux-x86_64", elf_text, "x86_64-unknown-linux-gnu", false),
+            ("windows-x86_64", pe_text, "x86_64-pc-windows-msvc", true),
+        ] {
+            let hx = text.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(" ");
+            let mut child = Command::new(&mc)
+                .args(["--disassemble", &format!("--triple={triple}"), "--show-encoding"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn llvm-mc");
+            child.stdin.as_mut().unwrap().write_all(hx.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{label} llvm-mc failed: {}", String::from_utf8_lossy(&out.stderr));
+            let asm = String::from_utf8(out.stdout).unwrap();
+            let mut addr = 0usize;
+            let mut addrs = HashSet::new();
+            let mut tgts = Vec::new();
+            let (mut saw_xor_zero, mut saw_lea, mut saw_caller_reg) = (false, false, false);
+            for ln in asm.lines() {
+                let s = ln.trim();
+                let Some((_, enc)) = s.split_once("# encoding: [") else { continue };
+                let nbytes = enc.split(']').next().unwrap().split(',').count();
+                addrs.insert(addr);
+                let body = s.split('#').next().unwrap().trim();
+                let mut parts = body.split_whitespace();
+                let mnem = parts.next().unwrap_or("");
+                if forbid_syscall { assert_ne!(mnem, "syscall", "{label}: syscall in PE .text"); }
+                if mnem == "xorl" { saw_xor_zero = true; }
+                if mnem == "leaq" { saw_lea = true; }
+                if body.contains("%r8") || body.contains("%r9") || body.contains("%r10") || body.contains("%r11") { saw_caller_reg = true; }
+                if (mnem == "callq" || mnem.starts_with('j'))
+                    && !body.contains("(%rip)")
+                    && let Some(arg) = parts.next()
+                    && let Ok(rel) = arg.parse::<isize>()
+                {
+                    let tgt = (addr as isize + nbytes as isize + rel) as usize;
+                    assert!(!(mnem == "callq" && tgt == 0), "{label}: callq to 0 at {addr}");
+                    tgts.push(tgt);
+                }
+                addr += nbytes;
+            }
+            assert_eq!(addr, text.len(), "{label}: decoded bytes mismatch");
+            assert!(tgts.iter().all(|t| addrs.contains(t)), "{label}: invalid branch/call target");
+            assert!(saw_xor_zero && saw_lea && saw_caller_reg, "{label}: expected xorl+leaq+caller-saved regs");
+        }
+    }
+}
+
+
