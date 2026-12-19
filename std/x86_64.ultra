@@ -1,0 +1,1356 @@
+# UltraLang Pure Standard Library: std/x86_64
+# 100% pure UltraLang x86-64 (AMD64) machine-code encoder, Linux x86-64 syscall
+# emitter, static ELF64 executable builder, and ELF64 structural verifier
+# (zero extern, zero C, zero cc, zero ld, zero cross-toolchain).
+
+# =============================================================================
+# 1. Register, Condition-Code, Linux Syscall & ELF64 Layout Constants
+# =============================================================================
+
+# General-purpose 64-bit registers (encoding 0..15)
+io X64_RAX ()
+  return 0
+
+io X64_RCX ()
+  return 1
+
+io X64_RDX ()
+  return 2
+
+io X64_RBX ()
+  return 3
+
+io X64_RSP ()
+  return 4
+
+io X64_RBP ()
+  return 5
+
+io X64_RSI ()
+  return 6
+
+io X64_RDI ()
+  return 7
+
+io X64_R8 ()
+  return 8
+
+io X64_R9 ()
+  return 9
+
+io X64_R10 ()
+  return 10
+
+io X64_R11 ()
+  return 11
+
+io X64_R12 ()
+  return 12
+
+io X64_R13 ()
+  return 13
+
+io X64_R14 ()
+  return 14
+
+io X64_R15 ()
+  return 15
+
+# Condition codes (x86-64 `cc` nibble 0x0..0xF for Jcc / SETcc / CMOVcc)
+io X64_CC_O ()
+  return 0x0
+
+io X64_CC_NO ()
+  return 0x1
+
+io X64_CC_B ()
+  return 0x2
+
+io X64_CC_AE ()
+  return 0x3
+
+io X64_CC_E ()
+  return 0x4
+
+io X64_CC_NE ()
+  return 0x5
+
+io X64_CC_BE ()
+  return 0x6
+
+io X64_CC_A ()
+  return 0x7
+
+io X64_CC_S ()
+  return 0x8
+
+io X64_CC_NS ()
+  return 0x9
+
+io X64_CC_L ()
+  return 0xC
+
+io X64_CC_GE ()
+  return 0xD
+
+io X64_CC_LE ()
+  return 0xE
+
+io X64_CC_G ()
+  return 0xF
+
+# Linux x86-64 syscall numbers (arch/x86/entry/syscalls/syscall_64.tbl)
+io X64_SYS_READ ()
+  return 0
+
+io X64_SYS_WRITE ()
+  return 1
+
+io X64_SYS_OPEN ()
+  return 2
+
+io X64_SYS_CLOSE ()
+  return 3
+
+io X64_SYS_MMAP ()
+  return 9
+
+io X64_SYS_EXIT_GROUP ()
+  return 231
+
+# Default load virtual address for static Linux x86-64 executables (4 KB aligned).
+io x64_elf_default_vaddr ()
+  return 0x400000
+
+# Fixed file offset of machine code in emitted ELF64 executables (`0x100`).
+# With `p_offset = 0` and `p_vaddr = base_vaddr`, `e_entry = base_vaddr + 0x100`
+# and RIP-relative `LEA` offsets map directly onto `code` + aligned `data`.
+io x64_elf_code_offset ()
+  return 0x100
+
+# 16-byte aligned byte offset of rodata relative to the start of `code_buf`.
+io x64_elf_data_rel_offset (code_len)
+  n = if code_len < 0 then 0 else code_len end
+  return (n + 15) & -16
+
+# 16-byte aligned file offset of rodata right after `code_buf` (`0x100 + align16(code_len)`).
+io x64_elf_data_offset (code_len)
+  return (x64_elf_code_offset) + (x64_elf_data_rel_offset code_len)
+
+# =============================================================================
+# 2. Low-Level Binary Encoding & Reading Helpers
+# =============================================================================
+
+io __x64_u16_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  return 0
+
+io __x64_u32_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  bytes_push_u8 out ((v >> 16) & 0xFF)
+  bytes_push_u8 out ((v >> 24) & 0xFF)
+  return 0
+
+io __x64_u64_le (out:bytes, v)
+  __x64_u32_le out (v & 0xFFFFFFFF)
+  __x64_u32_le out ((v >> 32) & 0xFFFFFFFF)
+  return 0
+
+io __x64_zeros (out:bytes, count)
+  for i in 0..count
+    bytes_push_u8 out 0
+  end
+  return 0
+
+io __x64_ptr_read_u16_le (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  return b0 | (b1 << 8)
+
+io __x64_ptr_read_u32_le (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+io __x64_ptr_read_u64_le (p, off)
+  lo = __x64_ptr_read_u32_le p off
+  hi = __x64_ptr_read_u32_le p (off + 4)
+  return lo | (hi << 32)
+
+io __x64_read_u16_le (b:bytes, off)
+  return b[off] | (b[off + 1] << 8)
+
+io __x64_read_u32_le (b:bytes, off)
+  return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+
+io __x64_read_u64_le (b:bytes, off)
+  lo = __x64_read_u32_le b off
+  hi = __x64_read_u32_le b (off + 4)
+  return lo | (hi << 32)
+
+# Emits REX prefix byte: 0x40 | (W << 3) | (R << 2) | (X << 1) | B
+io __x64_rex (code:bytes, w, r, x, b)
+  rex = 0x40 | ((w & 1) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1)
+  bytes_push_u8 code rex
+  return 0
+
+# Emits ModRM byte: (mod << 6) | ((reg & 7) << 3) | (rm & 7)
+io __x64_modrm (code:bytes, m, reg, rm)
+  byte = ((m & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+  bytes_push_u8 code byte
+  return 0
+
+# Emits ModRM + optional SIB (0x24 for RSP/R12 base) + disp0/disp8/disp32 for `[base + disp]`.
+# Handles both x86-64 architectural corner cases cleanly:
+# - RSP (4) / R12 (12): `rm == 4` requires SIB byte `0x24` (scale=0, index=none, base=RSP/R12).
+# - RBP (5) / R13 (13): `mod == 0, rm == 5` means `[rip + disp32]`, so `disp == 0` forces `mod=1, disp8=0`.
+io __x64_mem (code:bytes, reg_field, base, disp)
+  base_lo = base & 7
+  reg_lo = reg_field & 7
+  if disp == 0 && base_lo != 5
+    __x64_modrm code 0 reg_lo base_lo
+    if base_lo == 4
+      bytes_push_u8 code 0x24
+    end
+    return 0
+  end
+  if disp >= -128 && disp <= 127
+    __x64_modrm code 1 reg_lo base_lo
+    if base_lo == 4
+      bytes_push_u8 code 0x24
+    end
+    bytes_push_u8 code (disp & 0xFF)
+    return 0
+  end
+  __x64_modrm code 2 reg_lo base_lo
+  if base_lo == 4
+    bytes_push_u8 code 0x24
+  end
+  __x64_u32_le code disp
+  return 0
+
+# Helper for 64-bit register-register ALU opcodes `op r/m64, r64` (`dst` in rm, `src` in reg).
+io __x64_alu_rr (code:bytes, opcode, dst, src)
+  __x64_rex code 1 ((src >> 3) & 1) 0 ((dst >> 3) & 1)
+  bytes_push_u8 code opcode
+  __x64_modrm code 3 src dst
+  return 0
+
+# Helper for 64-bit immediate ALU `0x83 /ext imm8` (if fits signed i8) or `0x81 /ext imm32`.
+io __x64_alu_ri32 (code:bytes, ext, dst, imm)
+  __x64_rex code 1 0 0 ((dst >> 3) & 1)
+  if imm >= -128 && imm <= 127
+    bytes_push_u8 code 0x83
+    __x64_modrm code 3 ext dst
+    bytes_push_u8 code (imm & 0xFF)
+  else
+    bytes_push_u8 code 0x81
+    __x64_modrm code 3 ext dst
+    __x64_u32_le code imm
+  end
+  return 0
+
+# =============================================================================
+# 3. Data Movement Instructions
+# =============================================================================
+
+# `mov dst, src` (64-bit register-to-register: `REX.W 89 /r`)
+io x64_mov_rr (code:bytes, dst, src)
+  __x64_alu_rr code 0x89 dst src
+  return 0
+
+# `movabs dst, imm64` (`REX.W B8+rd io`, 10 bytes)
+io x64_mov_ri64 (code:bytes, dst, imm64)
+  __x64_rex code 1 0 0 ((dst >> 3) & 1)
+  bytes_push_u8 code (0xB8 + (dst & 7))
+  __x64_u64_le code imm64
+  return 0
+
+# `mov dst, imm32`:
+# - For `0 <= imm32 <= 0xFFFFFFFF`: emits compact 32-bit `mov r32, imm32` (`[REX.B] B8+rd id`),
+#   which zero-extends into the full 64-bit destination register without modifying RFLAGS.
+# - For negative signed 32-bit values: emits `REX.W C7 /0 id` (sign-extended to 64 bits).
+io x64_mov_ri32 (code:bytes, dst, imm32)
+  if imm32 >= 0 && imm32 <= 0xFFFFFFFF
+    if (dst & 8) != 0
+      __x64_rex code 0 0 0 1
+    end
+    bytes_push_u8 code (0xB8 + (dst & 7))
+    __x64_u32_le code imm32
+  else
+    __x64_rex code 1 0 0 ((dst >> 3) & 1)
+    bytes_push_u8 code 0xC7
+    __x64_modrm code 3 0 dst
+    __x64_u32_le code imm32
+  end
+  return 0
+
+# `push reg` (`[REX.B] 50+rd`)
+io x64_push_r (code:bytes, reg)
+  if (reg & 8) != 0
+    __x64_rex code 0 0 0 1
+  end
+  bytes_push_u8 code (0x50 + (reg & 7))
+  return 0
+
+# `pop reg` (`[REX.B] 58+rd`)
+io x64_pop_r (code:bytes, reg)
+  if (reg & 8) != 0
+    __x64_rex code 0 0 0 1
+  end
+  bytes_push_u8 code (0x58 + (reg & 7))
+  return 0
+
+# `lea dst, [rip + rel32]` (`REX.W 8D ModRM(0, dst, 5) rel32`, 7 bytes).
+# Returns the byte offset of the 4-byte `rel32` displacement for `x64_patch_rel32`.
+io x64_lea_rip_rel32 (code:bytes, dst, rel32)
+  __x64_rex code 1 ((dst >> 3) & 1) 0 0
+  bytes_push_u8 code 0x8D
+  __x64_modrm code 0 dst 5
+  disp_off = bytes_len code
+  __x64_u32_le code rel32
+  return disp_off
+
+# Patches a 32-bit RIP-relative displacement at `disp_off` (returned by
+# `x64_lea_rip_rel32`, `x64_jmp_rel32`, `x64_jcc_rel32`, or `x64_call_rel32`)
+# so that it targets `target_off` (relative to `disp_off + 4`).
+io x64_patch_rel32 (code:bytes, disp_off, target_off)
+  rel = target_off - (disp_off + 4)
+  code[disp_off] = rel & 0xFF
+  code[disp_off + 1] = (rel >> 8) & 0xFF
+  code[disp_off + 2] = (rel >> 16) & 0xFF
+  code[disp_off + 3] = (rel >> 24) & 0xFF
+  return 0
+
+# =============================================================================
+# 4. Memory Load & Store Instructions `[base + disp]`
+# =============================================================================
+
+# `mov dst, qword [base + disp]` (`REX.W 8B /r`)
+io x64_load_i64 (code:bytes, dst, base, disp)
+  __x64_rex code 1 ((dst >> 3) & 1) 0 ((base >> 3) & 1)
+  bytes_push_u8 code 0x8B
+  __x64_mem code dst base disp
+  return 0
+
+# `mov qword [base + disp], src` (`REX.W 89 /r`)
+io x64_store_i64 (code:bytes, base, disp, src)
+  __x64_rex code 1 ((src >> 3) & 1) 0 ((base >> 3) & 1)
+  bytes_push_u8 code 0x89
+  __x64_mem code src base disp
+  return 0
+
+# `movzx dst, byte [base + disp]` (`REX.W 0F B6 /r`)
+io x64_load_u8 (code:bytes, dst, base, disp)
+  __x64_rex code 1 ((dst >> 3) & 1) 0 ((base >> 3) & 1)
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0xB6
+  __x64_mem code dst base disp
+  return 0
+
+# `mov byte [base + disp], src8` (`[REX] 88 /r`; emits REX when `src >= 4` for SPL/BPL/SIL/DIL/R8B..R15B)
+io x64_store_u8 (code:bytes, base, disp, src)
+  if src >= 4 || base >= 8
+    __x64_rex code 0 ((src >> 3) & 1) 0 ((base >> 3) & 1)
+  end
+  bytes_push_u8 code 0x88
+  __x64_mem code src base disp
+  return 0
+
+# `movsxd dst, dword [base + disp]` (`REX.W 63 /r`)
+io x64_load_i32 (code:bytes, dst, base, disp)
+  __x64_rex code 1 ((dst >> 3) & 1) 0 ((base >> 3) & 1)
+  bytes_push_u8 code 0x63
+  __x64_mem code dst base disp
+  return 0
+
+# `mov dword [base + disp], src32` (`[REX] 89 /r`)
+io x64_store_i32 (code:bytes, base, disp, src)
+  if src >= 8 || base >= 8
+    __x64_rex code 0 ((src >> 3) & 1) 0 ((base >> 3) & 1)
+  end
+  bytes_push_u8 code 0x89
+  __x64_mem code src base disp
+  return 0
+
+# =============================================================================
+# 5. ALU & Shift Instructions (64-bit)
+# =============================================================================
+
+# `add dst, src`
+io x64_add_rr (code:bytes, dst, src)
+  __x64_alu_rr code 0x01 dst src
+  return 0
+
+# `add dst, imm32` (uses `0x83 /0 ib` for signed 8-bit immediates)
+io x64_add_ri32 (code:bytes, dst, imm)
+  __x64_alu_ri32 code 0 dst imm
+  return 0
+
+# `sub dst, src`
+io x64_sub_rr (code:bytes, dst, src)
+  __x64_alu_rr code 0x29 dst src
+  return 0
+
+# `sub dst, imm32` (uses `0x83 /5 ib` for signed 8-bit immediates)
+io x64_sub_ri32 (code:bytes, dst, imm)
+  __x64_alu_ri32 code 5 dst imm
+  return 0
+
+# `imul dst, src` (`REX.W 0F AF /r`, `dst` in ModRM.reg, `src` in ModRM.rm)
+io x64_imul_rr (code:bytes, dst, src)
+  __x64_rex code 1 ((dst >> 3) & 1) 0 ((src >> 3) & 1)
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0xAF
+  __x64_modrm code 3 dst src
+  return 0
+
+# `cqo` (sign-extend RAX into RDX:RAX: `48 99`)
+io x64_cqo (code:bytes)
+  bytes_push_u8 code 0x48
+  bytes_push_u8 code 0x99
+  return 0
+
+# `idiv divisor` (signed divide RDX:RAX by `divisor` -> quotient in RAX, remainder in RDX)
+io x64_idiv_r (code:bytes, divisor)
+  __x64_rex code 1 0 0 ((divisor >> 3) & 1)
+  bytes_push_u8 code 0xF7
+  __x64_modrm code 3 7 divisor
+  return 0
+
+# `and dst, src`
+io x64_and_rr (code:bytes, dst, src)
+  __x64_alu_rr code 0x21 dst src
+  return 0
+
+# `or dst, src`
+io x64_or_rr (code:bytes, dst, src)
+  __x64_alu_rr code 0x09 dst src
+  return 0
+
+# `xor dst, src`
+io x64_xor_rr (code:bytes, dst, src)
+  __x64_alu_rr code 0x31 dst src
+  return 0
+
+# `neg reg` (`REX.W F7 /3`)
+io x64_neg_r (code:bytes, reg)
+  __x64_rex code 1 0 0 ((reg >> 3) & 1)
+  bytes_push_u8 code 0xF7
+  __x64_modrm code 3 3 reg
+  return 0
+
+# `shl reg, cl` (`REX.W D3 /4`)
+io x64_shl_cl (code:bytes, reg)
+  __x64_rex code 1 0 0 ((reg >> 3) & 1)
+  bytes_push_u8 code 0xD3
+  __x64_modrm code 3 4 reg
+  return 0
+
+# `shr reg, cl` (`REX.W D3 /5`)
+io x64_shr_cl (code:bytes, reg)
+  __x64_rex code 1 0 0 ((reg >> 3) & 1)
+  bytes_push_u8 code 0xD3
+  __x64_modrm code 3 5 reg
+  return 0
+
+# `sar reg, cl` (`REX.W D3 /7`)
+io x64_sar_cl (code:bytes, reg)
+  __x64_rex code 1 0 0 ((reg >> 3) & 1)
+  bytes_push_u8 code 0xD3
+  __x64_modrm code 3 7 reg
+  return 0
+
+# `shl reg, imm8` (`REX.W C1 /4 ib`)
+io x64_shl_imm (code:bytes, reg, imm)
+  __x64_rex code 1 0 0 ((reg >> 3) & 1)
+  bytes_push_u8 code 0xC1
+  __x64_modrm code 3 4 reg
+  bytes_push_u8 code (imm & 63)
+  return 0
+
+# `shr reg, imm8` (`REX.W C1 /5 ib`)
+io x64_shr_imm (code:bytes, reg, imm)
+  __x64_rex code 1 0 0 ((reg >> 3) & 1)
+  bytes_push_u8 code 0xC1
+  __x64_modrm code 3 5 reg
+  bytes_push_u8 code (imm & 63)
+  return 0
+
+# `sar reg, imm8` (`REX.W C1 /7 ib`)
+io x64_sar_imm (code:bytes, reg, imm)
+  __x64_rex code 1 0 0 ((reg >> 3) & 1)
+  bytes_push_u8 code 0xC1
+  __x64_modrm code 3 7 reg
+  bytes_push_u8 code (imm & 63)
+  return 0
+
+# =============================================================================
+# 6. Compare & Conditional Instructions
+# =============================================================================
+
+# `cmp lhs, rhs` (`REX.W 39 /r`, sets flags from `lhs - rhs`)
+io x64_cmp_rr (code:bytes, lhs, rhs)
+  __x64_alu_rr code 0x39 lhs rhs
+  return 0
+
+# `cmp reg, imm32` (`REX.W 83/81 /7`)
+io x64_cmp_ri32 (code:bytes, reg, imm)
+  __x64_alu_ri32 code 7 reg imm
+  return 0
+
+# `test lhs, rhs` (`REX.W 85 /r`, sets flags from `lhs & rhs`)
+io x64_test_rr (code:bytes, lhs, rhs)
+  __x64_alu_rr code 0x85 lhs rhs
+  return 0
+
+# `setcc dst8` (`[REX] 0F 90+cc /0`; emits REX when `dst >= 4` for SPL/BPL/SIL/DIL/R8B..R15B)
+io x64_setcc (code:bytes, cc, dst)
+  if dst >= 4
+    __x64_rex code 0 0 0 ((dst >> 3) & 1)
+  end
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code (0x90 + (cc & 15))
+  __x64_modrm code 3 0 dst
+  return 0
+
+# `movzx dst64, src8` (`REX.W 0F B6 /r`, zero-extends low byte of `src` to 64-bit `dst`)
+io x64_movzx_r8 (code:bytes, dst, src)
+  __x64_rex code 1 ((dst >> 3) & 1) 0 ((src >> 3) & 1)
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0xB6
+  __x64_modrm code 3 dst src
+  return 0
+
+# `cmovcc dst64, src64` (`REX.W 0F 40+cc /r`, `dst` in ModRM.reg, `src` in ModRM.rm)
+io x64_cmovcc (code:bytes, cc, dst, src)
+  __x64_rex code 1 ((dst >> 3) & 1) 0 ((src >> 3) & 1)
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code (0x40 + (cc & 15))
+  __x64_modrm code 3 dst src
+  return 0
+
+# =============================================================================
+# 7. Control Flow & System V AMD64 ABI Helpers
+# =============================================================================
+
+# `jmp rel32` (`E9 cd`, 5 bytes). Returns `disp_off` for `x64_patch_rel32`.
+io x64_jmp_rel32 (code:bytes, rel32)
+  bytes_push_u8 code 0xE9
+  disp_off = bytes_len code
+  __x64_u32_le code rel32
+  return disp_off
+
+# `jcc rel32` (`0F 80+cc cd`, 6 bytes). Returns `disp_off` for `x64_patch_rel32`.
+io x64_jcc_rel32 (code:bytes, cc, rel32)
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code (0x80 + (cc & 15))
+  disp_off = bytes_len code
+  __x64_u32_le code rel32
+  return disp_off
+
+# `call rel32` (`E8 cd`, 5 bytes). Returns `disp_off` for `x64_patch_rel32`.
+io x64_call_rel32 (code:bytes, rel32)
+  bytes_push_u8 code 0xE8
+  disp_off = bytes_len code
+  __x64_u32_le code rel32
+  return disp_off
+
+# `ret` (`C3`)
+io x64_ret (code:bytes)
+  bytes_push_u8 code 0xC3
+  return 0
+
+# `nop` (`90`)
+io x64_nop (code:bytes)
+  bytes_push_u8 code 0x90
+  return 0
+
+# `syscall` (`0F 05`)
+io x64_syscall (code:bytes)
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0x05
+  return 0
+
+# Standard System V AMD64 frame prologue:
+# `push rbp; mov rbp, rsp; [sub rsp, align16(frame_size)]`
+# Returns the 16-byte aligned local frame allocation size.
+io x64_prologue (code:bytes, frame_size)
+  x64_push_r code (X64_RBP)
+  x64_mov_rr code (X64_RBP) (X64_RSP)
+  aligned = if frame_size <= 0 then 0 else ((frame_size + 15) & -16) end
+  if aligned > 0
+    x64_sub_ri32 code (X64_RSP) aligned
+  end
+  return aligned
+
+# Standard System V AMD64 frame epilogue:
+# `[add rsp, align16(frame_size)]; pop rbp; ret`
+io x64_epilogue (code:bytes, frame_size)
+  aligned = if frame_size <= 0 then 0 else ((frame_size + 15) & -16) end
+  if aligned > 0
+    x64_add_ri32 code (X64_RSP) aligned
+  end
+  x64_pop_r code (X64_RBP)
+  x64_ret code
+  return 0
+
+# =============================================================================
+# 8. Linux x86-64 `syscall` Helpers
+# =============================================================================
+
+# Emits Linux x86-64 `SYS_write(1, code_start + data_off_from_code_start, len)`
+# (`rax=1, rdi=1, lea rsi, [rip+rel], rdx=len, syscall`).
+# Returns `disp_off` of the `lea rsi, [rip+rel]` immediate so callers can either
+# pass the known offset directly or pass 0 and re-target later via:
+#   `x64_patch_rel32 code disp_off (x64_elf_data_rel_offset (bytes_len code))`
+io x64_emit_write_stdout (code:bytes, data_off_from_code_start, len)
+  x64_mov_ri32 code (X64_RAX) (X64_SYS_WRITE)
+  x64_mov_ri32 code (X64_RDI) 1
+  disp_off = x64_lea_rip_rel32 code (X64_RSI) 0
+  x64_patch_rel32 code disp_off data_off_from_code_start
+  x64_mov_ri32 code (X64_RDX) len
+  x64_syscall code
+  return disp_off
+
+# Emits Linux x86-64 `SYS_exit_group(status)` (`rax=231, rdi=status, syscall`).
+io x64_emit_exit (code:bytes, status)
+  x64_mov_ri32 code (X64_RAX) (X64_SYS_EXIT_GROUP)
+  x64_mov_ri32 code (X64_RDI) status
+  x64_syscall code
+  return 0
+
+# Emits Linux x86-64 `SYS_exit_group(reg)` (`rdi=reg, rax=231, syscall`).
+io x64_emit_exit_reg (code:bytes, reg)
+  if reg != (X64_RDI)
+    x64_mov_rr code (X64_RDI) reg
+  end
+  x64_mov_ri32 code (X64_RAX) (X64_SYS_EXIT_GROUP)
+  x64_syscall code
+  return 0
+
+# Emits Linux x86-64 anonymous RW mapping:
+#   `SYS_mmap(NULL, size, PROT_READ|PROT_WRITE (3), MAP_PRIVATE|MAP_ANONYMOUS (0x22), -1, 0)`
+# (`rax=9, rdi=0, rsi=size, rdx=3, r10=0x22, r8=-1, r9=0, syscall`).
+# Returns mapped address (or negative errno) in `rax`.
+io x64_emit_mmap_anon (code:bytes, size)
+  x64_mov_ri32 code (X64_RAX) (X64_SYS_MMAP)
+  x64_mov_ri32 code (X64_RDI) 0
+  if size >= 0 && size <= 0xFFFFFFFF
+    x64_mov_ri32 code (X64_RSI) size
+  else
+    x64_mov_ri64 code (X64_RSI) size
+  end
+  x64_mov_ri32 code (X64_RDX) 3
+  x64_mov_ri32 code (X64_R10) 0x22
+  x64_mov_ri32 code (X64_R8) -1
+  x64_mov_ri32 code (X64_R9) 0
+  x64_syscall code
+  return 0
+
+# =============================================================================
+# 9. Static Linux x86-64 ELF64 Executable Builder & Structural Verifier
+# =============================================================================
+
+# Emits a complete, standalone, static Linux x86-64 ELF64 executable (`ET_EXEC`,
+# `EM_X86_64 = 62`) into `out_buf` mapped at `base_vaddr` (must be > 0 and 4 KB aligned).
+# - `code_buf`: x86-64 machine code placed at file offset `0x100` (`e_entry = base_vaddr + 0x100`).
+# - `data_buf`: optional read-only data (may be 0 or empty) placed at 16-byte aligned
+#               file offset `x64_elf_data_offset(bytes_len(code_buf))`.
+# - `out_buf`:  cleared and populated with the complete ELF64 binary.
+# Returns total binary size in bytes (0 on invalid input).
+io elf_build_x86_64_exe_vaddr (code_buf:bytes, data_buf:bytes, base_vaddr, out_buf:bytes)
+  if code_buf == 0 || out_buf == 0
+    return 0
+  end
+  if base_vaddr <= 0 || (base_vaddr & 4095) != 0
+    return 0
+  end
+  bytes_clear out_buf
+
+  code_off = x64_elf_code_offset
+  code_len = bytes_len code_buf
+  data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
+  data_off = x64_elf_data_offset code_len
+  data_pad = if data_len > 0 then (data_off - (code_off + code_len)) else 0 end
+  total_size = if data_len > 0 then (data_off + data_len) else (code_off + code_len) end
+  e_entry = base_vaddr + code_off
+
+  # --- Elf64_Ehdr (64 bytes) ---
+  bytes_push_u8 out_buf 0x7F
+  bytes_push_u8 out_buf 'E'
+  bytes_push_u8 out_buf 'L'
+  bytes_push_u8 out_buf 'F'
+  bytes_push_u8 out_buf 2              # EI_CLASS   = ELFCLASS64
+  bytes_push_u8 out_buf 1              # EI_DATA    = ELFDATA2LSB
+  bytes_push_u8 out_buf 1              # EI_VERSION = EV_CURRENT
+  bytes_push_u8 out_buf 0              # EI_OSABI   = ELFOSABI_NONE (SYSV)
+  __x64_zeros out_buf 8                # EI_ABIVERSION + EI_PAD[7]
+
+  __x64_u16_le out_buf 2               # e_type      = ET_EXEC
+  __x64_u16_le out_buf 62              # e_machine   = EM_X86_64
+  __x64_u32_le out_buf 1               # e_version   = EV_CURRENT
+  __x64_u64_le out_buf e_entry         # e_entry     = base_vaddr + 0x100
+  __x64_u64_le out_buf 64              # e_phoff     = 64 (immediately after Ehdr)
+  __x64_u64_le out_buf 0               # e_shoff     = 0 (no section headers)
+  __x64_u32_le out_buf 0               # e_flags     = 0
+  __x64_u16_le out_buf 64              # e_ehsize    = sizeof(Elf64_Ehdr)
+  __x64_u16_le out_buf 56              # e_phentsize = sizeof(Elf64_Phdr)
+  __x64_u16_le out_buf 1               # e_phnum     = 1 (PT_LOAD RX)
+  __x64_u16_le out_buf 0               # e_shentsize = 0
+  __x64_u16_le out_buf 0               # e_shnum     = 0
+  __x64_u16_le out_buf 0               # e_shstrndx  = SHN_UNDEF
+
+  # --- Elf64_Phdr 0: PT_LOAD RX (56 bytes, file offset 64..120) ---
+  __x64_u32_le out_buf 1               # p_type   = PT_LOAD
+  __x64_u32_le out_buf 5               # p_flags  = PF_R | PF_X (4 | 1)
+  __x64_u64_le out_buf 0               # p_offset = 0
+  __x64_u64_le out_buf base_vaddr      # p_vaddr  = base_vaddr
+  __x64_u64_le out_buf base_vaddr      # p_paddr  = base_vaddr
+  __x64_u64_le out_buf total_size      # p_filesz = total_size
+  __x64_u64_le out_buf total_size      # p_memsz  = total_size
+  __x64_u64_le out_buf 0x1000          # p_align  = 0x1000 (4 KB)
+
+  # Zero-pad from end of headers (120) to `code_off` (0x100 = 256).
+  __x64_zeros out_buf (code_off - (bytes_len out_buf))
+
+  # Emit x86-64 machine code.
+  if code_len > 0
+    bytes_push out_buf code_buf
+  end
+
+  # Emit optional 16-byte aligned read-only data.
+  if data_len > 0
+    if data_pad > 0
+      __x64_zeros out_buf data_pad
+    end
+    bytes_push out_buf data_buf
+  end
+
+  return bytes_len out_buf
+
+# Convenience wrapper using the standard static Linux x86-64 base vaddr (`0x400000`).
+io elf_build_x86_64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes)
+  return elf_build_x86_64_exe_vaddr code_buf data_buf (x64_elf_default_vaddr) out_buf
+
+# Verifies that `buf_ptr[0..buf_len]` is a structurally valid static Linux x86-64
+# ELF64 executable (`ET_EXEC`, `EM_X86_64 = 62`, valid program headers, page-congruent
+# `PT_LOAD` bounds, and `e_entry` within an executable `PT_LOAD` segment).
+# Returns 1 if valid, 0 otherwise.
+io elf_validate_x86_64 (buf_ptr, buf_len)
+  if buf_ptr == 0 || buf_len < 64
+    return 0
+  end
+
+  # ELF magic "\x7fELF", ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1)
+  if (ptr_read_u8 buf_ptr 0) != 0x7F
+    return 0
+  end
+  if (ptr_read_u8 buf_ptr 1) != 'E' || (ptr_read_u8 buf_ptr 2) != 'L' || (ptr_read_u8 buf_ptr 3) != 'F'
+    return 0
+  end
+  if (ptr_read_u8 buf_ptr 4) != 2 || (ptr_read_u8 buf_ptr 5) != 1 || (ptr_read_u8 buf_ptr 6) != 1
+    return 0
+  end
+  osabi = ptr_read_u8 buf_ptr 7
+  if osabi != 0 && osabi != 3
+    return 0
+  end
+
+  # Elf64_Ehdr core fields
+  e_type = __x64_ptr_read_u16_le buf_ptr 16
+  e_machine = __x64_ptr_read_u16_le buf_ptr 18
+  e_version = __x64_ptr_read_u32_le buf_ptr 20
+  e_entry = __x64_ptr_read_u64_le buf_ptr 24
+  e_phoff = __x64_ptr_read_u64_le buf_ptr 32
+  e_ehsize = __x64_ptr_read_u16_le buf_ptr 52
+  e_phentsize = __x64_ptr_read_u16_le buf_ptr 54
+  e_phnum = __x64_ptr_read_u16_le buf_ptr 56
+
+  if e_type != 2 || e_machine != 62 || e_version != 1
+    return 0
+  end
+  if e_ehsize != 64 || e_phentsize != 56 || e_phnum < 1 || e_phnum > 1024
+    return 0
+  end
+  if e_phoff < 64 || e_phoff >= buf_len
+    return 0
+  end
+  ph_table_bytes = e_phnum * 56
+  if ph_table_bytes > buf_len - e_phoff
+    return 0
+  end
+  if e_entry <= 0
+    return 0
+  end
+
+  # Validate all PT_LOAD segments and ensure e_entry maps into an RX PT_LOAD segment.
+  load_count = 0
+  entry_ok = 0
+  for i in 0..e_phnum
+    ph = e_phoff + (i * 56)
+    p_type = __x64_ptr_read_u32_le buf_ptr ph
+    if p_type == 1
+      load_count += 1
+      p_flags = __x64_ptr_read_u32_le buf_ptr (ph + 4)
+      p_offset = __x64_ptr_read_u64_le buf_ptr (ph + 8)
+      p_vaddr = __x64_ptr_read_u64_le buf_ptr (ph + 16)
+      p_filesz = __x64_ptr_read_u64_le buf_ptr (ph + 32)
+      p_memsz = __x64_ptr_read_u64_le buf_ptr (ph + 40)
+      p_align = __x64_ptr_read_u64_le buf_ptr (ph + 48)
+
+      if p_offset < 0 || p_vaddr <= 0 || p_filesz < 0 || p_memsz < p_filesz
+        return 0
+      end
+      if p_offset > buf_len || p_filesz > buf_len - p_offset
+        return 0
+      end
+      if p_align < 4096 || (p_align & (p_align - 1)) != 0
+        return 0
+      end
+      if (p_offset & 4095) != (p_vaddr & 4095)
+        return 0
+      end
+      if (p_offset & (p_align - 1)) != (p_vaddr & (p_align - 1))
+        return 0
+      end
+
+      if (p_flags & 5) == 5
+        if e_entry >= p_vaddr && (e_entry - p_vaddr) + 1 <= p_filesz
+          entry_ok = 1
+        end
+      end
+    end
+  end
+
+  if load_count < 1 || entry_ok != 1
+    return 0
+  end
+  return 1
+
+# =============================================================================
+# 10. Native Inline Unit Tests
+# =============================================================================
+
+test x64_alu_rexw_and_shifts_encoding
+  c = bytes_new 128
+
+  # add rax, rbx -> 48 01 D8
+  x64_add_rr c (X64_RAX) (X64_RBX)
+  assert_eq c[0] 0x48
+  assert_eq c[1] 0x01
+  assert_eq c[2] 0xD8
+
+  # sub rcx, 1 -> 48 83 E9 01
+  off = bytes_len c
+  x64_sub_ri32 c (X64_RCX) 1
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x83
+  assert_eq c[off + 2] 0xE9
+  assert_eq c[off + 3] 0x01
+
+  # add rax, 0x1234 -> 48 81 C0 34 12 00 00
+  off = bytes_len c
+  x64_add_ri32 c (X64_RAX) 0x1234
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x81
+  assert_eq c[off + 2] 0xC0
+  assert_eq (__x64_read_u32_le c (off + 3)) 0x1234
+
+  # imul rax, rcx -> 48 0F AF C1
+  off = bytes_len c
+  x64_imul_rr c (X64_RAX) (X64_RCX)
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x0F
+  assert_eq c[off + 2] 0xAF
+  assert_eq c[off + 3] 0xC1
+
+  # cqo; idiv rcx; neg rax -> 48 99 | 48 F7 F9 | 48 F7 D8
+  off = bytes_len c
+  x64_cqo c
+  x64_idiv_r c (X64_RCX)
+  x64_neg_r c (X64_RAX)
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x99
+  assert_eq c[off + 2] 0x48
+  assert_eq c[off + 3] 0xF7
+  assert_eq c[off + 4] 0xF9
+  assert_eq c[off + 5] 0x48
+  assert_eq c[off + 6] 0xF7
+  assert_eq c[off + 7] 0xD8
+
+  # and/or/xor/shifts -> exact Intel bytes
+  off = bytes_len c
+  x64_and_rr c (X64_RAX) (X64_RDX)
+  x64_or_rr c (X64_RAX) (X64_RDX)
+  x64_xor_rr c (X64_RAX) (X64_RAX)
+  x64_shl_cl c (X64_RAX)
+  x64_shr_cl c (X64_RAX)
+  x64_sar_cl c (X64_RAX)
+  x64_shl_imm c (X64_RAX) 3
+  x64_shr_imm c (X64_RAX) 5
+  x64_sar_imm c (X64_RAX) 7
+  assert_eq c[off + 1] 0x21            # and
+  assert_eq c[off + 4] 0x09            # or
+  assert_eq c[off + 7] 0x31            # xor
+  assert_eq c[off + 10] 0xD3           # shl cl
+  assert_eq c[off + 11] 0xE0
+  assert_eq c[off + 13] 0xD3           # shr cl
+  assert_eq c[off + 14] 0xE8
+  assert_eq c[off + 16] 0xD3           # sar cl
+  assert_eq c[off + 17] 0xF8
+  assert_eq c[off + 19] 0xC1           # shl imm 3
+  assert_eq c[off + 20] 0xE0
+  assert_eq c[off + 21] 3
+  assert_eq c[off + 23] 0xC1           # shr imm 5
+  assert_eq c[off + 24] 0xE8
+  assert_eq c[off + 25] 5
+  assert_eq c[off + 27] 0xC1           # sar imm 7
+  assert_eq c[off + 28] 0xF8
+  assert_eq c[off + 29] 7
+end
+
+test x64_extended_registers_r8_to_r15
+  c = bytes_new 128
+
+  # mov r8, r15 -> 4D 89 F8 (REX.WRB=0x4D)
+  x64_mov_rr c (X64_R8) (X64_R15)
+  assert_eq c[0] 0x4D
+  assert_eq c[1] 0x89
+  assert_eq c[2] 0xF8
+
+  # movabs r12, 0x0123456789ABCDEF -> 49 BC EF CD AB 89 67 45 23 01
+  off = bytes_len c
+  x64_mov_ri64 c (X64_R12) 0x0123456789ABCDEF
+  assert_eq c[off] 0x49
+  assert_eq c[off + 1] 0xBC
+  assert_eq (__x64_read_u64_le c (off + 2)) 0x0123456789ABCDEF
+
+  # mov r8d, 42 -> 41 B8 2A 00 00 00 (zero-extending 32-bit mov)
+  off = bytes_len c
+  x64_mov_ri32 c (X64_R8) 42
+  assert_eq c[off] 0x41
+  assert_eq c[off + 1] 0xB8
+  assert_eq (__x64_read_u32_le c (off + 2)) 42
+
+  # mov r9, -1 -> 49 C7 C1 FF FF FF FF (sign-extended imm32)
+  off = bytes_len c
+  x64_mov_ri32 c (X64_R9) -1
+  assert_eq c[off] 0x49
+  assert_eq c[off + 1] 0xC7
+  assert_eq c[off + 2] 0xC1
+  assert_eq (__x64_read_u32_le c (off + 3)) 0xFFFFFFFF
+
+  # push r12; pop r15 -> 41 54 | 41 5F
+  off = bytes_len c
+  x64_push_r c (X64_R12)
+  x64_pop_r c (X64_R15)
+  assert_eq c[off] 0x41
+  assert_eq c[off + 1] 0x54
+  assert_eq c[off + 2] 0x41
+  assert_eq c[off + 3] 0x5F
+
+  # imul r10, r14 -> 4D 0F AF D6 (ModRM: 11 010 110 = 0xD6)
+  off = bytes_len c
+  x64_imul_rr c (X64_R10) (X64_R14)
+  assert_eq c[off] 0x4D
+  assert_eq c[off + 1] 0x0F
+  assert_eq c[off + 2] 0xAF
+  assert_eq c[off + 3] 0xD6
+end
+
+test x64_sib_rsp_r12_and_rbp_r13_memory_corner_cases
+  c = bytes_new 128
+
+  # mov rax, [rsp] -> 48 8B 04 24 (SIB=0x24 mandatory for RSP)
+  x64_load_i64 c (X64_RAX) (X64_RSP) 0
+  assert_eq c[0] 0x48
+  assert_eq c[1] 0x8B
+  assert_eq c[2] 0x04
+  assert_eq c[3] 0x24
+
+  # mov [r12 + 8], r15 -> 4D 89 7C 24 08 (REX.WRB=4D, mod=01 reg=7 rm=4, SIB=24, disp8=08)
+  off = bytes_len c
+  x64_store_i64 c (X64_R12) 8 (X64_R15)
+  assert_eq c[off] 0x4D
+  assert_eq c[off + 1] 0x89
+  assert_eq c[off + 2] 0x7C
+  assert_eq c[off + 3] 0x24
+  assert_eq c[off + 4] 0x08
+
+  # mov rax, [rbp] -> 48 8B 45 00 (RBP disp0 MUST upgrade to mod=01 disp8=0)
+  off = bytes_len c
+  x64_load_i64 c (X64_RAX) (X64_RBP) 0
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x8B
+  assert_eq c[off + 2] 0x45
+  assert_eq c[off + 3] 0x00
+
+  # mov r8, [r13] -> 4D 8B 45 00 (R13 disp0 MUST also upgrade to mod=01 disp8=0)
+  off = bytes_len c
+  x64_load_i64 c (X64_R8) (X64_R13) 0
+  assert_eq c[off] 0x4D
+  assert_eq c[off + 1] 0x8B
+  assert_eq c[off + 2] 0x45
+  assert_eq c[off + 3] 0x00
+
+  # mov rax, [rsp + 0x200] -> 48 8B 84 24 00 02 00 00 (disp32 + SIB)
+  off = bytes_len c
+  x64_load_i64 c (X64_RAX) (X64_RSP) 0x200
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x8B
+  assert_eq c[off + 2] 0x84
+  assert_eq c[off + 3] 0x24
+  assert_eq (__x64_read_u32_le c (off + 4)) 0x200
+
+  # movzx rax, byte [rdi + 3] -> 48 0F B6 47 03
+  off = bytes_len c
+  x64_load_u8 c (X64_RAX) (X64_RDI) 3
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x0F
+  assert_eq c[off + 2] 0xB6
+  assert_eq c[off + 3] 0x47
+  assert_eq c[off + 4] 0x03
+
+  # mov byte [rdi], sil -> 40 88 37 (REX 0x40 required for SIL instead of DH!)
+  off = bytes_len c
+  x64_store_u8 c (X64_RDI) 0 (X64_RSI)
+  assert_eq c[off] 0x40
+  assert_eq c[off + 1] 0x88
+  assert_eq c[off + 2] 0x37
+
+  # movsxd rax, dword [rbp - 4] -> 48 63 45 FC
+  off = bytes_len c
+  x64_load_i32 c (X64_RAX) (X64_RBP) -4
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x63
+  assert_eq c[off + 2] 0x45
+  assert_eq c[off + 3] 0xFC
+
+  # mov dword [r8 + 12], r9d -> 45 89 48 0C
+  off = bytes_len c
+  x64_store_i32 c (X64_R8) 12 (X64_R9)
+  assert_eq c[off] 0x45
+  assert_eq c[off + 1] 0x89
+  assert_eq c[off + 2] 0x48
+  assert_eq c[off + 3] 0x0C
+end
+
+test x64_lea_rip_rel32_and_branch_patching
+  c = bytes_new 64
+
+  # lea rsi, [rip + rel] at offset 0 (7 bytes: 48 8D 35 rel32), disp_off = 3
+  lea_disp = x64_lea_rip_rel32 c (X64_RSI) 0
+  assert_eq lea_disp 3
+  assert_eq c[0] 0x48
+  assert_eq c[1] 0x8D
+  assert_eq c[2] 0x35
+
+  # je forward (6 bytes: 0F 84 rel32) at offset 7, disp_off = 9
+  je_disp = x64_jcc_rel32 c (X64_CC_E) 0
+  assert_eq je_disp 9
+  assert_eq c[7] 0x0F
+  assert_eq c[8] 0x84
+
+  # call forward (5 bytes: E8 rel32) at offset 13, disp_off = 14
+  call_disp = x64_call_rel32 c 0
+  assert_eq call_disp 14
+  assert_eq c[13] 0xE8
+
+  # jmp backward to offset 0 (5 bytes: E9 rel32) at offset 18, disp_off = 19, next_ip = 23
+  jmp_disp = x64_jmp_rel32 c 0
+  assert_eq jmp_disp 19
+  assert_eq c[18] 0xE9
+
+  target = bytes_len c
+  assert_eq target 23
+
+  x64_patch_rel32 c lea_disp 48        # 48 - 7 = 41
+  x64_patch_rel32 c je_disp target     # 23 - 13 = 10
+  x64_patch_rel32 c call_disp target   # 23 - 18 = 5
+  x64_patch_rel32 c jmp_disp 0         # 0 - 23 = -23 (0xFFFFFFE9)
+
+  assert_eq (__x64_read_u32_le c lea_disp) 41
+  assert_eq (__x64_read_u32_le c je_disp) 10
+  assert_eq (__x64_read_u32_le c call_disp) 5
+  assert_eq (__x64_read_u32_le c jmp_disp) 0xFFFFFFE9
+end
+
+test x64_setcc_movzx_and_cmovcc_encoding
+  c = bytes_new 64
+
+  # cmp rdi, rsi -> 48 39 F7; test rcx, rcx -> 48 85 C9; cmp r8, 10 -> 49 83 F8 0A
+  x64_cmp_rr c (X64_RDI) (X64_RSI)
+  x64_test_rr c (X64_RCX) (X64_RCX)
+  x64_cmp_ri32 c (X64_R8) 10
+  assert_eq c[0] 0x48
+  assert_eq c[1] 0x39
+  assert_eq c[2] 0xF7
+  assert_eq c[3] 0x48
+  assert_eq c[4] 0x85
+  assert_eq c[5] 0xC9
+  assert_eq c[6] 0x49
+  assert_eq c[7] 0x83
+  assert_eq c[8] 0xF8
+  assert_eq c[9] 0x0A
+
+  # sete al -> 0F 94 C0 (no REX needed)
+  off = bytes_len c
+  x64_setcc c (X64_CC_E) (X64_RAX)
+  assert_eq c[off] 0x0F
+  assert_eq c[off + 1] 0x94
+  assert_eq c[off + 2] 0xC0
+
+  # setl dil -> 40 0F 9C C7 (REX 0x40 required for DIL!)
+  off = bytes_len c
+  x64_setcc c (X64_CC_L) (X64_RDI)
+  assert_eq c[off] 0x40
+  assert_eq c[off + 1] 0x0F
+  assert_eq c[off + 2] 0x9C
+  assert_eq c[off + 3] 0xC7
+
+  # setge r8b -> 41 0F 9D C0
+  off = bytes_len c
+  x64_setcc c (X64_CC_GE) (X64_R8)
+  assert_eq c[off] 0x41
+  assert_eq c[off + 1] 0x0F
+  assert_eq c[off + 2] 0x9D
+  assert_eq c[off + 3] 0xC0
+
+  # movzx rax, dil -> 48 0F B6 C7
+  off = bytes_len c
+  x64_movzx_r8 c (X64_RAX) (X64_RDI)
+  assert_eq c[off] 0x48
+  assert_eq c[off + 1] 0x0F
+  assert_eq c[off + 2] 0xB6
+  assert_eq c[off + 3] 0xC7
+
+  # cmovg r8, r9 -> 4D 0F 4F C1
+  off = bytes_len c
+  x64_cmovcc c (X64_CC_G) (X64_R8) (X64_R9)
+  assert_eq c[off] 0x4D
+  assert_eq c[off + 1] 0x0F
+  assert_eq c[off + 2] 0x4F
+  assert_eq c[off + 3] 0xC1
+end
+
+test x64_prologue_epilogue_and_syscall_abi
+  c = bytes_new 64
+  # Frame size 24 -> aligns to 32
+  aligned = x64_prologue c 24
+  assert_eq aligned 32
+  x64_nop c
+  x64_epilogue c 24
+
+  # push rbp (55); mov rbp, rsp (48 89 E5); sub rsp, 32 (48 83 EC 20);
+  # nop (90); add rsp, 32 (48 83 C4 20); pop rbp (5D); ret (C3)
+  assert_eq (bytes_len c) 15
+  assert_eq c[0] 0x55
+  assert_eq c[1] 0x48
+  assert_eq c[2] 0x89
+  assert_eq c[3] 0xE5
+  assert_eq c[4] 0x48
+  assert_eq c[5] 0x83
+  assert_eq c[6] 0xEC
+  assert_eq c[7] 32
+  assert_eq c[8] 0x90
+  assert_eq c[9] 0x48
+  assert_eq c[10] 0x83
+  assert_eq c[11] 0xC4
+  assert_eq c[12] 32
+  assert_eq c[13] 0x5D
+  assert_eq c[14] 0xC3
+
+  # Verify named Linux x86-64 syscall constants
+  assert_eq (X64_SYS_READ) 0
+  assert_eq (X64_SYS_WRITE) 1
+  assert_eq (X64_SYS_OPEN) 2
+  assert_eq (X64_SYS_CLOSE) 3
+  assert_eq (X64_SYS_MMAP) 9
+  assert_eq (X64_SYS_EXIT_GROUP) 231
+
+  # Verify mmap_anon emits valid syscall trailer (`0F 05`)
+  mm = bytes_new 64
+  x64_emit_mmap_anon mm 4096
+  n = bytes_len mm
+  assert_eq mm[n - 2] 0x0F
+  assert_eq mm[n - 1] 0x05
+  assert_eq mm[0] 0xB8                 # mov eax, 9
+  assert_eq (__x64_read_u32_le mm 1) 9
+end
+
+test x64_elf64_header_phdr_and_hello_layout
+  msg = bytes_new 64
+  bytes_push msg "hello\n" 6
+
+  code = bytes_new 64
+  disp_off = x64_emit_write_stdout code 0 6
+  x64_emit_exit code 42
+  data_rel = x64_elf_data_rel_offset (bytes_len code)
+  x64_patch_rel32 code disp_off data_rel
+
+  # write_stdout = 24 bytes, exit = 12 bytes -> 36 bytes -> aligned data_rel = 48
+  assert_eq (bytes_len code) 36
+  assert_eq data_rel 48
+  assert_eq disp_off 13                # 5 (eax) + 5 (edi) + 3 (48 8D 35)
+  assert_eq (__x64_read_u32_le code disp_off) 31  # 48 - (13 + 4) = 31
+
+  exe = bytes_new 512
+  sz = elf_build_x86_64_exe code msg exe
+  # 256 (headers+pad) + 48 (36 code + 12 pad) + 6 (msg) = 310 bytes
+  assert_eq sz 310
+  assert_eq (bytes_len exe) 310
+
+  # Elf64_Ehdr
+  assert_eq exe[0] 0x7F
+  assert_eq exe[1] 'E'
+  assert_eq exe[2] 'L'
+  assert_eq exe[3] 'F'
+  assert_eq exe[4] 2                   # ELFCLASS64
+  assert_eq exe[5] 1                   # ELFDATA2LSB
+  assert_eq exe[6] 1                   # EV_CURRENT
+  assert_eq exe[7] 0                   # ELFOSABI_NONE
+  assert_eq (__x64_read_u16_le exe 16) 2         # ET_EXEC
+  assert_eq (__x64_read_u16_le exe 18) 62        # EM_X86_64
+  assert_eq (__x64_read_u32_le exe 20) 1         # EV_CURRENT
+  assert_eq (__x64_read_u64_le exe 24) 0x400100  # e_entry
+  assert_eq (__x64_read_u64_le exe 32) 64        # e_phoff
+  assert_eq (__x64_read_u16_le exe 52) 64        # e_ehsize
+  assert_eq (__x64_read_u16_le exe 54) 56        # e_phentsize
+  assert_eq (__x64_read_u16_le exe 56) 1         # e_phnum
+
+  # Elf64_Phdr at offset 64
+  assert_eq (__x64_read_u32_le exe 64) 1         # PT_LOAD
+  assert_eq (__x64_read_u32_le exe 68) 5         # PF_R | PF_X
+  assert_eq (__x64_read_u64_le exe 72) 0         # p_offset
+  assert_eq (__x64_read_u64_le exe 80) 0x400000  # p_vaddr
+  assert_eq (__x64_read_u64_le exe 88) 0x400000  # p_paddr
+  assert_eq (__x64_read_u64_le exe 96) 310       # p_filesz
+  assert_eq (__x64_read_u64_le exe 104) 310      # p_memsz
+  assert_eq (__x64_read_u64_le exe 112) 0x1000   # p_align
+
+  # Rodata at file offset 0x100 + 48 = 304
+  assert_eq exe[304] 'h'
+  assert_eq exe[309] 10
+  assert_eq (elf_validate_x86_64 (bytes_ptr exe) sz) 1
+end
+
+test x64_elf64_fib10_loop_layout
+  code = bytes_new 128
+  # rax = a = 0, rbx = b = 1, rcx = n = 10
+  x64_mov_ri32 code (X64_RAX) 0
+  x64_mov_ri32 code (X64_RBX) 1
+  x64_mov_ri32 code (X64_RCX) 10
+
+  loop_off = bytes_len code
+  x64_test_rr code (X64_RCX) (X64_RCX)
+  jz_disp = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_rr code (X64_RDX) (X64_RAX)
+  x64_add_rr code (X64_RDX) (X64_RBX)
+  x64_mov_rr code (X64_RAX) (X64_RBX)
+  x64_mov_rr code (X64_RBX) (X64_RDX)
+  x64_sub_ri32 code (X64_RCX) 1
+  jmp_disp = x64_jmp_rel32 code 0
+  x64_patch_rel32 code jmp_disp loop_off
+
+  done_off = bytes_len code
+  x64_patch_rel32 code jz_disp done_off
+  x64_emit_exit_reg code (X64_RAX)
+
+  exe = bytes_new 512
+  sz = elf_build_x86_64_exe code 0 exe
+  assert_eq (elf_validate_x86_64 (bytes_ptr exe) sz) 1
+  # Verify total binary size is ~300 B (256 + 55 = 311 bytes)
+  assert_eq (bytes_len code) 55
+  assert_eq sz 311
+  # Verify trailing `syscall` (`0F 05`)
+  assert_eq exe[sz - 2] 0x0F
+  assert_eq exe[sz - 1] 0x05
+end
+
+test x64_elf64_validator_rejects_corrupt_headers
+  code = bytes_new 32
+  x64_emit_exit code 0
+  exe = bytes_new 512
+  sz = elf_build_x86_64_exe code 0 exe
+  ep = bytes_ptr exe
+  assert_eq (elf_validate_x86_64 ep sz) 1
+
+  # Null pointer & truncated header
+  assert_eq (elf_validate_x86_64 0 sz) 0
+  assert_eq (elf_validate_x86_64 ep 63) 0
+  assert_eq (elf_validate_x86_64 ep 119) 0
+
+  # Corrupt ELF magic
+  exe[0] = 0x00
+  assert_eq (elf_validate_x86_64 ep sz) 0
+  exe[0] = 0x7F
+
+  # Wrong EI_CLASS (32-bit instead of 64-bit)
+  exe[4] = 1
+  assert_eq (elf_validate_x86_64 ep sz) 0
+  exe[4] = 2
+
+  # Wrong EI_DATA (big-endian instead of little-endian)
+  exe[5] = 2
+  assert_eq (elf_validate_x86_64 ep sz) 0
+  exe[5] = 1
+
+  # Wrong e_type (ET_REL = 1 instead of ET_EXEC = 2)
+  exe[16] = 1
+  assert_eq (elf_validate_x86_64 ep sz) 0
+  exe[16] = 2
+
+  # Wrong e_machine (EM_AARCH64 = 183 instead of EM_X86_64 = 62)
+  exe[18] = 183
+  assert_eq (elf_validate_x86_64 ep sz) 0
+  exe[18] = 62
+
+  # Non-executable PT_LOAD (PF_R only = 4)
+  exe[68] = 4
+  assert_eq (elf_validate_x86_64 ep sz) 0
+  exe[68] = 5
+
+  # Misaligned p_offset vs p_vaddr
+  exe[72] = 1
+  assert_eq (elf_validate_x86_64 ep sz) 0
+  exe[72] = 0
+
+  # Invalid unaligned base_vaddr rejected by builder
+  bad = bytes_new 64
+  assert_eq (elf_build_x86_64_exe_vaddr code 0 0x400001 bad) 0
+  assert_eq (elf_build_x86_64_exe_vaddr code 0 0 bad) 0
+
+  # Restored valid binary passes again
+  assert_eq (elf_validate_x86_64 ep sz) 1
+end
+
+test x64_elf64_custom_vaddr_and_multipage
+  code = bytes_new 5000
+  for i in 0..4096
+    x64_nop code
+  end
+  x64_emit_exit code 7
+  assert_eq (bytes_len code) 4108
+
+  data = bytes_new 5000
+  for i in 0..4500
+    bytes_push_u8 data (i & 255)
+  end
+
+  exe = bytes_new 12000
+  sz = elf_build_x86_64_exe_vaddr code data 0x800000 exe
+  expected_data_off = x64_elf_data_offset 4108    # 256 + 4112 = 4368
+  assert_eq expected_data_off 4368
+  assert_eq sz (expected_data_off + 4500)         # 8868
+  assert_eq (__x64_read_u64_le exe 24) 0x800100   # e_entry
+  assert_eq (__x64_read_u64_le exe 80) 0x800000   # p_vaddr
+  assert_eq exe[4368] 0
+  assert_eq exe[4369] 1
+  assert_eq exe[4368 + 4499] (4499 & 255)
+  assert_eq (elf_validate_x86_64 (bytes_ptr exe) sz) 1
+end

@@ -27,6 +27,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std/str", include_str!("../../../std/str.ultra")),
     ("std/ultra", include_str!("../../../std/ultra.ultra")),
     ("std/utf8", include_str!("../../../std/utf8.ultra")),
+    ("std/x86_64", include_str!("../../../std/x86_64.ultra")),
 ];
 
 fn lookup_std_module(name: &str) -> Option<&'static str> {

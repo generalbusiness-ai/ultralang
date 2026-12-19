@@ -620,6 +620,7 @@ fn stage2_to_stage3_true_self_hosting_fixed_point() {
     let arm64_src = include_str!("../../../std/arm64.ultra");
     let macho_src = include_str!("../../../std/macho.ultra");
     let elf_src = include_str!("../../../std/elf.ultra");
+    let pull_src = include_str!("../../../std/pull.ultra");
     let ultra_src = include_str!("../../../std/ultra.ultra");
 
     // Self-contained compiler CLI entry point:
@@ -668,6 +669,7 @@ end
             + arm64_src.len()
             + macho_src.len()
             + elf_src.len()
+            + pull_src.len()
             + ultra_src.len()
             + cli_main.len()
             + 32,
@@ -679,6 +681,8 @@ end
     compiler_src.push_str(macho_src);
     compiler_src.push('\n');
     compiler_src.push_str(elf_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(pull_src);
     compiler_src.push('\n');
     compiler_src.push_str(ultra_src);
     compiler_src.push('\n');
@@ -1217,8 +1221,8 @@ end
     let (exe, compile_ns) = self_compile_native_arm64(prog_src, "multi_fn");
     let sz = std::fs::metadata(&exe).expect("stat native exe").len();
     assert!(
-        sz < 32_768,
-        "native ARM64 binary should be compact (< 32 KB), got {sz} B"
+        sz < 40_960,
+        "native ARM64 binary (with embedded UPUL capsule) should be compact (< 40 KB), got {sz} B"
     );
     assert!(
         compile_ns < 20_000_000,
@@ -2019,6 +2023,185 @@ end
     assert_eq!(got_sort.status.code(), ref_sort.status.code());
     assert_eq!(got_sort.stdout, ref_sort.stdout);
 
+    // 6. Closed-loop self-reproducing binary quine (`ultrac_native_s3 pull` -> rebuild -> exact byte-for-byte identity!)
+    let pulled_src = tmp.join(format!("pulled_ultrac_e2e_{pid}.ultra"));
+    let rebuilt_exe = tmp.join(format!("rebuilt_from_pull_e2e_{pid}"));
+    let pulled_lin = tmp.join(format!("pulled_linux_e2e_{pid}.ultra"));
+    let tampered_exe = tmp.join(format!("tampered_ultrac_e2e_{pid}"));
+    let p_pull = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "pull",
+            nat_s3.to_str().unwrap(),
+            "-o",
+            pulled_src.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ultrac_native_s3 pull self");
+    assert!(
+        p_pull.status.success(),
+        "ultrac_native_s3 pull self failed: {}",
+        String::from_utf8_lossy(&p_pull.stderr)
+    );
+    let p_reb = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "build",
+            "--native",
+            pulled_src.to_str().unwrap(),
+            "-o",
+            rebuilt_exe.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ultrac_native_s3 rebuild from pull");
+    assert!(
+        p_reb.status.success(),
+        "ultrac_native_s3 rebuild from pull failed: {}",
+        String::from_utf8_lossy(&p_reb.stderr)
+    );
+    let nat_s3_bytes = std::fs::read(&nat_s3).expect("read ultrac_native_s3");
+    let rebuilt_bytes = std::fs::read(&rebuilt_exe).expect("read rebuilt_from_pull");
+    assert_eq!(
+        rebuilt_bytes, nat_s3_bytes,
+        "closed-loop quine failed: rebuilt_from_pull != ultrac_native_s3!"
+    );
+
+    // Linux ELF64 binary `pull` recovers exact identical source bytes!
+    let p_pull_lin = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "pull",
+            lin_uc_s3.to_str().unwrap(),
+            "-o",
+            pulled_lin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ultrac_native_s3 pull linux");
+    assert!(p_pull_lin.status.success());
+    assert_eq!(
+        std::fs::read(&pulled_lin).expect("read pulled_lin"),
+        std::fs::read(&pulled_src).expect("read pulled_src"),
+        "Linux ELF64 pulled source diverged from macOS Mach-O pulled source"
+    );
+
+    // 1-bit tamper in embedded UPUL capsule MUST be rejected with exit 1!
+    let mut tamp = nat_s3_bytes.clone();
+    let upul_pos = tamp
+        .windows(4)
+        .position(|w| w == b"UPUL")
+        .expect("UPUL magic in ultrac_native_s3");
+    tamp[upul_pos + 60] ^= 1;
+    std::fs::write(&tampered_exe, &tamp).expect("write tampered");
+    let p_tamp = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["pull", tampered_exe.to_str().unwrap()])
+        .output()
+        .expect("pull tampered");
+    assert_eq!(
+        p_tamp.status.code(),
+        Some(1),
+        "1-bit tampered binary must exit 1"
+    );
+
+    // 7. Zero-`cc` / zero-`libc` native ARM64 drop-ins #5..#10: `ultragzip`, `ultrased`, `ultragrep`, `ultraawk`, `ultrafind`, `ultratar`!
+    let gzip_exe = tmp.join(format!("ultragzip_native_e2e_{pid}"));
+    let sed_exe = tmp.join(format!("ultrased_native_e2e_{pid}"));
+    let grep_exe = tmp.join(format!("ultragrep_native_e2e_{pid}"));
+    let awk_exe = tmp.join(format!("ultraawk_native_e2e_{pid}"));
+    let find_exe = tmp.join(format!("ultrafind_native_e2e_{pid}"));
+    let tar_exe = tmp.join(format!("ultratar_native_e2e_{pid}"));
+    for (app, dst) in [
+        ("ultragzip", &gzip_exe),
+        ("ultrased", &sed_exe),
+        ("ultragrep", &grep_exe),
+        ("ultraawk", &awk_exe),
+        ("ultrafind", &find_exe),
+        ("ultratar", &tar_exe),
+    ] {
+        let p_b = Command::new(&nat_s3)
+            .env("PATH", "")
+            .args([
+                "build",
+                "--native",
+                examples_dir.join(app).to_str().unwrap(),
+                "-o",
+                dst.to_str().unwrap(),
+                "--std-dir",
+                std_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build native drop-in");
+        assert!(
+            p_b.status.success(),
+            "native {app} build failed: {}",
+            String::from_utf8_lossy(&p_b.stderr)
+        );
+        let cs = Command::new("codesign")
+            .args(["-v", "--verbose=4", dst.to_str().unwrap()])
+            .output()
+            .expect("codesign drop-in");
+        assert!(cs.status.success() && String::from_utf8_lossy(&cs.stderr).contains("valid on disk"));
+        let nm = Command::new("nm")
+            .args(["-u", dst.to_str().unwrap()])
+            .output()
+            .expect("nm -u drop-in");
+        assert!(nm.stdout.is_empty(), "expected 0 libc symbols in {app}_native");
+    }
+
+    // Differential smoke checks for ultragzip, ultrased, ultragrep, ultraawk!
+    let gz_in = tmp.join(format!("ultragzip_e2e_{pid}.gz"));
+    let p_gzc = Command::new(&gzip_exe)
+        .args(["-c", wc_sample.to_str().unwrap()])
+        .output()
+        .expect("ultragzip -c");
+    assert!(p_gzc.status.success());
+    std::fs::write(&gz_in, &p_gzc.stdout).expect("write gz");
+    let p_sys_gunz = Command::new("/usr/bin/gzip")
+        .args(["-dc", gz_in.to_str().unwrap()])
+        .output()
+        .expect("/usr/bin/gzip -dc");
+    assert!(p_sys_gunz.status.success());
+    assert_eq!(p_sys_gunz.stdout, std::fs::read(&wc_sample).unwrap());
+
+    let ref_sed = Command::new("/usr/bin/sed")
+        .args(["-E", "s/[a-z]+/WORD/g"])
+        .arg(&wc_sample)
+        .output()
+        .expect("/usr/bin/sed");
+    let got_sed = Command::new(&sed_exe)
+        .args(["-E", "s/[a-z]+/WORD/g"])
+        .arg(&wc_sample)
+        .output()
+        .expect("ultrased_native");
+    assert_eq!(got_sed.status.code(), ref_sed.status.code());
+    assert_eq!(got_sed.stdout, ref_sed.stdout);
+
+    let ref_grep = Command::new("/usr/bin/grep")
+        .args(["-En", "alpha|line"])
+        .arg(&wc_sample)
+        .output()
+        .expect("/usr/bin/grep");
+    let got_grep = Command::new(&grep_exe)
+        .args(["-En", "alpha|line"])
+        .arg(&wc_sample)
+        .output()
+        .expect("ultragrep_native");
+    assert_eq!(got_grep.status.code(), ref_grep.status.code());
+    assert_eq!(got_grep.stdout, ref_grep.stdout);
+
+    let ref_awk = Command::new("/usr/bin/awk")
+        .args(["/alpha/ { print NR, $1, NF }"])
+        .arg(&wc_sample)
+        .output()
+        .expect("/usr/bin/awk");
+    let got_awk = Command::new(&awk_exe)
+        .args(["/alpha/ { print NR, $1, NF }"])
+        .arg(&wc_sample)
+        .output()
+        .expect("ultraawk_native");
+    assert_eq!(got_awk.status.code(), ref_awk.status.code());
+    assert_eq!(got_awk.stdout, ref_awk.stdout);
+
     for p in [
         &s1_exe,
         &nat_s2,
@@ -2038,6 +2221,17 @@ end
         &diff_exe,
         &sort_exe,
         &diff_b,
+        &pulled_src,
+        &rebuilt_exe,
+        &pulled_lin,
+        &tampered_exe,
+        &gzip_exe,
+        &sed_exe,
+        &grep_exe,
+        &awk_exe,
+        &find_exe,
+        &tar_exe,
+        &gz_in,
     ] {
         let _ = std::fs::remove_file(p);
     }

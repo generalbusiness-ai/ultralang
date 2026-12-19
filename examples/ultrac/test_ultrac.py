@@ -891,11 +891,17 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     print(f"  PASS  10D: Linux AArch64 ELF64 cross-compile (PATH=''): std/blake3 {len(lb3_bytes):,} B ({dt_lb3*1000:.1f} ms, sha={lb_sha[:16]}...), ultrac {len(lu3_bytes):,} B ({dt_lu3*1000:.1f} ms, sha={lu_sha})")
     print(f"             S2 == S3 BIT-FOR-BIT | elf_validate_arm64 == 1 | {file_uc}")
 
-    # 10E. Zero-`cc` Flagship Drop-Ins #2, #3, #4: `ultrashasum` (174/174), `ultradiff` (251/251), `ultrasort` (261/261) -> 851/851!
-    for app_name, test_script, exp_marker in [
-        ("ultrashasum", "test_ultrashasum.py", "174/174 passed"),
-        ("ultradiff", "test_ultradiff.py", "251/251 PASSED"),
-        ("ultrasort", "test_ultrasort.py", "261/261 PASSED"),
+    # 10E. Zero-`cc` Flagship Drop-Ins #2..#10 (10/10 Core Unix Drop-Ins -> 2,273/2,273 Torture Tests, 0 libc symbols!)
+    for app_name, test_script, extra_args, exp_marker in [
+        ("ultrashasum", "test_ultrashasum.py", [], "174/174 passed"),
+        ("ultradiff", "test_ultradiff.py", [], "251/251 PASSED"),
+        ("ultrasort", "test_ultrasort.py", ["--no-bench"], "261/261 PASSED"),
+        ("ultragzip", "test_ultragzip.py", ["--no-bench"], "144/144 passed"),
+        ("ultrased", "test_ultrased.py", [], "315/315 PASSED"),
+        ("ultragrep", "test_ultragrep.py", ["--no-bench"], "318/318 PASSED"),
+        ("ultraawk", "test_ultraawk.py", [], "202/202 PASSED"),
+        ("ultrafind", "test_ultrafind.py", [], "232/232 PASSED"),
+        ("ultratar", "test_ultratar.py", [], "211 passed, 0 failed"),
     ]:
         app_bin = Path(f"/tmp/{app_name}_native")
         if app_bin.exists():
@@ -912,10 +918,45 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         assert "valid on disk" in p_acs.stderr.decode("utf-8", "replace")
         p_anm, _ = run(["nm", "-u", str(app_bin)])
         assert p_anm.stdout.strip() == b"", f"expected 0 libc symbols in {app_name}_native, got {p_anm.stdout!r}"
-        p_at, dt_at = run(["python3", str(REPO_ROOT / "examples" / app_name / test_script), str(app_bin)])
+        p_at, dt_at = run(["python3", str(REPO_ROOT / "examples" / app_name / test_script), str(app_bin), *extra_args])
         at_out = p_at.stdout.decode("utf-8", "replace")
         assert exp_marker in at_out, f"{app_name} missing {exp_marker!r}:\n{at_out[-500:]}"
-        print(f"  PASS  10E ({app_name}): {asz:,} B in {min(btimes):.2f} ms (PATH=''), nm -u empty, codesign OK -> {exp_marker} ({dt_at*1000:.0f} ms)")
+        print(f"  PASS  10E ({app_name:<11}): {asz:7,} B in {min(btimes):5.2f} ms (PATH=''), nm -u empty, codesign OK -> {exp_marker} ({dt_at*1000:.0f} ms)")
+
+    # 10F. CLOSED-LOOP SELF-REPRODUCING BINARY QUINE (`ultrac pull` -> `build --native` -> EXACT SHA-256 IDENTITY!)
+    pulled_src = Path("/tmp/pulled_ultrac.ultra")
+    rebuilt_exe = Path("/tmp/ultrac_rebuilt_from_pull")
+    pulled_lin = tmp / "pulled_from_linux.ultra"
+    tampered_exe = tmp / "ultrac_tampered"
+    for p in (pulled_src, rebuilt_exe):
+        if p.exists():
+            p.unlink()
+
+    _, dt_pull = run([str(nat_s3), "pull", str(nat_s3), "-o", str(pulled_src)], env=env_empty)
+    _, dt_rebuilt = run([str(nat_s3), "build", "--native", str(pulled_src), "-o", str(rebuilt_exe)], env=env_empty)
+    rebuilt_bytes = rebuilt_exe.read_bytes()
+    rebuilt_sha = hashlib.sha256(rebuilt_bytes).hexdigest()
+    assert rebuilt_bytes == b3 and rebuilt_sha == sha3, (
+        f"CLOSED-LOOP QUINE FAILURE: sha256(rebuilt_from_pull)={rebuilt_sha} != sha256(nat_s3)={sha3}"
+    )
+
+    # Also prove `ultrac_native_s3 pull` recovers IDENTICAL source from cross-compiled Linux ELF64 binary!
+    run([str(nat_s3), "pull", str(lin_uc_s3), "-o", str(pulled_lin)], env=env_empty)
+    assert pulled_lin.read_bytes() == pulled_src.read_bytes(), "Linux ELF64 pulled source diverged from macOS Mach-O pulled source!"
+
+    # Also prove 1-bit tamper in embedded UPUL capsule is cryptographically rejected (exit 1)!
+    tamp = bytearray(b3)
+    upul_idx = tamp.index(b"UPUL")
+    tamp[upul_idx + 60] ^= 1
+    tampered_exe.write_bytes(bytes(tamp))
+    p_tamp, _ = run([str(nat_s3), "pull", str(tampered_exe)], env=env_empty, check=False)
+    assert p_tamp.returncode == 1, f"expected rc=1 for 1-bit tampered binary, got {p_tamp.returncode}"
+
+    print(
+        f"  PASS  10F (CLOSED-LOOP QUINE): pull ({dt_pull*1000:.1f} ms, {pulled_src.stat().st_size:,} B) -> "
+        f"rebuild ({dt_rebuilt*1000:.1f} ms) -> EXACT BIT-FOR-BIT SHA-256 == {rebuilt_sha}"
+    )
+    print("             Linux ELF64 pull == macOS Mach-O pull BIT-FOR-BIT | 1-bit tamper rejected (exit 1)")
 
 
 def main():
