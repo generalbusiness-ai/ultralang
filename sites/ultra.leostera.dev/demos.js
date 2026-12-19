@@ -863,10 +863,10 @@
       });
     });
 
-    // Floating 3D diagnostic beacon cleanly docked below the 3D lattice (never overlaps nodes!)
+    // Floating 3D diagnostic beacon cleanly docked below the 3D lattice (HUD z=999 — never occluded!)
     const footP = G.project({ x: 0, y: -1.92 * scaleIn, z: 0.4 }, cam);
     if (footP.visible) {
-      queue.push(2.5, (c) => {
+      queue.push(999, (c) => {
         if (spockSim.mode === "bug" && spockSim.animT > 0.65) {
           G.drawMicroPill(c, footP.x, footP.y, "FAULT CAUGHT · INIT → DEBIT → BAL<0", {
             tone: "coral",
@@ -1014,34 +1014,49 @@
       }
     }
 
-    // 3D Crimson Fault Shards ricocheting off the Forcefield!
+    // 3D Crimson Crystal Fault Shards ricocheting off the Forcefield!
     livingSim.shards = livingSim.shards.filter((sh) => sh.t < 1.25);
-    livingSim.shards.forEach((sh) => {
+    livingSim.shards.forEach((sh, idx) => {
       sh.t += dt * 1.05;
-      const hitT = 0.38;
+      const hitT = 0.36;
       let wx, wy, wz, sa = 1;
+      const rotAng = idx * 0.72 + sh.t * 4.5;
       if (sh.t < hitT) {
         const u = G.easeInOutCubic(sh.t / hitT);
-        wx = G.lerp(sh.startX, sh.startX * 0.34, u);
-        wy = G.lerp(sh.startY, 0.92, u);
-        wz = G.lerp(sh.startZ, sh.startZ * 0.42, u);
+        wx = G.lerp(sh.startX, sh.startX * 0.38, u);
+        wy = G.lerp(sh.startY, 0.96, u);
+        wz = G.lerp(sh.startZ, sh.startZ * 0.46, u);
       } else {
-        const u = G.easeOutCubic((sh.t - hitT) / 0.87);
-        wx = G.lerp(sh.startX * 0.34, sh.deflectX, u);
-        wy = G.lerp(0.92, sh.deflectY, u);
-        wz = G.lerp(sh.startZ * 0.42, sh.deflectZ, u);
+        const u = G.easeOutCubic((sh.t - hitT) / 0.89);
+        wx = G.lerp(sh.startX * 0.38, sh.deflectX, u);
+        wy = G.lerp(0.96, sh.deflectY, u);
+        wz = G.lerp(sh.startZ * 0.46, sh.deflectZ, u);
         sa = 1 - u;
       }
       const sp = G.project({ x: wx, y: wy, z: wz }, cam);
       if (sp.visible && sa > 0.02) {
-        queue.push(sp.z, (c) => {
-          G.draw3DSphere(c, sp.x, sp.y, 0.11 * sp.scale, {
-            state: "coral",
-            pulse: 0.7,
-            alpha: alpha * sa,
-            shadow: false,
-          });
+        queue.push(sp.z + 0.4, (c) => {
+          G.draw3DShard(c, sp.x, sp.y, 0.13 * sp.scale, rotAng, alpha * sa);
         });
+      }
+      // Glowing sapphire-coral shield impact ripple at deflection point
+      if (sh.t >= hitT && sh.t < hitT + 0.42) {
+        const ripU = (sh.t - hitT) / 0.42;
+        const hitP = G.project({ x: sh.startX * 0.38, y: 0.96, z: sh.startZ * 0.46 }, cam);
+        if (hitP.visible) {
+          queue.push(hitP.z + 0.42, (c) => {
+            c.save();
+            c.globalAlpha = alpha * (1 - ripU) * 0.85;
+            c.beginPath();
+            c.arc(hitP.x, hitP.y, (0.06 + ripU * 0.24) * hitP.scale, 0, Math.PI * 2);
+            c.strokeStyle = "#38bdf8";
+            c.lineWidth = 2;
+            c.shadowColor = "#007aff";
+            c.shadowBlur = 10;
+            c.stroke();
+            c.restore();
+          });
+        }
       }
     });
   }
@@ -1141,12 +1156,35 @@
       } else if (quineSim.mode === "verified") {
         G.push3DBeam(queue, cam, { x: 0, y: 0, z: 0 }, pos3, {
           progress: 1,
-          arch: 0.26,
-          color: "rgba(0, 122, 255, 0.28)",
-          glow: "rgba(56, 189, 248, 0.22)",
-          width: 1.35,
-          alpha: alpha * 0.82,
+          arch: 0.28,
+          color: "rgba(0, 122, 255, 0.38)",
+          glow: "rgba(56, 189, 248, 0.35)",
+          width: 1.65,
+          alpha: alpha * 0.9,
         });
+        // Luminous data photon continuously streaming from ULTRAC -> orbiting world
+        const pu = (t * 0.55 + i * 0.17) % 1;
+        const inv = 1 - pu;
+        const mid = { x: pos3.x * 0.5, y: pos3.y * 0.5 + 0.28, z: pos3.z * 0.5 + 0.1 };
+        const ph3 = {
+          x: 2 * inv * pu * mid.x + pu * pu * pos3.x,
+          y: 2 * inv * pu * mid.y + pu * pu * pos3.y,
+          z: 2 * inv * pu * mid.z + pu * pu * pos3.z,
+        };
+        const phP = G.project(ph3, cam);
+        if (phP.visible) {
+          queue.push(phP.z + 0.04, (c) => {
+            c.save();
+            c.globalAlpha = alpha * phP.fog * Math.sin(pu * Math.PI);
+            c.beginPath();
+            c.arc(phP.x, phP.y, 3.2, 0, Math.PI * 2);
+            c.fillStyle = "#ffffff";
+            c.shadowColor = "#38bdf8";
+            c.shadowBlur = 12;
+            c.fill();
+            c.restore();
+          });
+        }
       } else if (quineSim.mode === "tampered" && i === quineSim.tamperIdx) {
         const prog = G.clamp(quineSim.animT / 0.45, 0, 1);
         G.push3DBeam(queue, cam, { x: 0, y: 0, z: 0 }, pos3, {
@@ -1341,15 +1379,17 @@
           fog: pr.fog,
           shadow: false,
         });
-        if (isCausal && dstSim.mode === "shrunk" && shrinkP > 0.6) {
-          const lab = i === CAUSAL[0] ? "1 · PARTITION" : "2 · DROP FLUSH";
-          G.drawMicroPill(c, pr.x, pr.y - pearlR * pr.scale - 14, lab, {
+      });
+      if (isCausal && dstSim.mode === "shrunk" && shrinkP > 0.6) {
+        const lab = i === CAUSAL[0] ? "1 · PARTITION" : "2 · DROP FLUSH";
+        queue.push(999, (c) => {
+          G.drawMicroPill(c, pr.x, pr.y - pearlR * pr.scale - 16, lab, {
             tone: "coral",
             fontSize: 9,
             alpha: alpha * G.clamp((shrinkP - 0.6) / 0.4, 0, 1),
           });
-        }
-      });
+        });
+      }
     }
 
     // Center 3D Ceramic Memory Core
@@ -1381,29 +1421,30 @@
   }
 
   /**
-   * Chapter 5 — 10× Lighter for Agents (3D Sweeping Perspective Light-Speed Ribbons)
+   * Chapter 5 — 10× Lighter for Agents (3D Volumetric Light-Speed Token Ribbons)
    */
   function renderChapterTokens(ctx, queue, cam, t, dt, weight) {
     if (weight < 0.01) return;
     tokenSim.raceT += dt;
     const wl = tokenWorkloads[tokenSim.workloadIdx];
     const maxTok = wl.rows[wl.rows.length - 1].tokens;
-    const tokPerSec = maxTok / 2.55;
+    const tokPerSec = maxTok / 2.25;
     const alpha = weight;
     const compact = window.innerWidth < 760;
 
-    // 3D curved light-speed highway sweeping horizontally across depth space
-    const xStart = compact ? -1.45 : -2.65;
-    const xEnd = compact ? 1.45 : 2.65;
-    const laneYs = compact ? [0.68, 0.24, -0.2, -0.64] : [0.76, 0.26, -0.24, -0.74];
-    const laneZs = [0.65, 0.18, -0.22, -0.62];
+    // 3D curved light-speed highway sweeping horizontally across depth space (100% viewport-safe!)
+    const xStart = compact ? -0.95 : -2.1;
+    const xEnd = compact ? 1.18 : 2.38;
+    const laneYs = compact ? [0.74, 0.24, -0.26, -0.76] : [0.82, 0.27, -0.28, -0.83];
+    const laneZs = [0.55, 0.16, -0.2, -0.54];
+    const barH = compact ? 13 : 19;
 
-    // Faint vertical 3D depth grid planes for immediate 10× scale clarity
+    // Subtle luminous 3D perspective depth gridlines for immediate 10× scale clarity
     for (let g = 0; g <= 4; g++) {
       const u = g / 4;
       const gx = G.lerp(xStart, xEnd, u);
-      const pTop = G.project({ x: gx, y: laneYs[0] + 0.28, z: 0.7 }, cam);
-      const pBot = G.project({ x: gx, y: laneYs[3] - 0.22, z: -0.65 }, cam);
+      const pTop = G.project({ x: gx, y: laneYs[0] + 0.28, z: 0.55 }, cam);
+      const pBot = G.project({ x: gx, y: laneYs[3] - 0.22, z: -0.55 }, cam);
       if (pTop.visible && pBot.visible) {
         queue.push(-1.2, (c) => {
           c.save();
@@ -1411,11 +1452,11 @@
           c.beginPath();
           c.moveTo(pTop.x, pTop.y);
           c.lineTo(pBot.x, pBot.y);
-          c.strokeStyle = "rgba(15, 23, 42, 0.045)";
+          c.strokeStyle = g === 0 ? "rgba(0, 122, 255, 0.14)" : "rgba(15, 23, 42, 0.05)";
           c.lineWidth = 1;
           c.stroke();
-          if (g > 0) {
-            c.font = `500 9px ${P.fontMono}`;
+          if (g > 0 && (!compact || g === 2 || g === 4)) {
+            c.font = `500 ${compact ? 8 : 9}px ${P.fontMono}`;
             c.fillStyle = P.inkWhisper;
             c.textAlign = "center";
             c.fillText(`${Math.round(maxTok * u).toLocaleString()} tok`, pTop.x, pTop.y - 8);
@@ -1429,87 +1470,127 @@
       const ly = laneYs[idx];
       const lz = laneZs[idx];
       const curTok = Math.min(row.tokens, Math.round(tokenSim.raceT * tokPerSec));
-      const frac = curTok / maxTok;
+      const frac = Math.max(0.05, curTok / maxTok);
       const targetFrac = row.tokens / maxTok;
       const done = curTok >= row.tokens;
 
-      const startPt = { x: xStart, y: ly, z: lz };
-      const targetPt = { x: G.lerp(xStart, xEnd, targetFrac), y: ly, z: lz - targetFrac * 0.45 };
-      const curPt = { x: G.lerp(xStart, xEnd, Math.max(0.04, frac)), y: ly, z: lz - frac * 0.45 };
+      const pStart = G.project({ x: xStart, y: ly, z: lz }, cam);
+      const pTrackEnd = G.project({ x: xEnd, y: ly, z: lz - 0.32 }, cam);
+      const pEnd = G.project({ x: G.lerp(xStart, xEnd, frac), y: ly, z: lz - frac * 0.32 }, cam);
+      if (!pStart.visible || !pEnd.visible || !pTrackEnd.visible) return;
 
-      const pStart = G.project(startPt, cam);
-      const pFull = G.project(targetPt, cam);
-      if (pStart.visible && pFull.visible) {
-        queue.push(lz - 0.5, (c) => {
+      const barX = pStart.x;
+      const barY = pStart.y;
+      const trackW = Math.max(80, pTrackEnd.x - barX);
+      const curW = Math.max(18, pEnd.x - barX);
+      const mult = (row.tokens / wl.rows[0].tokens).toFixed(1);
+
+      queue.push(lz, (c) => {
+        c.save();
+        c.globalAlpha = alpha;
+
+        // 1. Frosted porcelain glass lane track
+        G.roundedRectPath(c, barX, barY - barH * 0.5, trackW, barH, barH * 0.5);
+        c.fillStyle = "rgba(255, 255, 255, 0.58)";
+        c.fill();
+        c.strokeStyle = row.accent ? "rgba(0, 122, 255, 0.16)" : "rgba(15, 23, 42, 0.06)";
+        c.lineWidth = 1;
+        c.stroke();
+
+        // 2. Volumetric 3D glass ribbon fill
+        if (row.accent) {
           c.save();
-          c.globalAlpha = alpha * 0.22;
-          c.beginPath();
-          c.moveTo(pStart.x, pStart.y);
-          c.lineTo(pFull.x, pFull.y);
-          c.strokeStyle = row.accent ? P.sapphireBright : "#94a3b8";
-          c.lineWidth = row.accent ? 8 : 5;
-          c.lineCap = "round";
+          c.shadowColor = done ? "rgba(16, 185, 129, 0.52)" : "rgba(0, 122, 255, 0.55)";
+          c.shadowBlur = 20;
+          c.shadowOffsetY = 3;
+          G.roundedRectPath(c, barX, barY - barH * 0.5, curW, barH, barH * 0.5);
+          const g = c.createLinearGradient(barX, barY, barX + curW, barY);
+          g.addColorStop(0, "#007aff");
+          g.addColorStop(0.62, "#38bdf8");
+          g.addColorStop(1, done ? "#10b981" : "#7dd3fc");
+          c.fillStyle = g;
+          c.fill();
+          c.restore();
+
+          // Glossy specular top highlight
+          G.roundedRectPath(c, barX + 3, barY - barH * 0.4, Math.max(8, curW - 6), barH * 0.3, barH * 0.2);
+          c.fillStyle = "rgba(255, 255, 255, 0.48)";
+          c.fill();
+        } else {
+          G.roundedRectPath(c, barX, barY - barH * 0.5, curW, barH, barH * 0.5);
+          const g = c.createLinearGradient(barX, barY - barH * 0.5, barX, barY + barH * 0.5);
+          g.addColorStop(0, "#e7eef8");
+          g.addColorStop(0.55, "#d2ddec");
+          g.addColorStop(1, "#bdcbe0");
+          c.fillStyle = g;
+          c.fill();
+          c.strokeStyle = "rgba(15, 23, 42, 0.1)";
+          c.lineWidth = 1;
           c.stroke();
-          c.restore();
-        });
-      }
 
-      // Luminous 3D light-speed ribbon beam
-      G.push3DBeam(queue, cam, startPt, curPt, {
-        segments: 22,
-        progress: 1,
-        arch: row.accent ? 0.05 : 0.02,
-        color: row.accent ? P.sapphire : "rgba(100, 116, 139, 0.58)",
-        glow: row.accent ? "rgba(56, 189, 248, 0.78)" : "rgba(148, 163, 184, 0.22)",
-        width: row.accent ? 8.5 : 4.8,
-        alpha,
-      });
-
-      // Glowing leading pearl + emerald completion bloom on UltraLang
-      const pHead = G.project(curPt, cam);
-      if (pHead.visible) {
-        queue.push(pHead.z + 0.08, (c) => {
-          G.draw3DSphere(c, pHead.x, pHead.y, (row.accent ? 0.125 : 0.075) * pHead.scale, {
-            state: row.accent ? (done ? "emerald" : "sapphire") : "neutral",
-            pulse: row.accent ? 0.7 : 0.15,
-            alpha,
-            shadow: false,
-          });
-          if (row.accent && done) {
-            G.drawMicroPill(c, pHead.x + (compact ? 82 : 118), pHead.y, `DONE · ${row.tokens} TOK (1×) · VERIFIED`, {
-              tone: "emerald",
-              fontSize: compact ? 8 : 9.5,
-              alpha,
-            });
-          } else if (!row.accent) {
-            const mult = (row.tokens / wl.rows[0].tokens).toFixed(1);
-            const rightText = done
-              ? `${curTok.toLocaleString()} tok (${mult}×)`
-              : `${curTok.toLocaleString()} tok…`;
-            G.drawMicroPill(c, pHead.x + (compact ? 54 : 74), pHead.y, rightText, {
-              tone: "neutral",
-              fontSize: compact ? 7.5 : 8.8,
-              padX: 7,
-              padY: 3.5,
-              alpha: alpha * 0.92,
-            });
-          }
-        });
-      }
-
-      // Crisp left-aligned language label floating in 3D space
-      if (pStart.visible) {
-        queue.push(pStart.z + 0.1, (c) => {
+          // Subtle animated boilerplate token blocks inside verbose bar
           c.save();
-          c.globalAlpha = alpha;
-          c.font = `${row.accent ? "650" : "500"} ${compact ? 11.5 : 13.5}px ${P.fontSans}`;
-          c.textAlign = "right";
-          c.textBaseline = "middle";
-          c.fillStyle = row.accent ? P.ink : P.inkMuted;
-          c.fillText(row.lang, pStart.x - 14, pStart.y);
+          G.roundedRectPath(c, barX, barY - barH * 0.5, curW, barH, barH * 0.5);
+          c.clip();
+          const off = (t * 26 + idx * 13) % 22;
+          c.strokeStyle = "rgba(255, 255, 255, 0.52)";
+          c.lineWidth = 1.4;
+          for (let tx = barX + off; tx < barX + curW; tx += 22) {
+            c.beginPath();
+            c.moveTo(tx, barY - barH * 0.34);
+            c.lineTo(tx, barY + barH * 0.34);
+            c.stroke();
+          }
           c.restore();
+        }
+
+        // 3. Leading glowing 3D pearl
+        G.draw3DSphere(c, barX + curW, barY, row.accent ? (compact ? 8 : 11) : (compact ? 5.5 : 7.5), {
+          state: row.accent ? (done ? "emerald" : "sapphire") : "neutral",
+          pulse: row.accent ? 0.72 : 0.1,
+          alpha,
+          shadow: false,
         });
-      }
+
+        // 4. Left-aligned language label
+        c.font = `${row.accent ? "640" : "500"} ${compact ? 11 : 13.5}px ${P.fontSans}`;
+        c.textAlign = "right";
+        c.textBaseline = "middle";
+        c.fillStyle = row.accent ? P.ink : P.inkMuted;
+        c.fillText(row.lang, barX - (compact ? 9 : 14), barY + 0.5);
+
+        // 5. Viewport-clamped completion/token badge (ZERO clipping on desktop or 390px mobile!)
+        const badgeText = row.accent
+          ? compact
+            ? `${row.tokens} tok (1×) · VERIFIED`
+            : `DONE · ${row.tokens} TOK (1×) · VERIFIED`
+          : done
+            ? `${curTok.toLocaleString()} tok (${mult}×)`
+            : `${curTok.toLocaleString()} tok…`;
+
+        const fs = compact ? 7.8 : 9.2;
+        c.font = `550 ${fs}px ${P.fontMono}`;
+        const pillW = c.measureText(badgeText).width + (compact ? 14 : 18);
+        const safeRight = window.innerWidth - pillW * 0.5 - (compact ? 12 : 84);
+        let pillX = barX + curW + pillW * 0.5 + (compact ? 12 : 16);
+        let pillY = barY;
+        if (pillX > safeRight) {
+          // Place cleanly above the right end of long bars so it NEVER clips viewport edge!
+          pillX = Math.min(barX + curW - pillW * 0.5 - 4, safeRight);
+          pillX = Math.max(barX + pillW * 0.5 + 4, pillX);
+          pillY = barY - barH * 0.5 - (compact ? 10 : 12);
+        }
+
+        G.drawMicroPill(c, pillX, pillY, badgeText, {
+          tone: row.accent ? (done ? "emerald" : "sapphire") : "neutral",
+          fontSize: fs,
+          padX: compact ? 7 : 9,
+          padY: compact ? 3 : 4,
+          alpha: alpha * 0.96,
+        });
+
+        c.restore();
+      });
     });
   }
 
@@ -1544,40 +1625,45 @@
       const activeIdx = G.clamp(Math.round(smoothChapter), 0, railDots.length - 1);
       railDots.forEach((d, idx) => d.classList.toggle("is-active", idx === activeIdx));
 
-      // Compute smooth raised-cosine chapter blend weights (continuous cross-morph!)
+      // Crisp Apple plateau-and-crossfade weights: 100% pure on each chapter (ZERO ghosting!), silky crossfade in [0.30..0.70]
       const weights = [];
+      let wSum = 0;
       for (let i = 0; i < 6; i++) {
         const dist = Math.abs(smoothChapter - i);
-        weights.push(dist >= 1 ? 0 : 0.5 * (1 + Math.cos(dist * Math.PI)));
+        const wgt = 1 - G.smoothstep(0.30, 0.70, dist);
+        weights.push(wgt);
+        wSum += wgt;
       }
+      const norm = wSum > 0.001 ? 1 / wSum : 1;
 
       // Smoothly choreographed 3D Camera Anchor (cx, cy, dist, pitch, yaw) per chapter!
       const mobile = w < 900;
       const anchors = mobile
         ? [
-            { cx: 0.5, cy: 0.24, dist: 5.8, pitch: 0.04, yaw: 0.0 },
+            { cx: 0.5, cy: 0.25, dist: 5.8, pitch: 0.04, yaw: 0.0 },
             { cx: 0.5, cy: 0.30, dist: 6.2, pitch: 0.14, yaw: 0.08 },
             { cx: 0.5, cy: 0.30, dist: 6.0, pitch: 0.16, yaw: -0.08 },
             { cx: 0.5, cy: 0.30, dist: 6.8, pitch: 0.26, yaw: 0.05 },
             { cx: 0.5, cy: 0.30, dist: 6.4, pitch: 0.22, yaw: -0.06 },
-            { cx: 0.5, cy: 0.31, dist: 5.5, pitch: 0.28, yaw: 0.0 },
+            { cx: 0.56, cy: 0.26, dist: 5.5, pitch: 0.06, yaw: 0.0 },
           ]
         : [
-            { cx: 0.5, cy: 0.255, dist: 5.5, pitch: 0.04, yaw: 0.0 },
-            { cx: 0.655, cy: 0.51, dist: 5.7, pitch: 0.12, yaw: 0.08 },
-            { cx: 0.34, cy: 0.51, dist: 5.5, pitch: 0.14, yaw: -0.08 },
-            { cx: 0.665, cy: 0.51, dist: 6.35, pitch: 0.24, yaw: 0.05 },
-            { cx: 0.34, cy: 0.51, dist: 5.7, pitch: 0.2, yaw: -0.08 },
-            { cx: 0.5, cy: 0.34, dist: 5.75, pitch: 0.1, yaw: -0.1 },
+            { cx: 0.5, cy: 0.26, dist: 5.5, pitch: 0.04, yaw: 0.0 },
+            { cx: 0.65, cy: 0.51, dist: 5.7, pitch: 0.12, yaw: 0.08 },
+            { cx: 0.33, cy: 0.51, dist: 5.5, pitch: 0.14, yaw: -0.08 },
+            { cx: 0.65, cy: 0.51, dist: 6.35, pitch: 0.24, yaw: 0.05 },
+            { cx: 0.33, cy: 0.51, dist: 5.7, pitch: 0.2, yaw: -0.08 },
+            { cx: 0.52, cy: 0.255, dist: 5.65, pitch: 0.06, yaw: -0.06 },
           ];
 
       let cxN = 0, cyN = 0, dist = 0, pitch = 0, yaw = 0;
       for (let i = 0; i < 6; i++) {
-        cxN += anchors[i].cx * weights[i];
-        cyN += anchors[i].cy * weights[i];
-        dist += anchors[i].dist * weights[i];
-        pitch += anchors[i].pitch * weights[i];
-        yaw += anchors[i].yaw * weights[i];
+        const nw = weights[i] * norm;
+        cxN += anchors[i].cx * nw;
+        cyN += anchors[i].cy * nw;
+        dist += anchors[i].dist * nw;
+        pitch += anchors[i].pitch * nw;
+        yaw += anchors[i].yaw * nw;
       }
 
       const cam = {
