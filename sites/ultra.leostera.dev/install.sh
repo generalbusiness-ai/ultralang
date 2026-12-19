@@ -5,7 +5,7 @@
 #
 # Optional environment variables:
 #   ULTRA_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
-#   ULTRA_VERSION      Release tag to install, e.g. v0.65.0 (default: latest)
+#   ULTRA_VERSION      Release tag to install, e.g. v0.71.0 (default: latest)
 #   ULTRA_LIBC         Override Linux libc detection: glibc | musl
 #   ULTRA_REPO         GitHub repository (default: leostera/ultralang)
 

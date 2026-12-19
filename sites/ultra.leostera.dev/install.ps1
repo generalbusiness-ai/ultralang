@@ -7,7 +7,7 @@
 .NOTES
   Optional environment variables:
     ULTRA_INSTALL_DIR     Destination directory (default: $HOME\.local\bin)
-    ULTRA_VERSION         Release tag, e.g. v0.65.0 (default: latest)
+    ULTRA_VERSION         Release tag, e.g. v0.71.0 (default: latest)
     ULTRA_REPO            GitHub repository (default: leostera/ultralang)
     ULTRA_NO_MODIFY_PATH  Set to "1" to skip adding ULTRA_INSTALL_DIR to User PATH
 #>

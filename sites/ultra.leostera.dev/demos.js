@@ -1182,7 +1182,7 @@
     quineSim.animT += dt;
     if (quineSim.mode === "replicating" && quineSim.animT >= 1.65) {
       quineSim.mode = "verified";
-      setStatus("status-quine", "SHA-256 IDENTICAL · 230 MS", "safe");
+      setStatus("status-quine", "SHA-256 IDENTICAL · 183 MS", "safe");
     }
 
     const alpha = weight;
@@ -2105,7 +2105,7 @@
       });
     }
 
-    // Lazy-load ultrac_compiler.wasm (~1.4 MB) once Playground enters viewport
+    // Lazy-load ultrac_compiler.wasm (~1.5 MB) once Playground enters viewport
     const pgSection = document.getElementById("chapter-playground");
     if (pgSection && "IntersectionObserver" in window) {
       const obs = new IntersectionObserver(

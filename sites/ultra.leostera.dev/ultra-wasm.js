@@ -268,7 +268,7 @@ tx ACCESS_SECRET ()
       return { mod: cache.compilerMod, bytes: cache.compilerBytes, cached: true };
     }
     if (!cache.compilerPromise) {
-      if (onProgress) onProgress("Loading ultrac_compiler.wasm (1.4 MB)...");
+      if (onProgress) onProgress("Loading ultrac_compiler.wasm (1.5 MB)...");
       cache.compilerPromise = fetchAndCompile(WASM_URLS.compiler).then((res) => {
         cache.compilerMod = res.mod;
         cache.compilerBytes = res.bytes;
