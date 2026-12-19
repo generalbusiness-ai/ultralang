@@ -621,6 +621,7 @@ fn stage2_to_stage3_true_self_hosting_fixed_point() {
     let macho_src = include_str!("../../../std/macho.ultra");
     let elf_src = include_str!("../../../std/elf.ultra");
     let x86_64_src = include_str!("../../../std/x86_64.ultra");
+    let wasm_src = include_str!("../../../std/wasm.ultra");
     let pull_src = include_str!("../../../std/pull.ultra");
     let ultra_src = include_str!("../../../std/ultra.ultra");
 
@@ -671,6 +672,7 @@ end
             + macho_src.len()
             + elf_src.len()
             + x86_64_src.len()
+            + wasm_src.len()
             + pull_src.len()
             + ultra_src.len()
             + cli_main.len()
@@ -685,6 +687,8 @@ end
     compiler_src.push_str(elf_src);
     compiler_src.push('\n');
     compiler_src.push_str(x86_64_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(wasm_src);
     compiler_src.push('\n');
     compiler_src.push_str(pull_src);
     compiler_src.push('\n');
@@ -2736,5 +2740,410 @@ end
         &tampered,
     ] {
         let _ = std::fs::remove_file(p);
+    }
+}
+
+
+#[test]
+fn ultrac_native_wasm_and_live_four_pillar_e2e() {
+    use std::path::PathBuf;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let ultrac_dir = repo_root.join("examples").join("ultrac");
+    let std_dir = repo_root.join("std");
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+
+    let s1_exe = tmp.join(format!("ultrac_v060_s1_{pid}"));
+    let nat_s2 = tmp.join(format!("ultrac_v060_s2_{pid}"));
+    let nat_s3 = tmp.join(format!("ultrac_v060_s3_{pid}"));
+    let fib_src = tmp.join(format!("ultrac_v060_fib_{pid}.ultra"));
+    let fib_s2 = tmp.join(format!("ultrac_v060_fib_s2_{pid}.wasm"));
+    let fib_s3 = tmp.join(format!("ultrac_v060_fib_s3_{pid}.wasm"));
+    let b3_src = tmp.join(format!("ultrac_v060_b3_{pid}.ultra"));
+    let b3_s2 = tmp.join(format!("ultrac_v060_b3_s2_{pid}.wasm"));
+    let b3_s3 = tmp.join(format!("ultrac_v060_b3_s3_{pid}.wasm"));
+    let b3_arm = tmp.join(format!("ultrac_v060_b3_arm_{pid}"));
+    let pulled_wasm = tmp.join(format!("ultrac_v060_pulled_wasm_{pid}.ultra"));
+    let pulled_arm = tmp.join(format!("ultrac_v060_pulled_arm_{pid}.ultra"));
+    let tampered_wasm = tmp.join(format!("ultrac_v060_tampered_{pid}.wasm"));
+    let live_state = tmp.join(format!("ultrac_v060_live_{pid}.uliv"));
+    let live_v1 = tmp.join(format!("ultrac_v060_v1_{pid}.ultra"));
+    let live_v2 = tmp.join(format!("ultrac_v060_v2_{pid}.ultra"));
+    let live_buggy = tmp.join(format!("ultrac_v060_buggy_{pid}.ultra"));
+    let live_narrow = tmp.join(format!("ultrac_v060_narrow_{pid}.ultra"));
+    let live_tampered = tmp.join(format!("ultrac_v060_live_tamp_{pid}.uliv"));
+
+    // Stage 1 -> Stage 2 -> Stage 3 zero-`cc` native ARM64 self-hosted compiler (PATH="")
+    let schema_src =
+        std::fs::read_to_string(ultrac_dir.join("schema.ultra")).expect("read schema.ultra");
+    let main_src =
+        std::fs::read_to_string(ultrac_dir.join("main.ultra")).expect("read main.ultra");
+    let combined = format!("{schema_src}\n{main_src}");
+    let module = ultra_ir::parse_module(&combined).expect("parse examples/ultrac");
+    assert!(module.externs.is_empty(), "examples/ultrac must stay ext:0");
+    let checked = ultra_check::check_module(module).expect("check examples/ultrac");
+    build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac_s1");
+
+    let p_s2 = Command::new(&s1_exe)
+        .args([
+            "build",
+            "--native",
+            ultrac_dir.to_str().unwrap(),
+            "-o",
+            nat_s2.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build nat_s2");
+    assert!(
+        p_s2.status.success(),
+        "nat_s2 build failed: {}",
+        String::from_utf8_lossy(&p_s2.stderr)
+    );
+
+    let p_s3 = Command::new(&nat_s2)
+        .env("PATH", "")
+        .args([
+            "build",
+            "--native",
+            ultrac_dir.to_str().unwrap(),
+            "-o",
+            nat_s3.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build nat_s3");
+    assert!(
+        p_s3.status.success(),
+        "nat_s3 build failed: {}",
+        String::from_utf8_lossy(&p_s3.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&nat_s2).unwrap(),
+        std::fs::read(&nat_s3).unwrap(),
+        "nat_s2 != nat_s3"
+    );
+
+    // Proof A: fib + bytes/vec -> --native --target wasm (S2 == S3, PATH="")
+    std::fs::write(
+        &fib_src,
+        "io fib (n)\n\
+           if n <= 1\n\
+             return n\n\
+           end\n\
+           return (fib (n - 1)) + (fib (n - 2))\n\
+         io test_bv ()\n\
+           b = bytes_new 8\n\
+           bytes_push b \"wasm:\" 5\n\
+           bytes_push_i64 b (-2026)\n\
+           v = vec_new 4\n\
+           for i in 0..12\n\
+             vec_push v (i * i)\n\
+           end\n\
+           acc = 0\n\
+           for i in 0..12\n\
+             acc += vec_get v i\n\
+           end\n\
+           return acc * 100 + (bytes_len b)\n\
+         io main ()\n\
+           return (fib 20)\n",
+    )
+    .expect("write fib_src");
+
+    for (compiler, out_p) in [(&nat_s2, &fib_s2), (&nat_s3, &fib_s3)] {
+        let p = Command::new(compiler)
+            .env("PATH", "")
+            .args([
+                "build",
+                "--native",
+                "--target",
+                "wasm",
+                fib_src.to_str().unwrap(),
+                "-o",
+                out_p.to_str().unwrap(),
+            ])
+            .output()
+            .expect("compile fib wasm");
+        assert!(
+            p.status.success(),
+            "compile fib wasm failed: {}",
+            String::from_utf8_lossy(&p.stderr)
+        );
+    }
+    let fib_b2 = std::fs::read(&fib_s2).unwrap();
+    let fib_b3 = std::fs::read(&fib_s3).unwrap();
+    assert_eq!(fib_b2, fib_b3, "fib.wasm S2 != S3");
+    assert_eq!(&fib_b3[..8], b"\0asm\x01\0\0\0");
+
+    // Proof B: std/blake3.wasm -> --native --target wasm (S2 == S3, PATH="")
+    std::fs::write(
+        &b3_src,
+        "use std/blake3\n\
+         io main ()\n\
+           h = blake3_hex \"abc\" 3\n\
+           return bytes_len h\n",
+    )
+    .expect("write b3_src");
+
+    for (compiler, out_p) in [(&nat_s2, &b3_s2), (&nat_s3, &b3_s3)] {
+        let p = Command::new(compiler)
+            .env("PATH", "")
+            .args([
+                "build",
+                "--native",
+                "--target",
+                "wasm",
+                b3_src.to_str().unwrap(),
+                "-o",
+                out_p.to_str().unwrap(),
+                "--std-dir",
+                std_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("compile blake3 wasm");
+        assert!(
+            p.status.success(),
+            "compile blake3 wasm failed: {}",
+            String::from_utf8_lossy(&p.stderr)
+        );
+    }
+    let b3_b2 = std::fs::read(&b3_s2).unwrap();
+    let b3_b3 = std::fs::read(&b3_s3).unwrap();
+    assert_eq!(b3_b2, b3_b3, "blake3.wasm S2 != S3");
+    assert_eq!(&b3_b3[..8], b"\0asm\x01\0\0\0");
+
+    // Compute live Rust blake3::hash parity vector via `ultra_ir::ContentHash` (1025-byte multi-chunk!)
+    let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
+    let payload_1025: Vec<u8> = (0..1025usize)
+        .map(|i| ((i * 251 + 17) & 255) as u8)
+        .collect();
+    let exp_ch_hex = ultra_ir::ContentHash::hash_bytes("mod", &payload_1025).full_hex();
+
+    // Live execution in `bun` `WebAssembly.instantiate()`!
+    let bun_script = format!(
+        r#"
+const fb = await Bun.file({fib_path:?}).arrayBuffer();
+if (!WebAssembly.validate(fb)) throw new Error("fib.wasm failed validate");
+const fe = (await WebAssembly.instantiate(fb, {{}})).instance.exports;
+if (fe.fib(20n) !== 6765n) throw new Error("fib(20)=" + fe.fib(20n));
+if (fe.fib(25n) !== 75025n) throw new Error("fib(25)=" + fe.fib(25n));
+if (fe.main() !== 6765n) throw new Error("main=" + fe.main());
+if (fe.test_bv() !== 50610n) throw new Error("test_bv=" + fe.test_bv());
+
+const bb = await Bun.file({b3_path:?}).arrayBuffer();
+if (!WebAssembly.validate(bb)) throw new Error("blake3.wasm failed validate");
+const be = (await WebAssembly.instantiate(bb, {{}})).instance.exports;
+const dec = new TextDecoder();
+const hashBytes = (u8) => {{
+  const p = be.alloc(BigInt(Math.max(1, u8.length)));
+  if (u8.length > 0) new Uint8Array(be.memory.buffer).set(u8, Number(p));
+  const h = be.blake3_hex(p, BigInt(u8.length));
+  return dec.decode(new Uint8Array(be.memory.buffer, Number(be.bytes_ptr(h)), Number(be.bytes_len(h))));
+}};
+const h0 = hashBytes(new Uint8Array(0));
+const h1 = hashBytes(new TextEncoder().encode("abc"));
+const m1025 = new Uint8Array(1025);
+for (let i = 0; i < 1025; i++) m1025[i] = ((i * 251) + 17) & 255;
+const h2 = hashBytes(m1025);
+const framed = new Uint8Array(6 + 1025);
+framed[0] = {v0}; framed[1] = {v1};
+framed[2] = 109; framed[3] = 111; framed[4] = 100; framed[5] = 0;
+framed.set(m1025, 6);
+const h3 = hashBytes(framed);
+if (h0 !== "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262") throw new Error("h0=" + h0);
+if (h1 !== "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85") throw new Error("h1=" + h1);
+if (h2 !== "baf25a63fda4c436b4473e5251b1184067dbdf7093a77454b98eb524e42aee60") throw new Error("h2=" + h2);
+if (h3 !== {exp_ch:?}) throw new Error("h3=" + h3 + " exp=" + {exp_ch:?});
+console.log("BUN_WASM_E2E_OK");
+"#,
+        fib_path = fib_s3.to_str().unwrap(),
+        b3_path = b3_s3.to_str().unwrap(),
+        v0 = ir_ver[0],
+        v1 = ir_ver[1],
+        exp_ch = exp_ch_hex,
+    );
+    let p_bun = Command::new("bun")
+        .args(["-e", &bun_script])
+        .output()
+        .expect("run bun WebAssembly.instantiate");
+    assert!(
+        p_bun.status.success(),
+        "bun WASM execution failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&p_bun.stdout),
+        String::from_utf8_lossy(&p_bun.stderr)
+    );
+    assert!(String::from_utf8_lossy(&p_bun.stdout).contains("BUN_WASM_E2E_OK"));
+
+    // 4-target `ultrac pull` parity (WASM == ARM64 Mach-O) + 1-bit tamper rejection!
+    let p_arm = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "build",
+            "--native",
+            b3_src.to_str().unwrap(),
+            "-o",
+            b3_arm.to_str().unwrap(),
+            "--std-dir",
+            std_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build arm64 blake3");
+    assert!(p_arm.status.success());
+    let p_pw = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "pull",
+            b3_s3.to_str().unwrap(),
+            "-o",
+            pulled_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("pull wasm");
+    let p_pa = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "pull",
+            b3_arm.to_str().unwrap(),
+            "-o",
+            pulled_arm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("pull arm64");
+    assert!(p_pw.status.success() && p_pa.status.success());
+    assert_eq!(
+        std::fs::read(&pulled_wasm).unwrap(),
+        std::fs::read(&pulled_arm).unwrap(),
+        "WASM pulled source diverged from ARM64 Mach-O pulled source"
+    );
+
+    let mut tamp_w = b3_b3.clone();
+    let upul_pos = tamp_w
+        .windows(4)
+        .position(|w| w == b"UPUL")
+        .expect("UPUL capsule in blake3.wasm");
+    tamp_w[upul_pos + 48] ^= 1;
+    std::fs::write(&tampered_wasm, &tamp_w).expect("write tampered wasm");
+    let p_tw = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args(["pull", tampered_wasm.to_str().unwrap()])
+        .output()
+        .expect("pull tampered wasm");
+    assert_eq!(p_tw.status.code(), Some(1));
+
+    // Upgrade 2: Self-hosted `ultrac_native_s3 live` full lifecycle (PATH="", ZERO Rust/C/libc!)
+    std::fs::write(
+        &live_v1,
+        "state Counter\nreg count 0..10 0\ninv ok reg_bound count <= 10\ntx INC ()\nguard count < 10\ncount = count + 1\n",
+    )
+    .expect("write v1");
+    std::fs::write(
+        &live_v2,
+        "state Counter\nreg count 0..20 0\nreg bonus 0..100 7\ninv ok reg_bound count <= 20\ninv b_ok reg_bound bonus <= 100\ntx INC ()\nguard count < 20\ncount = count + 1\n",
+    )
+    .expect("write v2");
+    std::fs::write(
+        &live_buggy,
+        "state Counter\nreg count 0..20 0\ninv bad reg_bound count <= 5\ntx INC ()\nguard count < 20\ncount = count + 1\n",
+    )
+    .expect("write buggy");
+    std::fs::write(
+        &live_narrow,
+        "state Counter\nreg count 0..5 0\ninv ok reg_bound count <= 5\ntx INC ()\nguard count < 5\ncount = count + 1\n",
+    )
+    .expect("write narrow");
+
+    let run_live = |args: &[&str]| {
+        Command::new(&nat_s3)
+            .env("PATH", "")
+            .arg("live")
+            .args(args)
+            .output()
+            .expect("run ultrac_native_s3 live")
+    };
+
+    let st = live_state.to_str().unwrap();
+    let out_init = run_live(&["init", st, live_v1.to_str().unwrap()]);
+    assert!(out_init.status.success());
+    let j_init: serde_json::Value = serde_json::from_slice(&out_init.stdout).expect("json init");
+    assert_eq!(j_init["epoch"], 0);
+    assert_eq!(j_init["regs"]["count"], 0);
+
+    let out_set = run_live(&["set", st, "count", "8"]);
+    assert!(out_set.status.success());
+    assert_eq!(run_live(&["set", st, "count", "11"]).status.code(), Some(1));
+
+    let out_sw = run_live(&["swap", st, live_v2.to_str().unwrap()]);
+    assert!(out_sw.status.success());
+    let j_sw: serde_json::Value = serde_json::from_slice(&out_sw.stdout).expect("json swap");
+    assert_eq!(j_sw["epoch"], 1);
+    assert_eq!(j_sw["regs"]["count"], 8);
+    assert_eq!(j_sw["regs"]["bonus"], 7);
+
+    // Reject buggy invariant AND narrowing out-of-range schema atomically!
+    assert_eq!(
+        run_live(&["swap", st, live_buggy.to_str().unwrap()])
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_live(&["swap", st, live_narrow.to_str().unwrap()])
+            .status
+            .code(),
+        Some(1)
+    );
+    let out_ins = run_live(&["inspect", st]);
+    assert!(out_ins.status.success());
+    let j_ins: serde_json::Value = serde_json::from_slice(&out_ins.stdout).expect("json inspect");
+    assert_eq!(j_ins["epoch"], 1);
+    assert_eq!(j_ins["regs"]["count"], 8);
+    assert_eq!(j_ins["regs"]["bonus"], 7);
+
+    // O(1) rollback restores epoch 0, original hash, and preserved live value!
+    let out_rb = run_live(&["rollback", st]);
+    assert!(out_rb.status.success());
+    let j_rb: serde_json::Value = serde_json::from_slice(&out_rb.stdout).expect("json rollback");
+    assert_eq!(j_rb["epoch"], 0);
+    assert_eq!(j_rb["history"], 0);
+    assert_eq!(j_rb["regs"]["count"], 8);
+    assert_eq!(j_rb["hash"], j_init["hash"]);
+
+    // 1-bit tampered ULIV checkpoint rejected!
+    let mut tamp_l = std::fs::read(&live_state).unwrap();
+    tamp_l[20] ^= 1;
+    std::fs::write(&live_tampered, &tamp_l).expect("write tampered uliv");
+    assert_eq!(
+        run_live(&["inspect", live_tampered.to_str().unwrap()])
+            .status
+            .code(),
+        Some(1)
+    );
+
+    for f in [
+        &s1_exe,
+        &nat_s2,
+        &nat_s3,
+        &fib_src,
+        &fib_s2,
+        &fib_s3,
+        &b3_src,
+        &b3_s2,
+        &b3_s3,
+        &b3_arm,
+        &pulled_wasm,
+        &pulled_arm,
+        &tampered_wasm,
+        &live_state,
+        &live_v1,
+        &live_v2,
+        &live_buggy,
+        &live_narrow,
+        &live_tampered,
+    ] {
+        let _ = std::fs::remove_file(f);
     }
 }

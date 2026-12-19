@@ -9,6 +9,7 @@ use std/arm64
 use std/macho
 use std/elf
 use std/x86_64
+use std/wasm
 use std/pull
 
 struct UltraEnv
@@ -177,6 +178,16 @@ struct __UX64
   data_doff: i64
   rt_offs: i64
   sha256_k_doff: i64
+end
+
+struct __UWasm
+  wm: i64
+  type_for_arity: i64
+  fn_base_fid: i64
+  const_doff: i64
+  str_doff: i64
+  reg_base: i64
+  heap_start: i64
 end
 
 # ---- Opcode constants (4 i64 words per instruction: op, dst, a, b) ----
@@ -16038,3 +16049,2250 @@ io ultra_build_native_x86_64 (u:UltraEnv, out_p, out_l)
   end
   exe = ultra_emit_native_x86_64 u
   return __u_write_native_exe exe out_p out_l
+
+# =============================================================================
+# 4TH ZERO-`cc` TARGET: PURE-ULTRALANG WEBASSEMBLY 1.0 BACKEND (`std/wasm`)
+# Compiles multi-function UltraLang programs (including `std/blake3`) directly
+# into standalone WebAssembly 1.0 `.wasm` binaries with linear memory, bump
+# allocator global `$hp`, `.rodata` DATA section, pure-WASM runtime helpers,
+# `loop` + `br_table` CFG lowering, full user + runtime exports, and a trailing
+# `"ultralang"` custom section holding a BLAKE3-verified `UPUL` source capsule!
+# =============================================================================
+
+io __nw_locals (n_i64, n_i32)
+  loc = bytes_new (n_i64 + n_i32 + 4)
+  for i in 0..n_i64
+    bytes_push_u8 loc (WASM_I64)
+  end
+  for i in 0..n_i32
+    bytes_push_u8 loc (WASM_I32)
+  end
+  return loc
+
+io __nw_type_for_arity (nw:__UWasm, arity)
+  tfa:vec = nw.type_for_arity
+  if arity >= 0 && arity < 32
+    cached = tfa[arity]
+    if cached >= 0
+      return cached
+    end
+  end
+  wm:WasmMod = nw.wm
+  params = bytes_new (if arity > 0 then arity else 1 end)
+  for i in 0..arity
+    bytes_push_u8 params (WASM_I64)
+  end
+  results = bytes_new 2
+  bytes_push_u8 results (WASM_I64)
+  ti = wasm_mod_add_type wm params results
+  if arity >= 0 && arity < 32
+    tfa[arity] = ti
+  end
+  return ti
+
+io __nw_emit_rt_ptr_load (wm:WasmMod, t2, kind, check_neg)
+  # params: 0=p(i64), 1=o(i64)
+  c = bytes_new 64
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  if check_neg != 0
+    wasm_local_get c 1
+    wasm_i64_const c 0
+    wasm_i64_lt_s c
+    wasm_i32_or c
+  end
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 0
+  wasm_else c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  if kind == 0
+    wasm_i64_load8_u c 0 0
+  elif kind == 1
+    wasm_i64_load32_s c 0 0
+  elif kind == 2
+    wasm_i64_load32_u c 0 0
+  else
+    wasm_i64_load c 0 0
+  end
+  wasm_end c
+  return wasm_mod_add_func wm t2 0 c
+
+io __nw_emit_rt_ptr_store (wm:WasmMod, t3, kind, check_neg)
+  # params: 0=p(i64), 1=o(i64), 2=v(i64)
+  c = bytes_new 64
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  if check_neg != 0
+    wasm_local_get c 1
+    wasm_i64_const c 0
+    wasm_i64_ge_s c
+    wasm_i32_and c
+  end
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 2
+  if kind == 0
+    wasm_i64_store8 c 0 0
+  elif kind == 1
+    wasm_i64_store32 c 0 0
+  else
+    wasm_i64_store c 0 0
+  end
+  wasm_end c
+  wasm_i64_const c 0
+  return wasm_mod_add_func wm t3 0 c
+
+# Emits all 45 pure-WASM runtime helper functions (indices 0..44).
+io __nw_emit_runtime (nw:__UWasm)
+  wm:WasmMod = nw.wm
+  t1 = __nw_type_for_arity nw 1
+  t2 = __nw_type_for_arity nw 2
+  t3 = __nw_type_for_arity nw 3
+  t4 = __nw_type_for_arity nw 4
+
+  # 0: alloc(sz) -> zeroed 8B-aligned bump allocation via global 0 ($hp), auto memory.grow
+  # locals: 1=n(i32), 2=p(i32), 3=np(i32), 4=cur(i32), 5=i(i32)
+  c = bytes_new 256
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i32_const c 8
+  wasm_local_set c 1
+  wasm_else c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i32_const c 7
+  wasm_i32_add c
+  wasm_i32_const c (-8)
+  wasm_i32_and c
+  wasm_local_tee c 1
+  wasm_i32_const c 0
+  wasm_i32_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i32_const c 8
+  wasm_local_set c 1
+  wasm_end c
+  wasm_end c
+  wasm_global_get c 0
+  wasm_local_tee c 2
+  wasm_local_get c 1
+  wasm_i32_add c
+  wasm_local_set c 3
+  wasm_memory_size c
+  wasm_i32_const c 16
+  wasm_i32_shl c
+  wasm_local_set c 4
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_i32_gt_u c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_i32_sub c
+  wasm_i32_const c 65535
+  wasm_i32_add c
+  wasm_i32_const c 16
+  wasm_i32_shr_u c
+  wasm_memory_grow c
+  wasm_i32_const c (-1)
+  wasm_i32_eq c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 3
+  wasm_global_set c 0
+  wasm_local_get c 2
+  wasm_local_set c 5
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_local_get c 3
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 5
+  wasm_i64_const c 0
+  wasm_i64_store c 3 0
+  wasm_local_get c 5
+  wasm_i32_const c 8
+  wasm_i32_add c
+  wasm_local_set c 5
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 2
+  wasm_i64_extend_i32_u c
+  wasm_mod_add_func wm t1 (__nw_locals 0 5) c
+
+  # 1: arr_alloc(esz, cnt) -> alloc(max(1,esz) * max(0,cnt))
+  c = bytes_new 96
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 1
+  wasm_local_set c 0
+  wasm_end c
+  wasm_local_get c 1
+  wasm_i64_const c 0
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_i64_mul c
+  wasm_call c 0
+  wasm_mod_add_func wm t2 0 c
+
+  # 2: mem_copy(dst, src, len) — overlap-safe (memmove semantics)
+  # locals: 3=d(i32), 4=s(i32), 5=n(i32), 6=i(i32)
+  c = bytes_new 256
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_i32_or c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_i64_eq c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 3
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 4
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 5
+  wasm_local_get c 3
+  wasm_local_get c 4
+  wasm_i32_lt_u c
+  wasm_if c (WASM_VOID)
+  wasm_i32_const c 0
+  wasm_local_set c 6
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 5
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 3
+  wasm_local_get c 6
+  wasm_i32_add c
+  wasm_local_get c 4
+  wasm_local_get c 6
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_i32_store8 c 0 0
+  wasm_local_get c 6
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 6
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_else c
+  wasm_local_get c 5
+  wasm_local_set c 6
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_i32_eqz c
+  wasm_br_if c 1
+  wasm_local_get c 6
+  wasm_i32_const c 1
+  wasm_i32_sub c
+  wasm_local_tee c 6
+  wasm_local_get c 3
+  wasm_i32_add c
+  wasm_local_get c 4
+  wasm_local_get c 6
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_i32_store8 c 0 0
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t3 (__nw_locals 0 4) c
+
+  # 3: mem_set(dst, byte, len)
+  # locals: 3=d(i32), 4=b(i32), 5=n(i32), 6=i(i32)
+  c = bytes_new 128
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 3
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 4
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 5
+  wasm_i32_const c 0
+  wasm_local_set c 6
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 5
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 3
+  wasm_local_get c 6
+  wasm_i32_add c
+  wasm_local_get c 4
+  wasm_i32_store8 c 0 0
+  wasm_local_get c 6
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 6
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t3 (__nw_locals 0 4) c
+
+  # 4: mem_eq(a, b, len) -> 1 or 0
+  # locals: 3=pa(i32), 4=pb(i32), 5=n(i32), 6=i(i32)
+  c = bytes_new 160
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 1
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 3
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 4
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 5
+  wasm_i32_const c 0
+  wasm_local_set c 6
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 5
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 3
+  wasm_local_get c 6
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_get c 4
+  wasm_local_get c 6
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_i32_ne c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 6
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 6
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 1
+  wasm_mod_add_func wm t3 (__nw_locals 0 4) c
+
+  # 5: mem_cmp(a, al, b, bl) -> -1 / 0 / 1
+  # locals: 4=la(i64), 5=lb(i64), 6=m(i32), 7=i(i32), 8=ca(i32), 9=cb(i32)
+  c = bytes_new 256
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_local_get c 1
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_i32_and c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 1
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_local_set c 4
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_local_get c 3
+  wasm_i64_const c 0
+  wasm_i64_gt_s c
+  wasm_i32_and c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 3
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_local_set c 5
+  wasm_local_get c 4
+  wasm_local_get c 5
+  wasm_local_get c 4
+  wasm_local_get c 5
+  wasm_i64_lt_s c
+  wasm_select c
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 6
+  wasm_i32_const c 0
+  wasm_local_set c 7
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 7
+  wasm_local_get c 6
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 7
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_set c 8
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 7
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_set c 9
+  wasm_local_get c 8
+  wasm_local_get c 9
+  wasm_i32_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 8
+  wasm_local_get c 9
+  wasm_i32_gt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 1
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 7
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 7
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 4
+  wasm_local_get c 5
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 4
+  wasm_local_get c 5
+  wasm_i64_gt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 1
+  wasm_return c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t4 (__nw_locals 2 4) c
+
+  # 6: mem_find_u8(p, l, byte) -> idx or -1
+  # locals: 3=base(i32), 4=n(i32), 5=b(i32), 6=i(i32)
+  c = bytes_new 144
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 1
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 3
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 4
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_i32_const c 255
+  wasm_i32_and c
+  wasm_local_set c 5
+  wasm_i32_const c 0
+  wasm_local_set c 6
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_local_get c 4
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 3
+  wasm_local_get c 6
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_get c 5
+  wasm_i32_eq c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_i64_extend_i32_u c
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 6
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 6
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c (-1)
+  wasm_mod_add_func wm t3 (__nw_locals 0 4) c
+
+  # 7: mem_find(hp, hl, np, nl) -> idx or -1
+  # locals: 4=lim(i64), 5=i(i64)
+  c = bytes_new 144
+  wasm_local_get c 3
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_eqz c
+  wasm_i32_or c
+  wasm_local_get c 1
+  wasm_local_get c 3
+  wasm_i64_lt_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c (-1)
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 3
+  wasm_i64_sub c
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_set c 4
+  wasm_i64_const c 0
+  wasm_local_set c 5
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_local_get c 4
+  wasm_i64_ge_s c
+  wasm_br_if c 1
+  wasm_local_get c 0
+  wasm_local_get c 5
+  wasm_i64_add c
+  wasm_local_get c 2
+  wasm_local_get c 3
+  wasm_call c 4
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_local_set c 5
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c (-1)
+  wasm_mod_add_func wm t4 (__nw_locals 2 0) c
+
+  # 8: str_eq(p1, l1, p2, l2)
+  c = bytes_new 48
+  wasm_local_get c 1
+  wasm_local_get c 3
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 2
+  wasm_local_get c 1
+  wasm_call c 4
+  wasm_mod_add_func wm t4 0 c
+
+  # 9: str_len(p)
+  # locals: 1=base(i32), 2=i(i32)
+  c = bytes_new 96
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 1
+  wasm_i32_const c 0
+  wasm_local_set c 2
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_i32_eqz c
+  wasm_br_if c 1
+  wasm_local_get c 2
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 2
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 2
+  wasm_i64_extend_i32_u c
+  wasm_mod_add_func wm t1 (__nw_locals 0 2) c
+
+  # 10: bytes_new(cap) -> handle [0=data, 8=len, 16=cap]
+  # locals: 1=c(i64), 2=h(i64), 3=d(i64)
+  c = bytes_new 112
+  wasm_local_get c 0
+  wasm_i64_const c 16
+  wasm_i64_lt_s c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 16
+  wasm_else c
+  wasm_local_get c 0
+  wasm_end c
+  wasm_local_set c 1
+  wasm_i64_const c 24
+  wasm_call c 0
+  wasm_local_set c 2
+  wasm_local_get c 1
+  wasm_call c 0
+  wasm_local_set c 3
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 3
+  wasm_i64_store c 3 0
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 8
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 1
+  wasm_i64_store c 3 16
+  wasm_local_get c 2
+  wasm_mod_add_func wm t1 (__nw_locals 3 0) c
+
+  # 11: bytes_len(h)
+  c = bytes_new 40
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 0
+  wasm_else c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_end c
+  wasm_mod_add_func wm t1 0 c
+
+  # 12: bytes_ptr(h)
+  c = bytes_new 40
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 0
+  wasm_else c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_end c
+  wasm_mod_add_func wm t1 0 c
+
+  # 13: bytes_get(h, idx)
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load8_u c 0 0
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_mod_add_func wm t2 0 c
+
+  # 14: bytes_set(h, idx, v)
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 2
+  wasm_i64_store8 c 0 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t3 0 c
+
+  # 15: __bytes_reserve(h, need)
+  # locals: 2=cap(i64), 3=nc(i64), 4=nd(i64)
+  c = bytes_new 160
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 16
+  wasm_local_tee c 2
+  wasm_local_get c 1
+  wasm_i64_ge_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 2
+  wasm_i64_const c 16
+  wasm_i64_lt_s c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 16
+  wasm_else c
+  wasm_local_get c 2
+  wasm_end c
+  wasm_local_set c 3
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_local_get c 1
+  wasm_i64_ge_s c
+  wasm_br_if c 1
+  wasm_local_get c 3
+  wasm_i64_const c 1
+  wasm_i64_shl c
+  wasm_local_set c 3
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 3
+  wasm_call c 0
+  wasm_local_tee c 4
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_call c 2
+  wasm_drop c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 4
+  wasm_i64_store c 3 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 3
+  wasm_i64_store c 3 16
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 (__nw_locals 3 0) c
+
+  # 16: bytes_push(h, src, n)
+  # locals: 3=ln(i64)
+  c = bytes_new 112
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_i32_or c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_set c 3
+  wasm_local_get c 0
+  wasm_local_get c 3
+  wasm_local_get c 2
+  wasm_i64_add c
+  wasm_call c 15
+  wasm_drop c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 3
+  wasm_i64_add c
+  wasm_local_get c 1
+  wasm_local_get c 2
+  wasm_call c 2
+  wasm_drop c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 3
+  wasm_local_get c 2
+  wasm_i64_add c
+  wasm_i64_store c 3 8
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t3 (__nw_locals 1 0) c
+
+  # 17: bytes_push_u8(h, b)
+  # locals: 2=ln(i64)
+  c = bytes_new 96
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_tee c 2
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 16
+  wasm_i64_ge_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_local_get c 2
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_call c 15
+  wasm_drop c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 2
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 1
+  wasm_i64_store8 c 0 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 2
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_store c 3 8
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 (__nw_locals 1 0) c
+
+  # 18: fmt_i64(val, dst, cap) -> bytes written (uses 32B scratch at linear addr 16..47)
+  # locals: 3=mag(i64), 4=cnt(i64), 5=neg(i32), 6=pos(i32)
+  c = bytes_new 224
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_local_get c 2
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_i32_const c 48
+  wasm_i32_store8 c 0 0
+  wasm_i64_const c 1
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i32_const c 1
+  wasm_local_set c 5
+  wasm_i64_const c 0
+  wasm_local_get c 0
+  wasm_i64_sub c
+  wasm_local_set c 3
+  wasm_else c
+  wasm_i32_const c 0
+  wasm_local_set c 5
+  wasm_local_get c 0
+  wasm_local_set c 3
+  wasm_end c
+  wasm_i32_const c 48
+  wasm_local_set c 6
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_i64_eqz c
+  wasm_br_if c 1
+  wasm_local_get c 6
+  wasm_i32_const c 1
+  wasm_i32_sub c
+  wasm_local_tee c 6
+  wasm_local_get c 3
+  wasm_i64_const c 10
+  wasm_i64_rem_u c
+  wasm_i64_const c 48
+  wasm_i64_add c
+  wasm_i64_store8 c 0 0
+  wasm_local_get c 3
+  wasm_i64_const c 10
+  wasm_i64_div_u c
+  wasm_local_set c 3
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 6
+  wasm_i32_const c 1
+  wasm_i32_sub c
+  wasm_local_tee c 6
+  wasm_i32_const c 45
+  wasm_i32_store8 c 0 0
+  wasm_end c
+  wasm_i32_const c 48
+  wasm_local_get c 6
+  wasm_i32_sub c
+  wasm_i64_extend_i32_u c
+  wasm_local_tee c 4
+  wasm_local_get c 2
+  wasm_i64_gt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 2
+  wasm_local_set c 4
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 6
+  wasm_i64_extend_i32_u c
+  wasm_local_get c 4
+  wasm_call c 2
+  wasm_drop c
+  wasm_local_get c 4
+  wasm_mod_add_func wm t3 (__nw_locals 2 2) c
+
+  # 19: bytes_push_i64(h, val)
+  # locals: 2=ln(i64), 3=w(i64)
+  c = bytes_new 96
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_set c 2
+  wasm_local_get c 0
+  wasm_local_get c 2
+  wasm_i64_const c 24
+  wasm_i64_add c
+  wasm_call c 15
+  wasm_drop c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 2
+  wasm_i64_add c
+  wasm_i64_const c 24
+  wasm_call c 18
+  wasm_local_set c 3
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 2
+  wasm_local_get c 3
+  wasm_i64_add c
+  wasm_i64_store c 3 8
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 (__nw_locals 2 0) c
+
+  # 20: bytes_clear(h)
+  c = bytes_new 40
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 8
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t1 0 c
+
+  # 21: bytes_append(dst, src)
+  c = bytes_new 64
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 1
+  wasm_i64_eqz c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_call c 16
+  wasm_mod_add_func wm t2 0 c
+
+  # 22: vec_new(cap) -> handle [0=data, 8=len, 16=cap]
+  # locals: 1=c(i64), 2=h(i64), 3=d(i64)
+  c = bytes_new 112
+  wasm_local_get c 0
+  wasm_i64_const c 8
+  wasm_i64_lt_s c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 8
+  wasm_else c
+  wasm_local_get c 0
+  wasm_end c
+  wasm_local_set c 1
+  wasm_i64_const c 24
+  wasm_call c 0
+  wasm_local_set c 2
+  wasm_local_get c 1
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_call c 0
+  wasm_local_set c 3
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 3
+  wasm_i64_store c 3 0
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 8
+  wasm_local_get c 2
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 1
+  wasm_i64_store c 3 16
+  wasm_local_get c 2
+  wasm_mod_add_func wm t1 (__nw_locals 3 0) c
+
+  # 23: vec_len(h)
+  c = bytes_new 40
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 0
+  wasm_else c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_end c
+  wasm_mod_add_func wm t1 0 c
+
+  # 24: vec_ptr(h)
+  c = bytes_new 40
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 0
+  wasm_else c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_end c
+  wasm_mod_add_func wm t1 0 c
+
+  # 25: vec_get(h, idx)
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_I64)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_else c
+  wasm_i64_const c 0
+  wasm_end c
+  wasm_mod_add_func wm t2 0 c
+
+  # 26: vec_set(h, idx, v)
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_u c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 2
+  wasm_i64_store c 3 0
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t3 0 c
+
+  # 27: vec_push(h, v)
+  # locals: 2=ln(i64), 3=cap(i64), 4=nc(i64), 5=nd(i64)
+  c = bytes_new 176
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_set c 2
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 16
+  wasm_local_set c 3
+  wasm_local_get c 2
+  wasm_local_get c 3
+  wasm_i64_ge_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 3
+  wasm_i64_const c 8
+  wasm_i64_lt_s c
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 8
+  wasm_else c
+  wasm_local_get c 3
+  wasm_i64_const c 1
+  wasm_i64_shl c
+  wasm_end c
+  wasm_local_tee c 4
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_call c 0
+  wasm_local_tee c 5
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 2
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_call c 2
+  wasm_drop c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 5
+  wasm_i64_store c 3 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 4
+  wasm_i64_store c 3 16
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 2
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 1
+  wasm_i64_store c 3 0
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 2
+  wasm_i64_const c 1
+  wasm_i64_add c
+  wasm_i64_store c 3 8
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 (__nw_locals 4 0) c
+
+  # 28: vec_pop(h)
+  # locals: 1=ln(i64)
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_local_tee c 1
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 1
+  wasm_i64_const c 1
+  wasm_i64_sub c
+  wasm_local_set c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 1
+  wasm_i64_store c 3 8
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_local_get c 1
+  wasm_i64_const c 3
+  wasm_i64_shl c
+  wasm_i64_add c
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 0
+  wasm_mod_add_func wm t1 (__nw_locals 1 0) c
+
+  # 29: vec_clear(h)
+  c = bytes_new 40
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_const c 0
+  wasm_i64_store c 3 8
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t1 0 c
+
+  # 30: vec_trunc(h, n)
+  c = bytes_new 80
+  wasm_local_get c 0
+  wasm_i64_const c 0
+  wasm_i64_ne c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 1
+  wasm_i64_const c 0
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_local_set c 1
+  wasm_end c
+  wasm_local_get c 1
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_i64_load c 3 8
+  wasm_i64_lt_s c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_get c 1
+  wasm_i64_store c 3 8
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_mod_add_func wm t2 0 c
+
+  # 31..36: ptr_read_{u8,i32,i64}, ptr_write_{u8,i32,i64}
+  __nw_emit_rt_ptr_load wm t2 0 0
+  __nw_emit_rt_ptr_load wm t2 1 0
+  __nw_emit_rt_ptr_load wm t2 3 0
+  __nw_emit_rt_ptr_store wm t3 0 0
+  __nw_emit_rt_ptr_store wm t3 1 0
+  __nw_emit_rt_ptr_store wm t3 3 0
+
+  # 37..42: buf_get_{u8,u32,i64}, buf_set_{u8,i32,i64}
+  __nw_emit_rt_ptr_load wm t2 0 1
+  __nw_emit_rt_ptr_load wm t2 2 1
+  __nw_emit_rt_ptr_load wm t2 3 1
+  __nw_emit_rt_ptr_store wm t3 0 1
+  __nw_emit_rt_ptr_store wm t3 1 1
+  __nw_emit_rt_ptr_store wm t3 3 1
+
+  # 43: parse_i64(p, l)
+  # locals: 2=acc(i64), 3=base(i32), 4=n(i32), 5=i(i32), 6=neg(i32), 7=ch(i32)
+  c = bytes_new 256
+  wasm_local_get c 0
+  wasm_i64_eqz c
+  wasm_local_get c 1
+  wasm_i64_const c 0
+  wasm_i64_le_s c
+  wasm_i32_or c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 0
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 3
+  wasm_local_get c 1
+  wasm_i32_wrap_i64 c
+  wasm_local_set c 4
+  wasm_i32_const c 0
+  wasm_local_set c 5
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_local_get c 4
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 3
+  wasm_local_get c 5
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_tee c 7
+  wasm_i32_const c 32
+  wasm_i32_eq c
+  wasm_local_get c 7
+  wasm_i32_const c 9
+  wasm_i32_eq c
+  wasm_i32_or c
+  wasm_local_get c 7
+  wasm_i32_const c 10
+  wasm_i32_eq c
+  wasm_i32_or c
+  wasm_local_get c 7
+  wasm_i32_const c 13
+  wasm_i32_eq c
+  wasm_i32_or c
+  wasm_i32_eqz c
+  wasm_br_if c 1
+  wasm_local_get c 5
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 5
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 5
+  wasm_local_get c 4
+  wasm_i32_ge_u c
+  wasm_if c (WASM_VOID)
+  wasm_i64_const c 0
+  wasm_return c
+  wasm_end c
+  wasm_local_get c 3
+  wasm_local_get c 5
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_tee c 7
+  wasm_i32_const c 45
+  wasm_i32_eq c
+  wasm_if c (WASM_VOID)
+  wasm_i32_const c 1
+  wasm_local_set c 6
+  wasm_local_get c 5
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 5
+  wasm_else c
+  wasm_local_get c 7
+  wasm_i32_const c 43
+  wasm_i32_eq c
+  wasm_if c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 5
+  wasm_end c
+  wasm_end c
+  wasm_i64_const c 0
+  wasm_local_set c 2
+  wasm_block c (WASM_VOID)
+  wasm_loop c (WASM_VOID)
+  wasm_local_get c 5
+  wasm_local_get c 4
+  wasm_i32_ge_u c
+  wasm_br_if c 1
+  wasm_local_get c 3
+  wasm_local_get c 5
+  wasm_i32_add c
+  wasm_i32_load8_u c 0 0
+  wasm_local_tee c 7
+  wasm_i32_const c 48
+  wasm_i32_lt_s c
+  wasm_local_get c 7
+  wasm_i32_const c 57
+  wasm_i32_gt_s c
+  wasm_i32_or c
+  wasm_br_if c 1
+  wasm_local_get c 2
+  wasm_i64_const c 10
+  wasm_i64_mul c
+  wasm_local_get c 7
+  wasm_i32_const c 48
+  wasm_i32_sub c
+  wasm_i64_extend_i32_u c
+  wasm_i64_add c
+  wasm_local_set c 2
+  wasm_local_get c 5
+  wasm_i32_const c 1
+  wasm_i32_add c
+  wasm_local_set c 5
+  wasm_br c 0
+  wasm_end c
+  wasm_end c
+  wasm_local_get c 6
+  wasm_if c (WASM_I64)
+  wasm_i64_const c 0
+  wasm_local_get c 2
+  wasm_i64_sub c
+  wasm_else c
+  wasm_local_get c 2
+  wasm_end c
+  wasm_mod_add_func wm t2 (__nw_locals 1 5) c
+
+  # 44: assert_fail(a, b, c, d) -> trap cleanly via WASM `unreachable`
+  c = bytes_new 16
+  wasm_unreachable c
+  wasm_mod_add_func wm t4 0 c
+
+  return 45
+
+io __nw_builtin_rt (bid)
+  if bid == 1; return 10; end
+  if bid == 2; return 11; end
+  if bid == 3; return 12; end
+  if bid == 4; return 13; end
+  if bid == 5; return 14; end
+  if bid == 6; return 16; end
+  if bid == 7; return 17; end
+  if bid == 8; return 19; end
+  if bid == 9; return 20; end
+  if bid == 10; return 22; end
+  if bid == 11; return 23; end
+  if bid == 12; return 24; end
+  if bid == 13; return 25; end
+  if bid == 14; return 26; end
+  if bid == 15; return 27; end
+  if bid == 16; return 28; end
+  if bid == 17; return 29; end
+  if bid == 18; return 30; end
+  if bid == 31; return 31; end
+  if bid == 32; return 32; end
+  if bid == 33; return 33; end
+  if bid == 34; return 34; end
+  if bid == 35; return 35; end
+  if bid == 36; return 36; end
+  if bid == 37; return 0; end
+  if bid == 38; return 37; end
+  if bid == 39; return 38; end
+  if bid == 40; return 39; end
+  if bid == 41; return 40; end
+  if bid == 42; return 41; end
+  if bid == 43; return 42; end
+  if bid == 44; return 1; end
+  if bid == 55; return 4; end
+  if bid == 56; return 5; end
+  if bid == 57; return 6; end
+  if bid == 58; return 2; end
+  if bid == 59; return 3; end
+  if bid == 60; return 43; end
+  if bid == 61; return 8; end
+  if bid == 63; return 44; end
+  if bid == 70; return 21; end
+  if bid == 71; return 9; end
+  if bid == 73; return 18; end
+  if bid == 86; return 7; end
+  return -1
+
+io __nw_rt_arity (rt_id)
+  if rt_id == 0 || rt_id == 9 || rt_id == 10 || rt_id == 11 || rt_id == 12 || rt_id == 20 || rt_id == 22 || rt_id == 23 || rt_id == 24 || rt_id == 28 || rt_id == 29
+    return 1
+  end
+  if rt_id == 1 || rt_id == 13 || rt_id == 15 || rt_id == 17 || rt_id == 19 || rt_id == 21 || rt_id == 25 || rt_id == 27 || rt_id == 30 || rt_id == 31 || rt_id == 32 || rt_id == 33 || rt_id == 37 || rt_id == 38 || rt_id == 39 || rt_id == 43
+    return 2
+  end
+  if rt_id == 2 || rt_id == 3 || rt_id == 4 || rt_id == 6 || rt_id == 14 || rt_id == 16 || rt_id == 18 || rt_id == 26 || rt_id == 34 || rt_id == 35 || rt_id == 36 || rt_id == 40 || rt_id == 41 || rt_id == 42
+    return 3
+  end
+  return 4
+
+# Emits WASM bytecode for a single non-branch IR instruction at `pc`.
+io __nw_emit_insn (u:UltraEnv, nw:__UWasm, c:bytes, op, dst, a, b, arg_slots:i64[])
+  far:vec = u.fn_arity
+  clen:vec = u.const_len
+  cdoff:vec = nw.const_doff
+  sdoff:vec = nw.str_doff
+
+  if op == 1
+    wasm_i64_const c a
+    wasm_local_set c dst
+  elif op == 2
+    if dst != a
+      wasm_local_get c a
+      wasm_local_set c dst
+    end
+  elif op == 3
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_add c
+    wasm_local_set c dst
+  elif op == 4
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_sub c
+    wasm_local_set c dst
+  elif op == 5
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_mul c
+    wasm_local_set c dst
+  elif op == 6 || op == 7
+    # Safe signed DIV/MOD: guard divisor == 0 -> 0 and INT64_MIN / -1
+    wasm_local_get c b
+    wasm_i64_eqz c
+    wasm_if c (WASM_I64)
+    wasm_i64_const c 0
+    wasm_else c
+    wasm_local_get c a
+    wasm_i64_const c (1 << 63)
+    wasm_i64_eq c
+    wasm_local_get c b
+    wasm_i64_const c (-1)
+    wasm_i64_eq c
+    wasm_i32_and c
+    wasm_if c (WASM_I64)
+    if op == 6
+      wasm_i64_const c (1 << 63)
+    else
+      wasm_i64_const c 0
+    end
+    wasm_else c
+    wasm_local_get c a
+    wasm_local_get c b
+    if op == 6
+      wasm_i64_div_s c
+    else
+      wasm_i64_rem_s c
+    end
+    wasm_end c
+    wasm_end c
+    wasm_local_set c dst
+  elif op >= 8 && op <= 13
+    wasm_local_get c a
+    wasm_local_get c b
+    if op == 8; wasm_i64_eq c; end
+    if op == 9; wasm_i64_ne c; end
+    if op == 10; wasm_i64_lt_s c; end
+    if op == 11; wasm_i64_le_s c; end
+    if op == 12; wasm_i64_gt_s c; end
+    if op == 13; wasm_i64_ge_s c; end
+    wasm_i64_extend_i32_u c
+    wasm_local_set c dst
+  elif op == 14
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_and c
+    wasm_local_set c dst
+  elif op == 15
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_or c
+    wasm_local_set c dst
+  elif op == 16
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_xor c
+    wasm_local_set c dst
+  elif op == 17
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_shl c
+    wasm_local_set c dst
+  elif op == 18
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_shr_s c
+    wasm_local_set c dst
+  elif op == 19
+    wasm_local_get c a
+    wasm_i64_const c 0
+    wasm_i64_ne c
+    wasm_local_get c b
+    wasm_i64_const c 0
+    wasm_i64_ne c
+    wasm_i32_and c
+    wasm_i64_extend_i32_u c
+    wasm_local_set c dst
+  elif op == 20
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_or c
+    wasm_i64_const c 0
+    wasm_i64_ne c
+    wasm_i64_extend_i32_u c
+    wasm_local_set c dst
+  elif op == 21
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_lt_s c
+    wasm_select c
+    wasm_local_set c dst
+  elif op == 22
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_local_get c a
+    wasm_local_get c b
+    wasm_i64_gt_s c
+    wasm_select c
+    wasm_local_set c dst
+  elif op == 23
+    wasm_i64_const c 0
+    wasm_local_get c a
+    wasm_i64_sub c
+    wasm_local_set c dst
+  elif op == 24
+    wasm_local_get c a
+    wasm_i64_eqz c
+    wasm_i64_extend_i32_u c
+    wasm_local_set c dst
+  elif op == 25
+    wasm_local_get c a
+    wasm_i64_const c 0
+    wasm_local_get c a
+    wasm_i64_sub c
+    wasm_local_get c a
+    wasm_i64_const c 0
+    wasm_i64_ge_s c
+    wasm_select c
+    wasm_local_set c dst
+  elif op == 28
+    if dst >= 0 && dst < 32
+      arg_slots[dst] = a
+    end
+  elif op == 29
+    callee_ar = far[a]
+    for ai in 0..callee_ar
+      if ai < b && ai < 32
+        wasm_local_get c arg_slots[ai]
+      else
+        wasm_i64_const c 0
+      end
+    end
+    wasm_call c (nw.fn_base_fid + a)
+    wasm_local_set c dst
+  elif op == 30
+    wasm_local_get c dst
+    wasm_return c
+  elif op == 31
+    wasm_i32_const c (nw.reg_base + (a << 3))
+    wasm_i64_load c 3 0
+    wasm_local_set c dst
+  elif op == 32
+    wasm_i32_const c (nw.reg_base + (dst << 3))
+    wasm_local_get c a
+    wasm_i64_store c 3 0
+  elif op == 34
+    wasm_i64_const c sdoff[a]
+    wasm_local_set c dst
+  elif op == 35
+    wasm_local_get c b
+    wasm_i64_const c clen[a]
+    wasm_i64_lt_u c
+    wasm_if c (WASM_I64)
+    wasm_i32_const c cdoff[a]
+    wasm_local_get c b
+    wasm_i32_wrap_i64 c
+    wasm_i32_const c 3
+    wasm_i32_shl c
+    wasm_i32_add c
+    wasm_i64_load c 3 0
+    wasm_else c
+    wasm_i64_const c 0
+    wasm_end c
+    wasm_local_set c dst
+  elif op == 36
+    wasm_i64_const c clen[a]
+    wasm_local_set c dst
+  elif op == 37
+    wasm_local_get c a
+    wasm_i64_eqz c
+    wasm_if c (WASM_I64)
+    wasm_i64_const c 0
+    wasm_else c
+    wasm_local_get c a
+    wasm_i32_wrap_i64 c
+    wasm_local_get c b
+    wasm_i32_wrap_i64 c
+    wasm_i32_const c 3
+    wasm_i32_shl c
+    wasm_i32_add c
+    wasm_i64_load c 3 0
+    wasm_end c
+    wasm_local_set c dst
+  elif op == 38
+    wasm_local_get c dst
+    wasm_i64_const c 0
+    wasm_i64_ne c
+    wasm_if c (WASM_VOID)
+    wasm_local_get c dst
+    wasm_i32_wrap_i64 c
+    wasm_local_get c a
+    wasm_i32_wrap_i64 c
+    wasm_i32_const c 3
+    wasm_i32_shl c
+    wasm_i32_add c
+    wasm_local_get c b
+    wasm_i64_store c 3 0
+    wasm_end c
+  elif op == 39
+    wasm_local_get c a
+    wasm_i64_eqz c
+    wasm_if c (WASM_I64)
+    wasm_i64_const c 0
+    wasm_else c
+    wasm_local_get c a
+    wasm_i32_wrap_i64 c
+    wasm_local_get c b
+    wasm_i32_wrap_i64 c
+    wasm_i32_add c
+    wasm_i64_load8_u c 0 0
+    wasm_end c
+    wasm_local_set c dst
+  elif op == 40
+    wasm_local_get c dst
+    wasm_i64_const c 0
+    wasm_i64_ne c
+    wasm_if c (WASM_VOID)
+    wasm_local_get c dst
+    wasm_i32_wrap_i64 c
+    wasm_local_get c a
+    wasm_i32_wrap_i64 c
+    wasm_i32_add c
+    wasm_local_get c b
+    wasm_i64_store8 c 0 0
+    wasm_end c
+  elif op == 41
+    wasm_local_get c a
+    wasm_i64_eqz c
+    wasm_if c (WASM_I64)
+    wasm_i64_const c 0
+    wasm_else c
+    wasm_local_get c a
+    wasm_i32_wrap_i64 c
+    wasm_local_get c b
+    wasm_i32_wrap_i64 c
+    wasm_i32_const c 2
+    wasm_i32_shl c
+    wasm_i32_add c
+    wasm_i64_load32_s c 2 0
+    wasm_end c
+    wasm_local_set c dst
+  elif op == 42
+    wasm_local_get c dst
+    wasm_i64_const c 0
+    wasm_i64_ne c
+    wasm_if c (WASM_VOID)
+    wasm_local_get c dst
+    wasm_i32_wrap_i64 c
+    wasm_local_get c a
+    wasm_i32_wrap_i64 c
+    wasm_i32_const c 2
+    wasm_i32_shl c
+    wasm_i32_add c
+    wasm_local_get c b
+    wasm_i64_store32 c 2 0
+    wasm_end c
+  elif op == 43
+    wasm_local_get c a
+    wasm_i64_eqz c
+    wasm_if c (WASM_I64)
+    wasm_i64_const c 0
+    wasm_else c
+    wasm_local_get c a
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 0 b
+    wasm_end c
+    wasm_local_set c dst
+  elif op == 44
+    wasm_local_get c dst
+    wasm_i64_const c 0
+    wasm_i64_ne c
+    wasm_if c (WASM_VOID)
+    wasm_local_get c dst
+    wasm_i32_wrap_i64 c
+    wasm_local_get c b
+    wasm_i64_store c 0 a
+    wasm_end c
+  elif op == 45
+    rt_id = __nw_builtin_rt a
+    if rt_id >= 0
+      rar = __nw_rt_arity rt_id
+      for ai in 0..rar
+        if ai < b && ai < 32
+          wasm_local_get c arg_slots[ai]
+        else
+          wasm_i64_const c 0
+        end
+      end
+      wasm_call c rt_id
+      wasm_local_set c dst
+    else
+      wasm_i64_const c 0
+      wasm_local_set c dst
+    end
+  elif op == 46
+    wasm_i64_const c cdoff[a]
+    wasm_local_set c dst
+  end
+  return 0
+
+# Compiles user function `fid` into a WebAssembly 1.0 function in `nw.wm` using
+# exact basic-block splitting + `loop` + `br_table` CFG lowering (with a zero-overhead
+# linear fast path for single-block branch-free leaf functions like `__b3_g`).
+io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
+  wm:WasmMod = nw.wm
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  n_insns = (end_pc - start_pc) >> 2
+  ar = far[fid]
+  nl = floc[fid]
+  if nl < ar
+    nl = ar
+  end
+  ti = __nw_type_for_arity nw ar
+  extra_i64 = nl - ar
+
+  if n_insns <= 0
+    empty_b = bytes_new 8
+    wasm_i64_const empty_b 0
+    return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) empty_b
+  end
+
+  # Pass 1: Identify basic block leaders and check if any branch exists.
+  is_leader = array i64 (n_insns + 1)
+  is_leader[0] = 1
+  has_jmp = 0
+  for idx in 0..n_insns
+    pc = start_pc + (idx << 2)
+    op = cv[pc]
+    if op == 26 || op == 27
+      has_jmp = 1
+      tgt = (cv[pc + 2] - start_pc) >> 2
+      if tgt >= 0 && tgt < n_insns
+        is_leader[tgt] = 1
+      end
+      if idx + 1 < n_insns
+        is_leader[idx + 1] = 1
+      end
+    elif op == 30
+      if idx + 1 < n_insns
+        is_leader[idx + 1] = 1
+      end
+    end
+  end
+
+  bb_of_idx = array i64 (n_insns + 1)
+  bb_start = vec_new 16
+  bb_end = vec_new 16
+  n_blocks = 0
+  for idx in 0..n_insns
+    if is_leader[idx] != 0
+      if n_blocks > 0
+        vec_push bb_end idx
+      end
+      vec_push bb_start idx
+      n_blocks += 1
+    end
+    bb_of_idx[idx] = n_blocks - 1
+  end
+  vec_push bb_end n_insns
+  bb_of_idx[n_insns] = n_blocks
+
+  body = bytes_new ((n_insns << 4) + 64)
+  arg_slots = array i64 32
+
+  # Fast path: single basic block with zero branches (e.g. `__b3_g`).
+  if n_blocks == 1 && has_jmp == 0
+    for idx in 0..n_insns
+      pc = start_pc + (idx << 2)
+      __nw_emit_insn u nw body cv[pc] cv[pc + 1] cv[pc + 2] cv[pc + 3] arg_slots
+    end
+    wasm_i64_const body 0
+    return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) body
+  end
+
+  # General CFG path: `$pc: i32` state machine at local index `nl`.
+  pc_loc = nl
+  use_br_table = if n_blocks <= 512 then 1 else 0 end
+
+  wasm_block body (WASM_VOID)
+  wasm_loop body (WASM_VOID)
+
+  if use_br_table != 0
+    for b in 0..n_blocks
+      wasm_block body (WASM_VOID)
+    end
+    wasm_local_get body pc_loc
+    wasm_br_table_range body n_blocks (n_blocks + 1)
+  end
+
+  for b in 0..n_blocks
+    if use_br_table != 0
+      wasm_end body
+      d_disp = (n_blocks - 1) - b
+      d_exit = n_blocks - b
+    else
+      wasm_local_get body pc_loc
+      wasm_i32_const body b
+      wasm_i32_eq body
+      wasm_if body (WASM_VOID)
+      d_disp = 1
+      d_exit = 2
+    end
+
+    bs = bb_start[b]
+    be = bb_end[b]
+    ended_term = 0
+    for idx in bs..be
+      pc = start_pc + (idx << 2)
+      op = cv[pc]
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      bv = cv[pc + 3]
+      if op == 26
+        tgt = (a - start_pc) >> 2
+        tbb = if tgt >= 0 && tgt <= n_insns then bb_of_idx[tgt] else n_blocks end
+        if tbb < n_blocks
+          wasm_i32_const body tbb
+          wasm_local_set body pc_loc
+          wasm_br body d_disp
+        else
+          wasm_br body d_exit
+        end
+        ended_term = 1
+      elif op == 27
+        tgt = (a - start_pc) >> 2
+        tbb = if tgt >= 0 && tgt <= n_insns then bb_of_idx[tgt] else n_blocks end
+        wasm_local_get body dst
+        wasm_i64_eqz body
+        wasm_if body (WASM_VOID)
+        if tbb < n_blocks
+          wasm_i32_const body tbb
+          wasm_local_set body pc_loc
+          wasm_br body (d_disp + 1)
+        else
+          wasm_br body (d_exit + 1)
+        end
+        wasm_end body
+      elif op == 30
+        wasm_local_get body dst
+        wasm_return body
+        ended_term = 1
+      else
+        __nw_emit_insn u nw body op dst a bv arg_slots
+      end
+    end
+
+    if ended_term == 0
+      if b + 1 < n_blocks
+        wasm_i32_const body (b + 1)
+        wasm_local_set body pc_loc
+        wasm_br body d_disp
+      else
+        wasm_br body d_exit
+      end
+    end
+
+    if use_br_table == 0
+      wasm_end body
+    end
+  end
+
+  if use_br_table == 0
+    wasm_br body 1
+  end
+
+  wasm_end body
+  wasm_end body
+  wasm_i64_const body 0
+  return wasm_mod_add_func wm ti (__nw_locals extra_i64 1) body
+
+io __nw_export_rt_if_free (wm:WasmMod, exported, name_ptr, name_len, fid)
+  if (map_has exported name_ptr name_len) == 0
+    map_set_i64 exported name_ptr name_len 1
+    wasm_mod_add_export wm name_ptr name_len (WASM_EXPORT_FUNC) fid
+  end
+  return 0
+
+# Compiles an entire `UltraEnv` directly into a standalone WebAssembly 1.0 `.wasm`
+# binary in memory (`bytes`) with ZERO `cc`, ZERO external toolchain, linear memory
+# + bump allocator global `$hp`, pure-WASM runtime helpers, full user & runtime
+# exports, and a trailing `"ultralang"` custom section holding a BLAKE3-verified
+# `UPUL` source capsule!
+io ultra_emit_native_wasm (u:UltraEnv)
+  nw = alloc __UWasm
+  wm = wasm_mod_new
+  nw.wm = wm
+  nw.type_for_arity = vec_new 32
+  tfa:vec = nw.type_for_arity
+  for i in 0..32
+    vec_push tfa (-1)
+  end
+  nw.const_doff = vec_new 16
+  nw.str_doff = vec_new 32
+
+  # 1. Build linear memory `.rodata` starting at offset 48
+  #    (0..15 = null guard, 16..47 = 32B scratch for pure-WASM `fmt_i64`).
+  data_base = 48
+  rodata = bytes_new 1024
+  cvals:vec = u.const_vals
+  coff:vec = u.const_off
+  clen:vec = u.const_len
+  cdoff:vec = nw.const_doff
+  _lim_cc = u.const_count
+  for ci in 0.._lim_cc
+    while ((bytes_len rodata) & 7) != 0
+      bytes_push_u8 rodata 0
+    end
+    vec_push cdoff (data_base + (bytes_len rodata))
+    cl = clen[ci]
+    co = coff[ci]
+    if cl == 0
+      for z in 0..8
+        bytes_push_u8 rodata 0
+      end
+    else
+      for j in 0..cl
+        v = cvals[co + j]
+        for k in 0..8
+          bytes_push_u8 rodata ((v >> (k << 3)) & 0xFF)
+        end
+      end
+    end
+  end
+
+  sd:bytes = u.str_data
+  sdp = bytes_ptr sd
+  soff:vec = u.str_off
+  slen:vec = u.str_len
+  sdoff:vec = nw.str_doff
+  _lim_sc = u.str_count
+  for si in 0.._lim_sc
+    vec_push sdoff (data_base + (bytes_len rodata))
+    so = soff[si]
+    sl = slen[si]
+    if sl > 0
+      bytes_push rodata (sdp + so) sl
+    end
+    bytes_push_u8 rodata 0
+  end
+
+  # 8B-aligned initialized global register table in `.rodata`.
+  while ((bytes_len rodata) & 7) != 0
+    bytes_push_u8 rodata 0
+  end
+  nw.reg_base = data_base + (bytes_len rodata)
+  rn:bytes = u.reg_names
+  rno:vec = u.reg_name_off
+  rnl:vec = u.reg_name_len
+  _lim_r = u.reg_count
+  for r in 0.._lim_r
+    rp = (bytes_ptr rn) + rno[r]
+    rl = rnl[r]
+    rv = map_get_i64 u.reg_map rp rl 0
+    for k in 0..8
+      bytes_push_u8 rodata ((rv >> (k << 3)) & 0xFF)
+    end
+  end
+
+  ro_len = bytes_len rodata
+  heap_start = (data_base + ro_len + 15) & (-16)
+  if heap_start < 64
+    heap_start = 64
+  end
+  nw.heap_start = heap_start
+
+  # 2. Configure linear memory (16 pages = 1 MiB initial, 256 pages = 16 MiB max),
+  #    mutable `$hp` global 0, `"memory"` export, and active DATA segment.
+  min_pages = 16
+  need_pages = (heap_start >> 16) + 2
+  if need_pages > min_pages
+    min_pages = need_pages
+  end
+  max_pages = if min_pages > 256 then min_pages else 256 end
+  wasm_mod_set_memory wm min_pages max_pages
+  wasm_mod_export_memory wm
+  wasm_mod_add_global_i32 wm 1 heap_start
+  if ro_len > 0
+    wasm_mod_add_data wm data_base (bytes_ptr rodata) ro_len
+  end
+
+  # 3. Emit pure-WASM runtime helpers (func indices 0..44) then all user functions.
+  nw.fn_base_fid = __nw_emit_runtime nw
+  _lim_f = u.fn_count
+  for f in 0.._lim_f
+    __nw_emit_fn u nw f
+  end
+
+  # 4. Export EVERY user `fn`/`io` by its exact name, plus core runtime helpers for JS/Bun interop.
+  exported = map_new
+  map_set_i64 exported "memory" 6 1
+  fnames:bytes = u.fn_names
+  fnp = bytes_ptr fnames
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  for f in 0.._lim_f
+    np = fnp + fno[f]
+    nl = fnl[f]
+    if nl > 0 && (map_has exported np nl) == 0
+      map_set_i64 exported np nl 1
+      wasm_mod_add_export wm np nl (WASM_EXPORT_FUNC) (nw.fn_base_fid + f)
+    end
+  end
+
+  __nw_export_rt_if_free wm exported "alloc" 5 0
+  __nw_export_rt_if_free wm exported "bytes_new" 9 10
+  __nw_export_rt_if_free wm exported "bytes_len" 9 11
+  __nw_export_rt_if_free wm exported "bytes_ptr" 9 12
+  __nw_export_rt_if_free wm exported "bytes_get" 9 13
+  __nw_export_rt_if_free wm exported "bytes_set" 9 14
+  __nw_export_rt_if_free wm exported "bytes_push" 10 16
+  __nw_export_rt_if_free wm exported "bytes_push_u8" 13 17
+  __nw_export_rt_if_free wm exported "bytes_push_i64" 14 19
+  __nw_export_rt_if_free wm exported "bytes_clear" 11 20
+  __nw_export_rt_if_free wm exported "vec_new" 7 22
+  __nw_export_rt_if_free wm exported "vec_len" 7 23
+  __nw_export_rt_if_free wm exported "vec_ptr" 7 24
+  __nw_export_rt_if_free wm exported "vec_get" 7 25
+  __nw_export_rt_if_free wm exported "vec_set" 7 26
+  __nw_export_rt_if_free wm exported "vec_push" 8 27
+  __nw_export_rt_if_free wm exported "vec_clear" 9 29
+  __nw_export_rt_if_free wm exported "mem_eq" 6 4
+  __nw_export_rt_if_free wm exported "mem_copy" 8 2
+  __nw_export_rt_if_free wm exported "mem_set" 7 3
+  __nw_export_rt_if_free wm exported "fmt_i64" 7 18
+
+  # 5. Append WebAssembly custom section ("ultralang") carrying a BLAKE3-verified `UPUL`
+  #    canonical source capsule so `ultrac pull <out.wasm>` recovers exact verified source!
+  if u.raw_src != 0
+    rsrc:bytes = u.raw_src
+    rsl = bytes_len rsrc
+    if rsl > 0
+      cap = bytes_new (rsl + 64)
+      if (pull_pack_capsule (bytes_ptr rsrc) rsl cap) > 0
+        wasm_mod_add_custom wm "ultralang" 9 (bytes_ptr cap) (bytes_len cap)
+      end
+    end
+  end
+
+  out = bytes_new (ro_len + 8192)
+  wasm_mod_finish wm out
+  return out
+
+# Compiles `u` directly into a standalone WebAssembly 1.0 `.wasm` binary on disk.
+# Zero `cc`, zero external toolchain! Returns 1 on success, 0 on failure.
+io ultra_build_native_wasm (u:UltraEnv, out_p, out_l)
+  if out_p == 0 || out_l <= 0
+    return 0
+  end
+  wasm = ultra_emit_native_wasm u
+  sz = bytes_len wasm
+  if sz <= 0
+    return 0
+  end
+  if (wasm_validate_basic (bytes_ptr wasm) sz) != 1
+    return 0
+  end
+  path_remove out_p out_l
+  if (file_write out_p out_l (bytes_ptr wasm) sz) < 0
+    return 0
+  end
+  return 1

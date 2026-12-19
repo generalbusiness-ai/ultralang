@@ -23,6 +23,7 @@ Verifies:
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -1116,6 +1117,182 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         f"ultrac {len(xu3_b):,} B ({dt_xu3*1000:.1f} ms, sha={xu_sha[:12]}...)"
     )
     print(f"             3-TARGET S2 == S3 BIT-FOR-BIT | elf_validate_x86_64 == 1 | {mc_note} | 3-target pull EXACT + tamper rejected")
+
+    # 10H. 4th Zero-`cc` Target: WebAssembly 1.0 (`--native --target wasm`, PATH="") — fib + std/blake3.wasm LIVE in `bun`!
+    bun_bin = shutil.which("bun")
+    assert bun_bin is not None, "bun is required to validate & execute emitted .wasm binaries live"
+
+    wf_src = tmp / "wasm_fib_bv.ultra"
+    wf_src.write_text(
+        "io fib (n)\n"
+        "  if n <= 1\n"
+        "    return n\n"
+        "  end\n"
+        "  return (fib (n - 1)) + (fib (n - 2))\n\n"
+        "io test_bv ()\n"
+        "  b = bytes_new 8\n"
+        '  bytes_push b "wasm:" 5\n'
+        "  bytes_push_i64 b (-2026)\n"
+        "  v = vec_new 4\n"
+        "  for i in 0..12\n"
+        "    vec_push v (i * i)\n"
+        "  end\n"
+        "  acc = 0\n"
+        "  for i in 0..12\n"
+        "    acc += vec_get v i\n"
+        "  end\n"
+        "  return acc * 100 + (bytes_len b)\n\n"
+        "io main ()\n"
+        "  return (fib 20)\n"
+    )
+    wf_s2 = tmp / "fib_s2.wasm"
+    wf_s3 = tmp / "fib_s3.wasm"
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(wf_src), "-o", str(wf_s2)], env=env_empty)
+    _, dt_wf3 = run([str(nat_s3), "build", "--native", "--target", "wasm", str(wf_src), "-o", str(wf_s3)], env=env_empty)
+    wf2_b, wf3_b = wf_s2.read_bytes(), wf_s3.read_bytes()
+    assert wf2_b == wf3_b, "WASM fib S2 != S3!"
+
+    wb3_s2 = tmp / "blake3_s2.wasm"
+    wb3_s3 = tmp / "blake3_s3.wasm"
+    run([str(nat_s2), "build", "--native", "--target", "wasm", str(b3_src), "-o", str(wb3_s2), "--std-dir", str(STD_DIR)], env=env_empty)
+    wb3_times = []
+    for _ in range(3):
+        _, dt_wb3 = run(
+            [str(nat_s3), "build", "--native", "--target", "wasm", str(b3_src), "-o", str(wb3_s3), "--std-dir", str(STD_DIR)],
+            env=env_empty,
+        )
+        wb3_times.append(dt_wb3 * 1000.0)
+    wb3_ms = min(wb3_times)
+    wb2_b, wb3_b = wb3_s2.read_bytes(), wb3_s3.read_bytes()
+    assert wb2_b == wb3_b, "WASM std/blake3 S2 != S3!"
+    assert wb3_ms < 15.0, f"expected <15ms zero-cc WASM compile of std/blake3, got {wb3_times}"
+
+    bun_js = (
+        f"const fb = await Bun.file({json.dumps(str(wf_s3))}).arrayBuffer();\n"
+        "if (!WebAssembly.validate(fb)) throw new Error('fib.wasm failed WebAssembly.validate');\n"
+        "const fi = (await WebAssembly.instantiate(fb, {})).instance.exports;\n"
+        "if (fi.fib(20n) !== 6765n) throw new Error('fib(20)=' + fi.fib(20n));\n"
+        "if (fi.fib(25n) !== 75025n) throw new Error('fib(25)=' + fi.fib(25n));\n"
+        "if (fi.main() !== 6765n) throw new Error('main=' + fi.main());\n"
+        "if (fi.test_bv() !== 50610n) throw new Error('test_bv=' + fi.test_bv());\n"
+        f"const bb = await Bun.file({json.dumps(str(wb3_s3))}).arrayBuffer();\n"
+        "if (!WebAssembly.validate(bb)) throw new Error('blake3.wasm failed WebAssembly.validate');\n"
+        "const bi = (await WebAssembly.instantiate(bb, {})).instance.exports;\n"
+        "const dec = new TextDecoder();\n"
+        "const hashBytes = (u8) => {\n"
+        "  const p = bi.alloc(BigInt(Math.max(1, u8.length)));\n"
+        "  if (u8.length > 0) new Uint8Array(bi.memory.buffer).set(u8, Number(p));\n"
+        "  const h = bi.blake3_hex(p, BigInt(u8.length));\n"
+        "  return dec.decode(new Uint8Array(bi.memory.buffer, Number(bi.bytes_ptr(h)), Number(bi.bytes_len(h))));\n"
+        "};\n"
+        "const h0 = hashBytes(new Uint8Array(0));\n"
+        "const h1 = hashBytes(new TextEncoder().encode('abc'));\n"
+        "const m1025 = new Uint8Array(1025);\n"
+        "for (let i = 0; i < 1025; i++) m1025[i] = ((i * 251) + 17) & 255;\n"
+        "const h2 = hashBytes(m1025);\n"
+        "if (h0 !== 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262') throw new Error('h0=' + h0);\n"
+        "if (h1 !== '6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85') throw new Error('h1=' + h1);\n"
+        "if (h2 !== 'baf25a63fda4c436b4473e5251b1184067dbdf7093a77454b98eb524e42aee60') throw new Error('h2=' + h2);\n"
+        "console.log('WASM_LIVE_OK');\n"
+    )
+    p_bun, dt_bun = run([bun_bin, "-e", bun_js])
+    assert b"WASM_LIVE_OK" in p_bun.stdout, p_bun.stdout
+
+    # 4-target universal `ultrac pull` parity (WASM == macOS ARM64 == Linux x86-64) + 1-bit tamper rejection!
+    pulled_wasm_fib = tmp / "pulled_fib_from_wasm.ultra"
+    pulled_wasm_b3 = tmp / "pulled_b3_from_wasm.ultra"
+    run([str(nat_s3), "pull", str(wf_s3), "-o", str(pulled_wasm_fib)], env=env_empty)
+    run([str(nat_s3), "pull", str(wb3_s3), "-o", str(pulled_wasm_b3)], env=env_empty)
+    assert pulled_wasm_fib.read_bytes().strip() == wf_src.read_bytes().strip()
+    assert pulled_wasm_b3.read_bytes() == pulled_arm_b3.read_bytes(), "WASM blake3 pull diverged from ARM64/x86-64 pull!"
+    tamp_w = bytearray(wb3_b)
+    upul_w = tamp_w.index(b"UPUL")
+    tamp_w[upul_w + 48] ^= 1
+    tampered_wasm = tmp / "blake3_tampered.wasm"
+    tampered_wasm.write_bytes(bytes(tamp_w))
+    p_tw, _ = run([str(nat_s3), "pull", str(tampered_wasm)], env=env_empty, check=False)
+    assert p_tw.returncode == 1, f"expected rc=1 for 1-bit tampered .wasm, got {p_tw.returncode}"
+
+    print(
+        f"  PASS  10H (4TH ZERO-CC TARGET: WEBASSEMBLY 1.0, PATH=''): fib+bv {len(wf3_b):,} B ({dt_wf3*1000:.2f} ms), "
+        f"std/blake3.wasm {len(wb3_b):,} B ({wb3_ms:.2f} ms)"
+    )
+    print(
+        f"             4-TARGET S2 == S3 BIT-FOR-BIT | bun WebAssembly.instantiate LIVE (fib(20)=6765, fib(25)=75025, 3/3 BLAKE3 incl. 1025B) | 4-target pull EXACT + tamper rejected"
+    )
+
+    # 10I. Self-Hosted `ultrac_native_s3 live` CLI (ALL 4/4 Pillars, PATH="", ZERO Rust/C/libc!)
+    live_st = tmp / "live_state.uliv"
+    lv1 = tmp / "live_v1.ultra"
+    lv1.write_text(
+        "state Counter\n"
+        "reg count 0..10 0\n"
+        "inv ok reg_bound count <= 10\n"
+        "tx INC ()\n"
+        "guard count < 10\n"
+        "count = count + 1\n"
+    )
+    lv2 = tmp / "live_v2.ultra"
+    lv2.write_text(
+        "state Counter\n"
+        "reg count 0..20 0\n"
+        "reg bonus 0..100 7\n"
+        "inv ok reg_bound count <= 20\n"
+        "inv bonus_ok reg_bound bonus <= 100\n"
+        "tx INC ()\n"
+        "guard count < 20\n"
+        "count = count + 1\n"
+    )
+    lv_buggy = tmp / "live_buggy.ultra"
+    lv_buggy.write_text(
+        "state Counter\n"
+        "reg count 0..20 0\n"
+        "inv bad reg_bound count <= 5\n"
+        "tx INC ()\n"
+        "guard count < 20\n"
+        "count = count + 1\n"
+    )
+    lv_narrow = tmp / "live_narrow.ultra"
+    lv_narrow.write_text(
+        "state Counter\n"
+        "reg count 0..5 0\n"
+        "inv ok reg_bound count <= 5\n"
+        "tx INC ()\n"
+        "guard count < 5\n"
+        "count = count + 1\n"
+    )
+
+    j_init = json.loads(run([str(nat_s3), "live", "init", str(live_st), str(lv1)], env=env_empty)[0].stdout.decode())
+    assert j_init["epoch"] == 0 and j_init["regs"] == {"count": 0}, j_init
+    j_set = json.loads(run([str(nat_s3), "live", "set", str(live_st), "count", "8"], env=env_empty)[0].stdout.decode())
+    assert j_set["regs"] == {"count": 8}, j_set
+    p_oob, _ = run([str(nat_s3), "live", "set", str(live_st), "count", "11"], env=env_empty, check=False)
+    assert p_oob.returncode == 1
+    j_ins0 = json.loads(run([str(nat_s3), "live", "inspect", str(live_st)], env=env_empty)[0].stdout.decode())
+    assert j_ins0["epoch"] == 0 and j_ins0["regs"] == {"count": 8}, j_ins0
+    j_sw1 = json.loads(run([str(nat_s3), "live", "swap", str(live_st), str(lv2)], env=env_empty)[0].stdout.decode())
+    assert j_sw1["epoch"] == 1 and j_sw1["history"] == 1 and j_sw1["regs"] == {"count": 8, "bonus": 7}, j_sw1
+    p_bug, _ = run([str(nat_s3), "live", "swap", str(live_st), str(lv_buggy)], env=env_empty, check=False)
+    assert p_bug.returncode == 1, f"expected rc=1 for buggy invariant swap, got {p_bug.returncode}"
+    p_nar, _ = run([str(nat_s3), "live", "swap", str(live_st), str(lv_narrow)], env=env_empty, check=False)
+    assert p_nar.returncode == 1, f"expected rc=1 for narrowing out-of-range swap, got {p_nar.returncode}"
+    j_still = json.loads(run([str(nat_s3), "live", "inspect", str(live_st)], env=env_empty)[0].stdout.decode())
+    assert j_still["epoch"] == 1 and j_still["regs"] == {"count": 8, "bonus": 7}, j_still
+    j_rb = json.loads(run([str(nat_s3), "live", "rollback", str(live_st)], env=env_empty)[0].stdout.decode())
+    assert j_rb["epoch"] == 0 and j_rb["history"] == 0 and j_rb["regs"] == {"count": 8} and j_rb["hash"] == j_init["hash"], j_rb
+
+    # Verify 1-bit tampered ULIV checkpoint is rejected
+    tamp_lv = bytearray(live_st.read_bytes())
+    tamp_lv[20] ^= 1
+    tamp_lv_path = tmp / "live_tampered.uliv"
+    tamp_lv_path.write_bytes(bytes(tamp_lv))
+    p_tlv, _ = run([str(nat_s3), "live", "inspect", str(tamp_lv_path)], env=env_empty, check=False)
+    assert p_tlv.returncode == 1
+
+    print(
+        "  PASS  10I (SELF-HOSTED `ultrac_native_s3 live`, PATH='', ALL 4/4 PILLARS): "
+        "init -> set(8) -> oob-reject -> swap(v2, epoch=1, bonus=7, count=8) -> buggy-inv-reject -> narrow-reject -> rollback(epoch=0) -> tamper-reject OK!"
+    )
 
 
 def main():

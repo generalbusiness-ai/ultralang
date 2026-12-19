@@ -1,0 +1,1559 @@
+# UltraLang Pure Standard Library: std/json
+# 100% pure UltraLang (`ext:0`, zero C runtime additions, zero external deps).
+# Strict RFC 8259 JSON Validator, Zero-Copy Indexed DOM / Query Engine & Escaping Writer.
+
+const JSON_HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+# =============================================================================
+# 1. Value Kind & Limit Constants
+# =============================================================================
+
+io JSON_NULL ()
+  return 1
+
+io JSON_BOOL ()
+  return 2
+
+io JSON_NUM ()
+  return 3
+
+io JSON_STR ()
+  return 4
+
+io JSON_ARR ()
+  return 5
+
+io JSON_OBJ ()
+  return 6
+
+io JSON_MAX_DEPTH ()
+  return 64
+
+# =============================================================================
+# 2. Zero-Copy Indexed DOM Struct (`JsonDoc`)
+# =============================================================================
+# All node metadata lives in compact flat parallel `vec` arrays; zero string copying.
+# For `JSON_STR`, `raw_off`/`raw_len` point directly at the unquoted raw bytes in `src_ptr`.
+# For `JSON_NUM`/`JSON_BOOL`/`JSON_NULL`, `raw_off`/`raw_len` cover the raw token bytes.
+# For `JSON_ARR`/`JSON_OBJ`, `raw_off`/`raw_len` cover `[`..`]` or `{`..`}`, while
+# `child_start`/`child_count` index into the flat `children` node-ID array (O(1) `json_at`).
+# Object member value nodes record their key's inner byte slice in `key_off`/`key_len`.
+
+struct JsonDoc
+  src_ptr:i64
+  src_len:i64
+  pos:i64
+  root:i64
+  node_count:i64
+  kinds:i64
+  raw_off:i64
+  raw_len:i64
+  child_start:i64
+  child_count:i64
+  key_off:i64
+  key_len:i64
+  children:i64
+  scratch:i64
+end
+
+# =============================================================================
+# 3. Low-Level RFC 8259 Scanners (Zero Heap Allocation, Pure Compute)
+# =============================================================================
+
+# Strict RFC 8259 Section 2 whitespace: SP (0x20), HTAB (0x09), LF (0x0A), CR (0x0D) ONLY.
+io __json_skip_ws (p, n, pos)
+  i = pos
+  while i < n
+    c = ptr_read_u8 p i
+    if c == 32 || c == 9 || c == 10 || c == 13
+      i += 1
+    else
+      break
+    end
+  end
+  return i
+
+io __json_hex_val (c)
+  if c >= '0' && c <= '9'
+    return c - '0'
+  elif c >= 'a' && c <= 'f'
+    return (c - 'a') + 10
+  elif c >= 'A' && c <= 'F'
+    return (c - 'A') + 10
+  end
+  return -1
+
+io __json_parse_u4 (p, n, pos)
+  if pos + 4 > n
+    return -1
+  end
+  d0 = __json_hex_val (ptr_read_u8 p pos)
+  d1 = __json_hex_val (ptr_read_u8 p (pos + 1))
+  d2 = __json_hex_val (ptr_read_u8 p (pos + 2))
+  d3 = __json_hex_val (ptr_read_u8 p (pos + 3))
+  if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0
+    return -1
+  end
+  return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+
+# Validates a strict RFC 8259 JSON string starting at `pos` (`p[pos] == '"'`),
+# including unescaped control-char rejection (< 0x20), exact escape validation,
+# UTF-16 surrogate pair enforcement in `\uXXXX`, and strict RFC 3629 UTF-8 bytes.
+# Returns byte offset immediately after closing `"`, or -1 on any error.
+io __json_scan_string (p, n, pos)
+  if pos >= n || (ptr_read_u8 p pos) != '"'
+    return -1
+  end
+  i = pos + 1
+  while i < n
+    c = ptr_read_u8 p i
+    if c == '"'
+      return i + 1
+    end
+    if c < 32
+      return -1
+    end
+    if c == '\\'
+      i += 1
+      if i >= n
+        return -1
+      end
+      e = ptr_read_u8 p i
+      if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't'
+        i += 1
+      elif e == 'u'
+        cp = __json_parse_u4 p n (i + 1)
+        if cp < 0
+          return -1
+        end
+        i += 5
+        if cp >= 0xD800 && cp <= 0xDBFF
+          # High surrogate MUST be immediately paired with `\uDC00`..`\uDFFF`
+          if i + 6 > n
+            return -1
+          end
+          if (ptr_read_u8 p i) != '\\' || (ptr_read_u8 p (i + 1)) != 'u'
+            return -1
+          end
+          lo = __json_parse_u4 p n (i + 2)
+          if lo < 0xDC00 || lo > 0xDFFF
+            return -1
+          end
+          i += 6
+        elif cp >= 0xDC00 && cp <= 0xDFFF
+          # Lone low surrogate is invalid UTF-8 / Unicode
+          return -1
+        end
+      else
+        return -1
+      end
+    elif c < 128
+      i += 1
+    elif c < 194
+      return -1
+    elif c <= 223
+      if i + 1 >= n
+        return -1
+      end
+      b1 = ptr_read_u8 p (i + 1)
+      if (b1 & 192) != 128
+        return -1
+      end
+      i += 2
+    elif c <= 239
+      if i + 2 >= n
+        return -1
+      end
+      b1 = ptr_read_u8 p (i + 1)
+      b2 = ptr_read_u8 p (i + 2)
+      if (b2 & 192) != 128
+        return -1
+      end
+      if c == 224
+        if b1 < 160 || b1 > 191
+          return -1
+        end
+      elif c == 237
+        if b1 < 128 || b1 > 159
+          return -1
+        end
+      else
+        if (b1 & 192) != 128
+          return -1
+        end
+      end
+      i += 3
+    elif c <= 244
+      if i + 3 >= n
+        return -1
+      end
+      b1 = ptr_read_u8 p (i + 1)
+      b2 = ptr_read_u8 p (i + 2)
+      b3 = ptr_read_u8 p (i + 3)
+      if (b2 & 192) != 128 || (b3 & 192) != 128
+        return -1
+      end
+      if c == 240
+        if b1 < 144 || b1 > 191
+          return -1
+        end
+      elif c == 244
+        if b1 < 128 || b1 > 143
+          return -1
+        end
+      else
+        if (b1 & 192) != 128
+          return -1
+        end
+      end
+      i += 4
+    else
+      return -1
+    end
+  end
+  return -1
+
+# Validates a strict RFC 8259 JSON number starting at `pos`:
+#   [ '-' ] ( '0' | [1-9][0-9]* ) [ '.' [0-9]+ ] [ [eE][+-]?[0-9]+ ]
+# Returns byte offset immediately after the number, or -1 on error.
+io __json_scan_number (p, n, pos)
+  i = pos
+  if i >= n
+    return -1
+  end
+  if (ptr_read_u8 p i) == '-'
+    i += 1
+    if i >= n
+      return -1
+    end
+  end
+  c = ptr_read_u8 p i
+  if c == '0'
+    i += 1
+    if i < n
+      nx = ptr_read_u8 p i
+      if nx >= '0' && nx <= '9'
+        return -1
+      end
+    end
+  elif c >= '1' && c <= '9'
+    i += 1
+    while i < n
+      d = ptr_read_u8 p i
+      if d >= '0' && d <= '9'
+        i += 1
+      else
+        break
+      end
+    end
+  else
+    return -1
+  end
+  # Optional fraction
+  if i < n && (ptr_read_u8 p i) == '.'
+    i += 1
+    if i >= n
+      return -1
+    end
+    d = ptr_read_u8 p i
+    if d < '0' || d > '9'
+      return -1
+    end
+    i += 1
+    while i < n
+      d2 = ptr_read_u8 p i
+      if d2 >= '0' && d2 <= '9'
+        i += 1
+      else
+        break
+      end
+    end
+  end
+  # Optional exponent
+  if i < n
+    ec = ptr_read_u8 p i
+    if ec == 'e' || ec == 'E'
+      i += 1
+      if i < n
+        sc = ptr_read_u8 p i
+        if sc == '+' || sc == '-'
+          i += 1
+        end
+      end
+      if i >= n
+        return -1
+      end
+      d = ptr_read_u8 p i
+      if d < '0' || d > '9'
+        return -1
+      end
+      i += 1
+      while i < n
+        d2 = ptr_read_u8 p i
+        if d2 >= '0' && d2 <= '9'
+          i += 1
+        else
+          break
+        end
+      end
+    end
+  end
+  return i
+
+io __json_match_true (p, n, pos)
+  if pos + 4 > n
+    return 0
+  end
+  if (ptr_read_u8 p pos) == 't' && (ptr_read_u8 p (pos + 1)) == 'r' && (ptr_read_u8 p (pos + 2)) == 'u' && (ptr_read_u8 p (pos + 3)) == 'e'
+    return 1
+  end
+  return 0
+
+io __json_match_false (p, n, pos)
+  if pos + 5 > n
+    return 0
+  end
+  if (ptr_read_u8 p pos) == 'f' && (ptr_read_u8 p (pos + 1)) == 'a' && (ptr_read_u8 p (pos + 2)) == 'l' && (ptr_read_u8 p (pos + 3)) == 's' && (ptr_read_u8 p (pos + 4)) == 'e'
+    return 1
+  end
+  return 0
+
+io __json_match_null (p, n, pos)
+  if pos + 4 > n
+    return 0
+  end
+  if (ptr_read_u8 p pos) == 'n' && (ptr_read_u8 p (pos + 1)) == 'u' && (ptr_read_u8 p (pos + 2)) == 'l' && (ptr_read_u8 p (pos + 3)) == 'l'
+    return 1
+  end
+  return 0
+
+# Iterative validator with explicit container stack & strict depth cap (`JSON_MAX_DEPTH = 64`).
+# Zero recursion -> O(1) call stack across VM, JIT, AOT, ARM64, x86-64, and Wasm.
+io __json_valid_iter (p, n)
+  stk = vec_new 64
+  i = 0
+  want_val = 1
+  while 1 == 1
+    i = __json_skip_ws p n i
+    if want_val == 1
+      if i >= n
+        return 0
+      end
+      c = ptr_read_u8 p i
+      if c == '"'
+        i = __json_scan_string p n i
+        if i < 0
+          return 0
+        end
+        want_val = 0
+      elif c == '-' || (c >= '0' && c <= '9')
+        i = __json_scan_number p n i
+        if i < 0
+          return 0
+        end
+        want_val = 0
+      elif c == 't'
+        if (__json_match_true p n i) == 0
+          return 0
+        end
+        i += 4
+        want_val = 0
+      elif c == 'f'
+        if (__json_match_false p n i) == 0
+          return 0
+        end
+        i += 5
+        want_val = 0
+      elif c == 'n'
+        if (__json_match_null p n i) == 0
+          return 0
+        end
+        i += 4
+        want_val = 0
+      elif c == '['
+        if (vec_len stk) >= (JSON_MAX_DEPTH)
+          return 0
+        end
+        i = __json_skip_ws p n (i + 1)
+        if i >= n
+          return 0
+        end
+        if (ptr_read_u8 p i) == ']'
+          i += 1
+          want_val = 0
+        else
+          vec_push stk 0
+          want_val = 1
+        end
+      elif c == '{'
+        if (vec_len stk) >= (JSON_MAX_DEPTH)
+          return 0
+        end
+        i = __json_skip_ws p n (i + 1)
+        if i >= n
+          return 0
+        end
+        if (ptr_read_u8 p i) == '}'
+          i += 1
+          want_val = 0
+        else
+          if (ptr_read_u8 p i) != '"'
+            return 0
+          end
+          i = __json_scan_string p n i
+          if i < 0
+            return 0
+          end
+          i = __json_skip_ws p n i
+          if i >= n || (ptr_read_u8 p i) != ':'
+            return 0
+          end
+          i += 1
+          vec_push stk 1
+          want_val = 1
+        end
+      else
+        return 0
+      end
+    else
+      d = vec_len stk
+      if d == 0
+        if i == n
+          return 1
+        end
+        return 0
+      end
+      if i >= n
+        return 0
+      end
+      top = vec_get stk (d - 1)
+      sep = ptr_read_u8 p i
+      if top == 0
+        if sep == ']'
+          d_pop = vec_pop stk
+          i += 1
+          want_val = 0
+        elif sep == ','
+          i += 1
+          want_val = 1
+        else
+          return 0
+        end
+      else
+        if sep == '}'
+          d_pop = vec_pop stk
+          i += 1
+          want_val = 0
+        elif sep == ','
+          i = __json_skip_ws p n (i + 1)
+          if i >= n || (ptr_read_u8 p i) != '"'
+            return 0
+          end
+          i = __json_scan_string p n i
+          if i < 0
+            return 0
+          end
+          i = __json_skip_ws p n i
+          if i >= n || (ptr_read_u8 p i) != ':'
+            return 0
+          end
+          i += 1
+          want_val = 1
+        else
+          return 0
+        end
+      end
+    end
+  end
+  return 0
+
+# Public Strict RFC 8259 JSON Validator.
+# Returns 1 if `ptr[0..len]` is strictly valid RFC 8259 JSON (depth <= 64, valid UTF-8,
+# no trailing garbage), else 0.
+io json_is_valid (ptr, len)
+  if ptr == 0 || len <= 0
+    return 0
+  end
+  return __json_valid_iter ptr len
+
+# =============================================================================
+# 4. UTF-8 Codepoint Encoder & String Unescaper
+# =============================================================================
+
+io __json_push_utf8_cp (out:bytes, cp)
+  if cp <= 0x7F
+    bytes_push_u8 out cp
+  elif cp <= 0x7FF
+    bytes_push_u8 out (0xC0 | ((cp >> 6) & 0x1F))
+    bytes_push_u8 out (0x80 | (cp & 0x3F))
+  elif cp <= 0xFFFF
+    bytes_push_u8 out (0xE0 | ((cp >> 12) & 0x0F))
+    bytes_push_u8 out (0x80 | ((cp >> 6) & 0x3F))
+    bytes_push_u8 out (0x80 | (cp & 0x3F))
+  elif cp <= 0x10FFFF
+    bytes_push_u8 out (0xF0 | ((cp >> 18) & 0x07))
+    bytes_push_u8 out (0x80 | ((cp >> 12) & 0x3F))
+    bytes_push_u8 out (0x80 | ((cp >> 6) & 0x3F))
+    bytes_push_u8 out (0x80 | (cp & 0x3F))
+  else
+    return 0
+  end
+  return 1
+
+# Unescapes raw inner JSON string bytes `p[0..n]` (already validated by parser) into `out`.
+# Always clears `out` first. Handles \", \\, \/, \b, \f, \n, \r, \t, and \uXXXX (including
+# UTF-16 surrogate pairs) into UTF-8. Returns 1 on success, 0 on error.
+io __json_unescape_into (p, n, out:bytes)
+  if out == 0
+    return 0
+  end
+  bytes_clear out
+  if n <= 0
+    return 1
+  end
+  if p == 0
+    return 0
+  end
+  i = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if c != '\\'
+      bytes_push_u8 out c
+      i += 1
+    else
+      i += 1
+      if i >= n
+        return 0
+      end
+      e = ptr_read_u8 p i
+      if e == '"' || e == '\\' || e == '/'
+        bytes_push_u8 out e
+        i += 1
+      elif e == 'b'
+        bytes_push_u8 out 8
+        i += 1
+      elif e == 'f'
+        bytes_push_u8 out 12
+        i += 1
+      elif e == 'n'
+        bytes_push_u8 out 10
+        i += 1
+      elif e == 'r'
+        bytes_push_u8 out 13
+        i += 1
+      elif e == 't'
+        bytes_push_u8 out 9
+        i += 1
+      elif e == 'u'
+        cp = __json_parse_u4 p n (i + 1)
+        if cp < 0
+          return 0
+        end
+        i += 5
+        if cp >= 0xD800 && cp <= 0xDBFF
+          if i + 6 > n
+            return 0
+          end
+          if (ptr_read_u8 p i) != '\\' || (ptr_read_u8 p (i + 1)) != 'u'
+            return 0
+          end
+          lo = __json_parse_u4 p n (i + 2)
+          if lo < 0xDC00 || lo > 0xDFFF
+            return 0
+          end
+          full_cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+          __json_push_utf8_cp out full_cp
+          i += 6
+        elif cp >= 0xDC00 && cp <= 0xDFFF
+          return 0
+        else
+          __json_push_utf8_cp out cp
+        end
+      else
+        return 0
+      end
+    end
+  end
+  return 1
+
+# =============================================================================
+# 5. Zero-Copy Indexed DOM Parser (`json_parse`)
+# =============================================================================
+
+io __json_alloc_node (doc:JsonDoc, kind, roff, rlen)
+  nid = doc.node_count
+  vec_push doc.kinds kind
+  vec_push doc.raw_off roff
+  vec_push doc.raw_len rlen
+  vec_push doc.child_start -1
+  vec_push doc.child_count 0
+  vec_push doc.key_off -1
+  vec_push doc.key_len 0
+  doc.node_count = nid + 1
+  return nid
+
+# Iterative DOM parser with explicit frame stack & strict depth cap (`JSON_MAX_DEPTH = 64`).
+# Zero recursion -> O(1) call stack across VM, JIT, AOT, ARM64, x86-64, and Wasm.
+io __json_parse_iter (doc:JsonDoc)
+  p = doc.src_ptr
+  n = doc.src_len
+  f_kind = vec_new 64
+  f_nid = vec_new 64
+  f_mark = vec_new 64
+  i = doc.pos
+  want_val = 1
+  cur_nid = -1
+  pend_koff = -1
+  pend_klen = 0
+  while 1 == 1
+    i = __json_skip_ws p n i
+    if want_val == 1
+      if i >= n
+        return -1
+      end
+      c = ptr_read_u8 p i
+      if c == '"'
+        end_i = __json_scan_string p n i
+        if end_i < 0
+          return -1
+        end
+        nid = __json_alloc_node doc (JSON_STR) (i + 1) ((end_i - i) - 2)
+        if pend_koff >= 0
+          vec_set doc.key_off nid pend_koff
+          vec_set doc.key_len nid pend_klen
+          pend_koff = -1
+          pend_klen = 0
+        end
+        i = end_i
+        cur_nid = nid
+        want_val = 0
+      elif c == '-' || (c >= '0' && c <= '9')
+        end_i = __json_scan_number p n i
+        if end_i < 0
+          return -1
+        end
+        nid = __json_alloc_node doc (JSON_NUM) i (end_i - i)
+        if pend_koff >= 0
+          vec_set doc.key_off nid pend_koff
+          vec_set doc.key_len nid pend_klen
+          pend_koff = -1
+          pend_klen = 0
+        end
+        i = end_i
+        cur_nid = nid
+        want_val = 0
+      elif c == 't'
+        if (__json_match_true p n i) == 0
+          return -1
+        end
+        nid = __json_alloc_node doc (JSON_BOOL) i 4
+        if pend_koff >= 0
+          vec_set doc.key_off nid pend_koff
+          vec_set doc.key_len nid pend_klen
+          pend_koff = -1
+          pend_klen = 0
+        end
+        i += 4
+        cur_nid = nid
+        want_val = 0
+      elif c == 'f'
+        if (__json_match_false p n i) == 0
+          return -1
+        end
+        nid = __json_alloc_node doc (JSON_BOOL) i 5
+        if pend_koff >= 0
+          vec_set doc.key_off nid pend_koff
+          vec_set doc.key_len nid pend_klen
+          pend_koff = -1
+          pend_klen = 0
+        end
+        i += 5
+        cur_nid = nid
+        want_val = 0
+      elif c == 'n'
+        if (__json_match_null p n i) == 0
+          return -1
+        end
+        nid = __json_alloc_node doc (JSON_NULL) i 4
+        if pend_koff >= 0
+          vec_set doc.key_off nid pend_koff
+          vec_set doc.key_len nid pend_klen
+          pend_koff = -1
+          pend_klen = 0
+        end
+        i += 4
+        cur_nid = nid
+        want_val = 0
+      elif c == '['
+        if (vec_len f_kind) >= (JSON_MAX_DEPTH)
+          return -1
+        end
+        arr_nid = __json_alloc_node doc (JSON_ARR) i 0
+        if pend_koff >= 0
+          vec_set doc.key_off arr_nid pend_koff
+          vec_set doc.key_len arr_nid pend_klen
+          pend_koff = -1
+          pend_klen = 0
+        end
+        start_i = i
+        i = __json_skip_ws p n (i + 1)
+        if i >= n
+          return -1
+        end
+        if (ptr_read_u8 p i) == ']'
+          i += 1
+          vec_set doc.raw_len arr_nid (i - start_i)
+          cur_nid = arr_nid
+          want_val = 0
+        else
+          vec_push f_kind 0
+          vec_push f_nid arr_nid
+          vec_push f_mark (vec_len doc.scratch)
+          want_val = 1
+        end
+      elif c == '{'
+        if (vec_len f_kind) >= (JSON_MAX_DEPTH)
+          return -1
+        end
+        obj_nid = __json_alloc_node doc (JSON_OBJ) i 0
+        if pend_koff >= 0
+          vec_set doc.key_off obj_nid pend_koff
+          vec_set doc.key_len obj_nid pend_klen
+          pend_koff = -1
+          pend_klen = 0
+        end
+        start_i = i
+        i = __json_skip_ws p n (i + 1)
+        if i >= n
+          return -1
+        end
+        if (ptr_read_u8 p i) == '}'
+          i += 1
+          vec_set doc.raw_len obj_nid (i - start_i)
+          cur_nid = obj_nid
+          want_val = 0
+        else
+          if (ptr_read_u8 p i) != '"'
+            return -1
+          end
+          kend = __json_scan_string p n i
+          if kend < 0
+            return -1
+          end
+          pend_koff = i + 1
+          pend_klen = (kend - i) - 2
+          i = __json_skip_ws p n kend
+          if i >= n || (ptr_read_u8 p i) != ':'
+            return -1
+          end
+          i += 1
+          vec_push f_kind 1
+          vec_push f_nid obj_nid
+          vec_push f_mark (vec_len doc.scratch)
+          want_val = 1
+        end
+      else
+        return -1
+      end
+    else
+      d = vec_len f_kind
+      if d == 0
+        doc.pos = i
+        return cur_nid
+      end
+      if cur_nid >= 0
+        vec_push doc.scratch cur_nid
+        cur_nid = -1
+      end
+      if i >= n
+        return -1
+      end
+      top_kind = vec_get f_kind (d - 1)
+      sep = ptr_read_u8 p i
+      if top_kind == 0
+        if sep == ']'
+          end_i = i + 1
+          i = end_i
+          cnid = vec_pop f_nid
+          mark = vec_pop f_mark
+          d_pop = vec_pop f_kind
+          vec_set doc.raw_len cnid (end_i - (vec_get doc.raw_off cnid))
+          slen = vec_len doc.scratch
+          cnt = slen - mark
+          cstart = vec_len doc.children
+          for k in mark..slen
+            vec_push doc.children (vec_get doc.scratch k)
+          end
+          vec_trunc doc.scratch mark
+          vec_set doc.child_start cnid cstart
+          vec_set doc.child_count cnid cnt
+          cur_nid = cnid
+          want_val = 0
+        elif sep == ','
+          i += 1
+          want_val = 1
+        else
+          return -1
+        end
+      else
+        if sep == '}'
+          end_i = i + 1
+          i = end_i
+          cnid = vec_pop f_nid
+          mark = vec_pop f_mark
+          d_pop = vec_pop f_kind
+          vec_set doc.raw_len cnid (end_i - (vec_get doc.raw_off cnid))
+          slen = vec_len doc.scratch
+          cnt = slen - mark
+          cstart = vec_len doc.children
+          for k in mark..slen
+            vec_push doc.children (vec_get doc.scratch k)
+          end
+          vec_trunc doc.scratch mark
+          vec_set doc.child_start cnid cstart
+          vec_set doc.child_count cnid cnt
+          cur_nid = cnid
+          want_val = 0
+        elif sep == ','
+          i = __json_skip_ws p n (i + 1)
+          if i >= n || (ptr_read_u8 p i) != '"'
+            return -1
+          end
+          kend = __json_scan_string p n i
+          if kend < 0
+            return -1
+          end
+          pend_koff = i + 1
+          pend_klen = (kend - i) - 2
+          i = __json_skip_ws p n kend
+          if i >= n || (ptr_read_u8 p i) != ':'
+            return -1
+          end
+          i += 1
+          want_val = 1
+        else
+          return -1
+        end
+      end
+    end
+  end
+  return -1
+
+# Parses `ptr[0..len]` into a compact zero-copy `JsonDoc` in O(N) time.
+# Returns `0` on invalid RFC 8259 JSON, null/empty input, depth > 64, or trailing garbage.
+io json_parse (ptr, len)
+  if ptr == 0 || len <= 0
+    return 0
+  end
+  doc = alloc JsonDoc
+  doc.src_ptr = ptr
+  doc.src_len = len
+  doc.pos = 0
+  doc.root = -1
+  doc.node_count = 0
+  doc.kinds = vec_new 16
+  doc.raw_off = vec_new 16
+  doc.raw_len = vec_new 16
+  doc.child_start = vec_new 16
+  doc.child_count = vec_new 16
+  doc.key_off = vec_new 16
+  doc.key_len = vec_new 16
+  doc.children = vec_new 16
+  doc.scratch = vec_new 16
+
+  rid = __json_parse_iter doc
+  if rid < 0
+    return 0
+  end
+  end_pos = __json_skip_ws ptr len doc.pos
+  if end_pos != len
+    return 0
+  end
+  doc.root = rid
+  vec_trunc doc.scratch 0
+  return doc
+
+# =============================================================================
+# 6. Indexed DOM Query & Typed Value Accessors
+# =============================================================================
+
+io json_ok (doc:JsonDoc)
+  if doc == 0 || doc.node_count <= 0 || doc.root < 0
+    return 0
+  end
+  return 1
+
+io json_root (doc:JsonDoc)
+  if doc == 0 || doc.node_count <= 0
+    return -1
+  end
+  return doc.root
+
+io json_kind (doc:JsonDoc, nid)
+  if doc == 0 || nid < 0 || nid >= doc.node_count
+    return 0
+  end
+  return vec_get doc.kinds nid
+
+# Returns element count for `JSON_ARR` / `JSON_OBJ`, or raw byte len for scalar nodes.
+# Returns -1 on invalid `doc` or out-of-range `nid`.
+io json_len (doc:JsonDoc, nid)
+  if doc == 0 || nid < 0 || nid >= doc.node_count
+    return -1
+  end
+  k = vec_get doc.kinds nid
+  if k == (JSON_ARR) || k == (JSON_OBJ)
+    return vec_get doc.child_count nid
+  end
+  return vec_get doc.raw_len nid
+
+io json_raw_ptr (doc:JsonDoc, nid)
+  if doc == 0 || nid < 0 || nid >= doc.node_count
+    return 0
+  end
+  return doc.src_ptr + (vec_get doc.raw_off nid)
+
+io json_raw_len (doc:JsonDoc, nid)
+  if doc == 0 || nid < 0 || nid >= doc.node_count
+    return 0
+  end
+  return vec_get doc.raw_len nid
+
+# Returns O(1) child node ID at index `idx` of `JSON_ARR` node `arr_nid`, or -1.
+io json_at (doc:JsonDoc, arr_nid, idx)
+  if doc == 0 || arr_nid < 0 || arr_nid >= doc.node_count
+    return -1
+  end
+  if (vec_get doc.kinds arr_nid) != (JSON_ARR)
+    return -1
+  end
+  cnt = vec_get doc.child_count arr_nid
+  if idx < 0 || idx >= cnt
+    return -1
+  end
+  cstart = vec_get doc.child_start arr_nid
+  return vec_get doc.children (cstart + idx)
+
+# Helper: checks if raw inner JSON key `src_ptr[koff..koff+klen]` matches unescaped `key_ptr[0..key_len]`.
+io __json_key_matches (src_ptr, koff, klen, key_ptr, key_len)
+  kp = src_ptr + koff
+  has_esc = 0
+  for i in 0..klen
+    if (ptr_read_u8 kp i) == '\\'
+      has_esc = 1
+      break
+    end
+  end
+  if has_esc == 0
+    if klen != key_len
+      return 0
+    end
+    if key_len == 0
+      return 1
+    end
+    if key_ptr == 0
+      return 0
+    end
+    return mem_eq kp key_ptr key_len
+  end
+  tmp = bytes_new (klen + 4)
+  if (__json_unescape_into kp klen tmp) == 0
+    return 0
+  end
+  if (bytes_len tmp) != key_len
+    return 0
+  end
+  if key_len == 0
+    return 1
+  end
+  if key_ptr == 0
+    return 0
+  end
+  return mem_eq (bytes_ptr tmp) key_ptr key_len
+
+# Looks up member value node ID in `JSON_OBJ` node `obj_nid` matching unescaped key
+# `key_ptr[0..key_len]`. Returns `child_nid` (>= 0), or -1 if missing / not an object.
+# If duplicate keys exist, follows `serde_json` last-value-wins semantics.
+io json_get (doc:JsonDoc, obj_nid, key_ptr, key_len)
+  if doc == 0 || obj_nid < 0 || obj_nid >= doc.node_count || key_len < 0
+    return -1
+  end
+  if key_len > 0 && key_ptr == 0
+    return -1
+  end
+  if (vec_get doc.kinds obj_nid) != (JSON_OBJ)
+    return -1
+  end
+  cnt = vec_get doc.child_count obj_nid
+  if cnt <= 0
+    return -1
+  end
+  cstart = vec_get doc.child_start obj_nid
+  idx = cnt - 1
+  while idx >= 0
+    cid = vec_get doc.children (cstart + idx)
+    koff = vec_get doc.key_off cid
+    klen = vec_get doc.key_len cid
+    if (__json_key_matches doc.src_ptr koff klen key_ptr key_len) != 0
+      return cid
+    end
+    idx -= 1
+  end
+  return -1
+
+# Parses an exact signed 64-bit integer from a `JSON_NUM` node (rejects floats/exponents/overflow).
+# Returns `default_val` if `nid` is not a valid in-range integer `JSON_NUM`.
+io json_as_i64 (doc:JsonDoc, nid, default_val)
+  if doc == 0 || nid < 0 || nid >= doc.node_count
+    return default_val
+  end
+  if (vec_get doc.kinds nid) != (JSON_NUM)
+    return default_val
+  end
+  p = doc.src_ptr + (vec_get doc.raw_off nid)
+  n = vec_get doc.raw_len nid
+  if n <= 0
+    return default_val
+  end
+  i = 0
+  neg = 0
+  if (ptr_read_u8 p 0) == '-'
+    neg = 1
+    i = 1
+  end
+  if i >= n
+    return default_val
+  end
+  acc = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'
+      return default_val
+    end
+    d = c - '0'
+    if neg == 0
+      if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7)
+        return default_val
+      end
+      acc = acc * 10 + d
+    else
+      if acc > 922337203685477580
+        return default_val
+      end
+      if acc == 922337203685477580
+        if d > 8
+          return default_val
+        end
+        if d == 8 && (i + 1) == n
+          return (-9223372036854775807) - 1
+        elif d == 8
+          return default_val
+        end
+      end
+      acc = acc * 10 + d
+    end
+    i += 1
+  end
+  if neg != 0
+    return 0 - acc
+  end
+  return acc
+
+# Returns `1` for `true`, `0` for `false`, or `-1` if `nid` is not a `JSON_BOOL`.
+io json_as_bool (doc:JsonDoc, nid)
+  if doc == 0 || nid < 0 || nid >= doc.node_count
+    return -1
+  end
+  if (vec_get doc.kinds nid) != (JSON_BOOL)
+    return -1
+  end
+  p = doc.src_ptr + (vec_get doc.raw_off nid)
+  if (ptr_read_u8 p 0) == 't'
+    return 1
+  end
+  return 0
+
+# Unescapes a `JSON_STR` node into `out_bytes` (clears `out_bytes` first).
+# Handles all RFC 8259 escapes including `\n`, `\t`, `\"`, `\\`, `\uXXXX`, and UTF-16
+# surrogate pairs encoded as UTF-8. Returns 1 on success, 0 otherwise.
+io json_as_str (doc:JsonDoc, nid, out_bytes:bytes)
+  if out_bytes != 0
+    bytes_clear out_bytes
+  end
+  if doc == 0 || out_bytes == 0 || nid < 0 || nid >= doc.node_count
+    return 0
+  end
+  if (vec_get doc.kinds nid) != (JSON_STR)
+    return 0
+  end
+  p = doc.src_ptr + (vec_get doc.raw_off nid)
+  n = vec_get doc.raw_len nid
+  return __json_unescape_into p n out_bytes
+
+# =============================================================================
+# 7. RFC 8259 Escaping JSON Writer
+# =============================================================================
+
+# Appends a double-quoted, RFC 8259 escaped JSON string to `out`.
+# Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all other control chars `< 0x20`
+# as `\u00XX`. Returns 0.
+io json_write_str (out:bytes, ptr, len)
+  if out == 0
+    return 0
+  end
+  bytes_push_u8 out '"'
+  if ptr != 0 && len > 0
+    for i in 0..len
+      c = ptr_read_u8 ptr i
+      if c == '"'
+        bytes_push_u8 out '\\'
+        bytes_push_u8 out '"'
+      elif c == '\\'
+        bytes_push_u8 out '\\'
+        bytes_push_u8 out '\\'
+      elif c == 8
+        bytes_push_u8 out '\\'
+        bytes_push_u8 out 'b'
+      elif c == 12
+        bytes_push_u8 out '\\'
+        bytes_push_u8 out 'f'
+      elif c == 10
+        bytes_push_u8 out '\\'
+        bytes_push_u8 out 'n'
+      elif c == 13
+        bytes_push_u8 out '\\'
+        bytes_push_u8 out 'r'
+      elif c == 9
+        bytes_push_u8 out '\\'
+        bytes_push_u8 out 't'
+      elif c < 32
+        bytes_push_u8 out '\\'
+        bytes_push_u8 out 'u'
+        bytes_push_u8 out '0'
+        bytes_push_u8 out '0'
+        bytes_push_u8 out (const_get JSON_HEX ((c >> 4) & 15))
+        bytes_push_u8 out (const_get JSON_HEX (c & 15))
+      else
+        bytes_push_u8 out c
+      end
+    end
+  end
+  bytes_push_u8 out '"'
+  return 0
+
+io json_write_i64 (out:bytes, val)
+  if out == 0
+    return 0
+  end
+  bytes_push_i64 out val
+  return 0
+
+io json_write_bool (out:bytes, b)
+  if out == 0
+    return 0
+  end
+  if b != 0
+    bytes_push_u8 out 't'
+    bytes_push_u8 out 'r'
+    bytes_push_u8 out 'u'
+    bytes_push_u8 out 'e'
+  else
+    bytes_push_u8 out 'f'
+    bytes_push_u8 out 'a'
+    bytes_push_u8 out 'l'
+    bytes_push_u8 out 's'
+    bytes_push_u8 out 'e'
+  end
+  return 0
+
+io json_write_null (out:bytes)
+  if out == 0
+    return 0
+  end
+  bytes_push_u8 out 'n'
+  bytes_push_u8 out 'u'
+  bytes_push_u8 out 'l'
+  bytes_push_u8 out 'l'
+  return 0
+
+io json_write_kv_str (out:bytes, kp, kl, vp, vl, comma)
+  if out == 0
+    return 0
+  end
+  if comma != 0
+    bytes_push_u8 out ','
+  end
+  json_write_str out kp kl
+  bytes_push_u8 out ':'
+  json_write_str out vp vl
+  return 0
+
+io json_write_kv_i64 (out:bytes, kp, kl, val, comma)
+  if out == 0
+    return 0
+  end
+  if comma != 0
+    bytes_push_u8 out ','
+  end
+  json_write_str out kp kl
+  bytes_push_u8 out ':'
+  json_write_i64 out val
+  return 0
+
+io json_write_kv_bool (out:bytes, kp, kl, b, comma)
+  if out == 0
+    return 0
+  end
+  if comma != 0
+    bytes_push_u8 out ','
+  end
+  json_write_str out kp kl
+  bytes_push_u8 out ':'
+  json_write_bool out b
+  return 0
+
+# =============================================================================
+# 8. Native Inline Unit Tests (`>= 10` tests covering RFC 8259, DOM & Writer)
+# =============================================================================
+
+test json_primitives_valid_and_invalid
+  assert_eq (json_is_valid "null" 4) 1
+  assert_eq (json_is_valid "true" 4) 1
+  assert_eq (json_is_valid "false" 5) 1
+  assert_eq (json_is_valid " \t\r\n true \n\t " 13) 1
+  assert_eq (json_is_valid "0" 1) 1
+  assert_eq (json_is_valid "\"\"" 2) 1
+
+  # Invalid empty, whitespace-only, non-RFC8259 whitespace (\v=11, \f=12), bad literals
+  assert_eq (json_is_valid 0 4) 0
+  assert_eq (json_is_valid "" 0) 0
+  assert_eq (json_is_valid "   \t\r\n" 6) 0
+  assert_eq (json_is_valid "True" 4) 0
+  assert_eq (json_is_valid "FALSE" 5) 0
+  assert_eq (json_is_valid "nil" 3) 0
+  assert_eq (json_is_valid "tru" 3) 0
+  assert_eq (json_is_valid "truefalse" 9) 0
+  assert_eq (json_is_valid "undefined" 9) 0
+
+  # Reject \v (0x0B) and \f (0x0C) as JSON whitespace!
+  vb = bytes_new 8
+  bytes_push_u8 vb 11
+  bytes_push vb "true" 4
+  assert_eq (json_is_valid (bytes_ptr vb) (bytes_len vb)) 0
+
+  fb = bytes_new 8
+  bytes_push_u8 fb 12
+  bytes_push fb "null" 4
+  assert_eq (json_is_valid (bytes_ptr fb) (bytes_len fb)) 0
+end
+
+test json_numbers_rfc8259_edge_cases
+  # Valid RFC 8259 numbers
+  assert_eq (json_is_valid "0" 1) 1
+  assert_eq (json_is_valid "-0" 2) 1
+  assert_eq (json_is_valid "42" 2) 1
+  assert_eq (json_is_valid "-9223372036854775808" 20) 1
+  assert_eq (json_is_valid "0.0" 3) 1
+  assert_eq (json_is_valid "-0.125" 6) 1
+  assert_eq (json_is_valid "1e10" 4) 1
+  assert_eq (json_is_valid "1E+10" 5) 1
+  assert_eq (json_is_valid "1.5e-3" 6) 1
+  assert_eq (json_is_valid "-0.0e+0" 7) 1
+
+  # Invalid RFC 8259 numbers
+  assert_eq (json_is_valid "01" 2) 0
+  assert_eq (json_is_valid "-01" 3) 0
+  assert_eq (json_is_valid "00" 2) 0
+  assert_eq (json_is_valid "+1" 2) 0
+  assert_eq (json_is_valid "-" 1) 0
+  assert_eq (json_is_valid "1." 2) 0
+  assert_eq (json_is_valid ".5" 2) 0
+  assert_eq (json_is_valid "-.5" 3) 0
+  assert_eq (json_is_valid "1.e5" 4) 0
+  assert_eq (json_is_valid "1e" 2) 0
+  assert_eq (json_is_valid "1e+" 3) 0
+  assert_eq (json_is_valid "1E-" 3) 0
+  assert_eq (json_is_valid "NaN" 3) 0
+  assert_eq (json_is_valid "Infinity" 8) 0
+  assert_eq (json_is_valid "0x10" 4) 0
+end
+
+test json_strings_and_unicode_escapes
+  # Valid escapes and unicode
+  assert_eq (json_is_valid "\"hello\"" 7) 1
+  assert_eq (json_is_valid "\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\"" 27) 1
+  assert_eq (json_is_valid "\"\\u0041\\u00e9\\u20AC\"" 20) 1
+  assert_eq (json_is_valid "\"\\uD83D\\uDE00\"" 14) 1
+
+  # Invalid strings: unterminated, bad escapes, truncated \u, lone surrogates, raw control char
+  assert_eq (json_is_valid "\"unterminated" 13) 0
+  assert_eq (json_is_valid "\"\\x41\"" 6) 0
+  assert_eq (json_is_valid "\"\\a\"" 4) 0
+  assert_eq (json_is_valid "\"\\'\"" 4) 0
+  assert_eq (json_is_valid "\"\\u123\"" 7) 0
+  assert_eq (json_is_valid "\"\\u123g\"" 8) 0
+  assert_eq (json_is_valid "\"\\uD800\"" 8) 0
+  assert_eq (json_is_valid "\"\\uDC00\"" 8) 0
+  assert_eq (json_is_valid "\"\\uD83D\\u0041\"" 14) 0
+  assert_eq (json_is_valid "'single'" 8) 0
+
+  # Unescaped control char (< 0x20) inside string must reject
+  ctl = bytes_new 8
+  bytes_push_u8 ctl '"'
+  bytes_push_u8 ctl 'a'
+  bytes_push_u8 ctl 10
+  bytes_push_u8 ctl 'b'
+  bytes_push_u8 ctl '"'
+  assert_eq (json_is_valid (bytes_ptr ctl) (bytes_len ctl)) 0
+
+  ctl0 = bytes_new 8
+  bytes_push_u8 ctl0 '"'
+  bytes_push_u8 ctl0 0
+  bytes_push_u8 ctl0 '"'
+  assert_eq (json_is_valid (bytes_ptr ctl0) (bytes_len ctl0)) 0
+end
+
+test json_nested_objects_and_arrays
+  s = "{\"a\":[1,2,{\"b\":true,\"c\":null,\"d\":\"ok\"}],\"e\":{},\"f\":[]}"
+  assert_eq (json_is_valid s 54) 1
+
+  doc = json_parse s 54
+  assert_eq (json_ok doc) 1
+  r = json_root doc
+  assert_eq (json_kind doc r) (JSON_OBJ)
+  assert_eq (json_len doc r) 3
+
+  na = json_get doc r "a" 1
+  assert_eq (json_kind doc na) (JSON_ARR)
+  assert_eq (json_len doc na) 3
+  assert_eq (json_as_i64 doc (json_at doc na 0) -1) 1
+  assert_eq (json_as_i64 doc (json_at doc na 1) -1) 2
+
+  nobj = json_at doc na 2
+  assert_eq (json_kind doc nobj) (JSON_OBJ)
+  assert_eq (json_len doc nobj) 3
+  assert_eq (json_as_bool doc (json_get doc nobj "b" 1)) 1
+  assert_eq (json_kind doc (json_get doc nobj "c" 1)) (JSON_NULL)
+
+  nd = json_get doc nobj "d" 1
+  assert_eq (json_kind doc nd) (JSON_STR)
+  assert (str_eq (json_raw_ptr doc nd) (json_raw_len doc nd) "ok")
+
+  ne = json_get doc r "e" 1
+  assert_eq (json_kind doc ne) (JSON_OBJ)
+  assert_eq (json_len doc ne) 0
+  nf = json_get doc r "f" 1
+  assert_eq (json_kind doc nf) (JSON_ARR)
+  assert_eq (json_len doc nf) 0
+end
+
+test json_rejects_trailing_commas_and_garbage
+  assert_eq (json_is_valid "[1,]" 4) 0
+  assert_eq (json_is_valid "[,1]" 4) 0
+  assert_eq (json_is_valid "[1,,2]" 6) 0
+  assert_eq (json_is_valid "[1 2]" 5) 0
+  assert_eq (json_is_valid "[1,2" 4) 0
+  assert_eq (json_is_valid "{\"a\":1,}" 8) 0
+  assert_eq (json_is_valid "{a:1}" 5) 0
+  assert_eq (json_is_valid "{\"a\" 1}" 7) 0
+  assert_eq (json_is_valid "{\"a\":}" 6) 0
+  assert_eq (json_is_valid "{\"a\":1" 6) 0
+  assert_eq (json_is_valid "{} []" 5) 0
+  assert_eq (json_is_valid "123 456" 7) 0
+  assert_eq (json_is_valid "true," 5) 0
+
+  # json_parse must also return 0 on all invalid inputs
+  assert_eq (json_parse "[1,]" 4) 0
+  assert_eq (json_parse "{\"a\":1,}" 8) 0
+  assert_eq (json_parse "123 456" 7) 0
+end
+
+test json_nesting_depth_limit
+  # Exactly depth 64 -> valid
+  b64 = bytes_new 140
+  for i in 0..64
+    bytes_push_u8 b64 '['
+  end
+  bytes_push_u8 b64 '1'
+  for i in 0..64
+    bytes_push_u8 b64 ']'
+  end
+  assert_eq (json_is_valid (bytes_ptr b64) (bytes_len b64)) 1
+  d64 = json_parse (bytes_ptr b64) (bytes_len b64)
+  assert_eq (json_ok d64) 1
+
+  # Depth 65 -> cleanly rejected (no stack overflow!)
+  b65 = bytes_new 140
+  for i in 0..65
+    bytes_push_u8 b65 '['
+  end
+  bytes_push_u8 b65 '1'
+  for i in 0..65
+    bytes_push_u8 b65 ']'
+  end
+  assert_eq (json_is_valid (bytes_ptr b65) (bytes_len b65)) 0
+  assert_eq (json_parse (bytes_ptr b65) (bytes_len b65)) 0
+
+  # Depth 200 nested objects -> cleanly rejected
+  b200 = bytes_new 1200
+  for i in 0..200
+    bytes_push b200 "{\"a\":" 5
+  end
+  bytes_push_u8 b200 '0'
+  for i in 0..200
+    bytes_push_u8 b200 '}'
+  end
+  assert_eq (json_is_valid (bytes_ptr b200) (bytes_len b200)) 0
+  assert_eq (json_parse (bytes_ptr b200) (bytes_len b200)) 0
+end
+
+test json_query_get_and_at
+  s = "{\"users\":[{\"id\":101,\"active\":true,\"score\":-42},{\"id\":202,\"active\":false,\"score\":0}],\"count\":2}"
+  doc = json_parse s 94
+  assert_eq (json_ok doc) 1
+  r = json_root doc
+
+  assert_eq (json_as_i64 doc (json_get doc r "count" 5) -1) 2
+  assert_eq (json_get doc r "missing" 7) -1
+
+  users = json_get doc r "users" 5
+  assert_eq (json_kind doc users) (JSON_ARR)
+  assert_eq (json_len doc users) 2
+  assert_eq (json_at doc users -1) -1
+  assert_eq (json_at doc users 2) -1
+
+  u0 = json_at doc users 0
+  assert_eq (json_as_i64 doc (json_get doc u0 "id" 2) 0) 101
+  assert_eq (json_as_bool doc (json_get doc u0 "active" 6)) 1
+  assert_eq (json_as_i64 doc (json_get doc u0 "score" 5) 999) -42
+
+  u1 = json_at doc users 1
+  assert_eq (json_as_i64 doc (json_get doc u1 "id" 2) 0) 202
+  assert_eq (json_as_bool doc (json_get doc u1 "active" 6)) 0
+  assert_eq (json_as_i64 doc (json_get doc u1 "score" 5) 999) 0
+
+  # Wrong-kind query safety
+  assert_eq (json_at doc r 0) -1
+  assert_eq (json_get doc users "id" 2) -1
+  assert_eq (json_as_bool doc (json_get doc u0 "id" 2)) -1
+  assert_eq (json_as_i64 doc (json_get doc u0 "active" 6) -77) -77
+end
+
+test json_unescape_string_roundtrip
+  # Test \n, \t, \r, \b, \f, \", \\, \/, \u0041 ('A'), \u00e9 (UTF-8 C3 A9),
+  # \u20AC (UTF-8 E2 82 AC), and surrogate pair \uD83D\uDE00 (UTF-8 F0 9F 98 80)
+  j = "\"hi\\n\\t\\\"\\\\\\/\\u0041\\u00e9\\u20AC\\uD83D\\uDE00\""
+  doc = json_parse j 44
+  assert_eq (json_ok doc) 1
+  out = bytes_new 64
+  assert_eq (json_as_str doc (json_root doc) out) 1
+
+  # Expected bytes: "hi" + \n + \t + " + \ + / + 'A' + C3 A9 + E2 82 AC + F0 9F 98 80 = 17 bytes
+  assert_eq (bytes_len out) 17
+  assert_eq out[0] 'h'
+  assert_eq out[1] 'i'
+  assert_eq out[2] 10
+  assert_eq out[3] 9
+  assert_eq out[4] '"'
+  assert_eq out[5] '\\'
+  assert_eq out[6] '/'
+  assert_eq out[7] 'A'
+  assert_eq out[8] 0xC3
+  assert_eq out[9] 0xA9
+  assert_eq out[10] 0xE2
+  assert_eq out[11] 0x82
+  assert_eq out[12] 0xAC
+  assert_eq out[13] 0xF0
+  assert_eq out[14] 0x9F
+  assert_eq out[15] 0x98
+  assert_eq out[16] 0x80
+end
+
+test json_writer_escaping_and_roundtrip
+  # Build a tricky string containing quotes, backslash, newline, tab, CR, BS, FF, and NUL (0x00) + 0x1F
+  tricky = bytes_new 32
+  bytes_push tricky "a\"b\\c\n\t\r" 8
+  bytes_push_u8 tricky 8
+  bytes_push_u8 tricky 12
+  bytes_push_u8 tricky 0
+  bytes_push_u8 tricky 31
+
+  out = bytes_new 256
+  bytes_push_u8 out '{'
+  json_write_kv_str out "msg" 3 (bytes_ptr tricky) (bytes_len tricky) 0
+  json_write_kv_i64 out "num" 3 -9876543210 1
+  json_write_kv_bool out "ok" 2 1 1
+  json_write_kv_bool out "err" 3 0 1
+  bytes_push_u8 out ','
+  json_write_str out "nil" 3
+  bytes_push_u8 out ':'
+  json_write_null out
+  bytes_push_u8 out '}'
+
+  assert_eq (json_is_valid (bytes_ptr out) (bytes_len out)) 1
+
+  doc = json_parse (bytes_ptr out) (bytes_len out)
+  assert_eq (json_ok doc) 1
+  r = json_root doc
+  assert_eq (json_len doc r) 5
+
+  decoded = bytes_new 64
+  assert_eq (json_as_str doc (json_get doc r "msg" 3) decoded) 1
+  assert_eq (bytes_len decoded) (bytes_len tricky)
+  assert_eq (mem_eq (bytes_ptr decoded) (bytes_ptr tricky) (bytes_len tricky)) 1
+
+  assert_eq (json_as_i64 doc (json_get doc r "num" 3) 0) -9876543210
+  assert_eq (json_as_bool doc (json_get doc r "ok" 2)) 1
+  assert_eq (json_as_bool doc (json_get doc r "err" 3)) 0
+  assert_eq (json_kind doc (json_get doc r "nil" 3)) (JSON_NULL)
+end
+
+test json_live_inspect_payload_parsing
+  # Exact `std/live.ultra` `live_inspect` JSON wire format
+  payload = "{\"epoch\":2,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"history\":2,\"regs\":{\"msgs\":250,\"conns\":7,\"temp\":-15,\"retries\":3}}"
+  assert_eq (json_is_valid payload 150) 1
+
+  doc = json_parse payload 150
+  assert_eq (json_ok doc) 1
+  r = json_root doc
+  assert_eq (json_kind doc r) (JSON_OBJ)
+  assert_eq (json_len doc r) 4
+
+  assert_eq (json_as_i64 doc (json_get doc r "epoch" 5) -1) 2
+  assert_eq (json_as_i64 doc (json_get doc r "history" 7) -1) 2
+
+  nhash = json_get doc r "hash" 4
+  assert_eq (json_kind doc nhash) (JSON_STR)
+  assert_eq (json_len doc nhash) 64
+  hbuf = bytes_new 64
+  assert_eq (json_as_str doc nhash hbuf) 1
+  assert (str_eq (bytes_ptr hbuf) (bytes_len hbuf) "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+  regs = json_get doc r "regs" 4
+  assert_eq (json_kind doc regs) (JSON_OBJ)
+  assert_eq (json_len doc regs) 4
+  assert_eq (json_as_i64 doc (json_get doc regs "msgs" 4) -1) 250
+  assert_eq (json_as_i64 doc (json_get doc regs "conns" 5) -1) 7
+  assert_eq (json_as_i64 doc (json_get doc regs "temp" 4) 0) -15
+  assert_eq (json_as_i64 doc (json_get doc regs "retries" 7) -1) 3
+end
+
+test json_escaped_object_keys_and_edge_values
+  # Escaped key (`a"b`, `\u006b` -> `k`), empty key `""`, i64::MIN and i64::MAX, float fallback
+  s = "{\"a\\\"b\":11,\"\\u006b\":22,\"\":33,\"min\":-9223372036854775808,\"max\":9223372036854775807,\"flt\":3.14}"
+  doc = json_parse s 93
+  assert_eq (json_ok doc) 1
+  r = json_root doc
+  assert_eq (json_len doc r) 6
+
+  assert_eq (json_as_i64 doc (json_get doc r "a\"b" 3) -1) 11
+  assert_eq (json_as_i64 doc (json_get doc r "k" 1) -1) 22
+  assert_eq (json_as_i64 doc (json_get doc r "" 0) -1) 33
+  assert_eq (json_as_i64 doc (json_get doc r "min" 3) 0) ((-9223372036854775807) - 1)
+  assert_eq (json_as_i64 doc (json_get doc r "max" 3) 0) 9223372036854775807
+  # Float cannot be exact i64 -> returns default_val, raw slice still accessible zero-copy!
+  nflt = json_get doc r "flt" 3
+  assert_eq (json_kind doc nflt) (JSON_NUM)
+  assert_eq (json_as_i64 doc nflt -99) -99
+  assert (str_eq (json_raw_ptr doc nflt) (json_raw_len doc nflt) "3.14")
+end
