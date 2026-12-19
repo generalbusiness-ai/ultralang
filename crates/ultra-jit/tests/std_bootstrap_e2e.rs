@@ -2374,10 +2374,17 @@ fn std_ultra_native_x86_64_cross_compile_e2e() {
     let b3_s2 = tmp.join(format!("ultrac_x64_e2e_b3_s2_{pid}"));
     let b3_s3 = tmp.join(format!("ultrac_x64_e2e_b3_s3_{pid}"));
     let b3_arm = tmp.join(format!("ultrac_x64_e2e_b3_arm_{pid}"));
+    let wc_s2 = tmp.join(format!("ultrac_x64_e2e_wc_s2_{pid}"));
+    let wc_s3 = tmp.join(format!("ultrac_x64_e2e_wc_s3_{pid}"));
+    let uc_s2 = tmp.join(format!("ultrac_x64_e2e_uc_s2_{pid}"));
+    let uc_s3 = tmp.join(format!("ultrac_x64_e2e_uc_s3_{pid}"));
     let val_src = tmp.join(format!("ultrac_x64_e2e_val_{pid}.ultra"));
     let pulled_x64 = tmp.join(format!("ultrac_x64_e2e_pulled_x64_{pid}.ultra"));
     let pulled_arm = tmp.join(format!("ultrac_x64_e2e_pulled_arm_{pid}.ultra"));
+    let pulled_uc_x64 = tmp.join(format!("ultrac_x64_e2e_pulled_uc_x64_{pid}.ultra"));
+    let pulled_uc_arm = tmp.join(format!("ultrac_x64_e2e_pulled_uc_arm_{pid}.ultra"));
     let tampered = tmp.join(format!("ultrac_x64_e2e_tampered_{pid}"));
+    let ultrawc_dir = ultrac_dir.parent().unwrap().join("ultrawc");
 
     // Stage 1 -> Stage 2 -> Stage 3 native ARM64 self-hosted compiler (PATH="")
     let schema_src =
@@ -2475,8 +2482,13 @@ end
     )
     .expect("write blake3 source");
 
-    // Cross-compile both programs using BOTH `ultrac_native_s2` AND `ultrac_native_s3` with `PATH=""`!
-    for (src, o2, o3) in [(&fib_src, &fib_s2, &fib_s3), (&b3_src, &b3_s2, &b3_s3)] {
+    // Cross-compile fib(20), std/blake3, examples/ultrawc, AND examples/ultrac ITSELF using BOTH `nat_s2` AND `nat_s3` with `PATH=""`!
+    for (src, o2, o3) in [
+        (&fib_src, &fib_s2, &fib_s3),
+        (&b3_src, &b3_s2, &b3_s3),
+        (&ultrawc_dir, &wc_s2, &wc_s3),
+        (&ultrac_dir, &uc_s2, &uc_s3),
+    ] {
         for (compiler, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
             let p = Command::new(compiler)
                 .env("PATH", "")
@@ -2503,16 +2515,22 @@ end
         }
     }
 
-    // Verify S2 == S3 BIT-FOR-BIT determinism on BOTH Linux x86-64 ELF64 executables!
+    // Verify S2 == S3 BIT-FOR-BIT determinism on ALL FOUR Linux x86-64 ELF64 executables!
     let fib_b2 = std::fs::read(&fib_s2).expect("read fib_s2");
     let fib_b3 = std::fs::read(&fib_s3).expect("read fib_s3");
     let b3_b2 = std::fs::read(&b3_s2).expect("read b3_s2");
     let b3_b3 = std::fs::read(&b3_s3).expect("read b3_s3");
+    let wc_b2 = std::fs::read(&wc_s2).expect("read wc_s2");
+    let wc_b3 = std::fs::read(&wc_s3).expect("read wc_s3");
+    let uc_b2 = std::fs::read(&uc_s2).expect("read uc_s2");
+    let uc_b3 = std::fs::read(&uc_s3).expect("read uc_s3");
     assert_eq!(fib_b2, fib_b3, "x86-64 fib(20) S2 != S3");
     assert_eq!(b3_b2, b3_b3, "x86-64 std/blake3 S2 != S3");
+    assert_eq!(wc_b2, wc_b3, "x86-64 examples/ultrawc S2 != S3");
+    assert_eq!(uc_b2, uc_b3, "x86-64 examples/ultrac S2 != S3");
 
     // Verify `file` confirms static Linux x86-64 ELF64!
-    for bin_p in [&fib_s3, &b3_s3] {
+    for bin_p in [&fib_s3, &b3_s3, &wc_s3, &uc_s3] {
         let pf = Command::new("file")
             .arg(bin_p)
             .output()
@@ -2531,9 +2549,11 @@ end
     std::fs::write(
         &val_src,
         format!(
-            "use std/x86_64\nio main ()\n  a = file_read \"{}\"\n  b = file_read \"{}\"\n  assert_eq (elf_validate_x86_64 (bytes_ptr a) (bytes_len a)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr b) (bytes_len b)) 1\n  return 0\nend\n",
+            "use std/x86_64\nio main ()\n  a = file_read \"{}\"\n  b = file_read \"{}\"\n  c = file_read \"{}\"\n  d = file_read \"{}\"\n  assert_eq (elf_validate_x86_64 (bytes_ptr a) (bytes_len a)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr b) (bytes_len b)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr c) (bytes_len c)) 1\n  assert_eq (elf_validate_x86_64 (bytes_ptr d) (bytes_len d)) 1\n  return 0\nend\n",
             fib_s3.display(),
-            b3_s3.display()
+            b3_s3.display(),
+            wc_s3.display(),
+            uc_s3.display()
         ),
     )
     .expect("write validator probe");
@@ -2554,18 +2574,33 @@ end
         String::from_utf8_lossy(&p_val.stderr)
     );
 
-    // Disassemble ENTIRE `.text` section of BOTH binaries via `llvm-mc --disassemble --triple=x86_64-unknown-linux-gnu`!
+    // Disassemble ENTIRE `.text` section of ALL FOUR binaries via `llvm-mc --disassemble --triple=x86_64-unknown-linux-gnu`!
     if let Some(llvm_mc) = find_llvm_mc() {
+        let sha256_k0 = 0x428a_2f98u32.to_le_bytes();
         let fib_ro = fib_b3
-            .windows(8)
-            .position(|w| w == b"fib(20)=")
-            .expect("find fib(20)= in rodata");
+            .windows(4)
+            .position(|w| w == sha256_k0)
+            .expect("find SHA256_K[0] in fib20 rodata");
         let b3_iv0 = 1779033703u64.to_le_bytes();
         let b3_ro = b3_b3
             .windows(8)
             .position(|w| w == b3_iv0)
-            .expect("find BLAKE3_IV[0] in rodata");
-        for (label, buf, ro_off) in [("fib20", &fib_b3, fib_ro), ("blake3", &b3_b3, b3_ro)] {
+            .expect("find BLAKE3_IV[0] in blake3 rodata");
+        let wc_ro = wc_b3
+            .windows(4)
+            .position(|w| w == sha256_k0)
+            .expect("find SHA256_K[0] in ultrawc rodata")
+            - 6144;
+        let uc_ro = uc_b3
+            .windows(8)
+            .position(|w| w == b3_iv0)
+            .expect("find BLAKE3_IV[0] in ultrac rodata");
+        for (label, buf, ro_off) in [
+            ("fib20", &fib_b3, fib_ro),
+            ("blake3", &b3_b3, b3_ro),
+            ("ultrawc", &wc_b3, wc_ro),
+            ("ultrac", &uc_b3, uc_ro),
+        ] {
             let text = &buf[0x100..ro_off];
             assert!(!text.is_empty() && (text.len() & 15) == 0);
             let hex_in: String = text
@@ -2633,6 +2668,32 @@ end
         std::fs::read(&pulled_arm).unwrap(),
         "x86-64 ELF64 pulled source diverged from ARM64 Mach-O pulled source"
     );
+    let p_pux = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "pull",
+            uc_s3.to_str().unwrap(),
+            "-o",
+            pulled_uc_x64.to_str().unwrap(),
+        ])
+        .output()
+        .expect("pull ultrac x86_64");
+    let p_pua = Command::new(&nat_s3)
+        .env("PATH", "")
+        .args([
+            "pull",
+            nat_s3.to_str().unwrap(),
+            "-o",
+            pulled_uc_arm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("pull ultrac arm64");
+    assert!(p_pux.status.success() && p_pua.status.success());
+    assert_eq!(
+        std::fs::read(&pulled_uc_x64).unwrap(),
+        std::fs::read(&pulled_uc_arm).unwrap(),
+        "x86-64 ELF64 ultrac pulled source diverged from ARM64 Mach-O ultrac pulled source"
+    );
 
     let mut tamp_bytes = b3_b3.clone();
     let upul_pos = tamp_bytes
@@ -2663,9 +2724,15 @@ end
         &b3_s2,
         &b3_s3,
         &b3_arm,
+        &wc_s2,
+        &wc_s3,
+        &uc_s2,
+        &uc_s3,
         &val_src,
         &pulled_x64,
         &pulled_arm,
+        &pulled_uc_x64,
+        &pulled_uc_arm,
         &tampered,
     ] {
         let _ = std::fs::remove_file(p);
