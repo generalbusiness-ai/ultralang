@@ -3,7 +3,7 @@ use ultra_jit::aot::build_aot_executable;
 
 const MACHO_STD_SRC: &str = include_str!("../../../std/macho.ultra");
 
-#[cfg(unix)]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn make_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = std::fs::metadata(path)

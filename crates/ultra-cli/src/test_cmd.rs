@@ -1,5 +1,9 @@
 use std::env;
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
+#[cfg(not(unix))]
+use std::fs;
+#[cfg(unix)]
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};

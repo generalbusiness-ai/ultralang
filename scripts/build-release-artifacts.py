@@ -455,9 +455,11 @@ def package_platform_archive(
         contents.append(f"bin/ultrac-c99{bin_suffix}")
 
     if std_dir.is_dir():
-        for f in sorted(std_dir.glob("*.ultra")):
-            files.append((f, f"std/{f.name}", False))
-        contents.append(f"std/ ({len(list(std_dir.glob('*.ultra')))} modules)")
+        std_files = sorted(std_dir.rglob("*.ultra"))
+        for f in std_files:
+            rel = f.relative_to(std_dir).as_posix()
+            files.append((f, f"std/{rel}", False))
+        contents.append(f"std/ ({len(std_files)} modules)")
 
     for doc_name in ("LICENSE", "README.md"):
         doc_path = REPO_ROOT / doc_name

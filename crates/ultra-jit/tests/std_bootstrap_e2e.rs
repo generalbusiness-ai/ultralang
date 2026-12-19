@@ -2769,6 +2769,7 @@ end
 }
 
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn ultrac_native_wasm_and_live_four_pillar_e2e() {
     use std::path::PathBuf;
@@ -3173,6 +3174,7 @@ console.log("BUN_WASM_E2E_OK");
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn ultrac_v061_wasm_self_hosting_and_x64_regalloc_e2e() {
     use std::path::PathBuf;
@@ -3324,6 +3326,7 @@ console.log("V061_WASM_E2E_OK");
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn ultrac_v062_wasm_in_wasm_fixed_point_and_4target_e2e() {
     use std::os::unix::fs::PermissionsExt;
@@ -3473,6 +3476,7 @@ console.log("V062_WASM_FIXED_POINT_OK");
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn ultrac_v063_wasi_cli_self_compile_and_5target_e2e() {
     use std::io::Write;

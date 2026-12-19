@@ -41,7 +41,7 @@ pub extern "C" fn ultra_mem_eq(a: i64, b: i64, len: i64) -> i64 {
     i64::from(sa == sb)
 }
 
-/// Native intrinsic: SIMD substring search via `libc::memmem`; returns byte offset or `-1`.
+/// Native intrinsic: SIMD substring search via `libc::memmem` on Unix; returns byte offset or `-1`.
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_find(hay: i64, hlen: i64, needle: i64, nlen: i64) -> i64 {
     if nlen <= 0 {
@@ -50,19 +50,31 @@ pub extern "C" fn ultra_mem_find(hay: i64, hlen: i64, needle: i64, nlen: i64) ->
     if hlen < nlen || hay == 0 || needle == 0 {
         return -1;
     }
-    // SAFETY: Caller passes valid haystack/needle pointers and byte lengths.
-    let found = unsafe {
-        libc::memmem(
-            hay as *const libc::c_void,
-            hlen as usize,
-            needle as *const libc::c_void,
-            nlen as usize,
-        )
-    };
-    if found.is_null() {
-        -1
-    } else {
-        (found as usize - hay as usize) as i64
+    #[cfg(unix)]
+    {
+        // SAFETY: Caller passes valid haystack/needle pointers and byte lengths.
+        let found = unsafe {
+            libc::memmem(
+                hay as *const libc::c_void,
+                hlen as usize,
+                needle as *const libc::c_void,
+                nlen as usize,
+            )
+        };
+        if found.is_null() {
+            -1
+        } else {
+            (found as usize - hay as usize) as i64
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: Caller passes valid haystack/needle pointers and byte lengths.
+        let h = unsafe { std::slice::from_raw_parts(hay as *const u8, hlen as usize) };
+        let n = unsafe { std::slice::from_raw_parts(needle as *const u8, nlen as usize) };
+        h.windows(n.len())
+            .position(|w| w == n)
+            .map_or(-1, |idx| idx as i64)
     }
 }
 
@@ -758,6 +770,7 @@ pub extern "C" fn ultra_mem_sha256(ptr: i64, len: i64) -> i64 {
     alloc_bytes_handle(out, false)
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct ZStream {
     next_in: *const u8,
@@ -776,15 +789,24 @@ struct ZStream {
     reserved: libc::c_ulong,
 }
 
+#[cfg(unix)]
 const Z_OK: libc::c_int = 0;
+#[cfg(unix)]
 const Z_STREAM_END: libc::c_int = 1;
+#[cfg(unix)]
 const Z_BUF_ERROR: libc::c_int = -5;
+#[cfg(unix)]
 const Z_NO_FLUSH: libc::c_int = 0;
+#[cfg(unix)]
 const Z_FINISH: libc::c_int = 4;
+#[cfg(unix)]
 const Z_DEFLATED: libc::c_int = 8;
+#[cfg(unix)]
 const Z_DEFAULT_STRATEGY: libc::c_int = 0;
+#[cfg(unix)]
 const Z_DEFAULT_COMPRESSION: libc::c_int = -1;
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 #[link(name = "z")]
 unsafe extern "C" {
@@ -815,6 +837,7 @@ unsafe extern "C" {
 
 /// Native intrinsic: portable compression (mode & 0xF: 0=raw DEFLATE, 1=zlib, 2=gzip;
 /// (mode >> 4) & 0xF: level 0=default, 1..=9), returning a frame-reclaimed `bytes` handle or `0`.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_compress(ptr: i64, len: i64, mode: i64) -> i64 {
     if len < 0 || (len > 0 && ptr == 0) || (mode & !0xFF) != 0 {
@@ -908,8 +931,14 @@ pub extern "C" fn ultra_mem_compress(ptr: i64, len: i64, mode: i64) -> i64 {
     alloc_bytes_handle(out, false)
 }
 
+#[cfg(not(unix))]
+pub extern "C" fn ultra_mem_compress(_ptr: i64, _len: i64, _mode: i64) -> i64 {
+    0
+}
+
 /// Native intrinsic: portable decompression (mode & 0xF: 0=raw DEFLATE, 1=zlib, 2=gzip),
 /// returning a frame-reclaimed `bytes` handle or `0` on corrupt/truncated input.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_decompress(ptr: i64, len: i64, mode: i64) -> i64 {
     if ptr == 0 || len <= 0 || (mode & !0xFF) != 0 {
@@ -1001,6 +1030,11 @@ pub extern "C" fn ultra_mem_decompress(ptr: i64, len: i64, mode: i64) -> i64 {
     alloc_bytes_handle(out, false)
 }
 
+#[cfg(not(unix))]
+pub extern "C" fn ultra_mem_decompress(_ptr: i64, _len: i64, _mode: i64) -> i64 {
+    0
+}
+
 /// Native intrinsic: safe overlapping memory copy (`memmove`).
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_copy(dst: i64, src: i64, len: i64) -> i64 {
@@ -1042,6 +1076,7 @@ const REGEX_HANDLE_TAG: u64 = 0x5552_0000_0000_0000;
 const HANDLE_MASK: u64 = 0xFFFF_0000_0000_0000;
 const INDEX_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
+#[cfg(unix)]
 #[repr(C)]
 struct PosixRegexBuf([u64; 16]);
 
@@ -1052,13 +1087,14 @@ struct PosixRegMatch {
     rm_eo: i64,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[repr(C)]
 struct PosixRegMatch {
     rm_so: i32,
     rm_eo: i32,
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 unsafe extern "C" {
     fn regcomp(preg: *mut PosixRegexBuf, pattern: *const libc::c_char, cflags: libc::c_int) -> libc::c_int;
@@ -1097,6 +1133,7 @@ struct CompiledRegex {
 }
 
 enum CompiledRegexKind {
+    #[cfg(unix)]
     Posix(Box<PosixRegexBuf>),
     Literal(Vec<u8>),
     LiteralIcase(Vec<u8>),
@@ -1107,6 +1144,7 @@ enum CompiledRegexKind {
 impl Drop for CompiledRegex {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let CompiledRegexKind::Posix(ref mut inner) = self.kind {
             unsafe { regfree(&mut **inner) };
         }
@@ -2227,11 +2265,21 @@ pub extern "C" fn ultra_io_write(fd: i64, ptr: i64, len: i64) -> i64 {
     let total = len as usize;
     let mut off = 0usize;
     while off < total {
+        #[cfg(unix)]
         let n = unsafe {
             libc::write(
                 fd as libc::c_int,
                 (ptr as usize + off) as *const libc::c_void,
                 total - off,
+            )
+        };
+        #[cfg(not(unix))]
+        let n = unsafe {
+            let chunk = (total - off).min(libc::c_uint::MAX as usize) as libc::c_uint;
+            libc::write(
+                fd as libc::c_int,
+                (ptr as usize + off) as *const libc::c_void,
+                chunk,
             )
         };
         if n < 0 {
@@ -2257,14 +2305,33 @@ pub extern "C" fn ultra_io_read(fd: i64, ptr: i64, cap: i64) -> i64 {
         return -1;
     }
     loop {
+        #[cfg(unix)]
         let n = unsafe { libc::read(fd as libc::c_int, ptr as *mut libc::c_void, cap as usize) };
+        #[cfg(not(unix))]
+        let n = unsafe {
+            let chunk = (cap as usize).min(libc::c_uint::MAX as usize) as libc::c_uint;
+            libc::read(fd as libc::c_int, ptr as *mut libc::c_void, chunk)
+        };
         if n < 0 {
-            let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if raw == libc::EINTR {
-                continue;
+            #[cfg(unix)]
+            {
+                let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if raw == libc::EINTR {
+                    continue;
+                }
+                if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                    return -2;
+                }
             }
-            if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
-                return -2;
+            #[cfg(not(unix))]
+            {
+                let kind = std::io::Error::last_os_error().kind();
+                if kind == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if kind == std::io::ErrorKind::WouldBlock {
+                    return -2;
+                }
             }
             return -1;
         }
@@ -2277,11 +2344,20 @@ pub extern "C" fn ultra_io_read_all(fd: i64) -> i64 {
     let mut data: Vec<u8> = Vec::with_capacity(65536);
     let mut chunk = [0u8; 65536];
     loop {
+        #[cfg(unix)]
         let n = unsafe {
             libc::read(
                 fd as libc::c_int,
                 chunk.as_mut_ptr() as *mut libc::c_void,
                 chunk.len(),
+            )
+        };
+        #[cfg(not(unix))]
+        let n = unsafe {
+            libc::read(
+                fd as libc::c_int,
+                chunk.as_mut_ptr() as *mut libc::c_void,
+                chunk.len() as libc::c_uint,
             )
         };
         if n < 0 {
@@ -2307,6 +2383,7 @@ pub extern "C" fn ultra_io_close(fd: i64) -> i64 {
     if rc == 0 { 0 } else { -1 }
 }
 
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_io_set_nonblock(fd: i64, flag: i64) -> i64 {
     if fd < 0 || fd > i32::MAX as i64 {
@@ -2325,6 +2402,12 @@ pub extern "C" fn ultra_io_set_nonblock(fd: i64, flag: i64) -> i64 {
     if rc == 0 { 0 } else { -1 }
 }
 
+#[cfg(not(unix))]
+pub extern "C" fn ultra_io_set_nonblock(_fd: i64, _flag: i64) -> i64 {
+    -1
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_io_poll(fds_h: i64, ready_h: i64, timeout_ms: i64) -> i64 {
     let (Some(fds_idx), Some(ready_idx)) = (
@@ -2436,6 +2519,12 @@ pub extern "C" fn ultra_io_poll(fds_h: i64, ready_h: i64, timeout_ms: i64) -> i6
     pushed
 }
 
+#[cfg(not(unix))]
+pub extern "C" fn ultra_io_poll(_fds_h: i64, _ready_h: i64, _timeout_ms: i64) -> i64 {
+    -1
+}
+
+#[cfg(unix)]
 pub extern "C" fn ultra_tcp_listen(port: i64) -> i64 {
     if !(0..=65535).contains(&port) {
         return -1;
@@ -2447,6 +2536,12 @@ pub extern "C" fn ultra_tcp_listen(port: i64) -> i64 {
     std::os::fd::IntoRawFd::into_raw_fd(listener) as i64
 }
 
+#[cfg(not(unix))]
+pub extern "C" fn ultra_tcp_listen(_port: i64) -> i64 {
+    -1
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_tcp_port(fd: i64) -> i64 {
     if fd < 0 || fd > i32::MAX as i64 {
@@ -2468,6 +2563,12 @@ pub extern "C" fn ultra_tcp_port(fd: i64) -> i64 {
     if port == 0 { -1 } else { port as i64 }
 }
 
+#[cfg(not(unix))]
+pub extern "C" fn ultra_tcp_port(_fd: i64) -> i64 {
+    -1
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_tcp_accept(fd: i64) -> i64 {
     if fd < 0 || fd > i32::MAX as i64 {
@@ -2505,6 +2606,12 @@ pub extern "C" fn ultra_tcp_accept(fd: i64) -> i64 {
     }
 }
 
+#[cfg(not(unix))]
+pub extern "C" fn ultra_tcp_accept(_fd: i64) -> i64 {
+    -1
+}
+
+#[cfg(unix)]
 pub extern "C" fn ultra_tcp_connect(host_ptr: i64, host_len: i64, port: i64) -> i64 {
     if host_ptr == 0 || host_len <= 0 || !(1..=65535).contains(&port) {
         return -1;
@@ -2518,6 +2625,11 @@ pub extern "C" fn ultra_tcp_connect(host_ptr: i64, host_len: i64, port: i64) -> 
     };
     let _ = stream.set_nodelay(true);
     std::os::fd::IntoRawFd::into_raw_fd(stream) as i64
+}
+
+#[cfg(not(unix))]
+pub extern "C" fn ultra_tcp_connect(_host_ptr: i64, _host_len: i64, _port: i64) -> i64 {
+    -1
 }
 
 #[allow(unsafe_code)]
@@ -2729,15 +2841,18 @@ pub extern "C" fn ultra_env_get(name_ptr: i64, name_len: i64) -> i64 {
     alloc_bytes_handle(data, false)
 }
 
-/// Portable POSIX subprocess execution via `/bin/sh -c <cmd>`.
+/// Portable subprocess execution via `/bin/sh -c <cmd>` on Unix (`cmd /C <cmd>` on Windows).
 /// When `out_buf != 0`, captures child stdout via pipe and appends into `out_buf` (`bytes` handle),
 /// leaving stderr inherited. When `out_buf == 0`, inherits parent stdout & stderr directly.
 /// Returns exact child exit code (`0..=255`, `128 + sig` if killed by signal, or `-1` on spawn error).
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_proc_exec(cmd_ptr: i64, cmd_len: i64, out_buf: i64) -> i64 {
-    use std::ffi::OsStr;
     use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
 
@@ -2759,12 +2874,25 @@ pub extern "C" fn ultra_proc_exec(cmd_ptr: i64, cmd_len: i64, out_buf: i64) -> i
 
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    let cmd_os = OsStr::from_bytes(slice);
+
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(OsStr::from_bytes(slice));
+        c
+    };
+    #[cfg(not(unix))]
+    let mut cmd = {
+        let Ok(cmd_str) = std::str::from_utf8(slice) else {
+            return -1;
+        };
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(cmd_str);
+        c
+    };
 
     let status = if let Some(idx) = out_idx {
-        let mut child = match Command::new("/bin/sh")
-            .arg("-c")
-            .arg(cmd_os)
+        let mut child = match cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -2791,9 +2919,7 @@ pub extern "C" fn ultra_proc_exec(cmd_ptr: i64, cmd_len: i64, out_buf: i64) -> i
         }
         st
     } else {
-        match Command::new("/bin/sh")
-            .arg("-c")
-            .arg(cmd_os)
+        match cmd
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
@@ -2805,9 +2931,11 @@ pub extern "C" fn ultra_proc_exec(cmd_ptr: i64, cmd_len: i64, out_buf: i64) -> i
 
     if let Some(code) = status.code() {
         code as i64
-    } else if let Some(sig) = status.signal() {
-        (128 + sig) as i64
     } else {
+        #[cfg(unix)]
+        if let Some(sig) = status.signal() {
+            return (128 + sig) as i64;
+        }
         -1
     }
 }
@@ -2837,29 +2965,36 @@ pub extern "C" fn ultra_re_compile(pat_ptr: i64, pat_len: i64, flags: i64) -> i6
     let kind = if let Some(k) = fast {
         k
     } else {
-        let mut cpat = Vec::with_capacity(slice.len() + 1);
-        cpat.extend_from_slice(slice);
-        cpat.push(0);
-        #[cfg(target_os = "macos")]
-        let (f_ere, f_icase, f_nl) = (1i32, 2i32, 8i32);
-        #[cfg(not(target_os = "macos"))]
-        let (f_ere, f_icase, f_nl) = (1i32, 2i32, 4i32);
-        let mut cflags: libc::c_int = 0;
-        if is_ere {
-            cflags |= f_ere;
+        #[cfg(unix)]
+        {
+            let mut cpat = Vec::with_capacity(slice.len() + 1);
+            cpat.extend_from_slice(slice);
+            cpat.push(0);
+            #[cfg(target_os = "macos")]
+            let (f_ere, f_icase, f_nl) = (1i32, 2i32, 8i32);
+            #[cfg(not(target_os = "macos"))]
+            let (f_ere, f_icase, f_nl) = (1i32, 2i32, 4i32);
+            let mut cflags: libc::c_int = 0;
+            if is_ere {
+                cflags |= f_ere;
+            }
+            if is_icase {
+                cflags |= f_icase;
+            }
+            if (flags & 4) != 0 {
+                cflags |= f_nl;
+            }
+            let mut inner = Box::new(PosixRegexBuf([0u64; 16]));
+            let rc = unsafe { regcomp(&mut *inner, cpat.as_ptr() as *const libc::c_char, cflags) };
+            if rc != 0 {
+                return 0;
+            }
+            CompiledRegexKind::Posix(inner)
         }
-        if is_icase {
-            cflags |= f_icase;
-        }
-        if (flags & 4) != 0 {
-            cflags |= f_nl;
-        }
-        let mut inner = Box::new(PosixRegexBuf([0u64; 16]));
-        let rc = unsafe { regcomp(&mut *inner, cpat.as_ptr() as *const libc::c_char, cflags) };
-        if rc != 0 {
+        #[cfg(not(unix))]
+        {
             return 0;
         }
-        CompiledRegexKind::Posix(inner)
     };
     REGEX_ARENA.with(|a| {
         let mut v = a.borrow_mut();
@@ -2904,6 +3039,7 @@ fn re_exec_span(re_h: i64, ptr: i64, len: i64) -> Option<(i64, i64)> {
                 Some((i as i64, j as i64))
             }
             CompiledRegexKind::MultiLit(ml) => find_multi_lit(slice, ml),
+            #[cfg(unix)]
             CompiledRegexKind::Posix(inner) => {
                 #[cfg(target_os = "macos")]
                 {
@@ -3037,16 +3173,25 @@ pub extern "C" fn ultra_map_add_i64(h: i64, kptr: i64, klen: i64, delta: i64) ->
 
 #[allow(unsafe_code, clippy::unnecessary_cast)]
 pub extern "C" fn ultra_clock_ns() -> i64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        }
+        (ts.tv_sec as i64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(ts.tv_nsec as i64)
     }
-    (ts.tv_sec as i64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(ts.tv_nsec as i64)
+    #[cfg(not(unix))]
+    {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let t0 = EPOCH.get_or_init(std::time::Instant::now);
+        t0.elapsed().as_nanos() as i64
+    }
 }
 
 pub extern "C" fn ultra_sleep_us(us: i64) -> i64 {

@@ -37,13 +37,21 @@ impl FfiRegistry {
             return Ok(ptr);
         }
 
+        let is_libc_alias = ext.lib.is_empty()
+            || ext.lib == "libc"
+            || ext.lib.contains("libSystem")
+            || ext.lib.contains("libc.so");
         let handle = if let Some(&h) = self.libs.get(&ext.lib) {
             h
         } else {
-            let c_path =
-                CString::new(ext.lib.as_str()).map_err(|e| format!("invalid lib path: {e}"))?;
             #[allow(unsafe_code)]
-            let h = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            let h = if cfg!(not(target_os = "macos")) && is_libc_alias {
+                unsafe { libc::dlopen(std::ptr::null(), libc::RTLD_NOW | libc::RTLD_LOCAL) }
+            } else {
+                let c_path =
+                    CString::new(ext.lib.as_str()).map_err(|e| format!("invalid lib path: {e}"))?;
+                unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) }
+            };
             if h.is_null() {
                 return Err(format!("dlopen(`{}`) failed: {}", ext.lib, last_dlerror()));
             }
@@ -54,7 +62,13 @@ impl FfiRegistry {
         let c_sym =
             CString::new(ext.symbol.as_str()).map_err(|e| format!("invalid symbol name: {e}"))?;
         #[allow(unsafe_code)]
-        let ptr = unsafe { libc::dlsym(handle, c_sym.as_ptr()) };
+        let mut ptr = unsafe { libc::dlsym(handle, c_sym.as_ptr()) };
+        if ptr.is_null() && cfg!(not(target_os = "macos")) && is_libc_alias {
+            #[allow(unsafe_code)]
+            {
+                ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c_sym.as_ptr()) };
+            }
+        }
         if ptr.is_null() {
             return Err(format!(
                 "dlsym(`{}` in `{}`) failed: {}",
