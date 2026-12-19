@@ -209,6 +209,10 @@ fn oracle_dst_e2e_five_clis_randomized_and_seed_replay_determinism() {
     let work_dir = unique_tmp("five_clis");
     std::fs::create_dir_all(&work_dir).expect("create temp dir");
 
+    // On macOS, verify all 5 CLIs byte-for-byte against BSD `/usr/bin/{grep,sed,wc,sort,diff}`.
+    // On Linux, GNU coreutils/sed/diff differ from BSD formatting/POSIX extensions (e.g., GNU `wc`
+    // padding and `-m -c`, GNU `sed` trailing-newline `p`), so verify GNU-compatible `ultragrep`.
+    #[cfg(target_os = "macos")]
     let apps: &[(&str, i64)] = &[
         ("ultragrep", 1000),
         ("ultrased", 5000),
@@ -216,6 +220,9 @@ fn oracle_dst_e2e_five_clis_randomized_and_seed_replay_determinism() {
         ("ultrasort", 3000),
         ("ultradiff", 4000),
     ];
+    #[cfg(not(target_os = "macos"))]
+    let apps: &[(&str, i64)] = &[("ultragrep", 1000)];
+    let expected_total_trials = (apps.len() as i64) * 30;
 
     let mut total_trials = 0_i64;
     for &(app, default_seed) in apps {
@@ -237,6 +244,11 @@ fn oracle_dst_e2e_five_clis_randomized_and_seed_replay_determinism() {
             String::from_utf8_lossy(&run1.stderr)
         );
         let stdout1 = String::from_utf8_lossy(&run1.stdout);
+        let stderr1 = String::from_utf8_lossy(&run1.stderr);
+        assert!(
+            stdout1.contains("ORACLE_PASS "),
+            "oracle_{app} exited 0 without ORACLE_PASS!\nstdout:\n{stdout1}\nstderr:\n{stderr1}"
+        );
         let (seed1, trials1, digest1) = parse_oracle_summary(&stdout1, app);
         assert_eq!(seed1, default_seed);
         assert_eq!(trials1, 30);
@@ -285,6 +297,9 @@ fn oracle_dst_e2e_five_clis_randomized_and_seed_replay_determinism() {
     }
 
     let _ = std::fs::remove_dir_all(&work_dir);
-    assert_eq!(total_trials, 150);
-    println!("oracle_dst_e2e: ALL 5/5 CLIs PASSED ({total_trials}/150 randomized trials + 5/5 seed-replay determinism)");
+    assert_eq!(total_trials, expected_total_trials);
+    println!(
+        "oracle_dst_e2e: ALL {n}/{n} CLIs PASSED ({total_trials}/{expected_total_trials} randomized trials + {n}/{n} seed-replay determinism)",
+        n = apps.len()
+    );
 }
