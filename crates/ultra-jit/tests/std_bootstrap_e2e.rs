@@ -1718,7 +1718,7 @@ end
     let exp_1025 = ultra_ir::ContentHash::hash_bytes("mod", &payload).full_hex();
     assert_eq!(b3_lines[2], exp_1025, "1025B blake3 vector mismatch");
 
-    // 1. Self-hosted formal verification (`ultrac_native_s3 check`, PATH="") across ALL 34/34 examples/*/!
+    // 1. Self-hosted formal verification (`ultrac_native_s3 check`, PATH="") across ALL 35/35 examples/*/!
     let examples_dir = repo_root.join("examples");
     let mut app_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&examples_dir)
         .expect("read examples/")
@@ -1727,7 +1727,7 @@ end
         .filter(|p| p.is_dir() && p.join("schema.ultra").is_file())
         .collect();
     app_dirs.sort();
-    assert_eq!(app_dirs.len(), 34, "expected 34 examples/*/ apps");
+    assert_eq!(app_dirs.len(), 35, "expected 35 examples/*/ apps");
     let mut total_states: usize = 0;
     let mut exh_true: usize = 0;
     let mut bounded_apps: Vec<String> = Vec::new();
@@ -1765,10 +1765,10 @@ end
         total_states += st_n;
     }
     assert_eq!(
-        total_states, 27_931,
-        "expected exact 27,931 reachable states across 34/34 examples/*/"
+        total_states, 28_098,
+        "expected exact 28,098 reachable states across 35/35 examples/*/"
     );
-    assert_eq!(exh_true, 29, "expected 29 exhaustive:true apps");
+    assert_eq!(exh_true, 30, "expected 30 exhaustive:true apps");
     assert_eq!(
         bounded_apps,
         vec![

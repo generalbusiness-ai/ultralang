@@ -301,6 +301,11 @@ pub struct StateSchema {
     pub tables: Vec<TableDef>,
     pub rels: Vec<RelDef>,
     pub queues: Vec<QueueDef>,
+    /// True when this schema was inherited transitively from an imported library (`use <pkg>`).
+    /// Allows an application's own local `state` block to override a library's internal
+    /// self-verification schema (e.g., `lib/actor`'s `ActorLifecycle`) without conflict.
+    #[serde(skip)]
+    pub from_import: bool,
 }
 
 /// Parameter to a state transition (`name:lo..hi`).
@@ -807,9 +812,22 @@ impl Module {
     /// Supports additive `state` merging across files (disjoint regs/tables/rels/queues, or
     /// identical re-declarations) and deduplicates identical `ext` declarations.
     pub fn merge(&mut self, other: Module) -> Result<(), String> {
+        let mut skip_other_state_items = false;
         if let Some(os) = other.state {
             if let Some(cur) = &mut self.state {
-                merge_state_additive(cur, os)?;
+                if cur.name != os.name && cur.from_import && !os.from_import {
+                    // Local application `state` overrides an imported library's internal `state`.
+                    self.state = Some(os);
+                    self.txs.clear();
+                    self.invs.clear();
+                } else if cur.name != os.name && !cur.from_import && os.from_import {
+                    // Existing local application `state` takes precedence over an imported library's.
+                    skip_other_state_items = true;
+                } else {
+                    let both_imported = cur.from_import && os.from_import;
+                    merge_state_additive(cur, os)?;
+                    cur.from_import = both_imported;
+                }
             } else {
                 self.state = Some(os);
             }
@@ -856,17 +874,19 @@ impl Module {
             }
             self.fns.push(f);
         }
-        for tx in other.txs {
-            if self.txs.iter().any(|x| x.name == tx.name) {
-                return Err(format!("duplicate `tx` definition `{}` across files", tx.name));
+        if !skip_other_state_items {
+            for tx in other.txs {
+                if self.txs.iter().any(|x| x.name == tx.name) {
+                    return Err(format!("duplicate `tx` definition `{}` across files", tx.name));
+                }
+                self.txs.push(tx);
             }
-            self.txs.push(tx);
-        }
-        for inv in other.invs {
-            if self.invs.iter().any(|x| x.name == inv.name) {
-                return Err(format!("duplicate `inv` definition `{}` across files", inv.name));
+            for inv in other.invs {
+                if self.invs.iter().any(|x| x.name == inv.name) {
+                    return Err(format!("duplicate `inv` definition `{}` across files", inv.name));
+                }
+                self.invs.push(inv);
             }
-            self.invs.push(inv);
         }
         let mut merged_fiber_dispatch = false;
         for io in other.ios {
@@ -1099,6 +1119,9 @@ impl Module {
         }
         for io in self.ios.iter_mut().chain(self.tests.iter_mut()) {
             resolve_io_col_names(&mut io.body, &lookup)?;
+        }
+        if let Some(st) = &mut self.state {
+            st.from_import = false;
         }
         Ok(())
     }

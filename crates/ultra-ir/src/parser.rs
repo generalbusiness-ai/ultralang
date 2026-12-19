@@ -1285,6 +1285,9 @@ fn parse_module_in_graph(
                     }
                 };
             dep_mod.tests.clear();
+            if let Some(st) = &mut dep_mod.state {
+                st.from_import = true;
+            }
             if let Err(e) = deps_merged.merge(dep_mod) {
                 graph.visiting.pop();
                 return Err(ParseError::new(u.line, e));
@@ -1577,6 +1580,7 @@ fn parse_single_module_body(
                     tables: Vec::new(),
                     rels: Vec::new(),
                     queues: Vec::new(),
+                    from_import: false,
                 });
             }
             "fn" => {

@@ -1162,42 +1162,59 @@ fn check_io_expr(
 ) -> Result<(), String> {
     match expr {
         IoExpr::ExtCall { name, args } => {
-            let expected = ext_sigs.get(name).ok_or_else(|| {
-                if let Some(alias) = ext_by_symbol.get(name) {
-                    format!("unknown extern `{name}` (hint: declared under alias `{alias}`)")
-                } else if test_names.contains(name) {
-                    format!("cannot call `test` `{name}` as a function (tests are top-level entrypoints only)")
-                } else if io_sigs.contains_key(name) {
-                    format!("unknown extern `{name}` (hint: `{name}` is an `io` routine — use `io_call {name} ...`)")
-                } else if fn_sigs.contains_key(name) {
-                    format!("unknown extern `{name}` (hint: `{name}` is a pure `fn` — use `call {name} ...`)")
-                } else if tx_sigs.contains_key(name) {
-                    format!("unknown extern `{name}` (hint: `{name}` is a `tx` — use `step {name} ...`)")
-                } else if matches!(
-                    name.as_str(),
-                    "reg_set"
-                        | "tbl_put"
-                        | "tbl_del"
-                        | "rel_has"
-                        | "rel_add"
-                        | "rel_del"
-                        | "rel_del_where"
-                        | "q_len"
-                        | "q_full"
-                        | "q_push"
-                        | "q_peek"
-                        | "q_pop"
-                        | "guard"
-                        | "emit"
-                ) {
-                    format!(
-                        "unknown extern `{name}` (hint: `{name}` is a `tx`-only state op; declare a `tx` and call it from `io` via `step <TX> ...`)"
-                    )
-                } else {
-                    format!("unknown extern `{name}`")
-                }
-            })?;
-            if *expected != args.len() {
+            // Direct-syscall zero-`cc` TCP & kqueue/epoll reactor builtins implemented by
+            // `lib/compiler/{ir,arm64,x86_64,wasm,c99}.ultra` (zero C runtime additions).
+            let builtin_arity = match name.as_str() {
+                "tcp_read" => Some(3),
+                "tcp_write" => Some(2),
+                "tcp_close" => Some(1),
+                "net_set_nonblock" => Some(1),
+                "net_poll_new" => Some(0),
+                "net_poll_add" => Some(3),
+                "net_poll_wait" => Some(4),
+                "net_poll_close" => Some(1),
+                _ => None,
+            };
+            let expected = if let Some(a) = builtin_arity {
+                a
+            } else {
+                *ext_sigs.get(name).ok_or_else(|| {
+                    if let Some(alias) = ext_by_symbol.get(name) {
+                        format!("unknown extern `{name}` (hint: declared under alias `{alias}`)")
+                    } else if test_names.contains(name) {
+                        format!("cannot call `test` `{name}` as a function (tests are top-level entrypoints only)")
+                    } else if io_sigs.contains_key(name) {
+                        format!("unknown extern `{name}` (hint: `{name}` is an `io` routine — use `io_call {name} ...`)")
+                    } else if fn_sigs.contains_key(name) {
+                        format!("unknown extern `{name}` (hint: `{name}` is a pure `fn` — use `call {name} ...`)")
+                    } else if tx_sigs.contains_key(name) {
+                        format!("unknown extern `{name}` (hint: `{name}` is a `tx` — use `step {name} ...`)")
+                    } else if matches!(
+                        name.as_str(),
+                        "reg_set"
+                            | "tbl_put"
+                            | "tbl_del"
+                            | "rel_has"
+                            | "rel_add"
+                            | "rel_del"
+                            | "rel_del_where"
+                            | "q_len"
+                            | "q_full"
+                            | "q_push"
+                            | "q_peek"
+                            | "q_pop"
+                            | "guard"
+                            | "emit"
+                    ) {
+                        format!(
+                            "unknown extern `{name}` (hint: `{name}` is a `tx`-only state op; declare a `tx` and call it from `io` via `step <TX> ...`)"
+                        )
+                    } else {
+                        format!("unknown extern `{name}`")
+                    }
+                })?
+            };
+            if expected != args.len() {
                 return Err(format!(
                     "extern `{name}` expects {expected} arg(s), got {}",
                     args.len()

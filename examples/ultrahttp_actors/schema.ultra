@@ -1,0 +1,74 @@
+# examples/ultrahttp_actors/schema.ultra
+# Spock-verified formal protocol model (`ext:0`, `exhaustive:true`) for the
+# concurrent stackless-fiber + typed-actor HTTP/1.1 server.
+#
+# Proves exhaustively across ALL reachable states:
+#   1. Bounded concurrent connection limit (`active_conns <= 8` in model, scaled at runtime).
+#   2. Zero connection-count underflow (`active_conns >= 0`).
+#   3. Typed router actor is strictly alive whenever serving or draining active connections.
+#   4. Graceful `/quit` drain prevents new accepts until all active fibers complete,
+#      then cleanly stops the router actor (`phase == 3 => active_conns == 0 && router_up == 0`).
+#   5. Zero dead transitions.
+#
+# Phases (`phase`):
+#   0 = INIT      (not yet listening)
+#   1 = RUNNING   (accepting connections, router actor running)
+#   2 = DRAINING  (`/quit` received, listener closed, draining active connections)
+#   3 = STOPPED   (all connections drained, router actor stopped)
+
+state HttpServer
+reg phase 0..3 0
+reg active_conns 0..8 0
+reg router_up 0..1 0
+reg quit_req 0..1 0
+reg served_any 0..1 0
+reg rejected_full 0..1 0
+
+inv phase_valid reg_bound phase <= 3
+inv conns_bounded reg_bound active_conns <= 8
+inv no_underflow reg_bound active_conns >= 0
+inv init_clean expr phase != 0 || (active_conns == 0 && router_up == 0 && quit_req == 0 && served_any == 0 && rejected_full == 0)
+inv router_required_when_active expr active_conns == 0 || router_up == 1
+inv running_has_router expr phase != 1 || router_up == 1
+inv draining_means_quit expr phase != 2 || (quit_req == 1 && active_conns >= 1 && router_up == 1)
+inv stopped_is_drained expr phase != 3 || (active_conns == 0 && router_up == 0)
+inv quit_blocks_running expr quit_req == 0 || phase != 1
+inv served_requires_started expr served_any == 0 || phase != 0
+
+tx START_SERVER ()
+  guard phase == 0
+  router_up = 1
+  phase = 1
+
+tx ACCEPT_CONN ()
+  guard phase == 1 && active_conns < 8
+  active_conns += 1
+
+tx REJECT_OVER_CAP ()
+  guard phase == 1 && active_conns == 8
+  rejected_full = 1
+
+tx ROUTE_HTTP_REQ ()
+  guard (phase == 1 || phase == 2) && active_conns >= 1 && router_up == 1
+  served_any = 1
+
+tx CLOSE_CONN ()
+  guard (phase == 1 || phase == 2) && active_conns >= 1
+  next = active_conns - 1
+  active_conns = next
+  done_drain = (phase == 2) & (next == 0)
+  phase = sel done_drain 3 phase
+  router_up = sel done_drain 0 router_up
+
+tx REQUEST_QUIT ()
+  guard phase == 1
+  quit_req = 1
+  has_c = active_conns > 0
+  phase = sel has_c 2 3
+  router_up = sel has_c 1 0
+
+tx FORCE_STOP ()
+  guard phase == 2 && active_conns >= 1
+  active_conns = 0
+  router_up = 0
+  phase = 3

@@ -22,7 +22,7 @@ This isn't theoretical: parallel teams of agents booted blank windows and live-e
 
 Before an agent deploys or hot-swaps a state machine, UltraLang's built-in **Cone-of-Influence (COI) model checker** explores reachable protocol states and checks your invariants mathematically. If a patch can leak a resource, create a dangling reference, or violate a conservation law, UltraLang blocks it and hands the agent the **exact shortest counterexample trace**.
 
-And it **never fakes a proof**: whenever a model exceeds exhaustive bounds (container cap, parameter domain, or state budget), both the Rust checker and the self-hosted checker honestly report `exhaustive:false`. Across all 34 bundled apps (`27,931` verified states), 29 are exhaustively proven and 5 are explicitly flagged as bounded.
+And it **never fakes a proof**: whenever a model exceeds exhaustive bounds (container cap, parameter domain, or state budget), both the Rust checker and the self-hosted checker honestly report `exhaustive:false`. Across all 35 bundled apps (`28,098` verified states), 30 are exhaustively proven and 5 are explicitly flagged as bounded.
 
 ### 3. Self-Replicating, Zero-Toolchain Binaries
 *Send one signed binary across the network. No compiler install required.*
@@ -44,7 +44,8 @@ When an agent hits a bug under chaos, it replays **bit-for-bit from a single see
 *Built for how LLMs actually read, edit, and iterate — without giving up native performance.*
 
 - **Drastically fewer tokens:** Zero-ceremony hierarchical modules (**~10× fewer module tokens** than Rust) and compact canonical IR produce **3.4×–3.95× smaller programs than C11** in double-blinded LLM evaluations.
-- **Instant feedback loops:** **~212–226 ms** zero-`cc` full self-compilation (**~80× faster** than C99 `cc`), sub-millisecond checks, `188/188` Cargo tests, and `246/246` inline library tests across 8 pure `./lib/` packages running natively in ~612–632 ms (plus first-class `ultrac test --dst`).
+- **Instant feedback loops:** **~212–247 ms** zero-`cc` full self-compilation (**~80× faster** than C99 `cc`), sub-millisecond checks, `217/217` Cargo tests, and `246/246` inline library tests across 8 pure `./lib/` packages running natively in ~630 ms (plus first-class `ultrac test --dst`).
+- **Stackless Fibers, Typed Actors & `36.2k req/s` in `2.4 MB RSS` (Zero `cc`, Zero `libc`):** Agents compose cooperative `fiber` coroutines, bounded typed `ActorSystem` mailboxes, Erlang/OTP supervision trees, and direct-syscall `kqueue`/`epoll` event loops with zero runtime bloat. Our flagship zero-`cc` HTTP/1.1 server (`examples/ultrahttp_actors`) hits **`36,216 req/s`** on macOS ARM64 `kqueue` in **`2.41 MB RSS`** and **`28,843 req/s`** on Linux x86-64 `epoll` (`alpine:3.20`), stays immune to slow-loris head-of-line blocking, proves **`167/167`** protocol states exhaustively, and replays concurrent interleavings bit-for-bit across architectures via `--dst`.
 - **Proven native speed on real software:** All **10/10 POSIX/macOS drop-in Unix utilities** pass **`2,273/2,273`** byte-for-byte differential torture tests against Apple `/usr/bin/*` — compiling together in **~264 ms** with zero `libc` — and beat the system tools across the board:
   - `ultragrep` (`318/318`): **7×–108× faster** than `/usr/bin/grep` and faster than **`ripgrep`** on 9/10 benchmarks
   - `ultradiff` (`251/251`): **9.5×–40× faster** than `/usr/bin/diff`
@@ -63,7 +64,7 @@ When an agent hits a bug under chaos, it replays **bit-for-bit from a single see
 | A native, verifiable, live-evolving software substrate purpose-built for AI coding agents | A language meant for humans to hand-write in an editor |
 | Honest about formal verification (`exhaustive:true` when proven, `exhaustive:false` whenever bounded) | A magic theorem prover claiming unbounded proofs where only bounded search ran |
 | Self-hosting, zero-toolchain (`0` `cc`, `0` `libc`), deterministic across CPU and WebAssembly targets | A thin wrapper over LLVM, GCC, Python, or Node |
-| Proven on 34 real applications, 8 pure `./lib/` packages (`std`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, `fiber`, `actor` — 56 modules, 246/246 native tests), and 2,273/2,273 POSIX drop-in tests | A toy benchmark kernel or vaporware whitepaper |
+| Proven on 35 real applications (including a `36.2k req/s`, `2.4 MB RSS` zero-`cc` fiber+actor HTTP/1.1 server), 8 pure `./lib/` packages (`std`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, `fiber`, `actor` — 56 modules, 246/246 native tests), and 2,273/2,273 POSIX drop-in tests | A toy benchmark kernel or vaporware whitepaper |
 
 Want to watch live hot-swapping, Spock-mode verification, and WebAssembly-in-the-browser execution interactively? Explore the **interactive Canvas showcase** in [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) (live at **[ultra.leostera.dev](https://ultra.leostera.dev)**).
 

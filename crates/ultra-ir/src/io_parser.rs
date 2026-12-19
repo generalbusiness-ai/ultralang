@@ -2854,6 +2854,12 @@ fn parse_io_expr(
         if toks[0] == "clock_ns" {
             return Ok(IoExpr::ClockNs);
         }
+        if toks[0] == "net_poll_new" {
+            return Ok(IoExpr::ExtCall {
+                name: "net_poll_new".into(),
+                args: Vec::new(),
+            });
+        }
         if toks[0] == "bytes_new" {
             return Ok(IoExpr::BytesNew {
                 cap: IoArg::Lit(64),

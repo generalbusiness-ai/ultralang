@@ -4183,7 +4183,13 @@ pub fn define_io_def_native(
             proven_arr_bounds: HashSet::new(),
         };
 
-        let terminated = emitter.emit_stmts(&io_def.body)?;
+        let terminated = match emitter.emit_stmts(&io_def.body) {
+            Ok(t) => t,
+            Err(e) => {
+                *builder_ctx = FunctionBuilderContext::new();
+                return Err(e);
+            }
+        };
         if !terminated {
             let ret_v = emitter.b.use_var(last_var);
             emitter.b.ins().jump(ret_blk, &[ret_v.into()]);

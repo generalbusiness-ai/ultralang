@@ -743,10 +743,10 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
 
     print("\n=== 10. Zero-Rust, Zero-C, Zero-`cc`, Zero-`libc` Self-Hosted Toolchain Proofs (`ultrac_native_s3`, PATH='') ===")
 
-    # 10A. Self-hosted formal verification (`std/checker` embedded in `ultrac_native_s3 check`) across ALL 34/34 examples/*/
+    # 10A. Self-hosted formal verification (`std/checker` embedded in `ultrac_native_s3 check`) across ALL 35/35 examples/*/
     examples_root = REPO_ROOT / "examples"
     app_dirs = sorted(d for d in examples_root.iterdir() if d.is_dir() and (d / "schema.ultra").is_file())
-    assert len(app_dirs) == 34, f"expected 34 examples/*/ apps, found {len(app_dirs)}"
+    assert len(app_dirs) == 35, f"expected 35 examples/*/ apps, found {len(app_dirs)}"
     t0_chk = time.perf_counter()
     total_states = 0
     exh_true = 0
@@ -761,10 +761,10 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         else:
             bounded_apps.append(d.name)
         total_states += int(m.group(1))
-    dt_chk34 = (time.perf_counter() - t0_chk) * 1000.0
-    assert total_states == 27931, f"expected exact 27,931 reachable states across 34/34 apps, got {total_states}"
-    assert exh_true == 29 and bounded_apps == ["chat_server", "http_server", "rate_limiter", "redis", "task_queue"], (
-        f"expected 29 exhaustive:true + 5 bounded, got exh_true={exh_true}, bounded={bounded_apps}"
+    dt_chk35 = (time.perf_counter() - t0_chk) * 1000.0
+    assert total_states == 28098, f"expected exact 28,098 reachable states across 35/35 apps, got {total_states}"
+    assert exh_true == 30 and bounded_apps == ["chat_server", "http_server", "rate_limiter", "redis", "task_queue"], (
+        f"expected 30 exhaustive:true + 5 bounded, got exh_true={exh_true}, bounded={bounded_apps}"
     )
 
     # Negative formal-verification check: deliberately buggy schema.ultra MUST exit 1 with exact counterexample trace
@@ -781,7 +781,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert p_bug.returncode == 1, f"expected rc=1 on buggy schema, got {p_bug.returncode}"
     bug_err = p_bug.stderr.decode()
     assert "x_lt_3" in bug_err and "init -> INC -> INC -> INC" in bug_err, f"unexpected buggy schema stderr: {bug_err!r}"
-    print(f"  PASS  10A: ultrac_native_s3 check (PATH='') -> 34/34 examples/*/, exact {total_states:,}/27,931 states, 29 exhaustive:true + 5 honest bounded ({dt_chk34:.1f} ms) + buggy schema counterexample caught")
+    print(f"  PASS  10A: ultrac_native_s3 check (PATH='') -> 35/35 examples/*/, exact {total_states:,}/28,098 states, 30 exhaustive:true + 5 honest bounded ({dt_chk35:.1f} ms) + buggy schema counterexample caught")
 
     # 10B. Zero-`cc` native ARM64 `ultrac_native_s3 test --native lib` (PATH='') + negative assert_eq + `run --native`
     p_ntest, dt_ntest = run([str(nat_s3), "test", "--native", str(STD_DIR), "--lib-dir", str(STD_DIR)], env=env_empty)
