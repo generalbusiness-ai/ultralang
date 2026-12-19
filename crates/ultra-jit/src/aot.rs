@@ -461,11 +461,14 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
 
     // 2b. Sound AOT-time small leaf `io` helper inlining + post-inlining simplification
     // (constant/copy propagation, algebraic identities, dead-branch elimination) + sound
-    // backward dead-store elimination on a cloned `Vec<IoDef>`. Preserves `checked.module`
-    // & `packed` untouched so canonical BLAKE3 hashes and `ultra pull` roundtrips remain
-    // 100% bit-identical.
+    // intra-block & dominating CSE + sound backward dead-store elimination on a cloned
+    // `Vec<IoDef>`. Preserves `checked.module` & `packed` untouched so canonical BLAKE3
+    // hashes and `ultra pull` roundtrips remain 100% bit-identical.
     let mut inlined_ios = inline_small_io_calls(&checked.module.ios);
     simplify_ios(&mut inlined_ios);
+    if cse_ios_with_stats(&mut inlined_ios) > 0 {
+        simplify_ios(&mut inlined_ios);
+    }
     eliminate_dead_pure_stores(&mut inlined_ios);
 
     // 3. Collect & deduplicate all string literals into `.rodata`.
@@ -2585,6 +2588,421 @@ fn compute_fresh_handles(io_def: &IoDef) -> (HashSet<String>, HashSet<String>) {
     (bytes_cand, vec_cand)
 }
 
+/// Computes local variables guaranteed to be freshly allocated once by `BufAlloc { size }`
+/// in `io_def` and never escaping into any aliasable position (copy, call arg, raw pointer op,
+/// map/vec value, etc.). Returning `x` at function exit does not alias inside `io_def`.
+fn compute_fresh_bufs(io_def: &IoDef) -> HashMap<String, usize> {
+    let params: HashSet<&str> = io_def.params.iter().map(String::as_str).collect();
+    let mut buf_cand: HashMap<String, usize> = HashMap::new();
+    let mut buf_bad: HashSet<String> = HashSet::new();
+
+    fn mark_escape(arg: &IoArg, buf_bad: &mut HashSet<String>) {
+        if let IoArg::Var(v) = arg {
+            buf_bad.insert(v.clone());
+        }
+    }
+
+    fn scan_expr(expr: &IoExpr, in_return: bool, buf_bad: &mut HashSet<String>) {
+        match expr {
+            IoExpr::Val(IoArg::Var(_)) if in_return => {}
+            IoExpr::Bin {
+                op: BinOp::Eq | BinOp::Ne,
+                a: IoArg::Var(_),
+                b: IoArg::Lit(0),
+            }
+            | IoExpr::Bin {
+                op: BinOp::Eq | BinOp::Ne,
+                a: IoArg::Lit(0),
+                b: IoArg::Var(_),
+            } => {}
+            IoExpr::BufGetU8 { offset, .. }
+            | IoExpr::BufGetU32 { offset, .. }
+            | IoExpr::BufGetI64 { offset, .. }
+            | IoExpr::PtrReadU8 { offset, .. }
+            | IoExpr::PtrReadI32 { offset, .. }
+            | IoExpr::PtrReadI64 { offset, .. } => {
+                mark_escape(offset, buf_bad);
+            }
+            _ => {
+                visit_io_expr_args_ref(expr, &mut |a| mark_escape(a, buf_bad));
+            }
+        }
+    }
+
+    fn scan_stmts(
+        stmts: &[IoStmt],
+        params: &HashSet<&str>,
+        buf_cand: &mut HashMap<String, usize>,
+        buf_bad: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                    if !params.contains(name.as_str()) {
+                        if let IoExpr::BufAlloc { size } = expr {
+                            if buf_cand.insert(name.clone(), *size).is_some() {
+                                // Reassigned more than once -> do not assume single size/no-alias.
+                                buf_bad.insert(name.clone());
+                            }
+                        } else {
+                            buf_bad.insert(name.clone());
+                        }
+                    }
+                    scan_expr(expr, false, buf_bad);
+                }
+                IoStmt::Expr(expr) => scan_expr(expr, false, buf_bad),
+                IoStmt::Return { expr: Some(expr) } => scan_expr(expr, true, buf_bad),
+                IoStmt::Return { expr: None } | IoStmt::Break | IoStmt::Continue => {}
+                IoStmt::BufSetU8 { offset, val, .. }
+                | IoStmt::BufSetI32 { offset, val, .. }
+                | IoStmt::BufSetI64 { offset, val, .. }
+                | IoStmt::PtrWriteU8 { offset, val, .. }
+                | IoStmt::PtrWriteI32 { offset, val, .. }
+                | IoStmt::PtrWriteI64 { offset, val, .. } => {
+                    mark_escape(offset, buf_bad);
+                    mark_escape(val, buf_bad);
+                }
+                IoStmt::If {
+                    cond,
+                    body,
+                    else_body,
+                } => {
+                    mark_escape(cond, buf_bad);
+                    scan_stmts(body, params, buf_cand, buf_bad);
+                    scan_stmts(else_body, params, buf_cand, buf_bad);
+                }
+                IoStmt::While { cond, body } => {
+                    mark_escape(cond, buf_bad);
+                    scan_stmts(body, params, buf_cand, buf_bad);
+                }
+                IoStmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                } => {
+                    buf_bad.insert(var.clone());
+                    mark_escape(start, buf_bad);
+                    mark_escape(end, buf_bad);
+                    scan_stmts(body, params, buf_cand, buf_bad);
+                }
+                IoStmt::ForTbl { id_var, body, .. } => {
+                    buf_bad.insert(id_var.clone());
+                    scan_stmts(body, params, buf_cand, buf_bad);
+                }
+                _ => {
+                    visit_io_stmts_args_ref(std::slice::from_ref(s), &mut |a| {
+                        mark_escape(a, buf_bad)
+                    });
+                }
+            }
+        }
+    }
+
+    scan_stmts(&io_def.body, &params, &mut buf_cand, &mut buf_bad);
+    buf_cand.retain(|v, _| !buf_bad.contains(v));
+    buf_cand
+}
+
+/// Returns `true` if `stmts` contains any raw memory write or opaque call that could
+/// alias an arbitrary `struct`/`BufAlloc` buffer.
+fn stmts_have_struct_alias_write(stmts: &[IoStmt]) -> bool {
+    fn expr_writes_raw(e: &IoExpr) -> bool {
+        matches!(
+            e,
+            IoExpr::ExtCall { .. }
+                | IoExpr::IoCall { .. }
+                | IoExpr::IoRead { .. }
+                | IoExpr::FmtI64 { .. }
+        )
+    }
+    stmts.iter().any(|s| match s {
+        IoStmt::MemSet { .. } | IoStmt::MemCopy { .. } => true,
+        IoStmt::Let { expr, .. }
+        | IoStmt::Set { expr, .. }
+        | IoStmt::Expr(expr)
+        | IoStmt::Return { expr: Some(expr) } => expr_writes_raw(expr),
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_have_struct_alias_write(body) || stmts_have_struct_alias_write(else_body),
+        IoStmt::While { body, .. }
+        | IoStmt::ForRange { body, .. }
+        | IoStmt::ForTbl { body, .. } => stmts_have_struct_alias_write(body),
+        _ => false,
+    })
+}
+
+/// Returns `true` if `stmts` mutates any runtime container (`bytes`/`vec`/`arr`/`map`),
+/// which could invalidate untyped raw `PtrRead*` reads derived from `bytes_ptr`/`vec_ptr`.
+fn stmts_mutate_container_mem(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::BytesPush { .. }
+        | IoStmt::BytesPushU8 { .. }
+        | IoStmt::BytesPushI64 { .. }
+        | IoStmt::BytesClear { .. }
+        | IoStmt::BytesSet { .. }
+        | IoStmt::VecPush { .. }
+        | IoStmt::VecSet { .. }
+        | IoStmt::VecClear { .. }
+        | IoStmt::VecTrunc { .. }
+        | IoStmt::VecSort { .. }
+        | IoStmt::ArrSet { .. }
+        | IoStmt::MapSet { .. }
+        | IoStmt::MapSetI64 { .. }
+        | IoStmt::MapClear { .. }
+        | IoStmt::MapSort { .. } => true,
+        IoStmt::Let { expr, .. }
+        | IoStmt::Set { expr, .. }
+        | IoStmt::Expr(expr)
+        | IoStmt::Return { expr: Some(expr) } => matches!(
+            expr,
+            IoExpr::VecPop { .. }
+                | IoExpr::ProcExec { .. }
+                | IoExpr::IoPoll { .. }
+                | IoExpr::MapDel { .. }
+                | IoExpr::MapAddI64 { .. }
+        ),
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_mutate_container_mem(body) || stmts_mutate_container_mem(else_body),
+        IoStmt::While { body, .. }
+        | IoStmt::ForRange { body, .. }
+        | IoStmt::ForTbl { body, .. } => stmts_mutate_container_mem(body),
+        _ => false,
+    })
+}
+
+/// Collects all `BufSet*` and `PtrWrite*` target buffer/pointer variables in `stmts`
+/// (plus whether any non-var target occurs).
+fn collect_buf_set_targets(
+    stmts: &[IoStmt],
+    targets: &mut HashSet<String>,
+    has_non_var: &mut bool,
+) {
+    for s in stmts {
+        match s {
+            IoStmt::BufSetU8 { buf, .. }
+            | IoStmt::BufSetI32 { buf, .. }
+            | IoStmt::BufSetI64 { buf, .. }
+            | IoStmt::PtrWriteU8 { ptr: buf, .. }
+            | IoStmt::PtrWriteI32 { ptr: buf, .. }
+            | IoStmt::PtrWriteI64 { ptr: buf, .. } => match buf {
+                IoArg::Var(v) => {
+                    targets.insert(v.clone());
+                }
+                _ => *has_non_var = true,
+            },
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_buf_set_targets(body, targets, has_non_var);
+                collect_buf_set_targets(else_body, targets, has_non_var);
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                collect_buf_set_targets(body, targets, has_non_var);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns `true` if `stmts` may exit early (`Break`, `Continue`, `Return`, `Exit`) or loop.
+fn stmts_may_exit_or_diverge(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::Break
+        | IoStmt::Continue
+        | IoStmt::Return { .. }
+        | IoStmt::Exit { .. }
+        | IoStmt::While { .. } => true,
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_may_exit_or_diverge(body) || stmts_may_exit_or_diverge(else_body),
+        IoStmt::ForRange { body, .. } | IoStmt::ForTbl { body, .. } => {
+            stmts_may_exit_or_diverge(body)
+        }
+        _ => false,
+    })
+}
+
+/// Collects buffer variables read unconditionally via `BufGet{U8,U32,I64}` on iteration 0 of `stmts`.
+fn collect_uncond_buf_get_vars(stmts: &[IoStmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            IoStmt::Let { expr, .. }
+            | IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => {
+                match expr {
+                    IoExpr::BufGetU8 {
+                        buf: IoArg::Var(v), ..
+                    }
+                    | IoExpr::BufGetU32 {
+                        buf: IoArg::Var(v), ..
+                    }
+                    | IoExpr::BufGetI64 {
+                        buf: IoArg::Var(v), ..
+                    }
+                    | IoExpr::PtrReadU8 {
+                        ptr: IoArg::Var(v), ..
+                    }
+                    | IoExpr::PtrReadI32 {
+                        ptr: IoArg::Var(v), ..
+                    }
+                    | IoExpr::PtrReadI64 {
+                        ptr: IoArg::Var(v), ..
+                    } => {
+                        out.insert(v.clone());
+                    }
+                    _ => {}
+                }
+                if matches!(s, IoStmt::Return { .. }) {
+                    break;
+                }
+            }
+            IoStmt::Break | IoStmt::Continue | IoStmt::Return { .. } | IoStmt::Exit { .. } => {
+                break;
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } if stmts_may_exit_or_diverge(body) || stmts_may_exit_or_diverge(else_body) => {
+                break;
+            }
+            IoStmt::While { .. } => break,
+            IoStmt::ForRange { body, .. } | IoStmt::ForTbl { body, .. }
+                if stmts_may_exit_or_diverge(body) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Counts static occurrences (and first-seen order) of constant-offset `BufGet{U8,U32,I64}`
+/// expressions in `stmts`.
+fn collect_buf_get_candidates(
+    stmts: &[IoStmt],
+    counts: &mut HashMap<(String, i64, u8), (usize, usize)>,
+    next_ord: &mut usize,
+) {
+    fn record(
+        expr: &IoExpr,
+        counts: &mut HashMap<(String, i64, u8), (usize, usize)>,
+        next_ord: &mut usize,
+    ) {
+        let key = match expr {
+            IoExpr::BufGetU8 {
+                buf: IoArg::Var(s),
+                offset: IoArg::Lit(k),
+            } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 1u8)),
+            IoExpr::BufGetU32 {
+                buf: IoArg::Var(s),
+                offset: IoArg::Lit(k),
+            } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 4u8)),
+            IoExpr::BufGetI64 {
+                buf: IoArg::Var(s),
+                offset: IoArg::Lit(k),
+            } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 8u8)),
+            IoExpr::PtrReadU8 {
+                ptr: IoArg::Var(s),
+                offset: IoArg::Lit(k),
+            } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 11u8)),
+            IoExpr::PtrReadI32 {
+                ptr: IoArg::Var(s),
+                offset: IoArg::Lit(k),
+            } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 14u8)),
+            IoExpr::PtrReadI64 {
+                ptr: IoArg::Var(s),
+                offset: IoArg::Lit(k),
+            } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 18u8)),
+            _ => None,
+        };
+        if let Some(k) = key {
+            let entry = counts.entry(k).or_insert_with(|| {
+                let ord = *next_ord;
+                *next_ord += 1;
+                (0, ord)
+            });
+            entry.0 += 1;
+        }
+    }
+    for s in stmts {
+        match s {
+            IoStmt::Let { expr, .. }
+            | IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => record(expr, counts, next_ord),
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_buf_get_candidates(body, counts, next_ord);
+                collect_buf_get_candidates(else_body, counts, next_ord);
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                collect_buf_get_candidates(body, counts, next_ord);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Matches a parser-lowered `while <pure_cond>` loop header:
+/// `body[0] = Let/Set c = <pure_expr>` (Val/Bin/Un/Sel),
+/// `body[1] = Let/Set nc = !c`,
+/// `body[2] = If { cond: nc, body: [Break], else_body: [] }`.
+fn match_while_pure_guard(body: &[IoStmt]) -> Option<&IoExpr> {
+    if body.len() < 3 {
+        return None;
+    }
+    let (cvar, expr) = match &body[0] {
+        IoStmt::Let { name, expr } | IoStmt::Set { name, expr }
+            if matches!(
+                expr,
+                IoExpr::Val(_)
+                    | IoExpr::Bin { .. }
+                    | IoExpr::Un { .. }
+                    | IoExpr::Sel { .. }
+            ) =>
+        {
+            (name.as_str(), expr)
+        }
+        _ => return None,
+    };
+    let nvar = match &body[1] {
+        IoStmt::Let {
+            name,
+            expr:
+                IoExpr::Un {
+                    op: UnOp::Not,
+                    a: IoArg::Var(src),
+                },
+        }
+        | IoStmt::Set {
+            name,
+            expr:
+                IoExpr::Un {
+                    op: UnOp::Not,
+                    a: IoArg::Var(src),
+                },
+        } if src == cvar => name.as_str(),
+        _ => return None,
+    };
+    match &body[2] {
+        IoStmt::If {
+            cond: IoArg::Var(cv),
+            body: br,
+            else_body,
+        } if cv == nvar && br.len() == 1 && matches!(br[0], IoStmt::Break) && else_body.is_empty() => {
+            Some(expr)
+        }
+        _ => None,
+    }
+}
+
 /// Checks if `target` appears in `stmts` ONLY as the `buf` of `BytesPushU8` or constant-length
 /// `1..=16` `BytesPush` (when `is_bytes`), or `vec` of `VecPush` (when `!is_bytes`), returning
 /// the number of push sites if valid.
@@ -3048,6 +3466,17 @@ struct LoopOptGuard {
     hoisted_ro_bytes: Vec<(String, Option<HoistedBytes>)>,
 }
 
+struct HoistedStructGuard {
+    saved: Vec<((String, i64, u8), Option<ClVal>)>,
+}
+
+enum StructLicmEntry<'s> {
+    Slt(ClVal, ClVal),
+    Arg(&'s IoArg),
+    Expr(&'s IoExpr),
+    Always,
+}
+
 #[derive(Clone, Copy)]
 enum MapLookupKind {
     GetI64(ClVal),
@@ -3073,6 +3502,9 @@ struct AotIoCtx<'a, 'b> {
     var_use_counts: HashMap<String, usize>,
     fresh_bytes_vars: HashSet<String>,
     fresh_vec_vars: HashSet<String>,
+    fresh_buf_vars: HashMap<String, usize>,
+    struct_param_vars: HashSet<String>,
+    hoisted_struct_fields: HashMap<(String, i64, u8), ClVal>,
     promoted_push_bytes: HashMap<String, PromotedPush>,
     promoted_push_vec: HashMap<String, PromotedPush>,
     non_neg_vars: HashSet<String>,
@@ -3365,6 +3797,19 @@ fn define_aot_io_fn(
         b.append_block_param(ret_blk, types::I64);
 
         let (fresh_bytes_vars, fresh_vec_vars) = compute_fresh_handles(io_def);
+        let fresh_buf_vars = compute_fresh_bufs(io_def);
+        let struct_param_vars: HashSet<String> = io_def
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                io_def
+                    .param_structs
+                    .get(i)
+                    .and_then(|s| s.as_ref())
+                    .map(|_| p.clone())
+            })
+            .collect();
 
         // Hoist `const` table base pointers once in `entry` (sorted for deterministic builds)
         // so every `const_get` inside loops reuses a single live register with zero `adrp+add`.
@@ -3403,6 +3848,9 @@ fn define_aot_io_fn(
             var_use_counts,
             fresh_bytes_vars,
             fresh_vec_vars,
+            fresh_buf_vars,
+            struct_param_vars,
+            hoisted_struct_fields: HashMap::new(),
             promoted_push_bytes: HashMap::new(),
             promoted_push_vec: HashMap::new(),
             non_neg_vars: HashSet::new(),
@@ -4973,6 +5421,19 @@ impl AotIoCtx<'_, '_> {
                                     WhileLtKind::FormB { emit_body, .. } => *emit_body,
                                 };
                                 let loop_opt = self.enter_loop_opts(emit_slice, &[cond], None);
+                                let struct_entry = match &kind {
+                                    WhileLtKind::FormA { .. } => {
+                                        let iv0 = self.b.use_var(self.vars[&idx_var]);
+                                        StructLicmEntry::Slt(iv0, nv)
+                                    }
+                                    WhileLtKind::FormB { .. } => StructLicmEntry::Arg(cond),
+                                };
+                                let struct_guard = self.enter_struct_field_licm(
+                                    emit_slice,
+                                    struct_entry,
+                                    None,
+                                    0,
+                                )?;
 
                                 // Single-exit header loop (`hdr_blk` -> `body_blk` -> `hdr_blk`,
                                 // `hdr_blk` -> `exit_blk`) avoids entry-bypass PHIs on `exit_blk`
@@ -5025,6 +5486,7 @@ impl AotIoCtx<'_, '_> {
 
                                 self.b.switch_to_block(exit_blk);
                                 self.b.seal_block(exit_blk);
+                                self.exit_struct_field_licm(struct_guard);
                                 self.exit_loop_opts(loop_opt);
                                 if let Some((vec_var, prev)) = saved_hoisted_vec {
                                     match prev {
@@ -5114,6 +5576,18 @@ impl AotIoCtx<'_, '_> {
                         let post_proven_vec = self.proven_vec_bounds.clone();
                         let post_proven_bytes = self.proven_bytes_bounds.clone();
                         let loop_opt = self.enter_loop_opts(body, &[cond], None);
+                        let (struct_entry, user_off) = match cond {
+                            IoArg::Lit(c) if *c != 0 => {
+                                if let Some(guard_expr) = match_while_pure_guard(body) {
+                                    (StructLicmEntry::Expr(guard_expr), 3)
+                                } else {
+                                    (StructLicmEntry::Always, 0)
+                                }
+                            }
+                            _ => (StructLicmEntry::Arg(cond), 0),
+                        };
+                        let struct_guard =
+                            self.enter_struct_field_licm(body, struct_entry, None, user_off)?;
                         let hdr = self.new_block();
                         let body_blk = self.new_block();
                         let exit_blk = self.new_block();
@@ -5135,6 +5609,7 @@ impl AotIoCtx<'_, '_> {
 
                         self.b.switch_to_block(exit_blk);
                         self.b.seal_block(exit_blk);
+                        self.exit_struct_field_licm(struct_guard);
                         self.exit_loop_opts(loop_opt);
                         self.arr_len_vars = post_arr_len;
                         self.vec_len_vars = post_vec_len;
@@ -5338,6 +5813,12 @@ impl AotIoCtx<'_, '_> {
                     }
 
                     let loop_opt = self.enter_loop_opts(body, &[start, end], Some(var));
+                    let struct_guard = self.enter_struct_field_licm(
+                        body,
+                        StructLicmEntry::Slt(sv, ev),
+                        Some(var),
+                        0,
+                    )?;
 
                     // Single-exit header loop eliminates entry-bypass PHIs on `exit_blk` so
                     // Cranelift regalloc2 keeps accumulators directly in their live registers.
@@ -5370,6 +5851,7 @@ impl AotIoCtx<'_, '_> {
 
                     self.b.switch_to_block(exit_blk);
                     self.b.seal_block(exit_blk);
+                    self.exit_struct_field_licm(struct_guard);
                     self.exit_loop_opts(loop_opt);
                     if let Some((vec_var, prev)) = saved_hoisted_vec {
                         match prev {
@@ -5659,26 +6141,62 @@ impl AotIoCtx<'_, '_> {
                 Ok(self.b.inst_results(inst)[0])
             }
             IoExpr::BufGetU8 { buf, offset } => {
+                if let (IoArg::Var(s), IoArg::Lit(k)) = (buf, offset)
+                    && let Some(&val) = self.hoisted_struct_fields.get(&(s.clone(), *k, 1))
+                {
+                    return Ok(val);
+                }
                 let vb = self.eval_arg(buf);
                 let vo = self.eval_arg(offset);
                 let inst = self.b.ins().call(self.rt_refs.buf_get_u8, &[vb, vo]);
                 Ok(self.b.inst_results(inst)[0])
             }
             IoExpr::BufGetU32 { buf, offset } => {
+                if let (IoArg::Var(s), IoArg::Lit(k)) = (buf, offset)
+                    && let Some(&val) = self.hoisted_struct_fields.get(&(s.clone(), *k, 4))
+                {
+                    return Ok(val);
+                }
                 let vb = self.eval_arg(buf);
                 let vo = self.eval_arg(offset);
                 let inst = self.b.ins().call(self.rt_refs.buf_get_u32, &[vb, vo]);
                 Ok(self.b.inst_results(inst)[0])
             }
             IoExpr::BufGetI64 { buf, offset } => {
+                if let (IoArg::Var(s), IoArg::Lit(k)) = (buf, offset)
+                    && let Some(&val) = self.hoisted_struct_fields.get(&(s.clone(), *k, 8))
+                {
+                    return Ok(val);
+                }
                 let vb = self.eval_arg(buf);
                 let vo = self.eval_arg(offset);
                 let inst = self.b.ins().call(self.rt_refs.buf_get_i64, &[vb, vo]);
                 Ok(self.b.inst_results(inst)[0])
             }
-            IoExpr::PtrReadU8 { ptr, offset } => Ok(self.emit_ptr_read(ptr, offset, 1)),
-            IoExpr::PtrReadI32 { ptr, offset } => Ok(self.emit_ptr_read(ptr, offset, 4)),
-            IoExpr::PtrReadI64 { ptr, offset } => Ok(self.emit_ptr_read(ptr, offset, 8)),
+            IoExpr::PtrReadU8 { ptr, offset } => {
+                if let (IoArg::Var(s), IoArg::Lit(k)) = (ptr, offset)
+                    && let Some(&val) = self.hoisted_struct_fields.get(&(s.clone(), *k, 11))
+                {
+                    return Ok(val);
+                }
+                Ok(self.emit_ptr_read(ptr, offset, 1))
+            }
+            IoExpr::PtrReadI32 { ptr, offset } => {
+                if let (IoArg::Var(s), IoArg::Lit(k)) = (ptr, offset)
+                    && let Some(&val) = self.hoisted_struct_fields.get(&(s.clone(), *k, 14))
+                {
+                    return Ok(val);
+                }
+                Ok(self.emit_ptr_read(ptr, offset, 4))
+            }
+            IoExpr::PtrReadI64 { ptr, offset } => {
+                if let (IoArg::Var(s), IoArg::Lit(k)) = (ptr, offset)
+                    && let Some(&val) = self.hoisted_struct_fields.get(&(s.clone(), *k, 18))
+                {
+                    return Ok(val);
+                }
+                Ok(self.emit_ptr_read(ptr, offset, 8))
+            }
             IoExpr::RegGet { reg } => {
                 let rid = self
                     .checked
@@ -9122,6 +9640,207 @@ impl AotIoCtx<'_, '_> {
                 }
                 None => {
                     self.hoisted_bytes_data.remove(&name);
+                }
+            }
+        }
+    }
+
+    fn emit_hoisted_struct_load(&mut self, var: &str, off: i64, kind: u8) -> ClVal {
+        let sv = self.b.use_var(self.vars[var]);
+        let direct_ptr_read = matches!(kind, 11 | 14 | 18);
+        let direct_fresh_buf = !direct_ptr_read
+            && self.fresh_buf_vars.get(var).is_some_and(|&alloc_size| {
+                off >= 0
+                    && (off as usize)
+                        .checked_add(kind as usize)
+                        .is_some_and(|end| end <= alloc_size)
+                    && off <= i32::MAX as i64
+            });
+        if direct_ptr_read || direct_fresh_buf {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            let is_null = self.b.ins().icmp(IntCC::Equal, sv, zero);
+            let ld_blk = self.new_block();
+            let done_blk = self.new_block();
+            self.b.append_block_param(done_blk, types::I64);
+            self.b
+                .ins()
+                .brif(is_null, done_blk, &[zero.into()], ld_blk, &[]);
+            self.b.switch_to_block(ld_blk);
+            self.b.seal_block(ld_blk);
+            let mf = MemFlagsData::new();
+            let p = if self.ptr_ty == types::I64 {
+                sv
+            } else {
+                self.b.ins().ireduce(self.ptr_ty, sv)
+            };
+            let v = match kind {
+                1 | 11 => self.b.ins().uload8(types::I64, mf, p, off as i32),
+                4 => self.b.ins().uload32(mf, p, off as i32),
+                14 => self.b.ins().sload32(mf, p, off as i32),
+                _ => self.b.ins().load(types::I64, mf, p, off as i32),
+            };
+            self.b.ins().jump(done_blk, &[v.into()]);
+            self.b.switch_to_block(done_blk);
+            self.b.seal_block(done_blk);
+            self.b.block_params(done_blk)[0]
+        } else {
+            let ov = self.b.ins().iconst(types::I64, off);
+            let fref = match kind {
+                1 => self.rt_refs.buf_get_u8,
+                4 => self.rt_refs.buf_get_u32,
+                _ => self.rt_refs.buf_get_i64,
+            };
+            let inst = self.b.ins().call(fref, &[sv, ov]);
+            self.b.inst_results(inst)[0]
+        }
+    }
+
+    fn enter_struct_field_licm(
+        &mut self,
+        body: &[IoStmt],
+        entry: StructLicmEntry<'_>,
+        loop_var: Option<&str>,
+        user_body_offset: usize,
+    ) -> Result<HoistedStructGuard, EvalError> {
+        const MAX_HOISTED_STRUCT_FIELDS: usize = 8;
+        let budget = MAX_HOISTED_STRUCT_FIELDS.saturating_sub(self.hoisted_struct_fields.len());
+        if budget == 0 || stmts_have_struct_alias_write(body) {
+            return Ok(HoistedStructGuard { saved: Vec::new() });
+        }
+
+        let mut counts: HashMap<(String, i64, u8), (usize, usize)> = HashMap::new();
+        let mut next_ord = 0usize;
+        collect_buf_get_candidates(body, &mut counts, &mut next_ord);
+        if counts.is_empty() {
+            return Ok(HoistedStructGuard { saved: Vec::new() });
+        }
+
+        let mut mutated = HashSet::new();
+        if let Some(lv) = loop_var {
+            mutated.insert(lv.to_string());
+        }
+        collect_mutated_vars(body, &mut mutated);
+
+        let mut buf_set_targets = HashSet::new();
+        let mut buf_set_non_var = false;
+        collect_buf_set_targets(body, &mut buf_set_targets, &mut buf_set_non_var);
+        let mutates_containers = stmts_mutate_container_mem(body);
+
+        let mut uncond_vars = HashSet::new();
+        if user_body_offset <= body.len() {
+            collect_uncond_buf_get_vars(&body[user_body_offset..], &mut uncond_vars);
+        }
+
+        let mut eligible: Vec<((String, i64, u8), usize, usize)> = counts
+            .into_iter()
+            .filter_map(|(key, (cnt, ord))| {
+                let (ref s, _, kind) = key;
+                if self.hoisted_struct_fields.contains_key(&key)
+                    || !self.vars.contains_key(s)
+                    || mutated.contains(s)
+                {
+                    return None;
+                }
+                let is_fresh = self.fresh_buf_vars.contains_key(s);
+                let is_struct_param = self.struct_param_vars.contains(s);
+                if buf_set_targets.contains(s) {
+                    return None;
+                }
+                if buf_set_non_var && !is_fresh {
+                    return None;
+                }
+                if !is_fresh
+                    && buf_set_targets
+                        .iter()
+                        .any(|t| !self.fresh_buf_vars.contains_key(t))
+                {
+                    return None;
+                }
+                // Untyped `PtrRead*` (neither fresh `BufAlloc` nor typed struct param) could point
+                // into a `bytes`/`vec`/`arr`/`map` buffer; never hoist across container mutations.
+                if matches!(kind, 11 | 14 | 18)
+                    && !is_fresh
+                    && !is_struct_param
+                    && mutates_containers
+                {
+                    return None;
+                }
+                if !is_fresh && !is_struct_param && !uncond_vars.contains(s) {
+                    return None;
+                }
+                Some((key, cnt, ord))
+            })
+            .collect();
+
+        if eligible.is_empty() {
+            return Ok(HoistedStructGuard { saved: Vec::new() });
+        }
+
+        // Hottest fields first, ties broken deterministically by first-seen order.
+        eligible.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        eligible.truncate(budget);
+
+        let enter_cond = match entry {
+            StructLicmEntry::Slt(sv, ev) => Some(self.b.ins().icmp(IntCC::SignedLessThan, sv, ev)),
+            StructLicmEntry::Arg(arg) => {
+                let cv = self.eval_arg(arg);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                Some(self.b.ins().icmp(IntCC::NotEqual, cv, zero))
+            }
+            StructLicmEntry::Expr(expr) => {
+                let cv = self.eval_expr(expr)?;
+                let zero = self.b.ins().iconst(types::I64, 0);
+                Some(self.b.ins().icmp(IntCC::NotEqual, cv, zero))
+            }
+            StructLicmEntry::Always => None,
+        };
+
+        let hoisted_vals: Vec<ClVal> = if let Some(enter) = enter_cond {
+            let hoist_blk = self.new_block();
+            let pre_done = self.new_block();
+            let zero = self.b.ins().iconst(types::I64, 0);
+            let mut skip_args = Vec::with_capacity(eligible.len());
+            for _ in &eligible {
+                self.b.append_block_param(pre_done, types::I64);
+                skip_args.push(zero.into());
+            }
+            self.b
+                .ins()
+                .brif(enter, hoist_blk, &[], pre_done, &skip_args);
+            self.b.switch_to_block(hoist_blk);
+            self.b.seal_block(hoist_blk);
+            let mut loaded_args = Vec::with_capacity(eligible.len());
+            for ((s, k, kind), _, _) in &eligible {
+                let v = self.emit_hoisted_struct_load(s, *k, *kind);
+                loaded_args.push(v.into());
+            }
+            self.b.ins().jump(pre_done, &loaded_args);
+            self.b.switch_to_block(pre_done);
+            self.b.seal_block(pre_done);
+            self.b.block_params(pre_done).to_vec()
+        } else {
+            eligible
+                .iter()
+                .map(|((s, k, kind), _, _)| self.emit_hoisted_struct_load(s, *k, *kind))
+                .collect()
+        };
+
+        let mut saved = Vec::with_capacity(eligible.len());
+        for ((key, _, _), val) in eligible.into_iter().zip(hoisted_vals) {
+            let prev = self.hoisted_struct_fields.insert(key.clone(), val);
+            saved.push((key, prev));
+        }
+        Ok(HoistedStructGuard { saved })
+    }
+
+    fn exit_struct_field_licm(&mut self, guard: HoistedStructGuard) {
+        for (key, prev) in guard.saved {
+            match prev {
+                Some(v) => {
+                    self.hoisted_struct_fields.insert(key, v);
+                }
+                None => {
+                    self.hoisted_struct_fields.remove(&key);
                 }
             }
         }
@@ -16067,6 +16786,522 @@ pub(crate) fn simplify_ios(ios: &mut [IoDef]) {
     }
 }
 
+// =========================================================================
+// Sound Intra-Block & Dominating Common Subexpression Elimination (`cse_ios`)
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CseArg {
+    Var(String),
+    Lit(i64),
+    Str(String),
+}
+
+impl From<&IoArg> for CseArg {
+    fn from(arg: &IoArg) -> Self {
+        match arg {
+            IoArg::Var(v) => CseArg::Var(v.clone()),
+            IoArg::Lit(n) => CseArg::Lit(*n),
+            IoArg::Str(s) => CseArg::Str(s.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CseKey {
+    Bin(BinOp, CseArg, CseArg),
+    Un(UnOp, CseArg),
+    Sel(CseArg, CseArg, CseArg),
+    BytesPtr(CseArg),
+    BytesLen(CseArg),
+    VecPtr(CseArg),
+    VecLen(CseArg),
+    ArrLen(CseArg),
+    ConstLen(String),
+    RegGet(String),
+}
+
+impl CseKey {
+    fn visit_vars(&self, f: &mut impl FnMut(&str)) {
+        let mut check = |a: &CseArg| {
+            if let CseArg::Var(v) = a {
+                f(v.as_str());
+            }
+        };
+        match self {
+            CseKey::Bin(_, a, b) => {
+                check(a);
+                check(b);
+            }
+            CseKey::Un(_, a)
+            | CseKey::BytesPtr(a)
+            | CseKey::BytesLen(a)
+            | CseKey::VecPtr(a)
+            | CseKey::VecLen(a)
+            | CseKey::ArrLen(a) => check(a),
+            CseKey::Sel(c, t, fv) => {
+                check(c);
+                check(t);
+                check(fv);
+            }
+            CseKey::ConstLen(_) | CseKey::RegGet(_) => {}
+        }
+    }
+
+    fn uses_var(&self, var: &str) -> bool {
+        let mut found = false;
+        self.visit_vars(&mut |v| {
+            if v == var {
+                found = true;
+            }
+        });
+        found
+    }
+}
+
+/// Canonicalizes a pure, non-trapping `IoExpr` into a `CseKey` (normalizing operand order for
+/// commutative binary ops).
+fn expr_to_cse_key(expr: &IoExpr) -> Option<CseKey> {
+    match expr {
+        IoExpr::Bin { op, a, b } => {
+            let commutative = match op {
+                BinOp::Add
+                | BinOp::Mul
+                | BinOp::Min
+                | BinOp::Max
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Xor
+                | BinOp::Eq
+                | BinOp::Ne => true,
+                BinOp::Sub
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge => false,
+                BinOp::Div | BinOp::Divz | BinOp::Rem | BinOp::Mod => return None,
+            };
+            let mut ca = CseArg::from(a);
+            let mut cb = CseArg::from(b);
+            if commutative && cb < ca {
+                std::mem::swap(&mut ca, &mut cb);
+            }
+            Some(CseKey::Bin(*op, ca, cb))
+        }
+        IoExpr::Un { op, a } => Some(CseKey::Un(*op, CseArg::from(a))),
+        IoExpr::Sel { cond, t, f } => Some(CseKey::Sel(
+            CseArg::from(cond),
+            CseArg::from(t),
+            CseArg::from(f),
+        )),
+        IoExpr::BytesPtr { buf } => Some(CseKey::BytesPtr(CseArg::from(buf))),
+        IoExpr::BytesLen { buf } => Some(CseKey::BytesLen(CseArg::from(buf))),
+        IoExpr::VecPtr { vec } => Some(CseKey::VecPtr(CseArg::from(vec))),
+        IoExpr::VecLen { vec } => Some(CseKey::VecLen(CseArg::from(vec))),
+        IoExpr::ArrLen { arr } => Some(CseKey::ArrLen(CseArg::from(arr))),
+        IoExpr::ConstLen { name } => Some(CseKey::ConstLen(name.clone())),
+        IoExpr::RegGet { reg } => Some(CseKey::RegGet(reg.clone())),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Default)]
+struct CseTable {
+    avail: HashMap<CseKey, String>,
+    by_var: HashMap<String, Vec<CseKey>>,
+}
+
+impl CseTable {
+    fn get(&self, key: &CseKey) -> Option<&str> {
+        self.avail.get(key).map(String::as_str)
+    }
+
+    fn insert(&mut self, key: CseKey, holder: String) {
+        self.by_var
+            .entry(holder.clone())
+            .or_default()
+            .push(key.clone());
+        key.visit_vars(&mut |v| {
+            if v != holder {
+                self.by_var
+                    .entry(v.to_string())
+                    .or_default()
+                    .push(key.clone());
+            }
+        });
+        self.avail.insert(key, holder);
+    }
+
+    fn invalidate_var(&mut self, var: &str) {
+        if let Some(keys) = self.by_var.remove(var) {
+            for k in keys {
+                if self
+                    .avail
+                    .get(&k)
+                    .is_some_and(|h| h == var || k.uses_var(var))
+                {
+                    self.avail.remove(&k);
+                }
+            }
+        }
+    }
+
+    fn invalidate_bytes(&mut self, target: Option<&str>, fresh_bytes: &HashSet<String>) {
+        if let Some(t) = target
+            && fresh_bytes.contains(t)
+        {
+            self.avail.remove(&CseKey::BytesPtr(CseArg::Var(t.to_string())));
+            self.avail.remove(&CseKey::BytesLen(CseArg::Var(t.to_string())));
+            return;
+        }
+        self.avail.retain(|k, _| match k {
+            CseKey::BytesPtr(arg) | CseKey::BytesLen(arg) => {
+                matches!(arg, CseArg::Var(v) if fresh_bytes.contains(v) && target != Some(v.as_str()))
+            }
+            _ => true,
+        });
+    }
+
+    fn invalidate_vec(&mut self, target: Option<&str>, fresh_vecs: &HashSet<String>) {
+        if let Some(t) = target
+            && fresh_vecs.contains(t)
+        {
+            self.avail.remove(&CseKey::VecPtr(CseArg::Var(t.to_string())));
+            self.avail.remove(&CseKey::VecLen(CseArg::Var(t.to_string())));
+            return;
+        }
+        self.avail.retain(|k, _| match k {
+            CseKey::VecPtr(arg) | CseKey::VecLen(arg) => {
+                matches!(arg, CseArg::Var(v) if fresh_vecs.contains(v) && target != Some(v.as_str()))
+            }
+            _ => true,
+        });
+    }
+
+    fn invalidate_regs(&mut self) {
+        self.avail.retain(|k, _| !matches!(k, CseKey::RegGet(_)));
+    }
+
+    fn apply_effects(
+        &mut self,
+        eff: &CseEffects,
+        fresh_bytes: &HashSet<String>,
+        fresh_vecs: &HashSet<String>,
+    ) {
+        for v in &eff.mutated_vars {
+            self.invalidate_var(v);
+        }
+        if eff.mutated_any_nonfresh_bytes {
+            self.invalidate_bytes(None, fresh_bytes);
+        }
+        for b in &eff.mutated_fresh_bytes {
+            self.invalidate_bytes(Some(b), fresh_bytes);
+        }
+        if eff.mutated_any_nonfresh_vecs {
+            self.invalidate_vec(None, fresh_vecs);
+        }
+        for v in &eff.mutated_fresh_vecs {
+            self.invalidate_vec(Some(v), fresh_vecs);
+        }
+        if eff.mutated_regs {
+            self.invalidate_regs();
+        }
+    }
+}
+
+#[derive(Default)]
+struct CseEffects {
+    mutated_vars: HashSet<String>,
+    mutated_fresh_bytes: HashSet<String>,
+    mutated_any_nonfresh_bytes: bool,
+    mutated_fresh_vecs: HashSet<String>,
+    mutated_any_nonfresh_vecs: bool,
+    mutated_regs: bool,
+}
+
+fn note_bytes_mutation(arg: Option<&IoArg>, fresh_bytes: &HashSet<String>, eff: &mut CseEffects) {
+    if let Some(IoArg::Var(b)) = arg
+        && fresh_bytes.contains(b)
+    {
+        eff.mutated_fresh_bytes.insert(b.clone());
+    } else {
+        eff.mutated_any_nonfresh_bytes = true;
+    }
+}
+
+fn note_vec_mutation(arg: Option<&IoArg>, fresh_vecs: &HashSet<String>, eff: &mut CseEffects) {
+    if let Some(IoArg::Var(v)) = arg
+        && fresh_vecs.contains(v)
+    {
+        eff.mutated_fresh_vecs.insert(v.clone());
+    } else {
+        eff.mutated_any_nonfresh_vecs = true;
+    }
+}
+
+fn collect_cse_expr_effects(
+    expr: &IoExpr,
+    fresh_bytes: &HashSet<String>,
+    fresh_vecs: &HashSet<String>,
+    eff: &mut CseEffects,
+) {
+    match expr {
+        IoExpr::IoCall { .. } | IoExpr::ExtCall { .. } => {
+            eff.mutated_any_nonfresh_bytes = true;
+            eff.mutated_any_nonfresh_vecs = true;
+            eff.mutated_regs = true;
+        }
+        IoExpr::StepTx { .. } => {
+            eff.mutated_regs = true;
+        }
+        IoExpr::FileRead { .. }
+        | IoExpr::IoReadAll { .. }
+        | IoExpr::MemCompress { .. }
+        | IoExpr::MemDecompress { .. } => {
+            eff.mutated_any_nonfresh_bytes = true;
+        }
+        IoExpr::IoRead { .. } | IoExpr::FmtI64 { .. } => {
+            eff.mutated_any_nonfresh_bytes = true;
+            eff.mutated_any_nonfresh_vecs = true;
+        }
+        IoExpr::ProcExec { out_buf, .. } => {
+            note_bytes_mutation(Some(out_buf), fresh_bytes, eff);
+        }
+        IoExpr::VecPop { vec } => {
+            note_vec_mutation(Some(vec), fresh_vecs, eff);
+        }
+        IoExpr::IoPoll { ready, .. } => {
+            note_vec_mutation(Some(ready), fresh_vecs, eff);
+        }
+        _ => {}
+    }
+}
+
+fn collect_cse_stmt_effects(
+    stmts: &[IoStmt],
+    fresh_bytes: &HashSet<String>,
+    fresh_vecs: &HashSet<String>,
+    eff: &mut CseEffects,
+) {
+    for s in stmts {
+        match s {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                collect_cse_expr_effects(expr, fresh_bytes, fresh_vecs, eff);
+                eff.mutated_vars.insert(name.clone());
+            }
+            IoStmt::Expr(expr) | IoStmt::Return { expr: Some(expr) } => {
+                collect_cse_expr_effects(expr, fresh_bytes, fresh_vecs, eff);
+            }
+            IoStmt::BytesPush { buf, .. }
+            | IoStmt::BytesPushU8 { buf, .. }
+            | IoStmt::BytesPushI64 { buf, .. }
+            | IoStmt::BytesClear { buf } => {
+                note_bytes_mutation(Some(buf), fresh_bytes, eff);
+            }
+            IoStmt::VecPush { vec, .. }
+            | IoStmt::VecClear { vec }
+            | IoStmt::VecTrunc { vec, .. }
+            | IoStmt::VecSort { vec } => {
+                note_vec_mutation(Some(vec), fresh_vecs, eff);
+            }
+            IoStmt::BufSetI32 { .. }
+            | IoStmt::BufSetI64 { .. }
+            | IoStmt::BufSetU8 { .. }
+            | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::MemCopy { .. }
+            | IoStmt::MemSet { .. } => {
+                eff.mutated_any_nonfresh_bytes = true;
+                eff.mutated_any_nonfresh_vecs = true;
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_cse_stmt_effects(body, fresh_bytes, fresh_vecs, eff);
+                collect_cse_stmt_effects(else_body, fresh_bytes, fresh_vecs, eff);
+            }
+            IoStmt::While { body, .. } => {
+                collect_cse_stmt_effects(body, fresh_bytes, fresh_vecs, eff);
+            }
+            IoStmt::ForRange { var, body, .. } => {
+                eff.mutated_vars.insert(var.clone());
+                collect_cse_stmt_effects(body, fresh_bytes, fresh_vecs, eff);
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                eff.mutated_vars.insert(id_var.clone());
+                collect_cse_stmt_effects(body, fresh_bytes, fresh_vecs, eff);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn invalidate_cse_expr_effects(
+    expr: &IoExpr,
+    table: &mut CseTable,
+    fresh_bytes: &HashSet<String>,
+    fresh_vecs: &HashSet<String>,
+) {
+    let mut eff = CseEffects::default();
+    collect_cse_expr_effects(expr, fresh_bytes, fresh_vecs, &mut eff);
+    table.apply_effects(&eff, fresh_bytes, fresh_vecs);
+}
+
+/// Runs sound intra-block & dominating Common Subexpression Elimination on `stmts`,
+/// returning `true` if control unconditionally terminates (never falls through).
+fn cse_io_stmts(
+    stmts: &mut [IoStmt],
+    table: &mut CseTable,
+    fresh_bytes: &HashSet<String>,
+    fresh_vecs: &HashSet<String>,
+    hits: &mut usize,
+) -> bool {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                let key = expr_to_cse_key(expr);
+                let mut replaced = false;
+                if let Some(ref k) = key
+                    && let Some(prev_var) = table.get(k)
+                    && prev_var != name.as_str()
+                {
+                    *expr = IoExpr::Val(IoArg::Var(prev_var.to_string()));
+                    *hits += 1;
+                    replaced = true;
+                }
+                if !replaced {
+                    invalidate_cse_expr_effects(expr, table, fresh_bytes, fresh_vecs);
+                }
+                table.invalidate_var(name);
+                if !replaced
+                    && let Some(k) = key
+                    && !k.uses_var(name)
+                {
+                    table.insert(k, name.clone());
+                }
+            }
+            IoStmt::Expr(expr) => {
+                if let Some(k) = expr_to_cse_key(expr)
+                    && let Some(prev_var) = table.get(&k)
+                {
+                    *expr = IoExpr::Val(IoArg::Var(prev_var.to_string()));
+                    *hits += 1;
+                } else {
+                    invalidate_cse_expr_effects(expr, table, fresh_bytes, fresh_vecs);
+                }
+            }
+            IoStmt::BytesPush { buf, .. }
+            | IoStmt::BytesPushU8 { buf, .. }
+            | IoStmt::BytesPushI64 { buf, .. }
+            | IoStmt::BytesClear { buf } => {
+                let target = match buf {
+                    IoArg::Var(b) => Some(b.as_str()),
+                    _ => None,
+                };
+                table.invalidate_bytes(target, fresh_bytes);
+            }
+            IoStmt::VecPush { vec, .. }
+            | IoStmt::VecClear { vec }
+            | IoStmt::VecTrunc { vec, .. }
+            | IoStmt::VecSort { vec } => {
+                let target = match vec {
+                    IoArg::Var(v) => Some(v.as_str()),
+                    _ => None,
+                };
+                table.invalidate_vec(target, fresh_vecs);
+            }
+            IoStmt::BufSetI32 { .. }
+            | IoStmt::BufSetI64 { .. }
+            | IoStmt::BufSetU8 { .. }
+            | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::MemCopy { .. }
+            | IoStmt::MemSet { .. } => {
+                table.invalidate_bytes(None, fresh_bytes);
+                table.invalidate_vec(None, fresh_vecs);
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut then_table = table.clone();
+                let mut else_table = table.clone();
+                let then_term = cse_io_stmts(body, &mut then_table, fresh_bytes, fresh_vecs, hits);
+                let else_term =
+                    cse_io_stmts(else_body, &mut else_table, fresh_bytes, fresh_vecs, hits);
+                match (then_term, else_term) {
+                    (true, true) => return true,
+                    (true, false) => *table = else_table,
+                    (false, true) => *table = then_table,
+                    (false, false) => {
+                        let mut eff = CseEffects::default();
+                        collect_cse_stmt_effects(body, fresh_bytes, fresh_vecs, &mut eff);
+                        collect_cse_stmt_effects(else_body, fresh_bytes, fresh_vecs, &mut eff);
+                        table.apply_effects(&eff, fresh_bytes, fresh_vecs);
+                    }
+                }
+            }
+            IoStmt::While { body, .. } => {
+                let mut eff = CseEffects::default();
+                collect_cse_stmt_effects(body, fresh_bytes, fresh_vecs, &mut eff);
+                table.apply_effects(&eff, fresh_bytes, fresh_vecs);
+                let mut body_table = table.clone();
+                let _ = cse_io_stmts(body, &mut body_table, fresh_bytes, fresh_vecs, hits);
+            }
+            IoStmt::ForRange { var, body, .. } => {
+                let mut eff = CseEffects::default();
+                eff.mutated_vars.insert(var.clone());
+                collect_cse_stmt_effects(body, fresh_bytes, fresh_vecs, &mut eff);
+                table.apply_effects(&eff, fresh_bytes, fresh_vecs);
+                let mut body_table = table.clone();
+                let _ = cse_io_stmts(body, &mut body_table, fresh_bytes, fresh_vecs, hits);
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                let mut eff = CseEffects::default();
+                eff.mutated_vars.insert(id_var.clone());
+                collect_cse_stmt_effects(body, fresh_bytes, fresh_vecs, &mut eff);
+                table.apply_effects(&eff, fresh_bytes, fresh_vecs);
+                let mut body_table = table.clone();
+                let _ = cse_io_stmts(body, &mut body_table, fresh_bytes, fresh_vecs, hits);
+            }
+            IoStmt::Return { expr } => {
+                if let Some(e) = expr
+                    && let Some(k) = expr_to_cse_key(e)
+                    && let Some(prev_var) = table.get(&k)
+                {
+                    *e = IoExpr::Val(IoArg::Var(prev_var.to_string()));
+                    *hits += 1;
+                }
+                return true;
+            }
+            IoStmt::Break | IoStmt::Continue | IoStmt::Exit { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Runs sound intra-block & dominating CSE across every `IoDef` in `ios`, returning the total
+/// number of redundant subexpressions eliminated.
+pub(crate) fn cse_ios_with_stats(ios: &mut [IoDef]) -> usize {
+    let mut hits = 0usize;
+    for io in ios.iter_mut() {
+        let (fresh_bytes, fresh_vecs) = compute_fresh_handles(io);
+        let mut table = CseTable::default();
+        let _ = cse_io_stmts(&mut io.body, &mut table, &fresh_bytes, &fresh_vecs, &mut hits);
+    }
+    hits
+}
+
+/// Runs sound intra-block & dominating CSE across every `IoDef` in `ios`.
+#[allow(dead_code)]
+pub(crate) fn cse_ios(ios: &mut [IoDef]) {
+    let _ = cse_ios_with_stats(ios);
+}
+
 /// Conservative purity predicate for `IoExpr`: returns `true` ONLY for expressions with zero
 /// side effects and zero possibility of trapping (never calls, allocations, writes, raw pointer
 /// reads, or I/O).
@@ -20455,6 +21690,426 @@ io main ()
         assert_eq!(
             aot_res, jit_res,
             "AOT inline map_add_i64/map_set_i64/map_get_ptr/map_get_len must match JIT bit-for-bit!"
+        );
+    }
+
+    #[test]
+    fn v050_cse_eliminates_redundant_exprs_and_invalidates_soundly() {
+        let src = r#"
+const LUT = [10, 20, 30, 40]
+
+state CseState
+reg counter 0..10000 7
+
+tx bump (d: 0..1000)
+reg_set counter (min (reg_get counter + d) 10000)
+
+io helper_push_bytes (b:bytes)
+  bytes_push_u8 b 65
+
+io run_cse_pure (a, b, flag, ro:bytes, v:vec)
+  # 1. Duplicate Bin + commutative normalization (a+b == b+a, a*b == b*a, a^b == b^a)
+  s1 = a + b
+  s2 = b + a
+  m1 = a * b
+  m2 = b * a
+  x1 = a ^ b
+  x2 = b ^ a
+  n1 = neg a
+  n2 = neg a
+
+  # 2. Duplicate BytesPtr / BytesLen / VecPtr / VecLen / ConstLen
+  bytes_push_u8 ro 104
+  bytes_push_u8 ro 105
+  p1 = bytes_ptr ro
+  p2 = bytes_ptr ro
+  l1 = bytes_len ro
+  l2 = bytes_len ro
+
+  vec_push v 11
+  vec_push v 22
+  vp1 = vec_ptr v
+  vp2 = vec_ptr v
+  vl1 = vec_len v
+  vl2 = vec_len v
+
+  cl1 = const_len LUT
+  cl2 = const_len LUT
+
+  # Sound invalidation: var reassignment (`a = a + 1` and `s1 = s1 + 100`)
+  a = a + 1
+  s3 = a + b
+  s1 = s1 + 100
+
+  # Sound invalidation: bytes_push on `ro` invalidates BytesLen(ro)
+  bytes_push_u8 ro 33
+  l3 = bytes_len ro
+
+  # Sound invalidation: vec_push invalidates VecLen(v)
+  vec_push v 33
+  vl3 = vec_len v
+
+  # Sound invalidation across If/Else branches
+  iv = a + b
+  if flag != 0
+    a = a + 10
+    in_then = a + b
+  else
+    in_else = a + b
+  end
+  after_if = a + b
+
+  # Sound invalidation across ForRange & While loops
+  acc = 0
+  for i in 0..4
+    # Loop-invariant `ro` length stays valid; `i + 1` must NOT leak across iters
+    li1 = bytes_len ro
+    li2 = bytes_len ro
+    step_v = i + 1
+    acc = acc + li1 + li2 + step_v
+  end
+
+  w = 0
+  wsum = 0
+  while w < 3
+    wsum = wsum + w + (a + b)
+    w = w + 1
+  end
+
+  peq = (p1 == p2) + (vp1 == vp2)
+  return s1 + s2 + m1 + m2 + x1 + x2 + n1 + n2 + l1 + l2 + l3 + vl1 + vl2 + vl3 + cl1 + cl2 + s3 + iv + after_if + acc + wsum + peq
+
+io run_cse_state_and_alias ()
+  # Sound RegGet CSE + StepTx invalidation
+  rg1 = reg_get counter
+  rg2 = reg_get counter
+  _ = step bump 5
+  rg3 = reg_get counter
+  # Sound aliased bytes invalidation across IoCall + fresh bytes preserved across aliased push
+  fresh_b = bytes_new 8
+  bytes_push_u8 fresh_b 9
+  fb1 = bytes_len fresh_b
+  ab = bytes_new 8
+  bytes_push_u8 ab 1
+  al1 = bytes_len ab
+  _ = helper_push_bytes ab
+  al2 = bytes_len ab
+  fb2 = bytes_len fresh_b
+  # Expected: 7 + 7 + 12 + 1 + 2 + 1 + 1 = 31
+  return rg1 + rg2 + rg3 + al1 + al2 + fb1 + fb2
+
+io main ()
+  ro1 = bytes_new 16
+  v1 = vec_new 8
+  r1 = run_cse_pure 3 5 1 ro1 v1
+  ro2 = bytes_new 16
+  v2 = vec_new 8
+  r2 = run_cse_pure 3 5 0 ro2 v2
+  r3 = run_cse_state_and_alias
+  if r3 != 31
+    exit 9
+  end
+  out = bytes_new 32
+  bytes_push_i64 out (r1 + r2)
+  bytes_push_u8 out 10
+  _ = io_write 1 (bytes_ptr out) (bytes_len out)
+  exit 0
+"#;
+        // 1. IR-level CSE verification: ensure CSE hits on Bin, Un, BytesPtr/Len, VecPtr/Len,
+        //    ConstLen, RegGet, and loop-invariant BytesLen.
+        let mut ios = parse_ios(src);
+        simplify_ios(&mut ios);
+        let hits = cse_ios_with_stats(&mut ios);
+        assert!(
+            hits >= 12,
+            "expected >= 12 CSE hits (Bin commutative, Un, BytesPtr/Len, VecPtr/Len, ConstLen, RegGet, fresh-bytes across IoCall, loop-invariant), got {hits}"
+        );
+
+        // Verify `bytes_len ro` inside the ForRange loop was CSE'd (only 2 BytesLen(ro) left:
+        // 1 before bytes_push_u8, 1 after bytes_push_u8; duplicate & loop copies eliminated).
+        simplify_ios(&mut ios);
+        let _ = eliminate_dead_pure_stores_with_stats(&mut ios);
+        let pure_body = &ios.iter().find(|i| i.name == "run_cse_pure").unwrap().body;
+        let bytes_len_ro_count = pure_body
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    IoStmt::Let {
+                        expr: IoExpr::BytesLen {
+                            buf: IoArg::Var(b)
+                        },
+                        ..
+                    } if b == "ro"
+                )
+            })
+            .count();
+        assert_eq!(
+            bytes_len_ro_count, 2,
+            "expected exactly 2 BytesLen(ro) calls (1 before push, 1 after push; duplicate & loop copies eliminated), got {bytes_len_ro_count}"
+        );
+
+        // 2. Full JIT vs AOT bit-for-bit execution parity!
+        let module = ultra_ir::parse_module(src).expect("parse v050 CSE module");
+        let checked = ultra_check::check_module(module).expect("check v050 CSE module");
+
+        let mut jit = crate::UltraJit::new().expect("create UltraJit");
+        jit.compile_module(&checked).expect("compile JIT");
+        let jit_fn = jit
+            .get_native_io(checked.module.content_hash(), "run_cse_pure")
+            .expect("JIT run_cse_pure");
+        let r1 = jit_fn([
+            3i64,
+            5,
+            1,
+            crate::io_jit::ultra_bytes_new(16),
+            crate::io_jit::ultra_vec_new(8),
+        ]
+        .as_ptr());
+        let r2 = jit_fn([
+            3i64,
+            5,
+            0,
+            crate::io_jit::ultra_bytes_new(16),
+            crate::io_jit::ultra_vec_new(8),
+        ]
+        .as_ptr());
+        let jit_total = r1 + r2;
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("ultra_v050_cse_test_{pid}"));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "v050 CSE AOT execution failed: {:?} {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let aot_total: i64 = String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .trim()
+            .parse()
+            .expect("parse AOT result");
+        assert_eq!(
+            aot_total, jit_total,
+            "AOT CSE output must match JIT bit-for-bit!"
+        );
+    }
+
+    #[test]
+    fn v050_struct_field_licm_parity_and_null_and_aliasing_soundness() {
+        let src = r#"
+struct Cfg
+  a:i64
+  b:i64
+  scale:i32
+  tag:u8
+
+struct Acc
+  total:i64
+
+io sum_param_for (cfg:Cfg, n)
+  acc = 0
+  for i in 0..n
+    acc = acc + cfg.a + cfg.b + cfg.scale + cfg.tag + i
+  end
+  return acc
+
+io sum_param_while (cfg:Cfg, n)
+  acc = 0
+  i = 0
+  while i < n
+    acc = acc + cfg.a * cfg.scale + cfg.b + cfg.tag
+    i = i + 1
+  end
+  return acc
+
+io sum_fresh_local_and_mutable_acc (cfg:Cfg, n)
+  local_cfg = alloc Cfg
+  local_cfg.a = 13
+  local_cfg.b = 29
+  local_cfg.scale = 3
+  local_cfg.tag = 7
+  st = alloc Acc
+  st.total = 0
+  for i in 0..n
+    # Both `local_cfg.*` (fresh RO) and `cfg.*` (param RO, non-aliasing with fresh `st`)
+    # can be hoisted while `st.total` MUST be updated every iteration!
+    st.total = st.total + local_cfg.a + local_cfg.b + local_cfg.scale + local_cfg.tag + cfg.a
+  end
+  return st.total
+
+io direct_mut_must_not_hoist (n)
+  s = alloc Cfg
+  s.a = 1
+  acc = 0
+  for i in 0..n
+    acc = acc + s.a
+    s.a = s.a + 2
+  end
+  return acc
+
+io aliased_mut_must_not_hoist (n)
+  s = alloc Cfg
+  s.a = 10
+  alias:Cfg = s
+  acc = 0
+  for i in 0..n
+    acc = acc + s.a
+    alias.a = alias.a + 3
+  end
+  return acc
+
+io ptr_write_mut_must_not_hoist (n)
+  s = alloc Cfg
+  s.a = 5
+  acc = 0
+  for i in 0..n
+    acc = acc + s.a
+    ptr_write_i64 s 0 (s.a + 4)
+  end
+  return acc
+
+io buf_get_ro_and_neg_i32 (n)
+  s = alloc Cfg
+  s.a = 11
+  s.b = 22
+  s.scale = (0 - 7)
+  s.tag = 200
+  acc = 0
+  for i in 0..n
+    # Exercise both BufGet* and signed PtrReadI32 (-7) hoisting!
+    acc = acc + (buf_get_i64 s 0) + (buf_get_i64 s 8) + s.scale + (buf_get_u8 s 20)
+  end
+  return acc
+
+io untyped_ptr_read_bytes_mut_must_not_hoist (n)
+  b = bytes_new 16
+  bytes_push_u8 b 10
+  p = bytes_ptr b
+  acc = 0
+  for i in 0..n
+    acc = acc + (ptr_read_u8 p 0)
+    bytes_set b 0 (10 + i + 1)
+  end
+  return acc
+
+io main ()
+  cfg = alloc Cfg
+  cfg.a = 100
+  cfg.b = 200
+  cfg.scale = 5
+  cfg.tag = 250
+
+  # 1. Read-only ForRange & While hoisting on valid struct
+  r1 = sum_param_for cfg 10
+  r2 = sum_param_while cfg 10
+
+  # 2. Fresh local RO struct + fresh local mutable Acc struct
+  r3 = sum_fresh_local_and_mutable_acc cfg 10
+
+  # 3. NULL struct with 0 iterations AND >0 iterations (must NEVER crash!)
+  r4 = sum_param_for 0 0
+  r5 = sum_param_while 0 0
+  r6 = sum_param_for 0 5
+  r7 = sum_param_while 0 5
+
+  # 4. Invalid non-zero pointer with 0 iterations (must NEVER execute hoisted load!)
+  r8 = sum_param_for 42 0
+  r9 = sum_param_while 42 0
+
+  # 5. Direct, aliased, and ptr_write mutations inside loop (must NOT wrongly hoist!)
+  r10 = direct_mut_must_not_hoist 8
+  r11 = aliased_mut_must_not_hoist 8
+  r12 = ptr_write_mut_must_not_hoist 8
+
+  # 6. BufGet* + negative i32 sign-extension + untyped ptr_read across bytes_set
+  r13 = buf_get_ro_and_neg_i32 6
+  r14 = untyped_ptr_read_bytes_mut_must_not_hoist 5
+
+  total = r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 + r12 + r13 + r14
+  out = bytes_new 32
+  bytes_push_i64 out total
+  bytes_push_u8 out 10
+  _ = io_write 1 (bytes_ptr out) (bytes_len out)
+  exit 0
+"#;
+        let module = ultra_ir::parse_module(src).expect("parse v050 struct LICM module");
+        let checked = ultra_check::check_module(module).expect("check v050 struct LICM module");
+
+        // Verify JIT ground truth on `sum_param_for` & `sum_param_while` (native JIT),
+        // plus exact analytical ground truth for all 12 cases (including `alloc Cfg` fresh
+        // local RO + mutable Acc, NULL 0-iter & >0-iter, invalid ptr 0-iter, and direct/aliased/ptr_write mut).
+        let mut jit = crate::UltraJit::new().expect("create UltraJit");
+        jit.compile_module(&checked).expect("compile JIT");
+        let h = checked.module.content_hash();
+        let jit_for = jit.get_native_io(h, "sum_param_for").expect("JIT sum_param_for");
+        let jit_while = jit
+            .get_native_io(h, "sum_param_while")
+            .expect("JIT sum_param_while");
+
+        #[repr(C)]
+        struct CfgMem {
+            a: i64,
+            b: i64,
+            scale: i32,
+            tag: u8,
+            _pad: [u8; 3],
+        }
+        let cfg_mem = CfgMem {
+            a: 100,
+            b: 200,
+            scale: 5,
+            tag: 250,
+            _pad: [0; 3],
+        };
+        let cfg_ptr = (&cfg_mem as *const CfgMem) as usize as i64;
+        let r1 = jit_for([cfg_ptr, 10].as_ptr());
+        let r2 = jit_while([cfg_ptr, 10].as_ptr());
+        let r3 = 1520i64; // 10 * (13 + 29 + 3 + 7 + 100)
+        let r4 = jit_for([0, 0].as_ptr());
+        let r5 = jit_while([0, 0].as_ptr());
+        let r6 = jit_for([0, 5].as_ptr());
+        let r7 = jit_while([0, 5].as_ptr());
+        let r8 = jit_for([42, 0].as_ptr());
+        let r9 = jit_while([42, 0].as_ptr());
+        let r10 = 64i64; // 1+3+5+7+9+11+13+15
+        let r11 = 164i64; // 10+13+16+19+22+25+28+31
+        let r12 = 152i64; // 5+9+13+17+21+25+29+33
+        let r13 = 1356i64; // 6 * (11 + 22 - 7 + 200)
+        let r14 = 60i64; // 10 + 11 + 12 + 13 + 14
+        assert_eq!(r1, 5595); // 10*(100+200+5+250) + 45
+        assert_eq!(r2, 9500); // 10*(500+200+250)
+        assert_eq!(r4, 0);
+        assert_eq!(r5, 0);
+        assert_eq!(r6, 10); // 0+1+2+3+4
+        assert_eq!(r7, 0);
+        assert_eq!(r8, 0);
+        assert_eq!(r9, 0);
+        let jit_total = r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 + r12 + r13 + r14;
+
+        // Verify AOT bit-for-bit parity!
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("ultra_v050_struct_licm_test_{pid}"));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "v050 struct LICM AOT execution failed: {:?} {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let aot_total: i64 = String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .trim()
+            .parse()
+            .expect("parse AOT result");
+        assert_eq!(
+            aot_total, jit_total,
+            "AOT struct field LICM output must match JIT bit-for-bit!"
         );
     }
 }

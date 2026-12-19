@@ -9245,3 +9245,326 @@ end
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v050_aot_cse_and_struct_field_licm() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_v050_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"state V050State
+reg cnt 0..100 7
+inv cnt_bound reg_bound cnt <= 100
+tx INC (d:1..5)
+  guard cnt + d <= 100
+  cnt += d
+  return cnt
+
+struct Cfg
+  a:i64
+  b:i64
+  scale:i32
+  tag:u8
+
+struct Acc
+  total:i64
+
+io mutate_buf (b:bytes)
+  bytes_push_u8 b 42
+  return 0
+
+io cse_case (x, y, flag, b:bytes, v:vec)
+  bytes_push_u8 b 11
+  bytes_push_u8 b 22
+  vec_push v 10
+  vec_push v 20
+
+  # Duplicate pure arithmetic (commutative + non-commutative) & bytes/vec header reads
+  s1 = x + y
+  s2 = y + x
+  m1 = x * y
+  m2 = y * x
+  d1 = x - y
+  d2 = x - y
+  p1 = bytes_ptr b
+  p2 = bytes_ptr b
+  l1 = bytes_len b
+  l2 = bytes_len b
+  vp1 = vec_ptr v
+  vp2 = vec_ptr v
+  vl1 = vec_len v
+  vl2 = vec_len v
+
+  # Sound invalidation on local redefinition & container mutation
+  x = x + 1
+  s3 = x + y
+  bytes_push_u8 b 33
+  l3 = bytes_len b
+  vec_push v 30
+  vl3 = vec_len v
+
+  # Sound invalidation across branches
+  pre_if = x + y
+  if flag != 0
+    x = x + 10
+    in_then = x + y
+  else
+    in_else = x + y
+  end
+  post_if = x + y
+
+  # Sound invalidation across ForRange & While loops
+  fsum = 0
+  for i in 0..4
+    fl1 = bytes_len b
+    fl2 = bytes_len b
+    fsum = fsum + fl1 + fl2 + (i + 1)
+  end
+  w = 0
+  wsum = 0
+  while w < 3
+    wsum = wsum + w + (x + y)
+    w = w + 1
+  end
+
+  # Sound RegGet CSE + StepTx invalidation + IoCall aliasing invalidation
+  r1 = reg_get cnt
+  r2 = reg_get cnt
+  _ = step INC 3
+  r3 = reg_get cnt
+
+  fresh_b = bytes_new 8
+  bytes_push_u8 fresh_b 9
+  fb1 = bytes_len fresh_b
+  _ = mutate_buf b
+  l4 = bytes_len b
+  fb2 = bytes_len fresh_b
+
+  peq = (p1 == p2) + (vp1 == vp2)
+  return s1 + s2 + m1 + m2 + d1 + d2 + l1 + l2 + l3 + l4 + vl1 + vl2 + vl3 + s3 + pre_if + post_if + fsum + wsum + r1 + r2 + r3 + fb1 + fb2 + peq
+
+io licm_for (cfg:Cfg, n)
+  acc = 0
+  for i in 0..n
+    acc = acc + cfg.a + cfg.b + cfg.scale + cfg.tag + i
+  end
+  return acc
+
+io licm_while (cfg:Cfg, n)
+  acc = 0
+  i = 0
+  while i < n
+    acc = acc + cfg.a * cfg.scale + cfg.b + cfg.tag
+    i = i + 1
+  end
+  return acc
+
+io licm_buf_and_fresh (cfg:Cfg, n)
+  loc = alloc Cfg
+  loc.a = 13
+  loc.b = 29
+  loc.scale = (0 - 3)
+  loc.tag = 200
+  st = alloc Acc
+  st.total = 0
+  for i in 0..n
+    st.total = st.total + (buf_get_i64 loc 0) + (buf_get_i64 loc 8) + loc.scale + (buf_get_u8 loc 20) + cfg.a
+  end
+  return st.total
+
+io licm_mut_soundness (n)
+  # 1. Direct struct mutation inside loop
+  s1 = alloc Cfg
+  s1.a = 1
+  acc1 = 0
+  for i in 0..n
+    acc1 = acc1 + s1.a
+    s1.a = s1.a + 2
+  end
+
+  # 2. Aliased struct mutation inside loop
+  s2 = alloc Cfg
+  s2.a = 10
+  alias:Cfg = s2
+  acc2 = 0
+  for i in 0..n
+    acc2 = acc2 + s2.a
+    alias.a = alias.a + 3
+  end
+
+  # 3. Raw ptr_write mutation inside loop
+  s3 = alloc Cfg
+  s3.a = 5
+  acc3 = 0
+  for i in 0..n
+    acc3 = acc3 + s3.a
+    ptr_write_i64 s3 0 (s3.a + 4)
+  end
+
+  # 4. Untyped ptr_read across bytes_set mutation inside loop
+  b = bytes_new 16
+  bytes_push_u8 b 10
+  p = bytes_ptr b
+  acc4 = 0
+  for i in 0..n
+    acc4 = acc4 + (ptr_read_u8 p 0)
+    bytes_set b 0 (10 + i + 1)
+  end
+
+  return acc1 + acc2 + acc3 + acc4
+
+io main ()
+  b1 = bytes_new 16
+  v1 = vec_new 8
+  c1 = cse_case 4 6 1 b1 v1
+  b2 = bytes_new 16
+  v2 = vec_new 8
+  c2 = cse_case 4 6 0 b2 v2
+
+  cfg = alloc Cfg
+  cfg.a = 100
+  cfg.b = 200
+  cfg.scale = 5
+  cfg.tag = 250
+
+  # Valid struct ForRange + While + buf_get/fresh RO + mutable Acc
+  l1 = licm_for cfg 10
+  l2 = licm_while cfg 10
+  l3 = licm_buf_and_fresh cfg 6
+
+  # 0-iteration & >0-iteration NULL struct safety + 0-iteration invalid ptr safety
+  z1 = licm_for 0 0
+  z2 = licm_while 0 0
+  z3 = licm_for 0 5
+  z4 = licm_while 0 5
+  z5 = licm_for 42 0
+  z6 = licm_while 42 0
+
+  # Direct, aliased, ptr_write, and bytes_set mutation soundness
+  m1 = licm_mut_soundness 6
+
+  out = bytes_new 64
+  bytes_push_i64 out c1
+  bytes_push_u8 out ','
+  bytes_push_i64 out c2
+  bytes_push_u8 out ','
+  bytes_push_i64 out l1
+  bytes_push_u8 out ','
+  bytes_push_i64 out l2
+  bytes_push_u8 out ','
+  bytes_push_i64 out l3
+  bytes_push_u8 out ','
+  bytes_push_i64 out (z1 + z2 + z3 + z4 + z5 + z6)
+  bytes_push_u8 out ','
+  bytes_push_i64 out m1
+  bytes_push_u8 out '\n'
+  io_write 1 out
+"#;
+
+    let src_path = tmp.join("v050_cse_licm.ultra");
+    let exe_path = tmp.join("v050_cse_licm_bin");
+    std::fs::write(&src_path, src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&src_path).expect("load orig v050");
+
+    // 1. `ultra check` (`ext:0`, `exhaustive:true`)
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success()
+            && chk_out.contains("ext:0")
+            && chk_out.contains("exhaustive:true"),
+        "v050 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let jit_out = String::from_utf8_lossy(&jit.stdout).to_string();
+    assert!(
+        jit.status.success() && !jit_out.trim().is_empty(),
+        "v050 JIT failed: stdout={jit_out} stderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) + bit-identical stdout vs JIT
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v050 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    let aot_out = String::from_utf8_lossy(&aot.stdout).to_string();
+    assert!(
+        aot.status.success() && aot_out == jit_out,
+        "v050 AOT output mismatch: jit={jit_out:?} aot={aot_out:?} stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // Sanity-check exact analytical values for LICM/NULL/mutation parts:
+    // l1=5595, l2=9500, l3=6*(13+29-3+200+100)=2034, z_sum=10,
+    // m1 = (1+3+5+7+9+11) + (10+13+16+19+22+25) + (5+9+13+17+21+25) + (10+11+12+13+14+15) = 36+105+90+75 = 306
+    assert!(
+        aot_out.ends_with(",5595,9500,2034,10,306\n"),
+        "unexpected v050 LICM analytical output: {aot_out:?}"
+    );
+
+    // 4. `ultra pull` roundtrip -> bit-identical BLAKE3 content hash + re-check + re-run
+    let pulled = tmp.join("v050_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v050 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled v050");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "v050 pulled source BLAKE3 hash must match original bit-for-bit"
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "v050 pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8_lossy(&jit2.stdout) == jit_out,
+        "v050 pulled re-run mismatch: orig={jit_out:?} pulled={:?}",
+        String::from_utf8_lossy(&jit2.stdout)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

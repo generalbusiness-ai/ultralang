@@ -1,0 +1,136 @@
+# Pure UltraLang RFC 1952 GZIP wrapping (`mem_compress` + `mem_crc32` + ISIZE),
+# gzip magic detection, and `-tvf` ls-style UTC datetime formatting. Zero `extern`.
+
+const UT_MONTHS = [
+  'J', 'a', 'n', 'F', 'e', 'b', 'M', 'a', 'r', 'A', 'p', 'r',
+  'M', 'a', 'y', 'J', 'u', 'n', 'J', 'u', 'l', 'A', 'u', 'g',
+  'S', 'e', 'p', 'O', 'c', 't', 'N', 'o', 'v', 'D', 'e', 'c'
+]
+
+io ut_is_gzip_magic (p, n) -> i64
+  if n >= 2 && (ptr_read_u8 p 0) == 31 && (ptr_read_u8 p 1) == 139
+    return 1
+  end
+  0
+
+# Decompress RFC 1952 gzip (single or concatenated members), returning a `bytes` handle or 0 on error.
+# Handles bsdtar's 10KB-zero-padded stdout gzip streams (`tar -czf -`) by locating the true RFC 1952
+# trailer boundary when trailing NUL padding is present.
+io ut_gzip_decompress (p, n) -> i64
+  d = mem_decompress p n 2
+  if d != 0
+    return d
+  end
+  # If trailing NUL padding exists (e.g. `tar -czf -` padded to 10240B block), find last non-zero byte
+  # and probe up to 8 trailing zero bytes of RFC 1952 CRC32+ISIZE trailer (verified by zlib CRC32+ISIZE).
+  if n > 18 && (ptr_read_u8 p (n - 1)) == 0
+    nz = n - 1
+    while nz > 10 && (ptr_read_u8 p nz) == 0
+      nz -= 1
+    end
+    for k 1 10
+      cand = nz + k
+      if cand >= n; break; end
+      d2 = mem_decompress p cand 2
+      if d2 != 0
+        return d2
+      end
+    end
+  end
+  0
+
+io ut_push_u32le (out, v)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 24) & 255)
+  0
+
+# Wrap raw tar bytes (dp, dl) in RFC 1952 GZIP framing (10B header + raw DEFLATE + CRC32 + ISIZE)
+# and write to stdout (is_stdio != 0) or archive file (arc_p, arc_l).
+# Returns 0 on success, -1 on compression error, -2 on write error.
+io ut_gzip_write (is_stdio, arc_p, arc_l, dp, dl) -> i64
+  # mode 0 = raw DEFLATE, default compression level
+  body = mem_compress dp dl 0
+  if body == 0
+    return -1
+  end
+  crc = mem_crc32 dp dl 0
+
+  hdr = bytes_new 10
+  # ID1=0x1f, ID2=0x8b, CM=8 (DEFLATE), FLG=0, MTIME=0, XFL=0, OS=3 (Unix)
+  bytes_push_u8 hdr 31
+  bytes_push_u8 hdr 139
+  bytes_push_u8 hdr 8
+  bytes_push_u8 hdr 0
+  bytes_push_u8 hdr 0
+  bytes_push_u8 hdr 0
+  bytes_push_u8 hdr 0
+  bytes_push_u8 hdr 0
+  bytes_push_u8 hdr 0
+  bytes_push_u8 hdr 3
+
+  trl = bytes_new 8
+  ut_push_u32le trl crc
+  ut_push_u32le trl (dl & 4294967295)
+
+  blen = bytes_len body
+  if is_stdio != 0
+    if (io_write 1 (bytes_ptr hdr) 10) < 0; return -2; end
+    if blen > 0
+      if (io_write 1 (bytes_ptr body) blen) < 0; return -2; end
+    end
+    if (io_write 1 (bytes_ptr trl) 8) < 0; return -2; end
+  else
+    rc1 = file_write arc_p arc_l (bytes_ptr hdr) 10
+    if rc1 != 0; return -2; end
+    if blen > 0
+      rc2 = file_append arc_p arc_l (bytes_ptr body) blen
+      if rc2 != 0; return -2; end
+    end
+    rc3 = file_append arc_p arc_l (bytes_ptr trl) 8
+    if rc3 != 0; return -2; end
+  end
+  0
+
+# Format Unix timestamp `ts` as ls-style "Mon DD HH:MM" (12 chars) into `out` (UTC).
+# Uses Howard Hinnant's civil-from-days algorithm (pure integer math, zero extern).
+io ut_push_mtime (out, ts)
+  t = if ts < 0 then 0 else ts end
+  days = t / 86400
+  rem = t % 86400
+  hour = rem / 3600
+  minute = (rem % 3600) / 60
+
+  z = days + 719468
+  era = z / 146097
+  doe = z - era * 146097
+  yoe = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365
+  y = yoe + era * 400
+  doy = doe - (365 * yoe + (yoe / 4) - (yoe / 100))
+  mp = (5 * doy + 2) / 153
+  d = doy - (153 * mp + 2) / 5 + 1
+  m = if mp < 10 then (mp + 3) else (mp - 9) end
+  if m <= 2
+    y += 1
+  end
+
+  mi = (m - 1) * 3
+  bytes_push_u8 out (const_get UT_MONTHS mi)
+  bytes_push_u8 out (const_get UT_MONTHS (mi + 1))
+  bytes_push_u8 out (const_get UT_MONTHS (mi + 2))
+  bytes_push_u8 out ' '
+  if d < 10
+    bytes_push_u8 out ' '
+    bytes_push_u8 out ('0' + d)
+  else
+    bytes_push_u8 out ('0' + (d / 10))
+    bytes_push_u8 out ('0' + (d % 10))
+  end
+  bytes_push_u8 out ' '
+  bytes_push_u8 out ('0' + (hour / 10))
+  bytes_push_u8 out ('0' + (hour % 10))
+  bytes_push_u8 out ':'
+  bytes_push_u8 out ('0' + (minute / 10))
+  bytes_push_u8 out ('0' + (minute % 10))
+  0
