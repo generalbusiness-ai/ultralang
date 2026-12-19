@@ -1,10 +1,7 @@
-# High-speed RFC 8259 JSON parser, DOM arena, comparator, and jq-1.8.2-compatible formatter.
-# Powered by UltraLang v0.9 NEON `mem_find_class`, auto-growing `vec`/`bytes`, `mem_cmp`, `match`.
+# High-speed RFC 8259 JSON parser (via `std/json`), DOM arena, comparator, and jq-1.8.2-compatible formatter.
+# Dogfoods pure-UltraLang `std/json` for all RFC 8259 lexing, parsing, unescaping, and scalar/string escaping.
 
-# 1-line NEON byte-class LUTs (compile to bit-identical 256-entry .rodata tables!)
-lut JQ_NON_WS_LUT = ~[' ', '\t', '\n', '\r']
-lut JQ_STR_STOP_LUT = [0..31, '"', '\\']
-lut JQ_NUM_STOP_LUT = ~['0'..'9', '-', '+', '.', 'e', 'E']
+use std/json
 
 io jq_arena_init (ar:JqArena)
   ar.tags = vec_new 1024
@@ -57,357 +54,167 @@ io jq_str_ptr (ar:JqArena, id) -> i64
 io jq_str_len (ar:JqArena, id) -> i64
   vec_get ar.b id
 
-# --- NEON-accelerated JSON parser ---
+# --- `std/json`-backed JSON stream framing & DOM arena importer ---
 
-io jq_skip_ws (p:JqParser)
-  rem = p.len - p.pos
-  if rem > 0
-    hit = mem_find_class (p.ptr + p.pos) rem JQ_NON_WS_LUT
-    if hit < 0
-      p.pos = p.len
+io jq_skip_ws_pos (p, n, pos) -> i64
+  i = pos
+  while i < n
+    c = ptr_read_u8 p i
+    if c == 32 || c == 9 || c == 10 || c == 13
+      i += 1
     else
-      p.pos += hit
+      break
     end
   end
+  i
 
-io jq_hex_val (c) -> i64
-  if c >= '0' && c <= '9'
-    c - '0'
-  elif c >= 'a' && c <= 'f'
-    c - 'a' + 10
-  elif c >= 'A' && c <= 'F'
-    c - 'A' + 10
-  else
-    -1
-  end
-
-io jq_push_utf8 (sb, cp)
-  if cp < 128
-    bytes_push_u8 sb cp
-  elif cp < 2048
-    bytes_push_u8 sb (192 | (cp >> 6))
-    bytes_push_u8 sb (128 | (cp & 63))
-  elif cp < 65536
-    bytes_push_u8 sb (224 | (cp >> 12))
-    bytes_push_u8 sb (128 | ((cp >> 6) & 63))
-    bytes_push_u8 sb (128 | (cp & 63))
-  else
-    bytes_push_u8 sb (240 | (cp >> 18))
-    bytes_push_u8 sb (128 | ((cp >> 12) & 63))
-    bytes_push_u8 sb (128 | ((cp >> 6) & 63))
-    bytes_push_u8 sb (128 | (cp & 63))
-  end
-
-io jq_parse_hex4 (p:JqParser) -> i64
-  if p.pos + 4 > p.len
-    p.err = 1; -1
-  else
-    d0 = jq_hex_val (ptr_read_u8 p.ptr p.pos)
-    d1 = jq_hex_val (ptr_read_u8 p.ptr (p.pos + 1))
-    d2 = jq_hex_val (ptr_read_u8 p.ptr (p.pos + 2))
-    d3 = jq_hex_val (ptr_read_u8 p.ptr (p.pos + 3))
-    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0
-      p.err = 1; -1
-    else
-      p.pos += 4
-      (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
-    end
-  end
-
-io jq_parse_string (ar:JqArena, p:JqParser) -> i64
-  # Assumes ptr[pos] == '"'
-  p.pos += 1
-  sb = ar.strbuf
-  start_off = bytes_len sb
-  done = 0
-  while done == 0 && p.err == 0
-    rem = p.len - p.pos
-    if rem <= 0
-      p.err = 1; break
-    end
-    hit = mem_find_class (p.ptr + p.pos) rem JQ_STR_STOP_LUT
-    if hit < 0
-      p.err = 1; break
-    end
-    if hit > 0
-      bytes_push sb (p.ptr + p.pos) hit
-      p.pos += hit
-    end
-    ch = ptr_read_u8 p.ptr p.pos
-    if ch == '"'
-      p.pos += 1; done = 1
-    elif ch == '\\'
-      p.pos += 1
-      if p.pos >= p.len
-        p.err = 1; break
-      end
-      esc = ptr_read_u8 p.ptr p.pos
-      p.pos += 1
-      match esc
-        '"' => bytes_push_u8 sb '"'
-        '\\' => bytes_push_u8 sb '\\'
-        '/' => bytes_push_u8 sb '/'
-        'b' => bytes_push_u8 sb 8
-        'f' => bytes_push_u8 sb 12
-        'n' => bytes_push_u8 sb 10
-        'r' => bytes_push_u8 sb 13
-        't' => bytes_push_u8 sb 9
-        'u' =>
-          cp = jq_parse_hex4 p
-          if p.err == 0
-            # Handle UTF-16 surrogate pair \uD800..\uDBFF + \uDC00..\uDFFF
-            if cp >= 0xD800 && cp <= 0xDBFF && p.pos + 6 <= p.len && (ptr_read_u8 p.ptr p.pos) == '\\' && (ptr_read_u8 p.ptr (p.pos + 1)) == 'u'
-              p.pos += 2
-              lo = jq_parse_hex4 p
-              if p.err == 0 && lo >= 0xDC00 && lo <= 0xDFFF
-                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-              end
-            end
-            jq_push_utf8 sb cp
-          end
-        _ => p.err = 1
-      end
-    else
-      # Unescaped control char < 0x20 is invalid JSON!
-      p.err = 1
-    end
-  end
-  if p.err != 0
-    -1
-  else
-    jq_mk_node ar 5 start_off ((bytes_len sb) - start_off)
-  end
-
-io jq_parse_number (ar:JqArena, p:JqParser) -> i64
-  start = p.pos
-  rem = p.len - start
-  hit = mem_find_class (p.ptr + start) rem JQ_NUM_STOP_LUT
-  nlen = sel (hit < 0) rem hit
-  # Validate minimal RFC 8259 number syntax & detect pure integer vs float
-  if nlen <= 0
-    p.err = 1; -1
-  else
-    is_float = 0
-    k = 0
-    if (ptr_read_u8 p.ptr (start + k)) == '-'
-      k += 1
-    end
-    if k >= nlen
-      p.err = 1; -1
-    else
-      d0 = ptr_read_u8 p.ptr (start + k)
-      if d0 < '0' || d0 > '9'
-        p.err = 1; -1
+# Finds the end offset of the next top-level JSON document starting at `pos`
+# (for NDJSON / multi-document streams); `std/json`'s `json_parse` does all RFC 8259 validation.
+io jq_next_doc_end (p, n, pos) -> i64
+  c0 = ptr_read_u8 p pos
+  if c0 == '{' || c0 == '['
+    depth = 0
+    in_str = 0
+    i = pos
+    while i < n
+      c = ptr_read_u8 p i
+      if in_str != 0
+        if c == '\\'
+          i += 2
+        elif c == '"'
+          in_str = 0; i += 1
+        else
+          i += 1
+        end
       else
-        if d0 == '0'
-          k += 1
-          if k < nlen
-            dn = ptr_read_u8 p.ptr (start + k)
-            if dn >= '0' && dn <= '9'
-              p.err = 1
-            end
+        if c == '"'
+          in_str = 1; i += 1
+        elif c == '{' || c == '['
+          depth += 1; i += 1
+        elif c == '}' || c == ']'
+          depth -= 1; i += 1
+          if depth == 0
+            return i
           end
         else
-          while k < nlen && (ptr_read_u8 p.ptr (start + k)) >= '0' && (ptr_read_u8 p.ptr (start + k)) <= '9'
-            k += 1
-          end
-        end
-        if p.err == 0 && k < nlen && (ptr_read_u8 p.ptr (start + k)) == '.'
-          is_float = 1; k += 1
-          fd = k
-          while k < nlen && (ptr_read_u8 p.ptr (start + k)) >= '0' && (ptr_read_u8 p.ptr (start + k)) <= '9'
-            k += 1
-          end
-          if k == fd
-            p.err = 1
-          end
-        end
-        if p.err == 0 && k < nlen && ((ptr_read_u8 p.ptr (start + k)) == 'e' || (ptr_read_u8 p.ptr (start + k)) == 'E')
-          is_float = 1; k += 1
-          if k < nlen && ((ptr_read_u8 p.ptr (start + k)) == '+' || (ptr_read_u8 p.ptr (start + k)) == '-')
-            k += 1
-          end
-          ed = k
-          while k < nlen && (ptr_read_u8 p.ptr (start + k)) >= '0' && (ptr_read_u8 p.ptr (start + k)) <= '9'
-            k += 1
-          end
-          if k == ed
-            p.err = 1
-          end
-        end
-        if p.err != 0 || k != nlen
-          p.err = 1; -1
-        else
-          p.pos = start + nlen
-          if is_float == 0 && nlen <= 18
-            jq_mk_int ar (parse_i64 (p.ptr + start) nlen)
-          else
-            jq_mk_num_raw ar (p.ptr + start) nlen
-          end
+          i += 1
         end
       end
     end
+    n
+  elif c0 == '"'
+    i = pos + 1
+    while i < n
+      c = ptr_read_u8 p i
+      if c == '\\'
+        i += 2
+      elif c == '"'
+        return i + 1
+      else
+        i += 1
+      end
+    end
+    n
+  else
+    i = pos + 1
+    while i < n
+      c = ptr_read_u8 p i
+      if c == 32 || c == 9 || c == 10 || c == 13 || c == '{' || c == '}' || c == '[' || c == ']' || c == '"' || c == ',' || c == ':'
+        return i
+      end
+      i += 1
+    end
+    n
   end
 
-io jq_parse_array (ar:JqArena, p:JqParser) -> i64
-  p.pos += 1
-  p.depth += 1
-  if p.depth > 512
-    p.err = 1; -1
-  else
+# Imports a `std/json` `JsonDoc` node into `JqArena`, preserving jq's last-key-wins object dedup.
+io jq_import_node (ar:JqArena, doc:JsonDoc, nid, tmp:bytes) -> i64
+  k = json_kind doc nid
+  if k == (JSON_NULL)
+    0
+  elif k == (JSON_BOOL)
+    sel ((json_as_bool doc nid) != 0) 2 1
+  elif k == (JSON_NUM)
+    v = json_as_i64 doc nid 0
+    if v != 0 || (json_as_i64 doc nid 1) == 0
+      jq_mk_int ar v
+    else
+      jq_mk_num_raw ar (json_raw_ptr doc nid) (json_raw_len doc nid)
+    end
+  elif k == (JSON_STR)
+    rp = json_raw_ptr doc nid
+    rl = json_raw_len doc nid
+    if rl > 0 && (mem_find_u8 rp rl '\\') >= 0
+      json_as_str doc nid tmp
+      jq_mk_str ar (bytes_ptr tmp) (bytes_len tmp)
+    else
+      jq_mk_str ar rp rl
+    end
+  elif k == (JSON_ARR)
+    cnt = json_len doc nid
     sc = ar.scratch
     mark = vec_len sc
-    jq_skip_ws p
-    if p.pos < p.len && (ptr_read_u8 p.ptr p.pos) == ']'
-      p.pos += 1
-    else
-      done = 0
-      while done == 0 && p.err == 0
-        el = jq_parse_value ar p
-        if p.err != 0
-          break
-        end
-        vec_push sc el
-        jq_skip_ws p
-        if p.pos >= p.len
-          p.err = 1; break
-        end
-        c = ptr_read_u8 p.ptr p.pos
-        if c == ','
-          p.pos += 1; jq_skip_ws p
-        elif c == ']'
-          p.pos += 1; done = 1
-        else
-          p.err = 1
-        end
-      end
+    for i 0 cnt
+      vec_push sc (jq_import_node ar doc (json_at doc nid i) tmp)
     end
-    p.depth -= 1
     cur_len = vec_len sc
-    cnt = cur_len - mark
-    if p.err != 0
-      vec_trunc sc mark
-      -1
-    else
-      start_e = vec_len ar.elems
-      for i mark cur_len
-        vec_push ar.elems (vec_get sc i)
-      end
-      vec_trunc sc mark
-      jq_mk_node ar 6 start_e cnt
+    start_e = vec_len ar.elems
+    for i mark cur_len
+      vec_push ar.elems (vec_get sc i)
     end
-  end
-
-io jq_parse_object (ar:JqArena, p:JqParser) -> i64
-  p.pos += 1
-  p.depth += 1
-  if p.depth > 512
-    p.err = 1; -1
+    vec_trunc sc mark
+    jq_mk_node ar 6 start_e cnt
   else
+    cnt = json_len doc nid
+    cstart = vec_get doc.child_start nid
     sc = ar.scratch
     mark = vec_len sc
-    jq_skip_ws p
-    if p.pos < p.len && (ptr_read_u8 p.ptr p.pos) == '}'
-      p.pos += 1
-    else
-      done = 0
-      while done == 0 && p.err == 0
-        if p.pos >= p.len || (ptr_read_u8 p.ptr p.pos) != '"'
-          p.err = 1; break
-        end
-        knode = jq_parse_string ar p
-        if p.err != 0
-          break
-        end
-        jq_skip_ws p
-        if p.pos >= p.len || (ptr_read_u8 p.ptr p.pos) != ':'
-          p.err = 1; break
-        end
-        p.pos += 1
-        vnode = jq_parse_value ar p
-        if p.err != 0
-          break
-        end
-        # Last-key-wins deduplication matching jq semantics!
-        kp = jq_str_ptr ar knode; kl = jq_str_len ar knode
-        n_pairs = ((vec_len sc) - mark) / 2
-        found = -1
-        for i 0 n_pairs
-          ek = vec_get sc (mark + i * 2)
-          if (jq_str_len ar ek) == kl && (mem_eq (jq_str_ptr ar ek) kp kl == 1)
-            found = i; break
-          end
-        end
-        if found >= 0
-          vec_set sc (mark + found * 2 + 1) vnode
-        else
-          vec_push sc knode; vec_push sc vnode
-        end
-        jq_skip_ws p
-        if p.pos >= p.len
-          p.err = 1; break
-        end
-        c = ptr_read_u8 p.ptr p.pos
-        if c == ','
-          p.pos += 1; jq_skip_ws p
-        elif c == '}'
-          p.pos += 1; done = 1
-        else
-          p.err = 1
+    for i 0 cnt
+      cid = vec_get doc.children (cstart + i)
+      koff = vec_get doc.key_off cid
+      klen = vec_get doc.key_len cid
+      kp_raw = doc.src_ptr + koff
+      knode = 0
+      if klen > 0 && (mem_find_u8 kp_raw klen '\\') >= 0
+        kdoc = json_parse (kp_raw - 1) (klen + 2)
+        json_as_str kdoc (json_root kdoc) tmp
+        knode = jq_mk_str ar (bytes_ptr tmp) (bytes_len tmp)
+      else
+        knode = jq_mk_str ar kp_raw klen
+      end
+      vnode = jq_import_node ar doc cid tmp
+      # Last-key-wins deduplication matching jq semantics!
+      kp = jq_str_ptr ar knode; kl = jq_str_len ar knode
+      n_pairs = ((vec_len sc) - mark) / 2
+      found = -1
+      for j 0 n_pairs
+        ek = vec_get sc (mark + j * 2)
+        if (jq_str_len ar ek) == kl && (mem_eq (jq_str_ptr ar ek) kp kl == 1)
+          found = j; break
         end
       end
+      if found >= 0
+        vec_set sc (mark + found * 2 + 1) vnode
+      else
+        vec_push sc knode; vec_push sc vnode
+      end
     end
-    p.depth -= 1
     cur_len = vec_len sc
     tot = cur_len - mark
-    if p.err != 0
-      vec_trunc sc mark
-      -1
-    else
-      start_e = vec_len ar.elems
-      for i mark cur_len
-        vec_push ar.elems (vec_get sc i)
-      end
-      vec_trunc sc mark
-      jq_mk_node ar 7 start_e (tot / 2)
+    start_e = vec_len ar.elems
+    for i mark cur_len
+      vec_push ar.elems (vec_get sc i)
     end
+    vec_trunc sc mark
+    jq_mk_node ar 7 start_e (tot / 2)
   end
 
-io jq_parse_value (ar:JqArena, p:JqParser) -> i64
-  jq_skip_ws p
-  if p.pos >= p.len
-    p.err = 1; -1
+io jq_parse_doc (ar:JqArena, ptr, len, tmp:bytes) -> i64
+  doc = json_parse ptr len
+  if (json_ok doc) == 0
+    -1
   else
-    c = ptr_read_u8 p.ptr p.pos
-    match c
-      '"' => jq_parse_string ar p
-      '[' => jq_parse_array ar p
-      '{' => jq_parse_object ar p
-      't' =>
-        if p.pos + 4 <= p.len && (mem_eq (p.ptr + p.pos) "true" 4 == 1)
-          p.pos += 4; 2
-        else
-          p.err = 1; -1
-        end
-      'f' =>
-        if p.pos + 5 <= p.len && (mem_eq (p.ptr + p.pos) "false" 5 == 1)
-          p.pos += 5; 1
-        else
-          p.err = 1; -1
-        end
-      'n' =>
-        if p.pos + 4 <= p.len && (mem_eq (p.ptr + p.pos) "null" 4 == 1)
-          p.pos += 4; 0
-        else
-          p.err = 1; -1
-        end
-      _ =>
-        if c == '-' || (c >= '0' && c <= '9')
-          jq_parse_number ar p
-        else
-          p.err = 1; -1
-        end
-    end
+    jq_import_node ar doc (json_root doc) tmp
   end
 
 # --- JSON value equality & jq total ordering ---
@@ -483,43 +290,10 @@ io jq_val_cmp (ar:JqArena, x, y) -> i64
 
 # --- Exact jq-1.8.2 JSON formatter (pretty 2-space, -c compact, -S sort-keys, -r raw) ---
 
-const JQ_HEX_DIGITS = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
-
-io jq_push_indent (out, depth)
+io jq_push_indent (out:bytes, depth)
   for i 0 depth
     bytes_push out "  "
   end
-
-io jq_fmt_escaped_str (out, ptr, len)
-  bytes_push_u8 out '"'
-  off = 0
-  while off < len
-    hit = mem_find_class (ptr + off) (len - off) JQ_STR_STOP_LUT
-    if hit < 0
-      bytes_push out (ptr + off) (len - off)
-      break
-    end
-    if hit > 0
-      bytes_push out (ptr + off) hit
-      off += hit
-    end
-    ch = ptr_read_u8 ptr off
-    off += 1
-    match ch
-      '"' => bytes_push out "\\\""
-      '\\' => bytes_push out "\\\\"
-      8 => bytes_push out "\\b"
-      12 => bytes_push out "\\f"
-      10 => bytes_push out "\\n"
-      13 => bytes_push out "\\r"
-      9 => bytes_push out "\\t"
-      _ =>
-        bytes_push out "\\u00"
-        bytes_push_u8 out (const_get JQ_HEX_DIGITS ((ch >> 4) & 15))
-        bytes_push_u8 out (const_get JQ_HEX_DIGITS (ch & 15))
-    end
-  end
-  bytes_push_u8 out '"'
 
 io jq_sort_indices_by_key (ar:JqArena, pair_start, cnt, order_vec)
   for i 0 cnt
@@ -548,15 +322,15 @@ io jq_sort_indices_by_key (ar:JqArena, pair_start, cnt, order_vec)
     gap = gap / 2
   end
 
-io jq_fmt_node (ar:JqArena, id, out, compact, sort_keys, depth)
+io jq_fmt_node (ar:JqArena, id, out:bytes, compact, sort_keys, depth)
   tag = jq_node_tag ar id
   match tag
-    0 => bytes_push out "null"
-    1 => bytes_push out "false"
-    2 => bytes_push out "true"
-    3 => bytes_push_i64 out (jq_node_a ar id)
+    0 => json_write_null out
+    1 => json_write_bool out 0
+    2 => json_write_bool out 1
+    3 => json_write_i64 out (jq_node_a ar id)
     4 => bytes_push out (jq_str_ptr ar id) (jq_str_len ar id)
-    5 => jq_fmt_escaped_str out (jq_str_ptr ar id) (jq_str_len ar id)
+    5 => json_write_str out (jq_str_ptr ar id) (jq_str_len ar id)
     6 =>
       start = jq_node_a ar id; cnt = jq_node_b ar id
       if cnt == 0
@@ -605,7 +379,7 @@ io jq_fmt_node (ar:JqArena, id, out, compact, sort_keys, depth)
             idx = vec_get order i
             k = vec_get ar.elems (start + idx * 2)
             v = vec_get ar.elems (start + idx * 2 + 1)
-            jq_fmt_escaped_str out (jq_str_ptr ar k) (jq_str_len ar k)
+            json_write_str out (jq_str_ptr ar k) (jq_str_len ar k)
             bytes_push_u8 out ':'
             jq_fmt_node ar v out 1 sort_keys 0
           end
@@ -620,7 +394,7 @@ io jq_fmt_node (ar:JqArena, id, out, compact, sort_keys, depth)
             k = vec_get ar.elems (start + idx * 2)
             v = vec_get ar.elems (start + idx * 2 + 1)
             jq_push_indent out (depth + 1)
-            jq_fmt_escaped_str out (jq_str_ptr ar k) (jq_str_len ar k)
+            json_write_str out (jq_str_ptr ar k) (jq_str_len ar k)
             bytes_push out ": "
             jq_fmt_node ar v out 0 sort_keys (depth + 1)
           end

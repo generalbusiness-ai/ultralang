@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.69 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.70 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted, OR library dir `lib.ultra`).
 Modules (Rust + self-hosted `ultrac`, 10x fewer module tokens): `use std`, `use std/net/http`, `use std/crypto`, `use std/compiler`, `use ./rel`, `use ... as alias` (`alias.fn`/`x:alias.Struct`/`alias.CONST`), `_private` (0-token file-private mangling), optional `export sym` whitelist.

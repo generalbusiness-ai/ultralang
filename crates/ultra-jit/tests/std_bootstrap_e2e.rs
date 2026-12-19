@@ -4295,3 +4295,119 @@ end
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn v070_arm64_regalloc_x19_x27_and_temps_e2e() {
+    let src = r#"
+use std/compiler
+use std/elf
+
+io main ()
+  prog = bytes_new 4096
+  # 1. Callee that uses 12 hot locals across a nested call to force ALL 9 callee-saved regs (x19..x27)
+  bytes_push prog "io leaf_mix (a, b, c, d, e, f, g)\n"
+  bytes_push prog "  v0 = a + 1\n  v1 = b + 2\n  v2 = c + 3\n  v3 = d + 4\n"
+  bytes_push prog "  v4 = e + 5\n  v5 = f + 6\n  v6 = g + 7\n  v7 = a ^ b\n"
+  bytes_push prog "  v8 = c ^ d\n  v9 = e ^ f\n  v10 = g ^ a\n  v11 = b ^ c\n"
+  bytes_push prog "  for i in 0..8\n"
+  bytes_push prog "    t0 = ((v0 >> 3) | (v0 << 5)) ^ ((v1 >> 2) | (v1 << 6))\n"
+  bytes_push prog "    t1 = ((v2 >> 4) | (v2 << 4)) ^ ((v3 >> 1) | (v3 << 7))\n"
+  bytes_push prog "    v0 = (v0 + v4 + t0 + i) & 0xFFFF\n"
+  bytes_push prog "    v1 = (v1 + v5 + t1) & 0xFFFF\n"
+  bytes_push prog "    v2 = (v2 + v6 + (v7 ^ v8)) & 0xFFFF\n"
+  bytes_push prog "    v3 = (v3 + v7 + (v9 ^ v10)) & 0xFFFF\n"
+  bytes_push prog "    v4 = (v4 + v8 + v11) & 0xFFFF\n"
+  bytes_push prog "    v5 = (v5 + v9 + v0) & 0xFFFF\n"
+  bytes_push prog "    v6 = (v6 + v10 + v1) & 0xFFFF\n"
+  bytes_push prog "    v7 = (v7 + v11 + v2) & 0xFFFF\n"
+  bytes_push prog "    v8 = (v8 + v0 + v3) & 0xFFFF\n"
+  bytes_push prog "    v9 = (v9 + v1 + v4) & 0xFFFF\n"
+  bytes_push prog "    v10 = (v10 + v2 + v5) & 0xFFFF\n"
+  bytes_push prog "    v11 = (v11 + v3 + v6) & 0xFFFF\n"
+  bytes_push prog "  end\n"
+  bytes_push prog "  return (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11) & 0xFFFF\n"
+  bytes_push prog "end\n"
+
+  # 2. 12-argument function (exercises stack args a >= 8 + callee-saved x19..x27 + OP_CALL)
+  bytes_push prog "io many_args (p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11)\n"
+  bytes_push prog "  acc = 0\n"
+  bytes_push prog "  for i in 0..6\n"
+  bytes_push prog "    m = leaf_mix (p0 + i) (p1 + p8) (p2 + p9) (p3 + p10) (p4 + p11) (p5 + p6) (p7 + i)\n"
+  bytes_push prog "    acc = (acc + m + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11) & 0xFFFFFF\n"
+  bytes_push prog "  end\n"
+  bytes_push prog "  return acc\n"
+  bytes_push prog "end\n"
+
+  # 3. Recursive non-leaf function with 12 live hot loop locals across recursive OP_CALLs!
+  bytes_push prog "io rec_stress (n, seed)\n"
+  bytes_push prog "  if n <= 0\n"
+  bytes_push prog "    return leaf_mix seed (seed + 1) (seed + 2) (seed + 3) (seed + 4) (seed + 5) (seed + 6)\n"
+  bytes_push prog "  end\n"
+  bytes_push prog "  a0 = seed + 1\n  a1 = seed + 3\n  a2 = seed + 5\n  a3 = seed + 7\n"
+  bytes_push prog "  a4 = seed + 11\n  a5 = seed + 13\n  a6 = seed + 17\n  a7 = seed + 19\n"
+  bytes_push prog "  a8 = seed + 23\n  a9 = seed + 29\n  a10 = seed + 31\n  a11 = seed + 37\n"
+  bytes_push prog "  tot = 0\n"
+  bytes_push prog "  for k in 0..4\n"
+  bytes_push prog "    sub = rec_stress (n - 1) ((seed + k + a0 + a1) & 0xFF)\n"
+  bytes_push prog "    ma = many_args a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11\n"
+  bytes_push prog "    a0 = (a0 + sub + (a1 ^ a2)) & 0xFFFF\n"
+  bytes_push prog "    a1 = (a1 + ma + (a3 ^ a4)) & 0xFFFF\n"
+  bytes_push prog "    a2 = (a2 + a0 + a5) & 0xFFFF\n"
+  bytes_push prog "    a3 = (a3 + a1 + a6) & 0xFFFF\n"
+  bytes_push prog "    a4 = (a4 + a2 + a7) & 0xFFFF\n"
+  bytes_push prog "    a5 = (a5 + a3 + a8) & 0xFFFF\n"
+  bytes_push prog "    a6 = (a6 + a4 + a9) & 0xFFFF\n"
+  bytes_push prog "    a7 = (a7 + a5 + a10) & 0xFFFF\n"
+  bytes_push prog "    a8 = (a8 + a6 + a11) & 0xFFFF\n"
+  bytes_push prog "    a9 = (a9 + a7 + a0) & 0xFFFF\n"
+  bytes_push prog "    a10 = (a10 + a8 + a1) & 0xFFFF\n"
+  bytes_push prog "    a11 = (a11 + a9 + a2) & 0xFFFF\n"
+  bytes_push prog "    tot = (tot + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11) & 0xFFFFFF\n"
+  bytes_push prog "  end\n"
+  bytes_push prog "  return tot\n"
+  bytes_push prog "end\n"
+
+  bytes_push prog "io main ()\n"
+  bytes_push prog "  r = rec_stress 3 42\n"
+  bytes_push prog "  print_i64 r\n"
+  bytes_push prog "  return 0\n"
+  bytes_push prog "end\n"
+
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr prog) (bytes_len prog)) != 1; return 10; end
+  # Compute exact reference result via self-hosted VM
+  expected = ultra_call2 u "rec_stress" 10 3 42
+  if expected <= 0; return 11; end
+
+  # Emit standalone macOS ARM64 Mach-O & Linux ARM64 static ELF64
+  mac_exe:bytes = ultra_emit_native_arm64 u
+  if (bytes_len mac_exe) < 4096; return 12; end
+  lin_exe:bytes = ultra_emit_native_arm64_os u 1
+  if (elf_validate_arm64 (bytes_ptr lin_exe) (bytes_len lin_exe)) != 1; return 13; end
+
+  # Write and execute native macOS ARM64 binary and compare stdout bit-for-bit with VM!
+  out_path = "/tmp/ultra_v070_regalloc_test_bin"
+  if (ultra_write_native_exe mac_exe out_path 33) != 1; return 14; end
+  out_buf = bytes_new 64
+  rc = proc_exec out_path 33 out_buf
+  path_remove out_path 33
+  if rc != 0; return 15; end
+  got = parse_i64 (bytes_ptr out_buf) (bytes_len out_buf)
+  if got != expected; return 16; end
+  return 0
+end
+"#;
+    let module = ultra_ir::parse_module(src).expect("parse v070 arm64 regalloc test");
+    let checked = ultra_check::check_module(module).expect("check v070 arm64 regalloc test");
+    let tmp = std::env::temp_dir().join(format!("ultra_v070_regalloc_e2e_{}", std::process::id()));
+    build_aot_executable(&checked, &[], &tmp).expect("build v070 arm64 regalloc AOT");
+    let output = Command::new(&tmp).output().expect("run v070 arm64 regalloc AOT");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        output.status.success(),
+        "v070_arm64_regalloc_x19_x27_and_temps_e2e failed with code {:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
