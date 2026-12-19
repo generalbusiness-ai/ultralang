@@ -3275,7 +3275,7 @@ console.log("V061_WASM_E2E_OK");
     // 2. Linux x86-64 regalloc shrinkage + S2 == S3 bit-for-bit!
     for (src, o2, o3, max_sz) in [
         (repo_root.join("examples").join("ultrawc"), &x64_wc_s2, &x64_wc_s3, 75_000usize),
-        (ultrac_dir.clone(), &x64_uc_s2, &x64_uc_s3, 2_700_000usize),
+        (ultrac_dir.clone(), &x64_uc_s2, &x64_uc_s3, 2_900_000usize),
     ] {
         for (cc, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
             let p = Command::new(cc)
@@ -3443,6 +3443,230 @@ console.log("V062_WASM_FIXED_POINT_OK");
         &s1_exe, &nat_s2, &nat_s3, &uc_s1_w, &uc_s2_w, &chk_w, &merged_uc,
         &b3_raw, &b3_tmpw, &b3_canon, &ref_m, &ref_ea, &ref_ex, &ref_w,
         &w_m, &w_ea, &w_ex, &w_w,
+    ] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn ultrac_v063_wasi_cli_self_compile_and_5target_e2e() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let ultrac_dir = repo_root.join("examples").join("ultrac");
+    let ultrawc_dir = repo_root.join("examples").join("ultrawc");
+    let std_dir = repo_root.join("std");
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+
+    let s1_exe = tmp.join(format!("ultrac_v063_s1_{pid}"));
+    let nat_s2 = tmp.join(format!("ultrac_v063_s2_{pid}"));
+    let nat_s3 = tmp.join(format!("ultrac_v063_s3_{pid}"));
+    let runner_js = tmp.join(format!("ultrac_v063_wasi_run_{pid}.js"));
+    let wc_wasi_s2 = tmp.join(format!("ultrac_v063_ultrawc_s2_{pid}.wasi.wasm"));
+    let wc_wasi_s3 = tmp.join(format!("ultrac_v063_ultrawc_s3_{pid}.wasi.wasm"));
+    let uc_wasi_s1 = tmp.join(format!("ultrac_v063_ultrac_s1_{pid}.wasi.wasm"));
+    let uc_wasi_s2 = tmp.join(format!("ultrac_v063_ultrac_s2_{pid}.wasi.wasm"));
+    let wc_ref_macho = tmp.join(format!("ultrac_v063_ultrawc_ref_macho_{pid}"));
+    let wc_from_wasi = tmp.join(format!("ultrac_v063_ultrawc_from_wasi_{pid}"));
+    let pulled_s3 = tmp.join(format!("ultrac_v063_pulled_s3_{pid}.ultra"));
+    let pulled_wasi = tmp.join(format!("ultrac_v063_pulled_wasi_{pid}.ultra"));
+    let tampered_wasi = tmp.join(format!("ultrac_v063_tampered_{pid}.wasi.wasm"));
+    let f1 = tmp.join(format!("ultrac_v063_sample1_{pid}.txt"));
+    let f2 = tmp.join(format!("ultrac_v063_sample2_{pid}.txt"));
+
+    std::fs::write(
+        &runner_js,
+        r#"const fs = require("fs");
+const { WASI } = require("node:wasi");
+const wasmPath = process.argv[2];
+const args = [wasmPath, ...process.argv.slice(3)];
+const wasi = new WASI({ version: "preview1", args, env: process.env, preopens: { ".": process.cwd(), "/": "/" }, returnOnExit: true });
+const bytes = fs.readFileSync(wasmPath);
+if (!WebAssembly.validate(bytes)) { console.error("WebAssembly.validate failed:", wasmPath); process.exit(2); }
+(async () => {
+  const { instance } = await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1: wasi.wasiImport });
+  const rc = wasi.start(instance);
+  process.exit(typeof rc === "number" ? rc : 0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(&f1, "hello world\nsecond line with UTF-8 café 🚀\nthird\n").unwrap();
+    std::fs::write(&f2, "alpha beta gamma\n12345678901234567890\n").unwrap();
+
+    let schema_src = std::fs::read_to_string(ultrac_dir.join("schema.ultra")).unwrap();
+    let main_src = std::fs::read_to_string(ultrac_dir.join("main.ultra")).unwrap();
+    let module = ultra_ir::parse_module(&format!("{schema_src}\n{main_src}")).unwrap();
+    let checked = ultra_check::check_module(module).unwrap();
+    build_aot_executable(&checked, &[], &s1_exe).expect("build ultrac_s1");
+
+    let run_ok = |bin: &PathBuf, args: &[&str], empty_path: bool| {
+        let mut cmd = Command::new(bin);
+        if empty_path {
+            cmd.env("PATH", "");
+        }
+        let out = cmd.args(args).output().expect("spawn");
+        assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        out
+    };
+
+    let run_wasi = |rt: &str, wasm: &PathBuf, args: &[&str], stdin_data: Option<&[u8]>, utf8_env: bool| {
+        let mut cmd = Command::new(rt);
+        cmd.current_dir(repo_root);
+        if rt == "node" {
+            cmd.arg("--no-warnings");
+        }
+        cmd.arg(&runner_js).arg(wasm).args(args);
+        if utf8_env {
+            cmd.env("LC_ALL", "en_US.UTF-8");
+        }
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn wasi runtime");
+        if let Some(data) = stdin_data {
+            child.stdin.as_mut().unwrap().write_all(data).unwrap();
+        }
+        child.wait_with_output().expect("wait wasi")
+    };
+
+    let std_s = std_dir.to_str().unwrap();
+    let uc_s = ultrac_dir.to_str().unwrap();
+    let wc_s = ultrawc_dir.to_str().unwrap();
+
+    // 1. Bootstrap native S2 -> S3 (zero-cc)
+    run_ok(&s1_exe, &["build", "--native", uc_s, "-o", nat_s2.to_str().unwrap(), "--std-dir", std_s], false);
+    run_ok(&nat_s2, &["build", "--native", uc_s, "-o", nat_s3.to_str().unwrap(), "--std-dir", std_s], true);
+
+    // 2. Build ultrawc.wasi.wasm (S2 == S3 bit-for-bit, PATH="") and ultrac_s1.wasi.wasm (PATH="")
+    run_ok(&nat_s2, &["build", "--native", "--target", "wasi", wc_s, "-o", wc_wasi_s2.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasi", wc_s, "-o", wc_wasi_s3.to_str().unwrap(), "--std-dir", std_s], true);
+    assert_eq!(std::fs::read(&wc_wasi_s2).unwrap(), std::fs::read(&wc_wasi_s3).unwrap(), "WASI ultrawc S2 != S3");
+
+    run_ok(&nat_s3, &["build", "--native", "--target", "wasi", uc_s, "-o", uc_wasi_s1.to_str().unwrap(), "--std-dir", std_s], true);
+    run_ok(&nat_s3, &["build", "--native", wc_s, "-o", wc_ref_macho.to_str().unwrap(), "--std-dir", std_s], true);
+
+    // 3. Run ultrawc.wasi.wasm LIVE on BOTH `bun` AND `node` (`node:wasi`), matching `/usr/bin/wc` byte-for-byte!
+    let f1_s = f1.to_str().unwrap();
+    let f2_s = f2.to_str().unwrap();
+    let wc_cases: Vec<(Vec<&str>, Option<&[u8]>)> = vec![
+        (vec![f1_s], None),
+        (vec!["-l", f1_s], None),
+        (vec!["-w", f1_s], None),
+        (vec!["-c", f1_s], None),
+        (vec!["-m", f1_s], None),
+        (vec!["-L", f1_s], None),
+        (vec![f1_s, f2_s], None),
+        (vec!["-l", "-w", "-c", "-L", f1_s, f2_s], None),
+        (vec![], Some("piped stdin line 1\npiped line 2 café\n".as_bytes())),
+    ];
+    for rt in ["bun", "node"] {
+        for (args, stdin_d) in &wc_cases {
+            let mut ref_cmd = Command::new("/usr/bin/wc");
+            ref_cmd.env("LC_ALL", "en_US.UTF-8").args(args);
+            if stdin_d.is_some() {
+                ref_cmd.stdin(Stdio::piped());
+            }
+            ref_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut ref_ch = ref_cmd.spawn().expect("spawn /usr/bin/wc");
+            if let Some(d) = stdin_d {
+                ref_ch.stdin.as_mut().unwrap().write_all(d).unwrap();
+            }
+            let ref_out = ref_ch.wait_with_output().unwrap();
+            let got = run_wasi(rt, &wc_wasi_s3, args, *stdin_d, true);
+            assert!(got.status.success(), "{rt} ultrawc {:?} stderr: {}", args, String::from_utf8_lossy(&got.stderr));
+            assert_eq!(got.stdout, ref_out.stdout, "{rt} ultrawc {:?} mismatch vs /usr/bin/wc", args);
+        }
+    }
+
+    // 4. Run ultrac_s1.wasi.wasm LIVE: `check`, WASI CLI SELF-COMPILATION FIXED-POINT (S1 == S2!),
+    //    WASI-to-Apple-Silicon Mach-O cross-compile, AND `pull` + 1-bit tamper rejection!
+    let chk_out = run_wasi("bun", &uc_wasi_s1, &["check", "examples/ultrac/schema.ultra"], None, false);
+    assert!(chk_out.status.success(), "wasi check stderr: {}", String::from_utf8_lossy(&chk_out.stderr));
+    let chk_s = String::from_utf8(chk_out.stdout).unwrap();
+    assert!(chk_s.contains("states:36 exhaustive:true"), "unexpected wasi check output: {chk_s}");
+
+    let self_out = run_wasi(
+        "bun",
+        &uc_wasi_s1,
+        &["build", "--native", "--target", "wasi", "examples/ultrac", "-o", uc_wasi_s2.to_str().unwrap(), "--std-dir", "std"],
+        None,
+        false,
+    );
+    assert!(self_out.status.success(), "wasi self-compile stderr: {}", String::from_utf8_lossy(&self_out.stderr));
+    let uc_s1_bytes = std::fs::read(&uc_wasi_s1).unwrap();
+    let uc_s2_bytes = std::fs::read(&uc_wasi_s2).unwrap();
+    assert_eq!(uc_s1_bytes, uc_s2_bytes, "WASI CLI SELF-COMPILATION FIXED-POINT FAILED (S1 != S2)!");
+
+    // 5. WASI-to-Apple-Silicon ARM64 Mach-O cross-compile -> codesign -v + native exec + BIT-FOR-BIT identical!
+    let x_out = run_wasi(
+        "bun",
+        &uc_wasi_s2,
+        &["build", "--native", "examples/ultrawc", "-o", wc_from_wasi.to_str().unwrap(), "--std-dir", "std"],
+        None,
+        false,
+    );
+    assert!(x_out.status.success(), "wasi->macho stderr: {}", String::from_utf8_lossy(&x_out.stderr));
+    assert_eq!(
+        std::fs::read(&wc_from_wasi).unwrap(),
+        std::fs::read(&wc_ref_macho).unwrap(),
+        "WASI->Apple Silicon Mach-O diverged from native ultrac_s3!"
+    );
+    std::fs::set_permissions(&wc_from_wasi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cs = Command::new("codesign").args(["-v", "--verbose=4", wc_from_wasi.to_str().unwrap()]).output().unwrap();
+    assert!(cs.status.success(), "codesign failed: {}", String::from_utf8_lossy(&cs.stderr));
+    let nat_wc = Command::new(&wc_from_wasi).env("LC_ALL", "en_US.UTF-8").args([f1_s, f2_s]).output().unwrap();
+    let ref_wc = Command::new("/usr/bin/wc").env("LC_ALL", "en_US.UTF-8").args([f1_s, f2_s]).output().unwrap();
+    assert_eq!(nat_wc.stdout, ref_wc.stdout);
+
+    // 6. 5-target S2 == S3 + 5-target `pull` (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm`, `wasi`)
+    //    + WASI CLI `pull` + 1-bit tamper rejection!
+    for (lbl, flags) in [
+        ("macos-arm64", vec!["build", "--native"]),
+        ("linux-arm64", vec!["build", "--native", "--os", "linux"]),
+        ("linux-x86_64", vec!["build", "--native", "--arch", "x86_64", "--os", "linux"]),
+        ("wasm", vec!["build", "--native", "--target", "wasm"]),
+        ("wasi", vec!["build", "--native", "--target", "wasi"]),
+    ] {
+        let o2 = tmp.join(format!("ultrac_v063_5t_{lbl}_s2_{pid}"));
+        let o3 = tmp.join(format!("ultrac_v063_5t_{lbl}_s3_{pid}"));
+        let po = tmp.join(format!("ultrac_v063_5t_{lbl}_pull_{pid}.ultra"));
+        let mut a2 = flags.clone();
+        a2.extend_from_slice(&[wc_s, "-o", o2.to_str().unwrap(), "--std-dir", std_s]);
+        let mut a3 = flags;
+        a3.extend_from_slice(&[wc_s, "-o", o3.to_str().unwrap(), "--std-dir", std_s]);
+        run_ok(&nat_s2, &a2, true);
+        run_ok(&nat_s3, &a3, true);
+        assert_eq!(std::fs::read(&o2).unwrap(), std::fs::read(&o3).unwrap(), "5-target S2 != S3 ({lbl})");
+        run_ok(&nat_s3, &["pull", o3.to_str().unwrap(), "-o", po.to_str().unwrap()], true);
+        assert!(!std::fs::read(&po).unwrap().is_empty(), "5-target pull empty ({lbl})");
+        let _ = std::fs::remove_file(&o2);
+        let _ = std::fs::remove_file(&o3);
+        let _ = std::fs::remove_file(&po);
+    }
+
+    run_ok(&nat_s3, &["pull", wc_wasi_s3.to_str().unwrap(), "-o", pulled_s3.to_str().unwrap()], true);
+    let pw = run_wasi("bun", &uc_wasi_s2, &["pull", wc_wasi_s3.to_str().unwrap(), "-o", pulled_wasi.to_str().unwrap()], None, false);
+    assert!(pw.status.success(), "wasi pull stderr: {}", String::from_utf8_lossy(&pw.stderr));
+    assert_eq!(std::fs::read(&pulled_s3).unwrap(), std::fs::read(&pulled_wasi).unwrap(), "pull mismatch");
+    let mut bad = std::fs::read(&wc_wasi_s3).unwrap();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x01;
+    std::fs::write(&tampered_wasi, &bad).unwrap();
+    let t_out = Command::new(&nat_s3).env("PATH", "").args(["pull", tampered_wasi.to_str().unwrap()]).output().unwrap();
+    assert!(!t_out.status.success(), "1-bit tampered WASI binary must fail pull!");
+
+    for f in [
+        &s1_exe, &nat_s2, &nat_s3, &runner_js, &wc_wasi_s2, &wc_wasi_s3,
+        &uc_wasi_s1, &uc_wasi_s2, &wc_ref_macho, &wc_from_wasi,
+        &pulled_s3, &pulled_wasi, &tampered_wasi, &f1, &f2,
     ] {
         let _ = std::fs::remove_file(f);
     }

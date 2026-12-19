@@ -61,6 +61,10 @@ io WASM_SEC_CODE ()
 io WASM_SEC_DATA ()
   return 11
 
+# Import descriptor kinds (WebAssembly 1.0 Section 5.5.5)
+io WASM_IMPORT_FUNC ()
+  return 0
+
 # Export descriptor kinds (WebAssembly 1.0 Section 5.5.10)
 io WASM_EXPORT_FUNC ()
   return 0
@@ -356,6 +360,10 @@ io wasm_i32_le_s (code:bytes)
   bytes_push_u8 code 0x4C
   return 0
 
+io wasm_i32_le_u (code:bytes)
+  bytes_push_u8 code 0x4D
+  return 0
+
 io wasm_i32_ge_s (code:bytes)
   bytes_push_u8 code 0x4E
   return 0
@@ -518,6 +526,8 @@ io wasm_i64_extend_i32_u (code:bytes)
 struct WasmMod
   type_count:i64
   type_body:i64
+  import_count:i64
+  import_body:i64
   func_count:i64
   func_body:i64
   has_mem:i64
@@ -539,6 +549,8 @@ io wasm_mod_new ()
   m = alloc WasmMod
   m.type_count = 0
   m.type_body = bytes_new 64
+  m.import_count = 0
+  m.import_body = bytes_new 64
   m.func_count = 0
   m.func_body = bytes_new 64
   m.has_mem = 0
@@ -577,6 +589,24 @@ io wasm_mod_add_type (m:WasmMod, params:bytes, results:bytes)
   idx = m.type_count
   m.type_count = idx + 1
   return idx
+
+# Adds a function import `(mod_name, field_name, type_idx)` to the IMPORT section
+# (`sec_id = 2`). Must be called before `wasm_mod_add_func` so imported function
+# indices `0 .. import_count - 1` precede defined function indices `import_count..`.
+# Returns the assigned imported `func_idx`.
+io wasm_mod_add_import_fn (m:WasmMod, mod_ptr, mod_len, name_ptr, name_len, type_idx)
+  ib:bytes = m.import_body
+  wasm_push_str ib mod_ptr mod_len
+  wasm_push_str ib name_ptr name_len
+  bytes_push_u8 ib (WASM_IMPORT_FUNC)
+  wasm_push_uleb ib type_idx
+  idx = m.import_count
+  m.import_count = idx + 1
+  return idx
+
+# Convenience alias for `wasm_mod_add_import_fn`.
+io wasm_add_import_fn (m:WasmMod, mod_ptr, mod_len, name_ptr, name_len, type_idx)
+  return wasm_mod_add_import_fn m mod_ptr mod_len name_ptr name_len type_idx
 
 # Adds a function with signature `type_idx`, extra local valtypes `locals` (0 or empty
 # if none; one valtype byte per local, RLE-encoded into compact `(count, valtype)` groups),
@@ -632,7 +662,7 @@ io wasm_mod_add_func (m:WasmMod, type_idx, locals:bytes, body:bytes)
   wasm_push_uleb cb elen
   bytes_push cb (bytes_ptr entry) elen
   m.code_count = m.code_count + 1
-  return idx
+  return m.import_count + idx
 
 # Configures the module's single linear memory (64 KiB pages).
 # Pass `max_pages < 0` (e.g. -1) for an unbounded memory limit (`0x00 min`),
@@ -745,6 +775,10 @@ io wasm_mod_finish (m:WasmMod, out:bytes)
   # Section 1: TYPE
   tb:bytes = m.type_body
   __wasm_emit_vec_section out (WASM_SEC_TYPE) m.type_count tb
+
+  # Section 2: IMPORT
+  ib:bytes = m.import_body
+  __wasm_emit_vec_section out (WASM_SEC_IMPORT) m.import_count ib
 
   # Section 3: FUNCTION
   fb:bytes = m.func_body
@@ -1378,4 +1412,40 @@ test wasm_globals_br_table_and_custom_section
   sz = wasm_mod_finish m out
   assert (sz > 50)
   assert_eq (wasm_validate_basic (bytes_ptr out) sz) 1
+end
+
+test wasm_import_section_wasi
+  m = wasm_mod_new
+
+  # Type 0: (i32) -> () for `wasi_snapshot_preview1.proc_exit`
+  p_exit = bytes_new 4
+  bytes_push_u8 p_exit (WASM_I32)
+  t_exit = wasm_mod_add_type m p_exit 0
+
+  # Type 1: () -> () for `_start`
+  t_start = wasm_mod_add_type m 0 0
+
+  # Imported function gets index 0
+  f_exit = wasm_add_import_fn m "wasi_snapshot_preview1" 22 "proc_exit" 9 t_exit
+  assert_eq f_exit 0
+
+  # Defined function `_start` calls import 0 with exit code 0 and gets index 1
+  body = bytes_new 16
+  wasm_i32_const body 0
+  wasm_call body f_exit
+  f_start = wasm_mod_add_func m t_start 0 body
+  assert_eq f_start 1
+
+  wasm_mod_set_memory m 1 4
+  wasm_mod_export_memory m
+  wasm_mod_add_export m "_start" 6 (WASM_EXPORT_FUNC) f_start
+
+  out = bytes_new 256
+  sz = wasm_mod_finish m out
+  assert (sz > 60)
+  assert_eq (wasm_validate_basic (bytes_ptr out) sz) 1
+  # Verify TYPE (1) followed immediately by IMPORT (2)
+  assert_eq out[8] (WASM_SEC_TYPE)
+  tlen = out[9]
+  assert_eq out[10 + tlen] (WASM_SEC_IMPORT)
 end

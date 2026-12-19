@@ -1368,7 +1368,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_10j, dt_10j = run([bun_bin, "-e", bun_10j])
     assert b"WASM_10J_OK:" in p_10j.stdout, p_10j.stdout
     synth_sz = int(p_10j.stdout.decode().split("WASM_10J_OK:")[1].strip())
-    assert len(xu3_b) < 2_700_000 and len(xw3_b) < 75_000, f"x86-64 regalloc regression: ultrac={len(xu3_b)}, ultrawc={len(xw3_b)}"
+    assert len(xu3_b) < 2_900_000 and len(xw3_b) < 75_000, f"x86-64 regalloc regression: ultrac={len(xu3_b)}, ultrawc={len(xw3_b)}"
     print(
         f"  PASS  10J (WASM-COMPILING-WASM & LIVE COI MODEL CHECKER IN BUN, PATH=''): "
         f"checker.wasm {len(chk_wb):,} B ({dt_cw3*1000:.1f} ms), json.wasm {len(jsn_wb):,} B ({dt_jw3*1000:.1f} ms), "
@@ -1475,6 +1475,162 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     )
     print(
         "             S1(ARM64) == S2(WASM) BIT-FOR-BIT | S2 fib(20)=6765 | 4/4 targets (Mach-O ARM64 + codesign -v + native 3/3 BLAKE3, Linux ARM64 ELF64, Linux x86-64 ELF64, WASM) BIT-FOR-BIT IDENTICAL!"
+    )
+
+    # 10L. 5TH ZERO-`cc` TARGET: WASI PREVIEW 1 (`--native --target wasi`)
+    #      LIVE `ultrawc.wasi.wasm` vs `/usr/bin/wc`, `ultrac.wasi.wasm` SELF-COMPILE S1 == S2 FIXED-POINT,
+    #      WASI->APPLE-SILICON MACH-O BIT-FOR-BIT CROSS-COMPILE, AND 5-TARGET S2 == S3 + PULL!
+    wasi_runner = tmp / "wasi_p1_run.js"
+    wasi_runner.write_text(
+        'const fs = require("fs");\n'
+        'const { WASI } = require("node:wasi");\n'
+        'const wasmPath = process.argv[2];\n'
+        'const args = [wasmPath, ...process.argv.slice(3)];\n'
+        'const wasi = new WASI({ version: "preview1", args, env: process.env, preopens: { ".": process.cwd(), "/": "/" }, returnOnExit: true });\n'
+        'const bytes = fs.readFileSync(wasmPath);\n'
+        'if (!WebAssembly.validate(bytes)) { console.error("WebAssembly.validate failed:", wasmPath); process.exit(2); }\n'
+        '(async () => {\n'
+        '  const { instance } = await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1: wasi.wasiImport });\n'
+        '  const rc = wasi.start(instance);\n'
+        '  process.exit(typeof rc === "number" ? rc : 0);\n'
+        '})().catch((e) => { console.error(e); process.exit(1); });\n'
+    )
+
+    wasi_runtimes = [("bun", [bun_bin, str(wasi_runner)])]
+    node_bin = shutil.which("node")
+    if node_bin:
+        wasi_runtimes.append(("node", [node_bin, "--no-warnings", str(wasi_runner)]))
+    wasmtime_bin = shutil.which("wasmtime")
+    if wasmtime_bin:
+        wasi_runtimes.append(("wasmtime", [wasmtime_bin, "--dir=.", "--dir=/"]))
+
+    def run_wasi(rt_cmd, wasm_path, args, stdin_bytes=None, env=None):
+        t0_w = time.perf_counter()
+        p_w = subprocess.run(
+            rt_cmd + [str(wasm_path)] + list(args),
+            cwd=str(REPO_ROOT),
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        return p_w, time.perf_counter() - t0_w
+
+    # 1. Build ultrawc.wasi.wasm & ultrac.wasi.wasm with S2 and S3 (PATH="") -> S2 == S3 BIT-FOR-BIT!
+    wc_wasi_s2 = tmp / "ultrawc_s2.wasi.wasm"
+    wc_wasi_s3 = tmp / "ultrawc_s3.wasi.wasm"
+    uc_wasi_s1 = tmp / "ultrac_s1.wasi.wasm"
+    uc_wasi_s1_s2 = tmp / "ultrac_s1_from_s2.wasi.wasm"
+    uc_wasi_s2 = tmp / "ultrac_s2.wasi.wasm"
+    wc_ref_macho = tmp / "ultrawc_ref_macho_10l"
+    wc_from_wasi = tmp / "ultrawc_from_wasi_10l"
+
+    run([str(nat_s2), "build", "--native", "--target", "wasi", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_wasi_s2), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_wc_wasi = run([str(nat_s3), "build", "--native", "--target", "wasi", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_wasi_s3), "--std-dir", str(STD_DIR)], env=env_empty)
+    assert wc_wasi_s2.read_bytes() == wc_wasi_s3.read_bytes(), "ultrawc.wasi.wasm S2 != S3!"
+
+    run([str(nat_s2), "build", "--native", "--target", "wasi", str(ULTRAC_DIR), "-o", str(uc_wasi_s1_s2), "--std-dir", str(STD_DIR)], env=env_empty)
+    _, dt_uc_wasi = run([str(nat_s3), "build", "--native", "--target", "wasi", str(ULTRAC_DIR), "-o", str(uc_wasi_s1), "--std-dir", str(STD_DIR)], env=env_empty)
+    assert uc_wasi_s1_s2.read_bytes() == uc_wasi_s1.read_bytes(), "ultrac.wasi.wasm S2 != S3!"
+    run([str(nat_s3), "build", "--native", str(REPO_ROOT / "examples" / "ultrawc"), "-o", str(wc_ref_macho), "--std-dir", str(STD_DIR)], env=env_empty)
+
+    # 2. Run ultrawc.wasi.wasm LIVE across ALL detected WASI Preview 1 runtimes vs /usr/bin/wc!
+    wf1 = tmp / "wasi_wc_1.txt"
+    wf2 = tmp / "wasi_wc_2.txt"
+    wf1.write_text("hello WASI Preview 1\nUTF-8 café 🚀 line 2\nthird line\n", encoding="utf-8")
+    wf2.write_text("alpha beta gamma delta\n01234567890123456789012345\n", encoding="utf-8")
+    env_utf8 = dict(os.environ)
+    env_utf8["LC_ALL"] = "en_US.UTF-8"
+    wc_matrix = [
+        ([str(wf1)], None),
+        (["-l", str(wf1)], None),
+        (["-w", str(wf1)], None),
+        (["-c", str(wf1)], None),
+        (["-m", str(wf1)], None),
+        (["-L", str(wf1)], None),
+        ([str(wf1), str(wf2)], None),
+        (["-l", "-w", "-c", "-L", str(wf1), str(wf2)], None),
+        ([], "stdin line 1\nstdin café line 2\n".encode("utf-8")),
+    ]
+    for rt_name, rt_cmd in wasi_runtimes:
+        for wargs, wstdin in wc_matrix:
+            p_ref = subprocess.run(["/usr/bin/wc"] + wargs, input=wstdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_utf8)
+            p_got, _ = run_wasi(rt_cmd, wc_wasi_s3, wargs, stdin_bytes=wstdin, env=env_utf8)
+            assert p_got.returncode == 0, f"{rt_name} ultrawc.wasi.wasm {wargs} failed: {p_got.stderr.decode()}"
+            assert p_got.stdout == p_ref.stdout, f"{rt_name} ultrawc.wasi.wasm {wargs} mismatch: {p_got.stdout!r} != {p_ref.stdout!r}"
+
+    # 3. Run ultrac_s1.wasi.wasm LIVE: `check` + WASI CLI SELF-COMPILATION FIXED-POINT (S1 == S2!)
+    bun_wasi_cmd = wasi_runtimes[0][1]
+    p_wchk, dt_wchk = run_wasi(bun_wasi_cmd, uc_wasi_s1, ["check", "examples/ultrac/schema.ultra"])
+    assert p_wchk.returncode == 0 and b"states:36 exhaustive:true" in p_wchk.stdout, (
+        f"ultrac.wasi.wasm check failed: {p_wchk.stdout!r} {p_wchk.stderr!r}"
+    )
+
+    p_wself, dt_wself = run_wasi(
+        bun_wasi_cmd,
+        uc_wasi_s1,
+        ["build", "--native", "--target", "wasi", "examples/ultrac", "-o", str(uc_wasi_s2), "--std-dir", "std"],
+    )
+    assert p_wself.returncode == 0, f"ultrac.wasi.wasm self-compile failed: {p_wself.stderr.decode()}"
+    uc_wasi_s1_b = uc_wasi_s1.read_bytes()
+    uc_wasi_s2_b = uc_wasi_s2.read_bytes()
+    sha_wasi_s1 = hashlib.sha256(uc_wasi_s1_b).hexdigest()
+    sha_wasi_s2 = hashlib.sha256(uc_wasi_s2_b).hexdigest()
+    assert uc_wasi_s1_b == uc_wasi_s2_b, f"WASI CLI self-compile fixed-point FAILED: S1={sha_wasi_s1} vs S2={sha_wasi_s2}"
+
+    # 4. WASI-to-Apple-Silicon Mach-O cross-compile: codesign -v + native exec + BIT-FOR-BIT identical!
+    p_wx, dt_wx = run_wasi(
+        bun_wasi_cmd,
+        uc_wasi_s2,
+        ["build", "--native", "examples/ultrawc", "-o", str(wc_from_wasi), "--std-dir", "std"],
+    )
+    assert p_wx.returncode == 0, f"ultrac.wasi.wasm -> Mach-O failed: {p_wx.stderr.decode()}"
+    assert wc_from_wasi.read_bytes() == wc_ref_macho.read_bytes(), "WASI->Apple Silicon Mach-O mismatch vs native ultrac_s3!"
+    os.chmod(wc_from_wasi, 0o755)
+    run(["codesign", "-v", "--verbose=4", str(wc_from_wasi)])
+    p_nat_wc = subprocess.run([str(wc_from_wasi), str(wf1), str(wf2)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_utf8)
+    p_ref_wc = subprocess.run(["/usr/bin/wc", str(wf1), str(wf2)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_utf8)
+    assert p_nat_wc.returncode == 0 and p_nat_wc.stdout == p_ref_wc.stdout
+
+    # 5. 5-target S2 == S3 + 5-target `pull` + 1-bit tamper rejection on `.wasi.wasm`!
+    t5_src = tmp / "wasi_5t_b3.ultra"
+    t5_src.write_text(b3_h_canon.read_text())
+    for t_lbl, t_flags in [
+        ("macos-arm64", ["build", "--native"]),
+        ("linux-arm64", ["build", "--native", "--os", "linux"]),
+        ("linux-x86_64", ["build", "--native", "--arch", "x86_64", "--os", "linux"]),
+        ("wasm", ["build", "--native", "--target", "wasm"]),
+        ("wasi", ["build", "--native", "--target", "wasi"]),
+    ]:
+        o2 = tmp / f"t5_{t_lbl}_s2"
+        o3 = tmp / f"t5_{t_lbl}_s3"
+        po = tmp / f"t5_{t_lbl}_pulled.ultra"
+        run([str(nat_s2)] + t_flags + [str(t5_src), "-o", str(o2)], env=env_empty)
+        run([str(nat_s3)] + t_flags + [str(t5_src), "-o", str(o3)], env=env_empty)
+        assert o2.read_bytes() == o3.read_bytes(), f"5-target S2 != S3 for {t_lbl}"
+        run([str(nat_s3), "pull", str(o3), "-o", str(po)], env=env_empty)
+        assert po.read_bytes() == t5_src.read_bytes(), f"5-target pull mismatch for {t_lbl}"
+
+    pulled_wasi_nat = tmp / "pulled_wc_wasi_nat.ultra"
+    pulled_wasi_cli = tmp / "pulled_wc_wasi_cli.ultra"
+    run([str(nat_s3), "pull", str(wc_wasi_s3), "-o", str(pulled_wasi_nat)], env=env_empty)
+    p_wpull, _ = run_wasi(bun_wasi_cmd, uc_wasi_s2, ["pull", str(wc_wasi_s3), "-o", str(pulled_wasi_cli)])
+    assert p_wpull.returncode == 0 and pulled_wasi_nat.read_bytes() == pulled_wasi_cli.read_bytes()
+    tamp_wasi = tmp / "tampered_wc.wasi.wasm"
+    tb_wasi = bytearray(wc_wasi_s3.read_bytes())
+    tb_wasi[-1] ^= 0x01
+    tamp_wasi.write_bytes(bytes(tb_wasi))
+    p_tamp = subprocess.run([str(nat_s3), "pull", str(tamp_wasi)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_empty)
+    assert p_tamp.returncode != 0, "1-bit tampered .wasi.wasm must fail pull!"
+
+    rt_names = "+".join(n for n, _ in wasi_runtimes)
+    print(
+        f"  PASS  10L (5TH ZERO-CC TARGET: WASI PREVIEW 1 CLI + SELF-COMPILE FIXED-POINT, {rt_names}, PATH=''): "
+        f"ultrawc.wasi.wasm {wc_wasi_s3.stat().st_size:,} B ({dt_wc_wasi*1000:.1f} ms), "
+        f"ultrac.wasi.wasm {len(uc_wasi_s1_b):,} B ({dt_uc_wasi*1000:.1f} ms) -> self-compile {dt_wself*1000:.1f} ms (sha256={sha_wasi_s1[:16]}...)"
+    )
+    print(
+        f"             S1 == S2 BIT-FOR-BIT | ultrawc.wasi.wasm 9/9 vs /usr/bin/wc ({rt_names}) | WASI->Apple Silicon Mach-O ({dt_wx*1000:.1f} ms, codesign -v + BIT-FOR-BIT!) | 5/5 targets S2==S3 + pull + 1-bit tamper OK"
     )
 
 

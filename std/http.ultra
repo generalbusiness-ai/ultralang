@@ -1,0 +1,1770 @@
+# UltraLang Pure Standard Library: std/http
+# 100% pure UltraLang (`ext:0`, ZERO C HTTP calls, ZERO C runtime additions).
+# Strict RFC 9110 / RFC 9112 Zero-Copy HTTP/1.1 Request & Response Parser
+# (Anti-Smuggling), Chunked Transfer-Encoding Decoder, RFC 3986 URL/Query
+# Percent-Codec, and CRLF-Guarded Serializer.
+
+const HTTP_HEX_UPPER = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+
+# =============================================================================
+# 1. Constants & Limits
+# =============================================================================
+
+io HTTP_MAX_HEADERS ()
+  return 128
+
+io _HTTP_MAX_LENGTH ()
+  return 4611686018427387903
+
+# =============================================================================
+# 2. Zero-Copy HTTP/1.1 Message Struct (`HttpMsg`)
+# =============================================================================
+# All text fields store zero-copy `(offset, length)` spans into the caller's
+# input buffer. Header names and OWS-trimmed values are stored in four parallel
+# flat `vec` arrays (`hdr_n_off`, `hdr_n_len`, `hdr_v_off`, `hdr_v_len`).
+
+struct HttpMsg
+  is_response:i64
+  version_minor:i64
+  status_code:i64
+  method_off:i64
+  method_len:i64
+  target_off:i64
+  target_len:i64
+  path_off:i64
+  path_len:i64
+  query_off:i64
+  query_len:i64
+  reason_off:i64
+  reason_len:i64
+  header_len:i64
+  body_off:i64
+  body_len:i64
+  content_length:i64
+  is_chunked:i64
+  keep_alive:i64
+  hdr_count:i64
+  hdr_n_off:i64
+  hdr_n_len:i64
+  hdr_v_off:i64
+  hdr_v_len:i64
+end
+
+io http_msg_reset (msg:HttpMsg)
+  if msg == 0
+    return 0
+  end
+  msg.is_response = 0
+  msg.version_minor = 0
+  msg.status_code = 0
+  msg.method_off = 0
+  msg.method_len = 0
+  msg.target_off = 0
+  msg.target_len = 0
+  msg.path_off = 0
+  msg.path_len = 0
+  msg.query_off = 0
+  msg.query_len = 0
+  msg.reason_off = 0
+  msg.reason_len = 0
+  msg.header_len = 0
+  msg.body_off = 0
+  msg.body_len = 0
+  msg.content_length = -1
+  msg.is_chunked = 0
+  msg.keep_alive = 0
+  msg.hdr_count = 0
+  vec_clear msg.hdr_n_off
+  vec_clear msg.hdr_n_len
+  vec_clear msg.hdr_v_off
+  vec_clear msg.hdr_v_len
+  return 1
+
+io http_msg_new ()
+  msg = alloc HttpMsg
+  msg.hdr_n_off = vec_new 16
+  msg.hdr_n_len = vec_new 16
+  msg.hdr_v_off = vec_new 16
+  msg.hdr_v_len = vec_new 16
+  http_msg_reset msg
+  return msg
+
+# =============================================================================
+# 3. RFC 9110 / RFC 9112 / RFC 3986 Character Predicates & ASCII Helpers
+# =============================================================================
+
+# RFC 9110 Section 5.6.2 `tchar`:
+#   "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+#   "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+io __http_is_tchar (c)
+  if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+    return 1
+  end
+  if c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*'
+    return 1
+  end
+  if c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+    return 1
+  end
+  return 0
+
+# RFC 9110 Section 5.5 field-value allowed byte: HTAB / SP / VCHAR / obs-text
+# Strictly rejects NUL (0x00), CTLs (0x01..0x08, 0x0B..0x1F), CR, LF, DEL (0x7F).
+io __http_is_field_byte (c)
+  if c == 9 || (c >= 32 && c <= 126) || (c >= 128 && c <= 255)
+    return 1
+  end
+  return 0
+
+# RFC 9112 Section 3.2 request-target allowed byte: visible ASCII VCHAR (0x21..0x7E)
+io __http_is_vchar (c)
+  if c >= 33 && c <= 126
+    return 1
+  end
+  return 0
+
+# RFC 9110 Section 5.6.3 OWS: SP (0x20) / HTAB (0x09)
+io __http_is_ows (c)
+  if c == 32 || c == 9
+    return 1
+  end
+  return 0
+
+# RFC 3986 Section 2.3 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~"
+io __http_is_unreserved (c)
+  if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+    return 1
+  end
+  if c == '-' || c == '.' || c == '_' || c == '~'
+    return 1
+  end
+  return 0
+
+io __http_hex_val (c)
+  if c >= '0' && c <= '9'
+    return c - '0'
+  elif c >= 'a' && c <= 'f'
+    return (c - 'a') + 10
+  elif c >= 'A' && c <= 'F'
+    return (c - 'A') + 10
+  end
+  return -1
+
+io __http_ascii_lower (c)
+  if c >= 'A' && c <= 'Z'
+    return c + 32
+  end
+  return c
+
+# Case-insensitive ASCII byte-slice equality.
+io __http_eq_ci (a_ptr, a_len, b_ptr, b_len)
+  if a_len != b_len
+    return 0
+  end
+  for i in 0..a_len
+    ca = __http_ascii_lower (ptr_read_u8 a_ptr i)
+    cb = __http_ascii_lower (ptr_read_u8 b_ptr i)
+    if ca != cb
+      return 0
+    end
+  end
+  return 1
+
+# Scans from `pos` for a strict `\r\n` line ending inside `buf[0..len]`.
+# Returns:
+#   >= pos : byte offset of `\r` (line is `pos..ret`, next line starts at `ret + 2`)
+#   -2     : incomplete (need more bytes; no bare CR/LF/NUL encountered yet)
+#   -1     : malformed (bare `\n`, `\r` followed by non-`\n`, or NUL byte)
+io __http_scan_crlf (buf, len, pos)
+  i = pos
+  while i < len
+    c = ptr_read_u8 buf i
+    if c == 0
+      return -1
+    elif c == 10
+      return -1
+    elif c == 13
+      if i + 1 >= len
+        return -2
+      end
+      if (ptr_read_u8 buf (i + 1)) != 10
+        return -1
+      end
+      return i
+    end
+    i += 1
+  end
+  return -2
+
+# Parses exact 8-byte `HTTP/1.0` (-> 0) or `HTTP/1.1` (-> 1), else -1.
+io __http_parse_version (buf, off, vlen)
+  if vlen != 8
+    return -1
+  end
+  if (ptr_read_u8 buf off) != 'H' || (ptr_read_u8 buf (off + 1)) != 'T'
+    return -1
+  end
+  if (ptr_read_u8 buf (off + 2)) != 'T' || (ptr_read_u8 buf (off + 3)) != 'P'
+    return -1
+  end
+  if (ptr_read_u8 buf (off + 4)) != '/' || (ptr_read_u8 buf (off + 5)) != '1'
+    return -1
+  end
+  if (ptr_read_u8 buf (off + 6)) != '.'
+    return -1
+  end
+  minor = ptr_read_u8 buf (off + 7)
+  if minor == '0'
+    return 0
+  elif minor == '1'
+    return 1
+  end
+  return -1
+
+# Validates a trimmed `Host` header value (RFC 9110 §7.2: `uri-host [ ":" port ]`).
+# Rejects internal spaces/tabs, userinfo (`@`), path/query/fragment delimiters, CTLs.
+io __http_validate_host_val (buf, off, vlen)
+  i = 0
+  while i < vlen
+    c = ptr_read_u8 buf (off + i)
+    if (__http_is_vchar c) == 0
+      return 0
+    end
+    if c == '@' || c == '/' || c == '\\' || c == '?' || c == '#'
+      return 0
+    end
+    i += 1
+  end
+  return 1
+
+# Parses a strict `Content-Length` field value (RFC 9112 §6.3):
+#   One or more comma-separated identical non-negative decimal integers (`1*DIGIT`).
+#   Rejects empty items, non-digits (`+`, `-`, spaces inside digits, letters),
+#   overflowing values (> `_HTTP_MAX_LENGTH`), and conflicting lengths.
+# Returns parsed length >= 0 on success, or -1 on error.
+io __http_parse_cl_value (buf, off, vlen)
+  if vlen <= 0
+    return -1
+  end
+  max_len = _HTTP_MAX_LENGTH
+  first_val = -1
+  i = 0
+  while i <= vlen
+    # Find next comma or end
+    seg_start = i
+    while i < vlen && (ptr_read_u8 buf (off + i)) != ','
+      i += 1
+    end
+    seg_end = i
+
+    # Trim OWS around segment
+    s = seg_start
+    e = seg_end
+    while s < e && (__http_is_ows (ptr_read_u8 buf (off + s))) != 0
+      s += 1
+    end
+    while e > s && (__http_is_ows (ptr_read_u8 buf (off + e - 1))) != 0
+      e -= 1
+    end
+
+    # Must be non-empty 1*DIGIT
+    if s >= e
+      return -1
+    end
+    val = 0
+    k = s
+    while k < e
+      c = ptr_read_u8 buf (off + k)
+      if c < '0' || c > '9'
+        return -1
+      end
+      d = c - '0'
+      if val > (max_len - d) / 10
+        return -1
+      end
+      val = val * 10 + d
+      k += 1
+    end
+
+    if first_val < 0
+      first_val = val
+    elif first_val != val
+      return -1
+    end
+
+    if i == vlen
+      break
+    end
+    # Advance past ',' (trailing comma will yield empty next segment and return -1)
+    i += 1
+  end
+  return first_val
+
+# Validates a `Transfer-Encoding` header value against running state `state_vec`:
+#   state_vec[0] = te_chunked_count
+#   state_vec[1] = te_last_was_chunked
+# Accepts only known RFC 9112 transfer-codings (`chunked`, `gzip`, `x-gzip`,
+# `deflate`, `compress`, `x-compress`). Rejects empty lists, empty comma items,
+# non-token elements, unknown codings, duplicate `chunked`, or any coding after `chunked`.
+# Returns 1 on valid, 0 on invalid.
+io __http_parse_te_value (buf, off, vlen, state_vec)
+  if vlen <= 0
+    return 0
+  end
+  chunked_cnt = vec_get state_vec 0
+  last_chunked = vec_get state_vec 1
+  i = 0
+  while i <= vlen
+    seg_start = i
+    while i < vlen && (ptr_read_u8 buf (off + i)) != ','
+      i += 1
+    end
+    seg_end = i
+
+    s = seg_start
+    e = seg_end
+    while s < e && (__http_is_ows (ptr_read_u8 buf (off + s))) != 0
+      s += 1
+    end
+    while e > s && (__http_is_ows (ptr_read_u8 buf (off + e - 1))) != 0
+      e -= 1
+    end
+    if s >= e
+      return 0
+    end
+
+    # Every byte in transfer-coding token must be RFC 9110 tchar
+    k = s
+    while k < e
+      if (__http_is_tchar (ptr_read_u8 buf (off + k))) == 0
+        return 0
+      end
+      k += 1
+    end
+
+    tptr = buf + off + s
+    tlen = e - s
+    if (__http_eq_ci tptr tlen "chunked" 7) != 0
+      if chunked_cnt > 0
+        return 0
+      end
+      chunked_cnt = 1
+      last_chunked = 1
+    elif (__http_eq_ci tptr tlen "gzip" 4) != 0 || (__http_eq_ci tptr tlen "x-gzip" 6) != 0 || (__http_eq_ci tptr tlen "deflate" 7) != 0 || (__http_eq_ci tptr tlen "compress" 8) != 0 || (__http_eq_ci tptr tlen "x-compress" 10) != 0
+      if chunked_cnt > 0
+        return 0
+      end
+      last_chunked = 0
+    else
+      return 0
+    end
+
+    if i == vlen
+      break
+    end
+    i += 1
+  end
+
+  vec_set state_vec 0 chunked_cnt
+  vec_set state_vec 1 last_chunked
+  return 1
+
+# Scans a `Connection` header value for `close` / `keep-alive` tokens.
+# Updates `conn_vec[0]` (has_close) and `conn_vec[1]` (has_keep_alive).
+io __http_scan_connection (buf, off, vlen, conn_vec)
+  i = 0
+  while i < vlen
+    seg_start = i
+    while i < vlen && (ptr_read_u8 buf (off + i)) != ','
+      i += 1
+    end
+    s = seg_start
+    e = i
+    while s < e && (__http_is_ows (ptr_read_u8 buf (off + s))) != 0
+      s += 1
+    end
+    while e > s && (__http_is_ows (ptr_read_u8 buf (off + e - 1))) != 0
+      e -= 1
+    end
+    if e > s
+      tptr = buf + off + s
+      tlen = e - s
+      if (__http_eq_ci tptr tlen "close" 5) != 0
+        vec_set conn_vec 0 1
+      elif (__http_eq_ci tptr tlen "keep-alive" 10) != 0
+        vec_set conn_vec 1 1
+      end
+    end
+    if i < vlen
+      i += 1
+    end
+  end
+  return 1
+
+# =============================================================================
+# 4. Shared Strict RFC 9112 Header-Block Parser & Anti-Smuggling Validator
+# =============================================================================
+# Parses all header lines starting at `pos` up through the terminating empty
+# `\r\n`, enforces strict RFC 9112 syntax & anti-smuggling rules, computes
+# framing (`content_length`, `is_chunked`, `keep_alive`, `body_off`, `body_len`),
+# and returns:
+#   > 0 : exact total bytes consumed (headers + fixed body, or header_len if streaming)
+#     0 : incomplete (need more bytes)
+#    -1 : invalid / rejected
+io __http_parse_headers_and_body (buf, len, start_pos, is_resp, msg:HttpMsg)
+  max_hdrs = HTTP_MAX_HEADERS
+  pos = start_pos
+  has_cl = 0
+  cl_val = -1
+  has_te = 0
+  host_count = 0
+
+  te_state = vec_new 2
+  vec_push te_state 0
+  vec_push te_state 0
+
+  conn_state = vec_new 2
+  vec_push conn_state 0
+  vec_push conn_state 0
+
+  while 1 == 1
+    line_end = __http_scan_crlf buf len pos
+    if line_end == -2
+      http_msg_reset msg
+      return 0
+    elif line_end == -1
+      http_msg_reset msg
+      return -1
+    end
+
+    # Empty line terminates header section
+    if line_end == pos
+      pos = line_end + 2
+      break
+    end
+
+    # Reject obs-fold (RFC 9112 Section 5.2): header line cannot start with SP/HTAB
+    first_c = ptr_read_u8 buf pos
+    if (__http_is_ows first_c) != 0
+      http_msg_reset msg
+      return -1
+    end
+
+    # Scan field-name up to `:` — every byte must be RFC 9110 `tchar`
+    # (automatically rejects spaces before `:`, empty name, CTLs, etc.)
+    colon = pos
+    while colon < line_end && (ptr_read_u8 buf colon) != ':'
+      if (__http_is_tchar (ptr_read_u8 buf colon)) == 0
+        http_msg_reset msg
+        return -1
+      end
+      colon += 1
+    end
+    if colon == pos || colon >= line_end
+      http_msg_reset msg
+      return -1
+    end
+
+    name_off = pos
+    name_len = colon - pos
+
+    # Validate raw field-value bytes (RFC 9110 Section 5.5)
+    raw_v_start = colon + 1
+    k = raw_v_start
+    while k < line_end
+      if (__http_is_field_byte (ptr_read_u8 buf k)) == 0
+        http_msg_reset msg
+        return -1
+      end
+      k += 1
+    end
+
+    # Trim leading & trailing OWS (SP / HTAB)
+    vs = raw_v_start
+    ve = line_end
+    while vs < ve && (__http_is_ows (ptr_read_u8 buf vs)) != 0
+      vs += 1
+    end
+    while ve > vs && (__http_is_ows (ptr_read_u8 buf (ve - 1))) != 0
+      ve -= 1
+    end
+    val_off = vs
+    val_len = ve - vs
+
+    if msg.hdr_count >= max_hdrs
+      http_msg_reset msg
+      return -1
+    end
+    vec_push msg.hdr_n_off name_off
+    vec_push msg.hdr_n_len name_len
+    vec_push msg.hdr_v_off val_off
+    vec_push msg.hdr_v_len val_len
+    msg.hdr_count = msg.hdr_count + 1
+
+    # Semantic header checks (case-insensitive)
+    nptr = buf + name_off
+    if (__http_eq_ci nptr name_len "content-length" 14) != 0
+      parsed_cl = __http_parse_cl_value buf val_off val_len
+      if parsed_cl < 0
+        http_msg_reset msg
+        return -1
+      end
+      if has_cl != 0 && parsed_cl != cl_val
+        http_msg_reset msg
+        return -1
+      end
+      has_cl = 1
+      cl_val = parsed_cl
+    elif (__http_eq_ci nptr name_len "transfer-encoding" 17) != 0
+      if (__http_parse_te_value buf val_off val_len te_state) == 0
+        http_msg_reset msg
+        return -1
+      end
+      has_te = 1
+    elif (__http_eq_ci nptr name_len "host" 4) != 0
+      if is_resp == 0
+        host_count += 1
+        if host_count > 1
+          http_msg_reset msg
+          return -1
+        end
+        if (__http_validate_host_val buf val_off val_len) == 0
+          http_msg_reset msg
+          return -1
+        end
+      end
+    elif (__http_eq_ci nptr name_len "connection" 10) != 0
+      __http_scan_connection buf val_off val_len conn_state
+    end
+
+    pos = line_end + 2
+  end
+
+  # ---- Anti-Smuggling Semantic Rules (RFC 9112 §6.3 & §3.2) ----
+  # 1. Simultaneous Transfer-Encoding AND Content-Length -> REJECT!
+  if has_te != 0 && has_cl != 0
+    http_msg_reset msg
+    return -1
+  end
+
+  # 2. Transfer-Encoding MUST have `chunked` once and as the final transfer-coding!
+  if has_te != 0
+    if (vec_get te_state 0) != 1 || (vec_get te_state 1) != 1
+      http_msg_reset msg
+      return -1
+    end
+  end
+
+  # 3. HTTP/1.1 requests MUST have exactly one Host header!
+  if is_resp == 0 && msg.version_minor == 1 && host_count != 1
+    http_msg_reset msg
+    return -1
+  end
+
+  # ---- Connection / Keep-Alive Defaults (RFC 9112 §9.3) ----
+  if (vec_get conn_state 0) != 0
+    msg.keep_alive = 0
+  elif msg.version_minor == 1
+    msg.keep_alive = 1
+  elif (vec_get conn_state 1) != 0
+    msg.keep_alive = 1
+  else
+    msg.keep_alive = 0
+  end
+
+  # ---- Message Framing & Body Span ----
+  msg.header_len = pos
+  msg.body_off = pos
+  msg.body_len = 0
+  msg.is_chunked = has_te
+  msg.content_length = if has_cl != 0 then cl_val else -1 end
+
+  # Chunked framing: headers complete, caller streams body via `http_decode_chunked`
+  if has_te != 0
+    return pos
+  end
+
+  # Responses with 1xx, 204, or 304 MUST NOT carry a wire body (RFC 9112 §6.3)
+  if is_resp != 0
+    sc = msg.status_code
+    if (sc >= 100 && sc <= 199) || sc == 204 || sc == 304
+      msg.body_len = 0
+      return pos
+    end
+  end
+
+  # Fixed-length body via Content-Length
+  if has_cl != 0
+    if cl_val > len - pos
+      http_msg_reset msg
+      return 0
+    end
+    msg.body_len = cl_val
+    return pos + cl_val
+  end
+
+  # No Content-Length and not chunked:
+  # - Requests have 0-length body.
+  # - Responses are EOF-delimited (streaming); return `header_len`.
+  return pos
+
+# =============================================================================
+# 5. Public Strict RFC 9112 Request & Response Parsers
+# =============================================================================
+
+# Parses an HTTP/1.0 or HTTP/1.1 request from `buf[0..len]` into `msg`.
+# Streaming return convention:
+#   > 0 : exact total bytes consumed (headers + Content-Length body, or headers if chunked/no body)
+#     0 : incomplete (need more bytes)
+#    -1 : invalid / rejected (malformed syntax, CRLF injection, or smuggling attempt)
+io http_parse_req (buf, len, msg:HttpMsg)
+  if msg == 0 || len < 0 || (len > 0 && buf == 0)
+    return -1
+  end
+  http_msg_reset msg
+  if len == 0
+    return 0
+  end
+
+  # Reject leading whitespace/CRLF/NUL immediately (anti-smuggling)
+  c0 = ptr_read_u8 buf 0
+  if c0 == 0 || c0 == 10 || c0 == 13 || c0 == 32 || c0 == 9
+    return -1
+  end
+
+  line_end = __http_scan_crlf buf len 0
+  if line_end == -2
+    return 0
+  elif line_end == -1
+    return -1
+  end
+
+  # Parse request-line: `method SP request-target SP HTTP-version`
+  # 1. method: 1*tchar
+  m_end = 0
+  while m_end < line_end && (ptr_read_u8 buf m_end) != 32
+    if (__http_is_tchar (ptr_read_u8 buf m_end)) == 0
+      return -1
+    end
+    m_end += 1
+  end
+  if m_end == 0 || m_end >= line_end
+    return -1
+  end
+
+  # 2. request-target: 1*VCHAR
+  t_start = m_end + 1
+  if t_start >= line_end
+    return -1
+  end
+  t_end = t_start
+  while t_end < line_end && (ptr_read_u8 buf t_end) != 32
+    if (__http_is_vchar (ptr_read_u8 buf t_end)) == 0
+      return -1
+    end
+    t_end += 1
+  end
+  if t_end == t_start || t_end >= line_end
+    return -1
+  end
+
+  # 3. HTTP-version: exact `HTTP/1.0` or `HTTP/1.1` filling to `line_end`
+  v_start = t_end + 1
+  v_len = line_end - v_start
+  ver_minor = __http_parse_version buf v_start v_len
+  if ver_minor < 0
+    return -1
+  end
+
+  # Split target into `path` and optional `query` at first `?`
+  q_pos = -1
+  k = t_start
+  while k < t_end
+    if (ptr_read_u8 buf k) == '?'
+      q_pos = k
+      break
+    end
+    k += 1
+  end
+
+  msg.is_response = 0
+  msg.version_minor = ver_minor
+  msg.method_off = 0
+  msg.method_len = m_end
+  msg.target_off = t_start
+  msg.target_len = t_end - t_start
+  if q_pos >= 0
+    msg.path_off = t_start
+    msg.path_len = q_pos - t_start
+    msg.query_off = q_pos + 1
+    msg.query_len = t_end - (q_pos + 1)
+  else
+    msg.path_off = t_start
+    msg.path_len = t_end - t_start
+    msg.query_off = 0
+    msg.query_len = 0
+  end
+
+  return __http_parse_headers_and_body buf len (line_end + 2) 0 msg
+
+# Parses an HTTP/1.0 or HTTP/1.1 response from `buf[0..len]` into `msg`.
+# Streaming return convention:
+#   > 0 : exact total bytes consumed (headers + Content-Length body, or headers if chunked/streaming)
+#     0 : incomplete (need more bytes)
+#    -1 : invalid / rejected
+io http_parse_resp (buf, len, msg:HttpMsg)
+  if msg == 0 || len < 0 || (len > 0 && buf == 0)
+    return -1
+  end
+  http_msg_reset msg
+  if len == 0
+    return 0
+  end
+
+  c0 = ptr_read_u8 buf 0
+  if c0 == 0 || c0 == 10 || c0 == 13 || c0 == 32 || c0 == 9
+    return -1
+  end
+
+  line_end = __http_scan_crlf buf len 0
+  if line_end == -2
+    return 0
+  elif line_end == -1
+    return -1
+  end
+
+  # Status-line: `HTTP-version SP status-code [ SP [ reason-phrase ] ]`
+  # Minimum valid length is 12 bytes: `HTTP/1.1 200`
+  if line_end < 12
+    return -1
+  end
+  ver_minor = __http_parse_version buf 0 8
+  if ver_minor < 0
+    return -1
+  end
+  if (ptr_read_u8 buf 8) != 32
+    return -1
+  end
+
+  d0 = ptr_read_u8 buf 9
+  d1 = ptr_read_u8 buf 10
+  d2 = ptr_read_u8 buf 11
+  if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9'
+    return -1
+  end
+  status = (d0 - '0') * 100 + (d1 - '0') * 10 + (d2 - '0')
+  if status < 100 || status > 999
+    return -1
+  end
+
+  r_off = 0
+  r_len = 0
+  if line_end > 12
+    if (ptr_read_u8 buf 12) != 32
+      return -1
+    end
+    r_off = 13
+    r_len = line_end - 13
+    k = r_off
+    while k < line_end
+      if (__http_is_field_byte (ptr_read_u8 buf k)) == 0
+        return -1
+      end
+      k += 1
+    end
+  end
+
+  msg.is_response = 1
+  msg.version_minor = ver_minor
+  msg.status_code = status
+  msg.reason_off = r_off
+  msg.reason_len = r_len
+
+  return __http_parse_headers_and_body buf len (line_end + 2) 1 msg
+
+# =============================================================================
+# 6. Zero-Copy Case-Insensitive Header Inspection APIs
+# =============================================================================
+
+io http_header_count (msg:HttpMsg)
+  if msg == 0
+    return 0
+  end
+  return msg.hdr_count
+
+# Case-insensitive lookup for the first header matching `name_ptr[0..name_len]`.
+# On match, clears `out_off_len_vec`, pushes `[val_off, val_len]`, and returns 1.
+# On miss, returns 0.
+io http_header_get (msg:HttpMsg, buf, name_ptr, name_len, out_off_len_vec)
+  if msg == 0 || buf == 0 || name_ptr == 0 || name_len <= 0
+    return 0
+  end
+  cnt = msg.hdr_count
+  for i in 0..cnt
+    no = vec_get msg.hdr_n_off i
+    nl = vec_get msg.hdr_n_len i
+    if (__http_eq_ci (buf + no) nl name_ptr name_len) != 0
+      if out_off_len_vec != 0
+        vec_clear out_off_len_vec
+        vec_push out_off_len_vec (vec_get msg.hdr_v_off i)
+        vec_push out_off_len_vec (vec_get msg.hdr_v_len i)
+      end
+      return 1
+    end
+  end
+  return 0
+
+# Writes `[name_off, name_len]` for header index `idx` into `out_off_len_vec`.
+# Returns 1 on valid index, 0 if out of bounds.
+io http_header_name_at (msg:HttpMsg, idx, out_off_len_vec)
+  if msg == 0 || idx < 0 || idx >= msg.hdr_count
+    return 0
+  end
+  if out_off_len_vec != 0
+    vec_clear out_off_len_vec
+    vec_push out_off_len_vec (vec_get msg.hdr_n_off idx)
+    vec_push out_off_len_vec (vec_get msg.hdr_n_len idx)
+  end
+  return 1
+
+# Writes `[val_off, val_len]` for header index `idx` into `out_off_len_vec`.
+# Returns 1 on valid index, 0 if out of bounds.
+io http_header_val_at (msg:HttpMsg, idx, out_off_len_vec)
+  if msg == 0 || idx < 0 || idx >= msg.hdr_count
+    return 0
+  end
+  if out_off_len_vec != 0
+    vec_clear out_off_len_vec
+    vec_push out_off_len_vec (vec_get msg.hdr_v_off idx)
+    vec_push out_off_len_vec (vec_get msg.hdr_v_len idx)
+  end
+  return 1
+
+# =============================================================================
+# 7. RFC 9112 Section 7.1 Chunked Transfer-Encoding Decoder
+# =============================================================================
+
+# Validates optional chunk extensions `*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`
+# inside `buf[start..line_end]`. Returns 1 if valid, 0 if malformed.
+io __http_validate_chunk_ext (buf, start, line_end)
+  j = start
+  while j < line_end
+    while j < line_end && (__http_is_ows (ptr_read_u8 buf j)) != 0
+      j += 1
+    end
+    if j >= line_end || (ptr_read_u8 buf j) != ';'
+      return 0
+    end
+    j += 1
+    while j < line_end && (__http_is_ows (ptr_read_u8 buf j)) != 0
+      j += 1
+    end
+    # chunk-ext-name = 1*tchar
+    name_s = j
+    while j < line_end && (__http_is_tchar (ptr_read_u8 buf j)) != 0
+      j += 1
+    end
+    if j == name_s
+      return 0
+    end
+    # Peek past optional BWS for '='
+    peek = j
+    while peek < line_end && (__http_is_ows (ptr_read_u8 buf peek)) != 0
+      peek += 1
+    end
+    if peek < line_end && (ptr_read_u8 buf peek) == '='
+      j = peek + 1
+      while j < line_end && (__http_is_ows (ptr_read_u8 buf j)) != 0
+        j += 1
+      end
+      if j >= line_end
+        return 0
+      end
+      if (ptr_read_u8 buf j) == '"'
+        # quoted-string: DQUOTE *( qdtext / quoted-pair ) DQUOTE
+        j += 1
+        closed = 0
+        while j < line_end
+          qc = ptr_read_u8 buf j
+          if qc == '"'
+            j += 1
+            closed = 1
+            break
+          elif qc == '\\'
+            j += 1
+            if j >= line_end
+              return 0
+            end
+            ec = ptr_read_u8 buf j
+            if (__http_is_field_byte ec) == 0
+              return 0
+            end
+            j += 1
+          elif (__http_is_field_byte qc) != 0
+            j += 1
+          else
+            return 0
+          end
+        end
+        if closed == 0
+          return 0
+        end
+      else
+        # token: 1*tchar
+        val_s = j
+        while j < line_end && (__http_is_tchar (ptr_read_u8 buf j)) != 0
+          j += 1
+        end
+        if j == val_s
+          return 0
+        end
+      end
+    end
+  end
+  return 1
+
+# Decodes an RFC 9112 chunked body from `buf[0..len]` into `out_bytes`.
+# Returns:
+#   > 0 : exact wire bytes consumed (including terminating `0\r\n[trailers]\r\n`)
+#     0 : incomplete (need more bytes)
+#    -1 : malformed chunked encoding
+io http_decode_chunked (buf, len, out_bytes:bytes)
+  if out_bytes != 0
+    bytes_clear out_bytes
+  end
+  if len < 0 || (len > 0 && buf == 0)
+    return -1
+  end
+  if len == 0
+    return 0
+  end
+
+  max_len = _HTTP_MAX_LENGTH
+  pos = 0
+  while 1 == 1
+    line_end = __http_scan_crlf buf len pos
+    if line_end == -2
+      if out_bytes != 0
+        bytes_clear out_bytes
+      end
+      return 0
+    elif line_end == -1
+      if out_bytes != 0
+        bytes_clear out_bytes
+      end
+      return -1
+    end
+
+    # Parse `chunk-size = 1*HEXDIG` at start of line
+    j = pos
+    chunk_size = 0
+    digits = 0
+    while j < line_end
+      hv = __http_hex_val (ptr_read_u8 buf j)
+      if hv < 0
+        break
+      end
+      if chunk_size > (max_len - hv) / 16
+        if out_bytes != 0
+          bytes_clear out_bytes
+        end
+        return -1
+      end
+      chunk_size = chunk_size * 16 + hv
+      digits += 1
+      j += 1
+    end
+
+    if digits == 0
+      if out_bytes != 0
+        bytes_clear out_bytes
+      end
+      return -1
+    end
+
+    # Validate optional chunk extensions (if anything follows hex size)
+    if j < line_end
+      if (__http_validate_chunk_ext buf j line_end) == 0
+        if out_bytes != 0
+          bytes_clear out_bytes
+        end
+        return -1
+      end
+    end
+
+    after_line = line_end + 2
+
+    # Terminating `0` chunk -> parse optional trailer-section + final CRLF
+    if chunk_size == 0
+      pos = after_line
+      while 1 == 1
+        t_end = __http_scan_crlf buf len pos
+        if t_end == -2
+          if out_bytes != 0
+            bytes_clear out_bytes
+          end
+          return 0
+        elif t_end == -1
+          if out_bytes != 0
+            bytes_clear out_bytes
+          end
+          return -1
+        end
+
+        if t_end == pos
+          return t_end + 2
+        end
+
+        # Validate trailer field-line strictly (no obs-fold, valid tchar name, valid value)
+        if (__http_is_ows (ptr_read_u8 buf pos)) != 0
+          if out_bytes != 0
+            bytes_clear out_bytes
+          end
+          return -1
+        end
+        colon = pos
+        while colon < t_end && (ptr_read_u8 buf colon) != ':'
+          if (__http_is_tchar (ptr_read_u8 buf colon)) == 0
+            if out_bytes != 0
+              bytes_clear out_bytes
+            end
+            return -1
+          end
+          colon += 1
+        end
+        if colon == pos || colon >= t_end
+          if out_bytes != 0
+            bytes_clear out_bytes
+          end
+          return -1
+        end
+        k = colon + 1
+        while k < t_end
+          if (__http_is_field_byte (ptr_read_u8 buf k)) == 0
+            if out_bytes != 0
+              bytes_clear out_bytes
+            end
+            return -1
+          end
+          k += 1
+        end
+
+        pos = t_end + 2
+      end
+    end
+
+    # Non-zero chunk: check available bytes for `chunk-data CRLF`
+    rem = len - after_line
+    if chunk_size > rem
+      if out_bytes != 0
+        bytes_clear out_bytes
+      end
+      return 0
+    end
+    after_data = after_line + chunk_size
+    tail_rem = len - after_data
+    if tail_rem == 0
+      if out_bytes != 0
+        bytes_clear out_bytes
+      end
+      return 0
+    elif tail_rem == 1
+      if (ptr_read_u8 buf after_data) != 13
+        if out_bytes != 0
+          bytes_clear out_bytes
+        end
+        return -1
+      end
+      if out_bytes != 0
+        bytes_clear out_bytes
+      end
+      return 0
+    end
+
+    if (ptr_read_u8 buf after_data) != 13 || (ptr_read_u8 buf (after_data + 1)) != 10
+      if out_bytes != 0
+        bytes_clear out_bytes
+      end
+      return -1
+    end
+
+    if out_bytes != 0
+      bytes_push out_bytes (buf + after_line) chunk_size
+    end
+    pos = after_data + 2
+  end
+  return -1
+
+# =============================================================================
+# 8. RFC 3986 Percent-Encoding & URL Query Parser
+# =============================================================================
+
+# Percent-encodes `ptr[0..len]` into `out_bytes` per RFC 3986 §2.3:
+# all bytes except unreserved `A-Za-z0-9-_.~` are emitted as `%XX` uppercase hex.
+# Returns encoded byte length.
+io url_encode (ptr, len, out_bytes:bytes)
+  if out_bytes == 0
+    return 0
+  end
+  bytes_clear out_bytes
+  if len <= 0 || ptr == 0
+    return 0
+  end
+  for i in 0..len
+    c = ptr_read_u8 ptr i
+    if (__http_is_unreserved c) != 0
+      bytes_push_u8 out_bytes c
+    else
+      bytes_push_u8 out_bytes '%'
+      bytes_push_u8 out_bytes (const_get HTTP_HEX_UPPER ((c >> 4) & 15))
+      bytes_push_u8 out_bytes (const_get HTTP_HEX_UPPER (c & 15))
+    end
+  end
+  return bytes_len out_bytes
+
+# Percent-decodes `ptr[0..len]` into `out_bytes`.
+# If `plus_as_space != 0`, `+` is decoded as SP (`0x20`, application/x-www-form-urlencoded).
+# Strictly rejects truncated `%` or non-hex `%ZZ` sequences with return `0`.
+# Returns 1 on success, 0 on malformed input.
+io url_decode (ptr, len, plus_as_space, out_bytes:bytes)
+  if out_bytes == 0
+    return 0
+  end
+  bytes_clear out_bytes
+  if len < 0 || (len > 0 && ptr == 0)
+    return 0
+  end
+  i = 0
+  while i < len
+    c = ptr_read_u8 ptr i
+    if c == '%'
+      if i + 2 >= len
+        bytes_clear out_bytes
+        return 0
+      end
+      hi = __http_hex_val (ptr_read_u8 ptr (i + 1))
+      lo = __http_hex_val (ptr_read_u8 ptr (i + 2))
+      if hi < 0 || lo < 0
+        bytes_clear out_bytes
+        return 0
+      end
+      bytes_push_u8 out_bytes ((hi << 4) | lo)
+      i += 3
+    elif c == '+' && plus_as_space != 0
+      bytes_push_u8 out_bytes 32
+      i += 1
+    else
+      bytes_push_u8 out_bytes c
+      i += 1
+    end
+  end
+  return 1
+
+# Extracts and percent-decodes (with `+` -> SP) the first query parameter
+# whose decoded key matches `key_ptr[0..key_len]` from `q_ptr[0..q_len]`.
+# Writes decoded value into `out_val_bytes`.
+# Returns 1 if found and validly decoded, 0 if not found or malformed.
+io url_query_get (q_ptr, q_len, key_ptr, key_len, out_val_bytes:bytes)
+  if out_val_bytes == 0
+    return 0
+  end
+  bytes_clear out_val_bytes
+  if q_len <= 0 || q_ptr == 0 || key_len < 0 || (key_len > 0 && key_ptr == 0)
+    return 0
+  end
+
+  tmp_key = bytes_new 32
+  pos = 0
+  while pos < q_len
+    seg_end = pos
+    while seg_end < q_len && (ptr_read_u8 q_ptr seg_end) != '&'
+      seg_end += 1
+    end
+
+    if seg_end > pos
+      eq = pos
+      while eq < seg_end && (ptr_read_u8 q_ptr eq) != '='
+        eq += 1
+      end
+      raw_k_len = eq - pos
+      if (url_decode (q_ptr + pos) raw_k_len 1 tmp_key) != 0
+        if (bytes_len tmp_key) == key_len
+          matched = 1
+          if key_len > 0
+            matched = mem_eq (bytes_ptr tmp_key) key_ptr key_len
+          end
+          if matched != 0
+            if eq < seg_end
+              raw_v_off = eq + 1
+              raw_v_len = seg_end - raw_v_off
+              return url_decode (q_ptr + raw_v_off) raw_v_len 1 out_val_bytes
+            else
+              bytes_clear out_val_bytes
+              return 1
+            end
+          end
+        end
+      end
+    end
+
+    pos = seg_end + 1
+  end
+  return 0
+
+# =============================================================================
+# 9. CRLF-Guarded HTTP/1.1 Request & Response Serializers
+# =============================================================================
+
+# Validates pre-formatted `extra_hdrs_ptr[0..extra_hdrs_len]` block:
+#   - Must consist strictly of complete `tchar+: field-val\r\n` lines
+#   - Rejects bare CR/LF, NUL, obs-fold, empty lines (CRLF injection!),
+#   - Rejects `Content-Length` / `Transfer-Encoding` when `forbid_framing != 0`
+#   - Rejects `Host` when `forbid_host != 0`
+io __http_validate_extra_hdrs (ptr, len, forbid_framing, forbid_host)
+  if len == 0
+    return 1
+  end
+  if len < 0 || ptr == 0
+    return 0
+  end
+  pos = 0
+  while pos < len
+    line_end = __http_scan_crlf ptr len pos
+    if line_end < 0 || line_end == pos
+      return 0
+    end
+    if (__http_is_ows (ptr_read_u8 ptr pos)) != 0
+      return 0
+    end
+    colon = pos
+    while colon < line_end && (ptr_read_u8 ptr colon) != ':'
+      if (__http_is_tchar (ptr_read_u8 ptr colon)) == 0
+        return 0
+      end
+      colon += 1
+    end
+    if colon == pos || colon >= line_end
+      return 0
+    end
+    k = colon + 1
+    while k < line_end
+      if (__http_is_field_byte (ptr_read_u8 ptr k)) == 0
+        return 0
+      end
+      k += 1
+    end
+    nptr = ptr + pos
+    nlen = colon - pos
+    if forbid_framing != 0
+      if (__http_eq_ci nptr nlen "content-length" 14) != 0 || (__http_eq_ci nptr nlen "transfer-encoding" 17) != 0
+        return 0
+      end
+    end
+    if forbid_host != 0
+      if (__http_eq_ci nptr nlen "host" 4) != 0
+        return 0
+      end
+    end
+    pos = line_end + 2
+  end
+  return 1
+
+# Appends a single CRLF-guarded header line `<name>: <val>\r\n` to `out`.
+# Rejects invalid header names (non-tchar, empty, CR/LF/SP/`:`) and invalid
+# header values (CR/LF/NUL/CTLs/DEL) with return `0` without mutating `out`.
+# Returns 1 on success, 0 on rejection.
+io http_write_header (out:bytes, name_ptr, name_len, val_ptr, val_len)
+  if out == 0 || name_ptr == 0 || name_len <= 0 || val_len < 0 || (val_len > 0 && val_ptr == 0)
+    return 0
+  end
+  for i in 0..name_len
+    if (__http_is_tchar (ptr_read_u8 name_ptr i)) == 0
+      return 0
+    end
+  end
+  for i in 0..val_len
+    if (__http_is_field_byte (ptr_read_u8 val_ptr i)) == 0
+      return 0
+    end
+  end
+  bytes_push out name_ptr name_len
+  bytes_push out ": " 2
+  if val_len > 0
+    bytes_push out val_ptr val_len
+  end
+  bytes_push out "\r\n" 2
+  return 1
+
+# Serializes an HTTP/1.1 request into `out` (cleared first).
+# Automatically emits `Host: <host>\r\n` (when `host_len > 0`) and
+# `Content-Length: <body_len>\r\n` (when `body_len > 0`).
+# Rejects CRLF/CTL injection in method, target, host, or extra_hdrs with `0`.
+# Returns 1 on success, 0 on rejection.
+io http_write_req (out:bytes, method_ptr, method_len, target_ptr, target_len, host_ptr, host_len, extra_hdrs_ptr, extra_hdrs_len, body_ptr, body_len)
+  if out == 0 || method_ptr == 0 || method_len <= 0 || target_ptr == 0 || target_len <= 0
+    return 0
+  end
+  if host_len < 0 || (host_len > 0 && host_ptr == 0)
+    return 0
+  end
+  if body_len < 0 || (body_len > 0 && body_ptr == 0)
+    return 0
+  end
+
+  # Validate method (1*tchar)
+  for i in 0..method_len
+    if (__http_is_tchar (ptr_read_u8 method_ptr i)) == 0
+      return 0
+    end
+  end
+  # Validate target (1*VCHAR -> rejects SP, CR, LF, NUL, CTLs)
+  for i in 0..target_len
+    if (__http_is_vchar (ptr_read_u8 target_ptr i)) == 0
+      return 0
+    end
+  end
+  # Validate host
+  if host_len > 0
+    if (__http_validate_host_val host_ptr 0 host_len) == 0
+      return 0
+    end
+  end
+  # Validate extra headers (rejects CRLF injection, bad lines, duplicate Host/CL)
+  auto_cl = if body_len > 0 then 1 else 0 end
+  forbid_host = if host_len > 0 then 1 else 0 end
+  if (__http_validate_extra_hdrs extra_hdrs_ptr extra_hdrs_len auto_cl forbid_host) == 0
+    return 0
+  end
+
+  bytes_clear out
+  bytes_push out method_ptr method_len
+  bytes_push_u8 out ' '
+  bytes_push out target_ptr target_len
+  bytes_push out " HTTP/1.1\r\n" 11
+  if host_len > 0
+    bytes_push out "Host: " 6
+    bytes_push out host_ptr host_len
+    bytes_push out "\r\n" 2
+  end
+  if extra_hdrs_len > 0
+    bytes_push out extra_hdrs_ptr extra_hdrs_len
+  end
+  if body_len > 0
+    bytes_push out "Content-Length: " 16
+    bytes_push_i64 out body_len
+    bytes_push out "\r\n" 2
+  end
+  bytes_push out "\r\n" 2
+  if body_len > 0
+    bytes_push out body_ptr body_len
+  end
+  return 1
+
+# Serializes an HTTP/1.1 response into `out` (cleared first).
+# Automatically emits `Content-Length: <body_len>\r\n` for body-bearing statuses
+# (i.e. not 1xx, 204, or 304). Rejects non-zero body on 1xx/204/304, out-of-range
+# status codes, and CRLF/CTL injection in reason phrase or extra_hdrs with `0`.
+# Returns 1 on success, 0 on rejection.
+io http_write_resp (out:bytes, status_code, reason_ptr, reason_len, extra_hdrs_ptr, extra_hdrs_len, body_ptr, body_len)
+  if out == 0 || status_code < 100 || status_code > 999
+    return 0
+  end
+  if reason_len < 0 || (reason_len > 0 && reason_ptr == 0)
+    return 0
+  end
+  if body_len < 0 || (body_len > 0 && body_ptr == 0)
+    return 0
+  end
+
+  no_body_status = if (status_code >= 100 && status_code <= 199) || status_code == 204 || status_code == 304 then 1 else 0 end
+  if no_body_status != 0 && body_len > 0
+    return 0
+  end
+
+  # Validate reason-phrase (HTAB / SP / VCHAR / obs-text -> rejects CR, LF, NUL, CTLs)
+  for i in 0..reason_len
+    if (__http_is_field_byte (ptr_read_u8 reason_ptr i)) == 0
+      return 0
+    end
+  end
+
+  auto_cl = if no_body_status == 0 then 1 else 0 end
+  if (__http_validate_extra_hdrs extra_hdrs_ptr extra_hdrs_len auto_cl 0) == 0
+    return 0
+  end
+
+  bytes_clear out
+  bytes_push out "HTTP/1.1 " 9
+  bytes_push_i64 out status_code
+  if reason_len > 0
+    bytes_push_u8 out ' '
+    bytes_push out reason_ptr reason_len
+  end
+  bytes_push out "\r\n" 2
+  if extra_hdrs_len > 0
+    bytes_push out extra_hdrs_ptr extra_hdrs_len
+  end
+  if auto_cl != 0
+    bytes_push out "Content-Length: " 16
+    bytes_push_i64 out body_len
+    bytes_push out "\r\n" 2
+  end
+  bytes_push out "\r\n" 2
+  if body_len > 0
+    bytes_push out body_ptr body_len
+  end
+  return 1
+
+# =============================================================================
+# 10. Native Inline Unit Tests (12 Tests)
+# =============================================================================
+
+test http_parse_get_request_and_headers
+  raw = "GET /api/v1/items?page=2&tag=fast HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent:  \tUltraLang/0.63 \t\r\nX-Custom: abc\r\n\r\n"
+  rlen = 121
+  msg:HttpMsg = http_msg_new
+  n = http_parse_req raw rlen msg
+  assert_eq n rlen
+  assert_eq msg.is_response 0
+  assert_eq msg.version_minor 1
+  assert_eq msg.content_length -1
+  assert_eq msg.is_chunked 0
+  assert_eq msg.keep_alive 1
+  assert_eq msg.body_len 0
+  assert_eq (http_header_count msg) 3
+
+  assert (str_eq (raw + msg.method_off) msg.method_len "GET")
+  assert (str_eq (raw + msg.target_off) msg.target_len "/api/v1/items?page=2&tag=fast")
+  assert (str_eq (raw + msg.path_off) msg.path_len "/api/v1/items")
+  assert (str_eq (raw + msg.query_off) msg.query_len "page=2&tag=fast")
+
+  span = vec_new 2
+  assert_eq (http_header_get msg raw "host" 4 span) 1
+  assert (str_eq (raw + (vec_get span 0)) (vec_get span 1) "api.example.com:8443")
+
+  assert_eq (http_header_get msg raw "USER-AGENT" 10 span) 1
+  assert (str_eq (raw + (vec_get span 0)) (vec_get span 1) "UltraLang/0.63")
+
+  assert_eq (http_header_get msg raw "x-missing" 9 span) 0
+
+  assert_eq (http_header_name_at msg 2 span) 1
+  assert (str_eq (raw + (vec_get span 0)) (vec_get span 1) "X-Custom")
+  assert_eq (http_header_val_at msg 2 span) 1
+  assert (str_eq (raw + (vec_get span 0)) (vec_get span 1) "abc")
+  assert_eq (http_header_name_at msg 3 span) 0
+end
+
+test http_parse_post_request_with_body
+  raw = "POST /submit HTTP/1.1\r\nHost: example.org\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"ok\":true}\r\nEXTRA"
+  msg:HttpMsg = http_msg_new
+  n = http_parse_req raw 101 msg
+  # Consumes exact headers (83) + body (13) = 96, leaving 5 pipelined bytes untouched!
+  assert_eq n 96
+  assert_eq msg.header_len 83
+  assert_eq msg.body_off 83
+  assert_eq msg.body_len 13
+  assert_eq msg.content_length 13
+  assert_eq msg.keep_alive 0
+  assert (str_eq (raw + msg.method_off) msg.method_len "POST")
+  assert (str_eq (raw + msg.path_off) msg.path_len "/submit")
+  assert (str_eq (raw + msg.body_off) msg.body_len "{\"ok\":true}\r\n")
+end
+
+test http_parse_response_200_and_404
+  msg:HttpMsg = http_msg_new
+  span = vec_new 2
+
+  r200 = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
+  n1 = http_parse_resp r200 69 msg
+  assert_eq n1 69
+  assert_eq msg.is_response 1
+  assert_eq msg.version_minor 1
+  assert_eq msg.status_code 200
+  assert_eq msg.content_length 5
+  assert_eq msg.keep_alive 1
+  assert (str_eq (r200 + msg.reason_off) msg.reason_len "OK")
+  assert (str_eq (r200 + msg.body_off) msg.body_len "hello")
+  assert_eq (http_header_get msg r200 "content-type" 12 span) 1
+  assert (str_eq (r200 + (vec_get span 0)) (vec_get span 1) "text/plain")
+
+  r404 = "HTTP/1.0 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"
+  n2 = http_parse_resp r404 54 msg
+  assert_eq n2 54
+  assert_eq msg.version_minor 0
+  assert_eq msg.status_code 404
+  assert_eq msg.keep_alive 0
+  assert (str_eq (r404 + msg.reason_off) msg.reason_len "Not Found")
+  assert (str_eq (r404 + msg.body_off) msg.body_len "not found")
+
+  # HTTP/1.0 with Connection: keep-alive -> keep_alive == 1
+  r10ka = "HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 2\r\n\r\nok"
+  assert_eq (http_parse_resp r10ka 64 msg) 64
+  assert_eq msg.keep_alive 1
+end
+
+test http_streaming_incomplete_returns_zero
+  req = "POST /up HTTP/1.1\r\nHost: a.b\r\nContent-Length: 4\r\n\r\nPING"
+  req_len = 55
+  msg:HttpMsg = http_msg_new
+
+  # Every strict prefix 0..req_len-1 MUST return 0 (incomplete)
+  for k in 0..req_len
+    assert_eq (http_parse_req req k msg) 0
+  end
+  assert_eq (http_parse_req req req_len msg) req_len
+  assert (str_eq (req + msg.body_off) msg.body_len "PING")
+
+  resp = "HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\nYES"
+  resp_len = 46
+  for k in 0..resp_len
+    assert_eq (http_parse_resp resp k msg) 0
+  end
+  assert_eq (http_parse_resp resp resp_len msg) resp_len
+  assert_eq msg.status_code 201
+end
+
+test http_rejects_te_cl_smuggling
+  msg:HttpMsg = http_msg_new
+
+  # Classic CL+TE request smuggling -> -1
+  cl_te = "POST / HTTP/1.1\r\nHost: victim\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+  assert_eq (http_parse_req cl_te 85 msg) -1
+
+  # Classic TE+CL request smuggling -> -1
+  te_cl = "POST / HTTP/1.1\r\nHost: victim\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n"
+  assert_eq (http_parse_req te_cl 85 msg) -1
+
+  # TE+CL in response -> -1
+  resp_te_cl = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+  assert_eq (http_parse_resp resp_te_cl 71 msg) -1
+
+  # Duplicate `chunked` in Transfer-Encoding -> -1
+  dup_chunked = "POST / HTTP/1.1\r\nHost: victim\r\nTransfer-Encoding: chunked, chunked\r\n\r\n"
+  assert_eq (http_parse_req dup_chunked 70 msg) -1
+
+  # `chunked` NOT final (`chunked, gzip`) -> -1
+  non_final = "POST / HTTP/1.1\r\nHost: victim\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"
+  assert_eq (http_parse_req non_final 67 msg) -1
+
+  # Obfuscated unknown Transfer-Encoding (`xchunked`) -> -1
+  obf_te = "POST / HTTP/1.1\r\nHost: victim\r\nTransfer-Encoding: xchunked\r\n\r\n"
+  assert_eq (http_parse_req obf_te 62 msg) -1
+
+  # Valid `gzip, chunked` -> accepted, is_chunked == 1, returns header_len
+  ok_te = "POST / HTTP/1.1\r\nHost: victim\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+  assert_eq (http_parse_req ok_te 67 msg) 67
+  assert_eq msg.is_chunked 1
+end
+
+test http_rejects_duplicate_conflicting_cl_and_host
+  msg:HttpMsg = http_msg_new
+
+  # Duplicate conflicting Content-Length headers -> -1
+  dup_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n12345678"
+  assert_eq (http_parse_req dup_cl 74 msg) -1
+
+  # Comma-separated conflicting Content-Length -> -1
+  comma_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4, 5\r\n\r\n12345"
+  assert_eq (http_parse_req comma_cl 55 msg) -1
+
+  # Non-digit / negative / signed / overflowing Content-Length -> -1
+  neg_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n"
+  assert_eq (http_parse_req neg_cl 48 msg) -1
+
+  plus_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n12345"
+  assert_eq (http_parse_req plus_cl 53 msg) -1
+
+  alpha_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 12abc\r\n\r\n"
+  assert_eq (http_parse_req alpha_cl 51 msg) -1
+
+  ovf_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n"
+  assert_eq (http_parse_req ovf_cl 66 msg) -1
+
+  # HTTP/1.1 request missing Host header -> -1
+  no_host = "GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n"
+  assert_eq (http_parse_req no_host 33 msg) -1
+
+  # Duplicate Host headers -> -1
+  dup_host = "GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n"
+  assert_eq (http_parse_req dup_host 44 msg) -1
+
+  # HTTP/1.0 request without Host is valid
+  v10 = "GET / HTTP/1.0\r\n\r\n"
+  assert_eq (http_parse_req v10 18 msg) 18
+  assert_eq msg.version_minor 0
+  assert_eq msg.keep_alive 0
+end
+
+test http_rejects_crlf_injection_and_obs_fold
+  msg:HttpMsg = http_msg_new
+
+  # Bare LF in start-line -> -1
+  bare_lf1 = "GET / HTTP/1.1\nHost: a\r\n\r\n"
+  assert_eq (http_parse_req bare_lf1 26 msg) -1
+
+  # Bare LF in header -> -1
+  bare_lf2 = "GET / HTTP/1.1\r\nHost: a\n\r\n"
+  assert_eq (http_parse_req bare_lf2 26 msg) -1
+
+  # Bare CR in header -> -1
+  bare_cr = "GET / HTTP/1.1\r\nHost: a\rX: b\r\n\r\n"
+  assert_eq (http_parse_req bare_cr 32 msg) -1
+
+  # Obsolete line folding (obs-fold: leading SP or HTAB) -> -1
+  obs_sp = "GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n"
+  assert_eq (http_parse_req obs_sp 36 msg) -1
+
+  obs_tab = "GET / HTTP/1.1\r\nHost: a\r\n\tfolded\r\n\r\n"
+  assert_eq (http_parse_req obs_tab 36 msg) -1
+
+  # Space before colon in header name (`Host : a`) -> -1
+  sp_colon = "GET / HTTP/1.1\r\nHost : a\r\n\r\n"
+  assert_eq (http_parse_req sp_colon 28 msg) -1
+
+  # NUL byte inside header -> -1
+  nul_req = bytes_new 40
+  bytes_push nul_req "GET / HTTP/1.1\r\nHost: a" 23
+  bytes_push_u8 nul_req 0
+  bytes_push nul_req "b\r\n\r\n" 5
+  assert_eq (http_parse_req (bytes_ptr nul_req) (bytes_len nul_req) msg) -1
+end
+
+test http_decode_chunked_multi_chunk_and_ext_and_trailers
+  out = bytes_new 64
+
+  # Lowercase + uppercase hex, chunk extension (`;ext=val;q="a b"`), and trailer headers
+  wire = "5;ext=val\r\nHello\r\n2;q=\"x y\"\r\n, \r\nA\r\nUltraLang!\r\n0;last=1\r\nX-Checksum: deadbeef\r\nX-Trailer: ok\r\n\r\nEXTRA"
+  consumed = http_decode_chunked wire 102 out
+  assert_eq consumed 97
+  assert (str_eq (bytes_ptr out) (bytes_len out) "Hello, UltraLang!")
+
+  # Empty chunked body (`0\r\n\r\n`)
+  empty_wire = "0\r\n\r\n"
+  assert_eq (http_decode_chunked empty_wire 5 out) 5
+  assert_eq (bytes_len out) 0
+end
+
+test http_decode_chunked_incomplete_and_malformed
+  out = bytes_new 64
+
+  # Every strict prefix of valid chunked payload returns 0 (incomplete)
+  valid = "4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-End: 1\r\n\r\n"
+  vlen = 34
+  for k in 0..vlen
+    assert_eq (http_decode_chunked valid k out) 0
+  end
+  assert_eq (http_decode_chunked valid vlen out) vlen
+  assert (str_eq (bytes_ptr out) (bytes_len out) "Wikipedia")
+
+  # Malformed: negative chunk size, non-hex, `0x` prefix, overflowing hex,
+  # missing CRLF after chunk data, bare LF, obs-fold in trailer
+  assert_eq (http_decode_chunked "-4\r\nabcd\r\n0\r\n\r\n" 15 out) -1
+  assert_eq (http_decode_chunked "ZZ\r\nab\r\n0\r\n\r\n" 13 out) -1
+  assert_eq (http_decode_chunked "0x4\r\nabcd\r\n0\r\n\r\n" 16 out) -1
+  assert_eq (http_decode_chunked "FFFFFFFFFFFFFFFF0\r\na\r\n0\r\n\r\n" 27 out) -1
+  assert_eq (http_decode_chunked "4\r\nabcdXX0\r\n\r\n" 14 out) -1
+  assert_eq (http_decode_chunked "4\nabcd\n0\n\n" 10 out) -1
+  assert_eq (http_decode_chunked "0\r\n bad-trailer\r\n\r\n" 19 out) -1
+end
+
+test url_encode_decode_rfc3986_roundtrip
+  enc = bytes_new 64
+  dec = bytes_new 64
+
+  # Unreserved characters pass through verbatim
+  unres = "AZaz09-_.~"
+  assert_eq (url_encode unres 10 enc) 10
+  assert (str_eq (bytes_ptr enc) (bytes_len enc) "AZaz09-_.~")
+
+  # Reserved & UTF-8 bytes encoded as uppercase %XX
+  src = "hello world/a?b=c&d=100%!"
+  url_encode src 25 enc
+  assert (str_eq (bytes_ptr enc) (bytes_len enc) "hello%20world%2Fa%3Fb%3Dc%26d%3D100%25%21")
+  assert_eq (url_decode (bytes_ptr enc) (bytes_len enc) 0 dec) 1
+  assert_eq (bytes_len dec) 25
+  assert_eq (mem_eq (bytes_ptr dec) src 25) 1
+
+  # Lowercase hex & plus_as_space flag
+  assert_eq (url_decode "a+b%2f%3d" 9 0 dec) 1
+  assert (str_eq (bytes_ptr dec) (bytes_len dec) "a+b/=")
+  assert_eq (url_decode "a+b%2f%3d" 9 1 dec) 1
+  assert (str_eq (bytes_ptr dec) (bytes_len dec) "a b/=")
+
+  # Strictly rejects truncated `%`, `%A`, or non-hex `%ZZ`
+  assert_eq (url_decode "abc%" 4 0 dec) 0
+  assert_eq (url_decode "abc%2" 5 0 dec) 0
+  assert_eq (url_decode "abc%ZZ" 6 0 dec) 0
+  assert_eq (url_decode "%G0" 3 0 dec) 0
+end
+
+test url_query_get_cases
+  val = bytes_new 64
+  q = "a=1&b=hello+world%21&empty=&flag&k%201=v%3D2"
+  qlen = 44
+
+  assert_eq (url_query_get q qlen "a" 1 val) 1
+  assert (str_eq (bytes_ptr val) (bytes_len val) "1")
+
+  assert_eq (url_query_get q qlen "b" 1 val) 1
+  assert (str_eq (bytes_ptr val) (bytes_len val) "hello world!")
+
+  assert_eq (url_query_get q qlen "empty" 5 val) 1
+  assert_eq (bytes_len val) 0
+
+  assert_eq (url_query_get q qlen "flag" 4 val) 1
+  assert_eq (bytes_len val) 0
+
+  assert_eq (url_query_get q qlen "k 1" 3 val) 1
+  assert (str_eq (bytes_ptr val) (bytes_len val) "v=2")
+
+  assert_eq (url_query_get q qlen "missing" 7 val) 0
+
+  # Malformed percent encoding in matched value returns 0
+  assert_eq (url_query_get "bad=%ZZ" 7 "bad" 3 val) 0
+end
+
+test http_serialize_parse_roundtrip_and_crlf_guard
+  hdrs = bytes_new 128
+  out = bytes_new 256
+  msg:HttpMsg = http_msg_new
+  span = vec_new 2
+
+  # Build headers via http_write_header & serialize POST request
+  assert_eq (http_write_header hdrs "Accept" 6 "application/json" 16) 1
+  assert_eq (http_write_header hdrs "X-Req-Id" 8 "42" 2) 1
+  assert_eq (http_write_req out "POST" 4 "/v1/echo?x=1" 12 "api.local" 9 (bytes_ptr hdrs) (bytes_len hdrs) "{\"n\":7}" 7) 1
+
+  # Parse serialized request back and verify exact roundtrip
+  n = http_parse_req (bytes_ptr out) (bytes_len out) msg
+  assert_eq n (bytes_len out)
+  assert (str_eq ((bytes_ptr out) + msg.method_off) msg.method_len "POST")
+  assert (str_eq ((bytes_ptr out) + msg.path_off) msg.path_len "/v1/echo")
+  assert (str_eq ((bytes_ptr out) + msg.query_off) msg.query_len "x=1")
+  assert_eq msg.content_length 7
+  assert (str_eq ((bytes_ptr out) + msg.body_off) msg.body_len "{\"n\":7}")
+  assert_eq (http_header_get msg (bytes_ptr out) "host" 4 span) 1
+  assert (str_eq ((bytes_ptr out) + (vec_get span 0)) (vec_get span 1) "api.local")
+  assert_eq (http_header_get msg (bytes_ptr out) "x-req-id" 8 span) 1
+  assert (str_eq ((bytes_ptr out) + (vec_get span 0)) (vec_get span 1) "42")
+
+  # Serialize HTTP/1.1 response & parse back
+  bytes_clear hdrs
+  assert_eq (http_write_header hdrs "Content-Type" 12 "text/plain" 10) 1
+  assert_eq (http_write_resp out 200 "OK" 2 (bytes_ptr hdrs) (bytes_len hdrs) "pong" 4) 1
+  nr = http_parse_resp (bytes_ptr out) (bytes_len out) msg
+  assert_eq nr (bytes_len out)
+  assert_eq msg.status_code 200
+  assert_eq msg.content_length 4
+  assert (str_eq ((bytes_ptr out) + msg.body_off) msg.body_len "pong")
+
+  # CRLF / injection guards MUST reject with 0
+  assert_eq (http_write_header hdrs "Bad\r\nName" 9 "v" 1) 0
+  assert_eq (http_write_header hdrs "Bad:Name" 8 "v" 1) 0
+  assert_eq (http_write_header hdrs "Good" 4 "val\r\nEvil: 1" 12) 0
+  assert_eq (http_write_header hdrs "Good" 4 "val\nEvil: 1" 11) 0
+  assert_eq (http_write_req out "GET" 3 "/ok\r\nEvil: 1" 12 "a.com" 5 0 0 0 0) 0
+  assert_eq (http_write_req out "GET" 3 "/ok" 3 "a.com\r\nX: 1" 11 0 0 0 0) 0
+  assert_eq (http_write_resp out 200 "OK\r\nSet-Cookie: x" 17 0 0 0 0) 0
+  assert_eq (http_write_resp out 99 "Bad" 3 0 0 0 0) 0
+  assert_eq (http_write_resp out 204 "No Content" 10 0 0 "illegal" 7) 0
+end
