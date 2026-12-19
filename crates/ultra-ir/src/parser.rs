@@ -61,7 +61,7 @@ enum Section {
     Fn(FnDef, HashMap<String, ValRef>),
     Tx(TxDef, HashMap<String, ValRef>),
     Inv(String),
-    Io(IoDef, Vec<(usize, String)>, usize),
+    Io(IoDef, Vec<(usize, String)>, usize, bool),
 }
 
 /// Parses an ultralang flat text module into a validated AST.
@@ -89,8 +89,8 @@ pub fn parse_module_with_std(
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
-        // Inside an `io` section, preserve raw lines (with quotes intact) until top-level header or depth-0 `end`.
-        if let Section::Io(_, ref mut io_lines, ref mut depth) = section {
+        // Inside an `io` or `test` section, preserve raw lines (with quotes intact) until top-level header or depth-0 `end`.
+        if let Section::Io(_, ref mut io_lines, ref mut depth, _) = section {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
                 continue;
@@ -111,6 +111,7 @@ pub fn parse_module_with_std(
                         | "tx"
                         | "inv"
                         | "io"
+                        | "test"
                         | "extern"
                         | "ext"
                         | "use"
@@ -194,9 +195,10 @@ pub fn parse_module_with_std(
                     ));
                 };
                 if loaded_std.insert(mod_name.to_string()) {
-                    let std_mod = parse_module_with_std(std_src, loaded_std).map_err(|e| {
+                    let mut std_mod = parse_module_with_std(std_src, loaded_std).map_err(|e| {
                         ParseError::new(line_no, format!("in stdlib `{mod_name}`: {e}"))
                     })?;
+                    std_mod.tests.clear();
                     module
                         .merge(std_mod)
                         .map_err(|e| ParseError::new(line_no, e))?;
@@ -226,7 +228,18 @@ pub fn parse_module_with_std(
             "io" => {
                 flush_section(&mut module, &mut section, line_no)?;
                 let io = io_parser::parse_io_header(line, line_no)?;
-                section = Section::Io(io, Vec::new(), 0);
+                section = Section::Io(io, Vec::new(), 0, false);
+            }
+            "test" => {
+                flush_section(&mut module, &mut section, line_no)?;
+                let test_def = io_parser::parse_test_header(line, line_no)?;
+                if module.tests.iter().any(|t| t.name == test_def.name) {
+                    return Err(ParseError::new(
+                        line_no,
+                        format!("duplicate test `{}`", test_def.name),
+                    ));
+                }
+                section = Section::Io(test_def, Vec::new(), 0, true);
             }
             "state" => {
                 flush_section(&mut module, &mut section, line_no)?;
@@ -378,7 +391,7 @@ pub fn parse_module_with_std(
                         }
                     }
                 }
-                Section::Io(_, _, _) => unreachable!("handled above"),
+                Section::Io(_, _, _, _) => unreachable!("handled above"),
             },
         }
     }
@@ -673,13 +686,22 @@ fn flush_section(
             line_no,
             format!("const `{name}` is missing closing `]`"),
         )),
-        Section::Io(mut io, io_lines, _) => {
+        Section::Io(mut io, io_lines, _, is_test) => {
             io.body = io_parser::parse_io_block_with_ctx(
                 &io_lines,
                 module.state.as_ref(),
                 &mut module.consts,
             )?;
-            module.ios.push(io);
+            if is_test {
+                if !matches!(io.body.last(), Some(crate::IoStmt::Return { .. })) {
+                    io.body.push(crate::IoStmt::Return {
+                        expr: Some(crate::IoExpr::Val(crate::IoArg::Lit(0))),
+                    });
+                }
+                module.tests.push(io);
+            } else {
+                module.ios.push(io);
+            }
             Ok(())
         }
     }
@@ -1589,7 +1611,7 @@ fn resolve_deferred_table_cols(module: &mut Module, line_no: usize) -> Result<()
             _ => {}
         }
     }
-    for io in &mut module.ios {
+    for io in module.ios.iter_mut().chain(module.tests.iter_mut()) {
         resolve_deferred_io_table_cols(&mut io.body, &state, line_no)?;
     }
     Ok(())
@@ -3123,5 +3145,76 @@ end
             m_cont2.content_hash(),
             "container bitwise/shift compound assignments must round-trip losslessly"
         );
+    }
+
+    #[test]
+    fn v049_test_blocks_parse_format_hash_and_std_isolation() {
+        // 1. Module without tests keeps identical hash & omits `tests` in packed ULTR JSON.
+        let base_src = r#"
+fn add_two (a:i64, b:i64) -> i64
+  add a b
+end
+"#;
+        let base = parse_module(base_src).unwrap();
+        assert!(base.tests.is_empty());
+        let base_packed = crate::pack_module(&base).unwrap();
+        let base_json = std::str::from_utf8(&base_packed[42..]).unwrap();
+        assert!(
+            !base_json.contains("\"tests\""),
+            "empty tests must be omitted from ULTR payload for bit-identical backwards compat"
+        );
+
+        // 2. Module with `test` blocks + `assert`/`assert_eq`/`assert_ne` parses, formats, packs & roundtrips identically.
+        let test_src = r#"
+use std/math
+
+fn add_two (a:i64, b:i64) -> i64
+  add a b
+end
+
+test math_checks
+  x = add_two 2 3
+  assert_eq x 5
+  assert_eq (add_two 10 20) 30
+  assert_ne x 0
+  assert (x == 5)
+  b = bytes_new 8
+  bytes_push b "ok" 2
+  assert (str_eq (bytes_ptr b) (bytes_len b) "ok" 2)
+end
+"#;
+        let (m1, _) = crate::load_module_bytes(test_src.as_bytes()).unwrap();
+        assert_eq!(
+            m1.tests.len(),
+            1,
+            "use std/math must not import stdlib tests into user module"
+        );
+        assert_eq!(m1.tests[0].name, "math_checks");
+        assert_ne!(m1.content_hash(), base.content_hash());
+
+        let formatted = crate::format_module(&m1);
+        assert!(formatted.contains("test math_checks"));
+        let (m2, _) = crate::load_module_bytes(formatted.as_bytes()).unwrap();
+        assert_eq!(
+            m1.content_hash(),
+            m2.content_hash(),
+            "format_module -> parse_module must roundtrip test blocks with identical hash"
+        );
+
+        let packed = crate::pack_module(&m1).unwrap();
+        let (m3, is_bin) = crate::load_module_bytes(&packed).unwrap();
+        assert!(is_bin);
+        assert_eq!(m1, m3);
+        assert_eq!(m1.content_hash(), m3.content_hash());
+
+        // 3. Duplicate test names are rejected cleanly.
+        let dup_src = "test a\n  assert 1\nend\ntest a\n  assert 1\nend\n";
+        let err = parse_module(dup_src).unwrap_err();
+        assert!(err.message.contains("duplicate test `a`"), "{err}");
+
+        // 4. Parameters on test blocks are rejected cleanly.
+        let bad_params = "test bad (x:i64)\n  assert x\nend\n";
+        let err = parse_module(bad_params).unwrap_err();
+        assert!(err.message.contains("cannot take parameters"), "{err}");
     }
 }

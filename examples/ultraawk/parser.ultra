@@ -1,5 +1,6 @@
 # Recursive-descent parser & AST compiler for examples/ultraawk.
-# Pre-compiles all /regex/ literals (ERE) and interns scalar & array symbols at parse time.
+# Pre-compiles all /regex/ literals (ERE), parses IEEE-754 floats, user functions,
+# getline, redirections (>, >>, |), and interns scalar/array/function symbols at parse time.
 
 io awk_is_digit (c) -> i64
   (c >= '0') && (c <= '9')
@@ -9,6 +10,22 @@ io awk_is_ident_start (c) -> i64
 
 io awk_is_ident (c) -> i64
   (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c == '_')
+
+io prog_intern_str (prog:AwkProg, p, l) -> i64
+  off = bytes_len prog.strbuf
+  if l > 0
+    bytes_push prog.strbuf p l
+  end
+  off
+
+io prog_add_builtin_var (prog:AwkProg, p, l)
+  id = prog.sym_count
+  map_set_i64 prog.sym_map p l id
+  off = prog_intern_str prog p l
+  vec_push prog.sym_name_off off
+  vec_push prog.sym_name_len l
+  vec_push prog.var_arr_id -1
+  prog.sym_count = id + 1
 
 io prog_init (prog:AwkProg)
   prog.op = vec_new 128
@@ -25,23 +42,43 @@ io prog_init (prog:AwkProg)
   prog.rules_act = vec_new 16
   prog.rules_end = vec_new 4
   prog.sym_map = map_new
+  prog.sym_count = 0
+  prog.sym_name_off = vec_new 32
+  prog.sym_name_len = vec_new 32
+  prog.var_arr_id = vec_new 32
   prog.arr_map = map_new
   prog.arr_count = 0
+  prog.fn_map = map_new
+  prog.fn_count = 0
+  prog.fn_defined = vec_new 8
+  prog.fn_param_st = vec_new 8
+  prog.fn_param_cnt = vec_new 8
+  prog.fn_body = vec_new 8
+  prog.fn_params_vid = vec_new 16
+  prog.fn_params_aid = vec_new 16
   prog.max_field = 0
   prog.need_all_fields = 0
   prog.has_main_or_end = 0
-  # Pre-intern built-in scalar variable IDs 0..9:
-  map_set_i64 prog.sym_map "NR" 2 0
-  map_set_i64 prog.sym_map "NF" 2 1
-  map_set_i64 prog.sym_map "FNR" 3 2
-  map_set_i64 prog.sym_map "FS" 2 3
-  map_set_i64 prog.sym_map "OFS" 3 4
-  map_set_i64 prog.sym_map "ORS" 3 5
-  map_set_i64 prog.sym_map "FILENAME" 8 6
-  map_set_i64 prog.sym_map "SUBSEP" 6 7
-  map_set_i64 prog.sym_map "RSTART" 6 8
-  map_set_i64 prog.sym_map "RLENGTH" 7 9
-  prog.sym_count = 10
+  prog.uses_getline = 0
+  # Pre-intern built-in scalar variable IDs 0..13:
+  prog_add_builtin_var prog "NR" 2
+  prog_add_builtin_var prog "NF" 2
+  prog_add_builtin_var prog "FNR" 3
+  prog_add_builtin_var prog "FS" 2
+  prog_add_builtin_var prog "OFS" 3
+  prog_add_builtin_var prog "ORS" 3
+  prog_add_builtin_var prog "FILENAME" 8
+  prog_add_builtin_var prog "SUBSEP" 6
+  prog_add_builtin_var prog "RSTART" 6
+  prog_add_builtin_var prog "RLENGTH" 7
+  prog_add_builtin_var prog "RS" 2
+  prog_add_builtin_var prog "OFMT" 4
+  prog_add_builtin_var prog "CONVFMT" 7
+  prog_add_builtin_var prog "ARGC" 4
+  # Pre-intern built-in array IDs: 0=ARGV, 1=ENVIRON
+  map_set_i64 prog.arr_map "ARGV" 4 0
+  map_set_i64 prog.arr_map "ENVIRON" 7 1
+  prog.arr_count = 2
 
 io prog_intern_var (prog:AwkProg, p, l) -> i64
   id = map_get_i64 prog.sym_map p l -1
@@ -50,17 +87,62 @@ io prog_intern_var (prog:AwkProg, p, l) -> i64
   end
   id = prog.sym_count
   map_set_i64 prog.sym_map p l id
+  off = prog_intern_str prog p l
+  vec_push prog.sym_name_off off
+  vec_push prog.sym_name_len l
+  aid = map_get_i64 prog.arr_map p l -1
+  vec_push prog.var_arr_id aid
   prog.sym_count = id + 1
   id
 
 io prog_intern_arr (prog:AwkProg, p, l) -> i64
   id = map_get_i64 prog.arr_map p l -1
   if id >= 0
+    # Sync var_arr_id if a var with same name already exists
+    vid = map_get_i64 prog.sym_map p l -1
+    if vid >= 0
+      va_v:vec = prog.var_arr_id
+      va_v[vid] = id
+    end
     return id
   end
   id = prog.arr_count
   map_set_i64 prog.arr_map p l id
   prog.arr_count = id + 1
+  vid = map_get_i64 prog.sym_map p l -1
+  if vid >= 0
+    va_v:vec = prog.var_arr_id
+    va_v[vid] = id
+  end
+  id
+
+# Ensure scalar variable `vid` also has a linked `arr_id` (for passing arrays to user functions).
+io prog_ensure_var_arr (prog:AwkProg, vid) -> i64
+  va_v:vec = prog.var_arr_id
+  aid = va_v[vid]
+  if aid >= 0
+    return aid
+  end
+  no_v:vec = prog.sym_name_off
+  nl_v:vec = prog.sym_name_len
+  np = (bytes_ptr prog.strbuf) + no_v[vid]
+  nl = nl_v[vid]
+  aid = prog_intern_arr prog np nl
+  va_v[vid] = aid
+  aid
+
+io prog_intern_fn (prog:AwkProg, p, l) -> i64
+  id = map_get_i64 prog.fn_map p l -1
+  if id >= 0
+    return id
+  end
+  id = prog.fn_count
+  map_set_i64 prog.fn_map p l id
+  vec_push prog.fn_defined 0
+  vec_push prog.fn_param_st 0
+  vec_push prog.fn_param_cnt 0
+  vec_push prog.fn_body -1
+  prog.fn_count = id + 1
   id
 
 io prog_mk (prog:AwkProg, op, va, vb, vc, vd) -> i64
@@ -71,13 +153,6 @@ io prog_mk (prog:AwkProg, op, va, vb, vc, vd) -> i64
   vec_push prog.c vc
   vec_push prog.d vd
   id
-
-io prog_intern_str (prog:AwkProg, p, l) -> i64
-  off = bytes_len prog.strbuf
-  if l > 0
-    bytes_push prog.strbuf p l
-  end
-  off
 
 io lex_err (lx:AwkLex, mp, ml)
   if lx.err == 0
@@ -174,6 +249,14 @@ io lex_at_stmt_end (lx:AwkLex) -> i64
   if c < 0 || c == '\n' || c == ';' || c == '}'
     return 1
   end
+  if lx.in_print != 0
+    if c == '>'
+      return 1
+    end
+    if c == '|' && (lx.pos + 1 >= lx.len || (ptr_read_u8 lx.ptr (lx.pos + 1)) != '|')
+      return 1
+    end
+  end
   if (lex_at_kw_hs lx "else" 4) != 0
     return 1
   end
@@ -189,10 +272,13 @@ io lex_is_non_expr_kw (p, l) -> i64
   if (str_eq p l "print") != 0 || (str_eq p l "printf") != 0 || (str_eq p l "break") != 0
     return 1
   end
-  if (str_eq p l "continue") != 0 || (str_eq p l "next") != 0 || (str_eq p l "exit") != 0
+  if (str_eq p l "continue") != 0 || (str_eq p l "next") != 0 || (str_eq p l "nextfile") != 0
     return 1
   end
-  if (str_eq p l "delete") != 0 || (str_eq p l "BEGIN") != 0 || (str_eq p l "END") != 0
+  if (str_eq p l "exit") != 0 || (str_eq p l "return") != 0 || (str_eq p l "delete") != 0
+    return 1
+  end
+  if (str_eq p l "BEGIN") != 0 || (str_eq p l "END") != 0 || (str_eq p l "function") != 0 || (str_eq p l "func") != 0
     return 1
   end
   0
@@ -202,6 +288,9 @@ io lex_can_concat (lx:AwkLex) -> i64
   c = lex_peek_hs lx
   if c < 0; return 0; end
   if c == '"' || c == '$' || c == '(' || (awk_is_digit c) != 0
+    return 1
+  end
+  if c == '.' && lx.pos + 1 < lx.len && (awk_is_digit (ptr_read_u8 lx.ptr (lx.pos + 1))) != 0
     return 1
   end
   if c == '!'
@@ -381,14 +470,16 @@ io parse_regex_lit (lx:AwkLex) -> i64
   prog_mk prog 3 re_id 0 0 0
 
 # Parse comma-separated subscript expressions inside [...] (already consumed '[').
-# Stores count in a tiny returned packed value: (key_or_start << 16) | count, or -1 on error.
+# Returns `(key_or_start << 16) | count`, or -1 on error.
 io parse_subscripts (lx:AwkLex) -> i64
   prog:AwkProg = lx.prog
+  sv_ip = lx.in_print
+  lx.in_print = 0
   tmp = vec_new 4
   while lx.err == 0
     lex_skip_nl lx
     e = parse_expr lx
-    if lx.err != 0; return -1; end
+    if lx.err != 0; lx.in_print = sv_ip; return -1; end
     vec_push tmp e
     c = lex_peek_hs lx
     if c == ','
@@ -398,10 +489,12 @@ io parse_subscripts (lx:AwkLex) -> i64
       lx.pos += 1
       break
     else
+      lx.in_print = sv_ip
       lex_err lx "expected ']' in subscript" 25
       return -1
     end
   end
+  lx.in_print = sv_ip
   cnt = vec_len tmp
   if cnt == 1
     return (tmp[0] << 16) | 1
@@ -436,21 +529,24 @@ io parse_builtin_call (lx:AwkLex, bid) -> i64
     return -1
   end
   lx.pos += 1
+  sv_ip = lx.in_print
+  lx.in_print = 0
   lex_skip_nl lx
 
   # Special handling for split(s, arr[, sep]): 2nd arg is an array name!
   if bid == 6
     s_expr = parse_expr lx
-    if lx.err != 0; return -1; end
+    if lx.err != 0; lx.in_print = sv_ip; return -1; end
     if (lex_peek_hs lx) != ','
+      lx.in_print = sv_ip
       lex_err lx "split requires array arg" 24
       return -1
     end
     lx.pos += 1
     lex_skip_nl lx
-    # Parse array identifier
     a_start = lx.pos
     if lx.pos >= lx.len || (awk_is_ident_start (ptr_read_u8 lx.ptr lx.pos)) == 0
+      lx.in_print = sv_ip
       lex_err lx "split 2nd arg must be array" 27
       return -1
     end
@@ -463,13 +559,15 @@ io parse_builtin_call (lx:AwkLex, bid) -> i64
       lx.pos += 1
       lex_skip_nl lx
       sep_expr = parse_expr lx
-      if lx.err != 0; return -1; end
+      if lx.err != 0; lx.in_print = sv_ip; return -1; end
     end
     if (lex_peek_nl lx) != ')'
+      lx.in_print = sv_ip
       lex_err lx "expected ')' in split" 21
       return -1
     end
     lx.pos += 1
+    lx.in_print = sv_ip
     st = vec_len prog.elems
     vec_push prog.elems s_expr
     argc = 1
@@ -504,7 +602,7 @@ io parse_builtin_call (lx:AwkLex, bid) -> i64
         end
       end
       e = parse_expr lx
-      if lx.err != 0; return -1; end
+      if lx.err != 0; lx.in_print = sv_ip; return -1; end
       vec_push args e
       nc = lex_peek_hs lx
       if nc == ','
@@ -516,13 +614,14 @@ io parse_builtin_call (lx:AwkLex, bid) -> i64
     end
   end
   if (lex_peek_nl lx) != ')'
+    lx.in_print = sv_ip
     lex_err lx "expected ')' after call args" 28
     return -1
   end
   lx.pos += 1
+  lx.in_print = sv_ip
 
   argc = vec_len args
-  # For sub/gsub with 3rd target arg: mark field write if target is $i
   if (bid == 7 || bid == 8) && argc >= 3
     mark_lval_write prog args[2]
   end
@@ -544,7 +643,69 @@ io lookup_builtin (p, l) -> i64
   if (str_eq p l "sprintf") != 0; return 9; end
   if (str_eq p l "int") != 0; return 10; end
   if (str_eq p l "match") != 0; return 11; end
+  if (str_eq p l "sqrt") != 0; return 12; end
+  if (str_eq p l "sin") != 0; return 13; end
+  if (str_eq p l "cos") != 0; return 14; end
+  if (str_eq p l "atan2") != 0; return 15; end
+  if (str_eq p l "exp") != 0; return 16; end
+  if (str_eq p l "log") != 0; return 17; end
+  if (str_eq p l "rand") != 0; return 18; end
+  if (str_eq p l "srand") != 0; return 19; end
+  if (str_eq p l "system") != 0; return 20; end
+  if (str_eq p l "close") != 0; return 21; end
   0
+
+# Parse `getline [lval] [< file]` (keyword `getline` already consumed).
+io parse_getline_tail (lx:AwkLex, mode_in, src_in) -> i64
+  prog:AwkProg = lx.prog
+  prog.uses_getline = 1
+  tgt = -1
+  c = lex_peek_hs lx
+  if c == '$'
+    lx.pos += 1
+    idx = parse_primary lx
+    if lx.err != 0; return -1; end
+    op_v:vec = prog.op
+    a_v:vec = prog.a
+    const_idx = if op_v[idx] == 1 then a_v[idx] else -1 end
+    prog.need_all_fields = 1
+    tgt = prog_mk prog 5 idx const_idx 0 0
+  elif c >= 0 && (awk_is_ident_start c) != 0
+    sv = lx.pos
+    while lx.pos < lx.len && (awk_is_ident (ptr_read_u8 lx.ptr lx.pos)) != 0
+      lx.pos += 1
+    end
+    np = lx.ptr + sv
+    nl = lx.pos - sv
+    if (lex_is_non_expr_kw np nl) != 0 || (lookup_builtin np nl) != 0
+      lx.pos = sv
+    elif lx.pos < lx.len && (ptr_read_u8 lx.ptr lx.pos) == '('
+      # Function call, not a variable target!
+      lx.pos = sv
+    else
+      if (lex_peek_hs lx) == '['
+        lx.pos += 1
+        aid = prog_intern_arr prog np nl
+        pk = parse_subscripts lx
+        if lx.err != 0; return -1; end
+        tgt = prog_mk prog 6 aid (pk >> 16) (pk & 65535) 0
+      else
+        vid = prog_intern_var prog np nl
+        tgt = prog_mk prog 4 vid 0 0 0
+      end
+    end
+  end
+
+  mode = mode_in
+  src = src_in
+  if mode == 0 && (lex_peek_hs lx) == '<'
+    lx.pos += 1
+    lex_skip_nl lx
+    src = parse_concat lx
+    if lx.err != 0; return -1; end
+    mode = 1
+  end
+  prog_mk prog 16 mode tgt src 0
 
 io parse_primary (lx:AwkLex) -> i64
   prog:AwkProg = lx.prog
@@ -554,21 +715,48 @@ io parse_primary (lx:AwkLex) -> i64
     return -1
   end
 
-  # Number literal
-  if (awk_is_digit c) != 0
+  # Number literal (integer or IEEE-754 float, including .5 and 1e-3!)
+  if (awk_is_digit c) != 0 || (c == '.' && lx.pos + 1 < lx.len && (awk_is_digit (ptr_read_u8 lx.ptr (lx.pos + 1))) != 0)
     ns = lx.pos
+    is_flt = 0
+    sig_d = 0
     while lx.pos < lx.len && (awk_is_digit (ptr_read_u8 lx.ptr lx.pos)) != 0
+      d = ptr_read_u8 lx.ptr lx.pos
+      if d != '0' || sig_d > 0; sig_d += 1; end
       lx.pos += 1
     end
-    val = parse_i64 (lx.ptr + ns) (lx.pos - ns)
-    # Ignore optional fractional part if any (integer VM)
     if lx.pos < lx.len && (ptr_read_u8 lx.ptr lx.pos) == '.'
+      is_flt = 1
       lx.pos += 1
       while lx.pos < lx.len && (awk_is_digit (ptr_read_u8 lx.ptr lx.pos)) != 0
         lx.pos += 1
       end
     end
-    return prog_mk prog 1 val 0 0 0
+    if lx.pos < lx.len && ((ptr_read_u8 lx.ptr lx.pos) == 'e' || (ptr_read_u8 lx.ptr lx.pos) == 'E')
+      sv = lx.pos
+      lx.pos += 1
+      if lx.pos < lx.len && ((ptr_read_u8 lx.ptr lx.pos) == '+' || (ptr_read_u8 lx.ptr lx.pos) == '-')
+        lx.pos += 1
+      end
+      ed = 0
+      while lx.pos < lx.len && (awk_is_digit (ptr_read_u8 lx.ptr lx.pos)) != 0
+        ed += 1
+        lx.pos += 1
+      end
+      if ed > 0
+        is_flt = 1
+      else
+        lx.pos = sv
+      end
+    end
+    np = lx.ptr + ns
+    nl = lx.pos - ns
+    if is_flt == 0 && sig_d <= 18
+      val = parse_i64 np nl
+      return prog_mk prog 1 val 0 0 0
+    end
+    bits = f64_parse np nl
+    return prog_mk prog 14 bits 0 0 0
   end
 
   # String literal
@@ -603,40 +791,44 @@ io parse_primary (lx:AwkLex) -> i64
   # Parenthesized expression (or multi-key tuple before `in arr`)
   if c == '('
     lx.pos += 1
+    sv_ip = lx.in_print
+    lx.in_print = 0
     lex_skip_nl lx
     e0 = parse_expr lx
-    if lx.err != 0; return -1; end
+    if lx.err != 0; lx.in_print = sv_ip; return -1; end
     if (lex_peek_hs lx) == ','
-      # Tuple `(e0, e1, ...)`: only valid before `in arr`!
       tup = vec_new 4
       vec_push tup e0
       while (lex_peek_hs lx) == ','
         lx.pos += 1
         lex_skip_nl lx
         en = parse_expr lx
-        if lx.err != 0; return -1; end
+        if lx.err != 0; lx.in_print = sv_ip; return -1; end
         vec_push tup en
       end
       if (lex_peek_nl lx) != ')'
+        lx.in_print = sv_ip
         lex_err lx "expected ')' after tuple" 24
         return -1
       end
       lx.pos += 1
+      lx.in_print = sv_ip
       cnt = vec_len tup
       st = vec_len prog.elems
       for i 0 cnt; vec_push prog.elems tup[i]; end
-      # Encode tuple with temporary op=99 (consumed by parse_in)
       return prog_mk prog 99 st cnt 0 0
     end
     if (lex_peek_nl lx) != ')'
+      lx.in_print = sv_ip
       lex_err lx "expected ')'" 12
       return -1
     end
     lx.pos += 1
+    lx.in_print = sv_ip
     return e0
   end
 
-  # Identifier: builtin, array element, or scalar variable
+  # Identifier: getline, builtin, user function call, array element, or scalar variable
   if (awk_is_ident_start c) != 0
     ns = lx.pos
     while lx.pos < lx.len && (awk_is_ident (ptr_read_u8 lx.ptr lx.pos)) != 0
@@ -645,12 +837,55 @@ io parse_primary (lx:AwkLex) -> i64
     np = lx.ptr + ns
     nl = lx.pos - ns
 
+    if (str_eq np nl "getline") != 0
+      return parse_getline_tail lx 0 -1
+    end
+
     bid = lookup_builtin np nl
     if bid != 0
-      # `length` works with or without parens; other builtins require `(`
       if bid == 1 || (lex_peek_hs lx) == '('
         return parse_builtin_call lx bid
       end
+    end
+
+    # User-defined function call: POSIX requires `name(` with NO space between name and `(`!
+    if lx.pos < lx.len && (ptr_read_u8 lx.ptr lx.pos) == '('
+      lx.pos += 1
+      sv_ip = lx.in_print
+      lx.in_print = 0
+      fn_id = prog_intern_fn prog np nl
+      args = vec_new 8
+      if (lex_peek_nl lx) != ')'
+        while lx.err == 0
+          lex_skip_nl lx
+          e = parse_expr lx
+          if lx.err != 0; lx.in_print = sv_ip; return -1; end
+          # If bare variable identifier passed as arg, ensure it also has an arr_id for pass-by-ref!
+          op_v:vec = prog.op
+          a_v:vec = prog.a
+          if op_v[e] == 4
+            prog_ensure_var_arr prog a_v[e]
+          end
+          vec_push args e
+          if (lex_peek_hs lx) == ','
+            lx.pos += 1
+            lex_skip_nl lx
+          else
+            break
+          end
+        end
+      end
+      if (lex_peek_nl lx) != ')'
+        lx.in_print = sv_ip
+        lex_err lx "expected ')' after user call" 28
+        return -1
+      end
+      lx.pos += 1
+      lx.in_print = sv_ip
+      argc = vec_len args
+      st = vec_len prog.elems
+      for i 0 argc; vec_push prog.elems args[i]; end
+      return prog_mk prog 15 fn_id st argc 0
     end
 
     if (lex_peek_hs lx) == '['
@@ -675,7 +910,6 @@ io parse_postfix (lx:AwkLex) -> i64
   prog:AwkProg = lx.prog
   e = parse_primary lx
   if lx.err != 0; return -1; end
-  # Only allow postfix ++ / -- on lvalues (E_VAR=4, E_FIELD=5, E_ARR=6)
   op_v:vec = prog.op
   eop = op_v[e]
   if eop == 4 || eop == 5 || eop == 6
@@ -695,6 +929,31 @@ io parse_postfix (lx:AwkLex) -> i64
     end
   end
   e
+
+# Exponentiation `^` and `**` (right-associative; binds tighter than unary `-` on LHS, allows unary on RHS).
+io parse_pow (lx:AwkLex) -> i64
+  prog:AwkProg = lx.prog
+  lhs = parse_postfix lx
+  if lx.err != 0; return -1; end
+  c = lex_peek_hs lx
+  nx = if lx.pos + 1 < lx.len then ptr_read_u8 lx.ptr (lx.pos + 1) else 0 end
+  if c == '^' && nx != '='
+    lx.pos += 1
+    lex_skip_nl lx
+    rhs = parse_unary lx
+    if lx.err != 0; return -1; end
+    return prog_mk prog 7 lhs rhs 17 0
+  elif c == '*' && nx == '*'
+    nx2 = if lx.pos + 2 < lx.len then ptr_read_u8 lx.ptr (lx.pos + 2) else 0 end
+    if nx2 != '='
+      lx.pos += 2
+      lex_skip_nl lx
+      rhs = parse_unary lx
+      if lx.err != 0; return -1; end
+      return prog_mk prog 7 lhs rhs 17 0
+    end
+  end
+  lhs
 
 io parse_unary (lx:AwkLex) -> i64
   prog:AwkProg = lx.prog
@@ -729,7 +988,7 @@ io parse_unary (lx:AwkLex) -> i64
     if lx.err != 0; return -1; end
     return prog_mk prog 8 e 0 2 0
   end
-  parse_postfix lx
+  parse_pow lx
 
 io parse_mul (lx:AwkLex) -> i64
   prog:AwkProg = lx.prog
@@ -737,8 +996,8 @@ io parse_mul (lx:AwkLex) -> i64
   if lx.err != 0; return -1; end
   while lx.err == 0
     c = lex_peek_hs lx
-    # Guard against *=, /=, %= (those belong to parse_assign!)
-    if (c == '*' || c == '/' || c == '%') && (lx.pos + 1 >= lx.len || (ptr_read_u8 lx.ptr (lx.pos + 1)) != '=')
+    nx = if lx.pos + 1 < lx.len then ptr_read_u8 lx.ptr (lx.pos + 1) else 0 end
+    if (c == '*' && nx != '=' && nx != '*') || ((c == '/' || c == '%') && nx != '=')
       lx.pos += 1
       lex_skip_nl lx
       rhs = parse_unary lx
@@ -757,7 +1016,7 @@ io parse_add (lx:AwkLex) -> i64
   if lx.err != 0; return -1; end
   while lx.err == 0
     c = lex_peek_hs lx
-    if (c == '+' || c == '-')
+    if c == '+' || c == '-'
       nx = if lx.pos + 1 < lx.len then ptr_read_u8 lx.ptr (lx.pos + 1) else 0 end
       if nx == '=' || nx == c
         break
@@ -789,8 +1048,21 @@ io parse_cmp (lx:AwkLex) -> i64
   prog:AwkProg = lx.prog
   lhs = parse_concat lx
   if lx.err != 0; return -1; end
+  # Check `cmd | getline [var]`!
   c = lex_peek_hs lx
   nx = if lx.pos + 1 < lx.len then ptr_read_u8 lx.ptr (lx.pos + 1) else 0 end
+  if c == '|' && nx != '|'
+    sv = lx.pos
+    lx.pos += 1
+    if (lex_eat_kw_nl lx "getline" 7) != 0
+      lhs = parse_getline_tail lx 2 lhs
+      if lx.err != 0; return -1; end
+      c = lex_peek_hs lx
+      nx = if lx.pos + 1 < lx.len then ptr_read_u8 lx.ptr (lx.pos + 1) else 0 end
+    else
+      lx.pos = sv
+    end
+  end
   bop = 0
   adv = 0
   if c == '=' && nx == '='
@@ -803,7 +1075,7 @@ io parse_cmp (lx:AwkLex) -> i64
     bop = 12; adv = 2
   elif c == '<'
     bop = 9; adv = 1
-  elif c == '>'
+  elif c == '>' && lx.in_print == 0 && nx != '>'
     bop = 11; adv = 1
   end
   if bop != 0
@@ -940,6 +1212,10 @@ io parse_assign (lx:AwkLex) -> i64
       aop = 4; adv = 2
     elif c == '%' && nx == '='
       aop = 5; adv = 2
+    elif c == '^' && nx == '='
+      aop = 6; adv = 2
+    elif c == '*' && nx == '*' && lx.pos + 2 < lx.len && (ptr_read_u8 lx.ptr (lx.pos + 2)) == '='
+      aop = 6; adv = 3
     end
     if aop >= 0
       lx.pos += adv
@@ -955,18 +1231,21 @@ io parse_assign (lx:AwkLex) -> i64
 io parse_expr (lx:AwkLex) -> i64
   parse_assign lx
 
-# Parse print / printf argument list (handles both `print a, b` and `print(a, b)`).
+# Parse print / printf argument list + optional output redirection (`> file`, `>> file`, `| cmd`).
 io parse_print_args (lx:AwkLex, is_printf) -> i64
   prog:AwkProg = lx.prog
   args = vec_new 8
+  sv_ip = lx.in_print
+  lx.in_print = 1
+
   if (lex_at_stmt_end lx) == 0
-    # Check for parenthesized arg list: `print(a, b)` vs `print (a) + b`
     did_paren = 0
     if (lex_peek_hs lx) == '('
       sv_pos = lx.pos
       sv_ops = vec_len prog.op
       sv_el = vec_len prog.elems
       lx.pos += 1
+      lx.in_print = 0
       lex_skip_nl lx
       pargs = vec_new 8
       ok = 1
@@ -987,7 +1266,7 @@ io parse_print_args (lx:AwkLex, is_printf) -> i64
       end
       if ok != 0 && lx.err == 0 && (lex_peek_nl lx) == ')'
         lx.pos += 1
-        # Accept parenthesized form if >=2 args OR followed by statement end
+        lx.in_print = 1
         if (vec_len pargs) >= 2 || (lex_at_stmt_end lx) != 0
           for i 0 (vec_len pargs)
             vec_push args pargs[i]
@@ -996,9 +1275,9 @@ io parse_print_args (lx:AwkLex, is_printf) -> i64
         end
       end
       if did_paren == 0
-        # Backtrack and parse normally
         lx.pos = sv_pos
         lx.err = 0
+        lx.in_print = 1
         vec_trunc prog.op sv_ops
         vec_trunc prog.a sv_ops
         vec_trunc prog.b sv_ops
@@ -1011,7 +1290,7 @@ io parse_print_args (lx:AwkLex, is_printf) -> i64
     if did_paren == 0
       while lx.err == 0
         e = parse_expr lx
-        if lx.err != 0; return -1; end
+        if lx.err != 0; lx.in_print = sv_ip; return -1; end
         vec_push args e
         if (lex_peek_hs lx) == ','
           lx.pos += 1
@@ -1021,6 +1300,32 @@ io parse_print_args (lx:AwkLex, is_printf) -> i64
         end
       end
     end
+  end
+
+  # Check for output redirection: `>>`, `>`, `|`
+  lx.in_print = sv_ip
+  redir_kind = 0
+  redir_expr = -1
+  rc = lex_peek_hs lx
+  rnx = if lx.pos + 1 < lx.len then ptr_read_u8 lx.ptr (lx.pos + 1) else 0 end
+  if rc == '>' && rnx == '>'
+    lx.pos += 2
+    lex_skip_nl lx
+    redir_kind = 2
+    redir_expr = parse_expr lx
+    if lx.err != 0; return -1; end
+  elif rc == '>'
+    lx.pos += 1
+    lex_skip_nl lx
+    redir_kind = 1
+    redir_expr = parse_expr lx
+    if lx.err != 0; return -1; end
+  elif rc == '|' && rnx != '|'
+    lx.pos += 1
+    lex_skip_nl lx
+    redir_kind = 3
+    redir_expr = parse_expr lx
+    if lx.err != 0; return -1; end
   end
 
   argc = vec_len args
@@ -1033,7 +1338,7 @@ io parse_print_args (lx:AwkLex, is_printf) -> i64
     vec_push prog.elems args[i]
   end
   op_code = if is_printf != 0 then 43 else 42 end
-  prog_mk prog op_code st argc 0 0
+  prog_mk prog op_code st argc redir_kind redir_expr
 
 io parse_block (lx:AwkLex) -> i64
   prog:AwkProg = lx.prog
@@ -1181,7 +1486,6 @@ io parse_stmt (lx:AwkLex) -> i64
     end
     lx.pos += 1
     lex_skip_nl lx
-    # Speculatively test for `ident in ident )`
     sv = lx.pos
     is_for_in = 0
     fi_vid = 0
@@ -1211,7 +1515,6 @@ io parse_stmt (lx:AwkLex) -> i64
       if lx.err != 0; return -1; end
       return prog_mk prog 48 fi_vid fi_aid body 0
     end
-    # Regular C-style `for (init; cond; step) body`
     lx.pos = sv
     init_e = -1
     if (lex_peek_nl lx) != ';'
@@ -1263,8 +1566,19 @@ io parse_stmt (lx:AwkLex) -> i64
   if (lex_eat_kw_hs lx "continue" 8) != 0
     return prog_mk prog 50 0 0 0 0
   end
+  if (lex_eat_kw_hs lx "nextfile" 8) != 0
+    return prog_mk prog 56 0 0 0 0
+  end
   if (lex_eat_kw_hs lx "next" 4) != 0
     return prog_mk prog 51 0 0 0 0
+  end
+  if (lex_eat_kw_hs lx "return" 6) != 0
+    ret_e = -1
+    if (lex_at_stmt_end lx) == 0
+      ret_e = parse_expr lx
+      if lx.err != 0; return -1; end
+    end
+    return prog_mk prog 55 ret_e 0 0 0
   end
   if (lex_eat_kw_hs lx "exit" 4) != 0
     code_e = -1
@@ -1292,10 +1606,76 @@ io parse_stmt (lx:AwkLex) -> i64
     return prog_mk prog 53 aid -1 0 0
   end
 
-  # Expression statement
   e = parse_expr lx
   if lx.err != 0; return -1; end
   prog_mk prog 41 e 0 0 0
+
+# Parse a user-defined `function name(p1, p2, ...) { body }` definition.
+io parse_func_def (lx:AwkLex) -> i64
+  prog:AwkProg = lx.prog
+  lex_skip_hs lx
+  ns = lx.pos
+  if lx.pos >= lx.len || (awk_is_ident_start (ptr_read_u8 lx.ptr lx.pos)) == 0
+    lex_err lx "expected function name" 22
+    return -1
+  end
+  while lx.pos < lx.len && (awk_is_ident (ptr_read_u8 lx.ptr lx.pos)) != 0
+    lx.pos += 1
+  end
+  fn_id = prog_intern_fn prog (lx.ptr + ns) (lx.pos - ns)
+  if (lex_peek_hs lx) != '('
+    lex_err lx "expected '(' after function name" 32
+    return -1
+  end
+  lx.pos += 1
+  lex_skip_nl lx
+  p_st = vec_len prog.fn_params_vid
+  p_cnt = 0
+  if (lex_peek_nl lx) != ')'
+    while lx.err == 0
+      lex_skip_nl lx
+      ps = lx.pos
+      if lx.pos >= lx.len || (awk_is_ident_start (ptr_read_u8 lx.ptr lx.pos)) == 0
+        lex_err lx "expected parameter name" 23
+        return -1
+      end
+      while lx.pos < lx.len && (awk_is_ident (ptr_read_u8 lx.ptr lx.pos)) != 0
+        lx.pos += 1
+      end
+      pp = lx.ptr + ps
+      pl = lx.pos - ps
+      vid = prog_intern_var prog pp pl
+      aid = prog_intern_arr prog pp pl
+      vec_push prog.fn_params_vid vid
+      vec_push prog.fn_params_aid aid
+      p_cnt += 1
+      nc = lex_peek_nl lx
+      if nc == ','
+        lx.pos += 1
+        lex_skip_nl lx
+      else
+        break
+      end
+    end
+  end
+  if (lex_peek_nl lx) != ')'
+    lex_err lx "expected ')' after params" 25
+    return -1
+  end
+  lx.pos += 1
+  lex_skip_nl lx
+  body = parse_block lx
+  if lx.err != 0; return -1; end
+
+  fd_v:vec = prog.fn_defined
+  fs_v:vec = prog.fn_param_st
+  fc_v:vec = prog.fn_param_cnt
+  fb_v:vec = prog.fn_body
+  fd_v[fn_id] = 1
+  fs_v[fn_id] = p_st
+  fc_v[fn_id] = p_cnt
+  fb_v[fn_id] = body
+  0
 
 # Parse a complete AWK program source string into `prog`. Returns 0 on ok, -1 on error.
 io parse_program (prog:AwkProg, src_p, src_l) -> i64
@@ -1307,6 +1687,7 @@ io parse_program (prog:AwkProg, src_p, src_l) -> i64
   lx.err_p = 0
   lx.err_l = 0
   lx.prog = prog
+  lx.in_print = 0
 
   while lx.err == 0
     lex_skip_nl lx
@@ -1325,6 +1706,9 @@ io parse_program (prog:AwkProg, src_p, src_l) -> i64
       if lx.err != 0; break; end
       vec_push prog.rules_end blk
       prog.has_main_or_end = 1
+    elif (lex_eat_kw_hs lx "function" 8) != 0 || (lex_eat_kw_hs lx "func" 4) != 0
+      parse_func_def lx
+      if lx.err != 0; break; end
     elif (ptr_read_u8 lx.ptr lx.pos) == '{'
       blk = parse_block lx
       if lx.err != 0; break; end
@@ -1347,13 +1731,22 @@ io parse_program (prog:AwkProg, src_p, src_l) -> i64
         act = parse_block lx
         if lx.err != 0; break; end
       else
-        # Pattern-only rule => default action `{ print }`
-        act = prog_mk prog 42 0 0 0 0
+        act = prog_mk prog 42 0 0 0 -1
       end
       vec_push prog.rules_pat pat
       vec_push prog.rules_pat2 pat2
       vec_push prog.rules_act act
       prog.has_main_or_end = 1
+    end
+  end
+
+  if lx.err == 0
+    fd_v:vec = prog.fn_defined
+    for fi 0 prog.fn_count
+      if fd_v[fi] == 0
+        lex_err lx "call to undefined function" 26
+        break
+      end
     end
   end
 

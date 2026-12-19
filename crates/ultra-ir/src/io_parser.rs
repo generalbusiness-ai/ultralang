@@ -286,6 +286,52 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
     })
 }
 
+pub fn parse_test_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> {
+    let rest = line
+        .strip_prefix("test")
+        .ok_or_else(|| ParseError {
+            line: line_no,
+            message: "expected `test`".into(),
+        })?
+        .trim();
+    let name = if let Some((np, pp)) = rest.split_once('(') {
+        let inner = pp
+            .trim()
+            .strip_suffix(')')
+            .ok_or_else(|| ParseError {
+                line: line_no,
+                message: "test header missing `)`".into(),
+            })?
+            .trim();
+        if !inner.is_empty() {
+            return Err(ParseError {
+                line: line_no,
+                message: "`test` blocks cannot take parameters — expected `test <name>`".into(),
+            });
+        }
+        np.trim().to_string()
+    } else {
+        rest.to_string()
+    };
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return Err(ParseError {
+            line: line_no,
+            message: format!("invalid test header `{line}` — expected `test <name>`"),
+        });
+    }
+    Ok(IoDef {
+        name,
+        params: Vec::new(),
+        param_structs: Vec::new(),
+        param_arrays: Vec::new(),
+        body: Vec::new(),
+    })
+}
+
 #[derive(Debug)]
 enum BlockTerm {
     End,
@@ -1489,6 +1535,191 @@ fn parse_io_stmts_until(
                     IoArg::Var(tmp_name)
                 };
                 out.push(IoStmt::Exit { code });
+            }
+            "assert" => {
+                if toks.len() < 2 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "assert expects: assert <cond>".into(),
+                    });
+                }
+                let mut pre = Vec::new();
+                let flat_p = desugar_parens(
+                    &toks[1..],
+                    *line_no,
+                    ctx.state,
+                    &mut ctx.tmp_counter,
+                    &mut pre,
+                )?;
+                let flat = desugar_infix(
+                    &flat_p,
+                    *line_no,
+                    ctx.state,
+                    &mut ctx.tmp_counter,
+                    &mut pre,
+                )?;
+                out.extend(pre);
+                let n = ctx.tmp_counter;
+                ctx.tmp_counter += 1;
+                let cond_var = format!("__a_c_{n}");
+                let cond_expr = if flat.len() == 1 {
+                    IoExpr::Val(parse_io_arg(&flat[0], *line_no)?)
+                } else {
+                    parse_io_expr(&flat, *line_no, ctx.state)?
+                };
+                let fail_var = format!("__a_f_{n}");
+                let msg = format!("ASSERT_FAIL:{}:assert failed\n", *line_no);
+                let msg_len = msg.len() as i64;
+                out.push(IoStmt::Let {
+                    name: cond_var.clone(),
+                    expr: cond_expr,
+                });
+                out.push(IoStmt::Let {
+                    name: fail_var.clone(),
+                    expr: IoExpr::Bin {
+                        op: BinOp::Eq,
+                        a: IoArg::Var(cond_var),
+                        b: IoArg::Lit(0),
+                    },
+                });
+                out.push(IoStmt::If {
+                    cond: IoArg::Var(fail_var),
+                    body: vec![
+                        IoStmt::Expr(IoExpr::IoWrite {
+                            fd: IoArg::Lit(2),
+                            ptr: IoArg::Str(msg),
+                            len: IoArg::Lit(msg_len),
+                        }),
+                        IoStmt::Return {
+                            expr: Some(IoExpr::Val(IoArg::Lit(1))),
+                        },
+                    ],
+                    else_body: Vec::new(),
+                });
+            }
+            "assert_eq" | "assert_ne" => {
+                let is_eq = head == "assert_eq";
+                if toks.len() < 3 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: format!(
+                            "{head} expects 2 arguments: {head} <got> <expected>"
+                        ),
+                    });
+                }
+                let mut pre = Vec::new();
+                let flat_p = desugar_parens(
+                    &toks[1..],
+                    *line_no,
+                    ctx.state,
+                    &mut ctx.tmp_counter,
+                    &mut pre,
+                )?;
+                if flat_p.len() != 2 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: format!(
+                            "{head} expects 2 arguments (wrap multi-token expressions in parentheses, e.g. `{head} (add 2 3) 5`), got {} tokens",
+                            flat_p.len()
+                        ),
+                    });
+                }
+                out.extend(pre);
+                let lhs_arg = parse_io_arg(&flat_p[0], *line_no)?;
+                let rhs_arg = parse_io_arg(&flat_p[1], *line_no)?;
+                let n = ctx.tmp_counter;
+                ctx.tmp_counter += 1;
+                let lhs_var = format!("__a_lhs_{n}");
+                let rhs_var = format!("__a_rhs_{n}");
+                let cmp_var = format!("__a_cmp_{n}");
+                let buf_var = format!("__a_buf_{n}");
+                let ptr_var = format!("__a_ptr_{n}");
+                let len_var = format!("__a_len_{n}");
+                let (fail_op, prefix, sep) = if is_eq {
+                    (
+                        BinOp::Ne,
+                        format!("ASSERT_FAIL:{}:assert_eq failed: got ", *line_no),
+                        " != expected ".to_string(),
+                    )
+                } else {
+                    (
+                        BinOp::Eq,
+                        format!("ASSERT_FAIL:{}:assert_ne failed: got ", *line_no),
+                        " == ".to_string(),
+                    )
+                };
+                let prefix_len = prefix.len() as i64;
+                let sep_len = sep.len() as i64;
+                out.push(IoStmt::Let {
+                    name: lhs_var.clone(),
+                    expr: IoExpr::Val(lhs_arg),
+                });
+                out.push(IoStmt::Let {
+                    name: rhs_var.clone(),
+                    expr: IoExpr::Val(rhs_arg),
+                });
+                out.push(IoStmt::Let {
+                    name: cmp_var.clone(),
+                    expr: IoExpr::Bin {
+                        op: fail_op,
+                        a: IoArg::Var(lhs_var.clone()),
+                        b: IoArg::Var(rhs_var.clone()),
+                    },
+                });
+                out.push(IoStmt::If {
+                    cond: IoArg::Var(cmp_var),
+                    body: vec![
+                        IoStmt::Let {
+                            name: buf_var.clone(),
+                            expr: IoExpr::BytesNew {
+                                cap: IoArg::Lit(128),
+                            },
+                        },
+                        IoStmt::BytesPush {
+                            buf: IoArg::Var(buf_var.clone()),
+                            ptr: IoArg::Str(prefix),
+                            len: IoArg::Lit(prefix_len),
+                        },
+                        IoStmt::BytesPushI64 {
+                            buf: IoArg::Var(buf_var.clone()),
+                            val: IoArg::Var(lhs_var),
+                        },
+                        IoStmt::BytesPush {
+                            buf: IoArg::Var(buf_var.clone()),
+                            ptr: IoArg::Str(sep),
+                            len: IoArg::Lit(sep_len),
+                        },
+                        IoStmt::BytesPushI64 {
+                            buf: IoArg::Var(buf_var.clone()),
+                            val: IoArg::Var(rhs_var),
+                        },
+                        IoStmt::BytesPushU8 {
+                            buf: IoArg::Var(buf_var.clone()),
+                            byte: IoArg::Lit(10),
+                        },
+                        IoStmt::Let {
+                            name: ptr_var.clone(),
+                            expr: IoExpr::BytesPtr {
+                                buf: IoArg::Var(buf_var.clone()),
+                            },
+                        },
+                        IoStmt::Let {
+                            name: len_var.clone(),
+                            expr: IoExpr::BytesLen {
+                                buf: IoArg::Var(buf_var),
+                            },
+                        },
+                        IoStmt::Expr(IoExpr::IoWrite {
+                            fd: IoArg::Lit(2),
+                            ptr: IoArg::Var(ptr_var),
+                            len: IoArg::Var(len_var),
+                        }),
+                        IoStmt::Return {
+                            expr: Some(IoExpr::Val(IoArg::Lit(1))),
+                        },
+                    ],
+                    else_body: Vec::new(),
+                });
             }
             "while" => {
                 if toks.len() < 2 {

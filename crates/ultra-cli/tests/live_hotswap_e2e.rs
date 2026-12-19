@@ -8948,3 +8948,300 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v049_first_class_test_blocks_and_ultra_test_cli() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v049_test_cli_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Stateful + pure fn + io + `use std/*` app with inline `test` blocks.
+    // Verifies:
+    // - fresh `tx` state isolation between consecutive tests
+    // - `use std/str` & `use std/math` work inside `test` without importing stdlib's tests
+    // - JIT and `--aot` modes both pass all 3 user tests
+    // - `--filter` runs only matching tests
+    // - `ultra build` strips all test symbols while preserving `main`
+    // - `ultra pull` roundtrips canonical source (incl. tests) with bit-identical BLAKE3 hash
+    let app_src = r#"use std/str
+use std/math
+
+state Counter
+reg count 0..100 0
+inv non_neg reg_bound count ge 0
+tx ADD (d:1..10)
+  guard count + d <= 100
+  count += d
+  return count
+
+fn double_i64 (x:i64) -> i64
+  x + x
+
+io helper_sum (a, b)
+  return a + b
+
+io main ()
+  step ADD 7
+  o = bytes_new 16
+  bytes_push o "main=" 5
+  bytes_push_i64 o (reg_get count)
+  bytes_push_u8 o '\n'
+  io_write 1 o
+
+test tx_isolation_first
+  assert_eq (reg_get count) 0
+  r = step ADD 5
+  assert_eq r 5
+  assert_eq (reg_get count) 5
+  assert_ne (reg_get count) 0
+end
+
+test tx_isolation_second
+  # Must start fresh at 0 — mutation from tx_isolation_first must NOT leak!
+  assert_eq (reg_get count) 0
+  step ADD 3
+  assert_eq (reg_get count) 3
+end
+
+test fn_io_and_stdlib_helpers
+  assert_eq (double_i64 21) 42
+  assert_eq (helper_sum 10 32) 42
+  assert_eq (clamp_i64 999 0 100) 100
+  assert_eq (str_starts_with "ultralang" 9 "ultra" 5) 1
+  assert (str_ends_with "ultralang" 9 "lang" 4)
+end
+"#;
+
+    let app_path = tmp.join("v049_app.ultra");
+    let exe_path = tmp.join("v049_app_bin");
+    std::fs::write(&app_path, app_src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+    assert_eq!(
+        orig_mod.tests.len(),
+        3,
+        "use std/* must not leak stdlib tests into user module"
+    );
+
+    // 1a. `ultra check` passes with `ext:0` and `exhaustive:true`
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success()
+            && chk_out.contains("ext:0")
+            && chk_out.contains("exhaustive:true"),
+        "v049 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 1b. `ultra test` (JIT) runs exactly the 3 user tests (stdlib tests isolated)
+    let jit_t = Command::new(bin)
+        .args(["test", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let jit_t_out = String::from_utf8_lossy(&jit_t.stdout);
+    assert!(
+        jit_t.status.success()
+            && jit_t_out.contains("PASS tx_isolation_first")
+            && jit_t_out.contains("PASS tx_isolation_second")
+            && jit_t_out.contains("PASS fn_io_and_stdlib_helpers")
+            && jit_t_out.contains("OK tests: 3 passed, 0 failed (jit |"),
+        "v049 JIT test failed: stdout={jit_t_out} stderr={}",
+        String::from_utf8_lossy(&jit_t.stderr)
+    );
+
+    // 1c. `ultra test --aot` runs all 3 user tests in native AOT with fresh process state per test
+    let aot_t = Command::new(bin)
+        .args(["test", "--aot", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let aot_t_out = String::from_utf8_lossy(&aot_t.stdout);
+    assert!(
+        aot_t.status.success()
+            && aot_t_out.contains("PASS tx_isolation_first")
+            && aot_t_out.contains("PASS tx_isolation_second")
+            && aot_t_out.contains("PASS fn_io_and_stdlib_helpers")
+            && aot_t_out.contains("OK tests: 3 passed, 0 failed (aot |"),
+        "v049 AOT test failed: stdout={aot_t_out} stderr={}",
+        String::from_utf8_lossy(&aot_t.stderr)
+    );
+
+    // 1d. `ultra test --filter` selects only matching tests
+    let flt_t = Command::new(bin)
+        .args(["test", app_path.to_str().unwrap(), "--filter", "isolation"])
+        .output()
+        .unwrap();
+    let flt_t_out = String::from_utf8_lossy(&flt_t.stdout);
+    assert!(
+        flt_t.status.success()
+            && flt_t_out.contains("PASS tx_isolation_first")
+            && flt_t_out.contains("PASS tx_isolation_second")
+            && !flt_t_out.contains("fn_io_and_stdlib_helpers")
+            && flt_t_out.contains("OK tests: 2 passed, 0 failed (jit |"),
+        "v049 --filter test failed: stdout={flt_t_out} stderr={}",
+        String::from_utf8_lossy(&flt_t.stderr)
+    );
+
+    // 2. Failing `assert`, `assert_eq`, and `assert_ne` exit 1 with line-number diagnostics (JIT + AOT)
+    let fail_src = r#"test fail_assert_cond
+  x = 0
+  assert x
+end
+
+test fail_assert_eq
+  assert_eq 41 42
+end
+
+test fail_assert_ne
+  assert_ne 7 7
+end
+
+test still_passes
+  assert_eq 1 1
+end
+"#;
+    let fail_path = tmp.join("v049_fail.ultra");
+    std::fs::write(&fail_path, fail_src).unwrap();
+
+    for extra_args in [&[][..], &["--aot"][..]] {
+        let mut cmd = Command::new(bin);
+        cmd.arg("test").args(extra_args).arg(fail_path.to_str().unwrap());
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "failing tests ({extra_args:?}) must exit 1: stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("FAIL fail_assert_cond")
+                && stdout.contains("line 3: assert failed")
+                && stdout.contains("FAIL fail_assert_eq")
+                && stdout.contains("line 7: assert_eq failed: got 41 != expected 42")
+                && stdout.contains("FAIL fail_assert_ne")
+                && stdout.contains("line 11: assert_ne failed: got 7 == 7")
+                && stdout.contains("PASS still_passes")
+                && stdout.contains("FAIL tests: 1 passed, 3 failed"),
+            "unexpected failure diagnostics ({extra_args:?}): stdout={stdout}"
+        );
+    }
+
+    // 3. `ultra build` excludes all test symbols from the compiled native AOT executable
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v049 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let run_exe = Command::new(&exe_path).output().unwrap();
+    assert!(
+        run_exe.status.success()
+            && String::from_utf8_lossy(&run_exe.stdout) == "main=7\n",
+        "v049 built binary failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_exe.stdout),
+        String::from_utf8_lossy(&run_exe.stderr)
+    );
+    if let Ok(nm_out) = Command::new("nm").arg(&exe_path).output()
+        && nm_out.status.success()
+    {
+        let syms = String::from_utf8_lossy(&nm_out.stdout);
+        assert!(
+            !syms.contains("__ultra_test_")
+                && !syms.contains("tx_isolation_first")
+                && !syms.contains("fn_io_and_stdlib_helpers"),
+            "ultra build must emit zero test symbols in native binary"
+        );
+    }
+
+    // 4. `ultra pull` roundtrips tests losslessly with bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v049_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v049 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v049 module with tests"
+    );
+    let pulled_t = Command::new(bin)
+        .args(["test", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let pulled_t_out = String::from_utf8_lossy(&pulled_t.stdout);
+    assert!(
+        pulled_t.status.success() && pulled_t_out.contains("OK tests: 3 passed, 0 failed"),
+        "v049 pulled ultra test failed: stdout={pulled_t_out} stderr={}",
+        String::from_utf8_lossy(&pulled_t.stderr)
+    );
+
+    // 5. `ultra test std/` passes ALL 10 pure-UltraLang `std/*.ultra` modules (JIT + AOT)
+    let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let std_jit = Command::new(bin)
+        .args(["test", std_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let std_jit_out = String::from_utf8_lossy(&std_jit.stdout);
+    assert!(
+        std_jit.status.success() && std_jit_out.contains(", 0 failed (jit |"),
+        "ultra test std/ (JIT) failed: stdout={std_jit_out} stderr={}",
+        String::from_utf8_lossy(&std_jit.stderr)
+    );
+    for mod_file in [
+        "base64.ultra::",
+        "bytes.ultra::",
+        "csv.ultra::",
+        "fmt.ultra::",
+        "glob.ultra::",
+        "math.ultra::",
+        "parse.ultra::",
+        "sort.ultra::",
+        "str.ultra::",
+        "utf8.ultra::",
+    ] {
+        assert!(
+            std_jit_out.contains(mod_file),
+            "ultra test std/ missing module `{mod_file}`: stdout={std_jit_out}"
+        );
+    }
+
+    let std_aot = Command::new(bin)
+        .args(["test", "--aot", std_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let std_aot_out = String::from_utf8_lossy(&std_aot.stdout);
+    assert!(
+        std_aot.status.success() && std_aot_out.contains(", 0 failed (aot |"),
+        "ultra test --aot std/ failed: stdout={std_aot_out} stderr={}",
+        String::from_utf8_lossy(&std_aot.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

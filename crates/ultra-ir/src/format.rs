@@ -96,6 +96,14 @@ pub fn format_module(m: &Module) -> String {
         format_io(&mut out, io);
     }
 
+    // 7. Unit tests (`test`).
+    for t in &m.tests {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        format_test(&mut out, t);
+    }
+
     out
 }
 
@@ -624,6 +632,12 @@ fn format_io(out: &mut String, io: &IoDef) {
         .collect();
     let _ = writeln!(out, "io {} ({})", io.name, params.join(", "));
     format_io_stmts(out, &io.body, 0);
+}
+
+fn format_test(out: &mut String, t: &IoDef) {
+    let _ = writeln!(out, "test {}", t.name);
+    format_io_stmts(out, &t.body, 1);
+    let _ = writeln!(out, "end");
 }
 
 fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {

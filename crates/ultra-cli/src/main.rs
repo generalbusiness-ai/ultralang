@@ -1,4 +1,5 @@
 mod spec;
+mod test_cmd;
 
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -192,6 +193,7 @@ fn print_help() {
          subcommands:\n\
          \x20 spec                              Print compact agent language specification\n\
          \x20 check [--against pid|sock] <path> Typecheck, model-check & JIT-verify\n\
+         \x20 test <path...> [--filter p] [--aot] Run unit test blocks\n\
          \x20 run <path> [entry] [-- args..]    Run io live | <path> <fn> '<json_arr>' | --repl | --bench\n\
          \x20 build <path|--from pid|sock> [-o] Build standalone executable\n\
          \x20 inspect <pid|sock>                Inspect live running process state\n\
@@ -210,7 +212,7 @@ fn main() {
 
     if args.len() < 2 {
         eprintln!(
-            "usage: ultra <spec|check|run|build|inspect|swap|rollback|pull> [args...]"
+            "usage: ultra <spec|check|test|run|build|inspect|swap|rollback|pull> [args...]"
         );
         process::exit(2);
     }
@@ -219,6 +221,7 @@ fn main() {
         "--help" | "-h" | "help" => print_help(),
         "spec" => print!("{}", spec::AGENT_SPEC),
         "check" => cmd_check(&args[2..]),
+        "test" => test_cmd::cmd_test(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "build" => cmd_build(&args[2..]),
         "inspect" => cmd_inspect(&args[2..]),

@@ -109,6 +109,11 @@ impl Module {
             canonical.push('|');
             canonical.push_str(&format!("{io:?}"));
         }
+        for t in &self.tests {
+            canonical.push('|');
+            canonical.push_str("test:");
+            canonical.push_str(&format!("{t:?}"));
+        }
         ContentHash::hash_bytes("module", canonical.as_bytes())
     }
 }

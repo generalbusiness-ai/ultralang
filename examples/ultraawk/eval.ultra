@@ -1,7 +1,8 @@
-# Runtime VM, lazy field splitter, expression evaluator, statement executor, and built-ins for examples/ultraawk.
+# Runtime VM, lazy field splitter, hybrid i64/f64 expression evaluator,
+# statement executor, user functions, getline, redirections, and all POSIX built-ins.
 
-# Parse leading integer (POSIX AWK numeric conversion: optional ws, optional +/-, digits).
-io awk_parse_num (p, l) -> i64
+# Parse leading integer quickly (returns i64; for strings without decimal/exp).
+io awk_parse_int_fast (p, l) -> i64
   i = 0
   while i < l
     c = ptr_read_u8 p i
@@ -25,30 +26,92 @@ io awk_parse_num (p, l) -> i64
   end
   if neg != 0 then 0 - val else val end
 
-# Check if `p[0..l]` is a POSIX numeric string (optional ws, optional +/-, >=1 digit, optional ws).
-io awk_is_numstr (p, l) -> i64
+# Parse leading numeric value of `p[0..l]` into `vm.rv_tag` (1=INT or 4=FLOAT) and `vm.rv_num`.
+io awk_parse_num_into_rv (vm:AwkVm, p, l)
+  i = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c != ' ' && c != '\t' && c != '\r' && c != '\n'; break; end
+    i += 1
+  end
+  vm.rv_in_tmp = 0
+  if i >= l
+    vm.rv_tag = 1; vm.rv_num = 0
+    return
+  end
+  neg = 0
+  c0 = ptr_read_u8 p i
+  if c0 == '-'
+    neg = 1; i += 1
+  elif c0 == '+'
+    i += 1
+  end
+  val = 0
+  sig = 0
+  while i < l
+    d = ptr_read_u8 p i
+    if d < '0' || d > '9'; break; end
+    if d != '0' || sig > 0; sig += 1; end
+    if sig <= 18
+      val = val * 10 + (d - '0')
+    end
+    i += 1
+  end
+  # Check if float indicator follows ('.', 'e', 'E') or > 18 significant digits
+  need_flt = 0
+  if sig > 18
+    need_flt = 1
+  elif i < l
+    nc = ptr_read_u8 p i
+    if nc == '.' || nc == 'e' || nc == 'E'
+      need_flt = 1
+    end
+  end
+  if need_flt != 0
+    vm.rv_tag = 4
+    vm.rv_num = f64_parse p l
+  else
+    vm.rv_tag = 1
+    vm.rv_num = if neg != 0 then (0 - val) else val end
+  end
+
+# Fast check for pure integer string (used in hot sum_col / group_by loops):
+# Returns 1 if `p[0..l]` is a simple integer with <= 16 digits (and stores result in vm.rv_num),
+# or 0 if float/non-trivial (caller falls back to general path).
+io awk_try_fast_int (vm:AwkVm, p, l) -> i64
   i = 0
   while i < l
     c = ptr_read_u8 p i
     if c != ' ' && c != '\t'; break; end
     i += 1
   end
-  if i >= l; return 0; end
+  if i >= l
+    vm.rv_num = 0
+    return 1
+  end
+  neg = 0
   c0 = ptr_read_u8 p i
-  if c0 == '-' || c0 == '+'; i += 1; end
-  digits = 0
+  if c0 == '-'
+    neg = 1; i += 1
+  elif c0 == '+'
+    i += 1
+  end
+  val = 0
+  sig = 0
   while i < l
     d = ptr_read_u8 p i
-    if d < '0' || d > '9'; break; end
-    digits += 1
+    if d < '0' || d > '9'
+      if d == '.' || d == 'e' || d == 'E'
+        return 0
+      end
+      break
+    end
+    if d != '0' || sig > 0; sig += 1; end
+    if sig > 16; return 0; end
+    val = val * 10 + (d - '0')
     i += 1
   end
-  if digits == 0; return 0; end
-  while i < l
-    c = ptr_read_u8 p i
-    if c != ' ' && c != '\t'; return 0; end
-    i += 1
-  end
+  vm.rv_num = if neg != 0 then (0 - val) else val end
   1
 
 io vm_set_fs (vm:AwkVm, p, l)
@@ -71,6 +134,25 @@ io vm_set_fs (vm:AwkVm, p, l)
   else
     vm.fs_mode = 2
     vm.fs_re = re_compile p l 1
+  end
+
+io vm_set_rs (vm:AwkVm, p, l)
+  bytes_clear vm.rs_b
+  if l > 0
+    bytes_push vm.rs_b p l
+  end
+  if l == 0
+    vm.rs_mode = 2
+    vm.rs_char = 10
+  else
+    ch = ptr_read_u8 p 0
+    if ch == '\n'
+      vm.rs_mode = 0
+      vm.rs_char = 10
+    else
+      vm.rs_mode = 1
+      vm.rs_char = ch
+    end
   end
 
 io vm_init (vm:AwkVm, prog:AwkProg)
@@ -106,11 +188,31 @@ io vm_init (vm:AwkVm, prog:AwkProg)
   bytes_push_u8 vm.ofs_b ' '
   vm.ors_b = bytes_new 16
   bytes_push_u8 vm.ors_b '\n'
+  vm.rs_b = bytes_new 16
+  vm_set_rs vm "\n" 1
+  vm.ofmt_b = bytes_new 16
+  bytes_push vm.ofmt_b "%.6g" 4
+  vm.convfmt_b = bytes_new 16
+  bytes_push vm.convfmt_b "%.6g" 4
   vm.fn_b = bytes_new 64
   vm.subsep_b = bytes_new 8
   bytes_push_u8 vm.subsep_b 28
   vm.rstart = 0
   vm.rlength = -1
+  vm.argc_val = 1
+  vm.in_ptr = 0
+  vm.in_len = 0
+  vm.in_pos = 0
+  vm.in_active = 0
+  vm.argv_idx = 1
+  vm.opened_any_file = 0
+  vm.stdin_buf = -1
+  vm.out_files_map = map_new
+  vm.out_pipes_map = map_new
+  vm.in_files_buf = map_new
+  vm.in_files_pos = map_new
+  vm.in_pipes_buf = map_new
+  vm.in_pipes_pos = map_new
   nr_rules = vec_len prog.rules_pat
   vm.rule_in_range = vec_new (if nr_rules > 0 then nr_rules else 1 end)
   for i 0 nr_rules
@@ -126,6 +228,11 @@ io vm_init (vm:AwkVm, prog:AwkProg)
   vm.exit_code = 0
   vm.has_exit_code = 0
   vm.in_end = 0
+  vm.ret_tag = 0
+  vm.ret_num = 0
+  vm.ret_sbuf = bytes_new 64
+  vm.rand_seed = 1
+  vm.rand_state = 1
   vm.rv_tag = 0
   vm.rv_num = 0
   vm.rv_ptr = 0
@@ -144,6 +251,46 @@ io vm_flush_if_full (vm:AwkVm)
     bytes_clear vm.out_buf
   end
 
+# Flush and execute a buffered `print ... | cmd` pipe.
+io vm_flush_pipe (vm:AwkVm, cmd_p, cmd_l)
+  pbuf = map_get_i64 vm.out_pipes_map cmd_p cmd_l 0
+  if pbuf == 0; return; end
+  map_del vm.out_pipes_map cmd_p cmd_l
+  vm_flush vm
+  # Write pipe input to unique temp file and invoke `(cmd) < tmpfile`
+  tmp_path = bytes_new 64
+  bytes_push tmp_path "/tmp/.ua_p_" 11
+  now_ns = clock_ns
+  bytes_push_i64 tmp_path now_ns
+  tp = bytes_ptr tmp_path
+  tl = bytes_len tmp_path
+  file_write tp tl (bytes_ptr pbuf) (bytes_len pbuf)
+  sh_cmd = bytes_new (cmd_l + tl + 16)
+  bytes_push_u8 sh_cmd '('
+  if cmd_l > 0; bytes_push sh_cmd cmd_p cmd_l; end
+  bytes_push sh_cmd ") < " 4
+  bytes_push sh_cmd tp tl
+  proc_exec (bytes_ptr sh_cmd) (bytes_len sh_cmd) 0
+  path_remove tp tl
+
+io vm_flush_all_pipes (vm:AwkVm)
+  n = map_len vm.out_pipes_map
+  if n == 0; return; end
+  kslab = bytes_new (n * 32)
+  koffs = vec_new n
+  klens = vec_new n
+  for i 0 n
+    kp = map_key_ptr vm.out_pipes_map i
+    kl = map_key_len vm.out_pipes_map i
+    vec_push koffs (bytes_len kslab)
+    vec_push klens kl
+    if kl > 0; bytes_push kslab kp kl; end
+  end
+  kb = bytes_ptr kslab
+  for i 0 n
+    vm_flush_pipe vm (kb + koffs[i]) klens[i]
+  end
+
 # Return real byte pointer for current `vm.rv_*`.
 io rv_real_ptr (vm:AwkVm) -> i64
   if vm.rv_in_tmp != 0
@@ -152,7 +299,25 @@ io rv_real_ptr (vm:AwkVm) -> i64
     vm.rv_ptr
   end
 
-# Save current `vm.rv_*` string representation into `vm.str_tmp`, returning `(off << 32) | len`.
+# Append current `vm.rv_*` string representation directly to `dst` using given float format (`OFMT` or `CONVFMT`).
+io rv_push_to_fmt (vm:AwkVm, dst, fmt_b)
+  tag = vm.rv_tag
+  if tag == 1
+    bytes_push_i64 dst vm.rv_num
+  elif tag == 4
+    f64_fmt_awk vm.rv_num (bytes_ptr fmt_b) (bytes_len fmt_b) dst
+  elif tag == 2 || tag == 3 || tag == 5
+    if vm.rv_len > 0
+      p = rv_real_ptr vm
+      bytes_push dst p vm.rv_len
+    end
+  end
+
+# Append current `vm.rv_*` string representation using `CONVFMT`.
+io rv_push_to (vm:AwkVm, dst)
+  rv_push_to_fmt vm dst vm.convfmt_b
+
+# Save current `vm.rv_*` string representation (using `CONVFMT`) into `vm.str_tmp`, returning `(off << 32) | len`.
 io rv_save_str_off (vm:AwkVm) -> i64
   tag = vm.rv_tag
   if tag == 0
@@ -161,6 +326,11 @@ io rv_save_str_off (vm:AwkVm) -> i64
   elif tag == 1
     off = bytes_len vm.str_tmp
     bytes_push_i64 vm.str_tmp vm.rv_num
+    slen = (bytes_len vm.str_tmp) - off
+    return (off << 32) | slen
+  elif tag == 4
+    off = bytes_len vm.str_tmp
+    f64_fmt_awk vm.rv_num (bytes_ptr vm.convfmt_b) (bytes_len vm.convfmt_b) vm.str_tmp
     slen = (bytes_len vm.str_tmp) - off
     return (off << 32) | slen
   else
@@ -174,28 +344,46 @@ io rv_save_str_off (vm:AwkVm) -> i64
     return (off << 32) | vm.rv_len
   end
 
-# Append current `vm.rv_*` string representation directly to `dst` bytes handle.
-io rv_push_to (vm:AwkVm, dst)
-  tag = vm.rv_tag
-  if tag == 1
-    bytes_push_i64 dst vm.rv_num
-  elif tag == 2 || tag == 3
-    if vm.rv_len > 0
-      p = rv_real_ptr vm
-      bytes_push dst p vm.rv_len
-    end
-  end
-
-# Convert current `vm.rv_*` to i64.
+# Convert current `vm.rv_*` to truncated i64 (for indices, int(), %d, NR, NF, exit).
 io rv_to_num (vm:AwkVm) -> i64
   tag = vm.rv_tag
   if tag == 0
     return 0
   elif tag == 1 || tag == 3
     return vm.rv_num
+  elif tag == 4 || tag == 5
+    return f64_trunc_i64 vm.rv_num
   else
     p = rv_real_ptr vm
-    return awk_parse_num p vm.rv_len
+    return f64_trunc_i64 (f64_parse p vm.rv_len)
+  end
+
+# Convert current `vm.rv_*` to IEEE-754 f64 bits.
+io rv_to_f64 (vm:AwkVm) -> i64
+  tag = vm.rv_tag
+  if tag == 0
+    return 0
+  elif tag == 1 || tag == 3
+    return f64_from_i64 vm.rv_num
+  elif tag == 4 || tag == 5
+    return vm.rv_num
+  else
+    p = rv_real_ptr vm
+    return f64_parse p vm.rv_len
+  end
+
+# Normalize current `vm.rv_*` to pure numeric tag (1=INT or 4=FLOAT).
+io rv_coerce_num (vm:AwkVm)
+  tag = vm.rv_tag
+  if tag == 0
+    vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0
+  elif tag == 1 || tag == 3
+    vm.rv_tag = 1; vm.rv_in_tmp = 0
+  elif tag == 4 || tag == 5
+    vm.rv_tag = 4; vm.rv_in_tmp = 0
+  else
+    p = rv_real_ptr vm
+    awk_parse_num_into_rv vm p vm.rv_len
   end
 
 # Truthiness of current `vm.rv_*` (exact POSIX AWK semantics).
@@ -205,11 +393,14 @@ io rv_is_truthy (vm:AwkVm) -> i64
     return 0
   elif tag == 1 || tag == 3
     return if vm.rv_num != 0 then 1 else 0 end
+  elif tag == 4 || tag == 5
+    return if (f64_is_zero vm.rv_num) == 0 then 1 else 0 end
   else
     return if vm.rv_len != 0 then 1 else 0 end
   end
 
 # Lazy field splitter with `max_field` early-stop and fast single-char/whitespace paths.
+# Supports POSIX paragraph mode (RS == "") where '\n' is also a field separator!
 io vm_split_fields (vm:AwkVm, force_all)
   if vm.fields_dirty == 0 && force_all == 0
     return
@@ -233,42 +424,64 @@ io vm_split_fields (vm:AwkVm, force_all)
   lim = if force_all != 0 || prog.need_all_fields != 0 then 2147483647 else prog.max_field end
   if lim <= 0; lim = 2147483647; end
   mode = vm.fs_mode
+  para = vm.rs_mode == 2
 
   if mode == 1
-    # Fast single-char FS using NEON mem_find_u8!
     sep = vm.fs_char
     pos = 0
     nf = 0
-    while pos <= ll
-      rel = mem_find_u8 (lp + pos) (ll - pos) sep
-      if rel < 0
+    if para == 0
+      # Blazing NEON mem_find_u8 single-char FS path!
+      while pos <= ll
+        rel = mem_find_u8 (lp + pos) (ll - pos) sep
+        if rel < 0
+          vec_push vm.f_ptr (lp + pos)
+          vec_push vm.f_len (ll - pos)
+          nf += 1
+          break
+        end
         vec_push vm.f_ptr (lp + pos)
-        vec_push vm.f_len (ll - pos)
+        vec_push vm.f_len rel
         nf += 1
-        break
+        pos += rel + 1
+        if nf >= lim; break; end
       end
-      vec_push vm.f_ptr (lp + pos)
-      vec_push vm.f_len rel
-      nf += 1
-      pos += rel + 1
-      if nf >= lim; break; end
+    else
+      # Paragraph mode (RS == ""): both `sep` and '\n' act as field separators!
+      while pos <= ll
+        r1 = mem_find_u8 (lp + pos) (ll - pos) sep
+        r2 = mem_find_u8 (lp + pos) (ll - pos) '\n'
+        rel = r1
+        if rel < 0 || (r2 >= 0 && r2 < rel); rel = r2; end
+        if rel < 0
+          vec_push vm.f_ptr (lp + pos)
+          vec_push vm.f_len (ll - pos)
+          nf += 1
+          break
+        end
+        vec_push vm.f_ptr (lp + pos)
+        vec_push vm.f_len rel
+        nf += 1
+        pos += rel + 1
+        if nf >= lim; break; end
+      end
     end
     vm.nf = nf
   elif mode == 0
-    # Fast POSIX whitespace-run splitting (skipping leading/trailing spaces & tabs)
+    # POSIX whitespace-run splitting (spaces, tabs, and '\n' in paragraph mode or general)
     pos = 0
     nf = 0
     while pos < ll
       while pos < ll
         c = ptr_read_u8 lp pos
-        if c != ' ' && c != '\t'; break; end
+        if c != ' ' && c != '\t' && c != '\n'; break; end
         pos += 1
       end
       if pos >= ll; break; end
       st = pos
       while pos < ll
         c = ptr_read_u8 lp pos
-        if c == ' ' || c == '\t'; break; end
+        if c == ' ' || c == '\t' || c == '\n'; break; end
         pos += 1
       end
       vec_push vm.f_ptr (lp + st)
@@ -278,7 +491,6 @@ io vm_split_fields (vm:AwkVm, force_all)
     end
     vm.nf = nf
   elif mode == 2
-    # Multi-char FS: POSIX ERE regex
     re = vm.fs_re
     pos = 0
     nf = 0
@@ -311,7 +523,6 @@ io vm_split_fields (vm:AwkVm, force_all)
     end
     vm.nf = nf
   else
-    # Empty FS: split into individual bytes
     nf = 0
     for i 0 ll
       vec_push vm.f_ptr (lp + i)
@@ -324,28 +535,37 @@ io vm_split_fields (vm:AwkVm, force_all)
 
 # Read scalar variable `vid` into `vm.rv_*`.
 io vm_get_var (vm:AwkVm, vid)
-  if vid < 10
+  if vid < 14
+    vm.rv_in_tmp = 0
     if vid == 0
-      vm.rv_tag = 1; vm.rv_num = vm.nr; vm.rv_in_tmp = 0
+      vm.rv_tag = 1; vm.rv_num = vm.nr
     elif vid == 1
       vm_split_fields vm 1
-      vm.rv_tag = 1; vm.rv_num = vm.nf; vm.rv_in_tmp = 0
+      vm.rv_tag = 1; vm.rv_num = vm.nf
     elif vid == 2
-      vm.rv_tag = 1; vm.rv_num = vm.fnr; vm.rv_in_tmp = 0
+      vm.rv_tag = 1; vm.rv_num = vm.fnr
     elif vid == 3
-      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.fs_b; vm.rv_len = bytes_len vm.fs_b; vm.rv_in_tmp = 0
+      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.fs_b; vm.rv_len = bytes_len vm.fs_b
     elif vid == 4
-      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.ofs_b; vm.rv_len = bytes_len vm.ofs_b; vm.rv_in_tmp = 0
+      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.ofs_b; vm.rv_len = bytes_len vm.ofs_b
     elif vid == 5
-      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.ors_b; vm.rv_len = bytes_len vm.ors_b; vm.rv_in_tmp = 0
+      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.ors_b; vm.rv_len = bytes_len vm.ors_b
     elif vid == 6
-      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.fn_b; vm.rv_len = bytes_len vm.fn_b; vm.rv_in_tmp = 0
+      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.fn_b; vm.rv_len = bytes_len vm.fn_b
     elif vid == 7
-      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.subsep_b; vm.rv_len = bytes_len vm.subsep_b; vm.rv_in_tmp = 0
+      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.subsep_b; vm.rv_len = bytes_len vm.subsep_b
     elif vid == 8
-      vm.rv_tag = 1; vm.rv_num = vm.rstart; vm.rv_in_tmp = 0
+      vm.rv_tag = 1; vm.rv_num = vm.rstart
+    elif vid == 9
+      vm.rv_tag = 1; vm.rv_num = vm.rlength
+    elif vid == 10
+      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.rs_b; vm.rv_len = bytes_len vm.rs_b
+    elif vid == 11
+      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.ofmt_b; vm.rv_len = bytes_len vm.ofmt_b
+    elif vid == 12
+      vm.rv_tag = 2; vm.rv_ptr = bytes_ptr vm.convfmt_b; vm.rv_len = bytes_len vm.convfmt_b
     else
-      vm.rv_tag = 1; vm.rv_num = vm.rlength; vm.rv_in_tmp = 0
+      vm.rv_tag = 1; vm.rv_num = vm.argc_val
     end
     return
   end
@@ -357,7 +577,7 @@ io vm_get_var (vm:AwkVm, vid)
   vm.rv_in_tmp = 0
   if tag == 0
     vm.rv_num = 0; vm.rv_ptr = 0; vm.rv_len = 0
-  elif tag == 1
+  elif tag == 1 || tag == 4
     vm.rv_num = vn[vid]
   else
     sb = vs[vid]
@@ -368,7 +588,7 @@ io vm_get_var (vm:AwkVm, vid)
 
 # Store current `vm.rv_*` into scalar variable `vid`.
 io vm_set_var_from_rv (vm:AwkVm, vid)
-  if vid < 10
+  if vid < 14
     if vid == 0
       vm.nr = rv_to_num vm
     elif vid == 1
@@ -376,7 +596,6 @@ io vm_set_var_from_rv (vm:AwkVm, vid)
       if new_nf < 0; new_nf = 0; end
       vm_split_fields vm 1
       vm.nf = new_nf
-      # Rebuild $0 with new NF
       bytes_clear vm.sub_tmp
       ofs_p = bytes_ptr vm.ofs_b
       ofs_l = bytes_len vm.ofs_b
@@ -439,8 +658,25 @@ io vm_set_var_from_rv (vm:AwkVm, vid)
       end
     elif vid == 8
       vm.rstart = rv_to_num vm
-    else
+    elif vid == 9
       vm.rlength = rv_to_num vm
+    elif vid == 10
+      bytes_clear vm.fmt_tmp; rv_push_to vm vm.fmt_tmp
+      vm_set_rs vm (bytes_ptr vm.fmt_tmp) (bytes_len vm.fmt_tmp)
+    elif vid == 11
+      bytes_clear vm.fmt_tmp; rv_push_to vm vm.fmt_tmp
+      bytes_clear vm.ofmt_b
+      if (bytes_len vm.fmt_tmp) > 0
+        bytes_push vm.ofmt_b (bytes_ptr vm.fmt_tmp) (bytes_len vm.fmt_tmp)
+      end
+    elif vid == 12
+      bytes_clear vm.fmt_tmp; rv_push_to vm vm.fmt_tmp
+      bytes_clear vm.convfmt_b
+      if (bytes_len vm.fmt_tmp) > 0
+        bytes_push vm.convfmt_b (bytes_ptr vm.fmt_tmp) (bytes_len vm.fmt_tmp)
+      end
+    else
+      vm.argc_val = rv_to_num vm
     end
     return
   end
@@ -448,8 +684,8 @@ io vm_set_var_from_rv (vm:AwkVm, vid)
   vn:vec = vm.v_num
   vs:vec = vm.v_sbuf
   tag = vm.rv_tag
-  if tag == 1
-    vt[vid] = 1
+  if tag == 1 || tag == 4
+    vt[vid] = tag
     vn[vid] = vm.rv_num
   elif tag == 0
     vt[vid] = 0
@@ -460,11 +696,9 @@ io vm_set_var_from_rv (vm:AwkVm, vid)
       sb = bytes_new 32
       vs[vid] = sb
     end
-    # Copy via fmt_tmp first only if rv points to sb itself (safe against self-assign `s = s`)
     rp = rv_real_ptr vm
     rl = vm.rv_len
     if vm.rv_in_tmp == 0 && rp == (bytes_ptr sb)
-      # Self-assignment: keep existing bytes!
       vt[vid] = tag
       vn[vid] = vm.rv_num
     else
@@ -477,36 +711,37 @@ io vm_set_var_from_rv (vm:AwkVm, vid)
     end
   end
 
-# Set a scalar variable (from `-v var=val`, classifying numeric strings!).
-io vm_set_var_cli (vm:AwkVm, vid, p, l)
-  if (awk_is_numstr p l) != 0
+# Set `vm.rv_*` to a classified numeric-string or string value for `p[0..l]`.
+io vm_set_rv_numstr (vm:AwkVm, p, l, in_tmp)
+  vm.rv_ptr = p
+  vm.rv_len = l
+  vm.rv_in_tmp = in_tmp
+  rp = if in_tmp != 0 then ((bytes_ptr vm.str_tmp) + p) else p end
+  if l == 0
+    vm.rv_tag = 2; vm.rv_num = 0
+    return
+  end
+  nk = f64_classify_numstr rp l
+  if nk == 1
     vm.rv_tag = 3
-    vm.rv_num = awk_parse_num p l
-    vm.rv_ptr = p
-    vm.rv_len = l
-    vm.rv_in_tmp = 0
+    vm.rv_num = awk_parse_int_fast rp l
+  elif nk == 2
+    vm.rv_tag = 5
+    vm.rv_num = f64_parse rp l
   else
     vm.rv_tag = 2
     vm.rv_num = 0
-    vm.rv_ptr = p
-    vm.rv_len = l
-    vm.rv_in_tmp = 0
   end
+
+# Set a scalar variable (from `-v var=val` or CLI `var=val`, classifying numeric strings!).
+io vm_set_var_cli (vm:AwkVm, vid, p, l)
+  vm_set_rv_numstr vm p l 0
   vm_set_var_from_rv vm vid
 
 # Read field `$idx` into `vm.rv_*`.
 io vm_get_field (vm:AwkVm, idx)
   if idx <= 0
-    vm.rv_ptr = vm.line_ptr
-    vm.rv_len = vm.line_len
-    vm.rv_in_tmp = 0
-    if vm.line_len > 0 && (awk_is_numstr vm.line_ptr vm.line_len) != 0
-      vm.rv_tag = 3
-      vm.rv_num = awk_parse_num vm.line_ptr vm.line_len
-    else
-      vm.rv_tag = 2
-      vm.rv_num = 0
-    end
+    vm_set_rv_numstr vm vm.line_ptr vm.line_len 0
     return
   end
   vm_split_fields vm 0
@@ -516,18 +751,7 @@ io vm_get_field (vm:AwkVm, idx)
   end
   fp_v:vec = vm.f_ptr
   fl_v:vec = vm.f_len
-  fp = fp_v[idx - 1]
-  fl = fl_v[idx - 1]
-  vm.rv_ptr = fp
-  vm.rv_len = fl
-  vm.rv_in_tmp = 0
-  if fl > 0 && (awk_is_numstr fp fl) != 0
-    vm.rv_tag = 3
-    vm.rv_num = awk_parse_num fp fl
-  else
-    vm.rv_tag = 2
-    vm.rv_num = 0
-  end
+  vm_set_rv_numstr vm fp_v[idx - 1] fl_v[idx - 1] 0
 
 # Set field `$idx` from `vm.rv_*` (updates $0 and/or marks fields dirty).
 io vm_set_field_from_rv (vm:AwkVm, idx)
@@ -590,7 +814,6 @@ io eval_arr_key (vm:AwkVm, prog:AwkProg, kb, kc) -> i64
     return rv_save_str_off vm
   end
   el_v:vec = prog.elems
-  # Evaluate each component and join with SUBSEP
   parts = vec_new kc
   for i 0 kc
     eval_expr vm prog el_v[kb + i]
@@ -607,7 +830,6 @@ io eval_arr_key (vm:AwkVm, prog:AwkProg, kb, kc) -> i64
     po = pk >> 32
     pl = pk & 0xFFFFFFFF
     if pl > 0
-      # Copy via fmt_tmp to avoid self-overlap inside str_tmp!
       bytes_clear vm.fmt_tmp
       bytes_push vm.fmt_tmp ((bytes_ptr vm.str_tmp) + po) pl
       bytes_push vm.str_tmp (bytes_ptr vm.fmt_tmp) pl
@@ -616,14 +838,56 @@ io eval_arr_key (vm:AwkVm, prog:AwkProg, kb, kc) -> i64
   slen = (bytes_len vm.str_tmp) - off
   (off << 32) | slen
 
+# Helper: unpack 8 little-endian bytes from `vp` into i64 (IEEE-754 f64 bits).
+io unpack_i64_le (vp) -> i64
+  v = 0
+  for bi 0 8
+    v = v | ((ptr_read_u8 vp bi) << (bi * 8))
+  end
+  v
+
+# Helper: pack i64 into `dst` (8 little-endian bytes).
+io pack_i64_le (dst, v)
+  bytes_clear dst
+  for bi 0 8
+    bytes_push_u8 dst ((v >> (bi * 8)) & 255)
+  end
+
+# Lazy ENVIRON lookup (arr_id == 1): populate from host env on first lookup if not yet in map!
+io vm_environ_ensure (vm:AwkVm, kp, kl) -> i64
+  im_v:vec = vm.arr_imap
+  sm_v:vec = vm.arr_smap
+  imap = im_v[1]
+  if (map_has imap kp kl) != 0
+    return 1
+  end
+  eb = env_get kp kl
+  if eb == 0
+    return 0
+  end
+  smap = sm_v[1]
+  if smap == 0
+    smap = map_new
+    sm_v[1] = smap
+  end
+  ep = bytes_ptr eb
+  el = bytes_len eb
+  map_set smap kp kl ep el
+  nk = if el > 0 then (f64_classify_numstr ep el) else 0 end
+  ft = if nk == 1 then 1 elif nk == 2 then 4 else 0 end
+  map_set_i64 imap kp kl ft
+  1
+
 # Read `arr[kp..kl]` into `vm.rv_*` (inserts uninit entry if missing, per POSIX AWK).
 io vm_arr_get (vm:AwkVm, aid, kp, kl)
+  if aid == 1
+    vm_environ_ensure vm kp kl
+  end
   im_v:vec = vm.arr_imap
   sm_v:vec = vm.arr_smap
   imap = im_v[aid]
   smap = sm_v[aid]
   if smap == 0
-    # 1-probe fast path for pure-i64 arrays!
     val = map_get_i64 imap kp kl -9223372036854775807
     if val != -9223372036854775807
       vm.rv_tag = 1; vm.rv_num = val; vm.rv_in_tmp = 0
@@ -633,7 +897,6 @@ io vm_arr_get (vm:AwkVm, aid, kp, kl)
       vm.rv_tag = 1; vm.rv_num = val; vm.rv_in_tmp = 0
       return
     end
-    # Missing key: create uninit entry (tag=2 in imap, "" in smap)
     smap = map_new
     sm_v[aid] = smap
     map_set smap kp kl "" 0
@@ -655,12 +918,17 @@ io vm_arr_get (vm:AwkVm, aid, kp, kl)
     vp = map_get_ptr smap kp kl
     vl = map_get_len smap kp kl
     ftag = map_get_i64 imap kp kl 0
+    vm.rv_in_tmp = 0
     if ftag == 2
-      vm.rv_tag = 0; vm.rv_num = 0; vm.rv_ptr = 0; vm.rv_len = 0; vm.rv_in_tmp = 0
+      vm.rv_tag = 0; vm.rv_num = 0; vm.rv_ptr = 0; vm.rv_len = 0
+    elif ftag == 3
+      vm.rv_tag = 4; vm.rv_num = unpack_i64_le vp; vm.rv_ptr = 0; vm.rv_len = 0
     elif ftag == 1
-      vm.rv_tag = 3; vm.rv_num = awk_parse_num vp vl; vm.rv_ptr = vp; vm.rv_len = vl; vm.rv_in_tmp = 0
+      vm.rv_tag = 3; vm.rv_num = awk_parse_int_fast vp vl; vm.rv_ptr = vp; vm.rv_len = vl
+    elif ftag == 4
+      vm.rv_tag = 5; vm.rv_num = f64_parse vp vl; vm.rv_ptr = vp; vm.rv_len = vl
     else
-      vm.rv_tag = 2; vm.rv_num = 0; vm.rv_ptr = vp; vm.rv_len = vl; vm.rv_in_tmp = 0
+      vm.rv_tag = 2; vm.rv_num = 0; vm.rv_ptr = vp; vm.rv_len = vl
     end
   end
 
@@ -682,34 +950,114 @@ io vm_arr_set_from_rv (vm:AwkVm, aid, kp, kl)
     if tag == 0
       map_set smap kp kl "" 0
       map_set_i64 imap kp kl 2
+    elif tag == 4
+      pack_i64_le vm.fmt_tmp vm.rv_num
+      map_set smap kp kl (bytes_ptr vm.fmt_tmp) 8
+      map_set_i64 imap kp kl 3
     else
       rp = rv_real_ptr vm
       rl = vm.rv_len
       map_set smap kp kl rp rl
-      map_set_i64 imap kp kl (if tag == 3 then 1 else 0 end)
+      ft = if tag == 3 then 1 elif tag == 5 then 4 else 0 end
+      map_set_i64 imap kp kl ft
     end
   end
 
-# Fast single-probe numeric add to `arr[kp..kl]`: returns new i64 value.
-io vm_arr_add_num (vm:AwkVm, aid, kp, kl, delta) -> i64
+# Fast single-probe integer add to `arr[kp..kl]`: returns 1 if handled as pure i64 (rv updated), 0 if float needed.
+io vm_arr_try_add_int (vm:AwkVm, aid, kp, kl, delta) -> i64
   im_v:vec = vm.arr_imap
   sm_v:vec = vm.arr_smap
   imap = im_v[aid]
   smap = sm_v[aid]
-  if smap == 0
-    return map_add_i64 imap kp kl delta
+  if smap == 0 || (map_has smap kp kl) == 0
+    nval = map_add_i64 imap kp kl delta
+    vm.rv_tag = 1; vm.rv_num = nval; vm.rv_in_tmp = 0
+    return 1
   end
-  if (map_has smap kp kl) == 0
-    return map_add_i64 imap kp kl delta
+  ftag = map_get_i64 imap kp kl 0
+  if ftag == 3 || ftag == 4
+    return 0
   end
-  # Key previously held a string/numstr/uninit -> convert to i64 and promote to numeric!
   vp = map_get_ptr smap kp kl
   vl = map_get_len smap kp kl
-  cur = awk_parse_num vp vl
-  nval = cur + delta
+  if (awk_try_fast_int vm vp vl) == 0
+    return 0
+  end
+  nval = vm.rv_num + delta
   map_del smap kp kl
   map_set_i64 imap kp kl nval
-  nval
+  vm.rv_tag = 1; vm.rv_num = nval; vm.rv_in_tmp = 0
+  1
+
+# Hybrid numeric binary op: (lt, lv) op (rt, rv) -> writes `vm.rv_tag` (1 or 4) and `vm.rv_num`.
+# bop: 1=+, 2=-, 3=*, 4=/, 5=%, 17=^
+io apply_num_binop (vm:AwkVm, bop, lt, lv, rt, rv)
+  vm.rv_in_tmp = 0
+  if lt == 1 && rt == 1
+    if bop == 1
+      if lv > -4000000000000000000 && lv < 4000000000000000000 && rv > -4000000000000000000 && rv < 4000000000000000000
+        vm.rv_tag = 1; vm.rv_num = lv + rv; return
+      end
+    elif bop == 2
+      if lv > -4000000000000000000 && lv < 4000000000000000000 && rv > -4000000000000000000 && rv < 4000000000000000000
+        vm.rv_tag = 1; vm.rv_num = lv - rv; return
+      end
+    elif bop == 3
+      if lv > -3000000000 && lv < 3000000000 && rv > -3000000000 && rv < 3000000000
+        vm.rv_tag = 1; vm.rv_num = lv * rv; return
+      end
+    elif bop == 4
+      if rv == 0
+        io_write 2 "ultraawk: division by zero\n"
+        RECORD_ERR; FINISH; exit 2
+      end
+      al = if lv < 0 then (0 - lv) else lv end
+      ar = if rv < 0 then (0 - rv) else rv end
+      if (al % ar) == 0
+        q = al / ar
+        neg_q = (lv < 0) != (rv < 0)
+        vm.rv_tag = 1; vm.rv_num = if neg_q != 0 then (0 - q) else q end; return
+      end
+    elif bop == 5
+      if rv == 0
+        io_write 2 "ultraawk: division by zero\n"
+        RECORD_ERR; FINISH; exit 2
+      end
+      al = if lv < 0 then (0 - lv) else lv end
+      ar = if rv < 0 then (0 - rv) else rv end
+      r = al % ar
+      vm.rv_tag = 1; vm.rv_num = if lv < 0 && r != 0 then (0 - r) else r end; return
+    end
+  end
+  lf = if lt == 1 then (f64_from_i64 lv) else lv end
+  rf = if rt == 1 then (f64_from_i64 rv) else rv end
+  res = 0
+  if bop == 1
+    res = f64_add lf rf
+  elif bop == 2
+    res = f64_sub lf rf
+  elif bop == 3
+    res = f64_mul lf rf
+  elif bop == 4
+    if (f64_is_zero rf) != 0
+      io_write 2 "ultraawk: division by zero\n"
+      RECORD_ERR; FINISH; exit 2
+    end
+    res = f64_div lf rf
+  elif bop == 5
+    if (f64_is_zero rf) != 0
+      io_write 2 "ultraawk: division by zero\n"
+      RECORD_ERR; FINISH; exit 2
+    end
+    res = f64_fmod lf rf
+  else
+    res = f64_pow lf rf
+  end
+  if (f64_is_exact_i64 res) != 0
+    vm.rv_tag = 1; vm.rv_num = f64_trunc_i64 res
+  else
+    vm.rv_tag = 4; vm.rv_num = res
+  end
 
 # Compile or return cached dynamic regex handle for pattern `p[0..l]` (returns -1 for empty, 0 on error).
 io vm_get_dyn_re (vm:AwkVm, p, l) -> i64
@@ -740,66 +1088,47 @@ io eval_regex_handle (vm:AwkVm, prog:AwkProg, nid) -> i64
   rv_push_to vm vm.fmt_tmp
   vm_get_dyn_re vm (bytes_ptr vm.fmt_tmp) (bytes_len vm.fmt_tmp)
 
-# Fast-path numeric evaluator: returns i64 directly without tag/buffer overhead!
-io eval_num (vm:AwkVm, prog:AwkProg, nid) -> i64
+# Fast-path integer evaluator (truncated i64, used for field indices, int(), %d, etc.).
+io eval_int (vm:AwkVm, prog:AwkProg, nid) -> i64
   op_v:vec = prog.op
   a_v:vec = prog.a
   b_v:vec = prog.b
-  c_v:vec = prog.c
   op = op_v[nid]
   if op == 1
     return a_v[nid]
   elif op == 5
     ci = b_v[nid]
-    idx = if ci >= 0 then ci else eval_num vm prog a_v[nid] end
+    idx = if ci >= 0 then ci else eval_int vm prog a_v[nid] end
     if idx <= 0
-      return awk_parse_num vm.line_ptr vm.line_len
+      if (awk_try_fast_int vm vm.line_ptr vm.line_len) != 0; return vm.rv_num; end
+      return f64_trunc_i64 (f64_parse vm.line_ptr vm.line_len)
     end
     vm_split_fields vm 0
     if idx > vm.nf; return 0; end
     fp_v:vec = vm.f_ptr
     fl_v:vec = vm.f_len
-    return awk_parse_num fp_v[idx - 1] fl_v[idx - 1]
+    fp = fp_v[idx - 1]; fl = fl_v[idx - 1]
+    if (awk_try_fast_int vm fp fl) != 0; return vm.rv_num; end
+    return f64_trunc_i64 (f64_parse fp fl)
   elif op == 4
     vid = a_v[nid]
     if vid == 0; return vm.nr; end
     if vid == 1; vm_split_fields vm 1; return vm.nf; end
     if vid == 2; return vm.fnr; end
-    if vid >= 10
+    if vid == 13; return vm.argc_val; end
+    if vid >= 14
       vt:vec = vm.v_tag
       vn:vec = vm.v_num
       t = vt[vid]
       if t == 1 || t == 3; return vn[vid]; end
       if t == 0; return 0; end
-      vs:vec = vm.v_sbuf
-      sb = vs[vid]
-      return if sb != 0 then awk_parse_num (bytes_ptr sb) (bytes_len sb) else 0 end
     end
-  elif op == 7
-    bop = c_v[nid]
-    if bop >= 1 && bop <= 5
-      lv = eval_num vm prog a_v[nid]
-      rv = eval_num vm prog b_v[nid]
-      if bop == 1; return lv + rv; end
-      if bop == 2; return lv - rv; end
-      if bop == 3; return lv * rv; end
-      if rv == 0
-        io_write 2 "ultraawk: division by zero\n"
-        RECORD_ERR; FINISH; exit 1
-      end
-      if bop == 4; return lv / rv; end
-      return lv % rv
-    end
-  elif op == 8
-    uop = c_v[nid]
-    if uop == 1; return 0 - (eval_num vm prog a_v[nid]); end
-    if uop == 2; return eval_num vm prog a_v[nid]; end
   end
   eval_expr vm prog nid
   rv_to_num vm
 
-# Fast-path output evaluator: appends string representation of `nid` directly to `dst`!
-io eval_to_buf (vm:AwkVm, prog:AwkProg, nid, dst)
+# Fast-path output evaluator for `print`: appends string representation (using `OFMT`) directly to `dst`!
+io eval_to_buf_ofmt (vm:AwkVm, prog:AwkProg, nid, dst, fmt_b)
   op_v:vec = prog.op
   a_v:vec = prog.a
   b_v:vec = prog.b
@@ -815,7 +1144,7 @@ io eval_to_buf (vm:AwkVm, prog:AwkProg, nid, dst)
     return
   elif op == 5
     ci = b_v[nid]
-    idx = if ci >= 0 then ci else eval_num vm prog a_v[nid] end
+    idx = if ci >= 0 then ci else eval_int vm prog a_v[nid] end
     if idx <= 0
       if vm.line_len > 0; bytes_push dst vm.line_ptr vm.line_len; end
       return
@@ -833,13 +1162,17 @@ io eval_to_buf (vm:AwkVm, prog:AwkProg, nid, dst)
     if vid == 0; bytes_push_i64 dst vm.nr; return; end
     if vid == 1; vm_split_fields vm 1; bytes_push_i64 dst vm.nf; return; end
     if vid == 2; bytes_push_i64 dst vm.fnr; return; end
-    if vid >= 10
+    if vid == 13; bytes_push_i64 dst vm.argc_val; return; end
+    if vid >= 14
       vt:vec = vm.v_tag
       t = vt[vid]
       if t == 1
         vn:vec = vm.v_num
         bytes_push_i64 dst vn[vid]
-      elif t == 2 || t == 3
+      elif t == 4
+        vn:vec = vm.v_num
+        f64_fmt_awk vn[vid] (bytes_ptr fmt_b) (bytes_len fmt_b) dst
+      elif t == 2 || t == 3 || t == 5
         vs:vec = vm.v_sbuf
         sb = vs[vid]
         if sb != 0 && (bytes_len sb) > 0
@@ -850,19 +1183,292 @@ io eval_to_buf (vm:AwkVm, prog:AwkProg, nid, dst)
     end
   end
   eval_expr vm prog nid
-  rv_push_to vm dst
+  rv_push_to_fmt vm dst fmt_b
 
-# Apply arithmetic compound op (`aop`: 1=+, 2=-, 3=*, 4=/, 5=%).
-io apply_arith_op (aop, lv, rv) -> i64
-  if aop == 1; return lv + rv; end
-  if aop == 2; return lv - rv; end
-  if aop == 3; return lv * rv; end
-  if rv == 0
-    io_write 2 "ultraawk: division by zero\n"
-    RECORD_ERR; FINISH; exit 1
+# Read one record from `bp[pos..bl]` according to `vm.rs_mode`.
+# Writes `(rec_ptr, rec_len)` into `vm.rv_ptr`, `vm.rv_len` and returns `next_pos` (or -1 on EOF).
+io vm_read_rec_from_buf (vm:AwkVm, bp, bl, pos_in) -> i64
+  pos = pos_in
+  rmode = vm.rs_mode
+  if rmode == 0
+    if pos >= bl; return -1; end
+    rel = mem_find_u8 (bp + pos) (bl - pos) '\n'
+    if rel < 0
+      vm.rv_ptr = bp + pos
+      vm.rv_len = bl - pos
+      return bl
+    end
+    vm.rv_ptr = bp + pos
+    vm.rv_len = rel
+    return pos + rel + 1
+  elif rmode == 1
+    if pos >= bl; return -1; end
+    rel = mem_find_u8 (bp + pos) (bl - pos) vm.rs_char
+    if rel < 0
+      vm.rv_ptr = bp + pos
+      vm.rv_len = bl - pos
+      return bl
+    end
+    vm.rv_ptr = bp + pos
+    vm.rv_len = rel
+    return pos + rel + 1
+  else
+    # RS == "" paragraph mode!
+    while pos < bl && (ptr_read_u8 bp pos) == '\n'
+      pos += 1
+    end
+    if pos >= bl; return -1; end
+    st = pos
+    while pos < bl
+      rel = mem_find_u8 (bp + pos) (bl - pos) '\n'
+      if rel < 0
+        pos = bl; break
+      end
+      pos += rel
+      if pos + 1 < bl && (ptr_read_u8 bp (pos + 1)) == '\n'
+        break
+      end
+      pos += 1
+    end
+    end_p = pos
+    while end_p > st && (ptr_read_u8 bp (end_p - 1)) == '\n'
+      end_p -= 1
+    end
+    next_p = pos
+    while next_p < bl && (ptr_read_u8 bp next_p) == '\n'
+      next_p += 1
+    end
+    vm.rv_ptr = bp + st
+    vm.rv_len = end_p - st
+    next_p
   end
-  if aop == 4; return lv / rv; end
-  lv % rv
+
+# Check if `p[0..l]` is a valid CLI `ident=val` assignment; returns index of '=' or -1.
+io awk_find_cli_assign (p, l) -> i64
+  eq = mem_find_u8 p l '='
+  if eq <= 0; return -1; end
+  if (awk_is_ident_start (ptr_read_u8 p 0)) == 0; return -1; end
+  for i 1 eq
+    if (awk_is_ident (ptr_read_u8 p i)) == 0; return -1; end
+  end
+  eq
+
+# Open next input file from ARGV (or stdin if none), applying any interleaved `var=val` assignments!
+# Returns 1 if an input buffer is now active, 0 if all inputs exhausted, -1 on open error.
+io vm_open_next_input (vm:AwkVm, prog:AwkProg) -> i64
+  vm.in_active = 0
+  kbuf = bytes_new 16
+  unesc = bytes_new 64
+  im_v:vec = vm.arr_imap
+  sm_v:vec = vm.arr_smap
+  argv_im = im_v[0]
+  while vm.argv_idx < vm.argc_val
+    idx = vm.argv_idx
+    vm.argv_idx = idx + 1
+    bytes_clear kbuf
+    bytes_push_i64 kbuf idx
+    kp = bytes_ptr kbuf
+    kl = bytes_len kbuf
+    if (map_has argv_im kp kl) == 0
+      continue
+    end
+    argv_sm = sm_v[0]
+    ap = 0
+    al = 0
+    if argv_sm != 0 && (map_has argv_sm kp kl) != 0
+      ap = map_get_ptr argv_sm kp kl
+      al = map_get_len argv_sm kp kl
+    else
+      bytes_clear unesc
+      bytes_push_i64 unesc (map_get_i64 argv_im kp kl 0)
+      ap = bytes_ptr unesc
+      al = bytes_len unesc
+    end
+    if al == 0
+      continue
+    end
+    # Check if this ARGV element is a `var=val` assignment!
+    eq = awk_find_cli_assign ap al
+    if eq > 0
+      vid = map_get_i64 prog.sym_map ap eq -1
+      if vid >= 0
+        # Copy value before unescaping (in case ap == bytes_ptr unesc)
+        vtmp = bytes_new (al - eq)
+        if al - eq - 1 > 0
+          bytes_push vtmp (ap + eq + 1) (al - eq - 1)
+        end
+        awk_unescape_into (bytes_ptr vtmp) (bytes_len vtmp) unesc
+        vm_set_var_cli vm vid (bytes_ptr unesc) (bytes_len unesc)
+      end
+      continue
+    end
+    # Open input file (or stdin for "-")
+    vm.opened_any_file = 1
+    bytes_clear vm.fn_b
+    bytes_push vm.fn_b ap al
+    vm.fnr = 0
+    in_b = 0
+    if (str_eq ap al "-") != 0
+      in_b = io_read_all 0
+    else
+      in_b = file_read ap al
+    end
+    if in_b == 0
+      io_write 2 "ultraawk: cannot open input file\n"
+      return -1
+    end
+    vm.in_ptr = bytes_ptr in_b
+    vm.in_len = bytes_len in_b
+    vm.in_pos = 0
+    vm.in_active = 1
+    return 1
+  end
+
+  if vm.opened_any_file == 0
+    vm.opened_any_file = 1
+    bytes_clear vm.fn_b
+    vm.fnr = 0
+    in_b = io_read_all 0
+    if in_b == 0
+      io_write 2 "ultraawk: cannot read stdin\n"
+      return -1
+    end
+    vm.in_ptr = bytes_ptr in_b
+    vm.in_len = bytes_len in_b
+    vm.in_pos = 0
+    vm.in_active = 1
+    return 1
+  end
+  0
+
+# Store a getline result record `rp[0..rl]` into `tgt_nid` (or `$0` if `tgt_nid < 0`).
+io vm_store_getline_tgt (vm:AwkVm, prog:AwkProg, tgt_nid, rp, rl)
+  if tgt_nid < 0
+    bytes_clear vm.line_owned
+    if rl > 0; bytes_push vm.line_owned rp rl; end
+    vm.line_ptr = bytes_ptr vm.line_owned
+    vm.line_len = bytes_len vm.line_owned
+    vm.fields_dirty = 1
+    return
+  end
+  op_v:vec = prog.op
+  a_v:vec = prog.a
+  b_v:vec = prog.b
+  c_v:vec = prog.c
+  top = op_v[tgt_nid]
+  if top == 4
+    vm_set_rv_numstr vm rp rl 0
+    vm_set_var_from_rv vm a_v[tgt_nid]
+  elif top == 5
+    ci = b_v[tgt_nid]
+    idx = if ci >= 0 then ci else eval_int vm prog a_v[tgt_nid] end
+    vm_set_rv_numstr vm rp rl 0
+    vm_set_field_from_rv vm idx
+  elif top == 6
+    aid = a_v[tgt_nid]
+    kpk = eval_arr_key vm prog b_v[tgt_nid] c_v[tgt_nid]
+    kp = (bytes_ptr vm.str_tmp) + (kpk >> 32)
+    kl = kpk & 0xFFFFFFFF
+    vm_set_rv_numstr vm rp rl 0
+    vm_arr_set_from_rv vm aid kp kl
+  end
+
+# Evaluate `E_GETLINE(mode, tgt_nid, src_nid)` -> sets `vm.rv_*` to 1 (ok), 0 (EOF), -1 (error).
+io eval_getline (vm:AwkVm, prog:AwkProg, mode, tgt_nid, src_nid)
+  if mode == 0
+    # Read from current input stream (advancing ARGV files if needed)
+    while 1 == 1
+      if vm.in_active == 0
+        rc = vm_open_next_input vm prog
+        if rc < 0
+          vm.rv_tag = 1; vm.rv_num = -1; vm.rv_in_tmp = 0; return
+        elif rc == 0
+          vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0; return
+        end
+      end
+      np = vm_read_rec_from_buf vm vm.in_ptr vm.in_len vm.in_pos
+      if np >= 0
+        vm.in_pos = np
+        vm.nr += 1
+        vm.fnr += 1
+        rp = vm.rv_ptr
+        rl = vm.rv_len
+        vm_store_getline_tgt vm prog tgt_nid rp rl
+        vm.rv_tag = 1; vm.rv_num = 1; vm.rv_in_tmp = 0
+        return
+      end
+      vm.in_active = 0
+    end
+  elif mode == 1
+    # `getline [var] < file`
+    eval_expr vm prog src_nid
+    fpk = rv_save_str_off vm
+    fp = (bytes_ptr vm.str_tmp) + (fpk >> 32)
+    fl = fpk & 0xFFFFFFFF
+    # Copy filename to stable buffer
+    fname = bytes_new (if fl > 0 then fl else 1 end)
+    if fl > 0; bytes_push fname fp fl; end
+    fnp = bytes_ptr fname
+    fnl = bytes_len fname
+    fbuf = map_get_i64 vm.in_files_buf fnp fnl -2
+    if fbuf == -2
+      rb = file_read fnp fnl
+      if rb == 0
+        map_set_i64 vm.in_files_buf fnp fnl -1
+        vm.rv_tag = 1; vm.rv_num = -1; vm.rv_in_tmp = 0; return
+      end
+      fbuf = rb
+      map_set_i64 vm.in_files_buf fnp fnl fbuf
+      map_set_i64 vm.in_files_pos fnp fnl 0
+    elif fbuf < 0
+      vm.rv_tag = 1; vm.rv_num = -1; vm.rv_in_tmp = 0; return
+    end
+    pos = map_get_i64 vm.in_files_pos fnp fnl 0
+    np = vm_read_rec_from_buf vm (bytes_ptr fbuf) (bytes_len fbuf) pos
+    if np < 0
+      vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0; return
+    end
+    map_set_i64 vm.in_files_pos fnp fnl np
+    rp = vm.rv_ptr
+    rl = vm.rv_len
+    vm_store_getline_tgt vm prog tgt_nid rp rl
+    vm.rv_tag = 1; vm.rv_num = 1; vm.rv_in_tmp = 0
+  else
+    # `cmd | getline [var]`
+    eval_expr vm prog src_nid
+    cpk = rv_save_str_off vm
+    cp = (bytes_ptr vm.str_tmp) + (cpk >> 32)
+    cl = cpk & 0xFFFFFFFF
+    cname = bytes_new (if cl > 0 then cl else 1 end)
+    if cl > 0; bytes_push cname cp cl; end
+    cnp = bytes_ptr cname
+    cnl = bytes_len cname
+    pbuf = map_get_i64 vm.in_pipes_buf cnp cnl -2
+    if pbuf == -2
+      vm_flush vm
+      ob = bytes_new 256
+      rc = proc_exec cnp cnl ob
+      if rc < 0
+        map_set_i64 vm.in_pipes_buf cnp cnl -1
+        vm.rv_tag = 1; vm.rv_num = -1; vm.rv_in_tmp = 0; return
+      end
+      pbuf = ob
+      map_set_i64 vm.in_pipes_buf cnp cnl pbuf
+      map_set_i64 vm.in_pipes_pos cnp cnl 0
+    elif pbuf < 0
+      vm.rv_tag = 1; vm.rv_num = -1; vm.rv_in_tmp = 0; return
+    end
+    pos = map_get_i64 vm.in_pipes_pos cnp cnl 0
+    np = vm_read_rec_from_buf vm (bytes_ptr pbuf) (bytes_len pbuf) pos
+    if np < 0
+      vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0; return
+    end
+    map_set_i64 vm.in_pipes_pos cnp cnl np
+    rp = vm.rv_ptr
+    rl = vm.rv_len
+    vm_store_getline_tgt vm prog tgt_nid rp rl
+    vm.rv_tag = 1; vm.rv_num = 1; vm.rv_in_tmp = 0
+  end
 
 # Push `sub`/`gsub` replacement template `rp[0..rl]` to `dst`, expanding `&` -> `mp[0..ml]`, `\&` -> `&`, `\\` -> `\`.
 io awk_push_sub_repl (dst, rp, rl, mp, ml)
@@ -906,27 +1512,31 @@ io awk_printf_to_buf (vm:AwkVm, prog:AwkProg, fp, fl, arg_st, argc, dst)
       i += 1
       continue
     end
-    # Parse flags: '-', '0', '+', ' '
+    # Parse flags: '-', '0', '+', ' ', '#'
     left = 0
     zpad = 0
     plus = 0
     sp_flag = 0
+    alt_hash = 0
     while i < fl
       fc = ptr_read_u8 fp i
       if fc == '-'; left = 1; i += 1
       elif fc == '0'; zpad = 1; i += 1
       elif fc == '+'; plus = 1; i += 1
       elif fc == ' '; sp_flag = 1; i += 1
+      elif fc == '#'; alt_hash = 1; i += 1
       else; break; end
     end
     # Parse width (or '*')
     width = 0
     if i < fl && (ptr_read_u8 fp i) == '*'
       i += 1
-      if ai < argc
-        width = eval_num vm prog el_v[arg_st + ai]; ai += 1
-        if width < 0; left = 1; width = 0 - width; end
+      if ai >= argc
+        io_write 2 "ultraawk: not enough args in printf\n"
+        RECORD_ERR; FINISH; exit 2
       end
+      width = eval_int vm prog el_v[arg_st + ai]; ai += 1
+      if width < 0; left = 1; width = 0 - width; end
     else
       while i < fl
         dc = ptr_read_u8 fp i
@@ -943,10 +1553,12 @@ io awk_printf_to_buf (vm:AwkVm, prog:AwkProg, fp, fl, arg_st, argc, dst)
       i += 1
       if i < fl && (ptr_read_u8 fp i) == '*'
         i += 1
-        if ai < argc
-          prec = eval_num vm prog el_v[arg_st + ai]; ai += 1
-          if prec < 0; has_prec = 0; prec = 0; end
+        if ai >= argc
+          io_write 2 "ultraawk: not enough args in printf\n"
+          RECORD_ERR; FINISH; exit 2
         end
+        prec = eval_int vm prog el_v[arg_st + ai]; ai += 1
+        if prec < 0; has_prec = 0; prec = 0; end
       else
         while i < fl
           dc = ptr_read_u8 fp i
@@ -965,11 +1577,18 @@ io awk_printf_to_buf (vm:AwkVm, prog:AwkProg, fp, fl, arg_st, argc, dst)
     i += 1
 
     if spec == 's'
-      bytes_clear vm.fmt_tmp
-      if ai < argc
-        eval_to_buf vm prog el_v[arg_st + ai] vm.fmt_tmp
-        ai += 1
+      if ai >= argc
+        io_write 2 "ultraawk: not enough args in printf\n"
+        RECORD_ERR; FINISH; exit 2
       end
+      if width == 0 && has_prec == 0
+        eval_to_buf_ofmt vm prog el_v[arg_st + ai] dst vm.convfmt_b
+        ai += 1
+        continue
+      end
+      bytes_clear vm.fmt_tmp
+      eval_to_buf_ofmt vm prog el_v[arg_st + ai] vm.fmt_tmp vm.convfmt_b
+      ai += 1
       sp = bytes_ptr vm.fmt_tmp
       sl = bytes_len vm.fmt_tmp
       if has_prec != 0 && prec < sl
@@ -984,9 +1603,14 @@ io awk_printf_to_buf (vm:AwkVm, prog:AwkProg, fp, fl, arg_st, argc, dst)
         for pi 0 pad; bytes_push_u8 dst ' '; end
       end
     elif spec == 'd' || spec == 'i' || spec == 'u'
-      val = 0
-      if ai < argc
-        val = eval_num vm prog el_v[arg_st + ai]; ai += 1
+      if ai >= argc
+        io_write 2 "ultraawk: not enough args in printf\n"
+        RECORD_ERR; FINISH; exit 2
+      end
+      val = eval_int vm prog el_v[arg_st + ai]; ai += 1
+      if width == 0 && has_prec == 0 && plus == 0 && sp_flag == 0 && spec != 'u'
+        bytes_push_i64 dst val
+        continue
       end
       sign_ch = 0
       uval = val
@@ -1027,23 +1651,28 @@ io awk_printf_to_buf (vm:AwkVm, prog:AwkProg, fp, fl, arg_st, argc, dst)
         if dl > 0; bytes_push dst dp dl; end
         if pad > 0; for pi 0 pad; bytes_push_u8 dst ' '; end; end
       end
-    elif spec == 'x' || spec == 'X'
-      val = 0
-      if ai < argc
-        val = eval_num vm prog el_v[arg_st + ai]; ai += 1
+    elif spec == 'x' || spec == 'X' || spec == 'o'
+      if ai >= argc
+        io_write 2 "ultraawk: not enough args in printf\n"
+        RECORD_ERR; FINISH; exit 2
       end
-      hex_digits = if spec == 'x' then "0123456789abcdef" else "0123456789ABCDEF" end
+      val = eval_int vm prog el_v[arg_st + ai]; ai += 1
+      hex_digits = if spec == 'X' then "0123456789ABCDEF" else "0123456789abcdef" end
+      shift_b = if spec == 'o' then 3 else 4 end
+      mask_b = if spec == 'o' then 7 else 15 end
+      top_mask = if spec == 'o' then 0x1FFFFFFFFFFFFFFF else 0x0FFFFFFFFFFFFFFF end
       bytes_clear vm.fmt_tmp
       if val == 0
-        bytes_push_u8 vm.fmt_tmp '0'
+        if has_prec == 0 || prec != 0 || (spec == 'o' && alt_hash != 0)
+          bytes_push_u8 vm.fmt_tmp '0'
+        end
       else
         u = val
-        # Format into temporary reversed buffer
         rev = bytes_new 24
         while u != 0
-          nib = u & 15
+          nib = u & mask_b
           bytes_push_u8 rev (ptr_read_u8 hex_digits nib)
-          u = (u >> 4) & 0x0FFFFFFFFFFFFFFF
+          u = (u >> shift_b) & top_mask
         end
         rl = bytes_len rev
         rp = bytes_ptr rev
@@ -1053,26 +1682,53 @@ io awk_printf_to_buf (vm:AwkVm, prog:AwkProg, fp, fl, arg_st, argc, dst)
       end
       dp = bytes_ptr vm.fmt_tmp
       dl = bytes_len vm.fmt_tmp
-      pad = width - dl
-      pch = if zpad != 0 && left == 0 then '0' else ' ' end
-      if left == 0 && pad > 0
-        for pi 0 pad; bytes_push_u8 dst pch; end
+      pfx_len = 0
+      if alt_hash != 0 && val != 0
+        pfx_len = if spec == 'o' then 1 else 2 end
       end
-      bytes_push dst dp dl
-      if left != 0 && pad > 0
-        for pi 0 pad; bytes_push_u8 dst ' '; end
-      end
-    elif spec == 'c'
-      ch = 0
-      if ai < argc
-        eval_expr vm prog el_v[arg_st + ai]; ai += 1
-        if vm.rv_tag == 2 || vm.rv_tag == 3
-          if vm.rv_len > 0
-            ch = ptr_read_u8 (rv_real_ptr vm) 0
-          end
+      zprec = if has_prec != 0 && prec > (dl + (if spec == 'o' then pfx_len else 0 end)) then prec - dl - (if spec == 'o' then pfx_len else 0 end) else 0 end
+      tot = pfx_len + zprec + dl
+      pad = width - tot
+      if left == 0
+        if zpad != 0 && has_prec == 0
+          if pfx_len == 1; bytes_push_u8 dst '0'
+          elif pfx_len == 2; bytes_push_u8 dst '0'; bytes_push_u8 dst spec; end
+          if pad > 0; for pi 0 pad; bytes_push_u8 dst '0'; end; end
         else
-          ch = (rv_to_num vm) & 255
+          if pad > 0; for pi 0 pad; bytes_push_u8 dst ' '; end; end
+          if pfx_len == 1; bytes_push_u8 dst '0'
+          elif pfx_len == 2; bytes_push_u8 dst '0'; bytes_push_u8 dst spec; end
         end
+        if zprec > 0; for pi 0 zprec; bytes_push_u8 dst '0'; end; end
+        if dl > 0; bytes_push dst dp dl; end
+      else
+        if pfx_len == 1; bytes_push_u8 dst '0'
+        elif pfx_len == 2; bytes_push_u8 dst '0'; bytes_push_u8 dst spec; end
+        if zprec > 0; for pi 0 zprec; bytes_push_u8 dst '0'; end; end
+        if dl > 0; bytes_push dst dp dl; end
+        if pad > 0; for pi 0 pad; bytes_push_u8 dst ' '; end; end
+      end
+    elif spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G'
+      if ai >= argc
+        io_write 2 "ultraawk: not enough args in printf\n"
+        RECORD_ERR; FINISH; exit 2
+      end
+      eval_expr vm prog el_v[arg_st + ai]; ai += 1
+      fv = rv_to_f64 vm
+      f64_fmt_spec fv spec width has_prec prec left zpad plus sp_flag alt_hash dst
+    elif spec == 'c'
+      if ai >= argc
+        io_write 2 "ultraawk: not enough args in printf\n"
+        RECORD_ERR; FINISH; exit 2
+      end
+      ch = 0
+      eval_expr vm prog el_v[arg_st + ai]; ai += 1
+      if vm.rv_tag == 2
+        if vm.rv_len > 0
+          ch = ptr_read_u8 (rv_real_ptr vm) 0
+        end
+      else
+        ch = (rv_to_num vm) & 255
       end
       pad = width - 1
       if left == 0 && pad > 0
@@ -1103,13 +1759,37 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
       vm.rv_tag = 1; vm.rv_num = vm.line_len; vm.rv_in_tmp = 0
       return
     end
-    eval_expr vm prog el_v[arg_st]
+    # Check if arg0 is a variable that is actually an array (e.g., forward-referenced array or array param!)
+    arg0 = el_v[arg_st]
+    op_v:vec = prog.op
+    a_v:vec = prog.a
+    if op_v[arg0] == 4
+      vid = a_v[arg0]
+      va_v:vec = prog.var_arr_id
+      aid = va_v[vid]
+      if aid >= 0
+        vt:vec = vm.v_tag
+        if vid >= 14 && vt[vid] == 0
+          im_v:vec = vm.arr_imap
+          alen = map_len im_v[aid]
+          if alen > 0
+            vm.rv_tag = 1; vm.rv_num = alen; vm.rv_in_tmp = 0
+            return
+          end
+        end
+      end
+    end
+    eval_expr vm prog arg0
     tag = vm.rv_tag
     if tag == 0
       vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0
     elif tag == 1
       bytes_clear vm.fmt_tmp
       bytes_push_i64 vm.fmt_tmp vm.rv_num
+      vm.rv_tag = 1; vm.rv_num = bytes_len vm.fmt_tmp; vm.rv_in_tmp = 0
+    elif tag == 4
+      bytes_clear vm.fmt_tmp
+      f64_fmt_awk vm.rv_num (bytes_ptr vm.convfmt_b) (bytes_len vm.convfmt_b) vm.fmt_tmp
       vm.rv_tag = 1; vm.rv_num = bytes_len vm.fmt_tmp; vm.rv_in_tmp = 0
     else
       vm.rv_tag = 1; vm.rv_num = vm.rv_len; vm.rv_in_tmp = 0
@@ -1125,9 +1805,9 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
     sp_pk = rv_save_str_off vm
     s_off = sp_pk >> 32
     s_len = sp_pk & 0xFFFFFFFF
-    st1 = eval_num vm prog el_v[arg_st + 1]
+    st1 = eval_int vm prog el_v[arg_st + 1]
     has_len = argc >= 3
-    req_len = if has_len != 0 then eval_num vm prog el_v[arg_st + 2] else s_len end
+    req_len = if has_len != 0 then eval_int vm prog el_v[arg_st + 2] else s_len end
     if st1 < 1; st1 = 1; end
     st0 = st1 - 1
     if st0 >= s_len || req_len <= 0
@@ -1199,7 +1879,6 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
     pk_s = rv_save_str_off vm
     s_off = pk_s >> 32
     s_len = pk_s & 0xFFFFFFFF
-    # Determine separator mode (0=ws, 1=char, 2=regex, 3=empty)
     smode = vm.fs_mode
     schar = vm.fs_char
     sre = vm.fs_re
@@ -1232,7 +1911,6 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
         end
       end
     end
-    # Clear target array
     im_v:vec = vm.arr_imap
     sm_v:vec = vm.arr_smap
     imap = im_v[aid]
@@ -1244,7 +1922,6 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
     else
       map_clear smap
     end
-    # Split string into arr["1"]..arr[n]
     sp = (bytes_ptr vm.str_tmp) + s_off
     cnt = 0
     if s_len > 0
@@ -1259,19 +1936,24 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
           kp = bytes_ptr kbuf; kl = bytes_len kbuf
           fp = sp + pos
           map_set smap kp kl fp fl
-          map_set_i64 imap kp kl (if fl > 0 && (awk_is_numstr fp fl) != 0 then 1 else 0 end)
+          nk = if fl > 0 then (f64_classify_numstr fp fl) else 0 end
+          map_set_i64 imap kp kl (if nk == 1 then 1 elif nk == 2 then 4 else 0 end)
           if rel < 0; break; end
           pos += rel + 1
         end
       elif smode == 0
         pos = 0
         while pos < s_len
-          while pos < s_len && ((ptr_read_u8 sp pos) == ' ' || (ptr_read_u8 sp pos) == '\t')
+          while pos < s_len
+            ch = ptr_read_u8 sp pos
+            if ch != ' ' && ch != '\t' && ch != '\n'; break; end
             pos += 1
           end
           if pos >= s_len; break; end
           st = pos
-          while pos < s_len && (ptr_read_u8 sp pos) != ' ' && (ptr_read_u8 sp pos) != '\t'
+          while pos < s_len
+            ch = ptr_read_u8 sp pos
+            if ch == ' ' || ch == '\t' || ch == '\n'; break; end
             pos += 1
           end
           fl = pos - st
@@ -1280,7 +1962,8 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
           kp = bytes_ptr kbuf; kl = bytes_len kbuf
           fp = sp + st
           map_set smap kp kl fp fl
-          map_set_i64 imap kp kl (if fl > 0 && (awk_is_numstr fp fl) != 0 then 1 else 0 end)
+          nk = if fl > 0 then (f64_classify_numstr fp fl) else 0 end
+          map_set_i64 imap kp kl (if nk == 1 then 1 elif nk == 2 then 4 else 0 end)
         end
       elif smode == 2
         pos = 0
@@ -1293,7 +1976,8 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
             kp = bytes_ptr kbuf; kl = bytes_len kbuf
             fp = sp + pos
             map_set smap kp kl fp fl
-            map_set_i64 imap kp kl (if fl > 0 && (awk_is_numstr fp fl) != 0 then 1 else 0 end)
+            nk = if fl > 0 then (f64_classify_numstr fp fl) else 0 end
+            map_set_i64 imap kp kl (if nk == 1 then 1 elif nk == 2 then 4 else 0 end)
             break
           end
           rel_st = m >> 32
@@ -1305,7 +1989,8 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
               kp = bytes_ptr kbuf; kl = bytes_len kbuf
               fp = sp + pos
               map_set smap kp kl fp 1
-              map_set_i64 imap kp kl (if (awk_is_numstr fp 1) != 0 then 1 else 0 end)
+              nk = f64_classify_numstr fp 1
+              map_set_i64 imap kp kl (if nk == 1 then 1 elif nk == 2 then 4 else 0 end)
               pos += 1
             else
               break
@@ -1316,7 +2001,8 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
             kp = bytes_ptr kbuf; kl = bytes_len kbuf
             fp = sp + pos
             map_set smap kp kl fp rel_st
-            map_set_i64 imap kp kl (if rel_st > 0 && (awk_is_numstr fp rel_st) != 0 then 1 else 0 end)
+            nk = if rel_st > 0 then (f64_classify_numstr fp rel_st) else 0 end
+            map_set_i64 imap kp kl (if nk == 1 then 1 elif nk == 2 then 4 else 0 end)
             pos += rel_st + ml
           end
         end
@@ -1327,7 +2013,8 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
           kp = bytes_ptr kbuf; kl = bytes_len kbuf
           fp = sp + ci
           map_set smap kp kl fp 1
-          map_set_i64 imap kp kl (if (awk_is_numstr fp 1) != 0 then 1 else 0 end)
+          nk = f64_classify_numstr fp 1
+          map_set_i64 imap kp kl (if nk == 1 then 1 elif nk == 2 then 4 else 0 end)
         end
       end
     end
@@ -1346,9 +2033,7 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
     r_off = r_pk >> 32
     r_len = r_pk & 0xFFFFFFFF
 
-    # Read target (default $0)
     tgt_nid = if argc >= 3 then el_v[arg_st + 2] else -1 end
-    # Save array key / field idx if needed so target expression isn't evaluated twice!
     tgt_kind = 0
     tgt_id = 0
     tgt_k_off = 0
@@ -1369,7 +2054,7 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
       elif top == 5
         tgt_kind = 2
         ci = b_v[tgt_nid]
-        tgt_id = if ci >= 0 then ci else eval_num vm prog a_v[tgt_nid] end
+        tgt_id = if ci >= 0 then ci else eval_int vm prog a_v[tgt_nid] end
         vm_get_field vm tgt_id
       elif top == 6
         tgt_kind = 3
@@ -1416,8 +2101,6 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
         if pos < t_len
           bytes_push vm.sub_tmp (tp + pos) (t_len - pos)
         end
-        # Write updated string back to target
-        # Copy sub_tmp -> str_tmp so vm_set_field_from_rv (which uses sub_tmp!) doesn't clobber it!
         n_off = bytes_len vm.str_tmp
         n_len = bytes_len vm.sub_tmp
         if n_len > 0
@@ -1448,7 +2131,6 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
     foff = fpk >> 32
     flen = fpk & 0xFFFFFFFF
     sb = bytes_new 128
-    # Copy fmt out so str_tmp growth during arg eval won't invalidate fp
     fcopy = bytes_new (if flen > 0 then flen else 1 end)
     if flen > 0; bytes_push fcopy ((bytes_ptr vm.str_tmp) + foff) flen; end
     awk_printf_to_buf vm prog (bytes_ptr fcopy) flen (arg_st + 1) (argc - 1) sb
@@ -1459,7 +2141,7 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
 
   elif bid == 10
     # int(x)
-    v = if argc >= 1 then eval_num vm prog el_v[arg_st] else 0 end
+    v = if argc >= 1 then eval_int vm prog el_v[arg_st] else 0 end
     vm.rv_tag = 1; vm.rv_num = v; vm.rv_in_tmp = 0
 
   elif bid == 11
@@ -1482,6 +2164,262 @@ io eval_builtin (vm:AwkVm, prog:AwkProg, bid, arg_st, argc, extra_arr)
       vm.rlength = m & 0xFFFFFFFF
     end
     vm.rv_tag = 1; vm.rv_num = vm.rstart; vm.rv_in_tmp = 0
+
+  elif bid >= 12 && bid <= 17
+    # Math functions: 12=sqrt, 13=sin, 14=cos, 15=atan2, 16=exp, 17=log
+    x = 0
+    if argc >= 1
+      eval_expr vm prog el_v[arg_st]
+      x = rv_to_f64 vm
+    end
+    res = 0
+    if bid == 12
+      res = f64_sqrt x
+    elif bid == 13
+      res = f64_sin x
+    elif bid == 14
+      res = f64_cos x
+    elif bid == 15
+      y = 0
+      if argc >= 2
+        eval_expr vm prog el_v[arg_st + 1]
+        y = rv_to_f64 vm
+      end
+      res = f64_atan2 x y
+    elif bid == 16
+      res = f64_exp x
+    else
+      res = f64_log x
+    end
+    vm.rv_in_tmp = 0
+    if (f64_is_exact_i64 res) != 0
+      vm.rv_tag = 1; vm.rv_num = f64_trunc_i64 res
+    else
+      vm.rv_tag = 4; vm.rv_num = res
+    end
+
+  elif bid == 18
+    # rand() -> uniform f64 in [0.0, 1.0)
+    # SplitMix64 step
+    z = vm.rand_state + 0x9E3779B97F4A7C15
+    vm.rand_state = z
+    z = (z ^ ((z >> 30) & 0x3FFFFFFFF)) * 0xBF58476D1CE4E5B9
+    z = (z ^ ((z >> 27) & 0x1FFFFFFFFF)) * 0x94D049BB133111EB
+    z = z ^ ((z >> 31) & 0x1FFFFFFFF)
+    r53 = (z >> 11) & 0x001FFFFFFFFFFFFF
+    # Multiply by 2^-53 (0x3CA0000000000000)
+    vm.rv_tag = 4
+    vm.rv_num = f64_mul (f64_from_i64 r53) 0x3CA0000000000000
+    vm.rv_in_tmp = 0
+
+  elif bid == 19
+    # srand([seed]) -> returns previous seed
+    old_seed = vm.rand_seed
+    new_seed = 0
+    if argc >= 1
+      new_seed = eval_int vm prog el_v[arg_st]
+    else
+      now_ns = clock_ns
+      new_seed = (now_ns / 1000000000) & 0x7FFFFFFF
+    end
+    vm.rand_seed = new_seed
+    vm.rand_state = new_seed
+    vm.rv_tag = 1; vm.rv_num = old_seed; vm.rv_in_tmp = 0
+
+  elif bid == 20
+    # system(cmd) -> flushes stdout, executes /bin/sh -c cmd, returns exit status
+    if argc < 1
+      vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0
+      return
+    end
+    vm_flush vm
+    eval_expr vm prog el_v[arg_st]
+    bytes_clear vm.fmt_tmp
+    rv_push_to vm vm.fmt_tmp
+    rc = proc_exec (bytes_ptr vm.fmt_tmp) (bytes_len vm.fmt_tmp) 0
+    vm.rv_tag = 1; vm.rv_num = rc; vm.rv_in_tmp = 0
+
+  elif bid == 21
+    # close(name) -> closes output file, pipe, or getline stream
+    if argc >= 1
+      eval_expr vm prog el_v[arg_st]
+      cpk = rv_save_str_off vm
+      cp = (bytes_ptr vm.str_tmp) + (cpk >> 32)
+      cl = cpk & 0xFFFFFFFF
+      cname = bytes_new (if cl > 0 then cl else 1 end)
+      if cl > 0; bytes_push cname cp cl; end
+      np = bytes_ptr cname
+      nl = bytes_len cname
+      map_del vm.out_files_map np nl
+      vm_flush_pipe vm np nl
+      map_del vm.in_files_buf np nl
+      map_del vm.in_files_pos np nl
+      map_del vm.in_pipes_buf np nl
+      map_del vm.in_pipes_pos np nl
+    end
+    vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0
+  end
+
+# Call user-defined function `fn_id` with argument AST nodes `elems[arg_st .. arg_st+argc]`.
+# Supports recursion, local scalar & array params, and pass-by-reference arrays!
+io eval_user_call (vm:AwkVm, prog:AwkProg, fn_id, arg_st, argc)
+  el_v:vec = prog.elems
+  op_v:vec = prog.op
+  a_v:vec = prog.a
+  va_v:vec = prog.var_arr_id
+  fs_v:vec = prog.fn_param_st
+  fc_v:vec = prog.fn_param_cnt
+  fb_v:vec = prog.fn_body
+  pv_v:vec = prog.fn_params_vid
+  pa_v:vec = prog.fn_params_aid
+
+  p_st = fs_v[fn_id]
+  p_cnt = fc_v[fn_id]
+  body = fb_v[fn_id]
+
+  # 1. Evaluate all arguments BEFORE modifying any parameter slots!
+  arg_tags = vec_new (if argc > 0 then argc else 1 end)
+  arg_nums = vec_new (if argc > 0 then argc else 1 end)
+  arg_sbufs = vec_new (if argc > 0 then argc else 1 end)
+  arg_caids = vec_new (if argc > 0 then argc else 1 end)
+  for i 0 argc
+    anid = el_v[arg_st + i]
+    caid = -1
+    if op_v[anid] == 4
+      caid = va_v[a_v[anid]]
+    end
+    vec_push arg_caids caid
+    eval_expr vm prog anid
+    t = vm.rv_tag
+    vec_push arg_tags t
+    vec_push arg_nums vm.rv_num
+    if t == 2 || t == 3 || t == 5
+      sb = bytes_new (if vm.rv_len > 0 then vm.rv_len else 1 end)
+      if vm.rv_len > 0
+        bytes_push sb (rv_real_ptr vm) vm.rv_len
+      end
+      vec_push arg_sbufs sb
+    else
+      vec_push arg_sbufs 0
+    end
+  end
+
+  # 2. Save existing scalar & array slots for every parameter, then bind new values/aliases!
+  vt:vec = vm.v_tag
+  vn:vec = vm.v_num
+  vs:vec = vm.v_sbuf
+  im_v:vec = vm.arr_imap
+  sm_v:vec = vm.arr_smap
+
+  sv_vtag = vec_new (if p_cnt > 0 then p_cnt else 1 end)
+  sv_vnum = vec_new (if p_cnt > 0 then p_cnt else 1 end)
+  sv_vsbuf = vec_new (if p_cnt > 0 then p_cnt else 1 end)
+  sv_aimap = vec_new (if p_cnt > 0 then p_cnt else 1 end)
+  sv_asmap = vec_new (if p_cnt > 0 then p_cnt else 1 end)
+  bound_caid = vec_new (if p_cnt > 0 then p_cnt else 1 end)
+
+  for j 0 p_cnt
+    pvid = pv_v[p_st + j]
+    paid = pa_v[p_st + j]
+    vec_push sv_vtag vt[pvid]
+    vec_push sv_vnum vn[pvid]
+    vec_push sv_vsbuf vs[pvid]
+    vec_push sv_aimap im_v[paid]
+    vec_push sv_asmap sm_v[paid]
+    if j < argc
+      vt[pvid] = arg_tags[j]
+      vn[pvid] = arg_nums[j]
+      vs[pvid] = arg_sbufs[j]
+      caid = arg_caids[j]
+      vec_push bound_caid caid
+      if caid >= 0
+        im_v[paid] = im_v[caid]
+        sm_v[paid] = sm_v[caid]
+      else
+        im_v[paid] = map_new
+        sm_v[paid] = 0
+      end
+    else
+      # Omitted parameter => local variable (uninit scalar + fresh empty local array!)
+      vt[pvid] = 0
+      vn[pvid] = 0
+      vs[pvid] = 0
+      vec_push bound_caid -1
+      im_v[paid] = map_new
+      sm_v[paid] = 0
+    end
+  end
+
+  # 3. Execute function body!
+  prev_ret_tag = vm.ret_tag
+  prev_ret_num = vm.ret_num
+  prev_ret_sb = bytes_new (if (bytes_len vm.ret_sbuf) > 0 then (bytes_len vm.ret_sbuf) else 1 end)
+  if (bytes_len vm.ret_sbuf) > 0
+    bytes_push prev_ret_sb (bytes_ptr vm.ret_sbuf) (bytes_len vm.ret_sbuf)
+  end
+  vm.ret_tag = 0
+  vm.ret_num = 0
+  bytes_clear vm.ret_sbuf
+
+  exec_stmt vm prog body
+
+  # Capture return value before restoring prev_ret_*
+  got_ret_tag = 0
+  got_ret_num = 0
+  got_ret_sb = 0
+  if vm.flow == 5
+    vm.flow = 0
+    got_ret_tag = vm.ret_tag
+    got_ret_num = vm.ret_num
+    if got_ret_tag == 2 || got_ret_tag == 3 || got_ret_tag == 5
+      rl = bytes_len vm.ret_sbuf
+      got_ret_sb = bytes_new (if rl > 0 then rl else 1 end)
+      if rl > 0; bytes_push got_ret_sb (bytes_ptr vm.ret_sbuf) rl; end
+    end
+  end
+  vm.ret_tag = prev_ret_tag
+  vm.ret_num = prev_ret_num
+  bytes_clear vm.ret_sbuf
+  if (bytes_len prev_ret_sb) > 0
+    bytes_push vm.ret_sbuf (bytes_ptr prev_ret_sb) (bytes_len prev_ret_sb)
+  end
+
+  # 4. Copy back aliased array handles (in case smap was lazily created) & restore saved frame!
+  j = p_cnt - 1
+  while j >= 0
+    pvid = pv_v[p_st + j]
+    paid = pa_v[p_st + j]
+    caid = bound_caid[j]
+    cur_im = im_v[paid]
+    cur_sm = sm_v[paid]
+    if caid >= 0
+      im_v[caid] = cur_im
+      sm_v[caid] = cur_sm
+    end
+    vt[pvid] = sv_vtag[j]
+    vn[pvid] = sv_vnum[j]
+    vs[pvid] = sv_vsbuf[j]
+    if paid != caid
+      im_v[paid] = sv_aimap[j]
+      sm_v[paid] = sv_asmap[j]
+    end
+    j -= 1
+  end
+
+  # 5. Place return value in `vm.rv_*`!
+  vm.rv_tag = got_ret_tag
+  vm.rv_num = got_ret_num
+  if got_ret_sb != 0
+    rl = bytes_len got_ret_sb
+    out_off = bytes_len vm.str_tmp
+    if rl > 0; bytes_push vm.str_tmp (bytes_ptr got_ret_sb) rl; end
+    vm.rv_ptr = out_off
+    vm.rv_len = rl
+    vm.rv_in_tmp = 1
+  else
+    vm.rv_ptr = 0
+    vm.rv_len = 0
+    vm.rv_in_tmp = 0
   end
 
 # Evaluate any expression node `nid`, storing result in `vm.rv_*`.
@@ -1494,8 +2432,12 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
   op = op_v[nid]
 
   if op == 1
-    # E_NUM
+    # E_NUM (i64)
     vm.rv_tag = 1; vm.rv_num = a_v[nid]; vm.rv_in_tmp = 0
+
+  elif op == 14
+    # E_FLOAT (IEEE-754 f64 bits)
+    vm.rv_tag = 4; vm.rv_num = a_v[nid]; vm.rv_in_tmp = 0
 
   elif op == 2
     # E_STR
@@ -1518,7 +2460,7 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
   elif op == 5
     # E_FIELD
     ci = b_v[nid]
-    idx = if ci >= 0 then ci else eval_num vm prog a_v[nid] end
+    idx = if ci >= 0 then ci else eval_int vm prog a_v[nid] end
     vm_get_field vm idx
 
   elif op == 6
@@ -1532,10 +2474,14 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
     bop = c_v[nid]
     lhs = a_v[nid]
     rhs = b_v[nid]
-    if bop >= 1 && bop <= 5
-      lv = eval_num vm prog lhs
-      rv = eval_num vm prog rhs
-      vm.rv_tag = 1; vm.rv_num = apply_arith_op bop lv rv; vm.rv_in_tmp = 0
+    if (bop >= 1 && bop <= 5) || bop == 17
+      eval_expr vm prog lhs
+      rv_coerce_num vm
+      lt = vm.rv_tag
+      lv = vm.rv_num
+      eval_expr vm prog rhs
+      rv_coerce_num vm
+      apply_num_binop vm bop lt lv vm.rv_tag vm.rv_num
     elif bop == 6
       # String concatenation
       eval_expr vm prog lhs
@@ -1559,25 +2505,34 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
       end
       vm.rv_tag = 2; vm.rv_ptr = out_off; vm.rv_len = ll + rl; vm.rv_in_tmp = 1
     elif bop >= 7 && bop <= 12
-      # Comparisons: numeric if both in {UNINIT, NUM, NUMSTR}; else lexicographic!
+      # Comparisons: numeric if both in {UNINIT, INT, NUMSTR_INT, FLOAT, NUMSTR_FLOAT}; else lexicographic!
       eval_expr vm prog lhs
       ltag = vm.rv_tag
       lnum = vm.rv_num
-      lpk = if ltag == 2 || ltag == 3 then rv_save_str_off vm else 0 end
+      lpk = if ltag == 2 || ltag == 3 || ltag == 5 then rv_save_str_off vm else 0 end
       eval_expr vm prog rhs
       rtag = vm.rv_tag
       rnum = vm.rv_num
       cmp = 0
       if ltag != 2 && rtag != 2
-        if lnum < rnum; cmp = -1
-        elif lnum > rnum; cmp = 1
-        else; cmp = 0; end
+        if ltag != 4 && ltag != 5 && rtag != 4 && rtag != 5
+          if lnum < rnum; cmp = -1
+          elif lnum > rnum; cmp = 1
+          else; cmp = 0; end
+        else
+          lf = if ltag == 0 then 0 elif ltag == 1 || ltag == 3 then (f64_from_i64 lnum) else lnum end
+          rf = if rtag == 0 then 0 elif rtag == 1 || rtag == 3 then (f64_from_i64 rnum) else rnum end
+          cmp = f64_cmp lf rf
+        end
       else
-        # Lexicographic comparison
         rpk = rv_save_str_off vm
         if ltag == 1
           l_off = bytes_len vm.str_tmp
           bytes_push_i64 vm.str_tmp lnum
+          lpk = (l_off << 32) | ((bytes_len vm.str_tmp) - l_off)
+        elif ltag == 4
+          l_off = bytes_len vm.str_tmp
+          f64_fmt_awk lnum (bytes_ptr vm.convfmt_b) (bytes_len vm.convfmt_b) vm.str_tmp
           lpk = (l_off << 32) | ((bytes_len vm.str_tmp) - l_off)
         elif ltag == 0
           lpk = 0
@@ -1590,7 +2545,9 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
         cmp = mem_cmp lp ll rp rl
       end
       res = 0
-      if bop == 7; res = if cmp == 0 then 1 else 0 end
+      if cmp == 2
+        res = if bop == 8 then 1 else 0 end
+      elif bop == 7; res = if cmp == 0 then 1 else 0 end
       elif bop == 8; res = if cmp != 0 then 1 else 0 end
       elif bop == 9; res = if cmp < 0 then 1 else 0 end
       elif bop == 10; res = if cmp <= 0 then 1 else 0 end
@@ -1598,7 +2555,6 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
       else; res = if cmp >= 0 then 1 else 0 end; end
       vm.rv_tag = 1; vm.rv_num = res; vm.rv_in_tmp = 0
     elif bop == 13
-      # Short-circuit &&
       eval_expr vm prog lhs
       if (rv_is_truthy vm) == 0
         vm.rv_tag = 1; vm.rv_num = 0; vm.rv_in_tmp = 0
@@ -1607,7 +2563,6 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
         vm.rv_tag = 1; vm.rv_num = rv_is_truthy vm; vm.rv_in_tmp = 0
       end
     elif bop == 14
-      # Short-circuit ||
       eval_expr vm prog lhs
       if (rv_is_truthy vm) != 0
         vm.rv_tag = 1; vm.rv_num = 1; vm.rv_in_tmp = 0
@@ -1616,7 +2571,6 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
         vm.rv_tag = 1; vm.rv_num = rv_is_truthy vm; vm.rv_in_tmp = 0
       end
     else
-      # Regex match ~ (15) and !~ (16)
       eval_expr vm prog lhs
       lpk = rv_save_str_off vm
       re_h = eval_regex_handle vm prog rhs
@@ -1628,14 +2582,19 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
     end
 
   elif op == 8
-    # E_UNARY
+    # E_UNARY: 1=neg, 2=plus, 3=not
     uop = c_v[nid]
     if uop == 1
-      v = eval_num vm prog a_v[nid]
-      vm.rv_tag = 1; vm.rv_num = 0 - v; vm.rv_in_tmp = 0
+      eval_expr vm prog a_v[nid]
+      rv_coerce_num vm
+      if vm.rv_tag == 1
+        vm.rv_num = 0 - vm.rv_num
+      else
+        vm.rv_num = f64_neg vm.rv_num
+      end
     elif uop == 2
-      v = eval_num vm prog a_v[nid]
-      vm.rv_tag = 1; vm.rv_num = v; vm.rv_in_tmp = 0
+      eval_expr vm prog a_v[nid]
+      rv_coerce_num vm
     else
       eval_expr vm prog a_v[nid]
       t = rv_is_truthy vm
@@ -1655,15 +2614,23 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
     # E_IN: key in arr
     aid = a_v[nid]
     kpk = eval_arr_key vm prog b_v[nid] c_v[nid]
-    im_v:vec = vm.arr_imap
-    hit = map_has im_v[aid] ((bytes_ptr vm.str_tmp) + (kpk >> 32)) (kpk & 0xFFFFFFFF)
-    vm.rv_tag = 1; vm.rv_num = hit; vm.rv_in_tmp = 0
+    kp = (bytes_ptr vm.str_tmp) + (kpk >> 32)
+    kl = kpk & 0xFFFFFFFF
+    if aid == 1
+      hit = vm_environ_ensure vm kp kl
+      vm.rv_tag = 1; vm.rv_num = hit; vm.rv_in_tmp = 0
+    else
+      im_v:vec = vm.arr_imap
+      hit = map_has im_v[aid] kp kl
+      vm.rv_tag = 1; vm.rv_num = hit; vm.rv_in_tmp = 0
+    end
 
   elif op == 11
-    # E_ASSIGN
+    # E_ASSIGN (aop: 0==, 1=+=, 2=-=, 3=*=, 4=/=, 5=%=, 6=^=)
     tgt = a_v[nid]
     rhs = b_v[nid]
     aop = c_v[nid]
+    bop = if aop == 6 then 17 else aop end
     top = op_v[tgt]
     if top == 4
       vid = a_v[tgt]
@@ -1671,55 +2638,60 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
         eval_expr vm prog rhs
         vm_set_var_from_rv vm vid
       else
-        # Fast path for user scalar `s += $3`!
-        if vid >= 10
+        # Ultra-fast i64 path for `s += $k` (sum_col benchmark)!
+        if vid >= 14 && aop == 1 && op_v[rhs] == 5 && b_v[rhs] > 0
           vt:vec = vm.v_tag
-          vn:vec = vm.v_num
           t = vt[vid]
-          lv = 0
-          if t == 1 || t == 3
-            lv = vn[vid]
-          elif t == 2
-            vs:vec = vm.v_sbuf
-            sb = vs[vid]
-            lv = if sb != 0 then awk_parse_num (bytes_ptr sb) (bytes_len sb) else 0 end
+          if t == 0 || t == 1
+            fidx = b_v[rhs]
+            vm_split_fields vm 0
+            fp = 0; fl = 0
+            if fidx <= vm.nf
+              fp_v:vec = vm.f_ptr
+              fl_v:vec = vm.f_len
+              fp = fp_v[fidx - 1]
+              fl = fl_v[fidx - 1]
+            end
+            if (awk_try_fast_int vm fp fl) != 0
+              vn:vec = vm.v_num
+              cur = if t == 1 then vn[vid] else 0 end
+              if cur > -4000000000000000000 && cur < 4000000000000000000
+                res = cur + vm.rv_num
+                vt[vid] = 1; vn[vid] = res
+                vm.rv_tag = 1; vm.rv_num = res; vm.rv_in_tmp = 0
+                return
+              end
+            end
           end
-          rv = eval_num vm prog rhs
-          res = apply_arith_op aop lv rv
-          vt[vid] = 1; vn[vid] = res
-          vm.rv_tag = 1; vm.rv_num = res; vm.rv_in_tmp = 0
-        else
-          vm_get_var vm vid
-          lv = rv_to_num vm
-          rv = eval_num vm prog rhs
-          res = apply_arith_op aop lv rv
-          vm.rv_tag = 1; vm.rv_num = res; vm.rv_in_tmp = 0
-          vm_set_var_from_rv vm vid
         end
+        vm_get_var vm vid
+        rv_coerce_num vm
+        lt = vm.rv_tag; lv = vm.rv_num
+        eval_expr vm prog rhs
+        rv_coerce_num vm
+        apply_num_binop vm bop lt lv vm.rv_tag vm.rv_num
+        vm_set_var_from_rv vm vid
       end
     elif top == 6
       aid = a_v[tgt]
       kb = b_v[tgt]
       kc = c_v[tgt]
-      # Ultra-fast path for `c[$k] += rhs` (e.g. group_by benchmark!):
-      if aop == 1 && kc == 1 && op_v[kb] == 5 && b_v[kb] > 0
-        fidx = b_v[kb]
+      # Ultra-fast 1-probe path for `c[$k] += $m` (group_by benchmark)!
+      if aop == 1 && kc == 1 && op_v[kb] == 5 && b_v[kb] > 0 && op_v[rhs] == 5 && b_v[rhs] > 0
+        kfidx = b_v[kb]
+        rfidx = b_v[rhs]
         vm_split_fields vm 0
-        kp = 0
-        kl = 0
-        if fidx <= vm.nf
-          fp_v:vec = vm.f_ptr
-          fl_v:vec = vm.f_len
-          kp = fp_v[fidx - 1]
-          kl = fl_v[fidx - 1]
-        else
-          kp = ""
-          kl = 0
+        fp_v:vec = vm.f_ptr
+        fl_v:vec = vm.f_len
+        kp = ""; kl = 0
+        if kfidx <= vm.nf; kp = fp_v[kfidx - 1]; kl = fl_v[kfidx - 1]; end
+        rp = ""; rl = 0
+        if rfidx <= vm.nf; rp = fp_v[rfidx - 1]; rl = fl_v[rfidx - 1]; end
+        if (awk_try_fast_int vm rp rl) != 0
+          if (vm_arr_try_add_int vm aid kp kl vm.rv_num) != 0
+            return
+          end
         end
-        delta = eval_num vm prog rhs
-        res = vm_arr_add_num vm aid kp kl delta
-        vm.rv_tag = 1; vm.rv_num = res; vm.rv_in_tmp = 0
-        return
       end
       kpk = eval_arr_key vm prog kb kc
       ko = kpk >> 32
@@ -1727,30 +2699,34 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
       if aop == 0
         eval_expr vm prog rhs
         vm_arr_set_from_rv vm aid ((bytes_ptr vm.str_tmp) + ko) kl
-      elif aop == 1
-        delta = eval_num vm prog rhs
-        res = vm_arr_add_num vm aid ((bytes_ptr vm.str_tmp) + ko) kl delta
-        vm.rv_tag = 1; vm.rv_num = res; vm.rv_in_tmp = 0
       else
-        vm_arr_get vm aid ((bytes_ptr vm.str_tmp) + ko) kl
-        lv = rv_to_num vm
-        rv = eval_num vm prog rhs
-        res = apply_arith_op aop lv rv
-        vm.rv_tag = 1; vm.rv_num = res; vm.rv_in_tmp = 0
+        eval_expr vm prog rhs
+        rv_coerce_num vm
+        rt = vm.rv_tag; rv = vm.rv_num
+        kp = (bytes_ptr vm.str_tmp) + ko
+        if aop == 1 && rt == 1 && rv > -10000000000000000 && rv < 10000000000000000
+          if (vm_arr_try_add_int vm aid kp kl rv) != 0
+            return
+          end
+        end
+        vm_arr_get vm aid kp kl
+        rv_coerce_num vm
+        apply_num_binop vm bop vm.rv_tag vm.rv_num rt rv
         vm_arr_set_from_rv vm aid ((bytes_ptr vm.str_tmp) + ko) kl
       end
     elif top == 5
       ci = b_v[tgt]
-      idx = if ci >= 0 then ci else eval_num vm prog a_v[tgt] end
+      idx = if ci >= 0 then ci else eval_int vm prog a_v[tgt] end
       if aop == 0
         eval_expr vm prog rhs
         vm_set_field_from_rv vm idx
       else
         vm_get_field vm idx
-        lv = rv_to_num vm
-        rv = eval_num vm prog rhs
-        res = apply_arith_op aop lv rv
-        vm.rv_tag = 1; vm.rv_num = res; vm.rv_in_tmp = 0
+        rv_coerce_num vm
+        lt = vm.rv_tag; lv = vm.rv_num
+        eval_expr vm prog rhs
+        rv_coerce_num vm
+        apply_num_binop vm bop lt lv vm.rv_tag vm.rv_num
         vm_set_field_from_rv vm idx
       end
     end
@@ -1764,26 +2740,28 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
     top = op_v[tgt]
     if top == 4
       vid = a_v[tgt]
-      if vid >= 10
+      if vid >= 14
         vt:vec = vm.v_tag
         vn:vec = vm.v_num
         t = vt[vid]
-        oldv = if t == 1 || t == 3 then vn[vid] else 0 end
-        if t == 2
-          vs:vec = vm.v_sbuf
-          sb = vs[vid]
-          oldv = if sb != 0 then awk_parse_num (bytes_ptr sb) (bytes_len sb) else 0 end
+        if t == 0 || t == 1 || t == 3
+          oldv = if t == 0 then 0 else vn[vid] end
+          newv = oldv + delta
+          vt[vid] = 1; vn[vid] = newv
+          vm.rv_tag = 1; vm.rv_num = if is_post != 0 then oldv else newv end; vm.rv_in_tmp = 0
+          return
         end
-        newv = oldv + delta
-        vt[vid] = 1; vn[vid] = newv
-        vm.rv_tag = 1; vm.rv_num = if is_post != 0 then oldv else newv end; vm.rv_in_tmp = 0
+      end
+      vm_get_var vm vid
+      rv_coerce_num vm
+      ot = vm.rv_tag; ov = vm.rv_num
+      apply_num_binop vm 1 ot ov 1 delta
+      nt = vm.rv_tag; nv = vm.rv_num
+      vm_set_var_from_rv vm vid
+      if is_post != 0
+        vm.rv_tag = ot; vm.rv_num = ov; vm.rv_in_tmp = 0
       else
-        vm_get_var vm vid
-        oldv = rv_to_num vm
-        newv = oldv + delta
-        vm.rv_tag = 1; vm.rv_num = newv; vm.rv_in_tmp = 0
-        vm_set_var_from_rv vm vid
-        vm.rv_num = if is_post != 0 then oldv else newv end
+        vm.rv_tag = nt; vm.rv_num = nv; vm.rv_in_tmp = 0
       end
     elif top == 6
       aid = a_v[tgt]
@@ -1792,42 +2770,93 @@ io eval_expr (vm:AwkVm, prog:AwkProg, nid)
       if kc == 1 && op_v[kb] == 5 && b_v[kb] > 0
         fidx = b_v[kb]
         vm_split_fields vm 0
-        kp = ""
-        kl = 0
+        kp = ""; kl = 0
         if fidx <= vm.nf
           fp_v:vec = vm.f_ptr
           fl_v:vec = vm.f_len
-          kp = fp_v[fidx - 1]
-          kl = fl_v[fidx - 1]
+          kp = fp_v[fidx - 1]; kl = fl_v[fidx - 1]
         end
-        newv = vm_arr_add_num vm aid kp kl delta
-        oldv = newv - delta
-        vm.rv_tag = 1; vm.rv_num = if is_post != 0 then oldv else newv end; vm.rv_in_tmp = 0
-        return
+        if (vm_arr_try_add_int vm aid kp kl delta) != 0
+          if is_post != 0; vm.rv_num -= delta; end
+          return
+        end
       end
       kpk = eval_arr_key vm prog kb kc
-      kp = (bytes_ptr vm.str_tmp) + (kpk >> 32)
-      kl = kpk & 0xFFFFFFFF
-      newv = vm_arr_add_num vm aid kp kl delta
-      oldv = newv - delta
-      vm.rv_tag = 1; vm.rv_num = if is_post != 0 then oldv else newv end; vm.rv_in_tmp = 0
+      ko = kpk >> 32; kl = kpk & 0xFFFFFFFF
+      kp = (bytes_ptr vm.str_tmp) + ko
+      if (vm_arr_try_add_int vm aid kp kl delta) != 0
+        if is_post != 0; vm.rv_num -= delta; end
+        return
+      end
+      vm_arr_get vm aid kp kl
+      rv_coerce_num vm
+      ot = vm.rv_tag; ov = vm.rv_num
+      apply_num_binop vm 1 ot ov 1 delta
+      nt = vm.rv_tag; nv = vm.rv_num
+      vm_arr_set_from_rv vm aid ((bytes_ptr vm.str_tmp) + ko) kl
+      if is_post != 0
+        vm.rv_tag = ot; vm.rv_num = ov; vm.rv_in_tmp = 0
+      else
+        vm.rv_tag = nt; vm.rv_num = nv; vm.rv_in_tmp = 0
+      end
     elif top == 5
       ci = b_v[tgt]
-      idx = if ci >= 0 then ci else eval_num vm prog a_v[tgt] end
+      idx = if ci >= 0 then ci else eval_int vm prog a_v[tgt] end
       vm_get_field vm idx
-      oldv = rv_to_num vm
-      newv = oldv + delta
-      vm.rv_tag = 1; vm.rv_num = newv; vm.rv_in_tmp = 0
+      rv_coerce_num vm
+      ot = vm.rv_tag; ov = vm.rv_num
+      apply_num_binop vm 1 ot ov 1 delta
+      nt = vm.rv_tag; nv = vm.rv_num
       vm_set_field_from_rv vm idx
-      vm.rv_num = if is_post != 0 then oldv else newv end
+      if is_post != 0
+        vm.rv_tag = ot; vm.rv_num = ov; vm.rv_in_tmp = 0
+      else
+        vm.rv_tag = nt; vm.rv_num = nv; vm.rv_in_tmp = 0
+      end
     end
 
   elif op == 13
-    # E_CALL
     eval_builtin vm prog a_v[nid] b_v[nid] c_v[nid] d_v[nid]
+
+  elif op == 15
+    eval_user_call vm prog a_v[nid] b_v[nid] c_v[nid]
+
+  elif op == 16
+    eval_getline vm prog a_v[nid] b_v[nid] c_v[nid]
   end
 
-# Execute a statement node `nid`. Respects `vm.flow` (1=break, 2=continue, 3=next, 4=exit).
+# Emit a redirected output buffer `rbuf` to `>`, `>>`, or `|` target `redir_expr`.
+io vm_emit_redirect (vm:AwkVm, prog:AwkProg, redir_kind, redir_expr, rbuf)
+  eval_expr vm prog redir_expr
+  rpk = rv_save_str_off vm
+  rp = (bytes_ptr vm.str_tmp) + (rpk >> 32)
+  rl = rpk & 0xFFFFFFFF
+  target = bytes_new (if rl > 0 then rl else 1 end)
+  if rl > 0; bytes_push target rp rl; end
+  tp = bytes_ptr target
+  tl = bytes_len target
+  dp = bytes_ptr rbuf
+  dl = bytes_len rbuf
+  if redir_kind == 1
+    if (map_has vm.out_files_map tp tl) == 0
+      file_write tp tl dp dl
+      map_set_i64 vm.out_files_map tp tl 1
+    else
+      file_append tp tl dp dl
+    end
+  elif redir_kind == 2
+    file_append tp tl dp dl
+    map_set_i64 vm.out_files_map tp tl 1
+  elif redir_kind == 3
+    pbuf = map_get_i64 vm.out_pipes_map tp tl 0
+    if pbuf == 0
+      pbuf = bytes_new 256
+      map_set_i64 vm.out_pipes_map tp tl pbuf
+    end
+    if dl > 0; bytes_push pbuf dp dl; end
+  end
+
+# Execute a statement node `nid`. Respects `vm.flow` (1=break, 2=continue, 3=next, 4=exit, 5=return, 6=nextfile).
 io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
   if vm.flow != 0; return; end
   op_v:vec = prog.op
@@ -1839,7 +2868,6 @@ io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
   op = op_v[nid]
 
   if op == 40
-    # S_BLOCK
     st = a_v[nid]
     cnt = b_v[nid]
     for i 0 cnt
@@ -1848,14 +2876,17 @@ io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
     end
 
   elif op == 41
-    # S_EXPR
     eval_expr vm prog a_v[nid]
 
   elif op == 42
     # S_PRINT
     st = a_v[nid]
     cnt = b_v[nid]
+    rkind = c_v[nid]
     ob = vm.out_buf
+    if rkind != 0
+      ob = bytes_new 128
+    end
     if cnt == 0
       if vm.line_len > 0
         bytes_push ob vm.line_ptr vm.line_len
@@ -1867,30 +2898,47 @@ io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
         if i > 0 && ofs_l > 0
           bytes_push ob ofs_p ofs_l
         end
-        eval_to_buf vm prog el_v[st + i] ob
+        eval_to_buf_ofmt vm prog el_v[st + i] ob vm.ofmt_b
       end
     end
     ors_l = bytes_len vm.ors_b
     if ors_l > 0
       bytes_push ob (bytes_ptr vm.ors_b) ors_l
     end
-    vm_flush_if_full vm
+    if rkind == 0
+      vm_flush_if_full vm
+    else
+      vm_emit_redirect vm prog rkind d_v[nid] ob
+    end
 
   elif op == 43
-    # S_PRINTF
+    # S_PRINTF (zero-alloc fast path for constant format string!)
     st = a_v[nid]
     cnt = b_v[nid]
-    eval_expr vm prog el_v[st]
-    fpk = rv_save_str_off vm
-    foff = fpk >> 32
-    flen = fpk & 0xFFFFFFFF
-    fcopy = bytes_new (if flen > 0 then flen else 1 end)
-    if flen > 0; bytes_push fcopy ((bytes_ptr vm.str_tmp) + foff) flen; end
-    awk_printf_to_buf vm prog (bytes_ptr fcopy) flen (st + 1) (cnt - 1) vm.out_buf
-    vm_flush_if_full vm
+    rkind = c_v[nid]
+    ob = vm.out_buf
+    if rkind != 0
+      ob = bytes_new 128
+    end
+    fmt_nid = el_v[st]
+    if op_v[fmt_nid] == 2
+      awk_printf_to_buf vm prog ((bytes_ptr prog.strbuf) + a_v[fmt_nid]) b_v[fmt_nid] (st + 1) (cnt - 1) ob
+    else
+      eval_expr vm prog fmt_nid
+      fpk = rv_save_str_off vm
+      foff = fpk >> 32
+      flen = fpk & 0xFFFFFFFF
+      fcopy = bytes_new (if flen > 0 then flen else 1 end)
+      if flen > 0; bytes_push fcopy ((bytes_ptr vm.str_tmp) + foff) flen; end
+      awk_printf_to_buf vm prog (bytes_ptr fcopy) flen (st + 1) (cnt - 1) ob
+    end
+    if rkind == 0
+      vm_flush_if_full vm
+    else
+      vm_emit_redirect vm prog rkind d_v[nid] ob
+    end
 
   elif op == 44
-    # S_IF
     eval_expr vm prog a_v[nid]
     if (rv_is_truthy vm) != 0
       exec_stmt vm prog b_v[nid]
@@ -1899,7 +2947,6 @@ io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
     end
 
   elif op == 45
-    # S_WHILE
     cond = a_v[nid]
     body = b_v[nid]
     while vm.flow == 0
@@ -1917,7 +2964,6 @@ io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
     end
 
   elif op == 46
-    # S_DO_WHILE
     cond = a_v[nid]
     body = b_v[nid]
     while vm.flow == 0
@@ -1935,7 +2981,6 @@ io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
     end
 
   elif op == 47
-    # S_FOR
     init_e = a_v[nid]
     cond_e = b_v[nid]
     step_e = c_v[nid]
@@ -1963,7 +3008,6 @@ io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
     end
 
   elif op == 48
-    # S_FOR_IN: snapshot keys from arr_imap so body can safely mutate/delete array!
     vid = a_v[nid]
     aid = b_v[nid]
     body = c_v[nid]
@@ -2006,16 +3050,33 @@ io exec_stmt (vm:AwkVm, prog:AwkProg, nid)
     vm.flow = 2
   elif op == 51
     vm.flow = 3
+  elif op == 56
+    vm.flow = 6
+  elif op == 55
+    # S_RETURN
+    if a_v[nid] >= 0
+      eval_expr vm prog a_v[nid]
+      vm.ret_tag = vm.rv_tag
+      vm.ret_num = vm.rv_num
+      bytes_clear vm.ret_sbuf
+      if vm.rv_tag == 2 || vm.rv_tag == 3 || vm.rv_tag == 5
+        if vm.rv_len > 0
+          bytes_push vm.ret_sbuf (rv_real_ptr vm) vm.rv_len
+        end
+      end
+    else
+      vm.ret_tag = 0; vm.ret_num = 0; bytes_clear vm.ret_sbuf
+    end
+    vm.flow = 5
   elif op == 52
     # S_EXIT
     if a_v[nid] >= 0
-      vm.exit_code = eval_num vm prog a_v[nid]
+      vm.exit_code = eval_int vm prog a_v[nid]
       vm.has_exit_code = 1
     end
     REQUEST_EXIT
     vm.flow = 4
   elif op == 53
-    # S_DELETE
     aid = a_v[nid]
     kb = b_v[nid]
     kc = c_v[nid]
@@ -2048,57 +3109,136 @@ io eval_pat_hit (vm:AwkVm, prog:AwkProg, pat_nid) -> i64
   eval_expr vm prog pat_nid
   rv_is_truthy vm
 
-# Process all lines of an input buffer `ip[0..il]`.
-io vm_exec_input (vm:AwkVm, prog:AwkProg, ip, il)
-  if il == 0; return; end
+# Execute all main rules on the current record in `vm.line_ptr..vm.line_len`.
+# Returns 0 normally, 4 on exit, 6 on nextfile.
+io vm_run_rules_for_rec (vm:AwkVm, prog:AwkProg) -> i64
   nrules = vec_len prog.rules_pat
   rp_v:vec = prog.rules_pat
   rp2_v:vec = prog.rules_pat2
   ra_v:vec = prog.rules_act
   ir_v:vec = vm.rule_in_range
-
-  for_lines lp ll in ip il
-    vm.nr += 1
-    vm.fnr += 1
-    vm.line_ptr = lp
-    vm.line_len = ll
-    vm.fields_dirty = 1
-    bytes_clear vm.str_tmp
-
-    for ri 0 nrules
-      pat1 = rp_v[ri]
-      pat2 = rp2_v[ri]
-      hit = 0
-      if pat2 < 0
-        hit = eval_pat_hit vm prog pat1
-      else
-        # Range pattern `pat1, pat2`
-        if ir_v[ri] == 0
-          if (eval_pat_hit vm prog pat1) != 0
-            hit = 1
-            if (eval_pat_hit vm prog pat2) == 0
-              ir_v[ri] = 1
-            end
-          end
-        else
+  for ri 0 nrules
+    pat1 = rp_v[ri]
+    pat2 = rp2_v[ri]
+    hit = 0
+    if pat2 < 0
+      hit = eval_pat_hit vm prog pat1
+    else
+      if ir_v[ri] == 0
+        if (eval_pat_hit vm prog pat1) != 0
           hit = 1
-          if (eval_pat_hit vm prog pat2) != 0
-            ir_v[ri] = 0
+          if (eval_pat_hit vm prog pat2) == 0
+            ir_v[ri] = 1
           end
         end
-      end
-      if hit != 0
-        exec_stmt vm prog ra_v[ri]
-        if vm.flow == 3
-          # `next` skips remaining rules for this record
-          vm.flow = 0
-          break
-        elif vm.flow == 4
-          return
+      else
+        hit = 1
+        if (eval_pat_hit vm prog pat2) != 0
+          ir_v[ri] = 0
         end
       end
     end
-    if vm.flow == 4
+    if hit != 0
+      exec_stmt vm prog ra_v[ri]
+      if vm.flow == 3
+        vm.flow = 0
+        break
+      elif vm.flow == 6
+        vm.flow = 0
+        return 6
+      elif vm.flow == 4
+        return 4
+      end
+    end
+  end
+  0
+
+# Process the currently active input buffer `vm.in_ptr[vm.in_pos..vm.in_len]`.
+io vm_exec_active_input (vm:AwkVm, prog:AwkProg)
+  if vm.in_len == 0
+    vm.in_active = 0
+    return
+  end
+  # Blazing fast path when RS == "\n", no getline, and starting at pos == 0!
+  if vm.rs_mode == 0 && prog.uses_getline == 0 && vm.in_pos == 0
+    ip = vm.in_ptr
+    il = vm.in_len
+    nrules = vec_len prog.rules_pat
+    rp_v:vec = prog.rules_pat
+    rp2_v:vec = prog.rules_pat2
+    ra_v:vec = prog.rules_act
+    ir_v:vec = vm.rule_in_range
+
+    for_lines lp ll in ip il
+      vm.nr += 1
+      vm.fnr += 1
+      vm.line_ptr = lp
+      vm.line_len = ll
+      vm.fields_dirty = 1
+      bytes_clear vm.str_tmp
+
+      for ri 0 nrules
+        pat1 = rp_v[ri]
+        pat2 = rp2_v[ri]
+        hit = 0
+        if pat2 < 0
+          hit = eval_pat_hit vm prog pat1
+        else
+          if ir_v[ri] == 0
+            if (eval_pat_hit vm prog pat1) != 0
+              hit = 1
+              if (eval_pat_hit vm prog pat2) == 0
+                ir_v[ri] = 1
+              end
+            end
+          else
+            hit = 1
+            if (eval_pat_hit vm prog pat2) != 0
+              ir_v[ri] = 0
+            end
+          end
+        end
+        if hit != 0
+          exec_stmt vm prog ra_v[ri]
+          if vm.flow == 3
+            vm.flow = 0
+            break
+          elif vm.flow == 6
+            vm.flow = 0
+            vm.in_active = 0
+            return
+          elif vm.flow == 4
+            return
+          end
+        end
+      end
+      if vm.flow == 4
+        return
+      end
+    end
+    vm.in_active = 0
+    return
+  end
+
+  # General record loop (supports custom RS, RS="" paragraph mode, and getline advancing in_pos!)
+  while vm.in_active != 0
+    np = vm_read_rec_from_buf vm vm.in_ptr vm.in_len vm.in_pos
+    if np < 0
+      vm.in_active = 0
+      break
+    end
+    vm.in_pos = np
+    vm.nr += 1
+    vm.fnr += 1
+    vm.line_ptr = vm.rv_ptr
+    vm.line_len = vm.rv_len
+    vm.fields_dirty = 1
+    bytes_clear vm.str_tmp
+    rc = vm_run_rules_for_rec vm prog
+    if rc == 4
+      return
+    elif rc == 6
+      vm.in_active = 0
       return
     end
   end

@@ -794,6 +794,8 @@ pub struct Module {
     pub txs: Vec<TxDef>,
     pub invs: Vec<InvDef>,
     pub ios: Vec<IoDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<IoDef>,
 }
 
 impl Module {
@@ -868,6 +870,15 @@ impl Module {
             }
             self.ios.push(io);
         }
+        for t in other.tests {
+            if self.tests.iter().any(|x| x.name == t.name) {
+                return Err(format!(
+                    "duplicate `test` definition `{}` across files",
+                    t.name
+                ));
+            }
+            self.tests.push(t);
+        }
         Ok(())
     }
 
@@ -931,6 +942,13 @@ impl Module {
                 out.ios.push(io);
             }
         }
+        for t in patch.tests {
+            if let Some(existing) = out.tests.iter_mut().find(|x| x.name == t.name) {
+                *existing = t;
+            } else {
+                out.tests.push(t);
+            }
+        }
         out.finalize()?;
         Ok(out)
     }
@@ -953,7 +971,7 @@ impl Module {
             .iter()
             .map(|s| (s.name.clone(), s.clone()))
             .collect();
-        for io in &mut self.ios {
+        for io in self.ios.iter_mut().chain(self.tests.iter_mut()) {
             let mut var_types: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             for (p, ps) in io.params.iter().zip(io.param_structs.iter()) {
@@ -1003,7 +1021,7 @@ impl Module {
             fn_names: &fn_names,
             tx_names: &tx_names,
         };
-        for io in &mut self.ios {
+        for io in self.ios.iter_mut().chain(self.tests.iter_mut()) {
             let mut locals: std::collections::HashSet<String> =
                 io.params.iter().cloned().collect();
             rewrite_io_stmts(&mut io.body, &syms, &mut locals);
@@ -1065,7 +1083,7 @@ impl Module {
                 *col = lookup(table, cname)?;
             }
         }
-        for io in &mut self.ios {
+        for io in self.ios.iter_mut().chain(self.tests.iter_mut()) {
             resolve_io_col_names(&mut io.body, &lookup)?;
         }
         Ok(())

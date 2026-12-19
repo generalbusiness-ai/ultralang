@@ -1,12 +1,13 @@
 # CLI entry point & lifecycle driver for examples/ultraawk (100% pure `ext:0`).
-# Supports: -F<sep> / -F <sep>, -v var=val / -vvar=val, -f file / -ffile, --, stdin, multiple files.
+# Supports: -F<sep> / -F <sep>, -v var=val / -vvar=val, -f file / -ffile, --,
+# interleaved CLI var=val assignments, ARGC/ARGV mutation, stdin, `-`, multiple files.
 
 io awk_err (mp, ml)
   io_write 2 "ultraawk: "
   io_write 2 mp ml
   io_write 2 "\n"
 
-# Unescape POSIX backslash escapes (\n, \t, \r, \\, \") for -F and -v values into `dst`.
+# Unescape POSIX backslash escapes (\n, \t, \r, \\, \", \octal) for -F, -v, and CLI var=val into `dst`.
 io awk_unescape_into (p, l, dst)
   bytes_clear dst
   i = 0
@@ -15,27 +16,42 @@ io awk_unescape_into (p, l, dst)
     if c == '\\' && i + 1 < l
       nx = ptr_read_u8 p (i + 1)
       if nx == 'n'
-        bytes_push_u8 dst 10
+        bytes_push_u8 dst 10; i += 2
       elif nx == 't'
-        bytes_push_u8 dst 9
+        bytes_push_u8 dst 9; i += 2
       elif nx == 'r'
-        bytes_push_u8 dst 13
+        bytes_push_u8 dst 13; i += 2
       elif nx == '\\'
-        bytes_push_u8 dst '\\'
+        bytes_push_u8 dst '\\'; i += 2
       elif nx == '"'
-        bytes_push_u8 dst '"'
+        bytes_push_u8 dst '"'; i += 2
       elif nx == 'a'
-        bytes_push_u8 dst 7
+        bytes_push_u8 dst 7; i += 2
       elif nx == 'b'
-        bytes_push_u8 dst 8
+        bytes_push_u8 dst 8; i += 2
       elif nx == 'f'
-        bytes_push_u8 dst 12
+        bytes_push_u8 dst 12; i += 2
       elif nx == 'v'
-        bytes_push_u8 dst 11
+        bytes_push_u8 dst 11; i += 2
+      elif nx >= '0' && nx <= '7'
+        val = nx - '0'
+        i += 2
+        if i < l
+          d1 = ptr_read_u8 p i
+          if d1 >= '0' && d1 <= '7'
+            val = val * 8 + (d1 - '0'); i += 1
+            if i < l
+              d2 = ptr_read_u8 p i
+              if d2 >= '0' && d2 <= '7'
+                val = val * 8 + (d2 - '0'); i += 1
+              end
+            end
+          end
+        end
+        bytes_push_u8 dst (val & 255)
       else
-        bytes_push_u8 dst nx
+        bytes_push_u8 dst nx; i += 2
       end
-      i += 2
     else
       bytes_push_u8 dst c
       i += 1
@@ -108,7 +124,6 @@ io main ()
         continue
       end
     end
-    # First non-option argument is the program text if no -f was given
     if has_prog == 0 && (vec_len f_args_p) == 0
       prog_inline_p = ap
       prog_inline_l = al
@@ -125,7 +140,7 @@ io main ()
 
   if has_prog == 0 && (vec_len f_args_p) == 0
     awk_err "usage: ultraawk [-F fs] [-v var=val] [-f progfile | 'prog'] [file ...]" 70
-    RECORD_ERR; FINISH; exit 2
+    RECORD_ERR; FINISH; exit 1
   end
 
   # Assemble full program source (either inline or concatenated -f files)
@@ -173,8 +188,29 @@ io main ()
     vec_push v_val_l (vl - eq - 1)
   end
 
+  # Pre-intern any CLI `var=val` assignments in file list too!
+  nfiles = vec_len files_p
+  for fi 0 nfiles
+    eq = awk_find_cli_assign files_p[fi] files_l[fi]
+    if eq > 0
+      prog_intern_var prog files_p[fi] eq
+    end
+  end
+
   vm = alloc AwkVm
   vm_init vm prog
+
+  # Populate ARGC & ARGV[0..nfiles]
+  vm.argc_val = 1 + nfiles
+  vm.rv_tag = 2; vm.rv_num = 0; vm.rv_ptr = "awk"; vm.rv_len = 3; vm.rv_in_tmp = 0
+  vm_arr_set_from_rv vm 0 "0" 1
+  kbuf = bytes_new 16
+  for fi 0 nfiles
+    bytes_clear kbuf
+    bytes_push_i64 kbuf (fi + 1)
+    vm_set_rv_numstr vm files_p[fi] files_l[fi] 0
+    vm_arr_set_from_rv vm 0 (bytes_ptr kbuf) (bytes_len kbuf)
+  end
 
   # Apply -F option
   unesc = bytes_new 64
@@ -198,39 +234,22 @@ io main ()
     if vm.flow == 4; break; end
   end
 
-  # Phase 2: Execute main rules across stdin / input files (unless `exit` or BEGIN-only)
+  # Phase 2: Execute main rules across ARGV / stdin (unless `exit` or BEGIN-only)
   if vm.flow == 0 && prog.has_main_or_end != 0
     ENTER_EXEC
-    nfiles = vec_len files_p
-    if nfiles == 0
-      bytes_clear vm.fn_b
-      vm.fnr = 0
-      in_b = io_read_all 0
-      if in_b == 0
-        awk_err "cannot read stdin" 17
-        RECORD_ERR; FINISH; exit 1
+    # If BEGIN already opened an input stream via `getline`, finish its remaining records first!
+    if vm.in_active != 0
+      vm_exec_active_input vm prog
+    end
+    while vm.flow == 0
+      rc = vm_open_next_input vm prog
+      if rc < 0
+        RECORD_ERR; FINISH; exit 2
+      elif rc == 0
+        break
       end
-      vm_exec_input vm prog (bytes_ptr in_b) (bytes_len in_b)
-    else
-      for fi 0 nfiles
-        fp = files_p[fi]
-        fl = files_l[fi]
-        bytes_clear vm.fn_b
-        if fl > 0; bytes_push vm.fn_b fp fl; end
-        vm.fnr = 0
-        in_b = 0
-        if (str_eq fp fl "-") != 0
-          in_b = io_read_all 0
-        else
-          in_b = file_read fp fl
-        end
-        if in_b == 0
-          awk_err "cannot open input file" 22
-          RECORD_ERR; FINISH; exit 1
-        end
-        vm_exec_input vm prog (bytes_ptr in_b) (bytes_len in_b)
-        if vm.flow == 4; break; end
-      end
+      vm_exec_active_input vm prog
+      if vm.flow == 4; break; end
     end
   end
 
@@ -249,5 +268,6 @@ io main ()
   end
 
   vm_flush vm
+  vm_flush_all_pipes vm
   FINISH
   exit (vm.exit_code & 255)

@@ -15,6 +15,8 @@ pub enum CheckError {
     DuplicateExt(String),
     #[error("duplicate io block `{0}`")]
     DuplicateIo(String),
+    #[error("duplicate test `{0}`")]
+    DuplicateTest(String),
     #[error("in fn `{func}` line @{slot}: {msg}")]
     FnError {
         func: String,
@@ -157,6 +159,19 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
         }
     }
 
+    let mut test_names: HashSet<String> = HashSet::new();
+    for t in &module.tests {
+        if !test_names.insert(t.name.clone()) {
+            return Err(CheckError::DuplicateTest(t.name.clone()));
+        }
+        if !t.params.is_empty() {
+            return Err(CheckError::IoError {
+                io: format!("test {}", t.name),
+                msg: "`test` blocks cannot take parameters".into(),
+            });
+        }
+    }
+
     let tx_sigs: HashMap<String, usize> = module
         .txs
         .iter()
@@ -184,6 +199,26 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
             &fn_sigs,
             &tx_sigs,
             &io_sigs,
+            &test_names,
+            &const_sigs,
+            &bound_vars,
+            0,
+        )?;
+    }
+
+    for t in &module.tests {
+        let mut bound_vars: HashSet<String> = HashSet::new();
+        collect_io_bound_vars(&t.body, &mut bound_vars);
+        check_io_stmts(
+            &format!("test {}", t.name),
+            &t.body,
+            module.state.as_ref(),
+            &ext_sigs,
+            &ext_by_symbol,
+            &fn_sigs,
+            &tx_sigs,
+            &io_sigs,
+            &test_names,
             &const_sigs,
             &bound_vars,
             0,
@@ -440,6 +475,7 @@ fn check_io_stmts(
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
     tx_sigs: &HashMap<String, usize>,
     io_sigs: &HashMap<String, usize>,
+    test_names: &HashSet<String>,
     const_sigs: &HashMap<String, (usize, Interval)>,
     bound_vars: &std::collections::HashSet<String>,
     loop_depth: usize,
@@ -454,6 +490,14 @@ fn check_io_stmts(
             | IoStmt::Set { expr, .. }
             | IoStmt::Expr(expr)
             | IoStmt::Return { expr: Some(expr) } => {
+                if let IoExpr::Val(ultra_ir::IoArg::Var(name)) = expr
+                    && !bound_vars.contains(name)
+                    && test_names.contains(name)
+                {
+                    return Err(err(format!(
+                        "cannot call `test` `{name}` as a function (tests are top-level entrypoints only)"
+                    )));
+                }
                 check_io_expr(
                     expr,
                     state,
@@ -462,6 +506,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    test_names,
                     const_sigs,
                 )
                 .map_err(err)?;
@@ -578,6 +623,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    test_names,
                     const_sigs,
                     bound_vars,
                     loop_depth,
@@ -591,6 +637,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    test_names,
                     const_sigs,
                     bound_vars,
                     loop_depth,
@@ -607,6 +654,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    test_names,
                     const_sigs,
                     bound_vars,
                     loop_depth + 1,
@@ -626,6 +674,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    test_names,
                     const_sigs,
                     bound_vars,
                     loop_depth + 1,
@@ -643,6 +692,7 @@ fn check_io_stmts(
                     fn_sigs,
                     tx_sigs,
                     io_sigs,
+                    test_names,
                     const_sigs,
                     bound_vars,
                     loop_depth + 1,
@@ -662,6 +712,7 @@ fn check_io_expr(
     fn_sigs: &HashMap<String, (&[Ty], &Ty)>,
     tx_sigs: &HashMap<String, usize>,
     io_sigs: &HashMap<String, usize>,
+    test_names: &HashSet<String>,
     const_sigs: &HashMap<String, (usize, Interval)>,
 ) -> Result<(), String> {
     match expr {
@@ -669,6 +720,8 @@ fn check_io_expr(
             let expected = ext_sigs.get(name).ok_or_else(|| {
                 if let Some(alias) = ext_by_symbol.get(name) {
                     format!("unknown extern `{name}` (hint: declared under alias `{alias}`)")
+                } else if test_names.contains(name) {
+                    format!("cannot call `test` `{name}` as a function (tests are top-level entrypoints only)")
                 } else if io_sigs.contains_key(name) {
                     format!("unknown extern `{name}` (hint: `{name}` is an `io` routine — use `io_call {name} ...`)")
                 } else if fn_sigs.contains_key(name) {
@@ -755,7 +808,11 @@ fn check_io_expr(
         }
         IoExpr::IoCall { func, args } => {
             let expected = io_sigs.get(func).ok_or_else(|| {
-                if fn_sigs.contains_key(func) {
+                if test_names.contains(func) {
+                    format!(
+                        "cannot call `test` `{func}` as an `io` routine (tests are top-level entrypoints only)"
+                    )
+                } else if fn_sigs.contains_key(func) {
                     format!(
                         "unknown io `{func}` (hint: `{func}` is a pure `fn` — use `call {func} ...`)"
                     )
@@ -1876,5 +1933,85 @@ io main ()
   return d
 "#;
         check_module(parse_module(ok).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v049_typecheck_catches_broken_test_blocks() {
+        // 1. Valid test block calling fn, tx, and io passes typecheck.
+        let valid = r#"
+state S
+reg n 0..100 0
+
+fn add1 (x:i64) -> i64
+  add x 1
+end
+
+tx INC (d:1..5)
+  cur = reg_get n
+  nxt = min (add cur d) 100
+  reg_set n nxt
+end
+
+io helper (x)
+  return x * 2
+end
+
+test all_good
+  step INC 3
+  assert_eq (reg_get n) 3
+  assert_eq (add1 4) 5
+  assert_eq (helper 6) 12
+  assert_ne (reg_get n) 0
+  assert (1 == 1)
+end
+"#;
+        check_module(parse_module(valid).unwrap()).unwrap();
+
+        // 2. Undefined function call inside `test` is rejected.
+        let bad_undef = r#"
+test broken_undef
+  x = nope 1 2
+  assert_eq x 3
+end
+"#;
+        let err = check_module(parse_module(bad_undef).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("nope"), "{err}");
+
+        // 3. Wrong arity inside `test` is rejected.
+        let bad_arity = r#"
+fn add2 (a:i64, b:i64) -> i64
+  add a b
+end
+
+test broken_arity
+  assert_eq (add2 1) 1
+end
+"#;
+        let err = check_module(parse_module(bad_arity).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("expects 2 arg(s), got 1"), "{err}");
+
+        // 4. Bad `tx` call inside `test` is rejected.
+        let bad_tx = r#"
+state S
+reg n 0..10 0
+
+test broken_tx
+  step NO_SUCH_TX 1
+end
+"#;
+        let err = check_module(parse_module(bad_tx).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("NO_SUCH_TX"), "{err}");
+
+        // 5. Calling a `test` name as an `io` function is rejected cleanly (via `io_call`, bare 0-arg, or args).
+        for call_stmt in ["io_call my_test", "my_test", "my_test 1"] {
+            let src = format!(
+                "test my_test\n  assert 1\nend\n\nio main ()\n  {call_stmt}\nend\n"
+            );
+            let err = check_module(parse_module(&src).unwrap()).unwrap_err();
+            assert!(
+                err.to_string().contains("cannot call `test` `my_test`"),
+                "for `{call_stmt}` got: {err}"
+            );
+        }
     }
 }
