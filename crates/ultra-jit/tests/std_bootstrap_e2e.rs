@@ -1,0 +1,764 @@
+use std::fmt::Write as _;
+use std::process::Command;
+use ultra_jit::aot::build_aot_executable;
+
+#[test]
+fn std_blake3_bit_for_bit_parity() {
+    let pid = std::process::id();
+    let lens = [
+        0usize, 1, 3, 63, 64, 65, 128, 1023, 1024, 1025, 2048, 2049, 4096, 10000,
+    ];
+    let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
+    let mut src = String::from(
+        "use std/blake3\n\
+         io main ()\n\
+           out = bytes_new 1024\n\
+           he = blake3_hex 0 0\n\
+           bytes_push out (bytes_ptr he) (bytes_len he)\n\
+           bytes_push_u8 out 10\n\
+           buf = bytes_new 10016\n",
+    );
+    // Prefix matches ContentHash::hash_bytes("mod", &data[..n]): [IR_VERSION LE (2B), "mod", 0].
+    let _ = writeln!(src, "  bytes_push_u8 buf {}", ir_ver[0]);
+    let _ = writeln!(src, "  bytes_push_u8 buf {}", ir_ver[1]);
+    src.push_str("  bytes_push buf \"mod\"\n");
+    src.push_str("  bytes_push_u8 buf 0\n");
+    src.push_str("  for i in 0..10000\n");
+    src.push_str("    bytes_push_u8 buf (((i * 251) + 17) & 255)\n");
+    src.push_str("  end\n");
+    src.push_str("  p = bytes_ptr buf\n");
+    for &n in &lens {
+        let total = 6 + n;
+        let _ = writeln!(src, "  h = blake3_hex p {total}");
+        src.push_str("  bytes_push out (bytes_ptr h) (bytes_len h)\n");
+        src.push_str("  bytes_push_u8 out 10\n");
+    }
+    src.push_str("  io_write 1 (bytes_ptr out) (bytes_len out)\n  0\n");
+
+    let module = ultra_ir::parse_module(&src).expect("parse std/blake3 test");
+    let checked = ultra_check::check_module(module).expect("check std/blake3 test");
+    let tmp = std::env::temp_dir().join(format!("ultra_std_blake3_{pid}"));
+    build_aot_executable(&checked, &[], &tmp).expect("build std/blake3 AOT");
+    let output = Command::new(&tmp).output().expect("run std/blake3 AOT");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        output.status.success(),
+        "std/blake3 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let data: Vec<u8> = (0..10000usize)
+        .map(|i| ((i * 251 + 17) & 255) as u8)
+        .collect();
+    let got = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let lines: Vec<&str> = got.lines().collect();
+    assert_eq!(lines.len(), lens.len() + 1);
+    assert_eq!(
+        lines[0],
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "std/blake3 empty-input official test vector mismatch"
+    );
+    for (&n, &got_hex) in lens.iter().zip(lines[1..].iter()) {
+        let exp_hex = ultra_ir::ContentHash::hash_bytes("mod", &data[..n]).full_hex();
+        assert_eq!(got_hex, exp_hex, "std/blake3 mismatch at payload length {n}");
+    }
+}
+
+#[test]
+fn std_arm64_encodings_exact() {
+    let pid = std::process::id();
+    let src = r#"
+use std/arm64
+
+io main ()
+  code = bytes_new 128
+  arm64_prologue code 16
+  arm64_add code 0 0 1
+  arm64_sub code 0 0 2
+  arm64_mul code 0 0 3
+  arm64_cmp code 0 1
+  arm64_cset code 0 11
+  arm64_mov_imm64 code 9 42
+  arm64_mov_imm64 code 10 -1
+  arm64_cbz code 0 8
+  arm64_b code -4
+  arm64_epilogue code 16
+  io_write 1 (bytes_ptr code) (bytes_len code)
+  0
+end
+"#;
+    let module = ultra_ir::parse_module(src).expect("parse std/arm64 test");
+    let checked = ultra_check::check_module(module).expect("check std/arm64 test");
+    let tmp = std::env::temp_dir().join(format!("ultra_std_arm64_{pid}"));
+    build_aot_executable(&checked, &[], &tmp).expect("build std/arm64 AOT");
+    let output = Command::new(&tmp).output().expect("run std/arm64 AOT");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        output.status.success(),
+        "std/arm64 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let expected: &[u32] = &[
+        0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+        0x9100_03FD, // mov x29, sp (add x29, sp, #0)
+        0xD100_43FF, // sub sp, sp, #16
+        0x8B01_0000, // add x0, x0, x1
+        0xCB02_0000, // sub x0, x0, x2
+        0x9B03_7C00, // mul x0, x0, x3
+        0xEB01_001F, // cmp x0, x1
+        0x9A9F_A7E0, // cset x0, lt (csinc x0, xzr, xzr, ge=10)
+        0xD280_0549, // movz x9, #42
+        0x9280_000A, // movn x10, #0 (-1)
+        0xB400_0040, // cbz x0, #+8
+        0x17FF_FFFF, // b #-4
+        0x9100_43FF, // add sp, sp, #16
+        0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+        0xD65F_03C0, // ret
+    ];
+    assert_eq!(output.stdout.len(), expected.len() * 4);
+    for (i, &exp) in expected.iter().enumerate() {
+        let got = u32::from_le_bytes(output.stdout[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(
+            got, exp,
+            "ARM64 insn {i} mismatch: got 0x{got:08X} vs exp 0x{exp:08X}"
+        );
+    }
+}
+
+#[test]
+fn std_ultra_self_hosted_compiler_vm_swap_arm64_and_aot_build() {
+    let pid = std::process::id();
+    let child_exe = std::env::temp_dir().join(format!("ultra_std_self_built_child_{pid}"));
+    let child_exe_s = child_exe.to_str().expect("utf8 tmp path");
+
+    let src = format!(
+        r#"
+use std/ultra
+
+io main ()
+  fail = 0
+  u:UltraEnv = ultra_new
+
+  # 1. Compile multi-function module with state/reg, recursion, loops, bitwise compound ops, inline if.
+  s1 = bytes_new 1024
+  bytes_push s1 "state Counter\nreg cnt 0..10000 5\n\nfn fib (n:i64) -> i64\n  if n <= 1\n    return n\n  end\n  return (fib (n - 1)) + (fib (n - 2))\nend\n\nio gcd (a, b)\n  while b != 0\n    t = a % b\n    a = b\n    b = t\n  end\n  return a\nend\n\nio bitops (x)\n  x |= 15\n  x &= 255\n  x ^= 5\n  x <<= 2\n  x >>= 1\n  return x\nend\n\nio sum_even (n)\n  s = 0\n  for i in 0..n\n    if (i & 1) != 0\n      continue\n    end\n    if i > 10\n      break\n    end\n    s += i\n  end\n  return s\nend\n\nio inc ()\n  cnt += 1\n  return cnt\nend\n"
+  if (ultra_compile u (bytes_ptr s1) (bytes_len s1)) != 1; fail = 1; end
+  if (ultra_epoch u) != 1; fail = 2; end
+  if (ultra_fn_count u) != 5; fail = 3; end
+
+  # 2. Execute compiled functions in-process in the pure-Ultra VM!
+  if (ultra_call1 u "fib" 3 15) != 610; fail = 4; end
+  if (ultra_call2 u "gcd" 3 1071 462) != 21; fail = 5; end
+  if (ultra_call1 u "bitops" 6 16) != (((((16 | 15) & 255) ^ 5) << 2) >> 1); fail = 6; end
+  if (ultra_call1 u "sum_even" 8 100) != 30; fail = 7; end
+  if (ultra_call0 u "inc" 3) != 6; fail = 8; end
+  if (ultra_call0 u "inc" 3) != 7; fail = 9; end
+
+  # 3. Live hot-swap: change `inc()` to `+10` while PRESERVING live `cnt == 7`!
+  s2 = bytes_new 256
+  bytes_push s2 "state Counter\nreg cnt 0..10000 5\nio inc ()\n  cnt += 10\n  return cnt\nend\n"
+  if (ultra_swap u (bytes_ptr s2) (bytes_len s2)) != 1; fail = 10; end
+  if (ultra_epoch u) != 2; fail = 11; end
+  if (ultra_call0 u "inc" 3) != 17; fail = 12; end
+
+  # 4. Reject broken swaps (static div-by-zero, undefined var) without touching live epoch!
+  bad1 = bytes_new 128
+  bytes_push bad1 "io bad (x)\n  return x / 0\nend\n"
+  if (ultra_swap u (bytes_ptr bad1) (bytes_len bad1)) != 0; fail = 13; end
+  if (ultra_err_len u) == 0; fail = 14; end
+  bad2 = bytes_new 128
+  bytes_push bad2 "io bad ()\n  return nope\nend\n"
+  if (ultra_swap u (bytes_ptr bad2) (bytes_len bad2)) != 0; fail = 15; end
+  if (ultra_epoch u) != 2; fail = 16; end
+
+  # 5. Live rollback: revert `inc()` back to `+1` while STILL preserving `cnt == 17`!
+  if (ultra_rollback u) != 1; fail = 17; end
+  if (ultra_call0 u "inc" 3) != 18; fail = 18; end
+
+  # 6. Verify canonical BLAKE3 hash identity (desugared `x += 1` == `x = x + 1` via std/blake3).
+  ua:UltraEnv = ultra_new
+  ub:UltraEnv = ultra_new
+  sa = bytes_new 128
+  bytes_push sa "io f (x)\n  x += 1\n  return x\nend\n"
+  sb = bytes_new 128
+  bytes_push sb "io f (x)\n  x = x + 1\n  return x\nend\n"
+  if (ultra_compile ua (bytes_ptr sa) (bytes_len sa)) != 1; fail = 19; end
+  if (ultra_compile ub (bytes_ptr sb) (bytes_len sb)) != 1; fail = 20; end
+  ha:bytes = ultra_hash ua
+  hb:bytes = ultra_hash ub
+  if (bytes_len ha) != 64; fail = 21; end
+  if (mem_eq (bytes_ptr ha) (bytes_ptr hb) 64) != 1; fail = 22; end
+
+  # 7. Verify direct ARM64 machine-code emission via std/arm64 (valid STP prologue & RET epilogue).
+  mc:bytes = ultra_emit_arm64 u 1
+  mcl = bytes_len mc
+  if mcl < 16 || (mcl & 3) != 0; fail = 23; end
+  mp = bytes_ptr mc
+  first_w = (ptr_read_u8 mp 0) | ((ptr_read_u8 mp 1) << 8) | ((ptr_read_u8 mp 2) << 16) | ((ptr_read_u8 mp 3) << 24)
+  last_w = (ptr_read_u8 mp (mcl - 4)) | ((ptr_read_u8 mp (mcl - 3)) << 8) | ((ptr_read_u8 mp (mcl - 2)) << 16) | ((ptr_read_u8 mp (mcl - 1)) << 24)
+  if first_w != 0xA9BF7BFD; fail = 24; end
+  if last_w != 0xD65F03C0; fail = 25; end
+
+  # 8. Self-hosted native AOT build: compile a new UltraLang program into a real Mach-O binary!
+  uc:UltraEnv = ultra_new
+  sc = bytes_new 512
+  bytes_push sc "fn fact (n:i64) -> i64\n  if n <= 1\n    return 1\n  end\n  return n * (fact (n - 1))\nend\nio main ()\n  print_i64 (fact 10)\n  return 0\nend\n"
+  if (ultra_compile uc (bytes_ptr sc) (bytes_len sc)) != 1; fail = 26; end
+  ep = bytes_new 256
+  bytes_push ep "{child_exe_s}"
+  if (ultra_build_exe uc (bytes_ptr ep) (bytes_len ep)) != 1; fail = 27; end
+
+  exit fail
+end
+"#
+    );
+
+    let module = ultra_ir::parse_module(&src).expect("parse std/ultra test");
+    let checked = ultra_check::check_module(module).expect("check std/ultra test");
+    let tmp = std::env::temp_dir().join(format!("ultra_std_ultra_{pid}"));
+    build_aot_executable(&checked, &[], &tmp).expect("build std/ultra AOT");
+    let output = Command::new(&tmp).output().expect("run std/ultra AOT");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        output.status.success(),
+        "std/ultra self-hosted compiler test failed with exit {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Execute the native binary that was compiled BY `std/ultra` inside the running UltraLang process!
+    let child_out = Command::new(&child_exe)
+        .output()
+        .expect("run native binary compiled by std/ultra");
+    let _ = std::fs::remove_file(&child_exe);
+    assert!(
+        child_out.status.success(),
+        "self-compiled child binary failed: {}",
+        String::from_utf8_lossy(&child_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&child_out.stdout), "3628800\n");
+}
+
+/// Runs the compiled `std/ultra.ultra` compiler (as a real standalone UltraLang program!)
+/// to compile `target_src` into a standalone native executable at `out_exe`.
+fn self_compile_with_std_ultra(target_src: &str, tag: &str) -> std::path::PathBuf {
+    let pid = std::process::id();
+    let driver_exe = std::env::temp_dir().join(format!("ultra_stage2_driver_{tag}_{pid}"));
+    let src_file = std::env::temp_dir().join(format!("ultra_stage2_src_{tag}_{pid}.ultra"));
+    let out_exe = std::env::temp_dir().join(format!("ultra_stage2_out_{tag}_{pid}"));
+
+    std::fs::write(&src_file, target_src).expect("write stage2 target source");
+
+    let driver_src = r#"
+use std/ultra
+
+io main ()
+  argc = arg_count
+  if argc < 2
+    io_write 2 "usage: driver <src.ultra> <out_exe>\n"
+    exit 2
+  end
+  src = file_read (arg_ptr 0) (arg_len 0)
+  if src == 0 || (bytes_len src) == 0
+    io_write 2 "failed to read source file\n"
+    exit 3
+  end
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr src) (bytes_len src)) != 1
+    io_write 2 "ultra_compile error: "
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    exit 4
+  end
+  if (ultra_build_exe u (arg_ptr 1) (arg_len 1)) != 1
+    io_write 2 "ultra_build_exe failed\n"
+    exit 5
+  end
+  return 0
+end
+"#;
+
+    let module = ultra_ir::parse_module(driver_src).expect("parse stage2 driver");
+    let checked = ultra_check::check_module(module).expect("check stage2 driver");
+    build_aot_executable(&checked, &[], &driver_exe).expect("build stage2 driver AOT");
+
+    let run = Command::new(&driver_exe)
+        .arg(&src_file)
+        .arg(&out_exe)
+        .output()
+        .expect("run stage2 driver");
+    let _ = std::fs::remove_file(&driver_exe);
+    let _ = std::fs::remove_file(&src_file);
+    assert!(
+        run.status.success(),
+        "std/ultra failed to compile `{tag}` (exit {:?}):\nstderr: {}\nstdout: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr),
+        String::from_utf8_lossy(&run.stdout),
+    );
+    out_exe
+}
+
+#[test]
+fn stage2_self_compiled_std_blake3_exact_test_vectors() {
+    let blake3_src = include_str!("../../../std/blake3.ultra");
+    let ir_ver = ultra_ir::IR_VERSION.to_le_bytes();
+    let lens = [0usize, 1025, 5000];
+
+    let mut full_src = String::with_capacity(blake3_src.len() + 2048);
+    full_src.push_str(blake3_src);
+    full_src.push_str("\nuse std/blake3\n\nio main ()\n");
+    full_src.push_str("  out = bytes_new 1024\n");
+    // 1. Official empty-input test vector: ""
+    full_src.push_str("  h0 = blake3_hex 0 0\n");
+    full_src.push_str("  bytes_push out (bytes_ptr h0) (bytes_len h0)\n");
+    full_src.push_str("  bytes_push_u8 out 10\n");
+    // 2. Official "abc" test vector via blake3_bytes_hex
+    full_src.push_str("  abc = bytes_new 8\n");
+    full_src.push_str("  bytes_push abc \"abc\"\n");
+    full_src.push_str("  h1 = blake3_bytes_hex abc\n");
+    full_src.push_str("  bytes_push out (bytes_ptr h1) (bytes_len h1)\n");
+    full_src.push_str("  bytes_push_u8 out 10\n");
+    // 3. ContentHash-framed payloads: 0B, 1025B (multi-chunk), 5000B (Merkle tree)
+    full_src.push_str("  buf = bytes_new 5016\n");
+    let _ = writeln!(full_src, "  bytes_push_u8 buf {}", ir_ver[0]);
+    let _ = writeln!(full_src, "  bytes_push_u8 buf {}", ir_ver[1]);
+    full_src.push_str("  bytes_push buf \"mod\"\n");
+    full_src.push_str("  bytes_push_u8 buf 0\n");
+    full_src.push_str("  for i in 0..5000\n");
+    full_src.push_str("    bytes_push_u8 buf (((i * 251) + 17) & 255)\n");
+    full_src.push_str("  end\n");
+    full_src.push_str("  p = bytes_ptr buf\n");
+    for &n in &lens {
+        let total = 6 + n;
+        let _ = writeln!(full_src, "  hn = blake3_hex p {total}");
+        full_src.push_str("  bytes_push out (bytes_ptr hn) (bytes_len hn)\n");
+        full_src.push_str("  bytes_push_u8 out 10\n");
+    }
+    full_src.push_str("  io_write 1 (bytes_ptr out) (bytes_len out)\n");
+    full_src.push_str("  return 0\nend\n");
+
+    let child_exe = self_compile_with_std_ultra(&full_src, "blake3");
+    let child_out = Command::new(&child_exe)
+        .output()
+        .expect("run self-compiled std/blake3 native binary");
+    let _ = std::fs::remove_file(&child_exe);
+    assert!(
+        child_out.status.success(),
+        "self-compiled std/blake3 binary failed: {}",
+        String::from_utf8_lossy(&child_out.stderr)
+    );
+
+    let got = String::from_utf8(child_out.stdout).expect("utf8 stdout");
+    let lines: Vec<&str> = got.lines().collect();
+    assert_eq!(lines.len(), 2 + lens.len(), "unexpected output:\n{got}");
+    assert_eq!(
+        lines[0],
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "self-compiled std/blake3 empty vector mismatch"
+    );
+    assert_eq!(
+        lines[1],
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+        "self-compiled std/blake3 'abc' vector mismatch"
+    );
+    let data: Vec<u8> = (0..5000usize)
+        .map(|i| ((i * 251 + 17) & 255) as u8)
+        .collect();
+    for (&n, &got_hex) in lens.iter().zip(lines[2..].iter()) {
+        let exp_hex = ultra_ir::ContentHash::hash_bytes("mod", &data[..n]).full_hex();
+        assert_eq!(
+            got_hex, exp_hex,
+            "self-compiled std/blake3 mismatch at payload length {n}"
+        );
+    }
+}
+
+#[test]
+fn stage2_self_compiled_std_arm64_exact_machine_code() {
+    let pid = std::process::id();
+    let arm64_src = include_str!("../../../std/arm64.ultra");
+    let harness = r#"
+io main ()
+  code = bytes_new 256
+  arm64_prologue code 16
+  arm64_add code 0 0 1
+  arm64_sub code 0 0 2
+  arm64_mul code 0 0 3
+  arm64_sdiv code 0 0 4
+  arm64_msub code 0 0 4 5
+  arm64_cmp code 0 1
+  arm64_cset code 0 11
+  arm64_csel code 0 1 2 12
+  arm64_mov_imm64 code 9 42
+  arm64_mov_imm64 code 10 -1
+  arm64_mov_imm64 code 11 0x123456789ABC
+  patch_at = bytes_len code
+  arm64_cbz code 0 0
+  arm64_b code -4
+  arm64_patch_u32 code patch_at (0xB4000000 | (((8 >> 2) & 0x7FFFF) << 5) | 0)
+  arm64_epilogue code 16
+  io_write 1 (bytes_ptr code) (bytes_len code)
+  return 0
+end
+"#;
+
+    // 1. Reference output from host Cranelift AOT
+    let host_src = format!("use std/arm64\n{harness}");
+    let host_mod = ultra_ir::parse_module(&host_src).expect("parse host arm64 harness");
+    let host_chk = ultra_check::check_module(host_mod).expect("check host arm64 harness");
+    let host_exe = std::env::temp_dir().join(format!("ultra_host_arm64_ref_{pid}"));
+    build_aot_executable(&host_chk, &[], &host_exe).expect("build host arm64 AOT");
+    let host_out = Command::new(&host_exe)
+        .output()
+        .expect("run host arm64 AOT");
+    let _ = std::fs::remove_file(&host_exe);
+    assert!(host_out.status.success());
+
+    // 2. Self-compiled output from `std/ultra.ultra` compiling the real `std/arm64.ultra`!
+    let self_src = format!("{arm64_src}\n{harness}");
+    let self_exe = self_compile_with_std_ultra(&self_src, "arm64");
+    let self_out = Command::new(&self_exe)
+        .output()
+        .expect("run self-compiled std/arm64 native binary");
+    let _ = std::fs::remove_file(&self_exe);
+    assert!(
+        self_out.status.success(),
+        "self-compiled std/arm64 binary failed: {}",
+        String::from_utf8_lossy(&self_out.stderr)
+    );
+
+    // Bit-for-bit identical AArch64 machine code!
+    assert!(!host_out.stdout.is_empty());
+    assert_eq!(host_out.stdout.len() % 4, 0);
+    assert_eq!(
+        self_out.stdout, host_out.stdout,
+        "self-compiled std/arm64 machine code diverged from host Cranelift AOT"
+    );
+}
+
+#[test]
+fn stage2_self_compiled_structs_bytes_vec_map_const_os() {
+    let pid = std::process::id();
+    let tmp_txt = std::env::temp_dir().join(format!("ultra_stage2_rw_{pid}.txt"));
+    let tmp_txt_s = tmp_txt.to_str().expect("utf8 path");
+
+    let prog_src = format!(
+        r#"
+use std/nonexistent_ignored
+
+const WEIGHTS = [10, 20, -5, 0x20, 'A']
+
+struct Counter
+  total: i64
+  tag: i64
+  buf: i64
+end
+
+test ignored_top_level_test
+  x = 1
+  if x == 1
+    assert_eq x 1
+  end
+end
+
+io bump (c:Counter, delta)
+  c.total += delta
+  return c.total
+end
+
+io sum_vec (v:vec)
+  s = 0
+  n = vec_len v
+  for i in 0..n
+    s += v[i]
+  end
+  return s
+end
+
+io mutate_bytes (b:bytes)
+  b[0] = 'U'
+  bytes_set b 1 'L'
+  return (b[0] << 8) | (bytes_get b 1)
+end
+
+io main ()
+  # Const arrays
+  assert_eq (const_len WEIGHTS) 5
+  assert_eq (const_get WEIGHTS 0) 10
+  assert_eq (const_get WEIGHTS 2) -5
+  assert_eq (const_get WEIGHTS 3) 32
+  assert_eq (const_get WEIGHTS 4) 65
+
+  # Structs: alloc & new, field reads/writes/compound assigns
+  c = alloc Counter
+  c.total = 100
+  c.tag = 7
+  c.buf = bytes_new 32
+  assert_eq (bump c 23) 123
+  assert_eq c.total 123
+
+  c2 = new Counter
+  c2.total = 5
+  c2.total += 10
+  assert_eq c2.total 15
+
+  # Bytes + indexed sugar + escapes
+  b = bytes_new 32
+  bytes_push b "xx_ok\n"
+  hdr = mutate_bytes b
+  assert_eq hdr (('U' << 8) | 'L')
+  assert_eq (bytes_len b) 6
+  assert_eq (mem_find_u8 (bytes_ptr b) (bytes_len b) '_') 2
+  assert (str_eq (bytes_ptr b) (bytes_len b) "UL_ok\n")
+
+  # Vec + indexed sugar + sort
+  v = vec_new 8
+  vec_push v 30
+  vec_push v 10
+  vec_push v 20
+  v[1] = 15
+  v[1] += 5
+  assert_eq (vec_get v 1) 20
+  assert_eq (sum_vec v) 70
+  vec_sort v
+  assert_eq v[0] 20
+  assert_eq v[2] 30
+  vec_clear v
+  assert_eq (vec_len v) 0
+
+  # Map (i64 & slice values)
+  m = map_new
+  map_set_i64 m "alpha" 41
+  assert_eq (map_add_i64 m "alpha" 1) 42
+  assert_eq (map_get_i64 m "alpha" -1) 42
+  assert_eq (map_has m "alpha") 1
+  assert_eq (map_del m "alpha") 1
+  assert_eq (map_has m "alpha") 0
+  map_set m "greeting" "hello"
+  gp = map_get_ptr m "greeting"
+  gl = map_get_len m "greeting"
+  assert_eq gl 5
+  assert (str_eq gp gl "hello")
+  map_clear m
+  assert_eq (map_has m "greeting") 0
+
+  # Buf & Ptr reads/writes + mem_set/mem_cmp/parse_i64
+  raw = buf_alloc 64
+  mem_set raw 0x5A 8
+  assert_eq (buf_get_u8 raw 3) 0x5A
+  buf_set_u8 raw 0 0x12
+  buf_set_i32 raw 4 0x12345678
+  buf_set_i64 raw 8 0x1122334455667788
+  assert_eq (buf_get_u8 raw 0) 0x12
+  assert_eq (buf_get_u32 raw 4) 0x12345678
+  assert_eq (buf_get_i64 raw 8) 0x1122334455667788
+  ptr_write_i32 raw 16 -42
+  ptr_write_i64 raw 24 9876543210
+  assert_eq (ptr_read_i32 raw 16) -42
+  assert_eq (ptr_read_i64 raw 24) 9876543210
+  assert_eq (mem_cmp "abc" 3 "abd" 3) -1
+  assert_eq (parse_i64 "-1337" 5) -1337
+
+  # File I/O + for_lines + CLI args
+  assert_eq (file_write "{tmp_txt_s}" "10\n20\n30\n") 0
+  rb = file_read "{tmp_txt_s}"
+  l_sum = 0
+  for_lines lp ll in (bytes_ptr rb) (bytes_len rb)
+    l_sum += parse_i64 lp ll
+  end
+  assert_eq l_sum 60
+  path_remove "{tmp_txt_s}"
+
+  # Emit structured summary including CLI arg 0
+  out = bytes_new 128
+  bytes_push out "ok:"
+  bytes_push_i64 out c.total
+  bytes_push out ":"
+  bytes_push_i64 out l_sum
+  bytes_push out ":"
+  bytes_push_i64 out arg_count
+  if arg_count >= 1
+    bytes_push out ":"
+    bytes_push out (arg_ptr 0) (arg_len 0)
+  end
+  bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  return 0
+end
+"#
+    );
+
+    let self_exe = self_compile_with_std_ultra(&prog_src, "features");
+    let run = Command::new(&self_exe)
+        .arg("bootstrap-b1")
+        .output()
+        .expect("run self-compiled stage2 features binary");
+    let _ = std::fs::remove_file(&self_exe);
+    let _ = std::fs::remove_file(&tmp_txt);
+    assert!(
+        run.status.success(),
+        "self-compiled stage2 features binary failed (exit {:?}): {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "ok:123:60:1:bootstrap-b1\n"
+    );
+}
+
+#[test]
+fn stage2_to_stage3_true_self_hosting_fixed_point() {
+    let pid = std::process::id();
+    let blake3_src = include_str!("../../../std/blake3.ultra");
+    let arm64_src = include_str!("../../../std/arm64.ultra");
+    let ultra_src = include_str!("../../../std/ultra.ultra");
+
+    // Self-contained compiler CLI entry point:
+    //   <compiler> <src.ultra> <out_exe> [out_c] [out_hash]
+    let cli_main = r#"
+io main ()
+  argc = arg_count
+  if argc < 2
+    io_write 2 "usage: ultra_self <src> <out_exe> [out_c] [out_hash]\n"
+    exit 2
+  end
+  src = file_read (arg_ptr 0) (arg_len 0)
+  if src == 0 || (bytes_len src) == 0
+    io_write 2 "failed to read source\n"
+    exit 3
+  end
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr src) (bytes_len src)) != 1
+    io_write 2 "compile error: "
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    exit 4
+  end
+  if argc >= 3
+    csrc = ultra_emit_c u
+    if (file_write (arg_ptr 2) (arg_len 2) (bytes_ptr csrc) (bytes_len csrc)) < 0
+      exit 6
+    end
+  end
+  if argc >= 4
+    hh = ultra_hash u
+    if (file_write (arg_ptr 3) (arg_len 3) (bytes_ptr hh) (bytes_len hh)) < 0
+      exit 7
+    end
+  end
+  if (ultra_build_exe u (arg_ptr 1) (arg_len 1)) != 1
+    io_write 2 "build exe failed\n"
+    exit 5
+  end
+  return 0
+end
+"#;
+
+    let mut compiler_src = String::with_capacity(
+        blake3_src.len() + arm64_src.len() + ultra_src.len() + cli_main.len() + 16,
+    );
+    compiler_src.push_str(blake3_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(arm64_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(ultra_src);
+    compiler_src.push('\n');
+    compiler_src.push_str(cli_main);
+
+    let tmp = std::env::temp_dir();
+    let src_path = tmp.join(format!("ultra_fp_src_{pid}.ultra"));
+    let stage1_exe = tmp.join(format!("ultra_fp_stage1_{pid}"));
+    let stage2_exe = tmp.join(format!("ultra_fp_stage2_{pid}"));
+    let stage3_exe = tmp.join(format!("ultra_fp_stage3_{pid}"));
+    let stage2_c = tmp.join(format!("ultra_fp_stage2_emit_{pid}.c"));
+    let stage3_c = tmp.join(format!("ultra_fp_stage3_emit_{pid}.c"));
+    let stage2_h = tmp.join(format!("ultra_fp_stage2_{pid}.hash"));
+    let stage3_h = tmp.join(format!("ultra_fp_stage3_{pid}.hash"));
+
+    std::fs::write(&src_path, &compiler_src).expect("write self-host source");
+
+    // Stage 1: build compiler via host Rust/Cranelift AOT.
+    let stage1_src = format!("use std/ultra\n{cli_main}");
+    let m1 = ultra_ir::parse_module(&stage1_src).expect("parse stage1");
+    let c1 = ultra_check::check_module(m1).expect("check stage1");
+    build_aot_executable(&c1, &[], &stage1_exe).expect("build stage1 AOT");
+
+    // Stage 1 -> Stage 2: Stage 1 compiles `blake3 + arm64 + ultra + main` into native Stage 2!
+    let r2 = Command::new(&stage1_exe)
+        .args([&src_path, &stage2_exe, &stage2_c, &stage2_h])
+        .output()
+        .expect("run stage1 -> stage2");
+    assert!(
+        r2.status.success(),
+        "stage1 -> stage2 failed (exit {:?}): {}",
+        r2.status.code(),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    // Stage 2 -> Stage 3: Pure self-compiled Stage 2 compiles the exact same compiler source into Stage 3!
+    let r3 = Command::new(&stage2_exe)
+        .args([&src_path, &stage3_exe, &stage3_c, &stage3_h])
+        .output()
+        .expect("run stage2 -> stage3");
+    assert!(
+        r3.status.success(),
+        "stage2 -> stage3 failed (exit {:?}): {}",
+        r3.status.code(),
+        String::from_utf8_lossy(&r3.stderr)
+    );
+
+    // Fixed-point parity: emitted C99 AND canonical BLAKE3 IR hash are bit-for-bit identical!
+    let c2_bytes = std::fs::read(&stage2_c).expect("read stage2.c");
+    let c3_bytes = std::fs::read(&stage3_c).expect("read stage3.c");
+    let h2 = std::fs::read_to_string(&stage2_h).expect("read stage2.hash");
+    let h3 = std::fs::read_to_string(&stage3_h).expect("read stage3.hash");
+    assert_eq!(h2.len(), 64);
+    assert_eq!(h2, h3, "Stage 2 vs Stage 3 canonical BLAKE3 hash mismatch!");
+    assert_eq!(
+        c2_bytes, c3_bytes,
+        "Stage 2 vs Stage 3 emitted C99 fixed-point mismatch!"
+    );
+
+    // Bonus proof: Stage 3 (two generations removed from Rust/Cranelift!) compiles std/blake3 and passes official test vectors!
+    let b3_prog = tmp.join(format!("ultra_fp_s3_b3_{pid}.ultra"));
+    let b3_exe = tmp.join(format!("ultra_fp_s3_b3_{pid}"));
+    let b3_src = format!(
+        "{blake3_src}\nio main ()\n  h = blake3_hex 0 0\n  io_write 1 (bytes_ptr h) (bytes_len h)\n  return 0\nend\n"
+    );
+    std::fs::write(&b3_prog, &b3_src).expect("write stage3 blake3 test");
+    let r_b3 = Command::new(&stage3_exe)
+        .args([&b3_prog, &b3_exe])
+        .output()
+        .expect("stage3 compile blake3");
+    assert!(
+        r_b3.status.success(),
+        "stage3 compiling std/blake3 failed: {}",
+        String::from_utf8_lossy(&r_b3.stderr)
+    );
+    let b3_out = Command::new(&b3_exe)
+        .output()
+        .expect("run stage3-built blake3");
+    assert!(b3_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&b3_out.stdout),
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    );
+
+    for p in [
+        &src_path,
+        &stage1_exe,
+        &stage2_exe,
+        &stage3_exe,
+        &stage2_c,
+        &stage3_c,
+        &stage2_h,
+        &stage3_h,
+        &b3_prog,
+        &b3_exe,
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+}
