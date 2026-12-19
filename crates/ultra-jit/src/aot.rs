@@ -8,8 +8,8 @@
 use crate::{EvalError, emit_cl_bin, emit_cl_un, is_inlinable_scalar};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, GlobalValue, InstBuilder, MemFlagsData, Signature, Value as ClVal,
-    types,
+    AbiParam, Block, FuncRef, GlobalValue, InstBuilder, MemFlagsData, Signature, StackSlotData,
+    StackSlotKind, Value as ClVal, types,
 };
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_codegen::settings::{self, Configurable};
@@ -487,6 +487,24 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
             .map_err(|e| EvalError::Jit(e.to_string()))?;
         str_data_ids.insert(s.clone(), did);
     }
+    let digits200_data_id = if inlined_ios.iter().any(|io| stmts_use_bytes_push_i64(&io.body)) {
+        let mut tbl = Vec::with_capacity(200);
+        for v in 0u8..100 {
+            tbl.push(b'0' + (v / 10));
+            tbl.push(b'0' + (v % 10));
+        }
+        let did = obj
+            .declare_data("__ultra_aot_digits200", Linkage::Local, false, false)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        let mut dd = DataDescription::new();
+        dd.set_align(2);
+        dd.define(tbl.into_boxed_slice());
+        obj.define_data(did, &dd)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        Some(did)
+    } else {
+        None
+    };
 
     // 4. Import C runtime helpers implemented in `rt.c`.
     let mut decl_rt = |name: &str, n_params: usize, has_ret: bool| -> Result<FuncId, EvalError> {
@@ -688,6 +706,7 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
             &tx_ids,
             &const_data_ids,
             &str_data_ids,
+            digits200_data_id,
             escaping_ios.contains(&io.name),
         )?;
     }
@@ -1166,6 +1185,7 @@ fn define_aot_scalar_fn(
                         va,
                         a_lit,
                         a_bnd,
+                        a_bnd.is_some(),
                         vb,
                         b_lit,
                         b_bnd,
@@ -1283,6 +1303,73 @@ fn is_zero_ext32(v: ClVal, upper_bound: Option<u64>, ssa_defs: &HashMap<ClVal, B
     }
 }
 
+fn is_non_neg_val(
+    v: ClVal,
+    lit: Option<i64>,
+    upper_bound: Option<u64>,
+    known_non_neg: bool,
+    ssa_defs: &HashMap<ClVal, BitDef>,
+) -> bool {
+    if known_non_neg || lit.is_some_and(|c| c >= 0) || upper_bound.is_some() {
+        return true;
+    }
+    matches!(
+        ssa_defs.get(&v),
+        Some(
+            BitDef::UshrImm { .. }
+                | BitDef::Ushr32Imm { .. }
+                | BitDef::Mask32 { .. }
+                | BitDef::MaskLowBits { .. }
+                | BitDef::Shl32Imm { .. }
+                | BitDef::ZeroExt32
+        )
+    )
+}
+
+/// Exact 63-bit-safe Granlund-Montgomery unsigned magic multiplier `(m, sh)` such that for EVERY
+/// `x` in `0..=i64::MAX` (`0 <= x < 2^63`), `((x as u128 * m as u128) >> (64 + sh)) == x / d`.
+/// Requires `3 <= d <= i64::MAX as u64` and `!d.is_power_of_two()`.
+///
+/// Proof: Since `x <= N = 2^63 - 1`, for `sh = floor(log2(d))` (`1 <= sh <= 62`),
+/// `2^sh < d < 2^(sh + 1)`:
+/// - `m = ceil(2^(64 + sh) / d) <= ceil(2^(64 + sh) / (2^sh + 1)) <= 2^64 - 1` (never overflows `u64`).
+/// - Error `e = m * d - 2^(64 + sh) <= d - 1 < 2^(sh + 1)`, so
+///   `N * e < 2^63 * 2^(sh + 1) = 2^(64 + sh)`, guaranteeing exact floor division for all `x <= N`
+///   with zero add-and-carry fixup.
+///
+/// When `sh = 0` already satisfies `N * e < 2^64` (e.g. `d = 3`), returns `(ceil(2^64 / d), 0)`
+/// to emit a single `umulhi` with no post-shift.
+fn magic_udiv63(d: u64) -> (u64, u32) {
+    debug_assert!(d >= 3 && d <= i64::MAX as u64 && !d.is_power_of_two());
+    let d128 = d as u128;
+    let max_x = i64::MAX as u128;
+    let two64 = 1u128 << 64;
+    let rem0 = two64 % d128;
+    let e0 = d128 - rem0;
+    if max_x.saturating_mul(e0) < two64 {
+        let m0 = (two64 + e0) / d128;
+        debug_assert!(m0 <= u64::MAX as u128);
+        return (m0 as u64, 0);
+    }
+    let sh = 63 - d.leading_zeros();
+    debug_assert!((1..=62).contains(&sh));
+    let two_p = 1u128 << (64 + sh);
+    let m = two_p.div_ceil(d128);
+    debug_assert!(m <= u64::MAX as u128);
+    (m as u64, sh)
+}
+
+fn emit_magic_udiv63(b: &mut FunctionBuilder, x: ClVal, d: u64) -> ClVal {
+    let (m, sh) = magic_udiv63(d);
+    let mv = b.ins().iconst(types::I64, m as i64);
+    let hi = b.ins().umulhi(x, mv);
+    if sh == 0 {
+        hi
+    } else {
+        b.ins().ushr_imm_u(hi, sh as i64)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_cl_bin_peephole(
     b: &mut FunctionBuilder,
@@ -1290,6 +1377,7 @@ fn emit_cl_bin_peephole(
     va: ClVal,
     a_lit: Option<i64>,
     a_bound: Option<u64>,
+    a_non_neg: bool,
     vb: ClVal,
     b_lit: Option<i64>,
     b_bound: Option<u64>,
@@ -1297,6 +1385,148 @@ fn emit_cl_bin_peephole(
     ssa_defs: &mut HashMap<ClVal, BitDef>,
 ) -> ClVal {
     match op {
+        BinOp::Mul => {
+            if a_lit == Some(0) || b_lit == Some(0) {
+                return b.ins().iconst(types::I64, 0);
+            }
+            if b_lit == Some(1) {
+                return va;
+            }
+            if a_lit == Some(1) {
+                return vb;
+            }
+            if b_lit == Some(-1) {
+                return b.ins().ineg(va);
+            }
+            if a_lit == Some(-1) {
+                return b.ins().ineg(vb);
+            }
+            let pow2_pair = match (a_lit, b_lit) {
+                (None, Some(k)) if k > 1 && (k as u64).is_power_of_two() => Some((va, k as u64)),
+                (Some(k), None) if k > 1 && (k as u64).is_power_of_two() => Some((vb, k as u64)),
+                _ => None,
+            };
+            if let Some((x, k)) = pow2_pair {
+                let s = k.trailing_zeros();
+                let res = b.ins().ishl_imm_u(x, s as i64);
+                ssa_defs.insert(res, BitDef::ShlImm { src: x, sh: s });
+                return res;
+            }
+            b.ins().imul(va, vb)
+        }
+        BinOp::Div | BinOp::Divz => {
+            if let Some(k) = b_lit {
+                if k == 0 {
+                    return b.ins().iconst(types::I64, 0);
+                }
+                if k == 1 {
+                    return va;
+                }
+                if k == -1 {
+                    // Exact even for i64::MIN since i64::MIN.wrapping_neg() == i64::MIN.
+                    return b.ins().ineg(va);
+                }
+                if k > 1 {
+                    let ku = k as u64;
+                    let lhs_non_neg = is_non_neg_val(va, a_lit, a_bound, a_non_neg, ssa_defs);
+                    if lhs_non_neg {
+                        if ku.is_power_of_two() {
+                            let s = ku.trailing_zeros();
+                            let res = b.ins().ushr_imm_u(va, s as i64);
+                            ssa_defs.insert(res, BitDef::UshrImm { src: va, sh: s });
+                            return res;
+                        }
+                        return emit_magic_udiv63(b, va, ku);
+                    }
+                    if ku.is_power_of_two() {
+                        // Branchless truncating signed division by 2^s (`1 <= s <= 62`):
+                        // `((x >> 63) >>> (64 - s)) + x >> s` (exact for all i64 incl. i64::MIN).
+                        let s = ku.trailing_zeros() as i64;
+                        let sign = b.ins().sshr_imm_u(va, 63);
+                        let bias = b.ins().ushr_imm_u(sign, 64 - s);
+                        let adj = b.ins().iadd(va, bias);
+                        return b.ins().sshr_imm_u(adj, s);
+                    }
+                }
+                // `k != 0 && k != -1`: zero and i64::MIN / -1 guards are dead.
+                return b.ins().sdiv(va, vb);
+            }
+            emit_cl_bin(b, op, va, vb)
+        }
+        BinOp::Mod => {
+            if let Some(k) = b_lit {
+                if k == 0 || k == 1 {
+                    return b.ins().iconst(types::I64, 0);
+                }
+                if k > 1 {
+                    let ku = k as u64;
+                    if ku.is_power_of_two() {
+                        // UltraLang `Mod` adjusts negative remainder by `+ k`, so `x % 2^s`
+                        // equals `x & (2^s - 1)` for ALL signed `i64` (including negatives!).
+                        let s = ku.trailing_zeros();
+                        let res = b.ins().band_imm_u(va, k - 1);
+                        if s == 32 {
+                            ssa_defs.insert(res, BitDef::Mask32 { src: va });
+                        } else if s < 32 {
+                            ssa_defs.insert(res, BitDef::MaskLowBits { src: va, bits: s });
+                        }
+                        return res;
+                    }
+                    let lhs_non_neg = is_non_neg_val(va, a_lit, a_bound, a_non_neg, ssa_defs);
+                    if lhs_non_neg {
+                        let q = emit_magic_udiv63(b, va, ku);
+                        let prod = b.ins().imul(q, vb);
+                        let res = b.ins().isub(va, prod);
+                        if ku <= 0x1_0000_0000 {
+                            ssa_defs.insert(res, BitDef::ZeroExt32);
+                        }
+                        return res;
+                    }
+                }
+                if k != -1 {
+                    // `k != 0 && k != -1`: eliminate dead zero guard.
+                    let zero = b.ins().iconst(types::I64, 0);
+                    let r = b.ins().srem(va, vb);
+                    let is_neg = b.ins().icmp(IntCC::SignedLessThan, r, zero);
+                    let adj = b.ins().iadd(r, vb);
+                    return b.ins().select(is_neg, adj, r);
+                }
+            }
+            emit_cl_bin(b, op, va, vb)
+        }
+        BinOp::Rem => {
+            if let Some(k) = b_lit {
+                if k == 0 || k == 1 || k == -1 {
+                    return b.ins().iconst(types::I64, 0);
+                }
+                if k > 1 {
+                    let ku = k as u64;
+                    let lhs_non_neg = is_non_neg_val(va, a_lit, a_bound, a_non_neg, ssa_defs);
+                    if lhs_non_neg {
+                        if ku.is_power_of_two() {
+                            let s = ku.trailing_zeros();
+                            let res = b.ins().band_imm_u(va, k - 1);
+                            if s == 32 {
+                                ssa_defs.insert(res, BitDef::Mask32 { src: va });
+                            } else if s < 32 {
+                                ssa_defs.insert(res, BitDef::MaskLowBits { src: va, bits: s });
+                            }
+                            return res;
+                        }
+                        let q = emit_magic_udiv63(b, va, ku);
+                        let prod = b.ins().imul(q, vb);
+                        let res = b.ins().isub(va, prod);
+                        if ku <= 0x1_0000_0000 {
+                            ssa_defs.insert(res, BitDef::ZeroExt32);
+                        }
+                        return res;
+                    }
+                }
+                // `k != 0 && k != -1`: zero and i64::MIN % -1 guards are dead.
+                return b.ins().srem(va, vb);
+            }
+            emit_cl_bin(b, op, va, vb)
+        }
         BinOp::Shr => {
             if let Some(sh) = b_lit
                 && (1..=63).contains(&sh)
@@ -1867,6 +2097,19 @@ fn bin_upper_bound(
                 None
             }
         }
+        BinOp::Div | BinOp::Divz => {
+            if let (Some(ka), Some(d)) = (a_bound, b_lit) {
+                if d == 0 {
+                    Some(1)
+                } else if d > 0 {
+                    Some(((ka - 1) / (d as u64)) + 1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
         BinOp::Mod => {
             if let Some(m) = b_lit
                 && m > 0
@@ -2385,6 +2628,18 @@ fn count_exclusive_push_uses(stmts: &[IoStmt], target: &str, is_bytes: bool) -> 
                         *ok = false;
                     }
                 }
+                IoStmt::BytesPushI64 { buf, val } if is_bytes => {
+                    if let IoArg::Var(b) = buf
+                        && b == target
+                    {
+                        *count += 1;
+                    }
+                    if let IoArg::Var(v) = val
+                        && v == target
+                    {
+                        *ok = false;
+                    }
+                }
                 IoStmt::VecPush { vec, val } if !is_bytes => {
                     if let IoArg::Var(v) = vec
                         && v == target
@@ -2552,6 +2807,9 @@ fn collect_non_fresh_push_aliases(
                     } if self.is_bytes
                         && (1..=16).contains(n)
                         && (b == self.target || self.fresh_same.contains(b)) => {}
+                    IoStmt::BytesPushI64 {
+                        buf: IoArg::Var(b), ..
+                    } if self.is_bytes && (b == self.target || self.fresh_same.contains(b)) => {}
                     IoStmt::VecPush {
                         vec: IoArg::Var(v), ..
                     } if !self.is_bytes && (v == self.target || self.fresh_same.contains(v)) => {}
@@ -2640,6 +2898,13 @@ fn collect_push_target_vars(stmts: &[IoStmt], is_bytes: bool, out: &mut Vec<Stri
                     out.push(b.clone());
                 }
             }
+            IoStmt::BytesPushI64 {
+                buf: IoArg::Var(b), ..
+            } if is_bytes => {
+                if !out.contains(b) {
+                    out.push(b.clone());
+                }
+            }
             IoStmt::VecPush {
                 vec: IoArg::Var(v), ..
             } if !is_bytes => {
@@ -2658,6 +2923,46 @@ fn collect_push_target_vars(stmts: &[IoStmt], is_bytes: bool, out: &mut Vec<Stri
             | IoStmt::ForTbl { body, .. } => collect_push_target_vars(body, is_bytes, out),
             _ => {}
         }
+    }
+}
+
+fn stmts_use_bytes_push_i64(stmts: &[IoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IoStmt::BytesPushI64 { .. } => true,
+        IoStmt::If {
+            body, else_body, ..
+        } => stmts_use_bytes_push_i64(body) || stmts_use_bytes_push_i64(else_body),
+        IoStmt::While { body, .. }
+        | IoStmt::ForRange { body, .. }
+        | IoStmt::ForTbl { body, .. } => stmts_use_bytes_push_i64(body),
+        _ => false,
+    })
+}
+
+/// Recognizes boolean conditions proving a variable `v` is non-negative (`v >= 0`):
+/// - `Some((v, true))`  means `cond != 0 => v >= 0`
+/// - `Some((v, false))` means `cond == 0 => v >= 0`
+fn match_non_neg_cond(
+    expr: &IoExpr,
+    prev: &HashMap<String, (String, bool)>,
+) -> Option<(String, bool)> {
+    match expr {
+        IoExpr::Bin { op, a, b } => match (op, a, b) {
+            (BinOp::Gt, IoArg::Var(v), IoArg::Lit(c)) if *c >= -1 => Some((v.clone(), true)),
+            (BinOp::Ge, IoArg::Var(v), IoArg::Lit(c)) if *c >= 0 => Some((v.clone(), true)),
+            (BinOp::Lt, IoArg::Lit(c), IoArg::Var(v)) if *c >= -1 => Some((v.clone(), true)),
+            (BinOp::Le, IoArg::Lit(c), IoArg::Var(v)) if *c >= 0 => Some((v.clone(), true)),
+            (BinOp::Lt, IoArg::Var(v), IoArg::Lit(c)) if *c >= 0 => Some((v.clone(), false)),
+            (BinOp::Le, IoArg::Var(v), IoArg::Lit(c)) if *c >= -1 => Some((v.clone(), false)),
+            (BinOp::Gt, IoArg::Lit(c), IoArg::Var(v)) if *c >= 0 => Some((v.clone(), false)),
+            (BinOp::Ge, IoArg::Lit(c), IoArg::Var(v)) if *c >= -1 => Some((v.clone(), false)),
+            _ => None,
+        },
+        IoExpr::Un {
+            op: UnOp::Not,
+            a: IoArg::Var(src),
+        } => prev.get(src).map(|(v, pol)| (v.clone(), !*pol)),
+        _ => None,
     }
 }
 
@@ -2765,6 +3070,7 @@ struct AotIoCtx<'a, 'b> {
     /// `IoStmt` addresses (`Let`/`Set`) whose result is proven to only have its low 32 bits read.
     low32_stmts: HashSet<usize>,
     lt_cond_vars: HashMap<String, (String, String)>,
+    non_neg_cond_vars: HashMap<String, (String, bool)>,
     arr_len_vars: HashMap<String, String>,
     proven_arr_bounds: HashSet<(String, String)>,
     vec_len_vars: HashMap<String, (String, ClVal)>,
@@ -2782,6 +3088,10 @@ struct AotIoCtx<'a, 'b> {
     /// Function-entry hoisted base pointers for every referenced `const` table (zero `adrp+add` in loops).
     const_ptrs: HashMap<String, ClVal>,
     str_gvs: HashMap<String, GlobalValue>,
+    /// Function-entry hoisted pointer to the 200-byte `.rodata` decimal pair table `"0001..99"`.
+    digits200_ptr: Option<ClVal>,
+    /// Function-entry hoisted pointer to a 32-byte stack scratch buffer for inline `bytes_push_i64`.
+    fmt_buf_ptr: Option<ClVal>,
 }
 
 struct AotRtRefs {
@@ -2885,6 +3195,7 @@ fn define_aot_io_fn(
     tx_ids: &HashMap<String, FuncId>,
     const_data_ids: &HashMap<String, (DataId, usize)>,
     str_data_ids: &HashMap<String, DataId>,
+    digits200_data_id: Option<DataId>,
     allocs_escape: bool,
 ) -> Result<(), EvalError> {
     let mut ctx = obj.make_context();
@@ -3004,6 +3315,12 @@ fn define_aot_io_fn(
         &mut str_gvs,
     );
 
+    let digits200_gv = if stmts_use_bytes_push_i64(&io_def.body) {
+        digits200_data_id.map(|did| obj.declare_data_in_func(did, &mut ctx.func))
+    } else {
+        None
+    };
+
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
         let entry = b.create_block();
@@ -3050,6 +3367,20 @@ fn define_aot_io_fn(
         }
 
         let low32_stmts = compute_low32_stmts(&io_def.body);
+        let (digits200_ptr, fmt_buf_ptr) = if let Some(gv) = digits200_gv {
+            let tbl_ptr = b.ins().symbol_value(ptr_ty, gv);
+            let slot = b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                32,
+                3,
+            ));
+            let buf_ptr = b.ins().stack_addr(ptr_ty, slot, 0);
+            // Zero tail bytes [24..32] once at entry so fixed-width 8-byte copies never read uninit stack.
+            b.ins().store(MemFlagsData::new(), zero, buf_ptr, 24);
+            (Some(tbl_ptr), Some(buf_ptr))
+        } else {
+            (None, None)
+        };
 
         let mut ic = AotIoCtx {
             b: &mut b,
@@ -3068,6 +3399,7 @@ fn define_aot_io_fn(
             ssa_defs: HashMap::new(),
             low32_stmts,
             lt_cond_vars: HashMap::new(),
+            non_neg_cond_vars: HashMap::new(),
             arr_len_vars: HashMap::new(),
             proven_arr_bounds: HashSet::new(),
             vec_len_vars: HashMap::new(),
@@ -3084,6 +3416,8 @@ fn define_aot_io_fn(
             const_gvs,
             const_ptrs,
             str_gvs,
+            digits200_ptr,
+            fmt_buf_ptr,
         };
         let (last_val, terminated) = ic.emit_stmts(&io_def.body, None, None)?;
         if !terminated {
@@ -3794,6 +4128,16 @@ impl AotIoCtx<'_, '_> {
         }
     }
 
+    fn is_arg_non_neg(&self, a: &IoArg) -> bool {
+        match a {
+            IoArg::Lit(c) => *c >= 0,
+            IoArg::Var(name) => {
+                self.non_neg_vars.contains(name) || self.var_upper_bound.contains_key(name)
+            }
+            IoArg::Str(_) => false,
+        }
+    }
+
     fn expr_upper_bound(&self, expr: &IoExpr) -> Option<u64> {
         match expr {
             IoExpr::BytesGet { .. } | IoExpr::PtrReadU8 { .. } | IoExpr::BufGetU8 { .. } => {
@@ -3847,6 +4191,21 @@ impl AotIoCtx<'_, '_> {
                         || match expr {
                             IoExpr::Val(IoArg::Lit(c)) => *c >= 0,
                             IoExpr::Val(IoArg::Var(src)) => self.non_neg_vars.contains(src),
+                            IoExpr::Bin { op, a, b } => match op {
+                                BinOp::Div | BinOp::Divz | BinOp::Rem => {
+                                    self.is_arg_non_neg(a) && self.is_arg_non_neg(b)
+                                }
+                                BinOp::Mod => matches!(b, IoArg::Lit(c) if *c >= 0),
+                                BinOp::And => self.is_arg_non_neg(a) || self.is_arg_non_neg(b),
+                                BinOp::Or | BinOp::Xor => {
+                                    self.is_arg_non_neg(a) && self.is_arg_non_neg(b)
+                                }
+                                BinOp::Shr => self.is_arg_non_neg(a),
+                                _ => false,
+                            },
+                            IoExpr::Sel { t, f, .. } => {
+                                self.is_arg_non_neg(t) && self.is_arg_non_neg(f)
+                            }
                             IoExpr::BytesLen { .. }
                             | IoExpr::VecLen { .. }
                             | IoExpr::ArrLen { .. }
@@ -3854,7 +4213,8 @@ impl AotIoCtx<'_, '_> {
                             | IoExpr::ConstLen { .. }
                             | IoExpr::ArgCount
                             | IoExpr::BytesGet { .. }
-                            | IoExpr::PtrReadU8 { .. } => true,
+                            | IoExpr::PtrReadU8 { .. }
+                            | IoExpr::BufGetU8 { .. } => true,
                             _ => false,
                         };
                     if let Some(k) = new_upper_bound {
@@ -3883,6 +4243,14 @@ impl AotIoCtx<'_, '_> {
                     {
                         self.lt_cond_vars
                             .insert(name.clone(), (idx.to_string(), len.to_string()));
+                    }
+                    let new_non_neg_cond = match_non_neg_cond(expr, &self.non_neg_cond_vars);
+                    self.non_neg_cond_vars.remove(name);
+                    self.non_neg_cond_vars.retain(|_, (v, _)| v != name);
+                    if let Some((v, pol)) = new_non_neg_cond
+                        && v != *name
+                    {
+                        self.non_neg_cond_vars.insert(name.clone(), (v, pol));
                     }
                     self.arr_len_vars.remove(name);
                     self.arr_len_vars.retain(|_, a| a != name);
@@ -4021,9 +4389,15 @@ impl AotIoCtx<'_, '_> {
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::BytesPushI64 { buf, val } => {
-                    let vb = self.eval_arg(buf);
                     let vv = self.eval_arg(val);
-                    self.b.ins().call(self.rt_refs.bytes_push_i64, &[vb, vv]);
+                    if let IoArg::Var(b) = buf
+                        && let Some(&p) = self.promoted_push_bytes.get(b)
+                    {
+                        self.emit_promoted_bytes_push_i64(p, vv);
+                    } else {
+                        let vb = self.eval_arg(buf);
+                        self.emit_bytes_push_i64_inline(vb, vv);
+                    }
                     self.invalidate_bytes_len(buf);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
@@ -4215,17 +4589,25 @@ impl AotIoCtx<'_, '_> {
                         self.b.ins().brif(nz, then_blk, &[], else_blk, &[]);
                     }
 
+                    let cond_non_neg = match cond {
+                        IoArg::Var(cv) => self.non_neg_cond_vars.get(cv).cloned(),
+                        _ => None,
+                    };
                     let saved_arr_len = self.arr_len_vars.clone();
                     let saved_vec_len = self.vec_len_vars.clone();
                     let saved_bytes_len = self.bytes_len_vars.clone();
                     let saved_non_neg = self.non_neg_vars.clone();
                     let saved_upper_bound = self.var_upper_bound.clone();
                     let saved_lt_cond = self.lt_cond_vars.clone();
+                    let saved_non_neg_cond = self.non_neg_cond_vars.clone();
                     let saved_proven_arr = self.proven_arr_bounds.clone();
                     let saved_proven_vec = self.proven_vec_bounds.clone();
                     let saved_proven_bytes = self.proven_bytes_bounds.clone();
                     self.b.switch_to_block(then_blk);
                     self.b.seal_block(then_blk);
+                    if let Some((ref v, true)) = cond_non_neg {
+                        self.non_neg_vars.insert(v.clone());
+                    }
                     let (tv, t_term) = self.emit_stmts(body, break_blk, cont_blk)?;
                     if !t_term {
                         self.b.ins().jump(merge_blk, &[tv.into()]);
@@ -4242,6 +4624,8 @@ impl AotIoCtx<'_, '_> {
                         std::mem::replace(&mut self.var_upper_bound, saved_upper_bound);
                     let after_then_lt_cond =
                         std::mem::replace(&mut self.lt_cond_vars, saved_lt_cond);
+                    let after_then_non_neg_cond =
+                        std::mem::replace(&mut self.non_neg_cond_vars, saved_non_neg_cond);
                     let after_then_proven_arr =
                         std::mem::replace(&mut self.proven_arr_bounds, saved_proven_arr);
                     let after_then_proven_vec =
@@ -4251,6 +4635,9 @@ impl AotIoCtx<'_, '_> {
 
                     self.b.switch_to_block(else_blk);
                     self.b.seal_block(else_blk);
+                    if let Some((ref v, false)) = cond_non_neg {
+                        self.non_neg_vars.insert(v.clone());
+                    }
                     if then_fast_fallthrough {
                         self.cold_depth += 1;
                     }
@@ -4274,6 +4661,7 @@ impl AotIoCtx<'_, '_> {
                         self.non_neg_vars = after_then_non_neg;
                         self.var_upper_bound = after_then_upper_bound;
                         self.lt_cond_vars = after_then_lt_cond;
+                        self.non_neg_cond_vars = after_then_non_neg_cond;
                         self.proven_arr_bounds = after_then_proven_arr;
                         self.proven_vec_bounds = after_then_proven_vec;
                         self.proven_bytes_bounds = after_then_proven_bytes;
@@ -4296,6 +4684,8 @@ impl AotIoCtx<'_, '_> {
                         });
                         self.lt_cond_vars
                             .retain(|k, v| after_then_lt_cond.get(k) == Some(v));
+                        self.non_neg_cond_vars
+                            .retain(|k, v| after_then_non_neg_cond.get(k) == Some(v));
                         self.proven_arr_bounds
                             .retain(|p| after_then_proven_arr.contains(p));
                         self.proven_vec_bounds
@@ -4460,6 +4850,10 @@ impl AotIoCtx<'_, '_> {
                                         && !crate::io_jit::stmt_list_mutates_var(body, iv)
                                         && !crate::io_jit::stmt_list_mutates_var(body, lv)
                                 });
+                                self.non_neg_cond_vars.retain(|cv, (v, _)| {
+                                    !crate::io_jit::stmt_list_mutates_var(body, cv)
+                                        && !crate::io_jit::stmt_list_mutates_var(body, v)
+                                });
                                 self.non_neg_vars.retain(|v| {
                                     v == &idx_var || !crate::io_jit::stmt_list_mutates_var(body, v)
                                 });
@@ -4470,6 +4864,7 @@ impl AotIoCtx<'_, '_> {
                                 let post_vec_len = self.vec_len_vars.clone();
                                 let post_bytes_len = self.bytes_len_vars.clone();
                                 let post_lt_cond = self.lt_cond_vars.clone();
+                                let post_non_neg_cond = self.non_neg_cond_vars.clone();
                                 let post_non_neg = self.non_neg_vars.clone();
                                 let post_upper_bound = self.var_upper_bound.clone();
                                 let post_proven_arr = self.proven_arr_bounds.clone();
@@ -4632,6 +5027,7 @@ impl AotIoCtx<'_, '_> {
                                 self.vec_len_vars = post_vec_len;
                                 self.bytes_len_vars = post_bytes_len;
                                 self.lt_cond_vars = post_lt_cond;
+                                self.non_neg_cond_vars = post_non_neg_cond;
                                 self.non_neg_vars = post_non_neg;
                                 self.var_upper_bound = post_upper_bound;
                                 self.proven_arr_bounds = post_proven_arr;
@@ -4676,6 +5072,10 @@ impl AotIoCtx<'_, '_> {
                                 && !crate::io_jit::stmt_list_mutates_var(body, iv)
                                 && !crate::io_jit::stmt_list_mutates_var(body, lv)
                         });
+                        self.non_neg_cond_vars.retain(|cv, (v, _)| {
+                            !crate::io_jit::stmt_list_mutates_var(body, cv)
+                                && !crate::io_jit::stmt_list_mutates_var(body, v)
+                        });
                         self.non_neg_vars
                             .retain(|v| !crate::io_jit::stmt_list_mutates_var(body, v));
                         self.var_upper_bound
@@ -4684,6 +5084,7 @@ impl AotIoCtx<'_, '_> {
                         let post_vec_len = self.vec_len_vars.clone();
                         let post_bytes_len = self.bytes_len_vars.clone();
                         let post_lt_cond = self.lt_cond_vars.clone();
+                        let post_non_neg_cond = self.non_neg_cond_vars.clone();
                         let post_non_neg = self.non_neg_vars.clone();
                         let post_upper_bound = self.var_upper_bound.clone();
                         let post_proven_arr = self.proven_arr_bounds.clone();
@@ -4716,6 +5117,7 @@ impl AotIoCtx<'_, '_> {
                         self.vec_len_vars = post_vec_len;
                         self.bytes_len_vars = post_bytes_len;
                         self.lt_cond_vars = post_lt_cond;
+                        self.non_neg_cond_vars = post_non_neg_cond;
                         self.non_neg_vars = post_non_neg;
                         self.var_upper_bound = post_upper_bound;
                         self.proven_arr_bounds = post_proven_arr;
@@ -4767,6 +5169,12 @@ impl AotIoCtx<'_, '_> {
                             && !crate::io_jit::stmt_list_mutates_var(body, iv)
                             && !crate::io_jit::stmt_list_mutates_var(body, lv)
                     });
+                    self.non_neg_cond_vars.retain(|cv, (v, _)| {
+                        cv != var
+                            && v != var
+                            && !crate::io_jit::stmt_list_mutates_var(body, cv)
+                            && !crate::io_jit::stmt_list_mutates_var(body, v)
+                    });
                     self.non_neg_vars
                         .retain(|v| v == var || !crate::io_jit::stmt_list_mutates_var(body, v));
                     self.var_upper_bound
@@ -4780,6 +5188,7 @@ impl AotIoCtx<'_, '_> {
                     let post_proven_vec = self.proven_vec_bounds.clone();
                     let post_proven_bytes = self.proven_bytes_bounds.clone();
                     let post_lt_cond = self.lt_cond_vars.clone();
+                    let post_non_neg_cond = self.non_neg_cond_vars.clone();
                     let post_non_neg = self.non_neg_vars.clone();
                     let post_upper_bound = self.var_upper_bound.clone();
                     if start_non_neg
@@ -4964,6 +5373,7 @@ impl AotIoCtx<'_, '_> {
                     self.proven_vec_bounds = post_proven_vec;
                     self.proven_bytes_bounds = post_proven_bytes;
                     self.lt_cond_vars = post_lt_cond;
+                    self.non_neg_cond_vars = post_non_neg_cond;
                     self.non_neg_vars = post_non_neg;
                     self.var_upper_bound = post_upper_bound;
                     self.arr_len_vars = post_arr_len;
@@ -5024,6 +5434,12 @@ impl AotIoCtx<'_, '_> {
                             && !crate::io_jit::stmt_list_mutates_var(body, iv)
                             && !crate::io_jit::stmt_list_mutates_var(body, lv)
                     });
+                    self.non_neg_cond_vars.retain(|cv, (v, _)| {
+                        cv != id_var
+                            && v != id_var
+                            && !crate::io_jit::stmt_list_mutates_var(body, cv)
+                            && !crate::io_jit::stmt_list_mutates_var(body, v)
+                    });
                     self.non_neg_vars.retain(|v| {
                         v != id_var && !crate::io_jit::stmt_list_mutates_var(body, v)
                     });
@@ -5034,6 +5450,7 @@ impl AotIoCtx<'_, '_> {
                     let post_vec_len = self.vec_len_vars.clone();
                     let post_bytes_len = self.bytes_len_vars.clone();
                     let post_lt_cond = self.lt_cond_vars.clone();
+                    let post_non_neg_cond = self.non_neg_cond_vars.clone();
                     let post_non_neg = self.non_neg_vars.clone();
                     let post_upper_bound = self.var_upper_bound.clone();
                     let post_proven_arr = self.proven_arr_bounds.clone();
@@ -5092,6 +5509,7 @@ impl AotIoCtx<'_, '_> {
                     self.vec_len_vars = post_vec_len;
                     self.bytes_len_vars = post_bytes_len;
                     self.lt_cond_vars = post_lt_cond;
+                    self.non_neg_cond_vars = post_non_neg_cond;
                     self.non_neg_vars = post_non_neg;
                     self.var_upper_bound = post_upper_bound;
                     self.proven_arr_bounds = post_proven_arr;
@@ -5128,12 +5546,14 @@ impl AotIoCtx<'_, '_> {
                 };
                 let a_bnd = self.arg_upper_bound(a);
                 let b_bnd = self.arg_upper_bound(b);
+                let a_non_neg = self.is_arg_non_neg(a);
                 Ok(emit_cl_bin_peephole(
                     self.b,
                     *op,
                     va,
                     a_lit,
                     a_bnd,
+                    a_non_neg,
                     vb,
                     b_lit,
                     b_bnd,
@@ -5983,6 +6403,7 @@ impl AotIoCtx<'_, '_> {
                         va,
                         a_lit,
                         a_bnd,
+                        a_bnd.is_some(),
                         vb,
                         b_lit,
                         b_bnd,
@@ -7188,6 +7609,254 @@ impl AotIoCtx<'_, '_> {
         self.b.seal_block(join);
     }
 
+    /// Formats `val: i64` as ASCII decimal directly into `dst` (which must have >= 20 writable
+    /// bytes available), returning the number of bytes written (`1..=20`).
+    /// - Fast path for `0 <= val < 10`: 1-byte store, zero loop.
+    /// - General path (including negatives and `i64::MIN`): 2-digits-per-iteration `umulhi` `/ 100`
+    ///   using `.rodata` `digits200`, branchless `'-'`, and 1–3 wide unaligned loads/stores.
+    fn emit_fmt_i64_to_dst(&mut self, dst: ClVal, val: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let ro_mf = MemFlagsData::trusted();
+        let to_ptr = |b: &mut FunctionBuilder, ptr_ty: types::Type, v: ClVal| -> ClVal {
+            if ptr_ty == types::I64 {
+                v
+            } else {
+                b.ins().ireduce(ptr_ty, v)
+            }
+        };
+
+        let c10 = self.b.ins().iconst(types::I64, 10);
+        let is_single = self.b.ins().icmp(IntCC::UnsignedLessThan, val, c10);
+        let single_blk = self.new_block();
+        let multi_blk = self.new_block();
+        let done_blk = self.new_block();
+        self.b.append_block_param(done_blk, types::I64);
+        self.b
+            .ins()
+            .brif(is_single, single_blk, &[], multi_blk, &[]);
+
+        // Fast path: 0 <= val <= 9 -> single byte store.
+        self.b.switch_to_block(single_blk);
+        self.b.seal_block(single_blk);
+        let ch0 = self.b.ins().iadd_imm_s(val, b'0' as i64);
+        self.b.ins().istore8(mf, ch0, dst, 0);
+        let one = self.b.ins().iconst(types::I64, 1);
+        self.b.ins().jump(done_blk, &[one.into()]);
+
+        // General path: 2+ digits or negative (including i64::MIN).
+        self.b.switch_to_block(multi_blk);
+        self.b.seal_block(multi_blk);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let is_neg = self.b.ins().icmp(IntCC::SignedLessThan, val, zero);
+        let neg_v = self.b.ins().ineg(val);
+        // Wrapping `0 - i64::MIN` equals `0x8000_0000_0000_0000u64 == |i64::MIN|`.
+        let u0 = self.b.ins().select(is_neg, neg_v, val);
+
+        let slot_base = self
+            .fmt_buf_ptr
+            .expect("fmt_buf_ptr hoisted when BytesPushI64 present");
+        let digits_tbl = self
+            .digits200_ptr
+            .expect("digits200_ptr hoisted when BytesPushI64 present");
+        let pos0 = self.b.ins().iconst(types::I64, 24);
+        let hundred = self.b.ins().iconst(types::I64, 100);
+        // Exact unsigned `/ 100` magic multiplier for all `u <= 2^63` (incl. `|i64::MIN|`):
+        // `ceil(2^70 / 100) = 0xA3D7_0A3D_70A3_D70B`, post-shift `6`.
+        let magic100 = self.b.ins().iconst(types::I64, 0xA3D7_0A3D_70A3_D70Bu64 as i64);
+
+        let loop_blk = self.new_block();
+        self.b.append_block_param(loop_blk, types::I64); // u
+        self.b.append_block_param(loop_blk, types::I64); // pos
+        let tail_blk = self.new_block();
+        self.b.append_block_param(tail_blk, types::I64); // u (< 100)
+        self.b.append_block_param(tail_blk, types::I64); // pos
+
+        let ge100 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, u0, hundred);
+        self.b.ins().brif(
+            ge100,
+            loop_blk,
+            &[u0.into(), pos0.into()],
+            tail_blk,
+            &[u0.into(), pos0.into()],
+        );
+
+        self.b.switch_to_block(loop_blk);
+        let lu = self.b.block_params(loop_blk)[0];
+        let lpos = self.b.block_params(loop_blk)[1];
+        let hi = self.b.ins().umulhi(lu, magic100);
+        let q = self.b.ins().ushr_imm_u(hi, 6);
+        let q100 = self.b.ins().imul(q, hundred);
+        let r = self.b.ins().isub(lu, q100);
+        let r2 = self.b.ins().ishl_imm_u(r, 1);
+        let r2_p = to_ptr(self.b, self.ptr_ty, r2);
+        let pair_addr = self.b.ins().iadd(digits_tbl, r2_p);
+        let pair = self.b.ins().load(types::I16, ro_mf, pair_addr, 0);
+        let new_pos = self.b.ins().iadd_imm_s(lpos, -2);
+        let new_pos_p = to_ptr(self.b, self.ptr_ty, new_pos);
+        let out_addr = self.b.ins().iadd(slot_base, new_pos_p);
+        self.b.ins().store(mf, pair, out_addr, 0);
+        let more = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, q, hundred);
+        self.b.ins().brif(
+            more,
+            loop_blk,
+            &[q.into(), new_pos.into()],
+            tail_blk,
+            &[q.into(), new_pos.into()],
+        );
+        self.b.seal_block(loop_blk);
+
+        self.b.switch_to_block(tail_blk);
+        self.b.seal_block(tail_blk);
+        let tu = self.b.block_params(tail_blk)[0];
+        let tpos = self.b.block_params(tail_blk)[1];
+        let ge10 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, tu, c10);
+        let two_blk = self.new_block();
+        let one_blk = self.new_block();
+        let sign_blk = self.new_block();
+        self.b.append_block_param(sign_blk, types::I64);
+        self.b.ins().brif(ge10, two_blk, &[], one_blk, &[]);
+
+        self.b.switch_to_block(two_blk);
+        self.b.seal_block(two_blk);
+        let tr2 = self.b.ins().ishl_imm_u(tu, 1);
+        let tr2_p = to_ptr(self.b, self.ptr_ty, tr2);
+        let tpair_addr = self.b.ins().iadd(digits_tbl, tr2_p);
+        let tpair = self.b.ins().load(types::I16, ro_mf, tpair_addr, 0);
+        let p2 = self.b.ins().iadd_imm_s(tpos, -2);
+        let p2_p = to_ptr(self.b, self.ptr_ty, p2);
+        let t2_addr = self.b.ins().iadd(slot_base, p2_p);
+        self.b.ins().store(mf, tpair, t2_addr, 0);
+        self.b.ins().jump(sign_blk, &[p2.into()]);
+
+        self.b.switch_to_block(one_blk);
+        self.b.seal_block(one_blk);
+        let tch = self.b.ins().iadd_imm_s(tu, b'0' as i64);
+        let p1 = self.b.ins().iadd_imm_s(tpos, -1);
+        let p1_p = to_ptr(self.b, self.ptr_ty, p1);
+        let t1_addr = self.b.ins().iadd(slot_base, p1_p);
+        self.b.ins().istore8(mf, tch, t1_addr, 0);
+        self.b.ins().jump(sign_blk, &[p1.into()]);
+
+        self.b.switch_to_block(sign_blk);
+        self.b.seal_block(sign_blk);
+        let spos = self.b.block_params(sign_blk)[0];
+        let minus_pos = self.b.ins().iadd_imm_s(spos, -1);
+        let minus_pos_p = to_ptr(self.b, self.ptr_ty, minus_pos);
+        let minus_addr = self.b.ins().iadd(slot_base, minus_pos_p);
+        let minus_ch = self.b.ins().iconst(types::I64, b'-' as i64);
+        self.b.ins().istore8(mf, minus_ch, minus_addr, 0);
+        let final_pos = self.b.ins().select(is_neg, minus_pos, spos);
+        let n = self.b.ins().isub(pos0, final_pos);
+        let final_pos_p = to_ptr(self.b, self.ptr_ty, final_pos);
+        let src = self.b.ins().iadd(slot_base, final_pos_p);
+
+        // Fast path guarantees >= 20 writable bytes at `dst`, and `slot_base` is 32 bytes with
+        // `final_pos in 4..=23` -> fixed-width 8 / 16 / 20 byte copy is always in bounds.
+        let w0 = self.b.ins().load(types::I64, mf, src, 0);
+        self.b.ins().store(mf, w0, dst, 0);
+        let c8 = self.b.ins().iconst(types::I64, 8);
+        let gt8 = self.b.ins().icmp(IntCC::UnsignedGreaterThan, n, c8);
+        let copy_hi_blk = self.new_block();
+        let copy_20_blk = self.new_block();
+        self.b
+            .ins()
+            .brif(gt8, copy_hi_blk, &[], done_blk, &[n.into()]);
+
+        self.b.switch_to_block(copy_hi_blk);
+        self.b.seal_block(copy_hi_blk);
+        let w1 = self.b.ins().load(types::I64, mf, src, 8);
+        self.b.ins().store(mf, w1, dst, 8);
+        let c16 = self.b.ins().iconst(types::I64, 16);
+        let gt16 = self.b.ins().icmp(IntCC::UnsignedGreaterThan, n, c16);
+        self.b
+            .ins()
+            .brif(gt16, copy_20_blk, &[], done_blk, &[n.into()]);
+
+        self.b.switch_to_block(copy_20_blk);
+        self.b.seal_block(copy_20_blk);
+        let w2 = self.b.ins().load(types::I32, mf, src, 16);
+        self.b.ins().store(mf, w2, dst, 16);
+        self.b.ins().jump(done_blk, &[n.into()]);
+
+        self.b.switch_to_block(done_blk);
+        self.b.seal_block(done_blk);
+        self.b.block_params(done_blk)[0]
+    }
+
+    /// Loop-promoted `bytes_push_i64(h, val)`: inline register fast path when `len + 20 <= cap_eff`
+    /// (zero C call, zero struct load/store per iteration) with cold grow/mmap/null fallback.
+    fn emit_promoted_bytes_push_i64(&mut self, p: PromotedPush, val: ClVal) {
+        let mf = MemFlagsData::new();
+        let len = self.b.use_var(p.len_var);
+        let cap = self.b.use_var(p.cap_var);
+        let need_end = self.b.ins().iadd_imm_s(len, 20);
+        let need_slow = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, need_end, cap);
+        let fast_blk = self.new_block();
+        let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
+        let join = self.new_block();
+        self.b.ins().brif(need_slow, slow_blk, &[], fast_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        self.b.seal_block(fast_blk);
+        let data = self.b.use_var(p.data_var);
+        let off_p = if self.ptr_ty == types::I64 {
+            len
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, len)
+        };
+        let dst = self.b.ins().iadd(data, off_p);
+        let written = self.emit_fmt_i64_to_dst(dst, val);
+        let new_len = self.b.ins().iadd(len, written);
+        self.b.def_var(p.len_var, new_len);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        let h = self.b.use_var(p.handle_var);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let non_null = self.b.ins().icmp(IntCC::NotEqual, h, zero);
+        let grow_blk = self.b.create_block();
+        self.b.set_cold_block(grow_blk);
+        self.b.ins().brif(non_null, grow_blk, &[], join, &[]);
+
+        self.b.switch_to_block(grow_blk);
+        self.b.seal_block(grow_blk);
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        self.b.ins().store(mf, len, hp, 8);
+        self.b.ins().call(self.rt_refs.bytes_push_i64, &[h, val]);
+        let r_data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
+        let r_len = self.b.ins().load(types::I64, mf, hp, 8);
+        let raw_cap = self.b.ins().load(types::I64, mf, hp, 16);
+        let r_cap = match p.no_alias_ok {
+            Some(ok) => self.b.ins().select(ok, raw_cap, zero),
+            None => raw_cap,
+        };
+        self.b.def_var(p.data_var, r_data);
+        self.b.def_var(p.len_var, r_len);
+        self.b.def_var(p.cap_var, r_cap);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+    }
+
     /// Loop-promoted `vec_push(h, val)`: 4-instruction register fast path (`cmp len, cap;
     /// b.hs slow; str [data, len<<3]; add len, 1`) with cold out-of-line grow/null fallback.
     fn emit_promoted_vec_push(&mut self, p: PromotedPush, val: ClVal) {
@@ -7508,6 +8177,65 @@ impl AotIoCtx<'_, '_> {
         self.b.switch_to_block(slow_blk);
         self.b.seal_block(slow_blk);
         self.b.ins().call(self.rt_refs.bytes_push_u8, &[h, byte]);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+    }
+
+    /// Inline fast-path `bytes_push_i64(h, val)` (`h != 0 && !is_mmap && len + 20 <= cap`
+    /// straight-line fallthrough; cold slow path calls `__ultra_bytes_push_i64`).
+    fn emit_bytes_push_i64_inline(&mut self, h: ClVal, val: ClVal) {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let is_null = self.b.ins().icmp(IntCC::Equal, h, zero);
+        let chk_blk = self.new_block();
+        let mmap_blk = self.new_block();
+        let fast_blk = self.new_block();
+        let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
+        let join = self.new_block();
+        self.b.ins().brif(is_null, join, &[], chk_blk, &[]);
+
+        self.b.switch_to_block(chk_blk);
+        self.b.seal_block(chk_blk);
+        let hp = if self.ptr_ty == types::I64 {
+            h
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, h)
+        };
+        let len = self.b.ins().load(types::I64, mf, hp, 8);
+        let cap = self.b.ins().load(types::I64, mf, hp, 16);
+        let need_end = self.b.ins().iadd_imm_s(len, 20);
+        let full = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, need_end, cap);
+        self.b.ins().brif(full, slow_blk, &[], mmap_blk, &[]);
+
+        self.b.switch_to_block(mmap_blk);
+        self.b.seal_block(mmap_blk);
+        let is_mmap = self.b.ins().uload8(types::I64, mf, hp, 24);
+        let ro = self.b.ins().icmp(IntCC::NotEqual, is_mmap, zero);
+        self.b.ins().brif(ro, slow_blk, &[], fast_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        self.b.seal_block(fast_blk);
+        let data = self.b.ins().load(self.ptr_ty, mf, hp, 0);
+        let off_p = if self.ptr_ty == types::I64 {
+            len
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, len)
+        };
+        let dst = self.b.ins().iadd(data, off_p);
+        let written = self.emit_fmt_i64_to_dst(dst, val);
+        let new_len = self.b.ins().iadd(len, written);
+        self.b.ins().store(mf, new_len, hp, 8);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        self.b.ins().call(self.rt_refs.bytes_push_i64, &[h, val]);
         self.b.ins().jump(join, &[]);
 
         self.b.switch_to_block(join);
@@ -15307,5 +16035,372 @@ io main ()
             .map(|l| l.parse::<i64>().expect("parse i64"))
             .collect();
         assert_eq!(got, expected, "AOT ushr/rotr peepholes must match JIT bit-for-bit!");
+    }
+
+    #[test]
+    fn v044_magic_udiv63_exhaustive() {
+        let divisors: &[u64] = &[
+            3,
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            12,
+            13,
+            15,
+            17,
+            25,
+            99,
+            100,
+            101,
+            255,
+            257,
+            1000,
+            10000,
+            65535,
+            65537,
+            999_999_937,
+            1_000_000_007,
+            (1u64 << 32) - 1,
+            (1u64 << 32) + 1,
+            (1u64 << 62) - 1,
+            (1u64 << 62) + 1,
+            i64::MAX as u64,
+        ];
+        let max_x = i64::MAX as u64;
+        for &d in divisors {
+            let (m, sh) = magic_udiv63(d);
+            let check_x = |x: u64| {
+                let hi = (((x as u128) * (m as u128)) >> 64) as u64;
+                let q = hi >> sh;
+                assert_eq!(
+                    q,
+                    x / d,
+                    "magic_udiv63 mismatch for x={x}, d={d}, m={m:#x}, sh={sh}"
+                );
+            };
+            for x in 0..=2000u64 {
+                check_x(x);
+            }
+            for x in (max_x - 2000)..=max_x {
+                check_x(x);
+            }
+            for k in 1u64..=32 {
+                if let Some(kd) = k.checked_mul(d)
+                    && kd <= max_x
+                {
+                    if kd > 0 {
+                        check_x(kd - 1);
+                    }
+                    check_x(kd);
+                    if kd < max_x {
+                        check_x(kd + 1);
+                    }
+                }
+            }
+            let max_q = max_x / d;
+            for dq in 0u64..=8 {
+                if let Some(q) = max_q.checked_sub(dq) {
+                    let kd = q * d;
+                    if kd > 0 {
+                        check_x(kd - 1);
+                    }
+                    check_x(kd);
+                    if kd < max_x {
+                        check_x(kd + 1);
+                    }
+                }
+            }
+            for s in 1u32..=62 {
+                let p = 1u64 << s;
+                check_x(p - 1);
+                check_x(p);
+                if p < max_x {
+                    check_x(p + 1);
+                }
+            }
+        }
+        // Also verify inline `/ 100` magic multiplier up to `2^63` (`|i64::MIN|`).
+        let m100: u64 = 0xA3D7_0A3D_70A3_D70B;
+        let abs_min: u64 = 1u64 << 63;
+        for u in (abs_min - 2000)..=abs_min {
+            let hi = (((u as u128) * (m100 as u128)) >> 64) as u64;
+            assert_eq!(hi >> 6, u / 100, "magic100 mismatch at u={u}");
+        }
+    }
+
+    #[test]
+    fn v044_const_mul_div_mod_strength_reduction_parity() {
+        let mut src = String::new();
+        // Pure scalar fn hitting `define_aot_scalar_fn` + `emit_inline_fn_call`.
+        src.push_str(
+            r#"
+fn pure_strength (x:i64) -> i64
+  m1 = mul x 8
+  m2 = mul 16 x
+  m3 = mul x 1
+  m4 = mul x 0
+  m5 = mul x -1
+  u = and x 0x7FFFFFFFFFFFFFFF
+  d1 = divz u 8
+  d2 = divz u 10
+  d3 = divz u 3
+  d4 = divz u 1000000007
+  r1 = mod u 16
+  r2 = mod u 10
+  r3 = rem u 7
+  s1 = divz x 8
+  s2 = divz x 10
+  s3 = divz x -3
+  s4 = mod x 16
+  s5 = mod x 10
+  s6 = rem x 7
+  s7 = divz x -1
+  s8 = rem x -1
+  a0 = xor m1 m2
+  a1 = xor a0 m3
+  a2 = xor a1 m4
+  a3 = xor a2 m5
+  a4 = xor a3 d1
+  a5 = xor a4 d2
+  a6 = xor a5 d3
+  a7 = xor a6 d4
+  a8 = xor a7 r1
+  a9 = xor a8 r2
+  a10 = xor a9 r3
+  a11 = xor a10 s1
+  a12 = xor a11 s2
+  a13 = xor a12 s3
+  a14 = xor a13 s4
+  a15 = xor a14 s5
+  a16 = xor a15 s6
+  a17 = xor a16 s7
+  xor a17 s8
+
+io test_io_ops (x)
+  acc = 0
+  # Mul by pow2 (both orders) + edge constants
+  acc = (acc * 1315423911) ^ (x * 2) ^ (4 * x) ^ (x * 8) ^ (16 * x) ^ (x * 1024) ^ (x * 4611686018427387904) ^ (x * 0) ^ (x * 1) ^ (x * -1)
+  # Signed (unknown sign) div/mod/rem across pow2, odd, negative, 0, 1, -1
+  acc = (acc * 1315423911) ^ (x / 0) ^ (x / 1) ^ (x / -1) ^ (x / 2) ^ (x / 3) ^ (x / 8) ^ (x / 10) ^ (x / 100) ^ (x / -3) ^ (x / -8) ^ (x / 4611686018427387904) ^ (x / 9223372036854775807)
+  acc = (acc * 1315423911) ^ (x % 0) ^ (x % 1) ^ (x % 2) ^ (x % 3) ^ (x % 8) ^ (x % 10) ^ (x % 16) ^ (x % 100) ^ (x % -3) ^ (x % -8) ^ (x % 4611686018427387904) ^ (x % 9223372036854775807)
+  # Proven non-negative via mask & via `while u > 0`
+  u = x & 0x7FFFFFFFFFFFFFFF
+  acc = (acc * 1315423911) ^ (u / 2) ^ (u / 3) ^ (u / 5) ^ (u / 6) ^ (u / 7) ^ (u / 8) ^ (u / 10) ^ (u / 100) ^ (u / 1000) ^ (u / 1000000007) ^ (u / 4611686018427387904) ^ (u / 9223372036854775807)
+  acc = (acc * 1315423911) ^ (u % 2) ^ (u % 3) ^ (u % 5) ^ (u % 6) ^ (u % 7) ^ (u % 8) ^ (u % 10) ^ (u % 100) ^ (u % 1000) ^ (u % 1000000007) ^ (u % 4611686018427387904) ^ (u % 9223372036854775807)
+  # Decimal digit sum using `while v > 0` (proves `v >= 0` via loop condition!)
+  v = u
+  dsum = 0
+  while v > 0
+    d = v % 10
+    dsum = dsum * 31 + d
+    v = v / 10
+  end
+  acc = acc ^ dsum
+  # Proven non-negative via `for i in 0..200`
+  fsum = 0
+  for i in 0..200
+    fsum = fsum + (i / 10) + (i % 10) + (i / 8) + (i % 16) + (i / 3) + (i % 7)
+  end
+  acc = acc ^ fsum ^ (pure_strength x)
+  acc
+"#,
+        );
+
+        let cases: &[i64] = &[
+            i64::MIN,
+            i64::MIN + 1,
+            -4611686018427387904,
+            -1_000_000_007,
+            -1000,
+            -100,
+            -16,
+            -10,
+            -9,
+            -8,
+            -7,
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            7,
+            8,
+            9,
+            10,
+            15,
+            16,
+            99,
+            100,
+            1000,
+            1_000_000_007,
+            4611686018427387904,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        src.push_str("\nio main ()\n  out = bytes_new 512\n");
+        for &c in cases {
+            let _ = writeln!(src, "  bytes_push_i64 out (test_io_ops ({c}))");
+            src.push_str("  bytes_push_u8 out 10\n");
+        }
+        src.push_str("  io_write 1 (bytes_ptr out) (bytes_len out)\n  0\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse v044 strength reduction module");
+        let checked = ultra_check::check_module(module).expect("check v044 strength reduction");
+
+        let mut jit = crate::UltraJit::new().expect("create UltraJit");
+        jit.compile_module(&checked).expect("compile JIT");
+        let jit_fn = jit
+            .get_native_io(checked.module.content_hash(), "test_io_ops")
+            .expect("JIT test_io_ops");
+        let expected: Vec<i64> = cases.iter().map(|&c| jit_fn([c].as_ptr())).collect();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v044_strength_red_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "AOT failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let got: Vec<i64> = String::from_utf8(output.stdout)
+            .expect("utf8 stdout")
+            .lines()
+            .map(|l| l.parse::<i64>().expect("parse i64"))
+            .collect();
+        assert_eq!(got, expected, "AOT strength reduction must match JIT bit-for-bit!");
+    }
+
+    #[test]
+    fn v044_bytes_push_i64_inline_and_promoted_parity() {
+        let mmap_file = std::env::temp_dir().join(format!(
+            "ultra_v044_mmap_src_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&mmap_file, "MMAP:").expect("write mmap seed file");
+        let mmap_path = mmap_file.to_string_lossy().replace('\\', "\\\\");
+
+        let edge_vals: &[i64] = &[
+            0,
+            1,
+            2,
+            5,
+            9,
+            10,
+            11,
+            42,
+            99,
+            100,
+            101,
+            999,
+            1000,
+            9999,
+            99_999_999,
+            100_000_000,
+            9_999_999_999_999_999,
+            10_000_000_000_000_000,
+            i64::MAX - 1,
+            i64::MAX,
+            -1,
+            -2,
+            -9,
+            -10,
+            -99,
+            -100,
+            -9_999_999,
+            -10_000_000,
+            -999_999_999_999_999,
+            -1_000_000_000_000_000,
+            i64::MIN + 1,
+            i64::MIN,
+        ];
+
+        let mut src = String::new();
+        src.push_str("io main ()\n");
+        // 1. NULL handle must be a safe no-op.
+        src.push_str("  z = 0\n  bytes_push_i64 z 12345\n  bytes_push_i64 z -9223372036854775808\n");
+        // 2. Non-promoted inline path with small initial cap (0 -> 16, forces realloc growth).
+        src.push_str("  a = bytes_new 0\n");
+        for &v in edge_vals {
+            let _ = writeln!(src, "  bytes_push_i64 a ({v})");
+            src.push_str("  bytes_push_u8 a 44\n");
+        }
+        src.push_str("  bytes_push_u8 a 10\n");
+        // 3. Promoted loop path starting from cap 0 (growth + promoted fast path + mixed push_u8).
+        src.push_str("  b = bytes_new 0\n");
+        src.push_str("  for i in 0..5000\n");
+        src.push_str("    bytes_push_i64 b i\n");
+        src.push_str("    bytes_push_u8 b 44\n");
+        src.push_str("  end\n");
+        src.push_str("  bytes_push_u8 b 10\n");
+        // 4. Promoted loop path with negatives & large numbers.
+        src.push_str("  c = bytes_new 16\n");
+        src.push_str("  for i in 0..64\n");
+        src.push_str("    v = -9223372036854775808 + i * 288230376151711744\n");
+        src.push_str("    bytes_push_i64 c v\n");
+        src.push_str("    bytes_push_u8 c 44\n");
+        src.push_str("  end\n");
+        src.push_str("  bytes_push_u8 c 10\n");
+        // 5. Read-only mmap handle via file_read (both non-promoted and inside promoted loop).
+        let _ = writeln!(src, "  m1 = file_read \"{mmap_path}\"");
+        src.push_str("  bytes_push_i64 m1 -42\n");
+        src.push_str("  bytes_push_u8 m1 10\n");
+        let _ = writeln!(src, "  m2 = file_read \"{mmap_path}\"");
+        src.push_str("  for i in 0..5\n");
+        src.push_str("    bytes_push_i64 m2 i\n");
+        src.push_str("    bytes_push_u8 m2 44\n");
+        src.push_str("  end\n");
+        src.push_str("  bytes_push_u8 m2 10\n");
+        // Emit all outputs.
+        src.push_str("  io_write 1 (bytes_ptr a) (bytes_len a)\n");
+        src.push_str("  io_write 1 (bytes_ptr b) (bytes_len b)\n");
+        src.push_str("  io_write 1 (bytes_ptr c) (bytes_len c)\n");
+        src.push_str("  io_write 1 (bytes_ptr m1) (bytes_len m1)\n");
+        src.push_str("  io_write 1 (bytes_ptr m2) (bytes_len m2)\n");
+        src.push_str("  0\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse v044 bytes_push_i64 module");
+        let checked = ultra_check::check_module(module).expect("check v044 bytes_push_i64");
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v044_push_i64_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&mmap_file);
+        assert!(
+            output.status.success(),
+            "AOT failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let mut expected = String::new();
+        for &v in edge_vals {
+            let _ = write!(expected, "{v},");
+        }
+        expected.push('\n');
+        for i in 0..5000i64 {
+            let _ = write!(expected, "{i},");
+        }
+        expected.push('\n');
+        for i in 0..64i64 {
+            let v = i64::MIN.wrapping_add(i.wrapping_mul(288_230_376_151_711_744));
+            let _ = write!(expected, "{v},");
+        }
+        expected.push('\n');
+        expected.push_str("MMAP:-42\n");
+        expected.push_str("MMAP:0,1,2,3,4,\n");
+
+        let got = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert_eq!(got, expected, "inline/promoted bytes_push_i64 output mismatch!");
     }
 }

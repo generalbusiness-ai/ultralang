@@ -7,26 +7,34 @@ io ud_lower (c) -> i64
 io ud_is_sp (c) -> i64
   if c == ' ' || c == '\t' then 1 else 0 end
 
-# Split buffer bp[0..bl] into lines (without trailing '\n') using SIMD `mem_find_u8`.
-# Returns 1 if non-empty buffer lacks a trailing '\n', else 0.
-io ud_split_lines (bp, bl, off_v:vec, len_v:vec) -> i64
+# Split buffer bp[0..bl] into lines (without trailing '\n', optionally stripping trailing '\r')
+# using SIMD `mem_find_u8`. Returns 1 if non-empty buffer lacks a trailing '\n', else 0.
+io ud_split_lines (bp, bl, off_v:vec, len_v:vec, strip_cr) -> i64
   if bl == 0; return 0; end
   pos = 0
   while pos < bl
     nl = mem_find_u8 (bp + pos) (bl - pos) '\n'
     if nl < 0
+      ln = bl - pos
+      if strip_cr != 0 && ln > 0 && (ptr_read_u8 (bp + pos) (ln - 1)) == '\r'
+        ln -= 1
+      end
       vec_push off_v pos
-      vec_push len_v (bl - pos)
+      vec_push len_v ln
       return 1
     end
+    ln = nl
+    if strip_cr != 0 && ln > 0 && (ptr_read_u8 (bp + pos) (ln - 1)) == '\r'
+      ln -= 1
+    end
     vec_push off_v pos
-    vec_push len_v nl
+    vec_push len_v ln
     pos = pos + nl + 1
   end
   0
 
 # Zero-alloc exact/normalized line equality (used for prefix/suffix trimming & `-q` lockstep).
-# norm_flags: bit0=icase (-i), bit1=bspace (-b), bit2=wspace (-w).
+# norm_flags: bit0=icase (-i), bit1=bspace (-b), bit2=wspace (-w), bit3=zspace (-Z).
 io ud_norm_eq (p1, l1, nl1, p2, l2, nl2, norm_flags, check_nl) -> i64
   if check_nl != 0 && nl1 != nl2; return 0; end
   if norm_flags == 0
@@ -56,28 +64,42 @@ io ud_norm_eq (p1, l1, nl1, p2, l2, nl2, norm_flags, check_nl) -> i64
       i += 1; j += 1
     end
   end
-  # -b: ignore trailing space/tab, collapse interior space/tab runs to single space
+  if (norm_flags & 2) != 0
+    # -b: ignore trailing space/tab, collapse interior space/tab runs to single space
+    e1 = l1
+    while e1 > 0 && (ud_is_sp (ptr_read_u8 p1 (e1 - 1))) != 0; e1 -= 1; end
+    e2 = l2
+    while e2 > 0 && (ud_is_sp (ptr_read_u8 p2 (e2 - 1))) != 0; e2 -= 1; end
+    i = 0; j = 0
+    while i < e1 && j < e2
+      c1 = ptr_read_u8 p1 i
+      c2 = ptr_read_u8 p2 j
+      s1 = ud_is_sp c1
+      s2 = ud_is_sp c2
+      if s1 != 0 || s2 != 0
+        if s1 != s2; return 0; end
+        while i < e1 && (ud_is_sp (ptr_read_u8 p1 i)) != 0; i += 1; end
+        while j < e2 && (ud_is_sp (ptr_read_u8 p2 j)) != 0; j += 1; end
+      else
+        if ic != 0; c1 = ud_lower c1; c2 = ud_lower c2; end
+        if c1 != c2; return 0; end
+        i += 1; j += 1
+      end
+    end
+    return if i == e1 && j == e2 then 1 else 0 end
+  end
+  # -Z: ignore trailing spaces and tabs only
   e1 = l1
   while e1 > 0 && (ud_is_sp (ptr_read_u8 p1 (e1 - 1))) != 0; e1 -= 1; end
   e2 = l2
   while e2 > 0 && (ud_is_sp (ptr_read_u8 p2 (e2 - 1))) != 0; e2 -= 1; end
-  i = 0; j = 0
-  while i < e1 && j < e2
-    c1 = ptr_read_u8 p1 i
-    c2 = ptr_read_u8 p2 j
-    s1 = ud_is_sp c1
-    s2 = ud_is_sp c2
-    if s1 != 0 || s2 != 0
-      if s1 != s2; return 0; end
-      while i < e1 && (ud_is_sp (ptr_read_u8 p1 i)) != 0; i += 1; end
-      while j < e2 && (ud_is_sp (ptr_read_u8 p2 j)) != 0; j += 1; end
-    else
-      if ic != 0; c1 = ud_lower c1; c2 = ud_lower c2; end
-      if c1 != c2; return 0; end
-      i += 1; j += 1
-    end
+  if e1 != e2; return 0; end
+  if e1 == 0; return 1; end
+  if ic != 0
+    if (mem_cmp_ci p1 e1 p2 e2) == 0 then 1 else 0 end
+  else
+    mem_eq p1 p2 e1
   end
-  if i == e1 && j == e2 then 1 else 0 end
 
 # Append normalized bytes of line p[0..l] into `dst` (bytes handle).
 io ud_norm_push (dst, p, l, norm_flags)
@@ -105,6 +127,17 @@ io ud_norm_push (dst, p, l, norm_flags)
         bytes_push_u8 dst c
         i += 1
       end
+    end
+  elif (norm_flags & 8) != 0
+    # -Z
+    e = l
+    while e > 0 && (ud_is_sp (ptr_read_u8 p (e - 1))) != 0; e -= 1; end
+    if ic != 0
+      for i 0 e
+        bytes_push_u8 dst (ud_lower (ptr_read_u8 p i))
+      end
+    else
+      if e > 0; bytes_push dst p e; end
     end
   else
     # -i only
@@ -549,4 +582,39 @@ io ud_build_changes (d:DiffCtx, a_del:u8[], b_ins:u8[])
     vec_push ch_sb sb
     vec_push ch_bc (ib - sb)
   end
+  0
+
+# Filter out change regions whose deleted & inserted lines are ALL blank (`len == 0`) for `-B`.
+io ud_filter_blank_changes (d:DiffCtx)
+  ch_sa:vec = d.ch_sa; ch_ac:vec = d.ch_ac
+  ch_sb:vec = d.ch_sb; ch_bc:vec = d.ch_bc
+  al_v:vec = d.a_len; bl_v:vec = d.b_len
+  nc = vec_len ch_sa
+  w = 0
+  for k 0 nc
+    sa = ch_sa[k]; ac = ch_ac[k]
+    sb = ch_sb[k]; bc = ch_bc[k]
+    has_nonblank = 0
+    for i sa (sa + ac)
+      if al_v[i] > 0; has_nonblank = 1; break; end
+    end
+    if has_nonblank == 0
+      for j sb (sb + bc)
+        if bl_v[j] > 0; has_nonblank = 1; break; end
+      end
+    end
+    if has_nonblank != 0
+      if w != k
+        vec_set ch_sa w sa
+        vec_set ch_ac w ac
+        vec_set ch_sb w sb
+        vec_set ch_bc w bc
+      end
+      w += 1
+    end
+  end
+  vec_trunc ch_sa w
+  vec_trunc ch_ac w
+  vec_trunc ch_sb w
+  vec_trunc ch_bc w
   0

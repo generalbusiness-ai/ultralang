@@ -7138,3 +7138,316 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v044_aot_strength_red_and_inline_push_i64() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v044_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Create a 70 KiB file so `file_read` genuinely uses read-only `mmap` (>= 64 KiB threshold).
+    let mmap_file = tmp.join("mmap_70k.txt");
+    let mut mmap_seed = Vec::with_capacity(70_000);
+    mmap_seed.extend_from_slice(b"MMAP_HEAD:");
+    mmap_seed.resize(70_000, b'A');
+    std::fs::write(&mmap_file, &mmap_seed).unwrap();
+    let mmap_path = mmap_file.to_string_lossy().replace('\\', "\\\\");
+
+    let src = format!(
+        r#"fn pure_strength_check (x:i64) -> i64
+  m1 = mul x 8
+  m2 = mul 16 x
+  m3 = mul x 1
+  m4 = mul x 0
+  m5 = mul x -1
+  u = and x 0x7FFFFFFFFFFFFFFF
+  d1 = divz u 8
+  d2 = divz u 10
+  d3 = divz u 100
+  d4 = divz u 3
+  d5 = divz u 1000000007
+  r1 = mod u 16
+  r2 = mod u 10
+  r3 = rem u 7
+  s1 = divz x 8
+  s2 = divz x 10
+  s3 = divz x -3
+  s4 = mod x 16
+  s5 = mod x 10
+  s6 = rem x 7
+  s7 = divz x -1
+  s8 = rem x -1
+  a0 = xor m1 m2
+  a1 = xor a0 m3
+  a2 = xor a1 m4
+  a3 = xor a2 m5
+  a4 = xor a3 d1
+  a5 = xor a4 d2
+  a6 = xor a5 d3
+  a7 = xor a6 d4
+  a8 = xor a7 d5
+  a9 = xor a8 r1
+  a10 = xor a9 r2
+  a11 = xor a10 r3
+  a12 = xor a11 s1
+  a13 = xor a12 s2
+  a14 = xor a13 s3
+  a15 = xor a14 s4
+  a16 = xor a15 s5
+  a17 = xor a16 s6
+  a18 = xor a17 s7
+  xor a18 s8
+
+io test_strength_case (x)
+  acc = 0
+  # Constant mul: power-of-2 (both operand orders), 0, 1, -1, large pow2
+  acc = (acc * 1315423911) ^ (x * 2) ^ (4 * x) ^ (x * 8) ^ (16 * x) ^ (x * 1024) ^ (x * 4611686018427387904) ^ (x * 0) ^ (x * 1) ^ (x * -1)
+  # Signed (unknown sign) div/mod: 0, 1, -1, pow2, non-pow2, negative, large
+  acc = (acc * 1315423911) ^ (x / 0) ^ (x / 1) ^ (x / -1) ^ (x / 2) ^ (x / 3) ^ (x / 7) ^ (x / 8) ^ (x / 10) ^ (x / 100) ^ (x / -3) ^ (x / -8) ^ (x / -10) ^ (x / 4611686018427387904) ^ (x / 9223372036854775807)
+  acc = (acc * 1315423911) ^ (x % 0) ^ (x % 1) ^ (x % 2) ^ (x % 3) ^ (x % 7) ^ (x % 8) ^ (x % 10) ^ (x % 16) ^ (x % 100) ^ (x % -3) ^ (x % -8) ^ (x % -10) ^ (x % 4611686018427387904) ^ (x % 9223372036854775807)
+  # Path-sensitive non_neg_cond_vars narrowing (`if x >= 0` & `while v > 0`)
+  p = 0
+  if x >= 0
+    p = (x / 2) ^ (x / 3) ^ (x / 8) ^ (x / 10) ^ (x / 100) ^ (x / 1000000007) ^ (x % 2) ^ (x % 8) ^ (x % 10) ^ (x % 100) ^ (x % 1000000007)
+  end
+  acc = (acc * 1315423911) ^ p
+  # Proven non-negative via mask & while-loop narrowing
+  u = x & 0x7FFFFFFFFFFFFFFF
+  acc = (acc * 1315423911) ^ (u / 2) ^ (u / 3) ^ (u / 5) ^ (u / 7) ^ (u / 8) ^ (u / 10) ^ (u / 100) ^ (u / 1000) ^ (u / 1000000007) ^ (u / 4611686018427387904) ^ (u / 9223372036854775807)
+  acc = (acc * 1315423911) ^ (u % 2) ^ (u % 3) ^ (u % 5) ^ (u % 7) ^ (u % 8) ^ (u % 10) ^ (u % 16) ^ (u % 100) ^ (u % 1000) ^ (u % 1000000007) ^ (u % 4611686018427387904) ^ (u % 9223372036854775807)
+  v = u
+  dsum = 0
+  while v > 0
+    dsum = dsum * 31 + (v % 10)
+    v = v / 10
+  end
+  acc = acc ^ dsum
+  # Proven non-negative via `for i 0 256`
+  fsum = 0
+  for i 0 256
+    fsum = fsum + (i / 10) + (i % 10) + (i / 8) + (i % 16) + (i / 3) + (i % 7)
+  end
+  return acc ^ fsum ^ (pure_strength_check x)
+
+io main ()
+  out = bytes_new 0
+  # 1. Strength reduction across edge cases: 0, 1, -1, pow2, non-pow2, i64::MIN, i64::MAX
+  cases = vec_new 32
+  vec_push cases 0
+  vec_push cases 1
+  vec_push cases -1
+  vec_push cases 2
+  vec_push cases -2
+  vec_push cases 3
+  vec_push cases -3
+  vec_push cases 7
+  vec_push cases -7
+  vec_push cases 8
+  vec_push cases -8
+  vec_push cases 10
+  vec_push cases -10
+  vec_push cases 16
+  vec_push cases -16
+  vec_push cases 99
+  vec_push cases -99
+  vec_push cases 100
+  vec_push cases -100
+  vec_push cases 1000000007
+  vec_push cases -1000000007
+  vec_push cases 4611686018427387904
+  vec_push cases -4611686018427387904
+  vec_push cases 9223372036854775806
+  vec_push cases 9223372036854775807
+  vec_push cases -9223372036854775807
+  vec_push cases (1 << 63)
+  nc = vec_len cases
+  for i 0 nc
+    bytes_push_i64 out (test_strength_case cases[i])
+    bytes_push_u8 out '\n'
+  end
+
+  # 2. Inline bytes_push_i64 edge cases: NULL no-op, 0, 1..9, multi-digit, negative, i64::MIN, i64::MAX, cap 0 growth
+  null_h = 0
+  bytes_push_i64 null_h 0
+  bytes_push_i64 null_h 123456789
+  bytes_push_i64 null_h (1 << 63)
+
+  b0 = bytes_new 0
+  bytes_push_i64 b0 0
+  bytes_push_u8 b0 ','
+  for d 1 10
+    bytes_push_i64 b0 d
+    bytes_push_u8 b0 ','
+  end
+  bytes_push_i64 b0 10
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 99
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 100
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 99999999
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 100000000
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 9223372036854775807
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 -1
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 -9
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 -10
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 -99
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 -100
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 -9223372036854775807
+  bytes_push_u8 b0 ','
+  bytes_push_i64 b0 (1 << 63)
+  bytes_push_u8 b0 '\n'
+
+  # 3. Promoted loop-carried bytes_push_i64 starting from cap 0 and cap 16
+  b_cap0 = bytes_new 0
+  for i 0 1024
+    bytes_push_i64 b_cap0 i
+    bytes_push_u8 b_cap0 ','
+  end
+  bytes_push_u8 b_cap0 '\n'
+
+  b_cap16 = bytes_new 16
+  for i 0 64
+    v = (1 << 63) + i * 288230376151711744
+    bytes_push_i64 b_cap16 v
+    bytes_push_u8 b_cap16 ','
+  end
+  bytes_push_u8 b_cap16 '\n'
+
+  # 4. Read-only mmap (>= 64 KiB) via file_read: non-promoted & promoted loop push_i64
+  m1 = file_read "{mmap_path}"
+  bytes_push_i64 m1 -42
+  bytes_push_u8 m1 ','
+  bytes_push_i64 m1 (1 << 63)
+  m1_ok = (bytes_len m1 == 70024) && (str_eq (bytes_ptr m1 + 70000) 24 "-42,-9223372036854775808")
+
+  m2 = file_read "{mmap_path}"
+  for i 0 5
+    bytes_push_i64 m2 i
+    bytes_push_u8 m2 ','
+  end
+  m2_ok = (bytes_len m2 == 70010) && (str_eq (bytes_ptr m2 + 70000) 10 "0,1,2,3,4,")
+
+  io_write 1 out
+  io_write 1 b0
+  io_write 1 b_cap0
+  io_write 1 b_cap16
+  res = bytes_new 8
+  bytes_push_i64 res (m1_ok && m2_ok)
+  bytes_push_u8 res '\n'
+  io_write 1 res
+"#
+    );
+
+    let app_path = tmp.join("v044_app.ultra");
+    let exe_path = tmp.join("v044_bin");
+    std::fs::write(&app_path, &src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+
+    // 1. `ultra check` (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v044 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success(),
+        "v044 JIT failed: stderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+    let jit_stdout = String::from_utf8(jit.stdout).expect("utf8 JIT stdout");
+    assert!(
+        jit_stdout.ends_with("\n1\n") && jit_stdout.contains("0,1,2,3,4,5,6,7,8,9,10,99,100,99999999,100000000,9223372036854775807,-1,-9,-10,-99,-100,-9223372036854775807,-9223372036854775808\n"),
+        "v044 JIT output missing expected lines: tail={:?}",
+        &jit_stdout[jit_stdout.len().saturating_sub(256)..]
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) & byte-for-byte parity with JIT
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v044 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success(),
+        "v044 AOT run failed: stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+    let aot_stdout = String::from_utf8(aot.stdout).expect("utf8 AOT stdout");
+    assert_eq!(
+        aot_stdout, jit_stdout,
+        "v044 AOT output must match JIT byte-for-byte"
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v044_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v044 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v044 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8(jit2.stdout).unwrap() == jit_stdout,
+        "v044 pulled re-run failed: stderr={}",
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

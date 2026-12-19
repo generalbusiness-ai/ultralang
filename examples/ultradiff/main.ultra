@@ -1,7 +1,9 @@
-# Drop-in POSIX `diff` CLI (`examples/ultradiff`) — 100% portable `ext:0`, AOT, macOS+Linux!
-# Uses built-in `file_read`, `dir_list_typed`, `path_stat`, `io_read_all`, `io_write`,
-# `mem_eq`, `mem_cmp`, `mem_cmp_ci`, `mem_find_u8`, `mem_count_u8`, `mem_hash`,
-# `map`/`map_sort`, `vec`, `bytes`, `array`, and `exit` — ZERO C `extern`s!
+# Drop-in macOS/POSIX `diff` CLI (`examples/ultradiff`) — 100% portable `ext:0`, AOT, macOS+Linux!
+# Uses `std/glob` + built-in `file_read`, `dir_list_typed`, `path_stat`, `io_read_all`, `io_write`,
+# `mem_eq`, `mem_cmp`, `mem_cmp_ci`, `mem_find_u8`, `mem_hash`, `map`/`map_sort`, `vec`, `bytes`,
+# `array`, and `exit` — ZERO C `extern`s!
+
+use std/glob
 
 io ud_err (msg_p, msg_l)
   io_write 2 "ultradiff: "
@@ -15,6 +17,18 @@ io ud_err_file (fp, fl, msg_p, msg_l)
   io_write 2 ": "
   io_write 2 msg_p msg_l
   io_write 2 "\n"
+  0
+
+io ud_usage ()
+  io_write 1 "usage: diff [-aBbdehinPpqrsTtuwZ] [-c | -e | -f | -n | -q | -u | -y]\n"
+  io_write 1 "            [-C num] [-U num] [-D sym] [-W num] [-L label]\n"
+  io_write 1 "            [-S name] [-x pat] [-X file] [--tabsize=num]\n"
+  io_write 1 "            [--strip-trailing-cr] [--suppress-common-lines] [--left-column]\n"
+  io_write 1 "            file1 file2\n"
+  0
+
+io ud_version ()
+  io_write 1 "ultradiff (UltraLang POSIX/macOS drop-in diff)\n"
   0
 
 io ud_parse_uint (p, n) -> i64
@@ -59,41 +73,124 @@ io ud_emit_brief (cfg:DiffCfg, p1, l1, p2, l2)
   ud_maybe_flush cfg
   0
 
-# Zero-alloc lockstep line comparator for `-q` when `-i`/`-b`/`-w` is enabled.
-# Returns 0 if equal, 1 if different.
-io ud_diff_brief_norm (ap, al, bp, bl, norm_flags, check_nl) -> i64
-  pa = 0; pb = 0
-  while pa < al && pb < bl
-    nla = mem_find_u8 (ap + pa) (al - pa) '\n'
-    la = if nla < 0 then (al - pa) else nla end
-    has_nla = if nla < 0 then 0 else 1 end
-    nlb = mem_find_u8 (bp + pb) (bl - pb) '\n'
-    lb = if nlb < 0 then (bl - pb) else nlb end
-    has_nlb = if nlb < 0 then 0 else 1 end
-    if (ud_norm_eq (ap + pa) la has_nla (bp + pb) lb has_nlb norm_flags check_nl) == 0
+io ud_emit_binary (cfg:DiffCfg, p1, l1, p2, l2)
+  out = cfg.out
+  bytes_push out "Binary files "
+  bytes_push out p1 l1
+  bytes_push out " and "
+  bytes_push out p2 l2
+  bytes_push out " differ\n"
+  ud_maybe_flush cfg
+  0
+
+io ud_emit_identical (cfg:DiffCfg, p1, l1, p2, l2)
+  out = cfg.out
+  bytes_push out "Files "
+  bytes_push out p1 l1
+  bytes_push out " and "
+  bytes_push out p2 l2
+  bytes_push out " are identical\n"
+  ud_maybe_flush cfg
+  0
+
+io ud_is_binary (bp, bl) -> i64
+  if bl <= 0; return 0; end
+  if (mem_find_u8 bp bl 0) >= 0 then 1 else 0 end
+
+io ud_is_excluded (cfg:DiffCfg, np, nl) -> i64
+  ep:vec = cfg.excl_p
+  el:vec = cfg.excl_l
+  n = vec_len ep
+  for i 0 n
+    if (glob_match ep[i] el[i] np nl) != 0
       return 1
     end
-    pa = if nla < 0 then al else (pa + nla + 1) end
-    pb = if nlb < 0 then bl else (pb + nlb + 1) end
   end
-  if pa < al || pb < bl then 1 else 0 end
+  0
+
+# Zero-alloc lockstep line comparator for `-q` when `-i`/`-b`/`-w`/`-Z`/`-B`/`--strip-trailing-cr` is enabled.
+# Returns 0 if equal, 1 if different.
+io ud_diff_brief_norm (ap, al, bp, bl, norm_flags, check_nl, strip_cr, ignore_blank) -> i64
+  pa = 0; pb = 0
+  while 1
+    # Advance A to next (non-blank if ignore_blank) line
+    la = -1; has_nla = 1; sa = 0
+    while pa < al
+      nla = mem_find_u8 (ap + pa) (al - pa) '\n'
+      sa = pa
+      la = if nla < 0 then (al - pa) else nla end
+      has_nla = if nla < 0 then 0 else 1 end
+      if strip_cr != 0 && la > 0 && (ptr_read_u8 (ap + sa) (la - 1)) == '\r'
+        la -= 1
+      end
+      pa = if nla < 0 then al else (pa + nla + 1) end
+      if ignore_blank != 0 && la == 0
+        la = -1
+        continue
+      end
+      break
+    end
+
+    # Advance B to next (non-blank if ignore_blank) line
+    lb = -1; has_nlb = 1; sb = 0
+    while pb < bl
+      nlb = mem_find_u8 (bp + pb) (bl - pb) '\n'
+      sb = pb
+      lb = if nlb < 0 then (bl - pb) else nlb end
+      has_nlb = if nlb < 0 then 0 else 1 end
+      if strip_cr != 0 && lb > 0 && (ptr_read_u8 (bp + sb) (lb - 1)) == '\r'
+        lb -= 1
+      end
+      pb = if nlb < 0 then bl else (pb + nlb + 1) end
+      if ignore_blank != 0 && lb == 0
+        lb = -1
+        continue
+      end
+      break
+    end
+
+    if la < 0 || lb < 0
+      return if la < 0 && lb < 0 then 0 else 1 end
+    end
+    if (ud_norm_eq (ap + sa) la has_nla (bp + sb) lb has_nlb norm_flags check_nl) == 0
+      return 1
+    end
+  end
+  0
 
 # Compare two in-memory buffers (ap[0..al] vs bp[0..bl]).
 # Returns 0 if identical, 1 if different.
 io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
   # 1. Instant whole-file SIMD `mem_eq` fast path (zero line splitting!)
   if al == bl && (al == 0 || (mem_eq ap bp al) != 0)
+    if cfg.report_ident != 0
+      ud_emit_identical cfg p1 l1 p2 l2
+    end
     return 0
   end
 
-  norm_flags = cfg.icase | (cfg.bspace << 1) | (cfg.wspace << 2)
+  # 2. Automatic binary file detection (NUL byte scan via SIMD memchr unless `-a`)
+  if cfg.force_text == 0
+    if (ud_is_binary ap al) != 0 || (ud_is_binary bp bl) != 0
+      if cfg.mode == 2
+        ud_emit_brief cfg p1 l1 p2 l2
+      else
+        ud_emit_binary cfg p1 l1 p2 l2
+      end
+      cfg.files_differ = 1
+      RECORD_DIFF
+      return 1
+    end
+  end
+
+  norm_flags = cfg.icase | (cfg.bspace << 1) | (cfg.wspace << 2) | (cfg.zspace << 3)
   check_nl = if cfg.bspace == 0 && cfg.wspace == 0 then 1 else 0 end
 
-  # 2. Fast `-q` brief mode (zero Myers!)
+  # 3. Fast `-q` brief mode (zero Myers!)
   if cfg.mode == 2
     diff = 1
-    if norm_flags != 0
-      diff = ud_diff_brief_norm ap al bp bl norm_flags check_nl
+    if norm_flags != 0 || cfg.strip_cr != 0 || cfg.ignore_blank != 0
+      diff = ud_diff_brief_norm ap al bp bl norm_flags check_nl cfg.strip_cr cfg.ignore_blank
     end
     if diff != 0
       ud_emit_brief cfg p1 l1 p2 l2
@@ -101,10 +198,13 @@ io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
       RECORD_DIFF
       return 1
     end
+    if cfg.report_ident != 0
+      ud_emit_identical cfg p1 l1 p2 l2
+    end
     return 0
   end
 
-  # 3. Split lines with pre-sized vecs using SIMD `mem_find_u8`
+  # 4. Split lines with pre-sized vecs using SIMD `mem_find_u8`
   d:DiffCtx = alloc DiffCtx
   d.ap = ap; d.al = al
   d.bp = bp; d.bl = bl
@@ -119,13 +219,13 @@ io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
   bl_v = vec_new est_b
   d.a_off = ao_v; d.a_len = al_v
   d.b_off = bo_v; d.b_len = bl_v
-  d.a_nonl = ud_split_lines ap al ao_v al_v
-  d.b_nonl = ud_split_lines bp bl bo_v bl_v
+  d.a_nonl = ud_split_lines ap al ao_v al_v cfg.strip_cr
+  d.b_nonl = ud_split_lines bp bl bo_v bl_v cfg.strip_cr
   na = vec_len ao_v
   nb = vec_len bo_v
   d.na = na; d.nb = nb
 
-  # 4. Trim common prefix & common suffix lines BEFORE hashing or Myers!
+  # 5. Trim common prefix & common suffix lines BEFORE hashing or Myers!
   pre = 0
   na_m1 = na - 1; nb_m1 = nb - 1
   while pre < na && pre < nb
@@ -152,6 +252,9 @@ io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
   mid_a = na - pre - suf
   mid_b = nb - pre - suf
   if mid_a == 0 && mid_b == 0
+    if cfg.report_ident != 0
+      ud_emit_identical cfg p1 l1 p2 l2
+    end
     return 0
   end
 
@@ -163,17 +266,15 @@ io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
   b_ins = array u8 (nb + 1)
 
   if mid_a == 0
-    # Pure insert in middle
     for j 0 mid_b
       b_ins[pre + j] = 1
     end
   elif mid_b == 0
-    # Pure delete in middle
     for i 0 mid_a
       a_del[pre + i] = 1
     end
   else
-    # 5. Hash trimmed middle lines (with normalized arena when -i/-b/-w)
+    # 6. Hash trimmed middle lines (with normalized arena when -i/-b/-w/-Z)
     d.ha = vec_new (mid_a + 1)
     d.hb = vec_new (mid_b + 1)
     if norm_flags != 0
@@ -189,7 +290,7 @@ io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
     end
     ud_hash_middle d
 
-    # 6. O(N+M) exact LCS-preserving unique-line filter
+    # 7. O(N+M) exact LCS-preserving unique-line filter
     ak = vec_new (mid_a + 1)
     bk = vec_new (mid_b + 1)
     d.a_keep = ak
@@ -198,7 +299,6 @@ io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
 
     ka = vec_len ak
     kb = vec_len bk
-    # Trim common prefix & suffix of kept lines BEFORE allocating Myers scratch arrays!
     k_pre = 0
     while k_pre < ka && k_pre < kb && (ud_mid_eq d ak[k_pre] bk[k_pre]) != 0
       k_pre += 1
@@ -218,7 +318,7 @@ io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
         a_del[pre + ak[k_pre + i]] = 1
       end
     elif rem_a > 0 && rem_b > 0
-      # 7. Linear-space bidirectional Myers O(ND) with bounded D_CAP
+      # 8. Linear-space bidirectional Myers O(ND) with bounded D_CAP
       d_cap = 8192
       max_d = (rem_a + rem_b + 1) / 2
       half = if max_d < d_cap then max_d else d_cap end
@@ -230,25 +330,44 @@ io ud_diff_bufs (cfg:DiffCfg, ap, al, bp, bl, p1, l1, p2, l2, in_dir) -> i64
     end
   end
 
-  # 8. Shift standalone change boundaries cleanly across identical lines
+  # 9. Shift standalone change boundaries cleanly across identical lines
   ud_shift_side_a d a_del b_ins
   ud_shift_side_b d a_del b_ins
 
-  # 9. Extract change regions and format output
+  # 10. Extract change regions (and optionally drop blank-only regions for `-B`)
   ch_sa = vec_new 16; ch_ac = vec_new 16
   ch_sb = vec_new 16; ch_bc = vec_new 16
   d.ch_sa = ch_sa; d.ch_ac = ch_ac
   d.ch_sb = ch_sb; d.ch_bc = ch_bc
   ud_build_changes d a_del b_ins
+  if cfg.ignore_blank != 0
+    ud_filter_blank_changes d
+  end
 
   if (vec_len ch_sa) == 0
+    if cfg.report_ident != 0
+      ud_emit_identical cfg p1 l1 p2 l2
+    end
     return 0
   end
 
   cfg.files_differ = 1
   RECORD_DIFF
-  if cfg.mode == 1
+  m = cfg.mode
+  if m == 1
     ud_fmt_unified cfg d p1 l1 p2 l2 in_dir
+  elif m == 3
+    ud_fmt_context cfg d p1 l1 p2 l2 in_dir
+  elif m == 4
+    ud_fmt_sdiff cfg d p1 l1 p2 l2 in_dir
+  elif m == 5
+    ud_fmt_ed cfg d p1 l1 p2 l2 in_dir
+  elif m == 6
+    ud_fmt_forward_ed cfg d p1 l1 p2 l2 in_dir
+  elif m == 7
+    ud_fmt_rcs cfg d p1 l1 p2 l2 in_dir
+  elif m == 8
+    ud_fmt_ifdef cfg d
   else
     ud_fmt_normal cfg d p1 l1 p2 l2 in_dir
   end
@@ -259,6 +378,9 @@ io ud_diff_files (cfg:DiffCfg, p1, l1, p2, l2, in_dir) -> i64
   is_s1 = str_eq p1 l1 "-"
   is_s2 = str_eq p2 l2 "-"
   if is_s1 != 0 && is_s2 != 0
+    if cfg.report_ident != 0
+      ud_emit_identical cfg p1 l1 p2 l2
+    end
     return 0
   end
 
@@ -289,6 +411,33 @@ io ud_diff_files (cfg:DiffCfg, p1, l1, p2, l2, in_dir) -> i64
   end
 
   ud_diff_bufs cfg (bytes_ptr fb1) (bytes_len fb1) (bytes_ptr fb2) (bytes_len fb2) p1 l1 p2 l2 in_dir
+
+# Compare one existing regular file against a virtual empty file (for `-N` / `-P`).
+# `side == 0`: p1 exists, p2 is virtual empty. `side == 1`: p1 is virtual empty, p2 exists.
+io ud_diff_file_vs_empty (cfg:DiffCfg, p1, l1, p2, l2, side) -> i64
+  if cfg.mode == 2
+    ud_emit_brief cfg p1 l1 p2 l2
+    cfg.files_differ = 1
+    RECORD_DIFF
+    return 1
+  end
+  if side == 0
+    fb = file_read p1 l1
+    if fb == 0
+      ud_err_file p1 l1 "No such file or directory" 25
+      cfg.had_err = 1; RECORD_ERR
+      return 2
+    end
+    ud_diff_bufs cfg (bytes_ptr fb) (bytes_len fb) p2 0 p1 l1 p2 l2 1
+  else
+    fb = file_read p2 l2
+    if fb == 0
+      ud_err_file p2 l2 "No such file or directory" 25
+      cfg.had_err = 1; RECORD_ERR
+      return 2
+    end
+    ud_diff_bufs cfg p1 0 (bytes_ptr fb) (bytes_len fb) p1 l1 p2 l2 1
+  end
 
 # Load directory entries into a sorted `map` (name -> kind byte 'f'|'d'|'l'|'?') via zero-lstat `dir_list_typed`.
 io ud_load_dir_map (dp, dl, m) -> i64
@@ -327,8 +476,56 @@ io ud_resolve_kind (kind, cp, cl) -> i64
     -1
   end
 
+# Recursively compare a directory existing only on one side against a virtual empty dir (`-rN` / `-rP`).
+# `side == 0`: d1 exists, d2 is virtual empty. `side == 1`: d1 is virtual empty, d2 exists.
+io ud_diff_dir_vs_empty (cfg:DiffCfg, d1, l1, d2, l2, side) -> i64
+  m = map_new
+  dp = if side == 0 then d1 else d2 end
+  dl = if side == 0 then l1 else l2 end
+  if (ud_load_dir_map dp dl m) < 0
+    ud_err_file dp dl "No such file or directory" 25
+    cfg.had_err = 1; RECORD_ERR
+    return 2
+  end
+  n = map_len m
+  c1 = bytes_new (l1 + 64)
+  c2 = bytes_new (l2 + 64)
+  for idx 0 n
+    np = map_key_ptr m idx
+    nl = map_key_len m idx
+    if cfg.start_l > 0 && (mem_cmp np nl cfg.start_p cfg.start_l) < 0
+      continue
+    end
+    if (ud_is_excluded cfg np nl) != 0
+      continue
+    end
+    ud_join_path c1 d1 l1 np nl
+    ud_join_path c2 d2 l2 np nl
+    cp1 = bytes_ptr c1; cl1 = bytes_len c1
+    cp2 = bytes_ptr c2; cl2 = bytes_len c2
+    real_p = if side == 0 then cp1 else cp2 end
+    real_l = if side == 0 then cl1 else cl2 end
+    k = ud_resolve_kind (map_val_i64 m idx) real_p real_l
+    if k < 0
+      ud_err_file real_p real_l "No such file or directory" 25
+      cfg.had_err = 1; RECORD_ERR
+    elif k == 'd'
+      ud_diff_dir_vs_empty cfg cp1 cl1 cp2 cl2 side
+    else
+      ud_diff_file_vs_empty cfg cp1 cl1 cp2 cl2 side
+    end
+  end
+  0
+
 # Recursive/non-recursive directory comparison using zero-lstat `dir_list_typed` + `map_sort`.
 io ud_diff_dirs (cfg:DiffCfg, d1, l1, d2, l2) -> i64
+  if cfg.mode == 8
+    ud_err "-D option not supported with directories" 40
+    cfg.had_err = 1
+    RECORD_ERR
+    return 2
+  end
+
   m1 = map_new
   if (ud_load_dir_map d1 l1 m1) < 0
     ud_err_file d1 l1 "No such file or directory" 25
@@ -358,6 +555,22 @@ io ud_diff_dirs (cfg:DiffCfg, d1, l1, d2, l2) -> i64
   out = cfg.out
 
   while i1 < n1 || i2 < n2
+    # Skip excluded or pre-starting-file entries on each side
+    if i1 < n1
+      np1 = map_key_ptr m1 i1; nl1 = map_key_len m1 i1
+      if (cfg.start_l > 0 && (mem_cmp np1 nl1 cfg.start_p cfg.start_l) < 0) || (ud_is_excluded cfg np1 nl1) != 0
+        i1 += 1
+        continue
+      end
+    end
+    if i2 < n2
+      np2 = map_key_ptr m2 i2; nl2 = map_key_len m2 i2
+      if (cfg.start_l > 0 && (mem_cmp np2 nl2 cfg.start_p cfg.start_l) < 0) || (ud_is_excluded cfg np2 nl2) != 0
+        i2 += 1
+        continue
+      end
+    end
+
     take = 0
     if i1 >= n1
       take = 2
@@ -375,24 +588,76 @@ io ud_diff_dirs (cfg:DiffCfg, d1, l1, d2, l2) -> i64
     end
 
     if take == 1
-      bytes_push out "Only in "
-      bytes_push out d1 d1_dl
-      bytes_push out ": "
-      bytes_push out (map_key_ptr m1 i1) (map_key_len m1 i1)
-      bytes_push_u8 out '\n'
-      ud_maybe_flush cfg
-      cfg.files_differ = 1
-      RECORD_DIFF
+      np = map_key_ptr m1 i1; nl = map_key_len m1 i1
+      if cfg.new_file != 0
+        ud_join_path c1 d1 l1 np nl
+        ud_join_path c2 d2 l2 np nl
+        cp1 = bytes_ptr c1; cl1 = bytes_len c1
+        cp2 = bytes_ptr c2; cl2 = bytes_len c2
+        k1 = ud_resolve_kind (map_val_i64 m1 i1) cp1 cl1
+        if k1 < 0
+          ud_err_file cp1 cl1 "No such file or directory" 25
+          cfg.had_err = 1; RECORD_ERR
+        elif k1 == 'd'
+          if cfg.recursive != 0
+            ud_diff_dir_vs_empty cfg cp1 cl1 cp2 cl2 0
+          else
+            bytes_push out "Common subdirectories: "
+            bytes_push out cp1 cl1
+            bytes_push out " and "
+            bytes_push out cp2 cl2
+            bytes_push_u8 out '\n'
+            ud_maybe_flush cfg
+          end
+        else
+          ud_diff_file_vs_empty cfg cp1 cl1 cp2 cl2 0
+        end
+      else
+        bytes_push out "Only in "
+        bytes_push out d1 d1_dl
+        bytes_push out ": "
+        bytes_push out np nl
+        bytes_push_u8 out '\n'
+        ud_maybe_flush cfg
+        cfg.files_differ = 1
+        RECORD_DIFF
+      end
       i1 += 1
     elif take == 2
-      bytes_push out "Only in "
-      bytes_push out d2 d2_dl
-      bytes_push out ": "
-      bytes_push out (map_key_ptr m2 i2) (map_key_len m2 i2)
-      bytes_push_u8 out '\n'
-      ud_maybe_flush cfg
-      cfg.files_differ = 1
-      RECORD_DIFF
+      np = map_key_ptr m2 i2; nl = map_key_len m2 i2
+      if cfg.new_file != 0 || cfg.uni_new_file != 0
+        ud_join_path c1 d1 l1 np nl
+        ud_join_path c2 d2 l2 np nl
+        cp1 = bytes_ptr c1; cl1 = bytes_len c1
+        cp2 = bytes_ptr c2; cl2 = bytes_len c2
+        k2 = ud_resolve_kind (map_val_i64 m2 i2) cp2 cl2
+        if k2 < 0
+          ud_err_file cp2 cl2 "No such file or directory" 25
+          cfg.had_err = 1; RECORD_ERR
+        elif k2 == 'd'
+          if cfg.recursive != 0
+            ud_diff_dir_vs_empty cfg cp1 cl1 cp2 cl2 1
+          else
+            bytes_push out "Common subdirectories: "
+            bytes_push out cp1 cl1
+            bytes_push out " and "
+            bytes_push out cp2 cl2
+            bytes_push_u8 out '\n'
+            ud_maybe_flush cfg
+          end
+        else
+          ud_diff_file_vs_empty cfg cp1 cl1 cp2 cl2 1
+        end
+      else
+        bytes_push out "Only in "
+        bytes_push out d2 d2_dl
+        bytes_push out ": "
+        bytes_push out np nl
+        bytes_push_u8 out '\n'
+        ud_maybe_flush cfg
+        cfg.files_differ = 1
+        RECORD_DIFF
+      end
       i2 += 1
     else
       np = map_key_ptr m1 i1
@@ -464,6 +729,27 @@ io ud_record_label (cfg:DiffCfg, lp, ll)
   end
   0
 
+io ud_add_excl (cfg:DiffCfg, pp, pl)
+  ep:vec = cfg.excl_p
+  el:vec = cfg.excl_l
+  vec_push ep pp
+  vec_push el pl
+  0
+
+io ud_load_excl_file (cfg:DiffCfg, fp, fl, keep_bufs:vec) -> i64
+  fb = file_read fp fl
+  if fb == 0
+    ud_err_file fp fl "No such file or directory" 25
+    return -1
+  end
+  vec_push keep_bufs fb
+  for_lines lp ll in fb
+    if ll > 0
+      ud_add_excl cfg lp ll
+    end
+  end
+  0
+
 io ud_push_opt (cfg:DiffCfg, ap, al)
   os = cfg.opt_str
   bytes_push_u8 os ' '
@@ -477,7 +763,25 @@ io main ()
   cfg.icase = 0
   cfg.bspace = 0
   cfg.wspace = 0
+  cfg.zspace = 0
+  cfg.ignore_blank = 0
+  cfg.strip_cr = 0
+  cfg.expand_tabs = 0
+  cfg.initial_tab = 0
+  cfg.tabsize = 8
+  cfg.force_text = 0
+  cfg.show_c_func = 0
+  cfg.report_ident = 0
+  cfg.width = 130
+  cfg.suppress_common = 0
+  cfg.left_column = 0
+  cfg.ifdef_p = 0; cfg.ifdef_l = 0
   cfg.recursive = 0
+  cfg.new_file = 0
+  cfg.uni_new_file = 0
+  cfg.start_p = 0; cfg.start_l = 0
+  cfg.excl_p = vec_new 8
+  cfg.excl_l = vec_new 8
   cfg.has_label1 = 0
   cfg.label1_p = 0; cfg.label1_l = 0
   cfg.has_label2 = 0
@@ -487,6 +791,7 @@ io main ()
   cfg.had_err = 0
   cfg.out = bytes_new 65536
 
+  excl_bufs = vec_new 4
   pos_p = vec_new 4
   pos_l = vec_new 4
   seen_dd = 0
@@ -509,7 +814,13 @@ io main ()
     end
     if (ptr_read_u8 ap 1) == '-'
       # Long option
-      if (str_eq ap al "--unified") != 0
+      if (str_eq ap al "--help") != 0
+        ud_usage
+        exit 0
+      elif (str_eq ap al "--version") != 0
+        ud_version
+        exit 0
+      elif (str_eq ap al "--unified") != 0
         cfg.mode = 1; cfg.ctx = 3
         ud_push_opt cfg ap al
         i += 1
@@ -522,6 +833,19 @@ io main ()
         cfg.mode = 1; cfg.ctx = nv
         ud_push_opt cfg ap al
         i += 1
+      elif (str_eq ap al "--context") != 0
+        cfg.mode = 3; cfg.ctx = 3
+        ud_push_opt cfg ap al
+        i += 1
+      elif (ud_starts_with ap al "--context=" 10) != 0
+        nv = ud_parse_uint (ap + 10) (al - 10)
+        if nv < 0
+          ud_err "invalid context length" 22
+          exit 2
+        end
+        cfg.mode = 3; cfg.ctx = nv
+        ud_push_opt cfg ap al
+        i += 1
       elif (str_eq ap al "--brief") != 0
         cfg.mode = 2
         ud_push_opt cfg ap al
@@ -530,8 +854,97 @@ io main ()
         cfg.mode = 0
         ud_push_opt cfg ap al
         i += 1
+      elif (str_eq ap al "--side-by-side") != 0
+        cfg.mode = 4
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--ed") != 0
+        cfg.mode = 5
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--forward-ed") != 0
+        cfg.mode = 6
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--rcs") != 0
+        cfg.mode = 7
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--ifdef") != 0
+        if i + 1 >= argc
+          ud_err "option '--ifdef' requires an argument" 37
+          exit 2
+        end
+        cfg.mode = 8
+        cfg.ifdef_p = arg_ptr (i + 1); cfg.ifdef_l = arg_len (i + 1)
+        ud_push_opt cfg ap al
+        ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        i += 2
+      elif (ud_starts_with ap al "--ifdef=" 8) != 0
+        cfg.mode = 8
+        cfg.ifdef_p = ap + 8; cfg.ifdef_l = al - 8
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--width") != 0
+        if i + 1 >= argc
+          ud_err "option '--width' requires an argument" 37
+          exit 2
+        end
+        nv = ud_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
+        if nv < 1
+          ud_err "invalid width" 13
+          exit 2
+        end
+        cfg.width = nv
+        ud_push_opt cfg ap al
+        ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        i += 2
+      elif (ud_starts_with ap al "--width=" 8) != 0
+        nv = ud_parse_uint (ap + 8) (al - 8)
+        if nv < 1
+          ud_err "invalid width" 13
+          exit 2
+        end
+        cfg.width = nv
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--suppress-common-lines") != 0
+        cfg.suppress_common = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--left-column") != 0
+        cfg.left_column = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--tabsize") != 0
+        if i + 1 >= argc
+          ud_err "option '--tabsize' requires an argument" 39
+          exit 2
+        end
+        nv = ud_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
+        if nv < 1
+          ud_err "invalid tabsize" 15
+          exit 2
+        end
+        cfg.tabsize = nv
+        ud_push_opt cfg ap al
+        ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        i += 2
+      elif (ud_starts_with ap al "--tabsize=" 10) != 0
+        nv = ud_parse_uint (ap + 10) (al - 10)
+        if nv < 1
+          ud_err "invalid tabsize" 15
+          exit 2
+        end
+        cfg.tabsize = nv
+        ud_push_opt cfg ap al
+        i += 1
       elif (str_eq ap al "--ignore-case") != 0
         cfg.icase = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--no-ignore-case") != 0
+        cfg.icase = 0
         ud_push_opt cfg ap al
         i += 1
       elif (str_eq ap al "--ignore-space-change") != 0
@@ -542,11 +955,94 @@ io main ()
         cfg.wspace = 1
         ud_push_opt cfg ap al
         i += 1
+      elif (str_eq ap al "--ignore-trailing-space") != 0
+        cfg.zspace = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--ignore-blank-lines") != 0
+        cfg.ignore_blank = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--strip-trailing-cr") != 0
+        cfg.strip_cr = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--expand-tabs") != 0
+        cfg.expand_tabs = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--initial-tab") != 0
+        cfg.initial_tab = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--show-c-function") != 0
+        cfg.show_c_func = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--report-identical-files") != 0
+        cfg.report_ident = 1
+        ud_push_opt cfg ap al
+        i += 1
       elif (str_eq ap al "--recursive") != 0
         cfg.recursive = 1
         ud_push_opt cfg ap al
         i += 1
+      elif (str_eq ap al "--new-file") != 0
+        cfg.new_file = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--unidirectional-new-file") != 0
+        cfg.uni_new_file = 1
+        ud_push_opt cfg ap al
+        i += 1
       elif (str_eq ap al "--text") != 0
+        cfg.force_text = 1
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--minimal") != 0 || (str_eq ap al "--speed-large-files") != 0 || (str_eq ap al "--no-ignore-file-name-case") != 0 || (str_eq ap al "--color=never") != 0
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--exclude") != 0
+        if i + 1 >= argc
+          ud_err "option '--exclude' requires an argument" 39
+          exit 2
+        end
+        ud_add_excl cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        ud_push_opt cfg ap al
+        ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        i += 2
+      elif (ud_starts_with ap al "--exclude=" 10) != 0
+        ud_add_excl cfg (ap + 10) (al - 10)
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--exclude-from") != 0
+        if i + 1 >= argc
+          ud_err "option '--exclude-from' requires an argument" 44
+          exit 2
+        end
+        if (ud_load_excl_file cfg (arg_ptr (i + 1)) (arg_len (i + 1)) excl_bufs) < 0
+          exit 2
+        end
+        ud_push_opt cfg ap al
+        ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        i += 2
+      elif (ud_starts_with ap al "--exclude-from=" 15) != 0
+        if (ud_load_excl_file cfg (ap + 15) (al - 15) excl_bufs) < 0
+          exit 2
+        end
+        ud_push_opt cfg ap al
+        i += 1
+      elif (str_eq ap al "--starting-file") != 0
+        if i + 1 >= argc
+          ud_err "option '--starting-file' requires an argument" 45
+          exit 2
+        end
+        cfg.start_p = arg_ptr (i + 1); cfg.start_l = arg_len (i + 1)
+        ud_push_opt cfg ap al
+        ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+        i += 2
+      elif (ud_starts_with ap al "--starting-file=" 16) != 0
+        cfg.start_p = ap + 16; cfg.start_l = al - 16
         ud_push_opt cfg ap al
         i += 1
       elif (str_eq ap al "--label") != 0
@@ -567,25 +1063,59 @@ io main ()
         exit 2
       end
     else
-      # Combined short options (-ru, -U3, -U 3, -L foo, -ibw, etc.)
+      # Combined short options (-ruN, -U3, -C2, -W80, -DFOO, -x*.tmp, -Sfoo, -Lfoo, -ibwBZ, etc.)
       ud_push_opt cfg ap al
       j = 1
       adv = 1
       while j < al
         ch = ptr_read_u8 ap j
-        if ch == 'u'
+        if ch == 'h'
+          ud_usage
+          exit 0
+        elif ch == 'v'
+          ud_version
+          exit 0
+        elif ch == 'u'
           cfg.mode = 1; cfg.ctx = 3; j += 1
+        elif ch == 'c'
+          cfg.mode = 3; cfg.ctx = 3; j += 1
         elif ch == 'q'
           cfg.mode = 2; j += 1
+        elif ch == 'y'
+          cfg.mode = 4; j += 1
+        elif ch == 'e'
+          cfg.mode = 5; j += 1
+        elif ch == 'f'
+          cfg.mode = 6; j += 1
+        elif ch == 'n'
+          cfg.mode = 7; j += 1
         elif ch == 'i'
           cfg.icase = 1; j += 1
         elif ch == 'b'
           cfg.bspace = 1; j += 1
         elif ch == 'w'
           cfg.wspace = 1; j += 1
+        elif ch == 'Z'
+          cfg.zspace = 1; j += 1
+        elif ch == 'B'
+          cfg.ignore_blank = 1; j += 1
+        elif ch == 't'
+          cfg.expand_tabs = 1; j += 1
+        elif ch == 'T'
+          cfg.initial_tab = 1; j += 1
+        elif ch == 'a'
+          cfg.force_text = 1; j += 1
+        elif ch == 'p'
+          cfg.show_c_func = 1; j += 1
+        elif ch == 's'
+          cfg.report_ident = 1; j += 1
         elif ch == 'r'
           cfg.recursive = 1; j += 1
-        elif ch == 'a'
+        elif ch == 'N'
+          cfg.new_file = 1; j += 1
+        elif ch == 'P'
+          cfg.uni_new_file = 1; j += 1
+        elif ch == 'd'
           j += 1
         elif ch == 'U'
           if j + 1 < al
@@ -607,6 +1137,116 @@ io main ()
               exit 2
             end
             cfg.mode = 1; cfg.ctx = nv
+            ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            adv = 2
+            break
+          end
+        elif ch == 'C'
+          if j + 1 < al
+            nv = ud_parse_uint (ap + j + 1) (al - j - 1)
+            if nv < 0
+              ud_err "invalid context length" 22
+              exit 2
+            end
+            cfg.mode = 3; cfg.ctx = nv
+            break
+          else
+            if i + 1 >= argc
+              ud_err "option '-C' requires an argument" 32
+              exit 2
+            end
+            nv = ud_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
+            if nv < 0
+              ud_err "invalid context length" 22
+              exit 2
+            end
+            cfg.mode = 3; cfg.ctx = nv
+            ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            adv = 2
+            break
+          end
+        elif ch == 'W'
+          if j + 1 < al
+            nv = ud_parse_uint (ap + j + 1) (al - j - 1)
+            if nv < 1
+              ud_err "invalid width" 13
+              exit 2
+            end
+            cfg.width = nv
+            break
+          else
+            if i + 1 >= argc
+              ud_err "option '-W' requires an argument" 32
+              exit 2
+            end
+            nv = ud_parse_uint (arg_ptr (i + 1)) (arg_len (i + 1))
+            if nv < 1
+              ud_err "invalid width" 13
+              exit 2
+            end
+            cfg.width = nv
+            ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            adv = 2
+            break
+          end
+        elif ch == 'D'
+          if j + 1 < al
+            cfg.mode = 8
+            cfg.ifdef_p = ap + j + 1; cfg.ifdef_l = al - j - 1
+            break
+          else
+            if i + 1 >= argc
+              ud_err "option '-D' requires an argument" 32
+              exit 2
+            end
+            cfg.mode = 8
+            cfg.ifdef_p = arg_ptr (i + 1); cfg.ifdef_l = arg_len (i + 1)
+            ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            adv = 2
+            break
+          end
+        elif ch == 'x'
+          if j + 1 < al
+            ud_add_excl cfg (ap + j + 1) (al - j - 1)
+            break
+          else
+            if i + 1 >= argc
+              ud_err "option '-x' requires an argument" 32
+              exit 2
+            end
+            ud_add_excl cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            adv = 2
+            break
+          end
+        elif ch == 'X'
+          if j + 1 < al
+            if (ud_load_excl_file cfg (ap + j + 1) (al - j - 1) excl_bufs) < 0
+              exit 2
+            end
+            break
+          else
+            if i + 1 >= argc
+              ud_err "option '-X' requires an argument" 32
+              exit 2
+            end
+            if (ud_load_excl_file cfg (arg_ptr (i + 1)) (arg_len (i + 1)) excl_bufs) < 0
+              exit 2
+            end
+            ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
+            adv = 2
+            break
+          end
+        elif ch == 'S'
+          if j + 1 < al
+            cfg.start_p = ap + j + 1; cfg.start_l = al - j - 1
+            break
+          else
+            if i + 1 >= argc
+              ud_err "option '-S' requires an argument" 32
+              exit 2
+            end
+            cfg.start_p = arg_ptr (i + 1); cfg.start_l = arg_len (i + 1)
             ud_push_opt cfg (arg_ptr (i + 1)) (arg_len (i + 1))
             adv = 2
             break
@@ -673,6 +1313,10 @@ io main ()
       else
         ud_diff_files cfg p1 l1 p2 l2 0
       end
+    else
+      if cfg.report_ident != 0
+        ud_emit_identical cfg p1 l1 p2 l2
+      end
     end
   else
     st1 = path_stat p1 l1
@@ -703,8 +1347,8 @@ io main ()
         ud_join_path j2 p2 l2 (p1 + bs) (be - bs)
         ud_diff_files cfg p1 l1 (bytes_ptr j2) (bytes_len j2) 0
       else
-        # Instant O(1) `-q` stat-size fast path (zero file read when sizes differ!)
-        if cfg.mode == 2 && cfg.icase == 0 && cfg.bspace == 0 && cfg.wspace == 0 && st1 >= 0 && st2 >= 0 && st1 != st2
+        # Instant O(1) `-q` stat-size fast path (zero file read when sizes differ & no norm/blank/cr flags!)
+        if cfg.mode == 2 && cfg.icase == 0 && cfg.bspace == 0 && cfg.wspace == 0 && cfg.zspace == 0 && cfg.ignore_blank == 0 && cfg.strip_cr == 0 && st1 >= 0 && st2 >= 0 && st1 != st2
           ud_emit_brief cfg p1 l1 p2 l2
           cfg.files_differ = 1
           RECORD_DIFF
