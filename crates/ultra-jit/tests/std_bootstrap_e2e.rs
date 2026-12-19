@@ -1709,7 +1709,10 @@ end
     app_dirs.sort();
     assert_eq!(app_dirs.len(), 34, "expected 34 examples/*/ apps");
     let mut total_states: usize = 0;
+    let mut exh_true: usize = 0;
+    let mut bounded_apps: Vec<String> = Vec::new();
     for app in &app_dirs {
+        let app_name = app.file_name().unwrap().to_str().unwrap().to_string();
         let p_chk = Command::new(&nat_s3)
             .env("PATH", "")
             .args([
@@ -1722,12 +1725,18 @@ end
             .expect("ultrac_native_s3 check app");
         let out = String::from_utf8_lossy(&p_chk.stdout);
         assert!(
-            p_chk.status.success() && out.contains("exhaustive:true"),
+            p_chk.status.success()
+                && (out.contains("exhaustive:true") || out.contains("exhaustive:false")),
             "ultrac_native_s3 check failed on {}: stdout={:?} stderr={:?}",
             app.display(),
             out,
             String::from_utf8_lossy(&p_chk.stderr)
         );
+        if out.contains("exhaustive:true") {
+            exh_true += 1;
+        } else {
+            bounded_apps.push(app_name);
+        }
         let st_tok = out
             .split_whitespace()
             .find_map(|w| w.strip_prefix("states:"))
@@ -1736,8 +1745,20 @@ end
         total_states += st_n;
     }
     assert_eq!(
-        total_states, 11_159,
-        "expected exact 11,159 reachable states across 34/34 examples/*/"
+        total_states, 27_931,
+        "expected exact 27,931 reachable states across 34/34 examples/*/"
+    );
+    assert_eq!(exh_true, 29, "expected 29 exhaustive:true apps");
+    assert_eq!(
+        bounded_apps,
+        vec![
+            "chat_server",
+            "http_server",
+            "rate_limiter",
+            "redis",
+            "task_queue"
+        ],
+        "expected exact 5 honestly bounded apps"
     );
 
     // Deliberately buggy schema.ultra MUST exit 1 with exact violated invariant + shortest trace!
@@ -3239,9 +3260,9 @@ function readBytes(ex, h) {{
 function readStr(ex, h) {{ return new TextDecoder().decode(readBytes(ex, h)); }}
 const chk = (await WebAssembly.instantiate(fs.readFileSync({chk:?}))).instance.exports;
 const tqSrc = fs.readdirSync({root:?} + "/examples/task_queue").filter(f => f.endsWith(".ultra")).sort().map(f => fs.readFileSync({root:?} + "/examples/task_queue/" + f, "utf8")).join("\n");
-for (const [src, exp] of [[fs.readFileSync({root:?} + "/examples/ultrac/schema.ultra", "utf8"), 36n], [fs.readFileSync({root:?} + "/examples/ultratar/schema.ultra", "utf8"), 19n], [tqSrc, 2758n]]) {{
+for (const [src, exp, expExh] of [[fs.readFileSync({root:?} + "/examples/ultrac/schema.ultra", "utf8"), 36n, 1n], [fs.readFileSync({root:?} + "/examples/ultratar/schema.ultra", "utf8"), 37n, 1n], [tqSrc, 12352n, 0n]]) {{
   const s = writeStr(chk, src); const ch = chk.checker_parse(s.ptr, s.len);
-  if (chk.checker_run(ch, 50000n) !== 1n || chk.checker_exhaustive(ch) !== 1n || chk.checker_states(ch) !== exp) throw new Error("checker mismatch");
+  if (chk.checker_run(ch, 4096n) !== 1n || chk.checker_exhaustive(ch) !== expExh || chk.checker_states(ch) !== exp) throw new Error("checker mismatch");
 }}
 const buggy = "state AuthBug\nreg connected 0..1 0\nreg authed 0..1 0\nreg secret_read 0..2 0\ninv no_unauth_secret expr secret_read <= 1 || authed == 1\ntx CONNECT ()\nguard connected == 0\nconnected = 1\ntx AUTH ()\nguard connected == 1 && authed == 0\nauthed = 1\ntx SKIP_AUTH_BUG ()\nguard connected == 1 && authed == 0\nsecret_read = 1\ntx ACCESS_SECRET ()\nguard connected == 1 && secret_read == 1\nsecret_read = 2\n";
 {{ const s = writeStr(chk, buggy); const ch = chk.checker_parse(s.ptr, s.len);
@@ -3358,7 +3379,7 @@ fn ultrac_v062_wasm_in_wasm_fixed_point_and_4target_e2e() {
     let uc_s1_bytes = std::fs::read(&uc_s1_w).unwrap();
     let chk_bytes = std::fs::read(&chk_w).unwrap();
     assert!(uc_s1_bytes.len() < 1_450_000, "ultrac_compiler.wasm={} >= 1,450,000", uc_s1_bytes.len());
-    assert!(chk_bytes.len() < 235_000, "checker.wasm={} >= 235,000", chk_bytes.len());
+    assert!(chk_bytes.len() < 265_000, "checker.wasm={} >= 265,000", chk_bytes.len());
 
     // Canonical BLAKE3 harness for 4-target cross-runtime parity
     let b3_src = format!(

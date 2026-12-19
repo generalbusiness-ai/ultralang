@@ -79,6 +79,15 @@ impl CheckedModule {
 }
 
 pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
+    // Check handle provenance on typed local bindings (`x:bytes = ...`, `x:vec = ...`,
+    // `x:MyStruct = ...`) BEFORE `module.finalize()` lowers `__struct_cast` away.
+    for io in &module.ios {
+        check_io_handle_provenance(&io.name, &io.params, &io.body)?;
+    }
+    for t in &module.tests {
+        check_io_handle_provenance(&format!("test {}", t.name), &t.params, &t.body)?;
+    }
+
     // Ensure structs, unified calls, and named columns are resolved even if a caller
     // passed a manually constructed or un-finalized `Module`.
     module.finalize().map_err(|msg| CheckError::IoError {
@@ -204,6 +213,7 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
             &bound_vars,
             0,
         )?;
+        check_io_handle_provenance(&io.name, &io.params, &io.body)?;
     }
 
     for t in &module.tests {
@@ -223,6 +233,7 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
             &bound_vars,
             0,
         )?;
+        check_io_handle_provenance(&format!("test {}", t.name), &t.params, &t.body)?;
     }
 
     Ok(CheckedModule {
@@ -230,6 +241,440 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
         fns: checked_fns,
         txs: checked_txs,
     })
+}
+
+/// Static handle-provenance lattice for `io` / `test` blocks: prevents forged raw integer
+/// literals (e.g. `b:bytes = 1`, `v:vec = 7`) and pure scalar arithmetic (e.g. `b:bytes = 1 + 2`)
+/// from being used as runtime container/struct handles while permitting valid allocators, struct
+/// field loads, parameters, and the `0` null-handle sentinel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandleProv {
+    /// Valid handle, allocator result, pointer, param, struct/table/vec load, or opaque call.
+    MayBeHandle,
+    /// `0` null-handle sentinel.
+    NullLit,
+    /// Pointer arithmetic derived from a valid pointer/handle (`ptr +/- offset`).
+    PtrArith,
+    /// String literal pointer (valid raw pointer, not an opaque container handle).
+    StrLit,
+    /// Raw non-zero integer literal (never a valid handle or pointer).
+    ForgedLit(i64),
+    /// Pure non-handle scalar computation (never a valid handle or pointer).
+    ScalarNonHandle,
+}
+
+fn join_prov(a: HandleProv, b: HandleProv) -> HandleProv {
+    if a == b {
+        return a;
+    }
+    match (a, b) {
+        (HandleProv::NullLit, other) | (other, HandleProv::NullLit) => other,
+        (HandleProv::MayBeHandle, HandleProv::PtrArith)
+        | (HandleProv::PtrArith, HandleProv::MayBeHandle) => HandleProv::PtrArith,
+        (HandleProv::MayBeHandle, _) | (_, HandleProv::MayBeHandle) => HandleProv::MayBeHandle,
+        (HandleProv::PtrArith, _) | (_, HandleProv::PtrArith) => HandleProv::PtrArith,
+        (HandleProv::StrLit, _) | (_, HandleProv::StrLit) => HandleProv::StrLit,
+        (HandleProv::ForgedLit(_), HandleProv::ForgedLit(_))
+        | (HandleProv::ForgedLit(_), HandleProv::ScalarNonHandle)
+        | (HandleProv::ScalarNonHandle, HandleProv::ForgedLit(_))
+        | (HandleProv::ScalarNonHandle, HandleProv::ScalarNonHandle) => {
+            HandleProv::ScalarNonHandle
+        }
+    }
+}
+
+fn prov_of_arg(arg: &ultra_ir::IoArg, env: &HashMap<String, HandleProv>) -> HandleProv {
+    match arg {
+        ultra_ir::IoArg::Lit(0) => HandleProv::NullLit,
+        ultra_ir::IoArg::Lit(n) => HandleProv::ForgedLit(*n),
+        ultra_ir::IoArg::Str(_) => HandleProv::StrLit,
+        ultra_ir::IoArg::Var(name) => env.get(name).copied().unwrap_or(HandleProv::MayBeHandle),
+    }
+}
+
+fn describe_forged_prov(prov: HandleProv, arg: &ultra_ir::IoArg) -> String {
+    let via = match arg {
+        ultra_ir::IoArg::Var(v) => format!(" via `{v}`"),
+        _ => String::new(),
+    };
+    match prov {
+        HandleProv::ForgedLit(n) => format!("forged integer literal `{n}`{via}"),
+        HandleProv::ScalarNonHandle => format!("non-handle scalar expression{via}"),
+        HandleProv::PtrArith => format!("pointer arithmetic expression{via}"),
+        HandleProv::StrLit => format!("string literal{via}"),
+        HandleProv::MayBeHandle | HandleProv::NullLit => "handle".into(),
+    }
+}
+
+fn require_container_handle(
+    io_name: &str,
+    context: &str,
+    expected_ty: &str,
+    arg: &ultra_ir::IoArg,
+    env: &HashMap<String, HandleProv>,
+) -> Result<(), CheckError> {
+    let prov = prov_of_arg(arg, env);
+    match prov {
+        HandleProv::MayBeHandle | HandleProv::NullLit => Ok(()),
+        other => Err(CheckError::IoError {
+            io: io_name.to_string(),
+            msg: format!(
+                "forged handle in {context}: expected a valid `{expected_ty}` handle, got {}",
+                describe_forged_prov(other, arg)
+            ),
+        }),
+    }
+}
+
+fn require_raw_ptr(
+    io_name: &str,
+    context: &str,
+    arg: &ultra_ir::IoArg,
+    env: &HashMap<String, HandleProv>,
+) -> Result<(), CheckError> {
+    let prov = prov_of_arg(arg, env);
+    match prov {
+        HandleProv::MayBeHandle
+        | HandleProv::NullLit
+        | HandleProv::PtrArith
+        | HandleProv::StrLit => Ok(()),
+        other => Err(CheckError::IoError {
+            io: io_name.to_string(),
+            msg: format!(
+                "forged handle in {context}: expected a valid pointer/struct handle, got {}",
+                describe_forged_prov(other, arg)
+            ),
+        }),
+    }
+}
+
+fn check_and_infer_handle_expr(
+    io_name: &str,
+    bound_target: Option<&str>,
+    expr: &IoExpr,
+    env: &HashMap<String, HandleProv>,
+) -> Result<HandleProv, CheckError> {
+    match expr {
+        IoExpr::ExtCall { name, args } if name == "__struct_cast" => {
+            if let (Some(ultra_ir::IoArg::Str(ty_name)), Some(val_arg)) =
+                (args.first(), args.get(1))
+            {
+                let target_desc = match bound_target {
+                    Some(v) => format!("`{v}:{ty_name}`"),
+                    None => format!("typed binding `:{ty_name}`"),
+                };
+                require_container_handle(io_name, &target_desc, ty_name, val_arg, env)?;
+            }
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::Val(a) => Ok(prov_of_arg(a, env)),
+        IoExpr::Bin { op, a, b } => {
+            let pa = prov_of_arg(a, env);
+            let pb = prov_of_arg(b, env);
+            let is_ptr_like = |p: HandleProv| {
+                matches!(
+                    p,
+                    HandleProv::MayBeHandle | HandleProv::PtrArith | HandleProv::StrLit
+                )
+            };
+            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or)
+                && (is_ptr_like(pa) || is_ptr_like(pb))
+            {
+                Ok(HandleProv::PtrArith)
+            } else {
+                Ok(HandleProv::ScalarNonHandle)
+            }
+        }
+        IoExpr::Un { .. } => Ok(HandleProv::ScalarNonHandle),
+        IoExpr::Sel { t, f, .. } => Ok(join_prov(prov_of_arg(t, env), prov_of_arg(f, env))),
+
+        // Bytes handle consumers
+        IoExpr::BytesPtr { buf } => {
+            require_container_handle(io_name, "`bytes_ptr`", "bytes", buf, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::BytesLen { buf } => {
+            require_container_handle(io_name, "`bytes_len`", "bytes", buf, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
+        IoExpr::BytesGet { buf, .. } => {
+            require_container_handle(io_name, "`bytes_get`", "bytes", buf, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
+
+        // Vec handle consumers
+        IoExpr::VecGet { vec, .. } => {
+            require_container_handle(io_name, "`vec_get`", "vec", vec, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::VecPop { vec } => {
+            require_container_handle(io_name, "`vec_pop`", "vec", vec, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::VecLen { vec } => {
+            require_container_handle(io_name, "`vec_len`", "vec", vec, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
+        IoExpr::VecPtr { vec } => {
+            require_container_handle(io_name, "`vec_ptr`", "vec", vec, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+
+        // Map handle consumers
+        IoExpr::MapGetPtr { map, .. } | IoExpr::MapKeyPtr { map, .. } | IoExpr::MapValPtr { map, .. } => {
+            require_container_handle(io_name, "`map` op", "map", map, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::MapGetI64 { map, .. } | IoExpr::MapValI64 { map, .. } => {
+            require_container_handle(io_name, "`map` op", "map", map, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::MapGetLen { map, .. }
+        | IoExpr::MapHas { map, .. }
+        | IoExpr::MapDel { map, .. }
+        | IoExpr::MapLen { map }
+        | IoExpr::MapKeyLen { map, .. }
+        | IoExpr::MapValLen { map, .. }
+        | IoExpr::MapAddI64 { map, .. } => {
+            require_container_handle(io_name, "`map` op", "map", map, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
+
+        // Typed array handle consumers
+        IoExpr::ArrGet { arr, elem_size, .. } => {
+            require_container_handle(io_name, "`arr_get`", "array", arr, env)?;
+            if *elem_size == 8 {
+                Ok(HandleProv::MayBeHandle)
+            } else {
+                Ok(HandleProv::ScalarNonHandle)
+            }
+        }
+        IoExpr::ArrLen { arr } => {
+            require_container_handle(io_name, "`arr_len`", "array", arr, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
+
+        // Raw pointer / struct / buffer consumers
+        IoExpr::PtrReadI64 { ptr, .. } => {
+            require_raw_ptr(io_name, "`ptr_read_i64`", ptr, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::PtrReadU8 { ptr, .. } | IoExpr::PtrReadI32 { ptr, .. } => {
+            require_raw_ptr(io_name, "`ptr_read`", ptr, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
+        IoExpr::BufGetI64 { buf, .. } => {
+            require_raw_ptr(io_name, "`buf_get_i64`", buf, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::BufGetU8 { buf, .. } | IoExpr::BufGetU32 { buf, .. } => {
+            require_raw_ptr(io_name, "`buf_get`", buf, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
+
+        // Handle / pointer / opaque producers
+        IoExpr::BytesNew { .. }
+        | IoExpr::VecNew { .. }
+        | IoExpr::MapNew
+        | IoExpr::BufAlloc { .. }
+        | IoExpr::ArrAlloc { .. }
+        | IoExpr::FileRead { .. }
+        | IoExpr::IoReadAll { .. }
+        | IoExpr::DirList { .. }
+        | IoExpr::DirListTyped { .. }
+        | IoExpr::EnvGet { .. }
+        | IoExpr::MemSha256 { .. }
+        | IoExpr::MemCompress { .. }
+        | IoExpr::MemDecompress { .. }
+        | IoExpr::ReCompile { .. }
+        | IoExpr::ArgPtr { .. }
+        | IoExpr::TblGet { .. }
+        | IoExpr::RegGet { .. }
+        | IoExpr::IoCall { .. }
+        | IoExpr::ExtCall { .. }
+        | IoExpr::StepTx { .. } => Ok(HandleProv::MayBeHandle),
+
+        // Pure scalar producers (never return runtime handles)
+        IoExpr::FnCall { .. }
+        | IoExpr::ConstGet { .. }
+        | IoExpr::ConstLen { .. }
+        | IoExpr::TblHas { .. }
+        | IoExpr::TblCount { .. }
+        | IoExpr::RelCount { .. }
+        | IoExpr::ArgCount
+        | IoExpr::ArgLen { .. }
+        | IoExpr::HotswapPoll
+        | IoExpr::ClockNs
+        | IoExpr::SleepUs { .. }
+        | IoExpr::MemEq { .. }
+        | IoExpr::MemFind { .. }
+        | IoExpr::MemCmp { .. }
+        | IoExpr::MemCmpCi { .. }
+        | IoExpr::MemFindU8 { .. }
+        | IoExpr::MemCountU8 { .. }
+        | IoExpr::MemCountClass { .. }
+        | IoExpr::MemCountRuns { .. }
+        | IoExpr::MemFindClass { .. }
+        | IoExpr::MemHash { .. }
+        | IoExpr::MemCrc32 { .. }
+        | IoExpr::FmtI64 { .. }
+        | IoExpr::ParseI64 { .. }
+        | IoExpr::IoWrite { .. }
+        | IoExpr::IoRead { .. }
+        | IoExpr::IoClose { .. }
+        | IoExpr::IoSetNonblock { .. }
+        | IoExpr::IoPoll { .. }
+        | IoExpr::TcpListen { .. }
+        | IoExpr::TcpPort { .. }
+        | IoExpr::TcpAccept { .. }
+        | IoExpr::TcpConnect { .. }
+        | IoExpr::FileWrite { .. }
+        | IoExpr::FileAppend { .. }
+        | IoExpr::PathStat { .. }
+        | IoExpr::DirCreate { .. }
+        | IoExpr::PathRemove { .. }
+        | IoExpr::PathRename { .. }
+        | IoExpr::ProcExec { .. }
+        | IoExpr::ReMatch { .. }
+        | IoExpr::ReFind { .. } => Ok(HandleProv::ScalarNonHandle),
+    }
+}
+
+fn check_handle_stmts(
+    io_name: &str,
+    stmts: &[IoStmt],
+    env: &mut HashMap<String, HandleProv>,
+) -> Result<(), CheckError> {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                let p = check_and_infer_handle_expr(io_name, Some(name), expr, env)?;
+                env.insert(name.clone(), p);
+            }
+            IoStmt::Expr(expr) | IoStmt::Return { expr: Some(expr) } => {
+                let _ = check_and_infer_handle_expr(io_name, None, expr, env)?;
+            }
+            IoStmt::BytesPush { buf, .. }
+            | IoStmt::BytesPushU8 { buf, .. }
+            | IoStmt::BytesPushI64 { buf, .. }
+            | IoStmt::BytesClear { buf }
+            | IoStmt::BytesSet { buf, .. } => {
+                require_container_handle(io_name, "`bytes` write", "bytes", buf, env)?;
+            }
+            IoStmt::VecPush { vec, .. }
+            | IoStmt::VecSet { vec, .. }
+            | IoStmt::VecClear { vec }
+            | IoStmt::VecTrunc { vec, .. }
+            | IoStmt::VecSort { vec } => {
+                require_container_handle(io_name, "`vec` write", "vec", vec, env)?;
+            }
+            IoStmt::MapSet { map, .. }
+            | IoStmt::MapSetI64 { map, .. }
+            | IoStmt::MapClear { map }
+            | IoStmt::MapSort { map, .. } => {
+                require_container_handle(io_name, "`map` write", "map", map, env)?;
+            }
+            IoStmt::ArrSet { arr, .. } => {
+                require_container_handle(io_name, "`arr_set`", "array", arr, env)?;
+            }
+            IoStmt::PtrWriteU8 { ptr, .. }
+            | IoStmt::PtrWriteI32 { ptr, .. }
+            | IoStmt::PtrWriteI64 { ptr, .. } => {
+                require_raw_ptr(io_name, "`ptr_write`", ptr, env)?;
+            }
+            IoStmt::BufSetU8 { buf, .. }
+            | IoStmt::BufSetI32 { buf, .. }
+            | IoStmt::BufSetI64 { buf, .. } => {
+                require_raw_ptr(io_name, "`buf_set`", buf, env)?;
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut then_env = env.clone();
+                let mut else_env = env.clone();
+                check_handle_stmts(io_name, body, &mut then_env)?;
+                check_handle_stmts(io_name, else_body, &mut else_env)?;
+                let mut merged = env.clone();
+                for (k, &v) in &then_env {
+                    let other = else_env.get(k).copied().unwrap_or(v);
+                    merged.insert(k.clone(), join_prov(v, other));
+                }
+                for (k, &v) in &else_env {
+                    if !then_env.contains_key(k) {
+                        let other = env.get(k).copied().unwrap_or(v);
+                        merged.insert(k.clone(), join_prov(v, other));
+                    }
+                }
+                *env = merged;
+            }
+            IoStmt::While { body, .. } => {
+                // Two-step join fixed-point: handles loop-carried handle initialization cleanly.
+                let mut body_env = env.clone();
+                check_handle_stmts(io_name, body, &mut body_env)?;
+                for (k, &v) in &body_env {
+                    let prev = env.get(k).copied().unwrap_or(v);
+                    env.insert(k.clone(), join_prov(prev, v));
+                }
+                let mut second_env = env.clone();
+                check_handle_stmts(io_name, body, &mut second_env)?;
+                for (k, &v) in &second_env {
+                    let prev = env.get(k).copied().unwrap_or(v);
+                    env.insert(k.clone(), join_prov(prev, v));
+                }
+            }
+            IoStmt::ForRange { var, body, .. } => {
+                env.insert(var.clone(), HandleProv::ScalarNonHandle);
+                let mut body_env = env.clone();
+                check_handle_stmts(io_name, body, &mut body_env)?;
+                for (k, &v) in &body_env {
+                    let prev = env.get(k).copied().unwrap_or(v);
+                    env.insert(k.clone(), join_prov(prev, v));
+                }
+                let mut second_env = env.clone();
+                second_env.insert(var.clone(), HandleProv::ScalarNonHandle);
+                check_handle_stmts(io_name, body, &mut second_env)?;
+                for (k, &v) in &second_env {
+                    let prev = env.get(k).copied().unwrap_or(v);
+                    env.insert(k.clone(), join_prov(prev, v));
+                }
+            }
+            IoStmt::ForTbl { id_var, body, .. } => {
+                env.insert(id_var.clone(), HandleProv::ScalarNonHandle);
+                let mut body_env = env.clone();
+                check_handle_stmts(io_name, body, &mut body_env)?;
+                for (k, &v) in &body_env {
+                    let prev = env.get(k).copied().unwrap_or(v);
+                    env.insert(k.clone(), join_prov(prev, v));
+                }
+                let mut second_env = env.clone();
+                second_env.insert(id_var.clone(), HandleProv::ScalarNonHandle);
+                check_handle_stmts(io_name, body, &mut second_env)?;
+                for (k, &v) in &second_env {
+                    let prev = env.get(k).copied().unwrap_or(v);
+                    env.insert(k.clone(), join_prov(prev, v));
+                }
+            }
+            IoStmt::Return { expr: None }
+            | IoStmt::Exit { .. }
+            | IoStmt::Break
+            | IoStmt::Continue
+            | IoStmt::MemCopy { .. }
+            | IoStmt::MemSet { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_io_handle_provenance(
+    io_name: &str,
+    params: &[String],
+    body: &[IoStmt],
+) -> Result<(), CheckError> {
+    let mut env: HashMap<String, HandleProv> = HashMap::with_capacity(params.len() + 16);
+    for p in params {
+        env.insert(p.clone(), HandleProv::MayBeHandle);
+    }
+    check_handle_stmts(io_name, body, &mut env)
 }
 
 fn collect_io_bound_vars(stmts: &[IoStmt], out: &mut std::collections::HashSet<String>) {

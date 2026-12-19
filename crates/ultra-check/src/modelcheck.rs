@@ -1,5 +1,6 @@
 use crate::CheckedModule;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::time::Instant;
@@ -22,8 +23,8 @@ pub struct ModelCheckConfig {
 impl Default for ModelCheckConfig {
     fn default() -> Self {
         Self {
-            max_param_domain: 2,
-            max_cap: 2,
+            max_param_domain: 6,
+            max_cap: 8,
             max_states: 4_096,
         }
     }
@@ -31,6 +32,10 @@ impl Default for ModelCheckConfig {
 
 /// Cap on Cartesian parameter combinations generated for a single high-arity `tx` during BFS.
 const MAX_ARG_COMBOS_PER_TX: usize = 256;
+/// Maximum array elements allocated while evaluating pure `fn` helpers inside model checking.
+const MAX_MC_ARR_ELEMS: usize = 65_536;
+/// Maximum call nesting depth when evaluating pure `fn` helpers inside model checking.
+const MAX_MC_FN_DEPTH: usize = 64;
 
 /// Deterministic, hashable snapshot of a bounded state arena.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -867,8 +872,745 @@ pub fn exec_tx_on_snapshot(
     exec_compiled_tx(&compiled, args, state, cap_override, &mut slots, call_fn)
 }
 
-/// Evaluates a pure scalar `FnDef` directly during model checking (so `tx`s calling pure scalar
-/// helper `fn`s are faithfully verified instead of stubbed as `0`).
+/// Pure runtime value for faithful evaluation of `fn` helpers during model checking.
+#[derive(Debug, Clone)]
+enum FnVal {
+    Scalar(i64),
+    Vec1(Vec<i64>),
+    Mat2 {
+        rows: usize,
+        cols: usize,
+        data: Vec<i64>,
+    },
+}
+
+impl FnVal {
+    #[inline]
+    fn as_scalar(&self) -> Option<i64> {
+        match self {
+            Self::Scalar(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_vec1(&self) -> Option<&[i64]> {
+        match self {
+            Self::Vec1(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_mat2(&self) -> Option<(usize, usize, &[i64])> {
+        match self {
+            Self::Mat2 { rows, cols, data } => Some((*rows, *cols, data)),
+            _ => None,
+        }
+    }
+}
+
+fn resolve_fn_val<'a>(arg: Arg, slots: &'a [FnVal]) -> Option<std::borrow::Cow<'a, FnVal>> {
+    match arg {
+        Arg::Lit(v) => Some(std::borrow::Cow::Owned(FnVal::Scalar(v))),
+        Arg::Ref(r) => slots.get(r.0 as usize).map(std::borrow::Cow::Borrowed),
+    }
+}
+
+fn fn_broadcast_bin(op: BinOp, a: &FnVal, b: &FnVal) -> Option<FnVal> {
+    match (a, b) {
+        (FnVal::Scalar(x), FnVal::Scalar(y)) => Some(FnVal::Scalar(eval_bin(op, *x, *y))),
+        (FnVal::Vec1(xs), FnVal::Scalar(y)) => Some(FnVal::Vec1(
+            xs.iter().map(|&x| eval_bin(op, x, *y)).collect(),
+        )),
+        (FnVal::Scalar(x), FnVal::Vec1(ys)) => Some(FnVal::Vec1(
+            ys.iter().map(|&y| eval_bin(op, *x, y)).collect(),
+        )),
+        (FnVal::Vec1(xs), FnVal::Vec1(ys)) if xs.len() == ys.len() => Some(FnVal::Vec1(
+            xs.iter()
+                .zip(ys.iter())
+                .map(|(&x, &y)| eval_bin(op, x, y))
+                .collect(),
+        )),
+        (FnVal::Mat2 { rows, cols, data }, FnVal::Scalar(y)) => Some(FnVal::Mat2 {
+            rows: *rows,
+            cols: *cols,
+            data: data.iter().map(|&x| eval_bin(op, x, *y)).collect(),
+        }),
+        (FnVal::Scalar(x), FnVal::Mat2 { rows, cols, data }) => Some(FnVal::Mat2 {
+            rows: *rows,
+            cols: *cols,
+            data: data.iter().map(|&y| eval_bin(op, *x, y)).collect(),
+        }),
+        (
+            FnVal::Mat2 {
+                rows: r1,
+                cols: c1,
+                data: d1,
+            },
+            FnVal::Mat2 {
+                rows: r2,
+                cols: c2,
+                data: d2,
+            },
+        ) if r1 == r2 && c1 == c2 => Some(FnVal::Mat2 {
+            rows: *r1,
+            cols: *c1,
+            data: d1
+                .iter()
+                .zip(d2.iter())
+                .map(|(&x, &y)| eval_bin(op, x, y))
+                .collect(),
+        }),
+        _ => None,
+    }
+}
+
+fn fn_broadcast_un(op: UnOp, a: &FnVal) -> FnVal {
+    match a {
+        FnVal::Scalar(x) => FnVal::Scalar(eval_un(op, *x)),
+        FnVal::Vec1(xs) => FnVal::Vec1(xs.iter().map(|&x| eval_un(op, x)).collect()),
+        FnVal::Mat2 { rows, cols, data } => FnVal::Mat2 {
+            rows: *rows,
+            cols: *cols,
+            data: data.iter().map(|&x| eval_un(op, x)).collect(),
+        },
+    }
+}
+
+fn fn_broadcast_sel(c: &FnVal, t: &FnVal, f: &FnVal) -> Option<FnVal> {
+    if let Some((rows, cols)) = [c, t, f].iter().find_map(|v| match v {
+        FnVal::Mat2 { rows, cols, .. } => Some((*rows, *cols)),
+        _ => None,
+    }) {
+        let n = rows.checked_mul(cols)?;
+        let get = |v: &FnVal, i: usize| -> Option<i64> {
+            match v {
+                FnVal::Scalar(x) => Some(*x),
+                FnVal::Mat2 {
+                    rows: r,
+                    cols: c2,
+                    data,
+                } if *r == rows && *c2 == cols => Some(data[i]),
+                _ => None,
+            }
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(if get(c, i)? != 0 {
+                get(t, i)?
+            } else {
+                get(f, i)?
+            });
+        }
+        return Some(FnVal::Mat2 {
+            rows,
+            cols,
+            data: out,
+        });
+    }
+    if let Some(len) = [c, t, f].iter().find_map(|v| match v {
+        FnVal::Vec1(xs) => Some(xs.len()),
+        _ => None,
+    }) {
+        let get = |v: &FnVal, i: usize| -> Option<i64> {
+            match v {
+                FnVal::Scalar(x) => Some(*x),
+                FnVal::Vec1(xs) if xs.len() == len => Some(xs[i]),
+                _ => None,
+            }
+        };
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(if get(c, i)? != 0 {
+                get(t, i)?
+            } else {
+                get(f, i)?
+            });
+        }
+        return Some(FnVal::Vec1(out));
+    }
+    let cv = c.as_scalar()?;
+    Some(FnVal::Scalar(if cv != 0 {
+        t.as_scalar()?
+    } else {
+        f.as_scalar()?
+    }))
+}
+
+fn eval_fn_val(
+    fns: &[FnDef],
+    fn_map: &HashMap<&str, usize>,
+    consts: &HashMap<&str, &[i64]>,
+    name: &str,
+    args: &[FnVal],
+    depth: usize,
+) -> Option<FnVal> {
+    if depth >= MAX_MC_FN_DEPTH {
+        return None;
+    }
+    let &idx = fn_map.get(name)?;
+    let f = &fns[idx];
+    if args.len() != f.params.len() {
+        return None;
+    }
+    let mut slots: Vec<FnVal> = Vec::with_capacity(args.len() + f.ops.len());
+    slots.extend_from_slice(args);
+    for op in &f.ops {
+        let v = match op {
+            Op::Id(a) => resolve_fn_val(*a, &slots)?.into_owned(),
+            Op::Bin { op, a, b } => {
+                let va = resolve_fn_val(*a, &slots)?;
+                let vb = resolve_fn_val(*b, &slots)?;
+                fn_broadcast_bin(*op, &va, &vb)?
+            }
+            Op::Un { op, a } => {
+                let va = resolve_fn_val(*a, &slots)?;
+                fn_broadcast_un(*op, &va)
+            }
+            Op::Sel { cond, t, f } => {
+                let vc = resolve_fn_val(*cond, &slots)?;
+                let vt = resolve_fn_val(*t, &slots)?;
+                let vf = resolve_fn_val(*f, &slots)?;
+                fn_broadcast_sel(&vc, &vt, &vf)?
+            }
+            Op::Iota(n) => {
+                let len = resolve_fn_val(*n, &slots)?.as_scalar()?.max(0) as usize;
+                if len > MAX_MC_ARR_ELEMS {
+                    return None;
+                }
+                FnVal::Vec1((0..len as i64).collect())
+            }
+            Op::Fill { len, val } => {
+                let n = resolve_fn_val(*len, &slots)?.as_scalar()?.max(0) as usize;
+                if n > MAX_MC_ARR_ELEMS {
+                    return None;
+                }
+                let v = resolve_fn_val(*val, &slots)?.as_scalar()?;
+                FnVal::Vec1(vec![v; n])
+            }
+            Op::Len(a) => FnVal::Scalar(resolve_fn_val(*a, &slots)?.as_vec1()?.len() as i64),
+            Op::Rows(a) => FnVal::Scalar(resolve_fn_val(*a, &slots)?.as_mat2()?.0 as i64),
+            Op::Cols(a) => FnVal::Scalar(resolve_fn_val(*a, &slots)?.as_mat2()?.1 as i64),
+            Op::At { arr, idx, default } => {
+                let a = resolve_fn_val(*arr, &slots)?;
+                let xs = a.as_vec1()?;
+                let i = resolve_fn_val(*idx, &slots)?.as_scalar()?;
+                let d = resolve_fn_val(*default, &slots)?.as_scalar()?;
+                if i >= 0 && (i as usize) < xs.len() {
+                    FnVal::Scalar(xs[i as usize])
+                } else {
+                    FnVal::Scalar(d)
+                }
+            }
+            Op::At2 {
+                arr,
+                r,
+                c,
+                default,
+            } => {
+                let a = resolve_fn_val(*arr, &slots)?;
+                let (rows, cols, data) = a.as_mat2()?;
+                let rv = resolve_fn_val(*r, &slots)?.as_scalar()?;
+                let cv = resolve_fn_val(*c, &slots)?.as_scalar()?;
+                let d = resolve_fn_val(*default, &slots)?.as_scalar()?;
+                if rv >= 0 && cv >= 0 && (rv as usize) < rows && (cv as usize) < cols {
+                    FnVal::Scalar(data[(rv as usize) * cols + (cv as usize)])
+                } else {
+                    FnVal::Scalar(d)
+                }
+            }
+            Op::Slice { arr, start, len } => {
+                let a = resolve_fn_val(*arr, &slots)?;
+                let xs = a.as_vec1()?;
+                let s = resolve_fn_val(*start, &slots)?.as_scalar()?.max(0) as usize;
+                let l = resolve_fn_val(*len, &slots)?.as_scalar()?.max(0) as usize;
+                let s_clamped = s.min(xs.len());
+                let e_clamped = s_clamped.saturating_add(l).min(xs.len());
+                FnVal::Vec1(xs[s_clamped..e_clamped].to_vec())
+            }
+            Op::Shift1 { arr, delta, fill } => {
+                let a = resolve_fn_val(*arr, &slots)?;
+                let xs = a.as_vec1()?;
+                let fv = resolve_fn_val(*fill, &slots)?.as_scalar()?;
+                let n = xs.len() as i64;
+                let mut out = vec![fv; xs.len()];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let src = (i as i64) - *delta;
+                    if src >= 0 && src < n {
+                        *slot = xs[src as usize];
+                    }
+                }
+                FnVal::Vec1(out)
+            }
+            Op::Shift2 { arr, dr, dc, fill } => {
+                let a = resolve_fn_val(*arr, &slots)?;
+                let (rows, cols, data) = a.as_mat2()?;
+                let fv = resolve_fn_val(*fill, &slots)?.as_scalar()?;
+                let mut out = vec![fv; rows * cols];
+                for r in 0..rows {
+                    let sr = (r as i64) - *dr;
+                    if sr < 0 || sr >= rows as i64 {
+                        continue;
+                    }
+                    let sr = sr as usize;
+                    for c in 0..cols {
+                        let sc = (c as i64) - *dc;
+                        if sc >= 0 && sc < cols as i64 {
+                            out[r * cols + c] = data[sr * cols + sc as usize];
+                        }
+                    }
+                }
+                FnVal::Mat2 {
+                    rows,
+                    cols,
+                    data: out,
+                }
+            }
+            Op::WinSum1 { width, arr } => {
+                let a = resolve_fn_val(*arr, &slots)?;
+                let xs = a.as_vec1()?;
+                let n = xs.len();
+                let half = (*width / 2) as isize;
+                let mut out = vec![0i64; n];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let mut acc = 0i64;
+                    for k in 0..*width {
+                        let idx = (i as isize) + (k as isize) - half;
+                        if idx >= 0 && (idx as usize) < n {
+                            acc = acc.wrapping_add(xs[idx as usize]);
+                        }
+                    }
+                    *slot = acc;
+                }
+                FnVal::Vec1(out)
+            }
+            Op::WinSum2 { kh, kw, arr } => {
+                let a = resolve_fn_val(*arr, &slots)?;
+                let (rows, cols, data) = a.as_mat2()?;
+                let hr = (*kh / 2) as isize;
+                let hc = (*kw / 2) as isize;
+                let mut out = vec![0i64; rows * cols];
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let mut acc = 0i64;
+                        for kr in 0..*kh {
+                            let rr = (r as isize) + (kr as isize) - hr;
+                            if rr < 0 || (rr as usize) >= rows {
+                                continue;
+                            }
+                            let rr = rr as usize;
+                            for kc in 0..*kw {
+                                let cc = (c as isize) + (kc as isize) - hc;
+                                if cc >= 0 && (cc as usize) < cols {
+                                    acc = acc.wrapping_add(data[rr * cols + (cc as usize)]);
+                                }
+                            }
+                        }
+                        out[r * cols + c] = acc;
+                    }
+                }
+                FnVal::Mat2 {
+                    rows,
+                    cols,
+                    data: out,
+                }
+            }
+            Op::Rev(a) => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let mut v = av.as_vec1()?.to_vec();
+                v.reverse();
+                FnVal::Vec1(v)
+            }
+            Op::Sort(a) => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let mut v = av.as_vec1()?.to_vec();
+                v.sort_unstable();
+                FnVal::Vec1(v)
+            }
+            Op::Keep { mask, arr } => {
+                let mv = resolve_fn_val(*mask, &slots)?;
+                let av = resolve_fn_val(*arr, &slots)?;
+                let m = mv.as_vec1()?;
+                let a = av.as_vec1()?;
+                if m.len() != a.len() {
+                    return None;
+                }
+                FnVal::Vec1(
+                    m.iter()
+                        .zip(a.iter())
+                        .filter_map(|(&k, &x)| if k != 0 { Some(x) } else { None })
+                        .collect(),
+                )
+            }
+            Op::Where(a) => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let xs = av.as_vec1()?;
+                FnVal::Vec1(
+                    xs.iter()
+                        .enumerate()
+                        .filter_map(|(i, &x)| if x != 0 { Some(i as i64) } else { None })
+                        .collect(),
+                )
+            }
+            Op::Hist { arr, bins } => {
+                let av = resolve_fn_val(*arr, &slots)?;
+                let xs = av.as_vec1()?;
+                let nb = resolve_fn_val(*bins, &slots)?.as_scalar()?.max(0) as usize;
+                if nb > MAX_MC_ARR_ELEMS {
+                    return None;
+                }
+                let mut counts = vec![0i64; nb];
+                for &x in xs {
+                    if x >= 0 && (x as usize) < nb {
+                        counts[x as usize] += 1;
+                    }
+                }
+                FnVal::Vec1(counts)
+            }
+            Op::Sum(a) => match &*resolve_fn_val(*a, &slots)? {
+                FnVal::Vec1(xs) => FnVal::Scalar(xs.iter().copied().fold(0i64, i64::wrapping_add)),
+                FnVal::Mat2 { data, .. } => {
+                    FnVal::Scalar(data.iter().copied().fold(0i64, i64::wrapping_add))
+                }
+                FnVal::Scalar(v) => FnVal::Scalar(*v),
+            },
+            Op::SumRows(a) => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let (rows, cols, data) = av.as_mat2()?;
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let s = data[r * cols..(r + 1) * cols]
+                        .iter()
+                        .copied()
+                        .fold(0i64, i64::wrapping_add);
+                    out.push(s);
+                }
+                FnVal::Vec1(out)
+            }
+            Op::SumCols(a) => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let (rows, cols, data) = av.as_mat2()?;
+                let mut out = vec![0i64; cols];
+                for r in 0..rows {
+                    for c in 0..cols {
+                        out[c] = out[c].wrapping_add(data[r * cols + c]);
+                    }
+                }
+                FnVal::Vec1(out)
+            }
+            Op::Prod(a) => match &*resolve_fn_val(*a, &slots)? {
+                FnVal::Vec1(xs) => FnVal::Scalar(xs.iter().copied().fold(1i64, i64::wrapping_mul)),
+                FnVal::Mat2 { data, .. } => {
+                    FnVal::Scalar(data.iter().copied().fold(1i64, i64::wrapping_mul))
+                }
+                FnVal::Scalar(v) => FnVal::Scalar(*v),
+            },
+            Op::Amin(a) => match &*resolve_fn_val(*a, &slots)? {
+                FnVal::Vec1(xs) => FnVal::Scalar(xs.iter().copied().min().unwrap_or(0)),
+                FnVal::Mat2 { data, .. } => FnVal::Scalar(data.iter().copied().min().unwrap_or(0)),
+                FnVal::Scalar(v) => FnVal::Scalar(*v),
+            },
+            Op::Amax(a) => match &*resolve_fn_val(*a, &slots)? {
+                FnVal::Vec1(xs) => FnVal::Scalar(xs.iter().copied().max().unwrap_or(0)),
+                FnVal::Mat2 { data, .. } => FnVal::Scalar(data.iter().copied().max().unwrap_or(0)),
+                FnVal::Scalar(v) => FnVal::Scalar(*v),
+            },
+            Op::ScanAdd(a) => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let xs = av.as_vec1()?;
+                let mut acc = 0i64;
+                let mut out = Vec::with_capacity(xs.len());
+                for &x in xs {
+                    acc = acc.wrapping_add(x);
+                    out.push(acc);
+                }
+                FnVal::Vec1(out)
+            }
+            Op::ScanMax(a) => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let xs = av.as_vec1()?;
+                let mut acc = i64::MIN;
+                let mut out = Vec::with_capacity(xs.len());
+                for &x in xs {
+                    acc = acc.max(x);
+                    out.push(acc);
+                }
+                FnVal::Vec1(out)
+            }
+            Op::ScanMin(a) => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let xs = av.as_vec1()?;
+                let mut acc = i64::MAX;
+                let mut out = Vec::with_capacity(xs.len());
+                for &x in xs {
+                    acc = acc.min(x);
+                    out.push(acc);
+                }
+                FnVal::Vec1(out)
+            }
+            Op::Dot { a, b } => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let bv = resolve_fn_val(*b, &slots)?;
+                let xs = av.as_vec1()?;
+                let ys = bv.as_vec1()?;
+                if xs.len() != ys.len() {
+                    return None;
+                }
+                let s = xs
+                    .iter()
+                    .zip(ys.iter())
+                    .fold(0i64, |acc, (&x, &y)| acc.wrapping_add(x.wrapping_mul(y)));
+                FnVal::Scalar(s)
+            }
+            Op::Matmul { a, b } => {
+                let av = resolve_fn_val(*a, &slots)?;
+                let bv = resolve_fn_val(*b, &slots)?;
+                let (m, k, ad) = av.as_mat2()?;
+                let (k2, n, bd) = bv.as_mat2()?;
+                if k != k2 {
+                    return None;
+                }
+                let out_len = m.checked_mul(n)?;
+                if out_len > MAX_MC_ARR_ELEMS {
+                    return None;
+                }
+                let mut out = vec![0i64; out_len];
+                for i in 0..m {
+                    for j in 0..n {
+                        let mut acc = 0i64;
+                        for kk in 0..k {
+                            acc = acc.wrapping_add(ad[i * k + kk].wrapping_mul(bd[kk * n + j]));
+                        }
+                        out[i * n + j] = acc;
+                    }
+                }
+                FnVal::Mat2 {
+                    rows: m,
+                    cols: n,
+                    data: out,
+                }
+            }
+            Op::Map { func, arr } => match &*resolve_fn_val(*arr, &slots)? {
+                FnVal::Vec1(xs) => {
+                    let mut out = Vec::with_capacity(xs.len());
+                    for &x in xs {
+                        out.push(
+                            eval_fn_val(fns, fn_map, consts, func, &[FnVal::Scalar(x)], depth + 1)?
+                                .as_scalar()?,
+                        );
+                    }
+                    FnVal::Vec1(out)
+                }
+                FnVal::Mat2 { rows, cols, data } => {
+                    let mut out = Vec::with_capacity(data.len());
+                    for &x in data {
+                        out.push(
+                            eval_fn_val(fns, fn_map, consts, func, &[FnVal::Scalar(x)], depth + 1)?
+                                .as_scalar()?,
+                        );
+                    }
+                    FnVal::Mat2 {
+                        rows: *rows,
+                        cols: *cols,
+                        data: out,
+                    }
+                }
+                FnVal::Scalar(x) => FnVal::Scalar(
+                    eval_fn_val(fns, fn_map, consts, func, &[FnVal::Scalar(*x)], depth + 1)?
+                        .as_scalar()?,
+                ),
+            },
+            Op::Zip { func, a, b } => {
+                let va = resolve_fn_val(*a, &slots)?;
+                let vb = resolve_fn_val(*b, &slots)?;
+                let call2 = |x: i64, y: i64| -> Option<i64> {
+                    eval_fn_val(
+                        fns,
+                        fn_map,
+                        consts,
+                        func,
+                        &[FnVal::Scalar(x), FnVal::Scalar(y)],
+                        depth + 1,
+                    )?
+                    .as_scalar()
+                };
+                match (&*va, &*vb) {
+                    (FnVal::Vec1(xs), FnVal::Vec1(ys)) if xs.len() == ys.len() => {
+                        let mut out = Vec::with_capacity(xs.len());
+                        for (&x, &y) in xs.iter().zip(ys.iter()) {
+                            out.push(call2(x, y)?);
+                        }
+                        FnVal::Vec1(out)
+                    }
+                    (FnVal::Vec1(xs), FnVal::Scalar(y)) => {
+                        let mut out = Vec::with_capacity(xs.len());
+                        for &x in xs {
+                            out.push(call2(x, *y)?);
+                        }
+                        FnVal::Vec1(out)
+                    }
+                    (FnVal::Scalar(x), FnVal::Vec1(ys)) => {
+                        let mut out = Vec::with_capacity(ys.len());
+                        for &y in ys {
+                            out.push(call2(*x, y)?);
+                        }
+                        FnVal::Vec1(out)
+                    }
+                    (
+                        FnVal::Mat2 {
+                            rows: r1,
+                            cols: c1,
+                            data: d1,
+                        },
+                        FnVal::Mat2 {
+                            rows: r2,
+                            cols: c2,
+                            data: d2,
+                        },
+                    ) if r1 == r2 && c1 == c2 => {
+                        let mut out = Vec::with_capacity(d1.len());
+                        for (&x, &y) in d1.iter().zip(d2.iter()) {
+                            out.push(call2(x, y)?);
+                        }
+                        FnVal::Mat2 {
+                            rows: *r1,
+                            cols: *c1,
+                            data: out,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Op::Fold { func, init, arr } => {
+                let mut acc = resolve_fn_val(*init, &slots)?.as_scalar()?;
+                let av = resolve_fn_val(*arr, &slots)?;
+                for &x in av.as_vec1()? {
+                    acc = eval_fn_val(
+                        fns,
+                        fn_map,
+                        consts,
+                        func,
+                        &[FnVal::Scalar(acc), FnVal::Scalar(x)],
+                        depth + 1,
+                    )?
+                    .as_scalar()?;
+                }
+                FnVal::Scalar(acc)
+            }
+            Op::Scan { func, init, arr } => {
+                let mut acc = resolve_fn_val(*init, &slots)?.as_scalar()?;
+                let av = resolve_fn_val(*arr, &slots)?;
+                let xs = av.as_vec1()?;
+                let mut out = Vec::with_capacity(xs.len());
+                for &x in xs {
+                    acc = eval_fn_val(
+                        fns,
+                        fn_map,
+                        consts,
+                        func,
+                        &[FnVal::Scalar(acc), FnVal::Scalar(x)],
+                        depth + 1,
+                    )?
+                    .as_scalar()?;
+                    out.push(acc);
+                }
+                FnVal::Vec1(out)
+            }
+            Op::Gen { func, len } => {
+                let n = resolve_fn_val(*len, &slots)?.as_scalar()?.max(0) as usize;
+                if n > MAX_MC_ARR_ELEMS {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n as i64 {
+                    out.push(
+                        eval_fn_val(fns, fn_map, consts, func, &[FnVal::Scalar(i)], depth + 1)?
+                            .as_scalar()?,
+                    );
+                }
+                FnVal::Vec1(out)
+            }
+            Op::Gen2 { func, rows, cols } => {
+                let rn = resolve_fn_val(*rows, &slots)?.as_scalar()?.max(0) as usize;
+                let cn = resolve_fn_val(*cols, &slots)?.as_scalar()?.max(0) as usize;
+                let total = rn.checked_mul(cn)?;
+                if total > MAX_MC_ARR_ELEMS {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(total);
+                for r in 0..rn as i64 {
+                    for c in 0..cn as i64 {
+                        out.push(
+                            eval_fn_val(
+                                fns,
+                                fn_map,
+                                consts,
+                                func,
+                                &[FnVal::Scalar(r), FnVal::Scalar(c)],
+                                depth + 1,
+                            )?
+                            .as_scalar()?,
+                        );
+                    }
+                }
+                FnVal::Mat2 {
+                    rows: rn,
+                    cols: cn,
+                    data: out,
+                }
+            }
+            Op::Fix {
+                max_steps,
+                func,
+                init,
+            } => {
+                let mut cur = resolve_fn_val(*init, &slots)?.as_scalar()?;
+                for _ in 0..*max_steps {
+                    let next = eval_fn_val(
+                        fns,
+                        fn_map,
+                        consts,
+                        func,
+                        &[FnVal::Scalar(cur)],
+                        depth + 1,
+                    )?
+                    .as_scalar()?;
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                FnVal::Scalar(cur)
+            }
+            Op::Call { func, args } => {
+                let mut sub = Vec::with_capacity(args.len());
+                for x in args {
+                    sub.push(resolve_fn_val(*x, &slots)?.into_owned());
+                }
+                eval_fn_val(fns, fn_map, consts, func, &sub, depth + 1)?
+            }
+            Op::ConstGet { name, idx } => {
+                let vals = consts.get(name.as_str())?;
+                if vals.is_empty() {
+                    return None;
+                }
+                let i = resolve_fn_val(*idx, &slots)?
+                    .as_scalar()?
+                    .clamp(0, (vals.len() - 1) as i64) as usize;
+                FnVal::Scalar(vals[i])
+            }
+            Op::ConstLen { name } => FnVal::Scalar(consts.get(name.as_str())?.len() as i64),
+        };
+        slots.push(v);
+    }
+    slots.pop()
+}
+
+/// Evaluates a pure `FnDef` (including pure 1D/2D array ops) directly during model checking.
+/// Returns `None` if evaluation cannot be completed faithfully (e.g. recursion depth or array cap
+/// exceeded, or unknown function) so the caller never silently substitutes `0` and claims
+/// `exhaustive: true`.
 fn eval_scalar_fn(
     fns: &[FnDef],
     fn_map: &HashMap<&str, usize>,
@@ -876,63 +1618,29 @@ fn eval_scalar_fn(
     name: &str,
     args: &[i64],
     depth: usize,
-) -> i64 {
+) -> Option<i64> {
     if let Some(cname) = name.strip_prefix("__const_get:") {
-        if let Some(vals) = consts.get(cname)
-            && !vals.is_empty()
-        {
-            let i = args.first().copied().unwrap_or(0).clamp(0, (vals.len() - 1) as i64) as usize;
-            return vals[i];
+        let vals = consts.get(cname)?;
+        if vals.is_empty() {
+            return None;
         }
-        return 0;
+        let i = args
+            .first()
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, (vals.len() - 1) as i64) as usize;
+        return Some(vals[i]);
     }
     if let Some(cname) = name.strip_prefix("__const_len:") {
-        return consts.get(cname).map_or(0, |v| v.len() as i64);
+        return consts.get(cname).map(|v| v.len() as i64);
     }
-    if depth >= 64 {
-        return 0;
-    }
-    let Some(&idx) = fn_map.get(name) else {
-        return 0;
-    };
-    let f = &fns[idx];
-    if args.len() != f.params.len() {
-        return 0;
-    }
-    let mut slots: Vec<i64> = Vec::with_capacity(args.len() + f.ops.len());
-    slots.extend_from_slice(args);
-    for op in &f.ops {
-        let v = match op {
-            Op::Id(a) => eval_arg(*a, &slots),
-            Op::Bin { op, a, b } => eval_bin(*op, eval_arg(*a, &slots), eval_arg(*b, &slots)),
-            Op::Un { op, a } => eval_un(*op, eval_arg(*a, &slots)),
-            Op::Sel { cond, t, f } => {
-                if eval_arg(*cond, &slots) != 0 {
-                    eval_arg(*t, &slots)
-                } else {
-                    eval_arg(*f, &slots)
-                }
-            }
-            Op::Call { func, args } => {
-                let sub: Vec<i64> = args.iter().map(|x| eval_arg(*x, &slots)).collect();
-                eval_scalar_fn(fns, fn_map, consts, func, &sub, depth + 1)
-            }
-            Op::ConstGet { name, idx } => {
-                if let Some(vals) = consts.get(name.as_str())
-                    && !vals.is_empty()
-                {
-                    let i = eval_arg(*idx, &slots).clamp(0, (vals.len() - 1) as i64) as usize;
-                    vals[i]
-                } else {
-                    0
-                }
-            }
-            Op::ConstLen { name } => consts.get(name.as_str()).map_or(0, |v| v.len() as i64),
-            _ => 0,
-        };
-        slots.push(v);
-    }
-    slots.last().copied().unwrap_or(0)
+    let fn_args: Vec<FnVal> = args.iter().copied().map(FnVal::Scalar).collect();
+    eval_fn_val(fns, fn_map, consts, name, &fn_args, depth)?.as_scalar()
+}
+
+struct TxArgDomain {
+    combos: Vec<Vec<i64>>,
+    truncated: bool,
 }
 
 struct BfsNode {
@@ -947,17 +1655,17 @@ fn reconstruct_trace(
     last_tx_idx: usize,
     last_args_idx: usize,
     compiled_txs: &[CompiledTx],
-    tx_domains: &[Vec<Vec<i64>>],
+    tx_domains: &[TxArgDomain],
 ) -> Vec<TraceStep> {
     let mut steps = vec![TraceStep {
         tx: compiled_txs[last_tx_idx].name.clone(),
-        args: tx_domains[last_tx_idx][last_args_idx].clone(),
+        args: tx_domains[last_tx_idx].combos[last_args_idx].clone(),
     }];
     while let Some(p) = nodes[cur_node].parent {
         let n = &nodes[cur_node];
         steps.push(TraceStep {
             tx: compiled_txs[n.tx_idx].name.clone(),
-            args: tx_domains[n.tx_idx][n.args_idx].clone(),
+            args: tx_domains[n.tx_idx].combos[n.args_idx].clone(),
         });
         cur_node = p;
     }
@@ -1010,28 +1718,32 @@ pub fn model_check(
 
     let init = StateSnapshot::initial(schema);
     let fns_ref_init = &checked.module.fns;
-    let init_eval_fn = |fn_name: &str, fn_args: &[i64]| {
-        eval_scalar_fn(fns_ref_init, &fn_map, &consts_map, fn_name, fn_args, 0)
-    };
-    if let Some((inv_name, reason)) = check_compiled_invs_with(&compiled_invs, &init, &init_eval_fn)
-    {
-        return Err(ModelCheckFailure {
-            invariant: inv_name,
-            reason,
-            trace: Vec::new(),
-            failing_state: init.format_compact(schema),
-            states_explored: 1,
-            elapsed_us: start.elapsed().as_micros() as u64,
-        });
+    let init_fn_incomplete = Cell::new(false);
+    for inv in &compiled_invs {
+        let step_inc = Cell::new(false);
+        let step_eval = |fn_name: &str, fn_args: &[i64]| {
+            match eval_scalar_fn(fns_ref_init, &fn_map, &consts_map, fn_name, fn_args, 0) {
+                Some(v) => v,
+                None => {
+                    step_inc.set(true);
+                    init_fn_incomplete.set(true);
+                    0
+                }
+            }
+        };
+        if let Some(reason) = check_single_compiled_inv(&inv.kind, &init, &step_eval)
+            && !step_inc.get()
+        {
+            return Err(ModelCheckFailure {
+                invariant: inv.name.clone(),
+                reason,
+                trace: Vec::new(),
+                failing_state: init.format_compact(schema),
+                states_explored: 1,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
     }
-
-    // Precompute downscaled parameter combinations per tx (capped for high-arity txs).
-    let tx_domains: Vec<Vec<Vec<i64>>> = checked
-        .module
-        .txs
-        .iter()
-        .map(|tx| enumerate_tx_args(tx, cfg.max_param_domain))
-        .collect();
 
     // Exact Cone-of-Influence (COI) reduction per invariant with SSA backward dataflow
     // column slicing: proves each independent protocol slice exhaustively while ignoring
@@ -1054,7 +1766,7 @@ pub fn model_check(
 
     let mut total_states = 0usize;
     let mut total_transitions = 0usize;
-    let mut all_exhaustive = true;
+    let mut all_exhaustive = !init_fn_incomplete.get();
     let mut covered_txs = vec![false; compiled_txs.len()];
     let mut tx_committed = vec![false; compiled_txs.len()];
     let fns_ref = &checked.module.fns;
@@ -1070,8 +1782,8 @@ pub fn model_check(
             slice,
             active_txs,
             &group_invs,
+            &checked.module.txs,
             &compiled_txs,
-            &tx_domains,
             fns_ref,
             &fn_map,
             &consts_map,
@@ -1092,35 +1804,46 @@ pub fn model_check(
         if covered_txs[tx_idx] {
             continue;
         }
-        for (args_idx, args) in tx_domains[tx_idx].iter().enumerate() {
+        let domain = enumerate_tx_args(&checked.module.txs[tx_idx], None, cfg.max_param_domain);
+        for (args_idx, args) in domain.combos.iter().enumerate() {
             next.copy_from(&init);
             total_transitions += 1;
+            let step_inc = Cell::new(false);
             match exec_compiled_tx(
                 tx,
                 args,
                 &mut next,
                 Some(cfg.max_cap),
                 &mut slots,
-                |fn_name, fn_args| eval_scalar_fn(fns_ref, &fn_map, &consts_map, fn_name, fn_args, 0),
+                |fn_name, fn_args| {
+                    match eval_scalar_fn(fns_ref, &fn_map, &consts_map, fn_name, fn_args, 0) {
+                        Some(v) => v,
+                        None => {
+                            step_inc.set(true);
+                            0
+                        }
+                    }
+                },
             ) {
                 Ok(outcome) => {
-                    if outcome.committed {
+                    if !step_inc.get() && outcome.committed {
                         tx_committed[tx_idx] = true;
                     }
                 }
-                Err(runtime_err) => {
+                Err(runtime_err) if !step_inc.get() => {
                     return Err(ModelCheckFailure {
                         invariant: "reg_range_safety".into(),
                         reason: runtime_err,
                         trace: vec![TraceStep {
                             tx: tx.name.clone(),
-                            args: tx_domains[tx_idx][args_idx].clone(),
+                            args: domain.combos[args_idx].clone(),
                         }],
                         failing_state: init.format_compact(schema),
                         states_explored: total_states.max(1),
                         elapsed_us: start.elapsed().as_micros() as u64,
                     });
                 }
+                Err(_) => {}
             }
         }
     }
@@ -1524,6 +2247,86 @@ fn compute_coi_slice(
     (slice, active_txs)
 }
 
+/// Computes which parameters (`0..tx.param_count`) of `tx` can influence a guard, a write to
+/// `slice`, or any `RegSet` range check. Parameters with `false` are provably irrelevant to this
+/// COI slice and can be instantiated at a single representative value without losing completeness.
+fn compute_tx_obs_params(tx: &CompiledTx, slice: &CoiSlice) -> Vec<bool> {
+    let total_slots = tx.param_count + tx.ops.len();
+    let mut obs = vec![false; total_slots];
+
+    for op in &tx.ops {
+        match op {
+            CompiledTxOp::Guard(cond) => mark_arg_obs(*cond, &mut obs),
+            CompiledTxOp::RegSet { val, .. } => mark_arg_obs(*val, &mut obs),
+            CompiledTxOp::TblPut { idx, id, cols, .. } if slice.tables[*idx] => {
+                mark_arg_obs(*id, &mut obs);
+                for (c, a) in cols.iter().enumerate() {
+                    if slice.tbl_cols[*idx].get(c).copied().unwrap_or(false) {
+                        mark_arg_obs(*a, &mut obs);
+                    }
+                }
+            }
+            CompiledTxOp::TblDel { idx, id } if slice.tables[*idx] => {
+                mark_arg_obs(*id, &mut obs);
+            }
+            CompiledTxOp::RelAdd { idx, vals, .. } | CompiledTxOp::RelDel { idx, vals }
+                if slice.rels[*idx] =>
+            {
+                for v in vals {
+                    mark_arg_obs(*v, &mut obs);
+                }
+            }
+            CompiledTxOp::RelDelWhere { idx, val, .. } if slice.rels[*idx] => {
+                mark_arg_obs(*val, &mut obs);
+            }
+            CompiledTxOp::QPush { idx, val, .. } if slice.queues[*idx] => {
+                mark_arg_obs(*val, &mut obs);
+            }
+            _ => {}
+        }
+    }
+
+    for (op_idx, op) in tx.ops.iter().enumerate().rev() {
+        let slot_idx = tx.param_count + op_idx;
+        if !obs[slot_idx] {
+            continue;
+        }
+        match op {
+            CompiledTxOp::Id(a) | CompiledTxOp::Un { a, .. } => mark_arg_obs(*a, &mut obs),
+            CompiledTxOp::Bin { a, b, .. } => {
+                mark_arg_obs(*a, &mut obs);
+                mark_arg_obs(*b, &mut obs);
+            }
+            CompiledTxOp::Sel { cond, t, f } => {
+                mark_arg_obs(*cond, &mut obs);
+                mark_arg_obs(*t, &mut obs);
+                mark_arg_obs(*f, &mut obs);
+            }
+            CompiledTxOp::CallFn { args, .. } => {
+                for a in args {
+                    mark_arg_obs(*a, &mut obs);
+                }
+            }
+            CompiledTxOp::ConstGet { idx, .. } => mark_arg_obs(*idx, &mut obs),
+            CompiledTxOp::TblHas { id, .. }
+            | CompiledTxOp::TblGet { id, .. }
+            | CompiledTxOp::TblPut { id, .. }
+            | CompiledTxOp::TblDel { id, .. } => mark_arg_obs(*id, &mut obs),
+            CompiledTxOp::RelHas { vals, .. }
+            | CompiledTxOp::RelAdd { vals, .. }
+            | CompiledTxOp::RelDel { vals, .. } => {
+                for v in vals {
+                    mark_arg_obs(*v, &mut obs);
+                }
+            }
+            CompiledTxOp::RelDelWhere { val, .. } => mark_arg_obs(*val, &mut obs),
+            _ => {}
+        }
+    }
+
+    obs[..tx.param_count].to_vec()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_coi_bfs(
     schema: &StateSchema,
@@ -1531,8 +2334,8 @@ fn run_coi_bfs(
     slice: &CoiSlice,
     active_txs: &[usize],
     group_invs: &[&CompiledInv],
+    tx_defs: &[TxDef],
     compiled_txs: &[CompiledTx],
-    tx_domains: &[Vec<Vec<i64>>],
     fns_ref: &[FnDef],
     fn_map: &HashMap<&str, usize>,
     consts_map: &HashMap<&str, &[i64]>,
@@ -1542,6 +2345,38 @@ fn run_coi_bfs(
 ) -> Result<(usize, usize, bool), ModelCheckFailure> {
     if active_txs.is_empty() {
         return Ok((1, 0, true));
+    }
+
+    // Track whether ANY relevant (post-COI) container had its capacity shrunk below declared `cap`.
+    let cap_shrunk = schema
+        .tables
+        .iter()
+        .enumerate()
+        .any(|(i, t)| slice.tables[i] && t.cap > cfg.max_cap)
+        || schema
+            .rels
+            .iter()
+            .enumerate()
+            .any(|(i, r)| slice.rels[i] && r.cap > cfg.max_cap)
+        || schema
+            .queues
+            .iter()
+            .enumerate()
+            .any(|(i, q)| slice.queues[i] && q.cap > cfg.max_cap);
+
+    // Precompute COI-exact parameter domains for every active tx, recording any truncation.
+    let mut slice_tx_domains: Vec<TxArgDomain> = (0..compiled_txs.len())
+        .map(|_| TxArgDomain {
+            combos: Vec::new(),
+            truncated: false,
+        })
+        .collect();
+    let mut params_truncated = false;
+    for &tx_idx in active_txs {
+        let obs_params = compute_tx_obs_params(&compiled_txs[tx_idx], slice);
+        let dom = enumerate_tx_args(&tx_defs[tx_idx], Some(&obs_params), cfg.max_param_domain);
+        params_truncated |= dom.truncated;
+        slice_tx_domains[tx_idx] = dom;
     }
 
     let mut visited: HashSet<StateSnapshot> = HashSet::with_capacity(cfg.max_states.min(1024));
@@ -1558,25 +2393,40 @@ fn run_coi_bfs(
     queue.push_back((init_proj.clone(), 0));
 
     let mut transitions_fired = 0usize;
-    let mut exhaustive = true;
+    let mut bfs_complete = true;
+    let mut fn_incomplete = false;
     let mut next = init_proj;
     let mut slots: Vec<i64> = Vec::with_capacity(64);
 
     while let Some((cur_state, cur_node)) = queue.pop_front() {
         for &tx_idx in active_txs {
             let tx = &compiled_txs[tx_idx];
-            let arg_combos = &tx_domains[tx_idx];
+            let arg_combos = &slice_tx_domains[tx_idx].combos;
             for (args_idx, args) in arg_combos.iter().enumerate() {
                 next.copy_from(&cur_state);
+                let step_fn_inc = Cell::new(false);
                 let res = exec_compiled_tx(
                     tx,
                     args,
                     &mut next,
                     Some(cfg.max_cap),
                     &mut slots,
-                    |fn_name, fn_args| eval_scalar_fn(fns_ref, fn_map, consts_map, fn_name, fn_args, 0),
+                    |fn_name, fn_args| {
+                        match eval_scalar_fn(fns_ref, fn_map, consts_map, fn_name, fn_args, 0) {
+                            Some(v) => v,
+                            None => {
+                                step_fn_inc.set(true);
+                                0
+                            }
+                        }
+                    },
                 );
                 transitions_fired += 1;
+
+                if step_fn_inc.get() {
+                    fn_incomplete = true;
+                    continue;
+                }
 
                 match res {
                     Err(runtime_err) => {
@@ -1586,7 +2436,7 @@ fn run_coi_bfs(
                             tx_idx,
                             args_idx,
                             compiled_txs,
-                            tx_domains,
+                            &slice_tx_domains,
                         );
                         return Err(ModelCheckFailure {
                             invariant: "reg_range_safety".into(),
@@ -1606,27 +2456,40 @@ fn run_coi_bfs(
                 // Project onto COI before checking invariants & deduplicating visited states.
                 slice.project(&mut next, init);
 
-                let eval_fn = |fn_name: &str, fn_args: &[i64]| {
-                    eval_scalar_fn(fns_ref, fn_map, consts_map, fn_name, fn_args, 0)
-                };
                 for inv in group_invs {
+                    let inv_fn_inc = Cell::new(false);
+                    let eval_fn = |fn_name: &str, fn_args: &[i64]| {
+                        match eval_scalar_fn(fns_ref, fn_map, consts_map, fn_name, fn_args, 0) {
+                            Some(v) => v,
+                            None => {
+                                inv_fn_inc.set(true);
+                                0
+                            }
+                        }
+                    };
                     if let Some(reason) = check_single_compiled_inv(&inv.kind, &next, &eval_fn) {
-                        let trace = reconstruct_trace(
-                            &nodes,
-                            cur_node,
-                            tx_idx,
-                            args_idx,
-                            compiled_txs,
-                            tx_domains,
-                        );
-                        return Err(ModelCheckFailure {
-                            invariant: inv.name.clone(),
-                            reason,
-                            trace,
-                            failing_state: next.format_compact(schema),
-                            states_explored: visited.len(),
-                            elapsed_us: start.elapsed().as_micros() as u64,
-                        });
+                        if inv_fn_inc.get() {
+                            fn_incomplete = true;
+                        } else {
+                            let trace = reconstruct_trace(
+                                &nodes,
+                                cur_node,
+                                tx_idx,
+                                args_idx,
+                                compiled_txs,
+                                &slice_tx_domains,
+                            );
+                            return Err(ModelCheckFailure {
+                                invariant: inv.name.clone(),
+                                reason,
+                                trace,
+                                failing_state: next.format_compact(schema),
+                                states_explored: visited.len(),
+                                elapsed_us: start.elapsed().as_micros() as u64,
+                            });
+                        }
+                    } else if inv_fn_inc.get() {
+                        fn_incomplete = true;
                     }
                 }
 
@@ -1634,7 +2497,7 @@ fn run_coi_bfs(
                     let inserted = next.clone();
                     visited.insert(inserted.clone());
                     if visited.len() >= cfg.max_states {
-                        exhaustive = false;
+                        bfs_complete = false;
                         break;
                     }
                     let child_node = nodes.len();
@@ -1646,24 +2509,47 @@ fn run_coi_bfs(
                     queue.push_back((inserted, child_node));
                 }
             }
-            if !exhaustive {
+            if !bfs_complete {
                 break;
             }
         }
-        if !exhaustive {
+        if !bfs_complete {
             break;
         }
     }
 
+    let bounded_abstraction = cap_shrunk || params_truncated;
+    let exhaustive = bfs_complete && !bounded_abstraction && !fn_incomplete;
     Ok((visited.len(), transitions_fired, exhaustive))
 }
 
-fn enumerate_tx_args(tx: &TxDef, max_domain: i64) -> Vec<Vec<i64>> {
+fn enumerate_tx_args(
+    tx: &TxDef,
+    obs_params: Option<&[bool]>,
+    max_domain: i64,
+) -> TxArgDomain {
     let mut combos = vec![Vec::with_capacity(tx.params.len())];
-    for p in &tx.params {
+    let mut truncated = false;
+    let eff_max = max_domain.max(1);
+    for (pi, p) in tx.params.iter().enumerate() {
         let lo = p.range.lo();
-        let hi = p.range.hi().min(lo.saturating_add(max_domain - 1));
-        let mut next = Vec::with_capacity((combos.len() * (hi - lo + 1) as usize).min(MAX_ARG_COMBOS_PER_TX));
+        let hi = if obs_params.is_some_and(|obs| !obs[pi]) {
+            // Provably dead parameter in this COI slice: a single representative is exact.
+            lo
+        } else {
+            let full_span: i128 = (p.range.hi() as i128) - (lo as i128) + 1;
+            if max_domain <= 0 || full_span > eff_max as i128 {
+                truncated = true;
+            }
+            p.range.hi().min(lo.saturating_add(eff_max - 1))
+        };
+        let count = ((hi as i128) - (lo as i128) + 1) as usize;
+        if combos.len().saturating_mul(count) > MAX_ARG_COMBOS_PER_TX {
+            truncated = true;
+        }
+        let mut next = Vec::with_capacity(
+            combos.len().saturating_mul(count).min(MAX_ARG_COMBOS_PER_TX),
+        );
         'outer: for c in &combos {
             for v in lo..=hi {
                 let mut row = c.clone();
@@ -1676,7 +2562,7 @@ fn enumerate_tx_args(tx: &TxDef, max_domain: i64) -> Vec<Vec<i64>> {
         }
         combos = next;
     }
-    combos
+    TxArgDomain { combos, truncated }
 }
 
 fn check_compiled_invs_with<F>(

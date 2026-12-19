@@ -1,0 +1,1441 @@
+# UltraLang Pure Standard Library: std/pe
+# 100% pure UltraLang Windows x86-64 PE32+ (.exe) executable builder,
+# kernel32.dll IAT/Import Directory emitter, Microsoft x64 ABI helpers,
+# and strict PE32+ structural validator
+# (zero extern, zero C, zero link.exe, zero mingw/cross-toolchain).
+
+use std/x86_64
+
+# =============================================================================
+# 1. PE32+ Specification Constants & Default kernel32.dll Import Indices
+# =============================================================================
+
+io PE_IMAGE_BASE ()
+  return 0x140000000
+
+io PE_SECT_ALIGN ()
+  return 0x1000
+
+io PE_FILE_ALIGN ()
+  return 0x200
+
+io PE_HEADER_SIZE ()
+  return 0x200
+
+io PE_MACHINE_AMD64 ()
+  return 0x8664
+
+io PE_MAGIC_PE32PLUS ()
+  return 0x020B
+
+io PE_SUBSYSTEM_GUI ()
+  return 2
+
+io PE_SUBSYSTEM_CUI ()
+  return 3
+
+# COFF Characteristics: IMAGE_FILE_EXECUTABLE_IMAGE (0x0002) | IMAGE_FILE_LARGE_ADDRESS_AWARE (0x0020)
+io PE_COFF_CHARS ()
+  return 0x0022
+
+# DllCharacteristics: HIGH_ENTROPY_VA (0x20) | DYNAMIC_BASE (0x40) | NX_COMPAT (0x100) | TERMINAL_SERVER_AWARE (0x8000)
+io PE_DLL_CHARS ()
+  return 0x8160
+
+# Section Characteristics
+# .text:  IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+io PE_SCN_TEXT ()
+  return 0x60000020
+
+# .rdata: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+io PE_SCN_RDATA ()
+  return 0x40000040
+
+# .data:  IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
+io PE_SCN_DATA ()
+  return 0xC0000040
+
+# Win32 Standard Console Handle constants (passed to GetStdHandle)
+io PE_STD_INPUT_HANDLE ()
+  return -10
+
+io PE_STD_OUTPUT_HANDLE ()
+  return -11
+
+io PE_STD_ERROR_HANDLE ()
+  return -12
+
+# Standard default kernel32.dll import slot indices (0..12)
+io PE_IMP_EXIT_PROCESS ()
+  return 0
+
+io PE_IMP_GET_STD_HANDLE ()
+  return 1
+
+io PE_IMP_WRITE_FILE ()
+  return 2
+
+io PE_IMP_READ_FILE ()
+  return 3
+
+io PE_IMP_CREATE_FILE_A ()
+  return 4
+
+io PE_IMP_CLOSE_HANDLE ()
+  return 5
+
+io PE_IMP_GET_FILE_SIZE_EX ()
+  return 6
+
+io PE_IMP_GET_FILE_ATTRIBUTES_A ()
+  return 7
+
+io PE_IMP_GET_COMMAND_LINE_A ()
+  return 8
+
+io PE_IMP_GET_ENV_VAR_A ()
+  return 9
+
+io PE_IMP_VIRTUAL_ALLOC ()
+  return 10
+
+io PE_IMP_QUERY_PERF_COUNTER ()
+  return 11
+
+io PE_IMP_QUERY_PERF_FREQ ()
+  return 12
+
+io PE_DEFAULT_IMPORT_COUNT ()
+  return 13
+
+# Bitmask enabling all 13 default kernel32.dll imports (bits 0..12)
+io PE_DEFAULT_IMPORTS_MASK ()
+  return 0x1FFF
+
+# =============================================================================
+# 2. Alignment, RVA & IAT Layout Helpers
+# =============================================================================
+
+# Rounds `val` up to a multiple of power-of-two `align`.
+io pe_align_up (val, align)
+  if val <= 0 || align <= 1
+    return 0
+  end
+  return (val + align - 1) & (0 - align)
+
+# Fixed RVA of `.text` section (`0x1000`).
+io pe_text_rva ()
+  return PE_SECT_ALIGN
+
+# Virtual address (RVA) of `.rdata` section given `.text` byte length `code_len`.
+# For `code_len <= 4096` (single page), returns `0x2000`.
+io pe_rdata_rva (code_len)
+  n = if code_len > 0 then code_len else 1 end
+  return (PE_SECT_ALIGN) + (pe_align_up n (PE_SECT_ALIGN))
+
+# 8-byte aligned offset of the IAT inside `.rdata` right after `rodata_len` bytes.
+io pe_iat_rel_off (rodata_len)
+  n = if rodata_len > 0 then rodata_len else 0 end
+  return pe_align_up n 8
+
+# RVA of IAT slot `import_index` for standard single-page `.text` (`rdata_rva = 0x2000`).
+# Because the IAT is placed immediately at `align8(rodata_len)` inside `.rdata`,
+# every slot RVA depends ONLY on `rodata_len` and `import_index` (independent of total import count).
+io pe_iat_slot_rva (rodata_len, import_index)
+  return (PE_SECT_ALIGN) + (PE_SECT_ALIGN) + (pe_iat_rel_off rodata_len) + (import_index * 8)
+
+# RVA of IAT slot `import_index` for arbitrary (including multi-page) `.text` size `code_len`.
+io pe_iat_slot_rva_for_code (code_len, rodata_len, import_index)
+  return (pe_rdata_rva code_len) + (pe_iat_rel_off rodata_len) + (import_index * 8)
+
+# Returns the 0-based packed IAT slot index for default import `imp_id` within `imports_mask`,
+# or -1 if `imp_id` is out of range or not enabled in `imports_mask`.
+io pe_mask_slot_index (imports_mask, imp_id)
+  if imp_id < 0 || imp_id >= (PE_DEFAULT_IMPORT_COUNT)
+    return -1
+  end
+  if (imports_mask & (1 << imp_id)) == 0
+    return -1
+  end
+  slot = 0
+  for i in 0..imp_id
+    if (imports_mask & (1 << i)) != 0
+      slot += 1
+    end
+  end
+  return slot
+
+# =============================================================================
+# 3. Private Little-Endian Binary Helpers
+# =============================================================================
+
+io __pe_u16_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  return 0
+
+io __pe_u32_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  bytes_push_u8 out ((v >> 16) & 0xFF)
+  bytes_push_u8 out ((v >> 24) & 0xFF)
+  return 0
+
+io __pe_u64_le (out:bytes, v)
+  __pe_u32_le out (v & 0xFFFFFFFF)
+  __pe_u32_le out ((v >> 32) & 0xFFFFFFFF)
+  return 0
+
+io __pe_zeros (out:bytes, count)
+  for i in 0..count
+    bytes_push_u8 out 0
+  end
+  return 0
+
+io __pe_push_name8 (out:bytes, ptr, len)
+  n = if len > 8 then 8 else len end
+  if ptr != 0 && n > 0
+    bytes_push out ptr n
+  end
+  __pe_zeros out (8 - n)
+  return 0
+
+io __pe_ptr_read_u16_le (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  return b0 | (b1 << 8)
+
+io __pe_ptr_read_u32_le (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+io __pe_ptr_read_u64_le (p, off)
+  lo = __pe_ptr_read_u32_le p off
+  hi = __pe_ptr_read_u32_le p (off + 4)
+  return lo | (hi << 32)
+
+io __pe_read_u16_le (b:bytes, off)
+  return b[off] | (b[off + 1] << 8)
+
+io __pe_read_u32_le (b:bytes, off)
+  return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+
+io __pe_read_u64_le (b:bytes, off)
+  lo = __pe_read_u32_le b off
+  hi = __pe_read_u32_le b (off + 4)
+  return lo | (hi << 32)
+
+io __pe_is_pow2 (v)
+  if v <= 0
+    return 0
+  end
+  if (v & (v - 1)) != 0
+    return 0
+  end
+  return 1
+
+# =============================================================================
+# 4. x86-64 RIP-Relative IAT Call & Data Address Helpers
+# =============================================================================
+
+# Emits `call qword ptr [rip + rel32]` (`FF 15 <rel32>`, 6 bytes).
+# Returns `disp_off` (byte offset of the 4-byte signed displacement inside `code`).
+io pe_call_rip_rel32 (code:bytes, rel32)
+  bytes_push_u8 code 0xFF
+  bytes_push_u8 code 0x15
+  disp_off = bytes_len code
+  __pe_u32_le code rel32
+  return disp_off
+
+# Patches a 4-byte RIP-relative displacement at `disp_off` (from `pe_call_rip_rel32`
+# or `x64_lea_rip_rel32`) so it resolves to `target_rva` assuming `.text` is at `0x1000`.
+io pe_patch_rva_rel32 (code:bytes, disp_off, target_rva)
+  next_rip_rva = (PE_SECT_ALIGN) + disp_off + 4
+  rel = target_rva - next_rip_rva
+  code[disp_off] = rel & 0xFF
+  code[disp_off + 1] = (rel >> 8) & 0xFF
+  code[disp_off + 2] = (rel >> 16) & 0xFF
+  code[disp_off + 3] = (rel >> 24) & 0xFF
+  return 0
+
+# Emits `call qword ptr [rip + disp32]` targeting `iat_slot_rva` directly.
+# Returns `disp_off` so callers can optionally re-patch after finalizing `.text` size.
+io pe_emit_call_iat (code:bytes, iat_slot_rva)
+  disp_off = pe_call_rip_rel32 code 0
+  pe_patch_rva_rel32 code disp_off iat_slot_rva
+  return disp_off
+
+# Emits `lea dst, [rip + disp32]` targeting `target_rva` directly.
+# Returns `disp_off` so callers can optionally re-patch after finalizing `.text` size.
+io pe_emit_lea_rva (code:bytes, dst, target_rva)
+  disp_off = x64_lea_rip_rel32 code dst 0
+  pe_patch_rva_rel32 code disp_off target_rva
+  return disp_off
+
+# =============================================================================
+# 5. PeImportSpec: Custom DLL & Import Symbol List Specification
+# =============================================================================
+
+struct PeImportSpec
+  dll_name:i64
+  names_buf:i64
+  count:i64
+  data_ptr:i64
+  data_len:i64
+  bss_size:i64
+end
+
+# Creates a new `PeImportSpec` for the given ASCII DLL name.
+# If `dll_ptr == 0 || dll_len <= 0`, defaults to `"kernel32.dll"`.
+io pe_import_spec_new (dll_ptr, dll_len)
+  s = alloc PeImportSpec
+  dn = bytes_new 32
+  if dll_ptr != 0 && dll_len > 0
+    bytes_push dn dll_ptr dll_len
+  else
+    bytes_push dn "kernel32.dll" 12
+  end
+  s.dll_name = dn
+  s.names_buf = bytes_new 256
+  s.count = 0
+  s.data_ptr = 0
+  s.data_len = 0
+  s.bss_size = 0
+  return s
+
+# Configures optional `.data` section (initialized data + zero-init BSS via `VirtualSize`)
+# on `spec`. When both `data_len == 0` and `bss_size == 0`, only 2 sections (`.text`, `.rdata`)
+# are emitted; otherwise a 3rd `.data` section (`0xC0000040`) is emitted.
+io pe_import_spec_set_data (spec:PeImportSpec, data_ptr, data_len, bss_size)
+  if spec == 0 || data_len < 0 || bss_size < 0
+    return -1
+  end
+  if data_len > 0 && data_ptr == 0
+    return -1
+  end
+  spec.data_ptr = data_ptr
+  spec.data_len = data_len
+  spec.bss_size = bss_size
+  return 0
+
+# Creates an empty `PeImportSpec` targeting `"kernel32.dll"`.
+io pe_import_spec_kernel32 ()
+  s = alloc PeImportSpec
+  dn = bytes_new 32
+  bytes_push dn "kernel32.dll" 12
+  s.dll_name = dn
+  s.names_buf = bytes_new 256
+  s.count = 0
+  s.data_ptr = 0
+  s.data_len = 0
+  s.bss_size = 0
+  return s
+
+# Appends an imported function name `name_ptr[0..name_len]` to `spec`.
+# Returns the assigned 0-based IAT slot index, or -1 on invalid input.
+io pe_import_spec_add (spec:PeImportSpec, name_ptr, name_len)
+  if spec == 0 || name_ptr == 0 || name_len <= 0
+    return -1
+  end
+  nb:bytes = spec.names_buf
+  bytes_push nb name_ptr name_len
+  bytes_push_u8 nb 0
+  idx = spec.count
+  spec.count = idx + 1
+  return idx
+
+# Convenience wrapper: appends a `bytes` symbol name to `spec`.
+io pe_import_spec_add_bytes (spec:PeImportSpec, name:bytes)
+  if name == 0
+    return -1
+  end
+  return pe_import_spec_add spec (bytes_ptr name) (bytes_len name)
+
+# Builds a `kernel32.dll` `PeImportSpec` populated with every default import in `0..13`
+# whose corresponding bit is set in `imports_mask`.
+io pe_import_spec_from_mask (imports_mask)
+  s = alloc PeImportSpec
+  dn = bytes_new 32
+  bytes_push dn "kernel32.dll" 12
+  s.dll_name = dn
+  s.names_buf = bytes_new 256
+  s.count = 0
+  s.data_ptr = 0
+  s.data_len = 0
+  s.bss_size = 0
+  if (imports_mask & (1 << 0)) != 0
+    pe_import_spec_add s "ExitProcess" 11
+  end
+  if (imports_mask & (1 << 1)) != 0
+    pe_import_spec_add s "GetStdHandle" 12
+  end
+  if (imports_mask & (1 << 2)) != 0
+    pe_import_spec_add s "WriteFile" 9
+  end
+  if (imports_mask & (1 << 3)) != 0
+    pe_import_spec_add s "ReadFile" 8
+  end
+  if (imports_mask & (1 << 4)) != 0
+    pe_import_spec_add s "CreateFileA" 11
+  end
+  if (imports_mask & (1 << 5)) != 0
+    pe_import_spec_add s "CloseHandle" 11
+  end
+  if (imports_mask & (1 << 6)) != 0
+    pe_import_spec_add s "GetFileSizeEx" 13
+  end
+  if (imports_mask & (1 << 7)) != 0
+    pe_import_spec_add s "GetFileAttributesA" 18
+  end
+  if (imports_mask & (1 << 8)) != 0
+    pe_import_spec_add s "GetCommandLineA" 15
+  end
+  if (imports_mask & (1 << 9)) != 0
+    pe_import_spec_add s "GetEnvironmentVariableA" 23
+  end
+  if (imports_mask & (1 << 10)) != 0
+    pe_import_spec_add s "VirtualAlloc" 12
+  end
+  if (imports_mask & (1 << 11)) != 0
+    pe_import_spec_add s "QueryPerformanceCounter" 23
+  end
+  if (imports_mask & (1 << 12)) != 0
+    pe_import_spec_add s "QueryPerformanceFrequency" 25
+  end
+  return s
+
+# =============================================================================
+# 6. Spec-Compliant Windows x86-64 PE32+ (.exe) Binary Emitter
+# =============================================================================
+
+# Emits the 128-byte DOS header + authentic 16-bit DOS stub with `e_lfanew = 0x80`.
+io __pe_emit_dos_header (out:bytes)
+  # e_magic = "MZ" (0x5A4D)
+  __pe_u16_le out 0x5A4D
+  __pe_u16_le out 0x0090               # e_cblp
+  __pe_u16_le out 0x0003               # e_cp
+  __pe_u16_le out 0x0000               # e_crlc
+  __pe_u16_le out 0x0004               # e_cparhdr (4 paragraphs = 64 bytes)
+  __pe_u16_le out 0x0000               # e_minalloc
+  __pe_u16_le out 0xFFFF               # e_maxalloc
+  __pe_u16_le out 0x0000               # e_ss
+  __pe_u16_le out 0x00B8               # e_sp
+  __pe_u16_le out 0x0000               # e_csum
+  __pe_u16_le out 0x0000               # e_ip
+  __pe_u16_le out 0x0000               # e_cs
+  __pe_u16_le out 0x0040               # e_lfarlc
+  __pe_u16_le out 0x0000               # e_ovno
+  __pe_zeros out 8                     # e_res[4]
+  __pe_u16_le out 0x0000               # e_oemid
+  __pe_u16_le out 0x0000               # e_oeminfo
+  __pe_zeros out 20                    # e_res2[10]
+  __pe_u32_le out 0x00000080           # e_lfanew = 0x80 (at offset 0x3C)
+
+  # 64-byte DOS stub (0x40..0x80): 14-byte 16-bit stub + 42-byte message + 8 zero bytes
+  bytes_push_u8 out 0x0E               # push cs
+  bytes_push_u8 out 0x1F               # pop ds
+  bytes_push_u8 out 0xBA               # mov dx, 0x000E
+  bytes_push_u8 out 0x0E
+  bytes_push_u8 out 0x00
+  bytes_push_u8 out 0xB4               # mov ah, 0x09
+  bytes_push_u8 out 0x09
+  bytes_push_u8 out 0xCD               # int 0x21
+  bytes_push_u8 out 0x21
+  bytes_push_u8 out 0xB8               # mov ax, 0x4C01
+  bytes_push_u8 out 0x01
+  bytes_push_u8 out 0x4C
+  bytes_push_u8 out 0xCD               # int 0x21
+  bytes_push_u8 out 0x21
+  bytes_push out "This program cannot be run in DOS mode.\r\n$" 42
+  __pe_zeros out 8
+  return 0
+
+# Emits a 40-byte IMAGE_SECTION_HEADER.
+io __pe_emit_section_hdr (out:bytes, name_ptr, name_len, vsize, vaddr, raw_sz, raw_off, chars)
+  __pe_push_name8 out name_ptr name_len
+  __pe_u32_le out vsize                # VirtualSize
+  __pe_u32_le out vaddr                # VirtualAddress (RVA)
+  __pe_u32_le out raw_sz               # SizeOfRawData
+  __pe_u32_le out raw_off              # PointerToRawData
+  __pe_u32_le out 0                    # PointerToRelocations
+  __pe_u32_le out 0                    # PointerToLinenumbers
+  __pe_u16_le out 0                    # NumberOfRelocations
+  __pe_u16_le out 0                    # NumberOfLinenumbers
+  __pe_u32_le out chars                # Characteristics
+  return 0
+
+# Spec-compliant PE32+ x86-64 executable emitter supporting:
+# - `.text` (`code_ptr[0..code_len]`, entry point at `0x1000 + entry_off`),
+# - `.rdata` (`rodata_ptr[0..rodata_len]` + IAT + ILT + Import Directory + DLL name + Hint/Name table),
+# - optional `.data` (emitted as 3rd section when `spec.data_len > 0 || spec.bss_size > 0`,
+#   with zero-init BSS via `VirtualSize`).
+# Returns total `.exe` size in bytes, or 0 on invalid arguments.
+io pe_build_x86_64_with_imports (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, spec:PeImportSpec, out_exe:bytes)
+  if out_exe == 0 || code_ptr == 0 || code_len <= 0
+    return 0
+  end
+  if entry_off < 0 || entry_off >= code_len
+    return 0
+  end
+  if rodata_len < 0
+    return 0
+  end
+  if rodata_len > 0 && rodata_ptr == 0
+    return 0
+  end
+
+  data_ptr = if spec != 0 then spec.data_ptr else 0 end
+  data_len = if spec != 0 then spec.data_len else 0 end
+  bss_size = if spec != 0 then spec.bss_size else 0 end
+  if data_len < 0 || bss_size < 0
+    return 0
+  end
+  if data_len > 0 && data_ptr == 0
+    return 0
+  end
+
+  bytes_clear out_exe
+
+  sect_align = PE_SECT_ALIGN
+  file_align = PE_FILE_ALIGN
+  hdr_size = PE_HEADER_SIZE
+
+  # --- Section 0: .text layout ---
+  text_rva = sect_align
+  text_vsize = code_len
+  text_raw_off = hdr_size
+  text_raw_size = pe_align_up text_vsize file_align
+  text_aligned_vsize = pe_align_up text_vsize sect_align
+
+  # --- Section 1: .rdata layout (rodata + IAT + ILT + IDT + dll_name + Hint/Name table) ---
+  rdata_rva = text_rva + text_aligned_vsize
+  rdata_raw_off = text_raw_off + text_raw_size
+
+  imp_count = if spec != 0 then spec.count else 0 end
+  iat_rel = pe_iat_rel_off rodata_len
+  iat_size = 0
+  ilt_rel = 0
+  idt_rel = 0
+  idt_size = 0
+  dll_name_rel = 0
+  hnt_rel = 0
+  hnt_buf = bytes_new 256
+  hnt_alloc_n = if imp_count > 0 then imp_count else 1 end
+  hnt_offs = array i64 hnt_alloc_n
+
+  rdata_vsize = if rodata_len > 0 then rodata_len else 1 end
+  if imp_count > 0
+    dll_b:bytes = spec.dll_name
+    dll_len = bytes_len dll_b
+    if dll_len <= 0
+      return 0
+    end
+    names_b:bytes = spec.names_buf
+    nb_len = bytes_len names_b
+
+    iat_size = (imp_count + 1) * 8
+    ilt_rel = iat_rel + iat_size
+    idt_rel = ilt_rel + iat_size
+    idt_size = 40
+    dll_name_rel = idt_rel + idt_size
+    hnt_rel = pe_align_up (dll_name_rel + dll_len + 1) 2
+
+    pos = 0
+    for i in 0..imp_count
+      hnt_offs[i] = hnt_rel + (bytes_len hnt_buf)
+      __pe_u16_le hnt_buf 0            # Hint = 0
+      sym_len = 0
+      while pos < nb_len && names_b[pos] != 0
+        bytes_push_u8 hnt_buf names_b[pos]
+        pos += 1
+        sym_len += 1
+      end
+      if sym_len <= 0
+        return 0
+      end
+      bytes_push_u8 hnt_buf 0          # NUL terminator
+      if pos < nb_len && names_b[pos] == 0
+        pos += 1
+      end
+      # Align next IMAGE_IMPORT_BY_NAME to 2-byte boundary
+      if ((bytes_len hnt_buf) & 1) != 0
+        bytes_push_u8 hnt_buf 0
+      end
+    end
+    rdata_vsize = hnt_rel + (bytes_len hnt_buf)
+  end
+
+  rdata_raw_size = pe_align_up rdata_vsize file_align
+  rdata_aligned_vsize = pe_align_up rdata_vsize sect_align
+
+  # --- Optional Section 2: .data (initialized + optional zero-init BSS via VirtualSize) ---
+  has_data = if data_len > 0 || bss_size > 0 then 1 else 0 end
+  num_sections = if has_data != 0 then 3 else 2 end
+  data_rva = rdata_rva + rdata_aligned_vsize
+  data_vsize = data_len + bss_size
+  data_raw_size = if data_len > 0 then (pe_align_up data_len file_align) else 0 end
+  data_raw_off = if data_raw_size > 0 then (rdata_raw_off + rdata_raw_size) else 0 end
+  data_aligned_vsize = if has_data != 0 then (pe_align_up data_vsize sect_align) else 0 end
+
+  size_of_image = rdata_rva + rdata_aligned_vsize + data_aligned_vsize
+  size_of_init_data = rdata_raw_size + data_raw_size
+
+  # === 1. DOS Header + Stub (128 bytes: 0x00..0x80) ===
+  __pe_emit_dos_header out_exe
+
+  # === 2. PE Signature ("PE\0\0", 4 bytes: 0x80..0x84) ===
+  bytes_push_u8 out_exe 'P'
+  bytes_push_u8 out_exe 'E'
+  bytes_push_u8 out_exe 0
+  bytes_push_u8 out_exe 0
+
+  # === 3. COFF File Header (20 bytes: 0x84..0x98) ===
+  __pe_u16_le out_exe (PE_MACHINE_AMD64)   # Machine = 0x8664 (AMD64)
+  __pe_u16_le out_exe num_sections         # NumberOfSections (2 or 3)
+  __pe_u32_le out_exe 0                    # TimeDateStamp (deterministic 0)
+  __pe_u32_le out_exe 0                    # PointerToSymbolTable
+  __pe_u32_le out_exe 0                    # NumberOfSymbols
+  __pe_u16_le out_exe 0x00F0               # SizeOfOptionalHeader = 240 B
+  __pe_u16_le out_exe (PE_COFF_CHARS)      # Characteristics = 0x0022
+
+  # === 4. PE32+ Optional Header (240 bytes: 0x98..0x188) ===
+  __pe_u16_le out_exe (PE_MAGIC_PE32PLUS)  # Magic = 0x020B (PE32+)
+  bytes_push_u8 out_exe 14                 # MajorLinkerVersion
+  bytes_push_u8 out_exe 0                  # MinorLinkerVersion
+  __pe_u32_le out_exe text_raw_size        # SizeOfCode
+  __pe_u32_le out_exe size_of_init_data    # SizeOfInitializedData
+  __pe_u32_le out_exe bss_size             # SizeOfUninitializedData
+  __pe_u32_le out_exe (text_rva + entry_off)  # AddressOfEntryPoint
+  __pe_u32_le out_exe text_rva             # BaseOfCode
+  __pe_u64_le out_exe (PE_IMAGE_BASE)      # ImageBase = 0x140000000
+  __pe_u32_le out_exe sect_align           # SectionAlignment = 0x1000
+  __pe_u32_le out_exe file_align           # FileAlignment = 0x200
+  __pe_u16_le out_exe 6                    # MajorOperatingSystemVersion
+  __pe_u16_le out_exe 0                    # MinorOperatingSystemVersion
+  __pe_u16_le out_exe 0                    # MajorImageVersion
+  __pe_u16_le out_exe 0                    # MinorImageVersion
+  __pe_u16_le out_exe 6                    # MajorSubsystemVersion
+  __pe_u16_le out_exe 0                    # MinorSubsystemVersion
+  __pe_u32_le out_exe 0                    # Win32VersionValue
+  __pe_u32_le out_exe size_of_image        # SizeOfImage
+  __pe_u32_le out_exe hdr_size             # SizeOfHeaders = 0x200
+  __pe_u32_le out_exe 0                    # CheckSum
+  __pe_u16_le out_exe (PE_SUBSYSTEM_CUI)   # Subsystem = 3 (Windows CUI)
+  __pe_u16_le out_exe (PE_DLL_CHARS)       # DllCharacteristics = 0x8160
+  __pe_u64_le out_exe 0x100000             # SizeOfStackReserve (1 MiB)
+  __pe_u64_le out_exe 0x1000               # SizeOfStackCommit (4 KiB)
+  __pe_u64_le out_exe 0x100000             # SizeOfHeapReserve (1 MiB)
+  __pe_u64_le out_exe 0x1000               # SizeOfHeapCommit (4 KiB)
+  __pe_u32_le out_exe 0                    # LoaderFlags
+  __pe_u32_le out_exe 16                   # NumberOfRvaAndSizes = 16
+
+  # Data Directories [0..16] (16 * 8 = 128 bytes)
+  for d in 0..16
+    if d == 1 && imp_count > 0
+      # [1] Import Directory Table
+      __pe_u32_le out_exe (rdata_rva + idt_rel)
+      __pe_u32_le out_exe idt_size
+    elif d == 12 && imp_count > 0
+      # [12] Import Address Table (IAT)
+      __pe_u32_le out_exe (rdata_rva + iat_rel)
+      __pe_u32_le out_exe iat_size
+    else
+      __pe_u32_le out_exe 0
+      __pe_u32_le out_exe 0
+    end
+  end
+
+  # === 5. Section Headers (40 bytes each: 0x188..0x1D8 or 0x188..0x200) ===
+  __pe_emit_section_hdr out_exe ".text" 5 text_vsize text_rva text_raw_size text_raw_off (PE_SCN_TEXT)
+  __pe_emit_section_hdr out_exe ".rdata" 6 rdata_vsize rdata_rva rdata_raw_size rdata_raw_off (PE_SCN_RDATA)
+  if has_data != 0
+    __pe_emit_section_hdr out_exe ".data" 5 data_vsize data_rva data_raw_size data_raw_off (PE_SCN_DATA)
+  end
+
+  # Zero-pad header area to SizeOfHeaders (0x200)
+  __pe_zeros out_exe (hdr_size - (bytes_len out_exe))
+
+  # === 6. Section 0 Raw Data: .text ===
+  bytes_push out_exe code_ptr code_len
+  __pe_zeros out_exe (text_raw_size - code_len)
+
+  # === 7. Section 1 Raw Data: .rdata ===
+  rdata_start = bytes_len out_exe
+  if rodata_len > 0
+    bytes_push out_exe rodata_ptr rodata_len
+  end
+
+  if imp_count > 0
+    # Pad rodata up to 8-byte aligned IAT offset
+    __pe_zeros out_exe (iat_rel - rodata_len)
+
+    # IAT (IMAGE_THUNK_DATA64[imp_count + 1])
+    for i in 0..imp_count
+      __pe_u64_le out_exe (rdata_rva + hnt_offs[i])
+    end
+    __pe_u64_le out_exe 0
+
+    # ILT / OriginalFirstThunk (IMAGE_THUNK_DATA64[imp_count + 1])
+    for i in 0..imp_count
+      __pe_u64_le out_exe (rdata_rva + hnt_offs[i])
+    end
+    __pe_u64_le out_exe 0
+
+    # Import Directory Table: 1 descriptor for DLL + 1 all-zero terminator (40 bytes)
+    __pe_u32_le out_exe (rdata_rva + ilt_rel)      # OriginalFirstThunk (ILT RVA)
+    __pe_u32_le out_exe 0                          # TimeDateStamp
+    __pe_u32_le out_exe 0                          # ForwarderChain
+    __pe_u32_le out_exe (rdata_rva + dll_name_rel) # Name (DLL name RVA)
+    __pe_u32_le out_exe (rdata_rva + iat_rel)      # FirstThunk (IAT RVA)
+    __pe_zeros out_exe 20                          # Null terminator descriptor
+
+    # Null-terminated DLL name (padded to 2-byte boundary for Hint/Name table)
+    dll_out:bytes = spec.dll_name
+    bytes_push out_exe dll_out
+    bytes_push_u8 out_exe 0
+    cur_rdata_len = (bytes_len out_exe) - rdata_start
+    if cur_rdata_len < hnt_rel
+      __pe_zeros out_exe (hnt_rel - cur_rdata_len)
+    end
+
+    # Hint/Name Table (IMAGE_IMPORT_BY_NAME entries)
+    bytes_push out_exe hnt_buf
+  end
+
+  written_rdata = (bytes_len out_exe) - rdata_start
+  __pe_zeros out_exe (rdata_raw_size - written_rdata)
+
+  # === 8. Optional Section 2 Raw Data: .data ===
+  if data_raw_size > 0
+    bytes_push out_exe data_ptr data_len
+    __pe_zeros out_exe (data_raw_size - data_len)
+  end
+
+  return bytes_len out_exe
+
+# Emits a 2-section (`.text`, `.rdata`) PE32+ executable using a bitmask over the
+# 13 default `kernel32.dll` imports (`PE_DEFAULT_IMPORTS_MASK = 0x1FFF`).
+io pe_build_x86_64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, imports_mask, out_exe:bytes)
+  spec = pe_import_spec_from_mask imports_mask
+  return pe_build_x86_64_with_imports code_ptr code_len rodata_ptr rodata_len entry_off spec out_exe
+
+# =============================================================================
+# 7. Strict Pure-UltraLang PE32+ Structural Validator
+# =============================================================================
+
+# Resolves an RVA to a file offset within a section's raw data if `need_bytes` fits,
+# or returns -1 if out of bounds.
+io __pe_rva_to_raw (exe_ptr, exe_len, sect_base, num_sects, rva, need_bytes)
+  if rva <= 0 || need_bytes < 0
+    return -1
+  end
+  for i in 0..num_sects
+    sh = sect_base + (i * 40)
+    vsize = __pe_ptr_read_u32_le exe_ptr (sh + 8)
+    vaddr = __pe_ptr_read_u32_le exe_ptr (sh + 12)
+    raw_sz = __pe_ptr_read_u32_le exe_ptr (sh + 16)
+    raw_off = __pe_ptr_read_u32_le exe_ptr (sh + 20)
+    span = if vsize > raw_sz then vsize else raw_sz end
+    if rva >= vaddr && rva < vaddr + span
+      rel = rva - vaddr
+      if raw_sz <= 0 || rel >= raw_sz || need_bytes > raw_sz - rel
+        return -1
+      end
+      foff = raw_off + rel
+      if foff < 0 || foff > exe_len || need_bytes > exe_len - foff
+        return -1
+      end
+      return foff
+    end
+  end
+  return -1
+
+# Validates a non-empty null-terminated printable ASCII string at `rva` (1..255 bytes).
+io __pe_validate_cstr_rva (exe_ptr, exe_len, sect_base, num_sects, rva)
+  foff = __pe_rva_to_raw exe_ptr exe_len sect_base num_sects rva 2
+  if foff < 0
+    return 0
+  end
+  max_len = exe_len - foff
+  if max_len > 256
+    max_len = 256
+  end
+  slen = 0
+  while slen < max_len
+    ch = ptr_read_u8 exe_ptr (foff + slen)
+    if ch == 0
+      return if slen > 0 then 1 else 0 end
+    end
+    if ch < 0x20 || ch > 0x7E
+      return 0
+    end
+    slen += 1
+  end
+  return 0
+
+# Validates an ILT or IAT thunk table at `thunk_rva`. Returns import count (> 0) or -1 on error.
+io __pe_validate_thunk_table (exe_ptr, exe_len, sect_base, num_sects, thunk_rva)
+  if thunk_rva <= 0 || (thunk_rva & 7) != 0
+    return -1
+  end
+  count = 0
+  while count < 4096
+    foff = __pe_rva_to_raw exe_ptr exe_len sect_base num_sects (thunk_rva + (count * 8)) 8
+    if foff < 0
+      return -1
+    end
+    thunk = __pe_ptr_read_u64_le exe_ptr foff
+    if thunk == 0
+      return if count > 0 then count else -1 end
+    end
+    # Bit 63 clear => import by name (IMAGE_IMPORT_BY_NAME at RVA = thunk)
+    if thunk > 0
+      if thunk > 0x7FFFFFFF
+        return -1
+      end
+      hnt_off = __pe_rva_to_raw exe_ptr exe_len sect_base num_sects thunk 4
+      if hnt_off < 0
+        return -1
+      end
+      if (__pe_validate_cstr_rva exe_ptr exe_len sect_base num_sects (thunk + 2)) != 1
+        return -1
+      end
+    end
+    count += 1
+  end
+  return -1
+
+# Strictly validates a Windows x86-64 PE32+ executable in `exe_ptr[0..exe_len]`.
+# Checks DOS magic, `e_lfanew` bounds, `PE\0\0`, Machine `0x8664`, Optional Header `0x020B`,
+# `ImageBase`, `SectionAlignment`/`FileAlignment`, `SizeOfHeaders`, `SizeOfImage`,
+# every section header's RVA/file alignment & bounds, `AddressOfEntryPoint` inside executable
+# `.text`, AND Import Directory / DLL names / ILT / IAT thunk & Hint/Name table integrity.
+# Returns 1 if strictly valid, 0 otherwise.
+io pe_validate_x86_64 (exe_ptr, exe_len)
+  if exe_ptr == 0 || exe_len < 0x200
+    return 0
+  end
+
+  # 1. DOS Header: MZ magic & e_lfanew bounds
+  if (__pe_ptr_read_u16_le exe_ptr 0) != 0x5A4D
+    return 0
+  end
+  e_lfanew = __pe_ptr_read_u32_le exe_ptr 0x3C
+  if e_lfanew < 0x40 || (e_lfanew & 3) != 0
+    return 0
+  end
+  if e_lfanew > exe_len - 264
+    return 0
+  end
+
+  # 2. PE Signature ("PE\0\0")
+  if (__pe_ptr_read_u32_le exe_ptr e_lfanew) != 0x00004550
+    return 0
+  end
+
+  # 3. COFF File Header (20 bytes)
+  coff = e_lfanew + 4
+  machine = __pe_ptr_read_u16_le exe_ptr coff
+  num_sects = __pe_ptr_read_u16_le exe_ptr (coff + 2)
+  opt_size = __pe_ptr_read_u16_le exe_ptr (coff + 16)
+  coff_chars = __pe_ptr_read_u16_le exe_ptr (coff + 18)
+
+  if machine != (PE_MACHINE_AMD64)
+    return 0
+  end
+  if num_sects < 1 || num_sects > 96
+    return 0
+  end
+  if opt_size < 0xF0 || opt_size > 0x1000
+    return 0
+  end
+  # Must be EXECUTABLE_IMAGE (0x0002) and not a DLL (0x2000)
+  if (coff_chars & 0x0002) == 0 || (coff_chars & 0x2000) != 0
+    return 0
+  end
+
+  # 4. PE32+ Optional Header
+  opt = coff + 20
+  if opt + opt_size > exe_len
+    return 0
+  end
+  magic = __pe_ptr_read_u16_le exe_ptr opt
+  if magic != (PE_MAGIC_PE32PLUS)
+    return 0
+  end
+
+  entry_rva = __pe_ptr_read_u32_le exe_ptr (opt + 16)
+  image_base = __pe_ptr_read_u64_le exe_ptr (opt + 24)
+  sect_align = __pe_ptr_read_u32_le exe_ptr (opt + 32)
+  file_align = __pe_ptr_read_u32_le exe_ptr (opt + 36)
+  size_of_image = __pe_ptr_read_u32_le exe_ptr (opt + 56)
+  size_of_headers = __pe_ptr_read_u32_le exe_ptr (opt + 60)
+  subsystem = __pe_ptr_read_u16_le exe_ptr (opt + 68)
+  num_rva_sizes = __pe_ptr_read_u32_le exe_ptr (opt + 108)
+
+  if entry_rva <= 0
+    return 0
+  end
+  if image_base <= 0 || (image_base & 0xFFFF) != 0
+    return 0
+  end
+  if (__pe_is_pow2 sect_align) != 1 || sect_align < 0x1000
+    return 0
+  end
+  if (__pe_is_pow2 file_align) != 1 || file_align < 0x200 || file_align > sect_align
+    return 0
+  end
+  if subsystem < 1 || subsystem > 16
+    return 0
+  end
+  if num_rva_sizes < 16 || 112 + (num_rva_sizes * 8) > opt_size
+    return 0
+  end
+
+  sect_base = opt + opt_size
+  hdr_end = sect_base + (num_sects * 40)
+  if size_of_headers < hdr_end || size_of_headers > exe_len
+    return 0
+  end
+  if (size_of_headers & (file_align - 1)) != 0
+    return 0
+  end
+  if size_of_image <= size_of_headers || (size_of_image & (sect_align - 1)) != 0
+    return 0
+  end
+
+  # 5. Validate all section headers & confirm entry point resides in executable .text
+  prev_rva_end = pe_align_up size_of_headers sect_align
+  entry_ok = 0
+
+  for i in 0..num_sects
+    sh = sect_base + (i * 40)
+    vsize = __pe_ptr_read_u32_le exe_ptr (sh + 8)
+    vaddr = __pe_ptr_read_u32_le exe_ptr (sh + 12)
+    raw_sz = __pe_ptr_read_u32_le exe_ptr (sh + 16)
+    raw_off = __pe_ptr_read_u32_le exe_ptr (sh + 20)
+    chars = __pe_ptr_read_u32_le exe_ptr (sh + 36)
+
+    if (vaddr & (sect_align - 1)) != 0 || vaddr < prev_rva_end
+      return 0
+    end
+    if vsize == 0 && raw_sz == 0
+      return 0
+    end
+    span = if vsize > raw_sz then vsize else raw_sz end
+    aligned_span = pe_align_up span sect_align
+    if vaddr + aligned_span > size_of_image
+      return 0
+    end
+
+    if raw_sz > 0
+      if (raw_sz & (file_align - 1)) != 0
+        return 0
+      end
+      if raw_off < size_of_headers || (raw_off & (file_align - 1)) != 0
+        return 0
+      end
+      if raw_off > exe_len || raw_sz > exe_len - raw_off
+        return 0
+      end
+    else
+      if raw_off != 0 || vsize <= 0
+        return 0
+      end
+    end
+
+    # Executable code section (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE)
+    if (chars & 0x20000020) == 0x20000020
+      if entry_rva >= vaddr && entry_rva < vaddr + vsize && (entry_rva - vaddr) < raw_sz
+        entry_ok = 1
+      end
+    end
+
+    prev_rva_end = vaddr + aligned_span
+  end
+
+  if prev_rva_end != size_of_image || entry_ok != 1
+    return 0
+  end
+
+  # 6. Validate Import Directory (DataDirectory[1]) and IAT (DataDirectory[12])
+  dd = opt + 112
+  imp_rva = __pe_ptr_read_u32_le exe_ptr (dd + 8)
+  imp_sz = __pe_ptr_read_u32_le exe_ptr (dd + 12)
+  iat_rva = __pe_ptr_read_u32_le exe_ptr (dd + 96)
+  iat_sz = __pe_ptr_read_u32_le exe_ptr (dd + 100)
+
+  if imp_rva != 0 || imp_sz != 0
+    if imp_rva == 0 || imp_sz < 20
+      return 0
+    end
+    idt_off = __pe_rva_to_raw exe_ptr exe_len sect_base num_sects imp_rva imp_sz
+    if idt_off < 0
+      return 0
+    end
+
+    desc_idx = 0
+    found_null = 0
+    while desc_idx < 64
+      d_off = __pe_rva_to_raw exe_ptr exe_len sect_base num_sects (imp_rva + (desc_idx * 20)) 20
+      if d_off < 0
+        return 0
+      end
+      oft = __pe_ptr_read_u32_le exe_ptr d_off
+      tds = __pe_ptr_read_u32_le exe_ptr (d_off + 4)
+      fwd = __pe_ptr_read_u32_le exe_ptr (d_off + 8)
+      name_rva = __pe_ptr_read_u32_le exe_ptr (d_off + 12)
+      ft = __pe_ptr_read_u32_le exe_ptr (d_off + 16)
+
+      if oft == 0 && tds == 0 && fwd == 0 && name_rva == 0 && ft == 0
+        found_null = 1
+        break
+      end
+
+      if (__pe_validate_cstr_rva exe_ptr exe_len sect_base num_sects name_rva) != 1
+        return 0
+      end
+      ft_cnt = __pe_validate_thunk_table exe_ptr exe_len sect_base num_sects ft
+      if ft_cnt <= 0
+        return 0
+      end
+      if oft != 0
+        oft_cnt = __pe_validate_thunk_table exe_ptr exe_len sect_base num_sects oft
+        if oft_cnt != ft_cnt
+          return 0
+        end
+      end
+      desc_idx += 1
+    end
+    if desc_idx <= 0 || found_null != 1
+      return 0
+    end
+  end
+
+  if iat_rva != 0 || iat_sz != 0
+    if iat_rva == 0 || iat_sz < 8 || (iat_sz & 7) != 0
+      return 0
+    end
+    if (__pe_rva_to_raw exe_ptr exe_len sect_base num_sects iat_rva iat_sz) < 0
+      return 0
+    end
+  end
+
+  return 1
+
+# =============================================================================
+# 8. Windows x86-64 Hello & Fibonacci Demo Executable Builders
+# =============================================================================
+
+# Emits a complete, spec-compliant Windows x86-64 CUI PE32+ executable that:
+#   1. Calls `GetStdHandle(STD_OUTPUT_HANDLE = -11)`
+#   2. Calls `WriteFile(hStdout, "hello from windows pe32+\r\n", 26, &dwWritten, NULL)`
+#   3. Calls `ExitProcess(0)`
+# Follows Microsoft x64 ABI (rcx, rdx, r8, r9 + 32-byte shadow space + 16-byte stack alignment).
+# Imports all 13 standard `kernel32.dll` functions (`PE_DEFAULT_IMPORTS_MASK`).
+# Returns total `.exe` size in bytes.
+io pe_build_hello_exe (out_exe:bytes)
+  rodata = bytes_new 32
+  bytes_push rodata "hello from windows pe32+\r\n" 26
+  msg_len = bytes_len rodata
+
+  code = bytes_new 128
+  # Entry RSP is 16n + 8; sub rsp, 0x38 aligns RSP to 16n and reserves:
+  #   [rsp+0x00..0x20]: 32-byte Microsoft x64 shadow space
+  #   [rsp+0x20]:       5th arg to WriteFile (lpOverlapped = NULL)
+  #   [rsp+0x28]:       8-byte scratch dwWritten (&dwWritten passed in r9)
+  x64_sub_ri32 code (X64_RSP) 0x38
+
+  # GetStdHandle(STD_OUTPUT_HANDLE = -11)
+  x64_mov_ri32 code (X64_RCX) (PE_STD_OUTPUT_HANDLE)
+  pe_emit_call_iat code (pe_iat_slot_rva msg_len (PE_IMP_GET_STD_HANDLE))
+
+  # WriteFile(hStdout=rax, lpBuffer=0x2000, nBytes=26, lpWritten=rsp+0x28, lpOverlapped=0)
+  x64_mov_rr code (X64_RCX) (X64_RAX)
+  pe_emit_lea_rva code (X64_RDX) 0x2000
+  x64_mov_ri32 code (X64_R8) msg_len
+  x64_mov_rr code (X64_R9) (X64_RSP)
+  x64_add_ri32 code (X64_R9) 0x28
+  x64_xor_rr code (X64_RAX) (X64_RAX)
+  x64_store_i64 code (X64_RSP) 0x20 (X64_RAX)
+  pe_emit_call_iat code (pe_iat_slot_rva msg_len (PE_IMP_WRITE_FILE))
+
+  # ExitProcess(0)
+  x64_xor_rr code (X64_RCX) (X64_RCX)
+  pe_emit_call_iat code (pe_iat_slot_rva msg_len (PE_IMP_EXIT_PROCESS))
+
+  x64_add_ri32 code (X64_RSP) 0x38
+  x64_ret code
+
+  return pe_build_x86_64_exe (bytes_ptr code) (bytes_len code) (bytes_ptr rodata) msg_len 0 (PE_DEFAULT_IMPORTS_MASK) out_exe
+
+# Emits a complete, spec-compliant Windows x86-64 CUI PE32+ executable that
+# computes `fib(n)` iteratively in x86-64 registers and exits via `ExitProcess(fib(n))`.
+# Imports all 13 standard `kernel32.dll` functions (`PE_DEFAULT_IMPORTS_MASK`).
+# Returns total `.exe` size in bytes.
+io pe_build_fib_exit_exe (n, out_exe:bytes)
+  code = bytes_new 128
+  # Align RSP to 16 bytes + reserve 32-byte Microsoft x64 shadow space
+  x64_sub_ri32 code (X64_RSP) 0x28
+
+  # rax = a = 0, rdx = b = 1, rcx = n
+  x64_xor_rr code (X64_RAX) (X64_RAX)
+  x64_mov_ri32 code (X64_RDX) 1
+  x64_mov_ri32 code (X64_RCX) n
+
+  loop_off = bytes_len code
+  x64_test_rr code (X64_RCX) (X64_RCX)
+  je_disp = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_rr code (X64_R8) (X64_RAX)
+  x64_add_rr code (X64_R8) (X64_RDX)
+  x64_mov_rr code (X64_RAX) (X64_RDX)
+  x64_mov_rr code (X64_RDX) (X64_R8)
+  x64_sub_ri32 code (X64_RCX) 1
+  jmp_disp = x64_jmp_rel32 code 0
+  x64_patch_rel32 code jmp_disp loop_off
+
+  done_off = bytes_len code
+  x64_patch_rel32 code je_disp done_off
+
+  # ExitProcess(fib(n))
+  x64_mov_rr code (X64_RCX) (X64_RAX)
+  pe_emit_call_iat code (pe_iat_slot_rva 0 (PE_IMP_EXIT_PROCESS))
+
+  x64_add_ri32 code (X64_RSP) 0x28
+  x64_ret code
+
+  return pe_build_x86_64_exe (bytes_ptr code) (bytes_len code) 0 0 0 (PE_DEFAULT_IMPORTS_MASK) out_exe
+
+# =============================================================================
+# 9. Native Inline Unit Tests
+# =============================================================================
+
+test pe_dos_and_coff_header_fields
+  exe = bytes_new 2048
+  sz = pe_build_fib_exit_exe 10 exe
+  assert_eq sz 1536
+  assert_eq (bytes_len exe) 1536
+
+  # DOS Header: "MZ" magic & e_lfanew = 0x80
+  assert_eq (__pe_read_u16_le exe 0) 0x5A4D
+  assert_eq (__pe_read_u32_le exe 0x3C) 0x80
+
+  # PE Signature: "PE\0\0" at 0x80
+  assert_eq exe[0x80] 'P'
+  assert_eq exe[0x81] 'E'
+  assert_eq exe[0x82] 0
+  assert_eq exe[0x83] 0
+
+  # COFF File Header at 0x84
+  assert_eq (__pe_read_u16_le exe 0x84) 0x8664       # Machine = AMD64
+  assert_eq (__pe_read_u16_le exe 0x86) 2            # NumberOfSections = 2 (.text, .rdata)
+  assert_eq (__pe_read_u32_le exe 0x88) 0            # TimeDateStamp = 0
+  assert_eq (__pe_read_u16_le exe 0x94) 0xF0         # SizeOfOptionalHeader = 240 B
+  assert_eq (__pe_read_u16_le exe 0x96) 0x0022       # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+end
+
+test pe_optional_header_pe32plus_magic_and_image_base
+  exe = bytes_new 2048
+  sz = pe_build_hello_exe exe
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # Optional Header starts at 0x98
+  assert_eq (__pe_read_u16_le exe 0x98) 0x020B           # Magic = PE32+
+  assert_eq (__pe_read_u32_le exe (0x98 + 16)) 0x1000    # AddressOfEntryPoint = 0x1000
+  assert_eq (__pe_read_u32_le exe (0x98 + 20)) 0x1000    # BaseOfCode = 0x1000
+  assert_eq (__pe_read_u64_le exe (0x98 + 24)) 0x140000000  # ImageBase
+  assert_eq (__pe_read_u32_le exe (0x98 + 32)) 0x1000    # SectionAlignment
+  assert_eq (__pe_read_u32_le exe (0x98 + 36)) 0x200     # FileAlignment
+  assert_eq (__pe_read_u16_le exe (0x98 + 40)) 6         # MajorOperatingSystemVersion
+  assert_eq (__pe_read_u16_le exe (0x98 + 48)) 6         # MajorSubsystemVersion
+  assert_eq (__pe_read_u32_le exe (0x98 + 56)) 0x3000    # SizeOfImage (hdr + .text + .rdata)
+  assert_eq (__pe_read_u32_le exe (0x98 + 60)) 0x200     # SizeOfHeaders
+  assert_eq (__pe_read_u16_le exe (0x98 + 68)) 3         # Subsystem = Windows CUI
+  assert_eq (__pe_read_u16_le exe (0x98 + 70)) 0x8160    # DllCharacteristics
+  assert_eq (__pe_read_u32_le exe (0x98 + 108)) 16       # NumberOfRvaAndSizes
+end
+
+test pe_section_alignment_and_characteristics
+  exe = bytes_new 2048
+  sz = pe_build_hello_exe exe
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # Section 0 (.text) header at 0x188
+  assert_eq exe[0x188] '.'
+  assert_eq exe[0x189] 't'
+  assert_eq exe[0x18A] 'e'
+  assert_eq exe[0x18B] 'x'
+  assert_eq exe[0x18C] 't'
+  assert_eq exe[0x18D] 0
+  assert_eq (__pe_read_u32_le exe (0x188 + 12)) 0x1000      # VirtualAddress
+  assert_eq (__pe_read_u32_le exe (0x188 + 16)) 0x200       # SizeOfRawData
+  assert_eq (__pe_read_u32_le exe (0x188 + 20)) 0x200       # PointerToRawData
+  assert_eq (__pe_read_u32_le exe (0x188 + 36)) 0x60000020  # CODE | EXECUTE | READ
+
+  # Section 1 (.rdata) header at 0x1B0
+  assert_eq exe[0x1B0] '.'
+  assert_eq exe[0x1B1] 'r'
+  assert_eq exe[0x1B2] 'd'
+  assert_eq exe[0x1B3] 'a'
+  assert_eq exe[0x1B4] 't'
+  assert_eq exe[0x1B5] 'a'
+  assert_eq exe[0x1B6] 0
+  assert_eq (__pe_read_u32_le exe (0x1B0 + 12)) 0x2000      # VirtualAddress
+  assert_eq (__pe_read_u32_le exe (0x1B0 + 16)) 0x400       # SizeOfRawData (13 imports + rodata > 512 B)
+  assert_eq (__pe_read_u32_le exe (0x1B0 + 20)) 0x400       # PointerToRawData
+  assert_eq (__pe_read_u32_le exe (0x1B0 + 36)) 0x40000040  # INITIALIZED_DATA | READ
+end
+
+test pe_kernel32_import_table_and_iat_layout
+  # Verify IAT slot RVA formula & mask slot mapping
+  assert_eq (pe_iat_slot_rva 0 0) 0x2000
+  assert_eq (pe_iat_slot_rva 0 1) 0x2008
+  assert_eq (pe_iat_slot_rva 0 2) 0x2010
+  assert_eq (pe_iat_slot_rva 26 0) 0x2020
+  assert_eq (pe_iat_slot_rva 26 1) 0x2028
+  assert_eq (pe_iat_slot_rva 26 2) 0x2030
+  assert_eq (pe_mask_slot_index 0x1FFF 0) 0
+  assert_eq (pe_mask_slot_index 0x1FFF 12) 12
+  assert_eq (pe_mask_slot_index 0x0401 0) 0
+  assert_eq (pe_mask_slot_index 0x0401 10) 1
+  assert_eq (pe_mask_slot_index 0x0401 5) -1
+
+  # Build with all 13 default kernel32.dll imports and zero rodata
+  exe = bytes_new 2048
+  sz = pe_build_fib_exit_exe 10 exe
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # DataDirectory[1] = Import Directory, DataDirectory[12] = IAT
+  dd = 0x98 + 112
+  imp_rva = __pe_read_u32_le exe (dd + 8)
+  imp_sz = __pe_read_u32_le exe (dd + 12)
+  iat_rva = __pe_read_u32_le exe (dd + 96)
+  iat_sz = __pe_read_u32_le exe (dd + 100)
+
+  assert_eq iat_rva 0x2000
+  assert_eq iat_sz 112                                      # (13 + 1) * 8 bytes
+  assert_eq imp_rva (0x2000 + 224)                          # IAT (112) + ILT (112)
+  assert_eq imp_sz 40                                       # 2 descriptors * 20 bytes
+
+  # Verify IMAGE_IMPORT_DESCRIPTOR fields in .rdata (raw offset 0x400)
+  idt_file_off = 0x400 + 224
+  oft_rva = __pe_read_u32_le exe idt_file_off
+  dll_rva = __pe_read_u32_le exe (idt_file_off + 12)
+  ft_rva = __pe_read_u32_le exe (idt_file_off + 16)
+  assert_eq oft_rva (0x2000 + 112)
+  assert_eq ft_rva 0x2000
+
+  # Verify DLL name is "kernel32.dll\0"
+  dll_off = 0x400 + (dll_rva - 0x2000)
+  assert_eq exe[dll_off] 'k'
+  assert_eq exe[dll_off + 6] '3'
+  assert_eq exe[dll_off + 7] '2'
+  assert_eq exe[dll_off + 8] '.'
+  assert_eq exe[dll_off + 11] 'l'
+  assert_eq exe[dll_off + 12] 0
+
+  # Verify slot 0 points to "ExitProcess" and slot 12 points to "QueryPerformanceFrequency"
+  slot0_rva = __pe_read_u64_le exe 0x400
+  slot0_off = 0x400 + (slot0_rva - 0x2000)
+  assert_eq (__pe_read_u16_le exe slot0_off) 0              # Hint = 0
+  assert_eq exe[slot0_off + 2] 'E'
+  assert_eq exe[slot0_off + 3] 'x'
+  assert_eq exe[slot0_off + 12] 's'
+  assert_eq exe[slot0_off + 13] 0
+
+  slot12_rva = __pe_read_u64_le exe (0x400 + (12 * 8))
+  slot12_off = 0x400 + (slot12_rva - 0x2000)
+  assert_eq exe[slot12_off + 2] 'Q'
+  assert_eq exe[slot12_off + 26] 'y'
+  assert_eq exe[slot12_off + 27] 0
+  assert_eq (__pe_read_u64_le exe (0x400 + (13 * 8))) 0     # NULL thunk terminator
+end
+
+test pe_hello_windows_cui_exe_valid
+  exe = bytes_new 2048
+  sz = pe_build_hello_exe exe
+  assert_eq sz 2048
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # Verify rodata message at start of .rdata (file offset 0x400)
+  assert_eq exe[0x400] 'h'
+  assert_eq exe[0x401] 'e'
+  assert_eq exe[0x402] 'l'
+  assert_eq exe[0x403] 'l'
+  assert_eq exe[0x404] 'o'
+  assert_eq exe[0x400 + 24] 13
+  assert_eq exe[0x400 + 25] 10
+
+  # Verify first instruction in .text (0x200) is `sub rsp, 0x38` (48 83 EC 38)
+  assert_eq exe[0x200] 0x48
+  assert_eq exe[0x201] 0x83
+  assert_eq exe[0x202] 0xEC
+  assert_eq exe[0x203] 0x38
+
+  # Verify IAT starts at 0x2020 (align8(26) = 32 = 0x20)
+  dd = 0x98 + 112
+  assert_eq (__pe_read_u32_le exe (dd + 96)) 0x2020
+end
+
+test pe_fib_windows_exe_valid
+  exe = bytes_new 2048
+  sz = pe_build_fib_exit_exe 10 exe
+  assert_eq sz 1536
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # Verify first instruction in .text (0x200) is `sub rsp, 0x28` (48 83 EC 28)
+  assert_eq exe[0x200] 0x48
+  assert_eq exe[0x201] 0x83
+  assert_eq exe[0x202] 0xEC
+  assert_eq exe[0x203] 0x28
+
+  # Non-zero entry offset support
+  code = bytes_new 64
+  x64_nop code
+  x64_nop code
+  x64_nop code
+  x64_nop code
+  entry_off = bytes_len code
+  x64_sub_ri32 code (X64_RSP) 0x28
+  x64_xor_rr code (X64_RCX) (X64_RCX)
+  pe_emit_call_iat code (pe_iat_slot_rva 0 (PE_IMP_EXIT_PROCESS))
+  x64_add_ri32 code (X64_RSP) 0x28
+  x64_ret code
+
+  exe2 = bytes_new 2048
+  sz2 = pe_build_x86_64_exe (bytes_ptr code) (bytes_len code) 0 0 entry_off 1 exe2
+  assert_eq (__pe_read_u32_le exe2 (0x98 + 16)) (0x1000 + 4)
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe2) sz2) 1
+end
+
+test pe_multi_page_code_and_rodata_layout
+  # Build multi-page .text (> 4096 bytes) and multi-page .rdata (> 4096 bytes)
+  code = bytes_new 6000
+  for i in 0..4500
+    x64_nop code
+  end
+  x64_sub_ri32 code (X64_RSP) 0x28
+  x64_xor_rr code (X64_RCX) (X64_RCX)
+  # Because code_len > 4096, .rdata starts at RVA 0x3000!
+  slot0_rva = pe_iat_slot_rva_for_code 4600 4500 0
+  assert_eq slot0_rva (0x3000 + 4504)
+  pe_emit_call_iat code slot0_rva
+  x64_add_ri32 code (X64_RSP) 0x28
+  x64_ret code
+
+  rodata = bytes_new 4600
+  for i in 0..4500
+    bytes_push_u8 rodata (0x41 + (i % 26))
+  end
+
+  exe = bytes_new 16384
+  sz = pe_build_x86_64_exe (bytes_ptr code) (bytes_len code) (bytes_ptr rodata) (bytes_len rodata) 0 (PE_DEFAULT_IMPORTS_MASK) exe
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # .text takes 2 virtual pages (0x1000..0x3000), .rdata starts at 0x3000 and takes 2 virtual pages (0x3000..0x5000)
+  assert_eq (__pe_read_u32_le exe (0x188 + 12)) 0x1000
+  assert_eq (__pe_read_u32_le exe (0x1B0 + 12)) 0x3000
+  assert_eq (__pe_read_u32_le exe (0x98 + 56)) 0x5000       # SizeOfImage = 0x5000
+end
+
+test pe_validator_rejects_corrupt_headers
+  exe = bytes_new 2048
+  sz = pe_build_hello_exe exe
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # 1. Corrupt DOS MZ magic
+  exe[0] = 'X'
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 0
+  exe[0] = 'M'
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # 2. Corrupt PE signature
+  exe[0x80] = 'Q'
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 0
+  exe[0x80] = 'P'
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # 3. Corrupt COFF Machine (0x8664 -> 0x014C x86)
+  exe[0x84] = 0x4C
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 0
+  exe[0x84] = 0x64
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # 4. Corrupt Optional Header Magic (0x020B -> 0x010B PE32)
+  exe[0x99] = 0x01
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 0
+  exe[0x99] = 0x02
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # 5. Corrupt AddressOfEntryPoint outside .text
+  orig_ep_hi = exe[0x98 + 17]
+  exe[0x98 + 17] = 0x90
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 0
+  exe[0x98 + 17] = orig_ep_hi
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # 6. Corrupt Import Directory RVA out of bounds
+  dd = 0x98 + 112
+  orig_imp_hi = exe[dd + 9]
+  exe[dd + 9] = 0xF0
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 0
+  exe[dd + 9] = orig_imp_hi
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+
+  # 7. Truncated binary rejected cleanly
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) (sz - 1)) 0
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) 256) 0
+  assert_eq (pe_validate_x86_64 0 sz) 0
+end
+
+test pe_three_section_data_bss_and_custom_imports
+  # Custom PeImportSpec with explicit function names
+  spec = pe_import_spec_kernel32
+  s0 = pe_import_spec_add spec "ExitProcess" 11
+  s1 = pe_import_spec_add spec "GetTickCount64" 14
+  assert_eq s0 0
+  assert_eq s1 1
+
+  code = bytes_new 64
+  x64_sub_ri32 code (X64_RSP) 0x28
+  pe_emit_call_iat code (pe_iat_slot_rva 0 s1)
+  x64_mov_rr code (X64_RCX) (X64_RAX)
+  pe_emit_call_iat code (pe_iat_slot_rva 0 s0)
+  x64_add_ri32 code (X64_RSP) 0x28
+  x64_ret code
+
+  # Initialized .data (16 B) + 8192 B zero-init BSS
+  init_data = bytes_new 16
+  __pe_u64_le init_data 0x1122334455667788
+  __pe_u64_le init_data 0x99AABBCCDDEEFF00
+
+  exe = bytes_new 4096
+  assert_eq (pe_import_spec_set_data spec (bytes_ptr init_data) 16 8192) 0
+  sz = pe_build_x86_64_with_imports (bytes_ptr code) (bytes_len code) 0 0 0 spec exe
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) sz) 1
+  assert_eq (__pe_read_u16_le exe 0x86) 3                   # 3 sections: .text, .rdata, .data
+  assert_eq exe[0x1D8] '.'
+  assert_eq exe[0x1D9] 'd'
+  assert_eq exe[0x1DA] 'a'
+  assert_eq exe[0x1DB] 't'
+  assert_eq exe[0x1DC] 'a'
+  assert_eq (__pe_read_u32_le exe (0x1D8 + 8)) (16 + 8192)  # VirtualSize = init + BSS
+  assert_eq (__pe_read_u32_le exe (0x1D8 + 12)) 0x3000      # .data RVA
+  assert_eq (__pe_read_u32_le exe (0x1D8 + 16)) 0x200       # SizeOfRawData = 512 B
+  assert_eq (__pe_read_u32_le exe (0x1D8 + 36)) 0xC0000040  # INITIALIZED_DATA | READ | WRITE
+  assert_eq (__pe_read_u32_le exe (0x98 + 56)) 0x6000       # SizeOfImage = 0x3000 + align4k(8208) = 0x6000
+
+  # Pure BSS .data (0 initialized bytes, 4096 B zero-init BSS -> SizeOfRawData = 0, PointerToRawData = 0)
+  exe_bss = bytes_new 4096
+  assert_eq (pe_import_spec_set_data spec 0 0 4096) 0
+  sz_bss = pe_build_x86_64_with_imports (bytes_ptr code) (bytes_len code) 0 0 0 spec exe_bss
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe_bss) sz_bss) 1
+  assert_eq (__pe_read_u16_le exe_bss 0x86) 3
+  assert_eq (__pe_read_u32_le exe_bss (0x1D8 + 8)) 4096
+  assert_eq (__pe_read_u32_le exe_bss (0x1D8 + 16)) 0
+  assert_eq (__pe_read_u32_le exe_bss (0x1D8 + 20)) 0
+end

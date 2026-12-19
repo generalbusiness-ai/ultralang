@@ -1,0 +1,257 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-matrix:
+    name: Rust (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            clippy: true
+            exe_ext: ""
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            clippy: true
+            exe_ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            clippy: true
+            exe_ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            clippy: false
+            exe_ext: ".exe"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.clippy && 'clippy' || '' }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system libraries (zlib)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zlib1g-dev
+
+      - name: Clippy (-D warnings)
+        if: matrix.clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo test (workspace)
+        run: cargo test --workspace
+
+      - name: Build release `ultra` binary
+        run: cargo build --release -p ultra-cli
+
+      - name: Check `std/` and `examples/` with `ultra check`
+        shell: bash
+        run: |
+          set -euo pipefail
+          ULTRA="./target/release/ultra${EXE_EXT}"
+          for f in std/*.ultra; do
+            "$ULTRA" check "$f"
+          done
+          for d in examples/*/; do
+            if [ -f "${d}main.ultra" ] || compgen -G "${d}*.ultra" >/dev/null; then
+              "$ULTRA" check "$d"
+            fi
+          done
+        env:
+          EXE_EXT: ${{ matrix.exe_ext }}
+
+      - name: Run `ultra test std/`
+        shell: bash
+        run: |
+          set -euo pipefail
+          "./target/release/ultra${EXE_EXT}" test std/
+        env:
+          EXE_EXT: ${{ matrix.exe_ext }}
+
+      - name: Package `ultra` artifact + SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_BIN="python3"
+          if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+            PYTHON_BIN="python"
+          fi
+          "$PYTHON_BIN" scripts/build-release-artifacts.py \
+            --no-bootstrap-seeds \
+            --target "${{ matrix.target }}" \
+            --ultra-bin "target/release/ultra${EXE_EXT}" \
+            --out-dir "dist-${{ matrix.target }}"
+        env:
+          EXE_EXT: ${{ matrix.exe_ext }}
+
+      - name: Upload `ultra-${{ matrix.target }}` artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultra-${{ matrix.target }}
+          path: |
+            target/release/ultra${{ matrix.exe_ext }}
+            dist-${{ matrix.target }}/*
+          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
+          if-no-files-found: error
+
+  bootstrap-selfhost:
+    name: Self-Host Bootstrap S1->S2->S3 (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            native_test: true
+            host_seed: ultrac-macos-arm64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            native_test: false
+            host_seed: ultrac-linux-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system libraries (zlib)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zlib1g-dev
+
+      - name: Build Stage 0 host `ultra`
+        run: cargo build --release -p ultra-cli
+
+      - name: Stage 1 -> Stage 2 -> Stage 3 bootstrap & 5-target S2==S3 verification
+        run: |
+          set -euo pipefail
+          python3 scripts/build-release-artifacts.py \
+            --seeds-only \
+            --include-wasm \
+            --target "${{ matrix.target }}" \
+            --ultra-bin target/release/ultra \
+            --out-dir dist-seeds
+
+      - name: Verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist-seeds
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c SHA256SUMS.txt
+          else
+            shasum -a 256 -c SHA256SUMS.txt
+          fi
+
+      - name: Run `ultrac test --native std` (macOS ARM64 zero-cc, PATH="")
+        if: matrix.native_test
+        run: |
+          set -euo pipefail
+          env PATH="" "./dist-seeds/${{ matrix.host_seed }}" test --native std --std-dir std
+          env PATH="" "./dist-seeds/${{ matrix.host_seed }}" check examples/ultrac --std-dir std
+
+      - name: Run `ultrac check` & `ultrac test std` (Linux x86-64 self-hosted)
+        if: ${{ !matrix.native_test }}
+        run: |
+          set -euo pipefail
+          env PATH="" "./dist-seeds/${{ matrix.host_seed }}" check examples/ultrac --std-dir std
+          "./dist-seeds/${{ matrix.host_seed }}" test std --std-dir std
+
+      - name: Smoke-test `ultrac.wasi.wasm` under Node WASI Preview 1
+        run: |
+          set -euo pipefail
+          if command -v node >/dev/null 2>&1; then
+            node --no-warnings -e '
+              const fs = require("fs");
+              const { WASI } = require("node:wasi");
+              const wasm = fs.readFileSync("dist-seeds/ultrac.wasi.wasm");
+              if (!WebAssembly.validate(wasm)) throw new Error("invalid wasi wasm");
+              const wasi = new WASI({
+                version: "preview1",
+                args: ["ultrac.wasi.wasm", "check", "examples/ultrac/schema.ultra"],
+                preopens: { ".": process.cwd(), "/": "/" },
+                returnOnExit: true,
+              });
+              WebAssembly.instantiate(wasm, { wasi_snapshot_preview1: wasi.wasiImport })
+                .then(({ instance }) => {
+                  const rc = wasi.start(instance);
+                  if (typeof rc === "number" && rc !== 0) process.exit(rc);
+                });
+            '
+          fi
+
+      - name: Upload SHA-256-verified `ultrac` bootstrap seed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultrac-bootstrap-seeds-${{ matrix.target }}
+          path: dist-seeds/*
+          retention-days: 90
+          if-no-files-found: error
+
+  bootstrap-cross-os-parity:
+    name: Cross-OS Seed Bit-for-Bit Parity (macOS ARM64 == Linux x86_64)
+    runs-on: ubuntu-latest
+    needs: [bootstrap-selfhost]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download macOS ARM64 bootstrap seeds
+        uses: actions/download-artifact@v4
+        with:
+          name: ultrac-bootstrap-seeds-aarch64-apple-darwin
+          path: seeds/macos-arm64
+
+      - name: Download Linux x86_64 bootstrap seeds
+        uses: actions/download-artifact@v4
+        with:
+          name: ultrac-bootstrap-seeds-x86_64-unknown-linux-gnu
+          path: seeds/linux-x86_64
+
+      - name: Verify bit-for-bit equality across macOS ARM64 & Linux x86_64 hosts
+        run: |
+          set -euo pipefail
+          python3 scripts/build-release-artifacts.py \
+            --merge-from seeds/macos-arm64 seeds/linux-x86_64 \
+            --out-dir seeds-verified
+          (cd seeds-verified && sha256sum -c SHA256SUMS.txt)
+          cat seeds-verified/SHA256SUMS.txt
+
+      - name: Upload cross-OS verified bootstrap seed bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultrac-bootstrap-seeds-verified
+          path: seeds-verified/*
+          retention-days: 90
+          if-no-files-found: error

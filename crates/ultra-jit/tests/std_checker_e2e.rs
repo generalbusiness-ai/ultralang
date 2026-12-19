@@ -16,7 +16,7 @@ const REAL_SCHEMAS: &[(&str, &str, usize)] = &[
     (
         "examples/ultratar/schema.ultra",
         include_str!("../../../examples/ultratar/schema.ultra"),
-        19,
+        37,
     ),
     (
         "examples/ultrawc/schema.ultra",
@@ -51,7 +51,7 @@ const REAL_SCHEMAS: &[(&str, &str, usize)] = &[
     (
         "examples/ultragzip/schema.ultra",
         include_str!("../../../examples/ultragzip/schema.ultra"),
-        19,
+        31,
     ),
     (
         "examples/ultrafind/schema.ultra",
@@ -561,6 +561,8 @@ fn std_checker_full_34_corpus_parity_with_rust_ultra_check() {
     let mut total_rust_us = 0u64;
     let mut total_ultra_us = 0u64;
     let mut total_schema_states = 0usize;
+    let mut exhaustive_true_count = 0usize;
+    let mut bounded_false_apps: Vec<String> = Vec::new();
 
     eprintln!(
         "\n{:<16} | {:>3} {:>4} | {:>6} ({:>6}us) | {:>6} ({:>6}us) | status",
@@ -628,11 +630,11 @@ fn std_checker_full_34_corpus_parity_with_rust_ultra_check() {
             "EXHAUSTIVE MISMATCH on `{app_name}`: std/checker={} vs rust={}",
             ultra_res.exhaustive, rust_proof.exhaustive
         );
-        assert!(
-            ultra_res.exhaustive,
-            "expected exhaustive:true on `{app_name}`, got {}",
-            ultra_res.summary
-        );
+        if ultra_res.exhaustive {
+            exhaustive_true_count += 1;
+        } else {
+            bounded_false_apps.push(app_name.to_string());
+        }
 
         total_states += ultra_res.states;
         total_rust_us += rust_us;
@@ -660,10 +662,29 @@ fn std_checker_full_34_corpus_parity_with_rust_ultra_check() {
             "SCHEMA STATE MISMATCH on `{app_name}/schema.ultra`: ultra={} vs rust={}",
             sch_ultra.states, sch_proof.states_explored
         );
-        assert_eq!(sch_ultra.exhaustive, sch_proof.exhaustive);
-        assert!(sch_ultra.exhaustive);
+        assert_eq!(
+            sch_ultra.exhaustive, sch_proof.exhaustive,
+            "SCHEMA EXHAUSTIVE MISMATCH on `{app_name}/schema.ultra`: ultra={} vs rust={}",
+            sch_ultra.exhaustive, sch_proof.exhaustive
+        );
         total_schema_states += sch_ultra.states;
     }
+
+    assert_eq!(
+        exhaustive_true_count, 29,
+        "expected 29 exhaustively proven apps (and 5 honestly bounded), got {exhaustive_true_count} (bounded={bounded_false_apps:?})"
+    );
+    assert_eq!(
+        bounded_false_apps,
+        vec![
+            "chat_server",
+            "http_server",
+            "rate_limiter",
+            "redis",
+            "task_queue",
+        ],
+        "expected exact 5 honestly bounded apps"
+    );
 
     eprintln!("{}", "-".repeat(86));
     eprintln!(
@@ -778,4 +799,77 @@ tx PUT_FORGOT_COUNT (id:0..3, v:0..1)
     assert_eq!(r3_err.trace.len(), 1);
     assert_eq!(r3_err.trace[0].tx, "PUT_FORGOT_COUNT");
     assert_eq!(r3_err.trace[0].args, vec![0, 0]);
+}
+
+#[test]
+fn std_checker_soundness_audit_parity_with_rust() {
+    let mut checker = CompiledChecker::compile();
+    let cfg = ModelCheckConfig::default();
+
+    // 1. param-domain: catches violation at x=2, and reports exhaustive:false on wide 0..100 & high-arity >256
+    let param_bug = "state ParamDomain\nreg r 0..2 0\ninv not_two expr r != 2\ntx SET (x:0..2)\n  r = x\nend\n";
+    let r1 = check_module(ultra_ir::parse_module(param_bug).expect("parse")).expect("chk");
+    let r1_err = model_check(&r1, cfg).expect_err("rust catches param-domain");
+    let u1 = checker.check_spec(param_bug, cfg.max_states);
+    assert_eq!(u1.ok, 0);
+    assert_eq!(u1.violated_inv, r1_err.invariant);
+    assert_eq!(u1.trace, "init -> SET(2)");
+
+    let param_wide = "state WideParam\nreg r 0..100 0\ninv not_99 expr r != 99\ntx SET (x:0..100)\n  r = x\nend\n";
+    let r1w = check_module(ultra_ir::parse_module(param_wide).expect("parse")).expect("chk");
+    let r1w_ok = model_check(&r1w, cfg).expect("rust bounded ok");
+    let u1w = checker.check_spec(param_wide, cfg.max_states);
+    assert_eq!(u1w.ok, 1);
+    assert!(!r1w_ok.exhaustive && !u1w.exhaustive);
+    assert_eq!(u1w.states, r1w_ok.states_explored);
+
+    let high_arity = "state HighArity\nreg r 0..100 0\ninv sum_ok expr r != 16\ntx SET4 (a:0..4, b:0..4, c:0..4, d:0..4)\n  r = a + b + c + d\nend\n";
+    let r1h = check_module(ultra_ir::parse_module(high_arity).expect("parse")).expect("chk");
+    let r1h_ok = model_check(&r1h, cfg).expect("rust high arity bounded ok");
+    let u1h = checker.check_spec(high_arity, cfg.max_states);
+    assert_eq!(u1h.ok, 1);
+    assert!(!r1h_ok.exhaustive && !u1h.exhaustive);
+    assert_eq!(u1h.states, r1h_ok.states_explored);
+
+    // 2. cap-domain: catches cap 3 queue violation, and reports exhaustive:false on shrunk cap 20
+    let cap_bug = "state CapDomain\nqueue q cap 3\ninv at_most_two count_bound queue q <= 2\ntx PUSH ()\n  q_push q 1\nend\n";
+    let r2 = check_module(ultra_ir::parse_module(cap_bug).expect("parse")).expect("chk");
+    let r2_err = model_check(&r2, cfg).expect_err("rust catches cap-domain");
+    let u2 = checker.check_spec(cap_bug, cfg.max_states);
+    assert_eq!(u2.ok, 0);
+    assert_eq!(u2.violated_inv, r2_err.invariant);
+    assert_eq!(u2.trace, "init -> PUSH -> PUSH -> PUSH");
+
+    let cap_shrunk = "state ShrunkQ\nqueue q cap 20\ninv under_15 count_bound queue q <= 15\ntx PUSH ()\n  q_push q 1\nend\n";
+    let r2s = check_module(ultra_ir::parse_module(cap_shrunk).expect("parse")).expect("chk");
+    let r2s_ok = model_check(&r2s, cfg).expect("rust shrunk bounded ok");
+    let u2s = checker.check_spec(cap_shrunk, cfg.max_states);
+    assert_eq!(u2s.ok, 1);
+    assert!(!r2s_ok.exhaustive && !u2s.exhaustive);
+    assert_eq!(u2s.states, r2s_ok.states_explored);
+
+    // 3. array-fn-model: faithful pure array fn eval (`fill`/`sum` and `iota`/`map`/`fold`/`len`/`at`)
+    //    AND oversized array fn (> 65536) reports `exhaustive:false`!
+    let arr_bug = "state ArrayFnModel\nreg r 0..10 0\nfn three () -> i64\n  a = fill 3 1\n  sum a\nend\ninv not_three expr r != 3\ntx SET ()\n  x = call three\n  r = x\nend\n";
+    let r3 = check_module(ultra_ir::parse_module(arr_bug).expect("parse")).expect("chk");
+    let r3_err = model_check(&r3, cfg).expect_err("rust catches array-fn-model");
+    let u3 = checker.check_spec(arr_bug, cfg.max_states);
+    assert_eq!(u3.ok, 0);
+    assert_eq!(u3.violated_inv, r3_err.invariant);
+    assert_eq!(u3.trace, "init -> SET");
+
+    let rich_arr = "state RichArr\nreg r 0..20 0\nfn dbl (x:i64) -> i64\n  mul x 2\nend\nfn add2 (a:i64, b:i64) -> i64\n  add a b\nend\nfn compute () -> i64\n  v = iota 4\n  d = map dbl v\n  s = fold add2 0 d\n  n = len d\n  e = at d 2 0\n  t = sub s n\n  sub t e\nend\ninv not_four expr r != 4\ntx RUN ()\n  x = call compute\n  r = x\nend\n";
+    let r3r = check_module(ultra_ir::parse_module(rich_arr).expect("parse")).expect("chk");
+    let r3r_err = model_check(&r3r, cfg).expect_err("rust catches rich_arr");
+    let u3r = checker.check_spec(rich_arr, cfg.max_states);
+    assert_eq!(u3r.ok, 0);
+    assert_eq!(u3r.violated_inv, r3r_err.invariant);
+
+    let oversized = "state OversizedFn\nreg r 0..10 0\nfn huge () -> i64\n  a = fill 100000 1\n  s = sum a\n  min s 10\nend\ninv not_ten expr r != 10\ntx SET ()\n  x = call huge\n  r = x\nend\n";
+    let r3o = check_module(ultra_ir::parse_module(oversized).expect("parse")).expect("chk");
+    let r3o_ok = model_check(&r3o, cfg).expect("rust oversized incomplete ok");
+    let u3o = checker.check_spec(oversized, cfg.max_states);
+    assert_eq!(u3o.ok, 1);
+    assert!(!r3o_ok.exhaustive && !u3o.exhaustive);
+    assert_eq!(u3o.states, r3o_ok.states_explored);
 }

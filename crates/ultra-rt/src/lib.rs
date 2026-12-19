@@ -1721,6 +1721,8 @@ impl LiveRuntime {
         {
             swapped = true;
         }
+        #[cfg(not(unix))]
+        let _ = control_sock;
         if let Some((path, last_stamp, last_check)) = watch_state.as_mut()
             && last_check.elapsed().as_millis() >= 100
         {

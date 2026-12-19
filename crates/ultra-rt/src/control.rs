@@ -3,16 +3,20 @@
 //! Allows external tools or agents to `inspect`, `swap`, `rollback`, and `pull` source/IR
 //! directly from any running standalone binary during `hotswap_poll` with ~0 overhead when idle.
 
+#[cfg(unix)]
 use crate::{LiveRuntime, RtError};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use ultra_check::ModelCheckConfig;
-use ultra_ir::{format_module, pack_module};
-
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
+use ultra_check::ModelCheckConfig;
+#[cfg(unix)]
+use ultra_ir::{format_module, pack_module};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -55,6 +59,7 @@ pub struct ControlResp {
     pub states_explored: Option<usize>,
 }
 
+#[cfg(unix)]
 impl ControlResp {
     fn err(msg: impl Into<String>) -> Self {
         Self {
@@ -418,4 +423,13 @@ pub fn send_control_req(sock_path: &Path, req: &ControlReq) -> Result<ControlRes
     read_line_retry(&mut reader, &mut resp_line).map_err(|e| format!("read resp: {e}"))?;
     serde_json::from_str::<ControlResp>(resp_line.trim())
         .map_err(|e| format!("decode resp: {e} (raw: `{}`)", resp_line.trim()))
+}
+
+/// Non-Unix fallback: Unix domain control sockets are unavailable on this platform.
+#[cfg(not(unix))]
+pub fn send_control_req(sock_path: &Path, _req: &ControlReq) -> Result<ControlResp, String> {
+    Err(format!(
+        "live control socket `{}` is only supported on Unix platforms",
+        sock_path.display()
+    ))
 }

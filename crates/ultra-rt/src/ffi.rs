@@ -1,11 +1,16 @@
 //! Direct C FFI loader (`dlopen`/`dlsym`) for `extern`/`ext` declarations in `io` blocks.
 
+#[cfg(unix)]
 use std::collections::HashMap;
-use std::ffi::{CString, c_void};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::c_void;
 use ultra_ir::{ExtFnDef, FfiTy};
 
 pub struct FfiRegistry {
+    #[cfg(unix)]
     libs: HashMap<String, *mut c_void>,
+    #[cfg(unix)]
     syms: HashMap<(String, String), *mut c_void>,
 }
 
@@ -18,11 +23,14 @@ impl Default for FfiRegistry {
 impl FfiRegistry {
     pub fn new() -> Self {
         Self {
+            #[cfg(unix)]
             libs: HashMap::new(),
+            #[cfg(unix)]
             syms: HashMap::new(),
         }
     }
 
+    #[cfg(unix)]
     pub fn resolve(&mut self, ext: &ExtFnDef) -> Result<*mut c_void, String> {
         let key = (ext.lib.clone(), ext.symbol.clone());
         if let Some(&ptr) = self.syms.get(&key) {
@@ -57,6 +65,14 @@ impl FfiRegistry {
         }
         self.syms.insert(key, ptr);
         Ok(ptr)
+    }
+
+    #[cfg(not(unix))]
+    pub fn resolve(&mut self, ext: &ExtFnDef) -> Result<*mut c_void, String> {
+        Err(format!(
+            "dynamic C FFI (`{}` in `{}`) is only supported on Unix platforms",
+            ext.symbol, ext.lib
+        ))
     }
 
     /// Invokes a resolved C ABI symbol with 0..=6 register arguments (ARM64/x86_64 C ABI).
@@ -174,6 +190,7 @@ impl FfiRegistry {
     }
 }
 
+#[cfg(unix)]
 fn last_dlerror() -> String {
     #[allow(unsafe_code)]
     unsafe {

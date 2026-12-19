@@ -13610,7 +13610,7 @@ fn emit_c_state_and_txs(c: &mut String, m: &Module, checked: &CheckedModule, s: 
     for (ti, t) in s.tables.iter().enumerate() {
         let cap = t.cap.max(1);
         let ncols = t.cols.max(1);
-        let _ = writeln!(c, "    uint8_t t{ti}_has[{cap}];");
+        let _ = writeln!(c, "    int64_t t{ti}_keys[{cap}];");
         let _ = writeln!(c, "    int64_t t{ti}_cols[{cap}][{ncols}];");
         let _ = writeln!(c, "    int64_t t{ti}_cnt;");
     }
@@ -13626,6 +13626,18 @@ fn emit_c_state_and_txs(c: &mut String, m: &Module, checked: &CheckedModule, s: 
         let _ = writeln!(c, "    int64_t q{qi}_head, q{qi}_len;");
     }
     let _ = writeln!(c, "}} UltraState;\nstatic UltraState g_st;");
+
+    // Sorted-array binary search matching normative `BTreeMap<i64, Vec<i64>>` cardinality semantics.
+    let _ = writeln!(
+        c,
+        "static inline int64_t __ultra_tbl_lower_bound(const int64_t *keys, int64_t cnt, int64_t key) {{"
+    );
+    let _ = writeln!(c, "    int64_t lo = 0, hi = cnt;");
+    let _ = writeln!(c, "    while (lo < hi) {{");
+    let _ = writeln!(c, "        int64_t mid = lo + ((hi - lo) >> 1);");
+    let _ = writeln!(c, "        if (keys[mid] < key) lo = mid + 1; else hi = mid;");
+    let _ = writeln!(c, "    }}");
+    let _ = writeln!(c, "    return lo;\n}}");
 
     // Init function.
     let _ = writeln!(c, "void ultra_state_init(void) {{");
@@ -13643,11 +13655,10 @@ fn emit_c_state_and_txs(c: &mut String, m: &Module, checked: &CheckedModule, s: 
     );
     let _ = writeln!(c, "int64_t __ultra_tbl_has(int64_t t, int64_t id) {{");
     let _ = writeln!(c, "    switch (t) {{");
-    for (ti, t) in s.tables.iter().enumerate() {
+    for (ti, _) in s.tables.iter().enumerate() {
         let _ = writeln!(
             c,
-            "    case {ti}: return (id >= 0 && id < {}) ? (int64_t)g_st.t{ti}_has[id] : 0;",
-            t.cap
+            "    case {ti}: {{ int64_t p = __ultra_tbl_lower_bound(g_st.t{ti}_keys, g_st.t{ti}_cnt, id); return (p < g_st.t{ti}_cnt && g_st.t{ti}_keys[p] == id) ? 1LL : 0LL; }}"
         );
     }
     let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
@@ -13657,8 +13668,8 @@ fn emit_c_state_and_txs(c: &mut String, m: &Module, checked: &CheckedModule, s: 
     for (ti, t) in s.tables.iter().enumerate() {
         let _ = writeln!(
             c,
-            "    case {ti}: return (id >= 0 && id < {} && g_st.t{ti}_has[id] && col >= 0 && col < {}) ? g_st.t{ti}_cols[id][col] : 0;",
-            t.cap, t.cols
+            "    case {ti}: {{ int64_t p = __ultra_tbl_lower_bound(g_st.t{ti}_keys, g_st.t{ti}_cnt, id); return (p < g_st.t{ti}_cnt && g_st.t{ti}_keys[p] == id && col >= 0 && col < {}) ? g_st.t{ti}_cols[p][col] : 0LL; }}",
+            t.cols
         );
     }
     let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
@@ -13670,16 +13681,15 @@ fn emit_c_state_and_txs(c: &mut String, m: &Module, checked: &CheckedModule, s: 
     }
     let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
 
-    // Table iteration cache (per table).
+    // Table iteration cache (per table, sorted ascending by key to match `BTreeMap`).
     let max_cap = s.tables.iter().map(|t| t.cap).max().unwrap_or(1).max(1);
     let _ = writeln!(c, "static int64_t g_iter_ids[{max_cap}];");
     let _ = writeln!(c, "int64_t __ultra_tbl_iter_len(int64_t t) {{");
-    let _ = writeln!(c, "    int64_t n = 0; switch (t) {{");
-    for (ti, t) in s.tables.iter().enumerate() {
+    let _ = writeln!(c, "    switch (t) {{");
+    for (ti, _) in s.tables.iter().enumerate() {
         let _ = writeln!(
             c,
-            "    case {ti}: for (int64_t i = 0; i < {}; i++) if (g_st.t{ti}_has[i]) g_iter_ids[n++] = i; return n;",
-            t.cap
+            "    case {ti}: {{ int64_t n = g_st.t{ti}_cnt; if (n > 0) memcpy(g_iter_ids, g_st.t{ti}_keys, (size_t)n * sizeof(int64_t)); return n; }}"
         );
     }
     let _ = writeln!(c, "    default: return 0;\n    }}\n}}");
@@ -13815,11 +13825,10 @@ fn emit_c_tx(
             }
             TxOp::TblHas { table, id } => {
                 let ti = s.tables.iter().position(|t| t.name == *table).unwrap_or(0);
-                let cap = s.tables[ti].cap;
                 let sid = arg_s(id);
                 let _ = writeln!(
                     c,
-                    "    int64_t {dst} = ({sid} >= 0 && {sid} < {cap}) ? (int64_t)g_st.t{ti}_has[{sid}] : 0;"
+                    "    int64_t _k_{oi} = {sid}; int64_t _p_{oi} = __ultra_tbl_lower_bound(g_st.t{ti}_keys, g_st.t{ti}_cnt, _k_{oi}); int64_t {dst} = (_p_{oi} < g_st.t{ti}_cnt && g_st.t{ti}_keys[_p_{oi}] == _k_{oi}) ? 1LL : 0LL;"
                 );
             }
             TxOp::TblGet {
@@ -13829,7 +13838,6 @@ fn emit_c_tx(
                 col_name,
             } => {
                 let ti = s.tables.iter().position(|t| t.name == *table).unwrap_or(0);
-                let cap = s.tables[ti].cap;
                 let cidx = col_name
                     .as_ref()
                     .and_then(|cn| s.tables[ti].col_names.iter().position(|x| x == cn))
@@ -13837,7 +13845,7 @@ fn emit_c_tx(
                 let sid = arg_s(id);
                 let _ = writeln!(
                     c,
-                    "    int64_t {dst} = ({sid} >= 0 && {sid} < {cap} && g_st.t{ti}_has[{sid}]) ? g_st.t{ti}_cols[{sid}][{cidx}] : 0;"
+                    "    int64_t _k_{oi} = {sid}; int64_t _p_{oi} = __ultra_tbl_lower_bound(g_st.t{ti}_keys, g_st.t{ti}_cnt, _k_{oi}); int64_t {dst} = (_p_{oi} < g_st.t{ti}_cnt && g_st.t{ti}_keys[_p_{oi}] == _k_{oi}) ? g_st.t{ti}_cols[_p_{oi}][{cidx}] : 0LL;"
                 );
             }
             TxOp::TblPut { table, id, cols } => {
@@ -13845,21 +13853,37 @@ fn emit_c_tx(
                 let cap = s.tables[ti].cap;
                 let sid = arg_s(id);
                 let _ = writeln!(c, "    int64_t {dst} = 0;");
-                let _ = writeln!(c, "    if ({sid} >= 0 && {sid} < {cap}) {{");
-                let _ = writeln!(c, "        if (!g_st.t{ti}_has[{sid}]) {{ g_st.t{ti}_has[{sid}] = 1; g_st.t{ti}_cnt++; }}");
+                let _ = writeln!(
+                    c,
+                    "    {{ int64_t _k = {sid}; int64_t _p = __ultra_tbl_lower_bound(g_st.t{ti}_keys, g_st.t{ti}_cnt, _k);"
+                );
+                let _ = writeln!(
+                    c,
+                    "      if (_p < g_st.t{ti}_cnt && g_st.t{ti}_keys[_p] == _k) {{"
+                );
                 for (ci, v) in cols.iter().enumerate() {
-                    let _ = writeln!(c, "        g_st.t{ti}_cols[{sid}][{ci}] = {};", arg_s(v));
+                    let _ = writeln!(c, "        g_st.t{ti}_cols[_p][{ci}] = {};", arg_s(v));
                 }
-                let _ = writeln!(c, "        {dst} = 1;\n    }}");
+                let _ = writeln!(c, "        {dst} = 1;");
+                let _ = writeln!(c, "      }} else if (g_st.t{ti}_cnt < {cap}) {{");
+                let _ = writeln!(
+                    c,
+                    "        int64_t _tail = g_st.t{ti}_cnt - _p; if (_tail > 0) {{ memmove(&g_st.t{ti}_keys[_p + 1], &g_st.t{ti}_keys[_p], (size_t)_tail * sizeof(int64_t)); memmove(&g_st.t{ti}_cols[_p + 1], &g_st.t{ti}_cols[_p], (size_t)_tail * sizeof(g_st.t{ti}_cols[0])); }}"
+                );
+                let _ = writeln!(c, "        g_st.t{ti}_keys[_p] = _k;");
+                for (ci, v) in cols.iter().enumerate() {
+                    let _ = writeln!(c, "        g_st.t{ti}_cols[_p][{ci}] = {};", arg_s(v));
+                }
+                let _ = writeln!(c, "        g_st.t{ti}_cnt++; {dst} = 1;");
+                let _ = writeln!(c, "      }} }}");
             }
             TxOp::TblDel { table, id } => {
                 let ti = s.tables.iter().position(|t| t.name == *table).unwrap_or(0);
-                let cap = s.tables[ti].cap;
                 let sid = arg_s(id);
                 let _ = writeln!(c, "    int64_t {dst} = 0;");
                 let _ = writeln!(
                     c,
-                    "    if ({sid} >= 0 && {sid} < {cap} && g_st.t{ti}_has[{sid}]) {{ g_st.t{ti}_has[{sid}] = 0; g_st.t{ti}_cnt--; {dst} = 1; }}"
+                    "    {{ int64_t _k = {sid}; int64_t _p = __ultra_tbl_lower_bound(g_st.t{ti}_keys, g_st.t{ti}_cnt, _k); if (_p < g_st.t{ti}_cnt && g_st.t{ti}_keys[_p] == _k) {{ int64_t _tail = g_st.t{ti}_cnt - _p - 1; if (_tail > 0) {{ memmove(&g_st.t{ti}_keys[_p], &g_st.t{ti}_keys[_p + 1], (size_t)_tail * sizeof(int64_t)); memmove(&g_st.t{ti}_cols[_p], &g_st.t{ti}_cols[_p + 1], (size_t)_tail * sizeof(g_st.t{ti}_cols[0])); }} g_st.t{ti}_cnt--; {dst} = 1; }} }}"
                 );
             }
             TxOp::TblCount { table } => {

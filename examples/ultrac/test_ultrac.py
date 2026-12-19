@@ -749,14 +749,23 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert len(app_dirs) == 34, f"expected 34 examples/*/ apps, found {len(app_dirs)}"
     t0_chk = time.perf_counter()
     total_states = 0
+    exh_true = 0
+    bounded_apps = []
     for d in app_dirs:
         p_app, _ = run([str(nat_s3), "check", str(d), "--std-dir", str(STD_DIR)], env=env_empty)
         line = p_app.stdout.decode().strip()
         m = re.search(r"states:(\d+) exhaustive:(true|false)", line)
-        assert m and m.group(2) == "true", f"{d.name} failed exhaustive check: {line!r}"
+        assert m, f"{d.name} failed check: {line!r}"
+        if m.group(2) == "true":
+            exh_true += 1
+        else:
+            bounded_apps.append(d.name)
         total_states += int(m.group(1))
     dt_chk34 = (time.perf_counter() - t0_chk) * 1000.0
-    assert total_states == 11159, f"expected exact 11,159 reachable states across 34/34 apps, got {total_states}"
+    assert total_states == 27931, f"expected exact 27,931 reachable states across 34/34 apps, got {total_states}"
+    assert exh_true == 29 and bounded_apps == ["chat_server", "http_server", "rate_limiter", "redis", "task_queue"], (
+        f"expected 29 exhaustive:true + 5 bounded, got exh_true={exh_true}, bounded={bounded_apps}"
+    )
 
     # Negative formal-verification check: deliberately buggy schema.ultra MUST exit 1 with exact counterexample trace
     bug_schema = tmp / "buggy_schema.ultra"
@@ -772,7 +781,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert p_bug.returncode == 1, f"expected rc=1 on buggy schema, got {p_bug.returncode}"
     bug_err = p_bug.stderr.decode()
     assert "x_lt_3" in bug_err and "init -> INC -> INC -> INC" in bug_err, f"unexpected buggy schema stderr: {bug_err!r}"
-    print(f"  PASS  10A: ultrac_native_s3 check (PATH='') -> 34/34 examples/*/, exact {total_states:,}/11,159 states, exhaustive:true ({dt_chk34:.1f} ms) + buggy schema counterexample caught")
+    print(f"  PASS  10A: ultrac_native_s3 check (PATH='') -> 34/34 examples/*/, exact {total_states:,}/27,931 states, 29 exhaustive:true + 5 honest bounded ({dt_chk34:.1f} ms) + buggy schema counterexample caught")
 
     # 10B. Zero-`cc` native ARM64 `ultrac_native_s3 test --native std` (PATH='') + negative assert_eq + `run --native`
     p_ntest, dt_ntest = run([str(nat_s3), "test", "--native", str(STD_DIR), "--std-dir", str(STD_DIR)], env=env_empty)
@@ -1334,9 +1343,9 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "const chk = (await WebAssembly.instantiate(chkB)).instance.exports;\n"
         f"const root = {str(REPO_ROOT)!r};\n"
         "const tqSrc = fs.readdirSync(root + '/examples/task_queue').filter(f => f.endsWith('.ultra')).sort().map(f => fs.readFileSync(root + '/examples/task_queue/' + f, 'utf8')).join('\\n');\n"
-        "for (const [nm, src, exp] of [['ultrac', fs.readFileSync(root + '/examples/ultrac/schema.ultra', 'utf8'), 36n], ['ultratar', fs.readFileSync(root + '/examples/ultratar/schema.ultra', 'utf8'), 19n], ['task_queue', tqSrc, 2758n]]) {\n"
+        "for (const [nm, src, exp, expExh] of [['ultrac', fs.readFileSync(root + '/examples/ultrac/schema.ultra', 'utf8'), 36n, 1n], ['ultratar', fs.readFileSync(root + '/examples/ultratar/schema.ultra', 'utf8'), 37n, 1n], ['task_queue', tqSrc, 12352n, 0n]]) {\n"
         "  const s = writeStr(chk, src); const ch = chk.checker_parse(s.ptr, s.len);\n"
-        "  if (chk.checker_run(ch, 50000n) !== 1n || chk.checker_exhaustive(ch) !== 1n || chk.checker_states(ch) !== exp) throw new Error('checker mismatch: ' + nm);\n"
+        "  if (chk.checker_run(ch, 4096n) !== 1n || chk.checker_exhaustive(ch) !== expExh || chk.checker_states(ch) !== exp) throw new Error('checker mismatch: ' + nm);\n"
         "}\n"
         "const buggy = 'state AuthBug\\nreg connected 0..1 0\\nreg authed 0..1 0\\nreg secret_read 0..2 0\\ninv no_unauth_secret expr secret_read <= 1 || authed == 1\\ntx CONNECT ()\\nguard connected == 0\\nconnected = 1\\ntx AUTH ()\\nguard connected == 1 && authed == 0\\nauthed = 1\\ntx SKIP_AUTH_BUG ()\\nguard connected == 1 && authed == 0\\nsecret_read = 1\\ntx ACCESS_SECRET ()\\nguard connected == 1 && secret_read == 1\\nsecret_read = 2\\n';\n"
         "{ const s = writeStr(chk, buggy); const ch = chk.checker_parse(s.ptr, s.len);\n"
@@ -1375,13 +1384,13 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         f"ultrac_compiler.wasm {len(uc_wb):,} B ({dt_uw3*1000:.1f} ms) -> synth.wasm {synth_sz:,} B ({dt_10j*1000:.1f} ms)"
     )
     print(
-        "             S2 == S3 BIT-FOR-BIT | checker.wasm (36 / 19 / 2,758 states + exact counterexample) | json.wasm RFC 8259 | WASM->WASM fib(20)=6765, fib(25)=75025 | pull OK"
+        "             S2 == S3 BIT-FOR-BIT | checker.wasm (36 / 37 / 12,352 states + exact counterexample) | json.wasm RFC 8259 | WASM->WASM fib(20)=6765, fib(25)=75025 | pull OK"
     )
 
     # 10K. CROSS-ARCHITECTURE SELF-HOSTING FIXED-POINT IN WEBASSEMBLY (S1 == S2 BIT-FOR-BIT)
     #      + 4-TARGET CROSS-RUNTIME BIT-FOR-BIT DETERMINISM FROM INSIDE `bun` WEBASSEMBLY!
     assert len(uc_wb) < 1_450_000, f"WASM optimizer regression: ultrac_compiler.wasm={len(uc_wb)} >= 1,450,000"
-    assert len(chk_wb) < 235_000, f"WASM optimizer regression: checker.wasm={len(chk_wb)} >= 235,000"
+    assert len(chk_wb) < 265_000, f"WASM optimizer regression: checker.wasm={len(chk_wb)} >= 265,000"
 
     uc_wasm_s2 = tmp / "ultrac_compiler_from_wasm_s2.wasm"
     b3_h_raw = tmp / "blake3_10k_raw.ultra"
