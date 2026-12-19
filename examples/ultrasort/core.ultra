@@ -1,197 +1,14 @@
-# Core POSIX `sort` comparison, key extraction, packed-prefix `vec_sort` acceleration, & introsort!
+# Ultra-fast sorting & K-way merge engines for examples/ultrasort:
+# 1. `sort_range`: iterative 3-way Dutch National Flag quicksort + insertion sort (stable via `cmp_lines_full`!).
+# 2. `sort_fast_prefix`: recursive 4-byte prefix `vec_sort` (~45M keys/s) for lex / `-r` / `-f` / `-u` / `-s`.
+# 3. `sort_fast_numeric`: O(N) integer pre-key `vec_sort` for `-n` / `-rn` / `-nu` / `-ns`.
+# 4. `sort_fast_key_num`: O(N) single-key `-t SEP -k F,Fn[r]` pre-key `vec_sort`!
+# 5. `sort_fast_key_prefix`: O(N) single-key `-t SEP -k F,F[f][r]` 4-byte prefix `vec_sort`!
+# 6. `merge_kway`: O(N log K) binary min-heap K-way merge for `-m`!
 
-io is_blank (c) -> i64
-  (c == ' ') || (c == '\t')
-
-io to_lower (c) -> i64
-  if c >= 'A' && c <= 'Z' then (c + 32) else c end
-
-# Extract field [k1..k2] (1-based) from line (ptr, len), storing (out_ptr, out_len) into box[0..1].
-io extract_key (cfg:SortCfg, ptr, len, box:i64[])
-  if cfg.has_key == 0
-    s = 0
-    if cfg.blanks != 0
-      while s < len && (is_blank (ptr_read_u8 ptr s)) != 0
-        s += 1
-      end
-    end
-    box[0] = ptr + s; box[1] = len - s
-  else
-    k1 = cfg.k1; k2 = cfg.k2
-    fs = 0; fe = len
-    if cfg.has_sep != 0
-      sep = cfg.sep
-      # Find start of field k1 (1-based)
-      field = 1; pos = 0
-      while field < k1 && pos < len
-        hit = mem_find_u8 (ptr + pos) (len - pos) sep
-        if hit < 0
-          pos = len; break
-        end
-        pos += hit + 1; field += 1
-      end
-      fs = if field == k1 then pos else len end
-      if k2 > 0
-        if field < k1
-          fe = len
-        else
-          p2 = fs; f2 = k1
-          while f2 <= k2 && p2 < len
-            hit = mem_find_u8 (ptr + p2) (len - p2) sep
-            if hit < 0
-              p2 = len; break
-            end
-            if f2 == k2
-              p2 += hit; break
-            end
-            p2 += hit + 1; f2 += 1
-          end
-          fe = p2
-        end
-      end
-    else
-      # Default POSIX blank-separated fields (each field starts at blanks preceding non-blanks)
-      field = 1; pos = 0
-      while field < k1 && pos < len
-        while pos < len && (is_blank (ptr_read_u8 ptr pos)) != 0
-          pos += 1
-        end
-        while pos < len && (is_blank (ptr_read_u8 ptr pos)) == 0
-          pos += 1
-        end
-        field += 1
-      end
-      fs = pos
-      if k2 > 0
-        p2 = fs; f2 = k1
-        while f2 <= k2 && p2 < len
-          while p2 < len && (is_blank (ptr_read_u8 ptr p2)) != 0
-            p2 += 1
-          end
-          while p2 < len && (is_blank (ptr_read_u8 ptr p2)) == 0
-            p2 += 1
-          end
-          f2 += 1
-        end
-        fe = p2
-      end
-    end
-    if cfg.k_blanks != 0 || cfg.blanks != 0
-      while fs < fe && (is_blank (ptr_read_u8 ptr fs)) != 0
-        fs += 1
-      end
-    end
-    box[0] = ptr + fs
-    box[1] = if fe > fs then (fe - fs) else 0 end
-  end
-
-# Exact POSIX `-n` numeric comparison (supports leading whitespace, +/-, arbitrarily large ints, decimals).
-io parse_num_parts (ptr, len, out:i64[])
-  # out[0]=sign(-1/+1), out[1]=int_start, out[2]=int_len, out[3]=frac_start, out[4]=frac_len, out[5]=is_zero
-  p = 0
-  while p < len && (is_blank (ptr_read_u8 ptr p)) != 0
-    p += 1
-  end
-  sign = 1
-  if p < len && (ptr_read_u8 ptr p) == '-'
-    sign = -1; p += 1
-  end
-  # Skip leading zeros in integer part
-  while p < len && (ptr_read_u8 ptr p) == '0'
-    p += 1
-  end
-  is0 = p
-  while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
-    p += 1
-  end
-  il = p - is0
-  fs0 = p; fl = 0
-  if p < len && (ptr_read_u8 ptr p) == '.'
-    p += 1; fs0 = p
-    while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
-      p += 1
-    end
-    fl = p - fs0
-    # Strip trailing zeros in fraction
-    while fl > 0 && (ptr_read_u8 ptr (fs0 + fl - 1)) == '0'
-      fl -= 1
-    end
-  end
-  is_z = (il == 0) && (fl == 0)
-  out[0] = if is_z != 0 then 0 else sign end
-  out[1] = is0; out[2] = il; out[3] = fs0; out[4] = fl; out[5] = is_z
-
-io cmp_numeric (ap, al, bp, bl) -> i64
-  pa = array i64 6; pb = array i64 6
-  parse_num_parts ap al pa
-  parse_num_parts bp bl pb
-  sa = pa[0]; sb = pb[0]
-  if sa != sb
-    if sa < sb then -1 else 1 end
-  elif sa == 0
-    0
-  else
-    # Same non-zero sign: compare magnitude, flip if negative
-    c = 0
-    if pa[2] != pb[2]
-      c = if pa[2] < pb[2] then -1 else 1 end
-    else
-      if pa[2] > 0
-        c = mem_cmp (ap + pa[1]) pa[2] (bp + pb[1]) pb[2]
-      end
-      if c == 0
-        c = mem_cmp (ap + pa[3]) pa[4] (bp + pb[3]) pb[4]
-      end
-    end
-    if sa < 0 then (0 - c) else c end
-  end
-
-# Compare two lines (idx a vs idx b) using primary key only (returns -1, 0, 1).
-io cmp_lines_key (cfg:SortCfg, ls:LineStore, a, b) -> i64
-  ap = vec_get ls.offs a; al = vec_get ls.lens a
-  bp = vec_get ls.offs b; bl = vec_get ls.lens b
-  use_num = if cfg.has_key != 0 then (cfg.k_num != 0 || cfg.num != 0) else (cfg.num != 0) end
-  use_fold = if cfg.has_key != 0 then (cfg.k_fold != 0 || cfg.fold != 0) else (cfg.fold != 0) end
-  use_rev = if cfg.has_key != 0 then (cfg.k_rev != 0 || cfg.rev != 0) else (cfg.rev != 0) end
-
-  c = 0
-  if cfg.has_key == 0 && cfg.blanks == 0
-    if use_num != 0
-      c = cmp_numeric ap al bp bl
-    elif use_fold != 0
-      c = mem_cmp_ci ap al bp bl
-    else
-      c = mem_cmp ap al bp bl
-    end
-  else
-    ka = array i64 2; kb = array i64 2
-    extract_key cfg ap al ka
-    extract_key cfg bp bl kb
-    if use_num != 0
-      c = cmp_numeric ka[0] ka[1] kb[0] kb[1]
-    elif use_fold != 0
-      c = mem_cmp_ci ka[0] ka[1] kb[0] kb[1]
-    else
-      c = mem_cmp ka[0] ka[1] kb[0] kb[1]
-    end
-  end
-  if use_rev != 0 then (0 - c) else c end
-
-# Full POSIX line comparison (primary key + whole-line last-resort tiebreak when not `-u`).
-io cmp_lines_full (cfg:SortCfg, ls:LineStore, a, b) -> i64
-  c = cmp_lines_key cfg ls a b
-  if c != 0
-    c
-  elif cfg.uniq != 0
-    0
-  else
-    ap = vec_get ls.offs a; al = vec_get ls.lens a
-    bp = vec_get ls.offs b; bl = vec_get ls.lens b
-    t = mem_cmp ap al bp bl
-    if cfg.rev != 0 then (0 - t) else t end
-  end
-
-# Fast iterative quicksort + insertion sort over `idxs[lo..hi]` (hi exclusive).
+# Fast iterative 3-way quicksort + insertion sort over `idxs[lo..hi]` (hi exclusive).
+# Note: `cmp_lines_full` breaks all ties deterministically (by input index `a < b` when `-s`/`-u`),
+# guaranteeing 100% stability for `-s` and `-u` and exact POSIX tiebreak otherwise!
 io sort_range (cfg:SortCfg, ls:LineStore, idxs:vec, lo_in, hi_in)
   stk = vec_new 128
   vec_push stk lo_in; vec_push stk hi_in
@@ -214,7 +31,6 @@ io sort_range (cfg:SortCfg, ls:LineStore, idxs:vec, lo_in, hi_in)
         idxs[j] = cur
       end
     else
-      # Median-of-3 pivot
       mid = lo + (n >> 1)
       a = idxs[lo]; b = idxs[mid]; c = idxs[hi - 1]
       if (cmp_lines_full cfg ls a b) > 0
@@ -227,7 +43,6 @@ io sort_range (cfg:SortCfg, ls:LineStore, idxs:vec, lo_in, hi_in)
         end
       end
       piv = b
-      # 3-way Dutch National Flag partition (handles duplicate keys in O(N)!)
       lt = lo; i = lo; gt = hi - 1
       while i <= gt
         cur = idxs[i]
@@ -242,7 +57,6 @@ io sort_range (cfg:SortCfg, ls:LineStore, idxs:vec, lo_in, hi_in)
           i += 1
         end
       end
-      # Push larger partition first to guarantee O(log N) stack depth
       left_sz = lt - lo; right_sz = hi - (gt + 1)
       if left_sz > right_sz
         if left_sz > 1
@@ -262,18 +76,19 @@ io sort_range (cfg:SortCfg, ls:LineStore, idxs:vec, lo_in, hi_in)
     end
   end
 
-# Ultra-fast recursive 4-byte prefix radix-bucket sort powered by native C99 `vec_sort`!
-# At byte offset `off`, packs 32-bit big-endian bytes [off..off+4] + 24-bit index into one i64,
-# runs native `vec_sort` (~45M keys/s), and recurses to `off + 4` on any tie-run > 32 lines!
-io sort_prefix_rec (cfg:SortCfg, ls:LineStore, idxs:vec, lo, hi, off, tmp_k:vec, tmp_i:vec)
+# Recursive 4-byte prefix radix-bucket sort powered by native `vec_sort`!
+# Uses `to_upper` for `-f` to match `LC_ALL=C /usr/bin/sort -f` byte-for-byte!
+io sort_prefix_rec (cfg:SortCfg, ls:LineStore, idxs:vec, lo, hi, off, tmp_i:vec)
   n = hi - lo
   if n <= 32
     if n > 1
       sort_range cfg ls idxs lo hi
     end
   else
-    fold = cfg.fold; rev = cfg.rev
-    base = vec_len tmp_k
+    fold = cfg.g_flags & 8
+    rev = cfg.g_flags & 32
+    base = vec_len tmp_i
+    sub = vec_new n
     for k 0 n
       idx = idxs[lo + k]
       p = vec_get ls.offs idx; l = vec_get ls.lens idx
@@ -283,28 +98,21 @@ io sort_prefix_rec (cfg:SortCfg, ls:LineStore, idxs:vec, lo, hi, off, tmp_k:vec,
       b2 = if rem > 2 then (ptr_read_u8 p (off + 2)) else 0 end
       b3 = if rem > 3 then (ptr_read_u8 p (off + 3)) else 0 end
       if fold != 0
-        b0 = to_lower b0; b1 = to_lower b1; b2 = to_lower b2; b3 = to_lower b3
+        b0 = to_upper b0; b1 = to_upper b1; b2 = to_upper b2; b3 = to_upper b3
       end
       pref = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
       if rev != 0
         pref = 0xFFFFFFFF - pref
       end
-      vec_push tmp_k ((pref << 24) | k)
+      vec_push sub ((pref << 24) | k)
       vec_push tmp_i idx
-    end
-    # Sort slice tmp_k[base..base+n] via a dedicated scratch vec when nested, or directly at top level
-    sub = vec_new n
-    for k 0 n
-      vec_push sub tmp_k[base + k]
     end
     vec_sort sub
     for k 0 n
       idxs[lo + k] = tmp_i[base + (sub[k] & 0xFFFFFF)]
     end
-    vec_trunc tmp_k base
     vec_trunc tmp_i base
 
-    # Refine tie runs sharing the same 32-bit prefix at `off`
     i = 0
     while i < n
       pk = sub[i] >> 24
@@ -314,12 +122,11 @@ io sort_prefix_rec (cfg:SortCfg, ls:LineStore, idxs:vec, lo, hi, off, tmp_k:vec,
       end
       run = j - i
       if run > 1
-        # If all lines in this tie run already ended (pk == 0 for fwd, 0xFFFFFFFF for rev), only tiebreak if -f
         all_end = if rev != 0 then (pk == 0xFFFFFFFF) else (pk == 0) end
         if all_end != 0 || off >= 64
           sort_range cfg ls idxs (lo + i) (lo + j)
         else
-          sort_prefix_rec cfg ls idxs (lo + i) (lo + j) (off + 4) tmp_k tmp_i
+          sort_prefix_rec cfg ls idxs (lo + i) (lo + j) (off + 4) tmp_i
         end
       end
       i = j
@@ -328,18 +135,55 @@ io sort_prefix_rec (cfg:SortCfg, ls:LineStore, idxs:vec, lo, hi, off, tmp_k:vec,
 
 io sort_fast_prefix (cfg:SortCfg, ls:LineStore, idxs:vec)
   n = vec_len ls.offs
-  for i 0 n
-    vec_push idxs i
-  end
-  if n > 1
-    tmp_k = vec_new n
-    tmp_i = vec_new n
-    sort_prefix_rec cfg ls idxs 0 n 0 tmp_k tmp_i
+  if n <= 1
+    for i 0 n
+      vec_push idxs i
+    end
+  else
+    fold = cfg.g_flags & 8
+    rev = cfg.g_flags & 32
+    sub = vec_new n
+    for i 0 n
+      p = vec_get ls.offs i; l = vec_get ls.lens i
+      b0 = if l > 0 then (ptr_read_u8 p 0) else 0 end
+      b1 = if l > 1 then (ptr_read_u8 p 1) else 0 end
+      b2 = if l > 2 then (ptr_read_u8 p 2) else 0 end
+      b3 = if l > 3 then (ptr_read_u8 p 3) else 0 end
+      if fold != 0
+        b0 = to_upper b0; b1 = to_upper b1; b2 = to_upper b2; b3 = to_upper b3
+      end
+      pref = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+      if rev != 0
+        pref = 0xFFFFFFFF - pref
+      end
+      vec_push sub ((pref << 24) | i)
+    end
+    vec_sort sub
+    for i 0 n
+      vec_push idxs (sub[i] & 0xFFFFFF)
+    end
+    tmp_i = vec_new 1024
+    i = 0
+    while i < n
+      pk = sub[i] >> 24
+      j = i + 1
+      while j < n && (sub[j] >> 24) == pk
+        j += 1
+      end
+      if j - i > 1
+        all_end = if rev != 0 then (pk == 0xFFFFFFFF) else (pk == 0) end
+        if all_end != 0
+          sort_range cfg ls idxs i j
+        else
+          sort_prefix_rec cfg ls idxs i j 4 tmp_i
+        end
+      end
+      i = j
+    end
   end
 
-# Ultra-fast O(N) numeric pre-key sort for `-n` / `-rn` / `-nu`!
-# Extracts signed integer prefix once in O(N), packs into 64-bit sort key + 24-bit index,
-# runs native `vec_sort`, and refines only equal-integer tie runs (floats / POSIX tiebreak)!
+# Monotonic integer pre-key for `-n`: skips leading blanks, optional `-`, leading zeros,
+# parses up to 11 significant integer digits clamped to ±99_999_999_999, biased by +10^11.
 io fast_num_key (ptr, len) -> i64
   p = 0
   while p < len && (is_blank (ptr_read_u8 ptr p)) != 0
@@ -348,6 +192,10 @@ io fast_num_key (ptr, len) -> i64
   sign = 1
   if p < len && (ptr_read_u8 ptr p) == '-'
     sign = -1; p += 1
+  end
+  # Must skip leading zeros before counting significant digits!
+  while p < len && (ptr_read_u8 ptr p) == '0'
+    p += 1
   end
   val = 0
   digs = 0
@@ -359,14 +207,13 @@ io fast_num_key (ptr, len) -> i64
     end
     digs += 1; p += 1
   end
-  # Bias by +100_000_000_000 so key fits cleanly in signed i64 << 24 (range 0..2e11 < 2^38)
   signed_v = if sign < 0 then (0 - val) else val end
   signed_v + 100000000000
 
 io sort_fast_numeric (cfg:SortCfg, ls:LineStore, idxs:vec)
   n = vec_len ls.offs
   packed = vec_new n
-  rev = cfg.rev
+  rev = cfg.g_flags & 32
   for i 0 n
     k = fast_num_key (vec_get ls.offs i) (vec_get ls.lens i)
     if rev != 0
@@ -389,4 +236,158 @@ io sort_fast_numeric (cfg:SortCfg, ls:LineStore, idxs:vec)
       sort_range cfg ls idxs i j
     end
     i = j
+  end
+
+# Ultra-fast O(N) pre-key sort for single numeric key `-k F,Fn[r]` (e.g., `-t, -k2,2n`)!
+io sort_fast_key_num (cfg:SortCfg, ls:LineStore, idxs:vec)
+  n = vec_len ls.offs
+  keys:vec = cfg.keys
+  f1 = keys[0]; c1 = keys[1]; f2 = keys[2]; c2 = keys[3]
+  kfl = keys[4]
+  efl = if (kfl & 64) != 0 then kfl else cfg.g_flags end
+  rev = efl & 32
+  has_sep = cfg.has_sep; sep = cfg.sep
+  box = array i64 2
+  packed = vec_new n
+  for i 0 n
+    extract_key_slice (vec_get ls.offs i) (vec_get ls.lens i) f1 c1 f2 c2 efl has_sep sep box
+    k = fast_num_key box[0] box[1]
+    if rev != 0
+      k = 200000000000 - k
+    end
+    vec_push packed ((k << 24) | i)
+  end
+  vec_sort packed
+  for i 0 n
+    vec_push idxs (packed[i] & 0xFFFFFF)
+  end
+  i = 0
+  while i < n
+    pk = packed[i] >> 24
+    j = i + 1
+    while j < n && (packed[j] >> 24) == pk
+      j += 1
+    end
+    if j - i > 1
+      sort_range cfg ls idxs i j
+    end
+    i = j
+  end
+
+# Ultra-fast O(N) 4-byte prefix sort for single lex/fold key `-k F,F[f][r]`!
+io sort_fast_key_prefix (cfg:SortCfg, ls:LineStore, idxs:vec)
+  n = vec_len ls.offs
+  keys:vec = cfg.keys
+  f1 = keys[0]; c1 = keys[1]; f2 = keys[2]; c2 = keys[3]
+  kfl = keys[4]
+  efl = if (kfl & 64) != 0 then kfl else cfg.g_flags end
+  fold = efl & 8
+  rev = efl & 32
+  has_sep = cfg.has_sep; sep = cfg.sep
+  box = array i64 2
+  packed = vec_new n
+  for i 0 n
+    extract_key_slice (vec_get ls.offs i) (vec_get ls.lens i) f1 c1 f2 c2 efl has_sep sep box
+    p = box[0]; l = box[1]
+    b0 = if l > 0 then (ptr_read_u8 p 0) else 0 end
+    b1 = if l > 1 then (ptr_read_u8 p 1) else 0 end
+    b2 = if l > 2 then (ptr_read_u8 p 2) else 0 end
+    b3 = if l > 3 then (ptr_read_u8 p 3) else 0 end
+    if fold != 0
+      b0 = to_upper b0; b1 = to_upper b1; b2 = to_upper b2; b3 = to_upper b3
+    end
+    pref = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    if rev != 0
+      pref = 0xFFFFFFFF - pref
+    end
+    vec_push packed ((pref << 24) | i)
+  end
+  vec_sort packed
+  for i 0 n
+    vec_push idxs (packed[i] & 0xFFFFFF)
+  end
+  i = 0
+  while i < n
+    pk = packed[i] >> 24
+    j = i + 1
+    while j < n && (packed[j] >> 24) == pk
+      j += 1
+    end
+    if j - i > 1
+      sort_range cfg ls idxs i j
+    end
+    i = j
+  end
+
+# O(N log K) K-way merge of pre-sorted files using a binary min-heap!
+# Heap stores `(line_idx << 24) | file_id`? Better: two parallel vecs `h_line`, `h_file` (handles any N)!
+io heap_sift_down (cfg:SortCfg, ls:LineStore, h_line:vec, h_file:vec, start, sz)
+  i = start
+  while 1 == 1
+    l = (i << 1) + 1
+    if l >= sz
+      break
+    end
+    r = l + 1
+    best = l
+    if r < sz
+      if (cmp_lines_full cfg ls h_line[r] h_line[l]) < 0
+        best = r
+      end
+    end
+    if (cmp_lines_full cfg ls h_line[best] h_line[i]) < 0
+      tl = h_line[i]; h_line[i] = h_line[best]; h_line[best] = tl
+      tf = h_file[i]; h_file[i] = h_file[best]; h_file[best] = tf
+      i = best
+    else
+      break
+    end
+  end
+
+io merge_kway (cfg:SortCfg, ls:LineStore, idxs:vec)
+  fs:vec = ls.file_starts
+  fe:vec = ls.file_ends
+  nf = vec_len fs
+  if nf <= 1
+    n = vec_len ls.offs
+    for i 0 n
+      vec_push idxs i
+    end
+    return
+  end
+  h_line = vec_new nf
+  h_file = vec_new nf
+  for f 0 nf
+    s = fs[f]; e = fe[f]
+    if s < e
+      vec_push h_line s
+      vec_push h_file f
+    end
+  end
+  sz = vec_len h_line
+  if sz == 0
+    return
+  end
+  # Floyd O(K) heapify
+  p = (sz >> 1) - 1
+  while p >= 0
+    heap_sift_down cfg ls h_line h_file p sz
+    p -= 1
+  end
+  while sz > 0
+    cur = h_line[0]
+    f = h_file[0]
+    vec_push idxs cur
+    nxt = cur + 1
+    if nxt < fe[f]
+      h_line[0] = nxt
+      heap_sift_down cfg ls h_line h_file 0 sz
+    else
+      sz -= 1
+      if sz > 0
+        h_line[0] = h_line[sz]
+        h_file[0] = h_file[sz]
+        heap_sift_down cfg ls h_line h_file 0 sz
+      end
+    end
   end

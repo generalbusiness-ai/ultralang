@@ -7451,3 +7451,308 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v045_aot_inline_parse_i64_and_branchless_ifconv() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!(
+        "ultra_v045_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = r#"
+io my_min (a, b)
+  if a < b
+    a
+  else
+    b
+  end
+
+io my_max (a, b)
+  if a > b
+    a
+  else
+    b
+  end
+
+io my_abs (x)
+  r = x
+  if r < 0
+    r = 0 - r
+  end
+  r
+
+io my_clamp (x, lo, hi)
+  v = x
+  if v < lo
+    v = lo
+  end
+  if v > hi
+    v = hi
+  end
+  v
+
+io safe_div_guard (x, d)
+  q = -1
+  if d != 0
+    q = x / d
+  end
+  r = -2
+  if d != 0
+    r = x % d
+  end
+  q * 1000 + r
+
+io side_effect_guard (flag, log:bytes)
+  v = 0
+  if flag != 0
+    bytes_push_u8 log 'X'
+    v = 77
+  else
+    v = 11
+  end
+  v
+
+io push_parsed (out:bytes, p, n)
+  bytes_push_i64 out (parse_i64 p n)
+  bytes_push_u8 out '\n'
+
+io push_lit (out:bytes, s, n)
+  bytes_push_i64 out (parse_i64 s n)
+  bytes_push_u8 out '\n'
+
+io main ()
+  out = bytes_new 8192
+
+  # 1. Inline SWAR parse_i64: NULL, empty, negative len
+  push_parsed out 0 0
+  push_parsed out 0 8
+  push_lit out "" 0
+  push_lit out "12345678" 0
+  push_lit out "12345678" -5
+
+  # Whitespace, signs, non-whitespace control chars
+  push_lit out "   " 3
+  push_lit out " \t\r\n42" 6
+  push_lit out "  \t -12345678" 13
+  push_lit out "  +987654321" 12
+  push_lit out "+" 1
+  push_lit out "-" 1
+  push_lit out "+0" 2
+  push_lit out "-0" 2
+  push_lit out "--5" 3
+  push_lit out "+-5" 3
+  # Non-whitespace control char (VT = 11, FF = 12) must stop parsing and yield 0
+  ctrl = bytes_new 8
+  bytes_push_u8 ctrl 11
+  bytes_push ctrl "42"
+  push_parsed out (bytes_ptr ctrl) (bytes_len ctrl)
+  ctrl2 = bytes_new 8
+  bytes_push_u8 ctrl2 12
+  bytes_push ctrl2 "42"
+  push_parsed out (bytes_ptr ctrl2) (bytes_len ctrl2)
+
+  # Every length 1..=25 (pos & neg) hitting byte tail, SWAR4, SWAR8, multi-SWAR8, & 64-bit wrapping overflow
+  digits = "1234567890123456789012345"
+  for n 1 26
+    # Build padded buffer with trailing '9' sentinel right after slice to catch over-reads
+    buf = bytes_new 64
+    pad = n % 8
+    for k 0 pad
+      bytes_push_u8 buf 'Z'
+    end
+    bytes_push buf digits n
+    bytes_push buf "99999999"
+    push_parsed out (bytes_ptr buf + pad) n
+
+    nbuf = bytes_new 64
+    for k 0 pad
+      bytes_push_u8 nbuf 'Z'
+    end
+    bytes_push_u8 nbuf '-'
+    bytes_push nbuf digits n
+    bytes_push nbuf "99999999"
+    push_parsed out (bytes_ptr nbuf + pad) (n + 1)
+  end
+
+  # SWAR4/SWAR8 boundary edges & lane poisoning ('/'=0x2F, ':'=0x3A, letters, leading zeros)
+  push_lit out "9999" 4
+  push_lit out "99999999" 8
+  push_lit out "100000000" 9
+  push_lit out "0000000042" 10
+  push_lit out "-00000000000000000001" 21
+  push_lit out "123/5678" 8
+  push_lit out "1234567:" 8
+  push_lit out "1234x678" 8
+  push_lit out "12a4" 4
+  push_lit out "7/99" 4
+  push_lit out "12345678:99" 11
+  push_lit out "123456789012/456" 16
+
+  # i64::MAX, i64::MIN, and exact overflow boundaries
+  push_lit out "9223372036854775807" 19
+  push_lit out "-9223372036854775808" 20
+  push_lit out "9223372036854775808" 19
+  push_lit out "-9223372036854775809" 20
+  push_lit out "9999999999999999999999999" 25
+  push_lit out "-9999999999999999999999999" 26
+
+  # 2. Branchless if-conversion: min, max, abs, clamp in tight loop
+  acc = 0
+  for i 0 256
+    x = i - 128
+    a = my_abs x
+    c = my_clamp x -40 40
+    mn = my_min a c
+    mx = my_max a c
+    acc += mn * 3 + mx
+  end
+  bytes_push_i64 out acc
+  bytes_push_u8 out '\n'
+
+  # Branchless to_lower over mixed ASCII including boundary bytes '@', 'A', 'Z', '[', 'a', 'z'
+  txt = bytes_new 64
+  bytes_push txt "@AZ[Hello, UltraLang v0.45!]az{"
+  tn = bytes_len txt
+  for i 0 tn
+    ch = txt[i]
+    if ch >= 'A' && ch <= 'Z'
+      ch = ch + 32
+    end
+    txt[i] = ch
+  end
+  bytes_push out txt
+  bytes_push_u8 out '\n'
+
+  # 3. Non-speculative soundness: guarded Div/Mod with d==0 must NEVER trap
+  bytes_push_i64 out (safe_div_guard 100 0)
+  bytes_push_u8 out ','
+  bytes_push_i64 out (safe_div_guard 100 7)
+  bytes_push_u8 out ','
+  bytes_push_i64 out (safe_div_guard -100 7)
+  bytes_push_u8 out '\n'
+
+  # Non-speculative soundness: guarded side-effect must NOT execute when flag==0
+  log = bytes_new 16
+  r0 = side_effect_guard 0 log
+  r1 = side_effect_guard 1 log
+  r2 = side_effect_guard 0 log
+  bytes_push_i64 out r0
+  bytes_push_u8 out ','
+  bytes_push_i64 out r1
+  bytes_push_u8 out ','
+  bytes_push_i64 out r2
+  bytes_push_u8 out ','
+  bytes_push_i64 out (bytes_len log)
+  bytes_push_u8 out ','
+  bytes_push out log
+  bytes_push_u8 out '\n'
+
+  io_write 1 out
+"#;
+
+    let app_path = tmp.join("v045_app.ultra");
+    let exe_path = tmp.join("v045_bin");
+    std::fs::write(&app_path, src).unwrap();
+    let (orig_mod, _) = ultra_ir::load_module_path(&app_path).expect("load orig");
+
+    // 1. `ultra check` (`ext:0`)
+    let chk = Command::new(bin)
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && chk_out.contains("ext:0"),
+        "v045 check failed: stdout={chk_out} stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. JIT (`ultra run`)
+    let jit = Command::new(bin)
+        .args(["run", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit.status.success(),
+        "v045 JIT failed: stderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+    let jit_stdout = String::from_utf8(jit.stdout).expect("utf8 JIT stdout");
+    assert!(
+        jit_stdout.contains("@az[hello, ultralang v0.45!]az{\n")
+            && jit_stdout.contains("-1002,14002,-13995\n")
+            && jit_stdout.ends_with("11,77,11,1,X\n")
+            && jit_stdout.contains("9223372036854775807\n-9223372036854775808\n"),
+        "v045 JIT output missing expected markers: tail={:?}",
+        &jit_stdout[jit_stdout.len().saturating_sub(320)..]
+    );
+
+    // 3. Native AOT (`ultra build`, asserting `(aot |`) & byte-for-byte parity with JIT
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "v045 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    assert!(
+        aot.status.success(),
+        "v045 AOT run failed: stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+    let aot_stdout = String::from_utf8(aot.stdout).expect("utf8 AOT stdout");
+    assert_eq!(
+        aot_stdout, jit_stdout,
+        "v045 AOT output must match JIT byte-for-byte"
+    );
+
+    // 4. `ultra pull` roundtrip & bit-identical BLAKE3 content hash
+    let pulled = tmp.join("v045_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "v045 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "pulled source BLAKE3 content hash must match original v045 module"
+    );
+    let jit2 = Command::new(bin)
+        .args(["run", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit2.status.success() && String::from_utf8(jit2.stdout).unwrap() == jit_stdout,
+        "v045 pulled re-run failed: stderr={}",
+        String::from_utf8_lossy(&jit2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -295,7 +295,6 @@ struct RtImports {
     mem_eq: FuncId,
     mem_find: FuncId,
     fmt_i64: FuncId,
-    parse_i64: FuncId,
     mem_find_u8: FuncId,
     mem_count_u8: FuncId,
     mem_count_class: FuncId,
@@ -529,7 +528,6 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         mem_eq: decl_rt("__ultra_mem_eq", 3, true)?,
         mem_find: decl_rt("__ultra_mem_find", 4, true)?,
         fmt_i64: decl_rt("__ultra_fmt_i64", 3, true)?,
-        parse_i64: decl_rt("__ultra_parse_i64", 2, true)?,
         mem_find_u8: decl_rt("__ultra_mem_find_u8", 3, true)?,
         mem_count_u8: decl_rt("__ultra_mem_count_u8", 3, true)?,
         mem_count_class: decl_rt("__ultra_mem_count_class", 3, true)?,
@@ -3109,7 +3107,6 @@ struct AotRtRefs {
     mem_eq: FuncRef,
     mem_find: FuncRef,
     fmt_i64: FuncRef,
-    parse_i64: FuncRef,
     mem_find_u8: FuncRef,
     mem_count_u8: FuncRef,
     mem_count_class: FuncRef,
@@ -3220,7 +3217,6 @@ fn define_aot_io_fn(
         mem_eq: obj.declare_func_in_func(rt.mem_eq, &mut ctx.func),
         mem_find: obj.declare_func_in_func(rt.mem_find, &mut ctx.func),
         fmt_i64: obj.declare_func_in_func(rt.fmt_i64, &mut ctx.func),
-        parse_i64: obj.declare_func_in_func(rt.parse_i64, &mut ctx.func),
         mem_find_u8: obj.declare_func_in_func(rt.mem_find_u8, &mut ctx.func),
         mem_count_u8: obj.declare_func_in_func(rt.mem_count_u8, &mut ctx.func),
         mem_count_class: obj.declare_func_in_func(rt.mem_count_class, &mut ctx.func),
@@ -5818,8 +5814,7 @@ impl AotIoCtx<'_, '_> {
             IoExpr::ParseI64 { ptr, len } => {
                 let vp = self.eval_arg(ptr);
                 let vl = self.eval_arg(len);
-                let inst = self.b.ins().call(self.rt_refs.parse_i64, &[vp, vl]);
-                Ok(self.b.inst_results(inst)[0])
+                Ok(self.emit_parse_i64_inline(vp, vl))
             }
             IoExpr::MemFindU8 { ptr, len, byte } => {
                 let vp = self.eval_arg(ptr);
@@ -8240,6 +8235,334 @@ impl AotIoCtx<'_, '_> {
 
         self.b.switch_to_block(join);
         self.b.seal_block(join);
+    }
+
+    /// Inline fast-path `parse_i64(ptr, len)` matching `__ultra_parse_i64` bit-for-bit across
+    /// every edge case (NULL `ptr == 0`, `len <= 0`, leading ASCII whitespace `{ ' ', '\t', '\r',
+    /// '\n' }`, optional `'-'` / `'+'`, unsigned `(b - '0') < 10` digit loop, trailing garbage,
+    /// sign with no digits, `i64::MAX`, `i64::MIN`, and wrapping 64-bit overflow) with zero C
+    /// call, zero caller-saved register spills, branchless sign handling, 8-digit & 4-digit SWAR
+    /// fast paths (little-endian), and an inverted do-while tail digit loop.
+    fn emit_parse_i64_inline(&mut self, vp: ClVal, vl: ClVal) -> ClVal {
+        let mf = MemFlagsData::new();
+        let zero = self.b.ins().iconst(types::I64, 0);
+
+        let len_chk_blk = self.new_block();
+        let start_blk = self.new_block();
+        let ret_zero_blk = self.b.create_block();
+        self.b.set_cold_block(ret_zero_blk);
+        let ws_check_blk = self.b.create_block();
+        self.b.set_cold_block(ws_check_blk);
+        let ws_next_blk = self.b.create_block();
+        self.b.set_cold_block(ws_next_blk);
+        let ws_load_blk = self.b.create_block();
+        self.b.set_cold_block(ws_load_blk);
+        let sign_blk = self.new_block();
+        let swar8_hdr = self.new_block();
+        let swar8_body = self.new_block();
+        let swar8_step = self.new_block();
+        let swar4_blk = self.new_block();
+        let swar4_body = self.new_block();
+        let swar4_step = self.new_block();
+        let tail_chk = self.new_block();
+        let digit_loop = self.new_block();
+        let digit_step = self.new_block();
+        let finish_blk = self.new_block();
+        let done_blk = self.new_block();
+
+        self.b.append_block_param(ws_check_blk, self.ptr_ty);
+        self.b.append_block_param(ws_check_blk, types::I64);
+        self.b.append_block_param(sign_blk, self.ptr_ty);
+        self.b.append_block_param(sign_blk, types::I64);
+        self.b.append_block_param(swar8_hdr, self.ptr_ty);
+        self.b.append_block_param(swar8_hdr, types::I64);
+        self.b.append_block_param(swar4_blk, self.ptr_ty);
+        self.b.append_block_param(swar4_blk, types::I64);
+        self.b.append_block_param(tail_chk, self.ptr_ty);
+        self.b.append_block_param(tail_chk, types::I64);
+        self.b.append_block_param(digit_loop, self.ptr_ty);
+        self.b.append_block_param(digit_loop, types::I64);
+        self.b.append_block_param(finish_blk, types::I64);
+        self.b.append_block_param(done_blk, types::I64);
+
+        let p_null = self.b.ins().icmp(IntCC::Equal, vp, zero);
+        self.b
+            .ins()
+            .brif(p_null, ret_zero_blk, &[], len_chk_blk, &[]);
+
+        self.b.switch_to_block(len_chk_blk);
+        self.b.seal_block(len_chk_blk);
+        let l_le0 = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, vl, zero);
+        self.b
+            .ins()
+            .brif(l_le0, ret_zero_blk, &[], start_blk, &[]);
+
+        // start_blk: vp != 0 && vl > 0; load first byte and skip cold whitespace check when b0 > 32.
+        self.b.switch_to_block(start_blk);
+        self.b.seal_block(start_blk);
+        let p0 = if self.ptr_ty == types::I64 {
+            vp
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, vp)
+        };
+        let len_p = if self.ptr_ty == types::I64 {
+            vl
+        } else {
+            self.b.ins().ireduce(self.ptr_ty, vl)
+        };
+        let end = self.b.ins().iadd(p0, len_p);
+        let b0 = self.b.ins().uload8(types::I64, mf, p0, 0);
+        let c32 = self.b.ins().iconst(types::I64, 32);
+        let le32_0 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, b0, c32);
+        self.b.ins().brif(
+            le32_0,
+            ws_check_blk,
+            &[p0.into(), b0.into()],
+            sign_blk,
+            &[p0.into(), b0.into()],
+        );
+
+        // ws_check_blk(p, b): b <= 32; exact membership in { '\t'=9, '\n'=10, '\r'=13, ' '=32 }.
+        self.b.switch_to_block(ws_check_blk);
+        let wp = self.b.block_params(ws_check_blk)[0];
+        let wb = self.b.block_params(ws_check_blk)[1];
+        const WS_MASK: i64 =
+            ((1u64 << b'\t') | (1u64 << b'\n') | (1u64 << b'\r') | (1u64 << b' ')) as i64;
+        let ws_mask = self.b.ins().iconst(types::I64, WS_MASK);
+        let shifted = self.b.ins().ushr(ws_mask, wb);
+        let ws_bit = self.b.ins().band_imm_u(shifted, 1);
+        let is_ws = self.b.ins().icmp(IntCC::NotEqual, ws_bit, zero);
+        self.b
+            .ins()
+            .brif(is_ws, ws_next_blk, &[], ret_zero_blk, &[]);
+
+        // ws_next_blk: advance past whitespace byte; return 0 if reached `end`.
+        self.b.switch_to_block(ws_next_blk);
+        self.b.seal_block(ws_next_blk);
+        let wp_next = self.b.ins().iadd_imm_s(wp, 1);
+        let ws_at_end = self.b.ins().icmp(IntCC::Equal, wp_next, end);
+        self.b
+            .ins()
+            .brif(ws_at_end, ret_zero_blk, &[], ws_load_blk, &[]);
+
+        // ws_load_blk: load next byte and continue whitespace loop or fall into sign_blk.
+        self.b.switch_to_block(ws_load_blk);
+        self.b.seal_block(ws_load_blk);
+        let wb_next = self.b.ins().uload8(types::I64, mf, wp_next, 0);
+        let c32_n = self.b.ins().iconst(types::I64, 32);
+        let le32_n = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, wb_next, c32_n);
+        self.b.ins().brif(
+            le32_n,
+            ws_check_blk,
+            &[wp_next.into(), wb_next.into()],
+            sign_blk,
+            &[wp_next.into(), wb_next.into()],
+        );
+        self.b.seal_block(ws_check_blk);
+
+        // sign_blk(p, b): b > 32; branchless sign consumption via `((b - '+') & !2) == 0`.
+        self.b.switch_to_block(sign_blk);
+        self.b.seal_block(sign_blk);
+        let sp = self.b.block_params(sign_blk)[0];
+        let sb = self.b.block_params(sign_blk)[1];
+        let c_minus = self.b.ins().iconst(types::I64, i64::from(b'-'));
+        let is_minus = self.b.ins().icmp(IntCC::Equal, sb, c_minus);
+        let sign_off = self.b.ins().iadd_imm_s(sb, -i64::from(b'+'));
+        let sign_mask = self.b.ins().iconst(types::I64, !2i64);
+        let sign_masked = self.b.ins().band(sign_off, sign_mask);
+        let is_sign = self.b.ins().icmp(IntCC::Equal, sign_masked, zero);
+        let sp_inc = self.b.ins().iadd_imm_s(sp, 1);
+        let p_after_sign = self.b.ins().select(is_sign, sp_inc, sp);
+        let ten = self.b.ins().iconst(types::I64, 10);
+        if cfg!(target_endian = "little") {
+            self.b
+                .ins()
+                .jump(swar8_hdr, &[p_after_sign.into(), zero.into()]);
+        } else {
+            self.b
+                .ins()
+                .jump(tail_chk, &[p_after_sign.into(), zero.into()]);
+        }
+
+        // swar8_hdr(p, acc): parse 8 ASCII digits at a time while `end - p >=u 8`.
+        self.b.switch_to_block(swar8_hdr);
+        let s8_p = self.b.block_params(swar8_hdr)[0];
+        let s8_acc = self.b.block_params(swar8_hdr)[1];
+        let rem8 = self.b.ins().isub(end, s8_p);
+        let c8_p = self.b.ins().iconst(self.ptr_ty, 8);
+        let has8 = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, rem8, c8_p);
+        self.b.ins().brif(
+            has8,
+            swar8_body,
+            &[],
+            swar4_blk,
+            &[s8_p.into(), s8_acc.into()],
+        );
+
+        // swar8_body: load 8 bytes and check all 8 are in '0'..='9' in 4 instructions.
+        self.b.switch_to_block(swar8_body);
+        self.b.seal_block(swar8_body);
+        let w8 = self.b.ins().load(types::I64, mf, s8_p, 0);
+        let c30_8 = self.b.ins().iconst(types::I64, 0x3030_3030_3030_3030_u64 as i64);
+        let c06_8 = self.b.ins().iconst(types::I64, 0x0606_0606_0606_0606_u64 as i64);
+        let cf0_8 = self.b.ins().iconst(types::I64, 0xF0F0_F0F0_F0F0_F0F0_u64 as i64);
+        let d8 = self.b.ins().bxor(w8, c30_8);
+        let d8_p6 = self.b.ins().iadd(d8, c06_8);
+        let d8_or = self.b.ins().bor(d8, d8_p6);
+        let bad8 = self.b.ins().band(d8_or, cf0_8);
+        let ok8 = self.b.ins().icmp(IntCC::Equal, bad8, zero);
+        self.b.ins().brif(
+            ok8,
+            swar8_step,
+            &[],
+            swar4_blk,
+            &[s8_p.into(), s8_acc.into()],
+        );
+
+        // swar8_step: convert 8 digits in parallel and fold `acc = acc * 10^8 + val8`.
+        self.b.switch_to_block(swar8_step);
+        self.b.seal_block(swar8_step);
+        let c2561 = self.b.ins().iconst(types::I64, 2561);
+        let m8_1 = self.b.ins().imul(d8, c2561);
+        let s8_1 = self.b.ins().ushr_imm_u(m8_1, 8);
+        let mask_ff8 = self.b.ins().iconst(types::I64, 0x00FF_00FF_00FF_00FF_u64 as i64);
+        let a8 = self.b.ins().band(s8_1, mask_ff8);
+        let c6553601 = self.b.ins().iconst(types::I64, 6_553_601);
+        let m8_2 = self.b.ins().imul(a8, c6553601);
+        let s8_2 = self.b.ins().ushr_imm_u(m8_2, 16);
+        let q0 = self.b.ins().band_imm_u(s8_2, 0xFFFF);
+        let q1 = self.b.ins().ushr_imm_u(s8_2, 32);
+        let c10k = self.b.ins().iconst(types::I64, 10_000);
+        let q0_scaled = self.b.ins().imul(q0, c10k);
+        let val8 = self.b.ins().iadd(q0_scaled, q1);
+        let c100m = self.b.ins().iconst(types::I64, 100_000_000);
+        let acc_scaled8 = self.b.ins().imul(s8_acc, c100m);
+        let next_acc8 = self.b.ins().iadd(acc_scaled8, val8);
+        let next_p8 = self.b.ins().iadd_imm_s(s8_p, 8);
+        self.b
+            .ins()
+            .jump(swar8_hdr, &[next_p8.into(), next_acc8.into()]);
+        self.b.seal_block(swar8_hdr);
+
+        // swar4_blk(p, acc): single 4-digit SWAR check when `end - p >=u 4`.
+        self.b.switch_to_block(swar4_blk);
+        self.b.seal_block(swar4_blk);
+        let s4_p = self.b.block_params(swar4_blk)[0];
+        let s4_acc = self.b.block_params(swar4_blk)[1];
+        let rem4 = self.b.ins().isub(end, s4_p);
+        let c4_p = self.b.ins().iconst(self.ptr_ty, 4);
+        let has4 = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, rem4, c4_p);
+        self.b.ins().brif(
+            has4,
+            swar4_body,
+            &[],
+            tail_chk,
+            &[s4_p.into(), s4_acc.into()],
+        );
+
+        // swar4_body: load 4 bytes and check all 4 are in '0'..='9'.
+        self.b.switch_to_block(swar4_body);
+        self.b.seal_block(swar4_body);
+        let w4 = self.b.ins().uload32(mf, s4_p, 0);
+        let c30_4 = self.b.ins().iconst(types::I64, 0x3030_3030);
+        let c06_4 = self.b.ins().iconst(types::I64, 0x0606_0606);
+        let cf0_4 = self.b.ins().iconst(types::I64, 0xF0F0_F0F0);
+        let d4 = self.b.ins().bxor(w4, c30_4);
+        let d4_p6 = self.b.ins().iadd(d4, c06_4);
+        let d4_or = self.b.ins().bor(d4, d4_p6);
+        let bad4 = self.b.ins().band(d4_or, cf0_4);
+        let ok4 = self.b.ins().icmp(IntCC::Equal, bad4, zero);
+        self.b.ins().brif(
+            ok4,
+            swar4_step,
+            &[],
+            tail_chk,
+            &[s4_p.into(), s4_acc.into()],
+        );
+
+        // swar4_step: convert 4 digits in parallel and fold `acc = acc * 10000 + val4`.
+        self.b.switch_to_block(swar4_step);
+        self.b.seal_block(swar4_step);
+        let c2561_4 = self.b.ins().iconst(types::I64, 2561);
+        let m4_1 = self.b.ins().imul(d4, c2561_4);
+        let s4_1 = self.b.ins().ushr_imm_u(m4_1, 8);
+        let p01 = self.b.ins().band_imm_u(s4_1, 0xFF);
+        let s4_hi = self.b.ins().ushr_imm_u(s4_1, 16);
+        let p23 = self.b.ins().band_imm_u(s4_hi, 0xFF);
+        let c100 = self.b.ins().iconst(types::I64, 100);
+        let p01_100 = self.b.ins().imul(p01, c100);
+        let val4 = self.b.ins().iadd(p01_100, p23);
+        let c10k_4 = self.b.ins().iconst(types::I64, 10_000);
+        let acc_scaled4 = self.b.ins().imul(s4_acc, c10k_4);
+        let next_acc4 = self.b.ins().iadd(acc_scaled4, val4);
+        let next_p4 = self.b.ins().iadd_imm_s(s4_p, 4);
+        self.b
+            .ins()
+            .jump(tail_chk, &[next_p4.into(), next_acc4.into()]);
+
+        // tail_chk(p, acc): check if remaining bytes exist before entering inverted byte loop.
+        self.b.switch_to_block(tail_chk);
+        self.b.seal_block(tail_chk);
+        let tp = self.b.block_params(tail_chk)[0];
+        let tacc = self.b.block_params(tail_chk)[1];
+        let tail_empty = self.b.ins().icmp(IntCC::Equal, tp, end);
+        self.b.ins().brif(
+            tail_empty,
+            finish_blk,
+            &[tacc.into()],
+            digit_loop,
+            &[tp.into(), tacc.into()],
+        );
+
+        // digit_loop(p, acc): inverted do-while tail digit loop (0..3 digits or trailing garbage).
+        self.b.switch_to_block(digit_loop);
+        let dp = self.b.block_params(digit_loop)[0];
+        let dacc = self.b.block_params(digit_loop)[1];
+        let db = self.b.ins().uload8(types::I64, mf, dp, 0);
+        let dd = self.b.ins().iadd_imm_s(db, -i64::from(b'0'));
+        let is_dig = self.b.ins().icmp(IntCC::UnsignedLessThan, dd, ten);
+        self.b
+            .ins()
+            .brif(is_dig, digit_step, &[], finish_blk, &[dacc.into()]);
+
+        // digit_step: `acc = ((acc + (acc << 2)) << 1) + d`, `p += 1`, loop while `p != end`.
+        self.b.switch_to_block(digit_step);
+        self.b.seal_block(digit_step);
+        let acc4 = self.b.ins().ishl_imm_u(dacc, 2);
+        let acc5 = self.b.ins().iadd(dacc, acc4);
+        let acc10 = self.b.ins().ishl_imm_u(acc5, 1);
+        let next_acc = self.b.ins().iadd(acc10, dd);
+        let next_p = self.b.ins().iadd_imm_s(dp, 1);
+        let more = self.b.ins().icmp(IntCC::NotEqual, next_p, end);
+        self.b.ins().brif(
+            more,
+            digit_loop,
+            &[next_p.into(), next_acc.into()],
+            finish_blk,
+            &[next_acc.into()],
+        );
+        self.b.seal_block(digit_loop);
+        self.b.seal_block(finish_blk);
+
+        // finish_blk(acc): branchless sign application (`is_minus ? -acc : acc`).
+        self.b.switch_to_block(finish_blk);
+        let facc = self.b.block_params(finish_blk)[0];
+        let neg_acc = self.b.ins().ineg(facc);
+        let res = self.b.ins().select(is_minus, neg_acc, facc);
+        self.b.ins().jump(done_blk, &[res.into()]);
+
+        // ret_zero_blk [cold]: shared zero return landing pad (keeps hot fallthrough clean).
+        self.b.switch_to_block(ret_zero_blk);
+        self.b.seal_block(ret_zero_blk);
+        self.b.ins().jump(done_blk, &[zero.into()]);
+
+        // done_blk(result)
+        self.b.switch_to_block(done_blk);
+        self.b.seal_block(done_blk);
+        self.b.block_params(done_blk)[0]
     }
 
     fn emit_ptr_read(&mut self, ptr: &IoArg, offset: &IoArg, width: u8) -> ClVal {
@@ -12982,13 +13305,407 @@ fn simplify_io_expr(expr: IoExpr) -> IoExpr {
     }
 }
 
-/// Post-inlining constant propagation, copy propagation, algebraic simplification, and
-/// dead-branch elimination over a statement block. Returns `(simplified, terminated)`.
+/// Strict speculatability predicate for branchless if-conversion (`If` -> `IoExpr::Sel`):
+/// returns `true` ONLY for cheap, pure, non-trapping register expressions — never `Div`,
+/// `Divz`, `Mod`, `Rem`, memory loads/stores, or calls.
+fn is_cheap_speculatable_expr(expr: &IoExpr) -> bool {
+    match expr {
+        IoExpr::Val(_) | IoExpr::Un { .. } | IoExpr::Sel { .. } => true,
+        IoExpr::Bin { op, .. } => {
+            !matches!(op, BinOp::Div | BinOp::Divz | BinOp::Rem | BinOp::Mod)
+        }
+        _ => false,
+    }
+}
+
+/// Conservative backward liveness step over a single `IoStmt` (treats all syntactic reads as
+/// live so it is a sound superset of true liveness even without DSE and regardless of tail
+/// position).
+fn liveness_step_conservative(
+    stmt: &IoStmt,
+    live: &mut HashSet<String>,
+    break_live: &HashSet<String>,
+    cont_live: &HashSet<String>,
+) {
+    match stmt {
+        IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+            live.remove(name);
+            add_expr_uses(expr, live);
+        }
+        IoStmt::Expr(expr) => add_expr_uses(expr, live),
+        IoStmt::If {
+            cond,
+            body,
+            else_body,
+        } => {
+            let mut combined = liveness_stmts_conservative(body, live, break_live, cont_live);
+            combined.extend(liveness_stmts_conservative(
+                else_body, live, break_live, cont_live,
+            ));
+            add_arg_use(cond, &mut combined);
+            *live = combined;
+        }
+        IoStmt::While { cond, body } => {
+            let exit_live = live.clone();
+            let mut hdr_live = exit_live.clone();
+            add_arg_use(cond, &mut hdr_live);
+            loop {
+                let body_in = liveness_stmts_conservative(body, &hdr_live, &exit_live, &hdr_live);
+                let mut next = exit_live.clone();
+                add_arg_use(cond, &mut next);
+                next.extend(body_in);
+                if next == hdr_live {
+                    break;
+                }
+                hdr_live = next;
+            }
+            *live = hdr_live;
+        }
+        IoStmt::ForRange {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let exit_live = live.clone();
+            let mut hdr_live = exit_live.clone();
+            hdr_live.insert(var.clone());
+            loop {
+                let body_in = liveness_stmts_conservative(body, &hdr_live, &exit_live, &hdr_live);
+                let mut next = exit_live.clone();
+                next.insert(var.clone());
+                next.extend(body_in);
+                if next == hdr_live {
+                    break;
+                }
+                hdr_live = next;
+            }
+            hdr_live.remove(var);
+            add_arg_use(start, &mut hdr_live);
+            add_arg_use(end, &mut hdr_live);
+            *live = hdr_live;
+        }
+        IoStmt::ForTbl { id_var, body, .. } => {
+            let exit_live = live.clone();
+            let mut hdr_live = exit_live.clone();
+            loop {
+                let mut body_in =
+                    liveness_stmts_conservative(body, &hdr_live, &exit_live, &hdr_live);
+                body_in.remove(id_var);
+                let mut next = exit_live.clone();
+                next.extend(body_in);
+                if next == hdr_live {
+                    break;
+                }
+                hdr_live = next;
+            }
+            *live = hdr_live;
+        }
+        IoStmt::Break => *live = break_live.clone(),
+        IoStmt::Continue => *live = cont_live.clone(),
+        IoStmt::Return { expr } => {
+            live.clear();
+            if let Some(e) = expr {
+                add_expr_uses(e, live);
+            }
+        }
+        IoStmt::Exit { code } => {
+            live.clear();
+            add_arg_use(code, live);
+        }
+        other => add_side_effect_stmt_uses(other, live),
+    }
+}
+
+fn liveness_stmts_conservative(
+    stmts: &[IoStmt],
+    live_after: &HashSet<String>,
+    break_live: &HashSet<String>,
+    cont_live: &HashSet<String>,
+) -> HashSet<String> {
+    let mut live = live_after.clone();
+    for stmt in stmts.iter().rev() {
+        liveness_step_conservative(stmt, &mut live, break_live, cont_live);
+    }
+    live
+}
+
+fn compute_live_after_each(
+    stmts: &[IoStmt],
+    live_after: &HashSet<String>,
+    break_live: &HashSet<String>,
+    cont_live: &HashSet<String>,
+) -> Vec<HashSet<String>> {
+    let mut out = vec![HashSet::new(); stmts.len()];
+    let mut live = live_after.clone();
+    for (idx, stmt) in stmts.iter().enumerate().rev() {
+        out[idx] = live.clone();
+        liveness_step_conservative(stmt, &mut live, break_live, cont_live);
+    }
+    out
+}
+
+enum BranchSpec {
+    Empty,
+    Assign { target: String },
+    TailExpr,
+}
+
+fn analyze_speculatable_branch(
+    stmts: &[IoStmt],
+    live_after: &HashSet<String>,
+    max_stmts: usize,
+) -> Option<BranchSpec> {
+    if stmts.is_empty() {
+        return Some(BranchSpec::Empty);
+    }
+    if stmts.len() > max_stmts {
+        return None;
+    }
+    let last_idx = stmts.len() - 1;
+    let mut written_non_last: Vec<&str> = Vec::new();
+    let mut last_kind: Option<BranchSpec> = None;
+    for (i, stmt) in stmts.iter().enumerate() {
+        let is_last = i == last_idx;
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                if !is_cheap_speculatable_expr(expr) {
+                    return None;
+                }
+                if is_last {
+                    last_kind = Some(BranchSpec::Assign {
+                        target: name.clone(),
+                    });
+                } else {
+                    written_non_last.push(name.as_str());
+                }
+            }
+            IoStmt::Expr(expr) if is_last => {
+                if !is_cheap_speculatable_expr(expr) {
+                    return None;
+                }
+                last_kind = Some(BranchSpec::TailExpr);
+            }
+            _ => return None,
+        }
+    }
+    let spec = last_kind?;
+    match &spec {
+        BranchSpec::Assign { target } => {
+            // No variable other than `target` written in this branch may escape past the `If`.
+            if written_non_last
+                .iter()
+                .any(|&w| w != target.as_str() && live_after.contains(w))
+            {
+                return None;
+            }
+        }
+        BranchSpec::TailExpr => {
+            if written_non_last.iter().any(|&w| live_after.contains(w)) {
+                return None;
+            }
+        }
+        BranchSpec::Empty => {}
+    }
+    Some(spec)
+}
+
+fn fresh_sel_temp(
+    counter: &mut usize,
+    used_names: &mut HashSet<String>,
+    tag: &str,
+) -> String {
+    loop {
+        let id = *counter;
+        *counter += 1;
+        let candidate = format!("__sel_{tag}_{id}");
+        if used_names.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
+/// Evaluates a validated pure branch into fresh non-aliasing `__sel_*` temporaries without
+/// modifying any pre-`If` variable, returning the `IoArg` representing the branch's result.
+fn hoist_branch_to_arg(
+    branch: &[IoStmt],
+    tag: &str,
+    hoisted: &mut Vec<IoStmt>,
+    counter: &mut usize,
+    used_names: &mut HashSet<String>,
+) -> IoArg {
+    let mut local_subst: HashMap<String, IoArg> = HashMap::new();
+    let mut last_arg = IoArg::Lit(0);
+    for stmt in branch {
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                let mut e = expr.clone();
+                visit_io_expr_args_mut(&mut e, &mut |arg| {
+                    if let IoArg::Var(vn) = arg
+                        && let Some(repl) = local_subst.get(vn)
+                    {
+                        *arg = repl.clone();
+                    }
+                });
+                let e = simplify_io_expr(e);
+                let result_arg = if let IoExpr::Val(arg) = e {
+                    arg
+                } else {
+                    let tmp = fresh_sel_temp(counter, used_names, tag);
+                    hoisted.push(IoStmt::Let {
+                        name: tmp.clone(),
+                        expr: e,
+                    });
+                    IoArg::Var(tmp)
+                };
+                local_subst.insert(name.clone(), result_arg.clone());
+                last_arg = result_arg;
+            }
+            IoStmt::Expr(expr) => {
+                let mut e = expr.clone();
+                visit_io_expr_args_mut(&mut e, &mut |arg| {
+                    if let IoArg::Var(vn) = arg
+                        && let Some(repl) = local_subst.get(vn)
+                    {
+                        *arg = repl.clone();
+                    }
+                });
+                let e = simplify_io_expr(e);
+                let result_arg = if let IoExpr::Val(arg) = e {
+                    arg
+                } else {
+                    let tmp = fresh_sel_temp(counter, used_names, tag);
+                    hoisted.push(IoStmt::Let {
+                        name: tmp.clone(),
+                        expr: e,
+                    });
+                    IoArg::Var(tmp)
+                };
+                last_arg = result_arg;
+            }
+            _ => unreachable!("validated branch contains only Let/Set/Expr"),
+        }
+    }
+    last_arg
+}
+
+/// Attempts sound branchless if-conversion (`If` -> hoisted pure temps + `IoExpr::Sel`):
+/// - Pattern A (2-sided diamond): both branches assign the same target `v` (up to 4 cheap stmts).
+/// - Pattern B (1-sided conditional update, non-tail only): one branch updates `v` (up to 3
+///   cheap stmts), other branch is empty -> `Set(v, Sel(cond, updated, v))`.
+/// - Pattern C (2-sided tail-expression diamond): both branches end in `Expr` -> `Expr(Sel)`.
+#[allow(clippy::too_many_arguments)]
+fn try_if_convert(
+    cond: &IoArg,
+    then_stmts: &[IoStmt],
+    else_stmts: &[IoStmt],
+    need_tail: bool,
+    live_after: &HashSet<String>,
+    counter: &mut usize,
+    used_names: &mut HashSet<String>,
+) -> Option<(Vec<IoStmt>, Option<IoStmt>)> {
+    const MAX_TWO_SIDED_STMTS: usize = 4;
+    const MAX_ONE_SIDED_STMTS: usize = 3;
+
+    let max_t = if else_stmts.is_empty() {
+        MAX_ONE_SIDED_STMTS
+    } else {
+        MAX_TWO_SIDED_STMTS
+    };
+    let max_e = if then_stmts.is_empty() {
+        MAX_ONE_SIDED_STMTS
+    } else {
+        MAX_TWO_SIDED_STMTS
+    };
+    let t_spec = analyze_speculatable_branch(then_stmts, live_after, max_t)?;
+    let e_spec = analyze_speculatable_branch(else_stmts, live_after, max_e)?;
+
+    let mut hoisted = Vec::new();
+    match (t_spec, e_spec) {
+        (BranchSpec::Empty, BranchSpec::Empty) => {
+            let tail = if need_tail {
+                Some(IoStmt::Expr(IoExpr::Val(IoArg::Lit(0))))
+            } else {
+                None
+            };
+            Some((hoisted, tail))
+        }
+        // Pattern A: 2-sided diamond assigning the same variable `v` on both sides.
+        (BranchSpec::Assign { target: vt }, BranchSpec::Assign { target: vf }) if vt == vf => {
+            let t_arg = hoist_branch_to_arg(then_stmts, "t", &mut hoisted, counter, used_names);
+            let f_arg = hoist_branch_to_arg(else_stmts, "f", &mut hoisted, counter, used_names);
+            let sel = simplify_io_expr(IoExpr::Sel {
+                cond: cond.clone(),
+                t: t_arg,
+                f: f_arg,
+            });
+            Some((hoisted, Some(IoStmt::Set { name: vt, expr: sel })))
+        }
+        // Pattern B: 1-sided conditional update (`if c { v = e }`) — non-tail only (empty
+        // `else_body` in tail position returns 0, NOT `v`).
+        (BranchSpec::Assign { target: v }, BranchSpec::Empty) if !need_tail => {
+            let t_arg = hoist_branch_to_arg(then_stmts, "t", &mut hoisted, counter, used_names);
+            let sel = simplify_io_expr(IoExpr::Sel {
+                cond: cond.clone(),
+                t: t_arg,
+                f: IoArg::Var(v.clone()),
+            });
+            Some((hoisted, Some(IoStmt::Set { name: v, expr: sel })))
+        }
+        // Reversed Pattern B (`if c {} else { v = e }`) — non-tail only.
+        (BranchSpec::Empty, BranchSpec::Assign { target: v }) if !need_tail => {
+            let f_arg = hoist_branch_to_arg(else_stmts, "f", &mut hoisted, counter, used_names);
+            let sel = simplify_io_expr(IoExpr::Sel {
+                cond: cond.clone(),
+                t: IoArg::Var(v.clone()),
+                f: f_arg,
+            });
+            Some((hoisted, Some(IoStmt::Set { name: v, expr: sel })))
+        }
+        // Pattern C: 2-sided tail-expression diamond (`if c { e1 } else { e2 }`).
+        (BranchSpec::TailExpr, BranchSpec::TailExpr) => {
+            let t_arg = hoist_branch_to_arg(then_stmts, "t", &mut hoisted, counter, used_names);
+            let f_arg = hoist_branch_to_arg(else_stmts, "f", &mut hoisted, counter, used_names);
+            let sel = simplify_io_expr(IoExpr::Sel {
+                cond: cond.clone(),
+                t: t_arg,
+                f: f_arg,
+            });
+            Some((hoisted, Some(IoStmt::Expr(sel))))
+        }
+        _ => None,
+    }
+}
+
+/// Post-inlining constant propagation, copy propagation, algebraic simplification, dead-branch
+/// elimination, and sound branchless if-conversion (`If` -> `IoExpr::Sel`) over a statement
+/// block. Returns `(simplified, terminated)`.
+#[allow(clippy::too_many_arguments)]
 fn simplify_io_stmts(
     stmts: Vec<IoStmt>,
     known: &mut HashMap<String, IoArg>,
+    need_tail: bool,
+    live_after: &HashSet<String>,
+    break_live: &HashSet<String>,
+    cont_live: &HashSet<String>,
+    sel_counter: &mut usize,
+    used_names: &mut HashSet<String>,
 ) -> (Vec<IoStmt>, bool) {
     let total = stmts.len();
+    let has_cf = stmts.iter().any(|s| {
+        matches!(
+            s,
+            IoStmt::If { .. }
+                | IoStmt::While { .. }
+                | IoStmt::ForRange { .. }
+                | IoStmt::ForTbl { .. }
+        )
+    });
+    let live_after_each = if has_cf {
+        compute_live_after_each(&stmts, live_after, break_live, cont_live)
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::with_capacity(total);
     for (idx, stmt) in stmts.into_iter().enumerate() {
         let is_last = idx + 1 == total;
@@ -13244,10 +13961,21 @@ fn simplify_io_stmts(
                 body,
                 else_body,
             } => {
+                let if_need_tail = need_tail && is_last;
+                let after_if_live = &live_after_each[idx];
                 resolve_known_arg(&mut cond, known);
                 match &cond {
                     IoArg::Lit(0) => {
-                        let (mut kept, term) = simplify_io_stmts(else_body, known);
+                        let (mut kept, term) = simplify_io_stmts(
+                            else_body,
+                            known,
+                            if_need_tail,
+                            after_if_live,
+                            break_live,
+                            cont_live,
+                            sel_counter,
+                            used_names,
+                        );
                         if kept.is_empty() && is_last {
                             out.push(IoStmt::Expr(IoExpr::Val(IoArg::Lit(0))));
                         } else {
@@ -13258,7 +13986,16 @@ fn simplify_io_stmts(
                         }
                     }
                     IoArg::Lit(_) | IoArg::Str(_) => {
-                        let (mut kept, term) = simplify_io_stmts(body, known);
+                        let (mut kept, term) = simplify_io_stmts(
+                            body,
+                            known,
+                            if_need_tail,
+                            after_if_live,
+                            break_live,
+                            cont_live,
+                            sel_counter,
+                            used_names,
+                        );
                         if kept.is_empty() && is_last {
                             out.push(IoStmt::Expr(IoExpr::Val(IoArg::Lit(0))));
                         } else {
@@ -13271,23 +14008,72 @@ fn simplify_io_stmts(
                     IoArg::Var(_) => {
                         let mut then_known = known.clone();
                         let mut else_known = known.clone();
-                        let (then_stmts, then_term) = simplify_io_stmts(body, &mut then_known);
-                        let (else_stmts, else_term) =
-                            simplify_io_stmts(else_body, &mut else_known);
-                        out.push(IoStmt::If {
-                            cond,
-                            body: then_stmts,
-                            else_body: else_stmts,
-                        });
-                        if then_term && else_term {
-                            return (out, true);
-                        } else if then_term {
-                            *known = else_known;
-                        } else if else_term {
-                            *known = then_known;
+                        let (then_stmts, then_term) = simplify_io_stmts(
+                            body,
+                            &mut then_known,
+                            if_need_tail,
+                            after_if_live,
+                            break_live,
+                            cont_live,
+                            sel_counter,
+                            used_names,
+                        );
+                        let (else_stmts, else_term) = simplify_io_stmts(
+                            else_body,
+                            &mut else_known,
+                            if_need_tail,
+                            after_if_live,
+                            break_live,
+                            cont_live,
+                            sel_counter,
+                            used_names,
+                        );
+                        if !then_term
+                            && !else_term
+                            && let Some((mut hoisted, final_stmt)) = try_if_convert(
+                                &cond,
+                                &then_stmts,
+                                &else_stmts,
+                                if_need_tail,
+                                after_if_live,
+                                sel_counter,
+                                used_names,
+                            )
+                        {
+                            out.append(&mut hoisted);
+                            if let Some(stmt) = final_stmt {
+                                if let IoStmt::Set { ref name, ref expr } = stmt {
+                                    invalidate_known_var(known, name);
+                                    if let IoExpr::Val(ref arg) = *expr {
+                                        match arg {
+                                            IoArg::Lit(_) | IoArg::Str(_) => {
+                                                known.insert(name.clone(), arg.clone());
+                                            }
+                                            IoArg::Var(src) if src != name => {
+                                                known.insert(name.clone(), IoArg::Var(src.clone()));
+                                            }
+                                            IoArg::Var(_) => {}
+                                        }
+                                    }
+                                }
+                                out.push(stmt);
+                            }
                         } else {
-                            then_known.retain(|k, v| else_known.get(k) == Some(v));
-                            *known = then_known;
+                            out.push(IoStmt::If {
+                                cond,
+                                body: then_stmts,
+                                else_body: else_stmts,
+                            });
+                            if then_term && else_term {
+                                return (out, true);
+                            } else if then_term {
+                                *known = else_known;
+                            } else if else_term {
+                                *known = then_known;
+                            } else {
+                                then_known.retain(|k, v| else_known.get(k) == Some(v));
+                                *known = then_known;
+                            }
                         }
                     }
                 }
@@ -13308,8 +14094,31 @@ fn simplify_io_stmts(
                     invalidate_known_var(known, v);
                 }
                 resolve_known_arg(&mut cond, known);
+                let exit_live = &live_after_each[idx];
+                let mut hdr_live = exit_live.clone();
+                add_arg_use(&cond, &mut hdr_live);
+                loop {
+                    let body_in =
+                        liveness_stmts_conservative(&body, &hdr_live, exit_live, &hdr_live);
+                    let mut next = exit_live.clone();
+                    add_arg_use(&cond, &mut next);
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
                 let mut body_known = known.clone();
-                let (new_body, _) = simplify_io_stmts(body, &mut body_known);
+                let (new_body, _) = simplify_io_stmts(
+                    body,
+                    &mut body_known,
+                    false,
+                    &hdr_live,
+                    exit_live,
+                    &hdr_live,
+                    sel_counter,
+                    used_names,
+                );
                 out.push(IoStmt::While {
                     cond,
                     body: new_body,
@@ -13329,8 +14138,31 @@ fn simplify_io_stmts(
                 for v in &mutated {
                     invalidate_known_var(known, v);
                 }
+                let exit_live = &live_after_each[idx];
+                let mut hdr_live = exit_live.clone();
+                hdr_live.insert(var.clone());
+                loop {
+                    let body_in =
+                        liveness_stmts_conservative(&body, &hdr_live, exit_live, &hdr_live);
+                    let mut next = exit_live.clone();
+                    next.insert(var.clone());
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
                 let mut body_known = known.clone();
-                let (new_body, _) = simplify_io_stmts(body, &mut body_known);
+                let (new_body, _) = simplify_io_stmts(
+                    body,
+                    &mut body_known,
+                    false,
+                    &hdr_live,
+                    exit_live,
+                    &hdr_live,
+                    sel_counter,
+                    used_names,
+                );
                 out.push(IoStmt::ForRange {
                     var,
                     start,
@@ -13349,8 +14181,30 @@ fn simplify_io_stmts(
                 for v in &mutated {
                     invalidate_known_var(known, v);
                 }
+                let exit_live = &live_after_each[idx];
+                let mut hdr_live = exit_live.clone();
+                loop {
+                    let mut body_in =
+                        liveness_stmts_conservative(&body, &hdr_live, exit_live, &hdr_live);
+                    body_in.remove(&id_var);
+                    let mut next = exit_live.clone();
+                    next.extend(body_in);
+                    if next == hdr_live {
+                        break;
+                    }
+                    hdr_live = next;
+                }
                 let mut body_known = known.clone();
-                let (new_body, _) = simplify_io_stmts(body, &mut body_known);
+                let (new_body, _) = simplify_io_stmts(
+                    body,
+                    &mut body_known,
+                    false,
+                    &hdr_live,
+                    exit_live,
+                    &hdr_live,
+                    sel_counter,
+                    used_names,
+                );
                 out.push(IoStmt::ForTbl {
                     table,
                     id_var,
@@ -13383,13 +14237,30 @@ fn simplify_io_stmts(
     (out, false)
 }
 
-/// Runs post-inlining constant/copy propagation, algebraic simplification, and dead-branch
-/// elimination on every `IoDef` in `ios`.
+/// Runs post-inlining constant/copy propagation, algebraic simplification, dead-branch
+/// elimination, and sound branchless if-conversion on every `IoDef` in `ios`.
 pub(crate) fn simplify_ios(ios: &mut [IoDef]) {
+    let empty = HashSet::new();
     for io in ios.iter_mut() {
         let mut known = HashMap::new();
+        let mut used_names: HashSet<String> = io.params.iter().cloned().collect();
+        let mut all_vars = Vec::new();
+        collect_vars(&io.body, &mut all_vars);
+        collect_used_vars(&io.body, &mut all_vars);
+        used_names.extend(all_vars);
+        let mut sel_counter = 0usize;
         let body = std::mem::take(&mut io.body);
-        io.body = simplify_io_stmts(body, &mut known).0;
+        io.body = simplify_io_stmts(
+            body,
+            &mut known,
+            true,
+            &empty,
+            &empty,
+            &empty,
+            &mut sel_counter,
+            &mut used_names,
+        )
+        .0;
     }
 }
 
@@ -16402,5 +17273,484 @@ io test_io_ops (x)
 
         let got = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert_eq!(got, expected, "inline/promoted bytes_push_i64 output mismatch!");
+    }
+
+    #[test]
+    fn v045_parse_i64_inline_exhaustive_aot_vs_jit_parity() {
+        use std::fmt::Write as _;
+        use std::process::Command;
+
+        // Build comprehensive raw byte test cases covering NULL, empty, negative len, exact
+        // whitespace set vs non-whitespace control chars (<= 32), '+'/'-', signs with no digits,
+        // every length 1..=25 (pos & neg, hitting byte loop, SWAR4, SWAR8, and 64-bit wrapping
+        // overflow), i64::MAX / i64::MIN boundaries, trailing garbage (including '/'=0x2F,
+        // ':'=0x3A, and high-bit bytes at every SWAR lane 0..7), and unaligned offsets 0..7.
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b" ".to_vec(),
+            b"   \t\r\n  ".to_vec(),
+            b"\x00123".to_vec(),
+            b"\x0b123".to_vec(),
+            b"\x0c123".to_vec(),
+            b"\x1f123".to_vec(),
+            b" \t\x0b42".to_vec(),
+            b"+".to_vec(),
+            b"-".to_vec(),
+            b"  +".to_vec(),
+            b"  -".to_vec(),
+            b"+0".to_vec(),
+            b"-0".to_vec(),
+            b"0".to_vec(),
+            b"  \t\r\n+42".to_vec(),
+            b"  \t\r\n-42".to_vec(),
+            b"--5".to_vec(),
+            b"++5".to_vec(),
+            b"+-5".to_vec(),
+            b"-+5".to_vec(),
+            b"- 5".to_vec(),
+            b"+ 5".to_vec(),
+            b"abc".to_vec(),
+            b"  abc".to_vec(),
+            b"9223372036854775807".to_vec(),
+            b"+9223372036854775807".to_vec(),
+            b"9223372036854775808".to_vec(),
+            b"-9223372036854775807".to_vec(),
+            b"-9223372036854775808".to_vec(),
+            b"-9223372036854775809".to_vec(),
+            b"18446744073709551615".to_vec(),
+            b"-18446744073709551615".to_vec(),
+            b"18446744073709551616".to_vec(),
+            b"  -9223372036854775808xyz".to_vec(),
+            b"123abc".to_vec(),
+            b"1234xyz".to_vec(),
+            b"12345xyz".to_vec(),
+            b"12345678xyz".to_vec(),
+            b"123456789xyz".to_vec(),
+            b"-1234567890!@#".to_vec(),
+        ];
+
+        // Every length 1..=25 positive and negative (plus leading whitespace variant).
+        let digits_src = b"1234567890987654321012345";
+        for len in 1..=25 {
+            let s = &digits_src[..len];
+            cases.push(s.to_vec());
+            let mut neg = Vec::with_capacity(len + 1);
+            neg.push(b'-');
+            neg.extend_from_slice(s);
+            cases.push(neg);
+            let mut ws = b" \t\n".to_vec();
+            ws.push(b'+');
+            ws.extend_from_slice(s);
+            cases.push(ws);
+        }
+
+        // SWAR lane poisoning tests: non-digit bytes ('/'=0x2F, ':'=0x3A, 0x00, 0x80, 0xB0, 0xFF)
+        // placed at every byte lane 0..8 inside an 8-byte and 4-byte numeric string.
+        for &bad_byte in &[b'/', b':', 0x00u8, 0x20, 0x80, 0xB0, 0xFF] {
+            for pos in 0..8 {
+                let mut v8 = *b"98765432";
+                v8[pos] = bad_byte;
+                cases.push(v8.to_vec());
+            }
+            for pos in 0..4 {
+                let mut v4 = *b"7654";
+                v4[pos] = bad_byte;
+                cases.push(v4.to_vec());
+            }
+        }
+
+        // Write a binary fixture file containing all cases (each prefixed with padding to hit
+        // unaligned offsets 0..7) so AOT reads raw bytes including NUL and 0x80..0xFF safely.
+        let mut blob = Vec::new();
+        let mut slices: Vec<(usize, usize)> = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            // Varying alignment padding 0..7 bytes before each case.
+            let pad = i % 8;
+            blob.extend(std::iter::repeat_n(b'X', pad));
+            let off = blob.len();
+            blob.extend_from_slice(c);
+            slices.push((off, c.len()));
+            // Sentinel byte right after slice to detect any over-read beyond `len`!
+            blob.push(b'9');
+        }
+
+        let data_file = std::env::temp_dir().join(format!(
+            "ultra_v045_parse_i64_data_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&data_file, &blob).expect("write fixture blob");
+        let data_path = data_file.to_string_lossy().replace('\\', "/");
+
+        let mut src = String::new();
+        src.push_str("io main ()\n");
+        let _ = writeln!(src, "  f = file_read \"{data_path}\"");
+        src.push_str("  p = bytes_ptr f\n");
+        src.push_str("  out = bytes_new 4096\n");
+        // NULL pointer and non-positive lengths.
+        src.push_str("  z = 0\n");
+        for &(use_null, l) in &[
+            (true, 0i64),
+            (true, 1),
+            (true, -5),
+            (false, 0),
+            (false, -1),
+            (false, -999),
+        ] {
+            if use_null {
+                let _ = writeln!(src, "  bytes_push_i64 out (parse_i64 z ({l}))");
+            } else {
+                let _ = writeln!(src, "  bytes_push_i64 out (parse_i64 p ({l}))");
+            }
+            src.push_str("  bytes_push_u8 out 10\n");
+        }
+        // Every fixture slice.
+        for &(off, len) in &slices {
+            let _ = writeln!(src, "  bytes_push_i64 out (parse_i64 (p + {off}) {len})");
+            src.push_str("  bytes_push_u8 out 10\n");
+        }
+        src.push_str("  io_write 1 (bytes_ptr out) (bytes_len out)\n");
+        src.push_str("  0\n");
+
+        let module = ultra_ir::parse_module(&src).expect("parse v045 parse_i64 module");
+        let checked = ultra_check::check_module(module).expect("check v045 parse_i64 module");
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v045_parse_i64_test_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&data_file);
+        assert!(
+            output.status.success(),
+            "AOT failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // Compute exact reference results via JIT `ultra_parse_i64`.
+        let mut expected = String::new();
+        for &(use_null, l) in &[
+            (true, 0i64),
+            (true, 1),
+            (true, -5),
+            (false, 0),
+            (false, -1),
+            (false, -999),
+        ] {
+            let ptr = if use_null {
+                0
+            } else {
+                blob.as_ptr() as usize as i64
+            };
+            let v = crate::io_jit::ultra_parse_i64(ptr, l);
+            let _ = writeln!(expected, "{v}");
+        }
+        for &(off, len) in &slices {
+            let ptr = blob[off..].as_ptr() as usize as i64;
+            let v = crate::io_jit::ultra_parse_i64(ptr, len as i64);
+            let _ = writeln!(expected, "{v}");
+        }
+
+        let got = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert_eq!(got, expected, "inline AOT parse_i64 vs JIT parity mismatch!");
+    }
+
+    #[test]
+    fn v045_branchless_if_conversion_ir_and_aot_soundness() {
+        use std::process::Command;
+
+        fn count_ifs(stmts: &[IoStmt]) -> usize {
+            stmts
+                .iter()
+                .map(|s| match s {
+                    IoStmt::If {
+                        body, else_body, ..
+                    } => 1 + count_ifs(body) + count_ifs(else_body),
+                    IoStmt::While { body, .. }
+                    | IoStmt::ForRange { body, .. }
+                    | IoStmt::ForTbl { body, .. } => count_ifs(body),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        fn count_sels(stmts: &[IoStmt]) -> usize {
+            stmts
+                .iter()
+                .map(|s| match s {
+                    IoStmt::Let {
+                        expr: IoExpr::Sel { .. },
+                        ..
+                    }
+                    | IoStmt::Set {
+                        expr: IoExpr::Sel { .. },
+                        ..
+                    }
+                    | IoStmt::Expr(IoExpr::Sel { .. })
+                    | IoStmt::Return {
+                        expr: Some(IoExpr::Sel { .. }),
+                    } => 1,
+                    IoStmt::If {
+                        body, else_body, ..
+                    } => count_sels(body) + count_sels(else_body),
+                    IoStmt::While { body, .. }
+                    | IoStmt::ForRange { body, .. }
+                    | IoStmt::ForTbl { body, .. } => count_sels(body),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        // 1. Positive IR verification: inlined min/max/abs/clamp, 1-sided updates, to_lower, and
+        //    tail-expression diamonds MUST all lower to `IoExpr::Sel` with ZERO `IoStmt::If`.
+        let pos_src = r#"
+io min_i64 (a, b)
+  if a < b
+    return a
+  end
+  b
+
+io max_i64 (a, b)
+  if a > b
+    return a
+  end
+  b
+
+io abs_i64 (x)
+  if x < 0
+    return 0 - x
+  end
+  x
+
+io clamp_i64 (x, lo, hi)
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+
+io tail_expr_sel (c, a, b)
+  if c != 0
+    a + 1
+  else
+    b + 2
+  end
+
+io kernel_branchless (x, y, c)
+  m1 = min_i64 x y
+  m2 = max_i64 x y
+  a1 = abs_i64 x
+  cl = clamp_i64 x -10 10
+  best = m1
+  if y > best
+    best = y
+  end
+  ch = c
+  if ch >= 65 && ch <= 90
+    ch = ch + 32
+  end
+  m1 + m2 + a1 + cl + best + ch
+"#;
+        let pos_ios = parse_ios(pos_src);
+        let (mut pos_inlined, _) = inline_small_io_calls_with_stats(&pos_ios);
+        simplify_ios(&mut pos_inlined);
+
+        let kb = pos_inlined
+            .iter()
+            .find(|i| i.name == "kernel_branchless")
+            .unwrap();
+        assert_eq!(
+            count_ifs(&kb.body),
+            0,
+            "kernel_branchless should have 0 If stmts after branchless if-conversion: {:?}",
+            kb.body
+        );
+        assert!(
+            count_sels(&kb.body) >= 7,
+            "expected >= 7 IoExpr::Sel nodes in kernel_branchless, got {}",
+            count_sels(&kb.body)
+        );
+        let te = pos_inlined
+            .iter()
+            .find(|i| i.name == "tail_expr_sel")
+            .unwrap();
+        assert_eq!(
+            count_ifs(&te.body),
+            0,
+            "tail_expr_sel should lower to Expr(Sel)"
+        );
+        assert_eq!(count_sels(&te.body), 1);
+
+        // 2. Negative IR soundness verification: NEVER speculatively execute Div/Mod/Rem,
+        //    memory loads, calls, escaping temps, multi-var updates, or tail 1-sided If!
+        let neg_src = r#"
+io side_fx (v:vec, x)
+  vec_push v x
+  x + 1
+
+io no_spec_div (x, d)
+  q = 0
+  if d != 0
+    q = x / d
+  end
+  q
+
+io no_spec_mod (x, d)
+  r = 0
+  if d != 0
+    r = x % d
+  end
+  r
+
+io no_spec_load (p)
+  v = 0
+  if p != 0
+    v = ptr_read_u8 p 0
+  end
+  v
+
+io no_spec_call (v:vec, c, x)
+  r = 0
+  if c != 0
+    r = side_fx v x
+  end
+  r
+
+io no_spec_escaping_temp (c, x)
+  t = 100
+  v = 0
+  if c != 0
+    t = x + 1
+    v = t
+  else
+    v = x + 2
+  end
+  v + t
+
+io no_spec_multi_var (c, x, y)
+  a = 1
+  b = 2
+  if c != 0
+    a = x
+    b = y
+  end
+  a * 10 + b
+
+io no_spec_tail_one_sided (c)
+  v = 5
+  if c != 0
+    v = 10
+  end
+
+io no_spec_loop_carried_temp (n)
+  t = 7
+  v = 0
+  sum = 0
+  i = 0
+  while i < n
+    sum = sum + t
+    if i == 2
+      t = 100
+      v = t
+    end
+    i = i + 1
+  end
+  sum + v
+"#;
+        let mut neg_ios = parse_ios(neg_src);
+        simplify_ios(&mut neg_ios);
+        for (fname, expected_ifs) in [
+            ("no_spec_div", 1),
+            ("no_spec_mod", 1),
+            ("no_spec_load", 1),
+            ("no_spec_call", 1),
+            ("no_spec_escaping_temp", 1),
+            ("no_spec_multi_var", 1),
+            ("no_spec_tail_one_sided", 1),
+            ("no_spec_loop_carried_temp", 2), // 1 loop-exit `if !cond { break }` + 1 preserved `if i == 2`
+        ] {
+            let io_def = neg_ios.iter().find(|i| i.name == fname).unwrap();
+            assert_eq!(
+                count_ifs(&io_def.body),
+                expected_ifs,
+                "{fname} must preserve IoStmt::If (must NOT speculatively if-convert!)"
+            );
+        }
+
+        // 3. Full native AOT execution test verifying exact semantics across all positive,
+        //    self-mutating, cond-overwriting, and negative soundness cases.
+        let e2e_src = format!(
+            "{pos_src}\n{neg_src}\n{}",
+            r#"
+io self_mutate_both (c, x)
+  if c != 0
+    x = x + 1
+    x = x * 2
+  else
+    x = x + 3
+  end
+  x
+
+io overwrite_cond (c)
+  if c != 0
+    c = 0
+  else
+    c = 9
+  end
+  c
+
+io main ()
+  ok = 0
+  # kernel_branchless(-20, 5, 65): min=-20, max=5, abs=20, clamp=-10, best=5, ch=97 -> 97
+  if (kernel_branchless -20 5 65) != 97; ok = 1; end
+  # kernel_branchless(30, -5, 97): min=-5, max=30, abs=30, clamp=10, best=-5, ch=97 -> 157
+  if (kernel_branchless 30 -5 97) != 157; ok = 2; end
+  if (tail_expr_sel 1 10 20) != 11; ok = 3; end
+  if (tail_expr_sel 0 10 20) != 22; ok = 4; end
+  # Self-mutating branches must read pre-If value in else!
+  if (self_mutate_both 1 10) != 22; ok = 5; end
+  if (self_mutate_both 0 10) != 13; ok = 6; end
+  # Overwriting cond variable inside branches
+  if (overwrite_cond 1) != 0; ok = 7; end
+  if (overwrite_cond 0) != 9; ok = 8; end
+  # Negative soundness: NULL load, div by 0, side effect, escaping temp, multi-var, tail 1-sided, loop-carried temp
+  if (no_spec_div 10 0) != 0 || (no_spec_div 10 2) != 5; ok = 9; end
+  if (no_spec_mod 10 0) != 0 || (no_spec_mod 10 3) != 1; ok = 10; end
+  if (no_spec_load 0) != 0; ok = 11; end
+  vv = vec_new 4
+  if (no_spec_call vv 0 7) != 0 || (vec_len vv) != 0; ok = 12; end
+  if (no_spec_call vv 1 7) != 8 || (vec_len vv) != 1; ok = 13; end
+  # Escaping temp: when c==0, t MUST remain 100 (NOT overwritten by x+1!)
+  if (no_spec_escaping_temp 0 5) != 107; ok = 14; end
+  if (no_spec_escaping_temp 1 5) != 12; ok = 15; end
+  # Multi-var: when c==0, both a=1, b=2; when c==1, a=3, b=4
+  if (no_spec_multi_var 0 3 4) != 12; ok = 16; end
+  if (no_spec_multi_var 1 3 4) != 34; ok = 17; end
+  # Tail 1-sided If: MUST return 0 when c==0, 10 when c==1!
+  if (no_spec_tail_one_sided 0) != 0; ok = 18; end
+  if (no_spec_tail_one_sided 1) != 10; ok = 19; end
+  # Loop-carried temp: i=0: sum+=7; i=1: sum+=7; i=2: sum+=7, t=100, v=100; i=3: sum+=100 -> sum=121, v=100 -> 221
+  if (no_spec_loop_carried_temp 4) != 221; ok = 20; end
+  exit ok
+"#
+        );
+
+        let module = ultra_ir::parse_module(&e2e_src).expect("parse v045 if-conv e2e");
+        let checked = ultra_check::check_module(module).expect("check v045 if-conv e2e");
+        let tmp = std::env::temp_dir().join(format!(
+            "ultra_v045_if_conv_e2e_{}",
+            std::process::id()
+        ));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "v045 branchless if-conversion E2E failed with exit {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

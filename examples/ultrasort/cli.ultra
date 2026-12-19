@@ -1,5 +1,7 @@
-# UltraSort drop-in POSIX `sort` CLI — UltraLang v0.10!
-# Supports -r/-n/-u/-f/-b/-k/-t/-c/-o, combined flags (-rnu), multi-file zero-copy mmap `file_read`, & stdin.
+# UltraSort — 100% drop-in macOS/POSIX `sort` (`LC_ALL=C`) CLI in UltraLang!
+# Supports: -r -n -g -h -M -V -f -b -d -i -u -s -c -C -m -z -k -t -o -S -T,
+# all long equivalents, multi-key `-k POS1[,POS2]` specs, bundled flags, `--`, `-` stdin,
+# in-place `-o f f`, exact exit codes (0/1/2), zero C externs (`ext:0`).
 
 io sort_err (msg_ptr, msg_len)
   io_write 2 "sort: "
@@ -18,11 +20,11 @@ io sort_read_stdin () -> i64
   end
   b
 
-# Split buffer (ptr, len) into lines using SIMD `mem_find_u8` (`memchr`!).
-io split_lines (ls:LineStore, ptr, len)
+# Split buffer (ptr, len) into records delimited by `delim` ('\n' or '\0') using SIMD `mem_find_u8`.
+io split_lines (ls:LineStore, ptr, len, delim)
   pos = 0
   while pos < len
-    hit = mem_find_u8 (ptr + pos) (len - pos) '\n'
+    hit = mem_find_u8 (ptr + pos) (len - pos) delim
     if hit < 0
       vec_push ls.offs (ptr + pos)
       vec_push ls.lens (len - pos)
@@ -34,63 +36,191 @@ io split_lines (ls:LineStore, ptr, len)
     end
   end
 
-# Parse POSIX `-k M[,N][modifiers]` key spec.
+# Set global ordering mode (`1=-n`, `2=-g`, `3=-h`, `4=-M`, `5=-V`), checking mutual exclusion!
+# Returns 0 on success, 1 on mutually exclusive flags (macOS sort exits 1).
+io set_global_mode (cfg:SortCfg, mode) -> i64
+  if cfg.g_mode != 0 && cfg.g_mode != mode
+    sort_err "mutually exclusive flags" 24
+    1
+  else
+    cfg.g_mode = mode
+    0
+  end
+
+# Parse a single `-t` separator string (`sep_ptr`, `sep_len`):
+# accepts 1-byte string, empty `""` (NUL), or `"\0"` (NUL). Returns 0 on ok, -1 on error.
+io parse_sep_arg (cfg:SortCfg, ptr, len) -> i64
+  if len == 0
+    cfg.sep = 0; cfg.has_sep = 1; 0
+  elif len == 1
+    cfg.sep = ptr_read_u8 ptr 0; cfg.has_sep = 1; 0
+  elif len == 2 && (ptr_read_u8 ptr 0) == '\\' && (ptr_read_u8 ptr 1) == '0'
+    cfg.sep = 0; cfg.has_sep = 1; 0
+  else
+    -1
+  end
+
+# Parse key modifier character; updates `st[0]=flags`, `st[1]=mode`, `is_end` (0=start, 1=end).
+# Returns 0 on ok, -1 on invalid char, -2 on mutually exclusive modes.
+io apply_key_mod (ch, is_end, st:i64[]) -> i64
+  fl = st[0]; md = st[1]
+  match ch
+    'b' =>
+      fl = fl | (if is_end != 0 then 2 else 1 end) | 64
+      st[0] = fl; 0
+    'd' => st[0] = fl | 4 | 64; 0
+    'f' => st[0] = fl | 8 | 64; 0
+    'i' => st[0] = fl | 16 | 64; 0
+    'r' => st[0] = fl | 32 | 64; 0
+    'n' =>
+      if md != 0 && md != 1
+        return -2
+      end
+      st[0] = fl | 64; st[1] = 1; 0
+    'g' =>
+      if md != 0 && md != 2
+        return -2
+      end
+      st[0] = fl | 64; st[1] = 2; 0
+    'h' =>
+      if md != 0 && md != 3
+        return -2
+      end
+      st[0] = fl | 64; st[1] = 3; 0
+    'M' =>
+      if md != 0 && md != 4
+        return -2
+      end
+      st[0] = fl | 64; st[1] = 4; 0
+    'V' =>
+      if md != 0 && md != 5
+        return -2
+      end
+      st[0] = fl | 64; st[1] = 5; 0
+    _ => -1
+  end
+
+# Parse POSIX `-k F1[.C1][mods][,F2[.C2][mods]]` spec and append to `cfg.keys`.
+# Returns 0 on success, -1 on invalid spec (exit 2), -2 on mutually exclusive mods (exit 1).
 io parse_key_spec (cfg:SortCfg, ptr, len) -> i64
-  cfg.has_key = 1
   p = 0
-  m = 0
+  # Parse F1 (must be >= 1)
+  f1 = 0; has_f1 = 0
   while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
-    m = m * 10 + ((ptr_read_u8 ptr p) - '0')
+    has_f1 = 1
+    if f1 < 100000000
+      f1 = f1 * 10 + ((ptr_read_u8 ptr p) - '0')
+    end
     p += 1
   end
-  if m <= 0
-    -1
-  else
-    cfg.k1 = m
-    # Optional .char offset ignored if 0, consume modifiers before comma
+  if has_f1 == 0 || f1 <= 0
+    return -1
+  end
+
+  # Optional .C1 (must be >= 1 if present)
+  c1 = 1
+  if p < len && (ptr_read_u8 ptr p) == '.'
+    p += 1
+    cv = 0; has_c1 = 0
+    while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
+      has_c1 = 1
+      if cv < 100000000
+        cv = cv * 10 + ((ptr_read_u8 ptr p) - '0')
+      end
+      p += 1
+    end
+    if has_c1 == 0 || cv <= 0
+      return -1
+    end
+    c1 = cv
+  end
+
+  st = array i64 2
+  st[0] = 0; st[1] = 0
+  while p < len && (ptr_read_u8 ptr p) != ','
+    rc = apply_key_mod (ptr_read_u8 ptr p) 0 st
+    if rc != 0
+      return rc
+    end
+    p += 1
+  end
+
+  f2 = 0; c2 = 0
+  if p < len && (ptr_read_u8 ptr p) == ','
+    p += 1
+    has_f2 = 0
+    while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
+      has_f2 = 1
+      if f2 < 100000000
+        f2 = f2 * 10 + ((ptr_read_u8 ptr p) - '0')
+      end
+      p += 1
+    end
+    if has_f2 == 0 || f2 <= 0
+      return -1
+    end
     if p < len && (ptr_read_u8 ptr p) == '.'
       p += 1
+      has_c2 = 0
       while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
-        p += 1
-      end
-    end
-    while p < len && (ptr_read_u8 ptr p) != ','
-      ch = ptr_read_u8 ptr p
-      match ch
-        'r' => cfg.k_rev = 1
-        'n' => cfg.k_num = 1
-        'f' => cfg.k_fold = 1
-        'b' => cfg.k_blanks = 1
-        _ => 0
-      end
-      p += 1
-    end
-    if p < len && (ptr_read_u8 ptr p) == ','
-      p += 1
-      m2 = 0
-      while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
-        m2 = m2 * 10 + ((ptr_read_u8 ptr p) - '0')
-        p += 1
-      end
-      cfg.k2 = m2
-      while p < len
-        ch = ptr_read_u8 ptr p
-        match ch
-          'r' => cfg.k_rev = 1
-          'n' => cfg.k_num = 1
-          'f' => cfg.k_fold = 1
-          'b' => cfg.k_blanks = 1
-          _ => 0
+        has_c2 = 1
+        if c2 < 100000000
+          c2 = c2 * 10 + ((ptr_read_u8 ptr p) - '0')
         end
         p += 1
       end
+      if has_c2 == 0
+        return -1
+      end
     end
-    0
+    while p < len
+      rc = apply_key_mod (ptr_read_u8 ptr p) 1 st
+      if rc != 0
+        return rc
+      end
+      p += 1
+    end
   end
+
+  vec_push cfg.keys f1
+  vec_push cfg.keys c1
+  vec_push cfg.keys f2
+  vec_push cfg.keys c2
+  vec_push cfg.keys st[0]
+  vec_push cfg.keys st[1]
+  cfg.nkeys += 1
+  0
+
+# Check if string (p, l) starts with prefix (pp, pl).
+io has_prefix (p, l, pp, pl) -> i64
+  if l < pl
+    0
+  else
+    mem_eq p pp pl
+  end
+
+io print_usage ()
+  io_write 1 "Usage: sort [-bcCdfghiMmnrsuVz] [-kPOS1[,POS2] ...] [-t separator] [-o outfile] [file ...]\n"
+
+io print_version ()
+  io_write 1 "ultrasort 0.45 (macOS/POSIX LC_ALL=C compatible)\n"
+
+# Format and print `-c` disorder diagnostic to stderr.
+io print_disorder (fname_p, fname_l, line_no, lp, ll)
+  out = bytes_new (fname_l + ll + 64)
+  bytes_push out "sort: "
+  bytes_push out fname_p fname_l
+  bytes_push_u8 out ':'
+  bytes_push_i64 out line_no
+  bytes_push out ": disorder: "
+  bytes_push out lp ll
+  bytes_push_u8 out '\n'
+  io_write 2 out
 
 io sort_cli_main () -> i64
   n = arg_count
   cfg = alloc SortCfg
+  cfg.keys = vec_new 24
   files = vec_new 8
   end_opts = 0
   bad = 0
@@ -102,55 +232,168 @@ io sort_cli_main () -> i64
       if str_eq p l "--"
         end_opts = 1
       elif (ptr_read_u8 p 1) == '-'
-        if str_eq p l "--reverse"
-          cfg.rev = 1
+        # Long options
+        if str_eq p l "--help"
+          print_usage; return 0
+        elif str_eq p l "--version"
+          print_version; return 0
+        elif str_eq p l "--reverse"
+          cfg.g_flags = cfg.g_flags | 32
         elif str_eq p l "--numeric-sort"
-          cfg.num = 1
+          bad = set_global_mode cfg 1
+        elif str_eq p l "--general-numeric-sort"
+          bad = set_global_mode cfg 2
+        elif str_eq p l "--human-numeric-sort"
+          bad = set_global_mode cfg 3
+        elif str_eq p l "--month-sort"
+          bad = set_global_mode cfg 4
+        elif str_eq p l "--version-sort"
+          bad = set_global_mode cfg 5
         elif str_eq p l "--unique"
           cfg.uniq = 1
+        elif str_eq p l "--stable"
+          cfg.stable = 1
+        elif str_eq p l "--merge"
+          cfg.merge = 1
+        elif str_eq p l "--zero-terminated"
+          cfg.zero_term = 1
         elif str_eq p l "--ignore-case"
-          cfg.fold = 1
+          cfg.g_flags = cfg.g_flags | 8
         elif str_eq p l "--ignore-leading-blanks"
-          cfg.blanks = 1
-        elif str_eq p l "--check"
+          cfg.g_flags = cfg.g_flags | 3
+        elif str_eq p l "--dictionary-order"
+          cfg.g_flags = cfg.g_flags | 4
+        elif str_eq p l "--ignore-nonprinting"
+          cfg.g_flags = cfg.g_flags | 16
+        elif str_eq p l "--check" || str_eq p l "--check=diagnose-first"
           cfg.check = 1
+        elif str_eq p l "--check=quiet" || str_eq p l "--check=silent"
+          cfg.check = 2
+        elif (has_prefix p l "--check=" 8) != 0
+          sort_err "unknown check option" 20; bad = 2
+        elif str_eq p l "--sort=numeric"
+          bad = set_global_mode cfg 1
+        elif str_eq p l "--sort=general-numeric"
+          bad = set_global_mode cfg 2
+        elif str_eq p l "--sort=human-numeric"
+          bad = set_global_mode cfg 3
+        elif str_eq p l "--sort=month"
+          bad = set_global_mode cfg 4
+        elif (has_prefix p l "--sort=" 7) != 0
+          sort_err "unknown sort mode" 17; bad = 2
+        elif (has_prefix p l "--key=" 6) != 0
+          rc = parse_key_spec cfg (p + 6) (l - 6)
+          if rc == -2
+            sort_err "mutually exclusive flags" 24; bad = 1
+          elif rc < 0
+            sort_err "invalid -k spec" 15; bad = 2
+          end
+        elif str_eq p l "--key"
+          if i + 1 < n
+            i += 1
+            rc = parse_key_spec cfg (arg_ptr i) (arg_len i)
+            if rc == -2
+              sort_err "mutually exclusive flags" 24; bad = 1
+            elif rc < 0
+              sort_err "invalid -k spec" 15; bad = 2
+            end
+          else
+            sort_err "--key requires argument" 23; bad = 2
+          end
+        elif (has_prefix p l "--field-separator=" 18) != 0
+          if (parse_sep_arg cfg (p + 18) (l - 18)) < 0
+            sort_err "invalid field separator" 23; bad = 2
+          end
+        elif str_eq p l "--field-separator"
+          if i + 1 < n
+            i += 1
+            if (parse_sep_arg cfg (arg_ptr i) (arg_len i)) < 0
+              sort_err "invalid field separator" 23; bad = 2
+            end
+          else
+            sort_err "--field-separator requires argument" 35; bad = 2
+          end
+        elif (has_prefix p l "--output=" 9) != 0
+          cfg.out_ptr = p + 9; cfg.out_len = l - 9
+        elif str_eq p l "--output"
+          if i + 1 < n
+            i += 1
+            cfg.out_ptr = arg_ptr i; cfg.out_len = arg_len i
+          else
+            sort_err "--output requires argument" 26; bad = 2
+          end
+        elif (has_prefix p l "--buffer-size=" 14) != 0 || (has_prefix p l "--temporary-directory=" 22) != 0 || (has_prefix p l "--parallel=" 11) != 0 || (has_prefix p l "--batch-size=" 13) != 0
+          # Accepted no-op tuning flags
+          0
+        elif str_eq p l "--buffer-size" || str_eq p l "--temporary-directory" || str_eq p l "--parallel" || str_eq p l "--batch-size"
+          if i + 1 < n
+            i += 1
+          else
+            sort_err "option requires argument" 24; bad = 2
+          end
+        elif str_eq p l "--mergesort" || str_eq p l "--heapsort" || str_eq p l "--qsort" || str_eq p l "--radixsort" || str_eq p l "--mmap"
+          # Accepted algorithm hints
+          0
         else
-          sort_err "unknown option" 14; bad = 1
+          sort_err "unknown option" 14; bad = 2
         end
       else
+        # Short options (possibly bundled)
         j = 1
         while j < l && bad == 0
           ch = ptr_read_u8 p j
           match ch
-            'r' => cfg.rev = 1
-            'n' => cfg.num = 1
+            'r' => cfg.g_flags = cfg.g_flags | 32
+            'n' => bad = set_global_mode cfg 1
+            'g' => bad = set_global_mode cfg 2
+            'h' => bad = set_global_mode cfg 3
+            'M' => bad = set_global_mode cfg 4
+            'V' => bad = set_global_mode cfg 5
             'u' => cfg.uniq = 1
-            'f' => cfg.fold = 1
-            'b' => cfg.blanks = 1
+            's' => cfg.stable = 1
+            'm' => cfg.merge = 1
+            'z' => cfg.zero_term = 1
+            'f' => cfg.g_flags = cfg.g_flags | 8
+            'b' => cfg.g_flags = cfg.g_flags | 3
+            'd' => cfg.g_flags = cfg.g_flags | 4
+            'i' => cfg.g_flags = cfg.g_flags | 16
             'c' => cfg.check = 1
+            'C' => cfg.check = 2
             't' =>
               if j + 1 < l
-                cfg.sep = ptr_read_u8 p (j + 1); cfg.has_sep = 1; j = l
+                if (parse_sep_arg cfg (p + j + 1) (l - j - 1)) < 0
+                  sort_err "invalid field separator" 23; bad = 2
+                end
+                j = l
               elif i + 1 < n
                 i += 1
-                cfg.sep = ptr_read_u8 (arg_ptr i) 0; cfg.has_sep = 1; j = l
+                if (parse_sep_arg cfg (arg_ptr i) (arg_len i)) < 0
+                  sort_err "invalid field separator" 23; bad = 2
+                end
+                j = l
               else
-                sort_err "-t requires argument" 20; bad = 1
+                sort_err "-t requires argument" 20; bad = 2
               end
             'k' =>
               if j + 1 < l
-                if (parse_key_spec cfg (p + j + 1) (l - j - 1)) < 0
-                  sort_err "invalid -k spec" 15; bad = 1
+                rc = parse_key_spec cfg (p + j + 1) (l - j - 1)
+                if rc == -2
+                  sort_err "mutually exclusive flags" 24; bad = 1
+                elif rc < 0
+                  sort_err "invalid -k spec" 15; bad = 2
                 end
                 j = l
               elif i + 1 < n
                 i += 1
-                if (parse_key_spec cfg (arg_ptr i) (arg_len i)) < 0
-                  sort_err "invalid -k spec" 15; bad = 1
+                rc = parse_key_spec cfg (arg_ptr i) (arg_len i)
+                if rc == -2
+                  sort_err "mutually exclusive flags" 24; bad = 1
+                elif rc < 0
+                  sort_err "invalid -k spec" 15; bad = 2
                 end
                 j = l
               else
-                sort_err "-k requires argument" 20; bad = 1
+                sort_err "-k requires argument" 20; bad = 2
               end
             'o' =>
               if j + 1 < l
@@ -159,9 +402,17 @@ io sort_cli_main () -> i64
                 i += 1
                 cfg.out_ptr = arg_ptr i; cfg.out_len = arg_len i; j = l
               else
-                sort_err "-o requires argument" 20; bad = 1
+                sort_err "-o requires argument" 20; bad = 2
               end
-            _ => sort_err "unknown option" 14; bad = 1
+            'S'|'T' =>
+              if j + 1 < l
+                j = l
+              elif i + 1 < n
+                i += 1; j = l
+              else
+                sort_err "option requires argument" 24; bad = 2
+              end
+            _ => sort_err "unknown option" 14; bad = 2
           end
           j += 1
         end
@@ -173,114 +424,170 @@ io sort_cli_main () -> i64
   end
 
   if bad != 0
-    2
-  else
-    ls = alloc LineStore
-    ls.buf_ptrs = vec_new 8
-    ls.offs = vec_new 1024
-    ls.lens = vec_new 1024
-    total_bytes = 0
-    io_err = 0
+    return bad
+  end
 
-    nf = vec_len files
-    if nf == 0
-      b = sort_read_stdin
-      vec_push ls.buf_ptrs b
-      bl = bytes_len b
-      total_bytes += bl
-      split_lines ls (bytes_ptr b) bl
-    else
-      for k 0 nf
-        fi = files[k]
-        fp = arg_ptr fi; fl = arg_len fi
-        if str_eq fp fl "-"
-          b = sort_read_stdin
-          vec_push ls.buf_ptrs b
-          bl = bytes_len b
-          total_bytes += bl
-          split_lines ls (bytes_ptr b) bl
-        else
-          b = file_read fp fl
-          if b == 0
-            sort_err "cannot open file" 16
-            io_err = 2; break
-          end
-          vec_push ls.buf_ptrs b
-          bl = bytes_len b
-          total_bytes += bl
-          split_lines ls (bytes_ptr b) bl
+  ls = alloc LineStore
+  ls.buf_ptrs = vec_new 8
+  ls.offs = vec_new 1024
+  ls.lens = vec_new 1024
+  ls.file_starts = vec_new 8
+  ls.file_ends = vec_new 8
+  total_bytes = 0
+  io_err = 0
+  delim = if cfg.zero_term != 0 then 0 else '\n' end
+  check_fname_p = "-"
+  check_fname_l = 1
+
+  nf = vec_len files
+  # For `-c`/`-C`, macOS `/usr/bin/sort` checks the single (first) input file.
+  read_count = if cfg.check != 0 && nf > 1 then 1 else nf end
+
+  if read_count == 0
+    b = sort_read_stdin
+    vec_push ls.buf_ptrs b
+    bl = bytes_len b
+    total_bytes += bl
+    vec_push ls.file_starts (vec_len ls.offs)
+    split_lines ls (bytes_ptr b) bl delim
+    vec_push ls.file_ends (vec_len ls.offs)
+  else
+    for k 0 read_count
+      fi = files[k]
+      fp = arg_ptr fi; fl = arg_len fi
+      if k == 0
+        check_fname_p = fp; check_fname_l = fl
+      end
+      if str_eq fp fl "-"
+        b = sort_read_stdin
+        vec_push ls.buf_ptrs b
+        bl = bytes_len b
+        total_bytes += bl
+        vec_push ls.file_starts (vec_len ls.offs)
+        split_lines ls (bytes_ptr b) bl delim
+        vec_push ls.file_ends (vec_len ls.offs)
+      else
+        b = file_read fp fl
+        if b == 0
+          sort_err "cannot open file" 16
+          io_err = 2; break
         end
+        vec_push ls.buf_ptrs b
+        bl = bytes_len b
+        total_bytes += bl
+        vec_push ls.file_starts (vec_len ls.offs)
+        split_lines ls (bytes_ptr b) bl delim
+        vec_push ls.file_ends (vec_len ls.offs)
       end
     end
+  end
 
-    if io_err != 0
-      io_err
-    else
-      nlines = vec_len ls.offs
-      SET_LINES (min nlines 100000000)
+  if io_err != 0
+    return io_err
+  end
 
-      if cfg.check != 0
-        # O(N) sortedness check!
-        unsorted = 0
-        for k 1 nlines
-          c = cmp_lines_key cfg ls (k - 1) k
-          if (cfg.uniq != 0 && c >= 0) || (cfg.uniq == 0 && c > 0)
-            unsorted = 1; break
-          end
+  nlines = vec_len ls.offs
+  SET_LINES (min nlines 100000000)
+
+  if cfg.check != 0
+    # O(N) sortedness check!
+    unsorted = 0
+    bad_idx = 0
+    for k 1 nlines
+      dis = 0
+      if cfg.uniq != 0
+        if (cmp_lines_key cfg ls (k - 1) k) >= 0
+          dis = 1
         end
-        if unsorted != 0
-          MARK_UNSORTED
-          1
-        else
-          0
+      elif cfg.stable != 0
+        if (cmp_lines_key cfg ls (k - 1) k) > 0
+          dis = 1
         end
       else
-        idxs = vec_new nlines
-        # Fast paths: recursive 4-byte prefix `vec_sort` for lex/-r/-f, O(N) pre-key `vec_sort` for -n!
-        if cfg.has_key == 0 && cfg.num == 0 && cfg.blanks == 0 && nlines < 16000000
-          sort_fast_prefix cfg ls idxs
-        elif cfg.has_key == 0 && cfg.num != 0 && nlines < 16000000
-          sort_fast_numeric cfg ls idxs
-        else
-          for k 0 nlines
-            vec_push idxs k
-          end
-          if nlines > 1
-            sort_range cfg ls idxs 0 nlines
-          end
-        end
-
-        out = bytes_new (total_bytes + nlines + 16)
-        uniq = cfg.uniq
-        prev_idx = -1
-        for k 0 nlines
-          cur = idxs[k]
-          emit = 1
-          if uniq != 0 && prev_idx >= 0
-            if (cmp_lines_key cfg ls prev_idx cur) == 0
-              emit = 0
-            end
-          end
-          if emit != 0
-            bytes_push out (vec_get ls.offs cur) (vec_get ls.lens cur)
-            bytes_push_u8 out '\n'
-            prev_idx = cur
-          end
-        end
-
-        if cfg.out_ptr != 0
-          if (file_write cfg.out_ptr cfg.out_len (bytes_ptr out) (bytes_len out)) != 0
-            sort_err "cannot write output file" 24
-            2
-          else
-            0
-          end
-        else
-          if (bytes_len out) > 0
-            io_write 1 (bytes_ptr out) (bytes_len out)
-          end
-          0
+        if (cmp_lines_full cfg ls (k - 1) k) > 0
+          dis = 1
         end
       end
+      if dis != 0
+        unsorted = 1; bad_idx = k; break
+      end
     end
+    if unsorted != 0
+      if cfg.check == 1
+        print_disorder check_fname_p check_fname_l (bad_idx + 1) (vec_get ls.offs bad_idx) (vec_get ls.lens bad_idx)
+      end
+      MARK_UNSORTED
+      return 1
+    else
+      return 0
+    end
+  end
+
+  idxs = vec_new nlines
+  if cfg.merge != 0
+    # O(N log K) K-way merge of pre-sorted inputs!
+    merge_kway cfg ls idxs
+  elif cfg.nkeys == 0 && cfg.g_mode == 0 && (cfg.g_flags & 23) == 0 && nlines < 16000000
+    # Fast path 1: whole-line lex / `-r` / `-f` / `-u` / `-s` (no `-b`/`-d`/`-i`)
+    sort_fast_prefix cfg ls idxs
+  elif cfg.nkeys == 0 && cfg.g_mode == 1 && (cfg.g_flags & 20) == 0 && nlines < 16000000
+    # Fast path 2: whole-line `-n` / `-rn` / `-nu` / `-ns` (without `-d`/`-i`)
+    sort_fast_numeric cfg ls idxs
+  elif cfg.nkeys == 1 && nlines < 16000000
+    # Check fast paths for single-key `-k`!
+    keys:vec = cfg.keys
+    kfl = keys[4]; kmd = keys[5]
+    efl = if (kfl & 64) != 0 then kfl else cfg.g_flags end
+    emd = if (kfl & 64) != 0 then kmd else cfg.g_mode end
+    if emd == 1 && (efl & 20) == 0
+      sort_fast_key_num cfg ls idxs
+    elif emd == 0 && (efl & 20) == 0
+      sort_fast_key_prefix cfg ls idxs
+    else
+      for k 0 nlines
+        vec_push idxs k
+      end
+      if nlines > 1
+        sort_range cfg ls idxs 0 nlines
+      end
+    end
+  else
+    for k 0 nlines
+      vec_push idxs k
+    end
+    if nlines > 1
+      sort_range cfg ls idxs 0 nlines
+    end
+  end
+
+  out = bytes_new (total_bytes + nlines + 16)
+  uniq = cfg.uniq
+  prev_idx = -1
+  for k 0 nlines
+    cur = idxs[k]
+    emit = 1
+    if uniq != 0 && prev_idx >= 0
+      if (cmp_lines_key cfg ls prev_idx cur) == 0
+        emit = 0
+      end
+    end
+    if emit != 0
+      bytes_push out (vec_get ls.offs cur) (vec_get ls.lens cur)
+      bytes_push_u8 out delim
+      prev_idx = cur
+    end
+  end
+
+  if cfg.out_ptr != 0
+    if (file_write cfg.out_ptr cfg.out_len (bytes_ptr out) (bytes_len out)) != 0
+      sort_err "cannot write output file" 24
+      return 2
+    else
+      return 0
+    end
+  else
+    if (bytes_len out) > 0
+      io_write 1 (bytes_ptr out) (bytes_len out)
+    end
+    return 0
   end

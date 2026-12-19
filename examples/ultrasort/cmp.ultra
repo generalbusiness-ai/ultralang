@@ -1,0 +1,848 @@
+# Exact LC_ALL=C macOS `/usr/bin/sort` key extraction & comparators:
+# lex, -f (uppercase!), -b, -d, -i, -n, -g (pure-integer IEEE-754 + sci + hex + inf/nan),
+# -h (SI suffixes), -M (months), -V (FreeBSD vsort), multi-key `-k`, & last-resort tiebreak!
+
+# Precomputed 61-bit normalized mantissas (in [2^60, 2^61)) & binary exponents for 10^(±2^k), k=0..8.
+const G_POS_M = [1441151880758558720, 1801439850948198400, 1407374883553280000, 1717986918400000000, 1280000000000000000, 1421085471520200372, 1751623080406021339, 1330612450002547100, 1535689537429126098]
+const G_POS_E = [-57, -54, -47, -34, -7, 46, 152, 365, 790]
+const G_NEG_M = [1844674407370955162, 1475739525896764129, 1888946593147858085, 1547425049106725344, 2076918743413931051, 1870722095783555735, 1517710072051350837, 1997919072202235028, 1731115519625347879]
+const G_NEG_E = [-64, -67, -74, -87, -114, -167, -273, -486, -911]
+
+io is_blank (c) -> i64
+  (c == ' ') || (c == '\t')
+
+io is_digit (c) -> i64
+  (c >= '0') && (c <= '9')
+
+io is_alpha (c) -> i64
+  ((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z'))
+
+io is_alnum (c) -> i64
+  ((c >= '0') && (c <= '9')) || ((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z'))
+
+io is_dict_char (c) -> i64
+  (c == ' ') || (c == '\t') || ((c >= '0') && (c <= '9')) || ((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z'))
+
+io is_print_char (c) -> i64
+  (c >= 0x20) && (c <= 0x7E)
+
+# LC_ALL=C `-f` folds lowercase ASCII to UPPERCASE (`a` -> `A` = 0x41, before `[`, `_`, etc.)!
+io to_upper (c) -> i64
+  if c >= 'a' && c <= 'z' then (c - 32) else c end
+
+# Find byte offset where 1-based field `target` starts in line (ptr, len).
+# Returns `len` if line has fewer than `target` fields.
+io find_field_start (ptr, len, target, has_sep, sep) -> i64
+  if target <= 1
+    0
+  elif has_sep != 0
+    field = 1; pos = 0
+    while field < target && pos < len
+      hit = mem_find_u8 (ptr + pos) (len - pos) sep
+      if hit < 0
+        return len
+      end
+      pos += hit + 1
+      field += 1
+    end
+    if field == target then pos else len end
+  else
+    field = 1; pos = 0
+    while field < target && pos < len
+      while pos < len && (is_blank (ptr_read_u8 ptr pos)) != 0
+        pos += 1
+      end
+      while pos < len && (is_blank (ptr_read_u8 ptr pos)) == 0
+        pos += 1
+      end
+      field += 1
+    end
+    pos
+  end
+
+# Find byte offset of exclusive end of field starting at `p` in line (ptr, len).
+io find_field_end (ptr, len, p, has_sep, sep) -> i64
+  if p >= len
+    len
+  elif has_sep != 0
+    hit = mem_find_u8 (ptr + p) (len - p) sep
+    if hit < 0 then len else (p + hit) end
+  else
+    q = p
+    while q < len && (is_blank (ptr_read_u8 ptr q)) != 0
+      q += 1
+    end
+    while q < len && (is_blank (ptr_read_u8 ptr q)) == 0
+      q += 1
+    end
+    q
+  end
+
+# Extract POSIX `-k f1.c1[b1],f2.c2[b2]` slice from line (ptr, len) into box[0..1] = (kptr, klen).
+io extract_key_slice (ptr, len, f1, c1, f2, c2, flags, has_sep, sep, box:i64[])
+  # Start offset
+  fs = find_field_start ptr len f1 has_sep sep
+  if (flags & 1) != 0
+    while fs < len && (is_blank (ptr_read_u8 ptr fs)) != 0
+      fs += 1
+    end
+  end
+  if c1 > 1
+    fs += c1 - 1
+    if fs > len
+      fs = len
+    end
+  end
+
+  # End offset (exclusive)
+  fe = len
+  if f2 > 0
+    p2 = find_field_start ptr len f2 has_sep sep
+    if c2 == 0
+      fe = find_field_end ptr len p2 has_sep sep
+    else
+      if (flags & 2) != 0
+        while p2 < len && (is_blank (ptr_read_u8 ptr p2)) != 0
+          p2 += 1
+        end
+      end
+      fe = p2 + c2
+      if fe > len
+        fe = len
+      end
+    end
+  end
+
+  if fe <= fs
+    box[0] = ptr + len
+    box[1] = 0
+  else
+    box[0] = ptr + fs
+    box[1] = fe - fs
+  end
+
+# Text comparison supporting lex, `-f` (uppercase), `-d` (dictionary), `-i` (ignore nonprinting).
+io cmp_text (ap, al, bp, bl, flags) -> i64
+  eff = flags & 28
+  if eff == 0
+    mem_cmp ap al bp bl
+  elif eff == 8
+    # Fast path: `-f` only (fold lowercase to UPPERCASE)
+    n = if al < bl then al else bl end
+    i = 0
+    while i < n
+      ca = to_upper (ptr_read_u8 ap i)
+      cb = to_upper (ptr_read_u8 bp i)
+      if ca != cb
+        return if ca < cb then -1 else 1 end
+      end
+      i += 1
+    end
+    if al < bl then -1 elif al > bl then 1 else 0 end
+  else
+    # Filtered comparison for `-d` (4) and/or `-i` (16), optionally with `-f` (8)
+    use_d = flags & 4
+    use_i = flags & 16
+    use_f = flags & 8
+    ia = 0; ib = 0
+    while 1 == 1
+      # Advance ia to next kept byte
+      ca = -1
+      while ia < al
+        ch = ptr_read_u8 ap ia
+        ia += 1
+        keep = 1
+        if use_d != 0
+          if (is_dict_char ch) == 0
+            keep = 0
+          end
+        elif use_i != 0
+          if (is_print_char ch) == 0
+            keep = 0
+          end
+        end
+        if keep != 0
+          ca = if use_f != 0 then (to_upper ch) else ch end
+          break
+        end
+      end
+      # Advance ib to next kept byte
+      cb = -1
+      while ib < bl
+        ch = ptr_read_u8 bp ib
+        ib += 1
+        keep = 1
+        if use_d != 0
+          if (is_dict_char ch) == 0
+            keep = 0
+          end
+        elif use_i != 0
+          if (is_print_char ch) == 0
+            keep = 0
+          end
+        end
+        if keep != 0
+          cb = if use_f != 0 then (to_upper ch) else ch end
+          break
+        end
+      end
+      if ca != cb
+        return if ca < cb then -1 else 1 end
+      end
+      if ca < 0
+        return 0
+      end
+    end
+    0
+  end
+
+# Exact POSIX `-n` numeric parser.
+# out[0]=sign(-1/0/+1), out[1]=int_start, out[2]=int_len, out[3]=frac_start, out[4]=frac_len, out[5]=num_end
+io parse_num_parts (ptr, len, out:i64[])
+  p = 0
+  while p < len && (is_blank (ptr_read_u8 ptr p)) != 0
+    p += 1
+  end
+  sign = 1
+  if p < len && (ptr_read_u8 ptr p) == '-'
+    sign = -1; p += 1
+  end
+  has_any_dig = 0
+  while p < len && (ptr_read_u8 ptr p) == '0'
+    has_any_dig = 1; p += 1
+  end
+  is0 = p
+  while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
+    has_any_dig = 1; p += 1
+  end
+  il = p - is0
+  fs0 = p; fl = 0
+  if p < len && (ptr_read_u8 ptr p) == '.'
+    p += 1; fs0 = p
+    while p < len && (ptr_read_u8 ptr p) >= '0' && (ptr_read_u8 ptr p) <= '9'
+      has_any_dig = 1; p += 1
+    end
+    fl = p - fs0
+    while fl > 0 && (ptr_read_u8 ptr (fs0 + fl - 1)) == '0'
+      fl -= 1
+    end
+  end
+  is_z = (il == 0) && (fl == 0)
+  out[0] = if is_z != 0 then 0 else sign end
+  out[1] = is0; out[2] = il; out[3] = fs0; out[4] = fl
+  out[5] = if has_any_dig != 0 then p else -1 end
+
+io cmp_num_mag (ap, pa:i64[], bp, pb:i64[]) -> i64
+  if pa[2] != pb[2]
+    if pa[2] < pb[2] then -1 else 1 end
+  else
+    c = 0
+    if pa[2] > 0
+      c = mem_cmp (ap + pa[1]) pa[2] (bp + pb[1]) pb[2]
+    end
+    if c == 0
+      c = mem_cmp (ap + pa[3]) pa[4] (bp + pb[3]) pb[4]
+    end
+    c
+  end
+
+io cmp_numeric (ap, al, bp, bl) -> i64
+  pa = array i64 6; pb = array i64 6
+  parse_num_parts ap al pa
+  parse_num_parts bp bl pb
+  sa = pa[0]; sb = pb[0]
+  if sa != sb
+    if sa < sb then -1 else 1 end
+  elif sa == 0
+    0
+  else
+    c = cmp_num_mag ap pa bp pb
+    if sa < 0 then (0 - c) else c end
+  end
+
+# Exact macOS `/usr/bin/sort -h` human-numeric comparator.
+# Suffix ranks: none=0, k/K=1, M=2, G=3, T=4, P=5, E=6, Z=7, Y=8.
+io human_suffix_rank (ptr, len, num_end) -> i64
+  if num_end < 0 || num_end >= len
+    0
+  else
+    ch = ptr_read_u8 ptr num_end
+    match ch
+      'k'|'K' => 1
+      'M' => 2
+      'G' => 3
+      'T' => 4
+      'P' => 5
+      'E' => 6
+      'Z' => 7
+      'Y' => 8
+      _ => 0
+    end
+  end
+
+io cmp_human (ap, al, bp, bl) -> i64
+  pa = array i64 6; pb = array i64 6
+  parse_num_parts ap al pa
+  parse_num_parts bp bl pb
+  sa = pa[0]; sb = pb[0]
+  if sa != sb
+    if sa < sb then -1 else 1 end
+  elif sa == 0
+    0
+  else
+    ra = human_suffix_rank ap al pa[5]
+    rb = human_suffix_rank bp bl pb[5]
+    c = 0
+    if ra != rb
+      c = if ra < rb then -1 else 1 end
+    else
+      c = cmp_num_mag ap pa bp pb
+    end
+    if sa < 0 then (0 - c) else c end
+  end
+
+# Exact macOS `/usr/bin/sort -M` month comparator (unknown=0 < JAN=1 .. DEC=12).
+io parse_month (ptr, len) -> i64
+  p = 0
+  while p < len && (is_blank (ptr_read_u8 ptr p)) != 0
+    p += 1
+  end
+  if len - p < 3
+    0
+  else
+    c0 = to_upper (ptr_read_u8 ptr p)
+    c1 = to_upper (ptr_read_u8 ptr (p + 1))
+    c2 = to_upper (ptr_read_u8 ptr (p + 2))
+    k = (c0 << 16) | (c1 << 8) | c2
+    # Pack 3-char uppercase ASCII codes
+    match k
+      0x4A414E => 1   # JAN
+      0x464542 => 2   # FEB
+      0x4D4152 => 3   # MAR
+      0x415052 => 4   # APR
+      0x4D4159 => 5   # MAY
+      0x4A554E => 6   # JUN
+      0x4A554C => 7   # JUL
+      0x415547 => 8   # AUG
+      0x534550 => 9   # SEP
+      0x4F4354 => 10  # OCT
+      0x4E4F56 => 11  # NOV
+      0x444543 => 12  # DEC
+      _ => 0
+    end
+  end
+
+io cmp_month (ap, al, bp, bl) -> i64
+  ma = parse_month ap al
+  mb = parse_month bp bl
+  if ma < mb then -1 elif ma > mb then 1 else 0 end
+
+# Exact pure-integer IEEE-754 binary64 `-g` general-numeric parser & comparator!
+# Multiply two 61-bit mantissas (in [2^60, 2^61)) with exponents ea, eb; store result (m, e) into res[0..1].
+io mul61 (a, ea, b, eb, res:i64[])
+  a_hi = a >> 30; a_lo = a & 0x3FFFFFFF
+  b_hi = b >> 30; b_lo = b & 0x3FFFFFFF
+  p_hh = a_hi * b_hi
+  p_hl = a_hi * b_lo
+  p_lh = a_lo * b_hi
+  p_ll = a_lo * b_lo
+  mid = (p_hl & 0x3FFFFFFF) + (p_lh & 0x3FFFFFFF) + (p_ll >> 30)
+  top = p_hh + (p_hl >> 30) + (p_lh >> 30) + (mid >> 30)
+  e = ea + eb + 60
+  if top >= (1 << 61)
+    top = top >> 1
+    e += 1
+  end
+  res[0] = top; res[1] = e
+
+# Pack normalized binary float (sign, m in [2^60, 2^61), e2) into out[0]=cat, out[1]=val.
+# Categories: 0=invalid, 1=NaN, 2=-overflow, 3=-inf, 4=finite(signed IEEE mag), 5=+inf, 6=+overflow.
+io pack_ieee_g (sign, m, e2, out:i64[])
+  bexp = e2 + 60
+  if bexp > 1023
+    out[0] = if sign < 0 then 2 else 6 end
+    out[1] = 0
+  elif bexp < -1075
+    out[0] = 4; out[1] = 0
+  elif bexp >= -1022
+    biased = bexp + 1023
+    m53 = (m + 128) >> 8
+    if m53 >= (1 << 53)
+      m53 = m53 >> 1
+      biased += 1
+    end
+    if biased >= 2047
+      out[0] = if sign < 0 then 2 else 6 end
+      out[1] = 0
+    else
+      mag = (biased << 52) | (m53 & 0xFFFFFFFFFFFFF)
+      out[0] = 4
+      out[1] = if sign < 0 then (0 - mag) else mag end
+    end
+  else
+    shift = (-1022 - bexp) + 8
+    if shift >= 62
+      out[0] = 4; out[1] = 0
+    else
+      mag = (m + (1 << (shift - 1))) >> shift
+      out[0] = 4
+      out[1] = if sign < 0 then (0 - mag) else mag end
+    end
+  end
+
+io parse_gen_num (ptr, len, out:i64[])
+  p = 0
+  while p < len && (is_blank (ptr_read_u8 ptr p)) != 0
+    p += 1
+  end
+  if p >= len
+    out[0] = 0; out[1] = 0; return
+  end
+  sign = 1
+  ch = ptr_read_u8 ptr p
+  if ch == '-'
+    sign = -1; p += 1
+  elif ch == '+'
+    p += 1
+  end
+  if p >= len
+    out[0] = 0; out[1] = 0; return
+  end
+
+  # Check INF / NAN (case-insensitive 3-char prefix)
+  if len - p >= 3
+    c0 = to_upper (ptr_read_u8 ptr p)
+    c1 = to_upper (ptr_read_u8 ptr (p + 1))
+    c2 = to_upper (ptr_read_u8 ptr (p + 2))
+    k3 = (c0 << 16) | (c1 << 8) | c2
+    if k3 == 0x494E46 # INF
+      out[0] = if sign < 0 then 3 else 5 end
+      out[1] = 0; return
+    elif k3 == 0x4E414E # NAN
+      out[0] = 1; out[1] = 0; return
+    end
+  end
+
+  # Check hex float: 0x... / 0X...
+  if p + 1 < len && (ptr_read_u8 ptr p) == '0' && ((ptr_read_u8 ptr (p + 1)) == 'x' || (ptr_read_u8 ptr (p + 1)) == 'X')
+    q = p + 2
+    m = 0; bits = 0; seen_dot = 0; has_dig = 0; exp2 = 0
+    while q < len
+      c = ptr_read_u8 ptr q
+      if c == '.' && seen_dot == 0
+        seen_dot = 1; q += 1; continue
+      end
+      d = -1
+      if c >= '0' && c <= '9'
+        d = c - '0'
+      elif c >= 'A' && c <= 'F'
+        d = c - 'A' + 10
+      elif c >= 'a' && c <= 'f'
+        d = c - 'a' + 10
+      else
+        break
+      end
+      has_dig = 1
+      if m == 0 && d == 0
+        if seen_dot != 0
+          exp2 -= 4
+        end
+      elif bits < 60
+        m = (m << 4) | d
+        bits += 4
+        if seen_dot != 0
+          exp2 -= 4
+        end
+      else
+        if seen_dot == 0
+          exp2 += 4
+        end
+      end
+      q += 1
+    end
+    if has_dig == 0
+      # `0xzz` parses `0` then stops at `x` -> finite 0.0!
+      out[0] = 4; out[1] = 0; return
+    end
+    if q < len && ((ptr_read_u8 ptr q) == 'p' || (ptr_read_u8 ptr q) == 'P')
+      q2 = q + 1; esign = 1
+      if q2 < len && (ptr_read_u8 ptr q2) == '-'
+        esign = -1; q2 += 1
+      elif q2 < len && (ptr_read_u8 ptr q2) == '+'
+        q2 += 1
+      end
+      ev = 0; ed = 0
+      while q2 < len && (ptr_read_u8 ptr q2) >= '0' && (ptr_read_u8 ptr q2) <= '9'
+        ed = 1
+        if ev < 100000
+          ev = ev * 10 + ((ptr_read_u8 ptr q2) - '0')
+        end
+        q2 += 1
+      end
+      if ed != 0
+        exp2 += esign * ev
+      end
+    end
+    if m == 0
+      out[0] = 4; out[1] = 0; return
+    end
+    lim60 = 1 << 60
+    lim61 = 1 << 61
+    while m < lim60
+      m = m << 1; exp2 -= 1
+    end
+    while m >= lim61
+      m = m >> 1; exp2 += 1
+    end
+    pack_ieee_g sign m exp2 out
+    return
+  end
+
+  # Decimal float: [digits][.digits][e|E[+-]digits]
+  m = 0; ndigs = 0; seen_dot = 0; has_dig = 0; exp10 = 0
+  while p < len
+    c = ptr_read_u8 ptr p
+    if c == '.' && seen_dot == 0
+      seen_dot = 1; p += 1; continue
+    end
+    if c >= '0' && c <= '9'
+      d = c - '0'; has_dig = 1
+      if m == 0 && d == 0
+        if seen_dot != 0
+          exp10 -= 1
+        end
+      elif ndigs < 18
+        m = m * 10 + d
+        ndigs += 1
+        if seen_dot != 0
+          exp10 -= 1
+        end
+      else
+        if seen_dot == 0
+          exp10 += 1
+        end
+      end
+      p += 1
+    else
+      break
+    end
+  end
+  if has_dig == 0
+    out[0] = 0; out[1] = 0; return
+  end
+  if p < len && ((ptr_read_u8 ptr p) == 'e' || (ptr_read_u8 ptr p) == 'E')
+    q = p + 1; esign = 1
+    if q < len && (ptr_read_u8 ptr q) == '-'
+      esign = -1; q += 1
+    elif q < len && (ptr_read_u8 ptr q) == '+'
+      q += 1
+    end
+    ev = 0; ed = 0
+    while q < len && (ptr_read_u8 ptr q) >= '0' && (ptr_read_u8 ptr q) <= '9'
+      ed = 1
+      if ev < 100000
+        ev = ev * 10 + ((ptr_read_u8 ptr q) - '0')
+      end
+      q += 1
+    end
+    if ed != 0
+      exp10 += esign * ev
+    end
+  end
+  if m == 0
+    out[0] = 4; out[1] = 0; return
+  end
+  # Normalize m to 18 digits: 10^17 <= m < 10^18
+  while m < 100000000000000000
+    m = m * 10; exp10 -= 1
+  end
+  e10_lead = exp10 + 17
+  if e10_lead > 308 || (e10_lead == 308 && m >= 179769313486231581)
+    out[0] = if sign < 0 then 2 else 6 end
+    out[1] = 0; return
+  end
+  if e10_lead < -324 || (e10_lead == -324 && m <= 247032822920623272)
+    out[0] = 4; out[1] = 0; return
+  end
+  e2 = 0
+  lim60 = 1 << 60
+  while m < lim60
+    m = m << 1; e2 -= 1
+  end
+  res = array i64 2
+  if exp10 > 0
+    ae = exp10
+    for k 0 9
+      if (ae & (1 << k)) != 0
+        mul61 m e2 (const_get G_POS_M k) (const_get G_POS_E k) res
+        m = res[0]; e2 = res[1]
+      end
+    end
+  elif exp10 < 0
+    ae = 0 - exp10
+    for k 0 9
+      if (ae & (1 << k)) != 0
+        mul61 m e2 (const_get G_NEG_M k) (const_get G_NEG_E k) res
+        m = res[0]; e2 = res[1]
+      end
+    end
+  end
+  pack_ieee_g sign m e2 out
+
+io cmp_general_numeric (ap, al, bp, bl) -> i64
+  ga = array i64 2; gb = array i64 2
+  parse_gen_num ap al ga
+  parse_gen_num bp bl gb
+  if ga[0] != gb[0]
+    if ga[0] < gb[0] then -1 else 1 end
+  elif ga[0] != 4
+    0
+  else
+    if ga[1] < gb[1] then -1 elif ga[1] > gb[1] then 1 else 0 end
+  end
+
+# Exact macOS/FreeBSD `/usr/bin/sort -V` (`vsort.c`) version comparator!
+io vsort_find_suffix (ptr, len) -> i64
+  state = 0
+  suf = len
+  i = 0
+  while i < len
+    c = ptr_read_u8 ptr i
+    if state == 0
+      if c == '.'
+        suf = i; state = 1
+      end
+    elif state == 1
+      if (is_alpha c) != 0 || c == '~'
+        state = 2
+      else
+        suf = len; state = 0
+      end
+    else
+      if c == '.'
+        state = 1
+      elif (is_alnum c) != 0 || c == '~'
+        state = 2
+      else
+        suf = len; state = 0
+      end
+    end
+    i += 1
+  end
+  suf
+
+io vsort_order (c) -> i64
+  if c == '~'
+    -1
+  elif (is_alpha c) != 0
+    c
+  else
+    c + 256
+  end
+
+io vsort_verrevcmp (p1, l1, p2, l2) -> i64
+  i1 = 0; i2 = 0
+  while i1 < l1 || i2 < l2
+    # Compare non-digit runs
+    while (i1 < l1 && (is_digit (ptr_read_u8 p1 i1)) == 0) || (i2 < l2 && (is_digit (ptr_read_u8 p2 i2)) == 0)
+      c1 = 0
+      if i1 < l1
+        b1 = ptr_read_u8 p1 i1
+        if (is_digit b1) == 0
+          c1 = vsort_order b1
+        end
+      end
+      c2 = 0
+      if i2 < l2
+        b2 = ptr_read_u8 p2 i2
+        if (is_digit b2) == 0
+          c2 = vsort_order b2
+        end
+      end
+      if c1 != c2
+        return if c1 < c2 then -1 else 1 end
+      end
+      i1 += 1; i2 += 1
+    end
+    # Skip leading zeros in digit runs
+    while i1 < l1 && (ptr_read_u8 p1 i1) == '0'
+      i1 += 1
+    end
+    while i2 < l2 && (ptr_read_u8 p2 i2) == '0'
+      i2 += 1
+    end
+    first_diff = 0
+    while i1 < l1 && (is_digit (ptr_read_u8 p1 i1)) != 0 && i2 < l2 && (is_digit (ptr_read_u8 p2 i2)) != 0
+      if first_diff == 0
+        b1 = ptr_read_u8 p1 i1
+        b2 = ptr_read_u8 p2 i2
+        if b1 != b2
+          first_diff = if b1 < b2 then -1 else 1 end
+        end
+      end
+      i1 += 1; i2 += 1
+    end
+    if i1 < l1 && (is_digit (ptr_read_u8 p1 i1)) != 0
+      return 1
+    end
+    if i2 < l2 && (is_digit (ptr_read_u8 p2 i2)) != 0
+      return -1
+    end
+    if first_diff != 0
+      return first_diff
+    end
+  end
+  0
+
+io cmp_version (ap, al, bp, bl) -> i64
+  if al == bl && (mem_eq ap bp al) != 0
+    return 0
+  end
+  if al == 0
+    return -1
+  end
+  if bl == 0
+    return 1
+  end
+  if al == 1 && (ptr_read_u8 ap 0) == '.'
+    return -1
+  end
+  if bl == 1 && (ptr_read_u8 bp 0) == '.'
+    return 1
+  end
+  if al == 2 && (ptr_read_u8 ap 0) == '.' && (ptr_read_u8 ap 1) == '.'
+    return -1
+  end
+  if bl == 2 && (ptr_read_u8 bp 0) == '.' && (ptr_read_u8 bp 1) == '.'
+    return 1
+  end
+  ad = (ptr_read_u8 ap 0) == '.'
+  bd = (ptr_read_u8 bp 0) == '.'
+  if ad != bd
+    return if ad != 0 then -1 else 1 end
+  end
+  sa = ap; sal = al; sb = bp; sbl = bl
+  if ad != 0
+    sa = ap + 1; sal = al - 1
+    sb = bp + 1; sbl = bl - 1
+  end
+  pa = vsort_find_suffix sa sal
+  pb = vsort_find_suffix sb sbl
+  c = vsort_verrevcmp sa pa sb pb
+  if c != 0
+    c
+  else
+    mem_cmp ap al bp bl
+  end
+
+# Filter slice (ptr, len) into a fresh bytes buffer for `-d` (dict) or `-i` (ignore nonprint).
+io filter_slice (ptr, len, use_d) -> i64
+  out = bytes_new (len + 8)
+  for k 0 len
+    ch = ptr_read_u8 ptr k
+    if use_d != 0
+      if (is_dict_char ch) != 0
+        bytes_push_u8 out ch
+      end
+    else
+      if (is_print_char ch) != 0
+        bytes_push_u8 out ch
+      end
+    end
+  end
+  out
+
+# Compare two slices according to (mode, flags). Does NOT apply reverse flag yet.
+io cmp_slice_mode (ap, al, bp, bl, mode, flags) -> i64
+  if mode != 0 && (flags & 20) != 0
+    # FreeBSD/macOS `sort` applies `-d` / `-i` pre-filtering even with `-n`/`-g`/`-h`/`-M`/`-V`!
+    use_d = flags & 4
+    fa = filter_slice ap al use_d
+    fb = filter_slice bp bl use_d
+    fap = bytes_ptr fa; fal = bytes_len fa
+    fbp = bytes_ptr fb; fbl = bytes_len fb
+    match mode
+      1 => cmp_numeric fap fal fbp fbl
+      2 => cmp_general_numeric fap fal fbp fbl
+      3 => cmp_human fap fal fbp fbl
+      4 => cmp_month fap fal fbp fbl
+      5 => cmp_version fap fal fbp fbl
+      _ => cmp_text fap fal fbp fbl flags
+    end
+  else
+    match mode
+      1 => cmp_numeric ap al bp bl
+      2 => cmp_general_numeric ap al bp bl
+      3 => cmp_human ap al bp bl
+      4 => cmp_month ap al bp bl
+      5 => cmp_version ap al bp bl
+      _ => cmp_text ap al bp bl flags
+    end
+  end
+
+# Compare two lines (idx a vs idx b) using keys ONLY (returns -1, 0, 1).
+# Used for primary ordering, `-u` deduplication, and `-s` / `-cu` checks.
+io cmp_lines_key (cfg:SortCfg, ls:LineStore, a, b) -> i64
+  ap = vec_get ls.offs a; al = vec_get ls.lens a
+  bp = vec_get ls.offs b; bl = vec_get ls.lens b
+  nk = cfg.nkeys
+  if nk == 0
+    fl = cfg.g_flags
+    md = cfg.g_mode
+    sa = ap; sal = al; sb = bp; sbl = bl
+    if (fl & 1) != 0
+      # Global `-b` skips leading blanks on whole line
+      while sal > 0 && (is_blank (ptr_read_u8 sa 0)) != 0
+        sa += 1; sal -= 1
+      end
+      while sbl > 0 && (is_blank (ptr_read_u8 sb 0)) != 0
+        sb += 1; sbl -= 1
+      end
+    end
+    c = cmp_slice_mode sa sal sb sbl md fl
+    if (fl & 32) != 0 then (0 - c) else c end
+  else
+    ka = array i64 2; kb = array i64 2
+    keys:vec = cfg.keys
+    has_sep = cfg.has_sep; sep = cfg.sep
+    g_flags = cfg.g_flags; g_mode = cfg.g_mode
+    for k 0 nk
+      base = k * 6
+      f1 = keys[base]; c1 = keys[base + 1]
+      f2 = keys[base + 2]; c2 = keys[base + 3]
+      kfl = keys[base + 4]; kmd = keys[base + 5]
+      # If key has ANY explicit modifier (bit 64), it overrides all global ordering options;
+      # otherwise it inherits all global ordering options!
+      efl = if (kfl & 64) != 0 then kfl else g_flags end
+      emd = if (kfl & 64) != 0 then kmd else g_mode end
+      extract_key_slice ap al f1 c1 f2 c2 efl has_sep sep ka
+      extract_key_slice bp bl f1 c1 f2 c2 efl has_sep sep kb
+      c = cmp_slice_mode ka[0] ka[1] kb[0] kb[1] emd efl
+      if c != 0
+        return if (efl & 32) != 0 then (0 - c) else c end
+      end
+    end
+    0
+  end
+
+# Full POSIX/macOS line comparison:
+# - Primary key comparison (`cmp_lines_key`).
+# - When equal:
+#   - If `-s` or `-u` is set: preserve original input order (`a < b`) for guaranteed stability!
+#   - Otherwise: whole-line raw `mem_cmp`, reversed if global `-r` is set!
+io cmp_lines_full (cfg:SortCfg, ls:LineStore, a, b) -> i64
+  c = cmp_lines_key cfg ls a b
+  if c != 0
+    c
+  elif cfg.stable != 0 || cfg.uniq != 0
+    if a < b then -1 elif a > b then 1 else 0 end
+  else
+    ap = vec_get ls.offs a; al = vec_get ls.lens a
+    bp = vec_get ls.offs b; bl = vec_get ls.lens b
+    t = mem_cmp ap al bp bl
+    if t != 0
+      if (cfg.g_flags & 32) != 0 then (0 - t) else t end
+    else
+      if a < b then -1 elif a > b then 1 else 0 end
+    end
+  end
