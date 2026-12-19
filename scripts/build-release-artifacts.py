@@ -5,21 +5,24 @@ Zero external Python dependencies (stdlib only); runs identically on macOS, Linu
 
 Capabilities:
   1. Packages the Rust `ultra` compiler (and host-native/C99 `ultrac` when present) alongside
-     `std/*.ultra` into deterministic `.tar.gz` (Unix) or `.zip` (Windows) archives.
+     `std/**/*.ultra` into deterministic, `install.sh`-compatible `.tar.gz` (Unix) or `.zip`
+     (Windows) archives (`ultralang-<os>-<arch>[-<libc>].tar.gz` / `ultralang-windows-x86_64.zip`).
   2. When bootstrapping self-hosted `ultrac` seeds (automatic on macOS arm64, Linux arm64,
      Linux x86_64 when `ultra` or a Stage 1 `ultrac` seed is available):
        - Runs Stage 1 -> Stage 2 -> Stage 3 zero-`cc` native compilation with `PATH=""`,
        - Proves `S2 == S3` bit-for-bit on the host native compiler,
        - Cross-compiles and proves `S2 == S3` bit-for-bit for ALL zero-`cc` seed targets:
-           * `ultrac-macos-arm64`   (Apple Silicon Mach-O, ad-hoc signed, 0 libc symbols)
-           * `ultrac-linux-arm64`   (Linux AArch64 static ELF64, 0 libc symbols)
-           * `ultrac-linux-x86_64`  (Linux x86-64 static ELF64, 0 libc symbols)
-           * `ultrac.wasi.wasm`     (Portable WASI Preview 1 CLI compiler)
+           * `ultrac-macos-arm64`        (Apple Silicon Mach-O, ad-hoc signed, 0 libc symbols)
+           * `ultrac-linux-arm64`        (Linux AArch64 static ELF64, 0 libc symbols)
+           * `ultrac-linux-x86_64`       (Linux x86-64 static ELF64, 0 libc symbols)
+           * `ultrac-windows-x86_64.exe` (Windows x86-64 PE32+ executable, zero-cc)
+           * `ultrac.wasi.wasm`          (Portable WASI Preview 1 CLI compiler)
            * optionally `ultrac-compiler.wasm` (WebAssembly 1.0 library module)
   3. Emits `SHA256SUMS.txt` (standard `sha256sum -c` / `shasum -a 256 -c` format) and
      `manifest.json` (git SHA, version, target, sizes, SHA-256 digests, and `S2 == S3` proof).
   4. Supports `--merge-from <dir...>` to combine per-platform CI artifacts into a unified
-     GitHub Release `SHA256SUMS.txt` and `manifest.json`.
+     GitHub Release `SHA256SUMS.txt` and `manifest.json`, automatically injecting the verified
+     `bin/ultrac` / `bin/ultrac.exe` seed into any platform archive that did not bootstrap locally.
 """
 
 from __future__ import annotations
@@ -51,8 +54,38 @@ CROSS_SEED_TARGETS: list[tuple[str, list[str], bool]] = [
     ("ultrac-macos-arm64", ["build", "--native", "--os", "macos", "--arch", "arm64"], True),
     ("ultrac-linux-arm64", ["build", "--native", "--os", "linux", "--arch", "arm64"], True),
     ("ultrac-linux-x86_64", ["build", "--native", "--os", "linux", "--arch", "x86_64"], True),
+    ("ultrac-windows-x86_64.exe", ["build", "--native", "--os", "windows", "--arch", "x86_64"], True),
     ("ultrac.wasi.wasm", ["build", "--native", "--target", "wasi"], False),
 ]
+
+# Canonical `install.sh` / `install.ps1`-matching archive stems per Rust target triple.
+CANONICAL_ARCHIVE_STEMS: dict[str, str] = {
+    "aarch64-apple-darwin": "ultralang-macos-arm64",
+    "x86_64-unknown-linux-gnu": "ultralang-linux-x86_64-glibc",
+    "x86_64-unknown-linux-musl": "ultralang-linux-x86_64-musl",
+    "aarch64-unknown-linux-gnu": "ultralang-linux-arm64-glibc",
+    "aarch64-unknown-linux-musl": "ultralang-linux-arm64-musl",
+    "x86_64-pc-windows-msvc": "ultralang-windows-x86_64",
+}
+
+# Maps canonical platform archive filenames to (seed_filename, archive_member_relpath).
+ARCHIVE_TO_ULTRAC_SEED: dict[str, tuple[str, str]] = {
+    "ultralang-macos-arm64.tar.gz": ("ultrac-macos-arm64", "bin/ultrac"),
+    "ultralang-linux-x86_64-glibc.tar.gz": ("ultrac-linux-x86_64", "bin/ultrac"),
+    "ultralang-linux-x86_64-musl.tar.gz": ("ultrac-linux-x86_64", "bin/ultrac"),
+    "ultralang-linux-arm64-glibc.tar.gz": ("ultrac-linux-arm64", "bin/ultrac"),
+    "ultralang-linux-arm64-musl.tar.gz": ("ultrac-linux-arm64", "bin/ultrac"),
+    "ultralang-windows-x86_64.zip": ("ultrac-windows-x86_64.exe", "bin/ultrac.exe"),
+}
+
+
+def canonical_archive_stem(target: str) -> str:
+    return CANONICAL_ARCHIVE_STEMS.get(target, f"ultralang-{target}")
+
+
+def canonical_archive_filename(target: str) -> str:
+    ext = "zip" if is_windows_target(target) else "tar.gz"
+    return f"{canonical_archive_stem(target)}.{ext}"
 
 
 def sha256_file(path: Path) -> str:
@@ -218,6 +251,85 @@ def make_reproducible_zip(archive_path: Path, root_dir: str, files: list[tuple[P
             zf.writestr(info, src.read_bytes())
 
 
+def inject_seed_into_tar_gz(archive_path: Path, member_rel: str, seed_path: Path) -> bool:
+    """Deterministically injects `<root>/<member_rel>` into a `.tar.gz` if not already present."""
+    entries: list[tuple[str, bytes, bool]] = []
+    root_dir: str | None = None
+    with tarfile.open(archive_path, mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            fobj = tf.extractfile(member)
+            data = fobj.read() if fobj is not None else b""
+            name = member.name.lstrip("./")
+            if root_dir is None and "/" in name:
+                root_dir = name.split("/", 1)[0]
+            is_exec = bool(member.mode & 0o111)
+            entries.append((name, data, is_exec))
+
+    if root_dir is None:
+        root_dir = archive_path.name.removesuffix(".tar.gz")
+    target_member = f"{root_dir}/{member_rel}"
+    if any(name == target_member for name, _, _ in entries):
+        return False
+
+    entries.append((target_member, seed_path.read_bytes(), True))
+    entries.sort(key=lambda item: item[0])
+
+    tmp_path = archive_path.with_suffix(".tmp.gz")
+    with tmp_path.open("wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0, compresslevel=9) as gz_f:
+            with tarfile.open(fileobj=gz_f, mode="w", format=tarfile.GNU_FORMAT) as tf:
+                for name, data, is_exec in entries:
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(data)
+                    info.mtime = 0
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    info.mode = 0o755 if is_exec else 0o644
+                    tf.addfile(info, io.BytesIO(data))
+    tmp_path.replace(archive_path)
+    return True
+
+
+def inject_seed_into_zip(archive_path: Path, member_rel: str, seed_path: Path) -> bool:
+    """Deterministically injects `<root>/<member_rel>` into a `.zip` if not already present."""
+    entries: list[tuple[str, bytes, bool]] = []
+    root_dir: str | None = None
+    with zipfile.ZipFile(archive_path, mode="r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.lstrip("./")
+            if root_dir is None and "/" in name:
+                root_dir = name.split("/", 1)[0]
+            unix_mode = (info.external_attr >> 16) & 0o777
+            is_exec = bool(unix_mode & 0o111) or name.endswith(".exe")
+            entries.append((name, zf.read(info.filename), is_exec))
+
+    if root_dir is None:
+        root_dir = archive_path.name.removesuffix(".zip")
+    target_member = f"{root_dir}/{member_rel}"
+    if any(name == target_member for name, _, _ in entries):
+        return False
+
+    entries.append((target_member, seed_path.read_bytes(), True))
+    entries.sort(key=lambda item: item[0])
+
+    tmp_path = archive_path.with_suffix(".tmp.zip")
+    with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for name, data, is_exec in entries:
+            info = zipfile.ZipInfo(filename=name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            unix_mode = 0o100755 if is_exec else 0o100644
+            info.external_attr = unix_mode << 16
+            zf.writestr(info, data)
+    tmp_path.replace(archive_path)
+    return True
+
+
 def bootstrap_and_verify_cross_seeds(
     *,
     ultra_bin: Path | None,
@@ -341,7 +453,7 @@ def bootstrap_and_verify_cross_seeds(
                 {
                     "filename": out_name,
                     "kind": "ultrac-seed",
-                    "target": out_name.removeprefix("ultrac-").removesuffix(".wasm"),
+                    "target": out_name.removeprefix("ultrac-").removesuffix(".wasm").removesuffix(".exe"),
                     "size_bytes": len(b3),
                     "sha256": sha3,
                     "s2_eq_s3": True,
@@ -436,7 +548,7 @@ def package_platform_archive(
 ) -> dict[str, Any]:
     win = is_windows_target(target)
     ext = "zip" if win else "tar.gz"
-    root_dir = f"ultralang-{version}-{target}"
+    root_dir = canonical_archive_stem(target)
     archive_name = f"{root_dir}.{ext}"
     archive_path = out_dir / archive_name
 
@@ -562,6 +674,31 @@ def merge_release_dirs(merge_dirs: list[Path], out_dir: Path, version: str, git:
             entry["sha256"] = digest
             entry.setdefault("kind", "artifact")
             merged_artifacts[child.name] = entry
+
+    # Ensure every canonical platform archive includes its matching S2==S3 verified `bin/ultrac[.exe]`.
+    for archive_name, (seed_name, member_rel) in ARCHIVE_TO_ULTRAC_SEED.items():
+        if archive_name not in merged_artifacts or seed_name not in merged_artifacts:
+            continue
+        archive_path = out_dir / archive_name
+        seed_path = out_dir / seed_name
+        if archive_name.endswith(".zip"):
+            injected = inject_seed_into_zip(archive_path, member_rel, seed_path)
+        else:
+            injected = inject_seed_into_tar_gz(archive_path, member_rel, seed_path)
+        if injected:
+            new_size = archive_path.stat().st_size
+            new_sha = sha256_file(archive_path)
+            entry = merged_artifacts[archive_name]
+            entry["size_bytes"] = new_size
+            entry["sha256"] = new_sha
+            contents = list(entry.get("contents", []))
+            if member_rel not in contents:
+                contents.insert(1 if contents else 0, member_rel)
+                entry["contents"] = contents
+            print(
+                f"  [merge]     injected {seed_name} -> {archive_name}:{member_rel} "
+                f"({new_size:,} B, sha256={new_sha[:16]}...)"
+            )
 
     combined_proof: dict[str, Any] = {
         "verified": bool(proofs),
@@ -734,8 +871,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.seeds_only:
         do_bootstrap = True
 
-    archive_ext = "zip" if is_windows_target(target) else "tar.gz"
-    planned_archive = None if args.seeds_only else f"ultralang-{version}-{target}.{archive_ext}"
+    planned_archive = None if args.seeds_only else canonical_archive_filename(target)
     planned_seeds = [name for name, _, _ in CROSS_SEED_TARGETS] if do_bootstrap else []
     if do_bootstrap and args.include_wasm:
         planned_seeds.append("ultrac-compiler.wasm")

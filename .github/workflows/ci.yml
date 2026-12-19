@@ -27,19 +27,45 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             clippy: true
+            musl: false
             exe_ext: ""
+            cargo_target_arg: ""
+            bin_dir: "target/release"
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             clippy: true
+            musl: false
             exe_ext: ""
+            cargo_target_arg: ""
+            bin_dir: "target/release"
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            clippy: true
+            musl: true
+            exe_ext: ""
+            cargo_target_arg: "--target x86_64-unknown-linux-musl"
+            bin_dir: "target/x86_64-unknown-linux-musl/release"
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             clippy: true
+            musl: false
             exe_ext: ""
+            cargo_target_arg: ""
+            bin_dir: "target/release"
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            clippy: true
+            musl: true
+            exe_ext: ""
+            cargo_target_arg: "--target aarch64-unknown-linux-musl"
+            bin_dir: "target/aarch64-unknown-linux-musl/release"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             clippy: false
+            musl: false
             exe_ext: ".exe"
+            cargo_target_arg: ""
+            bin_dir: "target/release"
 
     steps:
       - name: Checkout
@@ -48,28 +74,56 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: ${{ matrix.musl && matrix.target || '' }}
           components: ${{ matrix.clippy && 'clippy' || '' }}
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Install Bun (for WASM/WASI E2E tests)
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && !matrix.musl
         uses: oven-sh/setup-bun@v2
 
       - name: Install Linux system libraries (zlib)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !matrix.musl
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends zlib1g-dev
 
+      - name: Install Linux musl toolchain (static musl build)
+        if: matrix.musl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Clippy (-D warnings)
-        if: matrix.clippy
+        if: matrix.clippy && !matrix.musl
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy (-D warnings, static musl)
+        if: matrix.clippy && matrix.musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo clippy --workspace --target ${{ matrix.target }} -- -D warnings
+
       - name: Cargo test (workspace)
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && !matrix.musl
         run: cargo test --workspace
+
+      - name: Cargo test (static musl IR + checker)
+        if: matrix.musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo test -p ultra-ir -p ultra-check --target ${{ matrix.target }}
 
       - name: Cargo test (Windows native JIT + checker + IR + runtime)
         if: runner.os == 'Windows'
@@ -78,13 +132,29 @@ jobs:
           cargo test -p ultra-jit --lib tests::jits_
 
       - name: Build release `ultra` binary
+        if: ${{ !matrix.musl }}
         run: cargo build --release -p ultra-cli
+
+      - name: Build static musl release `ultra` binary
+        if: matrix.musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release -p ultra-cli --target "${{ matrix.target }}"
+          BIN="${{ matrix.bin_dir }}/ultra"
+          file "$BIN"
+          file "$BIN" | grep -qi "statically linked"
 
       - name: Check `std/` and `examples/` with `ultra check`
         shell: bash
         run: |
           set -euo pipefail
-          ULTRA="./target/release/ultra${EXE_EXT}"
+          ULTRA="./${BIN_DIR}/ultra${EXE_EXT}"
           for f in std/*.ultra; do
             "$ULTRA" check "$f"
           done
@@ -94,14 +164,16 @@ jobs:
             fi
           done
         env:
+          BIN_DIR: ${{ matrix.bin_dir }}
           EXE_EXT: ${{ matrix.exe_ext }}
 
       - name: Run `ultra test std/`
         shell: bash
         run: |
           set -euo pipefail
-          "./target/release/ultra${EXE_EXT}" test std/
+          "./${BIN_DIR}/ultra${EXE_EXT}" test std/
         env:
+          BIN_DIR: ${{ matrix.bin_dir }}
           EXE_EXT: ${{ matrix.exe_ext }}
 
       - name: Package `ultra` artifact + SHA256SUMS
@@ -115,18 +187,17 @@ jobs:
           "$PYTHON_BIN" scripts/build-release-artifacts.py \
             --no-bootstrap-seeds \
             --target "${{ matrix.target }}" \
-            --ultra-bin "target/release/ultra${EXE_EXT}" \
+            --ultra-bin "${BIN_DIR}/ultra${EXE_EXT}" \
             --out-dir "dist-${{ matrix.target }}"
         env:
+          BIN_DIR: ${{ matrix.bin_dir }}
           EXE_EXT: ${{ matrix.exe_ext }}
 
       - name: Upload `ultra-${{ matrix.target }}` artifact
         uses: actions/upload-artifact@v4
         with:
           name: ultra-${{ matrix.target }}
-          path: |
-            target/release/ultra${{ matrix.exe_ext }}
-            dist-${{ matrix.target }}/*
+          path: dist-${{ matrix.target }}/*
           retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
           if-no-files-found: error
 
@@ -155,6 +226,8 @@ jobs:
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: bootstrap-${{ matrix.target }}
 
       - name: Install Linux system libraries (zlib)
         if: runner.os == 'Linux'
@@ -165,7 +238,7 @@ jobs:
       - name: Build Stage 0 host `ultra`
         run: cargo build --release -p ultra-cli
 
-      - name: Stage 1 -> Stage 2 -> Stage 3 bootstrap & 5-target S2==S3 verification
+      - name: Stage 1 -> Stage 2 -> Stage 3 bootstrap & 6-artifact S2==S3 verification
         run: |
           set -euo pipefail
           python3 scripts/build-release-artifacts.py \
@@ -175,7 +248,7 @@ jobs:
             --ultra-bin target/release/ultra \
             --out-dir dist-seeds
 
-      - name: Verify SHA256SUMS.txt
+      - name: Verify SHA256SUMS.txt & PE32+ / WASI seed headers
         run: |
           set -euo pipefail
           cd dist-seeds
@@ -184,6 +257,14 @@ jobs:
           else
             shasum -a 256 -c SHA256SUMS.txt
           fi
+          python3 -c '
+          from pathlib import Path
+          pe = Path("ultrac-windows-x86_64.exe").read_bytes()
+          assert pe[:2] == b"MZ", "ultrac-windows-x86_64.exe missing MZ header"
+          pe_off = int.from_bytes(pe[0x3C:0x40], "little")
+          assert pe[pe_off:pe_off+4] == b"PE\x00\x00", "ultrac-windows-x86_64.exe missing PE signature"
+          print(f"Verified PE32+ header in ultrac-windows-x86_64.exe ({len(pe):,} B)")
+          '
 
       - name: Run `ultrac test --native std` (macOS ARM64 zero-cc, PATH="")
         if: matrix.native_test
@@ -265,4 +346,85 @@ jobs:
           name: ultrac-bootstrap-seeds-verified
           path: seeds-verified/*
           retention-days: 90
+          if-no-files-found: error
+
+  release-bundle-verify:
+    name: Verify Unified `install.sh` Release Bundle + SHA256SUMS
+    runs-on: ubuntu-latest
+    needs: [rust-matrix, bootstrap-cross-os-parity]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ultra-*
+          path: parts
+
+      - name: Download verified cross-OS bootstrap seeds
+        uses: actions/download-artifact@v4
+        with:
+          name: ultrac-bootstrap-seeds-verified
+          path: parts/seeds
+
+      - name: Merge unified release bundle & verify `install.sh` / `install.ps1` contract
+        run: |
+          set -euo pipefail
+          python3 scripts/build-release-artifacts.py \
+            --merge-from parts/* \
+            --out-dir release-bundle
+          (cd release-bundle && sha256sum -c SHA256SUMS.txt)
+          ls -lh release-bundle
+          cat release-bundle/SHA256SUMS.txt
+          python3 - <<'PY'
+          import tarfile, zipfile
+          from pathlib import Path
+
+          bundle = Path("release-bundle")
+          expected_files = [
+              "ultralang-macos-arm64.tar.gz",
+              "ultralang-linux-x86_64-glibc.tar.gz",
+              "ultralang-linux-x86_64-musl.tar.gz",
+              "ultralang-linux-arm64-glibc.tar.gz",
+              "ultralang-linux-arm64-musl.tar.gz",
+              "ultralang-windows-x86_64.zip",
+              "ultrac-macos-arm64",
+              "ultrac-linux-arm64",
+              "ultrac-linux-x86_64",
+              "ultrac-windows-x86_64.exe",
+              "ultrac.wasi.wasm",
+              "ultrac-compiler.wasm",
+              "SHA256SUMS.txt",
+              "manifest.json",
+          ]
+          for name in expected_files:
+              p = bundle / name
+              assert p.is_file() and p.stat().st_size > 0, f"missing or empty: {name}"
+
+          for tar_name in [
+              "ultralang-macos-arm64.tar.gz",
+              "ultralang-linux-x86_64-glibc.tar.gz",
+              "ultralang-linux-x86_64-musl.tar.gz",
+              "ultralang-linux-arm64-glibc.tar.gz",
+              "ultralang-linux-arm64-musl.tar.gz",
+          ]:
+              with tarfile.open(bundle / tar_name, "r:gz") as tf:
+                  names = tf.getnames()
+              assert any(n.endswith("/bin/ultra") for n in names), f"{tar_name} missing bin/ultra"
+              assert any(n.endswith("/bin/ultrac") for n in names), f"{tar_name} missing bin/ultrac"
+
+          with zipfile.ZipFile(bundle / "ultralang-windows-x86_64.zip", "r") as zf:
+              znames = zf.namelist()
+          assert any(n.endswith("/bin/ultra.exe") for n in znames), "windows zip missing bin/ultra.exe"
+          assert any(n.endswith("/bin/ultrac.exe") for n in znames), "windows zip missing bin/ultrac.exe"
+          print("ALL 14 unified release bundle assets & inner binaries verified!")
+          PY
+
+      - name: Upload unified CI release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultralang-release-bundle
+          path: release-bundle/*
+          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
           if-no-files-found: error

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v0.64.0)"
+        description: "Release version tag (e.g. v0.65.0)"
         required: true
         type: string
       prerelease:
@@ -32,19 +32,39 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+            musl: false
             exe_ext: ""
+            bin_dir: "target/release"
             bootstrap_seeds: true
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            musl: false
             exe_ext: ""
+            bin_dir: "target/release"
             bootstrap_seeds: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            musl: true
+            exe_ext: ""
+            bin_dir: "target/x86_64-unknown-linux-musl/release"
+            bootstrap_seeds: false
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            musl: false
             exe_ext: ""
+            bin_dir: "target/release"
             bootstrap_seeds: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            musl: true
+            exe_ext: ""
+            bin_dir: "target/aarch64-unknown-linux-musl/release"
+            bootstrap_seeds: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            musl: false
             exe_ext: ".exe"
+            bin_dir: "target/release"
             bootstrap_seeds: false
 
     steps:
@@ -65,25 +85,52 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.musl && matrix.target || '' }}
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
 
       - name: Install Linux system libraries (zlib)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !matrix.musl
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends zlib1g-dev
 
+      - name: Install Linux musl toolchain (static musl build)
+        if: matrix.musl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Build release `ultra` binary
+        if: ${{ !matrix.musl }}
         run: cargo build --release -p ultra-cli
+
+      - name: Build static musl release `ultra` binary
+        if: matrix.musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release -p ultra-cli --target "${{ matrix.target }}"
+          BIN="${{ matrix.bin_dir }}/ultra"
+          file "$BIN"
+          file "$BIN" | grep -qi "statically linked"
 
       - name: Verify `ultra test std/`
         shell: bash
         run: |
           set -euo pipefail
-          "./target/release/ultra${EXE_EXT}" test std/
+          "./${BIN_DIR}/ultra${EXE_EXT}" test std/
         env:
+          BIN_DIR: ${{ matrix.bin_dir }}
           EXE_EXT: ${{ matrix.exe_ext }}
 
       - name: Package platform archive + verified S2==S3 cross-target seeds
@@ -103,10 +150,11 @@ jobs:
           "$PYTHON_BIN" scripts/build-release-artifacts.py \
             --version "${{ steps.meta.outputs.version }}" \
             --target "${{ matrix.target }}" \
-            --ultra-bin "target/release/ultra${EXE_EXT}" \
+            --ultra-bin "${BIN_DIR}/ultra${EXE_EXT}" \
             --out-dir "dist" \
             "${EXTRA_ARGS[@]}"
         env:
+          BIN_DIR: ${{ matrix.bin_dir }}
           EXE_EXT: ${{ matrix.exe_ext }}
 
       - name: Verify local SHA256SUMS.txt
@@ -163,6 +211,41 @@ jobs:
           (cd release-dist && sha256sum -c SHA256SUMS.txt)
           ls -lh release-dist
           cat release-dist/SHA256SUMS.txt
+          python3 - <<'PY'
+          import tarfile, zipfile
+          from pathlib import Path
+
+          dist = Path("release-dist")
+          expected = [
+              "ultralang-macos-arm64.tar.gz",
+              "ultralang-linux-x86_64-glibc.tar.gz",
+              "ultralang-linux-x86_64-musl.tar.gz",
+              "ultralang-linux-arm64-glibc.tar.gz",
+              "ultralang-linux-arm64-musl.tar.gz",
+              "ultralang-windows-x86_64.zip",
+              "ultrac-macos-arm64",
+              "ultrac-linux-arm64",
+              "ultrac-linux-x86_64",
+              "ultrac-windows-x86_64.exe",
+              "ultrac.wasi.wasm",
+              "ultrac-compiler.wasm",
+              "SHA256SUMS.txt",
+              "manifest.json",
+          ]
+          for name in expected:
+              p = dist / name
+              assert p.is_file() and p.stat().st_size > 0, f"missing release asset: {name}"
+          for tar_name in expected[:5]:
+              with tarfile.open(dist / tar_name, "r:gz") as tf:
+                  names = tf.getnames()
+              assert any(n.endswith("/bin/ultra") for n in names), f"{tar_name} missing bin/ultra"
+              assert any(n.endswith("/bin/ultrac") for n in names), f"{tar_name} missing bin/ultrac"
+          with zipfile.ZipFile(dist / "ultralang-windows-x86_64.zip", "r") as zf:
+              znames = zf.namelist()
+          assert any(n.endswith("/bin/ultra.exe") for n in znames), "windows zip missing bin/ultra.exe"
+          assert any(n.endswith("/bin/ultrac.exe") for n in znames), "windows zip missing bin/ultrac.exe"
+          print("Verified all 14 release assets for install.sh / install.ps1!")
+          PY
 
       - name: Upload combined release archive bundle (CI backup)
         uses: actions/upload-artifact@v4
@@ -183,16 +266,29 @@ jobs:
           body: |
             Reproducible, SHA-256-verified UltraLang compiler release (`${{ steps.meta.outputs.version }}`).
 
+            ### Quick Install
+            ```sh
+            # macOS (Apple Silicon) & Linux (x86_64 / arm64, glibc & musl)
+            curl -fsSL https://ultra.leostera.dev/install.sh | sh
+            ```
+            ```powershell
+            # Windows (x86_64)
+            irm https://ultra.leostera.dev/install.ps1 | iex
+            ```
+
             ### Included Artifacts
-            - **Platform bundles (`ultra` + host `ultrac` + `std/`)**:
-              - `ultralang-${{ steps.meta.outputs.version }}-aarch64-apple-darwin.tar.gz` (macOS Apple Silicon)
-              - `ultralang-${{ steps.meta.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz` (Linux x86-64)
-              - `ultralang-${{ steps.meta.outputs.version }}-aarch64-unknown-linux-gnu.tar.gz` (Linux ARM64)
-              - `ultralang-${{ steps.meta.outputs.version }}-x86_64-pc-windows-msvc.zip` (Windows x86-64)
+            - **Platform bundles (`bin/ultra` + `bin/ultrac` + `std/`)**:
+              - `ultralang-macos-arm64.tar.gz` (macOS Apple Silicon — `aarch64-apple-darwin`)
+              - `ultralang-linux-x86_64-glibc.tar.gz` (Linux x86-64 glibc — `x86_64-unknown-linux-gnu`)
+              - `ultralang-linux-x86_64-musl.tar.gz` (Linux x86-64 static musl — `x86_64-unknown-linux-musl`)
+              - `ultralang-linux-arm64-glibc.tar.gz` (Linux ARM64 glibc — `aarch64-unknown-linux-gnu`)
+              - `ultralang-linux-arm64-musl.tar.gz` (Linux ARM64 static musl — `aarch64-unknown-linux-musl`)
+              - `ultralang-windows-x86_64.zip` (Windows x86-64 — `x86_64-pc-windows-msvc`)
             - **Zero-`cc` Self-Hosted Bootstrap Seed Binaries (`S2 == S3` bit-for-bit verified across macOS & Linux hosts)**:
               - `ultrac-macos-arm64` (Apple Silicon Mach-O, ad-hoc signed, 0 libc symbols)
               - `ultrac-linux-arm64` (Linux AArch64 static ELF64, 0 libc symbols)
               - `ultrac-linux-x86_64` (Linux x86-64 static ELF64, 0 libc symbols)
+              - `ultrac-windows-x86_64.exe` (Windows x86-64 PE32+ executable, zero-`cc`)
               - `ultrac.wasi.wasm` (Portable WASI Preview 1 CLI compiler)
               - `ultrac-compiler.wasm` (WebAssembly 1.0 library module)
             - **Verification Metadata**:

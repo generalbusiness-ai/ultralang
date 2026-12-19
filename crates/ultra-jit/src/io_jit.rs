@@ -770,7 +770,7 @@ pub extern "C" fn ultra_mem_sha256(ptr: i64, len: i64) -> i64 {
     alloc_bytes_handle(out, false)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 #[repr(C)]
 struct ZStream {
     next_in: *const u8,
@@ -789,24 +789,24 @@ struct ZStream {
     reserved: libc::c_ulong,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 const Z_OK: libc::c_int = 0;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 const Z_STREAM_END: libc::c_int = 1;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 const Z_BUF_ERROR: libc::c_int = -5;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 const Z_NO_FLUSH: libc::c_int = 0;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 const Z_FINISH: libc::c_int = 4;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 const Z_DEFLATED: libc::c_int = 8;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 const Z_DEFAULT_STRATEGY: libc::c_int = 0;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 const Z_DEFAULT_COMPRESSION: libc::c_int = -1;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 #[allow(unsafe_code)]
 #[link(name = "z")]
 unsafe extern "C" {
@@ -837,7 +837,7 @@ unsafe extern "C" {
 
 /// Native intrinsic: portable compression (mode & 0xF: 0=raw DEFLATE, 1=zlib, 2=gzip;
 /// (mode >> 4) & 0xF: level 0=default, 1..=9), returning a frame-reclaimed `bytes` handle or `0`.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_compress(ptr: i64, len: i64, mode: i64) -> i64 {
     if len < 0 || (len > 0 && ptr == 0) || (mode & !0xFF) != 0 {
@@ -931,14 +931,14 @@ pub extern "C" fn ultra_mem_compress(ptr: i64, len: i64, mode: i64) -> i64 {
     alloc_bytes_handle(out, false)
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_env = "musl"))]
 pub extern "C" fn ultra_mem_compress(_ptr: i64, _len: i64, _mode: i64) -> i64 {
     0
 }
 
 /// Native intrinsic: portable decompression (mode & 0xF: 0=raw DEFLATE, 1=zlib, 2=gzip),
 /// returning a frame-reclaimed `bytes` handle or `0` on corrupt/truncated input.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_env = "musl")))]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_decompress(ptr: i64, len: i64, mode: i64) -> i64 {
     if ptr == 0 || len <= 0 || (mode & !0xFF) != 0 {
@@ -1030,7 +1030,7 @@ pub extern "C" fn ultra_mem_decompress(ptr: i64, len: i64, mode: i64) -> i64 {
     alloc_bytes_handle(out, false)
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_env = "musl"))]
 pub extern "C" fn ultra_mem_decompress(_ptr: i64, _len: i64, _mode: i64) -> i64 {
     0
 }
@@ -1080,14 +1080,14 @@ const INDEX_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 #[repr(C)]
 struct PosixRegexBuf([u64; 16]);
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_env = "musl"))]
 #[repr(C)]
 struct PosixRegMatch {
-    rm_so: i64,
-    rm_eo: i64,
+    rm_so: isize,
+    rm_eo: isize,
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_env = "musl")))]
 #[repr(C)]
 struct PosixRegMatch {
     rm_so: i32,
@@ -3046,7 +3046,7 @@ fn re_exec_span(re_h: i64, ptr: i64, len: i64) -> Option<(i64, i64)> {
                     const REG_STARTEND: libc::c_int = 4;
                     let mut pm = PosixRegMatch {
                         rm_so: 0,
-                        rm_eo: slice.len() as i64,
+                        rm_eo: slice.len() as isize,
                     };
                     let rc = unsafe {
                         regexec(
@@ -3058,7 +3058,7 @@ fn re_exec_span(re_h: i64, ptr: i64, len: i64) -> Option<(i64, i64)> {
                         )
                     };
                     if rc == 0 {
-                        Some((pm.rm_so, pm.rm_eo))
+                        Some((pm.rm_so as i64, pm.rm_eo as i64))
                     } else {
                         None
                     }
@@ -3079,7 +3079,7 @@ fn re_exec_span(re_h: i64, ptr: i64, len: i64) -> Option<(i64, i64)> {
                         )
                     };
                     if rc == 0 {
-                        Some((i64::from(pm.rm_so), i64::from(pm.rm_eo)))
+                        Some((pm.rm_so as i64, pm.rm_eo as i64))
                     } else {
                         None
                     }
