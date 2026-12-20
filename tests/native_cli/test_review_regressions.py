@@ -24,9 +24,9 @@ def main():
         output = harness.output / name
         argv = [sys.executable, "-B", str(repo / "tests/native_cli" / script),
                 "--seed", str(harness.seed), "--output-dir", str(output), *map(str, extra)]
-        result = subprocess.run(argv, cwd=repo, env={"PATH": ""}, capture_output=True, timeout=600)
+        result = subprocess.run(argv, cwd=repo, capture_output=True, timeout=600)
         with (harness.output / "orchestration.jsonl").open("a") as stream:
-            stream.write(json.dumps({"role": "trusted Python orchestration only; native builds execute in child sandbox",
+            stream.write(json.dumps({"role": "trusted Python/git orchestration inherits host environment; native builds execute in child deny-exec sandbox with empty PATH",
                                      "argv": argv, "returncode": result.returncode,
                                      "stdout": result.stdout.decode(errors="backslashreplace"),
                                      "stderr": result.stderr.decode(errors="backslashreplace")}) + "\n")
