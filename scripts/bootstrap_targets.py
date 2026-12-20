@@ -250,13 +250,14 @@ def parse_macho(data: bytes) -> ParsedTarget:
                     "<QQ5I", section + 32, "section fields")
                 require(align <= 63 and vmaddr <= addr <= vmaddr + vmsize and length <= vmaddr + vmsize - addr,
                         "Mach-O: section outside virtual segment")
-                if flags & 0xFF not in (1, 0xC, 0x12):
+                file_backed = flags & 0xFF not in (1, 0xC, 0x12)
+                if file_backed:
                     r.span(filepos, length, "section data")
                     require(fileoff <= filepos <= fileoff + filesize and length <= fileoff + filesize - filepos,
                             "Mach-O: section outside file segment")
                 if nreloc:
                     r.table(reloc, nreloc, 8, "section relocations")
-                if data[section:section + 16].split(b"\0")[0] == b"__text":
+                if file_backed and data[section:section + 16].split(b"\0")[0] == b"__text":
                     require(length > 0, "Mach-O: empty text section")
                     text_regions.append((filepos, filepos + length))
         elif command == 0x80000028:
@@ -288,8 +289,10 @@ def parse_macho(data: bytes) -> ParsedTarget:
         r.regions.extend(command_reader.regions)
         offset += size
     require(offset == 32 + cmdbytes, "Mach-O: load command size/count mismatch")
-    require(macos and entry is not None and any(start <= entry < end for start, end in text_regions),
-            "Mach-O: missing macOS executable text entry")
+    require(macos and entry is not None, "Mach-O: missing macOS executable entry")
+    r.span(entry, 1, "entry code byte")
+    require(any(start <= entry < end for start, end in text_regions),
+            "Mach-O: entry outside validated file-backed text")
     require(signature is not None, "Mach-O: missing inline code signature")
     for symoff, count, stroff, strsize in symbols:
         for index in range(count):

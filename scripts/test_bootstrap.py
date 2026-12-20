@@ -50,6 +50,38 @@ def fixture_macho(machine: int) -> bytes:
     return bytes(out)
 
 
+def macho_entry_regressions() -> list[dict]:
+    expected = next(t for t in target_formats.EXPECTED_TARGETS if t.filename == "ultrac-macos-arm64")
+    original = fixture_macho(0x0100000C)
+    cases = []
+    for zero_fill_type in (1, 0xC, 0x12):
+        for offset in (512, len(original) + 4096):
+            payload = bytearray(original)
+            struct.pack_into("<I", payload, 104 + 64, 0x80000400 | zero_fill_type)
+            struct.pack_into("<I", payload, 104 + 48, offset)
+            struct.pack_into("<Q", payload, 256 + 8, offset)
+            try:
+                target_formats.parse_target(bytes(payload), expected)
+            except target_formats.TargetFormatError as error:
+                cases.append({"kind": "reject-zero-fill-entry", "zero_fill_type": zero_fill_type,
+                              "entry_offset": offset, "file_bytes": len(payload), "diagnostic": str(error)})
+            else:
+                raise AssertionError(f"zero-fill __text qualified as executable entry: {zero_fill_type}/{offset}")
+        # Preserve an ordinary file-backed entry while adding a non-entry zero-fill
+        # section in a disjoint RW data segment. Zero-fill is not globally forbidden.
+        payload = bytearray(original)
+        base = 0x100000000 + 8192
+        command = (struct.pack("<II16s4Q4I", 0x19, 152, b"__DATA", base, 4096, 0, 0, 3, 3, 1, 0)
+                   + struct.pack("<16s16sQQ8I", b"__bss", b"__DATA", base, 16,
+                                 0, 4, 0, 0, zero_fill_type, 0, 0, 0))
+        payload[344:496] = command
+        struct.pack_into("<II", payload, 16, 7, 464)
+        target_formats.parse_target(bytes(payload), expected)
+        cases.append({"kind": "accept-nonentry-zero-fill", "zero_fill_type": zero_fill_type,
+                      "entry_offset": 512, "file_bytes": len(payload)})
+    return cases
+
+
 def fixture_fat() -> bytes:
     x64, arm = fixture_macho(0x01000007), fixture_macho(0x0100000C)
     first = 64
@@ -491,6 +523,11 @@ class BootstrapContracts(unittest.TestCase):
                 with self.subTest(target=expected.filename, cut=cut):
                     with self.assertRaises(target_formats.TargetFormatError):
                         target_formats.parse_target(payload[:cut], expected)
+
+    def test_macho_entry_is_file_backed_and_nonentry_zero_fill_remains_legal(self):
+        cases = macho_entry_regressions()
+        self.assertEqual(sum(case["kind"] == "reject-zero-fill-entry" for case in cases), 6)
+        self.assertEqual(sum(case["kind"] == "accept-nonentry-zero-fill" for case in cases), 3)
 
     def test_declared_native_table_counts_offsets_and_imports_fail_closed(self):
         fixtures = target_fixtures()
