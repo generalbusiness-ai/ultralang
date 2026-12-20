@@ -164,6 +164,18 @@ and duplicate members, refuses existing prefixes, and preserves full library sou
 The gate compiles/runs/tests/checks an import-using fixture from the installed prefix,
 outside the checkout, with explicit installed library resolution.
 
+A second installed-only phase installs the same verified local archive into a temporary
+prefix outside the checkout (even when build output was inside it). Its inherited policy
+**denies all checkout reads**, and an actual installed-compiler check of the existing
+checkout must fail before regeneration begins. The installed compiler pulls its own source
+capsule, requires byte-identical capsule digest to the source-built compiler's capsule,
+rebuilds an identical executable and runs it, then emits all ten targets using only the
+installed toolchain/libraries and recovered source. Every target's exact filename/digest
+must match the original same-source/options output; no stripping, normalization, copied
+prebuilt replacement, or convergence retry is allowed. Raw JSON distinguishes this policy
+phase, retains commands/outputs and regenerated files, and does not label foreign targets
+executed merely because structure/digest checks passed.
+
 ### Explicit Stable CLI Parity Matrix
 
 The implemented Rust behavior below is read from `crates/ultra-cli/src/main.rs`

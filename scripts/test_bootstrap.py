@@ -347,6 +347,31 @@ class BootstrapContracts(unittest.TestCase):
         self.assertNotIn('(subpath "/usr/bin")', policy)
         self.assertNotIn('(subpath "/tmp")', policy)
 
+    def test_installed_regeneration_compares_exact_target_names_and_digests(self):
+        expected = [{"filename": "target-a", "sha256": "a" * 64}, {"filename": "target-b", "sha256": "b" * 64}]
+        boot.require_target_identity(list(reversed(expected)), expected)
+        for actual in (expected[:-1], [{"filename": "target-a", "sha256": "0" * 64}, expected[1]],
+                       [expected[0], {"filename": "wrong-name", "sha256": "b" * 64}]):
+            with self.assertRaisesRegex(RuntimeError, "regenerated targets differ"):
+                boot.require_target_identity(actual, expected)
+
+    @unittest.skipUnless(boot.platform.system() == "Darwin", "requires actual macOS file-read denial")
+    def test_installed_profile_really_denies_original_checkout_reads(self):
+        checkout = self.root / "original checkout"
+        checkout.mkdir()
+        secret = checkout / "source.ultra"
+        secret.write_text("checkout source is present\n")
+        policy = self.root / "installed-only.sb"
+        boot.write_policy(policy, self.root / "unused seed", self.root, self.root, unreadable_roots=(checkout,))
+        self.assertIn('(deny file-read* (subpath ', policy.read_text())
+        sandbox = boot.Sandbox(policy, phase="installed-only-no-checkout")
+        proc, _ = sandbox.run(["/bin/sh", "-c", 'if read value < "$1"; then exit 99; fi; printf "checkout denied\\n"',
+                               "fixture", str(secret)], label="read-denial-probe")
+        self.assertEqual(proc.stdout, b"checkout denied\n")
+        self.assertTrue(secret.is_file())
+        self.assertEqual(secret.read_text(), "checkout source is present\n")
+        self.assertEqual(sandbox.calls[0]["profile"], "installed-only-no-checkout")
+
     def test_archive_install_integrity_and_traversal_are_checked_before_writes(self):
         archive = self.root / "candidate.tar.gz"
         with tarfile.open(archive, "w:gz") as tf:

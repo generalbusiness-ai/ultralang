@@ -118,10 +118,11 @@ class CommandFailure(RuntimeError):
 
 class Sandbox:
     """Every compiler and descendant inherits deny-by-default exec + no networking."""
-    def __init__(self, policy: Path):
+    def __init__(self, policy: Path, *, phase: str = "mandatory-no-toolchain"):
         if platform.system() != "Darwin" or not Path("/usr/bin/sandbox-exec").is_file():
             raise RuntimeError("bootstrap proof requires macOS sandbox-exec; no PATH-only fallback")
         self.policy = policy.resolve()
+        self.phase = phase
         self.calls = []
 
     def run(self, argv, *, cwd=None, env=None, label=""):
@@ -129,7 +130,7 @@ class Sandbox:
         start = time.monotonic()
         result = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(self.policy), *argv],
                                 cwd=cwd, env={"PATH": "", "_": argv[0]}, capture_output=True, timeout=180)
-        self.calls.append({"argv": argv, "label": label, "profile": "mandatory-no-toolchain",
+        self.calls.append({"argv": argv, "label": label, "profile": self.phase,
                            "environment": {"PATH": "", "_": argv[0]}, "returncode": result.returncode,
                            "stdout": result.stdout.decode("utf-8", "replace"),
                            "stderr": result.stderr.decode("utf-8", "replace")})
@@ -138,7 +139,8 @@ class Sandbox:
         return result, time.monotonic() - start
 
 
-def write_policy(path: Path, seed: Path, output: Path, stages: Path) -> None:
+def write_policy(path: Path, seed: Path, output: Path, stages: Path, *,
+                 unreadable_roots: tuple[Path, ...] = ()) -> None:
     # JSON string encoding is also a valid quoted Seatbelt string; never shell-evaluate paths.
     # macOS /bin/sh dispatches to /bin/bash via exec; both are needed for proc_exec.
     literals = [seed.resolve(), Path("/bin/sh").resolve(), Path("/bin/bash").resolve(),
@@ -154,7 +156,9 @@ def write_policy(path: Path, seed: Path, output: Path, stages: Path) -> None:
     unavailable = ' '.join(f'(literal {json.dumps(p)})' for p in ABSENT_CAPABILITIES)
     path.write_text('(version 1)\n(allow default)\n(deny network*)\n(deny process-exec)\n'
                     + '(allow process-exec ' + ' '.join(rules) + ')\n'
-                    + '(deny file-read-metadata ' + unavailable + ')\n')
+                    + '(deny file-read-metadata ' + unavailable + ')\n'
+                    + ''.join(f'(deny file-read* (subpath {json.dumps(str(root.resolve()))}))\n'
+                              for root in unreadable_roots))
 
 
 def prove_isolation(sandbox: Sandbox) -> dict:
@@ -370,6 +374,73 @@ def package_candidate(helpers, compiler: Path, fixture: Path, source: Path, out:
                      "commands": ["ultrac"], "not_stable_ultra_parity": True}
 
 
+def require_target_identity(actual: list[dict], expected: list[dict]) -> None:
+    if {entry["filename"]: entry["sha256"] for entry in actual} != {
+            entry["filename"]: entry["sha256"] for entry in expected}:
+        raise RuntimeError("installed-only regenerated targets differ from source-built targets")
+
+
+def verify_installed_regeneration(archive: Path, expected_sha: str, source: Path, out: Path,
+                                  expected_targets: list[dict], expected_source_sha256: str, audit: dict) -> None:
+    """Regenerate the compiler/seeds after making the checkout kernel-inaccessible."""
+    retained = out / "installed-regeneration"
+    retained.mkdir()
+    # Always install outside the checkout, even if --out was a directory inside it.
+    with tempfile.TemporaryDirectory(prefix="ultra-installed-only-") as td:
+        work = Path(td).resolve()
+        prefix = work / "prefix with spaces"
+        compiler = install_archive(archive, expected_sha, prefix)
+        policy = work / "installed-only.sb"
+        write_policy(policy, compiler, work, work, unreadable_roots=(source,))
+        sandbox = Sandbox(policy, phase="installed-only-no-checkout")
+        recovered = work / "compiler.ultra"
+        regenerated = work / "regenerated-ultrac"
+        target_dir = work / "targets"
+        target_dir.mkdir()
+        audit.update({"success": False, "policy": policy.read_text(), "checkout": str(source),
+                      "requires_source_checkout": False})
+        try:
+            # Calibrate actual denied access with the installed compiler, not PATH or
+            # a false assertion that running from another directory hides the checkout.
+            try:
+                sandbox.run([compiler, "check", source / "examples/ultrac", "--lib-dir", prefix / "lib"],
+                            cwd=prefix, label="checkout-source-read-must-fail")
+            except CommandFailure as error:
+                if error.returncode != 1:
+                    raise RuntimeError("checkout denial probe failed for an unexpected reason") from error
+            else:
+                raise RuntimeError("installed compiler could still load the denied checkout")
+            audit["checkout_read_denied"] = True
+            sandbox.run([compiler, "pull", compiler, "-o", recovered], cwd=prefix, label="installed-source-recovery")
+            audit["source_capsule_sha256"] = digest(recovered)
+            if digest(recovered) != expected_source_sha256:
+                raise RuntimeError("installed source capsule differs from source-built compiler capsule")
+            sandbox.run([compiler, "build", "--native", "--target", "macos-arm64", recovered,
+                         "--lib-dir", prefix / "lib", "-o", regenerated], cwd=prefix, label="installed-self-rebuild")
+            if digest(regenerated) != digest(compiler):
+                raise RuntimeError("installed-only self-rebuild differs from installed compiler")
+            proc, _ = sandbox.run([regenerated, "spec"], cwd=prefix, label="installed-rebuilt-compiler-execution")
+            if b"Agent Spec" not in proc.stdout:
+                raise RuntimeError("installed-only rebuilt compiler failed to print its spec")
+            sandbox.run([regenerated, "build", "--native", "--target", "all", recovered,
+                         "--lib-dir", prefix / "lib", "-o", target_dir / "ultrac"],
+                        cwd=prefix, label="installed-all-target-seed-regeneration")
+            targets = validate_targets(target_dir)
+            require_target_identity(targets, expected_targets)
+            audit.update({"success": True, "source_capsule_sha256": digest(recovered),
+                          "compiler_sha256": digest(regenerated), "targets": targets})
+        finally:
+            audit["calls"] = sandbox.calls
+            for artifact in (recovered, regenerated):
+                if artifact.is_file():
+                    shutil.copyfile(artifact, retained / artifact.name)
+            for artifact in target_dir.iterdir():
+                if artifact.is_file():
+                    shutil.copyfile(artifact, retained / artifact.name)
+            audit["retained_files"] = [{"path": str(p), "sha256": digest(p), "size_bytes": p.stat().st_size}
+                                       for p in sorted(retained.iterdir())]
+
+
 def build(args) -> None:
     target = host_target()
     seed_pin = read_seed(args.manifest, target)
@@ -473,6 +544,10 @@ def build(args) -> None:
             check_fixture(sandbox, installed, out / "installed/share/smoke.ultra", out / "installed/lib",
                           out / "installed/smoke", out / "installed")
             report["gates"].append("local-archive-install-smoke")
+            report["installed_seed_regeneration"] = {}
+            verify_installed_regeneration(archive, digest(archive), source, out, report["targets"],
+                                          report["stage_source_capsules"]["S3"], report["installed_seed_regeneration"])
+            report["gates"].append("installed-only-compiler-and-seed-regeneration")
             if source_inventory(source) != inputs:
                 raise RuntimeError("compiler source changed during candidate validation")
             report["success"] = True
