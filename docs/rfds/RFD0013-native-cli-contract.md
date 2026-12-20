@@ -287,6 +287,18 @@ No missing feature is approved for removal by authorizing this first slice.
 
 ### Validation and provenance
 
+`tests/native_cli/test_review_regressions.py` is the final stage-lineage gate. It
+source-builds the declared CLI S1/S2/S3 chain and compiler S1/S2/S3/capsule chain,
+then runs every source-preservation, imported-model, conflicting-module-path,
+and launch-status regression on the actual **S2 and S3** CLI bytes. Resolver
+probes use the actual S3 CLI/compiler. Each result and provenance names the tested
+stage and digest, with executable cross-checks against its producer proof.
+Copying those already-proved bytes into a child sandbox is an explicit test input,
+not another source-build proof. No prebuilt bridge replaces a recorded build.
+Standalone safety suites without `--candidate` explicitly report `seed-built-S1`;
+they are not proof about the post-bridge final candidate. Earlier raw S1 safety
+runs remain preserved and must not be relabeled as S2/S3 coverage.
+
 Run on macOS ARM64 with a verified pinned seed and new output directories:
 
 ```sh

@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 
 from native_harness import NativeHarness, sha256
 
@@ -11,10 +12,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--candidate")
+    parser.add_argument("--candidate-stage")
     args = parser.parse_args()
+    if args.candidate and not args.candidate_stage:
+        parser.error("--candidate requires an explicit --candidate-stage")
+    candidate_stage = args.candidate_stage if args.candidate else "seed-built-S1"
     repo = Path(__file__).resolve().parents[3]
     harness = NativeHarness(args.seed, args.output_dir, repo)
-    candidate = harness.build(repo / "examples/ultra", harness.output / "ultra-native", "build-native-cli")
+    candidate = harness.output / "ultra-native"
+    if args.candidate:
+        shutil.copyfile(Path(args.candidate).resolve(strict=True), candidate)
+        candidate.chmod(0o755)
+    else:
+        harness.build(repo / "examples/ultra", candidate, "build-native-cli")
+    harness.record_artifact("native_cli", candidate, candidate_stage, args.candidate)
     source = harness.output / "real-program-127.ultra"
     source.write_text("io main ()\n  exit 127\nend\n")
     legitimate = harness.run([candidate, "run", source], "legitimate-program-exit-127")
@@ -26,7 +38,7 @@ def main():
     assert (failed.returncode, failed.stdout, failed.stderr) == (127, b"", b""), failed
     allowed = harness.run([candidate, "run", source], "generated-exec-allowed-control")
     assert (allowed.returncode, allowed.stdout, allowed.stderr) == (0, b"PROGRAM EXECUTED\n", b""), allowed
-    summary = {"passed": True, "candidate_sha256": sha256(candidate),
+    summary = {"passed": True, "candidate_sha256": sha256(candidate), "candidate_stage": candidate_stage,
                "legitimate_program_status": legitimate.returncode, "failed_exec_status": failed.returncode,
                "failed_exec_is_distinguishable": False, "production_cutover_allowed": False,
                "required_boundary": "Runtime launch result with exec-error reporting independent of child exit status"}

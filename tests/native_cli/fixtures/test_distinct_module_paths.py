@@ -26,6 +26,7 @@ def main():
     candidate = harness.output / "ultra-native-tested"
     shutil.copyfile(Path(args.candidate).resolve(strict=True), candidate)
     candidate.chmod(0o755)
+    harness.record_artifact("native_cli", candidate, args.candidate_stage, args.candidate)
     if args.expect_vulnerable:
         assert sha256(candidate) == REVIEWED_S2
     observations = []

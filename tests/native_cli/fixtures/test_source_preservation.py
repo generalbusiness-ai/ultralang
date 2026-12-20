@@ -21,8 +21,12 @@ def main():
     parser.add_argument("--seed", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--candidate")
+    parser.add_argument("--candidate-stage")
     parser.add_argument("--expect-vulnerable", action="store_true")
     args = parser.parse_args()
+    if args.candidate and not args.candidate_stage:
+        parser.error("--candidate requires an explicit --candidate-stage")
+    candidate_stage = args.candidate_stage if args.candidate else "seed-built-S1"
     repo = Path(__file__).resolve().parents[3]
     harness = NativeHarness(args.seed, args.output_dir, repo)
     candidate = harness.output / "ultra-native-tested"
@@ -31,6 +35,7 @@ def main():
         candidate.chmod(0o755)
     else:
         harness.build(repo / "examples/ultra", candidate, "build-native-cli")
+    harness.record_artifact("native_cli", candidate, candidate_stage, args.candidate)
     if args.expect_vulnerable:
         assert sha256(candidate) == REVIEWED_CANDIDATE_SHA256, "vulnerability reproduction requires the reviewed immutable artifact"
     names = ["relative-to-absolute", "absolute-to-relative", "directory-child-source",
@@ -82,7 +87,7 @@ def main():
             assert result.stdout == b"", result.stdout
             assert result.stderr == b"ultra-native: build destination already exists\n", result.stderr
     summary = {"passed": True, "mode": "reviewed-checkpoint-vulnerability-reproduction" if args.expect_vulnerable else "source-preservation-regression",
-               "candidate_sha256": sha256(candidate), "cases": observations,
+               "candidate_sha256": sha256(candidate), "candidate_stage": candidate_stage, "cases": observations,
                "exclusive_creation_or_hostile_filesystem_race_safety_claimed": False}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))

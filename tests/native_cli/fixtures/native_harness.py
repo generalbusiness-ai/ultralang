@@ -56,6 +56,16 @@ class NativeHarness:
                     digest.update(path.read_bytes())
         return digest.hexdigest()
 
+    def record_artifact(self, role, path, stage, source=None):
+        artifact = {"path": str(Path(path).resolve(strict=True)),
+                    "sha256": sha256(path), "stage": stage}
+        if source is not None:
+            artifact["external_test_input"] = str(Path(source).resolve(strict=True))
+            assert artifact["sha256"] == sha256(source)
+            artifact["source_build_proof_claimed_by_copy"] = False
+        self.provenance.setdefault("artifacts", {})[role] = artifact
+        (self.output / "provenance.json").write_text(json.dumps(self.provenance, indent=2) + "\n")
+
     def policy(self, allow_run_executables=True):
         # Canonical paths matter: macOS resolves /tmp to /private/tmp before matching.
         literal = json.dumps(str(self.seed))

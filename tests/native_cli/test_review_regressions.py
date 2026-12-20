@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Source-build S2/S3 once, then test those exact bytes with explicit stage lineage."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from fixtures.native_harness import NativeHarness, sha256
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", required=True)
+    parser.add_argument("--rust-reference", required=True)
+    parser.add_argument("--output-dir", required=True)
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[2]
+    harness = NativeHarness(args.seed, args.output_dir, repo)
+    assert harness.provenance["source_status"] == "", "final review proof requires a clean committed source tree"
+    suites = []
+
+    def run(script, name, extra=()):
+        output = harness.output / name
+        argv = [sys.executable, "-B", str(repo / "tests/native_cli" / script),
+                "--seed", str(harness.seed), "--output-dir", str(output), *map(str, extra)]
+        result = subprocess.run(argv, cwd=repo, env={"PATH": ""}, capture_output=True, timeout=600)
+        with (harness.output / "orchestration.jsonl").open("a") as stream:
+            stream.write(json.dumps({"role": "trusted Python orchestration only; native builds execute in child sandbox",
+                                     "argv": argv, "returncode": result.returncode,
+                                     "stdout": result.stdout.decode(errors="backslashreplace"),
+                                     "stderr": result.stderr.decode(errors="backslashreplace")}) + "\n")
+        assert result.returncode == 0, (name, result.stdout, result.stderr)
+        data = json.loads((output / "result.json").read_text())
+        provenance = json.loads((output / "provenance.json").read_text())
+        assert data["passed"] and provenance["source_status"] == "", (name, data, provenance)
+        assert provenance["sources_sha256"] == harness.provenance["sources_sha256"], name
+        assert provenance["source_revision"] == harness.provenance["source_revision"], name
+        suites.append({"suite": name, "result": str(output / "result.json"), "artifacts": provenance["artifacts"]})
+        return data, provenance
+
+    commands, command_proof = run(Path("test_contract.py"), "commands")
+    assert commands["selfbuilt_current_source_S2_equals_S3"]
+    candidates = {stage: Path(command_proof["artifacts"][role]["path"])
+                  for stage, role in (("postbridge-S2", "native_cli"), ("postbridge-S3", "native_cli_next"))}
+    expected_sha = commands["candidate_sha256"]
+    assert all(sha256(path) == expected_sha for path in candidates.values())
+    loader, loader_proof = run(Path("fixtures/test_loader.py"), "loader")
+    assert loader["S2_sha256"] == loader["S3_sha256"] == loader["source_capsule_rebuild_sha256"]
+    compiler = Path(loader_proof["artifacts"]["compiler_S3"]["path"])
+    assert sha256(compiler) == loader["S3_sha256"]
+    for stage, candidate in candidates.items():
+        for script, label in (("test_source_preservation.py", "sources"),
+                              ("test_imported_models.py", "coverage"),
+                              ("test_launch_status.py", "launch"),
+                              ("test_distinct_module_paths.py", "distinct-paths")):
+            data, provenance = run(Path("fixtures") / script, label + "-" + stage,
+                                   ["--candidate", candidate, "--candidate-stage", stage])
+            assert data["candidate_sha256"] == expected_sha and data["candidate_stage"] == stage
+            assert provenance["artifacts"]["native_cli"]["sha256"] == expected_sha
+            assert provenance["artifacts"]["native_cli"]["stage"] == stage
+    ambiguity, _ = run(Path("fixtures/test_ambiguity.py"), "ambiguity-postbridge-S3",
+                       ["--candidate", candidates["postbridge-S3"], "--candidate-stage", "postbridge-S3",
+                        "--compiler", compiler, "--compiler-stage", "postbridge-S3",
+                        "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
+    assert ambiguity["native_cli_sha256"] == expected_sha
+    assert ambiguity["native_compiler_sha256"] == loader["S3_sha256"]
+    assert harness.source_digest() == harness.provenance["sources_sha256"]
+    summary = {"passed": True, "source_revision": harness.provenance["source_revision"],
+               "sources_sha256": harness.provenance["sources_sha256"], "candidate_sha256": expected_sha,
+               "candidate_stages_tested_by_safety_suites": list(candidates), "suites": suites,
+               "compiler_S2_equals_S3_and_capsule": True, "cli_S2_equals_S3": True,
+               "historical_seed_product_equality_required": False, "arbitrary_convergence_loop_used": False,
+               "production_cutover_allowed": False}
+    (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps({k: v for k, v in summary.items() if k != "suites"}))
+
+
+if __name__ == "__main__":
+    main()

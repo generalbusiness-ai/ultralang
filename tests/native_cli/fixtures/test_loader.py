@@ -48,6 +48,10 @@ def main():
     stage3 = harness.build(repo / "examples/ultrac", harness.output / "ultrac-S3", "current-source-S3", stage2)
     assert sha256(stage2) == sha256(stage3), "current-source S2 == S3 fixed point failed"
     immediate_fixed_point = sha256(bridge) == sha256(stage2)
+    harness.record_artifact("historical_main_compiler", before, "old-seed-product")
+    harness.record_artifact("compiler_bridge", bridge, "seed-built-S1")
+    harness.record_artifact("compiler_S2", stage2, "postbridge-S2")
+    harness.record_artifact("compiler_S3", stage3, "postbridge-S3")
     fixtures = Path(__file__).resolve().parent
     probes = [
         ("relative-file", fixtures / "relative/main.ultra"),
@@ -64,7 +68,7 @@ def main():
         for command in ("format", "hash", "check"):
             extra = ["--lib-dir", repo / "lib"]
             left = harness.run([before, command, source, *extra], f"before-{label}-{command}")
-            right = harness.run([bridge, command, source, *extra], f"after-{label}-{command}")
+            right = harness.run([stage3, command, source, *extra], f"after-{label}-{command}")
             if label == "native-ambiguity-priority-not-Rust-parity":
                 assert left.returncode == 0, left.stderr
                 expected = (f"ultrac: ambiguous module `./foo`: both `{fixtures}/ambiguous/foo.ultra` "
@@ -81,6 +85,8 @@ def main():
     quine = harness.build(pulled, harness.output / "ultrac-quine", "build-pulled-source", stage3)
     assert sha256(quine) == sha256(stage3), "source capsule rebuild changed artifact"
     summary = {"passed": True, "unchanged_loader_differential_probes": count,
+               "current_differential_probe_stage": "postbridge-S3",
+               "historical_baseline_probe_stage": "old-seed-product",
                "approved_ambiguity_rejections": ambiguity_rejections,
                "historical_mechanical_extraction_ref": extraction_ref,
                "bridge_policy": "exactly one explicit S0(old seed) -> S1(current-source bridge); require S1 -> S2 -> S3 with S2 == S3",

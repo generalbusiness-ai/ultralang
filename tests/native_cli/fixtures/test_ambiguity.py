@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import shutil
 
 from native_harness import NativeHarness, sha256
 
@@ -53,7 +54,17 @@ def main():
     parser.add_argument("--seed", required=True)
     parser.add_argument("--rust-reference", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--candidate")
+    parser.add_argument("--candidate-stage")
+    parser.add_argument("--compiler")
+    parser.add_argument("--compiler-stage")
     args = parser.parse_args()
+    if args.candidate and not args.candidate_stage:
+        parser.error("--candidate requires --candidate-stage")
+    if args.compiler and not args.compiler_stage:
+        parser.error("--compiler requires --compiler-stage")
+    candidate_stage = args.candidate_stage if args.candidate else "seed-built-S1"
+    compiler_stage = args.compiler_stage if args.compiler else "seed-built-S1"
     repo = Path(__file__).resolve().parents[3]
     harness = NativeHarness(args.seed, args.output_dir, repo)
     reference = Path(args.rust_reference).resolve(strict=True)
@@ -67,8 +78,19 @@ def main():
                   "spec_header": version.stdout.splitlines()[0].decode(),
                   "source_attestation": "Existing binary used only as observable oracle; no clean-source rebuild claimed."}
     (harness.output / "rust-reference-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
-    compiler = harness.build(repo / "examples/ultrac", harness.output / "ultrac-current", "build-current-ultrac")
-    candidate = harness.build(repo / "examples/ultra", harness.output / "ultra-native", "build-native-cli")
+    compiler = harness.output / "ultrac-current"
+    candidate = harness.output / "ultra-native"
+    for external, destination, source, label in (
+        (args.compiler, compiler, repo / "examples/ultrac", "build-current-ultrac"),
+        (args.candidate, candidate, repo / "examples/ultra", "build-native-cli"),
+    ):
+        if external:
+            shutil.copyfile(Path(external).resolve(strict=True), destination)
+            destination.chmod(0o755)
+        else:
+            harness.build(source, destination, label)
+    harness.record_artifact("native_cli", candidate, candidate_stage, args.candidate)
+    harness.record_artifact("compiler", compiler, compiler_stage, args.compiler)
     cases = json.loads(Path(__file__).with_name("resolver_cases.json").read_text())["cases"]
     rejected = 0
     accepted = 0
@@ -136,6 +158,7 @@ def main():
                "native_extension_cases_without_Rust_syntax_parity": unsupported_reference_syntax,
                "rust_reference_sha256": reference_hash,
                "native_cli_sha256": sha256(candidate), "native_compiler_sha256": sha256(compiler),
+               "candidate_stage": candidate_stage, "compiler_stage": compiler_stage,
                "reference_is_native_backend": False, "production_cutover_allowed": False}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))

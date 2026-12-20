@@ -17,8 +17,12 @@ def main():
     parser.add_argument("--seed", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--candidate")
+    parser.add_argument("--candidate-stage")
     parser.add_argument("--expect-vulnerable", action="store_true")
     args = parser.parse_args()
+    if args.candidate and not args.candidate_stage:
+        parser.error("--candidate requires an explicit --candidate-stage")
+    candidate_stage = args.candidate_stage if args.candidate else "seed-built-S1"
     repo = Path(__file__).resolve().parents[3]
     harness = NativeHarness(args.seed, args.output_dir, repo)
     candidate = harness.output / "ultra-native-tested"
@@ -27,6 +31,7 @@ def main():
         candidate.chmod(0o755)
     else:
         harness.build(repo / "examples/ultra", candidate, "build-native-cli")
+    harness.record_artifact("native_cli", candidate, candidate_stage, args.candidate)
     if args.expect_vulnerable:
         assert sha256(candidate) == REVIEWED_CANDIDATE_SHA256
     direct = harness.output / "direct.ultra"
@@ -98,7 +103,7 @@ def main():
     core.write_text("use std/math\nio main ()\n  return 0\nend\n")
     result = harness.run([candidate, "check", core, "--lib-dir", repo / "lib"], "model-free-core-unchanged", cwd=harness.output)
     assert (result.returncode, result.stdout, result.stderr) == (0, b"EXPERIMENTAL compiler:accepted jit:not-run states:0 exhaustive:true\n", b""), result
-    summary = {"passed": True, "candidate_sha256": sha256(candidate), "observations": observations,
+    summary = {"passed": True, "candidate_sha256": sha256(candidate), "candidate_stage": candidate_stage, "observations": observations,
                "mode": "reviewed-checkpoint-false-proof-reproduction" if args.expect_vulnerable else "fail-closed-model-coverage-regression",
                "trusted_core_origin_inferred_from_package_name": False,
                "complete_library_model_checking_claimed": False}

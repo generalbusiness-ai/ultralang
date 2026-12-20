@@ -55,6 +55,9 @@ def main():
     result = harness.run([candidate, "build", repo / "examples/ultra", "--lib-dir", repo / "lib", "-o", next_candidate], "native-cli-builds-itself-S3")
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), result
     assert sha256(candidate) == sha256(next_candidate), "native CLI current-source S2 == S3 failed"
+    harness.record_artifact("native_cli_bridge", bridge, "seed-built-S1")
+    harness.record_artifact("native_cli", candidate, "postbridge-S2")
+    harness.record_artifact("native_cli_next", next_candidate, "postbridge-S3")
     paths = {"source": str(source), "fixtures": str(fixtures), "lib": str(repo / "lib"),
              "out": str(harness.output / "out with spaces's $;"),
              "missing": str(harness.output / "not present.ultra")}
@@ -111,6 +114,7 @@ def main():
                "command_contract_cases_total": len(contract["cases"]), "failures": failures,
                "literal_argv_ascii_bytes": 127, "literal_argv_random_cases": 64, "literal_argv_random_seed": 1313,
                "candidate": str(candidate), "candidate_sha256": sha256(candidate),
+               "candidate_stage": "postbridge-S2", "next_candidate_stage": "postbridge-S3",
                "pinned_seed_bridge_candidate_sha256": sha256(bridge),
                "selfbuilt_current_source_S2_equals_S3": sha256(candidate) == sha256(next_candidate),
                "contract_sha256": sha256(contract_path), "production_cutover_allowed": False}
