@@ -5121,10 +5121,8 @@ end
 
 #[test]
 fn v074_zero_cc_syscall_tcp_http_server_e2e() {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::io::Write;
     use std::process::Stdio;
-    use std::time::Duration;
 
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -5374,9 +5372,16 @@ end
         );
     }
 
-    // 5. LIVE macOS ARM64 TCP/HTTP/1.1 proof: zero-cc UltraLang server + zero-cc client + Rust TcpStream!
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    // 5. LIVE host TCP/HTTP/1.1 proof: zero-cc UltraLang server + zero-cc client + Rust TcpStream!
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    ))]
     {
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
         let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = probe.local_addr().unwrap().port();
         drop(probe);
