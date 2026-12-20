@@ -36,14 +36,14 @@ UltraLang compiles itself and your software with **0 Rust, 0 C, 0 `cc`, 0 `ld`, 
 - **Apple:** Signed **macOS ARM64** Mach-O, signed **macOS x86-64** Mach-O, and **macOS Universal Fat Mach-O** (`0xCAFEBABE`, live `arch -arm64` & `arch -x86_64`)
 - **Linux:** Static **Linux ARM64**, **Linux x86-64**, and **Linux RISC-V 64** (`RV64IM+D` ELF64)
 - **Windows:** **Windows x86-64** PE32+ and **Windows ARM64** PE32+
-- **Web & Sandbox:** **WebAssembly 1.0** (`.wasm` — **`2,667 B`** total with embedded source capsule, compiled in **`4.2 ms`**) and **WASI Preview 1** (`.wasi.wasm`)
+- **Web & Sandbox:** **WebAssembly 1.0** (`.wasm` — **`88 B`** stripped `fib` beating Rust `98 B` & Clang `108 B`; **`1,573 B`** stripped / **`2,584 B`** +UPUL kernel beating `rustc -z` `2,333 B`) and **WASI Preview 1** (`.wasi.wasm`)
 - **Self-Replicating Source Capsules (`pull`):** Every binary embeds a BLAKE3-verified `UPUL` source capsule. Recover exact source from any running process or binary (`1-bit` tampering is rejected immediately) and rebuild to the **exact bit-for-bit identical SHA-256** — even cross-compiling a signed Apple Silicon binary from inside a live Linux RISC-V container or WASI runtime.
 
 ### 4. Ultra-OTP Supervision Trees, Typed `protocol`s & Time-Travel Chaos
 *Erlang/OTP fault tolerance meets FoundationDB chaos testing — in ~2.2 MiB of RAM.*
 
 - **Token-Efficient Typed Actor Protocols ([RFD0007](docs/rfds/RFD0007-typed-actor-protocols.md)):** Compile-time-checked `protocol`s, zero-cost nominal `Ref<P>` handles, exhaustive `pmatch` / `pmatch_env` envelope destructuring, and additive-only live hot-swap wire safety — erasing completely to `i64` PIDs with zero heap allocation.
-- **Full Ultra-OTP Supervision:** Cooperative stackless fibers, links, monitors, named `ActorRegistry` auto-cleanup, `Supervisor` / `DynamicSupervisor`, and direct-syscall `kqueue` / `epoll` reactors — powering `ultrakv_otp` (**`75.9k PUT/s`** in **`2.20 MiB` RSS**, **`0.936 ms`** live kill-and-recover with **`0` dropped writes**) and `ultrahttp_actors` (**`72.6k–78.7k req/s`** in **`2.27–2.56 MiB` RSS**, **#1** memory efficiency at **`28.3k–34.7k req/s/MiB`**).
+- **Full Ultra-OTP Supervision:** Cooperative stackless fibers, links, monitors, named `ActorRegistry` auto-cleanup, `Supervisor` / `DynamicSupervisor`, and direct-syscall `kqueue` / `epoll` reactors — powering `ultrakv_otp` (**`92,753 GET/s` · `90,419 PUT/s`** at `p=1`, **`740,714 GET/s` · `631,345 PUT/s`** at `p=16`, **`0.000 B/req`** 500k soak, **`0.936 ms`** live kill-and-recover with **`0` dropped writes**) and `ultrahttp_actors` (**`97,292 req/s`** `p=1` / **`764,121 req/s`** `p=16` on 1 core — beating BOTH C `kqueue` and Rust Hyper with **`0.000 B/req`** 500k soak).
 - **Deterministic Simulation Testing (`lib/std/dst` & `lib/fiber/dst`):** Seeded virtual clocks, fault-injecting networks, crash/torn-write disks, bit-for-bit replay from a single seed, and automatic delta-shrinking (`24 → 2` steps).
 
 ### 5. `UltraTrace` ([RFD0009](docs/rfds/RFD0009-ultratrace-usdt-and-flight-recorder.md)): Zero-SIP, Zero-Overhead Observability
@@ -61,20 +61,20 @@ UltraLang compiles itself and your software with **0 Rust, 0 C, 0 `cc`, 0 `ld`, 
 
 ---
 
-## `v0.83.0` Headline Benchmarks
+## Audited Mac Studio Benchmarks (`c84c86e`)
 
-Verified on Apple M4 Pro & Mac Studio across `v0.81 → v0.83.0`. See **[`docs/benchmarks/v083.md`](docs/benchmarks/v083.md)** for the full dossier — including honest engineering gaps (single-core `ultragrep` vs multi-core `rg`, file-slurp RSS vs streaming stdin, LLVM scalar ceiling on `fib(38)`, single-core `kqueue` scaling, and the tiny `+1.34 B/req` 500k soak residual).
+Independently audited on Mac Studio across **`122` gated cells**, **`5,898,240` timed + `7.5M` soak replies**, **`0` errors**, **`S2 == S3`**, and **`nm -u` empty**. See **[`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md)** (and baseline [`docs/benchmarks/v083.md`](docs/benchmarks/v083.md)) for the full scorecard — including honest engineering gaps (`ultragzip -6` S3 `+23.9%` archive size / `+5.7%` time vs Apple `gzip`, `sum_primes(1M)` vs Go, single-core `ultragrep` on huge trees vs multi-threaded `rg`, single-worker `kqueue` vs multi-worker scaling, and LLM zero-pretraining spec-context overhead).
 
-| Benchmark | `v0.83.0` Result | Context |
+| Benchmark | Audited `c84c86e` Result | Standing |
 | --- | --- | --- |
-| **5-Task `o200k_base` BPE Tokens** | **`1,717` tokens** (`-35.4%`) | **#1 overall** — beats Python (`1,731`), TS (`1,792`), Go (`1,968`), Rust (`3,774`), C (`4,146`) |
+| **WASM Bundle Size (`--strip` / `+UPUL`)** | **`88 B`** `fib` (`250 B` +UPUL) · **`118 B`** `collatz` · **`333 B`** `mandelbrot` (`6.76 ms`) · **`1,573 B`** kernel | **Beats Rust (`98 B`), Clang (`108 B`) & `rustc -z` (`2,333 B`)**; `13.1×` faster compile than Clang (`88.5 ms`) |
+| **Scalar Compute (Zero-`cc` `ultrac`)** | **`126.5 ms`** `fib(38)` (`17` ARM64 insns) · `68.2 ms` `sum_primes(1M)` | **Beats BOTH `clang -O3` (`126.7 ms`) & `rustc -O` (`129.4 ms`)**; Go leads `sum_primes` (`58.7 ms`) |
+| **`ultrahttp_actors` (1w, `c=64`, `0` errors)** | **`97,292 req/s`** (`p=1`) · **`764,121 req/s`** (`p=16`) · **`0.000 B/req`** 500k soak | **Beats C `kqueue` (`92,871` / `310,465`) & Rust Hyper (`90,075` / `266,128`)** — `2.46×` C & `2.87×` Rust at `p=16` |
+| **`ultrakv_otp` (3-Node OTP Quorum KV)** | **`92,753 GET/s` · `90,419 PUT/s`** (`p=1`) · **`740,714` / `631,345`** (`p=16`) | **`0.000 B/req`** 500k soak · **`0.936 ms`** live kill-and-recover · **`0` dropped writes** |
+| **100 MiB Zero-`cc` S3 Streaming CLIs** | **`ultragrep` `23.43 ms` / `1.70 MiB`** · **`ultrashasum` `61.79 ms` / `1.56 MiB`** · **`ultrawc` `76.6 ms` / `1.41 MiB`** | **Beats `ripgrep` (`29.20 ms` / `5.16 MiB`), `openssl` (`72.71 ms`), & Apple `wc` (`295.2 ms` / `2.47 MiB`)**; `ultragzip -6` AOT `299.18 ms` (`1.20×` Apple `gzip`) |
+| **5-Task `o200k_base` BPE Tokens** | **`1,717` tokens** (`-35.4%`) | **#1 of 8 languages** — fewer than Python (`1,731`), TS (`1,792`), Go (`1,968`), Rust (`3,774`), C (`4,146`) |
 | **10-Target Cross-Compile (`--target all`)** | **`15.96–16.5 ms`** | All 10/10 OS/arch binaries in one shot under `env -i PATH=""` |
-| **WASM Bundle & Compile Latency** | **`2,667 B`** (`1,659 B` WASM + `1,008 B` `UPUL`) in **`4.2 ms`** | **`2.89×` smaller** via helper DCE; **`31×–2,710×` faster** than clang/rustc/Zig/Emscripten |
-| **10 Drop-In POSIX CLIs (`2,273/2,273`)** | **Beats system tools on 8/10 primary workloads** | `ultraawk` `8–17×`, `ultrawc` `9.3×`, `ultrased` `8.9×`, `ultradiff` `2.3–7.6×`, `ultrashasum` `4.4×` (`1.02×` `openssl`), `ultrafind` `3.2×`, `ultrajq` `2.0×`, `ultragrep` alt **`51.6×`** |
-| **Zero-`cc` `ultrac_s3` Native Kernels** | **Heapsort `42.2×–64.5×`**, NEON **`65.5 GiB/s`**, HW SHA-256 **`1,145 MiB/s`** | Zero-`cc` `ultrasort` beats `/usr/bin/sort -n`; `zlib` inflate **`405 MiB/s` (`3.68×`)**; streaming stdin RSS **`1.66 MiB` (`60×` lower)** |
-| **`ultrahttp_actors` (HTTP/1.1)** | **`72.6k–78.7k req/s`** in **`2.27–2.56 MiB` RSS** | **`28.3k–34.7k req/s/MiB`** — **#1 overall**, beating Rust (`19.7k`) & C (`14.9k`) |
-| **`ultrakv_otp` (3-Node OTP Quorum KV)** | **`75.9k PUT/s`** in **`2.20 MiB` RSS** | **`0.936 ms`** live kill-and-recover, **`0` dropped writes**; beats 12-core Go/Bun/Node/Elixir/Python |
-| **`lib/storage` BLAKE3-64 WAL** | **`1.115M PUT/s`** | **`1.97×` faster** than batched SQLite WAL (`ext:0`) |
+| **`lib/storage` BLAKE3-64 WAL** | **`1.115M PUT/s`** · **`6.33M GET/s`** | **`1.97×` faster** than batched SQLite WAL (`ext:0`, pure UltraLang) |
 
 ---
 
@@ -98,5 +98,5 @@ Point any coding agent at this repo with one sentence:
 > **"Read `.agents/AGENTS.md` and run `ultra spec`."**
 
 - **For your AI agents:** [`.agents/AGENTS.md`](.agents/AGENTS.md) — complete technical manual, CLI/toolchain reference, module system, stdlib catalog, soundness boundaries, and release ledger.
-- **For benchmarks & honest gaps:** [`docs/benchmarks/v083.md`](docs/benchmarks/v083.md) — full `v0.83.0` benchmark dossier.
+- **For benchmarks & honest gaps:** [`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md) — full audited Mac Studio `c84c86e` scorecard (and baseline [`docs/benchmarks/v083.md`](docs/benchmarks/v083.md)).
 - **For humans exploring interactively:** [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) — interactive Canvas demo & live WASM playground.
