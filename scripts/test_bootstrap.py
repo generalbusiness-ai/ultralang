@@ -281,6 +281,36 @@ class BootstrapContracts(unittest.TestCase):
             hashes.append(boot.digest(archive))
         self.assertEqual(hashes[0], hashes[1])
 
+    @unittest.skipUnless(boot.platform.system() == "Darwin", "requires macOS inherited execution sandbox")
+    def test_runner_forwards_both_failure_streams_and_exit_status_byte_faithfully(self):
+        policy = self.root / "policy with spaces.sb"
+        boot.write_policy(policy, self.root / "unused seed", self.root, self.root)
+        argument = "sp ace 'quote $() ; Unicode λ"
+        script = r'''printf 'stdout\000\377:%s\n' "$1"; printf 'stderr\000\376:%s\n' "$1" >&2; exit 7'''
+        result = subprocess.run([sys.executable, "-B", str(boot.ROOT / "scripts/bootstrap.py"),
+                                 "/bin/sh", "-c", script, "fixture", argument],
+                                env=dict(os.environ, ULTRA_BOOTSTRAP_POLICY=str(policy)),
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"stdout\x00\xff:" + argument.encode() + b"\n")
+        self.assertEqual(result.stderr, b"stderr\x00\xfe:" + argument.encode() + b"\n")
+
+    @unittest.skipUnless(boot.platform.system() == "Darwin" and Path("/usr/bin/cc").is_file(),
+                         "requires installed absolute-path tool to calibrate denial")
+    def test_failing_runner_keeps_descendant_tool_denial_and_unmodified_streams(self):
+        policy = self.root / "denial policy.sb"
+        boot.write_policy(policy, self.root / "unused seed", self.root, self.root)
+        script = ('/usr/bin/cc --version >/dev/null 2>&1; r=$?; '
+                  'if [ "$r" != 126 ] && [ "$r" != 127 ]; then exit 99; fi; '
+                  'printf "tool denied:%s\\n" "$1"; printf "checker failure\\n" >&2; exit 7')
+        result = subprocess.run([sys.executable, "-B", str(boot.ROOT / "scripts/bootstrap.py"),
+                                 "/bin/sh", "-c", script, "fixture", "argument with spaces"],
+                                env=dict(os.environ, ULTRA_BOOTSTRAP_POLICY=str(policy)),
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"tool denied:argument with spaces\n")
+        self.assertEqual(result.stderr, b"checker failure\n")
+
     def test_selfhost_runner_forwarding_spaces_next_stage_and_failure(self):
         # This fake compiler exercises routing, not compiler correctness. Real proof is
         # --integration. Gate 4 MUST execute its emitted compiler through the runner.

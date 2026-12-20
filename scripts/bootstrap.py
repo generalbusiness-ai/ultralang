@@ -108,6 +108,7 @@ def verify_seed(path: Path, seed: Seed) -> Path:
 
 class CommandFailure(RuntimeError):
     def __init__(self, argv, label, result):
+        self.result = result
         self.returncode = result.returncode if result.returncode >= 0 else 128 - result.returncode
         super().__init__(f"sandbox command failed ({label}, exit {result.returncode}): {argv!r}\n"
                          + result.stderr.decode("utf-8", "replace"))
@@ -509,8 +510,10 @@ def main():
         try:
             result, _ = sandbox.run(sys.argv[1:], cwd=Path.cwd(), label="selfhost")
         except CommandFailure as error:
-            print(str(error), file=sys.stderr)
-            return error.returncode
+            # A runner is a transparent transport, not a diagnostic formatter.
+            # Forward the child's exact bytes/status even on failure (including
+            # non-UTF8 output); host build exceptions can still add their context.
+            result = error.result
         finally:
             call_log = os.environ.get("ULTRA_BOOTSTRAP_CALL_LOG")
             if call_log:
@@ -519,7 +522,7 @@ def main():
                         log.write(json.dumps(call) + "\n")
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)
-        return 0
+        return result.returncode if result.returncode >= 0 else 128 - result.returncode
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("build", help="offline seed -> current S2/S3 -> gates -> candidate archive")
