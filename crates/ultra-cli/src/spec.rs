@@ -1,6 +1,6 @@
 //! Compact agent-oriented language specification printed by `ultra spec`.
 
-pub const AGENT_SPEC: &str = r#"# ultralang v0.82 — Agent Spec
+pub const AGENT_SPEC: &str = r#"# ultralang v0.83.0 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted, OR library dir `lib.ultra`).
 Modules (Rust + self-hosted `ultrac`, 10x fewer tokens, zero manifest/registration): `use <pkg>` / `use <pkg>/<submod>` auto-discovered via `ULTRA_LIB_PATH`, `--lib-dir`, and ancestor `./lib/` dirs (`use std`, `use web/html`, `use web/http`, `use crypto`, `use encoding`, `use binfmt`, `use compiler`, `use fiber`, `use actor`, `use net`, `use auth`, `use storage`, `use trace`), plus `use ./rel`, `use ../rel`, `use ... as alias` (`alias.fn`/`x:alias.Struct`/`alias.CONST`), `_private` (0-token file-private mangling), optional `export sym` whitelist.
@@ -93,6 +93,8 @@ io main ()
   io_write 1 o
 ```
 
+- UltraTrace (RFD0009): `probe "name" [a0] [a1]` (0/1/2 i64 args; 0-cycle dormant `nop`; Linux `.note.stapsdt` USDT + macOS `LC_SYMTAB`).
+  `ultrac build|run --native --trace` + `ULTRA_TRACE=time|alloc|out.json|out.folded`; `ultrac build --native --target all` emits all 10 targets in one shot.
 - Tests: `test name ... end` (0-arg; `assert cond`, `assert_eq a b`, `assert_ne a b`; fresh state per test; excluded from `ultra build` & `use std/*`).
 
 ## 4. CLI (`ultra`)

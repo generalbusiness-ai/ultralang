@@ -39,20 +39,29 @@ fi
 echo "==> Using zero-cc ultrac: $ULTRAC"
 echo "==> Using lib dir: $LIB_DIR"
 
-echo "==> [1/4] Formally verifying src/app.ultra (state SiteUI, exhaustive:true, ext:0)"
+echo "==> [1/5] Formally verifying src/app.ultra & src/bench_gen.ultra (exhaustive:true, ext:0)"
 "$ULTRAC" check "$SITE_DIR/src/app.ultra" --lib-dir "$LIB_DIR"
+"$ULTRAC" check "$SITE_DIR/src/bench_gen.ultra" --lib-dir "$LIB_DIR"
 
-echo "==> [2/4] Running zero-cc native inline tests on site_gen.ultra & app.ultra"
+echo "==> [2/5] Running zero-cc native inline tests on site_gen.ultra, bench_gen.ultra & app.ultra"
 "$ULTRAC" test --native "$SITE_DIR/src/site_gen.ultra" --lib-dir "$LIB_DIR"
+"$ULTRAC" test --native "$SITE_DIR/src/bench_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" test --native "$SITE_DIR/src/app.ultra" --lib-dir "$LIB_DIR"
 
-echo "==> [3/4] Generating index.html via pure-UltraLang src/site_gen.ultra (use web/html)"
+echo "==> [3/5] Generating index.html via pure-UltraLang src/site_gen.ultra (use web/html)"
 GEN_BIN="$(mktemp -t ultra_site_gen.XXXXXX)"
-trap 'rm -f "$GEN_BIN"' EXIT
+BENCH_GEN_BIN="$(mktemp -t ultra_bench_gen.XXXXXX)"
+trap 'rm -f "$GEN_BIN" "$BENCH_GEN_BIN"' EXIT
 "$ULTRAC" build --native "$SITE_DIR/src/site_gen.ultra" -o "$GEN_BIN" --lib-dir "$LIB_DIR"
 "$GEN_BIN" "$SITE_DIR/index.html"
 
-echo "==> [4/4] Compiling src/app.ultra -> wasm/app.wasm (zero-cc WebAssembly 1.0)"
+echo "==> [4/5] Generating /benchmark & /benchmarks via pure-UltraLang src/bench_gen.ultra (use web/html)"
+mkdir -p "$SITE_DIR/benchmark" "$SITE_DIR/benchmarks"
+"$ULTRAC" build --native "$SITE_DIR/src/bench_gen.ultra" -o "$BENCH_GEN_BIN" --lib-dir "$LIB_DIR"
+"$BENCH_GEN_BIN" "$SITE_DIR/benchmark/index.html"
+cp "$SITE_DIR/benchmark/index.html" "$SITE_DIR/benchmarks/index.html"
+
+echo "==> [5/5] Compiling src/app.ultra -> wasm/app.wasm (zero-cc WebAssembly 1.0)"
 "$ULTRAC" build --native --target wasm "$SITE_DIR/src/app.ultra" -o "$WASM_DIR/app.wasm" --lib-dir "$LIB_DIR"
 
 if [[ "${1:-}" == "--all" || ! -f "$WASM_DIR/checker.wasm" ]]; then
@@ -81,8 +90,11 @@ done
 CF_ASSETS="$SITE_DIR/.cloudflare/output/v1/workers/default/assets"
 if [[ -d "$CF_ASSETS" ]]; then
   echo "==> Syncing prebuilt Cloudflare assets ($CF_ASSETS)"
-  mkdir -p "$CF_ASSETS/wasm"
-  cp "$SITE_DIR/index.html" "$SITE_DIR/styles.css" "$SITE_DIR/boot.js" "$SITE_DIR/cosmic.js" "$SITE_DIR/install.sh" "$SITE_DIR/install.ps1" "$SITE_DIR/.assetsignore" "$CF_ASSETS/"
+  rm -f "$CF_ASSETS/cosmic.js"
+  mkdir -p "$CF_ASSETS/wasm" "$CF_ASSETS/benchmark" "$CF_ASSETS/benchmarks"
+  cp "$SITE_DIR/index.html" "$SITE_DIR/styles.css" "$SITE_DIR/boot.js" "$SITE_DIR/install.sh" "$SITE_DIR/install.ps1" "$SITE_DIR/.assetsignore" "$CF_ASSETS/"
+  cp "$SITE_DIR/benchmark/index.html" "$CF_ASSETS/benchmark/index.html"
+  cp "$SITE_DIR/benchmarks/index.html" "$CF_ASSETS/benchmarks/index.html"
   cp "$WASM_DIR/app.wasm" "$WASM_DIR/checker.wasm" "$WASM_DIR/ultrac_compiler.wasm" "$CF_ASSETS/wasm/"
 fi
 
