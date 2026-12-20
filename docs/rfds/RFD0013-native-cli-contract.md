@@ -145,9 +145,12 @@ the existing checker. A parse error or any state/model declaration makes
 check/build/run return unsupported with no successful exhaustion report. This is
 intentionally conservative: it can reject a modelled application using a pure
 library, and it rejects core-model imports instead of merging deliberate core
-state into the application proof. Model-free core imports remain accepted.
-Direct and relative graphs with complete projection retain normal checking and
-counterexamples. A user package named `std/math` receives no special trust.
+state into the application proof. The exact supported coverage class is a graph
+with identical merged/projected input, or an omitted-library graph whose full
+checker parse succeeds and reports no model declarations. Successfully parsed
+model-free core imports therefore remain accepted; an uncertain full parse does
+not. Direct and relative graphs with complete projection retain normal checking
+and counterexamples. A user package named `std/math` receives no special trust.
 
 This is a safe capability limit, not complete imported-model checking or an
 origin-classification solution. Future classification must distinguish verified
@@ -180,10 +183,16 @@ Help is top-level only, and help/spec take no additional arguments.
    lexical normalization establishes filesystem identity. For run, use a temporary
    absolute path, inherit stdio, remove it on normal return, and propagate status.
 
-Status 2 means invalid/unsupported invocation. Status 1 means loading,
-compilation, checking, native emission/write, or execution failure. A successfully
-launched program's status is propagated, including nonzero status. Thus program
-status 2 need not indicate a CLI parse error; raw outputs identify the boundary.
+Status 2 means invalid/unsupported invocation. Status 1 covers loading,
+compilation, checking/unsupported coverage, native emission/write, and negative
+primitive execution errors. Child status is propagated unchanged. The current
+`proc_exec` primitive reports 127 for failed `execve` **and** for a legitimate
+program exit 127; the CLI cannot distinguish them and does not reinterpret 127.
+Likewise a program status 2 need not indicate a CLI parse error.
+`fixtures/test_launch_status.py` permits the CLI but denies generated-program
+execution in the OS sandbox, compares that 127 with a real program exit 127,
+and includes an allowed-execution control. A real launch-result/error-channel
+boundary remains required before production cutover.
 
 ### Execution boundary and residual risks
 
@@ -359,7 +368,8 @@ rejects trace flags instead of silently promising that behavior.
 - Which of decisions 1–9 preserve the current contract exactly, and which explicit
   changes does the project owner approve? Experimental scope is not that approval.
 - What native verification obligations replace Cranelift verification, if any?
-- Which shared runtime primitives own argv execution and exclusive temp artifacts?
+- Which shared runtime primitives own argv execution, independent launch-error
+  reporting, exclusive temp artifacts, and signal-safe cleanup?
 
 ### During implementation
 

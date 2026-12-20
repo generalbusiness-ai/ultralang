@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Expose, do not disguise, proc_exec's real-program-127/failed-exec ambiguity."""
+import argparse
+import json
+from pathlib import Path
+
+from native_harness import NativeHarness, sha256
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", required=True)
+    parser.add_argument("--output-dir", required=True)
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[3]
+    harness = NativeHarness(args.seed, args.output_dir, repo)
+    candidate = harness.build(repo / "examples/ultra", harness.output / "ultra-native", "build-native-cli")
+    source = harness.output / "real-program-127.ultra"
+    source.write_text("io main ()\n  exit 127\nend\n")
+    legitimate = harness.run([candidate, "run", source], "legitimate-program-exit-127")
+    assert (legitimate.returncode, legitimate.stdout, legitimate.stderr) == (127, b"", b""), legitimate
+    source.write_text("io main ()\n  io_write 1 \"PROGRAM EXECUTED\\n\"\n  return 0\nend\n")
+    # Candidate exec is permitted, but generated run-artifact exec is denied.
+    failed = harness.run([candidate, "run", source], "generated-exec-denied",
+                         allow_run_executables=False)
+    assert (failed.returncode, failed.stdout, failed.stderr) == (127, b"", b""), failed
+    allowed = harness.run([candidate, "run", source], "generated-exec-allowed-control")
+    assert (allowed.returncode, allowed.stdout, allowed.stderr) == (0, b"PROGRAM EXECUTED\n", b""), allowed
+    summary = {"passed": True, "candidate_sha256": sha256(candidate),
+               "legitimate_program_status": legitimate.returncode, "failed_exec_status": failed.returncode,
+               "failed_exec_is_distinguishable": False, "production_cutover_allowed": False,
+               "required_boundary": "Runtime launch result with exec-error reporting independent of child exit status"}
+    (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary))
+
+
+if __name__ == "__main__":
+    main()
