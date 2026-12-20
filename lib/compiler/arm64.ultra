@@ -21,6 +21,8 @@ struct __UNative
   rt_offs: i64
   target_os: i64
   sha256_k_doff: i64
+  st_slot: i64
+  st_reg: i64
 end
 
 # ---- Self-Hosted Direct ARM64 Machine-Code Backend (via std/arm64) ----
@@ -4851,7 +4853,69 @@ io __na_emit_runtime_net_poll (na:__UNative)
   arm64_ret code
   return 0
 
-io __na_load_arg (code:bytes, rt, ai, arg_slots:i64[], arg_is_c:i64[], arg_cval:i64[], cache_slot, reg_of_slot:i64[], slot_off:i64[])
+io __na_mov_reg (code:bytes, rd, rm)
+  if rd != rm
+    arm64_mov_reg code rd rm
+  end
+  return 0
+
+io __na_resolve_jmp (cv:vec, start_pc, n_insns, tgt)
+  cur = tgt
+  hops = 0
+  while hops < 8 && cur >= 0 && cur < n_insns
+    c_pc = start_pc + (cur << 2)
+    if cv[c_pc] != 26
+      break
+    end
+    nxt = (cv[c_pc + 2] - start_pc) >> 2
+    if nxt == cur
+      break
+    end
+    cur = nxt
+    hops += 1
+  end
+  return cur
+
+io __na_emit_ret (code:bytes, ret_fix:vec, frameless_zero, is_last)
+  if frameless_zero != 0
+    arm64_ret code
+  elif is_last == 0
+    vec_push ret_fix (bytes_len code)
+    arm64_b code 0
+  end
+  return 0
+
+io __na_st_clear (na:__UNative)
+  na.st_slot = (-1)
+  na.st_reg = (-1)
+  return 0
+
+io __na_st_inval_reg (na:__UNative, reg)
+  if na.st_reg == reg
+    na.st_slot = (-1)
+    na.st_reg = (-1)
+  end
+  return 0
+
+io __na_st_inval_slot (na:__UNative, slot)
+  if na.st_slot == slot
+    na.st_slot = (-1)
+    na.st_reg = (-1)
+  end
+  return 0
+
+io __na_st_set (na:__UNative, slot, reg)
+  if (reg >= 1 && reg <= 8) || (reg >= 13 && reg <= 27) || reg == 31
+    na.st_slot = slot
+    na.st_reg = reg
+  elif na.st_slot == slot
+    na.st_slot = (-1)
+    na.st_reg = (-1)
+  end
+  return 0
+
+io __na_load_arg (na:__UNative, rt, ai, arg_slots:i64[], arg_is_c:i64[], arg_cval:i64[], cache_slot, reg_of_slot:i64[], slot_off:i64[])
+  code:bytes = na.code
   if arg_is_c[ai] != 0
     arm64_mov_imm64 code rt arg_cval[ai]
     return 0
@@ -4859,21 +4923,26 @@ io __na_load_arg (code:bytes, rt, ai, arg_slots:i64[], arg_is_c:i64[], arg_cval:
   s = arg_slots[ai]
   r = reg_of_slot[s]
   if r >= 0
-    if rt != r
-      arm64_mov_reg code rt r
-    end
+    __na_mov_reg code rt r
     return 0
   end
   if s == cache_slot
-    if rt != 0
-      arm64_mov_reg code rt 0
+    __na_mov_reg code rt 0
+    return 0
+  end
+  if s == na.st_slot && na.st_reg >= 0
+    if na.st_reg == 31
+      arm64_movz code rt 0 0
+    else
+      __na_mov_reg code rt na.st_reg
     end
     return 0
   end
   __na_load_sp code rt slot_off[s]
   return 0
 
-io __na_get_arg_reg (code:bytes, ai, fallback_reg, arg_slots:i64[], arg_is_c:i64[], arg_cval:i64[], cache_slot, reg_of_slot:i64[], slot_off:i64[])
+io __na_get_arg_reg (na:__UNative, ai, fallback_reg, arg_slots:i64[], arg_is_c:i64[], arg_cval:i64[], cache_slot, reg_of_slot:i64[], slot_off:i64[])
+  code:bytes = na.code
   if arg_is_c[ai] != 0
     arm64_mov_imm64 code fallback_reg arg_cval[ai]
     return fallback_reg
@@ -4886,16 +4955,31 @@ io __na_get_arg_reg (code:bytes, ai, fallback_reg, arg_slots:i64[], arg_is_c:i64
   if s == cache_slot
     return 0
   end
+  if s == na.st_slot && na.st_reg >= 0
+    if na.st_reg == 31
+      arm64_movz code fallback_reg 0 0
+      return fallback_reg
+    end
+    return na.st_reg
+  end
   __na_load_sp code fallback_reg slot_off[s]
   return fallback_reg
 
-io __na_load_op (code:bytes, slot, fallback_reg, cache_slot, const_seen:i64[], const_val:i64[], const_gen, reg_of_slot:i64[], slot_off:i64[])
+io __na_load_op (na:__UNative, slot, fallback_reg, cache_slot, const_seen:i64[], const_val:i64[], const_gen, reg_of_slot:i64[], slot_off:i64[])
+  code:bytes = na.code
   r = reg_of_slot[slot]
   if r >= 0
     return r
   end
   if slot == cache_slot
     return 0
+  end
+  if slot == na.st_slot && na.st_reg >= 0
+    if na.st_reg == 31
+      arm64_movz code fallback_reg 0 0
+      return fallback_reg
+    end
+    return na.st_reg
   end
   if const_seen[slot] == const_gen || const_seen[slot] == (-1)
     arm64_mov_imm64 code fallback_reg const_val[slot]
@@ -4913,12 +4997,10 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   # Inline ultra-hot builtins directly into `dest_reg` with zero stack loads/stores when args are in x19..x26!
   if bid == 2 || bid == 11 || bid == 30
     # bytes_len / vec_len / map_len: [h + 8]
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    if r0 == dest_reg
-      arm64_mov_reg code 9 r0
-      r0 = 9
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    if r0 != dest_reg
+      arm64_movz code dest_reg 0 0
     end
-    arm64_movz code dest_reg 0 0
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_ldr code dest_reg r0 8
@@ -4927,12 +5009,10 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 3 || bid == 12
     # bytes_ptr / vec_ptr: [h + 0]
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    if r0 == dest_reg
-      arm64_mov_reg code 9 r0
-      r0 = 9
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    if r0 != dest_reg
+      arm64_movz code dest_reg 0 0
     end
-    arm64_movz code dest_reg 0 0
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_ldr code dest_reg r0 0
@@ -4945,7 +5025,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_movz code dest_reg 0 0
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
     if arg_is_c[1] != 0 && arg_cval[1] <= 4095
       ci = arg_cval[1]
@@ -4963,7 +5043,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_b_cond code j1 13 fin
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -4985,8 +5065,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r2 = __na_get_arg_reg code 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r2 = __na_get_arg_reg na 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if arg_is_c[1] != 0 && arg_cval[1] <= 4095
       ci = arg_cval[1]
       j0 = bytes_len code
@@ -5003,7 +5083,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_ldr code 12 r0 8
@@ -5020,8 +5100,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 7 && is_hot != 0
     # bytes_push_u8(b, c): inline fast path in loops / tiny wrappers + cold slow-path `bl __rt_bytes_push_u8`!
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j_null = bytes_len code
     arm64_cbz code r0 0
     arm64_ldr code 11 r0 8
@@ -5053,7 +5133,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_movz code dest_reg 0 0
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
     if arg_is_c[1] != 0 && arg_cval[1] <= 4095
       ci = arg_cval[1]
@@ -5071,7 +5151,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_b_cond code j1 13 fin
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5093,8 +5173,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r2 = __na_get_arg_reg code 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r2 = __na_get_arg_reg na 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if arg_is_c[1] != 0 && arg_cval[1] <= 4095
       ci = arg_cval[1]
       j0 = bytes_len code
@@ -5111,7 +5191,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_ldr code 12 r0 8
@@ -5128,8 +5208,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 15 && is_hot != 0
     # vec_push(v, x): inline fast path in loops / tiny wrappers + cold slow-path `bl __rt_vec_push`!
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j_null = bytes_len code
     arm64_cbz code r0 0
     arm64_ldr code 11 r0 8
@@ -5157,7 +5237,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 16
     # vec_pop(v): inline into dest_reg!
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5176,8 +5256,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 18
     # vec_trunc(v, nl): inline!
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_cmp_imm code r1 0
@@ -5195,7 +5275,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 9 || bid == 17
     # bytes_clear / vec_clear: [h + 8] = 0
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_str code 31 r0 8
@@ -5205,7 +5285,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 31
     # ptr_read_u8(p, o)
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg
       arm64_mov_reg code 9 r0
       r0 = 9
@@ -5218,7 +5298,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_cbz code j0 r0 (bytes_len code)
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg
       arm64_mov_reg code 10 r1
       r1 = 10
@@ -5232,7 +5312,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 32
     # ptr_read_i32(p, o)
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
     if arg_is_c[1] != 0 && arg_cval[1] >= 0 && arg_cval[1] <= 16380 && (arg_cval[1] & 3) == 0
       arm64_movz code dest_reg 0 0
@@ -5242,7 +5322,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_cbz code j0 r0 (bytes_len code)
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5254,7 +5334,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 33
     # ptr_read_i64(p, o)
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
     if arg_is_c[1] != 0 && arg_cval[1] >= 0 && arg_cval[1] <= 32760 && (arg_cval[1] & 7) == 0
       arm64_movz code dest_reg 0 0
@@ -5264,7 +5344,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_cbz code j0 r0 (bytes_len code)
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5275,8 +5355,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 34
     # ptr_write_u8(p, o, v)
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r2 = __na_get_arg_reg code 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r2 = __na_get_arg_reg na 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if arg_is_c[1] != 0 && arg_cval[1] >= 0 && arg_cval[1] <= 4095
       j0 = bytes_len code
       arm64_cbz code r0 0
@@ -5285,7 +5365,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_strb_reg code r2 r0 r1
@@ -5295,8 +5375,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 35
     # ptr_write_i32(p, o, v)
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r2 = __na_get_arg_reg code 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r2 = __na_get_arg_reg na 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if arg_is_c[1] != 0 && arg_cval[1] >= 0 && arg_cval[1] <= 16380 && (arg_cval[1] & 3) == 0
       j0 = bytes_len code
       arm64_cbz code r0 0
@@ -5305,7 +5385,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_add code 9 r0 r1
@@ -5316,8 +5396,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 36
     # ptr_write_i64(p, o, v)
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r2 = __na_get_arg_reg code 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r2 = __na_get_arg_reg na 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if arg_is_c[1] != 0 && arg_cval[1] >= 0 && arg_cval[1] <= 32760 && (arg_cval[1] & 7) == 0
       j0 = bytes_len code
       arm64_cbz code r0 0
@@ -5326,7 +5406,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_str_reg code r2 r0 r1
@@ -5340,7 +5420,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_movz code dest_reg 0 0
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
     if arg_is_c[1] != 0 && arg_cval[1] <= 4095
       arm64_movz code dest_reg 0 0
@@ -5350,7 +5430,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_cbz code j0 r0 (bytes_len code)
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5370,7 +5450,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_movz code dest_reg 0 0
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
     if arg_is_c[1] != 0 && arg_cval[1] <= 16380 && (arg_cval[1] & 3) == 0
       arm64_movz code dest_reg 0 0
@@ -5380,7 +5460,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_cbz code j0 r0 (bytes_len code)
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5401,7 +5481,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_movz code dest_reg 0 0
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
     if arg_is_c[1] != 0 && arg_cval[1] <= 32760 && (arg_cval[1] & 7) == 0
       arm64_movz code dest_reg 0 0
@@ -5411,7 +5491,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_cbz code j0 r0 (bytes_len code)
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5431,8 +5511,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r2 = __na_get_arg_reg code 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r2 = __na_get_arg_reg na 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if arg_is_c[1] != 0 && arg_cval[1] <= 4095
       j0 = bytes_len code
       arm64_cbz code r0 0
@@ -5441,7 +5521,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_cmp_imm code r1 0
@@ -5460,8 +5540,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r2 = __na_get_arg_reg code 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r2 = __na_get_arg_reg na 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if arg_is_c[1] != 0 && arg_cval[1] <= 16380 && (arg_cval[1] & 3) == 0
       j0 = bytes_len code
       arm64_cbz code r0 0
@@ -5470,7 +5550,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_cmp_imm code r1 0
@@ -5490,8 +5570,8 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-    r2 = __na_get_arg_reg code 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r2 = __na_get_arg_reg na 2 11 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if arg_is_c[1] != 0 && arg_cval[1] <= 32760 && (arg_cval[1] & 7) == 0
       j0 = bytes_len code
       arm64_cbz code r0 0
@@ -5500,7 +5580,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       if need_res != 0; arm64_movz code dest_reg 0 0; end
       return 0
     end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     j0 = bytes_len code
     arm64_cbz code r0 0
     arm64_cmp_imm code r1 0
@@ -5523,9 +5603,9 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 80
     # map_key_ptr(m, idx): (m && idx>=0 && idx<m.elen) ? m.ent[idx].key : 0
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5549,9 +5629,9 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 81
     # map_key_len(m, idx): (m && idx>=0 && idx<m.elen) ? m.ent[idx].klen : -1
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movn code dest_reg 0 0
     j0 = bytes_len code
@@ -5575,9 +5655,9 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 82
     # map_val_i64(m, idx): (m && idx>=0 && idx<m.elen && m.ent[idx].is_int) ? m.ent[idx].ival : 0
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5605,9 +5685,9 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 87
     # map_val_ptr(m, idx): (m && idx>=0 && idx<m.elen && !m.ent[idx].is_int) ? m.ent[idx].val : 0
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movz code dest_reg 0 0
     j0 = bytes_len code
@@ -5635,9 +5715,9 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 88
     # map_val_len(m, idx): (m && idx>=0 && idx<m.elen && !m.ent[idx].is_int) ? m.ent[idx].vlen : -1
-    r0 = __na_get_arg_reg code 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r0 = __na_get_arg_reg na 0 9 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r0 == dest_reg; arm64_mov_reg code 9 r0; r0 = 9; end
-    r1 = __na_get_arg_reg code 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    r1 = __na_get_arg_reg na 1 10 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     if r1 == dest_reg; arm64_mov_reg code 10 r1; r1 = 10; end
     arm64_movn code dest_reg 0 0
     j0 = bytes_len code
@@ -5673,7 +5753,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   end
   if bid == 62
     # exit(code)
-    __na_load_arg code 0 0 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    __na_load_arg na 0 0 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     __na_emit_exit_reg na 0
     return 1
   end
@@ -5682,7 +5762,7 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   nreg = if argc < 8 then argc else 8 end
   ai = nreg - 1
   while ai >= 0
-    __na_load_arg code ai ai arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    __na_load_arg na ai ai arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
     ai -= 1
   end
 
@@ -6618,7 +6698,10 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
   const_gen = 1
   cur_bb = 0
   cache_slot = if ar > 0 && reg_of_slot[0] < 0 && skip_slot[0] == 0 then 0 else (-1) end
-  short_br = if n_insns < 6000 then 1 else 0 end
+  short_br = if n_insns < 24000 then 1 else 0 end
+  frameless_zero = if need_fp == 0 && n_callee == 0 && frame == 0 then 1 else 0 end
+  last_was_term = 0
+  __na_st_clear na
 
   pc = start_pc
   idx = 0
@@ -6627,12 +6710,14 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       cur_bb += 1
       const_gen += 1
       cache_slot = (-1)
+      __na_st_clear na
     end
     pc_offs[idx] = bytes_len code
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
     b = cv[pc + 3]
+    last_was_term = 0
 
     # Check if this value-producing op's temp `dst` is single-def/single-use and immediately
     # followed by `MOV real_dst, dst` or `RET dst` in the same basic block.
@@ -6680,16 +6765,23 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         is_const_res = 1
         c_res = const_val[a]
       else
-        ra = __na_load_op code a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        a_spilled = if reg_of_slot[a] < 0 && a != cache_slot && a != na.st_slot then 1 else 0 end
+        ra = __na_load_op na a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
         if dest_reg != 0
-          if ra != dest_reg
-            arm64_mov_reg code dest_reg ra
+          __na_mov_reg code dest_reg ra
+          __na_st_inval_reg na dest_reg
+          __na_st_inval_slot na dst
+          if a_spilled != 0
+            __na_st_set na a dest_reg
           end
-          emit_store_res = 1
+          const_seen[dst] = 0
         elif ra != 0
           # Spilled dst from register-allocated src: store directly without clobbering x0!
           if use_cnt[dst] != 0
             __na_store_sp code ra slot_off[dst]
+            __na_st_set na dst ra
+          else
+            __na_st_inval_slot na dst
           end
           const_seen[dst] = 0
           if cache_slot == dst
@@ -6740,56 +6832,56 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       elif op == 3
         # ADD immediate folding (commutative!) directly into `dest_reg`
         if bc != 0 && vb == 0
-          ra = __na_load_op code a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
           if ra != dest_reg; arm64_mov_reg code dest_reg ra; end
         elif bc != 0 && vb > 0 && vb <= 4095
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_add_imm code dest_reg ra vb
         elif bc != 0 && vb < 0 && vb >= (-4095)
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_sub_imm code dest_reg ra (0 - vb)
         elif ac != 0 && va == 0
-          rb = __na_load_op code b dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
           if rb != dest_reg; arm64_mov_reg code dest_reg rb; end
         elif ac != 0 && va > 0 && va <= 4095
-          rb = __na_load_op code b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_add_imm code dest_reg rb va
         elif ac != 0 && va < 0 && va >= (-4095)
-          rb = __na_load_op code b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_sub_imm code dest_reg rb (0 - va)
         else
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_add code dest_reg ra rb
         end
         emit_store_res = 1
       elif op == 4
         # SUB immediate folding directly into `dest_reg`
         if bc != 0 && vb == 0
-          ra = __na_load_op code a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
           if ra != dest_reg; arm64_mov_reg code dest_reg ra; end
         elif bc != 0 && vb > 0 && vb <= 4095
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_sub_imm code dest_reg ra vb
         elif bc != 0 && vb < 0 && vb >= (-4095)
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_add_imm code dest_reg ra (0 - vb)
         elif ac != 0 && va == 0
-          rb = __na_load_op code b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_neg code dest_reg rb
         else
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_sub code dest_reg ra rb
         end
         emit_store_res = 1
       elif op == 5
         # MUL strength reduction (x * 1, power-of-2 -> lsl_imm) directly into `dest_reg`
         if bc != 0 && vb == 1
-          ra = __na_load_op code a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
           if ra != dest_reg; arm64_mov_reg code dest_reg ra; end
         elif ac != 0 && va == 1
-          rb = __na_load_op code b dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b dest_reg cache_slot const_seen const_val const_gen reg_of_slot slot_off
           if rb != dest_reg; arm64_mov_reg code dest_reg rb; end
         elif bc != 0 && vb > 1 && (vb & (vb - 1)) == 0
           sh = 0
@@ -6798,7 +6890,7 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
             tmpv = tmpv >> 1
             sh += 1
           end
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_lsl_imm code dest_reg ra sh
         elif ac != 0 && va > 1 && (va & (va - 1)) == 0
           sh = 0
@@ -6807,65 +6899,140 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
             tmpv = tmpv >> 1
             sh += 1
           end
-          rb = __na_load_op code b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_lsl_imm code dest_reg rb sh
         else
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_mul code dest_reg ra rb
         end
         emit_store_res = 1
       elif op >= 8 && op <= 13
-        # Comparison + immediate folding + fused CMP+JZ!
+        # Comparison + immediate folding + fused CMP+JZ (with cbz/cbnz zero-fusion & fallthrough inversion)!
         cc = 0
         if op == 9; cc = 1; end
         if op == 10; cc = 11; end
         if op == 11; cc = 13; end
         if op == 12; cc = 12; end
         if op == 13; cc = 10; end
-        if bc != 0 && vb >= 0 && vb <= 4095
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          arm64_cmp_imm code ra vb
-        elif bc != 0 && vb < 0 && vb >= (-4095)
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          arm64_cmn_imm code ra (0 - vb)
-        elif ac != 0 && va >= 0 && va <= 4095
-          rb = __na_load_op code b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          arm64_cmp_imm code rb va
-          if cc == 11; cc = 12; elif cc == 12; cc = 11; elif cc == 13; cc = 10; elif cc == 10; cc = 13; end
-        elif ac != 0 && va < 0 && va >= (-4095)
-          rb = __na_load_op code b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          arm64_cmn_imm code rb (0 - va)
-          if cc == 11; cc = 12; elif cc == 12; cc = 11; elif cc == 13; cc = 10; elif cc == 10; cc = 13; end
-        else
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          arm64_cmp code ra rb
-        end
-        # Check for fused `CMP dst, ... ; JZ dst, target`!
         if dst >= 0 && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1 && idx + 1 < n_insns && is_target[idx + 1] == 0 && cv[pc + 4] == 27 && cv[pc + 5] == dst
-          jtgt = (cv[pc + 6] - start_pc) >> 2
-          inv_cc = cc ^ 1
-          if short_br != 0
-            vec_push fix_off (bytes_len code)
-            vec_push fix_tgt jtgt
-            vec_push fix_kind (10 + inv_cc)
-            vec_push fix_reg 0
-            arm64_b_cond code inv_cc 0
-          else
-            arm64_b_cond code cc 8
-            vec_push fix_off (bytes_len code)
-            vec_push fix_tgt jtgt
-            vec_push fix_kind 0
-            vec_push fix_reg 0
-            arm64_b code 0
+          jtgt = __na_resolve_jmp cv start_pc n_insns ((cv[pc + 6] - start_pc) >> 2)
+          over_jmp = 0
+          t_tgt = jtgt
+          br_cc = cc ^ 1
+          if idx + 2 < n_insns && is_target[idx + 2] == 0 && cv[pc + 8] == 26 && jtgt == idx + 3
+            over_jmp = 1
+            t_tgt = __na_resolve_jmp cv start_pc n_insns ((cv[pc + 10] - start_pc) >> 2)
+            br_cc = cc
+          end
+          fall_idx = if over_jmp != 0 then (idx + 3) else (idx + 2) end
+          if t_tgt != fall_idx
+            if (op == 8 || op == 9) && ((bc != 0 && vb == 0) || (ac != 0 && va == 0))
+              rx = 9
+              if bc != 0 && vb == 0
+                rx = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+              else
+                rx = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+              end
+              if br_cc == 0
+                if short_br != 0
+                  vec_push fix_off (bytes_len code)
+                  vec_push fix_tgt t_tgt
+                  vec_push fix_kind 1
+                  vec_push fix_reg rx
+                  arm64_cbz code rx 0
+                else
+                  arm64_cbnz code rx 8
+                  vec_push fix_off (bytes_len code)
+                  vec_push fix_tgt t_tgt
+                  vec_push fix_kind 0
+                  vec_push fix_reg 0
+                  arm64_b code 0
+                end
+              else
+                if short_br != 0
+                  vec_push fix_off (bytes_len code)
+                  vec_push fix_tgt t_tgt
+                  vec_push fix_kind 2
+                  vec_push fix_reg rx
+                  arm64_cbnz code rx 0
+                else
+                  arm64_cbz code rx 8
+                  vec_push fix_off (bytes_len code)
+                  vec_push fix_tgt t_tgt
+                  vec_push fix_kind 0
+                  vec_push fix_reg 0
+                  arm64_b code 0
+                end
+              end
+            else
+              if bc != 0 && vb >= 0 && vb <= 4095
+                ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                arm64_cmp_imm code ra vb
+              elif bc != 0 && vb < 0 && vb >= (-4095)
+                ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                arm64_cmn_imm code ra (0 - vb)
+              elif ac != 0 && va >= 0 && va <= 4095
+                rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                arm64_cmp_imm code rb va
+                if br_cc == 11; br_cc = 12; elif br_cc == 12; br_cc = 11; elif br_cc == 13; br_cc = 10; elif br_cc == 10; br_cc = 13; end
+              elif ac != 0 && va < 0 && va >= (-4095)
+                rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                arm64_cmn_imm code rb (0 - va)
+                if br_cc == 11; br_cc = 12; elif br_cc == 12; br_cc = 11; elif br_cc == 13; br_cc = 10; elif br_cc == 10; br_cc = 13; end
+              else
+                ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                arm64_cmp code ra rb
+              end
+              if short_br != 0
+                vec_push fix_off (bytes_len code)
+                vec_push fix_tgt t_tgt
+                vec_push fix_kind (10 + br_cc)
+                vec_push fix_reg 0
+                arm64_b_cond code br_cc 0
+              else
+                arm64_b_cond code (br_cc ^ 1) 8
+                vec_push fix_off (bytes_len code)
+                vec_push fix_tgt t_tgt
+                vec_push fix_kind 0
+                vec_push fix_reg 0
+                arm64_b code 0
+              end
+            end
           end
           pc += 4
           idx += 1
           pc_offs[idx] = bytes_len code
           cur_bb += 1
+          if over_jmp != 0
+            pc += 4
+            idx += 1
+            pc_offs[idx] = bytes_len code
+            cur_bb += 1
+          end
           cache_slot = (-1)
+          __na_st_clear na
         else
+          if bc != 0 && vb >= 0 && vb <= 4095
+            ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+            arm64_cmp_imm code ra vb
+          elif bc != 0 && vb < 0 && vb >= (-4095)
+            ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+            arm64_cmn_imm code ra (0 - vb)
+          elif ac != 0 && va >= 0 && va <= 4095
+            rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+            arm64_cmp_imm code rb va
+            if cc == 11; cc = 12; elif cc == 12; cc = 11; elif cc == 13; cc = 10; elif cc == 10; cc = 13; end
+          elif ac != 0 && va < 0 && va >= (-4095)
+            rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+            arm64_cmn_imm code rb (0 - va)
+            if cc == 11; cc = 12; elif cc == 12; cc = 11; elif cc == 13; cc = 10; elif cc == 10; cc = 13; end
+          else
+            ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+            rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+            arm64_cmp code ra rb
+          end
           arm64_cset code dest_reg cc
           emit_store_res = 1
         end
@@ -6878,7 +7045,7 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
             tmpm = tmpm >> 1
             wk += 1
           end
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_ubfx code dest_reg ra 0 wk
         elif ac != 0 && va > 0 && va < 0x7FFFFFFFFFFFFFFF && (va & (va + 1)) == 0
           wk = 0
@@ -6887,11 +7054,11 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
             tmpm = tmpm >> 1
             wk += 1
           end
-          rb = __na_load_op code b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_ubfx code dest_reg rb 0 wk
         else
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_and code dest_reg ra rb
         end
         emit_store_res = 1
@@ -6899,11 +7066,11 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         # SHL immediate folding directly into `dest_reg`
         if bc != 0
           sh = vb & 63
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_lsl_imm code dest_reg ra sh
         else
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_lslv code dest_reg ra rb
         end
         emit_store_res = 1
@@ -6911,17 +7078,17 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         # SHR (arithmetic) immediate folding directly into `dest_reg`
         if bc != 0
           sh = vb & 63
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_asr_imm code dest_reg ra sh
         else
-          ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-          rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_asrv code dest_reg ra rb
         end
         emit_store_res = 1
       else
-        ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
         if op == 6; arm64_sdiv code dest_reg ra rb; end
         if op == 7
           arm64_sdiv code 11 ra rb
@@ -6959,7 +7126,7 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         is_const_res = 1
         c_res = 0 - const_val[a]
       else
-        ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
         arm64_neg code dest_reg ra
         emit_store_res = 1
       end
@@ -6968,30 +7135,64 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         is_const_res = 1
         c_res = if const_val[a] == 0 then 1 else 0 end
       else
-        ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        # Fused `NOT dst, a; JZ dst, target` -> jump if `a != 0`!
+        # Fused `NOT dst, a; JZ dst, target` -> single `cbnz` / `cbz` (with jump-over-JMP fallthrough fusion)!
         if dst >= 0 && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1 && idx + 1 < n_insns && is_target[idx + 1] == 0 && cv[pc + 4] == 27 && cv[pc + 5] == dst
-          jtgt = (cv[pc + 6] - start_pc) >> 2
-          if short_br != 0
-            vec_push fix_off (bytes_len code)
-            vec_push fix_tgt jtgt
-            vec_push fix_kind 2
-            vec_push fix_reg ra
-            arm64_cbnz code ra 0
-          else
-            arm64_cbz code ra 8
-            vec_push fix_off (bytes_len code)
-            vec_push fix_tgt jtgt
-            vec_push fix_kind 0
-            vec_push fix_reg 0
-            arm64_b code 0
+          jtgt = __na_resolve_jmp cv start_pc n_insns ((cv[pc + 6] - start_pc) >> 2)
+          over_jmp = 0
+          t_tgt = jtgt
+          if idx + 2 < n_insns && is_target[idx + 2] == 0 && cv[pc + 8] == 26 && jtgt == idx + 3
+            over_jmp = 1
+            t_tgt = __na_resolve_jmp cv start_pc n_insns ((cv[pc + 10] - start_pc) >> 2)
+          end
+          fall_idx = if over_jmp != 0 then (idx + 3) else (idx + 2) end
+          if t_tgt != fall_idx
+            ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+            if over_jmp != 0
+              if short_br != 0
+                vec_push fix_off (bytes_len code)
+                vec_push fix_tgt t_tgt
+                vec_push fix_kind 1
+                vec_push fix_reg ra
+                arm64_cbz code ra 0
+              else
+                arm64_cbnz code ra 8
+                vec_push fix_off (bytes_len code)
+                vec_push fix_tgt t_tgt
+                vec_push fix_kind 0
+                vec_push fix_reg 0
+                arm64_b code 0
+              end
+            else
+              if short_br != 0
+                vec_push fix_off (bytes_len code)
+                vec_push fix_tgt t_tgt
+                vec_push fix_kind 2
+                vec_push fix_reg ra
+                arm64_cbnz code ra 0
+              else
+                arm64_cbz code ra 8
+                vec_push fix_off (bytes_len code)
+                vec_push fix_tgt t_tgt
+                vec_push fix_kind 0
+                vec_push fix_reg 0
+                arm64_b code 0
+              end
+            end
           end
           pc += 4
           idx += 1
           pc_offs[idx] = bytes_len code
           cur_bb += 1
+          if over_jmp != 0
+            pc += 4
+            idx += 1
+            pc_offs[idx] = bytes_len code
+            cur_bb += 1
+          end
           cache_slot = (-1)
+          __na_st_clear na
         else
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
           arm64_cmp_imm code ra 0
           arm64_cset code dest_reg 0
           emit_store_res = 1
@@ -7003,49 +7204,89 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         is_const_res = 1
         c_res = if va < 0 then (0 - va) else va end
       else
-        ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
         arm64_neg code 10 ra
         arm64_cmp_imm code ra 0
         arm64_csel code dest_reg 10 ra 11
         emit_store_res = 1
       end
     elif op == 26
-      vec_push fix_off (bytes_len code)
-      vec_push fix_tgt ((a - start_pc) >> 2)
-      vec_push fix_kind 0
-      vec_push fix_reg 0
-      arm64_b code 0
-      cur_bb += 1
-      cache_slot = (-1)
-    elif op == 27
-      jtgt = (a - start_pc) >> 2
-      if (const_seen[dst] == const_gen || const_seen[dst] == (-1))
-        if const_val[dst] == 0
-          vec_push fix_off (bytes_len code)
-          vec_push fix_tgt jtgt
-          vec_push fix_kind 0
-          vec_push fix_reg 0
-          arm64_b code 0
-        end
-      else
-        rd = __na_load_op code dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        if short_br != 0
-          vec_push fix_off (bytes_len code)
-          vec_push fix_tgt jtgt
-          vec_push fix_kind 1
-          vec_push fix_reg rd
-          arm64_cbz code rd 0
-        else
-          arm64_cbnz code rd 8
-          vec_push fix_off (bytes_len code)
-          vec_push fix_tgt jtgt
-          vec_push fix_kind 0
-          vec_push fix_reg 0
-          arm64_b code 0
-        end
+      jtgt = __na_resolve_jmp cv start_pc n_insns ((a - start_pc) >> 2)
+      if jtgt != idx + 1
+        vec_push fix_off (bytes_len code)
+        vec_push fix_tgt jtgt
+        vec_push fix_kind 0
+        vec_push fix_reg 0
+        arm64_b code 0
+        last_was_term = 1
       end
       cur_bb += 1
       cache_slot = (-1)
+      __na_st_clear na
+    elif op == 27
+      jtgt = __na_resolve_jmp cv start_pc n_insns ((a - start_pc) >> 2)
+      over_jmp = 0
+      t_tgt = jtgt
+      if idx + 1 < n_insns && is_target[idx + 1] == 0 && cv[pc + 4] == 26 && jtgt == idx + 2
+        over_jmp = 1
+        t_tgt = __na_resolve_jmp cv start_pc n_insns ((cv[pc + 6] - start_pc) >> 2)
+      end
+      fall_idx = if over_jmp != 0 then (idx + 2) else (idx + 1) end
+      if t_tgt != fall_idx
+        if (const_seen[dst] == const_gen || const_seen[dst] == (-1))
+          take_br = if over_jmp != 0 then (if const_val[dst] != 0 then 1 else 0 end) else (if const_val[dst] == 0 then 1 else 0 end) end
+          if take_br != 0
+            vec_push fix_off (bytes_len code)
+            vec_push fix_tgt t_tgt
+            vec_push fix_kind 0
+            vec_push fix_reg 0
+            arm64_b code 0
+            last_was_term = 1
+          end
+        else
+          rd = __na_load_op na dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          if over_jmp != 0
+            if short_br != 0
+              vec_push fix_off (bytes_len code)
+              vec_push fix_tgt t_tgt
+              vec_push fix_kind 2
+              vec_push fix_reg rd
+              arm64_cbnz code rd 0
+            else
+              arm64_cbz code rd 8
+              vec_push fix_off (bytes_len code)
+              vec_push fix_tgt t_tgt
+              vec_push fix_kind 0
+              vec_push fix_reg 0
+              arm64_b code 0
+            end
+          else
+            if short_br != 0
+              vec_push fix_off (bytes_len code)
+              vec_push fix_tgt t_tgt
+              vec_push fix_kind 1
+              vec_push fix_reg rd
+              arm64_cbz code rd 0
+            else
+              arm64_cbnz code rd 8
+              vec_push fix_off (bytes_len code)
+              vec_push fix_tgt t_tgt
+              vec_push fix_kind 0
+              vec_push fix_reg 0
+              arm64_b code 0
+            end
+          end
+        end
+      end
+      cur_bb += 1
+      if over_jmp != 0
+        pc += 4
+        idx += 1
+        pc_offs[idx] = bytes_len code
+        cur_bb += 1
+      end
+      cache_slot = (-1)
+      __na_st_clear na
     elif op == 28
       if dst >= 0 && dst < 32
         arg_slots[dst] = a
@@ -7071,6 +7312,8 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
               __na_store_sp code ar_reg ((ai - 8) << 3)
             elif aslot == cache_slot
               __na_store_sp code 0 ((ai - 8) << 3)
+            elif aslot == na.st_slot && na.st_reg >= 0
+              __na_store_sp code na.st_reg ((ai - 8) << 3)
             else
               __na_load_sp code 9 slot_off[aslot]
               __na_store_sp code 9 ((ai - 8) << 3)
@@ -7081,30 +7324,39 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       nreg = if b < 8 then b else 8 end
       ai = nreg - 1
       while ai >= 0
-        __na_load_arg code ai ai arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+        __na_load_arg na ai ai arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
         ai -= 1
       end
       __na_emit_bl na a
       if dest_reg != 0
-        arm64_mov_reg code dest_reg 0
+        __na_mov_reg code dest_reg 0
       end
       cache_slot = (-1)
+      __na_st_clear na
       emit_store_res = 1
     elif op == 30
       if reg_of_slot[dst] >= 0
-        arm64_mov_reg code 0 reg_of_slot[dst]
+        __na_mov_reg code 0 reg_of_slot[dst]
       elif dst == cache_slot
         # Value is already in x0!
         is_const_res = 0
+      elif dst == na.st_slot && na.st_reg >= 0
+        if na.st_reg == 31
+          arm64_movz code 0 0 0
+        else
+          __na_mov_reg code 0 na.st_reg
+        end
       elif (const_seen[dst] == const_gen || const_seen[dst] == (-1))
         arm64_mov_imm64 code 0 const_val[dst]
       else
         __na_load_sp code 0 slot_off[dst]
       end
-      vec_push ret_fix (bytes_len code)
-      arm64_b code 0
+      is_last_ret = if idx + 1 == n_insns && is_target[n_insns] == 0 then 1 else 0 end
+      __na_emit_ret code ret_fix frameless_zero is_last_ret
+      last_was_term = 1
       cur_bb += 1
       cache_slot = (-1)
+      __na_st_clear na
     elif op == 31
       roff = 64 + (a << 3)
       if roff <= 32760
@@ -7115,7 +7367,7 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       end
       emit_store_res = 1
     elif op == 32
-      ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
       roff = 64 + (dst << 3)
       if roff <= 32760
         arm64_str code ra 28 roff
@@ -7125,9 +7377,15 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       end
     elif op == 33
       if reg_of_slot[dst] >= 0
-        arm64_mov_reg code 0 reg_of_slot[dst]
+        __na_mov_reg code 0 reg_of_slot[dst]
       elif dst == cache_slot
         is_const_res = 0
+      elif dst == na.st_slot && na.st_reg >= 0
+        if na.st_reg == 31
+          arm64_movz code 0 0 0
+        else
+          __na_mov_reg code 0 na.st_reg
+        end
       elif (const_seen[dst] == const_gen || const_seen[dst] == (-1))
         arm64_mov_imm64 code 0 const_val[dst]
       else
@@ -7135,6 +7393,7 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       end
       __na_emit_bl na (-10)
       cache_slot = (-1)
+      __na_st_clear na
     elif op == 34
       __na_emit_data_addr na dest_reg sdoff[a]
       emit_store_res = 1
@@ -7156,7 +7415,7 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
           emit_store_res = 1
         end
       else
-        rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
         if rb == dest_reg
           arm64_mov_reg code 10 rb
           rb = 10
@@ -7176,18 +7435,19 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         emit_store_res = 1
       end
     elif op == 37
-      ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      if ra == dest_reg; arm64_mov_reg code 9 ra; ra = 9; end
+      ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
       if (const_seen[b] == const_gen || const_seen[b] == (-1)) && const_val[b] >= 0 && const_val[b] <= 4095
-        arm64_movz code dest_reg 0 0
+        if ra != dest_reg; arm64_movz code dest_reg 0 0; end
         j0 = bytes_len code
         arm64_cbz code ra 0
         arm64_ldr code dest_reg ra (const_val[b] << 3)
         arm64_patch_cbz code j0 ra (bytes_len code)
       else
-        rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        if rb == dest_reg; arm64_mov_reg code 10 rb; rb = 10; end
-        arm64_movz code dest_reg 0 0
+        rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if ra != dest_reg
+          if rb == dest_reg; arm64_mov_reg code 10 rb; rb = 10; end
+          arm64_movz code dest_reg 0 0
+        end
         j0 = bytes_len code
         arm64_cbz code ra 0
         arm64_ldr_reg_lsl3 code dest_reg ra rb
@@ -7195,33 +7455,34 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       end
       emit_store_res = 1
     elif op == 38
-      rd = __na_load_op code dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      rb = __na_load_op code b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rd = __na_load_op na dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rb = __na_load_op na b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
       if (const_seen[a] == const_gen || const_seen[a] == (-1)) && const_val[a] >= 0 && const_val[a] <= 4095
         j0 = bytes_len code
         arm64_cbz code rd 0
         arm64_str code rb rd (const_val[a] << 3)
         arm64_patch_cbz code j0 rd (bytes_len code)
       else
-        ra = __na_load_op code a 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        ra = __na_load_op na a 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
         j0 = bytes_len code
         arm64_cbz code rd 0
         arm64_str_reg_lsl3 code rb rd ra
         arm64_patch_cbz code j0 rd (bytes_len code)
       end
     elif op == 39
-      ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      if ra == dest_reg; arm64_mov_reg code 9 ra; ra = 9; end
+      ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
       if (const_seen[b] == const_gen || const_seen[b] == (-1)) && const_val[b] >= 0 && const_val[b] <= 4095
-        arm64_movz code dest_reg 0 0
+        if ra != dest_reg; arm64_movz code dest_reg 0 0; end
         j0 = bytes_len code
         arm64_cbz code ra 0
         arm64_ldrb code dest_reg ra const_val[b]
         arm64_patch_cbz code j0 ra (bytes_len code)
       else
-        rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        if rb == dest_reg; arm64_mov_reg code 10 rb; rb = 10; end
-        arm64_movz code dest_reg 0 0
+        rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if ra != dest_reg
+          if rb == dest_reg; arm64_mov_reg code 10 rb; rb = 10; end
+          arm64_movz code dest_reg 0 0
+        end
         j0 = bytes_len code
         arm64_cbz code ra 0
         arm64_ldrb_reg code dest_reg ra rb
@@ -7229,44 +7490,46 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       end
       emit_store_res = 1
     elif op == 40
-      rd = __na_load_op code dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      rb = __na_load_op code b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rd = __na_load_op na dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rb = __na_load_op na b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
       if (const_seen[a] == const_gen || const_seen[a] == (-1)) && const_val[a] >= 0 && const_val[a] <= 4095
         j0 = bytes_len code
         arm64_cbz code rd 0
         arm64_strb code rb rd const_val[a]
         arm64_patch_cbz code j0 rd (bytes_len code)
       else
-        ra = __na_load_op code a 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        ra = __na_load_op na a 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
         j0 = bytes_len code
         arm64_cbz code rd 0
         arm64_strb_reg code rb rd ra
         arm64_patch_cbz code j0 rd (bytes_len code)
       end
     elif op == 41
-      ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      if ra == dest_reg; arm64_mov_reg code 9 ra; ra = 9; end
-      rb = __na_load_op code b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      if rb == dest_reg; arm64_mov_reg code 10 rb; rb = 10; end
-      arm64_movz code dest_reg 0 0
+      ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if ra != dest_reg
+        if rb == dest_reg; arm64_mov_reg code 10 rb; rb = 10; end
+        arm64_movz code dest_reg 0 0
+      end
       j0 = bytes_len code
       arm64_cbz code ra 0
       arm64_ldrsw_reg_lsl2 code dest_reg ra rb
       arm64_patch_cbz code j0 ra (bytes_len code)
       emit_store_res = 1
     elif op == 42
-      rd = __na_load_op code dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      ra = __na_load_op code a 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      rb = __na_load_op code b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rd = __na_load_op na dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      ra = __na_load_op na a 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rb = __na_load_op na b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
       j0 = bytes_len code
       arm64_cbz code rd 0
       arm64_str_w_reg_lsl2 code rb rd ra
       arm64_patch_cbz code j0 rd (bytes_len code)
     elif op == 43
       # FIELD_GET dst, ptr_slot=a, byte_off=b
-      ra = __na_load_op code a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      if ra == dest_reg; arm64_mov_reg code 9 ra; ra = 9; end
-      arm64_movz code dest_reg 0 0
+      ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if ra != dest_reg
+        arm64_movz code dest_reg 0 0
+      end
       j0 = bytes_len code
       arm64_cbz code ra 0
       if b >= 0 && b <= 32760 && (b & 7) == 0
@@ -7279,8 +7542,8 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       emit_store_res = 1
     elif op == 44
       # FIELD_SET ptr_slot=dst, byte_off=a, val_slot=b
-      rd = __na_load_op code dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      rb = __na_load_op code b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rd = __na_load_op na dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rb = __na_load_op na b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
       j0 = bytes_len code
       arm64_cbz code rd 0
       if a >= 0 && a <= 32760 && (a & 7) == 0
@@ -7297,9 +7560,10 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       clob_x0 = __na_emit_builtin na a b dest_reg bflags arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
       if clob_x0 != 0
         if dest_reg != 0
-          arm64_mov_reg code dest_reg 0
+          __na_mov_reg code dest_reg 0
         end
         cache_slot = (-1)
+        __na_st_clear na
       end
       emit_store_res = 1
     elif op == 46
@@ -7311,13 +7575,15 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
     if is_const_res != 0
       if fuse_ret != 0
         arm64_mov_imm64 code 0 c_res
-        vec_push ret_fix (bytes_len code)
-        arm64_b code 0
+        is_last_ret = if eff_idx + 1 == n_insns && is_target[n_insns] == 0 then 1 else 0 end
+        __na_emit_ret code ret_fix frameless_zero is_last_ret
+        last_was_term = 1
         pc += 4
         idx += 1
         pc_offs[idx] = bytes_len code
         cur_bb += 1
         cache_slot = (-1)
+        __na_st_clear na
       else
         if eff_dst >= 0 && eff_dst < nl && glob_const[eff_dst] == 0
           const_seen[eff_dst] = const_gen
@@ -7325,6 +7591,8 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         end
         if dest_reg != 0
           arm64_mov_imm64 code dest_reg c_res
+          __na_st_inval_reg na dest_reg
+          __na_st_inval_slot na eff_dst
         else
           can_defer = 0
           if eff_dst >= 0 && eff_dst < nl
@@ -7338,14 +7606,17 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
             if cache_slot == eff_dst
               cache_slot = (-1)
             end
+            __na_st_inval_slot na eff_dst
           elif c_res == 0
             __na_store_sp code 31 slot_off[eff_dst]
+            __na_st_set na eff_dst 31
             if cache_slot == eff_dst
               cache_slot = (-1)
             end
           else
             arm64_mov_imm64 code 0 c_res
             __na_store_sp code 0 slot_off[eff_dst]
+            __na_st_inval_slot na eff_dst
             cache_slot = eff_dst
           end
         end
@@ -7357,18 +7628,24 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       end
     elif emit_store_res != 0
       if fuse_ret != 0
-        vec_push ret_fix (bytes_len code)
-        arm64_b code 0
+        is_last_ret = if eff_idx + 1 == n_insns && is_target[n_insns] == 0 then 1 else 0 end
+        __na_emit_ret code ret_fix frameless_zero is_last_ret
+        last_was_term = 1
         pc += 4
         idx += 1
         pc_offs[idx] = bytes_len code
         cur_bb += 1
         cache_slot = (-1)
+        __na_st_clear na
       else
         if eff_dst >= 0 && eff_dst < nl
           const_seen[eff_dst] = 0
         end
-        if dest_reg == 0
+        if dest_reg != 0
+          __na_st_inval_reg na dest_reg
+          __na_st_inval_slot na eff_dst
+        else
+          __na_st_inval_slot na eff_dst
           if eff_dst >= 0 && eff_dst < nl && use_cnt[eff_dst] == 0
             # Result is never read — elide dead stack store!
             cache_slot = (-1)
@@ -7393,8 +7670,10 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
   end
   pc_offs[n_insns] = bytes_len code
 
-  # Fallthrough return 0 + shared AAPCS64 epilogue restoring ONLY allocated callee-saved pairs.
-  arm64_movz code 0 0 0
+  # Fallthrough return 0 (elided when unreachable!) + shared AAPCS64 epilogue restoring ONLY allocated callee-saved pairs.
+  if last_was_term == 0 || is_target[n_insns] != 0
+    arm64_movz code 0 0 0
+  end
   epilogue_off = bytes_len code
   if frame >= 4096
     f_hi = frame >> 12
@@ -7414,7 +7693,9 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
   if need_fp != 0
     arm64_ldp_post code 29 30 31 16
   end
-  arm64_ret code
+  if frameless_zero == 0 || last_was_term == 0 || is_target[n_insns] != 0
+    arm64_ret code
+  end
 
   # Backpatch all intra-function B / CBZ / CBNZ / B.cond branches and RET jumps.
   nfix = vec_len fix_off

@@ -508,8 +508,6 @@ fn ensure_inverted_lut(
 
 fn infix_op(tok: &str) -> Option<(u8, &'static str)> {
     Some(match tok {
-        "||" => (1, "or"),
-        "&&" => (2, "and"),
         "|" => (3, "or"),
         "^" => (4, "xor"),
         "&" => (5, "and"),
@@ -530,8 +528,321 @@ fn infix_op(tok: &str) -> Option<(u8, &'static str)> {
     })
 }
 
-/// Desugars whitespace-separated infix expressions (`a + b * c`, `ch >= 'a' && ch <= 'z'`, `!x`)
-/// into flat prefix SSA statements pushed onto `pre`, returning a prefix token slice.
+/// Returns `true` if `toks` is wrapped in a single outermost pair of balanced parentheses
+/// `( ... )` spanning `0..toks.len()` with at least 2 inner tokens.
+/// Single-token `(ident)` is intentionally NOT stripped so `desugar_parens` still emits a
+/// `Let(__sub, Val(Var(ident)))` binding that `rewrite_io_expr_call` resolves as a 0-arg call
+/// (e.g., `arr[i] = (X64_RAX)` or `0 != 0 && (tick)`).
+fn has_outer_parens(toks: &[String]) -> bool {
+    if toks.len() < 4 || toks[0] != "(" || toks.last().map(String::as_str) != Some(")") {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, tok) in toks.iter().enumerate() {
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 && i + 1 < toks.len() {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
+/// If `toks` is a single outermost inline conditional expression
+/// `if <cond> then <a> [elif <c2> then <a2>]* else <b> end`, returns
+/// `Some((then_idx, else_or_elif_idx, is_elif))`.
+fn find_inline_if_split(toks: &[String]) -> Option<(usize, usize, bool)> {
+    if toks.len() < 6 || toks[0] != "if" || toks.last().map(String::as_str) != Some("end") {
+        return None;
+    }
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut if_depth = 0usize;
+    let mut then_pos = None;
+    let mut else_pos = None;
+    let mut is_elif = false;
+    for (i, tok) in toks.iter().enumerate().take(toks.len() - 1).skip(1) {
+        match tok.as_str() {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = paren_depth.saturating_sub(1),
+            "[" => bracket_depth += 1,
+            "]" => bracket_depth = bracket_depth.saturating_sub(1),
+            "if" if paren_depth == 0 && bracket_depth == 0 => if_depth += 1,
+            "end" if paren_depth == 0 && bracket_depth == 0 => {
+                if if_depth == 0 {
+                    // Outermost `if` closed before the last token (e.g. `if ... end + if ... end`).
+                    return None;
+                }
+                if_depth -= 1;
+            }
+            "then"
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && if_depth == 0
+                    && then_pos.is_none() =>
+            {
+                then_pos = Some(i);
+            }
+            "elif"
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && if_depth == 0
+                    && then_pos.is_some()
+                    && else_pos.is_none() =>
+            {
+                else_pos = Some(i);
+                is_elif = true;
+            }
+            "else"
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && if_depth == 0
+                    && then_pos.is_some()
+                    && else_pos.is_none() =>
+            {
+                else_pos = Some(i);
+            }
+            _ => {}
+        }
+    }
+    if paren_depth != 0 || bracket_depth != 0 || if_depth != 0 {
+        return None;
+    }
+    Some((then_pos?, else_pos?, is_elif))
+}
+
+/// If `toks[start]` starts an embedded inline `if <cond> then <a> [elif ...]* else <b> end`,
+/// returns the index of its matching `end`.
+fn find_embedded_inline_if_end(toks: &[String], start: usize) -> Option<usize> {
+    if toks.get(start).map(String::as_str) != Some("if") {
+        return None;
+    }
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut if_depth = 0usize;
+    let mut has_then = false;
+    let mut has_else = false;
+    for (j, tok) in toks.iter().enumerate().skip(start + 1) {
+        match tok.as_str() {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = paren_depth.saturating_sub(1),
+            "[" => bracket_depth += 1,
+            "]" => bracket_depth = bracket_depth.saturating_sub(1),
+            "if" if paren_depth == 0 && bracket_depth == 0 => if_depth += 1,
+            "then" if paren_depth == 0 && bracket_depth == 0 && if_depth == 0 => {
+                has_then = true;
+            }
+            "elif" | "else"
+                if paren_depth == 0 && bracket_depth == 0 && if_depth == 0 && has_then =>
+            {
+                has_else = true;
+            }
+            "end" if paren_depth == 0 && bracket_depth == 0 => {
+                if if_depth == 0 {
+                    return if has_then && has_else { Some(j) } else { None };
+                }
+                if_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Finds the rightmost lowest-precedence top-level short-circuiting logical operator
+/// (`||` prec 1, `&&` prec 2) outside `(...)`, `[...]`, and `if ... end`.
+/// Returns `Some((index, is_and))`.
+fn find_top_level_short_circuit(toks: &[String]) -> Option<(usize, bool)> {
+    if toks.len() < 3 {
+        return None;
+    }
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut if_depth = 0usize;
+    let mut split: Option<(usize, u8, bool)> = None;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok.as_str() {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = paren_depth.saturating_sub(1),
+            "[" => bracket_depth += 1,
+            "]" => bracket_depth = bracket_depth.saturating_sub(1),
+            "if" if paren_depth == 0 && bracket_depth == 0 => if_depth += 1,
+            "end" if paren_depth == 0 && bracket_depth == 0 => {
+                if_depth = if_depth.saturating_sub(1);
+            }
+            "||" if i > 0
+                && i + 1 < toks.len()
+                && paren_depth == 0
+                && bracket_depth == 0
+                && if_depth == 0
+                && split.is_none_or(|(_, best_prec, _)| 1 <= best_prec) =>
+            {
+                split = Some((i, 1, false));
+            }
+            "&&" if i > 0
+                && i + 1 < toks.len()
+                && paren_depth == 0
+                && bracket_depth == 0
+                && if_depth == 0
+                && split.is_none_or(|(_, best_prec, _)| 2 <= best_prec) =>
+            {
+                split = Some((i, 2, true));
+            }
+            _ => {}
+        }
+    }
+    split.map(|(idx, _, is_and)| (idx, is_and))
+}
+
+/// Evaluates a token slice representing a sub-expression into a single `IoArg`, emitting any
+/// needed statements into `stmts`.
+fn eval_subexpr_to_arg(
+    toks: &[String],
+    line_no: usize,
+    state: Option<&StateSchema>,
+    tmp_counter: &mut usize,
+    tmp_prefix: &str,
+    stmts: &mut Vec<IoStmt>,
+) -> Result<IoArg, ParseError> {
+    let flat = desugar_expr(toks, line_no, state, tmp_counter, stmts)?;
+    if flat.len() == 1 {
+        parse_io_arg(&flat[0], line_no)
+    } else {
+        let expr = parse_io_expr(&flat, line_no, state)?;
+        let tmp = format!("{tmp_prefix}_{}", *tmp_counter);
+        *tmp_counter += 1;
+        stmts.push(IoStmt::Let {
+            name: tmp.clone(),
+            expr,
+        });
+        Ok(IoArg::Var(tmp))
+    }
+}
+
+/// Unified expression desugarer that preserves exact short-circuiting evaluation order for
+/// inline `if <cond> then <a> [elif ...]* else <b> end`, `&&`, and `||` BEFORE flattening
+/// parenthesized sub-expressions `(...)`, array indexing `arr[...]`, and struct field reads
+/// `st.field` — ensuring untaken branches and short-circuited RHS expressions never execute.
+fn desugar_expr(
+    toks: &[String],
+    line_no: usize,
+    state: Option<&StateSchema>,
+    tmp_counter: &mut usize,
+    pre: &mut Vec<IoStmt>,
+) -> Result<Vec<String>, ParseError> {
+    let mut cur = toks;
+    while has_outer_parens(cur) {
+        cur = &cur[1..cur.len() - 1];
+    }
+
+    // 1. Outermost inline conditional: `if <cond> then <a> [elif <c2> then <a2>]* else <b> end`
+    if let Some((ti, ei, is_elif)) = find_inline_if_split(cur) {
+        let cond_arg = eval_subexpr_to_arg(
+            &cur[1..ti],
+            line_no,
+            state,
+            tmp_counter,
+            "__ifc",
+            pre,
+        )?;
+        let res_var = format!("__ifr_{}", *tmp_counter);
+        *tmp_counter += 1;
+        pre.push(IoStmt::Let {
+            name: res_var.clone(),
+            expr: IoExpr::Val(IoArg::Lit(0)),
+        });
+        let mut then_body = Vec::new();
+        let then_toks =
+            desugar_expr(&cur[ti + 1..ei], line_no, state, tmp_counter, &mut then_body)?;
+        let then_expr = parse_io_expr(&then_toks, line_no, state)?;
+        then_body.push(IoStmt::Set {
+            name: res_var.clone(),
+            expr: then_expr,
+        });
+        let mut else_body = Vec::new();
+        let else_slice: Vec<String> = if is_elif {
+            let mut v = Vec::with_capacity(cur.len() - ei);
+            v.push("if".to_string());
+            v.extend_from_slice(&cur[ei + 1..]);
+            v
+        } else {
+            cur[ei + 1..cur.len() - 1].to_vec()
+        };
+        let else_toks =
+            desugar_expr(&else_slice, line_no, state, tmp_counter, &mut else_body)?;
+        let else_expr = parse_io_expr(&else_toks, line_no, state)?;
+        else_body.push(IoStmt::Set {
+            name: res_var.clone(),
+            expr: else_expr,
+        });
+        pre.push(IoStmt::If {
+            cond: cond_arg,
+            body: then_body,
+            else_body,
+        });
+        return Ok(vec![res_var]);
+    }
+
+    // 2. Short-circuiting logical `||` (prec 1) and `&&` (prec 2) returning canonical 0/1.
+    if let Some((idx, is_and)) = find_top_level_short_circuit(cur) {
+        let lhs_arg = eval_subexpr_to_arg(
+            &cur[..idx],
+            line_no,
+            state,
+            tmp_counter,
+            "__sc_l",
+            pre,
+        )?;
+        let res_var = format!("__sc_{}", *tmp_counter);
+        *tmp_counter += 1;
+        pre.push(IoStmt::Let {
+            name: res_var.clone(),
+            expr: IoExpr::Val(IoArg::Lit(if is_and { 0 } else { 1 })),
+        });
+        let mut rhs_body = Vec::new();
+        let rhs_arg = eval_subexpr_to_arg(
+            &cur[idx + 1..],
+            line_no,
+            state,
+            tmp_counter,
+            "__sc_r",
+            &mut rhs_body,
+        )?;
+        rhs_body.push(IoStmt::Set {
+            name: res_var.clone(),
+            expr: IoExpr::Bin {
+                op: BinOp::Ne,
+                a: rhs_arg,
+                b: IoArg::Lit(0),
+            },
+        });
+        if is_and {
+            pre.push(IoStmt::If {
+                cond: lhs_arg,
+                body: rhs_body,
+                else_body: Vec::new(),
+            });
+        } else {
+            pre.push(IoStmt::If {
+                cond: lhs_arg,
+                body: Vec::new(),
+                else_body: rhs_body,
+            });
+        }
+        return Ok(vec![res_var]);
+    }
+
+    // 3. Flatten parenthesized sub-expressions, indexing, embedded inline `if`, and field reads.
+    let flat = desugar_parens(cur, line_no, state, tmp_counter, pre)?;
+    // 4. Lower remaining non-short-circuiting infix ops, unary `!`/`-`, and handle shorthands.
+    desugar_infix(&flat, line_no, state, tmp_counter, pre)
+}
+
+/// Desugars whitespace-separated non-short-circuiting infix expressions (`a + b * c`, `!x`)
+/// and slice/bytes-handle shorthands into flat prefix SSA statements pushed onto `pre`.
 /// Prefix expressions containing no infix operator tokens pass through untouched!
 fn desugar_infix(
     toks: &[String],
@@ -540,76 +851,6 @@ fn desugar_infix(
     tmp_counter: &mut usize,
     pre: &mut Vec<IoStmt>,
 ) -> Result<Vec<String>, ParseError> {
-    // Inline short-circuiting conditional expression: `if <cond> then <a> [elif <c2> then <a2>]* else <b> end`
-    if toks.len() >= 6 && toks[0] == "if" && toks.last().map(String::as_str) == Some("end") {
-        let mut depth = 0usize;
-        let mut then_pos = None;
-        let mut else_pos = None;
-        let mut is_elif = false;
-        for (i, tok) in toks.iter().enumerate().take(toks.len() - 1).skip(1) {
-            match tok.as_str() {
-                "if" => depth += 1,
-                "end" => depth = depth.saturating_sub(1),
-                "then" if depth == 0 && then_pos.is_none() => then_pos = Some(i),
-                "elif" if depth == 0 && then_pos.is_some() && else_pos.is_none() => {
-                    else_pos = Some(i);
-                    is_elif = true;
-                }
-                "else" if depth == 0 && then_pos.is_some() && else_pos.is_none() => {
-                    else_pos = Some(i);
-                }
-                _ => {}
-            }
-        }
-        if let (Some(ti), Some(ei)) = (then_pos, else_pos) {
-            let cond_toks = desugar_infix(&toks[1..ti], line_no, state, tmp_counter, pre)?;
-            let cond_arg = if cond_toks.len() == 1 {
-                parse_io_arg(&cond_toks[0], line_no)?
-            } else {
-                let ce = parse_io_expr(&cond_toks, line_no, state)?;
-                let ct = format!("__ifc_{}", *tmp_counter);
-                *tmp_counter += 1;
-                pre.push(IoStmt::Let { name: ct.clone(), expr: ce });
-                IoArg::Var(ct)
-            };
-            let res_var = format!("__ifr_{}", *tmp_counter);
-            *tmp_counter += 1;
-            pre.push(IoStmt::Let {
-                name: res_var.clone(),
-                expr: IoExpr::Val(IoArg::Lit(0)),
-            });
-            let mut then_body = Vec::new();
-            let then_toks =
-                desugar_infix(&toks[ti + 1..ei], line_no, state, tmp_counter, &mut then_body)?;
-            let then_expr = parse_io_expr(&then_toks, line_no, state)?;
-            then_body.push(IoStmt::Set {
-                name: res_var.clone(),
-                expr: then_expr,
-            });
-            let mut else_body = Vec::new();
-            let else_slice: Vec<String> = if is_elif {
-                let mut v = Vec::with_capacity(toks.len() - ei);
-                v.push("if".to_string());
-                v.extend_from_slice(&toks[ei + 1..]);
-                v
-            } else {
-                toks[ei + 1..toks.len() - 1].to_vec()
-            };
-            let else_toks =
-                desugar_infix(&else_slice, line_no, state, tmp_counter, &mut else_body)?;
-            let else_expr = parse_io_expr(&else_toks, line_no, state)?;
-            else_body.push(IoStmt::Set {
-                name: res_var.clone(),
-                expr: else_expr,
-            });
-            pre.push(IoStmt::If {
-                cond: cond_arg,
-                body: then_body,
-                else_body,
-            });
-            return Ok(vec![res_var]);
-        }
-    }
     // Safe short-circuiting slice equality against string literal: `str_eq <ptr> <len> "<lit>"`
     if toks.len() == 4
         && toks[0] == "str_eq"
@@ -1035,8 +1276,7 @@ fn desugar_parens(
                     message: "empty `()` sub-expression".into(),
                 });
             }
-            let inner = desugar_parens(&toks[i + 1..j], line_no, state, tmp_counter, pre)?;
-            let inner_in = desugar_infix(&inner, line_no, state, tmp_counter, pre)?;
+            let inner_in = desugar_expr(&toks[i + 1..j], line_no, state, tmp_counter, pre)?;
             let expr = parse_io_expr(&inner_in, line_no, state)?;
             let tmp = format!("__sub_{}", *tmp_counter);
             *tmp_counter += 1;
@@ -1046,6 +1286,13 @@ fn desugar_parens(
             });
             flat.push(tmp);
             i = j + 1;
+        } else if toks[i] == "if"
+            && let Some(end_idx) = find_embedded_inline_if_end(toks, i)
+        {
+            let res_toks =
+                desugar_expr(&toks[i..=end_idx], line_no, state, tmp_counter, pre)?;
+            flat.extend(res_toks);
+            i = end_idx + 1;
         } else if is_ident(&toks[i]) && i + 1 < toks.len() && toks[i + 1] == "[" {
             let var = toks[i].clone();
             let mut depth = 1usize;
@@ -1066,8 +1313,7 @@ fn desugar_parens(
                     message: format!("invalid array index `{var}[...]`"),
                 });
             }
-            let inner = desugar_parens(&toks[i + 2..j], line_no, state, tmp_counter, pre)?;
-            let inner_in = desugar_infix(&inner, line_no, state, tmp_counter, pre)?;
+            let inner_in = desugar_expr(&toks[i + 2..j], line_no, state, tmp_counter, pre)?;
             let idx_arg = if inner_in.len() == 1 {
                 parse_io_arg(&inner_in[0], line_no)?
             } else {
@@ -1121,15 +1367,8 @@ fn parse_if_chain(
     ctx: &mut IoParseCtx<'_>,
 ) -> Result<Vec<IoStmt>, ParseError> {
     let mut stmts = Vec::new();
-    let flat_p = desugar_parens(
+    let flat_cond = desugar_expr(
         cond_toks,
-        line_no,
-        ctx.state,
-        &mut ctx.tmp_counter,
-        &mut stmts,
-    )?;
-    let flat_cond = desugar_infix(
-        &flat_p,
         line_no,
         ctx.state,
         &mut ctx.tmp_counter,
@@ -1187,14 +1426,13 @@ fn parse_match_block(
         });
     }
     let mut out = Vec::new();
-    let flat_p = desugar_parens(
+    let flat_in = desugar_expr(
         expr_toks,
         line_no,
         ctx.state,
         &mut ctx.tmp_counter,
         &mut out,
     )?;
-    let flat_in = desugar_infix(&flat_p, line_no, ctx.state, &mut ctx.tmp_counter, &mut out)?;
     let scrut_expr = parse_io_expr(&flat_in, line_no, ctx.state)?;
     let scrut_var = format!("__match_{}", ctx.tmp_counter);
     ctx.tmp_counter += 1;
@@ -1410,14 +1648,13 @@ fn parse_pmatch_block(
     }
     let tag_toks = &expr_toks[..expr_toks.len() - 1];
     let mut out = Vec::new();
-    let flat_p = desugar_parens(
+    let flat_in = desugar_expr(
         tag_toks,
         line_no,
         ctx.state,
         &mut ctx.tmp_counter,
         &mut out,
     )?;
-    let flat_in = desugar_infix(&flat_p, line_no, ctx.state, &mut ctx.tmp_counter, &mut out)?;
     let scrut_expr = parse_io_expr(&flat_in, line_no, ctx.state)?;
     let scrut_var = format!("__pmatch_{}", ctx.tmp_counter);
     ctx.tmp_counter += 1;
@@ -1674,15 +1911,13 @@ fn parse_io_stmts_until(
         if let Some(close_br) = arr_assign {
             let var = toks[0].clone();
             let op_tok = toks[close_br + 1].as_str();
-            let idx_p = desugar_parens(
+            let idx_in = desugar_expr(
                 &toks[2..close_br],
                 *line_no,
                 ctx.state,
                 &mut ctx.tmp_counter,
                 &mut out,
             )?;
-            let idx_in =
-                desugar_infix(&idx_p, *line_no, ctx.state, &mut ctx.tmp_counter, &mut out)?;
             let idx_arg = if idx_in.len() == 1 {
                 parse_io_arg(&idx_in[0], *line_no)?
             } else {
@@ -1695,15 +1930,13 @@ fn parse_io_stmts_until(
                 });
                 IoArg::Var(it)
             };
-            let rhs_p = desugar_parens(
+            let rhs_in = desugar_expr(
                 &toks[close_br + 2..],
                 *line_no,
                 ctx.state,
                 &mut ctx.tmp_counter,
                 &mut out,
             )?;
-            let rhs_in =
-                desugar_infix(&rhs_p, *line_no, ctx.state, &mut ctx.tmp_counter, &mut out)?;
             let rhs_expr = parse_io_expr(&rhs_in, *line_no, ctx.state)?;
             let mut val_arg = match rhs_expr {
                 IoExpr::Val(a) => a,
@@ -1794,15 +2027,8 @@ fn parse_io_stmts_until(
                     out.push(IoStmt::Return { expr: None });
                 } else {
                     let mut pre = Vec::new();
-                    let flat_p = desugar_parens(
+                    let flat = desugar_expr(
                         &toks[1..],
-                        *line_no,
-                        ctx.state,
-                        &mut ctx.tmp_counter,
-                        &mut pre,
-                    )?;
-                    let flat = desugar_infix(
-                        &flat_p,
                         *line_no,
                         ctx.state,
                         &mut ctx.tmp_counter,
@@ -1821,15 +2047,8 @@ fn parse_io_stmts_until(
                     });
                 }
                 let mut pre = Vec::new();
-                let flat_p = desugar_parens(
+                let flat = desugar_expr(
                     &toks[1..],
-                    *line_no,
-                    ctx.state,
-                    &mut ctx.tmp_counter,
-                    &mut pre,
-                )?;
-                let flat = desugar_infix(
-                    &flat_p,
                     *line_no,
                     ctx.state,
                     &mut ctx.tmp_counter,
@@ -1858,15 +2077,8 @@ fn parse_io_stmts_until(
                     });
                 }
                 let mut pre = Vec::new();
-                let flat_p = desugar_parens(
+                let flat = desugar_expr(
                     &toks[1..],
-                    *line_no,
-                    ctx.state,
-                    &mut ctx.tmp_counter,
-                    &mut pre,
-                )?;
-                let flat = desugar_infix(
-                    &flat_p,
                     *line_no,
                     ctx.state,
                     &mut ctx.tmp_counter,
@@ -2043,15 +2255,8 @@ fn parse_io_stmts_until(
                     });
                 }
                 let mut pre = Vec::new();
-                let flat_p = desugar_parens(
+                let flat_cond = desugar_expr(
                     &toks[1..],
-                    *line_no,
-                    ctx.state,
-                    &mut ctx.tmp_counter,
-                    &mut pre,
-                )?;
-                let flat_cond = desugar_infix(
-                    &flat_p,
                     *line_no,
                     ctx.state,
                     &mut ctx.tmp_counter,
@@ -2099,15 +2304,8 @@ fn parse_io_stmts_until(
                     && toks.last().map(String::as_str) == Some("end")
                     && toks.iter().any(|t| t == "then")
                 {
-                    let flat = desugar_parens(
+                    let flat = desugar_expr(
                         &toks,
-                        *line_no,
-                        ctx.state,
-                        &mut ctx.tmp_counter,
-                        &mut out,
-                    )?;
-                    let flat = desugar_infix(
-                        &flat,
                         *line_no,
                         ctx.state,
                         &mut ctx.tmp_counter,
@@ -2119,6 +2317,24 @@ fn parse_io_stmts_until(
                     let chain = parse_if_chain(&toks[1..], *line_no, lines, pos, ctx)?;
                     out.extend(chain);
                 }
+            }
+            "set" => {
+                if toks.len() < 3 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "set expects: set <var> <expr...>".into(),
+                    });
+                }
+                let name = toks[1].clone();
+                let rhs = desugar_expr(
+                    &toks[2..],
+                    *line_no,
+                    ctx.state,
+                    &mut ctx.tmp_counter,
+                    &mut out,
+                )?;
+                let expr = parse_io_expr(&rhs, *line_no, ctx.state)?;
+                out.push(IoStmt::Set { name, expr });
             }
             "match" => {
                 let stmts = parse_match_block(&toks[1..], *line_no, lines, pos, ctx)?;
@@ -2132,15 +2348,8 @@ fn parse_io_stmts_until(
                 // Assignment / compound assignment / typed local / struct field write.
                 let lhs = toks[0].as_str();
                 let op_tok = toks[1].as_str();
-                let rhs_p = desugar_parens(
+                let rhs_in = desugar_expr(
                     &toks[2..],
-                    *line_no,
-                    ctx.state,
-                    &mut ctx.tmp_counter,
-                    &mut out,
-                )?;
-                let rhs_in = desugar_infix(
-                    &rhs_p,
                     *line_no,
                     ctx.state,
                     &mut ctx.tmp_counter,
@@ -2271,6 +2480,18 @@ fn parse_io_stmts_until(
                 }
             }
             _ => {
+                if find_top_level_short_circuit(&toks).is_some() {
+                    let rhs = desugar_expr(
+                        &toks,
+                        *line_no,
+                        ctx.state,
+                        &mut ctx.tmp_counter,
+                        &mut out,
+                    )?;
+                    let expr = parse_io_expr(&rhs, *line_no, ctx.state)?;
+                    out.push(IoStmt::Expr(expr));
+                    continue;
+                }
                 let flat = desugar_parens(
                     &toks,
                     *line_no,
@@ -3121,28 +3342,10 @@ fn parse_io_stmts_until(
                             vec: parse_io_arg(&flat[1], *line_no)?,
                         });
                     }
-                    "set" => {
-                        if flat.len() < 3 {
-                            return Err(ParseError {
-                                line: *line_no,
-                                message: "set expects: set <var> <expr...>".into(),
-                            });
-                        }
-                        let name = flat[1].clone();
-                        let rhs = desugar_infix(
-                            &flat[2..],
-                            *line_no,
-                            ctx.state,
-                            &mut ctx.tmp_counter,
-                            &mut out,
-                        )?;
-                        let expr = parse_io_expr(&rhs, *line_no, ctx.state)?;
-                        out.push(IoStmt::Set { name, expr });
-                    }
                     _ => {
                         if fis_assign {
                             let name = flat[0].clone();
-                            let rhs = desugar_infix(
+                            let rhs = desugar_expr(
                                 &flat[2..],
                                 *line_no,
                                 ctx.state,
@@ -3152,7 +3355,7 @@ fn parse_io_stmts_until(
                             let expr = parse_io_expr(&rhs, *line_no, ctx.state)?;
                             out.push(IoStmt::Let { name, expr });
                         } else {
-                            let rhs = desugar_infix(
+                            let rhs = desugar_expr(
                                 &flat,
                                 *line_no,
                                 ctx.state,
