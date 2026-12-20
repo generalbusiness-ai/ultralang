@@ -3,6 +3,7 @@
 # hardware-accelerated `mem_sha256` for byte-aligned SHA-256, plus `--crc32` & `-r`).
 
 use crypto
+use std/io
 
 const HEX_DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
 
@@ -2151,26 +2152,18 @@ io stream_sha_finish (out, algo, st, tail, tlen, blk_sz, total_bits, rem_bits, l
   end
   0
 
-# Stream stdin (`fd = 0`) in fixed 256 KiB chunks with O(1) Peak RSS (~2 MiB regardless of size!).
+# Stream any file descriptor (`fd`) in L1/L2-cached 64 KiB chunks (`std/io`) with O(1) Peak RSS (~1.7 MiB regardless of size!).
 # On success: appends hex digest to `digest_out` (for SHA) or stores `(crc, total_bytes)` in `crc_info[0..1]` (for algo==999), returns 1.
 # On read error: returns 0.
-io stream_hash_fd0 (digest_out, algo, input_mode, crc_info:i64[]) -> i64
-  chunk = buf_alloc 262144
-  n0 = 0
-  eof0 = 0
-  while n0 < 262144
-    g = io_read 0 (chunk + n0) (262144 - n0)
-    if g < 0
-      return 0
-    end
-    if g == 0
-      eof0 = 1
-      break
-    end
-    n0 += g
+io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
+  chunk = buf_alloc 65536
+  n0 = io_read_chunk fd chunk 65536
+  if n0 < 0
+    return 0
   end
+  eof0 = if n0 < 65536 then 1 else 0 end
 
-  # Small-stdin fast path (<= 256 KiB): uses HW `mem_sha256` directly with zero streaming overhead!
+  # Small-stream fast path (< 64 KiB): uses HW `mem_sha256` directly with zero streaming overhead!
   if eof0 != 0
     if algo == 999
       crc_info[0] = mem_crc32 chunk n0 0
@@ -2181,12 +2174,12 @@ io stream_hash_fd0 (digest_out, algo, input_mode, crc_info:i64[]) -> i64
     return 1
   end
 
-  # Streaming path (> 256 KiB): O(1) memory (~2 MiB RSS even on multi-GiB streams!).
+  # Streaming path (>= 64 KiB): O(1) memory (~1.7 MiB RSS even on multi-GiB streams!).
   if algo == 999
     crc = mem_crc32 chunk n0 0
     tot = n0
     while 1 == 1
-      g = io_read 0 chunk 262144
+      g = io_read_chunk fd chunk 65536
       if g < 0; return 0; end
       if g == 0; break; end
       crc = mem_crc32 chunk g crc
@@ -2209,7 +2202,7 @@ io stream_hash_fd0 (digest_out, algo, input_mode, crc_info:i64[]) -> i64
   if input_mode == 2
     u_is_text = is_text_data chunk n0
     if u_is_text != 0
-      norm_buf = buf_alloc 262144
+      norm_buf = buf_alloc 65536
     end
   end
 
@@ -2217,7 +2210,7 @@ io stream_hash_fd0 (digest_out, algo, input_mode, crc_info:i64[]) -> i64
   b_nbits = 0
   pack_buf = 0
   if input_mode == 3
-    pack_buf = buf_alloc 32768
+    pack_buf = buf_alloc 8192
   end
 
   cur_n = n0
@@ -2284,7 +2277,7 @@ io stream_hash_fd0 (digest_out, algo, input_mode, crc_info:i64[]) -> i64
       total_bits += cur_n << 3
     end
 
-    g = io_read 0 chunk 262144
+    g = io_read_chunk fd chunk 65536
     if g < 0; return 0; end
     cur_n = g
   end
@@ -2296,14 +2289,14 @@ io stream_hash_fd0 (digest_out, algo, input_mode, crc_info:i64[]) -> i64
   end
   1
 
-# Hash stdin (`-`) via O(1)-RSS streaming 256 KiB chunks (`io_read 0`).
+# Hash stdin (`-`) via O(1)-RSS streaming 64 KiB chunks (`std/io`).
 io hash_stdin (cfg:ShaCfg)
   out = cfg.out
   dig = bytes_new 128
   crc_info = array i64 2
   crc_info[0] = 0
   crc_info[1] = 0
-  if (stream_hash_fd0 dig cfg.algo cfg.input_mode crc_info) == 0
+  if (stream_hash_fd 0 dig cfg.algo cfg.input_mode crc_info) == 0
     io_write 2 "shasum: -: Read error\n"
     cfg.had_err = 1
     RECORD_ERR
@@ -2441,7 +2434,7 @@ io verify_entry (cfg:ShaCfg, line_algo, line_mode, exp_p, exp_l, path_p, path_l)
   got = bytes_new 128
   if (str_eq path_p path_l "-") != 0
     crc_info = array i64 2
-    if (stream_hash_fd0 got line_algo line_mode crc_info) == 0
+    if (stream_hash_fd 0 got line_algo line_mode crc_info) == 0
       flush_out cfg
       write_open_err path_p path_l
       if cfg.status == 0

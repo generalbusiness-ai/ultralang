@@ -39,6 +39,15 @@ struct __UWFn
   nw_ref: i64
   cv_ref: i64
   start_pc: i64
+  cfg_mode: i64
+  blk_prefix: i64
+  disp_id: i64
+  loop_hdr: i64
+  loop_end: i64
+  pre_cnt: i64
+  in_cnt: i64
+  out_cnt: i64
+  last_term: i64
 end
 
 # =============================================================================
@@ -5262,7 +5271,11 @@ io __nw_emit_tree_val (c:bytes, st:__UWFn, tidx)
   if op == 2
     __nw_push_slot c st a
   elif op == 3
-    if b >= 0 && b < st.nl && (ptr_read_i64 ec_p (b << 3)) != 0 && (ptr_read_i64 kv_p (b << 3)) == 0
+    if b >= 0 && st.stack_slot == b && a != b
+      __nw_push_slot c st b
+      __nw_push_slot c st a
+      wasm_i64_add c
+    elif b >= 0 && b < st.nl && (ptr_read_i64 ec_p (b << 3)) != 0 && (ptr_read_i64 kv_p (b << 3)) == 0
       __nw_push_slot c st a
     else
       __nw_push_slot c st a
@@ -5278,7 +5291,11 @@ io __nw_emit_tree_val (c:bytes, st:__UWFn, tidx)
       wasm_i64_sub c
     end
   elif op == 5
-    if b >= 0 && b < st.nl && (ptr_read_i64 ec_p (b << 3)) != 0 && (ptr_read_i64 kv_p (b << 3)) == 1
+    if b >= 0 && st.stack_slot == b && a != b
+      __nw_push_slot c st b
+      __nw_push_slot c st a
+      wasm_i64_mul c
+    elif b >= 0 && b < st.nl && (ptr_read_i64 ec_p (b << 3)) != 0 && (ptr_read_i64 kv_p (b << 3)) == 1
       __nw_push_slot c st a
     else
       __nw_push_slot c st a
@@ -5297,25 +5314,38 @@ io __nw_emit_tree_val (c:bytes, st:__UWFn, tidx)
       __nw_push_slot c st a
       __nw_push_slot c st b
       if op == 6; wasm_i64_div_s c; else; wasm_i64_rem_s c; end
+    elif op == 7
+      # Safe signed rem: b == 0 || b == -1 <=> (u64)(b + 1) <= 1 -> 0 (no 11-byte INT64_MIN!)
+      __nw_push_slot c st b
+      wasm_i64_const c 1
+      wasm_i64_add c
+      wasm_i64_const c 1
+      wasm_i64_le_u c
+      wasm_if c (WASM_I64)
+      wasm_i64_const c 0
+      wasm_else c
+      __nw_push_slot c st a
+      __nw_push_slot c st b
+      wasm_i64_rem_s c
+      wasm_end c
     else
+      # Safe signed div: b == 0 -> 0; b == -1 -> 0 - a (wraps INT64_MIN to INT64_MIN, 0 extra consts!)
       __nw_push_slot c st b
       wasm_i64_eqz c
       wasm_if c (WASM_I64)
       wasm_i64_const c 0
       wasm_else c
-      __nw_push_slot c st a
-      wasm_i64_const c (1 << 63)
-      wasm_i64_eq c
       __nw_push_slot c st b
       wasm_i64_const c (-1)
       wasm_i64_eq c
-      wasm_i32_and c
       wasm_if c (WASM_I64)
-      if op == 6; wasm_i64_const c (1 << 63); else; wasm_i64_const c 0; end
+      wasm_i64_const c 0
+      __nw_push_slot c st a
+      wasm_i64_sub c
       wasm_else c
       __nw_push_slot c st a
       __nw_push_slot c st b
-      if op == 6; wasm_i64_div_s c; else; wasm_i64_rem_s c; end
+      wasm_i64_div_s c
       wasm_end c
       wasm_end c
     end
@@ -5346,16 +5376,31 @@ io __nw_emit_tree_val (c:bytes, st:__UWFn, tidx)
     end
     wasm_i64_extend_i32_u c
   elif op == 14
-    __nw_push_slot c st a
-    __nw_push_slot c st b
+    if b >= 0 && st.stack_slot == b && a != b
+      __nw_push_slot c st b
+      __nw_push_slot c st a
+    else
+      __nw_push_slot c st a
+      __nw_push_slot c st b
+    end
     wasm_i64_and c
   elif op == 15
-    __nw_push_slot c st a
-    __nw_push_slot c st b
+    if b >= 0 && st.stack_slot == b && a != b
+      __nw_push_slot c st b
+      __nw_push_slot c st a
+    else
+      __nw_push_slot c st a
+      __nw_push_slot c st b
+    end
     wasm_i64_or c
   elif op == 16
-    __nw_push_slot c st a
-    __nw_push_slot c st b
+    if b >= 0 && st.stack_slot == b && a != b
+      __nw_push_slot c st b
+      __nw_push_slot c st a
+    else
+      __nw_push_slot c st a
+      __nw_push_slot c st b
+    end
     wasm_i64_xor c
   elif op == 17
     if (__nw_is_const_val st b 0) != 0
@@ -5752,6 +5797,36 @@ io __nw_tree_first_slot (cv:vec, start_pc, st:__UWFn, slot, req_single, depth)
   end
   return -1
 
+# Checks whether evaluating `slot` will consume `dst` FIRST off the WASM stack
+# (including commutative right-operand forwarding for `+`, `*`, `&`, `|`, `^`).
+io __nw_tree_matches_first (cv:vec, start_pc, st:__UWFn, slot, dst, req_single, depth)
+  if (__nw_tree_first_slot cv start_pc st slot req_single depth) == dst
+    return 1
+  end
+  if slot < 0 || slot >= st.nl || depth > 32
+    return 0
+  end
+  if (ptr_read_i64 st.elide_const (slot << 3)) != 0
+    return 0
+  end
+  tidx = ptr_read_i64 st.tree_def_idx (slot << 3)
+  if tidx < 0
+    return 0
+  end
+  pc = start_pc + (tidx << 2)
+  op = cv[pc]
+  a = cv[pc + 2]
+  b = cv[pc + 3]
+  if (op == 3 || op == 5 || op == 14 || op == 15 || op == 16) && b == dst && a != dst
+    if dst >= 0 && dst < st.nl && (ptr_read_i64 st.elide_const (dst << 3)) == 0 && (ptr_read_i64 st.tree_def_idx (dst << 3)) < 0
+      return 1
+    end
+  end
+  if op == 2 || op == 3 || op == 4 || op == 5 || (op >= 10 && op <= 20) || op == 24
+    return __nw_tree_matches_first cv start_pc st a dst req_single (depth + 1)
+  end
+  return 0
+
 # Checks if instruction `idx` producing `dst` can forward its i64 result directly
 # on top of the WASM operand stack to the next emitted instruction in `[idx+1, be)`
 # (without a local when `is_single_use != 0`, or via `local.tee` when `is_single_use == 0`).
@@ -5843,19 +5918,16 @@ io __nw_can_forward (u:UltraEnv, cv:vec, start_pc, idx, be, dst, st:__UWFn, is_s
   end
 
   if nop == 30
-    fs = __nw_tree_first_slot cv start_pc st ndst is_single_use 0
-    return if fs == dst then 1 else 0 end
+    return __nw_tree_matches_first cv start_pc st ndst dst is_single_use 0
   end
   if nop == 27
-    fs = __nw_tree_first_slot cv start_pc st ndst is_single_use 0
-    return if fs == dst then 1 else 0 end
+    return __nw_tree_matches_first cv start_pc st ndst dst is_single_use 0
   end
   if nop == 33
     if st.is_wasi == 0
       return 0
     end
-    fs = __nw_tree_first_slot cv start_pc st ndst is_single_use 0
-    return if fs == dst then 1 else 0 end
+    return __nw_tree_matches_first cv start_pc st ndst dst is_single_use 0
   end
   if nop == 38 || nop == 40 || nop == 42 || nop == 44
     if is_single_use != 0
@@ -5875,15 +5947,18 @@ io __nw_can_forward (u:UltraEnv, cv:vec, start_pc, idx, be, dst, st:__UWFn, is_s
     if ndst == na
       return 0
     end
-    fs = __nw_tree_first_slot cv start_pc st na is_single_use 0
-    return if fs == dst then 1 else 0 end
+    return __nw_tree_matches_first cv start_pc st na dst is_single_use 0
   end
   if (nop >= 3 && nop <= 5) || (nop >= 10 && nop <= 20) || nop == 24
+    if (nop == 3 || nop == 5 || nop == 14 || nop == 15 || nop == 16) && nb == dst && na != dst
+      if (ptr_read_i64 st.elide_const (dst << 3)) == 0 && (ptr_read_i64 st.tree_def_idx (dst << 3)) < 0
+        return 1
+      end
+    end
     if is_single_use != 0 && nop != 24 && nb == dst
       return 0
     end
-    fs = __nw_tree_first_slot cv start_pc st na is_single_use 0
-    return if fs == dst then 1 else 0 end
+    return __nw_tree_matches_first cv start_pc st na dst is_single_use 0
   end
   if nop == 8 || nop == 9
     if (__nw_is_const_val st nb 0) != 0
@@ -5976,7 +6051,98 @@ io __nw_emit_store_dst (u:UltraEnv, cv:vec, start_pc, idx, be, body:bytes, dst, 
 
 # Emits a branch (`is_cond=0` unconditional, `is_cond=1` conditional with i32 cond on stack)
 # from live block `cur_lb` to `tlb` within dispatch group `[..., g_end)`.
-io __nw_emit_branch (body:bytes, is_cond, cur_lb, tlb, g_end, n_live, pc_loc, d_disp, d_exit)
+io __nw_emit_branch (body:bytes, is_cond, cur_lb, tlb, g_end, n_live, pc_loc, d_disp, d_exit, st:__UWFn)
+  cm = st.cfg_mode
+  if cm == 1
+    # Mode 1: Pruned forward-only DAG
+    bp_p = st.blk_prefix
+    t = if tlb >= n_live then n_live else tlb end
+    if is_cond == 0
+      if t == cur_lb + 1
+        return 0
+      end
+      d = (ptr_read_i64 bp_p (t << 3)) - (ptr_read_i64 bp_p (cur_lb << 3)) - 1
+      wasm_br body d
+    else
+      d = (ptr_read_i64 bp_p (t << 3)) - (ptr_read_i64 bp_p (cur_lb << 3)) - 1
+      wasm_br_if body d
+    end
+    return 0
+  elif cm == 2
+    # Mode 1.5: Single-loop-header zero-`$pc` / zero-`br_table` lowering
+    t = if tlb >= n_live then n_live else tlb end
+    if is_cond == 0 && t == cur_lb + 1
+      return 0
+    end
+    h = st.loop_hdr
+    lend = st.loop_end
+    pre_p = st.pre_cnt
+    in_p = st.in_cnt
+    out_p = st.out_cnt
+    d = 0
+    if cur_lb < h
+      if t <= h
+        d = (ptr_read_i64 pre_p (t << 3)) - (ptr_read_i64 pre_p (cur_lb << 3)) - 1
+      else
+        open_pre = (ptr_read_i64 pre_p (h << 3)) - (ptr_read_i64 pre_p (cur_lb << 3))
+        out_idx = (ptr_read_i64 out_p (t << 3)) - 1
+        d = open_pre + out_idx
+      end
+    elif cur_lb < lend
+      open_in = (ptr_read_i64 in_p ((lend - 1) << 3)) - (ptr_read_i64 in_p (cur_lb << 3))
+      if t == h
+        d = open_in
+      elif t < lend
+        d = (ptr_read_i64 in_p (t << 3)) - (ptr_read_i64 in_p (cur_lb << 3)) - 1
+      else
+        out_idx = (ptr_read_i64 out_p (t << 3)) - 1
+        d = open_in + 1 + out_idx
+      end
+    else
+      d = (ptr_read_i64 out_p (t << 3)) - (ptr_read_i64 out_p (cur_lb << 3)) - 1
+    end
+    if is_cond == 0
+      wasm_br body d
+    else
+      wasm_br_if body d
+    end
+    return 0
+  elif cm == 3
+    # Mode 2: Compact minimal-dispatch `br_table` loop
+    bp_p = st.blk_prefix
+    did_p = st.disp_id
+    if is_cond == 0
+      if tlb >= n_live
+        if cur_lb < n_live - 1
+          wasm_br body d_exit
+        end
+      elif tlb == cur_lb + 1
+        return 0
+      elif tlb > cur_lb + 1
+        d = (ptr_read_i64 bp_p (tlb << 3)) - (ptr_read_i64 bp_p (cur_lb << 3)) - 1
+        wasm_br body d
+      else
+        wasm_i32_const body (ptr_read_i64 did_p (tlb << 3))
+        wasm_local_set body pc_loc
+        wasm_br body d_disp
+      end
+    else
+      if tlb >= n_live
+        wasm_br_if body d_exit
+      elif tlb > cur_lb
+        d = (ptr_read_i64 bp_p (tlb << 3)) - (ptr_read_i64 bp_p (cur_lb << 3)) - 1
+        wasm_br_if body d
+      else
+        wasm_if body (WASM_VOID)
+        wasm_i32_const body (ptr_read_i64 did_p (tlb << 3))
+        wasm_local_set body pc_loc
+        wasm_br body (d_disp + 1)
+        wasm_end body
+      end
+    end
+    return 0
+  end
+
   if is_cond == 0
     if tlb >= n_live
       if cur_lb < n_live - 1
@@ -6224,7 +6390,7 @@ io __nw_emit_block (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, n_insns, body:byte
     if op == 26
       tgt = (a - start_pc) >> 2
       tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
-      __nw_emit_branch body 0 lb tlb g_end n_live pc_loc d_disp d_exit
+      __nw_emit_branch body 0 lb tlb g_end n_live pc_loc d_disp d_exit st
       ended_term = 1
       break
     elif op == 27
@@ -6287,15 +6453,15 @@ io __nw_emit_block (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, n_insns, body:byte
         __nw_push_slot body st dst
         wasm_i64_eqz body
       end
-      __nw_emit_branch body 1 lb tlb g_end n_live pc_loc d_disp d_exit
+      __nw_emit_branch body 1 lb tlb g_end n_live pc_loc d_disp d_exit st
     elif op == 30
       __nw_push_slot body st dst
       wasm_return body
-      ended_term = 1
+      ended_term = 2
       break
     elif op == 45 && a == 63
       wasm_unreachable body
-      ended_term = 1
+      ended_term = 2
       break
     else
       __nw_emit_insn u nw cv start_pc idx be body op dst a bv st
@@ -6304,8 +6470,9 @@ io __nw_emit_block (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, n_insns, body:byte
   end
 
   if ended_term == 0
-    __nw_emit_branch body 0 lb nlb g_end n_live pc_loc d_disp d_exit
+    __nw_emit_branch body 0 lb nlb g_end n_live pc_loc d_disp d_exit st
   end
+  st.last_term = ended_term
   return 0
 
 # Pass 4A + 4B: Intra-BB Expression-Tree Stackification (`insn_skip = 2`) & immediate forwarding.
@@ -7449,63 +7616,311 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
   end
   next_loc = ar + extra_i64
 
-  # ---- Pass 5: Structured CFG emission (linear / DAG / 1-level or 2-level br_table) ----
+  # ---- Pass 5: Structured CFG emission (linear / pruned DAG / single-loop / compact or 2-level br_table) ----
   body = bytes_new ((n_insns << 2) + 64)
+  st.cfg_mode = 0
+  st.last_term = 0
 
   # Mode 0: Single live basic block with zero branches (zero overhead!)
   if n_live == 1 && has_any_br == 0
     ob = live_orig[0]
     __nw_emit_block u nw cv start_pc n_insns body 0 bb_start[ob] bb_eff_end[ob] 1 bb_of_idx resolve_bb new_bb 1 1 0 0 0 st
-    wasm_i64_const body 0
+    if st.last_term != 2
+      wasm_i64_const body 0
+    end
     return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) body
   end
 
-  # Mode 1: Forward-only DAG (<= 256 blocks) — zero `$pc` local, zero `loop`, zero `br_table`!
-  if is_dag != 0
-    wasm_block body (WASM_VOID)
-    for b in 1..n_live
+  # Pre-scan exact forward branch targets for Mode 1, Mode 1.5, and Mode 2 (`n_live <= 256`).
+  if n_live <= 256
+    is_tgt = array i64 (n_live + 1)
+    for lb in 0..n_live
+      ob = live_orig[lb]
+      bs = bb_start[ob]
+      be = bb_eff_end[ob]
+      term = 0
+      for idx in bs..be
+        pc = start_pc + (idx << 2)
+        op = cv[pc]
+        if op == 26
+          tgt = (cv[pc + 2] - start_pc) >> 2
+          tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
+          t = if tlb >= n_live then n_live else tlb end
+          if t > lb + 1
+            is_tgt[t] = 1
+          end
+          term = 1
+          break
+        elif op == 27
+          tgt = (cv[pc + 2] - start_pc) >> 2
+          tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
+          t = if tlb >= n_live then n_live else tlb end
+          if t > lb
+            is_tgt[t] = 1
+          end
+        elif op == 30 || (op == 45 && cv[pc + 2] == 63)
+          term = 1
+          break
+        end
+      end
+      if term == 0
+        nlb = new_bb[resolve_bb[ob + 1]]
+        t = if nlb >= n_live then n_live else nlb end
+        if t > lb + 1
+          is_tgt[t] = 1
+        end
+      end
+    end
+
+    # Mode 1: Pruned forward-only DAG — emits `block void` ONLY for actual branch targets!
+    if is_dag != 0
+      blk_prefix = array i64 (n_live + 1)
+      acc = 0
+      for k in 1..(n_live + 1)
+        acc += is_tgt[k]
+        blk_prefix[k] = acc
+      end
+      st.cfg_mode = 1
+      st.blk_prefix = blk_prefix
+      for b in 0..acc
+        wasm_block body (WASM_VOID)
+      end
+      for lb in 0..n_live
+        if lb > 0 && is_tgt[lb] != 0
+          wasm_end body
+        end
+        ob = live_orig[lb]
+        nlb = new_bb[resolve_bb[ob + 1]]
+        __nw_emit_block u nw cv start_pc n_insns body lb bb_start[ob] bb_eff_end[ob] nlb bb_of_idx resolve_bb new_bb n_live n_live 0 0 0 st
+      end
+      if is_tgt[n_live] != 0
+        wasm_end body
+      end
+      if is_tgt[n_live] != 0 || st.last_term != 2
+        wasm_i64_const body 0
+      end
+      return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) body
+    end
+
+    # Mode 1.5: Single-loop-header direct `loop` lowering — zero `$pc`, zero `br_table`!
+    n_be = vec_len be_src
+    if n_be > 0
+      h = be_tgt[0]
+      max_be = be_src[0]
+      single_ok = 1
+      for bi in 1..n_be
+        if be_tgt[bi] != h
+          single_ok = 0
+          break
+        end
+        if be_src[bi] > max_be
+          max_be = be_src[bi]
+        end
+      end
+      lend = max_be + 1
+      if single_ok != 0 && h > 0
+        # Ensure no pre-loop block (`< h`) jumps strictly into the middle of the loop (`(h, lend)`).
+        for lb in 0..h
+          ob = live_orig[lb]
+          bs = bb_start[ob]
+          be = bb_eff_end[ob]
+          term = 0
+          for idx in bs..be
+            pc = start_pc + (idx << 2)
+            op = cv[pc]
+            if op == 26 || op == 27
+              tgt = (cv[pc + 2] - start_pc) >> 2
+              tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
+              if tlb > h && tlb < lend
+                single_ok = 0
+                break
+              end
+              if op == 26
+                term = 1
+                break
+              end
+            elif op == 30 || (op == 45 && cv[pc + 2] == 63)
+              term = 1
+              break
+            end
+          end
+          if single_ok == 0
+            break
+          end
+          if term == 0
+            nlb = new_bb[resolve_bb[ob + 1]]
+            if nlb > h && nlb < lend
+              single_ok = 0
+              break
+            end
+          end
+        end
+      end
+      if single_ok != 0
+        pre_cnt = array i64 (n_live + 1)
+        in_cnt = array i64 (n_live + 1)
+        out_cnt = array i64 (n_live + 1)
+        pacc = 0
+        for k in 1..(h + 1)
+          pacc += is_tgt[k]
+          pre_cnt[k] = pacc
+        end
+        iacc = 0
+        k0 = h + 1
+        for k in k0..lend
+          iacc += is_tgt[k]
+          in_cnt[k] = iacc
+        end
+        oacc = 0
+        for k in lend..(n_live + 1)
+          oacc += is_tgt[k]
+          out_cnt[k] = oacc
+        end
+        st.cfg_mode = 2
+        st.loop_hdr = h
+        st.loop_end = lend
+        st.pre_cnt = pre_cnt
+        st.in_cnt = in_cnt
+        st.out_cnt = out_cnt
+
+        # Outer target blocks (`>= lend`)
+        for b in 0..oacc
+          wasm_block body (WASM_VOID)
+        end
+        # Pre-loop region (`0 .. h-1`)
+        for b in 0..pacc
+          wasm_block body (WASM_VOID)
+        end
+        for lb in 0..h
+          if lb > 0 && is_tgt[lb] != 0
+            wasm_end body
+          end
+          ob = live_orig[lb]
+          nlb = new_bb[resolve_bb[ob + 1]]
+          __nw_emit_block u nw cv start_pc n_insns body lb bb_start[ob] bb_eff_end[ob] nlb bb_of_idx resolve_bb new_bb n_live n_live 0 0 0 st
+        end
+        if h > 0 && is_tgt[h] != 0
+          wasm_end body
+        end
+        # Loop region (`h .. lend-1`)
+        wasm_loop body (WASM_VOID)
+        for b in 0..iacc
+          wasm_block body (WASM_VOID)
+        end
+        for lb in h..lend
+          if lb > h && is_tgt[lb] != 0
+            wasm_end body
+          end
+          ob = live_orig[lb]
+          nlb = new_bb[resolve_bb[ob + 1]]
+          __nw_emit_block u nw cv start_pc n_insns body lb bb_start[ob] bb_eff_end[ob] nlb bb_of_idx resolve_bb new_bb n_live n_live 0 0 0 st
+        end
+        wasm_end body
+        # Post-loop region (`lend .. n_live-1`)
+        for lb in lend..n_live
+          if is_tgt[lb] != 0
+            wasm_end body
+          end
+          ob = live_orig[lb]
+          nlb = new_bb[resolve_bb[ob + 1]]
+          __nw_emit_block u nw cv start_pc n_insns body lb bb_start[ob] bb_eff_end[ob] nlb bb_of_idx resolve_bb new_bb n_live n_live 0 0 0 st
+        end
+        if is_tgt[n_live] != 0
+          wasm_end body
+        end
+        if !(lend < n_live && is_tgt[n_live] == 0 && st.last_term == 2)
+          if lend == n_live && is_tgt[n_live] == 0 && st.last_term != 0
+            wasm_unreachable body
+          else
+            wasm_i64_const body 0
+          end
+        end
+        return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) body
+      end
+    end
+
+    # Mode 2: Compact minimal-dispatch `br_table` loop (`<= 256` blocks) —
+    # only `{0} U {backedge targets}` in `br_table`, and only targeted blocks get `block void`!
+    pc_loc = next_loc
+    is_disp = array i64 n_live
+    disp_id = array i64 n_live
+    is_blk = array i64 n_live
+    is_disp[0] = 1
+    for bi in 0..(vec_len be_tgt)
+      bt = be_tgt[bi]
+      if bt >= 0 && bt < n_live
+        is_disp[bt] = 1
+      end
+    end
+    n_disp = 0
+    for lb in 0..n_live
+      if is_disp[lb] != 0
+        disp_id[lb] = n_disp
+        n_disp += 1
+        is_blk[lb] = 1
+      elif is_tgt[lb] != 0
+        is_blk[lb] = 1
+      end
+    end
+    blk_prefix = array i64 n_live
+    n_blk = 0
+    for lb in 0..n_live
+      n_blk += is_blk[lb]
+      blk_prefix[lb] = n_blk
+    end
+    need_exit_blk = is_tgt[n_live]
+    st.cfg_mode = 3
+    st.blk_prefix = blk_prefix
+    st.disp_id = disp_id
+
+    if need_exit_blk != 0
       wasm_block body (WASM_VOID)
     end
+    wasm_loop body (WASM_VOID)
+    for b in 0..n_blk
+      wasm_block body (WASM_VOID)
+    end
+    disp_tgts = vec_new (if n_disp > 1 then n_disp else 1 end)
+    last_dt = 0
+    seen_d = 0
     for lb in 0..n_live
-      if lb > 0
+      if is_disp[lb] != 0
+        dt = blk_prefix[lb] - 1
+        if seen_d + 1 < n_disp
+          vec_push disp_tgts dt
+        else
+          last_dt = dt
+        end
+        seen_d += 1
+      end
+    end
+    wasm_local_get body pc_loc
+    wasm_br_table body disp_tgts last_dt
+
+    for lb in 0..n_live
+      if is_blk[lb] != 0
         wasm_end body
       end
       ob = live_orig[lb]
       nlb = new_bb[resolve_bb[ob + 1]]
-      d_exit = (n_live - 1) - lb
-      __nw_emit_block u nw cv start_pc n_insns body lb bb_start[ob] bb_eff_end[ob] nlb bb_of_idx resolve_bb new_bb n_live n_live 0 d_exit d_exit st
-    end
-    wasm_end body
-    wasm_i64_const body 0
-    return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) body
-  end
-
-  pc_loc = next_loc
-
-  # Mode 2: 1-level `br_table` loop (<= 256 blocks) with direct forward `br`/`br_if` + zero-cost fallthrough!
-  if n_live <= 256
-    wasm_block body (WASM_VOID)
-    wasm_loop body (WASM_VOID)
-    for b in 0..n_live
-      wasm_block body (WASM_VOID)
-    end
-    wasm_local_get body pc_loc
-    wasm_br_table_range body n_live (n_live + 1)
-
-    for lb in 0..n_live
-      wasm_end body
-      ob = live_orig[lb]
-      nlb = new_bb[resolve_bb[ob + 1]]
-      d_disp = (n_live - 1) - lb
+      d_disp = n_blk - blk_prefix[lb]
       d_exit = d_disp + 1
       __nw_emit_block u nw cv start_pc n_insns body lb bb_start[ob] bb_eff_end[ob] nlb bb_of_idx resolve_bb new_bb n_live n_live pc_loc d_disp d_exit st
     end
 
     wasm_end body
-    wasm_end body
-    wasm_i64_const body 0
+    if need_exit_blk != 0
+      wasm_end body
+      wasm_i64_const body 0
+    elif st.last_term != 0
+      wasm_unreachable body
+    else
+      wasm_i64_const body 0
+    end
     return wasm_mod_add_func wm ti (__nw_locals extra_i64 1) body
   end
+
+  pc_loc = next_loc
 
   # Mode 3: O(1) 2-level `br_table` loop (> 256 blocks, 64-block groups, max nesting depth <= n_groups + 66)!
   n_groups = (n_live + 63) >> 6
@@ -7743,7 +8158,8 @@ io __nw_export_rt_if_free (wm:WasmMod, exported, rtf:vec, name_ptr, name_len, ri
 # binary in memory (`bytes`) with ZERO `cc`, ZERO external toolchain!
 #   `is_wasi == 0`: bare WebAssembly 1.0 library module (all user + runtime exports)
 #   `is_wasi != 0`: WASI Preview 1 CLI executable (`wasi_snapshot_preview1` imports + `_start` export)
-io ultra_emit_native_wasm_mode (u:UltraEnv, is_wasi)
+#   `strip_capsule != 0`: omit trailing `"ultralang"` `UPUL` source capsule custom section
+io ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule)
   nw = alloc __UWasm
   wm = wasm_mod_new
   nw.wm = wm
@@ -7757,105 +8173,159 @@ io ultra_emit_native_wasm_mode (u:UltraEnv, is_wasi)
   nw.const_doff = vec_new 16
   nw.str_doff = vec_new 32
 
-  # 1. Build linear memory `.rodata` starting at offset 48 (bare WASM) or 256 (WASI scratch).
-  data_base = if nw.is_wasi != 0 then 256 else 48 end
-  rodata = bytes_new 1024
-  cvals:vec = u.const_vals
-  coff:vec = u.const_off
-  clen:vec = u.const_len
-  cdoff:vec = nw.const_doff
-  _lim_cc = u.const_count
-  for ci in 0.._lim_cc
-    while ((bytes_len rodata) & 7) != 0
-      bytes_push_u8 rodata 0
-    end
-    vec_push cdoff (data_base + (bytes_len rodata))
-    cl = clen[ci]
-    co = coff[ci]
-    if cl == 0
-      for z in 0..8
-        bytes_push_u8 rodata 0
-      end
-    else
-      for j in 0..cl
-        v = cvals[co + j]
-        for k in 0..8
-          bytes_push_u8 rodata ((v >> (k << 3)) & 0xFF)
-        end
-      end
-    end
-  end
-
-  sd:bytes = u.str_data
-  sdp = bytes_ptr sd
-  soff:vec = u.str_off
-  slen:vec = u.str_len
-  sdoff:vec = nw.str_doff
-  _lim_sc = u.str_count
-  for si in 0.._lim_sc
-    vec_push sdoff (data_base + (bytes_len rodata))
-    so = soff[si]
-    sl = slen[si]
-    if sl > 0
-      bytes_push rodata (sdp + so) sl
-    end
-    bytes_push_u8 rodata 0
-  end
-
-  # 8B-aligned initialized global register table in `.rodata`.
-  while ((bytes_len rodata) & 7) != 0
-    bytes_push_u8 rodata 0
-  end
-  nw.reg_base = data_base + (bytes_len rodata)
-  rn:bytes = u.reg_names
-  rno:vec = u.reg_name_off
-  rnl:vec = u.reg_name_len
-  _lim_r = u.reg_count
-  for r in 0.._lim_r
-    rp = (bytes_ptr rn) + rno[r]
-    rl = rnl[r]
-    rv = map_get_i64 u.reg_map rp rl 0
-    for k in 0..8
-      bytes_push_u8 rodata ((rv >> (k << 3)) & 0xFF)
-    end
-  end
-
-  ro_len = bytes_len rodata
-  heap_start = (data_base + ro_len + 15) & (-16)
-  if heap_start < 64
-    heap_start = 64
-  end
-  nw.heap_start = heap_start
-
-  # 2. Configure linear memory (16 pages = 1 MiB initial, 4096 pages = 256 MiB max),
-  #    mutable `$hp` global 0 (+ WASI runtime globals 1..6), `"memory"` export, and DATA segment.
-  min_pages = 16
-  need_pages = (heap_start >> 16) + 2
-  if need_pages > min_pages
-    min_pages = need_pages
-  end
-  max_pages = if min_pages > 4096 then min_pages else 4096 end
-  wasm_mod_set_memory wm min_pages max_pages
-  wasm_mod_export_memory wm
-  wasm_mod_add_global_i32 wm 1 heap_start
-  if nw.is_wasi != 0
-    wasm_mod_add_global_i32 wm 1 0
-    wasm_mod_add_global_i32 wm 1 0
-    wasm_mod_add_global_i32 wm 1 0
-    wasm_mod_add_global_i32 wm 1 0
-    wasm_mod_add_global_i32 wm 1 3
-    wasm_mod_add_global_i32 wm 1 0
-  end
-  if ro_len > 0
-    wasm_mod_add_data wm data_base (bytes_ptr rodata) ro_len
-  end
-
-  # 3. Emit WASI imports (if WASI), DCE-filtered runtime helpers (+ WASI shims), then all user functions.
+  # 1. Emit WASI imports (if WASI) and run DCE + runtime helper reachability scan first
+  #    so pure-compute bare WASM modules omit Memory, Data, and bump-allocator globals!
   if nw.is_wasi != 0
     nw.rt_base_fid = __nw_emit_wasi_imports wm
   end
   live_fn:vec = if nw.is_wasi != 0 then (ultra_opt_dce u 0) else (vec_new 1) end
   rt_n = __nw_rt_scan_and_assign u nw live_fn
+
+  needs_mem = if nw.is_wasi != 0 then 1 else 0 end
+  needs_hp = if nw.is_wasi != 0 then 1 else 0 end
+  if nw.is_wasi == 0
+    rtf_m:vec = nw.rt_fid
+    if rtf_m[0] >= 0
+      needs_hp = 1
+      needs_mem = 1
+    end
+    if needs_mem == 0
+      for rid in 0..69
+        if rid != 44 && rtf_m[rid] >= 0
+          needs_mem = 1
+          break
+        end
+      end
+    end
+    if needs_mem == 0
+      cv_m:vec = u.code
+      fpc_m:vec = u.fn_pc
+      fepc_m:vec = u.fn_end_pc
+      _lim_fm = u.fn_count
+      for fm in 0.._lim_fm
+        pc_m = fpc_m[fm]
+        epc_m = fepc_m[fm]
+        while pc_m < epc_m
+          op_m = cv_m[pc_m]
+          if op_m == 31 || op_m == 32 || op_m == 34 || op_m == 35 || (op_m >= 37 && op_m <= 44) || op_m == 46
+            needs_mem = 1
+            break
+          elif op_m == 45
+            am = cv_m[pc_m + 2]
+            if am == 2 || am == 3 || am == 11 || am == 12 || (am >= 31 && am <= 36) || (am >= 38 && am <= 43)
+              needs_mem = 1
+              break
+            end
+          end
+          pc_m += 4
+        end
+        if needs_mem != 0
+          break
+        end
+      end
+    end
+  end
+
+  # 2. Build linear memory `.rodata`, memory section, globals, and DATA segment ONLY when needed.
+  ro_len = 0
+  if needs_mem != 0
+    data_base = if nw.is_wasi != 0 then 256 else 48 end
+    rodata = bytes_new 1024
+    cvals:vec = u.const_vals
+    coff:vec = u.const_off
+    clen:vec = u.const_len
+    cdoff:vec = nw.const_doff
+    _lim_cc = u.const_count
+    for ci in 0.._lim_cc
+      while ((bytes_len rodata) & 7) != 0
+        bytes_push_u8 rodata 0
+      end
+      vec_push cdoff (data_base + (bytes_len rodata))
+      cl = clen[ci]
+      co = coff[ci]
+      if cl == 0
+        for z in 0..8
+          bytes_push_u8 rodata 0
+        end
+      else
+        for j in 0..cl
+          v = cvals[co + j]
+          for k in 0..8
+            bytes_push_u8 rodata ((v >> (k << 3)) & 0xFF)
+          end
+        end
+      end
+    end
+
+    sd:bytes = u.str_data
+    sdp = bytes_ptr sd
+    soff:vec = u.str_off
+    slen:vec = u.str_len
+    sdoff:vec = nw.str_doff
+    _lim_sc = u.str_count
+    for si in 0.._lim_sc
+      vec_push sdoff (data_base + (bytes_len rodata))
+      so = soff[si]
+      sl = slen[si]
+      if sl > 0
+        bytes_push rodata (sdp + so) sl
+      end
+      bytes_push_u8 rodata 0
+    end
+
+    # 8B-aligned initialized global register table in `.rodata`.
+    while ((bytes_len rodata) & 7) != 0
+      bytes_push_u8 rodata 0
+    end
+    nw.reg_base = data_base + (bytes_len rodata)
+    rn:bytes = u.reg_names
+    rno:vec = u.reg_name_off
+    rnl:vec = u.reg_name_len
+    _lim_r = u.reg_count
+    for r in 0.._lim_r
+      rp = (bytes_ptr rn) + rno[r]
+      rl = rnl[r]
+      rv = map_get_i64 u.reg_map rp rl 0
+      for k in 0..8
+        bytes_push_u8 rodata ((rv >> (k << 3)) & 0xFF)
+      end
+    end
+
+    ro_len = bytes_len rodata
+    heap_start = (data_base + ro_len + 15) & (-16)
+    if heap_start < 64
+      heap_start = 64
+    end
+    nw.heap_start = heap_start
+
+    min_pages = 16
+    need_pages = (heap_start >> 16) + 2
+    if need_pages > min_pages
+      min_pages = need_pages
+    end
+    max_pages = if min_pages > 4096 then min_pages else 4096 end
+    wasm_mod_set_memory wm min_pages max_pages
+    wasm_mod_export_memory wm
+    if needs_hp != 0
+      wasm_mod_add_global_i32 wm 1 heap_start
+    end
+    if nw.is_wasi != 0
+      wasm_mod_add_global_i32 wm 1 0
+      wasm_mod_add_global_i32 wm 1 0
+      wasm_mod_add_global_i32 wm 1 0
+      wasm_mod_add_global_i32 wm 1 0
+      wasm_mod_add_global_i32 wm 1 3
+      wasm_mod_add_global_i32 wm 1 0
+    end
+    if ro_len > 0
+      wasm_mod_add_data wm data_base (bytes_ptr rodata) ro_len
+    end
+  else
+    nw.reg_base = 0
+    nw.heap_start = 0
+  end
+
+  # 3. Emit DCE-filtered runtime helpers (+ WASI shims), then all user functions.
   __nw_emit_runtime nw
   if nw.is_wasi != 0
     __nw_emit_runtime_wasi nw
@@ -7894,7 +8364,9 @@ io ultra_emit_native_wasm_mode (u:UltraEnv, is_wasi)
     wasm_mod_add_export wm "_start" 6 (WASM_EXPORT_FUNC) start_fid
   else
     exported = map_new
-    map_set_i64 exported "memory" 6 1
+    if needs_mem != 0
+      map_set_i64 exported "memory" 6 1
+    end
     fnames:bytes = u.fn_names
     fnp = bytes_ptr fnames
     fno:vec = u.fn_name_off
@@ -7954,7 +8426,8 @@ io ultra_emit_native_wasm_mode (u:UltraEnv, is_wasi)
 
   # 5. Append WebAssembly custom section ("ultralang") carrying a BLAKE3-verified `UPUL`
   #    canonical source capsule so `ultrac pull <out.wasm>` recovers exact verified source!
-  if u.raw_src != 0
+  #    Omitted when `strip_capsule != 0` (`--strip` / `--no-capsule`).
+  if strip_capsule == 0 && u.raw_src != 0
     rsrc:bytes = u.raw_src
     rsl = bytes_len rsrc
     if rsl > 0
@@ -7969,19 +8442,22 @@ io ultra_emit_native_wasm_mode (u:UltraEnv, is_wasi)
   wasm_mod_finish wm out
   return out
 
+io ultra_emit_native_wasm_mode (u:UltraEnv, is_wasi)
+  return ultra_emit_native_wasm_opts u is_wasi 0
+
 io ultra_emit_native_wasm (u:UltraEnv)
-  return ultra_emit_native_wasm_mode u 0
+  return ultra_emit_native_wasm_opts u 0 0
 
 io ultra_emit_native_wasi (u:UltraEnv)
-  return ultra_emit_native_wasm_mode u 1
+  return ultra_emit_native_wasm_opts u 1 0
 
 # Compiles `u` directly into a standalone WebAssembly 1.0 `.wasm` binary on disk.
 # Zero `cc`, zero external toolchain! Returns 1 on success, 0 on failure.
-io ultra_build_native_wasm (u:UltraEnv, out_p, out_l)
+io ultra_build_native_wasm_opts (u:UltraEnv, out_p, out_l, strip_capsule)
   if out_p == 0 || out_l <= 0
     return 0
   end
-  wasm = ultra_emit_native_wasm u
+  wasm = ultra_emit_native_wasm_opts u 0 strip_capsule
   sz = bytes_len wasm
   if sz <= 0
     return 0
@@ -7995,13 +8471,16 @@ io ultra_build_native_wasm (u:UltraEnv, out_p, out_l)
   end
   return 1
 
+io ultra_build_native_wasm (u:UltraEnv, out_p, out_l)
+  return ultra_build_native_wasm_opts u out_p out_l 0
+
 # Compiles `u` directly into a standalone WASI Preview 1 `.wasm` CLI executable on disk.
 # Zero `cc`, zero external toolchain! Returns 1 on success, 0 on failure.
-io ultra_build_native_wasi (u:UltraEnv, out_p, out_l)
+io ultra_build_native_wasi_opts (u:UltraEnv, out_p, out_l, strip_capsule)
   if out_p == 0 || out_l <= 0
     return 0
   end
-  wasm = ultra_emit_native_wasi u
+  wasm = ultra_emit_native_wasm_opts u 1 strip_capsule
   sz = bytes_len wasm
   if sz <= 0
     return 0
@@ -8014,3 +8493,6 @@ io ultra_build_native_wasi (u:UltraEnv, out_p, out_l)
     return 0
   end
   return 1
+
+io ultra_build_native_wasi (u:UltraEnv, out_p, out_l)
+  return ultra_build_native_wasi_opts u out_p out_l 0

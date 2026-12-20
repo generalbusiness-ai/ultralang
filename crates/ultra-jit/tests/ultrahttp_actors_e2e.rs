@@ -187,7 +187,7 @@ fn ultrahttp_actors_zero_cc_dst_and_live_http_e2e() {
         "unexpected ultrac check output: {chk_out:?}"
     );
 
-    // 3. Zero-`cc` native inline tests (`59/59`) via `ultrac test --native`.
+    // 3. Zero-`cc` native inline tests (`61/61`) via `ultrac test --native`.
     let p_tst = Command::new(&nat_s3)
         .env_clear()
         .env("PATH", "")
@@ -208,8 +208,8 @@ fn ultrahttp_actors_zero_cc_dst_and_live_http_e2e() {
     );
     let tst_out = String::from_utf8_lossy(&p_tst.stdout);
     assert!(
-        tst_out.contains("59/59 tests passed"),
-        "expected 59/59 native tests passed, got:\n{tst_out}"
+        tst_out.contains("61/61 tests passed"),
+        "expected 61/61 native tests passed, got:\n{tst_out}"
     );
 
     // 4. Build `examples/ultrahttp_actors` via zero-`cc` `ultrac_native_s3` (`env -i PATH=""`).

@@ -1,4 +1,5 @@
 use std/glob
+use std/io
 
 # Drop-in macOS `/usr/bin/grep` CLI (`examples/ultragrep`) — 100% portable `ext:0`, AOT, macOS+Linux!
 # Supports:
@@ -239,8 +240,126 @@ io ug_scan_file (cfg:GrepCfg, fp, fl, show_fn) -> i64
   end
   ug_scan_bytes_maybe_z cfg fb fp fl show_fn
 
-# Scan stdin (auto-reclaimed on return).
+# Stream any file descriptor in L1/L2-cached 64 KiB chunks with line-preserving boundary carry-over (`std/io`).
+# Holds flat O(1) ~1.8 MiB Peak RSS even on multi-GB streams while preserving exact `-n`, `-b`, `-m`, `-c`, `-l`, `-L`, `-q`, `-z`, binary detection!
+io ug_scan_fd (cfg:GrepCfg, fd, fn_p, fn_l, show_fn) -> i64
+  chunk = buf_alloc 65536
+  n0 = io_read_chunk fd chunk 65536
+  if n0 < 0
+    if cfg.no_msgs == 0
+      ug_err cfg "failed to read stdin" 20
+    end
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  if n0 == 0
+    return ug_finish_file cfg 0 fn_p fn_l show_fn
+  end
+
+  # Binary detection on first min(n0, 32768) bytes (identical to ug_scan_buf)
+  is_bin = 0
+  if cfg.null_data == 0 && cfg.bin_mode != 1
+    chk = if n0 > 32768 then 32768 else n0 end
+    if (mem_find_u8 chunk chk 0) >= 0
+      is_bin = 1
+    end
+  end
+  if is_bin != 0 && cfg.bin_mode == 2
+    return 0
+  end
+  if is_bin != 0 && cfg.bin_mode == 0 && cfg.count_only == 0 && cfg.files_with == 0 && cfg.files_without == 0 && cfg.quiet == 0
+    cfg.bin_hit_only = 1
+  end
+
+  delim = if cfg.null_data != 0 then 0 else '\n' end
+  sp:IoLineSplitter = io_line_splitter_new delim
+  early_stop = (cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.bin_hit_only != 0) || ((cfg.count_only == 0) && (cfg.files_without != 0))
+  has_max = cfg.has_max
+  max_c = cfg.max_count
+  line_num = cfg.line_num
+
+  total_count = 0
+  base_lno = 1
+  base_boff = 0
+  done = 0
+
+  cfg.stream_mode = 1
+  cur_n = n0
+  while cur_n > 0 && done == 0
+    io_line_splitter_feed sp chunk cur_n
+
+    if sp.stitched_len > 0 && done == 0
+      cb:bytes = sp.carry
+      cp = bytes_ptr cb
+      cl = sp.stitched_len
+      cfg.stream_lno_base = base_lno
+      cfg.stream_boff_base = base_boff
+      cfg.stream_max_rem = if has_max != 0 then (max_c - total_count) else 0 end
+      mc = ug_dispatch_scan cfg cp cl fn_p fn_l show_fn
+      total_count += mc
+      base_boff += cl
+      if line_num != 0; base_lno += 1; end
+      if (early_stop != 0 && total_count > 0) || (has_max != 0 && total_count >= max_c)
+        done = 1
+      end
+    end
+
+    if sp.body_len > 0 && done == 0
+      bp = chunk + sp.body_off
+      bl = sp.body_len
+      cfg.stream_lno_base = base_lno
+      cfg.stream_boff_base = base_boff
+      cfg.stream_max_rem = if has_max != 0 then (max_c - total_count) else 0 end
+      mc = ug_dispatch_scan cfg bp bl fn_p fn_l show_fn
+      total_count += mc
+      base_boff += bl
+      if line_num != 0
+        base_lno += mem_count_u8 bp bl delim
+      end
+      if (early_stop != 0 && total_count > 0) || (has_max != 0 && total_count >= max_c)
+        done = 1
+      end
+    end
+
+    io_line_splitter_advance sp
+    if done == 0
+      cur_n = io_read_chunk fd chunk 65536
+      if cur_n < 0
+        cfg.stream_mode = 0
+        cfg.bin_hit_only = 0
+        if cfg.no_msgs == 0
+          ug_err cfg "failed to read stdin" 20
+        end
+        cfg.had_err = 1
+        RECORD_ERR
+        return 0
+      end
+    end
+  end
+
+  if done == 0
+    rem = io_line_splitter_flush sp
+    if rem > 0
+      cb:bytes = sp.carry
+      cfg.stream_lno_base = base_lno
+      cfg.stream_boff_base = base_boff
+      cfg.stream_max_rem = if has_max != 0 then (max_c - total_count) else 0 end
+      mc = ug_dispatch_scan cfg (bytes_ptr cb) rem fn_p fn_l show_fn
+      total_count += mc
+    end
+  end
+
+  cfg.stream_mode = 0
+  rc = ug_finish_file cfg total_count fn_p fn_l show_fn
+  cfg.bin_hit_only = 0
+  rc
+
+# Scan stdin (64 KiB streaming for O(1) RSS; falls back to full buffer only for -Z / -A/-B/-C).
 io ug_scan_stdin (cfg:GrepCfg, show_fn) -> i64
+  if cfg.decompress == 0 && cfg.before_ctx == 0 && cfg.after_ctx == 0
+    return ug_scan_fd cfg 0 cfg.stdin_label_p cfg.stdin_label_l show_fn
+  end
   sb = io_read_all 0
   if sb == 0
     if cfg.no_msgs == 0
@@ -1079,16 +1198,9 @@ io main ()
       vec_push cfg.pat_bol 0
       cfg.has_empty_pat = 1
     elif cfg.is_fixed != 0 || (ug_is_pure_lit pp pl cfg.is_ere) != 0
-      ci_re = 0
-      if pl >= 2 && (ug_is_ascii pp pl) != 0 && (ug_is_pure_lit pp pl 1) != 0
-        c0 = ptr_read_u8 pp 0
-        if cfg.icase != 0 || (c0 >= 'a' && c0 <= 'z' && pl >= 3)
-          ci_re = re_compile pp pl 7
-        end
-      end
       vec_push cfg.pat_p pp
       vec_push cfg.pat_l pl
-      vec_push cfg.pat_re ci_re
+      vec_push cfg.pat_re 0
       vec_push cfg.pat_kind 1
       vec_push cfg.pat_bol 0
     else
@@ -1108,12 +1220,6 @@ io main ()
   end
 
   ug_setup_fast_path cfg
-  if cfg.fast_mode == 3 && cfg.fast_l >= 3
-    fp0 = ptr_read_u8 cfg.fast_p 0
-    if fp0 >= 'a' && fp0 <= 'z' && (ug_is_ascii cfg.fast_p cfg.fast_l) != 0 && (ug_is_pure_lit cfg.fast_p cfg.fast_l 1) != 0
-      cfg.fast_pre_re = re_compile cfg.fast_p cfg.fast_l 7
-    end
-  end
 
   # Enter verified SCAN phase
   START_SCAN

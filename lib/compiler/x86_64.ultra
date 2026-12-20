@@ -5345,8 +5345,20 @@ io __nx_store_res (nx:__UX64, dst, src_reg, use_cnt:i64[], skip_slot:i64[], reg_
 
 # Emits inline or runtime builtin call. Inline paths ONLY use `RAX, RCX, RDX` as scratch
 # so caller-saved allocated regs (`r8, r9, r10, r11, rsi, rdi`) stay 100% preserved!
-io __nx_emit_builtin (nx:__UX64, bid, argc, need_res, arg_slots:i64[], cache_slot, const_seen:i64[], const_val:i64[], const_gen, reg_of_slot:i64[], slot_off:i64[])
+io __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cache_slot, const_seen:i64[], const_val:i64[], const_gen, reg_of_slot:i64[], slot_off:i64[])
   code:bytes = nx.code
+  need_res = need_res_flags & 1
+  off_nonneg = (need_res_flags >> 1) & 1
+  # Constant-fold `arr_alloc(const_esz, const_cnt)` directly into `mov rdi, (esz*cnt); call __xrt_alloc`!
+  if bid == 44
+    s0 = arg_slots[0]
+    s1 = arg_slots[1]
+    if (const_seen[s0] == const_gen || const_seen[s0] == (-1)) && (const_seen[s1] == const_gen || const_seen[s1] == (-1))
+      __nx_mov_ri code (X64_RDI) (const_val[s0] * const_val[s1])
+      __nx_emit_call nx (-1)
+      return 0
+    end
+  end
   if bid == 2 || bid == 11 || bid == 30
     # bytes_len / vec_len / map_len: [h + 8]
     hr = __nx_load_op_ro nx arg_slots[0] (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
@@ -5471,15 +5483,18 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res, arg_slots:i64[], cache_slo
     __nx_zero_reg code (X64_RAX)
     x64_test_rr code (X64_RDX) (X64_RDX)
     j0 = __nx_jcc_rel8 code (X64_CC_E)
-    x64_test_rr code (X64_RCX) (X64_RCX)
-    j1 = __nx_jcc_rel8 code (X64_CC_L)
+    j1 = -1
+    if off_nonneg == 0
+      x64_test_rr code (X64_RCX) (X64_RCX)
+      j1 = __nx_jcc_rel8 code (X64_CC_L)
+    end
     x64_add_rr code (X64_RDX) (X64_RCX)
     if bid == 38; x64_load_u8 code (X64_RAX) (X64_RDX) 0; end
     if bid == 39; x64_load_u32 code (X64_RAX) (X64_RDX) 0; end
     if bid == 40; x64_load_i64 code (X64_RAX) (X64_RDX) 0; end
     fin = bytes_len code
     __nx_patch_rel8 code j0 fin
-    __nx_patch_rel8 code j1 fin
+    if j1 >= 0; __nx_patch_rel8 code j1 fin; end
     return 0
   end
   if bid == 41 || bid == 42 || bid == 43
@@ -5509,15 +5524,18 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res, arg_slots:i64[], cache_slo
     vr = __nx_load_op nx arg_slots[2] (X64_RAX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
     x64_test_rr code (X64_RDX) (X64_RDX)
     j0 = __nx_jcc_rel8 code (X64_CC_E)
-    x64_test_rr code (X64_RCX) (X64_RCX)
-    j1 = __nx_jcc_rel8 code (X64_CC_L)
+    j1 = -1
+    if off_nonneg == 0
+      x64_test_rr code (X64_RCX) (X64_RCX)
+      j1 = __nx_jcc_rel8 code (X64_CC_L)
+    end
     x64_add_rr code (X64_RDX) (X64_RCX)
     if bid == 41; x64_store_u8 code (X64_RDX) 0 vr; end
     if bid == 42; x64_store_i32 code (X64_RDX) 0 vr; end
     if bid == 43; x64_store_i64 code (X64_RDX) 0 vr; end
     fin = bytes_len code
     __nx_patch_rel8 code j0 fin
-    __nx_patch_rel8 code j1 fin
+    if j1 >= 0; __nx_patch_rel8 code j1 fin; end
     if need_res != 0; __nx_zero_reg code (X64_RAX); end
     return 0
   end
@@ -5745,12 +5763,15 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
   call_prefix = array i64 (n_insns + 1)
   max_out = 0
   has_call = 0
+  has_mod_or_buf = 0
   scan = start_pc
   s_idx = 0
   while scan < end_pc
     sop = cv[scan]
     is_c_op = 0
-    if sop == 29
+    if sop == 6 || sop == 7
+      has_mod_or_buf = 1
+    elif sop == 29
       has_call = 1
       is_c_op = 1
       sargc = cv[scan + 3]
@@ -5766,6 +5787,9 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
         max_out = sargc
       end
       sbid = cv[scan + 2]
+      if sbid >= 38 && sbid <= 43
+        has_mod_or_buf = 1
+      end
       is_pure_inl = 0
       if sbid == 2 || sbid == 3 || sbid == 9 || sbid == 11 || sbid == 12 || sbid == 17 || sbid == 30 || (sbid >= 31 && sbid <= 36) || (sbid >= 38 && sbid <= 43) || sbid == 51 || (sbid >= 80 && sbid <= 82) || sbid == 87 || sbid == 88 || (sbid >= 92 && sbid <= 94)
         is_pure_inl = 1
@@ -6318,6 +6342,43 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
   end
 
   # Tier-3 O(n_insns) linear-scan interval allocation for single-BB non-call-crossing temps!
+  # First demote single-use `CALL` results that only cross `skip_const` / reg-allocated `ADD`/`SUB` ops
+  # back to `RAX`-carried `dead_imm` (0 extra `mov r10, rax`!).
+  for si in ar..nl
+    if is_ib_temp[si] != 0 && reg_of_slot[si] < 0 && def_cnt[si] == 1 && use_cnt[si] == 1 && def_idx[si] >= 0
+      di = def_idx[si]
+      ui = first_use_idx[si]
+      if cv[start_pc + (di << 2)] == 29 && ui > di && (ui - di) <= 4
+        ok_ax = 1
+        ji = di + 1
+        while ji < ui
+          if is_target[ji] != 0; ok_ax = 0; break; end
+          jpc = start_pc + (ji << 2)
+          jop = cv[jpc]
+          jdst = cv[jpc + 1]
+          if (jop == 1 || jop == 36) && jdst >= 0 && jdst < nl && skip_const[jdst] != 0
+            ji += 1
+            continue
+          elif (jop == 3 || jop == 4) && jdst >= 0 && jdst < nl && reg_of_slot[jdst] >= 0 && jdst != si && cv[jpc + 2] != si && cv[jpc + 3] != si
+            ji += 1
+            continue
+          else
+            ok_ax = 0
+            break
+          end
+        end
+        if ok_ax != 0
+          uop = cv[start_pc + (ui << 2)]
+          if uop >= 3 && uop <= 22
+            dead_imm[si] = ui
+            skip_slot[si] = 1
+            is_ib_temp[si] = 0
+            ib_at_def[di] = (-1)
+          end
+        end
+      end
+    end
+  end
   if n_ib_cand > 0 && n_tpool > 0
     tpool_free = array i64 8
     for ti in 0..n_tpool
@@ -6337,6 +6398,105 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
     end
   end
 
+  # Whole-function 100% sound `is_nonneg[s]` & `is_nonzero[s]` analysis (ONLY when function uses `/`/`%` or `buf_get/set_*`!).
+  is_nonneg = array i64 (if has_mod_or_buf != 0 then nl_sz else 1 end)
+  is_nonzero = array i64 (if has_mod_or_buf != 0 then nl_sz else 1 end)
+  if has_mod_or_buf != 0
+    nn_ok = array i64 nl_sz
+    nn_has_inc = array i64 nl_sz
+    nn_has_lt = array i64 nl_sz
+    nz_odd = array i64 nl_sz
+    nz_has_def = array i64 nl_sz
+    for si in ar..nl
+      nn_ok[si] = 1
+      nz_odd[si] = 1
+    end
+    sc2_cval = array i64 nl_sz
+    sc2_cdef = array i64 nl_sz
+    sc2_bb = 0
+    for ii in 0..n_insns
+      if is_target[ii] != 0
+        sc2_bb += 1
+      end
+      ipc = start_pc + (ii << 2)
+      iop = cv[ipc]
+      idst = cv[ipc + 1]
+      ia = cv[ipc + 2]
+      ib = cv[ipc + 3]
+      if iop == 1
+        if idst >= 0 && idst < nl
+          sc2_cdef[idst] = sc2_bb + 1
+          sc2_cval[idst] = ia
+        end
+      end
+      if iop == 10 || iop == 11
+        if ia >= ar && ia < nl; nn_has_lt[ia] = 1; end
+      elif iop == 12 || iop == 13
+        if ib >= ar && ib < nl; nn_has_lt[ib] = 1; end
+      end
+      if idst >= ar && idst < nl
+        if iop == 1
+          nz_has_def[idst] = 1
+          if (ia & 1) == 0; nz_odd[idst] = 0; end
+          if ia < 0 || ia > 1048576; nn_ok[idst] = 0; end
+        elif iop == 3 || iop == 4
+          nz_has_def[idst] = 1
+          step_k = 0
+          has_step = 0
+          if ia == idst && ib >= 0 && ib < nl && sc2_cdef[ib] == (sc2_bb + 1)
+            step_k = sc2_cval[ib]
+            has_step = 1
+          elif iop == 3 && ib == idst && ia >= 0 && ia < nl && sc2_cdef[ia] == (sc2_bb + 1)
+            step_k = sc2_cval[ia]
+            has_step = 1
+          end
+          if has_step != 0 && (step_k & 1) == 0
+            step_k = step_k
+          else
+            nz_odd[idst] = 0
+          end
+          if iop == 3 && has_step != 0 && step_k == 1
+            nn_has_inc[idst] = 1
+          else
+            nn_ok[idst] = 0
+          end
+        elif iop == 14
+          nz_odd[idst] = 0
+          ok_m = 0
+          if ib >= 0 && ib < nl && sc2_cdef[ib] == (sc2_bb + 1) && sc2_cval[ib] >= 0; ok_m = 1; end
+          if ia >= 0 && ia < nl && sc2_cdef[ia] == (sc2_bb + 1) && sc2_cval[ia] >= 0; ok_m = 1; end
+          if ok_m == 0; nn_ok[idst] = 0; end
+        elif iop == 39
+          nz_odd[idst] = 0
+        elif iop == 45
+          nz_odd[idst] = 0
+          if !(ia == 2 || ia == 11 || ia == 30 || ia == 31 || ia == 38)
+            nn_ok[idst] = 0
+          end
+        elif iop == 2 || (iop >= 5 && iop <= 25) || iop == 29 || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 41 || iop == 43 || iop == 46
+          nz_odd[idst] = 0
+          nn_ok[idst] = 0
+        end
+        if iop != 1 && sc2_cdef[idst] == (sc2_bb + 1) && (iop == 2 || (iop >= 3 && iop <= 25) || iop == 29 || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 39 || iop == 41 || iop == 43 || iop == 45 || iop == 46)
+          sc2_cdef[idst] = 0
+        end
+      end
+      if iop == 26 || iop == 27 || iop == 30
+        sc2_bb += 1
+      end
+    end
+    for si in ar..nl
+      if def_cnt[si] > 0
+        if nz_has_def[si] != 0 && nz_odd[si] != 0
+          is_nonzero[si] = 1
+        end
+        if nn_ok[si] != 0 && (nn_has_inc[si] == 0 || nn_has_lt[si] != 0)
+          is_nonneg[si] = 1
+        end
+      end
+    end
+  end
+
   # Assign compact stack offsets below saved callee-saved registers: `[rbp - (k_saved + 1 + spill_i)*8]`
   n_spill = 0
   for si in 0..nl
@@ -6349,6 +6509,147 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
   # Frameless prologue/epilogue for leaf functions with no spills and <= 6 args!
   need_fp = if has_call != 0 || n_spill > 0 || ar > 6 then 1 else 0 end
   frameless_zero = if need_fp == 0 && k_saved == 0 then 1 else 0 end
+
+  # Shrink-Wrapping: pure leaf early-exit entry guard BEFORE prologue (zero-stack fast-path on `fib(0)/fib(1)`!)
+  sw_end = 0
+  sw_bb = 0
+  if (need_fp != 0 || k_saved != 0) && ar <= 6 && n_insns >= 3 && is_target[0] == 0
+    has_early_jz = 0
+    ez_lim = if n_insns < 8 then n_insns else 8 end
+    for ezi in 0..ez_lim
+      if cv[start_pc + (ezi << 2)] == 27
+        has_early_jz = 1
+        break
+      end
+    end
+    if has_early_jz != 0
+      sw_cdef = array i64 nl_sz
+      sw_cval = array i64 nl_sz
+      sw_i = 0
+      while sw_i < n_insns && sw_i < 8
+        if sw_i > 0 && is_target[sw_i] != 0; break; end
+        sp_pc = start_pc + (sw_i << 2)
+        sp_op = cv[sp_pc]
+        sp_dst = cv[sp_pc + 1]
+        if sp_op == 1 && sp_dst >= ar && sp_dst < nl && skip_const[sp_dst] != 0
+          sw_cdef[sp_dst] = 1
+          sw_cval[sp_dst] = cv[sp_pc + 2]
+          sw_i += 1
+        else
+          break
+        end
+      end
+      sw_kind = 0
+      sw_cmp_op = 0
+      sw_a = -1
+      sw_b = -1
+      sw_jz_i = -1
+      sw_slow = -1
+      if sw_i + 2 < n_insns && (sw_i == 0 || is_target[sw_i] == 0)
+        sp_pc = start_pc + (sw_i << 2)
+        sp_op = cv[sp_pc]
+        sp_dst = cv[sp_pc + 1]
+        sp_a = cv[sp_pc + 2]
+        sp_b = cv[sp_pc + 3]
+        if sp_op >= 8 && sp_op <= 13 && sp_dst >= ar && sp_dst < nl && def_cnt[sp_dst] == 1 && use_cnt[sp_dst] == 1 && is_target[sw_i + 1] == 0 && cv[sp_pc + 4] == 27 && cv[sp_pc + 5] == sp_dst
+          a_ok = if (sp_a >= 0 && sp_a < ar) || (sp_a >= ar && sp_a < nl && sw_cdef[sp_a] != 0) then 1 else 0 end
+          b_ok = if (sp_b >= 0 && sp_b < ar) || (sp_b >= ar && sp_b < nl && sw_cdef[sp_b] != 0) then 1 else 0 end
+          if a_ok != 0 && b_ok != 0
+            sw_kind = 1
+            sw_cmp_op = sp_op
+            sw_a = sp_a
+            sw_b = sp_b
+            sw_jz_i = sw_i + 1
+            sw_slow = (cv[sp_pc + 6] - start_pc) >> 2
+          end
+        elif sp_op == 27 && sp_dst >= 0 && sp_dst < ar
+          sw_kind = 2
+          sw_a = sp_dst
+          sw_jz_i = sw_i
+          sw_slow = (sp_a - start_pc) >> 2
+        elif sp_op == 24 && sp_a >= 0 && sp_a < ar && sp_dst >= ar && sp_dst < nl && def_cnt[sp_dst] == 1 && use_cnt[sp_dst] == 1 && is_target[sw_i + 1] == 0 && cv[sp_pc + 4] == 27 && cv[sp_pc + 5] == sp_dst
+          sw_kind = 3
+          sw_a = sp_a
+          sw_jz_i = sw_i + 1
+          sw_slow = (cv[sp_pc + 6] - start_pc) >> 2
+        end
+      end
+      if sw_kind != 0 && sw_slow > (sw_jz_i + 1) && sw_slow < n_insns && sw_slow <= 12
+        ok_sw = 1
+        sw_ret_s = -1
+        sw_q0 = sw_jz_i + 1
+        for qi in sw_q0..sw_slow
+          if is_target[qi] != 0; ok_sw = 0; break; end
+          qp = start_pc + (qi << 2)
+          qop = cv[qp]
+          qdst = cv[qp + 1]
+          if qi == (sw_slow - 1)
+            if qop == 30 && ((qdst >= 0 && qdst < ar) || (qdst >= ar && qdst < nl && sw_cdef[qdst] != 0))
+              sw_ret_s = qdst
+            else
+              ok_sw = 0
+            end
+          elif qop == 1 && qdst >= ar && qdst < nl && skip_const[qdst] != 0
+            sw_cdef[qdst] = 1
+            sw_cval[qdst] = cv[qp + 2]
+          else
+            ok_sw = 0
+            break
+          end
+        end
+        if ok_sw != 0 && sw_ret_s >= 0
+          j_sw_prol = -1
+          if sw_kind == 1
+            inv_cc = X64_CC_NE
+            if sw_cmp_op == 9; inv_cc = X64_CC_E; end
+            if sw_cmp_op == 10; inv_cc = X64_CC_GE; end
+            if sw_cmp_op == 11; inv_cc = X64_CC_G; end
+            if sw_cmp_op == 12; inv_cc = X64_CC_LE; end
+            if sw_cmp_op == 13; inv_cc = X64_CC_L; end
+            ac = if sw_a >= ar then 1 else 0 end
+            bc = if sw_b >= ar then 1 else 0 end
+            va = if ac != 0 then sw_cval[sw_a] else 0 end
+            vb = if bc != 0 then sw_cval[sw_b] else 0 end
+            if bc != 0 && (__nx_is_i32 vb) != 0
+              ra = __nx_arg_reg sw_a
+              if vb == 0; x64_test_rr code ra ra; else; x64_cmp_ri32 code ra vb; end
+            elif ac != 0 && (__nx_is_i32 va) != 0
+              rb = __nx_arg_reg sw_b
+              if sw_cmp_op == 10; inv_cc = X64_CC_LE; end
+              if sw_cmp_op == 11; inv_cc = X64_CC_L; end
+              if sw_cmp_op == 12; inv_cc = X64_CC_GE; end
+              if sw_cmp_op == 13; inv_cc = X64_CC_G; end
+              if va == 0; x64_test_rr code rb rb; else; x64_cmp_ri32 code rb va; end
+            else
+              ra = if ac != 0 then (X64_RAX) else (__nx_arg_reg sw_a) end
+              rb = if bc != 0 then (X64_R10) else (__nx_arg_reg sw_b) end
+              if ac != 0; __nx_mov_ri code (X64_RAX) va; end
+              if bc != 0; __nx_mov_ri code (X64_R10) vb; end
+              x64_cmp_rr code ra rb
+            end
+            j_sw_prol = __nx_jcc_rel8 code inv_cc
+          elif sw_kind == 2
+            ra = __nx_arg_reg sw_a
+            x64_test_rr code ra ra
+            j_sw_prol = __nx_jcc_rel8 code (X64_CC_E)
+          else
+            ra = __nx_arg_reg sw_a
+            x64_test_rr code ra ra
+            j_sw_prol = __nx_jcc_rel8 code (X64_CC_NE)
+          end
+          if sw_ret_s < ar
+            x64_mov_rr code (X64_RAX) (__nx_arg_reg sw_ret_s)
+          else
+            __nx_mov_ri code (X64_RAX) sw_cval[sw_ret_s]
+          end
+          x64_ret code
+          __nx_patch_rel8 code j_sw_prol (bytes_len code)
+          sw_end = sw_slow
+          sw_bb = 2 + (if is_target[sw_end] != 0 then 1 else 0 end)
+        end
+      end
+    end
+  end
 
   out_args = if max_out > 6 then ((max_out - 6) << 3) else 0 end
   sub_bytes = 0
@@ -6395,11 +6696,11 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
       end
     end
   end
-  # 4. Zero-initialize ONLY non-skipped, non-Tier-3 non-arg locals NOT definitely written before use in BB 0!
+  # 4. Zero-initialize ONLY non-skipped, non-Tier-3 non-arg locals NOT definitely written before use in `sw_bb`!
   zeroed_rax = 0
   for si in ar..nl
     if skip_slot[si] == 0 && is_ib_temp[si] == 0
-      if !(first_def_bb[si] == 0 && (first_use_idx[si] < 0 || first_def_idx[si] < first_use_idx[si]))
+      if !(first_def_bb[si] == sw_bb && (first_use_idx[si] < 0 || first_def_idx[si] < first_use_idx[si]))
         r = reg_of_slot[si]
         if r >= 0
           __nx_zero_reg code r
@@ -6434,8 +6735,8 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
   last_was_term = 0
   __nx_st_clear nx
 
-  pc = start_pc
-  idx = 0
+  pc = start_pc + (sw_end << 2)
+  idx = sw_end
   while pc < end_pc
     if is_target[idx] != 0
       cache_slot = -1
@@ -6585,7 +6886,93 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
       fall_idx = if over_jmp != 0 then (idx + 3) else (idx + 2) end
       a_is_c = if const_seen[a] == const_gen || const_seen[a] == (-1) then 1 else 0 end
       b_is_c = if const_seen[b] == const_gen || const_seen[b] == (-1) then 1 else 0 end
-      if t_tgt != fall_idx
+      # Branchless 1-instruction `CMOVcc` If-Conversion (`if cmp { c = c + 1 }` -> `cmp; lea rdx, [c+1]; cmovcc c, rdx`)!
+      did_ifconv = 0
+      if over_jmp == 0 && !(a_is_c != 0 && b_is_c != 0) && t_tgt > fall_idx && t_tgt <= (fall_idx + 4) && t_tgt <= n_insns
+        body_i = fall_idx
+        ok_ic = 1
+        while body_i < (t_tgt - 1)
+          if is_target[body_i] != 0; ok_ic = 0; break; end
+          bpc = start_pc + (body_i << 2)
+          if cv[bpc] == 1 && cv[bpc + 1] >= ar && cv[bpc + 1] < nl && skip_const[cv[bpc + 1]] != 0
+            body_i += 1
+          else
+            ok_ic = 0
+            break
+          end
+        end
+        if ok_ic != 0 && body_i == (t_tgt - 1) && is_target[body_i] == 0
+          bpc = start_pc + (body_i << 2)
+          bop = cv[bpc]
+          bdst = cv[bpc + 1]
+          ba = cv[bpc + 2]
+          bb2 = cv[bpc + 3]
+          if bop == 3 && bdst >= 0 && bdst < nl && reg_of_slot[bdst] >= 0 && bdst != dst
+            rdst2 = reg_of_slot[bdst]
+            is_inc1 = 0
+            if ba == bdst && bb2 >= 0 && bb2 < nl
+              if (const_seen[bb2] == const_gen || const_seen[bb2] == (-1)) && const_val[bb2] == 1
+                is_inc1 = 1
+              elif bb2 >= ar && skip_const[bb2] != 0 && const_def_idx[bb2] >= fall_idx && const_def_idx[bb2] < body_i && cv[start_pc + (const_def_idx[bb2] << 2) + 2] == 1
+                is_inc1 = 1
+              end
+            elif bb2 == bdst && ba >= 0 && ba < nl
+              if (const_seen[ba] == const_gen || const_seen[ba] == (-1)) && const_val[ba] == 1
+                is_inc1 = 1
+              elif ba >= ar && skip_const[ba] != 0 && const_def_idx[ba] >= fall_idx && const_def_idx[ba] < body_i && cv[start_pc + (const_def_idx[ba] << 2) + 2] == 1
+                is_inc1 = 1
+              end
+            end
+            is_reg_add = if is_inc1 == 0 && ba >= 0 && ba < nl && bb2 >= 0 && bb2 < nl && reg_of_slot[ba] >= 0 && reg_of_slot[bb2] >= 0 && ba != dst && bb2 != dst then 1 else 0 end
+            if is_inc1 != 0 || is_reg_add != 0
+              if_cc = inv_cc ^ 1
+              if b_is_c != 0 && (__nx_is_i32 const_val[b]) != 0
+                bv = const_val[b]
+                if reg_of_slot[a] < 0 && a != cache_slot && a != nx.st_slot && a_is_c == 0
+                  __nx_alu_rbp_i32 code 7 slot_off[a] bv
+                else
+                  areg = __nx_load_op_ro nx a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                  if bv == 0; x64_test_rr code areg areg; else; x64_cmp_ri32 code areg bv; end
+                end
+              elif a_is_c != 0 && (__nx_is_i32 const_val[a]) != 0
+                av = const_val[a]
+                if if_cc == (X64_CC_L); if_cc = X64_CC_G
+                elif if_cc == (X64_CC_LE); if_cc = X64_CC_GE
+                elif if_cc == (X64_CC_G); if_cc = X64_CC_L
+                elif if_cc == (X64_CC_GE); if_cc = X64_CC_LE
+                end
+                if reg_of_slot[b] < 0 && b != cache_slot && b != nx.st_slot && b_is_c == 0
+                  __nx_alu_rbp_i32 code 7 slot_off[b] av
+                else
+                  breg = __nx_load_op_ro nx b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                  if av == 0; x64_test_rr code breg breg; else; x64_cmp_ri32 code breg av; end
+                end
+              else
+                breg = __nx_load_op_ro nx b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                areg = __nx_load_op_ro nx a (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                x64_cmp_rr code areg breg
+              end
+              if is_inc1 != 0
+                __nx_lea_ri code (X64_RDX) rdst2 1
+              else
+                __nx_lea_rr code (X64_RDX) reg_of_slot[ba] reg_of_slot[bb2]
+              end
+              x64_cmovcc code if_cc rdst2 (X64_RDX)
+              const_seen[bdst] = 0
+              __nx_st_inval_reg nx rdst2
+              __nx_st_inval_slot nx bdst
+              while idx < body_i
+                pc += 4; idx += 1
+                pc_offs[idx] = bytes_len code
+              end
+              cache_slot = -1
+              __nx_st_clear nx
+              did_ifconv = 1
+            end
+          end
+        end
+      end
+      if did_ifconv == 0 && t_tgt != fall_idx
         if a_is_c != 0 && b_is_c != 0
           av = const_val[a]; bv = const_val[b]
           cmp_true = 0
@@ -6656,15 +7043,17 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
           vec_push fix_tgt t_tgt
         end
       end
-      pc += 4; idx += 1
-      pc_offs[idx] = bytes_len code
-      if over_jmp != 0
+      if did_ifconv == 0
         pc += 4; idx += 1
         pc_offs[idx] = bytes_len code
-        cache_slot = -1
-        const_gen += 1
+        if over_jmp != 0
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+          cache_slot = -1
+          const_gen += 1
+        end
+        __nx_st_clear nx
       end
-      __nx_st_clear nx
     elif op >= 3 && op <= 22
       # Pure binary ops: constant fold, immediate fold, 3-address `lea`, direct in-place reg-reg!
       a_is_c = if const_seen[a] == const_gen || const_seen[a] == (-1) then 1 else 0 end
@@ -6906,20 +7295,28 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
           end
         end
       elif op == 6 || op == 7
-        # Safe signed DIV/MOD: uses ONLY `RAX, RCX, RDX` (never touches any allocated reg!).
+        # Safe signed DIV/MOD: skip zero-divisor guard when `b` is proven nonzero (`is_nonzero` or nonzero const)!
         __nx_load_into nx (X64_RCX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
         __nx_load_into nx (X64_RAX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        x64_test_rr code (X64_RCX) (X64_RCX)
-        j_dz = __nx_jcc_rel8 code (X64_CC_E)
-        x64_cqo code
-        x64_idiv_r code (X64_RCX)
-        if op == 7
-          x64_mov_rr code (X64_RAX) (X64_RDX)
+        if (b_is_c != 0 && const_val[b] != 0) || (has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0)
+          x64_cqo code
+          x64_idiv_r code (X64_RCX)
+          if op == 7
+            x64_mov_rr code (X64_RAX) (X64_RDX)
+          end
+        else
+          x64_test_rr code (X64_RCX) (X64_RCX)
+          j_dz = __nx_jcc_rel8 code (X64_CC_E)
+          x64_cqo code
+          x64_idiv_r code (X64_RCX)
+          if op == 7
+            x64_mov_rr code (X64_RAX) (X64_RDX)
+          end
+          j_ddone = __nx_jmp_rel8 code
+          __nx_patch_rel8 code j_dz (bytes_len code)
+          __nx_zero_reg code (X64_RAX)
+          __nx_patch_rel8 code j_ddone (bytes_len code)
         end
-        j_ddone = __nx_jmp_rel8 code
-        __nx_patch_rel8 code j_dz (bytes_len code)
-        __nx_zero_reg code (X64_RAX)
-        __nx_patch_rel8 code j_ddone (bytes_len code)
         if fuse_ret != 0
           __nx_emit_ret_ex code ret_fix frameless_zero is_last_ret
           cache_slot = -1
@@ -7241,7 +7638,76 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
       end
     elif op == 26
       j_tgt = __nx_resolve_jmp cv start_pc n_insns ((a - start_pc) >> 2)
-      if j_tgt != idx + 1
+      # Back-edge loop inversion on x86-64: `JMP j_tgt` -> inverted `cmp + jcc body` -> 1 branch/iter!
+      did_be_inv = 0
+      if j_tgt < idx && j_tgt >= sw_end
+        hc_i = j_tgt
+        while hc_i < idx && cv[start_pc + (hc_i << 2)] == 1 && cv[start_pc + (hc_i << 2) + 1] >= ar && skip_const[cv[start_pc + (hc_i << 2) + 1]] != 0
+          hc_i += 1
+        end
+        if hc_i + 1 < idx && is_target[hc_i + 1] == 0
+          hpc = start_pc + (hc_i << 2)
+          hop = cv[hpc]
+          hdst = cv[hpc + 1]
+          ha = cv[hpc + 2]
+          hb = cv[hpc + 3]
+          if hop >= 8 && hop <= 13 && hdst >= ar && hdst < nl && skip_slot[hdst] != 0 && cv[hpc + 4] == 27 && cv[hpc + 5] == hdst
+            h_exit = __nx_resolve_jmp cv start_pc n_insns ((cv[hpc + 6] - start_pc) >> 2)
+            if h_exit == idx + 1 && (hc_i + 2) <= idx
+              hac = 0; hva = 0; hbc = 0; hvb = 0
+              ha_ok = 0; hb_ok = 0
+              if ha >= 0 && ha < nl
+                if reg_of_slot[ha] >= 0
+                  ha_ok = 1
+                elif const_seen[ha] == (-1)
+                  ha_ok = 1; hac = 1; hva = const_val[ha]
+                elif ha >= ar && skip_const[ha] != 0 && const_def_idx[ha] >= j_tgt && const_def_idx[ha] < hc_i
+                  ha_ok = 1; hac = 1; hva = cv[start_pc + (const_def_idx[ha] << 2) + 2]
+                end
+              end
+              if hb >= 0 && hb < nl
+                if reg_of_slot[hb] >= 0
+                  hb_ok = 1
+                elif const_seen[hb] == (-1)
+                  hb_ok = 1; hbc = 1; hvb = const_val[hb]
+                elif hb >= ar && skip_const[hb] != 0 && const_def_idx[hb] >= j_tgt && const_def_idx[hb] < hc_i
+                  hb_ok = 1; hbc = 1; hvb = cv[start_pc + (const_def_idx[hb] << 2) + 2]
+                end
+              end
+              if ha_ok != 0 && hb_ok != 0 && !(hac != 0 && hbc != 0)
+                hcc = X64_CC_E
+                if hop == 9; hcc = X64_CC_NE; end
+                if hop == 10; hcc = X64_CC_L; end
+                if hop == 11; hcc = X64_CC_LE; end
+                if hop == 12; hcc = X64_CC_G; end
+                if hop == 13; hcc = X64_CC_GE; end
+                if hbc != 0 && (__nx_is_i32 hvb) != 0
+                  ra = reg_of_slot[ha]
+                  if hvb == 0; x64_test_rr code ra ra; else; x64_cmp_ri32 code ra hvb; end
+                elif hac != 0 && (__nx_is_i32 hva) != 0
+                  rb = reg_of_slot[hb]
+                  if hop == 10; hcc = X64_CC_G; end
+                  if hop == 11; hcc = X64_CC_GE; end
+                  if hop == 12; hcc = X64_CC_L; end
+                  if hop == 13; hcc = X64_CC_LE; end
+                  if hva == 0; x64_test_rr code rb rb; else; x64_cmp_ri32 code rb hva; end
+                else
+                  ra = if hac != 0 then (X64_RDX) else reg_of_slot[ha] end
+                  rb = if hbc != 0 then (X64_RCX) else reg_of_slot[hb] end
+                  if hac != 0; __nx_mov_ri code (X64_RDX) hva; end
+                  if hbc != 0; __nx_mov_ri code (X64_RCX) hvb; end
+                  x64_cmp_rr code ra rb
+                end
+                disp = x64_jcc_rel32 code hcc 0
+                vec_push fix_disp disp
+                vec_push fix_tgt (hc_i + 2)
+                did_be_inv = 1
+              end
+            end
+          end
+        end
+      end
+      if did_be_inv == 0 && j_tgt != idx + 1
         disp = x64_jmp_rel32 code 0
         vec_push fix_disp disp
         vec_push fix_tgt j_tgt
@@ -7587,7 +8053,8 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
       __nx_patch_rel8 code j0 (bytes_len code)
     elif op == 45
       need_bres = if fuse_ret != 0 || use_cnt[eff_dst] != 0 then 1 else 0 end
-      __nx_emit_builtin nx a b need_bres arg_slots cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      off_nn = if has_mod_or_buf != 0 && b >= 2 && arg_slots[1] >= 0 && arg_slots[1] < nl && is_nonneg[arg_slots[1]] != 0 then 1 else 0 end
+      __nx_emit_builtin nx a b (need_bres | (off_nn << 1)) arg_slots cache_slot const_seen const_val const_gen reg_of_slot slot_off
       __nx_st_clear nx
       if fuse_ret != 0
         __nx_emit_ret_ex code ret_fix frameless_zero is_last_ret

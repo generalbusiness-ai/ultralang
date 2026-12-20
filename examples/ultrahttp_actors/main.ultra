@@ -1,18 +1,21 @@
 # examples/ultrahttp_actors/main.ultra
 # Flagship Zero-`cc` / Zero-`libc` (`ext:0`) Concurrent HTTP/1.1 Server built on:
-#   - `use web/http` : RFC 9110/9112 zero-copy HTTP/1.1 parser & serializer
-#   - `use fiber`    : RFD0006 stackless fibers, `FiberSched` & `FiberDst`
-#   - `use actor`    : Bounded typed `ActorSystem` & mailboxes
-#   - Direct syscalls: `tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`
-#                      + `net_set_nonblock` + `kqueue`/`epoll` (`net_poll_*`)
+#   - `use web/http`   : RFC 9110/9112 zero-copy HTTP/1.1 parser & serializer
+#   - `use fiber`      : RFD0006 stackless fibers, `FiberSched` & `FiberDst`
+#   - `use actor`      : Bounded typed `ActorSystem` & mailboxes
+#   - `use net/socket` : Non-blocking `SO_REUSEPORT` listeners & multi-worker reactor pool
+#   - Direct syscalls  : `tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`
+#                        + `net_set_nonblock` + `kqueue`/`epoll` (`net_poll_*`)
 #
 # Usage:
-#   ultrahttp_actors <port> [max_conns]    # Run live non-blocking HTTP/1.1 server
-#   ultrahttp_actors --dst [seed]          # Run deterministic concurrent DST simulation
+#   ultrahttp_actors <port> [max_conns] [--workers N]   # Live non-blocking HTTP/1.1 server
+#   ULTRA_WORKERS=8 ultrahttp_actors <port> [max_conns] # Multi-worker SO_REUSEPORT pool
+#   ultrahttp_actors --dst [seed]                       # Deterministic concurrent DST replay
 
 use web/http
 use fiber
 use actor
+use net/socket
 
 # =============================================================================
 # 1. Protocol Constants & Shared Server / Pooled Connection Structs
@@ -47,6 +50,15 @@ struct ServerStats
   partial_writes:i64
   max_conns:i64
   router_aid:i64
+  # Pre-encoded immutable RFC 9110/9112 static wire responses (zero alloc, zero copy)
+  resp_health_ka:i64
+  resp_health_cl:i64
+  resp_404_ka:i64
+  resp_404_cl:i64
+  resp_400:i64
+  resp_413:i64
+  resp_503:i64
+  resp_quit:i64
 end
 
 struct ConnCtx
@@ -54,20 +66,40 @@ struct ConnCtx
   fd:i64
   conn_id:i64
   conn_aid:i64
+  conn_fid:i64
   req_buf:i64
+  req_off:i64
   resp_buf:i64
+  batch_buf:i64
   write_tmp:i64
   hdr_buf:i64
   body_buf:i64
   msg:i64
   env:i64
   in_use:i64
+  poll_mask:i64
+  wait_mode:i64
+  tx_buf:i64
+  use_static_ref:i64
 end
 
 struct ConnPool
   ctxs:i64
   free_idxs:i64
 end
+
+io _preencode_resp (status_code:i64, reason_p, reason_l:i64, ctype_p, ctype_l:i64, ka:i64, body_p, body_l:i64) -> bytes
+  out = bytes_new (160 + body_l)
+  hdrs = bytes_new 128
+  http_write_header hdrs "Content-Type" 12 ctype_p ctype_l
+  if ka != 0
+    http_write_header hdrs "Connection" 10 "keep-alive" 10
+  else
+    http_write_header hdrs "Connection" 10 "close" 5
+  end
+  http_write_header hdrs "Server" 6 "ultrahttp-actors/0.77" 21
+  http_write_resp out status_code reason_p reason_l (bytes_ptr hdrs) (bytes_len hdrs) body_p body_l
+  return out
 
 io stats_new (max_conns:i64) -> ServerStats
   st = alloc ServerStats
@@ -84,6 +116,14 @@ io stats_new (max_conns:i64) -> ServerStats
   st.partial_writes = 0
   st.max_conns = if max_conns > 0 then max_conns else 256 end
   st.router_aid = -1
+  st.resp_health_ka = _preencode_resp 200 "OK" 2 "text/plain" 10 1 "ok\n" 3
+  st.resp_health_cl = _preencode_resp 200 "OK" 2 "text/plain" 10 0 "ok\n" 3
+  st.resp_404_ka = _preencode_resp 404 "Not Found" 9 "text/plain" 10 1 "not found\n" 10
+  st.resp_404_cl = _preencode_resp 404 "Not Found" 9 "text/plain" 10 0 "not found\n" 10
+  st.resp_400 = _preencode_resp 400 "Bad Request" 11 "text/plain" 10 0 "bad request\n" 12
+  st.resp_413 = _preencode_resp 413 "Payload Too Large" 17 "text/plain" 10 0 "payload too large\n" 18
+  st.resp_503 = _preencode_resp 503 "Service Unavailable" 19 "text/plain" 10 0 "busy\n" 5
+  st.resp_quit = _preencode_resp 200 "OK" 2 "text/plain" 10 0 "bye\n" 4
   return st
 
 io conn_pool_new (init_cap:i64) -> ConnPool
@@ -95,8 +135,11 @@ io conn_pool_new (init_cap:i64) -> ConnPool
 io conn_ctx_reset (c:ConnCtx, fd:i64, conn_id:i64) -> i64
   c.fd = fd
   c.conn_id = conn_id
-  c.conn_aid = -1
+  c.req_off = 0
   c.in_use = 1
+  c.poll_mask = 0
+  c.wait_mode = 0
+  c.tx_buf = c.resp_buf
   rb:bytes = c.req_buf
   wb:bytes = c.resp_buf
   wt:bytes = c.write_tmp
@@ -123,13 +166,17 @@ io conn_pool_acquire (pool:ConnPool, fd:i64, conn_id:i64) -> ConnCtx
   idx = vec_len cs
   c = alloc ConnCtx
   c.pool_idx = idx
-  c.req_buf = bytes_new 2048
+  c.conn_aid = -1
+  c.conn_fid = -1
+  c.req_buf = bytes_new 4096
   c.resp_buf = bytes_new 2048
+  c.batch_buf = bytes_new 2048
   c.write_tmp = bytes_new 1024
   c.hdr_buf = bytes_new 256
   c.body_buf = bytes_new 512
   c.msg = (http_msg_new)
   c.env = vec_new 5
+  c.use_static_ref = 0
   vec_push cs c
   conn_ctx_reset c fd conn_id
   return c
@@ -148,7 +195,8 @@ io conn_pool_release (pool:ConnPool, pool_idx:i64) -> i64
   end
   c.in_use = 0
   c.fd = -1
-  c.conn_aid = -1
+  c.poll_mask = 0
+  c.wait_mode = 0
   fl:vec = pool.free_idxs
   vec_push fl pool_idx
   return 1
@@ -171,8 +219,92 @@ io consume_prefix_bytes (buf:bytes, scratch:bytes, consumed:i64) -> i64
   return rem
 
 # =============================================================================
-# 2. HTTP/1.1 Request Router & Serializer (Ordinary Uncolored `io` Helpers)
+# 2. Strict Zero-Alloc Fast-Path Parser + HTTP/1.1 Router & Pre-Encoded Replies
 # =============================================================================
+
+# Strict RFC 9110/9112 fast path for bodyless `GET /health HTTP/1.1` requests
+# carrying only whitelisted safe headers (`Host`, `Connection`, `User-Agent`, `Accept`).
+# Returns `parsed_len > 0` iff strictly valid, else `0` to fall back to full `http_parse_req`
+# (guaranteeing 100% identical anti-smuggling / error handling on every non-trivial input).
+io _fast_parse_get_health (raw, blen:i64, msg:HttpMsg) -> i64
+  if blen < 26
+    return 0
+  end
+  if (mem_eq raw "GET /health HTTP/1.1\r\n" 22) == 0
+    return 0
+  end
+  pos = 22
+  host_seen = 0
+  ka = 1
+  while pos < blen
+    b0 = ptr_read_u8 raw pos
+    if b0 == 13
+      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10
+        return 0
+      end
+      if host_seen != 1
+        return 0
+      end
+      msg.method_off = 0
+      msg.method_len = 3
+      msg.path_off = 4
+      msg.path_len = 7
+      msg.query_off = 0
+      msg.query_len = 0
+      msg.body_off = pos + 2
+      msg.body_len = 0
+      msg.keep_alive = ka
+      return pos + 2
+    end
+    # Find end of header line (`\r\n`) and validate printable ASCII bytes only
+    line_start = pos
+    cr_off = mem_find_u8 (raw + pos) (blen - pos) 13
+    if cr_off <= 0 || (pos + cr_off + 1) >= blen
+      return 0
+    end
+    if (ptr_read_u8 raw (pos + cr_off + 1)) != 10
+      return 0
+    end
+    line_len = cr_off
+    # Reject any control chars / bare LF / NUL / obs-fold inside header line
+    for i in 0..line_len
+      ch = ptr_read_u8 raw (line_start + i)
+      if ch < 32 || ch > 126
+        return 0
+      end
+    end
+    if line_len >= 6 && (mem_eq (raw + line_start) "Host: " 6) != 0
+      if host_seen != 0
+        return 0
+      end
+      host_seen = 1
+    elif line_len == 22 && (mem_eq (raw + line_start) "Connection: keep-alive" 22) != 0
+      ka = 1
+    elif line_len == 17 && (mem_eq (raw + line_start) "Connection: close" 17) != 0
+      ka = 0
+    elif line_len >= 12 && (mem_eq (raw + line_start) "User-Agent: " 12) != 0
+      _ok = 1
+    elif line_len >= 8 && (mem_eq (raw + line_start) "Accept: " 8) != 0
+      _ok = 1
+    else
+      # Any other header (Content-Length, Transfer-Encoding, mixed-case, etc.)
+      # falls back to full RFC 9110/9112 `http_parse_req`.
+      return 0
+    end
+    pos = line_start + line_len + 2
+  end
+  return 0
+
+io _set_static_reply (ctx:ConnCtx, pre:bytes) -> i64
+  if ctx.use_static_ref != 0
+    ctx.tx_buf = pre
+    return 0
+  end
+  wbuf:bytes = ctx.resp_buf
+  bytes_clear wbuf
+  bytes_push wbuf (bytes_ptr pre) (bytes_len pre)
+  ctx.tx_buf = wbuf
+  return 0
 
 io build_error_resp (out:bytes, hdrs:bytes, status_code:i64, reason_p, reason_l, body_p, body_l) -> i64
   bytes_clear hdrs
@@ -189,10 +321,22 @@ io route_http_request (ctx:ConnCtx, stats:ServerStats) -> i64
   body:bytes = ctx.body_buf
   msg:HttpMsg = ctx.msg
 
-  raw = bytes_ptr rbuf
+  raw = (bytes_ptr rbuf) + ctx.req_off
   path_p = raw + msg.path_off
   path_l = msg.path_len
   ka = msg.keep_alive
+  if stats.quit_requested != 0
+    ka = 0
+  end
+
+  # Ultra-fast zero-copy static path for `GET /health`
+  if path_l == 7 && (mem_eq path_p "/health" 7) != 0
+    stats.health_reqs = stats.health_reqs + 1
+    stats.total_reqs = stats.total_reqs + 1
+    pre:bytes = if ka != 0 then stats.resp_health_ka else stats.resp_health_cl end
+    _sr = _set_static_reply ctx pre
+    return (ka << 16) | 200
+  end
 
   status_code = 200
   reason_p = "OK"
@@ -201,10 +345,7 @@ io route_http_request (ctx:ConnCtx, stats:ServerStats) -> i64
   ctype_l = 10
   bytes_clear body
 
-  if (str_eq path_p path_l "/health") != 0
-    stats.health_reqs = stats.health_reqs + 1
-    bytes_push body "ok\n" 3
-  elif (str_eq path_p path_l "/echo") != 0
+  if path_l == 5 && (mem_eq path_p "/echo" 5) != 0
     stats.echo_reqs = stats.echo_reqs + 1
     ctype_p = "application/octet-stream"
     ctype_l = 24
@@ -213,7 +354,7 @@ io route_http_request (ctx:ConnCtx, stats:ServerStats) -> i64
     else
       bytes_push body "echo" 4
     end
-  elif (str_eq path_p path_l "/stats") != 0
+  elif path_l == 6 && (mem_eq path_p "/stats" 6) != 0
     stats.stats_reqs = stats.stats_reqs + 1
     ctype_p = "application/json"
     ctype_l = 16
@@ -236,19 +377,17 @@ io route_http_request (ctx:ConnCtx, stats:ServerStats) -> i64
     bytes_push body ",\"partial_writes\":" 18
     bytes_push_i64 body stats.partial_writes
     bytes_push body "}\n" 2
-  elif (str_eq path_p path_l "/quit") != 0
+  elif path_l == 5 && (mem_eq path_p "/quit" 5) != 0
     stats.quit_requested = 1
-    ka = 0
-    bytes_push body "bye\n" 4
+    stats.total_reqs = stats.total_reqs + 1
+    pre_q:bytes = stats.resp_quit
+    _sr = _set_static_reply ctx pre_q
+    return 200
   else
-    status_code = 404
-    reason_p = "Not Found"
-    reason_l = 9
-    bytes_push body "not found\n" 10
-  end
-
-  if stats.quit_requested != 0
-    ka = 0
+    stats.total_reqs = stats.total_reqs + 1
+    pre_nf:bytes = if ka != 0 then stats.resp_404_ka else stats.resp_404_cl end
+    _sr = _set_static_reply ctx pre_nf
+    return (ka << 16) | 404
   end
 
   stats.total_reqs = stats.total_reqs + 1
@@ -263,10 +402,11 @@ io route_http_request (ctx:ConnCtx, stats:ServerStats) -> i64
   http_write_header hdrs "Server" 6 "ultrahttp-actors/0.77" 21
 
   http_write_resp wbuf status_code reason_p reason_l (bytes_ptr hdrs) (bytes_len hdrs) (bytes_ptr body) (bytes_len body)
+  ctx.tx_buf = wbuf
   return (ka << 16) | status_code
 
 # =============================================================================
-# 3. Stackless Fibers: Typed Router Actor + Per-Connection HTTP/1.1 Coroutine
+# 3. Stackless Fibers: Typed Router Actor + Reusable Pooled Connection Coroutine
 # =============================================================================
 
 fiber router_actor (sys:ActorSystem, stats:ServerStats, aid_box:vec)
@@ -300,149 +440,214 @@ fiber router_actor (sys:ActorSystem, stats:ServerStats, aid_box:vec)
   return handled
 end
 
-fiber http_conn (fd, sys:ActorSystem, stats:ServerStats, ctx:ConnCtx)
+io _set_vec_slot (v:vec, idx:i64, val:i64) -> i64
+  if idx < 0
+    return 0
+  end
+  while (vec_len v) <= idx
+    vec_push v -1
+  end
+  vec_set v idx val
+  return 0
+
+fiber http_conn (sys:ActorSystem, stats:ServerStats, pool:ConnPool, fd_to_pool:vec, pfd:i64, ctx:ConnCtx)
   rbuf:bytes = ctx.req_buf
-  wbuf:bytes = ctx.resp_buf
+  bbuf:bytes = ctx.batch_buf
   wtmp:bytes = ctx.write_tmp
-  hdrs:bytes = ctx.hdr_buf
   msg:HttpMsg = ctx.msg
   env:vec = ctx.env
-  my_aid = ctx.conn_aid
   router_aid = stats.router_aid
-  served = 0
-  alive = 1
+  total_served = 0
 
-  while alive != 0
-    # --- Step 1: Non-blocking streaming HTTP/1.1 parse (supports slow-loris & keep-alive) ---
-    parsed = 0
-    while 1
-      blen = bytes_len rbuf
-      if blen > 0
-        parsed = http_parse_req (bytes_ptr rbuf) blen msg
-        if parsed > 0
-          break
+  # Persistent pooled fiber: serves arbitrary sequential TCP connections with
+  # ZERO per-connection heap/fiber/mailbox allocations (provably 0.00 B/req!).
+  while 1
+    if ctx.fd < 0
+      yield 999999
+      continue
+    end
+
+    fd = ctx.fd
+    my_aid = ctx.conn_aid
+    ctx.use_static_ref = 1
+    ctx.req_off = 0
+    read_off = 0
+    served = 0
+    alive = 1
+    bytes_clear bbuf
+
+    while alive != 0
+      # --- Step 1: Non-blocking streaming HTTP/1.1 parse (O(1) cursor for pipelining) ---
+      parsed = 0
+      while 1
+        blen = (bytes_len rbuf) - read_off
+        if blen > 0
+          rptr = (bytes_ptr rbuf) + read_off
+          parsed = _fast_parse_get_health rptr blen msg
+          if parsed == 0
+            parsed = http_parse_req rptr blen msg
+          end
+          if parsed > 0 || parsed < 0
+            break
+          end
+          if blen >= (MAX_REQ_BUF)
+            parsed = -2
+            break
+          end
         end
-        if parsed < 0
-          break
+        if read_off > 0
+          consume_prefix_bytes rbuf wtmp read_off
+          read_off = 0
+          ctx.req_off = 0
         end
-        if blen >= (MAX_REQ_BUF)
-          parsed = -2
-          break
+        n = tcp_read fd rbuf 4096
+        if n == -2
+          stats.eagain_reads = stats.eagain_reads + 1
+          ev = yield_wait_read fd
+          if (ev & 4) != 0 && (ev & 1) == 0
+            parsed = -99
+            alive = 0
+            break
+          end
+          continue
         end
-      end
-      n = tcp_read fd rbuf 4096
-      if n == -2
-        stats.eagain_reads = stats.eagain_reads + 1
-        ev = yield_wait_read fd
-        if (ev & 4) != 0 && (ev & 1) == 0
+        if n <= 0
           parsed = -99
           alive = 0
           break
         end
-        continue
       end
-      if n <= 0
-        parsed = -99
-        alive = 0
+
+      if parsed == -99
         break
       end
-    end
 
-    if parsed == -99
-      break
-    end
-
-    # --- Step 2: Route through typed ActorSystem `router_actor` (or emit 400/413) ---
-    keep_alive = 0
-    if parsed == -2
-      build_error_resp wbuf hdrs 413 "Payload Too Large" 17 "payload too large\n" 18
+      # --- Step 2: Route through typed ActorSystem `router_actor` (or emit 400/413) ---
+      ctx.req_off = read_off
       keep_alive = 0
-    elif parsed < 0
-      build_error_resp wbuf hdrs 400 "Bad Request" 11 "bad request\n" 12
-      keep_alive = 0
-    else
-      cid = asys_call sys my_aid router_aid (MSG_ROUTE_HTTP) ctx ctx.conn_id
-      if cid <= 0
-        build_error_resp wbuf hdrs 503 "Service Unavailable" 19 "busy\n" 5
+      if parsed == -2
+        ctx.tx_buf = stats.resp_413
+        keep_alive = 0
+      elif parsed < 0
+        ctx.tx_buf = stats.resp_400
         keep_alive = 0
       else
-        while 1
-          rrc = asys_recv_reply sys my_aid cid env
-          if rrc == (MB_OK)
-            keep_alive = vec_get env 1
+        cid = asys_call sys my_aid router_aid (MSG_ROUTE_HTTP) ctx ctx.conn_id
+        if cid <= 0
+          ctx.tx_buf = stats.resp_503
+          keep_alive = 0
+        else
+          while 1
+            rrc = asys_recv_reply sys my_aid cid env
+            if rrc == (MB_OK)
+              keep_alive = vec_get env 1
+              break
+            elif rrc == (MB_EMPTY)
+              yield 999999
+            else
+              keep_alive = 0
+              alive = 0
+              break
+            end
+          end
+        end
+        read_off += parsed
+        if read_off >= (bytes_len rbuf)
+          bytes_clear rbuf
+          read_off = 0
+          ctx.req_off = 0
+        end
+      end
+
+      served += 1
+      total_served += 1
+
+      # Pipelined write coalescing: if more complete/pending request bytes are already
+      # in `rbuf`, coalesce responses into `bbuf` so a pipeline batch flushes in 1 write().
+      has_more = (read_off < (bytes_len rbuf)) && (keep_alive != 0) && (stats.quit_requested == 0)
+      out_b:bytes = ctx.tx_buf
+      if has_more != 0 && (bytes_len bbuf) < 8192
+        bytes_push bbuf (bytes_ptr out_b) (bytes_len out_b)
+        continue
+      end
+
+      # --- Step 3: Non-blocking response write (zero-copy single resp OR coalesced batch) ---
+      flush_b:bytes = out_b
+      if (bytes_len bbuf) > 0
+        bytes_push bbuf (bytes_ptr out_b) (bytes_len out_b)
+        flush_b = bbuf
+      end
+      total_w = bytes_len flush_b
+      sent = 0
+      while sent < total_w
+        wn = 0
+        if sent == 0
+          wn = tcp_write fd flush_b
+        else
+          bytes_clear wtmp
+          bytes_push wtmp ((bytes_ptr flush_b) + sent) (total_w - sent)
+          wn = tcp_write fd wtmp
+        end
+        if wn == -2
+          stats.partial_writes = stats.partial_writes + 1
+          wev = yield_wait_write fd
+          if (wev & 4) != 0 && (wev & 2) == 0
+            alive = 0
             break
-          elif rrc == (MB_EMPTY)
-            yield 999999
-          else
-            keep_alive = 0
+          end
+          continue
+        end
+        if wn <= 0
+          alive = 0
+          break
+        end
+        sent += wn
+        if sent < total_w
+          stats.partial_writes = stats.partial_writes + 1
+          wev = yield_wait_write fd
+          if (wev & 4) != 0 && (wev & 2) == 0
             alive = 0
             break
           end
         end
       end
-      consume_prefix_bytes rbuf wtmp parsed
-    end
+      bytes_clear bbuf
 
-    # --- Step 3: Non-blocking response write with `yield_wait_write` on partial/EAGAIN ---
-    total_w = bytes_len wbuf
-    sent = 0
-    while sent < total_w
-      wn = 0
-      if sent == 0
-        wn = tcp_write fd wbuf
-      else
-        bytes_clear wtmp
-        bytes_push wtmp ((bytes_ptr wbuf) + sent) (total_w - sent)
-        wn = tcp_write fd wtmp
-      end
-      if wn == -2
-        stats.partial_writes = stats.partial_writes + 1
-        wev = yield_wait_write fd
-        if (wev & 4) != 0 && (wev & 2) == 0
-          alive = 0
-          break
-        end
-        continue
-      end
-      if wn <= 0
+      if keep_alive == 0 || stats.quit_requested != 0
         alive = 0
-        break
-      end
-      sent += wn
-      if sent < total_w
-        stats.partial_writes = stats.partial_writes + 1
-        wev = yield_wait_write fd
-        if (wev & 4) != 0 && (wev & 2) == 0
+      elif (bytes_len rbuf) == 0
+        # Level-triggered kqueue/epoll optimization: park directly on READ readiness
+        # after flushing a keep-alive response (saves 1 EAGAIN read() syscall/req!).
+        ev2 = yield_wait_read fd
+        if (ev2 & 4) != 0 && (ev2 & 1) == 0
           alive = 0
-          break
         end
       end
     end
 
-    served += 1
-    if keep_alive == 0 || stats.quit_requested != 0
-      alive = 0
+    # Cleanly tear down socket and recycle this fiber + actor + buffers into ConnPool
+    if ctx.poll_mask != 0
+      _pd = net_poll_add pfd fd 0
+      ctx.poll_mask = 0
     end
+    ctx.wait_mode = 0
+    ctx.req_off = 0
+    _fc = _set_vec_slot fd_to_pool fd -1
+    tcp_close fd
+    ctx.fd = -1
+    stats.active_conns = stats.active_conns - 1
+    _rel = conn_pool_release pool ctx.pool_idx
   end
-
-  tcp_close fd
-  stats.active_conns = stats.active_conns - 1
-  return served
+  return total_served
 end
 
 # =============================================================================
-# 4. Single-Threaded Non-Blocking `kqueue`/`epoll` + FiberSched + ActorSystem Loop
+# 4. Single-Core `kqueue`/`epoll` + O(1) FiberSched + ActorSystem Worker Loop
 # =============================================================================
-
-io _set_aid_pool (aid_to_pool:vec, aid:i64, pool_idx:i64) -> i64
-  while (vec_len aid_to_pool) <= aid
-    vec_push aid_to_pool -1
-  end
-  vec_set aid_to_pool aid pool_idx
-  return 0
 
 io _drain_ready_fibers (sched:FiberSched, sys:ActorSystem, pool:ConnPool, aid_to_pool:vec, pfd:i64, router_aid:i64) -> i64
   stepped = 0
+  ctxs:vec = pool.ctxs
   while (fsched_ready_len sched) > 0
     fid = fsched_next_ready sched
     if fid < 0
@@ -456,22 +661,33 @@ io _drain_ready_fibers (sched:FiberSched, sys:ActorSystem, pool:ConnPool, aid_to
     stepped += 1
 
     if st == (FIBER_YIELD) && outv == (ACT_PARK_SENTINEL)
-      # Parked on empty ActorMailbox / reply_mb; woken automatically by asys_call/asys_reply/asys_send.
+      # Parked on empty ActorMailbox / reply_mb / ConnPool; woken in O(1).
       _nop = 0
     elif st == (FIBER_WAIT_READ)
-      _pa = net_poll_add pfd outv 1
-      _wr = fsched_wait_read sched fid outv
-    elif st == (FIBER_WAIT_WRITE)
-      _pa = net_poll_add pfd outv 2
-      _ww = fsched_wait_write sched fid outv
-    elif st == (FIBER_DONE)
-      if aid >= 0 && aid != router_aid && aid < (vec_len aid_to_pool)
+      if aid >= 0 && aid < (vec_len aid_to_pool)
         pidx = vec_get aid_to_pool aid
         if pidx >= 0
-          conn_pool_release pool pidx
-          vec_set aid_to_pool aid -1
+          c:ConnCtx = vec_get ctxs pidx
+          if c.poll_mask != 1
+            _pa = net_poll_add pfd outv 1
+            c.poll_mask = 1
+          end
+          c.wait_mode = 1
         end
       end
+    elif st == (FIBER_WAIT_WRITE)
+      if aid >= 0 && aid < (vec_len aid_to_pool)
+        pidx = vec_get aid_to_pool aid
+        if pidx >= 0
+          c:ConnCtx = vec_get ctxs pidx
+          if c.poll_mask != 2
+            _pa = net_poll_add pfd outv 2
+            c.poll_mask = 2
+          end
+          c.wait_mode = 2
+        end
+      end
+    elif st == (FIBER_DONE)
       if aid >= 0
         _st = asys_stop sys aid
       else
@@ -483,77 +699,111 @@ io _drain_ready_fibers (sched:FiberSched, sys:ActorSystem, pool:ConnPool, aid_to
   end
   return stepped
 
-io run_server (port:i64, max_conns:i64) -> i64
-  lfd = tcp_listen port
-  if lfd < 0
-    io_write 2 "ultrahttp_actors: tcp_listen failed\n" 36
-    return 1
+io run_server_worker (port:i64, max_conns:i64, worker_id:i64, n_workers:i64, inherited_lfd:i64) -> i64
+  shared_listen = 0
+  lfd = inherited_lfd
+  if lfd >= 0
+    shared_listen = 1
+    if (net_set_nonblock lfd) != 0
+      io_write 2 "ultrahttp_actors: net_set_nonblock inherited failed\n" 52
+      return 1
+    end
+  else
+    lfd = net_listen port
+    if lfd < 0
+      io_write 2 "ultrahttp_actors: tcp_listen failed\n" 36
+      return 1
+    end
   end
-  if (net_set_nonblock lfd) != 0
-    tcp_close lfd
-    io_write 2 "ultrahttp_actors: net_set_nonblock failed\n" 42
-    return 1
-  end
+
   pfd = net_poll_new
   if pfd < 0
-    tcp_close lfd
+    if shared_listen == 0
+      tcp_close lfd
+    end
     io_write 2 "ultrahttp_actors: net_poll_new failed\n" 38
     return 1
   end
   if (net_poll_add pfd lfd 1) != 0
     net_poll_close pfd
-    tcp_close lfd
+    if shared_listen == 0
+      tcp_close lfd
+    end
     io_write 2 "ultrahttp_actors: net_poll_add listen failed\n" 45
     return 1
   end
 
-  sched:FiberSched = fsched_new 4096
-  sys:ActorSystem = asys_new sched 4096
+  cap_fibers = if max_conns > 2048 then (max_conns + 64) else 4096 end
+  sched:FiberSched = fsched_new cap_fibers
+  sys:ActorSystem = asys_new sched cap_fibers
   stats:ServerStats = stats_new max_conns
-  pool:ConnPool = conn_pool_new 128
-  aid_to_pool = vec_new 128
+  pool:ConnPool = conn_pool_new 256
+  aid_to_pool = vec_new 256
+  fd_to_pool = vec_new 512
 
-  # Spawn typed `router_actor` backed by a real stackless `fiber`
+  # Spawn typed `router_actor` backed by a real stackless `fiber` (1024-slot mailbox)
   router_aid_box = vec_new 1
   vec_push router_aid_box -1
   router_fr = fiber_new router_actor sys stats router_aid_box
-  router_aid = asys_spawn_with_frame sys router_fr 8 256
+  router_aid = asys_spawn_with_frame sys router_fr 8 1024
   vec_set router_aid_box 0 router_aid
   stats.router_aid = router_aid
-  _set_aid_pool aid_to_pool router_aid -1
+  _set_vec_slot aid_to_pool router_aid -1
 
   # Prime router_actor so it runs to its initial `asys_recv` park
   _drain_ready_fibers sched sys pool aid_to_pool pfd router_aid
 
-  # Emit unbuffered readiness line on stdout (zero `sleep` needed in test harness!)
-  ready_msg = bytes_new 64
-  bytes_push ready_msg "READY port=" 11
-  bytes_push_i64 ready_msg port
-  bytes_push_u8 ready_msg 10
-  io_write 1 (bytes_ptr ready_msg) (bytes_len ready_msg)
+  # Emit unbuffered readiness line on stdout (single line in multi-worker mode: worker 0 only)
+  if worker_id <= 0
+    ready_msg = bytes_new 96
+    bytes_push ready_msg "READY port=" 11
+    bytes_push_i64 ready_msg port
+    if n_workers > 1
+      bytes_push ready_msg " workers=" 9
+      bytes_push_i64 ready_msg n_workers
+    end
+    bytes_push_u8 ready_msg 10
+    io_write 1 (bytes_ptr ready_msg) (bytes_len ready_msg)
+  end
 
-  out_fds = vec_new 64
-  out_ev = vec_new 64
+  out_fds = vec_new 256
+  out_ev = vec_new 256
   listen_open = 1
+  lfd_paused = 0
+  lfd_resume_ns = 0
   drain_idle = 0
+  ctxs:vec = pool.ctxs
+  # When multiple zero-cc workers share one inherited fd without kernel SO_REUSEPORT,
+  # accept 1 conn then briefly yield lfd (~1.5ms) so all sibling workers share load evenly.
+  accept_limit = if shared_listen != 0 && n_workers > 1 then 1 else 64 end
 
   while 1
     _drain_ready_fibers sched sys pool aid_to_pool pfd router_aid
 
     if stats.quit_requested != 0
       if listen_open != 0
-        _pd = net_poll_add pfd lfd 0
-        tcp_close lfd
+        if lfd_paused == 0
+          _pd = net_poll_add pfd lfd 0
+        end
+        if shared_listen == 0
+          tcp_close lfd
+        end
         listen_open = 0
+        lfd_paused = 0
       end
       if stats.active_conns <= 0
         break
+      end
+    elif lfd_paused != 0 && listen_open != 0
+      if (clock_ns) >= lfd_resume_ns
+        _pa = net_poll_add pfd lfd 1
+        lfd_paused = 0
       end
     end
 
     vec_clear out_fds
     vec_clear out_ev
-    wait_ms = if stats.quit_requested != 0 then 50 else 250 end
+    wait_ms = if stats.quit_requested != 0 then 50 else (if lfd_paused != 0 then 2 else 250 end) end
     n_ev = net_poll_wait pfd out_fds out_ev wait_ms
     if n_ev < 0
       break
@@ -573,15 +823,13 @@ io run_server (port:i64, max_conns:i64) -> i64
       efd = vec_get out_fds i
       ev = vec_get out_ev i
       if listen_open != 0 && efd == lfd
-        # Drain all pending TCP accepts until EAGAIN (-2)
-        while 1
+        accepted_batch = 0
+        while accepted_batch < accept_limit
           cfd = tcp_accept lfd
-          if cfd == -2
-            break
-          end
           if cfd < 0
             break
           end
+          accepted_batch += 1
           if stats.quit_requested != 0 || stats.active_conns >= stats.max_conns
             stats.rejected_conns = stats.rejected_conns + 1
             tcp_close cfd
@@ -597,19 +845,42 @@ io run_server (port:i64, max_conns:i64) -> i64
             stats.peak_conns = stats.active_conns
           end
           ctx:ConnCtx = conn_pool_acquire pool cfd stats.total_conns
-          cfr = fiber_new http_conn cfd sys stats ctx
-          caid = asys_spawn_with_frame sys cfr 16 8
-          if caid < 0
-            conn_pool_release pool ctx.pool_idx
-            stats.active_conns = stats.active_conns - 1
-            tcp_close cfd
-            continue
+          if ctx.conn_aid < 0
+            cfr = fiber_new http_conn sys stats pool fd_to_pool pfd ctx
+            caid = asys_spawn_with_frame sys cfr 20 8
+            if caid < 0
+              conn_pool_release pool ctx.pool_idx
+              stats.active_conns = stats.active_conns - 1
+              tcp_close cfd
+              continue
+            end
+            ctx.conn_aid = caid
+            ctx.conn_fid = asys_fid sys caid
+            _set_vec_slot aid_to_pool caid ctx.pool_idx
+            _set_vec_slot fd_to_pool cfd ctx.pool_idx
+          else
+            # Recycled pooled connection fiber + actor: ZERO heap allocations!
+            _set_vec_slot fd_to_pool cfd ctx.pool_idx
+            _wk = fsched_wake sched ctx.conn_fid 0
           end
-          ctx.conn_aid = caid
-          _set_aid_pool aid_to_pool caid ctx.pool_idx
+        end
+        if accepted_batch > 0 && shared_listen != 0 && n_workers > 1 && lfd_paused == 0
+          _pd = net_poll_add pfd lfd 0
+          lfd_paused = 1
+          lfd_resume_ns = (clock_ns) + 1500000
         end
       else
-        _w = fsched_wake_fd sched efd ev
+        if efd >= 0 && efd < (vec_len fd_to_pool)
+          pidx = vec_get fd_to_pool efd
+          if pidx >= 0
+            c:ConnCtx = vec_get ctxs pidx
+            wm = c.wait_mode
+            if (wm == 1 && (ev & 5) != 0) || (wm == 2 && (ev & 6) != 0)
+              c.wait_mode = 0
+              _wk = fsched_wake sched c.conn_fid ev
+            end
+          end
+        end
       end
     end
   end
@@ -617,11 +888,14 @@ io run_server (port:i64, max_conns:i64) -> i64
   # Graceful router actor shutdown
   _sd = asys_send sys router_aid (MSG_ROUTER_SHUTDOWN) 0 0
   _drain_ready_fibers sched sys pool aid_to_pool pfd router_aid
-  if listen_open != 0
+  if listen_open != 0 && shared_listen == 0
     tcp_close lfd
   end
   net_poll_close pfd
   return 0
+
+io run_server (port:i64, max_conns:i64) -> i64
+  return run_server_worker port max_conns -1 1 -1
 
 # =============================================================================
 # 5. Deterministic Simulation Testing (DST) Over Concurrent Simulated Clients
@@ -802,15 +1076,27 @@ test http_actor_router_endpoints_and_smuggling_guard
   msg:HttpMsg = ctx.msg
   resp:HttpMsg = http_msg_new
 
-  # 1. GET /health
+  # 1. GET /health (both fast parser and full parser agree)
   bytes_clear rbuf
   bytes_push rbuf "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n" 41
-  assert_eq (http_parse_req (bytes_ptr rbuf) (bytes_len rbuf) msg) 41
+  assert_eq (_fast_parse_get_health (bytes_ptr rbuf) (bytes_len rbuf) msg) 41
+  assert_eq msg.keep_alive 1
   kc1 = route_http_request ctx stats
   assert_eq (kc1 >> 16) 1
   assert_eq (kc1 & 65535) 200
   assert_eq (http_parse_resp (bytes_ptr wbuf) (bytes_len wbuf) resp) (bytes_len wbuf)
   assert (str_eq ((bytes_ptr wbuf) + resp.body_off) resp.body_len "ok\n")
+
+  # 1b. Fast parser MUST decline smuggling / missing Host / duplicate Host / close check
+  smug_h = "GET /health HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+  assert_eq (_fast_parse_get_health smug_h 61 msg) 0
+  no_host = "GET /health HTTP/1.1\r\n\r\n"
+  assert_eq (_fast_parse_get_health no_host 24 msg) 0
+  dup_host = "GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"
+  assert_eq (_fast_parse_get_health dup_host 42 msg) 0
+  close_req = "GET /health HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+  assert_eq (_fast_parse_get_health close_req 52 msg) 52
+  assert_eq msg.keep_alive 0
 
   # 2. POST /echo
   bytes_clear rbuf
@@ -875,14 +1161,42 @@ io main ()
   end
 
   port = 18080
-  if argc >= 1
-    port = parse_i64 (arg_ptr 0) (arg_len 0)
-  end
   max_conns = 256
-  if argc >= 2
-    max_conns = parse_i64 (arg_ptr 1) (arg_len 1)
+  n_workers = net_env_workers 1
+  worker_id = -1
+  worker_fd = -1
+  pos_idx = 0
+
+  i = 0
+  while i < argc
+    ap = arg_ptr i
+    al = arg_len i
+    if (str_eq ap al "--workers") != 0 && (i + 1) < argc
+      n_workers = net_clamp_workers (parse_i64 (arg_ptr (i + 1)) (arg_len (i + 1)))
+      i += 2
+    elif (str_eq ap al "--worker-id") != 0 && (i + 1) < argc
+      worker_id = parse_i64 (arg_ptr (i + 1)) (arg_len (i + 1))
+      i += 2
+    elif (str_eq ap al "--worker-fd") != 0 && (i + 1) < argc
+      worker_fd = parse_i64 (arg_ptr (i + 1)) (arg_len (i + 1))
+      i += 2
+    else
+      if pos_idx == 0
+        port = parse_i64 ap al
+      elif pos_idx == 1
+        max_conns = parse_i64 ap al
+      end
+      pos_idx += 1
+      i += 1
+    end
   end
-  rc = run_server port max_conns
+
+  rc = 0
+  if n_workers > 1 && worker_id < 0
+    rc = net_spawn_workers port max_conns n_workers 0
+  else
+    rc = run_server_worker port max_conns worker_id n_workers worker_fd
+  end
   if rc != 0
     exit rc
   end

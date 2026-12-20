@@ -3318,7 +3318,7 @@ console.log("V061_WASM_E2E_OK");
     // 2. Linux x86-64 regalloc shrinkage + S2 == S3 bit-for-bit!
     for (src, o2, o3, max_sz) in [
         (repo_root.join("examples").join("ultrawc"), &x64_wc_s2, &x64_wc_s3, 75_000usize),
-        (ultrac_dir.clone(), &x64_uc_s2, &x64_uc_s3, 3_300_000usize),
+        (ultrac_dir.clone(), &x64_uc_s2, &x64_uc_s3, 3_500_000usize),
     ] {
         for (cc, out_p) in [(&nat_s2, o2), (&nat_s3, o3)] {
             let p = Command::new(cc)

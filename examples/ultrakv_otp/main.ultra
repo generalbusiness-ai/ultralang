@@ -16,6 +16,7 @@
 use web/http
 use fiber
 use actor
+use net/socket
 use ./protocol
 use ./cluster
 
@@ -135,11 +136,17 @@ struct KvHttpStats
   eagain_reads:i64
   partial_writes:i64
   max_conns:i64
+  # Pre-encoded HTTP/1.1 JSON response header prefixes (zero per-req header validation)
+  hdr_200_ka:i64
+  hdr_200_cl:i64
+  hdr_404_ka:i64
+  hdr_404_cl:i64
 end
 
 struct KvConnCtx
   pool_idx:i64
   fd:i64
+  conn_fid:i64
   req_buf:i64
   resp_buf:i64
   write_tmp:i64
@@ -148,11 +155,19 @@ struct KvConnCtx
   msg:i64
   val_box:i64
   in_use:i64
+  poll_mask:i64
+  wait_mode:i64
 end
 
 struct KvConnPool
   ctxs:i64
   free_idxs:i64
+end
+
+io _kv_make_hdr_pfx (s, sl:i64) -> bytes
+  b = bytes_new sl
+  bytes_push b s sl
+  return b
 end
 
 io kv_http_stats_new (max_conns:i64) -> KvHttpStats
@@ -166,6 +181,10 @@ io kv_http_stats_new (max_conns:i64) -> KvHttpStats
   st.eagain_reads = 0
   st.partial_writes = 0
   st.max_conns = if max_conns > 0 then max_conns else 256 end
+  st.hdr_200_ka = _kv_make_hdr_pfx "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nServer: ultrakv-otp/0.80\r\nContent-Length: " 115
+  st.hdr_200_cl = _kv_make_hdr_pfx "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nServer: ultrakv-otp/0.80\r\nContent-Length: " 110
+  st.hdr_404_ka = _kv_make_hdr_pfx "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nServer: ultrakv-otp/0.80\r\nContent-Length: " 122
+  st.hdr_404_cl = _kv_make_hdr_pfx "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\nServer: ultrakv-otp/0.80\r\nContent-Length: " 117
   return st
 end
 
@@ -179,6 +198,8 @@ end
 io _kv_conn_ctx_reset (c:KvConnCtx, fd:i64) -> i64
   c.fd = fd
   c.in_use = 1
+  c.poll_mask = 0
+  c.wait_mode = 0
   rb:bytes = c.req_buf
   wb:bytes = c.resp_buf
   wt:bytes = c.write_tmp
@@ -206,7 +227,8 @@ io kv_conn_pool_acquire (pool:KvConnPool, fd:i64) -> KvConnCtx
   idx = vec_len cs
   c = alloc KvConnCtx
   c.pool_idx = idx
-  c.req_buf = bytes_new 2048
+  c.conn_fid = -1
+  c.req_buf = bytes_new 4096
   c.resp_buf = bytes_new 2048
   c.write_tmp = bytes_new 1024
   c.hdr_buf = bytes_new 256
@@ -233,9 +255,86 @@ io kv_conn_pool_release (pool:KvConnPool, pool_idx:i64) -> i64
   end
   c.in_use = 0
   c.fd = -1
+  c.poll_mask = 0
+  c.wait_mode = 0
   fl:vec = pool.free_idxs
   vec_push fl pool_idx
   return 1
+end
+
+# Strict RFC 9110/9112 fast path for bodyless `GET /<path> HTTP/1.1` (no `?` query,
+# only whitelisted safe headers: `Host`, `Connection`, `User-Agent`, `Accept`).
+# Any non-matching or suspect header returns 0 and falls back to full `http_parse_req`.
+io _kv_fast_parse_get (raw, blen:i64, msg:HttpMsg) -> i64
+  if blen < 20 || (mem_eq raw "GET /" 5) == 0
+    return 0
+  end
+  sp = mem_find_u8 (raw + 4) (blen - 4) ' '
+  if sp <= 1 || (4 + sp + 11) > blen
+    return 0
+  end
+  if (mem_eq (raw + 4 + sp) " HTTP/1.1\r\n" 11) == 0
+    return 0
+  end
+  # Validate path bytes (printable ASCII, no `?` query or spaces/control chars)
+  for pi in 0..sp
+    pc = ptr_read_u8 raw (4 + pi)
+    if pc <= 32 || pc > 126 || pc == '?'
+      return 0
+    end
+  end
+  pos = 4 + sp + 11
+  host_seen = 0
+  ka = 1
+  while pos < blen
+    b0 = ptr_read_u8 raw pos
+    if b0 == 13
+      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10
+        return 0
+      end
+      if host_seen != 1
+        return 0
+      end
+      msg.method_off = 0
+      msg.method_len = 3
+      msg.path_off = 4
+      msg.path_len = sp
+      msg.query_off = 0
+      msg.query_len = 0
+      msg.body_off = pos + 2
+      msg.body_len = 0
+      msg.keep_alive = ka
+      return pos + 2
+    end
+    cr_off = mem_find_u8 (raw + pos) (blen - pos) 13
+    if cr_off <= 0 || (pos + cr_off + 1) >= blen || (ptr_read_u8 raw (pos + cr_off + 1)) != 10
+      return 0
+    end
+    for i in 0..cr_off
+      ch = ptr_read_u8 raw (pos + i)
+      if ch < 32 || ch > 126
+        return 0
+      end
+    end
+    if cr_off >= 6 && (mem_eq (raw + pos) "Host: " 6) != 0
+      if host_seen != 0
+        return 0
+      end
+      host_seen = 1
+    elif cr_off == 22 && (mem_eq (raw + pos) "Connection: keep-alive" 22) != 0
+      ka = 1
+    elif cr_off == 17 && (mem_eq (raw + pos) "Connection: close" 17) != 0
+      ka = 0
+    elif cr_off >= 12 && (mem_eq (raw + pos) "User-Agent: " 12) != 0
+      _ok = 1
+    elif cr_off >= 8 && (mem_eq (raw + pos) "Accept: " 8) != 0
+      _ok = 1
+    else
+      return 0
+    end
+    pos = pos + cr_off + 2
+  end
+  return 0
 end
 
 io _kv_consume_prefix (buf:bytes, scratch:bytes, consumed:i64) -> i64
@@ -534,139 +633,179 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64
   end
   st.total_reqs = st.total_reqs + 1
 
-  bytes_clear hdrs
-  http_write_header hdrs "Content-Type" 12 "application/json" 16
-  if ka != 0
-    http_write_header hdrs "Connection" 10 "keep-alive" 10
+  if status_code == 200 || status_code == 404
+    pfx:bytes = if status_code == 200 then (if ka != 0 then st.hdr_200_ka else st.hdr_200_cl end) else (if ka != 0 then st.hdr_404_ka else st.hdr_404_cl end) end
+    bytes_clear wbuf
+    bytes_push wbuf (bytes_ptr pfx) (bytes_len pfx)
+    bytes_push_i64 wbuf (bytes_len body)
+    bytes_push wbuf "\r\n\r\n" 4
+    bytes_push wbuf (bytes_ptr body) (bytes_len body)
   else
-    http_write_header hdrs "Connection" 10 "close" 5
+    bytes_clear hdrs
+    http_write_header hdrs "Content-Type" 12 "application/json" 16
+    if ka != 0
+      http_write_header hdrs "Connection" 10 "keep-alive" 10
+    else
+      http_write_header hdrs "Connection" 10 "close" 5
+    end
+    http_write_header hdrs "Server" 6 "ultrakv-otp/0.80" 16
+    http_write_resp wbuf status_code reason_p reason_l (bytes_ptr hdrs) (bytes_len hdrs) (bytes_ptr body) (bytes_len body)
   end
-  http_write_header hdrs "Server" 6 "ultrakv-otp/0.80" 16
-  http_write_resp wbuf status_code reason_p reason_l (bytes_ptr hdrs) (bytes_len hdrs) (bytes_ptr body) (bytes_len body)
   return (ka << 16) | status_code
 end
 
 # =============================================================================
-# 3. Stackless Per-Connection HTTP/1.1 Fiber & Direct-Syscall `kqueue`/`epoll` Loop
+# 3. Reusable Pooled Stackless HTTP/1.1 Fiber & O(1) `kqueue`/`epoll` Loop
 # =============================================================================
 
-fiber kv_http_conn (fd, cl:KvClusterRt, st:KvHttpStats, ctx:KvConnCtx)
+io _kv_set_vec_slot (v:vec, idx:i64, val:i64) -> i64
+  if idx < 0
+    return 0
+  end
+  while (vec_len v) <= idx
+    vec_push v -1
+  end
+  vec_set v idx val
+  return 0
+end
+
+fiber kv_http_conn (cl:KvClusterRt, st:KvHttpStats, pool:KvConnPool, fd_to_pool:vec, pfd:i64, ctx:KvConnCtx)
   rbuf:bytes = ctx.req_buf
   wbuf:bytes = ctx.resp_buf
   wtmp:bytes = ctx.write_tmp
   hdrs:bytes = ctx.hdr_buf
   msg:HttpMsg = ctx.msg
-  served = 0
-  alive = 1
+  total_served = 0
 
-  while alive != 0
-    # Step 1: Streaming non-blocking HTTP/1.1 read & parse
-    parsed = 0
-    while 1
-      blen = bytes_len rbuf
-      if blen > 0
-        parsed = http_parse_req (bytes_ptr rbuf) blen msg
-        if parsed > 0 || parsed < 0
-          break
+  while 1
+    if ctx.fd < 0
+      yield 999999
+      continue
+    end
+
+    fd = ctx.fd
+    served = 0
+    alive = 1
+
+    while alive != 0
+      # Step 1: Streaming non-blocking HTTP/1.1 read & parse
+      parsed = 0
+      while 1
+        blen = bytes_len rbuf
+        if blen > 0
+          parsed = _kv_fast_parse_get (bytes_ptr rbuf) blen msg
+          if parsed == 0
+            parsed = http_parse_req (bytes_ptr rbuf) blen msg
+          end
+          if parsed > 0 || parsed < 0
+            break
+          end
+          if blen >= (_KV_MAX_REQ_BUF)
+            parsed = -2
+            break
+          end
         end
-        if blen >= (_KV_MAX_REQ_BUF)
-          parsed = -2
-          break
+        n = tcp_read fd rbuf 4096
+        if n == -2
+          st.eagain_reads = st.eagain_reads + 1
+          ev = yield_wait_read fd
+          if (ev & 4) != 0 && (ev & 1) == 0
+            parsed = -99
+            alive = 0
+            break
+          end
+          continue
         end
-      end
-      n = tcp_read fd rbuf 4096
-      if n == -2
-        st.eagain_reads = st.eagain_reads + 1
-        ev = yield_wait_read fd
-        if (ev & 4) != 0 && (ev & 1) == 0
+        if n <= 0
           parsed = -99
           alive = 0
           break
         end
-        continue
       end
-      if n <= 0
-        parsed = -99
-        alive = 0
+
+      if parsed == -99
         break
       end
-    end
 
-    if parsed == -99
-      break
-    end
-
-    # Step 2: Route live request into 3-node OTP-supervised KvClusterRt
-    keep_alive = 0
-    if parsed == -2
-      _e = _kv_build_error_resp wbuf hdrs 413 "Payload Too Large" 17 "{\"error\":\"payload too large\"}\n" 30
+      # Step 2: Route live request into 3-node OTP-supervised KvClusterRt
       keep_alive = 0
-    elif parsed < 0
-      _e = _kv_build_error_resp wbuf hdrs 400 "Bad Request" 11 "{\"error\":\"bad request\"}\n" 24
-      keep_alive = 0
-    else
-      ka_code = kv_route_http_request ctx cl st
-      keep_alive = ka_code >> 16
-      _cp = _kv_consume_prefix rbuf wtmp parsed
-    end
-
-    # Step 3: Non-blocking response write with `yield_wait_write` on EAGAIN/partial write
-    total_w = bytes_len wbuf
-    sent = 0
-    while sent < total_w
-      wn = 0
-      if sent == 0
-        wn = tcp_write fd wbuf
+      if parsed == -2
+        _e = _kv_build_error_resp wbuf hdrs 413 "Payload Too Large" 17 "{\"error\":\"payload too large\"}\n" 30
+        keep_alive = 0
+      elif parsed < 0
+        _e = _kv_build_error_resp wbuf hdrs 400 "Bad Request" 11 "{\"error\":\"bad request\"}\n" 24
+        keep_alive = 0
       else
-        bytes_clear wtmp
-        bytes_push wtmp ((bytes_ptr wbuf) + sent) (total_w - sent)
-        wn = tcp_write fd wtmp
+        ka_code = kv_route_http_request ctx cl st
+        keep_alive = ka_code >> 16
+        _cp = _kv_consume_prefix rbuf wtmp parsed
       end
-      if wn == -2
-        st.partial_writes = st.partial_writes + 1
-        wev = yield_wait_write fd
-        if (wev & 4) != 0 && (wev & 2) == 0
+
+      # Step 3: Non-blocking response write with `yield_wait_write` on EAGAIN/partial write
+      total_w = bytes_len wbuf
+      sent = 0
+      while sent < total_w
+        wn = 0
+        if sent == 0
+          wn = tcp_write fd wbuf
+        else
+          bytes_clear wtmp
+          bytes_push wtmp ((bytes_ptr wbuf) + sent) (total_w - sent)
+          wn = tcp_write fd wtmp
+        end
+        if wn == -2
+          st.partial_writes = st.partial_writes + 1
+          wev = yield_wait_write fd
+          if (wev & 4) != 0 && (wev & 2) == 0
+            alive = 0
+            break
+          end
+          continue
+        end
+        if wn <= 0
           alive = 0
           break
         end
-        continue
+        sent += wn
+        if sent < total_w
+          st.partial_writes = st.partial_writes + 1
+          wev = yield_wait_write fd
+          if (wev & 4) != 0 && (wev & 2) == 0
+            alive = 0
+            break
+          end
+        end
       end
-      if wn <= 0
+
+      served += 1
+      total_served += 1
+      if keep_alive == 0 || st.quit_requested != 0
         alive = 0
-        break
-      end
-      sent += wn
-      if sent < total_w
-        st.partial_writes = st.partial_writes + 1
-        wev = yield_wait_write fd
-        if (wev & 4) != 0 && (wev & 2) == 0
+      elif (bytes_len rbuf) == 0
+        ev2 = yield_wait_read fd
+        if (ev2 & 4) != 0 && (ev2 & 1) == 0
           alive = 0
-          break
         end
       end
     end
 
-    served += 1
-    if keep_alive == 0 || st.quit_requested != 0
-      alive = 0
+    if ctx.poll_mask != 0
+      _pd = net_poll_add pfd fd 0
+      ctx.poll_mask = 0
     end
+    ctx.wait_mode = 0
+    _fc = _kv_set_vec_slot fd_to_pool fd -1
+    tcp_close fd
+    ctx.fd = -1
+    st.active_conns = st.active_conns - 1
+    _rel = kv_conn_pool_release pool ctx.pool_idx
   end
-
-  tcp_close fd
-  st.active_conns = st.active_conns - 1
-  return served
-end
-
-io _kv_set_fid_pool (fid_to_pool:vec, fid:i64, pool_idx:i64) -> i64
-  while (vec_len fid_to_pool) <= fid
-    vec_push fid_to_pool -1
-  end
-  vec_set fid_to_pool fid pool_idx
-  return 0
+  return total_served
 end
 
 io _kv_drain_http_fibers (sched:FiberSched, pool:KvConnPool, fid_to_pool:vec, pfd:i64) -> i64
   stepped = 0
+  ctxs:vec = pool.ctxs
   while (fsched_ready_len sched) > 0
     fid = fsched_next_ready sched
     if fid < 0
@@ -678,20 +817,33 @@ io _kv_drain_http_fibers (sched:FiberSched, pool:KvConnPool, fid_to_pool:vec, pf
     outv = fiber_result fr
     stepped += 1
 
-    if st == (FIBER_WAIT_READ)
-      _pa = net_poll_add pfd outv 1
-      _wr = fsched_wait_read sched fid outv
-    elif st == (FIBER_WAIT_WRITE)
-      _pa = net_poll_add pfd outv 2
-      _ww = fsched_wait_write sched fid outv
-    elif st == (FIBER_DONE)
+    if st == (FIBER_YIELD) && outv == 999999
+      _nop = 0
+    elif st == (FIBER_WAIT_READ)
       if fid < (vec_len fid_to_pool)
         pidx = vec_get fid_to_pool fid
         if pidx >= 0
-          _rel = kv_conn_pool_release pool pidx
-          vec_set fid_to_pool fid -1
+          c:KvConnCtx = vec_get ctxs pidx
+          if c.poll_mask != 1
+            _pa = net_poll_add pfd outv 1
+            c.poll_mask = 1
+          end
+          c.wait_mode = 1
         end
       end
+    elif st == (FIBER_WAIT_WRITE)
+      if fid < (vec_len fid_to_pool)
+        pidx = vec_get fid_to_pool fid
+        if pidx >= 0
+          c:KvConnCtx = vec_get ctxs pidx
+          if c.poll_mask != 2
+            _pa = net_poll_add pfd outv 2
+            c.poll_mask = 2
+          end
+          c.wait_mode = 2
+        end
+      end
+    elif st == (FIBER_DONE)
       _fc = fsched_complete sched fid
     else
       _h = fsched_handle_status sched fid st outv
@@ -701,14 +853,9 @@ io _kv_drain_http_fibers (sched:FiberSched, pool:KvConnPool, fid_to_pool:vec, pf
 end
 
 io run_kv_server (port:i64, max_conns:i64) -> i64
-  lfd = tcp_listen port
+  lfd = net_listen port
   if lfd < 0
     io_write 2 "ultrakv_otp: tcp_listen failed\n" 31
-    return 1
-  end
-  if (net_set_nonblock lfd) != 0
-    tcp_close lfd
-    io_write 2 "ultrakv_otp: net_set_nonblock failed\n" 37
     return 1
   end
   pfd = net_poll_new
@@ -726,10 +873,11 @@ io run_kv_server (port:i64, max_conns:i64) -> i64
 
   # Boot live 3-node OTP-supervised replicated KV cluster (high restart budget for live ops)
   cl:KvClusterRt = kv_cluster_new 1024 60000
-  http_sched:FiberSched = fsched_new 2048
+  http_sched:FiberSched = fsched_new 4096
   st:KvHttpStats = kv_http_stats_new max_conns
-  pool:KvConnPool = kv_conn_pool_new 64
-  fid_to_pool = vec_new 128
+  pool:KvConnPool = kv_conn_pool_new 256
+  fid_to_pool = vec_new 256
+  fd_to_pool = vec_new 512
 
   # Emit unbuffered readiness line on stdout (zero `sleep` needed in test harness!)
   ready = bytes_new 64
@@ -738,10 +886,11 @@ io run_kv_server (port:i64, max_conns:i64) -> i64
   bytes_push_u8 ready 10
   io_write 1 (bytes_ptr ready) (bytes_len ready)
 
-  out_fds = vec_new 64
-  out_ev = vec_new 64
+  out_fds = vec_new 256
+  out_ev = vec_new 256
   listen_open = 1
   drain_idle = 0
+  ctxs:vec = pool.ctxs
 
   while 1
     _dr = _kv_drain_http_fibers http_sched pool fid_to_pool pfd
@@ -781,7 +930,7 @@ io run_kv_server (port:i64, max_conns:i64) -> i64
       if listen_open != 0 && efd == lfd
         while 1
           cfd = tcp_accept lfd
-          if cfd == -2 || cfd < 0
+          if cfd < 0
             break
           end
           if st.quit_requested != 0 || st.active_conns >= st.max_conns
@@ -799,18 +948,35 @@ io run_kv_server (port:i64, max_conns:i64) -> i64
             st.peak_conns = st.active_conns
           end
           ctx:KvConnCtx = kv_conn_pool_acquire pool cfd
-          cfr = fiber_new kv_http_conn cfd cl st ctx
-          cfid = fsched_spawn http_sched cfr
-          if cfid < 0
-            _rel = kv_conn_pool_release pool ctx.pool_idx
-            st.active_conns = st.active_conns - 1
-            tcp_close cfd
-            continue
+          if ctx.conn_fid < 0
+            cfr = fiber_new kv_http_conn cl st pool fd_to_pool pfd ctx
+            cfid = fsched_spawn http_sched cfr
+            if cfid < 0
+              _rel = kv_conn_pool_release pool ctx.pool_idx
+              st.active_conns = st.active_conns - 1
+              tcp_close cfd
+              continue
+            end
+            ctx.conn_fid = cfid
+            _sp = _kv_set_vec_slot fid_to_pool cfid ctx.pool_idx
+            _sf = _kv_set_vec_slot fd_to_pool cfd ctx.pool_idx
+          else
+            _sf = _kv_set_vec_slot fd_to_pool cfd ctx.pool_idx
+            _wk = fsched_wake http_sched ctx.conn_fid 0
           end
-          _sp = _kv_set_fid_pool fid_to_pool cfid ctx.pool_idx
         end
       else
-        _w = fsched_wake_fd http_sched efd ev
+        if efd >= 0 && efd < (vec_len fd_to_pool)
+          pidx = vec_get fd_to_pool efd
+          if pidx >= 0
+            c:KvConnCtx = vec_get ctxs pidx
+            wm = c.wait_mode
+            if (wm == 1 && (ev & 5) != 0) || (wm == 2 && (ev & 6) != 0)
+              c.wait_mode = 0
+              _wk = fsched_wake http_sched c.conn_fid ev
+            end
+          end
+        end
       end
     end
   end

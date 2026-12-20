@@ -6,6 +6,7 @@
 use web/http
 use fiber
 use actor
+use ./socket
 
 # =============================================================================
 # 1. Public Server & Router Constants
@@ -643,25 +644,22 @@ io _srv_try_parse_slot (srv:HttpServer, c:HttpConnSlot) -> i64
   end
   return 0
 
-# Creates a non-blocking `kqueue`/`epoll` HTTP/1.1 server bound to `port`.
-# Returns `HttpServer` handle, or `0` on listen/poll error.
-io srv_new (port:i64) -> HttpServer
-  lfd = tcp_listen port
+# Creates a non-blocking `kqueue`/`epoll` HTTP/1.1 server from an existing
+# non-blocking listening socket `lfd` (used for both `SO_REUSEPORT` and
+# inherited multi-worker reactor pools). Returns `HttpServer` handle, or `0`.
+io srv_new_from_fd (lfd:i64, port:i64) -> HttpServer
   if lfd < 0
     return 0
   end
   if (net_set_nonblock lfd) != 0
-    _cl = tcp_close lfd
     return 0
   end
   pfd = net_poll_new
   if pfd < 0
-    _cl = tcp_close lfd
     return 0
   end
   if (net_poll_add pfd lfd 1) != 0
     _pc = net_poll_close pfd
-    _cl = tcp_close lfd
     return 0
   end
   srv = alloc HttpServer
@@ -670,17 +668,36 @@ io srv_new (port:i64) -> HttpServer
   srv.port = port
   srv.max_conns = 1024
   srv.active_conns = 0
-  srv.slots = vec_new 64
-  srv.free_slots = vec_new 64
-  srv.fd_to_slot = vec_new 128
-  srv.poll_fds = vec_new 128
-  srv.poll_evs = vec_new 128
+  srv.slots = vec_new 128
+  srv.free_slots = vec_new 128
+  srv.fd_to_slot = vec_new 256
+  srv.poll_fds = vec_new 256
+  srv.poll_evs = vec_new 256
   srv.poll_n = 0
   srv.poll_idx = 0
-  srv.ready_slots = vec_new 32
+  srv.ready_slots = vec_new 64
   srv.reason_buf = bytes_new 32
   srv.out_buf = bytes_new 512
   return srv
+
+# Creates a non-blocking `kqueue`/`epoll` HTTP/1.1 server bound to `port`.
+# Returns `HttpServer` handle, or `0` on listen/poll error.
+io srv_new (port:i64) -> HttpServer
+  lfd = net_listen port
+  if lfd < 0
+    return 0
+  end
+  srv:HttpServer = srv_new_from_fd lfd port
+  if srv == 0
+    _cl = tcp_close lfd
+    return 0
+  end
+  return srv
+
+# Spawns `n_workers` independent single-core `kqueue`/`epoll` reactor worker
+# processes sharing `port` via `SO_REUSEPORT` (or inherited fd fallback).
+io net_serve_workers (port:i64, n_workers:i64) -> i64
+  return net_spawn_workers port 1024 n_workers 0
 
 # Parses CLI port from `arg_ptr 0` if present, otherwise returns `default_port`.
 io srv_port_arg (default_port:i64) -> i64
@@ -987,6 +1004,59 @@ io srv_reply_json_buf (srv:HttpServer, slot:i64, status:i64, body:bytes) -> i64
 # Replies with `application/json` and forces `Connection: close` (ideal for `/quit`).
 io srv_reply_json_close (srv:HttpServer, slot:i64, status:i64, body) -> i64
   return srv_reply_raw srv slot status "application/json" 16 body (_srv_cstr_len body) 1
+
+# Pre-encodes a static HTTP/1.1 wire response into a reusable `bytes` buffer
+# once at startup (strictly RFC 9110/9112 validated via `http_write_resp`).
+io srv_preencode_response (status:i64, ctype_p, ctype_l:i64, body_p, body_l:i64, keep_alive:i64) -> bytes
+  out = bytes_new (160 + body_l)
+  hdrs = bytes_new 128
+  reason = bytes_new 32
+  _ok = _srv_format_wire out hdrs reason status ctype_p ctype_l body_p body_l keep_alive
+  return out
+
+# Zero-alloc reply using a pre-encoded HTTP/1.1 wire response `raw_resp`.
+# Writes directly to the socket without re-running header validation/serialization.
+io srv_reply_preencoded (srv:HttpServer, slot:i64, raw_resp:bytes, force_close:i64) -> i64
+  c:HttpConnSlot = _srv_slot_get srv slot
+  if c == 0 || c.state != 2 || raw_resp == 0
+    return -1
+  end
+  m:HttpMsg = c.msg
+  ka = if force_close != 0 then 0 else m.keep_alive end
+  rb:bytes = c.req_buf
+  tb:bytes = c.tmp_buf
+  _cp = _srv_consume_prefix rb tb c.parsed_len
+  c.parsed_len = 0
+  total_w = bytes_len raw_resp
+  wn = tcp_write c.fd raw_resp
+  if wn == total_w
+    c.write_off = 0
+    if ka == 0
+      _sc = _srv_slot_close srv c
+      return 1
+    end
+    c.state = 1
+    _sp = _srv_set_poll srv c 1
+    if (bytes_len rb) > 0
+      rs:vec = srv.ready_slots
+      vec_push rs c.slot_idx
+    end
+    return 1
+  end
+  if wn < 0 && wn != -2
+    _sc = _srv_slot_close srv c
+    return -1
+  end
+  # Partial write or EAGAIN: stage remainder in per-slot `resp_buf` and arm WRITE poll
+  wb:bytes = c.resp_buf
+  bytes_clear wb
+  sent = if wn > 0 then wn else 0 end
+  bytes_push wb ((bytes_ptr raw_resp) + sent) (total_w - sent)
+  c.write_off = 0
+  c.close_after = if ka == 0 then 1 else 0 end
+  c.state = 3
+  _sp = _srv_set_poll srv c 2
+  return 0
 
 # Replies with `404 Not Found` (`text/plain`).
 io srv_reply_404 (srv:HttpServer, slot:i64) -> i64

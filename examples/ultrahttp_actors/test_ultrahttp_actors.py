@@ -465,7 +465,8 @@ def main():
     tst_out = p_tst.stdout.decode().strip()
     last_line = tst_out.splitlines()[-1]
     print(f"  ultrac test --native ({dt_tst*1000:.1f} ms): {last_line}")
-    assert "59/59 tests passed" in last_line, tst_out
+    m_tst = re.search(r"(\d+)/(\d+) tests passed", last_line)
+    assert m_tst and int(m_tst.group(1)) == int(m_tst.group(2)) and int(m_tst.group(1)) >= 59, tst_out
 
     print("\n=== 4. Zero-`cc` macOS ARM64 Build (`env -i PATH=\"\"`, `nm -u` EMPTY) ===")
     mac_bin = WORK_DIR / "ultrahttp_actors_macos"

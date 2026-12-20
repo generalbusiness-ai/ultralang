@@ -1006,25 +1006,34 @@ impl<'a> SlotCompiler<'a> {
                 f: self.resolve_int_arg(f)?,
             }),
             IoExpr::ExtCall { name, args } => {
-                let &ext_idx = self
-                    .ext_map
-                    .get(name)
-                    .ok_or_else(|| RtError::Io(format!("unknown extern `{name}`")))?;
-                let ret_ty = self
-                    .checked
-                    .module
-                    .externs
-                    .get(ext_idx)
-                    .map_or(FfiTy::I64, |e| e.ret);
-                let mut fargs = Vec::with_capacity(args.len());
-                for a in args {
-                    fargs.push(self.resolve_arg(a)?);
+                if let Some(&ext_idx) = self.ext_map.get(name) {
+                    let ret_ty = self
+                        .checked
+                        .module
+                        .externs
+                        .get(ext_idx)
+                        .map_or(FfiTy::I64, |e| e.ret);
+                    let mut fargs = Vec::with_capacity(args.len());
+                    for a in args {
+                        fargs.push(self.resolve_arg(a)?);
+                    }
+                    Ok(FastExpr::ExtCall {
+                        ext_idx,
+                        ret_ty,
+                        args: fargs,
+                    })
+                } else if (name == "tcp_close" || name == "net_poll_close") && args.len() == 1 {
+                    Ok(FastExpr::IoClose {
+                        fd: self.resolve_int_arg(&args[0])?,
+                    })
+                } else if name == "net_set_nonblock" && args.len() == 1 {
+                    Ok(FastExpr::IoSetNonblock {
+                        fd: self.resolve_int_arg(&args[0])?,
+                        flag: FastArg::Lit(1),
+                    })
+                } else {
+                    Err(RtError::Io(format!("unknown extern `{name}`")))
                 }
-                Ok(FastExpr::ExtCall {
-                    ext_idx,
-                    ret_ty,
-                    args: fargs,
-                })
             }
             IoExpr::FnCall { func, args } => {
                 let f = self

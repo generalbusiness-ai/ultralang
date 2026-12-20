@@ -963,6 +963,10 @@ fn define_aot_tcp_read(
         let chk_len = b.create_block();
         let ret_neg1 = b.create_block();
         let ret_zero = b.create_block();
+        let try_direct = b.create_block();
+        let do_direct = b.create_block();
+        let direct_bump = b.create_block();
+        let direct_done = b.create_block();
         let use_stack = b.create_block();
         let use_heap = b.create_block();
         let do_read = b.create_block();
@@ -986,6 +990,7 @@ fn define_aot_tcp_read(
             3,
         ));
         let z = b.ins().iconst(types::I64, 0);
+        let mf = MemFlagsData::trusted();
         let is_null = b.ins().icmp(IntCC::Equal, buf, z);
         b.ins().brif(is_null, ret_neg1, &[], chk_len, &[]);
 
@@ -995,15 +1000,45 @@ fn define_aot_tcp_read(
 
         b.switch_to_block(chk_len);
         let nonpos = b.ins().icmp(IntCC::SignedLessThanOrEqual, max_len, z);
-        let c4096 = b.ins().iconst(types::I64, 4096);
-        let need_heap = b.ins().icmp(IntCC::SignedGreaterThan, max_len, c4096);
-        let pick_buf = b.create_block();
-        b.ins().brif(nonpos, ret_zero, &[], pick_buf, &[]);
+        b.ins().brif(nonpos, ret_zero, &[], try_direct, &[]);
 
         b.switch_to_block(ret_zero);
         b.ins().return_(&[z]);
 
+        // Zero-copy fast path: read directly into UltraBytes (data@0, len@8, cap@16, is_mmap@24)
+        // when writable and remaining capacity >= max_len.
+        b.switch_to_block(try_direct);
+        let dptr = b.ins().load(types::I64, mf, buf, 0);
+        let cur_len = b.ins().load(types::I64, mf, buf, 8);
+        let cur_cap = b.ins().load(types::I64, mf, buf, 16);
+        let is_mm = b.ins().uload8(types::I64, mf, buf, 24);
+        let has_ptr = b.ins().icmp(IntCC::NotEqual, dptr, z);
+        let not_mm = b.ins().icmp(IntCC::Equal, is_mm, z);
+        let rem_cap = b.ins().isub(cur_cap, cur_len);
+        let fits = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, rem_cap, max_len);
+        let ok1 = b.ins().band(has_ptr, not_mm);
+        let can_direct = b.ins().band(ok1, fits);
+        let pick_buf = b.create_block();
+        b.ins().brif(can_direct, do_direct, &[], pick_buf, &[]);
+
+        b.switch_to_block(do_direct);
+        let dst_p = b.ins().iadd(dptr, cur_len);
+        let dinst = b.ins().call(io_read_ref, &[fd, dst_p, max_len]);
+        let dn = b.inst_results(dinst)[0];
+        let dpos = b.ins().icmp(IntCC::SignedGreaterThan, dn, z);
+        b.ins().brif(dpos, direct_bump, &[], direct_done, &[]);
+
+        b.switch_to_block(direct_bump);
+        let new_len = b.ins().iadd(cur_len, dn);
+        b.ins().store(mf, new_len, buf, 8);
+        b.ins().jump(direct_done, &[]);
+
+        b.switch_to_block(direct_done);
+        b.ins().return_(&[dn]);
+
         b.switch_to_block(pick_buf);
+        let c4096 = b.ins().iconst(types::I64, 4096);
+        let need_heap = b.ins().icmp(IntCC::SignedGreaterThan, max_len, c4096);
         b.ins().brif(need_heap, use_heap, &[], use_stack, &[]);
 
         b.switch_to_block(use_stack);
@@ -1599,7 +1634,7 @@ fn define_aot_net_poll_wait(
         let pfd32 = b.ins().ireduce(types::I32, pfd);
         let ss = b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            2064,
+            8208,
             3,
         ));
         let base = b.ins().stack_addr(ptr_ty, ss, 0);
@@ -1617,14 +1652,14 @@ fn define_aot_net_poll_wait(
         let sec = b.ins().sdiv(timeout_ms, c1000);
         let rem = b.ins().srem(timeout_ms, c1000);
         let nsec = b.ins().imul(rem, c1m);
-        let ts_p = b.ins().iadd_imm_s(base, 2048);
+        let ts_p = b.ins().iadd_imm_s(base, 8192);
         b.ins().store(mf, sec, ts_p, 0);
         b.ins().store(mf, nsec, ts_p, 8);
         b.ins().jump(wait_loop, &[ts_p.into()]);
 
         b.switch_to_block(wait_loop);
         let ts_ptr = b.block_params(wait_loop)[0];
-        let max_ev = b.ins().iconst(types::I32, 64);
+        let max_ev = b.ins().iconst(types::I32, 256);
         let kinst = b
             .ins()
             .call(kevent_ref, &[pfd32, null_p, z32, base, max_ev, ts_ptr]);
@@ -1742,7 +1777,7 @@ fn define_aot_net_poll_wait(
         let timeout32 = b.ins().ireduce(types::I32, timeout_ms);
         let ss = b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            1024,
+            4096,
             3,
         ));
         let base = b.ins().stack_addr(ptr_ty, ss, 0);
@@ -1752,7 +1787,7 @@ fn define_aot_net_poll_wait(
         b.ins().jump(wait_loop, &[]);
 
         b.switch_to_block(wait_loop);
-        let max_ev = b.ins().iconst(types::I32, 64);
+        let max_ev = b.ins().iconst(types::I32, 256);
         let ein = b.ins().call(ew_ref, &[pfd32, base, max_ev, timeout32]);
         let rc32 = b.inst_results(ein)[0];
         let ok = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, rc32, z32);
@@ -13640,13 +13675,16 @@ int64_t __ultra_tcp_listen(int64_t port) {
     if (fd < 0) return -1;
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
-    if (listen(fd, 128) != 0) { close(fd); return -1; }
+    if (listen(fd, 4096) != 0) { close(fd); return -1; }
     return (int64_t)fd;
 }
 int64_t __ultra_tcp_port(int64_t fd) {
@@ -23321,5 +23359,115 @@ io main ()
             aot_total, jit_total,
             "AOT struct field LICM output must match JIT bit-for-bit!"
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn aot_so_reuseport_direct_tcp_read_and_net_poll_wait() {
+        let src = r#"
+io main ()
+  # 1. Bind ephemeral port via tcp_listen (SO_REUSEADDR + SO_REUSEPORT)
+  lfd1 = tcp_listen 0
+  if lfd1 < 0
+    exit 10
+  end
+  port = tcp_port lfd1
+  if port <= 0
+    _ = tcp_close lfd1
+    exit 11
+  end
+
+  # 2. Second simultaneous bind on the SAME port MUST succeed via SO_REUSEPORT
+  lfd2 = tcp_listen port
+  if lfd2 < 0
+    _ = tcp_close lfd1
+    exit 12
+  end
+  _ = net_set_nonblock lfd1
+  _ = net_set_nonblock lfd2
+
+  # 3. Connect client, poll with net_poll_wait (256-event batch), read directly into UltraBytes
+  pfd = net_poll_new
+  _ = net_poll_add pfd lfd1 1
+  _ = net_poll_add pfd lfd2 1
+  cfd = tcp_connect "127.0.0.1" 9 port
+  if cfd < 0
+    exit 13
+  end
+
+  # Send payload from client
+  msg = bytes_new 32
+  bytes_push msg "hello-reuseport!" 16
+  w = tcp_write cfd msg
+  if w != 16
+    exit 14
+  end
+
+  # Wait for accept readiness on whichever SO_REUSEPORT listener kernel picked
+  fds = vec_new 16
+  evs = vec_new 16
+  n = net_poll_wait pfd fds evs 1000
+  if n <= 0
+    exit 15
+  end
+  af = -1
+  for i in 0..n
+    ef = vec_get fds i
+    a = tcp_accept ef
+    if a >= 0
+      af = a
+      break
+    end
+  end
+  if af < 0
+    exit 16
+  end
+  _ = net_set_nonblock af
+  _ = net_poll_add pfd af 1
+
+  # Direct zero-copy tcp_read into pre-sized 4096-byte UltraBytes buffer
+  rbuf = bytes_new 4096
+  got = 0
+  tries = 0
+  while got < 16 && tries < 20
+    r = tcp_read af rbuf 4096
+    if r > 0
+      got += r
+    elif r == -2
+      vec_clear fds
+      vec_clear evs
+      _ = net_poll_wait pfd fds evs 200
+    else
+      break
+    end
+    tries += 1
+  end
+
+  ok = if got == 16 && (str_eq (bytes_ptr rbuf) (bytes_len rbuf) "hello-reuseport!") != 0 then 1 else 0 end
+  _ = tcp_close af
+  _ = tcp_close cfd
+  _ = net_poll_close pfd
+  _ = tcp_close lfd2
+  _ = tcp_close lfd1
+  if ok != 1
+    exit 17
+  end
+  _ = io_write 1 "REUSEPORT_OK\n" 13
+  exit 0
+"#;
+        let module = ultra_ir::parse_module(src).expect("parse reuseport module");
+        let checked = ultra_check::check_module(module).expect("check reuseport module");
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("ultra_reuseport_aot_test_{pid}"));
+        build_aot_executable(&checked, &[], &tmp).expect("build AOT");
+        let output = Command::new(&tmp).output().expect("run AOT");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "SO_REUSEPORT AOT test failed with {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "REUSEPORT_OK\n");
     }
 }
