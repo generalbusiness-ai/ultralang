@@ -76,7 +76,10 @@ The experimental artifact is separate from the stable `ultra` and existing `ultr
 `build` emits a standalone Mach-O directly; there is no C compiler or embedded
 Rust fallback. Without `-o`, a file's `.ultra` suffix is removed from its basename;
 for a directory, its basename is used. Empty/root/dot basenames use `main`.
-Parent output directories are created when missing.
+Parent output directories are created when missing. Existing destinations of any
+kind are rejected with status 1, including old executables. This is an explicit
+experimental no-clobber restriction: use a fresh output path, not an overwrite
+option. Production `ultra build` compatibility is not claimed.
 
 `run` compiles a zero-argument `main` and passes the arguments after `--` literally.
 The shared IR does not retain the `fn`/`io` distinction: both zero-argument forms
@@ -143,9 +146,11 @@ Help is top-level only, and help/spec take no additional arguments.
 3. For check, report exactly the separate compiler/checker outcomes.
 4. For build/run, reject missing or nonzero-arity `main` and use only
    `ultra_build_native_arm64_os` with target OS 0 (macOS).
-5. For build, reject a lexically normalized output equal to the source and write
-   the native artifact. For run, use a temporary absolute executable path, execute
-   it with inherited stdio, remove it on normal return, and propagate its status.
+5. For build/run, reject every destination which `path_stat` reports as existing,
+   then emit the native artifact. This covers direct/relative/absolute aliases,
+   imported sources, symlinks, hardlinks, and existing artifacts without pretending
+   lexical normalization establishes filesystem identity. For run, use a temporary
+   absolute path, inherit stdio, remove it on normal return, and propagate status.
 
 Status 2 means invalid/unsupported invocation. Status 1 means loading,
 compilation, checking, native emission/write, or execution failure. A successfully
@@ -168,8 +173,16 @@ metacharacters, newlines, and Unicode. This establishes the tested native path,
 not a universal guarantee for other backends or arbitrary future runtime changes.
 A public argv-vector process primitive is preferable before expanding target scope.
 
+The original reviewed candidate's lexical source-only overwrite check was unsafe:
+relative/absolute aliases, imported source destinations, directory-entry children,
+and filesystem aliases could overwrite loaded source. The separate mitigation
+rejects **all** existing destinations before the writer, not just the entry path.
+Its isolated source-byte/alias regression is `fixtures/test_source_preservation.py`;
+its old-candidate reproduction mode is pinned to the immutable reviewed artifact.
+This conservative policy deliberately rejects overwrite of previous build outputs.
+
 Temporary run output currently uses an absolute timestamp-derived name and
-rejects an existing path before writing. The runtime writer unlinks then writes;
+rejects an existing path before writing. The runtime writer still unlinks then writes;
 this is **not exclusive creation**, and normal cleanup does not cover forced
 termination. This experimental convenience is not a secure hostile-shared-directory
 contract. Production promotion requires a runtime-owned exclusive temporary

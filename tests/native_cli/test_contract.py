@@ -84,7 +84,7 @@ def main():
     expected = "".join("[" + arg + "]\n" for arg in literal_args).encode()
     assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), result
     # Native default is observable without --native, PATH tools, or external compilers.
-    explicit = Path(paths["out"])
+    explicit = harness.output / "fresh output with spaces\'s $;"
     result = harness.run([candidate, "build", source, "-o", explicit], "build-space-output", cwd=harness.output)
     assert result.returncode == 0 and not result.stdout and not result.stderr, result
     assert explicit.read_bytes()[:4] == b"\xcf\xfa\xed\xfe"
