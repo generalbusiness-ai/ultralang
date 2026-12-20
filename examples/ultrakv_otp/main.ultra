@@ -148,7 +148,9 @@ struct KvConnCtx
   fd:i64
   conn_fid:i64
   req_buf:i64
+  req_off:i64
   resp_buf:i64
+  batch_buf:i64
   write_tmp:i64
   hdr_buf:i64
   body_buf:i64
@@ -197,17 +199,20 @@ end
 
 io _kv_conn_ctx_reset (c:KvConnCtx, fd:i64) -> i64
   c.fd = fd
+  c.req_off = 0
   c.in_use = 1
   c.poll_mask = 0
   c.wait_mode = 0
   rb:bytes = c.req_buf
   wb:bytes = c.resp_buf
+  bb_b:bytes = c.batch_buf
   wt:bytes = c.write_tmp
   hb:bytes = c.hdr_buf
   bb:bytes = c.body_buf
   msg:HttpMsg = c.msg
   bytes_clear rb
   bytes_clear wb
+  bytes_clear bb_b
   bytes_clear wt
   bytes_clear hb
   bytes_clear bb
@@ -229,7 +234,9 @@ io kv_conn_pool_acquire (pool:KvConnPool, fd:i64) -> KvConnCtx
   c.pool_idx = idx
   c.conn_fid = -1
   c.req_buf = bytes_new 4096
+  c.req_off = 0
   c.resp_buf = bytes_new 2048
+  c.batch_buf = bytes_new 4096
   c.write_tmp = bytes_new 1024
   c.hdr_buf = bytes_new 256
   c.body_buf = bytes_new 512
@@ -264,35 +271,35 @@ end
 
 # Strict RFC 9110/9112 fast path for bodyless `GET /<path> HTTP/1.1` (no `?` query,
 # only whitelisted safe headers: `Host`, `Connection`, `User-Agent`, `Accept`).
-# Any non-matching or suspect header returns 0 and falls back to full `http_parse_req`.
+# Single-pass first-byte dispatch; any non-matching or suspect header returns 0 and
+# falls back to full `http_parse_req`.
 io _kv_fast_parse_get (raw, blen:i64, msg:HttpMsg) -> i64
-  if blen < 20 || (mem_eq raw "GET /" 5) == 0
+  if blen < 25 || (mem_eq raw "GET /" 5) == 0
     return 0
   end
-  sp = mem_find_u8 (raw + 4) (blen - 4) ' '
-  if sp <= 1 || (4 + sp + 11) > blen
-    return 0
-  end
-  if (mem_eq (raw + 4 + sp) " HTTP/1.1\r\n" 11) == 0
-    return 0
-  end
-  # Validate path bytes (printable ASCII, no `?` query or spaces/control chars)
-  for pi in 0..sp
-    pc = ptr_read_u8 raw (4 + pi)
-    if pc <= 32 || pc > 126 || pc == '?'
+  # Scan path bytes in a single pass (must be printable ASCII, no `?` query or control chars)
+  p_end = 5
+  while p_end < blen
+    pc = ptr_read_u8 raw p_end
+    if pc == ' '
+      break
+    end
+    if pc < 33 || pc > 126 || pc == '?'
       return 0
     end
+    p_end += 1
   end
-  pos = 4 + sp + 11
+  sp = p_end - 4
+  if sp < 1 || (p_end + 11) > blen || (mem_eq (raw + p_end) " HTTP/1.1\r\n" 11) == 0
+    return 0
+  end
+  pos = p_end + 11
   host_seen = 0
   ka = 1
   while pos < blen
     b0 = ptr_read_u8 raw pos
     if b0 == 13
-      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10
-        return 0
-      end
-      if host_seen != 1
+      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10 || host_seen != 1
         return 0
       end
       msg.method_off = 0
@@ -306,33 +313,67 @@ io _kv_fast_parse_get (raw, blen:i64, msg:HttpMsg) -> i64
       msg.keep_alive = ka
       return pos + 2
     end
-    cr_off = mem_find_u8 (raw + pos) (blen - pos) 13
-    if cr_off <= 0 || (pos + cr_off + 1) >= blen || (ptr_read_u8 raw (pos + cr_off + 1)) != 10
-      return 0
-    end
-    for i in 0..cr_off
-      ch = ptr_read_u8 raw (pos + i)
-      if ch < 32 || ch > 126
-        return 0
-      end
-    end
-    if cr_off >= 6 && (mem_eq (raw + pos) "Host: " 6) != 0
+    if b0 == 'H' && (pos + 7) < blen && (mem_eq (raw + pos) "Host: " 6) != 0
       if host_seen != 0
         return 0
       end
+      p = pos + 6
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if p == (pos + 6) || (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
       host_seen = 1
-    elif cr_off == 22 && (mem_eq (raw + pos) "Connection: keep-alive" 22) != 0
+      pos = p + 2
+    elif b0 == 'C' && (pos + 24) <= blen && (mem_eq (raw + pos) "Connection: keep-alive\r\n" 24) != 0
       ka = 1
-    elif cr_off == 17 && (mem_eq (raw + pos) "Connection: close" 17) != 0
+      pos += 24
+    elif b0 == 'C' && (pos + 19) <= blen && (mem_eq (raw + pos) "Connection: close\r\n" 19) != 0
       ka = 0
-    elif cr_off >= 12 && (mem_eq (raw + pos) "User-Agent: " 12) != 0
-      _ok = 1
-    elif cr_off >= 8 && (mem_eq (raw + pos) "Accept: " 8) != 0
-      _ok = 1
+      pos += 19
+    elif b0 == 'U' && (pos + 13) < blen && (mem_eq (raw + pos) "User-Agent: " 12) != 0
+      p = pos + 12
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
+    elif b0 == 'A' && (pos + 9) < blen && (mem_eq (raw + pos) "Accept: " 8) != 0
+      p = pos + 8
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
     else
       return 0
     end
-    pos = pos + cr_off + 2
   end
   return 0
 end
@@ -373,7 +414,7 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64
   msg:HttpMsg = ctx.msg
   vbox:vec = ctx.val_box
 
-  raw = bytes_ptr rbuf
+  raw = (bytes_ptr rbuf) + ctx.req_off
   meth_p = raw + msg.method_off
   meth_l = msg.method_len
   path_p = raw + msg.path_off
@@ -852,6 +893,164 @@ io _kv_drain_http_fibers (sched:FiberSched, pool:KvConnPool, fid_to_pool:vec, pf
   return stepped
 end
 
+# Synchronous zero-overhead reactor fast path for parked keep-alive `GET` requests
+# (both `p=1` single-req AND `p=N` pipelined batches!), routing directly into the live
+# 3-node OTP-supervised `KvClusterRt` without scheduler/fiber bounce. Any `PUT`/`POST`/
+# `DELETE`/`/quit`, `Connection: close`, partial read/write, smuggling, or EOF hands off
+# cleanly to the pooled `kv_http_conn` stackless fiber!
+io _kv_reactor_fast_serve (sched:FiberSched, cl:KvClusterRt, st:KvHttpStats, c:KvConnCtx, ev_and_flag:i64) -> i64
+  rb:bytes = c.req_buf
+  if (bytes_len rb) != 0
+    c.wait_mode = 0
+    _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+    return -1
+  end
+  efd = c.fd
+  nr = tcp_read efd rb 4096
+  if nr > 0
+    raw = bytes_ptr rb
+    msg:HttpMsg = c.msg
+    pl = _kv_fast_parse_get raw nr msg
+    if pl > 0 && msg.keep_alive != 0
+      # Never fast-path `/quit` (requires clean fiber close + drain)
+      if msg.path_len == 5 && (mem_eq (raw + msg.path_off) "/quit" 5) != 0
+        c.wait_mode = 0
+        _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+        return -1
+      end
+      if pl == nr
+        # Single `p=1` keep-alive request fast path: route -> single `tcp_write` -> done!
+        ctx_wb:bytes = c.resp_buf
+        c.req_off = 0
+        _kc = kv_route_http_request c cl st
+        total_w = bytes_len ctx_wb
+        wn = tcp_write efd ctx_wb
+        if wn == total_w
+          bytes_clear rb
+          return 1
+        elif wn == -2
+          # Socket send buffer full: let pooled fiber finish write cleanly
+          c.wait_mode = 0
+          _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+          return -1
+        elif wn > 0
+          st.partial_writes = st.partial_writes + 1
+          wt:bytes = c.write_tmp
+          sent = wn
+          ok_rem = 1
+          while sent < total_w
+            bytes_clear wt
+            bytes_push wt ((bytes_ptr ctx_wb) + sent) (total_w - sent)
+            wn2 = tcp_write efd wt
+            if wn2 > 0
+              sent += wn2
+            else
+              ok_rem = 0
+              break
+            end
+          end
+          if ok_rem != 0
+            bytes_clear rb
+            return 1
+          end
+          c.wait_mode = 0
+          _wk = fsched_wake sched c.conn_fid 4
+          return -1
+        else
+          c.wait_mode = 0
+          _wk = fsched_wake sched c.conn_fid 4
+          return -1
+        end
+      else
+        # Pipelined `p=N` keep-alive batch fast path: route all complete GETs & coalesce into 1 write!
+        bb:bytes = c.batch_buf
+        ctx_wb:bytes = c.resp_buf
+        bytes_clear bb
+        pos = 0
+        cur_pl = pl
+        while cur_pl > 0 && msg.keep_alive != 0 && st.quit_requested == 0 && (bytes_len bb) < 16384
+          if msg.path_len == 5 && (mem_eq (raw + pos + msg.path_off) "/quit" 5) != 0
+            break
+          end
+          c.req_off = pos
+          _kc = kv_route_http_request c cl st
+          bytes_push bb (bytes_ptr ctx_wb) (bytes_len ctx_wb)
+          pos += cur_pl
+          if pos >= nr
+            break
+          end
+          cur_pl = _kv_fast_parse_get (raw + pos) (nr - pos) msg
+        end
+        c.req_off = 0
+        total_w = bytes_len bb
+        if total_w > 0
+          wn = tcp_write efd bb
+          if wn == total_w
+            bytes_clear bb
+            if pos >= nr
+              bytes_clear rb
+              return 1
+            end
+            _cp = _kv_consume_prefix rb c.write_tmp pos
+            c.wait_mode = 0
+            _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+            return -1
+          elif wn > 0
+            st.partial_writes = st.partial_writes + 1
+            wt:bytes = c.write_tmp
+            sent = wn
+            ok_rem = 1
+            while sent < total_w
+              bytes_clear wt
+              bytes_push wt ((bytes_ptr bb) + sent) (total_w - sent)
+              wn2 = tcp_write efd wt
+              if wn2 > 0
+                sent += wn2
+              else
+                ok_rem = 0
+                break
+              end
+            end
+            bytes_clear bb
+            if ok_rem != 0
+              if pos >= nr
+                bytes_clear rb
+                return 1
+              end
+              _cp = _kv_consume_prefix rb wt pos
+              c.wait_mode = 0
+              _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+              return -1
+            end
+            c.wait_mode = 0
+            _wk = fsched_wake sched c.conn_fid 4
+            return -1
+          else
+            bytes_clear bb
+            c.wait_mode = 0
+            _wk = fsched_wake sched c.conn_fid 4
+            return -1
+          end
+        end
+      end
+    end
+    # Non-GET / close / partial / malformed: `rb` already holds `nr` bytes -> wake `kv_http_conn`
+    c.req_off = 0
+    c.wait_mode = 0
+    _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+    return -1
+  elif nr == -2
+    if (ev_and_flag & 256) != 0
+      st.eagain_reads = st.eagain_reads + 1
+    end
+    return 0
+  else
+    c.wait_mode = 0
+    _wk = fsched_wake sched c.conn_fid 4
+    return -1
+  end
+end
+
 io run_kv_server (port:i64, max_conns:i64) -> i64
   lfd = net_listen port
   if lfd < 0
@@ -893,7 +1092,9 @@ io run_kv_server (port:i64, max_conns:i64) -> i64
   ctxs:vec = pool.ctxs
 
   while 1
-    _dr = _kv_drain_http_fibers http_sched pool fid_to_pool pfd
+    if (fsched_ready_len http_sched) > 0
+      _dr = _kv_drain_http_fibers http_sched pool fid_to_pool pfd
+    end
 
     if st.quit_requested != 0
       if listen_open != 0
@@ -924,6 +1125,8 @@ io run_kv_server (port:i64, max_conns:i64) -> i64
     end
     drain_idle = 0
 
+    fast_served = 0
+    ftp_len = vec_len fd_to_pool
     for i in 0..n_ev
       efd = vec_get out_fds i
       ev = vec_get out_ev i
@@ -965,17 +1168,51 @@ io run_kv_server (port:i64, max_conns:i64) -> i64
             _wk = fsched_wake http_sched ctx.conn_fid 0
           end
         end
+        ftp_len = vec_len fd_to_pool
       else
-        if efd >= 0 && efd < (vec_len fd_to_pool)
+        if efd >= 0 && efd < ftp_len
           pidx = vec_get fd_to_pool efd
           if pidx >= 0
             c:KvConnCtx = vec_get ctxs pidx
             wm = c.wait_mode
+            if wm == 1 && (ev & 5) == 1 && st.quit_requested == 0
+              fsrc = _kv_reactor_fast_serve http_sched cl st c (ev | 256)
+              if fsrc == 1
+                fast_served += 1
+              end
+              continue
+            end
             if (wm == 1 && (ev & 5) != 0) || (wm == 2 && (ev & 6) != 0)
               c.wait_mode = 0
               _wk = fsched_wake http_sched c.conn_fid ev
             end
           end
+        end
+      end
+    end
+
+    # Adaptive NAPI-style fair round-robin drain under saturated keep-alive load
+    if fast_served >= 8 && st.quit_requested == 0 && (fsched_ready_len http_sched) == 0
+      n_slots = vec_len ctxs
+      if n_slots <= 256
+        drain_round = 0
+        while drain_round < 12 && st.quit_requested == 0 && (fsched_ready_len http_sched) == 0
+          hits = 0
+          tried = 0
+          for si in 0..n_slots
+            hc:KvConnCtx = vec_get ctxs si
+            if hc.in_use != 0 && hc.wait_mode == 1 && hc.fd >= 0
+              tried += 1
+              fsrc2 = _kv_reactor_fast_serve http_sched cl st hc 1
+              if fsrc2 == 1
+                hits += 1
+              end
+            end
+          end
+          if tried < 8 || (hits * 4) < (tried * 3)
+            break
+          end
+          drain_round += 1
         end
       end
     end

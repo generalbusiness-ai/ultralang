@@ -52,8 +52,14 @@ struct ServerStats
   router_aid:i64
   # Pre-encoded immutable RFC 9110/9112 static wire responses (zero alloc, zero copy)
   resp_health_ka:i64
+  resp_health_ka_ptr:i64
+  resp_health_ka_len:i64
+  resp_health_ka_x4:i64
+  resp_health_ka_x4_ptr:i64
+  resp_health_ka_x4_len:i64
   resp_health_cl:i64
   resp_404_ka:i64
+  resp_404_ka_len:i64
   resp_404_cl:i64
   resp_400:i64
   resp_413:i64
@@ -117,8 +123,21 @@ io stats_new (max_conns:i64) -> ServerStats
   st.max_conns = if max_conns > 0 then max_conns else 256 end
   st.router_aid = -1
   st.resp_health_ka = _preencode_resp 200 "OK" 2 "text/plain" 10 1 "ok\n" 3
+  hka:bytes = st.resp_health_ka
+  st.resp_health_ka_ptr = bytes_ptr hka
+  st.resp_health_ka_len = bytes_len hka
+  hka_x4 = bytes_new ((bytes_len hka) * 4)
+  bytes_push hka_x4 (bytes_ptr hka) (bytes_len hka)
+  bytes_push hka_x4 (bytes_ptr hka) (bytes_len hka)
+  bytes_push hka_x4 (bytes_ptr hka) (bytes_len hka)
+  bytes_push hka_x4 (bytes_ptr hka) (bytes_len hka)
+  st.resp_health_ka_x4 = hka_x4
+  st.resp_health_ka_x4_ptr = bytes_ptr hka_x4
+  st.resp_health_ka_x4_len = bytes_len hka_x4
   st.resp_health_cl = _preencode_resp 200 "OK" 2 "text/plain" 10 0 "ok\n" 3
   st.resp_404_ka = _preencode_resp 404 "Not Found" 9 "text/plain" 10 1 "not found\n" 10
+  r404:bytes = st.resp_404_ka
+  st.resp_404_ka_len = bytes_len r404
   st.resp_404_cl = _preencode_resp 404 "Not Found" 9 "text/plain" 10 0 "not found\n" 10
   st.resp_400 = _preencode_resp 400 "Bad Request" 11 "text/plain" 10 0 "bad request\n" 12
   st.resp_413 = _preencode_resp 413 "Payload Too Large" 17 "text/plain" 10 0 "payload too large\n" 18
@@ -222,15 +241,166 @@ io consume_prefix_bytes (buf:bytes, scratch:bytes, consumed:i64) -> i64
 # 2. Strict Zero-Alloc Fast-Path Parser + HTTP/1.1 Router & Pre-Encoded Replies
 # =============================================================================
 
+# Strict RFC 9110/9112 fast path for bodyless `GET /health HTTP/1.1` keep-alive requests
+# carrying only whitelisted safe headers (`Host`, `Connection: keep-alive`, `User-Agent`, `Accept`).
+# Returns `parsed_len > 0` iff strictly valid AND `keep-alive`, else `0` to fall back to
+# `_fast_parse_get_health` / full RFC 9110/9112 `http_parse_req`.
+io _fast_parse_health_ka (raw, blen:i64) -> i64
+  if blen < 31 || (mem_eq raw "GET /health HTTP/1.1\r\n" 22) == 0
+    return 0
+  end
+  pos = 22
+  host_seen = 0
+  while pos < blen
+    b0 = ptr_read_u8 raw pos
+    if b0 == 13
+      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10 || host_seen != 1
+        return 0
+      end
+      return pos + 2
+    end
+    if b0 == 'H' && (pos + 7) < blen && (mem_eq (raw + pos) "Host: " 6) != 0
+      if host_seen != 0
+        return 0
+      end
+      p = pos + 6
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if p == (pos + 6) || (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      host_seen = 1
+      pos = p + 2
+    elif b0 == 'C' && (pos + 24) <= blen && (mem_eq (raw + pos) "Connection: keep-alive\r\n" 24) != 0
+      pos += 24
+    elif b0 == 'U' && (pos + 13) < blen && (mem_eq (raw + pos) "User-Agent: " 12) != 0
+      p = pos + 12
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
+    elif b0 == 'A' && (pos + 9) < blen && (mem_eq (raw + pos) "Accept: " 8) != 0
+      p = pos + 8
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
+    else
+      return 0
+    end
+  end
+  return 0
+
+# Strict RFC 9110/9112 fast path for bodyless `GET / HTTP/1.1` keep-alive requests
+# carrying only whitelisted safe headers (`Host`, `Connection: keep-alive`, `User-Agent`, `Accept`).
+io _fast_parse_root_ka (raw, blen:i64) -> i64
+  if blen < 25 || (mem_eq raw "GET / HTTP/1.1\r\n" 16) == 0
+    return 0
+  end
+  pos = 16
+  host_seen = 0
+  while pos < blen
+    b0 = ptr_read_u8 raw pos
+    if b0 == 13
+      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10 || host_seen != 1
+        return 0
+      end
+      return pos + 2
+    end
+    if b0 == 'H' && (pos + 7) < blen && (mem_eq (raw + pos) "Host: " 6) != 0
+      if host_seen != 0
+        return 0
+      end
+      p = pos + 6
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if p == (pos + 6) || (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      host_seen = 1
+      pos = p + 2
+    elif b0 == 'C' && (pos + 24) <= blen && (mem_eq (raw + pos) "Connection: keep-alive\r\n" 24) != 0
+      pos += 24
+    elif b0 == 'U' && (pos + 13) < blen && (mem_eq (raw + pos) "User-Agent: " 12) != 0
+      p = pos + 12
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
+    elif b0 == 'A' && (pos + 9) < blen && (mem_eq (raw + pos) "Accept: " 8) != 0
+      p = pos + 8
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
+    else
+      return 0
+    end
+  end
+  return 0
+
 # Strict RFC 9110/9112 fast path for bodyless `GET /health HTTP/1.1` requests
 # carrying only whitelisted safe headers (`Host`, `Connection`, `User-Agent`, `Accept`).
 # Returns `parsed_len > 0` iff strictly valid, else `0` to fall back to full `http_parse_req`
 # (guaranteeing 100% identical anti-smuggling / error handling on every non-trivial input).
 io _fast_parse_get_health (raw, blen:i64, msg:HttpMsg) -> i64
-  if blen < 26
-    return 0
-  end
-  if (mem_eq raw "GET /health HTTP/1.1\r\n" 22) == 0
+  if blen < 31 || (mem_eq raw "GET /health HTTP/1.1\r\n" 22) == 0
     return 0
   end
   pos = 22
@@ -239,10 +409,7 @@ io _fast_parse_get_health (raw, blen:i64, msg:HttpMsg) -> i64
   while pos < blen
     b0 = ptr_read_u8 raw pos
     if b0 == 13
-      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10
-        return 0
-      end
-      if host_seen != 1
+      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10 || host_seen != 1
         return 0
       end
       msg.method_off = 0
@@ -256,42 +423,69 @@ io _fast_parse_get_health (raw, blen:i64, msg:HttpMsg) -> i64
       msg.keep_alive = ka
       return pos + 2
     end
-    # Find end of header line (`\r\n`) and validate printable ASCII bytes only
-    line_start = pos
-    cr_off = mem_find_u8 (raw + pos) (blen - pos) 13
-    if cr_off <= 0 || (pos + cr_off + 1) >= blen
-      return 0
-    end
-    if (ptr_read_u8 raw (pos + cr_off + 1)) != 10
-      return 0
-    end
-    line_len = cr_off
-    # Reject any control chars / bare LF / NUL / obs-fold inside header line
-    for i in 0..line_len
-      ch = ptr_read_u8 raw (line_start + i)
-      if ch < 32 || ch > 126
-        return 0
-      end
-    end
-    if line_len >= 6 && (mem_eq (raw + line_start) "Host: " 6) != 0
+    if b0 == 'H' && (pos + 7) < blen && (mem_eq (raw + pos) "Host: " 6) != 0
       if host_seen != 0
         return 0
       end
+      p = pos + 6
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if p == (pos + 6) || (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
       host_seen = 1
-    elif line_len == 22 && (mem_eq (raw + line_start) "Connection: keep-alive" 22) != 0
+      pos = p + 2
+    elif b0 == 'C' && (pos + 24) <= blen && (mem_eq (raw + pos) "Connection: keep-alive\r\n" 24) != 0
       ka = 1
-    elif line_len == 17 && (mem_eq (raw + line_start) "Connection: close" 17) != 0
+      pos += 24
+    elif b0 == 'C' && (pos + 19) <= blen && (mem_eq (raw + pos) "Connection: close\r\n" 19) != 0
       ka = 0
-    elif line_len >= 12 && (mem_eq (raw + line_start) "User-Agent: " 12) != 0
-      _ok = 1
-    elif line_len >= 8 && (mem_eq (raw + line_start) "Accept: " 8) != 0
-      _ok = 1
+      pos += 19
+    elif b0 == 'U' && (pos + 13) < blen && (mem_eq (raw + pos) "User-Agent: " 12) != 0
+      p = pos + 12
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
+    elif b0 == 'A' && (pos + 9) < blen && (mem_eq (raw + pos) "Accept: " 8) != 0
+      p = pos + 8
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
     else
       # Any other header (Content-Length, Transfer-Encoding, mixed-case, etc.)
       # falls back to full RFC 9110/9112 `http_parse_req`.
       return 0
     end
-    pos = line_start + line_len + 2
   end
   return 0
 
@@ -699,6 +893,183 @@ io _drain_ready_fibers (sched:FiberSched, sys:ActorSystem, pool:ConnPool, aid_to
   end
   return stepped
 
+# Helper: serves one ready keep-alive connection on the zero-overhead synchronous
+# reactor fast path when `c.wait_mode == 1` and `c.req_buf` is empty (5 register args,
+# zero stack spills on ARM64/x86-64).
+# Returns:
+#   1 = served complete fast-path request(s) cleanly (connection remains parked in READ mode)
+#   0 = EAGAIN / no bytes ready yet (connection remains parked in READ mode)
+#  -1 = handed off to pooled `http_conn` fiber (non-health, partial, close, EOF, or error)
+io _reactor_fast_serve_conn (sched:FiberSched, stats:ServerStats, c:ConnCtx, efd:i64, ev_and_flag:i64) -> i64
+  rb:bytes = c.req_buf
+  if (bytes_len rb) != 0
+    c.wait_mode = 0
+    _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+    return -1
+  end
+  nr = tcp_read efd rb 4096
+  if nr > 0
+    raw = bytes_ptr rb
+    pl = _fast_parse_health_ka raw nr
+    if pl == nr
+      resp_hka:bytes = stats.resp_health_ka
+      resp_hka_len = stats.resp_health_ka_len
+      wn = tcp_write efd resp_hka
+      if wn == resp_hka_len
+        bytes_clear rb
+        stats.health_reqs = stats.health_reqs + 1
+        stats.total_reqs = stats.total_reqs + 1
+        return 1
+      elif wn == -2
+        c.wait_mode = 0
+        _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+        return -1
+      elif wn > 0
+        wt:bytes = c.write_tmp
+        bytes_clear wt
+        bytes_push wt (stats.resp_health_ka_ptr + wn) (resp_hka_len - wn)
+        wn2 = tcp_write efd wt
+        if wn2 == (resp_hka_len - wn)
+          bytes_clear rb
+          stats.health_reqs = stats.health_reqs + 1
+          stats.total_reqs = stats.total_reqs + 1
+          stats.partial_writes = stats.partial_writes + 1
+          return 1
+        end
+        c.wait_mode = 0
+        _wk = fsched_wake sched c.conn_fid 4
+        return -1
+      else
+        c.wait_mode = 0
+        _wk = fsched_wake sched c.conn_fid 4
+        return -1
+      end
+    elif pl > 0
+      # Pipelined batch fast path: count all strictly valid `GET /health` frames first
+      # (using bit-exact `mem_eq` shortcut against the just-validated first frame),
+      # then bulk-copy 4x responses per `bytes_push` and flush in ONE `tcp_write`!
+      pos = pl
+      cnt = 1
+      while pos < nr && cnt < 64
+        rem = nr - pos
+        if rem >= pl && (mem_eq (raw + pos) raw pl) != 0
+          pos += pl
+          cnt += 1
+        else
+          pl2 = _fast_parse_health_ka (raw + pos) rem
+          if pl2 <= 0
+            break
+          end
+          pos += pl2
+          cnt += 1
+        end
+      end
+      bb:bytes = c.batch_buf
+      bytes_clear bb
+      resp_hka_ptr = stats.resp_health_ka_ptr
+      resp_hka_len = stats.resp_health_ka_len
+      resp_hka4_ptr = stats.resp_health_ka_x4_ptr
+      resp_hka4_len = stats.resp_health_ka_x4_len
+      rem_c = cnt
+      while rem_c >= 4
+        bytes_push bb resp_hka4_ptr resp_hka4_len
+        rem_c -= 4
+      end
+      while rem_c > 0
+        bytes_push bb resp_hka_ptr resp_hka_len
+        rem_c -= 1
+      end
+      total_w = bytes_len bb
+      wn = tcp_write efd bb
+      if wn == total_w
+        bytes_clear bb
+        stats.health_reqs = stats.health_reqs + cnt
+        stats.total_reqs = stats.total_reqs + cnt
+        if pos >= nr
+          bytes_clear rb
+          return 1
+        end
+        consume_prefix_bytes rb c.write_tmp pos
+        c.wait_mode = 0
+        _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+        return -1
+      elif wn == -2
+        bytes_clear bb
+        c.wait_mode = 0
+        _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+        return -1
+      elif wn > 0
+        stats.partial_writes = stats.partial_writes + 1
+        sent = wn
+        ok_rem = 1
+        wt:bytes = c.write_tmp
+        while sent < total_w
+          bytes_clear wt
+          bytes_push wt ((bytes_ptr bb) + sent) (total_w - sent)
+          wn2 = tcp_write efd wt
+          if wn2 > 0
+            sent += wn2
+          else
+            ok_rem = 0
+            break
+          end
+        end
+        bytes_clear bb
+        if ok_rem != 0
+          stats.health_reqs = stats.health_reqs + cnt
+          stats.total_reqs = stats.total_reqs + cnt
+          if pos >= nr
+            bytes_clear rb
+            return 1
+          end
+          consume_prefix_bytes rb wt pos
+          c.wait_mode = 0
+          _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+          return -1
+        end
+        c.wait_mode = 0
+        _wk = fsched_wake sched c.conn_fid 4
+        return -1
+      else
+        bytes_clear bb
+        c.wait_mode = 0
+        _wk = fsched_wake sched c.conn_fid 4
+        return -1
+      end
+    end
+    # Fast path for `GET / HTTP/1.1` keep-alive (0 overhead on `/health` path)
+    if nr >= 25 && (ptr_read_u8 raw 5) == ' '
+      plr = _fast_parse_root_ka raw nr
+      if plr == nr
+        r404:bytes = stats.resp_404_ka
+        r404_len = stats.resp_404_ka_len
+        wnr = tcp_write efd r404
+        if wnr == r404_len
+          bytes_clear rb
+          stats.total_reqs = stats.total_reqs + 1
+          return 1
+        elif wnr < 0 && wnr != -2
+          c.wait_mode = 0
+          _wk = fsched_wake sched c.conn_fid 4
+          return -1
+        end
+      end
+    end
+    # Non-health / partial / close / malformed: `rb` already holds `nr` bytes -> wake `http_conn`
+    c.wait_mode = 0
+    _wk = fsched_wake sched c.conn_fid (ev_and_flag & 255)
+    return -1
+  elif nr == -2
+    if (ev_and_flag & 256) != 0
+      stats.eagain_reads = stats.eagain_reads + 1
+    end
+    return 0
+  else
+    c.wait_mode = 0
+    _wk = fsched_wake sched c.conn_fid 4
+    return -1
+  end
+
 io run_server_worker (port:i64, max_conns:i64, worker_id:i64, n_workers:i64, inherited_lfd:i64) -> i64
   shared_listen = 0
   lfd = inherited_lfd
@@ -778,7 +1149,9 @@ io run_server_worker (port:i64, max_conns:i64, worker_id:i64, n_workers:i64, inh
   accept_limit = if shared_listen != 0 && n_workers > 1 then 1 else 64 end
 
   while 1
-    _drain_ready_fibers sched sys pool aid_to_pool pfd router_aid
+    if (fsched_ready_len sched) > 0
+      _drain_ready_fibers sched sys pool aid_to_pool pfd router_aid
+    end
 
     if stats.quit_requested != 0
       if listen_open != 0
@@ -819,6 +1192,8 @@ io run_server_worker (port:i64, max_conns:i64, worker_id:i64, n_workers:i64, inh
     end
     drain_idle = 0
 
+    fast_served = 0
+    ftp_len = vec_len fd_to_pool
     for i in 0..n_ev
       efd = vec_get out_fds i
       ev = vec_get out_ev i
@@ -864,22 +1239,59 @@ io run_server_worker (port:i64, max_conns:i64, worker_id:i64, n_workers:i64, inh
             _wk = fsched_wake sched ctx.conn_fid 0
           end
         end
+        ftp_len = vec_len fd_to_pool
         if accepted_batch > 0 && shared_listen != 0 && n_workers > 1 && lfd_paused == 0
           _pd = net_poll_add pfd lfd 0
           lfd_paused = 1
           lfd_resume_ns = (clock_ns) + 1500000
         end
       else
-        if efd >= 0 && efd < (vec_len fd_to_pool)
+        if efd >= 0 && efd < ftp_len
           pidx = vec_get fd_to_pool efd
           if pidx >= 0
             c:ConnCtx = vec_get ctxs pidx
             wm = c.wait_mode
+            if wm == 1 && (ev & 5) == 1 && stats.quit_requested == 0
+              fsrc = _reactor_fast_serve_conn sched stats c efd (ev | 256)
+              if fsrc == 1
+                fast_served += 1
+              end
+              continue
+            end
             if (wm == 1 && (ev & 5) != 0) || (wm == 2 && (ev & 6) != 0)
               c.wait_mode = 0
               _wk = fsched_wake sched c.conn_fid ev
             end
           end
+        end
+      end
+    end
+
+    # Adaptive NAPI-style round-robin drain: when a saturated keep-alive batch
+    # (>= 8 fast-path sockets served in one `kevent` turn) finishes, sweep all
+    # active parked sockets in fair round-robin while hit-rate >= 75% (max 12 rounds).
+    # Amortizes `kevent`/`epoll_wait` syscalls by up to 13x with ZERO starvation!
+    if fast_served >= 8 && stats.quit_requested == 0 && (fsched_ready_len sched) == 0
+      n_slots = vec_len ctxs
+      if n_slots <= 256
+        drain_round = 0
+        while drain_round < 12 && stats.quit_requested == 0 && (fsched_ready_len sched) == 0
+          hits = 0
+          tried = 0
+          for si in 0..n_slots
+            hc:ConnCtx = vec_get ctxs si
+            if hc.in_use != 0 && hc.wait_mode == 1 && hc.fd >= 0
+              tried += 1
+              fsrc2 = _reactor_fast_serve_conn sched stats hc hc.fd 1
+              if fsrc2 == 1
+                hits += 1
+              end
+            end
+          end
+          if tried < 8 || (hits * 4) < (tried * 3)
+            break
+          end
+          drain_round += 1
         end
       end
     end
@@ -1088,15 +1500,22 @@ test http_actor_router_endpoints_and_smuggling_guard
   assert (str_eq ((bytes_ptr wbuf) + resp.body_off) resp.body_len "ok\n")
 
   # 1b. Fast parser MUST decline smuggling / missing Host / duplicate Host / close check
+  assert_eq (_fast_parse_health_ka (bytes_ptr rbuf) (bytes_len rbuf)) 41
   smug_h = "GET /health HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
   assert_eq (_fast_parse_get_health smug_h 61 msg) 0
+  assert_eq (_fast_parse_health_ka smug_h 61) 0
   no_host = "GET /health HTTP/1.1\r\n\r\n"
   assert_eq (_fast_parse_get_health no_host 24 msg) 0
+  assert_eq (_fast_parse_health_ka no_host 24) 0
   dup_host = "GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"
   assert_eq (_fast_parse_get_health dup_host 42 msg) 0
+  assert_eq (_fast_parse_health_ka dup_host 42) 0
   close_req = "GET /health HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
   assert_eq (_fast_parse_get_health close_req 52 msg) 52
+  assert_eq (_fast_parse_health_ka close_req 52) 0
   assert_eq msg.keep_alive 0
+  root_req = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+  assert_eq (_fast_parse_root_ka root_req 59) 59
 
   # 2. POST /echo
   bytes_clear rbuf

@@ -621,6 +621,112 @@ io _srv_send_err (srv:HttpServer, c:HttpConnSlot, status:i64, body_p, body_l:i64
   c.state = 3
   return _srv_flush_write srv c
 
+# Strict RFC 9110/9112 fast path for bodyless `GET /<path> HTTP/1.1` requests
+# (no `?` query, only whitelisted safe headers: `Host`, `Connection`, `User-Agent`, `Accept`).
+# Returns `parsed_len > 0` iff strictly valid, else `0` to fall back to full `http_parse_req`.
+io _srv_fast_parse_get (raw, blen:i64, m:HttpMsg) -> i64
+  if blen < 25 || (mem_eq raw "GET /" 5) == 0
+    return 0
+  end
+  p_end = 5
+  while p_end < blen
+    pc = ptr_read_u8 raw p_end
+    if pc == ' '
+      break
+    end
+    if pc < 33 || pc > 126 || pc == '?'
+      return 0
+    end
+    p_end += 1
+  end
+  sp = p_end - 4
+  if sp < 1 || (p_end + 11) > blen || (mem_eq (raw + p_end) " HTTP/1.1\r\n" 11) == 0
+    return 0
+  end
+  pos = p_end + 11
+  host_seen = 0
+  ka = 1
+  while pos < blen
+    b0 = ptr_read_u8 raw pos
+    if b0 == 13
+      if (pos + 1) >= blen || (ptr_read_u8 raw (pos + 1)) != 10 || host_seen != 1
+        return 0
+      end
+      m.method_off = 0
+      m.method_len = 3
+      m.path_off = 4
+      m.path_len = sp
+      m.query_off = 0
+      m.query_len = 0
+      m.body_off = pos + 2
+      m.body_len = 0
+      m.keep_alive = ka
+      return pos + 2
+    end
+    if b0 == 'H' && (pos + 7) < blen && (mem_eq (raw + pos) "Host: " 6) != 0
+      if host_seen != 0
+        return 0
+      end
+      p = pos + 6
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if p == (pos + 6) || (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      host_seen = 1
+      pos = p + 2
+    elif b0 == 'C' && (pos + 24) <= blen && (mem_eq (raw + pos) "Connection: keep-alive\r\n" 24) != 0
+      ka = 1
+      pos += 24
+    elif b0 == 'C' && (pos + 19) <= blen && (mem_eq (raw + pos) "Connection: close\r\n" 19) != 0
+      ka = 0
+      pos += 19
+    elif b0 == 'U' && (pos + 13) < blen && (mem_eq (raw + pos) "User-Agent: " 12) != 0
+      p = pos + 12
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
+    elif b0 == 'A' && (pos + 9) < blen && (mem_eq (raw + pos) "Accept: " 8) != 0
+      p = pos + 8
+      while p < blen
+        ch = ptr_read_u8 raw p
+        if ch == 13
+          break
+        end
+        if ch < 32 || ch > 126
+          return 0
+        end
+        p += 1
+      end
+      if (p + 1) >= blen || (ptr_read_u8 raw (p + 1)) != 10
+        return 0
+      end
+      pos = p + 2
+    else
+      return 0
+    end
+  end
+  return 0
+
 io _srv_try_parse_slot (srv:HttpServer, c:HttpConnSlot) -> i64
   rb:bytes = c.req_buf
   blen = bytes_len rb
@@ -628,7 +734,11 @@ io _srv_try_parse_slot (srv:HttpServer, c:HttpConnSlot) -> i64
     return 0
   end
   m:HttpMsg = c.msg
-  parsed = http_parse_req (bytes_ptr rb) blen m
+  rptr = bytes_ptr rb
+  parsed = _srv_fast_parse_get rptr blen m
+  if parsed == 0
+    parsed = http_parse_req rptr blen m
+  end
   if parsed > 0
     c.parsed_len = parsed
     c.state = 2
@@ -1024,8 +1134,11 @@ io srv_reply_preencoded (srv:HttpServer, slot:i64, raw_resp:bytes, force_close:i
   m:HttpMsg = c.msg
   ka = if force_close != 0 then 0 else m.keep_alive end
   rb:bytes = c.req_buf
-  tb:bytes = c.tmp_buf
-  _cp = _srv_consume_prefix rb tb c.parsed_len
+  if c.parsed_len >= (bytes_len rb)
+    bytes_clear rb
+  else
+    _cp = _srv_consume_prefix rb c.tmp_buf c.parsed_len
+  end
   c.parsed_len = 0
   total_w = bytes_len raw_resp
   wn = tcp_write c.fd raw_resp
@@ -1036,7 +1149,9 @@ io srv_reply_preencoded (srv:HttpServer, slot:i64, raw_resp:bytes, force_close:i
       return 1
     end
     c.state = 1
-    _sp = _srv_set_poll srv c 1
+    if c.poll_mask != 1
+      _sp = _srv_set_poll srv c 1
+    end
     if (bytes_len rb) > 0
       rs:vec = srv.ready_slots
       vec_push rs c.slot_idx
@@ -1363,5 +1478,18 @@ test srv_slot_request_accessors_and_cstr_helpers
   assert (str_eq (srv_path srv 0) (srv_path_len srv 0) "/api/kv")
   assert (str_eq (srv_query srv 0) (srv_query_len srv 0) "v=42")
   assert (str_eq (srv_body srv 0) (srv_body_len srv 0) "hello")
+
+  # Verify strict fast-path GET parser on `GET /health` & `GET /` and rejection of smuggling
+  fm:HttpMsg = http_msg_new
+  hreq = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+  assert_eq (_srv_fast_parse_get hreq 65 fm) 65
+  assert_eq fm.path_len 7
+  assert_eq fm.keep_alive 1
+  rreq = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  assert_eq (_srv_fast_parse_get rreq 35 fm) 35
+  assert_eq fm.path_len 1
+  assert_eq fm.keep_alive 1
+  sreq = "GET /health HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+  assert_eq (_srv_fast_parse_get sreq 61 fm) 0
 end
 

@@ -1982,24 +1982,24 @@ io stream_sha_init (st, algo) -> i64
     ptr_write_i64 st 32 0xC3D2E1F0
     return 64
   elif algo == 224
-    ptr_write_i64 st 0 0xc1059ed8
-    ptr_write_i64 st 8 0x367cd507
-    ptr_write_i64 st 16 0x3070dd17
-    ptr_write_i64 st 24 0xf70e5939
-    ptr_write_i64 st 32 0xffc00b31
-    ptr_write_i64 st 40 0x68581511
-    ptr_write_i64 st 48 0x64f98fa7
-    ptr_write_i64 st 56 0xbefa4fa4
+    ptr_write_i32 st 0 0xc1059ed8
+    ptr_write_i32 st 4 0x367cd507
+    ptr_write_i32 st 8 0x3070dd17
+    ptr_write_i32 st 12 0xf70e5939
+    ptr_write_i32 st 16 0xffc00b31
+    ptr_write_i32 st 20 0x68581511
+    ptr_write_i32 st 24 0x64f98fa7
+    ptr_write_i32 st 28 0xbefa4fa4
     return 64
   elif algo == 256
-    ptr_write_i64 st 0 0x6a09e667
-    ptr_write_i64 st 8 0xbb67ae85
-    ptr_write_i64 st 16 0x3c6ef372
-    ptr_write_i64 st 24 0xa54ff53a
-    ptr_write_i64 st 32 0x510e527f
-    ptr_write_i64 st 40 0x9b05688c
-    ptr_write_i64 st 48 0x1f83d9ab
-    ptr_write_i64 st 56 0x5be0cd19
+    ptr_write_i32 st 0 0x6a09e667
+    ptr_write_i32 st 4 0xbb67ae85
+    ptr_write_i32 st 8 0x3c6ef372
+    ptr_write_i32 st 12 0xa54ff53a
+    ptr_write_i32 st 16 0x510e527f
+    ptr_write_i32 st 20 0x9b05688c
+    ptr_write_i32 st 24 0x1f83d9ab
+    ptr_write_i32 st 28 0x5be0cd19
     return 64
   elif algo == 384
     ptr_write_i64 st 0 0xcbbb9d5dc1059ed8
@@ -2046,7 +2046,7 @@ io stream_compress_blocks (algo, st, ptr, nblk)
   if algo == 1
     stream_sha1_compress st ptr nblk
   elif algo == 224 || algo == 256
-    stream_sha256_compress st ptr nblk
+    mem_sha256_blocks st ptr nblk
   else
     stream_sha512_compress st ptr nblk
   end
@@ -2125,11 +2125,11 @@ io stream_sha_finish (out, algo, st, tail, tlen, blk_sz, total_bits, rem_bits, l
     push_hex32 out (ptr_read_i64 st 32)
   elif algo == 224
     for wi 0 7
-      push_hex32 out (ptr_read_i64 st (wi << 3))
+      push_hex32 out ((ptr_read_i32 st (wi << 2)) & 0xFFFFFFFF)
     end
   elif algo == 256
     for wi 0 8
-      push_hex32 out (ptr_read_i64 st (wi << 3))
+      push_hex32 out ((ptr_read_i32 st (wi << 2)) & 0xFFFFFFFF)
     end
   elif algo == 384
     for wi 0 6
@@ -2329,17 +2329,86 @@ io hash_stdin (cfg:ShaCfg)
   flush_if_full cfg
   0
 
-# Hash one regular file path. Separate `io` function so `file_read` (`mmap`) auto-reclaims per file!
+# Hash one regular file path via `fd_open` + 64 KiB O(1)-RSS streaming (`stream_hash_fd`) + `io_close`!
 io hash_file (cfg:ShaCfg, p, n)
-  fb = file_read p n
-  if fb == 0
+  fd = fd_open p n 0
+  if fd < 0
     flush_out cfg
     write_open_err p n
     cfg.had_err = 1
     RECORD_ERR
     return 0
   end
-  emit_digest cfg fb p n
+  dig = bytes_new 128
+  crc_info = array i64 2
+  crc_info[0] = 0
+  crc_info[1] = 0
+  ok = stream_hash_fd fd dig cfg.algo cfg.input_mode crc_info
+  io_close fd
+  if ok == 0
+    flush_out cfg
+    write_open_err p n
+    cfg.had_err = 1
+    RECORD_ERR
+    return 0
+  end
+  out = cfg.out
+  if cfg.algo == 999
+    if cfg.crc_hex != 0
+      push_hex32 out crc_info[0]
+    else
+      bytes_push_i64 out crc_info[0]
+    end
+    bytes_push_u8 out ' '
+    bytes_push_i64 out crc_info[1]
+    bytes_push_u8 out ' '
+    bytes_push out p n
+    if cfg.zero != 0
+      bytes_push_u8 out '\0'
+    else
+      bytes_push_u8 out '\n'
+    end
+    flush_if_full cfg
+    return 0
+  end
+
+  needs_esc = 0
+  if cfg.zero == 0
+    if (mem_find_u8 p n '\\') >= 0 || (mem_find_u8 p n '\n') >= 0
+      needs_esc = 1
+    end
+  end
+  if needs_esc != 0
+    bytes_push_u8 out '\\'
+  end
+
+  if cfg.tag != 0
+    push_tag_name out cfg.algo
+    bytes_push out " ("
+    if needs_esc != 0
+      push_escaped_name out p n
+    else
+      bytes_push out p n
+    end
+    bytes_push out ") = "
+    bytes_push out (bytes_ptr dig) (bytes_len dig)
+  else
+    bytes_push out (bytes_ptr dig) (bytes_len dig)
+    bytes_push_u8 out ' '
+    bytes_push_u8 out (mode_char cfg.input_mode)
+    if needs_esc != 0
+      push_escaped_name out p n
+    else
+      bytes_push out p n
+    end
+  end
+
+  if cfg.zero != 0
+    bytes_push_u8 out '\0'
+  else
+    bytes_push_u8 out '\n'
+  end
+  flush_if_full cfg
   0
 
 # Recursively collect regular files under directory `p[0..n]` using zero-`lstat` `dir_list_typed`.
@@ -2445,8 +2514,14 @@ io verify_entry (cfg:ShaCfg, line_algo, line_mode, exp_p, exp_l, path_p, path_l)
       return 2
     end
   else
-    fb = file_read path_p path_l
-    if fb == 0
+    fd = fd_open path_p path_l 0
+    ok_r = 0
+    if fd >= 0
+      crc_info = array i64 2
+      ok_r = stream_hash_fd fd got line_algo line_mode crc_info
+      io_close fd
+    end
+    if ok_r == 0
       flush_out cfg
       write_open_err path_p path_l
       if cfg.status == 0
@@ -2456,7 +2531,6 @@ io verify_entry (cfg:ShaCfg, line_algo, line_mode, exp_p, exp_l, path_p, path_l)
       end
       return 2
     end
-    compute_sha_mode got line_algo line_mode (bytes_ptr fb) (bytes_len fb)
   end
   ok = (bytes_len got) == exp_l && (mem_cmp_ci (bytes_ptr got) (bytes_len got) exp_p exp_l) == 0
   if ok != 0

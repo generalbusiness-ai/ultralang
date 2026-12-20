@@ -1541,6 +1541,8 @@ fn check_io_expr(
                 "net_poll_add" => Some(3),
                 "net_poll_wait" => Some(4),
                 "net_poll_close" => Some(1),
+                "fd_open" => Some(3),
+                "mem_sha256_blocks" => Some(3),
                 _ => None,
             };
             let expected = if let Some(a) = builtin_arity {

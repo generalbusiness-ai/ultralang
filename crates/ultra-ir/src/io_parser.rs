@@ -1422,6 +1422,21 @@ fn desugar_infix(
         };
         return Ok(vec!["re_compile".to_string(), p_var, l_var, flags_tok]);
     }
+    // Bytes-handle shorthand for `fd_open <path_buf> [flags]`
+    if (toks.len() == 2 || toks.len() == 3)
+        && toks[0] == "fd_open"
+        && !toks[1..].iter().any(|t| infix_op(t).is_some())
+        && !matches!(parse_io_arg(&toks[1], line_no), Ok(IoArg::Str(_)))
+    {
+        let path = parse_io_arg(&toks[1], line_no)?;
+        let (p_var, l_var) = emit_bytes_slice(path, tmp_counter, pre);
+        let flags_tok = if toks.len() == 3 {
+            toks[2].clone()
+        } else {
+            "0".to_string()
+        };
+        return Ok(vec!["fd_open".to_string(), p_var, l_var, flags_tok]);
+    }
     // Bytes-handle shorthand for `proc_exec <cmd_buf> [out_buf]`
     if (toks.len() == 2 || toks.len() == 3)
         && toks[0] == "proc_exec"
@@ -5274,6 +5289,49 @@ fn parse_io_expr(
                 "dir_create" => IoExpr::DirCreate { path_ptr: p_arg, path_len: l_arg },
                 "path_remove" => IoExpr::PathRemove { path_ptr: p_arg, path_len: l_arg },
                 _ => IoExpr::EnvGet { name_ptr: p_arg, name_len: l_arg },
+            })
+        }
+        "fd_open" => {
+            // `fd_open "path"|path_bytes [flags]` (2 or 3 toks) OR `fd_open ptr len flags` (4 toks)
+            let (path_ptr, path_len, flags) = match toks.len() {
+                2 => {
+                    let p = parse_io_arg(&toks[1], line_no)?;
+                    let IoArg::Str(ref s) = p else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: "fd_open expects: fd_open <\"path\"|path_bytes> [flags] OR fd_open <ptr> <len> <flags>".into(),
+                        });
+                    };
+                    let l = IoArg::Lit(s.len() as i64);
+                    (p, l, IoArg::Lit(0))
+                }
+                3 => {
+                    let p = parse_io_arg(&toks[1], line_no)?;
+                    let IoArg::Str(ref s) = p else {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: "fd_open expects: fd_open <\"path\"|path_bytes> [flags] OR fd_open <ptr> <len> <flags>".into(),
+                        });
+                    };
+                    let l = IoArg::Lit(s.len() as i64);
+                    let flags = parse_io_arg(&toks[2], line_no)?;
+                    (p, l, flags)
+                }
+                4 => (
+                    parse_io_arg(&toks[1], line_no)?,
+                    parse_io_arg(&toks[2], line_no)?,
+                    parse_io_arg(&toks[3], line_no)?,
+                ),
+                _ => {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "fd_open expects: fd_open <\"path\"|path_bytes> [flags] OR fd_open <ptr> <len> <flags>".into(),
+                    });
+                }
+            };
+            Ok(IoExpr::ExtCall {
+                name: "fd_open".into(),
+                args: vec![path_ptr, path_len, flags],
             })
         }
         "re_compile" => {

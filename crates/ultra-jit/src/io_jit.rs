@@ -732,6 +732,102 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+#[allow(unsafe_code)]
+unsafe fn sha256_compress_blocks_arm64(state: &mut [u32; 8], data: *const u8, nblocks: usize) {
+    use std::arch::aarch64::{
+        vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+    };
+    unsafe {
+        let mut s0 = vld1q_u32(state.as_ptr());
+        let mut s1 = vld1q_u32(state.as_ptr().add(4));
+        let k_ptr = SHA256_K.as_ptr();
+        for bi in 0..nblocks {
+            let blk = data.add(bi * 64);
+            let a0 = s0;
+            let a1 = s1;
+            let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk)));
+            let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk.add(16))));
+            let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk.add(32))));
+            let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk.add(48))));
+            macro_rules! r4 {
+                ($m:expr, $r:expr) => {{
+                    let t = vaddq_u32($m, vld1q_u32(k_ptr.add($r)));
+                    let tmp = s0;
+                    s0 = vsha256hq_u32(s0, s1, t);
+                    s1 = vsha256h2q_u32(s1, tmp, t);
+                }};
+            }
+            macro_rules! su {
+                ($a:expr, $b:expr, $c:expr, $d:expr) => {{
+                    $a = vsha256su1q_u32(vsha256su0q_u32($a, $b), $c, $d);
+                }};
+            }
+            r4!(m0, 0);
+            su!(m0, m1, m2, m3);
+            r4!(m1, 4);
+            su!(m1, m2, m3, m0);
+            r4!(m2, 8);
+            su!(m2, m3, m0, m1);
+            r4!(m3, 12);
+            su!(m3, m0, m1, m2);
+            r4!(m0, 16);
+            su!(m0, m1, m2, m3);
+            r4!(m1, 20);
+            su!(m1, m2, m3, m0);
+            r4!(m2, 24);
+            su!(m2, m3, m0, m1);
+            r4!(m3, 28);
+            su!(m3, m0, m1, m2);
+            r4!(m0, 32);
+            su!(m0, m1, m2, m3);
+            r4!(m1, 36);
+            su!(m1, m2, m3, m0);
+            r4!(m2, 40);
+            su!(m2, m3, m0, m1);
+            r4!(m3, 44);
+            su!(m3, m0, m1, m2);
+            r4!(m0, 48);
+            r4!(m1, 52);
+            r4!(m2, 56);
+            r4!(m3, 60);
+            s0 = vaddq_u32(s0, a0);
+            s1 = vaddq_u32(s1, a1);
+        }
+        vst1q_u32(state.as_mut_ptr(), s0);
+        vst1q_u32(state.as_mut_ptr().add(4), s1);
+    }
+}
+
+/// Native intrinsic: streaming FIPS 180-4 SHA-256/SHA-224 64-byte block compressor.
+/// Updates 8 host-endian `u32` state words at `state_ptr` across `nblocks` contiguous 64-byte blocks
+/// starting at `data_ptr`. Uses ARMv8 hardware `sha256h`/`sha256h2`/`sha256su0`/`sha256su1` when available.
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_mem_sha256_blocks(state_ptr: i64, data_ptr: i64, nblocks: i64) -> i64 {
+    if state_ptr == 0 || data_ptr == 0 || nblocks <= 0 {
+        return 0;
+    }
+    let nb = nblocks as usize;
+    let st = unsafe { &mut *(state_ptr as *mut [u32; 8]) };
+    let data = data_ptr as *const u8;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            unsafe {
+                sha256_compress_blocks_arm64(st, data, nb);
+            }
+            return 0;
+        }
+    }
+    for bi in 0..nb {
+        let blk = unsafe { &*(data.add(bi * 64) as *const [u8; 64]) };
+        sha256_compress(st, blk);
+    }
+    0
+}
+
 /// Native intrinsic: FIPS 180-4 SHA-256 returning a frame-reclaimed 64-byte lowercase hex `bytes` handle.
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_mem_sha256(ptr: i64, len: i64) -> i64 {
@@ -2374,6 +2470,52 @@ pub extern "C" fn ultra_io_read_all(fd: i64) -> i64 {
     alloc_bytes_handle(data, false)
 }
 
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_fd_open(path_ptr: i64, path_len: i64, flags: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
+    if slice.contains(&0) {
+        return -1;
+    }
+    let mut stack_buf = [0u8; 4096];
+    let fd = if slice.len() < stack_buf.len() {
+        stack_buf[..slice.len()].copy_from_slice(slice);
+        stack_buf[slice.len()] = 0;
+        unsafe { libc::open(stack_buf.as_ptr() as *const libc::c_char, flags as libc::c_int, 0o644) }
+    } else {
+        let mut heap_buf = Vec::with_capacity(slice.len() + 1);
+        heap_buf.extend_from_slice(slice);
+        heap_buf.push(0);
+        unsafe { libc::open(heap_buf.as_ptr() as *const libc::c_char, flags as libc::c_int, 0o644) }
+    };
+    if fd < 0 { -1 } else { fd as i64 }
+}
+
+#[cfg(not(unix))]
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_fd_open(path_ptr: i64, path_len: i64, flags: i64) -> i64 {
+    if path_ptr == 0 || path_len <= 0 || path_len > 65536 {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
+    if slice.contains(&0) {
+        return -1;
+    }
+    let mut cpath = Vec::with_capacity(slice.len() + 1);
+    cpath.extend_from_slice(slice);
+    cpath.push(0);
+    let oflags = if flags == 0 {
+        libc::O_RDONLY | 0x8000 // _O_BINARY
+    } else {
+        (flags as libc::c_int) | 0x8000
+    };
+    let fd = unsafe { libc::open(cpath.as_ptr() as *const libc::c_char, oflags, 0o644) };
+    if fd < 0 { -1 } else { fd as i64 }
+}
+
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_io_close(fd: i64) -> i64 {
     if fd < 0 || fd > i32::MAX as i64 {
@@ -2766,9 +2908,9 @@ pub extern "C" fn ultra_net_poll_wait(
     -1
 }
 
-/// Ordered `(name, fn_ptr)` table of built-in direct-syscall reactor/TCP externs shared
+/// Ordered `(name, fn_ptr)` table of built-in direct-syscall reactor/TCP/FD/SHA externs shared
 /// between `io_host_jit` and `ultra-rt::io_vm`.
-pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 8] {
+pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 10] {
     [
         ("tcp_read", ultra_net_tcp_read as *mut std::ffi::c_void),
         ("tcp_write", ultra_net_tcp_write as *mut std::ffi::c_void),
@@ -2784,6 +2926,11 @@ pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 8] {
             ultra_net_poll_wait as *mut std::ffi::c_void,
         ),
         ("net_poll_close", ultra_io_close as *mut std::ffi::c_void),
+        ("fd_open", ultra_fd_open as *mut std::ffi::c_void),
+        (
+            "mem_sha256_blocks",
+            ultra_mem_sha256_blocks as *mut std::ffi::c_void,
+        ),
     ]
 }
 

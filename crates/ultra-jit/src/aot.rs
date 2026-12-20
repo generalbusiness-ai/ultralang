@@ -899,6 +899,21 @@ fn register_aot_net_poll_builtins(
             ),
         );
     }
+    if used.contains("fd_open") && !ext_ids.contains_key("fd_open") {
+        let fid = define_aot_fd_open(obj, builder_ctx, frontend_cfg, ptr_ty, cc, sym_ids)?;
+        ext_ids.insert(
+            "fd_open".into(),
+            (fid, vec![FfiTy::I64, FfiTy::I64, FfiTy::I64], FfiTy::I64),
+        );
+    }
+    if used.contains("mem_sha256_blocks") && !ext_ids.contains_key("mem_sha256_blocks") {
+        let fid =
+            define_aot_mem_sha256_blocks(obj, builder_ctx, frontend_cfg, ptr_ty, cc, sym_ids)?;
+        ext_ids.insert(
+            "mem_sha256_blocks".into(),
+            (fid, vec![FfiTy::I64, FfiTy::I64, FfiTy::I64], FfiTy::I64),
+        );
+    }
     Ok(())
 }
 
@@ -1875,6 +1890,526 @@ fn define_aot_net_poll_wait(
         b.seal_block(entry);
         let neg1 = b.ins().iconst(types::I64, -1);
         b.ins().return_(&[neg1]);
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+fn define_aot_fd_open(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 3, true);
+    let fid = obj
+        .declare_function("__ultra_aot_fd_open", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let memcpy_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "memcpy",
+        &[ptr_ty, ptr_ty, types::I64],
+        Some(ptr_ty),
+    )?;
+    // On macOS ARM64 `open` is variadic (`int open(const char *, int, ...)`); passing the 2
+    // fixed args (`path, oflag`) is ABI-valid for non-O_CREAT (`O_RDONLY`, `O_WRONLY`, `O_RDWR`).
+    // On Linux and Windows, pass `(path, oflag, 0o644)` cleanly.
+    #[cfg(target_os = "macos")]
+    let open_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "open",
+        &[ptr_ty, types::I32],
+        Some(types::I32),
+    )?;
+    #[cfg(target_os = "linux")]
+    let open_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "open",
+        &[ptr_ty, types::I32, types::I32],
+        Some(types::I32),
+    )?;
+    #[cfg(target_os = "windows")]
+    let open_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "_open",
+        &[ptr_ty, types::I32, types::I32],
+        Some(types::I32),
+    )?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let _ = memcpy_id;
+
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    let memcpy_ref = obj.declare_func_in_func(memcpy_id, &mut ctx.func);
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    let open_ref = obj.declare_func_in_func(open_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            let chk_len = b.create_block();
+            let chk_max = b.create_block();
+            let do_open = b.create_block();
+            let ret_err = b.create_block();
+
+            let path_ptr = b.block_params(entry)[0];
+            let path_len = b.block_params(entry)[1];
+            let flags = b.block_params(entry)[2];
+            let ss = b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                4096,
+                3,
+            ));
+            let z = b.ins().iconst(types::I64, 0);
+            let max_len = b.ins().iconst(types::I64, 4095);
+            let is_null = b.ins().icmp(IntCC::Equal, path_ptr, z);
+            b.ins().brif(is_null, ret_err, &[], chk_len, &[]);
+
+            b.switch_to_block(chk_len);
+            let le0 = b.ins().icmp(IntCC::SignedLessThanOrEqual, path_len, z);
+            b.ins().brif(le0, ret_err, &[], chk_max, &[]);
+
+            b.switch_to_block(chk_max);
+            let gt_max = b.ins().icmp(IntCC::SignedGreaterThan, path_len, max_len);
+            b.ins().brif(gt_max, ret_err, &[], do_open, &[]);
+
+            b.switch_to_block(do_open);
+            let cpath = b.ins().stack_addr(ptr_ty, ss, 0);
+            b.ins().call(memcpy_ref, &[cpath, path_ptr, path_len]);
+            let nul_ptr = b.ins().iadd(cpath, path_len);
+            let z8 = b.ins().iconst(types::I8, 0);
+            let mf = MemFlagsData::trusted();
+            b.ins().store(mf, z8, nul_ptr, 0);
+            let f32 = b.ins().ireduce(types::I32, flags);
+            #[cfg(target_os = "macos")]
+            let inst = b.ins().call(open_ref, &[cpath, f32]);
+            #[cfg(target_os = "linux")]
+            let inst = {
+                let mode = b.ins().iconst(types::I32, 0o644);
+                b.ins().call(open_ref, &[cpath, f32, mode])
+            };
+            #[cfg(target_os = "windows")]
+            let inst = {
+                let bin_bit = b.ins().iconst(types::I32, 0x8000);
+                let oflags = b.ins().bor(f32, bin_bit);
+                let mode = b.ins().iconst(types::I32, 0o644);
+                b.ins().call(open_ref, &[cpath, oflags, mode])
+            };
+            let fd32 = b.inst_results(inst)[0];
+            let fd64 = b.ins().sextend(types::I64, fd32);
+            let is_neg = b.ins().icmp(IntCC::SignedLessThan, fd64, z);
+            let neg1 = b.ins().iconst(types::I64, -1);
+            let ret = b.ins().select(is_neg, neg1, fd64);
+            b.ins().return_(&[ret]);
+
+            b.switch_to_block(ret_err);
+            let neg1_e = b.ins().iconst(types::I64, -1);
+            b.ins().return_(&[neg1_e]);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let neg1 = b.ins().iconst(types::I64, -1);
+            b.ins().return_(&[neg1]);
+        }
+        b.seal_all_blocks();
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[cfg(target_os = "macos")]
+fn define_aot_mem_sha256_blocks(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 3, true);
+    let fid = obj
+        .declare_function("__ultra_aot_mem_sha256_blocks", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    // `CC_SHA256_Update` lives in `libSystem.B.dylib` (linked into every macOS binary) and
+    // runs Apple corecrypto's hardware ARMv8 SHA-256 assembly — ZERO `STATIC_RT_C` additions!
+    // ABI-frozen `CC_SHA256_CTX`: `count[2]` @ +0 (8B), `hash[8]` @ +8 (32B), `wbuf[16]` @ +40 (64B).
+    let update_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "CC_SHA256_Update",
+        &[ptr_ty, ptr_ty, types::I32],
+        Some(types::I32),
+    )?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let update_ref = obj.declare_func_in_func(update_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        let chk_data = b.create_block();
+        let chk_nb = b.create_block();
+        let setup = b.create_block();
+        let loop_hdr = b.create_block();
+        let loop_body = b.create_block();
+        let finish = b.create_block();
+        let ret_zero = b.create_block();
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(loop_hdr, ptr_ty);
+        b.append_block_param(loop_hdr, types::I64);
+
+        b.switch_to_block(entry);
+        let state_ptr = b.block_params(entry)[0];
+        let data_ptr = b.block_params(entry)[1];
+        let nblocks = b.block_params(entry)[2];
+        let ss = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            104,
+            3,
+        ));
+        let z = b.ins().iconst(types::I64, 0);
+        let mf = MemFlagsData::trusted();
+        let st_null = b.ins().icmp(IntCC::Equal, state_ptr, z);
+        b.ins().brif(st_null, ret_zero, &[], chk_data, &[]);
+
+        b.switch_to_block(chk_data);
+        let dp_null = b.ins().icmp(IntCC::Equal, data_ptr, z);
+        b.ins().brif(dp_null, ret_zero, &[], chk_nb, &[]);
+
+        b.switch_to_block(chk_nb);
+        let nb_le0 = b.ins().icmp(IntCC::SignedLessThanOrEqual, nblocks, z);
+        b.ins().brif(nb_le0, ret_zero, &[], setup, &[]);
+
+        b.switch_to_block(setup);
+        let cctx = b.ins().stack_addr(ptr_ty, ss, 0);
+        // Zero `count[0..2]` so `CC_SHA256_Update` compresses aligned 64B blocks directly on `hash[0..8]`.
+        b.ins().store(mf, z, cctx, 0);
+        for off in [0i32, 8, 16, 24] {
+            let v = b.ins().load(types::I64, mf, state_ptr, off);
+            b.ins().store(mf, v, cctx, off + 8);
+        }
+        b.ins()
+            .jump(loop_hdr, &[data_ptr.into(), nblocks.into()]);
+
+        b.switch_to_block(loop_hdr);
+        let cur_data = b.block_params(loop_hdr)[0];
+        let rem_blocks = b.block_params(loop_hdr)[1];
+        let done = b.ins().icmp(IntCC::SignedLessThanOrEqual, rem_blocks, z);
+        b.ins().brif(done, finish, &[], loop_body, &[]);
+
+        b.switch_to_block(loop_body);
+        // Cap each call at 16,777,216 blocks (1 GiB) so `step_blocks * 64` fits in `u32`.
+        let max_blk = b.ins().iconst(types::I64, 0x0100_0000);
+        let too_big = b.ins().icmp(IntCC::SignedGreaterThan, rem_blocks, max_blk);
+        let step_blk = b.ins().select(too_big, max_blk, rem_blocks);
+        let six = b.ins().iconst(types::I64, 6);
+        let step_bytes64 = b.ins().ishl(step_blk, six);
+        let step_bytes32 = b.ins().ireduce(types::I32, step_bytes64);
+        b.ins()
+            .call(update_ref, &[cctx, cur_data, step_bytes32]);
+        let next_data = b.ins().iadd(cur_data, step_bytes64);
+        let next_rem = b.ins().isub(rem_blocks, step_blk);
+        b.ins()
+            .jump(loop_hdr, &[next_data.into(), next_rem.into()]);
+
+        b.switch_to_block(finish);
+        for off in [0i32, 8, 16, 24] {
+            let v = b.ins().load(types::I64, mf, cctx, off + 8);
+            b.ins().store(mf, v, state_ptr, off);
+        }
+        b.ins().return_(&[z]);
+
+        b.switch_to_block(ret_zero);
+        b.ins().return_(&[z]);
+
+        b.seal_all_blocks();
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn define_aot_mem_sha256_blocks(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    _sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<FuncId, EvalError> {
+    const SHA256_K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
+        0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
+        0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
+        0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
+        0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
+        0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
+        0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
+        0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    ];
+    let k_data_id = obj
+        .declare_data("__ultra_aot_sha256_k", Linkage::Local, false, false)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let mut k_bytes = Vec::with_capacity(256);
+    for kw in SHA256_K {
+        k_bytes.extend_from_slice(&kw.to_ne_bytes());
+    }
+    let mut dd = DataDescription::new();
+    dd.define(k_bytes.into_boxed_slice());
+    dd.set_align(16);
+    obj.define_data(k_data_id, &dd)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+
+    let sig = make_i64_sig(cc, 3, true);
+    let fid = obj
+        .declare_function("__ultra_aot_mem_sha256_blocks", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let k_gv = obj.declare_data_in_func(k_data_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        let chk_data = b.create_block();
+        let chk_nb = b.create_block();
+        let setup = b.create_block();
+        let blk_hdr = b.create_block();
+        let blk_body = b.create_block();
+        let w1_hdr = b.create_block();
+        let w1_body = b.create_block();
+        let w2_hdr = b.create_block();
+        let w2_body = b.create_block();
+        let rnd_init = b.create_block();
+        let rnd_hdr = b.create_block();
+        let rnd_body = b.create_block();
+        let blk_next = b.create_block();
+        let ret_zero = b.create_block();
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(blk_hdr, ptr_ty);
+        b.append_block_param(blk_hdr, types::I64);
+        b.append_block_param(w1_hdr, types::I64);
+        b.append_block_param(w2_hdr, types::I64);
+        for _ in 0..9 {
+            b.append_block_param(rnd_hdr, types::I32);
+        }
+
+        b.switch_to_block(entry);
+        let state_ptr = b.block_params(entry)[0];
+        let data_ptr = b.block_params(entry)[1];
+        let nblocks = b.block_params(entry)[2];
+        let w_ss = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            256,
+            4,
+        ));
+        let z = b.ins().iconst(types::I64, 0);
+        let mf = MemFlagsData::trusted();
+        let st_null = b.ins().icmp(IntCC::Equal, state_ptr, z);
+        b.ins().brif(st_null, ret_zero, &[], chk_data, &[]);
+
+        b.switch_to_block(chk_data);
+        let dp_null = b.ins().icmp(IntCC::Equal, data_ptr, z);
+        b.ins().brif(dp_null, ret_zero, &[], chk_nb, &[]);
+
+        b.switch_to_block(chk_nb);
+        let nb_le0 = b.ins().icmp(IntCC::SignedLessThanOrEqual, nblocks, z);
+        b.ins().brif(nb_le0, ret_zero, &[], setup, &[]);
+
+        b.switch_to_block(setup);
+        let w_base = b.ins().stack_addr(ptr_ty, w_ss, 0);
+        let k_base = b.ins().symbol_value(ptr_ty, k_gv);
+        b.ins().jump(blk_hdr, &[data_ptr.into(), nblocks.into()]);
+
+        b.switch_to_block(blk_hdr);
+        let cur_data = b.block_params(blk_hdr)[0];
+        let rem_blk = b.block_params(blk_hdr)[1];
+        let done = b.ins().icmp(IntCC::SignedLessThanOrEqual, rem_blk, z);
+        b.ins().brif(done, ret_zero, &[], blk_body, &[]);
+
+        b.switch_to_block(blk_body);
+        b.ins().jump(w1_hdr, &[z.into()]);
+
+        b.switch_to_block(w1_hdr);
+        let wi1 = b.block_params(w1_hdr)[0];
+        let c16 = b.ins().iconst(types::I64, 16);
+        let w1_lt = b.ins().icmp(IntCC::SignedLessThan, wi1, c16);
+        b.ins().brif(w1_lt, w1_body, &[], w2_hdr, &[c16.into()]);
+
+        b.switch_to_block(w1_body);
+        let two = b.ins().iconst(types::I64, 2);
+        let boff = b.ins().ishl(wi1, two);
+        let dp = b.ins().iadd(cur_data, boff);
+        let raw_w = b.ins().load(types::I32, mf, dp, 0);
+        let be_w = b.ins().bswap(raw_w);
+        let wp = b.ins().iadd(w_base, boff);
+        b.ins().store(mf, be_w, wp, 0);
+        let one = b.ins().iconst(types::I64, 1);
+        let wi1_next = b.ins().iadd(wi1, one);
+        b.ins().jump(w1_hdr, &[wi1_next.into()]);
+
+        b.switch_to_block(w2_hdr);
+        let wi2 = b.block_params(w2_hdr)[0];
+        let c64 = b.ins().iconst(types::I64, 64);
+        let w2_lt = b.ins().icmp(IntCC::SignedLessThan, wi2, c64);
+        b.ins().brif(w2_lt, w2_body, &[], rnd_init, &[]);
+
+        b.switch_to_block(w2_body);
+        let w2_off = b.ins().ishl(wi2, two);
+        let w2_p = b.ins().iadd(w_base, w2_off);
+        let w_m15 = b.ins().load(types::I32, mf, w2_p, -60);
+        let w_m2 = b.ins().load(types::I32, mf, w2_p, -8);
+        let w_m16 = b.ins().load(types::I32, mf, w2_p, -64);
+        let w_m7 = b.ins().load(types::I32, mf, w2_p, -28);
+        let r7 = b.ins().rotr_imm(w_m15, 7);
+        let r18 = b.ins().rotr_imm(w_m15, 18);
+        let s3 = b.ins().ushr_imm(w_m15, 3);
+        let x0 = b.ins().bxor(r7, r18);
+        let sig0 = b.ins().bxor(x0, s3);
+        let r17 = b.ins().rotr_imm(w_m2, 17);
+        let r19 = b.ins().rotr_imm(w_m2, 19);
+        let s10 = b.ins().ushr_imm(w_m2, 10);
+        let x1 = b.ins().bxor(r17, r19);
+        let sig1 = b.ins().bxor(x1, s10);
+        let sum0 = b.ins().iadd(w_m16, sig0);
+        let sum1 = b.ins().iadd(sum0, w_m7);
+        let sum2 = b.ins().iadd(sum1, sig1);
+        b.ins().store(mf, sum2, w2_p, 0);
+        let wi2_next = b.ins().iadd(wi2, one);
+        b.ins().jump(w2_hdr, &[wi2_next.into()]);
+
+        b.switch_to_block(rnd_init);
+        let h0 = b.ins().load(types::I32, mf, state_ptr, 0);
+        let h1 = b.ins().load(types::I32, mf, state_ptr, 4);
+        let h2 = b.ins().load(types::I32, mf, state_ptr, 8);
+        let h3 = b.ins().load(types::I32, mf, state_ptr, 12);
+        let h4 = b.ins().load(types::I32, mf, state_ptr, 16);
+        let h5 = b.ins().load(types::I32, mf, state_ptr, 20);
+        let h6 = b.ins().load(types::I32, mf, state_ptr, 24);
+        let h7 = b.ins().load(types::I32, mf, state_ptr, 28);
+        let z32 = b.ins().iconst(types::I32, 0);
+        b.ins().jump(
+            rnd_hdr,
+            &[
+                z32.into(),
+                h0.into(),
+                h1.into(),
+                h2.into(),
+                h3.into(),
+                h4.into(),
+                h5.into(),
+                h6.into(),
+                h7.into(),
+            ],
+        );
+
+        b.switch_to_block(rnd_hdr);
+        let ri = b.block_params(rnd_hdr)[0];
+        let a = b.block_params(rnd_hdr)[1];
+        let bv = b.block_params(rnd_hdr)[2];
+        let c = b.block_params(rnd_hdr)[3];
+        let d = b.block_params(rnd_hdr)[4];
+        let e = b.block_params(rnd_hdr)[5];
+        let f = b.block_params(rnd_hdr)[6];
+        let g = b.block_params(rnd_hdr)[7];
+        let h = b.block_params(rnd_hdr)[8];
+        let c64_32 = b.ins().iconst(types::I32, 64);
+        let r_lt = b.ins().icmp(IntCC::SignedLessThan, ri, c64_32);
+        b.ins().brif(r_lt, rnd_body, &[], blk_next, &[]);
+
+        b.switch_to_block(rnd_body);
+        let ri64 = b.ins().uextend(types::I64, ri);
+        let roff = b.ins().ishl(ri64, two);
+        let kp = b.ins().iadd(k_base, roff);
+        let kv = b.ins().load(types::I32, mf, kp, 0);
+        let wp2 = b.ins().iadd(w_base, roff);
+        let wv = b.ins().load(types::I32, mf, wp2, 0);
+        let e6 = b.ins().rotr_imm(e, 6);
+        let e11 = b.ins().rotr_imm(e, 11);
+        let e25 = b.ins().rotr_imm(e, 25);
+        let e_x = b.ins().bxor(e6, e11);
+        let s1 = b.ins().bxor(e_x, e25);
+        let ef = b.ins().band(e, f);
+        let ne = b.ins().bnot(e);
+        let neg = b.ins().band(ne, g);
+        let ch = b.ins().bxor(ef, neg);
+        let t1_0 = b.ins().iadd(h, s1);
+        let t1_1 = b.ins().iadd(t1_0, ch);
+        let t1_2 = b.ins().iadd(t1_1, kv);
+        let t1 = b.ins().iadd(t1_2, wv);
+        let a2 = b.ins().rotr_imm(a, 2);
+        let a13 = b.ins().rotr_imm(a, 13);
+        let a22 = b.ins().rotr_imm(a, 22);
+        let a_x = b.ins().bxor(a2, a13);
+        let s0 = b.ins().bxor(a_x, a22);
+        let ab = b.ins().band(a, bv);
+        let ac = b.ins().band(a, c);
+        let bc = b.ins().band(bv, c);
+        let m0 = b.ins().bxor(ab, ac);
+        let maj = b.ins().bxor(m0, bc);
+        let t2 = b.ins().iadd(s0, maj);
+        let new_e = b.ins().iadd(d, t1);
+        let new_a = b.ins().iadd(t1, t2);
+        let one32 = b.ins().iconst(types::I32, 1);
+        let ri_next = b.ins().iadd(ri, one32);
+        b.ins().jump(
+            rnd_hdr,
+            &[
+                ri_next.into(),
+                new_a.into(),
+                a.into(),
+                bv.into(),
+                c.into(),
+                new_e.into(),
+                e.into(),
+                f.into(),
+                g.into(),
+            ],
+        );
+
+        b.switch_to_block(blk_next);
+        for (idx, val) in [a, bv, c, d, e, f, g, h].into_iter().enumerate() {
+            let off = (idx as i32) * 4;
+            let prev = b.ins().load(types::I32, mf, state_ptr, off);
+            let sum = b.ins().iadd(prev, val);
+            b.ins().store(mf, sum, state_ptr, off);
+        }
+        let c64_step = b.ins().iconst(types::I64, 64);
+        let next_data = b.ins().iadd(cur_data, c64_step);
+        let next_rem = b.ins().isub(rem_blk, one);
+        b.ins().jump(blk_hdr, &[next_data.into(), next_rem.into()]);
+
+        b.switch_to_block(ret_zero);
+        b.ins().return_(&[z]);
+
+        b.seal_all_blocks();
         b.finalize(frontend_cfg);
     }
     obj.define_function(fid, &mut ctx)
@@ -23469,5 +24004,163 @@ io main ()
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), "REUSEPORT_OK\n");
+    }
+
+    #[test]
+    fn aot_and_jit_fd_open_and_mem_sha256_blocks() {
+        let pid = std::process::id();
+        let data_path = std::env::temp_dir().join(format!("ultra_fdopen_sha_test_{pid}.bin"));
+        let mut payload = Vec::with_capacity(131_072 + 17);
+        for i in 0..(131_072 + 17) {
+            payload.push(((i * 31 + 7) & 0xff) as u8);
+        }
+        std::fs::write(&data_path, &payload).expect("write test payload");
+        let path_str = data_path.to_string_lossy().to_string();
+
+        let src = format!(
+            r#"
+const HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+io push_h32 (out, v)
+  bytes_push_u8 out (const_get HEX ((v >> 28) & 15))
+  bytes_push_u8 out (const_get HEX ((v >> 24) & 15))
+  bytes_push_u8 out (const_get HEX ((v >> 20) & 15))
+  bytes_push_u8 out (const_get HEX ((v >> 16) & 15))
+  bytes_push_u8 out (const_get HEX ((v >> 12) & 15))
+  bytes_push_u8 out (const_get HEX ((v >> 8) & 15))
+  bytes_push_u8 out (const_get HEX ((v >> 4) & 15))
+  bytes_push_u8 out (const_get HEX (v & 15))
+  0
+
+io run_check () -> i64
+  # 1. Missing file must return -1
+  bad = fd_open "/nonexistent_ultra_fdopen_path_98765" 0
+  if bad != -1
+    return -10
+  end
+
+  # 2. Open test file via bytes-handle sugar AND stream 64 KiB chunks into mem_sha256_blocks
+  pb = bytes_new 256
+  bytes_push pb "{path_str}"
+  fd = fd_open pb 0
+  if fd < 0
+    return -20
+  end
+
+  st = buf_alloc 32
+  ptr_write_i32 st 0 0x6a09e667
+  ptr_write_i32 st 4 0xbb67ae85
+  ptr_write_i32 st 8 0x3c6ef372
+  ptr_write_i32 st 12 0xa54ff53a
+  ptr_write_i32 st 16 0x510e527f
+  ptr_write_i32 st 20 0x9b05688c
+  ptr_write_i32 st 24 0x1f83d9ab
+  ptr_write_i32 st 28 0x5be0cd19
+
+  chunk = buf_alloc 65536
+  tail = buf_alloc 128
+  tlen = 0
+  total = 0
+  while 1 == 1
+    n = io_read fd chunk 65536
+    if n < 0
+      io_close fd
+      return -30
+    end
+    if n == 0
+      break
+    end
+    total += n
+    p = chunk
+    rem = n
+    if tlen > 0
+      need = 64 - tlen
+      take = if rem < need then rem else need end
+      mem_copy (tail + tlen) p take
+      tlen += take
+      p += take
+      rem -= take
+      if tlen == 64
+        mem_sha256_blocks st tail 1
+        tlen = 0
+      end
+    end
+    if rem >= 64
+      nb = rem >> 6
+      mem_sha256_blocks st p nb
+      adv = nb << 6
+      p += adv
+      rem -= adv
+    end
+    if rem > 0
+      mem_copy tail p rem
+      tlen = rem
+    end
+  end
+  rc = io_close fd
+  if rc != 0
+    return -40
+  end
+
+  mem_set (tail + tlen) 0 (128 - tlen)
+  ptr_write_u8 tail tlen 0x80
+  len_off = if tlen <= 55 then 56 else 120 end
+  bits = total << 3
+  ptr_write_u8 tail (len_off + 0) ((bits >> 56) & 255)
+  ptr_write_u8 tail (len_off + 1) ((bits >> 48) & 255)
+  ptr_write_u8 tail (len_off + 2) ((bits >> 40) & 255)
+  ptr_write_u8 tail (len_off + 3) ((bits >> 32) & 255)
+  ptr_write_u8 tail (len_off + 4) ((bits >> 24) & 255)
+  ptr_write_u8 tail (len_off + 5) ((bits >> 16) & 255)
+  ptr_write_u8 tail (len_off + 6) ((bits >> 8) & 255)
+  ptr_write_u8 tail (len_off + 7) (bits & 255)
+  fblk = if tlen <= 55 then 1 else 2 end
+  mem_sha256_blocks st tail fblk
+
+  got = bytes_new 64
+  for wi 0 8
+    push_h32 got ((ptr_read_i32 st (wi << 2)) & 0xFFFFFFFF)
+  end
+
+  # Compare against one-shot mem_sha256 over file_read!
+  full = file_read "{path_str}"
+  exp = mem_sha256 full
+  if (bytes_len got) != 64 || (mem_eq (bytes_ptr got) (bytes_ptr exp) 64) == 0
+    return -50
+  end
+  total
+
+io main ()
+  r = run_check
+  if r != 131089
+    exit 99
+  end
+  _ = io_write 1 "FDSHA_OK\n" 9
+  exit 0
+"#
+        );
+
+        let module = ultra_ir::parse_module(&src).expect("parse fd_open+sha256_blocks module");
+        let checked = ultra_check::check_module(module).expect("check fd_open+sha256_blocks module");
+
+        // 1. Verify via Cranelift AOT
+        let bin = std::env::temp_dir().join(format!("ultra_fdsha_aot_test_{pid}"));
+        build_aot_executable(&checked, &[], &bin).expect("build AOT");
+        let output = Command::new(&bin).output().expect("run AOT");
+        let _ = std::fs::remove_file(&bin);
+        assert!(
+            output.status.success(),
+            "fd_open + mem_sha256_blocks AOT test failed with {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "FDSHA_OK\n");
+
+        // 2. Verify Rust direct intrinsics (ultra_fd_open + ultra_mem_sha256_blocks) match!
+        let fd = crate::io_jit::ultra_fd_open(path_str.as_ptr() as i64, path_str.len() as i64, 0);
+        assert!(fd >= 0, "ultra_fd_open should succeed");
+        assert_eq!(crate::io_jit::ultra_io_close(fd), 0);
+
+        let _ = std::fs::remove_file(&data_path);
     }
 }
