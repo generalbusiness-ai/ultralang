@@ -1898,6 +1898,20 @@ fn define_aot_net_poll_wait(
     Ok(fid)
 }
 
+fn aot_helper_codegen_error(
+    name: &str,
+    func: &cranelift_codegen::ir::Function,
+    error: cranelift_module::ModuleError,
+) -> EvalError {
+    let detail = match error {
+        cranelift_module::ModuleError::Compilation(error) => {
+            cranelift_codegen::print_errors::pretty_error(func, error)
+        }
+        error => error.to_string(),
+    };
+    EvalError::Jit(format!("{name}: {detail}"))
+}
+
 fn define_aot_fd_open(
     obj: &mut ObjectModule,
     builder_ctx: &mut FunctionBuilderContext,
@@ -2032,7 +2046,7 @@ fn define_aot_fd_open(
         b.finalize(frontend_cfg);
     }
     obj.define_function(fid, &mut ctx)
-        .map_err(|e| EvalError::Jit(e.to_string()))?;
+        .map_err(|e| aot_helper_codegen_error("__ultra_aot_fd_open", &ctx.func, e))?;
     obj.clear_context(&mut ctx);
     Ok(fid)
 }
@@ -2147,7 +2161,7 @@ fn define_aot_mem_sha256_blocks(
         b.finalize(frontend_cfg);
     }
     obj.define_function(fid, &mut ctx)
-        .map_err(|e| EvalError::Jit(e.to_string()))?;
+        .map_err(|e| aot_helper_codegen_error("__ultra_aot_mem_sha256_blocks", &ctx.func, e))?;
     obj.clear_context(&mut ctx);
     Ok(fid)
 }
@@ -2246,6 +2260,9 @@ fn define_aot_mem_sha256_blocks(
         b.switch_to_block(setup);
         let w_base = b.ins().stack_addr(ptr_ty, w_ss, 0);
         let k_base = b.ins().symbol_value(ptr_ty, k_gv);
+        // Constants shared by successive loops must dominate every loop and its exit.
+        let one = b.ins().iconst(types::I64, 1);
+        let two = b.ins().iconst(types::I64, 2);
         b.ins().jump(blk_hdr, &[data_ptr.into(), nblocks.into()]);
 
         b.switch_to_block(blk_hdr);
@@ -2264,14 +2281,12 @@ fn define_aot_mem_sha256_blocks(
         b.ins().brif(w1_lt, w1_body, &[], w2_hdr, &[c16.into()]);
 
         b.switch_to_block(w1_body);
-        let two = b.ins().iconst(types::I64, 2);
         let boff = b.ins().ishl(wi1, two);
         let dp = b.ins().iadd(cur_data, boff);
         let raw_w = b.ins().load(types::I32, mf, dp, 0);
         let be_w = b.ins().bswap(raw_w);
         let wp = b.ins().iadd(w_base, boff);
         b.ins().store(mf, be_w, wp, 0);
-        let one = b.ins().iconst(types::I64, 1);
         let wi1_next = b.ins().iadd(wi1, one);
         b.ins().jump(w1_hdr, &[wi1_next.into()]);
 
@@ -2413,7 +2428,7 @@ fn define_aot_mem_sha256_blocks(
         b.finalize(frontend_cfg);
     }
     obj.define_function(fid, &mut ctx)
-        .map_err(|e| EvalError::Jit(e.to_string()))?;
+        .map_err(|e| aot_helper_codegen_error("__ultra_aot_mem_sha256_blocks", &ctx.func, e))?;
     obj.clear_context(&mut ctx);
     Ok(fid)
 }
@@ -24004,6 +24019,28 @@ io main ()
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), "REUSEPORT_OK\n");
+    }
+
+    #[test]
+    fn aot_fd_open_helper_verifies() {
+        let module = ultra_ir::parse_module(
+            "io main ()\n  fd = fd_open \"/nonexistent_ultra_verifier_test\" 0\n  fd\n",
+        )
+        .expect("parse fd_open helper module");
+        let checked = ultra_check::check_module(module).expect("check fd_open helper module");
+        compile_module_to_object(&checked, &[]).expect("verify fd_open helper without linking");
+    }
+
+    #[test]
+    fn aot_mem_sha256_blocks_helper_verifies() {
+        // Even a no-op call must emit a well-formed helper, including every loop exit.
+        // The streaming executable test below checks the resulting machine code as well.
+        let module = ultra_ir::parse_module("io main ()\n  mem_sha256_blocks 0 0 0\n  0\n")
+            .expect("parse mem_sha256_blocks helper module");
+        let checked =
+            ultra_check::check_module(module).expect("check mem_sha256_blocks helper module");
+        compile_module_to_object(&checked, &[])
+            .expect("verify mem_sha256_blocks helper without linking");
     }
 
     #[test]
