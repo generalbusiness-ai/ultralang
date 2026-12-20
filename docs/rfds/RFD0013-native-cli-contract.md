@@ -158,6 +158,26 @@ core provenance from ordinary library roots; a name/path whitelist is insufficie
 The existing compiler CLI's checker behavior is not silently redefined by this
 native user-CLI boundary.
 
+### Logical keys and resolved-source conflicts
+
+A logical `lib:<module>` key does not establish source identity. The historical
+loader reused its visited status across distinct local and external files with
+that key before reading the second source. A relative-first import could hide a
+violating external schema even from the new full-merged coverage guard.
+`fixtures/test_distinct_module_paths.py` preserves this reproduction on the
+reviewed post-bridge S2 artifact, separately from the earlier seed-built findings.
+
+The shared loader now binds every logical key to its first normalized resolved
+path **before** any visited-key shortcut. A different path claiming that key
+fails loading with deterministically byte-sorted conflicting paths, in either
+import order, before checker success or output creation. Equal content digests
+are not permission to omit either source: relative import environments can differ.
+Normalized aliases to the same path retain deduplication and cycle detection.
+This is conservative path-conflict rejection, not filesystem identity discovery:
+hardlink/symlink or absolute/relative aliases not unified by existing lexical
+normalization can be rejected or read independently, never silently omitted by
+a shared logical key. These compatibility limits remain cutover blockers.
+
 ### Data model and arguments
 
 `NativeCliCommand` holds a command tag, source/output/library-directory byte
