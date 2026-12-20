@@ -158,6 +158,9 @@ outside the checkout, with explicit installed library resolution.
 
 ### Explicit Stable CLI Parity Matrix
 
+The implemented Rust behavior below is read from `crates/ultra-cli/src/main.rs`
+at `2fa7e4c` (unchanged from `fc5917a`), not inferred from the agent manual.
+
 | Stable Rust command/behavior | Current selfhost equivalent or gap | Cutover gate |
 | --- | --- | --- |
 | `spec` | Implemented, different spec text | Audit grammar/builtin coverage, not just nonempty text |
@@ -165,12 +168,19 @@ outside the checkout, with explicit installed library resolution.
 | `check --against <pid\|sock>` | No live-process equivalent | Implement live patch compatibility behavior |
 | `test <paths...> --filter --aot` | One path, `--native`, additional `--dst`; filter/multipath absent | Preserve discovery/filter/error semantics; native replaces JIT only after equivalence |
 | `run` main/entry, pure-fn JSON arguments | Native main + program argv; other entry/function forms absent | Equivalent entry selection/results/errors |
-| `run --repl`, `--bench`, `--watch`, `--live` | Missing state-machine REPL/bench/live socket behavior | Implement required command contracts |
-| `build` default native, live `--from`, WASM/JS contract | Explicit `--native` supports ten targets; default uses cc; no JS/live snapshot | Native default + supported targets + live snapshot/JS parity |
+| `run --repl`, `--bench`; ordinary `run` watches its source path and uses a live socket (including `ULTRA_LIVE_SOCK`) | Missing state-machine REPL/bench/live socket behavior | Implement required command contracts |
+| Rust embedded-runtime executable `--watch <path>` / `--live <sock>` flags and environment settings | No equivalent embedded live-control path | Preserve this runtime contract separately; these are not flags parsed by `cmd_run` |
+| `build` native AOT or embedded-JIT fallback, live `--from`; current `cmd_build` has no target dispatch | Explicit `--native` supports ten targets; default uses cc; live snapshot absent | Native default + AOT/fallback behavior + live snapshot parity |
 | `inspect`, `swap`, `rollback` PID/socket, patch/replace | Implemented for persisted ULIV checkpoints, not running processes | Real live process state/swap/rollback parity |
 | `pull` live process and artifact | Artifact extraction exists; live socket form missing | Source recovery across actual stable inputs |
 | Stable installers and archives | Candidate prefix includes `ultrac` + libraries, no `ultra` | Genuine native `ultra` and stable archive/install contract tests |
 | Cargo-hosted regression/torture suites | Inline library suite exists but is not all Rust integration coverage | Migrate executable coverage without deleting meanings |
+
+The manual advertises Rust `ultra build --target wasm/js`, but this revision's
+`cmd_build` does not implement that dispatch. Preserve the discrepancy as an open
+advertised-contract decision/test requirement, not a claim of verified existing Rust
+CLI behavior. The selfhost ten-target API is implemented separately; that does not
+resolve the advertised JS contract.
 
 ### Rollout and Validation
 
@@ -198,7 +208,8 @@ around Rust. This candidate is a first vertical slice, not completion of RFD0005
   isolation proves absence of existing toolchain execution, not seed non-maliciousness.
 - **PATH-only testing:** simpler but cannot prevent absolute tool paths or inherited
   subprocess escapes; rejected as proof.
-- **Delete Rust now:** removes required live CLI/JS/checker/test behavior; rejected.
+- **Delete Rust now:** removes required live CLI/checker/test behavior; rejected.
+  The separately advertised JS contract also needs an explicit resolution.
 - **Download the final compiler:** avoids rebuilding current changes and is not bootstrap;
   rejected. Only the explicitly pinned S1 is retrieved.
 - **Reimplement bootstrap/packaging:** duplicates already-correct mechanisms; instead
