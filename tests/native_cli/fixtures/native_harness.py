@@ -1,0 +1,87 @@
+"""Native-only test launcher; trusted Python orchestrates, never compiles UltraLang."""
+import base64
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import time
+
+SEED_SHA256 = "37be1d7e670f50c19aff14db8a84f1c52182368c460ec03db644332f38d15bf4"
+SEED_RELEASE = "v0.83.0"
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class NativeHarness:
+    def __init__(self, seed, output_dir, repo):
+        self.seed = Path(seed).resolve(strict=True)
+        if sha256(self.seed) != SEED_SHA256:
+            raise ValueError("seed digest does not match the explicit v0.83.0 trust root")
+        self.repo = Path(repo).resolve(strict=True)
+        self.output = Path(output_dir).resolve()
+        self.output.mkdir(parents=True, exist_ok=False)
+        self.records = self.output / "commands.jsonl"
+        self.sandbox = Path("/usr/bin/sandbox-exec")
+        if not self.sandbox.is_file():
+            raise RuntimeError("macOS sandbox-exec is required; no PATH-only proof fallback")
+        self.provenance = {
+            "seed": str(self.seed), "seed_sha256": SEED_SHA256,
+            "seed_release": SEED_RELEASE,
+            "trust_root": "Pinned maintainer-published native seed; release manifest dirty:true. Not bootstrap from nothing or diverse compilation.",
+            "repo": str(self.repo), "environment": {"PATH": ""},
+            "sandbox": "deny all process-exec except pinned seed, test output directory, and generated native run executables",
+            "sources_sha256": self.source_digest(),
+        }
+        (self.output / "provenance.json").write_text(json.dumps(self.provenance, indent=2) + "\n")
+        denied = self.run(["/bin/sh", "-c", "exit 0"], "sandbox-denies-shell")
+        if denied.returncode == 0 or b"Operation not permitted" not in denied.stderr:
+            raise AssertionError("sandbox did not enforce executable denial")
+
+    def source_digest(self):
+        digest = hashlib.sha256()
+        for root in ("lib", "examples/ultra", "examples/ultrac", "tests/native_cli"):
+            for path in sorted((self.repo / root).rglob("*")):
+                if path.is_file() and "__pycache__" not in path.parts:
+                    digest.update(str(path.relative_to(self.repo)).encode())
+                    digest.update(b"\0")
+                    digest.update(path.read_bytes())
+        return digest.hexdigest()
+
+    def policy(self):
+        # Canonical paths matter: macOS resolves /tmp to /private/tmp before matching.
+        literal = json.dumps(str(self.seed))
+        directory = json.dumps(str(self.output))
+        return (
+            '(version 1)(allow default)(deny process-exec)'
+            f'(allow process-exec (literal {literal}) (subpath {directory}) '
+            '(regex #"^(/private)?/tmp/ultra_native_run_[0-9]+$"))'
+        )
+
+    def run(self, argv, name, timeout=90, cwd=None):
+        argv = [str(arg) for arg in argv]
+        launch = [str(self.sandbox), "-p", self.policy(), *argv]
+        started = time.time_ns()
+        result = subprocess.run(launch, cwd=cwd or self.repo, env={"PATH": ""},
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        record = {
+            "name": name, "argv": argv, "launcher": launch, "cwd": str(cwd or self.repo),
+            "started_ns": started, "finished_ns": time.time_ns(), "returncode": result.returncode,
+            "stdout_base64": base64.b64encode(result.stdout).decode(),
+            "stderr_base64": base64.b64encode(result.stderr).decode(),
+            "stdout": result.stdout.decode("utf-8", errors="backslashreplace"),
+            "stderr": result.stderr.decode("utf-8", errors="backslashreplace"),
+        }
+        with self.records.open("a") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return result
+
+    def build(self, source, output, name, compiler=None):
+        result = self.run([compiler or self.seed, "build", "--native", "--target", "macos-arm64",
+                           source, "--lib-dir", self.repo / "lib", "-o", output], name)
+        if result.returncode != 0:
+            raise AssertionError(f"{name}: {result.returncode}: {result.stderr!r}")
+        if Path(output).read_bytes()[:4] != b"\xcf\xfa\xed\xfe":
+            raise AssertionError(f"{name}: not a Mach-O artifact")
+        return Path(output)
