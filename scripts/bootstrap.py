@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""Offline native bootstrap candidate. Python + macOS sandbox-exec, never Cargo/cc.
+
+Fetch is deliberately a separate script. This is NOT the stable ultra CLI/release.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST = ROOT / "bootstrap/seed.json"
+ABSENT_CAPABILITIES = ("/usr/bin/lipo", "/usr/bin/xcrun", "/usr/bin/codesign", "/usr/bin/arch")
+FORBIDDEN = ("/usr/bin/cc", "/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/c++", "/usr/bin/ld",
+             "/usr/bin/as", "/usr/bin/ar", "/usr/bin/codesign", "/usr/bin/xcrun",
+             "/opt/homebrew/bin/cargo", "/opt/homebrew/bin/rustc")
+
+
+def release_helpers():
+    spec = importlib.util.spec_from_file_location("release_helpers", ROOT / "scripts/build-release-artifacts.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def host_target() -> str:
+    names = {("Darwin", "arm64"): "macos-arm64", ("Linux", "aarch64"): "linux-arm64",
+             ("Linux", "x86_64"): "linux-x86_64"}
+    try:
+        return names[(platform.system(), platform.machine())]
+    except KeyError:
+        raise RuntimeError(f"unsupported seed host: {platform.system()}/{platform.machine()}") from None
+
+
+@dataclass(frozen=True)
+class Seed:
+    target: str
+    filename: str
+    url: str
+    sha256: str
+    size_bytes: int
+
+
+def read_seed(manifest: Path, target: str) -> Seed:
+    raw = json.loads(manifest.read_text())
+    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+        raise RuntimeError("invalid seed manifest schema")
+    revision = raw.get("source_revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError("invalid seed source revision")
+    version = raw.get("release")
+    if not isinstance(version, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise RuntimeError("seed release must be an explicit version, not latest")
+    entries = raw.get("artifacts", [])
+    if not isinstance(entries, list) or any(not isinstance(a, dict) for a in entries):
+        raise RuntimeError("invalid seed artifact list")
+    targets = [a.get("target") for a in entries]
+    if any(not isinstance(value, str) for value in targets):
+        raise RuntimeError("invalid seed target name")
+    if len(set(targets)) != len(targets):
+        raise RuntimeError("duplicate seed target")
+    matches = [a for a in entries if a.get("target") == target]
+    if len(matches) != 1:
+        raise RuntimeError(f"unsupported seed target: {target}")
+    item = matches[0]
+    if set(item) != {"target", "filename", "url", "sha256", "size_bytes"}:
+        raise RuntimeError("invalid seed artifact fields")
+    name = item.get("filename")
+    sha256 = item.get("sha256")
+    if not isinstance(name, str) or not isinstance(sha256, str):
+        raise RuntimeError("invalid seed filename/checksum types")
+    expected_url = f"https://github.com/leostera/ultralang/releases/download/{version}/{name}"
+    if (not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name in (".", "..")
+            or item.get("url") != expected_url
+            or not re.fullmatch(r"[0-9a-f]{64}", item.get("sha256", ""))
+            or type(item.get("size_bytes")) is not int or item["size_bytes"] <= 0):
+        raise RuntimeError("invalid pinned seed artifact")
+    return Seed(**item)
+
+
+def verify_seed(path: Path, seed: Seed) -> Path:
+    if not path.is_file():
+        raise RuntimeError(f"seed missing: {path}; run scripts/fetch-ultrac-seed.py separately")
+    if path.stat().st_size != seed.size_bytes or digest(path) != seed.sha256:
+        raise RuntimeError(f"seed integrity mismatch: {path}")
+    if not os.access(path, os.X_OK):
+        raise RuntimeError(f"seed is not executable: {path}")
+    return path.resolve()
+
+
+class CommandFailure(RuntimeError):
+    def __init__(self, argv, label, result):
+        self.returncode = result.returncode if result.returncode >= 0 else 128 - result.returncode
+        super().__init__(f"sandbox command failed ({label}, exit {result.returncode}): {argv!r}\n"
+                         + result.stderr.decode("utf-8", "replace"))
+
+
+class Sandbox:
+    """Every compiler and descendant inherits deny-by-default exec + no networking."""
+    def __init__(self, policy: Path):
+        if platform.system() != "Darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+            raise RuntimeError("bootstrap proof requires macOS sandbox-exec; no PATH-only fallback")
+        self.policy = policy.resolve()
+        self.calls = []
+
+    def run(self, argv, *, cwd=None, env=None, label=""):
+        argv = [str(a) for a in argv]
+        start = time.monotonic()
+        result = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(self.policy), *argv],
+                                cwd=cwd, env={"PATH": "", "_": argv[0]}, capture_output=True, timeout=180)
+        self.calls.append({"argv": argv, "label": label, "profile": "mandatory-no-toolchain",
+                           "environment": {"PATH": "", "_": argv[0]}, "returncode": result.returncode,
+                           "stdout": result.stdout.decode("utf-8", "replace"),
+                           "stderr": result.stderr.decode("utf-8", "replace")})
+        if result.returncode:
+            raise CommandFailure(argv, label, result)
+        return result, time.monotonic() - start
+
+
+def write_policy(path: Path, seed: Path, output: Path, stages: Path) -> None:
+    # JSON string encoding is also a valid quoted Seatbelt string; never shell-evaluate paths.
+    # macOS /bin/sh dispatches to /bin/bash via exec; both are needed for proc_exec.
+    literals = [seed.resolve(), Path("/bin/sh").resolve(), Path("/bin/bash").resolve(),
+                Path("/usr/bin/file").resolve()]
+    rules = [f"(literal {json.dumps(str(p))})" for p in literals]
+    rules += [f"(subpath {json.dumps(str(p.resolve()))})" for p in (output, stages)]
+    # ultrac currently chooses these names internally, not via TMPDIR. Narrowly allow
+    # its generated test/run executables, not arbitrary /tmp binaries or toolchains.
+    rules.append('(regex #"^(/private)?/tmp/ultrac_(test|run)_[0-9]+$")')
+    # Model a host without Apple developer-tool capabilities, consistently across
+    # compilation/tests/programs. Existing optional oracle branches see absence;
+    # they are explicitly reported as unexercised, never claimed as oracle coverage.
+    unavailable = ' '.join(f'(literal {json.dumps(p)})' for p in ABSENT_CAPABILITIES)
+    path.write_text('(version 1)\n(allow default)\n(deny network*)\n(deny process-exec)\n'
+                    + '(allow process-exec ' + ' '.join(rules) + ')\n'
+                    + '(deny file-read-metadata ' + unavailable + ')\n')
+
+
+def prove_isolation(sandbox: Sandbox) -> dict:
+    # Shell is intentionally allowed for proc_exec; denial MUST survive that child.
+    probes = list(FORBIDDEN) + list(ABSENT_CAPABILITIES)
+    for directory in (Path.home() / ".cargo/bin", Path.home() / ".rustup/toolchains"):
+        if directory.is_dir():
+            probes.extend(str(p) for p in directory.rglob("*") if p.name in ("cargo", "rustc", "rust-lld") and p.is_file())
+    checked = []
+    for program in sorted(set(probes)):
+        if not Path(program).is_file():
+            continue
+        result, _ = sandbox.run(["/bin/sh", "-c", '"$1" --version >/dev/null 2>&1; r=$?; [ "$r" = 126 ] || [ "$r" = 127 ]',
+                                 "probe", program], label="deny-absolute-tool")
+        checked.append(program)
+    if not checked:
+        raise RuntimeError("no installed absolute-path toolchain denial probe was exercised")
+    for capability in ABSENT_CAPABILITIES:
+        sandbox.run(["/bin/sh", "-c", 'if [ -e "$1" ]; then exit 1; fi', "probe", capability],
+                    label="deny-capability-metadata")
+    # Python itself is NOT allowed inside the compiler sandbox. Probe network with
+    # a dedicated deny-network profile that permits only this trusted interpreter.
+    network_policy = sandbox.policy.with_name("network-probe.sb")
+    network_policy.write_text(sandbox.policy.read_text() +
+                              f'\n(allow process-exec (subpath {json.dumps(str(Path(sys.executable).resolve().parent.parent))}))\n')
+    network = Sandbox(network_policy)
+    network.run([str(Path(sys.executable).resolve()), "-c",
+                 "import socket,sys\ntry:\n s=socket.socket(); s.connect(('127.0.0.1',9))\n"
+                 "except PermissionError: sys.exit(0)\nexcept OSError: sys.exit(2)\nsys.exit(3)"], label="deny-network")
+    return {"backend": "macOS Seatbelt", "absolute_tools_denied": checked, "network_denied": True,
+            "allowed_external_inspectors": ["/usr/bin/file"],
+            "unavailable_capabilities": list(ABSENT_CAPABILITIES),
+            "unexercised_optional_oracles": ["fat_macho lipo/file interoperability branch",
+                                            "Rosetta execution and external codesign verification"]}
+
+
+def install_archive(archive: Path, expected_sha: str, prefix: Path) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or digest(archive) != expected_sha:
+        raise RuntimeError("candidate archive integrity mismatch")
+    if prefix.exists():
+        raise RuntimeError(f"candidate prefix must not exist: {prefix}")
+    with tarfile.open(archive, "r:gz") as tf:
+        members = tf.getmembers()
+        for item in members:
+            parts = Path(item.name).parts
+            if (not item.isfile() or Path(item.name).is_absolute() or ".." in parts
+                    or len(parts) < 2 or parts[0] != "ultralang-candidate"
+                    or "/".join(parts) != item.name):
+                raise RuntimeError(f"unsafe candidate archive member: {item.name}")
+        names = [m.name for m in members]
+        if len(set(names)) != len(names) or "ultralang-candidate/bin/ultrac" not in names:
+            raise RuntimeError("invalid candidate archive contents")
+        prefix.mkdir(parents=True)
+        for item in members:
+            destination = prefix.joinpath(*Path(item.name).parts[1:])
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(tf.extractfile(item).read())
+            destination.chmod(0o755 if item.name.endswith("/bin/ultrac") else 0o644)
+    return prefix / "bin/ultrac"
+
+
+def validate_targets(directory: Path) -> list[dict]:
+    # Structural checks are NOT native execution evidence for foreign targets.
+    names = {
+        "ultrac-macos-arm64": ("macho", 0x0100000C),
+        "ultrac-macos-x86_64": ("macho", 0x01000007),
+        "ultrac-macos-universal": ("fat", 2),
+        "ultrac-linux-arm64": ("elf", 183),
+        "ultrac-linux-x86_64": ("elf", 62),
+        "ultrac-linux-riscv64": ("elf", 243),
+        "ultrac-windows-x86_64.exe": ("pe", 0x8664),
+        "ultrac-windows-arm64.exe": ("pe", 0xAA64),
+        "ultrac.wasm": ("wasm", 0), "ultrac.wasi.wasm": ("wasi", 0),
+    }
+    if {p.name for p in directory.iterdir()} != set(names):
+        raise RuntimeError("--target all inventory mismatch")
+    artifacts = []
+    for name, (kind, machine) in names.items():
+        path = directory / name
+        data = path.read_bytes()
+        valid = False
+        if kind == "macho":
+            valid = data[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(data[4:8], "little") == machine
+        elif kind == "fat":
+            valid = data[:4] == b"\xca\xfe\xba\xbe" and int.from_bytes(data[4:8], "big") == machine
+        elif kind == "elf":
+            valid = data[:6] == b"\x7fELF\x02\x01" and int.from_bytes(data[18:20], "little") == machine
+        elif kind == "pe":
+            offset = int.from_bytes(data[60:64], "little")
+            valid = (data[:2] == b"MZ" and data[offset:offset+4] == b"PE\x00\x00"
+                     and int.from_bytes(data[offset+4:offset+6], "little") == machine
+                     and data[offset+24:offset+26] == b"\x0b\x02")
+        elif kind in ("wasm", "wasi"):
+            valid = data[:8] == b"\x00asm\x01\x00\x00\x00"
+            if kind == "wasi":
+                valid = valid and b"wasi_snapshot_preview1" in data
+        if not valid:
+            raise RuntimeError(f"invalid {kind} header: {name}")
+        artifacts.append({"filename": name, "sha256": digest(path), "size_bytes": len(data),
+                          "validation": "container-header", "execution_verified": name == "ultrac-macos-arm64"})
+    return artifacts
+
+
+def check_fixture(sandbox: Sandbox, compiler: Path, fixture: Path, lib: Path, output: Path, cwd: Path):
+    common = [str(fixture), "--lib-dir", str(lib)]
+    proc, _ = sandbox.run([compiler, "check", *common], cwd=cwd, label="formal-check")
+    if not re.search(rb"states:[0-9]+ exhaustive:true", proc.stdout):
+        raise RuntimeError("fixture checker did not report exhaustive:true")
+    proc, _ = sandbox.run([compiler, "test", "--native", *common], cwd=cwd, label="native-test")
+    # std/math contributes its four inline tests, plus the fixture's own test.
+    if b"5/5 tests passed" not in proc.stdout:
+        raise RuntimeError("fixture/imported inline tests missing/failed")
+    sandbox.run([compiler, "build", "--native", *common, "-o", output], cwd=cwd, label="compile")
+    proc, _ = sandbox.run([output], cwd=cwd, label="execute")
+    if proc.stdout != b"bootstrap OK\n":
+        raise RuntimeError(f"compiled fixture output mismatch: {proc.stdout!r}")
+    proc, _ = sandbox.run([compiler, "run", "--native", *common], cwd=cwd, label="run-cli")
+    if proc.stdout != b"bootstrap OK\n":
+        raise RuntimeError(f"run --native output mismatch: {proc.stdout!r}")
+
+
+FIXTURE = '''use std/math
+state Bootstrap
+reg n 0..2 0
+inv bounded reg_bound n <= 2
+tx INC ()
+guard n < 2
+n = n + 1
+io main ()
+  io_write 1 "bootstrap OK\\n"
+  return 0
+end
+test math_smoke
+  assert_eq (abs_i64 -7) 7
+end
+'''
+
+
+def check_rejections(sandbox: Sandbox, compiler: Path, source: Path, out: Path):
+    bad_model = out / "counterexample.ultra"
+    bad_model.write_text("state Broken\nreg count 0..2 0\ninv narrow reg_bound count <= 1\n"
+                         "tx INC ()\nguard count < 2\ncount = count + 1\n")
+    bad_test = out / "failing-test.ultra"
+    bad_test.write_text("test intentional_failure\n  assert_eq 1 2\nend\n")
+    for command, marker in (([compiler, "check", bad_model], b"FAIL invariant:"),
+                            ([compiler, "test", "--native", bad_test], b"assert_eq failed")):
+        try:
+            sandbox.run(command, cwd=source, label="required-negative-check-or-test")
+        except CommandFailure as error:
+            call = sandbox.calls[-1]
+            if error.returncode != 1 or marker.decode() not in call["stdout"] + call["stderr"]:
+                raise RuntimeError("negative fixture failed for an unexpected reason") from error
+        else:
+            raise RuntimeError("invalid model/failing inline test was incorrectly accepted")
+
+
+def source_inventory(source: Path) -> dict[str, str]:
+    paths = sorted(p for directory in (source / "examples/ultrac", source / "lib")
+                   for p in directory.rglob("*.ultra"))
+    if not paths:
+        raise RuntimeError("current compiler source is missing")
+    return {str(p.relative_to(source)): digest(p) for p in paths}
+
+
+def bootstrap_current(helpers, sandbox, seed: Path, source: Path, out: Path, inputs: dict):
+    """Exactly one declared cold bridge, followed by the unchanged same-version gate."""
+    stages = out / "bootstrap-stages"
+    stages.mkdir()
+    bridge = stages / "S1-current-source-old-generator"
+    seed_snapshot = stages / "S0-pinned-historical-seed"
+    shutil.copyfile(seed, seed_snapshot)
+    seed_snapshot.chmod(0o755)
+    records = {"S0": {"path": str(seed_snapshot), "sha256": digest(seed_snapshot),
+                       "size_bytes": seed_snapshot.stat().st_size, "role": "pinned historical seed"}}
+
+    def run(argv, **kwargs):
+        if source_inventory(source) != inputs:
+            raise RuntimeError("compiler source changed during bootstrap")
+        result = sandbox.run(argv, **kwargs)
+        if source_inventory(source) != inputs:
+            raise RuntimeError("compiler source changed during bootstrap")
+        label = kwargs.get("label")
+        stage_name = {"stage2-native": "S2", "stage3-native": "S3"}.get(label)
+        if stage_name:
+            emitted = Path(argv[argv.index("-o") + 1])
+            snapshot = stages / stage_name
+            shutil.copyfile(emitted, snapshot)
+            snapshot.chmod(0o755)
+            records[stage_name] = {"path": str(snapshot), "sha256": digest(snapshot),
+                                   "size_bytes": snapshot.stat().st_size, "role": "current-source current-generator"}
+        return result
+
+    run([str(seed), "build", "--native", "--target", "macos-arm64", str(source / "examples/ultrac"),
+         "--lib-dir", str(source / "lib"), "-o", str(bridge)], cwd=source, label="declared-cold-bridge")
+    bridge.chmod(0o755)
+    records["S1"] = {"path": str(bridge), "sha256": digest(bridge), "size_bytes": bridge.stat().st_size,
+                     "role": "current-source historical-generator bridge"}
+    # This is not retry-until-stable: the helper still requires S2==S3 on its FIRST comparison.
+    compiler, proof, artifacts = helpers.bootstrap_and_verify_cross_seeds(
+        ultra_bin=None, ultrac_seed_bin=bridge, ultrac_dir=source / "examples/ultrac",
+        std_dir=source / "lib", out_dir=out, include_wasm=True, runner=run)
+    proof["stage_roles"] = records
+    proof["declared_bridge_count"] = 1
+    proof["bridge_equals_current_generator"] = records["S1"]["sha256"] == records["S2"]["sha256"]
+    return compiler, proof, artifacts
+
+
+def package_candidate(helpers, compiler: Path, fixture: Path, source: Path, out: Path,
+                      target: str, source_sha256: str, targets: list[dict]) -> tuple[Path, dict]:
+    files = [(compiler, "bin/ultrac", True), (fixture, "share/smoke.ultra", False)]
+    files += [(p, str(p.relative_to(source)), False) for p in sorted((source / "lib").rglob("*.ultra"))]
+    files += [(out / "targets" / entry["filename"], f'targets/{entry["filename"]}', False) for entry in targets]
+    for name in ("README.md", "LICENSE"):
+        if (source / name).is_file():
+            files.append((source / name, name, False))
+    contents = sorted([rel for _, rel, _ in files] + ["candidate-manifest.json"])
+    contract = {"schema_version": 1, "candidate_only": True, "commands": ["ultrac"],
+                "native_flag_required_for": ["build", "run", "test"], "library_directory": "lib",
+                "compiler_sha256": digest(compiler), "source_tree_sha256": source_sha256,
+                "execution_verified_host": target, "targets": targets, "contents": contents,
+                "stable_ultra_behavior_parity": False}
+    manifest = out / "candidate-manifest.json"
+    manifest.write_text(json.dumps(contract, indent=2) + "\n")
+    files.append((manifest, manifest.name, False))
+    archive = out / f"ultralang-candidate-{target}.tar.gz"
+    helpers.make_reproducible_tar_gz(archive, "ultralang-candidate", files)
+    return archive, {"filename": archive.name, "sha256": digest(archive), "contents": contents,
+                     "commands": ["ultrac"], "not_stable_ultra_parity": True}
+
+
+def build(args) -> None:
+    target = host_target()
+    seed_pin = read_seed(args.manifest, target)
+    seed = verify_seed(args.seed, seed_pin)
+    if target != "macos-arm64":
+        raise RuntimeError("candidate proof currently supports macOS ARM64 only; other hosts not exercised")
+    source = args.source_root.resolve()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    helpers = release_helpers()
+    report = {"schema_version": 1, "candidate_only": True, "host": target,
+              "seed": seed_pin.__dict__, "seed_manifest": json.loads(args.manifest.read_text()),
+              "source": helpers.git_info(source), "gates": [], "success": False}
+    sandbox = None
+    # Keep native stage paths private and unique. Host tooling may use Python/git/sh;
+    # only compiler invocations cross the inherited kernel-enforced boundary.
+    with tempfile.TemporaryDirectory(prefix="ultra-bootstrap-") as td:
+        stages = Path(td).resolve()
+        policy = stages / "compiler.sb"
+        # Execute a verified private snapshot, not a path another fetch can replace.
+        seed_copy = stages / seed_pin.filename
+        shutil.copyfile(seed, seed_copy)
+        seed_copy.chmod(0o755)
+        seed = verify_seed(seed_copy, seed_pin)
+        write_policy(policy, seed, out, stages)
+        sandbox = Sandbox(policy)
+        try:
+            report["isolation"] = prove_isolation(sandbox)
+            report["isolation"]["policy"] = policy.read_text()
+            report["isolation"]["policy_sha256"] = digest(policy)
+            report["gates"].append("exec-and-network-denied")
+            inputs = source_inventory(source)
+            report["source_files"] = inputs
+            report["source_tree_sha256"] = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+            # Reuse the release bootstrap, not its Rust entrypoint or final compiler downloads.
+            previous_tempdir = tempfile.tempdir
+            tempfile.tempdir = str(stages)
+            try:
+                compiler, proof, artifacts = bootstrap_current(helpers, sandbox, seed, source, out, inputs)
+            finally:
+                tempfile.tempdir = previous_tempdir
+            report["bootstrap"] = proof
+            report["artifacts"] = artifacts
+            report["gates"].append("current-source-s2-equals-s3")
+            report["seed_equals_current"] = digest(seed) == digest(compiler)
+            # The runner is an executable receiving explicit argv, never a shell command string.
+            call_log = stages / "selfhost-calls.jsonl"
+            runner_env = dict(os.environ, ULTRA_BOOTSTRAP_POLICY=str(policy),
+                              ULTRA_BOOTSTRAP_CALL_LOG=str(call_log), TMPDIR=str(stages))
+            result = subprocess.run(["/bin/sh", str(ROOT / "scripts/selfhost-verify.sh"),
+                                     "--runner", str(Path(__file__).resolve()), str(compiler)],
+                                    cwd=source, env=runner_env, capture_output=True, timeout=180)
+            if call_log.is_file():
+                sandbox.calls.extend(json.loads(line) for line in call_log.read_text().splitlines())
+            report["selfhost"] = {"returncode": result.returncode,
+                                  "stdout": result.stdout.decode("utf-8", "replace"),
+                                  "stderr": result.stderr.decode("utf-8", "replace")}
+            if result.returncode or b"RESULT: PASS (8/8 gates PASS" not in result.stdout:
+                raise RuntimeError("selfhost verification failed: " + result.stdout.decode("utf-8", "replace")
+                                   + result.stderr.decode("utf-8", "replace"))
+            report["gates"].append("selfhost-8-of-8")
+            fixture = out / "smoke.ultra"
+            fixture.write_text(FIXTURE)
+            for stage in ("S1", "S2", "S3"):
+                stage_compiler = Path(proof["stage_roles"][stage]["path"])
+                check_fixture(sandbox, stage_compiler, fixture, source / "lib", out / f"smoke-{stage}", source)
+            report["gates"].append("compile-run-check-test")
+            check_rejections(sandbox, compiler, source, out)
+            report["gates"].append("counterexample-and-failing-test-rejected")
+            capsules = {}
+            checks = {}
+            for stage in ("S1", "S2", "S3"):
+                stage_compiler = Path(proof["stage_roles"][stage]["path"])
+                recovered = out / "bootstrap-stages" / f"{stage}.pulled.ultra"
+                sandbox.run([compiler, "pull", stage_compiler, "-o", recovered], cwd=source, label=f"pull-{stage}")
+                capsules[stage] = digest(recovered)
+                proc, _ = sandbox.run([stage_compiler, "check", source / "examples/ultrac",
+                                       "--lib-dir", source / "lib"], cwd=source, label=f"check-{stage}")
+                checks[stage] = proc.stdout.decode("utf-8", "replace")
+            report["stage_source_capsules"] = capsules
+            report["stage_compiler_checks"] = checks
+            if len(set(capsules.values())) != 1 or len(set(checks.values())) != 1:
+                raise RuntimeError("cold-transition compiler source capsule/check behavior differs")
+            report["gates"].append("cold-transition-source-and-behavior-parity")
+            # Existing --target all is the authoritative ten-target emission inventory.
+            all_dir = out / "targets"
+            all_dir.mkdir()
+            sandbox.run([compiler, "build", "--native", "--target", "all", source / "examples/ultrac",
+                         "--lib-dir", source / "lib", "-o", all_dir / "ultrac"], cwd=source, label="all-targets")
+            report["targets"] = validate_targets(all_dir)
+            if digest(all_dir / "ultrac-macos-arm64") != digest(compiler):
+                raise RuntimeError("all-target host output differs from rebuilt compiler")
+            report["gates"].append("ten-target-emission")
+            archive, report["archive"] = package_candidate(helpers, compiler, fixture, source, out, target,
+                                                           report["source_tree_sha256"], report["targets"])
+            installed = install_archive(archive, digest(archive), out / "installed")
+            # Test from outside the checkout; library files MUST survive installation.
+            check_fixture(sandbox, installed, out / "installed/share/smoke.ultra", out / "installed/lib",
+                          out / "installed/smoke", out / "installed")
+            report["gates"].append("local-archive-install-smoke")
+            if source_inventory(source) != inputs:
+                raise RuntimeError("compiler source changed during candidate validation")
+            report["success"] = True
+        except Exception as error:
+            report["error"] = str(error)
+            raise
+        finally:
+            report["calls"] = sandbox.calls
+            stage_dir = out / "bootstrap-stages"
+            report["retained_stage_files"] = [{"path": str(p), "sha256": digest(p), "size_bytes": p.stat().st_size}
+                                              for p in sorted(stage_dir.glob("*")) if p.is_file()]
+            report["final_source_files"] = source_inventory(source)
+            report["gate_count"] = len(report["gates"])
+            (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps({"success": True, "gates": report["gate_count"], "report": str(out / "report.json")}))
+
+
+def main():
+    # selfhost-verify.sh --runner supplies <compiler> <argv...> unchanged.
+    policy = os.environ.get("ULTRA_BOOTSTRAP_POLICY")
+    if policy is not None:
+        if len(sys.argv) < 2:
+            raise RuntimeError("runner requires compiler argv")
+        sandbox = Sandbox(Path(policy))
+        try:
+            result, _ = sandbox.run(sys.argv[1:], cwd=Path.cwd(), label="selfhost")
+        except CommandFailure as error:
+            print(str(error), file=sys.stderr)
+            return error.returncode
+        finally:
+            call_log = os.environ.get("ULTRA_BOOTSTRAP_CALL_LOG")
+            if call_log:
+                with Path(call_log).open("a") as log:
+                    for call in sandbox.calls:
+                        log.write(json.dumps(call) + "\n")
+        sys.stdout.buffer.write(result.stdout)
+        sys.stderr.buffer.write(result.stderr)
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("build", help="offline seed -> current S2/S3 -> gates -> candidate archive")
+    p.add_argument("--manifest", type=Path, default=MANIFEST)
+    p.add_argument("--seed", type=Path, required=True)
+    p.add_argument("--source-root", type=Path, default=ROOT)
+    p.add_argument("--out", type=Path, required=True, help="new output directory (must not exist)")
+    p = sub.add_parser("install", help="install LOCAL candidate archive, never download a compiler")
+    p.add_argument("--archive", type=Path, required=True)
+    p.add_argument("--sha256", required=True)
+    p.add_argument("--prefix", type=Path, required=True)
+    args = parser.parse_args()
+    if args.command == "build":
+        build(args)
+    else:
+        print(install_archive(args.archive, args.sha256, args.prefix))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(1)

@@ -1,0 +1,213 @@
+# RFD0012 - Offline Rust-Free Bootstrap Candidate
+
+- Feature Name: `rust-free-bootstrap-candidate`
+- Status: Proposed (Candidate Implementation)
+- Author: `bootstrap-cutover`
+- Start Date: `2026-12-20`
+- Extends: `RFD0005` (`zero-toolchain-bootstrap-cutover`), `RFD0008` (`any-to-any-cross-compilation`)
+
+## Summary
+
+Introduce an explicitly **candidate**, macOS ARM64 developer/release path: retrieve a
+pinned native seed once, then rebuild the **current workspace compiler** and verify,
+package, install, and use it offline with kernel-enforced executable/network restrictions.
+Reuse the existing release bootstrap and selfhost verification; do not replace stable
+`ultra`, remove Rust/Cargo/tests, or pretend subcommand names establish behavior parity.
+Rust-free means no Rust/C toolchain execution, not dependency-free or source bootstrap
+from nothing. Python 3, POSIX host utilities, and macOS Seatbelt are explicit dependencies.
+
+## Motivation
+
+`examples/ultrac` already self-hosts. Repeating its historical fixed-point demonstration
+does not remove the Rust dependency from everyday development or release packaging.
+Current stable releases still build `ultra` using Cargo and bundle both `ultra` and
+`ultrac` (`.github/workflows/release.yml`, `scripts/build-release-artifacts.py`). The
+standalone `selfhost-only` CI job supports native tests on both macOS and Linux today,
+but its optional download checksum and PATH-only isolation are not an executable-access
+boundary. The remaining work is trustworthy seed selection, current-source rebuilds,
+enforced isolation, actual CLI parity, and usable packages/installations.
+
+The website's `sites/ultra.leostera.dev/build.sh` is **already zero-cc**, including checker
+and compiler WASM with `--all`; its actual dependency gap is unpinned compiler discovery
+(including `/tmp`) and reuse of existing bundles, not a mandatory Rust WASM build.
+
+## Goals and Non-goals
+
+- Build exactly one current-source bridge S1 using historical pinned **S0**; then
+  S1 builds current-source S2 and S2 builds the identical current-source S3.
+  Require **S2 == S3** on that first comparison. Never demand S0==S1 or S1==S2;
+  compiler backend evolution can change generated code. No retry-until-stable loop.
+- Fail closed on absent/mismatched seeds, unsupported proof platforms, isolation failure,
+  checker/test failures, determinism failures, or malformed artifacts.
+- Package a functional, truthful `ultrac` candidate, including libraries needed outside
+  the source checkout, and smoke-test the installed local archive.
+- Preserve stable CLI/release/install behavior while an independent native CLI closes
+  behavioral gaps (RFD0013). No `ultra = ultrac` alias or silent command removal.
+- This slice does not prove Linux/Windows execution or full stable-CLI equivalence,
+  publish releases, modify the website, or delete the Rust implementation.
+
+## Guide-level Explanation
+
+Fetch is the only networked operation; build never downloads any compiler:
+
+```sh
+python3 scripts/fetch-ultrac-seed.py --dest /tmp/ultra-seed
+python3 scripts/bootstrap.py build --seed /tmp/ultra-seed --out /tmp/ultra-candidate
+python3 scripts/bootstrap.py install \
+  --archive /tmp/ultra-candidate/ultralang-candidate-macos-arm64.tar.gz \
+  --sha256 <archive-sha256-from-report.json> --prefix /tmp/ultra-installed
+/tmp/ultra-installed/bin/ultrac build --native app.ultra -o /tmp/app \
+  --lib-dir /tmp/ultra-installed/lib
+```
+
+The output directory and installation prefix must not already exist. Failed runs retain
+`report.json` with raw commands, outputs, exit codes, gates, input provenance, and digests;
+a failed run is never marked successful. The archive is local and explicitly candidate.
+It contains `candidate-manifest.json` (ultrac-only command/flag contract), `bin/ultrac`,
+`lib/**/*.ultra`, `share/smoke.ultra`, all ten compiler target
+outputs under `targets/`, and available README/license files. There is **no `bin/ultra`**.
+Only the macOS ARM64 compiler and its installation are execution-tested in this slice;
+foreign outputs receive container-header validation, not claims of execution parity.
+
+## Reference-level Explanation
+
+### Trust Root and Data Boundaries
+
+`bootstrap/seed.json` pins release version, artifact filename, target, HTTPS release URL,
+SHA-256, size, and source revision. Its provenance records the release manifest digest.
+The v0.83.0 release manifest reports revision
+`53fae9faa2dcff69c7b78df326841ebe537624a0` **and `dirty:true`**. Preserve that fact: the
+pin trusts maintainer-published bytes, not an assertion of a clean source build. Tags
+and GitHub assets can be administratively changed; the committed digest, not the URL
+alone, anchors identity. This is not diverse double compilation or a compiler derived
+from nothing. The native executable is an honest binary trust root.
+
+`fetch-ultrac-seed.py` validates the manifest before network effects, bounds the download,
+checks size/digest before atomic no-clobber publication, and never replaces a mismatched
+cache file. `bootstrap.py build` performs no retrieval, verifies the seed again, and
+executes a verified private snapshot. New seeds are outputs for review, not automatic
+changes to the committed trust root.
+
+### Reuse and Current-source Rebuild
+
+The driver declares exactly one cold bridge S0→S1 before calling
+`bootstrap_and_verify_cross_seeds`, which remains the single implementation of S1→S2→S3 and
+cross-seed verification. Its optional runner callable is invoked for **every** existing
+stage/cross invocation; the original default and callers remain unchanged. Inputs are
+the supplied current source tree's `examples/ultrac` and `lib`, not the seed's capsule.
+A historical seed can generate the new compiler using an old backend, while the new
+compiler generates itself using its new backend. Therefore bridge S1 and current-generated
+S2 need not be byte-identical; this is not permission for nondeterministic S2/S3 output.
+Retain and hash every bridge/current artifact, compare source inventories before and after
+every compile, and require identical recovered source capsules and compiler check results
+across S1/S2/S3. Run compile/run/check/test fixtures against all three. Preserve initial
+cross-version drift as raw data, including prior diagnostic stage labels; never silently
+reinterpret an earlier failed same-version gate as a pass. Any S2/S3 mismatch fails on the
+first attempt. Unit tests explicitly simulate cold codegen transition and corrupt/nonconvergent
+current stages; integration tests change real compiler source and compare the new artifact
+to a separately rebuilt baseline.
+
+The helper's existing inventory provides bootstrap seed outputs and compiler-library
+WASM. The rebuilt compiler's existing `--target all` emits the ten-target inventory;
+this driver does not reimplement the backends. Existing reproducible archive helpers
+package those outputs.
+
+`scripts/selfhost-verify.sh --runner <executable>` forwards explicit compiler-path/argv
+values unchanged, including execution of its emitted next-stage compiler. The default
+without `--runner` stays compatible; it is not strengthened merely by PATH stripping.
+The candidate invokes it on the freshly rebuilt S3, so its seed==next gate checks a
+current-source fixed point, not equality to the historical trust-root seed.
+
+### Enforced Isolation
+
+Every compiler invocation runs under `/usr/bin/sandbox-exec` with networking denied and
+process execution denied except the pinned private seed, private stage/output directories,
+`/bin/sh` (and its macOS `/bin/bash` dispatch) needed by `proc_exec`, the non-compiler
+`/usr/bin/file` inspector needed by existing inline tests, and the compiler's narrow generated `/tmp/ultrac_test_`
+and `/tmp/ultrac_run_` numeric filenames. The policy is inherited by descendants. There
+is no unrestricted `/tmp` executable allowance and no Python interpreter allowed inside
+the compiler sandbox. Host orchestration/checksum/archive work uses Python outside it.
+
+Before compilation, actual installed compiler/linker/signing executables are attempted
+by absolute path from an allowed child shell, and must receive execution denial. A
+separate trusted Python probe adds only interpreter execution to the same policy and
+requires network permission denial, not DNS failure or an unreachable endpoint. Missing
+Seatbelt or failed probes stop the build; there is no PATH-only fallback. This is a
+dependency/execution proof, not a hostile-program filesystem sandbox: general file reads
+and writes are not restricted, and the seed and generated compiler outputs remain trusted.
+
+The mandatory profile consistently models unavailable Apple developer capabilities:
+`lipo`, `xcrun`, `codesign`, and `arch` have both metadata and execution inaccessible.
+Probe that absence explicitly and report the **unexecuted** optional fat-Mach-O external
+oracle and Rosetta/codesign oracle branches in raw JSON. This does not change test source,
+ignore a failing assertion, or imply that a conditional test returning success executed
+its optional oracle. In-process structural/native library checks still run. A separate
+optional interoperability profile may permit the exact lipo shim and selected real lipo
+inspector, never a developer-tool directory, and record actual invocations/general exec
+permission; it is not a dependency of the mandatory source-build proof. The candidate
+workflow currently exercises only the mandatory profile.
+
+### Candidate Archive Contract and Installation
+
+The candidate is `ultrac`-only. `build`, `run`, and `test` require `--native` to avoid the
+existing C99/cc defaults. No facade supplies missing Rust behavior. Installation verifies
+the exact local archive digest before writing, rejects traversal, links, special files,
+and duplicate members, refuses existing prefixes, and preserves full library sources.
+The gate compiles/runs/tests/checks an import-using fixture from the installed prefix,
+outside the checkout, with explicit installed library resolution.
+
+### Explicit Stable CLI Parity Matrix
+
+| Stable Rust command/behavior | Current selfhost equivalent or gap | Cutover gate |
+| --- | --- | --- |
+| `spec` | Implemented, different spec text | Audit grammar/builtin coverage, not just nonempty text |
+| `check <path>` typecheck + COI + JIT verification | Native frontend + COI; no Cranelift/JIT verification | Equivalent rejection/soundness corpus and honest bounded results |
+| `check --against <pid\|sock>` | No live-process equivalent | Implement live patch compatibility behavior |
+| `test <paths...> --filter --aot` | One path, `--native`, additional `--dst`; filter/multipath absent | Preserve discovery/filter/error semantics; native replaces JIT only after equivalence |
+| `run` main/entry, pure-fn JSON arguments | Native main + program argv; other entry/function forms absent | Equivalent entry selection/results/errors |
+| `run --repl`, `--bench`, `--watch`, `--live` | Missing state-machine REPL/bench/live socket behavior | Implement required command contracts |
+| `build` default native, live `--from`, WASM/JS contract | Explicit `--native` supports ten targets; default uses cc; no JS/live snapshot | Native default + supported targets + live snapshot/JS parity |
+| `inspect`, `swap`, `rollback` PID/socket, patch/replace | Implemented for persisted ULIV checkpoints, not running processes | Real live process state/swap/rollback parity |
+| `pull` live process and artifact | Artifact extraction exists; live socket form missing | Source recovery across actual stable inputs |
+| Stable installers and archives | Candidate prefix includes `ultrac` + libraries, no `ultra` | Genuine native `ultra` and stable archive/install contract tests |
+| Cargo-hosted regression/torture suites | Inline library suite exists but is not all Rust integration coverage | Migrate executable coverage without deleting meanings |
+
+### Rollout and Validation
+
+The candidate workflow is independent of stable release publishing and uploads only
+candidate archives/raw JSON. It exercises Python contract tests, separate pinned seed
+retrieval, offline bootstrap, reused eight-gate selfhost verification, ten-target emission,
+and archive installation. It also requires a known counterexample and deliberately failing
+inline test to be rejected with meaningful diagnostics/status. Tests cover runner forwarding (including spaces and emitted
+next stages), runner failure propagation, changed-source acceptance with a different seed,
+manifest integrity, unsupported isolation, and unsafe archives. Facts live in executable
+tests and raw JSON, never an evidence Markdown document.
+
+Stable defaults can change only after the genuine native CLI passes its parity gates,
+required target executions and installer contracts pass, and the coordinator approves the
+cutover. The eventual action is a clean replacement and removal, not a perpetual facade
+around Rust. This candidate is a first vertical slice, not completion of RFD0005.
+
+## Drawbacks and Alternatives
+
+- Python and POSIX orchestration remain dependencies; porting the driver to UltraLang is
+  possible later but does not justify weakening the initial correctness boundary.
+- Seatbelt is macOS-specific and deprecated as a general application API. Linux needs a
+  separately exercised enforced boundary before claiming the same proof there.
+- A trusted compiler could write an executable into an allowed generated-output path;
+  isolation proves absence of existing toolchain execution, not seed non-maliciousness.
+- **PATH-only testing:** simpler but cannot prevent absolute tool paths or inherited
+  subprocess escapes; rejected as proof.
+- **Delete Rust now:** removes required live CLI/JS/checker/test behavior; rejected.
+- **Download the final compiler:** avoids rebuilding current changes and is not bootstrap;
+  rejected. Only the explicitly pinned S1 is retrieved.
+- **Reimplement bootstrap/packaging:** duplicates already-correct mechanisms; instead
+  inject the execution boundary and reuse the existing helpers.
+- **Do nothing:** leaves reproducible selfhosting disconnected from contributor/release
+  workflows, and provides no safe path to the requested eventual Rust removal.
+
+## Unresolved Questions
+
+- Which enforced Linux mechanism should accompany Linux native execution and candidate CI?
+- When can a successor seed with clean-source provenance replace the historical dirty-release pin?
+- RFD0013 owns the native CLI behavior replacement; this RFD cannot waive its gates.

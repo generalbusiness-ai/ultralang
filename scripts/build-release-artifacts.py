@@ -44,7 +44,7 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -338,9 +338,11 @@ def bootstrap_and_verify_cross_seeds(
     std_dir: Path,
     out_dir: Path,
     include_wasm: bool,
+    runner: Callable[..., tuple[subprocess.CompletedProcess[bytes], float]] = run_cmd,
 ) -> tuple[Path, dict[str, Any], list[dict[str, Any]]]:
     """Runs S1 -> S2 -> S3 zero-`cc` bootstrap, proves `S2 == S3` bit-for-bit across all targets,
-    and writes verified seed binaries into `out_dir`.
+    and writes verified seed binaries into `out_dir`. `runner` owns executable isolation
+    when supplied; every stage (including Stage 1) crosses this boundary.
 
     Returns `(host_s3_copy_path, proof_dict, artifact_entries)`.
     """
@@ -365,7 +367,7 @@ def bootstrap_and_verify_cross_seeds(
             if ultra_bin is None:
                 raise RuntimeError("either --ultra-bin or --ultrac-bin is required for bootstrap")
             s1 = tmp / "ultrac_s1"
-            _, dt_s1 = run_cmd(
+            _, dt_s1 = runner(
                 [str(ultra_bin), "build", str(ultrac_dir), "-o", str(s1)],
                 cwd=REPO_ROOT,
                 label="stage1-ultra-build-ultrac",
@@ -377,7 +379,7 @@ def bootstrap_and_verify_cross_seeds(
         s3 = tmp / "ultrac_s3"
 
         print(f"  [bootstrap] Stage 1 -> Stage 2 ({' '.join(host_flags)})...")
-        _, dt_s2 = run_cmd(
+        _, dt_s2 = runner(
             [str(s1), "build", "--native", *host_flags, str(ultrac_dir), "-o", str(s2), "--lib-dir", str(std_dir)],
             cwd=REPO_ROOT,
             label="stage2-native",
@@ -386,7 +388,7 @@ def bootstrap_and_verify_cross_seeds(
         timings_ms["stage2_ms"] = round(dt_s2 * 1000.0, 2)
 
         print(f"  [bootstrap] Stage 2 -> Stage 3 ({' '.join(host_flags)}, PATH='')...")
-        _, dt_s3 = run_cmd(
+        _, dt_s3 = runner(
             [str(s2), "build", "--native", *host_flags, str(ultrac_dir), "-o", str(s3), "--lib-dir", str(std_dir)],
             cwd=REPO_ROOT,
             env=env_empty,
@@ -414,13 +416,13 @@ def bootstrap_and_verify_cross_seeds(
         for out_name, flags, is_exec in CROSS_SEED_TARGETS:
             t_s2 = tmp / f"{out_name}.s2"
             t_s3 = tmp / f"{out_name}.s3"
-            _, dt_t2 = run_cmd(
+            _, dt_t2 = runner(
                 [str(s2), *flags, str(ultrac_dir), "-o", str(t_s2), "--lib-dir", str(std_dir)],
                 cwd=REPO_ROOT,
                 env=env_empty,
                 label=f"s2-{out_name}",
             )
-            _, dt_t3 = run_cmd(
+            _, dt_t3 = runner(
                 [str(s3), *flags, str(ultrac_dir), "-o", str(t_s3), "--lib-dir", str(std_dir)],
                 cwd=REPO_ROOT,
                 env=env_empty,
@@ -470,13 +472,13 @@ def bootstrap_and_verify_cross_seeds(
             w_s2 = tmp / f"{wasm_name}.s2"
             w_s3 = tmp / f"{wasm_name}.s3"
             ultra_mod = std_dir / "compiler" / "lib.ultra"
-            _, dt_w2 = run_cmd(
+            _, dt_w2 = runner(
                 [str(s2), "build", "--native", "--target", "wasm", str(ultra_mod), "-o", str(w_s2), "--lib-dir", str(std_dir)],
                 cwd=REPO_ROOT,
                 env=env_empty,
                 label="s2-wasm",
             )
-            _, dt_w3 = run_cmd(
+            _, dt_w3 = runner(
                 [str(s3), "build", "--native", "--target", "wasm", str(ultra_mod), "-o", str(w_s3), "--lib-dir", str(std_dir)],
                 cwd=REPO_ROOT,
                 env=env_empty,

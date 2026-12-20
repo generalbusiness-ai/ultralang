@@ -30,6 +30,7 @@ Options:
   --lib-dir <dir>         Path to pure-UltraLang library directory (default: lib; alias: --std-dir)
   --host-target <target>  Override host target (macos-arm64|linux-arm64|linux-x86_64)
   --skip-native-test      Skip Gate 3 & Gate 8 native test runner (for hosts without native ELF test runner)
+  --runner <executable>   Optional isolation runner; receives compiler path then unchanged argv
   -h, --help              Show this help message
 EOF
 }
@@ -38,6 +39,7 @@ LIB_DIR="lib"
 HOST_TARGET=""
 SKIP_NATIVE_TEST=0
 ULTRAC_ARG=""
+RUNNER=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -63,6 +65,12 @@ while [ "$#" -gt 0 ]; do
       ;;
     --host-target=*)
       HOST_TARGET="${1#--host-target=}"
+      ;;
+    --runner)
+      shift
+      [ "$#" -gt 0 ] || { printf 'error: --runner requires an executable\n' >&2; exit 2; }
+      RUNNER="$1"
+      [ -x "$RUNNER" ] || { printf 'error: runner is not executable: %s\n' "$RUNNER" >&2; exit 2; }
       ;;
     --skip-native-test)
       SKIP_NATIVE_TEST=1
@@ -169,9 +177,18 @@ now_ms() {
   esac
 }
 
-# Strict hermetic runner: ZERO PATH, ZERO env vars, ZERO external toolchains.
+# PATH stripping alone is NOT an executable-access security boundary. Candidate
+# bootstrap supplies an inherited OS sandbox via --runner; legacy default is unchanged.
+run_compiler() {
+  if [ -n "$RUNNER" ]; then
+    "$RUNNER" "$@"
+  else
+    env -i PATH="" "$@"
+  fi
+}
+
 run_ultrac() {
-  env -i PATH="" "$ULTRAC" "$@"
+  run_compiler "$ULTRAC" "$@"
 }
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ultralang_selfhost_verify.XXXXXX")"
@@ -356,7 +373,7 @@ if run_ultrac build --native --target "$HOST_TARGET" examples/ultrac -o "$G4_OUT
     if [ "$SEED_SHA" != "$SNEXT_SHA" ]; then
       G4_OK=0
       G4_DETAIL="SHA256 mismatch: seed=${SEED_SHA} snext=${SNEXT_SHA}"
-    elif ! env -i PATH="" "$G4_OUT" spec > /dev/null 2>"$WORK_DIR/g4_exec.err"; then
+    elif ! run_compiler "$G4_OUT" spec > /dev/null 2>"$WORK_DIR/g4_exec.err"; then
       G4_OK=0
       G4_DETAIL="ultrac_snext failed to execute spec: $(cat "$WORK_DIR/g4_exec.err")"
     else
