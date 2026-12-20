@@ -4158,13 +4158,13 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
     run_ok(&nat_s3, &["pull", bin.to_str().unwrap(), "-o", pulled.to_str().unwrap()]);
     assert!(std::fs::read_to_string(&pulled).unwrap().contains("V68:"));
 
-    // 4. Recursive `test --native lib` (`>= 343` unique tests) + `--dst`
+    // 4. Recursive `test --native lib` (`>= 358` unique tests) + `--dst`
     let std_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", std_s, "--lib-dir", std_s])).unwrap();
     let pass_names: Vec<&str> = std_out.lines().filter_map(|l| l.strip_prefix("  PASS ").map(str::trim)).collect();
     let fail_cnt = std_out.lines().filter(|l| l.starts_with("  FAIL ")).count();
     let uniq: HashSet<&str> = pass_names.iter().copied().collect();
     assert_eq!(fail_cnt, 0, "lib tests had failures:\n{std_out}");
-    assert!(pass_names.len() >= 343, "expected >= 343 lib tests, got {}", pass_names.len());
+    assert!(pass_names.len() >= 358, "expected >= 358 lib tests, got {}", pass_names.len());
     assert_eq!(uniq.len(), pass_names.len(), "duplicate test names detected in recursive lib scan");
     assert!(std_out.contains(&format!("{}/{} tests passed", pass_names.len(), pass_names.len())));
     for req in [
@@ -4179,6 +4179,7 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
         "fiber_umbrella_channel_under_dst_deterministic_replay",
         "actor_umbrella_supervised_worker_crash_recovery_under_dst",
         "storage_umbrella_wal_kv_compact_and_chaos_e2e",
+        "trace_umbrella_flight_recorder_and_usdt_symtab_e2e",
         "rv64_r_type_alu_and_m_ext_encodings",
         "fat_macho_header_and_big_endian_layout",
         "rv64_compile_fib_and_validate_elf64",

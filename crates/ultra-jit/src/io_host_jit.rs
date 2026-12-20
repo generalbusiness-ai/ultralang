@@ -258,13 +258,20 @@ pub fn define_io_def_effectful(
         .enumerate()
         .map(|(i, t)| (t.name.as_str(), i))
         .collect();
-    let ext_map: HashMap<&str, usize> = checked
+    let mut ext_map: HashMap<&str, usize> = checked
         .module
         .externs
         .iter()
         .enumerate()
         .map(|(i, e)| (e.alias.as_str(), i))
         .collect();
+    let mut next_ext_idx = checked.module.externs.len();
+    for (name, _) in crate::io_jit::builtin_net_ext_entries() {
+        if !ext_map.contains_key(name) {
+            ext_map.insert(name, next_ext_idx);
+            next_ext_idx += 1;
+        }
+    }
     let io_map: HashMap<&str, usize> = checked
         .module
         .ios

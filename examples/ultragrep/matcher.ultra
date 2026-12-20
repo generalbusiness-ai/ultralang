@@ -242,6 +242,283 @@ io ug_pick_anchor (cfg:GrepCfg, p, n, icase)
   cfg.cs_check_byte = ptr_read_u8 p chk_i
   0
 
+# Skip POSIX ERE bracket expression `[...]` starting at `p[i] == '['` within `p[0..e]`.
+# Handles leading `^`, leading `]`, and POSIX classes `[:...:]`, `[....]`, `[=...=]`.
+# Returns index immediately after closing `]`, or -1 if unclosed.
+io ug_skip_bracket (p, i, e) -> i64
+  j = i + 1
+  if j < e && (ptr_read_u8 p j) == '^'
+    j += 1
+  end
+  if j < e && (ptr_read_u8 p j) == ']'
+    j += 1
+  end
+  while j < e
+    bc = ptr_read_u8 p j
+    if bc == '[' && j + 1 < e
+      bn = ptr_read_u8 p (j + 1)
+      if bn == ':' || bn == '.' || bn == '='
+        j += 2
+        closed = 0
+        while j + 1 < e
+          if (ptr_read_u8 p j) == bn && (ptr_read_u8 p (j + 1)) == ']'
+            j += 2
+            closed = 1
+            break
+          end
+          j += 1
+        end
+        if closed == 0; return -1; end
+        continue
+      end
+    elif bc == ']'
+      return j + 1
+    end
+    j += 1
+  end
+  -1
+
+# Skip balanced ERE parenthesized group `(...)` starting at `p[i] == '('` within `p[0..e]`.
+# Returns index immediately after matching `)`, or -1 if unbalanced/unclosed.
+io ug_skip_group (p, i, e) -> i64
+  depth = 1
+  j = i + 1
+  while j < e
+    c = ptr_read_u8 p j
+    if c == '\\'
+      if j + 1 >= e; return -1; end
+      j += 2
+      continue
+    elif c == '['
+      nj = ug_skip_bracket p j e
+      if nj < 0; return -1; end
+      j = nj
+      continue
+    elif c == '('
+      depth += 1
+    elif c == ')'
+      depth -= 1
+      if depth == 0
+        return j + 1
+      end
+    end
+    j += 1
+  end
+  -1
+
+# Extract the best mathematically required literal substring (len >= 2) from a single
+# top-level ERE branch `p[s..e]` (containing no top-level `|`).
+# Returns `(abs_start << 32) | lit_len`, or -1 if no guaranteed literal >= 2 bytes exists.
+io ug_extract_branch_lit (p, s, e, icase) -> i64
+  ns = s
+  ne = e
+  # Unwrap redundant outer balanced `(...)` only if inner has no top-level `|`.
+  while ne - ns >= 2 && (ptr_read_u8 p ns) == '(' && (ptr_read_u8 p (ne - 1)) == ')'
+    ge = ug_skip_group p ns ne
+    if ge != ne; break; end
+    if (ug_has_alt (p + ns + 1) (ne - ns - 2) 1) != 0; break; end
+    ns += 1
+    ne -= 1
+  end
+  if ne - ns < 2; return -1; end
+
+  best_s = -1
+  best_l = 0
+  best_score = -1
+  run_s = -1
+  run_l = 0
+  i = ns
+  while i < ne
+    c = ptr_read_u8 p i
+    if c == '\\'
+      if run_l >= 2
+        if icase == 0 || (ug_is_ascii (p + run_s) run_l) != 0
+          sc = run_l * 100 + (ug_byte_rarity (ptr_read_u8 p run_s) icase)
+          if sc > best_score
+            best_score = sc; best_s = run_s; best_l = run_l
+          end
+        end
+      end
+      run_l = 0
+      if i + 1 >= ne; return -1; end
+      i += 2
+      continue
+    elif c == '['
+      if run_l >= 2
+        if icase == 0 || (ug_is_ascii (p + run_s) run_l) != 0
+          sc = run_l * 100 + (ug_byte_rarity (ptr_read_u8 p run_s) icase)
+          if sc > best_score
+            best_score = sc; best_s = run_s; best_l = run_l
+          end
+        end
+      end
+      run_l = 0
+      ni = ug_skip_bracket p i ne
+      if ni < 0; return -1; end
+      i = ni
+      continue
+    elif c == '('
+      if run_l >= 2
+        if icase == 0 || (ug_is_ascii (p + run_s) run_l) != 0
+          sc = run_l * 100 + (ug_byte_rarity (ptr_read_u8 p run_s) icase)
+          if sc > best_score
+            best_score = sc; best_s = run_s; best_l = run_l
+          end
+        end
+      end
+      run_l = 0
+      ni = ug_skip_group p i ne
+      if ni < 0; return -1; end
+      i = ni
+      continue
+    elif c == ')'
+      return -1
+    elif c == '{'
+      if run_l >= 2
+        if icase == 0 || (ug_is_ascii (p + run_s) run_l) != 0
+          sc = run_l * 100 + (ug_byte_rarity (ptr_read_u8 p run_s) icase)
+          if sc > best_score
+            best_score = sc; best_s = run_s; best_l = run_l
+          end
+        end
+      end
+      run_l = 0
+      # Skip `{m,n}` quantifier body so its digits/commas are never treated as literals.
+      j = i + 1
+      closed = 0
+      while j < ne
+        if (ptr_read_u8 p j) == '}'
+          j += 1
+          closed = 1
+          break
+        end
+        j += 1
+      end
+      if closed == 0; return -1; end
+      i = j
+      continue
+    elif c == '\n' || (const_get UG_ERE_META c) != 0
+      if run_l >= 2
+        if icase == 0 || (ug_is_ascii (p + run_s) run_l) != 0
+          sc = run_l * 100 + (ug_byte_rarity (ptr_read_u8 p run_s) icase)
+          if sc > best_score
+            best_score = sc; best_s = run_s; best_l = run_l
+          end
+        end
+      end
+      run_l = 0
+      i += 1
+      continue
+    else
+      # Plain literal byte at depth 0: check immediate quantifier lookahead.
+      nx = if i + 1 < ne then (ptr_read_u8 p (i + 1)) else -1 end
+      if nx == '*' || nx == '?' || nx == '{'
+        if run_l >= 2
+          if icase == 0 || (ug_is_ascii (p + run_s) run_l) != 0
+            sc = run_l * 100 + (ug_byte_rarity (ptr_read_u8 p run_s) icase)
+            if sc > best_score
+              best_score = sc; best_s = run_s; best_l = run_l
+            end
+          end
+        end
+        run_l = 0
+        i += 1
+        continue
+      elif nx == '+'
+        if run_l == 0; run_s = i; end
+        run_l += 1
+        if run_l >= 2
+          if icase == 0 || (ug_is_ascii (p + run_s) run_l) != 0
+            sc = run_l * 100 + (ug_byte_rarity (ptr_read_u8 p run_s) icase)
+            if sc > best_score
+              best_score = sc; best_s = run_s; best_l = run_l
+            end
+          end
+        end
+        run_l = 0
+        i += 2
+        continue
+      else
+        if run_l == 0; run_s = i; end
+        run_l += 1
+        i += 1
+      end
+    end
+  end
+  if run_l >= 2
+    if icase == 0 || (ug_is_ascii (p + run_s) run_l) != 0
+      sc = run_l * 100 + (ug_byte_rarity (ptr_read_u8 p run_s) icase)
+      if sc > best_score
+        best_score = sc; best_s = run_s; best_l = run_l
+      end
+    end
+  end
+  if best_s < 0 then -1 else ((best_s << 32) | best_l) end
+
+# Split ERE pattern `p[0..n]` on top-level `|` (respecting `(...)`, `[...]`, and `\` escapes)
+# and extract a mathematically required literal (>= 2 bytes) for EVERY branch.
+# Appends branch literal `(ptr, len)` pairs to `out_p`, `out_l`.
+# Returns 1 iff EVERY branch yielded a non-empty required literal (and none is nullable); else 0.
+io ug_extract_alt_lits (p, n, icase, out_p:vec, out_l:vec) -> i64
+  if n < 2; return 0; end
+  s0 = 0
+  e0 = n
+  # Unwrap outer balanced `(...)` so `(A|B)` splits into branches `A` and `B`.
+  while e0 - s0 >= 2 && (ptr_read_u8 p s0) == '(' && (ptr_read_u8 p (e0 - 1)) == ')'
+    ge = ug_skip_group p s0 e0
+    if ge != e0; break; end
+    s0 += 1
+    e0 -= 1
+  end
+  if e0 <= s0; return 0; end
+
+  bs = s0
+  i = s0
+  while i <= e0
+    is_sep = 0
+    if i == e0
+      is_sep = 1
+    else
+      c = ptr_read_u8 p i
+      if c == '\\'
+        if i + 1 >= e0; return 0; end
+        i += 2
+        continue
+      elif c == '['
+        ni = ug_skip_bracket p i e0
+        if ni < 0; return 0; end
+        i = ni
+        continue
+      elif c == '('
+        ni = ug_skip_group p i e0
+        if ni < 0; return 0; end
+        i = ni
+        continue
+      elif c == ')'
+        return 0
+      elif c == '|'
+        is_sep = 1
+      end
+    end
+    if is_sep != 0
+      if i <= bs
+        # Empty branch matches empty string -> cannot prefilter.
+        return 0
+      end
+      res = ug_extract_branch_lit p bs i icase
+      if res < 0
+        return 0
+      end
+      ls = res >> 32
+      ll = res & 0xFFFFFFFF
+      vec_push out_p (p + ls)
+      vec_push out_l ll
+      bs = i + 1
+    end
+    i += 1
+  end
+  if (vec_len out_p) > 0 then 1 else 0 end
+
 # Configure whole-buffer SIMD fast path based on compiled patterns & flags.
 io ug_setup_fast_path (cfg:GrepCfg)
   cfg.fast_mode = 0
@@ -279,9 +556,50 @@ io ug_setup_fast_path (cfg:GrepCfg)
         ug_pick_anchor cfg (pp + st) ln 0
       elif cfg.is_ere != 0 && cfg.word == 0 && cfg.line_x == 0 && (ug_is_pure_multilit pp pl) != 0
         cfg.fast_mode = 4
+      elif cfg.is_ere != 0
+        mp = vec_new 8
+        ml = vec_new 8
+        if (ug_extract_alt_lits pp pl 0 mp ml) != 0
+          nb = vec_len mp
+          if nb >= 2 && nb <= 16
+            jb = bytes_new 128
+            for bi 0 nb
+              if bi > 0; bytes_push_u8 jb '|'; end
+              bytes_push jb mp[bi] ml[bi]
+            end
+            pre_re = re_compile (bytes_ptr jb) (bytes_len jb) 1
+            if pre_re != 0
+              cfg.fast_pre_re = pre_re
+              cfg.fast_mode = 6
+            end
+          end
+          if cfg.fast_mode == 0
+            cfg.fast_p = mp
+            cfg.fast_l = ml
+            cfg.fast_mode = 5
+          end
+        end
       end
     elif cfg.is_ere != 0 && cfg.word == 0 && cfg.line_x == 0 && (ug_is_pure_multilit pp pl) != 0
       cfg.fast_mode = 4
+    elif cfg.is_ere != 0
+      mp = vec_new 8
+      ml = vec_new 8
+      if (ug_extract_alt_lits pp pl 1 mp ml) != 0
+        nb = vec_len mp
+        if nb >= 1 && nb <= 16
+          jb = bytes_new 128
+          for bi 0 nb
+            if bi > 0; bytes_push_u8 jb '|'; end
+            bytes_push jb mp[bi] ml[bi]
+          end
+          pre_re = re_compile (bytes_ptr jb) (bytes_len jb) 3
+          if pre_re != 0
+            cfg.fast_pre_re = pre_re
+            cfg.fast_mode = 6
+          end
+        end
+      end
     end
   end
   0
@@ -1069,6 +1387,171 @@ io ug_scan_lines (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   end
   ug_finish_file cfg count fn_p fn_l show_fn
 
+# Fast Path 5: Whole-buffer multi-literal `mem_find` prefilter for complex ERE alternations
+# (`A_re|B_re|...` or single-branch non-prefix required literal, case-sensitive).
+# Caches next hit per branch literal so each branch scans the file buffer at most once,
+# skipping straight to the nearest candidate line and running full `re_match` only there.
+io ug_scan_re_multi_prefilter (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
+  if len == 0 || (cfg.has_max != 0 && cfg.max_count <= 0)
+    return ug_finish_file cfg 0 fn_p fn_l show_fn
+  end
+  lp_v:vec = cfg.fast_p
+  ll_v:vec = cfg.fast_l
+  nb = vec_len lp_v
+  if nb <= 0
+    return ug_scan_lines cfg base len fn_p fn_l show_fn
+  end
+  re_v:vec = cfg.pat_re
+  bol_v:vec = cfg.pat_bol
+  re = re_v[0]
+  is_bol = bol_v[0]
+  word = cfg.word
+  line_x = cfg.line_x
+  line_num = cfg.line_num
+  has_max = cfg.has_max
+  max_c = cfg.max_count
+  early_stop = (cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.bin_hit_only != 0) || ((cfg.count_only == 0) && (cfg.files_without != 0))
+  need_line = (cfg.count_only == 0) && (early_stop == 0)
+
+  next_hit = array i64 nb
+  for bi 0 nb
+    next_hit[bi] = -1
+  end
+
+  pos = 0
+  prev_le = 0
+  count = 0
+  lno = 1
+  last_nl_pos = 0
+
+  while pos < len
+    best_hit = -1
+    best_len = 0
+    rem = len - pos
+    for bi 0 nb
+      nh = next_hit[bi]
+      if nh == -2
+        continue
+      end
+      if nh < pos
+        bl = ll_v[bi]
+        if rem < bl
+          next_hit[bi] = -2
+          continue
+        end
+        off = mem_find (base + pos) rem lp_v[bi] bl
+        if off < 0
+          next_hit[bi] = -2
+          continue
+        end
+        nh = pos + off
+        next_hit[bi] = nh
+      end
+      if best_hit < 0 || nh < best_hit
+        best_hit = nh
+        best_len = ll_v[bi]
+      end
+    end
+    if best_hit < 0; break; end
+
+    hend = best_hit + best_len
+    nl_off = mem_find_u8 (base + hend) (len - hend) '\n'
+    le = if nl_off < 0 then len else hend + nl_off end
+    ls = best_hit
+    while ls > prev_le && (ptr_read_u8 base (ls - 1)) != '\n'
+      ls -= 1
+    end
+    pos = le + 1
+    prev_le = pos
+
+    ok = 0
+    if word == 0 && line_x == 0
+      ok = re_match re (base + ls) (le - ls)
+    else
+      sp = ug_find_re_line re is_bol (base + ls) (le - ls) 0 word line_x
+      ok = if sp >= 0 then 1 else 0 end
+    end
+    if ok == 0; continue; end
+
+    count += 1
+    if early_stop != 0; break; end
+
+    if need_line != 0
+      if line_num != 0
+        if ls > last_nl_pos
+          lno += mem_count_u8 (base + last_nl_pos) (ls - last_nl_pos) '\n'
+        end
+        last_nl_pos = ls
+      end
+      ug_emit_line cfg fn_p fn_l show_fn lno ls (base + ls) (le - ls) ':' '\n'
+    end
+    if has_max != 0 && count >= max_c; break; end
+  end
+  ug_finish_file cfg count fn_p fn_l show_fn
+
+# Fast Path 6: Whole-buffer case-insensitive multi-literal `re_find` prefilter -> verify line.
+io ug_scan_re_multi_prefilter_ci (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
+  if len == 0 || (cfg.has_max != 0 && cfg.max_count <= 0)
+    return ug_finish_file cfg 0 fn_p fn_l show_fn
+  end
+  pre_re = cfg.fast_pre_re
+  re_v:vec = cfg.pat_re
+  bol_v:vec = cfg.pat_bol
+  re = re_v[0]
+  is_bol = bol_v[0]
+  word = cfg.word
+  line_x = cfg.line_x
+  line_num = cfg.line_num
+  has_max = cfg.has_max
+  max_c = cfg.max_count
+  early_stop = (cfg.quiet != 0) || (cfg.files_with != 0) || (cfg.bin_hit_only != 0) || ((cfg.count_only == 0) && (cfg.files_without != 0))
+  need_line = (cfg.count_only == 0) && (early_stop == 0)
+
+  pos = 0
+  prev_le = 0
+  count = 0
+  lno = 1
+  last_nl_pos = 0
+
+  while pos < len
+    sp = re_find pre_re (base + pos) (len - pos)
+    if sp < 0; break; end
+    hit = pos + (sp >> 32)
+    hend = hit + (sp & 0xFFFFFFFF)
+    nl_off = mem_find_u8 (base + hend) (len - hend) '\n'
+    le = if nl_off < 0 then len else hend + nl_off end
+    ls = hit
+    while ls > prev_le && (ptr_read_u8 base (ls - 1)) != '\n'
+      ls -= 1
+    end
+    pos = le + 1
+    prev_le = pos
+
+    ok = 0
+    if word == 0 && line_x == 0
+      ok = re_match re (base + ls) (le - ls)
+    else
+      sp2 = ug_find_re_line re is_bol (base + ls) (le - ls) 0 word line_x
+      ok = if sp2 >= 0 then 1 else 0 end
+    end
+    if ok == 0; continue; end
+
+    count += 1
+    if early_stop != 0; break; end
+
+    if need_line != 0
+      if line_num != 0
+        if ls > last_nl_pos
+          lno += mem_count_u8 (base + last_nl_pos) (ls - last_nl_pos) '\n'
+        end
+        last_nl_pos = ls
+      end
+      ug_emit_line cfg fn_p fn_l show_fn lno ls (base + ls) (le - ls) ':' '\n'
+    end
+    if has_max != 0 && count >= max_c; break; end
+  end
+  ug_finish_file cfg count fn_p fn_l show_fn
+
 # Dispatch to the fastest valid scanner for the current pattern & flags.
 io ug_dispatch_scan (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   fm = cfg.fast_mode
@@ -1080,6 +1563,10 @@ io ug_dispatch_scan (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
     return ug_scan_re_prefilter cfg base len fn_p fn_l show_fn
   elif fm == 4
     return ug_scan_re_wholebuf cfg base len fn_p fn_l show_fn
+  elif fm == 5
+    return ug_scan_re_multi_prefilter cfg base len fn_p fn_l show_fn
+  elif fm == 6
+    return ug_scan_re_multi_prefilter_ci cfg base len fn_p fn_l show_fn
   end
   ug_scan_lines cfg base len fn_p fn_l show_fn
 

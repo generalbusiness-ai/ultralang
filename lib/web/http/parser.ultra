@@ -177,13 +177,14 @@ io _parse_cl_value (buf, off, vlen)
   end
   return first_val
 
-# Validates a `Transfer-Encoding` header value against running state `state_vec`.
-io _parse_te_value (buf, off, vlen, state_vec)
+# Validates a `Transfer-Encoding` header value against packed bitfield `te_flags`
+# (bit 0 = chunked_cnt, bit 1 = last_chunked). Returns updated flags >= 0, or -1 on error.
+io _parse_te_value (buf, off, vlen, te_flags)
   if vlen <= 0
-    return 0
+    return -1
   end
-  chunked_cnt = vec_get state_vec 0
-  last_chunked = vec_get state_vec 1
+  chunked_cnt = te_flags & 1
+  last_chunked = (te_flags >> 1) & 1
   i = 0
   while i <= vlen
     seg_start = i
@@ -201,13 +202,13 @@ io _parse_te_value (buf, off, vlen, state_vec)
       e -= 1
     end
     if s >= e
-      return 0
+      return -1
     end
 
     k = s
     while k < e
       if (http_is_tchar (ptr_read_u8 buf (off + k))) == 0
-        return 0
+        return -1
       end
       k += 1
     end
@@ -216,17 +217,17 @@ io _parse_te_value (buf, off, vlen, state_vec)
     tlen = e - s
     if (http_eq_ci tptr tlen "chunked" 7) != 0
       if chunked_cnt > 0
-        return 0
+        return -1
       end
       chunked_cnt = 1
       last_chunked = 1
     elif (http_eq_ci tptr tlen "gzip" 4) != 0 || (http_eq_ci tptr tlen "x-gzip" 6) != 0 || (http_eq_ci tptr tlen "deflate" 7) != 0 || (http_eq_ci tptr tlen "compress" 8) != 0 || (http_eq_ci tptr tlen "x-compress" 10) != 0
       if chunked_cnt > 0
-        return 0
+        return -1
       end
       last_chunked = 0
     else
-      return 0
+      return -1
     end
 
     if i == vlen
@@ -235,12 +236,11 @@ io _parse_te_value (buf, off, vlen, state_vec)
     i += 1
   end
 
-  vec_set state_vec 0 chunked_cnt
-  vec_set state_vec 1 last_chunked
-  return 1
+  return (last_chunked << 1) | chunked_cnt
 
-# Scans a `Connection` header value for `close` / `keep-alive` tokens.
-io _scan_connection (buf, off, vlen, conn_vec)
+# Scans a `Connection` header value for `close` (bit 0) / `keep-alive` (bit 1) tokens.
+io _scan_connection (buf, off, vlen, conn_flags)
+  flags = conn_flags
   i = 0
   while i < vlen
     seg_start = i
@@ -259,18 +259,18 @@ io _scan_connection (buf, off, vlen, conn_vec)
       tptr = buf + off + s
       tlen = e - s
       if (http_eq_ci tptr tlen "close" 5) != 0
-        vec_set conn_vec 0 1
+        flags = flags | 1
       elif (http_eq_ci tptr tlen "keep-alive" 10) != 0
-        vec_set conn_vec 1 1
+        flags = flags | 2
       end
     end
     if i < vlen
       i += 1
     end
   end
-  return 0
+  return flags
 
-# Shared Strict RFC 9112 Header-Block Parser & Anti-Smuggling Validator.
+# Shared Strict RFC 9112 Header-Block Parser & Anti-Smuggling Validator (zero heap allocs!).
 io _parse_headers_and_body (buf, len, start_pos, is_resp, msg:HttpMsg)
   max_hdrs = HTTP_MAX_HEADERS
   pos = start_pos
@@ -278,14 +278,8 @@ io _parse_headers_and_body (buf, len, start_pos, is_resp, msg:HttpMsg)
   cl_val = -1
   has_te = 0
   host_count = 0
-
-  te_state = vec_new 2
-  vec_push te_state 0
-  vec_push te_state 0
-
-  conn_state = vec_new 2
-  vec_push conn_state 0
-  vec_push conn_state 0
+  te_flags = 0
+  conn_flags = 0
 
   while 1 == 1
     line_end = http_scan_crlf buf len pos
@@ -369,10 +363,12 @@ io _parse_headers_and_body (buf, len, start_pos, is_resp, msg:HttpMsg)
       has_cl = 1
       cl_val = parsed_cl
     elif (http_eq_ci nptr name_len "transfer-encoding" 17) != 0
-      if (_parse_te_value buf val_off val_len te_state) == 0
+      new_te = _parse_te_value buf val_off val_len te_flags
+      if new_te < 0
         http_msg_reset msg
         return -1
       end
+      te_flags = new_te
       has_te = 1
     elif (http_eq_ci nptr name_len "host" 4) != 0
       if is_resp == 0
@@ -387,7 +383,7 @@ io _parse_headers_and_body (buf, len, start_pos, is_resp, msg:HttpMsg)
         end
       end
     elif (http_eq_ci nptr name_len "connection" 10) != 0
-      _scan_connection buf val_off val_len conn_state
+      conn_flags = _scan_connection buf val_off val_len conn_flags
     end
 
     pos = line_end + 2
@@ -399,7 +395,7 @@ io _parse_headers_and_body (buf, len, start_pos, is_resp, msg:HttpMsg)
   end
 
   if has_te != 0
-    if (vec_get te_state 0) != 1 || (vec_get te_state 1) != 1
+    if (te_flags & 1) != 1 || ((te_flags >> 1) & 1) != 1
       http_msg_reset msg
       return -1
     end
@@ -410,11 +406,11 @@ io _parse_headers_and_body (buf, len, start_pos, is_resp, msg:HttpMsg)
     return -1
   end
 
-  if (vec_get conn_state 0) != 0
+  if (conn_flags & 1) != 0
     msg.keep_alive = 0
   elif msg.version_minor == 1
     msg.keep_alive = 1
-  elif (vec_get conn_state 1) != 0
+  elif (conn_flags & 2) != 0
     msg.keep_alive = 1
   else
     msg.keep_alive = 0

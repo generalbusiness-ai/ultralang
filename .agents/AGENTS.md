@@ -14,7 +14,7 @@ This document is the complete technical guide for **AI coding agents** working i
   cargo gc test
   cargo gc clippy --all-targets -- -D warnings
   ```
-- **Architecture decisions:** record consequential design decisions as numbered RFDs in `docs/rfds/RFD####-title.md` (`RFD0001`–`RFD0008`).
+- **Architecture decisions:** record consequential design decisions as numbered RFDs in `docs/rfds/RFD####-title.md` (`RFD0001`–`RFD0009`).
 - **Crate hygiene:** keep library crates thin and focused; keep deployable binaries/CLIs as thin shims over library crates.
 - **Executable validation:** keep all validation evidence executable (unit tests, differential torture suites, property tests, fuzzers, and scripted eval harnesses).
 - **Zero-C-runtime discipline (since `v0.35`):** keep the OS kernel runtime (`STATIC_RT_C`) frozen and minimal. Implement higher-level codecs, parsers, verification, concurrency, and tooling in pure-UltraLang `./lib/` (`ext:0`).
@@ -60,7 +60,7 @@ Always inspect the compact grammar/builtin spec before writing `.ultra` code:
 ```sh
 ultrac spec                                               # Self-hosted compact agent spec (zero Rust)
 ultrac check <file|dir>                                   # Self-hosted COI BFS verifier (`lib/std/checker`)
-ultrac test --native lib                                  # Recursive native zero-`cc` runner (all 343/343 `lib/` tests!)
+ultrac test --native lib                                  # Recursive native zero-`cc` runner (all 358/358 `lib/` tests!)
 ultrac test --native --dst [--seeds N] [--seed S] <path>  # First-class seeded DST runner & replay
 ultrac run --native <file|dir> [-- args..]                # Compile & run natively
 ultrac build --native <file|dir> -o <out>                 # Auto-detect host (`macos-arm64`/`macos-x86_64`/`linux-arm64`/`linux-x86_64`/`linux-riscv64`)
@@ -100,10 +100,10 @@ ultrac live init|inspect|set|swap|rollback ...            # Full `ULIV` checkpoi
 - `crates/ultra-rt` — Bounded state arena, C FFI, slot-indexed `io` VM, Unix-socket live hot-swap/rollback runtime.
 - `crates/ultra-cli` — Thin `ultra` CLI shim (`spec`, `check`, `test`, `run`, `build`, `inspect`, `swap`, `rollback`, `pull`).
 - `crates/ultra-web` — Web/WASM showcase integration crate.
-- `lib/` — Pure-UltraLang multi-library ecosystem (**11 packages**, **74 zero-extern, zero-C modules**, **`343/343`** inline tests): `lib/std/`, `lib/web/`, `lib/crypto/`, `lib/encoding/`, `lib/binfmt/`, `lib/compiler/`, `lib/fiber/`, `lib/actor/` (Full Ultra-OTP), plus zero-registration `lib/net/`, `lib/auth/`, and `lib/storage/`.
+- `lib/` — Pure-UltraLang multi-library ecosystem (**12 packages**, **77 zero-extern, zero-C modules**, **`358/358`** inline tests): `lib/std/`, `lib/web/`, `lib/crypto/`, `lib/encoding/`, `lib/binfmt/`, `lib/compiler/`, `lib/fiber/`, `lib/actor/` (Full Ultra-OTP), plus zero-registration `lib/net/`, `lib/auth/`, `lib/storage/`, and `lib/trace/`.
 - `eval/` — Historical double-blinded `ultralang` vs. C11 LLM eval harness and recorded JSON results.
 - `evals/` — Self-contained, reproducible LLM eval runner (`bun run evals <suite> <model>` / `bun evals/run.ts <suite> <model>`) covering `browser-llm` (5 tasks, `<= 500`-token micro-spec, live `checker.wasm` + `ultrac_compiler.wasm`) and `modules` (3 hierarchical module tasks) across local OpenAI-compatible servers, direct GGUF (`llama-server`), Cloudflare Workers AI, and `pi` providers.
-- `docs/rfds/` — Architecture Decision Records (`RFD0001` architecture, `RFD0002` wake-inbox harness, `RFD0003` Wasm/JS backends, `RFD0004` self-hosting compiler, `RFD0005` zero-toolchain bootstrap cutover, `RFD0006` stackless fibers & typed actors, `RFD0007` token-efficient typed actor protocols, `RFD0008` any-arch → any-arch 10-target zero-`cc` cross-compilation).
+- `docs/rfds/` — Architecture Decision Records (`RFD0001` architecture, `RFD0002` wake-inbox harness, `RFD0003` Wasm/JS backends, `RFD0004` self-hosting compiler, `RFD0005` zero-toolchain bootstrap cutover, `RFD0006` stackless fibers & typed actors, `RFD0007` token-efficient typed actor protocols, `RFD0008` any-arch → any-arch 10-target zero-`cc` cross-compilation, `RFD0009` UltraTrace flight recorder & native USDT/symtab).
 - `sites/ultra.leostera.dev/` — Zero-Static-HUD HTML-in-Canvas pure-UltraLang live showcase (`site_gen.ultra` + formally verified `app.ultra` [`196` COI states, `exhaustive:true`] → `app.wasm` + `cosmic.js` SoA 60fps particle engine + `boot.js` + 4-preset live WASM Playground incl. `Stackless Fiber → WASM`, deployed live at `https://ultra.leostera.dev`).
 
 ### The 4 Core Pillars (All 4/4 Available Both in Rust AND Self-Hosted in Pure UltraLang)
@@ -142,7 +142,7 @@ UltraLang's module system is designed for minimum agent token overhead (~10× fe
   - `main.ultra` defines an executable directory entry point; multi-file directories merge additively (including additive `state SameName` declarations).
 - **Zero-Ceremony Multi-Library Discovery (`use <pkg>` / `use <pkg>/<submod>`):**
   - Drop any `<pkg>/lib.ultra` (or `<pkg>.ultra`) inside `./lib/` or any path in `ULTRA_LIB_PATH` (or pass `--lib-dir` to `ultrac`) — **zero manifest files, zero compiler registration!**
-  - Both Rust `ultra` and zero-`cc` self-hosted `ultrac` auto-discover bare package imports (`use std`, `use web/html`, `use web/http`, `use crypto`, `use encoding`, `use binfmt`, `use compiler`, `use fiber`, `use actor`, `use net`, `use auth`, `use storage`, or any user library `use custommath`) by searching: `ULTRA_LIB_PATH` -> `--lib-dir` -> ancestor `lib/` directories from importing file & CWD -> local fallback -> embedded `BUILTIN_LIBS` fallback (with legacy `std/*` compatibility aliases preserved).
+  - Both Rust `ultra` and zero-`cc` self-hosted `ultrac` auto-discover bare package imports (`use std`, `use web/html`, `use web/http`, `use crypto`, `use encoding`, `use binfmt`, `use compiler`, `use fiber`, `use actor`, `use net`, `use auth`, `use storage`, `use trace`, or any user library `use custommath`) by searching: `ULTRA_LIB_PATH` -> `--lib-dir` -> ancestor `lib/` directories from importing file & CWD -> local fallback -> embedded `BUILTIN_LIBS` fallback (with legacy `std/*` compatibility aliases preserved).
   - `use ./a`, `use ./sub/mod`, `use ../shared` — relative path imports resolved from the importing file's directory; diamond imports are automatically deduplicated.
 - **Aliased Imports (`use ... as alias`):**
   - `use web/http as h`, `use web/http/errors as e`, `use ../mylib as ml`.
@@ -156,11 +156,11 @@ UltraLang's module system is designed for minimum agent token overhead (~10× fe
 
 ---
 
-## 4. Complete Pure-UltraLang `./lib/` Multi-Library Catalog (11 Packages, 74 Modules, `343/343` Native Tests)
+## 4. Complete Pure-UltraLang `./lib/` Multi-Library Catalog (12 Packages, 77 Modules, `358/358` Native Tests)
 
-All 11 libraries in `./lib/` are **100% pure UltraLang (`ext:0`, zero C runtime additions)**, auto-discovered from `./lib/` / `ULTRA_LIB_PATH` with embedded `BUILTIN_LIBS` fallback for the core 8 packages (and **100% zero-registration** auto-discovery for `lib/net/`, `lib/auth/`, & `lib/storage/` with zero `parser.rs` entries; legacy `std/*` aliases preserved), deduplicated across module graphs, and verified with inline `test` blocks (**`343/343`** tests across JIT, Cranelift `--aot`, AND recursive zero-`cc` `ultrac test --native lib` with `PATH=""`).
+All 12 libraries in `./lib/` are **100% pure UltraLang (`ext:0`, zero C runtime additions)**, auto-discovered from `./lib/` / `ULTRA_LIB_PATH` with embedded `BUILTIN_LIBS` fallback for the core 8 packages (and **100% zero-registration** auto-discovery for `lib/net/`, `lib/auth/`, `lib/storage/`, & `lib/trace/` with zero `parser.rs` entries; legacy `std/*` aliases preserved), deduplicated across module graphs, and verified with inline `test` blocks (**`358/358`** tests across JIT, Cranelift `--aot`, AND recursive zero-`cc` `ultrac test --native lib` with `PATH=""`).
 
-### 11-Package Summary (`./lib/<pkg>/`)
+### 12-Package Summary (`./lib/<pkg>/`)
 | Package | Files | Inline Tests | Verification / COI | Submodules & Purpose |
 | --- | --- | --- | --- | --- |
 | **`lib/std/`** | 18 | **123** | `ext:0`, `exhaustive:true` | Core standard library umbrella (`lib`, `math`, `str`, `bytes`, `fmt`, `parse`, `sort`, `utf8`, `glob`, `csv`, `json`, `regex`, `float64`, `dst`, `oracle`, `checker`, `live`, `pull`) |
@@ -171,10 +171,11 @@ All 11 libraries in `./lib/` are **100% pure UltraLang (`ext:0`, zero C runtime 
 | **`lib/compiler/`** | 9 | **14** *(+ `ultrac` bootstrap)* | `ext:0`, `exhaustive:true` | Modular Stage-2/3 10-target self-hosting compiler (`lib`, `ir`, `c99`, `arm64`, `x86_64`, `riscv64`, `macos_x86_64`, `win_arm64`, `wasm`) |
 | **`lib/fiber/`** | 3 | **11** | `ext:0`, `exhaustive:true` | RFD0006 stackless fiber scheduler & DST (`lib`, `sched`: frame ABI/`FiberSched`/`FiberChan`; `dst`: `FiberDst` SplitMix64 + virtual clock + trace digest + ddmin interleaving shrinker) |
 | **`lib/actor/`** | 8 | **38** | `ext:0`, **`118` COI states, `exhaustive:true`** | Full Ultra-OTP Actor Runtime & Supervision Trees (`lib`, `mailbox`: `ActorMailbox`; `actor`: `ActorSystem` + COI `ActorLifecycle`; `supervise`: `ONE_FOR_ONE`/`ALL`/`REST_FOR_ONE`; `link`: cycle-safe Links/`trap_exit` & Monitors/`MSG_DOWN`; `registry`: `ActorRegistry` auto-cleanup; `dynamic_sup`: `DynamicSupervisor` + `WorkerPool`; standalone `otp_chaos`: 1,000-seed 3-tier OTP chaos sweep + ddmin) |
-| **`lib/net/`** *(zero-reg)* | 3 | **17** | `ext:0`, **`118` COI states, `exhaustive:true`** | Zero-registration networking library (`lib`, `dns`: RFC 1035 DNS wire builder/parser + 5-layer anti-loop compression-bomb defense; `server`: reusable HTTP/1.1 fiber/actor router & response builder) |
+| **`lib/net/`** *(zero-reg)* | 3 | **19** | `ext:0`, **`118` COI states, `exhaustive:true`** | Zero-registration networking library (`lib`, `dns`: RFC 1035 DNS wire builder/parser + 5-layer anti-loop compression-bomb defense; `server`: reusable zero-leak HTTP/1.1 fiber/actor router & response builder) |
 | **`lib/auth/`** *(zero-reg)* | 3 | **15** | `ext:0`, `exhaustive:true` | Zero-registration authentication library (`lib`, `jwt`: RFC 7519/7515 HS256 JWT w/ `ct_eq` + `alg:none` rejection; `totp`: RFC 4226 HOTP + RFC 6238 TOTP SHA-1/SHA-256 + clock-skew window) |
 | **`lib/storage/`** *(zero-reg)* | 3 | **16** | `ext:0`, `exhaustive:true` | Zero-registration crash-safe storage engine (`lib`, `wal`: BLAKE3-64 framed WAL + torn-tail repair + persistence; `kv`: ordered KV + snapshot compaction + 500-seed torn-write/bit-flip chaos sweep, digest `0x2369e6641f924181`) |
-| **Total** | **74** | **343/343** | **11/11 `ext:0`, `exhaustive:true`** | **Zero C runtime additions, zero external deps, zero manifest registration** |
+| **`lib/trace/`** *(zero-reg)* | 3 | **13** | `ext:0`, `exhaustive:true` | Zero-registration UltraTrace observability library (`lib`, `recorder`: RFD0009 lock-free flight recorder, self-time & alloc profiler, Perfetto JSON & folded FlameGraph exporters; `usdt`: Linux ELF `.note.stapsdt` `NT_STAPSDT` & macOS Mach-O `LC_SYMTAB` `nlist_64` builders) |
+| **Total** | **77** | **358/358** | **12/12 `ext:0`, `exhaustive:true`** | **Zero C runtime additions, zero external deps, zero manifest registration** |
 
 ### Detailed Module Reference (`use <pkg>/<submod>`)
 | Package | Module | Key APIs & Verification |
@@ -199,6 +200,7 @@ All 11 libraries in `./lib/` are **100% pure UltraLang (`ext:0`, zero C runtime 
 | **`net`** *(zero-reg)* | `net/{lib,dns,server}` | Zero-registration RFC 1035 DNS wire query builder, header/RR parser (`A`/`AAAA`/`CNAME`/`NS`/`PTR`/`MX`/`TXT`) with 5-layer anti-loop compression-bomb defense, plus reusable HTTP/1.1 fiber/actor router & response builder (`17/17` inline tests, ZERO `parser.rs` edits) |
 | **`auth`** *(zero-reg)* | `auth/{lib,jwt,totp}` | Zero-registration RFC 7519/7515 HS256 JWT signing & constant-time (`ct_eq`) verification (`alg:none` & confusion rejection, `exp`/`nbf` checks) + RFC 4226 HOTP & RFC 6238 TOTP SHA-1/SHA-256 with clock-skew window (`15/15` inline tests, `32/32` Python differential checks, ZERO `parser.rs` edits) |
 | **`storage`** *(zero-reg)* | `storage/{lib,wal,kv}` | Zero-registration crash-safe BLAKE3-64 framed Write-Ahead Log (`wal_new`/`append_put`/`append_del`/`verify_prefix`/`from_bytes`/`save_file`/`load_file`) + ordered KV engine + compaction + 500-seed torn-write/bit-flip crash-recovery chaos sweep (4-for-4 bit-identical digest `0x2369e6641f924181` across JIT, AOT, zero-`cc` ARM64, and WASI; `16/16` inline tests, ZERO `parser.rs` edits) |
+| **`trace`** *(zero-reg)* | `trace/{lib,recorder,usdt}` | Zero-registration RFD0009 UltraTrace observability library: lock-free `TraceRecorder` flight recorder + inclusive/exclusive self-time & allocator profiler + Perfetto/Chrome Trace JSON + folded FlameGraph stacks (`tr_*`) plus Linux ELF `.note.stapsdt` (`NT_STAPSDT`) & macOS Mach-O `LC_SYMTAB` (`nlist_64`) builders (`stapsdt_*`/`macho_symtab_*`; `13/13` inline tests, ZERO `parser.rs` edits) |
 
 ---
 

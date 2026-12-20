@@ -431,7 +431,95 @@ pub(crate) fn parse_io_block_with_ctx(
         consts,
         tmp_counter: 0,
     };
-    parse_io_subblock(lines, &mut ctx)
+    let mut stmts = parse_io_subblock(lines, &mut ctx)?;
+    // Eagerly resolve `__fmt_push` for locally-known `bytes` bindings (e.g. `s:bytes = ...`,
+    // `s = bytes_new`, `s = fmt "..."`) before `Module::finalize()` strips `__struct_cast`.
+    let mut bytes_vars = std::collections::HashSet::new();
+    lower_local_fmt_push(&mut stmts, &mut bytes_vars, &mut ctx.tmp_counter);
+    Ok(stmts)
+}
+
+fn is_bytes_producing_expr(expr: &IoExpr, bytes_vars: &std::collections::HashSet<String>) -> bool {
+    match expr {
+        IoExpr::BytesNew { .. }
+        | IoExpr::FileRead { .. }
+        | IoExpr::IoReadAll { .. }
+        | IoExpr::DirList { .. }
+        | IoExpr::DirListTyped { .. }
+        | IoExpr::EnvGet { .. }
+        | IoExpr::MemSha256 { .. }
+        | IoExpr::MemCompress { .. }
+        | IoExpr::MemDecompress { .. } => true,
+        IoExpr::ExtCall { name, args } if name == "__struct_cast" => {
+            matches!(args.first(), Some(IoArg::Str(ty)) if ty == "bytes")
+        }
+        IoExpr::Val(IoArg::Var(v)) => bytes_vars.contains(v),
+        IoExpr::Sel { t, f, .. } => {
+            matches!(t, IoArg::Var(v) if bytes_vars.contains(v))
+                && matches!(f, IoArg::Var(v) if bytes_vars.contains(v))
+        }
+        _ => false,
+    }
+}
+
+fn lower_local_fmt_push(
+    stmts: &mut Vec<IoStmt>,
+    bytes_vars: &mut std::collections::HashSet<String>,
+    tmp_counter: &mut usize,
+) {
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut stmt in std::mem::take(stmts) {
+        match &mut stmt {
+            IoStmt::Expr(IoExpr::ExtCall { name, args })
+                if name == "__fmt_push" && args.len() == 2 =>
+            {
+                let buf = args[0].clone();
+                let val = args[1].clone();
+                if let IoArg::Var(ref v) = val
+                    && bytes_vars.contains(v)
+                {
+                    let (p_var, l_var) = emit_bytes_slice(val, tmp_counter, &mut out);
+                    out.push(IoStmt::BytesPush {
+                        buf,
+                        ptr: IoArg::Var(p_var),
+                        len: IoArg::Var(l_var),
+                    });
+                    continue;
+                }
+            }
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                if is_bytes_producing_expr(expr, bytes_vars) {
+                    bytes_vars.insert(name.clone());
+                } else {
+                    bytes_vars.remove(name);
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut then_bv = bytes_vars.clone();
+                let mut else_bv = bytes_vars.clone();
+                lower_local_fmt_push(body, &mut then_bv, tmp_counter);
+                lower_local_fmt_push(else_body, &mut else_bv, tmp_counter);
+                bytes_vars.retain(|k| then_bv.contains(k) && else_bv.contains(k));
+                for k in then_bv {
+                    if else_bv.contains(&k) {
+                        bytes_vars.insert(k);
+                    }
+                }
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                let mut loop_bv = bytes_vars.clone();
+                lower_local_fmt_push(body, &mut loop_bv, tmp_counter);
+                bytes_vars.retain(|k| loop_bv.contains(k));
+            }
+            _ => {}
+        }
+        out.push(stmt);
+    }
+    *stmts = out;
 }
 
 fn parse_io_subblock(
@@ -835,10 +923,319 @@ fn desugar_expr(
         return Ok(vec![res_var]);
     }
 
+    // 2b. Zero-overhead compile-time string interpolation: `fmt "literal {expr} ..."`
+    if cur.len() == 2 && cur[0] == "fmt" && cur[1].starts_with('"') && cur[1].ends_with('"') {
+        let buf_var = desugar_fmt_template(&cur[1], false, line_no, state, tmp_counter, pre)?;
+        return Ok(vec![buf_var]);
+    }
+
     // 3. Flatten parenthesized sub-expressions, indexing, embedded inline `if`, and field reads.
     let flat = desugar_parens(cur, line_no, state, tmp_counter, pre)?;
     // 4. Lower remaining non-short-circuiting infix ops, unary `!`/`-`, and handle shorthands.
     desugar_infix(&flat, line_no, state, tmp_counter, pre)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FmtHint {
+    Auto,
+    Bytes,
+    Int,
+}
+
+enum FmtPart {
+    Lit(String),
+    Expr(String, FmtHint),
+}
+
+fn parse_fmt_template(inner: &str, line_no: usize) -> Result<Vec<FmtPart>, ParseError> {
+    let mut parts: Vec<FmtPart> = Vec::new();
+    let mut lit = String::new();
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '{' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                lit.push('{');
+                i += 2;
+                continue;
+            }
+            if !lit.is_empty() {
+                parts.push(FmtPart::Lit(std::mem::take(&mut lit)));
+            }
+            i += 1;
+            let start = i;
+            let mut depth_paren = 0usize;
+            let mut depth_brack = 0usize;
+            let mut in_dq = false;
+            let mut in_sq = false;
+            let mut found_close = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if in_dq {
+                    if c == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if c == '"' {
+                        in_dq = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if in_sq {
+                    if c == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if c == '\'' {
+                        in_sq = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match c {
+                    '"' => in_dq = true,
+                    '\'' => in_sq = true,
+                    '(' => depth_paren += 1,
+                    ')' => depth_paren = depth_paren.saturating_sub(1),
+                    '[' => depth_brack += 1,
+                    ']' => depth_brack = depth_brack.saturating_sub(1),
+                    '}' if depth_paren == 0 && depth_brack == 0 => {
+                        found_close = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if !found_close {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "unclosed `{` in `fmt` string template".into(),
+                });
+            }
+            let hole: String = chars[start..i].iter().collect();
+            i += 1; // consume '}'
+            let hole_trim = hole.trim();
+            if hole_trim.is_empty() {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "empty `{}` interpolation in `fmt` string template".into(),
+                });
+            }
+            // Check for top-level `:s` or `:i` format hint suffix outside quotes/parens.
+            let mut colon_idx: Option<usize> = None;
+            let hchars: Vec<char> = hole_trim.chars().collect();
+            let mut dp = 0usize;
+            let mut db = 0usize;
+            let mut hdq = false;
+            let mut hsq = false;
+            let mut j = 0usize;
+            while j < hchars.len() {
+                let c = hchars[j];
+                if hdq {
+                    if c == '\\' && j + 1 < hchars.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == '"' {
+                        hdq = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if hsq {
+                    if c == '\\' && j + 1 < hchars.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == '\'' {
+                        hsq = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                match c {
+                    '"' => hdq = true,
+                    '\'' => hsq = true,
+                    '(' => dp += 1,
+                    ')' => dp = dp.saturating_sub(1),
+                    '[' => db += 1,
+                    ']' => db = db.saturating_sub(1),
+                    ':' if dp == 0 && db == 0 => colon_idx = Some(j),
+                    _ => {}
+                }
+                j += 1;
+            }
+            let (expr_str, hint) = if let Some(ci) = colon_idx {
+                let lhs: String = hchars[..ci].iter().collect();
+                let rhs: String = hchars[ci + 1..].iter().collect();
+                let rhs_t = rhs.trim();
+                let h = match rhs_t {
+                    "s" => FmtHint::Bytes,
+                    "i" => FmtHint::Int,
+                    other => {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: format!(
+                                "unknown `fmt` format hint `:{other}` (expected `:s` for bytes/string or `:i` for i64)"
+                            ),
+                        });
+                    }
+                };
+                (lhs.trim().to_string(), h)
+            } else {
+                (hole_trim.to_string(), FmtHint::Auto)
+            };
+            if expr_str.is_empty() {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "empty expression before format hint in `fmt` string template".into(),
+                });
+            }
+            parts.push(FmtPart::Expr(expr_str, hint));
+        } else if ch == '}' {
+            if i + 1 < chars.len() && chars[i + 1] == '}' {
+                lit.push('}');
+                i += 2;
+                continue;
+            }
+            return Err(ParseError {
+                line: line_no,
+                message: "unmatched `}` in `fmt` string template (use `}}` for literal `}`)".into(),
+            });
+        } else {
+            lit.push(ch);
+            i += 1;
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(FmtPart::Lit(lit));
+    }
+    Ok(parts)
+}
+
+fn desugar_fmt_template(
+    tmpl_tok: &str,
+    append_newline: bool,
+    line_no: usize,
+    state: Option<&StateSchema>,
+    tmp_counter: &mut usize,
+    pre: &mut Vec<IoStmt>,
+) -> Result<String, ParseError> {
+    let inner = &tmpl_tok[1..tmpl_tok.len() - 1];
+    let mut parts = parse_fmt_template(inner, line_no)?;
+    if append_newline {
+        match parts.last_mut() {
+            Some(FmtPart::Lit(s)) => s.push('\n'),
+            _ => parts.push(FmtPart::Lit("\n".to_string())),
+        }
+    }
+    let mut est_cap = 0usize;
+    for p in &parts {
+        match p {
+            FmtPart::Lit(s) => est_cap += s.len(),
+            FmtPart::Expr(_, _) => est_cap += 16,
+        }
+    }
+    let cap = est_cap.max(64) as i64;
+    let buf_var = format!("__fmt_{}", *tmp_counter);
+    *tmp_counter += 1;
+    pre.push(IoStmt::Let {
+        name: buf_var.clone(),
+        expr: IoExpr::BytesNew {
+            cap: IoArg::Lit(cap),
+        },
+    });
+    for part in parts {
+        match part {
+            FmtPart::Lit(s) => {
+                if !s.is_empty() {
+                    let slen = s.len() as i64;
+                    pre.push(IoStmt::BytesPush {
+                        buf: IoArg::Var(buf_var.clone()),
+                        ptr: IoArg::Str(s),
+                        len: IoArg::Lit(slen),
+                    });
+                }
+            }
+            FmtPart::Expr(expr_src, hint) => {
+                let etoks = tokenize_io_line(&expr_src).map_err(|m| ParseError {
+                    line: line_no,
+                    message: format!("invalid `fmt` expression `{expr_src}`: {m}"),
+                })?;
+                if etoks.is_empty() {
+                    return Err(ParseError {
+                        line: line_no,
+                        message: "empty expression in `fmt` interpolation".into(),
+                    });
+                }
+                let eflat = desugar_expr(&etoks, line_no, state, tmp_counter, pre)?;
+                let eexpr = parse_io_expr(&eflat, line_no, state)?;
+                let val_arg = match eexpr {
+                    IoExpr::Val(a) => a,
+                    other => {
+                        let tmp = format!("__fmte_{}", *tmp_counter);
+                        *tmp_counter += 1;
+                        pre.push(IoStmt::Let {
+                            name: tmp.clone(),
+                            expr: other,
+                        });
+                        IoArg::Var(tmp)
+                    }
+                };
+                match hint {
+                    FmtHint::Int => {
+                        pre.push(IoStmt::BytesPushI64 {
+                            buf: IoArg::Var(buf_var.clone()),
+                            val: val_arg,
+                        });
+                    }
+                    FmtHint::Bytes => {
+                        if let IoArg::Str(s) = val_arg {
+                            let slen = s.len() as i64;
+                            pre.push(IoStmt::BytesPush {
+                                buf: IoArg::Var(buf_var.clone()),
+                                ptr: IoArg::Str(s),
+                                len: IoArg::Lit(slen),
+                            });
+                        } else {
+                            let (p_var, l_var) = emit_bytes_slice(val_arg, tmp_counter, pre);
+                            pre.push(IoStmt::BytesPush {
+                                buf: IoArg::Var(buf_var.clone()),
+                                ptr: IoArg::Var(p_var),
+                                len: IoArg::Var(l_var),
+                            });
+                        }
+                    }
+                    FmtHint::Auto => match val_arg {
+                        IoArg::Str(s) => {
+                            let slen = s.len() as i64;
+                            pre.push(IoStmt::BytesPush {
+                                buf: IoArg::Var(buf_var.clone()),
+                                ptr: IoArg::Str(s),
+                                len: IoArg::Lit(slen),
+                            });
+                        }
+                        IoArg::Lit(_) => {
+                            pre.push(IoStmt::BytesPushI64 {
+                                buf: IoArg::Var(buf_var.clone()),
+                                val: val_arg,
+                            });
+                        }
+                        IoArg::Var(_) => {
+                            pre.push(IoStmt::Expr(IoExpr::ExtCall {
+                                name: "__fmt_push".to_string(),
+                                args: vec![IoArg::Var(buf_var.clone()), val_arg],
+                            }));
+                        }
+                    },
+                }
+            }
+        }
+    }
+    Ok(buf_var)
 }
 
 /// Desugars whitespace-separated non-short-circuiting infix expressions (`a + b * c`, `!x`)
@@ -1351,6 +1748,15 @@ fn desugar_parens(
             });
             flat.push(tmp);
             i += 1;
+        } else if i > 0 && toks[i] == "clock_ns" {
+            let tmp = format!("__sub_{}", *tmp_counter);
+            *tmp_counter += 1;
+            pre.push(IoStmt::Let {
+                name: tmp.clone(),
+                expr: IoExpr::ClockNs,
+            });
+            flat.push(tmp);
+            i += 1;
         } else {
             flat.push(toks[i].clone());
             i += 1;
@@ -1507,6 +1913,7 @@ fn parse_match_block(
                             | "for_runs"
                             | "match"
                             | "pmatch"
+                            | "pmatch_env"
                     )
                 {
                     inner_depth += 1;
@@ -1623,49 +2030,68 @@ fn has_top_level_arrow(code: &str) -> bool {
     false
 }
 
-/// Parses `pmatch <tag_expr> <Proto>\n  Variant => ...\n  _ => ...\nend` into a compile-time
-/// exhaustiveness check marker (`__pmatch_check`) plus a zero-cost `if/elif` chain over
-/// `__proto_tag(Proto, Variant)`.
+/// Parses `pmatch [@env] <tag_or_env_expr> <Proto>` (and `pmatch_env <env_expr> <Proto>`)
+/// into a compile-time exhaustiveness check marker (`__pmatch_check`), optional payload/reply
+/// destructuring with compile-time arity checking (`__pmatch_arity_check`), plus a zero-cost
+/// `if/elif` chain over `__proto_tag(Proto, Variant)`.
 fn parse_pmatch_block(
     expr_toks: &[String],
     line_no: usize,
     lines: &[(usize, String)],
     pos: &mut usize,
     ctx: &mut IoParseCtx<'_>,
+    mut explicit_env: bool,
 ) -> Result<Vec<IoStmt>, ParseError> {
-    if expr_toks.len() < 2 {
+    let kw = if explicit_env { "pmatch_env" } else { "pmatch" };
+    let head_slice = if !explicit_env && expr_toks.len() >= 3 && expr_toks[0] == "@env" {
+        explicit_env = true;
+        &expr_toks[1..]
+    } else {
+        expr_toks
+    };
+    if head_slice.len() < 2 {
         return Err(ParseError {
             line: line_no,
-            message: "pmatch expects: pmatch <tag_expr> <Protocol>".into(),
+            message: if explicit_env {
+                "pmatch @env expects: pmatch @env <env_expr> <Protocol>".into()
+            } else {
+                "pmatch expects: pmatch <tag_or_env_expr> <Protocol>".into()
+            },
         });
     }
-    let proto_name = expr_toks.last().unwrap().clone();
+    let proto_name = head_slice.last().unwrap().clone();
     if !is_ident(&proto_name) {
         return Err(ParseError {
             line: line_no,
-            message: format!("invalid protocol name `{proto_name}` in `pmatch`"),
+            message: format!("invalid protocol name `{proto_name}` in `{kw}`"),
         });
     }
-    let tag_toks = &expr_toks[..expr_toks.len() - 1];
+    let head_toks = &head_slice[..head_slice.len() - 1];
     let mut out = Vec::new();
     let flat_in = desugar_expr(
-        tag_toks,
+        head_toks,
         line_no,
         ctx.state,
         &mut ctx.tmp_counter,
         &mut out,
     )?;
-    let scrut_expr = parse_io_expr(&flat_in, line_no, ctx.state)?;
+    let head_expr = parse_io_expr(&flat_in, line_no, ctx.state)?;
+    let env_var = format!("__pmenv_{}", ctx.tmp_counter);
     let scrut_var = format!("__pmatch_{}", ctx.tmp_counter);
     ctx.tmp_counter += 1;
-    out.push(IoStmt::Let {
-        name: scrut_var.clone(),
-        expr: scrut_expr,
-    });
 
-    let mut arms: Vec<(usize, Vec<String>, bool, Vec<IoStmt>)> = Vec::new();
+    struct ParsedPmatchArm {
+        pats: Vec<String>,
+        is_wild: bool,
+        payload_binders: Vec<String>,
+        reply_binders: Vec<String>,
+        body: Vec<IoStmt>,
+    }
+
+    let mut arms: Vec<ParsedPmatchArm> = Vec::new();
     let mut check_args: Vec<IoArg> = vec![IoArg::Str(proto_name.clone()), IoArg::Lit(0)];
     let mut has_wildcard = false;
+    let mut has_any_binders = false;
     let mut found_end = false;
 
     while *pos < lines.len() {
@@ -1682,21 +2108,95 @@ fn parse_pmatch_block(
         let Some((lhs_raw, rhs_raw)) = code.split_once("=>") else {
             return Err(ParseError {
                 line: *ln,
-                message: format!("pmatch arm expected `<Variant> => <stmts>`, got `{code}`"),
+                message: format!("{kw} arm expected `<Variant> => <stmts>`, got `{code}`"),
             });
         };
         let lhs = lhs_raw.trim();
         let mut is_wild = false;
         let mut pats: Vec<String> = Vec::new();
+        let mut payload_binders: Vec<String> = Vec::new();
+        let mut reply_binders: Vec<String> = Vec::new();
         if lhs == "_" {
             if has_wildcard {
                 return Err(ParseError {
                     line: *ln,
-                    message: format!("duplicate wildcard `_` arm in `pmatch` on `{proto_name}`"),
+                    message: format!("duplicate wildcard `_` arm in `{kw}` on `{proto_name}`"),
                 });
             }
             is_wild = true;
             has_wildcard = true;
+        } else if !lhs.contains('|') {
+            let pat_words: Vec<&str> = lhs.split_whitespace().collect();
+            if pat_words.is_empty() {
+                return Err(ParseError {
+                    line: *ln,
+                    message: format!("empty arm pattern in `{kw}` on `{proto_name}`"),
+                });
+            }
+            let vtok = pat_words[0];
+            let vname = if is_ident(vtok) {
+                check_args.push(IoArg::Str(vtok.to_string()));
+                vtok.to_string()
+            } else if let Some((_p, v)) = split_field_access(vtok) {
+                check_args.push(IoArg::Str(vtok.to_string()));
+                v.to_string()
+            } else {
+                return Err(ParseError {
+                    line: *ln,
+                    message: format!(
+                        "invalid variant pattern `{vtok}` in `{kw}` on `{proto_name}` (expected variant name or `_`)"
+                    ),
+                });
+            };
+            for &btok in &pat_words[1..] {
+                has_any_binders = true;
+                if let Some(rname) = btok.strip_prefix('@') {
+                    if rname != "_" && !is_ident(rname) {
+                        return Err(ParseError {
+                            line: *ln,
+                            message: format!(
+                                "invalid reply binder `{btok}` in `{kw}` on `{proto_name}.{vname}` (expected `@ident` or `@_`)"
+                            ),
+                        });
+                    }
+                    if reply_binders.len() >= 2 {
+                        return Err(ParseError {
+                            line: *ln,
+                            message: format!(
+                                "too many reply binders in `{kw}` on `{proto_name}.{vname}` (at most 2: `@reply_aid @reply_id`)"
+                            ),
+                        });
+                    }
+                    reply_binders.push(rname.to_string());
+                } else {
+                    if !reply_binders.is_empty() {
+                        return Err(ParseError {
+                            line: *ln,
+                            message: format!(
+                                "payload binder `{btok}` cannot appear after `@reply` binder in `{kw}` on `{proto_name}.{vname}`"
+                            ),
+                        });
+                    }
+                    if btok != "_" && !is_ident(btok) {
+                        return Err(ParseError {
+                            line: *ln,
+                            message: format!(
+                                "invalid payload binder `{btok}` in `{kw}` on `{proto_name}.{vname}` (expected identifier or `_`)"
+                            ),
+                        });
+                    }
+                    if payload_binders.len() >= 2 {
+                        return Err(ParseError {
+                            line: *ln,
+                            message: format!(
+                                "too many payload binders in `{kw}` on `{proto_name}.{vname}` (protocol variants support at most 2 payload fields)"
+                            ),
+                        });
+                    }
+                    payload_binders.push(btok.to_string());
+                }
+            }
+            pats.push(vname);
         } else {
             for p_raw in lhs.split('|') {
                 let pt = p_raw.trim();
@@ -1708,7 +2208,7 @@ fn parse_pmatch_block(
                         return Err(ParseError {
                             line: *ln,
                             message: format!(
-                                "duplicate wildcard `_` arm in `pmatch` on `{proto_name}`"
+                                "duplicate wildcard `_` arm in `{kw}` on `{proto_name}`"
                             ),
                         });
                     }
@@ -1724,7 +2224,7 @@ fn parse_pmatch_block(
                     return Err(ParseError {
                         line: *ln,
                         message: format!(
-                            "invalid variant pattern `{pt}` in `pmatch` on `{proto_name}` (expected variant name or `_`)"
+                            "invalid variant pattern `{pt}` in `{kw}` on `{proto_name}` (expected variant name or `_`)"
                         ),
                     });
                 }
@@ -1732,7 +2232,7 @@ fn parse_pmatch_block(
             if !is_wild && pats.is_empty() {
                 return Err(ParseError {
                     line: *ln,
-                    message: format!("empty arm pattern in `pmatch` on `{proto_name}`"),
+                    message: format!("empty arm pattern in `{kw}` on `{proto_name}`"),
                 });
             }
         }
@@ -1778,6 +2278,7 @@ fn parse_pmatch_block(
                             | "for_runs"
                             | "match"
                             | "pmatch"
+                            | "pmatch_env"
                     )
                 {
                     inner_depth += 1;
@@ -1790,13 +2291,39 @@ fn parse_pmatch_block(
         }
 
         let body = parse_io_subblock(&arm_lines, ctx)?;
-        arms.push((*ln, pats, is_wild, body));
+        arms.push(ParsedPmatchArm {
+            pats,
+            is_wild,
+            payload_binders,
+            reply_binders,
+            body,
+        });
     }
 
     if !found_end {
         return Err(ParseError {
             line: line_no,
-            message: "unclosed `pmatch` block (missing `end`)".into(),
+            message: format!("unclosed `{kw}` block (missing `end`)"),
+        });
+    }
+
+    let use_env = explicit_env || has_any_binders;
+    if use_env {
+        out.push(IoStmt::Let {
+            name: env_var.clone(),
+            expr: head_expr,
+        });
+        out.push(IoStmt::Let {
+            name: scrut_var.clone(),
+            expr: IoExpr::VecGet {
+                vec: IoArg::Var(env_var.clone()),
+                idx: IoArg::Lit(0),
+            },
+        });
+    } else {
+        out.push(IoStmt::Let {
+            name: scrut_var.clone(),
+            expr: head_expr,
         });
     }
 
@@ -1809,11 +2336,49 @@ fn parse_pmatch_block(
     // Separate optional wildcard fallback so arm ordering never drops non-wildcard arms.
     let mut else_chain: Vec<IoStmt> = Vec::new();
     let mut variant_arms: Vec<(Vec<String>, Vec<IoStmt>)> = Vec::new();
-    for (_ln, pats, is_wild, body) in arms {
-        if is_wild {
-            else_chain = body;
+    for arm in arms {
+        if arm.is_wild {
+            else_chain = arm.body;
         } else {
-            variant_arms.push((pats, body));
+            let mut full_body = Vec::new();
+            if use_env && (!arm.payload_binders.is_empty() || !arm.reply_binders.is_empty()) {
+                for (idx, bname) in arm.payload_binders.iter().enumerate() {
+                    if bname != "_" {
+                        full_body.push(IoStmt::Let {
+                            name: bname.clone(),
+                            expr: IoExpr::VecGet {
+                                vec: IoArg::Var(env_var.clone()),
+                                idx: IoArg::Lit((idx + 1) as i64),
+                            },
+                        });
+                    }
+                }
+                for (idx, rname) in arm.reply_binders.iter().enumerate() {
+                    if rname != "_" {
+                        full_body.push(IoStmt::Let {
+                            name: rname.clone(),
+                            expr: IoExpr::VecGet {
+                                vec: IoArg::Var(env_var.clone()),
+                                idx: IoArg::Lit((idx + 3) as i64),
+                            },
+                        });
+                    }
+                }
+                let vname = arm.pats.first().cloned().unwrap_or_default();
+                full_body.push(IoStmt::Expr(IoExpr::ExtCall {
+                    name: "__pmatch_arity_check".to_string(),
+                    args: vec![
+                        IoArg::Str(proto_name.clone()),
+                        IoArg::Str(vname),
+                        IoArg::Lit(arm.payload_binders.len() as i64),
+                        IoArg::Lit(arm.reply_binders.len() as i64),
+                        IoArg::Str(arm.payload_binders.first().cloned().unwrap_or_default()),
+                        IoArg::Str(arm.payload_binders.get(1).cloned().unwrap_or_default()),
+                    ],
+                }));
+            }
+            full_body.extend(arm.body);
+            variant_arms.push((arm.pats, full_body));
         }
     }
 
@@ -2341,8 +2906,147 @@ fn parse_io_stmts_until(
                 out.extend(stmts);
             }
             "pmatch" => {
-                let stmts = parse_pmatch_block(&toks[1..], *line_no, lines, pos, ctx)?;
+                let stmts = parse_pmatch_block(&toks[1..], *line_no, lines, pos, ctx, false)?;
                 out.extend(stmts);
+            }
+            "pmatch_env" => {
+                let stmts = parse_pmatch_block(&toks[1..], *line_no, lines, pos, ctx, true)?;
+                out.extend(stmts);
+            }
+            "print" | "println" => {
+                let append_nl = head == "println";
+                if toks.len() == 1 {
+                    if append_nl {
+                        out.push(IoStmt::Expr(IoExpr::IoWrite {
+                            fd: IoArg::Lit(1),
+                            ptr: IoArg::Str("\n".to_string()),
+                            len: IoArg::Lit(1),
+                        }));
+                    } else {
+                        return Err(ParseError {
+                            line: *line_no,
+                            message: "print expects an argument".into(),
+                        });
+                    }
+                } else if toks.len() == 2 && toks[1].starts_with('"') && toks[1].ends_with('"') {
+                    let inner = &toks[1][1..toks[1].len() - 1];
+                    if !inner.contains('{') && !inner.contains('}') {
+                        let mut s = inner.to_string();
+                        if append_nl {
+                            s.push('\n');
+                        }
+                        let slen = s.len() as i64;
+                        out.push(IoStmt::Expr(IoExpr::IoWrite {
+                            fd: IoArg::Lit(1),
+                            ptr: IoArg::Str(s),
+                            len: IoArg::Lit(slen),
+                        }));
+                    } else {
+                        let buf_var = desugar_fmt_template(
+                            &toks[1],
+                            append_nl,
+                            *line_no,
+                            ctx.state,
+                            &mut ctx.tmp_counter,
+                            &mut out,
+                        )?;
+                        let (p_var, l_var) = emit_bytes_slice(
+                            IoArg::Var(buf_var),
+                            &mut ctx.tmp_counter,
+                            &mut out,
+                        );
+                        out.push(IoStmt::Expr(IoExpr::IoWrite {
+                            fd: IoArg::Lit(1),
+                            ptr: IoArg::Var(p_var),
+                            len: IoArg::Var(l_var),
+                        }));
+                    }
+                } else {
+                    let rhs_in = desugar_expr(
+                        &toks[1..],
+                        *line_no,
+                        ctx.state,
+                        &mut ctx.tmp_counter,
+                        &mut out,
+                    )?;
+                    let rhs_expr = parse_io_expr(&rhs_in, *line_no, ctx.state)?;
+                    let val_arg = match rhs_expr {
+                        IoExpr::Val(a) => a,
+                        other => {
+                            let tmp = format!("__pr_{}", ctx.tmp_counter);
+                            ctx.tmp_counter += 1;
+                            out.push(IoStmt::Let {
+                                name: tmp.clone(),
+                                expr: other,
+                            });
+                            IoArg::Var(tmp)
+                        }
+                    };
+                    if let IoArg::Var(ref v) = val_arg
+                        && v.starts_with("__fmt_")
+                    {
+                        if append_nl {
+                            out.push(IoStmt::BytesPushU8 {
+                                buf: val_arg.clone(),
+                                byte: IoArg::Lit(10),
+                            });
+                        }
+                        let (p_var, l_var) =
+                            emit_bytes_slice(val_arg, &mut ctx.tmp_counter, &mut out);
+                        out.push(IoStmt::Expr(IoExpr::IoWrite {
+                            fd: IoArg::Lit(1),
+                            ptr: IoArg::Var(p_var),
+                            len: IoArg::Var(l_var),
+                        }));
+                    } else {
+                        let buf_var = format!("__prb_{}", ctx.tmp_counter);
+                        ctx.tmp_counter += 1;
+                        out.push(IoStmt::Let {
+                            name: buf_var.clone(),
+                            expr: IoExpr::BytesNew {
+                                cap: IoArg::Lit(64),
+                            },
+                        });
+                        match val_arg {
+                            IoArg::Str(s) => {
+                                let slen = s.len() as i64;
+                                out.push(IoStmt::BytesPush {
+                                    buf: IoArg::Var(buf_var.clone()),
+                                    ptr: IoArg::Str(s),
+                                    len: IoArg::Lit(slen),
+                                });
+                            }
+                            IoArg::Lit(_) => {
+                                out.push(IoStmt::BytesPushI64 {
+                                    buf: IoArg::Var(buf_var.clone()),
+                                    val: val_arg,
+                                });
+                            }
+                            IoArg::Var(_) => {
+                                out.push(IoStmt::Expr(IoExpr::ExtCall {
+                                    name: "__fmt_push".to_string(),
+                                    args: vec![IoArg::Var(buf_var.clone()), val_arg],
+                                }));
+                            }
+                        }
+                        if append_nl {
+                            out.push(IoStmt::BytesPushU8 {
+                                buf: IoArg::Var(buf_var.clone()),
+                                byte: IoArg::Lit(10),
+                            });
+                        }
+                        let (p_var, l_var) = emit_bytes_slice(
+                            IoArg::Var(buf_var),
+                            &mut ctx.tmp_counter,
+                            &mut out,
+                        );
+                        out.push(IoStmt::Expr(IoExpr::IoWrite {
+                            fd: IoArg::Lit(1),
+                            ptr: IoArg::Var(p_var),
+                            len: IoArg::Var(l_var),
+                        }));
+                    }
+                }
             }
             "" => {
                 // Assignment / compound assignment / typed local / struct field write.

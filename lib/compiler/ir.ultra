@@ -196,10 +196,11 @@ struct __UComp
   pvar_sig_off: i64
   pvar_sig_len: i64
   pvar_count: i64
-  # Active `pmatch` exhaustiveness stack (parallel to cf_kind == 6)
+  # Active `pmatch` / `pmatch_env` exhaustiveness stack (parallel to cf_kind == 6)
   pm_pid: i64
   pm_wild: i64
   pm_seen: i64
+  pm_env: i64
 end
 
 # ---- Opcode constants (4 i64 words per instruction: op, dst, a, b) ----
@@ -1164,6 +1165,295 @@ io __u_parse_psend_or_pcall (c:__UComp, end_pos, is_call)
   c.last_str_id = -1
   return dst
 
+io __u_intern_str (c:__UComp, p, l)
+  sd:bytes = c.str_data
+  so:vec = c.str_off
+  slv:vec = c.str_len
+  start_off = bytes_len sd
+  if l > 0
+    bytes_push sd p l
+  end
+  sid = c.str_count
+  vec_push so start_off
+  vec_push slv l
+  c.str_count = sid + 1
+  return sid
+
+io __u_emit_bytes_push_lit (c:__UComp, buf_s, lit:bytes)
+  ll = bytes_len lit
+  if ll <= 0; return 0; end
+  sid = __u_intern_str c (bytes_ptr lit) ll
+  ps = __u_alloc_tmp c
+  __u_emit c 34 ps sid 0
+  ls = __u_alloc_tmp c
+  __u_emit c 1 ls ll 0
+  __u_emit c 28 0 buf_s 0
+  __u_emit c 28 1 ps 0
+  __u_emit c 28 2 ls 0
+  d = __u_alloc_tmp c
+  __u_emit c 45 d 6 3
+  return 0
+
+io __u_emit_io_write_sid (c:__UComp, sid, slen)
+  fd_s = __u_alloc_tmp c; __u_emit c 1 fd_s 1 0
+  ps = __u_alloc_tmp c; __u_emit c 34 ps sid 0
+  ls = __u_alloc_tmp c; __u_emit c 1 ls slen 0
+  __u_emit c 28 0 fd_s 0
+  __u_emit c 28 1 ps 0
+  __u_emit c 28 2 ls 0
+  d = __u_alloc_tmp c; __u_emit c 45 d 45 3
+  return 0
+
+io __u_emit_io_write_bytes (c:__UComp, buf_s)
+  fd_s = __u_alloc_tmp c; __u_emit c 1 fd_s 1 0
+  ps = __u_alloc_tmp c
+  __u_emit c 28 0 buf_s 0
+  __u_emit c 45 ps 3 1
+  ls = __u_alloc_tmp c
+  __u_emit c 28 0 buf_s 0
+  __u_emit c 45 ls 2 1
+  __u_emit c 28 0 fd_s 0
+  __u_emit c 28 1 ps 0
+  __u_emit c 28 2 ls 0
+  d = __u_alloc_tmp c; __u_emit c 45 d 45 3
+  return 0
+
+io __u_parse_fmt_template (c:__UComp, sid, append_nl)
+  sd:bytes = c.str_data
+  so:vec = c.str_off
+  slv:vec = c.str_len
+  tlen = slv[sid]
+  tmpl = bytes_new (tlen + 1)
+  if tlen > 0
+    bytes_push tmpl ((bytes_ptr sd) + so[sid]) tlen
+  end
+  tp = bytes_ptr tmpl
+  cap = if tlen + 64 > 64 then tlen + 64 else 64 end
+  cap_s = __u_alloc_tmp c
+  __u_emit c 1 cap_s cap 0
+  buf_s = __u_alloc_tmp c
+  __u_emit c 28 0 cap_s 0
+  __u_emit c 45 buf_s 1 1
+  lit = bytes_new 64
+  i = 0
+  while i < tlen
+    ch = ptr_read_u8 tp i
+    if ch == '{'
+      if i + 1 < tlen && (ptr_read_u8 tp (i + 1)) == '{'
+        bytes_push_u8 lit '{'
+        i += 2
+        continue
+      end
+      __u_emit_bytes_push_lit c buf_s lit
+      bytes_clear lit
+      i += 1
+      hs = i
+      dp = 0
+      db = 0
+      in_dq = 0
+      in_sq = 0
+      found_c = 0
+      while i < tlen
+        hc = ptr_read_u8 tp i
+        if in_dq != 0
+          if hc == '\\' && i + 1 < tlen
+            i += 2
+            continue
+          end
+          if hc == '"'; in_dq = 0; end
+          i += 1
+          continue
+        end
+        if in_sq != 0
+          if hc == '\\' && i + 1 < tlen
+            i += 2
+            continue
+          end
+          if hc == '\''; in_sq = 0; end
+          i += 1
+          continue
+        end
+        if hc == '"'
+          in_dq = 1
+        elif hc == '\''
+          in_sq = 1
+        elif hc == '('
+          dp += 1
+        elif hc == ')'
+          if dp > 0; dp -= 1; end
+        elif hc == '['
+          db += 1
+        elif hc == ']'
+          if db > 0; db -= 1; end
+        elif hc == '}' && dp == 0 && db == 0
+          found_c = 1
+          break
+        end
+        i += 1
+      end
+      if found_c == 0
+        __u_err c "unclosed '{' in fmt string template" 35
+        return 0
+      end
+      he = i
+      i += 1
+      while hs < he
+        wc = ptr_read_u8 tp hs
+        if wc == ' ' || wc == '\t' || wc == '\r' || wc == '\n'
+          hs += 1
+        else
+          break
+        end
+      end
+      while he > hs
+        wc = ptr_read_u8 tp (he - 1)
+        if wc == ' ' || wc == '\t' || wc == '\r' || wc == '\n'
+          he -= 1
+        else
+          break
+        end
+      end
+      if hs >= he
+        __u_err c "empty '{}' interpolation in fmt string template" 47
+        return 0
+      end
+      # Scan top-level `:` hint suffix outside parens/brackets/quotes
+      colon_pos = -1
+      dp2 = 0
+      db2 = 0
+      dq2 = 0
+      sq2 = 0
+      j = hs
+      while j < he
+        hc = ptr_read_u8 tp j
+        if dq2 != 0
+          if hc == '\\' && j + 1 < he; j += 2; continue; end
+          if hc == '"'; dq2 = 0; end
+          j += 1; continue
+        end
+        if sq2 != 0
+          if hc == '\\' && j + 1 < he; j += 2; continue; end
+          if hc == '\''; sq2 = 0; end
+          j += 1; continue
+        end
+        if hc == '"'; dq2 = 1
+        elif hc == '\''; sq2 = 1
+        elif hc == '('; dp2 += 1
+        elif hc == ')'; if dp2 > 0; dp2 -= 1; end
+        elif hc == '['; db2 += 1
+        elif hc == ']'; if db2 > 0; db2 -= 1; end
+        elif hc == ':' && dp2 == 0 && db2 == 0
+          colon_pos = j
+        end
+        j += 1
+      end
+      hint = 0
+      expr_end = he
+      if colon_pos >= 0
+        hs_r = colon_pos + 1
+        he_r = he
+        while hs_r < he_r && ((ptr_read_u8 tp hs_r) == ' ' || (ptr_read_u8 tp hs_r) == '\t')
+          hs_r += 1
+        end
+        while he_r > hs_r && ((ptr_read_u8 tp (he_r - 1)) == ' ' || (ptr_read_u8 tp (he_r - 1)) == '\t')
+          he_r -= 1
+        end
+        if he_r - hs_r == 1 && (ptr_read_u8 tp hs_r) == 's'
+          hint = 1
+        elif he_r - hs_r == 1 && (ptr_read_u8 tp hs_r) == 'i'
+          hint = 2
+        else
+          __u_err c "unknown fmt format hint (expected :s or :i)" 43
+          return 0
+        end
+        expr_end = colon_pos
+        while expr_end > hs && ((ptr_read_u8 tp (expr_end - 1)) == ' ' || (ptr_read_u8 tp (expr_end - 1)) == '\t')
+          expr_end -= 1
+        end
+        if hs >= expr_end
+          __u_err c "empty expression before fmt format hint" 39
+          return 0
+        end
+      end
+      # Save outer token arena, tokenize & parse inner expression, restore outer arena
+      old_tb = c.tbuf; old_to = c.toff; old_tl = c.tlen
+      old_tk = c.tkind; old_tv = c.tval
+      old_cnt = c.tcnt; old_pos = c.tpos
+      c.tbuf = bytes_new 64
+      c.toff = vec_new 16
+      c.tlen = vec_new 16
+      c.tkind = vec_new 16
+      c.tval = vec_new 16
+      __u_tokenize c (tp + hs) (expr_end - hs)
+      val_s = 0
+      val_k = 0
+      val_sid = -1
+      if c.had_err == 0
+        if c.tcnt == 0
+          __u_err c "empty expression in fmt interpolation" 37
+        else
+          val_s = __u_parse_expr c c.tcnt 1
+          val_k = c.last_expr_kind
+          val_sid = c.last_str_id
+          if c.had_err == 0 && c.tpos != c.tcnt
+            __u_err c "unexpected trailing tokens in fmt expression" 44
+          end
+        end
+      end
+      c.tbuf = old_tb; c.toff = old_to; c.tlen = old_tl
+      c.tkind = old_tk; c.tval = old_tv
+      c.tcnt = old_cnt; c.tpos = old_pos
+      if c.had_err != 0; return 0; end
+      if hint == 2
+        __u_emit c 28 0 buf_s 0
+        __u_emit c 28 1 val_s 0
+        _dp = __u_alloc_tmp c; __u_emit c 45 _dp 8 2
+      elif hint == 1 || val_k == 1 || val_sid >= 0
+        if val_sid >= 0
+          slv_i:vec = c.str_len
+          ls_i = __u_alloc_tmp c; __u_emit c 1 ls_i slv_i[val_sid] 0
+          __u_emit c 28 0 buf_s 0
+          __u_emit c 28 1 val_s 0
+          __u_emit c 28 2 ls_i 0
+          _dp = __u_alloc_tmp c; __u_emit c 45 _dp 6 3
+        else
+          ps_i = __u_alloc_tmp c
+          __u_emit c 28 0 val_s 0
+          __u_emit c 45 ps_i 3 1
+          ls_i = __u_alloc_tmp c
+          __u_emit c 28 0 val_s 0
+          __u_emit c 45 ls_i 2 1
+          __u_emit c 28 0 buf_s 0
+          __u_emit c 28 1 ps_i 0
+          __u_emit c 28 2 ls_i 0
+          _dp = __u_alloc_tmp c; __u_emit c 45 _dp 6 3
+        end
+      else
+        __u_emit c 28 0 buf_s 0
+        __u_emit c 28 1 val_s 0
+        _dp = __u_alloc_tmp c; __u_emit c 45 _dp 8 2
+      end
+    elif ch == '}'
+      if i + 1 < tlen && (ptr_read_u8 tp (i + 1)) == '}'
+        bytes_push_u8 lit '}'
+        i += 2
+        continue
+      end
+      __u_err c "unmatched '}' in fmt string template (use '}}' for literal '}')" 63
+      return 0
+    else
+      bytes_push_u8 lit ch
+      i += 1
+    end
+  end
+  if append_nl != 0
+    bytes_push_u8 lit 10
+  end
+  __u_emit_bytes_push_lit c buf_s lit
+  c.last_expr_kind = 1
+  c.last_str_id = -1
+  return buf_s
+
 io __u_field_off (c:__UComp, sid, fp, fl)
   fk = bytes_new 32
   bytes_push_i64 fk sid
@@ -1469,7 +1759,7 @@ io __u_parse_atom (c:__UComp, end_pos)
     for ei in 0..nej
       __u_patch_jmp c end_jmps[ei] (vec_len cv)
     end
-    c.last_expr_kind = if res_k >= 1000000 then res_k else 0 end
+    c.last_expr_kind = res_k
     c.last_str_id = -1
     return res
   end
@@ -1587,6 +1877,11 @@ io __u_parse_atom (c:__UComp, end_pos)
     end
     if (__u_tok_eq c pos "pcall" 5) != 0 && (map_has c.loc_map np nl) == 0
       return __u_parse_psend_or_pcall c end_pos 1
+    end
+    if (__u_tok_eq c pos "fmt" 3) != 0 && (map_has c.loc_map np nl) == 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 8
+      fsid = __u_tok_val c (pos + 1)
+      c.tpos = pos + 2
+      return __u_parse_fmt_template c fsid 0
     end
     if (__u_tok_eq c pos "fiber_new" 9) != 0 && (map_has c.loc_map np nl) == 0
       c.tpos = pos + 1
@@ -2403,7 +2698,7 @@ io __u_compile_stmt (c:__UComp)
     end
   end
 
-  # 0b. Protocol match arm inside an active `pmatch` block: `<Variant> (| <Variant>)* => [stmt]` or `_ => [stmt]`
+  # 0b. Protocol match arm inside an active `pmatch` / `pmatch_env` block
   if m_depth > 0 && cfk[m_depth - 1] == 6
     arrow_pos = -1
     _lim_pma = c.tcnt
@@ -2417,9 +2712,11 @@ io __u_compile_stmt (c:__UComp)
       pm_pids:vec = c.pm_pid
       pm_wilds:vec = c.pm_wild
       pm_seens:vec = c.pm_seen
+      pm_envs:vec = c.pm_env
       pidx = (vec_len pm_pids) - 1
       pid = pm_pids[pidx]
       seen:bytes = pm_seens[pidx]
+      env_s = pm_envs[pidx]
       if cfa[m_depth - 1] != 0
         __u_emit c 2 cfl[m_depth - 1] c.last_slot 0
         jmp_end = __u_emit c 26 0 0 0
@@ -2431,6 +2728,13 @@ io __u_compile_stmt (c:__UComp)
         end
       end
       cfa[m_depth - 1] = 1
+      has_pipe = 0
+      for pchk in 0..arrow_pos
+        if (__u_tok_kind c pchk) == 5 && (__u_tok_eq c pchk "|" 1) != 0
+          has_pipe = 1
+          break
+        end
+      end
       if arrow_pos == 1 && (__u_tok_kind c 0) == 1 && (__u_tok_eq c 0 "_" 1) != 0
         if pm_wilds[pidx] != 0
           __u_err c "pmatch: duplicate wildcard '_' arm" 34
@@ -2438,6 +2742,165 @@ io __u_compile_stmt (c:__UComp)
         end
         pm_wilds[pidx] = 1
         cfj[m_depth - 1] = -1
+      elif env_s >= 0 && has_pipe == 0
+        pi = 0
+        # Optional `<Proto>.` prefix before `<Variant>`
+        if pi + 2 < arrow_pos && (__u_tok_kind c pi) == 1 && (__u_tok_kind c (pi + 1)) == 5 && (__u_tok_eq c (pi + 1) "." 1) != 0 && (__u_tok_kind c (pi + 2)) == 1
+          pfx_pid = map_get_i64 c.proto_map (__u_tok_ptr c pi) (__u_tok_len c pi) -1
+          if pfx_pid != pid
+            em = bytes_new 96
+            bytes_push em "pmatch_env: wrong protocol prefix '"
+            bytes_push em (__u_tok_ptr c pi) (__u_tok_len c pi)
+            bytes_push em "' (expected '"
+            __u_append_proto_name c em pid
+            bytes_push em "')"
+            __u_err_bytes c em
+            return 0
+          end
+          pi += 2
+        end
+        if pi >= arrow_pos || (__u_tok_kind c pi) != 1
+          __u_err c "pmatch_env arm expects variant name before '=>'" 47
+          return 0
+        end
+        vp = __u_tok_ptr c pi
+        vl = __u_tok_len c pi
+        vk = bytes_new 48
+        bytes_push_i64 vk pid
+        bytes_push_u8 vk ':'
+        bytes_push vk vp vl
+        tag = map_get_i64 c.pvar_map (bytes_ptr vk) (bytes_len vk) -1
+        if tag < 0
+          em = bytes_new 96
+          bytes_push em "pmatch_env: unknown variant '"
+          bytes_push em vp vl
+          bytes_push em "' on protocol '"
+          __u_append_proto_name c em pid
+          bytes_push em "'"
+          __u_err_bytes c em
+          return 0
+        end
+        if (bytes_get seen tag) != 0
+          em = bytes_new 96
+          bytes_push em "pmatch_env: duplicate arm for variant '"
+          bytes_push em vp vl
+          bytes_push em "' on protocol '"
+          __u_append_proto_name c em pid
+          bytes_push em "'"
+          __u_err_bytes c em
+          return 0
+        end
+        bytes_set seen tag 1
+        pv_s = __u_alloc_tmp c
+        __u_emit c 1 pv_s tag 0
+        eq_s = __u_alloc_tmp c
+        __u_emit c 8 eq_s cfv[m_depth - 1] pv_s
+        cfj[m_depth - 1] = __u_emit c 27 eq_s 0 0
+        # Parse payload binders `[b0 [b1]]` and optional reply binders `[@raid [@rid]]`
+        pi += 1
+        pb_toks = vec_new 4
+        rb_toks = vec_new 4
+        in_reply = 0
+        while pi < arrow_pos
+          if (__u_tok_kind c pi) == 5 && (__u_tok_eq c pi "@" 1) != 0
+            in_reply = 1
+            pi += 1
+            if pi >= arrow_pos || (__u_tok_kind c pi) != 1
+              __u_err c "pmatch_env: expected identifier after '@'" 41
+              return 0
+            end
+            if (vec_len rb_toks) >= 2
+              __u_err c "pmatch_env: at most 2 @reply binders allowed" 44
+              return 0
+            end
+            vec_push rb_toks pi
+            pi += 1
+          else
+            if in_reply != 0
+              __u_err c "pmatch_env: payload binder cannot follow @reply binder" 54
+              return 0
+            end
+            if (__u_tok_kind c pi) != 1
+              __u_err c "pmatch_env: invalid payload binder before '=>'" 46
+              return 0
+            end
+            if (vec_len pb_toks) >= 2
+              __u_err c "pmatch_env: protocol variants support at most 2 payload fields" 62
+              return 0
+            end
+            vec_push pb_toks pi
+            pi += 1
+          end
+        end
+        pvo:vec = c.proto_var_off
+        vid = pvo[pid] + tag
+        varv:vec = c.pvar_arity
+        vhr:vec = c.pvar_has_ret
+        vf0:vec = c.pvar_f0_kind
+        vf1:vec = c.pvar_f1_kind
+        pb_n = vec_len pb_toks
+        rb_n = vec_len rb_toks
+        if pb_n > 0 && pb_n != varv[vid]
+          em = bytes_new 128
+          bytes_push em "pmatch_env: arm '"
+          __u_append_proto_name c em pid
+          bytes_push_u8 em '.'
+          bytes_push em vp vl
+          bytes_push em "' binds "
+          bytes_push_i64 em pb_n
+          bytes_push em " payload variable(s), but variant declares "
+          bytes_push_i64 em varv[vid]
+          bytes_push em " field(s)"
+          __u_err_bytes c em
+          return 0
+        end
+        if rb_n > 0 && vhr[vid] == 0
+          em = bytes_new 128
+          bytes_push em "pmatch_env: arm '"
+          __u_append_proto_name c em pid
+          bytes_push_u8 em '.'
+          bytes_push em vp vl
+          bytes_push em "' binds @reply on fire-and-forget variant"
+          __u_err_bytes c em
+          return 0
+        end
+        for bi in 0..pb_n
+          bt = pb_toks[bi]
+          if (__u_tok_eq c bt "_" 1) == 0
+            bp = __u_tok_ptr c bt
+            bl = __u_tok_len c bt
+            bs = map_get_i64 c.loc_map bp bl -1
+            if bs < 0
+              bs = __u_alloc_tmp c
+              map_set_i64 c.loc_map bp bl bs
+            end
+            bk = if bi == 0 then vf0[vid] else vf1[vid] end
+            map_set_i64 c.loc_kind bp bl bk
+            idx_s = __u_alloc_tmp c
+            __u_emit c 1 idx_s (bi + 1) 0
+            __u_emit c 28 0 env_s 0
+            __u_emit c 28 1 idx_s 0
+            __u_emit c 45 bs 13 2
+          end
+        end
+        for ri in 0..rb_n
+          rt = rb_toks[ri]
+          if (__u_tok_eq c rt "_" 1) == 0
+            rp = __u_tok_ptr c rt
+            rl = __u_tok_len c rt
+            rs = map_get_i64 c.loc_map rp rl -1
+            if rs < 0
+              rs = __u_alloc_tmp c
+              map_set_i64 c.loc_map rp rl rs
+            end
+            map_set_i64 c.loc_kind rp rl 0
+            idx_s = __u_alloc_tmp c
+            __u_emit c 1 idx_s (ri + 3) 0
+            __u_emit c 28 0 env_s 0
+            __u_emit c 28 1 idx_s 0
+            __u_emit c 45 rs 13 2
+          end
+        end
       else
         pi = 0
         acc_eq = -1
@@ -2809,13 +3272,15 @@ io __u_compile_stmt (c:__UComp)
       return 0
     end
     if kind == 6
-      # pmatch end: prove compile-time exhaustiveness unless `_` wildcard arm was written!
+      # pmatch / pmatch_env end: prove compile-time exhaustiveness unless `_` wildcard arm was written!
       pm_pids:vec = c.pm_pid
       pm_wilds:vec = c.pm_wild
       pm_seens:vec = c.pm_seen
+      pm_envs:vec = c.pm_env
       pid = vec_pop pm_pids
       wild = vec_pop pm_wilds
       seen:bytes = vec_pop pm_seens
+      _pe = vec_pop pm_envs
       if wild == 0
         pvo:vec = c.proto_var_off
         pvc:vec = c.proto_var_cnt
@@ -2963,9 +3428,19 @@ io __u_compile_stmt (c:__UComp)
     return 0
   end
 
-  if (__u_tok_eq c 0 "pmatch" 6) != 0
-    if c.tcnt < 3 || (__u_tok_kind c (c.tcnt - 1)) != 1
-      __u_err c "pmatch expects: pmatch <tag_expr> <Proto>" 41
+  if (__u_tok_eq c 0 "pmatch" 6) != 0 || (__u_tok_eq c 0 "pmatch_env" 10) != 0
+    is_env = if (__u_tok_eq c 0 "pmatch_env" 10) != 0 then 1 else 0 end
+    expr_start = 1
+    if is_env == 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 "@" 1) != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_eq c 2 "env" 3) != 0
+      is_env = 1
+      expr_start = 3
+    end
+    if c.tcnt < expr_start + 2 || (__u_tok_kind c (c.tcnt - 1)) != 1
+      if is_env != 0
+        __u_err c "pmatch @env expects: pmatch @env <env_expr> <Proto>" 51
+      else
+        __u_err c "pmatch expects: pmatch <tag_or_env_expr> <Proto>" 48
+      end
       return 0
     end
     pp = __u_tok_ptr c (c.tcnt - 1)
@@ -2979,12 +3454,27 @@ io __u_compile_stmt (c:__UComp)
       __u_err_bytes c em
       return 0
     end
-    c.tpos = 1
-    scrut = __u_parse_expr c (c.tcnt - 1) 1
+    c.tpos = expr_start
+    head_s = __u_parse_expr c (c.tcnt - 1) 1
     if c.had_err != 0; return 0; end
+    head_k = c.last_expr_kind
     if c.tpos != c.tcnt - 1
       __u_err c "unexpected tokens in pmatch header" 34
       return 0
+    end
+    if head_k == 2
+      is_env = 1
+    end
+    env_slot = -1
+    scrut = head_s
+    if is_env != 0
+      env_slot = head_s
+      c0_s = __u_alloc_tmp c
+      __u_emit c 1 c0_s 0 0
+      scrut = __u_alloc_tmp c
+      __u_emit c 28 0 env_slot 0
+      __u_emit c 28 1 c0_s 0
+      __u_emit c 45 scrut 13 2
     end
     res_s = __u_alloc_tmp c
     __u_emit c 1 res_s 0 0
@@ -2997,9 +3487,11 @@ io __u_compile_stmt (c:__UComp)
     pm_pids:vec = c.pm_pid
     pm_wilds:vec = c.pm_wild
     pm_seens:vec = c.pm_seen
+    pm_envs:vec = c.pm_env
     vec_push pm_pids pid
     vec_push pm_wilds 0
     vec_push pm_seens seen
+    vec_push pm_envs env_slot
     vec_push cfk 6
     vec_push cfj -1
     vec_push cfl res_s
@@ -3318,6 +3810,86 @@ io __u_compile_stmt (c:__UComp)
     ps = __u_parse_expr c c.tcnt 1
     if c.had_err != 0; return 0; end
     __u_emit c 33 ps 0 0
+    return 0
+  end
+
+  if (__u_tok_eq c 0 "print" 5) != 0 || (__u_tok_eq c 0 "println" 7) != 0
+    is_nl = if (__u_tok_eq c 0 "println" 7) != 0 then 1 else 0 end
+    if c.tcnt == 1
+      if is_nl != 0
+        nl_sid = __u_intern_str c "\n" 1
+        __u_emit_io_write_sid c nl_sid 1
+        return 0
+      end
+      __u_err c "print expects an argument" 25
+      return 0
+    end
+    if c.tcnt == 2 && (__u_tok_kind c 1) == 8
+      sid = __u_tok_val c 1
+      sd:bytes = c.str_data
+      so:vec = c.str_off
+      slv:vec = c.str_len
+      tp = (bytes_ptr sd) + so[sid]
+      tl = slv[sid]
+      has_br = 0
+      for ti in 0..tl
+        ch = ptr_read_u8 tp ti
+        if ch == '{' || ch == '}'
+          has_br = 1
+          break
+        end
+      end
+      if has_br == 0
+        if is_nl != 0
+          out_s = bytes_new (tl + 1)
+          if tl > 0; bytes_push out_s tp tl; end
+          bytes_push_u8 out_s 10
+          nsid = __u_intern_str c (bytes_ptr out_s) (bytes_len out_s)
+          __u_emit_io_write_sid c nsid (bytes_len out_s)
+        else
+          __u_emit_io_write_sid c sid tl
+        end
+        return 0
+      end
+      fb = __u_parse_fmt_template c sid is_nl
+      if c.had_err != 0; return 0; end
+      __u_emit_io_write_bytes c fb
+      return 0
+    end
+    c.tpos = 1
+    vs = __u_parse_expr c c.tcnt 1
+    if c.had_err != 0; return 0; end
+    vk = c.last_expr_kind
+    vsid = c.last_str_id
+    if vk == 1
+      __u_emit_io_write_bytes c vs
+      if is_nl != 0
+        nl_sid = __u_intern_str c "\n" 1
+        __u_emit_io_write_sid c nl_sid 1
+      end
+    elif vsid >= 0
+      slv2:vec = c.str_len
+      __u_emit_io_write_sid c vsid slv2[vsid]
+      if is_nl != 0
+        nl_sid = __u_intern_str c "\n" 1
+        __u_emit_io_write_sid c nl_sid 1
+      end
+    else
+      cap_s = __u_alloc_tmp c; __u_emit c 1 cap_s 32 0
+      pb = __u_alloc_tmp c
+      __u_emit c 28 0 cap_s 0
+      __u_emit c 45 pb 1 1
+      __u_emit c 28 0 pb 0
+      __u_emit c 28 1 vs 0
+      _d1 = __u_alloc_tmp c; __u_emit c 45 _d1 8 2
+      if is_nl != 0
+        nlc = __u_alloc_tmp c; __u_emit c 1 nlc 10 0
+        __u_emit c 28 0 pb 0
+        __u_emit c 28 1 nlc 0
+        _d2 = __u_alloc_tmp c; __u_emit c 45 _d2 7 2
+      end
+      __u_emit_io_write_bytes c pb
+    end
     return 0
   end
 
@@ -4132,7 +4704,7 @@ io __uf_is_reserved_kw (p, l)
   if l == 7 && ((mem_eq p "io_call" 7) != 0 || (mem_eq p "reg_get" 7) != 0 || (mem_eq p "reg_set" 7) != 0); return 1; end
   if l == 8 && ((mem_eq p "continue" 8) != 0 || (mem_eq p "for_runs" 8) != 0 || (mem_eq p "actor_id" 8) != 0); return 1; end
   if l == 9 && ((mem_eq p "for_lines" 9) != 0 || (mem_eq p "for_split" 9) != 0 || (mem_eq p "assert_eq" 9) != 0 || (mem_eq p "const_get" 9) != 0 || (mem_eq p "const_len" 9) != 0 || (mem_eq p "fiber_new" 9) != 0 || (mem_eq p "actor_ref" 9) != 0); return 1; end
-  if l == 10 && (mem_eq p "fiber_step" 10) != 0; return 1; end
+  if l == 10 && ((mem_eq p "fiber_step" 10) != 0 || (mem_eq p "pmatch_env" 10) != 0); return 1; end
   if l == 11 && (mem_eq p "yield_sleep" 11) != 0; return 1; end
   if l == 12 && (mem_eq p "fiber_result" 12) != 0; return 1; end
   if l == 15 && (mem_eq p "yield_wait_read" 15) != 0; return 1; end
@@ -4414,7 +4986,7 @@ io __uf_classify_stmt (p, l)
   if (__uf_kw_starts p l "elif" 4) != 0 && (__uf_is_assign_after p l 4) == 0; return 3; end
   if (__uf_kw_starts p l "while" 5) != 0 && (__uf_is_assign_after p l 5) == 0; return 5; end
   if (__uf_kw_starts p l "for" 3) != 0 && (__uf_is_assign_after p l 3) == 0; return 6; end
-  if ((__uf_kw_starts p l "for_lines" 9) != 0 || (__uf_kw_starts p l "for_split" 9) != 0 || (__uf_kw_starts p l "for_runs" 8) != 0 || (__uf_kw_starts p l "match" 5) != 0 || (__uf_kw_starts p l "pmatch" 6) != 0)
+  if ((__uf_kw_starts p l "for_lines" 9) != 0 || (__uf_kw_starts p l "for_split" 9) != 0 || (__uf_kw_starts p l "for_runs" 8) != 0 || (__uf_kw_starts p l "match" 5) != 0 || (__uf_kw_starts p l "pmatch" 6) != 0 || (__uf_kw_starts p l "pmatch_env" 10) != 0)
     return 7
   end
   return 0
@@ -5355,6 +5927,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
   c.pm_pid = vec_new 8
   c.pm_wild = vec_new 8
   c.pm_seen = vec_new 8
+  c.pm_env = vec_new 8
 
   if src_p == 0 || src_l <= 0
     c.cur_line = 1
@@ -5938,6 +6511,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear c.pm_pid
       vec_clear c.pm_wild
       vec_clear c.pm_seen
+      vec_clear c.pm_env
       c.cur_fn_ret_kind = 0
       c.next_slot = 0
       c.last_slot = __u_alloc_tmp c
@@ -5970,6 +6544,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear c.pm_pid
       vec_clear c.pm_wild
       vec_clear c.pm_seen
+      vec_clear c.pm_env
       frk_p2:vec = c.fn_ret_kind
       c.cur_fn_ret_kind = frk_p2[cur_fn]
       ar = __u_parse_fn_hdr c 1

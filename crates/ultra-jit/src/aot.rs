@@ -624,6 +624,21 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         ext_ids.insert(ext.alias.clone(), (fid, ext.params.clone(), ext.ret));
     }
 
+    // 5b. Register Cranelift-lowered direct-syscall TCP & kqueue/epoll reactor builtins
+    // (`tcp_read`, `tcp_write`, `tcp_close`, `net_set_nonblock`, `net_poll_*`) without
+    // adding a single byte to `STATIC_RT_C`.
+    register_aot_net_poll_builtins(
+        &mut obj,
+        &mut builder_ctx,
+        frontend_cfg,
+        ptr_ty,
+        cc,
+        &inlined_ios,
+        &rt,
+        &mut ext_ids,
+        &mut sym_ids,
+    )?;
+
     // 6. Declare all `tx` functions implemented in `rt.c` (`__ultra_tx_<idx>`).
     let mut tx_ids: HashMap<String, FuncId> = HashMap::new();
     for (ti, tx) in checked.module.txs.iter().enumerate() {
@@ -714,6 +729,1123 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
 
     let product = obj.finish();
     product.emit().map_err(|e| EvalError::Jit(e.to_string()))
+}
+
+fn collect_used_ext_names(stmts: &[IoStmt], out: &mut HashSet<String>) {
+    fn visit_expr(expr: &IoExpr, out: &mut HashSet<String>) {
+        if let IoExpr::ExtCall { name, .. } = expr {
+            out.insert(name.clone());
+        }
+    }
+    for s in stmts {
+        match s {
+            IoStmt::Let { expr, .. }
+            | IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) } => visit_expr(expr, out),
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                collect_used_ext_names(body, out);
+                collect_used_ext_names(else_body, out);
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => collect_used_ext_names(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn import_libc_fn(
+    obj: &mut ObjectModule,
+    sym_ids: &mut HashMap<String, FuncId>,
+    cc: CallConv,
+    symbol: &str,
+    params: &[types::Type],
+    ret: Option<types::Type>,
+) -> Result<FuncId, EvalError> {
+    if let Some(&existing) = sym_ids.get(symbol) {
+        return Ok(existing);
+    }
+    let mut sig = Signature::new(cc);
+    for &p in params {
+        sig.params.push(AbiParam::new(p));
+    }
+    if let Some(r) = ret {
+        sig.returns.push(AbiParam::new(r));
+    }
+    let id = obj
+        .declare_function(symbol, Linkage::Import, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    sym_ids.insert(symbol.to_string(), id);
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_aot_net_poll_builtins(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    inlined_ios: &[IoDef],
+    rt: &RtImports,
+    ext_ids: &mut HashMap<String, (FuncId, Vec<FfiTy>, FfiTy)>,
+    sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<(), EvalError> {
+    let mut used = HashSet::new();
+    for io in inlined_ios {
+        collect_used_ext_names(&io.body, &mut used);
+    }
+
+    if used.contains("tcp_close") && !ext_ids.contains_key("tcp_close") {
+        ext_ids.insert(
+            "tcp_close".into(),
+            (rt.io_close, vec![FfiTy::I64], FfiTy::I64),
+        );
+    }
+    if used.contains("net_poll_close") && !ext_ids.contains_key("net_poll_close") {
+        ext_ids.insert(
+            "net_poll_close".into(),
+            (rt.io_close, vec![FfiTy::I64], FfiTy::I64),
+        );
+    }
+    if used.contains("net_set_nonblock") && !ext_ids.contains_key("net_set_nonblock") {
+        let fid =
+            define_aot_net_set_nonblock(obj, builder_ctx, frontend_cfg, cc, rt.io_set_nonblock)?;
+        ext_ids.insert(
+            "net_set_nonblock".into(),
+            (fid, vec![FfiTy::I64], FfiTy::I64),
+        );
+    }
+    if used.contains("tcp_read") && !ext_ids.contains_key("tcp_read") {
+        let malloc_id = import_libc_fn(obj, sym_ids, cc, "malloc", &[types::I64], Some(ptr_ty))?;
+        let free_id = import_libc_fn(obj, sym_ids, cc, "free", &[ptr_ty], None)?;
+        let fid = define_aot_tcp_read(
+            obj,
+            builder_ctx,
+            frontend_cfg,
+            ptr_ty,
+            cc,
+            rt.io_read,
+            rt.bytes_push,
+            malloc_id,
+            free_id,
+        )?;
+        ext_ids.insert(
+            "tcp_read".into(),
+            (fid, vec![FfiTy::I64, FfiTy::I64, FfiTy::I64], FfiTy::I64),
+        );
+    }
+    if used.contains("tcp_write") && !ext_ids.contains_key("tcp_write") {
+        let write_id = import_libc_fn(
+            obj,
+            sym_ids,
+            cc,
+            "write",
+            &[types::I32, ptr_ty, types::I64],
+            Some(types::I64),
+        )?;
+        let errno_sym = if cfg!(target_os = "macos") {
+            "__error"
+        } else if cfg!(target_os = "windows") {
+            "_errno"
+        } else {
+            "__errno_location"
+        };
+        let errno_id = import_libc_fn(obj, sym_ids, cc, errno_sym, &[], Some(ptr_ty))?;
+        let fid = define_aot_tcp_write(
+            obj,
+            builder_ctx,
+            frontend_cfg,
+            ptr_ty,
+            cc,
+            write_id,
+            errno_id,
+        )?;
+        ext_ids.insert(
+            "tcp_write".into(),
+            (fid, vec![FfiTy::I64, FfiTy::I64], FfiTy::I64),
+        );
+    }
+    if used.contains("net_poll_new") && !ext_ids.contains_key("net_poll_new") {
+        let fid = define_aot_net_poll_new(obj, builder_ctx, frontend_cfg, cc, sym_ids)?;
+        ext_ids.insert("net_poll_new".into(), (fid, Vec::new(), FfiTy::I64));
+    }
+    if used.contains("net_poll_add") && !ext_ids.contains_key("net_poll_add") {
+        let fid = define_aot_net_poll_add(obj, builder_ctx, frontend_cfg, ptr_ty, cc, sym_ids)?;
+        ext_ids.insert(
+            "net_poll_add".into(),
+            (fid, vec![FfiTy::I64, FfiTy::I64, FfiTy::I64], FfiTy::I64),
+        );
+    }
+    if used.contains("net_poll_wait") && !ext_ids.contains_key("net_poll_wait") {
+        let fid = define_aot_net_poll_wait(
+            obj,
+            builder_ctx,
+            frontend_cfg,
+            ptr_ty,
+            cc,
+            sym_ids,
+            rt.vec_push,
+        )?;
+        ext_ids.insert(
+            "net_poll_wait".into(),
+            (
+                fid,
+                vec![FfiTy::I64, FfiTy::I64, FfiTy::I64, FfiTy::I64],
+                FfiTy::I64,
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn define_aot_net_set_nonblock(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    cc: CallConv,
+    io_set_nonblock_id: FuncId,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 1, true);
+    let fid = obj
+        .declare_function("__ultra_aot_net_set_nonblock", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let fref = obj.declare_func_in_func(io_set_nonblock_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let fd = b.block_params(entry)[0];
+        let one = b.ins().iconst(types::I64, 1);
+        let inst = b.ins().call(fref, &[fd, one]);
+        let res = b.inst_results(inst)[0];
+        b.ins().return_(&[res]);
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn define_aot_tcp_read(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    io_read_id: FuncId,
+    bytes_push_id: FuncId,
+    malloc_id: FuncId,
+    free_id: FuncId,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 3, true);
+    let fid = obj
+        .declare_function("__ultra_aot_tcp_read", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let io_read_ref = obj.declare_func_in_func(io_read_id, &mut ctx.func);
+    let bytes_push_ref = obj.declare_func_in_func(bytes_push_id, &mut ctx.func);
+    let malloc_ref = obj.declare_func_in_func(malloc_id, &mut ctx.func);
+    let free_ref = obj.declare_func_in_func(free_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        let chk_len = b.create_block();
+        let ret_neg1 = b.create_block();
+        let ret_zero = b.create_block();
+        let use_stack = b.create_block();
+        let use_heap = b.create_block();
+        let do_read = b.create_block();
+        let do_push = b.create_block();
+        let after_push = b.create_block();
+        let do_free = b.create_block();
+        let done = b.create_block();
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(do_read, ptr_ty);
+        b.append_block_param(do_read, types::I8);
+
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let fd = b.block_params(entry)[0];
+        let buf = b.block_params(entry)[1];
+        let max_len = b.block_params(entry)[2];
+        let ss = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            4096,
+            3,
+        ));
+        let z = b.ins().iconst(types::I64, 0);
+        let is_null = b.ins().icmp(IntCC::Equal, buf, z);
+        b.ins().brif(is_null, ret_neg1, &[], chk_len, &[]);
+
+        b.switch_to_block(ret_neg1);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+
+        b.switch_to_block(chk_len);
+        let nonpos = b.ins().icmp(IntCC::SignedLessThanOrEqual, max_len, z);
+        let c4096 = b.ins().iconst(types::I64, 4096);
+        let need_heap = b.ins().icmp(IntCC::SignedGreaterThan, max_len, c4096);
+        let pick_buf = b.create_block();
+        b.ins().brif(nonpos, ret_zero, &[], pick_buf, &[]);
+
+        b.switch_to_block(ret_zero);
+        b.ins().return_(&[z]);
+
+        b.switch_to_block(pick_buf);
+        b.ins().brif(need_heap, use_heap, &[], use_stack, &[]);
+
+        b.switch_to_block(use_stack);
+        let sp = b.ins().stack_addr(ptr_ty, ss, 0);
+        let is_h0 = b.ins().iconst(types::I8, 0);
+        b.ins().jump(do_read, &[sp.into(), is_h0.into()]);
+
+        b.switch_to_block(use_heap);
+        let minst = b.ins().call(malloc_ref, &[max_len]);
+        let hp = b.inst_results(minst)[0];
+        let null_p = b.ins().iconst(ptr_ty, 0);
+        let oom = b.ins().icmp(IntCC::Equal, hp, null_p);
+        let is_h1 = b.ins().iconst(types::I8, 1);
+        b.ins()
+            .brif(oom, ret_neg1, &[], do_read, &[hp.into(), is_h1.into()]);
+
+        b.switch_to_block(do_read);
+        let rptr = b.block_params(do_read)[0];
+        let is_heap = b.block_params(do_read)[1];
+        let rinst = b.ins().call(io_read_ref, &[fd, rptr, max_len]);
+        let n = b.inst_results(rinst)[0];
+        let has_data = b.ins().icmp(IntCC::SignedGreaterThan, n, z);
+        b.ins().brif(has_data, do_push, &[], after_push, &[]);
+
+        b.switch_to_block(do_push);
+        b.ins().call(bytes_push_ref, &[buf, rptr, n]);
+        b.ins().jump(after_push, &[]);
+
+        b.switch_to_block(after_push);
+        b.ins().brif(is_heap, do_free, &[], done, &[]);
+
+        b.switch_to_block(do_free);
+        b.ins().call(free_ref, &[rptr]);
+        b.ins().jump(done, &[]);
+
+        b.switch_to_block(done);
+        b.ins().return_(&[n]);
+
+        b.seal_all_blocks();
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+fn define_aot_tcp_write(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    write_id: FuncId,
+    errno_id: FuncId,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 2, true);
+    let fid = obj
+        .declare_function("__ultra_aot_tcp_write", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let write_ref = obj.declare_func_in_func(write_id, &mut ctx.func);
+    let errno_ref = obj.declare_func_in_func(errno_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        let load_hdr = b.create_block();
+        let chk_ptr = b.create_block();
+        let loop_hdr = b.create_block();
+        let loop_body = b.create_block();
+        let chk_pos = b.create_block();
+        let handle_err = b.create_block();
+        let chk_eagain = b.create_block();
+        let ret_neg1 = b.create_block();
+        let ret_zero = b.create_block();
+        let ret_off = b.create_block();
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(loop_hdr, types::I64);
+
+        b.switch_to_block(entry);
+        let fd = b.block_params(entry)[0];
+        let buf = b.block_params(entry)[1];
+        let z = b.ins().iconst(types::I64, 0);
+        let is_null = b.ins().icmp(IntCC::Equal, buf, z);
+        b.ins().brif(is_null, ret_neg1, &[], load_hdr, &[]);
+
+        b.switch_to_block(ret_neg1);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+
+        b.switch_to_block(ret_zero);
+        b.ins().return_(&[z]);
+
+        b.switch_to_block(load_hdr);
+        let mf = MemFlagsData::trusted();
+        let data_ptr = b.ins().load(types::I64, mf, buf, 0);
+        let len = b.ins().load(types::I64, mf, buf, 8);
+        let nonpos = b.ins().icmp(IntCC::SignedLessThanOrEqual, len, z);
+        b.ins().brif(nonpos, ret_zero, &[], chk_ptr, &[]);
+
+        b.switch_to_block(chk_ptr);
+        let ptr_null = b.ins().icmp(IntCC::Equal, data_ptr, z);
+        let fd32 = b.ins().ireduce(types::I32, fd);
+        b.ins().brif(ptr_null, ret_neg1, &[], loop_hdr, &[z.into()]);
+
+        b.switch_to_block(loop_hdr);
+        let off = b.block_params(loop_hdr)[0];
+        let more = b.ins().icmp(IntCC::SignedLessThan, off, len);
+        b.ins().brif(more, loop_body, &[], ret_off, &[]);
+
+        b.switch_to_block(loop_body);
+        let cur_ptr = b.ins().iadd(data_ptr, off);
+        let rem = b.ins().isub(len, off);
+        let winst = b.ins().call(write_ref, &[fd32, cur_ptr, rem]);
+        let w = b.inst_results(winst)[0];
+        let w_neg = b.ins().icmp(IntCC::SignedLessThan, w, z);
+        b.ins().brif(w_neg, handle_err, &[], chk_pos, &[]);
+
+        b.switch_to_block(chk_pos);
+        let w_zero = b.ins().icmp(IntCC::Equal, w, z);
+        let next_off = b.ins().iadd(off, w);
+        b.ins()
+            .brif(w_zero, ret_off, &[], loop_hdr, &[next_off.into()]);
+
+        b.switch_to_block(handle_err);
+        let einst = b.ins().call(errno_ref, &[]);
+        let ep = b.inst_results(einst)[0];
+        let err = b.ins().load(types::I32, mf, ep, 0);
+        let eintr = b.ins().iconst(types::I32, 4);
+        let is_eintr = b.ins().icmp(IntCC::Equal, err, eintr);
+        b.ins()
+            .brif(is_eintr, loop_hdr, &[off.into()], chk_eagain, &[]);
+
+        b.switch_to_block(chk_eagain);
+        let eagain_code: i64 = if cfg!(target_os = "macos") { 35 } else { 11 };
+        let eagain = b.ins().iconst(types::I32, eagain_code);
+        let is_eagain = b.ins().icmp(IntCC::Equal, err, eagain);
+        let has_off = b.ins().icmp(IntCC::SignedGreaterThan, off, z);
+        let neg2 = b.ins().iconst(types::I64, -2);
+        let neg1_b = b.ins().iconst(types::I64, -1);
+        let err_ret = b.ins().select(is_eagain, neg2, neg1_b);
+        let final_err = b.ins().select(has_off, off, err_ret);
+        b.ins().return_(&[final_err]);
+
+        b.switch_to_block(ret_off);
+        b.ins().return_(&[off]);
+
+        let _ = ptr_ty;
+        b.seal_all_blocks();
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+fn define_aot_net_poll_new(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    cc: CallConv,
+    sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 0, true);
+    let fid = obj
+        .declare_function("__ultra_aot_net_poll_new", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    #[cfg(target_os = "macos")]
+    let sys_id = import_libc_fn(obj, sym_ids, cc, "kqueue", &[], Some(types::I32))?;
+    #[cfg(target_os = "linux")]
+    let sys_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "epoll_create1",
+        &[types::I32],
+        Some(types::I32),
+    )?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = sym_ids;
+
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let sys_ref = obj.declare_func_in_func(sys_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        #[cfg(target_os = "macos")]
+        {
+            let inst = b.ins().call(sys_ref, &[]);
+            let r32 = b.inst_results(inst)[0];
+            let r64 = b.ins().sextend(types::I64, r32);
+            b.ins().return_(&[r64]);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let z32 = b.ins().iconst(types::I32, 0);
+            let inst = b.ins().call(sys_ref, &[z32]);
+            let r32 = b.inst_results(inst)[0];
+            let r64 = b.ins().sextend(types::I64, r32);
+            b.ins().return_(&[r64]);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let neg1 = b.ins().iconst(types::I64, -1);
+            b.ins().return_(&[neg1]);
+        }
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[cfg(target_os = "macos")]
+fn define_aot_net_poll_add(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 3, true);
+    let fid = obj
+        .declare_function("__ultra_aot_net_poll_add", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let kevent_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "kevent",
+        &[
+            types::I32,
+            ptr_ty,
+            types::I32,
+            ptr_ty,
+            types::I32,
+            ptr_ty,
+        ],
+        Some(types::I32),
+    )?;
+    let errno_id = import_libc_fn(obj, sym_ids, cc, "__error", &[], Some(ptr_ty))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let kevent_ref = obj.declare_func_in_func(kevent_id, &mut ctx.func);
+    let errno_ref = obj.declare_func_in_func(errno_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        let add_read = b.create_block();
+        let chk_write = b.create_block();
+        let add_write = b.create_block();
+        let chk_submit = b.create_block();
+        let submit_loop = b.create_block();
+        let submit_err = b.create_block();
+        let do_del_read_chk = b.create_block();
+        let do_del_read = b.create_block();
+        let do_del_write_chk = b.create_block();
+        let do_del_write = b.create_block();
+        let ret_ok = b.create_block();
+        let ret_err = b.create_block();
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(chk_write, types::I32);
+        b.append_block_param(chk_submit, types::I32);
+
+        b.switch_to_block(entry);
+        let pfd = b.block_params(entry)[0];
+        let fd = b.block_params(entry)[1];
+        let mask = b.block_params(entry)[2];
+        let pfd32 = b.ins().ireduce(types::I32, pfd);
+        let ss = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            64,
+            3,
+        ));
+        let base = b.ins().stack_addr(ptr_ty, ss, 0);
+        let mf = MemFlagsData::trusted();
+        let z64 = b.ins().iconst(types::I64, 0);
+        let z32 = b.ins().iconst(types::I32, 0);
+        let null_p = b.ins().iconst(ptr_ty, 0);
+        let c1 = b.ins().iconst(types::I64, 1);
+        let c2 = b.ins().iconst(types::I64, 2);
+        let r_filt = b.ins().iconst(types::I16, -1);
+        let w_filt = b.ins().iconst(types::I16, -2);
+        let f_add_en = b.ins().iconst(types::I16, 0x0005);
+        let f_del = b.ins().iconst(types::I16, 0x0002);
+        let has_r = b.ins().band(mask, c1);
+        let is_r = b.ins().icmp(IntCC::NotEqual, has_r, z64);
+        let has_w = b.ins().band(mask, c2);
+        let is_w = b.ins().icmp(IntCC::NotEqual, has_w, z64);
+        b.ins().brif(is_r, add_read, &[], chk_write, &[z32.into()]);
+
+        b.switch_to_block(add_read);
+        b.ins().store(mf, fd, base, 0);
+        b.ins().store(mf, r_filt, base, 8);
+        b.ins().store(mf, f_add_en, base, 10);
+        b.ins().store(mf, z32, base, 12);
+        b.ins().store(mf, z64, base, 16);
+        b.ins().store(mf, z64, base, 24);
+        let one32 = b.ins().iconst(types::I32, 1);
+        b.ins().jump(chk_write, &[one32.into()]);
+
+        b.switch_to_block(chk_write);
+        let nch0 = b.block_params(chk_write)[0];
+        b.ins()
+            .brif(is_w, add_write, &[], chk_submit, &[nch0.into()]);
+
+        b.switch_to_block(add_write);
+        let off_w = b.ins().uextend(types::I64, nch0);
+        let byte_off = b.ins().ishl_imm_u(off_w, 5);
+        let w_slot = b.ins().iadd(base, byte_off);
+        b.ins().store(mf, fd, w_slot, 0);
+        b.ins().store(mf, w_filt, w_slot, 8);
+        b.ins().store(mf, f_add_en, w_slot, 10);
+        b.ins().store(mf, z32, w_slot, 12);
+        b.ins().store(mf, z64, w_slot, 16);
+        b.ins().store(mf, z64, w_slot, 24);
+        let nch1 = b.ins().iadd_imm_s(nch0, 1);
+        b.ins().jump(chk_submit, &[nch1.into()]);
+
+        b.switch_to_block(chk_submit);
+        let nch = b.block_params(chk_submit)[0];
+        let empty = b.ins().icmp(IntCC::Equal, nch, z32);
+        b.ins().brif(empty, do_del_read_chk, &[], submit_loop, &[]);
+
+        b.switch_to_block(submit_loop);
+        let kinst = b
+            .ins()
+            .call(kevent_ref, &[pfd32, base, nch, null_p, z32, null_p]);
+        let krc = b.inst_results(kinst)[0];
+        let kok = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, krc, z32);
+        b.ins().brif(kok, do_del_read_chk, &[], submit_err, &[]);
+
+        b.switch_to_block(submit_err);
+        let einst = b.ins().call(errno_ref, &[]);
+        let ep = b.inst_results(einst)[0];
+        let err = b.ins().load(types::I32, mf, ep, 0);
+        let eintr = b.ins().iconst(types::I32, 4);
+        let is_eintr = b.ins().icmp(IntCC::Equal, err, eintr);
+        b.ins().brif(is_eintr, submit_loop, &[], ret_err, &[]);
+
+        b.switch_to_block(do_del_read_chk);
+        let one32_d = b.ins().iconst(types::I32, 1);
+        b.ins().brif(is_r, do_del_write_chk, &[], do_del_read, &[]);
+
+        b.switch_to_block(do_del_read);
+        b.ins().store(mf, fd, base, 0);
+        b.ins().store(mf, r_filt, base, 8);
+        b.ins().store(mf, f_del, base, 10);
+        b.ins().store(mf, z32, base, 12);
+        b.ins().store(mf, z64, base, 16);
+        b.ins().store(mf, z64, base, 24);
+        b.ins()
+            .call(kevent_ref, &[pfd32, base, one32_d, null_p, z32, null_p]);
+        b.ins().jump(do_del_write_chk, &[]);
+
+        b.switch_to_block(do_del_write_chk);
+        b.ins().brif(is_w, ret_ok, &[], do_del_write, &[]);
+
+        b.switch_to_block(do_del_write);
+        b.ins().store(mf, fd, base, 0);
+        b.ins().store(mf, w_filt, base, 8);
+        b.ins().store(mf, f_del, base, 10);
+        b.ins().store(mf, z32, base, 12);
+        b.ins().store(mf, z64, base, 16);
+        b.ins().store(mf, z64, base, 24);
+        b.ins()
+            .call(kevent_ref, &[pfd32, base, one32_d, null_p, z32, null_p]);
+        b.ins().jump(ret_ok, &[]);
+
+        b.switch_to_block(ret_ok);
+        b.ins().return_(&[z64]);
+
+        b.switch_to_block(ret_err);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+
+        b.seal_all_blocks();
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[cfg(target_os = "linux")]
+fn define_aot_net_poll_add(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 3, true);
+    let fid = obj
+        .declare_function("__ultra_aot_net_poll_add", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let ctl_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "epoll_ctl",
+        &[types::I32, types::I32, types::I32, ptr_ty],
+        Some(types::I32),
+    )?;
+    let errno_id = import_libc_fn(obj, sym_ids, cc, "__errno_location", &[], Some(ptr_ty))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let ctl_ref = obj.declare_func_in_func(ctl_id, &mut ctx.func);
+    let errno_ref = obj.declare_func_in_func(errno_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        let do_del = b.create_block();
+        let do_add = b.create_block();
+        let chk_eexist = b.create_block();
+        let do_mod = b.create_block();
+        let ret_ok = b.create_block();
+        let ret_err = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let pfd = b.block_params(entry)[0];
+        let fd = b.block_params(entry)[1];
+        let mask = b.block_params(entry)[2];
+        let pfd32 = b.ins().ireduce(types::I32, pfd);
+        let fd32 = b.ins().ireduce(types::I32, fd);
+        let z64 = b.ins().iconst(types::I64, 0);
+        let z32 = b.ins().iconst(types::I32, 0);
+        let is_del = b.ins().icmp(IntCC::Equal, mask, z64);
+        b.ins().brif(is_del, do_del, &[], do_add, &[]);
+
+        b.switch_to_block(do_del);
+        let op_del = b.ins().iconst(types::I32, 2);
+        let null_p = b.ins().iconst(ptr_ty, 0);
+        b.ins().call(ctl_ref, &[pfd32, op_del, fd32, null_p]);
+        b.ins().jump(ret_ok, &[]);
+
+        b.switch_to_block(do_add);
+        let ss = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            16,
+            3,
+        ));
+        let evp = b.ins().stack_addr(ptr_ty, ss, 0);
+        let mf = MemFlagsData::trusted();
+        let c1 = b.ins().iconst(types::I64, 1);
+        let c2 = b.ins().iconst(types::I64, 2);
+        let has_r = b.ins().band(mask, c1);
+        let has_w = b.ins().band(mask, c2);
+        let r_bit = b.ins().ireduce(types::I32, has_r);
+        let w_nz = b.ins().icmp(IntCC::NotEqual, has_w, z64);
+        let c4 = b.ins().iconst(types::I32, 4);
+        let w_bit = b.ins().select(w_nz, c4, z32);
+        let evs = b.ins().bor(r_bit, w_bit);
+        let data_off: i32 = if cfg!(target_arch = "x86_64") { 4 } else { 8 };
+        b.ins().store(mf, evs, evp, 0);
+        b.ins().store(mf, fd, evp, data_off);
+        let op_add = b.ins().iconst(types::I32, 1);
+        let ainst = b.ins().call(ctl_ref, &[pfd32, op_add, fd32, evp]);
+        let arc = b.inst_results(ainst)[0];
+        let aok = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, arc, z32);
+        b.ins().brif(aok, ret_ok, &[], chk_eexist, &[]);
+
+        b.switch_to_block(chk_eexist);
+        let einst = b.ins().call(errno_ref, &[]);
+        let ep = b.inst_results(einst)[0];
+        let err = b.ins().load(types::I32, mf, ep, 0);
+        let eexist = b.ins().iconst(types::I32, 17);
+        let is_eexist = b.ins().icmp(IntCC::Equal, err, eexist);
+        b.ins().brif(is_eexist, do_mod, &[], ret_err, &[]);
+
+        b.switch_to_block(do_mod);
+        let op_mod = b.ins().iconst(types::I32, 3);
+        let minst = b.ins().call(ctl_ref, &[pfd32, op_mod, fd32, evp]);
+        let mrc = b.inst_results(minst)[0];
+        let mok = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, mrc, z32);
+        b.ins().brif(mok, ret_ok, &[], ret_err, &[]);
+
+        b.switch_to_block(ret_ok);
+        b.ins().return_(&[z64]);
+
+        b.switch_to_block(ret_err);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+
+        b.seal_all_blocks();
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn define_aot_net_poll_add(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    _ptr_ty: types::Type,
+    cc: CallConv,
+    _sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 3, true);
+    let fid = obj
+        .declare_function("__ultra_aot_net_poll_add", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[cfg(target_os = "macos")]
+fn define_aot_net_poll_wait(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    sym_ids: &mut HashMap<String, FuncId>,
+    vec_push_id: FuncId,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 4, true);
+    let fid = obj
+        .declare_function("__ultra_aot_net_poll_wait", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let kevent_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "kevent",
+        &[
+            types::I32,
+            ptr_ty,
+            types::I32,
+            ptr_ty,
+            types::I32,
+            ptr_ty,
+        ],
+        Some(types::I32),
+    )?;
+    let errno_id = import_libc_fn(obj, sym_ids, cc, "__error", &[], Some(ptr_ty))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let kevent_ref = obj.declare_func_in_func(kevent_id, &mut ctx.func);
+    let errno_ref = obj.declare_func_in_func(errno_id, &mut ctx.func);
+    let vec_push_ref = obj.declare_func_in_func(vec_push_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        let init_ts = b.create_block();
+        let wait_loop = b.create_block();
+        let wait_err = b.create_block();
+        let for_hdr = b.create_block();
+        let for_body = b.create_block();
+        let ret_n = b.create_block();
+        let ret_err = b.create_block();
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(wait_loop, ptr_ty);
+        b.append_block_param(for_hdr, types::I64);
+        b.append_block_param(for_hdr, types::I64);
+
+        b.switch_to_block(entry);
+        let pfd = b.block_params(entry)[0];
+        let out_fds = b.block_params(entry)[1];
+        let out_ev = b.block_params(entry)[2];
+        let timeout_ms = b.block_params(entry)[3];
+        let pfd32 = b.ins().ireduce(types::I32, pfd);
+        let ss = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            2064,
+            3,
+        ));
+        let base = b.ins().stack_addr(ptr_ty, ss, 0);
+        let mf = MemFlagsData::trusted();
+        let z64 = b.ins().iconst(types::I64, 0);
+        let z32 = b.ins().iconst(types::I32, 0);
+        let null_p = b.ins().iconst(ptr_ty, 0);
+        let has_to = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, timeout_ms, z64);
+        b.ins()
+            .brif(has_to, init_ts, &[], wait_loop, &[null_p.into()]);
+
+        b.switch_to_block(init_ts);
+        let c1000 = b.ins().iconst(types::I64, 1000);
+        let c1m = b.ins().iconst(types::I64, 1_000_000);
+        let sec = b.ins().sdiv(timeout_ms, c1000);
+        let rem = b.ins().srem(timeout_ms, c1000);
+        let nsec = b.ins().imul(rem, c1m);
+        let ts_p = b.ins().iadd_imm_s(base, 2048);
+        b.ins().store(mf, sec, ts_p, 0);
+        b.ins().store(mf, nsec, ts_p, 8);
+        b.ins().jump(wait_loop, &[ts_p.into()]);
+
+        b.switch_to_block(wait_loop);
+        let ts_ptr = b.block_params(wait_loop)[0];
+        let max_ev = b.ins().iconst(types::I32, 64);
+        let kinst = b
+            .ins()
+            .call(kevent_ref, &[pfd32, null_p, z32, base, max_ev, ts_ptr]);
+        let krc32 = b.inst_results(kinst)[0];
+        let kok = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, krc32, z32);
+        let krc64 = b.ins().sextend(types::I64, krc32);
+        b.ins()
+            .brif(kok, for_hdr, &[z64.into(), krc64.into()], wait_err, &[]);
+
+        b.switch_to_block(wait_err);
+        let einst = b.ins().call(errno_ref, &[]);
+        let ep = b.inst_results(einst)[0];
+        let err = b.ins().load(types::I32, mf, ep, 0);
+        let eintr = b.ins().iconst(types::I32, 4);
+        let is_eintr = b.ins().icmp(IntCC::Equal, err, eintr);
+        b.ins()
+            .brif(is_eintr, wait_loop, &[ts_ptr.into()], ret_err, &[]);
+
+        b.switch_to_block(for_hdr);
+        let idx = b.block_params(for_hdr)[0];
+        let cnt = b.block_params(for_hdr)[1];
+        let cont = b.ins().icmp(IntCC::SignedLessThan, idx, cnt);
+        b.ins().brif(cont, for_body, &[], ret_n, &[]);
+
+        b.switch_to_block(for_body);
+        let off = b.ins().ishl_imm_u(idx, 5);
+        let evp = b.ins().iadd(base, off);
+        let ident = b.ins().load(types::I64, mf, evp, 0);
+        let filter = b.ins().sload16(types::I64, mf, evp, 8);
+        let flags = b.ins().uload16(types::I64, mf, evp, 10);
+        let neg1_64 = b.ins().iconst(types::I64, -1);
+        let neg2_64 = b.ins().iconst(types::I64, -2);
+        let c1 = b.ins().iconst(types::I64, 1);
+        let c2 = b.ins().iconst(types::I64, 2);
+        let c4 = b.ins().iconst(types::I64, 4);
+        let is_r = b.ins().icmp(IntCC::Equal, filter, neg1_64);
+        let is_w = b.ins().icmp(IntCC::Equal, filter, neg2_64);
+        let eof_mask = b.ins().iconst(types::I64, 0xC000);
+        let has_eof = b.ins().band(flags, eof_mask);
+        let is_eof = b.ins().icmp(IntCC::NotEqual, has_eof, z64);
+        let b_r = b.ins().select(is_r, c1, z64);
+        let b_w = b.ins().select(is_w, c2, z64);
+        let b_e = b.ins().select(is_eof, c4, z64);
+        let rw = b.ins().bor(b_r, b_w);
+        let ev_mask = b.ins().bor(rw, b_e);
+        b.ins().call(vec_push_ref, &[out_fds, ident]);
+        b.ins().call(vec_push_ref, &[out_ev, ev_mask]);
+        let next_idx = b.ins().iadd_imm_s(idx, 1);
+        b.ins().jump(for_hdr, &[next_idx.into(), cnt.into()]);
+
+        b.switch_to_block(ret_n);
+        b.ins().return_(&[cnt]);
+
+        b.switch_to_block(ret_err);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+
+        b.seal_all_blocks();
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[cfg(target_os = "linux")]
+fn define_aot_net_poll_wait(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    sym_ids: &mut HashMap<String, FuncId>,
+    vec_push_id: FuncId,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 4, true);
+    let fid = obj
+        .declare_function("__ultra_aot_net_poll_wait", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let ew_id = import_libc_fn(
+        obj,
+        sym_ids,
+        cc,
+        "epoll_wait",
+        &[types::I32, ptr_ty, types::I32, types::I32],
+        Some(types::I32),
+    )?;
+    let errno_id = import_libc_fn(obj, sym_ids, cc, "__errno_location", &[], Some(ptr_ty))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let ew_ref = obj.declare_func_in_func(ew_id, &mut ctx.func);
+    let errno_ref = obj.declare_func_in_func(errno_id, &mut ctx.func);
+    let vec_push_ref = obj.declare_func_in_func(vec_push_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        let wait_loop = b.create_block();
+        let wait_err = b.create_block();
+        let for_hdr = b.create_block();
+        let for_body = b.create_block();
+        let ret_n = b.create_block();
+        let ret_err = b.create_block();
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(for_hdr, types::I64);
+        b.append_block_param(for_hdr, types::I64);
+
+        b.switch_to_block(entry);
+        let pfd = b.block_params(entry)[0];
+        let out_fds = b.block_params(entry)[1];
+        let out_ev = b.block_params(entry)[2];
+        let timeout_ms = b.block_params(entry)[3];
+        let pfd32 = b.ins().ireduce(types::I32, pfd);
+        let timeout32 = b.ins().ireduce(types::I32, timeout_ms);
+        let ss = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            1024,
+            3,
+        ));
+        let base = b.ins().stack_addr(ptr_ty, ss, 0);
+        let mf = MemFlagsData::trusted();
+        let z64 = b.ins().iconst(types::I64, 0);
+        let z32 = b.ins().iconst(types::I32, 0);
+        b.ins().jump(wait_loop, &[]);
+
+        b.switch_to_block(wait_loop);
+        let max_ev = b.ins().iconst(types::I32, 64);
+        let ein = b.ins().call(ew_ref, &[pfd32, base, max_ev, timeout32]);
+        let rc32 = b.inst_results(ein)[0];
+        let ok = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, rc32, z32);
+        let rc64 = b.ins().sextend(types::I64, rc32);
+        b.ins()
+            .brif(ok, for_hdr, &[z64.into(), rc64.into()], wait_err, &[]);
+
+        b.switch_to_block(wait_err);
+        let einst = b.ins().call(errno_ref, &[]);
+        let ep = b.inst_results(einst)[0];
+        let err = b.ins().load(types::I32, mf, ep, 0);
+        let eintr = b.ins().iconst(types::I32, 4);
+        let is_eintr = b.ins().icmp(IntCC::Equal, err, eintr);
+        b.ins().brif(is_eintr, wait_loop, &[], ret_err, &[]);
+
+        b.switch_to_block(for_hdr);
+        let idx = b.block_params(for_hdr)[0];
+        let cnt = b.block_params(for_hdr)[1];
+        let cont = b.ins().icmp(IntCC::SignedLessThan, idx, cnt);
+        b.ins().brif(cont, for_body, &[], ret_n, &[]);
+
+        b.switch_to_block(for_body);
+        let stride: i64 = if cfg!(target_arch = "x86_64") { 12 } else { 16 };
+        let data_off: i32 = if cfg!(target_arch = "x86_64") { 4 } else { 8 };
+        let stride_v = b.ins().iconst(types::I64, stride);
+        let off = b.ins().imul(idx, stride_v);
+        let evp = b.ins().iadd(base, off);
+        let evs = b.ins().uload32(mf, evp, 0);
+        let fd = b.ins().load(types::I64, mf, evp, data_off);
+        let c1 = b.ins().iconst(types::I64, 1);
+        let c2 = b.ins().iconst(types::I64, 2);
+        let c4 = b.ins().iconst(types::I64, 4);
+        let c18 = b.ins().iconst(types::I64, 0x18);
+        let b_r = b.ins().band(evs, c1);
+        let hw = b.ins().band(evs, c4);
+        let is_w = b.ins().icmp(IntCC::NotEqual, hw, z64);
+        let b_w = b.ins().select(is_w, c2, z64);
+        let he = b.ins().band(evs, c18);
+        let is_e = b.ins().icmp(IntCC::NotEqual, he, z64);
+        let b_e = b.ins().select(is_e, c4, z64);
+        let rw = b.ins().bor(b_r, b_w);
+        let ev_mask = b.ins().bor(rw, b_e);
+        b.ins().call(vec_push_ref, &[out_fds, fd]);
+        b.ins().call(vec_push_ref, &[out_ev, ev_mask]);
+        let next_idx = b.ins().iadd_imm_s(idx, 1);
+        b.ins().jump(for_hdr, &[next_idx.into(), cnt.into()]);
+
+        b.switch_to_block(ret_n);
+        b.ins().return_(&[cnt]);
+
+        b.switch_to_block(ret_err);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+
+        b.seal_all_blocks();
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn define_aot_net_poll_wait(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    _ptr_ty: types::Type,
+    cc: CallConv,
+    _sym_ids: &mut HashMap<String, FuncId>,
+    _vec_push_id: FuncId,
+) -> Result<FuncId, EvalError> {
+    let sig = make_i64_sig(cc, 4, true);
+    let fid = obj
+        .declare_function("__ultra_aot_net_poll_wait", Linkage::Local, &sig)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let neg1 = b.ins().iconst(types::I64, -1);
+        b.ins().return_(&[neg1]);
+        b.finalize(frontend_cfg);
+    }
+    obj.define_function(fid, &mut ctx)
+        .map_err(|e| EvalError::Jit(e.to_string()))?;
+    obj.clear_context(&mut ctx);
+    Ok(fid)
 }
 
 fn visit_str_arg(a: &IoArg, seen: &mut HashMap<String, DataId>, order: &mut Vec<String>) {
@@ -3756,7 +4888,7 @@ fn define_aot_io_fn(
         &mut tx_refs,
         &mut const_gvs,
         &mut str_gvs,
-    );
+    )?;
 
     let digits200_gv = if stmts_use_bytes_push_i64(&io_def.body) {
         digits200_data_id.map(|did| obj.declare_data_in_func(did, &mut ctx.func))
@@ -3985,7 +5117,7 @@ fn import_io_refs(
     tx_refs: &mut HashMap<String, FuncRef>,
     const_gvs: &mut HashMap<String, (GlobalValue, usize)>,
     str_gvs: &mut HashMap<String, GlobalValue>,
-) {
+) -> Result<(), EvalError> {
     for s in stmts {
         match s {
             IoStmt::Let { expr, .. } | IoStmt::Set { expr, .. } | IoStmt::Expr(expr) => match expr {
@@ -4006,7 +5138,11 @@ fn import_io_refs(
                         import_str_arg(a, obj, func, str_data_ids, str_gvs);
                     }
                     if !ext_refs.contains_key(name) {
-                        let (fid, ref ps, ret) = ext_ids[name];
+                        let (fid, ref ps, ret) = *ext_ids.get(name).ok_or_else(|| {
+                            EvalError::Jit(format!(
+                                "unknown or unsupported extern `{name}` in Cranelift AOT"
+                            ))
+                        })?;
                         let fref = obj.declare_func_in_func(fid, func);
                         ext_refs.insert(name.clone(), (fref, ps.clone(), ret));
                     }
@@ -4031,7 +5167,10 @@ fn import_io_refs(
                             &mut HashSet::new(),
                         );
                     } else if !fn_refs.contains_key(fname) {
-                        let fref = obj.declare_func_in_func(fn_ids[fname], func);
+                        let &fid = fn_ids.get(fname).ok_or_else(|| {
+                            EvalError::Jit(format!("unknown fn `{fname}` in Cranelift AOT"))
+                        })?;
+                        let fref = obj.declare_func_in_func(fid, func);
                         fn_refs.insert(fname.clone(), fref);
                     }
                 }
@@ -4040,7 +5179,10 @@ fn import_io_refs(
                         import_str_arg(a, obj, func, str_data_ids, str_gvs);
                     }
                     if !io_refs.contains_key(iname) {
-                        let fref = obj.declare_func_in_func(io_ids[iname], func);
+                        let &fid = io_ids.get(iname).ok_or_else(|| {
+                            EvalError::Jit(format!("unknown io `{iname}` in Cranelift AOT"))
+                        })?;
+                        let fref = obj.declare_func_in_func(fid, func);
                         io_refs.insert(iname.clone(), fref);
                     }
                 }
@@ -4049,14 +5191,19 @@ fn import_io_refs(
                         import_str_arg(a, obj, func, str_data_ids, str_gvs);
                     }
                     if !tx_refs.contains_key(tx) {
-                        let fref = obj.declare_func_in_func(tx_ids[tx], func);
+                        let &fid = tx_ids.get(tx).ok_or_else(|| {
+                            EvalError::Jit(format!("unknown tx `{tx}` in Cranelift AOT"))
+                        })?;
+                        let fref = obj.declare_func_in_func(fid, func);
                         tx_refs.insert(tx.clone(), fref);
                     }
                 }
                 IoExpr::ConstGet { name, idx } => {
                     import_str_arg(idx, obj, func, str_data_ids, str_gvs);
                     if !const_gvs.contains_key(name) {
-                        let (did, len) = const_data_ids[name];
+                        let &(did, len) = const_data_ids.get(name).ok_or_else(|| {
+                            EvalError::Jit(format!("unknown const `{name}` in Cranelift AOT"))
+                        })?;
                         let gv = obj.declare_data_in_func(did, func);
                         const_gvs.insert(name.clone(), (gv, len));
                     }
@@ -4443,7 +5590,7 @@ fn import_io_refs(
                     tx_refs,
                     const_gvs,
                     str_gvs,
-                );
+                )?;
                 import_io_refs(
                     else_body,
                     checked,
@@ -4461,7 +5608,7 @@ fn import_io_refs(
                     tx_refs,
                     const_gvs,
                     str_gvs,
-                );
+                )?;
             }
             IoStmt::While { cond, body } => {
                 import_str_arg(cond, obj, func, str_data_ids, str_gvs);
@@ -4482,7 +5629,7 @@ fn import_io_refs(
                     tx_refs,
                     const_gvs,
                     str_gvs,
-                );
+                )?;
             }
             IoStmt::ForRange {
                 start, end, body, ..
@@ -4506,7 +5653,7 @@ fn import_io_refs(
                     tx_refs,
                     const_gvs,
                     str_gvs,
-                );
+                )?;
             }
             IoStmt::ForTbl { body, .. } => import_io_refs(
                 body,
@@ -4525,7 +5672,7 @@ fn import_io_refs(
                 tx_refs,
                 const_gvs,
                 str_gvs,
-            ),
+            )?,
             IoStmt::Return { expr: Some(expr) } => {
                 import_io_refs(
                     &[IoStmt::Expr(expr.clone())],
@@ -4544,7 +5691,7 @@ fn import_io_refs(
                     tx_refs,
                     const_gvs,
                     str_gvs,
-                );
+                )?;
             }
             IoStmt::Break | IoStmt::Continue | IoStmt::Return { expr: None } => {}
             IoStmt::Exit { code } => {
@@ -4552,6 +5699,7 @@ fn import_io_refs(
             }
         }
     }
+    Ok(())
 }
 
 impl AotIoCtx<'_, '_> {
@@ -6080,7 +7228,9 @@ impl AotIoCtx<'_, '_> {
                 Ok(self.b.ins().select(nz, vt, vf))
             }
             IoExpr::ExtCall { name, args } => {
-                let (fref, ref param_tys, ret_ty) = self.ext_refs[name];
+                let (fref, ref param_tys, ret_ty) = *self.ext_refs.get(name).ok_or_else(|| {
+                    EvalError::Jit(format!("unimported extern `{name}` in Cranelift AOT"))
+                })?;
                 let param_tys = param_tys.clone();
                 let mut call_args = Vec::with_capacity(args.len());
                 for (a, pty) in args.iter().zip(param_tys.iter()) {

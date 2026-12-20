@@ -2407,6 +2407,386 @@ pub extern "C" fn ultra_io_set_nonblock(_fd: i64, _flag: i64) -> i64 {
     -1
 }
 
+/// Built-in direct-syscall reactor / TCP externs exposed to Host JIT & IO VM
+/// with parity to Cranelift AOT (`aot.rs`) and zero-`cc` `ultrac` (ZERO `STATIC_RT_C` additions).
+pub extern "C" fn ultra_net_set_nonblock(fd: i64) -> i64 {
+    ultra_io_set_nonblock(fd, 1)
+}
+
+pub extern "C" fn ultra_net_tcp_read(fd: i64, buf_h: i64, max_len: i64) -> i64 {
+    if buf_h == 0 {
+        return -1;
+    }
+    if max_len <= 0 {
+        return 0;
+    }
+    if max_len <= 4096 {
+        let mut stack_buf = [0u8; 4096];
+        let n = ultra_io_read(fd, stack_buf.as_mut_ptr() as i64, max_len);
+        if n > 0 {
+            ultra_bytes_push(buf_h, stack_buf.as_ptr() as i64, n);
+        }
+        return n;
+    }
+    let mut heap_buf = vec![0u8; max_len as usize];
+    let n = ultra_io_read(fd, heap_buf.as_mut_ptr() as i64, max_len);
+    if n > 0 {
+        ultra_bytes_push(buf_h, heap_buf.as_ptr() as i64, n);
+    }
+    n
+}
+
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_net_tcp_write(fd: i64, buf_h: i64) -> i64 {
+    if buf_h == 0 || fd < 0 || fd > i32::MAX as i64 {
+        return -1;
+    }
+    let len = ultra_bytes_len(buf_h);
+    if len <= 0 {
+        return 0;
+    }
+    let ptr = ultra_bytes_ptr(buf_h);
+    if ptr == 0 {
+        return -1;
+    }
+    let mut off: i64 = 0;
+    while off < len {
+        let rem = (len - off) as usize;
+        let cur = (ptr as usize + off as usize) as *const libc::c_void;
+        #[cfg(unix)]
+        let w = unsafe { libc::write(fd as libc::c_int, cur, rem) } as i64;
+        #[cfg(not(unix))]
+        let w = unsafe {
+            let chunk = rem.min(libc::c_uint::MAX as usize) as libc::c_uint;
+            libc::write(fd as libc::c_int, cur, chunk) as i64
+        };
+        if w < 0 {
+            #[cfg(unix)]
+            {
+                let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if raw == libc::EINTR {
+                    continue;
+                }
+                if off > 0 {
+                    return off;
+                }
+                if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                    return -2;
+                }
+                return -1;
+            }
+            #[cfg(not(unix))]
+            {
+                let kind = std::io::Error::last_os_error().kind();
+                if kind == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if off > 0 {
+                    return off;
+                }
+                if kind == std::io::ErrorKind::WouldBlock {
+                    return -2;
+                }
+                return -1;
+            }
+        }
+        if w == 0 {
+            break;
+        }
+        off += w;
+    }
+    off
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_net_poll_new() -> i64 {
+    unsafe { libc::kqueue() as i64 }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_net_poll_new() -> i64 {
+    unsafe { libc::epoll_create1(0) as i64 }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub extern "C" fn ultra_net_poll_new() -> i64 {
+    -1
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_net_poll_add(pfd: i64, fd: i64, mask: i64) -> i64 {
+    let mut changes: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
+    let mut nch = 0usize;
+    if (mask & 1) != 0 {
+        changes[nch] = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        nch += 1;
+    }
+    if (mask & 2) != 0 {
+        changes[nch] = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_WRITE,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        nch += 1;
+    }
+    if nch > 0 {
+        loop {
+            let rc = unsafe {
+                libc::kevent(
+                    pfd as libc::c_int,
+                    changes.as_ptr(),
+                    nch as libc::c_int,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return -1;
+        }
+    }
+    if (mask & 1) == 0 {
+        let del = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_DELETE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let _ = unsafe {
+            libc::kevent(
+                pfd as libc::c_int,
+                &del,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+    }
+    if (mask & 2) == 0 {
+        let del = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_WRITE,
+            flags: libc::EV_DELETE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let _ = unsafe {
+            libc::kevent(
+                pfd as libc::c_int,
+                &del,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+    }
+    0
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_net_poll_add(pfd: i64, fd: i64, mask: i64) -> i64 {
+    if mask == 0 {
+        let _ = unsafe {
+            libc::epoll_ctl(
+                pfd as libc::c_int,
+                libc::EPOLL_CTL_DEL,
+                fd as libc::c_int,
+                std::ptr::null_mut(),
+            )
+        };
+        return 0;
+    }
+    let mut evs: u32 = 0;
+    if (mask & 1) != 0 {
+        evs |= libc::EPOLLIN as u32;
+    }
+    if (mask & 2) != 0 {
+        evs |= libc::EPOLLOUT as u32;
+    }
+    let mut ev = libc::epoll_event {
+        events: evs,
+        u64: fd as u64,
+    };
+    let rc = unsafe {
+        libc::epoll_ctl(
+            pfd as libc::c_int,
+            libc::EPOLL_CTL_ADD,
+            fd as libc::c_int,
+            &mut ev,
+        )
+    };
+    if rc >= 0 {
+        return 0;
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+        let mrc = unsafe {
+            libc::epoll_ctl(
+                pfd as libc::c_int,
+                libc::EPOLL_CTL_MOD,
+                fd as libc::c_int,
+                &mut ev,
+            )
+        };
+        return if mrc >= 0 { 0 } else { -1 };
+    }
+    -1
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub extern "C" fn ultra_net_poll_add(_pfd: i64, _fd: i64, _mask: i64) -> i64 {
+    -1
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_net_poll_wait(pfd: i64, out_fds: i64, out_ev: i64, timeout_ms: i64) -> i64 {
+    let mut evs: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
+    let ts = libc::timespec {
+        tv_sec: if timeout_ms >= 0 {
+            (timeout_ms / 1000) as libc::time_t
+        } else {
+            0
+        },
+        tv_nsec: if timeout_ms >= 0 {
+            ((timeout_ms % 1000) * 1_000_000) as libc::c_long
+        } else {
+            0
+        },
+    };
+    let ts_ptr = if timeout_ms >= 0 {
+        &ts as *const libc::timespec
+    } else {
+        std::ptr::null()
+    };
+    let n = loop {
+        let rc = unsafe {
+            libc::kevent(
+                pfd as libc::c_int,
+                std::ptr::null(),
+                0,
+                evs.as_mut_ptr(),
+                evs.len() as libc::c_int,
+                ts_ptr,
+            )
+        };
+        if rc >= 0 {
+            break rc as usize;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return -1;
+    };
+    for ev in &evs[..n] {
+        let mut m: i64 = 0;
+        if ev.filter == libc::EVFILT_READ {
+            m |= 1;
+        }
+        if ev.filter == libc::EVFILT_WRITE {
+            m |= 2;
+        }
+        if (ev.flags & (libc::EV_EOF | libc::EV_ERROR)) != 0 {
+            m |= 4;
+        }
+        ultra_vec_push(out_fds, ev.ident as i64);
+        ultra_vec_push(out_ev, m);
+    }
+    n as i64
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub extern "C" fn ultra_net_poll_wait(pfd: i64, out_fds: i64, out_ev: i64, timeout_ms: i64) -> i64 {
+    let mut evs: [libc::epoll_event; 64] = unsafe { std::mem::zeroed() };
+    let n = loop {
+        let rc = unsafe {
+            libc::epoll_wait(
+                pfd as libc::c_int,
+                evs.as_mut_ptr(),
+                evs.len() as libc::c_int,
+                timeout_ms as libc::c_int,
+            )
+        };
+        if rc >= 0 {
+            break rc as usize;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return -1;
+    };
+    for ev in &evs[..n] {
+        let mut m: i64 = 0;
+        if (ev.events & (libc::EPOLLIN as u32)) != 0 {
+            m |= 1;
+        }
+        if (ev.events & (libc::EPOLLOUT as u32)) != 0 {
+            m |= 2;
+        }
+        if (ev.events & ((libc::EPOLLERR | libc::EPOLLHUP) as u32)) != 0 {
+            m |= 4;
+        }
+        ultra_vec_push(out_fds, ev.u64 as i64);
+        ultra_vec_push(out_ev, m);
+    }
+    n as i64
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub extern "C" fn ultra_net_poll_wait(
+    _pfd: i64,
+    _out_fds: i64,
+    _out_ev: i64,
+    _timeout_ms: i64,
+) -> i64 {
+    -1
+}
+
+/// Ordered `(name, fn_ptr)` table of built-in direct-syscall reactor/TCP externs shared
+/// between `io_host_jit` and `ultra-rt::io_vm`.
+pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 8] {
+    [
+        ("tcp_read", ultra_net_tcp_read as *mut std::ffi::c_void),
+        ("tcp_write", ultra_net_tcp_write as *mut std::ffi::c_void),
+        ("tcp_close", ultra_io_close as *mut std::ffi::c_void),
+        (
+            "net_set_nonblock",
+            ultra_net_set_nonblock as *mut std::ffi::c_void,
+        ),
+        ("net_poll_new", ultra_net_poll_new as *mut std::ffi::c_void),
+        ("net_poll_add", ultra_net_poll_add as *mut std::ffi::c_void),
+        (
+            "net_poll_wait",
+            ultra_net_poll_wait as *mut std::ffi::c_void,
+        ),
+        ("net_poll_close", ultra_io_close as *mut std::ffi::c_void),
+    ]
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub extern "C" fn ultra_io_poll(fds_h: i64, ready_h: i64, timeout_ms: i64) -> i64 {

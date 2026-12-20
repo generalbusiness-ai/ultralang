@@ -3,9 +3,9 @@
 pub const AGENT_SPEC: &str = r#"# ultralang v0.82 — Agent Spec
 Line SSA IR: no braces/call-arg parens, `#`/`//` comments, `;` multi-stmt.
 Input: `.ultra` file OR dir (`main.ultra` + `*.ultra` sorted, OR library dir `lib.ultra`).
-Modules (Rust + self-hosted `ultrac`, 10x fewer tokens, zero manifest/registration): `use <pkg>` / `use <pkg>/<submod>` auto-discovered via `ULTRA_LIB_PATH`, `--lib-dir`, and ancestor `./lib/` dirs (`use std`, `use web/html`, `use web/http`, `use crypto`, `use encoding`, `use binfmt`, `use compiler`, `use fiber`, `use actor`, `use net`, `use auth`, `use storage`), plus `use ./rel`, `use ../rel`, `use ... as alias` (`alias.fn`/`x:alias.Struct`/`alias.CONST`), `_private` (0-token file-private mangling), optional `export sym` whitelist.
+Modules (Rust + self-hosted `ultrac`, 10x fewer tokens, zero manifest/registration): `use <pkg>` / `use <pkg>/<submod>` auto-discovered via `ULTRA_LIB_PATH`, `--lib-dir`, and ancestor `./lib/` dirs (`use std`, `use web/html`, `use web/http`, `use crypto`, `use encoding`, `use binfmt`, `use compiler`, `use fiber`, `use actor`, `use net`, `use auth`, `use storage`, `use trace`), plus `use ./rel`, `use ../rel`, `use ... as alias` (`alias.fn`/`x:alias.Struct`/`alias.CONST`), `_private` (0-token file-private mangling), optional `export sym` whitelist.
 Zero-`cc` `ultrac` (10 targets + `--target all` in one shot: `macos-arm64`, `macos-x86_64`, `macos-universal` Fat Mach-O `0xCAFEBABE`, `linux-arm64`, `linux-x86_64`, `linux-riscv64` RV64IM+D, `windows-x86_64` PE32+ `0x8664`, `windows-arm64` PE32+ `0xAA64`, `wasm`, `wasi` — `S2==S3` + `UPUL` `pull`) & first-class `ultrac test --dst [--seeds N] [--seed S]`.
-Libraries (`./lib/<pkg>/`, 11 packages, 100% pure UltraLang, `ext:0`, zero C; legacy `std/*` aliases kept):
+Libraries (`./lib/<pkg>/`, 12 packages, 100% pure UltraLang, `ext:0`, zero C; legacy `std/*` aliases kept):
 - `std`: `use std` (umbrella), `std/math` (`abs_i64`/`clamp_i64`/`min_i64`/`max_i64`), `std/str` (`str_lower_in_place`/`upper_in_place`/`starts_with`/`ends_with`/`trim_start`/`trim_len`), `std/bytes` (`bytes_eq`/`index_u8`/`count_u8`/`reverse_in_place`/`slice_copy`), `std/fmt` (`fmt_push_repeat`/`hex_u64`/`pad_i64`), `std/parse` (`is_ascii_*`/`parse_hex_u64`/`parse_u64_strict`), `std/sort` (`vec_is_sorted`/`binary_search`/`dedup_in_place`), `std/utf8` (`utf8_char_count`/`is_valid`), `std/glob` (`glob_match`), `std/csv` (`csv_write_field`/`next_field`), `std/json` (`json_is_valid`/`parse`/`ok`/`root`/`kind`/`len`/`at`/`get`/`as_*`/`write_*`), `std/regex` (`regex_compile`/`ok`/`is_match`/`find`/`find_at`/`replace_all`), `std/float64` (`f64_from_i64`/`to_i64`/`add`/`sub`/`mul`/`div`/`mod`/`sqrt`/`exp`/`log`/`sin`/`cos`/`atan2`/`pow`/`parse`/`fmt*`), `std/dst` (`dst_rng_*`/`clock_*`/`net_*`/`disk_*`/`trace_*`/`shrink_*`), `std/oracle` (`oracle_seed_from_env`/`trials_from_env`/`gen_*`/`run_pair`/`first_diff`/`emit_summary`), `std/checker` (`checker_parse`/`run`/`ok`/`states`/`exhaustive`/`violated_inv`/`trace`/`summary`), `std/live` (`live_schema_*`/`new`/`get`/`set`/`check_compat`/`swap`/`rollback`/`inspect_json`/`checkpoint_*`), `std/pull` (`pull_pack_capsule`/`append_capsule`/`extract_capsule`/`capsule_hash_hex`/`extract_host_ultr`).
 - `web`: `use web/html` (`html_escape`/`attr`/`open`/`close`/`void`/`text_el`/`doc`), `use web/http` (`errors`, `url`, `chunked`, `parser`: `http_msg_new`/`reset`/`parse_req`/`resp`/`header_*`/`decode_chunked`/`write_*`, `url_encode`/`decode`/`query_get`).
 - `crypto`: `use crypto` (`md5`, `sha1`, `sha256`, `sha512`, `hmac`, `blake3`: `blake3_hash`/`hex`/`bytes_hex`, `md5_hex`/`raw`, `sha1_hex`/`raw`, `sha224_hex`, `crypto_sha256_hex`/`raw`, `sha384_hex`, `sha512_hex`/`raw`/`224_hex`/`256_hex`, `hmac_sha256`/`512`, `ct_eq`, `hkdf_sha256*`).
@@ -14,6 +14,7 @@ Libraries (`./lib/<pkg>/`, 11 packages, 100% pure UltraLang, `ext:0`, zero C; le
 - `compiler`: `use compiler` (`ir`, `c99`, `arm64`, `x86_64`, `riscv64`, `macos_x86_64`, `win_arm64`, `wasm`: `ultra_new`/`compile`/`format`/`hash`/`call0..3`/`swap`/`rollback`/`emit_*`/`build_*`).
 - `fiber`: `use fiber` (`fiber/sched`: RFD0006 frame ABI, `fsched_*`, `fchan_*`; `fiber/dst`: `fdst_*` deterministic fiber scheduler, replay digest & ddmin interleaving shrinker).
 - `actor`: `use actor` (`actor/mailbox`: bounded ring-buffer `mb_*`; `actor/actor`: `asys_*` spawn/send/call/reply/recv/stop + Spock-verified `ActorLifecycle`; `actor/supervise`: Erlang/OTP `sup_*` `SUP_ONE_FOR_ONE`/`ALL`/`REST_FOR_ONE` + window escalation).
+- `trace`: `use trace` (`trace/recorder`: RFD0009 flight recorder, Perfetto JSON & folded flamegraphs; `trace/usdt`: ELF `.note.stapsdt` & Mach-O `LC_SYMTAB`).
 
 ## 1. `fn` (Pure, Total, Interval-Typed)
 `fn name (p0:ty,..) -> ret` (or `(ty,..)`). Types: i64|b1(0..1)|u8(0..255)|lo..hi|[N]iv|[H,W]iv.
@@ -26,7 +27,7 @@ Bind: `x = op..` or `@0,@1,..`. Last line returns. Infix (`+ - * / % == != < <= 
 fn life_step (g:[H,W]b1) -> [H,W]b1
   n = win_sum2 3 3 g - g; (n == 3) | (g & (n == 2))
 fn step (acc:i64, x:i64) -> i64
-  max 0 (acc + x)
+  max x (acc + x)
 fn kadane (a:[N]i64) -> i64
   amax (scan step 0 a)
 ```
@@ -57,7 +58,7 @@ Invariants (BFS; flags `dead_tx`; anonymous `inv <pred>` -> `inv_<idx>`; honest 
 ## 3. `io` (JIT + AOT Mach-O/ELF)
 `io name (p0, st:MyStruct, xs:i64[], v:vec, b:bytes)`
 - Control: `x = e`, `x += -= *= |= &= ^= <<= >>= e`, if c..[elif..] [else..] end, inline `if c then a [elif..] else b end`, match e (`a|b => ..`/`_ => ..`) end, while c..end, for i s e..end, for_lines p l in buf|p n..end, for_split p l in buf|p n d..end, for_runs p l in buf|p n LUT..end (SIMD contiguous LUT runs — ideal for words/idents/tokens), for_tbl t id..end, break, continue, return [e], exit code.
-- Literals/calls: `"str"` (NUL ptr), `'a'`/`'\n'`/`'\0'`, `0xFF`; direct fn/io/tx/ext calls.
+- Literals/calls/fmt: `"str"` (NUL ptr), `'a'`/`'\n'`/`'\0'`, `0xFF`; direct fn/io/tx/ext calls; zero-overhead `fmt "a={x} b={s:s} {{"` (`bytes` auto-detected or `:s`/`:i`, `{{`/`}}` escapes), `print`/`println "ok={n}"` (or `println expr` / `println`).
 - Structs: struct S (a, b:i32, c:u8), `s = alloc S`, `s:S = p`, s.a, `s.a = v`, `s.a += 1`, sizeof S, offsetof S a.
 - Arrays (BCE): `a = array u8|i32|i64 n`, a[i], `a[i] = v`, `a[i] += v`, arr_len a.
 - Vec<i64>: `v = vec_new [cap]`, `v:vec = e`, v[i], `v[i] = x`, `v[i] += x`, vec_push v x, vec_pop v, vec_len v, vec_ptr v, vec_trunc v n, vec_sort v, vec_clear v.
@@ -75,7 +76,7 @@ Invariants (BFS; flags `dead_tx`; anonymous `inv <pred>` -> `inv_<idx>`; honest 
 - Typed actor protocols (RFD0007, 0 runtime alloc, 4x fewer tokens than Rust Actix):
   `protocol BankMsg` / `  Deposit acct:i64 amt:i64` / `  Withdraw acct:i64 amt:i64 -> i64` / `  Close` / `end` (wire tags `0,1,2...`; `-> ret` marks `pcall` variants).
   `Ref<P>` / `ActorRef<P>` (zero-cost `i64` PID): `r = actor_ref P pid`, `pid = actor_id r`, `P.Variant` (tag lit), `psend sys r P.V [a0] [a1]` (checked arity+proto), `pcall sys from r P.V [a0] [a1]` (requires `-> ret`).
-  Exhaustive `pmatch tag P` (`V1 => ...`, `V2 | V3 => ...`, optional `_ => ...`) `end` — compile-time error on missing/unknown/duplicate variants; additive-only `ultra swap` wire safety.
+  Exhaustive `pmatch tag P` (`V1 => ...`, `V2 | V3 => ...`, optional `_ => ...`) `end` OR envelope destructuring `pmatch [@env] env P` (`Deposit acct amt => ...`, `Withdraw _ amt @raid @rid => ...`) `end` — compile-time arity/`@reply`/exhaustiveness checks; additive-only `ultra swap` wire safety.
 - SIMD/LUTs: `const T = [0,'a',0xFF]` (const_get T i, const_len T); `lut STOP = [0..31,'"','\\']` | `lut NON_WS = ~[' ','\t','\n','\r']`.
   str_eq p n "lit"|str_eq p1 l1 p2 l2, mem_eq a b n, mem_cmp a al b bl, mem_cmp_ci a al b bl, mem_find h hl n nl, mem_find_u8 p n c, mem_count_u8 p n c, mem_count_class p n LUT, mem_count_runs p n LUT in, mem_find_class p n LUT, mem_hash p n, mem_crc32 $S [seed] (IEEE 32b), mem_sha256 $S (64B hex bytes), mem_compress $S [m] / mem_decompress $S [m] (bytes/0; m&0xF: 0=raw DEFLATE,1=zlib,2=gzip; m>>4: lvl 0|1..9), mem_copy d s n, mem_set d b n, fmt_i64 v d cap, parse_i64 p n.
 - Low-level/state: ptr_read_u8/i32/i64 p off, ptr_write_u8/i32/i64 p off v, buf_alloc N, buf_get_u8/u32/i64, buf_set_u8/i32/i64, reg_get r, tbl_has/tbl_get/tbl_count, rel_count.

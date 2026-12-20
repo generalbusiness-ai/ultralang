@@ -1,0 +1,70 @@
+# UltraLang Pure Standard Library: lib/trace
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero compiler registration).
+# 12th zero-registration modular library implementing UltraTrace (RFD0009):
+#   - trace/recorder : Tier 1 Lock-Free Flight Recorder, Inclusive/Exclusive Self-Time
+#                      & Allocator Profiler, Perfetto/Chrome Trace JSON Exporter, and
+#                      Folded FlameGraph Stack Exporter
+#   - trace/usdt     : Tier 2 Linux ELF `.note.stapsdt` USDT Note Builder (`NT_STAPSDT`)
+#                      and macOS Mach-O `LC_SYMTAB` (`nlist_64` + `_sym` strtab) Builder
+
+use ./recorder
+use ./usdt
+
+test trace_umbrella_flight_recorder_and_usdt_symtab_e2e
+  # 1) Tier 1 Flight Recorder: record a realistic HTTP request with nested calls,
+  #    a 192 B/req allocation in `vec_new`, and a user `probe "http_req"`.
+  t:TraceRecorder = tr_new 64
+  tr_set_pid_tid t 1001 1
+
+  n_main = bytes_new 4; bytes_push n_main "main"
+  n_parse = bytes_new 10; bytes_push n_parse "http_parse"
+  n_vec = bytes_new 7; bytes_push n_vec "vec_new"
+  n_probe = bytes_new 8; bytes_push n_probe "http_req"
+
+  s_main = tr_reg_sym t n_main
+  s_parse = tr_reg_sym t n_parse
+  s_vec = tr_reg_sym t n_vec
+  s_probe = tr_reg_sym t n_probe
+
+  tr_enter t s_main 1000
+  tr_enter t s_parse 1200
+  tr_probe t s_probe 200 192 1250
+  tr_alloc t s_vec 192 1300
+  tr_exit t s_parse 1800
+  tr_exit t s_main 2000
+
+  assert_eq (tr_event_count t) 6
+  st:TraceStats = tr_compute_stats t
+  assert_eq (tr_stat_self_ns st s_main) 400
+  assert_eq (tr_stat_self_ns st s_parse) 600
+  assert_eq (tr_stat_alloc_bytes st s_vec) 192
+
+  summary = tr_summary_text t
+  assert ((mem_find (bytes_ptr summary) (bytes_len summary) "Top Self-Time Functions:" 24) >= 0)
+  assert ((mem_find (bytes_ptr summary) (bytes_len summary) "1\tvec_new\t192\t" 14) >= 0)
+
+  perfetto = tr_to_perfetto_json t
+  assert ((mem_find (bytes_ptr perfetto) (bytes_len perfetto) "{\"traceEvents\":[" 16) == 0)
+  assert ((mem_find (bytes_ptr perfetto) (bytes_len perfetto) "\"cat\":\"probe\"" 13) > 0)
+
+  alloc_fg = tr_to_flamegraph_alloc_folded t
+  assert_eq (bytes_len alloc_fg) 28
+  assert_eq (mem_eq (bytes_ptr alloc_fg) "main;http_parse;vec_new 192\n" 28) 1
+
+  # 2) Tier 2 Linux ELF `.note.stapsdt` note for the `http_req` probe site
+  prov = bytes_new 9; bytes_push prov "ultralang"
+  args = bytes_new 9; bytes_push args "8@x0 8@x1"
+  note = stapsdt_emit_note prov n_probe 0x400500 0x400000 0 args
+  assert_eq (stapsdt_validate_note note) 1
+
+  # 3) Tier 2 macOS Mach-O `LC_SYMTAB` for all 3 traced functions
+  names = vec_new 3
+  addrs = vec_new 3
+  vec_push names n_main; vec_push addrs 0x100000400
+  vec_push names n_parse; vec_push addrs 0x100000500
+  vec_push names n_vec; vec_push addrs 0x100000600
+
+  blob:SymtabBlob = macho_symtab_build names addrs 1
+  assert_eq blob.nsyms 3
+  assert_eq (macho_symtab_validate blob 1) 1
+end

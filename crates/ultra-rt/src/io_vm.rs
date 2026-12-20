@@ -610,6 +610,14 @@ impl CompiledIoProgram {
             ext_ptrs.push(ptr);
             ext_ret_tys.push(ext.ret);
         }
+        for (name, ptr) in ultra_jit::io_jit::builtin_net_ext_entries() {
+            if !ext_name_to_idx.contains_key(name) {
+                let idx = ext_ptrs.len();
+                ext_name_to_idx.insert(name.to_string(), idx);
+                ext_ptrs.push(ptr);
+                ext_ret_tys.push(FfiTy::I64);
+            }
+        }
 
         let mut tx_name_to_idx = HashMap::with_capacity(checked.txs.len());
         for (i, tx) in checked.txs.iter().enumerate() {
@@ -1001,7 +1009,12 @@ impl<'a> SlotCompiler<'a> {
                     .ext_map
                     .get(name)
                     .ok_or_else(|| RtError::Io(format!("unknown extern `{name}`")))?;
-                let ret_ty = self.checked.module.externs[ext_idx].ret;
+                let ret_ty = self
+                    .checked
+                    .module
+                    .externs
+                    .get(ext_idx)
+                    .map_or(FfiTy::I64, |e| e.ret);
                 let mut fargs = Vec::with_capacity(args.len());
                 for a in args {
                     fargs.push(self.resolve_arg(a)?);

@@ -79,6 +79,11 @@ impl CheckedModule {
 }
 
 pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
+    // Lower compile-time `fmt`/`println` type-directed pushes (`__fmt_push`) and validate/strip
+    // `pmatch_env` payload/reply binder arities (`__pmatch_arity_check`) before handle-provenance
+    // and finalization.
+    lower_ergonomics_markers(&mut module)?;
+
     // Check handle provenance on typed local bindings (`x:bytes = ...`, `x:vec = ...`,
     // `x:MyStruct = ...`) BEFORE `module.finalize()` lowers `__struct_cast` away.
     for io in &module.ios {
@@ -241,6 +246,341 @@ pub fn check_module(mut module: Module) -> Result<CheckedModule, CheckError> {
         fns: checked_fns,
         txs: checked_txs,
     })
+}
+
+fn is_bytes_expr_tc(
+    expr: &IoExpr,
+    bytes_vars: &HashSet<String>,
+    bytes_returning_ios: &HashSet<String>,
+) -> bool {
+    match expr {
+        IoExpr::BytesNew { .. }
+        | IoExpr::FileRead { .. }
+        | IoExpr::IoReadAll { .. }
+        | IoExpr::DirList { .. }
+        | IoExpr::DirListTyped { .. }
+        | IoExpr::EnvGet { .. }
+        | IoExpr::MemSha256 { .. }
+        | IoExpr::MemCompress { .. }
+        | IoExpr::MemDecompress { .. } => true,
+        IoExpr::ExtCall { name, args } if name == "__struct_cast" => {
+            matches!(args.first(), Some(ultra_ir::IoArg::Str(ty)) if ty == "bytes")
+        }
+        IoExpr::IoCall { func, .. } => bytes_returning_ios.contains(func),
+        IoExpr::ExtCall { name, .. } => bytes_returning_ios.contains(name),
+        IoExpr::Val(ultra_ir::IoArg::Var(v)) => bytes_vars.contains(v),
+        IoExpr::Sel { t, f, .. } => {
+            matches!(t, ultra_ir::IoArg::Var(v) if bytes_vars.contains(v))
+                && matches!(f, ultra_ir::IoArg::Var(v) if bytes_vars.contains(v))
+        }
+        _ => false,
+    }
+}
+
+fn collect_io_return_bytes(
+    stmts: &[IoStmt],
+    bytes_vars: &mut HashSet<String>,
+    bytes_returning_ios: &HashSet<String>,
+    saw_return: &mut bool,
+    all_bytes: &mut bool,
+) {
+    for stmt in stmts {
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                if is_bytes_expr_tc(expr, bytes_vars, bytes_returning_ios) {
+                    bytes_vars.insert(name.clone());
+                } else {
+                    bytes_vars.remove(name);
+                }
+            }
+            IoStmt::Return { expr: Some(e) } => {
+                *saw_return = true;
+                if !is_bytes_expr_tc(e, bytes_vars, bytes_returning_ios) {
+                    *all_bytes = false;
+                }
+            }
+            IoStmt::Return { expr: None } => {
+                *saw_return = true;
+                *all_bytes = false;
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut tb = bytes_vars.clone();
+                let mut eb = bytes_vars.clone();
+                collect_io_return_bytes(body, &mut tb, bytes_returning_ios, saw_return, all_bytes);
+                collect_io_return_bytes(
+                    else_body,
+                    &mut eb,
+                    bytes_returning_ios,
+                    saw_return,
+                    all_bytes,
+                );
+                bytes_vars.retain(|k| tb.contains(k) && eb.contains(k));
+                for k in tb {
+                    if eb.contains(&k) {
+                        bytes_vars.insert(k);
+                    }
+                }
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                let mut lb = bytes_vars.clone();
+                collect_io_return_bytes(body, &mut lb, bytes_returning_ios, saw_return, all_bytes);
+                bytes_vars.retain(|k| lb.contains(k));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn infer_bytes_returning_ios(module: &Module) -> HashSet<String> {
+    let mut bytes_ios: HashSet<String> = HashSet::new();
+    for _ in 0..4 {
+        let mut changed = false;
+        for io in &module.ios {
+            if bytes_ios.contains(&io.name) {
+                continue;
+            }
+            let mut bv = HashSet::new();
+            for (i, p) in io.params.iter().enumerate() {
+                if io.param_arrays.get(i).copied().flatten() == Some(10) {
+                    bv.insert(p.clone());
+                }
+            }
+            let mut saw_ret = false;
+            let mut all_bytes = true;
+            collect_io_return_bytes(&io.body, &mut bv, &bytes_ios, &mut saw_ret, &mut all_bytes);
+            if saw_ret && all_bytes {
+                bytes_ios.insert(io.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    bytes_ios
+}
+
+fn lookup_proto_for_arity<'a>(
+    protocols: &'a [ultra_ir::ProtocolDef],
+    proto_name: &str,
+) -> Option<&'a ultra_ir::ProtocolDef> {
+    if let Some(p) = protocols.iter().find(|p| p.name == proto_name) {
+        return Some(p);
+    }
+    if proto_name.starts_with('_') {
+        let suffix = format!("_{proto_name}");
+        let mut matches = protocols.iter().filter(|p| p.name.ends_with(&suffix));
+        if let Some(first) = matches.next()
+            && matches.next().is_none()
+        {
+            return Some(first);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_ergonomics_stmts(
+    io_name: &str,
+    stmts: &mut Vec<IoStmt>,
+    protocols: &[ultra_ir::ProtocolDef],
+    bytes_returning_ios: &HashSet<String>,
+    bytes_vars: &mut HashSet<String>,
+    tmp_counter: &mut usize,
+) -> Result<(), CheckError> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut stmt in std::mem::take(stmts) {
+        match &mut stmt {
+            IoStmt::Expr(IoExpr::ExtCall { name, args }) if name == "__pmatch_arity_check" => {
+                let (
+                    Some(ultra_ir::IoArg::Str(proto_name)),
+                    Some(ultra_ir::IoArg::Str(variant_name)),
+                    Some(ultra_ir::IoArg::Lit(n_payload)),
+                    Some(ultra_ir::IoArg::Lit(n_reply)),
+                ) = (args.first(), args.get(1), args.get(2), args.get(3))
+                else {
+                    return Err(CheckError::IoError {
+                        io: io_name.to_string(),
+                        msg: "malformed `pmatch_env` arity check".into(),
+                    });
+                };
+                let Some(pdef) = lookup_proto_for_arity(protocols, proto_name) else {
+                    return Err(CheckError::IoError {
+                        io: io_name.to_string(),
+                        msg: format!("unknown protocol `{proto_name}` in `pmatch_env`"),
+                    });
+                };
+                let Some(vdef) = pdef.find_variant(variant_name) else {
+                    return Err(CheckError::IoError {
+                        io: io_name.to_string(),
+                        msg: format!(
+                            "protocol `{}` has no variant `{variant_name}` in `pmatch_env`",
+                            pdef.name
+                        ),
+                    });
+                };
+                let n_payload_u = (*n_payload).max(0) as usize;
+                let n_reply_u = (*n_reply).max(0) as usize;
+                if n_payload_u > 0 && n_payload_u != vdef.fields.len() {
+                    return Err(CheckError::IoError {
+                        io: io_name.to_string(),
+                        msg: format!(
+                            "`pmatch_env` arm `{}.{}` binds {n_payload_u} payload variable(s), but variant declares {} field(s)",
+                            pdef.name,
+                            vdef.name,
+                            vdef.fields.len()
+                        ),
+                    });
+                }
+                if n_reply_u > 0 && vdef.ret_ty.is_none() {
+                    return Err(CheckError::IoError {
+                        io: io_name.to_string(),
+                        msg: format!(
+                            "`pmatch_env` arm `{}.{}` binds `@reply` variable(s), but variant is fire-and-forget (no `-> <ret_type>`)",
+                            pdef.name, vdef.name
+                        ),
+                    });
+                }
+                for (fidx, field) in vdef.fields.iter().enumerate() {
+                    if matches!(field.ty, ultra_ir::ProtoTy::Bytes)
+                        && let Some(ultra_ir::IoArg::Str(bname)) = args.get(4 + fidx)
+                        && !bname.is_empty()
+                        && bname != "_"
+                    {
+                        bytes_vars.insert(bname.clone());
+                    }
+                }
+                continue;
+            }
+            IoStmt::Expr(IoExpr::ExtCall { name, args })
+                if name == "__fmt_push" && args.len() == 2 =>
+            {
+                let buf = args[0].clone();
+                let val = args[1].clone();
+                if let ultra_ir::IoArg::Var(ref v) = val
+                    && bytes_vars.contains(v)
+                {
+                    let n = *tmp_counter;
+                    *tmp_counter += 1;
+                    let p_var = format!("__fp_p_{n}");
+                    let l_var = format!("__fp_l_{n}");
+                    out.push(IoStmt::Let {
+                        name: p_var.clone(),
+                        expr: IoExpr::BytesPtr { buf: val.clone() },
+                    });
+                    out.push(IoStmt::Let {
+                        name: l_var.clone(),
+                        expr: IoExpr::BytesLen { buf: val },
+                    });
+                    out.push(IoStmt::BytesPush {
+                        buf,
+                        ptr: ultra_ir::IoArg::Var(p_var),
+                        len: ultra_ir::IoArg::Var(l_var),
+                    });
+                } else {
+                    out.push(IoStmt::BytesPushI64 { buf, val });
+                }
+                continue;
+            }
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                if is_bytes_expr_tc(expr, bytes_vars, bytes_returning_ios) {
+                    bytes_vars.insert(name.clone());
+                } else {
+                    bytes_vars.remove(name);
+                }
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut then_bv = bytes_vars.clone();
+                let mut else_bv = bytes_vars.clone();
+                lower_ergonomics_stmts(
+                    io_name,
+                    body,
+                    protocols,
+                    bytes_returning_ios,
+                    &mut then_bv,
+                    tmp_counter,
+                )?;
+                lower_ergonomics_stmts(
+                    io_name,
+                    else_body,
+                    protocols,
+                    bytes_returning_ios,
+                    &mut else_bv,
+                    tmp_counter,
+                )?;
+                bytes_vars.retain(|k| then_bv.contains(k) && else_bv.contains(k));
+                for k in then_bv {
+                    if else_bv.contains(&k) {
+                        bytes_vars.insert(k);
+                    }
+                }
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                let mut loop_bv = bytes_vars.clone();
+                lower_ergonomics_stmts(
+                    io_name,
+                    body,
+                    protocols,
+                    bytes_returning_ios,
+                    &mut loop_bv,
+                    tmp_counter,
+                )?;
+                bytes_vars.retain(|k| loop_bv.contains(k));
+            }
+            _ => {}
+        }
+        out.push(stmt);
+    }
+    *stmts = out;
+    Ok(())
+}
+
+fn lower_ergonomics_markers(module: &mut Module) -> Result<(), CheckError> {
+    let bytes_returning_ios = infer_bytes_returning_ios(module);
+    let protocols = module.protocols.clone();
+    let mut tmp_counter = 0usize;
+    for io in &mut module.ios {
+        let mut bv = HashSet::new();
+        for (i, p) in io.params.iter().enumerate() {
+            if io.param_arrays.get(i).copied().flatten() == Some(10) {
+                bv.insert(p.clone());
+            }
+        }
+        lower_ergonomics_stmts(
+            &io.name,
+            &mut io.body,
+            &protocols,
+            &bytes_returning_ios,
+            &mut bv,
+            &mut tmp_counter,
+        )?;
+    }
+    for t in &mut module.tests {
+        let mut bv = HashSet::new();
+        for (i, p) in t.params.iter().enumerate() {
+            if t.param_arrays.get(i).copied().flatten() == Some(10) {
+                bv.insert(p.clone());
+            }
+        }
+        let tname = format!("test {}", t.name);
+        lower_ergonomics_stmts(
+            &tname,
+            &mut t.body,
+            &protocols,
+            &bytes_returning_ios,
+            &mut bv,
+            &mut tmp_counter,
+        )?;
+    }
+    Ok(())
 }
 
 /// Static handle-provenance lattice for `io` / `test` blocks: prevents forged raw integer
