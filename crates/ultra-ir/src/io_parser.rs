@@ -5291,6 +5291,22 @@ fn parse_io_expr(
                 _ => IoExpr::EnvGet { name_ptr: p_arg, name_len: l_arg },
             })
         }
+        "file_write_new" => {
+            if toks.len() != 6 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "file_write_new expects <path_ptr> <path_len> <data_ptr> <data_len> <mode>".into(),
+                });
+            }
+            let args = toks[1..]
+                .iter()
+                .map(|arg| parse_io_arg(arg, line_no))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(IoExpr::ExtCall {
+                name: "file_write_new".into(),
+                args,
+            })
+        }
         "fd_open" => {
             // `fd_open "path"|path_bytes [flags]` (2 or 3 toks) OR `fd_open ptr len flags` (4 toks)
             let (path_ptr, path_len, flags) = match toks.len() {

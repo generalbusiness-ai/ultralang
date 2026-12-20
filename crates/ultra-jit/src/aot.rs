@@ -5,6 +5,8 @@
 //! `bl` calls for `fn`, `io`, `tx`, and C `ext` symbols — while still embedding the canonical
 //! `ULTR` payload so `ultra pull <exe>` recovers exact source with bit-identical BLAKE3 hashes.
 
+mod file_write_new;
+
 use crate::{EvalError, emit_cl_bin, emit_cl_un, is_inlinable_scalar};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -898,6 +900,12 @@ fn register_aot_net_poll_builtins(
                 FfiTy::I64,
             ),
         );
+    }
+    if used.contains("file_write_new") && !ext_ids.contains_key("file_write_new") {
+        let fid = file_write_new::define(
+            obj, builder_ctx, frontend_cfg, ptr_ty, cc, sym_ids, rt.io_write,
+        )?;
+        ext_ids.insert("file_write_new".into(), (fid, vec![FfiTy::I64; 5], FfiTy::I64));
     }
     if used.contains("fd_open") && !ext_ids.contains_key("fd_open") {
         let fid = define_aot_fd_open(obj, builder_ctx, frontend_cfg, ptr_ty, cc, sym_ids)?;
