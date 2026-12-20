@@ -56,23 +56,26 @@ class NativeHarness:
                     digest.update(path.read_bytes())
         return digest.hexdigest()
 
-    def policy(self):
+    def policy(self, allow_run_executables=True):
         # Canonical paths matter: macOS resolves /tmp to /private/tmp before matching.
         literal = json.dumps(str(self.seed))
         directory = json.dumps(str(self.output))
+        run_rule = '(regex #"^(/private)?/tmp/ultra_native_run_[0-9]+$")' if allow_run_executables else ""
         return (
             '(version 1)(allow default)(deny process-exec)'
-            f'(allow process-exec (literal {literal}) (subpath {directory}) '
-            '(regex #"^(/private)?/tmp/ultra_native_run_[0-9]+$"))'
+            f'(allow process-exec (literal {literal}) (subpath {directory}) {run_rule})'
         )
 
-    def run(self, argv, name, timeout=90, cwd=None):
+    def run(self, argv, name, timeout=90, cwd=None, library_path=None, allow_run_executables=True):
         argv = [str(arg) for arg in argv]
-        launch = [str(self.sandbox), "-p", self.policy(), *argv]
+        launch = [str(self.sandbox), "-p", self.policy(allow_run_executables), *argv]
         started = time.time_ns()
         timed_out = False
+        environment = {"PATH": ""}
+        if library_path is not None:
+            environment["ULTRA_LIB_PATH"] = str(library_path)
         try:
-            result = subprocess.run(launch, cwd=cwd or self.repo, env={"PATH": ""},
+            result = subprocess.run(launch, cwd=cwd or self.repo, env=environment,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
         except subprocess.TimeoutExpired as failure:
             timed_out = True
@@ -80,7 +83,7 @@ class NativeHarness:
         record = {
             "name": name, "argv": argv, "launcher": launch, "cwd": str(cwd or self.repo),
             "started_ns": started, "finished_ns": time.time_ns(), "returncode": result.returncode,
-            "timed_out": timed_out,
+            "timed_out": timed_out, "environment": environment,
             "stdout_base64": base64.b64encode(result.stdout).decode(),
             "stderr_base64": base64.b64encode(result.stderr).decode(),
             "stdout": result.stdout.decode("utf-8", errors="backslashreplace"),

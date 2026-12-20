@@ -117,10 +117,12 @@ creation. For example, `inspect 1234` does not interpret `1234` as a checkpoint 
 - `tests/native_cli/test_contract.py` and `fixtures/test_loader.py`: executable
   command and shared-loader/bootstrap contracts.
 
-The extraction retains helper names, bodies, field layout, resolution order,
-module discovery, and diagnostic prefixes. It does not register a second library
-resolver or change package/import semantics. Later concurrent compiler CLI
-changes must import this shared loader rather than restoring copied helpers.
+The mechanical extraction at `42642e0` retains helper names, bodies, field layout,
+resolution order, module discovery, and diagnostic prefixes. Its immutable
+assertions/proofs are not assertions that later semantic changes retain identical
+bodies. A separately authorized ambiguity fix now rejects conflicting inferred
+candidates within one search root. Later concurrent compiler CLI changes must
+import this shared loader rather than restoring copied helpers.
 
 ### Data model and arguments
 
@@ -201,11 +203,17 @@ No missing feature is approved for removal by authorizing this first slice.
 8. **Release/contributor path:** the bootstrap/release owner must consume the real
    native candidate entrypoint and its declared experimental scope, not an
    `ultrac` filename alias. Rust retirement remains separately gated.
-9. **Module ambiguity:** the Rust `module_graph_e2e` contract rejects an import
-   when both `foo.ultra` and `foo/lib.ultra` match. The existing native resolver
-   probes these in priority order and chooses the file. The mechanical extraction
-   preserves that native behavior, not Rust equivalence. Require shared ambiguity
-   diagnostics or an explicit compatibility decision before cutover.
+9. **Module ambiguity:** the initial mechanical extraction preserved native
+   first-file priority, which differed from Rust's `module_graph_e2e` contract.
+   A separately authorized shared-loader fix rejects the inferred pair when both
+   `foo.ultra` and `foo/lib.ultra` exist. Explicit `.ultra` paths still select that
+   file. Search-root precedence is unchanged: a unique higher-priority root wins;
+   ambiguity in the selected root is terminal and cannot be rescued by a lower
+   root. Inferred stems trim trailing slashes, as Rust does. Diagnostics name the
+   raw import and both normalized conflicting paths in file/library order.
+   Native quoted imports remain an extension: the inspected Rust lexer does not
+   strip quotes. Tests record that syntax gap rather than counting an unrelated
+   Rust parse failure as matching ambiguity diagnostics.
 
 ### Validation and provenance
 
@@ -231,8 +239,15 @@ the harness. The release manifest identifies a dirty source tree; this is not a
 clean-source or diverse-compilation attestation. Record this assumption explicitly.
 The bootstrap owner controls the maintained seed manifest and packaging policy.
 
-Loader validation compares the pre-extraction and shared-loader CLI outputs for
-relative imports, directory loading, package discovery, cycles, and failures.
+Loader validation preserves the original mechanical-extraction assertions against
+its immutable commit. It compares unchanged pre-extraction/current outputs for
+relative imports, directory loading, package discovery, cycles, and failures,
+while recording ambiguity rejection as an intentional later semantic delta.
+`fixtures/test_ambiguity.py` compares native diagnostics/status and selected values
+with an explicitly supplied existing Rust reference binary, never a native
+backend dependency. Oracle outputs/provenance are separate from sandboxed native
+process records. Native `--lib-dir` roots are projected to the oracle's
+`ULTRA_LIB_PATH` for root-level comparison, not claimed as Rust flag parity.
 The command harness also has the new native CLI build its own entrypoint twice,
 requiring current-source native CLI S2/S3 byte equality before running the command
 contracts on S2. Literal-argv testing includes every non-NUL ASCII byte and

@@ -22,7 +22,10 @@ def main():
     harness = NativeHarness(args.seed, args.output_dir, repo)
     old_main = original(repo, args.baseline_ref, "examples/ultrac/main.ultra")
     old_schema = original(repo, args.baseline_ref, "examples/ultrac/schema.ultra")
-    loader = (repo / "lib/compiler/loader.ultra").read_text()
+    # Preserve the original mechanical-extraction assertion against its immutable commit.
+    # The working loader now has a separately authorized ambiguity semantic fix.
+    extraction_ref = "42642e098853f6f99aafad239fc48f95ebbf4604"
+    loader = original(repo, extraction_ref, "lib/compiler/loader.ultra")
     block = old_main[old_main.index("io uc_set_err ("):old_main.index("io uc_is_static_arith_err (")]
     structure = old_schema[old_schema.index("struct UltracLoader"):]
     assert loader.endswith(block.rstrip() + "\n"), "loader bodies changed during extraction"
@@ -56,20 +59,30 @@ def main():
         ("missing-file", harness.output / "not present.ultra"),
     ]
     count = 0
+    ambiguity_rejections = 0
     for label, source in probes:
         for command in ("format", "hash", "check"):
             extra = ["--lib-dir", repo / "lib"]
             left = harness.run([before, command, source, *extra], f"before-{label}-{command}")
             right = harness.run([bridge, command, source, *extra], f"after-{label}-{command}")
-            assert (left.returncode, left.stdout, left.stderr) == (right.returncode, right.stdout, right.stderr), (label, command, left, right)
-            assert (left.returncode != 0) == label.startswith(("cycle", "missing")), (label, left)
-            count += 1
+            if label == "native-ambiguity-priority-not-Rust-parity":
+                assert left.returncode == 0, left.stderr
+                expected = (f"ultrac: ambiguous module `./foo`: both `{fixtures}/ambiguous/foo.ultra` "
+                            f"and `{fixtures}/ambiguous/foo/lib.ultra` exist\n").encode()
+                assert (right.returncode, right.stdout, right.stderr) == (1, b"", expected), right
+                ambiguity_rejections += 1
+            else:
+                assert (left.returncode, left.stdout, left.stderr) == (right.returncode, right.stdout, right.stderr), (label, command, left, right)
+                assert (left.returncode != 0) == label.startswith(("cycle", "missing")), (label, left)
+                count += 1
     pulled = harness.output / "pulled.ultra"
     result = harness.run([stage3, "pull", stage3, "-o", pulled], "pull-stage3")
     assert result.returncode == 0, result.stderr
     quine = harness.build(pulled, harness.output / "ultrac-quine", "build-pulled-source", stage3)
     assert sha256(quine) == sha256(stage3), "source capsule rebuild changed artifact"
-    summary = {"passed": True, "loader_differential_probes": count,
+    summary = {"passed": True, "unchanged_loader_differential_probes": count,
+               "approved_ambiguity_rejections": ambiguity_rejections,
+               "historical_mechanical_extraction_ref": extraction_ref,
                "bridge_policy": "exactly one explicit S0(old seed) -> S1(current-source bridge); require S1 -> S2 -> S3 with S2 == S3",
                "old_seed_bridge_equals_current_S2": immediate_fixed_point,
                "baseline_old_backend_output_sha256": sha256(before),

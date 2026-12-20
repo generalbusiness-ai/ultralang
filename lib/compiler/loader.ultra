@@ -359,11 +359,14 @@ io uc_parse_use_line (lp, ll, spec_out:bytes, alias_out:bytes)
   return kind
 end
 
-# Probes `<root>/<sp>` as `<cand>.ultra`, `<cand>/lib.ultra`, or exact file `<cand>`.
-# Returns 1 if an existing regular file is found (writing normalized path into `out_path`), else 0.
-io uc_probe_in_root (rp, rl, sp_p, sp_l, out_path:bytes)
+# Probes an import within ONE search root. Success returns one unique path.
+# Explicit .ultra paths bypass inferred candidates. Ambiguity latches the first
+# loader error; later search roots must not turn that error into a successful load.
+io uc_probe_in_root (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes)
+  if ld.had_err != 0
+    return 0
+  end
   cand = bytes_new 256
-  probe = bytes_new 256
   if rl > 0
     bytes_push cand rp rl
     if rl > 1 || (ptr_read_u8 rp 0) != '/'
@@ -380,23 +383,47 @@ io uc_probe_in_root (rp, rl, sp_p, sp_l, out_path:bytes)
     end
     return 0
   end
-  # 1. Try `<cand>.ultra`
-  bytes_clear probe
+
+  # Rust's inferred candidate pair trims a trailing slash from the module stem.
+  while cl > 1 && (ptr_read_u8 cp (cl - 1)) == '/'
+    cl -= 1
+  end
+  file_path = bytes_new 256
+  lib_path = bytes_new 256
+  probe = bytes_new 256
   bytes_push probe cp cl
   bytes_push probe ".ultra"
-  uc_norm_path (bytes_ptr probe) (bytes_len probe) out_path
-  if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
-    return 1
-  end
-  # 2. Try `<cand>/lib.ultra`
+  uc_norm_path (bytes_ptr probe) (bytes_len probe) file_path
   bytes_clear probe
   bytes_push probe cp cl
   bytes_push probe "/lib.ultra"
-  uc_norm_path (bytes_ptr probe) (bytes_len probe) out_path
-  if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
+  uc_norm_path (bytes_ptr probe) (bytes_len probe) lib_path
+  has_file = if (path_stat (bytes_ptr file_path) (bytes_len file_path)) >= 0 then 1 else 0 end
+  has_lib = if (path_stat (bytes_ptr lib_path) (bytes_len lib_path)) >= 0 then 1 else 0 end
+
+  if has_file != 0 && has_lib != 0
+    diagnostic = bytes_new 512
+    bytes_push diagnostic "ambiguous module `"
+    bytes_push diagnostic sp_p sp_l
+    bytes_push diagnostic "`: both `"
+    bytes_push diagnostic (bytes_ptr file_path) (bytes_len file_path)
+    bytes_push diagnostic "` and `"
+    bytes_push diagnostic (bytes_ptr lib_path) (bytes_len lib_path)
+    bytes_push diagnostic "` exist"
+    uc_set_err ld (bytes_ptr diagnostic) (bytes_len diagnostic)
+    return 0
+  end
+  if has_file != 0
+    bytes_clear out_path
+    bytes_push out_path (bytes_ptr file_path) (bytes_len file_path)
     return 1
   end
-  # 3. Try exact `<cand>`
+  if has_lib != 0
+    bytes_clear out_path
+    bytes_push out_path (bytes_ptr lib_path) (bytes_len lib_path)
+    return 1
+  end
+  # Preserve the existing exact-file fallback when neither inferred candidate exists.
   uc_norm_path cp cl out_path
   if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
     return 1
@@ -444,16 +471,16 @@ io uc_map_legacy_std (sp_p, sp_l, out:bytes)
 end
 
 # Probes a library root for `<sp>` (with legacy `std/...` alias fallback).
-io uc_probe_lib_root (rp, rl, sp_p, sp_l, out_path:bytes)
-  if rl <= 0 || (path_stat rp rl) != -2
+io uc_probe_lib_root (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes)
+  if ld.had_err != 0 || rl <= 0 || (path_stat rp rl) != -2
     return 0
   end
-  if (uc_probe_in_root rp rl sp_p sp_l out_path) != 0
+  if (uc_probe_in_root ld rp rl sp_p sp_l out_path) != 0
     return 1
   end
   mapped = bytes_new 128
   if (uc_map_legacy_std sp_p sp_l mapped) != 0
-    if (uc_probe_in_root rp rl (bytes_ptr mapped) (bytes_len mapped) out_path) != 0
+    if (uc_probe_in_root ld rp rl (bytes_ptr mapped) (bytes_len mapped) out_path) != 0
       return 1
     end
   end
@@ -482,9 +509,9 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
   if is_rel != 0
     out_is_std[0] = 0
     if sp_l > 0 && (ptr_read_u8 sp_p 0) == '/'
-      return uc_probe_in_root 0 0 sp_p sp_l out_path
+      return uc_probe_in_root ld 0 0 sp_p sp_l out_path
     end
-    return uc_probe_in_root bd_p bd_l sp_p sp_l out_path
+    return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path
   end
 
   # (a) Search `ULTRA_LIB_PATH` (colon-separated roots)
@@ -499,7 +526,7 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
         ee += 1
       end
       if ee > es
-        if (uc_probe_lib_root (ep + es) (ee - es) sp_p sp_l out_path) != 0
+        if (uc_probe_lib_root ld (ep + es) (ee - es) sp_p sp_l out_path) != 0
           out_is_std[0] = 1
           return 1
         end
@@ -513,7 +540,7 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
   sdl = bytes_len sd
   if sdl > 0
     sdp = bytes_ptr sd
-    if (uc_probe_lib_root sdp sdl sp_p sp_l out_path) != 0
+    if (uc_probe_lib_root ld sdp sdl sp_p sp_l out_path) != 0
       out_is_std[0] = 1
       return 1
     end
@@ -521,7 +548,7 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
     if (uc_basename_eq sdp sdl "std" 3) != 0
       pdir = bytes_new 256
       uc_dirname sdp sdl pdir
-      if (uc_probe_lib_root (bytes_ptr pdir) (bytes_len pdir) sp_p sp_l out_path) != 0
+      if (uc_probe_lib_root ld (bytes_ptr pdir) (bytes_len pdir) sp_p sp_l out_path) != 0
         out_is_std[0] = 1
         return 1
       end
@@ -544,7 +571,7 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
       bytes_push cand_lib cp cl
       bytes_push cand_lib "/lib"
     end
-    if (uc_probe_lib_root (bytes_ptr cand_lib) (bytes_len cand_lib) sp_p sp_l out_path) != 0
+    if (uc_probe_lib_root ld (bytes_ptr cand_lib) (bytes_len cand_lib) sp_p sp_l out_path) != 0
       out_is_std[0] = 1
       return 1
     end
@@ -573,7 +600,7 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
   bytes_clear cand_lib
   bytes_push cand_lib "lib"
   for up in 0..5
-    if (uc_probe_lib_root (bytes_ptr cand_lib) (bytes_len cand_lib) sp_p sp_l out_path) != 0
+    if (uc_probe_lib_root ld (bytes_ptr cand_lib) (bytes_len cand_lib) sp_p sp_l out_path) != 0
       out_is_std[0] = 1
       return 1
     end
@@ -585,7 +612,7 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
 
   # (d) Local `<basedir>/<spec>` fallback
   out_is_std[0] = 0
-  return uc_probe_in_root bd_p bd_l sp_p sp_l out_path
+  return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path
 end
 
 # Parses col-0 `export sym1 sym2 ...` (space or comma separated). Returns 1 if export line, else 0.
