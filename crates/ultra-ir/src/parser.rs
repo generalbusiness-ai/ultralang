@@ -1,8 +1,8 @@
 use crate::io_parser;
 use crate::{
     Arg, BinOp, CmpOp, CountTarget, Dim, FnDef, Interval, InvDef, InvKind, IoArg, IoDef, IoExpr,
-    IoStmt, Module, NominalId, Op, QueueDef, RegDef, RegRhs, RelDef, StateSchema, TableDef, TxDef,
-    TxOp, TxParam, Ty, UnOp, ValRef,
+    IoStmt, Module, NominalId, Op, ProtoTy, ProtocolDef, ProtocolField, ProtocolVariant, QueueDef,
+    RegDef, RegRhs, RelDef, StateSchema, TableDef, TxDef, TxOp, TxParam, Ty, UnOp, ValRef,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -277,6 +277,7 @@ enum Section {
     State(StateSchema),
     Const(String, Vec<i64>),
     Struct(String, Vec<(String, crate::FieldTy)>),
+    Protocol(String, Vec<ProtocolVariant>),
     Fn(FnDef, HashMap<String, ValRef>),
     Tx(TxDef, HashMap<String, ValRef>),
     Inv(String),
@@ -374,6 +375,7 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
     let mut io_depth = 0usize;
     let mut in_const = false;
     let mut in_struct = false;
+    let mut in_protocol = false;
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
@@ -394,6 +396,7 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
                         | "const"
                         | "lut"
                         | "struct"
+                        | "protocol"
                         | "fn"
                         | "tx"
                         | "inv"
@@ -436,6 +439,7 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
                                 | "for_split"
                                 | "for_runs"
                                 | "match"
+                                | "pmatch"
                         )
                     {
                         io_depth += 1;
@@ -472,6 +476,7 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
                         | "const"
                         | "lut"
                         | "struct"
+                        | "protocol"
                         | "fn"
                         | "tx"
                         | "inv"
@@ -485,6 +490,36 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
                 )
             {
                 in_struct = false;
+            } else {
+                continue;
+            }
+        }
+        if in_protocol {
+            if first == "end" {
+                in_protocol = false;
+                continue;
+            }
+            if !is_assign
+                && matches!(
+                    first,
+                    "state"
+                        | "const"
+                        | "lut"
+                        | "struct"
+                        | "protocol"
+                        | "fn"
+                        | "tx"
+                        | "inv"
+                        | "io"
+                        | "test"
+                        | "fiber"
+                        | "extern"
+                        | "ext"
+                        | "use"
+                        | "export"
+                )
+            {
+                in_protocol = false;
             } else {
                 continue;
             }
@@ -506,6 +541,9 @@ fn scan_module_headers(src: &str) -> Result<ScannedHeaders, ParseError> {
                 if !line.contains('(') {
                     in_struct = true;
                 }
+            }
+            "protocol" => {
+                in_protocol = true;
             }
             "use" => {
                 let parts: Vec<&str> = line.split_whitespace().collect();
@@ -939,8 +977,7 @@ fn rewrite_module_aliases(
                     {
                         j += 1;
                     }
-                    let followed_by_dot = j < bytes.len() && bytes[j] == b'.';
-                    if !followed_by_dot && let Some((mod_path, exports)) = aliases.get(id1) {
+                    if let Some((mod_path, exports)) = aliases.get(id1) {
                         let id2 = &raw_line[id2_start..j];
                         if !exports.contains(id2) {
                             return Err(ParseError::new(
@@ -997,10 +1034,31 @@ fn mangle_io_expr(
         IoExpr::ExtCall { name, args } => {
             if matches!(
                 name.as_str(),
-                "__struct_alloc" | "__struct_sizeof" | "__struct_offsetof" | "__struct_cast"
+                "__struct_alloc"
+                    | "__struct_sizeof"
+                    | "__struct_offsetof"
+                    | "__struct_cast"
+                    | "__actor_ref"
+                    | "__proto_cast"
+                    | "__proto_tag"
+                    | "__pmatch_check"
             ) {
                 if let Some(IoArg::Str(sname)) = args.first_mut() {
                     remap_name(sname, mangle);
+                }
+            } else if name == "__proto_send" {
+                if let Some(IoArg::Str(pname)) = args.get_mut(2) {
+                    remap_name(pname, mangle);
+                }
+            } else if name == "__proto_call" {
+                if let Some(IoArg::Str(pname)) = args.get_mut(3) {
+                    remap_name(pname, mangle);
+                }
+            } else if name == "__struct_get" {
+                if let Some(IoArg::Var(v)) = args.first_mut()
+                    && !locals.contains(v.as_str())
+                {
+                    remap_name(v, mangle);
                 }
             } else {
                 remap_name(name, mangle);
@@ -1066,6 +1124,20 @@ fn mangle_module_symbols(module: &mut Module, mangle: &HashMap<String, String>) 
     for s in &mut module.structs {
         remap_name(&mut s.name, mangle);
     }
+    for p in &mut module.protocols {
+        remap_name(&mut p.name, mangle);
+        for v in &mut p.variants {
+            for f in &mut v.fields {
+                if let ProtoTy::ActorRef(target) = &mut f.ty {
+                    remap_name(target, mangle);
+                }
+            }
+            if let Some(ProtoTy::ActorRef(target)) = &mut v.ret_ty {
+                remap_name(target, mangle);
+            }
+        }
+        p.schema_hash = ProtocolDef::compute_schema_hash(&p.name, &p.variants);
+    }
     for e in &mut module.externs {
         remap_name(&mut e.alias, mangle);
     }
@@ -1097,7 +1169,13 @@ fn mangle_module_symbols(module: &mut Module, mangle: &HashMap<String, String>) 
     }
     for io in module.ios.iter_mut().chain(module.tests.iter_mut()) {
         for sname in io.param_structs.iter_mut().flatten() {
-            remap_name(sname, mangle);
+            if let Some(proto_name) = crate::parse_actor_ref_type(sname) {
+                let mut inner = proto_name.to_string();
+                remap_name(&mut inner, mangle);
+                *sname = format!("ActorRef<{inner}>");
+            } else {
+                remap_name(sname, mangle);
+            }
         }
         let mut locals: HashSet<String> = io.params.iter().cloned().collect();
         mangle_io_stmts(&mut io.body, mangle, &mut locals);
@@ -1117,6 +1195,9 @@ fn collect_local_defined_syms(module: &Module) -> HashSet<String> {
     }
     for s in &module.structs {
         syms.insert(s.name.clone());
+    }
+    for p in &module.protocols {
+        syms.insert(p.name.clone());
     }
     for e in &module.externs {
         syms.insert(e.alias.clone());
@@ -1462,6 +1543,7 @@ fn parse_single_module_body(
                         | "const"
                         | "lut"
                         | "struct"
+                        | "protocol"
                         | "fn"
                         | "tx"
                         | "inv"
@@ -1503,6 +1585,7 @@ fn parse_single_module_body(
                                 | "for_split"
                                 | "for_runs"
                                 | "match"
+                                | "pmatch"
                         )
                     {
                         *depth += 1;
@@ -1543,6 +1626,10 @@ fn parse_single_module_body(
             "struct" => {
                 flush_section(&mut module, &mut section, imported_state, line_no)?;
                 parse_struct_start(line, line_no, &mut module, &mut section)?;
+            }
+            "protocol" => {
+                flush_section(&mut module, &mut section, imported_state, line_no)?;
+                parse_protocol_start(line, line_no, &mut section)?;
             }
             "extern" => {
                 flush_section(&mut module, &mut section, imported_state, line_no)?;
@@ -1716,6 +1803,9 @@ fn parse_single_module_body(
                             fields.push(parse_struct_field_spec(p, line_no)?);
                         }
                     }
+                }
+                Section::Protocol(_, variants) => {
+                    parse_protocol_variant_line(line, line_no, variants)?;
                 }
                 Section::Io(_, _, _, _) => unreachable!("handled above"),
             },
@@ -1989,6 +2079,22 @@ fn flush_section(
                 ));
             }
             module.structs.push(build_struct_def(name, fields, line_no)?);
+            Ok(())
+        }
+        Section::Protocol(name, variants) => {
+            if variants.is_empty() {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("protocol `{name}` must declare at least one message variant"),
+                ));
+            }
+            if module.protocols.iter().any(|p| p.name == name) {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("duplicate `protocol` definition `{name}`"),
+                ));
+            }
+            module.protocols.push(ProtocolDef::new(name, variants));
             Ok(())
         }
         Section::Fn(f, _) => {
@@ -3427,6 +3533,152 @@ fn parse_struct_start(
         }
         *section = Section::Struct(name.to_string(), Vec::new());
     }
+    Ok(())
+}
+
+fn parse_protocol_start(
+    line: &str,
+    line_no: usize,
+    section: &mut Section,
+) -> Result<(), ParseError> {
+    let rest = line
+        .strip_prefix("protocol")
+        .ok_or_else(|| ParseError::new(line_no, "expected `protocol`"))?
+        .trim();
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 1 || !is_valid_ident(parts[0]) {
+        return Err(ParseError::new(
+            line_no,
+            "expected: protocol <Name>",
+        ));
+    }
+    *section = Section::Protocol(parts[0].to_string(), Vec::new());
+    Ok(())
+}
+
+fn parse_proto_ty(s: &str, line_no: usize) -> Result<ProtoTy, ParseError> {
+    let t = s.trim();
+    match t {
+        "i64" | "int" => Ok(ProtoTy::I64),
+        "bool" | "b1" => Ok(ProtoTy::Bool),
+        "bytes" => Ok(ProtoTy::Bytes),
+        "vec" => Ok(ProtoTy::Vec),
+        "map" => Ok(ProtoTy::Map),
+        _ => {
+            if let Some(proto_name) = crate::parse_actor_ref_type(t) {
+                Ok(ProtoTy::ActorRef(proto_name.to_string()))
+            } else {
+                Err(ParseError::new(
+                    line_no,
+                    format!(
+                        "unknown protocol field/return type `{t}` (expected i64, bool, bytes, vec, map, or Ref<Proto>/ActorRef<Proto>)"
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+fn parse_protocol_variant_line(
+    line: &str,
+    line_no: usize,
+    variants: &mut Vec<ProtocolVariant>,
+) -> Result<(), ParseError> {
+    let (lhs_raw, ret_ty) = if let Some((before, after)) = line.split_once("->") {
+        let rt_str = after.trim();
+        if rt_str.is_empty() || rt_str.contains("->") || rt_str.split_whitespace().count() != 1 {
+            return Err(ParseError::new(
+                line_no,
+                format!("invalid return type in protocol variant `{line}` (expected `-> <type>`)"),
+            ));
+        }
+        (before.trim(), Some(parse_proto_ty(rt_str, line_no)?))
+    } else {
+        (line.trim(), None)
+    };
+
+    let raw_toks: Vec<&str> = lhs_raw.split_whitespace().collect();
+    if raw_toks.is_empty() {
+        return Err(ParseError::new(
+            line_no,
+            "expected protocol variant: <VariantName> [field:type ...] [-> ret_type]",
+        ));
+    }
+    let variant_name = raw_toks[0];
+    if !is_valid_ident(variant_name) {
+        return Err(ParseError::new(
+            line_no,
+            format!("invalid protocol variant name `{variant_name}`"),
+        ));
+    }
+    if variants.iter().any(|v| v.name == variant_name) {
+        return Err(ParseError::new(
+            line_no,
+            format!("duplicate protocol variant `{variant_name}`"),
+        ));
+    }
+
+    // Merge optional whitespace around `:` (supports both `acct:i64` and `acct: i64`).
+    let mut field_specs: Vec<String> = Vec::new();
+    let mut idx = 1usize;
+    while idx < raw_toks.len() {
+        let tok = raw_toks[idx];
+        if tok.ends_with(':') && idx + 1 < raw_toks.len() {
+            field_specs.push(format!("{tok}{}", raw_toks[idx + 1]));
+            idx += 2;
+        } else {
+            field_specs.push(tok.to_string());
+            idx += 1;
+        }
+    }
+
+    if field_specs.len() > 2 {
+        return Err(ParseError::new(
+            line_no,
+            format!(
+                "protocol variant `{variant_name}` has {} fields; actor mailboxes carry at most 2 payload fields",
+                field_specs.len()
+            ),
+        ));
+    }
+
+    let mut fields = Vec::with_capacity(field_specs.len());
+    for spec in field_specs {
+        let Some((fname, fty)) = spec.split_once(':') else {
+            return Err(ParseError::new(
+                line_no,
+                format!(
+                    "protocol variant `{variant_name}` field `{spec}` must have form `name:type` (e.g. `acct:i64`)"
+                ),
+            ));
+        };
+        let fname = fname.trim();
+        let fty = fty.trim();
+        if !is_valid_ident(fname) {
+            return Err(ParseError::new(
+                line_no,
+                format!("invalid field name `{fname}` in protocol variant `{variant_name}`"),
+            ));
+        }
+        if fields.iter().any(|f: &ProtocolField| f.name == fname) {
+            return Err(ParseError::new(
+                line_no,
+                format!("duplicate field `{fname}` in protocol variant `{variant_name}`"),
+            ));
+        }
+        fields.push(ProtocolField {
+            name: fname.to_string(),
+            ty: parse_proto_ty(fty, line_no)?,
+        });
+    }
+
+    let tag = variants.len() as i64;
+    variants.push(ProtocolVariant {
+        name: variant_name.to_string(),
+        tag,
+        fields,
+        ret_ty,
+    });
     Ok(())
 }
 

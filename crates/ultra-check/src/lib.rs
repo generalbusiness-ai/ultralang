@@ -8,6 +8,7 @@ pub use modelcheck::{
     TraceStep, check_all_invs, compile_txs, exec_compiled_tx, exec_tx_on_snapshot, model_check,
 };
 pub use typecheck::{CheckError, CheckedFn, CheckedModule, CheckedTx, check_module};
+pub use ultra_ir::{check_protocol_compatible, check_protocols_compatible};
 
 #[cfg(test)]
 mod tests {

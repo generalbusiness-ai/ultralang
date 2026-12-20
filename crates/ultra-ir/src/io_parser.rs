@@ -247,6 +247,16 @@ pub fn parse_io_header(line: &str, line_no: usize) -> Result<IoDef, ParseError> 
                     } else if pty == "bytes" {
                         pstructs.push(None);
                         parrays.push(Some(10));
+                    } else if let Some(proto_name) = crate::parse_actor_ref_type(pty) {
+                        pstructs.push(Some(format!("ActorRef<{proto_name}>")));
+                        parrays.push(None);
+                    } else if pty.starts_with("ActorRef<") || pty.starts_with("Ref<") {
+                        return Err(ParseError {
+                            line: line_no,
+                            message: format!(
+                                "invalid actor reference type `{pty}` (expected `ActorRef<Proto>` or `Ref<Proto>`)"
+                            ),
+                        });
                     } else if !pty.is_empty() && !is_prim_ty(pty) {
                         pstructs.push(Some(pty.to_string()));
                         parrays.push(None);
@@ -985,6 +995,13 @@ fn desugar_parens(
     pre: &mut Vec<IoStmt>,
 ) -> Result<Vec<String>, ParseError> {
     let mut flat = Vec::with_capacity(toks.len());
+    // For `psend <sys> <ref> <Proto>.<Variant> ...` and `pcall <sys> <from> <ref> <Proto>.<Variant> ...`,
+    // keep `<Proto>.<Variant>` verbatim instead of lowering it to `__struct_get`.
+    let proto_variant_flat_idx: Option<usize> = match toks.first().map(String::as_str) {
+        Some("psend") => Some(3),
+        Some("pcall") => Some(4),
+        _ => None,
+    };
     let mut i = 0;
     while i < toks.len() {
         if toks[i] == ")" {
@@ -1074,7 +1091,9 @@ fn desugar_parens(
             });
             flat.push(tmp);
             i = j + 1;
-        } else if let Some((var, field)) = split_field_access(&toks[i]) {
+        } else if proto_variant_flat_idx != Some(flat.len())
+            && let Some((var, field)) = split_field_access(&toks[i])
+        {
             let tmp = format!("__sf_{}", *tmp_counter);
             *tmp_counter += 1;
             pre.push(IoStmt::Let {
@@ -1249,6 +1268,7 @@ fn parse_match_block(
                             | "for_split"
                             | "for_runs"
                             | "match"
+                            | "pmatch"
                     )
                 {
                     inner_depth += 1;
@@ -1291,6 +1311,300 @@ fn parse_match_block(
             });
             cond_var = Some(if let Some(prev) = cond_var {
                 let or_tmp = format!("__mor_{}", ctx.tmp_counter);
+                ctx.tmp_counter += 1;
+                branch_pre.push(IoStmt::Let {
+                    name: or_tmp.clone(),
+                    expr: IoExpr::Bin {
+                        op: BinOp::Or,
+                        a: IoArg::Var(prev),
+                        b: IoArg::Var(eq_tmp),
+                    },
+                });
+                or_tmp
+            } else {
+                eq_tmp
+            });
+        }
+        branch_pre.push(IoStmt::If {
+            cond: IoArg::Var(cond_var.unwrap()),
+            body,
+            else_body: else_chain,
+        });
+        else_chain = branch_pre;
+    }
+    out.extend(else_chain);
+    Ok(out)
+}
+
+fn strip_io_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (in_dq || in_sq) && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if !in_sq && b == b'"' {
+            in_dq = !in_dq;
+        } else if !in_dq && b == b'\'' {
+            in_sq = !in_sq;
+        } else if !in_dq
+            && !in_sq
+            && (b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/'))
+        {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn has_top_level_arrow(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (in_dq || in_sq) && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if !in_sq && b == b'"' {
+            in_dq = !in_dq;
+        } else if !in_dq && b == b'\'' {
+            in_sq = !in_sq;
+        } else if !in_dq && !in_sq && b == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parses `pmatch <tag_expr> <Proto>\n  Variant => ...\n  _ => ...\nend` into a compile-time
+/// exhaustiveness check marker (`__pmatch_check`) plus a zero-cost `if/elif` chain over
+/// `__proto_tag(Proto, Variant)`.
+fn parse_pmatch_block(
+    expr_toks: &[String],
+    line_no: usize,
+    lines: &[(usize, String)],
+    pos: &mut usize,
+    ctx: &mut IoParseCtx<'_>,
+) -> Result<Vec<IoStmt>, ParseError> {
+    if expr_toks.len() < 2 {
+        return Err(ParseError {
+            line: line_no,
+            message: "pmatch expects: pmatch <tag_expr> <Protocol>".into(),
+        });
+    }
+    let proto_name = expr_toks.last().unwrap().clone();
+    if !is_ident(&proto_name) {
+        return Err(ParseError {
+            line: line_no,
+            message: format!("invalid protocol name `{proto_name}` in `pmatch`"),
+        });
+    }
+    let tag_toks = &expr_toks[..expr_toks.len() - 1];
+    let mut out = Vec::new();
+    let flat_p = desugar_parens(
+        tag_toks,
+        line_no,
+        ctx.state,
+        &mut ctx.tmp_counter,
+        &mut out,
+    )?;
+    let flat_in = desugar_infix(&flat_p, line_no, ctx.state, &mut ctx.tmp_counter, &mut out)?;
+    let scrut_expr = parse_io_expr(&flat_in, line_no, ctx.state)?;
+    let scrut_var = format!("__pmatch_{}", ctx.tmp_counter);
+    ctx.tmp_counter += 1;
+    out.push(IoStmt::Let {
+        name: scrut_var.clone(),
+        expr: scrut_expr,
+    });
+
+    let mut arms: Vec<(usize, Vec<String>, bool, Vec<IoStmt>)> = Vec::new();
+    let mut check_args: Vec<IoArg> = vec![IoArg::Str(proto_name.clone()), IoArg::Lit(0)];
+    let mut has_wildcard = false;
+    let mut found_end = false;
+
+    while *pos < lines.len() {
+        let (ln, raw) = &lines[*pos];
+        let code = strip_io_comment(raw).trim();
+        *pos += 1;
+        if code.is_empty() {
+            continue;
+        }
+        if code == "end" {
+            found_end = true;
+            break;
+        }
+        let Some((lhs_raw, rhs_raw)) = code.split_once("=>") else {
+            return Err(ParseError {
+                line: *ln,
+                message: format!("pmatch arm expected `<Variant> => <stmts>`, got `{code}`"),
+            });
+        };
+        let lhs = lhs_raw.trim();
+        let mut is_wild = false;
+        let mut pats: Vec<String> = Vec::new();
+        if lhs == "_" {
+            if has_wildcard {
+                return Err(ParseError {
+                    line: *ln,
+                    message: format!("duplicate wildcard `_` arm in `pmatch` on `{proto_name}`"),
+                });
+            }
+            is_wild = true;
+            has_wildcard = true;
+        } else {
+            for p_raw in lhs.split('|') {
+                let pt = p_raw.trim();
+                if pt.is_empty() {
+                    continue;
+                }
+                if pt == "_" {
+                    if has_wildcard {
+                        return Err(ParseError {
+                            line: *ln,
+                            message: format!(
+                                "duplicate wildcard `_` arm in `pmatch` on `{proto_name}`"
+                            ),
+                        });
+                    }
+                    is_wild = true;
+                    has_wildcard = true;
+                } else if is_ident(pt) {
+                    check_args.push(IoArg::Str(pt.to_string()));
+                    pats.push(pt.to_string());
+                } else if let Some((_p, v)) = split_field_access(pt) {
+                    check_args.push(IoArg::Str(pt.to_string()));
+                    pats.push(v.to_string());
+                } else {
+                    return Err(ParseError {
+                        line: *ln,
+                        message: format!(
+                            "invalid variant pattern `{pt}` in `pmatch` on `{proto_name}` (expected variant name or `_`)"
+                        ),
+                    });
+                }
+            }
+            if !is_wild && pats.is_empty() {
+                return Err(ParseError {
+                    line: *ln,
+                    message: format!("empty arm pattern in `pmatch` on `{proto_name}`"),
+                });
+            }
+        }
+
+        let mut arm_lines: Vec<(usize, String)> = Vec::new();
+        let rhs_trim = rhs_raw.trim();
+        if !rhs_trim.is_empty() {
+            for piece in split_semicolons(rhs_trim) {
+                arm_lines.push((*ln, piece));
+            }
+        }
+        // Collect any subsequent multi-line body lines until the next `=>` or `end` at depth 0.
+        let mut inner_depth = 0usize;
+        while *pos < lines.len() {
+            let (bln, braw) = &lines[*pos];
+            let bcode = strip_io_comment(braw).trim();
+            if bcode.is_empty() {
+                *pos += 1;
+                continue;
+            }
+            if inner_depth == 0 && (bcode == "end" || has_top_level_arrow(bcode)) {
+                break;
+            }
+            for piece in split_semicolons(bcode) {
+                let pt = piece.trim();
+                let mut ws = pt.split_whitespace();
+                let f = ws.next().unwrap_or("");
+                let is_a = ws.next().is_some_and(is_assign_op);
+                let is_inline_if = f == "if"
+                    && pt.split_whitespace().last() == Some("end")
+                    && pt.split_whitespace().any(|t| t == "then");
+                if !is_a
+                    && !is_inline_if
+                    && matches!(
+                        f,
+                        "if"
+                            | "while"
+                            | "for"
+                            | "for_range"
+                            | "for_tbl"
+                            | "for_lines"
+                            | "for_split"
+                            | "for_runs"
+                            | "match"
+                            | "pmatch"
+                    )
+                {
+                    inner_depth += 1;
+                } else if !is_a && f == "end" {
+                    inner_depth = inner_depth.saturating_sub(1);
+                }
+            }
+            arm_lines.push((*bln, braw.clone()));
+            *pos += 1;
+        }
+
+        let body = parse_io_subblock(&arm_lines, ctx)?;
+        arms.push((*ln, pats, is_wild, body));
+    }
+
+    if !found_end {
+        return Err(ParseError {
+            line: line_no,
+            message: "unclosed `pmatch` block (missing `end`)".into(),
+        });
+    }
+
+    check_args[1] = IoArg::Lit(if has_wildcard { 1 } else { 0 });
+    out.push(IoStmt::Expr(IoExpr::ExtCall {
+        name: "__pmatch_check".to_string(),
+        args: check_args,
+    }));
+
+    // Separate optional wildcard fallback so arm ordering never drops non-wildcard arms.
+    let mut else_chain: Vec<IoStmt> = Vec::new();
+    let mut variant_arms: Vec<(Vec<String>, Vec<IoStmt>)> = Vec::new();
+    for (_ln, pats, is_wild, body) in arms {
+        if is_wild {
+            else_chain = body;
+        } else {
+            variant_arms.push((pats, body));
+        }
+    }
+
+    for (pats, body) in variant_arms.into_iter().rev() {
+        let mut branch_pre = Vec::new();
+        let mut cond_var: Option<String> = None;
+        for vname in pats {
+            let tag_tmp = format!("__pmv_{}", ctx.tmp_counter);
+            ctx.tmp_counter += 1;
+            branch_pre.push(IoStmt::Let {
+                name: tag_tmp.clone(),
+                expr: IoExpr::ExtCall {
+                    name: "__proto_tag".to_string(),
+                    args: vec![IoArg::Str(proto_name.clone()), IoArg::Str(vname)],
+                },
+            });
+            let eq_tmp = format!("__pmeq_{}", ctx.tmp_counter);
+            ctx.tmp_counter += 1;
+            branch_pre.push(IoStmt::Let {
+                name: eq_tmp.clone(),
+                expr: IoExpr::Bin {
+                    op: BinOp::Eq,
+                    a: IoArg::Var(scrut_var.clone()),
+                    b: IoArg::Var(tag_tmp),
+                },
+            });
+            cond_var = Some(if let Some(prev) = cond_var {
+                let or_tmp = format!("__pmor_{}", ctx.tmp_counter);
                 ctx.tmp_counter += 1;
                 branch_pre.push(IoStmt::Let {
                     name: or_tmp.clone(),
@@ -1810,6 +2124,10 @@ fn parse_io_stmts_until(
                 let stmts = parse_match_block(&toks[1..], *line_no, lines, pos, ctx)?;
                 out.extend(stmts);
             }
+            "pmatch" => {
+                let stmts = parse_pmatch_block(&toks[1..], *line_no, lines, pos, ctx)?;
+                out.extend(stmts);
+            }
             "" => {
                 // Assignment / compound assignment / typed local / struct field write.
                 let lhs = toks[0].as_str();
@@ -1877,7 +2195,7 @@ fn parse_io_stmts_until(
                         ],
                     }));
                 } else if let Some((vname, sname)) = lhs.split_once(':') {
-                    if compound_op.is_some() || !is_ident(vname) || !is_ident(sname) {
+                    if compound_op.is_some() || !is_ident(vname) {
                         return Err(ParseError {
                             line: *line_no,
                             message: format!("invalid typed binding `{lhs} {op_tok} ...`"),
@@ -1895,13 +2213,35 @@ fn parse_io_stmts_until(
                             IoArg::Var(tmp)
                         }
                     };
-                    out.push(IoStmt::Let {
-                        name: vname.to_string(),
-                        expr: IoExpr::ExtCall {
-                            name: "__struct_cast".to_string(),
-                            args: vec![IoArg::Str(sname.to_string()), val_arg],
-                        },
-                    });
+                    if let Some(proto_name) = crate::parse_actor_ref_type(sname) {
+                        out.push(IoStmt::Let {
+                            name: vname.to_string(),
+                            expr: IoExpr::ExtCall {
+                                name: "__proto_cast".to_string(),
+                                args: vec![IoArg::Str(proto_name.to_string()), val_arg],
+                            },
+                        });
+                    } else if sname.starts_with("ActorRef<") || sname.starts_with("Ref<") {
+                        return Err(ParseError {
+                            line: *line_no,
+                            message: format!(
+                                "invalid actor reference type `{sname}` (expected `ActorRef<Proto>` or `Ref<Proto>`)"
+                            ),
+                        });
+                    } else if is_ident(sname) {
+                        out.push(IoStmt::Let {
+                            name: vname.to_string(),
+                            expr: IoExpr::ExtCall {
+                                name: "__struct_cast".to_string(),
+                                args: vec![IoArg::Str(sname.to_string()), val_arg],
+                            },
+                        });
+                    } else {
+                        return Err(ParseError {
+                            line: *line_no,
+                            message: format!("invalid typed binding `{lhs} {op_tok} ...`"),
+                        });
+                    }
                 } else if let Some(bop) = compound_op {
                     let rhs_arg = match rhs_expr {
                         IoExpr::Val(a) => a,
@@ -3213,6 +3553,92 @@ fn parse_io_expr(
             Ok(IoExpr::ExtCall {
                 name: "__struct_offsetof".to_string(),
                 args: vec![IoArg::Str(toks[1].clone()), IoArg::Str(toks[2].clone())],
+            })
+        }
+        "actor_ref" => {
+            if toks.len() != 3 || !is_ident(&toks[1]) {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "actor_ref expects: actor_ref <Protocol> <pid_expr>".into(),
+                });
+            }
+            Ok(IoExpr::ExtCall {
+                name: "__actor_ref".to_string(),
+                args: vec![IoArg::Str(toks[1].clone()), parse_io_arg(&toks[2], line_no)?],
+            })
+        }
+        "actor_id" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "actor_id expects: actor_id <ref_expr>".into(),
+                });
+            }
+            Ok(IoExpr::ExtCall {
+                name: "__actor_id".to_string(),
+                args: vec![parse_io_arg(&toks[1], line_no)?],
+            })
+        }
+        "psend" => {
+            if toks.len() < 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "psend expects: psend <sys> <ref> <Proto>.<Variant> [arg0] [arg1]"
+                        .into(),
+                });
+            }
+            let Some((proto, variant)) = split_field_access(&toks[3]) else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: format!(
+                        "psend expects `<Proto>.<Variant>` as 3rd argument, got `{}`",
+                        toks[3]
+                    ),
+                });
+            };
+            let mut args = Vec::with_capacity(toks.len());
+            args.push(parse_io_arg(&toks[1], line_no)?);
+            args.push(parse_io_arg(&toks[2], line_no)?);
+            args.push(IoArg::Str(proto.to_string()));
+            args.push(IoArg::Str(variant.to_string()));
+            for tok in &toks[4..] {
+                args.push(parse_io_arg(tok, line_no)?);
+            }
+            Ok(IoExpr::ExtCall {
+                name: "__proto_send".to_string(),
+                args,
+            })
+        }
+        "pcall" => {
+            if toks.len() < 5 {
+                return Err(ParseError {
+                    line: line_no,
+                    message:
+                        "pcall expects: pcall <sys> <from> <ref> <Proto>.<Variant> [arg0] [arg1]"
+                            .into(),
+                });
+            }
+            let Some((proto, variant)) = split_field_access(&toks[4]) else {
+                return Err(ParseError {
+                    line: line_no,
+                    message: format!(
+                        "pcall expects `<Proto>.<Variant>` as 4th argument, got `{}`",
+                        toks[4]
+                    ),
+                });
+            };
+            let mut args = Vec::with_capacity(toks.len());
+            args.push(parse_io_arg(&toks[1], line_no)?);
+            args.push(parse_io_arg(&toks[2], line_no)?);
+            args.push(parse_io_arg(&toks[3], line_no)?);
+            args.push(IoArg::Str(proto.to_string()));
+            args.push(IoArg::Str(variant.to_string()));
+            for tok in &toks[5..] {
+                args.push(parse_io_arg(tok, line_no)?);
+            }
+            Ok(IoExpr::ExtCall {
+                name: "__proto_call".to_string(),
+                args,
             })
         }
         "array" => {

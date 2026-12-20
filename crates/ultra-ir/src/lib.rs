@@ -20,7 +20,9 @@ pub use parser::{
     BUILTIN_LIBS, ModuleGraph, ParseError, STD_MODULES, parse_module, parse_module_from_path,
     parse_module_from_path_in_graph, parse_module_with_std,
 };
-pub use patch::{PatchError, PatchKind};
+pub use patch::{
+    PatchError, PatchKind, check_protocol_compatible, check_protocols_compatible,
+};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -778,6 +780,121 @@ pub struct StructDef {
     pub size: usize,
 }
 
+/// Type of a field or reply payload in a nominal `protocol` message variant.
+/// All variants erase to 64-bit `i64` words in the bounded actor mailbox envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProtoTy {
+    I64,
+    Bool,
+    Bytes,
+    Vec,
+    Map,
+    ActorRef(String),
+}
+
+impl fmt::Display for ProtoTy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProtoTy::I64 => write!(f, "i64"),
+            ProtoTy::Bool => write!(f, "bool"),
+            ProtoTy::Bytes => write!(f, "bytes"),
+            ProtoTy::Vec => write!(f, "vec"),
+            ProtoTy::Map => write!(f, "map"),
+            ProtoTy::ActorRef(proto) => write!(f, "ActorRef<{proto}>"),
+        }
+    }
+}
+
+/// Named field in a `protocol` message variant (`acct:i64`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProtocolField {
+    pub name: String,
+    pub ty: ProtoTy,
+}
+
+/// Single message variant inside a `protocol` declaration.
+/// Variants receive deterministic sequential tags `0, 1, 2, ...` in declaration order.
+/// Optional `ret_ty` marks a synchronous request-reply (`pcall`) variant; `None` is fire-and-forget (`psend`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProtocolVariant {
+    pub name: String,
+    pub tag: i64,
+    pub fields: Vec<ProtocolField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ret_ty: Option<ProtoTy>,
+}
+
+/// Zero-cost nominal actor message protocol (`protocol BankMsg ... end`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProtocolDef {
+    pub name: String,
+    pub variants: Vec<ProtocolVariant>,
+    pub schema_hash: u64,
+}
+
+impl ProtocolDef {
+    /// Computes the deterministic 64-bit BLAKE3-derived schema hash for a protocol
+    /// over its name, variant names, field types, and optional reply return types.
+    pub fn compute_schema_hash(name: &str, variants: &[ProtocolVariant]) -> u64 {
+        let mut canonical = String::with_capacity(64 + variants.len() * 32);
+        canonical.push_str(name);
+        for v in variants {
+            canonical.push('|');
+            canonical.push_str(&v.name);
+            canonical.push(':');
+            for (idx, f) in v.fields.iter().enumerate() {
+                if idx > 0 {
+                    canonical.push(',');
+                }
+                canonical.push_str(&f.ty.to_string());
+            }
+            if let Some(rt) = &v.ret_ty {
+                canonical.push_str("->");
+                canonical.push_str(&rt.to_string());
+            }
+        }
+        let h = blake3::hash(canonical.as_bytes());
+        let b = h.as_bytes();
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+
+    pub fn new(name: String, mut variants: Vec<ProtocolVariant>) -> Self {
+        for (idx, v) in variants.iter_mut().enumerate() {
+            v.tag = idx as i64;
+        }
+        let schema_hash = Self::compute_schema_hash(&name, &variants);
+        Self {
+            name,
+            variants,
+            schema_hash,
+        }
+    }
+
+    pub fn find_variant(&self, name: &str) -> Option<&ProtocolVariant> {
+        self.variants.iter().find(|v| v.name == name)
+    }
+}
+
+/// Parses `ActorRef<Proto>` or compact shorthand `Ref<Proto>`, returning `Some("Proto")`
+/// when `Proto` is a valid identifier.
+pub fn parse_actor_ref_type(ty: &str) -> Option<&str> {
+    let trimmed = ty.trim();
+    let inner = trimmed
+        .strip_prefix("ActorRef<")
+        .or_else(|| trimmed.strip_prefix("Ref<"))?
+        .strip_suffix('>')?
+        .trim();
+    let mut chars = inner.chars();
+    let first = chars.next()?;
+    if (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
 /// Effectful entry point or live-swappable frame/render routine (`io <name> (p0, ...)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IoDef {
@@ -798,6 +915,8 @@ pub struct Module {
     pub consts: Vec<ConstDef>,
     #[serde(default)]
     pub structs: Vec<StructDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protocols: Vec<ProtocolDef>,
     pub externs: Vec<ExtFnDef>,
     pub fns: Vec<FnDef>,
     pub txs: Vec<TxDef>,
@@ -805,6 +924,8 @@ pub struct Module {
     pub ios: Vec<IoDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<IoDef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protocols_resolved: bool,
 }
 
 impl Module {
@@ -855,6 +976,21 @@ impl Module {
             } else {
                 self.structs.push(s);
             }
+        }
+        for p in other.protocols {
+            if let Some(existing) = self.protocols.iter().find(|x| x.name == p.name) {
+                if existing != &p {
+                    return Err(format!(
+                        "conflicting `protocol` definition `{}` across files",
+                        p.name
+                    ));
+                }
+            } else {
+                self.protocols.push(p);
+            }
+        }
+        if !other.protocols_resolved {
+            self.protocols_resolved = false;
         }
         for ext in other.externs {
             if let Some(existing) = self.externs.iter().find(|e| e.alias == ext.alias) {
@@ -941,6 +1077,18 @@ impl Module {
                 out.structs.push(s);
             }
         }
+        for p in patch.protocols {
+            if let Some(existing) = out.protocols.iter_mut().find(|x| x.name == p.name) {
+                check_protocol_compatible(existing, &p)?;
+                *existing = p;
+            } else {
+                out.protocols.push(p);
+            }
+        }
+        let patched_io_names: std::collections::HashSet<String> =
+            patch.ios.iter().map(|i| i.name.clone()).collect();
+        let patched_test_names: std::collections::HashSet<String> =
+            patch.tests.iter().map(|t| t.name.clone()).collect();
         for ext in patch.externs {
             if let Some(existing) = out.externs.iter_mut().find(|e| e.alias == ext.alias) {
                 *existing = ext;
@@ -983,18 +1131,136 @@ impl Module {
                 out.tests.push(t);
             }
         }
+        if self.protocols_resolved {
+            // Existing ios/tests in `self` were already protocol-checked & lowered;
+            // validate and lower only the newly patched ios/tests against the merged protocol schema.
+            out.resolve_protocols_filtered(Some(&patched_io_names), Some(&patched_test_names))?;
+            if !out.protocols.is_empty() {
+                out.protocols_resolved = true;
+            }
+        } else {
+            out.protocols_resolved = false;
+        }
         out.finalize()?;
         Ok(out)
     }
 
+    /// Checks whether upgrading live actor code from `self` to `new` preserves protocol
+    /// wire compatibility (additive new variants at the end of a protocol are allowed;
+    /// removing protocols/variants or changing existing variant tags/arity/signatures is rejected).
+    pub fn check_protocol_compat(&self, new: &Module) -> Result<(), String> {
+        check_protocols_compatible(&self.protocols, &new.protocols)
+    }
+
     /// Runs post-parse/post-merge resolution:
-    /// 1. Resolves typed `struct` ops (`alloc`, `sizeof`, `offsetof`, `st.field`, `st.field = v`).
-    /// 2. Resolves unified calls in `io` (`foo a b` -> `io_call`/`call`/`step`/`ext`) and 0-arg calls.
-    /// 3. Resolves named table columns (`tbl_get enemies eid bx`) to dense column indices.
+    /// 1. Validates & lowers typed actor `protocol` ops (`ActorRef<P>`, `actor_ref`, `actor_id`, `Proto.Variant`, `psend`, `pcall`, exhaustive `pmatch`).
+    /// 2. Resolves typed `struct` ops (`alloc`, `sizeof`, `offsetof`, `st.field`, `st.field = v`).
+    /// 3. Resolves unified calls in `io` (`foo a b` -> `io_call`/`call`/`step`/`ext`) and 0-arg calls.
+    /// 4. Resolves named table columns (`tbl_get enemies eid bx`) to dense column indices.
     pub fn finalize(&mut self) -> Result<(), String> {
+        self.resolve_protocols()?;
         self.resolve_structs()?;
         self.resolve_unified_io_calls();
         self.resolve_named_columns()
+    }
+
+    /// Validates all declared `protocol` schemas and proves compile-time protocol safety
+    /// (`ActorRef<P>`/`Ref<P>`, `actor_ref`, `actor_id`, `Proto.Variant`, `psend`, `pcall`,
+    /// exhaustive `pmatch`), lowering them with zero runtime overhead into standard `i64` /
+    /// `asys_send` / `asys_call` / `if` IR.
+    pub fn resolve_protocols(&mut self) -> Result<(), String> {
+        if self.protocols_resolved {
+            // Re-validate declared protocols table integrity, skip re-lowering already-erased bodies.
+            validate_protocol_defs(&self.protocols)?;
+            return Ok(());
+        }
+        self.resolve_protocols_filtered(None, None)?;
+        if !self.protocols.is_empty() {
+            self.protocols_resolved = true;
+        }
+        Ok(())
+    }
+
+    fn resolve_protocols_filtered(
+        &mut self,
+        only_ios: Option<&std::collections::HashSet<String>>,
+        only_tests: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(), String> {
+        let proto_map = validate_protocol_defs(&self.protocols)?;
+
+        // Collect every `io` routine's `ActorRef<P>` parameter expectations.
+        let mut io_param_protos: std::collections::HashMap<String, Vec<Option<String>>> =
+            std::collections::HashMap::with_capacity(self.ios.len());
+        for io in &self.ios {
+            let mut pprotos = Vec::with_capacity(io.params.len());
+            for (idx, p) in io.params.iter().enumerate() {
+                if let Some(Some(ty)) = io.param_structs.get(idx)
+                    && let Some(proto_name) = parse_actor_ref_type(ty)
+                {
+                    if !proto_map.contains_key(proto_name) {
+                        return Err(format!(
+                            "io `{}` param `{p}` references unknown protocol `{proto_name}`",
+                            io.name
+                        ));
+                    }
+                    pprotos.push(Some(proto_name.to_string()));
+                } else {
+                    pprotos.push(None);
+                }
+            }
+            io_param_protos.insert(io.name.clone(), pprotos);
+        }
+
+        // Fixed-point inference of `ActorRef<P>` return types for `io` helpers
+        // (e.g. `io spawn_bank (sys:ActorSystem) -> Ref<BankMsg> ... return actor_ref BankMsg pid`).
+        let io_ret_protos = infer_io_return_protos(&self.ios, &proto_map);
+
+        for io in &mut self.ios {
+            if let Some(filter) = only_ios
+                && !filter.contains(&io.name)
+            {
+                continue;
+            }
+            let mut proto_vars: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut struct_vars: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (idx, p) in io.params.iter().enumerate() {
+                if let Some(Some(ty)) = io.param_structs.get(idx) {
+                    if let Some(proto_name) = parse_actor_ref_type(ty) {
+                        proto_vars.insert(p.clone(), proto_name.to_string());
+                    } else {
+                        struct_vars.insert(p.clone());
+                    }
+                }
+            }
+            let ctx = ProtoResolveCtx {
+                io_name: &io.name,
+                protocols: &proto_map,
+                io_param_protos: &io_param_protos,
+                io_ret_protos: &io_ret_protos,
+            };
+            resolve_proto_stmts(&mut io.body, &ctx, &mut proto_vars, &mut struct_vars)?;
+        }
+
+        for t in &mut self.tests {
+            if let Some(filter) = only_tests
+                && !filter.contains(&t.name)
+            {
+                continue;
+            }
+            let test_label = format!("test {}", t.name);
+            let mut proto_vars = std::collections::HashMap::new();
+            let mut struct_vars = std::collections::HashSet::new();
+            let ctx = ProtoResolveCtx {
+                io_name: &test_label,
+                protocols: &proto_map,
+                io_param_protos: &io_param_protos,
+                io_ret_protos: &io_ret_protos,
+            };
+            resolve_proto_stmts(&mut t.body, &ctx, &mut proto_vars, &mut struct_vars)?;
+        }
+        Ok(())
     }
 
     /// Lowers typed `struct` allocations, `sizeof`/`offsetof`, and `var.field` reads/writes into
@@ -1010,6 +1276,9 @@ impl Module {
                 std::collections::HashMap::new();
             for (p, ps) in io.params.iter().zip(io.param_structs.iter()) {
                 if let Some(sname) = ps {
+                    if parse_actor_ref_type(sname).is_some() {
+                        continue;
+                    }
                     if !struct_map.contains_key(sname) {
                         return Err(format!(
                             "io `{}` param `{p}` references unknown struct `{sname}`",
@@ -1366,6 +1635,11 @@ fn lookup_struct_field<'a>(
     var_types: &std::collections::HashMap<String, String>,
 ) -> Result<&'a StructField, String> {
     let Some(sname) = var_types.get(var) else {
+        if var.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return Err(format!(
+                "in io `{io_name}`: `{var}.{field}` references unknown protocol `{var}` or untyped struct variable"
+            ));
+        }
         return Err(format!(
             "in io `{io_name}`: `{var}.{field}` requires a typed struct variable (use `{var} = alloc MyStruct`, `{var}:MyStruct = ...`, or annotate param `{var}:MyStruct`)"
         ));
@@ -2035,3 +2309,678 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
 
     escaping
 }
+
+// =============================================================================
+// Typed Actor Protocol Validation & Zero-Cost Lowering
+// =============================================================================
+
+fn validate_protocol_defs(
+    protocols: &[ProtocolDef],
+) -> Result<std::collections::HashMap<String, ProtocolDef>, String> {
+    use std::collections::{HashMap, HashSet};
+    let mut map: HashMap<String, ProtocolDef> = HashMap::with_capacity(protocols.len());
+    for p in protocols {
+        if p.variants.is_empty() {
+            return Err(format!(
+                "protocol `{}` must declare at least one message variant",
+                p.name
+            ));
+        }
+        if map.contains_key(&p.name) {
+            return Err(format!("duplicate `protocol` definition `{}`", p.name));
+        }
+        let mut seen_variants = HashSet::with_capacity(p.variants.len());
+        for (idx, v) in p.variants.iter().enumerate() {
+            if !seen_variants.insert(v.name.as_str()) {
+                return Err(format!(
+                    "protocol `{}` declares duplicate variant `{}`",
+                    p.name, v.name
+                ));
+            }
+            if v.fields.len() > 2 {
+                return Err(format!(
+                    "protocol `{}.{}` declares {} fields; actor mailboxes carry at most 2 payload words",
+                    p.name,
+                    v.name,
+                    v.fields.len()
+                ));
+            }
+            if v.tag != idx as i64 {
+                return Err(format!(
+                    "protocol `{}.{}` has non-sequential tag {} (expected {idx})",
+                    p.name, v.name, v.tag
+                ));
+            }
+        }
+        map.insert(p.name.clone(), p.clone());
+    }
+    // Validate any `ActorRef<TargetProto>` references inside variant field/return types.
+    for p in protocols {
+        for v in &p.variants {
+            for f in &v.fields {
+                if let ProtoTy::ActorRef(target) = &f.ty
+                    && !map.contains_key(target)
+                {
+                    return Err(format!(
+                        "protocol `{}.{}` field `{}` references unknown protocol `{target}`",
+                        p.name, v.name, f.name
+                    ));
+                }
+            }
+            if let Some(ProtoTy::ActorRef(target)) = &v.ret_ty
+                && !map.contains_key(target)
+            {
+                return Err(format!(
+                    "protocol `{}.{}` return type references unknown protocol `{target}`",
+                    p.name, v.name
+                ));
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn infer_proto_of_arg(
+    arg: &IoArg,
+    proto_vars: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    match arg {
+        IoArg::Var(v) => proto_vars.get(v).cloned(),
+        _ => None,
+    }
+}
+
+fn infer_proto_of_expr_readonly(
+    expr: &IoExpr,
+    proto_vars: &std::collections::HashMap<String, String>,
+    io_ret_protos: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    match expr {
+        IoExpr::ExtCall { name, args } => match name.as_str() {
+            "__actor_ref" | "__proto_cast" => match args.first() {
+                Some(IoArg::Str(p)) => Some(p.clone()),
+                _ => None,
+            },
+            "__actor_id" | "__proto_tag" | "__proto_send" | "__proto_call" | "__pmatch_check" => {
+                None
+            }
+            other => io_ret_protos.get(other).cloned(),
+        },
+        IoExpr::IoCall { func, .. } => io_ret_protos.get(func).cloned(),
+        IoExpr::Val(arg) => infer_proto_of_arg(arg, proto_vars),
+        IoExpr::Sel { t, f, .. } => {
+            let pt = infer_proto_of_arg(t, proto_vars)?;
+            let pf = infer_proto_of_arg(f, proto_vars)?;
+            if pt == pf { Some(pt) } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn collect_return_protos(
+    stmts: &[IoStmt],
+    proto_vars: &mut std::collections::HashMap<String, String>,
+    io_ret_protos: &std::collections::HashMap<String, String>,
+    rets: &mut Vec<Option<String>>,
+    is_top: bool,
+) {
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let is_last = is_top && idx + 1 == stmts.len();
+        match stmt {
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                if let Some(p) = infer_proto_of_expr_readonly(expr, proto_vars, io_ret_protos) {
+                    proto_vars.insert(name.clone(), p);
+                } else {
+                    proto_vars.remove(name);
+                }
+            }
+            IoStmt::Return { expr } => {
+                let p = expr
+                    .as_ref()
+                    .and_then(|e| infer_proto_of_expr_readonly(e, proto_vars, io_ret_protos));
+                rets.push(p);
+            }
+            IoStmt::Expr(e) if is_last => {
+                rets.push(infer_proto_of_expr_readonly(e, proto_vars, io_ret_protos));
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut b_vars = proto_vars.clone();
+                collect_return_protos(body, &mut b_vars, io_ret_protos, rets, false);
+                let mut e_vars = proto_vars.clone();
+                collect_return_protos(else_body, &mut e_vars, io_ret_protos, rets, false);
+                merge_branch_proto_vars(proto_vars, &b_vars, &e_vars);
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                let mut b_vars = proto_vars.clone();
+                collect_return_protos(body, &mut b_vars, io_ret_protos, rets, false);
+                proto_vars.retain(|k, v| b_vars.get(k) == Some(v));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn infer_io_return_protos(
+    ios: &[IoDef],
+    proto_map: &std::collections::HashMap<String, ProtocolDef>,
+) -> std::collections::HashMap<String, String> {
+    use std::collections::HashMap;
+    let mut ret_protos: HashMap<String, String> = HashMap::new();
+    if proto_map.is_empty() {
+        return ret_protos;
+    }
+    loop {
+        let mut changed = false;
+        for io in ios {
+            let mut vars: HashMap<String, String> = HashMap::new();
+            for (idx, p) in io.params.iter().enumerate() {
+                if let Some(Some(ty)) = io.param_structs.get(idx)
+                    && let Some(pn) = parse_actor_ref_type(ty)
+                    && proto_map.contains_key(pn)
+                {
+                    vars.insert(p.clone(), pn.to_string());
+                }
+            }
+            let mut rets = Vec::new();
+            collect_return_protos(&io.body, &mut vars, &ret_protos, &mut rets, true);
+            if !rets.is_empty()
+                && let Some(first) = rets[0].as_ref()
+                && proto_map.contains_key(first)
+                && rets.iter().all(|r| r.as_ref() == Some(first))
+                && ret_protos.get(&io.name) != Some(first)
+            {
+                ret_protos.insert(io.name.clone(), first.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ret_protos
+}
+
+fn merge_branch_proto_vars(
+    out: &mut std::collections::HashMap<String, String>,
+    b_vars: &std::collections::HashMap<String, String>,
+    e_vars: &std::collections::HashMap<String, String>,
+) {
+    out.retain(|k, v| b_vars.get(k) == Some(v) && e_vars.get(k) == Some(v));
+    for (k, bv) in b_vars {
+        if !out.contains_key(k) && e_vars.get(k) == Some(bv) {
+            out.insert(k.clone(), bv.clone());
+        }
+    }
+}
+
+struct ProtoResolveCtx<'a> {
+    io_name: &'a str,
+    protocols: &'a std::collections::HashMap<String, ProtocolDef>,
+    io_param_protos: &'a std::collections::HashMap<String, Vec<Option<String>>>,
+    io_ret_protos: &'a std::collections::HashMap<String, String>,
+}
+
+fn describe_actual_ref_type(
+    arg: &IoArg,
+    proto_vars: &std::collections::HashMap<String, String>,
+) -> String {
+    match arg {
+        IoArg::Var(v) => match proto_vars.get(v) {
+            Some(p) => format!("`ActorRef<{p}>` (via `{v}`)"),
+            None => format!("raw `i64` (via `{v}`)"),
+        },
+        IoArg::Lit(n) => format!("raw `i64` literal `{n}`"),
+        IoArg::Str(_) => "string literal".to_string(),
+    }
+}
+
+fn require_actor_ref_proto(
+    ctx: &ProtoResolveCtx<'_>,
+    op_desc: &str,
+    expected_proto: &str,
+    arg: &IoArg,
+    proto_vars: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    if let IoArg::Var(v) = arg
+        && let Some(actual) = proto_vars.get(v)
+    {
+        if actual == expected_proto {
+            return Ok(());
+        }
+        return Err(format!(
+            "in io `{}`: {op_desc} protocol mismatch: expected `ActorRef<{expected_proto}>`, got `ActorRef<{actual}>` (via `{v}`)",
+            ctx.io_name
+        ));
+    }
+    Err(format!(
+        "in io `{}`: {op_desc} requires `ActorRef<{expected_proto}>`, got {} (wrap PIDs with `actor_ref {expected_proto} <pid>`)",
+        ctx.io_name,
+        describe_actual_ref_type(arg, proto_vars)
+    ))
+}
+
+fn lookup_protocol<'a>(
+    ctx: &'a ProtoResolveCtx<'a>,
+    proto_name: &str,
+    where_desc: &str,
+) -> Result<&'a ProtocolDef, String> {
+    ctx.protocols.get(proto_name).ok_or_else(|| {
+        if ctx.protocols.is_empty() {
+            format!(
+                "in io `{}`: unknown protocol `{proto_name}` in {where_desc} (no protocols declared)",
+                ctx.io_name
+            )
+        } else {
+            let mut valid: Vec<&str> = ctx.protocols.keys().map(String::as_str).collect();
+            valid.sort_unstable();
+            format!(
+                "in io `{}`: unknown protocol `{proto_name}` in {where_desc} (declared: {})",
+                ctx.io_name,
+                valid.join(", ")
+            )
+        }
+    })
+}
+
+fn lookup_protocol_variant<'a>(
+    ctx: &ProtoResolveCtx<'_>,
+    pdef: &'a ProtocolDef,
+    variant_name: &str,
+    where_desc: &str,
+) -> Result<&'a ProtocolVariant, String> {
+    pdef.find_variant(variant_name).ok_or_else(|| {
+        let valid: Vec<&str> = pdef.variants.iter().map(|v| v.name.as_str()).collect();
+        format!(
+            "in io `{}`: protocol `{}` has no variant `{variant_name}` in {where_desc} (valid variants: {})",
+            ctx.io_name,
+            pdef.name,
+            valid.join(", ")
+        )
+    })
+}
+
+fn check_callee_actor_ref_args(
+    ctx: &ProtoResolveCtx<'_>,
+    callee: &str,
+    args: &[IoArg],
+    proto_vars: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    if let Some(param_protos) = ctx.io_param_protos.get(callee) {
+        for (idx, expected) in param_protos.iter().enumerate() {
+            if let Some(exp_proto) = expected
+                && let Some(arg) = args.get(idx)
+            {
+                require_actor_ref_proto(
+                    ctx,
+                    &format!("call to `{callee}` arg #{idx}"),
+                    exp_proto,
+                    arg,
+                    proto_vars,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_proto_expr(
+    expr: &mut IoExpr,
+    ctx: &ProtoResolveCtx<'_>,
+    proto_vars: &std::collections::HashMap<String, String>,
+    struct_vars: &std::collections::HashSet<String>,
+) -> Result<Option<String>, String> {
+    match expr {
+        IoExpr::ExtCall { name, args } => match name.as_str() {
+            "__actor_ref" => {
+                let (Some(IoArg::Str(proto_name)), Some(pid_arg)) = (args.first(), args.get(1))
+                else {
+                    return Err(format!(
+                        "in io `{}`: `actor_ref` expects `actor_ref <Proto> <pid_expr>`",
+                        ctx.io_name
+                    ));
+                };
+                let pdef = lookup_protocol(ctx, proto_name, "`actor_ref`")?;
+                let pname = pdef.name.clone();
+                if let IoArg::Var(v) = pid_arg
+                    && let Some(actual) = proto_vars.get(v)
+                    && actual != &pname
+                {
+                    return Err(format!(
+                        "in io `{}`: `actor_ref {pname}` cannot directly wrap `ActorRef<{actual}>` (via `{v}`); extract PID with `actor_id` first if intentional",
+                        ctx.io_name
+                    ));
+                }
+                let val = pid_arg.clone();
+                *expr = IoExpr::Val(val);
+                return Ok(Some(pname));
+            }
+            "__actor_id" => {
+                let Some(ref_arg) = args.first() else {
+                    return Err(format!(
+                        "in io `{}`: `actor_id` expects `actor_id <ref_expr>`",
+                        ctx.io_name
+                    ));
+                };
+                let is_ref = matches!(ref_arg, IoArg::Var(v) if proto_vars.contains_key(v));
+                if !is_ref {
+                    return Err(format!(
+                        "in io `{}`: `actor_id` expects an `ActorRef<Proto>`, got {}",
+                        ctx.io_name,
+                        describe_actual_ref_type(ref_arg, proto_vars)
+                    ));
+                }
+                let val = ref_arg.clone();
+                *expr = IoExpr::Val(val);
+                return Ok(None);
+            }
+            "__proto_cast" => {
+                let (Some(IoArg::Str(proto_name)), Some(val_arg)) = (args.first(), args.get(1))
+                else {
+                    return Err(format!(
+                        "in io `{}`: invalid `ActorRef`/`Ref` type annotation",
+                        ctx.io_name
+                    ));
+                };
+                let pdef = lookup_protocol(ctx, proto_name, "type annotation")?;
+                let pname = pdef.name.clone();
+                require_actor_ref_proto(
+                    ctx,
+                    &format!("typed binding `ActorRef<{pname}>`"),
+                    &pname,
+                    val_arg,
+                    proto_vars,
+                )?;
+                let val = val_arg.clone();
+                *expr = IoExpr::Val(val);
+                return Ok(Some(pname));
+            }
+            "__proto_tag" => {
+                let (Some(IoArg::Str(proto_name)), Some(IoArg::Str(variant_name))) =
+                    (args.first(), args.get(1))
+                else {
+                    return Err(format!(
+                        "in io `{}`: invalid protocol tag lookup",
+                        ctx.io_name
+                    ));
+                };
+                let pdef = lookup_protocol(ctx, proto_name, "`pmatch`")?;
+                let vdef = lookup_protocol_variant(ctx, pdef, variant_name, "`pmatch`")?;
+                *expr = IoExpr::Val(IoArg::Lit(vdef.tag));
+                return Ok(None);
+            }
+            "__struct_get" => {
+                if let (Some(IoArg::Var(lhs)), Some(IoArg::Str(rhs))) = (args.first(), args.get(1))
+                    && !struct_vars.contains(lhs)
+                    && let Some(pdef) = ctx.protocols.get(lhs)
+                {
+                    let vdef =
+                        lookup_protocol_variant(ctx, pdef, rhs, &format!("`{lhs}.{rhs}`"))?;
+                    *expr = IoExpr::Val(IoArg::Lit(vdef.tag));
+                    return Ok(None);
+                }
+                return Ok(None);
+            }
+            "__proto_send" => {
+                if args.len() < 4 {
+                    return Err(format!(
+                        "in io `{}`: `psend` expects `psend <sys> <ref> <Proto>.<Variant> [arg0] [arg1]`",
+                        ctx.io_name
+                    ));
+                }
+                let sys_arg = args[0].clone();
+                let ref_arg = args[1].clone();
+                let (IoArg::Str(proto_name), IoArg::Str(variant_name)) = (&args[2], &args[3])
+                else {
+                    return Err(format!(
+                        "in io `{}`: `psend` expects `<Proto>.<Variant>` message tag",
+                        ctx.io_name
+                    ));
+                };
+                let pdef = lookup_protocol(ctx, proto_name, "`psend`")?;
+                let vdef = lookup_protocol_variant(ctx, pdef, variant_name, "`psend`")?;
+                require_actor_ref_proto(
+                    ctx,
+                    &format!("`psend` for `{}.{}`", pdef.name, vdef.name),
+                    &pdef.name,
+                    &ref_arg,
+                    proto_vars,
+                )?;
+                let payload = &args[4..];
+                if payload.len() != vdef.fields.len() {
+                    return Err(format!(
+                        "in io `{}`: `psend` for `{}.{}` expects {} field argument(s), got {}",
+                        ctx.io_name,
+                        pdef.name,
+                        vdef.name,
+                        vdef.fields.len(),
+                        payload.len()
+                    ));
+                }
+                for (idx, (field, arg)) in vdef.fields.iter().zip(payload.iter()).enumerate() {
+                    if let ProtoTy::ActorRef(exp_proto) = &field.ty {
+                        require_actor_ref_proto(
+                            ctx,
+                            &format!(
+                                "`psend` for `{}.{}` field `{}` (#{idx})",
+                                pdef.name, vdef.name, field.name
+                            ),
+                            exp_proto,
+                            arg,
+                            proto_vars,
+                        )?;
+                    }
+                }
+                let arg0 = payload.first().cloned().unwrap_or(IoArg::Lit(0));
+                let arg1 = payload.get(1).cloned().unwrap_or(IoArg::Lit(0));
+                *expr = IoExpr::ExtCall {
+                    name: "asys_send".to_string(),
+                    args: vec![sys_arg, ref_arg, IoArg::Lit(vdef.tag), arg0, arg1],
+                };
+                return Ok(None);
+            }
+            "__proto_call" => {
+                if args.len() < 5 {
+                    return Err(format!(
+                        "in io `{}`: `pcall` expects `pcall <sys> <from> <ref> <Proto>.<Variant> [arg0] [arg1]`",
+                        ctx.io_name
+                    ));
+                }
+                let sys_arg = args[0].clone();
+                let from_arg = args[1].clone();
+                let ref_arg = args[2].clone();
+                let (IoArg::Str(proto_name), IoArg::Str(variant_name)) = (&args[3], &args[4])
+                else {
+                    return Err(format!(
+                        "in io `{}`: `pcall` expects `<Proto>.<Variant>` message tag",
+                        ctx.io_name
+                    ));
+                };
+                let pdef = lookup_protocol(ctx, proto_name, "`pcall`")?;
+                let vdef = lookup_protocol_variant(ctx, pdef, variant_name, "`pcall`")?;
+                require_actor_ref_proto(
+                    ctx,
+                    &format!("`pcall` for `{}.{}`", pdef.name, vdef.name),
+                    &pdef.name,
+                    &ref_arg,
+                    proto_vars,
+                )?;
+                if vdef.ret_ty.is_none() {
+                    return Err(format!(
+                        "in io `{}`: `pcall` cannot call fire-and-forget variant `{}.{}` (declare `-> <ret_type>` or use `psend`)",
+                        ctx.io_name, pdef.name, vdef.name
+                    ));
+                }
+                let payload = &args[5..];
+                if payload.len() != vdef.fields.len() {
+                    return Err(format!(
+                        "in io `{}`: `pcall` for `{}.{}` expects {} field argument(s), got {}",
+                        ctx.io_name,
+                        pdef.name,
+                        vdef.name,
+                        vdef.fields.len(),
+                        payload.len()
+                    ));
+                }
+                for (idx, (field, arg)) in vdef.fields.iter().zip(payload.iter()).enumerate() {
+                    if let ProtoTy::ActorRef(exp_proto) = &field.ty {
+                        require_actor_ref_proto(
+                            ctx,
+                            &format!(
+                                "`pcall` for `{}.{}` field `{}` (#{idx})",
+                                pdef.name, vdef.name, field.name
+                            ),
+                            exp_proto,
+                            arg,
+                            proto_vars,
+                        )?;
+                    }
+                }
+                let arg0 = payload.first().cloned().unwrap_or(IoArg::Lit(0));
+                let arg1 = payload.get(1).cloned().unwrap_or(IoArg::Lit(0));
+                *expr = IoExpr::ExtCall {
+                    name: "asys_call".to_string(),
+                    args: vec![sys_arg, from_arg, ref_arg, IoArg::Lit(vdef.tag), arg0, arg1],
+                };
+                return Ok(None);
+            }
+            "__struct_alloc" | "__struct_cast" => return Ok(None),
+            other => {
+                check_callee_actor_ref_args(ctx, other, args, proto_vars)?;
+                return Ok(ctx.io_ret_protos.get(other).cloned());
+            }
+        },
+        IoExpr::IoCall { func, args } => {
+            check_callee_actor_ref_args(ctx, func, args, proto_vars)?;
+            return Ok(ctx.io_ret_protos.get(func).cloned());
+        }
+        IoExpr::Val(arg) => return Ok(infer_proto_of_arg(arg, proto_vars)),
+        IoExpr::Sel { t, f, .. } => {
+            if let (Some(pt), Some(pf)) = (
+                infer_proto_of_arg(t, proto_vars),
+                infer_proto_of_arg(f, proto_vars),
+            ) && pt == pf
+            {
+                return Ok(Some(pt));
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn validate_pmatch_check(ctx: &ProtoResolveCtx<'_>, args: &[IoArg]) -> Result<(), String> {
+    use std::collections::HashSet;
+    let (Some(IoArg::Str(proto_name)), Some(IoArg::Lit(has_wild))) = (args.first(), args.get(1))
+    else {
+        return Err(format!("in io `{}`: malformed `pmatch` check", ctx.io_name));
+    };
+    let pdef = lookup_protocol(ctx, proto_name, "`pmatch`")?;
+    let mut seen: HashSet<&str> = HashSet::new();
+    for arm_arg in &args[2..] {
+        let IoArg::Str(arm_raw) = arm_arg else {
+            return Err(format!(
+                "in io `{}`: invalid variant arm in `pmatch` on protocol `{}`",
+                ctx.io_name, pdef.name
+            ));
+        };
+        let vname = if let Some((p, v)) = arm_raw.split_once('.') {
+            if p != pdef.name {
+                return Err(format!(
+                    "in io `{}`: `pmatch` on protocol `{}` cannot match variant `{arm_raw}` from protocol `{p}`",
+                    ctx.io_name, pdef.name
+                ));
+            }
+            v
+        } else {
+            arm_raw.as_str()
+        };
+        let vdef = lookup_protocol_variant(ctx, pdef, vname, "`pmatch`")?;
+        if !seen.insert(vdef.name.as_str()) {
+            return Err(format!(
+                "in io `{}`: duplicate arm `{}` in `pmatch` on protocol `{}`",
+                ctx.io_name, vdef.name, pdef.name
+            ));
+        }
+    }
+    if *has_wild == 0 {
+        let missing: Vec<&str> = pdef
+            .variants
+            .iter()
+            .filter(|v| !seen.contains(v.name.as_str()))
+            .map(|v| v.name.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "in io `{}`: non-exhaustive `pmatch` on protocol `{}`: missing variant(s): {}",
+                ctx.io_name,
+                pdef.name,
+                missing.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_proto_stmts(
+    stmts: &mut Vec<IoStmt>,
+    ctx: &ProtoResolveCtx<'_>,
+    proto_vars: &mut std::collections::HashMap<String, String>,
+    struct_vars: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let mut kept = Vec::with_capacity(stmts.len());
+    for mut stmt in std::mem::take(stmts) {
+        match &mut stmt {
+            IoStmt::Expr(IoExpr::ExtCall { name, args }) if name == "__pmatch_check" => {
+                validate_pmatch_check(ctx, args)?;
+                continue;
+            }
+            IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
+                if let IoExpr::ExtCall { name: ename, .. } = expr
+                    && matches!(ename.as_str(), "__struct_alloc" | "__struct_cast")
+                {
+                    struct_vars.insert(name.clone());
+                }
+                let inferred = resolve_proto_expr(expr, ctx, proto_vars, struct_vars)?;
+                if let Some(p) = inferred {
+                    proto_vars.insert(name.clone(), p);
+                } else {
+                    proto_vars.remove(name);
+                }
+            }
+            IoStmt::Expr(expr) => {
+                let _ = resolve_proto_expr(expr, ctx, proto_vars, struct_vars)?;
+            }
+            IoStmt::Return { expr: Some(expr) } => {
+                let _ = resolve_proto_expr(expr, ctx, proto_vars, struct_vars)?;
+            }
+            IoStmt::If {
+                body, else_body, ..
+            } => {
+                let mut b_protos = proto_vars.clone();
+                let mut b_structs = struct_vars.clone();
+                resolve_proto_stmts(body, ctx, &mut b_protos, &mut b_structs)?;
+                let mut e_protos = proto_vars.clone();
+                let mut e_structs = struct_vars.clone();
+                resolve_proto_stmts(else_body, ctx, &mut e_protos, &mut e_structs)?;
+                merge_branch_proto_vars(proto_vars, &b_protos, &e_protos);
+            }
+            IoStmt::While { body, .. }
+            | IoStmt::ForRange { body, .. }
+            | IoStmt::ForTbl { body, .. } => {
+                let mut b_protos = proto_vars.clone();
+                let mut b_structs = struct_vars.clone();
+                resolve_proto_stmts(body, ctx, &mut b_protos, &mut b_structs)?;
+                proto_vars.retain(|k, v| b_protos.get(k) == Some(v));
+            }
+            _ => {}
+        }
+        kept.push(stmt);
+    }
+    *stmts = kept;
+    Ok(())
+}
+

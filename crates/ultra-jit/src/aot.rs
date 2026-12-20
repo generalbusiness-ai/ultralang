@@ -3807,6 +3807,7 @@ fn define_aot_io_fn(
                     .param_structs
                     .get(i)
                     .and_then(|s| s.as_ref())
+                    .filter(|s| ultra_ir::parse_actor_ref_type(s).is_none())
                     .map(|_| p.clone())
             })
             .collect();

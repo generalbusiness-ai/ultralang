@@ -67,6 +67,30 @@ struct UltraEnv
   prev_canon_src: i64
   prev_raw_src: i64
   prev_hash_hex: i64
+  proto_map: i64
+  proto_names: i64
+  proto_name_off: i64
+  proto_name_len: i64
+  proto_var_off: i64
+  proto_var_cnt: i64
+  proto_hash: i64
+  proto_count: i64
+  pvar_sig: i64
+  pvar_sig_off: i64
+  pvar_sig_len: i64
+  pvar_count: i64
+  prev_proto_map: i64
+  prev_proto_names: i64
+  prev_proto_name_off: i64
+  prev_proto_name_len: i64
+  prev_proto_var_off: i64
+  prev_proto_var_cnt: i64
+  prev_proto_hash: i64
+  prev_proto_count: i64
+  prev_pvar_sig: i64
+  prev_pvar_sig_off: i64
+  prev_pvar_sig_len: i64
+  prev_pvar_count: i64
 end
 
 struct __UComp
@@ -140,6 +164,42 @@ struct __UComp
   # Error reporting
   had_err: i64
   err_buf: i64
+  # Function header metadata for parameter & return type checking (ActorRef<Proto> / Ref<Proto>)
+  fn_hdr_off: i64
+  fn_hdr_len: i64
+  fn_hdr_line: i64
+  fn_param_off: i64
+  fn_param_kind: i64
+  fn_ret_kind: i64
+  cur_fn_ret_kind: i64
+  # Struct field type metadata
+  field_kind: i64
+  # Protocol schema & variant metadata
+  proto_map: i64
+  proto_names: i64
+  proto_name_off: i64
+  proto_name_len: i64
+  proto_var_off: i64
+  proto_var_cnt: i64
+  proto_hash: i64
+  proto_count: i64
+  pvar_map: i64
+  pvar_names: i64
+  pvar_name_off: i64
+  pvar_name_len: i64
+  pvar_arity: i64
+  pvar_has_ret: i64
+  pvar_f0_kind: i64
+  pvar_f1_kind: i64
+  pvar_ret_kind: i64
+  pvar_sig: i64
+  pvar_sig_off: i64
+  pvar_sig_len: i64
+  pvar_count: i64
+  # Active `pmatch` exhaustiveness stack (parallel to cf_kind == 6)
+  pm_pid: i64
+  pm_wild: i64
+  pm_seen: i64
 end
 
 # ---- Opcode constants (4 i64 words per instruction: op, dst, a, b) ----
@@ -189,9 +249,31 @@ io ultra_new ()
   u.hash_hex = bytes_new 64
   u.err_buf = bytes_new 128
   u.out_buf = bytes_new 256
+  u.proto_map = map_new
+  u.proto_names = bytes_new 64
+  u.proto_name_off = vec_new 8
+  u.proto_name_len = vec_new 8
+  u.proto_var_off = vec_new 8
+  u.proto_var_cnt = vec_new 8
+  u.proto_hash = vec_new 8
+  u.proto_count = 0
+  u.pvar_sig = bytes_new 128
+  u.pvar_sig_off = vec_new 16
+  u.pvar_sig_len = vec_new 16
+  u.pvar_count = 0
   u.epoch = 0
   u.has_prev = 0
   return u
+
+io ultra_proto_count (u:UltraEnv)
+  return u.proto_count
+
+io ultra_proto_hash (u:UltraEnv, pid)
+  if pid < 0 || pid >= u.proto_count
+    return 0
+  end
+  ph:vec = u.proto_hash
+  return ph[pid]
 
 io ultra_epoch (u:UltraEnv)
   return u.epoch
@@ -601,10 +683,67 @@ io __u_is_literal_zero (c:__UComp, idx)
   return 0
 
 # Parse a type annotation span [s_idx .. e_idx) into a local kind tag:
-# 0=i64, 1=bytes, 2=vec, 3=map, 4=i64[], 5=u8[], 6=i32[]/u32[], 100+sid=struct
+# 0=i64, 1=bytes, 2=vec, 3=map, 4=i64[], 5=u8[], 6=i32[]/u32[], 100+sid=struct, 1000000+pid=ActorRef<Proto>
+io __u_err_bytes (c:__UComp, msg:bytes)
+  return __u_err c (bytes_ptr msg) (bytes_len msg)
+
+io __u_append_proto_name (c:__UComp, out:bytes, pid)
+  if pid < 0 || pid >= c.proto_count
+    bytes_push out "?"
+    return 0
+  end
+  pn:bytes = c.proto_names
+  po:vec = c.proto_name_off
+  pl:vec = c.proto_name_len
+  bytes_push out ((bytes_ptr pn) + po[pid]) pl[pid]
+  return 0
+
+io __u_append_kind_name (c:__UComp, out:bytes, k)
+  if k >= 1000000
+    bytes_push out "ActorRef<"
+    __u_append_proto_name c out (k - 1000000)
+    bytes_push out ">"
+    return 0
+  end
+  if k >= 100; bytes_push out "struct"; return 0; end
+  if k == 1; bytes_push out "bytes"; return 0; end
+  if k == 2; bytes_push out "vec"; return 0; end
+  if k == 3; bytes_push out "map"; return 0; end
+  if k == 4; bytes_push out "i64[]"; return 0; end
+  if k == 5; bytes_push out "u8[]"; return 0; end
+  if k == 6; bytes_push out "i32[]"; return 0; end
+  bytes_push out "i64"
+  return 0
+
 io __u_parse_type (c:__UComp, s_idx, e_idx)
   if s_idx >= e_idx || (__u_tok_kind c s_idx) != 1
     return 0
+  end
+  is_aref = __u_tok_eq c s_idx "ActorRef" 8
+  is_ref = __u_tok_eq c s_idx "Ref" 3
+  if is_aref != 0 || is_ref != 0
+    if s_idx + 1 < e_idx && (__u_tok_kind c (s_idx + 1)) == 5 && (__u_tok_eq c (s_idx + 1) "<" 1) != 0
+      if s_idx + 3 >= e_idx || (__u_tok_kind c (s_idx + 2)) != 1 || (__u_tok_kind c (s_idx + 3)) != 5 || (__u_tok_eq c (s_idx + 3) ">" 1) == 0
+        __u_err c "invalid ActorRef<Proto> type syntax" 35
+        return 0
+      end
+      pp = __u_tok_ptr c (s_idx + 2)
+      pl = __u_tok_len c (s_idx + 2)
+      pid = map_get_i64 c.proto_map pp pl -1
+      if pid < 0
+        em = bytes_new 64
+        bytes_push em "unknown protocol '"
+        bytes_push em pp pl
+        bytes_push em "' in ActorRef"
+        __u_err_bytes c em
+        return 0
+      end
+      return 1000000 + pid
+    end
+    if is_aref != 0
+      __u_err c "ActorRef requires protocol parameter: ActorRef<Proto>" 53
+      return 0
+    end
   end
   if (__u_tok_eq c s_idx "bytes" 5) != 0; return 1; end
   if (__u_tok_eq c s_idx "vec" 3) != 0; return 2; end
@@ -621,6 +760,409 @@ io __u_parse_type (c:__UComp, s_idx, e_idx)
     return 100 + sid
   end
   return 0
+
+io __u_field_kind (c:__UComp, sid, fp, fl)
+  fk = bytes_new 32
+  bytes_push_i64 fk sid
+  bytes_push_u8 fk ':'
+  bytes_push fk fp fl
+  return map_get_i64 c.field_kind (bytes_ptr fk) (bytes_len fk) 0
+
+# Parse one type expression inside a `protocol` variant line starting at token `ti`.
+# Appends canonical type text to `out` (canonicalizing `Ref<P>` -> `ActorRef<P>`).
+# Returns next token index, or -1 on syntax error.
+io __u_parse_proto_ty_toks (c:__UComp, ti, out:bytes)
+  if ti >= c.tcnt || (__u_tok_kind c ti) != 1
+    __u_err c "expected type name in protocol variant" 38
+    return -1
+  end
+  if ((__u_tok_eq c ti "ActorRef" 8) != 0 || (__u_tok_eq c ti "Ref" 3) != 0) && ti + 1 < c.tcnt && (__u_tok_kind c (ti + 1)) == 5 && (__u_tok_eq c (ti + 1) "<" 1) != 0
+    if ti + 3 >= c.tcnt || (__u_tok_kind c (ti + 2)) != 1 || (__u_tok_kind c (ti + 3)) != 5 || (__u_tok_eq c (ti + 3) ">" 1) == 0
+      __u_err c "invalid ActorRef<Proto> type in protocol variant" 48
+      return -1
+    end
+    bytes_push out "ActorRef<"
+    bytes_push out (__u_tok_ptr c (ti + 2)) (__u_tok_len c (ti + 2))
+    bytes_push out ">"
+    return ti + 4
+  end
+  if ti + 2 < c.tcnt && (__u_tok_kind c (ti + 1)) == 6 && (__u_tok_kind c (ti + 2)) == 7
+    bytes_push out (__u_tok_ptr c ti) (__u_tok_len c ti)
+    bytes_push out "[]"
+    return ti + 3
+  end
+  bytes_push out (__u_tok_ptr c ti) (__u_tok_len c ti)
+  return ti + 1
+
+io __u_resolve_proto_ty_str (c:__UComp, sp, sl)
+  if sl == 5 && (mem_eq sp "bytes" 5) != 0; return 1; end
+  if sl == 3 && (mem_eq sp "vec" 3) != 0; return 2; end
+  if sl == 3 && (mem_eq sp "map" 3) != 0; return 3; end
+  if sl > 10 && (mem_eq sp "ActorRef<" 9) != 0 && (ptr_read_u8 sp (sl - 1)) == '>'
+    pid = map_get_i64 c.proto_map (sp + 9) (sl - 10) -1
+    if pid < 0
+      em = bytes_new 64
+      bytes_push em "unknown protocol '"
+      bytes_push em (sp + 9) (sl - 10)
+      bytes_push em "' in protocol field/return type"
+      __u_err_bytes c em
+      return 0
+    end
+    return 1000000 + pid
+  end
+  sid = map_get_i64 c.struct_map sp sl -1
+  if sid >= 0
+    return 100 + sid
+  end
+  return 0
+
+io __u_parse_proto_variant (c:__UComp, pid, tag)
+  if c.tcnt < 1 || (__u_tok_kind c 0) != 1
+    __u_err c "protocol variant must start with variant name" 45
+    return 0
+  end
+  vp = __u_tok_ptr c 0
+  vl = __u_tok_len c 0
+  vk = bytes_new 48
+  bytes_push_i64 vk pid
+  bytes_push_u8 vk ':'
+  bytes_push vk vp vl
+  if (map_has c.pvar_map (bytes_ptr vk) (bytes_len vk)) != 0
+    em = bytes_new 64
+    bytes_push em "duplicate variant '"
+    bytes_push em vp vl
+    bytes_push em "' in protocol '"
+    __u_append_proto_name c em pid
+    bytes_push em "'"
+    __u_err_bytes c em
+    return 0
+  end
+  map_set_i64 c.pvar_map (bytes_ptr vk) (bytes_len vk) tag
+  sig = bytes_new 64
+  bytes_push sig vp vl
+  ti = 1
+  arity = 0
+  has_ret = 0
+  while ti < c.tcnt
+    if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "->" 2) != 0
+      ti += 1
+      bytes_push sig " -> "
+      ti = __u_parse_proto_ty_toks c ti sig
+      if ti < 0; return 0; end
+      has_ret = 1
+      if ti != c.tcnt
+        __u_err c "unexpected trailing tokens after protocol variant return type" 61
+        return 0
+      end
+      break
+    end
+    if (__u_tok_kind c ti) != 1 || ti + 2 >= c.tcnt || (__u_tok_kind c (ti + 1)) != 5 || (__u_tok_eq c (ti + 1) ":" 1) == 0
+      __u_err c "protocol variant field expects `name:type`" 42
+      return 0
+    end
+    if arity >= 2
+      __u_err c "protocol variant supports at most 2 fields" 42
+      return 0
+    end
+    bytes_push_u8 sig ' '
+    ti = __u_parse_proto_ty_toks c (ti + 2) sig
+    if ti < 0; return 0; end
+    arity += 1
+  end
+  vn:bytes = c.pvar_names
+  vno:vec = c.pvar_name_off
+  vnl:vec = c.pvar_name_len
+  varv:vec = c.pvar_arity
+  vhr:vec = c.pvar_has_ret
+  vf0:vec = c.pvar_f0_kind
+  vf1:vec = c.pvar_f1_kind
+  vrt:vec = c.pvar_ret_kind
+  vsig:bytes = c.pvar_sig
+  vso:vec = c.pvar_sig_off
+  vsl:vec = c.pvar_sig_len
+  vec_push vno (bytes_len vn)
+  bytes_push vn vp vl
+  vec_push vnl vl
+  vec_push varv arity
+  vec_push vhr has_ret
+  vec_push vf0 0
+  vec_push vf1 0
+  vec_push vrt 0
+  vec_push vso (bytes_len vsig)
+  bytes_push vsig (bytes_ptr sig) (bytes_len sig)
+  vec_push vsl (bytes_len sig)
+  c.pvar_count = c.pvar_count + 1
+  return 1
+
+io __u_proto_finish (c:__UComp, pid, v_start, v_cnt)
+  pvc:vec = c.proto_var_cnt
+  pvc[pid] = v_cnt
+  # Compute deterministic 64-bit protocol schema hash via BLAKE3 over canonical schema
+  sb = bytes_new 256
+  bytes_push sb "protocol "
+  __u_append_proto_name c sb pid
+  bytes_push_u8 sb 10
+  vsig:bytes = c.pvar_sig
+  vso:vec = c.pvar_sig_off
+  vsl:vec = c.pvar_sig_len
+  for vi in 0..v_cnt
+    vid = v_start + vi
+    bytes_push sb "  "
+    bytes_push sb ((bytes_ptr vsig) + vso[vid]) vsl[vid]
+    bytes_push_u8 sb 10
+  end
+  bytes_push sb "end\n"
+  out32 = bytes_new 32
+  for bi in 0..32
+    bytes_push_u8 out32 0
+  end
+  blake3_hash (bytes_ptr sb) (bytes_len sb) (bytes_ptr out32)
+  ph:vec = c.proto_hash
+  ph[pid] = ptr_read_i64 (bytes_ptr out32) 0
+  return 0
+
+io __u_resolve_pvar_kinds (c:__UComp)
+  vsig:bytes = c.pvar_sig
+  vso:vec = c.pvar_sig_off
+  vsl:vec = c.pvar_sig_len
+  vf0:vec = c.pvar_f0_kind
+  vf1:vec = c.pvar_f1_kind
+  vrt:vec = c.pvar_ret_kind
+  nv = c.pvar_count
+  sp_base = bytes_ptr vsig
+  for vid in 0..nv
+    p = sp_base + vso[vid]
+    l = vsl[vid]
+    # Sig format: `<Variant> [ty0] [ty1] [-> ret_ty]`
+    i = 0
+    while i < l && (ptr_read_u8 p i) != ' '
+      i += 1
+    end
+    fi = 0
+    while i < l
+      while i < l && (ptr_read_u8 p i) == ' '; i += 1; end
+      if i >= l; break; end
+      s = i
+      while i < l && (ptr_read_u8 p i) != ' '; i += 1; end
+      tl = i - s
+      if tl == 2 && (mem_eq (p + s) "->" 2) != 0
+        while i < l && (ptr_read_u8 p i) == ' '; i += 1; end
+        if i < l
+          vrt[vid] = __u_resolve_proto_ty_str c (p + i) (l - i)
+          if c.had_err != 0; return 0; end
+        end
+        break
+      end
+      fk = __u_resolve_proto_ty_str c (p + s) tl
+      if c.had_err != 0; return 0; end
+      if fi == 0
+        vf0[vid] = fk
+      elif fi == 1
+        vf1[vid] = fk
+      end
+      fi += 1
+    end
+  end
+  return 1
+
+# Parse `psend <sys> <ref> <Proto>.<Variant> [a0] [a1]` (is_call=0)
+# or    `pcall <sys> <from> <ref> <Proto>.<Variant> [a0] [a1]` (is_call=1)
+# and lower directly to `asys_send` / `asys_call` with zero new opcodes.
+io __u_parse_psend_or_pcall (c:__UComp, end_pos, is_call)
+  op_p = if is_call != 0 then "pcall" else "psend" end
+  c.tpos = c.tpos + 1
+  if c.tpos >= end_pos
+    if is_call != 0
+      __u_err c "pcall expects: pcall <sys> <from> <ref> <Proto>.<Variant> [a0] [a1]" 67
+    else
+      __u_err c "psend expects: psend <sys> <ref> <Proto>.<Variant> [a0] [a1]" 60
+    end
+    return 0
+  end
+  sys_s = __u_parse_atom c end_pos
+  if c.had_err != 0; return 0; end
+  from_s = 0
+  if is_call != 0
+    if c.tpos >= end_pos
+      __u_err c "pcall expects <from> <ref> <Proto>.<Variant>" 44
+      return 0
+    end
+    from_s = __u_parse_atom c end_pos
+    if c.had_err != 0; return 0; end
+  end
+  if c.tpos >= end_pos
+    em = bytes_new 64
+    bytes_push em op_p 5
+    bytes_push em " expects <ref> <Proto>.<Variant>"
+    __u_err_bytes c em
+    return 0
+  end
+  ref_s = __u_parse_atom c end_pos
+  if c.had_err != 0; return 0; end
+  ref_k = c.last_expr_kind
+  # Expect `<Proto>.<Variant>`
+  if c.tpos + 2 >= end_pos || (__u_tok_kind c c.tpos) != 1 || (__u_tok_kind c (c.tpos + 1)) != 5 || (__u_tok_eq c (c.tpos + 1) "." 1) == 0 || (__u_tok_kind c (c.tpos + 2)) != 1
+    em = bytes_new 64
+    bytes_push em op_p 5
+    bytes_push em " expects <Proto>.<Variant>"
+    __u_err_bytes c em
+    return 0
+  end
+  pp = __u_tok_ptr c c.tpos
+  pl = __u_tok_len c c.tpos
+  vp = __u_tok_ptr c (c.tpos + 2)
+  vl = __u_tok_len c (c.tpos + 2)
+  pid = map_get_i64 c.proto_map pp pl -1
+  if pid < 0
+    em = bytes_new 64
+    bytes_push em op_p 5
+    bytes_push em ": unknown protocol '"
+    bytes_push em pp pl
+    bytes_push em "'"
+    __u_err_bytes c em
+    return 0
+  end
+  # (a) Prove `<ref_expr>` has type `ActorRef<Proto>`
+  if ref_k != 1000000 + pid
+    em = bytes_new 128
+    bytes_push em op_p 5
+    bytes_push em ": protocol mismatch: expected ActorRef<"
+    bytes_push em pp pl
+    bytes_push em ">, got "
+    __u_append_kind_name c em ref_k
+    __u_err_bytes c em
+    return 0
+  end
+  # (b) Prove `<Variant>` exists on `<Proto>`
+  vk = bytes_new 48
+  bytes_push_i64 vk pid
+  bytes_push_u8 vk ':'
+  bytes_push vk vp vl
+  tag = map_get_i64 c.pvar_map (bytes_ptr vk) (bytes_len vk) -1
+  if tag < 0
+    em = bytes_new 96
+    bytes_push em op_p 5
+    bytes_push em ": unknown variant '"
+    bytes_push em vp vl
+    bytes_push em "' on protocol '"
+    bytes_push em pp pl
+    bytes_push em "'"
+    __u_err_bytes c em
+    return 0
+  end
+  c.tpos = c.tpos + 3
+  pvo:vec = c.proto_var_off
+  vid = pvo[pid] + tag
+  varv:vec = c.pvar_arity
+  vhr:vec = c.pvar_has_ret
+  vf0:vec = c.pvar_f0_kind
+  vf1:vec = c.pvar_f1_kind
+  vrt:vec = c.pvar_ret_kind
+  exp_ar = varv[vid]
+  # For `pcall`, prove variant has `-> ret_type`
+  if is_call != 0 && vhr[vid] == 0
+    em = bytes_new 128
+    bytes_push em "pcall: variant '"
+    bytes_push em pp pl
+    bytes_push_u8 em '.'
+    bytes_push em vp vl
+    bytes_push em "' has no reply type (-> ret_type); use psend"
+    __u_err_bytes c em
+    return 0
+  end
+  # (c) Parse trailing payload arguments and prove exact arity match
+  pargs = vec_new 4
+  pkinds = vec_new 4
+  argc = 0
+  while argc < 8 && (__u_can_start_arg c c.tpos end_pos) != 0
+    aslot = __u_parse_atom c end_pos
+    if c.had_err != 0; return 0; end
+    vec_push pargs aslot
+    vec_push pkinds c.last_expr_kind
+    argc += 1
+  end
+  if argc != exp_ar
+    em = bytes_new 128
+    bytes_push em op_p 5
+    bytes_push em ": wrong arity for "
+    bytes_push em pp pl
+    bytes_push_u8 em '.'
+    bytes_push em vp vl
+    bytes_push em ": expected "
+    bytes_push_i64 em exp_ar
+    bytes_push em ", got "
+    bytes_push_i64 em argc
+    __u_err_bytes c em
+    return 0
+  end
+  # Check ActorRef<Q> field types if declared on variant fields
+  if exp_ar >= 1 && vf0[vid] >= 1000000 && pkinds[0] != vf0[vid]
+    em = bytes_new 128
+    bytes_push em op_p 5
+    bytes_push em ": arg0 type mismatch: expected "
+    __u_append_kind_name c em vf0[vid]
+    bytes_push em ", got "
+    __u_append_kind_name c em pkinds[0]
+    __u_err_bytes c em
+    return 0
+  end
+  if exp_ar >= 2 && vf1[vid] >= 1000000 && pkinds[1] != vf1[vid]
+    em = bytes_new 128
+    bytes_push em op_p 5
+    bytes_push em ": arg1 type mismatch: expected "
+    __u_append_kind_name c em vf1[vid]
+    bytes_push em ", got "
+    __u_append_kind_name c em pkinds[1]
+    __u_err_bytes c em
+    return 0
+  end
+  # Lower directly to `asys_send` or `asys_call`!
+  fid = if is_call != 0 then (map_get_i64 c.fn_map "asys_call" 9 -1) else (map_get_i64 c.fn_map "asys_send" 9 -1) end
+  if fid < 0
+    if is_call != 0
+      __u_err c "pcall requires `use actor` (asys_call not defined)" 50
+    else
+      __u_err c "psend requires `use actor` (asys_send not defined)" 50
+    end
+    return 0
+  end
+  tag_s = __u_alloc_tmp c
+  __u_emit c 1 tag_s tag 0
+  a0_s = 0
+  if exp_ar >= 1
+    a0_s = pargs[0]
+  else
+    a0_s = __u_alloc_tmp c
+    __u_emit c 1 a0_s 0 0
+  end
+  a1_s = 0
+  if exp_ar >= 2
+    a1_s = pargs[1]
+  else
+    a1_s = __u_alloc_tmp c
+    __u_emit c 1 a1_s 0 0
+  end
+  dst = __u_alloc_tmp c
+  if is_call != 0
+    __u_emit c 28 0 sys_s 0
+    __u_emit c 28 1 from_s 0
+    __u_emit c 28 2 ref_s 0
+    __u_emit c 28 3 tag_s 0
+    __u_emit c 28 4 a0_s 0
+    __u_emit c 28 5 a1_s 0
+    __u_emit c 29 dst fid 6
+    c.last_expr_kind = 0
+  else
+    __u_emit c 28 0 sys_s 0
+    __u_emit c 28 1 ref_s 0
+    __u_emit c 28 2 tag_s 0
+    __u_emit c 28 3 a0_s 0
+    __u_emit c 28 4 a1_s 0
+    __u_emit c 29 dst fid 5
+    c.last_expr_kind = 0
+  end
+  c.last_str_id = -1
+  return dst
 
 io __u_field_off (c:__UComp, sid, fp, fl)
   fk = bytes_new 32
@@ -889,6 +1431,7 @@ io __u_parse_atom (c:__UComp, end_pos)
     res = __u_alloc_tmp c
     jz_pc = __u_emit c 27 cond_s 0 0
     ts = __u_parse_expr c end_pos 1
+    res_k = c.last_expr_kind
     __u_emit c 2 res ts 0
     cv:vec = c.code
     end_jmps:vec = vec_new 4
@@ -904,6 +1447,7 @@ io __u_parse_atom (c:__UComp, end_pos)
       c.tpos = c.tpos + 1
       jz_pc = __u_emit c 27 econd 0 0
       ets = __u_parse_expr c end_pos 1
+      if c.last_expr_kind != res_k; res_k = 0; end
       __u_emit c 2 res ets 0
     end
     if c.had_err != 0 || c.tpos >= end_pos || (__u_tok_eq c c.tpos "else" 4) == 0
@@ -914,6 +1458,7 @@ io __u_parse_atom (c:__UComp, end_pos)
     vec_push end_jmps (__u_emit c 26 0 0 0)
     __u_patch_jmp c jz_pc (vec_len cv)
     es = __u_parse_expr c end_pos 1
+    if c.last_expr_kind != res_k; res_k = 0; end
     __u_emit c 2 res es 0
     if c.had_err != 0 || c.tpos >= end_pos || (__u_tok_eq c c.tpos "end" 3) == 0
       __u_err c "inline if expects `end`" 23
@@ -924,7 +1469,7 @@ io __u_parse_atom (c:__UComp, end_pos)
     for ei in 0..nej
       __u_patch_jmp c end_jmps[ei] (vec_len cv)
     end
-    c.last_expr_kind = 0
+    c.last_expr_kind = if res_k >= 1000000 then res_k else 0 end
     c.last_str_id = -1
     return res
   end
@@ -979,6 +1524,69 @@ io __u_parse_atom (c:__UComp, end_pos)
     if (__u_tok_eq c pos "io_call" 7) != 0 && (map_has c.loc_map np nl) == 0
       c.tpos = pos + 1
       return __u_parse_atom c end_pos
+    end
+    if (__u_tok_eq c pos "actor_ref" 9) != 0 && (map_has c.loc_map np nl) == 0
+      c.tpos = pos + 1
+      if c.tpos >= end_pos || (__u_tok_kind c c.tpos) != 1
+        __u_err c "actor_ref expects: actor_ref <Proto> <expr>" 43
+        return 0
+      end
+      pp = __u_tok_ptr c c.tpos
+      pl = __u_tok_len c c.tpos
+      pid = map_get_i64 c.proto_map pp pl -1
+      if pid < 0
+        em = bytes_new 64
+        bytes_push em "actor_ref: unknown protocol '"
+        bytes_push em pp pl
+        bytes_push em "'"
+        __u_err_bytes c em
+        return 0
+      end
+      c.tpos = c.tpos + 1
+      if c.tpos >= end_pos
+        __u_err c "actor_ref expects: actor_ref <Proto> <expr>" 43
+        return 0
+      end
+      id_s = __u_parse_atom c end_pos
+      if c.had_err != 0; return 0; end
+      if c.last_expr_kind >= 1000000 && c.last_expr_kind != 1000000 + pid
+        em = bytes_new 96
+        bytes_push em "actor_ref: cannot retag "
+        __u_append_kind_name c em c.last_expr_kind
+        bytes_push em " as ActorRef<"
+        bytes_push em pp pl
+        bytes_push em ">; use actor_id first"
+        __u_err_bytes c em
+        return 0
+      end
+      c.last_expr_kind = 1000000 + pid
+      c.last_str_id = -1
+      return id_s
+    end
+    if (__u_tok_eq c pos "actor_id" 8) != 0 && (map_has c.loc_map np nl) == 0
+      c.tpos = pos + 1
+      if c.tpos >= end_pos
+        __u_err c "actor_id expects: actor_id <ref_expr>" 37
+        return 0
+      end
+      r_s = __u_parse_atom c end_pos
+      if c.had_err != 0; return 0; end
+      if c.last_expr_kind < 1000000
+        em = bytes_new 96
+        bytes_push em "actor_id expects ActorRef<Proto>, got "
+        __u_append_kind_name c em c.last_expr_kind
+        __u_err_bytes c em
+        return 0
+      end
+      c.last_expr_kind = 0
+      c.last_str_id = -1
+      return r_s
+    end
+    if (__u_tok_eq c pos "psend" 5) != 0 && (map_has c.loc_map np nl) == 0
+      return __u_parse_psend_or_pcall c end_pos 0
+    end
+    if (__u_tok_eq c pos "pcall" 5) != 0 && (map_has c.loc_map np nl) == 0
+      return __u_parse_psend_or_pcall c end_pos 1
     end
     if (__u_tok_eq c pos "fiber_new" 9) != 0 && (map_has c.loc_map np nl) == 0
       c.tpos = pos + 1
@@ -1196,7 +1804,7 @@ io __u_parse_atom (c:__UComp, end_pos)
       c.tpos = pos + 1
       # Postfix `.field`
       if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && (__u_tok_kind c (c.tpos + 1)) == 1
-        if lkind < 100
+        if lkind < 100 || lkind >= 1000000
           __u_err c "field access on non-struct variable" 35
           return 0
         end
@@ -1207,10 +1815,11 @@ io __u_parse_atom (c:__UComp, end_pos)
           __u_err c "unknown struct field" 20
           return 0
         end
+        fk = __u_field_kind c (lkind - 100) fp fl
         c.tpos = c.tpos + 2
         dst = __u_alloc_tmp c
         __u_emit c 43 dst lslot foff
-        c.last_expr_kind = 0; c.last_str_id = -1
+        c.last_expr_kind = fk; c.last_str_id = -1
         return dst
       end
       # Postfix `[idx_expr]`
@@ -1517,11 +2126,49 @@ io __u_parse_atom (c:__UComp, end_pos)
       if bid == 48 || bid == 66 || bid == 67 || bid == 78 || bid == 85; c.last_expr_kind = 1; end
       return dst
     end
+    # Protocol tag constant: `<Proto>.<Variant>` -> `i64` tag index
+    pid = map_get_i64 c.proto_map np nl -1
+    if pid >= 0
+      if pos + 2 >= end_pos || (__u_tok_kind c (pos + 1)) != 5 || (__u_tok_eq c (pos + 1) "." 1) == 0 || (__u_tok_kind c (pos + 2)) != 1
+        em = bytes_new 64
+        bytes_push em "expected "
+        bytes_push em np nl
+        bytes_push em ".<Variant>"
+        __u_err_bytes c em
+        return 0
+      end
+      vp = __u_tok_ptr c (pos + 2)
+      vl = __u_tok_len c (pos + 2)
+      vk = bytes_new 48
+      bytes_push_i64 vk pid
+      bytes_push_u8 vk ':'
+      bytes_push vk vp vl
+      tag = map_get_i64 c.pvar_map (bytes_ptr vk) (bytes_len vk) -1
+      if tag < 0
+        em = bytes_new 96
+        bytes_push em "unknown variant '"
+        bytes_push em vp vl
+        bytes_push em "' on protocol '"
+        bytes_push em np nl
+        bytes_push em "'"
+        __u_err_bytes c em
+        return 0
+      end
+      c.tpos = pos + 3
+      dst = __u_alloc_tmp c
+      __u_emit c 1 dst tag 0
+      c.last_expr_kind = 0; c.last_str_id = -1
+      return dst
+    end
     # Function call (direct `fname arg0 arg1 ...`)
     fid = map_get_i64 c.fn_map np nl -1
     if fid >= 0
       fa:vec = c.fn_arity
       arity = fa[fid]
+      fpo:vec = c.fn_param_off
+      fpk:vec = c.fn_param_kind
+      frk:vec = c.fn_ret_kind
+      poff = fpo[fid]
       c.tpos = pos + 1
       args = vec_new 8
       for ai in 0..arity
@@ -1533,6 +2180,18 @@ io __u_parse_atom (c:__UComp, end_pos)
         if c.had_err != 0
           return 0
         end
+        exp_k = fpk[poff + ai]
+        if exp_k >= 1000000 && c.last_expr_kind != exp_k
+          em = bytes_new 128
+          bytes_push em "argument type mismatch in call to '"
+          bytes_push em np nl
+          bytes_push em "': expected "
+          __u_append_kind_name c em exp_k
+          bytes_push em ", got "
+          __u_append_kind_name c em c.last_expr_kind
+          __u_err_bytes c em
+          return 0
+        end
         vec_push args aslot
       end
       for ai in 0..arity
@@ -1540,7 +2199,7 @@ io __u_parse_atom (c:__UComp, end_pos)
       end
       dst = __u_alloc_tmp c
       __u_emit c 29 dst fid arity
-      c.last_expr_kind = 0; c.last_str_id = -1
+      c.last_expr_kind = frk[fid]; c.last_str_id = -1
       return dst
     end
     # Model-checked `tx` call (evaluates arguments & yields 0)
@@ -1561,6 +2220,14 @@ io __u_parse_atom (c:__UComp, end_pos)
       __u_emit c 1 dst 0 0
       c.last_expr_kind = 0; c.last_str_id = -1
       return dst
+    end
+    if pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_kind c (pos + 2)) == 1
+      em = bytes_new 64
+      bytes_push em "unknown protocol '"
+      bytes_push em np nl
+      bytes_push em "'"
+      __u_err_bytes c em
+      return 0
     end
     __u_err c "undefined identifier" 20
     return 0
@@ -1736,6 +2403,140 @@ io __u_compile_stmt (c:__UComp)
     end
   end
 
+  # 0b. Protocol match arm inside an active `pmatch` block: `<Variant> (| <Variant>)* => [stmt]` or `_ => [stmt]`
+  if m_depth > 0 && cfk[m_depth - 1] == 6
+    arrow_pos = -1
+    _lim_pma = c.tcnt
+    for mi in 1.._lim_pma
+      if (__u_tok_kind c mi) == 5 && (__u_tok_eq c mi "=>" 2) != 0
+        arrow_pos = mi
+        break
+      end
+    end
+    if arrow_pos > 0
+      pm_pids:vec = c.pm_pid
+      pm_wilds:vec = c.pm_wild
+      pm_seens:vec = c.pm_seen
+      pidx = (vec_len pm_pids) - 1
+      pid = pm_pids[pidx]
+      seen:bytes = pm_seens[pidx]
+      if cfa[m_depth - 1] != 0
+        __u_emit c 2 cfl[m_depth - 1] c.last_slot 0
+        jmp_end = __u_emit c 26 0 0 0
+        vec_push cfej jmp_end
+        vec_push cfed m_depth
+        old_jz = cfj[m_depth - 1]
+        if old_jz >= 0
+          __u_patch_jmp c old_jz (vec_len cv)
+        end
+      end
+      cfa[m_depth - 1] = 1
+      if arrow_pos == 1 && (__u_tok_kind c 0) == 1 && (__u_tok_eq c 0 "_" 1) != 0
+        if pm_wilds[pidx] != 0
+          __u_err c "pmatch: duplicate wildcard '_' arm" 34
+          return 0
+        end
+        pm_wilds[pidx] = 1
+        cfj[m_depth - 1] = -1
+      else
+        pi = 0
+        acc_eq = -1
+        while pi < arrow_pos
+          # Optional `<Proto>.` prefix before `<Variant>`
+          if pi + 2 < arrow_pos && (__u_tok_kind c pi) == 1 && (__u_tok_kind c (pi + 1)) == 5 && (__u_tok_eq c (pi + 1) "." 1) != 0 && (__u_tok_kind c (pi + 2)) == 1
+            pfx_pid = map_get_i64 c.proto_map (__u_tok_ptr c pi) (__u_tok_len c pi) -1
+            if pfx_pid != pid
+              em = bytes_new 96
+              bytes_push em "pmatch: wrong protocol prefix '"
+              bytes_push em (__u_tok_ptr c pi) (__u_tok_len c pi)
+              bytes_push em "' (expected '"
+              __u_append_proto_name c em pid
+              bytes_push em "')"
+              __u_err_bytes c em
+              return 0
+            end
+            pi += 2
+          end
+          if pi >= arrow_pos || (__u_tok_kind c pi) != 1
+            __u_err c "pmatch arm expects variant name before '=>'" 43
+            return 0
+          end
+          vp = __u_tok_ptr c pi
+          vl = __u_tok_len c pi
+          vk = bytes_new 48
+          bytes_push_i64 vk pid
+          bytes_push_u8 vk ':'
+          bytes_push vk vp vl
+          tag = map_get_i64 c.pvar_map (bytes_ptr vk) (bytes_len vk) -1
+          if tag < 0
+            em = bytes_new 96
+            bytes_push em "pmatch: unknown variant '"
+            bytes_push em vp vl
+            bytes_push em "' on protocol '"
+            __u_append_proto_name c em pid
+            bytes_push em "'"
+            __u_err_bytes c em
+            return 0
+          end
+          if (bytes_get seen tag) != 0
+            em = bytes_new 96
+            bytes_push em "pmatch: duplicate arm for variant '"
+            bytes_push em vp vl
+            bytes_push em "' on protocol '"
+            __u_append_proto_name c em pid
+            bytes_push em "'"
+            __u_err_bytes c em
+            return 0
+          end
+          bytes_set seen tag 1
+          pv_s = __u_alloc_tmp c
+          __u_emit c 1 pv_s tag 0
+          eq_s = __u_alloc_tmp c
+          __u_emit c 8 eq_s cfv[m_depth - 1] pv_s
+          if acc_eq < 0
+            acc_eq = eq_s
+          else
+            or_s = __u_alloc_tmp c
+            __u_emit c 15 or_s acc_eq eq_s
+            acc_eq = or_s
+          end
+          pi += 1
+          if pi < arrow_pos
+            if (__u_tok_kind c pi) == 5 && (__u_tok_eq c pi "|" 1) != 0
+              pi += 1
+            else
+              __u_err c "pmatch arm expects '|' or '=>' after variant" 44
+              return 0
+            end
+          end
+        end
+        cfj[m_depth - 1] = __u_emit c 27 acc_eq 0 0
+      end
+      shift = arrow_pos + 1
+      new_cnt = c.tcnt - shift
+      if new_cnt > 0
+        to:vec = c.toff
+        tl:vec = c.tlen
+        tk:vec = c.tkind
+        tv:vec = c.tval
+        for si in 0..new_cnt
+          to[si] = to[si + shift]
+          tl[si] = tl[si + shift]
+          tk[si] = tk[si + shift]
+          tv[si] = tv[si + shift]
+        end
+        c.tcnt = new_cnt
+        c.tpos = 0
+        __u_compile_stmt c
+      end
+      return 0
+    end
+    if cfa[m_depth - 1] == 0 && (__u_tok_eq c 0 "end" 3) == 0
+      __u_err c "pmatch expects '<Variant> => ...' arm" 37
+      return 0
+    end
+  end
+
   # 1. Typed local variable declaration: `name : Type = rhs`
   if c.tcnt >= 5 && (__u_tok_kind c 0) == 1 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0
     eq_pos = -1
@@ -1750,11 +2551,21 @@ io __u_compile_stmt (c:__UComp)
       lp = __u_tok_ptr c 0
       ll = __u_tok_len c 0
       lkind = __u_parse_type c 2 eq_pos
+      if c.had_err != 0; return 0; end
       c.tpos = eq_pos + 1
       rhs = __u_parse_expr c c.tcnt 1
       if c.had_err != 0; return 0; end
       if c.tpos != c.tcnt
         __u_err c "unexpected trailing tokens in typed assign" 42
+        return 0
+      end
+      if lkind >= 1000000 && c.last_expr_kind != lkind
+        em = bytes_new 128
+        bytes_push em "type mismatch in assignment: expected "
+        __u_append_kind_name c em lkind
+        bytes_push em ", got "
+        __u_append_kind_name c em c.last_expr_kind
+        __u_err_bytes c em
         return 0
       end
       lslot = map_get_i64 c.loc_map lp ll -1
@@ -1778,7 +2589,7 @@ io __u_compile_stmt (c:__UComp)
       sl = __u_tok_len c 0
       lslot = map_get_i64 c.loc_map sp sl -1
       lkind = map_get_i64 c.loc_kind sp sl 0
-      if lslot < 0 || lkind < 100
+      if lslot < 0 || lkind < 100 || lkind >= 1000000
         __u_err c "field write on undefined or non-struct var" 42
         return 0
       end
@@ -1789,11 +2600,21 @@ io __u_compile_stmt (c:__UComp)
         __u_err c "unknown struct field in assignment" 34
         return 0
       end
+      fk = __u_field_kind c (lkind - 100) fp fl
       c.tpos = 4
       rhs = __u_parse_expr c c.tcnt 1
       if c.had_err != 0; return 0; end
       if c.tpos != c.tcnt
         __u_err c "unexpected trailing tokens in field assign" 42
+        return 0
+      end
+      if f_cop == 0 && fk >= 1000000 && c.last_expr_kind != fk
+        em = bytes_new 128
+        bytes_push em "field type mismatch: expected "
+        __u_append_kind_name c em fk
+        bytes_push em ", got "
+        __u_append_kind_name c em c.last_expr_kind
+        __u_err_bytes c em
         return 0
       end
       if f_cop != 0
@@ -1936,6 +2757,8 @@ io __u_compile_stmt (c:__UComp)
     end
     if inferred_k != 0
       map_set_i64 c.loc_kind lp ll inferred_k
+    elif (map_get_i64 c.loc_kind lp ll 0) >= 1000000
+      map_set_i64 c.loc_kind lp ll 0
     end
     __u_emit c 2 lslot rhs 0
     c.last_slot = lslot
@@ -1970,6 +2793,58 @@ io __u_compile_stmt (c:__UComp)
     end
     if kind == 5
       # match end: save final arm value into `lpc` (result slot), patch JZ & arm JMP-to-end.
+      if aux != 0
+        __u_emit c 2 lpc c.last_slot 0
+      end
+      end_pc = vec_len cv
+      if jpc >= 0
+        __u_patch_jmp c jpc end_pc
+      end
+      while (vec_len cfed) > 0 && cfed[(vec_len cfed) - 1] == depth
+        vec_pop cfed
+        jp = vec_pop cfej
+        __u_patch_jmp c jp end_pc
+      end
+      c.last_slot = lpc
+      return 0
+    end
+    if kind == 6
+      # pmatch end: prove compile-time exhaustiveness unless `_` wildcard arm was written!
+      pm_pids:vec = c.pm_pid
+      pm_wilds:vec = c.pm_wild
+      pm_seens:vec = c.pm_seen
+      pid = vec_pop pm_pids
+      wild = vec_pop pm_wilds
+      seen:bytes = vec_pop pm_seens
+      if wild == 0
+        pvo:vec = c.proto_var_off
+        pvc:vec = c.proto_var_cnt
+        vn:bytes = c.pvar_names
+        vno:vec = c.pvar_name_off
+        vnl:vec = c.pvar_name_len
+        voff = pvo[pid]
+        vcnt = pvc[pid]
+        miss_n = 0
+        em = bytes_new 128
+        for t in 0..vcnt
+          if (bytes_get seen t) == 0
+            if miss_n == 0
+              bytes_push em "non-exhaustive pmatch on "
+              __u_append_proto_name c em pid
+              bytes_push em ": missing "
+            else
+              bytes_push em ", "
+            end
+            vid = voff + t
+            bytes_push em ((bytes_ptr vn) + vno[vid]) vnl[vid]
+            miss_n += 1
+          end
+        end
+        if miss_n > 0
+          __u_err_bytes c em
+          return 0
+        end
+      end
       if aux != 0
         __u_emit c 2 lpc c.last_slot 0
       end
@@ -2081,6 +2956,51 @@ io __u_compile_stmt (c:__UComp)
     res_s = __u_alloc_tmp c
     __u_emit c 1 res_s 0 0
     vec_push cfk 5
+    vec_push cfj -1
+    vec_push cfl res_s
+    vec_push cfv scrut
+    vec_push cfa 0
+    return 0
+  end
+
+  if (__u_tok_eq c 0 "pmatch" 6) != 0
+    if c.tcnt < 3 || (__u_tok_kind c (c.tcnt - 1)) != 1
+      __u_err c "pmatch expects: pmatch <tag_expr> <Proto>" 41
+      return 0
+    end
+    pp = __u_tok_ptr c (c.tcnt - 1)
+    pl = __u_tok_len c (c.tcnt - 1)
+    pid = map_get_i64 c.proto_map pp pl -1
+    if pid < 0
+      em = bytes_new 64
+      bytes_push em "pmatch: unknown protocol '"
+      bytes_push em pp pl
+      bytes_push em "'"
+      __u_err_bytes c em
+      return 0
+    end
+    c.tpos = 1
+    scrut = __u_parse_expr c (c.tcnt - 1) 1
+    if c.had_err != 0; return 0; end
+    if c.tpos != c.tcnt - 1
+      __u_err c "unexpected tokens in pmatch header" 34
+      return 0
+    end
+    res_s = __u_alloc_tmp c
+    __u_emit c 1 res_s 0 0
+    pvc:vec = c.proto_var_cnt
+    vcnt = pvc[pid]
+    seen = bytes_new (if vcnt > 0 then vcnt else 1 end)
+    for vi in 0..vcnt
+      bytes_push_u8 seen 0
+    end
+    pm_pids:vec = c.pm_pid
+    pm_wilds:vec = c.pm_wild
+    pm_seens:vec = c.pm_seen
+    vec_push pm_pids pid
+    vec_push pm_wilds 0
+    vec_push pm_seens seen
+    vec_push cfk 6
     vec_push cfj -1
     vec_push cfl res_s
     vec_push cfv scrut
@@ -2319,6 +3239,15 @@ io __u_compile_stmt (c:__UComp)
     c.tpos = 1
     rs = __u_parse_expr c c.tcnt 1
     if c.had_err != 0; return 0; end
+    if c.cur_fn_ret_kind >= 1000000 && c.last_expr_kind != c.cur_fn_ret_kind
+      em = bytes_new 128
+      bytes_push em "return type mismatch: expected "
+      __u_append_kind_name c em c.cur_fn_ret_kind
+      bytes_push em ", got "
+      __u_append_kind_name c em c.last_expr_kind
+      __u_err_bytes c em
+      return 0
+    end
     __u_emit c 30 rs 0 0
     return 0
   end
@@ -2487,15 +3416,87 @@ io __u_parse_fn_hdr (c:__UComp, fill_locals)
       end
       if fill_locals != 0
         pk = __u_parse_type c ts ti
+        if c.had_err != 0; return -1; end
         map_set_i64 c.loc_kind pp pl pk
       end
     end
   end
   return arity
 
+# Pass 1b helper: parse parameter types and optional `-> ReturnType` for function `fid`.
+io __u_parse_fn_sig (c:__UComp, fid)
+  fpo:vec = c.fn_param_off
+  fpk:vec = c.fn_param_kind
+  frk:vec = c.fn_ret_kind
+  fpo[fid] = vec_len fpk
+  rp = -1
+  _lim_ti = c.tcnt
+  for ti in 3.._lim_ti
+    if (__u_tok_kind c ti) == 4
+      rp = ti
+      break
+    end
+  end
+  if rp < 0
+    return 0
+  end
+  ti = 3
+  while ti < rp
+    if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
+      ti += 1
+      continue
+    end
+    if (__u_tok_kind c ti) != 1
+      break
+    end
+    ti += 1
+    pk = 0
+    if ti < rp && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ":" 1) != 0
+      ti += 1
+      ts = ti
+      while ti < rp
+        if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
+          break
+        end
+        ti += 1
+      end
+      pk = __u_parse_type c ts ti
+      if c.had_err != 0; return 0; end
+    end
+    vec_push fpk pk
+  end
+  if rp + 2 < c.tcnt && (__u_tok_kind c (rp + 1)) == 5 && (__u_tok_eq c (rp + 1) "->" 2) != 0
+    rk = __u_parse_type c (rp + 2) c.tcnt
+    if c.had_err != 0; return 0; end
+    frk[fid] = rk
+  end
+  return 1
+
 # Build canonical formatted `.ultra` source from the compiled 3-address IR.
 io __u_build_canon (c:__UComp)
   out = bytes_new 1024
+  if c.proto_count > 0
+    pvo:vec = c.proto_var_off
+    pvc:vec = c.proto_var_cnt
+    vsig:bytes = c.pvar_sig
+    vso:vec = c.pvar_sig_off
+    vsl:vec = c.pvar_sig_len
+    _lim_p = c.proto_count
+    for pid in 0.._lim_p
+      bytes_push out "protocol "
+      __u_append_proto_name c out pid
+      bytes_push_u8 out 10
+      vo = pvo[pid]
+      vc = pvc[pid]
+      for vi in 0..vc
+        vid = vo + vi
+        bytes_push out "  "
+        bytes_push out ((bytes_ptr vsig) + vso[vid]) vsl[vid]
+        bytes_push_u8 out 10
+      end
+      bytes_push out "end\n\n"
+    end
+  end
   rn:bytes = c.reg_names
   rno:vec = c.reg_name_off
   rnl:vec = c.reg_name_len
@@ -2615,6 +3616,7 @@ io __u_is_top_decl (c:__UComp)
   if (__u_tok_eq c 0 "table" 5) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "rel" 3) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "struct" 6) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
+  if (__u_tok_eq c 0 "protocol" 8) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; return 1; end
   if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; return 1; end
   if (__u_tok_eq c 0 "test" 4) != 0 && c.tcnt == 2 && (__u_tok_kind c 1) == 1; return 1; end
@@ -3085,6 +4087,7 @@ io __uf_is_top_kw (p, l)
   if i == 4 && ((mem_eq p "test" 4) != 0 || (mem_eq p "enum" 4) != 0); return 1; end
   if i == 5 && ((mem_eq p "fiber" 5) != 0 || (mem_eq p "state" 5) != 0 || (mem_eq p "const" 5) != 0 || (mem_eq p "table" 5) != 0); return 1; end
   if i == 6 && ((mem_eq p "struct" 6) != 0 || (mem_eq p "export" 6) != 0 || (mem_eq p "extern" 6) != 0); return 1; end
+  if i == 8 && (mem_eq p "protocol" 8) != 0; return 1; end
   return 0
 
 io __uf_has_then_kw (p, l)
@@ -3124,11 +4127,11 @@ io __uf_is_reserved_kw (p, l)
   if l == 2 && ((mem_eq p "if" 2) != 0 || (mem_eq p "in" 2) != 0 || (mem_eq p "or" 2) != 0); return 1; end
   if l == 3 && ((mem_eq p "end" 3) != 0 || (mem_eq p "for" 3) != 0 || (mem_eq p "set" 3) != 0 || (mem_eq p "and" 3) != 0 || (mem_eq p "not" 3) != 0); return 1; end
   if l == 4 && ((mem_eq p "elif" 4) != 0 || (mem_eq p "else" 4) != 0 || (mem_eq p "then" 4) != 0); return 1; end
-  if l == 5 && ((mem_eq p "while" 5) != 0 || (mem_eq p "break" 5) != 0 || (mem_eq p "yield" 5) != 0 || (mem_eq p "guard" 5) != 0 || (mem_eq p "alloc" 5) != 0 || (mem_eq p "array" 5) != 0 || (mem_eq p "match" 5) != 0); return 1; end
-  if l == 6 && ((mem_eq p "return" 6) != 0 || (mem_eq p "assert" 6) != 0); return 1; end
+  if l == 5 && ((mem_eq p "while" 5) != 0 || (mem_eq p "break" 5) != 0 || (mem_eq p "yield" 5) != 0 || (mem_eq p "guard" 5) != 0 || (mem_eq p "alloc" 5) != 0 || (mem_eq p "array" 5) != 0 || (mem_eq p "match" 5) != 0 || (mem_eq p "psend" 5) != 0 || (mem_eq p "pcall" 5) != 0); return 1; end
+  if l == 6 && ((mem_eq p "return" 6) != 0 || (mem_eq p "assert" 6) != 0 || (mem_eq p "pmatch" 6) != 0); return 1; end
   if l == 7 && ((mem_eq p "io_call" 7) != 0 || (mem_eq p "reg_get" 7) != 0 || (mem_eq p "reg_set" 7) != 0); return 1; end
-  if l == 8 && ((mem_eq p "continue" 8) != 0 || (mem_eq p "for_runs" 8) != 0); return 1; end
-  if l == 9 && ((mem_eq p "for_lines" 9) != 0 || (mem_eq p "for_split" 9) != 0 || (mem_eq p "assert_eq" 9) != 0 || (mem_eq p "const_get" 9) != 0 || (mem_eq p "const_len" 9) != 0 || (mem_eq p "fiber_new" 9) != 0); return 1; end
+  if l == 8 && ((mem_eq p "continue" 8) != 0 || (mem_eq p "for_runs" 8) != 0 || (mem_eq p "actor_id" 8) != 0); return 1; end
+  if l == 9 && ((mem_eq p "for_lines" 9) != 0 || (mem_eq p "for_split" 9) != 0 || (mem_eq p "assert_eq" 9) != 0 || (mem_eq p "const_get" 9) != 0 || (mem_eq p "const_len" 9) != 0 || (mem_eq p "fiber_new" 9) != 0 || (mem_eq p "actor_ref" 9) != 0); return 1; end
   if l == 10 && (mem_eq p "fiber_step" 10) != 0; return 1; end
   if l == 11 && (mem_eq p "yield_sleep" 11) != 0; return 1; end
   if l == 12 && (mem_eq p "fiber_result" 12) != 0; return 1; end
@@ -3411,7 +4414,7 @@ io __uf_classify_stmt (p, l)
   if (__uf_kw_starts p l "elif" 4) != 0 && (__uf_is_assign_after p l 4) == 0; return 3; end
   if (__uf_kw_starts p l "while" 5) != 0 && (__uf_is_assign_after p l 5) == 0; return 5; end
   if (__uf_kw_starts p l "for" 3) != 0 && (__uf_is_assign_after p l 3) == 0; return 6; end
-  if ((__uf_kw_starts p l "for_lines" 9) != 0 || (__uf_kw_starts p l "for_split" 9) != 0 || (__uf_kw_starts p l "for_runs" 8) != 0 || (__uf_kw_starts p l "match" 5) != 0)
+  if ((__uf_kw_starts p l "for_lines" 9) != 0 || (__uf_kw_starts p l "for_split" 9) != 0 || (__uf_kw_starts p l "for_runs" 8) != 0 || (__uf_kw_starts p l "match" 5) != 0 || (__uf_kw_starts p l "pmatch" 6) != 0)
     return 7
   end
   return 0
@@ -4320,6 +5323,38 @@ io __u_compile_raw (src_p, src_l, err_buf)
   c.cf_cnt_depth = vec_new 32
   c.had_err = 0
   c.err_buf = err_buf
+  c.fn_hdr_off = vec_new 32
+  c.fn_hdr_len = vec_new 32
+  c.fn_hdr_line = vec_new 32
+  c.fn_param_off = vec_new 32
+  c.fn_param_kind = vec_new 64
+  c.fn_ret_kind = vec_new 32
+  c.cur_fn_ret_kind = 0
+  c.field_kind = map_new
+  c.proto_map = map_new
+  c.proto_names = bytes_new 64
+  c.proto_name_off = vec_new 8
+  c.proto_name_len = vec_new 8
+  c.proto_var_off = vec_new 8
+  c.proto_var_cnt = vec_new 8
+  c.proto_hash = vec_new 8
+  c.proto_count = 0
+  c.pvar_map = map_new
+  c.pvar_names = bytes_new 128
+  c.pvar_name_off = vec_new 16
+  c.pvar_name_len = vec_new 16
+  c.pvar_arity = vec_new 16
+  c.pvar_has_ret = vec_new 16
+  c.pvar_f0_kind = vec_new 16
+  c.pvar_f1_kind = vec_new 16
+  c.pvar_ret_kind = vec_new 16
+  c.pvar_sig = bytes_new 256
+  c.pvar_sig_off = vec_new 16
+  c.pvar_sig_len = vec_new 16
+  c.pvar_count = 0
+  c.pm_pid = vec_new 8
+  c.pm_wild = vec_new 8
+  c.pm_seen = vec_new 8
 
   if src_p == 0 || src_l <= 0
     c.cur_line = 1
@@ -4327,11 +5362,14 @@ io __u_compile_raw (src_p, src_l, err_buf)
     return c
   end
 
-  # Pass 1: Collect `const`, `struct`, `reg`, `tx`, `test`, and `fn`/`io` headers + arities; skip `use`/`state`/`inv`/`enum`/`table`/`rel`.
+  # Pass 1: Collect `protocol`, `const`, `struct`, `reg`, `tx`, `test`, and `fn`/`io` headers + arities; skip `use`/`state`/`inv`/`enum`/`table`/`rel`.
   c.intern_strs = 0
   ln = 0
   in_struct = -1
   s_fields = 0
+  in_proto = -1
+  proto_v_start = 0
+  proto_v_cnt = 0
   in_const = 0
   const_start_off = 0
   in_skip = 0
@@ -4361,6 +5399,24 @@ io __u_compile_raw (src_p, src_l, err_buf)
       end
       continue
     end
+    if in_proto >= 0
+      if (__u_tok_eq c 0 "end" 3) != 0
+        __u_proto_finish c in_proto proto_v_start proto_v_cnt
+        in_proto = -1
+        proto_v_cnt = 0
+        continue
+      end
+      if (__u_is_top_decl c) != 0
+        __u_proto_finish c in_proto proto_v_start proto_v_cnt
+        in_proto = -1
+        proto_v_cnt = 0
+      else
+        __u_parse_proto_variant c in_proto proto_v_cnt
+        if c.had_err != 0; return c; end
+        proto_v_cnt += 1
+        continue
+      end
+    end
     if in_struct >= 0
       if (__u_tok_eq c 0 "end" 3) != 0
         ssv:vec = c.struct_size
@@ -4381,10 +5437,47 @@ io __u_compile_raw (src_p, src_l, err_buf)
           bytes_push_u8 fk_buf ':'
           bytes_push fk_buf (__u_tok_ptr c 0) (__u_tok_len c 0)
           map_set_i64 c.field_map (bytes_ptr fk_buf) (bytes_len fk_buf) (s_fields << 3)
+          if c.tcnt >= 6 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0 && ((__u_tok_eq c 2 "ActorRef" 8) != 0 || (__u_tok_eq c 2 "Ref" 3) != 0) && (__u_tok_kind c 3) == 5 && (__u_tok_eq c 3 "<" 1) != 0 && (__u_tok_kind c 4) == 1 && (__u_tok_kind c 5) == 5 && (__u_tok_eq c 5 ">" 1) != 0
+            fpid = map_get_i64 c.proto_map (__u_tok_ptr c 4) (__u_tok_len c 4) -1
+            if fpid >= 0
+              map_set_i64 c.field_kind (bytes_ptr fk_buf) (bytes_len fk_buf) (1000000 + fpid)
+            end
+          end
           s_fields += 1
         end
         continue
       end
+    end
+    if (__u_tok_eq c 0 "protocol" 8) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
+      if c.tcnt != 2
+        __u_err c "protocol header expects: protocol <Name>" 40
+        return c
+      end
+      pnp = __u_tok_ptr c 1
+      pnl = __u_tok_len c 1
+      if (map_has c.proto_map pnp pnl) != 0
+        __u_err c "duplicate protocol definition" 29
+        return c
+      end
+      pid = c.proto_count
+      map_set_i64 c.proto_map pnp pnl pid
+      pnb:bytes = c.proto_names
+      pno:vec = c.proto_name_off
+      pnlv:vec = c.proto_name_len
+      pvo:vec = c.proto_var_off
+      pvc:vec = c.proto_var_cnt
+      phv:vec = c.proto_hash
+      vec_push pno (bytes_len pnb)
+      bytes_push pnb pnp pnl
+      vec_push pnlv pnl
+      vec_push pvo c.pvar_count
+      vec_push pvc 0
+      vec_push phv 0
+      c.proto_count = pid + 1
+      in_proto = pid
+      proto_v_start = c.pvar_count
+      proto_v_cnt = 0
+      continue
     end
     if (__u_tok_eq c 0 "use" 3) != 0
       continue
@@ -4411,6 +5504,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
         fepc:vec = c.fn_end_pc
         fa:vec = c.fn_arity
         floc:vec = c.fn_locals
+        fho:vec = c.fn_hdr_off
+        fhl:vec = c.fn_hdr_len
+        fhln:vec = c.fn_hdr_line
+        fpo:vec = c.fn_param_off
+        frk:vec = c.fn_ret_kind
         vec_push fo (bytes_len fb)
         bytes_push fb fnp fnl
         vec_push fl fnl
@@ -4418,6 +5516,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
         vec_push fepc 0
         vec_push fa tx_ar
         vec_push floc 0
+        vec_push fho (lp - src_p)
+        vec_push fhl ll
+        vec_push fhln ln
+        vec_push fpo 0
+        vec_push frk 0
         c.fn_count = fid + 1
       end
       continue
@@ -4437,6 +5540,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
       fepc:vec = c.fn_end_pc
       fa:vec = c.fn_arity
       floc:vec = c.fn_locals
+      fho:vec = c.fn_hdr_off
+      fhl:vec = c.fn_hdr_len
+      fhln:vec = c.fn_hdr_line
+      fpo:vec = c.fn_param_off
+      frk:vec = c.fn_ret_kind
       vec_push fo (bytes_len fb)
       bytes_push fb "__test__"
       bytes_push fb tnp tnl
@@ -4445,6 +5553,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_push fepc 0
       vec_push fa 0
       vec_push floc 0
+      vec_push fho 0
+      vec_push fhl 0
+      vec_push fhln ln
+      vec_push fpo 0
+      vec_push frk 0
       c.fn_count = fid + 1
       tfids:vec = c.test_fids
       tnb:bytes = c.test_names
@@ -4641,6 +5754,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
       fepc:vec = c.fn_end_pc
       fa:vec = c.fn_arity
       floc:vec = c.fn_locals
+      fho:vec = c.fn_hdr_off
+      fhl:vec = c.fn_hdr_len
+      fhln:vec = c.fn_hdr_line
+      fpo:vec = c.fn_param_off
+      frk:vec = c.fn_ret_kind
       vec_push fo (bytes_len fb)
       bytes_push fb fnp fnl
       vec_push fl fnl
@@ -4648,8 +5766,18 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_push fepc 0
       vec_push fa arity
       vec_push floc arity
+      vec_push fho (lp - src_p)
+      vec_push fhl ll
+      vec_push fhln ln
+      vec_push fpo 0
+      vec_push frk 0
       c.fn_count = fid + 1
     end
+  end
+  if in_proto >= 0
+    __u_proto_finish c in_proto proto_v_start proto_v_cnt
+    in_proto = -1
+    proto_v_cnt = 0
   end
   if in_struct >= 0
     ssv:vec = c.struct_size
@@ -4658,11 +5786,37 @@ io __u_compile_raw (src_p, src_l, err_buf)
     s_fields = 0
   end
 
+  # Pass 1b: Resolve protocol variant field/return kinds and function parameter/return kinds (handles forward-referenced protocols!).
+  if c.pvar_count > 0
+    __u_resolve_pvar_kinds c
+    if c.had_err != 0; return c; end
+  end
+  fho_1b:vec = c.fn_hdr_off
+  fhl_1b:vec = c.fn_hdr_len
+  fhln_1b:vec = c.fn_hdr_line
+  fpo_1b:vec = c.fn_param_off
+  fpk_1b:vec = c.fn_param_kind
+  _lim_f1b = c.fn_count
+  for f1b in 0.._lim_f1b
+    hl1b = fhl_1b[f1b]
+    if hl1b > 0
+      c.cur_line = fhln_1b[f1b]
+      c.intern_strs = 0
+      __u_tokenize c (src_p + fho_1b[f1b]) hl1b
+      if c.had_err != 0; return c; end
+      __u_parse_fn_sig c f1b
+      if c.had_err != 0; return c; end
+    else
+      fpo_1b[f1b] = vec_len fpk_1b
+    end
+  end
+
   # Pass 2: Compile every function and `test` body into 3-address register bytecode.
   cur_fn = -1
   cur_test_idx = 0
   ln = 0
   in_struct = 0
+  in_proto = 0
   in_const = 0
   in_skip = 0
   cv:vec = c.code
@@ -4699,6 +5853,17 @@ io __u_compile_raw (src_p, src_l, err_buf)
       end
       continue
     end
+    if in_proto != 0
+      if (__u_tok_eq c 0 "end" 3) != 0
+        in_proto = 0
+        continue
+      end
+      if (__u_is_top_decl c) != 0
+        in_proto = 0
+      else
+        continue
+      end
+    end
     if in_struct != 0
       if (__u_tok_eq c 0 "end" 3) != 0
         in_struct = 0
@@ -4710,13 +5875,16 @@ io __u_compile_raw (src_p, src_l, err_buf)
         continue
       end
     end
-    # Skip top-level use / state / reg / inv / tx / enum / table / rel / const / struct declarations
+    # Skip top-level use / state / reg / inv / tx / enum / table / rel / const / struct / protocol declarations
     is_top_skip = 0
     if (__u_tok_eq c 0 "use" 3) != 0; is_top_skip = 1; end
     if ((__u_tok_eq c 0 "state" 5) != 0 || (__u_tok_eq c 0 "reg" 3) != 0 || (__u_tok_eq c 0 "inv" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; is_top_skip = 1; end
     if ((__u_tok_eq c 0 "enum" 4) != 0 || (__u_tok_eq c 0 "table" 5) != 0 || (__u_tok_eq c 0 "rel" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; is_top_skip = 5; end
     if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; is_top_skip = 2; end
     if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; is_top_skip = 1; end
+    if (__u_tok_eq c 0 "protocol" 8) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
+      is_top_skip = 4
+    end
     if (__u_tok_eq c 0 "struct" 6) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
       if c.tcnt >= 4 && (__u_tok_kind c 2) == 3
         is_top_skip = 1
@@ -4744,6 +5912,8 @@ io __u_compile_raw (src_p, src_l, err_buf)
         if closed_c == 0; in_const = 1; end
       elif is_top_skip == 3
         in_struct = 1
+      elif is_top_skip == 4
+        in_proto = 1
       elif is_top_skip == 5
         in_skip = 1
       end
@@ -4765,6 +5935,10 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear cfl
       vec_clear cfv
       vec_clear cfa
+      vec_clear c.pm_pid
+      vec_clear c.pm_wild
+      vec_clear c.pm_seen
+      c.cur_fn_ret_kind = 0
       c.next_slot = 0
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = vec_len cv
@@ -4793,6 +5967,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear cfl
       vec_clear cfv
       vec_clear cfa
+      vec_clear c.pm_pid
+      vec_clear c.pm_wild
+      vec_clear c.pm_seen
+      frk_p2:vec = c.fn_ret_kind
+      c.cur_fn_ret_kind = frk_p2[cur_fn]
       ar = __u_parse_fn_hdr c 1
       if c.had_err != 0; return c; end
       c.next_slot = ar
@@ -5968,6 +7147,72 @@ io __u_opt_dce (u:UltraEnv, is_test)
 io ultra_opt_dce (u:UltraEnv, is_test)
   return __u_opt_dce u is_test
 
+# Check live hot-swap protocol schema compatibility:
+# Additive new variants at the end of a protocol (and brand-new protocols) are ALLOWED;
+# removing a protocol, removing a variant, or changing an existing variant's name/arity/signature is REJECTED!
+io __u_check_proto_compat (u:UltraEnv, c:__UComp)
+  if u.epoch == 0 || u.proto_count == 0
+    return 1
+  end
+  opn:bytes = u.proto_names
+  opo:vec = u.proto_name_off
+  opl:vec = u.proto_name_len
+  opvo:vec = u.proto_var_off
+  opvc:vec = u.proto_var_cnt
+  ovsig:bytes = u.pvar_sig
+  ovso:vec = u.pvar_sig_off
+  ovsl:vec = u.pvar_sig_len
+  npvo:vec = c.proto_var_off
+  npvc:vec = c.proto_var_cnt
+  nvsig:bytes = c.pvar_sig
+  nvso:vec = c.pvar_sig_off
+  nvsl:vec = c.pvar_sig_len
+  op_base = bytes_ptr opn
+  os_base = bytes_ptr ovsig
+  ns_base = bytes_ptr nvsig
+  _lim_op = u.proto_count
+  for p in 0.._lim_op
+    pp = op_base + opo[p]
+    pl = opl[p]
+    npid = map_get_i64 c.proto_map pp pl -1
+    if npid < 0
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "protocol swap incompatible: protocol '"
+      bytes_push eb pp pl
+      bytes_push eb "' removed"
+      return 0
+    end
+    ocnt = opvc[p]
+    ncnt = npvc[npid]
+    if ncnt < ocnt
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "protocol swap incompatible: protocol '"
+      bytes_push eb pp pl
+      bytes_push eb "' removed variants"
+      return 0
+    end
+    ooff = opvo[p]
+    noff = npvo[npid]
+    for t in 0..ocnt
+      ovid = ooff + t
+      nvid = noff + t
+      ol = ovsl[ovid]
+      nl = nvsl[nvid]
+      if ol != nl || (mem_eq (os_base + ovso[ovid]) (ns_base + nvso[nvid]) ol) == 0
+        eb:bytes = u.err_buf
+        bytes_clear eb
+        bytes_push eb "protocol swap incompatible: protocol '"
+        bytes_push eb pp pl
+        bytes_push eb "' modified variant #"
+        bytes_push_i64 eb t
+        return 0
+      end
+    end
+  end
+  return 1
+
 # Install a validated `__UComp` into `u` (optionally snapshotting previous epoch for rollback).
 io __u_activate (u:UltraEnv, c:__UComp, save_prev)
   if save_prev != 0 && u.epoch > 0
@@ -5997,6 +7242,18 @@ io __u_activate (u:UltraEnv, c:__UComp, save_prev)
     u.prev_canon_src = u.canon_src
     u.prev_raw_src = u.raw_src
     u.prev_hash_hex = u.hash_hex
+    u.prev_proto_map = u.proto_map
+    u.prev_proto_names = u.proto_names
+    u.prev_proto_name_off = u.proto_name_off
+    u.prev_proto_name_len = u.proto_name_len
+    u.prev_proto_var_off = u.proto_var_off
+    u.prev_proto_var_cnt = u.proto_var_cnt
+    u.prev_proto_hash = u.proto_hash
+    u.prev_proto_count = u.proto_count
+    u.prev_pvar_sig = u.pvar_sig
+    u.prev_pvar_sig_off = u.pvar_sig_off
+    u.prev_pvar_sig_len = u.pvar_sig_len
+    u.prev_pvar_count = u.pvar_count
     u.has_prev = 1
   end
   u.code = c.code
@@ -6022,6 +7279,18 @@ io __u_activate (u:UltraEnv, c:__UComp, save_prev)
   u.test_name_off = c.test_name_off
   u.test_name_len = c.test_name_len
   u.test_count = c.test_count
+  u.proto_map = c.proto_map
+  u.proto_names = c.proto_names
+  u.proto_name_off = c.proto_name_off
+  u.proto_name_len = c.proto_name_len
+  u.proto_var_off = c.proto_var_off
+  u.proto_var_cnt = c.proto_var_cnt
+  u.proto_hash = c.proto_hash
+  u.proto_count = c.proto_count
+  u.pvar_sig = c.pvar_sig
+  u.pvar_sig_off = c.pvar_sig_off
+  u.pvar_sig_len = c.pvar_sig_len
+  u.pvar_count = c.pvar_count
   # Preserve existing live register values across swap; initialize any newly added registers!
   rn:bytes = c.reg_names
   rno:vec = c.reg_name_off
@@ -6069,6 +7338,9 @@ io ultra_swap (u:UltraEnv, src_p, src_l)
   if c.had_err != 0
     return 0
   end
+  if (__u_check_proto_compat u c) == 0
+    return 0
+  end
   ok = __u_activate u c 1
   if ok != 0
     rs = bytes_new (if src_l > 0 then src_l else 16 end)
@@ -6109,6 +7381,18 @@ io ultra_rollback (u:UltraEnv)
   u.canon_src = u.prev_canon_src
   u.raw_src = u.prev_raw_src
   u.hash_hex = u.prev_hash_hex
+  u.proto_map = u.prev_proto_map
+  u.proto_names = u.prev_proto_names
+  u.proto_name_off = u.prev_proto_name_off
+  u.proto_name_len = u.prev_proto_name_len
+  u.proto_var_off = u.prev_proto_var_off
+  u.proto_var_cnt = u.prev_proto_var_cnt
+  u.proto_hash = u.prev_proto_hash
+  u.proto_count = u.prev_proto_count
+  u.pvar_sig = u.prev_pvar_sig
+  u.pvar_sig_off = u.prev_pvar_sig_off
+  u.pvar_sig_len = u.prev_pvar_sig_len
+  u.pvar_count = u.prev_pvar_count
   u.has_prev = 0
   u.epoch = u.epoch + 1
   return 1
@@ -6335,4 +7619,188 @@ io ultra_write_native_exe (exe:bytes, out_p, out_l)
     end
   end
   return 1
+
+# ---- Typed Actor Protocol Tests (`protocol` + `ActorRef<P>`/`Ref<P>` + `psend`/`pcall` + `pmatch` + `ultra_swap`) ----
+
+io __u_err_has (u:UltraEnv, sub_p, sub_l)
+  ep = ultra_err_ptr u
+  el = ultra_err_len u
+  if el < sub_l; return 0; end
+  if (mem_find ep el sub_p sub_l) >= 0; return 1; end
+  return 0
+end
+
+test protocol_typed_send_call_pmatch_ok
+  src = bytes_new 1024
+  bytes_push src "protocol BankMsg\n"
+  bytes_push src "  Deposit acct:i64 amt:i64\n"
+  bytes_push src "  Withdraw acct:i64 amt:i64 -> i64\n"
+  bytes_push src "  Close\n"
+  bytes_push src "end\n"
+  bytes_push src "io asys_send (s, t, tag, a0, a1) -> i64\n"
+  bytes_push src "  return t * 10000 + tag * 1000 + a0 * 10 + a1\n"
+  bytes_push src "end\n"
+  bytes_push src "io asys_call (s, f, t, tag, a0, a1) -> i64\n"
+  bytes_push src "  return f * 100000 + t * 10000 + tag * 1000 + a0 * 10 + a1\n"
+  bytes_push src "end\n"
+  bytes_push src "io make_bank (pid) -> Ref<BankMsg>\n"
+  bytes_push src "  return actor_ref BankMsg pid\n"
+  bytes_push src "end\n"
+  bytes_push src "io dep_helper (b:ActorRef<BankMsg>, a, amt) -> i64\n"
+  bytes_push src "  return psend 0 b BankMsg.Deposit a amt\n"
+  bytes_push src "end\n"
+  bytes_push src "io run () -> i64\n"
+  bytes_push src "  b:ActorRef<BankMsg> = make_bank 2\n"
+  bytes_push src "  r1 = dep_helper b 3 4\n"
+  bytes_push src "  r2 = pcall 0 1 b BankMsg.Withdraw 5 6\n"
+  bytes_push src "  r3 = psend 0 b BankMsg.Close\n"
+  bytes_push src "  pid = actor_id b\n"
+  bytes_push src "  s = 0\n"
+  bytes_push src "  pmatch BankMsg.Withdraw BankMsg\n"
+  bytes_push src "    Deposit => s = 1\n"
+  bytes_push src "    Withdraw =>\n"
+  bytes_push src "      s = 20\n"
+  bytes_push src "    Close => s = 3\n"
+  bytes_push src "  end\n"
+  bytes_push src "  w = 0\n"
+  bytes_push src "  pmatch BankMsg.Close BankMsg\n"
+  bytes_push src "    Deposit | Withdraw => w = 1\n"
+  bytes_push src "    _ => w = 7\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return r1 + r2 + r3 + pid + s + w + BankMsg.Deposit + BankMsg.Withdraw + BankMsg.Close\n"
+  bytes_push src "end\n"
+  u:UltraEnv = ultra_new
+  ok = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq ok 1
+  assert_eq (ultra_proto_count u) 1
+  h1 = ultra_proto_hash u 0
+  assert_ne h1 0
+  # Deterministic schema hash across independent compilations
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr src) (bytes_len src)) 1
+  assert_eq (ultra_proto_hash u2 0) h1
+  # Verify live execution: r1=20034, r2=121056, r3=22000, pid=2, s=20, w=7, tags=0+1+2=3 => 163122
+  res = ultra_call0 u "run" 3
+  assert_eq res 163122
+end
+
+test protocol_negative_type_and_exhaustiveness
+  # 1. Wrong protocol on psend
+  s1 = bytes_new 256
+  bytes_push s1 "protocol BankMsg\n  Deposit a:i64 b:i64\nend\nprotocol AuthMsg\n  Login u:i64\nend\n"
+  bytes_push s1 "io asys_send (s, t, tag, a0, a1)\n  return 0\nend\n"
+  bytes_push s1 "io f ()\n  a = actor_ref AuthMsg 1\n  return psend 0 a BankMsg.Deposit 1 2\nend\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_ptr s1) (bytes_len s1)) 0
+  assert_eq (__u_err_has u1 "ActorRef<BankMsg>, got ActorRef<AuthMsg>" 40) 1
+
+  # 2. Raw i64 on psend
+  s2 = bytes_new 256
+  bytes_push s2 "protocol BankMsg\n  Deposit a:i64 b:i64\nend\n"
+  bytes_push s2 "io asys_send (s, t, tag, a0, a1)\n  return 0\nend\n"
+  bytes_push s2 "io f ()\n  pid = 7\n  return psend 0 pid BankMsg.Deposit 1 2\nend\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr s2) (bytes_len s2)) 0
+  assert_eq (__u_err_has u2 "got i64" 7) 1
+
+  # 3. Wrong arity on psend
+  s3 = bytes_new 256
+  bytes_push s3 "protocol BankMsg\n  Deposit a:i64 b:i64\nend\n"
+  bytes_push s3 "io asys_send (s, t, tag, a0, a1)\n  return 0\nend\n"
+  bytes_push s3 "io f ()\n  b = actor_ref BankMsg 1\n  return psend 0 b BankMsg.Deposit 1\nend\n"
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 (bytes_ptr s3) (bytes_len s3)) 0
+  assert_eq (__u_err_has u3 "expected 2, got 1" 17) 1
+
+  # 4. pcall on non-reply variant
+  s4 = bytes_new 256
+  bytes_push s4 "protocol BankMsg\n  Deposit a:i64 b:i64\nend\n"
+  bytes_push s4 "io asys_call (s, f, t, tag, a0, a1)\n  return 0\nend\n"
+  bytes_push s4 "io f ()\n  b = actor_ref BankMsg 1\n  return pcall 0 2 b BankMsg.Deposit 1 2\nend\n"
+  u4:UltraEnv = ultra_new
+  assert_eq (ultra_compile u4 (bytes_ptr s4) (bytes_len s4)) 0
+  assert_eq (__u_err_has u4 "has no reply type" 17) 1
+
+  # 5. Non-exhaustive pmatch naming exact missing variant
+  s5 = bytes_new 256
+  bytes_push s5 "protocol BankMsg\n  Deposit a:i64 b:i64\n  Withdraw a:i64 b:i64 -> i64\n  Close\nend\n"
+  bytes_push s5 "io f (t)\n  pmatch t BankMsg\n    Deposit => x = 1\n    Close => x = 2\n  end\n  return 0\nend\n"
+  u5:UltraEnv = ultra_new
+  assert_eq (ultra_compile u5 (bytes_ptr s5) (bytes_len s5)) 0
+  assert_eq (__u_err_has u5 "missing Withdraw" 16) 1
+
+  # 6. Duplicate arm in pmatch
+  s6 = bytes_new 256
+  bytes_push s6 "protocol BankMsg\n  Deposit a:i64 b:i64\n  Close\nend\n"
+  bytes_push s6 "io f (t)\n  pmatch t BankMsg\n    Deposit => x = 1\n    Deposit => x = 2\n    Close => x = 3\n  end\n  return 0\nend\n"
+  u6:UltraEnv = ultra_new
+  assert_eq (ultra_compile u6 (bytes_ptr s6) (bytes_len s6)) 0
+  assert_eq (__u_err_has u6 "duplicate arm" 13) 1
+
+  # 7. Unknown variant in pmatch
+  s7 = bytes_new 256
+  bytes_push s7 "protocol BankMsg\n  Close\nend\n"
+  bytes_push s7 "io f (t)\n  pmatch t BankMsg\n    Closee => x = 1\n  end\n  return 0\nend\n"
+  u7:UltraEnv = ultra_new
+  assert_eq (ultra_compile u7 (bytes_ptr s7) (bytes_len s7)) 0
+  assert_eq (__u_err_has u7 "unknown variant 'Closee'" 24) 1
+
+  # 8. Raw i64 assigned to typed ActorRef<BankMsg>
+  s8 = bytes_new 256
+  bytes_push s8 "protocol BankMsg\n  Close\nend\n"
+  bytes_push s8 "io f ()\n  b:ActorRef<BankMsg> = 42\n  return actor_id b\nend\n"
+  u8:UltraEnv = ultra_new
+  assert_eq (ultra_compile u8 (bytes_ptr s8) (bytes_len s8)) 0
+  assert_eq (__u_err_has u8 "expected ActorRef<BankMsg>, got i64" 35) 1
+end
+
+test protocol_hotswap_compat
+  v1 = bytes_new 256
+  bytes_push v1 "protocol BankMsg\n  Deposit a:i64 b:i64\n  Close\nend\n"
+  bytes_push v1 "io ver ()\n  return BankMsg.Close\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr v1) (bytes_len v1)) 1
+  assert_eq (ultra_call0 u "ver" 3) 1
+  h_v1 = ultra_proto_hash u 0
+
+  # Additive new variant at end + brand-new protocol -> ALLOWED!
+  v2 = bytes_new 256
+  bytes_push v2 "protocol BankMsg\n  Deposit a:i64 b:i64\n  Close\n  Ping -> i64\nend\n"
+  bytes_push v2 "protocol AuditMsg\n  Log c:i64\nend\n"
+  bytes_push v2 "io ver ()\n  return BankMsg.Ping\nend\n"
+  assert_eq (ultra_swap u (bytes_ptr v2) (bytes_len v2)) 1
+  assert_eq (ultra_call0 u "ver" 3) 2
+  assert_eq (ultra_proto_count u) 2
+  assert_ne (ultra_proto_hash u 0) h_v1
+
+  # Removing a variant -> REJECTED!
+  v_rem = bytes_new 256
+  bytes_push v_rem "protocol BankMsg\n  Deposit a:i64 b:i64\n  Close\nend\n"
+  bytes_push v_rem "protocol AuditMsg\n  Log c:i64\nend\n"
+  bytes_push v_rem "io ver ()\n  return 0\nend\n"
+  assert_eq (ultra_swap u (bytes_ptr v_rem) (bytes_len v_rem)) 0
+  assert_eq (__u_err_has u "removed variants" 16) 1
+
+  # Changing arity / signature of an existing variant -> REJECTED!
+  v_mod = bytes_new 256
+  bytes_push v_mod "protocol BankMsg\n  Deposit a:i64\n  Close\n  Ping -> i64\nend\n"
+  bytes_push v_mod "protocol AuditMsg\n  Log c:i64\nend\n"
+  bytes_push v_mod "io ver ()\n  return 0\nend\n"
+  assert_eq (ultra_swap u (bytes_ptr v_mod) (bytes_len v_mod)) 0
+  assert_eq (__u_err_has u "modified variant" 16) 1
+
+  # Removing a protocol -> REJECTED!
+  v_drop = bytes_new 256
+  bytes_push v_drop "protocol BankMsg\n  Deposit a:i64 b:i64\n  Close\n  Ping -> i64\nend\n"
+  bytes_push v_drop "io ver ()\n  return 0\nend\n"
+  assert_eq (ultra_swap u (bytes_ptr v_drop) (bytes_len v_drop)) 0
+  assert_eq (__u_err_has u "removed" 7) 1
+
+  # Rollback restores v1 cleanly!
+  assert_eq (ultra_rollback u) 1
+  assert_eq (ultra_proto_count u) 1
+  assert_eq (ultra_proto_hash u 0) h_v1
+  assert_eq (ultra_call0 u "ver" 3) 1
+end
+
 

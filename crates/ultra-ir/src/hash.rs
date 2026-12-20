@@ -1,4 +1,4 @@
-use crate::{FnDef, IR_VERSION, Module, StateSchema, TxDef};
+use crate::{FnDef, IR_VERSION, Module, ProtocolDef, StateSchema, TxDef};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -72,6 +72,12 @@ impl TxDef {
     }
 }
 
+impl ProtocolDef {
+    pub fn content_hash(&self) -> ContentHash {
+        ContentHash::hash_bytes("protocol", &self.schema_hash.to_le_bytes())
+    }
+}
+
 impl Module {
     pub fn content_hash(&self) -> ContentHash {
         let mut canonical = String::new();
@@ -84,6 +90,13 @@ impl Module {
             canonical.push_str(&c.name);
             canonical.push('=');
             canonical.push_str(&format!("{:?}", c.values));
+        }
+        for p in &self.protocols {
+            canonical.push('|');
+            canonical.push_str("proto:");
+            canonical.push_str(&p.name);
+            canonical.push('=');
+            canonical.push_str(&format!("{:016x}", p.schema_hash));
         }
         for f in &self.fns {
             canonical.push('|');

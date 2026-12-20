@@ -367,6 +367,20 @@ fn check_and_infer_handle_expr(
             }
             Ok(HandleProv::MayBeHandle)
         }
+        IoExpr::ExtCall { name, .. }
+            if matches!(
+                name.as_str(),
+                "__actor_ref"
+                    | "__actor_id"
+                    | "__proto_cast"
+                    | "__proto_tag"
+                    | "__proto_send"
+                    | "__proto_call"
+                    | "__pmatch_check"
+            ) =>
+        {
+            Ok(HandleProv::ScalarNonHandle)
+        }
         IoExpr::Val(a) => Ok(prov_of_arg(a, env)),
         IoExpr::Bin { op, a, b } => {
             let pa = prov_of_arg(a, env);
