@@ -67,9 +67,14 @@ def main():
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),
                               ("test_launch_status.py", "launch"),
-                              ("test_distinct_module_paths.py", "distinct-paths")):
-            data, provenance = run(Path("fixtures") / script, label + "-" + stage,
-                                   ["--candidate", candidate, "--candidate-stage", stage])
+                              ("test_distinct_module_paths.py", "distinct-paths"),
+                              ("test_key_namespaces.py", "key-namespaces")):
+            extra = ["--candidate", candidate, "--candidate-stage", stage]
+            if script == "test_key_namespaces.py":
+                extra.extend(["--compiler", compiler, "--compiler-stage", "postbridge-S3"])
+            data, provenance = run(Path("fixtures") / script, label + "-" + stage, extra)
+            if script == "test_key_namespaces.py":
+                assert provenance["artifacts"]["compiler"]["sha256"] == loader["S3_sha256"]
             assert data["candidate_sha256"] == expected_sha and data["candidate_stage"] == stage
             assert provenance["artifacts"]["native_cli"]["sha256"] == expected_sha
             assert provenance["artifacts"]["native_cli"]["stage"] == stage
@@ -82,7 +87,7 @@ def main():
     assert harness.source_digest() == harness.provenance["sources_sha256"]
     summary = {"passed": True, "source_revision": harness.provenance["source_revision"],
                "sources_sha256": harness.provenance["sources_sha256"], "candidate_sha256": expected_sha,
-               "candidate_stages_tested_by_safety_suites": list(candidates), "suites": suites,
+               "candidate_stages_tested_by_safety_suites": list(candidates), "safety_suites_per_stage": 5, "suites": suites,
                "compiler_S2_equals_S3_and_capsule": True, "cli_S2_equals_S3": True,
                "compiler_source_graph": str(graph_path), "compiler_source_graph_sha256": sha256(graph_path),
                "compiler_pulled_source_capsule_sha256": loader["pulled_source_capsule_sha256"],

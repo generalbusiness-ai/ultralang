@@ -178,6 +178,33 @@ hardlink/symlink or absolute/relative aliases not unified by existing lexical
 normalization can be rejected or read independently, never silently omitted by
 a shared logical key. These compatibility limits remain cutover blockers.
 
+### Loader cache key domains
+
+Binding logical names to paths is not sufficient if another cache mixes those
+domains. The previous visited and module-ID maps stored both raw normalized paths
+and `lib:<module>` strings. A real relative filename such as `lib:sample.ultra`
+could collide with the logical key of `external/lib/sample.ultra.ultra`, omitting
+its model before the coverage guard. This is a key-namespace defect, **not** a
+physical-filesystem alias limitation. Both pre-fix S2 and S3 reproductions remain
+executable in `fixtures/test_key_namespaces.py`.
+
+Cache domains are now separate throughout all insertions and queries:
+
+- `visited_paths`: normalized resolved paths only, with DFS status values.
+- Context `module_ids_by_path`: normalized resolved paths only, including alias
+  binding lookups; there is no logical-key fallback or logical-key insertion.
+- `module_paths_by_logical_key`: logical keys only, binding to one path or error.
+- `resolution_roots_by_path` and `resolution_kinds_by_path`: resolved paths only.
+- Per-module alias, export, and private-name maps use identifier keys in separate
+  maps; they do not share storage with source paths or logical names.
+
+No filename prefix is reserved or filtered to simulate this separation. The
+regression spans multiple colliding names (including nested paths), both import
+orders, relative/absolute entry paths, selected roots, normal aliases, cycles,
+and direct path-to-module-ID introspection. Distinct successfully read sources
+must retain distinct IDs even when a path equals another source's logical key.
+The full-source coverage guard and all unsupported-model limits remain intact.
+
 ### Resolved-unit metadata and omitted-source diagnostics
 
 `UltracLoader.units` records each first successfully read unit after the resolved
@@ -324,7 +351,7 @@ No missing feature is approved for removal by authorizing this first slice.
 `tests/native_cli/test_review_regressions.py` is the final stage-lineage gate. It
 source-builds the declared CLI S1/S2/S3 chain and compiler S1/S2/S3/capsule chain,
 then runs every source-preservation, imported-model, conflicting-module-path,
-and launch-status regression on the actual **S2 and S3** CLI bytes. Resolver
+launch-status, and key-namespace regression on the actual **S2 and S3** CLI bytes. Resolver
 probes use the actual S3 CLI/compiler. Each result and provenance names the tested
 stage and digest, with executable cross-checks against its producer proof.
 Copying those already-proved bytes into a child sandbox is an explicit test input,
