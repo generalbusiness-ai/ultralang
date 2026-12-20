@@ -175,6 +175,12 @@ support: adapter availability/ABI/architecture checks fail closed, and Linux ins
 or default workflow support is not accepted until its real proof passes. Fake-backend
 contract tests establish only orchestration/API behavior, never Linux enforcement.
 
+The three-value candidate host enum does not interpose on stable legacy release-helper
+callers. Without an explicit host descriptor, the helper retains its existing platform
+detection and native flag sets; explicit non-bootstrap Windows ZIP and macOS x86-64 TAR
+packaging remains supported as before. Those reference-packaging behaviors do not imply
+candidate isolation support on Windows or macOS x86-64, which remains explicitly unsupported.
+
 ### Candidate Archive Contract and Installation
 
 The candidate is `ultrac`-only. `build`, `run`, and `test` require `--native` to avoid the

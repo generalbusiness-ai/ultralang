@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 import bootstrap as boot
@@ -265,6 +266,80 @@ class BootstrapContracts(unittest.TestCase):
             self.assertEqual(host.build_flags, ("--native", "--target", host.value))
             self.assertEqual(host.native_flags, ("--os", os_name, "--arch", arch))
             self.assertIn(host.compiler_filename, {target.filename for target in target_formats.EXPECTED_TARGETS})
+
+    def test_release_helper_default_host_detection_is_not_candidate_host_selection(self):
+        helpers = boot.release_helpers()
+        cases = (
+            ("Darwin", "arm64", "aarch64-apple-darwin", ["--os", "macos", "--arch", "arm64"]),
+            ("Darwin", "x86_64", "x86_64-apple-darwin", None),
+            ("Windows", "AMD64", "x86_64-pc-windows-msvc", None),
+            ("Linux", "aarch64", "aarch64-unknown-linux-gnu", ["--os", "linux", "--arch", "arm64"]),
+            ("Linux", "x86_64", "x86_64-unknown-linux-gnu", ["--os", "linux", "--arch", "x86_64"]),
+        )
+        for system, machine, triple, flags in cases:
+            with self.subTest(system=system, machine=machine):
+                with patch.object(helpers.platform, "system", return_value=system), patch.object(helpers.platform, "machine", return_value=machine):
+                    self.assertEqual(helpers.detect_host_target(), triple)
+                    self.assertEqual(helpers.host_native_ultrac_flags(), flags)
+                    if flags is None:
+                        with self.assertRaisesRegex(RuntimeError, "unsupported"):
+                            boot.NativeHost.detect()
+
+    def test_release_helper_default_bootstrap_keeps_three_previous_host_flag_sets(self):
+        helpers = boot.release_helpers()
+        source = self.root / "ultrac source"
+        source.mkdir()
+        seed = self.root / "seed"
+        seed.write_bytes(b"old seed")
+        for system, machine, os_name, arch, artifact_name in (
+                ("Darwin", "arm64", "macos", "arm64", "ultrac-macos-arm64"),
+                ("Linux", "aarch64", "linux", "arm64", "ultrac-linux-arm64"),
+                ("Linux", "x86_64", "linux", "x86_64", "ultrac-linux-x86_64")):
+            calls = []
+
+            def runner(argv, **kwargs):
+                calls.append(argv)
+                Path(argv[argv.index("-o") + 1]).write_bytes(b"same current compiler")
+                return subprocess.CompletedProcess(argv, 0, b"", b""), 0.0
+
+            with patch.object(helpers.platform, "system", return_value=system), patch.object(helpers.platform, "machine", return_value=machine):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    compiler, _, _ = helpers.bootstrap_and_verify_cross_seeds(
+                        ultra_bin=None, ultrac_seed_bin=seed, ultrac_dir=source, std_dir=self.root,
+                        out_dir=self.root / artifact_name, include_wasm=False, runner=runner)
+            self.assertEqual(compiler.name, artifact_name)
+            for argv in calls[:2]:
+                self.assertEqual(argv[1:7], ["build", "--native", "--os", os_name, "--arch", arch])
+
+    def test_legacy_windows_and_mac_x86_packaging_callers_remain_supported(self):
+        helpers = boot.release_helpers()
+        libraries = self.root / "libraries"
+        libraries.mkdir()
+        (libraries / "lib.ultra").write_text("# unit library")
+        binary = self.root / "reference facade binary"
+        binary.write_bytes(b"unit archive payload, NEVER EXECUTED")
+        for system, machine, triple in (("Windows", "AMD64", "x86_64-pc-windows-msvc"),
+                                        ("Darwin", "x86_64", "x86_64-apple-darwin")):
+            out = self.root / triple
+            with patch.object(helpers.platform, "system", return_value=system), patch.object(helpers.platform, "machine", return_value=machine):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    # No candidate factory/NativeHost descriptor is passed. Existing
+                    # explicit no-bootstrap release packaging remains the same API.
+                    status = helpers.main(["--version", "unit", "--target", triple, "--ultra-bin", str(binary),
+                        "--lib-dir", str(libraries), "--out-dir", str(out), "--no-bootstrap-seeds"])
+            self.assertEqual(status, 0)
+            archive = out / helpers.canonical_archive_filename(triple)
+            if system == "Windows":
+                with zipfile.ZipFile(archive) as packaged:
+                    names = packaged.namelist()
+                self.assertTrue(any(name.endswith("/bin/ultra.exe") for name in names))
+            else:
+                with tarfile.open(archive) as packaged:
+                    names = packaged.getnames()
+                self.assertTrue(any(name.endswith("/bin/ultra") for name in names))
+            manifest = json.loads((out / "manifest.json").read_text())
+            self.assertFalse(manifest["s2_eq_s3_proof"]["verified"])
+            self.assertEqual(manifest["target"], triple)
 
     def test_one_fake_backend_owns_writer_execute_probe_and_shared_result_boundary(self):
         events = []
