@@ -1,0 +1,303 @@
+# Experimental macOS ARM64 user CLI. Public contract: tests/native_cli/contract.json.
+# Command tags: 1=check, 2=build, 3=run. No C emitter or external compiler path.
+use compiler/loader
+use compiler/arm64
+use std/checker
+
+struct NativeCliCommand
+  kind: i64
+  source_path: i64
+  output_path: i64
+  lib_dir: i64
+  argv_start: i64
+end
+
+io native_cli_usage ()
+  io_write 1 "ultra-native — experimental native UltraLang CLI (macos-arm64)\n\nusage: ultra-native <subcommand> [args...]\n\n  spec                              Print experimental command contract\n  check <path> [--lib-dir <dir>]     Compiler + bounded checker; NOT Rust JIT verification\n  build <path> [-o <out>] [--lib-dir <dir>]\n  run <path> [--lib-dir <dir>] [-- args...]\n\nNative macos-arm64 only; no C fallback, live runtime, or production CLI parity.\n"
+  return 0
+end
+
+io native_cli_spec ()
+  io_write 1 "# Experimental native UltraLang command contract (RFD0013)\nInput: .ultra file or directory; shared compiler/loader module discovery.\nBuild: direct macos-arm64 native emission, never an external compiler or linker.\nRun: zero-argument main only; native return value is exit status, not JSON.\nArguments after -- are literal program arguments.\nCheck: shared compiler acceptance + bounded std/checker, explicit exhaustive flag.\nNo claim of Rust typechecker/JIT-verifier parity or exhaustive proof when bounded.\nUnsupported: live PID/socket control, --against, --from, tests, fn JSON, alternate entry, REPL, bench.\nThis is NOT the production ultra replacement or the complete language specification.\n"
+  return 0
+end
+
+io native_cli_usage_error (message_p, message_l)
+  io_write 2 "ultra-native: "
+  io_write 2 message_p message_l
+  io_write 2 "\n"
+  exit 2
+end
+
+io native_cli_operation_error (message_p, message_l)
+  io_write 2 "ultra-native: "
+  io_write 2 message_p message_l
+  io_write 2 "\n"
+  exit 1
+end
+
+io native_cli_arg_is (index, literal_p, literal_l)
+  return str_eq (arg_ptr index) (arg_len index) literal_p literal_l
+end
+
+# Parse everything before loading files or creating output. Unknown flags never become paths.
+io native_cli_parse (kind)
+  cmd = alloc NativeCliCommand
+  cmd.kind = kind
+  cmd.source_path = bytes_new 64
+  cmd.output_path = bytes_new 64
+  cmd.lib_dir = bytes_new 64
+  cmd.argv_start = arg_count
+  source:bytes = cmd.source_path
+  output:bytes = cmd.output_path
+  libraries:bytes = cmd.lib_dir
+  i = 1
+  while i < (arg_count)
+    ap = arg_ptr i
+    al = arg_len i
+    if (native_cli_arg_is i "--" 2) != 0
+      if kind != 3
+        native_cli_usage_error "-- is only supported by run" 27
+      end
+      cmd.argv_start = i + 1
+      break
+    end
+    if (native_cli_arg_is i "-o" 2) != 0 || (native_cli_arg_is i "--lib-dir" 9) != 0
+      is_output = native_cli_arg_is i "-o" 2
+      if is_output != 0 && kind != 2
+        native_cli_usage_error "-o is only supported by build" 29
+      end
+      if i + 1 >= (arg_count)
+        native_cli_usage_error "option requires a value" 23
+      end
+      vp = arg_ptr (i + 1)
+      vl = arg_len (i + 1)
+      if vl == 0 || (ptr_read_u8 vp 0) == '-'
+        native_cli_usage_error "option requires a nonempty value not starting with -" 52
+      end
+      destination:bytes = if is_output != 0 then output else libraries end
+      if (bytes_len destination) != 0
+        native_cli_usage_error "duplicate option" 16
+      end
+      bytes_push destination vp vl
+      i += 2
+      continue
+    end
+    if al == 0
+      native_cli_usage_error "empty source path" 17
+    end
+    if (ptr_read_u8 ap 0) == '-'
+      io_write 2 "ultra-native: unsupported option `"
+      io_write 2 ap al
+      io_write 2 "`\n"
+      exit 2
+    end
+    if (bytes_len source) != 0
+      native_cli_usage_error "unexpected positional argument" 30
+    end
+    bytes_push source ap al
+    i += 1
+  end
+  if (bytes_len source) == 0
+    native_cli_usage_error "missing <file.ultra | dir> argument" 35
+  end
+  return cmd
+end
+
+io native_cli_default_output (source:bytes, output:bytes)
+  p = bytes_ptr source
+  n = bytes_len source
+  while n > 0 && (ptr_read_u8 p (n - 1)) == '/'
+    n -= 1
+  end
+  start = 0
+  for i in 0..n
+    if (ptr_read_u8 p i) == '/'
+      start = i + 1
+    end
+  end
+  length = n - start
+  if (path_stat p (bytes_len source)) != -2 && length > 6 && (mem_eq (p + n - 6) ".ultra" 6) != 0
+    length -= 6
+  end
+  if length == 0 || (str_eq (p + start) length ".") != 0 || (str_eq (p + start) length "..") != 0
+    bytes_push output "main"
+  else
+    bytes_push output (p + start) length
+  end
+  return 0
+end
+
+# Compiler and checker have distinct contracts. Never suppress either one's error.
+io native_cli_verify (loader:UltracLoader, project:bytes, u:UltraEnv)
+  merged:bytes = loader.merged
+  if (ultra_compile u (bytes_ptr merged) (bytes_len merged)) != 1
+    io_write 2 "ultra-native: compile error: "
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    exit 1
+  end
+  checker:UltraChecker = checker_parse (bytes_ptr project) (bytes_len project)
+  result = checker_run checker 4096
+  detail = bytes_new 256
+  if result == -1
+    checker_err checker detail
+    io_write 2 "ultra-native: model-check error: "
+    io_write 2 (bytes_ptr detail) (bytes_len detail)
+    io_write 2 "\n"
+    exit 1
+  end
+  if result == 0
+    checker_violated_inv checker detail
+    io_write 2 "ultra-native: invariant violated: "
+    io_write 2 (bytes_ptr detail) (bytes_len detail)
+    io_write 2 "\n"
+    bytes_clear detail
+    checker_trace checker detail
+    io_write 2 "trace: "
+    io_write 2 (bytes_ptr detail) (bytes_len detail)
+    io_write 2 "\n"
+    exit 1
+  end
+  return checker
+end
+
+io native_cli_report_check (checker:UltraChecker)
+  report = bytes_new 128
+  bytes_push report "EXPERIMENTAL compiler:accepted jit:not-run states:"
+  bytes_push_i64 report (checker_states checker)
+  bytes_push report " exhaustive:"
+  if (checker_exhaustive checker) != 0
+    bytes_push report "true"
+  else
+    bytes_push report "false"
+  end
+  bytes_push_u8 report 10
+  io_write 1 (bytes_ptr report) (bytes_len report)
+  return 0
+end
+
+io native_cli_build (u:UltraEnv, output:bytes)
+  parent = bytes_new 128
+  uc_dirname (bytes_ptr output) (bytes_len output) parent
+  if (path_stat (bytes_ptr parent) (bytes_len parent)) == -1
+    if (dir_create (bytes_ptr parent) (bytes_len parent)) < 0
+      native_cli_operation_error "cannot create output directory" 30
+    end
+  end
+  if (ultra_build_native_arm64_os u 0 (bytes_ptr output) (bytes_len output)) != 1
+    io_write 2 "ultra-native: native build failed: "
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    exit 1
+  end
+  return 0
+end
+
+# All tokens are single-quoted; embedded quotes use '\'' (no double-quote shell escape).
+# On the scoped ARM64 native backend, proc_exec's absolute-path/output=0 fast path
+# parses this syntax directly into execve argv; it does not execute /bin/sh.
+io native_cli_push_exec_arg (command:bytes, p, n)
+  bytes_push_u8 command 39
+  for i in 0..n
+    c = ptr_read_u8 p i
+    if c == 39
+      bytes_push_u8 command 39
+      bytes_push_u8 command 92
+      bytes_push_u8 command 39
+      bytes_push_u8 command 39
+    else
+      bytes_push_u8 command c
+    end
+  end
+  bytes_push_u8 command 39
+  return 0
+end
+
+io native_cli_run (u:UltraEnv, argv_start)
+  output = bytes_new 128
+  bytes_push output "/tmp/ultra_native_run_"
+  bytes_push_i64 output (clock_ns)
+  if (path_stat (bytes_ptr output) (bytes_len output)) != -1
+    native_cli_operation_error "temporary output already exists" 31
+  end
+  native_cli_build u output
+  command = bytes_new 256
+  native_cli_push_exec_arg command (bytes_ptr output) (bytes_len output)
+  for i in argv_start..(arg_count)
+    bytes_push_u8 command ' '
+    native_cli_push_exec_arg command (arg_ptr i) (arg_len i)
+  end
+  rc = proc_exec (bytes_ptr command) (bytes_len command) 0
+  path_remove (bytes_ptr output) (bytes_len output)
+  if rc < 0
+    native_cli_operation_error "cannot execute native program" 29
+  end
+  exit rc
+end
+
+io native_cli_main ()
+  if (arg_count) == 0
+    native_cli_usage_error "missing subcommand (try --help)" 31
+  end
+  if (native_cli_arg_is 0 "--help" 6) != 0 || (native_cli_arg_is 0 "-h" 2) != 0 || (native_cli_arg_is 0 "help" 4) != 0
+    if (arg_count) != 1
+      native_cli_usage_error "help takes no arguments" 23
+    end
+    return native_cli_usage
+  end
+  if (native_cli_arg_is 0 "spec" 4) != 0
+    if (arg_count) != 1
+      native_cli_usage_error "spec takes no arguments" 23
+    end
+    return native_cli_spec
+  end
+  kind = 0
+  if (native_cli_arg_is 0 "check" 5) != 0; kind = 1; end
+  if (native_cli_arg_is 0 "build" 5) != 0; kind = 2; end
+  if (native_cli_arg_is 0 "run" 3) != 0; kind = 3; end
+  if kind == 0
+    io_write 2 "ultra-native: unsupported subcommand `"
+    io_write 2 (arg_ptr 0) (arg_len 0)
+    io_write 2 "`\n"
+    exit 2
+  end
+  cmd:NativeCliCommand = native_cli_parse kind
+  source:bytes = cmd.source_path
+  libraries:bytes = cmd.lib_dir
+  loader:UltracLoader = uc_loader_new (bytes_ptr libraries) (bytes_len libraries)
+  project = bytes_new 4096
+  if (uc_load_target loader (bytes_ptr source) (bytes_len source) project) == 0
+    error:bytes = loader.err_buf
+    native_cli_operation_error (bytes_ptr error) (bytes_len error)
+  end
+  u:UltraEnv = ultra_new
+  checker:UltraChecker = native_cli_verify loader project u
+  if kind == 1
+    return native_cli_report_check checker
+  end
+  # The shared IR erases fn/io distinction; require a zero-argument main.
+  fid = map_get_i64 u.fn_map "main" 4 (-1)
+  if fid < 0
+    native_cli_operation_error "native build/run requires main" 30
+  end
+  arities:vec = u.fn_arity
+  if arities[fid] != 0
+    native_cli_operation_error "native main must have zero arguments" 36
+  end
+  if kind == 3
+    return native_cli_run u cmd.argv_start
+  end
+  output:bytes = cmd.output_path
+  if (bytes_len output) == 0
+    native_cli_default_output source output
+  end
+  normalized_source = bytes_new 128
+  normalized_output = bytes_new 128
+  uc_norm_path (bytes_ptr source) (bytes_len source) normalized_source
+  uc_norm_path (bytes_ptr output) (bytes_len output) normalized_output
+  if (mem_cmp (bytes_ptr normalized_source) (bytes_len normalized_source) (bytes_ptr normalized_output) (bytes_len normalized_output)) == 0
+    native_cli_usage_error "output must not overwrite source" 32
+  end
+  return native_cli_build u output
+end

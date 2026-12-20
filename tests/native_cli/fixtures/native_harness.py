@@ -2,8 +2,10 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 SEED_SHA256 = "37be1d7e670f50c19aff14db8a84f1c52182368c460ec03db644332f38d15bf4"
@@ -16,6 +18,8 @@ def sha256(path):
 
 class NativeHarness:
     def __init__(self, seed, output_dir, repo):
+        if sys.flags.optimize:
+            raise RuntimeError("assertions must be enabled for executable contracts")
         self.seed = Path(seed).resolve(strict=True)
         if sha256(self.seed) != SEED_SHA256:
             raise ValueError("seed digest does not match the explicit v0.83.0 trust root")
@@ -31,6 +35,9 @@ class NativeHarness:
             "seed_release": SEED_RELEASE,
             "trust_root": "Pinned maintainer-published native seed; release manifest dirty:true. Not bootstrap from nothing or diverse compilation.",
             "repo": str(self.repo), "environment": {"PATH": ""},
+            "source_revision": subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip(),
+            "source_status": subprocess.check_output(["git", "-C", str(self.repo), "status", "--porcelain"], text=True),
+            "host": list(os.uname()), "python": sys.version,
             "sandbox": "deny all process-exec except pinned seed, test output directory, and generated native run executables",
             "sources_sha256": self.source_digest(),
         }
@@ -63,11 +70,17 @@ class NativeHarness:
         argv = [str(arg) for arg in argv]
         launch = [str(self.sandbox), "-p", self.policy(), *argv]
         started = time.time_ns()
-        result = subprocess.run(launch, cwd=cwd or self.repo, env={"PATH": ""},
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        timed_out = False
+        try:
+            result = subprocess.run(launch, cwd=cwd or self.repo, env={"PATH": ""},
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired as failure:
+            timed_out = True
+            result = subprocess.CompletedProcess(launch, -1, failure.stdout or b"", failure.stderr or b"")
         record = {
             "name": name, "argv": argv, "launcher": launch, "cwd": str(cwd or self.repo),
             "started_ns": started, "finished_ns": time.time_ns(), "returncode": result.returncode,
+            "timed_out": timed_out,
             "stdout_base64": base64.b64encode(result.stdout).decode(),
             "stderr_base64": base64.b64encode(result.stderr).decode(),
             "stdout": result.stdout.decode("utf-8", errors="backslashreplace"),
@@ -75,6 +88,8 @@ class NativeHarness:
         }
         with self.records.open("a") as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if timed_out:
+            raise TimeoutError(f"{name}: exceeded {timeout}s; raw output preserved in {self.records}")
         return result
 
     def build(self, source, output, name, compiler=None):

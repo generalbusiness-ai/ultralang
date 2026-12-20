@@ -1,0 +1,322 @@
+# RFD0013 - Native User CLI Contract and Cutover Gates
+
+- Feature Name: `native-cli-contract`
+- Status: Proposed (experimental macOS ARM64 slice authorized; production cutover not authorized)
+- Author: `native-cli`
+- Start Date: `2026-12-20`
+- Updated: `2026-12-20`
+- Extends: `RFD0004` (`std-self-hosting-compiler`), `RFD0005` (`zero-toolchain-bootstrap-cutover`)
+
+## Summary
+
+Build a genuine native UltraLang user CLI as a thin entrypoint over shared compiler,
+loader, and checker libraries. Initially expose an explicitly experimental
+`ultra-native-experimental` artifact for macOS ARM64 with native-default `build`,
+`run`, and a precisely described `check`/`spec` subset. Do not rename `ultrac` to
+`ultra`, silently replace live process commands with checkpoint commands, route to
+Rust, or change the production CLI/release defaults. A machine-readable public
+command matrix and executable command contracts gate any later cutover.
+
+## Motivation
+
+A Rust-free contributor path requires an actual user CLI, not just a self-hosted
+compiler. Matching nine command names does not preserve their behavior.
+
+The source at this proposal's starting revision (`fc5917a`) exposes different
+contracts:
+
+- `crates/ultra-cli/src/main.rs` implements `check --against` live patch checking,
+  `check_module`, model checking, and Cranelift compilation. Its `run` includes
+  watched IO with socket control, alternate entries, pure-function JSON arguments,
+  a transaction REPL, and benchmarking. Its `build` selects AOT when eligible and
+  otherwise embeds the Rust JIT runtime, including `--from` a live process.
+- `crates/ultra-cli/src/test_cmd.rs` accepts multiple targets, recursive discovery,
+  substring filters, JIT tests by default, and an AOT mode.
+- `examples/ultrac/main.ultra` uses the shared self-hosted compiler/checker, but
+  defaults to C99 compilation unless native mode is selected. Its `inspect`,
+  `swap`, and `rollback` operate on on-disk ULIV checkpoints, not the Rust CLI's
+  live PID/socket protocol. Its source-capsule recovery is not the complete live
+  `pull` contract. Its compact specification differs from the Rust specification.
+
+These are semantic differences, not packaging details. RFD0005's historical
+command-count parity claim is insufficient as a cutover criterion; this proposal
+adds behavior-level gates without rewriting that historical document.
+
+## Goals
+
+- Deliver a small real native CLI artifact built by a pinned native seed.
+- Share module loading and compiler/checker mechanisms with `ultrac`.
+- Make native emission the only build/run backend, with no toolchain fallback.
+- Specify exact argument, output, and exit-status contracts for the experimental scope.
+- Preserve outstanding public behavior as concrete decisions, not deleted features.
+
+## Non-goals
+
+- Production CLI replacement, Rust retirement, release-default changes, or deployment.
+- Portability beyond macOS ARM64 for the initial executable contract.
+- A second language parser, a forwarding shell alias, or a duplicated `ultrac` main.
+- Claiming compiler acceptance is Rust typechecker/JIT-verifier equivalence.
+- Claiming bounded model checking proves an invariant when `exhaustive:false`.
+- Benchmarking, or changing native backends/`STATIC_RT_C` in this slice.
+
+## Guide-level explanation
+
+The experimental artifact is separate from the stable `ultra` and existing `ultrac`:
+
+```sh
+# SEED is a verified, pinned native ultrac, not the Rust CLI.
+/usr/bin/env -i PATH='' "$SEED" build --native --target macos-arm64 \
+  examples/ultra --lib-dir lib -o /absolute/ultra-native-experimental
+
+/absolute/ultra-native-experimental build 'project with spaces' -o 'out/my tool'
+/absolute/ultra-native-experimental run 'project with spaces' -- 'literal $HOME' ''
+/absolute/ultra-native-experimental check 'project with spaces'
+```
+
+`build` emits a standalone Mach-O directly; there is no C compiler or embedded
+Rust fallback. Without `-o`, a file's `.ultra` suffix is removed from its basename;
+for a directory, its basename is used. Empty/root/dot basenames use `main`.
+Parent output directories are created when missing.
+
+`run` compiles a zero-argument `main` and passes the arguments after `--` literally.
+The shared IR does not retain the `fn`/`io` distinction: both zero-argument forms
+are native entries, and their return/exit value becomes the process exit status,
+not JSON. This differs from the Rust IO runtime, which does not expose a normal
+IO return as the host process status. Alternate entries and pure-function JSON
+calls are not accepted in this experimental interface.
+
+`check` prints a deliberately distinct result, for example:
+
+```text
+EXPERIMENTAL compiler:accepted jit:not-run states:0 exhaustive:true
+```
+
+It runs the shared native compiler and bounded checker. The result is not a claim
+of equivalent Rust interval typing, JIT verification, or native instruction
+verification. `exhaustive:false` remains false even if no violation is found.
+`spec` describes this experimental capability boundary; it is not the complete
+language specification printed by production `ultra spec`.
+
+Unsupported commands and options fail with status 2 before file loading or output
+creation. For example, `inspect 1234` does not interpret `1234` as a checkpoint file.
+
+## Reference-level explanation
+
+### Architecture and boundaries
+
+- `examples/ultra/main.ultra`: thin entrypoint importing `cli/native`.
+- `lib/cli/native.ultra`: command parsing, explicit command configuration,
+  orchestration, user diagnostics, and experimental capability text.
+- `lib/compiler/loader.ultra`: shared loader extracted mechanically from
+  `examples/ultrac/main.ultra` (`uc_set_err` through `uc_contains_sub`) plus the
+  `UltracLoader` layout formerly in `examples/ultrac/schema.ultra`.
+- `compiler/ir`, `compiler/arm64`, and `std/checker`: the existing compiler and
+  model-checker implementations. There is no second language parser or checker.
+- `tests/native_cli/contract.json`: command expectations and the Rust/native
+  behavior/decision matrix; all nine production command rows remain non-parity.
+- `tests/native_cli/test_contract.py` and `fixtures/test_loader.py`: executable
+  command and shared-loader/bootstrap contracts.
+
+The extraction retains helper names, bodies, field layout, resolution order,
+module discovery, and diagnostic prefixes. It does not register a second library
+resolver or change package/import semantics. Later concurrent compiler CLI
+changes must import this shared loader rather than restoring copied helpers.
+
+### Data model and arguments
+
+`NativeCliCommand` holds a command tag, source/output/library-directory byte
+buffers, and the index of the first program argument. Tags are a closed choice
+established by dispatch: check, build, or run. Source arguments are nonempty;
+`-o` is valid only for build; `--lib-dir` is valid for all three. Options may occur
+before or after the source, once each. Option values beginning with `-` must be
+written as a path such as `./-directory`. Unknown flags never become source paths.
+Only run accepts `--`; all following tokens are program arguments, not CLI flags.
+Help is top-level only, and help/spec take no additional arguments.
+
+### Lifecycle and failure semantics
+
+1. Parse the entire command boundary before loading source or writing artifacts.
+2. Load through the shared resolver, compile through `ultra_compile`, then run
+   `checker_run` with a 4096-state budget. Never suppress compiler/checker errors.
+3. For check, report exactly the separate compiler/checker outcomes.
+4. For build/run, reject missing or nonzero-arity `main` and use only
+   `ultra_build_native_arm64_os` with target OS 0 (macOS).
+5. For build, reject a lexically normalized output equal to the source and write
+   the native artifact. For run, use a temporary absolute executable path, execute
+   it with inherited stdio, remove it on normal return, and propagate its status.
+
+Status 2 means invalid/unsupported invocation. Status 1 means loading,
+compilation, checking, native emission/write, or execution failure. A successfully
+launched program's status is propagated, including nonzero status. Thus program
+status 2 need not indicate a CLI parse error; raw outputs identify the boundary.
+
+### Execution boundary and residual risks
+
+The scoped ARM64 `proc_exec` implementation has a direct `execve` path for an
+absolute executable, output-buffer 0, and token syntax without unquoted shell
+metacharacters. It also has a shell fallback, so merely reading that source is
+not an execution guarantee. The CLI constructs single-quoted tokens, escaping an
+embedded apostrophe by ending the quote, backslash-escaping the apostrophe, and
+starting the quote again. It does not use the existing helper's double-quote
+escape sequence, which would select the shell path.
+
+Executable tests deny shell/compiler/linker execution at the OS sandbox boundary
+and check actual literal argv, including spaces, quotes, empty strings,
+metacharacters, newlines, and Unicode. This establishes the tested native path,
+not a universal guarantee for other backends or arbitrary future runtime changes.
+A public argv-vector process primitive is preferable before expanding target scope.
+
+Temporary run output currently uses an absolute timestamp-derived name and
+rejects an existing path before writing. The runtime writer unlinks then writes;
+this is **not exclusive creation**, and normal cleanup does not cover forced
+termination. This experimental convenience is not a secure hostile-shared-directory
+contract. Production promotion requires a runtime-owned exclusive temporary
+artifact lifecycle, with permissions, collision handling, and signal cleanup tests.
+Do not disguise that missing primitive with an application-specific workaround.
+
+### Compatibility decisions required before production cutover
+
+The authoritative machine-readable rows are in `tests/native_cli/contract.json`.
+No missing feature is approved for removal by authorizing this first slice.
+
+1. **Specification:** choose a single authoritative language specification and
+   test `spec` against it. A new capability banner is not language-spec parity.
+2. **Verification:** preserve the Rust checker/verifier obligations or explicitly
+   replace them with a specified native verification contract and differential
+   tests. Implement `check --against` on the real live patch protocol.
+3. **Tests:** support multipath recursive discovery, substring filtering, fresh
+   test state, and failure reporting; decide how JIT/default versus `--aot` maps to
+   a fully native language without pretending the modes are identical.
+4. **Run:** preserve or explicitly redesign watched/live IO, alternate entries,
+   pure-function JSON arrays/results, transaction REPL, and benchmark behavior.
+   Decide the normal IO-return versus native process-exit difference explicitly.
+5. **Build:** audit supported native IR/runtime operations and fail closed where
+   no native implementation exists. Preserve live `--from`, source recovery, and
+   runtime needs or approve concrete replacements; never fall back to Rust/C.
+6. **Live control:** implement PID/socket inspect, atomic compatible patch/replace,
+   rollback of the previous live epoch/state, and live source recovery. On-disk
+   ULIV checkpoints are a distinct API, not substitutes.
+7. **Artifact/recovery:** preserve required packed ULTR/executable recovery forms
+   or define and test an explicit migration. UPUL-only recovery is insufficient.
+8. **Release/contributor path:** the bootstrap/release owner must consume the real
+   native candidate entrypoint and its declared experimental scope, not an
+   `ultrac` filename alias. Rust retirement remains separately gated.
+9. **Module ambiguity:** the Rust `module_graph_e2e` contract rejects an import
+   when both `foo.ultra` and `foo/lib.ultra` match. The existing native resolver
+   probes these in priority order and chooses the file. The mechanical extraction
+   preserves that native behavior, not Rust equivalence. Require shared ambiguity
+   diagnostics or an explicit compatibility decision before cutover.
+
+### Validation and provenance
+
+Run on macOS ARM64 with a verified pinned seed and new output directories:
+
+```sh
+python3 -B tests/native_cli/fixtures/test_loader.py \
+  --seed /absolute/ultrac-macos-arm64 --output-dir /absolute/new-loader-proof
+python3 -B tests/native_cli/test_contract.py \
+  --seed /absolute/ultrac-macos-arm64 --output-dir /absolute/new-command-proof
+```
+
+Python and `/usr/bin/sandbox-exec` are trusted orchestration, not compilation
+backends. Every tested seed/candidate/program process has PATH empty. The sandbox
+allows execution only of the pinned seed, generated test artifacts, and scoped
+native run temporary binaries. A calibration invocation must demonstrate that
+`/bin/sh` is denied. There is no weaker PATH-only fallback if sandboxing fails.
+This excludes execution of Rust/Cargo, C compilers, linkers, and shell even by
+absolute path; it does not claim the seed was created without a prior compiler.
+
+The trust root is maintainer-published v0.83.0 native seed bytes, SHA-256 pinned by
+the harness. The release manifest identifies a dirty source tree; this is not a
+clean-source or diverse-compilation attestation. Record this assumption explicitly.
+The bootstrap owner controls the maintained seed manifest and packaging policy.
+
+Loader validation compares the pre-extraction and shared-loader CLI outputs for
+relative imports, directory loading, package discovery, cycles, and failures.
+The command harness also has the new native CLI build its own entrypoint twice,
+requiring current-source native CLI S2/S3 byte equality before running the command
+contracts on S2. Literal-argv testing includes every non-NUL ASCII byte and
+seed-replayable combinations, not only example strings.
+Bootstrap validation follows one explicit cross-revision bridge:
+`S0(old pinned seed) -> S1(current-source bridge) -> S2 -> S3`, requiring `S2 == S3`
+on identical current source. There is exactly one bridge, never a loop until
+convergence. Keep the old-backend bridge artifact/hash distinct; do not relabel
+`S1 != S2` as equality. Source-capsule extraction/rebuild is a separate equality
+contract, as are loader diagnostics and command semantics.
+
+Each run stores `provenance.json`, `commands.jsonl` with raw stdout/stderr bytes in
+base64 plus readable text, and `result.json`. Results include seed/source/artifact
+hashes, invocation arguments, environment, and timestamps. Failure records remain
+available for diagnosis. Validation is executable, not a mutable evidence document.
+
+## Drawbacks
+
+- This first artifact deliberately does not replace production `ultra`; maintaining
+  the existing CLI remains necessary until behavior-level gates pass.
+- The scoped process primitive and temporary artifact lifecycle need stronger
+  runtime boundaries before production portability/security claims are justified.
+- An experimental specification/report differs from production output. Clear
+  labeling prevents false parity but does not resolve the underlying requirements.
+- macOS sandbox-based execution proof is not a Linux/Windows proof.
+
+## Rationale and alternatives
+
+### Rename `ultrac` to `ultra`
+
+Simpler packaging, but preserves different defaults, argument parsing, checking,
+and live semantics. Rejected: command-name parity is not a user contract.
+
+### Duplicate the `ultrac` implementation
+
+Would produce a quick fork, but creates two language loaders and large CLI mains
+that drift. Rejected in favor of a shared loader and thin entrypoint.
+
+### Forward to the Rust CLI or a shell command
+
+Would preserve some behavior superficially while retaining the dependency being
+removed. Rejected: the actual artifact must be native and independently executable.
+
+### Rewrite all CLI/live features before exposing anything
+
+Would delay testing the native pipeline and invite speculative implementations.
+A clearly experimental vertical slice gives executable boundaries without approving
+feature deletion or weakening production gates.
+
+### Do nothing
+
+The existing compiler remains usable, but there is no honest native user-CLI
+candidate or behavior-level migration contract.
+
+## Prior art
+
+RFD0004 established the shared self-hosted compiler direction. RFD0005 established
+seed-first bootstrap intent but used command counts as a historical parity proxy.
+The Rust CLI and its `live_hotswap_e2e`/`module_graph_e2e` tests are the behavioral
+reference, not a permitted native runtime dependency. RFD0009's tracing work
+illustrates why target/backend capability needs separate validation; this slice
+rejects trace flags instead of silently promising that behavior.
+
+## Unresolved questions
+
+### Before production acceptance
+
+- Which of decisions 1–9 preserve the current contract exactly, and which explicit
+  changes does the project owner approve? Experimental scope is not that approval.
+- What native verification obligations replace Cranelift verification, if any?
+- Which shared runtime primitives own argv execution and exclusive temp artifacts?
+
+### During implementation
+
+- How should existing live-control wire types be represented in native modules?
+- Which required backend omissions must become explicit compiler diagnostics?
+
+### Out of scope
+
+- Seed acquisition/maintenance, immutable releases, CI migration, and Rust archival
+  are owned by the bootstrap/release workstream, coordinated with this CLI contract.
+
+## Future possibilities
+
+After the declared behavior gates pass, the native entrypoint can become the
+production `ultra`, and redundant old entry/transition paths can be removed in an
+explicit authorized cutover. This proposal does not pre-authorize that change.

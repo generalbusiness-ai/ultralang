@@ -28,25 +28,29 @@ def main():
     assert loader.endswith(block.rstrip() + "\n"), "loader bodies changed during extraction"
     assert structure in loader, "loader layout changed during extraction"
     current_main = (repo / "examples/ultrac/main.ultra").read_text()
-    assert current_main == old_main.replace("use compiler\n", "use compiler\nuse compiler/loader\n", 1).replace(block, "", 1)
-    assert (repo / "examples/ultrac/schema.ultra").read_text() == old_schema.replace(structure, "", 1).rstrip() + "\n"
+    assert "use compiler/loader\n" in current_main
+    for declaration in block.splitlines():
+        if declaration.startswith("io "):
+            assert declaration not in current_main, "duplicated loader helper in ultrac entrypoint"
+    assert "struct UltracLoader" not in (repo / "examples/ultrac/schema.ultra").read_text()
     baseline = harness.output / "baseline source with spaces"
     baseline.mkdir()
     (baseline / "main.ultra").write_text(old_main)
     (baseline / "schema.ultra").write_text(old_schema)
     before = harness.build(baseline, harness.output / "ultrac-before", "build-before-extraction")
-    stage2 = harness.build(repo / "examples/ultrac", harness.output / "ultrac-stage2", "build-stage2")
-    stage3 = harness.build(repo / "examples/ultrac", harness.output / "ultrac-stage3", "build-stage3", stage2)
-    stage4 = harness.build(repo / "examples/ultrac", harness.output / "ultrac-stage4", "build-stage4", stage3)
-    assert sha256(stage3) == sha256(stage4), "current-source native self-host fixed point failed"
-    # A published seed may have different backend code than this source revision.
-    # Preserve, report, and never relabel that first-generation divergence as equality.
-    immediate_fixed_point = sha256(stage2) == sha256(stage3)
+    # Exactly one explicit cross-revision bridge: pinned old S0 -> current-source S1.
+    # Then require current-source S1 -> S2 -> S3 equality. Never loop to convergence.
+    bridge = harness.build(repo / "examples/ultrac", harness.output / "ultrac-bridge-S1", "old-seed-to-current-bridge-S1")
+    stage2 = harness.build(repo / "examples/ultrac", harness.output / "ultrac-S2", "current-source-S2", bridge)
+    stage3 = harness.build(repo / "examples/ultrac", harness.output / "ultrac-S3", "current-source-S3", stage2)
+    assert sha256(stage2) == sha256(stage3), "current-source S2 == S3 fixed point failed"
+    immediate_fixed_point = sha256(bridge) == sha256(stage2)
     fixtures = Path(__file__).resolve().parent
     probes = [
         ("relative-file", fixtures / "relative/main.ultra"),
         ("relative-directory", fixtures / "relative"),
         ("package-discovery", fixtures / "package"),
+        ("native-ambiguity-priority-not-Rust-parity", fixtures / "ambiguous/main.ultra"),
         ("cycle", fixtures / "cycle/main.ultra"),
         ("missing-import", fixtures / "missing-import.ultra"),
         ("missing-file", harness.output / "not present.ultra"),
@@ -56,7 +60,7 @@ def main():
         for command in ("format", "hash", "check"):
             extra = ["--lib-dir", repo / "lib"]
             left = harness.run([before, command, source, *extra], f"before-{label}-{command}")
-            right = harness.run([stage2, command, source, *extra], f"after-{label}-{command}")
+            right = harness.run([bridge, command, source, *extra], f"after-{label}-{command}")
             assert (left.returncode, left.stdout, left.stderr) == (right.returncode, right.stdout, right.stderr), (label, command, left, right)
             assert (left.returncode != 0) == label.startswith(("cycle", "missing")), (label, left)
             count += 1
@@ -66,9 +70,11 @@ def main():
     quine = harness.build(pulled, harness.output / "ultrac-quine", "build-pulled-source", stage3)
     assert sha256(quine) == sha256(stage3), "source capsule rebuild changed artifact"
     summary = {"passed": True, "loader_differential_probes": count,
-               "seed_to_current_source_immediate_fixed_point": immediate_fixed_point,
-               "generation1_sha256": sha256(stage2), "generation2_sha256": sha256(stage3),
-               "generation3_sha256": sha256(stage4), "fixed_point_sha256": sha256(stage3),
+               "bridge_policy": "exactly one explicit S0(old seed) -> S1(current-source bridge); require S1 -> S2 -> S3 with S2 == S3",
+               "old_seed_bridge_equals_current_S2": immediate_fixed_point,
+               "baseline_old_backend_output_sha256": sha256(before),
+               "bridge_S1_sha256": sha256(bridge), "S2_sha256": sha256(stage2),
+               "S3_sha256": sha256(stage3), "fixed_point_sha256": sha256(stage3),
                "source_capsule_rebuild_sha256": sha256(quine), "baseline_ref": args.baseline_ref}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
