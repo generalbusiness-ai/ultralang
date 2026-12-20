@@ -49,6 +49,10 @@ def main():
     assert loader["S2_sha256"] == loader["S3_sha256"] == loader["source_capsule_rebuild_sha256"]
     compiler = Path(loader_proof["artifacts"]["compiler_S3"]["path"])
     assert sha256(compiler) == loader["S3_sha256"]
+    metadata, metadata_proof = run(Path("fixtures/test_loader_metadata.py"), "loader-metadata",
+                                   ["--compiler", compiler, "--compiler-stage", "postbridge-S3"])
+    assert metadata["probe_compiler_stage"] == "postbridge-S3"
+    assert metadata_proof["artifacts"]["compiler"]["sha256"] == loader["S3_sha256"]
     for stage, candidate in candidates.items():
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),

@@ -1,5 +1,16 @@
 # Shared native module loader, mechanically extracted from examples/ultrac (RFD0013).
-# Keep resolver names, behavior, and diagnostics identical for both CLI entrypoints.
+# Both entrypoints share resolution semantics; historical extraction is immutable.
+use crypto/blake3
+
+# Resolution kind: 0=ProjectRelative (including explicit targets), 1=LibraryRoot.
+# Projection: 0=Included, 1=Excluded. Neither field grants trusted-core status.
+struct LoaderUnit
+  resolved_path: i64
+  raw_digest: i64
+  resolution_kind: i64
+  search_root: i64
+  checker_projection: i64
+end
 
 struct UltracLoader
   std_dir: i64
@@ -11,6 +22,9 @@ struct UltracLoader
   io_n: i64
   file_n: i64
   logical_paths: i64
+  units: i64
+  resolution_roots: i64
+  resolution_kinds: i64
 end
 
 io uc_set_err (ld:UltracLoader, p, l)
@@ -53,6 +67,9 @@ io uc_loader_new (sd_p, sd_l)
   ld.io_n = 0
   ld.file_n = 0
   ld.logical_paths = map_new
+  ld.units = vec_new 16
+  ld.resolution_roots = map_new
+  ld.resolution_kinds = map_new
   return ld
 end
 
@@ -89,6 +106,37 @@ io uc_bind_module_path (ld:UltracLoader, key:bytes, path:bytes)
   end
   bytes_push_u8 message '`'
   uc_set_err ld (bytes_ptr message) (bytes_len message)
+  return 0
+end
+
+# A successful probe records the actual chosen root, not a package-name guess.
+# Direct/enumerated targets have no probe root; relative imports use their basedir.
+io uc_record_resolution (ld:UltracLoader, path:bytes, rp, rl, kind)
+  root = bytes_new 128
+  if rl > 0
+    uc_norm_path rp rl root
+  end
+  map_set ld.resolution_roots (bytes_ptr path) (bytes_len path) (bytes_ptr root) (bytes_len root)
+  map_set_i64 ld.resolution_kinds (bytes_ptr path) (bytes_len path) kind
+  return 0
+end
+
+# Called once after an actual successful read and dedup check, before projection.
+# Keep first-read provenance immutable even if a later alias resolves the same unit.
+io uc_record_unit (ld:UltracLoader, path:bytes, raw:bytes, is_std)
+  unit = alloc LoaderUnit
+  unit.resolved_path = path
+  unit.raw_digest = blake3_bytes_hex raw
+  unit.resolution_kind = map_get_i64 ld.resolution_kinds (bytes_ptr path) (bytes_len path) 0
+  root = bytes_new 128
+  n = map_get_len ld.resolution_roots (bytes_ptr path) (bytes_len path)
+  if n > 0
+    bytes_push root (map_get_ptr ld.resolution_roots (bytes_ptr path) (bytes_len path)) n
+  end
+  unit.search_root = root
+  unit.checker_projection = if is_std == 0 then 0 else 1 end
+  units:vec = ld.units
+  vec_push units unit
   return 0
 end
 
@@ -400,7 +448,7 @@ end
 # Probes an import within ONE search root. Success returns one unique path.
 # Explicit .ultra paths bypass inferred candidates. Ambiguity latches the first
 # loader error; later search roots must not turn that error into a successful load.
-io uc_probe_in_root (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes)
+io uc_probe_in_root (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes, kind)
   if ld.had_err != 0
     return 0
   end
@@ -417,6 +465,7 @@ io uc_probe_in_root (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes)
   if (uc_ends_with_ultra cp cl) != 0
     uc_norm_path cp cl out_path
     if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
+      uc_record_resolution ld out_path rp rl kind
       return 1
     end
     return 0
@@ -454,16 +503,19 @@ io uc_probe_in_root (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes)
   if has_file != 0
     bytes_clear out_path
     bytes_push out_path (bytes_ptr file_path) (bytes_len file_path)
+    uc_record_resolution ld out_path rp rl kind
     return 1
   end
   if has_lib != 0
     bytes_clear out_path
     bytes_push out_path (bytes_ptr lib_path) (bytes_len lib_path)
+    uc_record_resolution ld out_path rp rl kind
     return 1
   end
   # Preserve the existing exact-file fallback when neither inferred candidate exists.
   uc_norm_path cp cl out_path
   if (path_stat (bytes_ptr out_path) (bytes_len out_path)) >= 0
+    uc_record_resolution ld out_path rp rl kind
     return 1
   end
   return 0
@@ -513,12 +565,12 @@ io uc_probe_lib_root (ld:UltracLoader, rp, rl, sp_p, sp_l, out_path:bytes)
   if ld.had_err != 0 || rl <= 0 || (path_stat rp rl) != -2
     return 0
   end
-  if (uc_probe_in_root ld rp rl sp_p sp_l out_path) != 0
+  if (uc_probe_in_root ld rp rl sp_p sp_l out_path 1) != 0
     return 1
   end
   mapped = bytes_new 128
   if (uc_map_legacy_std sp_p sp_l mapped) != 0
-    if (uc_probe_in_root ld rp rl (bytes_ptr mapped) (bytes_len mapped) out_path) != 0
+    if (uc_probe_in_root ld rp rl (bytes_ptr mapped) (bytes_len mapped) out_path 1) != 0
       return 1
     end
   end
@@ -547,9 +599,9 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
   if is_rel != 0
     out_is_std[0] = 0
     if sp_l > 0 && (ptr_read_u8 sp_p 0) == '/'
-      return uc_probe_in_root ld 0 0 sp_p sp_l out_path
+      return uc_probe_in_root ld 0 0 sp_p sp_l out_path 0
     end
-    return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path
+    return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path 0
   end
 
   # (a) Search `ULTRA_LIB_PATH` (colon-separated roots)
@@ -650,7 +702,7 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
 
   # (d) Local `<basedir>/<spec>` fallback
   out_is_std[0] = 0
-  return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path
+  return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path 0
 end
 
 # Parses col-0 `export sym1 sym2 ...` (space or comma separated). Returns 1 if export line, else 0.
@@ -940,6 +992,8 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     uc_set_err2 ld "cannot read file: " 18 np nl
     return 0
   end
+
+  uc_record_unit ld norm raw is_std
 
   # Mark IN-PROGRESS (1) and push onto DFS stack
   map_set_i64 ld.visited np nl 1

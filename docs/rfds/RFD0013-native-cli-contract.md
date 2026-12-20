@@ -178,6 +178,40 @@ hardlink/symlink or absolute/relative aliases not unified by existing lexical
 normalization can be rejected or read independently, never silently omitted by
 a shared logical key. These compatibility limits remain cutover blockers.
 
+### Resolved-unit metadata and omitted-source diagnostics
+
+`UltracLoader.units` records each first successfully read unit after the resolved
+path conflict/dedup check and **before** rewriting or checker projection. Records
+are in first-read DFS order; existing module IDs, exact loaded bytes, source order,
+and projection policy are unchanged. A later failed graph can retain its already
+read records, but a failed load is never a successful checking result.
+
+Each `LoaderUnit` contains the existing lexically normalized `resolved_path`,
+BLAKE3 hex `raw_digest` of the exact unmodified `file_read` bytes,
+`resolution_kind` (0=ProjectRelative, 1=LibraryRoot), the actual successfully probed
+normalized `search_root`, and `checker_projection` (0=Included, 1=Excluded).
+Direct/enumerated targets and absolute imports without a search root record an
+empty root. Relative imports record their importing directory. Library probes
+record the actual winning root, not an inferred package name or configured default.
+A ProjectRelative child of an excluded library can itself be Excluded: resolution
+kind and inherited projection are deliberately independent. Later alias probes
+cannot replace first-read provenance of a deduped unit. Conflicting logical-key
+paths fail before a second source can disappear or inherit another raw digest.
+
+Unsupported-coverage diagnostics retain their first error line and append each
+actually omitted unit's path, raw digest, resolution kind, and selected root.
+These are audit data, **not** trusted-core classification, filesystem identity,
+or permission to weaken the conservative coverage guard. No metadata value grants
+an exhaustive-proof claim. Arbitrary external file reads outside the shared
+loader graph are not silently attested by these records.
+`fixtures/test_loader_metadata.py` checks diamond and alias dedup, actual selected
+roots, inherited projection, conflicting paths in both orders, the standard empty
+BLAKE3 vector, and comment-only raw changes that leave merged/projected bytes
+identical. Its direct digest check reads the source independently of loader
+rewriting, using the established shared BLAKE3 implementation; it is not a diverse
+cryptographic implementation claim. The final review gate builds this probe from
+source with the proved S3 compiler and records that producer digest explicitly.
+
 ### Data model and arguments
 
 `NativeCliCommand` holds a command tag, source/output/library-directory byte
@@ -192,8 +226,8 @@ Help is top-level only, and help/spec take no additional arguments.
 ### Lifecycle and failure semantics
 
 1. Parse the entire command boundary before loading source or writing artifacts.
-2. Load through the shared resolver, compile through `ultra_compile`, then run
-   `checker_run` with a 4096-state budget. Never suppress compiler/checker errors.
+2. Load through the shared resolver, reject uncertain model coverage, compile
+   through `ultra_compile`, then run `checker_run` with a 4096-state budget. Never suppress compiler/checker errors.
 3. For check, report exactly the separate compiler/checker outcomes.
 4. For build/run, reject missing or nonzero-arity `main` and use only
    `ultra_build_native_arm64_os` with target OS 0 (macOS).

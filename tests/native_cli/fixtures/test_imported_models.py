@@ -2,6 +2,7 @@
 """Direct/relative/bare schema coverage; old false-proof reproduction is explicit."""
 import argparse
 import json
+import re
 from pathlib import Path
 import shutil
 
@@ -10,6 +11,12 @@ from test_source_preservation import REVIEWED_CANDIDATE_SHA256
 
 MODEL = "state Counter\nreg n 0..2 0\ninv limited reg_bound n <= 1\ntx STEP ()\n  guard n < 2\n  n += 1\nend\n"
 UNSUPPORTED = b"ultra-native: model checking with library-root imports is unsupported\n"
+
+
+def expect_unsupported(result):
+    assert result.returncode == 1 and result.stdout == b"" and result.stderr.startswith(UNSUPPORTED), result
+    omitted = result.stderr[len(UNSUPPORTED):].splitlines()
+    assert omitted and all(re.fullmatch(rb"  omitted: path=`.+` raw-blake3=[0-9a-f]{64} kind=(LibraryRoot|ProjectRelative) root=`.*` projection=Excluded", row) for row in omitted), result
 
 
 def main():
@@ -54,7 +61,7 @@ def main():
         if label == "bare" and args.expect_vulnerable:
             assert result.returncode == 0 and b"states:0 exhaustive:true" in result.stdout, result
         elif label == "bare":
-            assert (result.returncode, result.stdout, result.stderr) == (1, b"", UNSUPPORTED), result
+            expect_unsupported(result)
         else:
             assert result.returncode == 1 and result.stdout == b"" and b"invariant violated: limited" in result.stderr, result
     # No package-path whitelist grants trust, even for a package named std.
@@ -67,17 +74,17 @@ def main():
     if args.expect_vulnerable:
         assert result.returncode == 0 and b"exhaustive:true" in result.stdout, result
     else:
-        assert (result.returncode, result.stdout, result.stderr) == (1, b"", UNSUPPORTED), result
+        expect_unsupported(result)
         # Reject both safe and unsafe model imports when origin/coverage is unknown,
         # rather than pretending the decision is a successful invariant proof.
         package.write_text(MODEL.replace("<= 1", "<= 2"))
         safe_bare = harness.run([candidate, "check", sources["bare"]], "safe-model-still-unsupported", cwd=harness.output)
-        assert (safe_bare.returncode, safe_bare.stdout, safe_bare.stderr) == (1, b"", UNSUPPORTED), safe_bare
+        expect_unsupported(safe_bare)
         for command in ("build", "run"):
             destination = harness.output / ("unsupported-" + command)
             extra = ["-o", destination] if command == "build" else []
             result = harness.run([candidate, command, sources["bare"], *extra], "coverage-" + command, cwd=harness.output)
-            assert (result.returncode, result.stdout, result.stderr) == (1, b"", UNSUPPORTED), result
+            expect_unsupported(result)
             assert not destination.exists()
         # Expose the deliberate conservative overrejection: even when every model
         # declaration is in the root, an excluded model-free package is unsupported.
@@ -88,7 +95,7 @@ def main():
         safe_model = MODEL.replace("<= 1", "<= 2")
         (root_model / "main.ultra").write_text("use sample\n" + safe_model + "io main ()\n  return 0\nend\n")
         result = harness.run([candidate, "check", root_model / "main.ultra"], "root-model-pure-library-unsupported", cwd=harness.output)
-        assert (result.returncode, result.stdout, result.stderr) == (1, b"", UNSUPPORTED), result
+        expect_unsupported(result)
         control = harness.output / "safe-root-no-imports.ultra"
         control.write_text(safe_model)
         result = harness.run([candidate, "check", control], "safe-root-no-imports-control", cwd=harness.output)
@@ -96,7 +103,7 @@ def main():
         actor = harness.output / "core-actor-model.ultra"
         actor.write_text("use actor/actor\nio main ()\n  return 0\nend\n")
         result = harness.run([candidate, "check", actor, "--lib-dir", repo / "lib"], "core-actor-model-unsupported", cwd=harness.output)
-        assert (result.returncode, result.stdout, result.stderr) == (1, b"", UNSUPPORTED), result
+        expect_unsupported(result)
     # Deliberate model-free std semantics remain accepted; do not include core
     # schemas as application state or infer trusted origin merely from a name.
     core = harness.output / "model-free-core.ultra"
