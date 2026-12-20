@@ -29,7 +29,7 @@ def main():
     args = parser.parse_args()
     if args.candidate and not args.candidate_stage:
         parser.error("--candidate requires an explicit --candidate-stage")
-    candidate_stage = args.candidate_stage if args.candidate else "seed-built-S1"
+    candidate_stage = args.candidate_stage if args.candidate else "current-producer-S1-built-consumer-C1"
     repo = Path(__file__).resolve().parents[3]
     harness = NativeHarness(args.seed, args.output_dir, repo)
     candidate = harness.output / "ultra-native-tested"
@@ -37,7 +37,8 @@ def main():
         shutil.copyfile(Path(args.candidate).resolve(strict=True), candidate)
         candidate.chmod(0o755)
     else:
-        harness.build(repo / "examples/ultra", candidate, "build-native-cli")
+        producer_bridge = harness.build_producer_bridge()
+        harness.build(repo / "examples/ultra", candidate, "current-producer-S1-builds-native-consumer-C1", producer_bridge)
     harness.record_artifact("native_cli", candidate, candidate_stage, args.candidate)
     if args.expect_vulnerable:
         assert sha256(candidate) == REVIEWED_CANDIDATE_SHA256

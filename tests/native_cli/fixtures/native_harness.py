@@ -3,6 +3,8 @@ import base64
 import hashlib
 import json
 import os
+import resource
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -56,6 +58,14 @@ class NativeHarness:
                     digest.update(path.read_bytes())
         return digest.hexdigest()
 
+    def build_producer_bridge(self):
+        # Explicit stratum: historical S0 sees ONLY the compiler producer graph,
+        # never the new-builtin artifact consumer. No fallback or copied bridge.
+        bridge = self.build(self.repo / "examples/ultrac", self.output / "ultrac-producer-bridge-S1",
+                            "S0-builds-current-producer-bridge-S1")
+        self.record_artifact("compiler_producer_bridge", bridge, "seed-built-producer-S1")
+        return bridge
+
     def record_artifact(self, role, path, stage, source=None):
         artifact = {"path": str(Path(path).resolve(strict=True)),
                     "sha256": sha256(path), "stage": stage}
@@ -76,7 +86,7 @@ class NativeHarness:
             f'(allow process-exec (literal {literal}) (subpath {directory}) {run_rule})'
         )
 
-    def run(self, argv, name, timeout=90, cwd=None, library_path=None, allow_run_executables=True):
+    def run(self, argv, name, timeout=90, cwd=None, library_path=None, allow_run_executables=True, file_size_limit=None):
         argv = [str(arg) for arg in argv]
         launch = [str(self.sandbox), "-p", self.policy(allow_run_executables), *argv]
         started = time.time_ns()
@@ -84,9 +94,18 @@ class NativeHarness:
         environment = {"PATH": ""}
         if library_path is not None:
             environment["ULTRA_LIB_PATH"] = str(library_path)
+        child_limits = None
+        if file_size_limit is not None:
+            assert isinstance(file_size_limit, int) and file_size_limit >= 0
+            # Trusted fault scenario: real kernel EFBIG, not a mocked writer.
+            # This fixture driver is single-threaded on the limit-test paths.
+            def child_limits():
+                resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
         try:
             result = subprocess.run(launch, cwd=cwd or self.repo, env=environment,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                                    preexec_fn=child_limits)
         except subprocess.TimeoutExpired as failure:
             timed_out = True
             result = subprocess.CompletedProcess(launch, -1, failure.stdout or b"", failure.stderr or b"")
@@ -94,6 +113,7 @@ class NativeHarness:
             "name": name, "argv": argv, "launcher": launch, "cwd": str(cwd or self.repo),
             "started_ns": started, "finished_ns": time.time_ns(), "returncode": result.returncode,
             "timed_out": timed_out, "environment": environment,
+            "file_size_limit": file_size_limit,
             "stdout_base64": base64.b64encode(result.stdout).decode(),
             "stderr_base64": base64.b64encode(result.stderr).decode(),
             "stdout": result.stdout.decode("utf-8", errors="backslashreplace"),

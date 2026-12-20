@@ -47,6 +47,7 @@ def main():
     assert all(sha256(path) == expected_sha for path in candidates.values())
     loader, loader_proof = run(Path("fixtures/test_loader.py"), "loader")
     assert loader["S2_sha256"] == loader["S3_sha256"] == loader["source_capsule_rebuild_sha256"]
+    assert commands["producer_bridge_sha256"] == loader["bridge_S1_sha256"]
     compiler = Path(loader_proof["artifacts"]["compiler_S3"]["path"])
     assert sha256(compiler) == loader["S3_sha256"]
     metadata, metadata_proof = run(Path("fixtures/test_loader_metadata.py"), "loader-metadata",
@@ -54,26 +55,34 @@ def main():
     assert metadata["probe_compiler_stage"] == "postbridge-S3"
     assert metadata_proof["artifacts"]["compiler"]["sha256"] == loader["S3_sha256"]
     probe = Path(metadata_proof["artifacts"]["metadata_probe"]["path"])
-    graph_result = harness.run([probe, repo / "examples/ultrac", repo / "lib"], "compiler-source-graph-S3-probe")
-    assert graph_result.returncode == 0 and graph_result.stderr == b"", graph_result
-    graph = json.loads(graph_result.stdout)
-    assert graph["error"] == "" and graph["units"]
-    graph_path = harness.output / "compiler-source-graph.json"
-    graph_path.write_text(json.dumps({"entry": str(repo / "examples/ultrac"),
-                                     "lib_dir": str(repo / "lib"), "units": graph["units"],
-                                     "probe_sha256": sha256(probe), "probe_compiler_sha256": sha256(compiler),
-                                     "trusted_core_classification_claimed": False}, sort_keys=True, indent=2) + "\n")
+    def record_source_graph(role, entry):
+        result = harness.run([probe, entry, repo / "lib"], role + "-source-graph-S3-probe")
+        assert result.returncode == 0 and result.stderr == b"", result
+        graph = json.loads(result.stdout)
+        assert graph["error"] == "" and graph["units"]
+        path = harness.output / (role + "-source-graph.json")
+        path.write_text(json.dumps({"entry": str(entry), "lib_dir": str(repo / "lib"), "units": graph["units"],
+                                    "probe_sha256": sha256(probe), "probe_compiler_sha256": sha256(compiler),
+                                    "trusted_core_classification_claimed": False}, sort_keys=True, indent=2) + "\n")
+        return path, graph
+
+    graph_path, producer_graph = record_source_graph("compiler", repo / "examples/ultrac")
+    consumer_graph_path, consumer_graph = record_source_graph("consumer", repo / "examples/ultra")
+    artifact_source = str(repo / "lib/compiler/artifact.ultra")
+    assert artifact_source not in [u["path"] for u in producer_graph["units"]], "S0 producer graph must exclude builtin112 consumer"
+    assert artifact_source in [u["path"] for u in consumer_graph["units"]], "consumer graph must actually use the exclusive writer"
     for stage, candidate in candidates.items():
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),
                               ("test_launch_status.py", "launch"),
                               ("test_distinct_module_paths.py", "distinct-paths"),
-                              ("test_key_namespaces.py", "key-namespaces")):
+                              ("test_key_namespaces.py", "key-namespaces"),
+                              ("test_artifact_write.py", "artifact-write")):
             extra = ["--candidate", candidate, "--candidate-stage", stage]
-            if script == "test_key_namespaces.py":
+            if script in ("test_key_namespaces.py", "test_artifact_write.py"):
                 extra.extend(["--compiler", compiler, "--compiler-stage", "postbridge-S3"])
             data, provenance = run(Path("fixtures") / script, label + "-" + stage, extra)
-            if script == "test_key_namespaces.py":
+            if script in ("test_key_namespaces.py", "test_artifact_write.py"):
                 assert provenance["artifacts"]["compiler"]["sha256"] == loader["S3_sha256"]
             assert data["candidate_sha256"] == expected_sha and data["candidate_stage"] == stage
             assert provenance["artifacts"]["native_cli"]["sha256"] == expected_sha
@@ -87,9 +96,10 @@ def main():
     assert harness.source_digest() == harness.provenance["sources_sha256"]
     summary = {"passed": True, "source_revision": harness.provenance["source_revision"],
                "sources_sha256": harness.provenance["sources_sha256"], "candidate_sha256": expected_sha,
-               "candidate_stages_tested_by_safety_suites": list(candidates), "safety_suites_per_stage": 5, "suites": suites,
+               "candidate_stages_tested_by_safety_suites": list(candidates), "safety_suites_per_stage": 6, "suites": suites,
                "compiler_S2_equals_S3_and_capsule": True, "cli_S2_equals_S3": True,
                "compiler_source_graph": str(graph_path), "compiler_source_graph_sha256": sha256(graph_path),
+               "consumer_source_graph": str(consumer_graph_path), "consumer_source_graph_sha256": sha256(consumer_graph_path),
                "compiler_pulled_source_capsule_sha256": loader["pulled_source_capsule_sha256"],
                "historical_seed_product_equality_required": False, "arbitrary_convergence_loop_used": False,
                "production_cutover_allowed": False}

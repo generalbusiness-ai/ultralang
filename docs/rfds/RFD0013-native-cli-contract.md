@@ -64,8 +64,10 @@ adds behavior-level gates without rewriting that historical document.
 The experimental artifact is separate from the stable `ultra` and existing `ultrac`:
 
 ```sh
-# SEED is a verified, pinned native ultrac, not the Rust CLI.
+# S0 sees only the producer graph; builtin112 consumer is a separate stratum.
 /usr/bin/env -i PATH='' "$SEED" build --native --target macos-arm64 \
+  examples/ultrac --lib-dir lib -o /absolute/current-producer-S1
+/usr/bin/env -i PATH='' /absolute/current-producer-S1 build --native --target macos-arm64 \
   examples/ultra --lib-dir lib -o /absolute/ultra-native-experimental
 
 /absolute/ultra-native-experimental build 'project with spaces' -o 'out/my tool'
@@ -115,6 +117,9 @@ creation. For example, `inspect 1234` does not interpret `1234` as a checkpoint 
 - `lib/compiler/loader.ultra`: shared loader extracted mechanically from
   `examples/ultrac/main.ultra` (`uc_set_err` through `uc_contains_sub`) plus the
   `UltracLoader` layout formerly in `examples/ultrac/schema.ultra`.
+- `lib/compiler/artifact.ultra`: standalone consumer of `file_write_new` (RFD0014),
+  with explicit mode 493 (`0755`) for executable output. It is **not** imported
+  by `compiler/lib` or the `ultrac` producer graph; S0 cannot parse builtin112.
 - `compiler/ir`, `compiler/arm64`, and `std/checker`: the existing compiler and
   model-checker implementations. There is no second language parser or checker.
 - `tests/native_cli/contract.json`: command expectations and the Rust/native
@@ -257,9 +262,11 @@ Help is top-level only, and help/spec take no additional arguments.
    through `ultra_compile`, then run `checker_run` with a 4096-state budget. Never suppress compiler/checker errors.
 3. For check, report exactly the separate compiler/checker outcomes.
 4. For build/run, reject missing or nonzero-arity `main` and use only
-   `ultra_build_native_arm64_os` with target OS 0 (macOS).
+   `ultra_emit_native_arm64_os` with target OS 0 (macOS), followed by the
+   standalone `ultra_write_native_exe_new` consumer.
 5. For build/run, reject every destination which `path_stat` reports as existing,
-   then emit the native artifact. This covers direct/relative/absolute aliases,
+   then use OS-exclusive create-new with FD-bound permissions. This protects
+   existing destinations even if they appear after preflight, covering aliases,
    imported sources, symlinks, hardlinks, and existing artifacts without pretending
    lexical normalization establishes filesystem identity. For run, use a temporary
    absolute path, inherit stdio, remove it on normal return, and propagate status.
@@ -299,12 +306,27 @@ Its isolated source-byte/alias regression is `fixtures/test_source_preservation.
 its old-candidate reproduction mode is pinned to the immutable reviewed artifact.
 This conservative policy deliberately rejects overwrite of previous build outputs.
 
-Temporary run output currently uses an absolute timestamp-derived name and
-rejects an existing path before writing. The runtime writer still unlinks then writes;
-this is **not exclusive creation**, and normal cleanup does not cover forced
-termination. This experimental convenience is not a secure hostile-shared-directory
-contract. Production promotion requires a runtime-owned exclusive temporary
-artifact lifecycle, with permissions, collision handling, and signal cleanup tests.
+The user CLI now consumes the independently reviewed `file_write_new` producer
+boundary, preserving the fresh-only policy: O_CREAT|O_EXCL|O_CLOEXEC, initial
+permissions no broader than `0600`, checked writes, FD-bound fchmod to `0755` and checked
+close. A successful preflight is not authority to replace anything. Status -2
+retains the existing-destination diagnostic, -1 identifies invalid/pre-create
+failure, -3 explicitly warns that a partial artifact may remain, and -4 is
+unsupported before effects. No failure path blindly unlinks or retries a destination.
+The separate existing `ultrac` writer is not silently redefined by this consumer.
+
+`fixtures/test_artifact_write.py` exercises real byte/mode behavior, six existing
+object kinds (including dangling symlink), invalid/pre-create failures, actual
+kernel EFBIG post-create failure with retained partial artifacts, and concurrent
+build attempts with exactly one successful complete executable. It tests the
+actual S2 and S3 CLI artifacts, not a mocked writer result.
+
+Temporary run output still uses an absolute timestamp-derived name. Exclusive
+creation prevents clobbering, but does not establish pathname ownership after
+close; normal pathname cleanup does not cover forced termination or replacement
+by another actor. There is no durability/atomic-replacement guarantee. Production
+promotion still requires a runtime-owned private workspace/temporary artifact
+lifecycle, collision policy, anchored ownership, and signal cleanup tests.
 Do not disguise that missing primitive with an application-specific workaround.
 
 ### Compatibility decisions required before production cutover
@@ -349,16 +371,18 @@ No missing feature is approved for removal by authorizing this first slice.
 ### Validation and provenance
 
 `tests/native_cli/test_review_regressions.py` is the final stage-lineage gate. It
-source-builds the declared CLI S1/S2/S3 chain and compiler S1/S2/S3/capsule chain,
+source-builds S0 -> current producer S1 before parsing any new-builtin consumer,
+then consumer C1 -> CLI S2 -> CLI S3 and compiler S1/S2/S3/capsule chains,
 then runs every source-preservation, imported-model, conflicting-module-path,
 launch-status, and key-namespace regression on the actual **S2 and S3** CLI bytes. Resolver
 probes use the actual S3 CLI/compiler. Each result and provenance names the tested
 stage and digest, with executable cross-checks against its producer proof.
 Copying those already-proved bytes into a child sandbox is an explicit test input,
 not another source-build proof. No prebuilt bridge replaces a recorded build.
-Standalone safety suites without `--candidate` explicitly report `seed-built-S1`;
-they are not proof about the post-bridge final candidate. Earlier raw S1 safety
-runs remain preserved and must not be relabeled as S2/S3 coverage.
+Standalone consumer safety suites without `--candidate` now explicitly build
+and record the current producer S1, then report `current-producer-S1-built-consumer-C1`.
+They are not proof about a self-rebuilt S2/S3 candidate. Earlier seed-built-S1
+safety runs remain preserved and must not be relabeled as S2/S3 coverage.
 
 Run on macOS ARM64 with a verified pinned seed and new output directories:
 

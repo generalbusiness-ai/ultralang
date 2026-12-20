@@ -49,7 +49,7 @@ def main():
     assert sha256(stage2) == sha256(stage3), "current-source S2 == S3 fixed point failed"
     immediate_fixed_point = sha256(bridge) == sha256(stage2)
     harness.record_artifact("historical_main_compiler", before, "old-seed-product")
-    harness.record_artifact("compiler_bridge", bridge, "seed-built-S1")
+    harness.record_artifact("compiler_bridge", bridge, "seed-built-producer-S1")
     harness.record_artifact("compiler_S2", stage2, "postbridge-S2")
     harness.record_artifact("compiler_S3", stage3, "postbridge-S3")
     fixtures = Path(__file__).resolve().parent

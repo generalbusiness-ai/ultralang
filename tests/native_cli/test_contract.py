@@ -47,7 +47,9 @@ def main():
     fixtures = harness.output / "fixtures with spaces and 'quotes' $;"
     shutil.copytree(contract_path.parent / "fixtures", fixtures)
     source = fixtures / "args.ultra"
-    bridge = harness.build(repo / "examples/ultra", harness.output / "ultra-native-seed-built", "build-native-cli-with-pinned-seed")
+    producer_bridge = harness.build_producer_bridge()
+    bridge = harness.build(repo / "examples/ultra", harness.output / "ultra-native-consumer-C1",
+                           "current-producer-S1-builds-new-builtin-consumer-C1", producer_bridge)
     candidate = harness.output / "ultra-native-experimental"
     result = harness.run([bridge, "build", repo / "examples/ultra", "--lib-dir", repo / "lib", "-o", candidate], "native-cli-builds-itself-S2")
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), result
@@ -55,7 +57,7 @@ def main():
     result = harness.run([candidate, "build", repo / "examples/ultra", "--lib-dir", repo / "lib", "-o", next_candidate], "native-cli-builds-itself-S3")
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), result
     assert sha256(candidate) == sha256(next_candidate), "native CLI current-source S2 == S3 failed"
-    harness.record_artifact("native_cli_bridge", bridge, "seed-built-S1")
+    harness.record_artifact("native_cli_consumer_C1", bridge, "current-producer-S1-built-consumer-C1")
     harness.record_artifact("native_cli", candidate, "postbridge-S2")
     harness.record_artifact("native_cli_next", next_candidate, "postbridge-S3")
     paths = {"source": str(source), "fixtures": str(fixtures), "lib": str(repo / "lib"),
@@ -115,7 +117,8 @@ def main():
                "literal_argv_ascii_bytes": 127, "literal_argv_random_cases": 64, "literal_argv_random_seed": 1313,
                "candidate": str(candidate), "candidate_sha256": sha256(candidate),
                "candidate_stage": "postbridge-S2", "next_candidate_stage": "postbridge-S3",
-               "pinned_seed_bridge_candidate_sha256": sha256(bridge),
+               "producer_bridge_sha256": sha256(producer_bridge),
+               "consumer_C1_sha256": sha256(bridge), "consumer_C1_equals_S2": sha256(bridge) == sha256(candidate),
                "selfbuilt_current_source_S2_equals_S3": sha256(candidate) == sha256(next_candidate),
                "contract_sha256": sha256(contract_path), "production_cutover_allowed": False}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")

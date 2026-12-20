@@ -63,8 +63,8 @@ def main():
         parser.error("--candidate requires --candidate-stage")
     if args.compiler and not args.compiler_stage:
         parser.error("--compiler requires --compiler-stage")
-    candidate_stage = args.candidate_stage if args.candidate else "seed-built-S1"
-    compiler_stage = args.compiler_stage if args.compiler else "seed-built-S1"
+    compiler_stage = args.compiler_stage if args.compiler else "seed-built-producer-S1"
+    candidate_stage = args.candidate_stage if args.candidate else "built-by-" + compiler_stage
     repo = Path(__file__).resolve().parents[3]
     harness = NativeHarness(args.seed, args.output_dir, repo)
     reference = Path(args.rust_reference).resolve(strict=True)
@@ -80,15 +80,16 @@ def main():
     (harness.output / "rust-reference-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
     compiler = harness.output / "ultrac-current"
     candidate = harness.output / "ultra-native"
-    for external, destination, source, label in (
-        (args.compiler, compiler, repo / "examples/ultrac", "build-current-ultrac"),
-        (args.candidate, candidate, repo / "examples/ultra", "build-native-cli"),
-    ):
-        if external:
-            shutil.copyfile(Path(external).resolve(strict=True), destination)
-            destination.chmod(0o755)
-        else:
-            harness.build(source, destination, label)
+    if args.compiler:
+        shutil.copyfile(Path(args.compiler).resolve(strict=True), compiler)
+        compiler.chmod(0o755)
+    else:
+        harness.build(repo / "examples/ultrac", compiler, "S0-builds-current-producer-S1")
+    if args.candidate:
+        shutil.copyfile(Path(args.candidate).resolve(strict=True), candidate)
+        candidate.chmod(0o755)
+    else:
+        harness.build(repo / "examples/ultra", candidate, "current-producer-builds-native-consumer", compiler)
     harness.record_artifact("native_cli", candidate, candidate_stage, args.candidate)
     harness.record_artifact("compiler", compiler, compiler_stage, args.compiler)
     cases = json.loads(Path(__file__).with_name("resolver_cases.json").read_text())["cases"]
