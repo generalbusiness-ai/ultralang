@@ -260,6 +260,27 @@ class BootstrapContracts(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "must not exist"):
             boot.install_archive(archive, boot.digest(archive), installed.parent.parent)
 
+    def test_candidate_archives_are_reproducible_across_output_paths_and_mtimes(self):
+        source = self.root / "source"
+        (source / "lib/std").mkdir(parents=True)
+        library = source / "lib/std/math.ultra"
+        library.write_text("fn identity (x:i64) -> i64\n  x\n")
+        compiler = self.root / "compiler"
+        compiler.write_bytes(b"test candidate compiler")
+        fixture = self.root / "smoke.ultra"
+        fixture.write_text(boot.FIXTURE)
+        hashes = []
+        for name, timestamp in (("first output", 100), ("second output", 200)):
+            out = self.root / name
+            out.mkdir()
+            os.utime(library, (timestamp, timestamp))
+            archive, manifest = boot.package_candidate(boot.release_helpers(), compiler, fixture, source, out,
+                                                       "macos-arm64", "a" * 64, [])
+            self.assertEqual(manifest["commands"], ["ultrac"])
+            self.assertIn("candidate-manifest.json", manifest["contents"])
+            hashes.append(boot.digest(archive))
+        self.assertEqual(hashes[0], hashes[1])
+
     def test_selfhost_runner_forwarding_spaces_next_stage_and_failure(self):
         # This fake compiler exercises routing, not compiler correctness. Real proof is
         # --integration. Gate 4 MUST execute its emitted compiler through the runner.
@@ -326,6 +347,21 @@ def integration(seed: Path, out: Path):
         raise RuntimeError("changed-source bootstrap must pass without equality to historical seed")
     if report["bootstrap"]["host_s3_sha256"] == baseline["bootstrap"]["host_s3_sha256"]:
         raise RuntimeError("changed-source regression did not change the rebuilt artifact")
+    # Exercise the actual public candidate installer entrypoint, including spaces,
+    # not only its internal extraction function used by the build gate.
+    archive = baseline_args.out / baseline["archive"]["filename"]
+    prefix = out / "standalone prefix with spaces"
+    argv = [sys.executable, "-B", str(boot.ROOT / "scripts/bootstrap.py"), "install",
+            "--archive", str(archive), "--sha256", baseline["archive"]["sha256"], "--prefix", str(prefix)]
+    installed = subprocess.run(argv, capture_output=True, check=True)
+    policy = out / "standalone-install.sb"
+    boot.write_policy(policy, seed, out, out)
+    sandbox = boot.Sandbox(policy)
+    boot.check_fixture(sandbox, prefix / "bin/ultrac", prefix / "share/smoke.ultra", prefix / "lib",
+                       out / "standalone compiled program with spaces", prefix)
+    (out / "standalone-install.json").write_text(json.dumps({"success": True, "argv": argv,
+        "returncode": installed.returncode, "stdout": installed.stdout.decode(), "stderr": installed.stderr.decode(),
+        "policy": policy.read_text(), "calls": sandbox.calls}, indent=2) + "\n")
     (out / "changed-source-regression.json").write_text(json.dumps({
         "success": True, "baseline_sha256": baseline["bootstrap"]["host_s3_sha256"],
         "changed_sha256": report["bootstrap"]["host_s3_sha256"],
