@@ -251,9 +251,110 @@ class BootstrapContracts(unittest.TestCase):
         self.assertFalse(out.exists())
 
     def test_unsupported_isolation_fails_closed(self):
-        with patch.object(boot.platform, "system", return_value="Linux"):
+        with patch.object(boot.platform, "system", return_value="Plan9"):
             with self.assertRaisesRegex(RuntimeError, "no PATH-only fallback"):
                 boot.Sandbox(self.root / "policy")
+
+    def test_typed_host_defines_flags_and_registered_runtime_artifact(self):
+        for host, system, machine, os_name, arch in (
+                (boot.NativeHost.MACOS_ARM64, "Darwin", "arm64", "macos", "arm64"),
+                (boot.NativeHost.LINUX_ARM64, "Linux", "aarch64", "linux", "arm64"),
+                (boot.NativeHost.LINUX_X86_64, "Linux", "x86_64", "linux", "x86_64")):
+            with patch.object(boot.platform, "system", return_value=system), patch.object(boot.platform, "machine", return_value=machine):
+                self.assertEqual(boot.NativeHost.detect(), host)
+            self.assertEqual(host.build_flags, ("--native", "--target", host.value))
+            self.assertEqual(host.native_flags, ("--os", os_name, "--arch", arch))
+            self.assertIn(host.compiler_filename, {target.filename for target in target_formats.EXPECTED_TARGETS})
+
+    def test_one_fake_backend_owns_writer_execute_probe_and_shared_result_boundary(self):
+        events = []
+
+        class FakeBackend:
+            name = "unit-fake-backend"
+            target = "linux-arm64"
+            status = 0
+
+            def write_policy(self, path, *, seed, output, stages, unreadable_roots=()):
+                events.append(("write", seed, output, stages, unreadable_roots))
+                path.write_text("unit fixture policy")
+
+            def execute(self, policy, argv, *, cwd, env):
+                events.append(("execute", policy, argv, cwd, env))
+                return subprocess.CompletedProcess(argv, self.status, b"stdout\x00\xff", b"stderr\x00\xfe"), 0.01
+
+            def probe(self, runner):
+                events.append(("probe", runner.backend is self))
+                runner.run(["fixture executable", "arg with spaces"], env={"PATH": "unsafe", "SECRET": "not inherited"})
+                return {"backend": self.name, "unit_fixture_only": True}
+
+        backend = FakeBackend()
+        policy = self.root / "fake.policy"
+        backend.write_policy(policy, seed=self.root / "seed", output=self.root, stages=self.root,
+                             unreadable_roots=(self.root / "checkout",))
+        runner = boot.Sandbox(policy, backend=backend, phase="unit-fake-backend")
+        self.assertTrue(backend.probe(runner)["unit_fixture_only"])
+        self.assertEqual(events[-1][-1], {"PATH": "", "_": "fixture executable"})
+        self.assertEqual(events[-1][2], ["fixture executable", "arg with spaces"])
+        backend.status = 7
+        with self.assertRaises(boot.CommandFailure) as failure:
+            runner.run(["failing fixture", "spaced arg"], label="failure")
+        self.assertEqual(failure.exception.returncode, 7)
+        self.assertEqual(failure.exception.result.stdout, b"stdout\x00\xff")
+        self.assertEqual(failure.exception.result.stderr, b"stderr\x00\xfe")
+        self.assertEqual(runner.calls[-1]["returncode"], 7)
+        self.assertEqual(runner.calls[-1]["backend"], backend.name)
+
+    def test_backend_setup_errors_and_invalid_results_are_not_child_exit_failures(self):
+        class BrokenBackend:
+            name = "unit-broken-enforcer"
+            target = "linux-arm64"
+            result = None
+
+            def execute(self, policy, argv, *, cwd, env):
+                if self.result is None:
+                    raise OSError("kernel enforcement setup failed")
+                return self.result
+
+        backend = BrokenBackend()
+        runner = boot.Sandbox(self.root / "policy", backend=backend)
+        with self.assertRaises(OSError):
+            runner.run(["must not execute"])
+        self.assertIn("enforcement_error", runner.calls[-1])
+        self.assertNotIn("returncode", runner.calls[-1])
+        for result in ((subprocess.CompletedProcess([], 0, "not bytes", b""), 0.0),
+                       (subprocess.CompletedProcess([], 0, b"", b""), float("nan"))):
+            backend.result = result
+            with self.assertRaisesRegex(RuntimeError, "invalid isolation backend result") as failure:
+                runner.run(["bad backend result"])
+            self.assertNotIsInstance(failure.exception, boot.CommandFailure)
+
+    def test_fake_linux_host_drives_shared_bridge_helper_and_runtime_filename(self):
+        source = self.root / "source"
+        (source / "examples/ultrac").mkdir(parents=True)
+        (source / "lib").mkdir()
+        (source / "examples/ultrac/main.ultra").write_text("unit current compiler")
+        seed = self.root / "S0"
+        seed.write_bytes(b"old seed")
+        out = self.root / "output"
+        out.mkdir()
+
+        class FakeBackend:
+            name = "unit-fake-linux-not-kernel-proof"
+            target = "linux-arm64"
+
+            def execute(self, policy, argv, *, cwd, env):
+                Path(argv[argv.index("-o") + 1]).write_bytes(b"current compiler")
+                return subprocess.CompletedProcess(argv, 0, b"", b""), 0.0
+
+        runner = boot.Sandbox(self.root / "policy", backend=FakeBackend())
+        with contextlib.redirect_stdout(io.StringIO()):
+            compiler, _, _ = boot.bootstrap_current(boot.release_helpers(), runner, seed, source, out,
+                boot.source_inventory(source), host=boot.NativeHost.LINUX_ARM64)
+        self.assertEqual(compiler.name, "ultrac-linux-arm64")
+        self.assertEqual(runner.calls[0]["argv"][1:5], ["build", "--native", "--target", "linux-arm64"])
+        for call in runner.calls[1:3]:
+            self.assertEqual(call["argv"][1:7], ["build", "--native", "--os", "linux", "--arch", "arm64"])
+        self.assertTrue(all(call["backend"] == FakeBackend.name for call in runner.calls))
 
     def test_all_bootstrap_invocations_cross_runner_and_allow_changed_source(self):
         helpers = boot.release_helpers()

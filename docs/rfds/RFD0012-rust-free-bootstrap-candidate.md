@@ -155,6 +155,26 @@ inspector, never a developer-tool directory, and record actual invocations/gener
 permission; it is not a dependency of the mandatory source-build proof. The candidate
 workflow currently exercises only the mandatory profile.
 
+### Portable Enforcement Boundary
+
+A typed `NativeHost` selects one backend and derives registered host artifacts/native
+flags for the bridge, shared release helper, selfhost runner, installation, and installed
+regeneration. Backends are cohesive objects with exactly `write_policy`, `execute`, and
+`probe` methods, plus name/target metadata. `execute` returns actual byte-buffered process
+results and elapsed time even for nonzero exits; only the shared runner logs results,
+raises `CommandFailure`, and transparently forwards streams/status. Enforcement/setup
+errors are distinct from child exit failures. Adapters do not import the core exception
+class or duplicate orchestration, avoiding cyclic imports and exception-identity traps.
+
+The macOS backend retains the same minimal Seatbelt policy. The Linux adapter is assigned
+to `6bac4ef4` and must provide actual Landlock/seccomp execution/network restrictions and
+installed-only `unreadable_roots` enforcement; normal compiler execution must not allow
+Python merely because a trusted Python launcher exists outside confinement. Recognizing
+Linux ARM64/x86-64 as native target values is not a claim of exercised kernel/platform
+support: adapter availability/ABI/architecture checks fail closed, and Linux installation
+or default workflow support is not accepted until its real proof passes. Fake-backend
+contract tests establish only orchestration/API behavior, never Linux enforcement.
+
 ### Candidate Archive Contract and Installation
 
 The candidate is `ultrac`-only. `build`, `run`, and `test` require `--native` to avoid the

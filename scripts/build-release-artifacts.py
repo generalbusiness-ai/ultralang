@@ -44,7 +44,7 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -330,6 +330,11 @@ def inject_seed_into_zip(archive_path: Path, member_rel: str, seed_path: Path) -
     return True
 
 
+class NativeBootstrapHost(Protocol):
+    native_flags: tuple[str, ...]
+    compiler_filename: str
+
+
 def bootstrap_and_verify_cross_seeds(
     *,
     ultra_bin: Path | None,
@@ -339,19 +344,24 @@ def bootstrap_and_verify_cross_seeds(
     out_dir: Path,
     include_wasm: bool,
     runner: Callable[..., tuple[subprocess.CompletedProcess[bytes], float]] = run_cmd,
+    host: NativeBootstrapHost | None = None,
 ) -> tuple[Path, dict[str, Any], list[dict[str, Any]]]:
     """Runs S1 -> S2 -> S3 zero-`cc` bootstrap, proves `S2 == S3` bit-for-bit across all targets,
     and writes verified seed binaries into `out_dir`. `runner` owns executable isolation
-    when supplied; every stage (including Stage 1) crosses this boundary.
+    when supplied; every stage (including Stage 1) crosses this boundary. An explicit
+    host descriptor owns native flags/output identity; default callers retain auto-detection.
 
     Returns `(host_s3_copy_path, proof_dict, artifact_entries)`.
     """
-    host_flags = host_native_ultrac_flags()
+    host_flags = list(host.native_flags) if host is not None else host_native_ultrac_flags()
     if host_flags is None:
         raise RuntimeError(
             f"zero-cc native ultrac bootstrap requires macOS arm64, Linux arm64, or Linux x86_64 "
             f"(current host: {detect_host_target()})"
         )
+
+    if host is not None and host.compiler_filename not in {name for name, _, _ in CROSS_SEED_TARGETS}:
+        raise RuntimeError(f"host compiler is not a registered cross-seed artifact: {host.compiler_filename}")
 
     env_empty = {"PATH": ""}
     timings_ms: dict[str, float] = {}
@@ -518,7 +528,7 @@ def bootstrap_and_verify_cross_seeds(
             )
 
         # Persist host S3 copy to match the corresponding seed file in out_dir
-        host_seed_name = {
+        host_seed_name = host.compiler_filename if host is not None else {
             ("--os", "macos", "--arch", "arm64"): "ultrac-macos-arm64",
             ("--os", "linux", "--arch", "arm64"): "ultrac-linux-arm64",
             ("--os", "linux", "--arch", "x86_64"): "ultrac-linux-x86_64",

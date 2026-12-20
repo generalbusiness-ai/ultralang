@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from enum import Enum
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -20,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from typing import Protocol
 
 sys.dont_write_bytecode = True
 from bootstrap_targets import EXPECTED_TARGETS, TargetFormatError, parse_target
@@ -43,13 +46,68 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+class NativeHost(Enum):
+    MACOS_ARM64 = "macos-arm64"
+    LINUX_ARM64 = "linux-arm64"
+    LINUX_X86_64 = "linux-x86_64"
+
+    @classmethod
+    def detect(cls):
+        names = {("Darwin", "arm64"): cls.MACOS_ARM64, ("Linux", "aarch64"): cls.LINUX_ARM64,
+                 ("Linux", "arm64"): cls.LINUX_ARM64, ("Linux", "x86_64"): cls.LINUX_X86_64}
+        try:
+            return names[(platform.system(), platform.machine())]
+        except KeyError:
+            raise RuntimeError(f"unsupported isolation/seed host: {platform.system()}/{platform.machine()}; "
+                               "no PATH-only fallback") from None
+
+    @property
+    def compiler_filename(self) -> str:
+        name = f"ultrac-{self.value}"
+        if not any(target.filename == name for target in EXPECTED_TARGETS):
+            raise RuntimeError(f"host target lacks a registered artifact: {self.value}")
+        return name
+
+    @property
+    def build_flags(self) -> tuple[str, ...]:
+        return ("--native", "--target", self.value)
+
+    @property
+    def native_flags(self) -> tuple[str, ...]:
+        return {NativeHost.MACOS_ARM64: ("--os", "macos", "--arch", "arm64"),
+                NativeHost.LINUX_ARM64: ("--os", "linux", "--arch", "arm64"),
+                NativeHost.LINUX_X86_64: ("--os", "linux", "--arch", "x86_64")}[self]
+
+
 def host_target() -> str:
-    names = {("Darwin", "arm64"): "macos-arm64", ("Linux", "aarch64"): "linux-arm64",
-             ("Linux", "x86_64"): "linux-x86_64"}
-    try:
-        return names[(platform.system(), platform.machine())]
-    except KeyError:
-        raise RuntimeError(f"unsupported seed host: {platform.system()}/{platform.machine()}") from None
+    return NativeHost.detect().value
+
+
+class IsolationBackend(Protocol):
+    name: str
+    target: str
+
+    def write_policy(self, path: Path, *, seed: Path, output: Path, stages: Path,
+                     unreadable_roots: tuple[Path, ...] = ()) -> None: ...
+
+    def execute(self, policy: Path, argv: list[str], *, cwd: Path | None,
+                env: dict[str, str]) -> tuple[subprocess.CompletedProcess[bytes], float]: ...
+
+    def probe(self, runner: "Sandbox") -> dict: ...
+
+
+def backend_for_host(host: NativeHost) -> IsolationBackend:
+    if host == NativeHost.MACOS_ARM64:
+        backend = MacOSBackend(host.value)
+    else:
+        try:
+            from bootstrap_linux import LinuxBackend
+        except ImportError as error:
+            raise RuntimeError("Linux isolation adapter is not installed; no PATH-only fallback") from error
+        backend = LinuxBackend(host.value)
+    if backend.target != host.value:
+        raise RuntimeError("isolation backend/host target mismatch")
+    return backend
 
 
 @dataclass(frozen=True)
@@ -116,27 +174,60 @@ class CommandFailure(RuntimeError):
                          + result.stderr.decode("utf-8", "replace"))
 
 
+class MacOSBackend:
+    name = "macos-seatbelt"
+
+    def __init__(self, target: str):
+        if target != NativeHost.MACOS_ARM64.value or platform.system() != "Darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+            raise RuntimeError("bootstrap proof requires supported macOS sandbox-exec; no PATH-only fallback")
+        self.target = target
+
+    def write_policy(self, path: Path, *, seed: Path, output: Path, stages: Path,
+                     unreadable_roots: tuple[Path, ...] = ()) -> None:
+        write_policy(path, seed, output, stages, unreadable_roots=unreadable_roots)
+
+    def execute(self, policy: Path, argv: list[str], *, cwd: Path | None,
+                env: dict[str, str]) -> tuple[subprocess.CompletedProcess[bytes], float]:
+        start = time.monotonic()
+        result = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(policy), *argv],
+                                cwd=cwd, env=env, capture_output=True, timeout=180)
+        return result, time.monotonic() - start
+
+    def probe(self, runner: "Sandbox") -> dict:
+        return prove_isolation(runner)
+
+
 class Sandbox:
-    """Every compiler and descendant inherits deny-by-default exec + no networking."""
-    def __init__(self, policy: Path, *, phase: str = "mandatory-no-toolchain"):
-        if platform.system() != "Darwin" or not Path("/usr/bin/sandbox-exec").is_file():
-            raise RuntimeError("bootstrap proof requires macOS sandbox-exec; no PATH-only fallback")
+    """Shared argv/logging/result boundary; one backend owns enforcement, not exceptions."""
+    def __init__(self, policy: Path, *, phase: str = "mandatory-no-toolchain",
+                 backend: IsolationBackend | None = None):
+        self.backend = backend if backend is not None else backend_for_host(NativeHost.detect())
         self.policy = policy.resolve()
         self.phase = phase
         self.calls = []
 
     def run(self, argv, *, cwd=None, env=None, label=""):
         argv = [str(a) for a in argv]
-        start = time.monotonic()
-        result = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(self.policy), *argv],
-                                cwd=cwd, env={"PATH": "", "_": argv[0]}, capture_output=True, timeout=180)
-        self.calls.append({"argv": argv, "label": label, "profile": self.phase,
-                           "environment": {"PATH": "", "_": argv[0]}, "returncode": result.returncode,
-                           "stdout": result.stdout.decode("utf-8", "replace"),
-                           "stderr": result.stderr.decode("utf-8", "replace")})
+        if not argv:
+            raise RuntimeError("isolation runner requires executable argv")
+        environment = {"PATH": "", "_": argv[0]}
+        context = {"argv": argv, "label": label, "profile": self.phase, "backend": self.backend.name,
+                   "environment": environment}
+        try:
+            result, elapsed = self.backend.execute(self.policy, argv, cwd=cwd, env=environment)
+            if (not isinstance(result, subprocess.CompletedProcess) or type(result.returncode) is not int
+                    or not isinstance(result.stdout, bytes) or not isinstance(result.stderr, bytes)
+                    or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed < 0):
+                raise RuntimeError("invalid isolation backend result (requires bytes and actual status)")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            self.calls.append(dict(context, enforcement_error=str(error)))
+            raise
+        self.calls.append(dict(context, returncode=result.returncode,
+                               stdout=result.stdout.decode("utf-8", "replace"),
+                               stderr=result.stderr.decode("utf-8", "replace")))
         if result.returncode:
             raise CommandFailure(argv, label, result)
-        return result, time.monotonic() - start
+        return result, elapsed
 
 
 def write_policy(path: Path, seed: Path, output: Path, stages: Path, *,
@@ -184,7 +275,7 @@ def prove_isolation(sandbox: Sandbox) -> dict:
     network_policy = sandbox.policy.with_name("network-probe.sb")
     network_policy.write_text(sandbox.policy.read_text() +
                               f'\n(allow process-exec (subpath {json.dumps(str(Path(sys.executable).resolve().parent.parent))}))\n')
-    network = Sandbox(network_policy)
+    network = Sandbox(network_policy, backend=sandbox.backend, phase="trusted-network-probe")
     network.run([str(Path(sys.executable).resolve()), "-c",
                  "import socket,sys\ntry:\n s=socket.socket(); s.connect(('127.0.0.1',9))\n"
                  "except PermissionError: sys.exit(0)\nexcept OSError: sys.exit(2)\nsys.exit(3)"], label="deny-network")
@@ -302,8 +393,10 @@ def source_inventory(source: Path) -> dict[str, str]:
     return {str(p.relative_to(source)): digest(p) for p in paths}
 
 
-def bootstrap_current(helpers, sandbox, seed: Path, source: Path, out: Path, inputs: dict):
+def bootstrap_current(helpers, sandbox, seed: Path, source: Path, out: Path, inputs: dict,
+                      host: NativeHost | None = None):
     """Exactly one declared cold bridge, followed by the unchanged same-version gate."""
+    host = NativeHost.detect() if host is None else host
     stages = out / "bootstrap-stages"
     stages.mkdir()
     bridge = stages / "S1-current-source-old-generator"
@@ -330,7 +423,7 @@ def bootstrap_current(helpers, sandbox, seed: Path, source: Path, out: Path, inp
                                    "size_bytes": snapshot.stat().st_size, "role": "current-source current-generator"}
         return result
 
-    run([str(seed), "build", "--native", "--target", "macos-arm64", str(source / "examples/ultrac"),
+    run([str(seed), "build", *host.build_flags, str(source / "examples/ultrac"),
          "--lib-dir", str(source / "lib"), "-o", str(bridge)], cwd=source, label="declared-cold-bridge")
     bridge.chmod(0o755)
     records["S1"] = {"path": str(bridge), "sha256": digest(bridge), "size_bytes": bridge.stat().st_size,
@@ -338,7 +431,7 @@ def bootstrap_current(helpers, sandbox, seed: Path, source: Path, out: Path, inp
     # This is not retry-until-stable: the helper still requires S2==S3 on its FIRST comparison.
     compiler, proof, artifacts = helpers.bootstrap_and_verify_cross_seeds(
         ultra_bin=None, ultrac_seed_bin=bridge, ultrac_dir=source / "examples/ultrac",
-        std_dir=source / "lib", out_dir=out, include_wasm=True, runner=run)
+        std_dir=source / "lib", out_dir=out, include_wasm=True, runner=run, host=host)
     proof["stage_roles"] = records
     proof["declared_bridge_count"] = 1
     proof["bridge_equals_current_generator"] = records["S1"]["sha256"] == records["S2"]["sha256"]
@@ -381,7 +474,8 @@ def require_target_identity(actual: list[dict], expected: list[dict]) -> None:
 
 
 def verify_installed_regeneration(archive: Path, expected_sha: str, source: Path, out: Path,
-                                  expected_targets: list[dict], expected_source_sha256: str, audit: dict) -> None:
+                                  expected_targets: list[dict], expected_source_sha256: str, audit: dict, *,
+                                  host: NativeHost, backend: IsolationBackend) -> None:
     """Regenerate the compiler/seeds after making the checkout kernel-inaccessible."""
     retained = out / "installed-regeneration"
     retained.mkdir()
@@ -390,14 +484,15 @@ def verify_installed_regeneration(archive: Path, expected_sha: str, source: Path
         work = Path(td).resolve()
         prefix = work / "prefix with spaces"
         compiler = install_archive(archive, expected_sha, prefix)
-        policy = work / "installed-only.sb"
-        write_policy(policy, compiler, work, work, unreadable_roots=(source,))
-        sandbox = Sandbox(policy, phase="installed-only-no-checkout")
+        policy = work / "installed-only.policy"
+        backend.write_policy(policy, seed=compiler, output=work, stages=work, unreadable_roots=(source,))
+        sandbox = Sandbox(policy, phase="installed-only-no-checkout", backend=backend)
         recovered = work / "compiler.ultra"
         regenerated = work / "regenerated-ultrac"
         target_dir = work / "targets"
         target_dir.mkdir()
-        audit.update({"success": False, "policy": policy.read_text(), "checkout": str(source),
+        audit.update({"success": False, "policy": policy.read_text(), "backend": backend.name,
+                      "host": host.value, "checkout": str(source),
                       "requires_source_checkout": False})
         try:
             # Calibrate actual denied access with the installed compiler, not PATH or
@@ -415,7 +510,7 @@ def verify_installed_regeneration(archive: Path, expected_sha: str, source: Path
             audit["source_capsule_sha256"] = digest(recovered)
             if digest(recovered) != expected_source_sha256:
                 raise RuntimeError("installed source capsule differs from source-built compiler capsule")
-            sandbox.run([compiler, "build", "--native", "--target", "macos-arm64", recovered,
+            sandbox.run([compiler, "build", *host.build_flags, recovered,
                          "--lib-dir", prefix / "lib", "-o", regenerated], cwd=prefix, label="installed-self-rebuild")
             if digest(regenerated) != digest(compiler):
                 raise RuntimeError("installed-only self-rebuild differs from installed compiler")
@@ -442,11 +537,11 @@ def verify_installed_regeneration(archive: Path, expected_sha: str, source: Path
 
 
 def build(args) -> None:
-    target = host_target()
+    host = NativeHost.detect()
+    target = host.value
     seed_pin = read_seed(args.manifest, target)
     seed = verify_seed(args.seed, seed_pin)
-    if target != "macos-arm64":
-        raise RuntimeError("candidate proof currently supports macOS ARM64 only; other hosts not exercised")
+    backend = backend_for_host(host)
     source = args.source_root.resolve()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -459,16 +554,16 @@ def build(args) -> None:
     # only compiler invocations cross the inherited kernel-enforced boundary.
     with tempfile.TemporaryDirectory(prefix="ultra-bootstrap-") as td:
         stages = Path(td).resolve()
-        policy = stages / "compiler.sb"
+        policy = stages / "compiler.policy"
         # Execute a verified private snapshot, not a path another fetch can replace.
         seed_copy = stages / seed_pin.filename
         shutil.copyfile(seed, seed_copy)
         seed_copy.chmod(0o755)
         seed = verify_seed(seed_copy, seed_pin)
-        write_policy(policy, seed, out, stages)
-        sandbox = Sandbox(policy)
+        backend.write_policy(policy, seed=seed, output=out, stages=stages)
+        sandbox = Sandbox(policy, backend=backend)
         try:
-            report["isolation"] = prove_isolation(sandbox)
+            report["isolation"] = backend.probe(sandbox)
             report["isolation"]["policy"] = policy.read_text()
             report["isolation"]["policy_sha256"] = digest(policy)
             report["gates"].append("exec-and-network-denied")
@@ -479,7 +574,7 @@ def build(args) -> None:
             previous_tempdir = tempfile.tempdir
             tempfile.tempdir = str(stages)
             try:
-                compiler, proof, artifacts = bootstrap_current(helpers, sandbox, seed, source, out, inputs)
+                compiler, proof, artifacts = bootstrap_current(helpers, sandbox, seed, source, out, inputs, host=host)
             finally:
                 tempfile.tempdir = previous_tempdir
             report["bootstrap"] = proof
@@ -491,7 +586,7 @@ def build(args) -> None:
             runner_env = dict(os.environ, ULTRA_BOOTSTRAP_POLICY=str(policy),
                               ULTRA_BOOTSTRAP_CALL_LOG=str(call_log), TMPDIR=str(stages))
             result = subprocess.run(["/bin/sh", str(ROOT / "scripts/selfhost-verify.sh"),
-                                     "--runner", str(Path(__file__).resolve()), str(compiler)],
+                                     "--host-target", host.value, "--runner", str(Path(__file__).resolve()), str(compiler)],
                                     cwd=source, env=runner_env, capture_output=True, timeout=180)
             if call_log.is_file():
                 sandbox.calls.extend(json.loads(line) for line in call_log.read_text().splitlines())
@@ -531,10 +626,10 @@ def build(args) -> None:
             sandbox.run([compiler, "build", "--native", "--target", "all", source / "examples/ultrac",
                          "--lib-dir", source / "lib", "-o", all_dir / "ultrac"], cwd=source, label="all-targets")
             report["targets"] = validate_targets(all_dir)
-            if digest(all_dir / "ultrac-macos-arm64") != digest(compiler):
+            if digest(all_dir / host.compiler_filename) != digest(compiler):
                 raise RuntimeError("all-target host output differs from rebuilt compiler")
             for artifact in report["targets"]:
-                if artifact["filename"] == "ultrac-macos-arm64":
+                if artifact["filename"] == host.compiler_filename:
                     artifact["execution_verified"] = True  # Exact bytes of the already-executed compiler.
             report["gates"].append("ten-target-emission")
             archive, report["archive"] = package_candidate(helpers, compiler, fixture, source, out, target,
@@ -546,7 +641,8 @@ def build(args) -> None:
             report["gates"].append("local-archive-install-smoke")
             report["installed_seed_regeneration"] = {}
             verify_installed_regeneration(archive, digest(archive), source, out, report["targets"],
-                                          report["stage_source_capsules"]["S3"], report["installed_seed_regeneration"])
+                                          report["stage_source_capsules"]["S3"], report["installed_seed_regeneration"],
+                                          host=host, backend=backend)
             report["gates"].append("installed-only-compiler-and-seed-regeneration")
             if source_inventory(source) != inputs:
                 raise RuntimeError("compiler source changed during candidate validation")
