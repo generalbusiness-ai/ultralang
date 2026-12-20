@@ -67,7 +67,8 @@ It contains `candidate-manifest.json` (ultrac-only command/flag contract), `bin/
 `lib/**/*.ultra`, `share/smoke.ultra`, all ten compiler target
 outputs under `targets/`, and available README/license files. There is **no `bin/ultra`**.
 Only the macOS ARM64 compiler and its installation are execution-tested in this slice;
-foreign outputs receive container-header validation, not claims of execution parity.
+foreign outputs receive bounded container/table/section/import-ABI validation, not
+instruction/type validation, signature verification, OS-loader validation, or execution parity.
 
 ## Reference-level Explanation
 
@@ -110,7 +111,14 @@ to a separately rebuilt baseline.
 The helper's existing inventory provides bootstrap seed outputs and compiler-library
 WASM. The rebuilt compiler's existing `--target all` emits the ten-target inventory;
 this driver does not reimplement the backends. Existing reproducible archive helpers
-package those outputs.
+package those outputs. `scripts/bootstrap_targets.py` first parses bounded readers into
+precise container, architecture, and declared-import ABI values, then matches each expected
+target. WASI identity requires its actual import section and `_start`, including required
+function signatures, never a `wasi_snapshot_preview1` substring in embedded source. Every
+supported native container's required headers/load commands/tables/file-backed sections
+are bounded before indexing/iteration. Unsupported emitted layouts fail closed. Packaging
+re-parses and binds exact target digests before writing its manifest/archive. This remains
+structural validation, not proof that foreign instructions execute correctly.
 
 `scripts/selfhost-verify.sh --runner <executable>` forwards explicit compiler-path/argv
 values unchanged, including execution of its emitted next-stage compiler. The default

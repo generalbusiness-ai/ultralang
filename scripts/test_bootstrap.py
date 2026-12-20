@@ -7,8 +7,10 @@ import contextlib
 import io
 import json
 import os
+import random
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -17,6 +19,134 @@ import unittest
 from unittest.mock import patch
 
 import bootstrap as boot
+import bootstrap_targets as target_formats
+
+
+def fixture_macho(machine: int) -> bytes:
+    """Structurally complete fixture, not a runnable/signed-valid program claim."""
+    subtype = 0 if machine == 0x0100000C else 3
+    base, textoff, sigoff = 0x100000000, 512, 1024
+    directory = bytearray(122)
+    struct.pack_into(">9I", directory, 0, 0xFADE0C02, 122, 0x20400, 2, 90, 88, 0, 1, sigoff)
+    struct.pack_into("4B", directory, 36, 32, 2, 0, 12)
+    directory[88:90] = b"u\0"
+    signature = struct.pack(">5I", 0xFADE0CC0, 20 + len(directory), 1, 0, 20) + directory
+    segment = struct.pack("<II16s4Q4I", 0x19, 152, b"__TEXT", base, 4096, 0, sigoff, 5, 5, 1, 0)
+    section = struct.pack("<16s16sQQ8I", b"__text", b"__TEXT", base + textoff, 4,
+                          textoff, 2, 0, 0, 0x80000400, 0, 0, 0)
+    linkedit = struct.pack("<II16s4Q4I", 0x19, 72, b"__LINKEDIT", base + 4096, 4096,
+                          sigoff, len(signature), 1, 1, 0, 0)
+    commands = (segment + section + linkedit + struct.pack("<IIQQ", 0x80000028, 24, textoff, 0)
+                + struct.pack("<6I", 0x32, 24, 1, 0, 0, 0)
+                + struct.pack("<6I", 2, 24, 520, 1, 536, 8)
+                + struct.pack("<4I", 0x1D, 16, sigoff, len(signature)))
+    out = bytearray(sigoff + len(signature))
+    struct.pack_into("<8I", out, 0, 0xFEEDFACF, machine, subtype, 2, 6, len(commands), 0, 0)
+    out[32:32 + len(commands)] = commands
+    out[textoff:textoff + 4] = b"code"
+    struct.pack_into("<IBBHQ", out, 520, 1, 0xF, 1, 0, base + textoff)
+    out[536:544] = b"\0main\0\0\0"
+    out[sigoff:] = signature
+    return bytes(out)
+
+
+def fixture_fat() -> bytes:
+    x64, arm = fixture_macho(0x01000007), fixture_macho(0x0100000C)
+    first = 64
+    second = (first + len(x64) + 15) & ~15
+    out = bytearray(second + len(arm))
+    struct.pack_into(">II", out, 0, 0xCAFEBABE, 2)
+    struct.pack_into(">5I", out, 8, 0x01000007, 3, first, len(x64), 4)
+    struct.pack_into(">5I", out, 28, 0x0100000C, 0, second, len(arm), 4)
+    out[first:first + len(x64)], out[second:] = x64, arm
+    return bytes(out)
+
+
+def fixture_elf(machine: int) -> bytes:
+    note = struct.pack("<III", 4, 0, 1) + b"GNU\0"
+    names = b"\0.note\0.shstrtab\0"
+    noteoff, stroff = 132, 132 + len(note)
+    shoff = (stroff + len(names) + 7) & ~7
+    out = bytearray(shoff + 3 * 64)
+    out[:16] = b"\x7fELF\x02\x01\x01\0" + bytes(8)
+    struct.pack_into("<HHIQQQIHHHHHH", out, 16, 2, machine, 1, 0x400080, 64, shoff,
+                     4 if machine == 243 else 0, 64, 56, 1, 64, 3, 2)
+    struct.pack_into("<II6Q", out, 64, 1, 5, 0, 0x400000, 0x400000, 132, 132, 4096)
+    out[128:132], out[noteoff:stroff], out[stroff:stroff + len(names)] = b"code", note, names
+    struct.pack_into("<II4QII2Q", out, shoff + 64, 1, 7, 0, 0, noteoff, len(note), 0, 0, 4, 0)
+    struct.pack_into("<II4QII2Q", out, shoff + 128, 7, 3, 0, 0, stroff, len(names), 0, 0, 1, 0)
+    return bytes(out)
+
+
+def fixture_pe(machine: int) -> bytes:
+    out = bytearray(1536)
+    out[:2] = b"MZ"
+    struct.pack_into("<I", out, 60, 128)
+    out[128:132] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", out, 132, machine, 2, 0, 0, 0, 240, 0x22)
+    optional = 152
+    struct.pack_into("<H", out, optional, 0x20B)
+    struct.pack_into("<I", out, optional + 16, 0x1000)
+    struct.pack_into("<II", out, optional + 32, 4096, 512)
+    struct.pack_into("<II", out, optional + 56, 0x3000, 512)
+    struct.pack_into("<H", out, optional + 68, 3)
+    struct.pack_into("<I", out, optional + 108, 16)
+    struct.pack_into("<II", out, optional + 112 + 8, 0x2000, 40)
+    struct.pack_into("<II", out, optional + 112 + 12 * 8, 0x2040, 16)
+    struct.pack_into("<8s6I2HI", out, 392, b".text", 4, 0x1000, 512, 512, 0, 0, 0, 0, 0x60000020)
+    struct.pack_into("<8s6I2HI", out, 432, b".rdata", 128, 0x2000, 512, 1024, 0, 0, 0, 0, 0x40000040)
+    out[512:516] = b"code"
+    struct.pack_into("<5I", out, 1024, 0x2030, 0, 0, 0x2050, 0x2040)
+    struct.pack_into("<QQ", out, 1024 + 0x30, 0x2060, 0)
+    struct.pack_into("<QQ", out, 1024 + 0x40, 0x2060, 0)
+    out[1104:1117] = b"kernel32.dll\0"
+    out[1120:1134] = b"\0\0ExitProcess\0"
+    return bytes(out)
+
+
+def fixture_uleb(value: int) -> bytes:
+    result = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        result.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(result)
+
+
+def fixture_wasm(*, wasi: bool) -> bytes:
+    def name(value: str):
+        raw = value.encode()
+        return fixture_uleb(len(raw)) + raw
+
+    def section(index: int, payload: bytes):
+        return bytes([index]) + fixture_uleb(len(payload)) + payload
+
+    types = b"\x01\x60\0\0"
+    imports = b""
+    if wasi:
+        types = b"\x03\x60\0\0\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x60\x01\x7f\0"
+        imports = section(2, b"\x02" + name("wasi_snapshot_preview1") + name("fd_write") + b"\0\x01"
+                          + name("wasi_snapshot_preview1") + name("proc_exit") + b"\0\x02")
+    exports = (b"\x02" + name("memory") + b"\x02\0"
+               + name("_start" if wasi else "main") + b"\0" + bytes([2 if wasi else 0]))
+    # The bare module deliberately contains the exact WASI text in a custom payload.
+    return (b"\0asm\x01\0\0\0" + section(1, types) + imports + section(3, b"\x01\0")
+            + section(5, b"\x01\0\x01") + section(7, exports) + section(10, b"\x01\x02\0\x0b")
+            + section(0, name("documentation") + b"wasi_snapshot_preview1"))
+
+
+def target_fixtures() -> dict[str, bytes]:
+    return {
+        "ultrac-macos-arm64": fixture_macho(0x0100000C),
+        "ultrac-macos-x86_64": fixture_macho(0x01000007),
+        "ultrac-macos-universal": fixture_fat(),
+        "ultrac-linux-arm64": fixture_elf(183), "ultrac-linux-x86_64": fixture_elf(62),
+        "ultrac-linux-riscv64": fixture_elf(243),
+        "ultrac-windows-x86_64.exe": fixture_pe(0x8664),
+        "ultrac-windows-arm64.exe": fixture_pe(0xAA64),
+        "ultrac.wasm": fixture_wasm(wasi=False), "ultrac.wasi.wasm": fixture_wasm(wasi=True),
+    }
 
 
 class BootstrapContracts(unittest.TestCase):
@@ -273,9 +403,12 @@ class BootstrapContracts(unittest.TestCase):
         for name, timestamp in (("first output", 100), ("second output", 200)):
             out = self.root / name
             out.mkdir()
+            (out / "targets").mkdir()
+            for filename, data in target_fixtures().items():
+                (out / "targets" / filename).write_bytes(data)
             os.utime(library, (timestamp, timestamp))
             archive, manifest = boot.package_candidate(boot.release_helpers(), compiler, fixture, source, out,
-                                                       "macos-arm64", "a" * 64, [])
+                                                       "macos-arm64", "a" * 64, boot.validate_targets(out / "targets"))
             self.assertEqual(manifest["commands"], ["ultrac"])
             self.assertIn("candidate-manifest.json", manifest["contents"])
             hashes.append(boot.digest(archive))
@@ -310,6 +443,130 @@ class BootstrapContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 7)
         self.assertEqual(result.stdout, b"tool denied:argument with spaces\n")
         self.assertEqual(result.stderr, b"checker failure\n")
+
+    def test_ten_container_fixtures_and_ninety_cross_target_substitutions(self):
+        fixtures = target_fixtures()
+        for expected in target_formats.EXPECTED_TARGETS:
+            parsed = target_formats.parse_target(fixtures[expected.filename], expected)
+            self.assertEqual(parsed.architectures, expected.architectures)
+            for substituted, payload in fixtures.items():
+                if substituted != expected.filename:
+                    with self.subTest(expected=expected.filename, substituted=substituted):
+                        with self.assertRaises(target_formats.TargetFormatError):
+                            target_formats.parse_target(payload, expected)
+
+    def test_all_container_required_headers_tables_and_data_truncation(self):
+        for expected in target_formats.EXPECTED_TARGETS:
+            payload = target_fixtures()[expected.filename]
+            parsed = target_formats.parse_target(payload, expected)
+            cuts = {0, 4, 7, 15, 31, 63, len(payload) - 1}
+            cuts.update(region.offset + region.size - 1 for region in parsed.regions if region.size and
+                        any(word in region.name for word in ("header", "table", "load commands", "section", "signature", "fat slice")))
+            for cut in sorted(cut for cut in cuts if 0 <= cut < len(payload)):
+                with self.subTest(target=expected.filename, cut=cut):
+                    with self.assertRaises(target_formats.TargetFormatError):
+                        target_formats.parse_target(payload[:cut], expected)
+
+    def test_declared_native_table_counts_offsets_and_imports_fail_closed(self):
+        fixtures = target_fixtures()
+        expected = {t.filename: t for t in target_formats.EXPECTED_TARGETS}
+        # Each mutation leaves the initial magic and architecture intact.
+        mutations = [
+            ("ultrac-macos-arm64", 16, "<I", 0xFFFFFFFF),
+            ("ultrac-macos-arm64", 20, "<I", 0xFFFFFFFF),
+            ("ultrac-macos-arm64", 36, "<I", 0xFFFFFFF8),
+            ("ultrac-macos-arm64", 32 + 64, "<I", 0xFFFFFFFF),
+            ("ultrac-macos-arm64", 32 + 272 + 12, "<I", 0xFFFFFFFF),
+            ("ultrac-macos-arm64", 520, "<I", 0xFFFFFFFF),
+            ("ultrac-macos-universal", 4, ">I", 0xFFFFFFFF),
+            ("ultrac-macos-universal", 16, ">I", 0xFFFFFFF0),
+            ("ultrac-macos-universal", 24, ">I", 63),
+            ("ultrac-linux-arm64", 32, "<Q", 0xFFFFFFFFFFFFFFF0),
+            ("ultrac-linux-arm64", 56, "<H", 0xFFFF),
+            ("ultrac-linux-arm64", 40, "<Q", 0xFFFFFFFFFFFFFFF0),
+            ("ultrac-linux-arm64", 60, "<H", 0xFFFF),
+            ("ultrac-linux-arm64", 62, "<H", 0xFFFF),
+            ("ultrac-windows-x86_64.exe", 60, "<I", 0xFFFFFFF0),
+            ("ultrac-windows-x86_64.exe", 134, "<H", 0xFFFF),
+            ("ultrac-windows-x86_64.exe", 148, "<H", 1),
+            ("ultrac-windows-x86_64.exe", 152, "<H", 0x10B),
+            ("ultrac-windows-x86_64.exe", 152 + 108, "<I", 0xFFFFFFFF),
+            ("ultrac-windows-x86_64.exe", 392 + 20, "<I", 0xFFFFFFF0),
+            ("ultrac-windows-x86_64.exe", 152 + 112 + 8, "<I", 0xFFFFF000),
+            ("ultrac-windows-x86_64.exe", 1024, "<I", 0xFFFFF000),
+            ("ultrac-windows-x86_64.exe", 1024 + 0x40, "<Q", 0xFFFFF000),
+        ]
+        for filename, offset, fmt, value in mutations:
+            payload = bytearray(fixtures[filename])
+            struct.pack_into(fmt, payload, offset, value)
+            with self.subTest(target=filename, offset=offset, value=value):
+                with self.assertRaises(target_formats.TargetFormatError):
+                    target_formats.parse_target(bytes(payload), expected[filename])
+
+    def test_wasi_identity_requires_actual_import_section_not_embedded_text(self):
+        bare, wasi = fixture_wasm(wasi=False), fixture_wasm(wasi=True)
+        expected = {t.filename: t for t in target_formats.EXPECTED_TARGETS}
+        self.assertIn(b"wasi_snapshot_preview1", bare)
+        self.assertEqual(target_formats.parse_target(bare, expected["ultrac.wasm"]).imports, ())
+        with self.assertRaisesRegex(target_formats.TargetFormatError, "import ABI"):
+            target_formats.parse_target(bare, expected["ultrac.wasi.wasm"])
+        parsed = target_formats.parse_target(wasi, expected["ultrac.wasi.wasm"])
+        self.assertEqual({i.name for i in parsed.imports}, {"fd_write", "proc_exit"})
+        wrong_signature = wasi.replace(b"fd_write\0\x01", b"fd_write\0\x00", 1)
+        with self.assertRaisesRegex(target_formats.TargetFormatError, "fd_write import signature"):
+            target_formats.parse_target(wrong_signature, expected["ultrac.wasi.wasm"])
+        bad_import_count = bytearray(wasi)
+        reader = target_formats.Reader(wasi, "fixture")
+        reader.pos = 8
+        while reader.remaining:
+            section_id, size = reader.byte(), reader.uleb()
+            if section_id == 2:
+                bad_import_count[reader.pos] = 0x7F
+                break
+            reader.pos += size
+        with self.assertRaises(target_formats.TargetFormatError):
+            target_formats.parse_target(bytes(bad_import_count), expected["ultrac.wasi.wasm"])
+
+    def test_wasm_varints_and_counts_are_bounded_before_access_or_iteration(self):
+        for data in (b"\x80" * 6, b"\xff\xff\xff\xff\x10"):
+            with self.assertRaises(target_formats.TargetFormatError):
+                target_formats.Reader(data, "fixture").uleb()
+        with self.assertRaises(target_formats.TargetFormatError):
+            target_formats.Reader(b"\x80" * 10, "fixture").sleb(64)
+        expected = next(t for t in target_formats.EXPECTED_TARGETS if t.filename == "ultrac.wasm")
+        for tail in (b"\x01\x80\x80\x80\x80\x80\0", b"\x01\x02\x7f\x60"):
+            with self.assertRaises(target_formats.TargetFormatError):
+                target_formats.parse_target(b"\0asm\x01\0\0\0" + tail, expected)
+
+    def test_structural_parser_mutations_have_only_controlled_outcomes(self):
+        rng = random.Random(12012)
+        for expected in target_formats.EXPECTED_TARGETS:
+            original = target_fixtures()[expected.filename]
+            for trial in range(40):
+                payload = bytearray(original)
+                if trial % 2:
+                    del payload[rng.randrange(len(payload)):]
+                else:
+                    payload[rng.randrange(len(payload))] ^= rng.randrange(1, 256)
+                with self.subTest(target=expected.filename, trial=trial):
+                    try:
+                        target_formats.parse_target(bytes(payload), expected)
+                    except target_formats.TargetFormatError:
+                        pass  # Padding/instruction mutations may remain structurally valid.
+
+    def test_malformed_or_swapped_target_rejected_before_archive_or_manifest(self):
+        out = self.root / "candidate"
+        (out / "targets").mkdir(parents=True)
+        for filename, payload in target_fixtures().items():
+            (out / "targets" / filename).write_bytes(payload)
+        targets = boot.validate_targets(out / "targets")
+        self.assertTrue(all(not item["execution_verified"] for item in targets))
+        (out / "targets/ultrac.wasi.wasm").write_bytes(fixture_wasm(wasi=False))
+        with self.assertRaisesRegex(RuntimeError, "invalid target ultrac.wasi.wasm"):
+            boot.package_candidate(boot.release_helpers(), self.root / "unused compiler", self.root / "unused fixture",
+                                   self.root, out, "macos-arm64", "a" * 64, targets)
+        self.assertFalse((out / "candidate-manifest.json").exists())
+        self.assertFalse(list(out.glob("*.tar.gz")))
 
     def test_selfhost_runner_forwarding_spaces_next_stage_and_failure(self):
         # This fake compiler exercises routing, not compiler correctness. Real proof is
@@ -349,6 +606,53 @@ sys.exit(subprocess.call(sys.argv[1:]))
         self.assertTrue(all(Path(c[0]).is_absolute() for c in calls))
 
 
+def real_target_regressions(directory: Path, output: Path):
+    """Exercise actual emitted artifacts; no foreign-runtime execution claim."""
+    payloads = {target.filename: (directory / target.filename).read_bytes()
+                for target in target_formats.EXPECTED_TARGETS}
+    cases = []
+    for expected in target_formats.EXPECTED_TARGETS:
+        original = payloads[expected.filename]
+        parsed = target_formats.parse_target(original, expected)
+        cases.append({"kind": "accept-current-emitted-target", "target": expected.filename,
+                      "sha256": boot.hashlib.sha256(original).hexdigest(), "execution_proof": False})
+        for name, substituted in payloads.items():
+            if name == expected.filename:
+                continue
+            try:
+                target_formats.parse_target(substituted, expected)
+            except target_formats.TargetFormatError as error:
+                cases.append({"kind": "reject-cross-target-substitution", "expected": expected.filename,
+                              "substituted": name, "diagnostic": str(error)})
+            else:
+                raise RuntimeError(f"accepted wrong target {name} as {expected.filename}")
+        cuts = {0, 4, 7, 15, 31, 63, len(original) - 1}
+        # One boundary per structural region class, not thousands of individual
+        # symbol/local-var bytes. Keep exact original bytes/options; never repair them.
+        selected = {}
+        for region in parsed.regions:
+            if region.size and any(word in region.name for word in ("header", "table", "load commands", "section", "signature", "fat slice")):
+                selected[region.name] = region.offset + region.size - 1
+        cuts.update(selected.values())
+        for cut in sorted(cut for cut in cuts if 0 <= cut < len(original)):
+            try:
+                target_formats.parse_target(original[:cut], expected)
+            except target_formats.TargetFormatError as error:
+                cases.append({"kind": "reject-structural-truncation", "target": expected.filename,
+                              "cut": cut, "diagnostic": str(error)})
+            else:
+                raise RuntimeError(f"accepted truncated required target structures: {expected.filename} at {cut}")
+    bare = payloads["ultrac.wasm"]
+    require_marker = b"wasi_snapshot_preview1" in bare
+    if not require_marker:
+        raise RuntimeError("actual bare compiler fixture no longer contains WASI text; update this regression deliberately")
+    output.write_text(json.dumps({"success": True, "case_count": len(cases),
+        "actual_bare_compiler_contains_wasi_text": True,
+        "actual_bare_compiler_import_count": len(target_formats.parse_target(bare,
+            next(t for t in target_formats.EXPECTED_TARGETS if t.filename == "ultrac.wasm")).imports),
+        "scope": "bounded container/target validation, NOT foreign execution", "cases": cases}, indent=2) + "\n")
+
+
 def integration(seed: Path, out: Path):
     # Real source mutation, not an old-seed==new-compiler assertion. Keep all outputs
     # and raw JSON; the changed checkout is disposable, while original source is untouched.
@@ -369,8 +673,10 @@ def integration(seed: Path, out: Path):
     main.write_text(text)
     baseline_args = argparse.Namespace(manifest=boot.MANIFEST, seed=seed, source_root=boot.ROOT, out=out / "baseline")
     boot.build(baseline_args)
+    real_target_regressions(baseline_args.out / "targets", out / "baseline-target-regressions.json")
     args = argparse.Namespace(manifest=boot.MANIFEST, seed=seed, source_root=source, out=out / "candidate")
     boot.build(args)
+    real_target_regressions(args.out / "targets", out / "changed-target-regressions.json")
     report = json.loads((args.out / "report.json").read_text())
     baseline = json.loads((baseline_args.out / "report.json").read_text())
     if not report["success"] or report["seed_equals_current"]:

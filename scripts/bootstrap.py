@@ -22,6 +22,8 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
+from bootstrap_targets import EXPECTED_TARGETS, TargetFormatError, parse_target
+
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "bootstrap/seed.json"
 ABSENT_CAPABILITIES = ("/usr/bin/lipo", "/usr/bin/xcrun", "/usr/bin/codesign", "/usr/bin/arch")
@@ -215,44 +217,23 @@ def install_archive(archive: Path, expected_sha: str, prefix: Path) -> Path:
 
 
 def validate_targets(directory: Path) -> list[dict]:
-    # Structural checks are NOT native execution evidence for foreign targets.
-    names = {
-        "ultrac-macos-arm64": ("macho", 0x0100000C),
-        "ultrac-macos-x86_64": ("macho", 0x01000007),
-        "ultrac-macos-universal": ("fat", 2),
-        "ultrac-linux-arm64": ("elf", 183),
-        "ultrac-linux-x86_64": ("elf", 62),
-        "ultrac-linux-riscv64": ("elf", 243),
-        "ultrac-windows-x86_64.exe": ("pe", 0x8664),
-        "ultrac-windows-arm64.exe": ("pe", 0xAA64),
-        "ultrac.wasm": ("wasm", 0), "ultrac.wasi.wasm": ("wasi", 0),
-    }
-    if {p.name for p in directory.iterdir()} != set(names):
+    # Parsing is structural evidence, NEVER evidence of executing a foreign target.
+    if {p.name for p in directory.iterdir()} != {target.filename for target in EXPECTED_TARGETS}:
         raise RuntimeError("--target all inventory mismatch")
     artifacts = []
-    for name, (kind, machine) in names.items():
-        path = directory / name
+    for expected in EXPECTED_TARGETS:
+        path = directory / expected.filename
         data = path.read_bytes()
-        valid = False
-        if kind == "macho":
-            valid = data[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(data[4:8], "little") == machine
-        elif kind == "fat":
-            valid = data[:4] == b"\xca\xfe\xba\xbe" and int.from_bytes(data[4:8], "big") == machine
-        elif kind == "elf":
-            valid = data[:6] == b"\x7fELF\x02\x01" and int.from_bytes(data[18:20], "little") == machine
-        elif kind == "pe":
-            offset = int.from_bytes(data[60:64], "little")
-            valid = (data[:2] == b"MZ" and data[offset:offset+4] == b"PE\x00\x00"
-                     and int.from_bytes(data[offset+4:offset+6], "little") == machine
-                     and data[offset+24:offset+26] == b"\x0b\x02")
-        elif kind in ("wasm", "wasi"):
-            valid = data[:8] == b"\x00asm\x01\x00\x00\x00"
-            if kind == "wasi":
-                valid = valid and b"wasi_snapshot_preview1" in data
-        if not valid:
-            raise RuntimeError(f"invalid {kind} header: {name}")
-        artifacts.append({"filename": name, "sha256": digest(path), "size_bytes": len(data),
-                          "validation": "container-header", "execution_verified": name == "ultrac-macos-arm64"})
+        try:
+            parsed = parse_target(data, expected)
+        except TargetFormatError as error:
+            raise RuntimeError(f"invalid target {path.name}: {error}") from error
+        artifacts.append({"filename": path.name, "sha256": digest(path), "size_bytes": len(data),
+                          "validation": "container-structure", "container": parsed.container.value,
+                          "architectures": [arch.value for arch in parsed.architectures], "abi": parsed.abi.value,
+                          "imports": [{"module": item.module, "name": item.name, "kind": item.kind}
+                                      for item in parsed.imports],
+                          "bounded_regions": len(parsed.regions), "execution_verified": False})
     return artifacts
 
 
@@ -362,6 +343,12 @@ def bootstrap_current(helpers, sandbox, seed: Path, source: Path, out: Path, inp
 
 def package_candidate(helpers, compiler: Path, fixture: Path, source: Path, out: Path,
                       target: str, source_sha256: str, targets: list[dict]) -> tuple[Path, dict]:
+    # Re-parse at the archive boundary and bind the actual bytes to the earlier
+    # target proof. Malformed/swapped outputs must fail before writing metadata/archive.
+    current = validate_targets(out / "targets")
+    if {entry["filename"]: entry["sha256"] for entry in current} != {
+            entry["filename"]: entry["sha256"] for entry in targets}:
+        raise RuntimeError("target artifacts changed before packaging")
     files = [(compiler, "bin/ultrac", True), (fixture, "share/smoke.ultra", False)]
     files += [(p, str(p.relative_to(source)), False) for p in sorted((source / "lib").rglob("*.ultra"))]
     files += [(out / "targets" / entry["filename"], f'targets/{entry["filename"]}', False) for entry in targets]
@@ -475,6 +462,9 @@ def build(args) -> None:
             report["targets"] = validate_targets(all_dir)
             if digest(all_dir / "ultrac-macos-arm64") != digest(compiler):
                 raise RuntimeError("all-target host output differs from rebuilt compiler")
+            for artifact in report["targets"]:
+                if artifact["filename"] == "ultrac-macos-arm64":
+                    artifact["execution_verified"] = True  # Exact bytes of the already-executed compiler.
             report["gates"].append("ten-target-emission")
             archive, report["archive"] = package_candidate(helpers, compiler, fixture, source, out, target,
                                                            report["source_tree_sha256"], report["targets"])
