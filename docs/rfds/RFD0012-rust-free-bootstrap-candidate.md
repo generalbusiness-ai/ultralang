@@ -218,6 +218,47 @@ required target executions and installer contracts pass, and the coordinator app
 cutover. The eventual action is a clean replacement and removal, not a perpetual facade
 around Rust. This candidate is a first vertical slice, not completion of RFD0005.
 
+## Ready-only Native Ultra Cutover
+
+The user's standing decision is to integrate the fully bootstrapped system and switch
+normal development to the **native `ultra`-only toolchain as soon as it is ready**.
+This authorizes a tested, reviewed cutover, not a premature rename, copied final binary,
+feature deletion, or default switch on the strength of this `ultrac` candidate. Candidate
+PASS and full-cutover READY are distinct results. The final source-built `ultra` must
+pass every required contract, or an explicit reviewed retirement decision must replace
+that contract before the acceptance suite changes. There is no manual "green" override.
+
+Readiness proofs must identify the exact combined source revision, source inventory,
+producer/native-entry revision, artifact bytes, and generation tested. Security/command
+proofs must run against the current-generated final S2/S3 artifact, **not only the S1
+old-generator bridge**. A passing suite from another revision/generation is not evidence
+for the candidate being switched. In particular, native loader source-identity/dedup
+coverage and genuine checker exploration must be exercised with distinct local/external
+library paths; metadata or an aggregate all-tests boolean is insufficient.
+
+| Blocking acceptance area | Current owner | Required executable acceptance |
+| --- | --- | --- |
+| Bootstrap candidate review findings | Bootstrap lead; independent reviewer `703566f8` | Byte-faithful failing runner; bounded ten-target parser; actual WASI imports; current source/stage provenance; installed-only compiler/seed regeneration |
+| Native CLI review fixes and actual command coverage | Native CLI owner `3c0d8ae4` | Final-generation tests for source/output aliasing, resolved source identity/conflicts, imported-state checker coverage, argv/exit behavior, and all required command contracts in the matrix above |
+| Exclusive native runtime writer / exec result primitive | Runtime owner `b5b16442` | Source-built producer bridge followed by final native consumer proofs; no-clobber semantics, failure-vs-program-127 distinction, no old-seed consumer fallback |
+| Linux isolation and local installation | Linux owner `6bac4ef4`; shared hooks owned by bootstrap lead | Actual inherited kernel execution/network/read-denial policy, absolute tool calibration, source/stage/installed regeneration using shared orchestration; fake-backend tests are not Linux proof |
+| Other supported release/install environments | Unassigned; coordinator must reserve ownership | Source-built native CLI execution and installer contracts on required non-macOS platforms; emitting headers is not running foreign binaries |
+| Rust-hosted integration/torture test migration | Unassigned; coordinator must reserve ownership | Enumerated existing coverage mapped to native executable replacements, preserving soundness/live behavior and negative cases; no silent deletion or Cargo fallback in normal CI |
+| Final pinned-seed provenance / refresh decision | Unassigned; maintainer/coordinator decision required | Reviewed immutable trust-root/source provenance, explicit treatment of historical dirty-release pin, verified separate retrieval and offline rebuild/upgrade path |
+| Website compiler seed pin and fresh WASM gate | Unassigned; coordinator must reserve website ownership | Pinned source-built compiler selection, forced current-source app/checker/compiler bundles, mismatch/absence rejection; website build is already zero-cc |
+| Atomic normal-workflow switch | Coordinator; default-file ownership not yet reserved | Proposed combined branch tests actual source-built `ultra` across developer instructions, primary CI, release archives and local installers before integration; no default Rust/Cargo fallback or misleading alias |
+
+The coherent cutover sequence is deliberately small: first land focused reviewed
+bootstrap/runtime/CLI primitives without changing stable defaults; then combine reviewed
+**source commits**, rebuild the native CLI and run the revision-matched acceptance suite;
+then reserve and prepare one consistent default-workflow change in which contributors
+see only native `ultra` commands, primary CI/release/installers consume the same verified
+source-built artifact, and replaced Rust implementation/default hooks are retired cleanly.
+Validate that complete proposed tree before integrating it. No production/default docs,
+CI, release, installer, or website edits are authorized merely by this candidate RFD.
+The coordinator retains integration sequencing; no push/tag/deploy occurs from this
+concurrency worktree without authorization.
+
 ## Drawbacks and Alternatives
 
 - Python and POSIX orchestration remain dependencies; porting the driver to UltraLang is
