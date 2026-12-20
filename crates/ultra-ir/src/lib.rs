@@ -740,6 +740,13 @@ pub enum IoStmt {
     Exit {
         code: IoArg,
     },
+    /// First-class UltraTrace USDT / flight-recorder probe (`probe "name" [a0] [a1]`).
+    /// Zero runtime cost when untraced; missing args canonicalize to `0`.
+    Probe {
+        name: String,
+        a0: IoArg,
+        a1: IoArg,
+    },
 }
 
 /// Field storage width inside a typed `struct` layout.
@@ -1510,7 +1517,8 @@ where
             | IoStmt::Break
             | IoStmt::Continue
             | IoStmt::Return { expr: None }
-            | IoStmt::Exit { .. } => {}
+            | IoStmt::Exit { .. }
+            | IoStmt::Probe { .. } => {}
         }
     }
     Ok(())
@@ -1622,7 +1630,8 @@ fn rewrite_io_stmts(
             | IoStmt::Break
             | IoStmt::Continue
             | IoStmt::Return { expr: None }
-            | IoStmt::Exit { .. } => {}
+            | IoStmt::Exit { .. }
+            | IoStmt::Probe { .. } => {}
         }
     }
 }
@@ -1967,7 +1976,8 @@ fn resolve_struct_stmts(
             | IoStmt::Break
             | IoStmt::Continue
             | IoStmt::Return { expr: None }
-            | IoStmt::Exit { .. } => {}
+            | IoStmt::Exit { .. }
+            | IoStmt::Probe { .. } => {}
         }
     }
     Ok(())

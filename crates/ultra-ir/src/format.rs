@@ -765,6 +765,15 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
             IoStmt::Exit { code } => {
                 let _ = writeln!(out, "{pad}exit {}", fmt_io_arg(code));
             }
+            IoStmt::Probe { name, a0, a1 } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}probe \"{}\" {} {}",
+                    escape_str(name),
+                    fmt_io_arg(a0),
+                    fmt_io_arg(a1)
+                );
+            }
             IoStmt::ArrSet {
                 arr,
                 idx,

@@ -4053,6 +4053,7 @@ fn stmts_eligible(
             .as_ref()
             .is_none_or(|e| expr_eligible(e, checked, scalar_compiled, io_compiled, local_bufs)),
         IoStmt::Exit { code } => arg_is_non_buf_int(code, local_bufs),
+        IoStmt::Probe { .. } => true,
         IoStmt::Let {
             expr: IoExpr::BufAlloc { .. },
             ..
@@ -4763,6 +4764,7 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                         &[vc],
                     );
                 }
+                IoStmt::Probe { .. } => {}
                 IoStmt::Let {
                     name,
                     expr: IoExpr::BufAlloc { .. },

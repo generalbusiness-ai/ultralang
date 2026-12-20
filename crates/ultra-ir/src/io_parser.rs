@@ -2634,6 +2634,56 @@ fn parse_io_stmts_until(
                 };
                 out.push(IoStmt::Exit { code });
             }
+            "probe" => {
+                if toks.len() < 2 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: "probe expects: probe \"<name>\" [a0] [a1]".into(),
+                    });
+                }
+                let name = match parse_io_arg(&toks[1], *line_no)? {
+                    IoArg::Str(s) if !s.is_empty() => s,
+                    _ => {
+                        return Err(ParseError {
+                            line: *line_no,
+                            message: "probe first argument must be a non-empty string literal (e.g. `probe \"kv_put\" key acks`)".into(),
+                        });
+                    }
+                };
+                let mut pre = Vec::new();
+                let flat_p = if toks.len() > 2 {
+                    desugar_parens(
+                        &toks[2..],
+                        *line_no,
+                        ctx.state,
+                        &mut ctx.tmp_counter,
+                        &mut pre,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                if flat_p.len() > 2 {
+                    return Err(ParseError {
+                        line: *line_no,
+                        message: format!(
+                            "probe expects 0, 1, or 2 i64 arguments after probe name (wrap compound expressions in parentheses), got {}",
+                            flat_p.len()
+                        ),
+                    });
+                }
+                out.extend(pre);
+                let a0 = if !flat_p.is_empty() {
+                    parse_io_arg(&flat_p[0], *line_no)?
+                } else {
+                    IoArg::Lit(0)
+                };
+                let a1 = if flat_p.len() >= 2 {
+                    parse_io_arg(&flat_p[1], *line_no)?
+                } else {
+                    IoArg::Lit(0)
+                };
+                out.push(IoStmt::Probe { name, a0, a1 });
+            }
             "assert" => {
                 if toks.len() < 2 {
                     return Err(ParseError {

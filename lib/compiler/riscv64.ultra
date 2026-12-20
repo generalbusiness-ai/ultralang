@@ -26,6 +26,9 @@ struct _URv
   data_fix_doff: i64
   rt_offs: i64
   sha256_k_doff: i64
+  probe_sids: i64
+  probe_offs: i64
+  probe_argcs: i64
 end
 
 # =============================================================================
@@ -4597,6 +4600,18 @@ io _rv_emit_fn (u:UltraEnv, rv:_URv, fid)
       # CONST_PTR dst, cid=a
       _rv_emit_data_addr rv dest_reg cdoff[a]
       _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 47
+      # OP_PROBE: zero-cost single `nop` (0x00000013) + record USDT probe site
+      if rv.probe_sids != 0
+        psids:vec = rv.probe_sids
+        poffs:vec = rv.probe_offs
+        pargcs:vec = rv.probe_argcs
+        pargc = if b >= 0 then 2 elif a >= 0 then 1 else 0 end
+        vec_push psids dst
+        vec_push poffs (bytes_len code)
+        vec_push pargcs pargc
+      end
+      rv64_nop code
     end
 
     pc += 4
@@ -4674,6 +4689,9 @@ io _rv_emit_native_ex (u:UltraEnv, is_test)
   rv.data_fix_off = vec_new 64
   rv.data_fix_doff = vec_new 64
   rv.rt_offs = vec_new 96
+  rv.probe_sids = vec_new 16
+  rv.probe_offs = vec_new 16
+  rv.probe_argcs = vec_new 16
 
   rto:vec = rv.rt_offs
   for i in 0..96; vec_push rto 0; end
@@ -4910,9 +4928,41 @@ io _rv_emit_native_ex (u:UltraEnv, is_test)
     end
   end
 
-  # 9. Emit static Linux RISC-V 64-bit ELF64 (`EM_RISCV = 243`, `EF_RISCV_FLOAT_ABI_DOUBLE = 0x4`).
-  exe = bytes_new (code_len + (bytes_len data) + 4096)
-  elf_build_riscv64_exe code data exe
+  # 9. Build Linux ELF `.note.stapsdt` USDT notes & emit static Linux RISC-V 64-bit ELF64.
+  notes = bytes_new 128
+  base_va = rv64_elf_default_vaddr
+  code_off = rv64_elf_code_offset
+  psids_v:vec = rv.probe_sids
+  poffs_v:vec = rv.probe_offs
+  pargcs_v:vec = rv.probe_argcs
+  np = vec_len psids_v
+  if np > 0
+    for pi in 0..np
+      sid = psids_v[pi]
+      p_va = base_va + code_off + poffs_v[pi]
+      ac = pargcs_v[pi]
+      if ac == 2
+        elf_append_stapsdt_note notes "ultra" 5 (sdp + soff[sid]) slen[sid] p_va base_va 0 "8@a0 8@a1" 9
+      elif ac == 1
+        elf_append_stapsdt_note notes "ultra" 5 (sdp + soff[sid]) slen[sid] p_va base_va 0 "8@a0" 4
+      else
+        elf_append_stapsdt_note notes "ultra" 5 (sdp + soff[sid]) slen[sid] p_va base_va 0 "" 0
+      end
+    end
+  elif is_test == 0
+    m_id = map_get_i64 u.fn_map "main" 4 (-1)
+    if m_id >= 0 && live_fn[m_id] != 0
+      m_va = base_va + code_off + foffs[m_id]
+      elf_append_stapsdt_note notes "ultra" 5 "main_enter" 10 m_va base_va 0 "" 0
+    end
+  end
+
+  exe = bytes_new (code_len + (bytes_len data) + (bytes_len notes) + 4096)
+  if (bytes_len notes) > 0
+    elf_build_riscv64_exe_notes code data notes exe
+  else
+    elf_build_riscv64_exe code data exe
+  end
   return exe
 
 # Public API (mirrors `arm64.ultra` / `x86_64.ultra` + `ultra_compile_linux_riscv64` contract)

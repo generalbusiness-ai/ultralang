@@ -254,6 +254,9 @@ impl CfgBuilder {
                 IoStmt::Exit { code } => {
                     self.terminate(Terminator::Exit { code: code.clone() });
                 }
+                IoStmt::Probe { .. } => {
+                    self.push_stmt(stmt.clone());
+                }
                 IoStmt::Break => {
                     if let Some(lt) = loop_ctx {
                         self.terminate(Terminator::Jump(lt.break_bb));
@@ -1128,6 +1131,12 @@ fn live_before_stmt(
         IoStmt::Exit { code } => {
             let mut live = BTreeSet::new();
             add_arg_use(code, &mut live);
+            live
+        }
+        IoStmt::Probe { a0, a1, .. } => {
+            let mut live = live_after.clone();
+            add_arg_use(a0, &mut live);
+            add_arg_use(a1, &mut live);
             live
         }
         IoStmt::Break => break_live.cloned().unwrap_or_else(|| live_after.clone()),

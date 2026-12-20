@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use ultra_check::{CheckedModule, check_module};
@@ -508,8 +508,9 @@ test t_nested_if_bytes_and_structs
 end
 "#;
 
+#[cfg(unix)]
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates dir")
         .parent()

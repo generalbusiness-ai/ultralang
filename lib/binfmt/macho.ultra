@@ -491,6 +491,269 @@ io macho_build_arm64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes)
 
   return bytes_len out_buf
 
+# Emits a complete, ad-hoc signed Apple Silicon ARM64 Mach-O 64-bit executable with a
+# standard `LC_SYMTAB` symbol table (`nlist_64` + `_sym` string table) inside `__LINKEDIT`
+# immediately before `LC_CODE_SIGNATURE`, so `nm`, `sample`, `atos`, and Apple Instruments
+# symbolize every compiled UltraLang function while preserving `codesign -v` and `nm -u == 0`.
+io macho_build_arm64_exe_symtab (code_buf:bytes, data_buf:bytes, sym_names:bytes, sym_name_off:vec, sym_name_len:vec, sym_code_offs:vec, out_buf:bytes)
+  if code_buf == 0 || out_buf == 0
+    return 0
+  end
+  nsyms = if sym_code_offs != 0 && sym_names != 0 && sym_name_off != 0 && sym_name_len != 0 then (vec_len sym_code_offs) else 0 end
+  if nsyms <= 0
+    return macho_build_arm64_exe code_buf data_buf out_buf
+  end
+  bytes_clear out_buf
+
+  page_size = 16384
+  text_off = 1024
+  vm_base = 0x100000000
+  code_len = bytes_len code_buf
+  data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
+  nsects = if data_len > 0 then 2 else 1 end
+
+  # Compute 16KB page-aligned __TEXT segment size.
+  text_end = text_off + code_len + data_len
+  text_size = ((text_end + 16383) >> 14) << 14
+  if text_size < page_size
+    text_size = page_size
+  end
+
+  # Build nlist_64[] symbol table and 16-byte-aligned `_sym` string table.
+  symtab = bytes_new (nsyms * 16)
+  strtab = bytes_new (nsyms * 24 + 16)
+  bytes_push_u8 strtab 0
+  snp = bytes_ptr sym_names
+  for i in 0..nsyms
+    strx = bytes_len strtab
+    faddr = vm_base + text_off + sym_code_offs[i]
+    # struct nlist_64 (16 bytes): n_strx(u32), n_type(u8=N_SECT|N_EXT=0x0F), n_sect(u8=1), n_desc(u16=0), n_value(u64)
+    __macho_u32_le symtab strx
+    bytes_push_u8 symtab 0x0F
+    bytes_push_u8 symtab 1
+    bytes_push_u8 symtab 0
+    bytes_push_u8 symtab 0
+    __macho_u64_le symtab faddr
+    # Append "_" + name + "\0"
+    bytes_push_u8 strtab '_'
+    nl = sym_name_len[i]
+    if nl > 0
+      bytes_push strtab (snp + sym_name_off[i]) nl
+    end
+    bytes_push_u8 strtab 0
+  end
+  # Pad strtab to 16-byte alignment so LC_CODE_SIGNATURE starts 16-byte aligned.
+  str_rem = (bytes_len strtab) & 15
+  if str_rem != 0
+    __macho_zeros strtab (16 - str_rem)
+  end
+  sym_bytes = bytes_len symtab
+  str_bytes = bytes_len strtab
+  symoff = text_size
+  stroff = symoff + sym_bytes
+  sig_off = stroff + str_bytes
+
+  # Compute LC_CODE_SIGNATURE (CS_SuperBlob + CS_CodeDirectory v0x20400) sizes.
+  # codeLimit = sig_off covers __TEXT + symtab + strtab so `codesign -v` validates 100%!
+  ident_off = 88
+  ident_len = 6
+  hash_off = ident_off + ident_len
+  n_code_slots = (sig_off + 4095) >> 12
+  cd_len = hash_off + (n_code_slots << 5)
+  sig_size = 20 + cd_len
+  linkedit_filesz = sym_bytes + str_bytes + sig_size
+  linkedit_vmsize = ((linkedit_filesz + 16383) >> 14) << 14
+  if linkedit_vmsize < page_size
+    linkedit_vmsize = page_size
+  end
+
+  # Load commands total size (9 load commands: adds 24-byte LC_SYMTAB):
+  text_cmdsize = 72 + (80 * nsects)
+  sizeofcmds = 72 + text_cmdsize + 72 + 32 + 56 + 24 + 24 + 24 + 16
+
+  # --- mach_header_64 (32 bytes) ---
+  __macho_u32_le out_buf 0xfeedfacf     # MH_MAGIC_64
+  __macho_u32_le out_buf 0x0100000c     # CPU_TYPE_ARM64
+  __macho_u32_le out_buf 0              # CPU_SUBTYPE_ARM64_ALL
+  __macho_u32_le out_buf 2              # MH_EXECUTE
+  __macho_u32_le out_buf 9              # ncmds
+  __macho_u32_le out_buf sizeofcmds     # sizeofcmds
+  __macho_u32_le out_buf 0x00200085     # MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+  __macho_u32_le out_buf 0              # reserved
+
+  # --- Load Command 0: LC_SEGMENT_64 __PAGEZERO (72 bytes) ---
+  __macho_u32_le out_buf 0x19
+  __macho_u32_le out_buf 72
+  __macho_fixed16 out_buf "__PAGEZERO" 10
+  __macho_u64_le out_buf 0
+  __macho_u64_le out_buf vm_base
+  __macho_u64_le out_buf 0
+  __macho_u64_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+
+  # --- Load Command 1: LC_SEGMENT_64 __TEXT (72 + 80*nsects bytes) ---
+  __macho_u32_le out_buf 0x19
+  __macho_u32_le out_buf text_cmdsize
+  __macho_fixed16 out_buf "__TEXT" 6
+  __macho_u64_le out_buf vm_base
+  __macho_u64_le out_buf text_size
+  __macho_u64_le out_buf 0
+  __macho_u64_le out_buf text_size
+  __macho_u32_le out_buf 5
+  __macho_u32_le out_buf 5
+  __macho_u32_le out_buf nsects
+  __macho_u32_le out_buf 0
+
+  # Section 1: __text in __TEXT (80 bytes)
+  __macho_fixed16 out_buf "__text" 6
+  __macho_fixed16 out_buf "__TEXT" 6
+  __macho_u64_le out_buf (vm_base + text_off)
+  __macho_u64_le out_buf code_len
+  __macho_u32_le out_buf text_off
+  __macho_u32_le out_buf 2
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0x80000400
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+
+  # Section 2 (optional): __const in __TEXT (80 bytes)
+  if data_len > 0
+    __macho_fixed16 out_buf "__const" 7
+    __macho_fixed16 out_buf "__TEXT" 6
+    __macho_u64_le out_buf (vm_base + text_off + code_len)
+    __macho_u64_le out_buf data_len
+    __macho_u32_le out_buf (text_off + code_len)
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+  end
+
+  # --- Load Command 2: LC_SEGMENT_64 __LINKEDIT (72 bytes) ---
+  __macho_u32_le out_buf 0x19
+  __macho_u32_le out_buf 72
+  __macho_fixed16 out_buf "__LINKEDIT" 10
+  __macho_u64_le out_buf (vm_base + text_size)
+  __macho_u64_le out_buf linkedit_vmsize
+  __macho_u64_le out_buf text_size
+  __macho_u64_le out_buf linkedit_filesz
+  __macho_u32_le out_buf 1
+  __macho_u32_le out_buf 1
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+
+  # --- Load Command 3: LC_LOAD_DYLINKER (32 bytes) ---
+  __macho_u32_le out_buf 0x0e
+  __macho_u32_le out_buf 32
+  __macho_u32_le out_buf 12
+  bytes_push out_buf "/usr/lib/dyld" 13
+  __macho_zeros out_buf 7
+
+  # --- Load Command 4: LC_LOAD_DYLIB (56 bytes) ---
+  __macho_u32_le out_buf 0x0c
+  __macho_u32_le out_buf 56
+  __macho_u32_le out_buf 24
+  __macho_u32_le out_buf 2
+  __macho_u32_le out_buf 0x054f0000
+  __macho_u32_le out_buf 0x00010000
+  bytes_push out_buf "/usr/lib/libSystem.B.dylib" 26
+  __macho_zeros out_buf 6
+
+  # --- Load Command 5: LC_BUILD_VERSION (24 bytes) ---
+  __macho_u32_le out_buf 0x32
+  __macho_u32_le out_buf 24
+  __macho_u32_le out_buf 1
+  __macho_u32_le out_buf 0x000e0000
+  __macho_u32_le out_buf 0x000e0000
+  __macho_u32_le out_buf 0
+
+  # --- Load Command 6: LC_MAIN (24 bytes) ---
+  __macho_u32_le out_buf 0x80000028
+  __macho_u32_le out_buf 24
+  __macho_u64_le out_buf text_off
+  __macho_u64_le out_buf 0
+
+  # --- Load Command 7: LC_SYMTAB (24 bytes) ---
+  __macho_u32_le out_buf 0x02           # LC_SYMTAB
+  __macho_u32_le out_buf 24             # cmdsize
+  __macho_u32_le out_buf symoff         # symoff
+  __macho_u32_le out_buf nsyms          # nsyms
+  __macho_u32_le out_buf stroff         # stroff
+  __macho_u32_le out_buf str_bytes      # strsize
+
+  # --- Load Command 8: LC_CODE_SIGNATURE (16 bytes) ---
+  __macho_u32_le out_buf 0x1d
+  __macho_u32_le out_buf 16
+  __macho_u32_le out_buf sig_off
+  __macho_u32_le out_buf sig_size
+
+  # Zero-pad headers to `text_off` (0x400), emit __text + __const, pad __TEXT to `text_size`.
+  __macho_zeros out_buf (text_off - (bytes_len out_buf))
+  if code_len > 0
+    bytes_push out_buf code_buf
+  end
+  if data_len > 0
+    bytes_push out_buf data_buf
+  end
+  __macho_zeros out_buf (text_size - (bytes_len out_buf))
+
+  # Emit __LINKEDIT symbol table + string table BEFORE computing code-signing hashes.
+  bytes_push out_buf symtab
+  bytes_push out_buf strtab
+
+  # Compute 4KB page SHA-256 hashes over [0..sig_off) into a separate buffer.
+  hashes = bytes_new (n_code_slots << 5)
+  base_ptr = bytes_ptr out_buf
+  for slot in 0..n_code_slots
+    p_off = slot << 12
+    rem = sig_off - p_off
+    p_len = if rem > 4096 then 4096 else rem end
+    sha256_hash (base_ptr + p_off) p_len hashes
+  end
+
+  # --- Inline Ad-Hoc LC_CODE_SIGNATURE (BIG-ENDIAN) ---
+  __macho_u32_be out_buf 0xfade0cc0     # CSMAGIC_EMBEDDED_SIGNATURE
+  __macho_u32_be out_buf sig_size       # length
+  __macho_u32_be out_buf 1              # count = 1 blob
+  __macho_u32_be out_buf 0              # CSSLOT_CODEDIRECTORY
+  __macho_u32_be out_buf 20             # offset to CodeDirectory
+
+  __macho_u32_be out_buf 0xfade0c02     # CSMAGIC_CODEDIRECTORY
+  __macho_u32_be out_buf cd_len         # length
+  __macho_u32_be out_buf 0x00020400     # version (0x20400)
+  __macho_u32_be out_buf 0x00020002     # flags (CS_ADHOC | CS_LINKER_SIGNED)
+  __macho_u32_be out_buf hash_off       # hashOffset (94)
+  __macho_u32_be out_buf ident_off      # identOffset (88)
+  __macho_u32_be out_buf 0              # nSpecialSlots
+  __macho_u32_be out_buf n_code_slots   # nCodeSlots
+  __macho_u32_be out_buf sig_off        # codeLimit (covers __TEXT + symtab + strtab)
+  bytes_push_u8 out_buf 32              # hashSize (SHA-256 = 32)
+  bytes_push_u8 out_buf 2               # hashType (CS_HASHTYPE_SHA256 = 2)
+  bytes_push_u8 out_buf 0               # platform
+  bytes_push_u8 out_buf 12              # pageSize (2^12 = 4096)
+  __macho_u32_be out_buf 0              # spare2
+  __macho_u32_be out_buf 0              # scatterOffset
+  __macho_u32_be out_buf 0              # teamOffset
+  __macho_u32_be out_buf 0              # spare3
+  __macho_u64_be out_buf 0              # codeLimit64
+  __macho_u64_be out_buf 0              # execSegBase
+  __macho_u64_be out_buf text_size      # execSegLimit
+  __macho_u64_be out_buf 1              # execSegFlags (CS_EXECSEG_MAIN_BINARY)
+
+  bytes_push out_buf "ultra" 5
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf hashes
+
+  return bytes_len out_buf
+
 # =============================================================================
 # 5. Native Inline Unit Tests
 # =============================================================================

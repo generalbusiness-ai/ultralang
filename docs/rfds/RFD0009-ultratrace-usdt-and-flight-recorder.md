@@ -1,7 +1,7 @@
 # RFD0009 - UltraTrace: Zero-SIP Flight Recorder, Self-Patching Probes & Native OS Profilers (`.note.stapsdt` + `LC_SYMTAB`)
 
 - Feature Name: `ultratrace-usdt-and-flight-recorder`
-- Status: Wave 1 Implemented (`lib/trace/{lib,recorder,usdt}.ultra`, `ext:0`); Wave 2 Compiler & Binfmt Wiring Planned
+- Status: Implemented (Wave 1 `lib/trace/` + Wave 2 Compiler, `probe`, `--trace`, `.note.stapsdt`, `LC_SYMTAB`)
 - Author: `trace-W1` (Observability & Systems Tracing Engineer)
 - Start Date: `2026-12-20`
 - Extends: `RFD0004` (`std-self-hosting-compiler`), `RFD0005` (`zero-toolchain-bootstrap-cutover`), `RFD0006` (`stackless-fibers-and-actors`), `RFD0008` (`any-to-any-cross-compilation`)

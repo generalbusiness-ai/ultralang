@@ -732,6 +732,7 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                         &[vc],
                     );
                 }
+                IoStmt::Probe { .. } => {}
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
                     let val = self.emit_expr(expr)?;
                     let var = self.vars[name];

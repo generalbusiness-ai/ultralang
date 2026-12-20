@@ -746,6 +746,7 @@ impl<'a> SlotCompiler<'a> {
                         code: self.resolve_int_arg(code)?,
                     });
                 }
+                IoStmt::Probe { .. } => {}
                 IoStmt::Let { name, expr } | IoStmt::Set { name, expr } => {
                     let fe = self.compile_expr(expr)?;
                     let slot = self.intern_slot(name);

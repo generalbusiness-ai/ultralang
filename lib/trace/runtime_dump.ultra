@@ -1,0 +1,517 @@
+# UltraLang Pure Standard Library: trace/runtime_dump
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, ZERO imports).
+# Self-contained exit-time dumper linked automatically by `ultrac build --native --trace`.
+# All functions use the `__ultratrace_` prefix so the ARM64 trace instrumentor never
+# instruments them (preventing recursive tracing during shutdown).
+
+io __ultratrace_read_u32 (p, off)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+io __ultratrace_ticks_to_ns (dt, frq)
+  if dt <= 0
+    return 0
+  end
+  f = if frq > 0 then frq else 1000000000 end
+  sec = dt / f
+  rem = dt % f
+  return (sec * 1000000000) + ((rem * 1000000000) / f)
+end
+
+io __ultratrace_push_ms3 (out:bytes, ns)
+  v = if ns < 0 then 0 else ns end
+  ms = v / 1000000
+  frac = (v % 1000000) / 1000
+  bytes_push_i64 out ms
+  bytes_push_u8 out '.'
+  if frac < 100; bytes_push_u8 out '0'; end
+  if frac < 10; bytes_push_u8 out '0'; end
+  bytes_push_i64 out frac
+  return 0
+end
+
+io __ultratrace_push_us3 (out:bytes, ns)
+  v = if ns < 0 then 0 else ns end
+  us = v / 1000
+  rem = v % 1000
+  bytes_push_i64 out us
+  if rem != 0
+    bytes_push_u8 out '.'
+    if rem < 100; bytes_push_u8 out '0'; end
+    if rem < 10; bytes_push_u8 out '0'; end
+    bytes_push_i64 out rem
+  end
+  return 0
+end
+
+io __ultratrace_push_json_esc (out:bytes, p, l)
+  if p == 0 || l <= 0
+    return 0
+  end
+  for i in 0..l
+    c = ptr_read_u8 p i
+    if c == '"'
+      bytes_push out "\\\""
+    elif c == '\\'
+      bytes_push out "\\\\"
+    elif c == 10
+      bytes_push out "\\n"
+    elif c == 13
+      bytes_push out "\\r"
+    elif c == 9
+      bytes_push out "\\t"
+    elif c >= 32 && c < 127
+      bytes_push_u8 out c
+    end
+  end
+  return 0
+end
+
+io __ultratrace_dump_json (ring_ptr, cap, start_idx, count, frq, base_ticks, sym_p:vec, sym_l:vec, sym_cnt, path_p, path_l)
+  out = bytes_new 4096
+  bytes_push out "{\"traceEvents\":["
+  first = 1
+  cum_alloc = 0
+  stk_sym = vec_new 64
+  mask = cap - 1
+  for i in 0..count
+    slot = (start_idx + i) & mask
+    ep = ring_ptr + (slot << 5)
+    ks = ptr_read_i64 ep 0
+    kind = ks & 0xFFFF
+    sym = ks >> 16
+    ts_ticks = ptr_read_i64 ep 8
+    a0 = ptr_read_i64 ep 16
+    a1 = ptr_read_i64 ep 24
+    ts_ns = __ultratrace_ticks_to_ns (ts_ticks - base_ticks) frq
+
+    if kind == 1 || kind == 2 || kind == 3 || kind == 6
+      if kind == 1 && sym >= 0 && sym < sym_cnt
+        vec_push stk_sym sym
+      elif kind == 2
+        sd = vec_len stk_sym
+        sk = sd - 1
+        while sk >= 0
+          if stk_sym[sk] == sym
+            vec_trunc stk_sym sk
+            break
+          end
+          sk -= 1
+        end
+      end
+      if first == 0
+        bytes_push_u8 out ','
+      end
+      first = 0
+      bytes_push out "{\"name\":\""
+      if sym >= 0 && sym < sym_cnt
+        __ultratrace_push_json_esc out sym_p[sym] sym_l[sym]
+      elif kind == 3
+        sd = vec_len stk_sym
+        if sd > 0
+          top_s = stk_sym[sd - 1]
+          __ultratrace_push_json_esc out sym_p[top_s] sym_l[top_s]
+        else
+          bytes_push out "alloc"
+        end
+      else
+        bytes_push out "unknown"
+      end
+      if kind == 1
+        bytes_push out "\",\"cat\":\"fn\",\"ph\":\"B\",\"pid\":1,\"tid\":1,\"ts\":"
+        __ultratrace_push_us3 out ts_ns
+        bytes_push_u8 out '}'
+      elif kind == 2
+        bytes_push out "\",\"cat\":\"fn\",\"ph\":\"E\",\"pid\":1,\"tid\":1,\"ts\":"
+        __ultratrace_push_us3 out ts_ns
+        bytes_push_u8 out '}'
+      elif kind == 3
+        cum_alloc += a0
+        bytes_push out "\",\"cat\":\"alloc\",\"ph\":\"C\",\"pid\":1,\"tid\":1,\"ts\":"
+        __ultratrace_push_us3 out ts_ns
+        bytes_push out ",\"args\":{\"bytes\":"
+        bytes_push_i64 out a0
+        bytes_push out ",\"total_bytes\":"
+        bytes_push_i64 out cum_alloc
+        bytes_push out "}}"
+      else
+        bytes_push out "\",\"cat\":\"probe\",\"ph\":\"i\",\"s\":\"t\",\"pid\":1,\"tid\":1,\"ts\":"
+        __ultratrace_push_us3 out ts_ns
+        bytes_push out ",\"args\":{\"a0\":"
+        bytes_push_i64 out a0
+        bytes_push out ",\"a1\":"
+        bytes_push_i64 out a1
+        bytes_push out "}}"
+      end
+    end
+  end
+  bytes_push out "]}\n"
+  file_write path_p path_l (bytes_ptr out) (bytes_len out)
+  return 0
+end
+
+io __ultratrace_dump_folded (ring_ptr, cap, start_idx, count, frq, base_ticks, sym_p:vec, sym_l:vec, sym_cnt, path_p, path_l)
+  stk_sym = vec_new 64
+  stk_ts = vec_new 64
+  stk_ch = vec_new 64
+  agg = map_new
+  key = bytes_new 256
+  mask = cap - 1
+
+  for i in 0..count
+    slot = (start_idx + i) & mask
+    ep = ring_ptr + (slot << 5)
+    ks = ptr_read_i64 ep 0
+    kind = ks & 0xFFFF
+    sym = ks >> 16
+    ts_ticks = ptr_read_i64 ep 8
+    ts_ns = __ultratrace_ticks_to_ns (ts_ticks - base_ticks) frq
+
+    if kind == 1
+      if sym >= 0 && sym < sym_cnt
+        vec_push stk_sym sym
+        vec_push stk_ts ts_ns
+        vec_push stk_ch 0
+      end
+    elif kind == 2
+      depth = vec_len stk_sym
+      found = -1
+      k = depth - 1
+      while k >= 0
+        if stk_sym[k] == sym
+          found = k
+          break
+        end
+        k -= 1
+      end
+      if found >= 0
+        # Build folded stack key `f0;f1;...;f_found`
+        bytes_clear key
+        for si in 0..(found + 1)
+          if si > 0; bytes_push_u8 key ';'; end
+          sid = stk_sym[si]
+          if sid >= 0 && sid < sym_cnt
+            bytes_push key sym_p[sid] sym_l[sid]
+          end
+        end
+        dur = ts_ns - stk_ts[found]
+        if dur < 0; dur = 0; end
+        self_ns = dur - stk_ch[found]
+        if self_ns < 0; self_ns = 0; end
+        # Weight in nanoseconds (minimum 1 so ultra-fast frames remain visible in FlameGraphs)
+        w = if self_ns > 0 then self_ns else 1 end
+        map_add_i64 agg (bytes_ptr key) (bytes_len key) w
+        if found > 0
+          stk_ch[found - 1] = stk_ch[found - 1] + dur
+        end
+        vec_trunc stk_sym found
+        vec_trunc stk_ts found
+        vec_trunc stk_ch found
+      end
+    end
+  end
+
+  # Close any frames still open on exit (e.g. direct `exit(0)` inside main)
+  end_ts = if count > 0 then (__ultratrace_ticks_to_ns ((ptr_read_i64 (ring_ptr + (((start_idx + count - 1) & mask) << 5)) 8) - base_ticks) frq) else 0 end
+  rem_d = vec_len stk_sym
+  while rem_d > 0
+    rem_d -= 1
+    bytes_clear key
+    for si in 0..(rem_d + 1)
+      if si > 0; bytes_push_u8 key ';'; end
+      sid = stk_sym[si]
+      if sid >= 0 && sid < sym_cnt
+        bytes_push key sym_p[sid] sym_l[sid]
+      end
+    end
+    dur = end_ts - stk_ts[rem_d]
+    if dur < 0; dur = 0; end
+    self_ns = dur - stk_ch[rem_d]
+    if self_ns < 0; self_ns = 0; end
+    w = if self_ns > 0 then self_ns else 1 end
+    map_add_i64 agg (bytes_ptr key) (bytes_len key) w
+    if rem_d > 0
+      stk_ch[rem_d - 1] = stk_ch[rem_d - 1] + dur
+    end
+  end
+
+  map_sort agg 0
+  out = bytes_new 2048
+  ml = map_len agg
+  for mi in 0..ml
+    kp = map_key_ptr agg mi
+    kl = map_key_len agg mi
+    val = map_val_i64 agg mi
+    if kl > 0 && val > 0
+      bytes_push out kp kl
+      bytes_push_u8 out ' '
+      bytes_push_i64 out val
+      bytes_push_u8 out 10
+    end
+  end
+  file_write path_p path_l (bytes_ptr out) (bytes_len out)
+  return 0
+end
+
+io __ultratrace_dump (st_ptr, sym_tbl, sym_cnt)
+  if st_ptr == 0 || sym_cnt <= 0
+    return 0
+  end
+  cap = ptr_read_i64 st_ptr 0
+  write_idx = ptr_read_i64 st_ptr 16
+  ring_ptr = ptr_read_i64 st_ptr 24
+  path_p = ptr_read_i64 st_ptr 32
+  path_l = ptr_read_i64 st_ptr 40
+  frq = ptr_read_i64 st_ptr 48
+  if cap <= 0 || ring_ptr == 0 || path_p == 0 || path_l <= 0
+    return 0
+  end
+
+  # Decode packed symbol table: [u32_le len][bytes...] * sym_cnt
+  sym_p = vec_new sym_cnt
+  sym_l = vec_new sym_cnt
+  off = 0
+  for s in 0..sym_cnt
+    sl = __ultratrace_read_u32 sym_tbl off
+    off += 4
+    vec_push sym_p (sym_tbl + off)
+    vec_push sym_l sl
+    off += sl
+  end
+
+  count = if write_idx < cap then write_idx else cap end
+  start_idx = if write_idx > cap then (write_idx - cap) else 0 end
+  dropped = write_idx - count
+  mask = cap - 1
+  base_ticks = if count > 0 then (ptr_read_i64 (ring_ptr + ((start_idx & mask) << 5)) 8) else 0 end
+
+  # Dispatch file exporters: *.json (Perfetto) or *.folded (FlameGraph)
+  if path_l >= 5 && (mem_eq (path_p + path_l - 5) ".json" 5) != 0
+    __ultratrace_dump_json ring_ptr cap start_idx count frq base_ticks sym_p sym_l sym_cnt path_p path_l
+    return 0
+  end
+  if path_l >= 7 && (mem_eq (path_p + path_l - 7) ".folded" 7) != 0
+    __ultratrace_dump_folded ring_ptr cap start_idx count frq base_ticks sym_p sym_l sym_cnt path_p path_l
+    return 0
+  end
+
+  # Compute exact inclusive/exclusive self-time, call counts, allocator stats, and probe counts.
+  calls = array i64 sym_cnt
+  self_ns = array i64 sym_cnt
+  incl_ns = array i64 sym_cnt
+  rec_d = array i64 sym_cnt
+  alloc_b = array i64 sym_cnt
+  alloc_c = array i64 sym_cnt
+  probe_c = array i64 sym_cnt
+  probe_a0 = array i64 sym_cnt
+  probe_a1 = array i64 sym_cnt
+  for s in 0..sym_cnt
+    calls[s] = 0; self_ns[s] = 0; incl_ns[s] = 0; rec_d[s] = 0
+    alloc_b[s] = 0; alloc_c[s] = 0; probe_c[s] = 0; probe_a0[s] = 0; probe_a1[s] = 0
+  end
+
+  stk_sym = vec_new 64
+  stk_ts = vec_new 64
+  stk_ch = vec_new 64
+  total_alloc_b = 0
+  total_probes = 0
+
+  for i in 0..count
+    slot = (start_idx + i) & mask
+    ep = ring_ptr + (slot << 5)
+    ks = ptr_read_i64 ep 0
+    kind = ks & 0xFFFF
+    sym = ks >> 16
+    ts_ticks = ptr_read_i64 ep 8
+    a0 = ptr_read_i64 ep 16
+    a1 = ptr_read_i64 ep 24
+    ts_ns = __ultratrace_ticks_to_ns (ts_ticks - base_ticks) frq
+
+    if kind == 1
+      if sym >= 0 && sym < sym_cnt
+        vec_push stk_sym sym
+        vec_push stk_ts ts_ns
+        vec_push stk_ch 0
+        rec_d[sym] = rec_d[sym] + 1
+      end
+    elif kind == 2
+      depth = vec_len stk_sym
+      found = -1
+      k = depth - 1
+      while k >= 0
+        if stk_sym[k] == sym
+          found = k
+          break
+        end
+        k -= 1
+      end
+      if found >= 0
+        # Unwind any orphaned inner frames
+        u = depth - 1
+        while u > found
+          us = stk_sym[u]
+          if us >= 0 && us < sym_cnt && rec_d[us] > 0
+            rec_d[us] = rec_d[us] - 1
+          end
+          u -= 1
+        end
+        dur = ts_ns - stk_ts[found]
+        if dur < 0; dur = 0; end
+        sn = dur - stk_ch[found]
+        if sn < 0; sn = 0; end
+        self_ns[sym] = self_ns[sym] + sn
+        calls[sym] = calls[sym] + 1
+        if rec_d[sym] > 0
+          rec_d[sym] = rec_d[sym] - 1
+        end
+        if rec_d[sym] == 0
+          incl_ns[sym] = incl_ns[sym] + dur
+        end
+        if found > 0
+          stk_ch[found - 1] = stk_ch[found - 1] + dur
+        end
+        vec_trunc stk_sym found
+        vec_trunc stk_ts found
+        vec_trunc stk_ch found
+      end
+    elif kind == 3
+      owner = sym
+      if owner < 0 || owner >= sym_cnt
+        depth = vec_len stk_sym
+        owner = if depth > 0 then stk_sym[depth - 1] else 0 end
+      end
+      if owner >= 0 && owner < sym_cnt
+        alloc_b[owner] = alloc_b[owner] + a0
+        alloc_c[owner] = alloc_c[owner] + 1
+      end
+      total_alloc_b += a0
+    elif kind == 6
+      if sym >= 0 && sym < sym_cnt
+        probe_c[sym] = probe_c[sym] + 1
+        probe_a0[sym] = a0
+        probe_a1[sym] = a1
+        total_probes += 1
+      end
+    end
+  end
+
+  # Close any frames still open on the stack at exit (e.g. direct `exit(0)` inside main)
+  end_ts = if count > 0 then (__ultratrace_ticks_to_ns ((ptr_read_i64 (ring_ptr + (((start_idx + count - 1) & mask) << 5)) 8) - base_ticks) frq) else 0 end
+  rem_d = vec_len stk_sym
+  while rem_d > 0
+    rem_d -= 1
+    rs = stk_sym[rem_d]
+    dur = end_ts - stk_ts[rem_d]
+    if dur < 0; dur = 0; end
+    sn = dur - stk_ch[rem_d]
+    if sn < 0; sn = 0; end
+    self_ns[rs] = self_ns[rs] + sn
+    calls[rs] = calls[rs] + 1
+    if rec_d[rs] > 0; rec_d[rs] = rec_d[rs] - 1; end
+    if rec_d[rs] == 0; incl_ns[rs] = incl_ns[rs] + dur; end
+    if rem_d > 0; stk_ch[rem_d - 1] = stk_ch[rem_d - 1] + dur; end
+  end
+
+  # Format crisp Top-10 Self-Time + Top-10 Allocator + Probes report to stderr
+  out = bytes_new 2048
+  bytes_push out "\n=== UltraTrace Flight Recorder (events="
+  bytes_push_i64 out write_idx
+  bytes_push out ", retained="
+  bytes_push_i64 out count
+  bytes_push out ", dropped="
+  bytes_push_i64 out dropped
+  bytes_push out ", alloc="
+  bytes_push_i64 out total_alloc_b
+  bytes_push out " B) ===\n"
+
+  is_alloc_first = if path_l == 5 && (mem_eq path_p "alloc" 5) != 0 then 1 else 0 end
+  used = array i64 sym_cnt
+
+  for pass in 0..2
+    want_alloc = if is_alloc_first != 0 then (if pass == 0 then 1 else 0 end) else pass end
+    if want_alloc == 0
+      bytes_push out "Top-10 Self-Time:\n"
+      bytes_push out "  rank\tfunc\tcalls\tself_ms\tincl_ms\n"
+      for s in 0..sym_cnt; used[s] = 0; end
+      for rank in 1..11
+        best = -1
+        for s in 0..sym_cnt
+          if used[s] == 0 && calls[s] > 0
+            if best < 0 || self_ns[s] > self_ns[best] || (self_ns[s] == self_ns[best] && calls[s] > calls[best])
+              best = s
+            end
+          end
+        end
+        if best < 0; break; end
+        used[best] = 1
+        bytes_push out "  "
+        bytes_push_i64 out rank
+        bytes_push_u8 out 9
+        bytes_push out sym_p[best] sym_l[best]
+        bytes_push_u8 out 9
+        bytes_push_i64 out calls[best]
+        bytes_push_u8 out 9
+        __ultratrace_push_ms3 out self_ns[best]
+        bytes_push_u8 out 9
+        __ultratrace_push_ms3 out incl_ns[best]
+        bytes_push_u8 out 10
+      end
+    else
+      bytes_push out "Top-10 Allocators:\n"
+      bytes_push out "  rank\tfunc\tcalls\ttotal_bytes\tallocs\tavg_B/call\n"
+      for s in 0..sym_cnt; used[s] = 0; end
+      for rank in 1..11
+        best = -1
+        for s in 0..sym_cnt
+          if used[s] == 0 && alloc_b[s] > 0
+            if best < 0 || alloc_b[s] > alloc_b[best]
+              best = s
+            end
+          end
+        end
+        if best < 0; break; end
+        used[best] = 1
+        denom = if calls[best] > 0 then calls[best] else alloc_c[best] end
+        avg = if denom > 0 then (alloc_b[best] / denom) else 0 end
+        bytes_push out "  "
+        bytes_push_i64 out rank
+        bytes_push_u8 out 9
+        bytes_push out sym_p[best] sym_l[best]
+        bytes_push_u8 out 9
+        bytes_push_i64 out calls[best]
+        bytes_push_u8 out 9
+        bytes_push_i64 out alloc_b[best]
+        bytes_push_u8 out 9
+        bytes_push_i64 out alloc_c[best]
+        bytes_push_u8 out 9
+        bytes_push_i64 out avg
+        bytes_push_u8 out 10
+      end
+    end
+  end
+
+  if total_probes > 0
+    bytes_push out "User Probes:\n"
+    bytes_push out "  probe\tcount\tlast_a0\tlast_a1\n"
+    for s in 0..sym_cnt
+      if probe_c[s] > 0
+        bytes_push out "  "
+        bytes_push out sym_p[s] sym_l[s]
+        bytes_push_u8 out 9
+        bytes_push_i64 out probe_c[s]
+        bytes_push_u8 out 9
+        bytes_push_i64 out probe_a0[s]
+        bytes_push_u8 out 9
+        bytes_push_i64 out probe_a1[s]
+        bytes_push_u8 out 10
+      end
+    end
+  end
+
+  io_write 2 (bytes_ptr out) (bytes_len out)
+  return 0
+end

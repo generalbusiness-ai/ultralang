@@ -25,6 +25,9 @@ struct __UX64
   iat_slot: i64
   st_slot: i64
   st_reg: i64
+  probe_sids: i64
+  probe_offs: i64
+  probe_argcs: i64
 end
 
 # =============================================================================
@@ -7600,6 +7603,18 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
           pc_offs[idx] = bytes_len code
         end
       end
+    elif op == 47
+      # OP_PROBE: zero-cost single `nop` (0x90) + record USDT probe site
+      if nx.probe_sids != 0
+        psids:vec = nx.probe_sids
+        poffs:vec = nx.probe_offs
+        pargcs:vec = nx.probe_argcs
+        pargc = if b >= 0 then 2 elif a >= 0 then 1 else 0 end
+        vec_push psids dst
+        vec_push poffs (bytes_len code)
+        vec_push pargcs pargc
+      end
+      x64_nop code
     end
 
     pc += 4
@@ -7659,6 +7674,9 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os)
   nx.is_windows = if target_os != 0 then 1 else 0 end
   nx.iat_disp = vec_new 64
   nx.iat_slot = vec_new 64
+  nx.probe_sids = vec_new 16
+  nx.probe_offs = vec_new 16
+  nx.probe_argcs = vec_new 16
 
   rto:vec = nx.rt_offs
   for i in 0..96
@@ -7967,8 +7985,42 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os)
   for di in 0..nd
     x64_patch_rel32 code dd[di] (data_rel + do_v[di])
   end
-  exe = bytes_new (code_len + (bytes_len data) + 4096)
-  elf_build_x86_64_exe code data exe
+
+  # Build Linux ELF `.note.stapsdt` USDT notes (explicit `probe` sites, or default `ultra:main_enter`).
+  notes = bytes_new 128
+  base_va = x64_elf_default_vaddr
+  code_off = x64_elf_code_offset
+  psids_v:vec = nx.probe_sids
+  poffs_v:vec = nx.probe_offs
+  pargcs_v:vec = nx.probe_argcs
+  np = vec_len psids_v
+  if np > 0
+    for pi in 0..np
+      sid = psids_v[pi]
+      p_va = base_va + code_off + poffs_v[pi]
+      ac = pargcs_v[pi]
+      if ac == 2
+        elf_append_stapsdt_note notes "ultra" 5 (sdp + soff[sid]) slen[sid] p_va base_va 0 "-8@%rdi -8@%rsi" 15
+      elif ac == 1
+        elf_append_stapsdt_note notes "ultra" 5 (sdp + soff[sid]) slen[sid] p_va base_va 0 "-8@%rdi" 7
+      else
+        elf_append_stapsdt_note notes "ultra" 5 (sdp + soff[sid]) slen[sid] p_va base_va 0 "" 0
+      end
+    end
+  elif is_test == 0
+    m_id = map_get_i64 u.fn_map "main" 4 (-1)
+    if m_id >= 0 && live_fn[m_id] != 0
+      m_va = base_va + code_off + foffs[m_id]
+      elf_append_stapsdt_note notes "ultra" 5 "main_enter" 10 m_va base_va 0 "" 0
+    end
+  end
+
+  exe = bytes_new (code_len + (bytes_len data) + (bytes_len notes) + 4096)
+  if (bytes_len notes) > 0
+    elf_build_x86_64_exe_notes code data notes exe
+  else
+    elf_build_x86_64_exe code data exe
+  end
   return exe
 
 io ultra_emit_native_x86_64_mode (u:UltraEnv, is_windows)

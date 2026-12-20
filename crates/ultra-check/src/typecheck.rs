@@ -1010,6 +1010,7 @@ fn check_handle_stmts(
             }
             IoStmt::Return { expr: None }
             | IoStmt::Exit { .. }
+            | IoStmt::Probe { .. }
             | IoStmt::Break
             | IoStmt::Continue
             | IoStmt::MemCopy { .. }
@@ -1314,6 +1315,19 @@ fn check_io_stmts(
             IoStmt::Return { expr: None } => {}
             IoStmt::Exit { code } => {
                 check_io_arg(code, bound_vars).map_err(err)?;
+            }
+            IoStmt::Probe { name, a0, a1 } => {
+                if name.is_empty() {
+                    return Err(err("probe name must be non-empty".into()));
+                }
+                if matches!(a0, ultra_ir::IoArg::Str(_)) || matches!(a1, ultra_ir::IoArg::Str(_)) {
+                    return Err(err(
+                        "probe arguments a0 and a1 must be i64 expressions, not string literals"
+                            .into(),
+                    ));
+                }
+                check_io_arg(a0, bound_vars).map_err(err)?;
+                check_io_arg(a1, bound_vars).map_err(err)?;
             }
             IoStmt::Break => {
                 if loop_depth == 0 {

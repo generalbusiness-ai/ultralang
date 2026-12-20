@@ -2231,6 +2231,10 @@ fn collect_io_strings(
             }
             IoStmt::Break | IoStmt::Continue | IoStmt::Return { expr: None } => {}
             IoStmt::Exit { code } => visit_str_arg(code, seen, order),
+            IoStmt::Probe { a0, a1, .. } => {
+                visit_str_arg(a0, seen, order);
+                visit_str_arg(a1, seen, order);
+            }
         }
     }
 }
@@ -2987,6 +2991,10 @@ fn analyze_low32_slice(
             IoStmt::Exit { code } => {
                 cur.clear();
                 add_arg_demand(code, BitDemand::Full64, &mut cur);
+            }
+            IoStmt::Probe { a0, a1, .. } => {
+                add_arg_demand(a0, BitDemand::Full64, &mut cur);
+                add_arg_demand(a1, BitDemand::Full64, &mut cur);
             }
             IoStmt::Break => {
                 cur = break_demand.clone();
@@ -4370,8 +4378,11 @@ fn collect_non_fresh_push_aliases(
                     IoStmt::While { body, .. }
                     | IoStmt::ForRange { body, .. }
                     | IoStmt::ForTbl { body, .. } => self.walk_stmts(body),
-                    IoStmt::Break | IoStmt::Continue | IoStmt::Exit { .. } | IoStmt::ArrSet { .. } => {
-                    }
+                    IoStmt::Break
+                    | IoStmt::Continue
+                    | IoStmt::Exit { .. }
+                    | IoStmt::Probe { .. }
+                    | IoStmt::ArrSet { .. } => {}
                     _ => self.ok = false,
                 }
             }
@@ -5697,6 +5708,10 @@ fn import_io_refs(
             IoStmt::Exit { code } => {
                 import_str_arg(code, obj, func, str_data_ids, str_gvs);
             }
+            IoStmt::Probe { a0, a1, .. } => {
+                import_str_arg(a0, obj, func, str_data_ids, str_gvs);
+                import_str_arg(a1, obj, func, str_data_ids, str_gvs);
+            }
         }
     }
     Ok(())
@@ -6179,6 +6194,7 @@ impl AotIoCtx<'_, '_> {
                     self.b.ins().call(self.rt_refs.proc_exit, &[vc]);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
+                IoStmt::Probe { .. } => {}
                 IoStmt::If {
                     cond,
                     body,
@@ -15729,6 +15745,10 @@ fn rename_io_stmts(stmts: &mut [IoStmt], prefix: &str) {
                 }
             }
             IoStmt::Exit { code } => rename_io_arg(code, prefix),
+            IoStmt::Probe { a0, a1, .. } => {
+                rename_io_arg(a0, prefix);
+                rename_io_arg(a1, prefix);
+            }
         }
     }
 }
@@ -15838,6 +15858,7 @@ fn capture_tail_into(stmts: &mut Vec<IoStmt>, target: &str, is_set: bool) {
             | IoStmt::ForRange { .. }
             | IoStmt::ForTbl { .. }
             | IoStmt::Exit { .. }
+            | IoStmt::Probe { .. }
             | IoStmt::Break
             | IoStmt::Continue
             | IoStmt::Return { .. },
@@ -16746,6 +16767,10 @@ fn visit_io_stmts_args_ref(stmts: &[IoStmt], f: &mut impl FnMut(&IoArg)) {
                 }
             }
             IoStmt::Exit { code } => f(code),
+            IoStmt::Probe { a0, a1, .. } => {
+                f(a0);
+                f(a1);
+            }
         }
     }
 }
@@ -17929,6 +17954,15 @@ fn simplify_io_stmts(
                 resolve_known_arg(&mut code, known);
                 out.push(IoStmt::Exit { code });
             }
+            IoStmt::Probe {
+                name,
+                mut a0,
+                mut a1,
+            } => {
+                resolve_known_arg(&mut a0, known);
+                resolve_known_arg(&mut a1, known);
+                out.push(IoStmt::Probe { name, a0, a1 });
+            }
         }
     }
     (out, false)
@@ -18617,7 +18651,8 @@ fn add_side_effect_stmt_uses(stmt: &IoStmt, live: &mut HashSet<String>) {
         | IoStmt::Break
         | IoStmt::Continue
         | IoStmt::Return { .. }
-        | IoStmt::Exit { .. } => {}
+        | IoStmt::Exit { .. }
+        | IoStmt::Probe { .. } => {}
     }
 }
 
