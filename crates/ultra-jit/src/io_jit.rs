@@ -2910,7 +2910,7 @@ pub extern "C" fn ultra_net_poll_wait(
 
 /// Ordered `(name, fn_ptr)` table of built-in direct-syscall reactor/TCP/FD/SHA externs shared
 /// between `io_host_jit` and `ultra-rt::io_vm`.
-pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 11] {
+pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 12] {
     [
         ("tcp_read", ultra_net_tcp_read as *mut std::ffi::c_void),
         ("tcp_write", ultra_net_tcp_write as *mut std::ffi::c_void),
@@ -2935,6 +2935,7 @@ pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 11] 
             "mem_sha256_blocks",
             ultra_mem_sha256_blocks as *mut std::ffi::c_void,
         ),
+        ("proc_execv", ultra_proc_execv as *mut std::ffi::c_void),
     ]
 }
 
@@ -3371,6 +3372,11 @@ pub extern "C" fn ultra_env_get(name_ptr: i64, name_len: i64) -> i64 {
     let data = val.as_encoded_bytes().to_vec();
     alloc_bytes_handle(data, false)
 }
+
+#[path = "proc_execv.rs"]
+#[allow(unsafe_code)]
+pub(crate) mod proc_execv;
+pub use proc_execv::ultra_proc_execv;
 
 /// Portable subprocess execution via `/bin/sh -c <cmd>` on Unix (`cmd /C <cmd>` on Windows).
 /// When `out_buf != 0`, captures child stdout via pipe and appends into `out_buf` (`bytes` handle),

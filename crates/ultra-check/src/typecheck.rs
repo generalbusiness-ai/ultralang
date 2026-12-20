@@ -721,6 +721,12 @@ fn check_and_infer_handle_expr(
         {
             Ok(HandleProv::ScalarNonHandle)
         }
+        IoExpr::ExtCall { name, args } if name == "proc_execv" => {
+            if let Some(vector) = args.get(2) {
+                require_container_handle(io_name, "`proc_execv`", "vec", vector, env)?;
+            }
+            Ok(HandleProv::ScalarNonHandle)
+        }
         IoExpr::Val(a) => Ok(prov_of_arg(a, env)),
         IoExpr::Bin { op, a, b } => {
             let pa = prov_of_arg(a, env);
@@ -1543,6 +1549,7 @@ fn check_io_expr(
                 "net_poll_close" => Some(1),
                 "fd_open" => Some(3),
                 "file_write_new" => Some(5),
+                "proc_execv" => Some(3),
                 "mem_sha256_blocks" => Some(3),
                 _ => None,
             };

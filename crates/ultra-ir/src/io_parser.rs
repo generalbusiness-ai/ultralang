@@ -5307,6 +5307,21 @@ fn parse_io_expr(
                 args,
             })
         }
+        "proc_execv" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "proc_execv expects: proc_execv <path_ptr> <path_len> <argv_vec>".into(),
+                });
+            }
+            Ok(IoExpr::ExtCall {
+                name: "proc_execv".into(),
+                args: toks[1..]
+                    .iter()
+                    .map(|token| parse_io_arg(token, line_no))
+                    .collect::<Result<_, _>>()?,
+            })
+        }
         "fd_open" => {
             // `fd_open "path"|path_bytes [flags]` (2 or 3 toks) OR `fd_open ptr len flags` (4 toks)
             let (path_ptr, path_len, flags) = match toks.len() {
