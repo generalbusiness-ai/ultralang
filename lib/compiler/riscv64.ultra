@@ -1,0 +1,5014 @@
+# UltraLang Self-Hosting Compiler Library: compiler/riscv64
+# Zero-`cc`, zero-`ld`, zero-`libc` native Linux RISC-V 64-bit (`RV64IM` + `RV64D`)
+# static ELF64 (`EM_RISCV = 243`, `EF_RISCV_FLOAT_ABI_DOUBLE = 0x4`) compiler backend (`ext:0`).
+# Emits direct Linux RISC-V `ecall` syscalls (`asm-generic/unistd.h`), callee-saved register
+# allocation (`s0..s10`, `s11` = global bump-slab pointer), BLAKE3 `UPUL` source capsules,
+# and standalone native test runners.
+
+use ./ir
+use binfmt/riscv64
+use binfmt/elf
+use std/pull
+
+# FIPS 180-4 SHA-256 initial state & round constants (file-private to avoid cross-backend collisions).
+const _RV_SHA256_IV = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+const _RV_SHA256_K = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
+
+struct _URv
+  code: i64
+  data: i64
+  const_doff: i64
+  str_doff: i64
+  fn_offs: i64
+  call_off: i64
+  call_fid: i64
+  data_fix_off: i64
+  data_fix_doff: i64
+  rt_offs: i64
+  sha256_k_doff: i64
+end
+
+# =============================================================================
+# 1. Low-Level RISC-V 64-bit Stack, Data, Call & Syscall Helpers
+# =============================================================================
+
+io _rv_u32_le (out:bytes, v)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  bytes_push_u8 out ((v >> 16) & 0xFF)
+  bytes_push_u8 out ((v >> 24) & 0xFF)
+  return 0
+
+io _rv_u64_le (out:bytes, v)
+  _rv_u32_le out (v & 0xFFFFFFFF)
+  _rv_u32_le out ((v >> 32) & 0xFFFFFFFF)
+  return 0
+
+io _rv_sub_sp (code:bytes, amt)
+  if amt <= 0
+    return 0
+  end
+  if amt <= 2048
+    rv64_addi code (RV_SP) (RV_SP) (0 - amt)
+    return 0
+  end
+  rv64_mov_imm64 code (RV_T5) amt
+  rv64_sub code (RV_SP) (RV_SP) (RV_T5)
+  return 0
+
+io _rv_add_sp (code:bytes, amt)
+  if amt <= 0
+    return 0
+  end
+  if amt <= 2047
+    rv64_addi code (RV_SP) (RV_SP) amt
+    return 0
+  end
+  rv64_mov_imm64 code (RV_T5) amt
+  rv64_add code (RV_SP) (RV_SP) (RV_T5)
+  return 0
+
+io _rv_load_sp (code:bytes, rd, off)
+  if off >= (-2048) && off <= 2047
+    rv64_ld code rd (RV_SP) off
+    return 0
+  end
+  rv64_mov_imm64 code (RV_T5) off
+  rv64_add code (RV_T5) (RV_SP) (RV_T5)
+  rv64_ld code rd (RV_T5) 0
+  return 0
+
+io _rv_store_sp (code:bytes, rs, off)
+  if off >= (-2048) && off <= 2047
+    rv64_sd code rs (RV_SP) off
+    return 0
+  end
+  rv64_mov_imm64 code (RV_T5) off
+  rv64_add code (RV_T5) (RV_SP) (RV_T5)
+  rv64_sd code rs (RV_T5) 0
+  return 0
+
+io _rv_emit_call (rv:_URv, target_id)
+  code:bytes = rv.code
+  off = rv64_emit_call_far code
+  co:vec = rv.call_off
+  cf:vec = rv.call_fid
+  vec_push co off
+  vec_push cf target_id
+  return 0
+
+io _rv_add_rostr (rv:_URv, p, l)
+  data:bytes = rv.data
+  doff = bytes_len data
+  if l > 0
+    bytes_push data p l
+  end
+  bytes_push_u8 data 0
+  return doff
+
+io _rv_emit_data_addr (rv:_URv, rd, doff)
+  code:bytes = rv.code
+  off = rv64_emit_auipc_addi code rd
+  dfo:vec = rv.data_fix_off
+  dfd:vec = rv.data_fix_doff
+  vec_push dfo off
+  vec_push dfd doff
+  return 0
+
+io _rv_emit_syscall (code:bytes, nr)
+  rv64_addi code (RV_A7) (RV_ZERO) nr
+  rv64_ecall code
+  return 0
+
+# Helper: emit 32-bit rotate-right of unsigned 32-bit value in `rs` by `n` bits into `rd` (clobbers `tmp`).
+io _rv_rotr32 (code:bytes, rd, rs, n, tmp)
+  rv64_srliw code tmp rs n
+  rv64_slliw code rd rs (32 - n)
+  rv64_or code rd rd tmp
+  return 0
+
+# Helper: emit 32-bit byte-swap of low 32 bits of `rs` into `rd` (clobbers `t1`, `t2`).
+io _rv_bswap32 (code:bytes, rd, rs, t1, t2)
+  # b0 = (rs & 0xFF) << 24
+  rv64_andi code rd rs 0xFF
+  rv64_slli code rd rd 24
+  # b1 = ((rs >> 8) & 0xFF) << 16
+  rv64_srli code t1 rs 8
+  rv64_andi code t1 t1 0xFF
+  rv64_slli code t1 t1 16
+  rv64_or code rd rd t1
+  # b2 = ((rs >> 16) & 0xFF) << 8
+  rv64_srli code t1 rs 16
+  rv64_andi code t1 t1 0xFF
+  rv64_slli code t1 t1 8
+  rv64_or code rd rd t1
+  # b3 = (rs >> 24) & 0xFF
+  rv64_srli code t1 rs 24
+  rv64_andi code t1 t1 0xFF
+  rv64_or code rd rd t1
+  return 0
+
+# =============================================================================
+# 2. Core Pure-RV64 Runtime Helpers (`rto[1..31]`)
+#    Global slab pointer lives in `s11` (x27):
+#      [s11+0]=cur, [s11+8]=end, [s11+16]=in_test, [s11+24]=argc,
+#      [s11+32]=argv, [s11+40]=envp, [s11+48]=test_sp, [s11+56]=test_ret_pc,
+#      [s11+64 + r*8]=global registers.
+# =============================================================================
+
+io _rv_emit_runtime_core (rv:_URv)
+  code:bytes = rv.code
+  rto:vec = rv.rt_offs
+
+  # --- rid 1: __rt_alloc(a0=size) -> a0=zero-filled 16B-aligned pointer ---
+  rto[1] = bytes_len code
+  rv64_addi code (RV_T0) (RV_ZERO) 16
+  j_al_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_T0) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 16
+  rv64_patch_branch code j_al_ok (bytes_len code)
+  # align up to 16 bytes: sz = (a0 + 15) & -16
+  rv64_addi code (RV_A0) (RV_A0) 15
+  rv64_andi code (RV_A0) (RV_A0) (-16)
+  rv64_ld code (RV_T0) (RV_S11) 0          # cur
+  rv64_ld code (RV_T1) (RV_S11) 8          # end
+  rv64_add code (RV_T2) (RV_T0) (RV_A0)    # next = cur + sz
+  j_al_grow = bytes_len code
+  rv64_bltu code (RV_T1) (RV_T2) 0
+  rv64_sd code (RV_T2) (RV_S11) 0
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_ret code
+  # Slow path: mmap a fresh anonymous RW chunk >= max(64 MiB, sz)
+  rv64_patch_branch code j_al_grow (bytes_len code)
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_mv code (RV_S0) (RV_A0)             # requested sz
+  rv64_mov_imm64 code (RV_S1) 0x4000000    # 64 MiB default chunk
+  j_al_big = bytes_len code
+  rv64_bge code (RV_S1) (RV_S0) 0
+  rv64_mov_imm64 code (RV_T0) 65535
+  rv64_add code (RV_S1) (RV_S0) (RV_T0)
+  rv64_not code (RV_T0) (RV_T0)
+  rv64_and code (RV_S1) (RV_S1) (RV_T0)
+  rv64_patch_branch code j_al_big (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_addi code (RV_A2) (RV_ZERO) 3       # PROT_READ|PROT_WRITE
+  rv64_addi code (RV_A3) (RV_ZERO) 0x22    # MAP_PRIVATE|MAP_ANONYMOUS
+  rv64_addi code (RV_A4) (RV_ZERO) (-1)
+  rv64_addi code (RV_A5) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_MMAP)
+  rv64_add code (RV_T0) (RV_A0) (RV_S0)
+  rv64_add code (RV_T1) (RV_A0) (RV_S1)
+  rv64_sd code (RV_T0) (RV_S11) 0
+  rv64_sd code (RV_T1) (RV_S11) 8
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+
+  # --- rid 2: __rt_bytes_new(a0=cap) -> a0=UBytes* [ptr, len=0, cap] ---
+  rto[2] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_addi code (RV_T0) (RV_ZERO) 16
+  j_bn_c = bytes_len code
+  rv64_bge code (RV_S0) (RV_T0) 0
+  rv64_addi code (RV_S0) (RV_ZERO) 16
+  rv64_patch_branch code j_bn_c (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 24
+  _rv_emit_call rv (-1)
+  rv64_mv code (RV_S1) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  _rv_emit_call rv (-1)
+  rv64_sd code (RV_A0) (RV_S1) 0
+  rv64_sd code (RV_ZERO) (RV_S1) 8
+  rv64_sd code (RV_S0) (RV_S1) 16
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+
+  # --- rid 3: __rt_bytes_grow(a0=UBytes*, a1=need) ---
+  rto[3] = bytes_len code
+  rv64_ld code (RV_T0) (RV_A0) 16          # cap
+  j_bg_ret = bytes_len code
+  rv64_bge code (RV_T0) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)             # b
+  rv64_mv code (RV_S1) (RV_T0)             # ncap = cap
+  j_bg_nz = bytes_len code
+  rv64_bne code (RV_S1) (RV_ZERO) 0
+  rv64_addi code (RV_S1) (RV_ZERO) 16
+  rv64_patch_branch code j_bg_nz (bytes_len code)
+  bg_lp = bytes_len code
+  rv64_slli code (RV_S1) (RV_S1) 1
+  rv64_blt code (RV_S1) (RV_A1) (bg_lp - (bytes_len code))
+  rv64_mv code (RV_A0) (RV_S1)
+  _rv_emit_call rv (-1)
+  rv64_mv code (RV_S2) (RV_A0)             # new_ptr
+  rv64_ld code (RV_A1) (RV_S0) 0           # old_ptr
+  rv64_ld code (RV_A2) (RV_S0) 8           # len
+  j_bg_nc = bytes_len code
+  rv64_beq code (RV_A2) (RV_ZERO) 0
+  _rv_emit_call rv (-21)
+  rv64_patch_branch code j_bg_nc (bytes_len code)
+  rv64_sd code (RV_S2) (RV_S0) 0
+  rv64_sd code (RV_S1) (RV_S0) 16
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_patch_branch code j_bg_ret (bytes_len code)
+  rv64_ret code
+
+  # --- rid 4: __rt_bytes_get(a0=b, a1=idx) -> a0 ---
+  rto[4] = bytes_len code
+  j_bget0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8
+  j_bget1 = bytes_len code
+  rv64_bgeu code (RV_A1) (RV_T0) 0
+  rv64_ld code (RV_T1) (RV_A0) 0
+  rv64_add code (RV_T1) (RV_T1) (RV_A1)
+  rv64_lbu code (RV_A0) (RV_T1) 0
+  rv64_ret code
+  bget_z = bytes_len code
+  rv64_patch_branch code j_bget0 bget_z
+  rv64_patch_branch code j_bget1 bget_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 5: __rt_bytes_set(a0=b, a1=idx, a2=val) -> 0 ---
+  rto[5] = bytes_len code
+  j_bset0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8
+  j_bset1 = bytes_len code
+  rv64_bgeu code (RV_A1) (RV_T0) 0
+  rv64_ld code (RV_T1) (RV_A0) 0
+  rv64_add code (RV_T1) (RV_T1) (RV_A1)
+  rv64_sb code (RV_A2) (RV_T1) 0
+  bset_z = bytes_len code
+  rv64_patch_branch code j_bset0 bset_z
+  rv64_patch_branch code j_bset1 bset_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 6: __rt_bytes_push(a0=b, a1=ptr, a2=len) -> 0 ---
+  rto[6] = bytes_len code
+  j_bp0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_bp1 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  j_bp2 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A2) 0
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_mv code (RV_S2) (RV_A2)
+  rv64_ld code (RV_T0) (RV_S0) 8
+  rv64_add code (RV_A1) (RV_T0) (RV_S2)
+  rv64_ld code (RV_T1) (RV_S0) 16
+  j_bp_ng = bytes_len code
+  rv64_bge code (RV_T1) (RV_A1) 0
+  _rv_emit_call rv (-3)
+  rv64_patch_branch code j_bp_ng (bytes_len code)
+  rv64_ld code (RV_T0) (RV_S0) 0
+  rv64_ld code (RV_T1) (RV_S0) 8
+  rv64_add code (RV_A0) (RV_T0) (RV_T1)
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-21)
+  rv64_ld code (RV_T1) (RV_S0) 8
+  rv64_add code (RV_T1) (RV_T1) (RV_S2)
+  rv64_sd code (RV_T1) (RV_S0) 8
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 32
+  bp_z = bytes_len code
+  rv64_patch_branch code j_bp0 bp_z
+  rv64_patch_branch code j_bp1 bp_z
+  rv64_patch_branch code j_bp2 bp_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 7: __rt_bytes_push_u8(a0=b, a1=byte) -> 0 ---
+  rto[7] = bytes_len code
+  j_bpu0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8
+  rv64_ld code (RV_T1) (RV_A0) 16
+  j_bpu_g = bytes_len code
+  rv64_bge code (RV_T0) (RV_T1) 0
+  rv64_ld code (RV_T2) (RV_A0) 0
+  rv64_add code (RV_T2) (RV_T2) (RV_T0)
+  rv64_sb code (RV_A1) (RV_T2) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_sd code (RV_T0) (RV_A0) 8
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+  rv64_patch_branch code j_bpu_g (bytes_len code)
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_addi code (RV_A1) (RV_T0) 1
+  _rv_emit_call rv (-3)
+  rv64_ld code (RV_T0) (RV_S0) 8
+  rv64_ld code (RV_T2) (RV_S0) 0
+  rv64_add code (RV_T2) (RV_T2) (RV_T0)
+  rv64_sb code (RV_S1) (RV_T2) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_sd code (RV_T0) (RV_S0) 8
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_patch_branch code j_bpu0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 8: __rt_fmt_i64(a0=val, a1=dst, a2=cap) -> a0=written_len ---
+  rto[8] = bytes_len code
+  j_fi0 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  j_fi1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A2) 0
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_addi code (RV_T0) (RV_ZERO) 0       # is_neg = 0
+  j_fi_pos = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 1
+  rv64_neg code (RV_A0) (RV_A0)            # works for i64::MIN too under unsigned divu/remu!
+  rv64_patch_branch code j_fi_pos (bytes_len code)
+  rv64_addi code (RV_T1) (RV_ZERO) 0       # n_digits = 0
+  rv64_addi code (RV_T2) (RV_ZERO) 10
+  fi_dlp = bytes_len code
+  rv64_remu code (RV_T3) (RV_A0) (RV_T2)
+  rv64_addi code (RV_T3) (RV_T3) 48
+  rv64_add code (RV_T4) (RV_SP) (RV_T1)
+  rv64_sb code (RV_T3) (RV_T4) 0
+  rv64_addi code (RV_T1) (RV_T1) 1
+  rv64_divu code (RV_A0) (RV_A0) (RV_T2)
+  rv64_bne code (RV_A0) (RV_ZERO) (fi_dlp - (bytes_len code))
+  rv64_addi code (RV_T3) (RV_ZERO) 0       # out_i = 0
+  j_fi_ns = bytes_len code
+  rv64_beq code (RV_T0) (RV_ZERO) 0
+  rv64_addi code (RV_T4) (RV_ZERO) 45      # '-'
+  rv64_sb code (RV_T4) (RV_A1) 0
+  rv64_addi code (RV_T3) (RV_T3) 1
+  rv64_patch_branch code j_fi_ns (bytes_len code)
+  fi_rev = bytes_len code
+  j_fi_done = bytes_len code
+  rv64_beq code (RV_T1) (RV_ZERO) 0
+  j_fi_cap = bytes_len code
+  rv64_bge code (RV_T3) (RV_A2) 0
+  rv64_addi code (RV_T1) (RV_T1) (-1)
+  rv64_add code (RV_T4) (RV_SP) (RV_T1)
+  rv64_lbu code (RV_T5) (RV_T4) 0
+  rv64_add code (RV_T4) (RV_A1) (RV_T3)
+  rv64_sb code (RV_T5) (RV_T4) 0
+  rv64_addi code (RV_T3) (RV_T3) 1
+  rv64_j code (fi_rev - (bytes_len code))
+  fi_fin = bytes_len code
+  rv64_patch_branch code j_fi_done fi_fin
+  rv64_patch_branch code j_fi_cap fi_fin
+  rv64_mv code (RV_A0) (RV_T3)
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+  fi_z = bytes_len code
+  rv64_patch_branch code j_fi0 fi_z
+  rv64_patch_branch code j_fi1 fi_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 9: __rt_bytes_push_i64(a0=b, a1=val) -> 0 ---
+  rto[9] = bytes_len code
+  j_bpi0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_A0) (RV_A1)
+  rv64_addi code (RV_A1) (RV_SP) 16
+  rv64_addi code (RV_A2) (RV_ZERO) 32
+  _rv_emit_call rv (-8)
+  rv64_mv code (RV_A2) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_addi code (RV_A1) (RV_SP) 16
+  _rv_emit_call rv (-6)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_patch_branch code j_bpi0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 10: __rt_print_i64(a0=val) -> 0 ---
+  rto[10] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_addi code (RV_A1) (RV_SP) 16
+  rv64_addi code (RV_A2) (RV_ZERO) 30
+  _rv_emit_call rv (-8)
+  rv64_addi code (RV_T0) (RV_SP) 16
+  rv64_add code (RV_T0) (RV_T0) (RV_A0)
+  rv64_addi code (RV_T1) (RV_ZERO) 10
+  rv64_sb code (RV_T1) (RV_T0) 0
+  rv64_addi code (RV_A2) (RV_A0) 1
+  rv64_addi code (RV_A0) (RV_ZERO) 1
+  rv64_addi code (RV_A1) (RV_SP) 16
+  _rv_emit_call rv (-18)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 11: __rt_vec_new(a0=cap) -> a0=UVec* [ptr, len=0, cap] ---
+  rto[11] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_addi code (RV_T0) (RV_ZERO) 8
+  j_vn_c = bytes_len code
+  rv64_bge code (RV_S0) (RV_T0) 0
+  rv64_addi code (RV_S0) (RV_ZERO) 8
+  rv64_patch_branch code j_vn_c (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 24
+  _rv_emit_call rv (-1)
+  rv64_mv code (RV_S1) (RV_A0)
+  rv64_slli code (RV_A0) (RV_S0) 3
+  _rv_emit_call rv (-1)
+  rv64_sd code (RV_A0) (RV_S1) 0
+  rv64_sd code (RV_ZERO) (RV_S1) 8
+  rv64_sd code (RV_S0) (RV_S1) 16
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+
+  # --- rid 12: __rt_vec_get(a0=v, a1=idx) -> a0 ---
+  rto[12] = bytes_len code
+  j_vg0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8
+  j_vg1 = bytes_len code
+  rv64_bgeu code (RV_A1) (RV_T0) 0
+  rv64_ld code (RV_T1) (RV_A0) 0
+  rv64_slli code (RV_T2) (RV_A1) 3
+  rv64_add code (RV_T1) (RV_T1) (RV_T2)
+  rv64_ld code (RV_A0) (RV_T1) 0
+  rv64_ret code
+  vg_z = bytes_len code
+  rv64_patch_branch code j_vg0 vg_z
+  rv64_patch_branch code j_vg1 vg_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 13: __rt_vec_set(a0=v, a1=idx, a2=val) -> 0 ---
+  rto[13] = bytes_len code
+  j_vs0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8
+  j_vs1 = bytes_len code
+  rv64_bgeu code (RV_A1) (RV_T0) 0
+  rv64_ld code (RV_T1) (RV_A0) 0
+  rv64_slli code (RV_T2) (RV_A1) 3
+  rv64_add code (RV_T1) (RV_T1) (RV_T2)
+  rv64_sd code (RV_A2) (RV_T1) 0
+  vs_z = bytes_len code
+  rv64_patch_branch code j_vs0 vs_z
+  rv64_patch_branch code j_vs1 vs_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 14: __rt_vec_push(a0=v, a1=val) -> 0 ---
+  rto[14] = bytes_len code
+  j_vp0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8
+  rv64_ld code (RV_T1) (RV_A0) 16
+  j_vp_g = bytes_len code
+  rv64_bge code (RV_T0) (RV_T1) 0
+  rv64_ld code (RV_T2) (RV_A0) 0
+  rv64_slli code (RV_T3) (RV_T0) 3
+  rv64_add code (RV_T2) (RV_T2) (RV_T3)
+  rv64_sd code (RV_A1) (RV_T2) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_sd code (RV_T0) (RV_A0) 8
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+  rv64_patch_branch code j_vp_g (bytes_len code)
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_slli code (RV_S2) (RV_T1) 1
+  j_vp_nz = bytes_len code
+  rv64_bne code (RV_S2) (RV_ZERO) 0
+  rv64_addi code (RV_S2) (RV_ZERO) 8
+  rv64_patch_branch code j_vp_nz (bytes_len code)
+  rv64_slli code (RV_A0) (RV_S2) 3
+  _rv_emit_call rv (-1)
+  rv64_mv code (RV_S3) (RV_A0)
+  rv64_ld code (RV_A1) (RV_S0) 0
+  rv64_ld code (RV_A2) (RV_S0) 8
+  rv64_slli code (RV_A2) (RV_A2) 3
+  j_vp_nc = bytes_len code
+  rv64_beq code (RV_A2) (RV_ZERO) 0
+  _rv_emit_call rv (-21)
+  rv64_patch_branch code j_vp_nc (bytes_len code)
+  rv64_sd code (RV_S3) (RV_S0) 0
+  rv64_sd code (RV_S2) (RV_S0) 16
+  rv64_ld code (RV_T0) (RV_S0) 8
+  rv64_slli code (RV_T3) (RV_T0) 3
+  rv64_add code (RV_T2) (RV_S3) (RV_T3)
+  rv64_sd code (RV_S1) (RV_T2) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_sd code (RV_T0) (RV_S0) 8
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_patch_branch code j_vp0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 15: __rt_vec_pop(a0=v) -> a0 ---
+  rto[15] = bytes_len code
+  j_vpop0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8
+  j_vpop1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_T0) 0
+  rv64_addi code (RV_T0) (RV_T0) (-1)
+  rv64_sd code (RV_T0) (RV_A0) 8
+  rv64_ld code (RV_T1) (RV_A0) 0
+  rv64_slli code (RV_T2) (RV_T0) 3
+  rv64_add code (RV_T1) (RV_T1) (RV_T2)
+  rv64_ld code (RV_A0) (RV_T1) 0
+  rv64_ret code
+  vpop_z = bytes_len code
+  rv64_patch_branch code j_vpop0 vpop_z
+  rv64_patch_branch code j_vpop1 vpop_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 16: __rt_vec_trunc(a0=v, a1=nl) -> 0 ---
+  rto[16] = bytes_len code
+  j_vt0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_vt1 = bytes_len code
+  rv64_blt code (RV_A1) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8
+  j_vt2 = bytes_len code
+  rv64_bge code (RV_A1) (RV_T0) 0
+  rv64_sd code (RV_A1) (RV_A0) 8
+  vt_z = bytes_len code
+  rv64_patch_branch code j_vt0 vt_z
+  rv64_patch_branch code j_vt1 vt_z
+  rv64_patch_branch code j_vt2 vt_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 17: __rt_vec_sort(a0=v) -> 0 (in-place insertion sort) ---
+  rto[17] = bytes_len code
+  j_vso0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8           # n
+  rv64_addi code (RV_T1) (RV_ZERO) 2
+  j_vso1 = bytes_len code
+  rv64_blt code (RV_T0) (RV_T1) 0
+  rv64_ld code (RV_T1) (RV_A0) 0           # p
+  rv64_addi code (RV_T2) (RV_ZERO) 1       # i = 1
+  vso_out = bytes_len code
+  j_vso_done = bytes_len code
+  rv64_bge code (RV_T2) (RV_T0) 0
+  rv64_slli code (RV_T3) (RV_T2) 3
+  rv64_add code (RV_T3) (RV_T1) (RV_T3)
+  rv64_ld code (RV_T4) (RV_T3) 0           # key = p[i]
+  rv64_addi code (RV_T5) (RV_T2) (-1)      # j = i - 1
+  vso_in = bytes_len code
+  j_vso_put = bytes_len code
+  rv64_blt code (RV_T5) (RV_ZERO) 0
+  rv64_slli code (RV_T3) (RV_T5) 3
+  rv64_add code (RV_T3) (RV_T1) (RV_T3)
+  rv64_ld code (RV_T6) (RV_T3) 0           # p[j]
+  j_vso_brk = bytes_len code
+  rv64_bge code (RV_T4) (RV_T6) 0
+  rv64_sd code (RV_T6) (RV_T3) 8           # p[j+1] = p[j]
+  rv64_addi code (RV_T5) (RV_T5) (-1)
+  rv64_j code (vso_in - (bytes_len code))
+  vso_put = bytes_len code
+  rv64_patch_branch code j_vso_put vso_put
+  rv64_patch_branch code j_vso_brk vso_put
+  rv64_addi code (RV_T5) (RV_T5) 1
+  rv64_slli code (RV_T3) (RV_T5) 3
+  rv64_add code (RV_T3) (RV_T1) (RV_T3)
+  rv64_sd code (RV_T4) (RV_T3) 0           # p[j+1] = key
+  rv64_addi code (RV_T2) (RV_T2) 1
+  rv64_j code (vso_out - (bytes_len code))
+  vso_fin = bytes_len code
+  rv64_patch_branch code j_vso0 vso_fin
+  rv64_patch_branch code j_vso1 vso_fin
+  rv64_patch_branch code j_vso_done vso_fin
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 18: __rt_io_write(a0=fd, a1=ptr, a2=len) -> a0=written|-1 ---
+  rto[18] = bytes_len code
+  j_iw0 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  j_iw1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A2) 0
+  rv64_mv code (RV_T0) (RV_A0)             # fd
+  rv64_mv code (RV_T1) (RV_A1)             # ptr
+  rv64_mv code (RV_T2) (RV_A2)             # rem
+  rv64_addi code (RV_T3) (RV_ZERO) 0       # total
+  iw_lp = bytes_len code
+  j_iw_done = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_T2) 0
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_mv code (RV_A1) (RV_T1)
+  rv64_mv code (RV_A2) (RV_T2)
+  _rv_emit_syscall code (RV64_SYS_WRITE)
+  j_iw_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T4) (RV_ZERO) (-4)    # -EINTR
+  rv64_beq code (RV_A0) (RV_T4) (iw_lp - (bytes_len code))
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+  rv64_patch_branch code j_iw_ok (bytes_len code)
+  j_iw_eof = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_add code (RV_T1) (RV_T1) (RV_A0)
+  rv64_sub code (RV_T2) (RV_T2) (RV_A0)
+  rv64_add code (RV_T3) (RV_T3) (RV_A0)
+  rv64_j code (iw_lp - (bytes_len code))
+  iw_ret = bytes_len code
+  rv64_patch_branch code j_iw_done iw_ret
+  rv64_patch_branch code j_iw_eof iw_ret
+  rv64_mv code (RV_A0) (RV_T3)
+  rv64_ret code
+  iw_z = bytes_len code
+  rv64_patch_branch code j_iw0 iw_z
+  rv64_patch_branch code j_iw1 iw_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 19: __rt_io_read(a0=fd, a1=ptr, a2=cap) -> a0=nread|0|-2(EAGAIN)|-1 ---
+  rto[19] = bytes_len code
+  j_ir0 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  j_ir1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A2) 0
+  rv64_mv code (RV_T0) (RV_A0)
+  rv64_mv code (RV_T1) (RV_A1)
+  rv64_mv code (RV_T2) (RV_A2)
+  ir_lp = bytes_len code
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_mv code (RV_A1) (RV_T1)
+  rv64_mv code (RV_A2) (RV_T2)
+  _rv_emit_syscall code (RV64_SYS_READ)
+  j_ir_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T3) (RV_ZERO) (-4)    # -EINTR
+  rv64_beq code (RV_A0) (RV_T3) (ir_lp - (bytes_len code))
+  rv64_addi code (RV_T3) (RV_ZERO) (-11)   # -EAGAIN
+  j_ir_err = bytes_len code
+  rv64_bne code (RV_A0) (RV_T3) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-2)
+  rv64_ret code
+  rv64_patch_branch code j_ir_err (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_branch code j_ir_ok (bytes_len code)
+  rv64_ret code
+  ir_z = bytes_len code
+  rv64_patch_branch code j_ir0 ir_z
+  rv64_patch_branch code j_ir1 ir_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 20: __rt_mem_eq(a0=a, a1=b, a2=len) -> a0=0|1 ---
+  rto[20] = bytes_len code
+  j_me_eq = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A2) 0
+  j_me_no0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_me_no1 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  me_lp = bytes_len code
+  j_me_done = bytes_len code
+  rv64_bge code (RV_T0) (RV_A2) 0
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  rv64_add code (RV_T1) (RV_A1) (RV_T0)
+  rv64_lbu code (RV_T3) (RV_T1) 0
+  j_me_ne = bytes_len code
+  rv64_bne code (RV_T2) (RV_T3) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (me_lp - (bytes_len code))
+  me_yes = bytes_len code
+  rv64_patch_branch code j_me_eq me_yes
+  rv64_patch_branch code j_me_done me_yes
+  rv64_addi code (RV_A0) (RV_ZERO) 1
+  rv64_ret code
+  me_no = bytes_len code
+  rv64_patch_branch code j_me_no0 me_no
+  rv64_patch_branch code j_me_no1 me_no
+  rv64_patch_branch code j_me_ne me_no
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 21: __rt_mem_copy(a0=dst, a1=src, a2=len) -> 0 (overlap-safe) ---
+  rto[21] = bytes_len code
+  j_mc0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_mc1 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  j_mc2 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A2) 0
+  j_mc3 = bytes_len code
+  rv64_beq code (RV_A0) (RV_A1) 0
+  # If dst > src && dst < src + len -> copy backward
+  j_mc_fwd = bytes_len code
+  rv64_bltu code (RV_A0) (RV_A1) 0
+  rv64_add code (RV_T0) (RV_A1) (RV_A2)
+  j_mc_fwd2 = bytes_len code
+  rv64_bgeu code (RV_A0) (RV_T0) 0
+  # Backward copy
+  rv64_mv code (RV_T0) (RV_A2)
+  mc_blp = bytes_len code
+  j_mc_bdone = bytes_len code
+  rv64_beq code (RV_T0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_T0) (-1)
+  rv64_add code (RV_T1) (RV_A1) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_sb code (RV_T2) (RV_T1) 0
+  rv64_j code (mc_blp - (bytes_len code))
+  # Forward copy (8-byte word loop + byte tail)
+  mc_fwd = bytes_len code
+  rv64_patch_branch code j_mc_fwd mc_fwd
+  rv64_patch_branch code j_mc_fwd2 mc_fwd
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  mc_flp = bytes_len code
+  j_mc_fdone = bytes_len code
+  rv64_bge code (RV_T0) (RV_A2) 0
+  rv64_add code (RV_T1) (RV_A1) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_sb code (RV_T2) (RV_T1) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (mc_flp - (bytes_len code))
+  mc_fin = bytes_len code
+  rv64_patch_branch code j_mc0 mc_fin
+  rv64_patch_branch code j_mc1 mc_fin
+  rv64_patch_branch code j_mc2 mc_fin
+  rv64_patch_branch code j_mc3 mc_fin
+  rv64_patch_branch code j_mc_bdone mc_fin
+  rv64_patch_branch code j_mc_fdone mc_fin
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 22: __rt_mem_set(a0=dst, a1=byte, a2=len) -> 0 ---
+  rto[22] = bytes_len code
+  j_ms0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_ms1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A2) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  ms_lp = bytes_len code
+  j_ms_done = bytes_len code
+  rv64_bge code (RV_T0) (RV_A2) 0
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_sb code (RV_A1) (RV_T1) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (ms_lp - (bytes_len code))
+  ms_fin = bytes_len code
+  rv64_patch_branch code j_ms0 ms_fin
+  rv64_patch_branch code j_ms1 ms_fin
+  rv64_patch_branch code j_ms_done ms_fin
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 23: __rt_mem_find_u8(a0=ptr, a1=len, a2=byte) -> a0=idx|-1 ---
+  rto[23] = bytes_len code
+  j_mf0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_mf1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_andi code (RV_A2) (RV_A2) 0xFF
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  mf_lp = bytes_len code
+  j_mf_miss = bytes_len code
+  rv64_bge code (RV_T0) (RV_A1) 0
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  j_mf_hit = bytes_len code
+  rv64_beq code (RV_T2) (RV_A2) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (mf_lp - (bytes_len code))
+  rv64_patch_branch code j_mf_hit (bytes_len code)
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_ret code
+  mf_no = bytes_len code
+  rv64_patch_branch code j_mf0 mf_no
+  rv64_patch_branch code j_mf1 mf_no
+  rv64_patch_branch code j_mf_miss mf_no
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 24: __rt_mem_cmp(a0=a, a1=al, a2=b, a3=bl) -> a0=-1|0|1 ---
+  rto[24] = bytes_len code
+  rv64_mv code (RV_T0) (RV_A1)
+  j_mcmp_m = bytes_len code
+  rv64_bge code (RV_A3) (RV_A1) 0
+  rv64_mv code (RV_T0) (RV_A3)             # min_len
+  rv64_patch_branch code j_mcmp_m (bytes_len code)
+  rv64_addi code (RV_T1) (RV_ZERO) 0       # i = 0
+  mcmp_lp = bytes_len code
+  j_mcmp_len = bytes_len code
+  rv64_bge code (RV_T1) (RV_T0) 0
+  rv64_add code (RV_T2) (RV_A0) (RV_T1)
+  rv64_lbu code (RV_T3) (RV_T2) 0
+  rv64_add code (RV_T2) (RV_A2) (RV_T1)
+  rv64_lbu code (RV_T4) (RV_T2) 0
+  j_mcmp_diff = bytes_len code
+  rv64_bne code (RV_T3) (RV_T4) 0
+  rv64_addi code (RV_T1) (RV_T1) 1
+  rv64_j code (mcmp_lp - (bytes_len code))
+  rv64_patch_branch code j_mcmp_diff (bytes_len code)
+  j_mcmp_lt = bytes_len code
+  rv64_bltu code (RV_T3) (RV_T4) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 1
+  rv64_ret code
+  rv64_patch_branch code j_mcmp_lt (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+  rv64_patch_branch code j_mcmp_len (bytes_len code)
+  j_mcmp_llt = bytes_len code
+  rv64_blt code (RV_A1) (RV_A3) 0
+  j_mcmp_lgt = bytes_len code
+  rv64_blt code (RV_A3) (RV_A1) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+  rv64_patch_branch code j_mcmp_llt (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+  rv64_patch_branch code j_mcmp_lgt (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 1
+  rv64_ret code
+
+  # --- rid 25: __rt_str_len(a0=p) -> a0=len ---
+  rto[25] = bytes_len code
+  j_sl0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  sl_lp = bytes_len code
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  j_sl_done = bytes_len code
+  rv64_beq code (RV_T2) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (sl_lp - (bytes_len code))
+  rv64_patch_branch code j_sl_done (bytes_len code)
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_ret code
+  rv64_patch_branch code j_sl0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 26: __rt_parse_i64(a0=p, a1=len) -> a0=val ---
+  rto[26] = bytes_len code
+  j_pi0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_pi1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 0       # i = 0
+  # Skip ASCII whitespace (<= 32)
+  pi_ws = bytes_len code
+  j_pi_z1 = bytes_len code
+  rv64_bge code (RV_T0) (RV_A1) 0
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  rv64_addi code (RV_T3) (RV_ZERO) 33
+  j_pi_nws = bytes_len code
+  rv64_bge code (RV_T2) (RV_T3) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (pi_ws - (bytes_len code))
+  rv64_patch_branch code j_pi_nws (bytes_len code)
+  rv64_addi code (RV_T4) (RV_ZERO) 0       # neg = 0
+  rv64_addi code (RV_T3) (RV_ZERO) 45      # '-'
+  j_pi_nm = bytes_len code
+  rv64_bne code (RV_T2) (RV_T3) 0
+  rv64_addi code (RV_T4) (RV_ZERO) 1
+  rv64_addi code (RV_T0) (RV_T0) 1
+  j_pi_ds = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_pi_nm (bytes_len code)
+  rv64_addi code (RV_T3) (RV_ZERO) 43      # '+'
+  j_pi_np = bytes_len code
+  rv64_bne code (RV_T2) (RV_T3) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_patch_branch code j_pi_np (bytes_len code)
+  rv64_patch_jal code j_pi_ds (bytes_len code)
+  rv64_addi code (RV_T5) (RV_ZERO) 0       # acc = 0
+  rv64_addi code (RV_T6) (RV_ZERO) 10
+  pi_dlp = bytes_len code
+  j_pi_end = bytes_len code
+  rv64_bge code (RV_T0) (RV_A1) 0
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  rv64_addi code (RV_T2) (RV_T2) (-48)
+  j_pi_end2 = bytes_len code
+  rv64_bgeu code (RV_T2) (RV_T6) 0
+  rv64_mul code (RV_T5) (RV_T5) (RV_T6)
+  rv64_add code (RV_T5) (RV_T5) (RV_T2)
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (pi_dlp - (bytes_len code))
+  pi_done = bytes_len code
+  rv64_patch_branch code j_pi_end pi_done
+  rv64_patch_branch code j_pi_end2 pi_done
+  j_pi_ret = bytes_len code
+  rv64_beq code (RV_T4) (RV_ZERO) 0
+  rv64_neg code (RV_T5) (RV_T5)
+  rv64_patch_branch code j_pi_ret (bytes_len code)
+  rv64_mv code (RV_A0) (RV_T5)
+  rv64_ret code
+  pi_z = bytes_len code
+  rv64_patch_branch code j_pi0 pi_z
+  rv64_patch_branch code j_pi1 pi_z
+  rv64_patch_branch code j_pi_z1 pi_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 27: __rt_assert_fail(a0=kind, a1=a, a2=b, a3=line) ---
+  rto[27] = bytes_len code
+  af_msg_doff = _rv_add_rostr rv "ASSERT FAILED\n" 14
+  # Check native test-isolation flag `[s11 + 16]`
+  rv64_ld code (RV_T0) (RV_S11) 16
+  j_af_norm = bytes_len code
+  rv64_beq code (RV_T0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 2
+  rv64_sd code (RV_T0) (RV_S11) 16
+  rv64_ld code (RV_SP) (RV_S11) 48
+  rv64_ld code (RV_T1) (RV_S11) 56
+  rv64_jalr code (RV_ZERO) (RV_T1) 0
+  rv64_patch_branch code j_af_norm (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 2
+  _rv_emit_data_addr rv (RV_A1) af_msg_doff
+  rv64_addi code (RV_A2) (RV_ZERO) 14
+  _rv_emit_call rv (-18)
+  rv64_emit_exit code 1
+
+  # --- rid 28: __rt_bytes_append(a0=dst, a1=src) -> 0 ---
+  rto[28] = bytes_len code
+  j_ba0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_ba1 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  rv64_ld code (RV_A2) (RV_A1) 8
+  rv64_ld code (RV_A1) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-16)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  _rv_emit_call rv (-6)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_addi code (RV_SP) (RV_SP) 16
+  rv64_ret code
+  ba_z = bytes_len code
+  rv64_patch_branch code j_ba0 ba_z
+  rv64_patch_branch code j_ba1 ba_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 29: __rt_str_eq(a0=p1, a1=l1, a2=p2, a3=l2) -> 0|1 ---
+  rto[29] = bytes_len code
+  j_se_ne = bytes_len code
+  rv64_bne code (RV_A1) (RV_A3) 0
+  rv64_mv code (RV_T0) (RV_A1)
+  rv64_mv code (RV_A1) (RV_A2)
+  rv64_mv code (RV_A2) (RV_T0)
+  rv64_addi code (RV_SP) (RV_SP) (-16)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  _rv_emit_call rv (-20)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_addi code (RV_SP) (RV_SP) 16
+  rv64_ret code
+  rv64_patch_branch code j_se_ne (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 30: __rt_arg_ptr(a0=idx) -> a0=ptr ---
+  rto[30] = bytes_len code
+  j_ap0 = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_A0) 1
+  rv64_ld code (RV_T1) (RV_S11) 24         # argc
+  j_ap1 = bytes_len code
+  rv64_bge code (RV_T0) (RV_T1) 0
+  rv64_ld code (RV_T2) (RV_S11) 32         # argv
+  rv64_slli code (RV_T0) (RV_T0) 3
+  rv64_add code (RV_T2) (RV_T2) (RV_T0)
+  rv64_ld code (RV_A0) (RV_T2) 0
+  rv64_ret code
+  ap_z = bytes_len code
+  rv64_patch_branch code j_ap0 ap_z
+  rv64_patch_branch code j_ap1 ap_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 31: __rt_arg_len(a0=idx) -> a0=len ---
+  rto[31] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-16)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  _rv_emit_call rv (-30)
+  _rv_emit_call rv (-25)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_addi code (RV_SP) (RV_SP) 16
+  rv64_ret code
+  return 0
+
+# =============================================================================
+# 3. Open-Addressed Power-of-2 FNV-1a UltraMap Runtime (`rto[32..45, 63, 67..69]`)
+#    UMap (48B): [0]=ent, [8]=elen, [16]=ecap, [24]=bkt, [32]=bcap, [40]=bused
+#    UMapEnt (64B): [0]=key, [8]=klen, [16]=val, [24]=vlen, [32]=ival, [40]=hash, [48]=is_int
+# =============================================================================
+
+io _rv_emit_runtime_map (rv:_URv)
+  code:bytes = rv.code
+  rto:vec = rv.rt_offs
+
+  # --- rid 32: __rt_hash(a0=k, a1=kl) -> a0=fnv1a_64 ---
+  rto[32] = bytes_len code
+  rv64_mov_imm64 code (RV_T0) (-3750763034362895579)   # 0xCBF29CE484222325
+  j_h0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_h1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_mov_imm64 code (RV_T1) 1099511628211            # FNV prime
+  rv64_addi code (RV_T2) (RV_ZERO) 0
+  h_lp = bytes_len code
+  j_h2 = bytes_len code
+  rv64_bge code (RV_T2) (RV_A1) 0
+  rv64_add code (RV_T3) (RV_A0) (RV_T2)
+  rv64_lbu code (RV_T4) (RV_T3) 0
+  rv64_xor code (RV_T0) (RV_T0) (RV_T4)
+  rv64_mul code (RV_T0) (RV_T0) (RV_T1)
+  rv64_addi code (RV_T2) (RV_T2) 1
+  rv64_j code (h_lp - (bytes_len code))
+  h_done = bytes_len code
+  rv64_patch_branch code j_h0 h_done
+  rv64_patch_branch code j_h1 h_done
+  rv64_patch_branch code j_h2 h_done
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_ret code
+
+  # --- rid 33: __rt_map_rehash(a0=m, a1=nc) ---
+  rto[33] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_mv code (RV_S0) (RV_A0)             # m
+  rv64_mv code (RV_S1) (RV_A1)             # nc
+  rv64_slli code (RV_A0) (RV_S1) 3
+  _rv_emit_call rv (-1)
+  rv64_mv code (RV_S2) (RV_A0)             # new bkt
+  rv64_addi code (RV_S3) (RV_S1) (-1)      # mask = nc - 1
+  rv64_addi code (RV_T0) (RV_ZERO) 0       # i = 0
+  rv64_ld code (RV_T1) (RV_S0) 8           # elen
+  rv64_ld code (RV_T2) (RV_S0) 0           # ent
+  mr_out = bytes_len code
+  j_mr_done = bytes_len code
+  rv64_bge code (RV_T0) (RV_T1) 0
+  rv64_slli code (RV_T3) (RV_T0) 6
+  rv64_add code (RV_T3) (RV_T2) (RV_T3)
+  rv64_ld code (RV_T4) (RV_T3) 40          # hash
+  rv64_and code (RV_T4) (RV_T4) (RV_S3)    # slot = hash & mask
+  mr_pr = bytes_len code
+  rv64_slli code (RV_T5) (RV_T4) 3
+  rv64_add code (RV_T5) (RV_S2) (RV_T5)
+  rv64_ld code (RV_T6) (RV_T5) 0
+  j_mr_put = bytes_len code
+  rv64_beq code (RV_T6) (RV_ZERO) 0
+  rv64_addi code (RV_T4) (RV_T4) 1
+  rv64_and code (RV_T4) (RV_T4) (RV_S3)
+  rv64_j code (mr_pr - (bytes_len code))
+  rv64_patch_branch code j_mr_put (bytes_len code)
+  rv64_addi code (RV_T6) (RV_T0) 1
+  rv64_sd code (RV_T6) (RV_T5) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (mr_out - (bytes_len code))
+  rv64_patch_branch code j_mr_done (bytes_len code)
+  rv64_sd code (RV_S2) (RV_S0) 24
+  rv64_sd code (RV_S1) (RV_S0) 32
+  rv64_sd code (RV_T1) (RV_S0) 40
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+
+  # --- rid 34: __rt_map_find(a0=m, a1=k, a2=kl, a3=hash) -> a0=idx|-1 ---
+  rto[34] = bytes_len code
+  j_mf_m0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 32          # bcap
+  j_mf_bc0 = bytes_len code
+  rv64_beq code (RV_T0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-80)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_sd code (RV_S4) (RV_SP) 40
+  rv64_sd code (RV_S5) (RV_SP) 48
+  rv64_sd code (RV_S6) (RV_SP) 56
+  rv64_sd code (RV_S7) (RV_SP) 64
+  rv64_mv code (RV_S0) (RV_A0)             # m
+  rv64_mv code (RV_S1) (RV_A1)             # k
+  rv64_mv code (RV_S2) (RV_A2)             # kl
+  rv64_mv code (RV_S3) (RV_A3)             # hash
+  rv64_addi code (RV_S4) (RV_T0) (-1)      # mask
+  rv64_and code (RV_S5) (RV_S3) (RV_S4)    # slot
+  rv64_ld code (RV_S6) (RV_S0) 24          # bkt
+  rv64_ld code (RV_S7) (RV_S0) 0           # ent
+  mfd_lp = bytes_len code
+  rv64_slli code (RV_T0) (RV_S5) 3
+  rv64_add code (RV_T0) (RV_S6) (RV_T0)
+  rv64_ld code (RV_T1) (RV_T0) 0           # bv
+  j_mfd_miss = bytes_len code
+  rv64_beq code (RV_T1) (RV_ZERO) 0
+  rv64_addi code (RV_T2) (RV_T1) 1
+  j_mfd_tomb = bytes_len code
+  rv64_beq code (RV_T2) (RV_ZERO) 0        # bv == -1 tombstone
+  rv64_addi code (RV_T2) (RV_T1) (-1)      # idx = bv - 1
+  rv64_slli code (RV_T3) (RV_T2) 6
+  rv64_add code (RV_T3) (RV_S7) (RV_T3)    # ent + idx*64
+  rv64_ld code (RV_T4) (RV_T3) 40          # ent.hash
+  j_mfd_nh = bytes_len code
+  rv64_bne code (RV_T4) (RV_S3) 0
+  rv64_ld code (RV_T4) (RV_T3) 8           # ent.klen
+  j_mfd_nl = bytes_len code
+  rv64_bne code (RV_T4) (RV_S2) 0
+  j_mfd_hit0 = bytes_len code
+  rv64_beq code (RV_S2) (RV_ZERO) 0
+  rv64_ld code (RV_A0) (RV_T3) 0           # ent.key
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-20)
+  j_mfd_hit1 = bytes_len code
+  rv64_bne code (RV_A0) (RV_ZERO) 0
+  mfd_nxt = bytes_len code
+  rv64_patch_branch code j_mfd_tomb mfd_nxt
+  rv64_patch_branch code j_mfd_nh mfd_nxt
+  rv64_patch_branch code j_mfd_nl mfd_nxt
+  rv64_addi code (RV_S5) (RV_S5) 1
+  rv64_and code (RV_S5) (RV_S5) (RV_S4)
+  rv64_j code (mfd_lp - (bytes_len code))
+  mfd_hit = bytes_len code
+  rv64_patch_branch code j_mfd_hit0 mfd_hit
+  rv64_patch_branch code j_mfd_hit1 mfd_hit
+  rv64_slli code (RV_T0) (RV_S5) 3
+  rv64_add code (RV_T0) (RV_S6) (RV_T0)
+  rv64_ld code (RV_A0) (RV_T0) 0
+  rv64_addi code (RV_A0) (RV_A0) (-1)
+  j_mfd_ep = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_mfd_miss (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_jal code j_mfd_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_ld code (RV_S4) (RV_SP) 40
+  rv64_ld code (RV_S5) (RV_SP) 48
+  rv64_ld code (RV_S6) (RV_SP) 56
+  rv64_ld code (RV_S7) (RV_SP) 64
+  rv64_addi code (RV_SP) (RV_SP) 80
+  rv64_ret code
+  mfd_z = bytes_len code
+  rv64_patch_branch code j_mf_m0 mfd_z
+  rv64_patch_branch code j_mf_bc0 mfd_z
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 35: __rt_map_upsert(a0=m, a1=k, a2=kl) -> a0=UMapEnt* ---
+  rto[35] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-96)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_sd code (RV_S4) (RV_SP) 40
+  rv64_sd code (RV_S5) (RV_SP) 48
+  rv64_sd code (RV_S6) (RV_SP) 56
+  rv64_sd code (RV_S7) (RV_SP) 64
+  rv64_mv code (RV_S0) (RV_A0)             # m
+  rv64_mv code (RV_S1) (RV_A1)             # k
+  rv64_mv code (RV_S2) (RV_A2)             # kl
+  j_mu_kp = bytes_len code
+  rv64_bge code (RV_S2) (RV_ZERO) 0
+  rv64_addi code (RV_S2) (RV_ZERO) 0
+  rv64_patch_branch code j_mu_kp (bytes_len code)
+  # Check load factor: if (bused + 1) * 10 >= bcap * 7 -> rehash
+  rv64_ld code (RV_T0) (RV_S0) 40          # bused
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_addi code (RV_T1) (RV_ZERO) 10
+  rv64_mul code (RV_T0) (RV_T0) (RV_T1)
+  rv64_ld code (RV_T2) (RV_S0) 32          # bcap
+  rv64_addi code (RV_T3) (RV_ZERO) 7
+  rv64_mul code (RV_T3) (RV_T2) (RV_T3)
+  j_mu_nrh = bytes_len code
+  rv64_blt code (RV_T0) (RV_T3) 0
+  rv64_slli code (RV_A1) (RV_T2) 1
+  rv64_addi code (RV_T4) (RV_ZERO) 32
+  j_mu_nc = bytes_len code
+  rv64_bge code (RV_A1) (RV_T4) 0
+  rv64_addi code (RV_A1) (RV_ZERO) 32
+  rv64_patch_branch code j_mu_nc (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S0)
+  _rv_emit_call rv (-33)
+  rv64_patch_branch code j_mu_nrh (bytes_len code)
+  # Compute hash
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_mv code (RV_A1) (RV_S2)
+  _rv_emit_call rv (-32)
+  rv64_mv code (RV_S3) (RV_A0)             # hash
+  rv64_ld code (RV_T0) (RV_S0) 32          # bcap
+  rv64_addi code (RV_S4) (RV_T0) (-1)      # mask
+  rv64_and code (RV_S5) (RV_S3) (RV_S4)    # slot
+  rv64_addi code (RV_S6) (RV_ZERO) (-1)    # first_tomb = -1
+  rv64_ld code (RV_S7) (RV_S0) 24          # bkt
+  mu_lp = bytes_len code
+  rv64_slli code (RV_T0) (RV_S5) 3
+  rv64_add code (RV_T0) (RV_S7) (RV_T0)
+  rv64_ld code (RV_T1) (RV_T0) 0           # bv
+  j_mu_ins = bytes_len code
+  rv64_beq code (RV_T1) (RV_ZERO) 0
+  rv64_addi code (RV_T2) (RV_T1) 1
+  j_mu_ntb = bytes_len code
+  rv64_bne code (RV_T2) (RV_ZERO) 0
+  j_mu_ts = bytes_len code
+  rv64_bge code (RV_S6) (RV_ZERO) 0
+  rv64_mv code (RV_S6) (RV_S5)
+  rv64_patch_branch code j_mu_ts (bytes_len code)
+  j_mu_tnx = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_mu_ntb (bytes_len code)
+  rv64_addi code (RV_T2) (RV_T1) (-1)      # idx
+  rv64_slli code (RV_T3) (RV_T2) 6
+  rv64_ld code (RV_T4) (RV_S0) 0           # ent
+  rv64_add code (RV_T3) (RV_T4) (RV_T3)    # ep
+  rv64_ld code (RV_T4) (RV_T3) 40          # ep.hash
+  j_mu_nh = bytes_len code
+  rv64_bne code (RV_T4) (RV_S3) 0
+  rv64_ld code (RV_T4) (RV_T3) 8           # ep.klen
+  j_mu_nl = bytes_len code
+  rv64_bne code (RV_T4) (RV_S2) 0
+  j_mu_ex0 = bytes_len code
+  rv64_beq code (RV_S2) (RV_ZERO) 0
+  rv64_sd code (RV_T3) (RV_SP) 72
+  rv64_ld code (RV_A0) (RV_T3) 0
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-20)
+  j_mu_ex1 = bytes_len code
+  rv64_bne code (RV_A0) (RV_ZERO) 0
+  mu_nxt = bytes_len code
+  rv64_patch_jal code j_mu_tnx mu_nxt
+  rv64_patch_branch code j_mu_nh mu_nxt
+  rv64_patch_branch code j_mu_nl mu_nxt
+  rv64_addi code (RV_S5) (RV_S5) 1
+  rv64_and code (RV_S5) (RV_S5) (RV_S4)
+  rv64_j code (mu_lp - (bytes_len code))
+  rv64_patch_branch code j_mu_ex0 (bytes_len code)
+  rv64_mv code (RV_A0) (RV_T3)
+  j_mu_ep1 = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_mu_ex1 (bytes_len code)
+  rv64_ld code (RV_A0) (RV_SP) 72
+  j_mu_ep2 = bytes_len code
+  rv64_j code 0
+
+  # Insert new entry
+  rv64_patch_branch code j_mu_ins (bytes_len code)
+  rv64_ld code (RV_T0) (RV_S0) 8           # elen
+  rv64_ld code (RV_T1) (RV_S0) 16          # ecap
+  j_mu_ecok = bytes_len code
+  rv64_blt code (RV_T0) (RV_T1) 0
+  rv64_slli code (RV_T2) (RV_T1) 1
+  rv64_addi code (RV_T3) (RV_ZERO) 16
+  j_mu_ec16 = bytes_len code
+  rv64_bge code (RV_T2) (RV_T3) 0
+  rv64_addi code (RV_T2) (RV_ZERO) 16
+  rv64_patch_branch code j_mu_ec16 (bytes_len code)
+  rv64_sd code (RV_T2) (RV_SP) 72          # save ncap
+  rv64_slli code (RV_A0) (RV_T2) 6
+  _rv_emit_call rv (-1)
+  rv64_sd code (RV_A0) (RV_SP) 80          # save new ent
+  rv64_ld code (RV_A2) (RV_S0) 8
+  j_mu_ec0 = bytes_len code
+  rv64_beq code (RV_A2) (RV_ZERO) 0
+  rv64_slli code (RV_A2) (RV_A2) 6
+  rv64_ld code (RV_A1) (RV_S0) 0
+  _rv_emit_call rv (-21)
+  rv64_patch_branch code j_mu_ec0 (bytes_len code)
+  rv64_ld code (RV_T0) (RV_SP) 80
+  rv64_ld code (RV_T1) (RV_SP) 72
+  rv64_sd code (RV_T0) (RV_S0) 0
+  rv64_sd code (RV_T1) (RV_S0) 16
+  rv64_patch_branch code j_mu_ecok (bytes_len code)
+  rv64_ld code (RV_T0) (RV_S0) 8           # idx = elen
+  rv64_addi code (RV_T1) (RV_T0) 1
+  rv64_sd code (RV_T1) (RV_S0) 8
+  rv64_slli code (RV_T2) (RV_T0) 6
+  rv64_ld code (RV_T3) (RV_S0) 0
+  rv64_add code (RV_T2) (RV_T3) (RV_T2)    # ep
+  rv64_sd code (RV_T2) (RV_SP) 72          # save ep
+  rv64_sd code (RV_T0) (RV_SP) 80          # save idx
+  # Copy key bytes into slab
+  rv64_addi code (RV_A0) (RV_S2) 1
+  _rv_emit_call rv (-1)
+  rv64_ld code (RV_T2) (RV_SP) 72
+  rv64_sd code (RV_A0) (RV_T2) 0
+  j_mu_kc0 = bytes_len code
+  rv64_beq code (RV_S2) (RV_ZERO) 0
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-21)
+  rv64_patch_branch code j_mu_kc0 (bytes_len code)
+  rv64_ld code (RV_T2) (RV_SP) 72          # ep
+  rv64_ld code (RV_T0) (RV_SP) 80          # idx
+  rv64_sd code (RV_S2) (RV_T2) 8           # klen
+  rv64_sd code (RV_ZERO) (RV_T2) 16        # val
+  rv64_sd code (RV_ZERO) (RV_T2) 24        # vlen
+  rv64_sd code (RV_ZERO) (RV_T2) 32        # ival
+  rv64_sd code (RV_S3) (RV_T2) 40          # hash
+  rv64_sd code (RV_ZERO) (RV_T2) 48        # is_int
+  rv64_addi code (RV_T1) (RV_T0) 1         # idx + 1
+  j_mu_usep = bytes_len code
+  rv64_blt code (RV_S6) (RV_ZERO) 0
+  rv64_slli code (RV_T3) (RV_S6) 3
+  rv64_add code (RV_T3) (RV_S7) (RV_T3)
+  rv64_sd code (RV_T1) (RV_T3) 0
+  j_mu_id = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_mu_usep (bytes_len code)
+  rv64_slli code (RV_T3) (RV_S5) 3
+  rv64_add code (RV_T3) (RV_S7) (RV_T3)
+  rv64_sd code (RV_T1) (RV_T3) 0
+  rv64_ld code (RV_T4) (RV_S0) 40
+  rv64_addi code (RV_T4) (RV_T4) 1
+  rv64_sd code (RV_T4) (RV_S0) 40
+  rv64_patch_jal code j_mu_id (bytes_len code)
+  rv64_mv code (RV_A0) (RV_T2)
+  mu_ep = bytes_len code
+  rv64_patch_jal code j_mu_ep1 mu_ep
+  rv64_patch_jal code j_mu_ep2 mu_ep
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_ld code (RV_S4) (RV_SP) 40
+  rv64_ld code (RV_S5) (RV_SP) 48
+  rv64_ld code (RV_S6) (RV_SP) 56
+  rv64_ld code (RV_S7) (RV_SP) 64
+  rv64_addi code (RV_SP) (RV_SP) 96
+  rv64_ret code
+
+  # --- rid 36: __rt_map_new() -> a0=UMap* ---
+  rto[36] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_addi code (RV_A0) (RV_ZERO) 48
+  _rv_emit_call rv (-1)
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_addi code (RV_A1) (RV_ZERO) 32
+  _rv_emit_call rv (-33)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+
+  # --- rid 37: __rt_map_set(a0=h, a1=kp, a2=kl, a3=vp, a4=vl) -> 0 ---
+  rto[37] = bytes_len code
+  j_ms_h0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A3)             # vp
+  rv64_mv code (RV_S1) (RV_A4)             # vl
+  j_ms_vl = bytes_len code
+  rv64_bge code (RV_S1) (RV_ZERO) 0
+  rv64_addi code (RV_S1) (RV_ZERO) 0
+  rv64_patch_branch code j_ms_vl (bytes_len code)
+  _rv_emit_call rv (-35)
+  rv64_mv code (RV_S2) (RV_A0)             # ep
+  rv64_addi code (RV_A0) (RV_S1) 1
+  _rv_emit_call rv (-1)
+  rv64_sd code (RV_A0) (RV_S2) 16
+  rv64_sd code (RV_S1) (RV_S2) 24
+  rv64_sd code (RV_ZERO) (RV_S2) 32
+  rv64_sd code (RV_ZERO) (RV_S2) 48        # is_int = 0
+  j_ms_vc0 = bytes_len code
+  rv64_beq code (RV_S1) (RV_ZERO) 0
+  j_ms_vc1 = bytes_len code
+  rv64_beq code (RV_S0) (RV_ZERO) 0
+  rv64_mv code (RV_A1) (RV_S0)
+  rv64_mv code (RV_A2) (RV_S1)
+  _rv_emit_call rv (-21)
+  ms_vc = bytes_len code
+  rv64_patch_branch code j_ms_vc0 ms_vc
+  rv64_patch_branch code j_ms_vc1 ms_vc
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_patch_branch code j_ms_h0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 38: __rt_map_set_i64(a0=h, a1=kp, a2=kl, a3=val) -> 0 ---
+  rto[38] = bytes_len code
+  j_msi_h0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_mv code (RV_S0) (RV_A3)
+  _rv_emit_call rv (-35)
+  rv64_sd code (RV_S0) (RV_A0) 32
+  rv64_addi code (RV_T0) (RV_ZERO) 1
+  rv64_sd code (RV_T0) (RV_A0) 48          # is_int = 1
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_patch_branch code j_msi_h0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 39: __rt_map_get_ptr(a0=h, a1=kp, a2=kl) -> a0=ptr|0 ---
+  rto[39] = bytes_len code
+  j_mgp0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_mv code (RV_S2) (RV_A2)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_mv code (RV_A1) (RV_S2)
+  _rv_emit_call rv (-32)
+  rv64_mv code (RV_A3) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-34)
+  j_mgp_no = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_slli code (RV_T0) (RV_A0) 6
+  rv64_ld code (RV_T1) (RV_S0) 0
+  rv64_add code (RV_T0) (RV_T1) (RV_T0)
+  rv64_ld code (RV_T2) (RV_T0) 48
+  j_mgp_isint = bytes_len code
+  rv64_bne code (RV_T2) (RV_ZERO) 0
+  rv64_ld code (RV_A0) (RV_T0) 16
+  j_mgp_ep = bytes_len code
+  rv64_j code 0
+  mgp_z1 = bytes_len code
+  rv64_patch_branch code j_mgp_no mgp_z1
+  rv64_patch_branch code j_mgp_isint mgp_z1
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_mgp_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  rv64_patch_branch code j_mgp0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 40: __rt_map_get_len(a0=h, a1=kp, a2=kl) -> a0=vlen|-1 ---
+  rto[40] = bytes_len code
+  j_mgl0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_mv code (RV_S2) (RV_A2)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_mv code (RV_A1) (RV_S2)
+  _rv_emit_call rv (-32)
+  rv64_mv code (RV_A3) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-34)
+  j_mgl_no = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_slli code (RV_T0) (RV_A0) 6
+  rv64_ld code (RV_T1) (RV_S0) 0
+  rv64_add code (RV_T0) (RV_T1) (RV_T0)
+  rv64_ld code (RV_T2) (RV_T0) 48
+  j_mgl_isint = bytes_len code
+  rv64_bne code (RV_T2) (RV_ZERO) 0
+  rv64_ld code (RV_A0) (RV_T0) 24
+  j_mgl_ep = bytes_len code
+  rv64_j code 0
+  mgl_m1 = bytes_len code
+  rv64_patch_branch code j_mgl_no mgl_m1
+  rv64_patch_branch code j_mgl_isint mgl_m1
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_jal code j_mgl_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  rv64_patch_branch code j_mgl0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 41: __rt_map_get_i64(a0=h, a1=kp, a2=kl, a3=def) -> a0=ival|def ---
+  rto[41] = bytes_len code
+  j_mgi0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_mv code (RV_S2) (RV_A2)
+  rv64_mv code (RV_S3) (RV_A3)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_mv code (RV_A1) (RV_S2)
+  _rv_emit_call rv (-32)
+  rv64_mv code (RV_A3) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-34)
+  j_mgi_no = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_slli code (RV_T0) (RV_A0) 6
+  rv64_ld code (RV_T1) (RV_S0) 0
+  rv64_add code (RV_T0) (RV_T1) (RV_T0)
+  rv64_ld code (RV_T2) (RV_T0) 48
+  j_mgi_ni = bytes_len code
+  rv64_beq code (RV_T2) (RV_ZERO) 0
+  rv64_ld code (RV_A0) (RV_T0) 32
+  j_mgi_ep = bytes_len code
+  rv64_j code 0
+  mgi_def = bytes_len code
+  rv64_patch_branch code j_mgi_no mgi_def
+  rv64_patch_branch code j_mgi_ni mgi_def
+  rv64_mv code (RV_A0) (RV_S3)
+  rv64_patch_jal code j_mgi_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  rv64_patch_branch code j_mgi0 (bytes_len code)
+  rv64_mv code (RV_A0) (RV_A3)
+  rv64_ret code
+
+  # --- rid 42: __rt_map_add_i64(a0=h, a1=kp, a2=kl, a3=delta) -> a0=new_ival ---
+  rto[42] = bytes_len code
+  j_mai0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_mv code (RV_S0) (RV_A3)
+  _rv_emit_call rv (-35)
+  rv64_ld code (RV_T0) (RV_A0) 48
+  rv64_addi code (RV_T1) (RV_ZERO) 0
+  j_mai_ni = bytes_len code
+  rv64_beq code (RV_T0) (RV_ZERO) 0
+  rv64_ld code (RV_T1) (RV_A0) 32
+  rv64_patch_branch code j_mai_ni (bytes_len code)
+  rv64_add code (RV_T1) (RV_T1) (RV_S0)
+  rv64_sd code (RV_T1) (RV_A0) 32
+  rv64_addi code (RV_T0) (RV_ZERO) 1
+  rv64_sd code (RV_T0) (RV_A0) 48
+  rv64_mv code (RV_A0) (RV_T1)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+  rv64_patch_branch code j_mai0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 43: __rt_map_has(a0=h, a1=kp, a2=kl) -> a0=0|1 ---
+  rto[43] = bytes_len code
+  j_mh0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_mv code (RV_S2) (RV_A2)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_mv code (RV_A1) (RV_S2)
+  _rv_emit_call rv (-32)
+  rv64_mv code (RV_A3) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-34)
+  rv64_slt code (RV_T0) (RV_A0) (RV_ZERO)
+  rv64_xori code (RV_A0) (RV_T0) 1
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  rv64_patch_branch code j_mh0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 44: __rt_map_del(a0=h, a1=kp, a2=kl) -> a0=0|1 ---
+  rto[44] = bytes_len code
+  j_md0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_mv code (RV_S2) (RV_A2)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_mv code (RV_A1) (RV_S2)
+  _rv_emit_call rv (-32)
+  rv64_mv code (RV_A3) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_S1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-34)
+  j_md_no = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  # Swap-delete entry `idx = a0` with `last = elen - 1`, then rehash to keep buckets clean!
+  rv64_ld code (RV_T0) (RV_S0) 8           # elen
+  rv64_addi code (RV_T0) (RV_T0) (-1)      # last
+  rv64_sd code (RV_T0) (RV_S0) 8
+  j_md_ns = bytes_len code
+  rv64_beq code (RV_A0) (RV_T0) 0
+  rv64_ld code (RV_T1) (RV_S0) 0           # ent
+  rv64_slli code (RV_T2) (RV_A0) 6
+  rv64_add code (RV_T2) (RV_T1) (RV_T2)    # dst = ent + idx*64
+  rv64_slli code (RV_T3) (RV_T0) 6
+  rv64_add code (RV_T3) (RV_T1) (RV_T3)    # src = ent + last*64
+  for wi in 0..8
+    rv64_ld code (RV_T4) (RV_T3) (wi << 3)
+    rv64_sd code (RV_T4) (RV_T2) (wi << 3)
+  end
+  rv64_patch_branch code j_md_ns (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_ld code (RV_A1) (RV_S0) 32
+  _rv_emit_call rv (-33)
+  rv64_addi code (RV_A0) (RV_ZERO) 1
+  j_md_ep = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_md_no (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_md_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  rv64_patch_branch code j_md0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 45: __rt_map_clear(a0=h) -> 0 ---
+  rto[45] = bytes_len code
+  j_mcl0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_sd code (RV_ZERO) (RV_A0) 8
+  rv64_sd code (RV_ZERO) (RV_A0) 40
+  rv64_ld code (RV_T0) (RV_A0) 24          # bkt
+  rv64_ld code (RV_T1) (RV_A0) 32          # bcap
+  j_mcl1 = bytes_len code
+  rv64_beq code (RV_T0) (RV_ZERO) 0
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_addi code (RV_A1) (RV_ZERO) 0
+  rv64_slli code (RV_A2) (RV_T1) 3
+  rv64_addi code (RV_SP) (RV_SP) (-16)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  _rv_emit_call rv (-22)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_addi code (RV_SP) (RV_SP) 16
+  mcl_z = bytes_len code
+  rv64_patch_branch code j_mcl0 mcl_z
+  rv64_patch_branch code j_mcl1 mcl_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 67: __rt_map_cmp(a0=ent_a, a1=ent_b, a2=mode) -> a0 (<0, 0, >0) ---
+  rto[67] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_mv code (RV_S0) (RV_A2)
+  rv64_addi code (RV_T0) (RV_ZERO) 2
+  j_mc_key = bytes_len code
+  rv64_blt code (RV_S0) (RV_T0) 0
+  rv64_ld code (RV_T1) (RV_A0) 48
+  rv64_addi code (RV_T2) (RV_ZERO) 0
+  j_mc_v0 = bytes_len code
+  rv64_beq code (RV_T1) (RV_ZERO) 0
+  rv64_ld code (RV_T2) (RV_A0) 32
+  rv64_patch_branch code j_mc_v0 (bytes_len code)
+  rv64_ld code (RV_T3) (RV_A1) 48
+  rv64_addi code (RV_T4) (RV_ZERO) 0
+  j_mc_v1 = bytes_len code
+  rv64_beq code (RV_T3) (RV_ZERO) 0
+  rv64_ld code (RV_T4) (RV_A1) 32
+  rv64_patch_branch code j_mc_v1 (bytes_len code)
+  j_mc_tie = bytes_len code
+  rv64_beq code (RV_T2) (RV_T4) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 1
+  j_mc_gt = bytes_len code
+  rv64_blt code (RV_T4) (RV_T2) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_branch code j_mc_gt (bytes_len code)
+  rv64_addi code (RV_T0) (RV_ZERO) 3
+  j_mc_vr = bytes_len code
+  rv64_bne code (RV_S0) (RV_T0) 0
+  rv64_neg code (RV_A0) (RV_A0)
+  rv64_patch_branch code j_mc_vr (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+  mc_key = bytes_len code
+  rv64_patch_branch code j_mc_key mc_key
+  rv64_patch_branch code j_mc_tie mc_key
+  rv64_ld code (RV_A2) (RV_A1) 0
+  rv64_ld code (RV_A3) (RV_A1) 8
+  rv64_ld code (RV_A1) (RV_A0) 8
+  rv64_ld code (RV_A0) (RV_A0) 0
+  _rv_emit_call rv (-24)
+  rv64_addi code (RV_T0) (RV_ZERO) 1
+  j_mc_kd = bytes_len code
+  rv64_bne code (RV_S0) (RV_T0) 0
+  rv64_neg code (RV_A0) (RV_A0)
+  rv64_patch_branch code j_mc_kd (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+
+  # --- rid 68: __rt_map_swap64(a0=ent_a, a1=ent_b) ---
+  rto[68] = bytes_len code
+  for wi in 0..8
+    wo = wi << 3
+    rv64_ld code (RV_T0) (RV_A0) wo
+    rv64_ld code (RV_T1) (RV_A1) wo
+    rv64_sd code (RV_T1) (RV_A0) wo
+    rv64_sd code (RV_T0) (RV_A1) wo
+  end
+  rv64_ret code
+
+  # --- rid 69: __rt_map_sift(a0=entries, a1=root, a2=end, a3=mode) ---
+  rto[69] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-64)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_sd code (RV_S4) (RV_SP) 40
+  rv64_sd code (RV_S5) (RV_SP) 48
+  rv64_mv code (RV_S0) (RV_A0)             # entries
+  rv64_mv code (RV_S1) (RV_A1)             # root
+  rv64_mv code (RV_S2) (RV_A2)             # end
+  rv64_mv code (RV_S3) (RV_A3)             # mode
+  msf_lp = bytes_len code
+  rv64_slli code (RV_S4) (RV_S1) 1
+  rv64_addi code (RV_S4) (RV_S4) 1         # child = 2*root + 1
+  j_msf_done = bytes_len code
+  rv64_bge code (RV_S4) (RV_S2) 0
+  rv64_mv code (RV_S5) (RV_S1)             # best = root
+  rv64_slli code (RV_T0) (RV_S5) 6
+  rv64_add code (RV_A0) (RV_S0) (RV_T0)
+  rv64_slli code (RV_T0) (RV_S4) 6
+  rv64_add code (RV_A1) (RV_S0) (RV_T0)
+  rv64_mv code (RV_A2) (RV_S3)
+  _rv_emit_call rv (-67)
+  j_msf_nl = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_S5) (RV_S4)
+  rv64_patch_branch code j_msf_nl (bytes_len code)
+  rv64_addi code (RV_T1) (RV_S4) 1         # right = child + 1
+  j_msf_nr = bytes_len code
+  rv64_bge code (RV_T1) (RV_S2) 0
+  rv64_slli code (RV_T0) (RV_S5) 6
+  rv64_add code (RV_A0) (RV_S0) (RV_T0)
+  rv64_slli code (RV_T0) (RV_T1) 6
+  rv64_add code (RV_A1) (RV_S0) (RV_T0)
+  rv64_mv code (RV_A2) (RV_S3)
+  _rv_emit_call rv (-67)
+  j_msf_nr2 = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_S5) (RV_S4) 1
+  rv64_patch_branch code j_msf_nr (bytes_len code)
+  rv64_patch_branch code j_msf_nr2 (bytes_len code)
+  j_msf_brk = bytes_len code
+  rv64_beq code (RV_S5) (RV_S1) 0
+  rv64_slli code (RV_T0) (RV_S1) 6
+  rv64_add code (RV_A0) (RV_S0) (RV_T0)
+  rv64_slli code (RV_T0) (RV_S5) 6
+  rv64_add code (RV_A1) (RV_S0) (RV_T0)
+  _rv_emit_call rv (-68)
+  rv64_mv code (RV_S1) (RV_S5)
+  rv64_j code (msf_lp - (bytes_len code))
+  msf_fin = bytes_len code
+  rv64_patch_branch code j_msf_done msf_fin
+  rv64_patch_branch code j_msf_brk msf_fin
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_ld code (RV_S4) (RV_SP) 40
+  rv64_ld code (RV_S5) (RV_SP) 48
+  rv64_addi code (RV_SP) (RV_SP) 64
+  rv64_ret code
+
+  # --- rid 63: __rt_map_sort(a0=m, a1=mode) -> 0 ---
+  rto[63] = bytes_len code
+  j_mso0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ld code (RV_T0) (RV_A0) 8           # n = elen
+  rv64_addi code (RV_T1) (RV_ZERO) 2
+  j_mso1 = bytes_len code
+  rv64_blt code (RV_T0) (RV_T1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-64)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_sd code (RV_S4) (RV_SP) 40
+  rv64_mv code (RV_S0) (RV_A0)             # m
+  rv64_mv code (RV_S1) (RV_A1)             # mode
+  rv64_ld code (RV_S2) (RV_S0) 0           # ent
+  rv64_ld code (RV_S3) (RV_S0) 8           # n
+  rv64_srli code (RV_S4) (RV_S3) 1         # i = n / 2
+  mso_b = bytes_len code
+  j_mso_bd = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_S4) 0
+  rv64_addi code (RV_S4) (RV_S4) (-1)
+  rv64_mv code (RV_A0) (RV_S2)
+  rv64_mv code (RV_A1) (RV_S4)
+  rv64_mv code (RV_A2) (RV_S3)
+  rv64_mv code (RV_A3) (RV_S1)
+  _rv_emit_call rv (-69)
+  rv64_j code (mso_b - (bytes_len code))
+  rv64_patch_branch code j_mso_bd (bytes_len code)
+  rv64_addi code (RV_S4) (RV_S3) (-1)      # end = n - 1
+  mso_e = bytes_len code
+  j_mso_ed = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_S4) 0
+  rv64_mv code (RV_A0) (RV_S2)
+  rv64_slli code (RV_T0) (RV_S4) 6
+  rv64_add code (RV_A1) (RV_S2) (RV_T0)
+  _rv_emit_call rv (-68)
+  rv64_mv code (RV_A0) (RV_S2)
+  rv64_addi code (RV_A1) (RV_ZERO) 0
+  rv64_mv code (RV_A2) (RV_S4)
+  rv64_mv code (RV_A3) (RV_S1)
+  _rv_emit_call rv (-69)
+  rv64_addi code (RV_S4) (RV_S4) (-1)
+  rv64_j code (mso_e - (bytes_len code))
+  rv64_patch_branch code j_mso_ed (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_ld code (RV_A1) (RV_S0) 32
+  _rv_emit_call rv (-33)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_ld code (RV_S4) (RV_SP) 40
+  rv64_addi code (RV_SP) (RV_SP) 64
+  mso_z = bytes_len code
+  rv64_patch_branch code j_mso0 mso_z
+  rv64_patch_branch code j_mso1 mso_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+  return 0
+
+# =============================================================================
+# 4. Linux RISC-V 64-bit OS, FS, Crypto (CRC32/SHA-256) & Ext Runtime
+#    (`rto[46..62, 64..66, 70..73]`)
+# =============================================================================
+
+io _rv_emit_runtime_os (rv:_URv)
+  code:bytes = rv.code
+  rto:vec = rv.rt_offs
+
+  # --- rid 46: __rt_cstr(a0=ptr, a1=len) -> a0=nul_terminated_ptr ---
+  rto[46] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  j_cs_lp = bytes_len code
+  rv64_bge code (RV_S1) (RV_ZERO) 0
+  rv64_addi code (RV_S1) (RV_ZERO) 0
+  rv64_patch_branch code j_cs_lp (bytes_len code)
+  rv64_addi code (RV_A0) (RV_S1) 1
+  _rv_emit_call rv (-1)
+  rv64_mv code (RV_S2) (RV_A0)
+  j_cs_nc = bytes_len code
+  rv64_beq code (RV_S1) (RV_ZERO) 0
+  rv64_mv code (RV_A1) (RV_S0)
+  rv64_mv code (RV_A2) (RV_S1)
+  _rv_emit_call rv (-21)
+  rv64_patch_branch code j_cs_nc (bytes_len code)
+  rv64_add code (RV_T0) (RV_S2) (RV_S1)
+  rv64_sb code (RV_ZERO) (RV_T0) 0
+  rv64_mv code (RV_A0) (RV_S2)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+
+  # --- rid 47: __rt_io_read_all(a0=fd) -> a0=UBytes* ---
+  rto[47] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_mv code (RV_S0) (RV_A0)             # fd
+  rv64_mov_imm64 code (RV_A0) 4096
+  _rv_emit_call rv (-2)
+  rv64_mv code (RV_S1) (RV_A0)             # UBytes* out
+  ira_lp = bytes_len code
+  rv64_ld code (RV_T0) (RV_S1) 8           # len
+  rv64_mov_imm64 code (RV_T1) 4096
+  rv64_add code (RV_A1) (RV_T0) (RV_T1)
+  rv64_mv code (RV_A0) (RV_S1)
+  _rv_emit_call rv (-3)
+  rv64_mv code (RV_A0) (RV_S0)             # fd
+  rv64_ld code (RV_T0) (RV_S1) 0
+  rv64_ld code (RV_T1) (RV_S1) 8
+  rv64_add code (RV_A1) (RV_T0) (RV_T1)
+  rv64_ld code (RV_T2) (RV_S1) 16
+  rv64_sub code (RV_A2) (RV_T2) (RV_T1)
+  _rv_emit_call rv (-19)
+  j_ira_done = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A0) 0
+  rv64_ld code (RV_T1) (RV_S1) 8
+  rv64_add code (RV_T1) (RV_T1) (RV_A0)
+  rv64_sd code (RV_T1) (RV_S1) 8
+  rv64_j code (ira_lp - (bytes_len code))
+  rv64_patch_branch code j_ira_done (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+
+  # --- rid 48: __rt_file_read(a0=pp, a1=pl) -> a0=UBytes*|0 ---
+  rto[48] = bytes_len code
+  j_fr0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_fr1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_A1) (RV_A0)             # pathname
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)  # AT_FDCWD
+  rv64_addi code (RV_A2) (RV_ZERO) 0       # O_RDONLY
+  rv64_addi code (RV_A3) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_OPENAT)
+  j_fr_err = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_S0) (RV_A0)             # fd
+  _rv_emit_call rv (-47)
+  rv64_mv code (RV_S1) (RV_A0)             # UBytes*
+  rv64_mv code (RV_A0) (RV_S0)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_mv code (RV_A0) (RV_S1)
+  j_fr_ep = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_fr_err (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_fr_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+  fr_z = bytes_len code
+  rv64_patch_branch code j_fr0 fr_z
+  rv64_patch_branch code j_fr1 fr_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 49: __rt_file_write(a0=pp, a1=pl, a2=dp, a3=dl) -> a0=0|-1|755 ---
+  rto[49] = bytes_len code
+  # Capability probe: `file_write(0, -755, 0, 0)` -> returns 755 (zero-subprocess fchmod support!)
+  j_fw_np = bytes_len code
+  rv64_bne code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) (-755)
+  j_fw_np2 = bytes_len code
+  rv64_bne code (RV_A1) (RV_T0) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 755
+  rv64_ret code
+  fw_np = bytes_len code
+  rv64_patch_branch code j_fw_np fw_np
+  rv64_patch_branch code j_fw_np2 fw_np
+  j_fw0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_fw1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-64)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_sd code (RV_S4) (RV_SP) 40
+  rv64_mv code (RV_S0) (RV_A2)             # dp
+  rv64_mv code (RV_S1) (RV_A3)             # dl
+  rv64_addi code (RV_S2) (RV_ZERO) 0       # is_exe = 0
+  j_fw_nm0 = bytes_len code
+  rv64_beq code (RV_S0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 4
+  j_fw_nm1 = bytes_len code
+  rv64_blt code (RV_S1) (RV_T0) 0
+  rv64_lwu code (RV_T0) (RV_S0) 0
+  rv64_mov_imm64 code (RV_T1) 0x464C457F   # "\x7fELF"
+  j_fw_ise = bytes_len code
+  rv64_beq code (RV_T0) (RV_T1) 0
+  rv64_mov_imm64 code (RV_T1) 0xFEEDFACF   # Mach-O 64
+  j_fw_ism = bytes_len code
+  rv64_beq code (RV_T0) (RV_T1) 0
+  rv64_mov_imm64 code (RV_T1) 0xBEBAFECA   # Fat Mach-O 0xCAFEBABE
+  j_fw_nm2 = bytes_len code
+  rv64_bne code (RV_T0) (RV_T1) 0
+  rv64_patch_branch code j_fw_ise (bytes_len code)
+  rv64_patch_branch code j_fw_ism (bytes_len code)
+  rv64_addi code (RV_S2) (RV_ZERO) 1
+  fw_nm = bytes_len code
+  rv64_patch_branch code j_fw_nm0 fw_nm
+  rv64_patch_branch code j_fw_nm1 fw_nm
+  rv64_patch_branch code j_fw_nm2 fw_nm
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_S3) (RV_A0)             # cpath
+  # Unlink existing executable first
+  j_fw_nu = bytes_len code
+  rv64_beq code (RV_S2) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mv code (RV_A1) (RV_S3)
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_UNLINKAT)
+  rv64_patch_branch code j_fw_nu (bytes_len code)
+  # openat(AT_FDCWD, cpath, O_WRONLY|O_CREAT|O_TRUNC=0x241, is_exe ? 0755(493) : 0644(420))
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mv code (RV_A1) (RV_S3)
+  rv64_addi code (RV_A2) (RV_ZERO) 0x241
+  rv64_addi code (RV_A3) (RV_ZERO) 420
+  j_fw_m = bytes_len code
+  rv64_beq code (RV_S2) (RV_ZERO) 0
+  rv64_addi code (RV_A3) (RV_ZERO) 493
+  rv64_patch_branch code j_fw_m (bytes_len code)
+  _rv_emit_syscall code (RV64_SYS_OPENAT)
+  j_fw_err = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_S4) (RV_A0)             # fd
+  j_fw_nc = bytes_len code
+  rv64_beq code (RV_S2) (RV_ZERO) 0
+  rv64_mv code (RV_A0) (RV_S4)
+  rv64_addi code (RV_A1) (RV_ZERO) 493
+  _rv_emit_syscall code 52                 # SYS_fchmod
+  rv64_patch_branch code j_fw_nc (bytes_len code)
+  rv64_addi code (RV_T0) (RV_ZERO) 0       # write_res = 0
+  j_fw_nw = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_S1) 0
+  rv64_mv code (RV_A0) (RV_S4)
+  rv64_mv code (RV_A1) (RV_S0)
+  rv64_mv code (RV_A2) (RV_S1)
+  _rv_emit_call rv (-18)
+  rv64_mv code (RV_T0) (RV_A0)
+  rv64_patch_branch code j_fw_nw (bytes_len code)
+  rv64_sd code (RV_T0) (RV_SP) 48
+  rv64_mv code (RV_A0) (RV_S4)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_ld code (RV_T0) (RV_SP) 48
+  j_fw_werr = bytes_len code
+  rv64_blt code (RV_T0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  j_fw_ep = bytes_len code
+  rv64_j code 0
+  fw_fail = bytes_len code
+  rv64_patch_branch code j_fw_err fw_fail
+  rv64_patch_branch code j_fw_werr fw_fail
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_jal code j_fw_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_ld code (RV_S4) (RV_SP) 40
+  rv64_addi code (RV_SP) (RV_SP) 64
+  rv64_ret code
+  fw_z = bytes_len code
+  rv64_patch_branch code j_fw0 fw_z
+  rv64_patch_branch code j_fw1 fw_z
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 50: __rt_path_remove(a0=pp, a1=pl) -> a0=0|-1 ---
+  rto[50] = bytes_len code
+  j_pr0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_pr1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mv code (RV_A1) (RV_S0)
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_UNLINKAT)
+  j_pr_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mv code (RV_A1) (RV_S0)
+  rv64_addi code (RV_A2) (RV_ZERO) 0x200   # AT_REMOVEDIR
+  _rv_emit_syscall code (RV64_SYS_UNLINKAT)
+  j_pr_ok2 = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  j_pr_ep = bytes_len code
+  rv64_j code 0
+  pr_succ = bytes_len code
+  rv64_patch_branch code j_pr_ok pr_succ
+  rv64_patch_branch code j_pr_ok2 pr_succ
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_pr_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+  pr_z = bytes_len code
+  rv64_patch_branch code j_pr0 pr_z
+  rv64_patch_branch code j_pr1 pr_z
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 51: __rt_path_stat(a0=pp, a1=pl) -> a0=-1|-2(dir)|-3(other)|size ---
+  rto[51] = bytes_len code
+  j_ps0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_ps1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-176)
+  rv64_sd code (RV_RA) (RV_SP) 160
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_A1) (RV_A0)
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mv code (RV_A2) (RV_SP)             # &stat (128B)
+  rv64_addi code (RV_A3) (RV_ZERO) 0x100   # AT_SYMLINK_NOFOLLOW
+  _rv_emit_syscall code (RV64_SYS_FSTATAT)
+  j_ps_fail = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_lwu code (RV_T0) (RV_SP) 16         # st_mode at +16 on Linux riscv64
+  rv64_mov_imm64 code (RV_T1) 0xF000
+  rv64_and code (RV_T0) (RV_T0) (RV_T1)
+  rv64_mov_imm64 code (RV_T1) 0x4000       # S_IFDIR
+  j_ps_dir = bytes_len code
+  rv64_beq code (RV_T0) (RV_T1) 0
+  rv64_mov_imm64 code (RV_T1) 0x8000       # S_IFREG
+  j_ps_oth = bytes_len code
+  rv64_bne code (RV_T0) (RV_T1) 0
+  rv64_ld code (RV_A0) (RV_SP) 48          # st_size at +48 on Linux riscv64
+  j_ps_e1 = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_ps_dir (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-2)
+  j_ps_e2 = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_ps_oth (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-3)
+  j_ps_e3 = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_ps_fail (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  ps_ep = bytes_len code
+  rv64_patch_jal code j_ps_e1 ps_ep
+  rv64_patch_jal code j_ps_e2 ps_ep
+  rv64_patch_jal code j_ps_e3 ps_ep
+  rv64_ld code (RV_RA) (RV_SP) 160
+  rv64_addi code (RV_SP) (RV_SP) 176
+  rv64_ret code
+  ps_z = bytes_len code
+  rv64_patch_branch code j_ps0 ps_z
+  rv64_patch_branch code j_ps1 ps_z
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 52: __rt_file_size(a0=pp, a1=pl) -> a0=size|-1 ---
+  rto[52] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-16)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  _rv_emit_call rv (-51)
+  j_fs_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_branch code j_fs_ok (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_addi code (RV_SP) (RV_SP) 16
+  rv64_ret code
+
+  # --- rid 53: __rt_dir_list(a0=pp, a1=pl) -> a0=UBytes*|0 ---
+  rto[53] = bytes_len code
+  j_dl0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_dl1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  _rv_sub_sp code 4160
+  _rv_store_sp code (RV_RA) 4096
+  _rv_store_sp code (RV_S0) 4104
+  _rv_store_sp code (RV_S1) 4112
+  _rv_store_sp code (RV_S2) 4120
+  _rv_store_sp code (RV_S3) 4128
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_A1) (RV_A0)
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mov_imm64 code (RV_A2) 0x10000      # O_DIRECTORY on Linux riscv64!
+  rv64_addi code (RV_A3) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_OPENAT)
+  j_dl_err = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_S0) (RV_A0)             # dir fd
+  rv64_addi code (RV_A0) (RV_ZERO) 256
+  _rv_emit_call rv (-2)
+  rv64_mv code (RV_S1) (RV_A0)             # out:bytes
+  dl_rd = bytes_len code
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_SP)
+  rv64_mov_imm64 code (RV_A2) 4096
+  _rv_emit_syscall code (RV64_SYS_GETDENTS64)
+  j_dl_eof = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A0) 0
+  rv64_mv code (RV_S2) (RV_A0)             # nread
+  rv64_addi code (RV_S3) (RV_ZERO) 0       # pos = 0
+  dl_ent = bytes_len code
+  j_dl_nxt = bytes_len code
+  rv64_bge code (RV_S3) (RV_S2) 0
+  rv64_add code (RV_T0) (RV_SP) (RV_S3)
+  rv64_lhu code (RV_T1) (RV_T0) 16         # d_reclen
+  j_dl_nxt2 = bytes_len code
+  rv64_beq code (RV_T1) (RV_ZERO) 0
+  rv64_add code (RV_S3) (RV_S3) (RV_T1)
+  rv64_addi code (RV_T2) (RV_T0) 19        # d_name
+  # Skip "." and ".."
+  rv64_lbu code (RV_T3) (RV_T2) 0
+  rv64_addi code (RV_T4) (RV_ZERO) 46      # '.'
+  j_dl_emit = bytes_len code
+  rv64_bne code (RV_T3) (RV_T4) 0
+  rv64_lbu code (RV_T3) (RV_T2) 1
+  rv64_beq code (RV_T3) (RV_ZERO) (dl_ent - (bytes_len code))
+  j_dl_emit2 = bytes_len code
+  rv64_bne code (RV_T3) (RV_T4) 0
+  rv64_lbu code (RV_T3) (RV_T2) 2
+  rv64_beq code (RV_T3) (RV_ZERO) (dl_ent - (bytes_len code))
+  dl_emit = bytes_len code
+  rv64_patch_branch code j_dl_emit dl_emit
+  rv64_patch_branch code j_dl_emit2 dl_emit
+  _rv_store_sp code (RV_T2) 4136
+  rv64_mv code (RV_A0) (RV_T2)
+  _rv_emit_call rv (-25)
+  rv64_mv code (RV_A2) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S1)
+  _rv_load_sp code (RV_A1) 4136
+  _rv_emit_call rv (-6)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_addi code (RV_A1) (RV_ZERO) 10
+  _rv_emit_call rv (-7)
+  rv64_j code (dl_ent - (bytes_len code))
+  dl_nbuf = bytes_len code
+  rv64_patch_branch code j_dl_nxt dl_nbuf
+  rv64_patch_branch code j_dl_nxt2 dl_nbuf
+  rv64_j code (dl_rd - (bytes_len code))
+  rv64_patch_branch code j_dl_eof (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S0)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_mv code (RV_A0) (RV_S1)
+  j_dl_ep = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_dl_err (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_dl_ep (bytes_len code)
+  _rv_load_sp code (RV_RA) 4096
+  _rv_load_sp code (RV_S0) 4104
+  _rv_load_sp code (RV_S1) 4112
+  _rv_load_sp code (RV_S2) 4120
+  _rv_load_sp code (RV_S3) 4128
+  _rv_add_sp code 4160
+  rv64_ret code
+  dl_z = bytes_len code
+  rv64_patch_branch code j_dl0 dl_z
+  rv64_patch_branch code j_dl1 dl_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 54: __rt_env_get(a0=np, a1=nl) -> a0=UBytes*|0 ---
+  rto[54] = bytes_len code
+  j_eg0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_eg1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_mv code (RV_S0) (RV_A0)             # np
+  rv64_mv code (RV_S1) (RV_A1)             # nl
+  rv64_ld code (RV_S2) (RV_S11) 40         # envp
+  j_eg_no = bytes_len code
+  rv64_beq code (RV_S2) (RV_ZERO) 0
+  eg_lp = bytes_len code
+  rv64_ld code (RV_S3) (RV_S2) 0           # entry
+  j_eg_end = bytes_len code
+  rv64_beq code (RV_S3) (RV_ZERO) 0
+  # Check entry[0..nl] == np && entry[nl] == '='
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  eg_cmp = bytes_len code
+  j_eg_eq = bytes_len code
+  rv64_bge code (RV_T0) (RV_S1) 0
+  rv64_add code (RV_T1) (RV_S3) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  rv64_add code (RV_T1) (RV_S0) (RV_T0)
+  rv64_lbu code (RV_T3) (RV_T1) 0
+  j_eg_nxt = bytes_len code
+  rv64_bne code (RV_T2) (RV_T3) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (eg_cmp - (bytes_len code))
+  rv64_patch_branch code j_eg_eq (bytes_len code)
+  rv64_add code (RV_T1) (RV_S3) (RV_S1)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  rv64_addi code (RV_T3) (RV_ZERO) 61      # '='
+  j_eg_nxt2 = bytes_len code
+  rv64_bne code (RV_T2) (RV_T3) 0
+  # Matched! Value starts at entry + nl + 1
+  rv64_addi code (RV_S3) (RV_T1) 1
+  rv64_mv code (RV_A0) (RV_S3)
+  _rv_emit_call rv (-25)
+  rv64_mv code (RV_S1) (RV_A0)             # val_len
+  rv64_addi code (RV_A0) (RV_S1) 16
+  _rv_emit_call rv (-2)
+  rv64_mv code (RV_S0) (RV_A0)             # UBytes*
+  rv64_mv code (RV_A1) (RV_S3)
+  rv64_mv code (RV_A2) (RV_S1)
+  _rv_emit_call rv (-6)
+  rv64_mv code (RV_A0) (RV_S0)
+  j_eg_ep = bytes_len code
+  rv64_j code 0
+  eg_next = bytes_len code
+  rv64_patch_branch code j_eg_nxt eg_next
+  rv64_patch_branch code j_eg_nxt2 eg_next
+  rv64_addi code (RV_S2) (RV_S2) 8
+  rv64_j code (eg_lp - (bytes_len code))
+  eg_miss = bytes_len code
+  rv64_patch_branch code j_eg_no eg_miss
+  rv64_patch_branch code j_eg_end eg_miss
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_eg_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  eg_z = bytes_len code
+  rv64_patch_branch code j_eg0 eg_z
+  rv64_patch_branch code j_eg1 eg_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 55: __rt_mem_cmp_ci(a0=a, a1=al, a2=b, a3=bl) -> a0=-1|0|1 ---
+  rto[55] = bytes_len code
+  rv64_mv code (RV_T0) (RV_A1)
+  j_ci_m = bytes_len code
+  rv64_bge code (RV_A3) (RV_A1) 0
+  rv64_mv code (RV_T0) (RV_A3)
+  rv64_patch_branch code j_ci_m (bytes_len code)
+  rv64_addi code (RV_T1) (RV_ZERO) 0
+  ci_lp = bytes_len code
+  j_ci_len = bytes_len code
+  rv64_bge code (RV_T1) (RV_T0) 0
+  rv64_add code (RV_T2) (RV_A0) (RV_T1)
+  rv64_lbu code (RV_T3) (RV_T2) 0
+  rv64_addi code (RV_T5) (RV_T3) (-65)
+  rv64_addi code (RV_T6) (RV_ZERO) 26
+  j_ci_na = bytes_len code
+  rv64_bgeu code (RV_T5) (RV_T6) 0
+  rv64_addi code (RV_T3) (RV_T3) 32
+  rv64_patch_branch code j_ci_na (bytes_len code)
+  rv64_add code (RV_T2) (RV_A2) (RV_T1)
+  rv64_lbu code (RV_T4) (RV_T2) 0
+  rv64_addi code (RV_T5) (RV_T4) (-65)
+  j_ci_nb = bytes_len code
+  rv64_bgeu code (RV_T5) (RV_T6) 0
+  rv64_addi code (RV_T4) (RV_T4) 32
+  rv64_patch_branch code j_ci_nb (bytes_len code)
+  j_ci_diff = bytes_len code
+  rv64_bne code (RV_T3) (RV_T4) 0
+  rv64_addi code (RV_T1) (RV_T1) 1
+  rv64_j code (ci_lp - (bytes_len code))
+  rv64_patch_branch code j_ci_diff (bytes_len code)
+  j_ci_lt = bytes_len code
+  rv64_bltu code (RV_T3) (RV_T4) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 1
+  rv64_ret code
+  rv64_patch_branch code j_ci_lt (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+  rv64_patch_branch code j_ci_len (bytes_len code)
+  j_ci_ll = bytes_len code
+  rv64_blt code (RV_A1) (RV_A3) 0
+  j_ci_lg = bytes_len code
+  rv64_blt code (RV_A3) (RV_A1) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+  rv64_patch_branch code j_ci_ll (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+  rv64_patch_branch code j_ci_lg (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 1
+  rv64_ret code
+
+  # --- rid 56: __rt_clock_ns() -> a0=monotonic ns via SYS_clock_gettime(1, &ts) ---
+  rto[56] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-16)
+  rv64_addi code (RV_A0) (RV_ZERO) 1       # CLOCK_MONOTONIC
+  rv64_mv code (RV_A1) (RV_SP)
+  _rv_emit_syscall code (RV64_SYS_CLOCK_GETTIME)
+  rv64_ld code (RV_T0) (RV_SP) 0           # tv_sec
+  rv64_ld code (RV_T1) (RV_SP) 8           # tv_nsec
+  rv64_mov_imm64 code (RV_T2) 1000000000
+  rv64_mul code (RV_A0) (RV_T0) (RV_T2)
+  rv64_add code (RV_A0) (RV_A0) (RV_T1)
+  rv64_addi code (RV_SP) (RV_SP) 16
+  rv64_ret code
+
+  # --- rid 57: __rt_mem_count_u8(a0=ptr, a1=len, a2=byte) -> a0=count ---
+  rto[57] = bytes_len code
+  rv64_addi code (RV_T0) (RV_ZERO) 0       # count = 0
+  j_cu0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_cu1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_andi code (RV_A2) (RV_A2) 0xFF
+  rv64_addi code (RV_T1) (RV_ZERO) 0
+  cu_lp = bytes_len code
+  j_cu_done = bytes_len code
+  rv64_bge code (RV_T1) (RV_A1) 0
+  rv64_add code (RV_T2) (RV_A0) (RV_T1)
+  rv64_lbu code (RV_T3) (RV_T2) 0
+  j_cu_sk = bytes_len code
+  rv64_bne code (RV_T3) (RV_A2) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_patch_branch code j_cu_sk (bytes_len code)
+  rv64_addi code (RV_T1) (RV_T1) 1
+  rv64_j code (cu_lp - (bytes_len code))
+  cu_fin = bytes_len code
+  rv64_patch_branch code j_cu0 cu_fin
+  rv64_patch_branch code j_cu1 cu_fin
+  rv64_patch_branch code j_cu_done cu_fin
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_ret code
+
+  # --- rid 58: __rt_mem_count_runs(a0=ptr, a1=len, a2=lut, a3=init_in) -> (runs<<1)|in_run ---
+  rto[58] = bytes_len code
+  rv64_andi code (RV_T0) (RV_A3) 1         # in_run
+  rv64_addi code (RV_T1) (RV_ZERO) 0       # runs
+  j_cr0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_cr1 = bytes_len code
+  rv64_beq code (RV_A2) (RV_ZERO) 0
+  j_cr2 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_T2) (RV_ZERO) 0
+  cr_lp = bytes_len code
+  j_cr_done = bytes_len code
+  rv64_bge code (RV_T2) (RV_A1) 0
+  rv64_add code (RV_T3) (RV_A0) (RV_T2)
+  rv64_lbu code (RV_T4) (RV_T3) 0
+  rv64_add code (RV_T3) (RV_A2) (RV_T4)
+  rv64_lbu code (RV_T5) (RV_T3) 0
+  rv64_snez code (RV_T5) (RV_T5)           # cur = lut[b] != 0
+  # if cur != 0 && in_run == 0 -> runs += 1
+  j_cr_ni = bytes_len code
+  rv64_beq code (RV_T5) (RV_ZERO) 0
+  j_cr_ni2 = bytes_len code
+  rv64_bne code (RV_T0) (RV_ZERO) 0
+  rv64_addi code (RV_T1) (RV_T1) 1
+  cr_ni = bytes_len code
+  rv64_patch_branch code j_cr_ni cr_ni
+  rv64_patch_branch code j_cr_ni2 cr_ni
+  rv64_mv code (RV_T0) (RV_T5)
+  rv64_addi code (RV_T2) (RV_T2) 1
+  rv64_j code (cr_lp - (bytes_len code))
+  cr_fin = bytes_len code
+  rv64_patch_branch code j_cr0 cr_fin
+  rv64_patch_branch code j_cr1 cr_fin
+  rv64_patch_branch code j_cr2 cr_fin
+  rv64_patch_branch code j_cr_done cr_fin
+  rv64_slli code (RV_A0) (RV_T1) 1
+  rv64_or code (RV_A0) (RV_A0) (RV_T0)
+  rv64_ret code
+
+  # --- rid 59: __rt_mem_find_class(a0=ptr, a1=len, a2=lut) -> idx|-1 ---
+  rto[59] = bytes_len code
+  j_fc0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_fc1 = bytes_len code
+  rv64_beq code (RV_A2) (RV_ZERO) 0
+  j_fc2 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  fc_lp = bytes_len code
+  j_fc_miss = bytes_len code
+  rv64_bge code (RV_T0) (RV_A1) 0
+  rv64_add code (RV_T1) (RV_A0) (RV_T0)
+  rv64_lbu code (RV_T2) (RV_T1) 0
+  rv64_add code (RV_T1) (RV_A2) (RV_T2)
+  rv64_lbu code (RV_T3) (RV_T1) 0
+  j_fc_hit = bytes_len code
+  rv64_bne code (RV_T3) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_j code (fc_lp - (bytes_len code))
+  rv64_patch_branch code j_fc_hit (bytes_len code)
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_ret code
+  fc_no = bytes_len code
+  rv64_patch_branch code j_fc0 fc_no
+  rv64_patch_branch code j_fc1 fc_no
+  rv64_patch_branch code j_fc2 fc_no
+  rv64_patch_branch code j_fc_miss fc_no
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 60: __rt_mem_count_class(a0=ptr, a1=len, a2=lut) -> count ---
+  rto[60] = bytes_len code
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  j_cc0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_cc1 = bytes_len code
+  rv64_beq code (RV_A2) (RV_ZERO) 0
+  j_cc2 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_T1) (RV_ZERO) 0
+  cc_lp = bytes_len code
+  j_cc_done = bytes_len code
+  rv64_bge code (RV_T1) (RV_A1) 0
+  rv64_add code (RV_T2) (RV_A0) (RV_T1)
+  rv64_lbu code (RV_T3) (RV_T2) 0
+  rv64_add code (RV_T2) (RV_A2) (RV_T3)
+  rv64_lbu code (RV_T4) (RV_T2) 0
+  j_cc_sk = bytes_len code
+  rv64_beq code (RV_T4) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_patch_branch code j_cc_sk (bytes_len code)
+  rv64_addi code (RV_T1) (RV_T1) 1
+  rv64_j code (cc_lp - (bytes_len code))
+  cc_fin = bytes_len code
+  rv64_patch_branch code j_cc0 cc_fin
+  rv64_patch_branch code j_cc1 cc_fin
+  rv64_patch_branch code j_cc2 cc_fin
+  rv64_patch_branch code j_cc_done cc_fin
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_ret code
+
+  # --- rid 61: __rt_proc_exec(a0=cmd_p, a1=cmd_l, a2=out_h) -> exit_code|-1 ---
+  rto[61] = bytes_len code
+  sh_path_doff = _rv_add_rostr rv "/bin/sh" 7
+  sh_flag_doff = _rv_add_rostr rv "-c" 2
+  j_px0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-112)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_sd code (RV_S3) (RV_SP) 32
+  rv64_sd code (RV_S4) (RV_SP) 40
+  rv64_mv code (RV_S0) (RV_A2)             # out_h
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_S1) (RV_A0)             # ccmd
+  rv64_addi code (RV_S2) (RV_ZERO) (-1)    # pfd[0]
+  rv64_addi code (RV_S3) (RV_ZERO) (-1)    # pfd[1]
+  j_px_np = bytes_len code
+  rv64_beq code (RV_S0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_SP) 48        # int pfd[2]
+  rv64_addi code (RV_A1) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_PIPE2)
+  j_px_perr = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_lw code (RV_S2) (RV_SP) 48
+  rv64_lw code (RV_S3) (RV_SP) 52
+  rv64_patch_branch code j_px_np (bytes_len code)
+  # clone(SIGCHLD=17, 0, 0, 0, 0)
+  rv64_addi code (RV_A0) (RV_ZERO) 17
+  rv64_addi code (RV_A1) (RV_ZERO) 0
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  rv64_addi code (RV_A3) (RV_ZERO) 0
+  rv64_addi code (RV_A4) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_CLONE)
+  j_px_ferr = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  j_px_par = bytes_len code
+  rv64_bne code (RV_A0) (RV_ZERO) 0
+  # Child process: redirect stdout if pipe open, then execve("/bin/sh", ["/bin/sh", "-c", ccmd, 0], envp)
+  j_px_cnp = bytes_len code
+  rv64_blt code (RV_S3) (RV_ZERO) 0
+  rv64_mv code (RV_A0) (RV_S2)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_mv code (RV_A0) (RV_S3)
+  rv64_addi code (RV_A1) (RV_ZERO) 1
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_DUP3)
+  rv64_mv code (RV_A0) (RV_S3)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_patch_branch code j_px_cnp (bytes_len code)
+  _rv_emit_data_addr rv (RV_T0) sh_path_doff
+  _rv_emit_data_addr rv (RV_T1) sh_flag_doff
+  rv64_sd code (RV_T0) (RV_SP) 64
+  rv64_sd code (RV_T1) (RV_SP) 72
+  rv64_sd code (RV_S1) (RV_SP) 80
+  rv64_sd code (RV_ZERO) (RV_SP) 88
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_addi code (RV_A1) (RV_SP) 64
+  rv64_ld code (RV_A2) (RV_S11) 40         # envp
+  _rv_emit_syscall code (RV64_SYS_EXECVE)
+  rv64_emit_exit code 127
+  # Parent process
+  rv64_patch_branch code j_px_par (bytes_len code)
+  rv64_mv code (RV_S4) (RV_A0)             # child pid
+  j_px_pnp = bytes_len code
+  rv64_blt code (RV_S2) (RV_ZERO) 0
+  rv64_mv code (RV_A0) (RV_S3)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_mv code (RV_A0) (RV_S2)
+  _rv_emit_call rv (-47)
+  rv64_mv code (RV_A1) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  _rv_emit_call rv (-28)
+  rv64_mv code (RV_A0) (RV_S2)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_patch_branch code j_px_pnp (bytes_len code)
+  rv64_sd code (RV_ZERO) (RV_SP) 56        # wstatus
+  px_wait = bytes_len code
+  rv64_mv code (RV_A0) (RV_S4)
+  rv64_addi code (RV_A1) (RV_SP) 56
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  rv64_addi code (RV_A3) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_WAIT4)
+  rv64_addi code (RV_T0) (RV_ZERO) (-4)    # EINTR
+  rv64_beq code (RV_A0) (RV_T0) (px_wait - (bytes_len code))
+  rv64_lwu code (RV_T0) (RV_SP) 56
+  rv64_srli code (RV_A0) (RV_T0) 8
+  rv64_andi code (RV_A0) (RV_A0) 0xFF
+  j_px_ep = bytes_len code
+  rv64_j code 0
+  px_err = bytes_len code
+  rv64_patch_branch code j_px_perr px_err
+  rv64_patch_branch code j_px_ferr px_err
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_jal code j_px_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_ld code (RV_S3) (RV_SP) 32
+  rv64_ld code (RV_S4) (RV_SP) 40
+  rv64_addi code (RV_SP) (RV_SP) 112
+  rv64_ret code
+  rv64_patch_branch code j_px0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 62: __rt_dir_list_typed(a0=pp, a1=pl) -> a0=UBytes*|0 ---
+  rto[62] = bytes_len code
+  j_dt0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_dt1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  _rv_sub_sp code 4160
+  _rv_store_sp code (RV_RA) 4096
+  _rv_store_sp code (RV_S0) 4104
+  _rv_store_sp code (RV_S1) 4112
+  _rv_store_sp code (RV_S2) 4120
+  _rv_store_sp code (RV_S3) 4128
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_A1) (RV_A0)
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mov_imm64 code (RV_A2) 0x10000      # O_DIRECTORY
+  rv64_addi code (RV_A3) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_OPENAT)
+  j_dt_err = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_addi code (RV_A0) (RV_ZERO) 256
+  _rv_emit_call rv (-2)
+  rv64_mv code (RV_S1) (RV_A0)
+  dt_rd = bytes_len code
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_SP)
+  rv64_mov_imm64 code (RV_A2) 4096
+  _rv_emit_syscall code (RV64_SYS_GETDENTS64)
+  j_dt_eof = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A0) 0
+  rv64_mv code (RV_S2) (RV_A0)
+  rv64_addi code (RV_S3) (RV_ZERO) 0
+  dt_ent = bytes_len code
+  j_dt_nxt = bytes_len code
+  rv64_bge code (RV_S3) (RV_S2) 0
+  rv64_add code (RV_T0) (RV_SP) (RV_S3)
+  rv64_lhu code (RV_T1) (RV_T0) 16         # d_reclen
+  j_dt_nxt2 = bytes_len code
+  rv64_beq code (RV_T1) (RV_ZERO) 0
+  rv64_add code (RV_S3) (RV_S3) (RV_T1)
+  rv64_lbu code (RV_T5) (RV_T0) 18         # d_type
+  rv64_addi code (RV_T2) (RV_T0) 19        # d_name
+  rv64_lbu code (RV_T3) (RV_T2) 0
+  rv64_addi code (RV_T4) (RV_ZERO) 46
+  j_dt_em = bytes_len code
+  rv64_bne code (RV_T3) (RV_T4) 0
+  rv64_lbu code (RV_T3) (RV_T2) 1
+  rv64_beq code (RV_T3) (RV_ZERO) (dt_ent - (bytes_len code))
+  j_dt_em2 = bytes_len code
+  rv64_bne code (RV_T3) (RV_T4) 0
+  rv64_lbu code (RV_T3) (RV_T2) 2
+  rv64_beq code (RV_T3) (RV_ZERO) (dt_ent - (bytes_len code))
+  dt_em = bytes_len code
+  rv64_patch_branch code j_dt_em dt_em
+  rv64_patch_branch code j_dt_em2 dt_em
+  # Map d_type: 8->'f'(102), 4->'d'(100), 10->'l'(108), else '?'(63)
+  rv64_addi code (RV_T6) (RV_ZERO) 63
+  rv64_addi code (RV_T4) (RV_ZERO) 8
+  j_dt_n8 = bytes_len code
+  rv64_bne code (RV_T5) (RV_T4) 0
+  rv64_addi code (RV_T6) (RV_ZERO) 102
+  rv64_patch_branch code j_dt_n8 (bytes_len code)
+  rv64_addi code (RV_T4) (RV_ZERO) 4
+  j_dt_n4 = bytes_len code
+  rv64_bne code (RV_T5) (RV_T4) 0
+  rv64_addi code (RV_T6) (RV_ZERO) 100
+  rv64_patch_branch code j_dt_n4 (bytes_len code)
+  rv64_addi code (RV_T4) (RV_ZERO) 10
+  j_dt_n10 = bytes_len code
+  rv64_bne code (RV_T5) (RV_T4) 0
+  rv64_addi code (RV_T6) (RV_ZERO) 108
+  rv64_patch_branch code j_dt_n10 (bytes_len code)
+  _rv_store_sp code (RV_T2) 4136
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_mv code (RV_A1) (RV_T6)
+  _rv_emit_call rv (-7)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_addi code (RV_A1) (RV_ZERO) 9       # '\t'
+  _rv_emit_call rv (-7)
+  _rv_load_sp code (RV_A0) 4136
+  _rv_emit_call rv (-25)
+  rv64_mv code (RV_A2) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S1)
+  _rv_load_sp code (RV_A1) 4136
+  _rv_emit_call rv (-6)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_addi code (RV_A1) (RV_ZERO) 10
+  _rv_emit_call rv (-7)
+  rv64_j code (dt_ent - (bytes_len code))
+  dt_nb = bytes_len code
+  rv64_patch_branch code j_dt_nxt dt_nb
+  rv64_patch_branch code j_dt_nxt2 dt_nb
+  rv64_j code (dt_rd - (bytes_len code))
+  rv64_patch_branch code j_dt_eof (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S0)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_mv code (RV_A0) (RV_S1)
+  j_dt_ep = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_dt_err (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_dt_ep (bytes_len code)
+  _rv_load_sp code (RV_RA) 4096
+  _rv_load_sp code (RV_S0) 4104
+  _rv_load_sp code (RV_S1) 4112
+  _rv_load_sp code (RV_S2) 4120
+  _rv_load_sp code (RV_S3) 4128
+  _rv_add_sp code 4160
+  rv64_ret code
+  dt_z = bytes_len code
+  rv64_patch_branch code j_dt0 dt_z
+  rv64_patch_branch code j_dt1 dt_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 64: __rt_mem_crc32(a0=ptr, a1=len, a2=seed) -> a0=u32_crc ---
+  rto[64] = bytes_len code
+  rv64_mov_imm64 code (RV_T5) 0xFFFFFFFF
+  rv64_xor code (RV_T0) (RV_A2) (RV_T5)
+  rv64_and code (RV_T0) (RV_T0) (RV_T5)
+  j_c32_0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_c32_1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_mov_imm64 code (RV_T1) 0xEDB88320
+  rv64_addi code (RV_T2) (RV_ZERO) 0
+  c32_out = bytes_len code
+  j_c32_done = bytes_len code
+  rv64_bge code (RV_T2) (RV_A1) 0
+  rv64_add code (RV_T3) (RV_A0) (RV_T2)
+  rv64_lbu code (RV_T4) (RV_T3) 0
+  rv64_xor code (RV_T0) (RV_T0) (RV_T4)
+  rv64_addi code (RV_T3) (RV_ZERO) 8
+  c32_in = bytes_len code
+  rv64_andi code (RV_T4) (RV_T0) 1
+  rv64_srli code (RV_T0) (RV_T0) 1
+  j_c32_nb = bytes_len code
+  rv64_beq code (RV_T4) (RV_ZERO) 0
+  rv64_xor code (RV_T0) (RV_T0) (RV_T1)
+  rv64_patch_branch code j_c32_nb (bytes_len code)
+  rv64_addi code (RV_T3) (RV_T3) (-1)
+  rv64_bne code (RV_T3) (RV_ZERO) (c32_in - (bytes_len code))
+  rv64_addi code (RV_T2) (RV_T2) 1
+  rv64_j code (c32_out - (bytes_len code))
+  c32_fin = bytes_len code
+  rv64_patch_branch code j_c32_0 c32_fin
+  rv64_patch_branch code j_c32_1 c32_fin
+  rv64_patch_branch code j_c32_done c32_fin
+  rv64_xor code (RV_A0) (RV_T0) (RV_T5)
+  rv64_and code (RV_A0) (RV_A0) (RV_T5)
+  rv64_ret code
+
+  # --- rid 70: __rt_sha256_compress(a0=st[8], a1=blk[64]) ---
+  rto[70] = bytes_len code
+  _rv_sub_sp code 352
+  _rv_store_sp code (RV_RA) 256
+  _rv_store_sp code (RV_S0) 264
+  _rv_store_sp code (RV_S1) 272
+  _rv_store_sp code (RV_S2) 280
+  _rv_store_sp code (RV_S3) 288
+  _rv_store_sp code (RV_S4) 296
+  _rv_store_sp code (RV_S5) 304
+  _rv_store_sp code (RV_S6) 312
+  _rv_store_sp code (RV_S7) 320
+  _rv_store_sp code (RV_S8) 328
+  _rv_store_sp code (RV_S9) 336
+  # Load & byte-swap W[0..15] into [sp + 0..63]
+  rv64_addi code (RV_T0) (RV_ZERO) 0       # i = 0
+  rv64_addi code (RV_T6) (RV_ZERO) 16
+  s256_w0 = bytes_len code
+  rv64_slli code (RV_T1) (RV_T0) 2
+  rv64_add code (RV_T2) (RV_A1) (RV_T1)
+  rv64_lwu code (RV_T3) (RV_T2) 0
+  _rv_bswap32 code (RV_T4) (RV_T3) (RV_T5) (RV_T2)
+  rv64_add code (RV_T2) (RV_SP) (RV_T1)
+  rv64_sw code (RV_T4) (RV_T2) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_blt code (RV_T0) (RV_T6) (s256_w0 - (bytes_len code))
+  # Expand W[16..63] into [sp + 64..255]
+  rv64_addi code (RV_T6) (RV_ZERO) 64
+  s256_w1 = bytes_len code
+  # s0 = rotr32(W[i-15], 7) ^ rotr32(W[i-15], 18) ^ (W[i-15] >> 3)
+  rv64_addi code (RV_T1) (RV_T0) (-15)
+  rv64_slli code (RV_T1) (RV_T1) 2
+  rv64_add code (RV_T1) (RV_SP) (RV_T1)
+  rv64_lwu code (RV_T2) (RV_T1) 0
+  _rv_rotr32 code (RV_T3) (RV_T2) 7 (RV_T5)
+  _rv_rotr32 code (RV_T4) (RV_T2) 18 (RV_T5)
+  rv64_xor code (RV_T3) (RV_T3) (RV_T4)
+  rv64_srliw code (RV_T4) (RV_T2) 3
+  rv64_xor code (RV_T3) (RV_T3) (RV_T4)    # s0 in t3
+  # s1 = rotr32(W[i-2], 17) ^ rotr32(W[i-2], 19) ^ (W[i-2] >> 10)
+  rv64_addi code (RV_T1) (RV_T0) (-2)
+  rv64_slli code (RV_T1) (RV_T1) 2
+  rv64_add code (RV_T1) (RV_SP) (RV_T1)
+  rv64_lwu code (RV_T2) (RV_T1) 0
+  _rv_rotr32 code (RV_T4) (RV_T2) 17 (RV_T5)
+  _rv_rotr32 code (RV_S0) (RV_T2) 19 (RV_T5)
+  rv64_xor code (RV_T4) (RV_T4) (RV_S0)
+  rv64_srliw code (RV_S0) (RV_T2) 10
+  rv64_xor code (RV_T4) (RV_T4) (RV_S0)    # s1 in t4
+  # W[i] = W[i-16] + s0 + W[i-7] + s1
+  rv64_addi code (RV_T1) (RV_T0) (-16)
+  rv64_slli code (RV_T1) (RV_T1) 2
+  rv64_add code (RV_T1) (RV_SP) (RV_T1)
+  rv64_lwu code (RV_T2) (RV_T1) 0
+  rv64_addw code (RV_T2) (RV_T2) (RV_T3)
+  rv64_addi code (RV_T1) (RV_T0) (-7)
+  rv64_slli code (RV_T1) (RV_T1) 2
+  rv64_add code (RV_T1) (RV_SP) (RV_T1)
+  rv64_lwu code (RV_T5) (RV_T1) 0
+  rv64_addw code (RV_T2) (RV_T2) (RV_T5)
+  rv64_addw code (RV_T2) (RV_T2) (RV_T4)
+  rv64_slli code (RV_T1) (RV_T0) 2
+  rv64_add code (RV_T1) (RV_SP) (RV_T1)
+  rv64_sw code (RV_T2) (RV_T1) 0
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_blt code (RV_T0) (RV_T6) (s256_w1 - (bytes_len code))
+  # Load working state a..h into s0..s7, K[64] addr into s8, st ptr in s9
+  rv64_mv code (RV_S9) (RV_A0)
+  rv64_lwu code (RV_S0) (RV_S9) 0          # a
+  rv64_lwu code (RV_S1) (RV_S9) 4          # b
+  rv64_lwu code (RV_S2) (RV_S9) 8          # c
+  rv64_lwu code (RV_S3) (RV_S9) 12         # d
+  rv64_lwu code (RV_S4) (RV_S9) 16         # e
+  rv64_lwu code (RV_S5) (RV_S9) 20         # f
+  rv64_lwu code (RV_S6) (RV_S9) 24         # g
+  rv64_lwu code (RV_S7) (RV_S9) 28         # h
+  _rv_emit_data_addr rv (RV_S8) rv.sha256_k_doff
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  rv64_addi code (RV_T6) (RV_ZERO) 64
+  s256_rnd = bytes_len code
+  # S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+  _rv_rotr32 code (RV_T1) (RV_S4) 6 (RV_T5)
+  _rv_rotr32 code (RV_T2) (RV_S4) 11 (RV_T5)
+  rv64_xor code (RV_T1) (RV_T1) (RV_T2)
+  _rv_rotr32 code (RV_T2) (RV_S4) 25 (RV_T5)
+  rv64_xor code (RV_T1) (RV_T1) (RV_T2)
+  # ch = (e & f) ^ ((~e) & g)
+  rv64_and code (RV_T2) (RV_S4) (RV_S5)
+  rv64_not code (RV_T3) (RV_S4)
+  rv64_and code (RV_T3) (RV_T3) (RV_S6)
+  rv64_xor code (RV_T2) (RV_T2) (RV_T3)
+  # temp1 = h + S1 + ch + K[i] + W[i]
+  rv64_addw code (RV_T1) (RV_T1) (RV_S7)
+  rv64_addw code (RV_T1) (RV_T1) (RV_T2)
+  rv64_slli code (RV_T3) (RV_T0) 2
+  rv64_add code (RV_T4) (RV_S8) (RV_T3)
+  rv64_lwu code (RV_T2) (RV_T4) 0
+  rv64_addw code (RV_T1) (RV_T1) (RV_T2)
+  rv64_add code (RV_T4) (RV_SP) (RV_T3)
+  rv64_lwu code (RV_T2) (RV_T4) 0
+  rv64_addw code (RV_T1) (RV_T1) (RV_T2)   # temp1 in t1
+  # S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+  _rv_rotr32 code (RV_T2) (RV_S0) 2 (RV_T5)
+  _rv_rotr32 code (RV_T3) (RV_S0) 13 (RV_T5)
+  rv64_xor code (RV_T2) (RV_T2) (RV_T3)
+  _rv_rotr32 code (RV_T3) (RV_S0) 22 (RV_T5)
+  rv64_xor code (RV_T2) (RV_T2) (RV_T3)
+  # maj = (a & b) ^ (a & c) ^ (b & c)
+  rv64_and code (RV_T3) (RV_S0) (RV_S1)
+  rv64_and code (RV_T4) (RV_S0) (RV_S2)
+  rv64_xor code (RV_T3) (RV_T3) (RV_T4)
+  rv64_and code (RV_T4) (RV_S1) (RV_S2)
+  rv64_xor code (RV_T3) (RV_T3) (RV_T4)
+  rv64_addw code (RV_T2) (RV_T2) (RV_T3)   # temp2 in t2
+  # Shift working variables
+  rv64_mv code (RV_S7) (RV_S6)
+  rv64_mv code (RV_S6) (RV_S5)
+  rv64_mv code (RV_S5) (RV_S4)
+  rv64_addw code (RV_S4) (RV_S3) (RV_T1)
+  rv64_mv code (RV_S3) (RV_S2)
+  rv64_mv code (RV_S2) (RV_S1)
+  rv64_mv code (RV_S1) (RV_S0)
+  rv64_addw code (RV_S0) (RV_T1) (RV_T2)
+  rv64_addi code (RV_T0) (RV_T0) 1
+  rv64_blt code (RV_T0) (RV_T6) (s256_rnd - (bytes_len code))
+  # Accumulate a..h back into st[0..7]
+  rv64_lwu code (RV_T0) (RV_S9) 0;  rv64_addw code (RV_T0) (RV_T0) (RV_S0); rv64_sw code (RV_T0) (RV_S9) 0
+  rv64_lwu code (RV_T0) (RV_S9) 4;  rv64_addw code (RV_T0) (RV_T0) (RV_S1); rv64_sw code (RV_T0) (RV_S9) 4
+  rv64_lwu code (RV_T0) (RV_S9) 8;  rv64_addw code (RV_T0) (RV_T0) (RV_S2); rv64_sw code (RV_T0) (RV_S9) 8
+  rv64_lwu code (RV_T0) (RV_S9) 12; rv64_addw code (RV_T0) (RV_T0) (RV_S3); rv64_sw code (RV_T0) (RV_S9) 12
+  rv64_lwu code (RV_T0) (RV_S9) 16; rv64_addw code (RV_T0) (RV_T0) (RV_S4); rv64_sw code (RV_T0) (RV_S9) 16
+  rv64_lwu code (RV_T0) (RV_S9) 20; rv64_addw code (RV_T0) (RV_T0) (RV_S5); rv64_sw code (RV_T0) (RV_S9) 20
+  rv64_lwu code (RV_T0) (RV_S9) 24; rv64_addw code (RV_T0) (RV_T0) (RV_S6); rv64_sw code (RV_T0) (RV_S9) 24
+  rv64_lwu code (RV_T0) (RV_S9) 28; rv64_addw code (RV_T0) (RV_T0) (RV_S7); rv64_sw code (RV_T0) (RV_S9) 28
+  _rv_load_sp code (RV_RA) 256
+  _rv_load_sp code (RV_S0) 264
+  _rv_load_sp code (RV_S1) 272
+  _rv_load_sp code (RV_S2) 280
+  _rv_load_sp code (RV_S3) 288
+  _rv_load_sp code (RV_S4) 296
+  _rv_load_sp code (RV_S5) 304
+  _rv_load_sp code (RV_S6) 312
+  _rv_load_sp code (RV_S7) 320
+  _rv_load_sp code (RV_S8) 328
+  _rv_load_sp code (RV_S9) 336
+  _rv_add_sp code 352
+  rv64_ret code
+
+  # --- rid 65: __rt_mem_sha256(a0=ptr, a1=len) -> a0=UBytes*(64 hex chars) ---
+  rto[65] = bytes_len code
+  hex_doff = _rv_add_rostr rv "0123456789abcdef" 16
+  rv64_addi code (RV_SP) (RV_SP) (-144)
+  rv64_sd code (RV_RA) (RV_SP) 96
+  rv64_sd code (RV_S0) (RV_SP) 104
+  rv64_sd code (RV_S1) (RV_SP) 112
+  rv64_sd code (RV_S2) (RV_SP) 120
+  rv64_sd code (RV_S3) (RV_SP) 128
+  j_s256_p = bytes_len code
+  rv64_bne code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A1) (RV_ZERO) 0
+  rv64_patch_branch code j_s256_p (bytes_len code)
+  j_s256_l = bytes_len code
+  rv64_bge code (RV_A1) (RV_ZERO) 0
+  rv64_addi code (RV_A1) (RV_ZERO) 0
+  rv64_patch_branch code j_s256_l (bytes_len code)
+  rv64_mv code (RV_S0) (RV_A0)             # ptr
+  rv64_mv code (RV_S1) (RV_A1)             # len
+  rv64_addi code (RV_S2) (RV_ZERO) 0       # off
+  # Init SHA-256 IV into [sp+0..31]
+  for ivi in 0..8
+    rv64_mov_imm64 code (RV_T0) (const_get _RV_SHA256_IV ivi)
+    rv64_sw code (RV_T0) (RV_SP) (ivi << 2)
+  end
+  # Compress full 64B blocks
+  s256_blp = bytes_len code
+  rv64_addi code (RV_T0) (RV_S2) 64
+  j_s256_tl = bytes_len code
+  rv64_blt code (RV_S1) (RV_T0) 0
+  rv64_mv code (RV_A0) (RV_SP)
+  rv64_add code (RV_A1) (RV_S0) (RV_S2)
+  _rv_emit_call rv (-70)
+  rv64_addi code (RV_S2) (RV_S2) 64
+  rv64_j code (s256_blp - (bytes_len code))
+  rv64_patch_branch code j_s256_tl (bytes_len code)
+  # Zero tail block [sp+32..95]
+  for zi in 0..8
+    rv64_sd code (RV_ZERO) (RV_SP) (32 + (zi << 3))
+  end
+  # Copy remaining bytes rem = len - off into [sp+32..]
+  rv64_sub code (RV_S3) (RV_S1) (RV_S2)    # rem
+  j_s256_nr = bytes_len code
+  rv64_beq code (RV_S3) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_SP) 32
+  rv64_add code (RV_A1) (RV_S0) (RV_S2)
+  rv64_mv code (RV_A2) (RV_S3)
+  _rv_emit_call rv (-21)
+  rv64_patch_branch code j_s256_nr (bytes_len code)
+  # Append 0x80 at blk[rem]
+  rv64_addi code (RV_T0) (RV_SP) 32
+  rv64_add code (RV_T0) (RV_T0) (RV_S3)
+  rv64_addi code (RV_T1) (RV_ZERO) 0x80
+  rv64_sb code (RV_T1) (RV_T0) 0
+  # If rem >= 56, compress this block and zero blk again
+  rv64_addi code (RV_T0) (RV_ZERO) 56
+  j_s256_fit = bytes_len code
+  rv64_blt code (RV_S3) (RV_T0) 0
+  rv64_mv code (RV_A0) (RV_SP)
+  rv64_addi code (RV_A1) (RV_SP) 32
+  _rv_emit_call rv (-70)
+  for zi in 0..8
+    rv64_sd code (RV_ZERO) (RV_SP) (32 + (zi << 3))
+  end
+  rv64_patch_branch code j_s256_fit (bytes_len code)
+  # Write big-endian 64-bit bit length `len * 8` into blk[56..63] ([sp+88..95])
+  rv64_slli code (RV_T0) (RV_S1) 3
+  for bi in 0..8
+    sh = (7 - bi) * 8
+    if sh > 0
+      rv64_srli code (RV_T1) (RV_T0) sh
+      rv64_sb code (RV_T1) (RV_SP) (88 + bi)
+    else
+      rv64_sb code (RV_T0) (RV_SP) (88 + bi)
+    end
+  end
+  rv64_mv code (RV_A0) (RV_SP)
+  rv64_addi code (RV_A1) (RV_SP) 32
+  _rv_emit_call rv (-70)
+  # Allocate UBytes*(64) and format 8 words as 64 lowercase hex chars
+  rv64_addi code (RV_A0) (RV_ZERO) 64
+  _rv_emit_call rv (-2)
+  rv64_mv code (RV_S0) (RV_A0)             # UBytes* out
+  rv64_ld code (RV_T0) (RV_S0) 0           # out.ptr
+  rv64_addi code (RV_T1) (RV_ZERO) 64
+  rv64_sd code (RV_T1) (RV_S0) 8           # out.len = 64
+  _rv_emit_data_addr rv (RV_T2) hex_doff
+  rv64_addi code (RV_T3) (RV_ZERO) 0       # wi = 0..7
+  rv64_addi code (RV_T6) (RV_ZERO) 8
+  s256_hlp = bytes_len code
+  rv64_slli code (RV_T4) (RV_T3) 2
+  rv64_add code (RV_T4) (RV_SP) (RV_T4)
+  rv64_lwu code (RV_T4) (RV_T4) 0          # word
+  for ni in 0..8
+    sh = (7 - ni) * 4
+    if sh > 0
+      rv64_srli code (RV_T5) (RV_T4) sh
+      rv64_andi code (RV_T5) (RV_T5) 15
+    else
+      rv64_andi code (RV_T5) (RV_T4) 15
+    end
+    rv64_add code (RV_T5) (RV_T2) (RV_T5)
+    rv64_lbu code (RV_T5) (RV_T5) 0
+    rv64_sb code (RV_T5) (RV_T0) ni
+  end
+  rv64_addi code (RV_T0) (RV_T0) 8
+  rv64_addi code (RV_T3) (RV_T3) 1
+  rv64_blt code (RV_T3) (RV_T6) (s256_hlp - (bytes_len code))
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_ld code (RV_RA) (RV_SP) 96
+  rv64_ld code (RV_S0) (RV_SP) 104
+  rv64_ld code (RV_S1) (RV_SP) 112
+  rv64_ld code (RV_S2) (RV_SP) 120
+  rv64_ld code (RV_S3) (RV_SP) 128
+  rv64_addi code (RV_SP) (RV_SP) 144
+  rv64_ret code
+
+  # --- rid 66: __rt_mem_find(a0=hp, a1=hl, a2=np, a3=nl) -> a0=idx|-1 ---
+  rto[66] = bytes_len code
+  j_mfn_z = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A3) 0
+  j_mfn_m1 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_mfn_m2 = bytes_len code
+  rv64_beq code (RV_A2) (RV_ZERO) 0
+  j_mfn_m3 = bytes_len code
+  rv64_blt code (RV_A1) (RV_A3) 0
+  rv64_sub code (RV_T0) (RV_A1) (RV_A3)    # max_i = hl - nl
+  rv64_addi code (RV_T1) (RV_ZERO) 0       # i = 0
+  rv64_lbu code (RV_T6) (RV_A2) 0          # first needle byte
+  mfn_out = bytes_len code
+  j_mfn_miss = bytes_len code
+  rv64_blt code (RV_T0) (RV_T1) 0
+  rv64_add code (RV_T2) (RV_A0) (RV_T1)
+  rv64_lbu code (RV_T3) (RV_T2) 0
+  j_mfn_nxt = bytes_len code
+  rv64_bne code (RV_T3) (RV_T6) 0
+  rv64_addi code (RV_T4) (RV_ZERO) 1       # j = 1
+  mfn_in = bytes_len code
+  j_mfn_hit = bytes_len code
+  rv64_bge code (RV_T4) (RV_A3) 0
+  rv64_add code (RV_T5) (RV_T2) (RV_T4)
+  rv64_lbu code (RV_T3) (RV_T5) 0
+  rv64_add code (RV_T5) (RV_A2) (RV_T4)
+  rv64_lbu code (RV_T5) (RV_T5) 0
+  j_mfn_nxt2 = bytes_len code
+  rv64_bne code (RV_T3) (RV_T5) 0
+  rv64_addi code (RV_T4) (RV_T4) 1
+  rv64_j code (mfn_in - (bytes_len code))
+  mfn_nxt = bytes_len code
+  rv64_patch_branch code j_mfn_nxt mfn_nxt
+  rv64_patch_branch code j_mfn_nxt2 mfn_nxt
+  rv64_addi code (RV_T1) (RV_T1) 1
+  rv64_j code (mfn_out - (bytes_len code))
+  rv64_patch_branch code j_mfn_hit (bytes_len code)
+  rv64_mv code (RV_A0) (RV_T1)
+  rv64_ret code
+  rv64_patch_branch code j_mfn_z (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+  mfn_no = bytes_len code
+  rv64_patch_branch code j_mfn_m1 mfn_no
+  rv64_patch_branch code j_mfn_m2 mfn_no
+  rv64_patch_branch code j_mfn_m3 mfn_no
+  rv64_patch_branch code j_mfn_miss mfn_no
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 71: __rt_file_append(a0=pp, a1=pl, a2=dp, a3=dl) -> a0=0|-1 ---
+  rto[71] = bytes_len code
+  j_fa0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_fa1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A2)
+  rv64_mv code (RV_S1) (RV_A3)
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_A1) (RV_A0)
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_addi code (RV_A2) (RV_ZERO) 0x441   # O_WRONLY|O_CREAT|O_APPEND
+  rv64_addi code (RV_A3) (RV_ZERO) 420     # 0644
+  _rv_emit_syscall code (RV64_SYS_OPENAT)
+  j_fa_err = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_S2) (RV_A0)
+  rv64_addi code (RV_T0) (RV_ZERO) 0
+  j_fa_nw = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_S1) 0
+  rv64_mv code (RV_A0) (RV_S2)
+  rv64_mv code (RV_A1) (RV_S0)
+  rv64_mv code (RV_A2) (RV_S1)
+  _rv_emit_call rv (-18)
+  rv64_mv code (RV_T0) (RV_A0)
+  rv64_patch_branch code j_fa_nw (bytes_len code)
+  rv64_sd code (RV_T0) (RV_SP) 32
+  rv64_mv code (RV_A0) (RV_S2)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_ld code (RV_T0) (RV_SP) 32
+  j_fa_werr = bytes_len code
+  rv64_blt code (RV_T0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  j_fa_ep = bytes_len code
+  rv64_j code 0
+  fa_fail = bytes_len code
+  rv64_patch_branch code j_fa_err fa_fail
+  rv64_patch_branch code j_fa_werr fa_fail
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_jal code j_fa_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  fa_z = bytes_len code
+  rv64_patch_branch code j_fa0 fa_z
+  rv64_patch_branch code j_fa1 fa_z
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 72: __rt_dir_create(a0=pp, a1=pl) -> a0=0|-1 (recursive mkdir -p) ---
+  rto[72] = bytes_len code
+  j_dc0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_dc1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S1) (RV_A1)             # len
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_S0) (RV_A0)             # mutable cpath
+  rv64_addi code (RV_S2) (RV_ZERO) 1       # i = 1
+  dc_lp = bytes_len code
+  j_dc_final = bytes_len code
+  rv64_bge code (RV_S2) (RV_S1) 0
+  rv64_add code (RV_T0) (RV_S0) (RV_S2)
+  rv64_lbu code (RV_T1) (RV_T0) 0
+  rv64_addi code (RV_T2) (RV_ZERO) 47      # '/'
+  j_dc_nsl = bytes_len code
+  rv64_bne code (RV_T1) (RV_T2) 0
+  rv64_sb code (RV_ZERO) (RV_T0) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mv code (RV_A1) (RV_S0)
+  rv64_addi code (RV_A2) (RV_ZERO) 493     # 0755
+  _rv_emit_syscall code (RV64_SYS_MKDIRAT)
+  rv64_add code (RV_T0) (RV_S0) (RV_S2)
+  rv64_addi code (RV_T2) (RV_ZERO) 47
+  rv64_sb code (RV_T2) (RV_T0) 0
+  rv64_patch_branch code j_dc_nsl (bytes_len code)
+  rv64_addi code (RV_S2) (RV_S2) 1
+  rv64_j code (dc_lp - (bytes_len code))
+  rv64_patch_branch code j_dc_final (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mv code (RV_A1) (RV_S0)
+  rv64_addi code (RV_A2) (RV_ZERO) 493
+  _rv_emit_syscall code (RV64_SYS_MKDIRAT)
+  j_dc_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) (-17)   # -EEXIST
+  j_dc_ok2 = bytes_len code
+  rv64_beq code (RV_A0) (RV_T0) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  j_dc_ep = bytes_len code
+  rv64_j code 0
+  dc_ok = bytes_len code
+  rv64_patch_branch code j_dc_ok dc_ok
+  rv64_patch_branch code j_dc_ok2 dc_ok
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_dc_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  dc_z = bytes_len code
+  rv64_patch_branch code j_dc0 dc_z
+  rv64_patch_branch code j_dc1 dc_z
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 73: __rt_path_rename(a0=op, a1=ol, a2=np, a3=nl) -> a0=0|-1 ---
+  rto[73] = bytes_len code
+  j_rn0 = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  j_rn1 = bytes_len code
+  rv64_beq code (RV_A2) (RV_ZERO) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A2)
+  rv64_mv code (RV_S1) (RV_A3)
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_S2) (RV_A0)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_S1)
+  _rv_emit_call rv (-46)
+  rv64_mv code (RV_A3) (RV_A0)             # newpath
+  rv64_addi code (RV_A0) (RV_ZERO) (-100)
+  rv64_mv code (RV_A1) (RV_S2)             # oldpath
+  rv64_addi code (RV_A2) (RV_ZERO) (-100)
+  rv64_addi code (RV_A4) (RV_ZERO) 0       # flags
+  _rv_emit_syscall code (RV64_SYS_RENAMEAT2)
+  j_rn_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  j_rn_ep = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_rn_ok (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_rn_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  rn_z = bytes_len code
+  rv64_patch_branch code j_rn0 rn_z
+  rv64_patch_branch code j_rn1 rn_z
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+  return 0
+
+# =============================================================================
+# 5. Linux RISC-V TCP Sockets & `epoll` Runtime (`rto[76..86]`)
+# =============================================================================
+
+io _rv_emit_runtime_net (rv:_URv)
+  code:bytes = rv.code
+  rto:vec = rv.rt_offs
+
+  # --- rid 76: __rt_tcp_listen(a0=port) -> a0=fd|-1 ---
+  rto[76] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-64)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_mv code (RV_S0) (RV_A0)             # port
+  # socket(AF_INET=2, SOCK_STREAM=1, 0)
+  rv64_addi code (RV_A0) (RV_ZERO) 2
+  rv64_addi code (RV_A1) (RV_ZERO) 1
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_SOCKET)
+  j_tl_e0 = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_S1) (RV_A0)             # fd
+  # setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &one, 4)
+  rv64_addi code (RV_T0) (RV_ZERO) 1
+  rv64_sw code (RV_T0) (RV_SP) 24
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_addi code (RV_A1) (RV_ZERO) 1
+  rv64_addi code (RV_A2) (RV_ZERO) 2
+  rv64_addi code (RV_A3) (RV_SP) 24
+  rv64_addi code (RV_A4) (RV_ZERO) 4
+  _rv_emit_syscall code (RV64_SYS_SETSOCKOPT)
+  # sockaddr_in at [sp+32..47]
+  rv64_sd code (RV_ZERO) (RV_SP) 32
+  rv64_sd code (RV_ZERO) (RV_SP) 40
+  rv64_addi code (RV_T0) (RV_ZERO) 2       # AF_INET
+  rv64_sh code (RV_T0) (RV_SP) 32
+  rv64_srli code (RV_T0) (RV_S0) 8
+  rv64_sb code (RV_T0) (RV_SP) 34
+  rv64_sb code (RV_S0) (RV_SP) 35
+  # bind(fd, &sa, 16)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_addi code (RV_A1) (RV_SP) 32
+  rv64_addi code (RV_A2) (RV_ZERO) 16
+  _rv_emit_syscall code (RV64_SYS_BIND)
+  j_tl_e1 = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  # listen(fd, 128)
+  rv64_mv code (RV_A0) (RV_S1)
+  rv64_addi code (RV_A1) (RV_ZERO) 128
+  _rv_emit_syscall code (RV64_SYS_LISTEN)
+  j_tl_e2 = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_A0) (RV_S1)
+  j_tl_ep = bytes_len code
+  rv64_j code 0
+  tl_cls = bytes_len code
+  rv64_patch_branch code j_tl_e1 tl_cls
+  rv64_patch_branch code j_tl_e2 tl_cls
+  rv64_mv code (RV_A0) (RV_S1)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_patch_branch code j_tl_e0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_jal code j_tl_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_addi code (RV_SP) (RV_SP) 64
+  rv64_ret code
+
+  # --- rid 77: __rt_tcp_accept(a0=lfd) -> a0=cfd|-2(EAGAIN)|-1 ---
+  rto[77] = bytes_len code
+  rv64_mv code (RV_T0) (RV_A0)
+  ta_lp = bytes_len code
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_addi code (RV_A1) (RV_ZERO) 0
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  rv64_addi code (RV_A3) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_ACCEPT4)
+  j_ta_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T1) (RV_ZERO) (-4)
+  rv64_beq code (RV_A0) (RV_T1) (ta_lp - (bytes_len code))
+  rv64_addi code (RV_T1) (RV_ZERO) (-11)
+  j_ta_err = bytes_len code
+  rv64_bne code (RV_A0) (RV_T1) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-2)
+  rv64_ret code
+  rv64_patch_branch code j_ta_err (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_branch code j_ta_ok (bytes_len code)
+  rv64_ret code
+
+  # --- rid 78: __rt_tcp_connect(a0=ip_u32_be, a1=port) -> a0=fd|-1 ---
+  rto[78] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-64)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_addi code (RV_A0) (RV_ZERO) 2
+  rv64_addi code (RV_A1) (RV_ZERO) 1
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_SOCKET)
+  j_tc_e0 = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_S2) (RV_A0)
+  rv64_sd code (RV_ZERO) (RV_SP) 32
+  rv64_sd code (RV_ZERO) (RV_SP) 40
+  rv64_addi code (RV_T0) (RV_ZERO) 2
+  rv64_sh code (RV_T0) (RV_SP) 32
+  rv64_srli code (RV_T0) (RV_S1) 8
+  rv64_sb code (RV_T0) (RV_SP) 34
+  rv64_sb code (RV_S1) (RV_SP) 35
+  rv64_sw code (RV_S0) (RV_SP) 36
+  rv64_mv code (RV_A0) (RV_S2)
+  rv64_addi code (RV_A1) (RV_SP) 32
+  rv64_addi code (RV_A2) (RV_ZERO) 16
+  _rv_emit_syscall code (RV64_SYS_CONNECT)
+  j_tc_e1 = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mv code (RV_A0) (RV_S2)
+  j_tc_ep = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_tc_e1 (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S2)
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  rv64_patch_branch code j_tc_e0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_jal code j_tc_ep (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 64
+  rv64_ret code
+
+  # --- rid 79: __rt_tcp_read(a0=fd, a1=buf:UBytes*, a2=max_len) -> a0=n|-2|-1 ---
+  rto[79] = bytes_len code
+  j_tr0 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  j_tr1 = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A2) 0
+  rv64_addi code (RV_SP) (RV_SP) (-48)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  rv64_sd code (RV_S0) (RV_SP) 8
+  rv64_sd code (RV_S1) (RV_SP) 16
+  rv64_sd code (RV_S2) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  rv64_mv code (RV_S2) (RV_A2)
+  rv64_ld code (RV_T0) (RV_S1) 8
+  rv64_add code (RV_A1) (RV_T0) (RV_S2)
+  rv64_mv code (RV_A0) (RV_S1)
+  _rv_emit_call rv (-3)
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_ld code (RV_T0) (RV_S1) 0
+  rv64_ld code (RV_T1) (RV_S1) 8
+  rv64_add code (RV_A1) (RV_T0) (RV_T1)
+  rv64_mv code (RV_A2) (RV_S2)
+  _rv_emit_call rv (-19)
+  j_tr_ng = bytes_len code
+  rv64_bge code (RV_ZERO) (RV_A0) 0
+  rv64_ld code (RV_T1) (RV_S1) 8
+  rv64_add code (RV_T1) (RV_T1) (RV_A0)
+  rv64_sd code (RV_T1) (RV_S1) 8
+  rv64_patch_branch code j_tr_ng (bytes_len code)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_ld code (RV_S0) (RV_SP) 8
+  rv64_ld code (RV_S1) (RV_SP) 16
+  rv64_ld code (RV_S2) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 48
+  rv64_ret code
+  tr_z = bytes_len code
+  rv64_patch_branch code j_tr0 tr_z
+  rv64_patch_branch code j_tr1 tr_z
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 80: __rt_tcp_write(a0=fd, a1=data:UBytes*) -> a0=n|-1 ---
+  rto[80] = bytes_len code
+  j_tw0 = bytes_len code
+  rv64_beq code (RV_A1) (RV_ZERO) 0
+  rv64_ld code (RV_A2) (RV_A1) 8
+  rv64_ld code (RV_A1) (RV_A1) 0
+  rv64_addi code (RV_SP) (RV_SP) (-16)
+  rv64_sd code (RV_RA) (RV_SP) 0
+  _rv_emit_call rv (-18)
+  rv64_ld code (RV_RA) (RV_SP) 0
+  rv64_addi code (RV_SP) (RV_SP) 16
+  rv64_ret code
+  rv64_patch_branch code j_tw0 (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 81: __rt_tcp_close(a0=fd) -> a0=0|-1 ---
+  rto[81] = bytes_len code
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  j_tcl_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+  rv64_patch_branch code j_tcl_ok (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+
+  # --- rid 82: __rt_net_set_nonblock(a0=fd) -> a0=0|-1 ---
+  rto[82] = bytes_len code
+  rv64_mv code (RV_T0) (RV_A0)
+  rv64_addi code (RV_A1) (RV_ZERO) 3       # F_GETFL
+  rv64_addi code (RV_A2) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_FCNTL)
+  j_nb_e1 = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_mov_imm64 code (RV_T1) 0x800        # O_NONBLOCK
+  rv64_or code (RV_A2) (RV_A0) (RV_T1)
+  rv64_mv code (RV_A0) (RV_T0)
+  rv64_addi code (RV_A1) (RV_ZERO) 4       # F_SETFL
+  _rv_emit_syscall code (RV64_SYS_FCNTL)
+  j_nb_e2 = bytes_len code
+  rv64_blt code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+  nb_err = bytes_len code
+  rv64_patch_branch code j_nb_e1 nb_err
+  rv64_patch_branch code j_nb_e2 nb_err
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+
+  # --- rid 83: __rt_net_poll_new() -> a0=epfd|-1 ---
+  rto[83] = bytes_len code
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  _rv_emit_syscall code (RV64_SYS_EPOLL_CREATE1)
+  j_epn_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_patch_branch code j_epn_ok (bytes_len code)
+  rv64_ret code
+
+  # --- rid 84: __rt_net_poll_add(a0=epfd, a1=fd, a2=mask) -> a0=0|-1 ---
+  rto[84] = bytes_len code
+  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_sd code (RV_S0) (RV_SP) 16
+  rv64_sd code (RV_S1) (RV_SP) 24
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_mv code (RV_S1) (RV_A1)
+  # Convert UltraLang mask (bit0=read->EPOLLIN=1, bit1=write->EPOLLOUT=4)
+  rv64_andi code (RV_T0) (RV_A2) 1
+  rv64_andi code (RV_T1) (RV_A2) 2
+  rv64_slli code (RV_T1) (RV_T1) 1         # 2 -> 4 (EPOLLOUT)
+  rv64_or code (RV_T0) (RV_T0) (RV_T1)
+  rv64_sw code (RV_T0) (RV_SP) 0           # epoll_event.events
+  rv64_sw code (RV_ZERO) (RV_SP) 4
+  rv64_sd code (RV_S1) (RV_SP) 8           # epoll_event.data = fd
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_addi code (RV_A1) (RV_ZERO) 1       # EPOLL_CTL_ADD
+  rv64_mv code (RV_A2) (RV_S1)
+  rv64_mv code (RV_A3) (RV_SP)
+  _rv_emit_syscall code (RV64_SYS_EPOLL_CTL)
+  j_epa_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) (-17)   # -EEXIST -> retry with EPOLL_CTL_MOD(3)
+  j_epa_err = bytes_len code
+  rv64_bne code (RV_A0) (RV_T0) 0
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_addi code (RV_A1) (RV_ZERO) 3       # EPOLL_CTL_MOD
+  rv64_mv code (RV_A2) (RV_S1)
+  rv64_mv code (RV_A3) (RV_SP)
+  _rv_emit_syscall code (RV64_SYS_EPOLL_CTL)
+  j_epa_ok2 = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_patch_branch code j_epa_err (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  j_epa_ep = bytes_len code
+  rv64_j code 0
+  epa_succ = bytes_len code
+  rv64_patch_branch code j_epa_ok epa_succ
+  rv64_patch_branch code j_epa_ok2 epa_succ
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_patch_jal code j_epa_ep (bytes_len code)
+  rv64_ld code (RV_S0) (RV_SP) 16
+  rv64_ld code (RV_S1) (RV_SP) 24
+  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_ret code
+
+  # --- rid 85: __rt_net_poll_wait(a0=epfd, a1=out_fds, a2=out_ev, a3=ms) -> n|-1 ---
+  rto[85] = bytes_len code
+  _rv_sub_sp code 1088
+  _rv_store_sp code (RV_RA) 1024
+  _rv_store_sp code (RV_S0) 1032
+  _rv_store_sp code (RV_S1) 1040
+  _rv_store_sp code (RV_S2) 1048
+  _rv_store_sp code (RV_S3) 1056
+  _rv_store_sp code (RV_S4) 1064
+  rv64_mv code (RV_S0) (RV_A0)             # epfd
+  rv64_mv code (RV_S1) (RV_A1)             # out_fds
+  rv64_mv code (RV_S2) (RV_A2)             # out_ev
+  rv64_mv code (RV_S3) (RV_A3)             # timeout_ms
+  epw_lp = bytes_len code
+  rv64_mv code (RV_A0) (RV_S0)
+  rv64_mv code (RV_A1) (RV_SP)             # struct epoll_event[64] (1024B)
+  rv64_addi code (RV_A2) (RV_ZERO) 64
+  rv64_mv code (RV_A3) (RV_S3)
+  rv64_addi code (RV_A4) (RV_ZERO) 0
+  rv64_addi code (RV_A5) (RV_ZERO) 8
+  _rv_emit_syscall code (RV64_SYS_EPOLL_PWAIT)
+  j_epw_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) (-4)
+  rv64_beq code (RV_A0) (RV_T0) (epw_lp - (bytes_len code))
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  j_epw_ep = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_epw_ok (bytes_len code)
+  rv64_mv code (RV_S3) (RV_A0)             # n_ready
+  rv64_addi code (RV_S4) (RV_ZERO) 0       # i = 0
+  epw_cp = bytes_len code
+  j_epw_done = bytes_len code
+  rv64_bge code (RV_S4) (RV_S3) 0
+  rv64_slli code (RV_T0) (RV_S4) 4         # i * 16
+  rv64_add code (RV_T0) (RV_SP) (RV_T0)
+  rv64_ld code (RV_A1) (RV_T0) 8           # fd
+  rv64_mv code (RV_A0) (RV_S1)
+  _rv_emit_call rv (-14)                   # vec_push(out_fds, fd)
+  rv64_slli code (RV_T0) (RV_S4) 4
+  rv64_add code (RV_T0) (RV_SP) (RV_T0)
+  rv64_lwu code (RV_T1) (RV_T0) 0          # epoll events
+  rv64_andi code (RV_T2) (RV_T1) 1         # EPOLLIN -> bit0
+  rv64_andi code (RV_T3) (RV_T1) 4         # EPOLLOUT -> bit1
+  rv64_srli code (RV_T3) (RV_T3) 1
+  rv64_or code (RV_T2) (RV_T2) (RV_T3)
+  rv64_andi code (RV_T3) (RV_T1) 0x18      # EPOLLERR|EPOLLHUP -> bit2
+  j_epw_nh = bytes_len code
+  rv64_beq code (RV_T3) (RV_ZERO) 0
+  rv64_ori code (RV_T2) (RV_T2) 4
+  rv64_patch_branch code j_epw_nh (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S2)
+  rv64_mv code (RV_A1) (RV_T2)
+  _rv_emit_call rv (-14)                   # vec_push(out_ev, ev)
+  rv64_addi code (RV_S4) (RV_S4) 1
+  rv64_j code (epw_cp - (bytes_len code))
+  rv64_patch_branch code j_epw_done (bytes_len code)
+  rv64_mv code (RV_A0) (RV_S3)
+  rv64_patch_jal code j_epw_ep (bytes_len code)
+  _rv_load_sp code (RV_RA) 1024
+  _rv_load_sp code (RV_S0) 1032
+  _rv_load_sp code (RV_S1) 1040
+  _rv_load_sp code (RV_S2) 1048
+  _rv_load_sp code (RV_S3) 1056
+  _rv_load_sp code (RV_S4) 1064
+  _rv_add_sp code 1088
+  rv64_ret code
+
+  # --- rid 86: __rt_net_poll_close(a0=epfd) -> a0=0|-1 ---
+  rto[86] = bytes_len code
+  _rv_emit_syscall code (RV64_SYS_CLOSE)
+  j_epc_ok = bytes_len code
+  rv64_bge code (RV_A0) (RV_ZERO) 0
+  rv64_addi code (RV_A0) (RV_ZERO) (-1)
+  rv64_ret code
+  rv64_patch_branch code j_epc_ok (bytes_len code)
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  rv64_ret code
+  return 0
+
+# =============================================================================
+# 6. Function Codegen (`ultra_emit_riscv64`, `_rv_emit_builtin`, `_rv_emit_fn`)
+# =============================================================================
+
+io _rv_callee_reg (k)
+  if k == 0; return 8; end
+  if k == 1; return 9; end
+  return 16 + k
+
+# Loads local `slot` into `rd` (returns actual register holding it when `allow_reg != 0`,
+# or loads directly into `rd` when `allow_reg == 0`).
+io _rv_load_slot (code:bytes, slot, rd, reg_of_slot:i64[], slot_off:i64[], allow_reg)
+  r = reg_of_slot[slot]
+  if r >= 0
+    if allow_reg != 0
+      return r
+    end
+    if r != rd
+      rv64_mv code rd r
+    end
+    return rd
+  end
+  _rv_load_sp code rd slot_off[slot]
+  return rd
+
+io _rv_store_slot (code:bytes, slot, rs, reg_of_slot:i64[], slot_off:i64[])
+  r = reg_of_slot[slot]
+  if r >= 0
+    if r != rs
+      rv64_mv code r rs
+    end
+    return 0
+  end
+  _rv_store_sp code rs slot_off[slot]
+  return 0
+
+# Emits all 107 UltraLang runtime builtins into `dest_reg` (RV_A0 or callee-saved reg).
+io _rv_emit_builtin (rv:_URv, bid, argc, dest_reg, arg_slots:i64[], reg_of_slot:i64[], slot_off:i64[])
+  code:bytes = rv.code
+
+  # Fast inline builtins (zero call overhead!)
+  if bid == 2 || bid == 11 || bid == 30
+    # bytes_len / vec_len / map_len: h ? [h+8] : 0
+    r0 = _rv_load_slot code arg_slots[0] (RV_T0) reg_of_slot slot_off 1
+    if r0 == dest_reg; rv64_mv code (RV_T0) r0; r0 = RV_T0; end
+    rv64_addi code dest_reg (RV_ZERO) 0
+    j0 = bytes_len code
+    rv64_beq code r0 (RV_ZERO) 0
+    rv64_ld code dest_reg r0 8
+    rv64_patch_branch code j0 (bytes_len code)
+    return 0
+  end
+  if bid == 3 || bid == 12
+    # bytes_ptr / vec_ptr: h ? [h+0] : 0
+    r0 = _rv_load_slot code arg_slots[0] (RV_T0) reg_of_slot slot_off 1
+    if r0 == dest_reg; rv64_mv code (RV_T0) r0; r0 = RV_T0; end
+    rv64_addi code dest_reg (RV_ZERO) 0
+    j0 = bytes_len code
+    rv64_beq code r0 (RV_ZERO) 0
+    rv64_ld code dest_reg r0 0
+    rv64_patch_branch code j0 (bytes_len code)
+    return 0
+  end
+  if bid == 9 || bid == 17
+    # bytes_clear / vec_clear: if h { [h+8] = 0 }
+    r0 = _rv_load_slot code arg_slots[0] (RV_T0) reg_of_slot slot_off 1
+    j0 = bytes_len code
+    rv64_beq code r0 (RV_ZERO) 0
+    rv64_sd code (RV_ZERO) r0 8
+    rv64_patch_branch code j0 (bytes_len code)
+    rv64_addi code dest_reg (RV_ZERO) 0
+    return 0
+  end
+  if bid == 31 || bid == 32 || bid == 33
+    # ptr_read_u8 / ptr_read_i32 / ptr_read_i64 (p, off)
+    r0 = _rv_load_slot code arg_slots[0] (RV_T0) reg_of_slot slot_off 1
+    r1 = _rv_load_slot code arg_slots[1] (RV_T1) reg_of_slot slot_off 1
+    if r0 == dest_reg; rv64_mv code (RV_T0) r0; r0 = RV_T0; end
+    if r1 == dest_reg; rv64_mv code (RV_T1) r1; r1 = RV_T1; end
+    rv64_addi code dest_reg (RV_ZERO) 0
+    j0 = bytes_len code
+    rv64_beq code r0 (RV_ZERO) 0
+    rv64_add code (RV_T2) r0 r1
+    if bid == 31; rv64_lbu code dest_reg (RV_T2) 0; end
+    if bid == 32; rv64_lw code dest_reg (RV_T2) 0; end
+    if bid == 33; rv64_ld code dest_reg (RV_T2) 0; end
+    rv64_patch_branch code j0 (bytes_len code)
+    return 0
+  end
+  if bid == 34 || bid == 35 || bid == 36
+    # ptr_write_u8 / ptr_write_i32 / ptr_write_i64 (p, off, val)
+    r0 = _rv_load_slot code arg_slots[0] (RV_T0) reg_of_slot slot_off 1
+    r1 = _rv_load_slot code arg_slots[1] (RV_T1) reg_of_slot slot_off 1
+    r2 = _rv_load_slot code arg_slots[2] (RV_T2) reg_of_slot slot_off 1
+    j0 = bytes_len code
+    rv64_beq code r0 (RV_ZERO) 0
+    rv64_add code (RV_T3) r0 r1
+    if bid == 34; rv64_sb code r2 (RV_T3) 0; end
+    if bid == 35; rv64_sw code r2 (RV_T3) 0; end
+    if bid == 36; rv64_sd code r2 (RV_T3) 0; end
+    rv64_patch_branch code j0 (bytes_len code)
+    rv64_addi code dest_reg (RV_ZERO) 0
+    return 0
+  end
+  if bid == 38 || bid == 39 || bid == 40
+    # buf_get_u8 / buf_get_u32 / buf_get_i64 (b, byte_off)
+    r0 = _rv_load_slot code arg_slots[0] (RV_T0) reg_of_slot slot_off 1
+    r1 = _rv_load_slot code arg_slots[1] (RV_T1) reg_of_slot slot_off 1
+    if r0 == dest_reg; rv64_mv code (RV_T0) r0; r0 = RV_T0; end
+    if r1 == dest_reg; rv64_mv code (RV_T1) r1; r1 = RV_T1; end
+    rv64_addi code dest_reg (RV_ZERO) 0
+    j0 = bytes_len code
+    rv64_beq code r0 (RV_ZERO) 0
+    j1 = bytes_len code
+    rv64_blt code r1 (RV_ZERO) 0
+    rv64_add code (RV_T2) r0 r1
+    if bid == 38; rv64_lbu code dest_reg (RV_T2) 0; end
+    if bid == 39; rv64_lwu code dest_reg (RV_T2) 0; end
+    if bid == 40; rv64_ld code dest_reg (RV_T2) 0; end
+    fin = bytes_len code
+    rv64_patch_branch code j0 fin
+    rv64_patch_branch code j1 fin
+    return 0
+  end
+  if bid == 41 || bid == 42 || bid == 43
+    # buf_set_u8 / buf_set_i32 / buf_set_i64 (b, byte_off, val)
+    r0 = _rv_load_slot code arg_slots[0] (RV_T0) reg_of_slot slot_off 1
+    r1 = _rv_load_slot code arg_slots[1] (RV_T1) reg_of_slot slot_off 1
+    r2 = _rv_load_slot code arg_slots[2] (RV_T2) reg_of_slot slot_off 1
+    j0 = bytes_len code
+    rv64_beq code r0 (RV_ZERO) 0
+    j1 = bytes_len code
+    rv64_blt code r1 (RV_ZERO) 0
+    rv64_add code (RV_T3) r0 r1
+    if bid == 41; rv64_sb code r2 (RV_T3) 0; end
+    if bid == 42; rv64_sw code r2 (RV_T3) 0; end
+    if bid == 43; rv64_sd code r2 (RV_T3) 0; end
+    fin = bytes_len code
+    rv64_patch_branch code j0 fin
+    rv64_patch_branch code j1 fin
+    rv64_addi code dest_reg (RV_ZERO) 0
+    return 0
+  end
+  if bid == 51
+    # arg_count(): max(0, [s11+24] - 1)
+    rv64_ld code (RV_T0) (RV_S11) 24
+    rv64_addi code dest_reg (RV_T0) (-1)
+    j0 = bytes_len code
+    rv64_bge code dest_reg (RV_ZERO) 0
+    rv64_addi code dest_reg (RV_ZERO) 0
+    rv64_patch_branch code j0 (bytes_len code)
+    return 0
+  end
+  if bid == 80 || bid == 81 || bid == 82 || bid == 87 || bid == 88
+    # map_key_ptr(80), map_key_len(81), map_val_i64(82), map_val_ptr(87), map_val_len(88)
+    r0 = _rv_load_slot code arg_slots[0] (RV_T0) reg_of_slot slot_off 1
+    r1 = _rv_load_slot code arg_slots[1] (RV_T1) reg_of_slot slot_off 1
+    if r0 == dest_reg; rv64_mv code (RV_T0) r0; r0 = RV_T0; end
+    if r1 == dest_reg; rv64_mv code (RV_T1) r1; r1 = RV_T1; end
+    def_v = if bid == 81 || bid == 88 then (-1) else 0 end
+    rv64_addi code dest_reg (RV_ZERO) def_v
+    j0 = bytes_len code
+    rv64_beq code r0 (RV_ZERO) 0
+    j1 = bytes_len code
+    rv64_blt code r1 (RV_ZERO) 0
+    rv64_ld code (RV_T2) r0 8
+    j2 = bytes_len code
+    rv64_bge code r1 (RV_T2) 0
+    rv64_ld code (RV_T2) r0 0
+    rv64_slli code (RV_T3) r1 6
+    rv64_add code (RV_T2) (RV_T2) (RV_T3)
+    if bid == 80
+      rv64_ld code dest_reg (RV_T2) 0
+      fin = bytes_len code
+      rv64_patch_branch code j0 fin
+      rv64_patch_branch code j1 fin
+      rv64_patch_branch code j2 fin
+      return 0
+    elif bid == 81
+      rv64_ld code dest_reg (RV_T2) 8
+      fin = bytes_len code
+      rv64_patch_branch code j0 fin
+      rv64_patch_branch code j1 fin
+      rv64_patch_branch code j2 fin
+      return 0
+    elif bid == 82
+      rv64_ld code (RV_T3) (RV_T2) 48
+      j3 = bytes_len code
+      rv64_beq code (RV_T3) (RV_ZERO) 0
+      rv64_ld code dest_reg (RV_T2) 32
+      fin = bytes_len code
+      rv64_patch_branch code j0 fin
+      rv64_patch_branch code j1 fin
+      rv64_patch_branch code j2 fin
+      rv64_patch_branch code j3 fin
+      return 0
+    else
+      rv64_ld code (RV_T3) (RV_T2) 48
+      j3 = bytes_len code
+      rv64_bne code (RV_T3) (RV_ZERO) 0
+      foff = if bid == 87 then 16 else 24 end
+      rv64_ld code dest_reg (RV_T2) foff
+      fin = bytes_len code
+      rv64_patch_branch code j0 fin
+      rv64_patch_branch code j1 fin
+      rv64_patch_branch code j2 fin
+      rv64_patch_branch code j3 fin
+      return 0
+    end
+  end
+  if bid == 92 || bid == 94
+    rv64_addi code dest_reg (RV_ZERO) 0
+    return 0
+  end
+  if bid == 93
+    rv64_addi code dest_reg (RV_ZERO) (-1)
+    return 0
+  end
+  if bid == 62
+    _rv_load_slot code arg_slots[0] (RV_A0) reg_of_slot slot_off 0
+    rv64_emit_exit_reg code (RV_A0)
+    return 1
+  end
+
+  # Out-of-line runtime calls: load arguments into a0..a<argc-1>
+  nreg = if argc < 8 then argc else 8 end
+  for ai in 0..nreg
+    _rv_load_slot code arg_slots[ai] (10 + ai) reg_of_slot slot_off 0
+  end
+
+  if bid == 1; _rv_emit_call rv (-2); return 1; end
+  if bid == 4; _rv_emit_call rv (-4); return 1; end
+  if bid == 5; _rv_emit_call rv (-5); return 1; end
+  if bid == 6; _rv_emit_call rv (-6); return 1; end
+  if bid == 7; _rv_emit_call rv (-7); return 1; end
+  if bid == 8; _rv_emit_call rv (-9); return 1; end
+  if bid == 10; _rv_emit_call rv (-11); return 1; end
+  if bid == 13; _rv_emit_call rv (-12); return 1; end
+  if bid == 14; _rv_emit_call rv (-13); return 1; end
+  if bid == 15; _rv_emit_call rv (-14); return 1; end
+  if bid == 16; _rv_emit_call rv (-15); return 1; end
+  if bid == 18; _rv_emit_call rv (-16); return 1; end
+  if bid == 19; _rv_emit_call rv (-17); return 1; end
+  if bid == 20; _rv_emit_call rv (-36); return 1; end
+  if bid == 21; _rv_emit_call rv (-37); return 1; end
+  if bid == 22; _rv_emit_call rv (-38); return 1; end
+  if bid == 23; _rv_emit_call rv (-39); return 1; end
+  if bid == 24; _rv_emit_call rv (-40); return 1; end
+  if bid == 25; _rv_emit_call rv (-41); return 1; end
+  if bid == 26; _rv_emit_call rv (-42); return 1; end
+  if bid == 27; _rv_emit_call rv (-43); return 1; end
+  if bid == 28; _rv_emit_call rv (-44); return 1; end
+  if bid == 29; _rv_emit_call rv (-45); return 1; end
+  if bid == 37; _rv_emit_call rv (-1); return 1; end
+  if bid == 44
+    rv64_mul code (RV_A0) (RV_A0) (RV_A1)
+    _rv_emit_call rv (-1)
+    return 1
+  end
+  if bid == 45; _rv_emit_call rv (-18); return 1; end
+  if bid == 46; _rv_emit_call rv (-19); return 1; end
+  if bid == 47; _rv_emit_call rv (-47); return 1; end
+  if bid == 48; _rv_emit_call rv (-48); return 1; end
+  if bid == 49; _rv_emit_call rv (-49); return 1; end
+  if bid == 50; _rv_emit_call rv (-50); return 1; end
+  if bid == 52; _rv_emit_call rv (-30); return 1; end
+  if bid == 53; _rv_emit_call rv (-31); return 1; end
+  if bid == 54; _rv_emit_call rv (-61); return 1; end
+  if bid == 55; _rv_emit_call rv (-20); return 1; end
+  if bid == 56; _rv_emit_call rv (-24); return 1; end
+  if bid == 57; _rv_emit_call rv (-23); return 1; end
+  if bid == 58; _rv_emit_call rv (-21); return 1; end
+  if bid == 59; _rv_emit_call rv (-22); return 1; end
+  if bid == 60; _rv_emit_call rv (-26); return 1; end
+  if bid == 61; _rv_emit_call rv (-29); return 1; end
+  if bid == 63; _rv_emit_call rv (-27); return 1; end
+  if bid == 64; _rv_emit_call rv (-51); return 1; end
+  if bid == 65; _rv_emit_call rv (-52); return 1; end
+  if bid == 66; _rv_emit_call rv (-53); return 1; end
+  if bid == 67; _rv_emit_call rv (-54); return 1; end
+  if bid == 68
+    rv64_mv code (RV_A2) (RV_A1)
+    rv64_mv code (RV_A1) (RV_A0)
+    rv64_addi code (RV_A0) (RV_ZERO) 2
+    _rv_emit_call rv (-18)
+    return 1
+  end
+  if bid == 69; _rv_emit_call rv (-55); return 1; end
+  if bid == 70; _rv_emit_call rv (-28); return 1; end
+  if bid == 71; _rv_emit_call rv (-25); return 1; end
+  if bid == 72; _rv_emit_call rv (-56); return 1; end
+  if bid == 73; _rv_emit_call rv (-8); return 1; end
+  if bid == 74; _rv_emit_call rv (-57); return 1; end
+  if bid == 75; _rv_emit_call rv (-58); return 1; end
+  if bid == 76; _rv_emit_call rv (-59); return 1; end
+  if bid == 77; _rv_emit_call rv (-60); return 1; end
+  if bid == 78; _rv_emit_call rv (-62); return 1; end
+  if bid == 79; _rv_emit_call rv (-63); return 1; end
+  if bid == 83; _rv_emit_call rv (-32); return 1; end
+  if bid == 84; _rv_emit_call rv (-64); return 1; end
+  if bid == 85; _rv_emit_call rv (-65); return 1; end
+  if bid == 86; _rv_emit_call rv (-66); return 1; end
+  if bid == 89; _rv_emit_call rv (-71); return 1; end
+  if bid == 90; _rv_emit_call rv (-72); return 1; end
+  if bid == 91; _rv_emit_call rv (-73); return 1; end
+  if bid == 97; _rv_emit_call rv (-76); return 1; end
+  if bid == 98; _rv_emit_call rv (-77); return 1; end
+  if bid == 99; _rv_emit_call rv (-78); return 1; end
+  if bid == 100; _rv_emit_call rv (-79); return 1; end
+  if bid == 101; _rv_emit_call rv (-80); return 1; end
+  if bid == 102; _rv_emit_call rv (-81); return 1; end
+  if bid == 103; _rv_emit_call rv (-82); return 1; end
+  if bid == 104; _rv_emit_call rv (-83); return 1; end
+  if bid == 105; _rv_emit_call rv (-84); return 1; end
+  if bid == 106; _rv_emit_call rv (-85); return 1; end
+  if bid == 107; _rv_emit_call rv (-86); return 1; end
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  return 1
+
+# Compiles a single function `fid` in `u:UltraEnv` into `rv.code` with callee-saved
+# register allocation (`s0..s10`) and safe +-1 MiB intra-function branches / +-2 GiB calls.
+io _rv_emit_fn (u:UltraEnv, rv:_URv, fid)
+  code:bytes = rv.code
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  foffs:vec = rv.fn_offs
+  cdoff:vec = rv.const_doff
+  clen:vec = u.const_len
+  sdoff:vec = rv.str_doff
+
+  foffs[fid] = bytes_len code
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  n_insns = (end_pc - start_pc) >> 2
+  ar = far[fid]
+  nl = floc[fid]
+  if nl < ar; nl = ar; end
+
+  # Pass 1: compute max outgoing call arity, leaf status, and loop-weighted slot hotness.
+  max_call_argc = 0
+  has_call = 0
+  slot_wt = array i64 (nl + 1)
+  for i in 0..(nl + 1); slot_wt[i] = 0; end
+
+  # Identify backward-branch loop ranges for weighting
+  loop_wt = array i64 (n_insns + 1)
+  for i in 0..(n_insns + 1); loop_wt[i] = 1; end
+  scan = start_pc
+  si = 0
+  while scan < end_pc
+    sop = cv[scan]
+    sdst = cv[scan + 1]
+    sa = cv[scan + 2]
+    sb = cv[scan + 3]
+    if sop == 29
+      has_call = 1
+      if sb > max_call_argc; max_call_argc = sb; end
+    elif sop == 33 || sop == 45
+      has_call = 1
+    elif sop == 26 || sop == 27
+      ti = (sa - start_pc) >> 2
+      if ti >= 0 && ti < si
+        for li in ti..(si + 1)
+          if loop_wt[li] < 1000
+            loop_wt[li] = loop_wt[li] * 8
+          end
+        end
+      end
+    end
+    scan += 4
+    si += 1
+  end
+
+  scan = start_pc
+  si = 0
+  while scan < end_pc
+    sop = cv[scan]
+    sdst = cv[scan + 1]
+    sa = cv[scan + 2]
+    sb = cv[scan + 3]
+    w = loop_wt[si]
+    if sop >= 1 && sop <= 25
+      if sdst >= 0 && sdst < nl; slot_wt[sdst] = slot_wt[sdst] + w; end
+      if sop >= 2 && sa >= 0 && sa < nl; slot_wt[sa] = slot_wt[sa] + w; end
+      if sop >= 3 && sop <= 22 && sb >= 0 && sb < nl; slot_wt[sb] = slot_wt[sb] + w; end
+    elif sop == 27 || sop == 30 || sop == 33
+      if sdst >= 0 && sdst < nl; slot_wt[sdst] = slot_wt[sdst] + w; end
+    elif sop == 28
+      if sa >= 0 && sa < nl; slot_wt[sa] = slot_wt[sa] + w; end
+    elif sop == 29 || sop == 31 || sop == 34 || sop == 36 || sop == 45 || sop == 46
+      if sdst >= 0 && sdst < nl; slot_wt[sdst] = slot_wt[sdst] + w; end
+    elif sop == 32
+      if sa >= 0 && sa < nl; slot_wt[sa] = slot_wt[sa] + w; end
+    elif sop == 35
+      if sdst >= 0 && sdst < nl; slot_wt[sdst] = slot_wt[sdst] + w; end
+      if sb >= 0 && sb < nl; slot_wt[sb] = slot_wt[sb] + w; end
+    elif sop == 37 || sop == 39 || sop == 41 || sop == 43
+      if sdst >= 0 && sdst < nl; slot_wt[sdst] = slot_wt[sdst] + w; end
+      if sa >= 0 && sa < nl; slot_wt[sa] = slot_wt[sa] + w; end
+      if sop != 43 && sb >= 0 && sb < nl; slot_wt[sb] = slot_wt[sb] + w; end
+    elif sop == 38 || sop == 40 || sop == 42 || sop == 44
+      if sdst >= 0 && sdst < nl; slot_wt[sdst] = slot_wt[sdst] + w; end
+      if sop != 44 && sa >= 0 && sa < nl; slot_wt[sa] = slot_wt[sa] + w; end
+      if sb >= 0 && sb < nl; slot_wt[sb] = slot_wt[sb] + w; end
+    end
+    scan += 4
+    si += 1
+  end
+
+  # Allocate up to 11 hottest local slots into callee-saved registers s0..s10!
+  reg_of_slot = array i64 (nl + 1)
+  slot_off = array i64 (nl + 1)
+  for i in 0..(nl + 1)
+    reg_of_slot[i] = (-1)
+    slot_off[i] = 0
+  end
+  n_callee = 0
+  max_reg_alloc = 11
+  for rk in 0..max_reg_alloc
+    best_s = (-1)
+    best_w = 0
+    for s in 0..nl
+      if reg_of_slot[s] < 0 && slot_wt[s] > best_w
+        best_w = slot_wt[s]
+        best_s = s
+      end
+    end
+    if best_s < 0
+      break
+    end
+    reg_of_slot[best_s] = _rv_callee_reg rk
+    n_callee += 1
+  end
+
+  # Assign stack offsets for spilled locals above outgoing stack-arg area
+  out_arg_bytes = if max_call_argc > 8 then (((max_call_argc - 8) << 3) + 15) & (-16) else 0 end
+  spill_cnt = 0
+  for s in 0..nl
+    if reg_of_slot[s] < 0
+      slot_off[s] = out_arg_bytes + (spill_cnt << 3)
+      spill_cnt += 1
+    end
+  end
+  save_ra = if has_call != 0 then 1 else 0 end
+  n_saved_regs = save_ra + n_callee
+  saved_bytes = ((n_saved_regs << 3) + 15) & (-16)
+  locals_bytes = ((out_arg_bytes + (spill_cnt << 3)) + 15) & (-16)
+  total_frame = locals_bytes + saved_bytes
+
+  # --- Prologue ---
+  _rv_sub_sp code total_frame
+  save_off = locals_bytes
+  if save_ra != 0
+    _rv_store_sp code (RV_RA) save_off
+    save_off += 8
+  end
+  for rk in 0..n_callee
+    _rv_store_sp code (_rv_callee_reg rk) save_off
+    save_off += 8
+  end
+
+  # Move incoming lp64d arguments (a0..a7 in regs, >=8 on caller stack at [sp + total_frame + (ai-8)*8])
+  for ai in 0..ar
+    if ai < 8
+      _rv_store_slot code ai (10 + ai) reg_of_slot slot_off
+    else
+      _rv_load_sp code (RV_T0) (total_frame + ((ai - 8) << 3))
+      _rv_store_slot code ai (RV_T0) reg_of_slot slot_off
+    end
+  end
+
+  # --- Instruction Emission ---
+  pc_offs = array i64 (n_insns + 1)
+  fix_off = vec_new 32
+  fix_tgt = vec_new 32
+  ret_fix = vec_new 16
+  arg_slots = array i64 32
+  for ai in 0..32; arg_slots[ai] = 0; end
+
+  pc = start_pc
+  idx = 0
+  while pc < end_pc
+    pc_offs[idx] = bytes_len code
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    dest_reg = if dst >= 0 && dst < nl && reg_of_slot[dst] >= 0 then reg_of_slot[dst] else (RV_T2) end
+
+    if op == 1
+      # CONST dst, imm64=a
+      rv64_mov_imm64 code dest_reg a
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 2
+      # MOV dst, src=a
+      ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      _rv_store_slot code dst ra reg_of_slot slot_off
+    elif op >= 3 && op <= 22
+      ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
+      if op == 3; rv64_add code dest_reg ra rb; end
+      if op == 4; rv64_sub code dest_reg ra rb; end
+      if op == 5; rv64_mul code dest_reg ra rb; end
+      if op == 6
+        # Safe signed DIV: div by 0 -> 0 (UltraLang semantics; RV64 div by 0 returns -1!)
+        if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
+        if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
+        rv64_addi code dest_reg (RV_ZERO) 0
+        j_dz = bytes_len code
+        rv64_beq code rb (RV_ZERO) 0
+        rv64_div code dest_reg ra rb
+        rv64_patch_branch code j_dz (bytes_len code)
+      end
+      if op == 7
+        # Safe signed MOD: rem by 0 -> 0
+        if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
+        if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
+        rv64_addi code dest_reg (RV_ZERO) 0
+        j_mz = bytes_len code
+        rv64_beq code rb (RV_ZERO) 0
+        rv64_rem code dest_reg ra rb
+        rv64_patch_branch code j_mz (bytes_len code)
+      end
+      if op == 8
+        rv64_xor code (RV_T3) ra rb
+        rv64_seqz code dest_reg (RV_T3)
+      end
+      if op == 9
+        rv64_xor code (RV_T3) ra rb
+        rv64_snez code dest_reg (RV_T3)
+      end
+      if op == 10
+        rv64_slt code dest_reg ra rb
+      end
+      if op == 11
+        rv64_slt code (RV_T3) rb ra
+        rv64_xori code dest_reg (RV_T3) 1
+      end
+      if op == 12
+        rv64_slt code dest_reg rb ra
+      end
+      if op == 13
+        rv64_slt code (RV_T3) ra rb
+        rv64_xori code dest_reg (RV_T3) 1
+      end
+      if op == 14; rv64_and code dest_reg ra rb; end
+      if op == 15; rv64_or code dest_reg ra rb; end
+      if op == 16; rv64_xor code dest_reg ra rb; end
+      if op == 17; rv64_sll code dest_reg ra rb; end
+      if op == 18; rv64_sra code dest_reg ra rb; end
+      if op == 19
+        rv64_snez code (RV_T3) ra
+        rv64_snez code (RV_T4) rb
+        rv64_and code dest_reg (RV_T3) (RV_T4)
+      end
+      if op == 20
+        rv64_or code (RV_T3) ra rb
+        rv64_snez code dest_reg (RV_T3)
+      end
+      if op == 21
+        # MIN(a, b)
+        if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
+        if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
+        rv64_mv code dest_reg ra
+        j_mn = bytes_len code
+        rv64_ble_ok = 0
+        rv64_bge code rb ra 0
+        rv64_mv code dest_reg rb
+        rv64_patch_branch code j_mn (bytes_len code)
+      end
+      if op == 22
+        # MAX(a, b)
+        if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
+        if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
+        rv64_mv code dest_reg ra
+        j_mx = bytes_len code
+        rv64_bge code ra rb 0
+        rv64_mv code dest_reg rb
+        rv64_patch_branch code j_mx (bytes_len code)
+      end
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 23
+      ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      rv64_neg code dest_reg ra
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 24
+      ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      rv64_seqz code dest_reg ra
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 25
+      ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      if ra != dest_reg; rv64_mv code dest_reg ra; end
+      j_ab = bytes_len code
+      rv64_bge code dest_reg (RV_ZERO) 0
+      rv64_neg code dest_reg dest_reg
+      rv64_patch_branch code j_ab (bytes_len code)
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 26
+      # JMP target=a (+-1 MiB jal x0)
+      vec_push fix_off (bytes_len code)
+      vec_push fix_tgt ((a - start_pc) >> 2)
+      rv64_jal code (RV_ZERO) 0
+    elif op == 27
+      # JZ cond=dst, target=a (safe +-1 MiB 2-insn long branch: bne cond, zero, +8; jal x0, target)
+      rc = _rv_load_slot code dst (RV_T0) reg_of_slot slot_off 1
+      rv64_bne code rc (RV_ZERO) 8
+      vec_push fix_off (bytes_len code)
+      vec_push fix_tgt ((a - start_pc) >> 2)
+      rv64_jal code (RV_ZERO) 0
+    elif op == 28
+      if dst >= 0 && dst < 32
+        arg_slots[dst] = a
+      end
+    elif op == 29
+      # CALL dst, fid=a, argc=b
+      if b > 8
+        for ai in 8..b
+          ra = _rv_load_slot code arg_slots[ai] (RV_T0) reg_of_slot slot_off 1
+          _rv_store_sp code ra ((ai - 8) << 3)
+        end
+      end
+      nreg = if b < 8 then b else 8 end
+      for ai in 0..nreg
+        _rv_load_slot code arg_slots[ai] (10 + ai) reg_of_slot slot_off 0
+      end
+      _rv_emit_call rv a
+      _rv_store_slot code dst (RV_A0) reg_of_slot slot_off
+    elif op == 30
+      # RET val=dst
+      _rv_load_slot code dst (RV_A0) reg_of_slot slot_off 0
+      vec_push ret_fix (bytes_len code)
+      rv64_jal code (RV_ZERO) 0
+    elif op == 31
+      # REG_GET dst, rid=a
+      roff = 64 + (a << 3)
+      if roff <= 2047
+        rv64_ld code dest_reg (RV_S11) roff
+      else
+        rv64_mov_imm64 code (RV_T0) roff
+        rv64_add code (RV_T0) (RV_S11) (RV_T0)
+        rv64_ld code dest_reg (RV_T0) 0
+      end
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 32
+      # REG_SET rid=dst, val=a
+      ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      roff = 64 + (dst << 3)
+      if roff <= 2047
+        rv64_sd code ra (RV_S11) roff
+      else
+        rv64_mov_imm64 code (RV_T1) roff
+        rv64_add code (RV_T1) (RV_S11) (RV_T1)
+        rv64_sd code ra (RV_T1) 0
+      end
+    elif op == 33
+      # PRINT_I64 val=dst
+      _rv_load_slot code dst (RV_A0) reg_of_slot slot_off 0
+      _rv_emit_call rv (-10)
+    elif op == 34
+      # STR_PTR dst, sid=a
+      _rv_emit_data_addr rv dest_reg sdoff[a]
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 35
+      # CONST_GET dst, cid=a, idx_slot=b
+      rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
+      if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
+      rv64_addi code dest_reg (RV_ZERO) 0
+      rv64_mov_imm64 code (RV_T3) clen[a]
+      j_cg = bytes_len code
+      rv64_bgeu code rb (RV_T3) 0
+      _rv_emit_data_addr rv (RV_T0) cdoff[a]
+      rv64_slli code (RV_T3) rb 3
+      rv64_add code (RV_T0) (RV_T0) (RV_T3)
+      rv64_ld code dest_reg (RV_T0) 0
+      rv64_patch_branch code j_cg (bytes_len code)
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 36
+      # CONST_LEN dst, cid=a
+      rv64_mov_imm64 code dest_reg clen[a]
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 37 || op == 39 || op == 41
+      # ARR_GET_I64(37), ARR_GET_U8(39), ARR_GET_I32(41): dst, arr=a, idx=b
+      ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
+      if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
+      if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
+      rv64_addi code dest_reg (RV_ZERO) 0
+      j0 = bytes_len code
+      rv64_beq code ra (RV_ZERO) 0
+      if op == 37
+        rv64_slli code (RV_T3) rb 3
+        rv64_add code (RV_T3) ra (RV_T3)
+        rv64_ld code dest_reg (RV_T3) 0
+      elif op == 39
+        rv64_add code (RV_T3) ra rb
+        rv64_lbu code dest_reg (RV_T3) 0
+      else
+        rv64_slli code (RV_T3) rb 2
+        rv64_add code (RV_T3) ra (RV_T3)
+        rv64_lw code dest_reg (RV_T3) 0
+      end
+      rv64_patch_branch code j0 (bytes_len code)
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 38 || op == 40 || op == 42
+      # ARR_SET_I64(38), ARR_SET_U8(40), ARR_SET_I32(42): arr=dst, idx=a, val=b
+      rd = _rv_load_slot code dst (RV_T0) reg_of_slot slot_off 1
+      ra = _rv_load_slot code a (RV_T1) reg_of_slot slot_off 1
+      rb = _rv_load_slot code b (RV_T2) reg_of_slot slot_off 1
+      j0 = bytes_len code
+      rv64_beq code rd (RV_ZERO) 0
+      if op == 38
+        rv64_slli code (RV_T3) ra 3
+        rv64_add code (RV_T3) rd (RV_T3)
+        rv64_sd code rb (RV_T3) 0
+      elif op == 40
+        rv64_add code (RV_T3) rd ra
+        rv64_sb code rb (RV_T3) 0
+      else
+        rv64_slli code (RV_T3) ra 2
+        rv64_add code (RV_T3) rd (RV_T3)
+        rv64_sw code rb (RV_T3) 0
+      end
+      rv64_patch_branch code j0 (bytes_len code)
+    elif op == 43
+      # FIELD_GET dst, ptr=a, byte_off=b
+      ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
+      rv64_addi code dest_reg (RV_ZERO) 0
+      j0 = bytes_len code
+      rv64_beq code ra (RV_ZERO) 0
+      if b >= (-2048) && b <= 2047
+        rv64_ld code dest_reg ra b
+      else
+        rv64_mov_imm64 code (RV_T3) b
+        rv64_add code (RV_T3) ra (RV_T3)
+        rv64_ld code dest_reg (RV_T3) 0
+      end
+      rv64_patch_branch code j0 (bytes_len code)
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    elif op == 44
+      # FIELD_SET ptr=dst, byte_off=a, val=b
+      rd = _rv_load_slot code dst (RV_T0) reg_of_slot slot_off 1
+      rb = _rv_load_slot code b (RV_T2) reg_of_slot slot_off 1
+      j0 = bytes_len code
+      rv64_beq code rd (RV_ZERO) 0
+      if a >= (-2048) && a <= 2047
+        rv64_sd code rb rd a
+      else
+        rv64_mov_imm64 code (RV_T3) a
+        rv64_add code (RV_T3) rd (RV_T3)
+        rv64_sd code rb (RV_T3) 0
+      end
+      rv64_patch_branch code j0 (bytes_len code)
+    elif op == 45
+      # BUILTIN dst, bid=a, argc=b
+      used_call = _rv_emit_builtin rv a b dest_reg arg_slots reg_of_slot slot_off
+      if used_call != 0
+        _rv_store_slot code dst (RV_A0) reg_of_slot slot_off
+      else
+        _rv_store_slot code dst dest_reg reg_of_slot slot_off
+      end
+    elif op == 46
+      # CONST_PTR dst, cid=a
+      _rv_emit_data_addr rv dest_reg cdoff[a]
+      _rv_store_slot code dst dest_reg reg_of_slot slot_off
+    end
+
+    pc += 4
+    idx += 1
+  end
+  pc_offs[n_insns] = bytes_len code
+
+  # Fallthrough return 0 + shared epilogue
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+  epilogue_off = bytes_len code
+  rest_off = locals_bytes
+  if save_ra != 0
+    _rv_load_sp code (RV_RA) rest_off
+    rest_off += 8
+  end
+  for rk in 0..n_callee
+    _rv_load_sp code (_rv_callee_reg rk) rest_off
+    rest_off += 8
+  end
+  _rv_add_sp code total_frame
+  rv64_ret code
+
+  # Backpatch all intra-function jal jumps and returns
+  nfix = vec_len fix_off
+  for fi in 0..nfix
+    rv64_patch_jal code fix_off[fi] pc_offs[fix_tgt[fi]]
+  end
+  nret = vec_len ret_fix
+  for ri in 0..nret
+    rv64_patch_jal code ret_fix[ri] epilogue_off
+  end
+  return 0
+
+# Single-function RV64IM code emitter (mirrors `ultra_emit_arm64`).
+io ultra_emit_riscv64 (u:UltraEnv, fid)
+  if fid < 0 || fid >= u.fn_count
+    return bytes_new 16
+  end
+  rv = alloc _URv
+  rv.code = bytes_new 256
+  rv.data = bytes_new 64
+  rv.const_doff = vec_new 8
+  rv.str_doff = vec_new 8
+  rv.fn_offs = vec_new 16
+  rv.call_off = vec_new 16
+  rv.call_fid = vec_new 16
+  rv.data_fix_off = vec_new 16
+  rv.data_fix_doff = vec_new 16
+  rv.rt_offs = vec_new 96
+  foffs:vec = rv.fn_offs
+  _lf = u.fn_count
+  for f in 0.._lf; vec_push foffs 0; end
+  cdoff:vec = rv.const_doff
+  _lc = u.const_count
+  for c in 0.._lc; vec_push cdoff 0; end
+  sdoff:vec = rv.str_doff
+  _ls = u.str_count
+  for s in 0.._ls; vec_push sdoff 0; end
+  _rv_emit_fn u rv fid
+  return rv.code
+
+# =============================================================================
+# 7. Whole-Program Linux RISC-V 64-bit ELF64 Driver & Public API
+# =============================================================================
+
+io _rv_emit_native_ex (u:UltraEnv, is_test)
+  rv = alloc _URv
+  rv.code = bytes_new 65536
+  rv.data = bytes_new 4096
+  rv.const_doff = vec_new 16
+  rv.str_doff = vec_new 32
+  rv.fn_offs = vec_new 32
+  rv.call_off = vec_new 64
+  rv.call_fid = vec_new 64
+  rv.data_fix_off = vec_new 64
+  rv.data_fix_doff = vec_new 64
+  rv.rt_offs = vec_new 96
+
+  rto:vec = rv.rt_offs
+  for i in 0..96; vec_push rto 0; end
+  foffs:vec = rv.fn_offs
+  _lim_f = u.fn_count
+  for f in 0.._lim_f; vec_push foffs 0; end
+
+  # 1. Populate .rodata: 8B-aligned const arrays, SHA-256 K[64], then NUL-terminated strings.
+  data:bytes = rv.data
+  cvals:vec = u.const_vals
+  coff:vec = u.const_off
+  clen:vec = u.const_len
+  cdoff:vec = rv.const_doff
+  _lim_cc = u.const_count
+  for ci in 0.._lim_cc
+    vec_push cdoff (bytes_len data)
+    cl = clen[ci]
+    co = coff[ci]
+    if cl == 0
+      _rv_u64_le data 0
+    else
+      for j in 0..cl
+        _rv_u64_le data cvals[co + j]
+      end
+    end
+  end
+
+  rv.sha256_k_doff = bytes_len data
+  for ki in 0..64
+    _rv_u32_le data (const_get _RV_SHA256_K ki)
+  end
+
+  sd:bytes = u.str_data
+  sdp = bytes_ptr sd
+  soff:vec = u.str_off
+  slen:vec = u.str_len
+  sdoff:vec = rv.str_doff
+  _lim_sc = u.str_count
+  for si in 0.._lim_sc
+    vec_push sdoff (bytes_len data)
+    so = soff[si]
+    sl = slen[si]
+    if sl > 0
+      bytes_push data (sdp + so) sl
+    end
+    bytes_push_u8 data 0
+  end
+
+  # 2. Emit Linux RISC-V 64-bit `_start` at code offset 0 (e_entry = 0x400100):
+  #    Stack at entry: [sp+0]=argc, sp+8=argv, argv+(argc+1)*8=envp
+  code:bytes = rv.code
+  rv64_ld code (RV_S0) (RV_SP) 0           # argc
+  rv64_addi code (RV_S1) (RV_SP) 8         # argv
+  rv64_addi code (RV_T0) (RV_S0) 1
+  rv64_slli code (RV_T0) (RV_T0) 3
+  rv64_add code (RV_S2) (RV_S1) (RV_T0)    # envp
+  # Align sp down to 16 bytes just in case
+  rv64_andi code (RV_SP) (RV_SP) (-16)
+
+  slab_sz = 0x4000000
+  hdr_sz = (64 + (u.reg_count << 3) + 15) & (-16)
+  if hdr_sz + 65536 > slab_sz
+    slab_sz = ((hdr_sz + 0x4000000 + 16383) >> 14) << 14
+  end
+  rv64_emit_mmap_anon code slab_sz
+  rv64_mv code (RV_S11) (RV_A0)            # s11 = global slab base
+  rv64_mov_imm64 code (RV_T0) hdr_sz
+  rv64_add code (RV_T0) (RV_S11) (RV_T0)
+  rv64_sd code (RV_T0) (RV_S11) 0          # cur
+  rv64_mov_imm64 code (RV_T0) slab_sz
+  rv64_add code (RV_T0) (RV_S11) (RV_T0)
+  rv64_sd code (RV_T0) (RV_S11) 8          # end
+  rv64_sd code (RV_ZERO) (RV_S11) 16       # in_test = 0
+  rv64_sd code (RV_S0) (RV_S11) 24         # argc
+  rv64_sd code (RV_S1) (RV_S11) 32         # argv
+  rv64_sd code (RV_S2) (RV_S11) 40         # envp
+
+  # Initialize global state registers
+  rn:bytes = u.reg_names
+  rno:vec = u.reg_name_off
+  rnl:vec = u.reg_name_len
+  _lim_r = u.reg_count
+  for r in 0.._lim_r
+    rp = (bytes_ptr rn) + rno[r]
+    rl = rnl[r]
+    val = map_get_i64 u.reg_map rp rl 0
+    rv64_mov_imm64 code (RV_T0) val
+    roff = 64 + (r << 3)
+    if roff <= 2047
+      rv64_sd code (RV_T0) (RV_S11) roff
+    else
+      rv64_mov_imm64 code (RV_T1) roff
+      rv64_add code (RV_T1) (RV_S11) (RV_T1)
+      rv64_sd code (RV_T0) (RV_T1) 0
+    end
+  end
+
+  if is_test != 0
+    tfids:vec = u.test_fids
+    tnb:bytes = u.test_names
+    tno:vec = u.test_name_off
+    tnl:vec = u.test_name_len
+    tc = u.test_count
+    # Stack slot [sp+0] holds `passed` count (preserved across test isolation traps)
+    rv64_addi code (RV_SP) (RV_SP) (-16)
+    rv64_sd code (RV_ZERO) (RV_SP) 0
+    msg_tmp = bytes_new 128
+    for ti in 0..tc
+      tfid = tfids[ti]
+      tp = (bytes_ptr tnb) + tno[ti]
+      tl = tnl[ti]
+      bytes_clear msg_tmp
+      bytes_push msg_tmp "  PASS " 7
+      bytes_push msg_tmp tp tl
+      bytes_push_u8 msg_tmp 10
+      pass_doff = _rv_add_rostr rv (bytes_ptr msg_tmp) (bytes_len msg_tmp)
+      pass_len = bytes_len msg_tmp
+      bytes_clear msg_tmp
+      bytes_push msg_tmp "  FAIL " 7
+      bytes_push msg_tmp tp tl
+      bytes_push_u8 msg_tmp 10
+      fail_doff = _rv_add_rostr rv (bytes_ptr msg_tmp) (bytes_len msg_tmp)
+      fail_len = bytes_len msg_tmp
+
+      # Arm test isolation: [s11+16]=1, [s11+48]=sp, [s11+56]=after_call (PC+20 from auipc)
+      rv64_addi code (RV_T0) (RV_ZERO) 1
+      rv64_sd code (RV_T0) (RV_S11) 16
+      rv64_sd code (RV_SP) (RV_S11) 48
+      rv64_auipc code (RV_T0) 0
+      rv64_addi code (RV_T0) (RV_T0) 20
+      rv64_sd code (RV_T0) (RV_S11) 56
+      _rv_emit_call rv tfid
+      # after_call (exact PC+20):
+      rv64_ld code (RV_T0) (RV_S11) 16
+      rv64_addi code (RV_T1) (RV_ZERO) 1
+      j_tf = bytes_len code
+      rv64_bne code (RV_T0) (RV_T1) 0
+      rv64_ld code (RV_T0) (RV_SP) 0
+      rv64_addi code (RV_T0) (RV_T0) 1
+      rv64_sd code (RV_T0) (RV_SP) 0
+      rv64_addi code (RV_A0) (RV_ZERO) 1
+      _rv_emit_data_addr rv (RV_A1) pass_doff
+      rv64_mov_imm64 code (RV_A2) pass_len
+      _rv_emit_call rv (-18)
+      j_tn = bytes_len code
+      rv64_j code 0
+      rv64_patch_branch code j_tf (bytes_len code)
+      rv64_addi code (RV_A0) (RV_ZERO) 1
+      _rv_emit_data_addr rv (RV_A1) fail_doff
+      rv64_mov_imm64 code (RV_A2) fail_len
+      _rv_emit_call rv (-18)
+      rv64_patch_jal code j_tn (bytes_len code)
+    end
+    # Disarm test mode & print "<passed>/<tc> tests passed\n"
+    rv64_sd code (RV_ZERO) (RV_S11) 16
+    bytes_clear msg_tmp
+    bytes_push_u8 msg_tmp '/'
+    bytes_push_i64 msg_tmp tc
+    bytes_push msg_tmp " tests passed\n" 14
+    tail_doff = _rv_add_rostr rv (bytes_ptr msg_tmp) (bytes_len msg_tmp)
+    tail_len = bytes_len msg_tmp
+    rv64_addi code (RV_A0) (RV_ZERO) 64
+    _rv_emit_call rv (-2)
+    rv64_mv code (RV_S0) (RV_A0)
+    rv64_ld code (RV_A1) (RV_SP) 0
+    _rv_emit_call rv (-9)
+    rv64_mv code (RV_A0) (RV_S0)
+    _rv_emit_data_addr rv (RV_A1) tail_doff
+    rv64_mov_imm64 code (RV_A2) tail_len
+    _rv_emit_call rv (-6)
+    rv64_addi code (RV_A0) (RV_ZERO) 1
+    rv64_ld code (RV_A1) (RV_S0) 0
+    rv64_ld code (RV_A2) (RV_S0) 8
+    _rv_emit_call rv (-18)
+    rv64_ld code (RV_T0) (RV_SP) 0
+    rv64_mov_imm64 code (RV_T1) tc
+    rv64_xor code (RV_T0) (RV_T0) (RV_T1)
+    rv64_snez code (RV_A0) (RV_T0)
+    rv64_emit_exit_reg code (RV_A0)
+  else
+    main_id = map_get_i64 u.fn_map "main" 4 (-1)
+    if main_id >= 0
+      _rv_emit_call rv main_id
+    else
+      rv64_addi code (RV_A0) (RV_ZERO) 0
+    end
+    rv64_emit_exit_reg code (RV_A0)
+  end
+
+  # 3. Emit reachable user functions (whole-program call-graph DCE).
+  live_fn:vec = ultra_opt_dce u is_test
+  for f in 0.._lim_f
+    if live_fn[f] != 0
+      _rv_emit_fn u rv f
+    end
+  end
+
+  # 4. Emit pure-RV64IM Linux runtime routines.
+  _rv_emit_runtime_core rv
+  _rv_emit_runtime_map rv
+  _rv_emit_runtime_os rv
+  _rv_emit_runtime_net rv
+
+  # 5. Pad `.text` to 16-byte boundary before `.rodata`.
+  while ((bytes_len code) & 15) != 0
+    rv64_nop code
+  end
+  code_len = bytes_len code
+
+  # 6. Patch all +-2 GiB PC-relative calls (`auipc t6; jalr ra, t6`).
+  co_v:vec = rv.call_off
+  cf_v:vec = rv.call_fid
+  nc = vec_len co_v
+  for ci in 0..nc
+    tf = cf_v[ci]
+    tgt = if tf >= 0 then foffs[tf] else rto[0 - tf] end
+    rv64_patch_auipc_jalr code co_v[ci] tgt
+  end
+
+  # 7. Patch all +-2 GiB PC-relative `.rodata` references (`auipc rd; addi rd, rd`).
+  dfo:vec = rv.data_fix_off
+  dfd:vec = rv.data_fix_doff
+  ndf = vec_len dfo
+  for di in 0..ndf
+    rv64_patch_auipc_addi code dfo[di] (code_len + dfd[di])
+  end
+
+  # 8. Embed deterministic BLAKE3-verified `UPUL` source capsule at end of `.rodata`.
+  if is_test == 0 && u.raw_src != 0
+    rsrc:bytes = u.raw_src
+    rsl = bytes_len rsrc
+    if rsl > 0
+      pull_append_capsule (bytes_ptr data) (bytes_len data) (bytes_ptr rsrc) rsl data
+    end
+  end
+
+  # 9. Emit static Linux RISC-V 64-bit ELF64 (`EM_RISCV = 243`, `EF_RISCV_FLOAT_ABI_DOUBLE = 0x4`).
+  exe = bytes_new (code_len + (bytes_len data) + 4096)
+  elf_build_riscv64_exe code data exe
+  return exe
+
+# Public API (mirrors `arm64.ultra` / `x86_64.ultra` + `ultra_compile_linux_riscv64` contract)
+io ultra_emit_native_riscv64 (u:UltraEnv)
+  return _rv_emit_native_ex u 0
+
+io ultra_emit_native_test_riscv64 (u:UltraEnv)
+  return _rv_emit_native_ex u 1
+
+io ultra_build_native_riscv64 (u:UltraEnv, out_p, out_l)
+  if out_p == 0 || out_l <= 0
+    return 0
+  end
+  exe = ultra_emit_native_riscv64 u
+  return ultra_write_native_exe exe out_p out_l
+
+io ultra_build_native_test_riscv64 (u:UltraEnv, out_p, out_l)
+  if out_p == 0 || out_l <= 0
+    return 0
+  end
+  exe = ultra_emit_native_test_riscv64 u
+  return ultra_write_native_exe exe out_p out_l
+
+io ultra_compile_linux_riscv64_bytes (u:UltraEnv)
+  return ultra_emit_native_riscv64 u
+
+io ultra_compile_linux_riscv64 (u:UltraEnv, out_path:bytes)
+  if out_path == 0 || (bytes_len out_path) <= 0
+    return 0
+  end
+  return ultra_build_native_riscv64 u (bytes_ptr out_path) (bytes_len out_path)
+
+# =============================================================================
+# 8. Inline Unit Tests (End-to-End UltraIR -> Linux RISC-V 64-bit ELF64)
+# =============================================================================
+
+test rv64_compile_fib_and_validate_elf64
+  src = bytes_new 256
+  bytes_push src "io fib (n)\n  if n <= 1\n    return n\n  end\n  return (fib (n - 1)) + (fib (n - 2))\nio main ()\n  x = fib 10\n  print_i64 x\n  return 0\n"
+  u = ultra_new
+  ok = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq ok 1
+  exe:bytes = ultra_emit_native_riscv64 u
+  sz = bytes_len exe
+  assert_eq (sz > 1024) 1
+  assert_eq (elf_validate_riscv64 (bytes_ptr exe) sz) 1
+  assert_eq (exe[18] | (exe[19] << 8)) 243
+  assert_eq (exe[48] | (exe[49] << 8)) 4
+end
+
+test rv64_compile_bytes_vec_map_and_sha256
+  src = bytes_new 512
+  bytes_push src "io main ()\n  b = bytes_new 32\n  bytes_push b \"abc\" 3\n  h = mem_sha256 (bytes_ptr b) (bytes_len b)\n  v = vec_new 8\n  vec_push v 42\n  m = map_new\n  map_set_i64 m \"k\" 1 (vec_get v 0)\n  x = map_get_i64 m \"k\" 1 0\n  print_i64 x\n  io_write 1 (bytes_ptr h) (bytes_len h)\n  return 0\n"
+  u = ultra_new
+  ok = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq ok 1
+  exe = ultra_compile_linux_riscv64_bytes u
+  sz = bytes_len exe
+  assert_eq (elf_validate_riscv64 (bytes_ptr exe) sz) 1
+  # Verify embedded UPUL source capsule round-trips cleanly!
+  rec = bytes_new 512
+  assert_eq (pull_extract_capsule (bytes_ptr exe) sz rec) 1
+  assert_eq (bytes_len rec) (bytes_len src)
+end
+
+test rv64_compile_stackless_fiber_and_test_runner
+  src = bytes_new 512
+  bytes_push src "fiber counter (start)\n  x = start\n  yield x\n  x = x + 10\n  yield x\n  return x + 100\nend\ntest fiber_works\n  f = fiber_new counter 5\n  assert_eq (fiber_step f 0) 1\n  assert_eq (fiber_result f) 5\n  assert_eq (fiber_step f 0) 1\n  assert_eq (fiber_result f) 15\n  assert_eq (fiber_step f 0) 0\n  assert_eq (fiber_result f) 115\nend\n"
+  u = ultra_new
+  ok = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq ok 1
+  exe = ultra_emit_native_test_riscv64 u
+  sz = bytes_len exe
+  assert_eq (elf_validate_riscv64 (bytes_ptr exe) sz) 1
+end
+
+test rv64_compile_structs_arrays_and_single_fn
+  src = bytes_new 512
+  bytes_push src "struct Pair\n  a: i64\n  b: i64\nend\nio sum_pair (x, y)\n  p = alloc Pair\n  p.a = x\n  p.b = y\n  arr = array i64 4\n  arr[0] = p.a\n  arr[1] = p.b\n  return arr[0] + arr[1]\nio main ()\n  r = sum_pair 17 25\n  print_i64 r\n  return 0\n"
+  u = ultra_new
+  ok = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq ok 1
+  fn_code = ultra_emit_riscv64 u 0
+  assert_eq ((bytes_len fn_code) > 0) 1
+  assert_eq (((bytes_len fn_code) & 3) == 0) 1
+  exe = ultra_emit_native_riscv64 u
+  assert_eq (elf_validate_riscv64 (bytes_ptr exe) (bytes_len exe)) 1
+end
+
+test rv64_compile_args_fs_and_clock
+  src = bytes_new 512
+  bytes_push src "io main ()\n  ac = arg_count\n  print_i64 ac\n  t = clock_ns\n  print_i64 (t > 0)\n  p = \"/tmp/rv64_test_probe.txt\"\n  file_write p 24 \"ok\" 2\n  b = file_read p 24\n  print_i64 (bytes_len b)\n  path_remove p 24\n  return 0\n"
+  u = ultra_new
+  ok = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq ok 1
+  exe = ultra_emit_native_riscv64 u
+  assert_eq (elf_validate_riscv64 (bytes_ptr exe) (bytes_len exe)) 1
+end
+

@@ -37,10 +37,18 @@ pub const BUILTIN_LIBS: &[(&str, &str)] = &[
     ),
     ("binfmt/elf", include_str!("../../../lib/binfmt/elf.ultra")),
     (
+        "binfmt/fat_macho",
+        include_str!("../../../lib/binfmt/fat_macho.ultra"),
+    ),
+    (
         "binfmt/macho",
         include_str!("../../../lib/binfmt/macho.ultra"),
     ),
     ("binfmt/pe", include_str!("../../../lib/binfmt/pe.ultra")),
+    (
+        "binfmt/riscv64",
+        include_str!("../../../lib/binfmt/riscv64.ultra"),
+    ),
     (
         "binfmt/wasm",
         include_str!("../../../lib/binfmt/wasm.ultra"),
@@ -63,8 +71,20 @@ pub const BUILTIN_LIBS: &[(&str, &str)] = &[
         include_str!("../../../lib/compiler/ir.ultra"),
     ),
     (
+        "compiler/macos_x86_64",
+        include_str!("../../../lib/compiler/macos_x86_64.ultra"),
+    ),
+    (
+        "compiler/riscv64",
+        include_str!("../../../lib/compiler/riscv64.ultra"),
+    ),
+    (
         "compiler/wasm",
         include_str!("../../../lib/compiler/wasm.ultra"),
+    ),
+    (
+        "compiler/win_arm64",
+        include_str!("../../../lib/compiler/win_arm64.ultra"),
     ),
     (
         "compiler/x86_64",

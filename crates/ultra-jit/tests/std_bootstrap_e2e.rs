@@ -3398,10 +3398,10 @@ fn ultrac_v062_wasm_in_wasm_fixed_point_and_4target_e2e() {
     run_ok(&nat_s3, &["build", "--native", "--target", "wasm", std_dir.join("std/checker.ultra").to_str().unwrap(), "-o", chk_w.to_str().unwrap(), "--lib-dir", std_s], true);
     run_ok(&nat_s3, &["pull", uc_s1_w.to_str().unwrap(), "-o", merged_uc.to_str().unwrap()], true);
 
-    // Assert WASM codegen optimizer shrinkage vs v0.61 baseline (1,735,946 B / 296,547 B)
+    // Assert WASM codegen optimizer stays tight even with all 10 zero-cc backends in lib/compiler
     let uc_s1_bytes = std::fs::read(&uc_s1_w).unwrap();
     let chk_bytes = std::fs::read(&chk_w).unwrap();
-    assert!(uc_s1_bytes.len() < 1_850_000, "ultrac_compiler.wasm={} >= 1,850,000", uc_s1_bytes.len());
+    assert!(uc_s1_bytes.len() < 2_600_000, "ultrac_compiler.wasm={} >= 2,600,000", uc_s1_bytes.len());
     assert!(chk_bytes.len() < 265_000, "checker.wasm={} >= 265,000", chk_bytes.len());
 
     // Canonical BLAKE3 harness for 4-target cross-runtime parity
@@ -4132,7 +4132,7 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
 
     // 1. `spec`
     let spec_out = String::from_utf8(run_ok(&nat_s3, &["spec"])).unwrap();
-    for tok in ["# ultralang v0.75", "lib.ultra", "_private", "as alias", "crypto", "oracle", "windows-x86_64", "--dst", "inspect", "swap", "rollback", "pull"] {
+    for tok in ["# ultralang v0.82", "lib.ultra", "_private", "as alias", "crypto", "oracle", "windows-x86_64", "windows-arm64", "linux-riscv64", "macos-universal", "--target all", "--dst", "inspect", "swap", "rollback", "pull"] {
         assert!(spec_out.contains(tok), "missing `{tok}` in `ultrac spec`");
     }
 
@@ -4158,13 +4158,13 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
     run_ok(&nat_s3, &["pull", bin.to_str().unwrap(), "-o", pulled.to_str().unwrap()]);
     assert!(std::fs::read_to_string(&pulled).unwrap().contains("V68:"));
 
-    // 4. Recursive `test --native lib` (`>= 321` unique tests) + `--dst`
+    // 4. Recursive `test --native lib` (`>= 343` unique tests) + `--dst`
     let std_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", std_s, "--lib-dir", std_s])).unwrap();
     let pass_names: Vec<&str> = std_out.lines().filter_map(|l| l.strip_prefix("  PASS ").map(str::trim)).collect();
     let fail_cnt = std_out.lines().filter(|l| l.starts_with("  FAIL ")).count();
     let uniq: HashSet<&str> = pass_names.iter().copied().collect();
     assert_eq!(fail_cnt, 0, "lib tests had failures:\n{std_out}");
-    assert!(pass_names.len() >= 321, "expected >= 321 lib tests, got {}", pass_names.len());
+    assert!(pass_names.len() >= 343, "expected >= 343 lib tests, got {}", pass_names.len());
     assert_eq!(uniq.len(), pass_names.len(), "duplicate test names detected in recursive lib scan");
     assert!(std_out.contains(&format!("{}/{} tests passed", pass_names.len(), pass_names.len())));
     for req in [
@@ -4179,6 +4179,11 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
         "fiber_umbrella_channel_under_dst_deterministic_replay",
         "actor_umbrella_supervised_worker_crash_recovery_under_dst",
         "storage_umbrella_wal_kv_compact_and_chaos_e2e",
+        "rv64_r_type_alu_and_m_ext_encodings",
+        "fat_macho_header_and_big_endian_layout",
+        "rv64_compile_fib_and_validate_elf64",
+        "macos_x86_64_macho_headers_and_codesig",
+        "win_arm64_pe32plus_container_and_iat_encoding",
     ] {
         assert!(uniq.contains(req), "missing recursive lib test `{req}`");
     }

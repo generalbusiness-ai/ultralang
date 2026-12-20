@@ -789,7 +789,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     nt_pass = [ln for ln in nt_out.splitlines() if ln.startswith("  PASS ")]
     nt_fail = [ln for ln in nt_out.splitlines() if ln.startswith("  FAIL ")]
     nt_n = len(nt_pass)
-    assert not nt_fail and nt_n == 321 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
+    assert not nt_fail and nt_n == 343 and f"{nt_n}/{nt_n} tests passed" in nt_out, nt_out
 
     f_nfail = tmp / "native_fail_test.ultra"
     f_nfail.write_text(
@@ -1389,7 +1389,7 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
 
     # 10K. CROSS-ARCHITECTURE SELF-HOSTING FIXED-POINT IN WEBASSEMBLY (S1 == S2 BIT-FOR-BIT)
     #      + 4-TARGET CROSS-RUNTIME BIT-FOR-BIT DETERMINISM FROM INSIDE `bun` WEBASSEMBLY!
-    assert len(uc_wb) < 1_850_000, f"WASM optimizer regression: ultrac_compiler.wasm={len(uc_wb)} >= 1,850,000"
+    assert len(uc_wb) < 2_600_000, f"WASM optimizer regression: ultrac_compiler.wasm={len(uc_wb)} >= 2,600,000"
     assert len(chk_wb) < 265_000, f"WASM optimizer regression: checker.wasm={len(chk_wb)} >= 265,000"
 
     uc_wasm_s2 = tmp / "ultrac_compiler_from_wasm_s2.wasm"
@@ -1956,7 +1956,11 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_spec, dt_spec = run([str(nat_s3), "spec"], env=env_empty)
     spec_txt = p_spec.stdout.decode()
     for tok in (
-        "# ultralang v0.75",
+        "# ultralang v0.82",
+        "linux-riscv64",
+        "macos-universal",
+        "windows-arm64",
+        "--target all",
         "lib.ultra",
         "_private",
         "as alias",
@@ -2000,14 +2004,14 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     p_r9, dt_r9 = run([str(nat_s3), "run", "--native", str(f_9n), "--", "ok9"], env=env_empty)
     assert p_r9.stdout == b"P9:1:ok9\n", p_r9.stdout
 
-    # 10N.4: Recursive `ultrac test --native lib` (`321/321` unique tests) + `--dst`
+    # 10N.4: Recursive `ultrac test --native lib` (`343/343` unique tests) + `--dst`
     p_t202, dt_t202 = run([str(nat_s3), "test", "--native", str(STD_DIR), "--lib-dir", str(STD_DIR)], env=env_empty)
     t202_out = p_t202.stdout.decode()
     t202_names = [ln[7:].strip() for ln in t202_out.splitlines() if ln.startswith("  PASS ")]
     t202_fails = [ln for ln in t202_out.splitlines() if ln.startswith("  FAIL ")]
     t202_n = len(t202_names)
-    assert not t202_fails and t202_n == 321 and len(set(t202_names)) == t202_n, (
-        f"expected 321 unique lib tests, got {t202_n} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
+    assert not t202_fails and t202_n == 343 and len(set(t202_names)) == t202_n, (
+        f"expected 343 unique lib tests, got {t202_n} (unique {len(set(t202_names))}, fails={len(t202_fails)})"
     )
     assert f"{t202_n}/{t202_n} tests passed" in t202_out, t202_out[-200:]
     for req_t in (
@@ -2026,6 +2030,11 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
         "net_umbrella_dns_and_http_server_e2e",
         "auth_umbrella_jwt_and_totp_roundtrip",
         "storage_umbrella_wal_kv_compact_and_chaos_e2e",
+        "rv64_r_type_alu_and_m_ext_encodings",
+        "fat_macho_header_and_big_endian_layout",
+        "rv64_compile_fib_and_validate_elf64",
+        "macos_x86_64_macho_headers_and_codesig",
+        "win_arm64_pe32plus_container_and_iat_encoding",
     ):
         assert req_t in t202_names, f"missing recursive lib test `{req_t}`"
     p_d9, _ = run(
@@ -2071,9 +2080,9 @@ def test_holy_grail_native_arm64_fixed_point(s1: Path, tmp: Path, cc_self_ms: fl
     assert p_rb0.returncode == 1
 
     print(
-        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 321/321 `test --native lib`, PATH=''): "
+        f"  PASS  10N (9/9 SELF-HOSTED CLI PARITY + RECURSIVE 343/343 `test --native lib`, PATH=''): "
         f"spec ({dt_spec*1000:.1f} ms) | check (36 states exhaustive:true) | run --native ({dt_r9*1000:.1f} ms) | "
-        f"test --native lib 321/321 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
+        f"test --native lib 343/343 unique ({dt_t202*1000:.1f} ms) + --dst 25/25 | build --native ({dt_b9*1000:.1f} ms) | "
         f"inspect -> swap -> reject(buggy+narrow) -> rollback(epoch 0) | pull + tamper-reject OK!"
     )
 
