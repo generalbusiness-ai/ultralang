@@ -53,6 +53,16 @@ def main():
                                    ["--compiler", compiler, "--compiler-stage", "postbridge-S3"])
     assert metadata["probe_compiler_stage"] == "postbridge-S3"
     assert metadata_proof["artifacts"]["compiler"]["sha256"] == loader["S3_sha256"]
+    probe = Path(metadata_proof["artifacts"]["metadata_probe"]["path"])
+    graph_result = harness.run([probe, repo / "examples/ultrac", repo / "lib"], "compiler-source-graph-S3-probe")
+    assert graph_result.returncode == 0 and graph_result.stderr == b"", graph_result
+    graph = json.loads(graph_result.stdout)
+    assert graph["error"] == "" and graph["units"]
+    graph_path = harness.output / "compiler-source-graph.json"
+    graph_path.write_text(json.dumps({"entry": str(repo / "examples/ultrac"),
+                                     "lib_dir": str(repo / "lib"), "units": graph["units"],
+                                     "probe_sha256": sha256(probe), "probe_compiler_sha256": sha256(compiler),
+                                     "trusted_core_classification_claimed": False}, sort_keys=True, indent=2) + "\n")
     for stage, candidate in candidates.items():
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),
@@ -74,6 +84,8 @@ def main():
                "sources_sha256": harness.provenance["sources_sha256"], "candidate_sha256": expected_sha,
                "candidate_stages_tested_by_safety_suites": list(candidates), "suites": suites,
                "compiler_S2_equals_S3_and_capsule": True, "cli_S2_equals_S3": True,
+               "compiler_source_graph": str(graph_path), "compiler_source_graph_sha256": sha256(graph_path),
+               "compiler_pulled_source_capsule_sha256": loader["pulled_source_capsule_sha256"],
                "historical_seed_product_equality_required": False, "arbitrary_convergence_loop_used": False,
                "production_cutover_allowed": False}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")

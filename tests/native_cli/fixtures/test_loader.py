@@ -94,7 +94,8 @@ def main():
                "baseline_old_backend_output_sha256": sha256(before),
                "bridge_S1_sha256": sha256(bridge), "S2_sha256": sha256(stage2),
                "S3_sha256": sha256(stage3), "fixed_point_sha256": sha256(stage3),
-               "source_capsule_rebuild_sha256": sha256(quine), "baseline_ref": args.baseline_ref}
+               "source_capsule_rebuild_sha256": sha256(quine),
+               "pulled_source_capsule_sha256": sha256(pulled), "baseline_ref": args.baseline_ref}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
 
