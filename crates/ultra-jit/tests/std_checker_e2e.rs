@@ -552,8 +552,8 @@ fn std_checker_full_35_corpus_parity_with_rust_ultra_check() {
 
     assert_eq!(
         app_dirs.len(),
-        35,
-        "expected all 35 examples/*/ apps with schema.ultra, found {}",
+        36,
+        "expected all 36 examples/*/ apps with schema.ultra, found {}",
         app_dirs.len()
     );
 
@@ -671,8 +671,8 @@ fn std_checker_full_35_corpus_parity_with_rust_ultra_check() {
     }
 
     assert_eq!(
-        exhaustive_true_count, 30,
-        "expected 30 exhaustively proven apps (and 5 honestly bounded), got {exhaustive_true_count} (bounded={bounded_false_apps:?})"
+        exhaustive_true_count, 31,
+        "expected 31 exhaustively proven apps (and 5 honestly bounded), got {exhaustive_true_count} (bounded={bounded_false_apps:?})"
     );
     assert_eq!(
         bounded_false_apps,
@@ -688,7 +688,7 @@ fn std_checker_full_35_corpus_parity_with_rust_ultra_check() {
 
     eprintln!("{}", "-".repeat(86));
     eprintln!(
-        "TOTAL (35/35)    |          | {:>6} ({:>6}us) | {:>6} ({:>6}us) | schema_only_states={}",
+        "TOTAL (36/36)    |          | {:>6} ({:>6}us) | {:>6} ({:>6}us) | schema_only_states={}",
         total_states, total_rust_us, total_states, total_ultra_us, total_schema_states
     );
 }

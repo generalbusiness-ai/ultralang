@@ -1718,7 +1718,7 @@ end
     let exp_1025 = ultra_ir::ContentHash::hash_bytes("mod", &payload).full_hex();
     assert_eq!(b3_lines[2], exp_1025, "1025B blake3 vector mismatch");
 
-    // 1. Self-hosted formal verification (`ultrac_native_s3 check`, PATH="") across ALL 35/35 examples/*/!
+    // 1. Self-hosted formal verification (`ultrac_native_s3 check`, PATH="") across ALL 36/36 examples/*/!
     let examples_dir = repo_root.join("examples");
     let mut app_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&examples_dir)
         .expect("read examples/")
@@ -1727,7 +1727,7 @@ end
         .filter(|p| p.is_dir() && p.join("schema.ultra").is_file())
         .collect();
     app_dirs.sort();
-    assert_eq!(app_dirs.len(), 35, "expected 35 examples/*/ apps");
+    assert_eq!(app_dirs.len(), 36, "expected 36 examples/*/ apps");
     let mut total_states: usize = 0;
     let mut exh_true: usize = 0;
     let mut bounded_apps: Vec<String> = Vec::new();
@@ -1765,10 +1765,10 @@ end
         total_states += st_n;
     }
     assert_eq!(
-        total_states, 28_098,
-        "expected exact 28,098 reachable states across 35/35 examples/*/"
+        total_states, 28_545,
+        "expected exact 28,545 reachable states across 36/36 examples/*/"
     );
-    assert_eq!(exh_true, 30, "expected 30 exhaustive:true apps");
+    assert_eq!(exh_true, 31, "expected 31 exhaustive:true apps");
     assert_eq!(
         bounded_apps,
         vec![
@@ -4158,13 +4158,13 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
     run_ok(&nat_s3, &["pull", bin.to_str().unwrap(), "-o", pulled.to_str().unwrap()]);
     assert!(std::fs::read_to_string(&pulled).unwrap().contains("V68:"));
 
-    // 4. Recursive `test --native lib` (`>= 305` unique tests) + `--dst`
+    // 4. Recursive `test --native lib` (`>= 321` unique tests) + `--dst`
     let std_out = String::from_utf8(run_ok(&nat_s3, &["test", "--native", std_s, "--lib-dir", std_s])).unwrap();
     let pass_names: Vec<&str> = std_out.lines().filter_map(|l| l.strip_prefix("  PASS ").map(str::trim)).collect();
     let fail_cnt = std_out.lines().filter(|l| l.starts_with("  FAIL ")).count();
     let uniq: HashSet<&str> = pass_names.iter().copied().collect();
     assert_eq!(fail_cnt, 0, "lib tests had failures:\n{std_out}");
-    assert!(pass_names.len() >= 305, "expected >= 305 lib tests, got {}", pass_names.len());
+    assert!(pass_names.len() >= 321, "expected >= 321 lib tests, got {}", pass_names.len());
     assert_eq!(uniq.len(), pass_names.len(), "duplicate test names detected in recursive lib scan");
     assert!(std_out.contains(&format!("{}/{} tests passed", pass_names.len(), pass_names.len())));
     for req in [
@@ -4178,6 +4178,7 @@ fn ultrac_v068_9subcmd_parity_and_recursive_202_std_tests_e2e() {
         "http_parse_get_request_and_headers",
         "fiber_umbrella_channel_under_dst_deterministic_replay",
         "actor_umbrella_supervised_worker_crash_recovery_under_dst",
+        "storage_umbrella_wal_kv_compact_and_chaos_e2e",
     ] {
         assert!(uniq.contains(req), "missing recursive lib test `{req}`");
     }

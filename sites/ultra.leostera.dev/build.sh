@@ -6,7 +6,14 @@ set -euo pipefail
 
 SITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SITE_DIR/../.." && pwd)"
-LIB_DIR="$REPO_ROOT/lib"
+if [[ -n "${ULTRA_LIB_DIR:-}" && -d "$ULTRA_LIB_DIR" ]]; then
+  LIB_DIR="$ULTRA_LIB_DIR"
+elif [[ -d "$REPO_ROOT/lib" ]]; then
+  LIB_DIR="$REPO_ROOT/lib"
+else
+  echo "error: UltraLang lib/ directory not found (set ULTRA_LIB_DIR=...)" >&2
+  exit 1
+fi
 WASM_DIR="$SITE_DIR/wasm"
 mkdir -p "$WASM_DIR"
 
@@ -30,6 +37,7 @@ if [[ -z "$ULTRAC" || ! -x "$ULTRAC" ]]; then
 fi
 
 echo "==> Using zero-cc ultrac: $ULTRAC"
+echo "==> Using lib dir: $LIB_DIR"
 
 echo "==> [1/4] Formally verifying src/app.ultra (state SiteUI, exhaustive:true, ext:0)"
 "$ULTRAC" check "$SITE_DIR/src/app.ultra" --lib-dir "$LIB_DIR"

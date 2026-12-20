@@ -1,0 +1,1029 @@
+# examples/ultrakv_otp/main.ultra
+# Flagship Zero-`cc` Direct-Syscall Typed-Protocol OTP-Supervised Replicated KV Server (`ext:0`).
+#
+# Unites ALL FIVE flagship UltraLang capabilities in one zero-`cc` / zero-`libc` binary:
+#   1. Spock COI Formal Verification (`schema.ultra`, `state KvCluster`, `exhaustive:true`)
+#   2. Token-Efficient Typed Actor Protocols (`protocol.ultra`, `KvMsg` & `AdminMsg`, `Ref<P>`, `psend`/`pcall`, exhaustive `pmatch`)
+#   3. Full Ultra-OTP Supervision Trees (`cluster.ultra`, `Supervisor (SUP_ONE_FOR_ONE)`, Links+Monitors `OtpSignals`, `ActorRegistry`, anti-entropy `Sync`)
+#   4. 1,000-Seed Deterministic Chaos Simulation (`FiberDst` virtual-clock replay & linearizability oracle)
+#   5. Zero-`cc` Direct-Syscall HTTP/1.1 Server (`web/http` + stackless `fiber` + non-blocking `kqueue`/`epoll` reactor)
+#
+# CLI Usage:
+#   ultrakv_otp --dst [seed]                 # Deterministic chaos simulation (default seed=42)
+#   ultrakv_otp --chaos [seeds] [ops]        # N-seed deterministic chaos sweep (default 1000 x 24)
+#   ultrakv_otp --serve <port> [max_conns]   # Live direct-syscall HTTP/1.1 replicated KV server
+
+use web/http
+use fiber
+use actor
+use ./protocol
+use ./cluster
+
+const _KV_HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+# =============================================================================
+# 1. Formatting & Strict Parameter Parsing Helpers
+# =============================================================================
+
+io _kv_ushr (x:i64, k:i64) -> i64
+  s = k & 63
+  if s == 0
+    return x
+  end
+  return ((x >> 1) & 0x7fffffffffffffff) >> (s - 1)
+end
+
+io _kv_push_hex64 (out:bytes, v:i64) -> i64
+  bytes_push out "0x" 2
+  sh = 60
+  while sh >= 0
+    nib = (_kv_ushr v sh) & 15
+    bytes_push_u8 out (const_get _KV_HEX nib)
+    sh -= 4
+  end
+  return 18
+end
+
+# Strict signed base-10 integer parser. Writes parsed value into `out_val[0]`.
+# Returns `1` on valid integer, `0` on empty/non-numeric input.
+io _kv_parse_strict_i64 (p, l, out_val:vec) -> i64
+  if l <= 0
+    return 0
+  end
+  idx = 0
+  neg = 0
+  c0 = ptr_read_u8 p 0
+  if c0 == '-'
+    neg = 1
+    idx = 1
+  elif c0 == '+'
+    idx = 1
+  end
+  if idx >= l
+    return 0
+  end
+  acc = 0
+  while idx < l
+    ch = ptr_read_u8 p idx
+    if ch < '0' || ch > '9'
+      return 0
+    end
+    acc = (acc * 10) + (ch - '0')
+    idx += 1
+  end
+  val = if neg != 0 then (0 - acc) else acc end
+  if (vec_len out_val) == 0
+    vec_push out_val val
+  else
+    vec_set out_val 0 val
+  end
+  return 1
+end
+
+# Finds query parameter `v=<int>` in query slice `(qp, ql)`.
+# Returns `1` and stores integer in `out_val[0]` if found & valid; `0` otherwise.
+io _kv_extract_query_v (qp, ql, out_val:vec) -> i64
+  if ql <= 2
+    return 0
+  end
+  pos = 0
+  while pos < ql
+    seg_start = pos
+    while pos < ql && (ptr_read_u8 qp pos) != '&'
+      pos += 1
+    end
+    seg_len = pos - seg_start
+    if seg_len >= 3 && (ptr_read_u8 qp seg_start) == 'v' && (ptr_read_u8 qp (seg_start + 1)) == '='
+      return _kv_parse_strict_i64 (qp + seg_start + 2) (seg_len - 2) out_val
+    end
+    pos += 1
+  end
+  return 0
+end
+
+# Pushes JSON-safe key string (escaping quotes/backslashes/control chars).
+io _kv_push_json_str (out:bytes, p, l) -> i64
+  bytes_push_u8 out '"'
+  for i in 0..l
+    c = ptr_read_u8 p i
+    if c == '"' || c == '\\'
+      bytes_push_u8 out '\\'
+      bytes_push_u8 out c
+    elif c >= 32 && c <= 126
+      bytes_push_u8 out c
+    end
+  end
+  bytes_push_u8 out '"'
+  return 0
+end
+
+# =============================================================================
+# 2. Server State, Pooled Connection Contexts & HTTP/1.1 Router
+# =============================================================================
+
+io _KV_MAX_REQ_BUF () -> i64
+  return 65536
+end
+
+struct KvHttpStats
+  total_conns:i64
+  active_conns:i64
+  peak_conns:i64
+  rejected_conns:i64
+  total_reqs:i64
+  quit_requested:i64
+  eagain_reads:i64
+  partial_writes:i64
+  max_conns:i64
+end
+
+struct KvConnCtx
+  pool_idx:i64
+  fd:i64
+  req_buf:i64
+  resp_buf:i64
+  write_tmp:i64
+  hdr_buf:i64
+  body_buf:i64
+  msg:i64
+  val_box:i64
+  in_use:i64
+end
+
+struct KvConnPool
+  ctxs:i64
+  free_idxs:i64
+end
+
+io kv_http_stats_new (max_conns:i64) -> KvHttpStats
+  st = alloc KvHttpStats
+  st.total_conns = 0
+  st.active_conns = 0
+  st.peak_conns = 0
+  st.rejected_conns = 0
+  st.total_reqs = 0
+  st.quit_requested = 0
+  st.eagain_reads = 0
+  st.partial_writes = 0
+  st.max_conns = if max_conns > 0 then max_conns else 256 end
+  return st
+end
+
+io kv_conn_pool_new (cap:i64) -> KvConnPool
+  p = alloc KvConnPool
+  p.ctxs = vec_new cap
+  p.free_idxs = vec_new cap
+  return p
+end
+
+io _kv_conn_ctx_reset (c:KvConnCtx, fd:i64) -> i64
+  c.fd = fd
+  c.in_use = 1
+  rb:bytes = c.req_buf
+  wb:bytes = c.resp_buf
+  wt:bytes = c.write_tmp
+  hb:bytes = c.hdr_buf
+  bb:bytes = c.body_buf
+  msg:HttpMsg = c.msg
+  bytes_clear rb
+  bytes_clear wb
+  bytes_clear wt
+  bytes_clear hb
+  bytes_clear bb
+  http_msg_reset msg
+  return 0
+end
+
+io kv_conn_pool_acquire (pool:KvConnPool, fd:i64) -> KvConnCtx
+  fl:vec = pool.free_idxs
+  cs:vec = pool.ctxs
+  if (vec_len fl) > 0
+    idx = vec_pop fl
+    c:KvConnCtx = vec_get cs idx
+    _r = _kv_conn_ctx_reset c fd
+    return c
+  end
+  idx = vec_len cs
+  c = alloc KvConnCtx
+  c.pool_idx = idx
+  c.req_buf = bytes_new 2048
+  c.resp_buf = bytes_new 2048
+  c.write_tmp = bytes_new 1024
+  c.hdr_buf = bytes_new 256
+  c.body_buf = bytes_new 512
+  c.msg = (http_msg_new)
+  c.val_box = vec_new 2
+  vec_push c.val_box 0
+  vec_push cs c
+  _r = _kv_conn_ctx_reset c fd
+  return c
+end
+
+io kv_conn_pool_release (pool:KvConnPool, pool_idx:i64) -> i64
+  if pool == 0 || pool_idx < 0
+    return 0
+  end
+  cs:vec = pool.ctxs
+  if pool_idx >= (vec_len cs)
+    return 0
+  end
+  c:KvConnCtx = vec_get cs pool_idx
+  if c.in_use == 0
+    return 0
+  end
+  c.in_use = 0
+  c.fd = -1
+  fl:vec = pool.free_idxs
+  vec_push fl pool_idx
+  return 1
+end
+
+io _kv_consume_prefix (buf:bytes, scratch:bytes, consumed:i64) -> i64
+  blen = bytes_len buf
+  if consumed <= 0
+    return 0
+  end
+  if consumed >= blen
+    bytes_clear buf
+    return 0
+  end
+  rem = blen - consumed
+  bytes_clear scratch
+  bytes_push scratch ((bytes_ptr buf) + consumed) rem
+  bytes_clear buf
+  bytes_push buf (bytes_ptr scratch) rem
+  return rem
+end
+
+io _kv_build_error_resp (out:bytes, hdrs:bytes, status_code:i64, reason_p, reason_l, body_p, body_l) -> i64
+  bytes_clear hdrs
+  http_write_header hdrs "Content-Type" 12 "application/json" 16
+  http_write_header hdrs "Connection" 10 "close" 5
+  http_write_header hdrs "Server" 6 "ultrakv-otp/0.80" 16
+  http_write_resp out status_code reason_p reason_l (bytes_ptr hdrs) (bytes_len hdrs) body_p body_l
+  return 0
+end
+
+# Routes one parsed HTTP/1.1 request against the live 3-node OTP-supervised `KvClusterRt`.
+# Returns `(keep_alive << 16) | status_code`.
+io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64
+  rbuf:bytes = ctx.req_buf
+  wbuf:bytes = ctx.resp_buf
+  hdrs:bytes = ctx.hdr_buf
+  body:bytes = ctx.body_buf
+  msg:HttpMsg = ctx.msg
+  vbox:vec = ctx.val_box
+
+  raw = bytes_ptr rbuf
+  meth_p = raw + msg.method_off
+  meth_l = msg.method_len
+  path_p = raw + msg.path_off
+  path_l = msg.path_len
+  q_p = raw + msg.query_off
+  q_l = msg.query_len
+  ka = msg.keep_alive
+
+  status_code = 200
+  reason_p = "OK"
+  reason_l = 2
+  bytes_clear body
+
+  if (str_eq path_p path_l "/health") != 0
+    live = kv_cluster_live_count cl
+    pok = kv_cluster_ping_all cl
+    rst = kv_cluster_restarts cl
+    rcnt = kv_cluster_registry_count cl
+    bytes_push body "{\"status\":\"ok\",\"live_nodes\":" 28
+    bytes_push_i64 body live
+    bytes_push body ",\"ping_ok\":" 11
+    bytes_push_i64 body pok
+    bytes_push body ",\"restarts\":" 12
+    bytes_push_i64 body rst
+    bytes_push body ",\"registry_count\":" 18
+    bytes_push_i64 body rcnt
+    bytes_push body "}\n" 2
+
+  elif (str_eq path_p path_l "/stats") != 0
+    packed = kv_cluster_admin_stats cl
+    live = packed >> 32
+    rst = packed & 0xffffffff
+    bytes_push body "{\"live_nodes\":" 14
+    bytes_push_i64 body live
+    bytes_push body ",\"restarts\":" 12
+    bytes_push_i64 body rst
+    bytes_push body ",\"recoveries\":" 14
+    bytes_push_i64 body cl.total_recoveries
+    bytes_push body ",\"downs\":" 9
+    bytes_push_i64 body cl.total_downs_rx
+    bytes_push body ",\"exits\":" 9
+    bytes_push_i64 body cl.total_exits_rx
+    bytes_push body ",\"writes\":" 10
+    bytes_push_i64 body cl.committed_writes
+    bytes_push body ",\"reads\":" 9
+    bytes_push_i64 body cl.total_reads
+    bytes_push body ",\"dels\":" 8
+    bytes_push_i64 body cl.total_dels
+    bytes_push body ",\"sync_msgs\":" 13
+    bytes_push_i64 body cl.total_sync_msgs
+    bytes_push body ",\"epoch\":" 9
+    bytes_push_i64 body cl.epoch
+    bytes_push body ",\"registry_count\":" 18
+    bytes_push_i64 body (kv_cluster_registry_count cl)
+    bytes_push body ",\"total_reqs\":" 14
+    bytes_push_i64 body (st.total_reqs + 1)
+    bytes_push body ",\"active_conns\":" 16
+    bytes_push_i64 body st.active_conns
+    bytes_push body ",\"peak_conns\":" 14
+    bytes_push_i64 body st.peak_conns
+    bytes_push body ",\"node_gens\":[" 14
+    bytes_push_i64 body (kv_cluster_node_gen cl 0)
+    bytes_push_u8 body ','
+    bytes_push_i64 body (kv_cluster_node_gen cl 1)
+    bytes_push_u8 body ','
+    bytes_push_i64 body (kv_cluster_node_gen cl 2)
+    bytes_push body "]}\n" 3
+
+  elif path_l > 4 && (mem_eq path_p "/kv/" 4) != 0
+    kp = path_p + 4
+    kl = path_l - 4
+    kh = kv_hash_key kp kl
+
+    if (str_eq meth_p meth_l "PUT") != 0 || (str_eq meth_p meth_l "POST") != 0
+      # Value from `?v=<n>` query param OR request body `<n>`
+      ok_v = _kv_extract_query_v q_p q_l vbox
+      if ok_v == 0 && msg.body_len > 0
+        ok_v = _kv_parse_strict_i64 (raw + msg.body_off) msg.body_len vbox
+      end
+      if ok_v == 0
+        status_code = 400
+        reason_p = "Bad Request"
+        reason_l = 11
+        bytes_push body "{\"ok\":false,\"error\":\"missing or invalid v\"}\n" 44
+      else
+        val = vec_get vbox 0
+        acks = kv_cluster_put cl kh val
+        if acks >= 2
+          bytes_push body "{\"ok\":true,\"key\":" 17
+          _js = _kv_push_json_str body kp kl
+          bytes_push body ",\"val\":" 7
+          bytes_push_i64 body val
+          bytes_push body ",\"acks\":" 8
+          bytes_push_i64 body acks
+          bytes_push body "}\n" 2
+        else
+          status_code = 503
+          reason_p = "Service Unavailable"
+          reason_l = 19
+          bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n" 42
+        end
+      end
+    elif (str_eq meth_p meth_l "DELETE") != 0
+      drc = kv_cluster_del cl kh
+      if drc < 0
+        status_code = 503
+        reason_p = "Service Unavailable"
+        reason_l = 19
+        bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n" 42
+      else
+        bytes_push body "{\"ok\":true,\"key\":" 17
+        _js = _kv_push_json_str body kp kl
+        if drc != 0
+          bytes_push body ",\"deleted\":true}\n" 17
+        else
+          bytes_push body ",\"deleted\":false}\n" 18
+        end
+      end
+    else
+      # GET /kv/<k>
+      found = kv_cluster_get cl kh vbox
+      if found == 1
+        val = vec_get vbox 0
+        bytes_push body "{\"found\":true,\"key\":" 20
+        _js = _kv_push_json_str body kp kl
+        bytes_push body ",\"val\":" 7
+        bytes_push_i64 body val
+        bytes_push body "}\n" 2
+      else
+        status_code = 404
+        reason_p = "Not Found"
+        reason_l = 9
+        bytes_push body "{\"found\":false,\"key\":" 21
+        _js = _kv_push_json_str body kp kl
+        bytes_push body "}\n" 2
+      end
+    end
+
+  elif path_l > 5 && (mem_eq path_p "/put/" 5) != 0
+    # GET /put/<k>/<v>
+    rest_p = path_p + 5
+    rest_l = path_l - 5
+    slash = mem_find_u8 rest_p rest_l '/'
+    if slash <= 0 || slash >= (rest_l - 1)
+      status_code = 400
+      reason_p = "Bad Request"
+      reason_l = 11
+      bytes_push body "{\"ok\":false,\"error\":\"expected /put/<k>/<v>\"}\n" 44
+    else
+      kp = rest_p
+      kl = slash
+      vp = rest_p + slash + 1
+      vl = rest_l - slash - 1
+      if (_kv_parse_strict_i64 vp vl vbox) == 0
+        status_code = 400
+        reason_p = "Bad Request"
+        reason_l = 11
+        bytes_push body "{\"ok\":false,\"error\":\"invalid integer value\"}\n" 45
+      else
+        kh = kv_hash_key kp kl
+        val = vec_get vbox 0
+        acks = kv_cluster_put cl kh val
+        if acks >= 2
+          bytes_push body "{\"ok\":true,\"key\":" 17
+          _js = _kv_push_json_str body kp kl
+          bytes_push body ",\"val\":" 7
+          bytes_push_i64 body val
+          bytes_push body ",\"acks\":" 8
+          bytes_push_i64 body acks
+          bytes_push body "}\n" 2
+        else
+          status_code = 503
+          reason_p = "Service Unavailable"
+          reason_l = 19
+          bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n" 42
+        end
+      end
+    end
+
+  elif path_l > 5 && (mem_eq path_p "/del/" 5) != 0
+    kp = path_p + 5
+    kl = path_l - 5
+    kh = kv_hash_key kp kl
+    drc = kv_cluster_del cl kh
+    if drc < 0
+      status_code = 503
+      reason_p = "Service Unavailable"
+      reason_l = 19
+      bytes_push body "{\"ok\":false,\"error\":\"quorum unavailable\"}\n" 42
+    else
+      bytes_push body "{\"ok\":true,\"key\":" 17
+      _js = _kv_push_json_str body kp kl
+      if drc != 0
+        bytes_push body ",\"deleted\":true}\n" 17
+      else
+        bytes_push body ",\"deleted\":false}\n" 18
+      end
+    end
+
+  elif path_l > 6 && (mem_eq path_p "/kill/" 6) != 0
+    # GET /kill/<0|1|2> -> typed AdminMsg.KillNode -> OTP Monitor + Registry + Supervisor + Sync!
+    if (_kv_parse_strict_i64 (path_p + 6) (path_l - 6) vbox) == 0
+      status_code = 400
+      reason_p = "Bad Request"
+      reason_l = 11
+      bytes_push body "{\"error\":\"expected /kill/<0|1|2>\"}\n" 35
+    else
+      idx = vec_get vbox 0
+      if idx < 0 || idx > 2
+        status_code = 400
+        reason_p = "Bad Request"
+        reason_l = 11
+        bytes_push body "{\"error\":\"node index out of range 0..2\"}\n" 41
+      else
+        krc = kv_cluster_kill_node cl idx
+        bytes_push body "{\"killed\":" 10
+        bytes_push_i64 body idx
+        if krc == 1
+          bytes_push body ",\"recovered\":true" 17
+        else
+          bytes_push body ",\"recovered\":false" 18
+        end
+        bytes_push body ",\"restarts\":" 12
+        bytes_push_i64 body (kv_cluster_restarts cl)
+        bytes_push body ",\"recoveries\":" 14
+        bytes_push_i64 body cl.total_recoveries
+        bytes_push body ",\"downs\":" 9
+        bytes_push_i64 body cl.total_downs_rx
+        bytes_push body ",\"exits\":" 9
+        bytes_push_i64 body cl.total_exits_rx
+        bytes_push body ",\"synced_keys\":" 15
+        bytes_push_i64 body cl.last_sync_count
+        bytes_push body ",\"node_gen\":" 12
+        bytes_push_i64 body (kv_cluster_node_gen cl idx)
+        bytes_push body ",\"live_nodes\":" 14
+        bytes_push_i64 body (kv_cluster_live_count cl)
+        bytes_push body ",\"registry_count\":" 18
+        bytes_push_i64 body (kv_cluster_registry_count cl)
+        bytes_push body "}\n" 2
+      end
+    end
+
+  elif (str_eq path_p path_l "/quit") != 0
+    st.quit_requested = 1
+    ka = 0
+    bytes_push body "{\"status\":\"bye\"}\n" 17
+
+  else
+    status_code = 404
+    reason_p = "Not Found"
+    reason_l = 9
+    bytes_push body "{\"error\":\"not found\"}\n" 22
+  end
+
+  if st.quit_requested != 0
+    ka = 0
+  end
+  st.total_reqs = st.total_reqs + 1
+
+  bytes_clear hdrs
+  http_write_header hdrs "Content-Type" 12 "application/json" 16
+  if ka != 0
+    http_write_header hdrs "Connection" 10 "keep-alive" 10
+  else
+    http_write_header hdrs "Connection" 10 "close" 5
+  end
+  http_write_header hdrs "Server" 6 "ultrakv-otp/0.80" 16
+  http_write_resp wbuf status_code reason_p reason_l (bytes_ptr hdrs) (bytes_len hdrs) (bytes_ptr body) (bytes_len body)
+  return (ka << 16) | status_code
+end
+
+# =============================================================================
+# 3. Stackless Per-Connection HTTP/1.1 Fiber & Direct-Syscall `kqueue`/`epoll` Loop
+# =============================================================================
+
+fiber kv_http_conn (fd, cl:KvClusterRt, st:KvHttpStats, ctx:KvConnCtx)
+  rbuf:bytes = ctx.req_buf
+  wbuf:bytes = ctx.resp_buf
+  wtmp:bytes = ctx.write_tmp
+  hdrs:bytes = ctx.hdr_buf
+  msg:HttpMsg = ctx.msg
+  served = 0
+  alive = 1
+
+  while alive != 0
+    # Step 1: Streaming non-blocking HTTP/1.1 read & parse
+    parsed = 0
+    while 1
+      blen = bytes_len rbuf
+      if blen > 0
+        parsed = http_parse_req (bytes_ptr rbuf) blen msg
+        if parsed > 0 || parsed < 0
+          break
+        end
+        if blen >= (_KV_MAX_REQ_BUF)
+          parsed = -2
+          break
+        end
+      end
+      n = tcp_read fd rbuf 4096
+      if n == -2
+        st.eagain_reads = st.eagain_reads + 1
+        ev = yield_wait_read fd
+        if (ev & 4) != 0 && (ev & 1) == 0
+          parsed = -99
+          alive = 0
+          break
+        end
+        continue
+      end
+      if n <= 0
+        parsed = -99
+        alive = 0
+        break
+      end
+    end
+
+    if parsed == -99
+      break
+    end
+
+    # Step 2: Route live request into 3-node OTP-supervised KvClusterRt
+    keep_alive = 0
+    if parsed == -2
+      _e = _kv_build_error_resp wbuf hdrs 413 "Payload Too Large" 17 "{\"error\":\"payload too large\"}\n" 30
+      keep_alive = 0
+    elif parsed < 0
+      _e = _kv_build_error_resp wbuf hdrs 400 "Bad Request" 11 "{\"error\":\"bad request\"}\n" 24
+      keep_alive = 0
+    else
+      ka_code = kv_route_http_request ctx cl st
+      keep_alive = ka_code >> 16
+      _cp = _kv_consume_prefix rbuf wtmp parsed
+    end
+
+    # Step 3: Non-blocking response write with `yield_wait_write` on EAGAIN/partial write
+    total_w = bytes_len wbuf
+    sent = 0
+    while sent < total_w
+      wn = 0
+      if sent == 0
+        wn = tcp_write fd wbuf
+      else
+        bytes_clear wtmp
+        bytes_push wtmp ((bytes_ptr wbuf) + sent) (total_w - sent)
+        wn = tcp_write fd wtmp
+      end
+      if wn == -2
+        st.partial_writes = st.partial_writes + 1
+        wev = yield_wait_write fd
+        if (wev & 4) != 0 && (wev & 2) == 0
+          alive = 0
+          break
+        end
+        continue
+      end
+      if wn <= 0
+        alive = 0
+        break
+      end
+      sent += wn
+      if sent < total_w
+        st.partial_writes = st.partial_writes + 1
+        wev = yield_wait_write fd
+        if (wev & 4) != 0 && (wev & 2) == 0
+          alive = 0
+          break
+        end
+      end
+    end
+
+    served += 1
+    if keep_alive == 0 || st.quit_requested != 0
+      alive = 0
+    end
+  end
+
+  tcp_close fd
+  st.active_conns = st.active_conns - 1
+  return served
+end
+
+io _kv_set_fid_pool (fid_to_pool:vec, fid:i64, pool_idx:i64) -> i64
+  while (vec_len fid_to_pool) <= fid
+    vec_push fid_to_pool -1
+  end
+  vec_set fid_to_pool fid pool_idx
+  return 0
+end
+
+io _kv_drain_http_fibers (sched:FiberSched, pool:KvConnPool, fid_to_pool:vec, pfd:i64) -> i64
+  stepped = 0
+  while (fsched_ready_len sched) > 0
+    fid = fsched_next_ready sched
+    if fid < 0
+      break
+    end
+    fr = fsched_frame sched fid
+    rv = fsched_pending_resume sched fid
+    st = fiber_step fr rv
+    outv = fiber_result fr
+    stepped += 1
+
+    if st == (FIBER_WAIT_READ)
+      _pa = net_poll_add pfd outv 1
+      _wr = fsched_wait_read sched fid outv
+    elif st == (FIBER_WAIT_WRITE)
+      _pa = net_poll_add pfd outv 2
+      _ww = fsched_wait_write sched fid outv
+    elif st == (FIBER_DONE)
+      if fid < (vec_len fid_to_pool)
+        pidx = vec_get fid_to_pool fid
+        if pidx >= 0
+          _rel = kv_conn_pool_release pool pidx
+          vec_set fid_to_pool fid -1
+        end
+      end
+      _fc = fsched_complete sched fid
+    else
+      _h = fsched_handle_status sched fid st outv
+    end
+  end
+  return stepped
+end
+
+io run_kv_server (port:i64, max_conns:i64) -> i64
+  lfd = tcp_listen port
+  if lfd < 0
+    io_write 2 "ultrakv_otp: tcp_listen failed\n" 31
+    return 1
+  end
+  if (net_set_nonblock lfd) != 0
+    tcp_close lfd
+    io_write 2 "ultrakv_otp: net_set_nonblock failed\n" 37
+    return 1
+  end
+  pfd = net_poll_new
+  if pfd < 0
+    tcp_close lfd
+    io_write 2 "ultrakv_otp: net_poll_new failed\n" 33
+    return 1
+  end
+  if (net_poll_add pfd lfd 1) != 0
+    net_poll_close pfd
+    tcp_close lfd
+    io_write 2 "ultrakv_otp: net_poll_add listen failed\n" 40
+    return 1
+  end
+
+  # Boot live 3-node OTP-supervised replicated KV cluster (high restart budget for live ops)
+  cl:KvClusterRt = kv_cluster_new 1024 60000
+  http_sched:FiberSched = fsched_new 2048
+  st:KvHttpStats = kv_http_stats_new max_conns
+  pool:KvConnPool = kv_conn_pool_new 64
+  fid_to_pool = vec_new 128
+
+  # Emit unbuffered readiness line on stdout (zero `sleep` needed in test harness!)
+  ready = bytes_new 64
+  bytes_push ready "READY port=" 11
+  bytes_push_i64 ready port
+  bytes_push_u8 ready 10
+  io_write 1 (bytes_ptr ready) (bytes_len ready)
+
+  out_fds = vec_new 64
+  out_ev = vec_new 64
+  listen_open = 1
+  drain_idle = 0
+
+  while 1
+    _dr = _kv_drain_http_fibers http_sched pool fid_to_pool pfd
+
+    if st.quit_requested != 0
+      if listen_open != 0
+        _pd = net_poll_add pfd lfd 0
+        tcp_close lfd
+        listen_open = 0
+      end
+      if st.active_conns <= 0
+        break
+      end
+    end
+
+    vec_clear out_fds
+    vec_clear out_ev
+    wait_ms = if st.quit_requested != 0 then 50 else 250 end
+    n_ev = net_poll_wait pfd out_fds out_ev wait_ms
+    if n_ev < 0
+      break
+    end
+    if n_ev == 0
+      if st.quit_requested != 0
+        drain_idle += 1
+        if drain_idle >= 10
+          break
+        end
+      end
+      continue
+    end
+    drain_idle = 0
+
+    for i in 0..n_ev
+      efd = vec_get out_fds i
+      ev = vec_get out_ev i
+      if listen_open != 0 && efd == lfd
+        while 1
+          cfd = tcp_accept lfd
+          if cfd == -2 || cfd < 0
+            break
+          end
+          if st.quit_requested != 0 || st.active_conns >= st.max_conns
+            st.rejected_conns = st.rejected_conns + 1
+            tcp_close cfd
+            continue
+          end
+          if (net_set_nonblock cfd) != 0
+            tcp_close cfd
+            continue
+          end
+          st.total_conns = st.total_conns + 1
+          st.active_conns = st.active_conns + 1
+          if st.active_conns > st.peak_conns
+            st.peak_conns = st.active_conns
+          end
+          ctx:KvConnCtx = kv_conn_pool_acquire pool cfd
+          cfr = fiber_new kv_http_conn cfd cl st ctx
+          cfid = fsched_spawn http_sched cfr
+          if cfid < 0
+            _rel = kv_conn_pool_release pool ctx.pool_idx
+            st.active_conns = st.active_conns - 1
+            tcp_close cfd
+            continue
+          end
+          _sp = _kv_set_fid_pool fid_to_pool cfid ctx.pool_idx
+        end
+      else
+        _w = fsched_wake_fd http_sched efd ev
+      end
+    end
+  end
+
+  if listen_open != 0
+    tcp_close lfd
+  end
+  net_poll_close pfd
+  return 0
+end
+
+# =============================================================================
+# 4. CLI Entrypoint (`--dst`, `--chaos`, `--serve`)
+# =============================================================================
+
+io _kv_cli_dst (seed:i64) -> i64
+  r:KvDstSummary = kv_dst_run_seed seed 64
+  out = bytes_new 160
+  bytes_push out "OK dst seed=" 12
+  bytes_push_i64 out r.seed
+  bytes_push out " digest=" 8
+  _hx = _kv_push_hex64 out r.digest
+  bytes_push out " writes=" 8
+  bytes_push_i64 out r.writes
+  bytes_push out " reads=" 7
+  bytes_push_i64 out r.reads
+  bytes_push out " dels=" 6
+  bytes_push_i64 out r.dels
+  bytes_push out " recoveries=" 12
+  bytes_push_i64 out r.recoveries
+  bytes_push out " lost=" 6
+  bytes_push_i64 out r.lost_writes
+  bytes_push out " orphaned=" 10
+  bytes_push_i64 out r.orphaned_regs
+  bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  if r.lost_writes != 0 || r.orphaned_regs != 0 || r.inconsistency_err != 0
+    return 1
+  end
+  return 0
+end
+
+io _kv_cli_chaos (n_seeds:i64, ops:i64) -> i64
+  t0 = clock_ns
+  s:KvDstSummary = kv_dst_run_sweep n_seeds ops
+  t1 = clock_ns
+  elapsed_us = (t1 - t0) / 1000
+  out = bytes_new 192
+  bytes_push out "OK chaos seeds=" 15
+  bytes_push_i64 out n_seeds
+  bytes_push out " ops=" 5
+  bytes_push_i64 out (n_seeds * ops)
+  bytes_push out " digest=" 8
+  _hx = _kv_push_hex64 out s.digest
+  bytes_push out " writes=" 8
+  bytes_push_i64 out s.writes
+  bytes_push out " reads=" 7
+  bytes_push_i64 out s.reads
+  bytes_push out " dels=" 6
+  bytes_push_i64 out s.dels
+  bytes_push out " recoveries=" 12
+  bytes_push_i64 out s.recoveries
+  bytes_push out " lost=" 6
+  bytes_push_i64 out s.lost_writes
+  bytes_push out " orphaned=" 10
+  bytes_push_i64 out s.orphaned_regs
+  bytes_push out " elapsed_us=" 12
+  bytes_push_i64 out elapsed_us
+  bytes_push_u8 out 10
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  if s.lost_writes != 0 || s.orphaned_regs != 0 || s.inconsistency_err != 0
+    return 1
+  end
+  return 0
+end
+
+io main ()
+  argc = arg_count
+  if argc == 0
+    return _kv_cli_dst 42
+  end
+  a0p = arg_ptr 0
+  a0l = arg_len 0
+  vbox = vec_new 2
+  vec_push vbox 0
+
+  if (str_eq a0p a0l "--dst") != 0
+    seed = 42
+    if argc >= 2
+      if (_kv_parse_strict_i64 (arg_ptr 1) (arg_len 1) vbox) != 0
+        seed = vec_get vbox 0
+      end
+    end
+    return _kv_cli_dst seed
+  end
+
+  if (str_eq a0p a0l "--chaos") != 0
+    n_seeds = 1000
+    ops = 24
+    if argc >= 2 && (_kv_parse_strict_i64 (arg_ptr 1) (arg_len 1) vbox) != 0
+      n_seeds = vec_get vbox 0
+    end
+    if argc >= 3 && (_kv_parse_strict_i64 (arg_ptr 2) (arg_len 2) vbox) != 0
+      ops = vec_get vbox 0
+    end
+    return _kv_cli_chaos n_seeds ops
+  end
+
+  if (str_eq a0p a0l "--serve") != 0
+    if argc < 2 || (_kv_parse_strict_i64 (arg_ptr 1) (arg_len 1) vbox) == 0
+      io_write 2 "usage: ultrakv_otp --serve <port> [max_conns]\n" 46
+      return 1
+    end
+    port = vec_get vbox 0
+    max_c = 256
+    if argc >= 3 && (_kv_parse_strict_i64 (arg_ptr 2) (arg_len 2) vbox) != 0
+      max_c = vec_get vbox 0
+    end
+    return run_kv_server port max_c
+  end
+
+  io_write 2 "usage: ultrakv_otp [--dst <seed> | --chaos [seeds] [ops] | --serve <port>]\n" 75
+  return 1
+end
+
+# =============================================================================
+# 5. Inline Tests: HTTP/1.1 Router, Query Parsing, Anti-Smuggling & Kill/Recover
+# =============================================================================
+
+io _test_dispatch_http (cl:KvClusterRt, st:KvHttpStats, ctx:KvConnCtx, raw_p, raw_l) -> i64
+  rbuf:bytes = ctx.req_buf
+  msg:HttpMsg = ctx.msg
+  bytes_clear rbuf
+  bytes_push rbuf raw_p raw_l
+  http_msg_reset msg
+  parsed = http_parse_req (bytes_ptr rbuf) (bytes_len rbuf) msg
+  assert (parsed > 0)
+  ka_code = kv_route_http_request ctx cl st
+  return ka_code & 65535
+end
+
+test http_query_and_strict_i64_parsing
+  v = vec_new 2
+  assert_eq (_kv_parse_strict_i64 "0" 1 v) 1
+  assert_eq (vec_get v 0) 0
+  assert_eq (_kv_parse_strict_i64 "12345" 5 v) 1
+  assert_eq (vec_get v 0) 12345
+  assert_eq (_kv_parse_strict_i64 "-987" 4 v) 1
+  assert_eq (vec_get v 0) -987
+  assert_eq (_kv_parse_strict_i64 "12x" 3 v) 0
+  assert_eq (_kv_parse_strict_i64 "" 0 v) 0
+
+  assert_eq (_kv_extract_query_v "v=42" 4 v) 1
+  assert_eq (vec_get v 0) 42
+  assert_eq (_kv_extract_query_v "foo=bar&v=-77&z=1" 17 v) 1
+  assert_eq (vec_get v 0) -77
+  assert_eq (_kv_extract_query_v "foo=bar" 7 v) 0
+end
+
+test http_router_end_to_end_put_kill_recover_get_and_stats
+  cl:KvClusterRt = kv_cluster_new 16 1000
+  st:KvHttpStats = kv_http_stats_new 64
+  pool:KvConnPool = kv_conn_pool_new 4
+  ctx:KvConnCtx = kv_conn_pool_acquire pool -1
+  wbuf:bytes = ctx.resp_buf
+
+  # 1. GET /health
+  c1 = _test_dispatch_http cl st ctx "GET /health HTTP/1.1\r\nHost: x\r\n\r\n" 33
+  assert_eq c1 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"live_nodes\":3" 14) >= 0)
+
+  # 2. PUT /kv/alpha?v=1234 and GET /put/beta/5678
+  c2 = _test_dispatch_http cl st ctx "PUT /kv/alpha?v=1234 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" 61
+  assert_eq c2 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"val\":1234" 10) >= 0)
+
+  c3 = _test_dispatch_http cl st ctx "GET /put/beta/5678 HTTP/1.1\r\nHost: x\r\n\r\n" 40
+  assert_eq c3 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"val\":5678" 10) >= 0)
+
+  # 3. GET /kill/1 -> live OTP crash + monitor + registry cleanup + supervisor restart + sync!
+  c4 = _test_dispatch_http cl st ctx "GET /kill/1 HTTP/1.1\r\nHost: x\r\n\r\n" 33
+  assert_eq c4 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"recovered\":true" 16) >= 0)
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"restarts\":1" 12) >= 0)
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"synced_keys\":2" 15) >= 0)
+
+  # 4. GET /kv/alpha and GET /kv/beta still return exact values after node_1 crash+recovery!
+  c5 = _test_dispatch_http cl st ctx "GET /kv/alpha HTTP/1.1\r\nHost: x\r\n\r\n" 35
+  assert_eq c5 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"val\":1234" 10) >= 0)
+
+  c6 = _test_dispatch_http cl st ctx "GET /kv/beta HTTP/1.1\r\nHost: x\r\n\r\n" 34
+  assert_eq c6 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"val\":5678" 10) >= 0)
+
+  # 5. DELETE /kv/alpha -> subsequent GET returns 404
+  c7 = _test_dispatch_http cl st ctx "DELETE /kv/alpha HTTP/1.1\r\nHost: x\r\n\r\n" 38
+  assert_eq c7 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"deleted\":true" 14) >= 0)
+
+  c8 = _test_dispatch_http cl st ctx "GET /kv/alpha HTTP/1.1\r\nHost: x\r\n\r\n" 35
+  assert_eq c8 404
+
+  # 6. GET /stats reports restarts=1, writes=2, registry_count=3
+  c9 = _test_dispatch_http cl st ctx "GET /stats HTTP/1.1\r\nHost: x\r\n\r\n" 32
+  assert_eq c9 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"restarts\":1" 12) >= 0)
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"registry_count\":3" 18) >= 0)
+
+  # 7. Anti-smuggling: CL + TE rejected by RFC 9112 parser
+  msg:HttpMsg = ctx.msg
+  http_msg_reset msg
+  bad = "POST /kv/x HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+  assert ((http_parse_req bad 84 msg) < 0)
+end

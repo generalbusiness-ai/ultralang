@@ -1,0 +1,778 @@
+# UltraLang Pure Standard Library: storage/wal
+# 100% pure UltraLang (`ext:0`, ZERO C runtime additions, zero compiler registration).
+# Crash-Safe Framed BLAKE3 Write-Ahead Log (pure byte-buffer API, portable across all 6 targets,
+# plus optional `wal_save_file` / `wal_load_file` persistence helpers).
+#
+# Binary Frame Layout (little-endian, 29 bytes framing overhead per record):
+#   [0..4]                  magic      = "UWAL" (0x4C415755 LE)
+#   [4]                     op         = 1 (WAL_OP_PUT) | 2 (WAL_OP_DEL)
+#   [5..13]                 seq        = i64 LE, strictly monotonic (>= 1, seq > prev_seq)
+#   [13..17]                klen       = u32 LE key byte length
+#   [17..21]                vlen       = u32 LE value byte length (must be 0 for DEL)
+#   [21..21+klen]           key        = raw key bytes (arbitrary binary allowed)
+#   [21+klen..21+klen+vlen] val        = raw value bytes (arbitrary binary allowed)
+#   [21+k+v..29+k+v]        blake3_tag = 8B LE = first 8 bytes of BLAKE3(frame[0..21+k+v])
+
+use crypto/blake3
+
+# =============================================================================
+# 1. Public Protocol Constants
+# =============================================================================
+
+io WAL_OP_PUT () -> i64
+  return 1
+
+io WAL_OP_DEL () -> i64
+  return 2
+
+io WAL_HEADER_LEN () -> i64
+  return 21
+
+io WAL_TAG_LEN () -> i64
+  return 8
+
+io WAL_MIN_FRAME_LEN () -> i64
+  return 29
+
+# =============================================================================
+# 2. Public Types
+# =============================================================================
+
+struct Wal
+  buf:i64
+  seq:i64
+  records:i64
+  hash_scratch:i64
+end
+
+struct WalVerifyResult
+  valid_bytes:i64
+  records:i64
+  last_seq:i64
+  corrupt:i64
+  total_bytes:i64
+end
+
+# =============================================================================
+# 3. File-Private Little-Endian Codec & Frame Writer (`_`-prefixed)
+# =============================================================================
+
+io _wal_push_u32_le (b:bytes, v:i64) -> i64
+  bytes_push_u8 b (v & 0xFF)
+  bytes_push_u8 b ((v >> 8) & 0xFF)
+  bytes_push_u8 b ((v >> 16) & 0xFF)
+  bytes_push_u8 b ((v >> 24) & 0xFF)
+  return 4
+
+io _wal_push_i64_le (b:bytes, v:i64) -> i64
+  bytes_push_u8 b (v & 0xFF)
+  bytes_push_u8 b ((v >> 8) & 0xFF)
+  bytes_push_u8 b ((v >> 16) & 0xFF)
+  bytes_push_u8 b ((v >> 24) & 0xFF)
+  bytes_push_u8 b ((v >> 32) & 0xFF)
+  bytes_push_u8 b ((v >> 40) & 0xFF)
+  bytes_push_u8 b ((v >> 48) & 0xFF)
+  bytes_push_u8 b ((v >> 56) & 0xFF)
+  return 8
+
+io _wal_read_u32_le (ptr:i64, off:i64) -> i64
+  b0 = ptr_read_u8 ptr off
+  b1 = ptr_read_u8 ptr (off + 1)
+  b2 = ptr_read_u8 ptr (off + 2)
+  b3 = ptr_read_u8 ptr (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+io _wal_read_i64_le (ptr:i64, off:i64) -> i64
+  lo = _wal_read_u32_le ptr off
+  hi = _wal_read_u32_le ptr (off + 4)
+  return lo | (hi << 32)
+
+io _wal_new_scratch32 () -> bytes
+  s = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 s 0
+  end
+  return s
+
+io _wal_encode_frame (w:Wal, op:i64, kp:i64, kl:i64, vp:i64, vl:i64) -> i64
+  if w == 0 || kl < 0 || vl < 0
+    return -1
+  end
+  if kl > 0x7FFFFFFF || vl > 0x7FFFFFFF
+    return -1
+  end
+  if op == 2 && vl != 0
+    return -1
+  end
+  b:bytes = w.buf
+  scratch:bytes = w.hash_scratch
+  next_seq = w.seq + 1
+  rec_start = bytes_len b
+
+  # 21-byte header: magic("UWAL") | op(1) | seq(8 LE) | klen(4 LE) | vlen(4 LE)
+  bytes_push_u8 b 'U'
+  bytes_push_u8 b 'W'
+  bytes_push_u8 b 'A'
+  bytes_push_u8 b 'L'
+  bytes_push_u8 b op
+  _wal_push_i64_le b next_seq
+  _wal_push_u32_le b kl
+  _wal_push_u32_le b vl
+
+  if kl > 0 && kp != 0
+    bytes_push b kp kl
+  end
+  if vl > 0 && vp != 0
+    bytes_push b vp vl
+  end
+
+  payload_len = 21 + kl + vl
+  sp = bytes_ptr scratch
+  blake3_hash ((bytes_ptr b) + rec_start) payload_len sp
+  bytes_push b sp 8
+
+  w.seq = next_seq
+  w.records = w.records + 1
+  return next_seq
+
+# =============================================================================
+# 4. Public Write-Ahead Log API (Pure Byte-Buffer + Optional File Persistence)
+# =============================================================================
+
+# Creates a new empty crash-safe BLAKE3 Write-Ahead Log.
+io wal_new () -> Wal
+  w = alloc Wal
+  w.buf = bytes_new 256
+  w.seq = 0
+  w.records = 0
+  sc = (_wal_new_scratch32)
+  w.hash_scratch = sc
+  return w
+
+# Appends a PUT frame from raw `(kp, kl, vp, vl)` slices. Returns assigned `seq >= 1` or `-1`.
+io wal_append_put_raw (w:Wal, kp:i64, kl:i64, vp:i64, vl:i64) -> i64
+  if w == 0 || kl < 0 || vl < 0
+    return -1
+  end
+  if kl > 0 && kp == 0
+    return -1
+  end
+  if vl > 0 && vp == 0
+    return -1
+  end
+  return _wal_encode_frame w 1 kp kl vp vl
+
+# Appends a DEL tombstone frame from raw `(kp, kl)` slice. Returns assigned `seq >= 1` or `-1`.
+io wal_append_del_raw (w:Wal, kp:i64, kl:i64) -> i64
+  if w == 0 || kl < 0
+    return -1
+  end
+  if kl > 0 && kp == 0
+    return -1
+  end
+  return _wal_encode_frame w 2 kp kl 0 0
+
+# Appends a PUT frame `(key, val)`. Returns strictly monotonic `seq >= 1`, or `-1` on null args.
+io wal_append_put (w:Wal, key:bytes, val:bytes) -> i64
+  if w == 0 || key == 0 || val == 0
+    return -1
+  end
+  return _wal_encode_frame w 1 (bytes_ptr key) (bytes_len key) (bytes_ptr val) (bytes_len val)
+
+# Appends a DEL tombstone frame `(key)`. Returns strictly monotonic `seq >= 1`, or `-1` on null args.
+io wal_append_del (w:Wal, key:bytes) -> i64
+  if w == 0 || key == 0
+    return -1
+  end
+  return _wal_encode_frame w 2 (bytes_ptr key) (bytes_len key) 0 0
+
+# Returns the underlying framed WAL `bytes` buffer handle (or 0 if `w == 0`).
+io wal_bytes (w:Wal) -> bytes
+  if w == 0
+    return 0
+  end
+  b:bytes = w.buf
+  return b
+
+# Returns the current byte length of the framed WAL.
+io wal_len (w:Wal) -> i64
+  if w == 0
+    return 0
+  end
+  b:bytes = w.buf
+  return bytes_len b
+
+# Returns the last assigned sequence number (0 if empty).
+io wal_seq (w:Wal) -> i64
+  if w == 0
+    return 0
+  end
+  return w.seq
+
+# Returns the number of records currently in the WAL.
+io wal_records (w:Wal) -> i64
+  if w == 0
+    return 0
+  end
+  return w.records
+
+# Allocates a zeroed `WalVerifyResult`.
+io wal_verify_result_new () -> WalVerifyResult
+  r = alloc WalVerifyResult
+  r.valid_bytes = 0
+  r.records = 0
+  r.last_seq = 0
+  r.corrupt = 0
+  r.total_bytes = 0
+  return r
+
+# Walks `raw` frame-by-frame checking:
+#   1. Exact 4-byte magic `"UWAL"`
+#   2. Valid opcode (`1=PUT`, `2=DEL`; DEL requires `vlen == 0`)
+#   3. Strictly monotonic `seq` (`seq >= 1 && seq > prev_seq`)
+#   4. Overflow-safe frame bounds (`29 + klen + vlen <= remaining`)
+#   5. Exact 64-bit BLAKE3 tag match (`first 8B of BLAKE3(header + key + val)`)
+# Stops cleanly at any torn/truncated tail or corrupted frame.
+# Populates `out` (if non-null) and returns exact recoverable `valid_byte_offset`.
+io wal_verify_detail (raw:bytes, out:WalVerifyResult) -> i64
+  if raw == 0
+    if out != 0
+      out.valid_bytes = 0
+      out.records = 0
+      out.last_seq = 0
+      out.corrupt = 0
+      out.total_bytes = 0
+    end
+    return 0
+  end
+
+  total = bytes_len raw
+  ptr = bytes_ptr raw
+  scratch = _wal_new_scratch32
+  sp = bytes_ptr scratch
+
+  pos = 0
+  prev_seq = 0
+  recs = 0
+  corrupt = 0
+
+  while pos < total
+    rem = total - pos
+    if rem < 29
+      corrupt = 1
+      break
+    end
+
+    # 1. Magic "UWAL"
+    m0 = ptr_read_u8 ptr pos
+    m1 = ptr_read_u8 ptr (pos + 1)
+    m2 = ptr_read_u8 ptr (pos + 2)
+    m3 = ptr_read_u8 ptr (pos + 3)
+    if m0 != 'U' || m1 != 'W' || m2 != 'A' || m3 != 'L'
+      corrupt = 1
+      break
+    end
+
+    # 2. Opcode
+    op = ptr_read_u8 ptr (pos + 4)
+    if op != 1 && op != 2
+      corrupt = 1
+      break
+    end
+
+    # 3. Strictly monotonic sequence number
+    seq = _wal_read_i64_le ptr (pos + 5)
+    if seq <= prev_seq
+      corrupt = 1
+      break
+    end
+
+    # 4. Lengths & overflow-safe bounds
+    kl = _wal_read_u32_le ptr (pos + 13)
+    vl = _wal_read_u32_le ptr (pos + 17)
+    if op == 2 && vl != 0
+      corrupt = 1
+      break
+    end
+    avail_kv = rem - 29
+    if kl < 0 || vl < 0 || kl > avail_kv || vl > (avail_kv - kl)
+      corrupt = 1
+      break
+    end
+
+    payload_len = 21 + kl + vl
+    frame_len = payload_len + 8
+
+    # 5. Exact BLAKE3-64 checksum verification
+    blake3_hash (ptr + pos) payload_len sp
+    tag_ok = 1
+    tag_off = pos + payload_len
+    for i in 0..8
+      if (ptr_read_u8 sp i) != (ptr_read_u8 ptr (tag_off + i))
+        tag_ok = 0
+        break
+      end
+    end
+    if tag_ok == 0
+      corrupt = 1
+      break
+    end
+
+    prev_seq = seq
+    recs += 1
+    pos += frame_len
+  end
+
+  if out != 0
+    out.valid_bytes = pos
+    out.records = recs
+    out.last_seq = prev_seq
+    out.corrupt = corrupt
+    out.total_bytes = total
+  end
+  return pos
+
+# Verifies `raw` and returns the exact recoverable byte prefix offset (`0..bytes_len raw`).
+io wal_verify_prefix (raw:bytes) -> i64
+  return wal_verify_detail raw 0
+
+# Verifies `raw` and returns the exact number of recovered valid records.
+io wal_verify_records (raw:bytes) -> i64
+  info:WalVerifyResult = wal_verify_result_new
+  _v = wal_verify_detail raw info
+  return info.records
+
+# Constructs a `Wal` seeded with the verified valid prefix of `raw`.
+# Discards any torn/corrupted tail so subsequent appends continue monotonically.
+io wal_from_bytes (raw:bytes) -> Wal
+  w:Wal = wal_new
+  if raw == 0
+    return w
+  end
+  info:WalVerifyResult = wal_verify_result_new
+  valid = wal_verify_detail raw info
+  if valid > 0
+    b:bytes = w.buf
+    bytes_push b (bytes_ptr raw) valid
+  end
+  w.seq = info.last_seq
+  w.records = info.records
+  return w
+
+# Optional file persistence helper: writes the WAL buffer to `path`.
+# Returns 0 on success, -1 on error.
+io wal_save_file (w:Wal, path:bytes) -> i64
+  if w == 0 || path == 0 || (bytes_len path) == 0
+    return -1
+  end
+  b:bytes = w.buf
+  return file_write (bytes_ptr path) (bytes_len path) (bytes_ptr b) (bytes_len b)
+
+# Optional file persistence helper: reads raw WAL bytes from `path`.
+# Returns a `bytes` handle on success, or 0 on error.
+io wal_load_file (path:bytes) -> bytes
+  if path == 0 || (bytes_len path) == 0
+    return 0
+  end
+  return file_read (bytes_ptr path) (bytes_len path)
+
+# =============================================================================
+# 5. Inline Unit Tests (7 Comprehensive Crash-Safety & Frame Integrity Suites)
+# =============================================================================
+
+io _wal_test_bytes (p:i64, n:i64) -> bytes
+  b = bytes_new n
+  if n > 0
+    bytes_push b p n
+  end
+  return b
+
+test wal_put_del_roundtrip_and_frame_layout
+  w = wal_new
+  assert_eq (wal_len w) 0
+  assert_eq (wal_seq w) 0
+  assert_eq (wal_records w) 0
+
+  k1 = _wal_test_bytes "alpha" 5
+  v1 = _wal_test_bytes "hello-world" 11
+  k2 = _wal_test_bytes "beta" 4
+  v2 = _wal_test_bytes "42" 2
+
+  s1 = wal_append_put w k1 v1
+  assert_eq s1 1
+  len1 = wal_len w
+  assert_eq len1 (29 + 5 + 11)
+
+  s2 = wal_append_put w k2 v2
+  assert_eq s2 2
+  len2 = wal_len w
+  assert_eq len2 (len1 + 29 + 4 + 2)
+
+  s3 = wal_append_del w k1
+  assert_eq s3 3
+  len3 = wal_len w
+  assert_eq len3 (len2 + 29 + 5)
+
+  raw:bytes = wal_bytes w
+  assert_eq (bytes_len raw) len3
+  # Inspect exact header bytes of frame 1
+  assert_eq raw[0] 'U'
+  assert_eq raw[1] 'W'
+  assert_eq raw[2] 'A'
+  assert_eq raw[3] 'L'
+  assert_eq raw[4] (WAL_OP_PUT)
+  assert_eq (_wal_read_i64_le (bytes_ptr raw) 5) 1
+  assert_eq (_wal_read_u32_le (bytes_ptr raw) 13) 5
+  assert_eq (_wal_read_u32_le (bytes_ptr raw) 17) 11
+
+  # Inspect DEL frame header
+  assert_eq raw[len2 + 4] (WAL_OP_DEL)
+  assert_eq (_wal_read_i64_le (bytes_ptr raw) (len2 + 5)) 3
+  assert_eq (_wal_read_u32_le (bytes_ptr raw) (len2 + 13)) 5
+  assert_eq (_wal_read_u32_le (bytes_ptr raw) (len2 + 17)) 0
+
+  info:WalVerifyResult = wal_verify_result_new
+  assert_eq (wal_verify_detail raw info) len3
+  assert_eq (wal_verify_prefix raw) len3
+  assert_eq (wal_verify_records raw) 3
+  assert_eq info.valid_bytes len3
+  assert_eq info.records 3
+  assert_eq info.last_seq 3
+  assert_eq info.corrupt 0
+  assert_eq info.total_bytes len3
+end
+
+test wal_empty_and_binary_and_multichunk_payloads
+  w = wal_new
+  empty_k = bytes_new 0
+  empty_v = bytes_new 0
+  assert_eq (wal_append_put w empty_k empty_v) 1
+
+  # Arbitrary binary key & value with NULs and 0xFF
+  bk = bytes_new 6
+  bytes_push_u8 bk 0; bytes_push_u8 bk 1; bytes_push_u8 bk 0xFF
+  bytes_push_u8 bk 0x80; bytes_push_u8 bk 0; bytes_push_u8 bk 0x7F
+  bv = bytes_new 1400
+  for i in 0..1400
+    bytes_push_u8 bv ((i * 73 + 19) & 0xFF)
+  end
+  # >1024B exercises multi-chunk BLAKE3 Merkle-tree hashing
+  assert_eq (wal_append_put w bk bv) 2
+  assert_eq (wal_append_del w empty_k) 3
+
+  raw = wal_bytes w
+  info:WalVerifyResult = wal_verify_result_new
+  assert_eq (wal_verify_detail raw info) (bytes_len raw)
+  assert_eq info.records 3
+  assert_eq info.last_seq 3
+  assert_eq info.corrupt 0
+
+  # Flip 1 bit deep inside the >1024B multi-chunk payload (byte 1200 of frame 2)
+  copy = bytes_new (bytes_len raw)
+  bytes_push copy (bytes_ptr raw) (bytes_len raw)
+  f1_end = 29
+  copy[f1_end + 1200] = copy[f1_end + 1200] ^ 0x10
+  assert_eq (wal_verify_detail copy info) f1_end
+  assert_eq info.records 1
+  assert_eq info.last_seq 1
+  assert_eq info.corrupt 1
+end
+
+test wal_single_bit_corruption_targeted_regions
+  w = wal_new
+  k1 = _wal_test_bytes "k1" 2
+  v1 = _wal_test_bytes "val1" 4
+  k2 = _wal_test_bytes "key-two" 7
+  v2 = _wal_test_bytes "payload-two" 11
+  k3 = _wal_test_bytes "k3" 2
+  v3 = _wal_test_bytes "v3" 2
+
+  assert_eq (wal_append_put w k1 v1) 1
+  end1 = wal_len w
+  assert_eq (wal_append_put w k2 v2) 2
+  end2 = wal_len w
+  assert_eq (wal_append_put w k3 v3) 3
+  end3 = wal_len w
+
+  orig = wal_bytes w
+  info:WalVerifyResult = wal_verify_result_new
+
+  # 1. Flip 1 bit in magic of record 1 -> recovers 0 bytes / 0 records
+  c = bytes_new end3
+  bytes_push c (bytes_ptr orig) end3
+  c[2] = c[2] ^ 1
+  assert_eq (wal_verify_detail c info) 0
+  assert_eq info.records 0
+  assert_eq info.corrupt 1
+
+  # 2. Flip 1 bit in op of record 2 -> recovers exactly record 1
+  bytes_clear c; bytes_push c (bytes_ptr orig) end3
+  c[end1 + 4] = c[end1 + 4] ^ 2
+  assert_eq (wal_verify_detail c info) end1
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # 3. Flip 1 bit in seq of record 2 -> recovers exactly record 1
+  bytes_clear c; bytes_push c (bytes_ptr orig) end3
+  c[end1 + 5] = c[end1 + 5] ^ 0x04
+  assert_eq (wal_verify_detail c info) end1
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # 4. Flip 1 bit in klen of record 2 -> recovers exactly record 1
+  bytes_clear c; bytes_push c (bytes_ptr orig) end3
+  c[end1 + 13] = c[end1 + 13] ^ 1
+  assert_eq (wal_verify_detail c info) end1
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # 5. Flip 1 bit in vlen of record 2 -> recovers exactly record 1
+  bytes_clear c; bytes_push c (bytes_ptr orig) end3
+  c[end1 + 17] = c[end1 + 17] ^ 1
+  assert_eq (wal_verify_detail c info) end1
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # 6. Flip 1 bit in key bytes of record 2 -> recovers exactly record 1
+  bytes_clear c; bytes_push c (bytes_ptr orig) end3
+  c[end1 + 21 + 3] = c[end1 + 21 + 3] ^ 0x20
+  assert_eq (wal_verify_detail c info) end1
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # 7. Flip 1 bit in val bytes of record 2 -> recovers exactly record 1
+  bytes_clear c; bytes_push c (bytes_ptr orig) end3
+  c[end1 + 21 + 7 + 5] = c[end1 + 21 + 7 + 5] ^ 0x08
+  assert_eq (wal_verify_detail c info) end1
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # 8. Flip 1 bit in BLAKE3 tag of record 2 -> recovers exactly record 1
+  bytes_clear c; bytes_push c (bytes_ptr orig) end3
+  c[end2 - 1] = c[end2 - 1] ^ 0x80
+  assert_eq (wal_verify_detail c info) end1
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # 9. Flip 1 bit in BLAKE3 tag of record 3 -> recovers exactly records 1..2
+  bytes_clear c; bytes_push c (bytes_ptr orig) end3
+  c[end3 - 4] = c[end3 - 4] ^ 1
+  assert_eq (wal_verify_detail c info) end2
+  assert_eq info.records 2
+  assert_eq info.corrupt 1
+end
+
+test wal_single_bit_corruption_exhaustive_every_byte
+  w = wal_new
+  k1 = _wal_test_bytes "a" 1
+  v1 = _wal_test_bytes "one" 3
+  k2 = _wal_test_bytes "bb" 2
+  v2 = _wal_test_bytes "two!" 4
+  k3 = _wal_test_bytes "ccc" 3
+
+  assert_eq (wal_append_put w k1 v1) 1
+  end1 = wal_len w
+  assert_eq (wal_append_put w k2 v2) 2
+  end2 = wal_len w
+  assert_eq (wal_append_del w k3) 3
+  end3 = wal_len w
+
+  orig = wal_bytes w
+  c = bytes_new end3
+  info:WalVerifyResult = wal_verify_result_new
+
+  # Flip bit 0 and bit 7 at EVERY SINGLE BYTE OFFSET 0..end3
+  for pos in 0..end3
+    exp_valid = 0
+    exp_recs = 0
+    if pos >= end2
+      exp_valid = end2
+      exp_recs = 2
+    elif pos >= end1
+      exp_valid = end1
+      exp_recs = 1
+    end
+
+    bytes_clear c
+    bytes_push c (bytes_ptr orig) end3
+    c[pos] = c[pos] ^ 1
+    assert_eq (wal_verify_detail c info) exp_valid
+    assert_eq info.records exp_recs
+    assert_eq info.corrupt 1
+
+    bytes_clear c
+    bytes_push c (bytes_ptr orig) end3
+    c[pos] = c[pos] ^ 0x80
+    assert_eq (wal_verify_detail c info) exp_valid
+    assert_eq info.records exp_recs
+    assert_eq info.corrupt 1
+  end
+end
+
+test wal_torn_tail_truncation_every_byte_offset
+  w = wal_new
+  bounds = vec_new 8
+  vec_push bounds 0
+
+  k1 = _wal_test_bytes "user:1" 6
+  v1 = _wal_test_bytes "alice" 5
+  assert_eq (wal_append_put w k1 v1) 1
+  vec_push bounds (wal_len w)
+
+  k2 = _wal_test_bytes "user:2" 6
+  v2 = _wal_test_bytes "bob-builder" 11
+  assert_eq (wal_append_put w k2 v2) 2
+  vec_push bounds (wal_len w)
+
+  v1b = _wal_test_bytes "alice-v2" 8
+  assert_eq (wal_append_put w k1 v1b) 3
+  vec_push bounds (wal_len w)
+
+  assert_eq (wal_append_del w k2) 4
+  vec_push bounds (wal_len w)
+
+  k3 = _wal_test_bytes "cfg/mode" 8
+  v3 = _wal_test_bytes "strict" 6
+  assert_eq (wal_append_put w k3 v3) 5
+  vec_push bounds (wal_len w)
+
+  orig = wal_bytes w
+  total = bytes_len orig
+  cut_buf = bytes_new total
+  info:WalVerifyResult = wal_verify_result_new
+
+  # Truncate at EVERY SINGLE BYTE OFFSET 0..total inclusive
+  for cut in 0..(total + 1)
+    bytes_clear cut_buf
+    if cut > 0
+      bytes_push cut_buf (bytes_ptr orig) cut
+    end
+
+    # Compute exact expected committed prefix from ground-truth frame boundaries
+    exp_recs = 0
+    exp_valid = 0
+    for r in 1..6
+      b_end = vec_get bounds r
+      if b_end <= cut
+        exp_recs = r
+        exp_valid = b_end
+      end
+    end
+    exp_corrupt = if exp_valid == cut then 0 else 1 end
+
+    got = wal_verify_detail cut_buf info
+    assert_eq got exp_valid
+    assert_eq info.valid_bytes exp_valid
+    assert_eq info.records exp_recs
+    assert_eq info.last_seq exp_recs
+    assert_eq info.corrupt exp_corrupt
+    assert_eq info.total_bytes cut
+  end
+end
+
+test wal_rejects_non_monotonic_seq_bad_op_and_del_vlen
+  # Helper: construct a raw frame with a VALID BLAKE3 tag for arbitrary (op, seq, k, v)
+  scratch = _wal_new_scratch32
+  sp = bytes_ptr scratch
+  info:WalVerifyResult = wal_verify_result_new
+
+  # Case A: seq == 0 (valid BLAKE3 tag, invalid non-positive seq)
+  bad0 = bytes_new 64
+  bytes_push_u8 bad0 'U'; bytes_push_u8 bad0 'W'; bytes_push_u8 bad0 'A'; bytes_push_u8 bad0 'L'
+  bytes_push_u8 bad0 1
+  _wal_push_i64_le bad0 0
+  _wal_push_u32_le bad0 1
+  _wal_push_u32_le bad0 1
+  bytes_push_u8 bad0 'k'; bytes_push_u8 bad0 'v'
+  blake3_hash (bytes_ptr bad0) 23 sp
+  bytes_push bad0 sp 8
+  assert_eq (wal_verify_detail bad0 info) 0
+  assert_eq info.records 0
+  assert_eq info.corrupt 1
+
+  # Case B: duplicate seq == 1 after valid seq == 1
+  w = wal_new
+  k = _wal_test_bytes "k" 1
+  v = _wal_test_bytes "v" 1
+  assert_eq (wal_append_put w k v) 1
+  f1_len = wal_len w
+
+  dup = bytes_new 128
+  bytes_push dup (bytes_ptr (wal_bytes w)) f1_len
+  bytes_push dup (bytes_ptr (wal_bytes w)) f1_len
+  assert_eq (wal_verify_detail dup info) f1_len
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # Case C: DEL with vlen > 0 (valid BLAKE3 tag, illegal DEL value)
+  bad_del = bytes_new 128
+  bytes_push bad_del (bytes_ptr (wal_bytes w)) f1_len
+  f2_off = bytes_len bad_del
+  bytes_push_u8 bad_del 'U'; bytes_push_u8 bad_del 'W'; bytes_push_u8 bad_del 'A'; bytes_push_u8 bad_del 'L'
+  bytes_push_u8 bad_del 2
+  _wal_push_i64_le bad_del 2
+  _wal_push_u32_le bad_del 1
+  _wal_push_u32_le bad_del 2
+  bytes_push_u8 bad_del 'k'; bytes_push_u8 bad_del 'x'; bytes_push_u8 bad_del 'y'
+  blake3_hash ((bytes_ptr bad_del) + f2_off) 24 sp
+  bytes_push bad_del sp 8
+  assert_eq (wal_verify_detail bad_del info) f1_len
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+
+  # Case D: unknown op == 3 (valid BLAKE3 tag, illegal opcode)
+  bad_op = bytes_new 128
+  bytes_push bad_op (bytes_ptr (wal_bytes w)) f1_len
+  f2_off2 = bytes_len bad_op
+  bytes_push_u8 bad_op 'U'; bytes_push_u8 bad_op 'W'; bytes_push_u8 bad_op 'A'; bytes_push_u8 bad_op 'L'
+  bytes_push_u8 bad_op 3
+  _wal_push_i64_le bad_op 2
+  _wal_push_u32_le bad_op 1
+  _wal_push_u32_le bad_op 0
+  bytes_push_u8 bad_op 'k'
+  blake3_hash ((bytes_ptr bad_op) + f2_off2) 22 sp
+  bytes_push bad_op sp 8
+  assert_eq (wal_verify_detail bad_op info) f1_len
+  assert_eq info.records 1
+  assert_eq info.corrupt 1
+end
+
+test wal_trailing_garbage_and_file_persistence_roundtrip
+  w = wal_new
+  k1 = _wal_test_bytes "persist/1" 9
+  v1 = _wal_test_bytes "value-one" 9
+  k2 = _wal_test_bytes "persist/2" 9
+  v2 = _wal_test_bytes "value-two" 9
+  assert_eq (wal_append_put w k1 v1) 1
+  assert_eq (wal_append_put w k2 v2) 2
+  valid_len = wal_len w
+
+  # Append trailing garbage after valid frames
+  dirty = bytes_new (valid_len + 17)
+  bytes_push dirty (bytes_ptr (wal_bytes w)) valid_len
+  bytes_push dirty "GARBAGE-TAIL-9999" 17
+  assert_eq (wal_verify_prefix dirty) valid_len
+  assert_eq (wal_verify_records dirty) 2
+
+  # Repair via wal_from_bytes and verify continuation
+  repaired = wal_from_bytes dirty
+  assert_eq (wal_len repaired) valid_len
+  assert_eq (wal_seq repaired) 2
+  assert_eq (wal_records repaired) 2
+  assert_eq (wal_append_del repaired k1) 3
+  assert_eq (wal_verify_records (wal_bytes repaired)) 3
+
+  # File persistence save -> load -> verify roundtrip
+  p = _wal_test_bytes "/tmp/ultralang_storage_wal_test.uwal" 36
+  if (wal_save_file repaired p) != 0
+    p = _wal_test_bytes "ultralang_storage_wal_test.uwal" 31
+    assert_eq (wal_save_file repaired p) 0
+  end
+  loaded = wal_load_file p
+  assert (loaded != 0)
+  assert_eq (bytes_len loaded) (wal_len repaired)
+  assert_eq (mem_eq (bytes_ptr loaded) (bytes_ptr (wal_bytes repaired)) (wal_len repaired)) 1
+  assert_eq (wal_verify_prefix loaded) (wal_len repaired)
+  assert_eq (wal_verify_records loaded) 3
+  _rm = path_remove (bytes_ptr p) (bytes_len p)
+end
