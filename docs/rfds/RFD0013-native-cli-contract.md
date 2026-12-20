@@ -97,6 +97,8 @@ EXPERIMENTAL compiler:accepted jit:not-run states:0 exhaustive:true
 It runs the shared native compiler and bounded checker. The result is not a claim
 of equivalent Rust interval typing, JIT verification, or native instruction
 verification. `exhaustive:false` remains false even if no violation is found.
+Modelled graphs with library-root imports are rejected as unsupported until
+checking coverage/origin can be established; see the coverage boundary below.
 `spec` describes this experimental capability boundary; it is not the complete
 language specification printed by production `ultra spec`.
 
@@ -126,6 +128,32 @@ assertions/proofs are not assertions that later semantic changes retain identica
 bodies. A separately authorized ambiguity fix now rejects conflicting inferred
 candidates within one search root. Later concurrent compiler CLI changes must
 import this shared loader rather than restoring copied helpers.
+
+### Checking coverage and library origin
+
+The loader's historical `is_std` flag means a module was resolved through a
+library root (and descendants inherit it). It is **not** proof that the source is
+trusted built-in core. The original checker projection omits those modules; a
+violating user schema loaded through `use sample` could therefore produce
+`states:0 exhaustive:true`, while direct/relative loading found a counterexample.
+The reviewed checkpoint reproduction is retained by
+`fixtures/test_imported_models.py`, pinned to that immutable artifact.
+
+The native CLI now fails closed rather than inventing package trust. If merged
+source differs from projected checker source, it also parses the full graph with
+the existing checker. A parse error or any state/model declaration makes
+check/build/run return unsupported with no successful exhaustion report. This is
+intentionally conservative: it can reject a modelled application using a pure
+library, and it rejects core-model imports instead of merging deliberate core
+state into the application proof. Model-free core imports remain accepted.
+Direct and relative graphs with complete projection retain normal checking and
+counterexamples. A user package named `std/math` receives no special trust.
+
+This is a safe capability limit, not complete imported-model checking or an
+origin-classification solution. Future classification must distinguish verified
+core provenance from ordinary library roots; a name/path whitelist is insufficient.
+The existing compiler CLI's checker behavior is not silently redefined by this
+native user-CLI boundary.
 
 ### Data model and arguments
 
