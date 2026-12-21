@@ -2,6 +2,8 @@
 # NETWORK/SETUP PHASE ONLY. Never execute an unauthenticated compiler.
 set -eu
 set -f
+# ASCII path ranges and manifest parsing must not depend on runner collation.
+export LC_ALL=C
 umask 077
 ROOT= OUT=
 fail() { printf 'fetch-seed: %s\n' "$*" >&2; exit 2; }

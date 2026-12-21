@@ -70,7 +70,8 @@ Native shell/awk/curl/wc/chmod/mkdir/mv helpers are trusted setup capabilities,
 not a claim that the fetcher is written in Ultra. No host hash/tar/gzip utility
 belongs in the **core bootstrap/hashing/packaging proof**. Test-only reference
 oracles are a separate, explicit capability below. No unpinned seed URL/hash
-override is accepted.
+override is accepted. Setup and candidate adapters set `LC_ALL=C` before checking
+ASCII path ranges, so hosted locale collation cannot reject ordinary paths.
 
 The operator must trust the reviewed checkout's manifest, the OS authentication
 utility, and the pinned historical compiler. A verifier compiled by S0 cannot
@@ -110,7 +111,14 @@ kernel `7.2.12-orbstack-00394-gbecdd6130068`; it verified why both outer seccomp
 and masked-path exceptions are needed by the supplemental launcher. The native
 bootstrap adapter may inherit `/proc` instead; hosted Ubuntu kernel and
 AppArmor behavior remains an actual-CI validation requirement. No `--privileged`,
-root proof execution, or host sysctl mutation is used. Outer `/tmp` is explicitly
+root proof execution, or host sysctl mutation is used. Hosted Ubuntu can reject
+UID mapping even for `apparmor=unconfined`. The workflow instead loads a uniquely
+named per-run outer AppArmor profile with `flags=(unconfined) { userns, }` using
+the existing native OS parser during trusted setup, and selects it for the
+container. This does not disable AppArmor globally, grant container capabilities,
+or relax the mandatory inner Landlock/BPF. The exact profile, parser version,
+and read-only kernel-setting observations are retained as setup evidence.
+Outer `/tmp` is explicitly
 `rw,exec,nosuid,nodev`: Docker tmpfs otherwise defaults noexec. Isolated phases
 bind their own private `/tmp` and retain mandatory execution restrictions.
 

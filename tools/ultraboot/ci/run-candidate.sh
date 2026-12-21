@@ -3,6 +3,8 @@
 # Supplemental differential tests additionally use explicitly allowed OS oracles/Perl.
 set -eu
 set -f
+# ASCII path ranges and manifest parsing must not depend on runner collation.
+export LC_ALL=C
 umask 077
 ROOT= SEED= OUT=
 fail() { printf 'candidate: %s\n' "$*" >&2; exit 2; }
