@@ -209,6 +209,15 @@ def probe(policy: Policy, forbidden: Path, old_source: Path | None) -> dict:
             os._exit(error.errno)
     _, status = os.waitpid(child, 0)
     facts["descendant_exec_errno"] = os.waitstatus_to_exitcode(status)
+    loader = str(Path("/lib/ld-linux-aarch64.so.1").resolve())
+    for label, command in (
+        ("direct_loader_ELF", [loader, str(forbidden)]),
+        ("direct_loader_Python", [loader, sys.executable, "-c", "print('LOADER_PYTHON_SENTINEL')"]),
+    ):
+        child_result = subprocess.run(command, capture_output=True, timeout=10)
+        facts[label] = {"returncode": child_result.returncode,
+                        "stdout": child_result.stdout.decode("utf-8", "replace"),
+                        "stderr": child_result.stderr.decode("utf-8", "replace")}
     if old_source is not None:
         try:
             old_source.read_bytes()
@@ -340,6 +349,17 @@ class LinuxBackend:
         if (forbidden.read_bytes()[:4] != b"\x7fELF" or baseline.returncode != 0
                 or loader_baseline.returncode != 0):
             raise BoundaryUnavailable("present ELF did not execute directly/through loader before enforcement")
+        python_image = Path(sys.executable).resolve(strict=True)
+        python_command = [loader, str(python_image), "-c", "print('LOADER_PYTHON_SENTINEL')"]
+        python_baseline = subprocess.run(python_command, capture_output=True, timeout=10)
+        shell = str(Path("/bin/sh").resolve())
+        shell_baseline = subprocess.run([shell, "-c", 'exec "$@"', "baseline", *python_command],
+                                        capture_output=True, timeout=10)
+        if (python_baseline.returncode or shell_baseline.returncode
+                or python_baseline.stdout != b"LOADER_PYTHON_SENTINEL\n"
+                or shell_baseline.stdout != b"LOADER_PYTHON_SENTINEL\n"):
+            raise BoundaryUnavailable("actual Python loader calibration is not executable before confinement")
+        runner.run([shell, "-c", "exit 0"], label="allowed-shell-positive-control")
         command = [str(Path("/bin/sh").resolve()), "-c",
                    '\"$1\"; r=$?; [ \"$r\" -eq 126 ]', "deny-probe", str(forbidden)]
         runner.run(command, label="inherited-absolute-ELF-denial")
@@ -348,6 +368,11 @@ class LinuxBackend:
                                      label="inherited-loader-read-denial")
         if b"Permission denied" not in loader_result.stderr:
             raise BoundaryUnavailable("explicit loader denial was not a permissions failure")
+        python_result, _ = runner.run([shell, "-c", '"$@"; r=$?; [ "$r" -ne 0 ]',
+                                      "deny-shell-loader-Python", *python_command],
+                                     label="inherited-loader-Python-denial")
+        if b"Permission denied" not in python_result.stderr or b"LOADER_PYTHON_SENTINEL" in python_result.stdout:
+            raise BoundaryUnavailable("actual Python image loaded through the allowed shell/loader")
         result = subprocess.run([sys.executable, "-B", __file__, "_probe", str(runner.policy), str(forbidden)],
                                 capture_output=True, timeout=30)
         if result.returncode:
@@ -356,6 +381,10 @@ class LinuxBackend:
         if (facts["network_errno"], facts["descendant_network_errno"], facts["descendant_exec_errno"],
                 facts["forbidden_read_errno"]) != (1, 1, 13, 13):
             raise BoundaryUnavailable(f"calibration was not EPERM/EACCES: {facts}")
+        for label in ("direct_loader_ELF", "direct_loader_Python"):
+            denied = facts[label]
+            if denied["returncode"] == 0 or denied["stdout"] or "Permission denied" not in denied["stderr"]:
+                raise BoundaryUnavailable(f"mandatory {label} calibration did not deny the image: {denied}")
         source_denials = []
         for root in policy.unreadable_roots:
             old_file = next((p for p in root.rglob("*") if p.is_file()), None) if root.is_dir() else root
@@ -369,6 +398,10 @@ class LinuxBackend:
         return {"backend": self.name, "kernel": facts, "probe_sha256": hashlib.sha256(forbidden.read_bytes()).hexdigest(),
                 "probe": str(forbidden), "unrestricted_probe_exit": 0, "absolute_exec_errno": errno.EACCES,
                 "loader_baseline_exit": 0, "loader_read_denied": True,
+                "actual_python_image": str(python_image),
+                "actual_python_image_sha256": hashlib.sha256(python_image.read_bytes()).hexdigest(),
+                "python_loader_baseline_exit": 0, "shell_python_loader_baseline_exit": 0,
+                "mandatory_Python_loader_denied": True,
                 "network_denied": True, "unreadable_source_probes": source_denials,
                 "policy_sha256": hashlib.sha256(runner.policy.read_bytes()).hexdigest(),
                 "trusted_launcher_outside_confinement": True,

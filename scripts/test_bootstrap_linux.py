@@ -170,6 +170,26 @@ def inside(args) -> None:
         backend.write_policy(policy, seed=Path("/seed/ultrac"), output=output, stages=stages)
         runner = bootstrap.Sandbox(policy, backend=backend)
         report["backend_probe"] = backend.probe(runner)
+        # Deliberately unsafe NEGATIVE fixture, never used for compilation. Keep
+        # ELF/Python images present and readable, and require the mandatory core
+        # probe to reject the loader route before it can report isolation success.
+        unsafe = linux.Policy.load(policy).json()
+        unsafe["read"] += [str(Path(sys.executable).resolve()), "/usr/local/lib"]
+        unsafe_policy = work / "unsafe-readable-Python-policy.json"
+        unsafe_policy.write_text(json.dumps(unsafe, indent=2) + "\n")
+        unsafe_runner = bootstrap.Sandbox(unsafe_policy, backend=backend)
+        try:
+            backend.probe(unsafe_runner)
+        except bootstrap.CommandFailure as error:
+            if (error.returncode != 1 or b"LOADER_PYTHON_SENTINEL" not in error.result.stdout
+                    or unsafe_runner.calls[-1]["label"] != "inherited-loader-Python-denial"):
+                raise RuntimeError("unsafe profile was rejected for an unrelated reason") from error
+            report["unsafe_profile_calibration"] = {"rejected_before_bootstrap": True,
+                "actual_Python_loader_executed_harmless_sentinel": True,
+                "expected_guard_exit": 1, "calls": unsafe_runner.calls,
+                "policy": str(unsafe_policy), "never_used_for_compiler_stages": True}
+        else:
+            raise RuntimeError("mandatory backend probe falsely accepted a Python-readable loader profile")
         try:
             runner.run([str(forbidden)], label="absolute-ELF-denied")
         except bootstrap.CommandFailure as error:
@@ -309,7 +329,8 @@ end
             "confined_shell_loader_Python_exit": shell_loader.returncode,
             "negative_stderr": python_loader.stderr.decode("utf-8", "replace")}
         report["policy"] = {"path": str(policy), "sha256": sha(policy), "contents": json.loads(policy.read_text())}
-        report["gates"] = ["physical-tool-absence", "present-ELF-exec-EACCES", "shell-descendant-EACCES",
+        report["gates"] = ["physical-tool-absence", "mandatory-unsafe-Python-profile-rejected",
+                            "present-ELF-exec-EACCES", "shell-descendant-EACCES",
                             "network-and-fork-descendant-EPERM", "generated-child-positive",
                             "installed-profile-old-source-EACCES", "pinned-seed-verified",
                             "seed-spec", "native-compile-run-check-test", "emitted-native-descendant-policy",
