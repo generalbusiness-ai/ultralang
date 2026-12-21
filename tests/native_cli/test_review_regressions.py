@@ -76,6 +76,16 @@ def main():
     argv_source = str(repo / "lib/cli/argv.ultra")
     assert argv_source not in [u["path"] for u in producer_graph["units"]], "producer must exclude argv consumer library"
     assert argv_source in [u["path"] for u in consumer_graph["units"]], "CLI must use its owned argv builder"
+    frontend_source = str(repo / "lib/cli/test_cmd.ultra")
+    assert frontend_source not in [u["path"] for u in producer_graph["units"]], "S0 producer must exclude staged test frontend"
+    assert frontend_source not in [u["path"] for u in consumer_graph["units"]], "test frontend must remain unwired until execution/reporting gates"
+    for stage in ("postbridge-S2", "postbridge-S3"):
+        role = "compiler_" + stage[-2:]
+        frontend, proof = run(Path("fixtures/test_test_frontend.py"), "test-frontend-" + stage,
+                              ["--compiler", loader_proof["artifacts"][role]["path"], "--compiler-stage", stage,
+                               "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
+        assert frontend["compiler_stage"] == stage and not frontend["native_test_execution_claimed"]
+        assert proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
     for stage, candidate in candidates.items():
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),

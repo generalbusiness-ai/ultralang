@@ -10,6 +10,11 @@ struct LoaderUnit
   resolution_kind: i64
   search_root: i64
   checker_projection: i64
+  # Role: 0=Target, 1=Dependency, immutable on dedup/alias revisits.
+  load_role: i64
+  # One-based HALF-OPEN merged line interval [start,end); -1 until emitted.
+  merged_line_start: i64
+  merged_line_end: i64
 end
 
 struct UltracLoader
@@ -25,6 +30,7 @@ struct UltracLoader
   units: i64
   resolution_roots_by_path: i64
   resolution_kinds_by_path: i64
+  merged_line_next: i64
 end
 
 io uc_set_err (ld:UltracLoader, p, l)
@@ -70,6 +76,7 @@ io uc_loader_new (sd_p, sd_l)
   ld.units = vec_new 16
   ld.resolution_roots_by_path = map_new
   ld.resolution_kinds_by_path = map_new
+  ld.merged_line_next = 1
   return ld
 end
 
@@ -123,7 +130,7 @@ end
 
 # Called once after an actual successful read and dedup check, before projection.
 # Keep first-read provenance immutable even if a later alias resolves the same unit.
-io uc_record_unit (ld:UltracLoader, path:bytes, raw:bytes, is_std)
+io uc_record_unit (ld:UltracLoader, path:bytes, raw:bytes, is_std, load_role)
   unit = alloc LoaderUnit
   unit.resolved_path = path
   unit.raw_digest = blake3_bytes_hex raw
@@ -135,9 +142,12 @@ io uc_record_unit (ld:UltracLoader, path:bytes, raw:bytes, is_std)
   end
   unit.search_root = root
   unit.checker_projection = if is_std == 0 then 0 else 1 end
+  unit.load_role = load_role
+  unit.merged_line_start = -1
+  unit.merged_line_end = -1
   units:vec = ld.units
   vec_push units unit
-  return 0
+  return unit
 end
 
 # POSIX single-quote shell escaping: wraps in '...' and replaces ' with '\''
@@ -958,7 +968,7 @@ end
 
 # Load a single .ultra file with 3-color DFS (diamond dedup + cycle detection),
 # hierarchical `lib.ultra` + `./rel` + `../rel` + `std/...` + `as alias` + `_private` + `export`!
-io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std)
+io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std, load_role)
   stack:vec = ctx[0]
   module_ids_by_path = ctx[1]
   mod_privs:vec = ctx[2]
@@ -991,7 +1001,7 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     return 0
   end
 
-  uc_record_unit ld norm raw is_std
+  unit:LoaderUnit = uc_record_unit ld norm raw is_std load_role
 
   # Mark IN-PROGRESS (1) and push onto DFS stack
   map_set_i64 ld.visited_paths np nl 1
@@ -1024,7 +1034,7 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
       return 0
     end
     sub_std = if is_std != 0 || is_std_flag[0] != 0 then 1 else 0 end
-    if (uc_load_file_ex ld ctx (bytes_ptr mpath) (bytes_len mpath) proj sub_std) == 0
+    if (uc_load_file_ex ld ctx (bytes_ptr mpath) (bytes_len mpath) proj sub_std 1) == 0
       return 0
     end
     if (bytes_len ualias) > 0
@@ -1088,6 +1098,8 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   # Pass 2: Emit declarations into `ld.merged` (stripping `use` and `export` lines),
   # applying token-aware `_private` mangling & `alias.sym` rewriting when needed (0 overhead fast path otherwise!).
   out:bytes = ld.merged
+  append_start = bytes_len out
+  unit.merged_line_start = ld.merged_line_next
   need_rw = if priv_cnt > 0 || alias_cnt > 0 then 1 else 0 end
   for_lines lp ll in rp rl
     s = uc_skip_ws lp ll 0
@@ -1139,6 +1151,18 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     end
   end
 
+  # Count actual emitted LF bytes, including rewritten/directive/blank lines.
+  # Dependency chunks were completed before this chunk.
+  emitted_p = bytes_ptr out
+  next_line = unit.merged_line_start
+  for emitted_i in append_start..(bytes_len out)
+    if (ptr_read_u8 emitted_p emitted_i) == 10
+      next_line += 1
+    end
+  end
+  unit.merged_line_end = next_line
+  ld.merged_line_next = next_line
+
   # Pop DFS stack and mark DONE (2) for diamond deduplication
   vec_pop stack
   map_set_i64 ld.visited_paths np nl 2
@@ -1149,7 +1173,7 @@ end
 # LC_ALL=C lexicographic order into `(pool, p_offs, p_lens)` (depth <= 32).
 io uc_collect_ultra_recursive (dir_p, dir_l, pool:bytes, p_offs:vec, p_lens:vec, depth)
   if depth > 32
-    return 1
+    return 0
   end
   eff_l = dir_l
   while eff_l > 1 && (ptr_read_u8 dir_p (eff_l - 1)) == '/'
@@ -1195,7 +1219,11 @@ io uc_collect_ultra_recursive (dir_p, dir_l, pool:bytes, p_offs:vec, p_lens:vec,
     bytes_push full np nl
     st = path_stat (bytes_ptr full) (bytes_len full)
     if st == -2
-      uc_collect_ultra_recursive (bytes_ptr full) (bytes_len full) pool p_offs p_lens (depth + 1)
+      if (uc_collect_ultra_recursive (bytes_ptr full) (bytes_len full) pool p_offs p_lens (depth + 1)) == 0
+        return 0
+      end
+    elif st == -1
+      return 0
     elif st >= 0 && (uc_ends_with_ultra np nl) != 0
       vec_push p_offs (bytes_len pool)
       vec_push p_lens (bytes_len full)
@@ -1227,7 +1255,7 @@ io uc_load_target_ex (ld:UltracLoader, tp, tl, proj:bytes, recursive)
         fp = pp + p_offs[fi]
         fl = p_lens[fi]
         if (uc_basename_eq fp fl "schema.ultra" 12) != 0
-          if (uc_load_file_ex ld ctx fp fl proj 0) == 0
+          if (uc_load_file_ex ld ctx fp fl proj 0 0) == 0
             return 0
           end
         end
@@ -1237,7 +1265,7 @@ io uc_load_target_ex (ld:UltracLoader, tp, tl, proj:bytes, recursive)
         fp = pp + p_offs[fi]
         fl = p_lens[fi]
         if (uc_basename_eq fp fl "schema.ultra" 12) == 0
-          if (uc_load_file_ex ld ctx fp fl proj 0) == 0
+          if (uc_load_file_ex ld ctx fp fl proj 0 0) == 0
             return 0
           end
         end
@@ -1303,7 +1331,7 @@ io uc_load_target_ex (ld:UltracLoader, tp, tl, proj:bytes, recursive)
           bytes_push_u8 full '/'
         end
         bytes_push full np nl
-        if (uc_load_file_ex ld ctx (bytes_ptr full) (bytes_len full) proj 0) == 0
+        if (uc_load_file_ex ld ctx (bytes_ptr full) (bytes_len full) proj 0 0) == 0
           return 0
         end
       end
@@ -1319,14 +1347,14 @@ io uc_load_target_ex (ld:UltracLoader, tp, tl, proj:bytes, recursive)
           bytes_push_u8 full '/'
         end
         bytes_push full np nl
-        if (uc_load_file_ex ld ctx (bytes_ptr full) (bytes_len full) proj 0) == 0
+        if (uc_load_file_ex ld ctx (bytes_ptr full) (bytes_len full) proj 0 0) == 0
           return 0
         end
       end
     end
     return 1
   end
-  return uc_load_file_ex ld ctx tp tl proj 0
+  return uc_load_file_ex ld ctx tp tl proj 0 0
 end
 
 io uc_load_target (ld:UltracLoader, tp, tl, proj:bytes)

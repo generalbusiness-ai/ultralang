@@ -1,0 +1,378 @@
+# Experimental test frontend (RFD0013). Metadata only: no launch/checker authority.
+# Deliberately not dispatched by the user CLI until TempArtifact/reporter gates.
+use compiler/loader
+use compiler/ir
+
+# kind: 0=usage error, 1=parsed run request, 2=help. Backend: 1=native default,
+# 2=explicit --aot (also native). Raw path order/duplicates are intentional.
+struct NativeTestOptions
+  kind: i64
+  status: i64
+  diagnostic: i64
+  raw_paths: i64
+  filter: i64
+  backend: i64
+end
+
+struct NativeTestTargets
+  status: i64
+  diagnostic: i64
+  paths: i64
+end
+
+struct NativeTestCase
+  function_id: i64
+  name: i64
+  source_path: i64
+  header_line: i64
+end
+
+# This catalog is NOT a checked/runnable test module. The existing compiler state
+# is retained for header provenance; compiler acceptance is not model proof.
+struct NativeTestCatalog
+  status: i64
+  diagnostic: i64
+  source_label: i64
+  compiler_state: i64
+  loader: i64
+  cases: i64
+end
+
+io native_test_options_new ()
+  options = alloc NativeTestOptions
+  options.kind = 0
+  options.status = 0
+  options.diagnostic = bytes_new 128
+  options.raw_paths = vec_new 4
+  options.filter = bytes_new 32
+  options.backend = 1
+  return options
+end
+
+io native_test_usage (out:bytes)
+  bytes_push out "usage: ultra test <path...> [--filter <pat>] [--aot]\n"
+  return 0
+end
+
+io native_test_usage_error (options:NativeTestOptions, p, n)
+  options.kind = 0
+  options.status = 2
+  diagnostic:bytes = options.diagnostic
+  bytes_clear diagnostic
+  bytes_push diagnostic p n
+  return options
+end
+
+io native_test_help (options:NativeTestOptions)
+  options.kind = 2
+  diagnostic:bytes = options.diagnostic
+  native_test_usage diagnostic
+  bytes_push diagnostic "\noptions:\n  --filter <pat>  Run only tests whose name contains <pat>\n  --aot           Compile and execute tests as a native AOT binary\n"
+  return options
+end
+
+# Reads OS argument spans beginning at `start`, without filesystem effects.
+io native_test_parse_args (start)
+  options:NativeTestOptions = native_test_options_new
+  paths:vec = options.raw_paths
+  filter:bytes = options.filter
+  count = arg_count
+  i = start
+  while i < count
+    p = arg_ptr i
+    n = arg_len i
+    if (str_eq p n "--help") != 0 || (str_eq p n "-h") != 0
+      return native_test_help options
+    end
+    if (str_eq p n "--aot") != 0
+      options.backend = 2
+      i += 1
+      continue
+    end
+    if (str_eq p n "--filter") != 0 || (str_eq p n "-f") != 0
+      if i + 1 >= count
+        message = bytes_new 64
+        bytes_push message "ERR `--filter` requires a pattern argument\n"
+        return native_test_usage_error options (bytes_ptr message) (bytes_len message)
+      end
+      bytes_clear filter
+      bytes_push filter (arg_ptr (i + 1)) (arg_len (i + 1))
+      i += 2
+      continue
+    end
+    if n >= 9 && (mem_eq p "--filter=" 9) != 0
+      # Preserve inspected Rust trim_start_matches behavior for repeated prefixes.
+      offset = 0
+      while n - offset >= 9 && (mem_eq (p + offset) "--filter=" 9) != 0
+        offset += 9
+      end
+      bytes_clear filter
+      bytes_push filter (p + offset) (n - offset)
+      i += 1
+      continue
+    end
+    if n > 0 && (ptr_read_u8 p 0) == '-'
+      message = bytes_new 128
+      bytes_push message "ERR unknown option `"
+      bytes_push message p n
+      bytes_push message "`\n"
+      native_test_usage message
+      return native_test_usage_error options (bytes_ptr message) (bytes_len message)
+    end
+    path = bytes_new n
+    bytes_push path p n
+    vec_push paths path
+    i += 1
+  end
+  if (vec_len paths) == 0
+    message = bytes_new 96
+    native_test_usage message
+    return native_test_usage_error options (bytes_ptr message) (bytes_len message)
+  end
+  options.kind = 1
+  return options
+end
+
+io native_test_discovery_error (targets:NativeTestTargets, message:bytes)
+  targets.status = 1
+  targets.paths = vec_new 0
+  targets.diagnostic = message
+  return targets
+end
+
+# Preserve input order and duplicates. Only directories WITHOUT main.ultra are
+# expanded recursively; each resulting explicit target gets its own fresh loader.
+# The shared walker is bounded to 32 levels and fails on read/stat/traversal errors.
+# Weak path_stat/line-delimited dir_list do not prove arbitrary filesystem parity.
+io native_test_expand_targets (options:NativeTestOptions)
+  targets = alloc NativeTestTargets
+  targets.status = 0
+  targets.diagnostic = bytes_new 128
+  targets.paths = vec_new 8
+  if options.kind != 1
+    targets.status = 2
+    return targets
+  end
+  raw_paths:vec = options.raw_paths
+  paths:vec = targets.paths
+  for i in 0..(vec_len raw_paths)
+    path:bytes = raw_paths[i]
+    main_path = bytes_new 256
+    bytes_push main_path (bytes_ptr path) (bytes_len path)
+    bytes_push main_path "/main.ultra"
+    if (uc_is_dir (bytes_ptr path) (bytes_len path)) != 0 && (path_stat (bytes_ptr main_path) (bytes_len main_path)) < 0
+      pool = bytes_new 512
+      offsets:vec = vec_new 16
+      lengths:vec = vec_new 16
+      if (uc_collect_ultra_recursive (bytes_ptr path) (bytes_len path) pool offsets lengths 0) == 0
+        message = bytes_new 128
+        bytes_push message "test discovery failed (read/stat error or depth > 32): `"
+        bytes_push message (bytes_ptr path) (bytes_len path)
+        bytes_push_u8 message '`'
+        return native_test_discovery_error targets message
+      end
+      if (vec_len offsets) == 0
+        message = bytes_new 128
+        bytes_push message "no `.ultra` files found in `"
+        bytes_push message (bytes_ptr path) (bytes_len path)
+        bytes_push_u8 message '`'
+        return native_test_discovery_error targets message
+      end
+      for j in 0..(vec_len offsets)
+        expanded = bytes_new lengths[j]
+        bytes_push expanded ((bytes_ptr pool) + offsets[j]) lengths[j]
+        vec_push paths expanded
+      end
+    else
+      vec_push paths path
+    end
+  end
+  return targets
+end
+
+# Rust directory modules load immediate *.ultra files in byte-sorted order,
+# sharing one graph. The compiler's schema-first convenience ordering is NOT
+# test ordering. Keep it unchanged for existing producer/build consumers.
+io native_test_load_target (loader:UltracLoader, path:bytes, project:bytes)
+  p = bytes_ptr path
+  n = bytes_len path
+  if (uc_is_dir p n) == 0
+    return uc_load_target loader p n project
+  end
+  raw = dir_list p n
+  if raw == 0
+    return uc_set_err2 loader "cannot read directory: " 23 p n
+  end
+  candidates:vec = vec_new 8
+  for_lines entry_p entry_l in (bytes_ptr raw) (bytes_len raw)
+    if (uc_ends_with_ultra entry_p entry_l) == 0
+      continue
+    end
+    full = bytes_new 256
+    bytes_push full p n
+    bytes_push_u8 full '/'
+    bytes_push full entry_p entry_l
+    stat = path_stat (bytes_ptr full) (bytes_len full)
+    if stat == -1
+      return uc_set_err2 loader "cannot stat test target: " 25 (bytes_ptr full) (bytes_len full)
+    end
+    if stat >= 0
+      vec_push candidates full
+    end
+  end
+  for i in 1..(vec_len candidates)
+    key:bytes = candidates[i]
+    j = i - 1
+    while j >= 0
+      previous:bytes = candidates[j]
+      if (mem_cmp (bytes_ptr previous) (bytes_len previous) (bytes_ptr key) (bytes_len key)) <= 0
+        break
+      end
+      candidates[j + 1] = previous
+      j -= 1
+    end
+    candidates[j + 1] = key
+  end
+  context:vec = uc_ctx_new loader
+  for i in 0..(vec_len candidates)
+    full:bytes = candidates[i]
+    if (uc_load_file_ex loader context (bytes_ptr full) (bytes_len full) project 0 0) == 0
+      return 0
+    end
+  end
+  return 1
+end
+
+io native_test_catalog_error (catalog:NativeTestCatalog, p, n)
+  catalog.status = 1
+  catalog.cases = vec_new 0
+  diagnostic:bytes = catalog.diagnostic
+  bytes_clear diagnostic
+  bytes_push diagnostic p n
+  return catalog
+end
+
+io native_test_name_matches (filter:bytes, p, n)
+  if (bytes_len filter) == 0
+    return 1
+  end
+  return uc_contains_sub p n (bytes_ptr filter) (bytes_len filter)
+end
+
+# A header must map to EXACTLY one actual unit. Role is independent of library
+# resolution and checker projection; it grants no model-checking exemption.
+io native_test_unit_for_line (loader:UltracLoader, line)
+  units:vec = loader.units
+  matched = 0
+  for i in 0..(vec_len units)
+    unit:LoaderUnit = units[i]
+    if line >= unit.merged_line_start && line < unit.merged_line_end
+      if matched != 0
+        return 0
+      end
+      matched = unit
+    end
+  end
+  return matched
+end
+
+# Compile through the EXISTING parser, not a second test/language parser. The
+# public UltraEnv omits fn_hdr_line; __u_compile_raw retains that existing table.
+# Every explicit raw target gets a fresh loader/catalog in the caller.
+io native_test_catalog (loader:UltracLoader, label:bytes, filter:bytes)
+  catalog = alloc NativeTestCatalog
+  catalog.status = 0
+  catalog.diagnostic = bytes_new 128
+  catalog.compiler_state = 0
+  catalog.loader = loader
+  catalog.cases = vec_new 8
+  source = bytes_new (bytes_len label)
+  bytes_push source (bytes_ptr label) (bytes_len label)
+  catalog.source_label = source
+  units:vec = loader.units
+  if loader.had_err != 0 || (vec_len units) == 0
+    return native_test_catalog_error catalog "test catalog requires a successfully loaded target" 50
+  end
+  for i in 0..(vec_len units)
+    unit:LoaderUnit = units[i]
+    if unit.merged_line_start < 1 || unit.merged_line_end < unit.merged_line_start || unit.merged_line_end > loader.merged_line_next || unit.load_role < 0 || unit.load_role > 1
+      return native_test_catalog_error catalog "invalid test source provenance" 30
+    end
+  end
+  merged:bytes = loader.merged
+  if (bytes_len merged) == 0
+    return catalog
+  end
+  u:__UComp = __u_compile_raw (bytes_ptr merged) (bytes_len merged) catalog.diagnostic
+  catalog.compiler_state = u
+  if u.had_err != 0
+    catalog.status = 1
+    return catalog
+  end
+  fids:vec = u.test_fids
+  names:bytes = u.test_names
+  offsets:vec = u.test_name_off
+  lengths:vec = u.test_name_len
+  arities:vec = u.fn_arity
+  lines:vec = u.fn_hdr_line
+  count = u.test_count
+  if count < 0 || count > (vec_len fids) || count > (vec_len offsets) || count > (vec_len lengths)
+    return native_test_catalog_error catalog "invalid compiler test metadata" 30
+  end
+  seen_names = map_new
+  cases:vec = catalog.cases
+  for i in 0..count
+    offset = offsets[i]
+    length = lengths[i]
+    fid = fids[i]
+    if offset < 0 || offset > (bytes_len names) || length <= 0 || length > (bytes_len names) - offset
+      return native_test_catalog_error catalog "invalid compiler test metadata" 30
+    end
+    if fid < 0 || fid >= u.fn_count || fid >= (vec_len arities)
+      return native_test_catalog_error catalog "invalid compiler test metadata" 30
+    end
+    if arities[fid] != 0 || fid >= (vec_len lines)
+      return native_test_catalog_error catalog "invalid compiler test metadata" 30
+    end
+    unit:LoaderUnit = native_test_unit_for_line loader lines[fid]
+    if unit == 0
+      return native_test_catalog_error catalog "invalid test source provenance" 30
+    end
+    if unit.load_role == 1
+      continue
+    end
+    p = (bytes_ptr names) + offset
+    if (map_has seen_names p length) != 0
+      message = bytes_new 96
+      bytes_push message "duplicate test `"
+      bytes_push message p length
+      bytes_push_u8 message '`'
+      return native_test_catalog_error catalog (bytes_ptr message) (bytes_len message)
+    end
+    map_set_i64 seen_names p length 1
+    if (native_test_name_matches filter p length) == 0
+      continue
+    end
+    selected = alloc NativeTestCase
+    selected.function_id = fid
+    selected.source_path = unit.resolved_path
+    selected.header_line = lines[fid]
+    name = bytes_new length
+    bytes_push name p length
+    selected.name = name
+    vec_push cases selected
+  end
+  return catalog
+end
+
+io native_test_case_label (catalog:NativeTestCatalog, selected:NativeTestCase, multi_target)
+  label = bytes_new 128
+  if multi_target != 0
+    path:bytes = catalog.source_label
+    bytes_push label (bytes_ptr path) (bytes_len path)
+    bytes_push label "::"
+  end
+  name:bytes = selected.name
+  bytes_push label (bytes_ptr name) (bytes_len name)
+  return label
+end

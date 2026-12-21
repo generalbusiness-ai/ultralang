@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Native test argument/catalog proof; NOT a native test execution/reporter proof."""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+from native_harness import NativeHarness, sha256
+
+RUST_SHA256 = "a0bcf51d1a5bb52ee29b3826ab7673045fade40af38a1e81c85d9382f43e1b9c"
+MAIN = "io main ()\n  return 0\nend\n"
+
+
+def test_source(*names):
+    return MAIN + "".join(f"test {name}\n  assert_eq 1 1\nend\n" for name in names)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", required=True)
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--rust-reference", required=True)
+    parser.add_argument("--compiler")
+    parser.add_argument("--compiler-stage")
+    args = parser.parse_args()
+    if args.compiler and not args.compiler_stage:
+        parser.error("--compiler requires --compiler-stage")
+    repo = Path(__file__).resolve().parents[3]
+    h = NativeHarness(args.seed, args.output_dir, repo)
+    reference = Path(args.rust_reference).resolve(strict=True)
+    assert sha256(reference) == RUST_SHA256, "pin the separately built reference oracle"
+    compiler = None
+    stage = "historical-S0"
+    if args.compiler:
+        source = Path(args.compiler).resolve(strict=True)
+        compiler = h.output / "compiler-input"
+        shutil.copyfile(source, compiler)
+        compiler.chmod(0o755)
+        stage = args.compiler_stage
+        h.record_artifact("compiler", compiler, stage, source)
+    probe = h.build(Path(__file__).with_name("test_frontend_probe.ultra"), h.output / "frontend-probe", "build-test-frontend-probe", compiler)
+    h.record_artifact("frontend_probe", probe, "built-by-" + stage)
+    observations = []
+    roots = str(repo / "lib")
+
+    def put(relative, source):
+        path = h.output / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+        return str(path)
+
+    def native(mode, argv, name, status=0, library_path=roots):
+        result = h.run([probe, mode, *argv], name, cwd=h.output,
+                       library_path=library_path, deny_temp_writes=True)
+        assert result.returncode == status and result.stderr == b"", (name, result)
+        return json.loads(result.stdout)
+
+    def rust(argv, name, library_path=roots):
+        # Separate reference oracle, never a bootstrap/compiler fallback. Its
+        # inherited host environment and possible AOT toolchain are not native
+        # proof. Record actual streams and executable identity independently.
+        command = [str(reference), "test", *argv]
+        environment = dict(os.environ, ULTRA_LIB_PATH=library_path)
+        started = time.time_ns()
+        result = subprocess.run(command, cwd=h.output, env=environment,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+        row = {"name": name, "argv": command, "cwd": str(h.output),
+               "environment": {"PATH": environment.get("PATH"), "ULTRA_LIB_PATH": library_path},
+               "reference_sha256": sha256(reference), "native_sandbox_claimed": False,
+               "returncode": result.returncode, "started_ns": started, "ended_ns": time.time_ns(),
+               "stdout_base64": base64.b64encode(result.stdout).decode(),
+               "stderr_base64": base64.b64encode(result.stderr).decode()}
+        with (h.output / "reference-commands.jsonl").open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+        return result
+
+    a = put("files/space name 雪.ultra", test_source("alpha_one", "beta", "alpha_two"))
+    b = put("files/other.ultra", test_source("gamma"))
+    empty = put("files/empty.ultra", "")
+    parse_errors = [[], ["--aot"], ["--filter"], ["-f"], ["--jit"], ["--"], [a, "--unknown"], ["--filter", "--help"]]
+    for index, argv in enumerate(parse_errors):
+        name = f"parse-error-{index}"
+        data = native("parse", argv, name, 2)
+        oracle = rust(argv, name)
+        assert data["kind"] == 0 and oracle.returncode == 2
+        assert data["diagnostic"].encode() == oracle.stderr, (name, data, oracle)
+        observations.append({"case": name, "kind": "argument-error", "status": 2})
+    for index, argv in enumerate([["--help"], ["-h"], ["--help", "--unknown"], [a, "--help", "--unknown"]]):
+        name = f"help-{index}"
+        data = native("parse", argv, name)
+        oracle = rust(argv, name)
+        assert data["kind"] == 2 and oracle.returncode == 0 and oracle.stderr == b""
+        assert data["diagnostic"].encode() == oracle.stdout, (name, data, oracle)
+        observations.append({"case": name, "kind": "help", "status": 0})
+
+    def selection(name, argv, expected, expected_paths=None):
+        data = native("catalog", argv, name)
+        assert data["kind"] == 1 and data["discovery_status"] == 0
+        cases = [case for catalog in data["catalogs"] for case in catalog["cases"]]
+        assert all(c["status"] == 0 for c in data["catalogs"]), data
+        labels = [case["label"] for case in cases]
+        assert labels == expected, (name, labels, expected, data)
+        for catalog in data["catalogs"]:
+            assert len({c["fid"] for c in catalog["cases"]}) == len(catalog["cases"]), catalog
+        assert all(c["line"] >= 1 and (h.output / c["unit"]).is_file() for c in cases)
+        if expected_paths is not None:
+            assert data["paths"] == expected_paths, data
+        oracle = rust(argv, name)
+        assert oracle.returncode == 0 and oracle.stderr == b"", (name, oracle)
+        # Observational oracle extraction ONLY, for quiet fixed fixtures. This is
+        # not a native reporter protocol and is never used by shipped Ultra code.
+        observed = [m.group(1) for line in oracle.stdout.decode().splitlines()
+                    if (m := re.fullmatch(r"PASS (.*) \([0-9.]+ms\)", line))]
+        assert observed == expected, (name, observed, expected, oracle.stdout)
+        observations.append({"case": name, "kind": "selection-metadata", "labels": labels,
+                             "native_test_execution_claimed": False})
+        return data
+
+    selection("default-order", [a], ["alpha_one", "beta", "alpha_two"], [a])
+    selection("literal-substring", [a, "--filter", "alpha_"], ["alpha_one", "alpha_two"])
+    selection("short-filter", ["-f", "beta", a], ["beta"])
+    selection("empty-filter", [a, "--filter="], ["alpha_one", "beta", "alpha_two"])
+    selection("flag-token-is-filter-value", [a, "--filter", "--aot"], [])
+    selection("help-token-is-filter-value", [a, "-f", "--help"], [])
+    selection("last-filter-wins", [a, "-f", "beta", "--filter=alpha_two"], ["alpha_two"])
+    selection("repeated-prefix-rust-trim", [a, "--filter=--filter=alpha_one"], ["alpha_one"])
+    selection("filter-is-not-glob", [a, "--filter=*"], [])
+    selection("filter-is-not-regex", [a, "--filter=^alpha"], [])
+    selection("unicode-filter-no-match", [a, "--filter=雪"], [])
+    selection("empty-file", [empty], [], [empty])
+    selection("multipath-order-duplicates", [b, a, b], [f"{b}::gamma", f"{a}::alpha_one", f"{a}::beta", f"{a}::alpha_two", f"{b}::gamma"], [b, a, b])
+    relative_a, relative_b = "./files/space name 雪.ultra", "./files/other.ultra"
+    selection("relative-labels-preserved", [relative_a, relative_b],
+              [f"{relative_a}::alpha_one", f"{relative_a}::beta", f"{relative_a}::alpha_two", f"{relative_b}::gamma"],
+              [relative_a, relative_b])
+    explicit = native("parse", [a, "--aot"], "explicit-native-backend")
+    assert explicit["backend"] == 2
+    selection("explicit-aot-oracle-selection", [a, "--aot", "-f", "beta"], ["beta"])
+
+    dep = put("imports/dependency.ultra", "io helper ()\n  return 1\nend\ntest dependency_only\n  assert 0\nend\ntest root_only\n  assert 0\nend\n")
+    entry = put("imports/entry.ultra", "# blank and comment lines affect header spans\n\nuse ./dependency\n" + test_source("root_only"))
+    data = selection("relative-import-tests-excluded", [entry], ["root_only"])
+    assert data["catalogs"][0]["cases"][0]["unit"] == entry, data
+    # B was a dependency of A, but an explicit B invocation gets a FRESH root.
+    # B's assertions deliberately fail. Native metadata success is NOT a native
+    # runtime pass; the separate Rust oracle observes actual failing selections.
+    data = native("catalog", [entry, dep], "explicit-dependency-own-root")
+    assert [[c["name"] for c in cat["cases"]] for cat in data["catalogs"]] == [["root_only"], ["dependency_only", "root_only"]], data
+    data = native("catalog", [dep, entry], "explicit-dependency-own-root-reversed")
+    assert [[c["name"] for c in cat["cases"]] for cat in data["catalogs"]] == [["dependency_only", "root_only"], ["root_only"]], data
+    for index, argv in enumerate(([entry, dep], [dep, entry])):
+        oracle = rust(argv, f"explicit-root-oracle-{index}")
+        assert oracle.returncode == 1, oracle
+        expected = ([f"{entry}::root_only"] if index == 0 else []) + [f"{dep}::dependency_only", f"{dep}::root_only"] + ([f"{entry}::root_only"] if index == 1 else [])
+        observed = [m.group(1) for line in oracle.stdout.decode().splitlines()
+                    if (m := re.fullmatch(r"(?:PASS|FAIL) (.*) \([0-9.]+ms\)(?:: .*)?", line))]
+        assert observed == expected, (observed, expected, oracle.stdout)
+    observations.append({"case": "explicit-root-not-demoted-both-orders", "kind": "provenance", "native_test_execution_claimed": False})
+    for mode in ("gap", "overlap"):
+        data = native(mode, [entry], "provenance-" + mode, 1)
+        assert data["catalogs"][0]["cases"] == [] and data["catalogs"][0]["error"] == "invalid test source provenance", data
+        observations.append({"case": "provenance-" + mode, "kind": "metadata-fault-injection", "status": 1})
+
+    bare_root = h.output / "bare"
+    bare_root.mkdir()
+    put("bare/sample.ultra", "io api ()\n  return 1\nend\ntest imported_should_not_run\n  assert 0\nend\n")
+    bare_entry = put("bare-entry.ultra", "use sample\n" + test_source("bare_root_test"))
+    data = native("catalog", [bare_entry], "bare-library-test-exclusion", library_path=f"{bare_root}:{roots}")
+    assert [c["name"] for c in data["catalogs"][0]["cases"]] == ["bare_root_test"], data
+    oracle = rust([bare_entry], "bare-library-test-exclusion", f"{bare_root}:{roots}")
+    assert oracle.returncode == 0 and b"PASS bare_root_test (" in oracle.stdout, oracle
+    bare_file = str(bare_root / "sample.ultra")
+    direct = native("catalog", [bare_file], "same-library-as-explicit-root")
+    assert [c["name"] for c in direct["catalogs"][0]["cases"]] == ["imported_should_not_run"], direct
+    oracle = rust([bare_file], "same-library-as-explicit-root")
+    assert oracle.returncode == 1 and b"FAIL imported_should_not_run (" in oracle.stdout, oracle
+    selection("stdlib-test-exclusion", [put("math-entry.ultra", "use std/math\n" + test_source("math_root_test"))], ["math_root_test"])
+    observations.append({"case": "bare-library-test-exclusion", "kind": "provenance", "native_test_execution_claimed": False})
+
+    # Recursive discovery skips hidden entries, sorts EACH directory, preserves
+    # argument order/duplicates, and does not merge test modules into one graph.
+    x = put("tree/z.ultra", test_source("z_test"))
+    y = put("tree/sub/a.ultra", test_source("a_test"))
+    put("tree/.hidden.ultra", test_source("hidden"))
+    put("tree/.hidden_dir/ignored.ultra", test_source("hidden_dir"))
+    put("tree/not-ultra.txt", "not source")
+    tree = str(h.output / "tree")
+    selection("recursive-target-expansion", [tree], [f"{y}::a_test", f"{x}::z_test"], [y, x])
+    # Directory modules have main.ultra: include immediate hidden *.ultra files,
+    # preserve Rust byte order (not the producer's schema-first order).
+    hidden = put("module/.hidden.ultra", "test module_hidden\n  assert_eq 1 1\nend\n")
+    main_file = put("module/main.ultra", test_source("module_main"))
+    schema = put("module/schema.ultra", "test module_schema\n  assert_eq 1 1\nend\n")
+    put("module/sub/ignored.ultra", test_source("module_nested_ignored"))
+    selection("directory-module-order", [str(h.output / "module")], ["module_hidden", "module_main", "module_schema"])
+    # If main imports a sibling before enumeration reaches it, that sibling is a
+    # dependency in this directory's shared graph and its tests remain excluded.
+    imported = put("module-graph/z.ultra", "io sibling ()\n  return 0\nend\ntest sibling_not_root\n  assert 0\nend\n")
+    put("module-graph/main.ultra", "use ./z\n" + test_source("directory_root"))
+    selection("directory-module-first-load-role", [str(h.output / "module-graph")], ["directory_root"])
+
+    duplicate = put("duplicate.ultra", test_source("duplicate", "duplicate"))
+    data = native("catalog", [duplicate, "--filter=no-match"], "duplicates-before-filter", 1)
+    assert data["catalogs"][0]["cases"] == [] and "duplicate test" in data["catalogs"][0]["error"], data
+    assert rust([duplicate, "--filter=no-match"], "duplicates-before-filter").returncode == 1
+    observations.append({"case": "duplicates-before-filter", "kind": "catalog-error", "status": 1})
+
+    bounded = h.output / "depth"
+    leaf = bounded
+    for _ in range(32):
+        leaf /= "d"
+    leaf.mkdir(parents=True)
+    deep_file = put(str(leaf.relative_to(h.output) / "leaf.ultra"), test_source("deep_test"))
+    data = native("discover", [str(bounded)], "depth-32-accepted")
+    assert data["paths"] == [deep_file], data
+    put(str(leaf.relative_to(h.output) / "d/too-deep.ultra"), test_source("too_deep"))
+    data = native("discover", [a, str(bounded)], "depth-33-fails-clears-prefix", 1)
+    assert data["paths"] == [] and "depth > 32" in data["discovery_error"], data
+    observations.append({"case": "depth-32-accepted-33-fails-closed", "kind": "bounded-discovery", "status": 1})
+    blocked = h.output / "blocked/sub"
+    blocked.mkdir(parents=True)
+    put("blocked/sub/test.ultra", test_source("blocked"))
+    blocked.chmod(0)
+    try:
+        try:
+            list(blocked.iterdir())
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("nested unreadable directory calibration did not fail")
+        data = native("discover", [a, str(blocked.parent)], "nested-read-error-propagates", 1)
+        assert data["paths"] == [] and data["discovery_status"] == 1, data
+    finally:
+        blocked.chmod(0o755)
+    observations.append({"case": "calibrated-nested-read-error", "kind": "discovery-error", "status": 1})
+    stat_dir = h.output / "stat-error"
+    stat_dir.mkdir()
+    (stat_dir / "dangling.ultra").symlink_to(stat_dir / "absent")
+    data = native("discover", [a, str(stat_dir)], "nested-stat-error-propagates", 1)
+    assert data["paths"] == [], data
+    observations.append({"case": "nested-stat-error", "kind": "fail-closed-not-filesystem-parity", "status": 1})
+    assert h.source_digest() == h.provenance["sources_sha256"], "sources changed during proof"
+    result = {"passed": True, "compiler_stage": stage, "cases": observations,
+              "native_test_execution_claimed": False, "native_reporter_protocol_claimed": False,
+              "model_checking_parity_claimed": False, "arbitrary_filesystem_parity_claimed": False,
+              "production_cutover_allowed": False}
+    (h.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

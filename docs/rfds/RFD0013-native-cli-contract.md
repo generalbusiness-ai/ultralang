@@ -340,8 +340,9 @@ boundary, preserving the fresh-only policy: O_CREAT|O_EXCL|O_CLOEXEC, initial
 permissions no broader than `0600`, checked writes, FD-bound fchmod to `0755` and checked
 close. A successful preflight is not authority to replace anything. Status -2
 retains the existing-destination diagnostic, -1 identifies invalid/pre-create
-failure, -3 explicitly warns that a partial artifact may remain, and -4 is
-unsupported before effects. No failure path blindly unlinks or retries a destination.
+failure, -3 warns that an empty, partial, or complete executable may remain
+(including a complete requested-mode artifact on close failure), and -4 is
+unsupported before effects. No writer-error path blindly unlinks or retries a destination.
 The separate existing `ultrac` writer is not silently redefined by this consumer.
 
 `fixtures/test_artifact_write.py` exercises real byte/mode behavior, six existing
@@ -357,6 +358,68 @@ by another actor. There is no durability/atomic-replacement guarantee. Productio
 promotion still requires a runtime-owned private workspace/temporary artifact
 lifecycle, collision policy, anchored ownership, and signal cleanup tests.
 Do not disguise that missing primitive with an application-specific workaround.
+
+### Staged native test frontend (not a runnable test command)
+
+`lib/cli/test_cmd.ultra` parses test options, expands ordinary source targets and
+constructs filtered **metadata catalogs** through the existing compiler parser.
+It is deliberately absent from both production CLI dispatch and the compiler
+producer import graph. No test execution, checker parity, fresh-state runtime,
+TempArtifact lifecycle, or native reporter protocol is implied by a catalog.
+The planned default is compiled native, not an alias for the Rust JIT; `--aot`
+is recorded as explicit native selection. The production `test` matrix row
+remains non-parity until its execution/reporting/checking gates are met.
+
+The boundary preserves inspected Rust behavior: raw path order and duplicates,
+last filter wins, empty filter selects all, literal substring (not glob/regex),
+`-f`/`--filter`/`--filter=`, help short-circuit, and usage status2. Repeated
+`--filter=` prefixes retain Rust's inspected `trim_start_matches` behavior.
+A directory without `main.ultra` recursively expands in per-directory byte order
+while skipping hidden entries; a directory with `main.ultra` is one module of
+immediate `.ultra` files, including hidden files. Directory-module loading is
+byte ordered, not the existing compiler loader's schema-first convenience order;
+that producer/build behavior is unchanged.
+
+Every explicit expanded target gets a **fresh loader/compiler state**. Within a
+directory module, files share its graph as Rust does. Thus if A imports explicit
+B, A excludes B's tests but B's separate invocation still includes its own tests;
+inside one directory module a sibling first loaded as a dependency remains one.
+No global input-path deduplication or cross-target test-state reuse is introduced.
+
+`LoaderUnit` retains first-read `load_role` (`0=Target`, `1=Dependency`), independent
+of resolution kind and checker projection. Actual merged append boundaries are
+one-based **half-open** line intervals `[merged_line_start, merged_line_end)`.
+Both fields are -1 until emission starts; the start is filled immediately before
+this unit's post-dependency append and the end after it completes. A failed
+in-progress append can have a valid start but end -1. Empty emission can have
+`start == end`. Bounds count actual emitted LF bytes, including blank/directive
+and rewritten lines, not raw source or projected text. The first-read unit list
+remains preorder while completed spans describe postorder emission. Alias/dedup
+revisits never change role or spans.
+
+The existing `__u_compile_raw` returns `__UComp.fn_hdr_line` (not exposed by public
+`UltraEnv`), so catalogs retain that existing compiler state and loader, without
+an IR/backend change or second language parser. Every test header, including a
+dependency test, must map to exactly one actual unit; gaps/overlaps fail closed
+and clear partial selections. Only Target-role tests enter the catalog. Duplicate
+target test names fail before filtering; dependency test names do not shadow root
+names. **Role permits excluding test declarations only: it is never authority to
+omit model checking, classify trusted core, or execute unchecked code.**
+
+The shared recursive collector now fails at depth >32 and propagates nested
+read/stat failures; callers must discard partial discovery on failure. This
+explicit 32-level bound is not Rust's unlimited traversal behavior. The weak
+`path_stat` and line-delimited `dir_list` interfaces cannot prove full file-kind,
+symlink/FIFO, arbitrary-byte/newline-name or race parity; richer checked discovery
+remains a cutover gate. Catalog compilation likewise does not replace missing
+full parser/checker diagnostics or validate all unsupported language forms.
+
+`fixtures/test_test_frontend.py` tests these metadata/selection boundaries on
+source-built final compiler S2 and S3 with a separately pinned Rust observation
+oracle. Rust's human PASS text is observed only in that validation harness for
+quiet fixtures, **never parsed by native code as a reporter protocol**. Native
+selection metadata is not relabeled as native test execution evidence. Existing
+native test emitters that print PASS/summary are not reused as structured IPC.
 
 ### Compatibility decisions required before production cutover
 

@@ -53,7 +53,17 @@ def main():
             assert direct.returncode == 0 and direct.stderr == b"", direct
             assert unit["digest"] == direct.stdout.decode(), unit
             assert unit["kind"] in (0, 1) and unit["projection"] in (0, 1), unit
-            assert set(unit) == {"path", "digest", "kind", "root", "projection"}, unit
+            assert set(unit) == {"path", "digest", "kind", "root", "projection", "role", "line_start", "line_end"}, unit
+            assert unit["role"] in (0, 1), unit
+        if status == 0:
+            # First-read order differs from postorder emission; spans partition
+            # actual emitted LF lines, not raw file lines or projected text.
+            cursor = 1
+            for unit in sorted(units, key=lambda u: (u["line_start"], u["line_end"])):
+                assert unit["line_start"] == cursor, (unit, cursor)
+                assert unit["line_end"] >= cursor, unit
+                cursor = unit["line_end"]
+            assert cursor == 1 + data["merged"].count("\n"), data
         cases.append({"case": name, "units": len(units), "status": status})
         return data
 
@@ -65,6 +75,7 @@ def main():
     data = load(entry, "diamond-first-read-order")
     assert [u["path"] for u in data["units"]] == [str(p) for p in (entry, left, shared, right)], data
     assert data["units"][0]["root"] == ""
+    assert [u["role"] for u in data["units"]] == [0, 1, 1, 1], data
     assert all(u["kind"] == 0 and u["projection"] == 0 for u in data["units"])
     assert all(u["root"] == str(diamond) for u in data["units"][1:])
     assert data["merged"] == data["project"]
