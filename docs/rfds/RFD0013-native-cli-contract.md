@@ -1,7 +1,7 @@
 # RFD0013 - Native User CLI Contract and Cutover Gates
 
 - Feature Name: `native-cli-contract`
-- Status: Proposed (experimental macOS ARM64 slice authorized; production cutover not authorized)
+- Status: Proposed (macOS ARM64 native routes and shared Linux ABI dispatch authorized; complete portable runtime/production cutover not authorized)
 - Author: `native-cli`
 - Start Date: `2026-12-20`
 - Updated: `2026-12-21`
@@ -748,7 +748,7 @@ backends: `macos-arm64`, `macos-x86_64`, `macos-universal`, `linux-arm64`,
 `linux-x86_64`, `linux-riscv64`, `windows-x86_64`, `windows-arm64`, `wasm`, `wasi`.
 `ultra build [--native] --target <name|all> SOURCE [-o PATH]` is native-only;
 `--native` is an accepted explicit spelling, not a C/Rust fallback selector.
-The default remains macOS ARM64. `all` interprets output as a prefix, using the
+The default follows the running image ABI (see host dispatch below). `all` interprets output as a prefix, using the
 existing ultrac suffix convention. Every artifact is exclusively created 0755,
 including WASM containers. All destinations are preflighted and all images emitted
 before the first creation. Existing output/source aliases remain rejected. Later
@@ -806,6 +806,65 @@ unchanged. Timings are functional clock evidence, not published performance clai
 The full clean gate separately requires producer S2==S3==capsule, CLI C1==S2==S3,
 and the 435 native host-subject corpus on each stage. It never substitutes host
 shell/tool-permitted subjects for confined producer evidence.
+
+## Shared host-ABI dispatch (2026-12-21 snapshot)
+
+Run, per-case test emission, benchmark emission/platform records, and build without
+`--target` share `lib/cli/host.ultra`. Supported execution ABIs are macOS ARM64,
+Linux ARM64 and Linux x86-64 (target IDs0/3/4 from `compiler/targets`). Explicit
+cross-target build choices remain independent of the current host. An unknown ABI
+returns an explicit unsupported error; there is no macOS default assumption.
+Default process workspace parent is `/private/tmp` on macOS, `/tmp` on Linux;
+an explicitly supplied nonempty `TMPDIR` retains the existing cooperative contract.
+
+### Why image ABI metadata rather than guessed host files
+
+The old ultrac detector tries `/proc/self/exe`, then environment `_`, then shells
+out to `uname` or assumes macOS ARM64. Neither `_` nor shell execution is available
+under the confined `env -i PATH=''` proof. macOS system executables may be universal,
+and Apple Silicon systems can even ship an x86-64 `Kernels/kernel` alongside ARM
+kernels. Reading unrelated system-file headers would not establish the current
+process ABI. Physical hardware and the ABI used by an emulated process can also
+differ. Those guesses are rejected, not relabeled pure host detection.
+
+The native-only I/O expression `native_image_target` lowers to private IR opcode61
+(`dst`, no inputs). Complete native image emitters materialize their OWN output ABI
+as an immediate:0 for macOS ARM64,3 for Linux ARM64,4 for Linux x86-64. This is never
+the compiler/producer host. Other image formats, standalone ARM64 code, VM and C99
+explicitly yield-1; no unsupported backend silently supplies zero. Locals and
+defined functions retain identifier precedence, so this adds no reserved prefix.
+Pure `fn` use is rejected. Def/use, version invalidation and relevant backend
+allocation/stackification passes explicitly cover opcode61; it is not folded into
+a producer-host constant in shared IR reused by a cross-target matrix.
+
+This is functional image-dispatch metadata, NOT source identity, capability
+provenance, host-machine authentication or security authority. No new runtime BID,
+registry allocation, runtime112..116 change, Rust code, C runtime edit, environment
+probe, process launch or shell fallback is introduced. ARM64/x86 emitter metadata
+fields are initialized explicitly in Windows/macOS wrappers to unsupported, rather
+than leaking a reused Linux/macOS backend setting into the wrong format.
+
+### Execution evidence and the parallel runtime boundary
+
+`fixtures/host_dispatch.py` extends the EXISTING native-routes suite, preserving
+the30-suite gate. Confined native subjects verify macOS selection, VM unsupported,
+local/function identifier precedence and pure-function rejection. Actual current
+CLI bytes cross-compile themselves and a probe to both Linux ELF machine types.
+With `--linux-probe-image <cached-image>` the driver executes those images inside
+an immutable-ID Docker image in a separately recorded HOST tier with empty subject
+PATH/environment, network disabled and no producer/compiler/tool fallback. Possible
+CPU emulation is recorded; this is not Linux confined-bootstrap/fixed-point proof.
+
+The Linux probe executes the ACTUAL shared run emitter and `native_test_emit_case`,
+dumps their ELF images as test data, and the host driver executes those images
+(status0 for ordinary main,17 for the selected test). The CLI's real benchmark0
+must match both the selected platform and emitted-image BLAKE3. Default builds must
+select the corresponding ELF machine when the platform writer is implemented.
+The tests also record actual run/test/benchmark1 runtime readiness. Unsupported
+112..116 remains explicit and sets `full_process_runtime_verified:false`; it is
+NEVER counted as full portable runtime acceptance. Linux runtime implementations
+are owned by the parallel runtime track, not this host-dispatch patch. Combining
+both patches and proving full Linux lifecycle behavior remains a cutover gate.
 
 ## Drawbacks
 

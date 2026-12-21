@@ -62,6 +62,16 @@ def verify_parity_audit(repo):
     root_dispatch = native.split("io native_cli_main", 1)[1]
     native_commands = set(re.findall(r'native_cli_arg_is 0 "([a-z-]+)"', root_dispatch)) - {"--help", "-h"}
     assert native_commands == {row["name"] for row in audit["commands"] if row["wired"]} | set(audit["native_only_commands"])
+    host = (repo / "lib/cli/host.ultra").read_text()
+    test_run = (repo / "lib/cli/test_run.ultra").read_text()
+    bench = (repo / "lib/cli/bench.ultra").read_text()
+    assert "target = native_image_target" in host
+    assert "native_host_emit u target" in native and "native_host_emit u target" in test_run
+    assert "cmd.target = native_host_build_target cmd.target" in native
+    assert "ultra_emit_native_arm64_os u 0" not in native + test_run
+    assert "macos-arm64" not in bench and "native_target_name target" in bench
+    for forbidden in ("proc_exec", "file_read", "path_stat", "env_get"):
+        assert forbidden not in host, ("host metadata must not guess filesystem/env or spawn", forbidden)
     native_parse = native.split("io native_cli_parse (", 1)[1].split("\nio ", 1)[0]
     native_flags = set(re.findall(r'native_cli_arg_is i "([a-z-]+)"', native_parse))
     native_frontend = (repo / "lib/cli/test_cmd.ultra").read_text()

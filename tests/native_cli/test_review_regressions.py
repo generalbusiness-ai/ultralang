@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--seed", required=True)
     parser.add_argument("--rust-reference", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--linux-probe-image", help="separate HOST Docker subject evidence for both Linux image ABIs")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
     harness = NativeHarness(args.seed, args.output_dir, repo)
@@ -79,7 +80,7 @@ def main():
     frontend_source = str(repo / "lib/cli/test_cmd.ultra")
     assert frontend_source not in [u["path"] for u in producer_graph["units"]], "S0 producer must exclude staged test frontend"
     assert frontend_source in [u["path"] for u in consumer_graph["units"]], "public test must consume the reviewed frontend"
-    for name in ("process.ultra", "test_run.ultra"):
+    for name in ("process.ultra", "test_run.ultra", "host.ultra"):
         source = str(repo / "lib/cli" / name)
         assert source not in [u["path"] for u in producer_graph["units"]], "S0 producer must exclude literal TempArtifact consumers"
         assert source in [u["path"] for u in consumer_graph["units"]], "CLI must use the real lifecycle/reporter library"
@@ -119,10 +120,11 @@ def main():
                                       "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
         assert process["candidate_sha256"] == expected_sha and process["candidate_stage"] == stage
         assert process_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
+        linux_extra = ["--linux-probe-image", args.linux_probe_image] if args.linux_probe_image else []
         routes, routes_proof = run(Path("fixtures/test_native_routes.py"), "native-routes-" + stage,
                                    ["--candidate", candidate, "--candidate-stage", stage,
                                     "--compiler", loader_proof["artifacts"]["compiler_" + stage[-2:]]["path"],
-                                    "--compiler-stage", stage])
+                                    "--compiler-stage", stage, *linux_extra])
         assert routes["candidate_sha256"] == expected_sha and routes["candidate_stage"] == stage
         assert len(routes["targets"]) == 10 and not routes["foreign_target_execution_claimed"]
         assert routes_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
@@ -168,7 +170,8 @@ def main():
                "compiler_pulled_source_capsule_sha256": loader["pulled_source_capsule_sha256"],
                "historical_seed_product_equality_required": False, "arbitrary_convergence_loop_used": False,
                "execution_tiers": {"producer_and_native_consumers": "confined: PATH empty, shell/compiler/linker execution denied",
-                                   "host_test_subjects": "separately recorded host-commands.jsonl; host shell/tools allowed; NOT bootstrap proof"},
+                                   "host_test_subjects": "separately recorded host-commands.jsonl; host shell/tools allowed; NOT bootstrap proof",
+                                   "Linux_host_dispatch": "optional separately recorded Docker/native subjects; possible CPU emulation; NOT producer/fixed-point evidence"},
                "production_cutover_allowed": False}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({k: v for k, v in summary.items() if k != "suites"}))

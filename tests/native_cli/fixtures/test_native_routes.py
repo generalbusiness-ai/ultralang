@@ -14,6 +14,7 @@ import shutil
 import struct
 
 from native_harness import NativeHarness, sha256
+from host_dispatch import verify_host_dispatch
 
 TARGETS = ("macos-arm64", "macos-x86_64", "macos-universal", "linux-arm64",
            "linux-x86_64", "linux-riscv64", "windows-x86_64", "windows-arm64", "wasm", "wasi")
@@ -23,6 +24,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("seed", "output-dir", "candidate", "candidate-stage", "compiler", "compiler-stage"):
         parser.add_argument("--" + flag, required=True)
+    parser.add_argument("--linux-probe-image", help="separate Docker HOST dispatch subjects, never bootstrap proof")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[3]
     h = NativeHarness(args.seed, args.output_dir, repo)
@@ -204,6 +206,7 @@ def main():
         run(argv, "live-usage-" + "-".join(map(str, argv[1:])), 2)
     corrupt.write_bytes(b"ULIVgarbage")
     run(["live", "inspect", corrupt], "live-reject-invalid-checkpoint", 1)
+    host_dispatch = verify_host_dispatch(h, candidate, compiler, args.linux_probe_image)
     # Last fault intentionally retains diagnostic residue; no pathname cleanup retry.
     result = run(["run", "--bench", "2", quiet], "bench-denied-execution-close-only", 1, allow_run_executables=False)
     record = json.loads(result.stdout.splitlines()[-1])
@@ -215,6 +218,7 @@ def main():
               "targets": {target: {"binary_sha256": hashlib.sha256(data).hexdigest(),
                                     "native_emitter_bytes_equal": True, "UPUL_roundtrip": True} for target, data in outputs.items()},
               "foreign_target_execution_claimed": False, "performance_comparison_claimed": False,
+              "host_dispatch": host_dispatch,
               "checkpoint_is_PID_socket_live_service": False, "checkpoint_crash_atomic_or_durable": False,
               "intentional_denied_exec_residue": [str(p) for p in h.temp_parent.iterdir()],
               "observations": observations, "production_cutover_allowed": False}
