@@ -823,6 +823,64 @@ class BootstrapContracts(unittest.TestCase):
         self.assertEqual(assess_cutover_cases(True, cases, ["mismatched proof"])["full_cutover"], "FAIL")
         self.assertEqual(set(CUTOVER_REQUIRED_VERBS), CUTOVER_CASES)
 
+    def test_cutover_rejects_producer_drift_even_when_s1_records_the_new_live_hash(self):
+        for mode in ("changed-bytes", "changed-to-final-consumer-bytes"):
+            with self.subTest(mode=mode):
+                context, bundle, expected, work = unit_cutover_protocol_fixture(self.root / mode)
+                producer = Path(context["producer"]["path"])
+                pinned = context["producer"]["sha256"]
+                replacement = b"UNIT drift after fresh producer was pinned"
+                if mode == "changed-to-final-consumer-bytes":
+                    replacement = Path(bundle["artifacts"][0]["stages"]["S3"]["path"]).read_bytes()
+                producer.write_bytes(replacement)
+                actual = boot.digest(producer)
+                self.assertNotEqual(actual, pinned)
+                for artifact in bundle["artifacts"]:
+                    artifact["stages"]["S1"]["produced_by"]["executable_sha256"] = actual
+                with self.assertRaisesRegex(RuntimeError, "pinned producer bytes changed"):
+                    validate_cutover_bundle(bundle, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+                self.assertEqual(context["producer"]["sha256"], pinned)
+
+    def test_cutover_rejects_consumer_alias_of_matching_pinned_producer(self):
+        context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
+        producer = Path(context["producer"]["path"])
+        producer.write_bytes(Path(bundle["artifacts"][0]["stages"]["S3"]["path"]).read_bytes())
+        context["producer"]["sha256"] = boot.digest(producer)
+        for artifact in bundle["artifacts"]:
+            artifact["stages"]["S1"]["produced_by"]["executable_sha256"] = context["producer"]["sha256"]
+        with self.assertRaisesRegex(RuntimeError, "producer/ultrac alias"):
+            validate_cutover_bundle(bundle, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+
+    def test_cutover_rejects_producer_path_and_hardlink_as_consumer_stage(self):
+        for mode in ("same-path", "hard-link"):
+            with self.subTest(mode=mode):
+                context, bundle, expected, work = unit_cutover_protocol_fixture(self.root / mode)
+                producer = work / "UNIT-pinned-producer"
+                producer.write_bytes(Path(context["producer"]["path"]).read_bytes())
+                context["producer"]["path"] = str(producer)
+                for artifact in bundle["artifacts"]:
+                    command = artifact["stages"]["S1"]["produced_by"]
+                    command["argv"][0] = command["environment"]["_"] = str(producer)
+                alias = producer
+                if mode == "hard-link":
+                    alias = work / "UNIT-hardlink-alias"
+                    os.link(producer, alias)
+                stage = bundle["artifacts"][0]["stages"]["S1"]
+                stage.update(path=str(alias), sha256=context["producer"]["sha256"])
+                stage["produced_by"]["argv"][-1] = str(alias)
+                with self.assertRaisesRegex(RuntimeError, "aliases pinned producer file"):
+                    validate_cutover_bundle(bundle, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+
+    def test_cutover_rechecks_producer_pin_before_final_ready_even_after_all_cases_validate(self):
+        context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
+        cases = validate_cutover_bundle(bundle, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+        self.assertTrue(finalize_cutover_proof(context, True, cases, [], [])["ready"])  # UNIT predicate only.
+        Path(context["producer"]["path"]).write_bytes(b"UNIT late drift after successful bundle validation")
+        result = finalize_cutover_proof(context, True, cases, [], [])
+        self.assertEqual(result["full_cutover"], "FAIL")
+        self.assertFalse(result["ready"])
+        self.assertIn("pinned producer bytes changed", result["proof_failures"][0])
+
     def test_cutover_rejects_stale_source_stage_and_s1_security_commands(self):
         context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
         for mutate in (lambda b: b.update(source_revision="0" * 40),
@@ -1337,9 +1395,23 @@ def native_stage_arguments(argv: list[str], *, producer_entry: bool = False) -> 
     return inputs[0], tuple(semantic)
 
 
+def pinned_cutover_producer(context: dict) -> tuple[Path, str]:
+    """The fresh report pins the producer; replay may never silently repin live bytes."""
+    producer = context.get("producer")
+    proof_require(isinstance(producer, dict), "missing pinned producer")
+    value, sha256 = producer.get("path"), producer.get("sha256")
+    proof_require(isinstance(value, str) and isinstance(sha256, str) and
+                  re.fullmatch(r"[0-9a-f]{64}", sha256) is not None, "invalid pinned producer identity")
+    path = Path(value)
+    proof_require(path.is_absolute() and not path.is_symlink() and path.is_file(), "pinned producer is absent/not a regular file")
+    proof_require(boot.digest(path) == sha256, "pinned producer bytes changed")
+    return path.resolve(), sha256
+
+
 def validate_cutover_bundle(bundle: dict, context: dict, work: Path, expectations: dict,
                             allowed_cases: frozenset[str], *, _unit_protocol: bool = False) -> dict[str, dict]:
     """Validate newly replayed, reviewed-harness output; never accept an all-tests flag."""
+    producer, producer_sha256 = pinned_cutover_producer(context)
     proof_require(isinstance(bundle, dict) and type(bundle.get("schema_version")) is int and bundle["schema_version"] == 1, "schema")
     proof_require(not bundle.get("unit_fixture_only") or _unit_protocol, "unit protocol fixture cannot qualify as production readiness")
     for key in ("nonce", "source_revision", "source_tree_sha256", "harness_source_sha256", "observations_sha256"):
@@ -1362,14 +1434,14 @@ def validate_cutover_bundle(bundle: dict, context: dict, work: Path, expectation
                       "unsupported native artifact target")
         stages = artifact.get("stages")
         proof_require(isinstance(stages, dict) and set(stages) == {"S1", "S2", "S3"}, "native S1/S2/S3 records required")
-        producer = Path(context["producer"]["path"]).resolve()
-        previous = producer
+        previous, previous_sha256 = producer, producer_sha256
         paths = []
         current_options = None
         for stage_id in ("S1", "S2", "S3"):
             stage = stages[stage_id]
             proof_require(isinstance(stage, dict), "stage record")
             path = proof_path(stage.get("path"), work)
+            proof_require(path != producer and not path.samefile(producer), "consumer stage aliases pinned producer file")
             proof_require(path not in paths, "stage files must be distinct")
             proof_require(stage.get("source_revision") == context["source_revision"] and
                           stage.get("source_tree_sha256") == context["source_tree_sha256"], "stage source mismatch")
@@ -1379,7 +1451,7 @@ def validate_cutover_bundle(bundle: dict, context: dict, work: Path, expectation
             proof_require(command.get("role") == "native-build", "Rust/fixture/oracle cannot qualify as native producer")
             proof_require(command["environment"] == {"PATH": "", "_": argv[0]},
                           "native source build inherited undeclared environment/library/toolchain state")
-            proof_require(command["executable_sha256"] == boot.digest(previous), "stage executable bytes differ from previous compiler")
+            proof_require(command["executable_sha256"] == previous_sha256, "stage executable bytes differ from pinned previous compiler")
             proof_require(command["returncode"] == 0 and Path(argv[0]).resolve() == previous and
                           len(argv) > 1 and (stage_id == "S1" or argv[1] == "build"),
                           "stage did not use required source-built previous compiler")
@@ -1401,10 +1473,10 @@ def validate_cutover_bundle(bundle: dict, context: dict, work: Path, expectation
             proof_require((output_arg if output_arg.is_absolute() else cwd / output_arg).resolve() == path,
                           "stage output does not match produced file")
             paths.append(path)
-            previous = path
+            previous, previous_sha256 = path, stage["sha256"]
         final_sha = boot.digest(paths[2])
         proof_require(final_sha == boot.digest(paths[1]), "native current S2 != S3")
-        proof_require(final_sha != context["producer"]["sha256"], "native ultra artifact is a producer/ultrac alias")
+        proof_require(final_sha != producer_sha256, "native ultra artifact is a producer/ultrac alias")
         target_formats.parse_target(paths[2].read_bytes(), expected)
         bound[identity] = {"path": paths[2], "sha256": final_sha, "target": target}
     cases = bundle.get("cases")
@@ -1476,6 +1548,17 @@ def assess_cutover_cases(producer_ok: bool | None, cases: dict, failures: list[s
     state = "FAIL" if failures or producer_ok is False else "READY" if ready else "BLOCKED"
     return {"candidate_pipeline": "NOT_RUN" if producer_ok is None else producer_state, "full_cutover": state,
             "ready": ready, "gates": rows, "proof_failures": failures, "proof_blockers": blockers}
+
+
+def finalize_cutover_proof(context: dict, producer_ok: bool, cases: dict,
+                           failures: list[str], blockers: list[str]) -> dict:
+    """Even a complete case set cannot become READY after producer trust-root drift."""
+    failures = list(failures)
+    try:
+        pinned_cutover_producer(context)
+    except (RuntimeError, OSError) as error:
+        failures.append(f"producer trust-root recheck failed: {error}")
+    return assess_cutover_cases(producer_ok, cases, failures, blockers)
 
 
 def unit_cutover_protocol_fixture(root: Path):
@@ -1586,7 +1669,8 @@ def run_cutover_matrix(seed: Path, out: Path, harness_paths: list[Path]) -> tupl
                       producer["source"]["dirty"] is False and producer["source_files"] == boot.source_inventory(root),
                       "fresh producer did not prove exact current clean compiler source")
         producer_path = Path(producer["bootstrap"]["stage_roles"]["S3"]["path"]).resolve()
-        proof_require(boot.digest(producer_path) == producer["bootstrap"]["host_s3_sha256"], "fresh producer S3 digest mismatch")
+        producer_sha256 = producer["bootstrap"]["host_s3_sha256"]
+        pinned_cutover_producer({"producer": {"path": str(producer_path), "sha256": producer_sha256}})
     except (RuntimeError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired) as error:
         report = assess_cutover_cases(False, {}, [f"fresh producer proof failed: {error}"])
         report.update(source_binding)
@@ -1595,7 +1679,7 @@ def run_cutover_matrix(seed: Path, out: Path, harness_paths: list[Path]) -> tupl
     context_base = {"schema_version": 1, "nonce": secrets.token_hex(16), "source_root": str(root),
                     "source_revision": git["sha"], "source_tree_sha256": source_sha, "source_files": inventory,
                     "controllers": controllers, "native_entry": str(root / "examples/ultra"),
-                    "producer": {"path": str(producer_path), "sha256": boot.digest(producer_path)},
+                    "producer": {"path": str(producer_path), "sha256": producer_sha256},
                     "required_cases": sorted(CUTOVER_CASES)}
     accepted, failures, blockers, replay_records = {}, [], [], []
     if not (root / "examples/ultra/main.ultra").is_file():
@@ -1645,7 +1729,7 @@ def run_cutover_matrix(seed: Path, out: Path, harness_paths: list[Path]) -> tupl
     if (current_git["sha"] != git["sha"] or current_git["dirty"] or cutover_inventory(root) != inventory or
             cutover_controllers(root) != controllers):
         failures.append("source revision/content changed during executable acceptance replay")
-    report = assess_cutover_cases(producer["success"], accepted, failures, blockers)
+    report = finalize_cutover_proof(context_base, producer["success"], accepted, failures, blockers)
     report.update(source_binding)
     report.update({"producer_report": str(out / "producer/report.json"), "accepted_cases": accepted,
                    "harness_replays": replay_records,
@@ -1655,7 +1739,7 @@ def run_cutover_matrix(seed: Path, out: Path, harness_paths: list[Path]) -> tupl
                    "trust_basis": "reviewed code AND canonical registry/golden observations, never harness self-approval",
                    "scope": "executable source-harness replay, not adversarial attestation of the harness or deployment authorization"})
     (out / "readiness.json").write_text(json.dumps(report, indent=2) + "\n")
-    return report, 0 if report["ready"] else 1 if failures else 2
+    return report, 0 if report["ready"] else 1 if report["full_cutover"] == "FAIL" else 2
 
 
 def integration(seed: Path, out: Path):

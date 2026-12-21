@@ -393,9 +393,14 @@ The fresh producer S3 builds the actual current native entry into consumer S1; c
 S1 builds that same entry into S2; consumer S2 builds it into S3. Initial S1 compilation
 uses canonical `ultrac SOURCE --native ...` argv; subsequent consumer stages use
 `ultra build SOURCE ...`. The producer also supports the `build` verb (used by the
-existing selfhost/release helpers); this consumer-proof protocol selects its valid direct-source form. The entry
-may be its canonical directory or `main.ultra` file. Current S2/S3 use the same source/options and must be byte-identical on the first comparison. This requirement
-is the developer CLI's own source-build contract: ordinary fixture programs and website
+existing selfhost/release helpers); this consumer-proof protocol selects its valid
+direct-source form. The entry may be its canonical directory or `main.ultra` file.
+Current S2/S3 use the same source/options and must be byte-identical on the first
+comparison. The fresh producer report's S3 hash is immutable: check its on-disk bytes
+before bundle validation and final readiness, and bind consumer S1's executable hash
+to that pin, never to a newly accepted live-file hash. Consumer stage paths/inodes
+cannot alias the producer, and final consumer bytes cannot be a producer alias.
+This requirement is the developer CLI's own source-build contract: ordinary fixture programs and website
 bundles are **not** required to self-build, and repeatedly compiling a generic fixture
 cannot stand in for consumer lineage. Canonical source-build argv has one actual native
 entry input, explicit `--lib-dir` for current source libraries and explicit `-o`; source
