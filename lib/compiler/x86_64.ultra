@@ -28,6 +28,10 @@ struct __UX64
   probe_sids: i64
   probe_offs: i64
   probe_argcs: i64
+  fn_addr_disp: i64
+  fn_addr_fid: i64
+  thread_tbl_off: i64
+  hdr_sz: i64
 end
 
 # =============================================================================
@@ -5256,6 +5260,330 @@ io __nx_emit_ret_ex (code:bytes, ret_fix:vec, frameless_zero, is_last)
   end
   return 0
 
+# RFD0018: Emit OS thread runtime helpers (`rid 100..102`: thread_spawn, thread_join, cpu_count) for x86-64.
+# Linux x86-64 uses raw SYS_clone(56), SYS_futex(202), SYS_sched_getaffinity(204), SYS_exit(60), SYS_mmap(9), SYS_munmap(11).
+# Windows x86-64 emits clean unsupported stubs (`spawn->0`, `join->-1`, `cpu_count->1`) without mutating PE IAT.
+io __nx_emit_runtime_threads (nx:__UX64)
+  code:bytes = nx.code
+  rto:vec = nx.rt_offs
+  tt_off = nx.thread_tbl_off
+  hdr_sz = nx.hdr_sz
+
+  if nx.is_windows != 0
+    rto[100] = bytes_len code
+    x64_mov_ri32 code (X64_RAX) 0
+    x64_ret code
+    rto[101] = bytes_len code
+    x64_mov_ri code (X64_RAX) (-1)
+    x64_ret code
+    rto[102] = bytes_len code
+    x64_mov_ri32 code (X64_RAX) 1
+    x64_ret code
+    return 0
+  end
+
+  # --- rid 102: __rt_cpu_count() -> rax = logical CPU count (>= 1) ---
+  rto[102] = bytes_len code
+  x64_sub_ri32 code (X64_RSP) 128
+  x64_mov_ri32 code (X64_RDI) 0
+  x64_mov_ri32 code (X64_RSI) 128
+  x64_mov_rr code (X64_RDX) (X64_RSP)
+  x64_mov_ri32 code (X64_RAX) 204
+  x64_syscall code
+  x64_cmp_ri32 code (X64_RAX) 0
+  j_cbad = x64_jcc_rel32 code (X64_CC_LE) 0
+  x64_mov_ri32 code (X64_R8) 0
+  x64_mov_ri32 code (X64_RCX) 0
+  c_lp = bytes_len code
+  x64_cmp_rr code (X64_RCX) (X64_RAX)
+  j_cdone = x64_jcc_rel32 code (X64_CC_GE) 0
+  x64_mov_rr code (X64_RSI) (X64_RSP)
+  x64_add_rr code (X64_RSI) (X64_RCX)
+  x64_load_u8 code (X64_RDX) (X64_RSI) 0
+  c_blp = bytes_len code
+  x64_test_rr code (X64_RDX) (X64_RDX)
+  j_bdone = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_rr code (X64_R9) (X64_RDX)
+  x64_sub_ri32 code (X64_R9) 1
+  x64_and_rr code (X64_RDX) (X64_R9)
+  x64_add_ri32 code (X64_R8) 1
+  j_bback = x64_jmp_rel32 code 0
+  x64_patch_rel32 code j_bback c_blp
+  x64_patch_rel32 code j_bdone (bytes_len code)
+  x64_add_ri32 code (X64_RCX) 1
+  j_cback = x64_jmp_rel32 code 0
+  x64_patch_rel32 code j_cback c_lp
+  x64_patch_rel32 code j_cdone (bytes_len code)
+  x64_mov_rr code (X64_RAX) (X64_R8)
+  x64_patch_rel32 code j_cbad (bytes_len code)
+  x64_add_ri32 code (X64_RSP) 128
+  x64_cmp_ri32 code (X64_RAX) 1
+  x64_mov_ri32 code (X64_RCX) 1
+  x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
+  x64_ret code
+
+  # --- Helper: Linux SYS_clone worker trampoline ([rsp] = slot_ptr) ---
+  tramp_off = bytes_len code
+  x64_pop_r code (X64_RBP)
+  # mmap 4 MiB thread-local bump slab for worker's r15
+  x64_mov_ri32 code (X64_RDI) 0
+  x64_mov_ri32 code (X64_RSI) 0x400000
+  x64_mov_ri32 code (X64_RDX) 3
+  x64_mov_ri32 code (X64_R10) 0x22
+  x64_mov_ri code (X64_R8) (-1)
+  x64_mov_ri32 code (X64_R9) 0
+  x64_mov_ri32 code (X64_RAX) 9
+  x64_syscall code
+  x64_mov_rr code (X64_R15) (X64_RAX)
+  x64_mov_rr code (X64_RCX) (X64_R15)
+  x64_add_ri32 code (X64_RCX) hdr_sz
+  x64_store_i64 code (X64_R15) 0 (X64_RCX)
+  x64_mov_rr code (X64_RCX) (X64_R15)
+  x64_add_ri32 code (X64_RCX) 0x400000
+  x64_store_i64 code (X64_R15) 8 (X64_RCX)
+  x64_mov_ri32 code (X64_RAX) 0
+  x64_store_i64 code (X64_R15) 16 (X64_RAX)
+  # Copy argc/argv/envp & thread_tbl_ptr from parent_rt ([rbp + 56])
+  x64_load_i64 code (X64_RBX) (X64_RBP) 56
+  x64_load_i64 code (X64_RAX) (X64_RBX) 24
+  x64_store_i64 code (X64_R15) 24 (X64_RAX)
+  x64_load_i64 code (X64_RAX) (X64_RBX) 32
+  x64_store_i64 code (X64_R15) 32 (X64_RAX)
+  x64_load_i64 code (X64_RAX) (X64_RBX) 40
+  x64_store_i64 code (X64_R15) 40 (X64_RAX)
+  x64_load_i64 code (X64_RAX) (X64_RBX) tt_off
+  x64_store_i64 code (X64_R15) tt_off (X64_RAX)
+  x64_store_i64 code (X64_RBP) 48 (X64_R15)
+  # Call compiled Ultra io fn(arg)
+  x64_load_i64 code (X64_RDI) (X64_RBP) 16
+  x64_load_i64 code (X64_RAX) (X64_RBP) 8
+  x64_call_r code (X64_RAX)
+  x64_store_i64 code (X64_RBP) 24 (X64_RAX)
+  x64_mfence code
+  x64_mov_ri32 code (X64_RDI) 0
+  x64_mov_ri32 code (X64_RAX) 60
+  x64_syscall code
+
+  # --- rid 100: __rt_thread_spawn(rdi=fn_addr, rsi=arg) -> rax = tid | 0 ---
+  rto[100] = bytes_len code
+  x64_push_r code (X64_RBP)
+  x64_push_r code (X64_RBX)
+  x64_push_r code (X64_R12)
+  x64_push_r code (X64_R13)
+  x64_push_r code (X64_R14)
+  x64_mov_rr code (X64_R12) (X64_RDI)
+  x64_mov_rr code (X64_R13) (X64_RSI)
+
+  # Load or lazily mmap 64 KiB thread table at [r15 + tt_off]
+  x64_load_i64 code (X64_RBX) (X64_R15) tt_off
+  x64_test_rr code (X64_RBX) (X64_RBX)
+  j_have_tbl = x64_jcc_rel32 code (X64_CC_NE) 0
+  x64_mov_ri32 code (X64_RDI) 0
+  x64_mov_ri32 code (X64_RSI) 65536
+  x64_mov_ri32 code (X64_RDX) 3
+  x64_mov_ri32 code (X64_R10) 0x22
+  x64_mov_ri code (X64_R8) (-1)
+  x64_mov_ri32 code (X64_R9) 0
+  x64_mov_ri32 code (X64_RAX) 9
+  x64_syscall code
+  x64_mov_rr code (X64_RDX) (X64_RAX)
+  x64_mov_rr code (X64_RCX) (X64_R15)
+  x64_add_ri32 code (X64_RCX) tt_off
+  x64_mov_ri32 code (X64_RAX) 0
+  x64_lock_cmpxchg_rcx_rdx code
+  x64_mov_rr code (X64_RBX) (X64_RDX)
+  x64_test_rr code (X64_RAX) (X64_RAX)
+  j_tbl_ok = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_rr code (X64_RBX) (X64_RAX)
+  x64_mov_rr code (X64_RDI) (X64_RDX)
+  x64_mov_ri32 code (X64_RSI) 65536
+  x64_mov_ri32 code (X64_RAX) 11
+  x64_syscall code
+  tbl_rdy = bytes_len code
+  x64_patch_rel32 code j_have_tbl tbl_rdy
+  x64_patch_rel32 code j_tbl_ok tbl_rdy
+
+  # Scan 0..1024 for FREE slot (meta & 3 == 0)
+  x64_mov_ri32 code (X64_R14) 0
+  sp_lp = bytes_len code
+  x64_cmp_ri32 code (X64_R14) 1024
+  j_sp_full = x64_jcc_rel32 code (X64_CC_GE) 0
+  x64_mov_rr code (X64_RBP) (X64_R14)
+  x64_shl_imm code (X64_RBP) 6
+  x64_add_rr code (X64_RBP) (X64_RBX)
+  x64_load_i64 code (X64_RAX) (X64_RBP) 0
+  x64_mov_rr code (X64_RDX) (X64_RAX)
+  x64_and_ri32 code (X64_RDX) 3
+  x64_test_rr code (X64_RDX) (X64_RDX)
+  j_sp_busy = x64_jcc_rel32 code (X64_CC_NE) 0
+  x64_mov_rr code (X64_RDX) (X64_RAX)
+  x64_shr_imm code (X64_RDX) 2
+  x64_add_ri32 code (X64_RDX) 1
+  x64_shl_imm code (X64_RDX) 2
+  x64_or_ri32 code (X64_RDX) 3
+  x64_mov_rr code (X64_RCX) (X64_RBP)
+  x64_lock_cmpxchg_rcx_rdx code
+  j_sp_lost = x64_jcc_rel32 code (X64_CC_NE) 0
+
+  # Slot rbp claimed! Populate fields
+  x64_store_i64 code (X64_RBP) 8 (X64_R12)
+  x64_store_i64 code (X64_RBP) 16 (X64_R13)
+  x64_mov_ri32 code (X64_RAX) 0
+  x64_store_i64 code (X64_RBP) 24 (X64_RAX)
+  x64_store_i64 code (X64_RBP) 32 (X64_RAX)
+  x64_store_i64 code (X64_RBP) 40 (X64_RAX)
+  x64_store_i64 code (X64_RBP) 48 (X64_RAX)
+  x64_store_i64 code (X64_RBP) 56 (X64_R15)
+
+  # mmap 2 MiB thread stack
+  x64_mov_ri32 code (X64_RDI) 0
+  x64_mov_ri32 code (X64_RSI) 0x200000
+  x64_mov_ri32 code (X64_RDX) 3
+  x64_mov_ri32 code (X64_R10) 0x22
+  x64_mov_ri code (X64_R8) (-1)
+  x64_mov_ri32 code (X64_R9) 0
+  x64_mov_ri32 code (X64_RAX) 9
+  x64_syscall code
+  x64_cmp_ri32 code (X64_RAX) (-4096)
+  j_stk_err = x64_jcc_rel32 code (X64_CC_AE) 0
+  x64_store_i64 code (X64_RBP) 40 (X64_RAX)
+  x64_mov_rr code (X64_RSI) (X64_RAX)
+  x64_add_ri32 code (X64_RSI) 0x1FFFF0
+  x64_store_i64 code (X64_RSI) 0 (X64_RBP)
+  # SYS_clone(56): rdi=flags, rsi=child_stack, rdx=ptid, r10=ctid, r8=0
+  x64_mov_ri32 code (X64_RDI) 0x00350F00
+  x64_mov_rr code (X64_RDX) (X64_RBP)
+  x64_add_ri32 code (X64_RDX) 32
+  x64_mov_rr code (X64_R10) (X64_RDX)
+  x64_mov_ri32 code (X64_R8) 0
+  x64_mov_ri32 code (X64_RAX) 56
+  x64_syscall code
+  x64_test_rr code (X64_RAX) (X64_RAX)
+  j_child = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_patch_rel32 code j_child tramp_off
+  x64_cmp_ri32 code (X64_RAX) (-4096)
+  j_cln_err = x64_jcc_rel32 code (X64_CC_AE) 0
+  # Publish RUNNING: meta = (new_gen << 2) | 1 via locked xchg
+  x64_load_i64 code (X64_RAX) (X64_RBP) 0
+  x64_and_ri32 code (X64_RAX) (-4)
+  x64_or_ri32 code (X64_RAX) 1
+  x64_mov_rr code (X64_RCX) (X64_RBP)
+  x64_xchg_mem_rcx_rax code
+  x64_load_i64 code (X64_RAX) (X64_RBP) 0
+  x64_shr_imm code (X64_RAX) 2
+  x64_shl_imm code (X64_RAX) 10
+  x64_or_rr code (X64_RAX) (X64_R14)
+  j_sp_ok = x64_jmp_rel32 code 0
+
+  x64_patch_rel32 code j_cln_err (bytes_len code)
+  x64_load_i64 code (X64_RDI) (X64_RBP) 40
+  x64_mov_ri32 code (X64_RSI) 0x200000
+  x64_mov_ri32 code (X64_RAX) 11
+  x64_syscall code
+  x64_patch_rel32 code j_stk_err (bytes_len code)
+  x64_load_i64 code (X64_RAX) (X64_RBP) 0
+  x64_and_ri32 code (X64_RAX) (-4)
+  x64_mov_rr code (X64_RCX) (X64_RBP)
+  x64_xchg_mem_rcx_rax code
+  x64_mov_ri32 code (X64_RAX) 0
+  j_sp_err = x64_jmp_rel32 code 0
+
+  sp_nxt = bytes_len code
+  x64_patch_rel32 code j_sp_busy sp_nxt
+  x64_patch_rel32 code j_sp_lost sp_nxt
+  x64_add_ri32 code (X64_R14) 1
+  j_sp_back = x64_jmp_rel32 code 0
+  x64_patch_rel32 code j_sp_back sp_lp
+
+  x64_patch_rel32 code j_sp_full (bytes_len code)
+  x64_mov_ri32 code (X64_RAX) 0
+
+  sp_ret = bytes_len code
+  x64_patch_rel32 code j_sp_ok sp_ret
+  x64_patch_rel32 code j_sp_err sp_ret
+  x64_pop_r code (X64_R14)
+  x64_pop_r code (X64_R13)
+  x64_pop_r code (X64_R12)
+  x64_pop_r code (X64_RBX)
+  x64_pop_r code (X64_RBP)
+  x64_ret code
+
+  # --- rid 101: __rt_thread_join(rdi=tid) -> rax = result | -1 ---
+  rto[101] = bytes_len code
+  x64_push_r code (X64_RBP)
+  x64_push_r code (X64_RBX)
+  x64_push_r code (X64_R12)
+  x64_cmp_ri32 code (X64_RDI) 1024
+  j_jb1 = x64_jcc_rel32 code (X64_CC_L) 0
+  x64_load_i64 code (X64_RBX) (X64_R15) tt_off
+  x64_test_rr code (X64_RBX) (X64_RBX)
+  j_jb2 = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_rr code (X64_RBP) (X64_RDI)
+  x64_and_ri32 code (X64_RBP) 1023
+  x64_shl_imm code (X64_RBP) 6
+  x64_add_rr code (X64_RBP) (X64_RBX)
+  x64_mov_rr code (X64_R12) (X64_RDI)
+  x64_shr_imm code (X64_R12) 10
+  x64_shl_imm code (X64_R12) 2
+  x64_mov_rr code (X64_RAX) (X64_R12)
+  x64_or_ri32 code (X64_RAX) 1
+  x64_mov_rr code (X64_RDX) (X64_R12)
+  x64_or_ri32 code (X64_RDX) 2
+  x64_mov_rr code (X64_RCX) (X64_RBP)
+  x64_lock_cmpxchg_rcx_rdx code
+  j_jb3 = x64_jcc_rel32 code (X64_CC_NE) 0
+
+  # Futex wait loop on ctid ([rbp + 32]) until 0
+  jw_lp = bytes_len code
+  x64_load_u32 code (X64_RDX) (X64_RBP) 32
+  x64_test_rr code (X64_RDX) (X64_RDX)
+  j_jw_done = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_rr code (X64_RDI) (X64_RBP)
+  x64_add_ri32 code (X64_RDI) 32
+  x64_mov_ri32 code (X64_RSI) 0
+  x64_mov_ri32 code (X64_R10) 0
+  x64_mov_ri32 code (X64_R8) 0
+  x64_mov_ri32 code (X64_R9) 0
+  x64_mov_ri32 code (X64_RAX) 202
+  x64_syscall code
+  j_jw_back = x64_jmp_rel32 code 0
+  x64_patch_rel32 code j_jw_back jw_lp
+  x64_patch_rel32 code j_jw_done (bytes_len code)
+
+  x64_load_i64 code (X64_RBX) (X64_RBP) 24
+  x64_load_i64 code (X64_RDI) (X64_RBP) 48
+  x64_test_rr code (X64_RDI) (X64_RDI)
+  j_nslab = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_ri32 code (X64_RSI) 0x400000
+  x64_mov_ri32 code (X64_RAX) 11
+  x64_syscall code
+  x64_patch_rel32 code j_nslab (bytes_len code)
+  x64_load_i64 code (X64_RDI) (X64_RBP) 40
+  x64_test_rr code (X64_RDI) (X64_RDI)
+  j_nstk = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_ri32 code (X64_RSI) 0x200000
+  x64_mov_ri32 code (X64_RAX) 11
+  x64_syscall code
+  x64_patch_rel32 code j_nstk (bytes_len code)
+  x64_mov_rr code (X64_RAX) (X64_R12)
+  x64_mov_rr code (X64_RCX) (X64_RBP)
+  x64_xchg_mem_rcx_rax code
+  x64_mov_rr code (X64_RAX) (X64_RBX)
+  j_jret = x64_jmp_rel32 code 0
+
+  j_jbad = bytes_len code
+  x64_patch_rel32 code j_jb1 j_jbad
+  x64_patch_rel32 code j_jb2 j_jbad
+  x64_patch_rel32 code j_jb3 j_jbad
+  x64_mov_ri code (X64_RAX) (-1)
+
+  x64_patch_rel32 code j_jret (bytes_len code)
+  x64_pop_r code (X64_R12)
+  x64_pop_r code (X64_RBX)
+  x64_pop_r code (X64_RBP)
+  x64_ret code
+  return 0
+
 io __nx_mark_use (s, bb, idx, nl, w, use_cnt:i64[], use_bb:i64[], first_use_idx:i64[], last_use_idx:i64[], slot_wt:i64[])
   if s >= 0 && s < nl
     use_cnt[s] = use_cnt[s] + 1
@@ -5826,6 +6154,9 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
   if bid == 112; x64_mov_ri32 code (X64_RAX) (-4); return 0; end
   if bid == 113; __nx_mov_ri code (X64_RAX) -95; return 0; end
   if bid >= 114 && bid <= 116; __nx_mov_ri code (X64_RAX) -4; return 0; end
+  if bid == 117; __nx_emit_call nx (-100); return 0; end
+  if bid == 118; __nx_emit_call nx (-101); return 0; end
+  if bid == 119; __nx_emit_call nx (-102); return 0; end
   __nx_zero_reg code (X64_RAX)
   return 0
 
@@ -6132,6 +6463,61 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
     elif sop == 44
       __nx_mark_use sdst s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
       __nx_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+    elif sop == 53 || sop == 56 || sop == 57
+      __nx_mark_use sa s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+      __nx_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+        s_def_idx[sdst] = s_idx
+        if first_def_bb[sdst] == (-2)
+          first_def_bb[sdst] = s_bb
+          first_def_idx[sdst] = s_idx
+        end
+      end
+    elif sop == 54 || sop == 58
+      __nx_mark_use sdst s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+      __nx_mark_use sa s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+      __nx_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+    elif sop == 55
+      for ai in 0..3
+        ps = pending_arg[ai]
+        if ps >= 0 && ps < nl
+          if s_idx > last_use_idx[ps]
+            last_use_idx[ps] = s_idx
+          end
+          if pending_arg_bb[ai] != s_bb || use_bb[ps] != s_bb
+            use_bb[ps] = (-1)
+          end
+        end
+        pending_arg[ai] = (-1)
+        pending_arg_bb[ai] = (-2)
+      end
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+        s_def_idx[sdst] = s_idx
+        if first_def_bb[sdst] == (-2)
+          first_def_bb[sdst] = s_bb
+          first_def_idx[sdst] = s_idx
+        end
+      end
+    elif sop == 60
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+        s_def_idx[sdst] = s_idx
+        if first_def_bb[sdst] == (-2)
+          first_def_bb[sdst] = s_bb
+          first_def_idx[sdst] = s_idx
+        end
+      end
     end
     # Detect single-use fused temps & immediate `rax`-carried temps so we don't waste regs or stack slots.
     if sdst >= ar && sdst < nl && s_idx + 1 < n_insns && is_target[s_idx + 1] == 0
@@ -6145,14 +6531,14 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
           elide_cand[sdst] = 1
         elif ((sop >= 8 && sop <= 13) || (sop >= 49 && sop <= 52) || sop == 24) && nsop == 27 && cv[scan + 5] == sdst
           elide_cand[sdst] = 1
-        elif sop != 1 && sop != 36 && nsop != 28 && nsop != 26 && nsop != 29 && nsop != 45
+        elif sop != 1 && sop != 36 && nsop != 28 && nsop != 26 && nsop != 29 && nsop != 45 && nsop != 55
           n_uses_sdst = 0
           if (nsop == 2 || (nsop >= 23 && nsop <= 25) || nsop == 43) && cv[scan + 6] == sdst; n_uses_sdst = 1; end
-          if ((nsop >= 3 && nsop <= 22) || (nsop >= 48 && nsop <= 52) || nsop == 37 || nsop == 39 || nsop == 41) && (cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
+          if ((nsop >= 3 && nsop <= 22) || (nsop >= 48 && nsop <= 52) || nsop == 37 || nsop == 39 || nsop == 41 || nsop == 53 || nsop == 56 || nsop == 57) && (cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
           if (nsop == 27 || nsop == 30 || nsop == 33) && cv[scan + 5] == sdst; n_uses_sdst = 1; end
           if nsop == 32 && cv[scan + 6] == sdst; n_uses_sdst = 1; end
           if nsop == 35 && cv[scan + 7] == sdst; n_uses_sdst = 1; end
-          if (nsop == 38 || nsop == 40 || nsop == 42) && (cv[scan + 5] == sdst || cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
+          if (nsop == 38 || nsop == 40 || nsop == 42 || nsop == 54 || nsop == 58) && (cv[scan + 5] == sdst || cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
           if nsop == 44 && (cv[scan + 5] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
           if n_uses_sdst != 0
             dead_imm[sdst] = s_idx + 1
@@ -6236,7 +6622,7 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
             break
           end
         else
-          if jop == 26 || jop == 29 || jop == 45
+          if jop == 26 || jop == 29 || jop == 45 || jop == 55
             ok_chain = 0
           elif jop == 28
             ok_call = 0
@@ -6245,7 +6631,7 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
               kpc = start_pc + (ki << 2)
               kop = cv[kpc]
               kdst = cv[kpc + 1]
-              if kop == 29 || kop == 45
+              if kop == 29 || kop == 45 || kop == 55
                 ok_call = 1
                 break
               elif kop == 28 || ((kop == 1 || kop == 36) && kdst >= 0 && kdst < nl && skip_const[kdst] != 0)
@@ -8234,6 +8620,63 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
         vec_push pargcs pargc
       end
       x64_nop code
+    elif op == 53 || op == 57
+      # OP_ATOMIC_LOAD_I64 (53) / OP_ATOMIC_LOAD_U32 (57): x86-64 TSO aligned mov
+      __nx_load_into nx (X64_RCX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      __nx_load_into nx (X64_RDX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_add_rr code (X64_RCX) (X64_RDX)
+      if op == 53
+        x64_load_i64 code (X64_RAX) (X64_RCX) 0
+      else
+        x64_load_u32 code (X64_RAX) (X64_RCX) 0
+      end
+      __nx_st_clear nx
+      cache_slot = __nx_store_res nx eff_dst (X64_RAX) use_cnt skip_slot reg_of_slot slot_off
+      const_seen[eff_dst] = 0
+    elif op == 54 || op == 58
+      # OP_ATOMIC_STORE_I64 (54) / OP_ATOMIC_STORE_U32 (58): locked xchg [rcx], rax/eax (SeqCst)
+      __nx_load_into nx (X64_RCX) dst cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      __nx_load_into nx (X64_RDX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_add_rr code (X64_RCX) (X64_RDX)
+      __nx_load_into nx (X64_RAX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if op == 54
+        x64_xchg_mem_rcx_rax code
+      else
+        x64_xchg_mem_rcx_eax code
+      end
+      cache_slot = -1
+      __nx_st_clear nx
+    elif op == 55
+      # OP_ATOMIC_CAS_I64: staged arg0=addr, arg1=expected, arg2=desired -> prev i64 in RAX
+      __nx_load_into nx (X64_RCX) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      __nx_load_into nx (X64_RDX) arg_slots[2] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      __nx_load_into nx (X64_RAX) arg_slots[1] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_lock_cmpxchg_rcx_rdx code
+      __nx_st_clear nx
+      cache_slot = __nx_store_res nx eff_dst (X64_RAX) use_cnt skip_slot reg_of_slot slot_off
+      const_seen[eff_dst] = 0
+    elif op == 56
+      # OP_ATOMIC_FETCH_ADD_I64: a=addr, b=delta -> prev i64 in RAX via lock xadd
+      __nx_load_into nx (X64_RCX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      __nx_load_into nx (X64_RAX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_lock_xadd_rcx_rax code
+      __nx_st_clear nx
+      cache_slot = __nx_store_res nx eff_dst (X64_RAX) use_cnt skip_slot reg_of_slot slot_off
+      const_seen[eff_dst] = 0
+    elif op == 59
+      # OP_ATOMIC_FENCE: full SeqCst barrier
+      x64_mfence code
+      cache_slot = -1
+      __nx_st_clear nx
+    elif op == 60
+      # OP_FN_ADDR: RIP-relative lea rax, [rip + disp] -> function `a`
+      fad_v:vec = nx.fn_addr_disp
+      faf_v:vec = nx.fn_addr_fid
+      fdisp = x64_lea_rip_rel32 code (X64_RAX) 0
+      vec_push fad_v fdisp
+      vec_push faf_v a
+      cache_slot = __nx_store_res nx eff_dst (X64_RAX) use_cnt skip_slot reg_of_slot slot_off
+      const_seen[eff_dst] = 0
     end
 
     pc += 4
@@ -8289,16 +8732,19 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os)
   nx.call_fid = vec_new 64
   nx.data_disp = vec_new 64
   nx.data_doff = vec_new 64
-  nx.rt_offs = vec_new 100
+  nx.rt_offs = vec_new 104
   nx.is_windows = if target_os != 0 then 1 else 0 end
   nx.iat_disp = vec_new 64
   nx.iat_slot = vec_new 64
   nx.probe_sids = vec_new 16
   nx.probe_offs = vec_new 16
   nx.probe_argcs = vec_new 16
+  nx.fn_addr_disp = vec_new 16
+  nx.fn_addr_fid = vec_new 16
+  nx.thread_tbl_off = 64 + (u.reg_count << 3)
 
   rto:vec = nx.rt_offs
-  for i in 0..100
+  for i in 0..104
     vec_push rto 0
   end
   foffs:vec = nx.fn_offs
@@ -8355,7 +8801,8 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os)
   #      caches `QueryPerformanceFrequency`, parses `GetCommandLineA` into argc/argv, calls `main`, `ExitProcess`.
   code:bytes = nx.code
   slab_sz = 0x4000000
-  hdr_sz = (64 + (u.reg_count << 3) + 15) & (-16)
+  hdr_sz = (64 + (u.reg_count << 3) + 8 + 15) & (-16)
+  nx.hdr_sz = hdr_sz
   if hdr_sz + 65536 > slab_sz
     slab_sz = ((hdr_sz + 0x4000000 + 4095) >> 12) << 12
   end
@@ -8552,6 +8999,7 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os)
   __nx_emit_runtime_tcp_sock nx
   __nx_emit_runtime_tcp_io nx
   __nx_emit_runtime_net_poll nx
+  __nx_emit_runtime_threads nx
 
   # 5. Pad `.text` with clean `nop` (`0x90`) to 16-byte boundary.
   while ((bytes_len code) & 15) != 0
@@ -8559,7 +9007,7 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os)
   end
   code_len = bytes_len code
 
-  # 6. Patch all `call rel32` sites (user functions & runtime helpers).
+  # 6. Patch all `call rel32` & `OP_FN_ADDR` RIP-relative sites (user functions & runtime helpers).
   cd:vec = nx.call_disp
   cf:vec = nx.call_fid
   nc = vec_len cd
@@ -8567,6 +9015,12 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os)
     tf = cf[ci]
     tgt = if tf >= 0 then foffs[tf] else rto[0 - tf] end
     x64_patch_rel32 code cd[ci] tgt
+  end
+  fad:vec = nx.fn_addr_disp
+  faf:vec = nx.fn_addr_fid
+  nfa = vec_len fad
+  for fi in 0..nfa
+    x64_patch_rel32 code fad[fi] foffs[faf[fi]]
   end
 
   # 7. Embed deterministic BLAKE3-verified `UPUL` canonical source capsule at end of `.rodata`/`.rdata`

@@ -342,6 +342,8 @@ pub fn build_aot_executable(
         cmd.arg(arg);
     }
     cmd.arg("-lz");
+    #[cfg(target_os = "linux")]
+    cmd.arg("-lpthread");
     cmd.arg("-o").arg(out_path);
 
     let output = cmd.output().map_err(|e| format!("invoke cc: {e}"))?;
@@ -721,6 +723,19 @@ fn compile_module_to_object(checked: &CheckedModule, packed: &[u8]) -> Result<Ve
         &mut sym_ids,
     )?;
 
+    // 5c. Register RFD0018 OS thread builtins (`__ultra_thread_spawn`, `__ultra_thread_join`,
+    // `__ultra_cpu_count`) directly as Cranelift functions + BSS slot table (ZERO `STATIC_RT_C` additions!).
+    register_aot_thread_builtins(
+        &mut obj,
+        &mut builder_ctx,
+        frontend_cfg,
+        ptr_ty,
+        cc,
+        &inlined_ios,
+        &mut ext_ids,
+        &mut sym_ids,
+    )?;
+
     // 6. Declare all `tx` functions implemented in `rt.c` (`__ultra_tx_<idx>`).
     let mut tx_ids: HashMap<String, FuncId> = HashMap::new();
     for (ti, tx) in checked.module.txs.iter().enumerate() {
@@ -862,6 +877,336 @@ fn import_libc_fn(
         .map_err(|e| EvalError::Jit(e.to_string()))?;
     sym_ids.insert(symbol.to_string(), id);
     Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_aot_thread_builtins(
+    obj: &mut ObjectModule,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_cfg: TargetFrontendConfig,
+    ptr_ty: types::Type,
+    cc: CallConv,
+    inlined_ios: &[IoDef],
+    ext_ids: &mut HashMap<String, (FuncId, Vec<FfiTy>, FfiTy)>,
+    sym_ids: &mut HashMap<String, FuncId>,
+) -> Result<(), EvalError> {
+    fn stmts_use_threads(stmts: &[IoStmt], spawn_join: &mut bool, cpu: &mut bool) {
+        fn check_expr(e: &IoExpr, sj: &mut bool, cpu: &mut bool) {
+            match e {
+                IoExpr::ThreadSpawn { .. } | IoExpr::ThreadJoin { .. } => *sj = true,
+                IoExpr::CpuCount => *cpu = true,
+                _ => {}
+            }
+        }
+        for s in stmts {
+            match s {
+                IoStmt::Let { expr, .. }
+                | IoStmt::Set { expr, .. }
+                | IoStmt::Expr(expr)
+                | IoStmt::Return { expr: Some(expr) } => check_expr(expr, spawn_join, cpu),
+                IoStmt::If {
+                    body, else_body, ..
+                } => {
+                    stmts_use_threads(body, spawn_join, cpu);
+                    stmts_use_threads(else_body, spawn_join, cpu);
+                }
+                IoStmt::While { body, .. }
+                | IoStmt::ForRange { body, .. }
+                | IoStmt::ForTbl { body, .. } => stmts_use_threads(body, spawn_join, cpu),
+                _ => {}
+            }
+        }
+    }
+
+    let mut need_sj = false;
+    let mut need_cpu = false;
+    for io in inlined_ios {
+        stmts_use_threads(&io.body, &mut need_sj, &mut need_cpu);
+    }
+
+    if need_cpu {
+        let sysconf_id =
+            import_libc_fn(obj, sym_ids, cc, "sysconf", &[types::I32], Some(types::I64))?;
+        let sig = make_i64_sig(cc, 0, true);
+        let fid = obj
+            .declare_function("__ultra_aot_cpu_count", Linkage::Local, &sig)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        let mut ctx = cranelift_codegen::Context::new();
+        ctx.func.signature = sig;
+        let sc_ref = obj.declare_func_in_func(sysconf_id, &mut ctx.func);
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            b.seal_block(entry);
+            let sc_name = if cfg!(target_os = "macos") {
+                58i64 // _SC_NPROCESSORS_ONLN on macOS
+            } else {
+                84i64 // _SC_NPROCESSORS_ONLN on Linux
+            };
+            let code_v = b.ins().iconst(types::I32, sc_name);
+            let inst = b.ins().call(sc_ref, &[code_v]);
+            let raw = b.inst_results(inst)[0];
+            let one = b.ins().iconst(types::I64, 1);
+            let lt1 = b.ins().icmp(IntCC::SignedLessThan, raw, one);
+            let res = b.ins().select(lt1, one, raw);
+            b.ins().return_(&[res]);
+            b.finalize(frontend_cfg);
+        }
+        obj.define_function(fid, &mut ctx)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        ext_ids.insert("__ultra_cpu_count".into(), (fid, vec![], FfiTy::I64));
+    }
+
+    if need_sj {
+        // 1024 slots * 64 bytes = 65536 bytes zero-initialized writable BSS table:
+        //   +0:  atomic i64 meta = (gen << 2) | state (0=FREE, 1=RUNNING, 2=JOINING, 3=CLAIMING)
+        //   +8:  i64 fn_addr
+        //   +16: i64 arg
+        //   +24: i64 result
+        //   +32: i64 pthread_t
+        let slots_id = obj
+            .declare_data("__ultra_thread_slots", Linkage::Local, true, false)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        let mut desc = DataDescription::new();
+        desc.define_zeroinit(1024 * 64);
+        desc.set_align(64);
+        obj.define_data(slots_id, &desc)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+
+        let pthread_create_id = import_libc_fn(
+            obj,
+            sym_ids,
+            cc,
+            "pthread_create",
+            &[ptr_ty, ptr_ty, ptr_ty, ptr_ty],
+            Some(types::I32),
+        )?;
+        let pthread_join_id = import_libc_fn(
+            obj,
+            sym_ids,
+            cc,
+            "pthread_join",
+            &[types::I64, ptr_ty],
+            Some(types::I32),
+        )?;
+
+        // 1. Trampoline: void* __ultra_aot_thread_tramp(void* slot_ptr)
+        let mut tramp_sig = Signature::new(cc);
+        tramp_sig.params.push(AbiParam::new(ptr_ty));
+        tramp_sig.returns.push(AbiParam::new(ptr_ty));
+        let tramp_fid = obj
+            .declare_function("__ultra_aot_thread_tramp", Linkage::Local, &tramp_sig)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        {
+            let mut ctx = cranelift_codegen::Context::new();
+            ctx.func.signature = tramp_sig;
+            let worker_sig = ctx.func.import_signature(make_i64_sig(cc, 1, true));
+            {
+                let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+                let entry = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                b.switch_to_block(entry);
+                b.seal_block(entry);
+                let slot = b.block_params(entry)[0];
+                let mf = MemFlagsData::new();
+                let fn_ptr = b.ins().load(ptr_ty, mf, slot, 8);
+                let arg = b.ins().load(types::I64, mf, slot, 16);
+                let inst = b.ins().call_indirect(worker_sig, fn_ptr, &[arg]);
+                let res = b.inst_results(inst)[0];
+                b.ins().store(mf, res, slot, 24);
+                let null = b.ins().iconst(ptr_ty, 0);
+                b.ins().return_(&[null]);
+                b.finalize(frontend_cfg);
+            }
+            obj.define_function(tramp_fid, &mut ctx)
+                .map_err(|e| EvalError::Jit(e.to_string()))?;
+        }
+
+        // 2. Spawn: i64 __ultra_aot_thread_spawn(i64 fn_ptr, i64 arg)
+        let spawn_sig = make_i64_sig(cc, 2, true);
+        let spawn_fid = obj
+            .declare_function("__ultra_aot_thread_spawn", Linkage::Local, &spawn_sig)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        {
+            let mut ctx = cranelift_codegen::Context::new();
+            ctx.func.signature = spawn_sig;
+            let slots_gv = obj.declare_data_in_func(slots_id, &mut ctx.func);
+            let pcreate_ref = obj.declare_func_in_func(pthread_create_id, &mut ctx.func);
+            let tramp_ref = obj.declare_func_in_func(tramp_fid, &mut ctx.func);
+            {
+                let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+                let entry = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                b.switch_to_block(entry);
+                b.seal_block(entry);
+                let fn_ptr = b.block_params(entry)[0];
+                let arg = b.block_params(entry)[1];
+                let base = b.ins().symbol_value(ptr_ty, slots_gv);
+                let tramp_addr = b.ins().func_addr(ptr_ty, tramp_ref);
+                let zero = b.ins().iconst(types::I64, 0);
+                let one = b.ins().iconst(types::I64, 1);
+                let three = b.ins().iconst(types::I64, 3);
+                let limit = b.ins().iconst(types::I64, 1024);
+
+                let loop_hdr = b.create_block();
+                b.append_block_param(loop_hdr, types::I64);
+                let try_slot = b.create_block();
+                let claimed = b.create_block();
+                let next_blk = b.create_block();
+                let create_ok = b.create_block();
+                let create_err = b.create_block();
+                let full_blk = b.create_block();
+
+                b.ins().jump(loop_hdr, &[zero.into()]);
+
+                b.switch_to_block(loop_hdr);
+                let idx = b.block_params(loop_hdr)[0];
+                let in_range = b.ins().icmp(IntCC::SignedLessThan, idx, limit);
+                b.ins().brif(in_range, try_slot, &[], full_blk, &[]);
+
+                b.switch_to_block(try_slot);
+                b.seal_block(try_slot);
+                let off = b.ins().ishl_imm_u(idx, 6);
+                let slot = b.ins().iadd(base, off);
+                let meta = b.ins().atomic_load(types::I64, MemFlagsData::new(), slot);
+                let state = b.ins().band(meta, three);
+                let is_free = b.ins().icmp(IntCC::Equal, state, zero);
+                b.ins().brif(is_free, claimed, &[], next_blk, &[]);
+
+                b.switch_to_block(claimed);
+                b.seal_block(claimed);
+                let old_gen = b.ins().ushr_imm_u(meta, 2);
+                let new_gen = b.ins().iadd(old_gen, one);
+                let gen_sh = b.ins().ishl_imm_u(new_gen, 2);
+                let claim_meta = b.ins().bor(gen_sh, three);
+                let prev = b
+                    .ins()
+                    .atomic_cas(MemFlagsData::new(), slot, meta, claim_meta);
+                let won = b.ins().icmp(IntCC::Equal, prev, meta);
+                let do_create = b.create_block();
+                b.ins().brif(won, do_create, &[], next_blk, &[]);
+
+                b.switch_to_block(do_create);
+                b.seal_block(do_create);
+                let mf = MemFlagsData::new();
+                b.ins().store(mf, fn_ptr, slot, 8);
+                b.ins().store(mf, arg, slot, 16);
+                b.ins().store(mf, zero, slot, 24);
+                b.ins().store(mf, zero, slot, 32);
+                let pth_ptr = b.ins().iadd_imm_s(slot, 32);
+                let null_ptr = b.ins().iconst(ptr_ty, 0);
+                let cinst = b
+                    .ins()
+                    .call(pcreate_ref, &[pth_ptr, null_ptr, tramp_addr, slot]);
+                let rc = b.inst_results(cinst)[0];
+                let z32 = b.ins().iconst(types::I32, 0);
+                let ok = b.ins().icmp(IntCC::Equal, rc, z32);
+                b.ins().brif(ok, create_ok, &[], create_err, &[]);
+
+                b.switch_to_block(create_ok);
+                b.seal_block(create_ok);
+                let run_meta = b.ins().bor(gen_sh, one);
+                b.ins().atomic_store(MemFlagsData::new(), run_meta, slot);
+                let tid_hi = b.ins().ishl_imm_u(new_gen, 10);
+                let tid = b.ins().bor(tid_hi, idx);
+                b.ins().return_(&[tid]);
+
+                b.switch_to_block(create_err);
+                b.seal_block(create_err);
+                b.ins().atomic_store(MemFlagsData::new(), gen_sh, slot);
+                b.ins().return_(&[zero]);
+
+                b.switch_to_block(next_blk);
+                b.seal_block(next_blk);
+                let next_i = b.ins().iadd(idx, one);
+                b.ins().jump(loop_hdr, &[next_i.into()]);
+                b.seal_block(loop_hdr);
+
+                b.switch_to_block(full_blk);
+                b.seal_block(full_blk);
+                b.ins().return_(&[zero]);
+                b.finalize(frontend_cfg);
+            }
+            obj.define_function(spawn_fid, &mut ctx)
+                .map_err(|e| EvalError::Jit(e.to_string()))?;
+        }
+        ext_ids.insert(
+            "__ultra_thread_spawn".into(),
+            (spawn_fid, vec![FfiTy::I64, FfiTy::I64], FfiTy::I64),
+        );
+
+        // 3. Join: i64 __ultra_aot_thread_join(i64 tid)
+        let join_sig = make_i64_sig(cc, 1, true);
+        let join_fid = obj
+            .declare_function("__ultra_aot_thread_join", Linkage::Local, &join_sig)
+            .map_err(|e| EvalError::Jit(e.to_string()))?;
+        {
+            let mut ctx = cranelift_codegen::Context::new();
+            ctx.func.signature = join_sig;
+            let slots_gv = obj.declare_data_in_func(slots_id, &mut ctx.func);
+            let pjoin_ref = obj.declare_func_in_func(pthread_join_id, &mut ctx.func);
+            {
+                let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+                let entry = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                b.switch_to_block(entry);
+                b.seal_block(entry);
+                let tid = b.block_params(entry)[0];
+                let min_tid = b.ins().iconst(types::I64, 1024);
+                let neg1 = b.ins().iconst(types::I64, -1);
+                let valid_range = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, tid, min_tid);
+                let check_cas = b.create_block();
+                let bad_blk = b.create_block();
+                let do_join = b.create_block();
+                b.ins().brif(valid_range, check_cas, &[], bad_blk, &[]);
+
+                b.switch_to_block(check_cas);
+                b.seal_block(check_cas);
+                let mask = b.ins().iconst(types::I64, 1023);
+                let idx = b.ins().band(tid, mask);
+                let exp_gen = b.ins().ushr_imm_u(tid, 10);
+                let base = b.ins().symbol_value(ptr_ty, slots_gv);
+                let off = b.ins().ishl_imm_u(idx, 6);
+                let slot = b.ins().iadd(base, off);
+                let gen_sh = b.ins().ishl_imm_u(exp_gen, 2);
+                let one = b.ins().iconst(types::I64, 1);
+                let two = b.ins().iconst(types::I64, 2);
+                let exp_meta = b.ins().bor(gen_sh, one);
+                let join_meta = b.ins().bor(gen_sh, two);
+                let prev = b
+                    .ins()
+                    .atomic_cas(MemFlagsData::new(), slot, exp_meta, join_meta);
+                let won = b.ins().icmp(IntCC::Equal, prev, exp_meta);
+                b.ins().brif(won, do_join, &[], bad_blk, &[]);
+
+                b.switch_to_block(do_join);
+                b.seal_block(do_join);
+                let mf = MemFlagsData::new();
+                let pth = b.ins().load(types::I64, mf, slot, 32);
+                let null_ptr = b.ins().iconst(ptr_ty, 0);
+                let _ = b.ins().call(pjoin_ref, &[pth, null_ptr]);
+                let res = b.ins().load(types::I64, mf, slot, 24);
+                // Release slot FREE preserving exp_gen so next spawn increments to exp_gen + 1.
+                b.ins().atomic_store(MemFlagsData::new(), gen_sh, slot);
+                b.ins().return_(&[res]);
+
+                b.switch_to_block(bad_blk);
+                b.seal_block(bad_blk);
+                b.ins().return_(&[neg1]);
+                b.finalize(frontend_cfg);
+            }
+            obj.define_function(join_fid, &mut ctx)
+                .map_err(|e| EvalError::Jit(e.to_string()))?;
+        }
+        ext_ids.insert(
+            "__ultra_thread_join".into(),
+            (join_fid, vec![FfiTy::I64], FfiTy::I64),
+        );
+    }
+
+    let _ = frontend_cfg;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2577,10 +2922,31 @@ fn collect_io_strings(
                 | IoExpr::PtrReadU16 { ptr, offset }
                 | IoExpr::PtrReadI32 { ptr, offset }
                 | IoExpr::PtrReadU32 { ptr, offset }
-                | IoExpr::PtrReadI64 { ptr, offset } => {
+                | IoExpr::PtrReadI64 { ptr, offset }
+                | IoExpr::AtomicLoadI64 { ptr, offset }
+                | IoExpr::AtomicLoadU32 { ptr, offset } => {
                     visit_str_arg(ptr, seen, order);
                     visit_str_arg(offset, seen, order);
                 }
+                IoExpr::AtomicCasI64 {
+                    ptr,
+                    offset,
+                    expected,
+                    desired,
+                } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(offset, seen, order);
+                    visit_str_arg(expected, seen, order);
+                    visit_str_arg(desired, seen, order);
+                }
+                IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+                    visit_str_arg(ptr, seen, order);
+                    visit_str_arg(offset, seen, order);
+                    visit_str_arg(delta, seen, order);
+                }
+                IoExpr::ThreadSpawn { arg, .. } => visit_str_arg(arg, seen, order),
+                IoExpr::ThreadJoin { tid } => visit_str_arg(tid, seen, order),
+                IoExpr::CpuCount => {}
                 IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => {
                     visit_str_arg(id, seen, order)
                 }
@@ -2811,11 +3177,14 @@ fn collect_io_strings(
             | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
             | IoStmt::PtrWriteU32 { ptr, offset, val }
-            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+            | IoStmt::PtrWriteI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreU32 { ptr, offset, val } => {
                 visit_str_arg(ptr, seen, order);
                 visit_str_arg(offset, seen, order);
                 visit_str_arg(val, seen, order);
             }
+            IoStmt::AtomicFence => {}
             IoStmt::ArrSet { arr, idx, val, .. } => {
                 visit_str_arg(arr, seen, order);
                 visit_str_arg(idx, seen, order);
@@ -4660,6 +5029,27 @@ fn collect_buf_set_targets(
                 }
                 _ => *has_non_var = true,
             },
+            IoStmt::AtomicStoreI64 { .. }
+            | IoStmt::AtomicStoreU32 { .. }
+            | IoStmt::AtomicFence => {
+                *has_non_var = true;
+            }
+            IoStmt::Let { expr, .. }
+            | IoStmt::Set { expr, .. }
+            | IoStmt::Expr(expr)
+            | IoStmt::Return { expr: Some(expr) }
+                if matches!(
+                    expr,
+                    IoExpr::AtomicLoadI64 { .. }
+                        | IoExpr::AtomicLoadU32 { .. }
+                        | IoExpr::AtomicCasI64 { .. }
+                        | IoExpr::AtomicFetchAddI64 { .. }
+                        | IoExpr::ThreadSpawn { .. }
+                        | IoExpr::ThreadJoin { .. }
+                ) =>
+            {
+                *has_non_var = true;
+            }
             IoStmt::If {
                 body, else_body, ..
             } => {
@@ -5971,9 +6361,66 @@ fn import_io_refs(
                 | IoExpr::PtrReadU16 { ptr, offset }
                 | IoExpr::PtrReadI32 { ptr, offset }
                 | IoExpr::PtrReadU32 { ptr, offset }
-                | IoExpr::PtrReadI64 { ptr, offset } => {
+                | IoExpr::PtrReadI64 { ptr, offset }
+                | IoExpr::AtomicLoadI64 { ptr, offset }
+                | IoExpr::AtomicLoadU32 { ptr, offset } => {
                     import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(offset, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::AtomicCasI64 {
+                    ptr,
+                    offset,
+                    expected,
+                    desired,
+                } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(offset, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(expected, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(desired, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+                    import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(offset, obj, func, str_data_ids, str_gvs);
+                    import_str_arg(delta, obj, func, str_data_ids, str_gvs);
+                }
+                IoExpr::ThreadSpawn { func: iname, arg } => {
+                    import_str_arg(arg, obj, func, str_data_ids, str_gvs);
+                    if !io_refs.contains_key(iname) {
+                        let &fid = io_ids.get(iname).ok_or_else(|| {
+                            EvalError::Jit(format!("unknown io `{iname}` in thread_spawn (AOT)"))
+                        })?;
+                        let fref = obj.declare_func_in_func(fid, func);
+                        io_refs.insert(iname.clone(), fref);
+                    }
+                    if !ext_refs.contains_key("__ultra_thread_spawn")
+                        && let Some((fid, ptys, rty)) = ext_ids.get("__ultra_thread_spawn")
+                    {
+                        let fref = obj.declare_func_in_func(*fid, func);
+                        ext_refs.insert(
+                            "__ultra_thread_spawn".into(),
+                            (fref, ptys.clone(), *rty),
+                        );
+                    }
+                }
+                IoExpr::ThreadJoin { tid } => {
+                    import_str_arg(tid, obj, func, str_data_ids, str_gvs);
+                    if !ext_refs.contains_key("__ultra_thread_join")
+                        && let Some((fid, ptys, rty)) = ext_ids.get("__ultra_thread_join")
+                    {
+                        let fref = obj.declare_func_in_func(*fid, func);
+                        ext_refs.insert(
+                            "__ultra_thread_join".into(),
+                            (fref, ptys.clone(), *rty),
+                        );
+                    }
+                }
+                IoExpr::CpuCount => {
+                    if !ext_refs.contains_key("__ultra_cpu_count")
+                        && let Some((fid, ptys, rty)) = ext_ids.get("__ultra_cpu_count")
+                    {
+                        let fref = obj.declare_func_in_func(*fid, func);
+                        ext_refs.insert("__ultra_cpu_count".into(), (fref, ptys.clone(), *rty));
+                    }
                 }
                 IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => {
                     import_str_arg(id, obj, func, str_data_ids, str_gvs)
@@ -6236,11 +6683,14 @@ fn import_io_refs(
             | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
             | IoStmt::PtrWriteU32 { ptr, offset, val }
-            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+            | IoStmt::PtrWriteI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreU32 { ptr, offset, val } => {
                 import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                 import_str_arg(offset, obj, func, str_data_ids, str_gvs);
                 import_str_arg(val, obj, func, str_data_ids, str_gvs);
             }
+            IoStmt::AtomicFence => {}
             IoStmt::ArrSet { arr, idx, val, .. } => {
                 import_str_arg(arr, obj, func, str_data_ids, str_gvs);
                 import_str_arg(idx, obj, func, str_data_ids, str_gvs);
@@ -6701,6 +7151,24 @@ impl AotIoCtx<'_, '_> {
                 }
                 IoStmt::PtrWriteI64 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 8);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::AtomicStoreI64 { ptr, offset, val } => {
+                    let vp = self.eval_arg(ptr);
+                    let vo = self.eval_arg(offset);
+                    let vv = self.eval_arg(val);
+                    crate::io_jit::emit_atomic_store_i64(self.b, vp, vo, vv);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::AtomicStoreU32 { ptr, offset, val } => {
+                    let vp = self.eval_arg(ptr);
+                    let vo = self.eval_arg(offset);
+                    let vv = self.eval_arg(val);
+                    crate::io_jit::emit_atomic_store_u32(self.b, vp, vo, vv);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::AtomicFence => {
+                    crate::io_jit::emit_atomic_fence(self.b);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
                 IoStmt::ArrSet {
@@ -8138,6 +8606,53 @@ impl AotIoCtx<'_, '_> {
                     return Ok(val);
                 }
                 Ok(self.emit_ptr_read(ptr, offset, 8, false))
+            }
+            IoExpr::AtomicLoadI64 { ptr, offset } => {
+                let vp = self.eval_arg(ptr);
+                let vo = self.eval_arg(offset);
+                Ok(crate::io_jit::emit_atomic_load_i64(self.b, vp, vo))
+            }
+            IoExpr::AtomicLoadU32 { ptr, offset } => {
+                let vp = self.eval_arg(ptr);
+                let vo = self.eval_arg(offset);
+                Ok(crate::io_jit::emit_atomic_load_u32(self.b, vp, vo))
+            }
+            IoExpr::AtomicCasI64 {
+                ptr,
+                offset,
+                expected,
+                desired,
+            } => {
+                let vp = self.eval_arg(ptr);
+                let vo = self.eval_arg(offset);
+                let ve = self.eval_arg(expected);
+                let vd = self.eval_arg(desired);
+                Ok(crate::io_jit::emit_atomic_cas_i64(self.b, vp, vo, ve, vd))
+            }
+            IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+                let vp = self.eval_arg(ptr);
+                let vo = self.eval_arg(offset);
+                let vd = self.eval_arg(delta);
+                Ok(crate::io_jit::emit_atomic_fetch_add_i64(self.b, vp, vo, vd))
+            }
+            IoExpr::ThreadSpawn { func, arg } => {
+                let target_ref = self.io_refs[func];
+                let fn_addr = self.b.ins().func_addr(self.ptr_ty, target_ref);
+                let arg_v = self.eval_arg(arg);
+                let (spawn_ref, _, _) = self.ext_refs["__ultra_thread_spawn"];
+                let inst = self.b.ins().call(spawn_ref, &[fn_addr, arg_v]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ThreadJoin { tid } => {
+                let tv = self.eval_arg(tid);
+                let (join_ref, _, _) = self.ext_refs["__ultra_thread_join"];
+                let inst = self.b.ins().call(join_ref, &[tv]);
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::CpuCount => {
+                let (cpu_ref, _, _) = self.ext_refs["__ultra_cpu_count"];
+                let inst = self.b.ins().call(cpu_ref, &[]);
+                Ok(self.b.inst_results(inst)[0])
             }
             IoExpr::RegGet { reg } => {
                 let rid = self
@@ -16152,6 +16667,7 @@ fn visit_io_expr_args_mut(expr: &mut IoExpr, f: &mut impl FnMut(&mut IoArg)) {
         | IoExpr::ConstLen { .. }
         | IoExpr::MapNew
         | IoExpr::ClockNs
+        | IoExpr::CpuCount
         | IoExpr::HotswapPoll => {}
         IoExpr::BufGetU32 { buf, offset }
         | IoExpr::BufGetI64 { buf, offset }
@@ -16163,10 +16679,30 @@ fn visit_io_expr_args_mut(expr: &mut IoExpr, f: &mut impl FnMut(&mut IoArg)) {
         | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
         | IoExpr::PtrReadU32 { ptr, offset }
-        | IoExpr::PtrReadI64 { ptr, offset } => {
+        | IoExpr::PtrReadI64 { ptr, offset }
+        | IoExpr::AtomicLoadI64 { ptr, offset }
+        | IoExpr::AtomicLoadU32 { ptr, offset } => {
             f(ptr);
             f(offset);
         }
+        IoExpr::AtomicCasI64 {
+            ptr,
+            offset,
+            expected,
+            desired,
+        } => {
+            f(ptr);
+            f(offset);
+            f(expected);
+            f(desired);
+        }
+        IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+            f(ptr);
+            f(offset);
+            f(delta);
+        }
+        IoExpr::ThreadSpawn { arg, .. } => f(arg),
+        IoExpr::ThreadJoin { tid } => f(tid),
         IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => f(id),
         IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => f(index),
         IoExpr::ConstGet { idx, .. } => f(idx),
@@ -16424,11 +16960,14 @@ fn rename_io_stmts(stmts: &mut [IoStmt], prefix: &str) {
             | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
             | IoStmt::PtrWriteU32 { ptr, offset, val }
-            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+            | IoStmt::PtrWriteI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreU32 { ptr, offset, val } => {
                 rename_io_arg(ptr, prefix);
                 rename_io_arg(offset, prefix);
                 rename_io_arg(val, prefix);
             }
+            IoStmt::AtomicFence => {}
             IoStmt::ArrSet { arr, idx, val, .. } => {
                 rename_io_arg(arr, prefix);
                 rename_io_arg(idx, prefix);
@@ -16639,6 +17178,9 @@ fn capture_tail_into(stmts: &mut Vec<IoStmt>, target: &str, is_set: bool) {
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::AtomicStoreI64 { .. }
+            | IoStmt::AtomicStoreU32 { .. }
+            | IoStmt::AtomicFence
             | IoStmt::ArrSet { .. }
             | IoStmt::MemCopy { .. }
             | IoStmt::MemSet { .. }
@@ -17205,6 +17747,7 @@ fn visit_io_expr_args_ref(expr: &IoExpr, f: &mut impl FnMut(&IoArg)) {
         | IoExpr::ConstLen { .. }
         | IoExpr::MapNew
         | IoExpr::ClockNs
+        | IoExpr::CpuCount
         | IoExpr::HotswapPoll => {}
         IoExpr::BufGetU32 { buf, offset }
         | IoExpr::BufGetI64 { buf, offset }
@@ -17216,10 +17759,30 @@ fn visit_io_expr_args_ref(expr: &IoExpr, f: &mut impl FnMut(&IoArg)) {
         | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
         | IoExpr::PtrReadU32 { ptr, offset }
-        | IoExpr::PtrReadI64 { ptr, offset } => {
+        | IoExpr::PtrReadI64 { ptr, offset }
+        | IoExpr::AtomicLoadI64 { ptr, offset }
+        | IoExpr::AtomicLoadU32 { ptr, offset } => {
             f(ptr);
             f(offset);
         }
+        IoExpr::AtomicCasI64 {
+            ptr,
+            offset,
+            expected,
+            desired,
+        } => {
+            f(ptr);
+            f(offset);
+            f(expected);
+            f(desired);
+        }
+        IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+            f(ptr);
+            f(offset);
+            f(delta);
+        }
+        IoExpr::ThreadSpawn { arg, .. } => f(arg),
+        IoExpr::ThreadJoin { tid } => f(tid),
         IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => f(id),
         IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => f(index),
         IoExpr::ConstGet { idx, .. } => f(idx),
@@ -17463,11 +18026,14 @@ fn visit_io_stmts_args_ref(stmts: &[IoStmt], f: &mut impl FnMut(&IoArg)) {
             | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
             | IoStmt::PtrWriteU32 { ptr, offset, val }
-            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+            | IoStmt::PtrWriteI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreU32 { ptr, offset, val } => {
                 f(ptr);
                 f(offset);
                 f(val);
             }
+            IoStmt::AtomicFence => {}
             IoStmt::ArrSet { arr, idx, val, .. } => {
                 f(arr);
                 f(idx);
@@ -18362,6 +18928,29 @@ fn simplify_io_stmts(
                 resolve_known_arg(&mut val, known);
                 out.push(IoStmt::PtrWriteI64 { ptr, offset, val });
             }
+            IoStmt::AtomicStoreI64 {
+                mut ptr,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut ptr, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::AtomicStoreI64 { ptr, offset, val });
+            }
+            IoStmt::AtomicStoreU32 {
+                mut ptr,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut ptr, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::AtomicStoreU32 { ptr, offset, val });
+            }
+            IoStmt::AtomicFence => {
+                out.push(IoStmt::AtomicFence);
+            }
             IoStmt::ArrSet {
                 mut arr,
                 mut idx,
@@ -19093,7 +19682,14 @@ fn collect_cse_expr_effects(
     eff: &mut CseEffects,
 ) {
     match expr {
-        IoExpr::IoCall { .. } | IoExpr::ExtCall { .. } => {
+        IoExpr::IoCall { .. }
+        | IoExpr::ExtCall { .. }
+        | IoExpr::AtomicLoadI64 { .. }
+        | IoExpr::AtomicLoadU32 { .. }
+        | IoExpr::AtomicCasI64 { .. }
+        | IoExpr::AtomicFetchAddI64 { .. }
+        | IoExpr::ThreadSpawn { .. }
+        | IoExpr::ThreadJoin { .. } => {
             eff.mutated_any_nonfresh_bytes = true;
             eff.mutated_any_nonfresh_vecs = true;
             eff.mutated_regs = true;
@@ -19159,6 +19755,9 @@ fn collect_cse_stmt_effects(
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::AtomicStoreI64 { .. }
+            | IoStmt::AtomicStoreU32 { .. }
+            | IoStmt::AtomicFence
             | IoStmt::MemCopy { .. }
             | IoStmt::MemSet { .. } => {
                 eff.mutated_any_nonfresh_bytes = true;
@@ -19268,6 +19867,9 @@ fn cse_io_stmts(
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::AtomicStoreI64 { .. }
+            | IoStmt::AtomicStoreU32 { .. }
+            | IoStmt::AtomicFence
             | IoStmt::MemCopy { .. }
             | IoStmt::MemSet { .. } => {
                 table.invalidate_bytes(None, fresh_bytes);
@@ -19401,11 +20003,14 @@ fn add_side_effect_stmt_uses(stmt: &IoStmt, live: &mut HashSet<String>) {
         | IoStmt::PtrWriteU16 { ptr, offset, val }
         | IoStmt::PtrWriteI32 { ptr, offset, val }
         | IoStmt::PtrWriteU32 { ptr, offset, val }
-        | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+        | IoStmt::PtrWriteI64 { ptr, offset, val }
+        | IoStmt::AtomicStoreI64 { ptr, offset, val }
+        | IoStmt::AtomicStoreU32 { ptr, offset, val } => {
             add_arg_use(ptr, live);
             add_arg_use(offset, live);
             add_arg_use(val, live);
         }
+        IoStmt::AtomicFence => {}
         IoStmt::ArrSet { arr, idx, val, .. } => {
             add_arg_use(arr, live);
             add_arg_use(idx, live);

@@ -188,6 +188,59 @@ impl LiveRuntime {
         ))
     }
 
+    fn boot_worker_from_checked(
+        checked: CheckedModule,
+        cli_args: Vec<std::ffi::CString>,
+    ) -> Result<Self, RtError> {
+        let mut jit = UltraJit::new()?;
+        jit.compile_module_lazy(&checked)?;
+        let hash = checked.module.content_hash();
+        let state = checked.module.state.as_ref().map(StateSnapshot::initial);
+        let mut ffi = FfiRegistry::new();
+        let compiled_io = Rc::new(CompiledIoProgram::compile(0, &checked, &jit, &mut ffi)?);
+        let compiled_txs = checked
+            .module
+            .state
+            .as_ref()
+            .map(|s| compile_txs(s, &checked.module.txs))
+            .unwrap_or_default();
+        Ok(Self {
+            active: checked,
+            active_hash: hash,
+            state,
+            jit,
+            ffi,
+            compiled_io,
+            compiled_txs,
+            tx_slots: Vec::with_capacity(64),
+            history: Vec::new(),
+            epoch: 0,
+            steps_executed: 0,
+            cli_args,
+        })
+    }
+
+    fn spawn_thread_by_idx(&self, io_idx: usize, arg: i64) -> i64 {
+        let Some(routine) = self.compiled_io.routines.get(io_idx) else {
+            return 0;
+        };
+        if let Some(native_fn) = routine.native {
+            return ultra_jit::io_jit::ultra_thread_spawn_native(native_fn, arg);
+        }
+        let checked = self.active.clone();
+        let worker_name = routine.name.clone();
+        let cli_args = self.cli_args.clone();
+        match std::thread::Builder::new().spawn(move || {
+            let Ok(mut rt) = Self::boot_worker_from_checked(checked, cli_args) else {
+                return -1;
+            };
+            rt.run_io(&worker_name, &[arg], None).unwrap_or(-1)
+        }) {
+            Ok(handle) => ultra_jit::io_jit::ultra_thread_register(handle),
+            Err(_) => 0,
+        }
+    }
+
     /// Sets user CLI arguments exposed to `io` routines via `arg_count`, `arg_len`, and `arg_ptr`.
     pub fn set_cli_args<S: AsRef<str>>(&mut self, args: &[S]) {
         self.cli_args = args
@@ -811,6 +864,41 @@ impl LiveRuntime {
                         }
                     }
                 }
+                FastStmt::AtomicStoreI64 { ptr, offset, val } => {
+                    let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                    let addr = ptr_base.wrapping_add(off as usize);
+                    if ptr_base == 0 || (addr & 7) != 0 {
+                        return Err(RtError::Io(format!(
+                            "atomic_store_i64 requires non-null 8-byte aligned pointer, got 0x{addr:x}"
+                        )));
+                    }
+                    let v = resolve_fast_int(*val, base, stack, &prog.cstrings);
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let a = std::sync::atomic::AtomicI64::from_ptr(addr as *mut i64);
+                        a.store(v, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                FastStmt::AtomicStoreU32 { ptr, offset, val } => {
+                    let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                    let addr = ptr_base.wrapping_add(off as usize);
+                    if ptr_base == 0 || (addr & 3) != 0 {
+                        return Err(RtError::Io(format!(
+                            "atomic_store_u32 requires non-null 4-byte aligned pointer, got 0x{addr:x}"
+                        )));
+                    }
+                    let v = resolve_fast_int(*val, base, stack, &prog.cstrings) as u32;
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let a = std::sync::atomic::AtomicU32::from_ptr(addr as *mut u32);
+                        a.store(v, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                FastStmt::AtomicFence => {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
                 FastStmt::ArrSet {
                     arr,
                     idx,
@@ -1271,6 +1359,94 @@ impl LiveRuntime {
                 };
                 Ok(v)
             }
+            FastExpr::AtomicLoadI64 { ptr, offset } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                let addr = ptr_base.wrapping_add(off as usize);
+                if ptr_base == 0 || (addr & 7) != 0 {
+                    return Err(RtError::Io(format!(
+                        "atomic_load_i64 requires non-null 8-byte aligned pointer, got 0x{addr:x}"
+                    )));
+                }
+                #[allow(unsafe_code)]
+                let v = unsafe {
+                    std::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                };
+                Ok(v)
+            }
+            FastExpr::AtomicLoadU32 { ptr, offset } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                let addr = ptr_base.wrapping_add(off as usize);
+                if ptr_base == 0 || (addr & 3) != 0 {
+                    return Err(RtError::Io(format!(
+                        "atomic_load_u32 requires non-null 4-byte aligned pointer, got 0x{addr:x}"
+                    )));
+                }
+                #[allow(unsafe_code)]
+                let v = unsafe {
+                    std::sync::atomic::AtomicU32::from_ptr(addr as *mut u32)
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                };
+                Ok(i64::from(v))
+            }
+            FastExpr::AtomicCasI64 {
+                ptr,
+                offset,
+                expected,
+                desired,
+            } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                let addr = ptr_base.wrapping_add(off as usize);
+                if ptr_base == 0 || (addr & 7) != 0 {
+                    return Err(RtError::Io(format!(
+                        "atomic_cas_i64 requires non-null 8-byte aligned pointer, got 0x{addr:x}"
+                    )));
+                }
+                let exp = resolve_fast_int(*expected, base, stack, &prog.cstrings);
+                let des = resolve_fast_int(*desired, base, stack, &prog.cstrings);
+                #[allow(unsafe_code)]
+                let prev = unsafe {
+                    match std::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+                        .compare_exchange(
+                            exp,
+                            des,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        ) {
+                        Ok(p) | Err(p) => p,
+                    }
+                };
+                Ok(prev)
+            }
+            FastExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                let addr = ptr_base.wrapping_add(off as usize);
+                if ptr_base == 0 || (addr & 7) != 0 {
+                    return Err(RtError::Io(format!(
+                        "atomic_fetch_add_i64 requires non-null 8-byte aligned pointer, got 0x{addr:x}"
+                    )));
+                }
+                let d = resolve_fast_int(*delta, base, stack, &prog.cstrings);
+                #[allow(unsafe_code)]
+                let prev = unsafe {
+                    std::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+                        .fetch_add(d, std::sync::atomic::Ordering::SeqCst)
+                };
+                Ok(prev)
+            }
+            FastExpr::ThreadSpawn { io_idx, arg } => {
+                let a = resolve_fast_int(*arg, base, stack, &prog.cstrings);
+                Ok(self.spawn_thread_by_idx(*io_idx, a))
+            }
+            FastExpr::ThreadJoin { tid } => {
+                let t = resolve_fast_int(*tid, base, stack, &prog.cstrings);
+                Ok(ultra_jit::io_jit::ultra_thread_join(t))
+            }
+            FastExpr::CpuCount => Ok(ultra_jit::io_jit::ultra_cpu_count()),
             FastExpr::RegGet { reg_idx } => {
                 let snap = self.state.as_ref().ok_or(RtError::NoState)?;
                 Ok(snap.regs[*reg_idx])
@@ -2170,6 +2346,18 @@ extern "C" fn cb_buf_op(
     }
     if kind == 6 {
         return ctx.buffers.alloc_array(buf_ptr.max(1) as usize, off);
+    }
+    if kind == 10 {
+        let target_idx = if ctx.prog.epoch == ctx.rt.compiled_io.epoch {
+            buf_ptr as usize
+        } else {
+            let name = &ctx.prog.routines[buf_ptr as usize].name;
+            match ctx.rt.compiled_io.lookup_idx(name) {
+                Some(i) => i,
+                None => return 0,
+            }
+        };
+        return ctx.rt.spawn_thread_by_idx(target_idx, off);
     }
     if off < 0 {
         ctx.err = Some(RtError::Io(format!("buf_op negative offset {off}")));

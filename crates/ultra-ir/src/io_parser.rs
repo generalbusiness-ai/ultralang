@@ -1653,6 +1653,7 @@ fn desugar_parens(
     let proto_variant_flat_idx: Option<usize> = match toks.first().map(String::as_str) {
         Some("psend") => Some(3),
         Some("pcall") => Some(4),
+        Some("thread_spawn") => Some(1),
         _ => None,
     };
     let mut i = 0;
@@ -1769,6 +1770,15 @@ fn desugar_parens(
             pre.push(IoStmt::Let {
                 name: tmp.clone(),
                 expr: IoExpr::ClockNs,
+            });
+            flat.push(tmp);
+            i += 1;
+        } else if i > 0 && toks[i] == "cpu_count" {
+            let tmp = format!("__sub_{}", *tmp_counter);
+            *tmp_counter += 1;
+            pre.push(IoStmt::Let {
+                name: tmp.clone(),
+                expr: IoExpr::CpuCount,
             });
             flat.push(tmp);
             i += 1;
@@ -3815,6 +3825,43 @@ fn parse_io_stmts_until(
                         let val = parse_io_arg(&flat[3], *line_no)?;
                         out.push(IoStmt::PtrWriteI64 { ptr, offset, val });
                     }
+                    "atomic_store_i64" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message:
+                                    "atomic_store_i64 expects: atomic_store_i64 <ptr> <offset> <val>"
+                                        .into(),
+                            });
+                        }
+                        let ptr = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::AtomicStoreI64 { ptr, offset, val });
+                    }
+                    "atomic_store_u32" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message:
+                                    "atomic_store_u32 expects: atomic_store_u32 <ptr> <offset> <val>"
+                                        .into(),
+                            });
+                        }
+                        let ptr = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::AtomicStoreU32 { ptr, offset, val });
+                    }
+                    "atomic_fence" => {
+                        if flat.len() != 1 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message: "atomic_fence takes no arguments".into(),
+                            });
+                        }
+                        out.push(IoStmt::AtomicFence);
+                    }
                     "arr_set_u8" | "arr_set_i32" | "arr_set_i64" => {
                         if flat.len() != 4 {
                             return Err(ParseError {
@@ -4194,6 +4241,9 @@ fn parse_io_expr(
         if toks[0] == "clock_ns" {
             return Ok(IoExpr::ClockNs);
         }
+        if toks[0] == "cpu_count" {
+            return Ok(IoExpr::CpuCount);
+        }
         if toks[0] == "net_poll_new" {
             return Ok(IoExpr::ExtCall {
                 name: "net_poll_new".into(),
@@ -4395,6 +4445,96 @@ fn parse_io_expr(
                 ptr: parse_io_arg(&toks[1], line_no)?,
                 offset: parse_io_arg(&toks[2], line_no)?,
             })
+        }
+        "atomic_load_i64" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "atomic_load_i64 expects: atomic_load_i64 <ptr> <offset>".into(),
+                });
+            }
+            Ok(IoExpr::AtomicLoadI64 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "atomic_load_u32" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "atomic_load_u32 expects: atomic_load_u32 <ptr> <offset>".into(),
+                });
+            }
+            Ok(IoExpr::AtomicLoadU32 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "atomic_cas_i64" => {
+            if toks.len() != 5 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "atomic_cas_i64 expects: atomic_cas_i64 <ptr> <offset> <expected> <desired>".into(),
+                });
+            }
+            Ok(IoExpr::AtomicCasI64 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+                expected: parse_io_arg(&toks[3], line_no)?,
+                desired: parse_io_arg(&toks[4], line_no)?,
+            })
+        }
+        "atomic_fetch_add_i64" => {
+            if toks.len() != 4 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "atomic_fetch_add_i64 expects: atomic_fetch_add_i64 <ptr> <offset> <delta>".into(),
+                });
+            }
+            Ok(IoExpr::AtomicFetchAddI64 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+                delta: parse_io_arg(&toks[3], line_no)?,
+            })
+        }
+        "thread_spawn" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "thread_spawn expects: thread_spawn <io_fn> <arg_i64>".into(),
+                });
+            }
+            let func = toks[1].clone();
+            if func.starts_with('"') || func.parse::<i64>().is_ok() {
+                return Err(ParseError {
+                    line: line_no,
+                    message: format!("thread_spawn expects an io function name, got `{func}`"),
+                });
+            }
+            Ok(IoExpr::ThreadSpawn {
+                func,
+                arg: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "thread_join" => {
+            if toks.len() != 2 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "thread_join expects: thread_join <tid>".into(),
+                });
+            }
+            Ok(IoExpr::ThreadJoin {
+                tid: parse_io_arg(&toks[1], line_no)?,
+            })
+        }
+        "cpu_count" => {
+            if toks.len() != 1 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "cpu_count takes no arguments".into(),
+                });
+            }
+            Ok(IoExpr::CpuCount)
         }
         "reg_get" => Ok(IoExpr::RegGet {
             reg: toks[1].clone(),

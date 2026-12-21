@@ -833,6 +833,22 @@ fn check_and_infer_handle_expr(
             require_raw_ptr(io_name, "`ptr_read_i64`", ptr, env)?;
             Ok(HandleProv::MayBeHandle)
         }
+        IoExpr::AtomicLoadI64 { ptr, .. } => {
+            require_raw_ptr(io_name, "`atomic_load_i64`", ptr, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::AtomicCasI64 { ptr, .. } => {
+            require_raw_ptr(io_name, "`atomic_cas_i64`", ptr, env)?;
+            Ok(HandleProv::MayBeHandle)
+        }
+        IoExpr::AtomicLoadU32 { ptr, .. } => {
+            require_raw_ptr(io_name, "`atomic_load_u32`", ptr, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
+        IoExpr::AtomicFetchAddI64 { ptr, .. } => {
+            require_raw_ptr(io_name, "`atomic_fetch_add_i64`", ptr, env)?;
+            Ok(HandleProv::ScalarNonHandle)
+        }
         IoExpr::PtrReadU8 { ptr, .. }
         | IoExpr::PtrReadU16 { ptr, .. }
         | IoExpr::PtrReadI32 { ptr, .. }
@@ -882,6 +898,9 @@ fn check_and_infer_handle_expr(
         | IoExpr::ArgLen { .. }
         | IoExpr::HotswapPoll
         | IoExpr::ClockNs
+        | IoExpr::ThreadSpawn { .. }
+        | IoExpr::ThreadJoin { .. }
+        | IoExpr::CpuCount
         | IoExpr::SleepUs { .. }
         | IoExpr::MemEq { .. }
         | IoExpr::MemFind { .. }
@@ -958,7 +977,9 @@ fn check_handle_stmts(
             | IoStmt::PtrWriteU16 { ptr, .. }
             | IoStmt::PtrWriteI32 { ptr, .. }
             | IoStmt::PtrWriteU32 { ptr, .. }
-            | IoStmt::PtrWriteI64 { ptr, .. } => {
+            | IoStmt::PtrWriteI64 { ptr, .. }
+            | IoStmt::AtomicStoreI64 { ptr, .. }
+            | IoStmt::AtomicStoreU32 { ptr, .. } => {
                 require_raw_ptr(io_name, "`ptr_write`", ptr, env)?;
             }
             IoStmt::BufSetU8 { buf, .. }
@@ -1036,6 +1057,7 @@ fn check_handle_stmts(
             IoStmt::Return { expr: None }
             | IoStmt::Exit { .. }
             | IoStmt::Probe { .. }
+            | IoStmt::AtomicFence
             | IoStmt::Break
             | IoStmt::Continue
             | IoStmt::MemCopy { .. }
@@ -1123,7 +1145,7 @@ fn check_io_expr_vars(
         IoExpr::ConstGet { idx, .. } => check_io_arg(idx, bound_vars),
         IoExpr::ConstLen { .. } | IoExpr::RegGet { .. } | IoExpr::TblCount { .. }
         | IoExpr::RelCount { .. } | IoExpr::ArgCount | IoExpr::HotswapPoll
-        | IoExpr::MapNew | IoExpr::ClockNs | IoExpr::BufAlloc { .. } => Ok(()),
+        | IoExpr::MapNew | IoExpr::ClockNs | IoExpr::CpuCount | IoExpr::BufAlloc { .. } => Ok(()),
         IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => check_io_arg(id, bound_vars),
         IoExpr::BufGetU32 { buf, offset }
         | IoExpr::BufGetI64 { buf, offset }
@@ -1135,10 +1157,30 @@ fn check_io_expr_vars(
         | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
         | IoExpr::PtrReadU32 { ptr, offset }
-        | IoExpr::PtrReadI64 { ptr, offset } => {
+        | IoExpr::PtrReadI64 { ptr, offset }
+        | IoExpr::AtomicLoadI64 { ptr, offset }
+        | IoExpr::AtomicLoadU32 { ptr, offset } => {
             check_io_arg(ptr, bound_vars)?;
             check_io_arg(offset, bound_vars)
         }
+        IoExpr::AtomicCasI64 {
+            ptr,
+            offset,
+            expected,
+            desired,
+        } => {
+            check_io_arg(ptr, bound_vars)?;
+            check_io_arg(offset, bound_vars)?;
+            check_io_arg(expected, bound_vars)?;
+            check_io_arg(desired, bound_vars)
+        }
+        IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+            check_io_arg(ptr, bound_vars)?;
+            check_io_arg(offset, bound_vars)?;
+            check_io_arg(delta, bound_vars)
+        }
+        IoExpr::ThreadSpawn { arg, .. } => check_io_arg(arg, bound_vars),
+        IoExpr::ThreadJoin { tid } => check_io_arg(tid, bound_vars),
         IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => check_io_arg(index, bound_vars),
         IoExpr::MemEq { a, b, len } => {
             check_io_arg(a, bound_vars)?;
@@ -1377,11 +1419,14 @@ fn check_io_stmts(
             | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
             | IoStmt::PtrWriteU32 { ptr, offset, val }
-            | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+            | IoStmt::PtrWriteI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreI64 { ptr, offset, val }
+            | IoStmt::AtomicStoreU32 { ptr, offset, val } => {
                 check_io_arg(ptr, bound_vars).map_err(err)?;
                 check_io_arg(offset, bound_vars).map_err(err)?;
                 check_io_arg(val, bound_vars).map_err(err)?;
             }
+            IoStmt::AtomicFence => {}
             IoStmt::ArrSet { arr, idx, val, .. } => {
                 check_io_arg(arr, bound_vars).map_err(err)?;
                 check_io_arg(idx, bound_vars).map_err(err)?;
@@ -1672,6 +1717,34 @@ fn check_io_expr(
                 ));
             }
         }
+        IoExpr::ThreadSpawn { func, .. } => {
+            let expected = io_sigs.get(func).ok_or_else(|| {
+                if test_names.contains(func) {
+                    format!("cannot pass `test` `{func}` to `thread_spawn`")
+                } else if fn_sigs.contains_key(func) {
+                    format!(
+                        "thread_spawn target `{func}` is a pure `fn`; expected an `io` routine taking 1 `i64` argument"
+                    )
+                } else if tx_sigs.contains_key(func) {
+                    format!(
+                        "thread_spawn target `{func}` is a `tx`; expected an `io` routine taking 1 `i64` argument"
+                    )
+                } else {
+                    format!("unknown io `{func}` in `thread_spawn`")
+                }
+            })?;
+            if *expected != 1 {
+                return Err(format!(
+                    "thread_spawn target io `{func}` must take exactly 1 `i64` argument, but takes {expected}"
+                ));
+            }
+        }
+        IoExpr::ThreadJoin { .. }
+        | IoExpr::CpuCount
+        | IoExpr::AtomicLoadI64 { .. }
+        | IoExpr::AtomicLoadU32 { .. }
+        | IoExpr::AtomicCasI64 { .. }
+        | IoExpr::AtomicFetchAddI64 { .. } => {}
         IoExpr::IoCall { func, args } => {
             let expected = io_sigs.get(func).ok_or_else(|| {
                 if test_names.contains(func) {
@@ -2890,5 +2963,76 @@ end
                 "for `{call_stmt}` got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn rfd0018_thread_spawn_static_validation() {
+        // Valid: `io` taking exactly 1 `i64` parameter.
+        let ok = r#"
+io worker (arg:i64)
+  return arg + 1
+
+io main ()
+  t = thread_spawn worker 41
+  r = thread_join t
+  n = cpu_count
+  return r + n
+"#;
+        check_module(parse_module(ok).unwrap()).unwrap();
+
+        // Reject unknown target.
+        let bad_undef = r#"
+io main ()
+  t = thread_spawn missing_worker 0
+  return t
+"#;
+        let err = check_module(parse_module(bad_undef).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("unknown io `missing_worker`"), "{err}");
+
+        // Reject wrong arity (0 params).
+        let bad_arity0 = r#"
+io worker0 ()
+  return 0
+
+io main ()
+  return thread_spawn worker0 0
+"#;
+        let err = check_module(parse_module(bad_arity0).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("must take exactly 1 `i64` argument"), "{err}");
+
+        // Reject wrong arity (2 params).
+        let bad_arity2 = r#"
+io worker2 (a:i64, b:i64)
+  return a + b
+
+io main ()
+  return thread_spawn worker2 0
+"#;
+        let err = check_module(parse_module(bad_arity2).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("must take exactly 1 `i64` argument"), "{err}");
+
+        // Reject pure `fn` target.
+        let bad_fn = r#"
+fn pure_fn (x:i64) -> i64
+  add x 1
+end
+
+io main ()
+  return thread_spawn pure_fn 0
+"#;
+        let err = check_module(parse_module(bad_fn).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("is a pure `fn`"), "{err}");
+
+        // Reject `test` target.
+        let bad_test = r#"
+test my_t
+  assert 1
+end
+
+io main ()
+  return thread_spawn my_t 0
+"#;
+        let err = check_module(parse_module(bad_test).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("cannot pass `test`"), "{err}");
     }
 }

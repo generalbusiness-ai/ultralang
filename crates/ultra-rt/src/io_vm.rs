@@ -94,6 +94,33 @@ pub enum FastExpr {
         ptr: FastArg,
         offset: FastArg,
     },
+    AtomicLoadI64 {
+        ptr: FastArg,
+        offset: FastArg,
+    },
+    AtomicLoadU32 {
+        ptr: FastArg,
+        offset: FastArg,
+    },
+    AtomicCasI64 {
+        ptr: FastArg,
+        offset: FastArg,
+        expected: FastArg,
+        desired: FastArg,
+    },
+    AtomicFetchAddI64 {
+        ptr: FastArg,
+        offset: FastArg,
+        delta: FastArg,
+    },
+    ThreadSpawn {
+        io_idx: usize,
+        arg: FastArg,
+    },
+    ThreadJoin {
+        tid: FastArg,
+    },
+    CpuCount,
     RegGet {
         reg_idx: usize,
     },
@@ -463,6 +490,17 @@ pub enum FastStmt {
         offset: FastArg,
         val: FastArg,
     },
+    AtomicStoreI64 {
+        ptr: FastArg,
+        offset: FastArg,
+        val: FastArg,
+    },
+    AtomicStoreU32 {
+        ptr: FastArg,
+        offset: FastArg,
+        val: FastArg,
+    },
+    AtomicFence,
     ArrSet {
         arr: FastArg,
         idx: FastArg,
@@ -829,6 +867,23 @@ impl<'a> SlotCompiler<'a> {
                         val: self.resolve_int_arg(val)?,
                     });
                 }
+                IoStmt::AtomicStoreI64 { ptr, offset, val } => {
+                    out.push(FastStmt::AtomicStoreI64 {
+                        ptr: self.resolve_int_arg(ptr)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::AtomicStoreU32 { ptr, offset, val } => {
+                    out.push(FastStmt::AtomicStoreU32 {
+                        ptr: self.resolve_int_arg(ptr)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::AtomicFence => {
+                    out.push(FastStmt::AtomicFence);
+                }
                 IoStmt::ArrSet {
                     arr,
                     idx,
@@ -1146,6 +1201,44 @@ impl<'a> SlotCompiler<'a> {
                 ptr: self.resolve_int_arg(ptr)?,
                 offset: self.resolve_int_arg(offset)?,
             }),
+            IoExpr::AtomicLoadI64 { ptr, offset } => Ok(FastExpr::AtomicLoadI64 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+            }),
+            IoExpr::AtomicLoadU32 { ptr, offset } => Ok(FastExpr::AtomicLoadU32 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+            }),
+            IoExpr::AtomicCasI64 {
+                ptr,
+                offset,
+                expected,
+                desired,
+            } => Ok(FastExpr::AtomicCasI64 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+                expected: self.resolve_int_arg(expected)?,
+                desired: self.resolve_int_arg(desired)?,
+            }),
+            IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => Ok(FastExpr::AtomicFetchAddI64 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+                delta: self.resolve_int_arg(delta)?,
+            }),
+            IoExpr::ThreadSpawn { func, arg } => {
+                let &io_idx = self
+                    .io_map
+                    .get(func)
+                    .ok_or_else(|| RtError::UnknownIo(func.clone()))?;
+                Ok(FastExpr::ThreadSpawn {
+                    io_idx,
+                    arg: self.resolve_int_arg(arg)?,
+                })
+            }
+            IoExpr::ThreadJoin { tid } => Ok(FastExpr::ThreadJoin {
+                tid: self.resolve_int_arg(tid)?,
+            }),
+            IoExpr::CpuCount => Ok(FastExpr::CpuCount),
             IoExpr::RegGet { reg } => {
                 let schema = self
                     .checked

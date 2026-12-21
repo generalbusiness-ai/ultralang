@@ -11,16 +11,152 @@ use crate::{
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind,
-    Value as ClVal, types,
+    AbiParam, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, StackSlot,
+    StackSlotData, StackSlotKind, Value as ClVal, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module as ClModule};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use ultra_check::CheckedModule;
 use ultra_ir::{ContentHash, IoArg, IoDef, IoExpr, IoStmt};
+
+struct ThreadRegistry {
+    next_tid: i64,
+    handles: HashMap<i64, std::thread::JoinHandle<i64>>,
+}
+
+fn thread_registry() -> &'static Mutex<ThreadRegistry> {
+    static REG: OnceLock<Mutex<ThreadRegistry>> = OnceLock::new();
+    REG.get_or_init(|| {
+        Mutex::new(ThreadRegistry {
+            next_tid: 1,
+            handles: HashMap::new(),
+        })
+    })
+}
+
+/// Registers an OS thread handle and returns a unique positive opaque `tid`.
+pub fn ultra_thread_register(handle: std::thread::JoinHandle<i64>) -> i64 {
+    let mut reg = match thread_registry().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let tid = reg.next_tid;
+    reg.next_tid = reg.next_tid.saturating_add(1);
+    reg.handles.insert(tid, handle);
+    tid
+}
+
+/// Spawns a real OS thread running a compiled native `io` routine `func(&[arg]) -> i64`.
+pub fn ultra_thread_spawn_native(func: NativeIoFn, arg: i64) -> i64 {
+    let fn_addr = func as usize;
+    match std::thread::Builder::new().spawn(move || {
+        #[allow(unsafe_code)]
+        let f: NativeIoFn = unsafe { std::mem::transmute(fn_addr) };
+        let mark = ultra_collections_mark();
+        let args = [arg];
+        let res = f(args.as_ptr());
+        ultra_collections_reclaim(mark, 0);
+        res
+    }) {
+        Ok(handle) => ultra_thread_register(handle),
+        Err(_) => 0,
+    }
+}
+
+/// Joins an OS thread handle created by `thread_spawn` and returns its `i64` result.
+/// Safely rejects invalid (`<= 0`, unknown) and double-join handles by returning `-1`.
+pub extern "C" fn ultra_thread_join(tid: i64) -> i64 {
+    if tid <= 0 {
+        return -1;
+    }
+    let handle = {
+        let mut reg = match thread_registry().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        reg.handles.remove(&tid)
+    };
+    match handle {
+        Some(h) => h.join().unwrap_or(-1),
+        None => -1,
+    }
+}
+
+/// Returns the hardware logical CPU count (`>= 1`).
+pub extern "C" fn ultra_cpu_count() -> i64 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as i64)
+        .unwrap_or(1)
+        .max(1)
+}
+
+pub(crate) fn emit_atomic_load_i64(b: &mut FunctionBuilder<'_>, ptr: ClVal, off: ClVal) -> ClVal {
+    let addr = b.ins().iadd(ptr, off);
+    b.ins().atomic_load(types::I64, MemFlagsData::new(), addr)
+}
+
+pub(crate) fn emit_atomic_load_u32(b: &mut FunctionBuilder<'_>, ptr: ClVal, off: ClVal) -> ClVal {
+    let addr = b.ins().iadd(ptr, off);
+    let v32 = b.ins().atomic_load(types::I32, MemFlagsData::new(), addr);
+    b.ins().uextend(types::I64, v32)
+}
+
+pub(crate) fn emit_atomic_store_i64(
+    b: &mut FunctionBuilder<'_>,
+    ptr: ClVal,
+    off: ClVal,
+    val: ClVal,
+) {
+    let addr = b.ins().iadd(ptr, off);
+    b.ins().atomic_store(MemFlagsData::new(), val, addr);
+}
+
+pub(crate) fn emit_atomic_store_u32(
+    b: &mut FunctionBuilder<'_>,
+    ptr: ClVal,
+    off: ClVal,
+    val: ClVal,
+) {
+    let addr = b.ins().iadd(ptr, off);
+    let v32 = b.ins().ireduce(types::I32, val);
+    b.ins().atomic_store(MemFlagsData::new(), v32, addr);
+}
+
+pub(crate) fn emit_atomic_cas_i64(
+    b: &mut FunctionBuilder<'_>,
+    ptr: ClVal,
+    off: ClVal,
+    expected: ClVal,
+    desired: ClVal,
+) -> ClVal {
+    let addr = b.ins().iadd(ptr, off);
+    b.ins()
+        .atomic_cas(MemFlagsData::new(), addr, expected, desired)
+}
+
+pub(crate) fn emit_atomic_fetch_add_i64(
+    b: &mut FunctionBuilder<'_>,
+    ptr: ClVal,
+    off: ClVal,
+    delta: ClVal,
+) -> ClVal {
+    let addr = b.ins().iadd(ptr, off);
+    b.ins().atomic_rmw(
+        types::I64,
+        MemFlagsData::new(),
+        AtomicRmwOp::Add,
+        addr,
+        delta,
+    )
+}
+
+pub(crate) fn emit_atomic_fence(b: &mut FunctionBuilder<'_>) {
+    b.ins().fence();
+}
 
 /// Native compiled pure-compute `io` routine: takes pointer to `args: [i64; param_count]` -> `i64`.
 pub type NativeIoFn = extern "C" fn(*const i64) -> i64;
@@ -4232,11 +4368,14 @@ fn stmts_eligible(
         | IoStmt::PtrWriteU16 { ptr, offset, val }
         | IoStmt::PtrWriteI32 { ptr, offset, val }
         | IoStmt::PtrWriteU32 { ptr, offset, val }
-        | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+        | IoStmt::PtrWriteI64 { ptr, offset, val }
+        | IoStmt::AtomicStoreI64 { ptr, offset, val }
+        | IoStmt::AtomicStoreU32 { ptr, offset, val } => {
             arg_is_non_buf_int(ptr, local_bufs)
                 && arg_is_non_buf_int(offset, local_bufs)
                 && arg_is_non_buf_int(val, local_bufs)
         }
+        IoStmt::AtomicFence => true,
         IoStmt::ArrSet { arr, idx, val, .. } => {
             arg_is_non_buf_int(arr, local_bufs)
                 && arg_is_non_buf_int(idx, local_bufs)
@@ -4363,9 +4502,30 @@ fn expr_eligible(
         | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
         | IoExpr::PtrReadU32 { ptr, offset }
-        | IoExpr::PtrReadI64 { ptr, offset } => {
+        | IoExpr::PtrReadI64 { ptr, offset }
+        | IoExpr::AtomicLoadI64 { ptr, offset }
+        | IoExpr::AtomicLoadU32 { ptr, offset } => {
             arg_is_non_buf_int(ptr, local_bufs) && arg_is_non_buf_int(offset, local_bufs)
         }
+        IoExpr::AtomicCasI64 {
+            ptr,
+            offset,
+            expected,
+            desired,
+        } => {
+            arg_is_non_buf_int(ptr, local_bufs)
+                && arg_is_non_buf_int(offset, local_bufs)
+                && arg_is_non_buf_int(expected, local_bufs)
+                && arg_is_non_buf_int(desired, local_bufs)
+        }
+        IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+            arg_is_non_buf_int(ptr, local_bufs)
+                && arg_is_non_buf_int(offset, local_bufs)
+                && arg_is_non_buf_int(delta, local_bufs)
+        }
+        IoExpr::ThreadJoin { tid } => arg_is_non_buf_int(tid, local_bufs),
+        IoExpr::CpuCount => true,
+        IoExpr::ThreadSpawn { .. } => false,
         IoExpr::BufGetU32 { buf, offset }
         | IoExpr::BufGetI64 { buf, offset }
         | IoExpr::BufGetU8 { buf, offset } => {
@@ -5052,6 +5212,21 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 IoStmt::PtrWriteI64 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 8)?;
                 }
+                IoStmt::AtomicStoreI64 { ptr, offset, val } => {
+                    let vp = self.eval_arg(ptr)?;
+                    let vo = self.eval_arg(offset)?;
+                    let vv = self.eval_arg(val)?;
+                    emit_atomic_store_i64(self.b, vp, vo, vv);
+                }
+                IoStmt::AtomicStoreU32 { ptr, offset, val } => {
+                    let vp = self.eval_arg(ptr)?;
+                    let vo = self.eval_arg(offset)?;
+                    let vv = self.eval_arg(val)?;
+                    emit_atomic_store_u32(self.b, vp, vo, vv);
+                }
+                IoStmt::AtomicFence => {
+                    emit_atomic_fence(self.b);
+                }
                 IoStmt::ArrSet {
                     arr,
                     idx,
@@ -5497,6 +5672,49 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
             IoExpr::PtrReadI32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4, false),
             IoExpr::PtrReadU32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4, true),
             IoExpr::PtrReadI64 { ptr, offset } => self.emit_ptr_read(ptr, offset, 8, false),
+            IoExpr::AtomicLoadI64 { ptr, offset } => {
+                let vp = self.eval_arg(ptr)?;
+                let vo = self.eval_arg(offset)?;
+                Ok(emit_atomic_load_i64(self.b, vp, vo))
+            }
+            IoExpr::AtomicLoadU32 { ptr, offset } => {
+                let vp = self.eval_arg(ptr)?;
+                let vo = self.eval_arg(offset)?;
+                Ok(emit_atomic_load_u32(self.b, vp, vo))
+            }
+            IoExpr::AtomicCasI64 {
+                ptr,
+                offset,
+                expected,
+                desired,
+            } => {
+                let vp = self.eval_arg(ptr)?;
+                let vo = self.eval_arg(offset)?;
+                let ve = self.eval_arg(expected)?;
+                let vd = self.eval_arg(desired)?;
+                Ok(emit_atomic_cas_i64(self.b, vp, vo, ve, vd))
+            }
+            IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+                let vp = self.eval_arg(ptr)?;
+                let vo = self.eval_arg(offset)?;
+                let vd = self.eval_arg(delta)?;
+                Ok(emit_atomic_fetch_add_i64(self.b, vp, vo, vd))
+            }
+            IoExpr::ThreadJoin { tid } => {
+                let vt = self.eval_arg(tid)?;
+                Ok(emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    ultra_thread_join as *const () as usize,
+                    &[vt],
+                ))
+            }
+            IoExpr::CpuCount => Ok(emit_intrinsic_call(
+                self.b,
+                self.ptr_ty,
+                ultra_cpu_count as *const () as usize,
+                &[],
+            )),
             IoExpr::FnCall { func, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {

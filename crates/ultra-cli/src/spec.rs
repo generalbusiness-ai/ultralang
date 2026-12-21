@@ -95,6 +95,7 @@ io main ()
 
 - UltraTrace (RFD0009): `probe "name" [a0] [a1]` (0/1/2 i64 args; 0-cycle dormant `nop`; Linux `.note.stapsdt` USDT + macOS `LC_SYMTAB`).
   `ultrac build|run --native --trace` + `ULTRA_TRACE=time|alloc|out.json|out.folded`; `ultrac build --native --target all` emits all 10 targets in one shot.
+- Atomics & OS Threads (RFD0018): `atomic_load_i64 p off`, `atomic_store_i64 p off v`, `atomic_cas_i64 p off exp des` (returns prev i64), `atomic_fetch_add_i64 p off d` (returns prev i64), `atomic_load_u32 p off`, `atomic_store_u32 p off v`, `atomic_fence`; `thread_spawn io_fn arg` (>0 tid / 0 err), `thread_join tid` (ret i64 / -1 invalid|double-join), `cpu_count` (>=1).
 - Tests: `test name ... end` (0-arg; `assert cond`, `assert_eq a b`, `assert_ne a b`; fresh state per test; excluded from `ultra build` & `use std/*`).
 
 ## 4. CLI (`ultra`)

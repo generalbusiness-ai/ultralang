@@ -754,6 +754,315 @@ io macho_build_arm64_exe_symtab (code_buf:bytes, data_buf:bytes, sym_names:bytes
 
   return bytes_len out_buf
 
+# RFD0018: Emits a complete, ad-hoc signed Apple Silicon ARM64 Mach-O 64-bit executable
+# with a 16 KiB `__DATA_CONST __got` segment and `LC_DYLD_CHAINED_FIXUPS` binding
+# `_pthread_create` (GOT+0) and `_pthread_join` (GOT+8) from `/usr/lib/libSystem.B.dylib`.
+# Only called when the compiled program uses OS threads (`thread_spawn`/`thread_join`),
+# keeping `nm -u` 100% empty for all non-threaded binaries!
+io macho_build_arm64_exe_pthreads (code_buf:bytes, data_buf:bytes, out_buf:bytes)
+  if code_buf == 0 || out_buf == 0
+    return 0
+  end
+  bytes_clear out_buf
+
+  page_size = 16384
+  text_off = 1024
+  vm_base = 0x100000000
+  code_len = bytes_len code_buf
+  data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
+  nsects = if data_len > 0 then 2 else 1 end
+
+  text_end = text_off + code_len + data_len
+  text_size = ((text_end + 16383) >> 14) << 14
+  if text_size < page_size
+    text_size = page_size
+  end
+
+  got_size = page_size
+  linkedit_off = text_size + got_size
+  fixups_size = 120
+  sig_off = linkedit_off + 128
+
+  ident_off = 88
+  ident_len = 6
+  hash_off = ident_off + ident_len
+  n_code_slots = (sig_off + 4095) >> 12
+  cd_len = hash_off + (n_code_slots << 5)
+  sig_size = 20 + cd_len
+  linkedit_filesz = 128 + sig_size
+  linkedit_vmsize = ((linkedit_filesz + 16383) >> 14) << 14
+  if linkedit_vmsize < page_size
+    linkedit_vmsize = page_size
+  end
+
+  # 10 load commands:
+  #   0: LC_SEGMENT_64 __PAGEZERO    (72)
+  #   1: LC_SEGMENT_64 __TEXT        (72 + 80 * nsects)
+  #   2: LC_SEGMENT_64 __DATA_CONST  (72 + 80 = 152)
+  #   3: LC_SEGMENT_64 __LINKEDIT    (72)
+  #   4: LC_DYLD_CHAINED_FIXUPS      (16)
+  #   5: LC_LOAD_DYLINKER            (32)
+  #   6: LC_LOAD_DYLIB               (56)
+  #   7: LC_BUILD_VERSION            (24)
+  #   8: LC_MAIN                     (24)
+  #   9: LC_CODE_SIGNATURE           (16)
+  text_cmdsize = 72 + (80 * nsects)
+  sizeofcmds = 72 + text_cmdsize + 152 + 72 + 16 + 32 + 56 + 24 + 24 + 16
+
+  # --- mach_header_64 (32 bytes) ---
+  __macho_u32_le out_buf 0xfeedfacf
+  __macho_u32_le out_buf 0x0100000c
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 2
+  __macho_u32_le out_buf 10
+  __macho_u32_le out_buf sizeofcmds
+  __macho_u32_le out_buf 0x00200085
+  __macho_u32_le out_buf 0
+
+  # --- 0: __PAGEZERO ---
+  __macho_u32_le out_buf 0x19
+  __macho_u32_le out_buf 72
+  __macho_fixed16 out_buf "__PAGEZERO" 10
+  __macho_u64_le out_buf 0
+  __macho_u64_le out_buf vm_base
+  __macho_u64_le out_buf 0
+  __macho_u64_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+
+  # --- 1: __TEXT ---
+  __macho_u32_le out_buf 0x19
+  __macho_u32_le out_buf text_cmdsize
+  __macho_fixed16 out_buf "__TEXT" 6
+  __macho_u64_le out_buf vm_base
+  __macho_u64_le out_buf text_size
+  __macho_u64_le out_buf 0
+  __macho_u64_le out_buf text_size
+  __macho_u32_le out_buf 5
+  __macho_u32_le out_buf 5
+  __macho_u32_le out_buf nsects
+  __macho_u32_le out_buf 0
+
+  __macho_fixed16 out_buf "__text" 6
+  __macho_fixed16 out_buf "__TEXT" 6
+  __macho_u64_le out_buf (vm_base + text_off)
+  __macho_u64_le out_buf code_len
+  __macho_u32_le out_buf text_off
+  __macho_u32_le out_buf 2
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0x80000400
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+
+  if data_len > 0
+    __macho_fixed16 out_buf "__const" 7
+    __macho_fixed16 out_buf "__TEXT" 6
+    __macho_u64_le out_buf (vm_base + text_off + code_len)
+    __macho_u64_le out_buf data_len
+    __macho_u32_le out_buf (text_off + code_len)
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+    __macho_u32_le out_buf 0
+  end
+
+  # --- 2: __DATA_CONST (16 KiB, 1 section __got) ---
+  __macho_u32_le out_buf 0x19
+  __macho_u32_le out_buf 152
+  __macho_fixed16 out_buf "__DATA_CONST" 12
+  __macho_u64_le out_buf (vm_base + text_size)
+  __macho_u64_le out_buf got_size
+  __macho_u64_le out_buf text_size
+  __macho_u64_le out_buf got_size
+  __macho_u32_le out_buf 3
+  __macho_u32_le out_buf 3
+  __macho_u32_le out_buf 1
+  __macho_u32_le out_buf 0x10
+
+  __macho_fixed16 out_buf "__got" 5
+  __macho_fixed16 out_buf "__DATA_CONST" 12
+  __macho_u64_le out_buf (vm_base + text_size)
+  __macho_u64_le out_buf 16
+  __macho_u32_le out_buf text_size
+  __macho_u32_le out_buf 3
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 6
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+
+  # --- 3: __LINKEDIT ---
+  __macho_u32_le out_buf 0x19
+  __macho_u32_le out_buf 72
+  __macho_fixed16 out_buf "__LINKEDIT" 10
+  __macho_u64_le out_buf (vm_base + linkedit_off)
+  __macho_u64_le out_buf linkedit_vmsize
+  __macho_u64_le out_buf linkedit_off
+  __macho_u64_le out_buf linkedit_filesz
+  __macho_u32_le out_buf 1
+  __macho_u32_le out_buf 1
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0
+
+  # --- 4: LC_DYLD_CHAINED_FIXUPS (0x80000034) ---
+  __macho_u32_le out_buf 0x80000034
+  __macho_u32_le out_buf 16
+  __macho_u32_le out_buf linkedit_off
+  __macho_u32_le out_buf fixups_size
+
+  # --- 5: LC_LOAD_DYLINKER ---
+  __macho_u32_le out_buf 0x0e
+  __macho_u32_le out_buf 32
+  __macho_u32_le out_buf 12
+  bytes_push out_buf "/usr/lib/dyld" 13
+  __macho_zeros out_buf 7
+
+  # --- 6: LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib, ordinal 1) ---
+  __macho_u32_le out_buf 0x0c
+  __macho_u32_le out_buf 56
+  __macho_u32_le out_buf 24
+  __macho_u32_le out_buf 2
+  __macho_u32_le out_buf 0x054f0000
+  __macho_u32_le out_buf 0x00010000
+  bytes_push out_buf "/usr/lib/libSystem.B.dylib" 26
+  __macho_zeros out_buf 6
+
+  # --- 7: LC_BUILD_VERSION ---
+  __macho_u32_le out_buf 0x32
+  __macho_u32_le out_buf 24
+  __macho_u32_le out_buf 1
+  __macho_u32_le out_buf 0x000e0000
+  __macho_u32_le out_buf 0x000e0000
+  __macho_u32_le out_buf 0
+
+  # --- 8: LC_MAIN ---
+  __macho_u32_le out_buf 0x80000028
+  __macho_u32_le out_buf 24
+  __macho_u64_le out_buf text_off
+  __macho_u64_le out_buf 0
+
+  # --- 9: LC_CODE_SIGNATURE ---
+  __macho_u32_le out_buf 0x1d
+  __macho_u32_le out_buf 16
+  __macho_u32_le out_buf sig_off
+  __macho_u32_le out_buf sig_size
+
+  # Pad headers to 0x400
+  __macho_zeros out_buf (text_off - (bytes_len out_buf))
+
+  # Emit __text + __const
+  if code_len > 0
+    bytes_push out_buf code_buf
+  end
+  if data_len > 0
+    bytes_push out_buf data_buf
+  end
+  __macho_zeros out_buf (text_size - (bytes_len out_buf))
+
+  # Emit __DATA_CONST __got: 2 chained 64-bit bind entries (DYLD_CHAINED_PTR_64)
+  # Slot 0 (offset 0): bind=1 (bit 63), next=2 (8B stride, bits 51..62), ordinal=0 (_pthread_create)
+  __macho_u32_le out_buf 0
+  __macho_u32_le out_buf 0x80100000
+  # Slot 1 (offset 8): bind=1 (bit 63), next=0, ordinal=1 (_pthread_join)
+  __macho_u32_le out_buf 1
+  __macho_u32_le out_buf 0x80000000
+  __macho_zeros out_buf (got_size - 16)
+
+  # Emit __LINKEDIT: dyld_chained_fixups (120 bytes + 8 bytes pad = 128)
+  # Header (28 bytes + 4 pad = 32)
+  __macho_u32_le out_buf 0              # fixups_version = 0
+  __macho_u32_le out_buf 32             # starts_offset
+  __macho_u32_le out_buf 80             # imports_offset
+  __macho_u32_le out_buf 88             # symbols_offset
+  __macho_u32_le out_buf 2              # imports_count
+  __macho_u32_le out_buf 1              # DYLD_CHAINED_IMPORT
+  __macho_u32_le out_buf 0              # symbols_format
+  __macho_u32_le out_buf 0              # pad to 32
+  # dyld_chained_starts_in_image (20 bytes + 4 pad = 24 -> offset 56)
+  __macho_u32_le out_buf 4              # seg_count (PAGEZERO, TEXT, DATA_CONST, LINKEDIT)
+  __macho_u32_le out_buf 0              # seg 0
+  __macho_u32_le out_buf 0              # seg 1
+  __macho_u32_le out_buf 24             # seg 2 (__DATA_CONST) at starts_offset + 24 = 56
+  __macho_u32_le out_buf 0              # seg 3
+  __macho_u32_le out_buf 0              # pad to 56 (8B aligned)
+  # dyld_chained_starts_in_segment (24 bytes -> offset 80)
+  __macho_u32_le out_buf 24             # size
+  bytes_push_u8 out_buf 0               # page_size = 16384 (0x4000 LE)
+  bytes_push_u8 out_buf 0x40
+  bytes_push_u8 out_buf 2               # pointer_format = DYLD_CHAINED_PTR_64 (2)
+  bytes_push_u8 out_buf 0
+  __macho_u64_le out_buf text_size      # segment_offset
+  __macho_u32_le out_buf 0              # max_valid_pointer
+  bytes_push_u8 out_buf 1               # page_count = 1
+  bytes_push_u8 out_buf 0
+  bytes_push_u8 out_buf 0               # page_start[0] = 0
+  bytes_push_u8 out_buf 0
+  # dyld_chained_import[2] (8 bytes -> offset 88)
+  __macho_u32_le out_buf 0x00000201     # lib=1, weak=0, name_offset=1 ("_pthread_create")
+  __macho_u32_le out_buf 0x00002201     # lib=1, weak=0, name_offset=17 ("_pthread_join")
+  # symbols (32 bytes -> offset 120)
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "_pthread_create" 15
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "_pthread_join" 13
+  bytes_push_u8 out_buf 0
+  bytes_push_u8 out_buf 0
+  # 8 bytes pad to sig_off (16B aligned)
+  __macho_zeros out_buf 8
+
+  # Compute 4KB page SHA-256 hashes covering [0..sig_off]
+  hashes = bytes_new (n_code_slots << 5)
+  base_ptr = bytes_ptr out_buf
+  for slot in 0..n_code_slots
+    p_off = slot << 12
+    rem = sig_off - p_off
+    p_len = if rem > 4096 then 4096 else rem end
+    sha256_hash (base_ptr + p_off) p_len hashes
+  end
+
+  # Inline Ad-Hoc LC_CODE_SIGNATURE (BIG-ENDIAN)
+  __macho_u32_be out_buf 0xfade0cc0
+  __macho_u32_be out_buf sig_size
+  __macho_u32_be out_buf 1
+  __macho_u32_be out_buf 0
+  __macho_u32_be out_buf 20
+
+  __macho_u32_be out_buf 0xfade0c02
+  __macho_u32_be out_buf cd_len
+  __macho_u32_be out_buf 0x00020400
+  __macho_u32_be out_buf 0x00020002
+  __macho_u32_be out_buf hash_off
+  __macho_u32_be out_buf ident_off
+  __macho_u32_be out_buf 0
+  __macho_u32_be out_buf n_code_slots
+  __macho_u32_be out_buf sig_off
+  bytes_push_u8 out_buf 32
+  bytes_push_u8 out_buf 2
+  bytes_push_u8 out_buf 0
+  bytes_push_u8 out_buf 12
+  __macho_u32_be out_buf 0
+  __macho_u32_be out_buf 0
+  __macho_u32_be out_buf 0
+  __macho_u32_be out_buf 0
+  __macho_u64_be out_buf 0
+  __macho_u64_be out_buf 0
+  __macho_u64_be out_buf text_size
+  __macho_u64_be out_buf 1
+
+  bytes_push out_buf "ultra" 5
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf hashes
+
+  return bytes_len out_buf
+
 # =============================================================================
 # 5. Native Inline Unit Tests
 # =============================================================================

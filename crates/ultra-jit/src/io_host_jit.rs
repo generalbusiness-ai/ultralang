@@ -777,6 +777,21 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                 IoStmt::PtrWriteI64 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 8)?;
                 }
+                IoStmt::AtomicStoreI64 { ptr, offset, val } => {
+                    let vp = self.eval_arg(ptr)?;
+                    let vo = self.eval_arg(offset)?;
+                    let vv = self.eval_arg(val)?;
+                    crate::io_jit::emit_atomic_store_i64(self.b, vp, vo, vv);
+                }
+                IoStmt::AtomicStoreU32 { ptr, offset, val } => {
+                    let vp = self.eval_arg(ptr)?;
+                    let vo = self.eval_arg(offset)?;
+                    let vv = self.eval_arg(val)?;
+                    crate::io_jit::emit_atomic_store_u32(self.b, vp, vo, vv);
+                }
+                IoStmt::AtomicFence => {
+                    crate::io_jit::emit_atomic_fence(self.b);
+                }
                 IoStmt::ArrSet {
                     arr,
                     idx,
@@ -1216,6 +1231,66 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
             IoExpr::PtrReadI32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4, false),
             IoExpr::PtrReadU32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4, true),
             IoExpr::PtrReadI64 { ptr, offset } => self.emit_ptr_read(ptr, offset, 8, false),
+            IoExpr::AtomicLoadI64 { ptr, offset } => {
+                let vp = self.eval_arg(ptr)?;
+                let vo = self.eval_arg(offset)?;
+                Ok(crate::io_jit::emit_atomic_load_i64(self.b, vp, vo))
+            }
+            IoExpr::AtomicLoadU32 { ptr, offset } => {
+                let vp = self.eval_arg(ptr)?;
+                let vo = self.eval_arg(offset)?;
+                Ok(crate::io_jit::emit_atomic_load_u32(self.b, vp, vo))
+            }
+            IoExpr::AtomicCasI64 {
+                ptr,
+                offset,
+                expected,
+                desired,
+            } => {
+                let vp = self.eval_arg(ptr)?;
+                let vo = self.eval_arg(offset)?;
+                let ve = self.eval_arg(expected)?;
+                let vd = self.eval_arg(desired)?;
+                Ok(crate::io_jit::emit_atomic_cas_i64(self.b, vp, vo, ve, vd))
+            }
+            IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+                let vp = self.eval_arg(ptr)?;
+                let vo = self.eval_arg(offset)?;
+                let vd = self.eval_arg(delta)?;
+                Ok(crate::io_jit::emit_atomic_fetch_add_i64(self.b, vp, vo, vd))
+            }
+            IoExpr::ThreadSpawn { func, arg } => {
+                let idx = *self
+                    .io_map
+                    .get(func.as_str())
+                    .ok_or_else(|| EvalError::Jit(format!("unknown io `{func}` in thread_spawn")))?;
+                let arg_v = self.eval_arg(arg)?;
+                let fptr = self.load_vtable_fn(OFF_BUF_OP);
+                let kind_v = self.b.ins().iconst(types::I32, 10);
+                let idx_v = self.b.ins().iconst(types::I64, idx as i64);
+                let zero_v = self.b.ins().iconst(types::I64, 0);
+                let inst = self.b.ins().call_indirect(
+                    self.sigs.buf_op,
+                    fptr,
+                    &[self.host_ctx, kind_v, idx_v, arg_v, zero_v],
+                );
+                Ok(self.b.inst_results(inst)[0])
+            }
+            IoExpr::ThreadJoin { tid } => {
+                let vt = self.eval_arg(tid)?;
+                Ok(crate::io_jit::emit_intrinsic_call(
+                    self.b,
+                    self.ptr_ty,
+                    crate::io_jit::ultra_thread_join as *const () as usize,
+                    &[vt],
+                ))
+            }
+            IoExpr::CpuCount => Ok(crate::io_jit::emit_intrinsic_call(
+                self.b,
+                self.ptr_ty,
+                crate::io_jit::ultra_cpu_count as *const () as usize,
+                &[],
+            )),
             IoExpr::BufAlloc { size } => {
                 let fptr = self.load_vtable_fn(OFF_BUF_ALLOC);
                 let sz = self.b.ins().iconst(types::I64, *size as i64);

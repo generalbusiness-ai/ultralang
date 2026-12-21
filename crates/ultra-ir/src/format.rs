@@ -730,6 +730,27 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
                     fmt_io_arg(val)
                 );
             }
+            IoStmt::AtomicStoreI64 { ptr, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}atomic_store_i64 {} {} {}",
+                    fmt_io_arg(ptr),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::AtomicStoreU32 { ptr, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}atomic_store_u32 {} {} {}",
+                    fmt_io_arg(ptr),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::AtomicFence => {
+                let _ = writeln!(out, "{pad}atomic_fence");
+            }
             IoStmt::While { cond, body } => {
                 let _ = writeln!(out, "{pad}while {}", fmt_io_arg(cond));
                 format_io_stmts(out, body, indent + 1);
@@ -1016,6 +1037,39 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::PtrReadI64 { ptr, offset } => {
             format!("ptr_read_i64 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
         }
+        IoExpr::AtomicLoadI64 { ptr, offset } => {
+            format!("atomic_load_i64 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
+        }
+        IoExpr::AtomicLoadU32 { ptr, offset } => {
+            format!("atomic_load_u32 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
+        }
+        IoExpr::AtomicCasI64 {
+            ptr,
+            offset,
+            expected,
+            desired,
+        } => {
+            format!(
+                "atomic_cas_i64 {} {} {} {}",
+                fmt_io_arg(ptr),
+                fmt_io_arg(offset),
+                fmt_io_arg(expected),
+                fmt_io_arg(desired)
+            )
+        }
+        IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+            format!(
+                "atomic_fetch_add_i64 {} {} {}",
+                fmt_io_arg(ptr),
+                fmt_io_arg(offset),
+                fmt_io_arg(delta)
+            )
+        }
+        IoExpr::ThreadSpawn { func, arg } => {
+            format!("thread_spawn {func} {}", fmt_io_arg(arg))
+        }
+        IoExpr::ThreadJoin { tid } => format!("thread_join {}", fmt_io_arg(tid)),
+        IoExpr::CpuCount => "cpu_count".into(),
         IoExpr::RegGet { reg } => format!("reg_get {reg}"),
         IoExpr::TblHas { table, id } => format!("tbl_has {table} {}", fmt_io_arg(id)),
         IoExpr::TblGet {

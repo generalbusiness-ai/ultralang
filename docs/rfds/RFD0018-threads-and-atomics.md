@@ -71,7 +71,7 @@ Spawned OS threads **MAY** safely execute:
 
 ### 2.2 Target Support Matrix & Unsupported Target Behavior
 
-| Target | Hardware Atomics (`48..54`) | `thread_spawn` | `thread_join` | `cpu_count` |
+| Target | Hardware Atomics (`53..59`) | `thread_spawn` | `thread_join` | `cpu_count` |
 |---|---|---|---|---|
 | **Rust Cranelift JIT** (`ultra run`/`test`) | Cranelift `atomic_load`/`store`/`cas`/`rmw`/`fence` | Real `std::thread::spawn` running compiled JIT code with isolated per-thread `IoRt` | Real `JoinHandle::join()` (safe invalid/double-join -> `-1`) | `available_parallelism()` (`>= 1`) |
 | **Rust Cranelift AOT** (`ultra build`/`test --aot`) | Cranelift `atomic_load`/`store`/`cas`/`rmw`/`fence` | Direct Cranelift trampoline + imported `pthread_create` (0 `STATIC_RT_C` additions) | Atomic generation-tagged slot CAS + imported `pthread_join` (invalid/double-join -> `-1`) | Imported `sysconf(_SC_NPROCESSORS_ONLN)` (`>= 1`) |
@@ -97,28 +97,28 @@ To avoid colliding with parallel active branches reserving `110..116` (`native 9
 |---|---|---|---|---|
 | `1..109` | `0..92` | `0..96` | Existing UltraLang runtime | `main` |
 | `110..116` | `93..99` | `97` | Reserved by active sibling branches | Do not touch |
-| **`117`** | **`100`** | **`100`** | **`thread_spawn`** | **RFD0018** |
-| **`118`** | **`101`** | **`101`** | **`thread_join`** | **RFD0018** |
-| **`119`** | **`102`** | **`102`** | **`cpu_count`** | **RFD0018** |
+| **`117`** | **`100`** | inline (`0`) | **`thread_spawn`** | **RFD0018** |
+| **`118`** | **`101`** | inline (`-1`) | **`thread_join`** | **RFD0018** |
+| **`119`** | **`102`** | inline (`1`) | **`cpu_count`** | **RFD0018** |
 
 Native `rt_offs` vector capacity is raised to **`104`** (`>= 103`), zero-initialized for `0..103`.
 
 ### 3.2 Self-Hosted IR Opcodes (`lib/compiler/ir.ultra`)
 
-Existing IR opcodes occupy `1..47` (`47 = OP_PROBE`). RFD0018 assigns `48..55`:
+Existing IR opcodes occupy `1..52` (`47 = OP_PROBE`, `48..52 = ushr/ult/ule/ugt/uge`). RFD0018 assigns `53..60`:
 
 | Opcode | Name | 4-Word Encoding `[op, dst, a, b]` | Semantics |
 |---|---|---|---|
-| **`48`** | `OP_ATOMIC_LOAD_I64` | `[48, dst, ptr_slot, off_slot]` | `dst = atomic_load_i64(ptr + off)` |
-| **`49`** | `OP_ATOMIC_STORE_I64` | `[49, ptr_slot, off_slot, val_slot]` | `atomic_store_i64(ptr + off, val)` |
-| **`50`** | `OP_ATOMIC_CAS_I64` | `OP_ARG 0 addr`, `OP_ARG 1 exp`, `OP_ARG 2 des`, `[50, dst, 0, 0]` | `dst = atomic_cas_i64(addr, exp, des)` (returns previous `i64`) |
-| **`51`** | `OP_ATOMIC_FETCH_ADD_I64` | `[51, dst, addr_slot, delta_slot]` | `dst = atomic_fetch_add_i64(addr, delta)` (returns previous `i64`) |
-| **`52`** | `OP_ATOMIC_LOAD_U32` | `[52, dst, ptr_slot, off_slot]` | `dst = zero_extend(atomic_load_u32(ptr + off))` |
-| **`53`** | `OP_ATOMIC_STORE_U32` | `[53, ptr_slot, off_slot, val_slot]` | `atomic_store_u32(ptr + off, val & 0xFFFFFFFF)` |
-| **`54`** | `OP_ATOMIC_FENCE` | `[54, 0, 0, 0]` | Full `SeqCst` hardware memory fence |
-| **`55`** | `OP_FN_ADDR` | `[55, dst, fid, 0]` | Materializes PIE/ASLR-safe runtime code address of function `fid` |
+| **`53`** | `OP_ATOMIC_LOAD_I64` | `[53, dst, ptr_slot, off_slot]` | `dst = atomic_load_i64(ptr + off)` |
+| **`54`** | `OP_ATOMIC_STORE_I64` | `[54, ptr_slot, off_slot, val_slot]` | `atomic_store_i64(ptr + off, val)` |
+| **`55`** | `OP_ATOMIC_CAS_I64` | `OP_ARG 0 addr`, `OP_ARG 1 exp`, `OP_ARG 2 des`, `[55, dst, 0, 0]` | `dst = atomic_cas_i64(addr, exp, des)` (returns previous `i64`) |
+| **`56`** | `OP_ATOMIC_FETCH_ADD_I64` | `[56, dst, addr_slot, delta_slot]` | `dst = atomic_fetch_add_i64(addr, delta)` (returns previous `i64`) |
+| **`57`** | `OP_ATOMIC_LOAD_U32` | `[57, dst, ptr_slot, off_slot]` | `dst = zero_extend(atomic_load_u32(ptr + off))` |
+| **`58`** | `OP_ATOMIC_STORE_U32` | `[58, ptr_slot, off_slot, val_slot]` | `atomic_store_u32(ptr + off, val & 0xFFFFFFFF)` |
+| **`59`** | `OP_ATOMIC_FENCE` | `[59, 0, 0, 0]` | Full `SeqCst` hardware memory fence |
+| **`60`** | `OP_FN_ADDR` | `[60, dst, fid, 0]` | Materializes PIE/ASLR-safe runtime code address of function `fid` |
 
-Note: `OP_FN_ADDR` (`55`) enables `ultra_opt_dce` to trace and remap thread entry functions automatically, and lets `thread_spawn <io_fn> <arg>` lower cleanly to `OP_FN_ADDR fn_slot fid` + `OP_ARG 0 fn_slot` + `OP_ARG 1 arg_slot` + `OP_BUILTIN dst 117 2`.
+Note: `OP_FN_ADDR` (`60`) enables `ultra_opt_dce` to trace and remap thread entry functions automatically, and lets `thread_spawn <io_fn> <arg>` lower cleanly to `OP_FN_ADDR fn_slot fid` + `OP_ARG 0 fn_slot` + `OP_ARG 1 arg_slot` + `OP_BUILTIN dst 117 2`.
 
 ---
 

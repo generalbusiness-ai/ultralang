@@ -852,6 +852,7 @@ fn collect_expr_uses(expr: &IoExpr, out: &mut BTreeSet<String>) {
         | IoExpr::ConstLen { .. }
         | IoExpr::MapNew
         | IoExpr::ClockNs
+        | IoExpr::CpuCount
         | IoExpr::HotswapPoll => {}
         IoExpr::BufGetU32 { buf, offset }
         | IoExpr::BufGetI64 { buf, offset }
@@ -863,10 +864,30 @@ fn collect_expr_uses(expr: &IoExpr, out: &mut BTreeSet<String>) {
         | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
         | IoExpr::PtrReadU32 { ptr, offset }
-        | IoExpr::PtrReadI64 { ptr, offset } => {
+        | IoExpr::PtrReadI64 { ptr, offset }
+        | IoExpr::AtomicLoadI64 { ptr, offset }
+        | IoExpr::AtomicLoadU32 { ptr, offset } => {
             add_arg_use(ptr, out);
             add_arg_use(offset, out);
         }
+        IoExpr::AtomicCasI64 {
+            ptr,
+            offset,
+            expected,
+            desired,
+        } => {
+            add_arg_use(ptr, out);
+            add_arg_use(offset, out);
+            add_arg_use(expected, out);
+            add_arg_use(desired, out);
+        }
+        IoExpr::AtomicFetchAddI64 { ptr, offset, delta } => {
+            add_arg_use(ptr, out);
+            add_arg_use(offset, out);
+            add_arg_use(delta, out);
+        }
+        IoExpr::ThreadSpawn { arg, .. } => add_arg_use(arg, out),
+        IoExpr::ThreadJoin { tid } => add_arg_use(tid, out),
         IoExpr::TblHas { id, .. } | IoExpr::TblGet { id, .. } => add_arg_use(id, out),
         IoExpr::ArgLen { index } | IoExpr::ArgPtr { index } => add_arg_use(index, out),
         IoExpr::ConstGet { idx, .. } => add_arg_use(idx, out),
@@ -1219,13 +1240,16 @@ fn live_before_stmt(
         | IoStmt::PtrWriteU16 { ptr, offset, val }
         | IoStmt::PtrWriteI32 { ptr, offset, val }
         | IoStmt::PtrWriteU32 { ptr, offset, val }
-        | IoStmt::PtrWriteI64 { ptr, offset, val } => {
+        | IoStmt::PtrWriteI64 { ptr, offset, val }
+        | IoStmt::AtomicStoreI64 { ptr, offset, val }
+        | IoStmt::AtomicStoreU32 { ptr, offset, val } => {
             let mut live = live_after.clone();
             add_arg_use(ptr, &mut live);
             add_arg_use(offset, &mut live);
             add_arg_use(val, &mut live);
             live
         }
+        IoStmt::AtomicFence => live_after.clone(),
         IoStmt::ArrSet { arr, idx, val, .. } => {
             let mut live = live_after.clone();
             add_arg_use(arr, &mut live);

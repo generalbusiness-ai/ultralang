@@ -495,6 +495,29 @@ pub enum IoExpr {
     PtrReadI32 { ptr: IoArg, offset: IoArg },
     PtrReadU32 { ptr: IoArg, offset: IoArg },
     PtrReadI64 { ptr: IoArg, offset: IoArg },
+    /// RFD0018: Sequentially-consistent 64-bit atomic load from `ptr + offset` (8B-aligned).
+    AtomicLoadI64 { ptr: IoArg, offset: IoArg },
+    /// RFD0018: Sequentially-consistent 32-bit unsigned atomic load from `ptr + offset` (4B-aligned), zero-extended to `i64`.
+    AtomicLoadU32 { ptr: IoArg, offset: IoArg },
+    /// RFD0018: Sequentially-consistent 64-bit atomic CAS at `ptr + offset`; returns PREVIOUS `i64` value.
+    AtomicCasI64 {
+        ptr: IoArg,
+        offset: IoArg,
+        expected: IoArg,
+        desired: IoArg,
+    },
+    /// RFD0018: Sequentially-consistent 64-bit atomic fetch-add at `ptr + offset`; returns PREVIOUS `i64` value.
+    AtomicFetchAddI64 {
+        ptr: IoArg,
+        offset: IoArg,
+        delta: IoArg,
+    },
+    /// RFD0018: Spawn an OS thread executing `func(arg: i64) -> i64`; returns positive thread handle or `0` on error.
+    ThreadSpawn { func: String, arg: IoArg },
+    /// RFD0018: Join an OS thread handle and return its `i64` result (`-1` on invalid/double-join).
+    ThreadJoin { tid: IoArg },
+    /// RFD0018: Hardware logical CPU count (`>= 1`; `1` on single-threaded targets).
+    CpuCount,
     RegGet { reg: String },
     TblHas { table: String, id: IoArg },
     TblGet {
@@ -683,6 +706,12 @@ pub enum IoStmt {
     PtrWriteI32 { ptr: IoArg, offset: IoArg, val: IoArg },
     PtrWriteU32 { ptr: IoArg, offset: IoArg, val: IoArg },
     PtrWriteI64 { ptr: IoArg, offset: IoArg, val: IoArg },
+    /// RFD0018: Sequentially-consistent 64-bit atomic store to `ptr + offset` (8B-aligned).
+    AtomicStoreI64 { ptr: IoArg, offset: IoArg, val: IoArg },
+    /// RFD0018: Sequentially-consistent 32-bit atomic store to `ptr + offset` (4B-aligned, low 32 bits).
+    AtomicStoreU32 { ptr: IoArg, offset: IoArg, val: IoArg },
+    /// RFD0018: Full sequentially-consistent hardware memory barrier (`dmb ish` / `mfence`).
+    AtomicFence,
     ArrSet {
         arr: IoArg,
         idx: IoArg,
@@ -1508,6 +1537,9 @@ where
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::AtomicStoreI64 { .. }
+            | IoStmt::AtomicStoreU32 { .. }
+            | IoStmt::AtomicFence
             | IoStmt::ArrSet { .. }
             | IoStmt::MemCopy { .. }
             | IoStmt::MemSet { .. }
@@ -1623,6 +1655,9 @@ fn rewrite_io_stmts(
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::AtomicStoreI64 { .. }
+            | IoStmt::AtomicStoreU32 { .. }
+            | IoStmt::AtomicFence
             | IoStmt::ArrSet { .. }
             | IoStmt::MemCopy { .. }
             | IoStmt::MemSet { .. }
@@ -1971,6 +2006,9 @@ fn resolve_struct_stmts(
             | IoStmt::PtrWriteI32 { .. }
             | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
+            | IoStmt::AtomicStoreI64 { .. }
+            | IoStmt::AtomicStoreU32 { .. }
+            | IoStmt::AtomicFence
             | IoStmt::ArrSet { .. }
             | IoStmt::MemCopy { .. }
             | IoStmt::MemSet { .. }
@@ -2112,6 +2150,7 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
         for s in stmts {
             let escaped = match s {
                 IoStmt::PtrWriteI64 { val, .. }
+                | IoStmt::AtomicStoreI64 { val, .. }
                 | IoStmt::BufSetI64 { val, .. }
                 | IoStmt::ArrSet { val, .. }
                 | IoStmt::VecPush { val, .. }
@@ -2142,6 +2181,8 @@ pub fn io_allocs_may_escape(module: &Module) -> std::collections::HashSet<String
                 stores_param.contains(func) && args.iter().any(|a| arg_is_handle(a, handles))
             }
             IoExpr::ExtCall { args, .. } => args.iter().any(|a| arg_is_handle(a, handles)),
+            IoExpr::ThreadSpawn { arg, .. } => arg_is_handle(arg, handles),
+            IoExpr::AtomicCasI64 { desired, .. } => arg_is_handle(desired, handles),
             _ => false,
         }
     }

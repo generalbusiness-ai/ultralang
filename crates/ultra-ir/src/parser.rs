@@ -1045,7 +1045,9 @@ fn mangle_io_expr(
     locals: &HashSet<String>,
 ) {
     match expr {
-        IoExpr::IoCall { func, .. } | IoExpr::FnCall { func, .. } => remap_name(func, mangle),
+        IoExpr::IoCall { func, .. }
+        | IoExpr::FnCall { func, .. }
+        | IoExpr::ThreadSpawn { func, .. } => remap_name(func, mangle),
         IoExpr::StepTx { tx, .. } => remap_name(tx, mangle),
         IoExpr::ConstGet { name, .. } | IoExpr::ConstLen { name } => remap_name(name, mangle),
         IoExpr::MemCountClass { lut, .. }

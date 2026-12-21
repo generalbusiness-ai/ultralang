@@ -9569,3 +9569,300 @@ io main ()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_rfd0018_hardware_atomics_and_os_threads() {
+    let bin = env!("CARGO_BIN_EXE_ultra");
+    let tmp = std::env::temp_dir().join(format!("ultra_rfd0018_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Comprehensive RFD0018 multi-threaded stress suite:
+    //  1. 8-thread fetch_add contention (200,000 atomic increments, zero lost updates)
+    //  2. 8-thread CAS + fence spinlock (80,000 critical-section non-atomic increments)
+    //  3. 4-thread lock-free Treiber stack push via CAS (1,000 nodes -> exact sum 499,500)
+    //  4. Release/acquire u32 + i64 producer/consumer handoff (1,000 rounds -> sum 1,499,500)
+    //  5. thread_join return propagation (incl. negative), invalid/double-join -> -1, cpu_count >= 1
+    let src = r#"io worker_fetch_add (sp:i64)
+  i = 0
+  while i < 25000
+    _ = atomic_fetch_add_i64 sp 0 1
+    i += 1
+  end
+  return 25000
+
+io worker_spinlock (sp:i64)
+  i = 0
+  while i < 10000
+    while (atomic_cas_i64 sp 8 0 1) != 0
+    end
+    atomic_fence
+    cur = ptr_read_i64 sp 16
+    ptr_write_i64 sp 16 (cur + 1)
+    atomic_fence
+    atomic_store_i64 sp 8 0
+    i += 1
+  end
+  return 10000
+
+io worker_treiber_push (arg:i64)
+  sp = ptr_read_i64 arg 0
+  start_id = ptr_read_i64 arg 8
+  count = ptr_read_i64 arg 16
+  nodes = ptr_read_i64 sp 56
+  i = 0
+  while i < count
+    nid = start_id + i
+    noff = nid * 16
+    ptr_write_i64 nodes noff nid
+    done = 0
+    while done == 0
+      head = atomic_load_i64 sp 48
+      ptr_write_i64 nodes (noff + 8) head
+      atomic_fence
+      prev = atomic_cas_i64 sp 48 head (nid + 1)
+      if prev == head
+        done = 1
+      end
+    end
+    i += 1
+  end
+  return count
+
+io worker_handoff_consumer (sp:i64)
+  sum = 0
+  round = 0
+  while round < 1000
+    while (atomic_load_u32 sp 24) != 1
+    end
+    val = atomic_load_i64 sp 32
+    sum += val
+    atomic_store_u32 sp 24 2
+    round += 1
+  end
+  atomic_store_i64 sp 40 sum
+  return sum
+
+io worker_ret_val (arg:i64)
+  return arg * 7 + 13
+
+io main ()
+  ncpu = cpu_count
+  assert (ncpu >= 1)
+
+  state = bytes_new 256
+  sp = bytes_ptr state
+  i = 0
+  while i < 256
+    ptr_write_u8 sp i 0
+    i += 1
+  end
+
+  # Invalid tid join safety before any spawn
+  assert_eq (thread_join 0) -1
+  assert_eq (thread_join -1) -1
+  assert_eq (thread_join 999) -1
+  assert_eq (thread_join 999999) -1
+
+  # 1. Fetch-add contention: 8 threads x 25,000 = 200,000
+  tids = vec_new 16
+  w = 0
+  while w < 8
+    t = thread_spawn worker_fetch_add sp
+    assert (t > 0)
+    vec_push tids t
+    w += 1
+  end
+  w = 0
+  while w < 8
+    assert_eq (thread_join tids[w]) 25000
+    w += 1
+  end
+  fa_total = atomic_load_i64 sp 0
+  assert_eq fa_total 200000
+  # Double-join must safely return -1
+  assert_eq (thread_join tids[0]) -1
+
+  # 2. CAS + fence spinlock: 8 threads x 10,000 = 80,000
+  vec_clear tids
+  w = 0
+  while w < 8
+    t = thread_spawn worker_spinlock sp
+    assert (t > 0)
+    vec_push tids t
+    w += 1
+  end
+  w = 0
+  while w < 8
+    assert_eq (thread_join tids[w]) 10000
+    w += 1
+  end
+  sl_total = ptr_read_i64 sp 16
+  assert_eq sl_total 80000
+
+  # 3. Lock-free Treiber stack via CAS: 4 threads x 250 nodes = 1,000 nodes
+  nodes_buf = bytes_new 16384
+  np = bytes_ptr nodes_buf
+  ptr_write_i64 sp 48 0
+  ptr_write_i64 sp 56 np
+  args_buf = bytes_new 256
+  ap = bytes_ptr args_buf
+  vec_clear tids
+  w = 0
+  while w < 4
+    off = w * 24
+    ptr_write_i64 ap off sp
+    ptr_write_i64 ap (off + 8) (w * 250)
+    ptr_write_i64 ap (off + 16) 250
+    t = thread_spawn worker_treiber_push (ap + off)
+    assert (t > 0)
+    vec_push tids t
+    w += 1
+  end
+  w = 0
+  while w < 4
+    assert_eq (thread_join tids[w]) 250
+    w += 1
+  end
+  pop_cnt = 0
+  pop_sum = 0
+  cur_h = atomic_load_i64 sp 48
+  while cur_h != 0
+    nid = cur_h - 1
+    pop_sum += ptr_read_i64 np (nid * 16)
+    cur_h = ptr_read_i64 np (nid * 16 + 8)
+    pop_cnt += 1
+  end
+  assert_eq pop_cnt 1000
+  assert_eq pop_sum 499500
+
+  # 4. Release/acquire u32 + i64 handoff (1,000 rounds)
+  tc = thread_spawn worker_handoff_consumer sp
+  assert (tc > 0)
+  expected_sum = 0
+  round = 0
+  while round < 1000
+    payload = round * 3 + 1
+    expected_sum += payload
+    atomic_store_i64 sp 32 payload
+    atomic_store_u32 sp 24 1
+    while (atomic_load_u32 sp 24) != 2
+    end
+    round += 1
+  end
+  c_ret = thread_join tc
+  assert_eq c_ret expected_sum
+  assert_eq (atomic_load_i64 sp 40) expected_sum
+
+  # 5. Return value propagation (including negative values) & double-join
+  tr1 = thread_spawn worker_ret_val 10
+  tr2 = thread_spawn worker_ret_val -8
+  assert (tr1 > 0 && tr2 > 0)
+  assert_eq (thread_join tr1) 83
+  assert_eq (thread_join tr2) -43
+  assert_eq (thread_join tr1) -1
+  assert_eq (thread_join tr2) -1
+
+  out = bytes_new 128
+  bytes_push out "PASS fa="
+  bytes_push_i64 out fa_total
+  bytes_push out " sl="
+  bytes_push_i64 out sl_total
+  bytes_push out " treiber="
+  bytes_push_i64 out pop_sum
+  bytes_push out " handoff="
+  bytes_push_i64 out c_ret
+  bytes_push out " cpu_ok="
+  bytes_push_i64 out (if ncpu >= 1 then 1 else 0 end)
+  bytes_push out "\n"
+  io_write 1 (bytes_ptr out) (bytes_len out)
+  return 0
+"#;
+    let src_path = tmp.join("rfd0018_e2e.ultra");
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. Parse + static type/signature check
+    let (orig_mod, _) = ultra_ir::load_module_path(&src_path).expect("load rfd0018");
+    let chk = Command::new(bin)
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "rfd0018 check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. Cranelift JIT run
+    let jit = Command::new(bin)
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let jit_out = String::from_utf8_lossy(&jit.stdout).to_string();
+    assert!(
+        jit.status.success()
+            && jit_out == "PASS fa=200000 sl=80000 treiber=499500 handoff=1499500 cpu_ok=1\n",
+        "rfd0018 JIT failed: status={:?} stdout={jit_out:?} stderr={}",
+        jit.status,
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 3. Cranelift AOT build & execute
+    let exe_path = tmp.join("rfd0018_aot");
+    let bld = Command::new(bin)
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let bld_out = String::from_utf8_lossy(&bld.stdout);
+    assert!(
+        bld.status.success() && bld_out.contains("(aot |"),
+        "rfd0018 AOT build failed: stdout={bld_out} stderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let aot = Command::new(&exe_path).output().unwrap();
+    let aot_out = String::from_utf8_lossy(&aot.stdout).to_string();
+    assert!(
+        aot.status.success() && aot_out == jit_out,
+        "rfd0018 AOT output mismatch: jit={jit_out:?} aot={aot_out:?} stderr={}",
+        String::from_utf8_lossy(&aot.stderr)
+    );
+
+    // 4. `ultra pull` roundtrip -> bit-identical BLAKE3 content hash + re-check + re-run
+    let pulled = tmp.join("rfd0018_pulled.ultra");
+    let pl = Command::new(bin)
+        .args([
+            "pull",
+            exe_path.to_str().unwrap(),
+            "-o",
+            pulled.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pl.status.success(),
+        "rfd0018 pull failed: {}",
+        String::from_utf8_lossy(&pl.stderr)
+    );
+    let (pulled_mod, _) = ultra_ir::load_module_path(&pulled).expect("load pulled rfd0018");
+    assert_eq!(
+        orig_mod.content_hash(),
+        pulled_mod.content_hash(),
+        "rfd0018 pulled source BLAKE3 hash must match original bit-for-bit"
+    );
+    let chk2 = Command::new(bin)
+        .args(["check", pulled.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "rfd0018 pulled re-check failed: {}",
+        String::from_utf8_lossy(&chk2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

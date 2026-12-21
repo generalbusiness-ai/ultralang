@@ -36,6 +36,15 @@ struct __UNative
   trace_sym_map: i64
   trace_sym_cnt: i64
   temp_artifact_cell_off: i64
+  fn_addr_fix_off: i64
+  fn_addr_fix_rd: i64
+  fn_addr_fix_fid: i64
+  got_fix_off: i64
+  got_fix_rd: i64
+  got_fix_slot: i64
+  uses_threads: i64
+  thread_tbl_off: i64
+  hdr_sz: i64
 end
 
 # ---- Self-Hosted Direct ARM64 Machine-Code Backend (via std/arm64) ----
@@ -5633,6 +5642,462 @@ io __na_emit_runtime_trace (na:__UNative)
   arm64_ret code
   return 0
 
+# Helper: emit `adrp rd, 0; add rd, rd, #0` and record GOT slot fixup (macOS __DATA_CONST __got[slot]).
+io __na_emit_got_addr (na:__UNative, rd, slot)
+  code:bytes = na.code
+  gfo:vec = na.got_fix_off
+  gfr:vec = na.got_fix_rd
+  gfs:vec = na.got_fix_slot
+  vec_push gfo (bytes_len code)
+  vec_push gfr rd
+  vec_push gfs slot
+  arm64_adrp code rd 0
+  arm64_add_imm code rd rd 0
+  return 0
+
+# Helper: emit `adrp rd, 0; add rd, rd, #0` and record function code-address fixup (`OP_FN_ADDR`).
+io __na_emit_fn_addr (na:__UNative, rd, fid)
+  code:bytes = na.code
+  ffo:vec = na.fn_addr_fix_off
+  ffr:vec = na.fn_addr_fix_rd
+  fff:vec = na.fn_addr_fix_fid
+  vec_push ffo (bytes_len code)
+  vec_push ffr rd
+  vec_push fff fid
+  arm64_adrp code rd 0
+  arm64_add_imm code rd rd 0
+  return 0
+
+# Helper: emit `ldr rt, [x28, #off]` (handles off > 32760).
+io __na_load_x28 (code:bytes, rt, off)
+  if off >= 0 && off <= 32760 && (off & 7) == 0
+    arm64_ldr code rt 28 off
+  else
+    arm64_mov_imm64 code 15 off
+    arm64_ldr_reg code rt 28 15
+  end
+  return 0
+
+# Helper: emit ARMv8.0 CAS on `[rn]` from `exp_r` to `des_r`, returning previous value in `prev_r` (uses w14 as status).
+io __na_emit_cas64 (code:bytes, rn, exp_r, des_r, prev_r)
+  lp = bytes_len code
+  arm64_ldaxr code prev_r rn
+  arm64_cmp code prev_r exp_r
+  arm64_b_cond code 1 16
+  arm64_stlxr code 14 des_r rn
+  arm64_cbnz_w code 14 (lp - (bytes_len code))
+  arm64_b code 8
+  arm64_clrex code
+  return 0
+
+# RFD0018: Emit OS thread runtime helpers (`rid 100..102`: thread_spawn, thread_join, cpu_count).
+# Zero builtin collision (reserved IDs 117..119 -> native 100..102).
+# Non-threaded binaries skip GOT fixups completely so `nm -u` remains 100% empty!
+io __na_emit_runtime_threads (na:__UNative)
+  code:bytes = na.code
+  rto:vec = na.rt_offs
+  tt_off = na.thread_tbl_off
+  hdr_sz = na.hdr_sz
+
+  # --- rid 102: __rt_cpu_count() -> x0 = logical CPU count (>= 1) ---
+  rto[102] = bytes_len code
+  if na.target_os == 0
+    # macOS ARM64: raw SYS_sysctl(202) with mib={CTL_HW=6, HW_NCPU=3}
+    arm64_sub_imm code 31 31 32
+    arm64_movz code 9 6 0
+    arm64_str_w code 9 31 0
+    arm64_movz code 9 3 0
+    arm64_str_w code 9 31 4
+    arm64_movz code 9 0 0
+    arm64_str_w code 9 31 8
+    arm64_movz code 9 4 0
+    arm64_str code 9 31 16
+    arm64_add_imm code 0 31 0
+    arm64_movz code 1 2 0
+    arm64_add_imm code 2 31 8
+    arm64_add_imm code 3 31 16
+    arm64_movz code 4 0 0
+    arm64_movz code 5 0 0
+    __na_emit_syscall na 202 123
+    arm64_ldr_w code 0 31 8
+    arm64_add_imm code 31 31 32
+    arm64_cmp_imm code 0 1
+    arm64_movz code 9 1 0
+    arm64_csel code 0 9 0 11
+    arm64_ret code
+  else
+    # Linux ARM64: raw SYS_sched_getaffinity(123) into 128B stack buffer, popcount set bits
+    arm64_sub_imm code 31 31 128
+    arm64_movz code 0 0 0
+    arm64_movz code 1 128 0
+    arm64_add_imm code 2 31 0
+    __na_emit_syscall na 202 123
+    arm64_cmp_imm code 0 0
+    j_cpu_bad = bytes_len code
+    arm64_b_cond code 13 0
+    arm64_movz code 9 0 0
+    arm64_movz code 10 0 0
+    cpu_blp = bytes_len code
+    arm64_cmp code 10 0
+    j_cpu_done = bytes_len code
+    arm64_b_cond code 10 0
+    arm64_add_imm code 12 31 0
+    arm64_ldrb_reg code 11 12 10
+    cpu_bitlp = bytes_len code
+    j_bit_done = bytes_len code
+    arm64_cbz code 11 0
+    arm64_sub_imm code 12 11 1
+    arm64_and code 11 11 12
+    arm64_add_imm code 9 9 1
+    arm64_b code (cpu_bitlp - (bytes_len code))
+    arm64_patch_cbz code j_bit_done 11 (bytes_len code)
+    arm64_add_imm code 10 10 1
+    arm64_b code (cpu_blp - (bytes_len code))
+    cpu_done = bytes_len code
+    arm64_patch_b_cond code j_cpu_done 10 cpu_done
+    arm64_mov_reg code 0 9
+    cpu_bad = bytes_len code
+    arm64_patch_b_cond code j_cpu_bad 13 cpu_bad
+    arm64_add_imm code 31 31 128
+    arm64_cmp_imm code 0 1
+    arm64_movz code 9 1 0
+    arm64_csel code 0 9 0 11
+    arm64_ret code
+  end
+
+  if na.uses_threads == 0
+    # Non-threaded binary: emit tiny safe stubs with ZERO GOT references (`nm -u` stays empty!).
+    rto[100] = bytes_len code
+    arm64_movz code 0 0 0
+    arm64_ret code
+    rto[101] = bytes_len code
+    arm64_movn code 0 0 0
+    arm64_ret code
+    return 0
+  end
+
+  # --- Helper: __rt_thread_trampoline (entered by pthread_create on macOS OR SYS_clone child on Linux) ---
+  tramp_off = bytes_len code
+  if na.target_os == 0
+    arm64_stp_pre code 29 30 31 (-16)
+    arm64_stp_pre code 19 20 31 (-16)
+    arm64_stp_pre code 27 28 31 (-16)
+    arm64_mov_reg code 19 0
+  else
+    arm64_ldr code 19 31 0
+  end
+  # mmap 4 MiB thread-local bump slab for this worker's `x28`
+  arm64_movz code 0 0 0
+  arm64_mov_imm64 code 1 0x400000
+  arm64_movz code 2 3 0
+  if na.target_os == 0
+    arm64_movz code 3 0x1002 0
+  else
+    arm64_movz code 3 0x22 0
+  end
+  arm64_movn code 4 0 0
+  arm64_movz code 5 0 0
+  __na_emit_syscall na 197 222
+  arm64_mov_reg code 28 0
+  arm64_mov_imm64 code 9 hdr_sz
+  arm64_add code 9 28 9
+  arm64_str code 9 28 0
+  arm64_mov_imm64 code 9 0x400000
+  arm64_add code 9 28 9
+  arm64_str code 9 28 8
+  arm64_movz code 9 0 0
+  arm64_str code 9 28 16
+  # Copy argc/argv/envp & thread_tbl_ptr from parent_rt ([x19 + 56])
+  arm64_ldr code 20 19 56
+  arm64_ldr code 9 20 24
+  arm64_str code 9 28 24
+  arm64_ldr code 9 20 32
+  arm64_str code 9 28 32
+  arm64_ldr code 9 20 40
+  arm64_str code 9 28 40
+  if tt_off <= 32760
+    arm64_ldr code 9 20 tt_off
+    arm64_str code 9 28 tt_off
+  else
+    arm64_mov_imm64 code 15 tt_off
+    arm64_ldr_reg code 9 20 15
+    arm64_str_reg code 9 28 15
+  end
+  # Save worker's slab_base into [slot + 48] so thread_join munmaps it cleanly
+  arm64_str code 28 19 48
+  # Invoke compiled Ultra `io` function: fn_addr = [x19 + 8], arg = [x19 + 16]
+  arm64_ldr code 16 19 8
+  arm64_ldr code 0 19 16
+  arm64_blr code 16
+  # Store i64 result into [slot + 24]
+  arm64_str code 0 19 24
+  if na.target_os == 0
+    arm64_movz code 0 0 0
+    arm64_ldp_post code 27 28 31 16
+    arm64_ldp_post code 19 20 31 16
+    arm64_ldp_post code 29 30 31 16
+    arm64_ret code
+  else
+    # Linux: full barrier then SYS_exit(0) (terminates ONLY this thread; kernel clears ctid & wakes futex!)
+    arm64_dmb_ish code
+    arm64_movz code 0 0 0
+    arm64_movz code 8 93 0
+    arm64_svc0 code
+  end
+
+  # --- rid 100: __rt_thread_spawn(x0 = fn_addr, x1 = arg) -> x0 = tid (>0) | 0 ---
+  rto[100] = bytes_len code
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_stp_pre code 23 24 31 (-16)
+  arm64_mov_reg code 19 0
+  arm64_mov_reg code 20 1
+
+  # Load or lazily mmap 64 KiB thread slot table (1024 * 64 B) into [x28 + tt_off]
+  __na_load_x28 code 21 tt_off
+  j_have_tbl = bytes_len code
+  arm64_cbnz code 21 0
+  arm64_movz code 0 0 0
+  arm64_mov_imm64 code 1 65536
+  arm64_movz code 2 3 0
+  if na.target_os == 0
+    arm64_movz code 3 0x1002 0
+  else
+    arm64_movz code 3 0x22 0
+  end
+  arm64_movn code 4 0 0
+  arm64_movz code 5 0 0
+  __na_emit_syscall na 197 222
+  arm64_mov_reg code 21 0
+  arm64_mov_imm64 code 9 tt_off
+  arm64_add code 9 28 9
+  arm64_movz code 10 0 0
+  __na_emit_cas64 code 9 10 21 12
+  j_cas_tbl_ok = bytes_len code
+  arm64_cbz code 12 0
+  arm64_mov_reg code 0 21
+  arm64_mov_imm64 code 1 65536
+  __na_emit_syscall na 73 215
+  arm64_mov_reg code 21 12
+  tbl_ready = bytes_len code
+  arm64_patch_cbnz code j_have_tbl 21 tbl_ready
+  arm64_patch_cbz code j_cas_tbl_ok 12 tbl_ready
+
+  # Scan slots 0..1024 for a FREE slot (meta & 3 == 0)
+  arm64_movz code 22 0 0
+  sp_loop = bytes_len code
+  arm64_cmp_imm code 22 1024
+  j_sp_full = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_lsl_imm code 9 22 6
+  arm64_add code 23 21 9
+  arm64_ldar code 9 23
+  arm64_movz code 11 3 0
+  arm64_and code 10 9 11
+  j_sp_busy = bytes_len code
+  arm64_cbnz code 10 0
+  # Try atomic CAS meta -> ((old_gen + 1) << 2) | 3 (CLAIMING)
+  arm64_lsr_imm code 24 9 2
+  arm64_add_imm code 24 24 1
+  arm64_lsl_imm code 10 24 2
+  arm64_orr code 11 10 11
+  __na_emit_cas64 code 23 9 11 12
+  arm64_cmp code 12 9
+  j_sp_lost = bytes_len code
+  arm64_b_cond code 1 0
+
+  # Slot x23 claimed! Populate fields:
+  arm64_str code 19 23 8
+  arm64_str code 20 23 16
+  arm64_movz code 9 0 0
+  arm64_str code 9 23 24
+  arm64_str code 9 23 32
+  arm64_str code 9 23 40
+  arm64_str code 9 23 48
+  arm64_str code 28 23 56
+
+  if na.target_os == 0
+    # macOS: call _pthread_create(&slot[32], NULL, trampoline, slot) via __DATA_CONST __got[0]
+    arm64_add_imm code 0 23 32
+    arm64_movz code 1 0 0
+    adr_rel = tramp_off - (bytes_len code)
+    adr_insn = 0x10000000 | ((adr_rel & 3) << 29) | (((adr_rel >> 2) & 0x7FFFF) << 5) | 2
+    arm64_emit code adr_insn
+    arm64_mov_reg code 3 23
+    __na_emit_got_addr na 16 0
+    arm64_ldr code 16 16 0
+    arm64_blr code 16
+    j_pcr_err = bytes_len code
+    arm64_cbnz_w code 0 0
+    # Success! Release-store meta = (new_gen << 2) | 1 (RUNNING)
+    arm64_lsl_imm code 9 24 2
+    arm64_movz code 10 1 0
+    arm64_orr code 9 9 10
+    arm64_stlr code 9 23
+    # Return tid = (new_gen << 10) | idx
+    arm64_lsl_imm code 0 24 10
+    arm64_orr code 0 0 22
+    j_sp_ok = bytes_len code
+    arm64_b code 0
+    pcr_err = bytes_len code
+    arm64_patch_u32 code j_pcr_err (0x35000000 | ((((pcr_err - j_pcr_err) >> 2) & 0x7FFFF) << 5) | 0)
+    arm64_lsl_imm code 9 24 2
+    arm64_stlr code 9 23
+    arm64_movz code 0 0 0
+    j_sp_err = bytes_len code
+    arm64_b code 0
+  else
+    # Linux ARM64: mmap 2 MiB stack + SYS_clone(0x00350F00, stack_top-16, &slot[32], 0, &slot[32])
+    arm64_movz code 0 0 0
+    arm64_mov_imm64 code 1 0x200000
+    arm64_movz code 2 3 0
+    arm64_movz code 3 0x22 0
+    arm64_movn code 4 0 0
+    arm64_movz code 5 0 0
+    __na_emit_syscall na 197 222
+    arm64_cmn_imm code 0 4095
+    j_stk_err = bytes_len code
+    arm64_b_cond code 2 0
+    arm64_str code 0 23 40
+    arm64_mov_imm64 code 9 0x200000
+    arm64_add code 1 0 9
+    arm64_sub_imm code 1 1 16
+    arm64_str code 23 1 0
+    arm64_mov_imm64 code 0 0x00350F00
+    arm64_add_imm code 2 23 32
+    arm64_movz code 3 0 0
+    arm64_add_imm code 4 23 32
+    arm64_movz code 8 220 0
+    arm64_svc0 code
+    arm64_cbz code 0 (tramp_off - (bytes_len code))
+    arm64_cmn_imm code 0 4095
+    j_cln_err = bytes_len code
+    arm64_b_cond code 2 0
+    arm64_lsl_imm code 9 24 2
+    arm64_movz code 10 1 0
+    arm64_orr code 9 9 10
+    arm64_stlr code 9 23
+    arm64_lsl_imm code 0 24 10
+    arm64_orr code 0 0 22
+    j_sp_ok = bytes_len code
+    arm64_b code 0
+    cln_err = bytes_len code
+    arm64_patch_b_cond code j_cln_err 2 cln_err
+    arm64_ldr code 0 23 40
+    arm64_mov_imm64 code 1 0x200000
+    __na_emit_syscall na 73 215
+    stk_err = bytes_len code
+    arm64_patch_b_cond code j_stk_err 2 stk_err
+    arm64_lsl_imm code 9 24 2
+    arm64_stlr code 9 23
+    arm64_movz code 0 0 0
+    j_sp_err = bytes_len code
+    arm64_b code 0
+  end
+
+  sp_next = bytes_len code
+  arm64_patch_cbnz code j_sp_busy 10 sp_next
+  arm64_patch_b_cond code j_sp_lost 1 sp_next
+  arm64_add_imm code 22 22 1
+  arm64_b code (sp_loop - (bytes_len code))
+
+  sp_full = bytes_len code
+  arm64_patch_b_cond code j_sp_full 10 sp_full
+  arm64_movz code 0 0 0
+
+  sp_ret = bytes_len code
+  arm64_patch_b code j_sp_ok sp_ret
+  arm64_patch_b code j_sp_err sp_ret
+  arm64_ldp_post code 23 24 31 16
+  arm64_ldp_post code 21 22 31 16
+  arm64_ldp_post code 19 20 31 16
+  arm64_ldp_post code 29 30 31 16
+  arm64_ret code
+
+  # --- rid 101: __rt_thread_join(x0 = tid) -> x0 = result | -1 ---
+  rto[101] = bytes_len code
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_cmp_imm code 0 1024
+  j_jn_bad1 = bytes_len code
+  arm64_b_cond code 11 0
+  __na_load_x28 code 9 tt_off
+  j_jn_bad2 = bytes_len code
+  arm64_cbz code 9 0
+  arm64_movz code 10 1023 0
+  arm64_and code 10 0 10
+  arm64_lsl_imm code 10 10 6
+  arm64_add code 19 9 10
+  arm64_lsr_imm code 11 0 10
+  arm64_lsl_imm code 20 11 2
+  arm64_movz code 10 1 0
+  arm64_orr code 10 20 10
+  arm64_movz code 11 2 0
+  arm64_orr code 11 20 11
+  __na_emit_cas64 code 19 10 11 12
+  arm64_cmp code 12 10
+  j_jn_bad3 = bytes_len code
+  arm64_b_cond code 1 0
+
+  if na.target_os == 0
+    arm64_ldr code 0 19 32
+    arm64_movz code 1 0 0
+    __na_emit_got_addr na 16 1
+    arm64_ldr code 16 16 0
+    arm64_blr code 16
+  else
+    jn_wlp = bytes_len code
+    arm64_add_imm code 0 19 32
+    arm64_ldar_w code 2 0
+    j_jn_wdone = bytes_len code
+    arm64_cbz_w code 2 0
+    arm64_movz code 1 0 0
+    arm64_movz code 3 0 0
+    arm64_movz code 4 0 0
+    arm64_movz code 5 0 0
+    arm64_movz code 8 98 0
+    arm64_svc0 code
+    arm64_b code (jn_wlp - (bytes_len code))
+    jn_wdone = bytes_len code
+    arm64_patch_u32 code j_jn_wdone (0x34000000 | ((((jn_wdone - j_jn_wdone) >> 2) & 0x7FFFF) << 5) | 2)
+  end
+
+  arm64_ldr code 21 19 24
+  arm64_ldr code 0 19 48
+  j_no_slab = bytes_len code
+  arm64_cbz code 0 0
+  arm64_mov_imm64 code 1 0x400000
+  __na_emit_syscall na 73 215
+  arm64_patch_cbz code j_no_slab 0 (bytes_len code)
+  if na.target_os != 0
+    arm64_ldr code 0 19 40
+    j_no_stk = bytes_len code
+    arm64_cbz code 0 0
+    arm64_mov_imm64 code 1 0x200000
+    __na_emit_syscall na 73 215
+    arm64_patch_cbz code j_no_stk 0 (bytes_len code)
+  end
+  arm64_stlr code 20 19
+  arm64_mov_reg code 0 21
+  j_jn_ret = bytes_len code
+  arm64_b code 0
+
+  jn_bad = bytes_len code
+  arm64_patch_b_cond code j_jn_bad1 11 jn_bad
+  arm64_patch_cbz code j_jn_bad2 9 jn_bad
+  arm64_patch_b_cond code j_jn_bad3 1 jn_bad
+  arm64_movn code 0 0 0
+
+  jn_ret = bytes_len code
+  arm64_patch_b code j_jn_ret jn_ret
+  arm64_ldp_post code 21 22 31 16
+  arm64_ldp_post code 19 20 31 16
+  arm64_ldp_post code 29 30 31 16
+  arm64_ret code
+  return 0
+
 io __na_mov_reg (code:bytes, rd, rm)
   if rd != rm
     arm64_mov_reg code rd rm
@@ -6758,6 +7223,9 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
     end
     return 1
   end
+  if bid == 117; __na_emit_bl na (-100); return 1; end
+  if bid == 118; __na_emit_bl na (-101); return 1; end
+  if bid == 119; __na_emit_bl na (-102); return 1; end
   arm64_movz code 0 0 0
   return 1
 
@@ -7097,6 +7565,61 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
       if sb >= 0
         __na_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
       end
+    elif sop == 53 || sop == 56 || sop == 57
+      __na_mark_use sa s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+      __na_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+        s_def_idx[sdst] = s_idx
+        if first_def_bb[sdst] == (-2)
+          first_def_bb[sdst] = s_bb
+          first_def_idx[sdst] = s_idx
+        end
+      end
+    elif sop == 54 || sop == 58
+      __na_mark_use sdst s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+      __na_mark_use sa s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+      __na_mark_use sb s_bb s_idx nl w use_cnt use_bb first_use_idx last_use_idx slot_wt
+    elif sop == 55
+      for ai in 0..3
+        ps = pending_arg[ai]
+        if ps >= 0 && ps < nl
+          if s_idx > last_use_idx[ps]
+            last_use_idx[ps] = s_idx
+          end
+          if pending_arg_bb[ai] != s_bb || use_bb[ps] != s_bb
+            use_bb[ps] = (-1)
+          end
+        end
+        pending_arg[ai] = (-1)
+        pending_arg_bb[ai] = (-2)
+      end
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+        s_def_idx[sdst] = s_idx
+        if first_def_bb[sdst] == (-2)
+          first_def_bb[sdst] = s_bb
+          first_def_idx[sdst] = s_idx
+        end
+      end
+    elif sop == 60
+      if sdst >= 0 && sdst < nl
+        def_cnt[sdst] = def_cnt[sdst] + 1
+        slot_wt[sdst] = slot_wt[sdst] + w
+        def_bb[sdst] = s_bb
+        def_idx[sdst] = s_idx
+        s_def_idx[sdst] = s_idx
+        if first_def_bb[sdst] == (-2)
+          first_def_bb[sdst] = s_bb
+          first_def_idx[sdst] = s_idx
+        end
+      end
     end
     # Detect single-use temps fused into immediate MOV / RET / CMP+JZ / NOT+JZ or consumed immediately
     # at `s_idx + 1` (carried in `x0` via `cache_slot`) so we never waste registers or stack stores on them!
@@ -7111,15 +7634,15 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
           elide_cand[sdst] = 1
         elif ((sop >= 8 && sop <= 13) || (sop >= 49 && sop <= 52) || sop == 24) && nsop == 27 && cv[scan + 5] == sdst
           elide_cand[sdst] = 1
-        elif sop != 1 && sop != 36 && nsop != 28 && nsop != 26 && nsop != 29 && nsop != 45
+        elif sop != 1 && sop != 36 && nsop != 28 && nsop != 26 && nsop != 29 && nsop != 45 && nsop != 55
           # Next op in same BB consumes `sdst` directly from `x0` without needing a stack store or register!
           n_uses_sdst = 0
           if (nsop == 2 || (nsop >= 23 && nsop <= 25) || nsop == 43) && cv[scan + 6] == sdst; n_uses_sdst = 1; end
-          if ((nsop >= 3 && nsop <= 22) || (nsop >= 48 && nsop <= 52) || nsop == 37 || nsop == 39 || nsop == 41) && (cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
+          if ((nsop >= 3 && nsop <= 22) || (nsop >= 48 && nsop <= 52) || nsop == 37 || nsop == 39 || nsop == 41 || nsop == 53 || nsop == 56 || nsop == 57) && (cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
           if (nsop == 27 || nsop == 30 || nsop == 33) && cv[scan + 5] == sdst; n_uses_sdst = 1; end
           if nsop == 32 && cv[scan + 6] == sdst; n_uses_sdst = 1; end
           if nsop == 35 && cv[scan + 7] == sdst; n_uses_sdst = 1; end
-          if (nsop == 38 || nsop == 40 || nsop == 42) && (cv[scan + 5] == sdst || cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
+          if (nsop == 38 || nsop == 40 || nsop == 42 || nsop == 54 || nsop == 58) && (cv[scan + 5] == sdst || cv[scan + 6] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
           if nsop == 44 && (cv[scan + 5] == sdst || cv[scan + 7] == sdst); n_uses_sdst = 1; end
           if n_uses_sdst != 0
             dead_imm[sdst] = s_idx + 1
@@ -7206,17 +7729,17 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
             break
           end
         else
-          if jop == 26 || jop == 29 || jop == 45
+          if jop == 26 || jop == 29 || jop == 45 || jop == 55
             ok_chain = 0
           elif jop == 28
-            # Verify only `ARG_SET` / deferred constants sit between `ui` and the consuming `CALL`/`BUILTIN`.
+            # Verify only `ARG_SET` / deferred constants sit between `ui` and the consuming `CALL`/`BUILTIN`/`ATOMIC_CAS`.
             ok_call = 0
             ki = ui + 1
             while ki < n_insns && is_target[ki] == 0
               kpc = start_pc + (ki << 2)
               kop = cv[kpc]
               kdst = cv[kpc + 1]
-              if kop == 29 || kop == 45
+              if kop == 29 || kop == 45 || kop == 55
                 ok_call = 1
                 break
               elif kop == 28 || ((kop == 1 || kop == 36) && kdst >= 0 && kdst < nl && skip_const[kdst] != 0)
@@ -9262,6 +9785,74 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
         vec_push pargcs pargc
       end
       arm64_nop code
+    elif op == 53 || op == 57
+      # OP_ATOMIC_LOAD_I64 (53) / OP_ATOMIC_LOAD_U32 (57): ARMv8.0 ldar
+      ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      arm64_add code 9 ra rb
+      if op == 53
+        arm64_ldar code dest_reg 9
+      else
+        arm64_ldar_w code dest_reg 9
+        is_u32_res = 1
+      end
+      cache_slot = (-1)
+      __na_st_clear na
+      emit_store_res = 1
+    elif op == 54 || op == 58
+      # OP_ATOMIC_STORE_I64 (54) / OP_ATOMIC_STORE_U32 (58): ARMv8.0 stlr
+      rp = __na_load_op na dst 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      ro = __na_load_op na a 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rv = __na_load_op na b 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      arm64_add code 9 rp ro
+      if op == 54
+        arm64_stlr code rv 9
+      else
+        arm64_stlr_w code rv 9
+      end
+      cache_slot = (-1)
+      __na_st_clear na
+    elif op == 55
+      # OP_ATOMIC_CAS_I64: staged arg0=addr, arg1=expected, arg2=desired -> prev i64 in dest_reg
+      __na_load_arg na 11 2 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+      __na_load_arg na 10 1 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+      __na_load_arg na 9 0 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+      cas_lp = bytes_len code
+      arm64_ldaxr code 12 9
+      arm64_cmp code 12 10
+      arm64_b_cond code 1 16
+      arm64_stlxr code 0 11 9
+      arm64_cbnz_w code 0 (cas_lp - (bytes_len code))
+      arm64_b code 8
+      arm64_clrex code
+      __na_mov_reg code dest_reg 12
+      cache_slot = (-1)
+      __na_st_clear na
+      emit_store_res = 1
+    elif op == 56
+      # OP_ATOMIC_FETCH_ADD_I64: a=addr, b=delta -> prev i64 in dest_reg (only clobbers x0, x9..x12!)
+      ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if ra != 9; arm64_mov_reg code 9 ra; end
+      if rb != 10; arm64_mov_reg code 10 rb; end
+      fa_lp = bytes_len code
+      arm64_ldaxr code 12 9
+      arm64_add code 11 12 10
+      arm64_stlxr code 0 11 9
+      arm64_cbnz_w code 0 (fa_lp - (bytes_len code))
+      __na_mov_reg code dest_reg 12
+      cache_slot = (-1)
+      __na_st_clear na
+      emit_store_res = 1
+    elif op == 59
+      # OP_ATOMIC_FENCE: ARMv8.0 full inner-shareable seq_cst barrier
+      arm64_dmb_ish code
+      cache_slot = (-1)
+      __na_st_clear na
+    elif op == 60
+      # OP_FN_ADDR: PIE/ASLR-safe PC-relative code address of function `a` (fid)
+      __na_emit_fn_addr na dest_reg a
+      emit_store_res = 1
     end
 
     # Unified commit for constant results & register/x0 results (with deferred constant elision + MOV/RET fusion).
@@ -9476,11 +10067,18 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
   na.data_fix_off = vec_new 64
   na.data_fix_rd = vec_new 64
   na.data_fix_doff = vec_new 64
-  na.rt_offs = vec_new 100
+  na.rt_offs = vec_new 104
   na.target_os = target_os
   na.probe_sids = vec_new 16
   na.probe_offs = vec_new 16
   na.probe_argcs = vec_new 16
+  na.fn_addr_fix_off = vec_new 16
+  na.fn_addr_fix_rd = vec_new 16
+  na.fn_addr_fix_fid = vec_new 16
+  na.got_fix_off = vec_new 8
+  na.got_fix_rd = vec_new 8
+  na.got_fix_slot = vec_new 8
+  na.uses_threads = 0
   na.trace_mode = if is_test == 0 && trace_mode != 0 then 1 else 0 end
   na.trace_off = 64 + (u.reg_count << 3)
   na.trace_dump_fid = (-1)
@@ -9492,8 +10090,18 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
   end
 
   rto:vec = na.rt_offs
-  for i in 0..100
+  for i in 0..104
     vec_push rto 0
+  end
+  sc_cv:vec = u.code
+  sc_len = vec_len sc_cv
+  sc_p = 0
+  while sc_p < sc_len
+    if sc_cv[sc_p] == 45 && (sc_cv[sc_p + 2] == 117 || sc_cv[sc_p + 2] == 118)
+      na.uses_threads = 1
+      break
+    end
+    sc_p += 4
   end
   foffs:vec = na.fn_offs
   _lim_f = u.fn_count
@@ -9564,7 +10172,9 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
   # Append a private 32B zeroed temp state cell AFTER existing reg/trace fields.
   # Mach-O constant data is read-only; do not write a state pointer into rodata.
   na.temp_artifact_cell_off = (64 + (u.reg_count << 3) + hdr_extra + 15) & (-16)
-  hdr_sz = na.temp_artifact_cell_off + 32
+  na.thread_tbl_off = na.temp_artifact_cell_off + 32
+  hdr_sz = na.temp_artifact_cell_off + 32 + (if na.uses_threads != 0 then 16 else 0 end)
+  na.hdr_sz = hdr_sz
   if hdr_sz + 65536 > slab_sz
     slab_sz = ((hdr_sz + 0x4000000 + 16383) >> 14) << 14
   end
@@ -9760,6 +10370,7 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
   __na_emit_runtime_tcp_io na
   __na_emit_runtime_net_poll na
   __na_emit_runtime_trace na
+  __na_emit_runtime_threads na
 
   # 5. Pad `code` so `data` (const i64 arrays) has exact alignment:
   #    macOS Mach-O: 8-byte aligned (text base 0x400); Linux ELF64: 16-byte aligned (text base 0x100).
@@ -9784,7 +10395,7 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
     arm64_patch_bl code bo[bi] tgt
   end
 
-  # 7. Patch all PC-relative ADRP+ADD data references using exact target container text base offset.
+  # 7. Patch all PC-relative ADRP+ADD data references & OP_FN_ADDR references using exact target container text base offset.
   text_base_off = if target_os == 0 then 1024 else (elf_code_offset) end
   dfo:vec = na.data_fix_off
   dfr:vec = na.data_fix_rd
@@ -9792,6 +10403,13 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
   ndf = vec_len dfo
   for di in 0..ndf
     arm64_patch_adrp_add code dfo[di] dfr[di] (code_len + dfd[di]) text_base_off
+  end
+  ffo:vec = na.fn_addr_fix_off
+  ffr:vec = na.fn_addr_fix_rd
+  fff:vec = na.fn_addr_fix_fid
+  nff = vec_len ffo
+  for fi in 0..nff
+    arm64_patch_adrp_add code ffo[fi] ffr[fi] foffs[fff[fi]] text_base_off
   end
 
   # 8. Embed deterministic BLAKE3-verified `UPUL` source capsule at the end of `data`
@@ -9806,36 +10424,56 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
     end
   end
 
+  # 8b. Patch macOS __DATA_CONST __got fixups (ONLY when uses_threads != 0) AFTER UPUL capsule finalizes text_size!
+  if target_os == 0 && na.uses_threads != 0
+    final_text_end = 1024 + code_len + (bytes_len data)
+    final_text_sz = ((final_text_end + 16383) >> 14) << 14
+    if final_text_sz < 16384; final_text_sz = 16384; end
+    gfo:vec = na.got_fix_off
+    gfr:vec = na.got_fix_rd
+    gfs:vec = na.got_fix_slot
+    ngf = vec_len gfo
+    for gi in 0..ngf
+      got_tgt = (final_text_sz - 1024) + (gfs[gi] << 3)
+      arm64_patch_adrp_add code gfo[gi] gfr[gi] got_tgt 1024
+    end
+  end
+
   # 9. Wrap into complete target executable:
   #    - macOS ARM64 Mach-O: includes `LC_SYMTAB` (`nlist_64` + `_sym` strtab) + valid ad-hoc `LC_CODE_SIGNATURE`
+  #      (or `__DATA_CONST __got` + `LC_DYLD_CHAINED_FIXUPS` when OS threads are used!)
   #    - Linux ARM64 ELF64 : includes `.note.stapsdt` (`NT_STAPSDT = 3`, provider `"ultra"`) USDT section
-  exe = bytes_new (code_len + (bytes_len data) + 32768)
+  exe = bytes_new (code_len + (bytes_len data) + 49152)
   if target_os == 0
-    sym_nb = bytes_new 512
-    sym_no = vec_new 32
-    sym_nl = vec_new 32
-    sym_co = vec_new 32
-    # Entry stub symbol at offset 0 -> `__ultra_start`
-    vec_push sym_no (bytes_len sym_nb)
-    bytes_push sym_nb "_ultra_start" 12
-    vec_push sym_nl 12
-    vec_push sym_co 0
-    ufn_nb:bytes = u.fn_names
-    ufn_no:vec = u.fn_name_off
-    ufn_nl:vec = u.fn_name_len
-    ufn_np = bytes_ptr ufn_nb
-    for f in 0.._lim_f
-      if live_fn[f] != 0
-        fl = ufn_nl[f]
-        if fl > 0
-          vec_push sym_no (bytes_len sym_nb)
-          bytes_push sym_nb (ufn_np + ufn_no[f]) fl
-          vec_push sym_nl fl
-          vec_push sym_co foffs[f]
+    if na.uses_threads != 0
+      macho_build_arm64_exe_pthreads code data exe
+    else
+      sym_nb = bytes_new 512
+      sym_no = vec_new 32
+      sym_nl = vec_new 32
+      sym_co = vec_new 32
+      # Entry stub symbol at offset 0 -> `__ultra_start`
+      vec_push sym_no (bytes_len sym_nb)
+      bytes_push sym_nb "_ultra_start" 12
+      vec_push sym_nl 12
+      vec_push sym_co 0
+      ufn_nb:bytes = u.fn_names
+      ufn_no:vec = u.fn_name_off
+      ufn_nl:vec = u.fn_name_len
+      ufn_np = bytes_ptr ufn_nb
+      for f in 0.._lim_f
+        if live_fn[f] != 0
+          fl = ufn_nl[f]
+          if fl > 0
+            vec_push sym_no (bytes_len sym_nb)
+            bytes_push sym_nb (ufn_np + ufn_no[f]) fl
+            vec_push sym_nl fl
+            vec_push sym_co foffs[f]
+          end
         end
       end
+      macho_build_arm64_exe_symtab code data sym_nb sym_no sym_nl sym_co exe
     end
-    macho_build_arm64_exe_symtab code data sym_nb sym_no sym_nl sym_co exe
   else
     notes = bytes_new 128
     base_va = elf_default_vaddr
