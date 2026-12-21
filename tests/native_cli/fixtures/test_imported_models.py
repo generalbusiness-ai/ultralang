@@ -144,16 +144,16 @@ def main():
             result = harness.run([candidate, command, sources["bare"], *extra], "coverage-" + command, cwd=harness.output)
             expect_unsupported(result)
             assert not destination.exists()
-        # Expose the deliberate conservative overrejection: even when every model
-        # declaration is in the root, an excluded model-free package is unsupported.
+        # Restricted coverage closure: exact-read, keyword-free model-free
+        # libraries no longer prevent checking a root model on the FULL graph.
         root_model = harness.output / "root-model-pure-library"
         pure = root_model / "lib/sample/lib.ultra"
         pure.parent.mkdir(parents=True)
         pure.write_text("io helper ()\n  return 0\nend\n")
         safe_model = MODEL.replace("<= 1", "<= 2")
         (root_model / "main.ultra").write_text("use sample\n" + safe_model + "io main ()\n  return 0\nend\n")
-        result = harness.run([candidate, "check", root_model / "main.ultra"], "root-model-pure-library-unsupported", cwd=harness.output)
-        expect_unsupported(result)
+        result = harness.run([candidate, "check", root_model / "main.ultra"], "root-model-pure-library-checked", cwd=harness.output)
+        assert result.returncode == 0 and result.stderr == b"" and b"exhaustive:true" in result.stdout, result
         control = harness.output / "safe-root-no-imports.ultra"
         control.write_text(safe_model)
         result = harness.run([candidate, "check", control], "safe-root-no-imports-control", cwd=harness.output)

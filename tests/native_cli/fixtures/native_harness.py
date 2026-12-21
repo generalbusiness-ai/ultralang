@@ -116,6 +116,7 @@ class NativeHarness:
             result = subprocess.CompletedProcess(launch, -1, failure.stdout or b"", failure.stderr or b"")
         record = {
             "name": name, "argv": argv, "launcher": launch, "cwd": str(cwd or self.repo),
+            "argv_base64": [base64.b64encode(os.fsencode(arg)).decode() for arg in argv],
             "started_ns": started, "finished_ns": time.time_ns(), "returncode": result.returncode,
             "timed_out": timed_out, "environment": environment,
             "file_size_limit": file_size_limit, "deny_temp_writes": deny_temp_writes,
@@ -126,7 +127,7 @@ class NativeHarness:
             "stderr": result.stderr.decode("utf-8", errors="backslashreplace"),
         }
         with self.records.open("a") as stream:
-            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            stream.write(json.dumps(record, ensure_ascii=True) + "\n")
         if timed_out:
             raise TimeoutError(f"{name}: exceeded {timeout}s; raw output preserved in {self.records}")
         return result

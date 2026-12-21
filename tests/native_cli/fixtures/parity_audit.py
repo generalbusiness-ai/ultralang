@@ -1,0 +1,62 @@
+"""Executable coverage checks for the source-pinned Phase 1 CLI gap inventory."""
+import hashlib
+import json
+from pathlib import Path
+import re
+
+
+def verify_parity_audit(repo):
+    repo = Path(repo)
+    audit = json.loads((repo / "tests/native_cli/parity_gaps.json").read_text())
+    for path, expected in audit["source_sha256"].items():
+        assert hashlib.sha256((repo / path).read_bytes()).hexdigest() == expected, ("refresh audit", path)
+    main = (repo / "crates/ultra-cli/src/main.rs").read_text()
+    tests = (repo / "crates/ultra-cli/src/test_cmd.rs").read_text()
+    dispatch = main.split("match args[1].as_str() {", 1)[1].split("\n        other =>", 1)[0]
+    actual_commands = set(re.findall(r'"([a-z-]+)"\s*=>', dispatch)) | {"help"}
+    declared_commands = {row["name"] for row in audit["commands"]}
+    assert actual_commands == declared_commands, (actual_commands, declared_commands)
+    actual_flags = set(re.findall(r'"(--[a-z-]*=?|-[a-z])"', main + tests)) - {"--force", "--sign"}
+    declared_flags = set(audit["embedded_runtime"]["flags"])
+    for row in audit["commands"]:
+        declared_flags.update(row["flags"])
+        declared_flags.update(x for x in row.get("aliases", []) if x.startswith("-"))
+        assert not row["parity"], "complete command parity requires its own cutover proof"
+        assert "gap" in row
+    assert actual_flags == declared_flags, (actual_flags, declared_flags)
+    assert not audit["production_cutover_allowed"]
+    repl = main.split("enum LiveCmd {", 1)[1].split("\n}", 1)[0]
+    variants = set(re.findall(r"^    ([A-Z][A-Za-z]+)(?:\s*\{|,)", repl, re.M))
+    snake = {re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower() for name in variants}
+    assert snake == set(audit["repl"]["commands"]), (snake, audit["repl"])
+
+    inventory = audit["coverage_keyword_guard"]
+    parser = (repo / "crates/ultra-ir/src/parser.rs").read_text()
+    top = parser.split('match if is_assign { "" } else { first } {', 1)[1].split("_ => match &mut section", 1)[0]
+    rust_top = set(re.findall(r'"([a-z_]+)"(?=\s*(?:\||=>))', top))
+    assert rust_top == set(inventory["rust_top_level"]), rust_top
+    state_items = parser.split("fn parse_state_item(", 1)[1].split("\nfn split_binding", 1)[0]
+    assert set(re.findall(r'\["([a-z]+)"', state_items)) <= set(inventory["blocked"])
+    checker = (repo / "lib/std/checker.ultra").read_text()
+    declarations = checker.split("io __chk_is_state_decl", 1)[1].split("io __chk_maybe_top_kw", 1)[0]
+    native_top = set(re.findall(r'__chk_tok_eq ch 0 "([a-z_]+)"', declarations))
+    classified = set(inventory["blocked"]) | set(inventory["allowed_top_level"])
+    assert rust_top | native_top <= classified, (rust_top | native_top) - classified
+    native = (repo / "lib/cli/native.ultra").read_text()
+    root_dispatch = native.split("io native_cli_main", 1)[1]
+    native_commands = set(re.findall(r'native_cli_arg_is 0 "([a-z-]+)"', root_dispatch)) - {"--help", "-h"}
+    assert native_commands == {row["name"] for row in audit["commands"] if row["wired"]}
+    native_parse = native.split("io native_cli_parse", 1)[1].split("\nio ", 1)[0]
+    native_flags = set(re.findall(r'native_cli_arg_is i "([a-z-]+)"', native_parse))
+    assert native_flags == {flag for flags in audit["native_public_flags"].values() for flag in flags}
+    guard = native.split("io native_cli_omitted_sources_model_free", 1)[1].split("\nio ", 1)[0]
+    literal = re.search(r'bytes_push words ("(?:[^"\\]|\\.)*")', guard)[1]
+    assert set(json.loads(literal).splitlines()) == set(inventory["blocked"])
+    assert "unit.raw_source" in guard and "file_read" not in guard
+    assert "__chk_tokenize_slice graph" in guard
+    assert '__chk_tok_eq graph 1 ":" 1' in guard
+    assert audit["coverage_keyword_guard"]["blocked_shapes"]
+    assert "checker_parse (bytes_ptr merged) (bytes_len merged)" in native
+    return {"commands": sorted(actual_commands), "flags": sorted(actual_flags),
+            "repl_commands": sorted(snake), "model_spec_guard_keywords": inventory["blocked"],
+            "source_pins_verified": True, "complete_cli_parity_claimed": False}

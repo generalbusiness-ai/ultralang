@@ -99,8 +99,9 @@ EXPERIMENTAL compiler:accepted jit:not-run states:0 exhaustive:true
 It runs the shared native compiler and bounded checker. The result is not a claim
 of equivalent Rust interval typing, JIT verification, or native instruction
 verification. `exhaustive:false` remains false even if no violation is found.
-Modelled graphs with library-root imports are rejected as unsupported until
-checking coverage/origin can be established; see the coverage boundary below.
+Actual excluded model/spec units remain unsupported. A modeled root may use a
+restricted model-free helper library after exact-read coverage checks; the checker
+then sees the full merged graph. This is not imported-model origin/type/JIT parity.
 `spec` describes this experimental capability boundary; it is not the complete
 language specification printed by production `ultra spec`.
 
@@ -147,18 +148,51 @@ violating user schema loaded through `use sample` could therefore produce
 The reviewed checkpoint reproduction is retained by
 `fixtures/test_imported_models.py`, pinned to that immutable artifact.
 
-The native CLI now fails closed rather than inventing package trust. If merged
-source differs from projected checker source, it also parses the full graph with
-the existing checker. A parse error or any state/model declaration makes
-check/build/run return unsupported with no successful exhaustion report. This is
-intentionally conservative: it can reject a modelled application using a pure
-library, and it rejects core-model imports instead of merging deliberate core
-state into the application proof. The exact supported coverage class is a graph
-with identical merged/projected input, or an omitted-library graph whose full
-checker parse succeeds and reports no model declarations. Successfully parsed
-model-free core imports therefore remain accepted; an uncertain full parse does
-not. Direct and relative graphs with complete projection retain normal checking
-and counterexamples. A user package named `std/math` receives no special trust.
+The native CLI fails closed rather than inventing package trust. The immutable
+`8bb4b45` boundary rejects every modeled graph with an omitted library, including
+a modeled application using a pure library. The next restricted closure retains
+`LoaderUnit.raw_source`, the **exact buffer already read and hashed**, and checks
+that content rather than rereading its path. This adds linear raw-source retention
+memory; it does not turn a digest, root, filename or metadata tag into authority.
+
+When merged/projected sources differ, a full merged parse error still rejects
+check/build/run before effects, including errors with zero discovered models.
+When that full graph contains models, EVERY excluded unit must have a valid
+retained raw buffer, parse successfully with zero model declarations, and contain
+no forbidden model/spec identifier tokens. The CLI reuses the existing
+`std/checker` tokenizer across **all** raw lines, including parser-skipped IO
+sections. It adds no language lexer/parser. This catches declarations hidden by
+indentation/context or private-symbol rewriting, while strings and `#` comments
+are not declarations. Harmless code identifiers can still overreject. Native
+state fields also have a keyword-free `name : type = init` form; the guard rejects
+line-leading `identifier :` tokens anywhere, including typed IO locals, rather
+than accidentally inheriting another unit's state section on concatenation.
+
+The source-pinned keyword audit in `parity_gaps.json` covers Rust's state items and
+top-level declarations and the native checker's additional forms: state, reg,
+tbl/table, rel, queue, tx, inv, enum, protocol, struct, fiber, extern/ext, patch.
+Init/invariant/schema/transition/transaction are conservative extras, not newly
+advertised Rust aliases. Pure fn/io/test, constants/LUTs and import/export forms
+still need the zero-model parse; their syntax alone grants no trust. No known
+excluded model/spec source is folded into an application proof.
+
+Verification then runs `checker_run(4096)` on **FULL merged source**, not the old
+projected text. Thus a modeled root can use a permitted imported pure function
+in an invariant without omitting that helper from evaluation. Model-free full
+parse behavior and direct/relative coverage remain unchanged. A user package
+named `std/math` receives exactly the same content checks as any other package.
+Actual modeled imports, unknown parses and the larger parser/typechecker/JIT
+parity obligations remain unsupported or unproven; this is a restricted coverage
+closure, not a replacement verification contract.
+
+`fixtures/test_check_parity.py` compares named safe/violating helper-based models,
+BFS states, exhaustive flags (including 4096-state bounded success), invariant
+names and trace lengths with the pinned separate Rust oracle on actual S2/S3.
+Controlled on-disk replacements in both directions verify decisions still use
+the captured buffer and matching original digest, not the new file contents.
+All 20 keyword exclusions and string/comment controls are executable. The same
+full-graph verifier gates check/build/run, including a calibrated write barrier
+for unsafe roots before output/temporary effects.
 
 The coverage fixture also verifies a full merged parse error with zero detected
 model declarations, so rejection cannot depend only on a model-presence flag.
@@ -169,7 +203,7 @@ really fails under this barrier; unsupported cases must retain their coverage
 error, empty stdout, and absent output directories instead. This is a
 pre-creation boundary test, not a private-workspace or ownership proof.
 
-This is a safe capability limit, not complete imported-model checking or an
+This is a conservative coverage limit, not complete imported-model checking or an
 origin-classification solution. Future classification must distinguish verified
 core provenance from ordinary library roots; a name/path whitelist is insufficient.
 The existing compiler CLI's checker behavior is not silently redefined by this
@@ -441,6 +475,27 @@ calibrates native failure status1. These are narrowly named native body-call
 regressions, not a NativeCLI test command. Per-build unit inventories
 and generated artifact hashes are retained. Existing native test emitters that
 print PASS/summary are not reused as structured IPC.
+
+### Source-pinned Phase 1 parity audit
+
+`tests/native_cli/parity_gaps.json` inventories every actual Rust CLI dispatch,
+flag/context, exit domain, REPL request and checking route against native support.
+Its executable validator pins the inspected source and fails on unclassified
+commands, flags or model/spec keywords. It distinguishes embedded-only
+`--watch`/`--live`, native-only `--lib-dir`, and `ultrac` advertisements from actual
+Rust `ultra` behavior. Observational differential cases retain raw oracle streams;
+live success and embedded runtime protocols are not falsely labeled exercised.
+
+The audit deliberately records remaining mismatches, not only matching controls.
+For example, Rust rejects a possibly-zero divisor that native compiler acceptance
+currently allows, while a pure `call` in a transaction still fails native
+compilation despite Rust acceptance. Rust's return compatibility compares shapes,
+not interval containment, so rejecting `fn bad () -> 0..1` returning 2 must not be
+invented as existing Rust behavior. Native still has no complete interval/handle/
+array/JIT verifier, canonical ULTR recovery or live protocol parity. Existing
+check output remains explicitly `jit:not-run`; a successful coverage fixture does
+not close those gates. Public native test execution and TempArtifact remain
+separately gated; no new builtin or backend is introduced by this audit/slice.
 
 ### Compatibility decisions required before production cutover
 

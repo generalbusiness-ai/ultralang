@@ -89,6 +89,18 @@ def main():
         assert all(item["status"] == item["expected_status"] for item in frontend["isolated_native_private_body_executions"])
         assert proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
     for stage, candidate in candidates.items():
+        audit, audit_proof = run(Path("fixtures/test_cli_parity_audit.py"), "cli-parity-audit-" + stage,
+                                ["--candidate", candidate, "--candidate-stage", stage,
+                                 "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
+        assert audit["candidate_sha256"] == expected_sha and audit["candidate_stage"] == stage
+        assert audit_proof["artifacts"]["native_cli"]["sha256"] == expected_sha
+        check, check_proof = run(Path("fixtures/test_check_parity.py"), "check-parity-" + stage,
+                                ["--candidate", candidate, "--candidate-stage", stage,
+                                 "--compiler", loader_proof["artifacts"]["compiler_" + stage[-2:]]["path"],
+                                 "--compiler-stage", stage,
+                                 "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
+        assert check["candidate_sha256"] == expected_sha and check["candidate_stage"] == stage
+        assert check_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),
                               ("test_launch_status.py", "launch"),

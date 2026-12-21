@@ -51,9 +51,9 @@ def main():
             # projection, comment removal, import rewriting, or canonicalization.
             direct = harness.run([probe, "--digest", unit["path"]], name + "-raw-digest", cwd=harness.output)
             assert direct.returncode == 0 and direct.stderr == b"", direct
-            assert unit["digest"] == direct.stdout.decode(), unit
+            assert unit["digest"] == direct.stdout.decode() == unit["retained_digest"], unit
             assert unit["kind"] in (0, 1) and unit["projection"] in (0, 1), unit
-            assert set(unit) == {"path", "digest", "kind", "root", "projection", "role", "line_start", "line_end"}, unit
+            assert set(unit) == {"path", "digest", "retained_digest", "kind", "root", "projection", "role", "line_start", "line_end"}, unit
             assert unit["role"] in (0, 1), unit
         if status == 0:
             # First-read order differs from postorder emission; spans partition

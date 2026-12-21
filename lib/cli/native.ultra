@@ -15,12 +15,12 @@ struct NativeCliCommand
 end
 
 io native_cli_usage ()
-  io_write 1 "ultra-native — experimental native UltraLang CLI (macos-arm64)\n\nusage: ultra-native <subcommand> [args...]\n\n  spec                              Print experimental command contract\n  check <path> [--lib-dir <dir>]     Compiler + bounded checker; NOT Rust JIT verification\n  build <path> [-o <out>] [--lib-dir <dir>]\n  run <path> [--lib-dir <dir>] [-- args...]\n\nNative macos-arm64 only; no C fallback, live runtime, or production CLI parity.\nExisting build destinations are rejected (experimental no-clobber).\nModelled graphs with library-root imports are unsupported.\nLaunch/wait errors are distinct from child exit 127; errors may follow program effects.\n"
+  io_write 1 "ultra-native — experimental native UltraLang CLI (macos-arm64)\n\nusage: ultra-native <subcommand> [args...]\n\n  spec                              Print experimental command contract\n  check <path> [--lib-dir <dir>]     Compiler + bounded checker; NOT Rust JIT verification\n  build <path> [-o <out>] [--lib-dir <dir>]\n  run <path> [--lib-dir <dir>] [-- args...]\n\nNative macos-arm64 only; no C fallback, live runtime, or production CLI parity.\nExisting build destinations are rejected (experimental no-clobber).\nRestricted model-free helpers use full-graph checking; imported model/spec units remain unsupported.\nLaunch/wait errors are distinct from child exit 127; errors may follow program effects.\n"
   return 0
 end
 
 io native_cli_spec ()
-  io_write 1 "# Experimental native UltraLang command contract (RFD0013)\nInput: .ultra file or directory; shared compiler/loader module discovery.\nBuild: direct macos-arm64 native emission, never an external compiler or linker.\nExisting build destinations are rejected (experimental no-clobber).\nRun: zero-argument main only; native return value is exit status, not JSON.\nArguments after -- are literal program arguments.\nLaunch: literal argv spans; child 127 is preserved; negative launch/wait errors report status1 and may follow program effects.\nArtifacts: exclusive create-new, mode0755; no durability or post-close pathname ownership guarantee.\nCheck: shared compiler acceptance + bounded std/checker, explicit exhaustive flag.\nModelled graphs with library-root imports are unsupported.\nNo claim of Rust typechecker/JIT-verifier parity or exhaustive proof when bounded.\nUnsupported: live PID/socket control, --against, --from, tests, fn JSON, alternate entry, REPL, bench.\nThis is NOT the production ultra replacement or the complete language specification.\n"
+  io_write 1 "# Experimental native UltraLang command contract (RFD0013)\nInput: .ultra file or directory; shared compiler/loader module discovery.\nBuild: direct macos-arm64 native emission, never an external compiler or linker.\nExisting build destinations are rejected (experimental no-clobber).\nRun: zero-argument main only; native return value is exit status, not JSON.\nArguments after -- are literal program arguments.\nLaunch: literal argv spans; child 127 is preserved; negative launch/wait errors report status1 and may follow program effects.\nArtifacts: exclusive create-new, mode0755; no durability or post-close pathname ownership guarantee.\nCheck: shared compiler acceptance + bounded std/checker, explicit exhaustive flag.\nRestricted model-free helpers use full-graph checking; imported model/spec units remain unsupported.\nNo claim of Rust typechecker/JIT-verifier parity or exhaustive proof when bounded.\nUnsupported: live PID/socket control, --against, --from, tests, fn JSON, alternate entry, REPL, bench.\nThis is NOT the production ultra replacement or the complete language specification.\n"
   return 0
 end
 
@@ -130,18 +130,73 @@ io native_cli_default_output (source:bytes, output:bytes)
   return 0
 end
 
-# Library-root resolution is NOT proof of trusted-core origin. Preserve the
-# loader's core/project separation, but fail closed on a modelled graph whenever
-# excluded library source prevents us from asserting complete checking coverage.
+io native_cli_has_model_declarations (graph:UltraChecker)
+  return graph.has_state != 0 || graph.reg_count != 0 || graph.tbl_count != 0 || graph.rel_count != 0 || graph.q_count != 0 || graph.tx_count != 0 || graph.inv_count != 0
+end
+
+# Restricted sufficient condition, NOT an origin/trusted-core classification.
+# Use the exact read buffers, never reread paths or infer purity from a digest.
+# Reuse std/checker's EXISTING tokenizer across ALL raw lines (even declarations
+# its parser skips). Strings/# comments are not declarations; harmless code
+# identifiers can still conservatively reject. No new language parser/lexer.
+io native_cli_omitted_sources_model_free (loader:UltracLoader)
+  words = bytes_new 192
+  bytes_push words "state\nreg\ntbl\ntable\nrel\nqueue\ntx\ninv\nenum\nprotocol\nstruct\nfiber\nextern\next\npatch\ninit\ninvariant\nschema\ntransition\ntransaction\n"
+  words_p = bytes_ptr words
+  words_l = bytes_len words
+  forbidden = map_new
+  for_lines wp wl in words_p words_l
+    if wl > 0; map_set_i64 forbidden wp wl 1; end
+  end
+  units:vec = loader.units
+  omitted = 0
+  for i in 0..(vec_len units)
+    unit:LoaderUnit = units[i]
+    if unit.checker_projection == 0
+      continue
+    end
+    if unit.checker_projection != 1 || unit.raw_source == 0
+      return 0
+    end
+    omitted += 1
+    raw:bytes = unit.raw_source
+    if (bytes_len raw) == 0
+      continue
+    end
+    graph:UltraChecker = checker_parse (bytes_ptr raw) (bytes_len raw)
+    if graph.status == -1 || (native_cli_has_model_declarations graph) != 0
+      return 0
+    end
+    rp = bytes_ptr raw
+    rl = bytes_len raw
+    for_lines lp ll in rp rl
+      offset = lp - rp
+      count = __chk_tokenize_slice graph offset (offset + ll)
+      # Native state fields also have a keyword-free `name : type = init` form.
+      # Reject that shape anywhere, including harmless typed IO locals, rather
+      # than letting concatenation inherit another unit's state section.
+      if count >= 2 && (__chk_tok_kind graph 0) == 1 && (__chk_tok_eq graph 1 ":" 1) != 0
+        return 0
+      end
+      for token in 0..count
+        if (__chk_tok_kind graph token) == 1 && (map_has forbidden (__chk_tok_ptr graph token) (__chk_tok_len graph token)) != 0
+          return 0
+        end
+      end
+    end
+  end
+  return omitted > 0
+end
+
+# Library-root resolution is NOT proof of trusted-core origin. A modeled graph
+# is supported only when every omitted read buffer is conservatively model-free.
+# Verification below checks FULL merged source, including imported pure helpers.
 io native_cli_require_model_coverage (loader:UltracLoader, merged:bytes, project:bytes)
   if (mem_cmp (bytes_ptr merged) (bytes_len merged) (bytes_ptr project) (bytes_len project)) == 0
     return 0
   end
   graph:UltraChecker = checker_parse (bytes_ptr merged) (bytes_len merged)
-  has_state = graph.has_state != 0 || graph.reg_count != 0
-  has_collections = graph.tbl_count != 0 || graph.rel_count != 0 || graph.q_count != 0
-  has_rules = graph.tx_count != 0 || graph.inv_count != 0
-  if graph.status == -1 || has_state || has_collections || has_rules
+  if graph.status == -1 || ((native_cli_has_model_declarations graph) != 0 && (native_cli_omitted_sources_model_free loader) == 0)
     io_write 2 "ultra-native: model checking with library-root imports is unsupported\n"
     units:vec = loader.units
     for i in 0..(vec_len units)
@@ -179,7 +234,7 @@ io native_cli_verify (loader:UltracLoader, project:bytes, u:UltraEnv)
     io_write 2 "\n"
     exit 1
   end
-  checker:UltraChecker = checker_parse (bytes_ptr project) (bytes_len project)
+  checker:UltraChecker = checker_parse (bytes_ptr merged) (bytes_len merged)
   result = checker_run checker 4096
   detail = bytes_new 256
   if result == -1
