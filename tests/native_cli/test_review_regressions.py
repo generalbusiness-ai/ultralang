@@ -108,6 +108,13 @@ def main():
                                     "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
         assert scalar["candidate_sha256"] == expected_sha and scalar["candidate_stage"] == stage
         assert scalar_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
+        process, process_proof = run(Path("fixtures/test_process_lifecycle.py"), "process-lifecycle-" + stage,
+                                     ["--candidate", candidate, "--candidate-stage", stage,
+                                      "--compiler", loader_proof["artifacts"]["compiler_" + stage[-2:]]["path"],
+                                      "--compiler-stage", stage,
+                                      "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
+        assert process["candidate_sha256"] == expected_sha and process["candidate_stage"] == stage
+        assert process_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),
                               ("test_launch_status.py", "launch"),

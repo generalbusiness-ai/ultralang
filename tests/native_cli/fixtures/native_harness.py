@@ -28,6 +28,8 @@ class NativeHarness:
         self.repo = Path(repo).resolve(strict=True)
         self.output = Path(output_dir).resolve()
         self.output.mkdir(parents=True, exist_ok=False)
+        self.temp_parent = self.output / "temp-workspaces"
+        self.temp_parent.mkdir()
         self.records = self.output / "commands.jsonl"
         self.sandbox = Path("/usr/bin/sandbox-exec")
         if not self.sandbox.is_file():
@@ -36,7 +38,7 @@ class NativeHarness:
             "seed": str(self.seed), "seed_sha256": SEED_SHA256,
             "seed_release": SEED_RELEASE,
             "trust_root": "Pinned maintainer-published native seed; release manifest dirty:true. Not bootstrap from nothing or diverse compilation.",
-            "repo": str(self.repo), "environment": {"PATH": ""},
+            "repo": str(self.repo), "environment": {"PATH": "", "TMPDIR": str(self.temp_parent)},
             "source_revision": subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip(),
             "source_status": subprocess.check_output(["git", "-C", str(self.repo), "status", "--porcelain"], text=True),
             "host": list(os.uname()), "python": sys.version,
@@ -81,11 +83,13 @@ class NativeHarness:
         literal = json.dumps(str(self.seed))
         directory = json.dumps(str(self.output))
         run_rule = '(regex #"^(/private)?/tmp/ultra_native_run_[0-9]+$")' if allow_run_executables else ""
+        run_denial = (f'(deny process-exec (subpath {json.dumps(str(self.temp_parent))}))'
+                      if not allow_run_executables else '')
         write_barrier = (f'(deny file-write* (subpath "/tmp") (subpath "/private/tmp") (subpath {directory}))'
                          if deny_temp_writes else '')
         return (
             '(version 1)(allow default)(deny process-exec)'
-            f'(allow process-exec (literal {literal}) (subpath {directory}) {run_rule})' + write_barrier
+            f'(allow process-exec (literal {literal}) (subpath {directory}) {run_rule})' + run_denial + write_barrier
         )
 
     def run(self, argv, name, timeout=90, cwd=None, library_path=None, allow_run_executables=True, file_size_limit=None, deny_temp_writes=False, stdin_data=None, extra_env=None):
@@ -93,7 +97,7 @@ class NativeHarness:
         launch = [str(self.sandbox), "-p", self.policy(allow_run_executables, deny_temp_writes), *argv]
         started = time.time_ns()
         timed_out = False
-        environment = {"PATH": ""}
+        environment = {"PATH": "", "TMPDIR": str(self.temp_parent)}
         if extra_env:
             assert "PATH" not in extra_env, "native proof PATH must stay empty"
             environment.update(extra_env)

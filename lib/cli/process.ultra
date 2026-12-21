@@ -1,0 +1,104 @@
+# TempArtifact path launch under RFD0017's EXPLICIT cooperative workspace/users
+# precondition. A reaped PID is not proof of descendant quiescence or image identity.
+use cli/argv
+
+struct NativePathLaunchOutcome
+  # Phase: 0=create, 1=path validation, 2=seal, 3=PathLaunchAttempt returned.
+  phase:i64
+  operation_status:i64
+  cleanup_attempted:i64
+  cleanup_status:i64
+  cleanup_policy:i64
+  path:i64
+  path_storage:i64
+end
+
+io native_process_parent ()
+  parent = env_get "TMPDIR"
+  if parent != 0 && (bytes_len parent) != 0; return parent; end
+  parent = bytes_new 32
+  bytes_push parent "/private/tmp"
+  return parent
+end
+
+# No terminal exit/reporting helper may run while cap is live. Exactly ONE
+# accepted disposal is attempted after every successful creation. Path bytes are
+# diagnostics/launch input, NEVER cleanup authority. Negative execv can follow
+# spawn/wait effects: leave entries and close; never retry launch or unlink paths.
+# Nonnegative completion permits RemoveOwned only under the cooperative caller
+# precondition that ALL workspace users (including descendants) have ended use.
+io native_process_image (image:bytes, argv:NativeArgv, parent:bytes)
+  outcome = alloc NativePathLaunchOutcome
+  outcome.phase = 0
+  outcome.operation_status = -1
+  outcome.cleanup_attempted = 0
+  outcome.cleanup_status = 0
+  outcome.cleanup_policy = 0
+  outcome.path = bytes_new 4096
+  outcome.path_storage = bytes_new 4096
+  storage:bytes = outcome.path_storage
+  pointer = bytes_ptr storage
+  cap = temp_artifact_new (bytes_ptr parent) (bytes_len parent) pointer 4096
+  if cap <= 0
+    outcome.operation_status = cap
+    return outcome
+  end
+  outcome.phase = 1
+  length = mem_find_u8 pointer 4096 0
+  if length > 0 && length < 4096
+    path:bytes = outcome.path
+    bytes_push path pointer length
+    outcome.phase = 2
+    outcome.operation_status = temp_artifact_seal cap (bytes_ptr image) (bytes_len image)
+    if outcome.operation_status == 0
+      outcome.phase = 3
+      outcome.operation_status = proc_execv (bytes_ptr path) (bytes_len path) argv.flat_spans
+      if outcome.operation_status < 0
+        outcome.cleanup_policy = 1
+      end
+    end
+  end
+  outcome.cleanup_attempted = 1
+  outcome.cleanup_status = temp_artifact_dispose cap outcome.cleanup_policy
+  return outcome
+end
+
+# Resource-free reporting AFTER disposal; both actual outcomes remain available.
+io native_process_report_error (outcome:NativePathLaunchOutcome)
+  report = bytes_new 256
+  bytes_push report "ultra-native: "
+  if outcome.phase == 3
+    if outcome.operation_status < 0
+      bytes_push report "launch/wait failed: "
+    else
+      bytes_push report "temporary artifact disposal failed after program status: "
+    end
+  elif outcome.phase == 2
+    bytes_push report "temporary artifact seal failed: "
+  elif outcome.phase == 1
+    bytes_push report "invalid temporary artifact path: "
+  else
+    bytes_push report "temporary artifact creation failed: "
+  end
+  bytes_push_i64 report outcome.operation_status
+  if outcome.phase == 3 && outcome.operation_status < 0
+    bytes_push report " (program may have run)"
+  end
+  if outcome.cleanup_attempted != 0
+    bytes_push report "; disposal:"
+    bytes_push_i64 report outcome.cleanup_status
+    bytes_push report " policy:"
+    bytes_push_i64 report outcome.cleanup_policy
+    if outcome.cleanup_status != 0
+      bytes_push report " (possible residue; no pathname cleanup retry)"
+    end
+  end
+  path:bytes = outcome.path
+  if (bytes_len path) > 0 && outcome.cleanup_status != 0
+    bytes_push report " path:"
+    bytes_push report path
+  end
+  bytes_push_u8 report 10
+  io_write 2 report
+  return 0
+end

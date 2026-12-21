@@ -59,9 +59,9 @@ def main():
     observe("check-dangling-against-is-path", ["check", "--against"], 1, 2)
     observe("test-usage", ["test"], 2, 2)
     for flag in ("--help", "-h"):
-        observe("test-help-" + flag, ["test", flag], 0, 2)
+        observe("test-help-" + flag, ["test", flag], 0, 0)
     for flags in (("--filter", "no-match"), ("-f", ""), ("--filter=",), ("--aot",)):
-        observe("test-unwired-" + flags[0], ["test", safe, *flags], 0, 2)
+        observe("test-native-" + flags[0], ["test", safe, *flags], 0, 0)
     observe("test-filter-missing", ["test", "--filter"], 2, 2)
     observe("run-usage", ["run"], 2, 2)
     observe("run-repl-usage", ["run", "--repl"], 2, 2)

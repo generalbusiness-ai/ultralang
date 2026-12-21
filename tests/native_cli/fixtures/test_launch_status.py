@@ -51,7 +51,10 @@ def main():
         assert (failed.returncode, failed.stdout, failed.stderr) == (127, b"", b""), failed
     else:
         assert failed.returncode == 1 and failed.stdout == b"", failed
-        assert re.fullmatch(rb"ultra-native: launch/wait failed: -[0-9]+ \(program may have run\)\n", failed.stderr), failed
+        assert re.fullmatch(rb"ultra-native: launch/wait failed: -[0-9]+ \(program may have run\); disposal:1 policy:1 \(possible residue; no pathname cleanup retry\) path:.*\n", failed.stderr), failed
+        retained_path = Path(failed.stderr.decode().split(" path:", 1)[1].strip())
+        assert retained_path.parent.parent == harness.temp_parent and retained_path.is_file()
+        assert stat.S_IMODE(retained_path.stat().st_mode) == 0o700
     allowed = harness.run([candidate, "run", source], "generated-exec-allowed-control")
     assert (allowed.returncode, allowed.stdout, allowed.stderr) == (0, b"PROGRAM EXECUTED\n", b""), allowed
 
@@ -108,7 +111,9 @@ def main():
                "failed_exec_is_distinguishable": not args.expect_legacy,
                "negative_wait_error_guarantees_no_program_effects": False,
                "literal_argv_builder_and_combined_primitives_tested": not args.expect_legacy,
-               "production_cutover_allowed": False, "private_temp_ownership_claimed": False}
+               "production_cutover_allowed": False, "private_temp_ownership_claimed": False,
+               "capability_workspace_lifecycle_tested": not args.expect_legacy,
+               "hostile_same_uid_isolation_claimed": False}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
 

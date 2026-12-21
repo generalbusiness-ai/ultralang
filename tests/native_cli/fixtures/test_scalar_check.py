@@ -32,7 +32,7 @@ def interval_expected(operation, a, b):
         if hi <= 0:
             return clamp(-hi), clamp(-lo)
         return 0, max(clamp(-lo), hi)
-    if operation in (-3, 9, 10, 11, 12, 13, 14, 20, 21, 22):
+    if operation in (-3, 9, 10, 11, 12, 13, 14):
         return 0, 1
     if operation == 1:
         return clamp(lo + bl), clamp(hi + bh)
@@ -54,8 +54,14 @@ def interval_expected(operation, a, b):
         return min(lo, bl), min(hi, bh)
     if operation == 8:
         return max(lo, bl), max(hi, bh)
-    if operation == 15 and lo >= 0 and bl >= 0:
+    if operation in (15, 20) and lo >= 0 and bl >= 0:
         return 0, min(hi, bh)
+    if operation in (16, 21) and lo >= 0 and bl >= 0:
+        bits = (hi | bh).bit_length()
+        upper = 0 if bits == 0 else clamp((LOW if bits == 63 else 1 << bits) - 1)
+        return max(lo, bl), max(upper, hi, bh)
+    if operation == 22:
+        return interval_expected(16, (0, 1), b)
     return LOW, HIGH
 
 
@@ -108,6 +114,8 @@ def main():
 
     cases = [
         ("zero-param", "x:0..1", "div 1 x", 1),
+        ("logical-and-rust-interval", "x:2..2", "div 1 (sub (x && x) 2)", 1),
+        ("logical-or-rust-interval", "x:2..2", "div 1 (sub (x || x) 2)", 1),
         ("signed-zero-param", "x:-1..1", "1 / x", 1),
         ("full-param", "x:i64", "div 1 x", 1),
         ("positive", "x:1..7", "div 10 x", 0),

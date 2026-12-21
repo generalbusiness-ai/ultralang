@@ -111,7 +111,7 @@ def main():
     # An inherited false exhaustion: private keyword functions turn model
     # declarations into compilable IO calls; numeric names evade native model
     # parsing even in raw source. Coverage MUST inspect raw heads unconditionally.
-    for label, expression, declaration_name in (("safe", 1, "0"), ("false-initial-invariant", 0, "0"), ("bracket-false-initial-invariant", 0, "[0]")):
+    for label, expression, declaration_name in (("safe", 1, "0"), ("false-initial-invariant", 0, "0"), ("bracket-false-initial-invariant", 0, "[0]"), ("member-false-initial-invariant", 0, ".x")):
         helpers = "export api\n" + "".join(f"io {word} (a)\n  return 0\nend\n" for word in ("state", "inv", "expr"))
         put("lib/masked.ultra", helpers + f"io api ()\n  value = 0\nstate {declaration_name}\ninv {declaration_name}\nexpr {expression}\nend\n")
         path = put(f"masked-{label}.ultra", "use masked\nio main ()\n  return 0\nend\n")

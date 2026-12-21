@@ -194,10 +194,11 @@ the native checker can report no model even when parsing the raw source. A
 false initial invariant was therefore reported as `states:0 exhaustive:true`.
 The stronger boundary always checks raw **state/reg/tbl/table/rel/queue/tx/inv
 line heads**, independent of merged model discovery; it does not skip inspection
-because the transformed parser says zero models. Plain assignment/member
-and +=/-= uses are not declarations in the model-free route. Index heads are
-conservatively rejected: independent review found `state [0]` / `inv [0]`
-model names were incorrectly exempted as indexing. The bracket-name false-initial
+because the transformed parser says zero models. Plain assignment
+and +=/-= uses are not declarations in the model-free route. Index/member heads
+are conservatively rejected: independent review found `state [0]` / `inv [0]`
+and `state .x` / `inv .x` model names incorrectly exempted as indexing/member
+syntax. The bracket-name false-initial
 invariant is now an explicit before-effects regression. The existing
 tokenizer supplies the tokens; there is still no second language parser.
 The modeled-root route keeps its stricter all-token/inline-field exclusions.
@@ -518,8 +519,8 @@ not interval containment, so rejecting `fn bad () -> 0..1` returning 2 must not 
 invented as existing Rust behavior. Native still has no complete interval/handle/
 array/JIT verifier, canonical ULTR recovery or live protocol parity. Existing
 check output remains explicitly `jit:not-run`; a successful coverage fixture does
-not close those gates. Public native test execution and TempArtifact remain
-separately gated; no new builtin or backend is introduced by this audit/slice.
+not close those gates. Public native test execution and TempArtifact consumers are a separate
+milestone described below; no new builtin is introduced by the audit/slice.
 
 ### Scalar pure-function totality slice
 
@@ -542,7 +543,7 @@ Pure calls reuse upstream c62aa3d/b68263a/e9434b2 rather than a CLI workaround.
 Whole-body coverage is established BEFORE interval inference. Unknown/array
 signatures, complex/invalid checker bodies, unsupported operations and unknown
 callee signatures increment an explicit skipped count, never a checked count.
-Arrays and bit-or/xor remain unverified by this slice; the broader typechecker
+Arrays and bit-xor remain unverified by this slice; the broader typechecker
 and parser cutover gates remain open. The existing experimental check banner
 continues to disclaim complete Rust verification. In particular, a Rust-valid
 fill/sum function still fails native compilation; this is an executable REMAINING
@@ -555,6 +556,54 @@ native images for upstream call fixtures (arity0..8, nested calls, purity,
 shadowing and inline delimiter cases) versus the pinned Rust observation route.
 The final clean gate runs this independently on actual S2/S3, without changing
 or relabeling prior approved evidence.
+
+### Capability-backed native run and test execution
+
+After rebasing onto approved `14e87438`, `cli/process` consumes 114/115/116 and
+113 without changing any runtime ABI or frozen C implementation. Image emission
+and argv preparation precede capability acquisition. The helper returns a
+`NativePathLaunchOutcome` preserving phase, actual operation result, policy and
+actual cleanup result; it does not report or terminate while holding a live cap.
+Every positive creation receives exactly one disposal attempt, including invalid
+path, seal error, launch/wait error and nonzero child status. Negative execv
+selects LeaveEntriesAndClose1 because a child may have run. Diagnostic path bytes
+are never unlink authority. Successful normal cooperative completion selects
+RemoveOwned0 under the explicit precondition that all users, including descendants,
+have ended workspace use: a reaped PID alone does NOT establish that fact.
+TMPDIR supplies the trusted stable absolute parent, otherwise /private/tmp;
+this is an operational caller precondition, not a path-based trust inference.
+Crash/default-signal/SIGKILL residue and hostile same-UID mutation remain outside
+the guarantee. Run no longer uses guessed clock paths or pathname removal.
+
+`cli/test_run` emits a normal-entry image for exactly one catalog-selected fid,
+verified against the independently compiled public metadata and original name.
+It temporarily selects an entry root map, never rewrites body labels, parses
+PASS text as IPC, invokes Rust, or forwards to ultrac. Each fresh process resets
+mutable state. The compiler now returns zero for TEST fallthrough rather than
+an incidental last temporary; explicit return/exit statements keep their actual
+results. This existing semantic fix is necessary for the DNS/actor suites and
+adds no language/runtime primitive. Failures do not suppress subsequent cases.
+All targets are loaded, checked and model-checked even if filtering selects none.
+The reporter prints real status/count/labels and durations; default engine is
+honestly `native`, --aot is `aot`. Inherited child stderr is explicitly approved
+current scope; captured Rust-style failure reasons are a non-blocking followup,
+not a covert change to 113 or a new reserved-slot consumer.
+
+Independent review also found logical &&/|| intervals incorrectly narrowed to
+BOOL. Scalar inference now uses Rust's inspected bit-and/bit-or interval rules
+for these operators, distinct from runtime boolean evaluation. The x:2..2
+logical-and/or divisor examples reject instead of reporting checked success.
+Dense interval expectations and final S2/S3 differentials cover this refinement.
+
+Bootstrap and host test subjects are DISTINCT execution tiers. Producer
+S0->S1->S2==S3 and confined native consumer proofs retain exactly empty PATH and
+shell/compiler/linker denial. tests/cli_harness intentionally launches host tools
+and compiled CLI subjects; separately labeled host execution may inherit host
+PATH and shell, never substitutes a producer or silently weakens bootstrap policy.
+The historical confined full-lib/tests pilot preserves actual failures: imported
+actor model coverage remains closed, and shell-based host subjects fail in the
+confined tier. These are not fabricated 426/426 successes. Full imported-model
+checking and complete library/host corpus parity remain active subsequent work.
 
 ### Compatibility decisions required before production cutover
 

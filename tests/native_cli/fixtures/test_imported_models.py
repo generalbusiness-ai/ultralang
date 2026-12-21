@@ -37,7 +37,7 @@ def coverage_creation_boundaries(harness, candidate, compiler_input, compiler_st
     for command in ("build", "run"):
         extra = ["-o", calibration_target] if command == "build" else []
         result = harness.run([candidate, command, control, *extra], "write-barrier-calibration-" + command, deny_temp_writes=True)
-        assert result.returncode == 1 and result.stdout == b"" and b"artifact creation failed: -1" in result.stderr, result
+        assert result.returncode == 1 and result.stdout == b"" and (b"artifact creation failed: -1" in result.stderr or b"temporary artifact creation failed: -3" in result.stderr), result
         assert not calibration_target.exists()
     observations = []
     cases = (("safe-model", "sample", MODEL.replace("<= 1", "<= 2")),

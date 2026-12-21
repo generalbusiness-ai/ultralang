@@ -48,6 +48,8 @@ def verify_parity_audit(repo):
     assert native_commands == {row["name"] for row in audit["commands"] if row["wired"]}
     native_parse = native.split("io native_cli_parse", 1)[1].split("\nio ", 1)[0]
     native_flags = set(re.findall(r'native_cli_arg_is i "([a-z-]+)"', native_parse))
+    native_frontend = (repo / "lib/cli/test_cmd.ultra").read_text()
+    native_flags.update(re.findall(r'"(--[a-z-]*=?|-[a-z])"', native_frontend))
     assert native_flags == {flag for flags in audit["native_public_flags"].values() for flag in flags}
     guard = native.split("io native_cli_omitted_sources_model_free", 1)[1].split("\nio ", 1)[0]
     literal = re.search(r'bytes_push words ("(?:[^"\\]|\\.)*")', guard)[1]

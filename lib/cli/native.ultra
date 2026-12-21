@@ -6,6 +6,8 @@ use compiler/artifact
 use std/checker
 use std/scalar_check
 use cli/argv
+use cli/process
+use cli/test_run
 
 struct NativeCliCommand
   kind: i64
@@ -16,12 +18,12 @@ struct NativeCliCommand
 end
 
 io native_cli_usage ()
-  io_write 1 "ultra-native — experimental native UltraLang CLI (macos-arm64)\n\nusage: ultra-native <subcommand> [args...]\n\n  spec                              Print experimental command contract\n  check <path> [--lib-dir <dir>]     Compiler + bounded checker; NOT Rust JIT verification\n  build <path> [-o <out>] [--lib-dir <dir>]\n  run <path> [--lib-dir <dir>] [-- args...]\n\nNative macos-arm64 only; no C fallback, live runtime, or production CLI parity.\nExisting build destinations are rejected (experimental no-clobber).\nRestricted model-free helpers use full-graph checking; imported model/spec units remain unsupported.\nLaunch/wait errors are distinct from child exit 127; errors may follow program effects.\n"
+  io_write 1 "ultra-native — experimental native UltraLang CLI (macos-arm64)\n\nusage: ultra-native <subcommand> [args...]\n\n  spec                              Print experimental command contract\n  check <path> [--lib-dir <dir>]     Compiler + bounded checker; NOT Rust JIT verification\n  build <path> [-o <out>] [--lib-dir <dir>]\n  run <path> [--lib-dir <dir>] [-- args...]\n  test <path...> [--filter <pat>] [--aot]\n\nNative macos-arm64 only; no C fallback, live runtime, or production CLI parity.\nExisting build destinations are rejected (experimental no-clobber).\nRestricted model-free helpers use full-graph checking; imported model/spec units remain unsupported.\nLaunch/wait errors are distinct from child exit 127; errors may follow program effects.\n"
   return 0
 end
 
 io native_cli_spec ()
-  io_write 1 "# Experimental native UltraLang command contract (RFD0013)\nInput: .ultra file or directory; shared compiler/loader module discovery.\nBuild: direct macos-arm64 native emission, never an external compiler or linker.\nExisting build destinations are rejected (experimental no-clobber).\nRun: zero-argument main only; native return value is exit status, not JSON.\nArguments after -- are literal program arguments.\nLaunch: literal argv spans; child 127 is preserved; negative launch/wait errors report status1 and may follow program effects.\nArtifacts: exclusive create-new, mode0755; no durability or post-close pathname ownership guarantee.\nCheck: shared compiler acceptance + bounded std/checker, explicit exhaustive flag.\nRestricted model-free helpers use full-graph checking; imported model/spec units remain unsupported.\nNo claim of Rust typechecker/JIT-verifier parity or exhaustive proof when bounded.\nUnsupported: live PID/socket control, --against, --from, tests, fn JSON, alternate entry, REPL, bench.\nThis is NOT the production ultra replacement or the complete language specification.\n"
+  io_write 1 "# Experimental native UltraLang command contract (RFD0013)\nInput: .ultra file or directory; shared compiler/loader module discovery.\nBuild: direct macos-arm64 native emission, never an external compiler or linker.\nExisting build destinations are rejected (experimental no-clobber).\nRun: zero-argument main only; native return value is exit status, not JSON.\nArguments after -- are literal program arguments.\nTest: fresh native process per selected body; inherited stderr, real status/count/labels.\nTemporary run/test images: capability-owned cooperative workspaces; no hostile-mutator or crash-cleanup guarantee.\nLaunch: literal argv spans; child 127 is preserved; negative launch/wait errors report status1 and may follow program effects.\nArtifacts: exclusive create-new, mode0755; no durability or post-close pathname ownership guarantee.\nCheck: shared compiler acceptance + bounded std/checker, explicit exhaustive flag.\nRestricted model-free helpers use full-graph checking; imported model/spec units remain unsupported.\nNo claim of Rust typechecker/JIT-verifier parity or exhaustive proof when bounded.\nUnsupported: live PID/socket control, --against, --from, fn JSON, alternate entry, REPL, bench.\nThis is NOT the production ultra replacement or the complete language specification.\n"
   return 0
 end
 
@@ -185,7 +187,7 @@ io native_cli_omitted_sources_model_free_mode (loader:UltracLoader, modeled_root
       if count > 0 && (map_has declarations (__chk_tok_ptr graph 0) (__chk_tok_len graph 0)) != 0
         assignment = 0
         if count > 1
-          assignment = (__chk_tok_eq graph 1 "=" 1) != 0 || (__chk_tok_eq graph 1 "." 1) != 0 || (__chk_tok_eq graph 1 "+=" 2) != 0 || (__chk_tok_eq graph 1 "-=" 2) != 0
+          assignment = (__chk_tok_eq graph 1 "=" 1) != 0 || (__chk_tok_eq graph 1 "+=" 2) != 0 || (__chk_tok_eq graph 1 "-=" 2) != 0
         end
         if assignment == 0
           return 0
@@ -357,24 +359,59 @@ io native_cli_run (u:UltraEnv, argv_start)
       native_cli_operation_error "cannot prepare program arguments" 32
     end
   end
-  output = bytes_new 128
-  bytes_push output "/tmp/ultra_native_run_"
-  bytes_push_i64 output (clock_ns)
-  if (path_stat (bytes_ptr output) (bytes_len output)) != -1
-    native_cli_operation_error "temporary output already exists" 31
-  end
-  native_cli_build u output
-  rc = proc_execv (bytes_ptr output) (bytes_len output) argv.flat_spans
-  path_remove (bytes_ptr output) (bytes_len output)
-  if rc < 0
-    report = bytes_new 128
-    bytes_push report "ultra-native: launch/wait failed: "
-    bytes_push_i64 report rc
-    bytes_push report " (program may have run)\n"
-    io_write 2 (bytes_ptr report) (bytes_len report)
+  image = ultra_emit_native_arm64_os u 0
+  outcome:NativePathLaunchOutcome = native_process_image image argv (native_process_parent)
+  if outcome.phase != 3 || outcome.operation_status < 0 || outcome.cleanup_status != 0
+    native_process_report_error outcome
     exit 1
   end
-  exit rc
+  exit outcome.operation_status
+end
+
+io native_cli_test ()
+  options:NativeTestOptions = native_test_parse_args 1
+  if options.kind != 1
+    diagnostic:bytes = options.diagnostic
+    if options.kind == 2; io_write 1 diagnostic; else; io_write 2 diagnostic; end
+    return options.status
+  end
+  targets:NativeTestTargets = native_test_expand_targets options
+  if targets.status != 0
+    io_write 2 targets.diagnostic
+    return 1
+  end
+  paths:vec = targets.paths
+  multi_target = (vec_len paths) > 1
+  totals:NativeTestTotals = native_test_totals_new
+  started = clock_ns
+  for i in 0..(vec_len paths)
+    label:bytes = paths[i]
+    loader:UltracLoader = uc_loader_new "" 0
+    project = bytes_new 4096
+    if (native_test_load_target loader label project) == 0
+      io_write 2 "ERR load `"
+      io_write 2 label
+      io_write 2 "`: "
+      io_write 2 loader.err_buf
+      io_write 2 "\n"
+      return 1
+    end
+    catalog:NativeTestCatalog = native_test_catalog loader label options.filter
+    if catalog.status != 0
+      io_write 2 "ERR test `"
+      io_write 2 label
+      io_write 2 "`: "
+      io_write 2 catalog.diagnostic
+      io_write 2 "\n"
+      return 1
+    end
+    u:UltraEnv = ultra_new
+    native_cli_verify loader project u
+    if (native_test_execute_catalog catalog u totals multi_target) == 0
+      return 1
+    end
+  end
+  return native_test_report_totals totals options.backend ((clock_ns) - started)
 end
 
 io native_cli_main ()
@@ -392,6 +429,9 @@ io native_cli_main ()
       native_cli_usage_error "spec takes no arguments" 23
     end
     return native_cli_spec
+  end
+  if (native_cli_arg_is 0 "test" 4) != 0
+    return native_cli_test
   end
   kind = 0
   if (native_cli_arg_is 0 "check" 5) != 0; kind = 1; end
