@@ -22,7 +22,8 @@ def verify_combined_registry(repo):
     declared = int(re.search(r";\s*(\d+)\s*\]", table)[1])
     names = re.findall(r'\(\s*"([a-z0-9_]+)"\s*,', table)
     required = {"tcp_read", "tcp_write", "tcp_close", "net_set_nonblock", "net_poll_new", "net_poll_add",
-                "net_poll_wait", "net_poll_close", "fd_open", "mem_sha256_blocks", "file_write_new", "proc_execv"}
+                "net_poll_wait", "net_poll_close", "fd_open", "mem_sha256_blocks", "file_write_new", "proc_execv",
+                "temp_artifact_new", "temp_artifact_seal", "temp_artifact_dispose"}
     assert len(names) == declared and len(set(names)) == declared and required <= set(names), (declared, names)
     typecheck = (repo / "crates/ultra-check/src/typecheck.rs").read_text()
     assert re.search(r'"file_write_new"\s*=>\s*Some\(5\)', typecheck)
@@ -35,13 +36,22 @@ def verify_combined_registry(repo):
     dispatcher = function_body(arm, "io __na_emit_builtin (")
     assert "if bid == 112; __na_emit_bl na (-95); return 1; end" in dispatcher
     assert re.search(r"if bid == 113[\s\S]*?__na_emit_bl na \(-96\)", dispatcher)
-    maximum_slot = max(map(int, re.findall(r"__na_emit_bl na \(-([0-9]+)\)", dispatcher)))
+    assert "if bid >= 114 && bid <= 116" in dispatcher
+    assert "__na_emit_bl na (17 - bid)" in dispatcher
+    for name, arity, bid in (("temp_artifact_new", 4, 114), ("temp_artifact_seal", 3, 115), ("temp_artifact_dispose", 2, 116)):
+        assert re.search(r'"' + name + r'"\s*=>\s*Some\(' + str(arity) + r'\)', typecheck)
+        assert f'"{name}" {len(name)}) != 0; return ({arity} << 8) | {bid};' in ir
+    # TempArtifact dispatch uses 17-bid, not a literal __na_emit_bl index.
+    literal_slots = list(map(int, re.findall(r"__na_emit_bl na \(-([0-9]+)\)", dispatcher)))
+    maximum_slot = max(literal_slots + [bid - 17 for bid in range(114, 117)])
+    assert maximum_slot == 99
     capacities = {}
     for name in ("arm64", "win_arm64", "x86_64", "macos_x86_64", "riscv64"):
         source = (repo / f"lib/compiler/{name}.ultra").read_text()
         allocation = list(map(int, re.findall(r"\.rt_offs = vec_new ([0-9]+)", source)))
         initialization = list(map(int, re.findall(r"for i in 0\.\.([0-9]+)\s*(?:;\s*)?\n?\s*vec_push rto 0", source)))
         assert allocation and initialization and min(allocation + initialization) > maximum_slot, (name, allocation, initialization)
+        assert set(allocation + initialization) == {100}, (name, allocation, initialization)
         capacities[name] = {"allocated": allocation, "initialized": initialization}
     wasm = (repo / "lib/compiler/wasm.ultra").read_text()
     wasm_dispatch = function_body(wasm, "io __nw_builtin_rt (")
