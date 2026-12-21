@@ -211,7 +211,8 @@ class Sandbox:
         if not argv:
             raise RuntimeError("isolation runner requires executable argv")
         environment = {"PATH": "", "_": argv[0]}
-        context = {"argv": argv, "label": label, "profile": self.phase, "backend": self.backend.name,
+        context = {"argv": argv, "cwd": str(Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()),
+                   "label": label, "profile": self.phase, "backend": self.backend.name,
                    "environment": environment}
         try:
             result, elapsed = self.backend.execute(self.policy, argv, cwd=cwd, env=environment)
