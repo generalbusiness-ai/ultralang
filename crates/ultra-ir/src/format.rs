@@ -328,6 +328,11 @@ fn fmt_bin(op: BinOp) -> &'static str {
         BinOp::Xor => "xor",
         BinOp::Shl => "shl",
         BinOp::Shr => "shr",
+        BinOp::Ushr => "ushr",
+        BinOp::Ult => "ult",
+        BinOp::Ule => "ule",
+        BinOp::Ugt => "ugt",
+        BinOp::Uge => "uge",
     }
 }
 
@@ -689,10 +694,28 @@ fn format_io_stmts(out: &mut String, stmts: &[IoStmt], indent: usize) {
                     fmt_io_arg(val)
                 );
             }
+            IoStmt::PtrWriteU16 { ptr, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}ptr_write_u16 {} {} {}",
+                    fmt_io_arg(ptr),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
             IoStmt::PtrWriteI32 { ptr, offset, val } => {
                 let _ = writeln!(
                     out,
                     "{pad}ptr_write_i32 {} {} {}",
+                    fmt_io_arg(ptr),
+                    fmt_io_arg(offset),
+                    fmt_io_arg(val)
+                );
+            }
+            IoStmt::PtrWriteU32 { ptr, offset, val } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}ptr_write_u32 {} {} {}",
                     fmt_io_arg(ptr),
                     fmt_io_arg(offset),
                     fmt_io_arg(val)
@@ -981,8 +1004,14 @@ fn fmt_io_expr(expr: &IoExpr) -> String {
         IoExpr::PtrReadU8 { ptr, offset } => {
             format!("ptr_read_u8 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
         }
+        IoExpr::PtrReadU16 { ptr, offset } => {
+            format!("ptr_read_u16 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
+        }
         IoExpr::PtrReadI32 { ptr, offset } => {
             format!("ptr_read_i32 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
+        }
+        IoExpr::PtrReadU32 { ptr, offset } => {
+            format!("ptr_read_u32 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
         }
         IoExpr::PtrReadI64 { ptr, offset } => {
             format!("ptr_read_i64 {} {}", fmt_io_arg(ptr), fmt_io_arg(offset))
@@ -1404,6 +1433,48 @@ reg_get n
 "#;
         let (m1, _) = load_module_bytes(src.as_bytes()).unwrap();
         let pretty = format_module(&m1);
+        let (m2, _) = load_module_bytes(pretty.as_bytes()).unwrap();
+        assert_eq!(m1.content_hash(), m2.content_hash());
+    }
+
+    #[test]
+    fn unsigned_and_subword_ops_parse_format_and_hash_roundtrip() {
+        let src = r#"
+fn uops (a:i64, b:i64) -> i64
+s = ushr a b
+c1 = ult a b
+c2 = ule a b
+c3 = ugt a b
+c4 = uge a b
+r1 = add s c1
+r2 = add c2 c3
+r3 = add r1 r2
+add r3 c4
+
+io main ()
+p = buf_alloc 16
+ptr_write_u16 p 0 65535
+ptr_write_u32 p 4 -1
+a = ptr_read_u16 p 0
+b = ptr_read_u32 p 4
+s = ushr b 1
+ok = ult a b
+ok2 = ule a b
+ok3 = ugt b a
+ok4 = uge b a
+add (add s ok) (add (add ok2 ok3) ok4)
+"#;
+        let (m1, _) = load_module_bytes(src.as_bytes()).unwrap();
+        let pretty = format_module(&m1);
+        assert!(pretty.contains("ushr "));
+        assert!(pretty.contains("ult "));
+        assert!(pretty.contains("ule "));
+        assert!(pretty.contains("ugt "));
+        assert!(pretty.contains("uge "));
+        assert!(pretty.contains("ptr_read_u16 "));
+        assert!(pretty.contains("ptr_read_u32 "));
+        assert!(pretty.contains("ptr_write_u16 "));
+        assert!(pretty.contains("ptr_write_u32 "));
         let (m2, _) = load_module_bytes(pretty.as_bytes()).unwrap();
         assert_eq!(m1.content_hash(), m2.content_hash());
     }

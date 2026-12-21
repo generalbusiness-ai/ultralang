@@ -4053,6 +4053,11 @@ fn parse_binop(s: &str) -> Option<BinOp> {
         "xor" => BinOp::Xor,
         "shl" => BinOp::Shl,
         "shr" => BinOp::Shr,
+        "ushr" => BinOp::Ushr,
+        "ult" => BinOp::Ult,
+        "ule" => BinOp::Ule,
+        "ugt" => BinOp::Ugt,
+        "uge" => BinOp::Uge,
         _ => return None,
     })
 }

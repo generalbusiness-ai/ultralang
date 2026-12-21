@@ -174,6 +174,11 @@ pub enum BinOp {
     Xor,
     Shl,
     Shr,
+    Ushr,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
 }
 
 /// Unary elementwise operators.
@@ -486,7 +491,9 @@ pub enum IoExpr {
     BufGetI64 { buf: IoArg, offset: IoArg },
     BufGetU8 { buf: IoArg, offset: IoArg },
     PtrReadU8 { ptr: IoArg, offset: IoArg },
+    PtrReadU16 { ptr: IoArg, offset: IoArg },
     PtrReadI32 { ptr: IoArg, offset: IoArg },
+    PtrReadU32 { ptr: IoArg, offset: IoArg },
     PtrReadI64 { ptr: IoArg, offset: IoArg },
     RegGet { reg: String },
     TblHas { table: String, id: IoArg },
@@ -672,7 +679,9 @@ pub enum IoStmt {
     BufSetI64 { buf: IoArg, offset: IoArg, val: IoArg },
     BufSetU8 { buf: IoArg, offset: IoArg, val: IoArg },
     PtrWriteU8 { ptr: IoArg, offset: IoArg, val: IoArg },
+    PtrWriteU16 { ptr: IoArg, offset: IoArg, val: IoArg },
     PtrWriteI32 { ptr: IoArg, offset: IoArg, val: IoArg },
+    PtrWriteU32 { ptr: IoArg, offset: IoArg, val: IoArg },
     PtrWriteI64 { ptr: IoArg, offset: IoArg, val: IoArg },
     ArrSet {
         arr: IoArg,
@@ -1495,7 +1504,9 @@ where
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
             | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteU16 { .. }
             | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::ArrSet { .. }
             | IoStmt::MemCopy { .. }
@@ -1608,7 +1619,9 @@ fn rewrite_io_stmts(
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
             | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteU16 { .. }
             | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::ArrSet { .. }
             | IoStmt::MemCopy { .. }
@@ -1954,7 +1967,9 @@ fn resolve_struct_stmts(
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
             | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteU16 { .. }
             | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::ArrSet { .. }
             | IoStmt::MemCopy { .. }

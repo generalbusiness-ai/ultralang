@@ -78,7 +78,15 @@ pub enum FastExpr {
         ptr: FastArg,
         offset: FastArg,
     },
+    PtrReadU16 {
+        ptr: FastArg,
+        offset: FastArg,
+    },
     PtrReadI32 {
+        ptr: FastArg,
+        offset: FastArg,
+    },
+    PtrReadU32 {
         ptr: FastArg,
         offset: FastArg,
     },
@@ -435,7 +443,17 @@ pub enum FastStmt {
         offset: FastArg,
         val: FastArg,
     },
+    PtrWriteU16 {
+        ptr: FastArg,
+        offset: FastArg,
+        val: FastArg,
+    },
     PtrWriteI32 {
+        ptr: FastArg,
+        offset: FastArg,
+        val: FastArg,
+    },
+    PtrWriteU32 {
         ptr: FastArg,
         offset: FastArg,
         val: FastArg,
@@ -783,8 +801,22 @@ impl<'a> SlotCompiler<'a> {
                         val: self.resolve_int_arg(val)?,
                     });
                 }
+                IoStmt::PtrWriteU16 { ptr, offset, val } => {
+                    out.push(FastStmt::PtrWriteU16 {
+                        ptr: self.resolve_int_arg(ptr)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
                 IoStmt::PtrWriteI32 { ptr, offset, val } => {
                     out.push(FastStmt::PtrWriteI32 {
+                        ptr: self.resolve_int_arg(ptr)?,
+                        offset: self.resolve_int_arg(offset)?,
+                        val: self.resolve_int_arg(val)?,
+                    });
+                }
+                IoStmt::PtrWriteU32 { ptr, offset, val } => {
+                    out.push(FastStmt::PtrWriteU32 {
                         ptr: self.resolve_int_arg(ptr)?,
                         offset: self.resolve_int_arg(offset)?,
                         val: self.resolve_int_arg(val)?,
@@ -1098,7 +1130,15 @@ impl<'a> SlotCompiler<'a> {
                 ptr: self.resolve_int_arg(ptr)?,
                 offset: self.resolve_int_arg(offset)?,
             }),
+            IoExpr::PtrReadU16 { ptr, offset } => Ok(FastExpr::PtrReadU16 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+            }),
             IoExpr::PtrReadI32 { ptr, offset } => Ok(FastExpr::PtrReadI32 {
+                ptr: self.resolve_int_arg(ptr)?,
+                offset: self.resolve_int_arg(offset)?,
+            }),
+            IoExpr::PtrReadU32 { ptr, offset } => Ok(FastExpr::PtrReadU32 {
                 ptr: self.resolve_int_arg(ptr)?,
                 offset: self.resolve_int_arg(offset)?,
             }),

@@ -833,7 +833,10 @@ fn check_and_infer_handle_expr(
             require_raw_ptr(io_name, "`ptr_read_i64`", ptr, env)?;
             Ok(HandleProv::MayBeHandle)
         }
-        IoExpr::PtrReadU8 { ptr, .. } | IoExpr::PtrReadI32 { ptr, .. } => {
+        IoExpr::PtrReadU8 { ptr, .. }
+        | IoExpr::PtrReadU16 { ptr, .. }
+        | IoExpr::PtrReadI32 { ptr, .. }
+        | IoExpr::PtrReadU32 { ptr, .. } => {
             require_raw_ptr(io_name, "`ptr_read`", ptr, env)?;
             Ok(HandleProv::ScalarNonHandle)
         }
@@ -952,7 +955,9 @@ fn check_handle_stmts(
                 require_container_handle(io_name, "`arr_set`", "array", arr, env)?;
             }
             IoStmt::PtrWriteU8 { ptr, .. }
+            | IoStmt::PtrWriteU16 { ptr, .. }
             | IoStmt::PtrWriteI32 { ptr, .. }
+            | IoStmt::PtrWriteU32 { ptr, .. }
             | IoStmt::PtrWriteI64 { ptr, .. } => {
                 require_raw_ptr(io_name, "`ptr_write`", ptr, env)?;
             }
@@ -1127,7 +1132,9 @@ fn check_io_expr_vars(
             check_io_arg(offset, bound_vars)
         }
         IoExpr::PtrReadU8 { ptr, offset }
+        | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
+        | IoExpr::PtrReadU32 { ptr, offset }
         | IoExpr::PtrReadI64 { ptr, offset } => {
             check_io_arg(ptr, bound_vars)?;
             check_io_arg(offset, bound_vars)
@@ -1367,7 +1374,9 @@ fn check_io_stmts(
                 check_io_arg(val, bound_vars).map_err(err)?;
             }
             IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteU32 { ptr, offset, val }
             | IoStmt::PtrWriteI64 { ptr, offset, val } => {
                 check_io_arg(ptr, bound_vars).map_err(err)?;
                 check_io_arg(offset, bound_vars).map_err(err)?;
@@ -1799,7 +1808,9 @@ fn check_io_expr(
         | IoExpr::BufGetI64 { .. }
         | IoExpr::BufGetU8 { .. }
         | IoExpr::PtrReadU8 { .. }
+        | IoExpr::PtrReadU16 { .. }
         | IoExpr::PtrReadI32 { .. }
+        | IoExpr::PtrReadU32 { .. }
         | IoExpr::PtrReadI64 { .. }
         | IoExpr::ArgCount
         | IoExpr::ArgLen { .. }
@@ -1908,11 +1919,20 @@ fn eval_bin_interval(op: BinOp, a: Interval, b: Interval) -> Result<Interval, St
         })?,
         BinOp::Min => a.min(b),
         BinOp::Max => a.max(b),
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Interval::BOOL,
+        BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge
+        | BinOp::Ult
+        | BinOp::Ule
+        | BinOp::Ugt
+        | BinOp::Uge => Interval::BOOL,
         BinOp::And => a.bit_and(b),
         BinOp::Or => a.bit_or(b),
         BinOp::Xor => a.bit_xor(b),
-        BinOp::Shl | BinOp::Shr => {
+        BinOp::Shl | BinOp::Shr | BinOp::Ushr => {
             if b.lo() < 0 || b.hi() > 63 {
                 return Err(format!("shift amount `{b}` outside 0..63"));
             }

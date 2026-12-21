@@ -3759,6 +3759,20 @@ fn parse_io_stmts_until(
                         let val = parse_io_arg(&flat[3], *line_no)?;
                         out.push(IoStmt::PtrWriteU8 { ptr, offset, val });
                     }
+                    "ptr_write_u16" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message:
+                                    "ptr_write_u16 expects: ptr_write_u16 <ptr> <offset> <val>"
+                                        .into(),
+                            });
+                        }
+                        let ptr = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::PtrWriteU16 { ptr, offset, val });
+                    }
                     "ptr_write_i32" => {
                         if flat.len() != 4 {
                             return Err(ParseError {
@@ -3772,6 +3786,20 @@ fn parse_io_stmts_until(
                         let offset = parse_io_arg(&flat[2], *line_no)?;
                         let val = parse_io_arg(&flat[3], *line_no)?;
                         out.push(IoStmt::PtrWriteI32 { ptr, offset, val });
+                    }
+                    "ptr_write_u32" => {
+                        if flat.len() != 4 {
+                            return Err(ParseError {
+                                line: *line_no,
+                                message:
+                                    "ptr_write_u32 expects: ptr_write_u32 <ptr> <offset> <val>"
+                                        .into(),
+                            });
+                        }
+                        let ptr = parse_io_arg(&flat[1], *line_no)?;
+                        let offset = parse_io_arg(&flat[2], *line_no)?;
+                        let val = parse_io_arg(&flat[3], *line_no)?;
+                        out.push(IoStmt::PtrWriteU32 { ptr, offset, val });
                     }
                     "ptr_write_i64" => {
                         if flat.len() != 4 {
@@ -4320,6 +4348,18 @@ fn parse_io_expr(
                 offset: parse_io_arg(&toks[2], line_no)?,
             })
         }
+        "ptr_read_u16" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "ptr_read_u16 expects: ptr_read_u16 <ptr> <offset>".into(),
+                });
+            }
+            Ok(IoExpr::PtrReadU16 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
         "ptr_read_i32" => {
             if toks.len() != 3 {
                 return Err(ParseError {
@@ -4328,6 +4368,18 @@ fn parse_io_expr(
                 });
             }
             Ok(IoExpr::PtrReadI32 {
+                ptr: parse_io_arg(&toks[1], line_no)?,
+                offset: parse_io_arg(&toks[2], line_no)?,
+            })
+        }
+        "ptr_read_u32" => {
+            if toks.len() != 3 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: "ptr_read_u32 expects: ptr_read_u32 <ptr> <offset>".into(),
+                });
+            }
+            Ok(IoExpr::PtrReadU32 {
                 ptr: parse_io_arg(&toks[1], line_no)?,
                 offset: parse_io_arg(&toks[2], line_no)?,
             })
@@ -5766,6 +5818,11 @@ fn parse_binop(s: &str) -> Option<BinOp> {
         "xor" => BinOp::Xor,
         "shl" => BinOp::Shl,
         "shr" => BinOp::Shr,
+        "ushr" => BinOp::Ushr,
+        "ult" => BinOp::Ult,
+        "ule" => BinOp::Ule,
+        "ugt" => BinOp::Ugt,
+        "uge" => BinOp::Uge,
         _ => return None,
     })
 }

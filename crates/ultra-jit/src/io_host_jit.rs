@@ -619,6 +619,9 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
             1 => {
                 self.b.ins().istore8(MemFlagsData::new(), v, addr, 0);
             }
+            2 => {
+                self.b.ins().istore16(MemFlagsData::new(), v, addr, 0);
+            }
             4 => {
                 self.b.ins().istore32(MemFlagsData::new(), v, addr, 0);
             }
@@ -638,6 +641,7 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
         ptr: &IoArg,
         offset: &IoArg,
         width: u8,
+        unsigned: bool,
     ) -> Result<ClVal, EvalError> {
         let p = self.eval_arg(ptr)?;
         let off = self.eval_arg(offset)?;
@@ -663,10 +667,12 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
         self.b.switch_to_block(load_blk);
         self.b.seal_block(load_blk);
         let addr = self.b.ins().iadd(p, off);
-        let val = match width {
-            1 => self.b.ins().uload8(types::I64, MemFlagsData::new(), addr, 0),
-            4 => self.b.ins().sload32(MemFlagsData::new(), addr, 0),
-            8 => self.b.ins().load(types::I64, MemFlagsData::new(), addr, 0),
+        let val = match (width, unsigned) {
+            (1, _) => self.b.ins().uload8(types::I64, MemFlagsData::new(), addr, 0),
+            (2, _) => self.b.ins().uload16(types::I64, MemFlagsData::new(), addr, 0),
+            (4, false) => self.b.ins().sload32(MemFlagsData::new(), addr, 0),
+            (4, true) => self.b.ins().uload32(MemFlagsData::new(), addr, 0),
+            (8, _) => self.b.ins().load(types::I64, MemFlagsData::new(), addr, 0),
             _ => unreachable!(),
         };
         self.b.ins().jump(merge_blk, &[val.into()]);
@@ -761,7 +767,11 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                 IoStmt::PtrWriteU8 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 1)?;
                 }
-                IoStmt::PtrWriteI32 { ptr, offset, val } => {
+                IoStmt::PtrWriteU16 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 2)?;
+                }
+                IoStmt::PtrWriteI32 { ptr, offset, val }
+                | IoStmt::PtrWriteU32 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 4)?;
                 }
                 IoStmt::PtrWriteI64 { ptr, offset, val } => {
@@ -1201,9 +1211,11 @@ impl<'a, 'b> EffIoEmitter<'a, 'b> {
                 let nz = self.b.ins().icmp(IntCC::NotEqual, c, z);
                 Ok(self.b.ins().select(nz, tv, ev))
             }
-            IoExpr::PtrReadU8 { ptr, offset } => self.emit_ptr_read(ptr, offset, 1),
-            IoExpr::PtrReadI32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4),
-            IoExpr::PtrReadI64 { ptr, offset } => self.emit_ptr_read(ptr, offset, 8),
+            IoExpr::PtrReadU8 { ptr, offset } => self.emit_ptr_read(ptr, offset, 1, true),
+            IoExpr::PtrReadU16 { ptr, offset } => self.emit_ptr_read(ptr, offset, 2, true),
+            IoExpr::PtrReadI32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4, false),
+            IoExpr::PtrReadU32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4, true),
+            IoExpr::PtrReadI64 { ptr, offset } => self.emit_ptr_read(ptr, offset, 8, false),
             IoExpr::BufAlloc { size } => {
                 let fptr = self.load_vtable_fn(OFF_BUF_ALLOC);
                 let sz = self.b.ins().iconst(types::I64, *size as i64);

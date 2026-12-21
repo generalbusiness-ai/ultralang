@@ -231,4 +231,61 @@ tbl_put active id 1
         let fail = model_check(&checked_bad, ModelCheckConfig::default()).unwrap_err();
         assert_eq!(fail.invariant, "conservation");
     }
+
+    #[test]
+    fn typecheck_and_modelcheck_unsigned_and_subword_ops() {
+        // 1. Model-checker evaluates `ushr`, `ult`, `ule`, `ugt`, `uge` faithfully in `tx`/`inv`.
+        let good = r#"
+state UnsignedCheck
+reg x -4..3 -1
+reg ok 0..1 1
+
+inv ok_holds expr (reg_get ok == 1)
+
+tx CHECK ()
+v = reg_get x
+# In unsigned 64-bit arithmetic, negative i64 values are strictly greater than positive values!
+# Specifically, (-1 as u64) == u64::MAX > 1, and (-1 >>u 63) == 1.
+is_neg = lt v 0
+guard is_neg
+u_gt = ugt v 1
+u_ge = uge v 0
+u_lt = ult 0 v
+u_le = ule 1 v
+s = ushr v 63
+s_ok = eq s 1
+a1 = and u_gt u_ge
+a2 = and u_lt u_le
+a3 = and a1 a2
+all_ok = and a3 s_ok
+reg_set ok all_ok
+
+io subword_ok ()
+p = buf_alloc 16
+ptr_write_u16 p 0 0xFFFF
+ptr_write_u32 p 4 0xFFFFFFFF
+a = ptr_read_u16 p 0
+b = ptr_read_u32 p 4
+add a b
+"#;
+        let m = parse_module(good).unwrap();
+        let checked = check_module(m).unwrap();
+        let proof = model_check(&checked, ModelCheckConfig::default()).unwrap();
+        assert!(proof.exhaustive);
+
+        // 2. Forged raw pointers must still be rejected for `ptr_read_u16`/`ptr_read_u32`/`ptr_write_u16`/`ptr_write_u32`!
+        for bad_stmt in [
+            "ptr_read_u16 42 0",
+            "ptr_read_u32 42 0",
+            "ptr_write_u16 42 0 1",
+            "ptr_write_u32 42 0 1",
+        ] {
+            let forged = format!("io bad ()\n{bad_stmt}\n0\n");
+            let mf = parse_module(&forged).unwrap();
+            assert!(
+                check_module(mf).is_err(),
+                "expected forged pointer rejection for `{bad_stmt}`"
+            );
+        }
+    }
 }

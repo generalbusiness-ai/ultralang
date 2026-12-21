@@ -220,6 +220,95 @@ fn ensure_cached_static_rt_obj(tmp_dir: &Path) -> Result<std::path::PathBuf, Str
     Ok(if cached_o.exists() { cached_o } else { o_tmp })
 }
 
+/// Parsed macOS framework reference from an `extern "<lib>"` path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsFramework<'a> {
+    name: &'a str,
+    /// Non-system parent directory to pass via `-F`, or `None` for `/System/Library/Frameworks`.
+    search_dir: Option<&'a str>,
+}
+
+/// Recognizes macOS `.framework` paths in `extern "<lib>"` declarations, e.g.:
+/// - `/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation`
+/// - `/System/Library/Frameworks/Hypervisor.framework/Versions/A/Hypervisor`
+/// - `/path/to/Foo.framework/Foo`
+/// - `/path/to/Foo.framework`
+fn parse_macos_framework_lib(lib: &str) -> Option<MacOsFramework<'_>> {
+    let trimmed = lib.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let segs: Vec<&str> = trimmed.split('/').collect();
+    let (fw_idx, name) = segs.iter().enumerate().rev().find_map(|(i, s)| {
+        let n = s.strip_suffix(".framework")?;
+        if n.is_empty() { None } else { Some((i, n)) }
+    })?;
+    let tail = &segs[fw_idx + 1..];
+    let valid_tail = match tail {
+        [] => true,
+        [bin] => *bin == name,
+        [versions, ver, bin] => *versions == "Versions" && !ver.is_empty() && *bin == name,
+        _ => false,
+    };
+    if !valid_tail {
+        return None;
+    }
+    let parent_end = trimmed.len()
+        - segs[fw_idx..].iter().map(|s| s.len()).sum::<usize>()
+        - (segs.len() - 1 - fw_idx);
+    let parent_raw = &trimmed[..parent_end];
+    let parent = if parent_raw == "/" {
+        "/"
+    } else {
+        parent_raw.trim_end_matches('/')
+    };
+    let search_dir = if parent == "/System/Library/Frameworks" {
+        None
+    } else if parent.is_empty() {
+        Some(".")
+    } else {
+        Some(parent)
+    };
+    Some(MacOsFramework { name, search_dir })
+}
+
+/// Computes `cc` linker arguments for `extern "<lib>"` declarations.
+/// On macOS, `.framework` paths are translated into `-framework <Name>` (plus `-F <dir>` for
+/// non-system framework directories) because system frameworks live in the dyld shared cache.
+fn collect_extern_link_args(externs: &[ultra_ir::ExtFnDef], is_macos: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut linked_libs = HashSet::new();
+    let mut linked_frameworks = HashSet::new();
+    let mut framework_dirs = HashSet::new();
+    for ext in externs {
+        let lib = ext.lib.as_str();
+        if lib.is_empty()
+            || lib.contains("libSystem")
+            || lib.contains("libc.so")
+            || lib == "libc"
+        {
+            continue;
+        }
+        if is_macos && let Some(fw) = parse_macos_framework_lib(lib) {
+            if let Some(dir) = fw.search_dir
+                && framework_dirs.insert(dir.to_string())
+            {
+                args.push("-F".to_string());
+                args.push(dir.to_string());
+            }
+            if linked_frameworks.insert(fw.name.to_string()) {
+                args.push("-framework".to_string());
+                args.push(fw.name.to_string());
+            }
+            continue;
+        }
+        if linked_libs.insert(lib.to_string()) {
+            args.push(lib.to_string());
+        }
+    }
+    args
+}
+
 /// Compiles `checked` + `packed` ULTR payload into a standalone native executable at `out_path`.
 pub fn build_aot_executable(
     checked: &CheckedModule,
@@ -248,20 +337,9 @@ pub fn build_aot_executable(
         .arg(&rt_obj)
         .arg(&glue_path);
 
-    // Link any non-libc shared libraries declared via `extern "<lib>"`.
-    let mut linked_libs = HashSet::new();
-    for ext in &checked.module.externs {
-        let lib = ext.lib.as_str();
-        if lib.is_empty()
-            || lib.contains("libSystem")
-            || lib.contains("libc.so")
-            || lib == "libc"
-        {
-            continue;
-        }
-        if linked_libs.insert(lib.to_string()) {
-            cmd.arg(lib);
-        }
+    // Link any non-libc shared libraries or macOS frameworks declared via `extern "<lib>"`.
+    for arg in collect_extern_link_args(&checked.module.externs, cfg!(target_os = "macos")) {
+        cmd.arg(arg);
     }
     cmd.arg("-lz");
     cmd.arg("-o").arg(out_path);
@@ -2496,7 +2574,9 @@ fn collect_io_strings(
                     visit_str_arg(offset, seen, order);
                 }
                 IoExpr::PtrReadU8 { ptr, offset }
+                | IoExpr::PtrReadU16 { ptr, offset }
                 | IoExpr::PtrReadI32 { ptr, offset }
+                | IoExpr::PtrReadU32 { ptr, offset }
                 | IoExpr::PtrReadI64 { ptr, offset } => {
                     visit_str_arg(ptr, seen, order);
                     visit_str_arg(offset, seen, order);
@@ -2728,7 +2808,9 @@ fn collect_io_strings(
                 visit_str_arg(val, seen, order);
             }
             IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteU32 { ptr, offset, val }
             | IoStmt::PtrWriteI64 { ptr, offset, val } => {
                 visit_str_arg(ptr, seen, order);
                 visit_str_arg(offset, seen, order);
@@ -3299,6 +3381,16 @@ fn emit_cl_bin_peephole(
             }
             emit_cl_bin(b, op, va, vb)
         }
+        BinOp::Ushr => {
+            if let Some(sh) = b_lit
+                && (1..=63).contains(&sh)
+            {
+                let res = b.ins().ushr_imm_u(va, sh);
+                ssa_defs.insert(res, BitDef::UshrImm { src: va, sh: sh as u32 });
+                return res;
+            }
+            emit_cl_bin(b, op, va, vb)
+        }
         BinOp::Shl => {
             if let Some(sh) = b_lit
                 && (1..=63).contains(&sh)
@@ -3789,6 +3881,21 @@ fn bin_upper_bound(
                 None
             }
         }
+        BinOp::Ushr => {
+            if let Some(sh) = b_lit {
+                let s = (sh & 63) as u32;
+                if let Some(ka) = a_bound {
+                    let max_a = ka - 1;
+                    Some((max_a >> s) + 1)
+                } else if s >= 1 {
+                    Some((u64::MAX >> s) + 1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
         BinOp::Shl => {
             if let (Some(ka), Some(sh)) = (a_bound, b_lit)
                 && (0..63).contains(&sh)
@@ -3875,7 +3982,16 @@ fn bin_upper_bound(
                 None
             }
         }
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some(2),
+        BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge
+        | BinOp::Ult
+        | BinOp::Ule
+        | BinOp::Ugt
+        | BinOp::Uge => Some(2),
         _ => None,
     }
 }
@@ -4365,7 +4481,9 @@ fn compute_fresh_bufs(io_def: &IoDef) -> HashMap<String, usize> {
             | IoExpr::BufGetU32 { offset, .. }
             | IoExpr::BufGetI64 { offset, .. }
             | IoExpr::PtrReadU8 { offset, .. }
+            | IoExpr::PtrReadU16 { offset, .. }
             | IoExpr::PtrReadI32 { offset, .. }
+            | IoExpr::PtrReadU32 { offset, .. }
             | IoExpr::PtrReadI64 { offset, .. } => {
                 mark_escape(offset, buf_bad);
             }
@@ -4403,7 +4521,9 @@ fn compute_fresh_bufs(io_def: &IoDef) -> HashMap<String, usize> {
                 | IoStmt::BufSetI32 { offset, val, .. }
                 | IoStmt::BufSetI64 { offset, val, .. }
                 | IoStmt::PtrWriteU8 { offset, val, .. }
+                | IoStmt::PtrWriteU16 { offset, val, .. }
                 | IoStmt::PtrWriteI32 { offset, val, .. }
+                | IoStmt::PtrWriteU32 { offset, val, .. }
                 | IoStmt::PtrWriteI64 { offset, val, .. } => {
                     mark_escape(offset, buf_bad);
                     mark_escape(val, buf_bad);
@@ -4531,7 +4651,9 @@ fn collect_buf_set_targets(
             | IoStmt::BufSetI32 { buf, .. }
             | IoStmt::BufSetI64 { buf, .. }
             | IoStmt::PtrWriteU8 { ptr: buf, .. }
+            | IoStmt::PtrWriteU16 { ptr: buf, .. }
             | IoStmt::PtrWriteI32 { ptr: buf, .. }
+            | IoStmt::PtrWriteU32 { ptr: buf, .. }
             | IoStmt::PtrWriteI64 { ptr: buf, .. } => match buf {
                 IoArg::Var(v) => {
                     targets.insert(v.clone());
@@ -4593,7 +4715,13 @@ fn collect_uncond_buf_get_vars(stmts: &[IoStmt], out: &mut HashSet<String>) {
                     | IoExpr::PtrReadU8 {
                         ptr: IoArg::Var(v), ..
                     }
+                    | IoExpr::PtrReadU16 {
+                        ptr: IoArg::Var(v), ..
+                    }
                     | IoExpr::PtrReadI32 {
+                        ptr: IoArg::Var(v), ..
+                    }
+                    | IoExpr::PtrReadU32 {
                         ptr: IoArg::Var(v), ..
                     }
                     | IoExpr::PtrReadI64 {
@@ -4655,10 +4783,18 @@ fn collect_buf_get_candidates(
                 ptr: IoArg::Var(s),
                 offset: IoArg::Lit(k),
             } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 11u8)),
+            IoExpr::PtrReadU16 {
+                ptr: IoArg::Var(s),
+                offset: IoArg::Lit(k),
+            } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 12u8)),
             IoExpr::PtrReadI32 {
                 ptr: IoArg::Var(s),
                 offset: IoArg::Lit(k),
             } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 14u8)),
+            IoExpr::PtrReadU32 {
+                ptr: IoArg::Var(s),
+                offset: IoArg::Lit(k),
+            } if *k >= 0 && *k <= i32::MAX as i64 => Some((s.clone(), *k, 15u8)),
             IoExpr::PtrReadI64 {
                 ptr: IoArg::Var(s),
                 offset: IoArg::Lit(k),
@@ -5832,7 +5968,9 @@ fn import_io_refs(
                     import_str_arg(offset, obj, func, str_data_ids, str_gvs);
                 }
                 IoExpr::PtrReadU8 { ptr, offset }
+                | IoExpr::PtrReadU16 { ptr, offset }
                 | IoExpr::PtrReadI32 { ptr, offset }
+                | IoExpr::PtrReadU32 { ptr, offset }
                 | IoExpr::PtrReadI64 { ptr, offset } => {
                     import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                     import_str_arg(offset, obj, func, str_data_ids, str_gvs);
@@ -6095,7 +6233,9 @@ fn import_io_refs(
                 import_str_arg(val, obj, func, str_data_ids, str_gvs);
             }
             IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteU32 { ptr, offset, val }
             | IoStmt::PtrWriteI64 { ptr, offset, val } => {
                 import_str_arg(ptr, obj, func, str_data_ids, str_gvs);
                 import_str_arg(offset, obj, func, str_data_ids, str_gvs);
@@ -6372,6 +6512,8 @@ impl AotIoCtx<'_, '_> {
             IoExpr::BytesGet { .. } | IoExpr::PtrReadU8 { .. } | IoExpr::BufGetU8 { .. } => {
                 Some(256)
             }
+            IoExpr::PtrReadU16 { .. } => Some(65536),
+            IoExpr::PtrReadU32 { .. } => Some(1u64 << 32),
             IoExpr::Val(arg) => self.arg_upper_bound(arg),
             IoExpr::Bin { op, a, b } => {
                 let b_lit = match b {
@@ -6430,6 +6572,10 @@ impl AotIoCtx<'_, '_> {
                                     self.is_arg_non_neg(a) && self.is_arg_non_neg(b)
                                 }
                                 BinOp::Shr => self.is_arg_non_neg(a),
+                                BinOp::Ushr => {
+                                    matches!(b, IoArg::Lit(c) if (*c & 63) != 0)
+                                        || self.is_arg_non_neg(a)
+                                }
                                 _ => false,
                             },
                             IoExpr::Sel { t, f, .. } => {
@@ -6443,6 +6589,8 @@ impl AotIoCtx<'_, '_> {
                             | IoExpr::ArgCount
                             | IoExpr::BytesGet { .. }
                             | IoExpr::PtrReadU8 { .. }
+                            | IoExpr::PtrReadU16 { .. }
+                            | IoExpr::PtrReadU32 { .. }
                             | IoExpr::BufGetU8 { .. } => true,
                             _ => false,
                         };
@@ -6542,7 +6690,12 @@ impl AotIoCtx<'_, '_> {
                     self.emit_ptr_write(ptr, offset, val, 1);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
-                IoStmt::PtrWriteI32 { ptr, offset, val } => {
+                IoStmt::PtrWriteU16 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 2);
+                    last = self.b.ins().iconst(types::I64, 0);
+                }
+                IoStmt::PtrWriteI32 { ptr, offset, val }
+                | IoStmt::PtrWriteU32 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 4);
                     last = self.b.ins().iconst(types::I64, 0);
                 }
@@ -7952,7 +8105,15 @@ impl AotIoCtx<'_, '_> {
                 {
                     return Ok(val);
                 }
-                Ok(self.emit_ptr_read(ptr, offset, 1))
+                Ok(self.emit_ptr_read(ptr, offset, 1, true))
+            }
+            IoExpr::PtrReadU16 { ptr, offset } => {
+                if let (IoArg::Var(s), IoArg::Lit(k)) = (ptr, offset)
+                    && let Some(&val) = self.hoisted_struct_fields.get(&(s.clone(), *k, 12))
+                {
+                    return Ok(val);
+                }
+                Ok(self.emit_ptr_read(ptr, offset, 2, true))
             }
             IoExpr::PtrReadI32 { ptr, offset } => {
                 if let (IoArg::Var(s), IoArg::Lit(k)) = (ptr, offset)
@@ -7960,7 +8121,15 @@ impl AotIoCtx<'_, '_> {
                 {
                     return Ok(val);
                 }
-                Ok(self.emit_ptr_read(ptr, offset, 4))
+                Ok(self.emit_ptr_read(ptr, offset, 4, false))
+            }
+            IoExpr::PtrReadU32 { ptr, offset } => {
+                if let (IoArg::Var(s), IoArg::Lit(k)) = (ptr, offset)
+                    && let Some(&val) = self.hoisted_struct_fields.get(&(s.clone(), *k, 15))
+                {
+                    return Ok(val);
+                }
+                Ok(self.emit_ptr_read(ptr, offset, 4, true))
             }
             IoExpr::PtrReadI64 { ptr, offset } => {
                 if let (IoArg::Var(s), IoArg::Lit(k)) = (ptr, offset)
@@ -7968,7 +8137,7 @@ impl AotIoCtx<'_, '_> {
                 {
                     return Ok(val);
                 }
-                Ok(self.emit_ptr_read(ptr, offset, 8))
+                Ok(self.emit_ptr_read(ptr, offset, 8, false))
             }
             IoExpr::RegGet { reg } => {
                 let rid = self
@@ -11420,7 +11589,7 @@ impl AotIoCtx<'_, '_> {
 
     fn emit_hoisted_struct_load(&mut self, var: &str, off: i64, kind: u8) -> ClVal {
         let sv = self.b.use_var(self.vars[var]);
-        let direct_ptr_read = matches!(kind, 11 | 14 | 18);
+        let direct_ptr_read = matches!(kind, 11 | 12 | 14 | 15 | 18);
         let direct_fresh_buf = !direct_ptr_read
             && self.fresh_buf_vars.get(var).is_some_and(|&alloc_size| {
                 off >= 0
@@ -11448,7 +11617,8 @@ impl AotIoCtx<'_, '_> {
             };
             let v = match kind {
                 1 | 11 => self.b.ins().uload8(types::I64, mf, p, off as i32),
-                4 => self.b.ins().uload32(mf, p, off as i32),
+                12 => self.b.ins().uload16(types::I64, mf, p, off as i32),
+                4 | 15 => self.b.ins().uload32(mf, p, off as i32),
                 14 => self.b.ins().sload32(mf, p, off as i32),
                 _ => self.b.ins().load(types::I64, mf, p, off as i32),
             };
@@ -12860,7 +13030,7 @@ impl AotIoCtx<'_, '_> {
         self.b.block_params(done_blk)[0]
     }
 
-    fn emit_ptr_read(&mut self, ptr: &IoArg, offset: &IoArg, width: u8) -> ClVal {
+    fn emit_ptr_read(&mut self, ptr: &IoArg, offset: &IoArg, width: u8, unsigned: bool) -> ClVal {
         let p = self.eval_arg(ptr);
         let off = self.eval_arg(offset);
         let zero = self.b.ins().iconst(types::I64, 0);
@@ -12883,14 +13053,22 @@ impl AotIoCtx<'_, '_> {
         self.b.switch_to_block(load_blk);
         self.b.seal_block(load_blk);
         let addr = self.b.ins().iadd(p, off);
-        let loaded = match width {
-            1 => {
+        let loaded = match (width, unsigned) {
+            (1, _) => {
                 let raw = self.b.ins().load(types::I8, MemFlagsData::new(), addr, 0);
                 self.b.ins().uextend(types::I64, raw)
             }
-            4 => {
+            (2, _) => {
+                let raw = self.b.ins().load(types::I16, MemFlagsData::new(), addr, 0);
+                self.b.ins().uextend(types::I64, raw)
+            }
+            (4, false) => {
                 let raw = self.b.ins().load(types::I32, MemFlagsData::new(), addr, 0);
                 self.b.ins().sextend(types::I64, raw)
+            }
+            (4, true) => {
+                let raw = self.b.ins().load(types::I32, MemFlagsData::new(), addr, 0);
+                self.b.ins().uextend(types::I64, raw)
             }
             _ => self.b.ins().load(types::I64, MemFlagsData::new(), addr, 0),
         };
@@ -12927,6 +13105,10 @@ impl AotIoCtx<'_, '_> {
             1 => {
                 let b8 = self.b.ins().ireduce(types::I8, v);
                 self.b.ins().store(MemFlagsData::new(), b8, addr, 0);
+            }
+            2 => {
+                let w16 = self.b.ins().ireduce(types::I16, v);
+                self.b.ins().store(MemFlagsData::new(), w16, addr, 0);
             }
             4 => {
                 let w32 = self.b.ins().ireduce(types::I32, v);
@@ -15563,6 +15745,11 @@ fn emit_c_tx(
                     BinOp::Xor => format!("({sa} ^ {sb})"),
                     BinOp::Shl => format!("(int64_t)((uint64_t){sa} << ((uint64_t){sb} & 63ULL))"),
                     BinOp::Shr => format!("({sa} >> ((uint64_t){sb} & 63ULL))"),
+                    BinOp::Ushr => format!("(int64_t)((uint64_t){sa} >> ((uint64_t){sb} & 63ULL))"),
+                    BinOp::Ult => format!("((uint64_t){sa} < (uint64_t){sb} ? 1LL : 0LL)"),
+                    BinOp::Ule => format!("((uint64_t){sa} <= (uint64_t){sb} ? 1LL : 0LL)"),
+                    BinOp::Ugt => format!("((uint64_t){sa} > (uint64_t){sb} ? 1LL : 0LL)"),
+                    BinOp::Uge => format!("((uint64_t){sa} >= (uint64_t){sb} ? 1LL : 0LL)"),
                 };
                 let _ = writeln!(c, "    int64_t {dst} = {expr};");
             }
@@ -15973,7 +16160,9 @@ fn visit_io_expr_args_mut(expr: &mut IoExpr, f: &mut impl FnMut(&mut IoArg)) {
             f(offset);
         }
         IoExpr::PtrReadU8 { ptr, offset }
+        | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
+        | IoExpr::PtrReadU32 { ptr, offset }
         | IoExpr::PtrReadI64 { ptr, offset } => {
             f(ptr);
             f(offset);
@@ -16232,7 +16421,9 @@ fn rename_io_stmts(stmts: &mut [IoStmt], prefix: &str) {
                 rename_io_arg(val, prefix);
             }
             IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteU32 { ptr, offset, val }
             | IoStmt::PtrWriteI64 { ptr, offset, val } => {
                 rename_io_arg(ptr, prefix);
                 rename_io_arg(offset, prefix);
@@ -16444,7 +16635,9 @@ fn capture_tail_into(stmts: &mut Vec<IoStmt>, target: &str, is_set: bool) {
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
             | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteU16 { .. }
             | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::ArrSet { .. }
             | IoStmt::MemCopy { .. }
@@ -17020,7 +17213,9 @@ fn visit_io_expr_args_ref(expr: &IoExpr, f: &mut impl FnMut(&IoArg)) {
             f(offset);
         }
         IoExpr::PtrReadU8 { ptr, offset }
+        | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
+        | IoExpr::PtrReadU32 { ptr, offset }
         | IoExpr::PtrReadI64 { ptr, offset } => {
             f(ptr);
             f(offset);
@@ -17265,7 +17460,9 @@ fn visit_io_stmts_args_ref(stmts: &[IoStmt], f: &mut impl FnMut(&IoArg)) {
                 f(val);
             }
             IoStmt::PtrWriteU8 { ptr, offset, val }
+            | IoStmt::PtrWriteU16 { ptr, offset, val }
             | IoStmt::PtrWriteI32 { ptr, offset, val }
+            | IoStmt::PtrWriteU32 { ptr, offset, val }
             | IoStmt::PtrWriteI64 { ptr, offset, val } => {
                 f(ptr);
                 f(offset);
@@ -17486,6 +17683,11 @@ fn fold_const_bin(op: BinOp, a: i64, b: i64) -> Option<i64> {
         BinOp::Xor => Some(a ^ b),
         BinOp::Shl => Some(a.wrapping_shl((b as u32) & 63)),
         BinOp::Shr => Some(a.wrapping_shr((b as u32) & 63)),
+        BinOp::Ushr => Some(((a as u64).wrapping_shr((b as u32) & 63)) as i64),
+        BinOp::Ult => Some(i64::from((a as u64) < (b as u64))),
+        BinOp::Ule => Some(i64::from((a as u64) <= (b as u64))),
+        BinOp::Ugt => Some(i64::from((a as u64) > (b as u64))),
+        BinOp::Uge => Some(i64::from((a as u64) >= (b as u64))),
     }
 }
 
@@ -17567,7 +17769,7 @@ fn simplify_io_expr(expr: IoExpr) -> IoExpr {
                         return IoExpr::Val(a);
                     }
                 }
-                BinOp::Shl | BinOp::Shr => {
+                BinOp::Shl | BinOp::Shr | BinOp::Ushr => {
                     if b == IoArg::Lit(0) {
                         return IoExpr::Val(a);
                     }
@@ -17595,12 +17797,12 @@ fn simplify_io_expr(expr: IoExpr) -> IoExpr {
                         return IoExpr::Val(IoArg::Lit(1));
                     }
                 }
-                BinOp::Lt | BinOp::Gt => {
+                BinOp::Lt | BinOp::Gt | BinOp::Ult | BinOp::Ugt => {
                     if a == b {
                         return IoExpr::Val(IoArg::Lit(0));
                     }
                 }
-                BinOp::Le | BinOp::Ge => {
+                BinOp::Le | BinOp::Ge | BinOp::Ule | BinOp::Uge => {
                     if a == b {
                         return IoExpr::Val(IoArg::Lit(1));
                     }
@@ -18120,6 +18322,16 @@ fn simplify_io_stmts(
                 resolve_known_arg(&mut val, known);
                 out.push(IoStmt::PtrWriteU8 { ptr, offset, val });
             }
+            IoStmt::PtrWriteU16 {
+                mut ptr,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut ptr, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::PtrWriteU16 { ptr, offset, val });
+            }
             IoStmt::PtrWriteI32 {
                 mut ptr,
                 mut offset,
@@ -18129,6 +18341,16 @@ fn simplify_io_stmts(
                 resolve_known_arg(&mut offset, known);
                 resolve_known_arg(&mut val, known);
                 out.push(IoStmt::PtrWriteI32 { ptr, offset, val });
+            }
+            IoStmt::PtrWriteU32 {
+                mut ptr,
+                mut offset,
+                mut val,
+            } => {
+                resolve_known_arg(&mut ptr, known);
+                resolve_known_arg(&mut offset, known);
+                resolve_known_arg(&mut val, known);
+                out.push(IoStmt::PtrWriteU32 { ptr, offset, val });
             }
             IoStmt::PtrWriteI64 {
                 mut ptr,
@@ -18695,10 +18917,15 @@ fn expr_to_cse_key(expr: &IoExpr) -> Option<CseKey> {
                 BinOp::Sub
                 | BinOp::Shl
                 | BinOp::Shr
+                | BinOp::Ushr
                 | BinOp::Lt
                 | BinOp::Le
                 | BinOp::Gt
-                | BinOp::Ge => false,
+                | BinOp::Ge
+                | BinOp::Ult
+                | BinOp::Ule
+                | BinOp::Ugt
+                | BinOp::Uge => false,
                 BinOp::Div | BinOp::Divz | BinOp::Rem | BinOp::Mod => return None,
             };
             let mut ca = CseArg::from(a);
@@ -18928,7 +19155,9 @@ fn collect_cse_stmt_effects(
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
             | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteU16 { .. }
             | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::MemCopy { .. }
             | IoStmt::MemSet { .. } => {
@@ -19035,7 +19264,9 @@ fn cse_io_stmts(
             | IoStmt::BufSetI64 { .. }
             | IoStmt::BufSetU8 { .. }
             | IoStmt::PtrWriteU8 { .. }
+            | IoStmt::PtrWriteU16 { .. }
             | IoStmt::PtrWriteI32 { .. }
+            | IoStmt::PtrWriteU32 { .. }
             | IoStmt::PtrWriteI64 { .. }
             | IoStmt::MemCopy { .. }
             | IoStmt::MemSet { .. } => {
@@ -19167,7 +19398,9 @@ fn add_side_effect_stmt_uses(stmt: &IoStmt, live: &mut HashSet<String>) {
             add_arg_use(val, live);
         }
         IoStmt::PtrWriteU8 { ptr, offset, val }
+        | IoStmt::PtrWriteU16 { ptr, offset, val }
         | IoStmt::PtrWriteI32 { ptr, offset, val }
+        | IoStmt::PtrWriteU32 { ptr, offset, val }
         | IoStmt::PtrWriteI64 { ptr, offset, val } => {
             add_arg_use(ptr, live);
             add_arg_use(offset, live);
@@ -24220,5 +24453,127 @@ io main ()
         assert_eq!(crate::io_jit::ultra_io_close(fd), 0);
 
         let _ = std::fs::remove_file(&data_path);
+    }
+
+    #[test]
+    fn macos_framework_lib_parsing_and_link_args() {
+        // System framework — direct binary path
+        assert_eq!(
+            parse_macos_framework_lib("/System/Library/Frameworks/Metal.framework/Metal"),
+            Some(MacOsFramework {
+                name: "Metal",
+                search_dir: None,
+            })
+        );
+        // System framework — versioned path
+        assert_eq!(
+            parse_macos_framework_lib(
+                "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+            ),
+            Some(MacOsFramework {
+                name: "CoreFoundation",
+                search_dir: None,
+            })
+        );
+        // System framework — bundle root directory (with or without trailing slash)
+        assert_eq!(
+            parse_macos_framework_lib("/System/Library/Frameworks/IOKit.framework"),
+            Some(MacOsFramework {
+                name: "IOKit",
+                search_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_macos_framework_lib("/System/Library/Frameworks/IOKit.framework/"),
+            Some(MacOsFramework {
+                name: "IOKit",
+                search_dir: None,
+            })
+        );
+        // Non-system frameworks include `-F <parent_dir>`
+        assert_eq!(
+            parse_macos_framework_lib("/Library/Frameworks/SDL2.framework/SDL2"),
+            Some(MacOsFramework {
+                name: "SDL2",
+                search_dir: Some("/Library/Frameworks"),
+            })
+        );
+        assert_eq!(
+            parse_macos_framework_lib("/opt/custom/MySDK.framework/Versions/Current/MySDK"),
+            Some(MacOsFramework {
+                name: "MySDK",
+                search_dir: Some("/opt/custom"),
+            })
+        );
+        // Relative framework bundle name in current directory gets `-F .`
+        assert_eq!(
+            parse_macos_framework_lib("Metal.framework/Metal"),
+            Some(MacOsFramework {
+                name: "Metal",
+                search_dir: Some("."),
+            })
+        );
+        // Non-framework libraries must NOT match
+        assert_eq!(parse_macos_framework_lib("/usr/lib/libSystem.B.dylib"), None);
+        assert_eq!(parse_macos_framework_lib("libz.dylib"), None);
+        assert_eq!(parse_macos_framework_lib("m"), None);
+        assert_eq!(parse_macos_framework_lib("/usr/local/lib/libfoo.a"), None);
+        assert_eq!(parse_macos_framework_lib(".framework/Foo"), None);
+
+        let mk_ext = |lib: &str| ultra_ir::ExtFnDef {
+            alias: "f".to_string(),
+            symbol: "f".to_string(),
+            lib: lib.to_string(),
+            params: vec![],
+            ret: ultra_ir::FfiTy::Void,
+        };
+
+        // Linker flag generation + deduplication + mixed regular libs
+        let externs = vec![
+            mk_ext("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"),
+            mk_ext("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"),
+            mk_ext("/Library/Frameworks/SDL2.framework/SDL2"),
+            mk_ext("/Library/Frameworks/SDL2_ttf.framework/SDL2_ttf"),
+            mk_ext("/usr/lib/libSystem.B.dylib"),
+            mk_ext("/usr/lib/libz.dylib"),
+            mk_ext("/opt/custom/MySDK.framework/Versions/A/MySDK"),
+        ];
+        let args = collect_extern_link_args(&externs, true);
+        assert_eq!(
+            args,
+            vec![
+                "-framework",
+                "CoreFoundation",
+                "-F",
+                "/Library/Frameworks",
+                "-framework",
+                "SDL2",
+                "-framework",
+                "SDL2_ttf",
+                "/usr/lib/libz.dylib",
+                "-F",
+                "/opt/custom",
+                "-framework",
+                "MySDK",
+            ]
+        );
+
+        // Non-macOS targets preserve existing pass-through behavior (no -framework flags)
+        let non_macos = collect_extern_link_args(
+            &[
+                mk_ext("libm.so.6"),
+                mk_ext("/usr/lib/libfoo.so"),
+                mk_ext("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"),
+            ],
+            false,
+        );
+        assert_eq!(
+            non_macos,
+            vec![
+                "libm.so.6",
+                "/usr/lib/libfoo.so",
+                "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+            ]
+        );
     }
 }

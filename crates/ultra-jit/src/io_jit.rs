@@ -4229,7 +4229,9 @@ fn stmts_eligible(
                 && arg_is_non_buf_int(val, local_bufs)
         }
         IoStmt::PtrWriteU8 { ptr, offset, val }
+        | IoStmt::PtrWriteU16 { ptr, offset, val }
         | IoStmt::PtrWriteI32 { ptr, offset, val }
+        | IoStmt::PtrWriteU32 { ptr, offset, val }
         | IoStmt::PtrWriteI64 { ptr, offset, val } => {
             arg_is_non_buf_int(ptr, local_bufs)
                 && arg_is_non_buf_int(offset, local_bufs)
@@ -4358,7 +4360,9 @@ fn expr_eligible(
                 && arg_is_non_buf_int(f, local_bufs)
         }
         IoExpr::PtrReadU8 { ptr, offset }
+        | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
+        | IoExpr::PtrReadU32 { ptr, offset }
         | IoExpr::PtrReadI64 { ptr, offset } => {
             arg_is_non_buf_int(ptr, local_bufs) && arg_is_non_buf_int(offset, local_bufs)
         }
@@ -5038,7 +5042,11 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 IoStmt::PtrWriteU8 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 1)?;
                 }
-                IoStmt::PtrWriteI32 { ptr, offset, val } => {
+                IoStmt::PtrWriteU16 { ptr, offset, val } => {
+                    self.emit_ptr_write(ptr, offset, val, 2)?;
+                }
+                IoStmt::PtrWriteI32 { ptr, offset, val }
+                | IoStmt::PtrWriteU32 { ptr, offset, val } => {
                     self.emit_ptr_write(ptr, offset, val, 4)?;
                 }
                 IoStmt::PtrWriteI64 { ptr, offset, val } => {
@@ -5484,9 +5492,11 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
                 self.b.seal_block(merge_blk);
                 Ok(self.b.block_params(merge_blk)[0])
             }
-            IoExpr::PtrReadU8 { ptr, offset } => self.emit_ptr_read(ptr, offset, 1),
-            IoExpr::PtrReadI32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4),
-            IoExpr::PtrReadI64 { ptr, offset } => self.emit_ptr_read(ptr, offset, 8),
+            IoExpr::PtrReadU8 { ptr, offset } => self.emit_ptr_read(ptr, offset, 1, true),
+            IoExpr::PtrReadU16 { ptr, offset } => self.emit_ptr_read(ptr, offset, 2, true),
+            IoExpr::PtrReadI32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4, false),
+            IoExpr::PtrReadU32 { ptr, offset } => self.emit_ptr_read(ptr, offset, 4, true),
+            IoExpr::PtrReadI64 { ptr, offset } => self.emit_ptr_read(ptr, offset, 8, false),
             IoExpr::FnCall { func, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -5909,7 +5919,13 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
         }
     }
 
-    fn emit_ptr_read(&mut self, ptr: &IoArg, offset: &IoArg, width: u8) -> Result<ClVal, EvalError> {
+    fn emit_ptr_read(
+        &mut self,
+        ptr: &IoArg,
+        offset: &IoArg,
+        width: u8,
+        unsigned: bool,
+    ) -> Result<ClVal, EvalError> {
         let p = self.eval_arg(ptr)?;
         let off = self.eval_arg(offset)?;
         let zero = self.b.ins().iconst(types::I64, 0);
@@ -5941,10 +5957,12 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
         } else {
             self.b.ins().ireduce(self.ptr_ty, addr_i64)
         };
-        let val = match width {
-            1 => self.b.ins().uload8(types::I64, MemFlagsData::new(), addr, 0),
-            4 => self.b.ins().sload32(MemFlagsData::new(), addr, 0),
-            8 => self.b.ins().load(types::I64, MemFlagsData::new(), addr, 0),
+        let val = match (width, unsigned) {
+            (1, _) => self.b.ins().uload8(types::I64, MemFlagsData::new(), addr, 0),
+            (2, _) => self.b.ins().uload16(types::I64, MemFlagsData::new(), addr, 0),
+            (4, false) => self.b.ins().sload32(MemFlagsData::new(), addr, 0),
+            (4, true) => self.b.ins().uload32(MemFlagsData::new(), addr, 0),
+            (8, _) => self.b.ins().load(types::I64, MemFlagsData::new(), addr, 0),
             _ => unreachable!(),
         };
         self.b.ins().jump(merge_blk, &[val.into()]);
@@ -5992,6 +6010,9 @@ impl<'a, 'b> IoEmitter<'a, 'b> {
         match width {
             1 => {
                 self.b.ins().istore8(MemFlagsData::new(), v, addr, 0);
+            }
+            2 => {
+                self.b.ins().istore16(MemFlagsData::new(), v, addr, 0);
             }
             4 => {
                 self.b.ins().istore32(MemFlagsData::new(), v, addr, 0);

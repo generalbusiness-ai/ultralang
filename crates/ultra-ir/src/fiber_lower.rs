@@ -860,7 +860,9 @@ fn collect_expr_uses(expr: &IoExpr, out: &mut BTreeSet<String>) {
             add_arg_use(offset, out);
         }
         IoExpr::PtrReadU8 { ptr, offset }
+        | IoExpr::PtrReadU16 { ptr, offset }
         | IoExpr::PtrReadI32 { ptr, offset }
+        | IoExpr::PtrReadU32 { ptr, offset }
         | IoExpr::PtrReadI64 { ptr, offset } => {
             add_arg_use(ptr, out);
             add_arg_use(offset, out);
@@ -1214,7 +1216,9 @@ fn live_before_stmt(
             live
         }
         IoStmt::PtrWriteU8 { ptr, offset, val }
+        | IoStmt::PtrWriteU16 { ptr, offset, val }
         | IoStmt::PtrWriteI32 { ptr, offset, val }
+        | IoStmt::PtrWriteU32 { ptr, offset, val }
         | IoStmt::PtrWriteI64 { ptr, offset, val } => {
             let mut live = live_after.clone();
             add_arg_use(ptr, &mut live);
@@ -3143,6 +3147,11 @@ mod tests {
                         BinOp::Xor => av ^ bv,
                         BinOp::Shl => av.wrapping_shl(bv as u32),
                         BinOp::Shr => av.wrapping_shr(bv as u32),
+                        BinOp::Ushr => ((av as u64).wrapping_shr((bv & 63) as u32)) as i64,
+                        BinOp::Ult => i64::from((av as u64) < (bv as u64)),
+                        BinOp::Ule => i64::from((av as u64) <= (bv as u64)),
+                        BinOp::Ugt => i64::from((av as u64) > (bv as u64)),
+                        BinOp::Uge => i64::from((av as u64) >= (bv as u64)),
                     }
                 }
                 IoExpr::Un { op, a } => {

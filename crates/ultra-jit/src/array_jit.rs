@@ -386,6 +386,10 @@ fn is_simd_binop(op: BinOp) -> bool {
             | BinOp::Le
             | BinOp::Gt
             | BinOp::Ge
+            | BinOp::Ult
+            | BinOp::Ule
+            | BinOp::Ugt
+            | BinOp::Uge
     )
 }
 
@@ -419,7 +423,16 @@ fn emit_simd_bin(b: &mut FunctionBuilder, op: BinOp, x: ClVal, y: ClVal) -> ClVa
             let gt = b.ins().icmp(IntCC::SignedGreaterThan, x, y);
             b.ins().bitselect(gt, x, y)
         }
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+        BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge
+        | BinOp::Ult
+        | BinOp::Ule
+        | BinOp::Ugt
+        | BinOp::Uge => {
             let cc = match op {
                 BinOp::Eq => IntCC::Equal,
                 BinOp::Ne => IntCC::NotEqual,
@@ -427,6 +440,10 @@ fn emit_simd_bin(b: &mut FunctionBuilder, op: BinOp, x: ClVal, y: ClVal) -> ClVa
                 BinOp::Le => IntCC::SignedLessThanOrEqual,
                 BinOp::Gt => IntCC::SignedGreaterThan,
                 BinOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                BinOp::Ult => IntCC::UnsignedLessThan,
+                BinOp::Ule => IntCC::UnsignedLessThanOrEqual,
+                BinOp::Ugt => IntCC::UnsignedGreaterThan,
+                BinOp::Uge => IntCC::UnsignedGreaterThanOrEqual,
                 _ => unreachable!(),
             };
             let mask = b.ins().icmp(cc, x, y);

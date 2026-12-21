@@ -79,7 +79,7 @@ Invariants (BFS; flags `dead_tx`; anonymous `inv <pred>` -> `inv_<idx>`; honest 
   Exhaustive `pmatch tag P` (`V1 => ...`, `V2 | V3 => ...`, optional `_ => ...`) `end` OR envelope destructuring `pmatch [@env] env P` (`Deposit acct amt => ...`, `Withdraw _ amt @raid @rid => ...`) `end` — compile-time arity/`@reply`/exhaustiveness checks; additive-only `ultra swap` wire safety.
 - SIMD/LUTs: `const T = [0,'a',0xFF]` (const_get T i, const_len T); `lut STOP = [0..31,'"','\\']` | `lut NON_WS = ~[' ','\t','\n','\r']`.
   str_eq p n "lit"|str_eq p1 l1 p2 l2, mem_eq a b n, mem_cmp a al b bl, mem_cmp_ci a al b bl, mem_find h hl n nl, mem_find_u8 p n c, mem_count_u8 p n c, mem_count_class p n LUT, mem_count_runs p n LUT in, mem_find_class p n LUT, mem_hash p n, mem_crc32 $S [seed] (IEEE 32b), mem_sha256 $S (64B hex bytes), mem_compress $S [m] / mem_decompress $S [m] (bytes/0; m&0xF: 0=raw DEFLATE,1=zlib,2=gzip; m>>4: lvl 0|1..9), mem_copy d s n, mem_set d b n, fmt_i64 v d cap, parse_i64 p n.
-- Low-level/state: ptr_read_u8/i32/i64 p off, ptr_write_u8/i32/i64 p off v, buf_alloc N, buf_get_u8/u32/i64, buf_set_u8/i32/i64, reg_get r, tbl_has/tbl_get/tbl_count, rel_count.
+- Low-level/state: ptr_read_u8/u16/i32/u32/i64 p off, ptr_write_u8/u16/i32/u32/i64 p off v, ushr a b, ult/ule/ugt/uge a b, buf_alloc N, buf_get_u8/u32/i64, buf_set_u8/i32/i64, reg_get r, tbl_has/tbl_get/tbl_count, rel_count.
 - C FFI (non-variadic ARM64; CLIs need 0 extern): `extern "/usr/lib/libSystem.B.dylib"` + `ext f = sym (a:i32) -> i32`.
 ```
 io main ()

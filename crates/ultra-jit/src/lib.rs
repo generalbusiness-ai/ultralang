@@ -1510,6 +1510,23 @@ pub(crate) fn emit_cl_bin(
         BinOp::Xor => b.ins().bxor(x, y),
         BinOp::Shl => b.ins().ishl(x, y),
         BinOp::Shr => b.ins().sshr(x, y),
+        BinOp::Ushr => b.ins().ushr(x, y),
+        BinOp::Ult => {
+            let c = b.ins().icmp(IntCC::UnsignedLessThan, x, y);
+            b.ins().uextend(types::I64, c)
+        }
+        BinOp::Ule => {
+            let c = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, x, y);
+            b.ins().uextend(types::I64, c)
+        }
+        BinOp::Ugt => {
+            let c = b.ins().icmp(IntCC::UnsignedGreaterThan, x, y);
+            b.ins().uextend(types::I64, c)
+        }
+        BinOp::Uge => {
+            let c = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, x, y);
+            b.ins().uextend(types::I64, c)
+        }
     }
 }
 

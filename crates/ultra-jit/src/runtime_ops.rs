@@ -150,6 +150,11 @@ pub fn eval_scalar_bin(op: BinOp, a: i64, b: i64) -> i64 {
         BinOp::Xor => a ^ b,
         BinOp::Shl => a.wrapping_shl((b & 63) as u32),
         BinOp::Shr => a.wrapping_shr((b & 63) as u32),
+        BinOp::Ushr => ((a as u64).wrapping_shr((b & 63) as u32)) as i64,
+        BinOp::Ult => i64::from((a as u64) < (b as u64)),
+        BinOp::Ule => i64::from((a as u64) <= (b as u64)),
+        BinOp::Ugt => i64::from((a as u64) > (b as u64)),
+        BinOp::Uge => i64::from((a as u64) >= (b as u64)),
     }
 }
 

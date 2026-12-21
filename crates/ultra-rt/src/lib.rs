@@ -759,6 +759,19 @@ impl LiveRuntime {
                         }
                     }
                 }
+                FastStmt::PtrWriteU16 { ptr, offset, val } => {
+                    let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                    if ptr_base != 0 && off >= 0 {
+                        let v = resolve_fast_int(*val, base, stack, &prog.cstrings) as u16;
+                        // SAFETY: Caller passes writable pointer from C FFI or buf_alloc; unaligned write is safe.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            ((ptr_base as *mut u8).add(off as usize) as *mut u16)
+                                .write_unaligned(v);
+                        }
+                    }
+                }
                 FastStmt::PtrWriteI32 { ptr, offset, val } => {
                     let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
                     let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
@@ -768,6 +781,19 @@ impl LiveRuntime {
                         #[allow(unsafe_code)]
                         unsafe {
                             ((ptr_base as *mut u8).add(off as usize) as *mut i32)
+                                .write_unaligned(v);
+                        }
+                    }
+                }
+                FastStmt::PtrWriteU32 { ptr, offset, val } => {
+                    let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                    let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                    if ptr_base != 0 && off >= 0 {
+                        let v = resolve_fast_int(*val, base, stack, &prog.cstrings) as u32;
+                        // SAFETY: Caller passes writable pointer from C FFI or buf_alloc; unaligned write is safe.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            ((ptr_base as *mut u8).add(off as usize) as *mut u32)
                                 .write_unaligned(v);
                         }
                     }
@@ -1193,6 +1219,19 @@ impl LiveRuntime {
                 let byte = unsafe { *((ptr_base as *const u8).add(off as usize)) };
                 Ok(i64::from(byte))
             }
+            FastExpr::PtrReadU16 { ptr, offset } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                if ptr_base == 0 || off < 0 {
+                    return Ok(0);
+                }
+                // SAFETY: Caller passes pointer returned from C FFI or buf_alloc; unaligned read is safe.
+                #[allow(unsafe_code)]
+                let v = unsafe {
+                    ((ptr_base as *const u8).add(off as usize) as *const u16).read_unaligned()
+                };
+                Ok(i64::from(v))
+            }
             FastExpr::PtrReadI32 { ptr, offset } => {
                 let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
                 let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
@@ -1203,6 +1242,19 @@ impl LiveRuntime {
                 #[allow(unsafe_code)]
                 let v = unsafe {
                     ((ptr_base as *const u8).add(off as usize) as *const i32).read_unaligned()
+                };
+                Ok(i64::from(v))
+            }
+            FastExpr::PtrReadU32 { ptr, offset } => {
+                let ptr_base = resolve_fast_int(*ptr, base, stack, &prog.cstrings) as usize;
+                let off = resolve_fast_int(*offset, base, stack, &prog.cstrings);
+                if ptr_base == 0 || off < 0 {
+                    return Ok(0);
+                }
+                // SAFETY: Caller passes pointer returned from C FFI or buf_alloc; unaligned read is safe.
+                #[allow(unsafe_code)]
+                let v = unsafe {
+                    ((ptr_base as *const u8).add(off as usize) as *const u32).read_unaligned()
                 };
                 Ok(i64::from(v))
             }
