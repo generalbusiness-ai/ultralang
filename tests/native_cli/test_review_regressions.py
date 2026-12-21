@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 from fixtures.native_harness import NativeHarness, sha256
+from fixtures.registry_contract import verify_combined_registry
 
 
 def main():
@@ -18,6 +19,7 @@ def main():
     repo = Path(__file__).resolve().parents[2]
     harness = NativeHarness(args.seed, args.output_dir, repo)
     assert harness.provenance["source_status"] == "", "final review proof requires a clean committed source tree"
+    registry = verify_combined_registry(repo)
     suites = []
 
     def run(script, name, extra=()):
@@ -71,6 +73,9 @@ def main():
     artifact_source = str(repo / "lib/compiler/artifact.ultra")
     assert artifact_source not in [u["path"] for u in producer_graph["units"]], "S0 producer graph must exclude builtin112 consumer"
     assert artifact_source in [u["path"] for u in consumer_graph["units"]], "consumer graph must actually use the exclusive writer"
+    argv_source = str(repo / "lib/cli/argv.ultra")
+    assert argv_source not in [u["path"] for u in producer_graph["units"]], "producer must exclude argv consumer library"
+    assert argv_source in [u["path"] for u in consumer_graph["units"]], "CLI must use its owned argv builder"
     for stage, candidate in candidates.items():
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),
@@ -79,10 +84,10 @@ def main():
                               ("test_key_namespaces.py", "key-namespaces"),
                               ("test_artifact_write.py", "artifact-write")):
             extra = ["--candidate", candidate, "--candidate-stage", stage]
-            if script in ("test_key_namespaces.py", "test_artifact_write.py", "test_imported_models.py"):
+            if script in ("test_key_namespaces.py", "test_artifact_write.py", "test_imported_models.py", "test_launch_status.py"):
                 extra.extend(["--compiler", compiler, "--compiler-stage", "postbridge-S3"])
             data, provenance = run(Path("fixtures") / script, label + "-" + stage, extra)
-            if script in ("test_key_namespaces.py", "test_artifact_write.py", "test_imported_models.py"):
+            if script in ("test_key_namespaces.py", "test_artifact_write.py", "test_imported_models.py", "test_launch_status.py"):
                 assert provenance["artifacts"]["compiler"]["sha256"] == loader["S3_sha256"]
             assert data["candidate_sha256"] == expected_sha and data["candidate_stage"] == stage
             assert provenance["artifacts"]["native_cli"]["sha256"] == expected_sha
@@ -98,6 +103,7 @@ def main():
                "sources_sha256": harness.provenance["sources_sha256"], "candidate_sha256": expected_sha,
                "candidate_stages_tested_by_safety_suites": list(candidates), "safety_suites_per_stage": 6, "suites": suites,
                "compiler_S2_equals_S3_and_capsule": True, "cli_S2_equals_S3": True,
+               "combined_registry": registry,
                "compiler_source_graph": str(graph_path), "compiler_source_graph_sha256": sha256(graph_path),
                "consumer_source_graph": str(consumer_graph_path), "consumer_source_graph_sha256": sha256(consumer_graph_path),
                "compiler_pulled_source_capsule_sha256": loader["pulled_source_capsule_sha256"],

@@ -88,12 +88,15 @@ class NativeHarness:
             f'(allow process-exec (literal {literal}) (subpath {directory}) {run_rule})' + write_barrier
         )
 
-    def run(self, argv, name, timeout=90, cwd=None, library_path=None, allow_run_executables=True, file_size_limit=None, deny_temp_writes=False):
+    def run(self, argv, name, timeout=90, cwd=None, library_path=None, allow_run_executables=True, file_size_limit=None, deny_temp_writes=False, stdin_data=None, extra_env=None):
         argv = [str(arg) for arg in argv]
         launch = [str(self.sandbox), "-p", self.policy(allow_run_executables, deny_temp_writes), *argv]
         started = time.time_ns()
         timed_out = False
         environment = {"PATH": ""}
+        if extra_env:
+            assert "PATH" not in extra_env, "native proof PATH must stay empty"
+            environment.update(extra_env)
         if library_path is not None:
             environment["ULTRA_LIB_PATH"] = str(library_path)
         child_limits = None
@@ -107,7 +110,7 @@ class NativeHarness:
         try:
             result = subprocess.run(launch, cwd=cwd or self.repo, env=environment,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-                                    preexec_fn=child_limits)
+                                    preexec_fn=child_limits, input=stdin_data)
         except subprocess.TimeoutExpired as failure:
             timed_out = True
             result = subprocess.CompletedProcess(launch, -1, failure.stdout or b"", failure.stderr or b"")
@@ -116,6 +119,7 @@ class NativeHarness:
             "started_ns": started, "finished_ns": time.time_ns(), "returncode": result.returncode,
             "timed_out": timed_out, "environment": environment,
             "file_size_limit": file_size_limit, "deny_temp_writes": deny_temp_writes,
+            "stdin_base64": base64.b64encode(stdin_data).decode() if stdin_data is not None else None,
             "stdout_base64": base64.b64encode(result.stdout).decode(),
             "stderr_base64": base64.b64encode(result.stderr).decode(),
             "stdout": result.stdout.decode("utf-8", errors="backslashreplace"),

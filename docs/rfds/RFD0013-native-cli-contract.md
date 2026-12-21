@@ -117,6 +117,9 @@ creation. For example, `inspect 1234` does not interpret `1234` as a checkpoint 
 - `lib/compiler/loader.ultra`: shared loader extracted mechanically from
   `examples/ultrac/main.ultra` (`uc_set_err` through `uc_contains_sub`) plus the
   `UltracLoader` layout formerly in `examples/ultrac/schema.ultra`.
+- `lib/cli/argv.ultra`: `NativeArgv`/`NativeByteSpan` ownership boundary retaining
+  backing byte buffers and one flat pointer/length vector through `proc_execv`.
+  No shell/token encoding or compiler-producer import.
 - `lib/compiler/artifact.ultra`: standalone consumer of `file_write_new` (RFD0014),
   with explicit mode 493 (`0755`) for executable output. It is **not** imported
   by `compiler/lib` or the `ultrac` producer graph; S0 cannot parse builtin112.
@@ -282,30 +285,47 @@ Help is top-level only, and help/spec take no additional arguments.
 
 Status 2 means invalid/unsupported invocation. Status 1 covers loading,
 compilation, checking/unsupported coverage, native emission/write, and negative
-primitive execution errors. Child status is propagated unchanged. The current
-`proc_exec` primitive reports 127 for failed `execve` **and** for a legitimate
-program exit 127; the CLI cannot distinguish them and does not reinterpret 127.
-Likewise a program status 2 need not indicate a CLI parse error.
-`fixtures/test_launch_status.py` permits the CLI but denies generated-program
-execution in the OS sandbox, compares that 127 with a real program exit 127,
-and includes an allowed-execution control. A real launch-result/error-channel
-boundary remains required before production cutover.
+primitive execution errors. The CLI now uses the separately reviewed
+`proc_execv` boundary (RFD0015): nonnegative child status is propagated unchanged,
+including genuine exit127; negative launch/wait errors produce a diagnostic and
+CLI status1. A negative wait error can follow program effects: never automatically
+retry or infer that no program ran. Likewise child status2 need not indicate a
+CLI parse error, and encoded signal status can overlap an actual positive exit.
+`fixtures/test_launch_status.py` denies generated-program execution at the OS
+sandbox boundary and distinguishes that negative-error path from a real exit127,
+with an allowed-execution control. Its explicit `--expect-legacy` reproduction
+retains the old reviewed artifact's indistinguishable127 behavior, not a new
+interpretation of genuine program127.
 
 ### Execution boundary and residual risks
 
-The scoped ARM64 `proc_exec` implementation has a direct `execve` path for an
-absolute executable, output-buffer 0, and token syntax without unquoted shell
-metacharacters. It also has a shell fallback, so merely reading that source is
-not an execution guarantee. The CLI constructs single-quoted tokens, escaping an
-embedded apostrophe by ending the quote, backslash-escaping the apostrophe, and
-starting the quote again. It does not use the existing helper's double-quote
-escape sequence, which would select the shell path.
+`NativeArgv` copies each user argument into an owned `NativeByteSpan` and retains
+those buffers alongside flat `(ptr,len)` pairs. Only the builder appends positional
+words. The public primitive receives no argv0; it prepends the exact program path.
+There is no quote removal, tokenization, PATH search, shell fallback, stream
+capture, or environment override. Stdio and the inherited environment pass through.
+The CLI no longer calls the old `proc_exec`; other callers retain its unchanged
+contract. The new primitive is macOS ARM64 only and requires valid live vectors,
+stable readable spans/environment, and exclusive compatible child reaping. It can
+wait indefinitely, failed-spawn kernel cleanup can be asynchronous, and negative
+wait errors do not imply absent program effects. No timeout/signal/process-group
+or arbitrary-pointer safety promise is introduced. Regenerating the canonical
+assembly's committed instruction table still requires the Apple reference
+assembler; normal native bootstrap/consumer builds invoke none. This is not a
+fully Ultra-only core-maintainer workflow or a default-cutover approval.
 
 Executable tests deny shell/compiler/linker execution at the OS sandbox boundary
 and check actual literal argv, including spaces, quotes, empty strings,
 metacharacters, newlines, and Unicode. This establishes the tested native path,
 not a universal guarantee for other backends or arbitrary future runtime changes.
-A public argv-vector process primitive is preferable before expanding target scope.
+A combined source-built consumer verifies writer112/native95 and launch113/native96
+in one process, including EEXIST, ENOENT/EACCES/ENOEXEC with no implicit shell,
+retained executable residue, and self-hosted VM unsupported results -4/-95.
+Executable registry guards preserve all twelve current Rust entries (or additional
+explicit entries), native slot bounds beyond96, unchanged `STATIC_RT_C`, and the
+canonical-source/generated-table drift fingerprint without invoking an assembler.
+Producer graphs exclude the literal consumers and argv library; no copied bridge
+or compatibility fallback substitutes for the recorded source build.
 
 The original reviewed candidate's lexical source-only overwrite check was unsafe:
 relative/absolute aliases, imported source destinations, directory-entry children,
@@ -494,8 +514,9 @@ rejects trace flags instead of silently promising that behavior.
 - Which of decisions 1–9 preserve the current contract exactly, and which explicit
   changes does the project owner approve? Experimental scope is not that approval.
 - What native verification obligations replace Cranelift verification, if any?
-- Which shared runtime primitives own argv execution, independent launch-error
-  reporting, exclusive temp artifacts, and signal-safe cleanup?
+- How should runtime-owned private temporary artifacts compose with the tested
+  argv-vector launch boundary, without claiming pathname ownership or signal-safe
+  cleanup from an ordinary path API?
 
 ### During implementation
 
