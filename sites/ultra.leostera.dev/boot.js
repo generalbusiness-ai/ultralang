@@ -1,4 +1,4 @@
-/* Pure-UltraLang Generic WASM Host Trampoline — bridges DOM, Canvas 2D, WASM, & Chrome AI */
+/* Pure-UltraLang Generic WASM Host Trampoline — bridges DOM, WASM, & Chrome AI */
 (async () => {
   "use strict";
   const $ = (id) => document.getElementById(id), on = (el, ev, fn, o) => el && el.addEventListener(ev, fn, o);
@@ -8,70 +8,15 @@
   const rStr = (ex, h) => dec.decode(rBytes(ex, h)), compileWasm = async (u) => WebAssembly.compile(await (await fetch(u)).arrayBuffer());
   const patch = (o, p = "textContent") => Object.entries(o).forEach(([k, v]) => { if ($(k)) $(k)[p] = v; });
   const setTone = (el, t) => el && (el.classList.remove("is-safe", "is-alert", "is-sapphire"), t && el.classList.add(t));
-  const setHeader = (t, a) => { if (t && $("wasm-live-timing")) $("wasm-live-timing").textContent = t; if (a && $("visor-activity")) $("visor-activity").textContent = a; };
+  const setHeader = (t) => { if (t && $("wasm-live-timing")) $("wasm-live-timing").textContent = t; };
   const setTabs = (els, fn) => els.forEach((b) => { const a = fn(b); b.classList.toggle("is-active", a); b.setAttribute("aria-selected", String(a)); });
-  const stops = (g, arr) => (arr.forEach(([o, c]) => g.addColorStop(o, c)), g);
-
-  // Homepage benchmark category switcher
-  const hbTabs = document.querySelectorAll("[data-hb-tab]");
-  const hbPanels = document.querySelectorAll("[data-hb-panel]");
-  if (hbTabs.length) {
-    const selectHb = (key) => {
-      setTabs(hbTabs, (b) => b.dataset.hbTab === key);
-      hbPanels.forEach((p) => { const show = p.dataset.hbPanel === key; p.classList.toggle("is-hidden", !show); p.hidden = !show; });
-      const meta = $("hb-meta");
-      const activeBtn = [...hbTabs].find((b) => b.dataset.hbTab === key);
-      if (meta && activeBtn && activeBtn.dataset.hbMeta) meta.textContent = activeBtn.dataset.hbMeta;
-    };
-    hbTabs.forEach((b) => on(b, "click", () => selectHb(b.dataset.hbTab)));
-  }
 
   const [appMod, ckMod] = await Promise.all([compileWasm("wasm/app.wasm"), compileWasm("wasm/checker.wasm")]);
-  const app = (await WebAssembly.instantiate(appMod)).exports, appOut = app.bytes_new(16384n), visorVec = app.vec_new(128n);
+  const app = (await WebAssembly.instantiate(appMod)).exports, appOut = app.bytes_new(16384n);
   let compMod = null, spockSeq = 0, dstSeed = 4091, activePreset = 0, copyTimer = 0;
   const appCall = (fn, ...a) => (fn(...a, appOut), rStr(app, appOut)), appJson = (fn, ...a) => JSON.parse(appCall(fn, ...a));
 
-  // 1. Minimalist Orange Waveform Strip — Canvas 2D painted from app.wasm zero-alloc telemetry
-  const visor = { px: 0, py: 0, tx: 0, ty: 0, tone: 0, energy: 0.35, vis: true, w: 1120, h: 62, dpr: 1 };
-  const pulse = (t, e = 0.85) => { visor.tone = t === "emerald" ? 1 : t === "ruby" ? 2 : 0; visor.energy = Math.max(visor.energy, e); };
-  const PALS = [
-    ["#ff8a3d", "#ff6b1a", "rgba(255,107,26,", "rgba(255,138,61,"],
-    ["#4ade80", "#22c55e", "rgba(34,197,94,", "rgba(74,222,128,"],
-    ["#facc15", "#eab308", "rgba(234,179,8,", "rgba(250,204,21,"],
-  ];
-  const cv = $("eve-visor-canvas"), ctx = cv && cv.getContext("2d", { alpha: false });
-  const resizeCv = () => { const r = cv && cv.getBoundingClientRect(); if (!r || !r.width || !r.height) return; visor.w = r.width; visor.h = r.height; visor.dpr = Math.min(devicePixelRatio || 1, 2); cv.width = Math.round(r.width * visor.dpr); cv.height = Math.round(r.height * visor.dpr); };
-  resizeCv(); on(window, "resize", resizeCv, { passive: true });
-  on($("visor-chassis"), "pointermove", (e) => { const r = $("visor-chassis").getBoundingClientRect(); visor.tx = Math.max(-1, Math.min(1, ((e.clientX - r.left) / Math.max(1, r.width)) * 2 - 1)); visor.ty = Math.max(-1, Math.min(1, ((e.clientY - r.top) / Math.max(1, r.height)) * 2 - 1)); }, { passive: true });
-  on($("visor-chassis"), "pointerleave", () => { visor.tx = visor.ty = 0; }, { passive: true });
-  if (cv && typeof IntersectionObserver !== "undefined") new IntersectionObserver((es) => { visor.vis = es.some((e) => e.isIntersecting); }, { threshold: 0.05 }).observe(cv);
-  let lastT = performance.now();
-  const frame = (ts) => {
-    const dt = Math.min(0.05, Math.max(0.001, (ts - lastT) / 1000)); lastT = ts;
-    if (ctx && visor.vis) {
-      visor.px += (visor.tx - visor.px) * Math.min(1, dt * 6); visor.py += (visor.ty - visor.py) * Math.min(1, dt * 6); visor.energy = Math.max(0.18, visor.energy - dt * 0.42);
-      const n = Number(app.app_visor_frame(BigInt(Math.round(ts)), BigInt(Math.round(visor.px * 1000)), BigInt(Math.round(visor.py * 1000)), BigInt(visor.tone), BigInt(Math.round(visor.energy * 1000)), visorVec));
-      const v = new BigInt64Array(app.memory.buffer, Number(app.vec_ptr(visorVec)), n), w = visor.w, h = visor.h, p = PALS[visor.tone], ys = h / 260000, ns = Number(v[8]);
-      ctx.save(); ctx.scale(visor.dpr, visor.dpr);
-      ctx.fillStyle = "#0d0d0f"; ctx.fillRect(0, 0, w, h);
-      ctx.strokeStyle = "rgba(243,240,235,0.03)"; ctx.lineWidth = 1; ctx.beginPath();
-      for (let x = (w * 0.5) % 48; x < w; x += 48) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
-      ctx.moveTo(0, h * 0.56); ctx.lineTo(w, h * 0.56); ctx.stroke();
-      const wg = stops(ctx.createLinearGradient(0, 0, w, 0), [[0, `${p[3]}0)`], [0.18, `${p[3]}0.28)`], [0.5, `${p[3]}${(0.62 + visor.energy * 0.25).toFixed(3)})`], [0.82, `${p[3]}0.28)`], [1, `${p[3]}0)`]]);
-      const wave = (off, st, lw) => { ctx.beginPath(); for (let i = 0; i < ns; i++) { const x = (i / (ns - 1)) * w, y = h * 0.56 + Number(v[off + i]) * ys; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.strokeStyle = st; ctx.lineWidth = lw; ctx.stroke(); };
-      wave(9, wg, 1.5); wave(9 + ns, `${p[3]}0.18)`, 1);
-      const cx = w * 0.5 + (Number(v[3]) / 1000) * 0.65, cy = h * 0.56 + (Number(v[4]) / 1000) * 0.28;
-      ctx.fillStyle = stops(ctx.createRadialGradient(cx, cy, 4, cx, cy, 110), [[0, `${p[2]}${(0.22 + visor.energy * 0.14).toFixed(3)})`], [1, `${p[2]}0)`]]);
-      ctx.fillRect(0, 0, w, h);
-      ctx.fillStyle = p[0];
-      ctx.beginPath(); ctx.arc(cx - 12, cy, 2.2, 0, Math.PI * 2); ctx.arc(cx + 12, cy, 2.2, 0, Math.PI * 2); ctx.fill();
-      ctx.restore();
-    }
-    requestAnimationFrame(frame);
-  };
-  frame(lastT);
-
-  // 2. WASM Verifier (`checker.wasm`) & Lazy Self-Hosted Compiler (`ultrac_compiler.wasm`)
+  // 1. WASM Verifier (`checker.wasm`) & Lazy Self-Hosted Compiler (`ultrac_compiler.wasm`)
   const runChecker = async (src) => {
     const t0 = performance.now(), cx = (await WebAssembly.instantiate(ckMod)).exports, sh = wStr(cx, src), chH = cx.checker_parse(cx.bytes_ptr(sh), cx.bytes_len(sh));
     if (!chH) return { ok: 0, states: 0, ex: 0, trace: "", err: "checker.wasm could not parse state machine.", ms: performance.now() - t0 };
@@ -95,18 +40,20 @@
     return { ok: 1, bytes: wasm.length, cMs, rMs: performance.now() - tR, ms: performance.now() - t0, fn, args: callA.map(String).join(", "), res: String(ret ?? 0), err: "" };
   };
 
-  // 3. Verified SiteUI Event Bridges (ALL state transitions & HTML owned by app.wasm)
-  const osBtns = document.querySelectorAll(".os-btn"), tTabs = document.querySelectorAll(".target-tab"), svgNodes = document.querySelectorAll("[data-svg-target]");
+  // 2. Verified SiteUI Event Bridges (ALL state transitions & HTML owned by app.wasm)
+  const osBtns = document.querySelectorAll(".os-btn"), tTabs = document.querySelectorAll(".target-tab");
   osBtns.forEach((b) => on(b, "click", () => { app.SET_OS(BigInt(b.dataset.osIdx || 0)); const c = app.GET_OS(); setTabs(osBtns, (x) => BigInt(x.dataset.osIdx || 0) === c); $("install-command").textContent = appCall(app.app_install_cmd, c); }));
   on($("copy-install"), "click", () => { const lbl = $("copy-install").querySelector(".copy-label"), done = () => { $("copy-install").classList.add("is-copied"); lbl.textContent = "Copied"; clearTimeout(copyTimer); copyTimer = setTimeout(() => { $("copy-install").classList.remove("is-copied"); lbl.textContent = "Copy"; }, 1800); }; (navigator.clipboard ? navigator.clipboard.writeText($("install-command").textContent) : Promise.resolve()).then(done, done); });
   const selectTarget = (idx) => {
     const safeIdx = ((idx % 10) + 10) % 10;
     app.SET_TARGET(BigInt(Math.floor(safeIdx / 5)), BigInt(safeIdx % 5)); const t = appJson(app.app_target_json, app.GET_TARGET());
-    setTabs(tTabs, (b) => Number(b.dataset.targetIdx) === t.idx); svgNodes.forEach((n) => n.classList.toggle("is-active", Number(n.dataset.targetIdx) === t.idx));
-    patch({ "target-arch": t.arch, "target-title": t.title, "target-cmd": t.cmd, "fact-format": t.format, "fact-backend": t.backend, "fact-deps": t.deps, "fact-pull": t.pull, "svg-target-badge": t.badge }); $("target-desc").innerHTML = t.descHtml;
+    setTabs(tTabs, (b) => Number(b.dataset.targetIdx) === t.idx);
+    patch({ "target-arch": t.arch, "target-title": t.title, "target-cmd": t.cmd, "fact-format": t.format, "fact-backend": t.backend, "fact-deps": t.deps, "fact-pull": t.pull });
+    if ($("target-desc")) $("target-desc").innerHTML = t.descHtml;
   };
-  [...tTabs, ...svgNodes].forEach((el) => on(el, "click", () => selectTarget(Number(el.dataset.targetIdx || 0))));
-  const runSpock = async (mode, boot) => {
+  tTabs.forEach((el) => on(el, "click", () => selectTarget(Number(el.dataset.targetIdx || 0))));
+
+  const runSpock = async (mode) => {
     const seq = ++spockSeq; app.SET_SPOCK(BigInt(mode)); const cur = app.GET_SPOCK();
     setTabs([$("btn-spock-safe"), $("btn-spock-bug")], (b) => (b.id === "btn-spock-bug") === (cur === 1n));
     const ck = await runChecker(appCall(app.app_spock_source, cur)); if (seq !== spockSeq) return;
@@ -114,9 +61,10 @@
     $("spock-verdict-card").className = `verdict-card ${p.isSafe ? "is-safe" : "is-alert"}`;
     patch({ "spock-filename": p.filename, "spock-verdict": p.verdict, "spock-ms": p.ms, "spock-summary": p.summary, "spock-trace-label": p.traceLabel, "spock-raw": p.raw });
     patch({ "spock-code": p.codeHtml, "spock-pills": p.pillsHtml, "spock-inv-list": p.invHtml }, "innerHTML");
-    setHeader(p.headerTiming, p.headerActivity); pulse(boot ? "sapphire" : p.tone, 0.85);
+    setHeader(p.headerTiming);
   };
-  on($("btn-spock-safe"), "click", () => runSpock(0, false)); on($("btn-spock-bug"), "click", () => runSpock(1, false));
+  on($("btn-spock-safe"), "click", () => runSpock(0)); on($("btn-spock-bug"), "click", () => runSpock(1));
+
   const runDst = async (worldsMode, silent) => {
     app.SET_DST_MODE(BigInt(worldsMode ? 1 : 0)); const seed = dstSeed; if (!worldsMode) dstSeed = seed >= 4120 ? 4091 : seed + 1;
     const t0 = performance.now(), inst = (await WebAssembly.instantiate(appMod)).exports, out = inst.bytes_new(16384n);
@@ -124,9 +72,10 @@
     const ms = +(performance.now() - t0).toFixed(2), d = JSON.parse(rStr(inst, out)); setTone($("dst-status"), d.statusTone);
     patch({ "dst-status": d.status, "dst-strip-label": d.stripLabel, "dst-m-seed": d.seedStr, "dst-m-shrink": d.shrinkStr, "dst-m-digest": d.digestStr, "dst-m-ms": `${ms} ms` });
     patch({ "dst-legend": d.legendHtml, "dst-strip": d.stripHtml, "dst-callout": d.calloutHtml.replace("__MS__", String(ms)) }, "innerHTML");
-    if (!silent) { setHeader(`${ms} MS ${worldsMode ? "SWEEP" : "DST"}`, d.headerActivity); pulse(d.visorTone, 0.85); }
+    if (!silent) setHeader(`${ms} MS ${worldsMode ? "SWEEP" : "DST"}`);
   };
   on($("btn-dst-crash"), "click", () => runDst(false, false)); on($("btn-dst-verify"), "click", () => runDst(true, false));
+
   const pBtns = document.querySelectorAll("[data-preset]"), ed = $("pg-editor"), gut = $("pg-gutter");
   const syncGut = () => { gut.textContent = Array.from({ length: Math.max(ed.value.split("\n").length, 14) }, (_, i) => i + 1).join("\n"); };
   on(ed, "input", syncGut); on(ed, "scroll", () => { gut.scrollTop = ed.scrollTop; });
@@ -140,7 +89,7 @@
   const applyPg = (r, pre) => {
     setTone($("pg-m-verdict"), r.tone); setTone($("pg-ms"), r.tone); $("pg-log").className = `pg-console ${r.tone === "is-safe" || r.tone === "is-alert" ? r.tone : ""}`;
     patch({ "pg-m-engine": r.engine, "pg-m-verdict": r.verdict, "pg-m-size-k": r.sizeK, "pg-m-size": r.size, "pg-m-res-k": r.resK, "pg-m-res": r.res, "pg-ms": r.ms, "pg-log": pre ? `${pre}\n${r.log}` : r.log });
-    setHeader(r.headerTiming, r.headerActivity); pulse(r.visorTone, 0.9);
+    setHeader(r.headerTiming);
   };
   const verifySrc = async (src, args) => {
     if (/^\s*io\s+\w+/m.test(src) && !/^\s*state\s+\w+/m.test(src)) {
@@ -153,13 +102,13 @@
   pBtns.forEach((b) => on(b, "click", () => loadPreset(Number(b.dataset.presetIdx || 0)))); on($("btn-pg-reset"), "click", () => loadPreset(activePreset));
   on($("btn-pg-run"), "click", async () => { $("btn-pg-run").disabled = true; $("pg-ms").textContent = "RUNNING…"; try { applyPg((await verifySrc(ed.value, $("pg-args").value)).fmt); } catch (e) { setTone($("pg-m-verdict"), "is-alert"); $("pg-log").textContent = `✕ ${e.message}`; } finally { $("btn-pg-run").disabled = false; } });
 
-  // 4. Chrome Built-in AI (`LanguageModel`) — shown only when available to keep UI clean
+  // 3. Chrome Built-in AI (`LanguageModel`) — shown only when available
   const lm = typeof LanguageModel !== "undefined" ? LanguageModel : window.ai && window.ai.languageModel;
   const aiReady = /^(available|readily|downloadable|after-download)$/.test(String(lm ? await Promise.race([(lm.availability ? lm.availability() : lm.capabilities ? lm.capabilities().then((c) => c && c.available) : Promise.resolve("available")).catch(() => "no"), new Promise((r) => setTimeout(() => r("no"), 800))]) : "no"));
   if ($("pg-ai-bar")) $("pg-ai-bar").classList.toggle("is-hidden", !aiReady);
   if ($("pg-ai-tip") && aiReady) {
     $("pg-ai-tip").classList.add("is-ai-ready");
-    $("pg-ai-tip").innerHTML = "Chrome Built-in AI (<code>LanguageModel</code>) ready — on-device generation with 3 WASM repair turns.";
+    $("pg-ai-tip").innerHTML = "Chrome Built-in AI ready — on-device generation with 3 automatic WASM repair turns.";
   }
   on($("btn-pg-ai"), "click", async () => {
     if (!aiReady) return;
@@ -176,5 +125,5 @@
       }
     } finally { if (ses.destroy) ses.destroy(); $("btn-pg-ai").disabled = false; }
   });
-  loadPreset(0); runSpock(0, true); runDst(false, true);
+  loadPreset(0); runSpock(0); runDst(false, true);
 })();
