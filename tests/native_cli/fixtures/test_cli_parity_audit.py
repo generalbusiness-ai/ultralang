@@ -95,13 +95,13 @@ def main():
     return_type = h.output / "return-interval-shape-only.ultra"
     return_type.write_text("fn bad () -> 0..1\n  2\n")
     observe("rust-return-interval-shape-only", ["check", return_type], 0, 0)
-    # Concrete remaining totality gap: Rust rejects a possibly-zero divisor.
+    # Closed scalar totality case: both reject a possibly-zero divisor.
     bad_type = h.output / "possibly-zero-divisor.ultra"
     bad_type.write_text("fn bad (x:0..1) -> i64\n  div 1 x\n")
-    observe("unclosed-division-totality-gap", ["check", bad_type], 1, 0)
+    observe("scalar-division-totality", ["check", bad_type], 1, 1)
     tx_call = h.output / "pure-call-in-tx.ultra"
     tx_call.write_text("fn identity (x:i64) -> i64\n  x\nstate Counter\nreg n 0..2 0\ninv limited reg_bound n <= 2\ntx SET ()\n  value = call identity 2\n  n = value\nend\n")
-    observe("unclosed-tx-pure-call-compiler-gap", ["check", tx_call], 0, 1)
+    observe("tx-pure-call-compiler", ["check", tx_call], 0, 0)
     assert h.source_digest() == h.provenance["sources_sha256"]
     result = {"passed": True, "candidate_sha256": sha256(candidate), "candidate_stage": args.candidate_stage,
               "inventory": inventory, "observations": observations,

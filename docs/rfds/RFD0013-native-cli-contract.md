@@ -194,8 +194,11 @@ the native checker can report no model even when parsing the raw source. A
 false initial invariant was therefore reported as `states:0 exhaustive:true`.
 The stronger boundary always checks raw **state/reg/tbl/table/rel/queue/tx/inv
 line heads**, independent of merged model discovery; it does not skip inspection
-because the transformed parser says zero models. Plain assignment/member/index
-and +=/-= uses are not declarations in the model-free route. The existing
+because the transformed parser says zero models. Plain assignment/member
+and +=/-= uses are not declarations in the model-free route. Index heads are
+conservatively rejected: independent review found `state [0]` / `inv [0]`
+model names were incorrectly exempted as indexing. The bracket-name false-initial
+invariant is now an explicit before-effects regression. The existing
 tokenizer supplies the tokens; there is still no second language parser.
 The modeled-root route keeps its stricter all-token/inline-field exclusions.
 Safe and false-initial numeric-name model controls both reject before
@@ -506,15 +509,52 @@ Rust `ultra` behavior. Observational differential cases retain raw oracle stream
 live success and embedded runtime protocols are not falsely labeled exercised.
 
 The audit deliberately records remaining mismatches, not only matching controls.
-For example, Rust rejects a possibly-zero divisor that native compiler acceptance
-currently allows, while a pure `call` in a transaction still fails native
-compilation despite Rust acceptance. Rust's return compatibility compares shapes,
+The initial audit demonstrated a possibly-zero divisor accepted natively and
+a pure `call` in a transaction rejected by the native compiler. The next slice
+closes those specific cases: imported upstream pure-call fixes retain argument
+slots through nesting and scoped inline boundaries; `std/scalar_check` rejects
+covered scalar division/remainder/modulo/shift totality errors before effects. Rust's return compatibility compares shapes,
 not interval containment, so rejecting `fn bad () -> 0..1` returning 2 must not be
 invented as existing Rust behavior. Native still has no complete interval/handle/
 array/JIT verifier, canonical ULTR recovery or live protocol parity. Existing
 check output remains explicitly `jit:not-run`; a successful coverage fixture does
 not close those gates. Public native test execution and TempArtifact remain
 separately gated; no new builtin or backend is introduced by this audit/slice.
+
+### Scalar pure-function totality slice
+
+`std/interval` implements closed i64 intervals with saturating add/sub/multiply,
+negation/absolute value and MIN/-1 division, matching inspected Rust interval
+arithmetic without relying on overflowing native operations. It is a library,
+not a new builtin or compiler primitive. `std/scalar_check` consumes the EXISTING
+checker SSA and tokenizer/range parser; it does not fork the language parser.
+A sidecar maps scalar parameter and declared return ranges to existing function
+IDs. Each supported body is checked, including unused functions and eagerly
+checked selection arms. Call sites use declared return intervals, as Rust does;
+return interval containment and argument interval containment are not invented.
+
+Strict division/rem reject intervals containing zero, mod requires a positive
+lower bound, and shifts require 0..63. The checker SSA now preserves `divz` as
+binary tag23 instead of conflating it with strict division; evaluation remains
+the same zero-tolerant operation. This is not a runtime/builtin slot allocation.
+Pure calls reuse upstream c62aa3d/b68263a/e9434b2 rather than a CLI workaround.
+
+Whole-body coverage is established BEFORE interval inference. Unknown/array
+signatures, complex/invalid checker bodies, unsupported operations and unknown
+callee signatures increment an explicit skipped count, never a checked count.
+Arrays and bit-or/xor remain unverified by this slice; the broader typechecker
+and parser cutover gates remain open. The existing experimental check banner
+continues to disclaim complete Rust verification. In particular, a Rust-valid
+fill/sum function still fails native compilation; this is an executable REMAINING
+gap, not a green array-verification assertion.
+
+`test_scalar_check.py` proves dense runtime interval boundaries against declared
+arbitrary-precision functional expectations; named Rust/native scalar checks,
+pre-creation rejection for build/run; explicit partial coverage; and actual
+native images for upstream call fixtures (arity0..8, nested calls, purity,
+shadowing and inline delimiter cases) versus the pinned Rust observation route.
+The final clean gate runs this independently on actual S2/S3, without changing
+or relabeling prior approved evidence.
 
 ### Compatibility decisions required before production cutover
 

@@ -1,0 +1,217 @@
+# Scalar totality checking over std/checker's EXISTING SSA, not a second parser.
+# Array/complex bodies remain explicitly unverified by this slice. In particular,
+# checked_count is not a claim of full Rust shape/handle/JIT verification.
+use std/checker
+use std/interval
+
+struct ScalarFnCheck
+  error:i64
+  checked_count:i64
+  skipped_count:i64
+  known:i64
+  param_off:i64
+  param_lo:i64
+  param_hi:i64
+  ret_lo:i64
+  ret_hi:i64
+  name_off:i64
+  name_len:i64
+end
+
+io scalar_check_new (count)
+  result = alloc ScalarFnCheck
+  result.error = bytes_new 128
+  result.checked_count = 0
+  result.skipped_count = 0
+  result.known = vec_new count
+  result.param_off = vec_new count
+  result.param_lo = vec_new 16
+  result.param_hi = vec_new 16
+  result.ret_lo = vec_new count
+  result.ret_hi = vec_new count
+  result.name_off = vec_new count
+  result.name_len = vec_new count
+  for i in 0..count
+    vec_push result.known 0
+    vec_push result.param_off 0
+    vec_push result.ret_lo 0
+    vec_push result.ret_hi 0
+    vec_push result.name_off 0
+    vec_push result.name_len 0
+  end
+  return result
+end
+
+# Consume scalar type annotations with the SAME range parser used for model
+# declarations. No guessed byte offsets, pathname rereads or duplicate lexer.
+io scalar_check_header (result:ScalarFnCheck, graph:UltraChecker)
+  if graph.tok_end < 3 || (__chk_tok_eq graph 2 "(" 1) == 0; return 0; end
+  fid = map_get_i64 graph.fn_map (__chk_tok_ptr graph 1) (__chk_tok_len graph 1) -1
+  if fid < 0; return 0; end
+  vec_set result.name_off fid (vec_get graph.tok_off 1)
+  vec_set result.name_len fid (__chk_tok_len graph 1)
+  offset = vec_len result.param_lo
+  vec_set result.param_off fid offset
+  known = 1
+  position = 3
+  pair = vec_new 2
+  vec_push pair 0
+  vec_push pair 0
+  for i in 0..(vec_get graph.fn_param_cnt fid)
+    bounds:IntInterval = interval_full
+    if position + 2 < graph.tok_end && (__chk_tok_kind graph position) == 1 && (__chk_tok_eq graph (position + 1) ":" 1) != 0
+      graph.tok_pos = position + 2
+      if (__chk_parse_range graph pair) != 0
+        bounds = interval_new (vec_get pair 0) (vec_get pair 1)
+        position = graph.tok_pos
+      else
+        known = 0
+      end
+    else
+      known = 0
+    end
+    vec_push result.param_lo bounds.lo
+    vec_push result.param_hi bounds.hi
+    if position >= graph.tok_end || ((__chk_tok_eq graph position "," 1) == 0 && (__chk_tok_eq graph position ")" 1) == 0)
+      known = 0
+      while position < graph.tok_end && (__chk_tok_eq graph position "," 1) == 0 && (__chk_tok_eq graph position ")" 1) == 0
+        position += 1
+      end
+    end
+    if (__chk_tok_eq graph position "," 1) != 0; position += 1; end
+  end
+  if position + 2 < graph.tok_end && (__chk_tok_eq graph position ")" 1) != 0 && (__chk_tok_eq graph (position + 1) "->" 2) != 0
+    graph.tok_pos = position + 2
+    if (__chk_parse_range graph pair) != 0 && graph.tok_pos == graph.tok_end
+      vec_set result.ret_lo fid (vec_get pair 0)
+      vec_set result.ret_hi fid (vec_get pair 1)
+    else
+      known = 0
+    end
+  else
+    known = 0
+  end
+  vec_set result.known fid known
+  return 0
+end
+
+io scalar_check_headers (result:ScalarFnCheck, graph:UltraChecker)
+  source:bytes = graph.src_buf
+  pointer = bytes_ptr source
+  for_lines lp ll in pointer (bytes_len source)
+    offset = lp - pointer
+    count = __chk_tokenize_slice graph offset (offset + ll)
+    if count >= 3 && (__chk_tok_eq graph 0 "fn" 2) != 0
+      scalar_check_header result graph
+    end
+  end
+  return 0
+end
+
+# Establish whole-body coverage BEFORE inferring anything. An unsupported op or
+# callee must not be mistaken for a successfully checked scalar function.
+io scalar_check_supported (result:ScalarFnCheck, graph:UltraChecker, fid)
+  if (vec_get result.known fid) == 0 || (vec_get graph.fn_valid fid) == 0; return 0; end
+  start = vec_get graph.fn_op_start fid
+  count = vec_get graph.fn_op_count fid
+  for i in start..(start + count)
+    kind = vec_get graph.op_kind i
+    if kind == 8
+      operation = vec_get graph.op_a i
+      if operation == 16 || operation == 17; return 0; end
+    elif kind == 24
+      callee = vec_get graph.op_a i
+      if callee < 0 || callee >= graph.fn_count; return 0; end
+      if (vec_get result.known callee) == 0; return 0; end
+    elif kind != 1 && kind != 2 && kind != 6 && kind != 7
+      return 0
+    end
+  end
+  return 1
+end
+
+io scalar_check_error (result:ScalarFnCheck, graph:UltraChecker, fid, message:bytes, divisor:IntInterval)
+  error:bytes = result.error
+  bytes_push error "fn `"
+  bytes_push error ((bytes_ptr graph.src_buf) + (vec_get result.name_off fid)) (vec_get result.name_len fid)
+  bytes_push error "`: "
+  bytes_push error message
+  bytes_push error " ["
+  bytes_push_i64 error divisor.lo
+  bytes_push error ","
+  bytes_push_i64 error divisor.hi
+  bytes_push error "]"
+  return 0
+end
+
+io scalar_check_function (result:ScalarFnCheck, graph:UltraChecker, fid)
+  slots = vec_new 32
+  offset = vec_get result.param_off fid
+  for i in 0..(vec_get graph.fn_param_cnt fid)
+    vec_push slots (interval_new (vec_get result.param_lo (offset + i)) (vec_get result.param_hi (offset + i)))
+  end
+  start = vec_get graph.fn_op_start fid
+  count = vec_get graph.fn_op_count fid
+  for i in start..(start + count)
+    kind = vec_get graph.op_kind i
+    a = vec_get graph.op_a i
+    b = vec_get graph.op_b i
+    c = vec_get graph.op_c i
+    inferred:IntInterval = interval_full
+    if kind == 1
+      inferred = interval_new a a
+    elif kind == 2
+      inferred = vec_get slots a
+    elif kind == 6
+      inferred = interval_union (vec_get slots b) (vec_get slots c)
+    elif kind == 7
+      inferred = interval_unary a (vec_get slots b)
+    elif kind == 8
+      left:IntInterval = vec_get slots b
+      right:IntInterval = vec_get slots c
+      if (a == 4 || a == 5) && (interval_contains_zero right) != 0
+        message = bytes_new 48
+        if a == 4; bytes_push message "division by interval which may contain 0"; else; bytes_push message "remainder by interval which may contain 0"; end
+        scalar_check_error result graph fid message right
+        return 0
+      end
+      if a == 6 && right.lo <= 0
+        message = bytes_new 64
+        bytes_push message "modulo requires strictly positive divisor"
+        scalar_check_error result graph fid message right
+        return 0
+      end
+      if (a == 18 || a == 19) && (right.lo < 0 || right.hi > 63)
+        message = bytes_new 48
+        bytes_push message "shift amount outside 0..63"
+        scalar_check_error result graph fid message right
+        return 0
+      end
+      inferred = interval_binary a left right
+    elif kind == 24
+      # Rust uses the declared return interval at call sites, NOT actual result
+      # intervals or argument-interval containment. Check each body separately.
+      inferred = interval_new (vec_get result.ret_lo a) (vec_get result.ret_hi a)
+    end
+    vec_push slots inferred
+  end
+  return 1
+end
+
+io scalar_check (graph:UltraChecker)
+  result:ScalarFnCheck = scalar_check_new graph.fn_count
+  if graph.status == -1
+    result.skipped_count = graph.fn_count
+    return result
+  end
+  scalar_check_headers result graph
+  for fid in 0..graph.fn_count
+    if (scalar_check_supported result graph fid) == 0
+      result.skipped_count += 1
+      continue
+    end
+    if (scalar_check_function result graph fid) == 0; return result; end
+    result.checked_count += 1
+  end
+  return result
+end
