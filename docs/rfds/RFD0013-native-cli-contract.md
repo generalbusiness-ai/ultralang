@@ -157,6 +157,15 @@ model-free core imports therefore remain accepted; an uncertain full parse does
 not. Direct and relative graphs with complete projection retain normal checking
 and counterexamples. A user package named `std/math` receives no special trust.
 
+The coverage fixture also verifies a full merged parse error with zero detected
+model declarations, so rejection cannot depend only on a model-presence flag.
+Safe, violating, spoof-core, and full-parse-error exclusions each reject
+check/build/run under an OS filesystem-write barrier covering output parents and
+temporary paths. Model-free build/run controls calibrate that attempted creation
+really fails under this barrier; unsupported cases must retain their coverage
+error, empty stdout, and absent output directories instead. This is a
+pre-creation boundary test, not a private-workspace or ownership proof.
+
 This is a safe capability limit, not complete imported-model checking or an
 origin-classification solution. Future classification must distinguish verified
 core provenance from ordinary library roots; a name/path whitelist is insufficient.

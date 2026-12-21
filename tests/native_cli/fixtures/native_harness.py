@@ -76,19 +76,21 @@ class NativeHarness:
         self.provenance.setdefault("artifacts", {})[role] = artifact
         (self.output / "provenance.json").write_text(json.dumps(self.provenance, indent=2) + "\n")
 
-    def policy(self, allow_run_executables=True):
+    def policy(self, allow_run_executables=True, deny_temp_writes=False):
         # Canonical paths matter: macOS resolves /tmp to /private/tmp before matching.
         literal = json.dumps(str(self.seed))
         directory = json.dumps(str(self.output))
         run_rule = '(regex #"^(/private)?/tmp/ultra_native_run_[0-9]+$")' if allow_run_executables else ""
+        write_barrier = (f'(deny file-write* (subpath "/tmp") (subpath "/private/tmp") (subpath {directory}))'
+                         if deny_temp_writes else '')
         return (
             '(version 1)(allow default)(deny process-exec)'
-            f'(allow process-exec (literal {literal}) (subpath {directory}) {run_rule})'
+            f'(allow process-exec (literal {literal}) (subpath {directory}) {run_rule})' + write_barrier
         )
 
-    def run(self, argv, name, timeout=90, cwd=None, library_path=None, allow_run_executables=True, file_size_limit=None):
+    def run(self, argv, name, timeout=90, cwd=None, library_path=None, allow_run_executables=True, file_size_limit=None, deny_temp_writes=False):
         argv = [str(arg) for arg in argv]
-        launch = [str(self.sandbox), "-p", self.policy(allow_run_executables), *argv]
+        launch = [str(self.sandbox), "-p", self.policy(allow_run_executables, deny_temp_writes), *argv]
         started = time.time_ns()
         timed_out = False
         environment = {"PATH": ""}
@@ -113,7 +115,7 @@ class NativeHarness:
             "name": name, "argv": argv, "launcher": launch, "cwd": str(cwd or self.repo),
             "started_ns": started, "finished_ns": time.time_ns(), "returncode": result.returncode,
             "timed_out": timed_out, "environment": environment,
-            "file_size_limit": file_size_limit,
+            "file_size_limit": file_size_limit, "deny_temp_writes": deny_temp_writes,
             "stdout_base64": base64.b64encode(result.stdout).decode(),
             "stderr_base64": base64.b64encode(result.stderr).decode(),
             "stdout": result.stdout.decode("utf-8", errors="backslashreplace"),

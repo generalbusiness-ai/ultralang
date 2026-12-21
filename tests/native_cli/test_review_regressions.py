@@ -79,10 +79,10 @@ def main():
                               ("test_key_namespaces.py", "key-namespaces"),
                               ("test_artifact_write.py", "artifact-write")):
             extra = ["--candidate", candidate, "--candidate-stage", stage]
-            if script in ("test_key_namespaces.py", "test_artifact_write.py"):
+            if script in ("test_key_namespaces.py", "test_artifact_write.py", "test_imported_models.py"):
                 extra.extend(["--compiler", compiler, "--compiler-stage", "postbridge-S3"])
             data, provenance = run(Path("fixtures") / script, label + "-" + stage, extra)
-            if script in ("test_key_namespaces.py", "test_artifact_write.py"):
+            if script in ("test_key_namespaces.py", "test_artifact_write.py", "test_imported_models.py"):
                 assert provenance["artifacts"]["compiler"]["sha256"] == loader["S3_sha256"]
             assert data["candidate_sha256"] == expected_sha and data["candidate_stage"] == stage
             assert provenance["artifacts"]["native_cli"]["sha256"] == expected_sha

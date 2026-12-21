@@ -19,14 +19,70 @@ def expect_unsupported(result):
     assert omitted and all(re.fullmatch(rb"  omitted: path=`.+` raw-blake3=[0-9a-f]{64} kind=(LibraryRoot|ProjectRelative) root=`.*` projection=Excluded", row) for row in omitted), result
 
 
+def coverage_creation_boundaries(harness, candidate, compiler_input, compiler_stage):
+    compiler = None
+    if compiler_input:
+        compiler = harness.output / "coverage-compiler-input"
+        shutil.copyfile(Path(compiler_input).resolve(strict=True), compiler)
+        compiler.chmod(0o755)
+        harness.record_artifact("compiler", compiler, compiler_stage, compiler_input)
+    else:
+        compiler_stage = "historical-S0"
+    probe = harness.build(Path(__file__).with_name("coverage_parse_probe.ultra"), harness.output / "coverage-parse-probe",
+                          "build-full-parse-zero-model-probe", compiler)
+    harness.record_artifact("coverage_parse_probe", probe, "built-by-" + compiler_stage)
+    control = harness.output / "write-barrier-control.ultra"
+    control.write_text("io main ()\n  return 0\nend\n")
+    calibration_target = harness.output / "barrier-calibration-artifact"
+    for command in ("build", "run"):
+        extra = ["-o", calibration_target] if command == "build" else []
+        result = harness.run([candidate, command, control, *extra], "write-barrier-calibration-" + command, deny_temp_writes=True)
+        assert result.returncode == 1 and result.stdout == b"" and b"artifact creation failed: -1" in result.stderr, result
+        assert not calibration_target.exists()
+    observations = []
+    cases = (("safe-model", "sample", MODEL.replace("<= 1", "<= 2")),
+             ("violating-model", "sample", MODEL),
+             ("spoof-core", "std/math", MODEL),
+             ("full-parser-error", "sample", "unknown_coverage_item\n"))
+    for label, spec, content in cases:
+        root = harness.output / ("creation-boundary-" + label)
+        package = root / "lib" / (spec + ".ultra")
+        package.parent.mkdir(parents=True)
+        package.write_text(content)
+        source = root / "main.ultra"
+        source.write_text("use " + spec + "\nio main ()\n  return 0\nend\n")
+        if label == "full-parser-error":
+            result = harness.run([probe, source, ""], "full-parser-error-has-zero-model-declarations")
+            assert result.returncode == 0 and result.stderr == b"", result
+            assert json.loads(result.stdout) == {"loaded": 1, "parse_status": -1, "model_declarations": 0}, result
+        output_parent = root / "must-not-create"
+        destination = output_parent / "nested/artifact"
+        for command in ("check", "build", "run"):
+            extra = ["-o", destination] if command == "build" else []
+            result = harness.run([candidate, command, source, *extra], label + "-before-creation-" + command,
+                                 deny_temp_writes=True)
+            expect_unsupported(result)
+            assert not output_parent.exists() and not destination.exists(), (output_parent, destination)
+            assert package.read_text() == content
+            observations.append({"case": label, "command": command, "returncode": result.returncode,
+                                 "stdout": result.stdout.decode(), "output_parent_created": output_parent.exists(),
+                                 "temporary_and_output_writes_denied": True})
+    return {"cases": observations, "full_parse_error_without_models_verified": True,
+            "parser_probe_compiler_stage": compiler_stage, "write_barrier_calibrated_for_build_and_run": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--candidate")
     parser.add_argument("--candidate-stage")
+    parser.add_argument("--compiler")
+    parser.add_argument("--compiler-stage")
     parser.add_argument("--expect-vulnerable", action="store_true")
     args = parser.parse_args()
+    if args.compiler and not args.compiler_stage:
+        parser.error("--compiler requires --compiler-stage")
     if args.candidate and not args.candidate_stage:
         parser.error("--candidate requires an explicit --candidate-stage")
     candidate_stage = args.candidate_stage if args.candidate else "current-producer-S1-built-consumer-C1"
@@ -55,6 +111,7 @@ def main():
     (bare / "main.ultra").write_text("use sample\nio main ()\n  return 0\nend\n")
     sources = {"direct": direct, "relative": relative / "main.ultra", "bare": bare / "main.ultra"}
     observations = []
+    creation_boundaries = None
     for label, source in sources.items():
         result = harness.run([candidate, "check", source], "violating-model-" + label, cwd=harness.output)
         observations.append({"origin": label, "returncode": result.returncode,
@@ -105,6 +162,7 @@ def main():
         actor.write_text("use actor/actor\nio main ()\n  return 0\nend\n")
         result = harness.run([candidate, "check", actor, "--lib-dir", repo / "lib"], "core-actor-model-unsupported", cwd=harness.output)
         expect_unsupported(result)
+        creation_boundaries = coverage_creation_boundaries(harness, candidate, args.compiler, args.compiler_stage)
     # Deliberate model-free std semantics remain accepted; do not include core
     # schemas as application state or infer trusted origin merely from a name.
     core = harness.output / "model-free-core.ultra"
@@ -114,7 +172,7 @@ def main():
     summary = {"passed": True, "candidate_sha256": sha256(candidate), "candidate_stage": candidate_stage, "observations": observations,
                "mode": "reviewed-checkpoint-false-proof-reproduction" if args.expect_vulnerable else "fail-closed-model-coverage-regression",
                "trusted_core_origin_inferred_from_package_name": False,
-               "complete_library_model_checking_claimed": False}
+               "complete_library_model_checking_claimed": False, "creation_boundaries": creation_boundaries}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
 
