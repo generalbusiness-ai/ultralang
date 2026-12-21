@@ -2450,7 +2450,8 @@ io __na_emit_file_write_new (na:__UNative)
   else
     arm64_mov_imm64 code 0 (-100)
     arm64_mov_reg code 1 24
-    arm64_mov_imm64 code 2 0xa00c1
+    # Linux AArch64: O_WRONLY(1)|O_CREAT(0x40)|O_EXCL(0x80)|O_NOFOLLOW(0x8000)|O_CLOEXEC(0x80000) = 0x880c1
+    arm64_mov_imm64 code 2 0x880c1
     arm64_movz code 3 384 0
   end
   __na_emit_syscall na 5 56
@@ -2502,6 +2503,1242 @@ io __na_emit_file_write_new (na:__UNative)
     arm64_patch_b_cond code bad[i * 2] bad[i * 2 + 1] invalid
   end
   arm64_movn code 0 0 0
+  arm64_ret code
+  return 0
+end
+
+# Linux AArch64 RFD0015 direct argv-vector launch core (`rto[96]`).
+# ABI: x0=path_ptr, x1=path_len, x2=argv_vec(UVec*{data,len,cap}), x3=envp -> x0=exit(0..255)|128+sig|-errno.
+# Uses atomic SYS_pipe2(O_CLOEXEC) + SYS_clone(SIGCHLD) + SYS_execve + SYS_wait4:
+#   - Child execve errors report exact -errno over the O_CLOEXEC pipe; child exits 127 and is always reaped.
+#   - Successful execve closes the pipe atomically; parent sees EOF and returns child exit/signal status (incl. 127).
+io __na_emit_linux_execv (na:__UNative)
+  code:bytes = na.code
+  rto:vec = na.rt_offs
+  rto[96] = bytes_len code
+
+  # Prologue: save x29..x30, x19..x28, allocate 80B aligned stack scratch
+  #   [sp+0]=result, [sp+8]=pfd[0](u32)/pfd[1](u32), [sp+16]=wstatus(u32),
+  #   [sp+24]=err_buf(i64), [sp+32]=vec_len, [sp+40]=envp_base
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_add_imm code 29 31 0
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_stp_pre code 23 24 31 (-16)
+  arm64_stp_pre code 25 26 31 (-16)
+  arm64_stp_pre code 27 28 31 (-16)
+  arm64_sub_imm code 31 31 80
+  arm64_movz code 9 0 0
+  arm64_str code 9 31 0
+  arm64_mov_reg code 19 0
+  arm64_mov_reg code 20 1
+  arm64_mov_reg code 21 2
+  arm64_mov_reg code 22 3
+  arm64_movz code 23 0 0
+
+  inv_j:vec = vec_new 16
+  big_j:vec = vec_new 8
+  set_j:vec = vec_new 16
+
+  # Validate path_ptr != 0, path_len > 0, argv_vec != 0
+  vec_push inv_j (bytes_len code); vec_push inv_j (-1); vec_push inv_j 19; arm64_cbz code 19 0
+  arm64_cmp_imm code 20 0
+  vec_push inv_j (bytes_len code); vec_push inv_j 13; vec_push inv_j 0; arm64_b_cond code 13 0
+  vec_push inv_j (bytes_len code); vec_push inv_j (-1); vec_push inv_j 21; arm64_cbz code 21 0
+
+  # Validate UVec header {data@0, len@8, cap@16}
+  arm64_ldr code 9 21 0
+  arm64_ldr code 10 21 8
+  arm64_ldr code 11 21 16
+  arm64_cmp code 10 11
+  vec_push inv_j (bytes_len code); vec_push inv_j 8; vec_push inv_j 0; arm64_b_cond code 8 0
+  arm64_movz code 12 1 0
+  arm64_and code 12 10 12
+  vec_push inv_j (bytes_len code); vec_push inv_j (-2); vec_push inv_j 12; arm64_cbnz code 12 0
+  arm64_movz code 12 8192 0
+  arm64_cmp code 10 12
+  vec_push big_j (bytes_len code); vec_push big_j 8; arm64_b_cond code 8 0
+  j_hdr_ok = bytes_len code
+  arm64_cbz code 10 0
+  vec_push inv_j (bytes_len code); vec_push inv_j (-1); vec_push inv_j 9; arm64_cbz code 9 0
+  arm64_patch_cbz code j_hdr_ok 10 (bytes_len code)
+
+  arm64_str code 10 31 32
+  arm64_mov_reg code 21 9
+
+  # Private 1 MiB mapping: mmap(0, 0x100000, PROT_READ|WRITE=3, MAP_PRIVATE|ANON=0x22, -1, 0)
+  arm64_movz code 0 0 0
+  arm64_mov_imm64 code 1 0x100000
+  arm64_movz code 2 3 0
+  arm64_movz code 3 0x22 0
+  arm64_movn code 4 0 0
+  arm64_movz code 5 0 0
+  arm64_movz code 8 222 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push set_j (bytes_len code); vec_push set_j 2; arm64_b_cond code 2 0
+  arm64_mov_reg code 23 0
+  arm64_add_imm_lsl12 code 24 23 17
+
+  # Copy path -> argv[0]
+  arm64_mov_reg code 0 19
+  arm64_mov_reg code 1 20
+  bl_cp0 = bytes_len code; arm64_bl code 0
+  arm64_cmp_imm code 0 0
+  vec_push set_j (bytes_len code); vec_push set_j 11; arm64_b_cond code 11 0
+  arm64_str code 0 23 0
+
+  # Copy argv pairs -> argv[1..argc], NULL
+  arm64_movz code 19 0 0
+  arm64_ldr code 20 31 32
+  lp_argv = bytes_len code
+  arm64_cmp code 19 20
+  j_argv_end = bytes_len code; arm64_b_cond code 0 0
+  arm64_ldr_reg_lsl3 code 0 21 19
+  arm64_add_imm code 9 19 1
+  arm64_ldr_reg_lsl3 code 1 21 9
+  bl_cp1 = bytes_len code; arm64_bl code 0
+  arm64_cmp_imm code 0 0
+  vec_push set_j (bytes_len code); vec_push set_j 11; arm64_b_cond code 11 0
+  arm64_lsr_imm code 9 19 1
+  arm64_add_imm code 9 9 1
+  arm64_str_reg_lsl3 code 0 23 9
+  arm64_add_imm code 19 19 2
+  arm64_b code (lp_argv - (bytes_len code))
+  arm64_patch_b_cond code j_argv_end 0 (bytes_len code)
+  arm64_lsr_imm code 9 20 1
+  arm64_add_imm code 9 9 1
+  arm64_movz code 10 0 0
+  arm64_str_reg_lsl3 code 10 23 9
+
+  # Copy envp -> [x23 + 32784], NULL
+  arm64_add_imm_lsl12 code 21 23 8
+  arm64_add_imm code 21 21 16
+  arm64_str code 21 31 40
+  arm64_movz code 19 0 0
+  j_env_null = bytes_len code; arm64_cbz code 22 0
+  lp_env = bytes_len code
+  arm64_ldr_reg_lsl3 code 0 22 19
+  j_env_end = bytes_len code; arm64_cbz code 0 0
+  arm64_movz code 12 4096 0
+  arm64_cmp code 19 12
+  vec_push big_j (bytes_len code); vec_push big_j 2; arm64_b_cond code 2 0
+  arm64_movz code 1 0 0
+  arm64_mov_imm64 code 12 0x100000
+  lp_elen = bytes_len code
+  arm64_cmp code 1 12
+  vec_push big_j (bytes_len code); vec_push big_j 2; arm64_b_cond code 2 0
+  arm64_ldrb_reg code 9 0 1
+  j_ecopy = bytes_len code; arm64_cbz code 9 0
+  arm64_add_imm code 1 1 1
+  arm64_b code (lp_elen - (bytes_len code))
+  arm64_patch_cbz code j_ecopy 9 (bytes_len code)
+  bl_cp2 = bytes_len code; arm64_bl code 0
+  arm64_cmp_imm code 0 0
+  vec_push set_j (bytes_len code); vec_push set_j 11; arm64_b_cond code 11 0
+  arm64_str_reg_lsl3 code 0 21 19
+  arm64_add_imm code 19 19 1
+  arm64_b code (lp_env - (bytes_len code))
+  env_done = bytes_len code
+  arm64_patch_cbz code j_env_null 22 env_done
+  arm64_patch_cbz code j_env_end 0 env_done
+  arm64_movz code 10 0 0
+  arm64_str_reg_lsl3 code 10 21 19
+
+  # Atomic O_CLOEXEC error pipe: SYS_pipe2(sp+8, O_CLOEXEC=0x80000) [nr 59]
+  arm64_add_imm code 0 31 8
+  arm64_mov_imm64 code 1 0x80000
+  arm64_movz code 8 59 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push set_j (bytes_len code); vec_push set_j 2; arm64_b_cond code 2 0
+
+  # SYS_clone(SIGCHLD=17, 0, 0, 0, 0) [nr 220]
+  arm64_movz code 0 17 0
+  arm64_movz code 1 0 0
+  arm64_movz code 2 0 0
+  arm64_movz code 3 0 0
+  arm64_movz code 4 0 0
+  arm64_movz code 8 220 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_clone_fail = bytes_len code; arm64_b_cond code 2 0
+  j_child = bytes_len code; arm64_cbz code 0 0
+
+  # Parent: x27 = pid; close(pfd[1]); read up to 8B from pfd[0]; close(pfd[0]); wait4(pid)
+  arm64_mov_reg code 27 0
+  arm64_ldr_w code 0 31 12
+  arm64_movz code 8 57 0
+  arm64_svc0 code
+  arm64_movz code 25 0 0
+  lp_rd = bytes_len code
+  arm64_cmp_imm code 25 8
+  j_rd_done = bytes_len code; arm64_b_cond code 10 0
+  arm64_ldr_w code 0 31 8
+  arm64_add_imm code 1 31 24
+  arm64_add code 1 1 25
+  arm64_movz code 2 8 0
+  arm64_sub code 2 2 25
+  arm64_movz code 8 63 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4
+  arm64_b_cond code 0 (lp_rd - (bytes_len code))
+  arm64_cmp_imm code 0 0
+  j_rd_eof = bytes_len code; arm64_b_cond code 13 0
+  arm64_add code 25 25 0
+  arm64_b code (lp_rd - (bytes_len code))
+  rd_fin = bytes_len code
+  arm64_patch_b_cond code j_rd_done 10 rd_fin
+  arm64_patch_b_cond code j_rd_eof 13 rd_fin
+  arm64_ldr_w code 0 31 8
+  arm64_movz code 8 57 0
+  arm64_svc0 code
+
+  # Reap child synchronously (retry EINTR)
+  lp_wait = bytes_len code
+  arm64_mov_reg code 0 27
+  arm64_add_imm code 1 31 16
+  arm64_movz code 2 0 0
+  arm64_movz code 3 0 0
+  arm64_movz code 8 260 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_wait_ok = bytes_len code; arm64_b_cond code 3 0
+  arm64_cmn_imm code 0 4
+  arm64_b_cond code 0 (lp_wait - (bytes_len code))
+  vec_push set_j (bytes_len code); vec_push set_j (-1); arm64_b code 0
+  arm64_patch_b_cond code j_wait_ok 3 (bytes_len code)
+  arm64_cmp code 0 27
+  j_io_err1 = bytes_len code; arm64_b_cond code 1 0
+
+  # If child reported 8-byte execve -errno over pipe, return it!
+  arm64_cmp_imm code 25 8
+  j_not_exec_err = bytes_len code; arm64_b_cond code 1 0
+  arm64_ldr code 0 31 24
+  vec_push set_j (bytes_len code); vec_push set_j (-1); arm64_b code 0
+  arm64_patch_b_cond code j_not_exec_err 1 (bytes_len code)
+  j_pipe_ok = bytes_len code; arm64_cbz code 25 0
+  j_io_err2 = bytes_len code; arm64_b code 0
+  arm64_patch_cbz code j_pipe_ok 25 (bytes_len code)
+
+  # Decode Linux wstatus: sig = w & 0x7f; if sig == 0 -> (w >> 8) & 0xff; elif sig == 0x7f -> -5; else 128 + sig
+  arm64_ldr_w code 9 31 16
+  arm64_movz code 10 0x7f 0
+  arm64_and code 10 9 10
+  j_sig = bytes_len code; arm64_cbnz code 10 0
+  arm64_ubfx code 0 9 8 8
+  vec_push set_j (bytes_len code); vec_push set_j (-1); arm64_b code 0
+  arm64_patch_cbnz code j_sig 10 (bytes_len code)
+  arm64_cmp_imm code 10 0x7f
+  j_io_err3 = bytes_len code; arm64_b_cond code 0 0
+  arm64_add_imm code 0 10 128
+  vec_push set_j (bytes_len code); vec_push set_j (-1); arm64_b code 0
+
+  # Child: close(pfd[0]), execve(argv[0], argv, envp), write -errno to pfd[1], close(pfd[1]), exit_group(127)
+  arm64_patch_cbz code j_child 0 (bytes_len code)
+  arm64_ldr_w code 0 31 8
+  arm64_movz code 8 57 0
+  arm64_svc0 code
+  arm64_ldr code 0 23 0
+  arm64_mov_reg code 1 23
+  arm64_ldr code 2 31 40
+  arm64_movz code 8 221 0
+  arm64_svc0 code
+  arm64_str code 0 31 24
+  arm64_movz code 25 0 0
+  lp_wr = bytes_len code
+  arm64_cmp_imm code 25 8
+  j_wr_done = bytes_len code; arm64_b_cond code 10 0
+  arm64_ldr_w code 0 31 12
+  arm64_add_imm code 1 31 24
+  arm64_add code 1 1 25
+  arm64_movz code 2 8 0
+  arm64_sub code 2 2 25
+  arm64_movz code 8 64 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4
+  arm64_b_cond code 0 (lp_wr - (bytes_len code))
+  arm64_cmp_imm code 0 0
+  j_wr_err = bytes_len code; arm64_b_cond code 13 0
+  arm64_add code 25 25 0
+  arm64_b code (lp_wr - (bytes_len code))
+  wr_fin = bytes_len code
+  arm64_patch_b_cond code j_wr_done 10 wr_fin
+  arm64_patch_b_cond code j_wr_err 13 wr_fin
+  arm64_ldr_w code 0 31 12
+  arm64_movz code 8 57 0
+  arm64_svc0 code
+  arm64_movz code 0 127 0
+  arm64_movz code 8 94 0
+  arm64_svc0 code
+
+  # Clone failed: close both pipe FDs, return clone -errno
+  arm64_patch_b_cond code j_clone_fail 2 (bytes_len code)
+  arm64_mov_reg code 25 0
+  arm64_ldr_w code 0 31 8
+  arm64_movz code 8 57 0
+  arm64_svc0 code
+  arm64_ldr_w code 0 31 12
+  arm64_movz code 8 57 0
+  arm64_svc0 code
+  arm64_mov_reg code 0 25
+  j_cf_set = bytes_len code; arm64_b code 0
+
+  # Error labels
+  lbl_inv = bytes_len code
+  arm64_movn code 0 21 0
+  j_inv_set = bytes_len code; arm64_b code 0
+  lbl_big = bytes_len code
+  arm64_movn code 0 6 0
+  j_big_set = bytes_len code; arm64_b code 0
+  lbl_io = bytes_len code
+  arm64_movn code 0 4 0
+
+  # set_result: save x0, munmap(x23, 0x100000) if x23 != 0, restore & return
+  lbl_set = bytes_len code
+  arm64_patch_b code j_cf_set lbl_set
+  arm64_patch_b code j_inv_set lbl_set
+  arm64_patch_b code j_big_set lbl_set
+  arm64_patch_b_cond code j_io_err1 1 lbl_io
+  arm64_patch_b code j_io_err2 lbl_io
+  arm64_patch_b_cond code j_io_err3 0 lbl_io
+  for i in 0..((vec_len inv_j) / 3)
+    ioff = inv_j[i * 3]
+    ikind = inv_j[i * 3 + 1]
+    ireg = inv_j[i * 3 + 2]
+    if ikind == (-1); arm64_patch_cbz code ioff ireg lbl_inv
+    elif ikind == (-2); arm64_patch_cbnz code ioff ireg lbl_inv
+    else; arm64_patch_b_cond code ioff ikind lbl_inv; end
+  end
+  for i in 0..((vec_len big_j) / 2)
+    arm64_patch_b_cond code big_j[i * 2] big_j[i * 2 + 1] lbl_big
+  end
+  for i in 0..((vec_len set_j) / 2)
+    sc = set_j[i * 2 + 1]
+    if sc == (-1); arm64_patch_b code set_j[i * 2] lbl_set
+    else; arm64_patch_b_cond code set_j[i * 2] sc lbl_set; end
+  end
+
+  arm64_str code 0 31 0
+  j_no_unmap = bytes_len code; arm64_cbz code 23 0
+  arm64_mov_reg code 0 23
+  arm64_mov_imm64 code 1 0x100000
+  arm64_movz code 8 215 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_unmap_ok = bytes_len code; arm64_b_cond code 3 0
+  arm64_str code 0 31 0
+  lbl_ret = bytes_len code
+  arm64_patch_cbz code j_no_unmap 23 lbl_ret
+  arm64_patch_b_cond code j_unmap_ok 3 lbl_ret
+  arm64_ldr code 0 31 0
+  arm64_add_imm code 31 31 80
+  arm64_ldp_post code 27 28 31 16
+  arm64_ldp_post code 25 26 31 16
+  arm64_ldp_post code 23 24 31 16
+  arm64_ldp_post code 21 22 31 16
+  arm64_ldp_post code 19 20 31 16
+  arm64_ldp_post code 29 30 31 16
+  arm64_ret code
+
+  # Internal helper: copy_span(x0=ptr, x1=len) -> x0=dst_ptr|-22|-7 (updates x24)
+  lbl_copy = bytes_len code
+  arm64_patch_bl code bl_cp0 lbl_copy
+  arm64_patch_bl code bl_cp1 lbl_copy
+  arm64_patch_bl code bl_cp2 lbl_copy
+  arm64_cmp_imm code 1 0
+  j_ci1 = bytes_len code; arm64_b_cond code 11 0
+  arm64_mov_imm64 code 12 0x100000
+  arm64_cmp code 1 12
+  j_cb1 = bytes_len code; arm64_b_cond code 8 0
+  j_cz = bytes_len code; arm64_cbz code 1 0
+  j_ci2 = bytes_len code; arm64_cbz code 0 0
+  arm64_patch_cbz code j_cz 1 (bytes_len code)
+  arm64_add code 12 0 1
+  arm64_cmp code 12 0
+  j_ci3 = bytes_len code; arm64_b_cond code 3 0
+  arm64_sub code 9 24 23
+  arm64_add code 9 9 1
+  arm64_add_imm code 9 9 1
+  arm64_mov_imm64 code 12 0x100000
+  arm64_cmp code 9 12
+  j_cb2 = bytes_len code; arm64_b_cond code 8 0
+  arm64_movz code 10 0 0
+  lp_cp = bytes_len code
+  arm64_cmp code 10 1
+  j_cp_done = bytes_len code; arm64_b_cond code 0 0
+  arm64_ldrb_reg code 11 0 10
+  j_ci4 = bytes_len code; arm64_cbz code 11 0
+  arm64_strb_reg code 11 24 10
+  arm64_add_imm code 10 10 1
+  arm64_b code (lp_cp - (bytes_len code))
+  arm64_patch_b_cond code j_cp_done 0 (bytes_len code)
+  arm64_movz code 11 0 0
+  arm64_strb_reg code 11 24 1
+  arm64_mov_reg code 0 24
+  arm64_add code 24 24 1
+  arm64_add_imm code 24 24 1
+  arm64_ret code
+  lbl_ci = bytes_len code
+  arm64_patch_b_cond code j_ci1 11 lbl_ci
+  arm64_patch_cbz code j_ci2 0 lbl_ci
+  arm64_patch_b_cond code j_ci3 3 lbl_ci
+  arm64_patch_cbz code j_ci4 11 lbl_ci
+  arm64_movn code 0 21 0
+  arm64_ret code
+  lbl_cb = bytes_len code
+  arm64_patch_b_cond code j_cb1 8 lbl_cb
+  arm64_patch_b_cond code j_cb2 8 lbl_cb
+  arm64_movn code 0 6 0
+  arm64_ret code
+  return 0
+end
+
+# Linux AArch64 RFD0017 TempArtifact capability workspace core (`rto[97..99]`).
+# Exact parity with `lib/compiler/native_temp_artifact_macos_arm64.S`:
+#   rto[97]: temp_artifact_new(parent_ptr, parent_len, out_ptr, out_cap) -> cap | -1 | -2 | -3
+#   rto[98]: temp_artifact_seal(cap, data_ptr, data_len) -> 0 | -1 | -3
+#   rto[99]: temp_artifact_dispose(cap, policy) -> policy | -1 | -3
+# Internal ABI: x0..x3 public args, x4 backend-private 32B cell, x5 op (0=new,1=seal,2=dispose).
+io __na_emit_linux_temp_artifact (na:__UNative)
+  code:bytes = na.code
+  rto:vec = na.rt_offs
+
+  # Separate public runtime entries select operation in x5
+  rto[97] = bytes_len code
+  arm64_movz code 5 0 0
+  j_e0 = bytes_len code; arm64_b code 0
+  rto[98] = bytes_len code
+  arm64_movz code 5 1 0
+  j_e1 = bytes_len code; arm64_b code 0
+  rto[99] = bytes_len code
+  arm64_movz code 5 2 0
+
+  ta_core = bytes_len code
+  arm64_patch_b code j_e0 ta_core
+  arm64_patch_b code j_e1 ta_core
+
+  # Prologue: save FP/LR + x19..x28, allocate 4096 + 704 = 4800 bytes stack frame
+  #   [sp+0..32]=saved x0..x3, [sp+40]=norm_parent_len, [sp+48]=write_chunk,
+  #   [sp+128..256]=struct stat (128B: st_dev@0, st_ino@8, st_mode@16),
+  #   [sp+288..304]=16B random bytes, [sp+352..384]=internal LR/close scratch,
+  #   [sp+392]="program\0" (8B), [sp+512..4608]=normalized parent path scratch (4096B)
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_add_imm code 29 31 0
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_stp_pre code 23 24 31 (-16)
+  arm64_stp_pre code 25 26 31 (-16)
+  arm64_stp_pre code 27 28 31 (-16)
+  arm64_sub_imm_lsl12 code 31 31 1
+  arm64_sub_imm code 31 31 704
+  arm64_str code 0 31 0
+  arm64_str code 1 31 8
+  arm64_str code 2 31 16
+  arm64_str code 3 31 24
+  arm64_mov_imm64 code 9 0x006d6172676f7270
+  arm64_str code 9 31 392
+  arm64_mov_reg code 19 4
+  arm64_mov_reg code 21 5
+  arm64_movz code 20 0 0
+  arm64_movz code 27 0 0
+
+  inv_j:vec = vec_new 64
+  fail_j:vec = vec_new 48
+  nfail_j:vec = vec_new 48
+
+  # Op dispatch validation before taking lock or touching filesystem
+  arm64_cmp_imm code 21 2
+  vec_push inv_j (bytes_len code); vec_push inv_j 8; vec_push inv_j 0; arm64_b_cond code 8 0
+  j_val_pol = bytes_len code; arm64_b_cond code 0 0
+  j_val_pay = bytes_len code; arm64_cbnz code 21 0
+
+  # Validate op=0 (new): parent_ptr > 0, 1 <= parent_len <= 4095, out_ptr > 0, out_cap <= 4096, no overflow, starts with '/'
+  arm64_cmp_imm code 0 0
+  vec_push inv_j (bytes_len code); vec_push inv_j 13; vec_push inv_j 0; arm64_b_cond code 13 0
+  arm64_cmp_imm code 1 0
+  vec_push inv_j (bytes_len code); vec_push inv_j 13; vec_push inv_j 0; arm64_b_cond code 13 0
+  arm64_cmp_imm code 1 4095
+  vec_push inv_j (bytes_len code); vec_push inv_j 8; vec_push inv_j 0; arm64_b_cond code 8 0
+  arm64_cmp_imm code 2 0
+  vec_push inv_j (bytes_len code); vec_push inv_j 13; vec_push inv_j 0; arm64_b_cond code 13 0
+  arm64_movz code 9 4096 0
+  arm64_cmp code 3 9
+  vec_push inv_j (bytes_len code); vec_push inv_j 8; vec_push inv_j 0; arm64_b_cond code 8 0
+  arm64_add code 9 0 1
+  arm64_cmp code 9 0
+  vec_push inv_j (bytes_len code); vec_push inv_j 11; vec_push inv_j 0; arm64_b_cond code 11 0
+  arm64_add code 9 2 3
+  arm64_cmp code 9 2
+  vec_push inv_j (bytes_len code); vec_push inv_j 11; vec_push inv_j 0; arm64_b_cond code 11 0
+  arm64_ldrb code 9 0 0
+  arm64_cmp_imm code 9 47
+  vec_push inv_j (bytes_len code); vec_push inv_j 1; vec_push inv_j 0; arm64_b_cond code 1 0
+  arm64_add_imm code 10 31 512
+  arm64_movz code 11 0 0
+  lp_pcopy = bytes_len code
+  arm64_cmp code 11 1
+  j_ptrim = bytes_len code; arm64_b_cond code 0 0
+  arm64_ldrb_reg code 9 0 11
+  vec_push inv_j (bytes_len code); vec_push inv_j (-1); vec_push inv_j 9; arm64_cbz code 9 0
+  arm64_strb_reg code 9 10 11
+  arm64_add_imm code 11 11 1
+  arm64_b code (lp_pcopy - (bytes_len code))
+  lp_ptrim = bytes_len code
+  arm64_patch_b_cond code j_ptrim 0 lp_ptrim
+  arm64_cmp_imm code 1 1
+  j_pready1 = bytes_len code; arm64_b_cond code 0 0
+  arm64_sub_imm code 11 1 1
+  arm64_ldrb_reg code 9 10 11
+  arm64_cmp_imm code 9 47
+  j_pready2 = bytes_len code; arm64_b_cond code 1 0
+  arm64_sub_imm code 1 1 1
+  arm64_b code (lp_ptrim - (bytes_len code))
+  pready = bytes_len code
+  arm64_patch_b_cond code j_pready1 0 pready
+  arm64_patch_b_cond code j_pready2 1 pready
+  arm64_movz code 9 0 0
+  arm64_strb_reg code 9 10 1
+  arm64_str code 1 31 40
+  # Required output cap: parent_len + 48 (or 47 if parent == "/")
+  arm64_add_imm code 9 1 48
+  arm64_sub_imm code 10 9 1
+  arm64_cmp_imm code 1 1
+  arm64_csel code 9 10 9 0
+  arm64_movz code 10 4096 0
+  arm64_cmp code 9 10
+  vec_push inv_j (bytes_len code); vec_push inv_j 8; vec_push inv_j 0; arm64_b_cond code 8 0
+  arm64_cmp code 3 9
+  vec_push inv_j (bytes_len code); vec_push inv_j 3; vec_push inv_j 0; arm64_b_cond code 3 0
+  j_proc0 = bytes_len code; arm64_b code 0
+
+  # Validate op=2 (dispose): policy in {0, 1}
+  arm64_patch_b_cond code j_val_pol 0 (bytes_len code)
+  arm64_cmp_imm code 1 1
+  vec_push inv_j (bytes_len code); vec_push inv_j 8; vec_push inv_j 0; arm64_b_cond code 8 0
+  j_proc2 = bytes_len code; arm64_b code 0
+
+  # Validate op=1 (seal): data_ptr >= 0, data_len >= 0; if data_len != 0 -> data_ptr != 0 & no overflow
+  arm64_patch_cbnz code j_val_pay 21 (bytes_len code)
+  arm64_cmp_imm code 1 0
+  vec_push inv_j (bytes_len code); vec_push inv_j 11; vec_push inv_j 0; arm64_b_cond code 11 0
+  arm64_cmp_imm code 2 0
+  vec_push inv_j (bytes_len code); vec_push inv_j 11; vec_push inv_j 0; arm64_b_cond code 11 0
+  j_proc1 = bytes_len code; arm64_cbz code 2 0
+  vec_push inv_j (bytes_len code); vec_push inv_j (-1); vec_push inv_j 1; arm64_cbz code 1 0
+  arm64_add code 9 1 2
+  arm64_cmp code 9 1
+  vec_push inv_j (bytes_len code); vec_push inv_j 11; vec_push inv_j 0; arm64_b_cond code 11 0
+
+  # Check/claim creator PID via SYS_getpid (nr 172)
+  lbl_proc = bytes_len code
+  arm64_patch_b code j_proc0 lbl_proc
+  arm64_patch_b code j_proc2 lbl_proc
+  arm64_patch_cbz code j_proc1 2 lbl_proc
+  arm64_movz code 8 172 0
+  arm64_svc0 code
+  arm64_mov_reg code 25 0
+  arm64_add_imm code 10 19 16
+  lp_claim = bytes_len code
+  arm64_ldaxr code 9 10
+  j_chk_pid = bytes_len code; arm64_cbnz code 9 0
+  j_clr_inv = bytes_len code; arm64_cbnz code 21 0
+  arm64_stlxr code 11 25 10
+  arm64_cbnz_w code 11 (lp_claim - (bytes_len code))
+  j_to_lock = bytes_len code; arm64_b code 0
+  arm64_patch_cbnz code j_chk_pid 9 (bytes_len code)
+  arm64_clrex code
+  arm64_cmp code 9 25
+  vec_push inv_j (bytes_len code); vec_push inv_j 1; vec_push inv_j 0; arm64_b_cond code 1 0
+
+  # Acquire cell spinlock at [x19+0]
+  lbl_lock = bytes_len code
+  arm64_patch_b code j_to_lock lbl_lock
+  arm64_ldaxr code 9 19
+  j_busy = bytes_len code; arm64_cbnz code 9 0
+  arm64_movz code 9 1 0
+  arm64_stlxr code 10 9 19
+  arm64_cbnz_w code 10 (lbl_lock - (bytes_len code))
+  arm64_movz code 27 1 0
+
+  # Lazily mmap 512 KiB arena (64 * 8192B records)
+  arm64_ldr code 23 19 8
+  j_have_arena = bytes_len code; arm64_cbnz code 23 0
+  vec_push inv_j (bytes_len code); vec_push inv_j (-2); vec_push inv_j 21; arm64_cbnz code 21 0
+  arm64_movz code 0 0 0
+  arm64_mov_imm64 code 1 0x80000
+  arm64_movz code 2 3 0
+  arm64_movz code 3 0x22 0
+  arm64_movn code 4 0 0
+  arm64_movz code 5 0 0
+  arm64_movz code 8 222 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push inv_j (bytes_len code); vec_push inv_j 2; vec_push inv_j 0; arm64_b_cond code 2 0
+  arm64_mov_reg code 23 0
+  arm64_str code 23 19 8
+  arm64_patch_cbnz code j_have_arena 23 (bytes_len code)
+
+  j_op_new = bytes_len code; arm64_cbz code 21 0
+
+  # Decode & verify capability token: 0x5441_0000_0000_0000 | (gen32 << 8) | (slot + 1)
+  arm64_ldr code 9 31 0
+  arm64_movz code 10 255 0
+  arm64_and code 24 9 10
+  arm64_sub_imm code 24 24 1
+  arm64_cmp_imm code 24 64
+  vec_push inv_j (bytes_len code); vec_push inv_j 2; vec_push inv_j 0; arm64_b_cond code 2 0
+  arm64_lsl_imm code 10 24 13
+  arm64_add code 20 23 10
+  arm64_ubfx code 10 9 8 32
+  vec_push inv_j (bytes_len code); vec_push inv_j (-1); vec_push inv_j 10; arm64_cbz code 10 0
+  arm64_ldr code 11 20 0
+  arm64_cmp code 10 11
+  vec_push inv_j (bytes_len code); vec_push inv_j 1; vec_push inv_j 0; arm64_b_cond code 1 0
+  arm64_movz code 11 0x5441 3
+  arm64_lsl_imm code 12 10 8
+  arm64_orr code 11 11 12
+  arm64_add_imm code 12 24 1
+  arm64_orr code 11 11 12
+  arm64_cmp code 11 9
+  vec_push inv_j (bytes_len code); vec_push inv_j 1; vec_push inv_j 0; arm64_b_cond code 1 0
+  arm64_ldr code 9 20 8
+  arm64_cmp_imm code 9 1
+  vec_push inv_j (bytes_len code); vec_push inv_j 3; vec_push inv_j 0; arm64_b_cond code 3 0
+  arm64_cmp_imm code 9 3
+  vec_push inv_j (bytes_len code); vec_push inv_j 8; vec_push inv_j 0; arm64_b_cond code 8 0
+  arm64_cmp_imm code 21 2
+  j_op_dispose = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 9 1
+  vec_push inv_j (bytes_len code); vec_push inv_j 1; vec_push inv_j 0; arm64_b_cond code 1 0
+  j_op_seal = bytes_len code; arm64_b code 0
+
+  # Lock spin & clear-exclusive invalid path
+  arm64_patch_cbnz code j_busy 9 (bytes_len code)
+  arm64_clrex code
+  arm64_nop code
+  arm64_b code (lbl_lock - (bytes_len code))
+  arm64_patch_cbnz code j_clr_inv 21 (bytes_len code)
+  arm64_clrex code
+  vec_push inv_j (bytes_len code); vec_push inv_j (-3); vec_push inv_j 0; arm64_b code 0
+
+  # --- OP 0: temp_artifact_new ---
+  arm64_patch_cbz code j_op_new 21 (bytes_len code)
+  arm64_movz code 24 0 0
+  lp_slot = bytes_len code
+  arm64_cmp_imm code 24 64
+  vec_push inv_j (bytes_len code); vec_push inv_j 0; vec_push inv_j 0; arm64_b_cond code 0 0
+  arm64_lsl_imm code 10 24 13
+  arm64_add code 20 23 10
+  arm64_ldr code 9 20 8
+  j_next1 = bytes_len code; arm64_cbnz code 9 0
+  arm64_ldr code 9 20 0
+  arm64_mov_imm64 code 10 0xFFFFFFFF
+  arm64_cmp code 9 10
+  j_next2 = bytes_len code; arm64_b_cond code 0 0
+  arm64_add_imm code 9 9 1
+  arm64_str code 9 20 0
+  arm64_movz code 9 4 0
+  arm64_str code 9 20 8
+  arm64_movn code 9 0 0
+  arm64_str code 9 20 16
+  arm64_str code 9 20 24
+  arm64_str code 9 20 32
+  arm64_movz code 9 0 0
+  arm64_str code 9 20 96
+  arm64_str code 9 20 104
+  arm64_ldr code 9 31 40
+  arm64_str code 9 20 88
+  # Copy normalized parent from [sp+512] -> [x20+512]
+  arm64_add_imm code 10 31 512
+  arm64_add_imm code 11 20 512
+  arm64_movz code 12 0 0
+  lp_sp = bytes_len code
+  arm64_ldrb_reg code 13 10 12
+  arm64_strb_reg code 13 11 12
+  arm64_add_imm code 12 12 1
+  arm64_cbnz code 13 (lp_sp - (bytes_len code))
+
+  # 1) openat(AT_FDCWD=-100, parent, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC=0x8c000, 0) [nr 56]
+  arm64_mov_imm64 code 0 (-100)
+  arm64_mov_reg code 1 11
+  arm64_mov_imm64 code 2 0x8c000
+  arm64_movz code 3 0 0
+  arm64_movz code 8 56 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 2; arm64_b_cond code 2 0
+  arm64_str code 0 20 16
+  # fstat(parent_fd, sp+128) [nr 80]: st_dev@0, st_ino@8
+  arm64_add_imm code 1 31 128
+  arm64_movz code 8 80 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 2; arm64_b_cond code 2 0
+  arm64_ldr code 9 31 128
+  arm64_ldr code 10 31 136
+  arm64_str code 9 20 40
+  arm64_str code 10 20 48
+  arm64_movz code 9 1 0
+  arm64_str code 9 20 96
+
+  # 2) Up to 32 collision retries: getrandom(16B) -> "ultra-<32hex>" -> mkdirat(parent_fd, name, 0700)
+  arm64_movz code 26 32 0
+  lp_newname = bytes_len code
+  arm64_movz code 25 0 0
+  lp_rnd = bytes_len code
+  arm64_cmp_imm code 25 16
+  j_rnd_ok = bytes_len code; arm64_b_cond code 10 0
+  arm64_add_imm code 0 31 288
+  arm64_add code 0 0 25
+  arm64_movz code 1 16 0
+  arm64_sub code 1 1 25
+  arm64_movz code 2 0 0
+  arm64_movz code 8 278 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4
+  arm64_b_cond code 0 (lp_rnd - (bytes_len code))
+  arm64_cmp_imm code 0 0
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 13; arm64_b_cond code 13 0
+  arm64_add code 25 25 0
+  arm64_b code (lp_rnd - (bytes_len code))
+  arm64_patch_b_cond code j_rnd_ok 10 (bytes_len code)
+
+  # Write "ultra-" (6 bytes) at [x20+128]
+  arm64_mov_imm64 code 9 0x00002d6172746c75
+  arm64_str code 9 20 128
+  arm64_add_imm code 10 20 134
+  arm64_add_imm code 11 31 288
+  arm64_movz code 12 0 0
+  lp_hex = bytes_len code
+  arm64_ldrb_reg code 9 11 12
+  # High nibble
+  arm64_lsr_imm code 14 9 4
+  arm64_add_imm code 15 14 48
+  arm64_add_imm code 13 14 87
+  arm64_cmp_imm code 14 10
+  arm64_csel code 14 15 13 3
+  arm64_strb code 14 10 0
+  # Low nibble
+  arm64_movz code 15 15 0
+  arm64_and code 14 9 15
+  arm64_add_imm code 15 14 48
+  arm64_add_imm code 13 14 87
+  arm64_cmp_imm code 14 10
+  arm64_csel code 14 15 13 3
+  arm64_strb code 14 10 1
+  arm64_add_imm code 10 10 2
+  arm64_add_imm code 12 12 1
+  arm64_cmp_imm code 12 16
+  arm64_b_cond code 1 (lp_hex - (bytes_len code))
+  arm64_movz code 9 0 0
+  arm64_strb code 9 10 0
+
+  # mkdirat(parent_fd, name, 448) [nr 34]
+  arm64_ldr code 0 20 16
+  arm64_add_imm code 1 20 128
+  arm64_movz code 2 448 0
+  arm64_movz code 8 34 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_dir_ok = bytes_len code; arm64_b_cond code 3 0
+  arm64_cmn_imm code 0 17
+  j_mkdir_fail = bytes_len code; arm64_b_cond code 1 0
+  arm64_sub_imm code 26 26 1
+  arm64_cbnz code 26 (lp_newname - (bytes_len code))
+  arm64_movn code 22 1 0
+  j_rb_eexist = bytes_len code; arm64_b code 0
+  arm64_patch_b_cond code j_mkdir_fail 1 (bytes_len code)
+  arm64_movz code 9 2 0
+  arm64_str code 9 20 96
+  vec_push nfail_j (bytes_len code); vec_push nfail_j (-1); arm64_b code 0
+
+  # 3) Verify created directory via newfstatat(parent_fd, name, sp+128, AT_SYMLINK_NOFOLLOW=0x100) [nr 79]
+  arm64_patch_b_cond code j_dir_ok 3 (bytes_len code)
+  arm64_movz code 9 2 0
+  arm64_str code 9 20 96
+  arm64_ldr code 0 20 16
+  arm64_add_imm code 1 20 128
+  arm64_add_imm code 2 31 128
+  arm64_movz code 3 0x100 0
+  arm64_movz code 8 79 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 2; arm64_b_cond code 2 0
+  arm64_ldr_w code 9 31 144
+  arm64_movz code 10 0xf000 0
+  arm64_and code 9 9 10
+  arm64_movz code 10 0x4000 0
+  arm64_cmp code 9 10
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 1; arm64_b_cond code 1 0
+  arm64_ldr code 9 31 128
+  arm64_ldr code 10 31 136
+  arm64_str code 9 20 56
+  arm64_str code 10 20 64
+  arm64_movz code 9 3 0
+  arm64_str code 9 20 96
+
+  # 4) openat(parent_fd, name, 0x8c000, 0) -> dir_fd; verify fstat matches (dir_dev, dir_ino); fchmod(dir_fd, 0700)
+  arm64_ldr code 0 20 16
+  arm64_add_imm code 1 20 128
+  arm64_mov_imm64 code 2 0x8c000
+  arm64_movz code 3 0 0
+  arm64_movz code 8 56 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 2; arm64_b_cond code 2 0
+  arm64_str code 0 20 24
+  arm64_add_imm code 1 31 128
+  arm64_movz code 8 80 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 2; arm64_b_cond code 2 0
+  arm64_ldr code 9 31 128
+  arm64_ldr code 10 31 136
+  arm64_ldr code 11 20 56
+  arm64_ldr code 12 20 64
+  arm64_cmp code 9 11
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 1; arm64_b_cond code 1 0
+  arm64_cmp code 10 12
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 1; arm64_b_cond code 1 0
+  arm64_movz code 9 4 0
+  arm64_str code 9 20 96
+  arm64_ldr code 0 20 24
+  arm64_movz code 1 448 0
+  arm64_movz code 8 52 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 2; arm64_b_cond code 2 0
+
+  # 5) openat(dir_fd, "program", O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC=0x880c1, 0600) -> writer_fd; fstat
+  arm64_ldr code 0 20 24
+  arm64_add_imm code 1 31 392
+  arm64_mov_imm64 code 2 0x880c1
+  arm64_movz code 3 384 0
+  arm64_movz code 8 56 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 2; arm64_b_cond code 2 0
+  arm64_str code 0 20 32
+  arm64_movz code 9 5 0
+  arm64_str code 9 20 96
+  arm64_ldr code 0 20 32
+  arm64_add_imm code 1 31 128
+  arm64_movz code 8 80 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push nfail_j (bytes_len code); vec_push nfail_j 2; arm64_b_cond code 2 0
+  arm64_ldr code 9 31 128
+  arm64_ldr code 10 31 136
+  arm64_str code 9 20 72
+  arm64_str code 10 20 80
+  arm64_movz code 9 6 0
+  arm64_str code 9 20 96
+
+  # 6) Write "<parent>/<name>/program\0" into caller out_ptr ([sp+16])
+  arm64_ldr code 10 31 16
+  arm64_add_imm code 11 20 512
+  arm64_ldr code 12 20 88
+  arm64_movz code 13 0 0
+  lp_op = bytes_len code
+  arm64_cmp code 13 12
+  j_osep = bytes_len code; arm64_b_cond code 0 0
+  arm64_ldrb_reg code 9 11 13
+  arm64_strb_reg code 9 10 13
+  arm64_add_imm code 13 13 1
+  arm64_b code (lp_op - (bytes_len code))
+  arm64_patch_b_cond code j_osep 0 (bytes_len code)
+  arm64_cmp_imm code 12 1
+  j_oname = bytes_len code; arm64_b_cond code 0 0
+  arm64_movz code 9 47 0
+  arm64_strb_reg code 9 10 13
+  arm64_add_imm code 13 13 1
+  arm64_patch_b_cond code j_oname 0 (bytes_len code)
+  arm64_add_imm code 11 20 128
+  arm64_movz code 12 0 0
+  lp_on = bytes_len code
+  arm64_ldrb_reg code 9 11 12
+  j_oprog = bytes_len code; arm64_cbz code 9 0
+  arm64_strb_reg code 9 10 13
+  arm64_add_imm code 12 12 1
+  arm64_add_imm code 13 13 1
+  arm64_b code (lp_on - (bytes_len code))
+  arm64_patch_cbz code j_oprog 9 (bytes_len code)
+  arm64_movz code 9 47 0
+  arm64_strb_reg code 9 10 13
+  arm64_add_imm code 13 13 1
+  arm64_add_imm code 11 31 392
+  arm64_movz code 12 0 0
+  lp_opg = bytes_len code
+  arm64_ldrb_reg code 9 11 12
+  arm64_strb_reg code 9 10 13
+  arm64_add_imm code 12 12 1
+  arm64_add_imm code 13 13 1
+  arm64_cbnz code 9 (lp_opg - (bytes_len code))
+
+  # Commit state = 1 (Open) and return capability token
+  arm64_movz code 9 1 0
+  arm64_str code 9 20 8
+  arm64_ldr code 9 20 0
+  arm64_movz code 0 0x5441 3
+  arm64_lsl_imm code 10 9 8
+  arm64_orr code 0 0 10
+  arm64_add_imm code 9 24 1
+  arm64_orr code 0 0 9
+  j_new_ret = bytes_len code; arm64_b code 0
+
+  # Next slot
+  lbl_next = bytes_len code
+  arm64_patch_cbnz code j_next1 9 lbl_next
+  arm64_patch_b_cond code j_next2 0 lbl_next
+  arm64_add_imm code 24 24 1
+  arm64_b code (lp_slot - (bytes_len code))
+
+  # Rollback on new failure
+  lbl_nfail = bytes_len code
+  for i in 0..((vec_len nfail_j) / 2)
+    nc = nfail_j[i * 2 + 1]
+    if nc == (-1); arm64_patch_b code nfail_j[i * 2] lbl_nfail
+    else; arm64_patch_b_cond code nfail_j[i * 2] nc lbl_nfail; end
+  end
+  arm64_movn code 22 0 0
+  lbl_rb = bytes_len code
+  arm64_patch_b code j_rb_eexist lbl_rb
+  bl_rm0 = bytes_len code; arm64_bl code 0
+  j_rb_unc = bytes_len code; arm64_cbnz code 0 0
+  bl_cl0 = bytes_len code; arm64_bl code 0
+  j_rb_unc2 = bytes_len code; arm64_cbnz code 0 0
+  arm64_movz code 9 0 0
+  arm64_str code 9 20 8
+  arm64_mov_reg code 0 22
+  j_rb_ret = bytes_len code; arm64_b code 0
+  arm64_patch_cbnz code j_rb_unc 0 (bytes_len code)
+  bl_cl1 = bytes_len code; arm64_bl code 0
+  arm64_patch_cbnz code j_rb_unc2 0 (bytes_len code)
+  arm64_movz code 9 0 0
+  arm64_str code 9 20 8
+  arm64_movn code 0 2 0
+  j_rb_ret2 = bytes_len code; arm64_b code 0
+
+  # --- OP 1: temp_artifact_seal ---
+  arm64_patch_b code j_op_seal (bytes_len code)
+  bl_ver0 = bytes_len code; arm64_bl code 0
+  vec_push fail_j (bytes_len code); vec_push fail_j (-2); vec_push fail_j 0; arm64_cbnz code 0 0
+  arm64_ldr code 25 20 32
+  arm64_cmp_imm code 25 0
+  vec_push fail_j (bytes_len code); vec_push fail_j 11; vec_push fail_j 0; arm64_b_cond code 11 0
+  arm64_ldr code 22 31 8
+  arm64_ldr code 26 31 16
+  lp_sw = bytes_len code
+  j_schmod = bytes_len code; arm64_cbz code 26 0
+  arm64_mov_reg code 0 25
+  arm64_mov_reg code 1 22
+  arm64_mov_imm64 code 2 0x100000
+  arm64_cmp code 26 2
+  arm64_csel code 2 26 2 3
+  arm64_str code 2 31 48
+  arm64_movz code 8 64 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_sw_prog = bytes_len code; arm64_b_cond code 3 0
+  arm64_cmn_imm code 0 4
+  arm64_b_cond code 0 (lp_sw - (bytes_len code))
+  vec_push fail_j (bytes_len code); vec_push fail_j (-3); vec_push fail_j 0; arm64_b code 0
+  arm64_patch_b_cond code j_sw_prog 3 (bytes_len code)
+  vec_push fail_j (bytes_len code); vec_push fail_j (-1); vec_push fail_j 0; arm64_cbz code 0 0
+  arm64_ldr code 9 31 48
+  arm64_cmp code 0 9
+  vec_push fail_j (bytes_len code); vec_push fail_j 8; vec_push fail_j 0; arm64_b_cond code 8 0
+  arm64_add code 22 22 0
+  arm64_sub code 26 26 0
+  arm64_b code (lp_sw - (bytes_len code))
+
+  # fchmod(writer_fd, 0700) [nr 52] + post-fchmod fstat [nr 80] + verify_namespace + close(writer_fd) [nr 57]
+  arm64_patch_cbz code j_schmod 26 (bytes_len code)
+  arm64_mov_reg code 0 25
+  arm64_movz code 1 448 0
+  arm64_movz code 8 52 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push fail_j (bytes_len code); vec_push fail_j 2; vec_push fail_j 0; arm64_b_cond code 2 0
+  arm64_mov_reg code 0 25
+  arm64_add_imm code 1 31 128
+  arm64_movz code 8 80 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push fail_j (bytes_len code); vec_push fail_j 2; vec_push fail_j 0; arm64_b_cond code 2 0
+  arm64_ldr code 9 31 128
+  arm64_ldr code 10 31 136
+  arm64_ldr code 11 20 72
+  arm64_ldr code 12 20 80
+  arm64_cmp code 9 11
+  vec_push fail_j (bytes_len code); vec_push fail_j 1; vec_push fail_j 0; arm64_b_cond code 1 0
+  arm64_cmp code 10 12
+  vec_push fail_j (bytes_len code); vec_push fail_j 1; vec_push fail_j 0; arm64_b_cond code 1 0
+  bl_ver1 = bytes_len code; arm64_bl code 0
+  vec_push fail_j (bytes_len code); vec_push fail_j (-2); vec_push fail_j 0; arm64_cbnz code 0 0
+  # Clear writer_fd authority BEFORE single close
+  arm64_movn code 9 0 0
+  arm64_str code 9 20 32
+  arm64_mov_reg code 0 25
+  arm64_movz code 8 57 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_scl_unc = bytes_len code; arm64_b_cond code 2 0
+  arm64_movz code 9 2 0
+  arm64_str code 9 20 8
+  arm64_movz code 0 0 0
+  j_seal_ret = bytes_len code; arm64_b code 0
+
+  arm64_patch_b_cond code j_scl_unc 2 (bytes_len code)
+  arm64_movz code 9 1 0
+  arm64_str code 9 20 104
+  lbl_failed = bytes_len code
+  for i in 0..((vec_len fail_j) / 3)
+    foff = fail_j[i * 3]
+    fkind = fail_j[i * 3 + 1]
+    freg = fail_j[i * 3 + 2]
+    if fkind == (-1); arm64_patch_cbz code foff freg lbl_failed
+    elif fkind == (-2); arm64_patch_cbnz code foff freg lbl_failed
+    elif fkind == (-3); arm64_patch_b code foff lbl_failed
+    else; arm64_patch_b_cond code foff fkind lbl_failed; end
+  end
+  arm64_movz code 9 3 0
+  arm64_str code 9 20 8
+  arm64_movn code 0 2 0
+  j_fail_ret = bytes_len code; arm64_b code 0
+
+  # --- OP 2: temp_artifact_dispose ---
+  arm64_patch_b_cond code j_op_dispose 0 (bytes_len code)
+  arm64_movz code 9 0 0
+  arm64_str code 9 20 8
+  arm64_ldr code 9 31 8
+  arm64_mov_reg code 22 9
+  arm64_ldr code 10 20 104
+  j_dp_ok = bytes_len code; arm64_cbz code 10 0
+  arm64_movn code 22 2 0
+  arm64_patch_cbz code j_dp_ok 10 (bytes_len code)
+  j_dp_cl = bytes_len code; arm64_cbnz code 9 0
+  bl_rm1 = bytes_len code; arm64_bl code 0
+  j_dp_rmok = bytes_len code; arm64_cbz code 0 0
+  arm64_movn code 22 2 0
+  lbl_dp_cl = bytes_len code
+  arm64_patch_cbnz code j_dp_cl 9 lbl_dp_cl
+  arm64_patch_cbz code j_dp_rmok 0 lbl_dp_cl
+  bl_cl2 = bytes_len code; arm64_bl code 0
+  j_dp_clok = bytes_len code; arm64_cbz code 0 0
+  arm64_movn code 22 2 0
+  arm64_patch_cbz code j_dp_clok 0 (bytes_len code)
+  arm64_mov_reg code 0 22
+  j_disp_ret = bytes_len code; arm64_b code 0
+
+  # --- Internal helper: verify_namespace ---
+  lbl_ver = bytes_len code
+  arm64_patch_bl code bl_ver0 lbl_ver
+  arm64_patch_bl code bl_ver1 lbl_ver
+  arm64_str code 30 31 352
+  vbad_j:vec = vec_new 32
+  # 1) newfstatat(AT_FDCWD=-100, parent, sp+128, AT_SYMLINK_NOFOLLOW=0x100) [nr 79]
+  arm64_mov_imm64 code 0 (-100)
+  arm64_add_imm code 1 20 512
+  arm64_add_imm code 2 31 128
+  arm64_movz code 3 0x100 0
+  arm64_movz code 8 79 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 2; arm64_b_cond code 2 0
+  arm64_ldr_w code 9 31 144
+  arm64_movz code 10 0xf000 0
+  arm64_and code 9 9 10
+  arm64_movz code 10 0x4000 0
+  arm64_cmp code 9 10
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  arm64_ldr code 9 31 128
+  arm64_ldr code 10 31 136
+  arm64_ldr code 11 20 40
+  arm64_ldr code 12 20 48
+  arm64_cmp code 9 11
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  arm64_cmp code 10 12
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  # 2) newfstatat(parent_fd, name, sp+128, 0x100)
+  arm64_ldr code 0 20 16
+  arm64_add_imm code 1 20 128
+  arm64_add_imm code 2 31 128
+  arm64_movz code 3 0x100 0
+  arm64_movz code 8 79 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 2; arm64_b_cond code 2 0
+  arm64_ldr_w code 9 31 144
+  arm64_movz code 10 0xf000 0
+  arm64_and code 9 9 10
+  arm64_movz code 10 0x4000 0
+  arm64_cmp code 9 10
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  arm64_ldr code 9 31 128
+  arm64_ldr code 10 31 136
+  arm64_ldr code 11 20 56
+  arm64_ldr code 12 20 64
+  arm64_cmp code 9 11
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  arm64_cmp code 10 12
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  # 3) If stage == 6: newfstatat(dir_fd, "program", sp+128, 0x100)
+  arm64_ldr code 9 20 96
+  arm64_cmp_imm code 9 6
+  j_vgood = bytes_len code; arm64_b_cond code 1 0
+  arm64_ldr code 0 20 24
+  arm64_add_imm code 1 31 392
+  arm64_add_imm code 2 31 128
+  arm64_movz code 3 0x100 0
+  arm64_movz code 8 79 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 2; arm64_b_cond code 2 0
+  arm64_ldr_w code 9 31 144
+  arm64_movz code 10 0xf000 0
+  arm64_and code 9 9 10
+  arm64_movz code 10 0x8000 0
+  arm64_cmp code 9 10
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  arm64_ldr code 9 31 128
+  arm64_ldr code 10 31 136
+  arm64_ldr code 11 20 72
+  arm64_ldr code 12 20 80
+  arm64_cmp code 9 11
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  arm64_cmp code 10 12
+  vec_push vbad_j (bytes_len code); vec_push vbad_j 1; arm64_b_cond code 1 0
+  arm64_patch_b_cond code j_vgood 1 (bytes_len code)
+  arm64_movz code 0 0 0
+  arm64_ldr code 30 31 352
+  arm64_ret code
+  lbl_vbad = bytes_len code
+  for i in 0..((vec_len vbad_j) / 2)
+    arm64_patch_b_cond code vbad_j[i * 2] vbad_j[i * 2 + 1] lbl_vbad
+  end
+  arm64_movn code 0 2 0
+  arm64_ldr code 30 31 352
+  arm64_ret code
+
+  # --- Internal helper: remove_owned ---
+  lbl_rm = bytes_len code
+  arm64_patch_bl code bl_rm0 lbl_rm
+  arm64_patch_bl code bl_rm1 lbl_rm
+  arm64_str code 30 31 360
+  arm64_ldr code 9 20 96
+  arm64_cmp_imm code 9 1
+  j_rm_good = bytes_len code; arm64_b_cond code 9 0
+  arm64_cmp_imm code 9 2
+  j_rm_bad1 = bytes_len code; arm64_b_cond code 0 0
+  arm64_cmp_imm code 9 5
+  j_rm_bad2 = bytes_len code; arm64_b_cond code 0 0
+  arm64_bl code (lbl_ver - (bytes_len code))
+  j_rm_bad3 = bytes_len code; arm64_cbnz code 0 0
+  arm64_ldr code 9 20 96
+  arm64_cmp_imm code 9 6
+  j_rm_dir = bytes_len code; arm64_b_cond code 1 0
+  # unlinkat(dir_fd, "program", 0) [nr 35]
+  arm64_ldr code 0 20 24
+  arm64_add_imm code 1 31 392
+  arm64_movz code 2 0 0
+  arm64_movz code 8 35 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_rm_bad4 = bytes_len code; arm64_b_cond code 2 0
+  arm64_movz code 9 4 0
+  arm64_str code 9 20 96
+  arm64_patch_b_cond code j_rm_dir 1 (bytes_len code)
+  # unlinkat(parent_fd, name, AT_REMOVEDIR=0x200) [nr 35]
+  arm64_ldr code 0 20 16
+  arm64_add_imm code 1 20 128
+  arm64_movz code 2 0x200 0
+  arm64_movz code 8 35 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_rm_bad5 = bytes_len code; arm64_b_cond code 2 0
+  arm64_patch_b_cond code j_rm_good 9 (bytes_len code)
+  arm64_movz code 0 0 0
+  arm64_ldr code 30 31 360
+  arm64_ret code
+  lbl_rm_bad = bytes_len code
+  arm64_patch_b_cond code j_rm_bad1 0 lbl_rm_bad
+  arm64_patch_b_cond code j_rm_bad2 0 lbl_rm_bad
+  arm64_patch_cbnz code j_rm_bad3 0 lbl_rm_bad
+  arm64_patch_b_cond code j_rm_bad4 2 lbl_rm_bad
+  arm64_patch_b_cond code j_rm_bad5 2 lbl_rm_bad
+  arm64_movn code 0 2 0
+  arm64_ldr code 30 31 360
+  arm64_ret code
+
+  # --- Internal helper: close_all ---
+  lbl_cl = bytes_len code
+  arm64_patch_bl code bl_cl0 lbl_cl
+  arm64_patch_bl code bl_cl1 lbl_cl
+  arm64_patch_bl code bl_cl2 lbl_cl
+  arm64_str code 30 31 368
+  arm64_movz code 9 0 0
+  arm64_str code 9 31 376
+  arm64_movz code 9 32 0
+  arm64_str code 9 31 384
+  lp_cl = bytes_len code
+  arm64_ldr code 9 31 384
+  arm64_ldr_reg code 0 20 9
+  arm64_movn code 10 0 0
+  arm64_str_reg code 10 20 9
+  arm64_cmp_imm code 0 0
+  j_cl_nxt1 = bytes_len code; arm64_b_cond code 11 0
+  arm64_movz code 8 57 0
+  arm64_svc0 code
+  arm64_cmn_imm code 0 4095
+  j_cl_nxt2 = bytes_len code; arm64_b_cond code 3 0
+  arm64_movn code 9 2 0
+  arm64_str code 9 31 376
+  lbl_cl_nxt = bytes_len code
+  arm64_patch_b_cond code j_cl_nxt1 11 lbl_cl_nxt
+  arm64_patch_b_cond code j_cl_nxt2 3 lbl_cl_nxt
+  arm64_ldr code 9 31 384
+  arm64_sub_imm code 9 9 8
+  arm64_str code 9 31 384
+  arm64_cmp_imm code 9 16
+  arm64_b_cond code 10 (lp_cl - (bytes_len code))
+  arm64_ldr code 0 31 376
+  arm64_ldr code 30 31 368
+  arm64_ret code
+
+  # --- Invalid & Return epilogue ---
+  lbl_inv = bytes_len code
+  for i in 0..((vec_len inv_j) / 3)
+    ioff = inv_j[i * 3]
+    ikind = inv_j[i * 3 + 1]
+    ireg = inv_j[i * 3 + 2]
+    if ikind == (-1); arm64_patch_cbz code ioff ireg lbl_inv
+    elif ikind == (-2); arm64_patch_cbnz code ioff ireg lbl_inv
+    elif ikind == (-3); arm64_patch_b code ioff lbl_inv
+    else; arm64_patch_b_cond code ioff ikind lbl_inv; end
+  end
+  arm64_movn code 0 0 0
+
+  lbl_ret = bytes_len code
+  arm64_patch_b code j_new_ret lbl_ret
+  arm64_patch_b code j_rb_ret lbl_ret
+  arm64_patch_b code j_rb_ret2 lbl_ret
+  arm64_patch_b code j_seal_ret lbl_ret
+  arm64_patch_b code j_fail_ret lbl_ret
+  arm64_patch_b code j_disp_ret lbl_ret
+  j_no_ul = bytes_len code; arm64_cbz code 27 0
+  arm64_movz code 9 0 0
+  arm64_stlr code 9 19
+  arm64_patch_cbz code j_no_ul 27 (bytes_len code)
+  arm64_add_imm_lsl12 code 31 31 1
+  arm64_add_imm code 31 31 704
+  arm64_ldp_post code 27 28 31 16
+  arm64_ldp_post code 25 26 31 16
+  arm64_ldp_post code 23 24 31 16
+  arm64_ldp_post code 21 22 31 16
+  arm64_ldp_post code 19 20 31 16
+  arm64_ldp_post code 29 30 31 16
   arm64_ret code
   return 0
 end
@@ -7210,22 +8447,14 @@ io __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   if bid == 109; __na_emit_bl na (-91); return 1; end
   if bid == 112; __na_emit_bl na (-95); return 1; end
   if bid >= 114 && bid <= 116
-    if na.target_os == 0
-      arm64_mov_imm64 code 4 na.temp_artifact_cell_off
-      arm64_add code 4 28 4
-      __na_emit_bl na (17 - bid)
-    else
-      arm64_mov_imm64 code 0 -4
-    end
+    arm64_mov_imm64 code 4 na.temp_artifact_cell_off
+    arm64_add code 4 28 4
+    __na_emit_bl na (17 - bid)
     return 1
   end
   if bid == 113
-    if na.target_os == 0
-      arm64_ldr code 3 28 40
-      __na_emit_bl na (-96)
-    else
-      arm64_mov_imm64 code 0 -95
-    end
+    arm64_ldr code 3 28 40
+    __na_emit_bl na (-96)
     return 1
   end
   if bid == 117; __na_emit_bl na (-100); return 1; end
@@ -10374,6 +11603,9 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
     arm64_movz code 5 2 0
     arm64_b code 4
     emit_macos_arm64_temp_artifact code
+  else
+    __na_emit_linux_execv na
+    __na_emit_linux_temp_artifact na
   end
   __na_emit_runtime_ext na
   __na_emit_runtime_tcp_sock na
