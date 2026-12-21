@@ -84,7 +84,9 @@ def main():
         frontend, proof = run(Path("fixtures/test_test_frontend.py"), "test-frontend-" + stage,
                               ["--compiler", loader_proof["artifacts"][role]["path"], "--compiler-stage", stage,
                                "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
-        assert frontend["compiler_stage"] == stage and not frontend["native_test_execution_claimed"]
+        assert frontend["compiler_stage"] == stage and not frontend["native_cli_test_execution_claimed"]
+        assert len(frontend["isolated_native_private_body_executions"]) == 8
+        assert all(item["status"] == item["expected_status"] for item in frontend["isolated_native_private_body_executions"])
         assert proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
     for stage, candidate in candidates.items():
         for script, label in (("test_source_preservation.py", "sources"),

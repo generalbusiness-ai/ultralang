@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native test argument/catalog proof; NOT a native test execution/reporter proof."""
+"""Catalog proof plus isolated native private-call controls; NOT a CLI test runner."""
 import argparse
 import base64
 import json
@@ -35,7 +35,7 @@ def main():
     reference = Path(args.rust_reference).resolve(strict=True)
     assert sha256(reference) == RUST_SHA256, "pin the separately built reference oracle"
     compiler = None
-    stage = "historical-S0"
+    stage = "seed-built-producer-S1"
     if args.compiler:
         source = Path(args.compiler).resolve(strict=True)
         compiler = h.output / "compiler-input"
@@ -43,8 +43,15 @@ def main():
         compiler.chmod(0o755)
         stage = args.compiler_stage
         h.record_artifact("compiler", compiler, stage, source)
+    else:
+        # The isolated body builder consumes writer112. Historical S0 must build
+        # only the producer graph before this literal consumer is parsed.
+        compiler = h.build_producer_bridge()
     probe = h.build(Path(__file__).with_name("test_frontend_probe.ultra"), h.output / "frontend-probe", "build-test-frontend-probe", compiler)
     h.record_artifact("frontend_probe", probe, "built-by-" + stage)
+    body_builder = h.build(Path(__file__).with_name("private_test_body_probe.ultra"), h.output / "private-body-builder", "build-private-body-builder", compiler)
+    h.record_artifact("private_body_builder", body_builder, "built-by-" + stage)
+    body_executions = []
     observations = []
     roots = str(repo / "lib")
 
@@ -210,6 +217,91 @@ def main():
     assert rust([duplicate, "--filter=no-match"], "duplicates-before-filter").returncode == 1
     observations.append({"case": "duplicates-before-filter", "kind": "catalog-error", "status": 1})
 
+    # Test names are labels in a separate namespace from private fn/io symbols.
+    # Duplicate detection must see ORIGINAL names even when filtering selects none.
+    private_dup_source = "io _same ()\n  return 1\nend\ntest _same\n  value = _same\n  assert_eq value 1\nend\n"
+    put("private-duplicates/main.ultra", private_dup_source)
+    put("private-duplicates/z.ultra", private_dup_source)
+    private_dir = str(h.output / "private-duplicates")
+    for suffix, flags in (("all", []), ("filter-none", ["--filter=no-match"])):
+        name = "duplicate-original-private-test-names-" + suffix
+        data = native("catalog", [private_dir, *flags], name, 1)
+        assert data["catalogs"][0]["cases"] == [] and data["catalogs"][0]["error"] == "duplicate test `_same`", data
+        oracle = rust([private_dir, *flags], name)
+        assert oracle.returncode == 1 and b"duplicate `test` definition `_same`" in oracle.stderr, oracle
+        observations.append({"case": name, "kind": "original-name-duplicate-error", "status": 1})
+
+    put("private-whitespace-duplicates/main.ultra", private_dup_source.replace("\ntest _same", "\n  test _same"))
+    put("private-whitespace-duplicates/z.ultra", private_dup_source.replace("\ntest _same", "\n\ttest\t_same"))
+    whitespace_dir = str(h.output / "private-whitespace-duplicates")
+    for suffix, flags in (("all", []), ("filter-none", ["--filter=no-match"])):
+        name = "duplicate-private-test-names-whitespace-" + suffix
+        data = native("catalog", [whitespace_dir, *flags], name, 1)
+        assert data["catalogs"][0]["cases"] == [] and data["catalogs"][0]["error"] == "duplicate test `_same`", data
+        oracle = rust([whitespace_dir, *flags], name)
+        assert oracle.returncode == 1 and b"duplicate `test` definition `_same`" in oracle.stderr, oracle
+        observations.append({"case": name, "kind": "original-name-duplicate-error", "status": 1})
+
+    def private_body(name, source_path, marker, expected_status=0):
+        # These quiet, stateless fixtures have exactly ONE test, enforced by the
+        # builder. Use the existing native test emitter and fresh processes;
+        # observe actual exit + helper marker, NEVER parse PASS as a protocol.
+        executable = h.output / (name + "-native-test")
+        emitted = h.run([body_builder, source_path, executable], name + "-emit", cwd=h.output, library_path=roots)
+        assert emitted.returncode == 0 and emitted.stderr == b"", emitted
+        inventory = json.loads(emitted.stdout)["units"]
+        assert inventory and len({u["path"] for u in inventory}) == len(inventory), inventory
+        assert all(Path(u["path"]).is_file() and u["role"] in (0, 1) for u in inventory), inventory
+        h.record_artifact(name + "_native_body", executable, "emitted-by-private-body-builder-built-by-" + stage)
+        result = h.run([executable], name + "-execute", cwd=h.output, deny_temp_writes=True)
+        assert result.returncode == expected_status and result.stdout.count(marker) == 1, result
+        if expected_status == 0:
+            assert result.stderr == b"", result
+        else:
+            assert b"assert_eq failed" in result.stderr, result
+        assert executable.stat().st_mode & 0o777 == 0o755
+        body_executions.append({"case": name, "executable_sha256": sha256(executable), "status": result.returncode,
+                                "expected_status": expected_status,
+                                "builder_sha256": sha256(body_builder), "loaded_units": inventory,
+                                "source_sha256": {u["path"]: sha256(u["path"]) for u in inventory}})
+        observations.append({"case": name, "kind": "isolated-native-private-call", "status": result.returncode,
+                             "expected_status": expected_status,
+                             "native_cli_test_execution_claimed": False})
+
+    local_private = put("private-local.ultra", "io _helper ()\n  io_write 1 \"PRIVATE_LOCAL_CALLED\\n\"\n  return 37\nend\ntest _helper\n  value = _helper\n  assert_eq value 37\nend\n")
+    data = selection("original-private-label", [local_private], ["_helper"])
+    assert data["catalogs"][0]["cases"][0]["name"] == "_helper", data
+    selection("original-private-filter", [local_private, "--filter=_helper"], ["_helper"])
+    selection("mangled-private-filter-is-not-label", [local_private, "--filter=__m1__helper"], [])
+    private_body("private-local-io-call", local_private, b"PRIVATE_LOCAL_CALLED\n")
+    bad_assert = put("private-local-failing.ultra", Path(local_private).read_text().replace("assert_eq value 37", "assert_eq value 38"))
+    private_body("private-call-assertion-failure-calibration", bad_assert, b"PRIVATE_LOCAL_CALLED\n", expected_status=1)
+    indented = put("private-indented.ultra", Path(local_private).read_text().replace("\ntest _helper", "\n\ttest\t_helper # original label"))
+    selection("private-test-header-whitespace-comment", [indented, "--filter=_helper"], ["_helper"])
+    private_body("private-indented-io-call", indented, b"PRIVATE_LOCAL_CALLED\n")
+
+    put("private-cross/dep.ultra", "export api\nio _helper ()\n  io_write 1 \"PRIVATE_DEP_CALLED\\n\"\n  return 73\nend\nio api ()\n  value = _helper\n  return value\nend\n")
+    cross_private = put("private-cross/root.ultra", "use ./dep as dep\nio _helper ()\n  return 11\nend\ntest _helper\n  own = _helper\n  value = dep.api\n  assert_eq own 11\n  assert_eq value 73\nend\n")
+    selection("dependency-private-function-root-test-name", [cross_private, "--filter=_helper"], ["_helper"])
+    selection("cross-module-mangled-filter-is-not-label", [cross_private, "--filter=__m2__helper"], [])
+    private_body("private-dependency-io-call", cross_private, b"PRIVATE_DEP_CALLED\n")
+
+    private_fn = put("private-fn.ultra", "fn _identity (n:i64) -> i64\n  n\ntest _identity\n  value = _identity 36\n  assert_eq value 36\n  io_write 1 \"PRIVATE_FN_CALLED\\n\"\nend\n")
+    selection("private-pure-function-test-name", [private_fn], ["_identity"])
+    private_body("private-pure-function-call", private_fn, b"PRIVATE_FN_CALLED\n")
+
+    hidden_public_name = put("private-export.ultra", "export api\nio helper ()\n  io_write 1 \"PRIVATE_EXPORT_CALLED\\n\"\n  return 89\nend\nio api ()\n  return 0\nend\ntest helper\n  value = helper\n  assert_eq value 89\nend\n")
+    selection("non-exported-function-test-label", [hidden_public_name], ["helper"])
+    private_body("private-non-exported-call", hidden_public_name, b"PRIVATE_EXPORT_CALLED\n")
+
+    literal_prefix = put("private-literal-prefix.ultra", "io _helper ()\n  io_write 1 \"PRIVATE_LITERAL_CALLED\\n\"\n  return 91\nend\ntest __m1__helper\n  value = _helper\n  assert_eq value 91\nend\n")
+    selection("literal-mangle-like-test-name-not-demangled", [literal_prefix, "--filter=__m1__helper"], ["__m1__helper"])
+    private_body("private-literal-prefix-call", literal_prefix, b"PRIVATE_LITERAL_CALLED\n")
+
+    keyword = put("private-keyword.ultra", "export api\nio test (arg:i64)\n  io_write 1 \"PRIVATE_KEYWORD_CALLED\\n\"\n  return arg\nend\nio api ()\n  value = test 97\n  return value\nend\ntest keyword_label\n  value = api\n  assert_eq value 97\nend\n")
+    selection("test-keyword-not-private-function-reference", [keyword], ["keyword_label"])
+    private_body("private-keyword-function-call", keyword, b"PRIVATE_KEYWORD_CALLED\n")
+
     # Regression: the existing compiler removes fiber lines before capturing
     # fn_hdr_line. Unique mapping ALONE can silently demote a root test into a
     # dependency span. Reject actual replacement, not names/paths/identifiers.
@@ -267,7 +359,8 @@ def main():
     observations.append({"case": "nested-stat-error", "kind": "fail-closed-not-filesystem-parity", "status": 1})
     assert h.source_digest() == h.provenance["sources_sha256"], "sources changed during proof"
     result = {"passed": True, "compiler_stage": stage, "cases": observations,
-              "native_test_execution_claimed": False, "native_reporter_protocol_claimed": False,
+              "native_cli_test_execution_claimed": False, "native_reporter_protocol_claimed": False,
+              "isolated_native_private_body_executions": body_executions,
               "model_checking_parity_claimed": False, "arbitrary_filesystem_parity_claimed": False,
               "production_cutover_allowed": False}
     (h.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")

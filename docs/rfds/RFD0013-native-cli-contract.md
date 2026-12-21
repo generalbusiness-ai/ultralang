@@ -403,7 +403,14 @@ an IR/backend change or second language parser. Every test header, including a
 dependency test, must map to exactly one actual unit; gaps/overlaps fail closed
 and clear partial selections. Only Target-role tests enter the catalog. Duplicate
 target test names fail before filtering; dependency test names do not shadow root
-names. The compiler's existing fiber source replacement removes lines before
+names. Test declaration labels are a separate namespace from private `io`/`fn`
+references: the loader preserves test headers verbatim, while still rewriting
+private calls in their bodies. A test named `_helper` is not renamed merely
+because a private function has the same spelling. Duplicate detection, literal
+filters and labels use those original names; no guessed `__mN_` prefix removal
+is used (a user may legitimately choose a mangle-looking test name).
+
+The compiler's existing fiber source replacement removes lines before
 capturing these headers: unique interval membership alone can therefore map a
 root test to a dependency and silently omit it. Catalogs preflight the existing
 fiber lowering pass and reject actual source replacement until an original-source
@@ -425,8 +432,15 @@ full parser/checker diagnostics or validate all unsupported language forms.
 source-built final compiler S2 and S3 with a separately pinned Rust observation
 oracle. Rust's human PASS text is observed only in that validation harness for
 quiet fixtures, **never parsed by native code as a reporter protocol**. Native
-selection metadata is not relabeled as native test execution evidence. Existing
-native test emitters that print PASS/summary are not reused as structured IPC.
+selection metadata is not relabeled as native test execution evidence. Separate
+`private_test_body_probe.ultra` controls compile fixtures with exactly one test
+through the existing native test emitter, exclusively create their executables,
+and execute them in fresh processes. Actual exit status and helper-specific
+markers verify private IO/pure-function binding; a deliberately failing assertion
+calibrates native failure status1. These are narrowly named native body-call
+regressions, not a NativeCLI test command. Per-build unit inventories
+and generated artifact hashes are retained. Existing native test emitters that
+print PASS/summary are not reused as structured IPC.
 
 ### Compatibility decisions required before production cutover
 
