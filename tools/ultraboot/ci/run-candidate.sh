@@ -122,7 +122,10 @@ case "$HOST" in
 esac
 read_control
 COMPILER=$OUT/bootstrap/stages/S3
-[ -f "$COMPILER" ] && [ -x "$COMPILER" ] && [ ! -L "$COMPILER" ] || fail 'native proof did not retain an actual S3'
+COMPILER_S2=$OUT/bootstrap/stages/S2
+for image in "$COMPILER_S2" "$COMPILER"; do
+  [ -f "$image" ] && [ -x "$image" ] && [ ! -L "$image" ] || fail 'native proof did not retain an actual S2/S3'
+done
 SUPPLEMENT=$OUT/current-s3
 /bin/mkdir -m 700 "$SUPPLEMENT" "$OUT/private-tmp"
 DRIVER=$SUPPLEMENT/ultraboot
@@ -131,8 +134,8 @@ DRIVER=$SUPPLEMENT/ultraboot
 # bootstrap report. Do not rewrite the bootstrap boundary status or inventories.
 case "$HOST" in
   macos-arm64)
-    printf '(version 1)\n(allow default)\n(deny network*)\n(deny file-write* (subpath "%s"))\n(deny process-exec)\n(allow process-exec (literal "/bin/sh") (literal "/bin/bash") (literal "/bin/mkdir") (subpath "%s") (literal "%s") (regex #"^(/private)?/tmp/ultrac_(test|run)_[0-9]+$"))\n' \
-      "$ROOT" "$SUPPLEMENT" "$COMPILER" > "$OUT/supplemental.sb"
+    printf '(version 1)\n(allow default)\n(deny network*)\n(deny file-write* (subpath "%s"))\n(deny process-exec)\n(allow process-exec (literal "/bin/sh") (literal "/bin/bash") (literal "/bin/mkdir") (subpath "%s") (literal "%s") (literal "%s") (regex #"^(/private)?/tmp/ultrac_(test|run)_[0-9]+$"))\n' \
+      "$ROOT" "$SUPPLEMENT" "$COMPILER" "$COMPILER_S2" > "$OUT/supplemental.sb"
     # Test-only oracle capability is deliberately NOT inherited by build/cross-tool.
     /bin/cp "$OUT/supplemental.sb" "$OUT/tests.sb"
     printf '(allow process-exec' >> "$OUT/tests.sb"
@@ -202,6 +205,7 @@ case "$HOST" in
         /usr/bin/setpriv --no-new-privs --inh-caps=-all --ambient-caps=-all \
         --seccomp-filter "$NATIVE_CONTROL/network.bpf" --landlock-access fs \
         --landlock-rule "path-beneath:execute,read-file:$COMPILER" \
+        --landlock-rule "path-beneath:execute,read-file:$COMPILER_S2" \
         --landlock-rule 'path-beneath:execute,read-file:/usr/bin/dash' \
         --landlock-rule 'path-beneath:execute,read-file:/usr/bin/mkdir' \
         --landlock-rule "path-beneath:execute,read-file:$LOADER" \
@@ -228,6 +232,9 @@ phase supplemental-source-readonly confined /bin/sh -c \
 TEST_IO_STATUS=0
 TEST_STATUS=0
 CROSS_STATUS=0
+CLI_UNIT_STATUS=0
+CLI_BUILD_STATUS=0
+CLI_STATUS=125
 # A dual-command comparison can otherwise "pass" when both commands are denied
 # before execution. Calibrate the harness redirections under the actual profile.
 phase supplemental-test-io test_confined /bin/sh -c '
@@ -241,7 +248,17 @@ phase pure-tests test_confined "$DRIVER" pure-tests --compiler "$COMPILER" \
 # that failure as success. No foreign image is executed on this native host.
 phase cross-tool confined "$DRIVER" cross-tool --compiler "$COMPILER" \
   --source-root "$ROOT" --out "$SUPPLEMENT/cross-tool" || CROSS_STATUS=$?
-printf 'host=%s\nsupplemental_test_io_exit=%s\npure_tests_exit=%s\ncross_tool_exit=%s\ncompiler=%s\n' \
-  "$HOST" "$TEST_IO_STATUS" "$TEST_STATUS" "$CROSS_STATUS" "$COMPILER" > "$OUT/candidate-status.txt"
-[ "$TEST_IO_STATUS" -eq 0 ] && [ "$TEST_STATUS" -eq 0 ] && [ "$CROSS_STATUS" -eq 0 ] || exit 1
-printf 'candidate passed (not a published release): %s\n' "$OUT"
+phase native-cli-proof-tests test_confined "$COMPILER" test --native \
+  "$ROOT/tools/ultraboot/ci/native-cli/main.ultra" --lib-dir "$ROOT/lib" || CLI_UNIT_STATUS=$?
+phase native-cli-proof-driver confined "$COMPILER" build --native \
+  "$ROOT/tools/ultraboot/ci/native-cli/main.ultra" --lib-dir "$ROOT/lib" \
+  -o "$SUPPLEMENT/native-cli-proof" || CLI_BUILD_STATUS=$?
+if [ "$CLI_BUILD_STATUS" -eq 0 ]; then
+  phase native-cli test_confined "$SUPPLEMENT/native-cli-proof" \
+    "$COMPILER_S2" "$COMPILER" "$ROOT" "$SUPPLEMENT/native-cli" && CLI_STATUS=0 || CLI_STATUS=$?
+fi
+printf 'host=%s\nsupplemental_test_io_exit=%s\npure_tests_exit=%s\ncross_tool_exit=%s\nnative_cli_unit_exit=%s\nnative_cli_driver_exit=%s\nnative_cli_exit=%s\ncompiler=%s\n' \
+  "$HOST" "$TEST_IO_STATUS" "$TEST_STATUS" "$CROSS_STATUS" "$CLI_UNIT_STATUS" "$CLI_BUILD_STATUS" "$CLI_STATUS" "$COMPILER" > "$OUT/candidate-status.txt"
+[ "$TEST_IO_STATUS" -eq 0 ] && [ "$TEST_STATUS" -eq 0 ] && [ "$CROSS_STATUS" -eq 0 ] && \
+  [ "$CLI_UNIT_STATUS" -eq 0 ] && [ "$CLI_BUILD_STATUS" -eq 0 ] && [ "$CLI_STATUS" -eq 0 ] || exit 1
+printf 'pure-Ultra proof passed (not a published release): %s\n' "$OUT"

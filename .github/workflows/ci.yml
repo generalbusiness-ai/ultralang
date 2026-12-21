@@ -6,542 +6,141 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      ultrac_seed_url:
-        description: "Optional saved ultrac seed URL (supports {seed} placeholder, e.g. https://.../releases/download/v0.69.0/{seed}) to run selfhost-only standalone with ZERO Rust jobs"
+      candidate_sha:
+        description: 'Optional exact HEAD SHA (must equal the selected revision)'
         required: false
-        default: ""
         type: string
-      ultrac_seed_sha256:
-        description: "Optional expected SHA-256 hex digest for ULTRAC_SEED_URL"
+  workflow_call:
+    inputs:
+      candidate_sha:
+        description: 'Optional exact caller HEAD SHA (must equal github.sha)'
         required: false
-        default: ""
         type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  rust-matrix:
-    name: Rust (${{ matrix.target }})
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ultrac_seed_url == '' }}
-    runs-on: ${{ matrix.os }}
+  native:
+    name: Pure Ultra (${{ matrix.host }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            clippy: true
-            musl: false
-            exe_ext: ""
-            cargo_target_arg: ""
-            bin_dir: "target/release"
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            clippy: true
-            musl: false
-            exe_ext: ""
-            cargo_target_arg: ""
-            bin_dir: "target/release"
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            clippy: true
-            musl: true
-            exe_ext: ""
-            cargo_target_arg: "--target x86_64-unknown-linux-musl"
-            bin_dir: "target/x86_64-unknown-linux-musl/release"
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            clippy: true
-            musl: false
-            exe_ext: ""
-            cargo_target_arg: ""
-            bin_dir: "target/release"
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            clippy: true
-            musl: true
-            exe_ext: ""
-            cargo_target_arg: "--target aarch64-unknown-linux-musl"
-            bin_dir: "target/aarch64-unknown-linux-musl/release"
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            clippy: false
-            musl: false
-            exe_ext: ".exe"
-            cargo_target_arg: ""
-            bin_dir: "target/release"
-
+          - runner: macos-latest
+            host: macos-arm64
+            uname: Darwin arm64
+          - runner: ubuntu-latest
+            host: linux-x86_64
+            uname: Linux x86_64
+          - runner: ubuntu-24.04-arm
+            host: linux-arm64
+            uname: Linux aarch64
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.musl && matrix.target || '' }}
-          components: ${{ matrix.clippy && 'clippy' || '' }}
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Install Bun (for WASM/WASI E2E tests)
-        if: runner.os != 'Windows' && !matrix.musl
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install Linux system libraries (zlib)
-        if: runner.os == 'Linux' && !matrix.musl
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends zlib1g-dev
-
-      - name: Install Linux musl toolchain (static musl build)
-        if: matrix.musl
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends musl-tools
-
-      - name: Clippy (-D warnings)
-        if: matrix.clippy && !matrix.musl
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Clippy (-D warnings, static musl)
-        if: matrix.clippy && matrix.musl
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo clippy --workspace --target ${{ matrix.target }} -- -D warnings
-
-      - name: Cargo test (workspace)
-        if: runner.os != 'Windows' && !matrix.musl
-        run: cargo test --workspace
-
-      - name: Cargo test (static musl IR + checker)
-        if: matrix.musl
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo test -p ultra-ir -p ultra-check --target ${{ matrix.target }}
-
-      - name: Cargo test (Windows native JIT + checker + IR + runtime)
-        if: runner.os == 'Windows'
-        run: |
-          cargo test -p ultra-ir -p ultra-check -p ultra-rt
-          cargo test -p ultra-jit --lib tests::jits_
-
-      - name: Build release `ultra` binary
-        if: ${{ !matrix.musl }}
-        run: cargo build --release -p ultra-cli
-
-      - name: Build static musl release `ultra` binary
-        if: matrix.musl
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: |
-          set -euo pipefail
-          cargo build --release -p ultra-cli --target "${{ matrix.target }}"
-          BIN="${{ matrix.bin_dir }}/ultra"
-          file "$BIN"
-          file "$BIN" | grep -Eqi "(statically|static-pie) linked"
-
-      - name: Check `lib/` and `examples/` with `ultra check`
+      - name: Require exact source revision and native architecture
         shell: bash
-        run: |
-          set -euo pipefail
-          ULTRA="./${BIN_DIR}/ultra${EXE_EXT}"
-          for d in lib/*/; do
-            "$ULTRA" check "$d"
-          done
-          for d in examples/*/; do
-            if [ -f "${d}main.ultra" ] || compgen -G "${d}*.ultra" >/dev/null; then
-              "$ULTRA" check "$d"
-            fi
-          done
         env:
-          BIN_DIR: ${{ matrix.bin_dir }}
-          EXE_EXT: ${{ matrix.exe_ext }}
-
-      - name: Run `ultra test lib/`
-        shell: bash
+          CANDIDATE_SHA: ${{ inputs.candidate_sha || github.sha }}
+          EVENT_SHA: ${{ github.sha }}
+          EXPECTED_UNAME: ${{ matrix.uname }}
         run: |
           set -euo pipefail
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            for f in lib/std/*.ultra lib/web/*.ultra lib/web/http/*.ultra lib/crypto/*.ultra lib/encoding/*.ultra lib/binfmt/*.ultra lib/fiber/*.ultra lib/actor/*.ultra lib/net/*.ultra lib/auth/*.ultra lib/storage/*.ultra lib/trace/*.ultra; do
-              [ "$f" = "lib/std/oracle.ultra" ] && continue
-              if grep -q '^test ' "$f"; then
-                "./${BIN_DIR}/ultra${EXE_EXT}" test "$f"
-              fi
-            done
-          else
-            "./${BIN_DIR}/ultra${EXE_EXT}" test lib/
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE_SHA" == "$EVENT_SHA" ]]
+          [[ "$(/usr/bin/uname -sm)" == "$EXPECTED_UNAME" ]]
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            [[ "$(/usr/bin/uname -m)" == arm64 ]]
           fi
-        env:
-          BIN_DIR: ${{ matrix.bin_dir }}
-          EXE_EXT: ${{ matrix.exe_ext }}
 
-      - name: Package `ultra` artifact + SHA256SUMS
+      - name: Checkout exact source (no saved credentials)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Require the pure-source cutover contract
+        run: sh tools/ultraboot/ci/check-source.sh
+
+      - name: Fetch and authenticate historical S0 (network/setup phase only)
         shell: bash
         run: |
           set -euo pipefail
-          PYTHON_BIN="python3"
-          if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-            PYTHON_BIN="python"
-          fi
-          "$PYTHON_BIN" scripts/build-release-artifacts.py \
-            --no-bootstrap-seeds \
-            --target "${{ matrix.target }}" \
-            --ultra-bin "${BIN_DIR}/ultra${EXE_EXT}" \
-            --out-dir "dist-${{ matrix.target }}"
-        env:
-          BIN_DIR: ${{ matrix.bin_dir }}
-          EXE_EXT: ${{ matrix.exe_ext }}
+          mkdir -m 700 "$RUNNER_TEMP/ultraboot-proof"
+          sh tools/ultraboot/ci/fetch-seed.sh \
+            --source-root "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ultraboot-proof/seed" \
+            > "$RUNNER_TEMP/ultraboot-proof/fetch.log" 2>&1
 
-      - name: Upload `ultra-${{ matrix.target }}` artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ultra-${{ matrix.target }}
-          path: dist-${{ matrix.target }}/*
-          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
-          if-no-files-found: error
-
-  bootstrap-selfhost:
-    name: Self-Host Bootstrap S1->S2->S3 (${{ matrix.target }})
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ultrac_seed_url == '' }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            native_test: true
-            host_seed: ultrac-macos-arm64
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            native_test: true
-            host_seed: ultrac-linux-x86_64
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: bootstrap-${{ matrix.target }}
-
-      - name: Install Linux system libraries (zlib)
+      - name: Build minimal Linux boundary + test-oracle image (setup only)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends zlib1g-dev
-
-      - name: Build Stage 0 host `ultra`
-        run: cargo build --release -p ultra-cli
-
-      - name: Stage 1 -> Stage 2 -> Stage 3 bootstrap & 6-artifact S2==S3 verification
-        run: |
-          set -euo pipefail
-          python3 scripts/build-release-artifacts.py \
-            --seeds-only \
-            --include-wasm \
-            --target "${{ matrix.target }}" \
-            --ultra-bin target/release/ultra \
-            --out-dir dist-seeds
-
-      - name: Verify SHA256SUMS.txt & PE32+ / WASI seed headers
-        run: |
-          set -euo pipefail
-          cd dist-seeds
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum -c SHA256SUMS.txt
-          else
-            shasum -a 256 -c SHA256SUMS.txt
-          fi
-          python3 -c '
-          from pathlib import Path
-          pe = Path("ultrac-windows-x86_64.exe").read_bytes()
-          assert pe[:2] == b"MZ", "ultrac-windows-x86_64.exe missing MZ header"
-          pe_off = int.from_bytes(pe[0x3C:0x40], "little")
-          assert pe[pe_off:pe_off+4] == b"PE\x00\x00", "ultrac-windows-x86_64.exe missing PE signature"
-          print(f"Verified PE32+ header in ultrac-windows-x86_64.exe ({len(pe):,} B)")
-          '
-
-      - name: zero-toolchain-verify
-        id: zero-toolchain-verify
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.native_test }}" = "true" ]; then
-            bash scripts/selfhost-verify.sh "./dist-seeds/${{ matrix.host_seed }}"
-          else
-            bash scripts/selfhost-verify.sh --skip-native-test "./dist-seeds/${{ matrix.host_seed }}"
-          fi
-
-      - name: Run `ultrac check` & `ultrac test lib` (Linux x86-64 self-hosted)
-        if: ${{ !matrix.native_test }}
-        run: |
-          set -euo pipefail
-          env PATH="" "./dist-seeds/${{ matrix.host_seed }}" check examples/ultrac --lib-dir lib
-          "./dist-seeds/${{ matrix.host_seed }}" test lib --lib-dir lib
-
-      - name: Smoke-test `ultrac.wasi.wasm` under Node WASI Preview 1
-        run: |
-          set -euo pipefail
-          if command -v node >/dev/null 2>&1; then
-            node --no-warnings -e '
-              const fs = require("fs");
-              const { WASI } = require("node:wasi");
-              const wasm = fs.readFileSync("dist-seeds/ultrac.wasi.wasm");
-              if (!WebAssembly.validate(wasm)) throw new Error("invalid wasi wasm");
-              const wasi = new WASI({
-                version: "preview1",
-                args: ["ultrac.wasi.wasm", "check", "examples/ultrac/schema.ultra"],
-                preopens: { ".": process.cwd(), "/": "/" },
-                returnOnExit: true,
-              });
-              WebAssembly.instantiate(wasm, { wasi_snapshot_preview1: wasi.wasiImport })
-                .then(({ instance }) => {
-                  const rc = wasi.start(instance);
-                  if (typeof rc === "number" && rc !== 0) process.exit(rc);
-                });
-            '
-          fi
-
-      - name: Upload SHA-256-verified `ultrac` bootstrap seed artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ultrac-bootstrap-seeds-${{ matrix.target }}
-          path: dist-seeds/*
-          retention-days: 90
-          if-no-files-found: error
-
-  selfhost-only:
-    name: Self-Host Only — Zero Rust/Cargo/CC (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    needs: [bootstrap-selfhost]
-    if: ${{ !cancelled() && (needs.bootstrap-selfhost.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.ultrac_seed_url != '') || vars.ULTRAC_SEED_URL != '') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            host_seed: ultrac-macos-arm64
-            native_test: true
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            host_seed: ultrac-linux-x86_64
-            native_test: true
-    env:
-      ULTRAC_SEED_URL: ${{ inputs.ultrac_seed_url || vars.ULTRAC_SEED_URL || '' }}
-      ULTRAC_SEED_SHA256: ${{ inputs.ultrac_seed_sha256 || vars.ULTRAC_SEED_SHA256 || '' }}
-
-    steps:
-      - name: Checkout (source only — zero Rust/C toolchain installed)
-        uses: actions/checkout@v4
-
-      - name: Download standalone `ultrac` seed artifact
-        if: ${{ env.ULTRAC_SEED_URL == '' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: ultrac-bootstrap-seeds-${{ matrix.target }}
-          pattern: ${{ matrix.host_seed }}
-          path: seed-bin
-
-      - name: Fetch standalone `ultrac` seed from `ULTRAC_SEED_URL`
-        if: ${{ env.ULTRAC_SEED_URL != '' }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p seed-bin
-          SEED_NAME="${{ matrix.host_seed }}"
-          URL="${ULTRAC_SEED_URL//\{seed\}/$SEED_NAME}"
-          OUT="seed-bin/${SEED_NAME}"
-          echo "Fetching standalone ultrac seed: ${URL}"
-          curl -fsSL "$URL" -o "$OUT"
-          if [ -n "${ULTRAC_SEED_SHA256}" ]; then
-            if command -v sha256sum >/dev/null 2>&1; then
-              ACTUAL="$(sha256sum "$OUT" | awk '{print $1}')"
-            else
-              ACTUAL="$(shasum -a 256 "$OUT" | awk '{print $1}')"
-            fi
-            if [ "$ACTUAL" != "${ULTRAC_SEED_SHA256}" ]; then
-              echo "ERROR: seed SHA-256 mismatch (expected ${ULTRAC_SEED_SHA256}, got ${ACTUAL})" >&2
-              exit 1
-            fi
-            echo "Verified ULTRAC_SEED_SHA256=${ACTUAL}"
-          fi
+          docker build --target tests --tag ultraboot-pure-boundary \
+            --file tools/ultraboot/ci/Dockerfile.linux-boundary tools/ultraboot/ci \
+            > "$RUNNER_TEMP/ultraboot-proof/image-build.log" 2>&1
 
-      - name: Run `scripts/selfhost-verify.sh` with ZERO Rust/Cargo/CC/LD/codesign on PATH
+      - name: Authorize outer container user namespaces without changing host sysctls
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          SEED="seed-bin/${{ matrix.host_seed }}"
-          chmod +x "$SEED"
-          ls -lh "$SEED"
-
-          # Construct a strict minimal-POSIX PATH containing zero compilers/linkers/toolchains.
-          SHIM_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/posix-only-bin.XXXXXX")"
-          trap 'rm -rf "$SHIM_DIR"' EXIT
-          for bin in sh bash env mktemp rm mkdir cp cat head tail grep awk od tr wc cut cmp basename uname date shasum sha256sum perl; do
-            if p="$(command -v "$bin" 2>/dev/null)"; then
-              ln -sf "$p" "$SHIM_DIR/$bin"
-            fi
-          done
-
-          # Prove ZERO external compiler/linker/signing tools exist on PATH before verifying.
-          env -i PATH="$SHIM_DIR" sh -c '
-            for forbidden in rustc cargo cc clang gcc c++ ld as ar codesign xcrun python3; do
-              if command -v "$forbidden" >/dev/null 2>&1; then
-                echo "ERROR: forbidden toolchain binary on PATH: $forbidden" >&2
-                exit 1
-              fi
+          profile="ultraboot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$profile" =~ ^ultraboot-[0-9]+-[0-9]+$ ]]
+          policy="$RUNNER_TEMP/ultraboot-proof/container.apparmor"
+          # The named outer profile grants userns; inner Landlock/BPF is unchanged.
+          printf 'abi <abi/4.0>,\nprofile %s flags=(unconfined) {\n  userns,\n}\n' "$profile" > "$policy"
+          {
+            /usr/bin/uname -a
+            for setting in /proc/sys/kernel/apparmor_restrict_unprivileged_userns \
+              /proc/sys/kernel/apparmor_restrict_unprivileged_unconfined \
+              /proc/sys/user/max_user_namespaces; do
+              if [[ -r "$setting" ]]; then printf '%s=' "$setting"; cat "$setting"; fi
             done
-            echo "Verified zero-toolchain environment: ZERO rustc/cargo/cc/clang/gcc/ld/codesign/python3"
-          '
+            /usr/sbin/apparmor_parser --version
+            sudo /usr/sbin/apparmor_parser -r -W "$policy"
+          } > "$RUNNER_TEMP/ultraboot-proof/apparmor-setup.log" 2>&1
+          printf 'ULTRABOOT_APPARMOR_PROFILE=%s\n' "$profile" >> "$GITHUB_ENV"
 
-          # Execute standalone verification (`scripts/selfhost-verify.sh` runs every ultrac call under `env -i PATH=""`).
-          if [ "${{ matrix.native_test }}" = "true" ]; then
-            env -i PATH="$SHIM_DIR" TMPDIR="${RUNNER_TEMP:-/tmp}" bash scripts/selfhost-verify.sh "$SEED"
-          else
-            env -i PATH="$SHIM_DIR" TMPDIR="${RUNNER_TEMP:-/tmp}" bash scripts/selfhost-verify.sh --skip-native-test "$SEED"
-          fi
-
-  bootstrap-cross-os-parity:
-    name: Cross-OS Seed Bit-for-Bit Parity (macOS ARM64 == Linux x86_64)
-    runs-on: ubuntu-latest
-    needs: [bootstrap-selfhost]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download macOS ARM64 bootstrap seeds
-        uses: actions/download-artifact@v4
-        with:
-          name: ultrac-bootstrap-seeds-aarch64-apple-darwin
-          path: seeds/macos-arm64
-
-      - name: Download Linux x86_64 bootstrap seeds
-        uses: actions/download-artifact@v4
-        with:
-          name: ultrac-bootstrap-seeds-x86_64-unknown-linux-gnu
-          path: seeds/linux-x86_64
-
-      - name: Verify bit-for-bit equality across macOS ARM64 & Linux x86_64 hosts
+      - name: Offline macOS bootstrap, installed regeneration, corpus and live native CLI
+        if: runner.os == 'macOS'
+        shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/build-release-artifacts.py \
-            --merge-from seeds/macos-arm64 seeds/linux-x86_64 \
-            --out-dir seeds-verified
-          (cd seeds-verified && sha256sum -c SHA256SUMS.txt)
-          cat seeds-verified/SHA256SUMS.txt
+          sh tools/ultraboot/ci/run-candidate.sh \
+            --source-root "$GITHUB_WORKSPACE" \
+            --seed "$RUNNER_TEMP/ultraboot-proof/seed/S0" \
+            --out "$RUNNER_TEMP/ultraboot-proof/proof" \
+            > "$RUNNER_TEMP/ultraboot-proof/candidate.log" 2>&1
 
-      - name: Upload cross-OS verified bootstrap seed bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: ultrac-bootstrap-seeds-verified
-          path: seeds-verified/*
-          retention-days: 90
-          if-no-files-found: error
-
-  release-bundle-verify:
-    name: Verify Unified `install.sh` Release Bundle + SHA256SUMS
-    runs-on: ubuntu-latest
-    needs: [rust-matrix, bootstrap-cross-os-parity]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download all platform archives
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ultra-*
-          path: parts
-
-      - name: Download verified cross-OS bootstrap seeds
-        uses: actions/download-artifact@v4
-        with:
-          name: ultrac-bootstrap-seeds-verified
-          path: parts/seeds
-
-      - name: Merge unified release bundle & verify `install.sh` / `install.ps1` contract
+      - name: Offline Linux bootstrap, installed regeneration, corpus and live native CLI
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/build-release-artifacts.py \
-            --merge-from parts/* \
-            --out-dir release-bundle
-          (cd release-bundle && sha256sum -c SHA256SUMS.txt)
-          ls -lh release-bundle
-          cat release-bundle/SHA256SUMS.txt
-          python3 - <<'PY'
-          import tarfile, zipfile
-          from pathlib import Path
+          mkdir -m 700 "$RUNNER_TEMP/ultraboot-proof/work"
+          docker run --rm --pull never --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+            --security-opt "apparmor=$ULTRABOOT_APPARMOR_PROFILE" \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/source,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/ultraboot-proof/seed,target=/seed,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/ultraboot-proof/work,target=/work" \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+            --entrypoint /bin/sh ultraboot-pure-boundary \
+            /source/tools/ultraboot/ci/run-candidate.sh \
+            --source-root /source --seed /seed/S0 --out /work/proof \
+            > "$RUNNER_TEMP/ultraboot-proof/candidate.log" 2>&1
 
-          bundle = Path("release-bundle")
-          expected_files = [
-              "ultralang-macos-arm64.tar.gz",
-              "ultralang-linux-x86_64-glibc.tar.gz",
-              "ultralang-linux-x86_64-musl.tar.gz",
-              "ultralang-linux-arm64-glibc.tar.gz",
-              "ultralang-linux-arm64-musl.tar.gz",
-              "ultralang-windows-x86_64.zip",
-              "ultrac-macos-arm64",
-              "ultrac-linux-arm64",
-              "ultrac-linux-x86_64",
-              "ultrac-windows-x86_64.exe",
-              "ultrac.wasi.wasm",
-              "ultrac-compiler.wasm",
-              "SHA256SUMS.txt",
-              "manifest.json",
-          ]
-          for name in expected_files:
-              p = bundle / name
-              assert p.is_file() and p.stat().st_size > 0, f"missing or empty: {name}"
-
-          for tar_name in [
-              "ultralang-macos-arm64.tar.gz",
-              "ultralang-linux-x86_64-glibc.tar.gz",
-              "ultralang-linux-x86_64-musl.tar.gz",
-              "ultralang-linux-arm64-glibc.tar.gz",
-              "ultralang-linux-arm64-musl.tar.gz",
-          ]:
-              with tarfile.open(bundle / tar_name, "r:gz") as tf:
-                  names = tf.getnames()
-              assert any(n.endswith("/bin/ultra") for n in names), f"{tar_name} missing bin/ultra"
-              assert any(n.endswith("/bin/ultrac") for n in names), f"{tar_name} missing bin/ultrac"
-
-          with zipfile.ZipFile(bundle / "ultralang-windows-x86_64.zip", "r") as zf:
-              znames = zf.namelist()
-          assert any(n.endswith("/bin/ultra.exe") for n in znames), "windows zip missing bin/ultra.exe"
-          assert any(n.endswith("/bin/ultrac.exe") for n in znames), "windows zip missing bin/ultrac.exe"
-          print("ALL 14 unified release bundle assets & inner binaries verified!")
-          PY
-
-      - name: Upload unified CI release bundle
-        uses: actions/upload-artifact@v4
+      - name: Preserve every proof and native CLI binary, including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ultralang-release-bundle
-          path: release-bundle/*
-          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
-          if-no-files-found: error
+          name: pure-ultra-${{ matrix.host }}-${{ github.sha }}
+          retention-days: 14
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: ${{ runner.temp }}/ultraboot-proof/

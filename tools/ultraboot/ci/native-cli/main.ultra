@@ -1,0 +1,414 @@
+# Actual S2/S3 producers and live CLI routes; never an alias for ultrac.
+# Runs inside the candidate's test-only native OS oracle profile.
+use ../../pure_tests
+use ../../targets
+use std/json
+
+struct NativeCliProof
+  compiler_s2:bytes
+  compiler_s3:bytes
+  cli_s2:bytes
+  cli_s3:bytes
+  expected:i64
+  passed:i64
+  invocations:i64
+  inventory:bytes
+end
+
+# Native test output is a different protocol from ultrac's test output. Parse
+# complete case identities and one exact summary; a summary alone is not proof.
+io ncp_result (output:bytes, expected:vec)
+  result:UbPureResult = alloc UbPureResult
+  result.total = vec_len expected
+  result.passed = 0
+  result.observed_pass = 0
+  result.observed_fail = 0
+  result.valid = 1
+  result.observed_names = vec_new 128
+  result.passed_names = vec_new 128
+  result.failed_names = vec_new 8
+  summary = bytes_new 128
+  bytes_push summary "OK tests: "
+  ub_number summary result.total
+  bytes_push summary " passed, 0 failed ("
+  summaries = 0
+  for_lines p n in (bytes_ptr output) (bytes_len output)
+    line:bytes = ub_text p n
+    pass = ub_prefix line (ub_text "PASS " 5)
+    fail = ub_prefix line (ub_text "FAIL " 5)
+    if pass != 0 || fail != 0
+      # The last delimiter separates the duration, even for paths with spaces.
+      stop = -1
+      for i in 5..(n - 1)
+        if (bytes_get line i) == 32 && (bytes_get line (i + 1)) == 40
+          stop = i
+        end
+      end
+      if stop < 5 || (bytes_get line (n - 1)) != 41
+        result.valid = 0
+      else
+        name:bytes = ubv_slice line 5 (stop - 5)
+        if (ubp_has expected name) == 0 || (ubp_has result.observed_names name) != 0
+          result.valid = 0
+        end
+        vec_push result.observed_names name
+        result.observed_pass += pass
+        result.observed_fail += fail
+        if pass != 0
+          vec_push result.passed_names name
+        else
+          vec_push result.failed_names name
+        end
+      end
+    end
+    if (ub_prefix line summary) != 0
+      summaries += 1
+    end
+  end
+  result.passed = result.observed_pass
+  if summaries != 1 || result.total == 0 || (vec_len result.observed_names) != result.total || result.observed_fail != 0
+    result.valid = 0
+  end
+  return result
+end
+
+# Paths are positional argv, not interpolated shell code. Fixture applications
+# are built by this proof's actual S3, never by a cached compiler or by the CLI.
+io ncp_command (r:UbRun, cli:bytes, compiler:bytes, label:bytes, args:vec, expected)
+  actual:vec = ub_args
+  ub_arg actual "-c" 2
+  script = bytes_new 512
+  bytes_push script "cd \"$1\" || exit 125; ULTRA_ULTRAC=$2; ULTRA_TEST_COMPILER=$2; ULTRA_LIB_DIR=$3; ULTRA_LIB_PATH=$3; ULTRA_TEST_BIN_DIR=$4; TMPDIR=$5; ULTRA_TEST_TMP_ROOT=$6; PATH=/usr/bin:/bin; LC_ALL=C; export ULTRA_ULTRAC ULTRA_TEST_COMPILER ULTRA_LIB_DIR ULTRA_LIB_PATH ULTRA_TEST_BIN_DIR TMPDIR ULTRA_TEST_TMP_ROOT PATH LC_ALL; unset ULTRA_TEST_BIN ULTRA_TRACE; shift 6; \"$@\""
+  ub_argb actual script
+  ub_arg actual "native-cli-proof" 16
+  ub_argb actual r.root
+  ub_argb actual compiler
+  ub_argb actual r.lib
+  ub_argb actual (ub_path r.out (ub_text "bins" 4))
+  ub_argb actual (ub_path r.out (ub_text "runtime-tmp" 11))
+  ub_argb actual (ub_path r.out (ub_text "subjects" 8))
+  ub_argb actual cli
+  for i in 0..(vec_len args)
+    ub_argb actual (vec_get args i)
+  end
+  return ub_exec r label (ub_text "/bin/sh" 7) actual expected
+end
+
+io ncp_corpus (r:UbRun, cli:bytes, compiler:bytes, proof:NativeCliProof)
+  targets:vec = ubp_positive_roots r.root
+  suites:vec = vec_new 32
+  if (ubp_examples r.root suites r.err) == 0; return 0; end
+  for i in 0..(vec_len suites)
+    vec_push targets (vec_get suites i)
+  end
+  for i in 0..(vec_len targets)
+    target:bytes = vec_get targets i
+    paths:vec = vec_new 128
+    if (ubp_walk target paths r.err 0) == 0; return 0; end
+    ubp_sort paths
+    roots = vec_len paths
+    files:vec = ubp_graph r.root paths r.err
+    if files == 0; return 0; end
+    expected:vec = vec_new 128
+    for j in 0..roots
+      f:UbPureFile = vec_get files j
+      for k in 0..(vec_len f.tests)
+        name:bytes = bytes_new 128
+        if roots > 1
+          ub_append name f.path
+          bytes_push name "::"
+        end
+        ub_append name (vec_get f.tests k)
+        if (ubp_has expected name) != 0; return ub_fail r.err 5900 i; end
+        vec_push expected name
+      end
+    end
+    args:vec = ub_args
+    ub_arg args "test" 4
+    ub_argb args target
+    output:bytes = ncp_command r cli compiler target args 0
+    if output == 0; return 0; end
+    result:UbPureResult = ncp_result output expected
+    if result.valid == 0; return ub_fail r.err 5901 i; end
+    proof.expected += result.total
+    proof.passed += result.passed
+    proof.invocations += 1
+    if i != 0; bytes_push proof.inventory ","; end
+    bytes_push proof.inventory "{\"target\":"
+    ub_json_string proof.inventory target
+    bytes_push proof.inventory ",\"expected\":"
+    ubp_strings_json proof.inventory expected
+    bytes_push proof.inventory ",\"observed\":"
+    ubp_strings_json proof.inventory result.observed_names
+    bytes_push proof.inventory ",\"inputs\":["
+    for j in 0..(vec_len files)
+      f:UbPureFile = vec_get files j
+      if j != 0; bytes_push proof.inventory ","; end
+      bytes_push proof.inventory "{\"path\":"
+      ub_json_string proof.inventory f.path
+      bytes_push proof.inventory ",\"sha256\":"
+      ub_json_string proof.inventory f.sha256
+      bytes_push proof.inventory ",\"requested\":"
+      ub_number proof.inventory (j < roots)
+      bytes_push proof.inventory "}"
+    end
+    bytes_push proof.inventory "]}"
+  end
+  return ub_gate r (ub_text "native-cli-discovered-positive-corpus" 37)
+end
+
+io ncp_integer (doc:JsonDoc, key, len)
+  return json_as_i64 doc (json_get doc (json_root doc) key len) -1
+end
+
+# Functional process-benchmark checks, not a performance comparison. Three real
+# launches must finish and clean up; sample/summary accounting must agree.
+io ncp_bench (output:bytes)
+  index = 0
+  total = 0
+  minimum = 9223372036854775807
+  maximum = 0
+  for_lines p n in (bytes_ptr output) (bytes_len output)
+    if n == 0; continue; end
+    doc:JsonDoc = json_parse p n
+    if doc == 0 || (ncp_integer doc "schema_version" 14) != 1; return 0; end
+    kind:bytes = bytes_new 64
+    json_as_str doc (json_get doc (json_root doc) "kind" 4) kind
+    if index == 0
+      if (ub_eq kind (ub_text "native-process-config" 21)) == 0 || (ncp_integer doc "iterations" 10) != 3; return 0; end
+    elif index <= 3
+      if (ub_eq kind (ub_text "native-process-sample" 21)) == 0 || (ncp_integer doc "iteration" 9) != index - 1; return 0; end
+      if (ncp_integer doc "phase" 5) != 3 || (ncp_integer doc "status" 6) != 0 || (ncp_integer doc "cleanup_attempted" 17) != 1 || (ncp_integer doc "cleanup_status" 14) != 0; return 0; end
+      elapsed = ncp_integer doc "elapsed_ns" 10
+      if elapsed < 0 || elapsed > 9223372036854775807 - total; return 0; end
+      total += elapsed
+      if elapsed < minimum; minimum = elapsed; end
+      if elapsed > maximum; maximum = elapsed; end
+    elif index == 4
+      if (ub_eq kind (ub_text "native-process-summary" 22)) == 0 || (ncp_integer doc "iterations" 10) != 3; return 0; end
+      if (ncp_integer doc "total_ns" 8) != total || (ncp_integer doc "min_ns" 6) != minimum || (ncp_integer doc "max_ns" 6) != maximum || (ncp_integer doc "compile_ns" 10) < 0; return 0; end
+    else
+      return 0
+    end
+    index += 1
+  end
+  return index == 5
+end
+
+io ncp_live (r:UbRun, cli:bytes, compiler:bytes, command:bytes, checkpoint:bytes, schema:bytes, epoch)
+  args:vec = ub_args
+  ub_arg args "live" 4
+  ub_argb args command
+  ub_argb args checkpoint
+  if (bytes_len schema) != 0; ub_argb args schema; end
+  output:bytes = ncp_command r cli compiler command args 0
+  if output == 0; return 0; end
+  doc:JsonDoc = json_parse (bytes_ptr output) (bytes_len output)
+  if doc == 0 || (ncp_integer doc "epoch" 5) != epoch; return ub_fail r.err 5902 epoch; end
+  return 1
+end
+
+io ncp_routes (r:UbRun, cli:bytes, compiler:bytes)
+  args:vec = ub_args
+  ub_arg args "--help" 6
+  output:bytes = ncp_command r cli compiler (ub_text "help" 4) args 0
+  if output == 0 || (ub_contains output (ub_text "usage: ultra" 12)) == 0; return ub_fail r.err 5903 0; end
+  args = ub_args
+  ub_arg args "spec" 4
+  output = ncp_command r cli compiler (ub_text "spec" 4) args 0
+  if output == 0 || (ub_contains output (ub_text "io main" 7)) == 0; return ub_fail r.err 5903 1; end
+  source:bytes = ub_path r.out (ub_text "smoke.ultra" 11)
+  body = bytes_new 128
+  bytes_push body "io main ()\n  return 0\nend\ntest native_smoke\n  assert_eq 7 7\nend\n"
+  if (ub_write source body r.err) == 0; return 0; end
+  app:bytes = ub_path r.out (ub_text "app" 3)
+  # Default host dispatch, native image loading, and source-capsule roundtrip.
+  if (ub_build_native r cli source app (ub_text "cli-build-default-host" 22)) == 0; return 0; end
+  if (ub_exec r (ub_text "execute-cli-built-image" 23) app (ub_args) 0) == 0; return 0; end
+  for mode in 0..3
+    args = ub_args
+    if mode == 0
+      ub_arg args "run" 3
+    elif mode == 1
+      ub_arg args "run" 3
+      ub_arg args "--bench" 7
+      ub_arg args "3" 1
+    else
+      ub_arg args "test" 4
+    end
+    ub_argb args source
+    output = ncp_command r cli compiler (ub_text "run-bench-test" 14) args 0
+    if output == 0; return 0; end
+    if mode == 1 && (ncp_bench output) == 0; return ub_fail r.err 5904 0; end
+    if mode == 2
+      expected:vec = vec_new 1
+      vec_push expected (ub_text "native_smoke" 12)
+      result:UbPureResult = ncp_result output expected
+      if result.valid == 0; return ub_fail r.err 5904 1; end
+    end
+  end
+  recovered:bytes = ub_path r.out (ub_text "recovered.ultra" 15)
+  producer:bytes = ub_path r.out (ub_text "producer-recovered.ultra" 24)
+  a:bytes = ub_pull r cli app recovered
+  b:bytes = ub_pull r compiler app producer
+  if a == 0 || b == 0 || (ub_eq a b) == 0; return ub_fail r.err 5905 0; end
+  rebuilt:bytes = ub_build_native r cli recovered (ub_path r.out (ub_text "rebuilt" 7)) (ub_text "cli-rebuild-pulled-source" 25)
+  if rebuilt == 0 || (ub_eq rebuilt (ub_read app r.err)) == 0; return ub_fail r.err 5905 1; end
+  # All ten CLI outputs must match the real S3 producer, not just host magic.
+  cli_dir:bytes = ub_path r.out (ub_text "cli-targets" 11)
+  producer_dir:bytes = ub_path r.out (ub_text "producer-targets" 16)
+  ub_mkdir cli_dir r.err
+  ub_mkdir producer_dir r.err
+  for mode in 0..2
+    args = ub_args
+    ub_arg args "build" 5
+    ub_arg args "--native" 8
+    ub_arg args "--target" 8
+    ub_arg args "all" 3
+    ub_argb args source
+    ub_arg args "-o" 2
+    dir:bytes = if mode == 0 then cli_dir else producer_dir end
+    ub_argb args (ub_path dir (ub_text "ultrac" 6))
+    program:bytes = if mode == 0 then cli else compiler end
+    if (ncp_command r program compiler (ub_text "build-all-ten-targets" 21) args 0) == 0; return 0; end
+  end
+  for id in 0..10
+    a = ub_read (ub_path cli_dir (ub_target_file id)) r.err
+    b = ub_read (ub_path producer_dir (ub_target_file id)) r.err
+    if a == 0 || b == 0 || (ub_eq a b) == 0; return ub_fail r.err 5906 id; end
+  end
+  schema:bytes = ub_path r.out (ub_text "schema.ultra" 12)
+  newer:bytes = ub_path r.out (ub_text "newer.ultra" 11)
+  body = bytes_new 128
+  bytes_push body "state Counter\nreg n 0..2 0\ninv bounded reg_bound n <= 2\n"
+  if (ub_write schema body r.err) == 0; return 0; end
+  body = bytes_new 128
+  bytes_push body "state Counter\nreg n 0..3 0\nreg extra 0..1 1\ninv bounded reg_bound n <= 3\n"
+  if (ub_write newer body r.err) == 0; return 0; end
+  checkpoint:bytes = ub_path r.out (ub_text "state.uliv" 10)
+  empty:bytes = bytes_new 0
+  if (ncp_live r cli compiler (ub_text "init" 4) checkpoint schema 0) == 0; return 0; end
+  before:bytes = ub_read checkpoint r.err
+  if (ncp_live r cli compiler (ub_text "inspect" 7) checkpoint empty 0) == 0; return 0; end
+  if (ncp_live r cli compiler (ub_text "swap" 4) checkpoint newer 1) == 0; return 0; end
+  if (ncp_live r cli compiler (ub_text "rollback" 8) checkpoint empty 0) == 0; return 0; end
+  if (ub_eq before (ub_read checkpoint r.err)) == 0; return ub_fail r.err 5907 0; end
+  return ub_gate r (ub_text "live-native-cli-routes-and-ten-target-parity" 44)
+end
+
+io ncp_run (r:UbRun, s2:bytes, s3:bytes, proof:NativeCliProof)
+  a:bytes = ub_read s2 r.err
+  b:bytes = ub_read s3 r.err
+  if a == 0 || b == 0 || (ub_eq a b) == 0; return ub_fail r.err 5908 0; end
+  proof.compiler_s2 = ub_hash a
+  proof.compiler_s3 = ub_hash b
+  cli_s2:bytes = ub_path r.out (ub_text "ultra-S2" 8)
+  cli_s3:bytes = ub_path r.out (ub_text "ultra-S3" 8)
+  source:bytes = ub_path r.root (ub_text "examples/ultra" 14)
+  a = ub_build_native r s2 source cli_s2 (ub_text "build-cli-from-actual-S2" 24)
+  b = ub_build_native r s3 source cli_s3 (ub_text "build-cli-from-actual-S3" 24)
+  if a == 0 || b == 0 || (ub_eq a b) == 0; return ub_fail r.err 5908 1; end
+  proof.cli_s2 = ub_hash a
+  proof.cli_s3 = ub_hash b
+  ub_gate r (ub_text "actual-S2-S3-cli-byte-equality" 30)
+  if (ncp_routes r cli_s3 s3) == 0; return 0; end
+  return ncp_corpus r cli_s3 s3 proof
+end
+
+io main ()
+  if (arg_count) != 4
+    io_write 2 "usage: native-cli-proof S2 S3 SOURCE_ROOT NEW_EXTERNAL_OUT\n"
+    return 2
+  end
+  r:UbRun = alloc UbRun
+  r.root = ub_text (arg_ptr 2) (arg_len 2)
+  r.lib = ub_path r.root (ub_text "lib" 3)
+  r.out = ub_text (arg_ptr 3) (arg_len 3)
+  r.policy = bytes_new 0
+  r.installed_policy = bytes_new 0
+  r.err = alloc UbError
+  r.calls = bytes_new 1024
+  r.gates = bytes_new 256
+  proof:NativeCliProof = alloc NativeCliProof
+  proof.compiler_s2 = bytes_new 0
+  proof.compiler_s3 = bytes_new 0
+  proof.cli_s2 = bytes_new 0
+  proof.cli_s3 = bytes_new 0
+  proof.inventory = bytes_new 4096
+  s2:bytes = ub_text (arg_ptr 0) (arg_len 0)
+  s3:bytes = ub_text (arg_ptr 1) (arg_len 1)
+  if (ub_absolute r.root r.err) == 0 || (ub_absolute s2 r.err) == 0 || (ub_absolute s3 r.err) == 0 || (ub_absolute r.out r.err) == 0; return 2; end
+  if (ub_prefix r.out (ub_path r.root (bytes_new 0))) != 0 || (ub_eq r.out r.root) != 0; return 2; end
+  if (ub_claim r.out r.err) == 0; return 2; end
+  for i in 0..3
+    name:bytes = if i == 0 then (ub_text "bins" 4) elif i == 1 then (ub_text "runtime-tmp" 11) else (ub_text "subjects" 8) end
+    ub_mkdir (ub_path r.out name) r.err
+  end
+  ncp_run r s2 s3 proof
+  e:UbError = r.err
+  report = bytes_new 4096
+  bytes_push report "{\"schema_version\":1,\"success\":"
+  if e.code == 0; bytes_push report "true"; else; bytes_push report "false"; end
+  bytes_push report ",\"host\":"
+  ub_json_string report (ub_host_name)
+  bytes_push report ",\"compiler_s2_sha256\":"
+  ub_json_string report proof.compiler_s2
+  bytes_push report ",\"compiler_s3_sha256\":"
+  ub_json_string report proof.compiler_s3
+  bytes_push report ",\"cli_s2_sha256\":"
+  ub_json_string report proof.cli_s2
+  bytes_push report ",\"cli_s3_sha256\":"
+  ub_json_string report proof.cli_s3
+  bytes_push report ",\"expected_tests\":"
+  ub_number report proof.expected
+  bytes_push report ",\"passed_tests\":"
+  ub_number report proof.passed
+  bytes_push report ",\"invocations\":"
+  ub_number report proof.invocations
+  bytes_push report ",\"error_code\":"
+  ub_number report e.code
+  bytes_push report ",\"error_offset\":"
+  ub_number report e.offset
+  bytes_push report ",\"gates\":["
+  ub_append report r.gates
+  bytes_push report "],\"inventory\":["
+  ub_append report proof.inventory
+  bytes_push report "]}\n"
+  # Preserve the failed report too; don't clear the original error to write it.
+  write_error:UbError = alloc UbError
+  if (ub_write (ub_path r.out (ub_text "report.json" 11)) report write_error) == 0; return 1; end
+  io_write 1 report
+  return e.code != 0
+end
+
+test native_cli_result_requires_exact_cases_and_summary
+  expected:vec = vec_new 2
+  vec_push expected (ub_text "a" 1)
+  vec_push expected (ub_text "b" 1)
+  good = bytes_new 128
+  bytes_push good "PASS a (1 ms)\nPASS b (2 ms)\nOK tests: 2 passed, 0 failed (native | 3 ms)\n"
+  parsed:UbPureResult = ncp_result good expected
+  assert_eq parsed.valid 1
+  missing = bytes_new 128
+  bytes_push missing "OK tests: 2 passed, 0 failed (native | 3 ms)\n"
+  parsed = ncp_result missing expected
+  assert_eq parsed.valid 0
+  duplicate = bytes_new 128
+  bytes_push duplicate "PASS a (1 ms)\nPASS a (2 ms)\nOK tests: 2 passed, 0 failed (native | 3 ms)\n"
+  parsed = ncp_result duplicate expected
+  assert_eq parsed.valid 0
+  bytes_push good "OK tests: 2 passed, 0 failed (native | 3 ms)\n"
+  parsed = ncp_result good expected
+  assert_eq parsed.valid 0
+end
+
+test native_cli_result_preserves_path_identity
+  expected:vec = vec_new 1
+  name = bytes_new 128
+  bytes_push name "/private/tmp/source (old)/case.ultra::same_name"
+  vec_push expected name
+  output = bytes_new 128
+  bytes_push output "PASS /private/tmp/source (old)/case.ultra::same_name (1 ms)\nOK tests: 1 passed, 0 failed (native | 1 ms)\n"
+  parsed:UbPureResult = ncp_result output expected
+  assert_eq parsed.valid 1
+end

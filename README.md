@@ -6,9 +6,40 @@
 
 UltraLang is **1000% for AI agents, not humans.** You will not find syntax tutorials, grammar tables, or compiler-flag walls in this README — because humans never have to write a line of it. You describe what your system must do, what invariants must never break, and what performance budgets matter. Your AI agents write, formally verify, trace, compile, hot-swap, and ship native software at machine speed.
 
+## Pure-Ultra source toolchain
+
+The primary toolchain is now **native `ultra` + self-hosted `ultrac`**, bootstrapped
+by [`tools/ultraboot/`](tools/ultraboot/) from the unchanged, authenticated
+host-specific v0.83.0 seed. No retired host-language toolchain or wrapper is used.
+
+[Primary CI and source-bootstrap instructions](tools/ultraboot/ci/README.md)
+cover **macOS ARM64, Linux ARM64 and Linux x86_64**. Every host verifies fresh
+S0→S1→S2==S3, ten targets, installed-only regeneration, a dynamically discovered
+435-test corpus, and real native CLI routes plus a second 435-test native CLI
+corpus. The count is an observed baseline, not a discovery limit.
+
+After a successful proof, use its actual binaries (not a renamed compiler):
+
 ```sh
-curl -fsSL https://ultra.leostera.dev/install.sh | sh
+export ULTRA_LIB_PATH="$PWD/lib"
+ULTRA=/absolute/proof/current-s3/native-cli/ultra-S3
+ULTRAC=/absolute/proof/bootstrap/stages/S3
+"$ULTRA" spec
+"$ULTRA" build examples/ultrawc -o /some/new/external/ultrawc
+"$ULTRA" run examples/ultrawc -- -l input.txt
+"$ULTRA" test lib tests/lang tests/compiler
+"$ULTRAC" build --native --target all examples/ultrawc --lib-dir lib -o /some/new/external/prefix
 ```
+
+`ultra test` uses `ULTRA_LIB_PATH`, not `--lib-dir`. Negative fixture trees are
+not positive test roots. `ultra live` is scalar-register **ULIV checkpoint**
+init/inspect/swap/rollback, not a PID/socket service. Process benchmarks sample
+spawn/execute/wait, not compilation or JIT calls. Unsupported legacy options fail
+closed; see the [agent manual](.agents/AGENTS.md) for honest boundaries.
+
+Release CI builds verified artifacts through the same native matrix. This
+source cutover does not create tags, republish historical releases, change the
+published installer, or invent a `bin/ultra` alias in compiler capsules.
 
 ---
 
@@ -17,7 +48,12 @@ curl -fsSL https://ultra.leostera.dev/install.sh | sh
 ### 1. Living Software That Safely Evolves While Running
 *Smalltalk × Lisp Machine, with guardrails.*
 
-Agents don't have to stop your app, recompile a giant toolchain, and wipe live memory just to ship a change. UltraLang processes expose a live control plane where agents inspect state, verify schema compatibility, and **hot-swap running code without dropping state or restarting** — backed by **O(1) instant rollback** across 16 epochs and BLAKE3-verified checkpoints.
+Pure-Ultra `std/live` provides schema compatibility, state-preserving migration,
+**O(1) rollback** across a bounded epoch history, and verified checkpoints. The
+native CLI exposes this through explicit `ultra live` checkpoint commands.
+Checkpoint writes are cooperative single-writer operations, not crash-atomic,
+durable, or CAS storage. Historical running-process demonstrations below used
+the retired live service; the native CLI does not claim that PID/socket API.
 
 Parallel teams of agents have booted blank windows and live-evolved a playable arcade shooter (*Galaga* with synthesized SFX & chiptune), a raycasting FPS (*ULTRA // BELOW*), and an HTTP tool-calling coding harness while the programs stayed running.
 
@@ -37,7 +73,7 @@ UltraLang compiles itself and your software with **0 Rust, 0 C, 0 `cc`, 0 `ld`, 
 - **Linux:** Static **Linux ARM64**, **Linux x86-64**, and **Linux RISC-V 64** (`RV64IM+D` ELF64)
 - **Windows:** **Windows x86-64** PE32+ and **Windows ARM64** PE32+
 - **Web & Sandbox:** **WebAssembly 1.0** (`.wasm` — **`88 B`** stripped `fib` beating Rust `98 B` & Clang `108 B`; **`1,573 B`** stripped / **`2,584 B`** +UPUL kernel beating `rustc -z` `2,333 B`) and **WASI Preview 1** (`.wasi.wasm`)
-- **Self-Replicating Source Capsules (`pull`):** Every binary embeds a BLAKE3-verified `UPUL` source capsule. Recover exact source from any running process or binary (`1-bit` tampering is rejected immediately) and rebuild to the **exact bit-for-bit identical SHA-256** — even cross-compiling a signed Apple Silicon binary from inside a live Linux RISC-V container or WASI runtime.
+- **Self-Replicating Source Capsules (`pull`):** Every binary embeds a BLAKE3-verified `UPUL` source capsule. Recover verified embedded source from a binary (`1-bit` tampering is rejected immediately) and rebuild to the **exact bit-for-bit identical SHA-256** — even cross-compiling a signed Apple Silicon binary from inside a live Linux RISC-V container or WASI runtime.
 
 ### 4. Ultra-OTP Supervision Trees, Typed `protocol`s & Time-Travel Chaos
 *Erlang/OTP fault tolerance meets FoundationDB chaos testing — in ~2.2 MiB of RAM.*
@@ -57,7 +93,7 @@ UltraLang compiles itself and your software with **0 Rust, 0 C, 0 `cc`, 0 `ld`, 
 *Fewer real tokens than Python and TypeScript — with native speed and formal proofs.*
 
 - **Compact, Zero-Ceremony Design:** Compact `fmt` / `println`, `pmatch_env` envelope destructuring, `lib/net/server` (`HttpServer`), and zero-manifest hierarchical imports cut UltraLang's 5-task **`o200k_base` BPE** footprint by **`-35.4%`** (`2,659 → 1,717` tokens) — beating **Python (`1,731`)**, **TypeScript (`1,792`)**, **Go (`1,968`)**, **Elixir (`2,571`)**, **Zig (`2,977`)**, **Rust (`3,774`)**, and **C (`4,146`)**.
-- **12 Pure-UltraLang `./lib/` Packages (`78` modules, `358/358` native tests, zero C runtime deps):** `std`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, `fiber`, `actor`, `net`, `auth`, `storage`, and `trace` — auto-discovered with zero manifest boilerplate.
+- **Pure-UltraLang `./lib/` packages (currently `377/377` native library tests, zero C runtime deps):** `std`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, `fiber`, `actor`, `net`, `auth`, `storage`, and `trace` — auto-discovered with zero manifest boilerplate.
 
 ---
 
@@ -85,7 +121,7 @@ Independently audited on Mac Studio across **`122` gated cells**, **`5,898,240` 
 | A native, verifiable, traceable, live-evolving software substrate purpose-built for AI coding agents | A language meant for humans to hand-write in an editor |
 | Honest about formal verification (`exhaustive:true` when proven, `exhaustive:false` whenever bounded) and honest about benchmark gaps | A magic theorem prover or cherry-picked benchmark whitepaper |
 | Self-hosting, zero-toolchain (`0` `cc`, `0` `libc`), deterministic across 10 CPU and WebAssembly targets | A thin wrapper over LLVM, GCC, Python, or Node |
-| Proven on 36 real applications, 12 pure-UltraLang `./lib/` packages (`78` modules, `358/358` native tests), and `2,273/2,273` POSIX drop-in tests | A toy kernel or vaporware demo |
+| Historical application/differential evidence plus a current `435/435` pure-Ultra primary corpus on each supported native host | A toy kernel or vaporware demo |
 
 Want to watch live hot-swapping, Spock-mode proofs, Chaos DST shrinking, and in-browser `Stackless Fiber → WASM` compilation interactively? Explore the **Zero-Static-HUD HTML-in-Canvas pure-UltraLang WASM Playground** in [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) (live at **[ultra.leostera.dev](https://ultra.leostera.dev)**).
 
@@ -97,7 +133,7 @@ Point any coding agent at this repo with one sentence:
 
 > **"Read `.agents/AGENTS.md` and run `ultra spec`."**
 
-- **For your AI agents:** [`.agents/AGENTS.md`](.agents/AGENTS.md) — complete technical manual, CLI/toolchain reference, module system, stdlib catalog, soundness boundaries, and release ledger.
-- **For an offline pure-Ultra bootstrap candidate:** [`tools/ultraboot/README.md`](tools/ultraboot/README.md) — pinned-seed macOS ARM64/Linux adapters, deterministic ten-target packages, installed-only regeneration, and manual pure-Ultra CI; no Python/Rust/C compiler at core runtime.
+- **For your AI agents:** [`.agents/AGENTS.md`](.agents/AGENTS.md) — current native CLI/toolchain reference, module system, library map and soundness boundaries; historical releases remain in Git and RFDs.
+- **For the primary pure-Ultra toolchain:** [`tools/ultraboot/README.md`](tools/ultraboot/README.md) — pinned-seed native adapters, deterministic ten-target packages, installed-only regeneration and automatic three-host CI with real native CLI proofs.
 - **For benchmarks & honest gaps:** [`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md) — full audited Mac Studio `c84c86e` scorecard (and baseline [`docs/benchmarks/v083.md`](docs/benchmarks/v083.md)).
 - **For humans exploring interactively:** [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) — interactive Canvas demo & live WASM playground.

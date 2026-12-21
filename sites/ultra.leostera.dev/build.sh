@@ -17,19 +17,9 @@ fi
 WASM_DIR="$SITE_DIR/wasm"
 mkdir -p "$WASM_DIR"
 
-ULTRAC="${ULTRAC_BIN:-}"
-if [[ -z "$ULTRAC" ]]; then
-  for cand in \
-    "$(command -v ultrac 2>/dev/null || true)" \
-    "/tmp/ultrac_native_s3" \
-    "/tmp/ultrac_native_s2" \
-    "$REPO_ROOT/target/release/ultrac"; do
-    if [[ -n "$cand" && -x "$cand" ]]; then
-      ULTRAC="$cand"
-      break
-    fi
-  done
-fi
+# Select an explicitly verified ultraboot S3 or an explicitly installed ultrac.
+# Never silently pick an old temporary compiler or a retired build directory.
+ULTRAC="${ULTRAC_BIN:-$(command -v ultrac 2>/dev/null || true)}"
 
 if [[ -z "$ULTRAC" || ! -x "$ULTRAC" ]]; then
   echo "error: zero-cc self-hosted 'ultrac' binary not found (set ULTRAC_BIN=...)" >&2
@@ -49,9 +39,10 @@ echo "==> [2/5] Running zero-cc native inline tests on site_gen.ultra, bench_gen
 "$ULTRAC" test --native "$SITE_DIR/src/app.ultra" --lib-dir "$LIB_DIR"
 
 echo "==> [3/5] Generating index.html via pure-UltraLang src/site_gen.ultra (use web/html)"
-GEN_BIN="$(mktemp -t ultra_site_gen.XXXXXX)"
-BENCH_GEN_BIN="$(mktemp -t ultra_bench_gen.XXXXXX)"
-trap 'rm -f "$GEN_BIN" "$BENCH_GEN_BIN"' EXIT
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/ultra_site.XXXXXX")"
+GEN_BIN="$SCRATCH/site_gen"
+BENCH_GEN_BIN="$SCRATCH/bench_gen"
+trap 'rm -rf "$SCRATCH"' EXIT
 "$ULTRAC" build --native "$SITE_DIR/src/site_gen.ultra" -o "$GEN_BIN" --lib-dir "$LIB_DIR"
 "$GEN_BIN" "$SITE_DIR/index.html"
 

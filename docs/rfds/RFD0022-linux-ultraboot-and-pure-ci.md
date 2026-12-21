@@ -1,7 +1,7 @@
 # RFD0022 - Linux ultraboot and pure-Ultra CI candidate
 
 - Feature Name: `linux-ultraboot-and-pure-ci`
-- Status: Proposed (Candidate Implementation Snapshot)
+- Status: Accepted (owner-authorized primary source-toolchain cutover)
 - Author: `ultraboot`
 - Start Date: `2026-12-21`
 - Extends: `RFD0005`, `RFD0012`, `RFD0021`
@@ -285,6 +285,50 @@ remaining integration/replay obligations without changing these contracts.
 - [ ] Replay native pure-Ultra tests, first-comparison bootstrap, installed-only
       regeneration, negative controls, and public artifact verification afterward.
 
+## Owner-authorized primary source-toolchain cutover
+
+The owner explicitly authorized the atomic source cutover after `04ef5c8b`
+host dispatch and `a4d7dae163234b3e7e8ce076236d3f8382d29e3f` Linux ARM64/x86_64
+native builtins112..116 landed. The earlier candidate/checklist sections above
+are the historical rollout, not a claim that adding candidate files authorized
+deletion. This section records the subsequent decision and its narrower current
+publication scope.
+
+- Retire `crates/`, build manifests/configuration, all tracked reference-language
+  implementation/test scripts, the experimental wake harness, and obsolete
+  host-only wrappers. Preserve pure language/compiler/negative fixtures, native
+  application suites, website, pinned seed and native assembly audit sources.
+- Promote the proven native matrix to primary `ci.yml` (push main, PR, dispatch
+  and reuse). Replace release automation with explicit verified-artifact builds
+  through that same workflow; deduplicate obsolete candidate workflows.
+- This changes the source toolchain, not already-published releases. No tag,
+  release publication, signing service, installer rewrite, website deployment,
+  or `bin/ultra` alias in the compiler capsules is implied. Those release and
+  compatibility concerns from the earlier broad checklist remain separate work.
+- The new public frontend is real native `ultra`, not legacy API parity by
+  assertion: no JIT/REPL, process-socket live service, `--from` or `--against`
+  claim. Help/manual/spec describe supported native routes and explicit ULIV
+  checkpoint semantics; retained parity snapshots are historical evidence.
+- Keep compiler/runtime emission, context capacity104, builtin slots112..119,
+  host-dispatch opcode61, seed pins and mandatory inner isolation unchanged.
+  The only supplemental producer capability added is exact read/execute of the
+  already-retained actual S2, alongside S3 and existing private outputs.
+- A pure-Ultra CLI proof builds `examples/ultra/` separately with actual S2 and
+  S3, compares images, executes host-native help/spec/build/run/test/process
+  benchmark/pull/checkpoint routes, compares ten emitted outputs with S3, then
+  runs every discovered positive declaration through native `ultra test`.
+  Exact file/case identities and one matching summary are required; imports
+  cannot substitute for requested tests. Actual-S3 fixture selection and private
+  temporary roots prevent cache/producer ambiguity.
+- Before push, require clean exact-HEAD native macOS ARM64 and live Linux ARM64
+  end-to-end proofs: fresh stages, first S2==S3, installed-only closure,
+  compiler/CLI byte equality, and both discovered 435-test corpora. Native
+  x86_64 execution is a required real hosted CI job, never ARM ISA emulation.
+- Retain failed evidence as well as successes. Observe all three real primary
+  CI jobs after the non-forced push. This document specifies gates; actual
+  command journals, reports, hashes, commit IDs and hosted run/job statuses are
+  the evidence, not a prose assertion of an unobserved pass.
+
 ## Alternatives and limitations
 
 Retaining Python ctypes would leave the dependency this phase removes. A new C
@@ -297,4 +341,5 @@ util-linux requirements. OS reference oracles remain explicit test dependencies.
 No full instruction/type validity, signature authenticity, arbitrary executable
 equivalence, diverse compilation, arbitrary mode restoration, same-user race
 protection, bare-metal Linux, or unexecuted-host coverage is claimed. This is a
-tested candidate and cutover checklist, not a production cutover decision.
+tested native boundary; the primary source cutover is authorized only in the
+explicit subsequent scope above, not by the historical candidate checklist.

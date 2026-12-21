@@ -1,15 +1,14 @@
-# ultraboot — offline pure-Ultra bootstrap candidate
+# ultraboot — primary offline pure-Ultra toolchain
 
 Build, verify, package, extract, and regenerate the compiler without Python,
 Rust/C compilers, linkers, or host hash/tar/gzip tools. The driver compiles directly
 with the host-specific pinned v0.83.0 S0. Native security/process adapters remain
 explicit OS dependencies, not a new compiler backend or C runtime.
 
-Supported adapters: **macOS ARM64, Linux ARM64, Linux x86_64**. Native development
-proof covers macOS ARM64 and ARM64 Linux in a Linux VM/container. Three-host tool
-emission is separate from execution; full native x86_64/hosted CI coverage must
-not be inferred. See [RFD0022](../../docs/rfds/RFD0022-linux-ultraboot-and-pure-ci.md)
-and the [CI candidate guide](ci/README.md) for rollout and exact evidence scope.
+Supported native adapters: **macOS ARM64, Linux ARM64, Linux x86_64**. Primary CI
+requires actual execution on all three hosts, not just cross-emission or ISA
+emulation. See [RFD0022](../../docs/rfds/RFD0022-linux-ultraboot-and-pure-ci.md)
+and the [primary CI guide](ci/README.md) for the exact boundary and evidence scope.
 
 ## Authenticate S0 before execution
 
@@ -104,7 +103,12 @@ Every capsule contains `bin/ultrac` (`bin/ultrac.exe` for Windows) and
 `share/ultralang/{lib,examples/ultrac,bootstrap/seed.json,manifest.json,source-inventory.json}`.
 The **build host's** capsule also contains its native `bin/ultraboot`. Other-host
 cross-tool outputs are separate artifacts, not universally installed capsules.
-There is **no `bin/ultra` alias**. Invocations use explicit `--lib-dir`.
+There is **no `bin/ultra` alias**. Compiler invocations use explicit `--lib-dir`.
+Primary CI separately builds the real native CLI from `examples/ultra/` with
+both actual S2 and S3 producers, compares its images, runs live routes and the
+complete native CLI corpus, and retains `current-s3/native-cli/ultra-S3`.
+These CLI binaries are separate proof artifacts; compiler capsule/installer
+layouts are not silently redefined.
 
 All ten capsules and the bundle are built twice and byte-compared. Members are
 sorted; uid/gid/mtime are zero; gzip metadata is fixed. Manifests include target
@@ -177,7 +181,7 @@ no-host-hashing/no-Perl execution/read boundary.
 Cross-tool emits ultraboot for macOS ARM64, Linux ARM64, Linux x86_64, validates
 all three, pulls their source capsules, and requires exact capsule equality.
 `cross-hosts.json` records actual hashes and `foreign_execution_proved:false`.
-See [pure test contracts](tests/pure/README.md) and [manual workflows](ci/README.md).
+See [pure test contracts](tests/pure/README.md) and [primary CI](ci/README.md).
 
 ## Development tests and promotion
 
@@ -193,9 +197,10 @@ format/import validation, archive safety and interoperation. Existing archive
 oracles use Bun/system tar only in these development tests, not candidate runtime
 or orchestration. Linux tests cover native boundary and fail-closed adapters.
 
-Current Rust, Cargo, `.py` scripts, and production workflows remain untouched.
-Manual candidate workflows upload evidence but never publish/tag releases.
-[RFD0022's cutover checklist](../../docs/rfds/RFD0022-linux-ultraboot-and-pure-ci.md)
-requires native CLI parity, independent exact-commit review, real hosted native
-matrix execution, packaging/publication/rollback contracts, and separate atomic
-cutover authorization. Passing this candidate does not authorize deletion.
+The owner-authorized source cutover retires the former implementation and its
+wrappers. `ci.yml` is the primary automatic three-host native proof, with real
+CLI routes and a second discovered corpus through `ultra test`; `release.yml`
+reuses it for explicitly requested verified artifacts. Neither workflow creates
+tags, publishes a release or deploys the website. Existing published artifacts
+and installers are not republished by a source-tree cutover. See the accepted
+[RFD0022 cutover scope](../../docs/rfds/RFD0022-linux-ultraboot-and-pure-ci.md).
