@@ -96,6 +96,9 @@ end
 struct __UComp
   code: i64
   fn_map: i64
+  # Header-owned target sets: canonical call/io_call must not mix pure and IO.
+  pure_fn_map: i64
+  io_fn_map: i64
   fn_names: i64
   fn_name_off: i64
   fn_name_len: i64
@@ -172,6 +175,7 @@ struct __UComp
   fn_param_kind: i64
   fn_ret_kind: i64
   cur_fn_ret_kind: i64
+  cur_fn_is_pure: i64
   # Struct field type metadata
   field_kind: i64
   # Protocol schema & variant metadata
@@ -1649,6 +1653,10 @@ io __u_emit_builtin (c:__UComp, bid, args:vec, argc)
 io __u_parse_fn_call (c:__UComp, end_pos, fid, callee_pos)
   np = __u_tok_ptr c callee_pos
   nl = __u_tok_len c callee_pos
+  if c.cur_fn_is_pure != 0 && (map_has c.pure_fn_map np nl) == 0
+    __u_err c "pure fn cannot call a non-pure target" 37
+    return 0
+  end
   fa:vec = c.fn_arity
   arity = fa[fid]
   fpo:vec = c.fn_param_off
@@ -1688,8 +1696,25 @@ io __u_parse_fn_call (c:__UComp, end_pos, fid, callee_pos)
   c.last_expr_kind = frk[fid]; c.last_str_id = -1
   return dst
 
-# Parse a single primary/prefix atom starting at c.tpos (up to end_pos).
+# Explicit targets bypass keyword/local/builtin parsing of the callee itself.
+io __u_parse_explicit_call (c:__UComp, end_pos, callee_pos, targets)
+  if callee_pos >= end_pos || (__u_tok_kind c callee_pos) != 1
+    __u_err c "call expects a function name" 28
+    return 0
+  end
+  fid = map_get_i64 targets (__u_tok_ptr c callee_pos) (__u_tok_len c callee_pos) -1
+  if fid < 0
+    __u_err c "undefined function in call" 26
+    return 0
+  end
+  return __u_parse_fn_call c end_pos fid callee_pos
+
+# Operands preserve local call/io_call variables; parentheses start a new expression.
 io __u_parse_atom (c:__UComp, end_pos)
+  return __u_parse_atom_context c end_pos 0
+
+# Expression heads can introduce explicit calls even when the keyword is a local.
+io __u_parse_atom_context (c:__UComp, end_pos, expression_head)
   c.last_expr_kind = 0
   c.last_str_id = -1
   if c.had_err != 0 || c.tpos >= end_pos
@@ -1858,22 +1883,12 @@ io __u_parse_atom (c:__UComp, end_pos)
       __u_patch_jmp c jmp_sel (vec_len cv_sel)
       return res
     end
-    if (__u_tok_eq c pos "call" 4) != 0 && (map_has c.loc_map np nl) == 0
-      callee_pos = pos + 1
-      if callee_pos >= end_pos || (__u_tok_kind c callee_pos) != 1
-        __u_err c "call expects a function name" 28
-        return 0
-      end
-      fid = map_get_i64 c.fn_map (__u_tok_ptr c callee_pos) (__u_tok_len c callee_pos) -1
-      if fid < 0
-        __u_err c "undefined function in call" 26
-        return 0
-      end
-      return __u_parse_fn_call c end_pos fid callee_pos
+    named_call_head = expression_head != 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 1
+    if (__u_tok_eq c pos "call" 4) != 0 && (named_call_head != 0 || (map_has c.loc_map np nl) == 0)
+      return __u_parse_explicit_call c end_pos (pos + 1) c.pure_fn_map
     end
-    if (__u_tok_eq c pos "io_call" 7) != 0 && (map_has c.loc_map np nl) == 0
-      c.tpos = pos + 1
-      return __u_parse_atom c end_pos
+    if (__u_tok_eq c pos "io_call" 7) != 0 && (named_call_head != 0 || (map_has c.loc_map np nl) == 0)
+      return __u_parse_explicit_call c end_pos (pos + 1) c.io_fn_map
     end
     if (__u_tok_eq c pos "actor_ref" 9) != 0 && (map_has c.loc_map np nl) == 0
       c.tpos = pos + 1
@@ -2555,7 +2570,7 @@ io __u_parse_atom (c:__UComp, end_pos)
 
 # Precedence-climbing infix expression parser (with true short-circuiting `&&` and `||`).
 io __u_parse_expr (c:__UComp, end_pos, min_prec)
-  lhs = __u_parse_atom c end_pos
+  lhs = __u_parse_atom_context c end_pos 1
   if c.had_err != 0
     return 0
   end
@@ -5895,6 +5910,8 @@ io __u_compile_raw (src_p, src_l, err_buf)
   c = alloc __UComp
   c.code = vec_new 256
   c.fn_map = map_new
+  c.pure_fn_map = map_new
+  c.io_fn_map = map_new
   c.fn_names = bytes_new 256
   c.fn_name_off = vec_new 32
   c.fn_name_len = vec_new 32
@@ -5963,6 +5980,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
   c.fn_param_kind = vec_new 64
   c.fn_ret_kind = vec_new 32
   c.cur_fn_ret_kind = 0
+  c.cur_fn_is_pure = 0
   c.field_kind = map_new
   c.proto_map = map_new
   c.proto_names = bytes_new 64
@@ -6381,6 +6399,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
       end
       fid = c.fn_count
       map_set_i64 c.fn_map fnp fnl fid
+      if (__u_tok_eq c 0 "fn" 2) != 0
+        map_set_i64 c.pure_fn_map fnp fnl fid
+      else
+        map_set_i64 c.io_fn_map fnp fnl fid
+      end
       fb:bytes = c.fn_names
       fo:vec = c.fn_name_off
       fl:vec = c.fn_name_len
@@ -6574,6 +6597,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear c.pm_seen
       vec_clear c.pm_env
       c.cur_fn_ret_kind = 0
+      c.cur_fn_is_pure = 0
       c.next_slot = 0
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = vec_len cv
@@ -6608,6 +6632,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear c.pm_env
       frk_p2:vec = c.fn_ret_kind
       c.cur_fn_ret_kind = frk_p2[cur_fn]
+      c.cur_fn_is_pure = __u_tok_eq c 0 "fn" 2
       ar = __u_parse_fn_hdr c 1
       if c.had_err != 0; return c; end
       c.next_slot = ar

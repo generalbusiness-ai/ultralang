@@ -12,6 +12,8 @@ this checkout. No Rust source/runtime changes or downloaded compiler fallback.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -31,6 +33,11 @@ NEGATIVE_BODIES = {
     "too-few": "call leaf2 1",
     "too-many": "call leaf1 1 2",
     "zero-arg-too-many": "call leaf0 1",
+    "pure-canonical-io-target": "call side 4",
+    "pure-direct-io-target": "side 4",
+    "pure-explicit-io-target": "io_call side 4",
+    "pure-nested-canonical-io-target": "call leaf1 (call side 4)",
+    "pure-parenthesized-io-target": "add 1 (side 4)",
 }
 
 
@@ -38,8 +45,29 @@ def expected_output(x: int) -> bytes:
     values = (16, 7, 2*x + 1, 10*x + 3, 204 + 10*x, 1000*x + 234,
               10000*x + 2345, 100000*x + 23456, 1000000*x + 234567, 10000000*x + 2345678,
               210*x + 73, 20*x + 17, 10*x + 3, x + 1, 3*x,
-              20*x + 207, 30*x + 13)
+              20*x + 207, 30*x + 13,
+              x + 1, x + 1, 10*x + 7, x, x + 1, 11*x, x + 1, x)
+    return integer_lines(values)
+
+
+def integer_lines(values) -> bytes:
     return "".join(f"{value}\n" for value in values).encode()
+
+
+@dataclass(frozen=True)
+class PositiveCase:
+    name: str
+    source: Path
+    expected: Callable[[int], bytes]
+
+
+POSITIVE_CASES = (
+    PositiveCase("pure-fn-calls", FIXTURE, expected_output),
+    PositiveCase("explicit-io-call", FIXTURE.with_name("explicit_io_call.ultra"),
+                 lambda x: integer_lines((x + 1, 2*x, 2*x + 1, x + 1, x + 1, x))),
+    PositiveCase("pure-fn-named-call", FIXTURE.with_name("pure_fn_named_call.ultra"),
+                 lambda x: integer_lines((3*x, 3*x))),
+)
 
 
 class Runner:
@@ -92,47 +120,65 @@ def bootstrap(runner: Runner, seed: Path, host: boot.NativeHost, report: dict):
     return stages[1:]
 
 
-def positive_cases(runner: Runner, rust_ultra: Path, producers: list[Path], host: boot.NativeHost):
-    aot = runner.out / "rust-aot"
-    runner.run([rust_ultra, "build", FIXTURE, "-o", aot], "rust-aot-build", native=False)
+def positive_case(runner: Runner, rust_ultra: Path, producers: list[Path],
+                  host: boot.NativeHost, case: PositiveCase):
+    aot = runner.out / f"{case.name}-rust-aot"
+    runner.run([rust_ultra, "build", case.source, "-o", aot],
+               f"{case.name}-rust-aot-build", native=False)
     executables = [("rust-aot", aot)]
     for number, producer in enumerate(producers, 2):
-        output = runner.out / f"fixture-S{number}"
-        build_native(runner, producer, FIXTURE, output, host, f"fixture-build-S{number}")
+        output = runner.out / f"{case.name}-S{number}"
+        build_native(runner, producer, case.source, output, host, f"{case.name}-build-S{number}")
         executables.append((f"native-S{number}", output))
     for index, value in enumerate(INPUTS):
-        expected = expected_output(value)
-        jit = runner.run([rust_ultra, "run", FIXTURE, "main", "--", value],
-                         f"rust-jit-{index}", native=False)
+        expected = case.expected(value)
+        jit = runner.run([rust_ultra, "run", case.source, "main", "--", value],
+                         f"{case.name}-rust-jit-{index}", native=False)
         if jit.stdout != expected:
-            raise RuntimeError(f"Rust JIT differs for input {value}: {jit.stdout!r}")
+            raise RuntimeError(f"{case.name} Rust JIT differs for input {value}: {jit.stdout!r}")
         for engine, executable in executables:
-            observed = runner.run([executable, value], f"{engine}-{index}")
+            observed = runner.run([executable, value], f"{case.name}-{engine}-{index}")
             if observed.stdout != expected or observed.stderr:
-                raise RuntimeError(f"{engine} differs for input {value}: {observed.stdout!r}, {observed.stderr!r}")
-    return dict(inputs=list(INPUTS), output_values_per_input=17,
+                raise RuntimeError(f"{case.name} {engine} differs for input {value}: {observed.stdout!r}, {observed.stderr!r}")
+    return dict(name=case.name, output_values_per_input=len(case.expected(0).splitlines()))
+
+
+def positive_cases(runner: Runner, rust_ultra: Path, producers: list[Path], host: boot.NativeHost):
+    cases = [positive_case(runner, rust_ultra, producers, host, case) for case in POSITIVE_CASES]
+    return dict(inputs=list(INPUTS), cases=cases,
+                output_values_per_input=sum(case["output_values_per_input"] for case in cases),
                 engines=["rust-jit", "rust-aot", "native-S2", "native-S3"],
-                scalar_arities=list(range(9)),
-                nested_calls=True, io_fn_fn=True, explicit_callee_shadowing=True)
+                scalar_arities=list(range(9)), nested_calls=True, io_fn_fn=True,
+                explicit_callee_shadowing=True, local_call_expression_heads=True,
+                named_io_keyword_callees=True, local_io_call_expression_heads=True)
 
 
 def negative_cases(runner: Runner, rust_ultra: Path, producers: list[Path], host: boot.NativeHost):
     declarations = ("fn leaf0 () -> i64\n  7\n\n"
                     "fn leaf1 (a:i64) -> i64\n  a\n\n"
                     "fn leaf2 (a:i64, b:i64) -> i64\n  add a b\n\n")
-    for name, body in NEGATIVE_BODIES.items():
+    side = "io side (x) -> i64\n  println x\n  return x + 1\n\n"
+    # Put side AFTER bad: purity must use all collected headers, not source order.
+    sources = {name: declarations + "fn bad () -> i64\n  " + body + "\n\n" + side +
+               "io main ()\n  println (bad)\n  return 0\n"
+               for name, body in NEGATIVE_BODIES.items()}
+    sources["canonical-io-target-from-io"] = (declarations + side +
+        "io main ()\n  println (call side 4)\n  return 0\n")
+    sources["explicit-io-pure-target"] = (declarations +
+        "io main ()\n  println (io_call leaf1 4)\n  return 0\n")
+    for name, content in sources.items():
         source = runner.out / f"{name}.ultra"
-        source.write_text(declarations + "fn bad () -> i64\n  " + body +
-                          "\n\nio main ()\n  println (bad)\n  return 0\n")
+        source.write_text(content)
         runner.run([rust_ultra, "check", source], f"rust-reject-{name}", native=False, status=1)
         for number, producer in enumerate(producers, 2):
             output = runner.out / f"reject-S{number}-{name}"
             result = runner.run([producer, "build", *host.build_flags, source,
                                  "--lib-dir", ROOT / "lib", "-o", output],
                                 f"native-reject-S{number}-{name}", status=1)
-            if output.exists() or b"compile error" not in result.stderr:
+            if output.exists() or result.stdout or b"compile error" not in result.stderr:
                 raise RuntimeError(f"invalid call did not fail before emission: {name}")
-    return dict(cases=list(NEGATIVE_BODIES), engines=["rust-check", "native-S2", "native-S3"])
+    return dict(cases=list(sources), engines=["rust-check", "native-S2", "native-S3"],
+                purity_rejected_before_emission=True)
 
 
 def main():
@@ -153,7 +199,9 @@ def main():
     report = dict(base_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                   source_diff_sha256=hashlib.sha256(subprocess.check_output(["git", "diff", "HEAD"], cwd=ROOT)).hexdigest(),
                   compiler_ir_sha256=boot.digest(ROOT / "lib/compiler/ir.ultra"),
-                  fixture_sha256=boot.digest(FIXTURE), host=host.value, seed_sha256=pin.sha256,
+                  fixture_sha256=boot.digest(FIXTURE),
+                  fixture_hashes={case.name: boot.digest(case.source) for case in POSITIVE_CASES},
+                  host=host.value, seed_sha256=pin.sha256,
                   rust_reference_sha256=boot.digest(rust_ultra), passed=False)
     try:
         producers = bootstrap(runner, seed, host, report)
