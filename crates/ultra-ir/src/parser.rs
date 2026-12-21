@@ -23,6 +23,10 @@ pub const BUILTIN_LIBS: &[(&str, &str)] = &[
         include_str!("../../../lib/actor/mailbox.ultra"),
     ),
     (
+        "actor/mt_runtime",
+        include_str!("../../../lib/actor/mt_runtime.ultra"),
+    ),
+    (
         "actor/registry",
         include_str!("../../../lib/actor/registry.ultra"),
     ),
@@ -73,6 +77,14 @@ pub const BUILTIN_LIBS: &[(&str, &str)] = &[
     (
         "compiler/macos_x86_64",
         include_str!("../../../lib/compiler/macos_x86_64.ultra"),
+    ),
+    (
+        "compiler/native_execv",
+        include_str!("../../../lib/compiler/native_execv.ultra"),
+    ),
+    (
+        "compiler/native_temp_artifact",
+        include_str!("../../../lib/compiler/native_temp_artifact.ultra"),
     ),
     (
         "compiler/riscv64",
