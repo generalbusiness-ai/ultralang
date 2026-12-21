@@ -135,7 +135,7 @@ def git_info(repo_root: Path) -> dict[str, Any]:
     def _git(args: list[str]) -> str | None:
         try:
             res = subprocess.run(
-                ["git", *args],
+                ["git", "--no-optional-locks", *args],
                 cwd=str(repo_root),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

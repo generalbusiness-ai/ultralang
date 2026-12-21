@@ -285,6 +285,115 @@ CI, release, installer, or website edits are authorized merely by this candidate
 The coordinator retains integration sequencing; no push/tag/deploy occurs from this
 concurrency worktree without authorization.
 
+## Executable Cutover Acceptance Protocol
+
+`scripts/test_bootstrap.py --cutover-matrix SEED --out NEW_DIRECTORY` is an acceptance
+**tool**, not cutover authorization. It runs the contract tests and a fresh isolated
+producer build before replaying any consumer proof. The output must be outside the
+checkout and must not exist. It never stages, resets, pushes, edits defaults or changes
+source files; Git metadata queries disable optional index refresh locks. The result is:
+
+- `candidate_pipeline: PASS` only for the freshly executed producer candidate gates;
+- `full_cutover: READY` / exit 0 only when every required case is satisfied;
+- `BLOCKED` / exit 2 for missing, unapproved, unknown or unsupported mandatory contracts;
+- `FAIL` / exit 1 for malformed, stale, mismatched or failed executable evidence.
+
+An unclean/unknown source revision blocks before producer execution (`NOT_RUN`). A
+producer failure cannot become candidate PASS. `readiness.json` retains the gate owners,
+missing case IDs, failures, blockers, exact source revision/inventory and replay records.
+The optional `--json-output` must also be new and outside both the source checkout and
+reserved proof output tree in matrix mode. No force/skip-to-green
+flag exists. A native entry absent from this source tree necessarily blocks full cutover.
+
+### Registry and Trust Boundary
+
+Production accepts only canonical paths in `CUTOVER_HARNESSES`: a reviewed Python
+harness **and** its separate reviewed expected-observation JSON, both tracked at the exact
+clean combined source. Each requires a registry-pinned SHA-256 matching its source blob;
+being tracked, having a recognizable filename, or self-reporting approval is insufficient.
+The current entries are **pending slots, not approvals**: their fingerprints are unset.
+The proposed paths and scopes must be confirmed by their owners and independently
+reviewed before registering actual native-cutover proofs. `--proof-harness` only selects
+among those slots; it cannot introduce a script, registry, expected values or fixture.
+
+The trust basis is reviewed controller/harness code plus approved concrete expectations,
+not adversarial attestation of that code. A dishonest approved controller could fabricate
+process records; this protocol does not claim otherwise. Registry approval must examine
+fixture contents, actual execution/environment selection, isolation and coverage, not
+only the JSON reader. Positive protocol fixtures are synthetic **unit/internal data**,
+explicitly rejected by production evaluation, and cannot be selected through CLI flags.
+They demonstrate that the evaluator can derive READY from a complete valid protocol,
+not that any native CLI currently satisfies it.
+
+### Fresh Harness Interface and Source-Built Consumer Lineage
+
+The driver invokes the registered harness as:
+
+```sh
+python3 -B REGISTERED_HARNESS --cutover-context CONTEXT.json --cutover-result RESULT.json
+```
+
+`CONTEXT.json` contains a fresh nonce, exact revision, full compiler/library/native-entry
+inventory and its digest, byte-exact committed Python-controller fingerprints, canonical
+`examples/ultra` native entry, producer S3 path/hash,
+reviewed harness/observation fingerprints, and an exclusive harness output directory.
+`RESULT.json` uses schema version 1 and echoes the nonce/revision/tree/harness/observation
+bindings. It contains individual `artifacts`, `cases`, and optional `unsupported_cases`;
+aggregate booleans, assertion strings and inherited test totals do not qualify a case.
+
+Each native CLI artifact records **exactly S1, S2 and S3** with distinct fresh regular-file
+paths, actual file hashes, current source bindings and `produced_by` process records.
+The fresh producer S3 builds the actual current native entry into consumer S1; consumer
+S1 builds that same entry into S2; consumer S2 builds it into S3. Initial S1 compilation
+uses the producer's actual `ultrac SOURCE --native ...` interface; subsequent consumer
+stages use `ultra build SOURCE ...`, never an invented `ultrac build` command. The entry
+may be its canonical directory or `main.ultra` file. Current S2/S3 use the same source/options and must be byte-identical on the first comparison. This requirement
+is the developer CLI's own source-build contract: ordinary fixture programs and website
+bundles are **not** required to self-build, and repeatedly compiling a generic fixture
+cannot stand in for consumer lineage. Canonical source-build argv has one actual native
+entry input, explicit `--lib-dir` for current source libraries and explicit `-o`; source
+build environment is exactly `PATH=""` plus `_` naming that actual previous compiler.
+Rust/reference/oracle processes cannot occupy a native-build stage. The final consumer
+must not be a renamed producer, and its registered container/architecture is revalidated.
+
+Native execution records include role, explicit argv array, absolute cwd, actual minimal
+environment, executable digest at invocation, actual isolation-profile digest, integer
+exit status and byte-faithful
+base64 stdout/stderr. Each case names its actual final consumer S3 artifact/hash and
+runs that registered S3 path, not an earlier generation with a new label. Installed
+proofs must retain this final-generation identity through the actual installation.
+The old-stage security-regression test remains mandatory even if stage bytes converge.
+Fixture/installer/oracle orchestration is separate from native producer lineage; trusted
+host environment secrets are not serialized as if they were compiler environments.
+
+### Concrete Expected Observations and Coverage
+
+The registry-owned JSON has `schema_version: 1` and a `cases` map. Each case specifies
+ordered `commands` with concrete `argv_tail`, expected integer `returncode`, and expected
+`stdout`/`stderr` observations (`exact`/`contains` base64 bytes, or a reviewed full-match
+byte regex). Literal arguments remain literals; approved `work_path`/`source_path`
+descriptors bind dynamic paths without shell interpolation. Optional `files` require
+actual approved bytes or a SHA-256; `absent_paths` observes cleanup. Paths cannot escape
+the exclusive proof directory or read-only current source root. Expected outcomes come
+from the reviewed registry file, never from the harness's own claimed expected status.
+The evaluator checks actual command modes, scenario minima, safe-and-negative outcomes,
+source-preservation bytes, cleanup and migration/install file observations. A nonempty
+`assertions` list or a wrong program that merely exits successfully cannot satisfy these.
+
+The mandatory inventory retains final-generation alias/namespace/imported-checker/exec/
+temporary-lifecycle regressions and every public CLI/live contract listed above. It also
+requires both glibc and musl installer environments for each supported Linux architecture,
+macOS ARM64 and Windows x86-64 native installation, Rust-regression migration, explicit
+seed provenance, fresh pinned website WASM, source-matched default dev/CI/release/install
+contracts and independent review. Ten emitted compiler targets still receive structural
+checks; that is not ten foreign full-CLI execution claims. Adding/retiring a public
+platform or feature requires an explicit reviewed contract/registry change, not a skip.
+Current checker/runtime/live or lifecycle limitations must be reported as unsupported
+and keep the gate BLOCKED. No manual status can retire these promises.
+
+READY proves the registered executable acceptance for the proposed combined source.
+It neither grants review clearance nor automatically changes main, release or defaults.
+
 ## Drawbacks and Alternatives
 
 - Python and POSIX orchestration remain dependencies; porting the driver to UltraLang is

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
+from dataclasses import dataclass
 import io
 import json
 import os
 import random
+import re
+import secrets
 from pathlib import Path
 import shutil
 import struct
@@ -806,6 +810,169 @@ class BootstrapContracts(unittest.TestCase):
         self.assertFalse((out / "candidate-manifest.json").exists())
         self.assertFalse(list(out.glob("*.tar.gz")))
 
+    def test_cutover_unit_protocol_can_satisfy_matrix_but_production_rejects_it(self):
+        context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
+        with self.assertRaisesRegex(RuntimeError, "unit protocol fixture"):
+            validate_cutover_bundle(bundle, context, work, expected, frozenset(CUTOVER_CASES))
+        cases = validate_cutover_bundle(bundle, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+        result = assess_cutover_cases(True, cases, [])
+        self.assertTrue(result["ready"])  # UNIT protocol only: not a real executable/native proof.
+        self.assertEqual(result["full_cutover"], "READY")
+        self.assertFalse(assess_cutover_cases(True, {}, [])["ready"])
+        self.assertEqual(assess_cutover_cases(True, {}, [])["full_cutover"], "BLOCKED")
+        self.assertEqual(assess_cutover_cases(True, cases, ["mismatched proof"])["full_cutover"], "FAIL")
+        self.assertEqual(set(CUTOVER_REQUIRED_VERBS), CUTOVER_CASES)
+
+    def test_cutover_rejects_stale_source_stage_and_s1_security_commands(self):
+        context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
+        for mutate in (lambda b: b.update(source_revision="0" * 40),
+                       lambda b: b.update(source_tree_sha256="0" * 64),
+                       lambda b: b.update(harness_source_sha256="0" * 64),
+                       lambda b: b.update(observations_sha256="0" * 64),
+                       lambda b: b["artifacts"][0]["stages"]["S2"].update(sha256="0" * 64),
+                       lambda b: b["cases"][0]["commands"][0].update(stdout_base64="!malformed!"),
+                       lambda b: b["cases"][0]["commands"][0].update(cwd=None),
+                       lambda b: b["cases"][0]["commands"][0].update(executable_sha256="0" * 64),
+                       lambda b: b["cases"][0]["commands"][0].update(profile_sha256="not-an-isolation-profile"),
+                       lambda b: b["cases"][0]["commands"][0]["environment"].update(PATH="/usr/bin"),
+                       lambda b: b["artifacts"][0]["stages"]["S2"]["produced_by"]["environment"].update(ULTRA_LIB_PATH="/oracle"),
+                       lambda b: b["artifacts"][0]["stages"]["S2"]["produced_by"]["argv"].extend(["--lib-dir", "/oracle"]),
+                       lambda b: b.update(nonce="old replay"),
+                       lambda b: b["cases"][0].update(stage="S1"),
+                       lambda b: b["cases"][0]["commands"][0]["argv"].__setitem__(0, b["artifacts"][0]["stages"]["S1"]["path"])):
+            changed = json.loads(json.dumps(bundle))
+            mutate(changed)
+            with self.assertRaises(RuntimeError):
+                validate_cutover_bundle(changed, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+
+    def test_cutover_cannot_use_generic_fixture_or_rust_oracle_as_consumer_lineage(self):
+        context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
+        for mode in ("generic", "extra-unused-entry", "oracle-role", "changed-options"):
+            changed = json.loads(json.dumps(bundle))
+            command = changed["artifacts"][0]["stages"]["S1"]["produced_by"]
+            if mode == "generic":
+                command["argv"][2] = str(work / "generic-fixture.ultra")
+            elif mode == "extra-unused-entry":
+                command["argv"].insert(2, str(work / "generic-fixture.ultra"))
+            elif mode == "oracle-role":
+                command["role"] = "fixture-oracle"
+            else:
+                changed["artifacts"][0]["stages"]["S3"]["produced_by"]["argv"].append("--strip")
+            with self.subTest(mode=mode), self.assertRaises(RuntimeError):
+                validate_cutover_bundle(changed, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+
+    def test_cutover_evaluates_approved_observations_not_green_assertion_strings(self):
+        context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
+        case = bundle["cases"][0]
+        case["assertions"] = [{"id": "everything passes", "passed": True}]
+        case["commands"][0]["stdout_base64"] = base64.b64encode(b"WRONG ACTUAL OUTPUT").decode()
+        with self.assertRaisesRegex(RuntimeError, "observed stream differs"):
+            validate_cutover_bundle(bundle, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+        context2, bundle2, expected2, work2 = unit_cutover_protocol_fixture(self.root / "second")
+        (work2 / "relative-source.ultra").write_bytes(b"clobbered source despite reported success")
+        with self.assertRaisesRegex(RuntimeError, "file bytes changed"):
+            validate_cutover_bundle(bundle2, context2, work2, expected2, frozenset(CUTOVER_CASES), _unit_protocol=True)
+
+    def test_cutover_requires_negative_behaviors_and_concrete_install_migration_observations(self):
+        import copy
+        context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
+        changed, weaker = copy.deepcopy(bundle), copy.deepcopy(expected)
+        for case in changed["cases"]:
+            if case["id"] == "checker-soundness-and-honest-bounds":
+                for command in case["commands"]:
+                    command["returncode"] = 0
+        for command in weaker["cases"]["checker-soundness-and-honest-bounds"]["commands"]:
+            command["returncode"] = 0
+        with self.assertRaisesRegex(RuntimeError, "safe AND failing/unsupported"):
+            validate_cutover_bundle(changed, context, work, weaker, frozenset(CUTOVER_CASES), _unit_protocol=True)
+        weaker = copy.deepcopy(expected)
+        weaker["cases"]["native-only-development-ci-release-install"]["files"] = []
+        with self.assertRaisesRegex(RuntimeError, "concrete installation/migration/source"):
+            validate_cutover_bundle(bundle, context, work, weaker, frozenset(CUTOVER_CASES), _unit_protocol=True)
+
+    def test_cutover_production_registry_has_no_arbitrary_tracked_script_or_force_flag(self):
+        with self.assertRaisesRegex(RuntimeError, "canonical registry"):
+            registered_cutover_harness(boot.ROOT, Path("scripts/test_bootstrap.py"))
+        pending = HarnessRegistration("scripts/test_bootstrap.py", "bootstrap/seed.json", frozenset())
+        with self.assertRaisesRegex(ProofBlocked, "fingerprints not approved"):
+            registered_cutover_harness(boot.ROOT, Path("scripts/test_bootstrap.py"), (pending,))
+        mismatched = HarnessRegistration("scripts/test_bootstrap.py", "bootstrap/seed.json", frozenset(), "0" * 64, "1" * 64)
+        with self.assertRaisesRegex(RuntimeError, "reviewed registry fingerprints"):
+            registered_cutover_harness(boot.ROOT, Path("scripts/test_bootstrap.py"), (mismatched,))
+        for forbidden_override in ("--force-ready", "--unit-protocol"):
+            result = subprocess.run([sys.executable, "-B", str(boot.ROOT / "scripts/test_bootstrap.py"), forbidden_override], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"unrecognized arguments", result.stderr)
+
+    def test_cutover_missing_unknown_and_unsupported_contracts_remain_blocked(self):
+        context, bundle, expected, work = unit_cutover_protocol_fixture(self.root)
+        changed = json.loads(json.dumps(bundle))
+        changed["cases"][0]["id"] = "unknown-mandatory-contract"
+        with self.assertRaises(ProofBlocked):
+            validate_cutover_bundle(changed, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+        cases = validate_cutover_bundle(bundle, context, work, expected, frozenset(CUTOVER_CASES), _unit_protocol=True)
+        cases.pop("run-repl")
+        result = assess_cutover_cases(True, cases, [])
+        self.assertEqual(result["full_cutover"], "BLOCKED")
+        self.assertIn("run-repl", next(row for row in result["gates"] if row["id"] == "public-cli")["missing_cases"])
+        unsupported = dict(bundle, cases=[], unsupported_cases=["run-repl"])
+        self.assertEqual(validate_cutover_bundle(unsupported, context, work, expected,
+                         frozenset(CUTOVER_CASES), _unit_protocol=True), {})
+        self.assertEqual(assess_cutover_cases(True, {}, [], ["unsupported run-repl"])["full_cutover"], "BLOCKED")
+
+    def test_cutover_cli_rejects_source_and_proof_output_json_aliases_before_execution(self):
+        source_output = boot.ROOT / "UNIT-cutover-report-must-not-create.json"
+        self.assertFalse(source_output.exists())
+        proof_root = self.root / "fresh-proof-output"
+        for output in (source_output, proof_root / "producer/report.json"):
+            argv = [sys.executable, "-B", str(boot.ROOT / "scripts/test_bootstrap.py"),
+                    "--cutover-matrix", str(self.root / "missing-seed"), "--out", str(proof_root), "--json-output", str(output)]
+            result = subprocess.run(argv, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"outside the source checkout", result.stderr)
+        self.assertFalse(source_output.exists())
+        self.assertFalse(proof_root.exists())
+
+    def test_git_provenance_queries_disable_optional_index_mutation(self):
+        helpers = boot.release_helpers()
+        with patch.object(helpers.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "UNIT", "")) as run:
+            helpers.git_info(boot.ROOT)
+        self.assertTrue(run.call_args_list)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][:2], ["git", "--no-optional-locks"])
+
+    def test_cutover_registry_accepts_matching_tracked_reviewed_blobs_in_unit_repo_only(self):
+        source = self.root / "UNIT-registry-repo"
+        source.mkdir()
+        harness = source / "UNIT-harness.py"
+        harness.write_text("raise RuntimeError('UNIT metadata fixture; never execute')\n")
+        observations = source / "UNIT-expected.json"
+        observations.write_text(json.dumps({"schema_version": 1, "cases": {}}))
+        for argv in (["git", "init", "-q"], ["git", "add", "UNIT-harness.py", "UNIT-expected.json"],
+                     ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=Unit Fixture", "-c", "user.email=unit@example.invalid", "commit", "-qm", "UNIT fixture"]):
+            subprocess.run(argv, cwd=source, capture_output=True, check=True)
+        registration = HarnessRegistration("UNIT-harness.py", "UNIT-expected.json", frozenset(),
+                                           boot.digest(harness), boot.digest(observations))
+        approved, path, policy = registered_cutover_harness(source, Path("UNIT-harness.py"), (registration,))
+        self.assertEqual(approved, registration)
+        self.assertEqual(path, harness.resolve())
+        self.assertEqual(policy["cases"], {})
+        self.assertEqual(assess_cutover_cases(True, {}, [])["full_cutover"], "BLOCKED")
+
+    def test_cutover_output_is_exclusive_and_never_mutates_source_or_existing_results(self):
+        existing = self.root / "existing-results"
+        existing.mkdir()
+        marker = existing / "readiness.json"
+        marker.write_bytes(b"preserve existing user result")
+        with self.assertRaisesRegex(RuntimeError, "refusing to clobber"):
+            run_cutover_matrix(self.root / "missing seed", existing, [])
+        self.assertEqual(marker.read_bytes(), b"preserve existing user result")
+        inside_source = boot.ROOT / "cutover-output-must-not-be-created"
+        self.assertFalse(inside_source.exists())
+        with self.assertRaisesRegex(RuntimeError, "outside the source checkout"):
+            run_cutover_matrix(self.root / "missing seed", inside_source, [])
+        self.assertFalse(inside_source.exists())
+
     def test_selfhost_runner_forwarding_spaces_next_stage_and_failure(self):
         # This fake compiler exercises routing, not compiler correctness. Real proof is
         # --integration. Gate 4 MUST execute its emitted compiler through the runner.
@@ -891,6 +1058,606 @@ def real_target_regressions(directory: Path, output: Path):
         "scope": "bounded container/target validation, NOT foreign execution", "cases": cases}, indent=2) + "\n")
 
 
+# Cutover cases are required contracts, not manually editable status flags. Harnesses
+# from the exact clean source revision must freshly produce stage-bound executable proofs.
+CUTOVER_GATES = (
+    ("native-source", "3c0d8ae4", ("native-source-fixedpoint-final-artifact",)),
+    ("native-review-regressions", "3c0d8ae4 / b5b16442", (
+        "source-output-aliases", "resolved-library-identity-conflicts", "imported-state-checker-coverage",
+        "exec-failure-versus-program-127", "exclusive-temporary-artifact-lifecycle")),
+    ("public-cli", "3c0d8ae4", (
+        "spec-grammar-coverage", "checker-soundness-and-honest-bounds", "check-against-live",
+        "test-discovery-filter-isolation", "run-entry-and-json", "run-repl", "run-bench",
+        "build-native-and-live-snapshot", "inspect-swap-rollback-live", "pull-live-and-artifacts",
+        "advertised-target-policy")),
+    ("linux-proof", "6bac4ef4", ("linux-arm64-glibc-enforced-execution-install", "linux-arm64-musl-enforced-execution-install",
+                                         "linux-x86_64-glibc-enforced-execution-install", "linux-x86_64-musl-enforced-execution-install")),
+    ("other-platform-proof", "unassigned", ("macos-arm64-native-install", "windows-x86_64-native-install")),
+    ("regression-migration", "unassigned", ("rust-regression-inventory-covered",)),
+    ("seed-provenance", "unassigned / maintainer", ("seed-immutable-maintainer-provenance",)),
+    ("website-pin", "unassigned", ("site-pinned-current-wasm",)),
+    ("atomic-defaults", "coordinator / ownership unreserved", ("native-only-development-ci-release-install",)),
+    ("independent-review", "coordinator / independent reviewers", ("reviewed-code-and-final-stage",)),
+)
+CUTOVER_CASES = {case for _, _, cases in CUTOVER_GATES for case in cases}
+CUTOVER_REQUIRED_VERBS = {
+    "native-source-fixedpoint-final-artifact": {"spec"}, "source-output-aliases": {"build"},
+    "resolved-library-identity-conflicts": {"check"}, "imported-state-checker-coverage": {"check"},
+    "exec-failure-versus-program-127": {"run"}, "exclusive-temporary-artifact-lifecycle": {"run"},
+    "spec-grammar-coverage": {"spec"}, "checker-soundness-and-honest-bounds": {"check"},
+    "check-against-live": {"check"}, "test-discovery-filter-isolation": {"test"},
+    "run-entry-and-json": {"run"}, "run-repl": {"run"}, "run-bench": {"run"},
+    "build-native-and-live-snapshot": {"build"}, "inspect-swap-rollback-live": {"inspect", "swap", "rollback"},
+    "pull-live-and-artifacts": {"pull"}, "advertised-target-policy": {"spec", "build"},
+    "linux-arm64-glibc-enforced-execution-install": {"spec", "check", "test", "build", "run"},
+    "linux-arm64-musl-enforced-execution-install": {"spec", "check", "test", "build", "run"},
+    "linux-x86_64-glibc-enforced-execution-install": {"spec", "check", "test", "build", "run"},
+    "linux-x86_64-musl-enforced-execution-install": {"spec", "check", "test", "build", "run"},
+    "macos-arm64-native-install": {"spec", "check", "test", "build", "run"},
+    "windows-x86_64-native-install": {"spec", "check", "test", "build", "run"},
+    "rust-regression-inventory-covered": {"test"}, "seed-immutable-maintainer-provenance": {"build"},
+    "site-pinned-current-wasm": {"build"}, "native-only-development-ci-release-install": {"spec", "build", "test"},
+    "reviewed-code-and-final-stage": {"spec", "check"},
+}
+CUTOVER_REQUIRED_FLAGS = {"check-against-live": "--against", "test-discovery-filter-isolation": "--filter",
+                          "run-repl": "--repl", "run-bench": "--bench", "build-native-and-live-snapshot": "--from"}
+CUTOVER_PLATFORM_CASES = {"linux-arm64-glibc-enforced-execution-install": "linux-arm64",
+                          "linux-arm64-musl-enforced-execution-install": "linux-arm64",
+                          "linux-x86_64-glibc-enforced-execution-install": "linux-x86_64",
+                          "linux-x86_64-musl-enforced-execution-install": "linux-x86_64",
+                          "macos-arm64-native-install": "macos-arm64", "windows-x86_64-native-install": "windows-x86_64"}
+CUTOVER_POSITIVE_NEGATIVE_CASES = frozenset({"resolved-library-identity-conflicts", "imported-state-checker-coverage",
+    "checker-soundness-and-honest-bounds", "test-discovery-filter-isolation", "run-entry-and-json",
+    "exclusive-temporary-artifact-lifecycle"})
+CUTOVER_MIN_COMMANDS = {"source-output-aliases": 2, "resolved-library-identity-conflicts": 3,
+    "imported-state-checker-coverage": 2, "checker-soundness-and-honest-bounds": 3,
+    "test-discovery-filter-isolation": 3, "run-entry-and-json": 3, "build-native-and-live-snapshot": 2,
+    "exclusive-temporary-artifact-lifecycle": 2}
+CUTOVER_MIN_FILES = {"source-output-aliases": 2, "exclusive-temporary-artifact-lifecycle": 1,
+    "native-only-development-ci-release-install": 4,
+    "rust-regression-inventory-covered": 1, "seed-immutable-maintainer-provenance": 1,
+    "site-pinned-current-wasm": 2, "reviewed-code-and-final-stage": 1,
+    **{case: 2 for case in CUTOVER_PLATFORM_CASES}}
+
+
+@dataclass(frozen=True)
+class HarnessRegistration:
+    path: str
+    observations_path: str
+    cases: frozenset[str]
+    code_sha256: str | None = None
+    observations_sha256: str | None = None
+
+
+# Canonical slots are NOT approvals. Hashes are populated only by a reviewed code+
+# registry decision. Current candidate infrastructure has no approved native-cutover
+# harness, so real CLI mode blocks rather than accept any arbitrary tracked Python file.
+CUTOVER_HARNESSES = (
+    HarnessRegistration("tests/native_cli/test_contract.py", "tests/native_cli/cutover_expected.json",
+        frozenset(case for gate, _, cases in CUTOVER_GATES if gate in ("native-source", "public-cli") for case in cases)),
+    HarnessRegistration("tests/native_cli/fixtures/test_loader.py", "tests/native_cli/fixtures/cutover_expected.json",
+        frozenset(case for gate, _, cases in CUTOVER_GATES if gate == "native-review-regressions" for case in cases)),
+    HarnessRegistration("scripts/test_bootstrap_linux.py", "tests/cutover/linux_expected.json",
+        frozenset(case for gate, _, cases in CUTOVER_GATES if gate == "linux-proof" for case in cases)),
+    HarnessRegistration("tests/cutover/test_platforms.py", "tests/cutover/platforms_expected.json",
+        frozenset(case for gate, _, cases in CUTOVER_GATES if gate == "other-platform-proof" for case in cases)),
+    HarnessRegistration("tests/cutover/test_transition.py", "tests/cutover/transition_expected.json",
+        frozenset(case for gate, _, cases in CUTOVER_GATES
+                  if gate in ("regression-migration", "seed-provenance", "website-pin", "atomic-defaults", "independent-review")
+                  for case in cases)),
+)
+
+
+class ProofBlocked(RuntimeError):
+    """Missing/unimplemented/unapproved evidence, not a malformed proof or override."""
+
+
+def proof_require(condition, message):
+    if not condition:
+        raise RuntimeError(f"invalid cutover executable proof: {message}")
+
+
+def cutover_inventory(root: Path) -> dict[str, str]:
+    inventory = boot.source_inventory(root)
+    inventory.update({str(path.relative_to(root)): boot.digest(path)
+                      for path in sorted((root / "examples/ultra").rglob("*.ultra"))})
+    return inventory
+
+
+def cutover_controllers(root: Path) -> dict:
+    """Bind controllers to committed bytes, not merely to compiler-library inventory."""
+    controllers = {}
+    for path in sorted((root / "scripts").glob("*.py")):
+        relative = path.relative_to(root).as_posix()
+        committed = subprocess.run(["git", "--no-optional-locks", "show", f"HEAD:{relative}"], cwd=root, capture_output=True)
+        proof_require(committed.returncode == 0 and committed.stdout == path.read_bytes(),
+                      f"controller is not byte-equal to committed source: {relative}")
+        controllers[relative] = {"sha256": boot.digest(path), "bytes": path.stat().st_size}
+    return controllers
+
+
+def proof_command(record: dict) -> list[str]:
+    proof_require(isinstance(record, dict), "command must be an object")
+    argv = record.get("argv")
+    proof_require(isinstance(argv, list) and argv and
+                  all(isinstance(arg, str) and "\0" not in arg for arg in argv), "invalid explicit command argv")
+    proof_require(Path(argv[0]).is_absolute(), "command executable must be absolute")
+    proof_require(isinstance(record.get("executable_sha256"), str) and
+                  re.fullmatch(r"[0-9a-f]{64}", record["executable_sha256"]) is not None,
+                  "command lacks executable digest at invocation")
+    proof_require(type(record.get("returncode")) is int, "command lacks actual exit status")
+    proof_require(isinstance(record.get("cwd"), str) and Path(record["cwd"]).is_absolute(), "command lacks actual absolute cwd")
+    environment = record.get("environment")
+    proof_require(isinstance(environment, dict) and environment.get("PATH") == "" and environment.get("_") == argv[0] and
+                  all(isinstance(key, str) and isinstance(value, str) for key, value in environment.items()),
+                  "command lacks actual minimal environment")
+    proof_require(isinstance(record.get("profile_sha256"), str) and
+                  re.fullmatch(r"[0-9a-f]{64}", record["profile_sha256"]) is not None, "command lacks actual isolation profile identity")
+    for key in ("stdout_base64", "stderr_base64"):
+        proof_require(isinstance(record.get(key), str), f"missing raw {key}")
+        try:
+            base64.b64decode(record[key], validate=True)
+        except ValueError as error:
+            raise RuntimeError(f"invalid cutover executable proof: malformed {key}") from error
+    return argv
+
+
+def proof_path(value, work: Path) -> Path:
+    proof_require(isinstance(value, str), "artifact path must be a string")
+    path = Path(value)
+    proof_require(path.is_absolute() and not path.is_symlink() and path.is_file(), "artifact is absent/not a fresh regular file")
+    resolved = path.resolve()
+    proof_require(resolved.is_relative_to(work.resolve()), "artifact escapes fresh harness output directory")
+    return resolved
+
+
+def expected_stream(actual: bytes, expected: dict) -> None:
+    proof_require(isinstance(expected, dict), "missing registry-owned stream expectation")
+    mode = expected.get("mode")
+    if mode in ("exact", "contains"):
+        proof_require(isinstance(expected.get("base64"), str), "missing concrete expected bytes")
+        wanted = base64.b64decode(expected["base64"], validate=True)
+        proof_require(mode == "exact" or wanted, "universal empty contains expectation")
+        proof_require(actual == wanted if mode == "exact" else wanted in actual, "observed stream differs from approved expected bytes")
+    elif mode == "regex":
+        pattern = expected.get("pattern")
+        proof_require(isinstance(pattern, str) and pattern and pattern not in (".*", "^.*$", "[\\s\\S]*"),
+                      "unconstrained stream expectation")
+        proof_require(re.fullmatch(pattern.encode(), actual, re.DOTALL) is not None,
+                      "observed stream differs from approved expected pattern")
+    else:
+        raise RuntimeError("invalid cutover executable proof: unsupported expected stream observation")
+
+
+def expected_path(description: dict, context: dict, work: Path) -> Path:
+    proof_require(isinstance(description, dict), "missing approved path observation")
+    proof_require(("work_path" in description) != ("source_path" in description), "path observation requires exactly one approved root")
+    if "work_path" in description:
+        root, relative = work.resolve(), description["work_path"]
+    elif "source_path" in description:
+        root, relative = Path(context["source_root"]).resolve(), description["source_path"]
+    else:
+        raise RuntimeError("invalid cutover executable proof: path observation lacks approved root")
+    proof_require(isinstance(relative, str) and not Path(relative).is_absolute(), "observation path must be relative")
+    path = (root / relative).resolve()
+    proof_require(path.is_relative_to(root), "observation escapes approved path root")
+    return path
+
+
+def check_case_observations(case: dict, expected: dict, artifact: dict, context: dict, work: Path) -> tuple[int, int]:
+    proof_require(isinstance(expected, dict), "case has no registry-owned concrete expectations")
+    commands, wanted = case.get("commands"), expected.get("commands")
+    proof_require(isinstance(commands, list) and commands and isinstance(wanted, list) and
+                  len(commands) == len(wanted), "missing/mismatched actual command observations")
+    proof_require(len(commands) >= CUTOVER_MIN_COMMANDS.get(case["id"], 1), "required concrete scenario variants not exercised")
+    codes = {command.get("returncode") for command in commands if isinstance(command, dict)}
+    if case["id"] in CUTOVER_POSITIVE_NEGATIVE_CASES:
+        proof_require(0 in codes and any(code != 0 for code in codes), "missing safe AND failing/unsupported command observations")
+    for command, expectation in zip(commands, wanted):
+        argv = proof_command(command)
+        proof_require(command.get("role") == "native-cli", "fixture/oracle command cannot qualify as native CLI proof")
+        proof_require(Path(argv[0]).resolve() == artifact["path"] and command["executable_sha256"] == artifact["sha256"],
+                      "security/command proof ran another generation/bytes (not final S3)")
+        proof_require(isinstance(expectation, dict) and type(expectation.get("returncode")) is int and
+                      command["returncode"] == expectation["returncode"], "observed exit differs from approved expected outcome")
+        tail = expectation.get("argv_tail")
+        proof_require(isinstance(tail, list) and len(tail) == len(argv) - 1, "missing approved command arguments")
+        for actual_arg, expected_arg in zip(argv[1:], tail):
+            if isinstance(expected_arg, str):
+                proof_require(actual_arg == expected_arg, "command argument differs from approved case")
+            elif isinstance(expected_arg, dict) and set(expected_arg) == {"regex"}:
+                pattern = expected_arg["regex"]
+                proof_require(isinstance(pattern, str) and pattern and re.fullmatch(pattern, actual_arg) is not None,
+                              "command argument does not match approved case")
+            else:
+                path = expected_path(expected_arg, context, work)
+                cwd = Path(command.get("cwd", "")).resolve()
+                proof_require((Path(actual_arg) if Path(actual_arg).is_absolute() else cwd / actual_arg).resolve() == path,
+                              "command consumed another fixture/source path")
+        expected_stream(base64.b64decode(command["stdout_base64"], validate=True), expectation.get("stdout"))
+        expected_stream(base64.b64decode(command["stderr_base64"], validate=True), expectation.get("stderr"))
+    proof_require(CUTOVER_REQUIRED_VERBS[case["id"]] <= {record["argv"][1] for record in commands if len(record["argv"]) > 1},
+                  "required concrete command behavior not exercised")
+    flag = CUTOVER_REQUIRED_FLAGS.get(case["id"])
+    proof_require(flag is None or any(flag in record["argv"][1:] for record in commands), "required command mode not exercised")
+    files = expected.get("files", [])
+    absent = expected.get("absent_paths", [])
+    proof_require(isinstance(files, list) and isinstance(absent, list), "invalid approved file observations")
+    observed_paths = set()
+    for observation in files:
+        path = expected_path(observation, context, work)
+        proof_require(path.is_file() and path not in observed_paths, "missing/duplicate concrete file observation")
+        observed_paths.add(path)
+        if "bytes_base64" in observation:
+            proof_require(isinstance(observation["bytes_base64"], str), "invalid approved file bytes")
+            proof_require(path.read_bytes() == base64.b64decode(observation["bytes_base64"], validate=True),
+                          "file bytes changed from approved fixture/outcome")
+        else:
+            expected_sha = observation.get("sha256")
+            proof_require(isinstance(expected_sha, str) and re.fullmatch(r"[0-9a-f]{64}", expected_sha) is not None and
+                          boot.digest(path) == expected_sha, "file digest differs from approved outcome")
+    for observation in absent:
+        proof_require(not expected_path(observation, context, work).exists(), "required temporary/artifact cleanup failed")
+    proof_require(len(observed_paths) >= CUTOVER_MIN_FILES.get(case["id"], 0), "required concrete installation/migration/source observations missing")
+    if case["id"] == "exclusive-temporary-artifact-lifecycle":
+        proof_require(absent, "exclusive temporary lifecycle lacks actual cleanup observation")
+    if case["id"] == "source-output-aliases":
+        proof_require(len(commands) >= 2 and len(observed_paths) >= 2,
+                      "relative/absolute source overwrite protection needs actual commands and unchanged fixtures")
+    if case["id"] == "exec-failure-versus-program-127":
+        codes = {command["returncode"] for command in commands}
+        proof_require(127 in codes and any(code != 127 for code in codes), "missing exec-failure/program-127 distinction")
+    return len(commands), len(observed_paths) + len(absent)
+
+
+def native_stage_arguments(argv: list[str], *, producer_entry: bool = False) -> tuple[str, tuple[str, ...]]:
+    """Producer ultrac takes a source directly; consumer ultra uses the build verb."""
+    inputs, semantic, seen = [], [], set()
+    index = 1 if producer_entry else 2
+    valued = {"--target", "--arch", "--os", "--lib-dir", "-o"}
+    switches = {"--native", "--trace", "--strip", "--no-capsule"}
+    while index < len(argv):
+        argument = argv[index]
+        if argument in valued:
+            proof_require(argument not in seen, "duplicate source-build option")
+            seen.add(argument)
+            proof_require(index + 1 < len(argv), "stage build option lacks value")
+            if argument != "-o":
+                semantic += argv[index:index + 2]
+            index += 2
+        elif argument in switches:
+            semantic.append(argument)
+            index += 1
+        else:
+            proof_require(not argument.startswith("-"), "unapproved stage build option")
+            inputs.append(argument)
+            semantic.append(argument)
+            index += 1
+    proof_require(len(inputs) == 1, "stage must build ONE actual native entry, not a generic fixture plus unused entry argument")
+    return inputs[0], tuple(semantic)
+
+
+def validate_cutover_bundle(bundle: dict, context: dict, work: Path, expectations: dict,
+                            allowed_cases: frozenset[str], *, _unit_protocol: bool = False) -> dict[str, dict]:
+    """Validate newly replayed, reviewed-harness output; never accept an all-tests flag."""
+    proof_require(isinstance(bundle, dict) and type(bundle.get("schema_version")) is int and bundle["schema_version"] == 1, "schema")
+    proof_require(not bundle.get("unit_fixture_only") or _unit_protocol, "unit protocol fixture cannot qualify as production readiness")
+    for key in ("nonce", "source_revision", "source_tree_sha256", "harness_source_sha256", "observations_sha256"):
+        proof_require(bundle.get(key) == context[key], f"stale/mismatched {key}")
+    source_entry = Path(context["native_entry"]).resolve()
+    if not source_entry.is_dir() or not (source_entry / "main.ultra").is_file():
+        raise ProofBlocked("native entry source is absent (ultrac is not an ultra alias)")
+    proof_require(isinstance(expectations, dict) and expectations.get("schema_version") == 1 and
+                  isinstance(expectations.get("cases"), dict), "invalid registry-owned observations schema")
+    artifacts = bundle.get("artifacts")
+    proof_require(isinstance(artifacts, list), "missing native source-built artifact records")
+    bound = {}
+    for artifact in artifacts:
+        proof_require(isinstance(artifact, dict), "artifact record")
+        identity, target = artifact.get("id"), artifact.get("target")
+        proof_require(isinstance(identity, str) and identity and identity not in bound, "duplicate/missing artifact id")
+        expected = next((item for item in target_formats.EXPECTED_TARGETS
+                         if item.filename in (f"ultrac-{target}", f"ultrac-{target}.exe")), None)
+        proof_require(expected is not None and expected.container != target_formats.Container.WASM,
+                      "unsupported native artifact target")
+        stages = artifact.get("stages")
+        proof_require(isinstance(stages, dict) and set(stages) == {"S1", "S2", "S3"}, "native S1/S2/S3 records required")
+        producer = Path(context["producer"]["path"]).resolve()
+        previous = producer
+        paths = []
+        current_options = None
+        for stage_id in ("S1", "S2", "S3"):
+            stage = stages[stage_id]
+            proof_require(isinstance(stage, dict), "stage record")
+            path = proof_path(stage.get("path"), work)
+            proof_require(path not in paths, "stage files must be distinct")
+            proof_require(stage.get("source_revision") == context["source_revision"] and
+                          stage.get("source_tree_sha256") == context["source_tree_sha256"], "stage source mismatch")
+            proof_require(stage.get("sha256") == boot.digest(path), "stage file digest mismatch")
+            command = stage.get("produced_by")
+            argv = proof_command(command)
+            proof_require(command.get("role") == "native-build", "Rust/fixture/oracle cannot qualify as native producer")
+            proof_require(command["environment"] == {"PATH": "", "_": argv[0]},
+                          "native source build inherited undeclared environment/library/toolchain state")
+            proof_require(command["executable_sha256"] == boot.digest(previous), "stage executable bytes differ from previous compiler")
+            proof_require(command["returncode"] == 0 and Path(argv[0]).resolve() == previous and
+                          len(argv) > 1 and (stage_id == "S1" or argv[1] == "build"),
+                          "stage did not use required source-built previous compiler")
+            cwd = Path(command.get("cwd", "")).resolve()
+            proof_require("--lib-dir" in argv and argv.index("--lib-dir") + 1 < len(argv), "native source build lacks explicit current libraries")
+            library_arg = Path(argv[argv.index("--lib-dir") + 1])
+            proof_require((library_arg if library_arg.is_absolute() else cwd / library_arg).resolve() ==
+                          (Path(context["source_root"]) / "lib").resolve(), "native source build consumed other libraries")
+            input_arg, options = native_stage_arguments(argv, producer_entry=stage_id == "S1")
+            proof_require((Path(input_arg) if Path(input_arg).is_absolute() else cwd / input_arg).resolve() in
+                          (source_entry, source_entry / "main.ultra"),
+                          "stage build did not consume current native entry source")
+            if stage_id == "S2":
+                current_options = options
+            elif stage_id == "S3":
+                proof_require(options == current_options, "current consumer S2/S3 source/options differ")
+            proof_require("-o" in argv and argv.index("-o") + 1 < len(argv), "stage lacks explicit output")
+            output_arg = Path(argv[argv.index("-o") + 1])
+            proof_require((output_arg if output_arg.is_absolute() else cwd / output_arg).resolve() == path,
+                          "stage output does not match produced file")
+            paths.append(path)
+            previous = path
+        final_sha = boot.digest(paths[2])
+        proof_require(final_sha == boot.digest(paths[1]), "native current S2 != S3")
+        proof_require(final_sha != context["producer"]["sha256"], "native ultra artifact is a producer/ultrac alias")
+        target_formats.parse_target(paths[2].read_bytes(), expected)
+        bound[identity] = {"path": paths[2], "sha256": final_sha, "target": target}
+    cases = bundle.get("cases")
+    proof_require(isinstance(cases, list), "missing individual executable contract cases")
+    unsupported = bundle.get("unsupported_cases", [])
+    proof_require(isinstance(unsupported, list) and all(isinstance(case_id, str) for case_id in unsupported),
+                  "invalid unsupported-case declarations")
+    if set(unsupported) - CUTOVER_CASES:
+        raise ProofBlocked("unknown mandatory unsupported-case contract")
+    accepted = {}
+    for case in cases:
+        proof_require(isinstance(case, dict), "case record")
+        case_id = case.get("id")
+        proof_require(isinstance(case_id, str), "case id must be a string")
+        if case_id not in CUTOVER_CASES:
+            raise ProofBlocked(f"unknown mandatory case contract: {case_id}")
+        proof_require(case_id in allowed_cases and case_id not in accepted and case_id not in unsupported,
+                      "case is not approved for this harness / duplicate or contradictory claim")
+        proof_require(isinstance(case.get("artifact_id"), str), "case lacks artifact identity")
+        artifact = bound.get(case["artifact_id"])
+        proof_require(artifact is not None and case.get("stage") == "S3" and
+                      case.get("artifact_sha256") == artifact["sha256"], "case not bound to actual final S3 artifact")
+        if case_id in CUTOVER_PLATFORM_CASES:
+            proof_require(artifact["target"] == CUTOVER_PLATFORM_CASES[case_id], "wrong execution/install platform")
+        count, file_count = check_case_observations(case, expectations["cases"].get(case_id), artifact, context, work)
+        accepted[case_id] = {"target": artifact["target"], "artifact_sha256": artifact["sha256"],
+                             "stage": "S3", "command_count": count, "file_observation_count": file_count}
+    return accepted
+
+
+def registered_cutover_harness(root: Path, requested: Path, registry=CUTOVER_HARNESSES):
+    root = root.resolve()
+    harness = (root / requested).resolve() if not requested.is_absolute() else requested.resolve()
+    proof_require(harness.is_relative_to(root.resolve()), "harness outside current source")
+    relative = harness.relative_to(root.resolve()).as_posix()
+    registration = next((item for item in registry if item.path == relative), None)
+    proof_require(registration is not None, "not a canonical registry-approved harness slot")
+    if registration.code_sha256 is None or registration.observations_sha256 is None:
+        raise ProofBlocked(f"{relative}: reviewed code/observation fingerprints not approved")
+    observations = (root / registration.observations_path).resolve()
+    proof_require(harness.is_file() and observations.is_relative_to(root.resolve()) and observations.is_file(),
+                  "approved harness/observations absent")
+    proof_require(boot.digest(harness) == registration.code_sha256 and
+                  boot.digest(observations) == registration.observations_sha256,
+                  "harness/observations differ from reviewed registry fingerprints")
+    for path in (harness, observations):
+        tracked = subprocess.run(["git", "--no-optional-locks", "ls-files", "--error-unmatch", "--", str(path.relative_to(root))],
+                                 cwd=root, capture_output=True)
+        proof_require(tracked.returncode == 0, "harness or observations not tracked at current revision")
+    expected = json.loads(observations.read_text())
+    proof_require(isinstance(expected, dict) and expected.get("schema_version") == 1 and
+                  isinstance(expected.get("cases"), dict), "invalid approved observations")
+    proof_require(all(isinstance(case_id, str) for case_id in expected["cases"]), "approved case IDs must be strings")
+    if set(expected["cases"]) - CUTOVER_CASES:
+        raise ProofBlocked("approved observations contain unknown mandatory case contracts")
+    proof_require(set(expected["cases"]) <= registration.cases, "observations claim another harness contract scope")
+    return registration, harness, expected
+
+
+def assess_cutover_cases(producer_ok: bool | None, cases: dict, failures: list[str], blockers: list[str] | None = None) -> dict:
+    producer_state = "PASS" if producer_ok is True else "FAIL" if producer_ok is False else "BLOCKED"
+    rows = [{"id": "producer-candidate", "owner": "bootstrap lead", "status": producer_state}]
+    for gate_id, owner, required in CUTOVER_GATES:
+        missing = sorted(set(required) - cases.keys())
+        rows.append({"id": gate_id, "owner": owner, "required_cases": list(required), "missing_cases": missing,
+                     "status": "BLOCKED" if missing else "PASS"})
+    blockers = blockers or []
+    ready = producer_ok is True and not failures and not blockers and all(row["status"] == "PASS" for row in rows)
+    state = "FAIL" if failures or producer_ok is False else "READY" if ready else "BLOCKED"
+    return {"candidate_pipeline": "NOT_RUN" if producer_ok is None else producer_state, "full_cutover": state,
+            "ready": ready, "gates": rows, "proof_failures": failures, "proof_blockers": blockers}
+
+
+def unit_cutover_protocol_fixture(root: Path):
+    """Synthetic UNIT-only records. No compiler/process ran; production rejects this flag."""
+    source = root / "UNIT-source"
+    entry = source / "examples/ultra"
+    entry.mkdir(parents=True)
+    (entry / "main.ultra").write_text("# UNIT protocol data, NOT a native compiler\n")
+    (source / "lib").mkdir()
+    work = root / "UNIT-proof"
+    work.mkdir()
+    producer = root / "UNIT-producer"
+    producer.write_bytes(b"UNIT metadata fixture only, NEVER EXECUTED")
+    context = {"schema_version": 1, "nonce": "UNIT-nonce", "source_revision": "f" * 40,
+               "source_tree_sha256": "a" * 64, "harness_source_sha256": "b" * 64,
+               "observations_sha256": "c" * 64, "native_entry": str(entry), "source_root": str(source),
+               "producer": {"path": str(producer), "sha256": boot.digest(producer)}}
+
+    def command(argv, role, status=0, stdout=b"", stderr=b""):
+        return {"argv": [str(arg) for arg in argv], "cwd": str(work), "role": role,
+                "environment": {"PATH": "", "_": str(argv[0])}, "profile_sha256": "d" * 64,
+                "executable_sha256": boot.digest(Path(argv[0])),
+                "returncode": status, "stdout_base64": base64.b64encode(stdout).decode(),
+                "stderr_base64": base64.b64encode(stderr).decode()}
+
+    bundle = dict(context, unit_fixture_only=True, artifacts=[], cases=[])
+    expectations = {"schema_version": 1, "cases": {}}
+    formats = {"macos-arm64": fixture_macho(0x0100000C), "linux-arm64": fixture_elf(183),
+               "linux-x86_64": fixture_elf(62), "windows-x86_64": fixture_pe(0x8664)}
+    final_paths = {}
+    for target, payload in formats.items():
+        directory = work / target
+        directory.mkdir()
+        stages = {}
+        previous = producer
+        for stage_id in ("S1", "S2", "S3"):
+            path = directory / stage_id
+            path.write_bytes(payload)
+            prefix = [previous, entry / "main.ultra", "--native"] if stage_id == "S1" else [previous, "build", entry]
+            argv = [*prefix, "--lib-dir", source / "lib", "-o", path]
+            stages[stage_id] = {"path": str(path), "sha256": boot.digest(path),
+                "source_revision": context["source_revision"], "source_tree_sha256": context["source_tree_sha256"],
+                "produced_by": command(argv, "native-build")}
+            previous = path
+        bundle["artifacts"].append({"id": target, "target": target, "stages": stages})
+        final_paths[target] = previous
+    for case_id in sorted(CUTOVER_CASES):
+        target = CUTOVER_PLATFORM_CASES.get(case_id, "macos-arm64")
+        final = final_paths[target]
+        records, wanted = [], []
+        verbs = sorted(CUTOVER_REQUIRED_VERBS[case_id])
+        if case_id in ("source-output-aliases", "exec-failure-versus-program-127"):
+            verbs *= 2
+        while len(verbs) < CUTOVER_MIN_COMMANDS.get(case_id, 1):
+            verbs.append(verbs[0])
+        for index, verb in enumerate(verbs):
+            tail = [verb, "UNIT literal argument with spaces"]
+            if case_id in CUTOVER_REQUIRED_FLAGS:
+                tail += [CUTOVER_REQUIRED_FLAGS[case_id]]
+            if case_id == "exec-failure-versus-program-127":
+                status = 127 if index else 1
+            elif case_id == "source-output-aliases":
+                status = 1
+            else:
+                status = int(index > 0 and case_id in CUTOVER_POSITIVE_NEGATIVE_CASES)
+            observed = f"UNIT ONLY observation {case_id}/{index}\n".encode()
+            records.append(command([final, *tail], "native-cli", status, observed))
+            wanted.append({"argv_tail": tail, "returncode": status,
+                           "stdout": {"mode": "exact", "base64": base64.b64encode(observed).decode()},
+                           "stderr": {"mode": "exact", "base64": ""}})
+        files = []
+        if case_id == "source-output-aliases":
+            for name in ("relative-source.ultra", "absolute-source.ultra"):
+                data = b"UNIT original source bytes\n"
+                (work / name).write_bytes(data)
+                files.append({"work_path": name, "bytes_base64": base64.b64encode(data).decode()})
+        for index in range(len(files), CUTOVER_MIN_FILES.get(case_id, 0)):
+            name = f"UNIT-{case_id}-observation-{index}.txt"
+            data = f"UNIT-only file observation {case_id}/{index}\n".encode()
+            (work / name).write_bytes(data)
+            files.append({"work_path": name, "bytes_base64": base64.b64encode(data).decode()})
+        absent = [{"work_path": "UNIT-temporary-output-must-be-absent"}] if case_id == "exclusive-temporary-artifact-lifecycle" else []
+        expectations["cases"][case_id] = {"commands": wanted, "files": files, "absent_paths": absent}
+        bundle["cases"].append({"id": case_id, "artifact_id": target, "artifact_sha256": boot.digest(final),
+                                "stage": "S3", "commands": records})
+    return context, bundle, expectations, work
+
+
+def run_cutover_matrix(seed: Path, out: Path, harness_paths: list[Path]) -> tuple[dict, int]:
+    root = boot.ROOT.resolve()
+    proof_require(not out.resolve().is_relative_to(root), "readiness output must be outside the source checkout")
+    proof_require(not out.exists(), "readiness requires a NEW output directory; refusing to clobber")
+    helpers = boot.release_helpers()
+    git = helpers.git_info(root)
+    if git["sha"] == "unknown" or git["dirty"]:
+        raise ProofBlocked("readiness requires an exact CLEAN source revision")
+    out.mkdir(parents=True, exist_ok=False)
+    inventory = cutover_inventory(root)
+    controllers = cutover_controllers(root)
+    source_sha = boot.hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+    source_binding = {"schema_version": 1, "source_revision": git["sha"], "source_git": git,
+                      "source_tree_sha256": source_sha, "source_files": inventory, "controllers": controllers,
+                      "report_file": str(out / "readiness.json")}
+    try:
+        boot.build(argparse.Namespace(manifest=boot.MANIFEST, seed=seed, source_root=root, out=out / "producer"))
+        producer = json.loads((out / "producer/report.json").read_text())
+        proof_require(producer["success"] is True and producer["source"]["sha"] == git["sha"] and
+                      producer["source"]["dirty"] is False and producer["source_files"] == boot.source_inventory(root),
+                      "fresh producer did not prove exact current clean compiler source")
+        producer_path = Path(producer["bootstrap"]["stage_roles"]["S3"]["path"]).resolve()
+        proof_require(boot.digest(producer_path) == producer["bootstrap"]["host_s3_sha256"], "fresh producer S3 digest mismatch")
+    except (RuntimeError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired) as error:
+        report = assess_cutover_cases(False, {}, [f"fresh producer proof failed: {error}"])
+        report.update(source_binding)
+        (out / "readiness.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report, 1
+    context_base = {"schema_version": 1, "nonce": secrets.token_hex(16), "source_root": str(root),
+                    "source_revision": git["sha"], "source_tree_sha256": source_sha, "source_files": inventory,
+                    "controllers": controllers, "native_entry": str(root / "examples/ultra"),
+                    "producer": {"path": str(producer_path), "sha256": boot.digest(producer_path)},
+                    "required_cases": sorted(CUTOVER_CASES)}
+    accepted, failures, blockers, replay_records = {}, [], [], []
+    if not (root / "examples/ultra/main.ultra").is_file():
+        blockers.append("reviewed native ultra entry is absent; producer is not an ultra alias")
+    requested_harnesses = harness_paths or [Path(item.path) for item in CUTOVER_HARNESSES]
+    for index, requested in enumerate(requested_harnesses):
+        work = out / f"proof-{index}"
+        work.mkdir()
+        try:
+            registration, harness, expectations = registered_cutover_harness(root, requested)
+            context = dict(context_base, harness_source_sha256=registration.code_sha256,
+                           observations_sha256=registration.observations_sha256, work_dir=str(work))
+            context_path, result_path = work / "context.json", work / "result.json"
+            context_path.write_text(json.dumps(context, indent=2) + "\n")
+            argv = [sys.executable, "-B", str(harness), "--cutover-context", str(context_path), "--cutover-result", str(result_path)]
+            environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            environment.pop("ULTRA_BOOTSTRAP_POLICY", None)
+            environment.pop("ULTRA_BOOTSTRAP_CALL_LOG", None)
+            replay = {"argv": argv, "cwd": str(root), "role": "trusted-harness-orchestration",
+                "environment_policy": "parent inherited; PYTHONDONTWRITEBYTECODE=1; bootstrap-runner variables removed; secret values not serialized"}
+            replay_records.append(replay)
+            try:
+                process = subprocess.run(argv, cwd=root, env=environment, capture_output=True, timeout=300)
+            except subprocess.TimeoutExpired as error:
+                replay.update({"status": "TIMEOUT", "returncode": None,
+                    "stdout_base64": base64.b64encode(error.stdout or b"").decode(),
+                    "stderr_base64": base64.b64encode(error.stderr or b"").decode()})
+                raise
+            except OSError as error:
+                replay.update({"status": "SPAWN_FAILED", "returncode": None, "error": str(error)})
+                raise
+            replay.update({"status": "EXITED", "returncode": process.returncode,
+                "stdout_base64": base64.b64encode(process.stdout).decode(),
+                "stderr_base64": base64.b64encode(process.stderr).decode()})
+            proof_require(process.returncode == 0 and result_path.is_file(), "harness failed or produced no fresh result")
+            proof_require(boot.digest(harness) == context["harness_source_sha256"], "harness source changed during replay")
+            bundle = json.loads(result_path.read_text())
+            cases = validate_cutover_bundle(bundle, context, work, expectations, registration.cases)
+            blockers.extend(f"{requested}: unsupported mandatory case {case_id}" for case_id in bundle.get("unsupported_cases", []))
+            proof_require(not accepted.keys() & cases.keys(), "conflicting duplicate contract claims across harnesses")
+            accepted.update(cases)
+        except ProofBlocked as error:
+            blockers.append(f"{requested}: {error}")
+        except (RuntimeError, ValueError, TypeError, KeyError, re.error, OSError, subprocess.TimeoutExpired) as error:
+            failures.append(f"{requested}: {error}")
+    current_git = helpers.git_info(root)
+    if (current_git["sha"] != git["sha"] or current_git["dirty"] or cutover_inventory(root) != inventory or
+            cutover_controllers(root) != controllers):
+        failures.append("source revision/content changed during executable acceptance replay")
+    report = assess_cutover_cases(producer["success"], accepted, failures, blockers)
+    report.update(source_binding)
+    report.update({"producer_report": str(out / "producer/report.json"), "accepted_cases": accepted,
+                   "harness_replays": replay_records,
+                   "registry": [{"path": item.path, "observations_path": item.observations_path,
+                                 "code_sha256": item.code_sha256, "observations_sha256": item.observations_sha256}
+                                for item in CUTOVER_HARNESSES],
+                   "trust_basis": "reviewed code AND canonical registry/golden observations, never harness self-approval",
+                   "scope": "executable source-harness replay, not adversarial attestation of the harness or deployment authorization"})
+    (out / "readiness.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report, 0 if report["ready"] else 1 if failures else 2
+
+
 def integration(seed: Path, out: Path):
     # Real source mutation, not an old-seed==new-compiler assertion. Keep all outputs
     # and raw JSON; the changed checkout is disposable, while original source is untouched.
@@ -946,17 +1713,50 @@ def integration(seed: Path, out: Path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--integration", type=Path, metavar="SEED")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--integration", type=Path, metavar="SEED")
+    mode.add_argument("--cutover-matrix", type=Path, metavar="SEED",
+                      help="fresh producer + approved executable acceptance; READY=0, BLOCKED=2, FAIL=1")
+    parser.add_argument("--proof-harness", action="append", type=Path, default=[],
+                        help="select a canonical reviewed registry harness (never an arbitrary tracked script)")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--json-output", type=Path)
     args = parser.parse_args()
+    if args.proof_harness and not args.cutover_matrix:
+        parser.error("--proof-harness requires --cutover-matrix")
+    if args.cutover_matrix:
+        if args.out is None or args.json_output and args.json_output.exists():
+            parser.error("--cutover-matrix requires NEW --out and NEW optional --json-output")
+        if args.json_output and (args.json_output.resolve().is_relative_to(boot.ROOT.resolve()) or
+                                 args.json_output.resolve().is_relative_to(args.out.resolve())):
+            parser.error("matrix --json-output must be outside the source checkout and reserved proof output tree")
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(BootstrapContracts)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    if args.json_output:
-        args.json_output.write_text(json.dumps({"tests_run": result.testsRun, "failures": len(result.failures),
-                                               "errors": len(result.errors), "success": result.wasSuccessful()}) + "\n")
+    unit_summary = {"tests_run": result.testsRun, "failures": len(result.failures),
+                    "errors": len(result.errors), "success": result.wasSuccessful()}
+    if args.json_output and not args.cutover_matrix:
+        args.json_output.write_text(json.dumps(unit_summary) + "\n")
     if not result.wasSuccessful():
         raise SystemExit(1)
+    if args.cutover_matrix:
+        try:
+            report, status = run_cutover_matrix(args.cutover_matrix.resolve(), args.out.resolve(), args.proof_harness)
+        except ProofBlocked as error:
+            report, status = assess_cutover_cases(None, {}, [], [str(error)]), 2
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+            report, status = assess_cutover_cases(None, {}, [str(error)]), 1
+        report["unit_contracts"] = unit_summary
+        if args.json_output:
+            try:
+                with args.json_output.open("x") as output:
+                    output.write(json.dumps(report, indent=2) + "\n")
+            except OSError as error:
+                print(f"cannot create exclusive matrix JSON output: {error}", file=sys.stderr)
+                raise SystemExit(1) from error
+        print(json.dumps({"candidate_pipeline": report["candidate_pipeline"], "full_cutover": report["full_cutover"],
+                          "ready": report["ready"], "report": report.get("report_file"),
+                          "proof_failures": report["proof_failures"], "proof_blockers": report["proof_blockers"]}))
+        raise SystemExit(status)
     if args.integration:
         if args.out is None:
             parser.error("--integration requires --out (new directory)")
