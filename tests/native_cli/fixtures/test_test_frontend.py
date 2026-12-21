@@ -12,7 +12,7 @@ import time
 
 from native_harness import NativeHarness, sha256
 
-RUST_SHA256 = "a0bcf51d1a5bb52ee29b3826ab7673045fade40af38a1e81c85d9382f43e1b9c"
+from rust_oracle import RUST_SHA256
 MAIN = "io main ()\n  return 0\nend\n"
 
 

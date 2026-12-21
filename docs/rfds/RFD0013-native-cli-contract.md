@@ -4,7 +4,7 @@
 - Status: Proposed (experimental macOS ARM64 slice authorized; production cutover not authorized)
 - Author: `native-cli`
 - Start Date: `2026-12-20`
-- Updated: `2026-12-20`
+- Updated: `2026-12-21`
 - Extends: `RFD0004` (`std-self-hosting-compiler`), `RFD0005` (`zero-toolchain-bootstrap-cutover`)
 
 ## Summary
@@ -57,7 +57,7 @@ adds behavior-level gates without rewriting that historical document.
 - A second language parser, a forwarding shell alias, or a duplicated `ultrac` main.
 - Claiming compiler acceptance is Rust typechecker/JIT-verifier equivalence.
 - Claiming bounded model checking proves an invariant when `exhaustive:false`.
-- Benchmarking, or changing native backends/`STATIC_RT_C` in this slice.
+- Comparative performance claims or changes to native backends/`STATIC_RT_C`.
 
 ## Guide-level explanation
 
@@ -99,14 +99,20 @@ EXPERIMENTAL compiler:accepted jit:not-run states:0 exhaustive:true
 It runs the shared native compiler and bounded checker. The result is not a claim
 of equivalent Rust interval typing, JIT verification, or native instruction
 verification. `exhaustive:false` remains false even if no violation is found.
-Actual excluded model/spec units remain unsupported. A modeled root may use a
-restricted model-free helper library after exact-read coverage checks; the checker
-then sees the full merged graph. This is not imported-model origin/type/JIT parity.
-`spec` describes this experimental capability boundary; it is not the complete
-language specification printed by production `ultra spec`.
+Genuine imported models and helpers are checked on the same full merged graph,
+with bidirectional original-line/parser declaration coverage. Rust's local-state
+override semantics and full parser/type/JIT equivalence remain separate gaps.
+`help` (including `--help`/`-h`) and `spec` now print the complete public Rust help
+and authoritative language specification verbatim, ignoring trailing arguments.
+These are contract documents, not claims every advertised feature is implemented.
+`lib/cli/manual.ultra` owns the native bytes; executable source checks detect drift
+against `print_help`/`AGENT_SPEC`, and final S2/S3 raw-stream differentials gate parity.
 
-Unsupported commands and options fail with status 2 before file loading or output
-creation. For example, `inspect 1234` does not interpret `1234` as a checkpoint file.
+`check` now follows the Rust last-path-wins argument contract. Unknown option-looking
+arguments, including `--json`, are paths, not invented options. A dangling `--against`
+is also a path; real `--against <target>` remains explicitly unsupported. `--lib-dir`
+is a documented native-only extension. The other commands still reject unsupported
+commands/options with status 2 before loading or creating output. For example, `inspect 1234` does not interpret `1234` as a checkpoint file.
 
 ## Reference-level explanation
 
@@ -114,7 +120,9 @@ creation. For example, `inspect 1234` does not interpret `1234` as a checkpoint 
 
 - `examples/ultra/main.ultra`: thin entrypoint importing `cli/native`.
 - `lib/cli/native.ultra`: command parsing, explicit command configuration,
-  orchestration, user diagnostics, and experimental capability text.
+  orchestration and user diagnostics.
+- `lib/cli/manual.ultra`: exact public help/spec data, separate from implementation
+  capability/cutover status in `tests/native_cli/parity_gaps.json`.
 - `lib/compiler/loader.ultra`: shared loader extracted mechanically from
   `examples/ultrac/main.ultra` (`uc_set_err` through `uc_contains_sub`) plus the
   `UltracLoader` layout formerly in `examples/ultrac/schema.ultra`.
@@ -692,6 +700,112 @@ Each run stores `provenance.json`, `commands.jsonl` with raw stdout/stderr bytes
 base64 plus readable text, and `result.json`. Results include seed/source/artifact
 hashes, invocation arguments, environment, and timestamps. Failure records remain
 available for diagnosis. Validation is executable, not a mutable evidence document.
+
+## Authorized native routes (2026-12-21 snapshot)
+
+The owner explicitly authorized native process benchmarking, UPUL binary recovery,
+persistent ULIV `live` commands, and all ten zero-cc targets. These contracts are
+not aliases for Rust's JIT benchmark, canonical ULTR decoder, or PID/socket live
+service. `tests/native_cli/parity_gaps.json` distinguishes implemented native
+contracts, intentional retirement of in-process JIT REPL/benchmark modes, and
+remaining functional/deletion decisions. No default/package promotion or Rust/
+Python deletion follows from the functional counts alone.
+
+### Compile-once process benchmarking
+
+```sh
+ultra run --bench 3 project -- 'literal $; argv'
+ultra run --bench project               # 10 fresh processes
+ultra run --bench 0 project             # verify/emit, no launch
+```
+
+`--bench [N]` accepts `0..1000000`, default 10; digit-leading filenames need `./`.
+The native entrypoint loads/checks/compiles/emits once. Each iteration calls the
+same `native_process_image` lifecycle as ordinary run, using a fresh capability
+and copied argv backing. A monotonic `clock_ns` bracket measures ONLY synchronous
+`proc_execv`: spawn, execution and wait. Creation/seal/disposal/compilation/reporting
+are excluded from samples. There is no unreported warmup or speedup claim. The
+question answered is whole-process latency on this host, not kernel/JIT throughput.
+The comparison baseline is an ordinary single native process launch, not the
+retired Rust in-process function microbenchmark.
+
+JSONL consists of a versioned config (iteration count, platform, actual image
+BLAKE3, byte-exact argv hex), each actual sample (phase/status, elapsed nanoseconds,
+cleanup attempt/status/policy), and a successful summary. `compile_ns` covers
+load/check/IR compilation; native image emission is outside it. Child stdio stays
+inherited and may interleave non-JSON lines, so this is not captured-output IPC.
+Zero iterations produce config/summary only. Every sample is reported AFTER the
+single disposal attempt. First nonzero child result is preserved, including 127;
+negative operation or disposal failure returns1. No retries. Negative execv keeps
+LeaveEntriesAndClose semantics and possible residue. Summation overflow and a
+backwards clock are explicit errors after disposal. Cooperative all-users-ended
+requirements remain unchanged; no descendant-quiescence inference was added.
+
+### Direct ten-target build
+
+`lib/compiler/targets.ultra` is an emit-only dispatcher over existing pure-Ultra
+backends: `macos-arm64`, `macos-x86_64`, `macos-universal`, `linux-arm64`,
+`linux-x86_64`, `linux-riscv64`, `windows-x86_64`, `windows-arm64`, `wasm`, `wasi`.
+`ultra build [--native] --target <name|all> SOURCE [-o PATH]` is native-only;
+`--native` is an accepted explicit spelling, not a C/Rust fallback selector.
+The default remains macOS ARM64. `all` interprets output as a prefix, using the
+existing ultrac suffix convention. Every artifact is exclusively created 0755,
+including WASM containers. All destinations are preflighted and all images emitted
+before the first creation. Existing output/source aliases remain rejected. Later
+I/O failure can leave earlier all-target outputs; there is no multi-file atomicity,
+blind cleanup, clobbering, or cross-target execution claim.
+
+### Verified source recovery
+
+`ultra pull BINARY [-o NEW_SOURCE]` reuses `std/pull` UPUL verification and returns
+the exact embedded source, not a claimed canonical Rust ULTR reconstruction. It
+works across all ten emitted formats, including source capsules before Mach-O code
+signatures and inside universal binaries. Missing/damaged/unsupported capsules
+fail1 without source output. `-o` uses create-new0644, rejecting aliases/existing
+files; writer uncertainty remains explicit with no unlink/retry. No PID/socket or
+raw Rust ULTR fallback is invented.
+
+### Explicit checkpoint live namespace
+
+```sh
+ultra live init state.uliv schema.ultra
+ultra live inspect state.uliv
+ultra live swap state.uliv compatible-schema.ultra
+ultra live rollback state.uliv
+```
+
+`lib/cli/live.ultra` reuses `std/live` schema/history/ULIV codecs. Init/swap consume
+the same covered full merged graph used by ordinary verification; imported model
+violations fail BEFORE checkpoint writes. Only scalar-register schemas are
+accepted; tables, relations and queues are explicitly rejected rather than dropped.
+Swap checks register preservation/bounds and evaluates ALL new invariants on actual
+migrated current values with the existing checker evaluator. Incomplete helper
+evaluation rejects. Only then does `live_swap` commit the in-memory snapshot.
+
+Init is create-new 0644, inspect is read-only, and swap/rollback persist the changed
+ULIV through the existing cooperative single-writer `file_write` contract. That
+persistence is NOT crash-atomic, durable, locked or CAS-protected; write failure may
+damage the file and is reported as such. A BLAKE3 checksum is integrity data, not
+writer authorization. This namespace does not execute code, watch files, expose a
+socket, or implement the six-request Rust REPL/PID protocol. Root Rust inspect/
+swap/rollback, `--against`, `--from`, ordinary watched run, pure-function JSON,
+return/alternate-entry policy and full type/parser equivalence remain explicit
+remaining decisions, not features retired merely to enable deleting a crate.
+
+### Executable evidence
+
+`fixtures/test_native_routes.py` runs each route on the ACTUAL final S2 and S3.
+All 10 outputs are format-checked, byte-compared against separate native producer
+emitters, recovered through both native CLI and producer, and compared with the
+all-target matrix. It also executes the real macOS ARM64 image and rebuilds its
+recovered source byte-identically. Foreign execution is not claimed. Tests retain
+all commands/raw streams, real benchmark samples/argv/status7/127, kernel EFBIG,
+denied execution/close-only residue, corrupt source/checkpoint failures, and
+init/inspect/swap/rollback with rejected migrations leaving the old checkpoint
+unchanged. Timings are functional clock evidence, not published performance claims.
+The full clean gate separately requires producer S2==S3==capsule, CLI C1==S2==S3,
+and the 435 native host-subject corpus on each stage. It never substitutes host
+shell/tool-permitted subjects for confined producer evidence.
 
 ## Drawbacks
 

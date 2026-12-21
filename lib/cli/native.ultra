@@ -10,6 +10,11 @@ use cli/process
 use cli/test_run
 use cli/model_coverage
 use cli/model_sources
+use cli/manual
+use cli/bench
+use cli/pull
+use cli/live
+use compiler/targets
 
 struct NativeCliCommand
   kind: i64
@@ -17,16 +22,8 @@ struct NativeCliCommand
   output_path: i64
   lib_dir: i64
   argv_start: i64
-end
-
-io native_cli_usage ()
-  io_write 1 "ultra-native — experimental native UltraLang CLI (macos-arm64)\n\nusage: ultra-native <subcommand> [args...]\n\n  spec                              Print experimental command contract\n  check <path> [--lib-dir <dir>]     Compiler + bounded checker; NOT Rust JIT verification\n  build <path> [-o <out>] [--lib-dir <dir>]\n  run <path> [--lib-dir <dir>] [-- args...]\n  test <path...> [--filter <pat>] [--aot]\n\nNative macos-arm64 only; no C fallback, live runtime, or production CLI parity.\nExisting build destinations are rejected (experimental no-clobber).\nImported models use full-graph checking with original declaration-line coverage; unknown syntax fails closed.\nLaunch/wait errors are distinct from child exit 127; errors may follow program effects.\n"
-  return 0
-end
-
-io native_cli_spec ()
-  io_write 1 "# Experimental native UltraLang command contract (RFD0013)\nInput: .ultra file or directory; shared compiler/loader module discovery.\nBuild: direct macos-arm64 native emission, never an external compiler or linker.\nExisting build destinations are rejected (experimental no-clobber).\nRun: zero-argument main only; native return value is exit status, not JSON.\nArguments after -- are literal program arguments.\nTest: fresh native process per selected body; inherited stderr, real status/count/labels.\nTemporary run/test images: capability-owned cooperative workspaces; no hostile-mutator or crash-cleanup guarantee.\nLaunch: literal argv spans; child 127 is preserved; negative launch/wait errors report status1 and may follow program effects.\nArtifacts: exclusive create-new, mode0755; no durability or post-close pathname ownership guarantee.\nCheck: shared compiler acceptance + bounded std/checker, explicit exhaustive flag.\nImported models use full-graph checking with original declaration-line coverage; unknown syntax fails closed.\nNo claim of Rust typechecker/JIT-verifier parity or exhaustive proof when bounded.\nUnsupported: live PID/socket control, --against, --from, fn JSON, alternate entry, REPL, bench.\nThis is NOT the production ultra replacement or the complete language specification.\n"
-  return 0
+  target:i64
+  bench_iterations:i64
 end
 
 io native_cli_usage_error (message_p, message_l)
@@ -47,17 +44,76 @@ io native_cli_arg_is (index, literal_p, literal_l)
   return str_eq (arg_ptr index) (arg_len index) literal_p literal_l
 end
 
-# Parse everything before loading files or creating output. Unknown flags never become paths.
-io native_cli_parse (kind)
+# check follows Rust's last-path-wins parser, including option-looking paths.
+# --lib-dir remains an explicit native extension; --against is still unsupported.
+io native_cli_parse_check ()
+  cmd:NativeCliCommand = native_cli_command_new 1
+  source:bytes = cmd.source_path
+  libraries:bytes = cmd.lib_dir
+  found = 0
+  against = 0
+  i = 1
+  while i < (arg_count)
+    if (native_cli_arg_is i "--against" 9) != 0 && i + 1 < (arg_count)
+      against = 1
+      i += 2
+      continue
+    end
+    if (native_cli_arg_is i "--lib-dir" 9) != 0
+      if i + 1 >= (arg_count)
+        native_cli_usage_error "option requires a value" 23
+      end
+      vp = arg_ptr (i + 1)
+      vl = arg_len (i + 1)
+      if vl == 0 || (ptr_read_u8 vp 0) == '-'
+        native_cli_usage_error "option requires a nonempty value not starting with -" 52
+      end
+      if (bytes_len libraries) != 0
+        native_cli_usage_error "duplicate option" 16
+      end
+      bytes_push libraries vp vl
+      i += 2
+      continue
+    end
+    bytes_clear source
+    bytes_push source (arg_ptr i) (arg_len i)
+    found = 1
+    i += 1
+  end
+  if found == 0
+    native_cli_usage_error "missing <file.ultra | dir> argument" 35
+  end
+  if against != 0
+    native_cli_usage_error "live --against is unsupported" 29
+  end
+  if (bytes_len source) == 0
+    native_cli_operation_error "empty source path" 17
+  end
+  return cmd
+end
+
+io native_cli_command_new (kind)
   cmd = alloc NativeCliCommand
   cmd.kind = kind
   cmd.source_path = bytes_new 64
   cmd.output_path = bytes_new 64
   cmd.lib_dir = bytes_new 64
   cmd.argv_start = arg_count
+  cmd.target = 0
+  cmd.bench_iterations = -1
+  return cmd
+end
+
+# Parse before loading or creating output. build/run still reject unsupported flags.
+io native_cli_parse (kind)
+  if kind == 1
+    return native_cli_parse_check
+  end
+  cmd:NativeCliCommand = native_cli_command_new kind
   source:bytes = cmd.source_path
   output:bytes = cmd.output_path
   libraries:bytes = cmd.lib_dir
+  target_seen = 0
   i = 1
   while i < (arg_count)
     ap = arg_ptr i
@@ -68,6 +124,42 @@ io native_cli_parse (kind)
       end
       cmd.argv_start = i + 1
       break
+    end
+    if kind == 2 && (native_cli_arg_is i "--native" 8) != 0
+      i += 1
+      continue
+    end
+    if kind == 2 && (native_cli_arg_is i "--target" 8) != 0
+      if target_seen != 0 || i + 1 >= (arg_count)
+        native_cli_usage_error "target requires one value" 25
+      end
+      cmd.target = native_target_parse (arg_ptr (i + 1)) (arg_len (i + 1))
+      if cmd.target < 0; native_cli_usage_error "unknown native target" 21; end
+      target_seen = 1
+      i += 2
+      continue
+    end
+    if kind == 3 && (native_cli_arg_is i "--bench" 7) != 0
+      if cmd.bench_iterations >= 0; native_cli_usage_error "duplicate benchmark option" 26; end
+      cmd.bench_iterations = 10
+      i += 1
+      if i < (arg_count) && (arg_len i) > 0
+        first = ptr_read_u8 (arg_ptr i) 0
+        if first >= '0' && first <= '9'
+          count = 0
+          for j in 0..(arg_len i)
+            digit = (ptr_read_u8 (arg_ptr i) j) - '0'
+            if digit < 0 || digit > 9 || count > 100000
+              native_cli_usage_error "benchmark count must be 0..1000000" 34
+            end
+            count = count * 10 + digit
+          end
+          if count > 1000000; native_cli_usage_error "benchmark count must be 0..1000000" 34; end
+          cmd.bench_iterations = count
+          i += 1
+        end
+      end
+      continue
     end
     if (native_cli_arg_is i "-o" 2) != 0 || (native_cli_arg_is i "--lib-dir" 9) != 0
       is_output = native_cli_arg_is i "-o" 2
@@ -183,6 +275,12 @@ end
 io native_cli_verify (loader:UltracLoader, project:bytes, u:UltraEnv)
   merged:bytes = loader.merged
   checker:UltraChecker = native_cli_require_model_coverage loader merged project
+  return native_cli_verify_graph loader u checker
+end
+
+# Consume the SAME covered graph; no reparse or schema/name-based bypass.
+io native_cli_verify_graph (loader:UltracLoader, u:UltraEnv, checker:UltraChecker)
+  merged:bytes = loader.merged
   if (ultra_compile u (bytes_ptr merged) (bytes_len merged)) != 1
     io_write 2 "ultra-native: compile error: "
     io_write 2 (ultra_err_ptr u) (ultra_err_len u)
@@ -236,26 +334,16 @@ io native_cli_report_check (checker:UltraChecker)
   return 0
 end
 
-io native_cli_build (u:UltraEnv, output:bytes)
-  # Conservative experimental no-clobber boundary: reject EVERY existing path,
-  # including source/import aliases, symlinks, hardlinks, and prior artifacts.
-  # The preflight gives a clear error; the FD-bound create-new writer is decisive.
-  if (path_stat (bytes_ptr output) (bytes_len output)) != -1
-    native_cli_operation_error "build destination already exists" 32
-  end
+# Separate preflight/emission/writes. All-target mode validates EVERY destination
+# and emits EVERY image before the first creation; a later I/O failure may leave
+# earlier artifacts. No overwrite/unlink/retry is implied by the matrix option.
+io native_cli_write_image (exe:bytes, output:bytes)
   parent = bytes_new 128
   uc_dirname (bytes_ptr output) (bytes_len output) parent
   if (path_stat (bytes_ptr parent) (bytes_len parent)) == -1
     if (dir_create (bytes_ptr parent) (bytes_len parent)) < 0
       native_cli_operation_error "cannot create output directory" 30
     end
-  end
-  exe:bytes = ultra_emit_native_arm64_os u 0
-  if exe == 0
-    io_write 2 "ultra-native: native build failed: "
-    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
-    io_write 2 "\n"
-    exit 1
   end
   status = ultra_write_native_exe_new exe (bytes_ptr output) (bytes_len output)
   if status == -2
@@ -273,13 +361,46 @@ io native_cli_build (u:UltraEnv, output:bytes)
       bytes_push report " (invalid input or pre-create failure)"
     end
     bytes_push_u8 report 10
-    io_write 2 (bytes_ptr report) (bytes_len report)
+    io_write 2 report
     exit 1
   end
   return 0
 end
 
-io native_cli_run (u:UltraEnv, argv_start)
+io native_cli_build (u:UltraEnv, output:bytes, target)
+  paths = vec_new 10
+  images = vec_new 10
+  first = if target == 10 then 0 else target end
+  last = if target == 10 then 10 else target + 1 end
+  for id in first..last
+    path = bytes_new 128
+    bytes_push path output
+    if target == 10
+      suffix:bytes = native_target_suffix id
+      bytes_push path suffix
+    end
+    if (path_stat (bytes_ptr path) (bytes_len path)) != -1
+      native_cli_operation_error "build destination already exists" 32
+    end
+    vec_push paths path
+  end
+  for id in first..last
+    image:bytes = native_target_emit u id
+    if image == 0
+      io_write 2 "ultra-native: native build failed: "
+      io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+      io_write 2 "\n"
+      exit 1
+    end
+    vec_push images image
+  end
+  for i in 0..(vec_len paths)
+    native_cli_write_image (vec_get images i) (vec_get paths i)
+  end
+  return 0
+end
+
+io native_cli_run (u:UltraEnv, argv_start, iterations, compile_ns)
   argv:NativeArgv = native_argv_new
   for i in argv_start..(arg_count)
     if (native_argv_push argv (arg_ptr i) (arg_len i)) != 1
@@ -287,6 +408,9 @@ io native_cli_run (u:UltraEnv, argv_start)
     end
   end
   image = ultra_emit_native_arm64_os u 0
+  if iterations >= 0
+    return native_bench_run image argv iterations compile_ns
+  end
   outcome:NativePathLaunchOutcome = native_process_image image argv (native_process_parent)
   if outcome.phase != 3 || outcome.operation_status < 0 || outcome.cleanup_status != 0
     native_process_report_error outcome
@@ -341,22 +465,47 @@ io native_cli_test ()
   return native_test_report_totals totals options.backend ((clock_ns) - started)
 end
 
+io native_cli_live ()
+  options:NativeLiveOptions = native_live_parse
+  if options.status != 0 || options.kind == 0
+    if options.status == 0; io_write 1 options.diagnostic; else; io_write 2 options.diagnostic; end
+    return options.status
+  end
+  checker:UltraChecker = 0
+  source:bytes = bytes_new 4096
+  if options.kind == 1 || options.kind == 3
+    libraries:bytes = options.libraries
+    path:bytes = options.schema_path
+    loader:UltracLoader = uc_loader_new (bytes_ptr libraries) (bytes_len libraries)
+    if (uc_load_target loader (bytes_ptr path) (bytes_len path) source) == 0
+      diagnostic:bytes = loader.err_buf
+      native_cli_operation_error (bytes_ptr diagnostic) (bytes_len diagnostic)
+    end
+    program:UltraEnv = ultra_new
+    merged:bytes = loader.merged
+    checker = native_cli_require_model_coverage loader merged source
+    if checker.tbl_count != 0 || checker.rel_count != 0 || checker.q_count != 0
+      return native_live_error "only scalar-register ULIV schemas are supported" 47
+    end
+    checker = native_cli_verify_graph loader program checker
+    source = merged
+  end
+  return native_live_execute options checker source
+end
+
 io native_cli_main ()
   if (arg_count) == 0
-    native_cli_usage_error "missing subcommand (try --help)" 31
+    io_write 2 "usage: ultra <spec|check|test|run|build|inspect|swap|rollback|pull> [args...]\n"
+    return 2
   end
   if (native_cli_arg_is 0 "--help" 6) != 0 || (native_cli_arg_is 0 "-h" 2) != 0 || (native_cli_arg_is 0 "help" 4) != 0
-    if (arg_count) != 1
-      native_cli_usage_error "help takes no arguments" 23
-    end
     return native_cli_usage
   end
   if (native_cli_arg_is 0 "spec" 4) != 0
-    if (arg_count) != 1
-      native_cli_usage_error "spec takes no arguments" 23
-    end
     return native_cli_spec
   end
+  if (native_cli_arg_is 0 "pull" 4) != 0; return native_cli_pull; end
+  if (native_cli_arg_is 0 "live" 4) != 0; return native_cli_live; end
   if (native_cli_arg_is 0 "test" 4) != 0
     return native_cli_test
   end
@@ -365,12 +514,13 @@ io native_cli_main ()
   if (native_cli_arg_is 0 "build" 5) != 0; kind = 2; end
   if (native_cli_arg_is 0 "run" 3) != 0; kind = 3; end
   if kind == 0
-    io_write 2 "ultra-native: unsupported subcommand `"
+    io_write 2 "unknown subcommand `"
     io_write 2 (arg_ptr 0) (arg_len 0)
     io_write 2 "`\n"
     exit 2
   end
   cmd:NativeCliCommand = native_cli_parse kind
+  started = clock_ns
   source:bytes = cmd.source_path
   libraries:bytes = cmd.lib_dir
   loader:UltracLoader = uc_loader_new (bytes_ptr libraries) (bytes_len libraries)
@@ -394,11 +544,11 @@ io native_cli_main ()
     native_cli_operation_error "native main must have zero arguments" 36
   end
   if kind == 3
-    return native_cli_run u cmd.argv_start
+    return native_cli_run u cmd.argv_start cmd.bench_iterations ((clock_ns) - started)
   end
   output:bytes = cmd.output_path
   if (bytes_len output) == 0
     native_cli_default_output source output
   end
-  return native_cli_build u output
+  return native_cli_build u output cmd.target
 end

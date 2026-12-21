@@ -1,0 +1,165 @@
+# Explicit persistent ULIV checkpoint commands, NOT a live PID/socket service.
+# Schema/model checks are performed by the caller on the original covered graph.
+use std/live
+use std/checker
+use compiler/artifact
+
+struct NativeLiveOptions
+  kind:i64
+  status:i64
+  state_path:i64
+  schema_path:i64
+  libraries:i64
+  diagnostic:i64
+end
+
+io native_live_parse ()
+  options = alloc NativeLiveOptions
+  options.kind = 0
+  options.status = 2
+  options.state_path = bytes_new 64
+  options.schema_path = bytes_new 64
+  options.libraries = bytes_new 64
+  options.diagnostic = bytes_new 128
+  diagnostic:bytes = options.diagnostic
+  bytes_push diagnostic "usage: ultra live <init|inspect|swap|rollback> <state.uliv> [schema.ultra] [--lib-dir <dir>]\n"
+  if (arg_count) < 2; return options; end
+  if (str_eq (arg_ptr 1) (arg_len 1) "--help") != 0
+    options.status = 0
+    return options
+  end
+  if (str_eq (arg_ptr 1) (arg_len 1) "init") != 0; options.kind = 1; end
+  if (str_eq (arg_ptr 1) (arg_len 1) "inspect") != 0; options.kind = 2; end
+  if (str_eq (arg_ptr 1) (arg_len 1) "swap") != 0; options.kind = 3; end
+  if (str_eq (arg_ptr 1) (arg_len 1) "rollback") != 0; options.kind = 4; end
+  if options.kind == 0; return options; end
+  positionals = vec_new 4
+  i = 2
+  while i < (arg_count)
+    p = arg_ptr i
+    n = arg_len i
+    if (str_eq p n "--lib-dir") != 0
+      if i + 1 >= (arg_count) || (bytes_len options.libraries) != 0 || (arg_len (i + 1)) == 0; return options; end
+      libraries:bytes = options.libraries
+      bytes_push libraries (arg_ptr (i + 1)) (arg_len (i + 1))
+      i += 2
+      continue
+    end
+    if n == 0 || (ptr_read_u8 p 0) == '-'; return options; end
+    vec_push positionals i
+    i += 1
+  end
+  expected = if options.kind == 1 || options.kind == 3 then 2 else 1 end
+  if (vec_len positionals) != expected; return options; end
+  state:bytes = options.state_path
+  idx = vec_get positionals 0
+  bytes_push state (arg_ptr idx) (arg_len idx)
+  if expected == 2
+    schema:bytes = options.schema_path
+    idx = vec_get positionals 1
+    bytes_push schema (arg_ptr idx) (arg_len idx)
+  end
+  options.status = 0
+  return options
+end
+
+io native_live_error (p, n)
+  io_write 2 "ultra-native live: "
+  io_write 2 p n
+  io_write 2 "\n"
+  return 1
+end
+
+io native_live_schema (checker:UltraChecker)
+  schema:LiveSchema = live_schema_new
+  for r in 0..checker.reg_count
+    p = (bytes_ptr checker.reg_name_buf) + (vec_get checker.reg_name_off r)
+    n = vec_get checker.reg_name_len r
+    if (live_schema_add_reg schema p n (vec_get checker.reg_lo r) (vec_get checker.reg_hi r) (vec_get checker.reg_init r)) < 0
+      return 0
+    end
+  end
+  return schema
+end
+
+# Evaluate actual migrated current values, not merely the new schema's initial
+# state. Incomplete helper evaluation is rejection, never an invariant success.
+io native_live_migration_holds (host:LiveHost, schema:LiveSchema, checker:UltraChecker)
+  if (live_check_compat host schema) == 0; return 0; end
+  state:ChkState = __chk_state_new checker
+  for r in 0..checker.reg_count
+    p = (bytes_ptr checker.reg_name_buf) + (vec_get checker.reg_name_off r)
+    n = vec_get checker.reg_name_len r
+    previous = map_get_i64 host.reg_map p n -1
+    if previous >= 0
+      vec_set state.regs r (vec_get host.reg_val previous)
+    end
+  end
+  slots = vec_new 64
+  tuple = vec_new 8
+  for inv in 0..checker.inv_count
+    checker.fn_incomplete = 0
+    holds = __chk_eval_inv checker inv state slots tuple
+    if holds == 0 || checker.fn_incomplete != 0; return 0; end
+  end
+  return 1
+end
+
+io native_live_execute (options:NativeLiveOptions, checker:UltraChecker, source:bytes)
+  state_path:bytes = options.state_path
+  if options.kind == 1 || options.kind == 3
+    if checker.tbl_count != 0 || checker.rel_count != 0 || checker.q_count != 0
+      return native_live_error "only scalar-register ULIV schemas are supported" 47
+    end
+  end
+  host:LiveHost = 0
+  if options.kind == 1
+    host = live_new (bytes_ptr source) (bytes_len source)
+    for r in 0..checker.reg_count
+      p = (bytes_ptr checker.reg_name_buf) + (vec_get checker.reg_name_off r)
+      n = vec_get checker.reg_name_len r
+      if (live_add_reg host p n (vec_get checker.reg_lo r) (vec_get checker.reg_hi r) (vec_get checker.reg_init r)) < 0
+        return native_live_error "cannot initialize register" 26
+      end
+    end
+  else
+    raw = file_read (bytes_ptr state_path) (bytes_len state_path)
+    if raw == 0; return native_live_error "cannot read checkpoint" 22; end
+    host = live_checkpoint_decode (bytes_ptr raw) (bytes_len raw)
+    if host == 0; return native_live_error "invalid ULIV checkpoint" 23; end
+    if options.kind == 3
+      schema:LiveSchema = native_live_schema checker
+      if schema == 0; return native_live_error "invalid new register schema" 27; end
+      if (native_live_migration_holds host schema checker) == 0
+        return native_live_error "incompatible migration or current-value invariant failure" 57
+      end
+      if (live_swap host schema (bytes_ptr source) (bytes_len source) 1) == 0
+        return native_live_error "schema swap rejected" 20
+      end
+    elif options.kind == 4
+      if (live_rollback host) == 0; return native_live_error "no previous epoch" 17; end
+    end
+  end
+  if options.kind != 2
+    encoded = bytes_new 512
+    if (live_checkpoint_encode host encoded) <= 0
+      return native_live_error "cannot encode checkpoint" 24
+    end
+    if options.kind == 1
+      status = ultra_write_artifact_new encoded (bytes_ptr state_path) (bytes_len state_path) 420
+      if status != 0; return native_live_error "checkpoint create-new failed (no retry; possible residue)" 57; end
+    else
+      # Existing std/live persistence contract: cooperative single writer, NOT
+      # crash-atomic/durable/CAS storage. Short/failed writes may damage the file.
+      written = file_write (bytes_ptr state_path) (bytes_len state_path) (bytes_ptr encoded) (bytes_len encoded)
+      if written != 0
+        return native_live_error "checkpoint write failed; file may be damaged" 44
+      end
+    end
+  end
+  report = bytes_new 256
+  if (live_inspect_json host report) <= 0; return native_live_error "cannot inspect checkpoint" 25; end
+  bytes_push_u8 report 10
+  io_write 1 report
+  return 0
+end

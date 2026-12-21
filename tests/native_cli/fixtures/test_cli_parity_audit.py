@@ -36,27 +36,34 @@ def main():
         n = h.run([candidate, *argv], name, cwd=h.output, stdin_data=stdin)
         r = oracle.run(argv, name, stdin_data=stdin)
         assert (r.returncode, n.returncode) == (rust_status, native_status), (name, r, n)
+        if name.startswith(("help-", "spec")) or name in ("missing-command", "unknown-command", "not-dispatched-fmt", "not-dispatched-hash", "not-dispatched-bench"):
+            assert (n.stdout, n.stderr) == (r.stdout, r.stderr), (name, r, n)
         observations.append({"case": name, "argv": list(map(str, argv)),
                              "rust_status": r.returncode, "native_status": n.returncode,
                              "exact_streams_equal": n.stdout == r.stdout and n.stderr == r.stderr})
 
     observe("missing-command", [], 2, 2)
     observe("unknown-command", ["not-a-command"], 2, 2)
+    for command in ("fmt", "hash", "bench"):
+        observe("not-dispatched-" + command, [command], 2, 2)
     observe("non-utf8-root-argv-panic-domain", [os.fsdecode(b"\xff")], 101, 2)
     for alias in ("help", "--help", "-h"):
         observe("help-" + alias, [alias], 0, 0)
-        observe("help-extra-" + alias, [alias, "ignored"], 0, 2)
+        observe("help-extra-" + alias, [alias, "ignored"], 0, 0)
     observe("spec", ["spec"], 0, 0)
-    observe("spec-extra", ["spec", "ignored"], 0, 2)
+    observe("spec-extra", ["spec", "ignored"], 0, 0)
     observe("check-usage", ["check"], 2, 2)
     observe("check-missing-file", ["check", missing], 1, 1)
     observe("check-safe", ["check", safe], 0, 0)
     observe("check-invariant", ["check", unsafe], 1, 1)
-    observe("check-last-path-wins", ["check", missing, safe], 0, 2)
-    observe("check-option-looking-path-ignored-before-last", ["check", "--not-an-option", safe], 0, 2)
+    observe("check-last-path-wins", ["check", missing, safe], 0, 0)
+    observe("check-option-looking-path-ignored-before-last", ["check", "--not-an-option", safe], 0, 0)
+    observe("check-json-is-path-before-source", ["check", "--json", safe], 0, 0)
+    observe("check-json-is-path-after-source", ["check", safe, "--json"], 1, 1)
+    observe("check-last-path-wins-missing", ["check", safe, missing], 1, 1)
     observe("check-against-live-missing", ["check", "--against", sock, safe], 1, 2)
     observe("check-against-no-path", ["check", "--against", sock], 2, 2)
-    observe("check-dangling-against-is-path", ["check", "--against"], 1, 2)
+    observe("check-dangling-against-is-path", ["check", "--against"], 1, 1)
     observe("test-usage", ["test"], 2, 2)
     for flag in ("--help", "-h"):
         observe("test-help-" + flag, ["test", flag], 0, 0)
@@ -83,11 +90,11 @@ def main():
     observe("build-flag-looking-output-value", ["build", unsafe, "-o", "--not-a-flag"], 1, 2)
     for command in ("inspect", "rollback", "pull"):
         observe(command + "-usage", [command], 2, 2)
-        observe(command + "-missing-live-target", [command, sock], 1, 2)
+        observe(command + "-missing-live-target", [command, sock], 1, 1 if command == "pull" else 2)
     observe("swap-usage", ["swap"], 2, 2)
     for flags in ([], ["--patch"], ["--replace"], ["--patch", "--replace"]):
         observe("swap-flags-" + str(len(flags)) + "-" + "-".join(flags), ["swap", sock, safe, *flags], 1, 2)
-    observe("pull-output", ["pull", sock, "-o", "source.ultra"], 1, 2)
+    observe("pull-output", ["pull", sock, "-o", "source.ultra"], 1, 1)
     observe("pull-dangling-output", ["pull", sock, "-o"], 1, 2)
 
     # The Rust checker infers slot intervals but intentionally compares return

@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import time
 
-RUST_SHA256 = "a0bcf51d1a5bb52ee29b3826ab7673045fade40af38a1e81c85d9382f43e1b9c"
+RUST_SHA256 = "bdeab9efa3fe586e1b2992d480528b2b715225394e85d6588b04cb3364dc420b"
 
 
 class RustOracle:

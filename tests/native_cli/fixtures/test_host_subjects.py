@@ -79,11 +79,11 @@ def main():
         events = lambda data: re.findall(rb"^(PASS|FAIL) (.*?) \([0-9.]+ms\)", data, re.M)
         assert native.returncode == 0, native
         if target.name == "lib":
-            assert len(events(native.stdout)) == 368 and all(x == b"PASS" for x, _ in events(native.stdout)), native
+            assert len(events(native.stdout)) == 377 and all(x == b"PASS" for x, _ in events(native.stdout)), native
             assert not native.stderr and not list(h.temp_parent.iterdir()), native
             observations.append({"target": str(target), "native_status": 0, "rust_status": None,
                                  "native_events": [(x.decode(), y.decode()) for x, y in events(native.stdout)],
-                                 "comparison_scope": "368 real native library tests; focused imported-model Rust differentials live in test_imported_models"})
+                                 "comparison_scope": "377 real native library tests; focused imported-model Rust differentials live in test_imported_models"})
             continue
         rust = run(oracle, target, "separate-pinned-Rust-observation")
         # Existing lang fixtures use ultrac's fn return/end extension. Preserve
@@ -97,7 +97,7 @@ def main():
                              "rust_events": [(x.decode(), y.decode()) for x, y in events(rust.stdout)],
                              "events_equal": events(native.stdout) == events(rust.stdout)})
     native_test_count = sum(len(row["native_events"]) for row in observations)
-    assert native_test_count == 426, native_test_count
+    assert native_test_count == 435, native_test_count
     result = {"passed": all(row["native_status"] == 0 for row in observations),
               "native_test_count": native_test_count,
               "passed_meaning": "native host-subject execution, NOT complete Rust parser/differential equivalence",

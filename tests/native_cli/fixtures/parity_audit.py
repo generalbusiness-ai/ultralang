@@ -8,6 +8,8 @@ import re
 def verify_parity_audit(repo):
     repo = Path(repo)
     audit = json.loads((repo / "tests/native_cli/parity_gaps.json").read_text())
+    reference = json.loads((repo / "tests/native_cli/reference_oracles.json").read_text())
+    assert audit["oracle"]["sha256"] == reference["current"]["sha256"]
     for path, expected in audit["source_sha256"].items():
         assert hashlib.sha256((repo / path).read_bytes()).hexdigest() == expected, ("refresh audit", path)
     main = (repo / "crates/ultra-cli/src/main.rs").read_text()
@@ -21,10 +23,24 @@ def verify_parity_audit(repo):
     for row in audit["commands"]:
         declared_flags.update(row["flags"])
         declared_flags.update(x for x in row.get("aliases", []) if x.startswith("-"))
-        assert not row["parity"], "complete command parity requires its own cutover proof"
+        if row["parity"]:
+            assert row["name"] in {"help", "spec"} and row.get("proof") and row["gap"] is None
         assert "gap" in row
     assert actual_flags == declared_flags, (actual_flags, declared_flags)
+    assert {row["name"] for row in audit["commands"] if row["parity"]} == {"help", "spec"}
     assert not audit["production_cutover_allowed"]
+    # Source-derived bytes, not a hand-written shortened specification or a
+    # reference-binary substitution. Runtime parity is checked on S2 AND S3.
+    manual = (repo / "lib/cli/manual.ultra").read_text()
+    help_text, spec_text = [json.loads(s) for s in re.findall(r'^  io_write 1 (".*")$', manual, re.M)]
+    rust_help = main.split("fn print_help() {", 1)[1].split("\nfn main()", 1)[0]
+    literal = re.search(r'println!\(\s*("(?:[^"\\]|\\[\s\S])*")\s*\);', rust_help).group(1)
+    expected_help = json.loads(re.sub(r"\\\n[ \t]*", "", literal).replace(r"\x20", " ")) + "\n"
+    expected_spec = (repo / "crates/ultra-cli/src/spec.rs").read_text().split('r#"', 1)[1].split('"#;', 1)[0]
+    assert help_text == expected_help
+    assert spec_text == expected_spec
+    for name, value in (("help", help_text), ("spec", spec_text)):
+        assert (repo / f"tests/native_cli/fixtures/{name}.txt").read_bytes() == value.encode()
     repl = main.split("enum LiveCmd {", 1)[1].split("\n}", 1)[0]
     variants = set(re.findall(r"^    ([A-Z][A-Za-z]+)(?:\s*\{|,)", repl, re.M))
     snake = {re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower() for name in variants}
@@ -45,8 +61,8 @@ def verify_parity_audit(repo):
     native = (repo / "lib/cli/native.ultra").read_text()
     root_dispatch = native.split("io native_cli_main", 1)[1]
     native_commands = set(re.findall(r'native_cli_arg_is 0 "([a-z-]+)"', root_dispatch)) - {"--help", "-h"}
-    assert native_commands == {row["name"] for row in audit["commands"] if row["wired"]}
-    native_parse = native.split("io native_cli_parse", 1)[1].split("\nio ", 1)[0]
+    assert native_commands == {row["name"] for row in audit["commands"] if row["wired"]} | set(audit["native_only_commands"])
+    native_parse = native.split("io native_cli_parse (", 1)[1].split("\nio ", 1)[0]
     native_flags = set(re.findall(r'native_cli_arg_is i "([a-z-]+)"', native_parse))
     native_frontend = (repo / "lib/cli/test_cmd.ultra").read_text()
     native_flags.update(re.findall(r'"(--[a-z-]*=?|-[a-z])"', native_frontend))

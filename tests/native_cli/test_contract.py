@@ -43,7 +43,7 @@ def main():
     contract_path = Path(__file__).resolve().with_name("contract.json")
     contract = json.loads(contract_path.read_text())
     assert contract["status"] == "experimental-not-production-replacement"
-    assert not any(row["parity"] for row in contract["public_commands"])
+    assert {row["command"] for row in contract["public_commands"] if row["parity"]} == {"help", "spec"}
     fixtures = harness.output / "fixtures with spaces and 'quotes' $;"
     shutil.copytree(contract_path.parent / "fixtures", fixtures)
     source = fixtures / "args.ultra"

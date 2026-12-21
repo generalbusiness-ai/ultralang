@@ -119,6 +119,13 @@ def main():
                                       "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
         assert process["candidate_sha256"] == expected_sha and process["candidate_stage"] == stage
         assert process_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
+        routes, routes_proof = run(Path("fixtures/test_native_routes.py"), "native-routes-" + stage,
+                                   ["--candidate", candidate, "--candidate-stage", stage,
+                                    "--compiler", loader_proof["artifacts"]["compiler_" + stage[-2:]]["path"],
+                                    "--compiler-stage", stage])
+        assert routes["candidate_sha256"] == expected_sha and routes["candidate_stage"] == stage
+        assert len(routes["targets"]) == 10 and not routes["foreign_target_execution_claimed"]
+        assert routes_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
         host, host_proof = run(Path("fixtures/test_host_subjects.py"), "host-subjects-" + stage,
                                ["--candidate", candidate, "--candidate-stage", stage,
                                 "--compiler", loader_proof["artifacts"]["compiler_" + stage[-2:]]["path"],
