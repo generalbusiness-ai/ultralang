@@ -1052,3 +1052,23 @@ Shipped incrementally in `lib/os/`, `lib/std/`, and `examples/ultra` alongside P
 | Userland (`lib/other` + `examples`) boilerplate tokens | ~410,000 | ~155,000 | **~-62%** |
 | **Total Repository Tokens (`o200k_base`)** | **1,995,712** | **~1,220,000–1,320,000** | **~-34% to -39%** |
 | Compiler complexity added (`lib/compiler/ir.ultra`) | 8,953 LOC | ~10,800 LOC (while deleting ~18,716 LOC of RT asm!) | **Net ~-16,800 LOC in `lib/compiler/`!** |
+
+---
+
+## 7. Phase A Core Implemented Syntax & ABI Contract
+
+Landed on `feat/rfd0020-phase-a-core` (zero new builtin slots, zero `STATIC_RT_C` changes, preserving slots `112..119`/capacity `104`, `opcode 61` host-dispatch, and pinned `v0.83.0` seed `S0 -> S1 -> S2 == S3` bootstrap compatibility):
+
+1. **Scalar `const NAME [: i64] = <const_expr>`:**
+   - Top-level compile-time `i64` constant folding arithmetic, bitwise, shift, comparison, `ushr`/`rotr`/`bswap`, earlier scalar `const`s, and `Enum.Variant` discriminants.
+   - Array `const` declarations also accept constant expressions and direct `ARR[idx]` indexing (`OP_CONST_GET`, constant-folded by `__u_opt_dce` when `idx` is a compile-time constant).
+2. **LL(1)-Friendly Scoped `enum` + Exhaustive & String `match`:**
+   - Single-line braced (`enum Color { Red, Green = 10, Blue }`), multi-line braced (`enum Mode { Fast = 100, Safe = 200 }`), or multi-line `end` (`enum Algo\n  Sha1 = 1\n  Sha256 = 2\nend`), with auto-incrementing discriminants from `0` and explicit `= <const_expr>` overrides.
+   - Variant access via `EnumName.Variant` (also accepts `EnumName::Variant`).
+   - Exhaustive compile-time checking in `match` via typed enum parameter (`fn f (a: Algo)` + `match a`), explicit enum (`match a Algo`), or auto-inferred enum (`Color.Red => ...`); rejects missing variants (without `_`) and duplicate variants at compile time.
+   - Multi-arm string `match` over `(ptr, len)` (`match p n`) or `bytes`/string literals (`match buf`) with `"a" | "b" => ...` arms lowered to `str_eq`.
+3. **Pure-ISA Bit Intrinsics `rotr` (opcode `62`) & `bswap` (opcode `63`):**
+   - `rotr x n` (64-bit unsigned rotate-right) and `bswap x` (64-bit byte-swap) across all self-hosted backends (ARM64 `ror`/`rorv`/`rev`, x86-64 `rorq`/`bswapq`, RV64I pure base ISA, WASM `i64.rotr`/SWAR, C99, IR optimizer, and self-hosted VM) with zero builtin slots.
+4. **Bounded `comptime for` & `comptime const`:**
+   - `comptime for i in lo..hi ... end` (nestable, strict compile-time cap `hi - lo <= 256` iterations; loop variable resolves as compile-time `OP_CONST`, enabling constant-index `K[i]` folding).
+   - `comptime const NAME = <expr>` and `comptime const TABLE = [for i in lo..hi => <expr>]` (`<= 256` entries), evaluating pure `fn` calls at compile time in the self-hosted VM with a `2,000,000`-step determinism/termination budget.

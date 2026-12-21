@@ -205,6 +205,27 @@ struct __UComp
   pm_wild: i64
   pm_seen: i64
   pm_env: i64
+  # RFD0020 Phase A: scalar consts, scoped enums, enhanced match & bounded comptime
+  sconst_map: i64
+  enum_map: i64
+  enum_names: i64
+  enum_name_off: i64
+  enum_name_len: i64
+  enum_var_off: i64
+  enum_var_cnt: i64
+  enum_count: i64
+  evar_map: i64
+  evar_names: i64
+  evar_name_off: i64
+  evar_name_len: i64
+  evar_vals: i64
+  evar_count: i64
+  m_kind: i64
+  m_eid: i64
+  m_wild: i64
+  m_seen: i64
+  m_len_slot: i64
+  ct_var_map: i64
 end
 
 # ---- Opcode constants (4 i64 words per instruction: op, dst, a, b) ----
@@ -678,6 +699,7 @@ io __u_prefix_binop (c:__UComp, idx)
   if (__u_tok_eq c idx "shl" 3) != 0; return 17; end
   if (__u_tok_eq c idx "shr" 3) != 0; return 18; end
   if (__u_tok_eq c idx "ushr" 4) != 0; return 48; end
+  if (__u_tok_eq c idx "rotr" 4) != 0; return 62; end
   if (__u_tok_eq c idx "ult" 3) != 0; return 49; end
   if (__u_tok_eq c idx "ule" 3) != 0; return 50; end
   if (__u_tok_eq c idx "ugt" 3) != 0; return 51; end
@@ -690,6 +712,22 @@ io __u_eval_ushr (av, bv)
   s = bv & 63
   if s == 0; return av; end
   return ((av >> 1) & 0x7FFFFFFFFFFFFFFF) >> (s - 1)
+
+io __u_eval_rotr (av, bv)
+  s = bv & 63
+  if s == 0; return av; end
+  return (__u_eval_ushr av s) | (av << (64 - s))
+
+io __u_eval_bswap (av)
+  b0 = (av & 255) << 56
+  b1 = ((__u_eval_ushr av 8) & 255) << 48
+  b2 = ((__u_eval_ushr av 16) & 255) << 40
+  b3 = ((__u_eval_ushr av 24) & 255) << 32
+  b4 = ((__u_eval_ushr av 32) & 255) << 24
+  b5 = ((__u_eval_ushr av 40) & 255) << 16
+  b6 = ((__u_eval_ushr av 48) & 255) << 8
+  b7 = (__u_eval_ushr av 56) & 255
+  return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
 
 io __u_eval_ucmp (op, av, bv)
   sign = 1 << 63
@@ -782,6 +820,10 @@ io __u_parse_type (c:__UComp, s_idx, e_idx)
   sid = map_get_i64 c.struct_map tp tl -1
   if sid >= 0
     return 100 + sid
+  end
+  eid = map_get_i64 c.enum_map tp tl -1
+  if eid >= 0
+    return -1000 - eid
   end
   return 0
 
@@ -1484,6 +1526,21 @@ io __u_field_off (c:__UComp, sid, fp, fl)
   bytes_push fk fp fl
   return map_get_i64 c.field_map (bytes_ptr fk) (bytes_len fk) -1
 
+io __u_find_matching (c:__UComp, open_pos, end_pos, open_k, close_k)
+  depth = 0
+  for i in open_pos..end_pos
+    k = __u_tok_kind c i
+    if k == open_k
+      depth += 1
+    elif k == close_k
+      depth -= 1
+      if depth == 0
+        return i
+      end
+    end
+  end
+  return -1
+
 io __u_find_close_br (c:__UComp, open_pos, end_pos)
   depth = 0
   for i in open_pos..end_pos
@@ -1908,6 +1965,14 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       __u_emit c 25 dst a 0
       return dst
     end
+    if (__u_tok_eq c pos "bswap" 5) != 0 && (map_has c.loc_map np nl) == 0
+      c.tpos = pos + 1
+      a = __u_parse_atom c end_pos
+      c.last_expr_kind = 0; c.last_str_id = -1
+      dst = __u_alloc_tmp c
+      __u_emit c 63 dst a 0
+      return dst
+    end
     if (__u_tok_eq c pos "sel" 3) != 0 && (map_has c.loc_map np nl) == 0
       c.tpos = pos + 1
       sc = __u_parse_atom c end_pos
@@ -2269,6 +2334,60 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       c.last_expr_kind = lkind
       return lslot
     end
+    # Active `comptime for` loop variable -> compile-time constant
+    if (map_has c.ct_var_map np nl) != 0
+      c.tpos = pos + 1
+      dst = __u_alloc_tmp c
+      __u_emit c 1 dst (map_get_i64 c.ct_var_map np nl 0) 0
+      c.last_expr_kind = 0; c.last_str_id = -1
+      return dst
+    end
+    # Top-level scalar `const` / `comptime const` -> compile-time constant
+    if (map_has c.sconst_map np nl) != 0
+      c.tpos = pos + 1
+      dst = __u_alloc_tmp c
+      __u_emit c 1 dst (map_get_i64 c.sconst_map np nl 0) 0
+      c.last_expr_kind = 0; c.last_str_id = -1
+      return dst
+    end
+    # Scoped enum variant: `EnumName.Variant` (or `EnumName::Variant`)
+    eid = map_get_i64 c.enum_map np nl -1
+    if eid >= 0
+      vpos = -1
+      if pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_kind c (pos + 2)) == 1
+        vpos = pos + 2
+      elif pos + 3 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) ":" 1) != 0 && (__u_tok_kind c (pos + 2)) == 5 && (__u_tok_eq c (pos + 2) ":" 1) != 0 && (__u_tok_kind c (pos + 3)) == 1
+        vpos = pos + 3
+      end
+      if vpos < 0
+        __u_err c "enum name must be followed by .Variant" 38
+        return 0
+      end
+      vp = __u_tok_ptr c vpos
+      vl = __u_tok_len c vpos
+      ek = bytes_new 48
+      bytes_push_i64 ek eid
+      bytes_push_u8 ek ':'
+      bytes_push ek vp vl
+      vidx = map_get_i64 c.evar_map (bytes_ptr ek) (bytes_len ek) -1
+      if vidx < 0
+        em = bytes_new 96
+        bytes_push em "unknown enum variant '"
+        bytes_push em np nl
+        bytes_push_u8 em '.'
+        bytes_push em vp vl
+        bytes_push em "'"
+        __u_err_bytes c em
+        return 0
+      end
+      evv:vec = c.evar_vals
+      c.tpos = vpos + 1
+      dst = __u_alloc_tmp c
+      __u_emit c 1 dst evv[vidx] 0
+      c.last_expr_kind = -1000 - eid
+      c.last_str_id = -1
+      return dst
+    end
     # Live register reference
     rid = map_get_i64 c.reg_id_map np nl -1
     if rid >= 0
@@ -2277,10 +2396,25 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       __u_emit c 31 dst rid 0
       return dst
     end
-    # Bare const array identifier -> CONST_PTR (int64_t* pointer for LUTs)
+    # Bare const array identifier -> `CONST[idx]` (OP_CONST_GET) or CONST_PTR (int64_t* pointer for LUTs)
     cid = map_get_i64 c.const_map np nl -1
     if cid >= 0
       c.tpos = pos + 1
+      if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 6
+        close_br = __u_find_matching c c.tpos end_pos 6 7
+        if close_br < 0
+          __u_err c "unclosed '[' in const array index" 33
+          return 0
+        end
+        c.tpos = c.tpos + 1
+        idx_s = __u_parse_expr c close_br 1
+        if c.had_err != 0; return 0; end
+        c.tpos = close_br + 1
+        dst = __u_alloc_tmp c
+        __u_emit c 35 dst cid idx_s
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return dst
+      end
       dst = __u_alloc_tmp c
       __u_emit c 46 dst cid 0
       c.last_expr_kind = 0; c.last_str_id = -1
@@ -2800,7 +2934,9 @@ io __u_compile_stmt (c:__UComp)
   cfcj:vec = c.cf_cnt_jmps
   cfcd:vec = c.cf_cnt_depth
 
-  # 0. Match arm inside an active `match` block: `<lit>(|<lit>)* => <stmt>` or `_ => <stmt>`
+  # 0. Match arm inside an active `match` block:
+  #    - scalar/enum match: `<pat>(|<pat>)* => <stmt>` or `_ => <stmt>`
+  #    - string match: `"lit"(|"lit")* => <stmt>` or `_ => <stmt>`
   m_depth = vec_len cfk
   if m_depth > 0 && cfk[m_depth - 1] == 5
     arrow_pos = -1
@@ -2812,6 +2948,13 @@ io __u_compile_stmt (c:__UComp)
       end
     end
     if arrow_pos > 0
+      mk_v:vec = c.m_kind
+      meid_v:vec = c.m_eid
+      mwild_v:vec = c.m_wild
+      mseen_v:vec = c.m_seen
+      mlen_v:vec = c.m_len_slot
+      midx = (vec_len mk_v) - 1
+      mk = mk_v[midx]
       if cfa[m_depth - 1] != 0
         __u_emit c 2 cfl[m_depth - 1] c.last_slot 0
         jmp_end = __u_emit c 26 0 0 0
@@ -2824,18 +2967,151 @@ io __u_compile_stmt (c:__UComp)
       end
       cfa[m_depth - 1] = 1
       if arrow_pos == 1 && (__u_tok_kind c 0) == 1 && (__u_tok_eq c 0 "_" 1) != 0
+        mwild_v[midx] = 1
         cfj[m_depth - 1] = -1
+      elif mk == 2
+        # String match arm: `"a" | "b" => ...`
+        pi = 0
+        acc_eq = -1
+        slv_m:vec = c.str_len
+        while pi < arrow_pos
+          if (__u_tok_kind c pi) != 8
+            __u_err c "string match arm expects string literal before '=>'" 51
+            return 0
+          end
+          msid = __u_tok_val c pi
+          sp_s = __u_alloc_tmp c
+          __u_emit c 34 sp_s msid 0
+          sl_s = __u_alloc_tmp c
+          __u_emit c 1 sl_s slv_m[msid] 0
+          __u_emit c 28 0 cfv[m_depth - 1] 0
+          __u_emit c 28 1 mlen_v[midx] 0
+          __u_emit c 28 2 sp_s 0
+          __u_emit c 28 3 sl_s 0
+          eq_s = __u_alloc_tmp c
+          __u_emit c 45 eq_s 61 4
+          if acc_eq < 0
+            acc_eq = eq_s
+          else
+            or_s = __u_alloc_tmp c
+            __u_emit c 15 or_s acc_eq eq_s
+            acc_eq = or_s
+          end
+          pi += 1
+          if pi < arrow_pos
+            if (__u_tok_kind c pi) == 5 && (__u_tok_eq c pi "|" 1) != 0
+              pi += 1
+            else
+              __u_err c "string match arm expects '|' or '=>' after literal" 50
+              return 0
+            end
+          end
+        end
+        cfj[m_depth - 1] = __u_emit c 27 acc_eq 0 0
       else
         pi = 0
         acc_eq = -1
         while pi < arrow_pos
           pv = 0
-          if (__u_tok_kind c pi) == 5 && (__u_tok_eq c pi "-" 1) != 0 && pi + 1 < arrow_pos
+          got_ev = 0
+          ev_eid = -1
+          ev_idx = -1
+          if (__u_tok_kind c pi) == 5 && (__u_tok_eq c pi "-" 1) != 0 && pi + 1 < arrow_pos && (__u_tok_kind c (pi + 1)) == 2
             pv = 0 - (__u_tok_val c (pi + 1))
             pi += 2
+          elif (__u_tok_kind c pi) == 2
+            pv = __u_tok_val c pi
+            pi += 1
+          elif (__u_tok_kind c pi) == 1
+            pp = __u_tok_ptr c pi
+            pl = __u_tok_len c pi
+            ceid = map_get_i64 c.enum_map pp pl -1
+            if ceid >= 0
+              vpos = -1
+              if pi + 2 < arrow_pos && (__u_tok_kind c (pi + 1)) == 5 && (__u_tok_eq c (pi + 1) "." 1) != 0 && (__u_tok_kind c (pi + 2)) == 1
+                vpos = pi + 2
+              elif pi + 3 < arrow_pos && (__u_tok_kind c (pi + 1)) == 5 && (__u_tok_eq c (pi + 1) ":" 1) != 0 && (__u_tok_kind c (pi + 2)) == 5 && (__u_tok_eq c (pi + 2) ":" 1) != 0 && (__u_tok_kind c (pi + 3)) == 1
+                vpos = pi + 3
+              end
+              if vpos < 0
+                __u_err c "match arm enum expects Enum.Variant" 35
+                return 0
+              end
+              ek = bytes_new 48
+              bytes_push_i64 ek ceid
+              bytes_push_u8 ek ':'
+              bytes_push ek (__u_tok_ptr c vpos) (__u_tok_len c vpos)
+              ev_idx = map_get_i64 c.evar_map (bytes_ptr ek) (bytes_len ek) -1
+              if ev_idx < 0
+                __u_err c "unknown enum variant in match arm" 33
+                return 0
+              end
+              evv_m:vec = c.evar_vals
+              pv = evv_m[ev_idx]
+              ev_eid = ceid
+              got_ev = 1
+              pi = vpos + 1
+            elif mk == 1 && meid_v[midx] >= 0
+              # Bare variant name inside an enum match
+              ceid = meid_v[midx]
+              ek = bytes_new 48
+              bytes_push_i64 ek ceid
+              bytes_push_u8 ek ':'
+              bytes_push ek pp pl
+              ev_idx = map_get_i64 c.evar_map (bytes_ptr ek) (bytes_len ek) -1
+              if ev_idx >= 0
+                evv_m:vec = c.evar_vals
+                pv = evv_m[ev_idx]
+                ev_eid = ceid
+                got_ev = 1
+                pi += 1
+              elif (map_has c.ct_var_map pp pl) != 0
+                pv = map_get_i64 c.ct_var_map pp pl 0
+                pi += 1
+              elif (map_has c.sconst_map pp pl) != 0
+                pv = map_get_i64 c.sconst_map pp pl 0
+                pi += 1
+              else
+                __u_err c "unknown enum variant in match arm" 33
+                return 0
+              end
+            elif (map_has c.ct_var_map pp pl) != 0
+              pv = map_get_i64 c.ct_var_map pp pl 0
+              pi += 1
+            elif (map_has c.sconst_map pp pl) != 0
+              pv = map_get_i64 c.sconst_map pp pl 0
+              pi += 1
+            else
+              __u_err c "unknown constant or variant in match arm" 40
+              return 0
+            end
           else
             pv = __u_tok_val c pi
             pi += 1
+          end
+          if got_ev != 0
+            if mk == 0
+              # Auto-upgrade match to exhaustive enum match on first Enum.Variant arm
+              mk = 1
+              mk_v[midx] = 1
+              meid_v[midx] = ev_eid
+              evc_m:vec = c.enum_var_cnt
+              vc_m = evc_m[ev_eid]
+              sb_m = bytes_new (if vc_m > 0 then vc_m else 1 end)
+              for vi_m in 0..vc_m; bytes_push_u8 sb_m 0; end
+              mseen_v[midx] = sb_m
+            elif meid_v[midx] != ev_eid
+              __u_err c "match arm uses variant from different enum" 42
+              return 0
+            end
+            evo_m:vec = c.enum_var_off
+            rel_v = ev_idx - evo_m[ev_eid]
+            sb_cur:bytes = mseen_v[midx]
+            if (bytes_get sb_cur rel_v) != 0
+              __u_err c "duplicate enum variant in match arm" 35
+              return 0
+            end
+            bytes_set sb_cur rel_v 1
           end
           pv_s = __u_alloc_tmp c
           __u_emit c 1 pv_s pv 0
@@ -3432,7 +3708,46 @@ io __u_compile_stmt (c:__UComp)
       return 0
     end
     if kind == 5
-      # match end: save final arm value into `lpc` (result slot), patch JZ & arm JMP-to-end.
+      # match end: check enum exhaustiveness if enum match without `_`, save final arm value, patch jumps.
+      mk_v:vec = c.m_kind
+      meid_v:vec = c.m_eid
+      mwild_v:vec = c.m_wild
+      mseen_v:vec = c.m_seen
+      mlen_v:vec = c.m_len_slot
+      mk = vec_pop mk_v
+      meid = vec_pop meid_v
+      mwild = vec_pop mwild_v
+      mseen:bytes = vec_pop mseen_v
+      _mlen = vec_pop mlen_v
+      if mk == 1 && mwild == 0 && meid >= 0
+        evo:vec = c.enum_var_off
+        evc:vec = c.enum_var_cnt
+        evn:bytes = c.evar_names
+        evno:vec = c.evar_name_off
+        evnl:vec = c.evar_name_len
+        voff = evo[meid]
+        vcnt = evc[meid]
+        miss_n = 0
+        em = bytes_new 128
+        for t in 0..vcnt
+          if (bytes_get mseen t) == 0
+            if miss_n == 0
+              bytes_push em "non-exhaustive match on "
+              __u_append_enum_name c em meid
+              bytes_push em ": missing "
+            else
+              bytes_push em ", "
+            end
+            vid = voff + t
+            bytes_push em ((bytes_ptr evn) + evno[vid]) evnl[vid]
+            miss_n += 1
+          end
+        end
+        if miss_n > 0
+          __u_err_bytes c em
+          return 0
+        end
+      end
       if aux != 0
         __u_emit c 2 lpc c.last_slot 0
       end
@@ -3592,11 +3907,76 @@ io __u_compile_stmt (c:__UComp)
   end
 
   if (__u_tok_eq c 0 "match" 5) != 0
-    c.tpos = 1
-    scrut = __u_parse_expr c c.tcnt 1
-    if c.had_err != 0; return 0; end
+    mk_h = 0
+    meid_h = -1
+    mseen_h = 0
+    mlen_h = -1
+    scrut = 0
+    # Form 1: `match <expr> <EnumName>`
+    if c.tcnt >= 3 && (__u_tok_kind c (c.tcnt - 1)) == 1
+      ceid_h = map_get_i64 c.enum_map (__u_tok_ptr c (c.tcnt - 1)) (__u_tok_len c (c.tcnt - 1)) -1
+      if ceid_h >= 0
+        c.tpos = 1
+        scrut = __u_parse_expr c (c.tcnt - 1) 1
+        if c.had_err != 0; return 0; end
+        if c.tpos != c.tcnt - 1
+          __u_err c "unexpected tokens in enum match header" 38
+          return 0
+        end
+        mk_h = 1
+        meid_h = ceid_h
+        evc_h:vec = c.enum_var_cnt
+        vc_h = evc_h[ceid_h]
+        sb_h = bytes_new (if vc_h > 0 then vc_h else 1 end)
+        for vi_h in 0..vc_h; bytes_push_u8 sb_h 0; end
+        mseen_h = sb_h
+      end
+    end
+    if mk_h == 0
+      c.tpos = 1
+      scrut = __u_parse_expr c c.tcnt 1
+      if c.had_err != 0; return 0; end
+      if c.tpos < c.tcnt
+        # Form 2: `match <ptr_expr> <len_expr>` (string slice match)
+        len_s = __u_parse_expr c c.tcnt 1
+        if c.had_err != 0; return 0; end
+        if c.tpos != c.tcnt
+          __u_err c "unexpected tokens in match header" 33
+          return 0
+        end
+        mk_h = 2
+        mlen_h = len_s
+      elif c.last_expr_kind == 1 || c.last_str_id >= 0
+        # Form 3: `match <bytes_or_str>` (string match via slice expansion)
+        mpair = array i64 2
+        __u_expand_slice c scrut c.last_str_id mpair
+        scrut = mpair[0]
+        mlen_h = mpair[1]
+        mk_h = 2
+      elif c.last_expr_kind <= -1000
+        # Form 4: typed enum scrutinee (`x: MyEnum` or `MyEnum.Var`)
+        ceid_h = 0 - (c.last_expr_kind + 1000)
+        mk_h = 1
+        meid_h = ceid_h
+        evc_h:vec = c.enum_var_cnt
+        vc_h = evc_h[ceid_h]
+        sb_h = bytes_new (if vc_h > 0 then vc_h else 1 end)
+        for vi_h in 0..vc_h; bytes_push_u8 sb_h 0; end
+        mseen_h = sb_h
+      end
+    end
     res_s = __u_alloc_tmp c
     __u_emit c 1 res_s 0 0
+    mk_v:vec = c.m_kind
+    meid_v:vec = c.m_eid
+    mwild_v:vec = c.m_wild
+    mseen_v:vec = c.m_seen
+    mlen_v:vec = c.m_len_slot
+    vec_push mk_v mk_h
+    vec_push meid_v meid_h
+    vec_push mwild_v 0
+    vec_push mseen_v mseen_h
+    vec_push mlen_v mlen_h
     vec_push cfk 5
     vec_push cfj -1
     vec_push cfl res_s
@@ -4383,6 +4763,640 @@ io __u_build_canon (c:__UComp)
   end
   return out
 
+# ---- RFD0020 Phase A helpers: enums, compile-time const evaluator, comptime const & comptime for ----
+
+io __u_append_enum_name (c:__UComp, out:bytes, eid)
+  en:bytes = c.enum_names
+  eno:vec = c.enum_name_off
+  enl:vec = c.enum_name_len
+  bytes_push out ((bytes_ptr en) + eno[eid]) enl[eid]
+  return 0
+
+io __u_eval_ct_atom (c:__UComp, end_pos, allow_fn)
+  if c.had_err != 0 || c.tpos >= end_pos
+    __u_err c "expected constant expression" 28
+    return 0
+  end
+  pos = c.tpos
+  tk = __u_tok_kind c pos
+  if tk == 2
+    c.tpos = pos + 1
+    return __u_tok_val c pos
+  end
+  if tk == 3
+    close_p = __u_find_matching c pos end_pos 3 4
+    if close_p < 0
+      __u_err c "unclosed '(' in const expression" 32
+      return 0
+    end
+    c.tpos = pos + 1
+    v = __u_eval_ct_expr c close_p 1 allow_fn
+    if c.had_err != 0; return 0; end
+    c.tpos = close_p + 1
+    return v
+  end
+  if tk == 5
+    if (__u_tok_eq c pos "-" 1) != 0
+      c.tpos = pos + 1
+      return 0 - (__u_eval_ct_atom c end_pos allow_fn)
+    end
+    if (__u_tok_eq c pos "!" 1) != 0
+      c.tpos = pos + 1
+      v = __u_eval_ct_atom c end_pos allow_fn
+      return if v == 0 then 1 else 0 end
+    end
+    if (__u_tok_eq c pos "~" 1) != 0
+      c.tpos = pos + 1
+      return (__u_eval_ct_atom c end_pos allow_fn) ^ (-1)
+    end
+    __u_err c "unexpected operator in const expression" 39
+    return 0
+  end
+  if tk == 1
+    np = __u_tok_ptr c pos
+    nl = __u_tok_len c pos
+    if (__u_tok_eq c pos "true" 4) != 0; c.tpos = pos + 1; return 1; end
+    if (__u_tok_eq c pos "false" 5) != 0; c.tpos = pos + 1; return 0; end
+    if (__u_tok_eq c pos "abs" 3) != 0
+      c.tpos = pos + 1
+      v = __u_eval_ct_atom c end_pos allow_fn
+      return if v < 0 then (0 - v) else v end
+    end
+    if (__u_tok_eq c pos "bswap" 5) != 0
+      c.tpos = pos + 1
+      return __u_eval_bswap (__u_eval_ct_atom c end_pos allow_fn)
+    end
+    if (__u_tok_eq c pos "neg" 3) != 0
+      c.tpos = pos + 1
+      return 0 - (__u_eval_ct_atom c end_pos allow_fn)
+    end
+    if (__u_tok_eq c pos "not" 3) != 0
+      c.tpos = pos + 1
+      v = __u_eval_ct_atom c end_pos allow_fn
+      return if v == 0 then 1 else 0 end
+    end
+    if (__u_tok_eq c pos "if" 2) != 0
+      # Inline `if <cond> then <a> else <b> end` inside const expression
+      c.tpos = pos + 1
+      then_p = -1
+      else_p = -1
+      end_p = -1
+      nest = 0
+      ti = pos + 1
+      while ti < end_pos
+        if (__u_tok_kind c ti) == 1
+          if (__u_tok_eq c ti "if" 2) != 0; nest += 1
+          elif (__u_tok_eq c ti "end" 3) != 0
+            if nest == 0; end_p = ti; break; end
+            nest -= 1
+          elif nest == 0 && then_p < 0 && (__u_tok_eq c ti "then" 4) != 0; then_p = ti
+          elif nest == 0 && then_p >= 0 && else_p < 0 && (__u_tok_eq c ti "else" 4) != 0; else_p = ti
+          end
+        end
+        ti += 1
+      end
+      if then_p < 0 || else_p < 0 || end_p < 0
+        __u_err c "const if expects: if <c> then <a> else <b> end" 46
+        return 0
+      end
+      cv_i = __u_eval_ct_expr c then_p 1 allow_fn
+      if c.had_err != 0; return 0; end
+      c.tpos = then_p + 1
+      av_i = __u_eval_ct_expr c else_p 1 allow_fn
+      if c.had_err != 0; return 0; end
+      c.tpos = else_p + 1
+      bv_i = __u_eval_ct_expr c end_p 1 allow_fn
+      if c.had_err != 0; return 0; end
+      c.tpos = end_p + 1
+      return if cv_i != 0 then av_i else bv_i end
+    end
+    if (__u_tok_eq c pos "const_len" 9) != 0
+      c.tpos = pos + 1
+      if c.tpos >= end_pos || (__u_tok_kind c c.tpos) != 1
+        __u_err c "const_len expects const name" 28
+        return 0
+      end
+      cid = map_get_i64 c.const_map (__u_tok_ptr c c.tpos) (__u_tok_len c c.tpos) -1
+      if cid < 0; __u_err c "unknown const in const_len" 26; return 0; end
+      c.tpos = c.tpos + 1
+      clv_c:vec = c.const_len
+      return clv_c[cid]
+    end
+    if (__u_tok_eq c pos "const_get" 9) != 0
+      c.tpos = pos + 1
+      if c.tpos >= end_pos || (__u_tok_kind c c.tpos) != 1
+        __u_err c "const_get expects const name and index" 38
+        return 0
+      end
+      cid = map_get_i64 c.const_map (__u_tok_ptr c c.tpos) (__u_tok_len c c.tpos) -1
+      if cid < 0; __u_err c "unknown const in const_get" 26; return 0; end
+      c.tpos = c.tpos + 1
+      idx = __u_eval_ct_atom c end_pos allow_fn
+      if c.had_err != 0; return 0; end
+      cvals_c:vec = c.const_vals
+      coff_c:vec = c.const_off
+      clen_c:vec = c.const_len
+      return if idx >= 0 && idx < clen_c[cid] then cvals_c[coff_c[cid] + idx] else 0 end
+    end
+    pbin = __u_prefix_binop c pos
+    if pbin != 0 && pos + 2 < end_pos
+      c.tpos = pos + 1
+      av = __u_eval_ct_atom c end_pos allow_fn
+      if c.had_err != 0; return 0; end
+      bv = __u_eval_ct_atom c end_pos allow_fn
+      if c.had_err != 0; return 0; end
+      return __u_eval_ct_binop c pbin av bv
+    end
+    if (map_has c.ct_var_map np nl) != 0
+      c.tpos = pos + 1
+      return map_get_i64 c.ct_var_map np nl 0
+    end
+    if (map_has c.sconst_map np nl) != 0
+      c.tpos = pos + 1
+      return map_get_i64 c.sconst_map np nl 0
+    end
+    eid = map_get_i64 c.enum_map np nl -1
+    if eid >= 0
+      vpos = -1
+      if pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_kind c (pos + 2)) == 1
+        vpos = pos + 2
+      elif pos + 3 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) ":" 1) != 0 && (__u_tok_kind c (pos + 2)) == 5 && (__u_tok_eq c (pos + 2) ":" 1) != 0 && (__u_tok_kind c (pos + 3)) == 1
+        vpos = pos + 3
+      end
+      if vpos < 0
+        __u_err c "enum in const expression expects Enum.Variant" 45
+        return 0
+      end
+      ek = bytes_new 48
+      bytes_push_i64 ek eid
+      bytes_push_u8 ek ':'
+      bytes_push ek (__u_tok_ptr c vpos) (__u_tok_len c vpos)
+      vidx = map_get_i64 c.evar_map (bytes_ptr ek) (bytes_len ek) -1
+      if vidx < 0; __u_err c "unknown enum variant in const expression" 40; return 0; end
+      evv_c:vec = c.evar_vals
+      c.tpos = vpos + 1
+      return evv_c[vidx]
+    end
+    cid = map_get_i64 c.const_map np nl -1
+    if cid >= 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 6
+      close_br = __u_find_matching c (pos + 1) end_pos 6 7
+      if close_br < 0; __u_err c "unclosed '[' in const expression" 32; return 0; end
+      c.tpos = pos + 2
+      idx = __u_eval_ct_expr c close_br 1 allow_fn
+      if c.had_err != 0; return 0; end
+      c.tpos = close_br + 1
+      cvals_c:vec = c.const_vals
+      coff_c:vec = c.const_off
+      clen_c:vec = c.const_len
+      return if idx >= 0 && idx < clen_c[cid] then cvals_c[coff_c[cid] + idx] else 0 end
+    end
+    if allow_fn != 0
+      pfid = map_get_i64 c.pure_fn_map np nl -1
+      if pfid >= 0
+        fepc_c:vec = c.fn_end_pc
+        fa_c:vec = c.fn_arity
+        if fepc_c[pfid] <= 0
+          __u_err c "comptime const can only call pure fn defined above it" 53
+          return 0
+        end
+        ar = fa_c[pfid]
+        c.tpos = pos + 1
+        av_args = vec_new (if ar > 0 then ar else 1 end)
+        for ai in 0..ar
+          av_i = __u_eval_ct_atom c end_pos allow_fn
+          if c.had_err != 0; return 0; end
+          vec_push av_args av_i
+        end
+        u_ct = alloc UltraEnv
+        u_ct.code = c.code
+        u_ct.fn_pc = c.fn_pc
+        u_ct.fn_end_pc = c.fn_end_pc
+        u_ct.fn_arity = c.fn_arity
+        u_ct.fn_locals = c.fn_locals
+        u_ct.fn_count = c.fn_count
+        u_ct.const_vals = c.const_vals
+        u_ct.const_off = c.const_off
+        u_ct.const_len = c.const_len
+        u_ct.const_count = c.const_count
+        u_ct.reg_names = c.reg_names
+        u_ct.reg_name_off = c.reg_name_off
+        u_ct.reg_name_len = c.reg_name_len
+        u_ct.reg_map = map_new
+        u_ct.out_buf = bytes_new 16
+        err_box = array i64 1
+        err_box[0] = 0
+        rv = __u_vm_call_vec u_ct pfid av_args ar 2000000 err_box
+        if err_box[0] != 0
+          __u_err c "comptime evaluation exceeded step limit" 39
+          return 0
+        end
+        return rv
+      end
+    end
+  end
+  __u_err c "invalid identifier or token in const expression" 47
+  return 0
+
+io __u_eval_ct_binop (c:__UComp, op, av, bv)
+  if op == 3; return av + bv; end
+  if op == 4; return av - bv; end
+  if op == 5; return av * bv; end
+  if op == 6
+    if bv == 0; __u_err c "division by zero in const expression" 36; return 0; end
+    return av / bv
+  end
+  if op == 7
+    if bv == 0; __u_err c "modulo by zero in const expression" 34; return 0; end
+    return av % bv
+  end
+  if op == 8; return if av == bv then 1 else 0 end; end
+  if op == 9; return if av != bv then 1 else 0 end; end
+  if op == 10; return if av < bv then 1 else 0 end; end
+  if op == 11; return if av <= bv then 1 else 0 end; end
+  if op == 12; return if av > bv then 1 else 0 end; end
+  if op == 13; return if av >= bv then 1 else 0 end; end
+  if op == 14; return av & bv; end
+  if op == 15; return av | bv; end
+  if op == 16; return av ^ bv; end
+  if op == 17; return av << (bv & 63); end
+  if op == 18; return av >> (bv & 63); end
+  if op == 19; return if av != 0 && bv != 0 then 1 else 0 end; end
+  if op == 20; return if av != 0 || bv != 0 then 1 else 0 end; end
+  if op == 21; return if av < bv then av else bv end; end
+  if op == 22; return if av > bv then av else bv end; end
+  if op == 48; return __u_eval_ushr av bv; end
+  if op == 62; return __u_eval_rotr av bv; end
+  if op >= 49 && op <= 52; return __u_eval_ucmp op av bv; end
+  return 0
+
+io __u_eval_ct_expr (c:__UComp, end_pos, min_prec, allow_fn)
+  lhs = __u_eval_ct_atom c end_pos allow_fn
+  if c.had_err != 0; return 0; end
+  while c.tpos < end_pos
+    info = __u_infix_info c c.tpos
+    prec = info >> 8
+    if prec < min_prec
+      break
+    end
+    op = info & 255
+    c.tpos = c.tpos + 1
+    rhs = __u_eval_ct_expr c end_pos (prec + 1) allow_fn
+    if c.had_err != 0; return 0; end
+    lhs = __u_eval_ct_binop c op lhs rhs
+    if c.had_err != 0; return 0; end
+  end
+  return lhs
+
+# Helper: parse enum variants starting at `start_i` on current tokenized line.
+# Returns 1 if closing '}' was seen, 0 otherwise.
+io __u_parse_enum_elems (c:__UComp, eid, start_i, next_val_box)
+  evn:bytes = c.evar_names
+  evno:vec = c.evar_name_off
+  evnl:vec = c.evar_name_len
+  evv:vec = c.evar_vals
+  evc:vec = c.enum_var_cnt
+  ti = start_i
+  while ti < c.tcnt
+    tk = __u_tok_kind c ti
+    if tk == 5 && (__u_tok_eq c ti "}" 1) != 0
+      return 1
+    end
+    if tk == 5 && ((__u_tok_eq c ti "," 1) != 0 || (__u_tok_eq c ti "|" 1) != 0)
+      ti += 1
+      continue
+    end
+    if tk != 1
+      __u_err c "expected variant name in enum declaration" 41
+      return 0
+    end
+    vp = __u_tok_ptr c ti
+    vl = __u_tok_len c ti
+    ek = bytes_new 48
+    bytes_push_i64 ek eid
+    bytes_push_u8 ek ':'
+    bytes_push ek vp vl
+    if (map_has c.evar_map (bytes_ptr ek) (bytes_len ek)) != 0
+      __u_err c "duplicate variant in enum declaration" 37
+      return 0
+    end
+    ti += 1
+    val = next_val_box[0]
+    if ti < c.tcnt && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "=" 1) != 0
+      ti += 1
+      es = ti
+      pdep = 0
+      while ti < c.tcnt
+        ttk = __u_tok_kind c ti
+        if ttk == 3; pdep += 1
+        elif ttk == 4; pdep -= 1
+        elif pdep == 0 && ttk == 5 && ((__u_tok_eq c ti "," 1) != 0 || (__u_tok_eq c ti "}" 1) != 0)
+          break
+        end
+        ti += 1
+      end
+      c.tpos = es
+      val = __u_eval_ct_expr c ti 1 0
+      if c.had_err != 0; return 0; end
+      if c.tpos != ti
+        __u_err c "unexpected trailing tokens in enum discriminant" 47
+        return 0
+      end
+    end
+    vidx = c.evar_count
+    map_set_i64 c.evar_map (bytes_ptr ek) (bytes_len ek) vidx
+    vec_push evno (bytes_len evn)
+    bytes_push evn vp vl
+    vec_push evnl vl
+    vec_push evv val
+    c.evar_count = vidx + 1
+    evc[eid] = evc[eid] + 1
+    next_val_box[0] = val + 1
+  end
+  return 0
+
+# Helper: compute net control-flow block nesting delta of a single line (for `comptime for` capture).
+io __u_ct_block_delta (c:__UComp)
+  d = 0
+  prev_else = 0
+  _lim_t = c.tcnt
+  for ti in 0.._lim_t
+    if (__u_tok_kind c ti) == 1
+      if (__u_tok_eq c ti "end" 3) != 0
+        d -= 1
+        prev_else = 0
+      elif (__u_tok_eq c ti "else" 4) != 0
+        prev_else = 1
+      elif (__u_tok_eq c ti "if" 2) != 0
+        if prev_else == 0; d += 1; end
+        prev_else = 0
+      elif (__u_tok_eq c ti "while" 5) != 0 || (__u_tok_eq c ti "for_lines" 9) != 0 || (__u_tok_eq c ti "match" 5) != 0 || (__u_tok_eq c ti "pmatch" 6) != 0 || (__u_tok_eq c ti "pmatch_env" 10) != 0
+        d += 1
+        prev_else = 0
+      elif (__u_tok_eq c ti "for" 3) != 0
+        # Avoid double-counting `comptime for` (counted on `for`, not `comptime`)
+        d += 1
+        prev_else = 0
+      else
+        prev_else = 0
+      end
+    else
+      prev_else = 0
+    end
+  end
+  return d
+
+# Helper: compile a single source line (splitting on ';' outside quotes/comments) inside an active function.
+io __u_compile_src_line (c:__UComp, lp, ll, ln)
+  c.cur_line = ln
+  eff_l = ll
+  ci = 0
+  in_sq = 0
+  in_dq = 0
+  while ci < ll
+    cch = ptr_read_u8 lp ci
+    if in_sq != 0
+      if cch == '\\' && ci + 1 < ll; ci += 2; continue; end
+      if cch == '\''; in_sq = 0; end
+    elif in_dq != 0
+      if cch == '\\' && ci + 1 < ll; ci += 2; continue; end
+      if cch == '"'; in_dq = 0; end
+    else
+      if cch == '\''; in_sq = 1
+      elif cch == '"'; in_dq = 1
+      elif cch == '#' || (cch == '/' && ci + 1 < ll && (ptr_read_u8 lp (ci + 1)) == '/')
+        eff_l = ci
+        break
+      end
+    end
+    ci += 1
+  end
+  c.intern_strs = 1
+  seg_s = 0
+  si = 0
+  in_sq = 0
+  in_dq = 0
+  while si <= eff_l
+    is_sep = if si == eff_l then 1 else 0 end
+    if is_sep == 0
+      sch = ptr_read_u8 lp si
+      if in_sq != 0
+        if sch == '\\' && si + 1 < eff_l; si += 2; continue; end
+        if sch == '\''; in_sq = 0; end
+      elif in_dq != 0
+        if sch == '\\' && si + 1 < eff_l; si += 2; continue; end
+        if sch == '"'; in_dq = 0; end
+      else
+        if sch == '\''; in_sq = 1; end
+        if sch == '"'; in_dq = 1; end
+        if sch == ';'; is_sep = 1; end
+      end
+    end
+    if is_sep != 0
+      seg_l = si - seg_s
+      if seg_l > 0
+        __u_tokenize c (lp + seg_s) seg_l
+        if c.had_err != 0; return 0; end
+        if c.tcnt > 0
+          __u_compile_stmt c
+          if c.had_err != 0; return 0; end
+        end
+      end
+      seg_s = si + 1
+    end
+    si += 1
+  end
+  return 0
+
+# Helper: execute a captured `comptime for <var> in <lo>..<hi> ... end` block over lines `s_i..e_i`.
+io __u_exec_ct_for (c:__UComp, loffs:vec, llens:vec, llns:vec, src_p, s_i, e_i)
+  c.cur_line = llns[s_i]
+  c.intern_strs = 0
+  __u_tokenize c (src_p + loffs[s_i]) llens[s_i]
+  if c.had_err != 0; return 0; end
+  if c.tcnt < 6 || (__u_tok_eq c 0 "comptime" 8) == 0 || (__u_tok_eq c 1 "for" 3) == 0 || (__u_tok_kind c 2) != 1 || (__u_tok_eq c 3 "in" 2) == 0
+    __u_err c "comptime for expects: comptime for <var> in <lo>..<hi>" 54
+    return 0
+  end
+  vp = __u_tok_ptr c 2
+  vl = __u_tok_len c 2
+  vname = bytes_new vl
+  bytes_push vname vp vl
+  dots = -1
+  _lim_ti = c.tcnt
+  for ti in 4.._lim_ti
+    if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ".." 2) != 0
+      dots = ti
+      break
+    end
+  end
+  if dots < 5 || dots + 1 >= c.tcnt
+    __u_err c "comptime for expects <lo>..<hi>" 31
+    return 0
+  end
+  c.tpos = 4
+  lo = __u_eval_ct_expr c dots 1 0
+  if c.had_err != 0; return 0; end
+  if c.tpos != dots
+    __u_err c "invalid <lo> bound in comptime for" 34
+    return 0
+  end
+  c.tpos = dots + 1
+  hi = __u_eval_ct_expr c c.tcnt 1 0
+  if c.had_err != 0; return 0; end
+  if c.tpos != c.tcnt
+    __u_err c "invalid <hi> bound in comptime for" 34
+    return 0
+  end
+  if hi < lo
+    return 0
+  end
+  if (hi - lo) > 256
+    __u_err c "comptime for exceeds maximum 256 iterations" 43
+    return 0
+  end
+  vnp = bytes_ptr vname
+  vnl = bytes_len vname
+  had_old = map_has c.ct_var_map vnp vnl
+  old_val = if had_old != 0 then (map_get_i64 c.ct_var_map vnp vnl 0) else 0 end
+  body_end = e_i - 1
+  for iv in lo..hi
+    map_set_i64 c.ct_var_map vnp vnl iv
+    li = s_i + 1
+    while li < body_end
+      c.cur_line = llns[li]
+      c.intern_strs = 0
+      __u_tokenize c (src_p + loffs[li]) llens[li]
+      if c.had_err != 0; break; end
+      if c.tcnt >= 6 && (__u_tok_eq c 0 "comptime" 8) != 0 && (__u_tok_eq c 1 "for" 3) != 0
+        nd = 1
+        nj = li + 1
+        while nj < body_end && nd > 0
+          __u_tokenize c (src_p + loffs[nj]) llens[nj]
+          if c.had_err != 0; break; end
+          nd += __u_ct_block_delta c
+          nj += 1
+        end
+        if c.had_err != 0; break; end
+        if nd != 0
+          __u_err c "unclosed nested comptime for block" 34
+          break
+        end
+        __u_exec_ct_for c loffs llens llns src_p li nj
+        if c.had_err != 0; break; end
+        li = nj
+        continue
+      end
+      __u_compile_src_line c (src_p + loffs[li]) llens[li] llns[li]
+      if c.had_err != 0; break; end
+      li += 1
+    end
+    if c.had_err != 0; break; end
+  end
+  if had_old != 0
+    map_set_i64 c.ct_var_map vnp vnl old_val
+  else
+    map_del c.ct_var_map vnp vnl
+  end
+  return 0
+
+# Helper: evaluate top-level `comptime const <NAME> [: Type] = <expr | [for i in lo..hi => expr]>` in Pass 2.
+io __u_eval_comptime_const (c:__UComp)
+  if c.tcnt < 5 || (__u_tok_kind c 2) != 1
+    __u_err c "comptime const expects: comptime const <NAME> = <expr>" 54
+    return 0
+  end
+  cnp = __u_tok_ptr c 2
+  cnl = __u_tok_len c 2
+  cname = bytes_new cnl
+  bytes_push cname cnp cnl
+  eq_i = -1
+  if (__u_tok_kind c 3) == 5 && (__u_tok_eq c 3 "=" 1) != 0
+    eq_i = 3
+  elif c.tcnt >= 7 && (__u_tok_kind c 3) == 5 && (__u_tok_eq c 3 ":" 1) != 0 && (__u_tok_kind c 5) == 5 && (__u_tok_eq c 5 "=" 1) != 0
+    eq_i = 5
+  end
+  if eq_i < 0 || eq_i + 1 >= c.tcnt
+    __u_err c "comptime const expects '=' and expression" 41
+    return 0
+  end
+  # Form A: `comptime const TABLE = [for i in lo..hi => <expr>]`
+  if (__u_tok_kind c (eq_i + 1)) == 6
+    close_br = __u_find_matching c (eq_i + 1) c.tcnt 6 7
+    if close_br < 0 || close_br != c.tcnt - 1
+      __u_err c "comptime const table expects closing ']'" 40
+      return 0
+    end
+    fi = eq_i + 2
+    if fi + 6 >= close_br || (__u_tok_eq c fi "for" 3) == 0 || (__u_tok_kind c (fi + 1)) != 1 || (__u_tok_eq c (fi + 2) "in" 2) == 0
+      __u_err c "comptime const table expects: [for <v> in <lo>..<hi> => <expr>]" 63
+      return 0
+    end
+    vp = __u_tok_ptr c (fi + 1)
+    vl = __u_tok_len c (fi + 1)
+    vname = bytes_new vl
+    bytes_push vname vp vl
+    dots = -1
+    arrow = -1
+    for ti in (fi + 3)..close_br
+      if dots < 0 && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ".." 2) != 0; dots = ti; end
+      if arrow < 0 && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "=>" 2) != 0; arrow = ti; break; end
+    end
+    if dots < 0 || arrow < 0 || arrow <= dots + 1 || arrow + 1 >= close_br
+      __u_err c "comptime const table expects: [for <v> in <lo>..<hi> => <expr>]" 63
+      return 0
+    end
+    c.tpos = fi + 3
+    lo = __u_eval_ct_expr c dots 1 1
+    if c.had_err != 0; return 0; end
+    c.tpos = dots + 1
+    hi = __u_eval_ct_expr c arrow 1 1
+    if c.had_err != 0; return 0; end
+    if hi < lo || (hi - lo) > 256
+      __u_err c "comptime const table size must be 0..256" 40
+      return 0
+    end
+    cid = c.const_count
+    map_set_i64 c.const_map (bytes_ptr cname) (bytes_len cname) cid
+    cvals:vec = c.const_vals
+    cov:vec = c.const_off
+    clv:vec = c.const_len
+    vec_push cov (vec_len cvals)
+    vnp = bytes_ptr vname
+    vnl = bytes_len vname
+    had_old = map_has c.ct_var_map vnp vnl
+    old_val = if had_old != 0 then (map_get_i64 c.ct_var_map vnp vnl 0) else 0 end
+    for iv in lo..hi
+      map_set_i64 c.ct_var_map vnp vnl iv
+      c.tpos = arrow + 1
+      ev = __u_eval_ct_expr c close_br 1 1
+      if c.had_err != 0; break; end
+      if c.tpos != close_br
+        __u_err c "unexpected trailing tokens in comptime const table" 50
+        break
+      end
+      vec_push cvals ev
+    end
+    if had_old != 0
+      map_set_i64 c.ct_var_map vnp vnl old_val
+    else
+      map_del c.ct_var_map vnp vnl
+    end
+    if c.had_err != 0; return 0; end
+    vec_push clv (hi - lo)
+    c.const_count = cid + 1
+    return 0
+  end
+  # Form B: scalar `comptime const NAME = <expr>`
+  c.tpos = eq_i + 1
+  val = __u_eval_ct_expr c c.tcnt 1 1
+  if c.had_err != 0; return 0; end
+  if c.tpos != c.tcnt
+    __u_err c "unexpected trailing tokens in comptime const" 44
+    return 0
+  end
+  map_set_i64 c.sconst_map (bytes_ptr cname) (bytes_len cname) val
+  return 0
+
 # Helper: scan const array elements starting at token `start_i`; returns 1 if closing ']' found.
 io __u_scan_const_elems (c:__UComp, start_i)
   cvals:vec = c.const_vals
@@ -4396,18 +5410,37 @@ io __u_scan_const_elems (c:__UComp, start_i)
       ti += 1
       continue
     end
-    if tk == 5 && (__u_tok_eq c ti "-" 1) != 0 && ti + 1 < c.tcnt && (__u_tok_kind c (ti + 1)) == 2
-      vec_push cvals (0 - (__u_tok_val c (ti + 1)))
-      ti += 2
-      continue
-    end
-    if tk == 2
+    # Fast path for plain integer/char literal followed by ',' or ']' or EOL
+    if tk == 2 && (ti + 1 >= c.tcnt || (__u_tok_kind c (ti + 1)) == 7 || ((__u_tok_kind c (ti + 1)) == 5 && (__u_tok_eq c (ti + 1) "," 1) != 0))
       vec_push cvals (__u_tok_val c ti)
       ti += 1
       continue
     end
-    __u_err c "invalid element in const array" 30
-    return 0
+    if tk == 5 && (__u_tok_eq c ti "-" 1) != 0 && ti + 1 < c.tcnt && (__u_tok_kind c (ti + 1)) == 2 && (ti + 2 >= c.tcnt || (__u_tok_kind c (ti + 2)) == 7 || ((__u_tok_kind c (ti + 2)) == 5 && (__u_tok_eq c (ti + 2) "," 1) != 0))
+      vec_push cvals (0 - (__u_tok_val c (ti + 1)))
+      ti += 2
+      continue
+    end
+    # General constant expression element (scalar const, Enum.Var, arithmetic/bitwise)
+    es = ti
+    pdep = 0
+    while ti < c.tcnt
+      ttk = __u_tok_kind c ti
+      if ttk == 3; pdep += 1
+      elif ttk == 4; pdep -= 1
+      elif pdep == 0 && (ttk == 7 || (ttk == 5 && (__u_tok_eq c ti "," 1) != 0))
+        break
+      end
+      ti += 1
+    end
+    c.tpos = es
+    ev = __u_eval_ct_expr c ti 1 0
+    if c.had_err != 0; return 0; end
+    if c.tpos != ti
+      __u_err c "invalid element in const array" 30
+      return 0
+    end
+    vec_push cvals ev
   end
   return 0
 
@@ -4426,7 +5459,8 @@ io __u_is_top_decl (c:__UComp)
   if (__u_tok_eq c 0 "rel" 3) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "struct" 6) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "protocol" 8) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
-  if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; return 1; end
+  if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (((__u_tok_eq c 2 "=" 1) != 0) || (c.tcnt >= 6 && (__u_tok_eq c 2 ":" 1) != 0 && (__u_tok_eq c 4 "=" 1) != 0)); return 1; end
+  if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "const" 5) != 0 && (__u_tok_kind c 2) == 1; return 1; end
   if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; return 1; end
   if (__u_tok_eq c 0 "test" 4) != 0 && c.tcnt == 2 && (__u_tok_kind c 1) == 1; return 1; end
   if ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_kind c 2) == 3; return 1; end
@@ -4896,7 +5930,7 @@ io __uf_is_top_kw (p, l)
   if i == 4 && ((mem_eq p "test" 4) != 0 || (mem_eq p "enum" 4) != 0); return 1; end
   if i == 5 && ((mem_eq p "fiber" 5) != 0 || (mem_eq p "state" 5) != 0 || (mem_eq p "const" 5) != 0 || (mem_eq p "table" 5) != 0); return 1; end
   if i == 6 && ((mem_eq p "struct" 6) != 0 || (mem_eq p "export" 6) != 0 || (mem_eq p "extern" 6) != 0); return 1; end
-  if i == 8 && (mem_eq p "protocol" 8) != 0; return 1; end
+  if i == 8 && ((mem_eq p "protocol" 8) != 0 || (mem_eq p "comptime" 8) != 0); return 1; end
   return 0
 
 io __uf_has_then_kw (p, l)
@@ -6111,6 +7145,26 @@ io __u_compile_raw (src_p, src_l, err_buf)
   c.const_off = vec_new 16
   c.const_len = vec_new 16
   c.const_count = 0
+  c.sconst_map = map_new
+  c.enum_map = map_new
+  c.enum_names = bytes_new 64
+  c.enum_name_off = vec_new 8
+  c.enum_name_len = vec_new 8
+  c.enum_var_off = vec_new 8
+  c.enum_var_cnt = vec_new 8
+  c.enum_count = 0
+  c.evar_map = map_new
+  c.evar_names = bytes_new 128
+  c.evar_name_off = vec_new 16
+  c.evar_name_len = vec_new 16
+  c.evar_vals = vec_new 16
+  c.evar_count = 0
+  c.m_kind = vec_new 8
+  c.m_eid = vec_new 8
+  c.m_wild = vec_new 8
+  c.m_seen = vec_new 8
+  c.m_len_slot = vec_new 8
+  c.ct_var_map = map_new
   c.str_data = bytes_new 256
   c.str_off = vec_new 32
   c.str_len = vec_new 32
@@ -6188,7 +7242,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
     return c
   end
 
-  # Pass 1: Collect `protocol`, `const`, `struct`, `reg`, `tx`, `test`, and `fn`/`io` headers + arities; skip `use`/`state`/`inv`/`enum`/`table`/`rel`.
+  # Pass 1: Collect `protocol`, `enum`, `const`, `struct`, `reg`, `tx`, `test`, and `fn`/`io` headers + arities; skip `use`/`state`/`inv`/`table`/`rel`/`comptime const`.
   c.intern_strs = 0
   ln = 0
   in_struct = -1
@@ -6196,6 +7250,9 @@ io __u_compile_raw (src_p, src_l, err_buf)
   in_proto = -1
   proto_v_start = 0
   proto_v_cnt = 0
+  in_enum = -1
+  in_enum_brace = 0
+  enum_next_v = array i64 1
   in_const = 0
   const_start_off = 0
   in_skip = 0
@@ -6210,6 +7267,23 @@ io __u_compile_raw (src_p, src_l, err_buf)
       if (__u_is_top_decl c) != 0
         in_skip = 0
       else
+        continue
+      end
+    end
+    if in_enum >= 0
+      if in_enum_brace == 0 && (__u_tok_eq c 0 "end" 3) != 0
+        in_enum = -1
+        continue
+      end
+      if in_enum_brace == 0 && (__u_is_top_decl c) != 0
+        in_enum = -1
+      else
+        done_e = __u_parse_enum_elems c in_enum 0 enum_next_v
+        if c.had_err != 0; return c; end
+        if done_e != 0
+          in_enum = -1
+          in_enum_brace = 0
+        end
         continue
       end
     end
@@ -6351,8 +7425,49 @@ io __u_compile_raw (src_p, src_l, err_buf)
       end
       continue
     end
-    if ((__u_tok_eq c 0 "enum" 4) != 0 || (__u_tok_eq c 0 "table" 5) != 0 || (__u_tok_eq c 0 "rel" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
+    if ((__u_tok_eq c 0 "table" 5) != 0 || (__u_tok_eq c 0 "rel" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
       in_skip = 1
+      continue
+    end
+    if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "const" 5) != 0 && (__u_tok_kind c 2) == 1
+      continue
+    end
+    if (__u_tok_eq c 0 "enum" 4) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
+      enp = __u_tok_ptr c 1
+      enl = __u_tok_len c 1
+      if (map_has c.enum_map enp enl) != 0
+        __u_err c "duplicate enum definition" 25
+        return c
+      end
+      eid = c.enum_count
+      map_set_i64 c.enum_map enp enl eid
+      enb:bytes = c.enum_names
+      eno:vec = c.enum_name_off
+      enlv:vec = c.enum_name_len
+      evo:vec = c.enum_var_off
+      evc:vec = c.enum_var_cnt
+      vec_push eno (bytes_len enb)
+      bytes_push enb enp enl
+      vec_push enlv enl
+      vec_push evo c.evar_count
+      vec_push evc 0
+      c.enum_count = eid + 1
+      enum_next_v[0] = 0
+      if c.tcnt >= 3 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "{" 1) != 0
+        done_e = __u_parse_enum_elems c eid 3 enum_next_v
+        if c.had_err != 0; return c; end
+        if done_e == 0
+          in_enum = eid
+          in_enum_brace = 1
+        end
+      elif c.tcnt >= 4 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "=" 1) != 0
+        # Legacy model-checker single-line form: `enum Status = Idle | Busy`
+        __u_parse_enum_elems c eid 3 enum_next_v
+        if c.had_err != 0; return c; end
+      else
+        in_enum = eid
+        in_enum_brace = 0
+      end
       continue
     end
     if (__u_tok_eq c 0 "test" 4) != 0 && c.tcnt == 2 && (__u_tok_kind c 1) == 1
@@ -6513,25 +7628,47 @@ io __u_compile_raw (src_p, src_l, err_buf)
       c.const_count = cid + 1
       continue
     end
-    if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0 && (__u_tok_kind c 3) == 6
-      cnp = __u_tok_ptr c 1
-      cnl = __u_tok_len c 1
-      cid = c.const_count
-      map_set_i64 c.const_map cnp cnl cid
-      cvals:vec = c.const_vals
-      cov:vec = c.const_off
-      clv:vec = c.const_len
-      const_start_off = vec_len cvals
-      vec_push cov const_start_off
-      done_c = __u_scan_const_elems c 4
-      if c.had_err != 0; return c; end
-      if done_c != 0
-        vec_push clv ((vec_len cvals) - const_start_off)
-        c.const_count = cid + 1
-      else
-        in_const = 1
+    if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1
+      eq_i = -1
+      if (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "=" 1) != 0
+        eq_i = 2
+      elif c.tcnt >= 6 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 ":" 1) != 0 && (__u_tok_kind c 4) == 5 && (__u_tok_eq c 4 "=" 1) != 0
+        eq_i = 4
       end
-      continue
+      if eq_i >= 2 && eq_i + 1 < c.tcnt
+        cnp = __u_tok_ptr c 1
+        cnl = __u_tok_len c 1
+        if (__u_tok_kind c (eq_i + 1)) == 6
+          cid = c.const_count
+          map_set_i64 c.const_map cnp cnl cid
+          cvals:vec = c.const_vals
+          cov:vec = c.const_off
+          clv:vec = c.const_len
+          const_start_off = vec_len cvals
+          vec_push cov const_start_off
+          done_c = __u_scan_const_elems c (eq_i + 2)
+          if c.had_err != 0; return c; end
+          if done_c != 0
+            vec_push clv ((vec_len cvals) - const_start_off)
+            c.const_count = cid + 1
+          else
+            in_const = 1
+          end
+          continue
+        else
+          cname = bytes_new cnl
+          bytes_push cname cnp cnl
+          c.tpos = eq_i + 1
+          cval = __u_eval_ct_expr c c.tcnt 1 0
+          if c.had_err != 0; return c; end
+          if c.tpos != c.tcnt
+            __u_err c "unexpected trailing tokens in scalar const" 42
+            return c
+          end
+          map_set_i64 c.sconst_map (bytes_ptr cname) (bytes_len cname) cval
+          continue
+        end
+      end
     end
     if (__u_tok_eq c 0 "reg" 3) != 0 && (c.tcnt < 2 || (__u_tok_kind c 1) != 5)
       if c.tcnt < 3 || (__u_tok_kind c 1) != 1
@@ -6650,7 +7787,13 @@ io __u_compile_raw (src_p, src_l, err_buf)
   in_struct = 0
   in_proto = 0
   in_const = 0
+  in_enum_b = 0
   in_skip = 0
+  ct_cap = 0
+  ct_depth = 0
+  ct_offs = vec_new 32
+  ct_lens = vec_new 32
+  ct_lns = vec_new 32
   cv:vec = c.code
   fpc:vec = c.fn_pc
   fepc:vec = c.fn_end_pc
@@ -6668,6 +7811,28 @@ io __u_compile_raw (src_p, src_l, err_buf)
     __u_tokenize c lp ll
     if c.had_err != 0; return c; end
     if c.tcnt == 0; continue; end
+    if ct_cap != 0
+      vec_push ct_offs (lp - src_p)
+      vec_push ct_lens ll
+      vec_push ct_lns ln
+      ct_depth += __u_ct_block_delta c
+      if ct_depth <= 0
+        ct_cap = 0
+        __u_exec_ct_for c ct_offs ct_lens ct_lns src_p 0 (vec_len ct_offs)
+        if c.had_err != 0; return c; end
+      end
+      continue
+    end
+    if in_enum_b != 0
+      _lim_eb = c.tcnt
+      for ti in 0.._lim_eb
+        if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "}" 1) != 0
+          in_enum_b = 0
+          break
+        end
+      end
+      continue
+    end
     if in_skip != 0
       if (__u_is_top_decl c) != 0
         in_skip = 0
@@ -6707,12 +7872,52 @@ io __u_compile_raw (src_p, src_l, err_buf)
         continue
       end
     end
+    # Top-level `comptime const`: close any active fn and evaluate immediately (pure fns above are already compiled!)
+    if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "const" 5) != 0 && (__u_tok_kind c 2) == 1
+      if cur_fn >= 0
+        if (vec_len cfk) != 0
+          __u_err c "unclosed control-flow block (missing end)" 41
+          return c
+        end
+        __u_emit_implicit_return c cur_is_test
+        fepc[cur_fn] = vec_len cv
+        floc[cur_fn] = c.next_slot
+        cur_fn = -1
+      end
+      __u_eval_comptime_const c
+      if c.had_err != 0; return c; end
+      continue
+    end
     # Skip top-level use / state / reg / inv / tx / enum / table / rel / const / struct / protocol declarations
     is_top_skip = 0
     if (__u_tok_eq c 0 "use" 3) != 0; is_top_skip = 1; end
     if ((__u_tok_eq c 0 "state" 5) != 0 || (__u_tok_eq c 0 "reg" 3) != 0 || (__u_tok_eq c 0 "inv" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; is_top_skip = 1; end
-    if ((__u_tok_eq c 0 "enum" 4) != 0 || (__u_tok_eq c 0 "table" 5) != 0 || (__u_tok_eq c 0 "rel" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; is_top_skip = 5; end
-    if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; is_top_skip = 2; end
+    if ((__u_tok_eq c 0 "table" 5) != 0 || (__u_tok_eq c 0 "rel" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; is_top_skip = 5; end
+    if (__u_tok_eq c 0 "enum" 4) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
+      if c.tcnt >= 3 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "{" 1) != 0
+        has_rb = 0
+        _lim_er = c.tcnt
+        for ti in 3.._lim_er
+          if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "}" 1) != 0; has_rb = 1; break; end
+        end
+        is_top_skip = if has_rb != 0 then 1 else 6 end
+      elif c.tcnt >= 4 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "=" 1) != 0
+        is_top_skip = 1
+      else
+        is_top_skip = 3
+      end
+    end
+    if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1
+      eq_i2 = -1
+      if (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "=" 1) != 0
+        eq_i2 = 2
+      elif c.tcnt >= 6 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 ":" 1) != 0 && (__u_tok_kind c 4) == 5 && (__u_tok_eq c 4 "=" 1) != 0
+        eq_i2 = 4
+      end
+      if eq_i2 >= 2 && eq_i2 + 1 < c.tcnt
+        is_top_skip = if (__u_tok_kind c (eq_i2 + 1)) == 6 then 2 else 1 end
+      end
+    end
     if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; is_top_skip = 1; end
     if (__u_tok_eq c 0 "protocol" 8) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
       is_top_skip = 4
@@ -6748,6 +7953,8 @@ io __u_compile_raw (src_p, src_l, err_buf)
         in_proto = 1
       elif is_top_skip == 5
         in_skip = 1
+      elif is_top_skip == 6
+        in_enum_b = 1
       end
       continue
     end
@@ -6772,6 +7979,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear c.pm_wild
       vec_clear c.pm_seen
       vec_clear c.pm_env
+      vec_clear c.m_kind
+      vec_clear c.m_eid
+      vec_clear c.m_wild
+      vec_clear c.m_seen
+      vec_clear c.m_len_slot
       c.cur_fn_ret_kind = 0
       c.cur_fn_is_pure = 0
       c.next_slot = 0
@@ -6807,6 +8019,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
       vec_clear c.pm_wild
       vec_clear c.pm_seen
       vec_clear c.pm_env
+      vec_clear c.m_kind
+      vec_clear c.m_eid
+      vec_clear c.m_wild
+      vec_clear c.m_seen
+      vec_clear c.m_len_slot
       frk_p2:vec = c.fn_ret_kind
       c.cur_fn_ret_kind = frk_p2[cur_fn]
       c.cur_fn_is_pure = __u_tok_eq c 0 "fn" 2
@@ -6824,6 +8041,18 @@ io __u_compile_raw (src_p, src_l, err_buf)
       end
       __u_err c "statement outside fn/io block" 29
       return c
+    end
+    # Bounded `comptime for <var> in <lo>..<hi>` capture inside function body
+    if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 6 && (__u_tok_eq c 1 "for" 3) != 0
+      ct_cap = 1
+      ct_depth = 1
+      vec_clear ct_offs
+      vec_clear ct_lens
+      vec_clear ct_lns
+      vec_push ct_offs (lp - src_p)
+      vec_push ct_lens ll
+      vec_push ct_lns ln
+      continue
     end
     # Strip trailing comment outside single/double quotes
     eff_l = ll
@@ -6894,6 +8123,10 @@ io __u_compile_raw (src_p, src_l, err_buf)
     end
   end
 
+  if ct_cap != 0
+    __u_err c "unclosed comptime for block (missing end)" 41
+    return c
+  end
   if cur_fn >= 0
     if (vec_len cfk) != 0
       __u_err c "unclosed control-flow block (missing end)" 41
@@ -6971,7 +8204,7 @@ io __u_opt_inline (u:UltraEnv)
           if dst < 0 || dst >= nl || a < 0 || a >= nl || cdef[a] == 0; break; end
           cval[dst] = cval[a]
           cdef[dst] = 1
-        elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52)
+        elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62
           if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0 || b >= nl; break; end
           if cdef[a] == 0 || cdef[b] == 0; break; end
           av = cval[a]
@@ -6996,6 +8229,7 @@ io __u_opt_inline (u:UltraEnv)
           elif op == 17; res = av << bv
           elif op == 18; res = av >> bv
           elif op == 48; res = __u_eval_ushr av bv
+          elif op == 62; res = __u_eval_rotr av bv
           elif op >= 49 && op <= 52; res = __u_eval_ucmp op av bv
           elif op == 19; res = if av != 0 && bv != 0 then 1 else 0 end
           elif op == 20; res = if av != 0 || bv != 0 then 1 else 0 end
@@ -7004,12 +8238,13 @@ io __u_opt_inline (u:UltraEnv)
           end
           cval[dst] = res
           cdef[dst] = 1
-        elif op >= 23 && op <= 25
+        elif (op >= 23 && op <= 25) || op == 63
           if dst < 0 || dst >= nl || a < 0 || a >= nl || cdef[a] == 0; break; end
           av = cval[a]
           if (op == 23 || op == 25) && av == min_i64; break; end
           if op == 23; cval[dst] = 0 - av
           elif op == 24; cval[dst] = if av == 0 then 1 else 0 end
+          elif op == 63; cval[dst] = __u_eval_bswap av
           else; cval[dst] = if av < 0 then (0 - av) else av end
           end
           cdef[dst] = 1
@@ -7087,9 +8322,9 @@ io __u_opt_inline (u:UltraEnv)
       has_def = 1
       if op == 1 || op == 36
         if dst < 0 || dst >= nl; break; end
-      elif op == 2 || op == 23 || op == 24 || op == 25 || op == 43
+      elif op == 2 || op == 23 || op == 24 || op == 25 || op == 43 || op == 63
         if dst < 0 || dst >= nl || a < 0 || a >= nl || cdef[a] == 0; break; end
-      elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41
+      elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 62
         if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0 || b >= nl; break; end
         if cdef[a] == 0 || cdef[b] == 0; break; end
       elif op == 35
@@ -7255,12 +8490,12 @@ io __u_opt_inline (u:UltraEnv)
             vec_push cv mdst
             vec_push cv ca
             vec_push cv 0
-          elif cop == 2 || cop == 23 || cop == 24 || cop == 25
+          elif cop == 2 || cop == 23 || cop == 24 || cop == 25 || cop == 63
             vec_push cv cop
             vec_push cv mdst
             vec_push cv slot_map[ca]
             vec_push cv 0
-          elif (cop >= 3 && cop <= 22) || (cop >= 48 && cop <= 52) || cop == 37 || cop == 39 || cop == 41
+          elif (cop >= 3 && cop <= 22) || (cop >= 48 && cop <= 52) || cop == 37 || cop == 39 || cop == 41 || cop == 62
             vec_push cv cop
             vec_push cv mdst
             vec_push cv slot_map[ca]
@@ -7348,10 +8583,10 @@ io __u_opt_cnt_du (cv:vec, s_pc, n_insns, nl, def_cnt:i64[], use_cnt:i64[])
     b = cv[ip + 3]
     if op == 1 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 60 || op == 61
       if dst >= 0 && dst < nl; def_cnt[dst] = def_cnt[dst] + 1; end
-    elif op == 2 || (op >= 23 && op <= 25) || op == 43
+    elif op == 2 || (op >= 23 && op <= 25) || op == 43 || op == 63
       if a >= 0 && a < nl; use_cnt[a] = use_cnt[a] + 1; end
       if dst >= 0 && dst < nl; def_cnt[dst] = def_cnt[dst] + 1; end
-    elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57
+    elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || op == 62
       if a >= 0 && a < nl; use_cnt[a] = use_cnt[a] + 1; end
       if b >= 0 && b < nl; use_cnt[b] = use_cnt[b] + 1; end
       if dst >= 0 && dst < nl; def_cnt[dst] = def_cnt[dst] + 1; end
@@ -7496,7 +8731,7 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
         op = cv[ip]
         dst = cv[ip + 1]
         if dst >= ar && dst < nl && dst == cv[ip + 6] && def_cnt[dst] == 1 && use_cnt[dst] == 1
-          if (op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46
+          if (op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 62 || op == 63
             cv[ip + 1] = cv[ip + 5]
             cv[ip + 4] = 0
             n_dead_elim += 1
@@ -7533,8 +8768,8 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
       # 2A. Operand copy propagation on ALL USE slots of this opcode
       rd = 0; ra = 0; rb = 0
       if op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58; rd = 1; end
-      if (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 28 || op == 32 || (op >= 37 && op <= 43) || op == 53 || op == 54 || op == 56 || op == 57 || op == 58; ra = 1; end
-      if (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 35 || (op >= 37 && op <= 42) || op == 44 || op == 53 || op == 54 || op == 56 || op == 57 || op == 58; rb = 1; end
+      if (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 28 || op == 32 || (op >= 37 && op <= 43) || op == 53 || op == 54 || op == 56 || op == 57 || op == 58 || op == 62 || op == 63; ra = 1; end
+      if (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 35 || (op >= 37 && op <= 42) || op == 44 || op == 53 || op == 54 || op == 56 || op == 57 || op == 58 || op == 62; rb = 1; end
       if op == 47
         if a >= 0; ra = 1; end
         if b >= 0; rb = 1; end
@@ -7570,7 +8805,7 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
           cv[ip] = 1; cv[ip + 2] = a; cv[ip + 3] = 0
           n_const_fold += 1
         end
-      elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52)
+      elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62
         ac = if a >= 0 && a < nl && const_gen[a] == bb_gen then 1 else 0 end
         bc = if b >= 0 && b < nl && const_gen[b] == bb_gen then 1 else 0 end
         av = if ac != 0 then const_val[a] else 0 end
@@ -7595,6 +8830,7 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
             elif op == 17; res = av << (bv & 63)
             elif op == 18; res = av >> (bv & 63)
             elif op == 48; res = __u_eval_ushr av bv
+            elif op == 62; res = __u_eval_rotr av bv
             elif op >= 49 && op <= 52; res = __u_eval_ucmp op av bv
             elif op == 19; res = if av != 0 && bv != 0 then 1 else 0 end
             elif op == 20; res = if av != 0 || bv != 0 then 1 else 0 end
@@ -7686,6 +8922,10 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
             if bc != 0 && (bv & 63) == 0; op = 2; b = 0; rew = 1
             elif ac != 0 && av == 0; op = 1; a = 0; b = 0; rew = 1
             end
+          elif op == 62
+            if bc != 0 && (bv & 63) == 0; op = 2; b = 0; rew = 1
+            elif ac != 0 && av == 0; op = 1; a = 0; b = 0; rew = 1
+            end
           elif op == 19
             if (bc != 0 && bv == 0) || (ac != 0 && av == 0); op = 1; a = 0; b = 0; rew = 1; end
           elif op == 20
@@ -7698,15 +8938,26 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
             n_alg_id += 1
           end
         end
-      elif op >= 23 && op <= 25
+      elif (op >= 23 && op <= 25) || op == 63
         if a >= 0 && a < nl && const_gen[a] == bb_gen
           av = const_val[a]
           if !((op == 23 || op == 25) && av == min_i64)
-            res = if op == 23 then (0 - av) elif op == 24 then (if av == 0 then 1 else 0 end) else (if av < 0 then (0 - av) else av end) end
+            res = if op == 23 then (0 - av) elif op == 24 then (if av == 0 then 1 else 0 end) elif op == 63 then (__u_eval_bswap av) else (if av < 0 then (0 - av) else av end) end
             op = 1; a = res; b = 0
             cv[ip] = 1; cv[ip + 2] = a; cv[ip + 3] = 0
             n_const_fold += 1
           end
+        end
+      elif op == 35
+        if b >= 0 && b < nl && const_gen[b] == bb_gen
+          bv = const_val[b]
+          cvals_f:vec = u.const_vals
+          coff_f:vec = u.const_off
+          clen_f:vec = u.const_len
+          cv_res = if a >= 0 && a < u.const_count && bv >= 0 && bv < clen_f[a] then cvals_f[coff_f[a] + bv] else 0 end
+          op = 1; a = cv_res; b = 0
+          cv[ip] = 1; cv[ip + 2] = a; cv[ip + 3] = 0
+          n_const_fold += 1
         end
       elif op == 26
         if a == ip + 4
@@ -7729,13 +8980,13 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
       # 2C. Intra-BB Local Value Numbering (CSE) with constant-value + commutative canonicalization
       lvn_cand = 0
       kop = 0; ka = 0; kva = 0; kb = 0; kvb = 0; lvn_h = 0
-      if (op >= 3 && op <= 22 && !(op == 17 && b < 0)) || (op >= 48 && op <= 52) || (op >= 23 && op <= 25) || op == 35
+      if (op >= 3 && op <= 22 && !(op == 17 && b < 0)) || (op >= 48 && op <= 52) || (op >= 23 && op <= 25) || op == 35 || op == 62 || op == 63
         lvn_cand = 1
         kop = op
         if op == 35
           ka = a; kva = 0
           kb = b; kvb = if b >= 0 && b < nl then ver[b] else 0 end
-        elif op >= 23 && op <= 25
+        elif (op >= 23 && op <= 25) || op == 63
           ka = a; kva = if a >= 0 && a < nl then ver[a] else 0 end
           kb = -1; kvb = 0
         else
@@ -7805,11 +9056,11 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
             copy_gen[dst] = 0
           end
         end
-      elif (op >= 3 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61
+      elif (op >= 3 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63
         if dst >= 0 && dst < nl
           next_ver += 1; ver[dst] = next_ver
           const_gen[dst] = 0; const_def_pc[dst] = -1; copy_gen[dst] = 0
-          if lvn_cand != 0 && dst != a && (op == 35 || (op >= 23 && op <= 25) || dst != b) && !(op == 35 && dst == b)
+          if lvn_cand != 0 && dst != a && (op == 35 || (op >= 23 && op <= 25) || op == 63 || dst != b) && !(op == 35 && dst == b)
             ins = lvn_h
             if lvn_gen[ins] == bb_gen
               p1 = (lvn_h + 1) & 127
@@ -7855,7 +9106,7 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
       for i in 0..n_insns
         ip = s_pc + (i << 2)
         op = cv[ip]
-        if (op >= 1 && op <= 5) || (op >= 8 && op <= 25) || (op >= 48 && op <= 52) || op == 34 || op == 35 || op == 36 || op == 46
+        if (op >= 1 && op <= 5) || (op >= 8 && op <= 25) || (op >= 48 && op <= 52) || op == 34 || op == 35 || op == 36 || op == 46 || op == 62 || op == 63
           dst = cv[ip + 1]
           if dst >= 0 && dst < nl && use_cnt[dst] == 0
             cv[ip] = 0; n_dead_elim += 1; del_any = 1
@@ -8124,7 +9375,7 @@ io __u_opt_tce (u:UltraEnv)
           jz_i = pi
           peel_end = (cv[pp + 2] - s_pc) >> 2
           break
-        elif pop == 1 || pop == 2 || (pop >= 3 && pop <= 25) || (pop >= 48 && pop <= 52) || pop == 35 || pop == 36
+        elif pop == 1 || pop == 2 || (pop >= 3 && pop <= 25) || (pop >= 48 && pop <= 52) || pop == 35 || pop == 36 || pop == 62 || pop == 63
           if pdst < ar || pdst >= nl
             ok_p = 0
             break
@@ -8149,7 +9400,7 @@ io __u_opt_tce (u:UltraEnv)
             if qop != 30
               ok_p = 0
             end
-          elif qop == 1 || qop == 2 || (qop >= 3 && qop <= 25) || (qop >= 48 && qop <= 52) || qop == 35 || qop == 36
+          elif qop == 1 || qop == 2 || (qop >= 3 && qop <= 25) || (qop >= 48 && qop <= 52) || qop == 35 || qop == 36 || qop == 62 || qop == 63
             if qdst < ar || qdst >= nl
               ok_p = 0
               break
@@ -8177,8 +9428,8 @@ io __u_opt_tce (u:UltraEnv)
             qa = cv[qp + 2]
             qb = cv[qp + 3]
             if (qop == 27 || qop == 30 || qop == 33 || qop == 38 || qop == 40 || qop == 42 || qop == 44) && qdst >= ar && qdst < nl && pdef[qdst] != 0; ok_p = 0; break; end
-            if ((qop >= 2 && qop <= 25) || (qop >= 48 && qop <= 52) || qop == 28 || qop == 32 || (qop >= 37 && qop <= 43)) && qa >= ar && qa < nl && pdef[qa] != 0; ok_p = 0; break; end
-            if ((qop >= 3 && qop <= 22) || (qop >= 48 && qop <= 52) || qop == 35 || (qop >= 37 && qop <= 42) || qop == 44) && qb >= ar && qb < nl && pdef[qb] != 0; ok_p = 0; break; end
+            if ((qop >= 2 && qop <= 25) || (qop >= 48 && qop <= 52) || qop == 28 || qop == 32 || (qop >= 37 && qop <= 43) || qop == 62 || qop == 63) && qa >= ar && qa < nl && pdef[qa] != 0; ok_p = 0; break; end
+            if ((qop >= 3 && qop <= 22) || (qop >= 48 && qop <= 52) || qop == 35 || (qop >= 37 && qop <= 42) || qop == 44 || qop == 62) && qb >= ar && qb < nl && pdef[qb] != 0; ok_p = 0; break; end
           end
           if ok_p != 0
             do_peel = 1
@@ -8248,12 +9499,12 @@ io __u_opt_tce (u:UltraEnv)
           vec_push cv peel_map[qdst]
           vec_push cv qa
           vec_push cv 0
-        elif qop == 2 || (qop >= 23 && qop <= 25)
+        elif qop == 2 || (qop >= 23 && qop <= 25) || qop == 63
           vec_push cv qop
           vec_push cv peel_map[qdst]
           vec_push cv peel_map[qa]
           vec_push cv 0
-        elif (qop >= 3 && qop <= 22) || (qop >= 48 && qop <= 52)
+        elif (qop >= 3 && qop <= 22) || (qop >= 48 && qop <= 52) || qop == 62
           vec_push cv qop
           vec_push cv peel_map[qdst]
           vec_push cv peel_map[qa]
@@ -8304,7 +9555,7 @@ io __u_opt_tce (u:UltraEnv)
             if a0 >= ar && a0 < nl && def_cnt_t[a0] == 1 && use_cnt_t[a0] == 1 && cur_len >= (loop_head_pc + 4) && is_jt[i] == 0
               lp = cur_len - 4
               lop = cv[lp]
-              if cv[lp + 1] == a0 && ((lop >= 1 && lop <= 25) || (lop >= 48 && lop <= 52) || lop == 29 || lop == 31 || (lop >= 34 && lop <= 37) || lop == 39 || lop == 41 || lop == 43 || lop == 45 || lop == 46)
+              if cv[lp + 1] == a0 && ((lop >= 1 && lop <= 25) || (lop >= 48 && lop <= 52) || lop == 29 || lop == 31 || (lop >= 34 && lop <= 37) || lop == 39 || lop == 41 || lop == 43 || lop == 45 || lop == 46 || lop == 62 || lop == 63)
                 cv[lp + 1] = 0
                 fused_a0 = 1
               end
@@ -8780,6 +10031,15 @@ io ultra_rollback (u:UltraEnv)
 # ---- In-Process Live Bytecode VM ----
 
 io __u_vm_call (u:UltraEnv, fid, argc, a0, a1, a2)
+  av = vec_new 4
+  vec_push av a0
+  vec_push av a1
+  vec_push av a2
+  eb = array i64 1
+  eb[0] = 0
+  return __u_vm_call_vec u fid av argc 0 eb
+
+io __u_vm_call_vec (u:UltraEnv, fid, args:vec, argc, max_steps, err_box)
   if fid < 0 || fid >= u.fn_count
     return 0
   end
@@ -8803,12 +10063,20 @@ io __u_vm_call (u:UltraEnv, fid, argc, a0, a1, a2)
   for i in 0..nloc
     vec_push regs 0
   end
-  if argc >= 1; regs[0] = a0; end
-  if argc >= 2; regs[1] = a1; end
-  if argc >= 3; regs[2] = a2; end
+  for ai in 0..argc
+    if ai < nloc; regs[ai] = args[ai]; end
+  end
   pc = fpc[fid]
+  steps = 0
 
   while 1 == 1
+    if max_steps > 0
+      steps += 1
+      if steps > max_steps
+        err_box[0] = 1
+        return 0
+      end
+    end
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
@@ -8816,6 +10084,14 @@ io __u_vm_call (u:UltraEnv, fid, argc, a0, a1, a2)
     pc += 4
     if op == 48
       regs[base + dst] = __u_eval_ushr regs[base + a] regs[base + b]
+      continue
+    end
+    if op == 62
+      regs[base + dst] = __u_eval_rotr regs[base + a] regs[base + b]
+      continue
+    end
+    if op == 63
+      regs[base + dst] = __u_eval_bswap regs[base + a]
       continue
     end
     if op >= 49 && op <= 52
