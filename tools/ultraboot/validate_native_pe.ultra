@@ -1,0 +1,345 @@
+use ./validate_native_common
+
+struct UbNPe
+  data:bytes
+  table:i64
+  count:i64
+  headers:i64
+end
+
+io ubn_pe_map (c:UbNPe, rva, size)
+  if rva < 0 || size < 0
+    return -1
+  end
+  if (ub_span c.headers rva size) != 0
+    return rva
+  end
+  b = c.data
+  for i in 0..c.count
+    p = c.table + i * 40
+    vs = ub_u32 b (p + 8)
+    va = ub_u32 b (p + 12)
+    rs = ub_u32 b (p + 16)
+    ro = ub_u32 b (p + 20)
+    backed = min vs rs
+    if rva >= va && (ub_span backed (rva - va) size) != 0
+      return ro + rva - va
+    end
+  end
+  return -1
+
+io ubn_pe_string_end (c:UbNPe, rva)
+  off = ubn_pe_map c rva 1
+  if off < 0
+    return -1
+  end
+  b = c.data
+  for i in 0..c.count
+    p = c.table + i * 40
+    vs = ub_u32 b (p + 8)
+    va = ub_u32 b (p + 12)
+    rs = ub_u32 b (p + 16)
+    ro = ub_u32 b (p + 20)
+    backed = min vs rs
+    if rva >= va && rva < va + backed
+      return ubn_cstring b off (ro + backed)
+    end
+  end
+  return ubn_cstring b off c.headers
+
+# Heap-sort paired half-open ranges; reject overlap in O(n log n), not O(n^2).
+io ubn_range_sift (starts:vec, ends:vec, root, count)
+  while root < count / 2
+    child = root * 2 + 1
+    if child + 1 < count && starts[child] < starts[child + 1]
+      child += 1
+    end
+    if starts[root] >= starts[child]
+      return 0
+    end
+    v = starts[root]
+    starts[root] = starts[child]
+    starts[child] = v
+    v = ends[root]
+    ends[root] = ends[child]
+    ends[child] = v
+    root = child
+  end
+  return 0
+
+io ubn_ranges (starts:vec, ends:vec)
+  count = vec_len starts
+  i = count / 2
+  while i > 0
+    i -= 1
+    ubn_range_sift starts ends i count
+  end
+  i = count - 1
+  while i > 0
+    v = starts[0]
+    starts[0] = starts[i]
+    starts[i] = v
+    v = ends[0]
+    ends[0] = ends[i]
+    ends[i] = v
+    ubn_range_sift starts ends 0 i
+    i -= 1
+  end
+  for j in 1..count
+    if ends[j - 1] > starts[j]
+      return 0
+    end
+  end
+  return 1
+
+io ubn_pe_sections (c:UbNPe, image, sa, fa, entry, e:UbError)
+  b = c.data
+  n = bytes_len b
+  ps = vec_new c.count
+  pe = vec_new c.count
+  vs = vec_new c.count
+  ve = vec_new c.count
+  mapped = 0
+  for i in 0..c.count
+    p = c.table + i * 40
+    size = ub_u32 b (p + 8)
+    va = ub_u32 b (p + 12)
+    raw = ub_u32 b (p + 16)
+    off = ub_u32 b (p + 20)
+    reloc = ub_u32 b (p + 24)
+    lines = ub_u32 b (p + 28)
+    nr = ub_u16 b (p + 32)
+    nl = ub_u16 b (p + 34)
+    perm = ub_u32 b (p + 36)
+    maximum = max size raw
+    if va % sa != 0 || va + maximum > image
+      return ub_fail e 1310 p
+    end
+    if raw != 0
+      if off < c.headers || off % fa != 0 || raw % fa != 0 || (ub_span n off raw) == 0
+        return ub_fail e 1311 p
+      end
+      vec_push ps off
+      vec_push pe (off + raw)
+    end
+    if maximum != 0
+      vec_push vs va
+      vec_push ve (va + maximum)
+    end
+    if nr != 0 && (ubn_table n reloc nr 10) == 0
+      return ub_fail e 1312 p
+    end
+    if nl != 0 && (ubn_table n lines nl 6) == 0
+      return ub_fail e 1313 p
+    end
+    if (perm & 0x20000000) != 0 && entry >= va && entry < va + (min size raw)
+      mapped = 1
+    end
+  end
+  if (ubn_ranges ps pe) == 0 || (ubn_ranges vs ve) == 0
+    return ub_fail e 1314 c.table
+  end
+  if mapped == 0
+    return ub_fail e 1315 entry
+  end
+  return 1
+
+io ubn_pe_certificates (b:bytes, off, size, e:UbError)
+  n = bytes_len b
+  if off % 8 != 0 || (ub_span n off size) == 0
+    return ub_fail e 1320 off
+  end
+  stop = off + size
+  while off < stop
+    if (ub_span stop off 8) == 0
+      return ub_fail e 1321 off
+    end
+    length = ub_u32 b off
+    if length < 8 || (ub_span stop off ((length + 7) & -8)) == 0
+      return ub_fail e 1322 off
+    end
+    off += (length + 7) & -8
+  end
+  return 1
+
+io ubn_pe_thunks (c:UbNPe, lookup, iat, kernel, e:UbError)
+  b = c.data
+  n = bytes_len b
+  found = 0
+  for slot in 0..((n / 8) + 1)
+    off = ubn_pe_map c (lookup + slot * 8) 8
+    dest = ubn_pe_map c (iat + slot * 8) 8
+    if off < 0 || dest < 0
+      return ub_fail e 1330 lookup
+    end
+    thunk = ub_u64 b off
+    value = ub_u64 b dest
+    if value != thunk
+      return ub_fail e 1331 dest
+    end
+    if thunk == 0
+      return found + 1
+    end
+    # High bit declares an ordinal; no hint/name string exists in that case.
+    if thunk >= 0
+      if thunk > 0xffffffff || (ubn_pe_map c thunk 2) < 0
+        return ub_fail e 1332 off
+      end
+      start = ubn_pe_map c (thunk + 2) 1
+      stop = ubn_pe_string_end c (thunk + 2)
+      if start < 0 || stop < 0 || (ubn_ascii b start stop) == 0
+        return ub_fail e 1333 off
+      end
+      if kernel && (ubn_name b start (stop + 1) "ExitProcess" 11 0) != 0
+        found = 1
+      end
+    end
+  end
+  return ub_fail e 1334 lookup
+
+io ubn_pe_imports (c:UbNPe, address, size, e:UbError)
+  if size < 40 || size % 20 != 0
+    return ub_fail e 1340 address
+  end
+  base = ubn_pe_map c address size
+  if base < 0
+    return ub_fail e 1341 address
+  end
+  b = c.data
+  found = 0
+  for i in 0..(size / 20)
+    p = base + i * 20
+    lookup = ub_u32 b p
+    timestamp = ub_u32 b (p + 4)
+    chain = ub_u32 b (p + 8)
+    dll = ub_u32 b (p + 12)
+    iat = ub_u32 b (p + 16)
+    if (lookup | timestamp | chain | dll | iat) == 0
+      if found
+        return 1
+      end
+      return ub_fail e 1342 p
+    end
+    if dll == 0 || iat == 0
+      return ub_fail e 1343 p
+    end
+    start = ubn_pe_map c dll 1
+    stop = ubn_pe_string_end c dll
+    if start < 0 || stop < 0 || (ubn_ascii b start stop) == 0
+      return ub_fail e 1344 p
+    end
+    kernel = ubn_name b start (stop + 1) "kernel32.dll" 12 1
+    if lookup == 0
+      lookup = iat
+    end
+    result = ubn_pe_thunks c lookup iat kernel e
+    if result == 0
+      return 0
+    end
+    if result == 2
+      found = 1
+    end
+  end
+  return ub_fail e 1345 base
+
+io ubn_pe (b:bytes, target, e:UbError)
+  n = bytes_len b
+  if (ub_span n 0 64) == 0 || (ub_u16 b 0) != 0x5a4d
+    return ub_fail e 1350 0
+  end
+  pe = ub_u32 b 60
+  if pe < 64 || pe % 4 != 0 || (ub_span n pe 24) == 0
+    return ub_fail e 1351 60
+  end
+  machine = if target == 6 then 0x8664 else 0xaa64 end
+  count = ub_u16 b (pe + 6)
+  symoff = ub_u32 b (pe + 12)
+  symcount = ub_u32 b (pe + 16)
+  os = ub_u16 b (pe + 20)
+  flags = ub_u16 b (pe + 22)
+  if (ub_u32 b pe) != 0x4550 || (ub_u16 b (pe + 4)) != machine || count == 0 || (flags & 2) == 0 || (flags & 0x2000) != 0
+    return ub_fail e 1352 pe
+  end
+  opt = pe + 24
+  if os < 112 || (ub_span n opt os) == 0 || (ub_u16 b opt) != 0x20b
+    return ub_fail e 1353 opt
+  end
+  entry = ub_u32 b (opt + 16)
+  sa = ub_u32 b (opt + 32)
+  fa = ub_u32 b (opt + 36)
+  image = ub_u32 b (opt + 56)
+  headers = ub_u32 b (opt + 60)
+  directories = ub_u32 b (opt + 108)
+  if (ubn_power2 sa) == 0 || (ubn_power2 fa) == 0 || sa < fa
+    return ub_fail e 1354 opt
+  end
+  if image % sa != 0 || headers % fa != 0 || (ub_u16 b (opt + 68)) != 3
+    return ub_fail e 1355 opt
+  end
+  if directories > (os - 112) / 8
+    return ub_fail e 1356 opt
+  end
+  table = opt + os
+  if (ubn_table n table count 40) == 0 || headers < table + count * 40 || (ub_span n 0 headers) == 0
+    return ub_fail e 1357 table
+  end
+  c = alloc UbNPe
+  c.data = b
+  c.table = table
+  c.count = count
+  c.headers = headers
+  if (ubn_pe_sections c image sa fa entry e) == 0
+    return 0
+  end
+  imports = 0
+  import_size = 0
+  iat = 0
+  for i in 0..directories
+    p = opt + 112 + i * 8
+    address = ub_u32 b p
+    size = ub_u32 b (p + 4)
+    if (address == 0) != (size == 0)
+      return ub_fail e 1358 p
+    end
+    if size != 0
+      if i == 4
+        if (ubn_pe_certificates b address size e) == 0
+          return 0
+        end
+      elif i == 1 || i == 12
+        if (ubn_pe_map c address size) < 0
+          return ub_fail e 1359 p
+        end
+      else
+        return ub_fail e 1360 p
+      end
+    end
+    if i == 1
+      imports = address
+      import_size = size
+    elif i == 12
+      iat = address
+    end
+  end
+  if directories <= 12 || imports == 0 || iat == 0
+    return ub_fail e 1361 opt
+  end
+  if (ubn_pe_imports c imports import_size e) == 0
+    return 0
+  end
+  if symcount != 0
+    if symoff < headers || (ubn_table n symoff symcount 18) == 0
+      return ub_fail e 1362 symoff
+    end
+    strings = symoff + symcount * 18
+    if (ub_span n strings 4) == 0
+      return ub_fail e 1363 strings
+    end
+    length = ub_u32 b strings
+    if length < 4 || (ub_span n strings length) == 0
+      return ub_fail e 1364 strings
+    end
+  elif symoff != 0
+    return ub_fail e 1365 symoff
+  end
+  return 1

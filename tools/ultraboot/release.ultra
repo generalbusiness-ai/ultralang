@@ -1,0 +1,279 @@
+use ./inventory
+use ./seed
+use ./targets
+use ./archive
+
+struct UbEntries
+  names:vec
+  data:vec
+  modes:vec
+end
+
+struct UbRelease
+  manifest:bytes
+  names:vec
+  packages:vec
+  package_hashes:vec
+  bundle:bytes
+  bundle_hash:bytes
+  checksums:bytes
+end
+
+io ubr_entries ()
+  a = alloc UbEntries
+  a.names = vec_new 128
+  a.data = vec_new 128
+  a.modes = vec_new 128
+  return a
+end
+
+io ubr_entry (a:UbEntries, name:bytes, data:bytes, mode)
+  vec_push a.names name
+  vec_push a.data data
+  vec_push a.modes mode
+  return 1
+end
+
+io ubr_sort (a:UbEntries)
+  names:vec = a.names
+  data:vec = a.data
+  modes:vec = a.modes
+  i = 1
+  while i < (vec_len names)
+    name:bytes = vec_get names i
+    content:bytes = vec_get data i
+    mode = vec_get modes i
+    j = i - 1
+    while j >= 0
+      previous:bytes = vec_get names j
+      if (mem_cmp (bytes_ptr previous) (bytes_len previous) (bytes_ptr name) (bytes_len name)) <= 0
+        break
+      end
+      vec_set names (j + 1) previous
+      vec_set data (j + 1) (vec_get data j)
+      vec_set modes (j + 1) (vec_get modes j)
+      j -= 1
+    end
+    vec_set names (j + 1) name
+    vec_set data (j + 1) content
+    vec_set modes (j + 1) mode
+    i += 1
+  end
+  return 1
+end
+
+io ubr_archive (a:UbEntries, e:UbError)
+  ubr_sort a
+  tar = uba_new
+  i = 0
+  while i < (vec_len a.names)
+    name:bytes = vec_get a.names i
+    data:bytes = vec_get a.data i
+    mode = vec_get a.modes i
+    if (uba_add tar name data mode e) == 0
+      return 0
+    end
+    i += 1
+  end
+  gzip = bytes_new 1024
+  if (uba_finish tar gzip e) == 0
+    return 0
+  end
+  return gzip
+end
+
+io ubr_target_records (m:bytes, targets:vec)
+  ub_append m (ub_text "[" 1)
+
+  id = 0
+  while id < 10
+    if id != 0
+      bytes_push_u8 m 44
+    end
+    data:bytes = vec_get targets id
+  ub_append m (ub_text "{\"id\":" 6)
+
+    ub_number m id
+  ub_append m (ub_text ",\"target\":" 10)
+
+    ub_json_string m (ub_target_name id)
+  ub_append m (ub_text ",\"filename\":" 12)
+
+    ub_json_string m (ub_target_file id)
+  ub_append m (ub_text ",\"size_bytes\":" 14)
+
+    ub_number m (bytes_len data)
+  ub_append m (ub_text ",\"sha256\":" 10)
+
+    ub_json_string m (ub_hash data)
+    bytes_push_u8 m 125
+    id += 1
+  end
+  bytes_push_u8 m 93
+  return 1
+end
+
+io ubr_manifest (snapshot:UbSnapshot, targets:vec, capsule:bytes, boot:bytes, s2:bytes, s3:bytes)
+  m = bytes_new 4096
+  ub_append m (ub_text "{\"schema_version\":1,\"host\":\"macos-arm64\",\"tool\":\"ultraboot\",\"candidate_only\":true,\"seed_release\":\"v0.83.0\",\"seed_sha256\":\"37be1d7e670f50c19aff14db8a84f1c52182368c460ec03db644332f38d15bf4\",\"seed_release_manifest_dirty\":true,\"source_inventory_sha256\":" 249)
+
+    ub_json_string m snapshot.digest
+  ub_append m (ub_text ",\"source_capsule_sha256\":" 25)
+
+    ub_json_string m (ub_hash capsule)
+  ub_append m (ub_text ",\"ultraboot_macos_arm64_sha256\":" 32)
+
+    ub_json_string m (ub_hash boot)
+  ub_append m (ub_text ",\"s2_sha256\":" 13)
+
+    ub_json_string m (ub_hash s2)
+  ub_append m (ub_text ",\"s3_sha256\":" 13)
+
+    ub_json_string m (ub_hash s3)
+  ub_append m (ub_text ",\"targets\":" 11)
+
+    ubr_target_records m targets
+  ub_append m (ub_text ",\"validation_scope\":\"bounded structural containers and declared import ABI; not instruction validation, foreign execution, code-signature authenticity, diverse compilation, or bootstrap from nothing\"}\n" 201)
+
+  return m
+end
+
+io ubr_prefix (id)
+  p = ub_text "ultralang-" 10
+  ub_append p (ub_target_name id)
+  return p
+end
+
+io ubr_package_name (id)
+  p = ubr_prefix id
+  bytes_push p ".tar.gz" 7
+  return p
+end
+
+io ubr_capsule (s:UbSnapshot, data:bytes, id, manifest:bytes, boot:bytes, e:UbError)
+  entries:UbEntries = ubr_entries
+  prefix = ubr_prefix id
+  bin = ub_path prefix (ub_text "bin" 3)
+  name = ub_path bin (ub_text "ultrac" 6)
+  if id == 6 || id == 7
+    name = ub_path bin (ub_text "ultrac.exe" 10)
+  end
+  mode = 420
+  if id < 6
+    mode = 493
+  end
+  ubr_entry entries name data mode
+  if id == 0
+    ubr_entry entries (ub_path bin (ub_text "ultraboot" 9)) boot 493
+  end
+  share = ub_path prefix (ub_text "share/ultralang" 15)
+  i = 0
+  while i < (vec_len s.paths)
+    relative:bytes = vec_get s.paths i
+    content:bytes = vec_get s.contents i
+    ubr_entry entries (ub_path share relative) content 420
+    i += 1
+  end
+  ubr_entry entries (ub_path share (ub_text "manifest.json" 13)) manifest 420
+  ubr_entry entries (ub_path share (ub_text "source-inventory.json" 21)) s.inventory 420
+  return ubr_archive entries e
+end
+
+io ubr_checksum (out:bytes, name:bytes, data:bytes)
+  ub_append out (ub_hash data)
+  bytes_push out "  " 2
+  ub_append out name
+  bytes_push_u8 out 10
+  return 1
+end
+
+io ubr_sums (a:UbEntries)
+  ubr_sort a
+  sums = bytes_new 2048
+  i = 0
+  while i < (vec_len a.names)
+    name:bytes = vec_get a.names i
+    data:bytes = vec_get a.data i
+    ubr_checksum sums name data
+    i += 1
+  end
+  return sums
+end
+
+io ub_release (r:UbRun, snapshot:UbSnapshot, targets:vec, capsule:bytes, boot:bytes, s2:bytes, s3:bytes)
+  e:UbError = r.err
+  release = alloc UbRelease
+  release.names = vec_new 10
+  release.packages = vec_new 10
+  release.package_hashes = vec_new 10
+  release.manifest = ubr_manifest snapshot targets capsule boot s2 s3
+  packages_dir = ub_path r.out (ub_text "packages" 8)
+  if (ub_mkdir packages_dir e) == 0
+    return 0
+  end
+  bundle_entries:UbEntries = ubr_entries
+  top_sums:UbEntries = ubr_entries
+  archive_sums:UbEntries = ubr_entries
+  id = 0
+  while id < 10
+    data:bytes = vec_get targets id
+    first = ubr_capsule snapshot data id release.manifest boot e
+    if first == 0
+      return 0
+    end
+    second = ubr_capsule snapshot data id release.manifest boot e
+    if second == 0
+      return 0
+    end
+    if (ub_eq first second) == 0
+      ub_fail e 5400 id
+      return 0
+    end
+    name = ubr_package_name id
+    path = ub_path packages_dir name
+    if (ub_write path first e) == 0
+      return 0
+    end
+    vec_push release.names name
+    vec_push release.packages first
+    vec_push release.package_hashes (ub_hash first)
+    prefix = ub_text "ultralang-bootstrap-bundle" 26
+    ubr_entry bundle_entries (ub_path prefix name) first 420
+    ubr_entry archive_sums name first 420
+    ubr_entry top_sums (ub_path (ub_text "packages" 8) name) first 420
+    ubr_entry top_sums (ub_path (ub_text "targets" 7) (ub_target_file id)) data 420
+    id += 1
+  end
+  prefix = ub_text "ultralang-bootstrap-bundle" 26
+  sums = ubr_sums archive_sums
+  ubr_entry bundle_entries (ub_path prefix (ub_text "SHA256SUMS" 10)) sums 420
+  ubr_entry bundle_entries (ub_path prefix (ub_text "manifest.json" 13)) release.manifest 420
+  ubr_entry bundle_entries (ub_path prefix (ub_text "source-inventory.json" 21)) snapshot.inventory 420
+  bundle = ubr_archive bundle_entries e
+  if bundle == 0
+    return 0
+  end
+  other = ubr_archive bundle_entries e
+  if other == 0
+    return 0
+  end
+  if (ub_eq bundle other) == 0
+    ub_fail e 5401 0
+    return 0
+  end
+  release.bundle = bundle
+  release.bundle_hash = ub_hash bundle
+  bundle_name = ub_text "ultralang-bootstrap-bundle.tar.gz" 33
+  if (ub_write (ub_path r.out bundle_name) bundle e) == 0
+    return 0
+  end
+  ubr_entry top_sums bundle_name bundle 420
+  release.checksums = ubr_sums top_sums
+  if (ub_write (ub_path r.out (ub_text "SHA256SUMS" 10)) release.checksums e) == 0
+    return 0
+  end
+  if (ub_write (ub_path r.out (ub_text "manifest.json" 13)) release.manifest e) == 0
+    return 0
+  end
+  return release
+end

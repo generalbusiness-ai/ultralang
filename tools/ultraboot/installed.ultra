@@ -1,0 +1,192 @@
+use ./release
+
+io ubi_manifest_targets (manifest:JsonDoc, targets:vec, e:UbError)
+  top = json_root manifest
+  entries = json_get manifest top "targets" 7
+  if (json_kind manifest entries) != (JSON_ARR) || (json_len manifest entries) != 10
+    return ub_fail e 5500 entries
+  end
+  id = 0
+  while id < 10
+    item = json_at manifest entries id
+    if (json_kind manifest item) != (JSON_OBJ) || (json_len manifest item) != 5
+      return ub_fail e 5500 item
+    end
+    if (json_as_i64 manifest (json_get manifest item "id" 2) -1) != id
+      return ub_fail e 5500 item
+    end
+    ubj_is manifest item (ub_text "target" 6) (ub_target_name id) e
+    ubj_is manifest item (ub_text "filename" 8) (ub_target_file id) e
+    data:bytes = vec_get targets id
+    expected_size = json_as_i64 manifest (json_get manifest item "size_bytes" 10) -1
+    if expected_size != (bytes_len data)
+      return ub_fail e 5501 id
+    end
+    if (ubj_is manifest item (ub_text "sha256" 6) (ub_hash data) e) == 0
+      return 0
+    end
+    id += 1
+  end
+  return e.code == 0
+end
+
+io ubi_read_denials (r:UbRun, compiler:bytes, forbidden:vec)
+  e:UbError = r.err
+  if (vec_len forbidden) != 4
+    return ub_fail e 5502 0
+  end
+  i = 0
+  while i < 4
+    file:bytes = vec_get forbidden i
+    raw = file_read (bytes_ptr file) (bytes_len file)
+    if raw != 0
+      return ub_fail e 5502 i
+    end
+    i += 1
+  end
+  # A read probe using the compiler itself, not merely an assertion about cwd.
+  source:bytes = vec_get forbidden 0
+  args = ub_args
+  ub_arg args "check" 5
+  ub_argb args source
+  ub_arg args "--lib-dir" 9
+  ub_argb args r.lib
+  if (ub_exec r (ub_text "denied-original-checkout" 24) compiler args 1) == 0
+    return 0
+  end
+  seed:bytes = vec_get forbidden 1
+  args = ub_args
+  ub_arg args "spec" 4
+  denied = ub_exec r (ub_text "denied-original-seed-execution" 30) seed args -2
+  if denied == 0
+    return 0
+  end
+  if (ub_denied_exec r denied) == 0
+    return ub_fail e 5503 r.last_code
+  end
+  fd = tcp_listen 0
+  if fd >= 0
+    tcp_close fd
+    return ub_fail e 5504 0
+  end
+  return ub_gate r (ub_text "installed-checkout-seed-network-denied" 38)
+end
+
+io ub_verify_installed (r:UbRun, root:bytes, forbidden:vec)
+  e:UbError = r.err
+  share = ub_path root (ub_text "share/ultralang" 15)
+  r.root = share
+  r.lib = ub_path share (ub_text "lib" 3)
+  compiler = ub_path root (ub_text "bin/ultrac" 10)
+  boot = ub_path root (ub_text "bin/ultraboot" 13)
+  if (ubi_read_denials r compiler forbidden) == 0
+    return 0
+  end
+  manifest_bytes = ub_read (ub_path share (ub_text "manifest.json" 13)) e
+  if manifest_bytes == 0
+    return 0
+  end
+  manifest:JsonDoc = ubj_parse manifest_bytes e
+  if manifest == 0
+    return 0
+  end
+  top = json_root manifest
+  if (json_as_i64 manifest (json_get manifest top "schema_version" 14) -1) != 1
+    return ub_fail e 5500 top
+  end
+  snapshot:UbSnapshot = ub_snapshot share e
+  if snapshot == 0
+    return 0
+  end
+  inventory = ub_read (ub_path share (ub_text "source-inventory.json" 21)) e
+  if inventory == 0
+    return 0
+  end
+  if (ub_eq snapshot.inventory inventory) == 0
+    return ub_fail e 5505 0
+  end
+  if (ubj_is manifest top (ub_text "source_inventory_sha256" 23) snapshot.digest e) == 0
+    return 0
+  end
+  boot_bytes = ub_read boot e
+  if boot_bytes == 0
+    return 0
+  end
+  if (ubj_is manifest top (ub_text "ultraboot_macos_arm64_sha256" 28) (ub_hash boot_bytes) e) == 0
+    return 0
+  end
+  native = ub_read compiler e
+  if native == 0 || (ub_validate_target native 0 e) == 0
+    return 0
+  end
+  recovered = ub_path r.out (ub_text "recovered.ultra" 15)
+  capsule = ub_pull r compiler compiler recovered
+  if capsule == 0
+    return 0
+  end
+  if (ubj_is manifest top (ub_text "source_capsule_sha256" 21) (ub_hash capsule) e) == 0
+    return 0
+  end
+  rebuilt = ub_path r.out (ub_text "regenerated-ultrac" 18)
+  rebuilt_bytes = ub_build_native r compiler recovered rebuilt (ub_text "installed-only-self-rebuild" 27)
+  if rebuilt_bytes == 0
+    return 0
+  end
+  if (ub_eq rebuilt_bytes native) == 0
+    return ub_fail e 5506 0
+  end
+  args = ub_args
+  ub_arg args "spec" 4
+  spec = ub_exec r (ub_text "installed-rebuilt-native-spec" 29) rebuilt args 0
+  if spec == 0 || (ub_contains spec (ub_text "Agent Spec" 10)) == 0
+    return ub_fail e 5507 0
+  end
+  ub_gate r (ub_text "installed-byte-exact-self-regeneration" 38)
+  target_dir = ub_path r.out (ub_text "targets" 7)
+  targets:vec = ub_emit_targets r rebuilt recovered target_dir
+  if targets == 0
+    return 0
+  end
+  if (ubi_manifest_targets manifest targets e) == 0
+    return 0
+  end
+  ub_gate r (ub_text "installed-exact-ten-target-regeneration" 39)
+  id = 0
+  while id < 10
+    source = ub_path r.out (ub_target_name id)
+    bytes_push source ".ultra" 6
+    target = ub_path target_dir (ub_target_file id)
+    pulled = ub_pull r rebuilt target source
+    if pulled == 0
+      return 0
+    end
+    if (ub_eq pulled capsule) == 0
+      return ub_fail e 5508 id
+    end
+    dest = ub_path r.out (ub_target_file id)
+    args = ub_args
+    ub_arg args "build" 5
+    ub_arg args "--target" 8
+    ub_argb args (ub_target_name id)
+    ub_argb args source
+    ub_arg args "--lib-dir" 9
+    ub_argb args r.lib
+    ub_arg args "-o" 2
+    ub_argb args dest
+    if (ub_exec r (ub_text "installed-all-seed-pull-rebuild" 31) rebuilt args 0) == 0
+      return 0
+    end
+    actual = ub_read dest e
+    expected:bytes = vec_get targets id
+    if actual == 0 || (ub_eq actual expected) == 0
+      return ub_fail e 5509 id
+    end
+    id += 1
+  end
+  ub_gate r (ub_text "installed-all-ten-seed-roundtrips" 33)
+  if (ub_snapshot_same share snapshot e) == 0
+    return 0
+  end
+  ub_gate r (ub_text "installed-source-inventory-unchanged" 36)
+  return 1
+end

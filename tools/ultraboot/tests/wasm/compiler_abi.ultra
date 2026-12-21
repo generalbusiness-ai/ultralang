@@ -1,0 +1,392 @@
+# Mutate the actual fresh compiler output, not a synthetic two-import module.
+use ../../validate_wasm
+
+struct UbwAbiTests
+  total:i64
+  failed:i64
+end
+
+struct UbwAbiImports
+  payload:i64
+  starts:i64
+  ends:i64
+  names:i64
+  type_starts:i64
+  type_ends:i64
+  type_ids:i64
+end
+
+io ubw_abi_copy (b:bytes, start, size)
+  out = bytes_new size
+  for i in 0..size
+    bytes_push_u8 out b[start + i]
+  end
+  return out
+end
+
+io ubw_abi_splice (b:bytes, start, size, replacement:bytes)
+  out = ubw_abi_copy b 0 start
+  ub_append out replacement
+  n = bytes_len b
+  for i in (start + size)..n
+    bytes_push_u8 out b[i]
+  end
+  return out
+end
+
+io ubw_abi_uleb (out:bytes, value)
+  while value >= 128
+    bytes_push_u8 out ((value & 127) | 128)
+    value >>= 7
+  end
+  bytes_push_u8 out value
+  return 0
+end
+
+io ubw_abi_section (b:bytes, wanted)
+  e = alloc UbError
+  e.code = 0
+  e.offset = 0
+  r:UbwReader = ubw_reader b 8 (bytes_len b) e
+  while r.pos < r.finish && e.code == 0
+    id = ubw_byte r
+    size = ubw_uleb r
+    start = ubw_take r size
+    if id == wanted && e.code == 0
+      return ubw_abi_copy b start size
+    end
+  end
+  return bytes_new 0
+end
+
+io ubw_abi_replace_section (b:bytes, wanted, payload:bytes)
+  out = ubw_abi_copy b 0 8
+  e = alloc UbError
+  e.code = 0
+  e.offset = 0
+  r:UbwReader = ubw_reader b 8 (bytes_len b) e
+  while r.pos < r.finish && e.code == 0
+    section_start = r.pos
+    id = ubw_byte r
+    size = ubw_uleb r
+    start = ubw_take r size
+    if id == wanted
+      bytes_push_u8 out id
+      ubw_abi_uleb out (bytes_len payload)
+      ub_append out payload
+    else
+      for i in section_start..r.pos
+        bytes_push_u8 out b[i]
+      end
+    end
+  end
+  return out
+end
+
+io ubw_abi_imports (b:bytes)
+  p:bytes = ubw_abi_section b 2
+  m = alloc UbwAbiImports
+  m.payload = p
+  m.starts = vec_new 19
+  m.ends = vec_new 19
+  m.names = vec_new 19
+  m.type_starts = vec_new 19
+  m.type_ends = vec_new 19
+  m.type_ids = vec_new 19
+  starts:vec = m.starts
+  ends:vec = m.ends
+  names:vec = m.names
+  type_starts:vec = m.type_starts
+  type_ends:vec = m.type_ends
+  type_ids:vec = m.type_ids
+  e = alloc UbError
+  e.code = 0
+  e.offset = 0
+  r:UbwReader = ubw_reader p 0 (bytes_len p) e
+  count = ubw_count r 4
+  if count != 19 || e.code != 0
+    exit 2
+  end
+  for i in 0..count
+    vec_push starts r.pos
+    ubw_name r
+    name_size = ubw_uleb r
+    vec_push names r.pos
+    ubw_take r name_size
+    kind = ubw_byte r
+    if kind != 0
+      exit 2
+    end
+    vec_push type_starts r.pos
+    id = ubw_uleb r
+    vec_push type_ids id
+    vec_push type_ends r.pos
+    vec_push ends r.pos
+  end
+  if e.code != 0 || r.pos != r.finish
+    exit 2
+  end
+  return m
+end
+
+io ubw_abi_check (t:UbwAbiTests, name, name_size, b:bytes, expected)
+  e = alloc UbError
+  e.code = 0
+  e.offset = 0
+  got = ub_validate_wasi_compiler_abi b e
+  t.total += 1
+  valid = got == expected
+  if expected == 1
+    valid = valid && e.code == 0
+  else
+    valid = valid && e.code >= 2000 && e.code <= 2999 && e.offset >= 0 && e.offset <= (bytes_len b)
+  end
+  if valid == 0
+    t.failed += 1
+    io_write 1 "FAIL " 5
+    io_write 1 name name_size
+    io_write 1 "\n" 1
+    print_i64 got
+    print_i64 e.code
+    print_i64 e.offset
+  end
+  return valid
+end
+
+io ubw_abi_generic (t:UbwAbiTests, b:bytes)
+  e = alloc UbError
+  e.code = 0
+  e.offset = 0
+  got = ub_validate_wasm b 1 e
+  t.total += 1
+  if got != 1 || e.code != 0
+    t.failed += 1
+    io_write 1 "FAIL generic compatibility\n" 27
+  end
+  return 0
+end
+
+# Isolate arity from value type: fd_close's i32->i32 type is not one of the
+# generic parser's two specially checked WASI signatures.
+io ubw_abi_signature_variants (t:UbwAbiTests, b:bytes, m:UbwAbiImports, type_payload:bytes)
+  type_ids:vec = m.type_ids
+  target = vec_get type_ids 6
+  e = alloc UbError
+  e.code = 0
+  e.offset = 0
+  r:UbwReader = ubw_reader type_payload 0 (bytes_len type_payload) e
+  count = ubw_count r 3
+  for i in 0..count
+    ubw_byte r
+    param_count_pos = r.pos
+    params = ubw_count r 1
+    param_pos = r.pos
+    ubw_take r params
+    result_count_pos = r.pos
+    results = ubw_count r 1
+    result_pos = r.pos
+    ubw_take r results
+    if i == target
+      if params != 1 || results != 1 || e.code != 0
+        exit 2
+      end
+      p:bytes = ubw_abi_copy type_payload 0 (bytes_len type_payload)
+      p[param_pos] = 126
+      mutated:bytes = ubw_abi_replace_section b 1 p
+      ubw_abi_check t "same arity wrong parameter type" 30 mutated 0
+      ubw_abi_generic t mutated
+      p = ubw_abi_copy type_payload 0 (bytes_len type_payload)
+      p[result_pos] = 126
+      mutated = ubw_abi_replace_section b 1 p
+      ubw_abi_check t "same arity wrong result type" 27 mutated 0
+      ubw_abi_generic t mutated
+      replacement = bytes_new 3
+      bytes_push_u8 replacement 2
+      bytes_push_u8 replacement 127
+      bytes_push_u8 replacement 127
+      p = ubw_abi_splice type_payload param_count_pos (result_count_pos - param_count_pos) replacement
+      mutated = ubw_abi_replace_section b 1 p
+      ubw_abi_check t "wrong parameter arity" 21 mutated 0
+      ubw_abi_generic t mutated
+      replacement = bytes_new 1
+      bytes_push_u8 replacement 0
+      p = ubw_abi_splice type_payload result_count_pos (r.pos - result_count_pos) replacement
+      mutated = ubw_abi_replace_section b 1 p
+      ubw_abi_check t "wrong result arity" 18 mutated 0
+      ubw_abi_generic t mutated
+      replacement = bytes_new 5
+      ubw_abi_uleb replacement 4294967295
+      p = ubw_abi_splice type_payload result_count_pos (result_pos - result_count_pos) replacement
+      mutated = ubw_abi_replace_section b 1 p
+      ubw_abi_check t "huge result count" 17 mutated 0
+      # ABI identity depends on the decoded signature, not canonical ULEB form.
+      replacement = bytes_new 2
+      bytes_push_u8 replacement 129
+      bytes_push_u8 replacement 0
+      p = ubw_abi_splice type_payload param_count_pos (param_pos - param_count_pos) replacement
+      mutated = ubw_abi_replace_section b 1 p
+      ubw_abi_check t "padded parameter count" 22 mutated 1
+      p = ubw_abi_splice type_payload result_count_pos (result_pos - result_count_pos) replacement
+      mutated = ubw_abi_replace_section b 1 p
+      ubw_abi_check t "padded result count" 19 mutated 1
+      return 0
+    end
+  end
+  exit 2
+end
+
+io ubw_abi_mutations (t:UbwAbiTests, b:bytes)
+  m:UbwAbiImports = ubw_abi_imports b
+  p:bytes = m.payload
+  starts:vec = m.starts
+  ends:vec = m.ends
+  names:vec = m.names
+  type_starts:vec = m.type_starts
+  type_ends:vec = m.type_ends
+  type_ids:vec = m.type_ids
+  type_payload:bytes = ubw_abi_section b 1
+  e = alloc UbError
+  e.code = 0
+  e.offset = 0
+  r:UbwReader = ubw_reader type_payload 0 (bytes_len type_payload) e
+  signatures = vec_new 32
+  if (ubw_wasi_type_signatures r signatures) == 0
+    exit 2
+  end
+  for i in 0..19
+    # Unknown name, equal length; the complete real module stays bounded.
+    mutated:bytes = ubw_abi_copy p 0 (bytes_len p)
+    pos = vec_get names i
+    mutated[pos] = 63
+    bad:bytes = ubw_abi_replace_section b 2 mutated
+    ubw_abi_check t "unknown import name" 19 bad 0
+    if i == 5
+      ubw_abi_generic t bad
+    end
+    # Replace a complete entry with another known entry: exact count remains19.
+    other = (i + 1) % 19
+    start = vec_get starts i
+    size = (vec_get ends i) - start
+    other_start = vec_get starts other
+    replacement:bytes = ubw_abi_copy p other_start ((vec_get ends other) - other_start)
+    mutated = ubw_abi_splice p start size replacement
+    bad = ubw_abi_replace_section b 2 mutated
+    ubw_abi_check t "duplicate import name" 21 bad 0
+    if i == 0
+      ubw_abi_generic t bad
+    end
+    # Select an existing, valid, different signature for each of the19 names.
+    actual:bytes = vec_get signatures (vec_get type_ids i)
+    different = -1
+    for j in 0..(vec_len signatures)
+      candidate:bytes = vec_get signatures j
+      if (ub_eq actual candidate) == 0
+        different = j
+        break
+      end
+    end
+    if different < 0
+      exit 2
+    end
+    replacement = bytes_new 5
+    ubw_abi_uleb replacement different
+    start = vec_get type_starts i
+    size = (vec_get type_ends i) - start
+    mutated = ubw_abi_splice p start size replacement
+    bad = ubw_abi_replace_section b 2 mutated
+    ubw_abi_check t "wrong import signature" 22 bad 0
+    if i == 5
+      ubw_abi_generic t bad
+    end
+  end
+  # Both too few and too many declared entries reject, including when bounds
+  # and section byte lengths are rebuilt consistently.
+  missing = bytes_new 0
+  bytes_push_u8 missing 18
+  for i in 0..19
+    if i != 5
+      start = vec_get starts i
+      for j in start..(vec_get ends i)
+        bytes_push_u8 missing p[j]
+      end
+    end
+  end
+  bad:bytes = ubw_abi_replace_section b 2 missing
+  ubw_abi_check t "18 imports" 10 bad 0
+  extra:bytes = ubw_abi_copy p 0 (bytes_len p)
+  extra[0] = 20
+  start = vec_get starts 0
+  for j in start..(vec_get ends 0)
+    bytes_push_u8 extra p[j]
+  end
+  bad = ubw_abi_replace_section b 2 extra
+  ubw_abi_check t "20 imports" 10 bad 0
+  # Name order is not ABI identity: all19 pairs still occur exactly once.
+  reversed = bytes_new 0
+  bytes_push_u8 reversed 19
+  for i in 0..19
+    index = 18 - i
+    start = vec_get starts index
+    for j in start..(vec_get ends index)
+      bytes_push_u8 reversed p[j]
+    end
+  end
+  reordered:bytes = ubw_abi_replace_section b 2 reversed
+  ubw_abi_check t "reordered complete import set" 29 reordered 1
+  # Invalid bounded ULEB in a type index and oversized parameter/result vectors.
+  huge = bytes_new 5
+  ubw_abi_uleb huge 4294967295
+  start = vec_get type_starts 5
+  bad_index:bytes = ubw_abi_splice p start ((vec_get type_ends 5) - start) huge
+  bad = ubw_abi_replace_section b 2 bad_index
+  ubw_abi_check t "out-of-bounds type index" 24 bad 0
+  # The first type count is at most a few bytes; parse it to locate its vector.
+  r = ubw_reader type_payload 0 (bytes_len type_payload) e
+  ubw_count r 3
+  ubw_byte r
+  start = r.pos
+  ubw_uleb r
+  malformed:bytes = ubw_abi_splice type_payload start (r.pos - start) huge
+  bad = ubw_abi_replace_section b 1 malformed
+  ubw_abi_check t "huge parameter count" 20 bad 0
+  overflow = bytes_new 6
+  for i in 0..5
+    bytes_push_u8 overflow 128
+  end
+  bytes_push_u8 overflow 0
+  malformed = ubw_abi_splice type_payload start (r.pos - start) overflow
+  bad = ubw_abi_replace_section b 1 malformed
+  ubw_abi_check t "unterminated type vector ULEB" 28 bad 0
+  ubw_abi_signature_variants t b m type_payload
+  return 0
+end
+
+io main ()
+  if (arg_count) != 3
+    exit 2
+  end
+  t = alloc UbwAbiTests
+  t.total = 0
+  t.failed = 0
+  compiler = file_read (arg_ptr 0) (arg_len 0)
+  hello = file_read (arg_ptr 1) (arg_len 1)
+  bare = file_read (arg_ptr 2) (arg_len 2)
+  ubw_abi_check t "fresh compiler WASI" 19 compiler 1
+  ubw_abi_check t "fresh hello WASI" 16 hello 1
+  ubw_abi_check t "plain WASM is not compiler WASI" 31 bare 0
+  ubw_abi_mutations t compiler
+  e = alloc UbError
+  e.code = 2345
+  e.offset = 17
+  got = ub_validate_wasi_compiler_abi compiler e
+  t.total += 1
+  if got != 0 || e.code != 2345 || e.offset != 17
+    t.failed += 1
+  end
+  print_i64 t.total
+  print_i64 t.failed
+  if t.failed != 0
+    exit 1
+  end
+  exit 0
+end

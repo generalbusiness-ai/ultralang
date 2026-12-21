@@ -1,0 +1,340 @@
+use ./installed
+use ./policy
+use ./verify
+
+struct UbBuild
+  run:UbRun
+  original:bytes
+  seed_path:bytes
+  self:bytes
+  control:bytes
+  seed:UbSeed
+  source:UbSnapshot
+  verification:UbSnapshot
+  stages:vec
+  stage_data:vec
+  targets:vec
+  release:UbRelease
+  installed_report:bytes
+  complete:i64
+end
+
+io ub_new_run (root:bytes, out:bytes, policy:bytes)
+  r = alloc UbRun
+  r.root = root
+  r.lib = ub_path root (ub_text "lib" 3)
+  r.out = out
+  r.policy = policy
+  r.installed_policy = bytes_new 0
+  r.err = alloc UbError
+  r.calls = bytes_new 8192
+  r.gates = bytes_new 1024
+  return r
+end
+
+io ubb_unchanged (b:UbBuild)
+  r:UbRun = b.run
+  if (ub_snapshot_same b.original b.source r.err) == 0
+    return 0
+  end
+  if (ub_snapshot_same r.root b.source r.err) == 0
+    return 0
+  end
+  if (ub_snapshot_same b.original b.verification r.err) == 0
+    return 0
+  end
+  return ub_snapshot_same r.root b.verification r.err
+end
+
+io ubb_policy (b:UbBuild)
+  r:UbRun = b.run
+  e:UbError = r.err
+  expected = ub_policy b.original b.seed_path r.out b.control 0
+  installed_expected = ub_policy b.original b.seed_path r.out b.control 1
+  actual = ub_read r.policy e
+  installed_actual = ub_read r.installed_policy e
+  if actual == 0 || installed_actual == 0
+    return 0
+  end
+  if (ub_eq actual expected) == 0 || (ub_eq installed_actual installed_expected) == 0
+    return ub_fail e 5600 0
+  end
+  ub_write (ub_path r.out (ub_text "build.sb" 8)) actual e
+  ub_write (ub_path r.out (ub_text "installed.sb" 12)) installed_actual e
+  return e.code == 0
+end
+
+io ubb_isolation (b:UbBuild)
+  r:UbRun = b.run
+  e:UbError = r.err
+  calibration = ub_read (ub_path b.control (ub_text "network-calibration.json" 24)) e
+  if calibration == 0
+    return 0
+  end
+  expected = ub_text "{\"tcp_listen_port0\":true}\n" 26
+  if (ub_eq calibration expected) == 0
+    return ub_fail e 5601 0
+  end
+  # A positive, same-binary port-0 bind was calibrated immediately before
+  # entering Seatbelt. An empty PATH alone is not network-isolation evidence.
+  fd = tcp_listen 0
+  if fd >= 0
+    tcp_close fd
+    return ub_fail e 5601 1
+  end
+  s:UbSeed = b.seed
+  aliases:vec = vec_new 3
+  vec_push aliases (ub_text "python3" 7)
+  vec_push aliases (ub_text "rustc" 5)
+  vec_push aliases (ub_text "cc" 2)
+  i = 0
+  while i < 3
+    name:bytes = vec_get aliases i
+    path = ub_path (ub_path r.out (ub_text "probes" 6)) name
+    if (ub_write_tree path s.data e) == 0
+      return 0
+    end
+    args = ub_args
+    ub_arg args "spec" 4
+    denied = ub_exec r (ub_text "deny-absolute-tool-alias" 24) path args -2
+    if denied == 0
+      return 0
+    end
+    if (ub_denied_exec r denied) == 0
+      return ub_fail e 5601 r.last_code
+    end
+    i += 1
+  end
+  programs:vec = vec_new 16
+  vec_push programs (ub_text "/usr/bin/python3" 16)
+  vec_push programs (ub_text "/usr/bin/cc" 11)
+  vec_push programs (ub_text "/usr/bin/clang" 14)
+  vec_push programs (ub_text "/usr/bin/gcc" 12)
+  vec_push programs (ub_text "/usr/bin/c++" 12)
+  vec_push programs (ub_text "/usr/bin/ld" 11)
+  vec_push programs (ub_text "/usr/bin/as" 11)
+  vec_push programs (ub_text "/usr/bin/ar" 11)
+  vec_push programs (ub_text "/opt/homebrew/bin/python3" 25)
+  vec_push programs (ub_text "/opt/homebrew/bin/rustc" 23)
+  vec_push programs (ub_text "/opt/homebrew/bin/cargo" 23)
+  vec_push programs (ub_text "/Users/leostera/.cargo/bin/rustc" 32)
+  vec_push programs (ub_text "/Users/leostera/.cargo/bin/cargo" 32)
+  i = 0
+  actual_count = 0
+  while i < (vec_len programs)
+    program:bytes = vec_get programs i
+    st = path_stat (bytes_ptr program) (bytes_len program)
+    if st >= 0 || st == -3
+      args = ub_args
+      ub_arg args "--version" 9
+      denied = ub_exec r (ub_text "deny-installed-absolute-tool" 28) program args -2
+      if denied == 0
+        return 0
+      end
+      if (ub_denied_exec r denied) == 0
+        return ub_fail e 5601 r.last_code
+      end
+      actual_count += 1
+    end
+    i += 1
+  end
+  if actual_count == 0
+    return ub_fail e 5601 2
+  end
+  return ub_gate r (ub_text "exec-and-network-denied" 23)
+end
+
+io ubb_install (b:UbBuild)
+  r:UbRun = b.run
+  e:UbError = r.err
+  release:UbRelease = b.release
+  install = ub_path r.out (ub_text "installed" 9)
+  if (ub_mkdir install e) == 0
+    return 0
+  end
+  archive:bytes = vec_get release.packages 0
+  digest:bytes = vec_get release.package_hashes 0
+  if (ub_eq (ub_hash archive) digest) == 0
+    return ub_fail e 5606 0
+  end
+  dest = ub_path install (ub_text "capsules" 8)
+  if (uba_extract archive dest e) == 0
+    return 0
+  end
+  root = ub_path dest (ubr_prefix 0)
+  native_policy = ub_policy b.original b.seed_path r.out b.control 1
+  installed_policy = ub_path install (ub_text "policy.sb" 9)
+  if (ub_write installed_policy native_policy e) == 0
+    return 0
+  end
+  return ub_gate r (ub_text "installed-capsule-ready-for-native-handoff" 42)
+end
+
+io ubb_installed_args (b:UbBuild)
+  r:UbRun = b.run
+  install = ub_path r.out (ub_text "installed" 9)
+  root = ub_path (ub_path install (ub_text "capsules" 8)) (ubr_prefix 0)
+  args = ub_args
+  ub_arg args "verify-installed" 16
+  ub_arg args "--root" 6
+  ub_argb args root
+  ub_arg args "--out" 5
+  ub_argb args (ub_path install (ub_text "proof" 5))
+  ub_arg args "--forbidden-source" 18
+  ub_argb args (ub_path b.original (ub_text "examples/ultrac/main.ultra" 26))
+  ub_arg args "--forbidden-seed" 16
+  ub_argb args b.seed_path
+  ub_arg args "--forbidden-snapshot" 20
+  ub_argb args (ub_path r.root (ub_text "examples/ultrac/main.ultra" 26))
+  ub_arg args "--forbidden-stage" 17
+  ub_argb args (ub_path (ub_path r.out (ub_text "stages" 6)) (ub_text "S0" 2))
+  return args
+end
+
+io ub_build (b:UbBuild)
+  r:UbRun = b.run
+  e:UbError = r.err
+  path_env = env_get "PATH" 4
+  if path_env != 0 && (bytes_len path_env) != 0
+    return ub_fail e 5608 0
+  end
+  if (ubb_policy b) == 0
+    return 0
+  end
+  s:UbSeed = ub_seed_check b.original b.seed_path e
+  if s == 0
+    return 0
+  end
+  b.seed = s
+  ub_gate r (ub_text "pinned-published-seed-verified" 30)
+  snapshot:UbSnapshot = ub_snapshot b.original e
+  if snapshot == 0
+    return 0
+  end
+  b.source = snapshot
+  verification:UbSnapshot = ub_verification_inputs b.original e
+  if verification == 0
+    return 0
+  end
+  b.verification = verification
+  frozen = ub_path r.out (ub_text "source" 6)
+  if (ub_snapshot_write snapshot frozen e) == 0
+    return 0
+  end
+  if (ub_snapshot_write verification frozen e) == 0
+    return 0
+  end
+  r.root = frozen
+  r.lib = ub_path frozen (ub_text "lib" 3)
+  ub_write (ub_path r.out (ub_text "source-inventory.json" 21)) snapshot.inventory e
+  ub_write (ub_path r.out (ub_text "verification-inputs.json" 24)) verification.inventory e
+  if (ubb_isolation b) == 0
+    return 0
+  end
+  stages = ub_path r.out (ub_text "stages" 6)
+  if (ub_mkdir stages e) == 0
+    return 0
+  end
+  seed = ub_path stages (ub_text "S0" 2)
+  if (ub_write seed s.data e) == 0
+    return 0
+  end
+  vec_push b.stages seed
+  vec_push b.stage_data s.data
+  source = ub_path frozen (ub_text "examples/ultrac" 15)
+  stage_names:vec = vec_new 3
+  vec_push stage_names (ub_text "S1" 2)
+  vec_push stage_names (ub_text "S2" 2)
+  vec_push stage_names (ub_text "S3" 2)
+  i = 1
+  while i <= 3
+    if (ubb_unchanged b) == 0
+      return 0
+    end
+    previous:bytes = vec_get b.stages (i - 1)
+    name:bytes = vec_get stage_names (i - 1)
+    dest = ub_path stages name
+    data = ub_build_native r previous source dest name
+    if data == 0
+      return 0
+    end
+    if (ub_validate_target data 0 e) == 0
+      return 0
+    end
+    vec_push b.stages dest
+    vec_push b.stage_data data
+    if (ubb_unchanged b) == 0
+      return 0
+    end
+    i += 1
+  end
+  s2:bytes = vec_get b.stage_data 2
+  s3:bytes = vec_get b.stage_data 3
+  if (ub_eq s2 s3) == 0
+    return ub_fail e 5602 0
+  end
+  ub_gate r (ub_text "first-comparison-s2-byte-equals-s3" 34)
+  i = 1
+  while i <= 3
+    compiler:bytes = vec_get b.stages i
+    stage:bytes = vec_get stage_names (i - 1)
+    if (ub_verify_stage r compiler stage) == 0
+      return 0
+    end
+    if (ubb_unchanged b) == 0
+      return 0
+    end
+    i += 1
+  end
+  ub_gate r (ub_text "all-stages-smoke-and-required-rejections" 40)
+  compiler:bytes = vec_get b.stages 3
+  target_dir = ub_path r.out (ub_text "targets" 7)
+  targets:vec = ub_emit_targets r compiler source target_dir
+  if targets == 0
+    return 0
+  end
+  b.targets = targets
+  native:bytes = vec_get targets 0
+  if (ub_eq native s3) == 0
+    return ub_fail e 5603 0
+  end
+  ub_gate r (ub_text "exact-ten-structurally-valid-targets" 36)
+  target_paths:vec = vec_new 10
+  i = 0
+  while i < 10
+    vec_push target_paths (ub_path target_dir (ub_target_file i))
+    i += 1
+  end
+  if (ub_verify_selfhost r compiler target_paths) == 0
+    return 0
+  end
+  if (ubb_unchanged b) == 0
+    return 0
+  end
+  capsule_path = ub_path r.out (ub_text "compiler-source.ultra" 21)
+  capsule = ub_pull r compiler compiler capsule_path
+  if capsule == 0
+    return 0
+  end
+  boot = ub_read b.self e
+  if boot == 0 || (ub_validate_target boot 0 e) == 0
+    return 0
+  end
+  release:UbRelease = ub_release r snapshot targets capsule boot s2 s3
+  if release == 0
+    return 0
+  end
+  b.release = release
+  ub_gate r (ub_text "deterministic-capsules-bundle-and-checksums" 43)
+  if (ubb_install b) == 0
+    return 0
+  end
+  if (ubb_unchanged b) == 0
+    return 0
+  end
+  ub_gate r (ub_text "pre-install-input-inventories-unchanged" 39)
+  # macOS disallows switching profiles from this already-confined process.
+  # Exit 75 is an explicit native handoff, NEVER success or an isolation fallback.
+  b.complete = 2
+  return 1
+end

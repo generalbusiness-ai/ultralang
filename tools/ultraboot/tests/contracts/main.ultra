@@ -1,0 +1,167 @@
+use ../../finish
+
+struct UbcCase
+  out:bytes
+  control:bytes
+  driver:bytes
+  policy:bytes
+  args:vec
+end
+
+io ubc_case (r:UbRun, root:bytes, seed:bytes, driver:bytes, name:bytes)
+  c = alloc UbcCase
+  c.out = ub_path r.out name
+  control_name = ub_text (bytes_ptr name) (bytes_len name)
+  bytes_push control_name "-control" 8
+  c.control = ub_path r.out control_name
+  assert_eq (ub_mkdir c.control r.err) 1
+  c.driver = ub_path c.control (ub_text "ultraboot" 9)
+  binary = ub_read driver r.err
+  assert_ne binary 0
+  assert_eq (ub_write c.driver binary r.err) 1
+  c.policy = ub_path c.control (ub_text "build.sb" 8)
+  installed = ub_path c.control (ub_text "installed.sb" 12)
+  assert_eq (ub_write c.policy (ub_policy root seed c.out c.control 0) r.err) 1
+  assert_eq (ub_write installed (ub_policy root seed c.out c.control 1) r.err) 1
+  probe = ub_args
+  ub_arg probe "probe-network" 13
+  ub_arg probe "allow" 5
+  calibration = ub_exec r (ub_text "positive-network-calibration" 28) c.driver probe 0
+  assert_ne calibration 0
+  assert_eq (ub_write (ub_path c.control (ub_text "network-calibration.json" 24)) calibration r.err) 1
+  a:vec = ub_args
+  ub_arg a "build" 5
+  ub_arg a "--source-root" 13
+  ub_argb a root
+  ub_arg a "--seed" 6
+  ub_argb a seed
+  ub_arg a "--out" 5
+  ub_argb a c.out
+  ub_arg a "--self" 6
+  ub_argb a c.driver
+  ub_arg a "--policy" 8
+  ub_argb a c.policy
+  ub_arg a "--installed-policy" 18
+  ub_argb a installed
+  ub_arg a "--control" 9
+  ub_argb a c.control
+  c.args = a
+  return c
+end
+
+io ubc_execute (r:UbRun, c:UbcCase, status, confined)
+  saved = r.policy
+  if confined != 0
+    r.policy = c.policy
+  end
+  result = ub_exec r (ub_text "contract-child" 14) c.driver c.args status
+  r.policy = saved
+  assert_ne result 0
+  e:UbError = r.err
+  assert_eq e.code 0
+  return result
+end
+
+io ubc_report (r:UbRun, c:UbcCase, expected_error)
+  report = ub_read (ub_path c.out (ub_text "report.json" 11)) r.err
+  assert_ne report 0
+  d:JsonDoc = ubj_parse report r.err
+  assert_ne d 0
+  top = json_root d
+  assert_eq (json_as_bool d (json_get d top "success" 7)) 0
+  error = json_get d top "error" 5
+  assert_eq (json_as_i64 d (json_get d error "code" 4) -1) expected_error
+  return d
+end
+
+io ubc_finish (r:UbRun, c:UbcCase)
+  assert_eq (ub_write (ub_path c.control (ub_text "installed-phase.log" 19)) (ub_text "intentionally skipped installed phase\\n" 39) r.err) 1
+  vec_set c.args 0 (ub_text "finish" 6)
+  ub_arg c.args "--installed-exit" 16
+  ub_arg c.args "71" 2
+  return ubc_execute r c 1 1
+end
+
+io main ()
+  assert_eq (arg_count) 4
+  original = ub_text (arg_ptr 0) (arg_len 0)
+  seed = ub_text (arg_ptr 1) (arg_len 1)
+  driver = ub_text (arg_ptr 2) (arg_len 2)
+  out = ub_text (arg_ptr 3) (arg_len 3)
+  r:UbRun = ub_new_run original out (bytes_new 0)
+  e:UbError = r.err
+  assert_eq (ub_claim out e) 1
+  # Reject decoded duplicate keys even when raw spellings differ.
+  duplicate = ub_text "{\"a\":1,\"\\u0061\":2}" 18
+  bad = alloc UbError
+  assert_eq (ubj_parse duplicate bad) 0
+  assert_eq bad.code 5201
+  bad = alloc UbError
+  assert_eq (ub_span 9223372036854775807 9223372036854775806 2) 0
+  assert_eq (ub_span 8 -1 1) 0
+  assert_eq (ub_span 8 8 0) 1
+  assert_eq (ub_span 8 0 -1) 0
+  untouched = ub_path out (ub_text "must-not-exist" 14)
+  bad.code = 123
+  assert_eq (ub_write untouched (ub_text "no" 2) bad) 0
+  assert_eq (path_stat (bytes_ptr untouched) (bytes_len untouched)) -1
+  assert_eq bad.code 123
+  # Seed mismatches must fail before any seed/compiler child is launched.
+  short = ub_path out (ub_text "short-seed" 10)
+  assert_eq (ub_write short (ub_text "x" 1) e) 1
+  c:UbcCase = ubc_case r original short driver (ub_text "short" 5)
+  ubc_execute r c 1 1
+  d:JsonDoc = ubc_report r c 5205
+  assert_eq (json_len d (json_get d (json_root d) "calls" 5)) 0
+  seed_bytes:bytes = ub_read seed e
+  seed_bytes[100] = seed_bytes[100] ^ 1
+  corrupt = ub_path out (ub_text "corrupt-seed" 12)
+  assert_eq (ub_write corrupt seed_bytes e) 1
+  c = ubc_case r original corrupt driver (ub_text "corrupt" 7)
+  ubc_execute r c 1 1
+  d = ubc_report r c 5205
+  assert_eq (json_len d (json_get d (json_root d) "calls" 5)) 0
+  fake = ub_path out (ub_text "fake-source" 11)
+  assert_eq (ub_write_tree (ub_path fake (ub_text "bootstrap/seed.json" 19)) duplicate e) 1
+  c = ubc_case r fake seed driver (ub_text "duplicate-manifest" 18)
+  ubc_execute r c 1 1
+  ubc_report r c 5201
+  # Empty PATH without the mandatory kernel profile is not a proof.
+  c = ubc_case r original seed driver (ub_text "not-isolated" 12)
+  ubc_execute r c 1 0
+  d = ubc_report r c 5601
+  assert_eq (json_len d (json_get d (json_root d) "calls" 5)) 0
+  # Existing output is never merged into or overwritten.
+  c = ubc_case r original seed driver (ub_text "existing-output" 15)
+  sentinel = ub_path c.out (ub_text "sentinel" 8)
+  assert_eq (ub_write_tree sentinel (ub_text "untouched" 9) e) 1
+  ubc_execute r c 1 1
+  actual = ub_read sentinel e
+  assert_eq (ub_eq actual (ub_text "untouched" 9)) 1
+  report = ub_path c.out (ub_text "report.json" 11)
+  assert_eq (path_stat (bytes_ptr report) (bytes_len report)) -1
+  # A completed build is explicitly pending, not falsely successful.
+  c = ubc_case r original seed driver (ub_text "mutate-source" 13)
+  ubc_execute r c 75 1
+  d = ubc_report r c 0
+  assert_eq (ubj_is d (json_root d) (ub_text "status" 6) (ub_text "awaiting-installed-verifier" 27) e) 1
+  source = ub_path c.out (ub_text "source/examples/ultrac/main.ultra" 33)
+  before:bytes = ub_read source e
+  bytes_push before "# changed\n" 10
+  assert_eq (ub_write source before e) 1
+  ubc_finish r c
+  ubc_report r c 5103
+  # A release artifact changed across the native handoff cannot be finalized.
+  c = ubc_case r original seed driver (ub_text "mutate-archive" 14)
+  ubc_execute r c 75 1
+  ubc_report r c 0
+  archive = ub_path c.out (ub_text "packages/ultralang-macos-arm64.tar.gz" 37)
+  data:bytes = ub_read archive e
+  data[0] = data[0] ^ 1
+  assert_eq (ub_write archive data e) 1
+  ubc_finish r c
+  ubc_report r c 5203
+  assert_eq e.code 0
+  println "ultraboot contracts OK"
+  return 0
+end

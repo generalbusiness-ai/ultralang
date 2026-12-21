@@ -1,0 +1,290 @@
+use ./validate_native_common
+
+io ubn_macho_directory (b:bytes, blob, size, signature, e:UbError)
+  if size < 88
+    return ub_fail e 1101 blob
+  end
+  stop = blob + size
+  version = ub_be32 b (blob + 8)
+  hashes = ub_be32 b (blob + 16)
+  ident = ub_be32 b (blob + 20)
+  special = ub_be32 b (blob + 24)
+  slots = ub_be32 b (blob + 28)
+  limit = ub_be32 b (blob + 32)
+  hs = ub_u8 b (blob + 36)
+  ht = ub_u8 b (blob + 37)
+  bits = ub_u8 b (blob + 39)
+  if version != 0x20400 || hs != 32 || ht != 2 || bits > 30
+    return ub_fail e 1102 blob
+  end
+  page = 1 << bits
+  if limit > signature || slots != ((limit + page - 1) >> bits)
+    return ub_fail e 1103 blob
+  end
+  if hashes < 88 || ident < 88 || hashes < special * 32
+    return ub_fail e 1104 blob
+  end
+  if (ub_span size (hashes - special * 32) ((special + slots) * 32)) == 0
+    return ub_fail e 1105 blob
+  end
+  if ident >= size || (ubn_cstring b (blob + ident) stop) < 0
+    return ub_fail e 1106 blob
+  end
+  return 1
+
+io ubn_macho_signature (b:bytes, off, size, e:UbError)
+  n = bytes_len b
+  if (ub_span n off size) == 0 || size < 12
+    return ub_fail e 1110 off
+  end
+  stop = off + size
+  count = ub_be32 b (off + 8)
+  if (ub_be32 b off) != 0xfade0cc0 || (ub_be32 b (off + 4)) != size || count == 0
+    return ub_fail e 1111 off
+  end
+  if (ubn_table size 12 count 8) == 0
+    return ub_fail e 1112 off
+  end
+  found = 0
+  for i in 0..count
+    rel = ub_be32 b (off + 16 + i * 8)
+    if rel < 12 + count * 8 || (ub_span size rel 8) == 0
+      return ub_fail e 1113 (off + 12 + i * 8)
+    end
+    blob = off + rel
+    kind = ub_be32 b blob
+    length = ub_be32 b (blob + 4)
+    if length < 8 || (ub_span stop blob length) == 0
+      return ub_fail e 1114 blob
+    end
+    if kind == 0xfade0c02
+      found = 1
+      if (ubn_macho_directory b blob length off e) == 0
+        return 0
+      end
+    end
+  end
+  if found == 0
+    return ub_fail e 1115 off
+  end
+  return 1
+
+io ubn_macho_segment (b:bytes, off, size, entry, e:UbError)
+  n = bytes_len b
+  if size < 72
+    return ub_fail e 1120 off
+  end
+  va = ub_u64 b (off + 24)
+  vs = ub_u64 b (off + 32)
+  fo = ub_u64 b (off + 40)
+  fs = ub_u64 b (off + 48)
+  count = ub_u32 b (off + 64)
+  if (ubn_table size 72 count 80) == 0 || size != 72 + count * 80
+    return ub_fail e 1121 off
+  end
+  if (ubn_ule fs vs) == 0 || (ubn_address va vs) == 0 || (ub_span n fo fs) == 0
+    return ub_fail e 1122 off
+  end
+  # Return 2 if entry is in a validated __text section, otherwise 1.
+  result = 1
+  for i in 0..count
+    s = off + 72 + i * 80
+    address = ub_u64 b (s + 32)
+    length = ub_u64 b (s + 40)
+    pos = ub_u32 b (s + 48)
+    align = ub_u32 b (s + 52)
+    reloc = ub_u32 b (s + 56)
+    nr = ub_u32 b (s + 60)
+    flags = (ub_u32 b (s + 64)) & 255
+    if align > 63 || (ubn_contains va vs address length) == 0
+      return ub_fail e 1123 s
+    end
+    backed = flags != 1 && flags != 12 && flags != 18
+    if backed
+      if (ub_span n pos length) == 0 || (ubn_contains fo fs pos length) == 0
+        return ub_fail e 1124 s
+      end
+      if (ubn_name b s (s + 16) "__text" 6 0) != 0
+        if length == 0
+          return ub_fail e 1125 s
+        end
+        if (ubn_contains pos length entry 1) != 0
+          result = 2
+        end
+      end
+    end
+    if nr != 0 && (ubn_table n reloc nr 8) == 0
+      return ub_fail e 1126 s
+    end
+  end
+  return result
+
+io ubn_macho_symbols (b:bytes, p, e:UbError)
+  n = bytes_len b
+  syms = ub_u32 b (p + 8)
+  count = ub_u32 b (p + 12)
+  strings = ub_u32 b (p + 16)
+  size = ub_u32 b (p + 20)
+  if (ubn_table n syms count 16) == 0 || (ub_span n strings size) == 0
+    return ub_fail e 1130 p
+  end
+  for i in 0..count
+    name = ub_u32 b (syms + i * 16)
+    if name >= size || (ubn_cstring b (strings + name) (strings + size)) < 0
+      return ub_fail e 1131 (syms + i * 16)
+    end
+  end
+  return 1
+
+io ubn_macho (b:bytes, target, e:UbError)
+  n = bytes_len b
+  if (ub_span n 0 32) == 0
+    return ub_fail e 1140 0
+  end
+  machine = if target == 0 then 0x0100000c else 0x01000007 end
+  subtype = if target == 0 then 0 else 3 end
+  if (ub_u32 b 0) != 0xfeedfacf || (ub_u32 b 4) != machine || (ub_u32 b 8) != subtype || (ub_u32 b 12) != 2
+    return ub_fail e 1141 0
+  end
+  count = ub_u32 b 16
+  size = ub_u32 b 20
+  if (ub_span n 32 size) == 0 || count == 0 || count > size / 8
+    return ub_fail e 1142 16
+  end
+  stop = 32 + size
+  p = 32
+  entry = -1
+  signature = -1
+  sigsize = 0
+  macos = 0
+  for i in 0..count
+    if (ub_span stop p 8) == 0
+      return ub_fail e 1143 p
+    end
+    cmd = ub_u32 b p
+    cs = ub_u32 b (p + 4)
+    if cs < 8 || cs % 8 != 0 || (ub_span stop p cs) == 0
+      return ub_fail e 1144 p
+    end
+    if cmd == 0x19
+      if (ubn_macho_segment b p cs -1 e) == 0
+        return 0
+      end
+    elif cmd == 0x80000028
+      if cs != 24 || entry != -1
+        return ub_fail e 1145 p
+      end
+      entry = ub_u64 b (p + 8)
+      if entry < 0
+        return ub_fail e 1145 p
+      end
+    elif cmd == 0x1d
+      if cs != 16 || signature != -1
+        return ub_fail e 1146 p
+      end
+      signature = ub_u32 b (p + 8)
+      sigsize = ub_u32 b (p + 12)
+    elif cmd == 2
+      if cs != 24
+        return ub_fail e 1147 p
+      end
+      if (ubn_macho_symbols b p e) == 0
+        return 0
+      end
+    elif cmd == 14 || cmd == 12
+      minimum = if cmd == 14 then 12 else 24 end
+      if cs < minimum
+        return ub_fail e 1148 p
+      end
+      name = ub_u32 b (p + 8)
+      if name < minimum || name >= cs || (ubn_cstring b (p + name) (p + cs)) < 0
+        return ub_fail e 1148 p
+      end
+    elif cmd == 0x32
+      if cs < 24
+        return ub_fail e 1149 p
+      end
+      tools = ub_u32 b (p + 20)
+      if (ub_u32 b (p + 8)) != 1 || (ubn_table cs 24 tools 8) == 0
+        return ub_fail e 1149 p
+      end
+      macos = 1
+    else
+      return ub_fail e 1150 p
+    end
+    p += cs
+  end
+  if p != stop || macos == 0 || entry < 0 || signature < 0 || (ub_span n entry 1) == 0
+    return ub_fail e 1151 p
+  end
+  p = 32
+  mapped = 0
+  for i in 0..count
+    cmd = ub_u32 b p
+    cs = ub_u32 b (p + 4)
+    if cmd == 0x19
+      if (ubn_macho_segment b p cs entry e) == 2
+        mapped = 1
+      end
+    end
+    p += cs
+  end
+  if mapped == 0
+    return ub_fail e 1152 entry
+  end
+  return ubn_macho_signature b signature sigsize e
+
+io ubn_fat (b:bytes, e:UbError)
+  n = bytes_len b
+  if (ub_span n 0 48) == 0
+    return ub_fail e 1160 0
+  end
+  if (ub_be32 b 0) != 0xcafebabe || (ub_be32 b 4) != 2
+    return ub_fail e 1161 0
+  end
+  first = 0
+  last = 0
+  arches = 0
+  for i in 0..2
+    p = 8 + i * 20
+    machine = ub_be32 b p
+    subtype = ub_be32 b (p + 4)
+    off = ub_be32 b (p + 8)
+    size = ub_be32 b (p + 12)
+    align = ub_be32 b (p + 16)
+    if off < 48 || align > 30 || (ub_span n off size) == 0
+      return ub_fail e 1162 p
+    end
+    if off % (1 << align) != 0
+      return ub_fail e 1163 p
+    end
+    target = -1
+    if machine == 0x0100000c && subtype == 0
+      target = 0
+    elif machine == 0x01000007 && subtype == 3
+      target = 1
+    else
+      return ub_fail e 1164 p
+    end
+    bit = 1 << target
+    if (arches & bit) != 0
+      return ub_fail e 1165 p
+    end
+    arches |= bit
+    if i == 0
+      first = off
+      last = off + size
+    else
+      if off < last && first < off + size
+        return ub_fail e 1166 p
+      end
+    end
+    child = bytes_new size
+    bytes_push child ((bytes_ptr b) + off) size
+    if (ubn_macho child target e) == 0
+      # Child error offsets are relative to their own Mach-O slice.
+      e.offset += off
+      return 0
+    end
+  end
+  return 1

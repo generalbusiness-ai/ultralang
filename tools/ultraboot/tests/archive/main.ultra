@@ -1,0 +1,259 @@
+use ../../archive
+
+io uat_require (ok, code)
+  if ok == 0
+    bytes = bytes_new 40
+    bytes_push bytes "archive test failure " 21
+    bytes_push_i64 bytes code
+    bytes_push_u8 bytes 10
+    io_write 2 (bytes_ptr bytes) (bytes_len bytes)
+    exit code
+  end
+  return 0
+
+io uat_error () -> UbError
+  e = alloc UbError
+  e.code = 0
+  e.offset = 0
+  return e
+
+io uat_text (p, n) -> bytes
+  b = bytes_new n
+  bytes_push b p n
+  return b
+
+io uat_recheck (tar:bytes, off)
+  p = (bytes_ptr tar) + off
+  mem_set (p + 148) 32 8
+  sum = 0
+  for i in 0..512
+    sum += ptr_read_u8 p i
+  end
+  # Header helper receives the full buffer and a relative checksum field.
+  uba_octal_put tar (off + 148) 7 sum
+  ptr_write_u8 p 155 32
+  return 0
+
+io uat_reject_raw (raw:bytes, dest:bytes, number)
+  gz = bytes_new 1024
+  gzip_compress (bytes_ptr raw) (bytes_len raw) gz
+  e:UbError = uat_error
+  uat_require ((uba_extract gz dest e) == 0 && e.code >= 3000 && e.code < 4000) number
+  uat_require ((path_stat (bytes_ptr dest) (bytes_len dest)) == -1) (number + 1)
+  return 0
+
+io uat_copy (src:bytes) -> bytes
+  b = bytes_new (bytes_len src)
+  ub_append b src
+  return b
+
+io main ()
+  uat_require ((arg_count) == 1) 1
+  root:bytes = uat_text (arg_ptr 0) (arg_len 0)
+  good:bytes = uat_text "good" 4
+  dest:bytes = ub_path root good
+  bad:bytes = uat_text "bad" 3
+  rejected:bytes = ub_path root bad
+  e:UbError = uat_error
+  tar:bytes = uba_new
+  empty = bytes_new 0
+  data:bytes = uat_text "hello bootstrap\n" 16
+  dir:bytes = uat_text "lib/" 4
+  name:bytes = uat_text "lib/a.ultra" 11
+  uat_require ((uba_add tar dir empty 493 e) == 1 && e.code == 0) 2
+  uat_require ((uba_add tar name data 420 e) == 1 && e.code == 0) 3
+  zero:bytes = uat_text "zero" 4
+  uat_require ((uba_add tar zero empty 420 e) == 1) 4
+  long = bytes_new 220
+  for i in 0..120
+    bytes_push_u8 long 97
+  end
+  bytes_push_u8 long 47
+  for i in 0..95
+    bytes_push_u8 long 98
+  end
+  uat_require ((uba_add tar long data 420 e) == 1) 5
+  gz = bytes_new 4096
+  gz2 = bytes_new 4096
+  before = bytes_len tar
+  uat_require ((uba_finish tar gz e) == 1 && e.code == 0) 6
+  uat_require ((uba_finish tar gz2 e) == 1 && (ub_eq gz gz2) == 1 && (bytes_len tar) == before) 7
+  uat_require ((ub_u32 gz 4) == 0) 8
+  uat_require ((uba_extract gz dest e) == 1 && e.code == 0) 9
+  written:bytes = ub_path dest name
+  actual = file_read (bytes_ptr written) (bytes_len written)
+  uat_require (actual != 0 && (ub_eq actual data) == 1) 10
+  written = ub_path dest zero
+  actual = file_read (bytes_ptr written) (bytes_len written)
+  uat_require (actual != 0 && (bytes_len actual) == 0) 11
+  written = ub_path dest long
+  actual = file_read (bytes_ptr written) (bytes_len written)
+  uat_require (actual != 0 && (ub_eq actual data) == 1) 12
+  # Reusing an existing destination is forbidden, even without a conflicting file.
+  e = uat_error
+  uat_require ((uba_extract gz dest e) == 0 && e.code == 3042) 13
+  # Persist deterministic artifacts for independent test-time interoperability checks.
+  artifact:bytes = uat_text "bundle.tar.gz" 13
+  artifact = ub_path root artifact
+  uat_require ((file_write (bytes_ptr artifact) (bytes_len artifact) (bytes_ptr gz) (bytes_len gz)) == 0) 14
+  raw = bytes_new ((bytes_len tar) + 1024)
+  ub_append raw tar
+  uba_zero raw 1024
+  # Bad checksum.
+  mutation:bytes = uat_copy raw
+  ptr_write_u8 (bytes_ptr mutation) 0 120
+  uat_reject_raw mutation rejected 20
+  # Traversal with a valid checksum.
+  mutation = uat_copy raw
+  mem_set (bytes_ptr mutation) 0 100
+  mem_copy (bytes_ptr mutation) "../escape" 9
+  uat_recheck mutation 0
+  uat_reject_raw mutation rejected 22
+  # Absolute path.
+  mutation = uat_copy raw
+  ptr_write_u8 (bytes_ptr mutation) 0 47
+  uat_recheck mutation 0
+  uat_reject_raw mutation rejected 24
+  # Symlink and hardlink, including a zero-length link field.
+  for kind in 49..51
+    mutation = uat_copy raw
+    ptr_write_u8 (bytes_ptr mutation) 156 kind
+    uat_recheck mutation 0
+    uat_reject_raw mutation rejected (26 + (kind - 49) * 2)
+  end
+  # Duplicate/case-fold aliases. Last header at 2048 repeats regular entry at 512.
+  mutation = uat_copy raw
+  mem_copy ((bytes_ptr mutation) + 2048) ((bytes_ptr mutation) + 512) 512
+  # Both entries have same-sized payloads; prefix must also be zeroed by copy.
+  uat_reject_raw mutation rejected 30
+  mutation = uat_copy raw
+  mem_copy ((bytes_ptr mutation) + 2048) ((bytes_ptr mutation) + 512) 512
+  ptr_write_u8 (bytes_ptr mutation) 2048 76
+  uat_recheck mutation 2048
+  uat_reject_raw mutation rejected 32
+  # Numeric overflow/base-256 numeric format.
+  mutation = uat_copy raw
+  mem_set ((bytes_ptr mutation) + 124) 55 12
+  uat_recheck mutation 0
+  uat_reject_raw mutation rejected 34
+  mutation = uat_copy raw
+  ptr_write_u8 (bytes_ptr mutation) 124 128
+  uat_recheck mutation 0
+  uat_reject_raw mutation rejected 36
+  # Unsupported PAX record.
+  mutation = uat_copy raw
+  ptr_write_u8 (bytes_ptr mutation) 156 120
+  uat_recheck mutation 0
+  uat_reject_raw mutation rejected 38
+  # Truncation and missing second EOF block.
+  mutation = uat_text (bytes_ptr raw) ((bytes_len raw) - 1)
+  uat_reject_raw mutation rejected 40
+  mutation = uat_text (bytes_ptr raw) ((bytes_len raw) - 512)
+  uat_reject_raw mutation rejected 42
+  mutation = uat_copy raw
+  ptr_write_u8 (bytes_ptr mutation) ((bytes_len mutation) - 1) 1
+  uat_reject_raw mutation rejected 44
+  # Gzip CRC tampering, truncation, trailing garbage, concatenated members.
+  for i in 0..4
+    mutation = uat_copy gz
+    if i == 0
+      ptr_write_u8 (bytes_ptr mutation) ((bytes_len mutation) - 8) ((ub_u8 mutation ((bytes_len mutation) - 8)) ^ 1)
+    elif i == 1
+      mutation = uat_text (bytes_ptr gz) ((bytes_len gz) - 1)
+    elif i == 2
+      bytes_push_u8 mutation 0
+    else
+      ub_append mutation gz
+    end
+    e = uat_error
+    uat_require ((uba_extract mutation rejected e) == 0 && e.code != 0) (46 + i)
+  end
+  # Bound is enforced during expansion, not merely after decompression.
+  mutation = uat_copy gz
+  ptr_write_u8 (bytes_ptr mutation) ((bytes_len mutation) - 4) 1
+  ptr_write_u8 (bytes_ptr mutation) ((bytes_len mutation) - 3) 0
+  ptr_write_u8 (bytes_ptr mutation) ((bytes_len mutation) - 2) 0
+  ptr_write_u8 (bytes_ptr mutation) ((bytes_len mutation) - 1) 0
+  e = uat_error
+  uat_require ((uba_extract mutation rejected e) == 0 && e.code == 3005) 50
+  # Builder rejects unsafe paths, duplicate entries, and mode overflow.
+  for i in 0..6
+    e = uat_error
+    scratch:bytes = uba_new
+    path:bytes = uat_text "../x" 4
+    if i == 1
+      path = uat_text "a\\b" 3
+    elif i == 2
+      path = uat_text "C:x" 3
+    elif i == 3
+      path = uat_text "aux.txt" 7
+    elif i == 4
+      path = uat_text "a//b" 4
+    elif i == 5
+      path = uat_text "a/./b" 5
+    end
+    uat_require ((uba_add scratch path data 420 e) == 0 && e.code == 3011 && (bytes_len scratch) == 0) (51 + i)
+  end
+  e = uat_error
+  uat_require ((uba_add tar name data 420 e) == 0 && e.code == 3013) 57
+  e = uat_error
+  scratch = uba_new
+  uat_require ((uba_add scratch name data 512 e) == 0 && e.code == 3011) 58
+  # First error is sticky and extraction has no further effects.
+  uat_require ((uba_extract gz rejected e) == 0 && e.code == 3011) 59
+  uat_require ((path_stat (bytes_ptr rejected) (bytes_len rejected)) == -1) 60
+  # Builder detects ancestor/file conflicts before modifying its byte buffer.
+  for i in 0..2
+    e = uat_error
+    scratch = uba_new
+    parent_name:bytes = uat_text "parent" 6
+    child_name:bytes = uat_text "parent/child" 12
+    first:bytes = if i == 0 then parent_name else child_name end
+    second:bytes = if i == 0 then child_name else parent_name end
+    uat_require ((uba_add scratch first data 420 e) == 1) 61
+    checkpoint = bytes_len scratch
+    uat_require ((uba_add scratch second data 420 e) == 0 && e.code == 3017 && (bytes_len scratch) == checkpoint) 62
+  end
+  # Empty archive is a valid gzip-wrapped pair of USTAR EOF blocks.
+  e = uat_error
+  scratch = uba_new
+  gz_empty = bytes_new 64
+  empty_name:bytes = uat_text "empty" 5
+  empty_dest:bytes = ub_path root empty_name
+  uat_require ((uba_finish scratch gz_empty e) == 1) 63
+  uat_require ((uba_extract gz_empty empty_dest e) == 1 && e.code == 0) 64
+  # Saturated 100-byte name and maximal 155+1+100 USTAR split.
+  e = uat_error
+  scratch = uba_new
+  boundary = bytes_new 256
+  for i in 0..100
+    bytes_push_u8 boundary 99
+  end
+  uat_require ((uba_add scratch boundary data 420 e) == 1) 65
+  bytes_clear boundary
+  for i in 0..155
+    bytes_push_u8 boundary 100
+  end
+  bytes_push_u8 boundary 47
+  for i in 0..100
+    bytes_push_u8 boundary 101
+  end
+  uat_require ((uba_add scratch boundary data 420 e) == 1) 66
+  gz_boundary = bytes_new 128
+  uat_require ((uba_finish scratch gz_boundary e) == 1) 67
+  boundary_name:bytes = uat_text "boundary" 8
+  boundary_dest:bytes = ub_path root boundary_name
+  uat_require ((uba_extract gz_boundary boundary_dest e) == 1 && e.code == 0) 68
+  # Creation retains arbitrary modes; extraction fails closed before mkdir.
+  for i in 0..4
+    e = uat_error
+    scratch = uba_new
+    unsupported_mode = if i == 0 then 384 elif i == 1 then 511 elif i == 2 then 493 else 0 end
+    uat_require ((uba_add scratch name data unsupported_mode e) == 1) 69
+    uat_require ((uba_finish scratch gz_empty e) == 1) 70
+    uat_require ((uba_extract gz_empty rejected e) == 0 && e.code == 3033) 71
+    uat_require ((path_stat (bytes_ptr rejected) (bytes_len rejected)) == -1) 72
+  end
+  io_write 1 "archive: deterministic roundtrip and negative cases PASS\n" 57
+  exit 0
+end

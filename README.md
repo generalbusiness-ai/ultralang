@@ -98,5 +98,6 @@ Point any coding agent at this repo with one sentence:
 > **"Read `.agents/AGENTS.md` and run `ultra spec`."**
 
 - **For your AI agents:** [`.agents/AGENTS.md`](.agents/AGENTS.md) — complete technical manual, CLI/toolchain reference, module system, stdlib catalog, soundness boundaries, and release ledger.
+- **For an offline pure-Ultra bootstrap candidate:** [`tools/ultraboot/README.md`](tools/ultraboot/README.md) — pinned-seed macOS ARM64 proof, deterministic ten-target packages, and installed-only regeneration; no Python/Rust/C compiler at runtime.
 - **For benchmarks & honest gaps:** [`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md) — full audited Mac Studio `c84c86e` scorecard (and baseline [`docs/benchmarks/v083.md`](docs/benchmarks/v083.md)).
 - **For humans exploring interactively:** [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) — interactive Canvas demo & live WASM playground.

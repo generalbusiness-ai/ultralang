@@ -1,0 +1,158 @@
+use ./runtime
+
+struct UbSnapshot
+  paths:vec
+  contents:vec
+  inventory:bytes
+  digest:bytes
+  verification:i64
+end
+
+io ubi_ultra (p:bytes)
+  n = bytes_len p
+  if n < 6
+    return 0
+  end
+  return mem_cmp ((bytes_ptr p) + n - 6) 6 ".ultra" 6 == 0
+end
+
+io ubi_walk (root:bytes, relative:bytes, paths:vec, e:UbError, depth)
+  if depth > 32
+    return ub_fail e 5100 depth
+  end
+  full = ub_path root relative
+  if (path_stat (bytes_ptr full) (bytes_len full)) != -2
+    return ub_fail e 5101 depth
+  end
+  names = dir_list (bytes_ptr full) (bytes_len full)
+  if names == 0
+    return ub_fail e 5101 depth
+  end
+  for_lines p n in (bytes_ptr names) (bytes_len names)
+    if n <= 0 || (ptr_read_u8 p 0) == 46
+      continue
+    end
+    name = ub_text p n
+    rel = ub_path relative name
+    path = ub_path root rel
+    if (ub_absolute path e) == 0
+      return 0
+    end
+    st = path_stat (bytes_ptr path) (bytes_len path)
+    if st == -2
+      if (ubi_walk root rel paths e (depth + 1)) == 0
+        return 0
+      end
+    elif st >= 0
+      if (ubi_ultra rel) != 0
+        vec_push paths rel
+      end
+    else
+      return ub_fail e 5102 st
+    end
+  end
+  return 1
+end
+
+io ub_snapshot_build (root:bytes, e:UbError, verification)
+  s = alloc UbSnapshot
+  s.verification = verification
+  s.paths = vec_new 256
+  s.contents = vec_new 256
+  s.inventory = bytes_new 32768
+  s.digest = bytes_new 64
+  paths:vec = s.paths
+  if verification == 0
+    if (ubi_walk root (ub_text "lib" 3) paths e 0) == 0
+      return 0
+    end
+    if (ubi_walk root (ub_text "examples/ultrac" 15) paths e 0) == 0
+      return 0
+    end
+    vec_push paths (ub_text "bootstrap/seed.json" 19)
+  else
+    ubi_walk root (ub_text "examples/ultragzip" 18) paths e 0
+    ubi_walk root (ub_text "examples/ultratar" 17) paths e 0
+    ubi_walk root (ub_text "examples/ultragrep" 18) paths e 0
+    ubi_walk root (ub_text "examples/ultrawc" 16) paths e 0
+    ubi_walk root (ub_text "examples/redis" 14) paths e 0
+    ubi_walk root (ub_text "examples/chat_server" 20) paths e 0
+    if e.code != 0
+      return 0
+    end
+  end
+  # A canonical, global bytewise path order makes snapshots root-independent.
+  i = 1
+  while i < (vec_len paths)
+    key:bytes = vec_get paths i
+    j = i - 1
+    while j >= 0
+      prev:bytes = vec_get paths j
+      if (mem_cmp (bytes_ptr prev) (bytes_len prev) (bytes_ptr key) (bytes_len key)) <= 0
+        break
+      end
+      vec_set paths (j + 1) prev
+      j -= 1
+    end
+    vec_set paths (j + 1) key
+    i += 1
+  end
+  inventory = s.inventory
+  bytes_push inventory "{\"schema_version\":1,\"files\":[" 29
+  i = 0
+  while i < (vec_len paths)
+    rel:bytes = vec_get paths i
+    file = ub_path root rel
+    content = ub_read file e
+    if content == 0
+      return 0
+    end
+    vec_push s.contents content
+    if i != 0
+      bytes_push_u8 inventory 44
+    end
+    bytes_push inventory "{\"path\":" 8
+    ub_json_string inventory rel
+    bytes_push inventory ",\"size\":" 8
+    ub_number inventory (bytes_len content)
+    bytes_push inventory ",\"sha256\":" 10
+    ub_json_string inventory (ub_hash content)
+    bytes_push_u8 inventory 125
+    i += 1
+  end
+  bytes_push inventory "]}\n" 3
+  s.digest = ub_hash inventory
+  return s
+end
+
+io ub_snapshot (root:bytes, e:UbError)
+  return ub_snapshot_build root e 0
+end
+
+io ub_verification_inputs (root:bytes, e:UbError)
+  return ub_snapshot_build root e 1
+end
+
+io ub_snapshot_write (snapshot:UbSnapshot, root:bytes, e:UbError)
+  i = 0
+  while i < (vec_len snapshot.paths)
+    relative:bytes = vec_get snapshot.paths i
+    data:bytes = vec_get snapshot.contents i
+    if (ub_write_tree (ub_path root relative) data e) == 0
+      return 0
+    end
+    i += 1
+  end
+  return ub_snapshot_same root snapshot e
+end
+
+io ub_snapshot_same (root:bytes, snapshot:UbSnapshot, e:UbError)
+  current:UbSnapshot = ub_snapshot_build root e snapshot.verification
+  if current == 0
+    return 0
+  end
+  if (ub_eq current.inventory snapshot.inventory) == 0
+    return ub_fail e 5103 0
+  end
+  return 1
+end

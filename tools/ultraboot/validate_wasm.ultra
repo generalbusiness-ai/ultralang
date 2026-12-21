@@ -1,0 +1,791 @@
+# Bootstrap compiler-output WASM/WASI structural validation.
+# Port of scripts/bootstrap_targets.py Reader + parse_wasm, NOT instruction
+# decoding/type validation, executable equivalence, or a general WASM validator.
+use ./base
+use std/utf8
+
+struct UbwReader
+  data:i64
+  pos:i64
+  finish:i64
+  err:i64
+end
+
+struct UbwModule
+  types:i64
+  functions:i64
+  defined:i64
+  imports:i64
+  tables:i64
+  memories:i64
+  globals:i64
+  codes:i64
+  segments:i64
+  data_count:i64
+  exports:i64
+  memory_export:i64
+  start_export:i64
+  fd_write:i64
+  proc_exit:i64
+end
+
+io ubw_reader (b:bytes, start, finish, e:UbError)
+  r = alloc UbwReader
+  r.data = b
+  r.pos = start
+  r.finish = finish
+  r.err = e
+  if start < 0 || finish < start || finish > (bytes_len b)
+    ub_fail e 2001 start
+  end
+  return r
+end
+
+io ubw_ok (r:UbwReader)
+  e:UbError = r.err
+  return e.code == 0
+end
+
+io ubw_need (r:UbwReader, condition, code)
+  if condition == 0
+    e:UbError = r.err
+    return ub_fail e code r.pos
+  end
+  return ubw_ok r
+end
+
+# Every cursor increment is preceded by a subtraction-based region bound.
+# Failed readers stay failed; helpers never return unchecked indices to callers.
+io ubw_take (r:UbwReader, size)
+  if (ubw_ok r) == 0
+    return 0
+  end
+  if size < 0 || size > r.finish - r.pos
+    ubw_need r 0 2001
+    return 0
+  end
+  start = r.pos
+  r.pos += size
+  return start
+end
+
+io ubw_byte (r:UbwReader)
+  at = ubw_take r 1
+  if (ubw_ok r) == 0
+    return 0
+  end
+  b:bytes = r.data
+  return b[at]
+end
+
+io ubw_uleb (r:UbwReader)
+  value = 0
+  for i in 0..5
+    ch = ubw_byte r
+    if (ubw_ok r) == 0
+      return 0
+    end
+    if i == 4 && (ch & 240) != 0
+      ubw_need r 0 2002
+      return 0
+    end
+    value |= (ch & 127) << (i * 7)
+    if ch < 128
+      return value
+    end
+  end
+  ubw_need r 0 2002
+  return 0
+end
+
+# const_expr discards the numeric value. Check its exact signed range without
+# constructing 1<<70 or overflowing the host's signed i64 at the tenth byte.
+io ubw_sleb (r:UbwReader, bits)
+  limit = (bits + 6) / 7
+  for i in 0..limit
+    ch = ubw_byte r
+    if (ubw_ok r) == 0
+      return 0
+    end
+    if ch < 128
+      if i == limit - 1
+        payload = ch & 127
+        if bits == 32
+          ubw_need r (payload <= 7 || payload >= 120) 2003
+        else
+          ubw_need r (payload == 0 || payload == 127) 2003
+        end
+      end
+      return ubw_ok r
+    end
+  end
+  return ubw_need r 0 2003
+end
+
+io ubw_count (r:UbwReader, stride)
+  count = ubw_uleb r
+  if (ubw_need r (count <= (r.finish - r.pos) / stride) 2004) == 0
+    return 0
+  end
+  return count
+end
+
+io ubw_name (r:UbwReader)
+  size = ubw_uleb r
+  at = ubw_take r size
+  name = bytes_new 0
+  if (ubw_ok r) == 0
+    return name
+  end
+  b:bytes = r.data
+  for i in 0..size
+    bytes_push_u8 name b[at + i]
+  end
+  ubw_need r (utf8_is_valid name) 2005
+  return name
+end
+
+io ubw_text (b:bytes, text, size)
+  if (bytes_len b) != size
+    return 0
+  end
+  return mem_eq (bytes_ptr b) text size
+end
+
+io ubw_value_type (r:UbwReader)
+  v = ubw_byte r
+  ubw_need r (v == 127 || v == 126 || v == 125 || v == 124 || v == 123 || v == 112 || v == 111) 2010
+  return v
+end
+
+io ubw_ref_type (r:UbwReader)
+  v = ubw_byte r
+  return ubw_need r (v == 112 || v == 111) 2011
+end
+
+io ubw_limits (r:UbwReader, memory)
+  flags = ubw_uleb r
+  if (ubw_need r (flags == 0 || flags == 1) 2012) == 0
+    return 0
+  end
+  minimum = ubw_uleb r
+  maximum = minimum
+  if flags != 0
+    maximum = ubw_uleb r
+  end
+  ubw_need r (minimum <= maximum && (memory == 0 || maximum <= 65536)) 2013
+  return ubw_ok r
+end
+
+io ubw_const_expr (r:UbwReader, m:UbwModule)
+  functions:vec = m.functions
+  opcode = ubw_byte r
+  if opcode == 65
+    ubw_sleb r 32
+  elif opcode == 66
+    ubw_sleb r 64
+  elif opcode == 67
+    ubw_take r 4
+  elif opcode == 68
+    ubw_take r 8
+  elif opcode == 35
+    index = ubw_uleb r
+    ubw_need r (index < m.globals) 2014
+  elif opcode == 208
+    ubw_ref_type r
+  elif opcode == 210
+    index = ubw_uleb r
+    ubw_need r (index < (vec_len functions)) 2015
+  else
+    ubw_need r 0 2016
+  end
+  terminator = ubw_byte r
+  return ubw_need r (terminator == 11) 2017
+end
+
+# Store only the signature distinctions needed by start and WASI ABI checks;
+# every parameter/result byte is nevertheless read and validated.
+# Shape: 1 = ()->(), 2 = (i32,i32,i32,i32)->i32, 3 = (i32)->().
+io ubw_types (r:UbwReader, m:UbwModule)
+  types:vec = m.types
+  count = ubw_count r 3
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    marker = ubw_byte r
+    if (ubw_need r (marker == 96) 2020) == 0
+      return 0
+    end
+    params = ubw_count r 1
+    all_i32 = 1
+    for j in 0..params
+      if (ubw_value_type r) != 127
+        all_i32 = 0
+      end
+    end
+    results = ubw_count r 1
+    result_i32 = 1
+    for j in 0..results
+      if (ubw_value_type r) != 127
+        result_i32 = 0
+      end
+    end
+    shape = 0
+    if params == 0 && results == 0
+      shape = 1
+    elif params == 4 && results == 1 && all_i32 != 0 && result_i32 != 0
+      shape = 2
+    elif params == 1 && results == 0 && all_i32 != 0
+      shape = 3
+    end
+    vec_push types shape
+  end
+  return ubw_ok r
+end
+
+io ubw_type_id (r:UbwReader, m:UbwModule)
+  types:vec = m.types
+  id = ubw_uleb r
+  if (ubw_need r (id < (vec_len types)) 2021) == 0
+    return -1
+  end
+  return id
+end
+
+io ubw_imports (r:UbwReader, m:UbwModule)
+  types:vec = m.types
+  functions:vec = m.functions
+  count = ubw_count r 4
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    module:bytes = ubw_name r
+    name:bytes = ubw_name r
+    kind = ubw_byte r
+    if (ubw_need r (kind < 4) 2022) == 0
+      return 0
+    end
+    if kind == 0
+      id = ubw_type_id r m
+      if (ubw_ok r) == 0
+        return 0
+      end
+      vec_push functions id
+      shape = vec_get types id
+      if (ubw_text name "fd_write" 8) != 0
+        ubw_need r (shape == 2) 2023
+        m.fd_write = 1
+      elif (ubw_text name "proc_exit" 9) != 0
+        ubw_need r (shape == 3) 2024
+        m.proc_exit = 1
+      end
+    elif kind == 1
+      ubw_ref_type r
+      ubw_limits r 0
+      m.tables += 1
+    elif kind == 2
+      ubw_limits r 1
+      m.memories += 1
+    else
+      ubw_value_type r
+      mutability = ubw_byte r
+      ubw_need r (mutability <= 1) 2025
+      m.globals += 1
+    end
+    # Match the reference ABI: no non-function imports, module exactly WASI;
+    # other function names are allowed, but do not satisfy required imports.
+    ubw_need r (kind == 0 && (ubw_text module "wasi_snapshot_preview1" 22)) 2026
+    m.imports += 1
+  end
+  return ubw_ok r
+end
+
+io ubw_functions (r:UbwReader, m:UbwModule)
+  functions:vec = m.functions
+  count = ubw_count r 1
+  for i in 0..count
+    id = ubw_type_id r m
+    if (ubw_ok r) == 0
+      return 0
+    end
+    vec_push functions id
+  end
+  m.defined = count
+  return ubw_ok r
+end
+
+io ubw_tables (r:UbwReader, m:UbwModule)
+  count = ubw_count r 2
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    ubw_ref_type r
+    ubw_limits r 0
+    m.tables += 1
+  end
+  return ubw_ok r
+end
+
+io ubw_memories (r:UbwReader, m:UbwModule)
+  count = ubw_count r 2
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    ubw_limits r 1
+    m.memories += 1
+  end
+  return ubw_ok r
+end
+
+io ubw_globals (r:UbwReader, m:UbwModule)
+  count = ubw_count r 4
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    ubw_value_type r
+    mutability = ubw_byte r
+    ubw_need r (mutability <= 1) 2025
+    ubw_const_expr r m
+    m.globals += 1
+  end
+  return ubw_ok r
+end
+
+io ubw_function_shape (r:UbwReader, m:UbwModule, index)
+  functions:vec = m.functions
+  types:vec = m.types
+  if (ubw_need r (index >= 0 && index < (vec_len functions)) 2030) == 0
+    return 0
+  end
+  return vec_get types (vec_get functions index)
+end
+
+io ubw_exports (r:UbwReader, m:UbwModule)
+  functions:vec = m.functions
+  exports:map = m.exports
+  count = ubw_count r 3
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    name:bytes = ubw_name r
+    kind = ubw_byte r
+    index = ubw_uleb r
+    if (ubw_need r ((map_has exports (bytes_ptr name) (bytes_len name)) == 0 && kind < 4) 2031) == 0
+      return 0
+    end
+    total = 0
+    if kind == 0
+      total = vec_len functions
+    elif kind == 1
+      total = m.tables
+    elif kind == 2
+      total = m.memories
+    else
+      total = m.globals
+    end
+    if (ubw_need r (index < total) 2032) == 0
+      return 0
+    end
+    map_set_i64 exports (bytes_ptr name) (bytes_len name) 1
+    if (ubw_text name "memory" 6) != 0
+      m.memory_export = kind == 2 && index == 0
+    elif (ubw_text name "_start" 6) != 0
+      if kind == 0
+        m.start_export = ubw_function_shape r m index
+      end
+    end
+  end
+  return ubw_ok r
+end
+
+io ubw_elements (r:UbwReader, m:UbwModule)
+  functions:vec = m.functions
+  count = ubw_count r 1
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    flags = ubw_uleb r
+    if (ubw_need r (flags <= 7) 2040) == 0
+      return 0
+    end
+    if flags == 0 || flags == 2 || flags == 4 || flags == 6
+      table = 0
+      if flags == 2 || flags == 6
+        table = ubw_uleb r
+      end
+      ubw_need r (table < m.tables) 2041
+      ubw_const_expr r m
+    end
+    if flags == 1 || flags == 2 || flags == 3
+      kind = ubw_byte r
+      ubw_need r (kind == 0) 2042
+    elif flags == 5 || flags == 6 || flags == 7
+      ubw_ref_type r
+    end
+    entries = ubw_count r 1
+    for j in 0..entries
+      if (ubw_ok r) == 0
+        return 0
+      end
+      if flags < 4
+        index = ubw_uleb r
+        ubw_need r (index < (vec_len functions)) 2043
+      else
+        ubw_const_expr r m
+      end
+    end
+  end
+  return ubw_ok r
+end
+
+io ubw_code (r:UbwReader, m:UbwModule)
+  count = ubw_count r 2
+  m.codes = count
+  if (ubw_need r (count == m.defined) 2050) == 0
+    return 0
+  end
+  b:bytes = r.data
+  e:UbError = r.err
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    size = ubw_uleb r
+    at = ubw_take r size
+    if (ubw_ok r) == 0
+      return 0
+    end
+    body:UbwReader = ubw_reader b at (at + size) e
+    groups = ubw_count body 2
+    for j in 0..groups
+      if (ubw_ok body) == 0
+        return 0
+      end
+      ubw_uleb body
+      ubw_value_type body
+    end
+    if (ubw_need body (body.pos < body.finish) 2051) == 0
+      return 0
+    end
+    # The instruction stream is intentionally opaque, as in parse_wasm.
+    ubw_need body (b[body.finish - 1] == 11) 2052
+  end
+  return ubw_ok r
+end
+
+io ubw_data (r:UbwReader, m:UbwModule)
+  count = ubw_count r 2
+  m.segments = count
+  for i in 0..count
+    if (ubw_ok r) == 0
+      return 0
+    end
+    flags = ubw_uleb r
+    if (ubw_need r (flags <= 2) 2060) == 0
+      return 0
+    end
+    if flags != 1
+      memory = 0
+      if flags == 2
+        memory = ubw_uleb r
+      end
+      ubw_need r (memory < m.memories) 2061
+      ubw_const_expr r m
+    end
+    size = ubw_uleb r
+    ubw_take r size
+  end
+  return ubw_ok r
+end
+
+io ubw_section (r:UbwReader, m:UbwModule, id)
+  if id == 1
+    return ubw_types r m
+  elif id == 2
+    return ubw_imports r m
+  elif id == 3
+    return ubw_functions r m
+  elif id == 4
+    return ubw_tables r m
+  elif id == 5
+    return ubw_memories r m
+  elif id == 6
+    return ubw_globals r m
+  elif id == 7
+    return ubw_exports r m
+  elif id == 8
+    index = ubw_uleb r
+    shape = ubw_function_shape r m index
+    return ubw_need r (shape == 1) 2033
+  elif id == 9
+    return ubw_elements r m
+  elif id == 10
+    return ubw_code r m
+  elif id == 11
+    return ubw_data r m
+  elif id == 12
+    m.data_count = ubw_uleb r
+  end
+  return ubw_ok r
+end
+
+# wasi=0: no declared imports. wasi=1: actual WASI function imports, including
+# fd_write/proc_exit with exact signatures and an exported ()->() _start.
+# First-error code/absolute byte offset is retained in the caller's UbError.
+io ub_validate_wasm (b:bytes, wasi, e:UbError)
+  if e.code != 0
+    return 0
+  end
+  n = bytes_len b
+  if n < 8
+    return ub_fail e 2000 0
+  end
+  if b[0] != 0 || b[1] != 97 || b[2] != 115 || b[3] != 109 || b[4] != 1 || b[5] != 0 || b[6] != 0 || b[7] != 0
+    return ub_fail e 2000 0
+  end
+  r:UbwReader = ubw_reader b 8 n e
+  m = alloc UbwModule
+  m.types = vec_new 8
+  m.functions = vec_new 8
+  m.defined = 0
+  m.imports = 0
+  m.tables = 0
+  m.memories = 0
+  m.globals = 0
+  m.codes = 0
+  m.segments = 0
+  m.data_count = -1
+  m.exports = map_new
+  m.memory_export = 0
+  m.start_export = 0
+  m.fd_write = 0
+  m.proc_exit = 0
+  previous = 0
+  seen = 0
+  while r.pos < r.finish
+    id = ubw_byte r
+    size = ubw_uleb r
+    at = ubw_take r size
+    if e.code != 0
+      return 0
+    end
+    if id > 12
+      return ub_fail e 2070 at
+    end
+    section:UbwReader = ubw_reader b at (at + size) e
+    if id == 0
+      ubw_name section
+      section.pos = section.finish
+    else
+      order = id * 2
+      if id == 12
+        order = 19
+      end
+      if (seen & (1 << id)) != 0 || order <= previous
+        return ub_fail e 2071 at
+      end
+      seen |= 1 << id
+      previous = order
+      ubw_section section m id
+      ubw_need section (section.pos == section.finish) 2072
+    end
+    if e.code != 0
+      return 0
+    end
+  end
+  types:vec = m.types
+  if (vec_len types) == 0 || m.defined == 0 || m.codes != m.defined || m.memories != 1 || m.memory_export == 0
+    return ub_fail e 2080 n
+  end
+  if m.data_count != -1 && m.data_count != m.segments
+    return ub_fail e 2081 n
+  end
+  if wasi == 0
+    if m.imports != 0
+      return ub_fail e 2082 n
+    end
+  elif wasi == 1
+    if m.imports == 0 || m.fd_write == 0 || m.proc_exit == 0 || m.start_export != 1
+      return ub_fail e 2083 n
+    end
+  else
+    return ub_fail e 2084 n
+  end
+  return 1
+end
+
+# Release-only compiler ABI, separate from the reference-compatible parser.
+# The emitter __nw_emit_wasi_imports in lib/compiler/wasm.ultra declares exactly
+# these 19 names. IDs here are allowlist membership bits, NOT import indices.
+io ubw_wasi_import_id (name:bytes)
+  if (ubw_text name "args_sizes_get" 14); return 0; end
+  if (ubw_text name "args_get" 8); return 1; end
+  if (ubw_text name "environ_sizes_get" 17); return 2; end
+  if (ubw_text name "environ_get" 11); return 3; end
+  if (ubw_text name "fd_write" 8); return 4; end
+  if (ubw_text name "fd_read" 7); return 5; end
+  if (ubw_text name "fd_close" 8); return 6; end
+  if (ubw_text name "fd_filestat_get" 15); return 7; end
+  if (ubw_text name "fd_readdir" 10); return 8; end
+  if (ubw_text name "fd_prestat_get" 14); return 9; end
+  if (ubw_text name "fd_prestat_dir_name" 19); return 10; end
+  if (ubw_text name "path_open" 9); return 11; end
+  if (ubw_text name "path_filestat_get" 17); return 12; end
+  if (ubw_text name "path_unlink_file" 16); return 13; end
+  if (ubw_text name "path_remove_directory" 21); return 14; end
+  if (ubw_text name "path_create_directory" 21); return 15; end
+  if (ubw_text name "path_rename" 11); return 16; end
+  if (ubw_text name "clock_time_get" 14); return 17; end
+  if (ubw_text name "proc_exit" 9); return 18; end
+  return -1
+end
+
+# A canonical signature is parameter value-type bytes, a zero separator, then
+# result value-type bytes. Zero is not a valid value type, so both arities are
+# retained unambiguously, regardless of the source's ULEB spelling.
+io ubw_wasi_expected_signature (params, size, result_i32)
+  sig = bytes_new (size + 2)
+  for i in 0..size
+    value_type = 127
+    if (ptr_read_u8 params i) == 76
+      value_type = 126
+    end
+    bytes_push_u8 sig value_type
+  end
+  bytes_push_u8 sig 0
+  if result_i32 != 0
+    bytes_push_u8 sig 127
+  end
+  return sig
+end
+
+io ubw_wasi_expected (id)
+  if id == 0 || id == 1 || id == 2 || id == 3 || id == 7 || id == 9
+    return ubw_wasi_expected_signature "ii" 2 1
+  elif id == 4 || id == 5
+    return ubw_wasi_expected_signature "iiii" 4 1
+  elif id == 6
+    return ubw_wasi_expected_signature "i" 1 1
+  elif id == 8
+    return ubw_wasi_expected_signature "iiiLi" 5 1
+  elif id == 10 || id == 13 || id == 14 || id == 15
+    return ubw_wasi_expected_signature "iii" 3 1
+  elif id == 11
+    return ubw_wasi_expected_signature "iiiiiLLii" 9 1
+  elif id == 12
+    return ubw_wasi_expected_signature "iiiii" 5 1
+  elif id == 16
+    return ubw_wasi_expected_signature "iiiiii" 6 1
+  elif id == 17
+    return ubw_wasi_expected_signature "iLi" 3 1
+  end
+  return ubw_wasi_expected_signature "i" 1 0
+end
+
+io ubw_wasi_type_signatures (r:UbwReader, signatures:vec)
+  count = ubw_count r 3
+  for i in 0..count
+    marker = ubw_byte r
+    if (ubw_need r (marker == 96) 2020) == 0
+      return 0
+    end
+    sig = bytes_new 0
+    params = ubw_count r 1
+    for j in 0..params
+      value = ubw_value_type r
+      if (ubw_ok r) == 0
+        return 0
+      end
+      bytes_push_u8 sig value
+    end
+    bytes_push_u8 sig 0
+    results = ubw_count r 1
+    for j in 0..results
+      value = ubw_value_type r
+      if (ubw_ok r) == 0
+        return 0
+      end
+      bytes_push_u8 sig value
+    end
+    vec_push signatures sig
+  end
+  return ubw_need r (r.pos == r.finish) 2072
+end
+
+io ubw_wasi_compiler_imports (r:UbwReader, signatures:vec)
+  count = ubw_count r 4
+  if (ubw_need r (count == 19) 2090) == 0
+    return 0
+  end
+  seen = 0
+  for i in 0..count
+    module:bytes = ubw_name r
+    name:bytes = ubw_name r
+    kind = ubw_byte r
+    if (ubw_need r (kind == 0 && (ubw_text module "wasi_snapshot_preview1" 22)) 2091) == 0
+      return 0
+    end
+    type_id = ubw_uleb r
+    if (ubw_need r (type_id < (vec_len signatures)) 2021) == 0
+      return 0
+    end
+    id = ubw_wasi_import_id name
+    if (ubw_need r (id >= 0) 2092) == 0
+      return 0
+    end
+    bit = 1 << id
+    if (ubw_need r ((seen & bit) == 0) 2093) == 0
+      return 0
+    end
+    actual:bytes = vec_get signatures type_id
+    expected:bytes = ubw_wasi_expected id
+    if (ubw_need r (ub_eq actual expected) 2094) == 0
+      return 0
+    end
+    seen |= bit
+  end
+  ubw_need r (seen == 524287) 2095
+  return ubw_need r (r.pos == r.finish) 2072
+end
+
+# Strict, self-contained compiler-output gate: generic structural validation
+# plus exactly 19 unique emitted WASI names and all exact parameter/result types.
+# Import order/type-index numbering need not match the emitter. No instruction
+# validity or executable-equivalence guarantee is added by this ABI check.
+io ub_validate_wasi_compiler_abi (b:bytes, e:UbError)
+  if (ub_validate_wasm b 1 e) == 0
+    return 0
+  end
+  r:UbwReader = ubw_reader b 8 (bytes_len b) e
+  signatures = vec_new 16
+  checked = 0
+  while r.pos < r.finish
+    id = ubw_byte r
+    size = ubw_uleb r
+    at = ubw_take r size
+    if e.code != 0
+      return 0
+    end
+    section:UbwReader = ubw_reader b at (at + size) e
+    if id == 1
+      ubw_wasi_type_signatures section signatures
+    elif id == 2
+      ubw_wasi_compiler_imports section signatures
+      checked = 1
+    end
+    if e.code != 0
+      return 0
+    end
+  end
+  if checked == 0
+    return ub_fail e 2095 (bytes_len b)
+  end
+  return 1
+end

@@ -1,0 +1,799 @@
+# Deterministic, bounded USTAR/gzip bundles. All runtime work is pure Ultra.
+# Limits: 128 MiB compressed/uncompressed, 100000 entries, 256-byte paths.
+# Extraction requires a NEW destination below a trusted, private parent.
+# No concurrent filesystem writer may mutate that tree (no openat/O_NOFOLLOW API).
+# S0 cannot arbitrary-chmod: builder stores 0..0777, extraction fails closed unless
+# header mode matches native file_write magic policy (0755 executable/0644 other,
+# dirs0755). Caller must set umask022; arbitrary mode restoration is NOT promised.
+use ./base
+use encoding/zlib
+
+io uba_limit ()
+  return 134217728
+
+io uba_entry_limit ()
+  return 100000
+
+struct UbaBits
+  inp: i64
+  inl: i64
+  pos: i64
+  bits: i64
+  count: i64
+  err: i64
+end
+
+const UBA_LBASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
+const UBA_LEX = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
+const UBA_DBASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
+const UBA_DEX = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
+const UBA_ORDER = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+
+io uba_bits (d:UbaBits, n)
+  while d.count < n
+    if d.pos >= d.inl
+      d.err = 1
+      return 0
+    end
+    d.bits = d.bits | ((ptr_read_u8 d.inp d.pos) << d.count)
+    d.pos = d.pos + 1
+    d.count = d.count + 8
+  end
+  v = d.bits & ((1 << n) - 1)
+  d.bits = d.bits >> n
+  d.count = d.count - n
+  return v
+
+# Canonical count/symbol representation; never index using an unchecked code.
+io uba_tree (lens:i64[], n, counts:i64[], symbols:i64[], single)
+  for i in 0..16
+    counts[i] = 0
+  end
+  total = 0
+  maximum = 0
+  for i in 0..n
+    l = lens[i]
+    if l < 0 || l > 15
+      return 0
+    end
+    if l != 0
+      counts[l] = counts[l] + 1
+      total += 1
+      maximum = max maximum l
+    end
+  end
+  if total == 0
+    return single
+  end
+  left = 1
+  for i in 1..16
+    left = (left << 1) - counts[i]
+    if left < 0
+      return 0
+    end
+  end
+  if left > 0 && (single == 0 || total != 1 || maximum != 1)
+    return 0
+  end
+  offsets = array i64 16
+  offsets[1] = 0
+  for i in 1..15
+    offsets[i + 1] = offsets[i] + counts[i]
+  end
+  for i in 0..n
+    l = lens[i]
+    if l != 0
+      symbols[offsets[l]] = i
+      offsets[l] = offsets[l] + 1
+    end
+  end
+  return 1
+
+io uba_symbol (d:UbaBits, counts:i64[], symbols:i64[])
+  code = 0
+  first = 0
+  index = 0
+  for l in 1..16
+    code = (code << 1) | (uba_bits d 1)
+    if d.err != 0
+      return -1
+    end
+    c = counts[l]
+    if code >= first && code - first < c
+      return symbols[index + code - first]
+    end
+    index += c
+    first = (first + c) << 1
+  end
+  d.err = 1
+  return -1
+
+# RFC1951 stored/fixed/dynamic decoder. Bound is checked BEFORE every append.
+io uba_inflate (d:UbaBits, out:bytes, limit)
+  lens = array i64 320
+  lc = array i64 16
+  ls = array i64 288
+  dc = array i64 16
+  ds = array i64 32
+  cc = array i64 16
+  cs = array i64 19
+  final = 0
+  while final == 0
+    final = uba_bits d 1
+    kind = uba_bits d 2
+    if d.err != 0
+      return 0
+    end
+    if kind == 0
+      d.bits = 0
+      d.count = 0
+      if (ub_span d.inl d.pos 4) == 0
+        return 0
+      end
+      n = (ptr_read_u8 d.inp d.pos) | ((ptr_read_u8 d.inp (d.pos + 1)) << 8)
+      inv = (ptr_read_u8 d.inp (d.pos + 2)) | ((ptr_read_u8 d.inp (d.pos + 3)) << 8)
+      d.pos = d.pos + 4
+      if (n ^ inv) != 65535 || (ub_span d.inl d.pos n) == 0 || n > limit - (bytes_len out)
+        return 0
+      end
+      bytes_push out (d.inp + d.pos) n
+      d.pos = d.pos + n
+      continue
+    elif kind == 1
+      for i in 0..288
+        lens[i] = if i < 144 then 8 elif i < 256 then 9 elif i < 280 then 7 else 8 end
+      end
+      if (uba_tree lens 288 lc ls 0) == 0
+        return 0
+      end
+      for i in 0..32
+        lens[i] = 5
+      end
+      if (uba_tree lens 32 dc ds 0) == 0
+        return 0
+      end
+    elif kind == 2
+      nl = (uba_bits d 5) + 257
+      nd = (uba_bits d 5) + 1
+      nc = (uba_bits d 4) + 4
+      if d.err != 0 || nl > 286
+        return 0
+      end
+      for i in 0..19
+        lens[i] = 0
+      end
+      for i in 0..nc
+        lens[const_get UBA_ORDER i] = uba_bits d 3
+      end
+      if d.err != 0 || (uba_tree lens 19 cc cs 0) == 0
+        return 0
+      end
+      total = nl + nd
+      i = 0
+      while i < total
+        sym = uba_symbol d cc cs
+        if sym < 0
+          return 0
+        end
+        if sym < 16
+          lens[i] = sym
+          i += 1
+        else
+          value = 0
+          repeat = 0
+          if sym == 16
+            if i == 0
+              return 0
+            end
+            value = lens[i - 1]
+            repeat = (uba_bits d 2) + 3
+          elif sym == 17
+            repeat = (uba_bits d 3) + 3
+          elif sym == 18
+            repeat = (uba_bits d 7) + 11
+          else
+            return 0
+          end
+          if d.err != 0 || repeat > total - i
+            return 0
+          end
+          for j in 0..repeat
+            lens[i] = value
+            i += 1
+          end
+        end
+      end
+      if lens[256] == 0 || (uba_tree lens nl lc ls 1) == 0
+        return 0
+      end
+      for i in 0..nd
+        lens[i] = lens[nl + i]
+      end
+      if (uba_tree lens nd dc ds 1) == 0
+        return 0
+      end
+    else
+      return 0
+    end
+    while 1
+      sym = uba_symbol d lc ls
+      if sym < 0
+        return 0
+      elif sym < 256
+        if (bytes_len out) >= limit
+          return 0
+        end
+        bytes_push_u8 out sym
+      elif sym == 256
+        break
+      elif sym <= 285
+        li = sym - 257
+        n = (const_get UBA_LBASE li) + (uba_bits d (const_get UBA_LEX li))
+        dist = uba_symbol d dc ds
+        if dist < 0 || dist >= 30
+          return 0
+        end
+        distance = (const_get UBA_DBASE dist) + (uba_bits d (const_get UBA_DEX dist))
+        have = bytes_len out
+        if d.err != 0 || distance > have || n > limit - have
+          return 0
+        end
+        # bytes_push can reallocate: acquire the pointer anew for every byte.
+        for j in 0..n
+          v = ptr_read_u8 (bytes_ptr out) ((bytes_len out) - distance)
+          bytes_push_u8 out v
+        end
+      else
+        return 0
+      end
+    end
+  end
+  return 1
+
+# Single-member gzip, optional standard header fields, exact EOF and CRC/ISIZE.
+io uba_gunzip (gzip:bytes, raw:bytes, e:UbError)
+  n = bytes_len gzip
+  if n < 18 || n > (uba_limit)
+    ub_fail e 3001 0
+    return 0
+  end
+  p = bytes_ptr gzip
+  flags = ptr_read_u8 p 3
+  if (ptr_read_u8 p 0) != 31 || (ptr_read_u8 p 1) != 139 || (ptr_read_u8 p 2) != 8 || (flags & 224) != 0
+    ub_fail e 3002 0
+    return 0
+  end
+  q = 10
+  if (flags & 4) != 0
+    if (ub_span n q 2) == 0
+      ub_fail e 3003 q
+      return 0
+    end
+    extra = ub_u16 gzip q
+    q += 2
+    if (ub_span n q extra) == 0
+      ub_fail e 3003 q
+      return 0
+    end
+    q += extra
+  end
+  for bit in 3..5
+    if (flags & (1 << bit)) != 0
+      while q < n && (ptr_read_u8 p q) != 0
+        q += 1
+      end
+      if q == n
+        ub_fail e 3003 q
+        return 0
+      end
+      q += 1
+    end
+  end
+  if (flags & 2) != 0
+    if (ub_span n q 2) == 0
+      ub_fail e 3003 q
+      return 0
+    end
+    if ((crc32_ieee p q) & 65535) != (ub_u16 gzip q)
+      ub_fail e 3004 q
+      return 0
+    end
+    q += 2
+  end
+  if q > n - 8
+    ub_fail e 3003 q
+    return 0
+  end
+  d = alloc UbaBits
+  d.inp = p
+  d.inl = n - 8
+  d.pos = q
+  d.bits = 0
+  d.count = 0
+  d.err = 0
+  expected = ub_u32 gzip (n - 4)
+  if expected > (uba_limit) || (uba_inflate d raw expected) == 0 || d.pos != n - 8
+    ub_fail e 3005 d.pos
+    return 0
+  end
+  if (bytes_len raw) != expected || (crc32_ieee (bytes_ptr raw) (bytes_len raw)) != (ub_u32 gzip (n - 8))
+    ub_fail e 3006 (n - 8)
+    return 0
+  end
+  return 1
+
+io uba_new () -> bytes
+  return bytes_new 4096
+
+io uba_zero (b:bytes, n)
+  for i in 0..n
+    bytes_push_u8 b 0
+  end
+  return 0
+
+# Safe portable path subset avoids Windows drive/ADS, separator and alias tricks.
+# Components are ASCII [A-Za-z0-9_.-], cannot end in '.', or be DOS devices.
+io uba_safe_path (path:bytes)
+  n = bytes_len path
+  if n == 0 || n > 256
+    return 0
+  end
+  p = bytes_ptr path
+  start = 0
+  lower = bytes_new n
+  for i in 0..(n + 1)
+    c = if i == n then 47 else ptr_read_u8 p i end
+    if c == 47
+      l = i - start
+      if l == 0 || (ptr_read_u8 p (i - 1)) == 46
+        return 0
+      end
+      # Reject DOS device basenames, including names with extensions.
+      lp = bytes_ptr lower
+      dot = start
+      while dot < i && (ptr_read_u8 lp dot) != 46
+        dot += 1
+      end
+      dl = dot - start
+      if dl == 3
+        if (mem_eq (lp + start) "con" 3) != 0 || (mem_eq (lp + start) "prn" 3) != 0 || (mem_eq (lp + start) "aux" 3) != 0 || (mem_eq (lp + start) "nul" 3) != 0
+          return 0
+        end
+      elif dl == 4
+        last = ptr_read_u8 lp (start + 3)
+        if last >= 49 && last <= 57 && ((mem_eq (lp + start) "com" 3) != 0 || (mem_eq (lp + start) "lpt" 3) != 0)
+          return 0
+        end
+      end
+      start = i + 1
+    elif !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46)
+      return 0
+    end
+    bytes_push_u8 lower (if c >= 65 && c <= 90 then c + 32 else c end)
+  end
+  return 1
+
+io uba_lower (path:bytes) -> bytes
+  out = bytes_new (bytes_len path)
+  for i in 0..(bytes_len path)
+    c = ptr_read_u8 (bytes_ptr path) i
+    bytes_push_u8 out (if c >= 65 && c <= 90 then c + 32 else c end)
+  end
+  return out
+
+io uba_octal_put (h:bytes, off, len, value)
+  p = bytes_ptr h
+  for i in 0..(len - 1)
+    ptr_write_u8 p (off + i) 48
+  end
+  i = len - 2
+  v = value
+  while v > 0 && i >= 0
+    ptr_write_u8 p (off + i) (48 + (v & 7))
+    v = v >> 3
+    i -= 1
+  end
+  return 0
+
+io uba_octal (raw:bytes, off, len, e:UbError)
+  p = bytes_ptr raw
+  value = 0
+  digits = 0
+  ended = 0
+  for i in off..(off + len)
+    c = ptr_read_u8 p i
+    if c == 0 || c == 32
+      if digits != 0 || c == 0
+        ended = 1
+      end
+    elif c >= 48 && c <= 55 && ended == 0
+      if value > (9223372036854775807 - (c - 48)) / 8
+        ub_fail e 3010 i
+        return 0
+      end
+      value = value * 8 + c - 48
+      digits += 1
+    else
+      ub_fail e 3010 i
+      return 0
+    end
+  end
+  if digits == 0
+    ub_fail e 3010 off
+  end
+  return value
+
+io uba_field (raw:bytes, off, len) -> bytes
+  out = bytes_new len
+  p = bytes_ptr raw
+  i = 0
+  while i < len && (ptr_read_u8 p (off + i)) != 0
+    bytes_push_u8 out (ptr_read_u8 p (off + i))
+    i += 1
+  end
+  return out
+
+io uba_header_path (raw:bytes, off) -> bytes
+  prefix:bytes = uba_field raw (off + 345) 155
+  name:bytes = uba_field raw off 100
+  if (bytes_len prefix) == 0
+    return name
+  end
+  bytes_push_u8 prefix 47
+  ub_append prefix name
+  return prefix
+
+# Input builder is a raw, unfinished tar. Caller adds immutable byte snapshots.
+# A terminal slash denotes a directory and requires empty data.
+io uba_add (archive:bytes, path:bytes, data:bytes, mode, e:UbError)
+  if e.code != 0
+    return 0
+  end
+  plen = bytes_len path
+  dir = 0
+  clean = bytes_new plen
+  if plen > 0 && (ptr_read_u8 (bytes_ptr path) (plen - 1)) == 47
+    dir = 1
+    plen -= 1
+  end
+  bytes_push clean (bytes_ptr path) plen
+  size = bytes_len data
+  if (uba_safe_path clean) == 0 || mode < 0 || mode > 511 || (dir != 0 && size != 0)
+    ub_fail e 3011 (bytes_len archive)
+    return 0
+  end
+  pad = (512 - (size % 512)) % 512
+  have = bytes_len archive
+  if size > (uba_limit) - 1536 || have > (uba_limit) - 1536 - size - pad || have % 512 != 0
+    ub_fail e 3012 have
+    return 0
+  end
+  # Defensive builder validation also catches duplicate/case-alias paths.
+  offsets = vec_new 64
+  if (uba_parse archive offsets e 0) == 0
+    return 0
+  end
+  key:bytes = uba_lower clean
+  for i in 0..(vec_len offsets)
+    prior:bytes = uba_header_path archive (vec_get offsets i)
+    pn = bytes_len prior
+    if pn > 0 && (ptr_read_u8 (bytes_ptr prior) (pn - 1)) == 47
+      prior = uba_field prior 0 (pn - 1)
+    end
+    low:bytes = uba_lower prior
+    if (ub_eq key low) != 0
+      ub_fail e 3013 have
+      return 0
+    end
+    kl = bytes_len key
+    ll = bytes_len low
+    if kl < ll && (mem_eq (bytes_ptr key) (bytes_ptr low) kl) != 0 && (ptr_read_u8 (bytes_ptr low) kl) == 47 && dir == 0
+      ub_fail e 3017 have
+      return 0
+    end
+    prior_type = ub_u8 archive ((vec_get offsets i) + 156)
+    if ll < kl && (mem_eq (bytes_ptr key) (bytes_ptr low) ll) != 0 && (ptr_read_u8 (bytes_ptr key) ll) == 47 && prior_type != 53
+      ub_fail e 3017 have
+      return 0
+    end
+  end
+  name_start = 0
+  prefix_len = 0
+  if plen > 100
+    for i in 0..plen
+      if (ptr_read_u8 (bytes_ptr clean) i) == 47 && i <= 155 && plen - i - 1 <= 100
+        prefix_len = i
+        name_start = i + 1
+      end
+    end
+    if name_start == 0
+      ub_fail e 3014 have
+      return 0
+    end
+  end
+  header = bytes_new 512
+  uba_zero header 512
+  hp = bytes_ptr header
+  mem_copy hp ((bytes_ptr clean) + name_start) (plen - name_start)
+  if prefix_len > 0
+    mem_copy (hp + 345) (bytes_ptr clean) prefix_len
+  end
+  uba_octal_put header 100 8 mode
+  uba_octal_put header 108 8 0
+  uba_octal_put header 116 8 0
+  uba_octal_put header 124 12 size
+  uba_octal_put header 136 12 0
+  mem_set (hp + 148) 32 8
+  ptr_write_u8 hp 156 (if dir != 0 then 53 else 48 end)
+  mem_copy (hp + 257) "ustar" 5
+  mem_copy (hp + 263) "00" 2
+  uba_octal_put header 329 8 0
+  uba_octal_put header 337 8 0
+  checksum = 0
+  for i in 0..512
+    checksum += ptr_read_u8 hp i
+  end
+  uba_octal_put header 148 7 checksum
+  ptr_write_u8 hp 155 32
+  ub_append archive header
+  ub_append archive data
+  uba_zero archive pad
+  return 1
+
+io uba_finish (archive:bytes, out:bytes, e:UbError)
+  if e.code != 0
+    return 0
+  end
+  if archive == out || (bytes_len archive) > (uba_limit) - 1024
+    ub_fail e 3015 0
+    return 0
+  end
+  entries = vec_new 64
+  if (uba_parse archive entries e 0) == 0
+    return 0
+  end
+  raw = bytes_new ((bytes_len archive) + 1024)
+  ub_append raw archive
+  uba_zero raw 1024
+  bytes_clear out
+  if (gzip_compress (bytes_ptr raw) (bytes_len raw) out) == 0 || (bytes_len out) > (uba_limit)
+    bytes_clear out
+    ub_fail e 3016 0
+    return 0
+  end
+  return 1
+
+# Match S0 file_write's exact executable-magic policy, not a format-validity claim.
+# Universal Mach-O's big-endian CAFEBABE is little-endian BEBAFECA here.
+io uba_native_mode (raw:bytes, off, size, kind)
+  if kind == 53
+    return 493
+  end
+  if size >= 4
+    magic = ub_u32 raw off
+    if magic == 0xFEEDFACF || magic == 0xBEBAFECA || magic == 0x464C457F
+      return 493
+    end
+  end
+  return 420
+
+# Parse into a vector of validated record offsets BEFORE doing filesystem I/O.
+# complete=0 accepts an unfinished builder; complete=1 requires two zero blocks.
+io uba_parse (raw:bytes, entries:vec, e:UbError, complete)
+  n = bytes_len raw
+  if n > (uba_limit) || n % 512 != 0
+    ub_fail e 3020 0
+    return 0
+  end
+  seen = map_new 64
+  p = bytes_ptr raw
+  off = 0
+  while off < n
+    if (vec_len entries) >= (uba_entry_limit)
+      ub_fail e 3021 off
+      return 0
+    end
+    zero = 1
+    for i in 0..512
+      if (ptr_read_u8 p (off + i)) != 0
+        zero = 0
+      end
+    end
+    if zero != 0
+      if complete == 0 || n - off < 1024
+        ub_fail e 3022 off
+        return 0
+      end
+      for i in off..n
+        if (ptr_read_u8 p i) != 0
+          ub_fail e 3022 i
+          return 0
+        end
+      end
+      return 1
+    end
+    if (mem_eq (p + off + 257) "ustar" 5) == 0 || (ptr_read_u8 p (off + 262)) != 0 || (mem_eq (p + off + 263) "00" 2) == 0
+      ub_fail e 3023 off
+      return 0
+    end
+    checksum = 0
+    for i in 0..512
+      checksum += if i >= 148 && i < 156 then 32 else ptr_read_u8 p (off + i) end
+    end
+    recorded = uba_octal raw (off + 148) 8 e
+    if e.code != 0 || recorded != checksum
+      ub_fail e 3024 off
+      return 0
+    end
+    kind = ptr_read_u8 p (off + 156)
+    if kind != 48 && kind != 0 && kind != 53
+      ub_fail e 3025 (off + 156)
+      return 0
+    end
+    # Link field must be empty even for regular entries.
+    for i in 157..257
+      if (ptr_read_u8 p (off + i)) != 0
+        ub_fail e 3025 (off + i)
+        return 0
+      end
+    end
+    mode = uba_octal raw (off + 100) 8 e
+    uid = uba_octal raw (off + 108) 8 e
+    gid = uba_octal raw (off + 116) 8 e
+    size = uba_octal raw (off + 124) 12 e
+    mtime = uba_octal raw (off + 136) 12 e
+    if e.code != 0 || mode > 511 || size > (uba_limit) || (kind == 53 && size != 0)
+      ub_fail e 3026 off
+      return 0
+    end
+    name:bytes = uba_header_path raw off
+    nl = bytes_len name
+    if kind == 53 && nl > 0 && (ptr_read_u8 (bytes_ptr name) (nl - 1)) == 47
+      name = uba_field name 0 (nl - 1)
+    end
+    if (uba_safe_path name) == 0
+      ub_fail e 3027 off
+      return 0
+    end
+    key:bytes = uba_lower name
+    kp = bytes_ptr key
+    kl = bytes_len key
+    existing = map_get_i64 seen kp kl 0
+    if existing != 0 && !(existing == 3 && kind == 53)
+      ub_fail e 3028 off
+      return 0
+    end
+    # Implicit ancestor dirs are tracked too: a/b followed by file a is invalid.
+    for i in 0..kl
+      if (ptr_read_u8 kp i) == 47
+        parent = map_get_i64 seen kp i 0
+        if parent == 1
+          ub_fail e 3029 off
+          return 0
+        end
+        if parent == 0
+          map_set_i64 seen kp i 3
+        end
+      end
+    end
+    map_set_i64 seen kp kl (if kind == 53 then 2 else 1 end)
+    pad = (512 - (size % 512)) % 512
+    if (ub_span n (off + 512) (size + pad)) == 0
+      ub_fail e 3030 off
+      return 0
+    end
+    # Builder can represent all caller-selected 0..0777 modes. Extraction cannot
+    # chmod arbitrarily: reject unsupported requests during preflight, not writes.
+    if complete != 0 && mode != (uba_native_mode raw (off + 512) size kind)
+      ub_fail e 3033 (off + 100)
+      return 0
+    end
+    for i in (off + 512 + size)..(off + 512 + size + pad)
+      if (ptr_read_u8 p i) != 0
+        ub_fail e 3031 i
+        return 0
+      end
+    end
+    vec_push entries off
+    off += 512 + size + pad
+  end
+  if complete != 0
+    ub_fail e 3032 off
+    return 0
+  end
+  return 1
+
+# Every directory is created via native dir_create; lstat-check each prefix.
+io uba_directory (path:bytes, e:UbError)
+  p = bytes_ptr path
+  n = bytes_len path
+  for i in 1..(n + 1)
+    if i == n || (ptr_read_u8 p i) == 47
+      status = path_stat p i
+      if status != -2
+        if status != -1 || (dir_create p i) != 0 || (path_stat p i) != -2
+          ub_fail e 3040 i
+          return 0
+        end
+      end
+    end
+  end
+  return 1
+
+io uba_extract (gzip:bytes, dest:bytes, e:UbError)
+  if e.code != 0
+    return 0
+  end
+  raw = bytes_new 4096
+  if (uba_gunzip gzip raw e) == 0
+    return 0
+  end
+  entries = vec_new 64
+  if (uba_parse raw entries e 1) == 0
+    return 0
+  end
+  dp = bytes_ptr dest
+  dl = bytes_len dest
+  if dl == 0 || dl > 2048 || (ptr_read_u8 dp (dl - 1)) == 47
+    ub_fail e 3041 0
+    return 0
+  end
+  for i in 0..dl
+    if (ptr_read_u8 dp i) == 0
+      ub_fail e 3041 i
+      return 0
+    end
+  end
+  if (path_stat dp dl) != -1
+    ub_fail e 3042 0
+    return 0
+  end
+  if (uba_directory dest e) == 0
+    return 0
+  end
+  for i in 0..(vec_len entries)
+    off = vec_get entries i
+    name:bytes = uba_header_path raw off
+    nl = bytes_len name
+    kind = ptr_read_u8 (bytes_ptr raw) (off + 156)
+    if kind == 53 && (ptr_read_u8 (bytes_ptr name) (nl - 1)) == 47
+      name = uba_field name 0 (nl - 1)
+    end
+    full:bytes = ub_path dest name
+    if kind == 53
+      if (uba_directory full e) == 0
+        return 0
+      end
+    else
+      fp = bytes_ptr full
+      fl = bytes_len full
+      slash = fl - 1
+      while slash >= 0 && (ptr_read_u8 fp slash) != 47
+        slash -= 1
+      end
+      parent:bytes = uba_field full 0 slash
+      if (uba_directory parent e) == 0
+        return 0
+      end
+      if (path_stat fp fl) != -1
+        ub_fail e 3043 off
+        return 0
+      end
+      size = uba_octal raw (off + 124) 12 e
+      if (file_write fp fl ((bytes_ptr raw) + off + 512) size) != 0
+        ub_fail e 3044 off
+        return 0
+      end
+      # Native write reports status, not byte count. Readback proves exact bytes.
+      back = file_read fp fl
+      if back == 0
+        ub_fail e 3045 off
+        return 0
+      end
+      if (bytes_len back) != size || (mem_eq (bytes_ptr back) ((bytes_ptr raw) + off + 512) size) == 0
+        ub_fail e 3045 off
+        return 0
+      end
+    end
+  end
+  return 1

@@ -1,0 +1,335 @@
+use ./base
+use crypto/sha256
+
+# The only command runner. argv is shell-quoted, and every byte of combined
+# stdout/stderr is retained in an exact-write-checked file outside the checkout.
+struct UbRun
+  root:bytes
+  lib:bytes
+  out:bytes
+  policy:bytes
+  installed_policy:bytes
+  err:UbError
+  calls:bytes
+  gates:bytes
+  last_code:i64
+  call_count:i64
+end
+
+io ub_args ()
+  return vec_new 8
+end
+
+io ub_arg (args:vec, p, n)
+  b = ub_text p n
+  vec_push args b
+  return 0
+end
+
+io ub_argb (args:vec, b:bytes)
+  vec_push args b
+  return 0
+end
+
+io ub_number (b:bytes, v)
+  if v == ((-9223372036854775807) - 1)
+    bytes_push b "-9223372036854775808" 20
+    return 0
+  end
+  if v < 0
+    bytes_push_u8 b 45
+    v = 0 - v
+  end
+  if v >= 10
+    ub_number b (v / 10)
+  end
+  bytes_push_u8 b (48 + (v % 10))
+  return 0
+end
+
+io ub_json_string (out:bytes, b:bytes)
+  bytes_push_u8 out 34
+  i = 0
+  while i < (bytes_len b)
+    c = bytes_get b i
+    if c == 34 || c == 92
+      bytes_push_u8 out 92
+      bytes_push_u8 out c
+    elif c < 32 || c >= 127
+      bytes_push out "\\u00" 4
+      hi = c / 16
+      lo = c % 16
+      bytes_push_u8 out (48 + hi + ((hi > 9) * 39))
+      bytes_push_u8 out (48 + lo + ((lo > 9) * 39))
+    else
+      bytes_push_u8 out c
+    end
+    i += 1
+  end
+  bytes_push_u8 out 34
+  return 0
+end
+
+io ub_shell_word (out:bytes, b:bytes)
+  bytes_push_u8 out 39
+  i = 0
+  while i < (bytes_len b)
+    c = bytes_get b i
+    if c == 39
+      bytes_push_u8 out 39
+      bytes_push_u8 out 92
+      bytes_push_u8 out 39
+      bytes_push_u8 out 39
+    else
+      bytes_push_u8 out c
+    end
+    i += 1
+  end
+  bytes_push_u8 out 39
+  return 0
+end
+
+io ub_prefix (s:bytes, prefix:bytes)
+  n = bytes_len prefix
+  if n > (bytes_len s)
+    return 0
+  end
+  i = 0
+  while i < n
+    if (bytes_get s i) != (bytes_get prefix i)
+      return 0
+    end
+    i += 1
+  end
+  return 1
+end
+
+# Canonical absolute ASCII paths only. Refuse dot components and symlinks.
+# path_stat is lstat on the supported native host (-3 means symbolic link).
+io ub_absolute (p:bytes, e:UbError)
+  n = bytes_len p
+  if n < 2 || (bytes_get p 0) != 47
+    return ub_fail e 5000 0
+  end
+  component = 1
+  i = 1
+  while i <= n
+    c = 47
+    if i < n
+      c = bytes_get p i
+      if c < 32 || c >= 127
+        return ub_fail e 5000 i
+      end
+    end
+    if c == 47
+      len = i - component
+      if len == 0
+        return ub_fail e 5000 i
+      end
+      if len == 1 && (bytes_get p component) == 46
+        return ub_fail e 5000 i
+      end
+      if len == 2 && (bytes_get p component) == 46 && (bytes_get p (component + 1)) == 46
+        return ub_fail e 5000 i
+      end
+      if (path_stat (bytes_ptr p) i) == -3
+        return ub_fail e 5001 i
+      end
+      component = i + 1
+    end
+    i += 1
+  end
+  return 1
+end
+
+io ub_read (path:bytes, e:UbError)
+  n = path_stat (bytes_ptr path) (bytes_len path)
+  if n < 0 || n > 134217728
+    ub_fail e 5002 n
+    return 0
+  end
+  b = file_read (bytes_ptr path) (bytes_len path)
+  if b == 0
+    ub_fail e 5002 n
+    return 0
+  end
+  if (bytes_len b) != n
+    ub_fail e 5002 n
+    return 0
+  end
+  return b
+end
+
+io ub_write (path:bytes, data:bytes, e:UbError)
+  if e.code != 0
+    return 0
+  end
+  if (path_stat (bytes_ptr path) (bytes_len path)) == -3
+    return ub_fail e 5003 0
+  end
+  rc = file_write (bytes_ptr path) (bytes_len path) data
+  if rc != 0
+    return ub_fail e 5003 rc
+  end
+  actual = ub_read path e
+  if actual == 0
+    return 0
+  end
+  if (ub_eq actual data) == 0
+    return ub_fail e 5004 (bytes_len data)
+  end
+  return 1
+end
+
+io ub_mkdir (path:bytes, e:UbError)
+  if e.code != 0
+    return 0
+  end
+  if (dir_create (bytes_ptr path) (bytes_len path)) != 0
+    return ub_fail e 5007 0
+  end
+  return 1
+end
+
+io ub_parent (path:bytes)
+  i = bytes_len path
+  while i > 0
+    i -= 1
+    if (bytes_get path i) == 47
+      return ub_text (bytes_ptr path) i
+    end
+  end
+  return bytes_new 0
+end
+
+io ub_write_tree (path:bytes, data:bytes, e:UbError)
+  if (ub_mkdir (ub_parent path) e) == 0
+    return 0
+  end
+  return ub_write path data e
+end
+
+io ub_hash (b:bytes)
+  return crypto_sha256_bytes_hex b
+end
+
+io ub_gate (r:UbRun, name:bytes)
+  if (bytes_len r.gates) != 0
+    bytes_push_u8 r.gates 44
+  end
+  ub_json_string r.gates name
+  return 1
+end
+
+io ub_exec (r:UbRun, label:bytes, program:bytes, args:vec, expected_code)
+  e:UbError = r.err
+  if e.code != 0
+    return 0
+  end
+  actual:vec = ub_args
+  if (bytes_len r.policy) != 0
+    ub_arg actual "/usr/bin/sandbox-exec" 21
+    ub_arg actual "-f" 2
+    ub_argb actual r.policy
+    # A normal shell child dispatch sets '_' to the actual executable. The
+    # compiler uses that native image to detect macOS architecture without uname.
+    ub_arg actual "/bin/sh" 7
+    ub_arg actual "-c" 2
+    ub_arg actual "\"$@\"" 4
+    ub_arg actual "--" 2
+  end
+  ub_argb actual program
+  i = 0
+  while i < (vec_len args)
+    a:bytes = vec_get args i
+    ub_argb actual a
+    i += 1
+  end
+  command = bytes_new 512
+  argv = bytes_new 512
+  bytes_push_u8 argv 91
+  i = 0
+  while i < (vec_len actual)
+    a:bytes = vec_get actual i
+    if i != 0
+      bytes_push_u8 command 32
+      bytes_push_u8 argv 44
+    end
+    ub_shell_word command a
+    ub_json_string argv a
+    i += 1
+  end
+  bytes_push_u8 argv 93
+  bytes_push command " 2>&1" 5
+  output = bytes_new 1024
+  r.call_count += 1
+  status = proc_exec (bytes_ptr command) (bytes_len command) output
+  r.last_code = status
+  logname = ub_text "call-" 5
+  ub_number logname r.call_count
+  bytes_push logname ".log" 4
+  logpath = ub_path r.out logname
+  record = bytes_new 512
+  bytes_push record "{\"label\":" 9
+  ub_json_string record label
+  bytes_push record ",\"shell\":\"/bin/sh\",\"argv\":" 26
+  ub_append record argv
+  bytes_push record ",\"command\":" 11
+  ub_json_string record command
+  bytes_push record ",\"exit_code\":" 13
+  ub_number record status
+  bytes_push record ",\"expected_exit_code\":" 22
+  ub_number record expected_code
+  bytes_push record ",\"output\":" 10
+  ub_json_string record logname
+  bytes_push record ",\"output_sha256\":" 17
+  ub_json_string record (ub_hash output)
+  bytes_push record ",\"output_size_bytes\":" 21
+  ub_number record (bytes_len output)
+  bytes_push record "}\n" 2
+  ub_append r.calls record
+  if (ub_write logpath output e) == 0
+    return 0
+  end
+  # Keep the call journal durable even when the next compiler process fails.
+  journal = ub_path r.out (ub_text "calls.jsonl" 11)
+  if (ub_write journal r.calls e) == 0
+    return 0
+  end
+  if expected_code != -2 && status != expected_code
+    ub_fail e 5005 status
+    return 0
+  end
+  return output
+end
+
+# Exclusive root creation is an explicit native-OS helper boundary: mkdir-p
+# cannot provide O_EXCL semantics with the pinned language runtime.
+io ub_denied_exec (r:UbRun, output:bytes)
+  if r.last_code != 126 && r.last_code != 127 && r.last_code != 71
+    return 0
+  end
+  if (ub_contains output (ub_text "Operation not permitted" 23)) != 0
+    return 1
+  end
+  return ub_contains output (ub_text "Permission denied" 17)
+end
+
+io ub_claim (out:bytes, e:UbError)
+  if (ub_absolute out e) == 0
+    return 0
+  end
+  c = bytes_new 512
+  ub_shell_word c (ub_text "/bin/mkdir" 10)
+  bytes_push c " -m 700 " 8
+  ub_shell_word c out
+  result = bytes_new 128
+  status = proc_exec (bytes_ptr c) (bytes_len c) result
+  if status != 0
+    return ub_fail e 5006 status
+  end
+  if (path_stat (bytes_ptr out) (bytes_len out)) != -2
+    return ub_fail e 5006 0
+  end
+  return 1
+end
