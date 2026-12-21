@@ -1,0 +1,128 @@
+# Pure-UltraLang Typed Actor Protocol Contracts Suite (zero Python, zero Rust)
+# Ports RFD0007 typed protocol contracts from crates/ultra-jit/tests/typed_protocol_e2e.rs
+# and token_ergonomics_e2e.rs:
+#   - `protocol` declarations with void & typed-reply variants
+#   - Exhaustive `pmatch` dispatch + payload destructuring
+#   - Cross-module protocol import & aliased usage
+#   - Compile-time rejection of non-exhaustive `pmatch`, duplicate arms, and unknown variants
+
+use ../cli_harness
+
+io _tp_run (uc:bytes, ld:bytes, sp:bytes, out:bytes) -> i64
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " run --native --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr sp) (bytes_len sp)
+  bytes_push cmd " 2>&1"
+  return th_run_sh cmd out
+end
+
+io _tp_build (uc:bytes, ld:bytes, sp:bytes, bp:bytes, out:bytes) -> i64
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " build --native --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr sp) (bytes_len sp)
+  bytes_push cmd " -o "
+  th_sh_quote cmd (bytes_ptr bp) (bytes_len bp)
+  bytes_push cmd " 2>&1"
+  return th_run_sh cmd out
+end
+
+test typed_protocol_dispatch_and_cross_module_import
+  uc = bytes_new 128
+  th_ultrac_path uc
+  ld = bytes_new 128
+  th_lib_dir ld
+  wd = bytes_new 128
+  th_mk_workdir "tp_ok" 5 wd
+
+  # Protocol module
+  proto = bytes_new 512
+  bytes_push proto "protocol BankMsg\n"
+  bytes_push proto "  Deposit amt:i64\n"
+  bytes_push proto "  Withdraw amt:i64 -> i64\n"
+  bytes_push proto "  Close\n"
+  bytes_push proto "end\n"
+  th_write_rel wd "proto.ultra" 11 (bytes_ptr proto) (bytes_len proto)
+
+  # Consumer module importing ./proto and doing exhaustive pmatch
+  app = bytes_new 1024
+  bytes_push app "use ./proto\n"
+  bytes_push app "io handle (tag:i64, amt:i64) -> i64\n"
+  bytes_push app "  res = 0\n"
+  bytes_push app "  pmatch tag BankMsg\n"
+  bytes_push app "    Deposit => res = amt + 100\n"
+  bytes_push app "    Withdraw => res = amt - 10\n"
+  bytes_push app "    Close => res = -1\n"
+  bytes_push app "  end\n"
+  bytes_push app "  return res\n"
+  bytes_push app "end\n"
+  bytes_push app "io main () -> i64\n"
+  bytes_push app "  a = handle BankMsg.Deposit 50\n"
+  bytes_push app "  b = handle BankMsg.Withdraw 50\n"
+  bytes_push app "  c = handle BankMsg.Close 0\n"
+  bytes_push app "  buf = bytes_new 32\n"
+  bytes_push app "  bytes_push_i64 buf a; bytes_push_u8 buf ','\n"
+  bytes_push app "  bytes_push_i64 buf b; bytes_push_u8 buf ','\n"
+  bytes_push app "  bytes_push_i64 buf c; bytes_push_u8 buf 10\n"
+  bytes_push app "  io_write 1 (bytes_ptr buf) (bytes_len buf)\n"
+  bytes_push app "  return 0\n"
+  bytes_push app "end\n"
+  th_write_rel wd "app.ultra" 9 (bytes_ptr app) (bytes_len app)
+
+  sp = bytes_new 160
+  bytes_push sp (bytes_ptr wd) (bytes_len wd)
+  bytes_push sp "/app.ultra"
+  out = bytes_new 256
+  assert_eq (_tp_run uc ld sp out) 0
+  assert_eq (th_expect_eq out "150,40,-1\n" 10 "tp_dispatch" 11) 1
+
+  th_rm_rf wd
+end
+
+test typed_protocol_negative_exhaustiveness_dup_and_unknown_variant
+  uc = bytes_new 128
+  th_ultrac_path uc
+  ld = bytes_new 128
+  th_lib_dir ld
+  wd = bytes_new 128
+  th_mk_workdir "tp_neg" 6 wd
+
+  hdr = bytes_new 256
+  bytes_push hdr "protocol BankMsg\n  Deposit amt:i64\n  Withdraw amt:i64 -> i64\n  Close\nend\n"
+  sp = bytes_new 160
+  bytes_push sp (bytes_ptr wd) (bytes_len wd)
+  bytes_push sp "/bad.ultra"
+  bp = bytes_new 160
+  bytes_push bp (bytes_ptr wd) (bytes_len wd)
+  bytes_push bp "/bad.bin"
+  out = bytes_new 256
+
+  # 1. Non-exhaustive pmatch (missing Withdraw) -> MUST reject!
+  s1 = bytes_new 512
+  bytes_push s1 (bytes_ptr hdr) (bytes_len hdr)
+  bytes_push s1 "io main () -> i64\n  x = 0\n  pmatch BankMsg.Deposit BankMsg\n    Deposit => x = 1\n    Close => x = 2\n  end\n  return x\nend\n"
+  file_write (bytes_ptr sp) (bytes_len sp) (bytes_ptr s1) (bytes_len s1)
+  assert_ne (_tp_build uc ld sp bp out) 0
+  assert_eq (th_expect_contains out "non-exhaustive" 14 "tp_nonexh" 9) 1
+
+  # 2. Duplicate variant arm -> MUST reject!
+  s2 = bytes_new 512
+  bytes_push s2 (bytes_ptr hdr) (bytes_len hdr)
+  bytes_push s2 "io main () -> i64\n  x = 0\n  pmatch BankMsg.Deposit BankMsg\n    Deposit => x = 1\n    Deposit => x = 2\n    Withdraw => x = 3\n    Close => x = 4\n  end\n  return x\nend\n"
+  file_write (bytes_ptr sp) (bytes_len sp) (bytes_ptr s2) (bytes_len s2)
+  assert_ne (_tp_build uc ld sp bp out) 0
+
+  # 3. Unknown variant name -> MUST reject!
+  s3 = bytes_new 512
+  bytes_push s3 (bytes_ptr hdr) (bytes_len hdr)
+  bytes_push s3 "io main () -> i64\n  x = 0\n  pmatch BankMsg.Deposit BankMsg\n    Closee => x = 1\n  end\n  return x\nend\n"
+  file_write (bytes_ptr sp) (bytes_len sp) (bytes_ptr s3) (bytes_len s3)
+  assert_ne (_tp_build uc ld sp bp out) 0
+
+  th_rm_rf wd
+end

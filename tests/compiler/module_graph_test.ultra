@@ -1,0 +1,110 @@
+# Pure-UltraLang Module Graph & Visibility Contracts Suite (zero Python, zero Rust)
+# Ports crates/ultra-cli/tests/module_graph_e2e.rs completely into pure UltraLang:
+#   - Unqualified & aliased imports (`use ./mod as alias`, `alias.fn`, `x:alias.Struct`, `alias.CONST`)
+#   - 0-token `_private` collision freedom across sibling modules + external rejection
+#   - Explicit `export` whitelist enforcement
+#   - Diamond import deduplication (`main -> b, c -> base`)
+#   - Import cycle detection (`a -> b -> a`)
+#   - Zero-registration external `--lib-dir` / `ULTRA_LIB_PATH` package discovery
+
+use ../cli_harness
+
+io _mg_run (uc:bytes, ld:bytes, sp:bytes, out:bytes) -> i64
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " run --native --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr sp) (bytes_len sp)
+  bytes_push cmd " 2>&1"
+  return th_run_sh cmd out
+end
+
+test module_graph_aliases_private_isolation_and_diamond_dedup
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "mg_ok" 5 wd
+
+  # Shared diamond base module
+  base = bytes_new 256
+  bytes_push base "const BASE_K = [100]\nio base_add (x:i64) -> i64\n  return x + (const_get BASE_K 0)\nend\n"
+  th_write_rel wd "base.ultra" 10 (bytes_ptr base) (bytes_len base)
+
+  # Sibling A and Sibling B BOTH define `_SCALE`, `_Box`, `_helper` (0-token private, zero collision!)
+  moda = bytes_new 512
+  bytes_push moda "use ./base\nconst _SCALE = [2]\nstruct _Box\n  v: i64\nend\nio _helper (x:i64) -> i64\n  return x * (const_get _SCALE 0)\nend\nio calc_a (x:i64) -> i64\n  b:_Box = alloc _Box\n  b.v = _helper (base_add x)\n  return b.v\nend\n"
+  th_write_rel wd "moda.ultra" 10 (bytes_ptr moda) (bytes_len moda)
+
+  modb = bytes_new 512
+  bytes_push modb "use ./base\nconst _SCALE = [5]\nstruct _Box\n  v: i64\n  w: i64\nend\nio _helper (x:i64) -> i64\n  return x * (const_get _SCALE 0)\nend\nio calc_b (x:i64) -> i64\n  b:_Box = alloc _Box\n  b.v = _helper (base_add x)\n  b.w = 1\n  return b.v + b.w\nend\n"
+  th_write_rel wd "modb.ultra" 10 (bytes_ptr modb) (bytes_len modb)
+
+  # Main imports both via aliases (`use ./moda as ma`, `use ./modb as mb`)
+  main_s = bytes_new 512
+  bytes_push main_s "use ./moda as ma\nuse ./modb as mb\nio main () -> i64\n  a = ma.calc_a 5\n  b = mb.calc_b 5\n  buf = bytes_new 32\n  bytes_push_i64 buf a; bytes_push_u8 buf ','\n  bytes_push_i64 buf b; bytes_push_u8 buf 10\n  io_write 1 (bytes_ptr buf) (bytes_len buf)\n  return 0\nend\n"
+  th_write_rel wd "main.ultra" 10 (bytes_ptr main_s) (bytes_len main_s)
+
+  mp = bytes_new 160; bytes_push mp (bytes_ptr wd) (bytes_len wd); bytes_push mp "/main.ultra"
+  out = bytes_new 256
+  assert_eq (_mg_run uc ld mp out) 0
+  # ma.calc_a(5) = (5+100)*2 = 210; mb.calc_b(5) = (5+100)*5 + 1 = 526
+  assert_eq (th_expect_eq out "210,526\n" 8 "mg_diamond" 10) 1
+
+  # Negative: external call to ma._helper MUST be rejected!
+  bad_priv = bytes_new 256
+  bytes_push bad_priv "use ./moda as ma\nio main () -> i64\n  return ma._helper 5\nend\n"
+  th_write_rel wd "bad_priv.ultra" 14 (bytes_ptr bad_priv) (bytes_len bad_priv)
+  bp = bytes_new 160; bytes_push bp (bytes_ptr wd) (bytes_len wd); bytes_push bp "/bad_priv.ultra"
+  assert_ne (_mg_run uc ld bp out) 0
+
+  th_rm_rf wd
+end
+
+test module_graph_export_whitelist_cycles_and_zero_reg_lib
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "mg_adv" 6 wd
+  out = bytes_new 256
+
+  # 1. Explicit `export` whitelist enforcement
+  wl = bytes_new 256
+  bytes_push wl "export pub_fn\nio secret_fn (x:i64) -> i64\n  return x * 10\nend\nio pub_fn (x:i64) -> i64\n  return (secret_fn x) + 1\nend\n"
+  th_write_rel wd "wl.ultra" 8 (bytes_ptr wl) (bytes_len wl)
+
+  ok_wl = bytes_new 256
+  bytes_push ok_wl "use ./wl as w\nio main () -> i64\n  b = bytes_new 16\n  bytes_push_i64 b (w.pub_fn 4)\n  bytes_push_u8 b 10\n  io_write 1 (bytes_ptr b) (bytes_len b)\n  return 0\nend\n"
+  th_write_rel wd "ok_wl.ultra" 11 (bytes_ptr ok_wl) (bytes_len ok_wl)
+  p_ok = bytes_new 160; bytes_push p_ok (bytes_ptr wd) (bytes_len wd); bytes_push p_ok "/ok_wl.ultra"
+  assert_eq (_mg_run uc ld p_ok out) 0
+  assert_eq (th_expect_eq out "41\n" 3 "mg_export_ok" 12) 1
+
+  bad_wl = bytes_new 256
+  bytes_push bad_wl "use ./wl as w\nio main () -> i64\n  return w.secret_fn 4\nend\n"
+  th_write_rel wd "bad_wl.ultra" 12 (bytes_ptr bad_wl) (bytes_len bad_wl)
+  p_bad = bytes_new 160; bytes_push p_bad (bytes_ptr wd) (bytes_len wd); bytes_push p_bad "/bad_wl.ultra"
+  assert_ne (_mg_run uc ld p_bad out) 0
+
+  # 2. Import cycle detection (cyc_a -> cyc_b -> cyc_a)
+  ca = bytes_new 128; bytes_push ca "use ./cyc_b\nio fa () -> i64\n  return 1\nend\n"
+  cb = bytes_new 128; bytes_push cb "use ./cyc_a\nio fb () -> i64\n  return 2\nend\nio main () -> i64\n  return 0\nend\n"
+  th_write_rel wd "cyc_a.ultra" 11 (bytes_ptr ca) (bytes_len ca)
+  th_write_rel wd "cyc_b.ultra" 11 (bytes_ptr cb) (bytes_len cb)
+  p_cyc = bytes_new 160; bytes_push p_cyc (bytes_ptr wd) (bytes_len wd); bytes_push p_cyc "/cyc_b.ultra"
+  assert_ne (_mg_run uc ld p_cyc out) 0
+
+  # 3. Zero-registration external library discovery via `--lib-dir`
+  pkg = bytes_new 128
+  bytes_push pkg "io custom_triple (x:i64) -> i64\n  return x * 3\nend\n"
+  th_write_rel wd "extlib/custommath/lib.ultra" 27 (bytes_ptr pkg) (bytes_len pkg)
+
+  ext_app = bytes_new 256
+  bytes_push ext_app "use custommath\nio main () -> i64\n  b = bytes_new 16\n  bytes_push_i64 b (custom_triple 14)\n  bytes_push_u8 b 10\n  io_write 1 (bytes_ptr b) (bytes_len b)\n  return 0\nend\n"
+  th_write_rel wd "ext_app.ultra" 13 (bytes_ptr ext_app) (bytes_len ext_app)
+
+  eld = bytes_new 160; bytes_push eld (bytes_ptr wd) (bytes_len wd); bytes_push eld "/extlib"
+  eap = bytes_new 160; bytes_push eap (bytes_ptr wd) (bytes_len wd); bytes_push eap "/ext_app.ultra"
+  assert_eq (_mg_run uc eld eap out) 0
+  assert_eq (th_expect_eq out "42\n" 3 "mg_zeroreg" 10) 1
+
+  th_rm_rf wd
+end

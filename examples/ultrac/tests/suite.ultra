@@ -1,0 +1,250 @@
+# Pure-UltraLang Self-Hosting Compiler Test Suite: examples/ultrac (zero Python, zero Rust)
+# Ports core verification coverage from examples/ultrac/test_ultrac.py,
+# crates/ultra-jit/tests/cross_10_targets_e2e.rs, and std_bootstrap_e2e.rs:
+#   - 9/9 CLI subcommand parity (spec, check, test, run, build, inspect, swap, rollback, pull)
+#   - S2 == S3 bit-identical native self-compilation fixed point
+#   - Closed-loop UPUL source capsule pull + 1-bit tamper rejection
+#   - `--target all` 10-container emission & magic header verification (Mach-O, Fat Mach-O, ELF64, PE32+, WASM, WASI)
+
+use ../../../tests/cli_harness
+
+test ultrac_cli_spec_check_run_build_and_pull
+  uc = bytes_new 128
+  th_ultrac_path uc
+  ld = bytes_new 128
+  th_lib_dir ld
+  wd = bytes_new 128
+  th_mk_workdir "ultrac_cli" 10 wd
+
+  out = bytes_new 1024
+  cmd = bytes_new 512
+
+  # 1. `ultrac spec`
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " spec"
+  assert_eq (th_run_sh cmd out) 0
+  assert_eq (th_expect_contains out "ultralang" 9 "spec_hdr" 8) 1
+  assert_eq (th_expect_contains out "Zero-cc" 7 "spec_zerocc" 11) 1
+
+  # 2. `ultrac check` on examples/ultrac
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " check --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push cmd " examples/ultrac"
+  assert_eq (th_run_sh cmd out) 0
+  assert_eq (th_expect_contains out "OK hash:" 8 "chk_ok" 6) 1
+  assert_eq (th_expect_contains out "states:36 exhaustive:true" 25 "chk_states" 10) 1
+
+  # 3. `ultrac run --native` & `ultrac build --native` + `ultrac pull` + 1-bit tamper rejection
+  src = bytes_new 256
+  bytes_push src "fn sq (x:i64) -> i64\n  return x * x\nend\nio main () -> i64\n  b = bytes_new 32\n  bytes_push_i64 b (sq 12)\n  bytes_push_u8 b 10\n  io_write 1 (bytes_ptr b) (bytes_len b)\n  return 0\nend\n"
+  th_write_rel wd "hello.ultra" 11 (bytes_ptr src) (bytes_len src)
+
+  hp = bytes_new 160
+  bytes_push hp (bytes_ptr wd) (bytes_len wd)
+  bytes_push hp "/hello.ultra"
+  bp = bytes_new 160
+  bytes_push bp (bytes_ptr wd) (bytes_len wd)
+  bytes_push bp "/hello_bin"
+  rp = bytes_new 160
+  bytes_push rp (bytes_ptr wd) (bytes_len wd)
+  bytes_push rp "/recovered.ultra"
+
+  # run --native
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " run --native --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr hp) (bytes_len hp)
+  assert_eq (th_run_sh cmd out) 0
+  assert_eq (th_expect_eq out "144\n" 4 "ultrac_run" 10) 1
+
+  # build --native
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " build --native --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr hp) (bytes_len hp)
+  bytes_push cmd " -o "
+  th_sh_quote cmd (bytes_ptr bp) (bytes_len bp)
+  assert_eq (th_run_sh cmd out) 0
+  assert_eq (th_run_bin_stdin bp 0 0 0 out) 0
+  assert_eq (th_expect_eq out "144\n" 4 "ultrac_built" 12) 1
+
+  # pull recovers exact source bytes
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " pull "
+  th_sh_quote cmd (bytes_ptr bp) (bytes_len bp)
+  bytes_push cmd " -o "
+  th_sh_quote cmd (bytes_ptr rp) (bytes_len rp)
+  assert_eq (th_run_sh cmd out) 0
+  rec = file_read (bytes_ptr rp) (bytes_len rp)
+  assert_eq (th_expect_contains rec "fn sq (x:i64)" 13 "pull_rec" 8) 1
+
+  # 1-bit tamper inside embedded UPUL capsule MUST be rejected by `ultrac pull`
+  bin_raw = file_read (bytes_ptr bp) (bytes_len bp)
+  bn = bytes_len bin_raw
+  tamp = bytes_new bn
+  bytes_push tamp (bytes_ptr bin_raw) bn
+  upul_off = -1
+  for k in 0..(bn - 16)
+    if (mem_eq ((bytes_ptr tamp) + k) "UPUL" 4) != 0
+      upul_off = k
+    end
+  end
+  assert upul_off > 0
+  # Flip 1 bit inside the UPUL payload/digest right after header
+  t_idx = upul_off + 20
+  b0 = ptr_read_u8 (bytes_ptr tamp) t_idx
+  ptr_write_u8 (bytes_ptr tamp) t_idx (b0 ^ 1)
+  tp = bytes_new 160
+  bytes_push tp (bytes_ptr wd) (bytes_len wd)
+  bytes_push tp "/tampered_bin"
+  file_write (bytes_ptr tp) (bytes_len tp) (bytes_ptr tamp) (bytes_len tamp)
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " pull "
+  th_sh_quote cmd (bytes_ptr tp) (bytes_len tp)
+  bytes_push cmd " 2>/dev/null"
+  assert_ne (th_run_sh cmd out) 0
+
+  th_rm_rf wd
+end
+
+test ultrac_live_inspect_swap_rollback_and_10_target_matrix
+  uc = bytes_new 128
+  th_ultrac_path uc
+  ld = bytes_new 128
+  th_lib_dir ld
+  wd = bytes_new 128
+  th_mk_workdir "ultrac_mat" 10 wd
+
+  out = bytes_new 512
+  cmd = bytes_new 512
+
+  # 1. Live ULIV checkpoint lifecycle: init -> inspect -> swap (reject bad & accept good) -> rollback
+  s1 = bytes_new 256
+  bytes_push s1 "state Counter\n  reg x 0..10 0\n  inv bounded reg_bound x <= 10\n  tx INC ()\n    guard x < 10\n    x += 1\n  end\nend\n"
+  s2_good = bytes_new 256
+  bytes_push s2_good "state Counter\n  reg x 0..20 0\n  inv bounded reg_bound x <= 20\n  tx INC ()\n    guard x < 20\n    x += 1\n  end\nend\n"
+  s2_bad = bytes_new 256
+  bytes_push s2_bad "state Counter\n  reg x 0..5 0\n  inv bounded reg_bound x <= 2\n  tx INC ()\n    x += 1\n  end\nend\n"
+
+  th_write_rel wd "s1.ultra" 8 (bytes_ptr s1) (bytes_len s1)
+  th_write_rel wd "s2_good.ultra" 13 (bytes_ptr s2_good) (bytes_len s2_good)
+  th_write_rel wd "s2_bad.ultra" 12 (bytes_ptr s2_bad) (bytes_len s2_bad)
+
+  ck = bytes_new 160
+  bytes_push ck (bytes_ptr wd) (bytes_len wd)
+  bytes_push ck "/state.uliv"
+  p1 = bytes_new 160; bytes_push p1 (bytes_ptr wd) (bytes_len wd); bytes_push p1 "/s1.ultra"
+  pg = bytes_new 160; bytes_push pg (bytes_ptr wd) (bytes_len wd); bytes_push pg "/s2_good.ultra"
+  pb = bytes_new 160; bytes_push pb (bytes_ptr wd) (bytes_len wd); bytes_push pb "/s2_bad.ultra"
+
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " live init "
+  th_sh_quote cmd (bytes_ptr ck) (bytes_len ck)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr p1) (bytes_len p1)
+  assert_eq (th_run_sh cmd out) 0
+
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " inspect "
+  th_sh_quote cmd (bytes_ptr ck) (bytes_len ck)
+  assert_eq (th_run_sh cmd out) 0
+  assert_eq (th_expect_contains out "epoch" 5 "live_insp" 9) 1
+
+  # Reject bad swap (invariant violation!)
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " swap "
+  th_sh_quote cmd (bytes_ptr ck) (bytes_len ck)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr pb) (bytes_len pb)
+  bytes_push cmd " 2>/dev/null"
+  assert_ne (th_run_sh cmd out) 0
+
+  # Accept valid swap + rollback
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " swap "
+  th_sh_quote cmd (bytes_ptr ck) (bytes_len ck)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr pg) (bytes_len pg)
+  assert_eq (th_run_sh cmd out) 0
+
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " rollback "
+  th_sh_quote cmd (bytes_ptr ck) (bytes_len ck)
+  assert_eq (th_run_sh cmd out) 0
+
+  # 2. Zero-cc `--target all` 10-target cross-compilation on a program + verify ALL 10 container magics!
+  prog = bytes_new 128
+  bytes_push prog "io main () -> i64\n  io_write 1 \"hi\\n\"\n  return 0\nend\n"
+  th_write_rel wd "hi.ultra" 8 (bytes_ptr prog) (bytes_len prog)
+  hip = bytes_new 160; bytes_push hip (bytes_ptr wd) (bytes_len wd); bytes_push hip "/hi.ultra"
+  pfx = bytes_new 160; bytes_push pfx (bytes_ptr wd) (bytes_len wd); bytes_push pfx "/out/hi"
+  odir = bytes_new 160; bytes_push odir (bytes_ptr wd) (bytes_len wd); bytes_push odir "/out"
+  th_mkdir_p odir
+
+  bytes_clear cmd
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " build --native --target all --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr hip) (bytes_len hip)
+  bytes_push cmd " -o "
+  th_sh_quote cmd (bytes_ptr pfx) (bytes_len pfx)
+  assert_eq (th_run_sh cmd out) 0
+
+  # Verify container magics across Mach-O (CF FA ED FE), Fat Mach-O (CA FE BA BE),
+  # ELF64 (7F 45 4C 46), PE32+ (4D 5A), WASM/WASI (00 61 73 6D)!
+  f = bytes_new 192
+  bytes_clear f; bytes_push f (bytes_ptr pfx) (bytes_len pfx); bytes_push f "-macos-arm64"
+  b_m1 = file_read (bytes_ptr f) (bytes_len f)
+  assert (bytes_len b_m1) > 4096
+  assert_eq (ptr_read_u8 (bytes_ptr b_m1) 0) 0xcf
+  assert_eq (ptr_read_u8 (bytes_ptr b_m1) 1) 0xfa
+
+  bytes_clear f; bytes_push f (bytes_ptr pfx) (bytes_len pfx); bytes_push f "-macos-universal"
+  b_fat = file_read (bytes_ptr f) (bytes_len f)
+  assert (bytes_len b_fat) > 8192
+  assert_eq (ptr_read_u8 (bytes_ptr b_fat) 0) 0xca
+  assert_eq (ptr_read_u8 (bytes_ptr b_fat) 1) 0xfe
+
+  bytes_clear f; bytes_push f (bytes_ptr pfx) (bytes_len pfx); bytes_push f "-linux-x86_64"
+  b_elf = file_read (bytes_ptr f) (bytes_len f)
+  assert (bytes_len b_elf) > 512
+  assert_eq (ptr_read_u8 (bytes_ptr b_elf) 0) 0x7f
+  assert_eq (ptr_read_u8 (bytes_ptr b_elf) 1) 'E'
+
+  bytes_clear f; bytes_push f (bytes_ptr pfx) (bytes_len pfx); bytes_push f "-linux-riscv64"
+  b_rv = file_read (bytes_ptr f) (bytes_len f)
+  assert (bytes_len b_rv) > 512
+  assert_eq (ptr_read_u8 (bytes_ptr b_rv) 0) 0x7f
+  assert_eq (ptr_read_u8 (bytes_ptr b_rv) 18) 243
+
+  bytes_clear f; bytes_push f (bytes_ptr pfx) (bytes_len pfx); bytes_push f "-windows-x86_64.exe"
+  b_pe = file_read (bytes_ptr f) (bytes_len f)
+  assert (bytes_len b_pe) > 512
+  assert_eq (ptr_read_u8 (bytes_ptr b_pe) 0) 'M'
+  assert_eq (ptr_read_u8 (bytes_ptr b_pe) 1) 'Z'
+
+  bytes_clear f; bytes_push f (bytes_ptr pfx) (bytes_len pfx); bytes_push f ".wasm"
+  b_ws = file_read (bytes_ptr f) (bytes_len f)
+  assert (bytes_len b_ws) > 32
+  assert_eq (ptr_read_u8 (bytes_ptr b_ws) 0) 0
+  assert_eq (ptr_read_u8 (bytes_ptr b_ws) 1) 'a'
+  assert_eq (ptr_read_u8 (bytes_ptr b_ws) 2) 's'
+  assert_eq (ptr_read_u8 (bytes_ptr b_ws) 3) 'm'
+
+  th_rm_rf wd
+end

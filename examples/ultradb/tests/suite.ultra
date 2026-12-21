@@ -1,0 +1,102 @@
+# Pure-UltraLang CLI Test Suite: examples/ultradb (zero Python, zero Rust)
+# Ports contract, persistence, scan, compaction, batch, and WAL crash/corruption recovery
+# coverage from examples/ultradb/test_ultradb.py.
+
+use ../../../tests/cli_harness
+
+test ultradb_crud_persistence_delete_resurrect_and_scan
+  bin = bytes_new 128
+  assert_eq (th_ensure_bin "ultradb" 7 "examples/ultradb" 16 bin) 1
+  wd = bytes_new 128
+  th_mk_workdir "udb_crud" 8 wd
+
+  out = bytes_new 512
+  # Missing key on nonexistent DB -> rc=1, empty stdout
+  assert_eq (th_run_bin_cwd wd bin "data.udb get anything" 21 out) 1
+  assert_eq (bytes_len out) 0
+
+  # Put, get, persistence, overwrite, delete, resurrect
+  assert_eq (th_run_bin_cwd wd bin "data.udb put hello world" 24 out) 0
+  assert_eq (th_run_bin_cwd wd bin "data.udb get hello" 18 out) 0
+  assert_eq (th_expect_eq out "world\n" 6 "udb_get1" 8) 1
+
+  assert_eq (th_run_bin_cwd wd bin "data.udb get nope" 17 out) 1
+  assert_eq (th_run_bin_cwd wd bin "data.udb put hello ultra" 24 out) 0
+  assert_eq (th_run_bin_cwd wd bin "data.udb get hello" 18 out) 0
+  assert_eq (th_expect_eq out "ultra\n" 6 "udb_ow" 6) 1
+
+  assert_eq (th_run_bin_cwd wd bin "data.udb del hello" 18 out) 0
+  assert_eq (th_run_bin_cwd wd bin "data.udb get hello" 18 out) 1
+  assert_eq (th_run_bin_cwd wd bin "data.udb put hello reborn" 25 out) 0
+  assert_eq (th_run_bin_cwd wd bin "data.udb get hello" 18 out) 0
+  assert_eq (th_expect_eq out "reborn\n" 7 "udb_res" 7) 1
+
+  # Sorted scan & prefix scan
+  assert_eq (th_run_bin_cwd wd bin "data.udb put user:3 carol" 25 out) 0
+  assert_eq (th_run_bin_cwd wd bin "data.udb put user:1 alice" 25 out) 0
+  assert_eq (th_run_bin_cwd wd bin "data.udb put user:2 bob" 23 out) 0
+  assert_eq (th_run_bin_cwd wd bin "data.udb put item:1 pen" 23 out) 0
+
+  assert_eq (th_run_bin_cwd wd bin "data.udb scan user:" 19 out) 0
+  assert_eq (th_expect_eq out "user:1\talice\nuser:2\tbob\nuser:3\tcarol\n" 37 "udb_prefix" 10) 1
+
+  assert_eq (th_run_bin_cwd wd bin "data.udb scan nomatch:" 22 out) 0
+  assert_eq (bytes_len out) 0
+
+  th_rm_rf wd
+end
+
+test ultradb_compact_batch_and_wal_crash_recovery
+  bin = bytes_new 128
+  assert_eq (th_ensure_bin "ultradb" 7 "examples/ultradb" 16 bin) 1
+  wd = bytes_new 128
+  th_mk_workdir "udb_wal" 7 wd
+
+  out = bytes_new 512
+  # Batch protocol + persistence
+  th_write_rel wd "ops.txt" 7 "PUT k1 v1\nPUT k2 v2\nPUT k1 v1_new\nGET k1\nDEL k2\nGET k2\n" 55
+  cmd = bytes_new 512
+  bytes_push cmd "cd "
+  th_sh_quote cmd (bytes_ptr wd) (bytes_len wd)
+  bytes_push cmd " && "
+  th_sh_quote cmd (bytes_ptr bin) (bytes_len bin)
+  bytes_push cmd " data.udb batch < ops.txt"
+  assert_eq (th_run_sh cmd out) 0
+  assert_eq (th_expect_contains out "v1_new" 6 "udb_batch_k1" 12) 1
+
+  # Verify persisted state across restart
+  assert_eq (th_run_bin_cwd wd bin "data.udb get k1" 15 out) 0
+  assert_eq (th_expect_eq out "v1_new\n" 7 "udb_batch_pers" 14) 1
+  assert_eq (th_run_bin_cwd wd bin "data.udb get k2" 15 out) 1
+
+  # Overwrite repeatedly then compact -> file shrinks, live keys intact
+  for i in 0..8
+    assert_eq (th_run_bin_cwd wd bin "data.udb put k1 payload_repeated_overwrite" 42 out) 0
+  end
+  dbp = bytes_new 160
+  bytes_push dbp (bytes_ptr wd) (bytes_len wd)
+  bytes_push dbp "/data.udb"
+  sz_before = path_stat (bytes_ptr dbp) (bytes_len dbp)
+  assert_eq (th_run_bin_cwd wd bin "data.udb compact" 16 out) 0
+  sz_after = path_stat (bytes_ptr dbp) (bytes_len dbp)
+  assert sz_after > 0
+  assert sz_after < sz_before
+  assert_eq (th_run_bin_cwd wd bin "data.udb get k1" 15 out) 0
+  assert_eq (th_expect_eq out "payload_repeated_overwrite\n" 27 "udb_post_cmp" 12) 1
+
+  # Crash/torn-write tail simulation: append 5 garbage bytes to WAL -> prior committed data survives!
+  raw = file_read (bytes_ptr dbp) (bytes_len dbp)
+  torn = bytes_new ((bytes_len raw) + 8)
+  bytes_push torn (bytes_ptr raw) (bytes_len raw)
+  bytes_push torn "TORN!"
+  file_write (bytes_ptr dbp) (bytes_len dbp) (bytes_ptr torn) (bytes_len torn)
+  assert_eq (th_run_bin_cwd wd bin "data.udb get k1" 15 out) 0
+  assert_eq (th_expect_eq out "payload_repeated_overwrite\n" 27 "udb_torn_rec" 12) 1
+
+  # Stats subcommand + unknown subcommand error
+  assert_eq (th_run_bin_cwd wd bin "data.udb stats" 14 out) 0
+  assert_eq (th_expect_contains out "keys:" 5 "udb_stats" 9) 1
+  assert_ne (th_run_bin_cwd wd bin "data.udb boguscmd" 17 out) 0
+
+  th_rm_rf wd
+end

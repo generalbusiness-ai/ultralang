@@ -1,0 +1,181 @@
+# Pure-UltraLang COI Model Checker & Soundness Audit Suite (zero Python, zero Rust)
+# Ports crates/ultra-check/src/lib.rs, crates/ultra-ir/src/interval.rs,
+# crates/ultra-jit/tests/soundness_audit_e2e.rs, and std_checker_e2e.rs.
+
+use ../cli_harness
+
+io _chk_file (uc:bytes, ld:bytes, wd:bytes, src:bytes, out:bytes) -> i64
+  sp = bytes_new 160
+  bytes_push sp (bytes_ptr wd) (bytes_len wd)
+  bytes_push sp "/chk.ultra"
+  file_write (bytes_ptr sp) (bytes_len sp) (bytes_ptr src) (bytes_len src)
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " check --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd (bytes_ptr sp) (bytes_len sp)
+  bytes_push cmd " 2>&1"
+  return th_run_sh cmd out
+end
+
+io _chk_path (uc:bytes, ld:bytes, path_p:i64, path_l:i64, out:bytes) -> i64
+  cmd = bytes_new 512
+  th_sh_quote cmd (bytes_ptr uc) (bytes_len uc)
+  bytes_push cmd " check --lib-dir "
+  th_sh_quote cmd (bytes_ptr ld) (bytes_len ld)
+  bytes_push_u8 cmd ' '
+  th_sh_quote cmd path_p path_l
+  bytes_push cmd " 2>&1"
+  return th_run_sh cmd out
+end
+
+test checker_irc_ghost_member_bug_and_fix
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "chk_irc" 7 wd
+  out = bytes_new 512
+
+  buggy = bytes_new 512
+  bytes_push buggy "state IRC\n"
+  bytes_push buggy "tbl clients cap 4 cols 1\n"
+  bytes_push buggy "rel members cap 8 arity 2\n"
+  bytes_push buggy "tx CONNECT (cid:0..3)\n"
+  bytes_push buggy "  tbl_put clients cid 1\n"
+  bytes_push buggy "end\n"
+  bytes_push buggy "tx JOIN (cid:0..3, ch:0..1)\n"
+  bytes_push buggy "  guard (tbl_has clients cid)\n"
+  bytes_push buggy "  rel_add members cid ch\n"
+  bytes_push buggy "end\n"
+  bytes_push buggy "tx DROP (cid:0..3)\n"
+  bytes_push buggy "  tbl_del clients cid\n"
+  bytes_push buggy "end\n"
+  bytes_push buggy "inv no_ghosts no_dangling members 0 clients\n"
+
+  assert_ne (_chk_file uc ld wd buggy out) 0
+  assert_eq (th_expect_contains out "FAIL invariant:no_ghosts" 24 "irc_bug" 7) 1
+
+  fixed = bytes_new 512
+  bytes_push fixed "state IRC\n"
+  bytes_push fixed "tbl clients cap 4 cols 1\n"
+  bytes_push fixed "rel members cap 8 arity 2\n"
+  bytes_push fixed "tx CONNECT (cid:0..3)\n"
+  bytes_push fixed "  tbl_put clients cid 1\n"
+  bytes_push fixed "end\n"
+  bytes_push fixed "tx JOIN (cid:0..3, ch:0..1)\n"
+  bytes_push fixed "  guard (tbl_has clients cid)\n"
+  bytes_push fixed "  rel_add members cid ch\n"
+  bytes_push fixed "end\n"
+  bytes_push fixed "tx DROP (cid:0..3)\n"
+  bytes_push fixed "  rel_del_where members 0 cid\n"
+  bytes_push fixed "  tbl_del clients cid\n"
+  bytes_push fixed "end\n"
+  bytes_push fixed "inv no_ghosts no_dangling members 0 clients\n"
+
+  assert_eq (_chk_file uc ld wd fixed out) 0
+  assert_eq (th_expect_contains out "exhaustive:true" 15 "irc_fix" 7) 1
+
+  th_rm_rf wd
+end
+
+test checker_scalar_fn_in_tx_and_expr_conservation_invariants
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "chk_fn" 6 wd
+  out = bytes_new 512
+
+  # 1. Scalar fn call inside tx catches violation & clamped version passes exhaustively
+  buggy = bytes_new 512
+  bytes_push buggy "state S\nreg x 0..10 0\nfn add_five (v:0..10) -> i64\n  add v 5\nend\ntx INC ()\n  cur = reg_get x\n  nxt = call add_five cur\n  reg_set x nxt\nend\ninv stays_under_8 reg_bound x < 8\n"
+  assert_ne (_chk_file uc ld wd buggy out) 0
+  assert_eq (th_expect_contains out "stays_under_8" 13 "fn_tx_bug" 9) 1
+
+  fixed = bytes_new 512
+  bytes_push fixed "state S\nreg x 0..10 0\nfn add_five (v:0..10) -> i64\n  add v 5\nend\ntx INC ()\n  cur = reg_get x\n  nxt = call add_five cur\n  clamped = min nxt 7\n  reg_set x clamped\nend\ninv stays_under_8 reg_bound x < 8\n"
+  assert_eq (_chk_file uc ld wd fixed out) 0
+  assert_eq (th_expect_contains out "exhaustive:true" 15 "fn_tx_fix" 9) 1
+
+  # 2. General expr conservation invariant (a + b == 4)
+  cons_ok = bytes_new 512
+  bytes_push cons_ok "state Bank\nreg a 0..4 4\nreg b 0..4 0\ntx XFER_AB ()\n  guard (reg_get a) > 0\n  reg_set a ((reg_get a) - 1)\n  reg_set b ((reg_get b) + 1)\nend\ntx XFER_BA ()\n  guard (reg_get b) > 0\n  reg_set b ((reg_get b) - 1)\n  reg_set a ((reg_get a) + 1)\nend\ninv conserved expr (reg_get a) + (reg_get b) == 4\n"
+  assert_eq (_chk_file uc ld wd cons_ok out) 0
+  assert_eq (th_expect_contains out "states:5 exhaustive:true" 24 "cons_ok" 7) 1
+
+  cons_bad = bytes_new 512
+  bytes_push cons_bad "state Bank\nreg a 0..4 4\nreg b 0..4 0\ntx LEAK ()\n  guard (reg_get a) > 0\n  reg_set a ((reg_get a) - 1)\nend\ninv conserved expr (reg_get a) + (reg_get b) == 4\n"
+  assert_ne (_chk_file uc ld wd cons_bad out) 0
+  assert_eq (th_expect_contains out "conserved" 9 "cons_bad" 8) 1
+
+  th_rm_rf wd
+end
+
+test checker_coi_slicing_and_firecracker_soundness_bounds
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "chk_coi" 7 wd
+  out = bytes_new 512
+
+  # 1. COI slicing ignores cosmetic tick 0..1000000000 and proves exhaustively
+  coi = bytes_new 1024
+  bytes_push coi "state Service\n"
+  bytes_push coi "reg tick 0..1000000000 0\n"
+  bytes_push coi "reg client_cnt 0..2 0\n"
+  bytes_push coi "tbl clients cap 2 (authed, nick_ptr, fd)\n"
+  bytes_push coi "rel rooms cap 4 arity 2\n"
+  bytes_push coi "tx TICK ()\n  reg_set tick (min (add (reg_get tick) 1) 1000000000)\nend\n"
+  bytes_push coi "tx CONNECT (cid:0..1, nptr:i64, fd:0..1000)\n  guard (not (tbl_has clients cid))\n  tbl_put clients cid 0 nptr fd\n  reg_set client_cnt (tbl_count clients)\nend\n"
+  bytes_push coi "tx AUTH (cid:0..1)\n  guard (tbl_has clients cid)\n  np = tbl_get clients cid nick_ptr\n  fd = tbl_get clients cid fd\n  tbl_put clients cid 1 np fd\nend\n"
+  bytes_push coi "tx JOIN (cid:0..1, room:0..1)\n  guard (tbl_has clients cid)\n  guard (eq (tbl_get clients cid authed) 1)\n  rel_add rooms cid room\nend\n"
+  bytes_push coi "tx DROP (cid:0..1)\n  guard (tbl_has clients cid)\n  rel_del_where rooms 0 cid\n  tbl_del clients cid\n  reg_set client_cnt (tbl_count clients)\nend\n"
+  bytes_push coi "inv no_ghosts no_dangling rooms 0 clients\n"
+  bytes_push coi "inv authed_only col_implies_no_rel clients authed 0 rooms 0\n"
+  bytes_push coi "inv cnt_sync count_eq tbl clients client_cnt\n"
+  bytes_push coi "inv tick_nonneg reg_bound tick >= 0\n"
+  assert_eq (_chk_file uc ld wd coi out) 0
+  assert_eq (th_expect_contains out "exhaustive:true" 15 "coi_slice" 9) 1
+
+  # 2. Firecracker Audit Finding 1: observable param domain > 6 MUST report exhaustive:false!
+  trunc_p = bytes_new 512
+  bytes_push trunc_p "state ParamAudit\nreg v 0..20 0\ntx SET (p:0..20)\n  guard p <= 15\n  reg_set v p\nend\ninv ok reg_bound v <= 15\n"
+  assert_eq (_chk_file uc ld wd trunc_p out) 0
+  assert_eq (th_expect_contains out "exhaustive:false" 16 "audit_param" 11) 1
+
+  # 3. Firecracker Audit Finding 2: post-COI container cap > 8 MUST report exhaustive:false!
+  trunc_c = bytes_new 512
+  bytes_push trunc_c "state CapAudit\ntbl items cap 16 cols 1\nreg cnt 0..16 0\ntx PUT (k:0..2)\n  tbl_put items k 1\n  reg_set cnt (tbl_count items)\nend\ninv sync count_eq tbl items cnt\n"
+  assert_eq (_chk_file uc ld wd trunc_c out) 0
+  assert_eq (th_expect_contains out "exhaustive:false" 16 "audit_cap" 9) 1
+
+  th_rm_rf wd
+end
+
+test checker_real_server_corpus_exact_coi_parity
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  out = bytes_new 512
+
+  # Verify all 8 server schemas (exact COI state counts + honest exhaustive flags!)
+  assert_eq (_chk_path uc ld "examples/ultrahttp" 18 out) 0
+  assert_eq (th_expect_contains out "states:1038 exhaustive:true" 27 "coi_uhttp" 9) 1
+
+  assert_eq (_chk_path uc ld "examples/ultraproxy" 19 out) 0
+  assert_eq (th_expect_contains out "states:4148 exhaustive:true" 27 "coi_uproxy" 10) 1
+
+  assert_eq (_chk_path uc ld "examples/ultraredis" 19 out) 0
+  assert_eq (th_expect_contains out "states:1561 exhaustive:true" 27 "coi_uredis" 10) 1
+
+  assert_eq (_chk_path uc ld "examples/chat_server" 20 out) 0
+  assert_eq (th_expect_contains out "states:8320 exhaustive:false" 28 "coi_chat" 8) 1
+
+  assert_eq (_chk_path uc ld "examples/http_server" 20 out) 0
+  assert_eq (th_expect_contains out "states:64 exhaustive:false" 26 "coi_http" 8) 1
+
+  assert_eq (_chk_path uc ld "examples/rate_limiter" 21 out) 0
+  assert_eq (th_expect_contains out "states:64 exhaustive:false" 26 "coi_rl" 6) 1
+
+  assert_eq (_chk_path uc ld "examples/redis" 14 out) 0
+  assert_eq (th_expect_contains out "states:64 exhaustive:false" 26 "coi_redis" 9) 1
+
+  assert_eq (_chk_path uc ld "examples/task_queue" 19 out) 0
+  assert_eq (th_expect_contains out "states:12352 exhaustive:false" 29 "coi_tq" 6) 1
+end
