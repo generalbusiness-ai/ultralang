@@ -24,7 +24,7 @@ import bootstrap as boot
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "crates/ultra-jit/tests/fixtures/pure_fn_calls.ultra"
-INPUTS = (-100, -7, 0, 1, 9, 100)
+INPUTS = (-100, -7, -1, 0, 1, 9, 100)
 NEGATIVE_BODIES = {
     "missing-callee": "call",
     "non-name-callee": "call 7",
@@ -54,6 +54,25 @@ def integer_lines(values) -> bytes:
     return "".join(f"{value}\n" for value in values).encode()
 
 
+def expected_boundaries(x: int) -> bytes:
+    truth = int(x != 0)
+    conditional = 7 if truth else 9
+    values = [conditional, x, x, x] * 2
+    rhs = [7 if x + 1 else 9, x + 3, x + 3, x + 3,
+           conditional, truth, truth, truth]
+    values += rhs * 2
+    values += [15 if truth else 17, x, x, x if truth else 11, x]
+    values += [truth, truth, 10 if x == 0 else 20, 30 if x == 0 else 40,
+               2, 2, 2, 2, x & 7, x | 2]
+    return integer_lines(values)
+
+
+def expected_keyword_callees(x: int) -> bytes:
+    values = [x + offset for offset in range(1, 12)]
+    values += [x + 4, 7 if x + 1 else 9, x + 2, x + 3, x + 4]
+    return integer_lines(values)
+
+
 @dataclass(frozen=True)
 class PositiveCase:
     name: str
@@ -67,6 +86,10 @@ POSITIVE_CASES = (
                  lambda x: integer_lines((x + 1, 2*x, 2*x + 1, x + 1, x + 1, x))),
     PositiveCase("pure-fn-named-call", FIXTURE.with_name("pure_fn_named_call.ultra"),
                  lambda x: integer_lines((3*x, 3*x))),
+    PositiveCase("explicit-call-boundaries", FIXTURE.with_name("explicit_call_boundaries.ultra"),
+                 expected_boundaries),
+    PositiveCase("explicit-keyword-callees", FIXTURE.with_name("explicit_keyword_callees.ultra"),
+                 expected_keyword_callees),
 )
 
 
@@ -150,7 +173,9 @@ def positive_cases(runner: Runner, rust_ultra: Path, producers: list[Path], host
                 engines=["rust-jit", "rust-aot", "native-S2", "native-S3"],
                 scalar_arities=list(range(9)), nested_calls=True, io_fn_fn=True,
                 explicit_callee_shadowing=True, local_call_expression_heads=True,
-                named_io_keyword_callees=True, local_io_call_expression_heads=True)
+                named_io_keyword_callees=True, local_io_call_expression_heads=True,
+                all_eight_inline_boundaries=True, nested_and_infix_boundaries=True,
+                keyword_callee_names_not_globally_reserved=True)
 
 
 def negative_cases(runner: Runner, rust_ultra: Path, producers: list[Path], host: boot.NativeHost):
@@ -166,6 +191,13 @@ def negative_cases(runner: Runner, rust_ultra: Path, producers: list[Path], host
         "io main ()\n  println (call side 4)\n  return 0\n")
     sources["explicit-io-pure-target"] = (declarations +
         "io main ()\n  println (io_call leaf1 4)\n  return 0\n")
+    for keyword in ("call", "io_call"):
+        for context in ("head", "inline"):
+            expression = f"{keyword} unknown_fn"
+            if context == "inline":
+                expression = f"if 1 then {expression} else 9 end"
+            sources[f"local-unknown-{keyword}-{context}"] = (
+                f"io main ()\n  {keyword} = 1\n  println ({expression})\n  return 0\n")
     for name, content in sources.items():
         source = runner.out / f"{name}.ultra"
         source.write_text(content)
@@ -177,6 +209,8 @@ def negative_cases(runner: Runner, rust_ultra: Path, producers: list[Path], host
                                 f"native-reject-S{number}-{name}", status=1)
             if output.exists() or result.stdout or b"compile error" not in result.stderr:
                 raise RuntimeError(f"invalid call did not fail before emission: {name}")
+            if name.startswith("local-unknown-") and b"undefined function in call" not in result.stderr:
+                raise RuntimeError(f"non-delimiter unknown callee was not resolved as a call: {name}")
     return dict(cases=list(sources), engines=["rust-check", "native-S2", "native-S3"],
                 purity_rejected_before_emission=True)
 

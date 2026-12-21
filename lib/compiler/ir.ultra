@@ -1709,12 +1709,26 @@ io __u_parse_explicit_call (c:__UComp, end_pos, callee_pos, targets)
   end
   return __u_parse_fn_call c end_pos fid callee_pos
 
+# Inline-if subexpressions have different stopping keywords: condition (1),
+# then/elif value (2), else value (3). Zero means no enclosing inline boundary.
+# Keep this scoped: these words can still be explicit callee names elsewhere.
+io __u_inline_boundary (c:__UComp, idx, inline_stop)
+  if inline_stop == 1
+    return __u_tok_eq c idx "then" 4
+  elif inline_stop == 2
+    return (__u_tok_eq c idx "elif" 4) != 0 || (__u_tok_eq c idx "else" 4) != 0 || (__u_tok_eq c idx "end" 3) != 0
+  elif inline_stop == 3
+    return __u_tok_eq c idx "end" 3
+  end
+  return 0
+
 # Operands preserve local call/io_call variables; parentheses start a new expression.
 io __u_parse_atom (c:__UComp, end_pos)
-  return __u_parse_atom_context c end_pos 0
+  return __u_parse_atom_context c end_pos 0 0
 
-# Expression heads can introduce explicit calls even when the keyword is a local.
-io __u_parse_atom_context (c:__UComp, end_pos, expression_head)
+# Expression heads can introduce explicit calls unless the next word ends this
+# subexpression. Parentheses reset inline_stop; nested inline ifs own their stops.
+io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
   c.last_expr_kind = 0
   c.last_str_id = -1
   if c.had_err != 0 || c.tpos >= end_pos
@@ -1784,7 +1798,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head)
   # Inline `if <cond> then <a> (elif <c2> then <a2>)* else <b> end`
   if k == 1 && (__u_tok_eq c pos "if" 2) != 0
     c.tpos = pos + 1
-    cond_s = __u_parse_expr c end_pos 1
+    cond_s = __u_parse_expr_context c end_pos 1 1
     if c.had_err != 0 || c.tpos >= end_pos || (__u_tok_eq c c.tpos "then" 4) == 0
       __u_err c "inline if expects `then`" 24
       return 0
@@ -1792,7 +1806,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head)
     c.tpos = c.tpos + 1
     res = __u_alloc_tmp c
     jz_pc = __u_emit c 27 cond_s 0 0
-    ts = __u_parse_expr c end_pos 1
+    ts = __u_parse_expr_context c end_pos 1 2
     res_k = c.last_expr_kind
     __u_emit c 2 res ts 0
     cv:vec = c.code
@@ -1801,14 +1815,14 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head)
       vec_push end_jmps (__u_emit c 26 0 0 0)
       __u_patch_jmp c jz_pc (vec_len cv)
       c.tpos = c.tpos + 1
-      econd = __u_parse_expr c end_pos 1
+      econd = __u_parse_expr_context c end_pos 1 1
       if c.had_err != 0 || c.tpos >= end_pos || (__u_tok_eq c c.tpos "then" 4) == 0
         __u_err c "inline elif expects `then`" 26
         return 0
       end
       c.tpos = c.tpos + 1
       jz_pc = __u_emit c 27 econd 0 0
-      ets = __u_parse_expr c end_pos 1
+      ets = __u_parse_expr_context c end_pos 1 2
       if c.last_expr_kind != res_k; res_k = 0; end
       __u_emit c 2 res ets 0
     end
@@ -1819,7 +1833,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head)
     c.tpos = c.tpos + 1
     vec_push end_jmps (__u_emit c 26 0 0 0)
     __u_patch_jmp c jz_pc (vec_len cv)
-    es = __u_parse_expr c end_pos 1
+    es = __u_parse_expr_context c end_pos 1 3
     if c.last_expr_kind != res_k; res_k = 0; end
     __u_emit c 2 res es 0
     if c.had_err != 0 || c.tpos >= end_pos || (__u_tok_eq c c.tpos "end" 3) == 0
@@ -1883,7 +1897,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head)
       __u_patch_jmp c jmp_sel (vec_len cv_sel)
       return res
     end
-    named_call_head = expression_head != 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 1
+    named_call_head = expression_head != 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 1 && (__u_inline_boundary c (pos + 1) inline_stop) == 0
     if (__u_tok_eq c pos "call" 4) != 0 && (named_call_head != 0 || (map_has c.loc_map np nl) == 0)
       return __u_parse_explicit_call c end_pos (pos + 1) c.pure_fn_map
     end
@@ -2568,9 +2582,14 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head)
   __u_err c "unexpected token in expression" 30
   return 0
 
-# Precedence-climbing infix expression parser (with true short-circuiting `&&` and `||`).
+# Statement/header expressions are already bounded by end_pos. Only inline if
+# needs keyword stops; keep them through every infix/short-circuit RHS descent.
 io __u_parse_expr (c:__UComp, end_pos, min_prec)
-  lhs = __u_parse_atom_context c end_pos 1
+  return __u_parse_expr_context c end_pos min_prec 0
+
+# Precedence-climbing infix expression parser (with true short-circuiting `&&` and `||`).
+io __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop)
+  lhs = __u_parse_atom_context c end_pos 1 inline_stop
   if c.had_err != 0
     return 0
   end
@@ -2591,7 +2610,7 @@ io __u_parse_expr (c:__UComp, end_pos, min_prec)
       dst = __u_alloc_tmp c
       __u_emit c 1 dst 0 0
       jz1 = __u_emit c 27 lhs 0 0
-      rhs = __u_parse_expr c end_pos (prec + 1)
+      rhs = __u_parse_expr_context c end_pos (prec + 1) inline_stop
       if c.had_err != 0; return 0; end
       jz2 = __u_emit c 27 rhs 0 0
       __u_emit c 1 dst 1 0
@@ -2611,7 +2630,7 @@ io __u_parse_expr (c:__UComp, end_pos, min_prec)
       jz1 = __u_emit c 27 lhs 0 0
       j_ok1 = __u_emit c 26 0 0 0
       __u_patch_jmp c jz1 (vec_len cv)
-      rhs = __u_parse_expr c end_pos (prec + 1)
+      rhs = __u_parse_expr_context c end_pos (prec + 1) inline_stop
       if c.had_err != 0; return 0; end
       jz2 = __u_emit c 27 rhs 0 0
       j_ok2 = __u_emit c 26 0 0 0
@@ -2631,7 +2650,7 @@ io __u_parse_expr (c:__UComp, end_pos, min_prec)
       __u_err c "static division by zero" 23
       return 0
     end
-    rhs = __u_parse_expr c end_pos (prec + 1)
+    rhs = __u_parse_expr_context c end_pos (prec + 1) inline_stop
     if c.had_err != 0
       return 0
     end
