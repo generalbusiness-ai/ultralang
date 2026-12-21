@@ -11,13 +11,14 @@
 Give native run/test callers one runtime-owned private directory and one artifact,
 managed by an opaque generation-checked process-local capability. Creation,
 writing/sealing, and structured normal disposal are intrinsic operations; callers
-never supply a cleanup pathname. The proposed normal-cleanup contract requires a
-cooperative trusted namespace, including same-UID parents, children, and background
-processes. That threat-model condition needs an explicit coordinator/user decision;
-it is not permission inferred from `0700` or consumer agreement. This is not a
-container, a hostile-child sandbox, an atomic compare-and-unlink primitive, or a
-claim of FD-backed execution on macOS. Consumer feedback does not approve API/ID
-allocation, implementation, production scope, or exclusion of hostile actors.
+never supply a cleanup pathname. For the initial experiment only, the clarified
+scope assumes cooperative trusted workspace/process participants, including
+same-UID parents, children, and background processes. This is an operational
+precondition, not protection against hostile same-UID actors, a strong sealed-image
+identity guarantee, or approval of a broader production threat model. `0700` does
+not provide that isolation. This is not a container, an atomic compare-and-unlink
+primitive, or FD-backed execution on macOS. Scope clarification and consumer
+feedback do not approve API/ID allocation, runtime implementation, or cutover.
 
 ## Motivation and Scope
 
@@ -63,7 +64,7 @@ real enforced boundary. Prefer these three explicit, small public operations:
 | --- | --- | --- |
 | `temp_artifact_new(parent_ptr, parent_len, path_out, path_capacity)` | 4 | 114 / 97 |
 | `temp_artifact_seal(cap, data_ptr, data_len)` | 3 | 115 / 98 |
-| `temp_artifact_dispose(cap)` | 1 | 116 / 99 |
+| `temp_artifact_dispose(cap, cleanup_policy)` | 2 | 116 / 99 |
 
 Only RFD0017 is allocated. The previously tentative private 114/97 reservation
 must be confirmed for this public shape; 115/116 and 98/99 require explicit ACK.
@@ -75,8 +76,11 @@ Rust extern tables must be counted from actual entries, not an assumed increment
 
 ### Results
 
-`new` returns a positive opaque capability, never zero, on success. `seal` and
-`dispose` return zero on success. Negative results are:
+`new` returns a positive opaque capability, never zero, on success. `seal` returns
+zero on success. Disposal's named result domain is `Removed = 0` or
+`ReleasedWithoutRemoval = 1`; both require successful close-once release. The
+latter means no directory entries were removed by this call, not an assertion
+that particular entries still exist or remain owned. Negative results are:
 
 - `-1`: invalid arguments/capability/state, or setup failure with no remaining
   owned resources known after completed cleanup. Invalid requests have no effects.
@@ -108,15 +112,20 @@ status = temp_artifact_seal cap (bytes_ptr executable) (bytes_len executable)
 # alive. Save any launch/program result instead of exiting before disposal.
 # This path-based launch is NOT an FD-backed launch or an intrinsic Launched state.
 
-cleanup = temp_artifact_dispose cap
-# Report original and cleanup errors deliberately, then return/exit once.
+# Proposed cleanup policy: 0=RemoveOwned, 1=LeaveEntriesAndClose.
+# If a path-call error leaves outstanding use uncertain, select 1 instead.
+cleanup_policy = 0
+cleanup = temp_artifact_dispose cap cleanup_policy
+# Handle 0=removed, 1=released without removal, or negative cleanup error.
+# Preserve the original operation outcome, then report and return/exit once.
 ```
 
 The actual caller must validate all results. Resource-owning frontend orchestration
 must return outcomes instead of calling exit-on-error helpers while a capability
 is live. For each successfully acquired capability, the top level attempts disposal
-exactly once, preserves both operation and cleanup outcomes, then reports and exits. Runtime setup failures, write/seal
-failures, negative execv errors, nonzero child status, and successful child return
+exactly once, preserves both operation and cleanup outcomes, then reports and
+exits. Runtime setup failures, write/seal failures, negative execv errors,
+nonzero child status, and successful child return
 all require explicit normal cleanup paths. An interrupted/killed CLI is different.
 
 Reporter and test-per-process frontends must use this same real workspace
@@ -153,8 +162,9 @@ arena is unsupported in the initial scope.
 
 Serialize runtime operations on a record; correctness comes before concurrency
 optimizations. That lock is not a launch lease: the caller must serialize the
-whole seal/spawn/wait/dispose lifetime and prevent disposal while any user still
-needs the workspace. Retain FDs until the corresponding normal cleanup step, with
+whole seal/spawn/wait/dispose lifetime and prevent `RemoveOwned` disposal while
+any user still needs the workspace. `LeaveEntriesAndClose` releases authority
+without removing entries when outstanding use is uncertain. Retain FDs until the corresponding normal cleanup step, with
 close-on-exec set atomically on acquisition. No runtime FD numbers are exposed.
 
 The states are:
@@ -164,7 +174,7 @@ new success -> Open
 Open + invalid seal input -> Open (no effects)
 Open + complete write/chmod -> Sealed
 Open + post-write/seal failure -> Failed
-Open | Sealed | Failed + disposal attempt -> Closed (token invalidated)
+Open | Sealed | Failed + accepted-policy disposal -> Closed (token invalidated)
 ```
 
 Sealing is one-shot. No append, reset, truncate, reopen, or retry of a partially
@@ -239,32 +249,60 @@ The runtime does not know whether a copied path was passed to execv, whether
 launch succeeded, or whether descendants continue using that path. NativeCLI owns
 invoking execv after seal, retaining the capability until its synchronous
 launch/wait returns, and disposing afterward.
-The child and any descendants must stop using the workspace before disposal and
-must not mutate its namespace or retained descriptors.
+The child and any descendants must stop using the workspace before `RemoveOwned`
+disposal and must not mutate its namespace or retained descriptors. If the caller
+cannot establish that use has ended, it chooses `LeaveEntriesAndClose` instead.
+
+Any frontend observation must be named as a `PathLaunchAttempt` or
+`PathLaunchCompletion`, conditional on the cooperative assumptions, never
+`SealedIdentityLaunched`. An attempt means the caller invoked the path-based
+primitive; it does not attest that an image started. A negative scalar result is
+not a phase-tagged proof that no child was launched: preparation, spawn, wait, or
+cleanup can fail. Preserve the actual result without inventing phase/identity
+facts.
 
 macOS path-only spawning remains path-only. Identity checks followed by execve do
-not become atomic FD execution. If an FD-backed launch or hostile-mutator guarantee
-is required, this scope is unsupported until the launch primitive/platform can
-supply it; do not relabel the path flow as such.
+not become atomic FD execution. No `/dev/fd`, inherited-descriptor alias, or FEXEC
+workaround is proposed or approved. If an FD-backed launch or hostile-mutator
+guarantee is required, this scope is unsupported until a separately reviewed
+primitive/platform can actually supply it; do not relabel the path flow as such.
 
 ### Normal Disposal and Namespace Mutations
 
-Dispose accepts only a runtime capability. Under the cooperative namespace it may
-unlink the one expected owned artifact through the private-directory FD, remove
-the expected private directory through the retained parent FD, and close retained
-FDs once. Keep descriptors while checking/removing owned entries. Do not recurse,
+Dispose accepts a runtime capability and one explicit cleanup policy, not a
+pathname. The proposed semantic policy choices are:
+
+- `RemoveOwned = 0`: caller has established that workspace use has ended. Under
+  the cooperative assumptions, remove only known owned entries as described below.
+- `LeaveEntriesAndClose = 1`: make no namespace changes; close the retained FDs
+  once and invalidate the capability. Return `ReleasedWithoutRemoval = 1` only if
+  all closes succeed; a close failure remains `-3` with uncertain FD lifetime.
+
+Reject other policy values with `-1` before effects or capability consumption.
+This policy is cleanup intent, not a Boolean assertion that launch happened.
+A scalar negative `proc_execv` result can follow a wait/cleanup error and does not
+prove that no child started. If outstanding workspace use cannot be established
+as ended, select `LeaveEntriesAndClose`, report possible residue, and do not turn
+that uncertainty into permission to remove names. No process recovery, kill,
+wait-any, or janitor operation is added.
+
+For `RemoveOwned`, the runtime may unlink the one expected owned artifact through
+the private-directory FD, remove the expected private directory through the
+retained parent FD, and close retained FDs once. Keep descriptors while checking/removing owned entries. Do not recurse,
 walk a prefix, search for moved files, follow symlinks, or unlink caller-provided
 paths. Unexpected directory contents are residue, not additional cleanup work.
 
-Observed renames, missing entries, replacements, unexpected contents, close errors,
-or an unstable parent path produce `-3` and appropriate residue. On an observed
+During `RemoveOwned`, observed renames, missing entries, replacements, unexpected
+contents, close errors, or an unstable parent path produce `-3` and appropriate
+residue. On an observed
 foreign replacement, do not unlink that entry or search for the original inode;
 close only still-owned descriptors. No check-inode-then-unlink atomic guarantee is
 claimed: the namespace must remain cooperative between inspection and deletion.
 If hostile concurrent mutators are part of the requirement, leave residue or fail
 unsupported rather than attempt to prove conditional deletion with a stat check.
 
-Every disposal attempt invalidates the capability, even on error. Cleanup may
+Every accepted-policy disposal attempt on a live capability invalidates it, even
+on an operation or close error. Cleanup may
 have removed some owned entries before an error. A close failure can leave an
 uncertain descriptor lifetime until process exit; a second call must not close a
 reused FD. The caller reports that result without treating a stale token as retry
@@ -325,6 +363,9 @@ a source-identical old-backend bridge whose hash differs.
   as proof against hostile mutation between a check and unlink.
 - Normal completion and every setup/write/seal/spawn/wait error cleanup path;
   injected unlink/rmdir/close failures explicitly return residue/uncertainty.
+  Both cleanup policies must close once/invalidate the handle; leave-entries
+  policy must perform zero unlink/rmdir calls, and invalid policy must consume
+  neither the capability nor its descriptors.
 - A cooperative child with a valid sealed path; cleanup after its normal return,
   nonzero status, signal termination observed by its parent, and launch failure.
 - A separately owned supervisor killed after reporting its exact workspace path:
@@ -340,15 +381,18 @@ anchored lifetime; a caller-supplied Launched flag would invent an unverified
 state. A general container/recursive workspace manager is unnecessary for one
 native executable.
 
-Consumer agreement is feedback on this proposal, not authority to approve its
-threat model. Coordinator/user acceptance must state whether hostile same-UID
-mutators are in scope; `0700` does not resolve that question. If they are required,
-the current pathname-launch and check-then-unlink protocol cannot be relabeled as
-an identity-bound launch or an atomic safe-deletion guarantee. Revise the design
-or leave residue/report unsupported rather than assume those guarantees.
+The initial experimental scope is cooperative trusted workspace/processes only;
+consumer agreement or `0700` must not be advertised as hostile-same-UID protection.
+A broader production threat model remains unapproved. If hostile mutators become
+a requirement, the current pathname-launch and check-then-unlink protocol cannot
+be relabeled as an identity-bound launch or an atomic safe-deletion guarantee.
+Revise the design or leave residue/report unsupported rather than assume those
+guarantees.
 
 Please ACK or revise the three public signatures, the two additional builtin/
 native reservations, runtime-checked handle representation, explicit parent/buffer
-contract, fixed `0700` seal policy, Failed/Closed semantics, and the threat model
-and cooperative normal-cleanup limits before runtime implementation. There is no request to integrate, push, deploy, modify bootstrap
-policy, or weaken existing NativeCLI containment gates.
+contract, fixed `0700` seal policy, Failed/Closed semantics, the two-argument
+disposal policy/results, and cooperative normal-cleanup limits before runtime
+implementation. The clarified initial scope
+is not that API/ID/runtime approval. There is no request to integrate, push,
+deploy, modify bootstrap policy, or weaken existing NativeCLI containment gates.
