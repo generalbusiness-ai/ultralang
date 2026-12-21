@@ -48,20 +48,11 @@ mod unix {
         }
 
         fn write(&mut self, fd: i32, data: i64, len: usize) -> Result<usize, i32> {
-            let written = unsafe { libc::write(fd, data as *const libc::c_void, len) };
-            if written < 0 {
-                Err(errno())
-            } else {
-                Ok(written as usize)
-            }
+            crate::artifact_io::write(fd, data, len)
         }
 
         fn chmod(&mut self, fd: i32, mode: libc::mode_t) -> Result<(), i32> {
-            if unsafe { libc::fchmod(fd, mode) } < 0 {
-                Err(errno())
-            } else {
-                Ok(())
-            }
+            crate::artifact_io::chmod(fd, mode)
         }
 
         fn close(&mut self, fd: i32) -> Result<(), i32> {
@@ -74,16 +65,17 @@ mod unix {
     }
 
     fn finish(ops: &mut impl FileOps, fd: i32, request: &Request) -> bool {
-        let mut offset = 0;
-        while offset < request.len {
-            let count = (request.len - offset).min(1024 * 1024);
-            match ops.write(fd, request.data + offset as i64, count) {
-                Ok(n) if n > 0 && n <= count => offset += n,
-                Err(libc::EINTR) => continue,
-                _ => return false,
-            }
-        }
-        ops.chmod(fd, request.mode).is_ok()
+        crate::artifact_io::write_and_chmod(
+            ops,
+            crate::artifact_io::FdPayload {
+                fd,
+                address: request.data,
+                len: request.len,
+                mode: request.mode,
+            },
+            FileOps::write,
+            FileOps::chmod,
+        )
     }
 
     fn publish(ops: &mut impl FileOps, request: &Request) -> i64 {
