@@ -22,15 +22,20 @@ mkdir -m 700 "$out"
 fixture="$out/source ' quoted"
 compiler="$out/compiler ' quoted"
 cp -p "$s3" "$compiler"
-mkdir -p "$fixture/lib" "$fixture/tests" "$fixture/examples/app/tests"
+mkdir -p "$fixture/lib" "$fixture/tests/lang" "$fixture/tests/compiler" \
+  "$fixture/tests/fixtures" "$fixture/tests/native_cli/fixtures" "$fixture/examples/app/tests"
 printf '%s\n' 'test library' '  assert_eq 2 2' 'end' >"$fixture/lib/lib.ultra"
-printf '%s\n' 'use ../lib' 'test shared' '  assert_eq 3 3' 'end' >"$fixture/tests/shared.ultra"
-printf '%s\n' 'use ./shared' 'use ../lib' 'test root' '  assert_eq 4 4' 'end' >"$fixture/tests/root.ultra"
-printf '%s\n' 'use ../../../tests/shared' 'test example' '  assert_eq 5 5' 'end' >"$fixture/examples/app/tests/suite.ultra"
+printf '%s\n' 'use ../../lib' 'test shared' '  assert_eq 3 3' 'end' >"$fixture/tests/lang/shared.ultra"
+printf '%s\n' 'use ./shared' 'use ../../lib' 'test root' '  assert_eq 4 4' 'end' >"$fixture/tests/lang/root.ultra"
+printf '%s\n' 'test compiler' '  assert_eq 6 6' 'end' >"$fixture/tests/compiler/compiler.ultra"
+printf '%s\n' 'use ../../../tests/lang/shared' 'test example' '  assert_eq 5 5' 'end' >"$fixture/examples/app/tests/suite.ultra"
+# Both negative-fixture trees must stay outside positive discovery.
+printf '%s\n' 'use deliberately_missing_fixture' >"$fixture/tests/fixtures/negative.ultra"
+printf '%s\n' 'use deliberately_missing_native_fixture' >"$fixture/tests/native_cli/fixtures/negative.ultra"
 "$out/driver" "$compiler" "$fixture" "$out/imports ' quoted" >"$out/imports.log" 2>&1
-# This fixture has 4 source tests but 7 actual executions across 3 commands:
-# lib=1, tests=3 (1 imported), suite=3 (2 imported).
-grep -F '"expected_tests":7,"imported_tests":3' "$out/imports ' quoted/pure-test-inventory.json" >"$out/import-count-check.log"
+# Five source tests produce eight executions across four positive commands:
+# lib=1, lang=3 (1 imported), compiler=1, suite=3 (2 imported).
+grep -F '"expected_tests":8,"imported_tests":3' "$out/imports ' quoted/pure-test-inventory.json" >"$out/import-count-check.log"
 
 # A compiler process failure must not erase its actual status or prevent the
 # remaining corpus invocations and controlled negatives from being recorded.
@@ -56,13 +61,13 @@ grep -F '"exit_code":7' "$out/failure/calls.jsonl" >"$out/failure-status-check.l
 grep -F '"failed_gates":1' "$out/failure/pure-test-inventory.json" >"$out/failure-inventory-check.log"
 
 # An unknown import and a symlink cannot silently shrink the inventory.
-printf '%s\n' 'use absent_module' >>"$fixture/tests/root.ultra"
+printf '%s\n' 'use absent_module' >>"$fixture/tests/lang/root.ultra"
 if "$out/driver" "$compiler" "$fixture" "$out/missing-import" >"$out/missing-import.log" 2>&1; then
   printf '%s\n' 'ERROR: missing imported module was accepted' >&2
   exit 1
 fi
-printf '%s\n' 'use ./shared' 'use ../lib' 'test root' '  assert_eq 4 4' 'end' >"$fixture/tests/root.ultra"
-ln -s shared.ultra "$fixture/tests/symlink.ultra"
+printf '%s\n' 'use ./shared' 'use ../../lib' 'test root' '  assert_eq 4 4' 'end' >"$fixture/tests/lang/root.ultra"
+ln -s shared.ultra "$fixture/tests/lang/symlink.ultra"
 if "$out/driver" "$compiler" "$fixture" "$out/symlink" >"$out/symlink.log" 2>&1; then
   printf '%s\n' 'ERROR: symlinked input was accepted' >&2
   exit 1

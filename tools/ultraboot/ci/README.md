@@ -136,13 +136,14 @@ historical seed or an older cached S3, for:
 
 1. A fresh native ultraboot driver build from this checkout.
 2. `pure-tests --compiler ABS --source-root ROOT --out NEWDIR`: all `lib/`,
-   `tests/`, and every `examples/*/tests/suite.ultra` separately. No Python/Rust/C
-   test helpers, no multiple-path invocation assumed. Keep declared-vs-observed
-   test inventory and deliberate rejection results. Do **not** hardcode 426 as
-   executed: the owner's source audit found 368 physical declarations in `lib/`,
-   19 in `tests/`, and 39 in 19 example suites (426 total at this candidate
-   snapshot). Imported duplicates and actual executions are different counts;
-   the pure inventory is the evidence and must explain them explicitly.
+   `tests/lang`, `tests/compiler`, and every `examples/*/tests/suite.ultra`
+   separately. `tests/fixtures/` and `tests/native_cli/fixtures/` hold deliberate
+   negative inputs, not positive roots. No Python/Rust/C test helpers or assumed
+   multiple-path invocation. Keep declared-vs-observed inventory and deliberate
+   rejection results. Current main has 377 library +11 language +8 compiler +39
+   example declarations =435 across22 invocations. Discover every declaration;
+   neither the historical426 count nor435 is a runtime cap. Imported duplicates
+   and actual executions are different counts; the inventory must explain them.
 3. Cross-compile **ultraboot itself**, not just ultrac, to `macos-arm64`,
    `linux-arm64`, and `linux-x86_64`, with bounded pure-Ultra output validation.
    Emission/structural validation is not foreign execution.

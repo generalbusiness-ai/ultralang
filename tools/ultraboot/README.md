@@ -160,8 +160,10 @@ S3=/absolute/completed-proof/stages/S3
 
 These direct CLI commands inherit the caller's boundary; they do **not** install
 isolation themselves. Use `ci/run-candidate.sh` for the separate constrained
-core and test profiles. Current declarations are **426**:368 library,19 project,
-39 across19 example suites. Success requires actual statuses, observed names and
+core and test profiles. Positive discovery covers `lib/`, `tests/lang`,
+`tests/compiler`, and each `examples/*/tests/suite.ultra`; the two negative-fixture
+trees are not positive roots. Current declarations are **435**:377 library,
+19 project,39 across19 example suites. Counts are discovered, never capped. Success requires actual statuses, observed names and
 summaries; imported tests are reported separately. No count is fabricated,
 required suite skipped, or legacy Rust/Python suite parity implied.
 

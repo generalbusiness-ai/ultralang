@@ -24,8 +24,10 @@ Failures preserve the first `UbError`, actual command statuses, and call logs.
 
 ## Coverage and evidence
 
-The driver runs recursive `lib`, recursive `tests`, and **each** immediate
-`examples/*/tests/suite.ultra`, with suites sorted by full bytewise path. Every
+The driver runs recursive `lib`, `tests/lang`, `tests/compiler`, and **each**
+immediate `examples/*/tests/suite.ultra`, with suites sorted by full bytewise path.
+The deliberately-invalid `tests/fixtures/` and `tests/native_cli/fixtures/` trees
+are outside these positive roots. Every
 driver compiler command supplies `--lib-dir source_root/lib` explicitly.
 
 Before each invocation it independently inventories root source files and the
@@ -49,7 +51,8 @@ failing assertion, model counterexample, missing source, and an extra CLI path.
   duplicates; categories `library_tests`, `root_tests`, and `example_tests`.
 - `totals.expected_tests`: expected executions across commands, **including**
   imported tests; `imported_tests` records the difference. Canonical coverage
-  remains 426 for this source even if imported duplicates raise actual execution
+  follows the discovered source (currently435:377 library +19 project +39 example
+  declarations), with no fixed cap. Imported duplicates may raise actual execution
   summaries. Raw observed summaries are reported separately, never substituted
   for canonical coverage or normalized down to conceal extra executions.
 - `root_files`: all requested `.ultra` files, including modules without tests;
@@ -94,7 +97,7 @@ and `/bin/date`; fixtures/actions additionally require `/usr/bin/touch`,
 may require `libdigest-sha-perl`). Perl and external hashing remain forbidden in
 the core bootstrap profile. No Python, Rust, C compiler, linker, or compiler
 backend change is needed. These references must not be omitted, self-compared,
-or used to reduce the canonical 426-test corpus. "Pure" describes the
+or used to reduce the discovered canonical corpus. "Pure" describes the
 driver/compiler/test source, not
 a claim that the pre-existing reference utilities are implemented in Ultra.
 BSD product contracts remain authoritative on both hosts. Find uses a cached
@@ -131,8 +134,9 @@ of the pure-Ultra API or CI command:
 sh tools/ultraboot/tests/pure/run.sh "$S0" "$S3" "$NEW_EXTERNAL_PROOF_DIR"
 ```
 
-It runs the complete corpus, exercises a diamond-import graph (4 canonical tests,
-7 actual executions, 3 imported executions), tests quoted paths, verifies that a
+It runs the complete corpus, exercises a diamond-import graph (5 canonical tests,
+8 actual executions, 3 imported executions), plants invalid inputs in both excluded
+fixture trees, tests quoted paths, verifies that a
 status-7 compiler failure retains its inventory while later runs proceed, and
 rejects an unresolved import and a symlinked input.
 
