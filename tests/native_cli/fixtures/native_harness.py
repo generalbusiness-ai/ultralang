@@ -38,7 +38,9 @@ class NativeHarness:
             "seed": str(self.seed), "seed_sha256": SEED_SHA256,
             "seed_release": SEED_RELEASE,
             "trust_root": "Pinned maintainer-published native seed; release manifest dirty:true. Not bootstrap from nothing or diverse compilation.",
-            "repo": str(self.repo), "environment": {"PATH": "", "TMPDIR": str(self.temp_parent)},
+            "repo": str(self.repo), "environment": {"PATH": ""},
+            "consumer_temp_parent": str(self.temp_parent),
+            "temp_parent_env_rule": "TMPDIR only for run/test consumers, never producer build commands",
             "source_revision": subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip(),
             "source_status": subprocess.check_output(["git", "-C", str(self.repo), "status", "--porcelain"], text=True),
             "host": list(os.uname()), "python": sys.version,
@@ -97,7 +99,9 @@ class NativeHarness:
         launch = [str(self.sandbox), "-p", self.policy(allow_run_executables, deny_temp_writes), *argv]
         started = time.time_ns()
         timed_out = False
-        environment = {"PATH": "", "TMPDIR": str(self.temp_parent)}
+        environment = {"PATH": ""}
+        if len(argv) > 1 and argv[1] in ("run", "test"):
+            environment["TMPDIR"] = str(self.temp_parent)
         if extra_env:
             assert "PATH" not in extra_env, "native proof PATH must stay empty"
             environment.update(extra_env)

@@ -115,6 +115,14 @@ def main():
                                       "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
         assert process["candidate_sha256"] == expected_sha and process["candidate_stage"] == stage
         assert process_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
+        host, host_proof = run(Path("fixtures/test_host_subjects.py"), "host-subjects-" + stage,
+                               ["--candidate", candidate, "--candidate-stage", stage,
+                                "--compiler", loader_proof["artifacts"]["compiler_" + stage[-2:]]["path"],
+                                "--compiler-stage", stage,
+                                "--rust-reference", Path(args.rust_reference).resolve(strict=True)])
+        assert host["candidate_sha256"] == expected_sha and host["candidate_stage"] == stage
+        assert not host["producer_bootstrap_proof_claimed"] and host["host_shell_and_tools_permitted"]
+        assert host_proof["artifacts"]["compiler"]["sha256"] == loader[stage[-2:] + "_sha256"]
         for script, label in (("test_source_preservation.py", "sources"),
                               ("test_imported_models.py", "coverage"),
                               ("test_launch_status.py", "launch"),
@@ -146,6 +154,8 @@ def main():
                "consumer_source_graph": str(consumer_graph_path), "consumer_source_graph_sha256": sha256(consumer_graph_path),
                "compiler_pulled_source_capsule_sha256": loader["pulled_source_capsule_sha256"],
                "historical_seed_product_equality_required": False, "arbitrary_convergence_loop_used": False,
+               "execution_tiers": {"producer_and_native_consumers": "confined: PATH empty, shell/compiler/linker execution denied",
+                                   "host_test_subjects": "separately recorded host-commands.jsonl; host shell/tools allowed; NOT bootstrap proof"},
                "production_cutover_allowed": False}
     (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({k: v for k, v in summary.items() if k != "suites"}))

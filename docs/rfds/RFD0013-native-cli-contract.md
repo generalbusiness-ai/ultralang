@@ -536,7 +536,8 @@ return interval containment and argument interval containment are not invented.
 
 Strict division/rem reject intervals containing zero, mod requires a positive
 lower bound, and shifts require 0..63. The checker SSA now preserves `divz` as
-binary tag23 instead of conflating it with strict division; evaluation remains
+binary tag28 instead of conflating it with strict division (initially23 before
+upstream unsigned shift/comparators reserved23..27); evaluation remains
 the same zero-tolerant operation. This is not a runtime/builtin slot allocation.
 Pure calls reuse upstream c62aa3d/b68263a/e9434b2 rather than a CLI workaround.
 
@@ -560,7 +561,10 @@ or relabeling prior approved evidence.
 ### Capability-backed native run and test execution
 
 After rebasing onto approved `14e87438`, `cli/process` consumes 114/115/116 and
-113 without changing any runtime ABI or frozen C implementation. Image emission
+113 without changing any runtime ABI or frozen C implementation. The later rebase
+onto18d35dd preserves upstream atomics/threads117..119 and capacity104; verifier
+checks account for the dynamic TempArtifact97..99 calls as well as100..102.
+Image emission
 and argv preparation precede capability acquisition. The helper returns a
 `NativePathLaunchOutcome` preserving phase, actual operation result, policy and
 actual cleanup result; it does not report or terminate while holding a live cap.
@@ -602,7 +606,13 @@ and compiled CLI subjects; separately labeled host execution may inherit host
 PATH and shell, never substitutes a producer or silently weakens bootstrap policy.
 The historical confined full-lib/tests pilot preserves actual failures: imported
 actor model coverage remains closed, and shell-based host subjects fail in the
-confined tier. These are not fabricated 426/426 successes. Full imported-model
+confined tier. These are not fabricated 426/426 successes. The separately recorded host tier executes tests/lang and tests/compiler using
+the named native compiler plus host subject tools. Existing tests/lang fixtures
+use ultrac's pure-fn return/end extension, rejected by the separately pinned Rust
+parser; that mismatch is retained, never described as Rust executing those tests.
+The compiler suite remains a direct native/Rust host differential. An explicit
+ULTRA_TEST_TMP_ROOT keeps shell fixture work directories beneath the tier's own
+created parent rather than shared predictable /tmp prefixes. Full imported-model
 checking and complete library/host corpus parity remain active subsequent work.
 
 ### Compatibility decisions required before production cutover

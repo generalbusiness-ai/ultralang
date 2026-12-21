@@ -38,8 +38,8 @@ def interval_expected(operation, a, b):
         return clamp(lo + bl), clamp(hi + bh)
     if operation == 2:
         return clamp(lo - bh), clamp(hi - bl)
-    if operation in (3, 4, 23):
-        if operation == 23 and bl <= 0 <= bh:
+    if operation in (3, 4, 28):
+        if operation == 28 and bl <= 0 <= bh:
             bound = min(HIGH, max(abs(lo), abs(hi)))
             return -bound, bound
         corners = [clamp(x*y) if operation == 3 else quotient(x, y)
@@ -91,7 +91,7 @@ def main():
     rng = random.Random(4101)
     ranges += [tuple(sorted((rng.randint(-100, 100), rng.randint(-100, 100)))) for _ in range(20)]
     units = []
-    for operation in (-4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 18, 19, 20, 21, 22, 23):
+    for operation in (-4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 18, 19, 20, 21, 22, 28):
         for a in ranges:
             for b in ranges:
                 if operation in (4, 5) and b[0] <= 0 <= b[1]:

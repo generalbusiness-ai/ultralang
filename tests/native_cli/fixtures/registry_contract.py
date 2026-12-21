@@ -31,7 +31,7 @@ def verify_combined_registry(repo):
     ir = (repo / "lib/compiler/ir.ultra").read_text()
     assert '"file_write_new" 14) != 0; return (5 << 8) | 112;' in ir
     assert '"proc_execv" 10) != 0; return (3 << 8) | 113;' in ir
-    assert "if a == 112\n        regs[base + dst] = -4\n      elif a == 113\n        regs[base + dst] = -95" in ir
+    assert re.search(r"if a == 112\s+regs\[base \+ dst\] = -4\s+elif a == 113\s+regs\[base \+ dst\] = -95", ir)
     arm = (repo / "lib/compiler/arm64.ultra").read_text()
     dispatcher = function_body(arm, "io __na_emit_builtin (")
     assert "if bid == 112; __na_emit_bl na (-95); return 1; end" in dispatcher
@@ -44,14 +44,20 @@ def verify_combined_registry(repo):
     # TempArtifact dispatch uses 17-bid, not a literal __na_emit_bl index.
     literal_slots = list(map(int, re.findall(r"__na_emit_bl na \(-([0-9]+)\)", dispatcher)))
     maximum_slot = max(literal_slots + [bid - 17 for bid in range(114, 117)])
-    assert maximum_slot == 99
+    assert maximum_slot == 102
+    assert "if bid == 117; __na_emit_bl na (-100); return 1; end" in dispatcher
+    assert "if bid == 118; __na_emit_bl na (-101); return 1; end" in dispatcher
+    assert "if bid == 119; __na_emit_bl na (-102); return 1; end" in dispatcher
+    assert "__u_emit c 45 dst 117 2" in ir
+    assert '"thread_join" 11) != 0; return (1 << 8) | 118;' in ir
+    assert '"cpu_count" 9) != 0; return 119;' in ir
     capacities = {}
     for name in ("arm64", "win_arm64", "x86_64", "macos_x86_64", "riscv64"):
         source = (repo / f"lib/compiler/{name}.ultra").read_text()
         allocation = list(map(int, re.findall(r"\.rt_offs = vec_new ([0-9]+)", source)))
         initialization = list(map(int, re.findall(r"for i in 0\.\.([0-9]+)\s*(?:;\s*)?\n?\s*vec_push rto 0", source)))
         assert allocation and initialization and min(allocation + initialization) > maximum_slot, (name, allocation, initialization)
-        assert set(allocation + initialization) == {100}, (name, allocation, initialization)
+        assert set(allocation + initialization) == {104}, (name, allocation, initialization)
         capacities[name] = {"allocated": allocation, "initialized": initialization}
     wasm = (repo / "lib/compiler/wasm.ultra").read_text()
     wasm_dispatch = function_body(wasm, "io __nw_builtin_rt (")
