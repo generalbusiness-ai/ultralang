@@ -60,3 +60,27 @@ bun evals/run.ts all @cf/deepseek-ai/deepseek-v4.1-flash-1214
 | **Gemma-3-4B-it (Q4_K_M)** | 4.0B / 2.49 GB | 2/5 (40%) | 2/5 (40%) | 2/5 (40%) | `F  F  P1 P1 F` | 10,330 ms | 15.7 ms |
 | *Gemini-2.5-Flash-Lite (Cloud)* | *Cloud API* | *4/5 (80%)* | *4/5 (80%)* | — | `P1 F  P1 P1 P1` | *2,295 ms* | *7.0 ms* |
 | *DeepSeek-v4.1-Flash (Cloud Ref)* | *Cloud API* | *5/5 (100%)* | *5/5 (100%)* | — | `P1 P1 P1 P1 P1` | *4,101 ms* | *6.2 ms* |
+
+## Token Usage Evaluator (`evals/token-eval.ts`, Exact `o200k_base`)
+
+Zero-Python, zero-Rust, zero-C Bun/TypeScript evaluator measuring exact `o200k_base` token counts across the entire `.ultra` repository corpus and the 5-task canonical agent suite (`evals/token-tasks/`) on every RFD0020 language phase (`A -> E`).
+
+```sh
+# Install gpt-tokenizer once (pure JS, bit-exact with tiktoken:o200k_base)
+(cd evals && bun install)
+
+# Full repo + canonical agent-task report (~2.3s)
+bun evals/token-eval.ts
+
+# Compare current tree against the v0.84.0 baseline (exact bucket, task & file deltas)
+bun evals/token-eval.ts --compare evals/token-baseline-v0.84.0.json
+
+# Optional CI regression gate (exit 1 if corpus or canonical tasks grow > 0%)
+bun evals/token-eval.ts --compare evals/token-baseline-v0.84.0.json --fail-on-regression 0
+
+# Emit or save raw JSON snapshot
+bun evals/token-eval.ts --out /tmp/phase-a-tokens.json
+bun evals/token-eval.ts --json
+```
+
+Baseline recorded at `evals/token-baseline-v0.84.0.json` (`36dfc4c4`: `378` corpus `.ultra` files / `2,310,779` tokens + `5` canonical tasks / `4,310` tokens).
