@@ -1,0 +1,454 @@
+# UltraLang Standard Library: Zero-Allocation Buffer Formatter (`lib/fmt`)
+# Pure UltraLang (`ext:0`), S0-compilable, zero heap allocations per call.
+# Appends directly into caller-owned `bytes` buffers (`fmt_*` returns bytes written).
+# `fmt_into`..`fmt_into6`/`fmt_into_vec` specifiers:
+#   {} {d}=i64  {u}=u64  {x}/{X}=hex  {p}=0x hex  {s}=cstr  {b}=bytes  {c}=byte
+#   {q}=JSON cstr  {Q}=JSON bytes  {S}=(p,n) span (2 args)  {J}=JSON (p,n) span (2 args)  {{=literal '{'
+
+const _FMT_HEX_LO = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+const _FMT_HEX_HI = ['0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F']
+
+io fmt_str (out:bytes, p, n) -> i64
+  if out == 0 || p == 0 || n <= 0; return 0; end
+  bytes_push out p n
+  return n
+end
+
+io fmt_cstr (out:bytes, s) -> i64
+  if out == 0 || s == 0; return 0; end
+  n = 0
+  while (ptr_read_u8 s n) != 0; n += 1; end
+  if n > 0; bytes_push out s n; end
+  return n
+end
+
+io fmt_bytes (out:bytes, b:bytes) -> i64
+  if out == 0 || b == 0; return 0; end
+  n = bytes_len b
+  if n > 0; bytes_push out (bytes_ptr b) n; end
+  return n
+end
+
+io fmt_char (out:bytes, ch) -> i64
+  if out == 0; return 0; end
+  bytes_push_u8 out (ch & 255)
+  return 1
+end
+
+io fmt_repeat (out:bytes, ch, count) -> i64
+  if out == 0 || count <= 0; return 0; end
+  c = ch & 255
+  for i in 0..count; bytes_push_u8 out c; end
+  return count
+end
+
+io fmt_int (out:bytes, v) -> i64
+  if out == 0; return 0; end
+  before = bytes_len out
+  bytes_push_i64 out v
+  return (bytes_len out) - before
+end
+
+io fmt_u64 (out:bytes, v) -> i64
+  if out == 0; return 0; end
+  if v >= 0; return fmt_int out v; end
+  # v < 0 as signed i64 represents 2^64 + v; divide by 10 using unsigned-safe shift
+  before = bytes_len out
+  q = ((v >> 1) & 0x7FFFFFFFFFFFFFFF) / 5
+  r = v - q * 10
+  if r >= 10; q += 1; r -= 10; end
+  bytes_push_i64 out q
+  bytes_push_u8 out ('0' + r)
+  return (bytes_len out) - before
+end
+
+io _fmt_hex_core (out:bytes, v, upper, min_w) -> i64
+  if out == 0; return 0; end
+  before = bytes_len out
+  started = 0
+  for i in 0..16
+    sh = (15 - i) * 4
+    nib = if sh == 0 then (v & 15) else ((v >> sh) & 15) end
+    if started != 0 || nib != 0 || i == 15 || (16 - i) <= min_w
+      started = 1
+      bytes_push_u8 out (if upper != 0 then (const_get _FMT_HEX_HI nib) else (const_get _FMT_HEX_LO nib) end)
+    end
+  end
+  return (bytes_len out) - before
+end
+
+io fmt_hex (out:bytes, v) -> i64
+  return _fmt_hex_core out v 0 1
+end
+
+io fmt_hex_upper (out:bytes, v) -> i64
+  return _fmt_hex_core out v 1 1
+end
+
+io fmt_hex_pad (out:bytes, v, width) -> i64
+  if out == 0; return 0; end
+  before = bytes_len out
+  if width > 16; fmt_repeat out '0' (width - 16); end
+  _fmt_hex_core out v 0 (if width < 1 then 1 else width end)
+  return (bytes_len out) - before
+end
+
+io fmt_hex_bytes (out:bytes, p, n) -> i64
+  if out == 0 || p == 0 || n <= 0; return 0; end
+  for i in 0..n
+    b = ptr_read_u8 p i
+    bytes_push_u8 out (const_get _FMT_HEX_LO ((b >> 4) & 15))
+    bytes_push_u8 out (const_get _FMT_HEX_LO (b & 15))
+  end
+  return n * 2
+end
+
+io fmt_pad_int (out:bytes, v, width, pad_ch) -> i64
+  if out == 0; return 0; end
+  before = bytes_len out
+  neg = if v < 0 then 1 else 0 end
+  av = if v < 0 then (if v == (-9223372036854775807 - 1) then 9223372036854775807 else (0 - v) end) else v end
+  digits = 1
+  t = av / 10
+  while t > 0; digits += 1; t = t / 10; end
+  pad = width - digits - neg
+  if pad_ch == '0' && neg != 0
+    bytes_push_u8 out '-'
+    if pad > 0; fmt_repeat out '0' pad; end
+    if v == (-9223372036854775807 - 1)
+      bytes_push out "9223372036854775808" 19
+    else
+      bytes_push_i64 out av
+    end
+  else
+    if pad > 0; fmt_repeat out pad_ch pad; end
+    bytes_push_i64 out v
+  end
+  return (bytes_len out) - before
+end
+
+io fmt_line (out:bytes, s) -> i64
+  if out == 0; return 0; end
+  n = fmt_cstr out s
+  bytes_push_u8 out '\n'
+  return n + 1
+end
+
+io fmt_line_span (out:bytes, p, n) -> i64
+  if out == 0; return 0; end
+  w = fmt_str out p n
+  bytes_push_u8 out '\n'
+  return w + 1
+end
+
+io fmt_kv (out:bytes, key, val) -> i64
+  if out == 0; return 0; end
+  before = bytes_len out
+  fmt_cstr out key
+  bytes_push_u8 out '='
+  fmt_cstr out val
+  return (bytes_len out) - before
+end
+
+io fmt_kv_int (out:bytes, key, v) -> i64
+  if out == 0; return 0; end
+  before = bytes_len out
+  fmt_cstr out key
+  bytes_push_u8 out '='
+  bytes_push_i64 out v
+  return (bytes_len out) - before
+end
+
+io fmt_kv_span (out:bytes, key, p, n) -> i64
+  if out == 0; return 0; end
+  before = bytes_len out
+  fmt_cstr out key
+  bytes_push_u8 out '='
+  fmt_str out p n
+  return (bytes_len out) - before
+end
+
+io fmt_json_str (out:bytes, p, n) -> i64
+  if out == 0; return 0; end
+  before = bytes_len out
+  bytes_push_u8 out '"'
+  if p != 0 && n > 0
+    run = 0
+    for i in 0..n
+      c = ptr_read_u8 p i
+      if c == '"' || c == '\\' || c < 32
+        if i > run; bytes_push out (p + run) (i - run); end
+        if c == '"'; bytes_push out "\\\"" 2
+        elif c == '\\'; bytes_push out "\\\\" 2
+        elif c == '\n'; bytes_push out "\\n" 2
+        elif c == '\r'; bytes_push out "\\r" 2
+        elif c == '\t'; bytes_push out "\\t" 2
+        elif c == 8; bytes_push out "\\b" 2
+        elif c == 12; bytes_push out "\\f" 2
+        else
+          bytes_push out "\\u00" 4
+          bytes_push_u8 out (const_get _FMT_HEX_LO ((c >> 4) & 15))
+          bytes_push_u8 out (const_get _FMT_HEX_LO (c & 15))
+        end
+        run = i + 1
+      end
+    end
+    if n > run; bytes_push out (p + run) (n - run); end
+  end
+  bytes_push_u8 out '"'
+  return (bytes_len out) - before
+end
+
+io fmt_json_cstr (out:bytes, s) -> i64
+  if out == 0; return 0; end
+  n = 0
+  if s != 0
+    while (ptr_read_u8 s n) != 0; n += 1; end
+  end
+  return fmt_json_str out s n
+end
+
+io fmt_json_bytes (out:bytes, b:bytes) -> i64
+  if out == 0; return 0; end
+  if b == 0; return fmt_json_str out 0 0; end
+  return fmt_json_str out (bytes_ptr b) (bytes_len b)
+end
+
+io _fmt_arg (args:vec, idx, a0, a1, a2, a3, a4, a5) -> i64
+  if args != 0; return vec_get args idx; end
+  match idx
+    0 => return a0
+    1 => return a1
+    2 => return a2
+    3 => return a3
+    4 => return a4
+    _ => return a5
+  end
+end
+
+io _fmt_emit_spec (out:bytes, spec, val) -> i64
+  match spec
+    'd' => fmt_int out val
+    'u' => fmt_u64 out val
+    'x' => fmt_hex out val
+    'X' => fmt_hex_upper out val
+    'p' =>
+      bytes_push out "0x" 2
+      fmt_hex out val
+    's' => fmt_cstr out val
+    'b' => fmt_bytes out val
+    'c' => fmt_char out val
+    'q' => fmt_json_cstr out val
+    'Q' => fmt_json_bytes out val
+    _ => fmt_int out val
+  end
+  return 0
+end
+
+io _fmt_into_core (out:bytes, tmpl, args:vec, argc, a0, a1, a2, a3, a4, a5) -> i64
+  if out == 0 || tmpl == 0; return 0; end
+  before = bytes_len out
+  ai = 0
+  i = 0
+  run = 0
+  while 1 == 1
+    c = ptr_read_u8 tmpl i
+    if c == 0
+      if i > run; bytes_push out (tmpl + run) (i - run); end
+      break
+    end
+    if c == '{'
+      c1 = ptr_read_u8 tmpl (i + 1)
+      if c1 == '{'
+        if i > run; bytes_push out (tmpl + run) (i - run); end
+        bytes_push_u8 out '{'
+        i += 2; run = i; continue
+      elif c1 == '}'
+        if i > run; bytes_push out (tmpl + run) (i - run); end
+        if ai < argc
+          fmt_int out (_fmt_arg args ai a0 a1 a2 a3 a4 a5)
+          ai += 1
+        end
+        i += 2; run = i; continue
+      elif c1 != 0 && (ptr_read_u8 tmpl (i + 2)) == '}'
+        if c1 == 'S' || c1 == 'J'
+          if i > run; bytes_push out (tmpl + run) (i - run); end
+          if ai + 1 < argc
+            sp = _fmt_arg args ai a0 a1 a2 a3 a4 a5
+            sl = _fmt_arg args (ai + 1) a0 a1 a2 a3 a4 a5
+            if c1 == 'S'; fmt_str out sp sl; else; fmt_json_str out sp sl; end
+            ai += 2
+          end
+          i += 3; run = i; continue
+        elif c1 == 'd' || c1 == 'u' || c1 == 'x' || c1 == 'X' || c1 == 'p' || c1 == 's' || c1 == 'b' || c1 == 'c' || c1 == 'q' || c1 == 'Q'
+          if i > run; bytes_push out (tmpl + run) (i - run); end
+          if ai < argc
+            _fmt_emit_spec out c1 (_fmt_arg args ai a0 a1 a2 a3 a4 a5)
+            ai += 1
+          end
+          i += 3; run = i; continue
+        end
+      end
+    end
+    i += 1
+  end
+  return (bytes_len out) - before
+end
+
+io fmt_into (out:bytes, tmpl, a0) -> i64
+  return _fmt_into_core out tmpl 0 1 a0 0 0 0 0 0
+end
+
+io fmt_into2 (out:bytes, tmpl, a0, a1) -> i64
+  return _fmt_into_core out tmpl 0 2 a0 a1 0 0 0 0
+end
+
+io fmt_into3 (out:bytes, tmpl, a0, a1, a2) -> i64
+  return _fmt_into_core out tmpl 0 3 a0 a1 a2 0 0 0
+end
+
+io fmt_into4 (out:bytes, tmpl, a0, a1, a2, a3) -> i64
+  return _fmt_into_core out tmpl 0 4 a0 a1 a2 a3 0 0
+end
+
+io fmt_into5 (out:bytes, tmpl, a0, a1, a2, a3, a4) -> i64
+  return _fmt_into_core out tmpl 0 5 a0 a1 a2 a3 a4 0
+end
+
+io fmt_into6 (out:bytes, tmpl, a0, a1, a2, a3, a4, a5) -> i64
+  return _fmt_into_core out tmpl 0 6 a0 a1 a2 a3 a4 a5
+end
+
+io fmt_into_vec (out:bytes, tmpl, args:vec) -> i64
+  n = if args == 0 then 0 else vec_len args end
+  return _fmt_into_core out tmpl args n 0 0 0 0 0 0
+end
+
+# --- Unit Tests ---
+
+io _fmt_eq (o:bytes, exp) -> i64
+  n = 0
+  while (ptr_read_u8 exp n) != 0; n += 1; end
+  return str_eq (bytes_ptr o) (bytes_len o) exp n
+end
+
+test fmt_primitives_and_null_safety
+  o = bytes_new 64
+  b = bytes_new 16
+  bytes_push b "buf" 3
+  assert_eq (fmt_str o "hello" 5) 5
+  assert_eq (fmt_char o ':') 1
+  assert_eq (fmt_cstr o "world") 5
+  assert_eq (fmt_char o ':') 1
+  assert_eq (fmt_bytes o b) 3
+  assert_eq (fmt_repeat o '!' 3) 3
+  assert (_fmt_eq o "hello:world:buf!!!")
+  assert_eq (fmt_str 0 "x" 1) 0
+  assert_eq (fmt_cstr o 0) 0
+  assert_eq (fmt_bytes o 0) 0
+  assert_eq (fmt_repeat o 'x' 0) 0
+end
+
+test fmt_int_and_u64_edge_cases
+  o = bytes_new 64
+  assert_eq (fmt_int o 0) 1
+  fmt_char o ','
+  assert_eq (fmt_int o -42) 3
+  fmt_char o ','
+  assert_eq (fmt_int o (-9223372036854775807 - 1)) 20
+  assert (_fmt_eq o "0,-42,-9223372036854775808")
+
+  bytes_clear o
+  assert_eq (fmt_u64 o 0) 1
+  fmt_char o ','
+  assert_eq (fmt_u64 o -1) 20
+  fmt_char o ','
+  assert_eq (fmt_u64 o (-9223372036854775807 - 1)) 19
+  assert (_fmt_eq o "0,18446744073709551615,9223372036854775808")
+end
+
+test fmt_hex_and_pad_cases
+  o = bytes_new 64
+  assert_eq (fmt_hex o 0) 1
+  fmt_char o ','
+  assert_eq (fmt_hex o 0xdeadbeef) 8
+  fmt_char o ','
+  assert_eq (fmt_hex_upper o 0xCAFE) 4
+  fmt_char o ','
+  assert_eq (fmt_hex_pad o 0x2a 4) 4
+  fmt_char o ','
+  assert_eq (fmt_hex_pad o -1 16) 16
+  assert (_fmt_eq o "0,deadbeef,CAFE,002a,ffffffffffffffff")
+
+  bytes_clear o
+  raw = bytes_new 4
+  bytes_push_u8 raw 0x00; bytes_push_u8 raw 0xab; bytes_push_u8 raw 0xff
+  assert_eq (fmt_hex_bytes o (bytes_ptr raw) 3) 6
+  assert (_fmt_eq o "00abff")
+
+  bytes_clear o
+  fmt_pad_int o 7 4 ' '; fmt_char o '|'
+  fmt_pad_int o -7 4 '0'; fmt_char o '|'
+  fmt_pad_int o 12345 3 ' '
+  assert (_fmt_eq o "   7|-007|12345")
+end
+
+test fmt_kv_and_line_cases
+  o = bytes_new 64
+  fmt_kv o "mode" "native"; fmt_char o ' '
+  fmt_kv_int o "exit" 0; fmt_char o ' '
+  fmt_kv_span o "tag" "abcdef" 3
+  assert (_fmt_eq o "mode=native exit=0 tag=abc")
+
+  bytes_clear o
+  fmt_line o "first"
+  fmt_line_span o "second_tail" 6
+  assert (_fmt_eq o "first\nsecond\n")
+end
+
+test fmt_json_str_rfc8259_escaping
+  o = bytes_new 128
+  s = bytes_new 16
+  bytes_push s "a\"\\b" 4
+  bytes_push_u8 s '\n'; bytes_push_u8 s '\r'; bytes_push_u8 s '\t'
+  bytes_push_u8 s 8; bytes_push_u8 s 12; bytes_push_u8 s 1
+  fmt_json_bytes o s
+  assert (_fmt_eq o "\"a\\\"\\\\b\\n\\r\\t\\b\\f\\u0001\"")
+
+  bytes_clear o
+  fmt_json_cstr o "ok"
+  assert (_fmt_eq o "\"ok\"")
+end
+
+test fmt_into_templates_and_json_braces
+  o = bytes_new 256
+  name = bytes_new 16; bytes_push name "ultra" 5
+  fmt_into4 o "{\"name\":{Q},\"n\":{},\"hex\":\"{x}\",\"ptr\":\"{p}\"}" name 42 0x2f 0x100
+  assert (_fmt_eq o "{\"name\":\"ultra\",\"n\":42,\"hex\":\"2f\",\"ptr\":\"0x100\"}")
+
+  bytes_clear o
+  fmt_into6 o "{d}|{u}|{X}|{s}|{b}|{c}" -7 -1 0xab "hi" name 'Z'
+  assert (_fmt_eq o "-7|18446744073709551615|AB|hi|ultra|Z")
+
+  bytes_clear o
+  fmt_into4 o "diff {S} {J}\n" "a.txt" 5 "b\"1" 3
+  assert (_fmt_eq o "diff a.txt \"b\\\"1\"\n")
+
+  bytes_clear o
+  fmt_into o "lit={{} v={}" 9
+  assert (_fmt_eq o "lit={} v=9")
+end
+
+test fmt_into_vec_and_reuse_zero_alloc
+  o = bytes_new 128
+  args = vec_new 8
+  for k in 1..8; vec_push args k; end
+  fmt_into_vec o "{},{},{},{},{},{},{}" args
+  assert (_fmt_eq o "1,2,3,4,5,6,7")
+
+  for i in 0..100
+    bytes_clear o
+    fmt_into3 o "iter={d} hex={x} tag={s}\n" i i "ok"
+  end
+  assert (_fmt_eq o "iter=99 hex=63 tag=ok\n")
+end
