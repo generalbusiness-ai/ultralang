@@ -960,6 +960,26 @@ end
 
 ---
 
+### 3.6 Independent Real-World Validation: UltraAmp 12.9k-LOC Field Report
+
+An independent production stress test — **UltraAmp** (`12,943` LOC across `15` `.ultra` modules, `67` live `ultra swap` epochs, **`8.5+` hours continuous uptime** running SDL2 UI + 44.1 kHz stereo audio + 10-band EQ + 128-pt FFT) — independently confirmed RFD0020's core bottlenecks and surfaced **four concrete, high-impact requirements** incorporated directly into the roadmap below:
+
+1. **Static `const` Data Tables / Rodata LUTs (`Phase A / A.2`):**
+   - Without typed read-only `const` tables, UltraAmp had to hand-encode **`~120` chained branches** for a 5×7 font glyph bitmap table, **`33` chained `sel` expressions** for an FFT cosine LUT, and **`~100` chained `sel` expressions** for EQ presets.
+   - **Requirement:** First-class rodata tables (`const TABLE: [i64] = [...]`, `const GLYPHS: [u8] = [...]`, and `const` string tables) emitted into read-only data sections with **zero runtime heap allocation** and bounds-checked (BCE-eliminable) indexing, right alongside scalar `const` and `comptime const`.
+2. **`@repr(C)` Fixed-Offset Struct Overlays Over Raw Memory Pointers — P0 (`Phase C`):**
+   - UltraAmp's **#1 ergonomics & safety pain point** was manual raw byte offsets across FFI/audio/UI buffers (`ptr_read_i64 mb 168`, `wctx 104`, `384`-byte playlist entries × `256`).
+   - **Requirement:** Promote zero-overhead `@repr(C)` fixed-offset `struct` layouts with `sizeof(T)` / `offsetof(T, field)` and typed field overlays over raw pointers (inside `unsafe`) to **P0 in Phase C**, rather than deferring `@repr(C)` to Phase E.
+3. **Pure `fn` `match` + Lightweight 2–3 Register Multi-Value Returns (`Phase A` & `Phase D`):**
+   - Confirm `match` is supported inside pure `fn` (eliminating deeply nested `sel` chains in DSP/graphics math while preserving total COI evaluation).
+   - Generalize the 2-register `Result<T, E>` return ABI in **Phase D** to lightweight **2–3 register multi-value returns** (e.g., `(r, g, b)` color unpacking, `(val, err)` pairs) with zero heap allocation.
+4. **Live-Hotswap, Non-Blocking Subprocess & CLI Tooling Ergonomics:**
+   - **Live-hotswap event-loop idiom & future OSR:** Document the proven UltraAmp idiom — **"thin `main`, poll events inside `frame`"** (so every `ultra swap` epoch upgrades input handling, DSP, and rendering live without restarting the process) — and target a first-class `hotswap_loop` / On-Stack Replacement (OSR) primitive so long-running event loops can evolve cleanly without manual trampoline boilerplate.
+   - **Non-blocking subprocesses & background I/O:** Add non-blocking `proc_spawn` / `proc_try_wait` with stdout/stderr capture in `lib/os/`, and pair interactive apps with `RFD0018`/`RFD0019` background OS threads/actors so blocking I/O never stalls audio or 60 fps frame loops.
+   - **Toolchain & `std` polish:** Compile-once multi-test execution in native `ultra test` (eliminating per-file recompile overhead), `--summary` / `--quiet` output flags on `ultra check` (for tight agent feedback loops), and a `std` signed 32-bit `ptr_read_i32` / `buf_get_i32` helper (eliminating manual sign-extension shifts on audio/FFI buffers).
+
+---
+
 ## 4. Compatibility with UltraLang's Core Invariants
 
 1. **Zero `STATIC_RT_C` growth & global slot registry preservation:** None of Gaps #1–#8 add C runtime code. All new language constructs erase cleanly in `lib/compiler/ir.ultra` (and Rust `ultra-ir`/`ultra-check` during transition) and respect the global slot registry (`110/93` jobs, `111/94` pair, `112/95` writer, `113/96` execv, `114..116/97..99` `TempArtifact`, `117..119/100..102` threads).
@@ -973,14 +993,15 @@ end
 
 Sequenced strictly **after** Phase 1 Rust-Free Bootstrap Cutover (`RFD0012`/`RFD0013`) and Multithreading (`RFD0018`/`RFD0019`), ordered by compiler dependency graph and tokens-saved-per-LOC ROI. Every phase must maintain clean `S0 -> S1 -> S2 == S3` fixed-point parity and `100%` native `./lib/` test pass rates under `env -i PATH=""`.
 
-### Phase A: High-ROI Zero-ABI-Risk Foundations (Scalar `const`, `enum`, `fmt_into`, `rotr`/`bswap`, Bounded `comptime`)
+### Phase A: High-ROI Zero-ABI-Risk Foundations (Scalar `const`, Rodata `const` Tables, `enum`/Pure-`fn` `match`, `fmt_into`, `rotr`/`bswap`, Bounded `comptime`)
 - **Scope:**
-  1. Scalar `const NAME: T = expr` + fieldless `enum` + exhaustive `match` + `Str` `match`.
-  2. Non-allocating `fmt_into(buf, "...")` (reusing existing `fmt` template parser in `lib/compiler/ir.ultra`).
-  3. `rotr32`/`rotr64`/`bswap32`/`bswap64` intrinsics + bounded `comptime for` (`<= 256` iters) + `comptime const` pure-`fn` table evaluation.
-- **Immediate Payoff:** Retires all `278` constant-getter `io`s (`12,660` callsites), `911` magic `op == N` checks, `~105k+` tokens of unrolled SHA kernels (plus deduplicating `ultrashasum` onto streaming `lib/crypto/`), `~30k` tokens of hardcoded LUT arrays, and a large slice of the `68,861`-token `bytes_push*` runs and `173,849`-token `if`/`elif` chains.
+  1. Scalar `const NAME: T = expr` + fieldless `enum` + exhaustive `match` (in **both `io` and pure `fn`**, eliminating nested `sel` chains) + `Str` `match`.
+  2. **Phase A.2 — Static rodata `const` data tables / LUTs:** `const TABLE: [i64] = [...]`, `const BYTES: [u8] = [...]`, and `const` string tables placed directly in read-only data (zero runtime heap alloc, bounds-checked read-only indexing) — directly retiring UltraAmp's ~120-branch font table, 33-`sel` FFT cosine LUT, and ~100-`sel` EQ preset ladders.
+  3. Non-allocating `fmt_into(buf, "...")` (reusing existing `fmt` template parser in `lib/compiler/ir.ultra`).
+  4. `rotr32`/`rotr64`/`bswap32`/`bswap64` intrinsics + bounded `comptime for` (`<= 256` iters) + `comptime const` pure-`fn` table evaluation.
+- **Immediate Payoff:** Retires all `278` constant-getter `io`s (`12,660` callsites), `911` magic `op == N` checks, `~105k+` tokens of unrolled SHA kernels (plus deduplicating `ultrashasum` onto streaming `lib/crypto/`), `~30k` tokens of hardcoded LUT arrays, chained `sel` LUT ladders in DSP/UI apps, and a large slice of the `68,861`-token `bytes_push*` runs and `173,849`-token `if`/`elif` chains.
 - **Compiler Cost:** ~350 LOC in `lib/compiler/ir.ultra`; **0** new backend opcodes beyond 4 trivial single-instruction rotate/bswap ops.
-- **Exit Gate:** `lib/compiler/` magic `op == N` count drops to `0`; `lib/crypto/{sha1,sha256,sha512}` + `ultrashasum` drop by `>90%` tokens while maintaining bit-identical NIST & `174/174` `/usr/bin/shasum` parity and `>= 450 MiB/s` SHA-512 throughput.
+- **Exit Gate:** `lib/compiler/` magic `op == N` count drops to `0`; `lib/crypto/{sha1,sha256,sha512}` + `ultrashasum` drop by `>90%` tokens while maintaining bit-identical NIST & `174/174` `/usr/bin/shasum` parity and `>= 450 MiB/s` SHA-512 throughput; rodata `const` tables + pure-`fn` `match` pass native + COI checks.
 
 ### Phase B: Per-Module AST/IR Units + Unambiguous LL(1)/Pratt Grammar (Gaps #1 & #6)
 - **Scope:**
@@ -989,29 +1010,36 @@ Sequenced strictly **after** Phase 1 Rust-Free Bootstrap Cutover (`RFD0012`/`RFD
 - **Immediate Payoff:** Deletes ~300 LOC of fragile lexical mangler in `examples/ultrac/main.ultra`, eliminates `1,515` `(-1)` paren workarounds and `1,790` depth-≥3 paren lines (`81,665` tok), and enables incremental per-module compilation.
 - **Exit Gate:** Zero lexical text mangling in `ultrac`; all `239` files format cleanly with identical canonical IR hashes; `S2 == S3` fixed-point holds across all 10 targets.
 
-### Phase C: First-Class `Str`/`Bytes` Slices, Typed Structs/`Vec<T>`/`Map<K,V>`, and Quarantined `unsafe` (Gaps #2 & #5)
+### Phase C: First-Class `Str`/`Bytes` Slices, Typed Structs/`@repr(C)` Overlays/`Vec<T>`/`Map<K,V>`, and Quarantined `unsafe` (Gaps #2 & #5)
 - **Scope:**
   1. First-class 2-register `Str` / `Slice<T>` values (string literals are `Str`), bounds-checked `s[lo..hi]`, and `read_u32_le`/`write_u64_be` slice methods.
-  2. Typed struct fields (`Bytes`, `Str`, `Vec<T>`, `Map<K, V>`, nested `struct`, fixed-width scalars), `Struct { ... }` literals, monomorphized `Vec<T>`/`Map<K, V>`, and payload `enum` tagged unions.
-  3. Quarantine `ptr_read_*`, `ptr_write_*`, `rawptr<T>`, and pointer arithmetic inside `unsafe ... end`.
-- **Immediate Payoff:** Eliminates `4,774` manual `"..." N` length counts (`83,729` tok), `1,419` inline `(bytes_ptr b) (bytes_len b)` pairs (`31,418` tok), `677` `(ptr, len)` param pairs (`11,263` tok), `2,049` handle re-casts (`20,253` tok), and `93` parallel-SoA field groups (e.g., `ActorSystem`, `UltraEnv`, `__UComp`).
-- **Exit Gate:** `0` `unsafe` blocks outside `lib/{rt,fiber,compiler}`; `0` manual string-length literals across `lib/` and `examples/`.
+  2. Typed struct fields (`Bytes`, `Str`, `Vec<T>`, `Map<K, V>`, nested `struct`, fixed-width scalars), `Struct { ... }` literals, monomorphized `Vec<T>`/`Map<K, V>` in `lib/std/`, and payload `enum` tagged unions.
+  3. **P0 `@repr(C)` / `@repr(packed)` fixed-offset struct overlays:** zero-overhead fixed-offset `struct` layouts with `sizeof(T)` / `offsetof(T, field)` and typed field access over raw memory pointers inside `unsafe` (eliminating manual byte-offset arithmetic like UltraAmp's `ptr_read_i64 mb 168`, `wctx 104`, and 384B×256 playlist tables).
+  4. Quarantine `ptr_read_*`, `ptr_write_*`, `rawptr<T>`, and pointer arithmetic inside `unsafe ... end`.
+- **Immediate Payoff:** Eliminates `4,774` manual `"..." N` length counts (`83,729` tok), `1,419` inline `(bytes_ptr b) (bytes_len b)` pairs (`31,418` tok), `677` `(ptr, len)` param pairs (`11,263` tok), `2,049` handle re-casts (`20,253` tok), `93` parallel-SoA field groups (e.g., `ActorSystem`, `UltraEnv`, `__UComp`), and manual raw-offset pointer overlays in FFI/audio/UI apps.
+- **Exit Gate:** `0` `unsafe` blocks outside `lib/{rt,fiber,compiler}` and thin FFI boundaries; `0` manual string-length literals across `lib/` and `examples/`; `@repr(C)` overlay tests verify exact C-ABI offsets across ARM64/x86-64/RISC-V/WASM.
 
-### Phase D: Linear Handles + `defer` + 2-Register `Result<T, E>` & `?` (Gaps #3 & #4)
+### Phase D: Linear Handles + `defer` + Lightweight 2–3 Register Multi-Value Returns (`Result<T, E>` & `?`) (Gaps #3 & #4)
 - **Scope:**
   1. Nominal `handle Name(Rep)` and `linear handle Name(Rep)` (covering `Fd`, `PollFd`, `TempArtifact` [slots `114..116`], `ThreadHandle` [slots `117..119`], `ActorId`, `FiberId`).
   2. Lexical `defer` (CFG-lowered at IR time, 0 runtime cost).
-  3. 2-register `Result<T, E>` / `Option<T>` ABI + `?` and `catch` propagation.
-- **Immediate Payoff:** Eliminates `1,066` manual error-check ladders (`19,598` tok), `906` sentinel error returns, and all `49` early-return FD-leak hazards across the `10` multi-return network/server functions plus `14` duplicated `close`/`path_remove` sites.
+  3. Lightweight **2–3 register multi-value return ABI** (`(val, err)`, `(r, g, b)`) powering zero-alloc `Result<T, E>` / `Option<T>` + `?` and `catch` propagation.
+- **Immediate Payoff:** Eliminates `1,066` manual error-check ladders (`19,598` tok), `906` sentinel error returns, out-param/box workarounds for multi-value DSP/graphics helpers, and all `49` early-return FD-leak hazards across the `10` multi-return network/server functions plus `14` duplicated `close`/`path_remove` sites.
 - **Exit Gate:** Compile-time negative tests prove leaked `Fd`/`TempArtifact` on `?` or early `return` is rejected; `examples/ultrahttp_actors` and `examples/ultrakv_otp` run leak-free with zero manual duplicate cleanup blocks.
 
-### Phase E: Userland `@syscall`, `@repr(C)` Layout, and Unified Pure-UltraLang `lib/rt/` (Gap #7 — The `209k`-Token Payoff)
+### Phase E: Userland `@syscall` and Unified Pure-UltraLang `lib/rt/` (Gap #7 — The `209k`-Token Payoff)
 - **Scope:**
-  1. Add `unsafe` `@syscall(nr, a0..a5)` intrinsic (5 lines per ISA backend), WASI/Win64 `extern` ABI bindings, and `@repr(C)` / `@repr(packed)` struct layout.
+  1. Add `unsafe` `@syscall(nr, a0..a5)` intrinsic (5 lines per ISA backend) and WASI/Win64 `extern` ABI bindings, building directly on Phase C's `@repr(C)` struct layout.
   2. Write unified `lib/rt/{alloc,bytes,vec,map,fs,net,poll,proc,fmt,mem}.ultra` **once** in pure UltraLang (compiled through `ultrac`'s standard IR optimizer + regalloc + peepholes across all 10 targets).
   3. Delete all `28` hand-assembled machine-code runtime stub functions (`18,716` LOC / `231,235` tokens) across `lib/compiler/{arm64,x86_64,riscv64,wasm,macos_x86_64,win_arm64}.ultra`.
 - **Immediate Payoff:** Cuts **`~209,000` net tokens (`~10.5%` of the entire repository)** and shrinks `lib/compiler/` by **~39%** while automatically propagating every future IR/regalloc/peephole optimization into the runtime itself.
 - **Exit Gate:** `ultrac build --native --target all` compiles all `10/10` targets under `env -i PATH=""` with `nm -u` empty, `S2 == S3` bit-for-bit identical, `10/10` POSIX drop-ins (`2,273/2,273` differential parity), and zero regression on `ultrac` self-compile latency or `ultrahttp_actors` (`>= 36k req/s`).
+
+### Parallel Track: Live-Hotswap, Async Subprocess & CLI Ergonomics (UltraAmp Field Requests)
+Shipped incrementally in `lib/os/`, `lib/std/`, and `examples/ultra` alongside Phases A–D with zero core grammar bloat:
+1. **Live-hotswap event-loop evolution:** Document the **"thin `main`, poll events inside `frame`"** idiom in `ultra spec` / `.agents/AGENTS.md` immediately, and design a first-class `hotswap_loop` / OSR loop-boundary swap point so event loops evolve live without restart.
+2. **Non-blocking subprocesses & interactive I/O:** Add `proc_spawn` / `proc_try_wait` with stdout/stderr pipe capture in `lib/os/` (paired with `RFD0018`/`RFD0019` background OS threads/actors for blocking I/O in interactive UI/audio apps).
+3. **Developer & agent CLI velocity:** Compile-once multi-test execution in native `ultra test`, `--summary` / `--quiet` output flags on `ultra check`, and a `std` signed 32-bit `ptr_read_i32` / `buf_get_i32` helper.
 
 ---
 
