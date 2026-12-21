@@ -162,8 +162,6 @@ case "$_probe_date" in
   *)
     if command -v perl >/dev/null 2>&1 && perl -MTime::HiRes=time -e 'exit 0' 2>/dev/null; then
       TIMER_MODE="perl"
-    elif command -v python3 >/dev/null 2>&1; then
-      TIMER_MODE="python3"
     fi
     ;;
 esac
@@ -172,7 +170,6 @@ now_ms() {
   case "$TIMER_MODE" in
     gnu_date) date +%s%3N ;;
     perl)     perl -MTime::HiRes=time -e 'printf "%.0f\n", time()*1000' ;;
-    python3)  python3 -c 'import time; print(int(time.monotonic()*1000))' ;;
     *)        printf '%s000\n' "$(date +%s)" ;;
   esac
 }
