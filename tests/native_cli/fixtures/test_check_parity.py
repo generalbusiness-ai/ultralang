@@ -27,6 +27,7 @@ def main():
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[3]
     h = NativeHarness(args.seed, args.output_dir, repo)
+    audit = json.loads((repo / "tests/native_cli/parity_gaps.json").read_text())
     candidate, compiler = h.output / "native-cli-input", h.output / "compiler-input"
     for role, destination, source, stage in (("native_cli", candidate, args.candidate, args.candidate_stage),
                                              ("compiler", compiler, args.compiler, args.compiler_stage)):
@@ -107,9 +108,35 @@ def main():
         observations.append({"case": "genuine-imported-model-" + label, "native_status": 1,
                              "rust_status": rust.returncode, "imported_model_containment_preserved": True})
 
+    # An inherited false exhaustion: private keyword functions turn model
+    # declarations into compilable IO calls; numeric names evade native model
+    # parsing even in raw source. Coverage MUST inspect raw heads unconditionally.
+    for label, expression in (("safe", 1), ("false-initial-invariant", 0)):
+        helpers = "export api\n" + "".join(f"io {word} (a)\n  return 0\nend\n" for word in ("state", "inv", "expr"))
+        put("lib/masked.ultra", helpers + f"io api ()\n  value = 0\nstate 0\ninv 0\nexpr {expression}\nend\n")
+        path = put(f"masked-{label}.ultra", "use masked\nio main ()\n  return 0\nend\n")
+        rust = oracle.run(["check", path], "raw-masked-model-" + label)
+        assert rust.returncode == (0 if expression else 1), rust
+        if not expression:
+            assert b"invariant expr evaluated to 0" in rust.stderr and b"trace (0 steps)" in rust.stderr, rust
+        for command in ("check", "build", "run"):
+            destination = h.output / "masked-must-not-create/nested/program"
+            extra = ["-o", destination] if command == "build" else []
+            native = h.run([candidate, command, path, *extra], f"masked-{label}-{command}",
+                           cwd=h.output, library_path=roots, deny_temp_writes=True)
+            assert native.returncode == 1 and native.stdout == b"" and b"library-root imports is unsupported" in native.stderr, native
+            assert not destination.parent.exists()
+        observations.append({"case": "raw-masked-model-" + label, "native_status": 1,
+                             "rust_status": rust.returncode, "raw_guard_independent_of_merged_model_detection": True})
+
+    # Ordinary assignments using those words are not declaration heads in the
+    # model-free route. This matters for compiler/stdlib self-hosting too.
+    assignments = "export api\nio api ()\n" + "".join(f"  {word} = 0\n" for word in audit["coverage_keyword_guard"]["always_checked_declaration_heads"])
+    put("lib/wordvars.ultra", assignments + "  inv += 1\n  inv -= 1\n  return 0\nend\n")
+    compare("model-words-as-assignments-without-model", put("wordvars-root.ultra", "use wordvars\nio main ()\n  return 0\nend\n"), 0)
+
     # Check every grammar/spec exclusion. Harmless code identifiers deliberately
     # remain conservative false positives; comments/strings use the existing lexer.
-    audit = json.loads((repo / "tests/native_cli/parity_gaps.json").read_text())
     for word in audit["coverage_keyword_guard"]["blocked"]:
         put("lib/sample.ultra", PURE + f"io harmless ()\n  {word} = 0\n  return {word}\nend\n")
         path = put("keyword-guard.ultra", model("use sample"))
@@ -176,7 +203,7 @@ def main():
     assert h.source_digest() == h.provenance["sources_sha256"]
     result = {"passed": True, "candidate_sha256": sha256(candidate), "candidate_stage": args.candidate_stage,
               "compiler_stage": args.compiler_stage, "cases": observations,
-              "coverage": "full merged graph, restricted keyword-free exact-read omitted units",
+              "coverage": "full merged graph; unconditional exact-read raw declaration-head guard; stricter model-free omitted units for modeled roots",
               "trusted_core_origin_inferred": False, "complete_imported_model_support": False,
               "full_typechecker_or_jit_parity": False, "production_cutover_allowed": False}
     (h.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")

@@ -52,6 +52,10 @@ def verify_parity_audit(repo):
     guard = native.split("io native_cli_omitted_sources_model_free", 1)[1].split("\nio ", 1)[0]
     literal = re.search(r'bytes_push words ("(?:[^"\\]|\\.)*")', guard)[1]
     assert set(json.loads(literal).splitlines()) == set(inventory["blocked"])
+    raw_heads = re.search(r'bytes_push declaration_text ("(?:[^"\\]|\\.)*")', guard)[1]
+    assert set(json.loads(raw_heads).splitlines()) == set(inventory["always_checked_declaration_heads"])
+    coverage = native.split("io native_cli_require_model_coverage", 1)[1].split("\nio ", 1)[0]
+    assert "native_cli_omitted_sources_model_free_mode loader (native_cli_has_model_declarations graph)" in coverage
     assert "unit.raw_source" in guard and "file_read" not in guard
     assert "__chk_tokenize_slice graph" in guard
     assert '__chk_tok_eq graph 1 ":" 1' in guard

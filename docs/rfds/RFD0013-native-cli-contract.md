@@ -157,9 +157,10 @@ memory; it does not turn a digest, root, filename or metadata tag into authority
 
 When merged/projected sources differ, a full merged parse error still rejects
 check/build/run before effects, including errors with zero discovered models.
-When that full graph contains models, EVERY excluded unit must have a valid
-retained raw buffer, parse successfully with zero model declarations, and contain
-no forbidden model/spec identifier tokens. The CLI reuses the existing
+EVERY excluded unit must have a valid retained raw buffer, parse successfully
+with zero model declarations, and pass an unconditional raw declaration-head
+guard. When the full graph contains models, it must additionally contain no
+forbidden model/spec identifier tokens. The CLI reuses the existing
 `std/checker` tokenizer across **all** raw lines, including parser-skipped IO
 sections. It adds no language lexer/parser. This catches declarations hidden by
 indentation/context or private-symbol rewriting, while strings and `#` comments
@@ -178,12 +179,30 @@ excluded model/spec source is folded into an application proof.
 
 Verification then runs `checker_run(4096)` on **FULL merged source**, not the old
 projected text. Thus a modeled root can use a permitted imported pure function
-in an invariant without omitting that helper from evaluation. Model-free full
-parse behavior and direct/relative coverage remain unchanged. A user package
+in an invariant without omitting that helper from evaluation. Direct/relative coverage remains unchanged. Model-free
+library graphs now also require successful exact-buffer raw coverage checks. A user package
 named `std/math` receives exactly the same content checks as any other package.
 Actual modeled imports, unknown parses and the larger parser/typechecker/JIT
 parity obligations remain unsupported or unproven; this is a restricted coverage
 closure, not a replacement verification contract.
+
+A followup adversarial control exposed an inherited false success in both
+`8bb4b45` and the initial `02e263c` candidate: private IO functions named
+`state`/`inv`/`expr` rewrite actual model declarations into valid calls inside an
+implicitly ended IO body. Rust accepts numeric state/invariant names, whereas
+the native checker can report no model even when parsing the raw source. A
+false initial invariant was therefore reported as `states:0 exhaustive:true`.
+The stronger boundary always checks raw **state/reg/tbl/table/rel/queue/tx/inv
+line heads**, independent of merged model discovery; it does not skip inspection
+because the transformed parser says zero models. Plain assignment/member/index
+and +=/-= uses are not declarations in the model-free route. The existing
+tokenizer supplies the tokens; there is still no second language parser.
+The modeled-root route keeps its stricter all-token/inline-field exclusions.
+Safe and false-initial numeric-name model controls both reject before
+check/build/run effects; a separate model-word-assignment control stays accepted.
+Ambiguous code heads or raw parse failures may conservatively overreject even
+previously accepted model-free libraries. They never gain trust from identity or
+path metadata.
 
 `fixtures/test_check_parity.py` compares named safe/violating helper-based models,
 BFS states, exhaustive flags (including 4096-state bounded success), invariant
