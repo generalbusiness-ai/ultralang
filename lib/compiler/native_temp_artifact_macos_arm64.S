@@ -16,6 +16,8 @@
 .globl _ultra_temp_artifact_core_end
 _ultra_temp_artifact_core:
     stp x29, x30, [sp, #-16]!
+    // Darwin's frame pointer must address the saved caller FP/LR pair, not args.
+    mov x29, sp
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
@@ -23,7 +25,6 @@ _ultra_temp_artifact_core:
     stp x27, x28, [sp, #-16]!
     sub sp, sp, #1, lsl #12
     sub sp, sp, #704
-    mov x29, sp
     stp x0, x1, [sp]
     stp x2, x3, [sp, #16]
     mov x19, x4

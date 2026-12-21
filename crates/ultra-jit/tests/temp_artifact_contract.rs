@@ -59,6 +59,29 @@ fn temp_artifact_aot_live_sealed_exec_exact_length_cloexec_and_both_policies() {
         include_str!("fixtures/temp_artifact_lifecycle.ultra"),
         &consumer,
     );
+    // AOT must embed exactly the same relocation-free body as host/global_asm
+    // and the generated self-hosted instruction table, not merely behave alike.
+    let table = include_str!("../../../lib/compiler/native_temp_artifact.ultra")
+        .split_once("const _TEMP_ARTIFACT_WORDS = [")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    let expected_core: Vec<u8> = table
+        .split(',')
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .flat_map(|word| word.parse::<u32>().unwrap().to_le_bytes())
+        .collect();
+    let artifact = std::fs::read(&consumer).unwrap();
+    assert_eq!(
+        artifact
+            .windows(expected_core.len())
+            .filter(|window| *window == expected_core.as_slice())
+            .count(),
+        1
+    );
     for policy in ["0", "1"] {
         let output = Command::new(&consumer)
             .args([scratch.0.as_os_str(), child.as_os_str(), policy.as_ref()])

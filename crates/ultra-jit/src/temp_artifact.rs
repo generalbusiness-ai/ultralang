@@ -99,6 +99,118 @@ mod darwin {
             record.cast::<u64>().write(u32::MAX as u64 - 1);
         }
     }
+
+    #[cfg(test)]
+    mod frame_probe {
+        use super::*;
+
+        core::arch::global_asm!(
+            include_str!("../tests/fixtures/temp_artifact_frame_probe_macos_arm64.S"),
+            options(raw)
+        );
+
+        #[repr(C)]
+        #[derive(Default, Debug)]
+        struct Observation {
+            caller_fp: u64,
+            caller_lr: u64,
+            expected_core_fp: u64,
+            core_fp: u64,
+            saved_fp: u64,
+            saved_lr: u64,
+            callback_sp: u64,
+            restored_fp: u64,
+            restored_sp: u64,
+        }
+
+        // Same private cell layout, but an assembly callback address rather than
+        // a Rust-safe function pointer: it needs the serialized probe context.
+        #[repr(C)]
+        struct ProbeCell {
+            lock: u64,
+            arena: u64,
+            creator_pid: u64,
+            finish: usize,
+        }
+
+        unsafe extern "C" {
+            fn ultra_temp_artifact_frame_call(
+                args: *const i64,
+                cell: *mut ProbeCell,
+                op: i64,
+                observed: *mut Observation,
+            ) -> i64;
+            fn ultra_temp_artifact_frame_finish(fd: i64, data: i64, len: i64, mode: i64) -> i64;
+        }
+
+        #[unsafe(no_mangle)]
+        extern "C" fn ultra_temp_artifact_frame_payload(
+            fd: i64,
+            data: i64,
+            len: i64,
+            mode: i64,
+        ) -> i64 {
+            finish_payload(fd, data, len, mode)
+        }
+
+        #[test]
+        fn temp_artifact_host_finish_callback_has_exact_darwin_frame_chain() {
+            static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _serial = SERIAL.lock().unwrap();
+            for payload in [b"".as_slice(), b"frame-chain-payload".as_slice()] {
+                let mut cell = ProbeCell {
+                    lock: 0,
+                    arena: 0,
+                    creator_pid: 0,
+                    finish: ultra_temp_artifact_frame_finish as *const () as usize,
+                };
+                let cell_ptr = (&raw mut cell).cast::<StateCell>();
+                let parent = b"/private/tmp";
+                let mut path = [0xa5u8; 4096];
+                let cap = unsafe {
+                    ultra_temp_artifact_core(
+                        parent.as_ptr() as i64,
+                        parent.len() as i64,
+                        path.as_mut_ptr() as i64,
+                        path.len() as i64,
+                        cell_ptr,
+                        0,
+                    )
+                };
+                assert!(cap > 0, "new returned {cap}");
+                let mut seen = Observation::default();
+                let data = if payload.is_empty() {
+                    0
+                } else {
+                    payload.as_ptr() as i64
+                };
+                let args = [cap, data, payload.len() as i64, 0];
+                let sealed = unsafe {
+                    ultra_temp_artifact_frame_call(args.as_ptr(), &raw mut cell, 1, &raw mut seen)
+                };
+                // Release the real capability and isolated test arena before
+                // assertions, including when the ABI regression is reproduced.
+                let disposed = unsafe { ultra_temp_artifact_core(cap, 0, 0, 0, cell_ptr, 2) };
+                let unmapped = unsafe { libc::munmap(cell.arena as *mut libc::c_void, 0x80000) };
+                assert_eq!((sealed, disposed, unmapped), (0, 0, 0));
+                assert_ne!(seen.caller_fp, 0);
+                assert_ne!(seen.caller_lr, 0);
+                assert_eq!(
+                    seen.saved_fp, seen.caller_fp,
+                    "[core_fp] != caller_fp: {seen:?}"
+                );
+                assert_eq!(
+                    seen.saved_lr, seen.caller_lr,
+                    "[core_fp+8] != caller_lr: {seen:?}"
+                );
+                assert_eq!(seen.core_fp, seen.expected_core_fp, "{seen:?}");
+                assert_eq!(seen.callback_sp & 15, 0, "callback SP alignment: {seen:?}");
+                assert_eq!(seen.core_fp & 15, 0, "frame alignment: {seen:?}");
+                assert_eq!(seen.restored_fp, seen.caller_fp, "{seen:?}");
+                assert_eq!(seen.restored_sp, seen.expected_core_fp + 16, "{seen:?}");
+            }
+        }
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
