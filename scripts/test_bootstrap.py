@@ -928,9 +928,10 @@ def integration(seed: Path, out: Path):
     argv = [sys.executable, "-B", str(boot.ROOT / "scripts/bootstrap.py"), "install",
             "--archive", str(archive), "--sha256", baseline["archive"]["sha256"], "--prefix", str(prefix)]
     installed = subprocess.run(argv, capture_output=True, check=True)
-    policy = out / "standalone-install.sb"
-    boot.write_policy(policy, seed, out, out)
-    sandbox = boot.Sandbox(policy)
+    policy = out / "standalone-install.policy"
+    backend = boot.backend_for_host(boot.NativeHost.detect())
+    backend.write_policy(policy, seed=seed, output=out, stages=out)
+    sandbox = boot.Sandbox(policy, backend=backend)
     boot.check_fixture(sandbox, prefix / "bin/ultrac", prefix / "share/smoke.ultra", prefix / "lib",
                        out / "standalone compiled program with spaces", prefix)
     (out / "standalone-install.json").write_text(json.dumps({"success": True, "argv": argv,
