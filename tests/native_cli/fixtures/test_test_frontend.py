@@ -210,6 +210,27 @@ def main():
     assert rust([duplicate, "--filter=no-match"], "duplicates-before-filter").returncode == 1
     observations.append({"case": "duplicates-before-filter", "kind": "catalog-error", "status": 1})
 
+    # Regression: the existing compiler removes fiber lines before capturing
+    # fn_hdr_line. Unique mapping ALONE can silently demote a root test into a
+    # dependency span. Reject actual replacement, not names/paths/identifiers.
+    fiber_dep = put("fiber/dep.ultra", "fiber pauser ()\n  yield 1\n  return 0\nend\n")
+    fiber_root = put("fiber/root.ultra", "use ./dep\ntest root_must_not_disappear\n  assert 0\nend\n")
+    unsupported = "test header provenance after source lowering is unsupported"
+    for name, path in (("dependency-fiber-origin", fiber_root),
+                       ("direct-fiber-origin", put("fiber/direct.ultra", "fiber pauser ()\n  yield 1\n  return 0\nend\ntest direct_test\n  assert 1\nend\n"))):
+        data = native("catalog", [path], name, 1)
+        assert data["catalogs"][0]["error"] == unsupported and data["catalogs"][0]["cases"] == [], data
+        observations.append({"case": name, "kind": "unsupported-source-replacement", "status": 1})
+    data = native("catalog", [fiber_root, "--filter=no-match"], "lowering-guard-before-filter", 1)
+    assert data["catalogs"][0]["error"] == unsupported and data["catalogs"][0]["cases"] == [], data
+    observations.append({"case": "lowering-guard-before-filter", "kind": "unsupported-source-replacement", "status": 1})
+    oracle = rust([fiber_root], "fiber-root-test-must-exist")
+    assert oracle.returncode == 1 and b"FAIL root_must_not_disappear (" in oracle.stdout, oracle
+    identifier = put("fiber/identifier.ultra", "test identifier_only\n  fiber = 7\n  assert_eq fiber 7\nend\n")
+    selection("fiber-identifier-is-not-source-replacement", [identifier], ["identifier_only"])
+    regex = put("append-only.ultra", "test append_only_runtime\n  re = re_compile \"a\" 1\n  matched = re_match re \"a\" 1\n  assert 1\nend\n")
+    selection("append-only-runtime-preserves-origins", [regex], ["append_only_runtime"])
+
     bounded = h.output / "depth"
     leaf = bounded
     for _ in range(32):

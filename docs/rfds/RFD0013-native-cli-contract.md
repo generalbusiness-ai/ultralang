@@ -403,12 +403,19 @@ an IR/backend change or second language parser. Every test header, including a
 dependency test, must map to exactly one actual unit; gaps/overlaps fail closed
 and clear partial selections. Only Target-role tests enter the catalog. Duplicate
 target test names fail before filtering; dependency test names do not shadow root
-names. **Role permits excluding test declarations only: it is never authority to
+names. The compiler's existing fiber source replacement removes lines before
+capturing these headers: unique interval membership alone can therefore map a
+root test to a dependency and silently omit it. Catalogs preflight the existing
+fiber lowering pass and reject actual source replacement until an original-source
+map exists. Identifier-only `fiber` uses remain supported. Append-only regex and
+compression runtime augmentation does not shift original headers; newly appended
+test declarations would fail the unit-binding check. This containment is not full
+fiber-test parity. **Role permits excluding test declarations only: it is never authority to
 omit model checking, classify trusted core, or execute unchecked code.**
 
 The shared recursive collector now fails at depth >32 and propagates nested
 read/stat failures; callers must discard partial discovery on failure. This
-explicit 32-level bound is not Rust's unlimited traversal behavior. The weak
+explicit bound (root depth0, descendant depth <=32) is not Rust's unlimited traversal behavior. The weak
 `path_stat` and line-delimited `dir_list` interfaces cannot prove full file-kind,
 symlink/FIFO, arbitrary-byte/newline-name or race parity; richer checked discovery
 remains a cutover gate. Catalog compilation likewise does not replace missing
