@@ -7,6 +7,7 @@
 
 mod file_write_new;
 mod proc_execv;
+mod temp_artifact;
 
 use crate::{EvalError, emit_cl_bin, emit_cl_un, is_inlinable_scalar};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -907,6 +908,13 @@ fn register_aot_net_poll_builtins(
             obj, builder_ctx, frontend_cfg, ptr_ty, cc, sym_ids, rt.io_write,
         )?;
         ext_ids.insert("file_write_new".into(), (fid, vec![FfiTy::I64; 5], FfiTy::I64));
+    }
+    let temp_names = ["temp_artifact_new", "temp_artifact_seal", "temp_artifact_dispose"];
+    if temp_names.iter().any(|name| used.contains(*name) && !ext_ids.contains_key(*name)) {
+        let ids = temp_artifact::define(obj, builder_ctx, cc)?;
+        for ((name, arity), id) in temp_names.into_iter().zip([4, 3, 2]).zip(ids) {
+            ext_ids.entry(name.into()).or_insert((id, vec![FfiTy::I64; arity], FfiTy::I64));
+        }
     }
     if used.contains("proc_execv") && !ext_ids.contains_key("proc_execv") {
         let fid = proc_execv::define(obj, builder_ctx, cc, sym_ids)?;

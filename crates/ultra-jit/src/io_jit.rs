@@ -2910,7 +2910,7 @@ pub extern "C" fn ultra_net_poll_wait(
 
 /// Ordered `(name, fn_ptr)` table of built-in direct-syscall reactor/TCP/FD/SHA externs shared
 /// between `io_host_jit` and `ultra-rt::io_vm`.
-pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 12] {
+pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 15] {
     [
         ("tcp_read", ultra_net_tcp_read as *mut std::ffi::c_void),
         ("tcp_write", ultra_net_tcp_write as *mut std::ffi::c_void),
@@ -2936,6 +2936,9 @@ pub fn builtin_net_ext_entries() -> [(&'static str, *mut std::ffi::c_void); 12] 
             ultra_mem_sha256_blocks as *mut std::ffi::c_void,
         ),
         ("proc_execv", ultra_proc_execv as *mut std::ffi::c_void),
+        ("temp_artifact_new", crate::temp_artifact::ultra_temp_artifact_new as *mut std::ffi::c_void),
+        ("temp_artifact_seal", crate::temp_artifact::ultra_temp_artifact_seal as *mut std::ffi::c_void),
+        ("temp_artifact_dispose", crate::temp_artifact::ultra_temp_artifact_dispose as *mut std::ffi::c_void),
     ]
 }
 

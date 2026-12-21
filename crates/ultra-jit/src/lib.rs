@@ -4,6 +4,7 @@ pub mod aot;
 pub mod array_jit;
 mod artifact_io;
 pub mod file_write_new;
+pub mod temp_artifact;
 pub mod io_host_jit;
 pub mod io_jit;
 pub mod runtime_ops;

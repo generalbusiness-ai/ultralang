@@ -5307,6 +5307,23 @@ fn parse_io_expr(
                 args,
             })
         }
+        head @ ("temp_artifact_new" | "temp_artifact_seal" | "temp_artifact_dispose") => {
+            let arity = match head {
+                "temp_artifact_new" => 4,
+                "temp_artifact_seal" => 3,
+                _ => 2,
+            };
+            if toks.len() != arity + 1 {
+                return Err(ParseError {
+                    line: line_no,
+                    message: format!("{head} expects exactly {arity} explicit scalar arguments"),
+                });
+            }
+            Ok(IoExpr::ExtCall {
+                name: head.into(),
+                args: toks[1..].iter().map(|token| parse_io_arg(token, line_no)).collect::<Result<_, _>>()?,
+            })
+        }
         "proc_execv" => {
             if toks.len() != 4 {
                 return Err(ParseError {

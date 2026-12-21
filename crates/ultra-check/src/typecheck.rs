@@ -721,6 +721,20 @@ fn check_and_infer_handle_expr(
         {
             Ok(HandleProv::ScalarNonHandle)
         }
+        IoExpr::ExtCall { name, args }
+            if matches!(name.as_str(), "temp_artifact_new" | "temp_artifact_seal" | "temp_artifact_dispose") => {
+            let positions: &[usize] = match name.as_str() {
+                "temp_artifact_new" => &[0, 2],
+                "temp_artifact_seal" => &[1],
+                _ => &[],
+            };
+            for &position in positions {
+                if let Some(arg) = args.get(position) {
+                    require_raw_ptr(io_name, name, arg, env)?;
+                }
+            }
+            Ok(HandleProv::ScalarNonHandle)
+        }
         IoExpr::ExtCall { name, args } if name == "proc_execv" => {
             if let Some(vector) = args.get(2) {
                 require_container_handle(io_name, "`proc_execv`", "vec", vector, env)?;
@@ -1550,6 +1564,9 @@ fn check_io_expr(
                 "fd_open" => Some(3),
                 "file_write_new" => Some(5),
                 "proc_execv" => Some(3),
+                "temp_artifact_new" => Some(4),
+                "temp_artifact_seal" => Some(3),
+                "temp_artifact_dispose" => Some(2),
                 "mem_sha256_blocks" => Some(3),
                 _ => None,
             };

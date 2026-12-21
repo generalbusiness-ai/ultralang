@@ -17,8 +17,8 @@ same-UID parents, children, and background processes. This is an operational
 precondition, not protection against hostile same-UID actors, a strong sealed-image
 identity guarantee, or approval of a broader production threat model. `0700` does
 not provide that isolation. This is not a container, an atomic compare-and-unlink
-primitive, or FD-backed execution on macOS. Scope clarification and consumer
-feedback do not approve API/ID allocation, runtime implementation, or cutover.
+primitive, or FD-backed execution on macOS. The superseding coordinator ACK
+approves the implementation and IDs below, not consumer/default cutover.
 
 ## Motivation and Scope
 
@@ -53,14 +53,14 @@ than a composition of existing pathname helpers:
 
 No existing primitive, writer semantics, or frozen C body changes in this proposal.
 
-## Proposed Public API — Approval Requested
+## Accepted Experimental Public API
 
 The current builtin parser/typechecker recognizes registered names globally.
 Leading underscores or an ordinary library wrapper do not make a builtin
 inaccessible. Do not describe a numeric dispatch builtin as private without a
 real enforced boundary. Prefer these three explicit, small public operations:
 
-| Operation | Arity | Proposed builtin/native IDs, not yet reserved |
+| Operation | Arity | Allocated builtin/native IDs |
 | --- | --- | --- |
 | `temp_artifact_new(parent_ptr, parent_len, path_out, path_capacity)` | 4 | 114 / 97 |
 | `temp_artifact_seal(cap, data_ptr, data_len)` | 3 | 115 / 98 |
@@ -97,7 +97,7 @@ owned resources in the cooperative namespace; uncertain cases report `-3`.
 
 ## Guide-level Explanation
 
-Proposed flow; these APIs are not implemented yet:
+Required caller flow (consumer/default integration remains separately approved):
 
 ```ultra
 # Caller-owned buffer stays alive through launch and disposal.
@@ -143,14 +143,15 @@ launch/temp switch authorized by this proposal.
 ### Domain and Capability Lifetime
 
 A live record contains the generation/kind, state, retained trusted-parent FD,
-private-directory FD, artifact FD, original inode identities, runtime-generated
-child basename, fixed artifact basename `program`, and a private copy of the
-absolute launch path. `TempArtifactCap` names the semantic capability type; its
+private-directory FD, original inode identities, runtime-generated child basename,
+fixed artifact basename `program`, and a private copy of the parent path/components
+used to construct the absolute launch path. Open/Failed records can retain the
+writable artifact FD; Sealed records cannot. `TempArtifactCap` names the semantic capability type; its
 proposed public ABI is a positive `i64` token, not a new compiler-native handle
-kind, FD, raw struct pointer, bytes/vec handle, or pathname. A Rust implementation
-uses a private validated newtype/arena lookup; a library wrapper may improve call
-sites but cannot claim compiler-enforced opacity, linear ownership, or lifetime
-checking. No cryptographic secrecy or isolation from malicious in-process code is
+kind, FD, raw struct pointer, bytes/vec handle, or pathname. The shared runtime
+validates the token before arena lookup; a Rust newtype or library wrapper may
+improve call sites but cannot claim compiler-enforced opacity, linear ownership,
+or lifetime checking. No cryptographic secrecy or isolation from malicious in-process code is
 claimed. A live valid token carries authority; its integer encoding is not an
 unforgeability boundary.
 
@@ -162,7 +163,10 @@ all copies. The capability is process-local, not persistent or transferable.
 Check process affinity before acquiring an arena lock or touching inherited FDs;
 a raw-fork child must reject inherited capabilities. This process-affinity check
 is not a PID-based filesystem cleanup policy or a janitor. Child use of a copied
-arena is unsupported in the initial scope.
+arena is unsupported in the initial scope. The initial arena has 64 records of
+8192 bytes each, retained as process-lifetime memory for stale-generation checks.
+Exhaustion fails before acquiring workspace FDs/entries; retired generations are
+never reused.
 
 Serialize runtime operations on a record; correctness comes before concurrency
 optimizations. That lock is not a launch lease: the caller must serialize the
@@ -184,7 +188,10 @@ Open | Sealed | Failed + accepted-policy disposal -> Closed (token invalidated)
 Sealing is one-shot. No append, reset, truncate, reopen, or retry of a partially
 written artifact is provided. A Failed record accepts disposal only. Closed is
 not a lease or a callable live handle, even if disposal reported residue. Never
-retry close on EINTR or on an uncertain descriptor number.
+retry close on EINTR or on an uncertain descriptor number. If seal's writer-close
+attempt is uncertain, retain that uncertainty in Failed even though its FD number
+is no longer close authority. A later disposal still returns `-3`, not a false
+successful release, even if namespace removal and the remaining closes succeed.
 
 ### Creation and Path Output
 
@@ -248,11 +255,13 @@ permissions/completion, not executable format, instruction safety, or source tru
 
 ### Launch Contract
 
-`Sealed` binds completed writes and permissions to the retained artifact inode
-only. It does **not** bind the executable identity actually launched by
-`proc_execv(path_ptr, path_len, argv_vec)`: that primitive is pathname-only.
-Retaining FDs or checking identities before the call does not establish that the
-kernel activated the sealed inode.
+`Sealed` records completed writes and permissions for the acquired artifact inode
+at post-chmod fstat. Its writable FD is then closed; stored dev/inode values do
+not themselves pin an inode against reuse. The cooperative namespace assumption
+remains necessary. It does **not** bind the executable identity actually launched
+by `proc_execv(path_ptr, path_len, argv_vec)`: that primitive is pathname-only.
+Retaining directory FDs or checking identities before the call does not establish
+that the kernel activated the sealed inode.
 
 There is no Sealed-to-Launched transition, Launched operation, or Boolean mark.
 The runtime does not know whether a copied path was passed to execv, whether
@@ -336,7 +345,10 @@ The superseding coordinator ACK accepts this experimental API and reservations.
 Implementation uses one relocation-free Darwin ARM64 assembly core, shared by
 Rust JIT, Cranelift AOT and the generated self-hosted instruction table, following
 RFD0015's authority/identity convention. A private 32-byte writable state cell is
-supplied by each backend, not stored in frozen runtime context offsets. The host
+supplied by each backend: Rust writable static storage, AOT writable object data,
+and a zeroed cell appended **after** the native register/trace header. Existing
+register/trace/context offsets and frozen C layout are unchanged. Mach-O constant
+data is read-only and must never hold a mutable arena pointer. The host
 seal adapter uses the separately factored checked FD payload core; native/AOT
 routes use equivalent direct-syscall completion. No assembler runs during native
 bootstrap/runtime. Additional implementation sources are
@@ -353,7 +365,7 @@ Implementation paths:
 - Narrow ExtCall registration in `crates/ultra-ir/src/io_parser.rs`,
   `crates/ultra-check/src/typecheck.rs`, and the shared builtin extern table in
   `crates/ultra-jit/src/io_jit.rs`; module wiring in `crates/ultra-jit/src/lib.rs`.
-- `lib/compiler/{ir,arm64}.ultra`: three proposed mappings and narrow ARM64 helpers;
+- `lib/compiler/{ir,arm64}.ultra`: three allocated mappings and narrow ARM64 helpers;
   other backends get explicit unsupported results until implemented/tested.
 - `crates/ultra-jit/tests/temp_artifact_contract.rs` and self-authored fixtures:
   executable contracts, not a placeholder passing test or evidence Markdown.
@@ -397,7 +409,7 @@ a source-identical old-backend bridge whose hash differs.
 - Native compiler fixed point and NativeCLI run/test contracts on pinned final
   artifact hashes; no production parity, isolation, durability, or timing claims.
 
-## Alternatives and Boundary ACK Requested
+## Alternatives and Accepted Boundary
 
 A private numeric dispatch builtin would use one ID, but current naming/privacy
 rules do not enforce that privacy. A pathname-only wrapper around RFD0014 loses
