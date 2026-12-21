@@ -1,7 +1,7 @@
 # RFD0017 - Cooperative Native Temporary Artifact Workspaces
 
 - Feature Name: `native-temp-artifact-workspace`
-- Status: Proposed boundary; API/IDs awaiting ACK; runtime implementation not started
+- Status: Accepted experimental architecture/API/IDs; implementation in progress; no production cutover approval
 - Author: `native-temp-artifact`
 - Start Date: `2026-12-21`
 - Extends: `RFD0014` (`exclusive-artifact-write`); adjacent NativeCLI and execv contracts remain separately owned
@@ -66,9 +66,10 @@ real enforced boundary. Prefer these three explicit, small public operations:
 | `temp_artifact_seal(cap, data_ptr, data_len)` | 3 | 115 / 98 |
 | `temp_artifact_dispose(cap, cleanup_policy)` | 2 | 116 / 99 |
 
-Only RFD0017 is allocated. The previously tentative private 114/97 reservation
-must be confirmed for this public shape; 115/116 and 98/99 require explicit ACK.
-Ref/worktree collision checks precede any registry change. Combining these helpers
+RFD0017 and builtin/native pairs 114/97, 115/98, and 116/99 are allocated by the
+superseding coordinator ACK for this exact public shape, including two-argument
+dispose. Preserve the adjacent 110/93 through 113/96 reservations. Collision checks
+precede registry edits. Combining these helpers
 with writer 112/95 and execv 113/96 requires native tables through index 99, hence
 **100 entries**, preserving every intervening entry and initialization loop.
 No WASM helper slot is requested; unsupported routes return `-4` before effects.
@@ -103,6 +104,9 @@ Proposed flow; these APIs are not implemented yet:
 path = buf_alloc 4096
 cap = temp_artifact_new parent_ptr parent_len path 4096
 # Check cap > 0 before reading path. Success writes one NUL-terminated path.
+# capacity includes the terminator; find its exact bounded offset, excluding NUL.
+path_len = mem_find_u8 path 4096 0
+# Pass exactly (path, path_len) to proc_execv, never 4096 or a guessed length.
 
 # Emit before allocating the workspace when possible, so compiler failures need
 # no workspace cleanup. The shown byte buffer was already successfully emitted.
@@ -172,7 +176,7 @@ The states are:
 ```text
 new success -> Open
 Open + invalid seal input -> Open (no effects)
-Open + complete write/chmod -> Sealed
+Open + complete write/chmod/fstat + successful writable-FD close -> Sealed
 Open + post-write/seal failure -> Failed
 Open | Sealed | Failed + accepted-policy disposal -> Closed (token invalidated)
 ```
@@ -199,7 +203,11 @@ filesystem effects. Actual readable/writable, live, stable memory is a caller
 precondition: numeric checks are not a memory sandbox or a mapped-writability
 proof. Accept at most a 4095-byte complete artifact path. The caller owns the
 output memory and keeps it alive; the capability does not extend a stack buffer's
-lifetime. Output bytes are a launch-path copy, not cleanup authority.
+lifetime. Success writes every path byte followed by exactly one first NUL at
+index `N`, with `1 <= N <= 4095` and `N + 1 <= path_capacity <= 4096`. No earlier
+path byte is NUL. Thus `mem_find_u8(path_out, path_capacity, 0)` returns the exact
+`path_len = N` for `proc_execv`; the length excludes the terminator. Failed creation
+leaves the buffer unchanged. Output bytes are not cleanup authority.
 
 Use an OS-entropy generated single-component name and atomic `mkdirat`/EEXIST
 handling beneath the retained parent FD; never reuse a colliding directory.
@@ -222,13 +230,15 @@ parent/child path is accepted by later operations.
 `seal` accepts a stable caller payload with the same numeric/raw-pointer bounds
 as RFD0014. Zero length may use a null payload; other invalid requests fail before
 writes. Reuse the checked partial-write/EINTR core through the retained FD, then
-apply exact mode `0700` with `fchmod`. Keep the FD open. Zero status means complete
-writes and successful permission update, not a successful close or durable data.
-It is deliberately a different lifetime from `file_write_new`. Keeping a writable
-artifact FD across launch is only in the initial macOS scope: other OSes may deny
-execution of a write-open file. Do not infer Linux support without a separately
-validated handoff to a retained read-only anchor acquired before closing the
-writer, and a supported launch primitive.
+apply exact mode `0700` with `fchmod`, immediately capture `(st_dev, st_ino)` with
+`fstat(artifact_fd)`, and close the writable artifact FD exactly once **before**
+returning Sealed. Mark it no longer closeable before attempting close, including
+EINTR. Zero status requires complete writes, chmod, identity capture and successful
+close; it is not a durability guarantee. Retain only the close-on-exec parent and
+private-directory FDs plus stored identities. No writable artifact FD remains in
+a successful live Sealed capability, preventing write-open ETXTBSY and descriptor
+leaks during execution. The directory anchors, not a post-close claim borrowed
+from `file_write_new`, support cooperative `fstatat` identity verification.
 
 Where an observed directory/entry identity no longer matches the retained object,
 fail with `-3`/Failed and do not publish success. Writes already in progress can
@@ -322,7 +332,18 @@ of the supervising CLI: when wait returns normally, disposal still runs.
 
 ## Proposed Implementation Ownership and Sequence
 
-Only this RFD is written before boundary ACK. Planned paths after ACK:
+The superseding coordinator ACK accepts this experimental API and reservations.
+Implementation uses one relocation-free Darwin ARM64 assembly core, shared by
+Rust JIT, Cranelift AOT and the generated self-hosted instruction table, following
+RFD0015's authority/identity convention. A private 32-byte writable state cell is
+supplied by each backend, not stored in frozen runtime context offsets. The host
+seal adapter uses the separately factored checked FD payload core; native/AOT
+routes use equivalent direct-syscall completion. No assembler runs during native
+bootstrap/runtime. Additional implementation sources are
+`lib/compiler/native_temp_artifact_macos_arm64.S`, generated
+`lib/compiler/native_temp_artifact.ultra`, and a developer-only table oracle.
+
+Implementation paths:
 
 - `crates/ultra-jit/src/artifact_io.rs`: factor the existing private FD write/seal
   core out of RFD0014 in its own regression-preserving commit; no b31 rewrite.
@@ -356,6 +377,9 @@ a source-identical old-backend bridge whose hash differs.
   Check inherited-capability rejection before any copied lock/FD access in a
   self-authored raw-fork child; no new raw-fork arena support is implied.
 - Initial/exact modes including restrictive umask; no leaked broader modes.
+- Execute a sealed binary while the capability remains live, using its exact
+  bounded NUL-scan length. Verify no writable artifact FD remains and no capability
+  FD leaks through exec; both parent/private-directory FDs are O_CLOEXEC.
 - Open/Sealed/Failed/Closed transitions, malformed tokens, slot reuse/generation
   rollover retirement, failed write/seal, and invalid lengths before effects.
 - Descriptor-bound writing/chmod and detected static rename/replacement cases;
@@ -389,10 +413,11 @@ be relabeled as an identity-bound launch or an atomic safe-deletion guarantee.
 Revise the design or leave residue/report unsupported rather than assume those
 guarantees.
 
-Please ACK or revise the three public signatures, the two additional builtin/
-native reservations, runtime-checked handle representation, explicit parent/buffer
-contract, fixed `0700` seal policy, Failed/Closed semantics, the two-argument
-disposal policy/results, and cooperative normal-cleanup limits before runtime
-implementation. The clarified initial scope
-is not that API/ID/runtime approval. There is no request to integrate, push,
-deploy, modify bootstrap policy, or weaken existing NativeCLI containment gates.
+The superseding final coordinator ACK accepts all three signatures and slot
+pairs, runtime-checked handle representation, parent/buffer contract, fixed
+`0700` seal policy, Failed/Closed semantics and two-argument disposal policy.
+It additionally requires closing the writable artifact FD after post-chmod fstat
+before Sealed, exact bounded NUL-scan path length, live sealed execution and
+close-on-exec non-leak tests. This is implementation authorization for the initial
+cooperative experiment, not production/default integration, push, deployment,
+bootstrap-policy change or weakening of existing NativeCLI containment gates.
