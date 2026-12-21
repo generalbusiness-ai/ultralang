@@ -148,89 +148,65 @@ violating user schema loaded through `use sample` could therefore produce
 The reviewed checkpoint reproduction is retained by
 `fixtures/test_imported_models.py`, pinned to that immutable artifact.
 
-The native CLI fails closed rather than inventing package trust. The immutable
-`8bb4b45` boundary rejects every modeled graph with an omitted library, including
-a modeled application using a pure library. The next restricted closure retains
-`LoaderUnit.raw_source`, the **exact buffer already read and hashed**, and checks
-that content rather than rereading its path. This adds linear raw-source retention
-memory; it does not turn a digest, root, filename or metadata tag into authority.
+The immutable8bb/41572/c072 checkpoints progressively contained that omission:
+blanket modeled-library rejection, exact raw read retention, conservative lexical
+guards and the first real TempArtifact test/run consumers. Their commits and raw
+proofs remain unchanged. The current cutover replaces the model-free restriction
+with **per-original-line actual-parser declaration coverage**, with no trusted
+library exception.
 
-When merged/projected sources differ, a full merged parse error still rejects
-check/build/run before effects, including errors with zero discovered models.
-EVERY excluded unit must have a valid retained raw buffer, parse successfully
-with zero model declarations, and pass an unconditional raw declaration-head
-guard. When the full graph contains models, it must additionally contain no
-forbidden model/spec identifier tokens. The CLI reuses the existing
-`std/checker` tokenizer across **all** raw lines, including parser-skipped IO
-sections. It adds no language lexer/parser. This catches declarations hidden by
-indentation/context or private-symbol rewriting, while strings and `#` comments
-are not declarations. Harmless code identifiers can still overreject. Native
-state fields also have a keyword-free `name : type = init` form; the guard rejects
-line-leading `identifier :` tokens anywhere, including typed IO locals, rather
-than accidentally inheriting another unit's state section on concatenation.
+`std/checker` records successful model declarations by one-based input line:
+state1, register2, table3, relation4, queue5, transaction6, invariant7. These records
+are written by the existing parser at its actual declaration construction sites,
+not guessed from source keywords or counts. `cli/model_coverage` uses the SAME
+existing tokenizer/classifiers over every retained `LoaderUnit.raw_source`.
+Original line N maps to the unit's recorded `merged_line_start + N - 1`; loader
+placeholder newlines preserve this relation across stripped comments/use/export.
+Every original model head must match the exact parsed kind on that exact merged
+line, and every parsed model line must be matched once. No aggregate counts stand
+in for that correspondence. No pathname is reread.
 
-The source-pinned keyword audit in `parity_gaps.json` covers Rust's state items and
-top-level declarations and the native checker's additional forms: state, reg,
-tbl/table, rel, queue, tx, inv, enum, protocol, struct, fiber, extern/ext, patch.
-Init/invariant/schema/transition/transaction are conservative extras, not newly
-advertised Rust aliases. Pure fn/io/test, constants/LUTs and import/export forms
-still need the zero-model parse; their syntax alone grants no trust. No known
-excluded model/spec source is folded into an application proof.
+Consequently a private-name rewrite cannot erase a false invariant and replace
+it with a different counted declaration elsewhere. Indented/context-skipped
+declarations, unaccounted merged declarations and unsupported declaration forms
+fail closed before compilation/output/workspace effects, even when the parser
+reports zero models. The loader now also preserves declaration KEYWORDS at
+syntactic heads rather than remapping them to same-named private IO functions;
+body references keep ordinary private/alias rewriting. Original test labels
+retain the earlier separate preservation rule.
 
-Verification then runs `checker_run(4096)` on **FULL merged source**, not the old
-projected text. Thus a modeled root can use a permitted imported pure function
-in an invariant without omitting that helper from evaluation. Direct/relative coverage remains unchanged. Model-free
-library graphs now also require successful exact-buffer raw coverage checks. A user package
-named `std/math` receives exactly the same content checks as any other package.
-Actual modeled imports, unknown parses and the larger parser/typechecker/JIT
-parity obligations remain unsupported or unproven; this is a restricted coverage
-closure, not a replacement verification contract.
+The lexical audit still inventories every Rust/native model/spec introducer.
+The old20-token blanket ban is gone: harmless keyword identifiers, struct fields,
+typed IO locals, comments and strings are not models. Attached state:i64,
+state.field and state[index] syntax is distinct from whitespace-separated
+state .x / state [0] declaration heads. The latter numeric/bracket/member Rust
+model-name forms remain unsupported by the current model parser and reject,
+never become `states:0 exhaustive:true`. Recognized keyword-free state fields
+must have an actual register declaration record on the same line.
 
-A followup adversarial control exposed an inherited false success in both
-`8bb4b45` and the initial `02e263c` candidate: private IO functions named
-`state`/`inv`/`expr` rewrite actual model declarations into valid calls inside an
-implicitly ended IO body. Rust accepts numeric state/invariant names, whereas
-the native checker can report no model even when parsing the raw source. A
-false initial invariant was therefore reported as `states:0 exhaustive:true`.
-The stronger boundary always checks raw **state/reg/tbl/table/rel/queue/tx/inv
-line heads**, independent of merged model discovery; it does not skip inspection
-because the transformed parser says zero models. Plain assignment
-and +=/-= uses are not declarations in the model-free route. Index/member heads
-are conservatively rejected: independent review found `state [0]` / `inv [0]`
-and `state .x` / `inv .x` model names incorrectly exempted as indexing/member
-syntax. The bracket-name false-initial
-invariant is now an explicit before-effects regression. The existing
-tokenizer supplies the tokens; there is still no second language parser.
-The modeled-root route keeps its stricter all-token/inline-field exclusions.
-Safe and false-initial numeric-name model controls both reject before
-check/build/run effects; a separate model-word-assignment control stays accepted.
-Ambiguous code heads or raw parse failures may conservatively overreject even
-previously accepted model-free libraries. They never gain trust from identity or
-path metadata.
+Verification uses the SAME covered full merged AST for scalar analysis and
+`checker_run(4096)`. Genuine imported state/tx/inv are checked, including rules
+in an importer referring to an imported schema. Actual actor/actor, actor/link
+and net/server model checks yield118 states/exhaustive:true, matching focused
+pinned Rust observations. Safe and violating direct/relative/bare/alias imports
+and a user package named std/math are treated by content, not names, roots,
+permissions or digests. Violations still reject check/build/run under a calibrated
+write barrier; unknown full parses reject even with zero model declarations.
 
-`fixtures/test_check_parity.py` compares named safe/violating helper-based models,
-BFS states, exhaustive flags (including 4096-state bounded success), invariant
-names and trace lengths with the pinned separate Rust oracle on actual S2/S3.
-Controlled on-disk replacements in both directions verify decisions still use
-the captured buffer and matching original digest, not the new file contents.
-All 20 keyword exclusions and string/comment controls are executable. The same
-full-graph verifier gates check/build/run, including a calibrated write barrier
-for unsafe roots before output/temporary effects.
+This checks every merged model rather than silently dropping imported state.
+It does NOT yet claim every Rust local-state override, identical-state
+redeclaration or arbitrary parser construct has equivalent semantics. Those
+remain explicit compatibility gates. The source-pinned audit and final tests
+retain that limitation instead of promoting a stronger native proof as a complete
+drop-in contract.
 
-The coverage fixture also verifies a full merged parse error with zero detected
-model declarations, so rejection cannot depend only on a model-presence flag.
-Safe, violating, spoof-core, and full-parse-error exclusions each reject
-check/build/run under an OS filesystem-write barrier covering output parents and
-temporary paths. Model-free build/run controls calibrate that attempted creation
-really fails under this barrier; unsupported cases must retain their coverage
-error, empty stdout, and absent output directories instead. This is a
-pre-creation boundary test, not a private-workspace or ownership proof.
-
-This is a conservative coverage limit, not complete imported-model checking or an
-origin-classification solution. Future classification must distinguish verified
-core provenance from ordinary library roots; a name/path whitelist is insufficient.
-The existing compiler CLI's checker behavior is not silently redefined by this
-native user-CLI boundary.
+Captured-read mutation tests now run the actual model checker before/after an
+on-disk replacement: each loaded graph keeps its original proof/counterexample
+and raw digest, while a fresh invocation sees the replacement. The full host tier
+runs the368 library tests plus the58 migrated language/compiler/application test
+blocks (426 total), with real per-test processes and normal cooperative disposal.
+Its raw host records and focused Rust differentials remain separate from confined
+native consumer and producer-bootstrap evidence.
 
 ### Logical keys and resolved-source conflicts
 

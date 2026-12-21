@@ -90,8 +90,8 @@ def main():
     bad_range = put("range-safety.ultra", model("use sample", guard=False))
     compare("reg-range-safety-with-library-helper", bad_range, 1, "reg_range_safety")
 
-    # Relaxing root+pure-helper coverage must NOT admit genuine imported models,
-    # even when that package also supplies the pure function the root calls.
+    # Genuine imported models are checked together with root/helper code, not
+    # skipped by origin and not blanket-rejected as a substitute for checking.
     for label, limit in (("safe", 2), ("violating", 1)):
         imported = PURE + MODEL.replace("Foreign", "Counter").replace("<= 1", f"<= {limit}")
         put("lib/mixed.ultra", imported)
@@ -99,14 +99,18 @@ def main():
         rust = oracle.run(["check", path], "genuine-imported-model-" + label)
         assert rust.returncode == (0 if limit == 2 else 1), rust
         for command in ("check", "build", "run"):
-            destination = h.output / "mixed-must-not-create/nested/program"
+            destination = h.output / ("mixed-" + label + "-output/nested/program")
             extra = ["-o", destination] if command == "build" else []
             native = h.run([candidate, command, path, *extra], f"mixed-{label}-{command}",
-                           cwd=h.output, library_path=roots, deny_temp_writes=True)
-            assert native.returncode == 1 and native.stdout == b"" and b"library-root imports is unsupported" in native.stderr, native
-            assert not destination.parent.exists()
-        observations.append({"case": "genuine-imported-model-" + label, "native_status": 1,
-                             "rust_status": rust.returncode, "imported_model_containment_preserved": True})
+                           cwd=h.output, library_path=roots, deny_temp_writes=(limit == 1))
+            assert native.returncode == rust.returncode, native
+            if limit == 1:
+                assert not native.stdout and b"invariant violated: bad" in native.stderr, native
+                assert not destination.parent.exists()
+            else:
+                assert not native.stderr, native
+        observations.append({"case": "genuine-imported-model-" + label, "native_status": rust.returncode,
+                             "rust_status": rust.returncode, "actual_full_graph_model_checking": True})
 
     # An inherited false exhaustion: private keyword functions turn model
     # declarations into compilable IO calls; numeric names evade native model
@@ -124,7 +128,7 @@ def main():
             extra = ["-o", destination] if command == "build" else []
             native = h.run([candidate, command, path, *extra], f"masked-{label}-{command}",
                            cwd=h.output, library_path=roots, deny_temp_writes=True)
-            assert native.returncode == 1 and native.stdout == b"" and b"library-root imports is unsupported" in native.stderr, native
+            assert native.returncode == 1 and native.stdout == b"" and b"coverage is unsupported" in native.stderr, native
             assert not destination.parent.exists()
         observations.append({"case": "raw-masked-model-" + label, "native_status": 1,
                              "rust_status": rust.returncode, "raw_guard_independent_of_merged_model_detection": True})
@@ -135,27 +139,24 @@ def main():
     put("lib/wordvars.ultra", assignments + "  inv += 1\n  inv -= 1\n  return 0\nend\n")
     compare("model-words-as-assignments-without-model", put("wordvars-root.ultra", "use wordvars\nio main ()\n  return 0\nend\n"), 0)
 
-    # Check every grammar/spec exclusion. Harmless code identifiers deliberately
-    # remain conservative false positives; comments/strings use the existing lexer.
-    for word in audit["coverage_keyword_guard"]["blocked"]:
+    # Harmless identifiers and typed locals are no longer banned merely because
+    # a different unit has a model. Actual parsed-line coverage disambiguates them.
+    for word in audit["coverage_keyword_guard"]["model_spec_keywords"]:
         put("lib/sample.ultra", PURE + f"io harmless ()\n  {word} = 0\n  return {word}\nend\n")
         path = put("keyword-guard.ultra", model("use sample"))
         native = h.run([candidate, "check", path], "raw-keyword-" + word,
                        cwd=h.output, library_path=roots, deny_temp_writes=True)
         rust = oracle.run(["check", path], "raw-keyword-" + word)
-        assert native.returncode == 1 and native.stdout == b"" and b"library-root imports is unsupported" in native.stderr, native
-        assert rust.returncode == 0, rust
-        observations.append({"case": "keyword-" + word, "native_status": 1, "rust_status": 0,
-                             "intentional_conservative_overrejection": True})
+        assert native.returncode == rust.returncode == 0 and not native.stderr, (native, rust)
+        observations.append({"case": "keyword-" + word, "native_status": 0, "rust_status": 0,
+                             "harmless_identifier_not_a_model_declaration": True})
     put("lib/sample.ultra", PURE + "io harmless ()\n  local:bytes = bytes_new 8\n  return 0\nend\n")
     typed_root = put("typed-local-policy.ultra", model("use sample"))
     native = h.run([candidate, "check", typed_root], "inline-field-shape-guard", cwd=h.output,
                    library_path=roots, deny_temp_writes=True)
     rust = oracle.run(["check", typed_root], "inline-field-shape-guard")
-    assert native.returncode == 1 and native.stdout == b"" and b"library-root imports is unsupported" in native.stderr, native
-    assert rust.returncode == 0, rust
-    observations.append({"case": "inline-field-shape-guard", "native_status": 1, "rust_status": 0,
-                         "intentional_conservative_overrejection": True})
+    assert native.returncode == rust.returncode == 0 and not native.stderr, (native, rust)
+    observations.append({"case": "typed-local-is-not-model-field", "native_status": 0, "rust_status": 0})
     put("lib/sample.ultra", "# state reg tbl table rel queue tx inv enum protocol struct fiber extern ext patch init invariant schema transition transaction\n" + PURE + "io harmless ()\n  text = \"state reg tx inv protocol init\"\n  return 0\nend\n")
     compare("comments-strings-not-model-declarations", put("comments-safe.ultra", model("use sample")), 0)
     put("lib/sample.ultra", PURE)
@@ -177,7 +178,7 @@ def main():
                       cwd=h.output, library_path=str(package.parent), deny_temp_writes=True)
         assert fresh.returncode == (1 if replacement == MODEL else 0), fresh
         if replacement == MODEL:
-            assert b"library-root imports is unsupported" in fresh.stderr and fresh.stdout == b"", fresh
+            assert b"invariant violated: bad" in fresh.stderr and fresh.stdout == b"", fresh
         observations.append({"case": "raw-snapshot-" + label, "retained_read_used": True,
                              "fresh_process_status": fresh.returncode, "data": data})
 
@@ -203,7 +204,7 @@ def main():
     assert h.source_digest() == h.provenance["sources_sha256"]
     result = {"passed": True, "candidate_sha256": sha256(candidate), "candidate_stage": args.candidate_stage,
               "compiler_stage": args.compiler_stage, "cases": observations,
-              "coverage": "full merged graph; unconditional exact-read raw declaration-head guard; stricter model-free omitted units for modeled roots",
+              "coverage": "full merged graph with per-original-read-line actual parsed model declaration coverage",
               "trusted_core_origin_inferred": False, "complete_imported_model_support": False,
               "full_typechecker_or_jit_parity": False, "production_cutover_allowed": False}
     (h.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")

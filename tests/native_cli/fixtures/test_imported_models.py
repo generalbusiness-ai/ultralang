@@ -1,180 +1,162 @@
 #!/usr/bin/env python3
-"""Direct/relative/bare schema coverage; old false-proof reproduction is explicit."""
+"""Genuine full-graph imported-model checking; historical false proof stays pinned."""
 import argparse
 import json
-import re
 from pathlib import Path
 import shutil
 
 from native_harness import NativeHarness, sha256
+from rust_oracle import RustOracle
 from test_source_preservation import REVIEWED_CANDIDATE_SHA256
 
 MODEL = "state Counter\nreg n 0..2 0\ninv limited reg_bound n <= 1\ntx STEP ()\n  guard n < 2\n  n += 1\nend\n"
-UNSUPPORTED = b"ultra-native: model checking with library-root imports is unsupported\n"
-
-
-def expect_unsupported(result):
-    assert result.returncode == 1 and result.stdout == b"" and result.stderr.startswith(UNSUPPORTED), result
-    omitted = result.stderr[len(UNSUPPORTED):].splitlines()
-    assert omitted and all(re.fullmatch(rb"  omitted: path=`.+` raw-blake3=[0-9a-f]{64} kind=(LibraryRoot|ProjectRelative) root=`.*` projection=Excluded", row) for row in omitted), result
-
-
-def coverage_creation_boundaries(harness, candidate, compiler_input, compiler_stage):
-    compiler = None
-    if compiler_input:
-        compiler = harness.output / "coverage-compiler-input"
-        shutil.copyfile(Path(compiler_input).resolve(strict=True), compiler)
-        compiler.chmod(0o755)
-        harness.record_artifact("compiler", compiler, compiler_stage, compiler_input)
-    else:
-        compiler_stage = "historical-S0"
-    probe = harness.build(Path(__file__).with_name("coverage_parse_probe.ultra"), harness.output / "coverage-parse-probe",
-                          "build-full-parse-zero-model-probe", compiler)
-    harness.record_artifact("coverage_parse_probe", probe, "built-by-" + compiler_stage)
-    control = harness.output / "write-barrier-control.ultra"
-    control.write_text("io main ()\n  return 0\nend\n")
-    calibration_target = harness.output / "barrier-calibration-artifact"
-    for command in ("build", "run"):
-        extra = ["-o", calibration_target] if command == "build" else []
-        result = harness.run([candidate, command, control, *extra], "write-barrier-calibration-" + command, deny_temp_writes=True)
-        assert result.returncode == 1 and result.stdout == b"" and (b"artifact creation failed: -1" in result.stderr or b"temporary artifact creation failed: -3" in result.stderr), result
-        assert not calibration_target.exists()
-    observations = []
-    cases = (("safe-model", "sample", MODEL.replace("<= 1", "<= 2")),
-             ("violating-model", "sample", MODEL),
-             ("spoof-core", "std/math", MODEL),
-             ("full-parser-error", "sample", "unknown_coverage_item\n"))
-    for label, spec, content in cases:
-        root = harness.output / ("creation-boundary-" + label)
-        package = root / "lib" / (spec + ".ultra")
-        package.parent.mkdir(parents=True)
-        package.write_text(content)
-        source = root / "main.ultra"
-        source.write_text("use " + spec + "\nio main ()\n  return 0\nend\n")
-        if label == "full-parser-error":
-            result = harness.run([probe, source, ""], "full-parser-error-has-zero-model-declarations")
-            assert result.returncode == 0 and result.stderr == b"", result
-            assert json.loads(result.stdout) == {"loaded": 1, "parse_status": -1, "model_declarations": 0}, result
-        output_parent = root / "must-not-create"
-        destination = output_parent / "nested/artifact"
-        for command in ("check", "build", "run"):
-            extra = ["-o", destination] if command == "build" else []
-            result = harness.run([candidate, command, source, *extra], label + "-before-creation-" + command,
-                                 deny_temp_writes=True)
-            expect_unsupported(result)
-            assert not output_parent.exists() and not destination.exists(), (output_parent, destination)
-            assert package.read_text() == content
-            observations.append({"case": label, "command": command, "returncode": result.returncode,
-                                 "stdout": result.stdout.decode(), "output_parent_created": output_parent.exists(),
-                                 "temporary_and_output_writes_denied": True})
-    return {"cases": observations, "full_parse_error_without_models_verified": True,
-            "parser_probe_compiler_stage": compiler_stage, "write_barrier_calibrated_for_build_and_run": True}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", required=True)
-    parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--candidate")
-    parser.add_argument("--candidate-stage")
-    parser.add_argument("--compiler")
-    parser.add_argument("--compiler-stage")
+    for name in ("seed", "output-dir"):
+        parser.add_argument("--" + name, required=True)
+    for name in ("candidate", "candidate-stage", "compiler", "compiler-stage", "rust-reference"):
+        parser.add_argument("--" + name)
     parser.add_argument("--expect-vulnerable", action="store_true")
     args = parser.parse_args()
+    if args.candidate and not args.candidate_stage:
+        parser.error("--candidate requires --candidate-stage")
     if args.compiler and not args.compiler_stage:
         parser.error("--compiler requires --compiler-stage")
-    if args.candidate and not args.candidate_stage:
-        parser.error("--candidate requires an explicit --candidate-stage")
-    candidate_stage = args.candidate_stage if args.candidate else "current-producer-S1-built-consumer-C1"
     repo = Path(__file__).resolve().parents[3]
-    harness = NativeHarness(args.seed, args.output_dir, repo)
-    candidate = harness.output / "ultra-native-tested"
+    h = NativeHarness(args.seed, args.output_dir, repo)
+    candidate = h.output / "native-cli-input"
     if args.candidate:
-        shutil.copyfile(Path(args.candidate).resolve(strict=True), candidate)
+        shutil.copyfile(args.candidate, candidate)
         candidate.chmod(0o755)
+        stage = args.candidate_stage
     else:
-        producer_bridge = harness.build_producer_bridge()
-        harness.build(repo / "examples/ultra", candidate, "current-producer-S1-builds-native-consumer-C1", producer_bridge)
-    harness.record_artifact("native_cli", candidate, candidate_stage, args.candidate)
+        bridge = h.build_producer_bridge()
+        h.build(repo / "examples/ultra", candidate, "build-current-consumer", bridge)
+        stage = "current-producer-S1-built-consumer-C1"
+    h.record_artifact("native_cli", candidate, stage, args.candidate)
     if args.expect_vulnerable:
         assert sha256(candidate) == REVIEWED_CANDIDATE_SHA256
-    direct = harness.output / "direct.ultra"
-    direct.write_text(MODEL)
-    relative = harness.output / "relative"
-    relative.mkdir()
-    (relative / "schema.ultra").write_text(MODEL)
-    (relative / "main.ultra").write_text("use ./schema\nio main ()\n  return 0\nend\n")
-    bare = harness.output / "bare"
-    package = bare / "lib/sample/lib.ultra"
-    package.parent.mkdir(parents=True)
-    package.write_text(MODEL)
-    (bare / "main.ultra").write_text("use sample\nio main ()\n  return 0\nend\n")
-    sources = {"direct": direct, "relative": relative / "main.ultra", "bare": bare / "main.ultra"}
+    oracle = RustOracle(args.rust_reference, h.output, str(repo / "lib")) if args.rust_reference else None
     observations = []
-    creation_boundaries = None
-    for label, source in sources.items():
-        result = harness.run([candidate, "check", source], "violating-model-" + label, cwd=harness.output)
-        observations.append({"origin": label, "returncode": result.returncode,
-                             "stdout": result.stdout.decode(), "stderr": result.stderr.decode()})
-        if label == "bare" and args.expect_vulnerable:
-            assert result.returncode == 0 and b"states:0 exhaustive:true" in result.stdout, result
-        elif label == "bare":
-            expect_unsupported(result)
-        else:
-            assert result.returncode == 1 and result.stdout == b"" and b"invariant violated: limited" in result.stderr, result
-    # No package-path whitelist grants trust, even for a package named std.
-    spoof = harness.output / "spoof-core"
-    spoof_model = spoof / "lib/std/math.ultra"
-    spoof_model.parent.mkdir(parents=True)
-    spoof_model.write_text(MODEL)
-    (spoof / "main.ultra").write_text("use std/math\nio main ()\n  return 0\nend\n")
-    result = harness.run([candidate, "check", spoof / "main.ultra"], "violating-model-spoofed-core", cwd=harness.output)
-    if args.expect_vulnerable:
-        assert result.returncode == 0 and b"exhaustive:true" in result.stdout, result
-    else:
-        expect_unsupported(result)
-        # Reject both safe and unsafe model imports when origin/coverage is unknown,
-        # rather than pretending the decision is a successful invariant proof.
-        package.write_text(MODEL.replace("<= 1", "<= 2"))
-        safe_bare = harness.run([candidate, "check", sources["bare"]], "safe-model-still-unsupported", cwd=harness.output)
-        expect_unsupported(safe_bare)
-        for command in ("build", "run"):
-            destination = harness.output / ("unsupported-" + command)
+    parse_probe = None
+    if args.compiler and not args.expect_vulnerable:
+        compiler = h.output / "compiler-input"
+        shutil.copyfile(args.compiler, compiler)
+        compiler.chmod(0o755)
+        h.record_artifact("compiler", compiler, args.compiler_stage, args.compiler)
+        parse_probe = h.build(Path(__file__).with_name("coverage_parse_probe.ultra"), h.output / "parse-probe",
+                              "build-full-parse-zero-model-probe", compiler)
+
+    def put(path, source):
+        path = h.output / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+        return path
+
+    for origin, directive in (("direct", ""), ("relative", "use ./schema"),
+                              ("bare", "use sample"), ("alias", "use sample as imported"),
+                              ("spoof-core", "use std/math")):
+        for safe in (False, True):
+            root = h.output / (origin + ("-safe" if safe else "-violating"))
+            model = MODEL.replace("<= 1", "<= 2") if safe else MODEL
+            if origin == "direct":
+                text = model
+            else:
+                relative = "schema.ultra" if origin == "relative" else "lib/std/math.ultra" if origin == "spoof-core" else "lib/sample/lib.ultra"
+                put(root / relative, model)
+                text = directive + "\n"
+            target = put(root / "main.ultra", text + "io main ()\n  return 0\nend\n")
+            expected = 0 if safe else 1
+            native = h.run([candidate, "check", target], origin + "-" + str(safe), deny_temp_writes=True)
+            if args.expect_vulnerable and origin in ("bare", "alias", "spoof-core"):
+                assert native.returncode == 0 and b"states:0 exhaustive:true" in native.stdout, native
+                continue
+            assert native.returncode == expected, native
+            if safe:
+                assert not native.stderr and b"exhaustive:true" in native.stdout, native
+            else:
+                assert not native.stdout and b"invariant violated: limited" in native.stderr, native
+            reference_status = None
+            if oracle:
+                rust = oracle.run(["check", target], origin + "-" + str(safe),
+                                  library_path=str(root / "lib") + ":" + str(repo / "lib"))
+                assert rust.returncode == expected, rust
+                reference_status = rust.returncode
+            observations.append({"origin": origin, "safe": safe, "native_status": native.returncode,
+                                 "rust_status": reference_status, "actual_model_checking": True})
+            if not safe:
+                destination = root / "must-not-create/child/image"
+                for command in ("build", "run"):
+                    extra = ["-o", destination] if command == "build" else []
+                    result = h.run([candidate, command, target, *extra], origin + "-before-creation-" + command,
+                                   deny_temp_writes=True)
+                    assert result.returncode == 1 and not result.stdout and b"invariant violated: limited" in result.stderr, result
+                    assert not destination.parent.exists()
+
+    if not args.expect_vulnerable:
+        # The importer contributes a second invariant/transaction referencing
+        # the imported state. A per-file checker without graph context fails this.
+        root = h.output / "cross-module"
+        put(root / "lib/base.ultra", MODEL.replace("<= 1", "<= 2"))
+        target = put(root / "main.ultra", "use base\ninv root_bound expr n <= 2\ntx RESET ()\n  n = 0\nend\nio main ()\n  return 0\nend\n")
+        native = h.run([candidate, "check", target], "cross-module-state-and-rules", deny_temp_writes=True)
+        assert native.returncode == 0 and not native.stderr, native
+        if oracle:
+            rust = oracle.run(["check", target], "cross-module-state-and-rules")
+            assert rust.returncode == 0, rust
+        observations.append({"origin": "cross-module-state-and-rules", "native_status": 0})
+        # Unknown source stays fail-closed even with zero model declarations.
+        put(root / "lib/unknown.ultra", "unknown_coverage_item\n")
+        unknown = put(root / "unknown-root.ultra", "use unknown\nio main ()\n  return 0\nend\n")
+        if parse_probe:
+            parsed = h.run([parse_probe, unknown, ""], "full-parse-error-still-zero-model-count")
+            assert parsed.returncode == 0 and json.loads(parsed.stdout) == {"loaded": 1, "parse_status": -1, "model_declarations": 0}, parsed
+        for command in ("check", "build", "run"):
+            destination = root / "unknown-must-not-create/image"
             extra = ["-o", destination] if command == "build" else []
-            result = harness.run([candidate, command, sources["bare"], *extra], "coverage-" + command, cwd=harness.output)
-            expect_unsupported(result)
-            assert not destination.exists()
-        # Restricted coverage closure: exact-read, keyword-free model-free
-        # libraries no longer prevent checking a root model on the FULL graph.
-        root_model = harness.output / "root-model-pure-library"
-        pure = root_model / "lib/sample/lib.ultra"
-        pure.parent.mkdir(parents=True)
-        pure.write_text("io helper ()\n  return 0\nend\n")
-        safe_model = MODEL.replace("<= 1", "<= 2")
-        (root_model / "main.ultra").write_text("use sample\n" + safe_model + "io main ()\n  return 0\nend\n")
-        result = harness.run([candidate, "check", root_model / "main.ultra"], "root-model-pure-library-checked", cwd=harness.output)
-        assert result.returncode == 0 and result.stderr == b"" and b"exhaustive:true" in result.stdout, result
-        control = harness.output / "safe-root-no-imports.ultra"
-        control.write_text(safe_model)
-        result = harness.run([candidate, "check", control], "safe-root-no-imports-control", cwd=harness.output)
-        assert result.returncode == 0 and b"exhaustive:true" in result.stdout and result.stderr == b"", result
-        actor = harness.output / "core-actor-model.ultra"
-        actor.write_text("use actor/actor\nio main ()\n  return 0\nend\n")
-        result = harness.run([candidate, "check", actor, "--lib-dir", repo / "lib"], "core-actor-model-unsupported", cwd=harness.output)
-        expect_unsupported(result)
-        creation_boundaries = coverage_creation_boundaries(harness, candidate, args.compiler, args.compiler_stage)
-    # Deliberate model-free std semantics remain accepted; do not include core
-    # schemas as application state or infer trusted origin merely from a name.
-    core = harness.output / "model-free-core.ultra"
-    core.write_text("use std/math\nio main ()\n  return 0\nend\n")
-    result = harness.run([candidate, "check", core, "--lib-dir", repo / "lib"], "model-free-core-unchanged", cwd=harness.output)
-    assert (result.returncode, result.stdout, result.stderr) == (0, b"EXPERIMENTAL compiler:accepted jit:not-run states:0 exhaustive:true\n", b""), result
-    summary = {"passed": True, "candidate_sha256": sha256(candidate), "candidate_stage": candidate_stage, "observations": observations,
-               "mode": "reviewed-checkpoint-false-proof-reproduction" if args.expect_vulnerable else "fail-closed-model-coverage-regression",
-               "trusted_core_origin_inferred_from_package_name": False,
-               "complete_library_model_checking_claimed": False, "creation_boundaries": creation_boundaries}
-    (harness.output / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary))
+            result = h.run([candidate, command, unknown, *extra], "unknown-source-before-" + command, deny_temp_writes=True)
+            assert result.returncode == 1 and not result.stdout and b"coverage is unsupported" in result.stderr, result
+            assert not destination.parent.exists()
+        # Existing parser SKIP context misses an indented declaration, even
+        # though its tokenizer recognizes the model head. Reject the exact line,
+        # both without models elsewhere and with an unrelated honest root model.
+        hidden = "io harmless ()\n  value = 0\n  state Hidden\n  reg hidden 0..1 0\n  inv impossible expr 0\nend\n"
+        put(root / "lib/hidden.ultra", hidden)
+        for with_root in (False, True):
+            body = MODEL.replace("<= 1", "<= 2").replace("state Counter", "state Hidden") if with_root else ""
+            target = put(root / ("hidden-" + str(with_root) + ".ultra"), "use hidden\n" + body + "io main ()\n  return 0\nend\n")
+            for command in ("check", "build", "run"):
+                destination = root / "hidden-must-not-create/image"
+                extra = ["-o", destination] if command == "build" else []
+                result = h.run([candidate, command, target, *extra], "hidden-declaration-line-" + str(with_root) + "-" + command, deny_temp_writes=True)
+                assert result.returncode == 1 and not result.stdout and b"raw-kind:1 parsed-kind:0" in result.stderr, result
+                assert not destination.parent.exists()
+            if oracle:
+                rust = oracle.run(["check", target], "hidden-declaration-" + str(with_root))
+                assert rust.returncode == 1, rust
+            observations.append({"origin": "context-skipped-model-" + str(with_root), "native_status": 1,
+                                 "specific_original_line_mismatch": True})
+        for name in ("actor/actor.ultra", "actor/link.ultra", "net/server.ultra"):
+            result = h.run([candidate, "check", repo / "lib" / name], "real-library-model-" + name,
+                           library_path=str(repo / "lib"), deny_temp_writes=True)
+            assert result.returncode == 0 and not result.stderr and b"states:118 exhaustive:true" in result.stdout, result
+            reference_status = None
+            if oracle:
+                rust = oracle.run(["check", repo / "lib" / name], "real-library-model-" + name)
+                assert rust.returncode == 0 and b"states:118, exhaustive:true" in rust.stdout, rust
+                reference_status = rust.returncode
+            observations.append({"origin": name, "native_status": 0, "rust_status": reference_status, "actual_states": 118})
+    assert h.source_digest() == h.provenance["sources_sha256"]
+    result = {"passed": True, "candidate_sha256": sha256(candidate), "candidate_stage": stage,
+              "observations": observations, "model_inputs": "full merged graph plus per-original-line actual-parser coverage",
+              "trusted_origin_inferred_from_name_path_digest": False,
+              "all_Rust_parser_and_state_override_semantics_claimed": False,
+              "historical_false_proof_reproduction": args.expect_vulnerable,
+              "production_cutover_allowed": False}
+    (h.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

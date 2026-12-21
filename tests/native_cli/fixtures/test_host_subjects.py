@@ -48,9 +48,14 @@ def main():
     inputs = {str(path.relative_to(repo)): sha256(path) for root in (repo / "tests/lang", repo / "tests/compiler")
               for path in root.glob("*.ultra")}
     inputs["tests/cli_harness.ultra"] = sha256(repo / "tests/cli_harness.ultra")
+    inputs.update({str(path.relative_to(repo)): sha256(path) for path in (repo / "lib").rglob("*.ultra")})
+    app_suites = sorted((repo / "examples").glob("*/tests/suite.ultra"))
+    assert len(app_suites) == 19, "refresh the explicit host corpus inventory"
+    for suite in app_suites:
+        inputs.update({str(path.relative_to(repo)): sha256(path) for path in suite.parent.parent.rglob("*.ultra")})
 
     def run(executable, target, role):
-        label = target.name + "-" + role
+        label = str(target.relative_to(repo)).replace("/", "__") + "-" + role
         argv = [str(executable), "test", str(target)]
         before = sha256(executable)
         started = time.time_ns()
@@ -69,23 +74,32 @@ def main():
             stream.write(json.dumps(record) + "\n")
         return result
 
-    for target in (repo / "tests/lang", repo / "tests/compiler"):
+    for target in (repo / "lib", repo / "tests/lang", repo / "tests/compiler", *app_suites):
         native = run(candidate, target, "native-cli-host-subjects")
-        rust = run(oracle, target, "separate-pinned-Rust-observation")
         events = lambda data: re.findall(rb"^(PASS|FAIL) (.*?) \([0-9.]+ms\)", data, re.M)
-        # Existing host fixtures intentionally use ultrac's fn return/end
-        # extension; the separately pinned Rust parser rejects that syntax.
-        # Preserve this named mismatch instead of pretending Rust ran the tests.
+        assert native.returncode == 0, native
+        if target.name == "lib":
+            assert len(events(native.stdout)) == 368 and all(x == b"PASS" for x, _ in events(native.stdout)), native
+            assert not native.stderr and not list(h.temp_parent.iterdir()), native
+            observations.append({"target": str(target), "native_status": 0, "rust_status": None,
+                                 "native_events": [(x.decode(), y.decode()) for x, y in events(native.stdout)],
+                                 "comparison_scope": "368 real native library tests; focused imported-model Rust differentials live in test_imported_models"})
+            continue
+        rust = run(oracle, target, "separate-pinned-Rust-observation")
+        # Existing lang fixtures use ultrac's fn return/end extension. Preserve
+        # that pinned-parser mismatch instead of pretending Rust ran the tests.
         if target.name == "lang":
             assert rust.returncode == 1 and b"unknown fn op `return`" in rust.stderr, rust
         else:
             assert rust.returncode == 0 and events(native.stdout) == events(rust.stdout), (native, rust)
-        assert native.returncode == 0, native
         observations.append({"target": str(target), "native_status": native.returncode, "rust_status": rust.returncode,
                              "native_events": [(x.decode(), y.decode()) for x, y in events(native.stdout)],
                              "rust_events": [(x.decode(), y.decode()) for x, y in events(rust.stdout)],
                              "events_equal": events(native.stdout) == events(rust.stdout)})
+    native_test_count = sum(len(row["native_events"]) for row in observations)
+    assert native_test_count == 426, native_test_count
     result = {"passed": all(row["native_status"] == 0 for row in observations),
+              "native_test_count": native_test_count,
               "passed_meaning": "native host-subject execution, NOT complete Rust parser/differential equivalence",
               "known_reference_dialect_mismatch": "tests/lang uses fn return/end; pinned Rust parser rejects unknown fn op return",
               "complete_Rust_equivalence": False,

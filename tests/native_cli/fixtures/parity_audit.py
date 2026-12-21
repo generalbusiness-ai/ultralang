@@ -36,11 +36,11 @@ def verify_parity_audit(repo):
     rust_top = set(re.findall(r'"([a-z_]+)"(?=\s*(?:\||=>))', top))
     assert rust_top == set(inventory["rust_top_level"]), rust_top
     state_items = parser.split("fn parse_state_item(", 1)[1].split("\nfn split_binding", 1)[0]
-    assert set(re.findall(r'\["([a-z]+)"', state_items)) <= set(inventory["blocked"])
+    assert set(re.findall(r'\["([a-z]+)"', state_items)) <= set(inventory["model_spec_keywords"])
     checker = (repo / "lib/std/checker.ultra").read_text()
     declarations = checker.split("io __chk_is_state_decl", 1)[1].split("io __chk_maybe_top_kw", 1)[0]
     native_top = set(re.findall(r'__chk_tok_eq ch 0 "([a-z_]+)"', declarations))
-    classified = set(inventory["blocked"]) | set(inventory["allowed_top_level"])
+    classified = set(inventory["model_spec_keywords"]) | set(inventory["allowed_top_level"])
     assert rust_top | native_top <= classified, (rust_top | native_top) - classified
     native = (repo / "lib/cli/native.ultra").read_text()
     root_dispatch = native.split("io native_cli_main", 1)[1]
@@ -51,18 +51,18 @@ def verify_parity_audit(repo):
     native_frontend = (repo / "lib/cli/test_cmd.ultra").read_text()
     native_flags.update(re.findall(r'"(--[a-z-]*=?|-[a-z])"', native_frontend))
     assert native_flags == {flag for flags in audit["native_public_flags"].values() for flag in flags}
-    guard = native.split("io native_cli_omitted_sources_model_free", 1)[1].split("\nio ", 1)[0]
-    literal = re.search(r'bytes_push words ("(?:[^"\\]|\\.)*")', guard)[1]
-    assert set(json.loads(literal).splitlines()) == set(inventory["blocked"])
-    raw_heads = re.search(r'bytes_push declaration_text ("(?:[^"\\]|\\.)*")', guard)[1]
-    assert set(json.loads(raw_heads).splitlines()) == set(inventory["always_checked_declaration_heads"])
+    ledger = (repo / "lib/cli/model_coverage.ultra").read_text()
+    raw_heads = set(re.findall(r'__chk_tok_eq tokens 0 "([a-z]+)"', ledger))
+    assert raw_heads == set(inventory["always_checked_declaration_heads"])
+    assert "unit.raw_source" in ledger and "file_read" not in ledger
+    assert "unit.merged_line_start + raw_line - 1" in ledger
+    assert "expected != actual" in ledger and "graph.model_line_kind" in ledger
+    assert "unaccounted" in ledger
     coverage = native.split("io native_cli_require_model_coverage", 1)[1].split("\nio ", 1)[0]
-    assert "native_cli_omitted_sources_model_free_mode loader (native_cli_has_model_declarations graph)" in coverage
-    assert "unit.raw_source" in guard and "file_read" not in guard
-    assert "__chk_tokenize_slice graph" in guard
-    assert '__chk_tok_eq graph 1 ":" 1' in guard
-    assert audit["coverage_keyword_guard"]["blocked_shapes"]
+    assert "native_model_coverage loader graph" in coverage
+    for kind in range(1, 8):
+        assert f"__chk_mark_model_line ch {kind}" in checker
     assert "checker_parse (bytes_ptr merged) (bytes_len merged)" in native
     return {"commands": sorted(actual_commands), "flags": sorted(actual_flags),
-            "repl_commands": sorted(snake), "model_spec_guard_keywords": inventory["blocked"],
+            "repl_commands": sorted(snake), "model_spec_guard_keywords": inventory["model_spec_keywords"],
             "source_pins_verified": True, "complete_cli_parity_claimed": False}

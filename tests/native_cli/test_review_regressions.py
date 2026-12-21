@@ -136,6 +136,8 @@ def main():
             extra = ["--candidate", candidate, "--candidate-stage", stage]
             if script in ("test_key_namespaces.py", "test_artifact_write.py", "test_imported_models.py", "test_launch_status.py"):
                 extra.extend(["--compiler", compiler, "--compiler-stage", "postbridge-S3"])
+            if script == "test_imported_models.py":
+                extra.extend(["--rust-reference", Path(args.rust_reference).resolve(strict=True)])
             data, provenance = run(Path("fixtures") / script, label + "-" + stage, extra)
             if script in ("test_key_namespaces.py", "test_artifact_write.py", "test_imported_models.py", "test_launch_status.py"):
                 assert provenance["artifacts"]["compiler"]["sha256"] == loader["S3_sha256"]
