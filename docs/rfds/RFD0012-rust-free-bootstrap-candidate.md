@@ -345,8 +345,9 @@ Each native CLI artifact records **exactly S1, S2 and S3** with distinct fresh r
 paths, actual file hashes, current source bindings and `produced_by` process records.
 The fresh producer S3 builds the actual current native entry into consumer S1; consumer
 S1 builds that same entry into S2; consumer S2 builds it into S3. Initial S1 compilation
-uses the producer's actual `ultrac SOURCE --native ...` interface; subsequent consumer
-stages use `ultra build SOURCE ...`, never an invented `ultrac build` command. The entry
+uses canonical `ultrac SOURCE --native ...` argv; subsequent consumer stages use
+`ultra build SOURCE ...`. The producer also supports the `build` verb (used by the
+existing selfhost/release helpers); this consumer-proof protocol selects its valid direct-source form. The entry
 may be its canonical directory or `main.ultra` file. Current S2/S3 use the same source/options and must be byte-identical on the first comparison. This requirement
 is the developer CLI's own source-build contract: ordinary fixture programs and website
 bundles are **not** required to self-build, and repeatedly compiling a generic fixture
