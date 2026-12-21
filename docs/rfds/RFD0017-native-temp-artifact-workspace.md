@@ -11,10 +11,13 @@
 Give native run/test callers one runtime-owned private directory and one artifact,
 managed by an opaque generation-checked process-local capability. Creation,
 writing/sealing, and structured normal disposal are intrinsic operations; callers
-never supply a cleanup pathname. The supported namespace is cooperative and
-trusted, including same-UID parents, children, and background processes. This is
-not a container, a hostile-child sandbox, an atomic compare-and-unlink primitive,
-or a claim of FD-backed execution on macOS.
+never supply a cleanup pathname. The proposed normal-cleanup contract requires a
+cooperative trusted namespace, including same-UID parents, children, and background
+processes. That threat-model condition needs an explicit coordinator/user decision;
+it is not permission inferred from `0700` or consumer agreement. This is not a
+container, a hostile-child sandbox, an atomic compare-and-unlink primitive, or a
+claim of FD-backed execution on macOS. Consumer feedback does not approve API/ID
+allocation, implementation, production scope, or exclusion of hostile actors.
 
 ## Motivation and Scope
 
@@ -109,10 +112,18 @@ cleanup = temp_artifact_dispose cap
 # Report original and cleanup errors deliberately, then return/exit once.
 ```
 
-The actual caller must validate all results. It must not call an exit-on-error
-helper between successful `new` and `dispose`. Runtime setup failures, write
+The actual caller must validate all results. Resource-owning frontend orchestration
+must return outcomes instead of calling exit-on-error helpers while a capability
+is live. For each successfully acquired capability, the top level attempts disposal
+exactly once, preserves both operation and cleanup outcomes, then reports and exits. Runtime setup failures, write/seal
 failures, negative execv errors, nonzero child status, and successful child return
-all have explicit normal cleanup paths. An interrupted/killed CLI is different.
+all require explicit normal cleanup paths. An interrupted/killed CLI is different.
+
+Reporter and test-per-process frontends must use this same real workspace
+lifecycle, not substitute mock statuses, separate pathname cleanup, or a
+reporter-only temporary-file scheme. This is frontend-owned integration after a
+tested API and an approved boundary; it is not a runtime workaround or a consumer
+launch/temp switch authorized by this proposal.
 
 ## Reference-level Explanation
 
@@ -217,10 +228,17 @@ permissions/completion, not executable format, instruction safety, or source tru
 
 ### Launch Contract
 
-There is no Launched operation or Boolean mark. The runtime does not know whether
-a copied path was passed to execv, whether launch succeeded, or whether descendants
-continue using that path. NativeCLI owns invoking execv after seal, retaining the
-capability until its synchronous launch/wait returns, and disposing afterward.
+`Sealed` binds completed writes and permissions to the retained artifact inode
+only. It does **not** bind the executable identity actually launched by
+`proc_execv(path_ptr, path_len, argv_vec)`: that primitive is pathname-only.
+Retaining FDs or checking identities before the call does not establish that the
+kernel activated the sealed inode.
+
+There is no Sealed-to-Launched transition, Launched operation, or Boolean mark.
+The runtime does not know whether a copied path was passed to execv, whether
+launch succeeded, or whether descendants continue using that path. NativeCLI owns
+invoking execv after seal, retaining the capability until its synchronous
+launch/wait returns, and disposing afterward.
 The child and any descendants must stop using the workspace before disposal and
 must not mutate its namespace or retained descriptors.
 
@@ -322,8 +340,15 @@ anchored lifetime; a caller-supplied Launched flag would invent an unverified
 state. A general container/recursive workspace manager is unnecessary for one
 native executable.
 
+Consumer agreement is feedback on this proposal, not authority to approve its
+threat model. Coordinator/user acceptance must state whether hostile same-UID
+mutators are in scope; `0700` does not resolve that question. If they are required,
+the current pathname-launch and check-then-unlink protocol cannot be relabeled as
+an identity-bound launch or an atomic safe-deletion guarantee. Revise the design
+or leave residue/report unsupported rather than assume those guarantees.
+
 Please ACK or revise the three public signatures, the two additional builtin/
-native reservations, explicit parent/buffer contract, fixed `0700` seal policy,
-Failed/Closed semantics, and cooperative normal-cleanup limits before runtime
-implementation. There is no request to integrate, push, deploy, modify bootstrap
+native reservations, runtime-checked handle representation, explicit parent/buffer
+contract, fixed `0700` seal policy, Failed/Closed semantics, and the threat model
+and cooperative normal-cleanup limits before runtime implementation. There is no request to integrate, push, deploy, modify bootstrap
 policy, or weaken existing NativeCLI containment gates.
