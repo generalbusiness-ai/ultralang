@@ -80,7 +80,8 @@ def main():
                 if command == "check":
                     assert b"states:0 exhaustive:true" in result.stdout, result
             else:
-                assert result.returncode == 1 and result.stdout == b"" and result.stderr.startswith(UNSUPPORTED), result
+                expected_prefix = UNSUPPORTED if args.expect_vulnerable else b"ultra-native: invariant violated: limited\n"
+                assert result.returncode == 1 and result.stdout == b"" and result.stderr.startswith(expected_prefix), result
                 assert not destination.exists(), destination
                 if not args.expect_vulnerable:
                     assert str(external[first_root]).encode() in result.stderr, result
@@ -120,7 +121,8 @@ def main():
     bare = put(harness.output / "bare/main.ultra", "use sample.ultra.ultra\n" + MAIN)
     put(bare.parent / "lib/sample.ultra.ultra", MODEL)
     result = harness.run([candidate, "check", bare], "bare-only-model-rejection", cwd=harness.output)
-    assert result.returncode == 1 and result.stderr.startswith(UNSUPPORTED), result
+    expected_prefix = UNSUPPORTED if args.expect_vulnerable else b"ultra-native: invariant violated: limited\n"
+    assert result.returncode == 1 and result.stderr.startswith(expected_prefix), result
     summary = {"passed": True, "mode": "namespace-bypass-reproduction" if args.expect_vulnerable else "disjoint-key-domain-regression",
                "candidate_stage": args.candidate_stage, "candidate_sha256": sha256(candidate),
                "module_id_checks": module_id_checks, "observations": observations,

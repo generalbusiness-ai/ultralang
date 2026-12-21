@@ -9,6 +9,8 @@ from native_harness import NativeHarness, sha256
 from rust_oracle import RustOracle
 from test_source_preservation import REVIEWED_CANDIDATE_SHA256
 
+# Used ONLY by explicitly pinned historical namespace/coverage reproductions.
+UNSUPPORTED = b"ultra-native: model checking with library-root imports is unsupported\n"
 MODEL = "state Counter\nreg n 0..2 0\ninv limited reg_bound n <= 1\ntx STEP ()\n  guard n < 2\n  n += 1\nend\n"
 
 

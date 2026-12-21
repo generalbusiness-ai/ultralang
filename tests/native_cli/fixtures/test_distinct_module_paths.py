@@ -120,7 +120,8 @@ def main():
     bare = put(harness.output / "bare-control/main.ultra", "use sample\n" + MAIN)
     put(bare.parent / "lib/sample.ultra", MODEL)
     result = harness.run([candidate, "check", bare], "bare-only-coverage-rejection", cwd=harness.output)
-    assert result.returncode == 1 and result.stderr.startswith(UNSUPPORTED), result
+    expected_prefix = UNSUPPORTED if args.expect_vulnerable else b"ultra-native: invariant violated: limited\n"
+    assert result.returncode == 1 and result.stderr.startswith(expected_prefix), result
     summary = {"passed": True, "mode": "reviewed-S2-bypass-reproduction" if args.expect_vulnerable else "distinct-resolved-path-regression",
                "candidate_stage": args.candidate_stage, "candidate_sha256": sha256(candidate), "observations": observations,
                "physical_filesystem_identity_claimed": False, "full_library_model_parity_claimed": False}
