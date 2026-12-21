@@ -78,7 +78,11 @@ def main():
     assert argv_source in [u["path"] for u in consumer_graph["units"]], "CLI must use its owned argv builder"
     frontend_source = str(repo / "lib/cli/test_cmd.ultra")
     assert frontend_source not in [u["path"] for u in producer_graph["units"]], "S0 producer must exclude staged test frontend"
-    assert frontend_source not in [u["path"] for u in consumer_graph["units"]], "test frontend must remain unwired until execution/reporting gates"
+    assert frontend_source in [u["path"] for u in consumer_graph["units"]], "public test must consume the reviewed frontend"
+    for name in ("process.ultra", "test_run.ultra"):
+        source = str(repo / "lib/cli" / name)
+        assert source not in [u["path"] for u in producer_graph["units"]], "S0 producer must exclude literal TempArtifact consumers"
+        assert source in [u["path"] for u in consumer_graph["units"]], "CLI must use the real lifecycle/reporter library"
     for stage in ("postbridge-S2", "postbridge-S3"):
         role = "compiler_" + stage[-2:]
         frontend, proof = run(Path("fixtures/test_test_frontend.py"), "test-frontend-" + stage,
