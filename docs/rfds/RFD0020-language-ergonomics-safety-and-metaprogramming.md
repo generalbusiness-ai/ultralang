@@ -24,6 +24,35 @@ Across **5 concrete real-file excerpts** from `lib/compiler/`, `examples/ultragr
 
 ---
 
+## Core Design Constraint: Minimal Core Language, Push Everything Possible to `std`
+
+> **Hard Rule (Design Directive):** UltraLang's core language and compiler exist solely to provide the smallest orthogonal set of safe, zero-cost building blocks. **Every higher-level data structure, container, formatter, runtime allocator, OS wrapper, and domain primitive MUST live in pure-UltraLang `lib/` (`std`), NOT in compiler syntax or hardcoded compiler builtins.**
+
+### 1. Default to `lib/std/` Over Compiler Syntax or Builtins
+
+Before adding **any** new keyword, syntax sugar, IR opcode, or compiler builtin during Phase 2, every proposal must pass a strict minimality gate:
+
+1. **Can a tiny, orthogonal core mechanism let this live cleanly in pure-Ultra `lib/`?** (e.g., `lib/std/`, `lib/rt/`, `lib/os/`, `lib/fmt/`, `lib/actor/`). If yes, **do not hardcode it in the compiler** — add the minimal core mechanism and implement the feature in `lib/`.
+2. **Does adding this to the compiler shrink net compiler LOC/complexity?** Adding `@syscall` + `@repr(C)` (~50 LOC per ISA) deletes `18,716` LOC (`231,235` tokens) of compiler-internal ISA runtime stubs — an unambiguous net shrinkage. Adding a hardcoded builtin for one CLI pattern fails this test.
+3. **Is it zero-cost, statically typed, and transparent to COI verification & AI agents?** Anything that adds hidden runtime magic or obscures control flow fails this test.
+
+### 2. Concrete `core` vs `std` Boundary
+
+| Layer | Exact Scope | Rationale |
+| --- | --- | --- |
+| **Tiny Core Language (Compiler Only)** | • Per-module compilation units (`ModuleId`, `SymbolId`, visibility)<br>• Unambiguous LL(1)/Pratt grammar (`f(a, b)`, fixed reserved keywords)<br>• Scalar `const` & bounded `comptime for` / `comptime const`<br>• Typed `struct` & algebraic tagged `enum` + exhaustive `match`<br>• Minimal parametricity (generic `struct`/`enum`/`io` — monomorphized, no traits/HKTs)<br>• Nominal & `linear handle` + lexical `defer`<br>• 2-register multi-value return + postfix `?` / `catch` (wired to `std` `Result<T, E>` / `Option<T>`)<br>• Quarantined `unsafe`, `rawptr<T>`, `@repr(C)` layout, `@syscall` / thin ABI `extern`, and hardware atomics / sub-word / `rotr` / `bswap` ops | Smallest orthogonal kernel needed to express memory safety, linearity, zero-cost abstractions, and direct-to-metal codegen across all 10 targets without C or `libc`. |
+| **Pushed to `std` (`lib/`)** | • `Str` & `Bytes` slice/buffer types and methods (`lib/std/str`, `lib/std/bytes`)<br>• Generic `Vec<T>`, `Map<K, V>`, `Slice<T>`, `Result<T, E>`, `Option<T>` (`lib/std/`)<br>• Non-allocating formatting & interpolation builders (`lib/fmt/`)<br>• Unified runtime allocator, I/O, networking, and poll reactor (`lib/rt/` — replacing `~209k` net tokens of 6× compiler-internal ISA stubs!)<br>• OS descriptors, sockets, process exec, and `TempArtifact` linear wrappers (`lib/os/`)<br>• Actors, typed protocols, supervision trees (`lib/actor/`), fibers (`lib/fiber/`)<br>• Crypto, compression, archives, codecs, HTTP, DNS, WAL/KV (`lib/{crypto,encoding,web,net,storage,auth,trace}/`) | Zero compiler-builtin bloat: containers, runtime primitives, and OS abstractions become ordinary readable, unit-tested, COI-verified UltraLang code compiled identically to all 10 targets. |
+
+### 3. Net Compiler Shrinkage Goal
+
+Phase 2 is explicitly evaluated on **net compiler simplification**, not feature count:
+
+- **Fewer ad-hoc builtins:** retire compiler-hardcoded `bytes_*`, `vec_*`, `map_*`, `file_*`, `dir_*`, `tcp_*`, `net_poll_*`, `re_*`, and `proc_exec` builtins into ordinary `lib/std/`, `lib/rt/`, and `lib/os/` modules.
+- **Zero duplicated ISA runtime stubs:** delete all `28` hand-assembled machine-code runtime core functions (`18,716` LOC / `231,235` tokens across 6 backends) once `lib/rt/` compiles through the standard backend pipeline.
+- **Zero general macro system:** keep `lib/compiler/ir.ultra` fast, self-contained, and auditable — leaving the post-Phase-2 core grammar and self-hosted compiler **smaller, simpler, and more orthogonal** than today (`~16,800` fewer net LOC in `lib/compiler/`).
+
+---
+
 ## 1. Full Empirical Corpus Inventory & Hotspot Measurements
 
 ### 1.1 Methodology
@@ -185,7 +214,7 @@ Note: some lines exhibit two overlapping patterns (e.g., an `if`/`elif` arm cont
 **Design:**
 - **Scalar `const NAME: T = <const_expr>`:** compile-time integer/bool/string constants usable directly in `match` arms, array sizes, and bitmasks. Retires all `278` constant-getter `io`s immediately.
 - **Typed struct fields + struct literals:** allow `bytes`, `Str`, `Vec<T>`, `Map<K, V>`, `handle`, `enum`, nested `struct`, and fixed-width scalars (`u8`/`u16`/`u32`/`u64`/`i32`/`i64`/`bool`) in `struct` definitions, plus `Struct { field, ... }` literal syntax. Retires all `2,049` handle re-casts and `93` parallel-SoA field groups.
-- **Monomorphized `Vec<T>` and `Map<K, V>`:** keep the compiler simple (no trait/typeclass hierarchy or HKTs needed!) — parameterize only the built-in container types `Vec<T>`, `Map<K, V>`, `Slice<T>`, `Option<T>`, `Result<T, E>` (and user `struct`/`enum` type params only if needed in a later phase). `Vec<T>` stores contiguous inline `sizeof(T)` elements for value structs or `8`-byte handles, eliminating parallel-`vec` desync bugs and manual stride indexing.
+- **Minimal parametricity so `Vec<T>`, `Map<K, V>`, `Slice<T>`, `Result<T, E>`, `Option<T>`, `Str`, and `Bytes` live in `lib/std/`:** keep the compiler minimal (monomorphized generic `struct`/`enum`/`io`, zero trait/typeclass hierarchy or HKTs!) so containers and error/slice types are implemented cleanly in pure-UltraLang `lib/std/` rather than hardcoded as compiler builtins. `Vec<T>` stores contiguous inline `sizeof(T)` elements for value structs or `8`-byte handles, eliminating parallel-`vec` desync bugs and manual stride indexing while shrinking compiler builtin surface.
 - **Algebraic `enum` (tagged unions) + exhaustive `match` + `Str` `match`:**
   - Fieldless `enum Op { Add, Sub, ... }` erases to a dense integer discriminant (`u8`/`u32`/`i64`) with automatic jump-table lowering and compile-time exhaustiveness checking (reusing RFD0007's proven `pmatch` exhaustiveness checker!).
   - Payload `enum IrInst { Add(dst: u32, a: u32, b: u32), Call(dst: u32, fid: u32) }` uses compact `{ tag, payload... }` layout and exhaustive destructuring `match`.
