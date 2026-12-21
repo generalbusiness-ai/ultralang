@@ -8,17 +8,37 @@
   const rStr = (ex, h) => dec.decode(rBytes(ex, h)), compileWasm = async (u) => WebAssembly.compile(await (await fetch(u)).arrayBuffer());
   const patch = (o, p = "textContent") => Object.entries(o).forEach(([k, v]) => { if ($(k)) $(k)[p] = v; });
   const setTone = (el, t) => el && (el.classList.remove("is-safe", "is-alert", "is-sapphire"), t && el.classList.add(t));
-  const setHeader = (t, a) => { if (t) $("wasm-live-timing").textContent = t; if (a) $("visor-activity").textContent = a; };
+  const setHeader = (t, a) => { if (t && $("wasm-live-timing")) $("wasm-live-timing").textContent = t; if (a && $("visor-activity")) $("visor-activity").textContent = a; };
   const setTabs = (els, fn) => els.forEach((b) => { const a = fn(b); b.classList.toggle("is-active", a); b.setAttribute("aria-selected", String(a)); });
   const stops = (g, arr) => (arr.forEach(([o, c]) => g.addColorStop(o, c)), g);
+
+  // Homepage benchmark tab switcher (works even before WASM instantiates)
+  const hbTabs = document.querySelectorAll("[data-hb-tab]");
+  const hbPanels = document.querySelectorAll("[data-hb-panel]");
+  if (hbTabs.length) {
+    const selectHb = (key) => {
+      setTabs(hbTabs, (b) => b.dataset.hbTab === key);
+      hbPanels.forEach((p) => { const show = p.dataset.hbPanel === key; p.classList.toggle("is-hidden", !show); p.hidden = !show; });
+      const meta = $("hb-meta");
+      const activeBtn = [...hbTabs].find((b) => b.dataset.hbTab === key);
+      if (meta && activeBtn && activeBtn.dataset.hbMeta) meta.textContent = activeBtn.dataset.hbMeta;
+    };
+    hbTabs.forEach((b) => on(b, "click", () => selectHb(b.dataset.hbTab)));
+  }
+
   const [appMod, ckMod] = await Promise.all([compileWasm("wasm/app.wasm"), compileWasm("wasm/checker.wasm")]);
   const app = (await WebAssembly.instantiate(appMod)).exports, appOut = app.bytes_new(16384n), visorVec = app.vec_new(128n);
   let compMod = null, spockSeq = 0, dstSeed = 4091, activePreset = 0, copyTimer = 0;
   const appCall = (fn, ...a) => (fn(...a, appOut), rStr(app, appOut)), appJson = (fn, ...a) => JSON.parse(appCall(fn, ...a));
-  // 1. EVE Optical Visor — Canvas 2D painted from app.wasm 60fps zero-alloc telemetry
-  const visor = { px: 0, py: 0, tx: 0, ty: 0, tone: 0, energy: 0.35, vis: true, w: 936, h: 224, dpr: 1 };
+
+  // 1. Optical Telemetry Strip — Canvas 2D painted from app.wasm 60fps zero-alloc telemetry
+  const visor = { px: 0, py: 0, tx: 0, ty: 0, tone: 0, energy: 0.35, vis: true, w: 1200, h: 118, dpr: 1 };
   const pulse = (t, e = 0.85) => { visor.tone = t === "emerald" ? 1 : t === "ruby" ? 2 : 0; visor.energy = Math.max(visor.energy, e); };
-  const PALS = [["#7dd3fc", "#0ea5e9", "rgba(0,113,227,", "rgba(56,189,248,"], ["#34d399", "#10b981", "rgba(16,185,129,", "rgba(52,211,153,"], ["#fb7185", "#ef4444", "rgba(239,68,68,", "rgba(251,113,133,"]];
+  const PALS = [
+    ["#f4475f", "#dc1f3a", "rgba(220,31,58,", "rgba(244,71,95,"],
+    ["#4ade80", "#22c55e", "rgba(34,197,94,", "rgba(74,222,128,"],
+    ["#fb7185", "#ef4444", "rgba(239,68,68,", "rgba(251,113,133,"],
+  ];
   const cv = $("eve-visor-canvas"), ctx = cv && cv.getContext("2d", { alpha: false });
   const resizeCv = () => { const r = cv && cv.getBoundingClientRect(); if (!r || !r.width || !r.height) return; visor.w = r.width; visor.h = r.height; visor.dpr = Math.min(devicePixelRatio || 1, 2); cv.width = Math.round(r.width * visor.dpr); cv.height = Math.round(r.height * visor.dpr); };
   resizeCv(); on(window, "resize", resizeCv, { passive: true });
@@ -26,13 +46,13 @@
   on($("visor-chassis"), "pointerleave", () => { visor.tx = visor.ty = 0; }, { passive: true });
   if (cv && typeof IntersectionObserver !== "undefined") new IntersectionObserver((es) => { visor.vis = es.some((e) => e.isIntersecting); }, { threshold: 0.05 }).observe(cv);
   const drawEye = (cx, cy, rx, ry, tilt, blk, p) => {
-    const oy = Math.max(2.2, ry * (1 - blk * 0.88)); ctx.save(); ctx.translate(cx, cy); ctx.rotate(tilt);
-    ctx.fillStyle = stops(ctx.createRadialGradient(0, 0, rx * 0.12, 0, 0, rx * 2.1), [[0, `${p[3]}${(0.34 + visor.energy * 0.2).toFixed(3)})`], [0.5, `${p[2]}${(0.12 + visor.energy * 0.08).toFixed(3)})`], [1, `${p[2]}0)`]]);
+    const oy = Math.max(2, ry * (1 - blk * 0.88)); ctx.save(); ctx.translate(cx, cy); ctx.rotate(tilt);
+    ctx.fillStyle = stops(ctx.createRadialGradient(0, 0, rx * 0.14, 0, 0, rx * 2.1), [[0, `${p[3]}${(0.28 + visor.energy * 0.16).toFixed(3)})`], [0.55, `${p[2]}${(0.09 + visor.energy * 0.06).toFixed(3)})`], [1, `${p[2]}0)`]]);
     ctx.beginPath(); ctx.ellipse(0, 0, rx * 2.1, oy * 2.1, 0, 0, Math.PI * 2); ctx.fill();
     ctx.beginPath(); ctx.ellipse(0, 0, rx, oy, 0, 0, Math.PI * 2); ctx.save(); ctx.clip();
-    ctx.fillStyle = stops(ctx.createRadialGradient(0, -oy * 0.18, rx * 0.08, 0, 0, rx * 1.05), [[0, "#e0f7ff"], [0.35, p[0]], [0.82, p[1]], [1, "#0369a1"]]); ctx.fillRect(-rx - 2, -oy - 2, rx * 2 + 4, oy * 2 + 4);
-    ctx.fillStyle = "rgba(6,12,26,0.34)"; for (let y = -oy, st = Math.max(3, Math.round(oy / 7)); y < oy; y += st) ctx.fillRect(-rx - 2, y, rx * 2 + 4, 1.15);
-    ctx.fillStyle = "rgba(255,255,255,0.22)"; ctx.beginPath(); ctx.ellipse(-rx * 0.2, -oy * 0.42, rx * 0.52, oy * 0.26, -0.1, 0, Math.PI * 2); ctx.fill(); ctx.restore(); ctx.restore();
+    ctx.fillStyle = stops(ctx.createRadialGradient(0, -oy * 0.16, rx * 0.08, 0, 0, rx * 1.05), [[0, "#fff1f2"], [0.35, p[0]], [0.85, p[1]], [1, "#6d0b1a"]]); ctx.fillRect(-rx - 2, -oy - 2, rx * 2 + 4, oy * 2 + 4);
+    ctx.fillStyle = "rgba(10,10,12,0.42)"; for (let y = -oy, st = Math.max(2.5, Math.round(oy / 6)); y < oy; y += st) ctx.fillRect(-rx - 2, y, rx * 2 + 4, 1.1);
+    ctx.restore(); ctx.restore();
   };
   let lastT = performance.now();
   const frame = (ts) => {
@@ -40,23 +60,24 @@
     if (ctx && visor.vis) {
       visor.px += (visor.tx - visor.px) * Math.min(1, dt * 6); visor.py += (visor.ty - visor.py) * Math.min(1, dt * 6); visor.energy = Math.max(0.18, visor.energy - dt * 0.42);
       const n = Number(app.app_visor_frame(BigInt(Math.round(ts)), BigInt(Math.round(visor.px * 1000)), BigInt(Math.round(visor.py * 1000)), BigInt(visor.tone), BigInt(Math.round(visor.energy * 1000)), visorVec));
-      const v = new BigInt64Array(app.memory.buffer, Number(app.vec_ptr(visorVec)), n), w = visor.w, h = visor.h, p = PALS[visor.tone], sc = Math.min(1, w / 560), ys = h / 224000, ns = Number(v[8]);
+      const v = new BigInt64Array(app.memory.buffer, Number(app.vec_ptr(visorVec)), n), w = visor.w, h = visor.h, p = PALS[visor.tone], sc = Math.min(0.82, w / 680), ys = h / 240000, ns = Number(v[8]);
       ctx.save(); ctx.scale(visor.dpr, visor.dpr);
-      ctx.fillStyle = stops(ctx.createRadialGradient(w * (0.5 + visor.px * 0.08), h * 0.12, 10, w * 0.5, h * 0.55, w * 0.72), [[0, "#152542"], [0.45, "#0b1426"], [1, "#060b16"]]); ctx.fillRect(0, 0, w, h);
-      ctx.strokeStyle = "rgba(148,163,184,0.055)"; ctx.lineWidth = 1; ctx.beginPath();
-      for (let x = (w * 0.5) % 36; x < w; x += 36) { ctx.moveTo(x, 0); ctx.lineTo(x, h); } for (let y = (h * 0.5) % 36; y < h; y += 36) { ctx.moveTo(0, y); ctx.lineTo(w, y); } ctx.stroke();
-      const wg = stops(ctx.createLinearGradient(0, 0, w, 0), [[0, `${p[3]}0)`], [0.2, `${p[3]}0.24)`], [0.5, `${p[3]}${(0.52 + visor.energy * 0.25).toFixed(3)})`], [0.8, `${p[3]}0.24)`], [1, `${p[3]}0)`]]);
-      const wave = (off, st, lw) => { ctx.beginPath(); for (let i = 0; i < ns; i++) { const x = (i / (ns - 1)) * w, y = h * 0.53 + Number(v[off + i]) * ys; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.strokeStyle = st; ctx.lineWidth = lw; ctx.stroke(); };
-      wave(9, wg, 1.6); wave(9 + ns, `${p[3]}0.16)`, 1);
-      const cx = w * 0.5 + (Number(v[3]) / 1000) * sc, cy = h * 0.5 + (Number(v[4]) / 1000) * sc, blk = Number(v[0]) / 1000, sx = w * (Number(v[5]) / 1000);
-      ctx.fillStyle = stops(ctx.createRadialGradient(cx, cy, 10, cx, cy, 170 * sc), [[0, `${p[2]}${(0.22 + visor.energy * 0.16).toFixed(3)})`], [1, `${p[2]}0)`]]); ctx.fillRect(0, 0, w, h);
-      drawEye(cx - 54 * sc, cy, 31 * sc, 18.5 * sc, -0.09, blk, p); drawEye(cx + 54 * sc, cy, 31 * sc, 18.5 * sc, 0.09, blk, p);
-      ctx.fillStyle = stops(ctx.createLinearGradient(sx - 180, 0, sx + 140, h * 0.72), [[0, "rgba(255,255,255,0)"], [0.45, "rgba(255,255,255,0.055)"], [0.52, "rgba(255,255,255,0.095)"], [0.65, "rgba(255,255,255,0)"]]); ctx.fillRect(0, 0, w, h);
-      ctx.fillStyle = stops(ctx.createLinearGradient(w * 0.18, 0, w * 0.82, 0), [[0, "rgba(56,189,248,0)"], [0.5, "rgba(186,230,253,0.28)"], [1, "rgba(56,189,248,0)"]]); ctx.fillRect(0, 0, w, 1.5); ctx.restore();
+      ctx.fillStyle = "#08080a"; ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = "rgba(255,255,255,0.035)"; ctx.lineWidth = 1; ctx.beginPath();
+      for (let x = (w * 0.5) % 40; x < w; x += 40) { ctx.moveTo(x, 0); ctx.lineTo(x, h); } for (let y = (h * 0.5) % 28; y < h; y += 28) { ctx.moveTo(0, y); ctx.lineTo(w, y); } ctx.stroke();
+      const wg = stops(ctx.createLinearGradient(0, 0, w, 0), [[0, `${p[3]}0)`], [0.2, `${p[3]}0.22)`], [0.5, `${p[3]}${(0.5 + visor.energy * 0.24).toFixed(3)})`], [0.8, `${p[3]}0.22)`], [1, `${p[3]}0)`]]);
+      const wave = (off, st, lw) => { ctx.beginPath(); for (let i = 0; i < ns; i++) { const x = (i / (ns - 1)) * w, y = h * 0.52 + Number(v[off + i]) * ys; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.strokeStyle = st; ctx.lineWidth = lw; ctx.stroke(); };
+      wave(9, wg, 1.4); wave(9 + ns, `${p[3]}0.15)`, 1);
+      const cx = w * 0.5 + (Number(v[3]) / 1000) * sc, cy = h * 0.52 + (Number(v[4]) / 1000) * sc * 0.55, blk = Number(v[0]) / 1000, sx = w * (Number(v[5]) / 1000);
+      ctx.fillStyle = stops(ctx.createRadialGradient(cx, cy, 8, cx, cy, 150 * sc), [[0, `${p[2]}${(0.16 + visor.energy * 0.12).toFixed(3)})`], [1, `${p[2]}0)`]]); ctx.fillRect(0, 0, w, h);
+      drawEye(cx - 46 * sc, cy, 24 * sc, 13 * sc, -0.08, blk, p); drawEye(cx + 46 * sc, cy, 24 * sc, 13 * sc, 0.08, blk, p);
+      ctx.fillStyle = stops(ctx.createLinearGradient(sx - 160, 0, sx + 120, h * 0.72), [[0, "rgba(255,255,255,0)"], [0.5, "rgba(255,255,255,0.035)"], [1, "rgba(255,255,255,0)"]]); ctx.fillRect(0, 0, w, h);
+      ctx.restore();
     }
     requestAnimationFrame(frame);
   };
   frame(lastT);
+
   // 2. WASM Verifier (`checker.wasm`) & Lazy Self-Hosted Compiler (`ultrac_compiler.wasm`)
   const runChecker = async (src) => {
     const t0 = performance.now(), cx = (await WebAssembly.instantiate(ckMod)).exports, sh = wStr(cx, src), chH = cx.checker_parse(cx.bytes_ptr(sh), cx.bytes_len(sh));
@@ -80,6 +101,7 @@
     const callA = args.slice(0, arity), ret = sx[fn](...callA);
     return { ok: 1, bytes: wasm.length, cMs, rMs: performance.now() - tR, ms: performance.now() - t0, fn, args: callA.map(String).join(", "), res: String(ret ?? 0), err: "" };
   };
+
   // 3. Verified SiteUI Event Bridges (ALL state transitions & HTML owned by app.wasm)
   const osBtns = document.querySelectorAll(".os-btn"), tTabs = document.querySelectorAll(".target-tab"), svgNodes = document.querySelectorAll("[data-svg-target]");
   osBtns.forEach((b) => on(b, "click", () => { app.SET_OS(BigInt(b.dataset.osIdx || 0)); const c = app.GET_OS(); setTabs(osBtns, (x) => BigInt(x.dataset.osIdx || 0) === c); $("install-command").textContent = appCall(app.app_install_cmd, c); }));
@@ -137,6 +159,7 @@
   };
   pBtns.forEach((b) => on(b, "click", () => loadPreset(Number(b.dataset.presetIdx || 0)))); on($("btn-pg-reset"), "click", () => loadPreset(activePreset));
   on($("btn-pg-run"), "click", async () => { $("btn-pg-run").disabled = true; $("pg-ms").textContent = "RUNNING…"; try { applyPg((await verifySrc(ed.value, $("pg-args").value)).fmt); } catch (e) { setTone($("pg-m-verdict"), "is-alert"); $("pg-log").textContent = `✕ ${e.message}`; } finally { $("btn-pg-run").disabled = false; } });
+
   // 4. Chrome Built-in AI (`LanguageModel`) bridge using app.wasm's micro-spec
   const lm = typeof LanguageModel !== "undefined" ? LanguageModel : window.ai && window.ai.languageModel;
   const aiReady = /^(available|readily|downloadable|after-download)$/.test(String(lm ? await Promise.race([(lm.availability ? lm.availability() : lm.capabilities ? lm.capabilities().then((c) => c && c.available) : Promise.resolve("available")).catch(() => "no"), new Promise((r) => setTimeout(() => r("no"), 800))]) : "no"));
