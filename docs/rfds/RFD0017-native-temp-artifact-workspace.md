@@ -29,6 +29,26 @@ No signal handlers, recursive temporary trees, arbitrary filenames, janitors,
 prefix scans, PID-reuse heuristics, automatic crash recovery, or production cutover
 are part of this slice. No Launched state is invented by a caller notification.
 
+## Existing Primitive Boundaries
+
+Reading the b31 primitives establishes why this is a separate capability rather
+than a composition of existing pathname helpers:
+
+- `crates/ultra-jit/src/io_jit.rs::ultra_dir_create` and ARM64 runtime helper 72
+  implement recursive mkdir-p, mode `0755`, accepting an existing directory.
+  They establish neither exclusive creation nor retained directory ownership.
+- `ultra_path_remove` and ARM64 helper 50 remove a supplied pathname, with an
+  empty-directory fallback. They carry no ownership capability; do not reuse them
+  for temporary-workspace disposal. `path_rename` likewise supplies no ownership.
+- `file_write_new.rs::finish` supplies the verified partial-write/EINTR and FD
+  chmod behavior worth factoring after approval. `publish` closes before return;
+  calling it cannot establish a retained artifact lifetime for this proposal.
+- The AOT writer's Apple ARM64 variadic `open` adapter is specific to its two
+  fixed arguments. Anchored `openat` has a different fixed-argument boundary;
+  validate that ABI separately rather than reusing the adapter blindly.
+
+No existing primitive, writer semantics, or frozen C body changes in this proposal.
+
 ## Proposed Public API — Approval Requested
 
 The current builtin parser/typechecker recognizes registered names globally.
@@ -101,16 +121,29 @@ all have explicit normal cleanup paths. An interrupted/killed CLI is different.
 A live record contains the generation/kind, state, retained trusted-parent FD,
 private-directory FD, artifact FD, original inode identities, runtime-generated
 child basename, fixed artifact basename `program`, and a private copy of the
-absolute launch path. The public capability is an opaque integer token, not an
-FD, a raw struct pointer, or a pathname. It is not persistent or transferable to
-another process. No cryptographic secrecy or isolation from malicious in-process
-code is claimed.
+absolute launch path. `TempArtifactCap` names the semantic capability type; its
+proposed public ABI is a positive `i64` token, not a new compiler-native handle
+kind, FD, raw struct pointer, bytes/vec handle, or pathname. A Rust implementation
+uses a private validated newtype/arena lookup; a library wrapper may improve call
+sites but cannot claim compiler-enforced opacity, linear ownership, or lifetime
+checking. No cryptographic secrecy or isolation from malicious in-process code is
+claimed. A live valid token carries authority; its integer encoding is not an
+unforgeability boundary.
 
 Validate kind, slot, generation, and state before touching a descriptor. Reusing a
 slot changes generation; retire it instead of wrapping generation into an old
-valid token. Reject forged/malformed/stale/cross-kind tokens and double disposal.
-Serialize concurrent operations on a record; correctness comes before concurrency
-optimizations. Retain FDs until the corresponding normal cleanup step, with
+valid token. Reject malformed/stale/cross-kind tokens and double disposal. Copies
+alias the same resource, not independent leases; disposing any copy invalidates
+all copies. The capability is process-local, not persistent or transferable.
+Check process affinity before acquiring an arena lock or touching inherited FDs;
+a raw-fork child must reject inherited capabilities. This process-affinity check
+is not a PID-based filesystem cleanup policy or a janitor. Child use of a copied
+arena is unsupported in the initial scope.
+
+Serialize runtime operations on a record; correctness comes before concurrency
+optimizations. That lock is not a launch lease: the caller must serialize the
+whole seal/spawn/wait/dispose lifetime and prevent disposal while any user still
+needs the workspace. Retain FDs until the corresponding normal cleanup step, with
 close-on-exec set atomically on acquisition. No runtime FD numbers are exposed.
 
 The states are:
@@ -134,19 +167,25 @@ The caller supplies a readable, stable, **absolute trusted parent path**, normal
 a physical system temporary directory or a caller-created private test directory.
 The runtime opens and retains that directory with no-follow/close-on-exec rules;
 it does not clean or remove the supplied parent. The caller must keep its identity
-and pathname stable. Trust is an explicit scope assumption, not inferred from a
-prefix, ownership bit, package name, or a successful stat.
+and pathname stable, including all parent-path components. Trust is an explicit
+scope assumption, not inferred from a prefix, ownership bit, package name, or a
+successful stat. Final-component `O_NOFOLLOW` does not secure earlier untrusted
+components; an untrusted or unstable parent path is outside this scope.
 
-Validate path length/NUL/absolute form, pointer arithmetic, writable output range,
-and enough room for the bounded generated suffix plus terminating NUL before
-filesystem effects. Accept at most a 4095-byte complete artifact path. The caller
-owns the output memory and keeps it alive; the capability does not extend a stack
-buffer's lifetime. Output bytes are a launch-path copy, not cleanup authority.
+Validate path length/NUL/absolute form, numeric pointer/range arithmetic, and
+enough output capacity for the bounded suffix plus terminating NUL before
+filesystem effects. Actual readable/writable, live, stable memory is a caller
+precondition: numeric checks are not a memory sandbox or a mapped-writability
+proof. Accept at most a 4095-byte complete artifact path. The caller owns the
+output memory and keeps it alive; the capability does not extend a stack buffer's
+lifetime. Output bytes are a launch-path copy, not cleanup authority.
 
 Use an OS-entropy generated single-component name and atomic `mkdirat`/EEXIST
 handling beneath the retained parent FD; never reuse a colliding directory.
-Create with permissions no broader than `0700`, obtain its directory FD, and set
-exact `0700` through that FD when acquisition succeeds. A restrictive umask may
+Create with permissions no broader than `0700`, obtain its directory FD with
+`O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`, and set exact `0700` through that FD when
+acquisition succeeds. Directory creation plus FD acquisition is not one atomic
+conditional-ownership operation against hostile same-UID replacement. A restrictive umask may
 make acquisition fail; handle that as setup failure, not by changing process-wide
 umask or pathname chmod. Ancillary ACL/isolation guarantees are outside scope;
 the selected parent must have compatible trusted policy.
@@ -164,7 +203,11 @@ as RFD0014. Zero length may use a null payload; other invalid requests fail befo
 writes. Reuse the checked partial-write/EINTR core through the retained FD, then
 apply exact mode `0700` with `fchmod`. Keep the FD open. Zero status means complete
 writes and successful permission update, not a successful close or durable data.
-It is deliberately a different lifetime from `file_write_new`.
+It is deliberately a different lifetime from `file_write_new`. Keeping a writable
+artifact FD across launch is only in the initial macOS scope: other OSes may deny
+execution of a write-open file. Do not infer Linux support without a separately
+validated handoff to a retained read-only anchor acquired before closing the
+writer, and a supported launch primitive.
 
 Where an observed directory/entry identity no longer matches the retained object,
 fail with `-3`/Failed and do not publish success. Writes already in progress can
@@ -207,13 +250,16 @@ Every disposal attempt invalidates the capability, even on error. Cleanup may
 have removed some owned entries before an error. A close failure can leave an
 uncertain descriptor lifetime until process exit; a second call must not close a
 reused FD. The caller reports that result without treating a stale token as retry
-authority. Normal success/error paths are tested, not delegated to exit handlers.
+authority. Normal success/error paths require executable tests; cleanup is not
+delegated to exit handlers.
 
 ### Forced Termination Limits
 
 SIGKILL, crashes, forced process termination, or failure of the caller's structured
-cleanup can leave private filesystem residue. The kernel closes process FDs, not
-the directory entries. No signal-safe handler, PID-based recovery, prefix sweep,
+cleanup can leave private filesystem residue. Default SIGINT/SIGTERM delivered to
+the supervising CLI can also bypass normal cleanup, including foreground-group
+signals delivered to both CLI and child. The kernel closes process FDs, not the
+directory entries. No signal-safe handler, PID-based recovery, prefix sweep,
 background janitor, or SIGKILL cleanup is proposed. This limit must be visible in
 the NativeCLI cutover matrix. Normal child termination is not forced termination
 of the supervising CLI: when wait returns normally, disposal still runs.
@@ -227,8 +273,9 @@ Only this RFD is written before boundary ACK. Planned paths after ACK:
 - `crates/ultra-jit/src/temp_artifact.rs`: host capability arena/state/FD ownership.
 - `crates/ultra-jit/src/aot/temp_artifact.rs`: emitted AOT state/ownership helpers;
   no changes to frozen `STATIC_RT_C` and no new C runtime body.
-- Narrow ExtCall registration in `ultra-ir/src/io_parser.rs`,
-  `ultra-check/src/typecheck.rs`, and the shared JIT builtin extern table.
+- Narrow ExtCall registration in `crates/ultra-ir/src/io_parser.rs`,
+  `crates/ultra-check/src/typecheck.rs`, and the shared builtin extern table in
+  `crates/ultra-jit/src/io_jit.rs`; module wiring in `crates/ultra-jit/src/lib.rs`.
 - `lib/compiler/{ir,arm64}.ultra`: three proposed mappings and narrow ARM64 helpers;
   other backends get explicit unsupported results until implemented/tested.
 - `crates/ultra-jit/tests/temp_artifact_contract.rs` and self-authored fixtures:
@@ -250,6 +297,8 @@ a source-identical old-backend bridge whose hash differs.
 
 - Unique workspaces for concurrent creators under a self-authored parent; no
   collision reuse, stale-token acceptance, double cleanup, or cross-kind access.
+  Check inherited-capability rejection before any copied lock/FD access in a
+  self-authored raw-fork child; no new raw-fork arena support is implied.
 - Initial/exact modes including restrictive umask; no leaked broader modes.
 - Open/Sealed/Failed/Closed transitions, malformed tokens, slot reuse/generation
   rollover retirement, failed write/seal, and invalid lengths before effects.
