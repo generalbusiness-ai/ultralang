@@ -181,6 +181,52 @@ detection and native flag sets; explicit non-bootstrap Windows ZIP and macOS x86
 packaging remains supported as before. Those reference-packaging behaviors do not imply
 candidate isolation support on Windows or macOS x86-64, which remains explicitly unsupported.
 
+### Scoped Linux ARM64 Candidate Boundary
+
+The selected Linux candidate design is a thin `LinuxBackend` using inherited Landlock
+EXEC/read restrictions plus architecture-checked seccomp network/io_uring denial. It
+reuses the shared driver for every producer stage, selfhost gate, archive and installed
+regeneration; it does not own a second `Sandbox`, exception type or bootstrap pipeline.
+The Linux leaf lives in `scripts/bootstrap_linux.py` and `scripts/test_bootstrap_linux.py`;
+its independent scoped review is not permission to change stable workflows or a claim
+that an arbitrary combined source/controller checkpoint has been validated.
+
+The initial platform contract is **native Linux ARM64 inside the pinned Python-only
+container**, not generic bare Linux or x86-64. The proposed image is
+`python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`.
+Require nonroot execution, zero effective capabilities, no-new-privileges, default outer
+seccomp, networking disabled, read-only root/source/seed/controller mounts, and private
+writable output/stage/tmp locations. Availability, architecture, policy and kernel-ABI
+checks must fail closed without privilege or PATH-only fallbacks. Actual image/kernel/
+mount/capability/controller/source identities and probes belong in raw JSON.
+
+EXEC grants are exact seed, generated private roots, resolved shell and its exact pinned
+ELF interpreter. **EXEC denial alone is insufficient:** an allowed dynamic loader can
+interpret a forbidden executable using READ permissions. Read grants therefore name
+only trusted source, exact seed, private generated locations and necessary pinned OS
+library/data roots. Never grant a broad ancestor such as `/`, `/work`, `/usr` or
+`/usr/local`. Installed-phase grants exclude the old checkout, with a real existing
+checkout file required to produce read-denial before regeneration.
+
+Mandatory calibration uses present harmless ELF and actual Python images: unrestricted
+positive baselines, kernel direct read/exec denials, allowed-loader denials and allowed
+shell-to-loader denials, plus generated compiler-child probes. Network tests require
+permission-denied errno, not unavailable routing. Physical toolchain absence is a
+separate check. A readable ELF deliberately placed in a **trusted source** root may still
+be interpreted by the allowed loader; record this as a positive trust-boundary control,
+never as forbidden-image denial. This proves scoped existing-tool/Python-image denial
+for trusted repository/compiler inputs, not generic hostile-code isolation. In particular,
+it does not prevent a hostile trusted compiler from copying or creating executable code
+inside generated-output grants. Setup failures remain distinct from real child statuses;
+neither a status number nor setup-looking stderr alone identifies an enforcement error.
+
+Full Linux candidate acceptance still needs a fresh committed combined-core/leaf proof,
+including first-comparison fixedpoint, source-change sensitivity and checkout-denied
+exact installed regeneration. Controller provenance must bind the actual executed blobs;
+Git unavailable inside the minimal image remains honestly `unknown`, with any external
+immutable input envelope separate—not a fabricated clean-revision readiness result.
+Foreign target structure remains distinct from execution and native CLI parity.
+
 ### Candidate Archive Contract and Installation
 
 The candidate is `ultrac`-only. `build`, `run`, and `test` require `--native` to avoid the
@@ -416,6 +462,6 @@ It neither grants review clearance nor automatically changes main, release or de
 
 ## Unresolved Questions
 
-- Which enforced Linux mechanism should accompany Linux native execution and candidate CI?
+- Which additional Linux architectures/host contracts can satisfy the scoped boundary before expanding beyond the ARM64 container candidate?
 - When can a successor seed with clean-source provenance replace the historical dirty-release pin?
 - RFD0013 owns the native CLI behavior replacement; this RFD cannot waive its gates.
