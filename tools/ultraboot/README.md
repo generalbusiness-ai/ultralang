@@ -1,132 +1,199 @@
 # ultraboot — offline pure-Ultra bootstrap candidate
 
-Build, verify, package, extract, and regenerate the current compiler without
-running Python, Rust/C compilers, linkers, or host hash/tar/gzip tools. The
-implementation compiles directly with the pinned v0.83.0 native seed.
+Build, verify, package, extract, and regenerate the compiler without Python,
+Rust/C compilers, linkers, or host hash/tar/gzip tools. The driver compiles directly
+with the host-specific pinned v0.83.0 S0. Native security/process adapters remain
+explicit OS dependencies, not a new compiler backend or C runtime.
 
-**Execution proof: macOS ARM64 only.** Ten emitted targets receive bounded
-container/import-ABI checks, including the exact 19 emitted WASI import signatures;
-this is not foreign execution or full stable-CLI parity.
+Supported adapters: **macOS ARM64, Linux ARM64, Linux x86_64**. Native development
+proof covers macOS ARM64 and ARM64 Linux in a Linux VM/container. Three-host tool
+emission is separate from execution; full native x86_64/hosted CI coverage must
+not be inferred. See [RFD0022](../../docs/rfds/RFD0022-linux-ultraboot-and-pure-ci.md)
+and the [CI candidate guide](ci/README.md) for rollout and exact evidence scope.
 
-## Run
+## Authenticate S0 before execution
 
-Provision and independently verify the seed **before executing it** using the pin
-in [`bootstrap/seed.json`](../../bootstrap/seed.json). This is an existing binary
-trust root, whose release manifest explicitly reports `dirty:true`; not a clean-source
-attestation, diverse compilation, or bootstrap from nothing.
+Provision and independently authenticate the exact native seed using
+[`bootstrap/seed.json`](../../bootstrap/seed.json), **before its first execution**.
+The existing published binary is a trust root; its release manifest reports
+`dirty:true`. This is not clean-source attestation, diverse compilation, or
+bootstrap from nothing. A seed-built verifier cannot retroactively authenticate
+its producer.
+
+The online setup-only `ci/fetch-seed.sh` performs native OS size/SHA-256
+verification before writing its authentication record. Its host must match the
+intended native proof; a macOS S0 is not a Linux S0. Core execution independently
+validates all four pinned artifact records and rechecks the selected seed bytes.
+
+### macOS ARM64
 
 ```sh
-sh tools/ultraboot/run-macos.sh \
+/bin/sh tools/ultraboot/run.sh \
   --source-root "$PWD" \
   --seed /private/tmp/ultralang-bootstrap-v083-seed \
   --out /private/tmp/my-new-ultraboot-proof
 ```
 
-The output must not exist, its parent must exist, and it must be outside the checkout.
-The wrapper canonicalizes existing parents and rejects seed symlinks. Use printable
-ASCII paths without double quotes, backslashes or control characters. Failed runs and
-the printed `/private/tmp/ultraboot-control.*` directory are retained, never silently reused.
-Compilation and test children run from private control/install directories, not the
-caller's checkout. Failures before driver compilation or exclusive output claiming
-leave native control logs/stderr but do not create or overwrite an output report.
+The output must not exist; its existing parent must be outside the checkout.
+The adapter canonicalizes parents and rejects seed symlinks. Use printable ASCII
+paths; the macOS adapter rejects double quotes/backslashes in source/seed paths
+used by its initial native policy. Failure logs and private control directories
+are retained, never silently reused. Children run from private control/install
+locations rather than the caller's checkout.
 
-The driver verifies the manifest and actual seed bytes again, executes a readback-checked
-private S0, freezes and inventories source inputs, builds exactly S1→S2→S3, and requires
-**S2==S3 on its first comparison**. S1 need not equal S0 or S2. Every stage exercises
-check/test/build/execute/run plus intentional checker/test rejection. The eight native
-selfhost gates, ten-target validation, deterministic archives, and installed-only proof
-are mandatory. There is no retry-until-stable loop or permission fallback.
+### Linux ARM64 / x86_64
 
-## Outputs
+Use native `bubblewrap`, util-linux `setpriv` with Landlock/seccomp support,
+`dash`, `mkdir`, and `file`. User namespaces, required Landlock rights, and
+seccomp must work; unsupported hosts fail closed, without privileged fallback.
+Run non-root with zero effective capabilities and NNP enabled.
+
+```sh
+/bin/sh tools/ultraboot/run.sh \
+  --source-root /source \
+  --seed /seed/S0 \
+  --out /work/new-proof \
+  --verified-seed-sha256 5b0a3d6008ad9a31329413af59821541761b7dd4178555d7cdc480dcad011e85
+```
+
+That pin is **Linux ARM64**, not x86_64. The explicit argument attests completed
+operator authentication; it does not authenticate arbitrary bytes by itself.
+Source, seed, output, and control must be outside Linux `/tmp`, which is replaced
+with a fresh private tree. OUT is natively reserved0700 for Landlock inode grants;
+Ultra verifies the reservation marker and exclusively claims `OUT/build-claim`.
+
+[Linux boundary tests and container instructions](tests/linux/README.md) describe
+minimal and test-oracle images, package ledgers, exact Docker options, required
+kernel capabilities, and native denial probes. Network/package setup happens
+before the offline proof. The CI launch keeps source/seed/root read-only,
+capabilities dropped, non-root UID, NNP, and no network or mounted Docker socket.
+Explicit outer Docker sandbox exceptions permit bwrap; mandatory inner
+Landlock/BPF remains. No root proof, `--privileged`, or unsafe retry is supplied.
+
+## Lifecycle and outputs
+
+The driver inventories/freeze-copies producer and auxiliary verification inputs,
+executes a checked private S0, and builds S1→S2→S3. **Its first comparison is
+S2==S3**; S1 need not equal either. Every stage runs check/test/build/execute/run
+and required semantic rejections. The eight selfhost gates, ten-target format
+validation, deterministic archives, and installed-only proof are mandatory.
+
+Build exits **75** with `success:false` and
+`status:awaiting-installed-verifier`. The native adapter starts the extracted
+installed verifier under a separate profile and supplies its actual status/log
+to the confined finalizer. Only successful finalization publishes success.
 
 | Path under output | Evidence |
 | --- | --- |
-| `report.json` | Final success/error, gates, seed/source provenance, stages, artifacts, actual command statuses/log digests, nested installed proof |
-| `build-report.json` | Preserved **not-successful** pending/native-handoff checkpoint |
-| `calls.jsonl`, `call-*.log`, `installed-handoff.log` | Raw command journal and combined stdout/stderr |
-| `source-inventory.json`, `verification-inputs.json`, `source/` | Canonical producer graph and separate verification fixtures, with checked private copies |
-| `stages/S0`…`S3` | Historical seed and all three new compiler stages |
+| `report.json` | Final success/error, host/backend, gates, provenance, stages, artifacts, actual statuses/log digests, installed proof |
+| `build-report.json` | Preserved **not-successful** handoff checkpoint |
+| `calls.jsonl`, `call-*.log`, `installed-handoff.log` | Raw command journal and combined output |
+| `source-inventory.json`, `verification-inputs.json`, `source/` | Producer/verification inventories and checked private copies |
+| `stages/S0`…`S3` | Historical seed and three new compiler stages |
 | `targets/` | Exactly ten raw compiler outputs |
 | `packages/ultralang-TARGET.tar.gz` | Ten deterministic USTAR/gzip capsules |
-| `ultralang-bootstrap-bundle.tar.gz` | All capsules, capsule checksums, manifest, source inventory |
-| `SHA256SUMS` | Sorted checksums of ten raw targets, ten capsules and bundle; excludes itself |
-| `manifest.json` | Deterministic target identities, seed and source-capsule provenance |
-| `installed/capsules/ultralang-macos-arm64/` | Host capsule extracted by pure Ultra |
-| `installed/proof/` | Installed verifier report, recovered source, regenerated compiler and ten targets/seed roundtrips |
+| `ultralang-bootstrap-bundle.tar.gz` | Capsules, capsule checksums, manifest, source inventory |
+| `SHA256SUMS` | Sorted21-entry inventory: ten targets, ten capsules, bundle; excludes itself |
+| `manifest.json` | Deterministic target identities and seed/source-capsule provenance |
+| `installed/capsules/ultralang-HOST/` | Host capsule extracted by pure Ultra |
+| `installed/proof/` | Installed report, recovered source, exact regenerated compiler/targets/seed roundtrips |
+| `build.{sb,json}`, `installed.{sb,json}` | Host-specific canonical policies |
+| `network.bpf`, `linux-kernel-status.txt` | Linux filter and actual kernel-state evidence |
 
-Each capsule contains `bin/ultrac` (`bin/ultrac.exe` for Windows),
+Every capsule contains `bin/ultrac` (`bin/ultrac.exe` for Windows) and
 `share/ultralang/{lib,examples/ultrac,bootstrap/seed.json,manifest.json,source-inventory.json}`.
-The macOS ARM64 capsule also contains the native `bin/ultraboot` verifier. There is
-**no `bin/ultra` alias**. Compiler invocations use the capsule's explicit `--lib-dir`.
+The **build host's** capsule also contains its native `bin/ultraboot`. Other-host
+cross-tool outputs are separate artifacts, not universally installed capsules.
+There is **no `bin/ultra` alias**. Invocations use explicit `--lib-dir`.
 
-Every capsule and the bundle are constructed twice and compared byte-for-byte.
-Member paths are sorted; UID/GID/mtime are zero; gzip metadata is fixed. Capsule
-manifests include all ten target hashes without a self-referential archive hash.
+All ten capsules and the bundle are built twice and byte-compared. Members are
+sorted; uid/gid/mtime are zero; gzip metadata is fixed. Manifests include target
+hashes without self-referential archive hashes.
 
 ## Honest native boundary
 
-The implementation is Ultra, but kernel confinement and its process adapter are not:
-
-- Wrapper-only native helpers: `/bin/sh`, `/bin/bash`, `/usr/bin/env`,
-  `/usr/bin/sandbox-exec`, `/usr/bin/mktemp`, `/usr/bin/uname`; output root claiming
-  additionally uses `/bin/mkdir -m700`. `/usr/bin/file` is an optional allowed inspector.
-- Seatbelt denies network operations and uses an execution allowlist. Absolute installed
-  Python/Rust/C/linker attempts and seed-byte aliases with forbidden names must be denied.
-  A real successful TCP port-0 bind outside confinement calibrates the same driver's
-  required denial inside. An empty `PATH` alone is deliberately insufficient.
-- macOS rejects changing to a different installed profile inside an already-confined
-  process. The adapter therefore launches **build**, **installed verifier**, and **finish**
-  under explicit profiles. `build` exits **75**, with `success:false` and
-  `status:awaiting-installed-verifier`. Only `finish`, after the actual installed status
-  and all retained artifact/source audits, may publish `success:true`.
-- The installed process is the **extracted** driver. Its compiler descendants inherit
-  denial of reads from the original checkout/seed, private source/stages/targets/packages,
-  and control directory. It recovers its compiler's source capsule, regenerates the
-  compiler, emits all ten targets, and separately pulls/rebuilds every target exactly.
-- Normal filesystem access remains available for library fixtures; this is not a complete
-  filesystem jail. Installed denial applies to the explicitly recorded original inputs.
-  No lipo/codesign/Rosetta optional oracle coverage is claimed.
-- The adapter sets `umask022` and starts phases with `env -i PATH=''`. Shells may add
-  `_`, `PWD`, and `SHLVL`. `/bin/sh` dispatch supplies `_` as the actual compiler image
-  for native host detection. Every shell argument is quoted; no argv interpolation is eval.
-- Initial driver compilation uses the **operator-verified** seed. Runtime verification
-  cannot retroactively authenticate a compiler already executed to build the verifier.
+- macOS uses Seatbelt execution/network denial and original-source write denial.
+  Normal filesystem access for fixtures is not a complete filesystem jail.
+  Absolute forbidden tool images and forbidden-name seed aliases are tested.
+- Linux uses native setpriv/bwrap, architecture-checked pure-generated BPF, and
+  Landlock read/write/execute grants. Actual kernel status must show non-root,
+  capabilities0, NNP1 and Seccomp2. Driver children inherit confinement.
+- Positive same-binary TCP port0 calibration precedes required denial inside.
+  Linux also calibrates existing safe ELF aliases outside every allowed image
+  root, then proves direct execution, shell reads, and explicit-loader denial.
+  Missing files, empty PATH, and command-not-found are not denial evidence.
+- Canonical policies/filter/launchers and real handoff status/logs are audited.
+  Installed descendants cannot read recorded original source/seed, snapshots,
+  stages, targets/packages, or normal control data. They recover compiler source,
+  exactly regenerate the compiler and ten targets, then pull/rebuild all ten seeds.
+- Artifact-producing phases use umask022, private parents0700, and empty PATH.
+  Shells may supply `_`, `PWD`, `SHLVL`; macOS inner-shell dispatch sets `_` to
+  the actual compiler image. Shell arguments are quoted, not eval-interpolated.
+- No full instruction/type validity, arbitrary executable equivalence, signature
+  authenticity, lipo/codesign/Rosetta coverage, or same-user race protection is
+  claimed. Structural checks do not establish foreign execution.
 
 ## Extraction and permissions
 
-Extraction accepts one bounded gzip member, validates the entire USTAR before writing,
-and rejects unsafe paths, duplicates/case aliases, links, devices, conflicting ancestors,
-truncation, overflows, malformed metadata, CRC/length errors, trailing gzip data, and
-expansion beyond **128 MiB**. Maximum explicit entries: **100,000**. The destination
-must be absent under a trusted private parent. I/O failure can leave partial new output.
+Pure extraction validates a bounded single gzip member and the complete USTAR
+before writing. Unsafe paths, duplicate/case aliases, links/devices, conflicting
+ancestors, truncation, overflows, malformed metadata, CRC/length mismatch,
+trailing gzip bytes, and expansion beyond **128 MiB** fail closed. Maximum explicit
+entries: **100,000**. Destination must be absent beneath a private trusted parent;
+I/O failure can leave partial new output.
 
-The pinned runtime has no general chmod or descriptor-relative no-follow API. Extraction
-fails before mutation unless requested modes match its policy: directories0755,
-Mach-O/ELF-magic files0755, everything else0644 (including PE/WASM). The wrapper's umask
-makes those creation modes reproducible. Arbitrary chmod preservation and race resistance
-against a concurrent same-user filesystem writer are **not** claimed. See
-[`tests/archive/README.md`](tests/archive/README.md) for exact path/mode/resource rules.
+The pinned runtime lacks general chmod and descriptor-relative no-follow APIs.
+Supported creation modes are directories0755, thin/universal Mach-O or ELF-magic
+files0755, other files0644 (including PE/WASM). Unsupported requested modes fail before mutation.
+Arbitrary chmod preservation is not claimed. See [archive rules](tests/archive/README.md).
 
-## Tests
+## Pure tests and tool cross-build
+
+After a completed native proof, build a fresh driver with **that run's S3**:
 
 ```sh
-# All generated drivers/results go to a fresh external directory.
-sh tools/ultraboot/tests/run-macos.sh /private/tmp/ultralang-bootstrap-v083-seed
+S3=/absolute/completed-proof/stages/S3
+"$S3" build --native tools/ultraboot/main.ultra --lib-dir "$PWD/lib" -o /external/ultraboot
+/external/ultraboot pure-tests --compiler "$S3" --source-root "$PWD" --out /external/new-tests
+/external/ultraboot cross-tool --compiler "$S3" --source-root "$PWD" --out /external/new-cross
 ```
 
-Pure-Ultra contracts cover seed size/hash rejection before stage execution, decoded
-JSON duplicates, first-error preservation, bounds, existing-output preservation,
-empty-PATH-without-isolation rejection, explicit pending status, frozen-source mutation,
-and archive mutation across the native handoff. Native/WASM suites include fresh regular
-and traced compiler outputs plus malformed structures/import contracts. Archive tests
-use system tar and Bun **only as independent test-time interoperability oracles**;
-neither appears in the runtime wrapper or driver.
+These direct CLI commands inherit the caller's boundary; they do **not** install
+isolation themselves. Use `ci/run-candidate.sh` for the separate constrained
+core and test profiles. Current declarations are **426**:368 library,19 project,
+39 across19 example suites. Success requires actual statuses, observed names and
+summaries; imported tests are reported separately. No count is fabricated,
+required suite skipped, or legacy Rust/Python suite parity implied.
 
-The main CLI's `policy`, `build`, `verify-installed`, and `finish` modes are explicit
-adapter interfaces, not unsandboxed alternatives. Use `run-macos.sh` for the complete
-proof. Stage errors, malformed artifacts, missing isolation, partial handoffs, and
-unexpected statuses always remain failure or pending—not success.
+Existing differential suites require independent OS tools, including Perl-backed
+`shasum`, only in a **distinct test-only profile**. That dependency is disclosed,
+not replaced with self-comparison. Device IO and source/network protections are
+calibrated separately; two equally denied commands cannot be treated as a
+successful oracle comparison. Core bootstrap and cross-tool retain their strict
+no-host-hashing/no-Perl execution/read boundary.
 
-The historical Python scripts and stable release workflow are not deleted or promoted
-by this candidate. Design and rollout boundaries:
-[`RFD0021`](../../docs/rfds/RFD0021-pure-ultra-bootstrapper.md).
+Cross-tool emits ultraboot for macOS ARM64, Linux ARM64, Linux x86_64, validates
+all three, pulls their source capsules, and requires exact capsule equality.
+`cross-hosts.json` records actual hashes and `foreign_execution_proved:false`.
+See [pure test contracts](tests/pure/README.md) and [manual workflows](ci/README.md).
+
+## Development tests and promotion
+
+```sh
+# Fresh external outputs; independent host interoperability oracles are test-only.
+/bin/sh tools/ultraboot/tests/run-macos.sh /private/tmp/ultralang-bootstrap-v083-seed
+```
+
+Contracts cover pinned seed rejection before execution, duplicate JSON keys,
+first-error/bounds safety, output preservation, host/reservation protocols,
+missing isolation, pending-not-success, source/archive mutations at handoff,
+format/import validation, archive safety and interoperation. Existing archive
+oracles use Bun/system tar only in these development tests, not candidate runtime
+or orchestration. Linux tests cover native boundary and fail-closed adapters.
+
+Current Rust, Cargo, `.py` scripts, and production workflows remain untouched.
+Manual candidate workflows upload evidence but never publish/tag releases.
+[RFD0022's cutover checklist](../../docs/rfds/RFD0022-linux-ultraboot-and-pure-ci.md)
+requires native CLI parity, independent exact-commit review, real hosted native
+matrix execution, packaging/publication/rollback contracts, and separate atomic
+cutover authorization. Passing this candidate does not authorize deletion.

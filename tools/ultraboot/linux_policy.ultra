@@ -1,0 +1,479 @@
+use ./runtime
+use ./host
+
+# Native Linux enforcement lives in audited OS utilities, not the compiler.
+# Helpers must fail closed: no LL ABI downgrade, no seccomp/userns fallback.
+io ubl_insn (b:bytes, code, jt, jf, k)
+  bytes_push_u8 b (code & 255)
+  bytes_push_u8 b ((code >> 8) & 255)
+  bytes_push_u8 b jt
+  bytes_push_u8 b jf
+  i = 0
+  while i < 4
+    bytes_push_u8 b ((k >> (8 * i)) & 255)
+    i += 1
+  end
+  return 0
+end
+
+io ubl_deny (b:bytes, nr)
+  ubl_insn b 21 0 1 nr
+  ubl_insn b 6 0 0 327681
+  return 0
+end
+
+# Linux UAPI audit_arch: little-endian ELF64 ARM64 / x86_64.
+# Unknown/compat ABI and x32 return EPERM, never fall through to ALLOW.
+io ubl_filter (host)
+  b = bytes_new 1024
+  arch = 3221225655
+  if host == 4
+    arch = 3221225534
+  elif host != 3
+    ubl_insn b 6 0 0 327681
+    return b
+  end
+  ubl_insn b 32 0 0 4
+  ubl_insn b 21 1 0 arch
+  ubl_insn b 6 0 0 327681
+  ubl_insn b 32 0 0 0
+  ubl_insn b 53 0 1 1073741824
+  ubl_insn b 6 0 0 327681
+  first = 198
+  last = 212
+  if host == 4
+    first = 41
+    last = 55
+  end
+  nr = first
+  while nr <= last
+    ubl_deny b nr
+    nr += 1
+  end
+  if host == 3
+    ubl_deny b 242
+    ubl_deny b 243
+    ubl_deny b 269
+    # memfd, ptrace, process_vm, open-by-handle and namespace escapes.
+    ubl_deny b 279
+    ubl_deny b 117
+    ubl_deny b 270
+    ubl_deny b 271
+    ubl_deny b 265
+    ubl_deny b 264
+    ubl_deny b 97
+    ubl_deny b 268
+    ubl_deny b 40
+    ubl_deny b 39
+    ubl_deny b 280
+    ubl_deny b 282
+    ubl_deny b 241
+  else
+    ubl_deny b 288
+    ubl_deny b 299
+    ubl_deny b 307
+    ubl_deny b 319
+    ubl_deny b 101
+    ubl_deny b 310
+    ubl_deny b 311
+    ubl_deny b 304
+    ubl_deny b 303
+    ubl_deny b 272
+    ubl_deny b 308
+    ubl_deny b 165
+    ubl_deny b 166
+    ubl_deny b 321
+    ubl_deny b 323
+    ubl_deny b 298
+  end
+  nr = 425
+  while nr <= 433
+    # io_uring + new mount API; never an alternate filesystem/network path.
+    ubl_deny b nr
+    nr += 1
+  end
+  ubl_deny b 438
+  ubl_insn b 6 0 0 2147418112
+  return b
+end
+
+io ubl_rule (args:vec, access:bytes, path:bytes)
+  ub_arg args "--landlock-rule" 15
+  rule = ub_text "path-beneath:" 13
+  ub_append rule access
+  bytes_push_u8 rule 58
+  ub_append rule path
+  ub_argb args rule
+  return 0
+end
+
+io ubl_read_rule (args:vec, path:bytes)
+  return ubl_rule args (ub_text "read-file,read-dir" 18) path
+end
+
+io ubl_image (args:vec, path:bytes)
+  return ubl_rule args (ub_text "execute,read-file" 17) path
+end
+
+io ubl_library_dir ()
+  if (ub_host_id) == 4
+    return (ub_text "/usr/lib/x86_64-linux-gnu" 25)
+  end
+  return (ub_text "/usr/lib/aarch64-linux-gnu" 26)
+end
+
+io ubl_loader ()
+  if (ub_host_id) == 4
+    return (ub_text "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" 46)
+  end
+  return (ub_text "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" 48)
+end
+
+io ubl_guard ()
+  # Executed AFTER setpriv, in the inherited shell itself; no synthetic status.
+  # Require successful null writes AND actual EOF (read status 1, not EACCES 2)
+  # before any target or status record; otherwise redirection can fake a denial.
+  return (ub_text "set -eu; umask 022; u=; cap=; nnp=; sec=; while read -r key a b c d; do case \"$key\" in Uid:) u=$a; case \"$a:$b:$c:$d\" in 0:*|*:0:*|*:0) exit 125;; esac;; CapEff:) cap=$a;; NoNewPrivs:) nnp=$a;; Seccomp:) sec=$a;; esac; done < /proc/self/status; [ -n \"$u\" ] && [ \"$cap\" = 0000000000000000 ] && [ \"$nnp\" = 1 ] && [ \"$sec\" = 2 ] || exit 125; printf '%s' ultraboot-null-calibration > /dev/null || exit 125; null_probe=not-eof; if IFS= read -r null_probe < /dev/null; then exit 125; else null_status=$?; fi; [ \"$null_status\" -eq 1 ] && [ -z \"$null_probe\" ] || exit 125; status=$1; shift; while IFS= read -r line; do printf '%s\\n' \"$line\"; done < /proc/self/status > \"$status\"; exec \"$@\"" 681)
+end
+
+io ubl_argv (root:bytes, seed:bytes, out:bytes, control:bytes, installed)
+  a = ub_args
+  ub_arg a "/usr/bin/bwrap" 14
+  ub_arg a "--unshare-user" 14
+  ub_arg a "--unshare-ipc" 13
+  ub_arg a "--unshare-uts" 13
+  ub_arg a "--die-with-parent" 17
+  ub_arg a "--new-session" 13
+  ub_arg a "--cap-drop" 10
+  ub_arg a "ALL" 3
+  ub_arg a "--bind" 6
+  ub_arg a "/" 1
+  ub_arg a "/" 1
+  ub_arg a "--ro-bind" 9
+  ub_argb a root
+  ub_argb a root
+  # Root bind mounts are nodev. Re-enable only the granted null device.
+  ub_arg a "--dev-bind" 10
+  ub_arg a "/dev/null" 9
+  ub_arg a "/dev/null" 9
+  ub_arg a "--bind" 6
+  tmp = ub_text "private-tmp-build" 17
+  if installed != 0
+    tmp = ub_text "private-tmp-installed" 21
+  end
+  ub_argb a (ub_path control tmp)
+  ub_arg a "/tmp" 4
+  ub_arg a "--chdir" 7
+  ub_arg a "/tmp" 4
+  ub_arg a "--clearenv" 10
+  ub_arg a "--setenv" 8
+  ub_arg a "PATH" 4
+  ub_arg a "" 0
+  ub_arg a "--setenv" 8
+  ub_arg a "LC_ALL" 6
+  ub_arg a "C" 1
+  ub_arg a "--" 2
+  ub_arg a "/usr/bin/setpriv" 16
+  ub_arg a "--no-new-privs" 14
+  ub_arg a "--inh-caps=-all" 15
+  ub_arg a "--ambient-caps=-all" 19
+  ub_arg a "--landlock-access" 17
+  ub_arg a "fs" 2
+  ub_arg a "--seccomp-filter" 16
+  ub_argb a (ub_path control (ub_text "network.bpf" 11))
+  ubl_image a (ub_text "/usr/bin/dash" 13)
+  ubl_image a (ub_text "/usr/bin/mkdir" 14)
+  ubl_image a (ub_text "/usr/bin/file" 13)
+  ubl_image a (ubl_loader)
+  libs = vec_new 8
+  vec_push libs (ub_text "libc.so.6" 9)
+  vec_push libs (ub_text "libmagic.so.1" 13)
+  vec_push libs (ub_text "liblzma.so.5" 12)
+  vec_push libs (ub_text "libbz2.so.1.0" 13)
+  vec_push libs (ub_text "libz.so.1" 9)
+  vec_push libs (ub_text "libselinux.so.1" 15)
+  vec_push libs (ub_text "libpcre2-8.so.0" 15)
+  i = 0
+  while i < (vec_len libs)
+    name:bytes = vec_get libs i
+    ubl_rule a (ub_text "read-file" 9) (ub_path (ubl_library_dir) name)
+    i += 1
+  end
+  ubl_rule a (ub_text "read-file" 9) (ub_text "/etc/ld.so.cache" 16)
+  ubl_rule a (ub_text "read-file" 9) (ub_text "/etc/magic" 10)
+  ubl_rule a (ub_text "read-file" 9) (ub_text "/usr/lib/file/magic.mgc" 23)
+  ubl_read_rule a (ub_text "/usr/share/misc" 15)
+  ubl_read_rule a (ub_text "/usr/share/file" 15)
+  # Literal status inode belongs to setpriv, which execs shell then driver.
+  # No broad /proc grant (other processes' memory/fds are not proof inputs).
+  ubl_rule a (ub_text "read-file" 9) (ub_text "/proc/self/status" 17)
+  ubl_rule a (ub_text "read-file,write-file" 20) (ub_text "/dev/null" 9)
+  # A new, private tree mounted over /tmp, never the original shared host /tmp.
+  rwx = (ub_text "execute,write-file,read-file,read-dir,remove-dir,remove-file,make-dir,make-reg,make-sym,refer,truncate" 102)
+  ubl_rule a rwx (ub_text "/tmp" 4)
+  if installed != 0
+    ubl_rule a rwx (ub_path out (ub_text "installed" 9))
+    status = ub_path out (ub_text "installed/boundary-installed.status" 35)
+  else
+    ubl_rule a rwx out
+    # Only the driver image, not control/probes or the control directory.
+    ubl_image a (ub_path control (ub_text "ultraboot" 9))
+    ubl_image a seed
+    sources = vec_new 12
+    vec_push sources (ub_text "lib" 3)
+    vec_push sources (ub_text "examples/ultrac" 15)
+    vec_push sources (ub_text "examples/ultragzip" 18)
+    vec_push sources (ub_text "examples/ultratar" 17)
+    vec_push sources (ub_text "examples/ultragrep" 18)
+    vec_push sources (ub_text "examples/ultrawc" 16)
+    vec_push sources (ub_text "examples/redis" 14)
+    vec_push sources (ub_text "examples/chat_server" 20)
+    vec_push sources (ub_text "tools/ultraboot" 15)
+    i = 0
+    while i < (vec_len sources)
+      rel:bytes = vec_get sources i
+      ubl_read_rule a (ub_path root rel)
+      i += 1
+    end
+    ubl_rule a (ub_text "read-file" 9) (ub_path root (ub_text "bootstrap/seed.json" 19))
+    files = vec_new 8
+    vec_push files (ub_text "build.json" 10)
+    vec_push files (ub_text "installed.json" 14)
+    vec_push files (ub_text "network.bpf" 11)
+    vec_push files (ub_text "build-launch.sh" 15)
+    vec_push files (ub_text "installed-launch.sh" 19)
+    vec_push files (ub_text "installed-phase.log" 19)
+    vec_push files (ub_text "network-calibration.json" 24)
+    vec_push files (ub_text "probe-calibration.json" 22)
+    i = 0
+    while i < (vec_len files)
+      rel:bytes = vec_get files i
+      ubl_rule a (ub_text "read-file" 9) (ub_path control rel)
+      i += 1
+    end
+    status = ub_path out (ub_text "boundary-build.status" 21)
+  end
+  ub_arg a "--" 2
+  ub_arg a "/bin/sh" 7
+  ub_arg a "-c" 2
+  ub_argb a (ubl_guard)
+  ub_arg a "--" 2
+  ub_argb a status
+  return a
+end
+
+# Policy JSON is a byte-canonical description of the exact launcher and filter.
+# Callers compare bytes, not permissive JSON equivalence.
+io ubl_policy (root:bytes, seed:bytes, out:bytes, control:bytes, installed)
+  p = bytes_new 8192
+  ub_append p (ub_text "{\"schema_version\":1,\"boundary\":\"bwrap+setpriv-landlock-seccomp\",\"host\":" 71)
+  ub_json_string p (ub_host_name)
+  ub_append p (ub_text ",\"installed\":" 13)
+  if installed != 0
+    ub_append p (ub_text "true" 4)
+  else
+    ub_append p (ub_text "false" 5)
+  end
+  ub_append p (ub_text ",\"seccomp_sha256\":" 18)
+  ub_json_string p (ub_hash (ubl_filter (ub_host_id)))
+  ub_append p (ub_text ",\"argv\":[" 9)
+  a = ubl_argv root seed out control installed
+  i = 0
+  while i < (vec_len a)
+    if i != 0
+      bytes_push_u8 p 44
+    end
+    word:bytes = vec_get a i
+    ub_json_string p word
+    i += 1
+  end
+  ub_append p (ub_text "]}\n" 3)
+  return p
+end
+
+io ubl_launcher (root:bytes, seed:bytes, out:bytes, control:bytes, installed)
+  p = ub_text "#!/bin/sh\nset -eu\nexec " 23
+  a = ubl_argv root seed out control installed
+  i = 0
+  while i < (vec_len a)
+    if i != 0
+      bytes_push_u8 p 32
+    end
+    word:bytes = vec_get a i
+    ub_shell_word p word
+    i += 1
+  end
+  ub_append p (ub_text " \"$@\"\n" 6)
+  return p
+end
+
+io ubl_disjoint (a:bytes, b:bytes)
+  if (ub_eq a b) != 0
+    return 0
+  end
+  if (ub_prefix a (ub_path b (bytes_new 0))) != 0
+    return 0
+  end
+  return (ub_prefix b (ub_path a (bytes_new 0))) == 0
+end
+
+io ubl_prepare (root:bytes, seed:bytes, out:bytes, control:bytes, e:UbError)
+  host = ub_host_id
+  if host != 3 && host != 4
+    return ub_fail e 5900 host
+  end
+  paths = vec_new 4
+  vec_push paths root
+  vec_push paths seed
+  vec_push paths out
+  vec_push paths control
+  i = 0
+  while i < 4
+    p:bytes = vec_get paths i
+    if (ub_absolute p e) == 0
+      return 0
+    end
+    if (ub_eq p (ub_text "/tmp" 4)) != 0 || (ub_prefix p (ub_text "/tmp/" 5)) != 0
+      return ub_fail e 5901 i
+    end
+    i += 1
+  end
+  if (ubl_disjoint root out) == 0 || (ubl_disjoint root control) == 0 || (ubl_disjoint out control) == 0 || (ubl_disjoint seed out) == 0 || (ubl_disjoint seed control) == 0
+    return ub_fail e 5901 4
+  end
+  # A grant root itself must not resolve through a symlink to a broad OS tree.
+  # Symlinks below an allowed root cannot grant access outside its inode tree.
+  sources = vec_new 10
+  vec_push sources (ub_text "lib" 3)
+  vec_push sources (ub_text "examples/ultrac" 15)
+  vec_push sources (ub_text "examples/ultragzip" 18)
+  vec_push sources (ub_text "examples/ultratar" 17)
+  vec_push sources (ub_text "examples/ultragrep" 18)
+  vec_push sources (ub_text "examples/ultrawc" 16)
+  vec_push sources (ub_text "examples/redis" 14)
+  vec_push sources (ub_text "examples/chat_server" 20)
+  vec_push sources (ub_text "tools/ultraboot" 15)
+  i = 0
+  while i < (vec_len sources)
+    rel:bytes = vec_get sources i
+    if (ub_absolute (ub_path root rel) e) == 0
+      return 0
+    end
+    i += 1
+  end
+  ub_write (ub_path control (ub_text "network.bpf" 11)) (ubl_filter host) e
+  ub_write (ub_path control (ub_text "build.json" 10)) (ubl_policy root seed out control 0) e
+  ub_write (ub_path control (ub_text "installed.json" 14)) (ubl_policy root seed out control 1) e
+  ub_write (ub_path control (ub_text "build-launch.sh" 15)) (ubl_launcher root seed out control 0) e
+  ub_write (ub_path control (ub_text "installed-launch.sh" 19)) (ubl_launcher root seed out control 1) e
+  return e.code == 0
+end
+
+# Validate kernel text read by the pure driver itself, not merely the shell log.
+io ubl_status_ok (data:bytes)
+  if (ub_contains data (ub_text "\nCapEff:\t0000000000000000\n" 26)) == 0 || (ub_contains data (ub_text "\nNoNewPrivs:\t1\n" 15)) == 0 || (ub_contains data (ub_text "\nSeccomp:\t2\n" 12)) == 0
+    return 0
+  end
+  seen = 0
+  for_lines p n in (bytes_ptr data) (bytes_len data)
+    line = ub_text p n
+    if (ub_prefix line (ub_text "Uid:" 4)) != 0
+      i = 4
+      count = 0
+      while i < n
+        c = bytes_get line i
+        if c == 9 || c == 32
+          i += 1
+          continue
+        end
+        value = 0
+        digits = 0
+        while i < n
+          c = bytes_get line i
+          if c < 48 || c > 57
+            break
+          end
+          if value > 429496729
+            return 0
+          end
+          value = (value * 10) + c - 48
+          digits += 1
+          i += 1
+        end
+        if digits == 0 || value <= 0 || value > 4294967295
+          return 0
+        end
+        count += 1
+      end
+      if count != 4
+        return 0
+      end
+      seen += 1
+    end
+  end
+  return seen == 1
+end
+
+io ubl_kernel (r:UbRun)
+  data = file_read "/proc/self/status" 17
+  if data == 0 || (ubl_status_ok data) == 0
+    return ub_fail r.err 5905 0
+  end
+  if (ub_write (ub_path r.out (ub_text "linux-kernel-status.txt" 23)) data r.err) == 0
+    return 0
+  end
+  return 1
+end
+
+# Safe, real ELF images are calibrated OUTSIDE all build read/execute grants.
+# Missing files, exit 127 and unrelated loader failures are NOT denial evidence.
+io ubl_probe (r:UbRun, control:bytes)
+  e:UbError = r.err
+  if (ubl_kernel r) == 0
+    return 0
+  end
+  calibrated = ub_read (ub_path control (ub_text "probe-calibration.json" 22)) e
+  expected = ub_text "{\"safe_elf_exec\":true,\"explicit_loader\":true,\"count\":3}\n" 56
+  if calibrated == 0 || (ub_eq calibrated expected) == 0
+    return ub_fail e 5902 0
+  end
+  names = vec_new 3
+  vec_push names (ub_text "python3" 7)
+  vec_push names (ub_text "rustc" 5)
+  vec_push names (ub_text "cc" 2)
+  i = 0
+  while i < 3
+    name:bytes = vec_get names i
+    image = ub_path (ub_path control (ub_text "probes" 6)) name
+    raw = file_read (bytes_ptr image) (bytes_len image)
+    if raw != 0
+      return ub_fail e 5902 i
+    end
+    a = ub_args
+    ub_arg a "spec" 4
+    denied = ub_exec r (ub_text "linux-denied-real-ELF" 21) image a -2
+    if denied == 0 || r.last_code != 126 || (ub_denied_exec r denied) == 0
+      return ub_fail e 5902 r.last_code
+    end
+    # The inherited /bin/sh must not read/copy the image either.
+    a = ub_args
+    ub_arg a "-c" 2
+    ub_argb a (ub_text "exec 3<\"$1\"" 11)
+    ub_arg a "--" 2
+    ub_argb a image
+    denied = ub_exec r (ub_text "linux-denied-shell-read" 23) (ub_text "/bin/sh" 7) a -2
+    if denied == 0 || r.last_code == 0 || (ub_contains denied (ub_text "Permission denied" 17)) == 0
+      return ub_fail e 5903 r.last_code
+    end
+    # An explicitly executed dynamic loader still needs Landlock read access.
+    a = ub_args
+    ub_argb a image
+    ub_arg a "spec" 4
+    denied = ub_exec r (ub_text "linux-denied-explicit-loader" 28) (ubl_loader) a -2
+    if denied == 0 || r.last_code == 0 || (ub_contains denied (ub_text "Permission denied" 17)) == 0
+      return ub_fail e 5904 r.last_code
+    end
+    i += 1
+  end
+  return ub_gate r (ub_text "linux-real-ELF-shell-loader-read-exec-denied" 44)
+end

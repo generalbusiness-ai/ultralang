@@ -1,0 +1,739 @@
+# Candidate CI runner. The caller exclusively claims r.out and chooses isolation;
+# never weaken the bootstrap sandbox to accommodate test reference utilities.
+use ./verify
+
+struct UbPureFile
+  path:bytes
+  sha256:bytes
+  tests:vec
+end
+
+struct UbPureResult
+  passed:i64
+  total:i64
+  observed_pass:i64
+  observed_fail:i64
+  observed_names:vec
+  passed_names:vec
+  failed_names:vec
+  valid:i64
+end
+
+io ubp_sort (paths:vec)
+  i = 1
+  while i < (vec_len paths)
+    key:bytes = vec_get paths i
+    j = i - 1
+    while j >= 0
+      prev:bytes = vec_get paths j
+      if (mem_cmp (bytes_ptr prev) (bytes_len prev) (bytes_ptr key) (bytes_len key)) <= 0
+        break
+      end
+      vec_set paths (j + 1) prev
+      j -= 1
+    end
+    vec_set paths (j + 1) key
+    i += 1
+  end
+  return 1
+end
+
+io ubp_has (values:vec, value:bytes)
+  i = 0
+  while i < (vec_len values)
+    item:bytes = vec_get values i
+    if (ub_eq item value) == 1
+      return 1
+    end
+    i += 1
+  end
+  return 0
+end
+
+io ubp_ultra (path:bytes)
+  n = bytes_len path
+  if n < 6
+    return 0
+  end
+  return ub_eq (ubv_slice path (n - 6) 6) (ub_text ".ultra" 6)
+end
+
+io ubp_walk (path:bytes, paths:vec, e:UbError, depth)
+  if depth > 32
+    return ub_fail e 4901 depth
+  end
+  if (ub_absolute path e) == 0
+    return 0
+  end
+  st = path_stat (bytes_ptr path) (bytes_len path)
+  if st >= 0
+    if (ubp_ultra path) == 0
+      return ub_fail e 4902 0
+    end
+    vec_push paths path
+    return 1
+  end
+  if st != -2
+    return ub_fail e 4902 st
+  end
+  names:bytes = dir_list (bytes_ptr path) (bytes_len path)
+  if names == 0
+    return ub_fail e 4902 0
+  end
+  for_lines p n in (bytes_ptr names) (bytes_len names)
+    if n <= 0 || (ptr_read_u8 p 0) == 46
+      continue
+    end
+    child:bytes = ub_path path (ub_text p n)
+    kind = path_stat (bytes_ptr child) (bytes_len child)
+    if kind == -2 || (ubp_ultra child) == 1
+      if (ubp_walk child paths e (depth + 1)) == 0
+        return 0
+      end
+    elif kind < 0
+      return ub_fail e 4902 kind
+    end
+  end
+  return 1
+end
+
+# Normalize import dot components before checking containment and symlinks.
+# Dependencies outside source_root are deliberately unsupported, not omitted.
+io ubp_normalize (path:bytes, root:bytes, e:UbError)
+  parts:vec = vec_new 16
+  start = 1
+  i = 1
+  while i <= (bytes_len path)
+    c = 47
+    if i < (bytes_len path)
+      c = bytes_get path i
+    end
+    if c == 47
+      part:bytes = ubv_slice path start (i - start)
+      if (ub_eq part (ub_text ".." 2)) == 1
+        if (vec_len parts) == 0
+          ub_fail e 4903 i
+          return 0
+        end
+        vec_pop parts
+      elif (bytes_len part) > 0 && (ub_eq part (ub_text "." 1)) == 0
+        vec_push parts part
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  out = bytes_new 256
+  i = 0
+  while i < (vec_len parts)
+    bytes_push_u8 out 47
+    ub_append out (vec_get parts i)
+    i += 1
+  end
+  prefix:bytes = ub_path root (bytes_new 0)
+  if (ub_prefix out prefix) == 0
+    ub_fail e 4903 0
+    return 0
+  end
+  if (ub_absolute out e) == 0
+    return 0
+  end
+  return out
+end
+
+io ubp_resolve (root:bytes, file:bytes, module:bytes, e:UbError)
+  base:bytes = ub_path (ub_path root (ub_text "lib" 3)) module
+  if (bytes_len module) > 0 && (bytes_get module 0) == 46
+    base = ub_path (ub_parent file) module
+  end
+  base = ubp_normalize base root e
+  if base == 0
+    return 0
+  end
+  candidate = bytes_new 256
+  ub_append candidate base
+  if (ubp_ultra base) == 0
+    bytes_push candidate ".ultra" 6
+  end
+  st = path_stat (bytes_ptr candidate) (bytes_len candidate)
+  if st >= 0
+    if (ub_absolute candidate e) == 0
+      return 0
+    end
+    return candidate
+  end
+  if st == -3
+    ub_fail e 4903 st
+    return 0
+  end
+  candidate = ub_path base (ub_text "lib.ultra" 9)
+  if (ub_absolute candidate e) == 0
+    return 0
+  end
+  if (path_stat (bytes_ptr candidate) (bytes_len candidate)) < 0
+    ub_fail e 4904 0
+    return 0
+  end
+  return candidate
+end
+
+# First-token scanning ignores comments and quoted (including multiline) text.
+# This inventories declarations, not occurrences of "test" in fixture strings.
+# Only bare module imports are supported; unresolved/new syntax fails closed.
+io ubp_scan (source:bytes, tests:vec, imports:vec, e:UbError)
+  quoted = 0
+  start = 0
+  size = bytes_len source
+  while start < size
+    stop = start
+    while stop < size && (bytes_get source stop) != 10
+      stop += 1
+    end
+    p = start
+    while p < stop && ((bytes_get source p) == 32 || (bytes_get source p) == 9)
+      p += 1
+    end
+    if quoted == 0
+      wordend = p
+      while wordend < stop
+        c = bytes_get source wordend
+        if c == 32 || c == 9 || c == 13
+          break
+        end
+        wordend += 1
+      end
+      word:bytes = ubv_slice source p (wordend - p)
+      is_test = ub_eq word (ub_text "test" 4)
+      is_use = ub_eq word (ub_text "use" 3)
+      if is_test == 1 || is_use == 1
+        p = wordend
+        while p < stop && ((bytes_get source p) == 32 || (bytes_get source p) == 9)
+          p += 1
+        end
+        tokenend = p
+        while tokenend < stop
+          c = bytes_get source tokenend
+          if c == 32 || c == 9 || c == 13 || c == 35
+            break
+          end
+          if c == 34 || c == 39 || c < 32 || c >= 127
+            return ub_fail e 4905 tokenend
+          end
+          tokenend += 1
+        end
+        if tokenend == p
+          return ub_fail e 4905 p
+        end
+        token:bytes = ubv_slice source p (tokenend - p)
+        if is_test == 1
+          vec_push tests token
+        else
+          vec_push imports token
+        end
+      end
+    end
+    p = start
+    while p < stop
+      c = bytes_get source p
+      if quoted != 0
+        if c == 92
+          p += 1
+        elif c == quoted
+          quoted = 0
+        end
+      elif c == 35
+        break
+      elif c == 34 || c == 39
+        quoted = c
+      end
+      p += 1
+    end
+    start = stop + 1
+  end
+  if quoted != 0
+    return ub_fail e 4905 size
+  end
+  return 1
+end
+
+io ubp_graph (root:bytes, paths:vec, e:UbError)
+  files:vec = vec_new 128
+  i = 0
+  while i < (vec_len paths)
+    path:bytes = vec_get paths i
+    source:bytes = ub_read path e
+    if source == 0
+      return 0
+    end
+    f:UbPureFile = alloc UbPureFile
+    f.path = path
+    f.sha256 = ub_hash source
+    f.tests = vec_new 8
+    imports:vec = vec_new 8
+    if (ubp_scan source f.tests imports e) == 0
+      return 0
+    end
+    vec_push files f
+    j = 0
+    while j < (vec_len imports)
+      dep:bytes = ubp_resolve root path (vec_get imports j) e
+      if dep == 0
+        return 0
+      end
+      if (ubp_has paths dep) == 0
+        vec_push paths dep
+      end
+      j += 1
+    end
+    i += 1
+  end
+  return files
+end
+
+# All expected names must occur exactly once as an actual PASS or FAIL line.
+# A matching summary alone cannot prove that the requested files ran.
+io ubp_result (output:bytes, files:vec)
+  result:UbPureResult = alloc UbPureResult
+  result.passed = -1
+  result.total = -1
+  result.observed_pass = 0
+  result.observed_fail = 0
+  result.valid = 1
+  expected:vec = vec_new 512
+  seen:vec = vec_new 512
+  result.observed_names = seen
+  result.passed_names = vec_new 512
+  result.failed_names = vec_new 16
+  i = 0
+  while i < (vec_len files)
+    f:UbPureFile = vec_get files i
+    j = 0
+    while j < (vec_len f.tests)
+      name:bytes = vec_get f.tests j
+      if (ubp_has expected name) == 1
+        result.valid = 0
+      end
+      vec_push expected name
+      j += 1
+    end
+    i += 1
+  end
+  for_lines p n in (bytes_ptr output) (bytes_len output)
+    line:bytes = ub_text p n
+    pass = ubv_starts line (ub_text "  PASS " 7)
+    fail = ubv_starts line (ub_text "  FAIL " 7)
+    if pass == 1 || fail == 1
+      name:bytes = ubv_slice line 7 (n - 7)
+      if (ubp_has expected name) == 0 || (ubp_has seen name) == 1
+        result.valid = 0
+      end
+      vec_push seen name
+      result.observed_pass += pass
+      result.observed_fail += fail
+      if pass == 1
+        vec_push result.passed_names name
+      else
+        vec_push result.failed_names name
+      end
+    end
+    if n > 13
+      if (ub_eq (ubv_slice line (n - 13) 13) (ub_text " tests passed" 13)) == 1
+        slash = 0
+        while slash < (n - 13) && (bytes_get line slash) != 47
+          slash += 1
+        end
+        result.passed = ubv_decimal (ubv_slice line 0 slash)
+        result.total = -1
+        if slash < (n - 13)
+          result.total = ubv_decimal (ubv_slice line (slash + 1) (n - 14 - slash))
+        end
+      end
+    end
+  end
+  if (vec_len seen) != (vec_len expected)
+    result.valid = 0
+  end
+  if result.total != (vec_len expected) || result.passed != result.observed_pass
+    result.valid = 0
+  end
+  if result.total != (result.observed_pass + result.observed_fail)
+    result.valid = 0
+  end
+  if (ubv_test_count output) != (vec_len expected)
+    result.valid = 0
+  end
+  return result
+end
+
+# Runtime ub_exec quotes every argv element. The shell script receives paths as
+# positional arguments, never interpolates them, and removes stale cache/env
+# overrides that could select a different compiler, library, or application.
+io ubp_exec (r:UbRun, compiler:bytes, root:bytes, label:bytes, args:vec)
+  actual:vec = ub_args
+  ub_arg actual "-c" 2
+  script = bytes_new 512
+  bytes_push script "cd \"$1\" || exit 125; ULTRA_ULTRAC=$2; ULTRA_TEST_COMPILER=$2; ULTRA_LIB_DIR=$3; ULTRA_TEST_BIN_DIR=$4; PATH=/usr/bin:/bin; LC_ALL=C; export ULTRA_ULTRAC ULTRA_TEST_COMPILER ULTRA_LIB_DIR ULTRA_TEST_BIN_DIR PATH LC_ALL; unset ULTRA_TEST_BIN ULTRA_LIB_PATH ULTRA_TRACE; shift 4; \"$@\""
+  ub_argb actual script
+  ub_arg actual "ultraboot-pure-tests" 20
+  ub_argb actual root
+  ub_argb actual compiler
+  ub_argb actual (ub_path root (ub_text "lib" 3))
+  ub_argb actual (ub_path r.out (ub_text "bins" 4))
+  ub_argb actual compiler
+  i = 0
+  while i < (vec_len args)
+    ub_argb actual (vec_get args i)
+    i += 1
+  end
+  return ub_exec r label (ub_text "/bin/sh" 7) actual -2
+end
+
+io ubp_test_args (root:bytes, path:bytes)
+  args:vec = ub_args
+  ub_arg args "test" 4
+  ub_arg args "--native" 8
+  ub_arg args "--lib-dir" 9
+  ub_argb args (ub_path root (ub_text "lib" 3))
+  ub_argb args path
+  return args
+end
+
+io ubp_strings_json (out:bytes, values:vec)
+  bytes_push_u8 out 91
+  i = 0
+  while i < (vec_len values)
+    if i != 0
+      bytes_push_u8 out 44
+    end
+    ub_json_string out (vec_get values i)
+    i += 1
+  end
+  bytes_push_u8 out 93
+  return 1
+end
+
+io ubp_files_json (out:bytes, files:vec, roots, result:UbPureResult)
+  bytes_push_u8 out 91
+  i = 0
+  while i < (vec_len files)
+    f:UbPureFile = vec_get files i
+    if i != 0
+      bytes_push_u8 out 44
+    end
+    bytes_push out "{\"path\":"
+    ub_json_string out f.path
+    bytes_push out ",\"sha256\":"
+    ub_json_string out f.sha256
+    bytes_push out ",\"requested\":"
+    ub_number out (i < roots)
+    bytes_push out ",\"declared_tests\":["
+    j = 0
+    executed = 0
+    while j < (vec_len f.tests)
+      if j != 0
+        bytes_push_u8 out 44
+      end
+      name:bytes = vec_get f.tests j
+      ub_json_string out name
+      executed += ubp_has result.observed_names name
+      j += 1
+    end
+    bytes_push out "],\"observed_tests\":"
+    ub_number out executed
+    bytes_push_u8 out 125
+    i += 1
+  end
+  bytes_push_u8 out 93
+  return 1
+end
+
+io ubp_examples (root:bytes, suites:vec, e:UbError)
+  examples:bytes = ub_path root (ub_text "examples" 8)
+  if (ub_absolute examples e) == 0
+    return 0
+  end
+  names:bytes = dir_list (bytes_ptr examples) (bytes_len examples)
+  if names == 0
+    return ub_fail e 4906 0
+  end
+  for_lines p n in (bytes_ptr names) (bytes_len names)
+    if n <= 0 || (ptr_read_u8 p 0) == 46
+      continue
+    end
+    app:bytes = ub_path examples (ub_text p n)
+    if (path_stat (bytes_ptr app) (bytes_len app)) == -3
+      return ub_fail e 4906 0
+    end
+    suite:bytes = ub_path app (ub_text "tests/suite.ultra" 17)
+    st = path_stat (bytes_ptr suite) (bytes_len suite)
+    if st >= 0
+      if (ub_absolute suite e) == 0
+        return 0
+      end
+      vec_push suites suite
+    elif st == -3
+      return ub_fail e 4906 st
+    end
+  end
+  return ubp_sort suites
+end
+
+io ubp_negative (r:UbRun, compiler:bytes, root:bytes, path:bytes, command:bytes, marker:bytes, records:bytes, extra)
+  args:vec = ubp_test_args root path
+  vec_set args 0 command
+  if extra == 1
+    ub_argb args path
+  end
+  output:bytes = ubp_exec r compiler root command args
+  if (ubv_ok r) == 0
+    return 0
+  end
+  ok = r.last_code == 1 && (ub_contains output marker) == 1
+  if (bytes_len records) != 0
+    bytes_push_u8 records 44
+  end
+  bytes_push records "{\"path\":"
+  ub_json_string records path
+  bytes_push records ",\"command\":"
+  ub_json_string records command
+  bytes_push records ",\"extra_path\":"
+  ub_number records extra
+  bytes_push records ",\"exit_code\":"
+  ub_number records r.last_code
+  bytes_push records ",\"marker_matched\":"
+  ub_number records (ub_contains output marker)
+  bytes_push records ",\"accepted\":"
+  ub_number records ok
+  bytes_push_u8 records 125
+  if ok == 1
+    ub_gate r path
+  end
+  return ok
+end
+
+io ub_run_pure_tests (r:UbRun, compiler:bytes, source_root:bytes)
+  if (ubv_ok r) == 0
+    return 0
+  end
+  if (bytes_len r.policy) != 0
+    return ub_fail r.err 4907 0
+  end
+  if (ub_absolute compiler r.err) == 0 || (ub_absolute source_root r.err) == 0 || (ub_absolute r.out r.err) == 0
+    return 0
+  end
+  if (path_stat (bytes_ptr r.out) (bytes_len r.out)) != -2
+    return ub_fail r.err 4907 0
+  end
+  if (ub_prefix r.out (ub_path source_root (bytes_new 0))) == 1 || (ub_eq r.out source_root) == 1
+    return ub_fail r.err 4907 0
+  end
+  if (path_stat (bytes_ptr compiler) (bytes_len compiler)) <= 0
+    return ub_fail r.err 4907 0
+  end
+  if (path_stat (bytes_ptr source_root) (bytes_len source_root)) != -2
+    return ub_fail r.err 4907 0
+  end
+  bins:bytes = ub_path r.out (ub_text "bins" 4)
+  if (ub_mkdir bins r.err) == 0
+    return 0
+  end
+  targets:vec = ub_args
+  vec_push targets (ub_path source_root (ub_text "lib" 3))
+  vec_push targets (ub_path source_root (ub_text "tests" 5))
+  suites:vec = vec_new 32
+  if (ubp_examples source_root suites r.err) == 0
+    return 0
+  end
+  if (vec_len suites) == 0
+    return ub_fail r.err 4906 0
+  end
+  i = 0
+  while i < (vec_len suites)
+    vec_push targets (vec_get suites i)
+    i += 1
+  end
+  runs = bytes_new 65536
+  failed = 0
+  total_passed = 0
+  total_expected = 0
+  total_root_files = 0
+  total_imported_tests = 0
+  library_tests = 0
+  root_tests = 0
+  example_tests = 0
+  total_observed_fail = 0
+  total_canonical = 0
+  total_test_files = 0
+  library_test_files = 0
+  root_test_files = 0
+  example_test_files = 0
+  i = 0
+  while i < (vec_len targets)
+    target:bytes = vec_get targets i
+    paths:vec = vec_new 128
+    if (ubp_walk target paths r.err 0) == 0
+      return 0
+    end
+    ubp_sort paths
+    roots = vec_len paths
+    if roots == 0
+      return ub_fail r.err 4902 i
+    end
+    files:vec = ubp_graph source_root paths r.err
+    if files == 0
+      return 0
+    end
+    expected = 0
+    imported = 0
+    canonical = 0
+    test_files = 0
+    j = 0
+    while j < (vec_len files)
+      f:UbPureFile = vec_get files j
+      expected += vec_len f.tests
+      if j >= roots
+        imported += vec_len f.tests
+      else
+        canonical += vec_len f.tests
+        if (vec_len f.tests) > 0
+          test_files += 1
+        end
+      end
+      j += 1
+    end
+    output:bytes = ubp_exec r compiler source_root target (ubp_test_args source_root target)
+    if (ubv_ok r) == 0
+      return 0
+    end
+    result:UbPureResult = ubp_result output files
+    ok = r.last_code == 0 && result.valid == 1 && canonical > 0
+    if ok == 1
+      ub_gate r target
+    else
+      failed += 1
+    end
+    if i != 0
+      bytes_push_u8 runs 44
+    end
+    bytes_push runs "{\"target\":"
+    ub_json_string runs target
+    bytes_push runs ",\"exit_code\":"
+    ub_number runs r.last_code
+    bytes_push runs ",\"root_files\":"
+    ub_number runs roots
+    bytes_push runs ",\"canonical_tests\":"
+    ub_number runs canonical
+    bytes_push runs ",\"root_test_files\":"
+    ub_number runs test_files
+    bytes_push runs ",\"expected_tests\":"
+    ub_number runs expected
+    bytes_push runs ",\"imported_tests\":"
+    ub_number runs imported
+    bytes_push runs ",\"summary_passed\":"
+    ub_number runs result.passed
+    bytes_push runs ",\"summary_total\":"
+    ub_number runs result.total
+    bytes_push runs ",\"observed_pass\":"
+    ub_number runs result.observed_pass
+    bytes_push runs ",\"observed_fail\":"
+    ub_number runs result.observed_fail
+    bytes_push runs ",\"accepted\":"
+    ub_number runs ok
+    bytes_push runs ",\"call\":"
+    ub_number runs r.call_count
+    bytes_push runs ",\"observed_pass_names\":"
+    ubp_strings_json runs result.passed_names
+    bytes_push runs ",\"observed_fail_names\":"
+    ubp_strings_json runs result.failed_names
+    bytes_push runs ",\"files\":"
+    ubp_files_json runs files roots result
+    bytes_push_u8 runs 125
+    total_root_files += roots
+    total_expected += expected
+    total_passed += result.observed_pass
+    total_observed_fail += result.observed_fail
+    total_imported_tests += imported
+    total_canonical += canonical
+    total_test_files += test_files
+    if i == 0
+      library_tests = canonical
+      library_test_files = test_files
+    elif i == 1
+      root_tests = canonical
+      root_test_files = test_files
+    else
+      example_tests += canonical
+      example_test_files += test_files
+    end
+    i += 1
+  end
+  # Controlled failures establish nonzero status AND diagnostic provenance.
+  badtest:bytes = ub_path r.out (ub_text "intentional-failure.ultra" 25)
+  model:bytes = ub_path r.out (ub_text "counterexample.ultra" 20)
+  if (ub_write badtest (ubv_test_source) r.err) == 0 || (ub_write model (ubv_model_source) r.err) == 0
+    return 0
+  end
+  negatives = bytes_new 1024
+  if (ubp_negative r compiler source_root badtest (ub_text "test" 4) (ub_text "assert_eq failed" 16) negatives 0) == 0
+    failed += 1
+  end
+  if (ubp_negative r compiler source_root model (ub_text "check" 5) (ub_text "FAIL invariant:" 15) negatives 0) == 0
+    failed += 1
+  end
+  missing:bytes = ub_path r.out (ub_text "missing.ultra" 13)
+  if (ubp_negative r compiler source_root missing (ub_text "test" 4) (ub_text "cannot read file:" 17) negatives 0) == 0
+    failed += 1
+  end
+  if (ubp_negative r compiler source_root badtest (ub_text "test" 4) (ub_text "unexpected argument '" 21) negatives 1) == 0
+    failed += 1
+  end
+  report = bytes_new 65536
+  bytes_push report "{\"schema_version\":1,\"compiler\":"
+  ub_json_string report compiler
+  bytes_push report ",\"source_root\":"
+  ub_json_string report source_root
+  bytes_push report ",\"totals\":{\"invocations\":"
+  ub_number report (vec_len targets)
+  bytes_push report ",\"root_files\":"
+  ub_number report total_root_files
+  bytes_push report ",\"canonical_tests\":"
+  ub_number report total_canonical
+  bytes_push report ",\"test_files\":"
+  ub_number report total_test_files
+  bytes_push report ",\"library_test_files\":"
+  ub_number report library_test_files
+  bytes_push report ",\"root_test_files\":"
+  ub_number report root_test_files
+  bytes_push report ",\"example_test_files\":"
+  ub_number report example_test_files
+  bytes_push report ",\"expected_tests\":"
+  ub_number report total_expected
+  bytes_push report ",\"imported_tests\":"
+  ub_number report total_imported_tests
+  bytes_push report ",\"library_tests\":"
+  ub_number report library_tests
+  bytes_push report ",\"root_tests\":"
+  ub_number report root_tests
+  bytes_push report ",\"example_tests\":"
+  ub_number report example_tests
+  bytes_push report ",\"example_suites\":"
+  ub_number report (vec_len suites)
+  bytes_push report ",\"observed_fail\":"
+  ub_number report total_observed_fail
+  bytes_push report ",\"observed_pass\":"
+  ub_number report total_passed
+  bytes_push report ",\"failed_gates\":"
+  ub_number report failed
+  bytes_push report "},\"runs\":["
+  ub_append report runs
+  bytes_push report "],\"negative_checks\":["
+  ub_append report negatives
+  bytes_push report "]}\n"
+  if (ub_write (ub_path r.out (ub_text "pure-test-inventory.json" 24)) report r.err) == 0
+    return 0
+  end
+  if failed != 0
+    return ub_fail r.err 4908 failed
+  end
+  return ub_gate r (ub_text "pure-tests" 10)
+end

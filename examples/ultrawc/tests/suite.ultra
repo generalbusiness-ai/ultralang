@@ -4,10 +4,140 @@
 
 use ../../../tests/cli_harness
 
-io _wc_diff (bin:bytes, wd:bytes, args:bytes, inp:bytes) -> i64
+io _wc_columns (args:bytes) -> i64
+  p = bytes_ptr args
+  n = bytes_len args
+  if n == 0; return 3; end
+  if (ptr_read_u8 p 0) != '-'; return 3; end
+  columns = 0
+  i = 1
+  while i < n && (ptr_read_u8 p i) != ' '
+    c = ptr_read_u8 p i
+    if c != 'l' && c != 'w' && c != 'c' && c != 'm' && c != 'L'; return 0; end
+    columns += 1
+    i += 1
+  end
+  return columns
+end
+
+# Parse only independent GNU numeric fields; render them into the declared BSD
+# width-8 layout. Preserve every label byte, line, and count. Never normalize
+# candidate output or use a pipeline that could mask the oracle's exit status.
+io _wc_bsd_oracle (raw:bytes, columns) -> bytes
+  if columns <= 0; return 0; end
+  out = bytes_new 512
+  size = bytes_len raw
+  start = 0
+  while start < size
+    stop = start
+    while stop < size && (bytes_get raw stop) != 10; stop += 1; end
+    if stop == size; return 0; end
+    pos = start
+    for field in 0..columns
+      while pos < stop && ((bytes_get raw pos) == 32 || (bytes_get raw pos) == 9); pos += 1; end
+      digit = pos
+      while pos < stop && (bytes_get raw pos) >= 48 && (bytes_get raw pos) <= 57; pos += 1; end
+      digits = pos - digit
+      if digits == 0; return 0; end
+      padding = 8 - digits
+      if padding < 1; padding = 1; end
+      bytes_push out "        " padding
+      bytes_push out ((bytes_ptr raw) + digit) digits
+    end
+    if pos < stop
+      if (bytes_get raw pos) != 32; return 0; end
+      # One separator belongs to wc; any additional spaces belong to filename.
+      bytes_push out ((bytes_ptr raw) + pos) (stop - pos)
+    end
+    bytes_push_u8 out 10
+    start = stop + 1
+  end
+  return out
+end
+
+io _wc_compare (rcmd:bytes, ccmd:bytes, columns) -> i64
   ref = bytes_new 16
   bytes_push ref "/usr/bin/wc"
-  return th_diff_tool_stdin ref bin wd args inp
+  dialect = th_tool_is_gnu ref
+  if dialect < 0; return 0; end
+  reference = bytes_new 512
+  candidate = bytes_new 512
+  rrc = th_run_sh rcmd reference
+  crc = th_run_sh ccmd candidate
+  if rrc != 0 || crc != 0
+    return 0
+  end
+  if dialect == 1
+    reference = _wc_bsd_oracle reference columns
+    if reference == 0; return 0; end
+  end
+  return th_expect_eq candidate (bytes_ptr reference) (bytes_len reference) "wc_bsd_layout" 13
+end
+
+io _wc_diff (bin:bytes, wd:bytes, args:bytes, inp:bytes) -> i64
+  input = bytes_new 160
+  bytes_push input (bytes_ptr wd) (bytes_len wd)
+  bytes_push input "/stdin.dat"
+  if (file_write (bytes_ptr input) (bytes_len input) (bytes_ptr inp) (bytes_len inp)) != 0; return 0; end
+  rcmd = bytes_new 256
+  ccmd = bytes_new 256
+  bytes_push rcmd "LC_ALL=C /usr/bin/wc "
+  bytes_push rcmd (bytes_ptr args) (bytes_len args)
+  bytes_push ccmd "LC_ALL=C "
+  th_sh_quote ccmd (bytes_ptr bin) (bytes_len bin)
+  bytes_push_u8 ccmd ' '
+  bytes_push ccmd (bytes_ptr args) (bytes_len args)
+  bytes_push rcmd " < "
+  th_sh_quote rcmd (bytes_ptr input) (bytes_len input)
+  bytes_push ccmd " < "
+  th_sh_quote ccmd (bytes_ptr input) (bytes_len input)
+  bytes_push rcmd " 2>/dev/null"
+  bytes_push ccmd " 2>/dev/null"
+  # BSD -L counts input characters, not GNU display columns (tab stops). The
+  # original tab-bearing fixture must exercise both commands with their own
+  # independent exact goldens, not silently normalize the candidate's contract.
+  tool = bytes_new 16
+  bytes_push tool "/usr/bin/wc"
+  is_L = str_eq (bytes_ptr args) (bytes_len args) "-L"
+  is_lcL = str_eq (bytes_ptr args) (bytes_len args) "-lcL"
+  if (is_L != 0 || is_lcL != 0) && (th_tool_is_gnu tool) == 1
+    if (th_bytes_eq_str inp "hello world\nfoo\tbar  baz\n\nlast" 30) == 0; return 0; end
+    bsd_golden = bytes_new 64
+    gnu_golden = bytes_new 64
+    if is_L != 0
+      bytes_push bsd_golden "      12\n"
+      bytes_push gnu_golden "      16\n"
+    else
+      bytes_push bsd_golden "       3      30      12\n"
+      bytes_push gnu_golden "       3      30      16\n"
+    end
+    reference = bytes_new 64
+    candidate = bytes_new 64
+    if (th_run_sh rcmd reference) != 0 || (th_run_sh ccmd candidate) != 0; return 0; end
+    reference = _wc_bsd_oracle reference (_wc_columns args)
+    if reference == 0; return 0; end
+    if (th_expect_eq reference (bytes_ptr gnu_golden) (bytes_len gnu_golden) "wc_gnu_tab_columns" 18) == 0; return 0; end
+    return th_expect_eq candidate (bytes_ptr bsd_golden) (bytes_len bsd_golden) "wc_bsd_tab_length" 17
+  end
+  return _wc_compare rcmd ccmd (_wc_columns args)
+end
+
+io _wc_diff_files (bin:bytes, wd:bytes, args:bytes) -> i64
+  rcmd = bytes_new 256
+  ccmd = bytes_new 256
+  bytes_push rcmd "cd "
+  th_sh_quote rcmd (bytes_ptr wd) (bytes_len wd)
+  bytes_push rcmd " && LC_ALL=C /usr/bin/wc "
+  bytes_push rcmd (bytes_ptr args) (bytes_len args)
+  bytes_push rcmd " </dev/null 2>/dev/null"
+  bytes_push ccmd "cd "
+  th_sh_quote ccmd (bytes_ptr wd) (bytes_len wd)
+  bytes_push ccmd " && LC_ALL=C "
+  th_sh_quote ccmd (bytes_ptr bin) (bytes_len bin)
+  bytes_push_u8 ccmd ' '
+  bytes_push ccmd (bytes_ptr args) (bytes_len args)
+  bytes_push ccmd " </dev/null 2>/dev/null"
+  return _wc_compare rcmd ccmd (_wc_columns args)
 end
 
 test ultrawc_flags_stdin_and_edge_cases
@@ -22,6 +152,9 @@ test ultrawc_flags_stdin_and_edge_cases
   # Empty, single line, no trailing newline, whitespace-only, multi-line
   bytes_clear a; bytes_clear inb
   assert_eq (_wc_diff bin wd a inb) 1
+  golden = bytes_new 128
+  bytes_push golden "       0       0       0\n"
+  assert_eq (th_run_expect bin wd a inb 0 golden) 1
   bytes_clear inb; bytes_push inb "hello world\nfoo\tbar  baz\n\nlast"
   assert_eq (_wc_diff bin wd a inb) 1
   bytes_clear a; bytes_push a "-l"
@@ -46,9 +179,13 @@ test ultrawc_flags_stdin_and_edge_cases
   bytes_push inb "def\n"
   bytes_clear a
   assert_eq (_wc_diff bin wd a inb) 1
+  bytes_clear golden
+  bytes_push golden "       1       1       8\n"
+  assert_eq (th_run_expect bin wd a inb 0 golden) 1
 
   # UTF-8 multibyte character count (-m vs -c) under UTF-8 locale
-  th_write_rel wd "utf8.txt" 8 "caf\xc3\xa9 \xe2\x98\x83 \xf0\x9f\x98\x80\n" 15
+  # Literal UTF-8: self-hosted strings do not decode C-style \\xNN escapes.
+  assert_eq (th_write_rel wd "utf8.txt" 8 "café ☃ 😀\n" 15) 0
   rcmd = bytes_new 256
   ccmd = bytes_new 256
   bytes_push rcmd "cd "
@@ -59,7 +196,10 @@ test ultrawc_flags_stdin_and_edge_cases
   bytes_push ccmd " && LC_ALL=en_US.UTF-8 "
   th_sh_quote ccmd (bytes_ptr bin) (bytes_len bin)
   bytes_push ccmd " -m utf8.txt"
-  assert_eq (th_diff_cmd_b rcmd ccmd (-1)) 1
+  assert_eq (_wc_compare rcmd ccmd 1) 1
+  utf8_out = bytes_new 64
+  assert_eq (th_run_sh ccmd utf8_out) 0
+  assert_eq (th_expect_eq utf8_out "       9 utf8.txt\n" 18 "wc_utf8_layout" 14) 1
 
   th_rm_rf wd
 end
@@ -78,15 +218,29 @@ test ultrawc_multi_file_totals_and_errors
   bytes_push ref "/usr/bin/wc"
   a = bytes_new 128
   bytes_push a "a.txt b.txt empty.txt"
-  assert_eq (th_diff_tool_args ref bin wd a (-1)) 1
+  assert_eq (_wc_diff_files bin wd a) 1
+  multi_out = bytes_new 256
+  assert_eq (th_run_bin_cwd wd bin (bytes_ptr a) (bytes_len a) multi_out) 0
+  golden = bytes_new 256
+  bytes_push golden "       2       3      14 a.txt\n       1       3      14 b.txt\n       0       0       0 empty.txt\n       3       6      28 total\n"
+  assert_eq (th_expect_eq multi_out (bytes_ptr golden) (bytes_len golden) "wc_multi_layout" 15) 1
   bytes_clear a; bytes_push a "-lw a.txt b.txt"
-  assert_eq (th_diff_tool_args ref bin wd a (-1)) 1
+  assert_eq (_wc_diff_files bin wd a) 1
   bytes_clear a; bytes_push a "-lwcL a.txt b.txt empty.txt"
-  assert_eq (th_diff_tool_args ref bin wd a (-1)) 1
+  assert_eq (_wc_diff_files bin wd a) 1
+
+  # GNU numeric parsing must not trim or otherwise alter filename whitespace.
+  assert_eq (th_write_rel wd " leading name.txt" 17 "x\n" 2) 0
+  bytes_clear a; bytes_push a "-c ' leading name.txt'"
+  assert_eq (_wc_diff_files bin wd a) 1
+  assert_eq (th_run_bin_cwd wd bin (bytes_ptr a) (bytes_len a) multi_out) 0
+  assert_eq (th_expect_eq multi_out "       2  leading name.txt\n" 27 "wc_filename_layout" 18) 1
 
   # Missing file returns non-zero exit code
   out = bytes_new 64
   assert_ne (th_run_bin_cwd wd bin "/no_such_wc_file_xyz" 20 out) 0
+  assert_eq (th_run_bin_cwd wd bin "/no_such_wc_file_xyz" 20 out) 1
+  assert_eq (th_run_bin_cwd wd ref "/no_such_wc_file_xyz" 20 out) 1
 
   th_rm_rf wd
 end

@@ -1,0 +1,118 @@
+name: Pure Ultra bootstrap candidate
+
+# Candidate only: no automatic cutover, tags, release publication, or toolchain setup.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 'Exact 40-character HEAD SHA of the branch selected for dispatch'
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      candidate_sha:
+        description: 'Exact caller HEAD SHA (must equal github.sha)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native-candidate:
+    name: Pure Ultra candidate (${{ matrix.host }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            host: macos-arm64
+            uname: Darwin arm64
+          - runner: ubuntu-latest
+            host: linux-x86_64
+            uname: Linux x86_64
+          - runner: ubuntu-24.04-arm
+            host: linux-arm64
+            uname: Linux aarch64
+    steps:
+      - name: Require exact selected branch revision and native architecture
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          DISPATCH_SHA: ${{ github.sha }}
+          DISPATCH_REF: ${{ github.ref }}
+          EXPECTED_UNAME: ${{ matrix.uname }}
+        run: |
+          set -euo pipefail
+          [[ "$DISPATCH_REF" == refs/heads/* ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE_SHA" == "$DISPATCH_SHA" ]]
+          [[ "$(/usr/bin/uname -sm)" == "$EXPECTED_UNAME" ]]
+
+      - name: Checkout exact candidate source (no saved credentials)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+
+      - name: Fetch and authenticate historical S0 (network/setup phase only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/ultraboot-candidate"
+          sh tools/ultraboot/ci/fetch-seed.sh \
+            --source-root "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ultraboot-candidate/seed" \
+            > "$RUNNER_TEMP/ultraboot-candidate/fetch.log" 2>&1
+
+      - name: Build minimal Linux boundary + test-oracle image (setup only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target tests --tag ultraboot-pure-boundary \
+            --file tools/ultraboot/ci/Dockerfile.linux-boundary tools/ultraboot/ci \
+            > "$RUNNER_TEMP/ultraboot-candidate/image-build.log" 2>&1
+
+      - name: Offline macOS proof + Ultra tests (test-only OS oracles / Perl)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/ultraboot/ci/run-candidate.sh \
+            --source-root "$GITHUB_WORKSPACE" \
+            --seed "$RUNNER_TEMP/ultraboot-candidate/seed/S0" \
+            --out "$RUNNER_TEMP/ultraboot-candidate/proof" \
+            > "$RUNNER_TEMP/ultraboot-candidate/candidate.log" 2>&1
+
+      - name: Offline Linux proof + Ultra tests (test-only OS oracles / Perl)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/ultraboot-candidate/work"
+          docker run --rm --pull never --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+            --security-opt apparmor=unconfined \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/source,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/ultraboot-candidate/seed,target=/seed,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/ultraboot-candidate/work,target=/work" \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+            --entrypoint /bin/sh ultraboot-pure-boundary \
+            /source/tools/ultraboot/ci/run-candidate.sh \
+            --source-root /source --seed /seed/S0 --out /work/proof \
+            > "$RUNNER_TEMP/ultraboot-candidate/candidate.log" 2>&1
+
+      - name: Preserve all candidate evidence, including failures (not a release)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pure-ultra-candidate-${{ matrix.host }}-${{ github.sha }}
+          retention-days: 14
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: ${{ runner.temp }}/ultraboot-candidate/

@@ -44,6 +44,7 @@ cd "$CONTROL"
 # been verified by the operator before it builds any verifier. The Ultra driver
 # independently verifies bootstrap/seed.json and the exact seed bytes before S1.
 printf '(version 1)\n(allow default)\n(deny network*)\n(deny process-exec)\n(allow process-exec (literal "%s") (literal "/bin/sh") (literal "/bin/bash") (literal "/usr/bin/sandbox-exec") (subpath "%s"))\n' "$SEED" "$CONTROL" > "$CONTROL/driver-bootstrap.sb"
+printf '(deny file-write* (subpath "%s"))\n' "$ROOT" >> "$CONTROL/driver-bootstrap.sb"
 if /usr/bin/env -i PATH='' /usr/bin/sandbox-exec -f "$CONTROL/driver-bootstrap.sb" "$SEED" build --native "$ROOT/tools/ultraboot/main.ultra" --lib-dir "$ROOT/lib" -o "$CONTROL/ultraboot" > "$CONTROL/driver-bootstrap.log" 2>&1; then :; else
   STATUS=$?
   printf 'ultraboot driver build failed (%s): %s/driver-bootstrap.log\n' "$STATUS" "$CONTROL" >&2

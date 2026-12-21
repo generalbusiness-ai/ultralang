@@ -132,18 +132,84 @@ io uf_parse_stat_line (lp, ll, e:EntryCtx) -> i64
   e.meta_loaded = 1
   1
 
+# Detect the installed metadata utility once, only if metadata is needed. This
+# selects a command dialect, not find semantics; traversal remains BSD/POSIX.
+io uf_stat_backend (cfg:FindCfg) -> i64
+  if cfg.stat_backend == 0
+    version = bytes_new 256
+    rc = proc_exec "/usr/bin/stat --version 2>/dev/null" version
+    cfg.stat_backend = 1
+    if rc == 0 && (bytes_len version) >= 20
+      if (mem_eq (bytes_ptr version) "stat (GNU coreutils)" 20) != 0
+        cfg.stat_backend = 2
+      end
+    end
+  end
+  return cfg.stat_backend
+
+# GNU %Y supplies exact floor epoch seconds; %y independently supplies all nine
+# fractional digits. Never substitute integer seconds or parse a floating point
+# timestamp: -newer must distinguish files inside the same second, pre-epoch too.
+io uf_parse_gnu_stat_line (lp, ll, e:EntryCtx) -> i64
+  pos = 0
+  spaces = 0
+  while pos < ll && spaces < 5
+    if (ptr_read_u8 lp pos) == ' '; spaces += 1; end
+    pos += 1
+  end
+  if spaces != 5; return 0; end
+  while pos < ll && (ptr_read_u8 lp pos) != ' '; pos += 1; end
+  sec_end = pos
+  while pos < ll && (ptr_read_u8 lp pos) != '.'; pos += 1; end
+  # %y is YYYY-MM-DD HH:MM:SS.nnnnnnnnn +zzzz under LC_ALL=C.
+  frac = pos + 1
+  if frac + 9 >= ll; return 0; end
+  if (ptr_read_u8 lp (frac + 9)) != ' '; return 0; end
+  for k 0 9
+    c = ptr_read_u8 lp (frac + k)
+    if c < '0' || c > '9'; return 0; end
+  end
+  normalized = bytes_new (sec_end + 10)
+  bytes_push normalized lp sec_end
+  bytes_push_u8 normalized '.'
+  bytes_push normalized (lp + frac) 9
+  return uf_parse_stat_line (bytes_ptr normalized) (bytes_len normalized) e
+
+io uf_stat_parse (cfg:FindCfg, lp, ll, e:EntryCtx) -> i64
+  if cfg.stat_backend == 2
+    return uf_parse_gnu_stat_line lp ll e
+  end
+  return uf_parse_stat_line lp ll e
+
+io uf_stat_command (cfg:FindCfg, cmd:bytes, follow)
+  bytes_clear cmd
+  need_dev = cfg.same_fs != 0 || cfg.symlink_mode == 2
+  if (uf_stat_backend cfg) == 2
+    bytes_push cmd "LC_ALL=C TZ=UTC /usr/bin/stat "
+    if follow != 0; bytes_push cmd "-L "; end
+    if need_dev != 0
+      bytes_push cmd "--printf='%d %i %A %a %s %Y %y\\n' --"
+    else
+      bytes_push cmd "--printf='0 %i %A %a %s %Y %y\\n' --"
+    end
+  else
+    bytes_push cmd "/usr/bin/stat "
+    if follow != 0; bytes_push cmd "-L "; end
+    if need_dev != 0
+      bytes_push cmd "-f '%d %i %Sp %Op %z %Fm' --"
+    else
+      bytes_push cmd "-f '0 %i %Sp %Op %z %Fm' --"
+    end
+  end
+  return 1
+
 # Stat one path via `/usr/bin/stat`. If follow != 0, tries `-L` first and falls back to lstat on broken symlink.
 io uf_stat_one (cfg:FindCfg, p, n, follow, e:EntryCtx) -> i64
   cmd = cfg.tmp_cmd
   out = bytes_new 128
-  need_dev = cfg.same_fs != 0 || cfg.symlink_mode == 2
   if follow != 0
-    bytes_clear cmd
-    if need_dev != 0
-      bytes_push cmd "/usr/bin/stat -L -f '%d %i %Sp %Op %z %Fm' -- "
-    else
-      bytes_push cmd "/usr/bin/stat -L -f '0 %i %Sp %Op %z %Fm' -- "
-    end
+    uf_stat_command cfg cmd 1
+    bytes_push_u8 cmd ' '
     uf_push_shell_quoted cmd p n
     bytes_push cmd " 2>/dev/null"
     bytes_clear out
@@ -151,19 +217,15 @@ io uf_stat_one (cfg:FindCfg, p, n, follow, e:EntryCtx) -> i64
     if rc == 0 && (bytes_len out) > 0
       for_lines lp ll in out
         if ll > 0
-          if (uf_parse_stat_line lp ll e) != 0
+          if (uf_stat_parse cfg lp ll e) != 0
             return 1
           end
         end
       end
     end
   end
-  bytes_clear cmd
-  if need_dev != 0
-    bytes_push cmd "/usr/bin/stat -f '%d %i %Sp %Op %z %Fm' -- "
-  else
-    bytes_push cmd "/usr/bin/stat -f '0 %i %Sp %Op %z %Fm' -- "
-  end
+  uf_stat_command cfg cmd 0
+  bytes_push_u8 cmd ' '
   uf_push_shell_quoted cmd p n
   bytes_push cmd " 2>/dev/null"
   bytes_clear out
@@ -171,7 +233,7 @@ io uf_stat_one (cfg:FindCfg, p, n, follow, e:EntryCtx) -> i64
   if rc2 == 0 && (bytes_len out) > 0
     for_lines lp ll in out
       if ll > 0
-        if (uf_parse_stat_line lp ll e) != 0
+        if (uf_stat_parse cfg lp ll e) != 0
           return 1
         end
       end
@@ -191,21 +253,7 @@ io uf_ensure_meta (cfg:FindCfg, e:EntryCtx) -> i64
 io uf_stat_batch (cfg:FindCfg, dp, dl, has_slash, ent_p:vec, ent_l:vec, start_idx, count, follow, out_dev:vec, out_ino:vec, out_kind:vec, out_mode:vec, out_size:vec, out_msec:vec, out_mnsec:vec) -> i64
   if count <= 0; return 1; end
   cmd = cfg.tmp_cmd
-  bytes_clear cmd
-  need_dev = cfg.same_fs != 0 || cfg.symlink_mode == 2
-  if follow != 0
-    if need_dev != 0
-      bytes_push cmd "/usr/bin/stat -L -f '%d %i %Sp %Op %z %Fm' --"
-    else
-      bytes_push cmd "/usr/bin/stat -L -f '0 %i %Sp %Op %z %Fm' --"
-    end
-  else
-    if need_dev != 0
-      bytes_push cmd "/usr/bin/stat -f '%d %i %Sp %Op %z %Fm' --"
-    else
-      bytes_push cmd "/usr/bin/stat -f '0 %i %Sp %Op %z %Fm' --"
-    end
-  end
+  uf_stat_command cfg cmd follow
   child = bytes_new (dl + 64)
   for k 0 count
     idx = start_idx + k
@@ -230,7 +278,7 @@ io uf_stat_batch (cfg:FindCfg, dp, dl, has_slash, ent_p:vec, ent_l:vec, start_id
   parsed = 0
   for_lines lp ll in out
     if ll <= 0; continue; end
-    if (uf_parse_stat_line lp ll tmp_e) == 0
+    if (uf_stat_parse cfg lp ll tmp_e) == 0
       return 0
     end
     vec_push out_dev tmp_e.dev
