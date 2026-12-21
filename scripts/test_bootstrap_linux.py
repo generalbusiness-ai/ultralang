@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Executable Linux boundary contracts and an isolated pinned-seed smoke slice.
+"""Executable Linux boundary contracts and isolated pinned-seed/bootstrap proofs.
 
-No stage/package/seed implementation lives here: the existing core supplies seed
-validation and fixture gates. Full current-source bootstrap awaits its portable hook.
+No stage/package/seed implementation lives here: the shared portable core supplies
+seed validation, fixture gates, and the full current-source bootstrap pipeline.
 """
 from __future__ import annotations
 
