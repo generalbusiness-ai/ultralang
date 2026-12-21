@@ -26,17 +26,23 @@ this draft does not bypass that platform constraint or authorize integration.
 
 | Workflow label | Required `uname -sm` | Seed manifest target |
 | --- | --- | --- |
-| `macos-15` | `Darwin arm64` | `macos-arm64` |
+| `macos-latest` | `Darwin arm64` | `macos-arm64` |
 | `ubuntu-latest` | `Linux x86_64` | `linux-x86_64` |
 | `ubuntu-24.04-arm` | `Linux aarch64` | `linux-arm64` |
 
-GitHub's [runner reference][runners] and [runner-images table][images], checked
-2026-12-21, list `macos-15` as standard ARM64 and `macos-15-intel` as Intel.
-Their current tables no longer list `macos-14`; **`macos-14` is not assumed ARM64**.
+The macOS label matches the existing Bootstrap Candidate workflow, with an
+additional explicit `uname -m == arm64` guard. `macos-15` ARM64 / Darwin24
+crashed in dyld before the pinned S0 entrypoint; the approved newer-host decision
+and preserved crash evidence are documented in
+[RFD0022](../../../docs/rfds/RFD0022-linux-ultraboot-and-pure-ci.md#macos-seed-compatibility-decision).
+The seed is unchanged, and macOS15 compatibility is not claimed.
+
 Every job fails on a mismatched actual architecture. There is no Rosetta/QEMU or
 x86-as-ARM fallback. Availability/entitlements and kernel sandbox support still
-need a real run on each selected image. `ubuntu-latest` is moving, not an image
-reproducibility pin; retain the Actions job's runner-image metadata with evidence.
+need a real run on each selected image. `macos-latest` and `ubuntu-latest` are
+moving labels, not image reproducibility pins; retain each Actions job's
+runner-image metadata with evidence. See GitHub's [runner reference][runners]
+and [runner-images table][images].
 
 Checkout v4.2.2 and upload-artifact v4.6.2 are pinned to the exact SHAs resolved
 from their official Git tag refs. GitHub's runner and JavaScript action machinery

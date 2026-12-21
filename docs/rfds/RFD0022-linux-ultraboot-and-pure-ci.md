@@ -155,10 +155,12 @@ compiler, all ten targets, and all ten seed pull/rebuild roundtrips.
 ## Pure test and cross-tool contracts
 
 `pure-tests --compiler ABS --source-root ROOT --out NEWDIR` inventories canonical
-test declarations and executes the real S3 test interface: one library root,
-one project-tests root, and each discovered example suite separately. Current
-source contains368 library +19 project +39 example cases =426, across19 example
-suites. These numbers are **measured**, not hardcoded executed success. Inventory
+test declarations and executes the real S3 test interface: `lib/`, `tests/lang`,
+`tests/compiler`, and each discovered example suite separately. The integrated
+positive corpus contains377 library +11 language +8 compiler +39 example cases
+=435 across22 invocations and19 example suites. The intentionally-invalid
+`tests/fixtures/` and `tests/native_cli/fixtures/` trees are not positive roots.
+These numbers are **measured**, not hardcoded caps or executed success. Inventory
 and raw logs distinguish declared cases, imported cases, observed PASS/FAIL,
 and summary counts. Deliberate rejection controls require status1 and their
 semantic marker; extra CLI paths cannot be silently ignored.
@@ -202,10 +204,32 @@ Both workflows are manual/reusable candidates, read-only repository permissions,
 exact selected-branch SHA checkout, immutable action refs, and artifact uploads
 on failure. They do not push tags, publish releases, or replace stable CI.
 
-Use verified runner labels `macos-15`, `ubuntu-latest`, `ubuntu-24.04-arm`, with
-mandatory actual-architecture assertions. Do not call `macos-14` ARM64 based on
-its version number. Hosted VMs contain toolchains; the claim is confinement and
-no installation/invocation, not global file absence.
+Use runner labels `macos-latest`, `ubuntu-latest`, `ubuntu-24.04-arm`, with
+mandatory actual-architecture assertions. The macOS job additionally requires
+`uname -m == arm64`; a moving runner label is not an architecture attestation.
+Hosted VMs contain toolchains; the claim is confinement and no
+installation/invocation, not global file absence.
+
+### macOS seed compatibility decision
+
+The first live `macos-15` ARM64 proof on macOS15.8.3 / Darwin24.6.0 failed
+**before the authenticated v0.83.0 S0 entrypoint**. Its native `.ips` report in
+[run50741457238](https://github.com/leostera/ultralang/actions/runs/50741457238)
+locates `EXC_BAD_ACCESS` at address0x48 in
+`dyld3::MachOAnalyzer::forEachRebase_Relocations`; no compiler frame ran. This
+is a seed/host loader incompatibility, not a passing bootstrap or a test failure
+to ignore. The same pinned bytes execute successfully on Darwin25 locally and
+in the existing `macos-latest` Bootstrap Candidate
+[run50741460966](https://github.com/leostera/ultralang/actions/runs/50741460966).
+
+The approved candidate therefore follows that existing workflow's
+`macos-latest` ARM64 host contract. The release candidate inherits the same
+matrix through its local reusable-workflow call. The v0.83.0 seed pin and bytes
+remain unchanged: no binary/header patch, alternate compiler, loader fallback,
+or unsandboxed execution is permitted. macOS15 compatibility is **not** claimed.
+The failed run and crash report remain evidence; temporary crash-only workflow
+collection is removed after diagnosis. Any future seed refresh or expansion of
+supported macOS versions requires separate review and fresh native proof.
 
 Linux setup installs binary OS boundary/reference packages, including test-only
 Perl/Digest::SHA and prebuilt locale data, with a package ledger and no Python,
