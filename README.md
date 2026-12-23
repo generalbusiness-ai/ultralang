@@ -1,139 +1,176 @@
-# UltraLang `v0.83.0`
+# UltraLang
 
-**You don't write UltraLang. Your AI agents do.**
+A self-hosted systems language that brings Smalltalk liveness, Erlang supervision, and TLA+-style model checking to standalone native binaries — compiled with zero external toolchains.
 
-*Smalltalk's living image × Lisp Machine self-modification × Spock's formal verification — engineered from scratch as a native software substrate for AI agents.*
+[Website](https://ultra.leostera.dev) · [Examples](https://ultra.leostera.dev/examples) · [Benchmarks](https://ultra.leostera.dev/benchmark) · [RFDs](docs/rfds/) · [Agent Manual](.agents/AGENTS.md)
 
-UltraLang is **1000% for AI agents, not humans.** You will not find syntax tutorials, grammar tables, or compiler-flag walls in this README — because humans never have to write a line of it. You describe what your system must do, what invariants must never break, and what performance budgets matter. Your AI agents write, formally verify, trace, compile, hot-swap, and ship native software at machine speed.
+---
 
-## Pure-Ultra source toolchain
+## Why UltraLang exists
 
-The primary toolchain is now **native `ultra` + self-hosted `ultrac`**, bootstrapped
-by [`tools/ultraboot/`](tools/ultraboot/) from the unchanged, authenticated
-host-specific v0.83.0 seed. No retired host-language toolchain or wrapper is used.
+Most systems languages ask you to pick one tradition and give up the others. C and Rust give you bare-metal control, but treat running programs as opaque artifacts that must be stopped and replaced from the outside. Erlang gives you supervision trees and fault isolation, but runs on a bytecode VM. TLA+ lets you model-check state transitions before deployment, but the specification lives in a separate language that drifts away from the implementation.
 
-[Primary CI and source-bootstrap instructions](tools/ultraboot/ci/README.md)
-cover **macOS ARM64, Linux ARM64 and Linux x86_64**. Every host verifies fresh
-S0→S1→S2==S3, ten targets, installed-only regeneration, a dynamically discovered
-435-test corpus, and real native CLI routes plus a second 435-test native CLI
-corpus. The count is an observed baseline, not a discovery limit.
+UltraLang is a bet that those ideas belong in one small, coherent substrate. Instead of trying to build a faster Rust or a heavier theorem prover, UltraLang focuses on software that evolves while keeping its invariants intact. State machines, bounds, and transitions are part of the source language; a built-in Cone-of-Influence model checker explores reachable states before an upgrade lands; and every compiled binary carries a BLAKE3-verified copy of its own source so nothing running in production is ever detached from the code that produced it.
 
-After a successful proof, use its actual binaries (not a renamed compiler):
+The compiler itself follows the same discipline. UltraLang is written entirely in UltraLang, with no Rust, C, LLVM, Python, linker, or system libc required to build or cross-compile. One self-hosted binary checks invariants, runs tests, emits standalone executables for ten CPU and WebAssembly targets in roughly 16 milliseconds, and can rebuild itself bit-for-bit (`S2 == S3`).
 
-```sh
-export ULTRA_LIB_PATH="$PWD/lib"
-ULTRA=/absolute/proof/current-s3/native-cli/ultra-S3
-ULTRAC=/absolute/proof/bootstrap/stages/S3
-"$ULTRA" spec
-"$ULTRA" build examples/ultrawc -o /some/new/external/ultrawc
-"$ULTRA" run examples/ultrawc -- -l input.txt
-"$ULTRA" test lib tests/lang tests/compiler
-"$ULTRAC" build --native --target all examples/ultrawc --lib-dir lib -o /some/new/external/prefix
+Humans choose the architecture, the invariants, and the performance budgets; UltraLang is equally at home whether you write it directly or delegate implementation and live iteration to AI coding agents.
+
+---
+
+## A taste of the language
+
+Here is a small, self-contained UltraLang program (`pool.ultra`) defining a bounded connection pool, its safety invariants, a `main` entry point, and an inline native test:
+
+```ultra
+state Pool
+reg active 0..4 0
+reg closed 0..1 0
+
+inv active_bounded reg_bound active <= 4
+inv closed_is_idle expr closed == 0 || active == 0
+
+tx ACQUIRE ()
+  guard closed == 0 && active < 4
+  active = active + 1
+
+tx RELEASE ()
+  guard active > 0
+  active = active - 1
+
+tx CLOSE ()
+  guard closed == 0 && active == 0
+  closed = 1
+
+io main ()
+  ACQUIRE
+  ACQUIRE
+  RELEASE
+  RELEASE
+  CLOSE
+  a = reg_get active
+  println "pool closed cleanly (active={a})"
+
+test acquire_release_and_close
+  ACQUIRE
+  assert_eq (reg_get active) 1
+  RELEASE
+  CLOSE
+  assert_eq (reg_get closed) 1
+end
 ```
 
-`ultra test` uses `ULTRA_LIB_PATH`, not `--lib-dir`. Negative fixture trees are
-not positive test roots. `ultra live` is scalar-register **ULIV checkpoint**
-init/inspect/swap/rollback, not a PID/socket service. Process benchmarks sample
-spawn/execute/wait, not compilation or JIT calls. Unsupported legacy options fail
-closed; see the [agent manual](.agents/AGENTS.md) for honest boundaries.
+Four commands take this file from mathematical check to a self-describing executable:
 
-Release CI builds verified artifacts through the same native matrix. This
-source cutover does not create tags, republish historical releases, change the
-published installer, or invent a `bin/ultra` alias in compiler capsules.
+- `ultra check pool.ultra` runs the built-in model checker, exhaustively exploring all 6 reachable states of `Pool` and reporting `exhaustive:true`. If a transition could close the pool with active leases, checking fails and prints the shortest counterexample trace.
+- `ultra test pool.ultra` compiles and runs the inline `test` block natively in isolation.
+- `ultra build pool.ultra -o /tmp/pool` emits a standalone ~33 KB native binary with no external dynamic library dependencies (`nm -u` empty) and an embedded, BLAKE3-authenticated `UPUL` source capsule.
+- `ultra pull /tmp/pool -o /tmp/recovered.ultra` verifies the embedded capsule (rejecting even a 1-bit modification) and recovers the exact original source.
 
 ---
 
-## Six Superpowers Your Agents Give You
+## What comes in the box
 
-### 1. Living Software That Safely Evolves While Running
-*Smalltalk × Lisp Machine, with guardrails.*
+### Built-in model checking and deterministic simulation
 
-Pure-Ultra `std/live` provides schema compatibility, state-preserving migration,
-**O(1) rollback** across a bounded epoch history, and verified checkpoints. The
-native CLI exposes this through explicit `ultra live` checkpoint commands.
-Checkpoint writes are cooperative single-writer operations, not crash-atomic,
-durable, or CAS storage. Historical running-process demonstrations below used
-the retired live service; the native CLI does not claim that PID/socket API.
+State declarations (`state`, `reg`, `inv`, `tx`) are checked directly by the toolchain's Cone-of-Influence explorer. The checker is explicit about its boundaries: when a model fits inside exhaustive search limits it reports `exhaustive:true`, and when a state space is bounded it says `exhaustive:false` rather than overstating a proof.
 
-Parallel teams of agents have booted blank windows and live-evolved a playable arcade shooter (*Galaga* with synthesized SFX & chiptune), a raycasting FPS (*ULTRA // BELOW*), and an HTTP tool-calling coding harness while the programs stayed running.
+For systems whose behavior spans time, networks, or crashes, `lib/std/dst` and `lib/fiber/dst` provide deterministic simulation testing with seeded virtual clocks, fault-injecting networks, torn-write disk models, single-seed bit-identical replay, and automatic counterexample shrinking.
 
-### 2. Spock Mode: Exhaustive Mathematical Proof Before Execution
-*Stop hoping agent patches didn't break an edge case.*
+### Multithreaded OTP actors
 
-Before an agent deploys or hot-swaps a state machine, UltraLang's built-in **Cone-of-Influence (COI) model checker** explores reachable protocol states and checks your invariants mathematically. If a patch can leak a resource, create a dangling reference, or violate a conservation law, UltraLang blocks it and hands the agent the **exact shortest counterexample trace**.
+Concurrency in UltraLang lives in the pure-Ultra standard library rather than a heavy C runtime. Built on hardware atomics and OS threads ([RFD0018](docs/rfds/RFD0018-threads-and-atomics.md), [RFD0019](docs/rfds/RFD0019-multithreaded-ultra-otp-actors.md)), `lib/actor` provides isolated actors with FIFO mailboxes, typed actor protocols (`Ref<P>` and exhaustive `pmatch`), bidirectional links, monitors, and `Supervisor` / `DynamicSupervisor` restart strategies.
 
-And it **never fakes a proof**: whenever a model exceeds exhaustive bounds, both the host checker and the self-hosted checker honestly report `exhaustive:false`. Across all 36 bundled applications (`28,545` verified states), 31 are exhaustively proven and 5 are explicitly flagged as bounded.
+Work is distributed across OS threads through 128-byte cache-line-isolated work-stealing rings, scaling to 9.0× on 12 cores while automatically falling back to deterministic single-threaded execution under simulation or single-core targets like WebAssembly.
 
-### 3. 10-Target Any-Arch → Any-Arch Zero-`cc` Cross-Compilation
-*Emit every platform in 16 milliseconds. Zero `cc`, zero `ld`, zero `libc`, `PATH=""`.*
+### Live schema evolution and self-describing binaries
 
-UltraLang compiles itself and your software with **0 Rust, 0 C, 0 `cc`, 0 `ld`, 0 `codesign`, 0 `libc`, and an empty `PATH=""`**. One command — `--target all` — emits **all 10 native & portable targets in `15.96–16.5 ms`**:
+Pure-Ultra `std/live` tracks scalar-register checkpoints (`ULIV` files) with schema compatibility checks, state-preserving migrations, and O(1) rollback across a bounded epoch history via `ultra live init`, `inspect`, `swap`, and `rollback`. Alongside checkpoints, every compiled artifact embeds its authenticated `UPUL` source capsule, making any binary inspectable and reproducibly rebuildable with `ultra pull`.
 
-- **Apple:** Signed **macOS ARM64** Mach-O, signed **macOS x86-64** Mach-O, and **macOS Universal Fat Mach-O** (`0xCAFEBABE`, live `arch -arm64` & `arch -x86_64`)
-- **Linux:** Static **Linux ARM64**, **Linux x86-64**, and **Linux RISC-V 64** (`RV64IM+D` ELF64)
-- **Windows:** **Windows x86-64** PE32+ and **Windows ARM64** PE32+
-- **Web & Sandbox:** **WebAssembly 1.0** (`.wasm` — **`88 B`** stripped `fib` beating Rust `98 B` & Clang `108 B`; **`1,573 B`** stripped / **`2,584 B`** +UPUL kernel beating `rustc -z` `2,333 B`) and **WASI Preview 1** (`.wasi.wasm`)
-- **Self-Replicating Source Capsules (`pull`):** Every binary embeds a BLAKE3-verified `UPUL` source capsule. Recover verified embedded source from a binary (`1-bit` tampering is rejected immediately) and rebuild to the **exact bit-for-bit identical SHA-256** — even cross-compiling a signed Apple Silicon binary from inside a live Linux RISC-V container or WASI runtime.
+### Zero-dependency compiler and observability
 
-### 4. Ultra-OTP Supervision Trees, Typed `protocol`s & Time-Travel Chaos
-*Erlang/OTP fault tolerance meets FoundationDB chaos testing — in ~2.2 MiB of RAM.*
-
-- **Token-Efficient Typed Actor Protocols ([RFD0007](docs/rfds/RFD0007-typed-actor-protocols.md)):** Compile-time-checked `protocol`s, zero-cost nominal `Ref<P>` handles, exhaustive `pmatch` / `pmatch_env` envelope destructuring, and additive-only live hot-swap wire safety — erasing completely to `i64` PIDs with zero heap allocation.
-- **Full Ultra-OTP Supervision:** Cooperative stackless fibers, links, monitors, named `ActorRegistry` auto-cleanup, `Supervisor` / `DynamicSupervisor`, and direct-syscall `kqueue` / `epoll` reactors — powering `ultrakv_otp` (**`92,753 GET/s` · `90,419 PUT/s`** at `p=1`, **`740,714 GET/s` · `631,345 PUT/s`** at `p=16`, **`0.000 B/req`** 500k soak, **`0.936 ms`** live kill-and-recover with **`0` dropped writes**) and `ultrahttp_actors` (**`97,292 req/s`** `p=1` / **`764,121 req/s`** `p=16` on 1 core — beating BOTH C `kqueue` and Rust Hyper with **`0.000 B/req`** 500k soak).
-- **Deterministic Simulation Testing (`lib/std/dst` & `lib/fiber/dst`):** Seeded virtual clocks, fault-injecting networks, crash/torn-write disks, bit-for-bit replay from a single seed, and automatic delta-shrinking (`24 → 2` steps).
-
-### 5. `UltraTrace` ([RFD0009](docs/rfds/RFD0009-ultratrace-usdt-and-flight-recorder.md)): Zero-SIP, Zero-Overhead Observability
-*Production-grade CPU, allocation, and probe tracing — without disabling macOS SIP or linking external profilers.*
-
-- **Dormant `0`-cycle `probe` tracepoints:** Compact 4-token `probe` statements compile to a single architectural `nop` when tracing is off.
-- **Zero-SIP Flight Recorder (`ULTRA_TRACE`):** Flip one environment variable (`time`, `alloc`, `trace.json`, or `flame.folded`) to capture lock-free Top-10 self-time, exact per-function allocator attribution (`B/call`), Perfetto / Chrome Trace JSON, and folded FlameGraph stacks across all 10 targets.
-- **Native OS Profiler Integration:** Pure-UltraLang emission of **Linux ELF `.note.stapsdt` USDT probes** (for `bpftrace` / `perf`) and **macOS Mach-O `LC_SYMTAB` symbol tables** (for Apple `Instruments`, `sample`, `nm`, and `atos`).
-
-### 6. #1 LLM Token Efficiency & 12 Modular `./lib/` Packages
-*Fewer real tokens than Python and TypeScript — with native speed and formal proofs.*
-
-- **Compact, Zero-Ceremony Design:** Compact `fmt` / `println`, `pmatch_env` envelope destructuring, `lib/net/server` (`HttpServer`), and zero-manifest hierarchical imports cut UltraLang's 5-task **`o200k_base` BPE** footprint by **`-35.4%`** (`2,659 → 1,717` tokens) — beating **Python (`1,731`)**, **TypeScript (`1,792`)**, **Go (`1,968`)**, **Elixir (`2,571`)**, **Zig (`2,977`)**, **Rust (`3,774`)**, and **C (`4,146`)**.
-- **Pure-UltraLang `./lib/` packages (currently `377/377` native library tests, zero C runtime deps):** `std`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, `fiber`, `actor`, `net`, `auth`, `storage`, and `trace` — auto-discovered with zero manifest boilerplate.
+Both `ultra` and `ultrac` emit native Mach-O, ELF64, PE32+, and WebAssembly 1.0 binaries directly from UltraLang—with no external assembler, linker, or C compiler—under an empty `PATH`. Built-in `probe` tracepoints compile to a single `nop` when disabled and activate lock-free CPU timing, per-function allocation attribution, Perfetto JSON, FlameGraph stacks, Linux ELF `.note.stapsdt` USDT notes, and macOS `LC_SYMTAB` symbols when `ULTRA_TRACE` is set ([RFD0009](docs/rfds/RFD0009-ultratrace-usdt-and-flight-recorder.md)).
 
 ---
 
-## Audited Mac Studio Benchmarks (`c84c86e`)
+## Compilation targets
 
-Independently audited on Mac Studio across **`122` gated cells**, **`5,898,240` timed + `7.5M` soak replies**, **`0` errors**, **`S2 == S3`**, and **`nm -u` empty**. See **[`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md)** (and baseline [`docs/benchmarks/v083.md`](docs/benchmarks/v083.md)) for the full scorecard — including honest engineering gaps (`ultragzip -6` S3 `+23.9%` archive size / `+5.7%` time vs Apple `gzip`, `sum_primes(1M)` vs Go, single-core `ultragrep` on huge trees vs multi-threaded `rg`, single-worker `kqueue` vs multi-worker scaling, and LLM zero-pretraining spec-context overhead).
+A single invocation of `ultra build <path> --target all -o <prefix>` emits all ten targets in ~16 ms from any supported host without external cross-compilers or SDKs.
 
-| Benchmark | Audited `c84c86e` Result | Standing |
+| Target flag | Output format | Architecture / runtime | Notes |
+| --- | --- | --- | --- |
+| `macos-arm64` | Signed Mach-O | Apple Silicon (`arm64`) | Ad-hoc signed directly by the compiler |
+| `macos-x86_64` | Signed Mach-O | Intel macOS (`x86_64`) | Native emission, zero Xcode dependency |
+| `macos-universal` | Fat Mach-O | `arm64` + `x86_64` | Single `0xCAFEBABE` universal binary |
+| `linux-arm64` | Static ELF64 | Linux AArch64 | Direct syscalls, zero libc |
+| `linux-x86_64` | Static ELF64 | Linux x86-64 | Direct syscalls, zero libc |
+| `linux-riscv64` | Static ELF64 | Linux `RV64IM+D` | Direct syscalls, zero libc |
+| `windows-x86_64` | PE32+ | Windows x86-64 | Standalone executable |
+| `windows-arm64` | PE32+ | Windows ARM64 | Standalone executable |
+| `wasm` | WebAssembly 1.0 | Browser / embedded | Optional `--strip` omits `UPUL` capsule |
+| `wasi` | WASI Preview 1 | Sandboxed CLI / edge | Portable `.wasi.wasm` module |
+
+---
+
+## Performance at a glance
+
+Numbers below come from the audited Mac Studio benchmark suite at `c84c86e` (122 gated cells, 5.9M timed replies + 7.5M soak replies, zero errors, `S2 == S3` fixed-point binaries, and empty `nm -u`) plus the 12-core `lib/actor` scaling suite. Full methodology and interactive charts live at [ultra.leostera.dev/benchmark](https://ultra.leostera.dev/benchmark) and in [`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md).
+
+| Benchmark | Audited result | Context |
 | --- | --- | --- |
-| **WASM Bundle Size (`--strip` / `+UPUL`)** | **`88 B`** `fib` (`250 B` +UPUL) · **`118 B`** `collatz` · **`333 B`** `mandelbrot` (`6.76 ms`) · **`1,573 B`** kernel | **Beats Rust (`98 B`), Clang (`108 B`) & `rustc -z` (`2,333 B`)**; `13.1×` faster compile than Clang (`88.5 ms`) |
-| **Scalar Compute (Zero-`cc` `ultrac`)** | **`126.5 ms`** `fib(38)` (`17` ARM64 insns) · `68.2 ms` `sum_primes(1M)` | **Beats BOTH `clang -O3` (`126.7 ms`) & `rustc -O` (`129.4 ms`)**; Go leads `sum_primes` (`58.7 ms`) |
-| **`ultrahttp_actors` (1w, `c=64`, `0` errors)** | **`97,292 req/s`** (`p=1`) · **`764,121 req/s`** (`p=16`) · **`0.000 B/req`** 500k soak | **Beats C `kqueue` (`92,871` / `310,465`) & Rust Hyper (`90,075` / `266,128`)** — `2.46×` C & `2.87×` Rust at `p=16` |
-| **`ultrakv_otp` (3-Node OTP Quorum KV)** | **`92,753 GET/s` · `90,419 PUT/s`** (`p=1`) · **`740,714` / `631,345`** (`p=16`) | **`0.000 B/req`** 500k soak · **`0.936 ms`** live kill-and-recover · **`0` dropped writes** |
-| **100 MiB Zero-`cc` S3 Streaming CLIs** | **`ultragrep` `23.43 ms` / `1.70 MiB`** · **`ultrashasum` `61.79 ms` / `1.56 MiB`** · **`ultrawc` `76.6 ms` / `1.41 MiB`** | **Beats `ripgrep` (`29.20 ms` / `5.16 MiB`), `openssl` (`72.71 ms`), & Apple `wc` (`295.2 ms` / `2.47 MiB`)**; `ultragzip -6` AOT `299.18 ms` (`1.20×` Apple `gzip`) |
-| **5-Task `o200k_base` BPE Tokens** | **`1,717` tokens** (`-35.4%`) | **#1 of 8 languages** — fewer than Python (`1,731`), TS (`1,792`), Go (`1,968`), Rust (`3,774`), C (`4,146`) |
-| **10-Target Cross-Compile (`--target all`)** | **`15.96–16.5 ms`** | All 10/10 OS/arch binaries in one shot under `env -i PATH=""` |
-| **`lib/storage` BLAKE3-64 WAL** | **`1.115M PUT/s`** · **`6.33M GET/s`** | **`1.97×` faster** than batched SQLite WAL (`ext:0`, pure UltraLang) |
+| WASM `fib` (`--strip`) | `88 B` (`250 B` with `UPUL`) | Smaller than Rust (`98 B`) and Clang (`108 B`) |
+| Scalar `fib(38)` (ARM64) | `126.5 ms` (`17` insns) | Ahead of `clang -O3` (`126.7 ms`) and Rust release (`129.4 ms`) |
+| `ultrahttp_actors` (1 core, `c=64`) | `97,292 req/s` (`p=1`) · `764,121 req/s` (`p=16`) | `0.000 B/req` across 500k soak; beats C `kqueue` & Rust Hyper |
+| Multithreaded OTP actors (12 cores) | `9.0×` scaling | 128 B sharded lock-free work-stealing rings (`lib/actor/mt_runtime.ultra`) |
+| `ultragrep` (100 MiB file, S3) | `23.43 ms` · `1.70 MiB` RSS | Beats `ripgrep` (`29.20 ms` · `5.16 MiB` RSS) |
+| `ultrashasum -a 256` (100 MiB file) | `61.79 ms` · `1.56 MiB` RSS | Hardware SHA-256; beats `openssl` (`72.71 ms`) |
+| `ultrawc` (100 MiB file, S3) | `76.6 ms` · `1.41 MiB` RSS | 3.8× faster than Apple `wc` (`295.2 ms` · `2.47 MiB` RSS) |
+| 10-target cross-compile (`--target all`) | `15.96–16.5 ms` | All 10 targets emitted in one pass under `env -i PATH=""` |
+| 5-task `o200k_base` token footprint | `1,717` tokens | #1 of 8 languages (ahead of Python `1,731`, TS `1,792`, Go `1,968`, C `4,146`) |
+
+*Honest gaps:* `ultragzip -6` S3 currently produces archives 23.9% larger than Apple `gzip`; Go leads tight integer-division loops such as `sum_primes(1M)` (`58.7 ms` vs `68.2 ms`); and single-core `ultragrep` trails multi-threaded `ripgrep` when scanning large multi-file directory trees. See [`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md) for the complete gap table.
 
 ---
 
-## What UltraLang Is — and Is Not
+## Getting started & bootstrapping
 
-| UltraLang **IS** | UltraLang **IS NOT** |
+UltraLang builds natively on macOS ARM64, Linux ARM64, and Linux x86_64 with no host C compiler, Rust toolchain, or scripting runtime.
+
+The primary source bootstrapper lives in [`tools/ultraboot/`](tools/ultraboot/). Authenticate the host-specific pinned seed listed in [`bootstrap/seed.json`](bootstrap/seed.json) before first execution, then run the offline confined bootstrap (`S0 → S1 → S2 == S3`) into a fresh directory outside the checkout:
+
+```sh
+# 1. Run the offline pure-Ultra bootstrap proof (macOS ARM64 example)
+/bin/sh tools/ultraboot/run.sh \
+  --source-root "$PWD" \
+  --seed /private/tmp/ultralang-bootstrap-v083-seed \
+  --out /private/tmp/ultraboot-proof
+
+# 2. Use the verified native `ultra` binary produced by Stage 3
+export ULTRA_LIB_PATH="$PWD/lib"
+ULTRA=/private/tmp/ultraboot-proof/current-s3/native-cli/ultra-S3
+
+"$ULTRA" check examples/ultradb
+"$ULTRA" test examples/ultradb/tests/suite.ultra
+"$ULTRA" build examples/ultradb -o /tmp/ultradb
+"$ULTRA" pull /tmp/ultradb -o /tmp/ultradb_recovered.ultra
+```
+
+For Linux ARM64 / x86_64 confinement details (`bubblewrap`, Landlock, and seccomp) and CI reproduction, see [`tools/ultraboot/README.md`](tools/ultraboot/README.md) and [`tools/ultraboot/ci/README.md`](tools/ultraboot/ci/README.md). If you want to explore the language immediately without building locally, the browser playground at [ultra.leostera.dev](https://ultra.leostera.dev) runs the real WebAssembly model checker and compiler client-side.
+
+---
+
+## Exploring the repository
+
+| Path | What lives here |
 | --- | --- |
-| A native, verifiable, traceable, live-evolving software substrate purpose-built for AI coding agents | A language meant for humans to hand-write in an editor |
-| Honest about formal verification (`exhaustive:true` when proven, `exhaustive:false` whenever bounded) and honest about benchmark gaps | A magic theorem prover or cherry-picked benchmark whitepaper |
-| Self-hosting, zero-toolchain (`0` `cc`, `0` `libc`), deterministic across 10 CPU and WebAssembly targets | A thin wrapper over LLVM, GCC, Python, or Node |
-| Historical application/differential evidence plus a current `435/435` pure-Ultra primary corpus on each supported native host | A toy kernel or vaporware demo |
+| [`lib/`](lib/) | 14 pure-Ultra standard packages: `std`, `fmt`, `cli`, `web`, `crypto`, `encoding`, `binfmt`, `compiler`, `fiber`, `actor`, `net`, `auth`, `storage`, and `trace` |
+| [`examples/`](examples/) | 36 applications — POSIX coreutils (`ultragrep`, `ultrawc`, `ultrashasum`, `ultragzip`, `ultratar`, `ultrajq`, `ultraawk`), databases & tools (`ultradb`, `ultrasql`, `ultragit`, `ultramake`), actor servers (`ultrahttp_actors`, `ultrakv_otp`), live-swappable SDL2 games & DSP apps, and the `ultrac` compiler itself. Browse interactively at [ultra.leostera.dev/examples](https://ultra.leostera.dev/examples) |
+| [`tools/ultraboot/`](tools/ultraboot/) | Sandboxed offline bootstrapper, ten-target packager, installed-only regeneration check, and 3-host native CI scripts |
+| [`tests/`](tests/) | Native language, compiler, and CLI suites (435+ dynamically discovered tests run across `lib/`, `tests/`, and `examples/`) |
+| [`evals/`](evals/) | Reproducible LLM coding evaluation suites and `o200k_base` token-efficiency benchmarks |
+| [`docs/rfds/`](docs/rfds/) | Design documents covering architecture, fibers & actors, typed protocols, cross-compilation, tracing, atomics & threads, language ergonomics, and the pure-Ultra bootstrapper |
+| [`sites/ultra.leostera.dev/`](sites/ultra.leostera.dev/) | Source for the interactive documentation site, benchmarks dashboard, and in-browser WASM playground |
 
-Want to watch live hot-swapping, Spock-mode proofs, Chaos DST shrinking, and in-browser `Stackless Fiber → WASM` compilation interactively? Explore the **Zero-Static-HUD HTML-in-Canvas pure-UltraLang WASM Playground** in [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) (live at **[ultra.leostera.dev](https://ultra.leostera.dev)**).
+If you are pointing a coding agent at this repository, start it with:
 
----
-
-## Give It To Your Agent
-
-Point any coding agent at this repo with one sentence:
-
-> **"Read `.agents/AGENTS.md` and run `ultra spec`."**
-
-- **For your AI agents:** [`.agents/AGENTS.md`](.agents/AGENTS.md) — current native CLI/toolchain reference, module system, library map and soundness boundaries; historical releases remain in Git and RFDs.
-- **For the primary pure-Ultra toolchain:** [`tools/ultraboot/README.md`](tools/ultraboot/README.md) — pinned-seed native adapters, deterministic ten-target packages, installed-only regeneration and automatic three-host CI with real native CLI proofs.
-- **For benchmarks & honest gaps:** [`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md) — full audited Mac Studio `c84c86e` scorecard (and baseline [`docs/benchmarks/v083.md`](docs/benchmarks/v083.md)).
-- **For humans exploring interactively:** [`sites/ultra.leostera.dev`](sites/ultra.leostera.dev) — interactive Canvas demo & live WASM playground.
+> Read `.agents/AGENTS.md` and run `ultra spec`.
