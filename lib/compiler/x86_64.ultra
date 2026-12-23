@@ -35,6 +35,7 @@ struct __UX64
   thread_tbl_off: i64
   temp_artifact_cell_off: i64
   hdr_sz: i64
+  heap_unmap_nr: i64 # Zero keeps Windows on conservative same-slab reclamation.
 end
 
 # =============================================================================
@@ -90,6 +91,19 @@ io __nx_add_rostr (nx:__UX64, p, l)
   bytes_push_u8 data 0
   return off
 
+# Allocation and release failures must stop before invalid state is used.
+io __nx_emit_heap_trap (code:bytes)
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0x0B # UD2
+  return 0
+
+io __nx_emit_allocation_check (code:bytes)
+  x64_test_rr code (X64_RAX) (X64_RAX)
+  j_ok = x64_jcc_rel32 code (X64_CC_G) 0
+  __nx_emit_heap_trap code
+  x64_patch_rel32 code j_ok (bytes_len code)
+  return 0
+
 # Emits complete pure-x86-64 Linux runtime helpers into `nx.code`, recording entry offsets in `nx.rt_offs`.
 # Preserves callee-saved `rbx, rbp, r12..r15` (with `r15` globally reserved as bump-slab base!).
 io __nx_emit_runtime (nx:__UX64)
@@ -102,12 +116,19 @@ io __nx_emit_runtime (nx:__UX64)
   x64_mov_rr code (X64_RBP) (X64_RSP)
   x64_push_r code (X64_RBX)
   x64_push_r code (X64_R12)
+  x64_push_r code (X64_R13)
+  x64_push_r code (X64_R14)
   # Align sz up to 16 bytes, minimum 16
   x64_mov_rr code (X64_RBX) (X64_RDI)
   x64_cmp_ri32 code (X64_RBX) 16
   j_a_ge16 = x64_jcc_rel32 code (X64_CC_GE) 0
   x64_mov_ri32 code (X64_RBX) 16
   x64_patch_rel32 code j_a_ge16 (bytes_len code)
+  x64_mov_ri code (X64_RAX) 0x7FFFFFFFFFFFBFE0
+  x64_cmp_rr code (X64_RBX) (X64_RAX)
+  j_a_size_ok = x64_jcc_rel32 code (X64_CC_LE) 0
+  __nx_emit_heap_trap code
+  x64_patch_rel32 code j_a_size_ok (bytes_len code)
   x64_add_ri32 code (X64_RBX) 15
   x64_mov_ri32 code (X64_RAX) (-16)
   x64_and_rr code (X64_RBX) (X64_RAX)
@@ -120,9 +141,14 @@ io __nx_emit_runtime (nx:__UX64)
   j_a_slow = x64_jcc_rel32 code (X64_CC_A) 0
   x64_store_i64 code (X64_R15) 0 (X64_RCX)
   j_a_zero = x64_jmp_rel32 code 0
-  # Slow path: mmap new anonymous chunk (max(16 MiB, align4k(rbx)))
+  # Reserve a private predecessor footer only on supported mmap targets.
   x64_patch_rel32 code j_a_slow (bytes_len code)
+  x64_mov_rr code (X64_R13) (X64_R12)
+  x64_mov_rr code (X64_R14) (X64_RDX)
   x64_mov_rr code (X64_RSI) (X64_RBX)
+  if nx.heap_unmap_nr != 0
+    x64_add_ri32 code (X64_RSI) 32
+  end
   x64_add_ri32 code (X64_RSI) 4095
   x64_mov_ri32 code (X64_RAX) (-4096)
   x64_and_rr code (X64_RSI) (X64_RAX)
@@ -134,7 +160,7 @@ io __nx_emit_runtime (nx:__UX64)
   x64_mov_rr code (X64_R12) (X64_RSI)
   if nx.is_windows != 0
     # Win32 VirtualAlloc(NULL, dwSize=rsi, MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=4)
-    # RSP is 16-byte aligned (push rbp + push rbx + push r12); reserve 32B shadow space.
+    # Five saved registers preserve 16-byte call alignment; reserve 32B shadow space.
     x64_sub_ri32 code (X64_RSP) 0x20
     x64_xor_rr code (X64_RCX) (X64_RCX)
     x64_mov_rr code (X64_RDX) (X64_R12)
@@ -151,10 +177,19 @@ io __nx_emit_runtime (nx:__UX64)
     x64_mov_ri32 code (X64_R9) 0
     x64_syscall code
   end
+  __nx_emit_allocation_check code
   x64_mov_rr code (X64_RCX) (X64_RAX)
   x64_add_rr code (X64_RCX) (X64_RBX)
-  x64_store_i64 code (X64_R15) 0 (X64_RCX)
+  x64_mov_rr code (X64_RDX) (X64_R12)
   x64_add_rr code (X64_R12) (X64_RAX)
+  if nx.heap_unmap_nr != 0
+    x64_sub_ri32 code (X64_R12) 32
+    x64_store_i64 code (X64_R12) 0 (X64_RAX)
+    x64_store_i64 code (X64_R12) 8 (X64_RDX)
+    x64_store_i64 code (X64_R12) 16 (X64_R13)
+    x64_store_i64 code (X64_R12) 24 (X64_R14)
+  end
+  x64_store_i64 code (X64_R15) 0 (X64_RCX)
   x64_store_i64 code (X64_R15) 8 (X64_R12)
   x64_mov_rr code (X64_R12) (X64_RAX)
   # Zero-fill [r12 .. r12 + rbx) 8 bytes at a time
@@ -172,6 +207,8 @@ io __nx_emit_runtime (nx:__UX64)
   x64_patch_rel32 code j_az_back a_zlp
   x64_patch_rel32 code j_az_done (bytes_len code)
   x64_mov_rr code (X64_RAX) (X64_R12)
+  x64_pop_r code (X64_R14)
+  x64_pop_r code (X64_R13)
   x64_pop_r code (X64_R12)
   x64_pop_r code (X64_RBX)
   x64_pop_r code (X64_RBP)
@@ -7862,6 +7899,57 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
   __nx_zero_reg code (X64_RAX)
   return 0
 
+# A mark uses downward RBP offsets: entry CUR, entry END, then saved return value.
+# No syscall-clobbered register or unmapped footer is read across munmap.
+io __nx_emit_heap_cleanup (nx:__UX64, mark_off)
+  code:bytes = nx.code
+  if nx.heap_unmap_nr != 0
+    x64_store_i64 code (X64_RBP) (mark_off - 16) (X64_RAX)
+    release_loop = bytes_len code
+    x64_load_i64 code (X64_R10) (X64_R15) 8
+    x64_load_i64 code (X64_R11) (X64_RBP) (mark_off - 8)
+    x64_cmp_rr code (X64_R10) (X64_R11)
+    j_released = x64_jcc_rel32 code (X64_CC_E) 0
+    x64_load_i64 code (X64_RDI) (X64_R10) 0
+    x64_load_i64 code (X64_RSI) (X64_R10) 8
+    x64_load_i64 code (X64_RDX) (X64_R10) 16
+    x64_load_i64 code (X64_R8) (X64_R10) 24
+    x64_store_i64 code (X64_R15) 0 (X64_RDX)
+    x64_store_i64 code (X64_R15) 8 (X64_R8)
+    x64_mov_ri32 code (X64_RAX) nx.heap_unmap_nr
+    x64_syscall code
+    x64_test_rr code (X64_RAX) (X64_RAX)
+    j_unmapped = x64_jcc_rel32 code (X64_CC_E) 0
+    __nx_emit_heap_trap code
+    x64_patch_rel32 code j_unmapped (bytes_len code)
+    j_more = x64_jmp_rel32 code 0
+    x64_patch_rel32 code j_more release_loop
+    x64_patch_rel32 code j_released (bytes_len code)
+  end
+
+  x64_load_i64 code (X64_R10) (X64_RBP) mark_off
+  x64_load_i64 code (X64_R11) (X64_RBP) (mark_off - 8)
+  x64_load_i64 code (X64_RDX) (X64_R15) 8
+  x64_cmp_rr code (X64_R11) (X64_RDX)
+  j_heap_changed = x64_jcc_rel32 code (X64_CC_NE) 0
+  x64_mov_rr code (X64_R8) (X64_R10)
+  x64_load_i64 code (X64_R11) (X64_R15) 0
+  __nx_zero_reg code (X64_RDX)
+  zero_loop = bytes_len code
+  x64_cmp_rr code (X64_R10) (X64_R11)
+  j_zero_done = x64_jcc_rel32 code (X64_CC_AE) 0
+  x64_store_i64 code (X64_R10) 0 (X64_RDX)
+  x64_add_ri32 code (X64_R10) 8
+  j_zero_more = x64_jmp_rel32 code 0
+  x64_patch_rel32 code j_zero_more zero_loop
+  x64_patch_rel32 code j_zero_done (bytes_len code)
+  x64_store_i64 code (X64_R15) 0 (X64_R8)
+  x64_patch_rel32 code j_heap_changed (bytes_len code)
+  if nx.heap_unmap_nr != 0
+    x64_load_i64 code (X64_RAX) (X64_RBP) (mark_off - 16)
+  end
+  return 0
+
 # Compiles a single function `fid` into System V AMD64 machine code in `nx.code` with:
 #   1. Multi-tier loop-weighted (1 / 8 / 64) register allocation:
 #      - Leaf fns (`has_call == 0`): up to 10 regs — 6 zero-spill caller-saved (`r10, r11, r8, r9, rsi, rdi`
@@ -9122,10 +9210,11 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
 
   reclaim_heap = ultra_fn_reclaims_heap u fid
   heap_mark_off = 0 - ((k_saved + n_spill + 1) << 3)
+  heap_mark_size = if nx.heap_unmap_nr != 0 then 32 else 16 end
   out_args = if max_out > 6 then ((max_out - 6) << 3) else 0 end
   sub_bytes = 0
   if need_fp != 0
-    raw_below_rbp = ((k_saved + n_spill) << 3) + out_args + (if reclaim_heap != 0 then 16 else 0 end)
+    raw_below_rbp = ((k_saved + n_spill) << 3) + out_args + (if reclaim_heap != 0 then heap_mark_size else 0 end)
     aligned_below_rbp = (raw_below_rbp + 15) & (-16)
     sub_bytes = aligned_below_rbp - (k_saved << 3)
     x64_push_r code (X64_RBP)
@@ -10977,25 +11066,7 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
      end
      epilogue_off = bytes_len code
      if reclaim_heap != 0
-       # Preserve RAX's return value and skip slab transitions conservatively.
-       x64_load_i64 code (X64_R10) (X64_RBP) heap_mark_off
-       x64_load_i64 code (X64_R11) (X64_RBP) (heap_mark_off - 8)
-       x64_load_i64 code (X64_RDX) (X64_R15) 8
-       x64_cmp_rr code (X64_R11) (X64_RDX)
-       j_heap_changed = x64_jcc_rel32 code (X64_CC_NE) 0
-       x64_mov_rr code (X64_RCX) (X64_R10)
-       x64_load_i64 code (X64_R11) (X64_R15) 0
-       __nx_zero_reg code (X64_RDX)
-       heap_zero_loop = bytes_len code
-       x64_cmp_rr code (X64_R10) (X64_R11)
-       j_heap_zero_done = x64_jcc_rel32 code (X64_CC_AE) 0
-       x64_store_i64 code (X64_R10) 0 (X64_RDX)
-       x64_add_ri32 code (X64_R10) 8
-       j_heap_zero_more = x64_jmp_rel32 code 0
-       x64_patch_rel32 code j_heap_zero_more heap_zero_loop
-       x64_patch_rel32 code j_heap_zero_done (bytes_len code)
-       x64_store_i64 code (X64_R15) 0 (X64_RCX)
-       x64_patch_rel32 code j_heap_changed (bytes_len code)
+       __nx_emit_heap_cleanup nx heap_mark_off
      end
      if sub_bytes > 0
        x64_add_ri32 code (X64_RSP) sub_bytes
@@ -11086,6 +11157,7 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os)
   nx.rt_offs = vec_new 104
   nx.is_windows = if target_os != 0 then 1 else 0 end
   nx.image_target = if target_os == 0 then 4 else -1 end
+  nx.heap_unmap_nr = if target_os == 0 then 11 else 0 end
   nx.iat_disp = vec_new 64
   nx.iat_slot = vec_new 64
   nx.probe_sids = vec_new 16

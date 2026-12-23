@@ -32,10 +32,34 @@ io _hl_nested_local () -> i64
 end
 
 io _hl_cross_slab () -> i64
-  # The descriptor plus this capacity exceeds the initial 64 MiB native slab
-  # and smaller worker/slow-path slabs. Payload pages need not be touched.
+  # The descriptor plus capacity exceeds even the initial 64 MiB native slab.
   b = bytes_new 67108864
   return bytes_len b
+end
+
+io _hl_two_slabs (n:i64) -> i64
+  a = bytes_new 67108864
+  bytes_push_i64 a n
+  b = bytes_new 67108864
+  bytes_push b "ok"
+  if n == 1; return bytes_len a; end
+  return (bytes_len a) * 10 + (bytes_len b)
+end
+
+io _hl_returned_large () -> bytes
+  b = bytes_new 67108864
+  bytes_push b "alive"
+  return b
+end
+
+io _hl_slab_worker (count:i64) -> i64
+  total = 0
+  for i in 0..count
+    b = bytes_new 8388608
+    bytes_push_i64 b 12345
+    total += bytes_len b
+  end
+  return total
 end
 
 io _hl_returned () -> bytes
@@ -171,20 +195,19 @@ test heap_lifetime_early_returns_growth_and_nested_locals
   end
 end
 
-test heap_lifetime_slab_transition_is_not_rewound
+test heap_lifetime_supported_slab_transitions_reclaim
   sentinel = _hl_returned
   probe = buf_alloc 8
   before = buf_alloc 8
   stride = before - probe
   assert_eq (_hl_cross_slab) 0
   after = buf_alloc 8
-  if stride == 16
-    # Native slab transition must NOT restore the old slab cursor.
-    assert_ne (after - before) stride
-  else
-    # Wasm linear memory remains valid across memory.grow and can rewind.
+  if stride == 8 || (native_image_target) >= 0
+    # Linear memory and the three qualified native ports restore the cursor.
+    # Unknown host IDs are not a promise about Windows/foreign runtime support.
     assert_eq (after - before) stride
   end
+  assert_eq (ptr_read_i64 after 0) 0
   assert_eq (bytes_len sentinel) 5
   assert_eq (bytes_get sentinel 0) 'a'
 end
@@ -199,6 +222,56 @@ test heap_lifetime_worker_allocator_is_isolated
   assert_eq (after - before) stride
   # Unsupported targets return 0 without launching a worker.
   if tid > 0; assert_eq (thread_join tid) 500; end
+end
+
+test heap_lifetime_native_multiple_slabs_preserve_scalar_returns
+  # Native-only follow-up; this is not a Wasm allocation-failure test.
+  if (native_image_target) >= 0
+    probe = buf_alloc 8
+    before = buf_alloc 8
+    stride = before - probe
+    for i in 0..3
+      assert_eq (_hl_two_slabs 1) 1
+      assert_eq (_hl_two_slabs 123) 32
+    end
+    after = buf_alloc 8
+    assert_eq (after - before) stride
+    assert_eq (ptr_read_i64 after 0) 0
+  end
+end
+
+test heap_lifetime_native_cleanup_stops_at_live_overflow_slab
+  if (native_image_target) >= 0
+    live = _hl_returned_large
+    probe = buf_alloc 8
+    before = buf_alloc 8
+    stride = before - probe
+    assert_eq (_hl_two_slabs 123) 32
+    after = buf_alloc 8
+    assert_eq (after - before) stride
+    # The entry slab belongs to the caller, even when it has its own footer.
+    assert_eq (bytes_len live) 5
+    assert_eq (bytes_get live 0) 'a'
+    assert_eq (bytes_get live 4) 'e'
+    assert_eq (ptr_read_i64 after 0) 0
+  end
+end
+
+test heap_lifetime_native_worker_overflow_slabs_are_private
+  if (native_image_target) >= 0
+    live = _hl_returned
+    tid = thread_spawn _hl_slab_worker 10
+    assert (tid > 0)
+    probe = buf_alloc 8
+    before = buf_alloc 8
+    stride = before - probe
+    assert_eq (_hl_two_slabs 123) 32
+    after = buf_alloc 8
+    assert_eq (after - before) stride
+    assert_eq (thread_join tid) 50
+    assert_eq (bytes_len live) 5
+    assert_eq (bytes_get live 0) 'a'
+  end
 end
 
 test heap_lifetime_escaping_handles_and_borrowed_growth_survive

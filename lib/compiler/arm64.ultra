@@ -47,6 +47,7 @@ struct __UNative
   uses_threads: i64
   thread_tbl_off: i64
   hdr_sz: i64
+  heap_unmap_nr: i64 # Zero keeps unsupported wrappers on same-slab reclamation.
 end
 
 # ---- Self-Hosted Direct ARM64 Machine-Code Backend (via std/arm64) ----
@@ -588,6 +589,13 @@ io __na_emit_runtime (na:__UNative)
   arm64_cmp_imm code 0 16
   arm64_movz code 9 16 0
   arm64_csel code 0 9 0 11
+  # Leave room for alignment and the private overflow-slab footer.
+  arm64_mov_imm64 code 9 0x7FFFFFFFFFFFBFE0
+  arm64_cmp code 0 9
+  j_size_ok = bytes_len code
+  arm64_b_cond code 13 0
+  arm64_emit code 0xD4200000 # Fatal allocation-size failure; never publish a bad cursor.
+  arm64_patch_b_cond code j_size_ok 13 (bytes_len code)
   arm64_add_imm code 0 0 15
   arm64_movn code 9 15 0
   arm64_and code 0 0 9
@@ -621,13 +629,20 @@ io __na_emit_runtime (na:__UNative)
   end
   arm64_mov_reg code 0 9
   arm64_ret code
-  # slow path: SYS_mmap(0, max(size, 64MiB) aligned 16KB, 3, 0x1002, -1, 0)
+  # Slow mappings link back to the old cursor/end without changing context ABI.
   arm64_patch_b_cond code j_slow 8 (bytes_len code)
   arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
   arm64_mov_reg code 19 0
-  arm64_mov_imm64 code 20 0x4000000
-  arm64_cmp code 19 20
-  arm64_csel code 20 19 20 12
+  arm64_mov_reg code 21 9
+  arm64_mov_reg code 22 10
+  arm64_mov_reg code 20 19
+  if na.heap_unmap_nr != 0
+    arm64_add_imm code 20 20 32
+  end
+  arm64_mov_imm64 code 9 0x4000000
+  arm64_cmp code 20 9
+  arm64_csel code 20 20 9 12
   arm64_mov_imm64 code 9 16383
   arm64_add code 20 20 9
   arm64_mov_imm64 code 9 (-16384)
@@ -647,6 +662,14 @@ io __na_emit_runtime (na:__UNative)
   arm64_b_cond code 2 0
   arm64_add code 9 0 19
   arm64_add code 10 0 20
+  if na.heap_unmap_nr != 0
+    # Usable END excludes {mapping base, mapping length, previous CUR, previous END}.
+    arm64_sub_imm code 10 10 32
+    arm64_str code 0 10 0
+    arm64_str code 20 10 8
+    arm64_str code 21 10 16
+    arm64_str code 22 10 24
+  end
   arm64_str code 9 28 0
   arm64_str code 10 28 8
   if na.trace_mode != 0
@@ -669,12 +692,11 @@ io __na_emit_runtime (na:__UNative)
     arm64_str code 31 14 24
     arm64_patch_cbz code j_tras_skip 16 (bytes_len code)
   end
+  arm64_ldp_post code 21 22 31 16
   arm64_ldp_post code 19 20 31 16
   arm64_ret code
   arm64_patch_b_cond code j_mfail 2 (bytes_len code)
-  arm64_movz code 0 0 0
-  arm64_ldp_post code 19 20 31 16
-  arm64_ret code
+  arm64_emit code 0xD4200000 # Mapping failure must not publish or zero invalid storage.
 
   # --- rid 2: __rt_bytes_new(x0=cap) -> x0=UBytes* ---
   rto[2] = bytes_len code
@@ -8883,6 +8905,56 @@ io __na_mark_use (s, bb, idx, nl, w, use_cnt:i64[], use_bb:i64[], first_use_idx:
   end
   return 0
 
+# Only a proven call-local frame may release its overflow mappings. Every footer
+# is read before munmap; the return value and predecessor live outside that mapping.
+io __na_emit_heap_cleanup (na:__UNative, mark_off)
+  code:bytes = na.code
+  if na.heap_unmap_nr != 0
+    __na_store_sp code 0 (mark_off + 16)
+    release_loop = bytes_len code
+    arm64_ldr code 9 28 8
+    __na_load_sp code 10 (mark_off + 8)
+    arm64_cmp code 9 10
+    j_released = bytes_len code
+    arm64_b_cond code 0 0
+    arm64_ldr code 0 9 0
+    arm64_ldr code 1 9 8
+    arm64_ldr code 10 9 16
+    arm64_ldr code 11 9 24
+    arm64_str code 10 28 0
+    arm64_str code 11 28 8
+    __na_emit_syscall na na.heap_unmap_nr na.heap_unmap_nr
+    j_unmapped = bytes_len code
+    arm64_cbz code 0 0
+    arm64_emit code 0xD4200000 # Do not continue cleanup after a failed munmap.
+    arm64_patch_cbz code j_unmapped 0 (bytes_len code)
+    arm64_b code (release_loop - (bytes_len code))
+    arm64_patch_b_cond code j_released 0 (bytes_len code)
+  end
+
+  __na_load_sp code 9 mark_off
+  __na_load_sp code 10 (mark_off + 8)
+  arm64_ldr code 11 28 8
+  arm64_cmp code 10 11
+  j_heap_changed = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_mov_reg code 12 9
+  arm64_ldr code 11 28 0
+  zero_loop = bytes_len code
+  arm64_cmp code 9 11
+  j_zero_done = bytes_len code
+  arm64_b_cond code 2 0
+  arm64_str code 31 9 0
+  arm64_add_imm code 9 9 8
+  arm64_b code (zero_loop - (bytes_len code))
+  arm64_patch_b_cond code j_zero_done 2 (bytes_len code)
+  arm64_str code 12 28 0
+  arm64_patch_b_cond code j_heap_changed 1 (bytes_len code)
+  if na.heap_unmap_nr != 0
+    __na_load_sp code 0 (mark_off + 16)
+  end
+  return 0
+
 # Compiles a single function `fid` into `na.code` with multi-tier loop-weighted AAPCS64
 # register allocation + sound intra-basic-block peephole & immediate-folding:
 #   1. Loop-depth weighting (1 outside loops, 8 depth 1, 64 depth 2+):
@@ -10073,7 +10145,8 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
 
   reclaim_heap = ultra_fn_reclaims_heap u fid
   heap_mark_off = out_args + (n_spill << 3)
-  raw_frame = heap_mark_off + (if reclaim_heap != 0 then 16 else 0 end)
+  heap_mark_size = if na.heap_unmap_nr != 0 then 32 else 16 end
+  raw_frame = heap_mark_off + (if reclaim_heap != 0 then heap_mark_size else 0 end)
   frame = if raw_frame > 0 then ((raw_frame + 15) & (-16)) else 0 end
   n_pairs = (n_callee + 1) >> 1
   save_bytes = (n_pairs + need_fp) << 4
@@ -12421,26 +12494,7 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
      end
      epilogue_off = bytes_len code
      if reclaim_heap != 0
-       # Reuse only the saved slab; a slow-path slab transition stays retained.
-       # Clear reclaimed storage to preserve fresh-allocation zero semantics.
-       __na_load_sp code 9 heap_mark_off
-       __na_load_sp code 10 (heap_mark_off + 8)
-       arm64_ldr code 11 28 8
-       arm64_cmp code 10 11
-       j_heap_changed = bytes_len code
-       arm64_b_cond code 1 0
-       arm64_mov_reg code 12 9
-       arm64_ldr code 11 28 0
-       heap_zero_loop = bytes_len code
-       arm64_cmp code 9 11
-       j_heap_zero_done = bytes_len code
-       arm64_b_cond code 2 0
-       arm64_str code 31 9 0
-       arm64_add_imm code 9 9 8
-       arm64_b code (heap_zero_loop - (bytes_len code))
-       arm64_patch_b_cond code j_heap_zero_done 2 (bytes_len code)
-       arm64_str code 12 28 0
-       arm64_patch_b_cond code j_heap_changed 1 (bytes_len code)
+       __na_emit_heap_cleanup na heap_mark_off
      end
      # UltraTrace Tier-1 function exit hook (`cbz x16` = ~1 cycle when ULTRA_TRACE unset; preserves x0 return value!).
      if fn_sym_id >= 0
@@ -12595,6 +12649,7 @@ io __na_emit_native_arm64_os_trace_ex (u:UltraEnv, is_test, target_os, trace_mod
   na.rt_offs = vec_new 104
   na.target_os = target_os
   na.image_target = if target_os == 0 then 0 else 3 end
+  na.heap_unmap_nr = if target_os == 0 then 73 else 215 end
   na.probe_sids = vec_new 16
   na.probe_offs = vec_new 16
   na.probe_argcs = vec_new 16

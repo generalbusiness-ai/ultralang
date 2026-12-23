@@ -173,6 +173,11 @@ io _rv_emit_runtime_core (rv:_URv)
   rv64_bge code (RV_A0) (RV_T0) 0
   rv64_addi code (RV_A0) (RV_ZERO) 16
   rv64_patch_branch code j_al_ok (bytes_len code)
+  rv64_mov_imm64 code (RV_T0) 0x7FFFFFFFFFFEFFE0
+  j_al_size_ok = bytes_len code
+  rv64_bge code (RV_T0) (RV_A0) 0
+  rv64_ebreak code # Leave room for the footer and 64KiB mapping alignment.
+  rv64_patch_branch code j_al_size_ok (bytes_len code)
   # align up to 16 bytes: sz = (a0 + 15) & -16
   rv64_addi code (RV_A0) (RV_A0) 15
   rv64_andi code (RV_A0) (RV_A0) (-16)
@@ -184,18 +189,21 @@ io _rv_emit_runtime_core (rv:_URv)
   rv64_sd code (RV_T2) (RV_S11) 0
   rv64_mv code (RV_A0) (RV_T0)
   rv64_ret code
-  # Slow path: mmap a fresh anonymous RW chunk >= max(64 MiB, sz)
+  # Slow mappings reserve a 32B predecessor footer outside the usable heap.
   rv64_patch_branch code j_al_grow (bytes_len code)
-  rv64_addi code (RV_SP) (RV_SP) (-32)
+  rv64_addi code (RV_SP) (RV_SP) (-48)
   rv64_sd code (RV_RA) (RV_SP) 0
   rv64_sd code (RV_S0) (RV_SP) 8
   rv64_sd code (RV_S1) (RV_SP) 16
-  rv64_mv code (RV_S0) (RV_A0)             # requested sz
-  rv64_mov_imm64 code (RV_S1) 0x4000000    # 64 MiB default chunk
+  rv64_sd code (RV_T0) (RV_SP) 24         # previous CUR
+  rv64_sd code (RV_T1) (RV_SP) 32         # previous END
+  rv64_mv code (RV_S0) (RV_A0)
+  rv64_addi code (RV_T2) (RV_S0) 32
+  rv64_mov_imm64 code (RV_S1) 0x4000000
   j_al_big = bytes_len code
-  rv64_bge code (RV_S1) (RV_S0) 0
+  rv64_bge code (RV_S1) (RV_T2) 0
   rv64_mov_imm64 code (RV_T0) 65535
-  rv64_add code (RV_S1) (RV_S0) (RV_T0)
+  rv64_add code (RV_S1) (RV_T2) (RV_T0)
   rv64_not code (RV_T0) (RV_T0)
   rv64_and code (RV_S1) (RV_S1) (RV_T0)
   rv64_patch_branch code j_al_big (bytes_len code)
@@ -206,14 +214,25 @@ io _rv_emit_runtime_core (rv:_URv)
   rv64_addi code (RV_A4) (RV_ZERO) (-1)
   rv64_addi code (RV_A5) (RV_ZERO) 0
   _rv_emit_syscall code (RV64_SYS_MMAP)
+  j_al_mapped = bytes_len code
+  rv64_blt code (RV_ZERO) (RV_A0) 0
+  rv64_ebreak code # Never publish a failed mapping or write its footer.
+  rv64_patch_branch code j_al_mapped (bytes_len code)
   rv64_add code (RV_T0) (RV_A0) (RV_S0)
   rv64_add code (RV_T1) (RV_A0) (RV_S1)
+  rv64_addi code (RV_T1) (RV_T1) (-32)
+  rv64_sd code (RV_A0) (RV_T1) 0
+  rv64_sd code (RV_S1) (RV_T1) 8
+  rv64_ld code (RV_T2) (RV_SP) 24
+  rv64_sd code (RV_T2) (RV_T1) 16
+  rv64_ld code (RV_T2) (RV_SP) 32
+  rv64_sd code (RV_T2) (RV_T1) 24
   rv64_sd code (RV_T0) (RV_S11) 0
   rv64_sd code (RV_T1) (RV_S11) 8
   rv64_ld code (RV_RA) (RV_SP) 0
   rv64_ld code (RV_S0) (RV_SP) 8
   rv64_ld code (RV_S1) (RV_SP) 16
-  rv64_addi code (RV_SP) (RV_SP) 32
+  rv64_addi code (RV_SP) (RV_SP) 48
   rv64_ret code
 
   # --- rid 2: __rt_bytes_new(a0=cap) -> a0=UBytes* [ptr, len=0, cap] ---
@@ -4230,6 +4249,43 @@ io _rv_emit_builtin (rv:_URv, bid, argc, dest_reg, arg_slots:i64[], reg_of_slot:
   rv64_addi code (RV_A0) (RV_ZERO) 0
   return 1
 
+# Release only mappings newer than this proven call-local physical frame.
+io _rv_emit_heap_cleanup (rv:_URv, mark_off)
+  code:bytes = rv.code
+  _rv_store_sp code (RV_A0) (mark_off + 16)
+  release_loop = bytes_len code
+  rv64_ld code (RV_T0) (RV_S11) 8
+  _rv_load_sp code (RV_T1) (mark_off + 8)
+  j_released = bytes_len code
+  rv64_beq code (RV_T0) (RV_T1) 0
+  rv64_ld code (RV_A0) (RV_T0) 0
+  rv64_ld code (RV_A1) (RV_T0) 8
+  rv64_ld code (RV_T1) (RV_T0) 16
+  rv64_ld code (RV_T2) (RV_T0) 24
+  rv64_sd code (RV_T1) (RV_S11) 0
+  rv64_sd code (RV_T2) (RV_S11) 8
+  _rv_emit_syscall code 215 # Linux asm-generic munmap.
+  j_unmapped = bytes_len code
+  rv64_beq code (RV_A0) (RV_ZERO) 0
+  rv64_ebreak code # Do not walk or rewind after a failed munmap.
+  rv64_patch_branch code j_unmapped (bytes_len code)
+  rv64_jal code (RV_ZERO) (release_loop - (bytes_len code))
+  rv64_patch_branch code j_released (bytes_len code)
+
+  _rv_load_sp code (RV_T0) mark_off
+  rv64_mv code (RV_T3) (RV_T0)
+  rv64_ld code (RV_T2) (RV_S11) 0
+  zero_loop = bytes_len code
+  j_zero_done = bytes_len code
+  rv64_bgeu code (RV_T0) (RV_T2) 0
+  rv64_sd code (RV_ZERO) (RV_T0) 0
+  rv64_addi code (RV_T0) (RV_T0) 8
+  rv64_jal code (RV_ZERO) (zero_loop - (bytes_len code))
+  rv64_patch_branch code j_zero_done (bytes_len code)
+  rv64_sd code (RV_T3) (RV_S11) 0
+  _rv_load_sp code (RV_A0) (mark_off + 16)
+  return 0
+
 # Compiles a single function `fid` in `u:UltraEnv` into `rv.code` with callee-saved
 # register allocation (`s0..s10`) and safe +-1 MiB intra-function branches / +-2 GiB calls.
 io _rv_emit_fn (u:UltraEnv, rv:_URv, fid)
@@ -4362,7 +4418,7 @@ io _rv_emit_fn (u:UltraEnv, rv:_URv, fid)
   saved_bytes = ((n_saved_regs << 3) + 15) & (-16)
   reclaim_heap = ultra_fn_reclaims_heap u fid
   heap_mark_off = out_arg_bytes + (spill_cnt << 3)
-  locals_bytes = (heap_mark_off + (if reclaim_heap != 0 then 16 else 0 end) + 15) & (-16)
+  locals_bytes = (heap_mark_off + (if reclaim_heap != 0 then 32 else 0 end) + 15) & (-16)
   total_frame = locals_bytes + saved_bytes
 
   # --- Prologue ---
@@ -4810,22 +4866,7 @@ io _rv_emit_fn (u:UltraEnv, rv:_URv, fid)
   rv64_addi code (RV_A0) (RV_ZERO) 0
   epilogue_off = bytes_len code
   if reclaim_heap != 0
-    _rv_load_sp code (RV_T0) heap_mark_off
-    _rv_load_sp code (RV_T1) (heap_mark_off + 8)
-    rv64_ld code (RV_T2) (RV_S11) 8
-    j_heap_changed = bytes_len code
-    rv64_bne code (RV_T1) (RV_T2) 0
-    rv64_mv code (RV_T3) (RV_T0)
-    rv64_ld code (RV_T2) (RV_S11) 0
-    heap_zero_loop = bytes_len code
-    j_heap_zero_done = bytes_len code
-    rv64_bgeu code (RV_T0) (RV_T2) 0
-    rv64_sd code (RV_ZERO) (RV_T0) 0
-    rv64_addi code (RV_T0) (RV_T0) 8
-    rv64_jal code (RV_ZERO) (heap_zero_loop - (bytes_len code))
-    rv64_patch_branch code j_heap_zero_done (bytes_len code)
-    rv64_sd code (RV_T3) (RV_S11) 0
-    rv64_patch_branch code j_heap_changed (bytes_len code)
+    _rv_emit_heap_cleanup rv heap_mark_off
   end
   rest_off = locals_bytes
   if save_ra != 0
