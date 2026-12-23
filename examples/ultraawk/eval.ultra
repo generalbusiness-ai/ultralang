@@ -204,6 +204,9 @@ io vm_init (vm:AwkVm, prog:AwkProg)
   vm.in_len = 0
   vm.in_pos = 0
   vm.in_active = 0
+  vm.stream_fd = -1
+  vm.stream_close = 0
+  vm.stream_buf = bytes_new 262144
   vm.argv_idx = 1
   vm.opened_any_file = 0
   vm.stdin_buf = -1
@@ -218,7 +221,7 @@ io vm_init (vm:AwkVm, prog:AwkProg)
   for i 0 nr_rules
     vec_push vm.rule_in_range 0
   end
-  vm.out_buf = bytes_new 65536
+  vm.out_buf = bytes_new 262144
   vm.str_tmp = bytes_new 65536
   vm.fmt_tmp = bytes_new 256
   vm.sub_tmp = bytes_new 256
@@ -246,7 +249,7 @@ io vm_flush (vm:AwkVm)
   end
 
 io vm_flush_if_full (vm:AwkVm)
-  if (bytes_len vm.out_buf) >= 65536
+  if (bytes_len vm.out_buf) >= 196608
     io_write 1 (bytes_ptr vm.out_buf) (bytes_len vm.out_buf)
     bytes_clear vm.out_buf
   end
@@ -1352,6 +1355,24 @@ io vm_open_next_input (vm:AwkVm, prog:AwkProg) -> i64
     bytes_clear vm.fn_b
     bytes_push vm.fn_b ap al
     vm.fnr = 0
+    if vm.rs_mode == 0 && prog.uses_getline == 0
+      if (str_eq ap al "-") != 0
+        vm.stream_fd = 0
+        vm.stream_close = 0
+        vm.in_active = 1
+        return 1
+      else
+        fd = fd_open ap al 0
+        if fd < 0
+          io_write 2 "ultraawk: cannot open input file\n"
+          return -1
+        end
+        vm.stream_fd = fd
+        vm.stream_close = 1
+        vm.in_active = 1
+        return 1
+      end
+    end
     in_b = 0
     if (str_eq ap al "-") != 0
       in_b = io_read_all 0
@@ -1362,6 +1383,8 @@ io vm_open_next_input (vm:AwkVm, prog:AwkProg) -> i64
       io_write 2 "ultraawk: cannot open input file\n"
       return -1
     end
+    vm.stream_fd = -1
+    vm.stream_close = 0
     vm.in_ptr = bytes_ptr in_b
     vm.in_len = bytes_len in_b
     vm.in_pos = 0
@@ -1373,11 +1396,19 @@ io vm_open_next_input (vm:AwkVm, prog:AwkProg) -> i64
     vm.opened_any_file = 1
     bytes_clear vm.fn_b
     vm.fnr = 0
+    if vm.rs_mode == 0 && prog.uses_getline == 0
+      vm.stream_fd = 0
+      vm.stream_close = 0
+      vm.in_active = 1
+      return 1
+    end
     in_b = io_read_all 0
     if in_b == 0
       io_write 2 "ultraawk: cannot read stdin\n"
       return -1
     end
+    vm.stream_fd = -1
+    vm.stream_close = 0
     vm.in_ptr = bytes_ptr in_b
     vm.in_len = bytes_len in_b
     vm.in_pos = 0
@@ -3200,71 +3231,510 @@ io vm_run_rules_for_rec (vm:AwkVm, prog:AwkProg) -> i64
   end
   0
 
-# Process the currently active input buffer `vm.in_ptr[vm.in_pos..vm.in_len]`.
+# Helpers for ultra-fast streaming chunk paths in `vm_exec_active_input`.
+io _awk_is_lit_regex (p, l) -> i64
+  if l <= 0
+    return 0
+  end
+  i = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c == '^' || c == '$' || c == '.' || c == '*' || c == '+' || c == '?' || c == '[' || c == ']' || c == '(' || c == ')' || c == '|' || c == '\\' || c == '{' || c == '}'
+      return 0
+    end
+    i += 1
+  end
+  1
+
+io _awk_byte_rarity (c) -> i64
+  if c == ' ' || c == '\n' || c == 'e' || c == 't' || c == 'a' || c == 'o' || c == 'i' || c == 'n' || c == 's' || c == 'r'
+    return 100
+  end
+  if c >= '0' && c <= '9'
+    return 90
+  end
+  if c == 'E' || c == 'T' || c == 'A' || c == 'O' || c == 'I' || c == 'N' || c == 'S' || c == 'R' || c == '_' || c == '-' || c == '/' || c == '=' || c == '.' || c == ':'
+    return 75
+  end
+  if c >= 'a' && c <= 'z'
+    return 50
+  end
+  if c >= 'A' && c <= 'Z'
+    return 25
+  end
+  10
+
+io _awk_pick_anchor (pat_p, pat_l) -> i64
+  best_i = 0; best_r = 999; i = 0
+  while i < pat_l
+    r = _awk_byte_rarity (ptr_read_u8 pat_p i)
+    if r < best_r
+      best_r = r; best_i = i
+    end
+    i += 1
+  end
+  best_i
+
+io _awk_find_lit (hp, hl, pat_p, pat_l, a_idx, a_byte, g_idx, g_byte) -> i64
+  if pat_l <= 0; return 0; end
+  if pat_l == 1; return mem_find_u8 hp hl a_byte; end
+  if hl < pat_l; return -1; end
+  tail_need = pat_l - 1 - a_idx
+  pos = a_idx
+  limit = hl - tail_need
+  while pos < limit
+    hit = mem_find_u8 (hp + pos) (limit - pos) a_byte
+    if hit < 0; return -1; end
+    cand = pos + hit - a_idx
+    if (ptr_read_u8 hp (cand + g_idx)) == g_byte
+      if (mem_eq (hp + cand) pat_p pat_l) != 0
+        return cand
+      end
+    end
+    pos = pos + hit + 1
+  end
+  -1
+
+# Detect if statement `act` is a pure scalar variable increment `{ v++ }` / `{ ++v }` / `{ v += 1 }`
+# (returns user var_id >= 14, or -1 otherwise).
+io _awk_is_simple_counter_act (prog:AwkProg, act) -> i64
+  if act < 0; return -1; end
+  op_v:vec = prog.op; a_v:vec = prog.a; b_v:vec = prog.b; c_v:vec = prog.c; el_v:vec = prog.elems
+  s = act
+  if op_v[s] == 40
+    if b_v[s] != 1; return -1; end
+    s = el_v[a_v[s]]
+  end
+  if op_v[s] != 41; return -1; end
+  e = a_v[s]
+  if op_v[e] == 12
+    # E_INCDEC(a=tgt, c=kind): kind 1=PRE_INC, 3=POST_INC
+    k = c_v[e]
+    if k != 1 && k != 3; return -1; end
+    tgt = a_v[e]
+    if op_v[tgt] == 4 && a_v[tgt] >= 14
+      return a_v[tgt]
+    end
+  elif op_v[e] == 11 && c_v[e] == 1
+    # E_ASSIGN(a=tgt, b=rhs, c=1 (+=))
+    tgt = a_v[e]; rhs = b_v[e]
+    if op_v[tgt] == 4 && a_v[tgt] >= 14 && op_v[rhs] == 1 && a_v[rhs] == 1
+      return a_v[tgt]
+    end
+  end
+  -1
+
+# Detect if single unconditional rule is `{ print $c1, $c2, ... }` with 1..8 constant fields <= 32 & no redir.
+# Populates `fidxs[0..nargs)` and returns `nargs` (or 0 if not eligible).
+io _awk_detect_print_fields (prog:AwkProg, act, fidxs:i64[]) -> i64
+  if act < 0; return 0; end
+  op_v:vec = prog.op; a_v:vec = prog.a; b_v:vec = prog.b; c_v:vec = prog.c; el_v:vec = prog.elems
+  s = act
+  if op_v[s] == 40
+    if b_v[s] != 1; return 0; end
+    s = el_v[a_v[s]]
+  end
+  if op_v[s] != 42 || c_v[s] != 0
+    return 0
+  end
+  argc = b_v[s]
+  if argc < 1 || argc > 8
+    return 0
+  end
+  st = a_v[s]
+  for k 0 argc
+    en = el_v[st + k]
+    if op_v[en] != 5 || b_v[en] < 0 || b_v[en] > 32
+      return 0
+    end
+    fidxs[k] = b_v[en]
+  end
+  argc
+
+# Ultra-fast zero-dispatch streaming field projection on chunk `bp[0..blen)`.
+io _awk_run_print_fields_chunk (vm:AwkVm, bp, blen, fidxs:i64[], nargs, max_f)
+  ofs_p = bytes_ptr vm.ofs_b; ofs_l = bytes_len vm.ofs_b
+  ors_p = bytes_ptr vm.ors_b; ors_l = bytes_len vm.ors_b
+  single_ofs = if ofs_l == 1 then (ptr_read_u8 ofs_p 0) else -1 end
+  single_ors = if ors_l == 1 then (ptr_read_u8 ors_p 0) else -1 end
+  fs_mode = vm.fs_mode; fs_ch = vm.fs_char
+  out_b = vm.out_buf
+  # Flush any prior output so we can write directly into raw `out_p[0..out_cap)`!
+  if (bytes_len out_b) > 0
+    io_write 1 (bytes_ptr out_b) (bytes_len out_b)
+    bytes_clear out_b
+  end
+  out_p = bytes_ptr out_b
+  out_pos = 0
+  out_cap = 262144
+  fp = array i64 36
+  fl = array i64 36
+  pos = 0
+  lines = 0
+  while pos < blen
+    nl = mem_find_u8 (bp + pos) (blen - pos) '\n'
+    lp = bp + pos
+    ll = if nl < 0 then (blen - pos) else nl end
+    pos = if nl < 0 then blen else (pos + nl + 1) end
+    lines += 1
+    nf = 0
+    if max_f > 0
+      if fs_mode == 0
+        i = 0
+        while i < ll && nf < max_f
+          while i < ll
+            c = ptr_read_u8 lp i
+            if c != ' ' && c != '\t'
+              break
+            end
+            i += 1
+          end
+          if i >= ll; break; end
+          st = i
+          while i < ll
+            c = ptr_read_u8 lp i
+            if c == ' ' || c == '\t'
+              break
+            end
+            i += 1
+          end
+          nf += 1
+          fp[nf] = lp + st
+          fl[nf] = i - st
+        end
+      else
+        if ll > 0
+          i = 0
+          while nf < max_f
+            hit = mem_find_u8 (lp + i) (ll - i) fs_ch
+            nf += 1
+            if hit < 0
+              fp[nf] = lp + i; fl[nf] = ll - i
+              break
+            else
+              fp[nf] = lp + i; fl[nf] = hit
+              i += hit + 1
+              if i > ll; break; end
+            end
+          end
+        end
+      end
+    end
+    # Ensure room for this line in out_p (flush if near capacity; handle huge lines safely)
+    est = ll + nargs * (ofs_l + 4) + ors_l + 16
+    if est > out_cap
+      if out_pos > 0
+        io_write 1 out_p out_pos; out_pos = 0
+      end
+      k = 0
+      while k < nargs
+        if k > 0 && ofs_l > 0; bytes_push out_b ofs_p ofs_l; end
+        fi = fidxs[k]
+        if fi == 0
+          if ll > 0; bytes_push out_b lp ll; end
+        elif fi <= nf
+          if fl[fi] > 0; bytes_push out_b fp[fi] fl[fi]; end
+        end
+        k += 1
+      end
+      if ors_l > 0; bytes_push out_b ors_p ors_l; end
+      if (bytes_len out_b) > 0
+        io_write 1 (bytes_ptr out_b) (bytes_len out_b)
+        bytes_clear out_b
+      end
+      out_p = bytes_ptr out_b
+    else
+      if out_pos + est > out_cap
+        io_write 1 out_p out_pos
+        out_pos = 0
+      end
+      k = 0
+      while k < nargs
+        if k > 0
+          if single_ofs >= 0
+            ptr_write_u8 out_p out_pos single_ofs; out_pos += 1
+          elif ofs_l > 0
+            mem_copy (out_p + out_pos) ofs_p ofs_l; out_pos += ofs_l
+          end
+        end
+        fi = fidxs[k]
+        if fi == 0
+          if ll > 0; mem_copy (out_p + out_pos) lp ll; out_pos += ll; end
+        elif fi <= nf
+          f_len = fl[fi]
+          if f_len > 0; mem_copy (out_p + out_pos) fp[fi] f_len; out_pos += f_len; end
+        end
+        k += 1
+      end
+      if single_ors >= 0
+        ptr_write_u8 out_p out_pos single_ors; out_pos += 1
+      elif ors_l > 0
+        mem_copy (out_p + out_pos) ors_p ors_l; out_pos += ors_l
+      end
+    end
+  end
+  if out_pos > 0
+    io_write 1 out_p out_pos
+  end
+  vm.nr += lines
+  vm.fnr += lines
+
+# Process a single line-aligned chunk `ip[0..il)` through general AWK rules (RS == "\n").
+# Returns 0=ok, 4=exit, 6=nextfile, 99=RS changed mid-stream (caller must fallback).
+io _awk_run_rules_chunk (vm:AwkVm, prog:AwkProg, ip, il) -> i64
+  nrules = vec_len prog.rules_pat
+  rp_v:vec = prog.rules_pat
+  rp2_v:vec = prog.rules_pat2
+  ra_v:vec = prog.rules_act
+  ir_v:vec = vm.rule_in_range
+  pos = 0
+  while pos < il
+    nl = mem_find_u8 (ip + pos) (il - pos) '\n'
+    lp = ip + pos
+    ll = if nl < 0 then (il - pos) else nl end
+    pos = if nl < 0 then il else (pos + nl + 1) end
+    vm.nr += 1
+    vm.fnr += 1
+    vm.line_ptr = lp
+    vm.line_len = ll
+    vm.fields_dirty = 1
+    bytes_clear vm.str_tmp
+
+    for ri 0 nrules
+      pat1 = rp_v[ri]
+      pat2 = rp2_v[ri]
+      hit = 0
+      if pat2 < 0
+        hit = eval_pat_hit vm prog pat1
+      else
+        if ir_v[ri] == 0
+          if (eval_pat_hit vm prog pat1) != 0
+            hit = 1
+            if (eval_pat_hit vm prog pat2) == 0
+              ir_v[ri] = 1
+            end
+          end
+        else
+          hit = 1
+          if (eval_pat_hit vm prog pat2) != 0
+            ir_v[ri] = 0
+          end
+        end
+      end
+      if hit != 0
+        exec_stmt vm prog ra_v[ri]
+        match vm.flow
+          3 =>
+            vm.flow = 0
+            break
+          6 =>
+            vm.flow = 0
+            return 6
+          4 => return 4
+        end
+      end
+    end
+    if vm.flow == 4
+      return 4
+    end
+    if vm.rs_mode != 0
+      # Rare case: rule mutated RS mid-file — return offset so caller finishes via general loop
+      vm.in_pos = pos
+      return 99
+    end
+  end
+  0
+
+# Process the currently active input stream or buffer.
 io vm_exec_active_input (vm:AwkVm, prog:AwkProg)
+  # Streaming 256 KiB O(1)-RSS path when RS == "\n" and no getline!
+  if vm.stream_fd >= 0
+    fd = vm.stream_fd
+    do_close = vm.stream_close
+    buf = vm.stream_buf
+    cap = 262144
+    bp = bytes_ptr buf
+    carry = 0
+
+    # Classify ultra-fast specialized chunk modes ONCE per input file
+    nrules = vec_len prog.rules_pat
+    rp_v:vec = prog.rules_pat
+    rp2_v:vec = prog.rules_pat2
+    ra_v:vec = prog.rules_act
+    op_v:vec = prog.op; b_v:vec = prog.b; c_v:vec = prog.c
+
+    # Mode 1: `/literal/ { c++ }` pure NEON rarest-anchor counting
+    lit_cnt_vid = -1
+    lit_p = 0; lit_l = 0; lit_ai = 0; lit_ab = 0; lit_gi = 0; lit_gb = 0
+    # Mode 2: `{ print $c1, $c2, ... }` direct field projection
+    pf_nargs = 0; pf_max_f = 0
+    pf_idxs = array i64 8
+
+    if nrules == 1 && rp2_v[0] < 0
+      pat1 = rp_v[0]
+      act1 = ra_v[0]
+      if pat1 >= 0 && op_v[pat1] == 3
+        pp = (bytes_ptr prog.strbuf) + b_v[pat1]
+        pl = c_v[pat1]
+        if (_awk_is_lit_regex pp pl) != 0
+          cvid = _awk_is_simple_counter_act prog act1
+          if cvid >= 14
+            lit_cnt_vid = cvid
+            lit_p = pp; lit_l = pl
+            lit_ai = _awk_pick_anchor pp pl
+            lit_ab = ptr_read_u8 pp lit_ai
+            lit_gi = if lit_ai == 0 then (if pl > 1 then (pl - 1) else 0 end) else 0 end
+            lit_gb = ptr_read_u8 pp lit_gi
+          end
+        end
+      elif pat1 < 0 && vm.fs_mode <= 1
+        pf_nargs = _awk_detect_print_fields prog act1 pf_idxs
+        if pf_nargs > 0
+          for k 0 pf_nargs
+            if pf_idxs[k] > pf_max_f
+              pf_max_f = pf_idxs[k]
+            end
+          end
+        end
+      end
+    end
+
+    # Pre-coerce counter var for Mode 1
+    lit_hits = 0
+    stop_early = 0
+    rs_fallback = 0
+    rs_rem_b = 0
+
+    while stop_early == 0
+      if carry >= cap
+        ncap = cap * 2
+        nb = bytes_new ncap
+        mem_copy (bytes_ptr nb) bp carry
+        buf = nb; vm.stream_buf = nb
+        bp = bytes_ptr buf; cap = ncap
+      end
+      got = io_read fd (bp + carry) (cap - carry)
+      if got <= 0
+        break
+      end
+      tot = carry + got
+      cut = tot - 1
+      while cut >= 0 && (ptr_read_u8 bp cut) != '\n'
+        cut -= 1
+      end
+      if cut >= 0
+        ready = cut + 1
+        if lit_cnt_vid >= 14
+          # Mode 1: jump from literal hit to next line end via NEON rarest anchor!
+          pos = 0
+          while pos < ready
+            hit = _awk_find_lit (bp + pos) (ready - pos) lit_p lit_l lit_ai lit_ab lit_gi lit_gb
+            if hit < 0; break; end
+            lit_hits += 1
+            after = pos + hit + lit_l
+            nl = mem_find_u8 (bp + after) (ready - after) '\n'
+            pos = if nl < 0 then ready else (after + nl + 1) end
+          end
+          clines = mem_count_u8 bp ready '\n'
+          vm.nr += clines; vm.fnr += clines
+        elif pf_nargs > 0
+          _awk_run_print_fields_chunk vm bp ready pf_idxs pf_nargs pf_max_f
+        else
+          rc = _awk_run_rules_chunk vm prog bp ready
+          if rc == 4 || rc == 6
+            stop_early = 1
+          elif rc == 99
+            # Rule changed RS mid-stream: capture remaining bytes of this chunk + rest of fd
+            rs_rem_b = bytes_new (tot - vm.in_pos + 65536)
+            if tot > vm.in_pos
+              bytes_push rs_rem_b (bp + vm.in_pos) (tot - vm.in_pos)
+            end
+            tail_b = io_read_all fd
+            if tail_b != 0 && (bytes_len tail_b) > 0
+              bytes_push rs_rem_b (bytes_ptr tail_b) (bytes_len tail_b)
+            end
+            rs_fallback = 1
+            stop_early = 1
+          end
+        end
+        rem = tot - ready
+        if rem > 0 && stop_early == 0
+          mem_copy bp (bp + ready) rem
+        end
+        carry = rem
+      else
+        carry = tot
+      end
+    end
+
+    if carry > 0 && stop_early == 0
+      if lit_cnt_vid >= 14
+        if (_awk_find_lit bp carry lit_p lit_l lit_ai lit_ab lit_gi lit_gb) >= 0
+          lit_hits += 1
+        end
+        vm.nr += 1; vm.fnr += 1
+      elif pf_nargs > 0
+        _awk_run_print_fields_chunk vm bp carry pf_idxs pf_nargs pf_max_f
+      else
+        rc = _awk_run_rules_chunk vm prog bp carry
+        if rc == 99 && carry > vm.in_pos
+          rs_rem_b = bytes_new (carry - vm.in_pos + 16)
+          bytes_push rs_rem_b (bp + vm.in_pos) (carry - vm.in_pos)
+          rs_fallback = 1
+        end
+      end
+    end
+
+    if lit_cnt_vid >= 14 && lit_hits > 0
+      vt:vec = vm.v_tag; vn:vec = vm.v_num
+      cur_t = vt[lit_cnt_vid]
+      if cur_t == 0
+        vt[lit_cnt_vid] = 1; vn[lit_cnt_vid] = lit_hits
+      elif cur_t == 1 || cur_t == 3
+        vt[lit_cnt_vid] = 1; vn[lit_cnt_vid] = vn[lit_cnt_vid] + lit_hits
+      else
+        vm_get_var vm lit_cnt_vid
+        rv_coerce_num vm
+        if vm.rv_tag == 1
+          vt[lit_cnt_vid] = 1; vn[lit_cnt_vid] = vm.rv_num + lit_hits
+        else
+          vt[lit_cnt_vid] = 4; vn[lit_cnt_vid] = f64_add vm.rv_num (f64_from_i64 lit_hits)
+        end
+      end
+    end
+
+    if do_close != 0
+      io_close fd
+    end
+    vm.stream_fd = -1
+    vm.stream_close = 0
+
+    if rs_fallback != 0
+      vm.in_ptr = bytes_ptr rs_rem_b
+      vm.in_len = bytes_len rs_rem_b
+      vm.in_pos = 0
+      vm.in_active = 1
+      # Fall through to general RS loop below!
+    else
+      vm.in_active = 0
+      return
+    end
+  end
+
   if vm.in_len == 0
     vm.in_active = 0
     return
   end
   # Blazing fast path when RS == "\n", no getline, and starting at pos == 0!
   if vm.rs_mode == 0 && prog.uses_getline == 0 && vm.in_pos == 0
-    ip = vm.in_ptr
-    il = vm.in_len
-    nrules = vec_len prog.rules_pat
-    rp_v:vec = prog.rules_pat
-    rp2_v:vec = prog.rules_pat2
-    ra_v:vec = prog.rules_act
-    ir_v:vec = vm.rule_in_range
-
-    for_lines lp ll in ip il
-      vm.nr += 1
-      vm.fnr += 1
-      vm.line_ptr = lp
-      vm.line_len = ll
-      vm.fields_dirty = 1
-      bytes_clear vm.str_tmp
-
-      for ri 0 nrules
-        pat1 = rp_v[ri]
-        pat2 = rp2_v[ri]
-        hit = 0
-        if pat2 < 0
-          hit = eval_pat_hit vm prog pat1
-        else
-          if ir_v[ri] == 0
-            if (eval_pat_hit vm prog pat1) != 0
-              hit = 1
-              if (eval_pat_hit vm prog pat2) == 0
-                ir_v[ri] = 1
-              end
-            end
-          else
-            hit = 1
-            if (eval_pat_hit vm prog pat2) != 0
-              ir_v[ri] = 0
-            end
-          end
-        end
-        if hit != 0
-          exec_stmt vm prog ra_v[ri]
-          match vm.flow
-            3 =>
-              vm.flow = 0
-              break
-            6 =>
-              vm.flow = 0
-              vm.in_active = 0
-              return
-            4 => return
-          end
-        end
-      end
-      if vm.flow == 4
-        return
-      end
+    rc = _awk_run_rules_chunk vm prog vm.in_ptr vm.in_len
+    if rc == 99
+      # Fall through to general loop below from vm.in_pos!
+      0
+    else
+      vm.in_active = 0
+      return
     end
-    vm.in_active = 0
-    return
   end
 
   # General record loop (supports custom RS, RS="" paragraph mode, and getline advancing in_pos!)

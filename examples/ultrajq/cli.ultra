@@ -29,27 +29,185 @@ io jq_emit_result (ar:JqArena, cfg:JqCfg, node_id, out:bytes)
     bytes_push_u8 out '\n'
   end
 
-io jq_run_stream (ar:JqArena, ast:JqAst, root_expr, cfg:JqCfg, in_ptr, in_len, out:bytes, status_box, slurp_v)
-  tmp = bytes_new 64
-  had_err = 0
-  first = 1
+# Check if AST node `nid` is a pure top-level `.[]` iterator (`ITER` or `CHAIN(ID, ITER)`).
+io _jq_is_pure_iter (ast:JqAst, nid) -> i64
+  op = vec_get ast.op nid
+  if op == 5
+    return 1
+  end
+  if op == 18
+    la = vec_get ast.a nid
+    rb = vec_get ast.b nid
+    if (vec_get ast.op la) == 0 && (vec_get ast.op rb) == 5
+      return 1
+    end
+  end
+  0
+
+# If `root_expr` streams over a top-level array (`.[]`, `.[].field`, `.[] | expr`),
+# returns the per-element expression AST id (or -1 if not a top-level `.[]` stream).
+io _jq_extract_iter_rhs (ast:JqAst, nid) -> i64
+  if (_jq_is_pure_iter ast nid) != 0
+    return ast_mk ast 0 0 0 0
+  end
+  op = vec_get ast.op nid
+  if op == 1 || op == 18
+    la = vec_get ast.a nid
+    rb = vec_get ast.b nid
+    if (_jq_is_pure_iter ast la) != 0
+      return rb
+    end
+    sub = _jq_extract_iter_rhs ast la
+    if sub >= 0
+      return ast_mk ast op sub rb 0
+    end
+  end
+  -1
+
+# O(1)-arena streaming execution of a top-level JSON array `[ e0, e1, ... ]` when filter starts with `.[]`!
+# Returns 1 if handled as a single top-level array (even on parse error, setting status_box[0]=5),
+# or 0 if caller should fall back to general stream parsing.
+io jq_try_stream_top_array (ar:JqArena, ast:JqAst, elem_expr, cfg:JqCfg, in_ptr, in_len, out:bytes, status_box) -> i64
   pos = jq_skip_ws_pos in_ptr in_len 0
-  while pos < in_len && had_err == 0
-    end_pos = in_len
-    doc = -1
-    if first != 0
-      first = 0
-      doc = jq_parse_doc ar (in_ptr + pos) (in_len - pos) tmp
-      if doc < 0
-        end_pos = jq_next_doc_end in_ptr in_len pos
-        if end_pos < in_len
-          doc = jq_parse_doc ar (in_ptr + pos) (end_pos - pos) tmp
+  if pos >= in_len || (ptr_read_u8 in_ptr pos) != '['
+    return 0
+  end
+  # Check if `elem_expr` is a direct `.field` (op==3) for zero-dispatch object lookup!
+  is_direct_field = if (vec_get ast.op elem_expr) == 3 then 1 else 0 end
+  fld_p = if is_direct_field != 0 then ((bytes_ptr ast.strbuf) + (vec_get ast.a elem_expr)) else 0 end
+  fld_l = if is_direct_field != 0 then (vec_get ast.b elem_expr) else 0 end
+
+  tmp = bytes_new 256
+  pos_box = array i64 1
+  res = vec_new 16
+  i = jq_skip_ws_pos in_ptr in_len (pos + 1)
+  if i >= in_len
+    jq_err_msg "parse error: Invalid JSON" 25
+    SET_ERR; ptr_write_i64 status_box 0 5
+    return 1
+  end
+  if (ptr_read_u8 in_ptr i) == ']'
+    tail = jq_skip_ws_pos in_ptr in_len (i + 1)
+    if tail != in_len
+      # Multi-document stream starting with `[]`: let general parser handle it
+      return 0
+    end
+    INC_DOCS
+    return 1
+  end
+
+  while 1 == 1
+    jq_arena_reset ar
+    pos_box[0] = i
+    enode = jq_parse_val_direct ar in_ptr in_len pos_box tmp 0
+    if enode < 0
+      jq_err_msg "parse error: Invalid JSON" 25
+      SET_ERR; ptr_write_i64 status_box 0 5
+      return 1
+    end
+    if is_direct_field != 0
+      # Direct zero-dispatch `.field` lookup!
+      etag = jq_node_tag ar enode
+      vnode = 0
+      if etag == 7
+        ps = jq_node_a ar enode; pc = jq_node_b ar enode
+        j = 0
+        while j < pc
+          ek = vec_get ar.elems (ps + (j << 1))
+          if (jq_str_len ar ek) == fld_l && (mem_eq (jq_str_ptr ar ek) fld_p fld_l == 1)
+            vnode = vec_get ar.elems (ps + (j << 1) + 1)
+            break
+          end
+          j += 1
         end
+      elif etag == 0
+        vnode = 0
+      else
+        # Non-object element -> delegate to jq_eval for exact jq error/optional semantics
+        vec_trunc res 0
+        jq_eval ar ast elem_expr enode res
+        nr = vec_len res
+        for k 0 nr
+          nid = vec_get res k
+          jq_emit_result ar cfg nid out
+          ptr_write_i64 status_box 8 1
+          ptr_write_i64 status_box 16 (jq_is_truthy ar nid)
+        end
+        vnode = -1
+      end
+      if vnode >= 0
+        jq_emit_result ar cfg vnode out
+        ptr_write_i64 status_box 8 1
+        ptr_write_i64 status_box 16 (jq_is_truthy ar vnode)
       end
     else
-      end_pos = jq_next_doc_end in_ptr in_len pos
-      doc = jq_parse_doc ar (in_ptr + pos) (end_pos - pos) tmp
+      vec_trunc res 0
+      jq_eval ar ast elem_expr enode res
+      nr = vec_len res
+      for k 0 nr
+        nid = vec_get res k
+        jq_emit_result ar cfg nid out
+        ptr_write_i64 status_box 8 1
+        ptr_write_i64 status_box 16 (jq_is_truthy ar nid)
+      end
     end
+    if (bytes_len out) >= 196608
+      io_write 1 (bytes_ptr out) (bytes_len out)
+      bytes_clear out
+    end
+
+    i = jq_skip_ws_pos in_ptr in_len pos_box[0]
+    if i >= in_len
+      jq_err_msg "parse error: Invalid JSON" 25
+      SET_ERR; ptr_write_i64 status_box 0 5
+      return 1
+    end
+    sep = ptr_read_u8 in_ptr i
+    if sep == ','
+      i += 1
+    elif sep == ']'
+      tail = jq_skip_ws_pos in_ptr in_len (i + 1)
+      if tail != in_len
+        # Trailing tokens after `]`: either NDJSON stream or syntax error
+        # Parse remaining documents cleanly via standard loop!
+        INC_DOCS
+        jq_arena_reset ar
+        return 2 + tail
+      end
+      INC_DOCS
+      return 1
+    else
+      jq_err_msg "parse error: Invalid JSON" 25
+      SET_ERR; ptr_write_i64 status_box 0 5
+      return 1
+    end
+  end
+  1
+
+io jq_run_stream (ar:JqArena, ast:JqAst, root_expr, cfg:JqCfg, in_ptr, in_len, out:bytes, status_box, slurp_v)
+  start_pos = 0
+  if cfg.slurp == 0
+    iter_rhs = _jq_extract_iter_rhs ast root_expr
+    if iter_rhs >= 0
+      rc = jq_try_stream_top_array ar ast iter_rhs cfg in_ptr in_len out status_box
+      if rc == 1
+        return
+      elif rc >= 2
+        start_pos = rc - 2
+      end
+    end
+  end
+  tmp = bytes_new 256
+  res = vec_new 16
+  pos_box = array i64 1
+  had_err = 0
+  pos = jq_skip_ws_pos in_ptr in_len start_pos
+  while pos < in_len && had_err == 0
+    if cfg.slurp == 0
+      jq_arena_reset ar
+    end
+    pos_box[0] = pos
+    doc = jq_parse_val_direct ar in_ptr in_len pos_box tmp 0
     if doc < 0
       jq_err_msg "parse error: Invalid JSON" 25
       SET_ERR
@@ -57,12 +215,12 @@ io jq_run_stream (ar:JqArena, ast:JqAst, root_expr, cfg:JqCfg, in_ptr, in_len, o
       had_err = 1
       break
     end
-    pos = jq_skip_ws_pos in_ptr in_len end_pos
+    pos = jq_skip_ws_pos in_ptr in_len pos_box[0]
     INC_DOCS
     if cfg.slurp != 0
       vec_push slurp_v doc
     else
-      res = vec_new 16
+      vec_trunc res 0
       jq_eval ar ast root_expr doc res
       nr = vec_len res
       for i 0 nr
@@ -70,6 +228,10 @@ io jq_run_stream (ar:JqArena, ast:JqAst, root_expr, cfg:JqCfg, in_ptr, in_len, o
         jq_emit_result ar cfg nid out
         ptr_write_i64 status_box 8 1
         ptr_write_i64 status_box 16 (jq_is_truthy ar nid)
+      end
+      if (bytes_len out) >= 196608
+        io_write 1 (bytes_ptr out) (bytes_len out)
+        bytes_clear out
       end
     end
   end
@@ -142,7 +304,7 @@ io jq_cli_main () -> i64
       jq_err_msg "compile error: invalid filter" 29
       3
     else
-      out = bytes_new 65536
+      out = bytes_new 262144
       # status_box[0] = err_rc, status_box[8] = any_emitted, status_box[16] = last_truthy
       status_box = array i64 3
       slurp_v = vec_new 16

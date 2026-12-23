@@ -44,7 +44,70 @@ io fp_line_start_offset (ip, il, target_lno) -> i64
   end
   pos
 
-# Fast Path 1: whole-buffer literal `s/lit/repl/g` via NEON `mem_find`.
+# Rarity score for anchor byte selection (lower = rarer in logs/prose/code -> fewer NEON hits!).
+io _sed_byte_rarity (c) -> i64
+  if c == ' ' || c == '\n' || c == 'e' || c == 't' || c == 'a' || c == 'o' || c == 'i' || c == 'n' || c == 's' || c == 'r'
+    return 100
+  end
+  if c >= '0' && c <= '9'
+    return 90
+  end
+  if c == 'E' || c == 'T' || c == 'A' || c == 'O' || c == 'I' || c == 'N' || c == 'S' || c == 'R' || c == '_' || c == '-' || c == '/' || c == '=' || c == '.' || c == ':'
+    return 75
+  end
+  if c >= 'a' && c <= 'z'
+    return 50
+  end
+  if c >= 'A' && c <= 'Z'
+    return 25
+  end
+  10
+
+# Pick rarest anchor byte index in `pat_p[0..pat_l)`.
+io _sed_pick_anchor (pat_p, pat_l) -> i64
+  best_i = 0
+  best_r = 999
+  i = 0
+  while i < pat_l
+    r = _sed_byte_rarity (ptr_read_u8 pat_p i)
+    if r < best_r
+      best_r = r
+      best_i = i
+    end
+    i += 1
+  end
+  best_i
+
+# NEON-accelerated literal substring search using rarest anchor byte + 2nd-byte guard + `mem_eq`.
+io _sed_find_lit (hp, hl, pat_p, pat_l, a_idx, a_byte, g_idx, g_byte) -> i64
+  if pat_l <= 0
+    return 0
+  end
+  if pat_l == 1
+    return mem_find_u8 hp hl a_byte
+  end
+  if hl < pat_l
+    return -1
+  end
+  tail_need = pat_l - 1 - a_idx
+  pos = a_idx
+  limit = hl - tail_need
+  while pos < limit
+    hit = mem_find_u8 (hp + pos) (limit - pos) a_byte
+    if hit < 0
+      return -1
+    end
+    cand = pos + hit - a_idx
+    if (ptr_read_u8 hp (cand + g_idx)) == g_byte
+      if (mem_eq (hp + cand) pat_p pat_l) != 0
+        return cand
+      end
+    end
+    pos = pos + hit + 1
+  end
+  -1
+
+# Fast Path 1: whole-buffer literal `s/lit/repl/g` via rarest-anchor NEON `mem_find_u8`.
 io fp_lit_sub_g (cfg:SedCfg, ip, il, out_buf)
   arg1_v:vec = cfg.c_arg1
   pb_v:vec = cfg.re_pat_b
@@ -55,10 +118,14 @@ io fp_lit_sub_g (cfg:SedCfg, ip, il, out_buf)
   pat_l = bytes_len pb
   rp = rp_v[0]
   rl = rl_v[0]
+  a_idx = _sed_pick_anchor pat_p pat_l
+  a_byte = ptr_read_u8 pat_p a_idx
+  g_idx = if a_idx == 0 then (if pat_l > 1 then (pat_l - 1) else 0 end) else 0 end
+  g_byte = ptr_read_u8 pat_p g_idx
 
   pos = 0
   while pos < il
-    hit = mem_find (ip + pos) (il - pos) pat_p pat_l
+    hit = _sed_find_lit (ip + pos) (il - pos) pat_p pat_l a_idx a_byte g_idx g_byte
     if hit < 0
       bytes_push out_buf (ip + pos) (il - pos)
       return 0
@@ -73,7 +140,7 @@ io fp_lit_sub_g (cfg:SedCfg, ip, il, out_buf)
   end
   0
 
-# Fast Path 2: whole-buffer literal `s/lit/repl/` (first per line) via NEON `mem_find` + `mem_find_u8`.
+# Fast Path 2: whole-buffer literal `s/lit/repl/` (first per line) via rarest-anchor NEON.
 io fp_lit_sub_1 (cfg:SedCfg, ip, il, out_buf)
   arg1_v:vec = cfg.c_arg1
   pb_v:vec = cfg.re_pat_b
@@ -84,10 +151,14 @@ io fp_lit_sub_1 (cfg:SedCfg, ip, il, out_buf)
   pat_l = bytes_len pb
   rp = rp_v[0]
   rl = rl_v[0]
+  a_idx = _sed_pick_anchor pat_p pat_l
+  a_byte = ptr_read_u8 pat_p a_idx
+  g_idx = if a_idx == 0 then (if pat_l > 1 then (pat_l - 1) else 0 end) else 0 end
+  g_byte = ptr_read_u8 pat_p g_idx
 
   pos = 0
   while pos < il
-    hit = mem_find (ip + pos) (il - pos) pat_p pat_l
+    hit = _sed_find_lit (ip + pos) (il - pos) pat_p pat_l a_idx a_byte g_idx g_byte
     if hit < 0
       bytes_push out_buf (ip + pos) (il - pos)
       return 0
@@ -226,11 +297,15 @@ io fp_filter_pat (cfg:SedCfg, ip, il, out_buf, keep_match)
     pb = pb_v[re_id]
     pat_p = bytes_ptr pb
     pat_l = bytes_len pb
+    a_idx = _sed_pick_anchor pat_p pat_l
+    a_byte = ptr_read_u8 pat_p a_idx
+    g_idx = if a_idx == 0 then (if pat_l > 1 then (pat_l - 1) else 0 end) else 0 end
+    g_byte = ptr_read_u8 pat_p g_idx
     if emit_on_match != 0
-      # Whole-buffer NEON jump-from-match-to-match!
+      # Whole-buffer rarest-anchor NEON jump-from-match-to-match!
       pos = 0
       while pos < il
-        hit = mem_find (ip + pos) (il - pos) pat_p pat_l
+        hit = _sed_find_lit (ip + pos) (il - pos) pat_p pat_l a_idx a_byte g_idx g_byte
         if hit < 0; return 0; end
         m = pos + hit
         # Scan backward for line start
@@ -247,11 +322,11 @@ io fp_filter_pat (cfg:SedCfg, ip, il, out_buf, keep_match)
       end
       return 0
     else
-      # Whole-buffer NEON delete matching lines!
+      # Whole-buffer rarest-anchor NEON delete matching lines!
       emit_from = 0
       pos = 0
       while pos < il
-        hit = mem_find (ip + pos) (il - pos) pat_p pat_l
+        hit = _sed_find_lit (ip + pos) (il - pos) pat_p pat_l a_idx a_byte g_idx g_byte
         if hit < 0
           if emit_from < il
             bytes_push out_buf (ip + emit_from) (il - emit_from)

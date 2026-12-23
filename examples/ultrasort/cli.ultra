@@ -20,21 +20,155 @@ io sort_read_stdin () -> i64
   end
   b
 
-# Split buffer (ptr, len) into records delimited by `delim` ('\n' or '\0') using SIMD `mem_find_u8`.
-io split_lines (ls:LineStore, ptr, len, delim)
+# Count records delimited by `delim` in buffer (ptr, len) using NEON/SSE2 `mem_count_u8`.
+io count_lines_buf (ptr, len, delim) -> i64
+  if len <= 0
+    return 0
+  end
+  c = mem_count_u8 ptr len delim
+  if (ptr_read_u8 ptr (len - 1)) != delim
+    c += 1
+  end
+  c
+
+io _split_worker (arg:SortSplitArg) -> i64
+  ptr = arg.buf; s = arg.start; e = arg.stop; delim = arg.delim
+  if arg.mode == 0
+    # Pass 1: count lines in [s..e)
+    if e <= s
+      arg.count = 0
+      return 0
+    end
+    c = mem_count_u8 (ptr + s) (e - s) delim
+    if (ptr_read_u8 ptr (e - 1)) != delim
+      c += 1
+    end
+    arg.count = c
+    return 0
+  end
+  # Pass 2: fill raw offs_p/lens_p at [out_base..) and track max_len
+  offs_p = arg.offs_p; lens_p = arg.lens_p
+  idx = arg.out_base
+  ml = 0
+  pos = s
+  while pos < e
+    hit = mem_find_u8 (ptr + pos) (e - pos) delim
+    if hit < 0
+      ll = e - pos
+      if ll > ml; ml = ll; end
+      ptr_write_i64 offs_p (idx << 3) (ptr + pos)
+      ptr_write_i64 lens_p (idx << 3) ll
+      idx += 1
+      break
+    else
+      if hit > ml; ml = hit; end
+      ptr_write_i64 offs_p (idx << 3) (ptr + pos)
+      ptr_write_i64 lens_p (idx << 3) hit
+      idx += 1
+      pos += hit + 1
+    end
+  end
+  arg.max_len = ml
+  0
+
+# Fill raw `offs_p`/`lens_p` starting at `out_base` for buffer (ptr, len); returns count written
+# and updates `ls.max_len`.
+io fill_lines_buf (ls:LineStore, out_base, ptr, len, delim) -> i64
+  offs_p = ls.offs_p; lens_p = ls.lens_p
+  if len <= 0
+    return 0
+  end
+  ncpu = cpu_count
+  if len >= 1048576 && ncpu >= 2
+    nw = if ncpu >= 8 then 8 elif ncpu >= 4 then 4 else 2 end
+    cuts = array i64 16
+    cuts[0] = 0; cuts[nw] = len
+    w = 1
+    while w < nw
+      guess = (len * w) / nw
+      prev = cuts[w - 1]
+      if guess < prev
+        guess = prev
+      end
+      if guess >= len
+        cuts[w] = len
+      else
+        hit = mem_find_u8 (ptr + guess) (len - guess) delim
+        cuts[w] = if hit < 0 then len else (guess + hit + 1) end
+      end
+      w += 1
+    end
+    args = vec_new nw
+    tids = array i64 16
+    w = 0
+    while w < nw
+      a = alloc SortSplitArg
+      a.buf = ptr; a.start = cuts[w]; a.stop = cuts[w + 1]; a.delim = delim
+      a.mode = 0; a.count = 0; a.max_len = 0; a.offs_p = offs_p; a.lens_p = lens_p; a.out_base = 0
+      vec_push args a
+      if w + 1 < nw
+        tids[w] = thread_spawn _split_worker a
+      else
+        _split_worker a
+      end
+      w += 1
+    end
+    w = 0
+    while w + 1 < nw
+      thread_join tids[w]
+      w += 1
+    end
+    acc = out_base
+    w = 0
+    while w < nw
+      a:SortSplitArg = args[w]
+      a.mode = 1
+      a.out_base = acc
+      acc += a.count
+      if w + 1 < nw
+        tids[w] = thread_spawn _split_worker a
+      else
+        _split_worker a
+      end
+      w += 1
+    end
+    w = 0
+    while w + 1 < nw
+      thread_join tids[w]
+      w += 1
+    end
+    w = 0
+    while w < nw
+      a:SortSplitArg = args[w]
+      if a.max_len > ls.max_len
+        ls.max_len = a.max_len
+      end
+      w += 1
+    end
+    return acc - out_base
+  end
+  idx = out_base
+  ml = ls.max_len
   pos = 0
   while pos < len
     hit = mem_find_u8 (ptr + pos) (len - pos) delim
     if hit < 0
-      vec_push ls.offs (ptr + pos)
-      vec_push ls.lens (len - pos)
+      ll = len - pos
+      if ll > ml; ml = ll; end
+      ptr_write_i64 offs_p (idx << 3) (ptr + pos)
+      ptr_write_i64 lens_p (idx << 3) ll
+      idx += 1
       break
     else
-      vec_push ls.offs (ptr + pos)
-      vec_push ls.lens hit
+      if hit > ml; ml = hit; end
+      ptr_write_i64 offs_p (idx << 3) (ptr + pos)
+      ptr_write_i64 lens_p (idx << 3) hit
+      idx += 1
       pos += hit + 1
     end
   end
+  ls.max_len = ml
+  idx - out_base
 
 # Set global ordering mode (`1=-n`, `2=-g`, `3=-h`, `4=-M`, `5=-V`), checking mutual exclusion!
 # Returns 0 on success, 1 on mutually exclusive flags (macOS sort exits 1).
@@ -216,6 +350,157 @@ io print_disorder (fname_p, fname_l, line_no, lp, ll)
   bytes_push out lp ll
   bytes_push_u8 out '\n'
   io_write 2 out
+
+io _sort_gather_worker (ctx:SortGatherCtx) -> i64
+  offs_p = ctx.offs_p; lens_p = ctx.lens_p; idxs_p = ctx.idxs_p
+  delim = ctx.delim; nlines = ctx.nlines; blk_lines = ctx.blk_lines; nblks = ctx.nblks
+  bufs_p = ctx.bufs_p; out_len_p = ctx.out_len_p
+  slot_gen_p = ctx.slot_gen_p; slot_rdy_p = ctx.slot_rdy_p
+  next_blk_p = ctx.next_blk_p
+  while 1 == 1
+    blk = atomic_fetch_add_i64 next_blk_p 0 1
+    if blk >= nblks
+      return 0
+    end
+    s = blk & 7
+    gen_off = s << 7
+    bk = 64
+    while (atomic_load_i64 slot_gen_p gen_off) != blk
+      sp = 0
+      while sp < bk
+        sp += 1
+      end
+      if bk < 8192
+        bk = bk << 1
+      end
+    end
+    bp = ptr_read_i64 bufs_p (s << 3)
+    lo = blk * blk_lines
+    hi = lo + blk_lines
+    if hi > nlines
+      hi = nlines
+    end
+    pos = 0
+    k = lo
+    while k < hi
+      cur = ptr_read_i64 idxs_p (k << 3)
+      lp = ptr_read_i64 offs_p (cur << 3)
+      ll = ptr_read_i64 lens_p (cur << 3)
+      if ll > 0
+        mem_copy (bp + pos) lp ll
+        pos += ll
+      end
+      ptr_write_u8 bp pos delim
+      pos += 1
+      k += 1
+    end
+    ptr_write_i64 out_len_p (s << 3) pos
+    atomic_store_i64 slot_rdy_p gen_off (blk + 1)
+  end
+  0
+
+io _write_sorted_stdout_mt (offs_p, lens_p, idxs_p, nlines, max_len, delim)
+  slot_cap = 524288
+  stride = max_len + 1
+  blk_lines = if stride > 0 then (slot_cap / stride) else 4096 end
+  if blk_lines > 4096
+    blk_lines = 4096
+  end
+  nblks = if blk_lines > 0 then ((nlines + blk_lines - 1) / blk_lines) else 0 end
+  if blk_lines < 64 || nblks < 4
+    out_buf = bytes_new slot_cap
+    out_p = bytes_ptr out_buf
+    out_pos = 0
+    delim_arr = array u8 1
+    delim_arr[0] = delim
+    for i 0 nlines
+      cur = ptr_read_i64 idxs_p (i << 3)
+      lp = ptr_read_i64 offs_p (cur << 3)
+      ll = ptr_read_i64 lens_p (cur << 3)
+      if ll + 1 > slot_cap
+        if out_pos > 0
+          io_write 1 out_p out_pos; out_pos = 0
+        end
+        if ll > 0
+          io_write 1 lp ll
+        end
+        io_write 1 delim_arr 1
+      else
+        if out_pos + ll + 1 > slot_cap
+          io_write 1 out_p out_pos; out_pos = 0
+        end
+        if ll > 0
+          mem_copy (out_p + out_pos) lp ll; out_pos += ll
+        end
+        ptr_write_u8 out_p out_pos delim; out_pos += 1
+      end
+    end
+    if out_pos > 0
+      io_write 1 out_p out_pos
+    end
+    return
+  end
+
+  # Allocate 8 x 512 KiB ring buffers (4 MiB total) + 128B-isolated atomic slot states
+  ring_b = bytes_new (8 * slot_cap)
+  ring_p = bytes_ptr ring_b
+  bufs_b = bytes_new (8 << 3); bufs_p = bytes_ptr bufs_b
+  olen_b = bytes_new (8 << 3); olen_p = bytes_ptr olen_b
+  sgen_b = bytes_new (8 << 7); sgen_p = bytes_ptr sgen_b
+  srdy_b = bytes_new (8 << 7); srdy_p = bytes_ptr srdy_b
+  nblk_b = bytes_new 128; nblk_p = bytes_ptr nblk_b
+  ptr_write_i64 nblk_p 0 0
+  for s 0 8
+    ptr_write_i64 bufs_p (s << 3) (ring_p + s * slot_cap)
+    ptr_write_i64 olen_p (s << 3) 0
+    ptr_write_i64 sgen_p (s << 7) s
+    ptr_write_i64 srdy_p (s << 7) 0
+  end
+
+  ctx = alloc SortGatherCtx
+  ctx.offs_p = offs_p; ctx.lens_p = lens_p; ctx.idxs_p = idxs_p
+  ctx.delim = delim; ctx.nlines = nlines; ctx.blk_lines = blk_lines; ctx.nblks = nblks
+  ctx.bufs_p = bufs_p; ctx.out_len_p = olen_p
+  ctx.slot_gen_p = sgen_p; ctx.slot_rdy_p = srdy_p; ctx.next_blk_p = nblk_p
+
+  ncpu = cpu_count
+  nw = if ncpu >= 4 then 4 else 2 end
+  tids = array i64 8
+  w = 0
+  while w < nw
+    tids[w] = thread_spawn _sort_gather_worker ctx
+    w += 1
+  end
+
+  blk = 0
+  while blk < nblks
+    s = blk & 7
+    gen_off = s << 7
+    want = blk + 1
+    bk = 32
+    while (atomic_load_i64 srdy_p gen_off) != want
+      sp = 0
+      while sp < bk
+        sp += 1
+      end
+      if bk < 4096
+        bk = bk << 1
+      end
+    end
+    bp = ptr_read_i64 bufs_p (s << 3)
+    ol = ptr_read_i64 olen_p (s << 3)
+    if ol > 0
+      io_write 1 bp ol
+    end
+    atomic_store_i64 sgen_p gen_off (blk + 8)
+    blk += 1
+  end
+
+  w = 0
+  while w < nw
+    thread_join tids[w]
+    w += 1
+  end
 
 io sort_cli_main () -> i64
   n = arg_count
@@ -410,8 +695,6 @@ io sort_cli_main () -> i64
 
   ls = alloc LineStore
   ls.buf_ptrs = vec_new 8
-  ls.offs = vec_new 1024
-  ls.lens = vec_new 1024
   ls.file_starts = vec_new 8
   ls.file_ends = vec_new 8
   total_bytes = 0
@@ -427,11 +710,7 @@ io sort_cli_main () -> i64
   if read_count == 0
     b = sort_read_stdin
     vec_push ls.buf_ptrs b
-    bl = bytes_len b
-    total_bytes += bl
-    vec_push ls.file_starts (vec_len ls.offs)
-    split_lines ls (bytes_ptr b) bl delim
-    vec_push ls.file_ends (vec_len ls.offs)
+    total_bytes += bytes_len b
   else
     for k 0 read_count
       fi = files[k]
@@ -442,11 +721,7 @@ io sort_cli_main () -> i64
       if str_eq fp fl "-"
         b = sort_read_stdin
         vec_push ls.buf_ptrs b
-        bl = bytes_len b
-        total_bytes += bl
-        vec_push ls.file_starts (vec_len ls.offs)
-        split_lines ls (bytes_ptr b) bl delim
-        vec_push ls.file_ends (vec_len ls.offs)
+        total_bytes += bytes_len b
       else
         b = file_read fp fl
         if b == 0
@@ -454,11 +729,7 @@ io sort_cli_main () -> i64
           io_err = 2; break
         end
         vec_push ls.buf_ptrs b
-        bl = bytes_len b
-        total_bytes += bl
-        vec_push ls.file_starts (vec_len ls.offs)
-        split_lines ls (bytes_ptr b) bl delim
-        vec_push ls.file_ends (vec_len ls.offs)
+        total_bytes += bytes_len b
       end
     end
   end
@@ -467,7 +738,30 @@ io sort_cli_main () -> i64
     return io_err
   end
 
-  nlines = vec_len ls.offs
+  # Pre-count exact lines across all buffers so offs_p/lens_p are allocated ONCE (zero doubling waste!)
+  nbufs = vec_len ls.buf_ptrs
+  est_lines = 0
+  for k 0 nbufs
+    b = vec_get ls.buf_ptrs k
+    est_lines += count_lines_buf (bytes_ptr b) (bytes_len b) delim
+  end
+  alloc_n = if est_lines > 0 then est_lines else 1 end
+  offs_buf = bytes_new (alloc_n << 3)
+  lens_buf = bytes_new (alloc_n << 3)
+  ls.offs_p = bytes_ptr offs_buf
+  ls.lens_p = bytes_ptr lens_buf
+  cur_line = 0
+  ls.max_len = 0
+  for k 0 nbufs
+    b = vec_get ls.buf_ptrs k
+    vec_push ls.file_starts cur_line
+    added = fill_lines_buf ls cur_line (bytes_ptr b) (bytes_len b) delim
+    cur_line += added
+    vec_push ls.file_ends cur_line
+  end
+  ls.nlines = cur_line
+
+  nlines = ls.nlines
   SET_LINES (min nlines 100000000)
 
   if cfg.check != 0
@@ -495,7 +789,7 @@ io sort_cli_main () -> i64
     end
     if unsorted != 0
       if cfg.check == 1
-        print_disorder check_fname_p check_fname_l (bad_idx + 1) (vec_get ls.offs bad_idx) (vec_get ls.lens bad_idx)
+        print_disorder check_fname_p check_fname_l (bad_idx + 1) (ptr_read_i64 ls.offs_p (bad_idx << 3)) (ptr_read_i64 ls.lens_p (bad_idx << 3))
       end
       MARK_UNSORTED
       return 1
@@ -504,13 +798,14 @@ io sort_cli_main () -> i64
     end
   end
 
-  idxs = vec_new nlines
+  raw_idxs_p = 0
+  idxs = vec_new (if cfg.merge == 0 && cfg.nkeys == 0 && cfg.g_mode == 0 && (cfg.g_flags & 23) == 0 then 1 else nlines end)
   if cfg.merge != 0
     # O(N log K) K-way merge of pre-sorted inputs!
     merge_kway cfg ls idxs
-  elif cfg.nkeys == 0 && cfg.g_mode == 0 && (cfg.g_flags & 23) == 0 && nlines < 16000000
-    # Fast path 1: whole-line lex / `-r` / `-f` / `-u` / `-s` (no `-b`/`-d`/`-i`)
-    sort_fast_prefix cfg ls idxs
+  elif cfg.nkeys == 0 && cfg.g_mode == 0 && (cfg.g_flags & 23) == 0
+    # Fast path 1: RFD0018 parallel MSD-radix + parallel merge for lex / `-r` / `-f` / `-u` / `-s`!
+    raw_idxs_p = sort_fast_lex_mt cfg ls
   elif cfg.nkeys == 0 && cfg.g_mode == 1 && (cfg.g_flags & 20) == 0 && nlines < 16000000
     # Fast path 2: whole-line `-n` / `-rn` / `-nu` / `-ns` (without `-d`/`-i`)
     sort_fast_numeric cfg ls idxs
@@ -541,25 +836,26 @@ io sort_cli_main () -> i64
     end
   end
 
-  out = bytes_new (total_bytes + nlines + 16)
+  offs_p = ls.offs_p; lens_p = ls.lens_p
   uniq = cfg.uniq
   prev_idx = -1
-  for k 0 nlines
-    cur = idxs[k]
-    emit = 1
-    if uniq != 0 && prev_idx >= 0
-      if (cmp_lines_key cfg ls prev_idx cur) == 0
-        emit = 0
-      end
-    end
-    if emit != 0
-      bytes_push out (vec_get ls.offs cur) (vec_get ls.lens cur)
-      bytes_push_u8 out delim
-      prev_idx = cur
-    end
-  end
 
   if cfg.out_ptr != 0
+    out = bytes_new (total_bytes + nlines + 16)
+    for k 0 nlines
+      cur = if raw_idxs_p != 0 then (ptr_read_i64 raw_idxs_p (k << 3)) else idxs[k] end
+      emit = 1
+      if uniq != 0 && prev_idx >= 0
+        if (cmp_lines_key cfg ls prev_idx cur) == 0
+          emit = 0
+        end
+      end
+      if emit != 0
+        bytes_push out (ptr_read_i64 offs_p (cur << 3)) (ptr_read_i64 lens_p (cur << 3))
+        bytes_push_u8 out delim
+        prev_idx = cur
+      end
+    end
     if (file_write cfg.out_ptr cfg.out_len (bytes_ptr out) (bytes_len out)) != 0
       sort_err "cannot write output file" 24
       return 2
@@ -567,8 +863,54 @@ io sort_cli_main () -> i64
       return 0
     end
   else
-    if (bytes_len out) > 0
-      io_write 1 (bytes_ptr out) (bytes_len out)
+    if raw_idxs_p != 0 && uniq == 0 && nlines >= 16384 && cpu_count >= 2
+      _write_sorted_stdout_mt offs_p lens_p raw_idxs_p nlines ls.max_len delim
+      return 0
+    end
+    # Streaming 256 KiB output buffer to stdout (eliminates 54+ MiB output copy RSS!)
+    out_cap = 262144
+    out_buf = bytes_new out_cap
+    out_p = bytes_ptr out_buf
+    out_pos = 0
+    delim_arr = array u8 1
+    delim_arr[0] = delim
+    for k 0 nlines
+      cur = if raw_idxs_p != 0 then (ptr_read_i64 raw_idxs_p (k << 3)) else idxs[k] end
+      emit = 1
+      if uniq != 0 && prev_idx >= 0
+        if (cmp_lines_key cfg ls prev_idx cur) == 0
+          emit = 0
+        end
+      end
+      if emit != 0
+        lp = ptr_read_i64 offs_p (cur << 3)
+        ll = ptr_read_i64 lens_p (cur << 3)
+        if ll + 1 > out_cap
+          if out_pos > 0
+            io_write 1 out_p out_pos
+            out_pos = 0
+          end
+          if ll > 0
+            io_write 1 lp ll
+          end
+          io_write 1 delim_arr 1
+        else
+          if out_pos + ll + 1 > out_cap
+            io_write 1 out_p out_pos
+            out_pos = 0
+          end
+          if ll > 0
+            mem_copy (out_p + out_pos) lp ll
+            out_pos += ll
+          end
+          ptr_write_u8 out_p out_pos delim
+          out_pos += 1
+        end
+        prev_idx = cur
+      end
+    end
+    if out_pos > 0
+      io_write 1 out_p out_pos
     end
     return 0
   end

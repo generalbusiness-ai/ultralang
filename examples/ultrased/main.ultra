@@ -711,6 +711,82 @@ io count_lines_in_buf (ip, il) -> i64
   end
   n
 
+io sed_can_stream_fastpath (cfg:SedCfg) -> i64
+  if cfg.in_place != 0
+    return 0
+  end
+  fk = cfg.fast_kind
+  if fk == 1 || fk == 2 || fk == 3 || fk == 4 || fk == 7 || fk == 8
+    return 1
+  end
+  0
+
+# Stream a single fd in 256 KiB line-aligned chunks through line-independent fast paths (~2 MiB O(1) RSS!).
+# `prev_out_no_nl`: if non-zero and this stream emits >= 1 byte, emit '\n' separator first.
+# Returns: 1 if this stream emitted output ending without '\n', 0 if ended with '\n', -1 if no output emitted.
+io sed_stream_fd_fastpath (cfg:SedCfg, fd, out_b, prev_out_no_nl) -> i64
+  cap = 262144
+  buf = bytes_new cap
+  bp = bytes_ptr buf
+  carry = 0
+  need_nl = prev_out_no_nl
+  out_state = -1
+  while 1 == 1
+    if carry >= cap
+      ncap = cap * 2
+      nb = bytes_new ncap
+      mem_copy (bytes_ptr nb) bp carry
+      buf = nb
+      bp = bytes_ptr buf
+      cap = ncap
+    end
+    got = io_read fd (bp + carry) (cap - carry)
+    if got <= 0
+      break
+    end
+    tot = carry + got
+    cut = tot - 1
+    while cut >= 0 && (ptr_read_u8 bp cut) != '\n'
+      cut -= 1
+    end
+    if cut >= 0
+      ready = cut + 1
+      bytes_clear out_b
+      try_fastpath cfg bp ready out_b
+      ol = bytes_len out_b
+      if ol > 0
+        if need_nl != 0
+          io_write 1 "\n" 1
+          need_nl = 0
+        end
+        op = bytes_ptr out_b
+        io_write 1 op ol
+        out_state = if (ptr_read_u8 op (ol - 1)) == '\n' then 0 else 1 end
+      end
+      rem = tot - ready
+      if rem > 0
+        mem_copy bp (bp + ready) rem
+      end
+      carry = rem
+    else
+      carry = tot
+    end
+  end
+  if carry > 0
+    bytes_clear out_b
+    try_fastpath cfg bp carry out_b
+    ol = bytes_len out_b
+    if ol > 0
+      if need_nl != 0
+        io_write 1 "\n" 1
+      end
+      op = bytes_ptr out_b
+      io_write 1 op ol
+      out_state = if (ptr_read_u8 op (ol - 1)) == '\n' then 0 else 1 end
+    end
+  end
+  out_state
+
 io process_single_stream (cfg:SedCfg, ip, il, out_buf) -> i64
   if il == 0; return 0; end
   if (try_fastpath cfg ip il out_buf) != 0
@@ -946,17 +1022,22 @@ io main ()
   nfiles = vec_len files_p
 
   if nfiles == 0
-    # Read stdin (empty if -f - already consumed stdin)
-    in_b = if stdin_consumed_by_f != 0 then bytes_new 1 else io_read_all 0 end
-    if in_b == 0
-      RECORD_ERR; FINISH; exit 1
-    end
-    out_b = bytes_new 65536
-    if (process_single_stream cfg (bytes_ptr in_b) (bytes_len in_b) out_b) != 0
-      RECORD_ERR; FINISH; exit 1
-    end
-    if (bytes_len out_b) > 0
-      io_write 1 (bytes_ptr out_b) (bytes_len out_b)
+    if stdin_consumed_by_f == 0 && (sed_can_stream_fastpath cfg) != 0
+      out_b = bytes_new 262144
+      sed_stream_fd_fastpath cfg 0 out_b 0
+    else
+      # Read stdin (empty if -f - already consumed stdin)
+      in_b = if stdin_consumed_by_f != 0 then bytes_new 1 else io_read_all 0 end
+      if in_b == 0
+        RECORD_ERR; FINISH; exit 1
+      end
+      out_b = bytes_new 65536
+      if (process_single_stream cfg (bytes_ptr in_b) (bytes_len in_b) out_b) != 0
+        RECORD_ERR; FINISH; exit 1
+      end
+      if (bytes_len out_b) > 0
+        io_write 1 (bytes_ptr out_b) (bytes_len out_b)
+      end
     end
   elif cfg.in_place == 1
     # `-i ext`: edit each file independently (line numbers & $ reset per file!)
@@ -1009,44 +1090,73 @@ io main ()
       end
     end
   elif nfiles == 1
-    # Single input file -> zero-copy direct processing (fastest path!)
-    fb = file_read files_p[0] files_l[0]
-    if fb == 0
-      sed_err "cannot read file" 16
-      RECORD_ERR; FINISH; exit 1
-    end
-    out_b = bytes_new 65536
-    if (process_single_stream cfg (bytes_ptr fb) (bytes_len fb) out_b) != 0
-      RECORD_ERR; FINISH; exit 1
-    end
-    if (bytes_len out_b) > 0
-      io_write 1 (bytes_ptr out_b) (bytes_len out_b)
-    end
-  else
-    # Multiple input files -> continuous stream (inserting \n between non-empty files if needed)
-    comb = bytes_new 65536
-    for fi 0 nfiles
-      fb = file_read files_p[fi] files_l[fi]
+    if (sed_can_stream_fastpath cfg) != 0 && (str_eq files_p[0] files_l[0] "-") == 0
+      fd = fd_open files_p[0] files_l[0] 0
+      if fd < 0
+        sed_err "cannot read file" 16
+        RECORD_ERR; FINISH; exit 1
+      end
+      out_b = bytes_new 262144
+      sed_stream_fd_fastpath cfg fd out_b 0
+      io_close fd
+    else
+      # Single input file -> zero-copy direct processing
+      fb = file_read files_p[0] files_l[0]
       if fb == 0
         sed_err "cannot read file" 16
-        exit_code = 1
-        continue
+        RECORD_ERR; FINISH; exit 1
       end
-      fl = bytes_len fb
-      if fl > 0
-        cl = bytes_len comb
-        if cl > 0 && (bytes_get comb (cl - 1)) != '\n'
-          bytes_push_u8 comb '\n'
+      out_b = bytes_new 65536
+      if (process_single_stream cfg (bytes_ptr fb) (bytes_len fb) out_b) != 0
+        RECORD_ERR; FINISH; exit 1
+      end
+      if (bytes_len out_b) > 0
+        io_write 1 (bytes_ptr out_b) (bytes_len out_b)
+      end
+    end
+  else
+    if (sed_can_stream_fastpath cfg) != 0
+      out_b = bytes_new 262144
+      prev_no_nl = 0
+      for fi 0 nfiles
+        fd = fd_open files_p[fi] files_l[fi] 0
+        if fd < 0
+          sed_err "cannot read file" 16
+          exit_code = 1
+          continue
         end
-        bytes_push comb (bytes_ptr fb) fl
+        st = sed_stream_fd_fastpath cfg fd out_b prev_no_nl
+        io_close fd
+        if st >= 0
+          prev_no_nl = st
+        end
       end
-    end
-    out_b = bytes_new 65536
-    if (process_single_stream cfg (bytes_ptr comb) (bytes_len comb) out_b) != 0
-      RECORD_ERR; FINISH; exit 1
-    end
-    if (bytes_len out_b) > 0
-      io_write 1 (bytes_ptr out_b) (bytes_len out_b)
+    else
+      # Multiple input files -> continuous stream (inserting \n between non-empty files if needed)
+      comb = bytes_new 65536
+      for fi 0 nfiles
+        fb = file_read files_p[fi] files_l[fi]
+        if fb == 0
+          sed_err "cannot read file" 16
+          exit_code = 1
+          continue
+        end
+        fl = bytes_len fb
+        if fl > 0
+          cl = bytes_len comb
+          if cl > 0 && (bytes_get comb (cl - 1)) != '\n'
+            bytes_push_u8 comb '\n'
+          end
+          bytes_push comb (bytes_ptr fb) fl
+        end
+      end
+      out_b = bytes_new 65536
+      if (process_single_stream cfg (bytes_ptr comb) (bytes_len comb) out_b) != 0
+        RECORD_ERR; FINISH; exit 1
+      end
+      if (bytes_len out_b) > 0
+        io_write 1 (bytes_ptr out_b) (bytes_len out_b)
+      end
     end
   end
 
