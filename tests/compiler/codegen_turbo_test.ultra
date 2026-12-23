@@ -1,0 +1,219 @@
+# Pure-UltraLang Codegen Turbo Regression Suite (ARM64 NEON + x86-64 SSE2 + Regalloc + Short-Circuit)
+# Covers SIMD byte-scan/LUT boundary lengths, batch flushes, high bytes, disjoint-loop reg reuse,
+# 6+ arg non-leaf prologues, conditional zero-init dominance, large constants, nonnull proofs, and `&&` threading.
+
+io _ct_noop (x) -> i64
+  return x + 1
+
+io _ct_six_args_nonleaf (a, b, c, d, e, f) -> i64
+  # Exercises non-leaf 6-arg prologue when early args don't cross a call and later args do.
+  s = 0
+  i = 0
+  while i < c
+    s += a + b + i
+    i += 1
+  end
+  # Call forces d, e, f to survive across a call while a, b, c did not.
+  k = _ct_noop s
+  return k + d * 10 + e * 100 + f * 1000
+
+io _ct_maybe_null_read (p, off) -> i64
+  # Parameter pointer is NOT proven non-null: `ptr_read_u8 0 off` MUST return 0 safely.
+  return ptr_read_u8 p off
+
+io _ct_cond_uninit (flag, n) -> i64
+  # First loop fills registers with non-zero values; `y` is only conditionally defined (`ok_dom == 0`)
+  # so when `flag == 0`, `y` MUST still read 0 (never garbage from earlier disjoint loop!).
+  a = 111
+  b = 222
+  c = 333
+  d = 444
+  i = 0
+  while i < n
+    a += 1; b += 2; c += 3; d += 4
+    i += 1
+  end
+  sink = _ct_noop (a + b + c + d)
+  if flag != 0
+    y = 777
+  end
+  return y + (sink & 0)
+
+io _ct_tailrec_arg_preserve (buf:i64, lim:i64, idx:i64, acc:i64) -> i64
+  # Tail-recursive function (`ls == 0`) with boolean temps + helper call so arg `buf` & `lim`
+  # MUST remain live across the entire tail-call backedge!
+  if idx >= lim
+    return acc
+  end
+  b = ptr_read_u8 buf idx
+  if b == 1 || b == 2 || b == 3 || (b >= 10 && b <= 20) || (b >= 48 && b <= 52)
+    return _ct_tailrec_arg_preserve buf lim (idx + 1) (acc + b)
+  elif b == 8 || b == 9
+    k = _ct_noop b
+    return _ct_tailrec_arg_preserve buf lim (idx + 1) (acc + k)
+  end
+  return _ct_tailrec_arg_preserve buf lim (idx + 1) (acc + 1)
+
+test simd_mem_find_and_count_u8_boundaries
+  # Covers <16, 16, 64, 80, batch-flush >4032, unaligned starts, high bytes 0x80..0xFF, null/empty.
+  assert_eq (mem_find_u8 0 10 'a') (-1)
+  assert_eq (mem_count_u8 0 10 'a') 0
+  p = buf_alloc 5200
+  assert_eq (mem_find_u8 p 0 'a') (-1)
+  assert_eq (mem_count_u8 p 0 'a') 0
+
+  # Test lengths spanning every SIMD tier and batch boundary
+  lens = array i64 16
+  lens[0] = 1;  lens[1] = 15; lens[2] = 16;  lens[3] = 17
+  lens[4] = 31; lens[5] = 32; lens[6] = 63;  lens[7] = 64
+  lens[8] = 65; lens[9] = 79; lens[10] = 80; lens[11] = 81
+  lens[12] = 144; lens[13] = 4032; lens[14] = 4096; lens[15] = 5000
+
+  for li in 0..16
+    n = lens[li]
+    # Unaligned shift 0..3
+    sh = li & 3
+    base = p + sh
+    for i in 0..n
+      ptr_write_u8 base i 0x41
+    end
+    # No match
+    assert_eq (mem_find_u8 base n 0xFE) (-1)
+    assert_eq (mem_count_u8 base n 0xFE) 0
+    # All match
+    assert_eq (mem_find_u8 base n 0x41) 0
+    assert_eq (mem_count_u8 base n 0x41) n
+    # Match at last byte
+    ptr_write_u8 base (n - 1) 0xFE
+    assert_eq (mem_find_u8 base n 0xFE) (n - 1)
+    assert_eq (mem_count_u8 base n 0xFE) 1
+    # Match at first byte
+    ptr_write_u8 base 0 0xFE
+    assert_eq (mem_find_u8 base n 0xFE) 0
+    expected = if n == 1 then 1 else 2 end
+    assert_eq (mem_count_u8 base n 0xFE) expected
+  end
+
+  # Verify exact hit position for every byte offset 0..145 (tests 16B probe + 64B lane 0/1/2/3 + 16B tail + scalar tail)
+  for i in 0..146
+    ptr_write_u8 p i 0x20
+  end
+  for pos in 0..146
+    ptr_write_u8 p pos 0xAB
+    assert_eq (mem_find_u8 p 146 0xAB) pos
+    ptr_write_u8 p pos 0x20
+  end
+
+test simd_lut_runs_find_and_count_class_boundaries
+  lut = array i64 256
+  # Mark ASCII letters 'a'..'z' AND high bytes 0x80, 0xC3, 0xFF as in-class
+  for c in 97..123
+    lut[c] = 1
+  end
+  lut[0x80] = 1
+  lut[0xC3] = 1
+  lut[0xFF] = 1
+
+  p = buf_alloc 5200
+  # Null / empty checks
+  assert_eq (mem_count_runs 0 10 lut 0) 0
+  assert_eq (mem_count_runs 0 10 lut 1) 1
+  assert_eq (mem_count_runs p 0 lut 1) 1
+  assert_eq (mem_find_class 0 10 lut) (-1)
+  assert_eq (mem_find_class p 0 lut) (-1)
+  assert_eq (mem_count_class 0 10 lut) 0
+  assert_eq (mem_count_class p 0 lut) 0
+
+  # Test lengths across <64 scalar, 64, 65, 95, 96, 97, 4064 batch flush, 4096, 5000
+  lens = array i64 11
+  lens[0] = 1;   lens[1] = 15;  lens[2] = 31;  lens[3] = 63
+  lens[4] = 64;  lens[5] = 65;  lens[6] = 95;  lens[7] = 96
+  lens[8] = 97;  lens[9] = 4096; lens[10] = 5000
+
+  for li in 0..11
+    n = lens[li]
+    base = p + (li & 3)
+    # Pattern: periodic runs of 3 in-class bytes (incl. high byte 0xC3/0xFF) followed by 2 spaces
+    ref_cnt = 0
+    ref_runs0 = 0
+    ref_in0 = 0
+    ref_runs1 = 0
+    ref_in1 = 1
+    for i in 0..n
+      m = i % 5
+      ch = if m == 0 then 'a' elif m == 1 then 0xC3 elif m == 2 then 0xFF else ' ' end
+      ptr_write_u8 base i ch
+      inc = if m < 3 then 1 else 0 end
+      ref_cnt += inc
+      if inc != 0 && ref_in0 == 0; ref_runs0 += 1; end
+      ref_in0 = inc
+      if inc != 0 && ref_in1 == 0; ref_runs1 += 1; end
+      ref_in1 = inc
+    end
+    assert_eq (mem_count_class base n lut) ref_cnt
+    assert_eq (mem_count_runs base n lut 0) ((ref_runs0 << 1) | ref_in0)
+    assert_eq (mem_count_runs base n lut 1) ((ref_runs1 << 1) | ref_in1)
+    assert_eq (mem_find_class base n lut) 0
+  end
+
+  # Verify exact mem_find_class hit position across 0..130 including high byte 0x80
+  for i in 0..130
+    ptr_write_u8 p i ' '
+  end
+  assert_eq (mem_find_class p 130 lut) (-1)
+  for pos in 0..130
+    ptr_write_u8 p pos 0x80
+    assert_eq (mem_find_class p 130 lut) pos
+    ptr_write_u8 p pos ' '
+  end
+
+test regalloc_disjoint_loops_args_dom_and_short_circuit
+  # 1. 6-arg non-leaf prologue preservation
+  assert_eq (_ct_six_args_nonleaf 2 3 4 5 6 7) (1 + (2+3+0) + (2+3+1) + (2+3+2) + (2+3+3) + 50 + 600 + 7000)
+
+  # 2. Conditional uninitialized local MUST be 0 when skipped, 777 when taken
+  assert_eq (_ct_cond_uninit 0 10) 0
+  assert_eq (_ct_cond_uninit 1 10) 777
+
+  # 3. Null vs non-null pointer reads
+  assert_eq (_ct_maybe_null_read 0 0) 0
+  assert_eq (_ct_maybe_null_read 0 123) 0
+  buf = buf_alloc 128
+  for i in 0..128
+    ptr_write_u8 buf i ((i * 7 + 3) & 255)
+  end
+  assert_eq (_ct_maybe_null_read buf 10) ((10 * 7 + 3) & 255)
+
+  # 4. Large 64-bit constants pinned across loops + disjoint loops + chained `&&` / `||` / `!`
+  prime = 1099511628211
+  big_lim = 100000
+  h = 1469598103934665603
+  hits = 0
+  i = 0
+  while i < 128 && i < big_lim
+    b = ptr_read_u8 buf i
+    h = (h ^ b) * prime
+    if i >= 4 && i < 124 && b >= 10 && !(b == 255)
+      hits += 1
+    end
+    i += 1
+  end
+  # Disjoint second loop reusing registers while `h` & `hits` survive across a call
+  mid = _ct_noop hits
+  j = 0
+  acc2 = 0
+  while j < 128
+    v = ptr_read_u8 buf j
+    if (j & 1) == 0 && v != 0 && (v > 5 || j > 10)
+      acc2 += v
+    end
+    j += 1
+  end
+  # 5. Tail-recursive `ls == 0` loop argument preservation (prevents clobbering incoming args across backedge)
+  tbuf = buf_alloc 64
+  for ti in 0..64
+    ptr_write_u8 tbuf ti ti
+  end
+  tr_sum = _ct_tailrec_arg_preserve tbuf 64 0 0
+  # Expected: 1+2+3 + (8+1)+(9+1) + sum(10..20) + sum(48..52) + remaining 43 entries * 1 = 6+19+165+250+43 = 483
+  assert_eq tr_sum 483
