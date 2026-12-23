@@ -1,0 +1,134 @@
+use ./model
+
+# Native driver. Only the next row counter and output buffer are shared
+# between workers. Each worker owns its render context for the whole frame.
+struct ShotJob (next_row, pixels, height, context)
+
+io shot_worker (job:ShotJob)
+  while 1
+    y = atomic_fetch_add_i64 job.next_row 0 2
+    if y >= job.height; break; end
+    count = min 2 (job.height - y)
+    trace_rows job.context job.pixels y count
+  end
+  return 0
+
+io render_frame (base, pixels, width, height, samples, phase, threads)
+  counter = buf_alloc 128
+  atomic_store_i64 counter 0 0
+  jobs = array i64 threads
+  contexts = buf_alloc (threads * 4096)
+  tids = array i64 threads
+  for i 0 threads
+    job:ShotJob = alloc ShotJob; jobs[i] = job
+    job.next_row = counter
+    job.pixels = pixels
+    job.height = height
+    job.context = contexts + i * 4096
+    shoot_prepare job.context base width samples phase
+  end
+  # The caller always participates. A failed spawn just reduces concurrency.
+  for i 1 threads
+    job_ptr = jobs[i]
+    tids[i] = thread_spawn shot_worker job_ptr
+  end
+  shot_worker jobs[0]
+  for i 1 threads
+    if tids[i] != 0
+      if (thread_join tids[i]) != 0; return -1; end
+    end
+  end
+  return 0
+
+io write_png (path, length, pixels, width, height)
+  png:bytes = encode_png pixels width height
+  if png == 0; return -1; end
+  return file_write path length (bytes_ptr png) (bytes_len png)
+
+io usage ()
+  println "Usage: ultramodel file.png [frame] [width] [samples] [brim crown turn planks]"
+  println "       ultramodel loop [width] [samples] [fps] [brim crown turn planks]"
+  println "       ultramodel mesh file.scene [brim crown turn planks]"
+  exit 2
+
+io option_int (index, fallback, low, high)
+  if index >= arg_count; return fallback; end
+  p = arg_ptr index
+  n = arg_len index
+  if n == 0 || n > 10; usage; end
+  start = 0
+  sign = 1
+  if (ptr_read_u8 p 0) == '-'
+    start = 1
+    sign = -1
+  end
+  if n <= start; usage; end
+  value = 0
+  for j start n
+    digit = (ptr_read_u8 p j) - '0'
+    if digit < 0 || digit > 9; usage; end
+    value = 10 * value + digit
+  end
+  value *= sign
+  if value < low || value > high; usage; end
+  return value
+
+
+io main ()
+  if arg_count < 1 || arg_count > 8; usage; end
+  movie = str_eq (arg_ptr 0) (arg_len 0) "loop"
+  mesh_only = str_eq (arg_ptr 0) (arg_len 0) "mesh"
+  frame = 0
+  width = 960
+  samples = 12
+  frames = 120
+  start = 4
+  if movie
+    width = option_int 1 960 64 4096
+    samples = option_int 2 12 1 256
+    frames = 5 * (option_int 3 24 1 60)
+  elif mesh_only
+    if arg_count < 2 || arg_count > 6; usage; end
+    start = 2
+  else
+    frame = option_int 1 0 0 120
+    width = option_int 2 960 64 4096
+    samples = option_int 3 12 1 256
+  end
+  if (width & 15) != 0; usage; end
+  brim = option_int start 100 88 112
+  crown = option_int (start+1) 100 75 125
+  turn = option_int (start+2) 0 -180 180
+  planks = option_int (start+3) 7 4 12
+  base = build_model 1 brim crown turn planks
+  if base == 0; exit 1; end
+  triangles = ptr_read_u32 base 16
+  if mesh_only
+    if (file_write (arg_ptr 1) (arg_len 1) base (mesh_bytes triangles)) != 0; exit 1; end
+    return 0
+  end
+  threads = min 64 cpu_count
+  height = width * 9 / 16
+  size = width * height * 4
+  pixels = buf_alloc size
+  raw = buf_alloc size
+  count = if movie then frames else 1 end
+  for i 0 count
+    phase = shot_phase (frame+i) frames
+    begin = clock_ns
+    if (render_frame base raw width height samples phase threads) != 0; exit 1; end
+    resolve_rows raw pixels width height 0 height
+    if movie
+      sent = 0
+      while sent < size
+        n = io_write 1 (pixels + sent) (size - sent)
+        if n <= 0; exit 1; end
+        sent += n
+      end
+    else
+      ms = (clock_ns - begin) / 1000000
+      if (write_png (arg_ptr 0) (arg_len 0) pixels width height) != 0; exit 1; end
+      println "{triangles} triangles, {width}x{height}, {samples} samples, {threads} threads in {ms} ms"
+    end
+  end
+  return 0

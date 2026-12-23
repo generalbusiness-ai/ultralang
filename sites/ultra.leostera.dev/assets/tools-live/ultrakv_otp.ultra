@@ -1,0 +1,122 @@
+# The three actors and supervisor run inside one fresh WebAssembly instance.
+use std/json
+use ./http
+use ../../../../examples/ultrakv_otp/main
+
+io web_cluster () -> KvClusterRt
+  return kv_cluster_new 16 1000
+end
+
+io web_exchange (cluster:KvClusterRt, request:bytes) -> bytes
+  stats:KvHttpStats = kv_http_stats_new 1
+  pool:KvConnPool = kv_conn_pool_new 1
+  ctx:KvConnCtx = kv_conn_pool_acquire pool -1
+  input:bytes = ctx.req_buf
+  msg:HttpMsg = ctx.msg
+  bytes_push input (bytes_ptr request) (bytes_len request)
+  parsed = http_parse_req (bytes_ptr input) (bytes_len input) msg
+  if parsed <= 0 || parsed != (bytes_len input)
+    return 0
+  end
+  kv_route_http_request ctx cluster stats
+  return ctx.resp_buf
+end
+
+io web_roundtrip (state:KvClusterRt, path:bytes, exchanges:bytes) -> JsonDoc
+  raw:bytes = web_exchange state (web_http path (bytes_new 1))
+  if raw == 0; return 0; end
+  p = bytes_ptr raw
+  n = bytes_len raw
+  msg:HttpMsg = http_msg_new
+  if (http_parse_resp p n msg) != n; return 0; end
+  body = p + msg.body_off
+  if (bytes_len exchanges) > 0; bytes_push exchanges "\n\n"; end
+  web_append exchanges path
+  bytes_push exchanges "  →  "
+  bytes_push_i64 exchanges msg.status_code
+  bytes_push_u8 exchanges ' '
+  bytes_push exchanges (p + msg.reason_off) msg.reason_len
+  bytes_push_u8 exchanges '\n'
+  bytes_push exchanges (body + (str_trim_start body msg.body_len)) (str_trim_len body msg.body_len)
+  if msg.status_code != 200; return 0; end
+  doc:JsonDoc = json_parse body msg.body_len
+  if (json_ok doc) == 0; return 0; end
+  return doc
+
+io web_key (key:bytes)
+  n = bytes_len key
+  if n == 0 || n > 40; return 0; end
+  for i 0 n
+    c = key[i]
+    if !(is_ascii_alnum c) && c != '_' && c != '-'; return 0; end
+  end
+  return 1
+
+io web_run (name:bytes, number:bytes, node:bytes, asset:bytes, summary:bytes, output:bytes, exchanges:bytes)
+  key = web_trim name
+  if !(web_key key)
+    bytes_push output "Use 1–40 letters, numbers, underscores or hyphens for the key."
+    return 1
+  end
+  val = web_trim number
+  parsed = vec_new 1
+  if !(web_integer (bytes_ptr val) (bytes_len val) parsed)
+    return web_integer_error output
+  end
+  if (bytes_len node) != 1 || node[0] < '0' || node[0] > '2'
+    bytes_push output "Select a node."
+    return 1
+  end
+  write = web_text "PUT /kv/"
+  web_append write key
+  bytes_push write "?v="
+  web_append write val
+  restart = web_text "GET /kill/"
+  web_append restart node
+  read = web_text "GET /kv/"
+  web_append read key
+
+  state = web_cluster
+  first:JsonDoc = web_roundtrip state write exchanges
+  second:JsonDoc = 0
+  third:JsonDoc = 0
+  if first; second = web_roundtrip state restart exchanges; end
+  if second; third = web_roundtrip state read exchanges; end
+  if third == 0
+    bytes_push summary "Request failed"
+    web_append output exchanges
+    return 1
+  end
+
+  a = json_root first
+  b = json_root second
+  c = json_root third
+  wrote = json_as_bool first (json_get first a "ok" 2)
+  acks = json_as_i64 first (json_get first a "acks" 4) 0
+  killed = json_as_i64 second (json_get second b "killed" 6) -1
+  recovered = json_as_bool second (json_get second b "recovered" 9)
+  found = json_as_bool third (json_get third c "found" 5)
+  expected = vec_get parsed 0
+  value = json_as_i64 third (json_get third c "val" 3) (expected ^ 1)
+
+  bytes_push_i64 output acks
+  bytes_push output " nodes acknowledged the write.\nNode "
+  bytes_push_i64 output killed
+  if recovered == 1
+    bytes_push output " recovered.\nRead "
+  else
+    bytes_push output " did not recover.\nRead "
+  end
+  web_append output key
+  bytes_push output " → "
+  if found == 1
+    bytes_push_i64 output value
+  else
+    bytes_push output "key not found"
+  end
+  if wrote == 1 && acks >= 2 && killed == node[0] - '0' && recovered == 1 && found == 1 && expected == value
+    bytes_push summary "Value recovered"
+    return 0
+  end
+  bytes_push summary "Recovery failed"
+  return 1

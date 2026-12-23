@@ -1,0 +1,138 @@
+# All packed colors in this file store red in the low byte, as does ImageData.
+reg fx_seed 0..4294967295 173
+reg fx_background 0..2147483647 0
+reg fx_particles 0..2147483647 0
+reg fx_next 0..127 0
+reg fx_reduced 0..1 0
+
+io fx_rand (n)
+  x = ((reg_get fx_seed) * 1664525 + 1013904223) & 4294967295
+  reg_set fx_seed x
+  return (x * n) >> 32
+
+io fx_rgb (r, g, b)
+  return 4278190080 | (min 255 r) | ((min 255 g) << 8) | ((min 255 b) << 16)
+
+io fx_add (a, b)
+  # Saturate each 8-bit channel without bleeding a carry into the next.
+  r = (a & 255) + (b & 255)
+  g = ((a >> 8) & 255) + ((b >> 8) & 255)
+  z = ((a >> 16) & 255) + ((b >> 16) & 255)
+  return fx_rgb r g z
+
+io fx_dim (color, k)
+  rb = ((color & 16711935) * k >> 8) & 16711935
+  g = ((color & 65280) * k >> 8) & 65280
+  return rb | g
+
+io fx_mark (dst, x, y, w, h, color)
+  top = max 0 y
+  bottom = min WEB_H (y+h)
+  left = max 0 x
+  right = min WEB_W (x+w)
+  for row top bottom
+    p = dst + row * WEB_W * 4
+    for col left right
+      ptr_write_i32 p (4*col) (fx_add (ptr_read_u32 p (4*col)) color)
+    end
+  end
+
+io fx_glow (dst, x, y, radius, color, amount)
+  top = max 0 (y-radius)
+  bottom = min WEB_H (y+radius+1)
+  left = max 0 (x-radius)
+  right = min WEB_W (x+radius+1)
+  r2 = radius * radius
+  for row top bottom
+    p = dst + row * WEB_W * 4
+    maxx = r2 - (row-y)*(row-y)
+    for col left right
+      weight = maxx - (col-x)*(col-x)
+      if weight > 0
+        fade = weight * 256 / r2
+        k = (fade * fade * amount) >> 16
+        tint = fx_dim color k
+        ptr_write_i32 p (4*col) (fx_add (ptr_read_u32 p (4*col)) tint)
+      end
+    end
+  end
+
+io fx_ring (dst, x, y, radius, color)
+  r2 = radius * radius
+  for j (0-radius) (radius+1)
+    for i (0-radius) (radius+1)
+      if (abs (i*i+j*j-r2)) <= radius
+        fx_mark dst (x+i) (y+j) 1 1 color
+      end
+    end
+  end
+
+# Static haze and animated particles share an arena, separate from game RNG.
+io fx_init ()
+  reg_set fx_background (buf_alloc (WEB_W * WEB_H * 4))
+  reg_set fx_particles (buf_alloc (128 * 32))
+
+io fx_emit (x, y, color, count)
+  for i 0 count
+    idx = reg_get fx_next
+    p = (reg_get fx_particles) + idx * 32
+    reg_set fx_next ((idx+1) & 127)
+    ptr_write_i32 p 0 (x*256)
+    ptr_write_i32 p 4 (y*256)
+    ptr_write_i32 p 8 ((fx_rand 1511) - 755)
+    ptr_write_i32 p 12 ((fx_rand 1511) - 755)
+    ptr_write_i32 p 16 color
+    ptr_write_i32 p 20 (10 + (fx_rand 14))
+    ptr_write_i32 p 24 (reg_get web_frames)
+  end
+
+io fx_draw_particles (dst)
+  if reg_get fx_reduced; return 0; end
+  for i 0 128
+    p = (reg_get fx_particles) + 32*i
+    age = (reg_get web_frames) - (ptr_read_i32 p 24)
+    life = ptr_read_i32 p 20
+    if age >= life; continue; end
+    x = ((ptr_read_i32 p 0) + age*(ptr_read_i32 p 8)) >> 8
+    y = ((ptr_read_i32 p 4) + age*(ptr_read_i32 p 12)) >> 8
+    color = fx_dim (ptr_read_u32 p 16) ((life-age)*256/life)
+    fx_mark dst x y 2 2 color
+  end
+
+# Sample each 3x3 block once to spread light around thin lines. Composite
+# into a separate display plane, preserving the untouched simulation surface.
+io fx_bloom (src, out, amount)
+  bg = reg_get fx_background
+  for y 0 WEB_H
+    sy = min (WEB_H-1) (y-y%3+1)
+    base = y * WEB_W * 4
+    for ix 0 ((WEB_W+2)/3)
+      x = ix * 3
+      sx = min (WEB_W-1) (x+1)
+      sample = ptr_read_u32 src ((sy*WEB_W+sx)*4)
+      spread = fx_dim sample amount
+      off = base + 4*x
+      for k 0 (min 3 (WEB_W-x))
+        tint = fx_add spread (ptr_read_u32 bg off)
+        ptr_write_i32 out off (fx_add (ptr_read_u32 src off) tint)
+        off += 4
+      end
+    end
+  end
+
+io fx_board (x, y, w, h)
+  fx_init
+  bg = reg_get fx_background
+  fx_glow bg x y 310 0x962a39 63
+  fx_glow bg (x+w) (y+h) 280 0x691282 50
+  for i 0 2
+    for j 0 2
+      a = x+i*w-2
+      b = y+j*h-2
+      fx_mark bg (a-14*i) b 18 3 0xaa60aa
+      fx_mark bg a (b-14*j) 3 18 0xaa60aa
+    end
+  end
+
+io fx_time ()
+  return if (reg_get fx_reduced) then 0 else (reg_get web_frames) end

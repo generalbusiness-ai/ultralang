@@ -1,0 +1,115 @@
+# Two independent SDL queues for effects and music. Native examples enqueue
+# unsigned mono PCM at 8 kHz. Drain each device on simulation time, including
+# while muted, then combine one frame's samples for the browser.
+reg web_devices 0..2 0
+reg web_pcm 0..2147483647 0
+reg web_scratch 0..2147483647 0
+reg web_queue 0..2147483647 0
+reg web_phase 0..59 0
+reg web_samples 0..134 0
+
+io web_init_audio ()
+  reg_set web_pcm (buf_alloc 136)
+  reg_set web_scratch (buf_alloc 64)
+  reg_set web_queue (buf_alloc 65568)
+
+io SDL_OpenAudioDevice (a, b, spec, c, d)
+  dev = (reg_get web_devices) + 1
+  if dev > 2; return 0; end
+  reg_set web_devices dev
+  return dev
+
+# Each ring starts with the read index and sample count, then 32 KiB of PCM.
+io web_device (dev)
+  return (reg_get web_queue) + (dev - 1) * 32784
+
+io SDL_GetQueuedAudioSize (dev)
+  return ptr_read_i64 (web_device dev) 8
+
+io SDL_QueueAudio (dev, pcm, n)
+  q = web_device dev
+  head = ptr_read_i64 q 0
+  used = ptr_read_i64 q 8
+  if n <= 0 || (used + n) > 32768; return -1; end
+  cursor = (head + used) & 32767
+  first = min n (32768 - cursor)
+  mem_copy (q + 16 + cursor) pcm first
+  if n > first
+    mem_copy (q + 16) (pcm + first) (n - first)
+  end
+  ptr_write_i64 q 8 (used + n)
+  return 0
+
+io SDL_ClearQueuedAudio (dev)
+  ptr_write_i64 (web_device dev) 8 0
+  return 0
+
+io web_drain (dev, out, size)
+  q = web_device dev
+  head = ptr_read_i64 q 0
+  used = ptr_read_i64 q 8
+  n = min size used
+  for i 0 n
+    s = ptr_read_u8 q (16 + ((head + i) & 32767))
+    mix = (ptr_read_u8 out i) + s - 128
+    ptr_write_u8 out i (min 255 (max 0 mix))
+  end
+  ptr_write_i64 q 0 ((head + n) & 32767)
+  ptr_write_i64 q 8 (used - n)
+
+io web_mix ()
+  clock = (reg_get web_phase) + 8000
+  reg_set web_phase (clock % 60)
+  size = clock / 60
+  if (SDL_GetQueuedAudioSize 1) == 0 && (SDL_GetQueuedAudioSize 2) == 0
+    reg_set web_samples 0
+    return 0
+  end
+  out = reg_get web_pcm
+  mem_set out 128 size
+  web_drain 1 out size
+  web_drain 2 out size
+  reg_set web_samples size
+  return size
+
+io web_audio ()
+  return reg_get web_pcm
+
+io web_count ()
+  return reg_get web_samples
+
+# Preserve the fractional sample phase across the 133 / 134 sample boundary.
+# Convert the mono mix into signed fixed-point samples at the browser rate.
+reg web_device_pcm 0..2147483647 0
+reg web_fraction 0..8000 0
+reg web_previous 0..255 128
+
+io web_converted ()
+  return reg_get web_device_pcm
+
+io web_resample (rate, fresh)
+  if rate < 8000 || rate > 768000 || (web_count) == 0; return 0; end
+  if (web_converted) == 0; reg_set web_device_pcm (buf_alloc 65536); end
+  if fresh
+    reg_set web_fraction 0
+    reg_set web_previous 128
+  end
+  p = web_audio
+  n = web_count
+  dst = web_converted
+  limit = n * rate
+  phase = reg_get web_fraction
+  i = 0
+  while phase < limit
+    j = phase / rate
+    prev = reg_get web_previous
+    if j > 0; prev = ptr_read_u8 p (j-1); end
+    delta = (ptr_read_u8 p j) - prev
+    value = (prev-128)*256 + delta*256*(phase % rate)/rate
+    ptr_write_i32 dst (4*i) value
+    phase += 8000
+    i += 1
+  end
+  reg_set web_fraction (phase-limit)
+  reg_set web_previous (ptr_read_u8 p (n-1))
+  return i

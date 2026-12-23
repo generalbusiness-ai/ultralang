@@ -1,0 +1,459 @@
+# The browser passes the slug and form bytes to this module. Ultra supplies
+# the files, argv and stdin for each invocation and interprets every result.
+# The host performs WASI calls and instantiates generated WebAssembly.
+use ./invoke
+
+struct Run (slug, files, steps, index, failed, body, summary, download, artifact, function_name, inputs)
+struct Step (args, input, invocation, output)
+
+io _file (run:Run, name:bytes, data:bytes)
+  vec_push run.files name
+  vec_push run.files data
+
+io _step (run:Run, input:bytes) -> Step
+  step = alloc Step
+  step.args = vec_new 8
+  step.input = input
+  step.invocation = web_slice (bytes_ptr run.slug) (bytes_len run.slug)
+  vec_push run.steps step
+  return step
+
+# Quoted command lines are display text only. The actual arguments are
+# passed as individual byte strings, never concatenated or sent to a shell.
+io _arg (step:Step, value:bytes)
+  vec_push step.args value
+  cmd:bytes = step.invocation
+  bytes_push_u8 cmd ' '
+  n = bytes_len value
+  quote = n == 0
+  for i 0 n
+    c = value[i]
+    if !(is_ascii_alnum c) && c != '_' && c != ':' && c != '.' && c != '/' && c != '-'
+      quote = 1
+      break
+    end
+  end
+  if quote == 0
+    web_append cmd value
+    return 0
+  end
+  bytes_push_u8 cmd 39
+  for i 0 n
+    if value[i] == 39
+      bytes_push cmd "'\\''"
+    else
+      bytes_push_u8 cmd value[i]
+    end
+  end
+  bytes_push_u8 cmd 39
+  return 0
+
+io _literal (step:Step, p)
+  _arg step (web_text p)
+
+io _relative (p, n)
+  if n == 0 || n > 240; return 0; end
+  start = 0
+  for i 0 (n+1)
+    if i == n || (ptr_read_u8 p i) == '/'
+      length = i - start
+      if length == 0 || (str_eq (p + start) length ".") || (str_eq (p + start) length "..")
+        return 0
+      end
+      start = i + 1
+    end
+  end
+  return 1
+
+io _project (run:Run, paths:bytes)
+  count = 0
+  for_lines p n in paths
+    q = p + (str_trim_start p n)
+    length = str_trim_len p n
+    if length == 0; continue; end
+    count += 1
+    if count > 120 || !(_relative q length)
+      bytes_push run.body "Use up to 120 relative file paths, one per line."
+      return 0
+    end
+    file = web_text "project/"
+    bytes_push file q length
+    _file run file (bytes_new 1)
+  end
+  return 1
+
+io _staged (run:Run, working:bytes)
+  # A staged copy of tickets.txt in UltraGit's actual on-disk format.
+  id = web_text "341c04b086105a39282b0e8d719e8fa0388fc158f6b833bba4bb11686d330961"
+  blob = web_text "blob 28"
+  bytes_push_u8 blob 0
+  bytes_push blob "Tickets\nSold: 2\nCapacity: 2\n"
+  path = web_text ".ultragit/objects/"
+  bytes_push path (bytes_ptr id) 2
+  bytes_push_u8 path '/'
+  bytes_push path ((bytes_ptr id) + 2) ((bytes_len id) - 2)
+  bytes_push id " tickets.txt\n"
+  _file run (web_text ".ultragit/HEAD") (web_text "ref: refs/heads/main\n")
+  _file run (web_text ".ultragit/index") id
+  _file run path blob
+  _file run (web_text "tickets.txt") working
+
+io _toolchain (run:Run, source:bytes, input:bytes, build)
+  program = web_trim source
+  if (bytes_len program) == 0
+    bytes_push run.body "Enter an UltraLang program first."
+    return 0
+  end
+  bytes_push_u8 program '\n'
+  step = _step run (bytes_new 1)
+  if build
+    run.function_name = web_io_name program
+    run.inputs = vec_new 8
+    if !(web_inputs input run.inputs)
+      web_integer_error run.body
+      return 0
+    end
+    run.artifact = web_text "math.wasm"
+    _file run (web_text "math.ultra") program
+    _literal step "build"
+    _literal step "--native"
+    _literal step "--target"
+    _literal step "wasm"
+    _literal step "--strip"
+    _literal step "math.ultra"
+    _literal step "-o"
+    _arg step run.artifact
+  else
+    _file run (web_text "tickets.ultra") program
+    _literal step "check"
+    _literal step "tickets.ultra"
+  end
+  return 1
+
+io _plan (run:Run, slug:bytes, a:bytes, b:bytes)
+  p = bytes_ptr slug
+  n = bytes_len slug
+  empty = bytes_new 1
+  if str_eq p n "ultragrep"
+    _file run (web_text "events.log") b
+    step = _step run empty
+    _literal step "-in"
+    _literal step "-e"
+    _arg step a
+    _literal step "events.log"
+  elif (str_eq p n "ultrawc") || (str_eq p n "ultrashasum")
+    file = if (str_eq p n "ultrawc") then (web_text "notes.txt") else (web_text "message.txt") end
+    _file run file a
+    _arg (_step run empty) file
+  elif str_eq p n "ultragzip"
+    _literal (_step run a) "-c"
+    _literal (_step run 0) "-dc"
+  elif str_eq p n "ultratar"
+    _file run (web_text "readme.txt") a
+    _file run (web_text "seats.csv") b
+    pack = _step run empty
+    _literal pack "-cf"
+    _literal pack "-"
+    _literal pack "readme.txt"
+    _literal pack "seats.csv"
+    listing = _step run 0
+    _literal listing "-tf"
+    _literal listing "-"
+  elif (str_eq p n "ultrajq") || (str_eq p n "ultraawk") || (str_eq p n "ultrased") || (str_eq p n "ultrasort")
+    _arg (_step run b) a
+  elif str_eq p n "ultrafind"
+    if !(_project run b); return 0; end
+    step = _step run empty
+    _literal step "project"
+    _literal step "-name"
+    _arg step a
+  elif str_eq p n "ultradiff"
+    _file run (web_text "before.txt") a
+    _file run (web_text "after.txt") b
+    step = _step run empty
+    _literal step "-u"
+    _literal step "before.txt"
+    _literal step "after.txt"
+  elif str_eq p n "ultracsv"
+    step = _step run a
+    _literal step "to-json"
+    _literal step "-"
+  elif str_eq p n "ultradb"
+    batch = _step run a
+    _literal batch "example.db"
+    _literal batch "batch"
+    scan = _step run empty
+    _literal scan "example.db"
+    _literal scan "scan"
+    stats = _step run empty
+    _literal stats "example.db"
+    _literal stats "stats"
+  elif str_eq p n "ultrasql"
+    _literal (_step run a) ":memory:"
+  elif str_eq p n "ultragit"
+    _staged run a
+    _literal (_step run empty) "diff"
+  elif str_eq p n "ultramake"
+    _file run (web_text "Makefile") a
+    _file run (web_text "main.ultra") (web_text "io main ()\n  io_write 1 \"hello\\n\"\n")
+    step = _step run empty
+    _literal step "-n"
+    _literal step "--"
+    _arg step (web_trim b)
+  elif (str_eq p n "ultra") || (str_eq p n "ultrac")
+    return _toolchain run a b (str_eq p n "ultrac")
+  else
+    bytes_push run.body "Unknown example."
+    return 0
+  end
+  return 1
+
+io console_begin (slug:bytes, a:bytes, b:bytes) -> Run
+  run = alloc Run
+  run.slug = slug
+  run.files = vec_new 8
+  run.steps = vec_new 3
+  run.index = 0
+  run.failed = 0
+  run.body = bytes_new 512
+  run.summary = bytes_new 64
+  run.download = 0
+  run.artifact = 0
+  if !(_plan run slug a b); run.failed = 1; end
+  return run
+
+# Interpret the actual stdout of each CLI. A zero handle in the next
+# command's input slot denotes a pipeline from this command's output.
+io _wc (message:bytes, output:bytes)
+  p = bytes_ptr message
+  n = bytes_len message
+  i = 0
+  parts = bytes_new 64
+  for k 0 3
+    i += str_trim_start (p + i) (n - i)
+    start = i
+    while i < n && (is_ascii_digit message[i]); i += 1; end
+    if i == start
+      web_append output message
+      return 0
+    end
+    if k == 0
+      bytes_push parts "Lines    "
+    elif k == 1
+      bytes_push parts "\nWords    "
+    else
+      bytes_push parts "\nBytes    "
+    end
+    bytes_push parts (p + start) (i - start)
+  end
+  web_append output parts
+  return 1
+
+io _db (run:Run)
+  batch:Step = vec_get run.steps 0
+  scan:Step = vec_get run.steps 1
+  stats:Step = vec_get run.steps 2
+  rows = web_trim_end scan.output
+  during = web_trim_end batch.output
+  if (bytes_len during) > 0
+    bytes_push run.body "During the batch\n"
+    web_append run.body during
+    bytes_push run.body "\n\n"
+  end
+  bytes_push run.body "After reopening example.db\n"
+  if (bytes_len rows) > 0
+    web_append run.body rows
+  else
+    bytes_push run.body "No keys stored."
+  end
+  bytes_push run.body "\n\n"
+  web_append run.body stats.output
+
+io _checker (run:Run, log:bytes)
+  p = bytes_ptr log
+  n = bytes_len log
+  states = mem_find p n "states:" 7
+  if states >= 0
+    start = states + 7
+    i = start
+    while i < n && (is_ascii_digit log[i]); i += 1; end
+    if i > start && !(str_eq (p + start) (i - start) "0")
+      if str_starts_with (p + i) (n - i) " exhaustive:true" 16
+        bytes_push run.summary "All "
+      else
+        bytes_push run.summary "Partial search of "
+      end
+      bytes_push run.summary (p + start) (i - start)
+      bytes_push run.summary " states checked."
+      return 1
+    end
+  end
+  bytes_push run.summary "Source accepted."
+  return 1
+
+io _failed (run:Run, code, message:bytes)
+  run.failed = 1
+  if (bytes_len message) > 0
+    web_append run.body message
+  else
+    bytes_push run.body "The program exited with code "
+    bytes_push_i64 run.body code
+    bytes_push run.body "."
+  end
+  start = mem_find (bytes_ptr message) (bytes_len message) "invariant violated: " 20
+  if start >= 0
+    start += 20
+    finish = start
+    while finish < (bytes_len message) && ((is_ascii_alnum message[finish]) || message[finish] == '_')
+      finish += 1
+    end
+    bytes_push run.summary "Rule failed · "
+    bytes_push run.summary ((bytes_ptr message) + start) (finish - start)
+  end
+
+io _format (run:Run, message:bytes)
+  p = bytes_ptr run.slug
+  n = bytes_len run.slug
+  first:Step = vec_get run.steps 0
+  body:bytes = run.body
+  if str_eq p n "ultrawc"
+    _wc message body
+  elif str_eq p n "ultrashasum"
+    bytes_push body "SHA-1\n"
+    web_append body message
+  elif str_eq p n "ultragzip"
+    run.download = first.output
+    if (bytes_len message) == 0
+      bytes_push body "Empty input"
+    else
+      bytes_push_i64 body (bytes_len message)
+      bytes_push body " bytes → "
+      bytes_push_i64 body (bytes_len first.output)
+      bytes_push body " bytes"
+    end
+    bytes_push body "\nDecompressed text\n"
+    web_append body message
+  elif str_eq p n "ultratar"
+    run.download = first.output
+    bytes_push body "tickets.tar  ·  "
+    bytes_push_i64 body (bytes_len first.output)
+    bytes_push body " bytes\n\n"
+    web_append body message
+  elif str_eq p n "ultradb"
+    _db run
+  elif str_eq p n "ultra"
+    _checker run message
+    web_append body message
+  elif (bytes_len message) > 0
+    web_append body message
+  elif str_eq p n "ultragit"
+    bytes_push body "No changes. The working copy matches the staged file."
+  elif str_eq p n "ultragrep"
+    bytes_push body "No matching lines."
+  elif str_eq p n "ultrafind"
+    bytes_push body "No matching files."
+  elif str_eq p n "ultradiff"
+    bytes_push body "The files are identical."
+  end
+
+io console_step (run:Run) -> Step
+  if run.failed || run.index >= (vec_len run.steps); return 0; end
+  return vec_get run.steps run.index
+
+io console_record (run:Run, code, stdout:bytes, stderr:bytes)
+  p = bytes_ptr run.slug
+  n = bytes_len run.slug
+  step:Step = console_step run
+  if step == 0; return 0; end
+  step.output = stdout
+  run.index += 1
+  message = if (bytes_len stderr) > 0 then stderr else stdout end
+  normal_exit = code == 1 && ((str_eq p n "ultragrep") || (str_eq p n "ultradiff"))
+  if code != 0 && !normal_exit
+    _failed run code message
+    return 0
+  end
+  next:Step = console_step run
+  if next
+    if next.input == 0; next.input = step.output; end
+    return 1
+  end
+  if run.artifact == 0
+    _format run message
+  end
+  return 0
+
+# The browser instantiates the generated module and returns its arity,
+# then passes the actual function result across the same i64 ABI.
+io console_arity (run:Run, arity)
+  if arity < 0
+    run.failed = 1
+    bytes_push run.body "Include an io function that takes whole numbers."
+    return 0
+  end
+  if arity != (vec_len run.inputs)
+    run.failed = 1
+    web_append run.body run.function_name
+    bytes_push run.body " takes "
+    bytes_push_i64 run.body arity
+    if arity == 1
+      bytes_push run.body " argument."
+    else
+      bytes_push run.body " arguments."
+    end
+    return 0
+  end
+  return 1
+
+io console_result (run:Run, size, value)
+  bytes_push run.summary "Built "
+  web_append run.summary run.artifact
+  bytes_push run.summary " · "
+  web_count run.summary size
+  bytes_push run.summary " bytes"
+  web_append run.body run.function_name
+  bytes_push_u8 run.body '('
+  for i 0 (vec_len run.inputs)
+    if i > 0; bytes_push run.body ", "; end
+    bytes_push_i64 run.body (vec_get run.inputs i)
+  end
+  bytes_push run.body ") → "
+  bytes_push_i64 run.body value
+
+# Opaque handle accessors. The host never needs to know struct layouts.
+io console_files (run:Run) -> vec
+  return run.files
+
+io console_args (step:Step) -> vec
+  return step.args
+
+io console_stdin (step:Step) -> bytes
+  return step.input
+
+io console_invocation (step:Step) -> bytes
+  return step.invocation
+
+io console_failed (run:Run)
+  return run.failed
+
+io console_download (run:Run) -> bytes
+  return run.download
+
+io console_artifact (run:Run) -> bytes
+  if run.failed; return 0; end
+  return run.artifact
+
+io console_name (run:Run) -> bytes
+  return run.function_name
+
+io console_inputs (run:Run) -> vec
+  return run.inputs
+
+io console_summary (run:Run) -> bytes
+  if run.failed && (bytes_len run.summary) == 0; return web_text "Run stopped"; end
+  return run.summary
+
+io console_body (run:Run) -> bytes
+  body = web_trim_end run.body
+  if (bytes_len body) == 0; return web_text "No output."; end
+  return body

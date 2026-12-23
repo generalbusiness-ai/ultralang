@@ -1,0 +1,401 @@
+# A small fixed-point CPU renderer shared by the native and WebAssembly hosts.
+# Units: 250000 per metre, Q14 direction vectors and Q12 linear radiance.
+use ./trace
+
+struct Film (nodes, tris, width, height, samples, ca, sa, cl, sl, hit, ox, oy, oz, vx, vy, vz, nx, ny, nz, red, green, blue, salt, rough, sine, cosine, focus_z, sensor, distance)
+
+# Check the entire threaded traversal before following any scene offsets.
+io ray_valid_scene (base, length)
+  if length < 64 || (str_eq base 8 "URAY0001") == 0; return 0; end
+  n = ptr_read_u32 base 8
+  count = ptr_read_u32 base 12
+  real = ptr_read_u32 base 16
+  if n == 0 || count == 0 || (count % 4) != 0; return 0; end
+  if real == 0 || real > count || count - real > 3; return 0; end
+  if length != (64 + 32 * n + 112 * count); return 0; end
+  if (ptr_read_u32 base 88) != n; return 0; end
+  for i 0 n
+    node = base + 64 + i * 32
+    link = ptr_read_u32 node 24
+    first = ptr_read_i32 node 28
+    if link <= i || link > n; return 0; end
+    if first < -1 || first + 4 > count; return 0; end
+  end
+  return real
+
+# Sine in turns (65536 = 2*pi) using a rational half-wave approximation.
+io wave (phase)
+  half = phase & 32767
+  x = half * (32768 - half)
+  y = (262144 * x) / (5368709120 - 4 * x)
+  return if (phase & 32768) == 0 then y else (0 - y) end
+
+io root_i (value)
+  if value < 2; return max 0 value; end
+  v = value
+  base = 1
+  if v >= 4294967296; v >>= 32; base <<= 16; end
+  if v >= 65536; v >>= 16; base <<= 8; end
+  if v >= 256; v >>= 8; base <<= 4; end
+  if v >= 16; v >>= 4; base <<= 2; end
+  if v >= 4; base <<= 1; end
+  r = base + value / (base * 4)
+  r = (r + value / r) >> 1
+  r = (r + value / r) >> 1
+  r = (r + value / r) >> 1
+  return min r (value / r)
+
+io ray_prepare (context, base, width, height, samples, angle, light)
+  f:Film = context
+  f.nodes = base + 64
+  f.tris = f.nodes + 32 * (ptr_read_u32 base 8)
+  f.width = width
+  f.height = height
+  f.samples = samples
+  f.ca = wave (16384 + angle * 65536 / 360)
+  f.sa = wave (angle * 65536 / 360)
+  f.cl = wave (16384 + light * 65536 / 360)
+  f.sl = wave (light * 65536 / 360)
+  # Offset 20 selects studio framing for a low or tall crown.
+  f.sine = 5270
+  f.cosine = 15513
+  f.focus_z = 1850
+  f.sensor = 109000
+  f.distance = 271250
+  if (ptr_read_u32 base 20) == 1
+    f.sine = 5000
+    f.cosine = 15602
+    f.focus_z = 5770
+    f.sensor = 107500
+    f.distance = 510000
+  end
+  f.hit = context + 512
+  return 1
+
+# Deterministic per-pixel scramble. No shared random state across workers.
+io mix_seed (n)
+  a = (n ^ (ushr n 16)) * 73244475
+  a = (a ^ (ushr a 16)) * 73244475
+  return (a ^ (ushr a 16)) & 2147483647
+
+io blend_vertex (ptr, step_size, u, v)
+  a = ptr_read_i32 ptr 0
+  b = ptr_read_i32 ptr step_size
+  c = ptr_read_i32 ptr (step_size + step_size)
+  return a + (((b - a) * u + (c - a) * v + 8192) >> 14)
+
+io blend_color (a, b, c, u, v)
+  return (((a & 1023) * (16384 - u - v) + (b & 1023) * u + (c & 1023) * v) >> 12)
+
+# Evaluate material data at the actual intersection. A hat fibre and a
+# cotton thread need different texture frequencies, both in mesh UV space.
+io material (f:Film, tri, u, v)
+  x = blend_vertex (tri + 36) 12 u v
+  y = blend_vertex (tri + 40) 12 u v
+  z = blend_vertex (tri + 44) 12 u v
+  norm = max 1 (root_i (x * x + y * y + z * z))
+  if x * f.vx + y * f.vy + z * f.vz > 0; norm = 0 - norm; end
+  f.nx = x * 16384 / norm
+  f.ny = y * 16384 / norm
+  f.nz = z * 16384 / norm
+  f.ox = (blend_vertex tri 12 u v) + ((f.nx * 3 + 8192) >> 14)
+  f.oy = (blend_vertex (tri + 4) 12 u v) + ((f.ny * 3 + 8192) >> 14)
+  f.oz = (blend_vertex (tri + 8) 12 u v) + ((f.nz * 3 + 8192) >> 14)
+  a = ptr_read_u32 tri 72
+  b = ptr_read_u32 tri 76
+  c = ptr_read_u32 tri 80
+  kind = ptr_read_u32 tri 84
+  f.red = blend_color a b c u v
+  f.green = blend_color (a >> 10) (b >> 10) (c >> 10) u v
+  f.blue = blend_color (a >> 20) (b >> 20) (c >> 20) u v
+  f.rough = 1
+  gain = 4096
+  s = blend_vertex (tri + 88) 8 u v
+  t = blend_vertex (tri + 92) 8 u v
+  if kind == 1 || kind == 3
+    streak = mix_seed ((t >> 10) + 79 * (s >> 13))
+    flake = stone_noise (s*2) (t*12)
+    gain = 1810 + (streak % 2560) + ((wave (17 * t + 2 * s)) >> 5) + flake * 69
+    if kind == 3; gain = 3700 + (streak & 1023); end
+    # Use a common warm base for the different reed batches.
+    f.green = (f.red * 489 + f.green * 1024) >> 11
+    f.blue = (f.red * 203 + f.blue * 1024) >> 11
+  elif kind == 2
+    f.rough = 2
+    warp = wave (s * 3200)
+    weft = wave (t * 1600)
+    fuzz = (mix_seed ((s >> 3) * 331 + (t >> 3))) & 1023
+    fold = wave (t * 51 + (wave (s * 3)))
+    gain = 1450 + ((fold * 830) >> 14) + 4 * fuzz + ((warp + weft) >> 5) + ((wave (t * 970 + s * 4)) >> 6)
+  end
+  gain = max 960 gain
+  f.red = f.red * gain >> 12
+  f.green = f.green * gain >> 12
+  f.blue = f.blue * gain >> 12
+
+# A rectangular emitter sample in local studio coordinates. The inverse
+# square falloff includes foreshortening of both the emitter and receiver.
+io lamp (f:Film, x, y, z, energy)
+  lx = (x * f.cl - y * f.sl) >> 14
+  ly = (x * f.sl + y * f.cl) >> 14
+  dx = lx - f.ox
+  dy = ly - f.oy
+  dz = z - f.oz
+  cosine = dx * f.nx + dy * f.ny + dz * f.nz
+  if cosine <= 0; return 0; end
+  d2 = dx * dx + dy * dy + dz * dz
+  d = max 1 (root_i d2)
+  ax = dx * 16384 / d
+  ay = dy * 16384 / d
+  az = dz * 16384 / d
+  reach = lx * ax + ly * ay + (z - 12000) * az
+  if reach <= 0; return 0; end
+  if (trace_ray f.nodes f.tris f.hit f.ox f.oy f.oz ax ay az d 1) > 0; return 0; end
+  nl = min 16384 (cosine / d)
+  light = min 16384 (reach / 133000)
+  intensity = (nl * light * energy) / (max 16384 (d2 >> 6))
+  # A broad specular lobe along the halfway vector, independent of albedo.
+  nv = 0 - ((f.nx * f.vx + f.ny * f.vy + f.nz * f.vz) >> 14)
+  h = nl + nv
+  ldotv = 0 - ((f.vx * ax + f.vy * ay + f.vz * az) >> 14)
+  half2 = min 16384 ((h * h) / (max 8 (32768 + 2 * ldotv)))
+  gloss = half2 * half2 >> 14
+  gloss = gloss * gloss >> 14
+  gloss = gloss * gloss >> 14
+  if f.rough == 1; gloss = gloss * gloss >> 14; end
+  if f.rough == 0; gloss = half2 * half2 >> 14; end
+  fresnel = 16384 - min 16384 nv
+  fresnel = fresnel * fresnel >> 14
+  fresnel = fresnel * fresnel >> 14
+  scale = if f.rough == 0 then 71 elif f.rough == 1 then 292 else 54 end
+  specular = ((gloss * (scale + (fresnel >> 4))) >> 14) * intensity >> 12
+  return intensity + (specular << 24)
+
+# One cosine-weighted diffuse bounce. A miss sees the studio environment.
+# For a hit, evaluate a sampled key-light direction from the second surface.
+io bounce (f:Film, seed)
+  z = ((seed >> 16) & 32767) - 16384
+  r = root_i (268435456 - z * z)
+  x = (wave seed) * r >> 14
+  y = (wave (seed + 16384)) * r >> 14
+  x += f.nx
+  y += f.ny
+  z += f.nz
+  d = max 1 (root_i (x*x + y*y + z*z))
+  x = x * 16384 / d
+  y = y * 16384 / d
+  z = z * 16384 / d
+  hit = f.hit
+  dist = trace_ray f.nodes f.tris hit f.ox f.oy f.oz x y z 125000 0
+  if dist == 0
+    if z < 0; return 72 + (63 << 20) + (48 << 40); end
+    return 366 + (330 << 20) + (320 << 40)
+  end
+  tri = f.tris + 112 * (ptr_read_i64 hit 0)
+  s = ptr_read_i64 hit 8
+  t = ptr_read_i64 hit 16
+  rx = blend_vertex (tri + 36) 12 s t
+  ry = blend_vertex (tri + 40) 12 s t
+  rz = blend_vertex (tri + 44) 12 s t
+  if rx*x + ry*y + rz*z > 0
+    rx = 0 - rx
+    ry = 0 - ry
+    rz = 0 - rz
+  end
+  lx = 0 - f.cl
+  ly = 0 - f.sl
+  light = (rx * lx + ry * ly + rz * 10100) >> 14
+  strength = 330
+  if light > 0
+    sx = (blend_vertex tri 12 s t) + (rx * 4 >> 14)
+    sy = (blend_vertex (tri + 4) 12 s t) + (ry * 4 >> 14)
+    sz = (blend_vertex (tri + 8) 12 s t) + (rz * 4 >> 14)
+    if (trace_ray f.nodes f.tris hit sx sy sz lx ly 10100 150000 1) == 0
+      strength += light >> 2
+    end
+  end
+  color = ptr_read_u32 tri 72
+  cr = (color & 1023) * strength >> 10
+  cg = ((color >> 10) & 1023) * strength >> 10
+  cb = (color >> 20) * strength >> 10
+  return cr + (cg << 20) + (cb << 40)
+
+# Bilinearly interpolated value noise in world coordinates.
+io stone_noise (x, y)
+  i = (x >> 12) + 7357 * (y >> 12)
+  u = x & 4095
+  v = y & 4095
+  low = ((mix_seed i) & 31) * (4096 - u) + ((mix_seed (i+1)) & 31) * u
+  high = ((mix_seed (i+7357)) & 31) * (4096 - u) + ((mix_seed (i+7358)) & 31) * u
+  return ((low * (4096 - v) + high * v) >> 24) - 15
+
+# A dark, mottled stage with a little grazing reflection.
+io stage (f:Film, ox, oy, oz)
+  f.ox = ox
+  f.oy = oy
+  f.oz = oz
+  f.nx = 0
+  f.ny = 0
+  f.nz = 16384
+  f.rough = 0
+  a = stone_noise ox oy
+  b = stone_noise (ox*3) (oy*3)
+  c = 34 + a + (b >> 1) + ((mix_seed (ox + 781 * oy)) & 7)
+  f.red = c + 22
+  f.green = c + 18
+  f.blue = c + 36
+
+# The sensor and the focal plane share a basis. Spawn on a plane just
+# in front of the mesh to retain precision in the Q14 ray directions.
+io camera (f:Film, x, y, k)
+  jx = 512
+  jy = 512
+  lu = 0
+  lv = 0
+  if f.samples > 1
+    jx = (f.salt + 773 * k) & 1023
+    jy = ((f.salt >> 10) + 583 * k) & 1023
+    lens = mix_seed (f.salt + k * 113)
+    radius = root_i ((lens >> 10) % 209716)
+    lu = (wave lens) * radius >> 14
+    lv = (wave (lens + 16384)) * radius >> 14
+  end
+  u = (x * 1024 + jx) * f.sensor / (f.width * 1024) - f.sensor / 2
+  v = (f.height * 512 - y * 1024 - jy) * f.sensor / (f.width * 1024)
+  focus = f.distance - 22250
+  du = u * (f.distance - 90000) / f.distance + lu * 67750 / focus
+  dv = v * (f.distance - 90000) / f.distance + lv * 67750 / focus
+  oy = (f.sine * dv - f.cosine * 90000) >> 14
+  oz = f.focus_z + ((f.cosine * dv + f.sine * 90000) >> 14)
+  ox = (du * f.ca - oy * f.sa) >> 14
+  oy = (du * f.sa + oy * f.ca) >> 14
+  u -= lu * f.distance / focus
+  v -= lv * f.distance / focus
+  dy = (f.cosine * f.distance + f.sine * v) >> 14
+  dz = (f.cosine * v - f.sine * f.distance) >> 14
+  d = root_i (u * u + dy * dy + dz * dz)
+  f.vx = (u * f.ca - dy * f.sa) / d
+  f.vy = (u * f.sa + dy * f.ca) / d
+  f.vz = dz * 16384 / d
+  floor_t = (0 - 2531 - oz) * 16384 / f.vz
+  distance = trace_ray f.nodes f.tris f.hit ox oy oz f.vx f.vy f.vz floor_t 0
+  if distance == 0
+    stage f (ox + ((floor_t * f.vx) >> 14)) (oy + ((floor_t * f.vy) >> 14)) -2529
+  else
+    tri = f.tris + 112 * (ptr_read_i64 f.hit 0)
+    material f tri (ptr_read_i64 f.hit 8) (ptr_read_i64 f.hit 16)
+  end
+
+# Three studio softboxes and a low front fill. Accumulate lighting in
+# linear space. Pack RGB into three 20-bit lanes only for the return value.
+io sample_ray (f:Film, x, y, k)
+  camera f x y k
+  shift = mix_seed (f.salt + 1281)
+  a = ((shift + k * 639) & 1023) - 512
+  b = (((shift >> 10) + k * 337) & 1023) - 512
+  key = lamp f (-128000 + 12*a + 20*b) (-4500 - 52*a + 13*b) (56500 + 62*b) 6300
+  rim = lamp f (-95000 + 32*b + 10*a) (61250 + 50*b - 6*a) (107000 + 23*a) 2200
+  cool = lamp f (111000 + 15*b + 21*a) (142000 + 13*b - 24*a) (44500 - 29*b) 10900
+  fill = (max 0 (f.nz / 2 - f.ny)) * 745 >> 14
+  indirect = 0
+  if f.rough == 2
+    indirect = 175 + (166 << 20) + (140 << 40)
+  elif f.rough != 0
+    indirect = bounce f (mix_seed (shift + k * 9411))
+  end
+  if f.rough == 1
+    # Broad overhead bounce falls on the horizontal weave of the bill.
+    overhead = (max 0 f.nz) * 1150 >> 14
+    if overhead > 0 && (trace_ray f.nodes f.tris f.hit f.ox f.oy f.oz (a*13) (b*13) 16384 30000 1) == 0
+      fill += overhead
+    end
+  end
+  direct = key & 16777215
+  warm = direct + fill
+  gold = rim & 16777215
+  sky = cool & 16777215
+  # Near the ground the wide brim sits inside the flags of the studio rig.
+  shade = 0
+  if f.rough == 1
+    shade = min 1024 (max 0 (2048 - f.oz))
+    warm += (shade * (fill / 5 - direct * 5 / 8)) >> 10
+    gold -= (shade * gold) >> 11
+    sky -= (shade * sky) >> 12
+  end
+  r = warm + gold + ((sky * 465) >> 10) + (indirect & 1048575)
+  g = ((warm * 856 + gold * 609 + sky * 850) >> 10) + ((indirect >> 20) & 1048575)
+  b0 = ((warm * 492 + gold * 276) >> 10) + sky + (indirect >> 40)
+  ks = key >> 24
+  gs = rim >> 24
+  ss = cool >> 24
+  ks -= (shade * ks) >> 11
+  ss -= (shade * ss) >> 11
+  r = ((f.red * r) >> 12) + ks + gs + ((ss * 465) >> 10)
+  g = ((f.green * g) >> 12) + ((ks * 830 + gs * 609 + ss * 819) >> 10)
+  b0 = ((f.blue * b0) >> 12) + ((ks * 604 + gs * 276) >> 10) + ss
+  # Gentle highlight desaturation as the brightest channel approaches
+  # the sensor limit. Preserve chroma in the shadowed red cloth.
+  peak = max r (max g b0)
+  if f.rough != 0
+    haze = min 65 (max 0 ((peak - 1080) >> 5))
+    if f.rough == 2
+      r = (r * 822 + 137 * ks) >> 10
+      g = max 0 (g - 2)
+      b0 += 13
+      haze = min 30 (max 0 ((peak - 1010) >> 5))
+      g += peak * haze >> 10
+      b0 = b0 >> 1
+    else
+      g += (sky * 57) >> 10
+      b0 += (sky * 172) >> 10
+      b0 += (warm + gold) >> 6
+    end
+    r += (peak - r) * haze >> 10
+    r += (peak * haze) >> 9
+    g += (peak - g) * haze >> 13
+    b0 += (peak - b0) * haze >> 10
+  else
+    # At a grazing view the rear stage recedes into the dark studio.
+    attenuation = min 1350 (max 650 (1150 - (f.oy / 180)))
+    r = r * attenuation >> 10
+    g = g * attenuation >> 10
+    b0 = b0 * attenuation >> 10
+    x0 = (f.ox * f.cl + f.oy * f.sl) >> 14
+    y0 = (f.oy * f.cl - f.ox * f.sl) >> 14
+    dimmer = max 10 (min 570 (922 - y0 / 110))
+    pool = max 0 (y0 * 2 - x0 * 3 - 100000)
+    spill = min 720 (pool * pool / 277000000)
+    edge = min 1024 (max 64 ((x0*x0 + y0*y0 - 2520000000) / 1300000))
+    dust = (stone_noise (x0*9) (y0*9)) >> 1
+    r = (r * dimmer >> 10) + ((16 + spill + dust) * edge >> 10)
+    g = (g * dimmer >> 10) + ((27 + spill + dust) * edge >> 11)
+    b0 = (b0 * dimmer >> 10) + ((72 + spill + dust) * edge >> 12)
+  end
+  return (min 1048575 r) + ((min 1048575 g) << 20) + ((min 1048575 b0) << 40)
+
+io display_channel (value)
+  v = max 0 (((value * 1720) >> 10) - (min 36 (value >> 1)))
+  if v > 1500; v = 4096 - 6739216 / (v + 1096); end
+  return min 255 (root_i (v * 16))
+
+io ray_rows (context, rgba, first, count)
+  f:Film = context
+  for y first (first + count)
+    for x 0 f.width
+      f.salt = mix_seed (x + f.width * y + 239)
+      red = 0
+      green = 0
+      blue = 0
+      for k 0 f.samples
+        rgb = sample_ray f x y k
+        red += rgb & 1048575
+        green += (rgb >> 20) & 1048575
+        blue += rgb >> 40
+      end
+      r = display_channel (red / f.samples)
+      g = display_channel (green / f.samples)
+      b = display_channel (blue / f.samples)
+      ptr_write_i32 rgba (4 * ((y - first) * f.width + x)) (4278190080 | (b << 16) | (g << 8) | r)
+    end
+  end
+  return count

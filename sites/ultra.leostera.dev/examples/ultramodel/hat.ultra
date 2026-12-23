@@ -1,0 +1,413 @@
+use ./mesh
+
+# The pattern is measured along a meridian from the crown to the rim.
+# Distances use UltraRayTrace's 250 units per mm. A turn is 65536.
+# Each reed fits in one small reusable patch. Longer sweeps stream two rows.
+struct StrawFrame (x, y, z, radius, cs, sn, rise, fall)
+
+io _sin (phase, size)
+  return ((wave phase) * size) >> 14
+
+io _smooth (t)
+  v = max 0 (min 16384 t)
+  return v*v*(49152 - 2*v) >> 28
+
+
+# The profile follows 169.75 mm of dome, 11.4 mm of skirt, a quarter
+# circle of radius 7.1 mm, and 88.5 mm of brim. Its loose edge curls up.
+io _jitter (a, k, size)
+  v = (_sin (3*a+k) 520) + (_sin (7*a-k*67/100) 310)
+  v += (_sin (12*a+k*78/100+16384) 190) + (_sin (21*a+k*31/10+16384) 170)
+  return (v + (_sin (41*a-2*k) 90)) * size / 1000
+
+io _form (f:StrawFrame, a, s)
+  r = 0
+  z = 0
+  tilt = 0
+  if s < 42438
+    tilt = s * 16384 / 42438
+    r = _sin tilt 27275
+    z = 5360 + (_sin (tilt + 16384) 26750)
+  elif s < 45288
+    tilt = 16384
+    r = 27275 + (s - 42438) / 38
+    z = 5360 - s + 42438
+  elif s < 48076
+    tilt = (48076 - s) * 16384 / 2788
+    r = 29125 - (_sin tilt 1775)
+    z = 2510 - (_sin (tilt + 16384) 1775)
+  else
+    d = s - 48076
+    r = 29125 + d
+    z = 735 - (1500 * (_smooth (d * 16384 / 15581)) >> 14)
+    z += 863 * (_smooth ((d - 15266) * 16384 / 6859)) >> 14
+    tilt = if d < 15581 then _sin (d * 32768 / 15581) 1500 else _sin ((15266 - d) * 32768 / 6859) 1950 end
+  end
+  crown = _smooth (r * 16384 / 16250)
+  brim = _smooth ((r - 27500) * 16384 / 22500)
+  f.cs = wave (a + 16384)
+  f.sn = wave a
+  f.rise = wave (tilt + 16384)
+  f.fall = wave tilt
+  r += crown * (_jitter a 17731 140) >> 14
+  r += brim * ((_sin (a*3-16688) 230) + (_sin (a*4+3859) 183) + (_jitter a 146025 93) + (_sin (a*13) 45)) >> 14
+  z += crown * ((_jitter a 32751 110) + (_sin (2*a+s*417/1000) 90)) >> 14
+  z += brim * ((_sin (2*a+5945) 888) + (_sin (3*a+14820) 645) + (_sin (5*a+14603) 253) + (_sin (10*a+31091) 128) + (_jitter a 0 120)) >> 14
+  f.x = r * f.cs * 989 / 16384000
+  f.y = r * f.sn * 1009 / 16384000
+  f.z = z - (brim*102 >> 14)
+  f.radius = r
+
+# Offset in the surface's tangent, meridian and normal frame. This frame
+# also carries the interpolated shading normal as the material curls.
+io _point (f:StrawFrame, dst, east, south, height, dx, dy, dz, c, u, v)
+  along = (south * f.rise + height * f.fall) >> 14
+  x = f.x + ((along * f.cs - east * f.sn) >> 14)
+  y = f.y + ((along * f.sn + east * f.cs) >> 14)
+  z = f.z + ((height * f.rise - south * f.fall) >> 14)
+  z = max -2527 z
+  radial = (dy * f.rise + dz * f.fall) >> 14
+  nx = (radial * f.cs - dx * f.sn) >> 14
+  ny = (radial * f.sn + dx * f.cs) >> 14
+  nz = (dz * f.rise - dy * f.fall) >> 14
+  return vertex dst x y z nx ny nz c u v
+
+io _join (m:Mesh, prev, curr, count, kind, closed)
+  for j 1 count
+    a = prev + 36*j
+    b = curr + 36*j
+    quad m (a-36) (b-36) b a kind
+  end
+  if closed
+    k = (count-1) * 36
+    quad m (prev+k) (curr+k) curr prev kind
+  end
+
+# A thin felted shell is visible only where the plaits separate.
+io _lining (m:Mesh, f:StrawFrame, buf, quality)
+  count = 100 + quality * 80
+  for i 0 (count+1)
+    a = 65536 * i / count
+    row = buf + (i & 1) * 4096
+    for j 0 64
+      _form f a (j * 1113)
+      _point f (row+36*j) 0 0 -166 0 0 16384 (rgb10 194 72 14) 0 0
+    end
+    if i > 0; _join m (buf + 4096 - (row-buf)) row 64 4 0; end
+  end
+
+io _wheat (value)
+  return rgb10 value ((value * 530) >> 10) ((value * 172) >> 10)
+
+
+# Surface normals from the centred tangents on one reed. At its rolled
+# edges the one-sided tangent lets the highlight turn down into the gap.
+io _reed_normal (p, a, b, c, d)
+  ax = (ptr_read_i32 b 0) - (ptr_read_i32 a 0)
+  ay = (ptr_read_i32 b 4) - (ptr_read_i32 a 4)
+  az = (ptr_read_i32 b 8) - (ptr_read_i32 a 8)
+  bx = (ptr_read_i32 d 0) - (ptr_read_i32 c 0)
+  by = (ptr_read_i32 d 4) - (ptr_read_i32 c 4)
+  bz = (ptr_read_i32 d 8) - (ptr_read_i32 c 8)
+  nx = ay*bz - az*by
+  ny = az*bx - ax*bz
+  nz = ax*by - ay*bx
+  scale = root_i (nx*nx + ny*ny + nz*nz)
+  if scale == 0; return 0; end
+  if nx*(ptr_read_i32 p 12) + ny*(ptr_read_i32 p 16) + nz*(ptr_read_i32 p 20) < 0; scale = 0-scale; end
+  ptr_write_i32 p 12 (nx*16384/scale)
+  ptr_write_i32 p 16 (ny*16384/scale)
+  ptr_write_i32 p 20 (nz*16384/scale)
+  return 1
+
+io _drift (a, ring)
+  return (_jitter a (ring*6467) 130) + (_sin (a*4+ring*7614) 48)
+
+# One pair of flat, crossing reeds per repeat. x and w are fractions
+# of the pitch in Q16. The two handednesses rise in opposite phases.
+io _braid (m:Mesh, f:StrawFrame, buf, mid, ring, seed, repeats, quality)
+  steps = 6 + 7*quality
+  count = 5 + 4*quality
+  row_size = count * 36
+  for k 0 (2*repeats)
+    hand = (k & 1)*2 - 1
+    strip = mix_seed (seed + k*73)
+    dye = mix_seed (strip + 513)
+    fr = strip & 65535
+    offset = (k >> 1)*65536 + seed
+    shade = 469 + (dye % 189) + ((dye >> 10) % 177) - 179
+    tint = ((strip >> 6) % 64) - 32
+    for i 0 (steps+1)
+      x = i*72352/steps - 36176
+      local = x*981/1000 + 9634 + (seed % 9001) - 4500
+      skew = (_sin (fr+x*5/6+16384) 1740) + (_sin (fr+x*414/100) 852)
+      width = 65800 + (strip % 10743) - 5371 + (_sin (10*x*159/1000+fr) 1573) + (_sin (15*x*159/1000-fr) 1245)
+      h = 112 + hand*(_sin (local+16384) 103) + (_sin (x*955/1000+fr) 27)
+      h += (strip % 139) - 69 + (38*(_smooth ((x+19661)/2)) >> 14)
+      h -= 135*(_smooth (((abs x) - 29360)*16384/6160)) >> 14
+      base = buf + row_size*i
+      for j 0 count
+        idx = j*8/(count-1) - 4
+        l = abs idx
+        w = if l == 4 then 33423 elif l == 3 then 29622 elif l == 2 then 20971 elif l == 1 then 9568 else 0 end
+        if idx < 0; w = 0-w; end
+        a = (offset + hand*local + (width*w >> 16) + skew) / repeats
+        s = mid + (2408*x >> 16) + (_drift a ring) + (dye%65)-32
+        _form f a (max 35 s)
+        high = h + (_sin (684*w/1000+16384) 35) - (140*(_smooth (((abs w)-26214)*16384/7078)) >> 14)
+        high += (_sin (w*2706/1000+fr+x/3) 13) + (_sin (w*5252/1000-fr+16384) 10)
+        high += (_sin ((x+w*9/100)*3501/1000+fr+16384) 16)
+        grain = mix_seed (strip+i*177+j)
+        high += (grain%25) - 12
+        value = shade + (_sin (local*318/1000+fr) 46) + (grain%53) - 26
+        color = rgb10 value (value*(534+tint) >> 10) (value*(192+tint) >> 10)
+        u = (x*143+w*55*hand)/160 + strip%700001
+        v = w*612/1600 + (_sin (x*1178/1000+fr) 184) + dye%82201
+        _point f (base+36*j) 0 0 high 0 0 16384 color u v
+      end
+    end
+    for i 0 (steps+1)
+      row = buf + i*row_size
+      for j 0 count
+        p = row + j*36
+        _reed_normal p (max (p-row_size) (buf+j*36)) (min (p+row_size) (buf+steps*row_size+j*36)) (max row (p-36)) (min (p+36) (row+(count-1)*36))
+      end
+      if i > 0; _join m (row-row_size) row count 1 0; end
+    end
+  end
+
+
+# Each splice is covered by the irregular folded edge of the plait.
+io _binding (m:Mesh, f:StrawFrame, buf, mid, ring, repeats, quality)
+  steps = max 52 (repeats * (3+4*quality))
+  count = 4 + 2*quality
+  for i 0 (steps+1)
+    a = i * 65536 / steps
+    phase = a*repeats + ring*10430
+    shift = (_sin phase 31) + (_sin (3*repeats*a+16384) 15)
+    _form f a (mid + 1175 + (_drift a ring) + shift)
+    width = 302 + (_sin (a*14+ring*10430) 83) + (_sin phase 54) + (_sin (3*repeats*a) 35)
+    h = 328 + (_sin phase 38) + (_sin (a*repeats*2+ring*10430+4172) 22) + (_jitter (a*repeats) 20861 24)
+    row = buf + (i & 1) * 4096
+    for j 0 count
+      side = j*1400/(count-1)-700
+      lip = side*side*side/22938
+      high = h - side*145/1024 - (lip*side/83000) + (_sin (side*143+ring*10430) 19)
+      tone = 427 + (_sin (a*repeats+3337) 59) + (_sin (a*3+ring*10430+16384) 51) + (_sin (a*repeats*3) 36)
+      _point f (row+36*j) 0 (side*width >> 10) high (_sin phase 920) (lip+5260) 16384 (_wheat tone) (a*f.radius/640) (side*6+ring*61440)
+    end
+    if i > 0; _join m (buf + 4096 - (row-buf)) row count 1 0; end
+  end
+
+# Four flat lengths of raffia, twisted into a continuous raised welt.
+io _welt (m:Mesh, f:StrawFrame, buf, strand, quality)
+  steps = 448 + 704*quality
+  count = 5 + 2*quality
+  for i 0 (steps+1)
+    a = i * 65536 / steps
+    phase = a*32 + 16384*strand + (_jitter a 15646 4590) + (_sin (a*91) 1700)
+    _form f a 70137
+    row = buf + (i & 1) * 4096
+    for j 0 count
+      v = j*17732/(count-1) - 8866
+      d = phase+v
+      width = 885 - v*v*v*v/29660000000000 + (_sin (v*14+a*77) 30)
+      width += (_sin (a*187+strand*10430) 24) + (_jitter (a*15) (strand*10430) 25)
+      side = _sin (d+16384) width
+      high = (_sin d (width*943/1000)) - 222
+      tilt = d + v*v*v/78400000
+      tone = 445 + (_jitter (a*25) (strand*10430+93873) 93) + (_sin (75*a-strand*10430+16384) 78)
+      _point f (row+36*j) 0 side high (_sin (d-tilt) 4635) (wave (tilt+16384)) (wave tilt) (_wheat tone) (a*80+v) (v*2+strand*19600)
+    end
+    if i > 0; _join m (buf + 4096 - (row-buf)) row count 1 0; end
+  end
+
+# Vary the drift and tension independently over each fold.
+io _roll (a, v, center, width, height, index)
+  t = index*10430
+  d = v-center - (_jitter a (t+4798) 299) - (_sin (a*3+t) 225)
+  weight = 758 + (_sin (a*3+t) 461) + (_sin (a*6-t+16384) 266)
+  w = width*width
+  e = w*2+d*d
+  return ((height*weight) >> 10)*4*w*w/(e*e)
+
+io _cloth (a, v, z)
+  h = 620 + (_jitter a 10430 70) + (_sin (v*69+(_sin (a*4) 14603)) 40)
+  h += _roll a v 307 324 278 0
+  h += _roll a v 758 225 -130 1
+  h += _roll a v 1454 438 315 2
+  h += _roll a v 1802 233 -93 3
+  h += _roll a v 2540 610 157 4
+  h += _roll a v 3314 172 -150 5
+  h += _roll a v 3891 258 210 6
+  h += (_sin (33*a+v*10) 70)*720/(720+v*4) + (_sin (16*a+v*15+16384) 38)
+  h += (_sin (152*a+v*5) 25)*660/(660+4*(4096-v))
+  h += 350 - (350*(_smooth (v*24)) >> 14)
+  h -= 318*(_smooth ((168-(min v (4096-v)))*115)) >> 14
+  above = max 0 (z - 5360)
+  below = max 0 (2510-z)
+  return h - above*above/52600 + below*below/2810
+
+io _ribbon_z (a, v)
+  lower = 1148 + (_jitter a 34421 100)
+  upper = 9198 + (_jitter a 41722 285) + (_sin (2*a+31291) 178)
+  return lower + ((upper-lower)*v >> 12)
+
+io _ribbon (m:Mesh, f:StrawFrame, buf, quality)
+  segments = 208 + 222 * quality
+  count = 32 + 32 * quality
+  for i 0 (segments+1)
+    a = i * 65536 / segments
+    _form f a 42438
+    row = buf + (i & 1) * 4096
+    for j 0 (count+3)
+      v = max 0 (min 4096 ((j-1)*4096/count))
+      z = _ribbon_z a v
+      h = _cloth a v z
+      slope = ((_cloth a (v+32) (z+63)) - (_cloth a (v-32) (z-63))) * 130
+      if j == 0
+        h -= 510
+        z += 240
+        slope = 28000
+      elif j == count + 2
+        h -= 340
+        z -= 116
+        slope = -28000
+      end
+      c = if j == 0 || j == count + 2 then rgb10 268 4 5 else rgb10 469 9 14 end
+      _point f (row+36*j) 0 (5360-z) h 0 slope 16384 c (i*43212/segments) v
+    end
+    if i > 0; _join m (buf + 4096 - (row-buf)) row (count + 3) 2 0; end
+  end
+
+io _hem (m:Mesh, f:StrawFrame, buf, center, quality)
+  count = 3 + quality
+  for k 0 231
+    for i 0 5
+      a = k*65536/231 + 20 + i*39
+      _form f a 42438
+      v = center + (_sin (174*a) 12)
+      z = _ribbon_z a v
+      h = (_cloth a v z) + (if i == 0 || i == 4 then -39 else 46 end)
+      row = buf + (i & 1)*4096
+      for j 0 count
+        d = j*65536/count
+        _point f (row+36*j) 0 (5360-z+(_sin (d+16384) 32)) (h+(_sin d 29)) 0 (wave (d+16384)) (wave d) (rgb10 291 5 6) a v
+      end
+      if i > 0; _join m (buf + 4096 - (row-buf)) row count 2 1; end
+    end
+  end
+
+# Flax stitches bury both ends in the straw and arch over the plaits.
+io _stitch (m:Mesh, f:StrawFrame, buf, angle, mid, span, length, upright)
+  for i 0 33
+    a = angle + (i-16)*span/16
+    s = mid + (i-16)*length/16 + (_sin (i*2048) 22)
+    h = min 0 (min (i-4) (28-i))
+    height = 592 - h*h*42 + (_sin (i*1024) 23) - 206*upright
+    _form f a s
+    row = buf + (i & 1) * 4096
+    for j 0 6
+      theta = j * 65536 / 6
+      dx = wave (theta+16384)
+      dz = wave theta
+      d = dx * (205-82*upright) >> 14
+      color = if upright then rgb10 671 489 297 else rgb10 931 698 413 end
+      _point f (row+36*j) (d*upright) (d*(1-upright)) (height + (dz*(185-50*upright) >> 14)) (dx*upright) (dx*(1-upright)) dz color (i*851) theta
+    end
+    if i > 0; _join m (buf + 4096 - (row-buf)) row 6 3 1; end
+  end
+
+
+# A small spiral closes the opening at the axis of the first plait.
+io _knot (m:Mesh, f:StrawFrame, buf)
+  for i 0 85
+    _form f (i*1430) (39+i*13)
+    row = buf + (i & 1) * 4096
+    for j 0 7
+      phase = j*65536/7
+      dy = wave (phase + 16384)
+      dz = wave phase
+      _point f (row+36*j) 0 (dy*364 >> 14) (142 + (dz*159 >> 14)) 0 dy dz (_wheat 561) (i*481) phase
+    end
+    if i > 0; _join m (buf + 4096 - (row-buf)) row 7 1 1; end
+  end
+
+# Individual split ends lift out of the braid. A triangular cross
+# section lets each taper catch the light at grazing angles.
+io _frays (m:Mesh, f:StrawFrame, buf, quality)
+  for k 0 (267 + 903*quality)
+    seed = mix_seed (k*273 + 1613)
+    drift = mix_seed (seed + 2391)
+    rim = k < 135 + quality * 197
+    mid = if rim then 70108 else 950 + (drift % 68300) end
+    if mid < 38100 || mid > 48600
+      _form f (seed & 65535) mid
+      length = if rim then 1060 + (seed % 2410) else 490 + (seed % 1320) end
+      if seed & 131072; length = 0 - length; end
+      slope = (drift >> 8) % 1291 - 645
+      rise = 119 + (seed % 264)
+      width = if rim then 26 + (seed % 41) else 8 + (seed % 19) end
+      curl = 47 + ((drift >> 5) % 292)
+      turn = (seed >> 11) % 522 - 261
+      # Worn ends cling to the twisted rim. Some trail down over the
+      # welt, while longer tips splay away from the top of the binding.
+      twist = seed*484
+      extent = 410 + ((drift % 1450) * ((drift >> 12) % 1400) >> 10)
+      if rim && k % 17 == 0; extent += 1360; width = 72; end
+      for i 0 7
+        row = buf + (i & 1) * 4096
+        side = i*slope/6 + turn*i*i/36 + (_sin (i*12100) 30)
+        h = rise*i/6 + (_sin (i*5461) curl)
+        if rim
+          side = (_sin (twist+16384) (617+i*extent/6)) + turn*i*i/36
+          h = (_sin twist (361+i*extent*14/100)) - 134 + (_sin (i*8692) 117)
+        else
+          h += 195
+        end
+        for j 0 3
+          phase = j * 21845 + drift
+          dy = wave (phase+16384)
+          dz = wave phase
+          d = width * (14 - 2*i) / 14
+          _point f (row+36*j) (length*i/6) (side + (dy*d >> 14)) (h + (dz*d >> 14)) 0 dy dz (_wheat (506 + seed % 194)) 0 0
+        end
+        if i > 0; _join m (buf + 4096 - (row-buf)) row 3 3 1; end
+      end
+    end
+  end
+
+
+io _darn (m:Mesh, f:StrawFrame, buf, a, center, gap, tall)
+  for i -1 2
+    _stitch m f buf (a+i*73) (center+gap*i) 689 -232 0
+  end
+  _stitch m f buf (a-61) center -91 tall 1
+  _stitch m f buf (a+62) center -91 tall 1
+
+io weave_hat (m:Mesh, quality)
+  quality = if quality == 0 then 0 else 1 end
+  f = alloc StrawFrame
+  buf = buf_alloc 8192
+  _lining m f buf quality
+  # Three rows concealed entirely by the cotton band can be skipped.
+  for ring 0 29
+    if ring < 16 || ring >= 19
+      mid = 1654 + ring*2408
+      _form f 0 mid
+      pitch = 207 + ((mix_seed (ring*29+128)) % 14)
+      repeats = max 6 ((f.radius * pitch + 50000) / 100000)
+      seed = (mix_seed (291 + ring*117)) & 65535
+      _braid m f buf mid ring seed repeats quality
+      _binding m f buf mid ring repeats quality
+    end
+  end
+  for strand 0 4; _welt m f buf strand quality; end
+  _knot m f buf
+  _frays m f buf quality
+  _ribbon m f buf quality
+  _hem m f buf 262 quality
+  _hem m f buf 3809 quality
+  _darn m f buf -10107 23347 2880 3970
+  _darn m f buf -10180 34890 2240 3180
+  return 1

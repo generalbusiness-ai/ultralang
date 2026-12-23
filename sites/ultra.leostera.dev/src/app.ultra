@@ -2,10 +2,13 @@
 # Compiled zero-`cc` to WebAssembly 1.0 (`wasm/app.wasm`, `ext:0`, `exhaustive:true`).
 # Owns: formally verified SiteUI state machine (COI `exhaustive:true`), syntax highlighter,
 # Spock verifier HTML rendering, 10-target any-arch specs, std/dst Chaos Lab (24->2 shrinker & 1,000-world sweep),
-# 4 Playground presets (incl. Stackless Fiber -> WASM)/micro-spec/formatters, and 60fps EVE optical visor physics.
+# 4 playground presets, diagnostics and live updates via std/live.
 
 use web/html
 use std/dst
+use std/json
+use ./live_demo
+use ./tools-live/invoke
 
 # ============================================================================
 # 1. FORMALLY VERIFIED UI STATE MACHINE (`exhaustive:true`, `ext:0`)
@@ -56,18 +59,9 @@ tx GET_DST_MODE ()
   dst_mode
 
 # ============================================================================
-# 2. SHARED CONSTANTS, JSON HELPERS & FIXED-POINT TRIG
+# 2. SHARED CONSTANTS, JSON HELPERS
 # ============================================================================
 const _APP_HEX = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
-const _SIN64 = [0, 98, 195, 290, 383, 471, 556, 634, 707, 773, 831, 882, 924, 957, 981, 995, 1000, 995, 981, 957, 924, 882, 831, 773, 707, 634, 556, 471, 383, 290, 195, 98, 0, -98, -195, -290, -383, -471, -556, -634, -707, -773, -831, -882, -924, -957, -981, -995, -1000, -995, -981, -957, -924, -882, -831, -773, -707, -634, -556, -471, -383, -290, -195, -98]
-
-io _sin_milli (phase64:i64) -> i64
-  idx = phase64 & 63
-  return const_get _SIN64 idx
-
-io _cos_milli (phase64:i64) -> i64
-  idx = (phase64 + 16) & 63
-  return const_get _SIN64 idx
 
 io _app_ushr (x:i64, k:i64) -> i64
   s = k & 63
@@ -212,11 +206,13 @@ io app_spock_source (mode:i64, out:bytes) -> i64
     return 0
   end
   bytes_clear out
+  html_push out "state TicketBooth\nreg sold 0..3 0\ninv capacity expr sold <= 2\ntx SELL ()\n"
   if mode == 1
-    html_push out "state Ledger\nreg bal 0..2 1\nreg auth 0..1 0\nreg overdrawn 0..1 0\ninv no_underflow expr overdrawn == 0\ntx AUTH ()\n  guard auth == 0\n  auth = 1\ntx DEBIT ()\n  guard bal > 0\n  bal -= 1\ntx FORCE_DEBIT ()\n  guard bal == 0 && overdrawn == 0\n  overdrawn = 1"
+    html_push out "  guard sold <= 2\n"
   else
-    html_push out "state Ledger\nreg bal 0..2 1\nreg auth 0..1 0\nreg escrow 0..2 0\ninv solvent expr bal >= 0 && escrow >= 0 && bal + escrow <= 4\ntx AUTH ()\n  guard auth == 0\n  auth = 1\ntx LOGOUT ()\n  guard auth == 1\n  auth = 0\ntx CREDIT ()\n  guard bal < 2\n  bal += 1\ntx DEBIT ()\n  guard auth == 1 && bal > 0\n  bal -= 1\ntx HOLD ()\n  guard auth == 1 && bal > 0 && escrow < 2\n  bal -= 1\n  escrow += 1\ntx RELEASE ()\n  guard escrow > 0 && bal < 2\n  escrow -= 1\n  bal += 1"
+    html_push out "  guard sold < 2\n"
   end
+  html_push out "  sold += 1"
   return bytes_len out
 
 io _is_ident_char (c:i64) -> i64
@@ -249,10 +245,7 @@ io _tok_class (p, n:i64) -> i64
   if (_tok_eq p n "inv") == 1 || (_tok_eq p n "expr") == 1
     return 2
   end
-  if (_tok_eq p n "AUTH") == 1 || (_tok_eq p n "LOGOUT") == 1 || (_tok_eq p n "CREDIT") == 1 || (_tok_eq p n "DEBIT") == 1
-    return 3
-  end
-  if (_tok_eq p n "HOLD") == 1 || (_tok_eq p n "RELEASE") == 1 || (_tok_eq p n "FORCE_DEBIT") == 1
+  if (_tok_eq p n "SELL") == 1
     return 3
   end
   if (_tok_eq p n "UNLOCK") == 1 || (_tok_eq p n "LOCK") == 1 || (_tok_eq p n "OPEN") == 1 || (_tok_eq p n "CLOSE") == 1
@@ -349,14 +342,12 @@ io app_spock_code_html (mode:i64, out:bytes) -> i64
     end
     if is_end == 1
       ll = i - ls
-      is_bug = 0
-      if mode == 1
-        if (_line_has_sub (sp + ls) ll "tx FORCE_DEBIT") == 1 || (_line_has_sub (sp + ls) ll "overdrawn = 1") == 1 || (_line_has_sub (sp + ls) ll "guard bal == 0") == 1
-          is_bug = 1
+      if (_line_has_sub (sp + ls) ll "guard sold") == 1
+        if mode == 1
+          html_open_s out "div" "class=\"code-line is-bug-line\""
+        else
+          html_open_s out "div" "class=\"code-line is-guard-line\""
         end
-      end
-      if is_bug == 1
-        html_open_s out "div" "class=\"code-line is-bug-line\""
       else
         html_open_s out "div" "class=\"code-line\""
       end
@@ -373,80 +364,64 @@ io app_spock_code_html (mode:i64, out:bytes) -> i64
   end
   return bytes_len out
 
-io _emit_pill (out:bytes, idx:i64, cls, p, n:i64) -> i64
-  if idx > 0
-    html_text_s out "span" "class=\"pill-arrow\"" "→"
-  end
-  html_push out "<span class=\""
-  html_push out cls
-  html_push out "\" style=\"animation-delay:"
-  bytes_push_i64 out (idx * 45)
-  html_push out "ms\">"
-  html_escape_ptr out p n
-  html_close_s out "span"
-  return 0
-
-io _emit_inv_li (out:bytes, pass:i64, expr_s) -> i64
-  if pass != 0
-    html_open_s out "li" "class=\"inv-item\""
-    html_text_s out "span" "" expr_s
-    html_text_s out "span" "class=\"inv-status is-pass\"" "✓ PROVED"
+io _state_count (out:bytes, states:i64) -> i64
+  _push_comma_i64 out states
+  if states == 1
+    html_push out " state"
   else
-    html_open_s out "li" "class=\"inv-item is-fail\""
-    html_text_s out "span" "" expr_s
-    html_text_s out "span" "class=\"inv-status is-fail\"" "✕ VIOLATED"
+    html_push out " states"
   end
-  html_close_s out "li"
   return 0
 
-io _build_alert_pills (out:bytes, trace:bytes) -> i64
-  tp = if trace != 0 then bytes_ptr trace else 0 end
-  tn = if trace != 0 then bytes_len trace else 0 end
-  start = 0
-  if tp != 0 && tn > 0
-    for i in 0..tn
-      if (ptr_read_u8 tp i) == ':'
-        start = i + 1
-      end
-    end
+# A failed check can stop before the checker visits another legal state.
+# Use the recorded transitions to count the steps shown in the ticket path.
+io _ticket_steps (ok, states, trace:bytes)
+  if ok; return states; end
+  if trace == 0 || (bytes_len trace) == 0; return 0; end
+  steps = 1
+  for i 0 ((bytes_len trace) - 3)
+    if mem_eq ((bytes_ptr trace) + i) " -> " 4; steps += 1; end
   end
-  cnt = 0
-  pos = start
-  if tp != 0 && tn > start
-    while pos < tn
-      sep = tn
-      j = pos
-      while j + 1 < tn
-        if (ptr_read_u8 tp j) == '-' && (ptr_read_u8 tp (j + 1)) == '>'
-          sep = j
-          break
-        end
-        j += 1
-      end
-      a = pos
-      b = sep
-      while a < b && ((ptr_read_u8 tp a) == ' ' || (ptr_read_u8 tp a) == 9)
-        a += 1
-      end
-      while b > a && ((ptr_read_u8 tp (b - 1)) == ' ' || (ptr_read_u8 tp (b - 1)) == 9)
-        b -= 1
-      end
-      if b > a
-        _emit_pill out cnt "state-pill is-step" (tp + a) (b - a)
-        cnt += 1
-      end
-      pos = sep + 2
-    end
+  return steps
+
+# Probes can share a timestamp. Preserve the recorded order, skipping calls
+# and returns instead of counting them as sales.
+io app_sales_trace_json (source:bytes, out:bytes)
+  bytes_clear out
+  bytes_push_u8 out '['
+  doc:JsonDoc = json_parse (bytes_ptr source) (bytes_len source)
+  events = json_get doc (json_root doc) "traceEvents" 11
+  key = bytes_new 32
+  count = 0
+  for i 0 (json_len doc events)
+    event = json_at doc events i
+    json_as_str doc (json_get doc event "cat" 3) key
+    if !(str_eq (bytes_ptr key) (bytes_len key) "probe"); continue; end
+    json_as_str doc (json_get doc event "name" 4) key
+    if !(str_eq (bytes_ptr key) (bytes_len key) "sale"); continue; end
+    args = json_get doc event "args" 4
+    sold = json_as_i64 doc (json_get doc args "a0" 2) -1
+    total = json_as_i64 doc (json_get doc args "a1" 2) -1
+    if sold < 0 || total <= 0; continue; end
+    if count > 0; bytes_push_u8 out ','; end
+    count += 1
+    caption = bytes_new 80
+    bytes_push caption "Sale "
+    bytes_push_i64 caption count
+    bytes_push caption " recorded. "
+    bytes_push_i64 caption sold
+    bytes_push caption " of "
+    bytes_push_i64 caption total
+    bytes_push caption " seats taken."
+    bytes_push_u8 out '{'
+    _jkv_i64 out 1 "sold" sold
+    _jkv_i64 out 0 "total" total
+    _jkv_b out 0 "caption" caption
+    bytes_push_u8 out '}'
   end
-  if cnt < 2
-    bytes_clear out
-    _emit_pill out 0 "state-pill is-step" "INIT" 4
-    _emit_pill out 1 "state-pill is-step" "DEBIT" 5
-    _emit_pill out 2 "state-pill is-step" "FORCE_DEBIT" 11
-    cnt = 3
-  end
-  _emit_pill out cnt "state-pill is-alert" "overdrawn == 1" 14
-  return 0
+  bytes_push_u8 out ']'
+  return bytes_len out
+
 
 io app_spock_result_json (mode:i64, ok:i64, states:i64, exhaustive:i64, ms_x100:i64, trace:bytes, out:bytes) -> i64
   if out == 0
@@ -459,111 +434,61 @@ io app_spock_result_json (mode:i64, ok:i64, states:i64, exhaustive:i64, ms_x100:
 
   verdict = bytes_new 64
   summary = bytes_new 256
-  pills = bytes_new 1024
-  invs = bytes_new 512
-  raw = bytes_new 256
-  htiming = bytes_new 64
-  hact = bytes_new 64
-  code_html = bytes_new 4096
+  raw = bytes_new 128
+  code_html = bytes_new 2048
   app_spock_code_html mode code_html
 
-  if ok == 1
-    html_push verdict "PROVED · "
-    bytes_push_i64 verdict states
-    html_push verdict " STATES"
-
-    html_push summary "All "
+  if ok == 1 && exhaustive == 1
+    html_push verdict "Two tickets at most"
+    html_push summary "Spock checked all "
     bytes_push_i64 summary states
-    html_push summary " reachable states explored exhaustively in "
-    bytes_push summary (bytes_ptr ms_b) (bytes_len ms_b)
-    html_push summary " with zero invariant violations."
-
-    _emit_pill pills 0 "state-pill is-safe" "INIT" 4
-    _emit_pill pills 1 "state-pill is-safe" "AUTH" 4
-    _emit_pill pills 2 "state-pill is-safe" "CREDIT" 6
-    _emit_pill pills 3 "state-pill is-safe" "DEBIT" 5
-    _emit_pill pills 4 "state-pill is-safe" "HOLD" 4
-    _emit_pill pills 5 "state-pill is-safe" "RELEASE" 7
-
-    _emit_inv_li invs 1 "bal >= 0"
-    _emit_inv_li invs 1 "escrow >= 0"
-    _emit_inv_li invs 1 "bal + escrow <= 4"
-
-    html_push raw "exhaustive: "
-    if exhaustive == 1
-      html_push raw "true"
+    html_push summary " reachable states and found no way to sell a third ticket."
+    _state_count raw states
+    html_push raw " checked in full"
+  elif ok == 1
+    html_push verdict "Partial check"
+    html_push summary "Spock checked "
+    _state_count summary states
+    html_push summary " without finding an extra sale, but the search was limited."
+    html_push raw "Limited search"
+  elif trace != 0 && (bytes_len trace) > 0
+    bytes_push raw (bytes_ptr trace) (bytes_len trace)
+    if (str_eq (bytes_ptr trace) (bytes_len trace) "init -> SELL -> SELL -> SELL") == 1
+      html_push verdict "A third ticket was sold"
+      html_push summary "The guard still allows a sale when both seats are taken."
     else
-      html_push raw "false"
+      html_push verdict "Rule broken"
+      html_push summary "Spock found a sequence of sales that exceeds the two-seat limit."
     end
-    html_push raw " · states: "
-    bytes_push_i64 raw states
-    html_push raw " · violations: 0 · "
-    bytes_push raw (bytes_ptr ms_b) (bytes_len ms_b)
-
-    bytes_push htiming (bytes_ptr ms_b) (bytes_len ms_b)
-    html_push htiming " PROOF"
-    html_push hact "PROVED · "
-    bytes_push_i64 hact states
-    html_push hact " STATES"
   else
-    html_push verdict "BLOCKED · COUNTEREXAMPLE"
-    html_push summary "Auth bypass caught before execution in "
-    bytes_push summary (bytes_ptr ms_b) (bytes_len ms_b)
-    html_push summary ". Shortest violating path synthesized automatically:"
-
-    _build_alert_pills pills trace
-    _emit_inv_li invs 0 "inv no_underflow: overdrawn == 0"
-    _emit_inv_li invs 0 "missing guard: auth == 1 on DEBIT / FORCE_DEBIT"
-
-    html_push raw "exhaustive: "
-    if exhaustive == 1
-      html_push raw "true"
-    else
-      html_push raw "false"
-    end
-    html_push raw " · trace: "
-    if trace != 0 && (bytes_len trace) > 0
-      bytes_push raw (bytes_ptr trace) (bytes_len trace)
-    else
-      html_push raw "init -> DEBIT -> FORCE_DEBIT"
-    end
-    html_push raw " · "
-    bytes_push raw (bytes_ptr ms_b) (bytes_len ms_b)
-
-    bytes_push htiming (bytes_ptr ms_b) (bytes_len ms_b)
-    html_push htiming " BLOCKED"
-    html_push hact "COUNTEREXAMPLE FOUND"
+    html_push verdict "Check incomplete"
+    html_push summary "Spock could not finish checking this example."
   end
 
   bytes_push_u8 out '{'
-  if mode == 1
-    _jkv_s out 1 "filename" "ledger_auth_bug.ultra"
-  else
-    _jkv_s out 1 "filename" "ledger_safe.ultra"
-  end
-  _jkv_i64 out 0 "isSafe" ok
+  _jkv_s out 1 "filename" "tickets.ultra"
+  _jkv_i64 out 0 "isSafe" (ok == 1 && exhaustive == 1)
+  _jkv_i64 out 0 "steps" (_ticket_steps ok states trace)
+  _jkv_i64 out 0 "ok" ok
+  _jkv_i64 out 0 "ex" exhaustive
   _jkv_b out 0 "codeHtml" code_html
   _jkv_b out 0 "verdict" verdict
   _jkv_b out 0 "ms" ms_b
   _jkv_b out 0 "summary" summary
-  if ok == 1
-    _jkv_s out 0 "traceLabel" "VERIFIED TRANSITION GRAPH"
-    _jkv_s out 0 "tone" "emerald"
-  else
-    _jkv_s out 0 "traceLabel" "SHORTEST COUNTEREXAMPLE TRACE"
-    _jkv_s out 0 "tone" "ruby"
-  end
-  _jkv_b out 0 "pillsHtml" pills
-  _jkv_b out 0 "invHtml" invs
   _jkv_b out 0 "raw" raw
-  _jkv_b out 0 "headerTiming" htiming
-  _jkv_b out 0 "headerActivity" hact
   bytes_push_u8 out '}'
   return bytes_len out
 
 # ============================================================================
 # 5. TEN-TARGET ANY-ARCH SWITCHER SPECS (PURE ULTRALANG + `web/html`)
 # ============================================================================
+io _target_command (out:bytes, command)
+  _jkv_s out 0 "cmd" command
+  pos = mem_find command (html_cstr_len command) " -o " 4
+  if pos >= 0
+    _jkv_s out 0 "output" (command + pos + 4)
+  end
+
 io app_target_json (idx:i64, out:bytes) -> i64
   if out == 0
     return 0
@@ -573,193 +498,114 @@ io app_target_json (idx:i64, out:bytes) -> i64
   if t < 0 || t > 9
     t = 0
   end
-  desc = bytes_new 512
   bytes_push_u8 out '{'
   _jkv_i64 out 1 "idx" t
   if t == 0
-    html_push desc "Direct AArch64 machine code emitted via pure-UltraLang "
-    html_text_s desc "code" "" "binfmt/arm64"
-    html_push desc " + "
-    html_text_s desc "code" "" "binfmt/macho"
-    html_push desc " with inline ad-hoc "
-    html_text_s desc "code" "" "LC_CODE_SIGNATURE"
-    html_push desc " + "
-    html_text_s desc "code" "" "LC_SYMTAB"
-    html_push desc " symbols (passes "
-    html_text_s desc "code" "" "codesign -v"
-    html_push desc " with "
-    html_text_s desc "code" "" "PATH=\"\""
-    html_push desc ")."
     _jkv_s out 0 "id" "macos-arm64"
-    _jkv_s out 0 "arch" "ARM64 · MACH-O 64-BIT"
-    _jkv_s out 0 "title" "macOS ARM64 Native Mach-O"
+    _jkv_s out 0 "arch" "ARM64"
+    _jkv_s out 0 "title" "macOS (Apple silicon)"
     _jkv_s out 0 "badge" "macOS ARM64"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target macos-arm64 app.ultra -o app"
+    _jkv_s out 0 "descHtml" "Build for Macs with an Apple chip."
+    _target_command out "ultrac build --native --target macos-arm64 app.ultra -o app"
     _jkv_s out 0 "format" "Mach-O 64-bit"
     _jkv_s out 0 "backend" "binfmt/arm64 + binfmt/macho"
     _jkv_s out 0 "deps" "0 (nm -u empty)"
     _jkv_s out 0 "pull" "UPUL · BLAKE3 verified"
   elif t == 1
-    html_push desc "Direct Intel x86-64 Mach-O using raw XNU "
-    html_text_s desc "code" "" "0x2000000+nr"
-    html_push desc " syscalls and inline ad-hoc "
-    html_text_s desc "code" "" "LC_CODE_SIGNATURE"
-    html_push desc " — passes live Rosetta 2 execution and "
-    html_text_s desc "code" "" "codesign -v"
-    html_push desc " with zero Xcode or "
-    html_text_s desc "code" "" "cc"
-    html_push desc "."
     _jkv_s out 0 "id" "macos-x86_64"
-    _jkv_s out 0 "arch" "X86-64 · MACH-O 64-BIT"
-    _jkv_s out 0 "title" "macOS x86-64 Native Mach-O"
+    _jkv_s out 0 "arch" "x86-64"
+    _jkv_s out 0 "title" "macOS (Intel)"
     _jkv_s out 0 "badge" "macOS x86-64"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target macos-x86_64 app.ultra -o app-x64"
-    _jkv_s out 0 "format" "Mach-O x86-64"
+    _jkv_s out 0 "descHtml" "Build for Macs with an Intel processor."
+    _target_command out "ultrac build --native --target macos-x86_64 app.ultra -o app-x64"
+    _jkv_s out 0 "format" "Mach-O 64-bit"
     _jkv_s out 0 "backend" "compiler/macos_x86_64 + binfmt/macho"
     _jkv_s out 0 "deps" "0 (Rosetta 2 + codesign -v)"
     _jkv_s out 0 "pull" "UPUL · BLAKE3 verified"
   elif t == 2
-    html_push desc "Apple Universal Fat Mach-O ("
-    html_text_s desc "code" "" "0xCAFEBABE"
-    html_push desc ") packing 16 KiB-aligned signed "
-    html_text_s desc "code" "" "arm64"
-    html_push desc " and "
-    html_text_s desc "code" "" "x86_64"
-    html_push desc " slices in one binary — verified live with "
-    html_text_s desc "code" "" "arch -arm64"
-    html_push desc ", "
-    html_text_s desc "code" "" "arch -x86_64"
-    html_push desc ", and "
-    html_text_s desc "code" "" "lipo -info"
-    html_push desc "."
     _jkv_s out 0 "id" "macos-universal"
-    _jkv_s out 0 "arch" "ARM64 + X86-64 · FAT MACH-O"
-    _jkv_s out 0 "title" "macOS Universal (Fat Mach-O)"
+    _jkv_s out 0 "arch" "ARM64 and x86-64"
+    _jkv_s out 0 "title" "macOS (Universal)"
     _jkv_s out 0 "badge" "macOS Universal"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target macos-universal app.ultra -o app-fat"
-    _jkv_s out 0 "format" "Fat Mach-O (0xCAFEBABE)"
+    _jkv_s out 0 "descHtml" "Ship one file for both Apple silicon and Intel Macs."
+    _target_command out "ultrac build --native --target macos-universal app.ultra -o app-fat"
+    _jkv_s out 0 "format" "Universal Mach-O"
     _jkv_s out 0 "backend" "binfmt/fat_macho (dual slice)"
     _jkv_s out 0 "deps" "0 (zero lipo / codesign)"
     _jkv_s out 0 "pull" "UPUL · BLAKE3 verified"
   elif t == 3
-    html_push desc "Pure static Linux AArch64 executable using direct Linux syscalls and native "
-    html_text_s desc "code" "" ".note.stapsdt"
-    html_push desc " USDT probes — zero glibc, zero dynamic linker, runs unmodified on minimal scratch containers."
     _jkv_s out 0 "id" "linux-arm64"
-    _jkv_s out 0 "arch" "ARM64 · STATIC ELF64"
-    _jkv_s out 0 "title" "Linux ARM64 Static ELF64"
+    _jkv_s out 0 "arch" "ARM64"
+    _jkv_s out 0 "title" "Linux on ARM"
     _jkv_s out 0 "badge" "Linux ARM64"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target linux-arm64 app.ultra -o app-linux-arm64"
-    _jkv_s out 0 "format" "Static ELF64 (EM_AARCH64)"
+    _jkv_s out 0 "descHtml" "Build for 64-bit Arm Linux systems."
+    _target_command out "ultrac build --native --target linux-arm64 app.ultra -o app-linux-arm64"
+    _jkv_s out 0 "format" "Static ELF64"
     _jkv_s out 0 "backend" "binfmt/arm64 + binfmt/elf"
     _jkv_s out 0 "deps" "0 (zero libc / ld)"
     _jkv_s out 0 "pull" "UPUL · BLAKE3 verified"
   elif t == 4
-    html_push desc "Direct x86-64 machine code with loop-weighted callee-saved register allocation, "
-    html_text_s desc "code" "" ".note.stapsdt"
-    html_push desc " USDT probes, and "
-    html_text_s desc "code" "" "llvm-mc"
-    html_push desc "-verified encoding — cross-compiled from any host with zero gcc."
     _jkv_s out 0 "id" "linux-x86_64"
-    _jkv_s out 0 "arch" "X86-64 · STATIC ELF64"
-    _jkv_s out 0 "title" "Linux x86-64 Static ELF64"
+    _jkv_s out 0 "arch" "x86-64"
+    _jkv_s out 0 "title" "Linux on x86-64"
     _jkv_s out 0 "badge" "Linux x86-64"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target linux-x86_64 app.ultra -o app-x64"
-    _jkv_s out 0 "format" "Static ELF64 (EM_X86_64)"
+    _jkv_s out 0 "descHtml" "Build for 64-bit Linux systems with Intel or AMD processors."
+    _target_command out "ultrac build --native --target linux-x86_64 app.ultra -o app-x64"
+    _jkv_s out 0 "format" "Static ELF64"
     _jkv_s out 0 "backend" "binfmt/x86_64 + binfmt/elf"
     _jkv_s out 0 "deps" "0 (zero gcc / ld)"
     _jkv_s out 0 "pull" "UPUL · BLAKE3 verified"
   elif t == 5
-    html_push desc "Pure RV64IM+D static Linux ELF64 ("
-    html_text_s desc "code" "" "EM_RISCV=243"
-    html_push desc ", "
-    html_text_s desc "code" "" "e_flags=4"
-    html_push desc ") emitted with zero cross-toolchain — verified self-compiling inside live Linux RISC-V 64 to produce bit-identical Apple Silicon Mach-O."
     _jkv_s out 0 "id" "linux-riscv64"
-    _jkv_s out 0 "arch" "RV64IM+D · STATIC ELF64"
-    _jkv_s out 0 "title" "Linux RISC-V 64 Static ELF64"
+    _jkv_s out 0 "arch" "RISC-V 64"
+    _jkv_s out 0 "title" "Linux on RISC-V"
     _jkv_s out 0 "badge" "Linux RV64"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target linux-riscv64 app.ultra -o app-rv64"
-    _jkv_s out 0 "format" "Static ELF64 (EM_RISCV)"
+    _jkv_s out 0 "descHtml" "Build for 64-bit RISC-V Linux systems."
+    _target_command out "ultrac build --native --target linux-riscv64 app.ultra -o app-rv64"
+    _jkv_s out 0 "format" "Static ELF64"
     _jkv_s out 0 "backend" "binfmt/riscv64 + compiler/riscv64"
     _jkv_s out 0 "deps" "0 (RV64 → ARM64 bit-exact)"
     _jkv_s out 0 "pull" "UPUL · BLAKE3 verified"
   elif t == 6
-    html_push desc "Standalone Windows x64 PE32+ ("
-    html_text_s desc "code" "" "0x8664"
-    html_push desc ") executable with minimal "
-    html_text_s desc "code" "" "kernel32.dll"
-    html_push desc " Import Address Table — validated via "
-    html_text_s desc "code" "" "object::PeFile64"
-    html_push desc ", "
-    html_text_s desc "code" "" "llvm-mc"
-    html_push desc ", and x64 emulation."
     _jkv_s out 0 "id" "windows-x86_64"
-    _jkv_s out 0 "arch" "X86-64 · PE32+ EXECUTABLE"
-    _jkv_s out 0 "title" "Windows x86-64 PE32+ (.exe)"
+    _jkv_s out 0 "arch" "x86-64"
+    _jkv_s out 0 "title" "Windows on x86-64"
     _jkv_s out 0 "badge" "Windows x86-64"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target windows-x86_64 app.ultra -o app.exe"
-    _jkv_s out 0 "format" "PE32+ .exe (0x8664)"
+    _jkv_s out 0 "descHtml" "Build a Windows executable for Intel and AMD processors."
+    _target_command out "ultrac build --native --target windows-x86_64 app.ultra -o app.exe"
+    _jkv_s out 0 "format" "PE32+ (.exe)"
     _jkv_s out 0 "backend" "binfmt/x86_64 + binfmt/pe"
     _jkv_s out 0 "deps" "kernel32.dll IAT only"
     _jkv_s out 0 "pull" "UPUL · BLAKE3 verified"
   elif t == 7
-    html_push desc "Standalone Windows ARM64 PE32+ ("
-    html_text_s desc "code" "" "0xAA64"
-    html_push desc ") executable emitted directly via pure-UltraLang "
-    html_text_s desc "code" "" "compiler/win_arm64"
-    html_push desc " with minimal "
-    html_text_s desc "code" "" "kernel32.dll"
-    html_push desc " IAT and zero MSVC or LLVM ("
-    html_text_s desc "code" "" "llvm-mc"
-    html_push desc " 0 errors)."
     _jkv_s out 0 "id" "windows-arm64"
-    _jkv_s out 0 "arch" "ARM64 · PE32+ EXECUTABLE"
-    _jkv_s out 0 "title" "Windows ARM64 PE32+ (.exe)"
+    _jkv_s out 0 "arch" "ARM64"
+    _jkv_s out 0 "title" "Windows on ARM"
     _jkv_s out 0 "badge" "Windows ARM64"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target windows-arm64 app.ultra -o app-arm64.exe"
-    _jkv_s out 0 "format" "PE32+ .exe (0xAA64)"
+    _jkv_s out 0 "descHtml" "Build a Windows executable for 64-bit Arm processors."
+    _target_command out "ultrac build --native --target windows-arm64 app.ultra -o app-arm64.exe"
+    _jkv_s out 0 "format" "PE32+ (.exe)"
     _jkv_s out 0 "backend" "binfmt/arm64 + compiler/win_arm64"
     _jkv_s out 0 "deps" "kernel32.dll IAT only"
     _jkv_s out 0 "pull" "UPUL · BLAKE3 verified"
   elif t == 8
-    html_push desc "5-pass stackified WebAssembly 1.0 emitter with whole-module helper DCE &amp; "
-    html_text_s desc "code" "" "--strip"
-    html_push desc " ("
-    html_text_s desc "code" "" "88 B"
-    html_push desc " fib beating Rust &amp; Clang, "
-    html_text_s desc "code" "" "WebAssembly.validate() === true"
-    html_push desc "). Powers the live UI, verifier, DST engine, fibers, and compiler on this page."
     _jkv_s out 0 "id" "wasm"
-    _jkv_s out 0 "arch" "WASM 1.0 · BROWSER & EDGE"
-    _jkv_s out 0 "title" "WebAssembly 1.0 Module (.wasm)"
+    _jkv_s out 0 "arch" "Wasm32"
+    _jkv_s out 0 "title" "WebAssembly"
     _jkv_s out 0 "badge" "WebAssembly 1.0"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target wasm --strip app.ultra -o app.wasm"
-    _jkv_s out 0 "format" "WebAssembly 1.0 (88 B --strip)"
+    _jkv_s out 0 "descHtml" "Build a module for a web browser or another WebAssembly host. Remove --strip to include the source."
+    _target_command out "ultrac build --native --target wasm --strip app.ultra -o app.wasm"
+    _jkv_s out 0 "format" "WebAssembly 1.0"
     _jkv_s out 0 "backend" "binfmt/wasm (5-pass + DCE)"
     _jkv_s out 0 "deps" "0 (standalone bytecode)"
     _jkv_s out 0 "pull" "UPUL custom section"
   else
-    html_push desc "Portable sandboxed CLI binaries using "
-    html_text_s desc "code" "" "wasi_snapshot_preview1"
-    html_push desc " syscalls — verified bit-for-bit across native ARM64, RISC-V 64, Bun, and Node runtimes (or emit all 10 at once with "
-    html_text_s desc "code" "" "--target all"
-    html_push desc " in 16 ms)."
     _jkv_s out 0 "id" "wasi"
-    _jkv_s out 0 "arch" "WASI PREVIEW 1 · PORTABLE CLI"
-    _jkv_s out 0 "title" "WASI Preview 1 CLI Module"
+    _jkv_s out 0 "arch" "Wasm32"
+    _jkv_s out 0 "title" "WASI"
     _jkv_s out 0 "badge" "WASI Preview 1"
-    _jkv_b out 0 "descHtml" desc
-    _jkv_s out 0 "cmd" "ultrac build --native --target wasi app.ultra -o app.wasi.wasm"
+    _jkv_s out 0 "descHtml" "Build a command-line program for a runtime that supports WASI Preview 1."
+    _target_command out "ultrac build --native --target wasi app.ultra -o app.wasi.wasm"
     _jkv_s out 0 "format" "WASI Preview 1"
     _jkv_s out 0 "backend" "binfmt/wasm + WASI shims"
     _jkv_s out 0 "deps" "wasi_snapshot_preview1"
@@ -771,6 +617,16 @@ io app_target_json (idx:i64, out:bytes) -> i64
 # ============================================================================
 # 6. DETERMINISTIC CHAOS LAB (`use std/dst` + `use std/html`)
 # ============================================================================
+# Keep the replay seed sequence and batch size with the simulator.
+io app_dst_seed ()
+  return 4091
+
+io app_dst_replay_json (mode, seed, out:bytes)
+  if mode == 1
+    return app_dst_worlds_json seed 1000 out
+  end
+  return app_dst_crash_json seed out
+
 io _replay_fault_oracle (seed:i64, kinds:vec, av:vec, bv:vec, cv:vec, mask:vec, fault_a:i64, fault_b:i64, fault_page:i64) -> i64
   rng = dst_rng_new (seed ^ 0x51a7)
   net = dst_net_new 4 0 0 0 100 500
@@ -816,42 +672,26 @@ io _replay_fault_oracle (seed:i64, kinds:vec, av:vec, bv:vec, cv:vec, mask:vec, 
   end
   return torn_detected
 
-io _emit_dst_strip_html (out:bytes, total:i64, is_verified:i64, step_a:i64, step_b:i64) -> i64
+io _dst_cell (out:bytes, index:i64, tag) -> i64
+  html_open_s out "span" "class=\"dst-cell-idx\""
+  bytes_push_u8 out '#'
+  bytes_push_i64 out index
+  html_close_s out "span"
+  html_text_s out "span" "class=\"dst-cell-tag\"" tag
+  html_close_s out "div"
+  return 0
+
+io _emit_dst_crash_strip (out:bytes, total:i64, step_a:i64, step_b:i64) -> i64
   for i in 1..(total + 1)
-    if is_verified != 0
-      html_open_s out "div" "class=\"dst-cell is-verified\""
-      html_open_s out "span" "class=\"dst-cell-idx\""
-      bytes_push_u8 out '#'
-      bytes_push_i64 out i
-      html_close_s out "span"
-      html_text_s out "span" "class=\"dst-cell-tag\"" "pass"
-      html_close_s out "div"
+    if i == step_a
+      html_open_s out "div" "class=\"dst-cell is-causal-a\""
+      _dst_cell out i "NET"
+    elif i == step_b
+      html_open_s out "div" "class=\"dst-cell is-causal-b\""
+      _dst_cell out i "DISK"
     else
-      if i == step_a
-        html_open_s out "div" "class=\"dst-cell is-causal-a\""
-        html_open_s out "span" "class=\"dst-cell-idx\""
-        bytes_push_u8 out '#'
-        bytes_push_i64 out i
-        html_close_s out "span"
-        html_text_s out "span" "class=\"dst-cell-tag\"" "NET"
-        html_close_s out "div"
-      elif i == step_b
-        html_open_s out "div" "class=\"dst-cell is-causal-b\""
-        html_open_s out "span" "class=\"dst-cell-idx\""
-        bytes_push_u8 out '#'
-        bytes_push_i64 out i
-        html_close_s out "span"
-        html_text_s out "span" "class=\"dst-cell-tag\"" "DISK"
-        html_close_s out "div"
-      else
-        html_open_s out "div" "class=\"dst-cell is-dim\""
-        html_open_s out "span" "class=\"dst-cell-idx\""
-        bytes_push_u8 out '#'
-        bytes_push_i64 out i
-        html_close_s out "span"
-        html_text_s out "span" "class=\"dst-cell-tag\"" "skip"
-        html_close_s out "div"
-      end
+      html_open_s out "div" "class=\"dst-cell is-dim\""
+      _dst_cell out i "skip"
     end
   end
   return 0
@@ -960,42 +800,26 @@ io app_dst_crash_json (seed:i64, out:bytes) -> i64
     end
   end
   shrunk_digest = dst_trace_digest shrunk_tr
-  step_a = if s0 >= 0 then s0 + 1 else 5 end
-  step_b = if s1 >= 0 then s1 + 1 else 15 end
+  step_a = s0 + 1
+  step_b = s1 + 1
 
   status = bytes_new 64
-  html_push status "SEED #"
-  bytes_push_i64 status seed
-  html_push status " · SHRUNK 24→"
   bytes_push_i64 status shrunk_cnt
+  html_push status " of 24 events reproduce the failure"
 
-  legend = bytes_new 256
-  html_open_s legend "span" "class=\"legend-item\""
-  html_el_s legend "i" "class=\"dot-sapphire\"" ""
-  html_push legend "Causal Step A"
-  html_close_s legend "span"
-  html_open_s legend "span" "class=\"legend-item\""
-  html_el_s legend "i" "class=\"dot-ruby\"" ""
-  html_push legend "Causal Step B (Fault)"
-  html_close_s legend "span"
+  legend = bytes_new 192
+  html_push legend "<span class=\"legend-item\"><i class=\"dot-sapphire\"></i>Network split</span>"
+  html_push legend "<span class=\"legend-item\"><i class=\"dot-ruby\"></i>Disk crash</span>"
 
   strip = bytes_new 3072
-  _emit_dst_strip_html strip 24 0 step_a step_b
+  _emit_dst_crash_strip strip 24 step_a step_b
 
-  callout = bytes_new 512
-  html_push callout "Delta-debugger isolated the exact <strong>"
-  bytes_push_i64 callout shrunk_cnt
-  html_push callout " causal events</strong> (<code>#"
+  callout = bytes_new 256
+  html_push callout "The network splits at <strong>step "
   bytes_push_i64 callout step_a
-  html_push callout "</code> partition on Node "
-  bytes_push_i64 callout (fault_a + 1)
-  html_push callout " → <code>#"
+  html_push callout "</strong>. At <strong>step "
   bytes_push_i64 callout step_b
-  html_push callout "</code> torn write on Node "
-  bytes_push_i64 callout (fault_b + 1)
-  html_push callout ") from 24 total events in <strong>__MS__ ms</strong>. Replaying seed <code>#"
-  bytes_push_i64 callout seed
-  html_push callout "</code> reproduces the identical digest every time."
+  html_push callout "</strong>, the disk crashes during a write, leaving a mix of old and new data."
 
   seed_str = bytes_new 32
   bytes_push_u8 seed_str '#'
@@ -1018,18 +842,19 @@ io app_dst_crash_json (seed:i64, out:bytes) -> i64
 
   bytes_push_u8 out '{'
   _jkv_i64 out 1 "seed" seed
+  next = if seed >= 4120 then app_dst_seed else seed + 1 end
+  _jkv_i64 out 0 "nextSeed" next
   _jkv_i64 out 0 "shrunk" shrunk_cnt
   _jkv_b out 0 "status" status
   _jkv_s out 0 "statusTone" "is-alert"
-  _jkv_s out 0 "stripLabel" "24-EVENT DETERMINISTIC TIMELINE · DELTA-DEBUG SHRINKER"
+  _jkv_s out 0 "stripLabel" "Events in the failing run"
   _jkv_b out 0 "legendHtml" legend
   _jkv_b out 0 "stripHtml" strip
   _jkv_b out 0 "calloutHtml" callout
   _jkv_b out 0 "seedStr" seed_str
   _jkv_b out 0 "shrinkStr" shrink_str
   _jkv_b out 0 "digestStr" dig_str
-  _jkv_s out 0 "headerActivity" "SHRUNK 24→2"
-  _jkv_s out 0 "visorTone" "sapphire"
+  _jkv_b out 0 "headerActivity" status
   bytes_push_u8 out '}'
   return bytes_len out
 
@@ -1044,7 +869,11 @@ io app_dst_worlds_json (base_seed:i64, worlds:i64, out:bytes) -> i64
   end
 
   failures = 0
-  events_checked = 0
+  # Summarize at most 24 groups, each backed by actual simulation results.
+  groups = if n_worlds < 24 then n_worlds else 24 end
+  group = 0
+  group_failed = 0
+  strip = bytes_new 3072
   agg_digest = 0xcbf29ce484222325
 
   payload = bytes_new 16
@@ -1091,46 +920,46 @@ io app_dst_worlds_json (base_seed:i64, worlds:i64, out:bytes) -> i64
     end
     if ok == 0
       failures += 1
+      group_failed = 1
     end
-    events_checked += 6
+    if w + 1 == ((group + 1) * n_worlds) / groups
+      group += 1
+      if group_failed == 1
+        html_open_s strip "div" "class=\"dst-cell is-causal-b\""
+        _dst_cell strip group "fail"
+      else
+        html_open_s strip "div" "class=\"dst-cell is-verified\""
+        _dst_cell strip group "pass"
+      end
+      group_failed = 0
+    end
     agg_digest = _app_mix64 agg_digest (dst_trace_digest tr)
   end
 
   status = bytes_new 64
+  _push_comma_i64 status (n_worlds - failures)
+  html_push status " of "
   _push_comma_i64 status n_worlds
-  html_push status " WORLDS · "
-  bytes_push_i64 status failures
-  html_push status " FAILURES"
+  if n_worlds == 1
+    html_push status " simulation passed"
+  else
+    html_push status " simulations passed"
+  end
 
-  slabel = bytes_new 128
-  html_push slabel "EXHAUSTIVE SEED SWEEP · "
-  _push_comma_i64 slabel events_checked
-  html_push slabel " DETERMINISTIC EVENTS VERIFIED"
+  slabel = bytes_new 96
+  html_push slabel "Synced writes in "
+  bytes_push_i64 slabel groups
+  if groups == 1
+    html_push slabel " group"
+  else
+    html_push slabel " groups"
+  end
 
-  legend = bytes_new 192
-  html_open_s legend "span" "class=\"legend-item\""
-  html_el_s legend "i" "class=\"dot-emerald\"" ""
-  _push_comma_i64 legend n_worlds
-  html_push legend " Worlds Passed · "
-  bytes_push_i64 legend failures
-  html_push legend " Failures"
-  html_close_s legend "span"
+  legend = bytes_new 128
+  html_push legend "<span class=\"legend-item\"><i class=\"dot-emerald\"></i>Group passed</span>"
 
-  strip = bytes_new 3072
-  _emit_dst_strip_html strip 24 1 -1 -1
-
-  callout = bytes_new 512
-  html_push callout "Verified <strong>"
-  _push_comma_i64 callout n_worlds
-  html_push callout " independent simulated worlds</strong> ("
-  _push_comma_i64 callout events_checked
-  html_push callout " network/disk events across seeds <code>#"
-  bytes_push_i64 callout base_seed
-  html_push callout "..#"
-  bytes_push_i64 callout (base_seed + n_worlds - 1)
-  html_push callout "</code>) inside live <code>app.wasm</code> with <strong>"
-  bytes_push_i64 callout failures
-  html_push callout " invariant failures</strong> in <strong>__MS__ ms</strong>."
+  callout = bytes_new 256
+  html_push callout "This separate test syncs the write before the crash. Each run checks the saved data and message delivery after the network reconnects."
 
   seed_str = bytes_new 48
   bytes_push_u8 seed_str '#'
@@ -1140,9 +969,9 @@ io app_dst_worlds_json (base_seed:i64, worlds:i64, out:bytes) -> i64
 
   shrink_str = bytes_new 64
   _push_comma_i64 shrink_str n_worlds
-  html_push shrink_str " worlds · "
+  html_push shrink_str " runs · "
   bytes_push_i64 shrink_str failures
-  html_push shrink_str " fail"
+  html_push shrink_str " failed"
 
   dig_full = bytes_new 32
   _app_push_hex16 dig_full agg_digest
@@ -1150,15 +979,16 @@ io app_dst_worlds_json (base_seed:i64, worlds:i64, out:bytes) -> i64
   html_push dig_str "0x"
   bytes_push dig_str (bytes_ptr dig_full) 12
 
-  hact = bytes_new 48
-  _push_comma_i64 hact n_worlds
-  html_push hact " WORLDS OK"
-
   bytes_push_u8 out '{'
   _jkv_i64 out 1 "worlds" n_worlds
+  _jkv_i64 out 0 "nextSeed" base_seed
   _jkv_i64 out 0 "failures" failures
   _jkv_b out 0 "status" status
-  _jkv_s out 0 "statusTone" "is-safe"
+  if failures == 0
+    _jkv_s out 0 "statusTone" "is-safe"
+  else
+    _jkv_s out 0 "statusTone" "is-alert"
+  end
   _jkv_b out 0 "stripLabel" slabel
   _jkv_b out 0 "legendHtml" legend
   _jkv_b out 0 "stripHtml" strip
@@ -1166,14 +996,76 @@ io app_dst_worlds_json (base_seed:i64, worlds:i64, out:bytes) -> i64
   _jkv_b out 0 "seedStr" seed_str
   _jkv_b out 0 "shrinkStr" shrink_str
   _jkv_b out 0 "digestStr" dig_str
-  _jkv_b out 0 "headerActivity" hact
-  _jkv_s out 0 "visorTone" "emerald"
+  _jkv_b out 0 "headerActivity" status
   bytes_push_u8 out '}'
   return bytes_len out
 
 # ============================================================================
 # 7. PLAYGROUND PRESETS, MICRO-SPEC & EXECUTION FORMATTERS
 # ============================================================================
+# Determine the editor mode from declarations. An explicit state always
+# takes precedence, even when the file also contains helper functions.
+io app_pg_mode (source:bytes)
+  if (str_trim_len (bytes_ptr source) (bytes_len source)) == 0; return -1; end
+  compute = 0
+  for_lines p n in source
+    i = str_trim_start p n
+    a = p + i
+    len = n - i
+    if len > 5 && (mem_eq a "state" 5) && (is_ascii_space (ptr_read_u8 a 5))
+      return 0
+    end
+    if len > 2 && (mem_eq a "io" 2) && (is_ascii_space (ptr_read_u8 a 2))
+      compute = 1
+    end
+  end
+  return compute
+
+io app_pg_name (source:bytes) -> bytes
+  return web_io_name source
+
+# Use Wasm's exported function arity. The values stay i64 across the bridge.
+io app_pg_inputs (input:bytes, arity, display:bytes, error:bytes) -> vec
+  if arity < 0
+    bytes_push error "Include an io function to run."
+    return 0
+  end
+  values = vec_new 8
+  if !(web_inputs input values)
+    web_integer_error error
+    return 0
+  end
+  if (vec_len values) != arity
+    bytes_push error "This function needs "
+    bytes_push_i64 error arity
+    bytes_push error " integer input"
+    if arity != 1; bytes_push_u8 error 's'; end
+    bytes_push_u8 error '.'
+    return 0
+  end
+  for i 0 arity
+    if i > 0; bytes_push display ", "; end
+    bytes_push_i64 display (vec_get values i)
+  end
+  return values
+
+# Local language models can return Markdown or plain source.
+io app_pg_draft (answer:bytes) -> bytes
+  p = bytes_ptr answer
+  n = bytes_len answer
+  opening = mem_find p n "```" 3
+  if opening >= 0
+    start = opening + 3
+    while start < n && answer[start] != '\n'; start += 1; end
+    if start < n
+      start += 1
+      len = mem_find (p + start) (n - start) "```" 3
+      if len >= 0; return web_trim (web_slice (p + start) len); end
+    end
+  end
+  return web_trim answer
+
+
 io app_preset_json (idx:i64, out:bytes) -> i64
   if out == 0
     return 0
@@ -1191,11 +1083,11 @@ io app_preset_json (idx:i64, out:bytes) -> i64
     _jkv_s out 0 "filename" "collatz.ultra"
     _jkv_s out 0 "args" "27"
     _jkv_s out 0 "prompt" "Write io collatz_steps (n:i64) returning Collatz steps to reach 1."
-    _jkv_s out 0 "btnText" "Compile & Run in WASM"
-    _jkv_s out 0 "engine" "ultrac_compiler.wasm"
-    _jkv_s out 0 "sizeK" "WASM BINARY"
-    _jkv_s out 0 "resK" "RESULT"
-    _jkv_s out 0 "hint" "Click \"Compile & Run in WASM\" to emit native WebAssembly bytecode, validate via WebAssembly.validate(), and execute locally."
+    _jkv_s out 0 "btnText" "Run code"
+    _jkv_s out 0 "engine" "WebAssembly"
+    _jkv_s out 0 "sizeK" "Module size"
+    _jkv_s out 0 "resK" "Result"
+    _jkv_s out 0 "hint" "How many steps does it take to reach 1? Try 27, then change the starting number."
     _jkv_s out 0 "code" "io collatz_steps (n:i64)\n  if n <= 1\n    return 0\n  end\n  steps = 0\n  while n > 1\n    if n % 2 == 0\n      n = n / 2\n    else\n      n = n * 3 + 1\n    end\n    steps += 1\n  end\n  return steps"
   elif p == 1
     _jkv_s out 0 "id" "door_lock"
@@ -1203,11 +1095,11 @@ io app_preset_json (idx:i64, out:bytes) -> i64
     _jkv_s out 0 "filename" "door_lock.ultra"
     _jkv_s out 0 "args" ""
     _jkv_s out 0 "prompt" "Write verified state DoorLock ensuring locked == 0 || open == 0."
-    _jkv_s out 0 "btnText" "Verify State Machine"
-    _jkv_s out 0 "engine" "checker.wasm"
-    _jkv_s out 0 "sizeK" "STATES"
-    _jkv_s out 0 "resK" "EXHAUSTIVE"
-    _jkv_s out 0 "hint" "Click \"Verify State Machine\" to exhaustively prove every reachable state with checker.wasm."
+    _jkv_s out 0 "btnText" "Check rules"
+    _jkv_s out 0 "engine" "Spock"
+    _jkv_s out 0 "sizeK" "States checked"
+    _jkv_s out 0 "resK" "Coverage"
+    _jkv_s out 0 "hint" "Can the door be locked and open at the same time? Check every reachable state."
     _jkv_s out 0 "code" "state DoorLock\nreg locked 0..1 1\nreg open 0..1 0\ninv safe expr locked == 0 || open == 0\ntx UNLOCK ()\n  guard locked == 1\n  locked = 0\ntx LOCK ()\n  guard locked == 0 && open == 0\n  locked = 1\ntx OPEN ()\n  guard locked == 0 && open == 0\n  open = 1\ntx CLOSE ()\n  guard open == 1\n  open = 0"
   elif p == 2
     _jkv_s out 0 "id" "auth_bug"
@@ -1215,11 +1107,11 @@ io app_preset_json (idx:i64, out:bytes) -> i64
     _jkv_s out 0 "filename" "auth_proto.ultra"
     _jkv_s out 0 "args" ""
     _jkv_s out 0 "prompt" "Fix AuthProto guard so inv only_authed holds exhaustively."
-    _jkv_s out 0 "btnText" "Verify State Machine"
-    _jkv_s out 0 "engine" "checker.wasm"
-    _jkv_s out 0 "sizeK" "STATES"
-    _jkv_s out 0 "resK" "EXHAUSTIVE"
-    _jkv_s out 0 "hint" "Click \"Verify State Machine\" to exhaustively prove every reachable state with checker.wasm."
+    _jkv_s out 0 "btnText" "Check rules"
+    _jkv_s out 0 "engine" "Spock"
+    _jkv_s out 0 "sizeK" "States checked"
+    _jkv_s out 0 "resK" "Coverage"
+    _jkv_s out 0 "hint" "The rule says only a signed-in user may read the secret. Find the steps that break it."
     _jkv_s out 0 "code" "state AuthProto\nreg authed 0..1 0\nreg token 0..1 0\nreg secret 0..1 0\ninv only_authed expr secret == 0 || authed == 1\ntx LOGIN ()\n  guard authed == 0\n  authed = 1\n  token = 1\ntx SKIP_AUTH ()\n  guard token == 0\n  token = 1\ntx ACCESS_SECRET ()\n  guard token == 1 && secret == 0\n  secret = 1"
   else
     _jkv_s out 0 "id" "fiber"
@@ -1227,11 +1119,11 @@ io app_preset_json (idx:i64, out:bytes) -> i64
     _jkv_s out 0 "filename" "stackless_fiber.ultra"
     _jkv_s out 0 "args" "5"
     _jkv_s out 0 "prompt" "Write fiber counter (n) yielding i * 10 in a while loop and io run_fiber (n:i64) stepping it."
-    _jkv_s out 0 "btnText" "Compile & Run in WASM"
-    _jkv_s out 0 "engine" "ultrac_compiler.wasm"
-    _jkv_s out 0 "sizeK" "WASM BINARY"
-    _jkv_s out 0 "resK" "RESULT"
-    _jkv_s out 0 "hint" "Click \"Compile & Run in WASM\" to lower a bidirectional stackless fiber coroutine directly into standalone WebAssembly 1.0 bytecode and execute it live."
+    _jkv_s out 0 "btnText" "Run code"
+    _jkv_s out 0 "engine" "WebAssembly"
+    _jkv_s out 0 "sizeK" "Module size"
+    _jkv_s out 0 "resK" "Result"
+    _jkv_s out 0 "hint" "The counter pauses after each multiple of 10. Change the input to see how the total changes."
     _jkv_s out 0 "code" "fiber counter (n)\n  i = 1\n  total = 0\n  while i <= n\n    rv = yield (i * 10)\n    total = total + rv\n    i += 1\n  end\n  return total\nend\n\nio run_fiber (n:i64)\n  f = fiber_new counter n\n  sum = 0\n  step = 0\n  while (fiber_step f step) == 1\n    sum = sum + (fiber_result f)\n    step += 1\n  end\n  return sum + (fiber_result f)"
   end
   bytes_push_u8 out '}'
@@ -1280,20 +1172,14 @@ io app_format_pg_compute (ok:i64, wasm_bytes:i64, compile_x100:i64, run_x100:i64
       bytes_push res_b (bytes_ptr res_s) (bytes_len res_s)
     end
 
-    html_push log_b "✓ ultrac_compiler.wasm emitted "
-    bytes_push_i64 log_b wasm_bytes
-    html_push log_b " bytes in "
-    _push_ms_x100 log_b compile_x100
-    html_push log_b " ms\n✓ WebAssembly.validate(bytes) === true\n✓ "
     bytes_push log_b (bytes_ptr res_b) (bytes_len res_b)
-    html_push log_b "  (run "
+    html_push log_b "\nCompiled in "
+    _push_ms_x100 log_b compile_x100
+    html_push log_b " ms and ran in "
     _push_ms_x100 log_b run_x100
-    html_push log_b " ms · total "
-    bytes_push log_b (bytes_ptr ms_b) (bytes_len ms_b)
-    bytes_push_u8 log_b ')'
+    html_push log_b " ms."
 
     bytes_push htiming (bytes_ptr ms_b) (bytes_len ms_b)
-    html_push htiming " COMPILE"
     if fn_name != 0
       bytes_push hact (bytes_ptr fn_name) (bytes_len fn_name)
     end
@@ -1302,8 +1188,7 @@ io app_format_pg_compute (ok:i64, wasm_bytes:i64, compile_x100:i64, run_x100:i64
       bytes_push hact (bytes_ptr res_s) (bytes_len res_s)
     end
   else
-    html_push res_b "ERROR"
-    html_push log_b "✕ "
+    html_push res_b "—"
     if err_s != 0 && (bytes_len err_s) > 0
       bytes_push log_b (bytes_ptr err_s) (bytes_len err_s)
     else
@@ -1312,17 +1197,16 @@ io app_format_pg_compute (ok:i64, wasm_bytes:i64, compile_x100:i64, run_x100:i64
   end
 
   bytes_push_u8 out '{'
-  _jkv_s out 1 "engine" "ultrac_compiler.wasm"
-  _jkv_s out 0 "sizeK" "WASM BINARY"
-  _jkv_s out 0 "resK" "RETURN VALUE"
+  _jkv_s out 1 "engine" "WebAssembly"
+  _jkv_i64 out 0 "ok" ok
+  _jkv_s out 0 "sizeK" "Module size"
+  _jkv_s out 0 "resK" "Result"
   if ok == 1
-    _jkv_s out 0 "verdict" "VALID · EXECUTED"
+    _jkv_s out 0 "verdict" "Ran successfully"
     _jkv_s out 0 "tone" "is-safe"
-    _jkv_s out 0 "visorTone" "emerald"
   else
-    _jkv_s out 0 "verdict" "COMPILE ERROR"
+    _jkv_s out 0 "verdict" "Could not run"
     _jkv_s out 0 "tone" "is-alert"
-    _jkv_s out 0 "visorTone" "ruby"
   end
   _jkv_b out 0 "size" size_b
   _jkv_b out 0 "res" res_b
@@ -1343,141 +1227,62 @@ io app_format_pg_state (ok:i64, states:i64, exhaustive:i64, ms_x100:i64, trace:b
   html_push ms_b " ms"
 
   size_b = bytes_new 48
-  bytes_push_i64 size_b states
-  html_push size_b " states"
-
+  _push_comma_i64 size_b states
   log_b = bytes_new 512
-  htiming = bytes_new 64
-  hact = bytes_new 64
-
-  if ok == 1
-    html_push log_b "✓ checker.wasm proved all invariants across "
-    bytes_push_i64 log_b states
-    html_push log_b " reachable states\n✓ exhaustive: "
-    if exhaustive == 1
-      html_push log_b "true"
-    else
-      html_push log_b "false"
-    end
-    html_push log_b " · violations: 0 · runtime: "
-    bytes_push log_b (bytes_ptr ms_b) (bytes_len ms_b)
-
-    bytes_push htiming (bytes_ptr ms_b) (bytes_len ms_b)
-    html_push htiming " PROOF"
-    html_push hact "PROVED · "
-    bytes_push_i64 hact states
-    html_push hact " STATES"
-  else
-    html_push log_b "✕ Invariant violation caught in "
-    bytes_push log_b (bytes_ptr ms_b) (bytes_len ms_b)
-    html_push log_b "\n  "
-    if trace != 0 && (bytes_len trace) > 0
-      html_push log_b "Counterexample: "
-      bytes_push log_b (bytes_ptr trace) (bytes_len trace)
-    elif err_s != 0 && (bytes_len err_s) > 0
-      bytes_push log_b (bytes_ptr err_s) (bytes_len err_s)
-    else
-      html_push log_b "Check state machine syntax."
-    end
-
-    bytes_push htiming (bytes_ptr ms_b) (bytes_len ms_b)
-    html_push htiming " BLOCKED"
-    html_push hact "VIOLATION CAUGHT"
-  end
+  verdict = bytes_new 64
 
   bytes_push_u8 out '{'
-  _jkv_s out 1 "engine" "checker.wasm"
-  _jkv_s out 0 "sizeK" "STATES"
-  _jkv_s out 0 "resK" "EXHAUSTIVE"
-  if ok == 1
-    _jkv_s out 0 "verdict" "PROVED"
-    if exhaustive == 1
-      _jkv_s out 0 "res" "true (0 violations)"
-    else
-      _jkv_s out 0 "res" "bounded"
-    end
-    _jkv_s out 0 "tone" "is-safe"
-    _jkv_s out 0 "visorTone" "emerald"
-  else
-    _jkv_s out 0 "verdict" "VIOLATION"
-    _jkv_s out 0 "res" "BLOCKED"
+  _jkv_s out 1 "engine" "Spock"
+  _jkv_i64 out 0 "ok" (ok == 1 && states > 0)
+  _jkv_s out 0 "sizeK" "States checked"
+  _jkv_s out 0 "resK" "Coverage"
+  if ok == 1 && states == 0
+    html_push verdict "No rules checked"
+    html_push log_b "Include a state declaration and an inv rule, then check again."
+    _jkv_s out 0 "res" "Incomplete"
     _jkv_s out 0 "tone" "is-alert"
-    _jkv_s out 0 "visorTone" "ruby"
+  elif ok == 1 && exhaustive == 1
+    html_push verdict "All rules hold"
+    html_push log_b "All rules hold across "
+    _state_count log_b states
+    html_push log_b ". Every reachable state was checked."
+    _jkv_s out 0 "res" "All states"
+    _jkv_s out 0 "tone" "is-safe"
+  elif ok == 1
+    html_push verdict "Partial check"
+    html_push log_b "Spock checked "
+    _state_count log_b states
+    html_push log_b " without finding a broken rule. The search was limited."
+    _jkv_s out 0 "res" "Limited"
+    _jkv_s out 0 "tone" "is-sapphire"
+  else
+    if trace != 0 && (bytes_len trace) > 0
+      html_push verdict "Rule broken"
+      html_push log_b "This sequence breaks a rule.\n"
+      bytes_push log_b (bytes_ptr trace) (bytes_len trace)
+      _jkv_s out 0 "res" "Stopped at failure"
+    else
+      html_push verdict "Check incomplete"
+      if err_s != 0 && (bytes_len err_s) > 0
+        bytes_push log_b (bytes_ptr err_s) (bytes_len err_s)
+      else
+        html_push log_b "Check the state, rule and transaction syntax, then try again."
+      end
+      _jkv_s out 0 "res" "Incomplete"
+    end
+    _jkv_s out 0 "tone" "is-alert"
   end
+  _jkv_b out 0 "verdict" verdict
   _jkv_b out 0 "size" size_b
   _jkv_b out 0 "ms" ms_b
   _jkv_b out 0 "log" log_b
-  _jkv_b out 0 "headerTiming" htiming
-  _jkv_b out 0 "headerActivity" hact
+  _jkv_b out 0 "headerTiming" ms_b
+  _jkv_b out 0 "headerActivity" verdict
   bytes_push_u8 out '}'
   return bytes_len out
 
 # ============================================================================
-# 8. EVE OPTICAL VISOR PHYSICS & HARMONIC TELEMETRY (60FPS ZERO-ALLOC WASM)
-# ============================================================================
-# Writes 9 header telemetry ints + 48 primary wave Y + 48 secondary wave Y into `out_v:vec`.
-io app_visor_frame (t_ms:i64, mx_milli:i64, my_milli:i64, tone:i64, energy_milli:i64, out_v:vec) -> i64
-  if out_v == 0
-    return 0
-  end
-  vec_clear out_v
-  bm = t_ms % 4800
-  blink_milli = 0
-  if bm > 4590
-    bp = ((bm - 4590) * 32) / 210
-    blink_milli = _sin_milli bp
-    if blink_milli < 0
-      blink_milli = 0
-    end
-  end
-
-  tick = t_ms / 71
-  z = (4091 ^ tick) + 0x9e3779b97f4a7c15
-  z = (z ^ (_app_ushr z 30)) * 0xbf58476d1ce4e5b9
-  z = (z ^ (_app_ushr z 27)) * 0x94d049bb133111eb
-  seal = (z ^ (_app_ushr z 31)) & 0xFFFF
-  jitter_milli = ((seal % 100) * 150) / 100
-
-  amp = 10000 + (energy_milli * 14) + (jitter_milli * 8)
-  eye_dx = mx_milli * 16
-  eye_dy = my_milli * 7
-  sheen_u = 380 + ((mx_milli * 180) / 1000)
-
-  vec_push out_v blink_milli
-  vec_push out_v jitter_milli
-  vec_push out_v amp
-  vec_push out_v eye_dx
-  vec_push out_v eye_dy
-  vec_push out_v sheen_u
-  vec_push out_v tone
-  vec_push out_v energy_milli
-  vec_push out_v 48
-
-  t_p1 = (t_ms * 21) / 1000
-  t_p2 = (t_ms * 34) / 1000
-  for i in 0..48
-    env = _sin_milli ((i * 32) / 47)
-    ph1 = ((i * 140) / 47) - t_p1
-    ph2 = ((i * 290) / 47) + t_p2
-    s1 = _sin_milli ph1
-    s2 = _sin_milli ph2
-    y1 = (((s1 * amp) / 1000) + (((s2 * amp) / 3600))) * env / 1000
-    vec_push out_v y1
-  end
-
-  t_p3 = (t_ms * 16) / 1000
-  for i in 0..48
-    env = _sin_milli ((i * 32) / 47)
-    ph3 = ((i * 110) / 47) + t_p3
-    c3 = _cos_milli ph3
-    y2 = (((c3 * amp) / 1667) * env) / 1000
-    vec_push out_v y2
-  end
-
-  return vec_len out_v
-
-# ============================================================================
-# 9. INLINE TESTS (VERIFIED ZERO-`cc` VIA `ultrac test --native`)
+# 8. INLINE TESTS (VERIFIED ZERO-`cc` VIA `ultrac test --native`)
 # ============================================================================
 test app_install_and_targets
   out = bytes_new 1024
@@ -1494,18 +1299,51 @@ test app_install_and_targets
   end
 end
 
-test app_spock_highlighter_and_verdict_html
-  out = bytes_new 8192
-  n = app_spock_code_html 1 out
-  assert (n > 200)
-  assert (_line_has_sub (bytes_ptr out) n "is-bug-line")
-  assert (_line_has_sub (bytes_ptr out) n "tok-kw")
+test app_spock_ticket_capacity
+  out = bytes_new 4096
+  n = app_spock_source 0 out
+  assert (_line_has_sub (bytes_ptr out) n "reg sold 0..3 0")
+  assert (_line_has_sub (bytes_ptr out) n "inv capacity expr sold <= 2")
+  assert (_line_has_sub (bytes_ptr out) n "guard sold < 2")
+  n = app_spock_source 1 out
+  assert (_line_has_sub (bytes_ptr out) n "guard sold <= 2")
+  n = app_spock_result_json 0 1 3 1 18 0 out
+  assert (_line_has_sub (bytes_ptr out) n "is-guard-line")
+  assert (_line_has_sub (bytes_ptr out) n "all 3 reachable states")
+  assert (_line_has_sub (bytes_ptr out) n "tok-tx")
+  assert (_line_has_sub (bytes_ptr out) n "0.18 ms")
   tr = bytes_new 64
-  bytes_push tr "init -> DEBIT -> FORCE_DEBIT" 28
-  nj = app_spock_result_json 1 0 9 1 18 tr out
-  assert (nj > 300)
-  assert (_line_has_sub (bytes_ptr out) nj "BLOCKED · COUNTEREXAMPLE")
-  assert (_line_has_sub (bytes_ptr out) nj "overdrawn == 1")
+  html_push tr "init -> SELL -> SELL -> SELL"
+  n = app_spock_result_json 1 0 3 0 18 tr out
+  assert (_line_has_sub (bytes_ptr out) n "is-bug-line")
+  assert (_line_has_sub (bytes_ptr out) n "guard")
+  assert (_line_has_sub (bytes_ptr out) n "A third ticket was sold")
+  assert (_line_has_sub (bytes_ptr out) n "init -> SELL -> SELL -> SELL")
+  n = app_spock_result_json 1 0 0 0 18 0 out
+  assert (_line_has_sub (bytes_ptr out) n "Check incomplete")
+  assert_eq (_line_has_sub (bytes_ptr out) n "init -> SELL") 0
+end
+
+test app_empty_model_never_reports_success
+  out = bytes_new 2048
+  n = app_format_pg_state 1 0 1 15 0 0 out
+  assert (_line_has_sub (bytes_ptr out) n "No rules checked")
+  assert_eq (_line_has_sub (bytes_ptr out) n "All rules hold") 0
+end
+
+test app_partial_check_and_invalid_input
+  out = bytes_new 4096
+  n = app_spock_result_json 0 1 2 0 1 0 out
+  assert (_line_has_sub (bytes_ptr out) n "Partial check")
+  assert_eq (_line_has_sub (bytes_ptr out) n "all 2 reachable states") 0
+  n = app_format_pg_state 1 2 0 15 0 0 out
+  assert (_line_has_sub (bytes_ptr out) n "Partial check")
+  assert_eq (_line_has_sub (bytes_ptr out) n "All rules hold") 0
+  n = app_format_pg_state 1 3 1 15 0 0 out
+  assert (_line_has_sub (bytes_ptr out) n "All rules hold")
+  n = app_format_pg_state 0 0 0 15 0 0 out
+  assert (_line_has_sub (bytes_ptr out) n "Check incomplete")
+  assert_eq (_line_has_sub (bytes_ptr out) n "Rule broken") 0
 end
 
 test app_dst_crash_and_worlds_deterministic
@@ -1522,20 +1360,25 @@ test app_dst_crash_and_worlds_deterministic
   nw = app_dst_worlds_json 4091 32 o1
   assert (nw > 800)
   assert (_line_has_sub (bytes_ptr o1) nw "is-verified")
-  assert (_line_has_sub (bytes_ptr o1) nw "0 FAILURES")
+  assert (_line_has_sub (bytes_ptr o1) nw "32 of 32 simulations passed")
+  assert (_line_has_sub (bytes_ptr o1) nw "separate test")
+  ns = app_dst_worlds_json 4091 2 o2
+  assert (_line_has_sub (bytes_ptr o2) ns "2 groups")
+  assert_eq (_line_has_sub (bytes_ptr o2) ns "#3</span>") 0
 end
 
-test app_presets_and_visor_physics
+test app_playground_presets
   out = bytes_new 4096
   for p in 0..4
     np = app_preset_json p out
     assert (np > 200)
+    if p == 0 || p == 3
+      assert (_line_has_sub (bytes_ptr out) np "Run code")
+    else
+      assert (_line_has_sub (bytes_ptr out) np "Check rules")
+    end
   end
   nf = app_preset_json 3 out
   assert (_line_has_sub (bytes_ptr out) nf "fiber counter")
   assert (_line_has_sub (bytes_ptr out) nf "fiber_step")
-  v = vec_new 128
-  nv = app_visor_frame 1234 250 -100 0 600 v
-  assert_eq nv 105
-  assert_eq (vec_get v 8) 48
 end
