@@ -1,0 +1,124 @@
+# Conservative call-local heap proof shared by native and Wasm emission.
+# Unknown effects fail closed: keeping memory is preferable to invalidating a
+# returned handle, a caller-owned collection, or memory shared with a worker.
+use ./ir
+
+io ultra_fn_reclaims_heap (u:UltraEnv, fid)
+  cv:vec = u.code
+  fp:vec = u.fn_pc
+  fe:vec = u.fn_end_pc
+  fl:vec = u.fn_locals
+  fa:vec = u.fn_arity
+  lo = fp[fid]
+  hi = fe[fid]
+  nl = fl[fid]
+  has_alloc = 0
+  # First reject unsupported effects without allocating analysis storage.
+  pc = lo
+  while pc < hi
+    op = cv[pc]
+    if op == 45
+      bid = cv[pc + 2]
+      if bid == 1 || bid == 10
+        has_alloc = 1
+      elif !(bid == 2 || bid == 4 || (bid >= 5 && bid <= 9) || bid == 11 || (bid >= 13 && bid <= 19) || bid == 70)
+        return 0
+      end
+    elif !((op >= 1 && op <= 28) || op == 30 || (op >= 34 && op <= 36) || op == 46 || (op >= 48 && op <= 52) || op == 62 || op == 63)
+      return 0
+    end
+    pc += 4
+  end
+  if has_alloc == 0; return 0; end
+
+  # Flow-insensitive origin union: bit 0 = this call's allocation, bit 1 =
+  # anything else. A mutation receiver must be ONLY local, not a mixed alias.
+  origin = array i64 (nl + 1)
+  for ai in 0..fa[fid]; origin[ai] = 2; end
+  args = array i64 4
+  for ai in 0..4; args[ai] = -1; end
+  for pass in 0..(nl + 1)
+    changed = 0
+    pc = lo
+    while pc < hi
+      op = cv[pc]
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      b = cv[pc + 3]
+      bits = 2
+      defines = 1
+      if op == 28
+        if dst < 0 || dst >= 4 || a < 0 || a >= nl; return 0; end
+        args[dst] = a
+        defines = 0
+      elif op == 26 || op == 27 || op == 30
+        defines = 0
+      elif op == 2 || (op >= 23 && op <= 25) || op == 63
+        bits = origin[a]
+      elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62
+        bits = origin[a] | origin[b]
+      elif op == 45
+        if a == 1 || a == 10
+          bits = 1
+        elif a == 4 || a == 13 || a == 16
+          # Collection contents may encode a handle, including one stored
+          # through another alias. Do not mistake them for scalar returns.
+          bits = 3
+        end
+      end
+      if defines != 0
+        if dst < 0 || dst >= nl; return 0; end
+        joined = origin[dst] | bits
+        if joined != origin[dst]
+          origin[dst] = joined
+          changed = 1
+        end
+      end
+      pc += 4
+    end
+    if changed == 0; break; end
+  end
+
+  pc = lo
+  while pc < hi
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    if op == 28
+      args[dst] = a
+    elif op == 27
+      # Branches must not turn address provenance into untainted constants or
+      # collection lengths. This proof deliberately excludes implicit flows.
+      if (origin[dst] & 1) != 0; return 0; end
+    elif (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 62 || op == 63
+      if op != 2
+        # An address-derived integer is not necessarily an owned handle.
+        # Keep exact allocation/MOV aliases distinct by rejecting computation.
+        if (origin[a] & 1) != 0; return 0; end
+        if ((op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62) && (origin[cv[pc + 3]] & 1) != 0; return 0; end
+      end
+    elif op == 30
+      if dst >= 0 && dst < nl && (origin[dst] & 1) != 0; return 0; end
+    elif op == 45
+      if a != 1 && a != 10
+        # Even a scalar-only mutation can grow a borrowed collection and leave
+        # its backing allocation in the caller. Require a local receiver for
+        # reads as well, so integer/raw aliases cannot be used as handles here.
+        receiver = args[0]
+        if receiver < 0 || origin[receiver] != 1; return 0; end
+        # Copy/truncation lengths and decimal formatting control descriptor
+        # lengths, which bytes_len/vec_len otherwise classify as scalars.
+        metadata_arg = -1
+        if a == 6; metadata_arg = 2;
+        elif a == 8 || a == 18; metadata_arg = 1; end
+        if metadata_arg >= 0
+          metadata_slot = args[metadata_arg]
+          if metadata_slot < 0 || (origin[metadata_slot] & 1) != 0; return 0; end
+        end
+      end
+      for ai in 0..4; args[ai] = -1; end
+    end
+    pc += 4
+  end
+  return 1
+end

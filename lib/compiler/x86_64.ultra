@@ -2,6 +2,7 @@
 # Zero-`cc` native x86-64 register-allocated backend (Linux static ELF64 + Windows PE32+ `.exe`).
 
 use ./ir
+use ./lifetime
 use binfmt/macho
 use binfmt/x86_64
 use binfmt/elf
@@ -9119,10 +9120,12 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
     end
   end
 
+  reclaim_heap = ultra_fn_reclaims_heap u fid
+  heap_mark_off = 0 - ((k_saved + n_spill + 1) << 3)
   out_args = if max_out > 6 then ((max_out - 6) << 3) else 0 end
   sub_bytes = 0
   if need_fp != 0
-    raw_below_rbp = ((k_saved + n_spill) << 3) + out_args
+    raw_below_rbp = ((k_saved + n_spill) << 3) + out_args + (if reclaim_heap != 0 then 16 else 0 end)
     aligned_below_rbp = (raw_below_rbp + 15) & (-16)
     sub_bytes = aligned_below_rbp - (k_saved << 3)
     x64_push_r code (X64_RBP)
@@ -9133,6 +9136,13 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
   end
   if sub_bytes > 0
     x64_sub_ri32 code (X64_RSP) sub_bytes
+  end
+
+  if reclaim_heap != 0
+    x64_load_i64 code (X64_R10) (X64_R15) 0
+    x64_load_i64 code (X64_R11) (X64_R15) 8
+    x64_store_i64 code (X64_RBP) heap_mark_off (X64_R10)
+    x64_store_i64 code (X64_RBP) (heap_mark_off - 8) (X64_R11)
   end
 
   # 1. Spill non-reg incoming register args `0..min(ar, 6)` (reads arg regs before moving any!).
@@ -10966,6 +10976,27 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
        __nx_zero_reg code (X64_RAX)
      end
      epilogue_off = bytes_len code
+     if reclaim_heap != 0
+       # Preserve RAX's return value and skip slab transitions conservatively.
+       x64_load_i64 code (X64_R10) (X64_RBP) heap_mark_off
+       x64_load_i64 code (X64_R11) (X64_RBP) (heap_mark_off - 8)
+       x64_load_i64 code (X64_RDX) (X64_R15) 8
+       x64_cmp_rr code (X64_R11) (X64_RDX)
+       j_heap_changed = x64_jcc_rel32 code (X64_CC_NE) 0
+       x64_mov_rr code (X64_RCX) (X64_R10)
+       x64_load_i64 code (X64_R11) (X64_R15) 0
+       __nx_zero_reg code (X64_RDX)
+       heap_zero_loop = bytes_len code
+       x64_cmp_rr code (X64_R10) (X64_R11)
+       j_heap_zero_done = x64_jcc_rel32 code (X64_CC_AE) 0
+       x64_store_i64 code (X64_R10) 0 (X64_RDX)
+       x64_add_ri32 code (X64_R10) 8
+       j_heap_zero_more = x64_jmp_rel32 code 0
+       x64_patch_rel32 code j_heap_zero_more heap_zero_loop
+       x64_patch_rel32 code j_heap_zero_done (bytes_len code)
+       x64_store_i64 code (X64_R15) 0 (X64_RCX)
+       x64_patch_rel32 code j_heap_changed (bytes_len code)
+     end
      if sub_bytes > 0
        x64_add_ri32 code (X64_RSP) sub_bytes
      end

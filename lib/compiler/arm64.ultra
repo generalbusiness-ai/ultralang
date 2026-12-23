@@ -2,6 +2,7 @@
 # Zero-`cc` native ARM64 register-allocated backend (macOS Mach-O + Linux static ELF64).
 
 use ./ir
+use ./lifetime
 use ./native_execv
 use ./native_temp_artifact
 use binfmt/arm64
@@ -10070,7 +10071,9 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
   end
   n_spill_nonargs = n_spill - n_spill_args
 
-  raw_frame = out_args + (n_spill << 3)
+  reclaim_heap = ultra_fn_reclaims_heap u fid
+  heap_mark_off = out_args + (n_spill << 3)
+  raw_frame = heap_mark_off + (if reclaim_heap != 0 then 16 else 0 end)
   frame = if raw_frame > 0 then ((raw_frame + 15) & (-16)) else 0 end
   n_pairs = (n_callee + 1) >> 1
   save_bytes = (n_pairs + need_fp) << 4
@@ -10300,6 +10303,13 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
     elif frame > 0
       arm64_sub_imm code 31 31 frame
     end
+  end
+
+  if reclaim_heap != 0
+    arm64_ldr code 9 28 0
+    arm64_ldr code 10 28 8
+    __na_store_sp code 9 heap_mark_off
+    __na_store_sp code 10 (heap_mark_off + 8)
   end
 
   # UltraTrace Tier-1 function entry hook (`cbz x16` = ~1 cycle when ULTRA_TRACE unset; preserves x0..x7!).
@@ -12410,6 +12420,28 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid)
        arm64_movz code 0 0 0
      end
      epilogue_off = bytes_len code
+     if reclaim_heap != 0
+       # Reuse only the saved slab; a slow-path slab transition stays retained.
+       # Clear reclaimed storage to preserve fresh-allocation zero semantics.
+       __na_load_sp code 9 heap_mark_off
+       __na_load_sp code 10 (heap_mark_off + 8)
+       arm64_ldr code 11 28 8
+       arm64_cmp code 10 11
+       j_heap_changed = bytes_len code
+       arm64_b_cond code 1 0
+       arm64_mov_reg code 12 9
+       arm64_ldr code 11 28 0
+       heap_zero_loop = bytes_len code
+       arm64_cmp code 9 11
+       j_heap_zero_done = bytes_len code
+       arm64_b_cond code 2 0
+       arm64_str code 31 9 0
+       arm64_add_imm code 9 9 8
+       arm64_b code (heap_zero_loop - (bytes_len code))
+       arm64_patch_b_cond code j_heap_zero_done 2 (bytes_len code)
+       arm64_str code 12 28 0
+       arm64_patch_b_cond code j_heap_changed 1 (bytes_len code)
+     end
      # UltraTrace Tier-1 function exit hook (`cbz x16` = ~1 cycle when ULTRA_TRACE unset; preserves x0 return value!).
      if fn_sym_id >= 0
        __na_trace_load_state na 16

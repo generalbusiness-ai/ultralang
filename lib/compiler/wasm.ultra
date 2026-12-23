@@ -2,6 +2,7 @@
 # Zero-`cc` optimized WebAssembly 1.0 & WASI Preview 1 backend.
 
 use ./ir
+use ./lifetime
 use binfmt/wasm
 use std/pull
 
@@ -48,6 +49,7 @@ struct __UWFn
   in_cnt: i64
   out_cnt: i64
   last_term: i64
+  heap_mark_loc: i64
 end
 
 # =============================================================================
@@ -6303,6 +6305,7 @@ io __nw_emit_insn (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, idx, be, c:bytes, o
     __nw_emit_store_dst u cv start_pc idx be c dst st
   elif op == 30
     __nw_push_slot c st dst
+    __nw_restore_heap c st
     wasm_return c
   elif op == 32
     wasm_i32_const c (nw.reg_base + (dst << 3))
@@ -6618,6 +6621,7 @@ io __nw_emit_block (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, n_insns, body:byte
       __nw_emit_branch body 1 lb tlb g_end n_live pc_loc d_disp d_exit st
     elif op == 30
       __nw_push_slot body st dst
+      __nw_restore_heap body st
       wasm_return body
       ended_term = 2
       break
@@ -7196,6 +7200,19 @@ io __nw_pass_reuse_locals (cv:vec, start_pc, n_live, live_orig:i64[], bb_start:v
 # 3. Inlined hot container/memory ops (`bytes_ptr/len`, `vec_ptr/len`, `ptr_read/write`, `buf_get/set`)
 # 4. Direct stack-top forwarding (`local.tee` / zero-local forwarding) + fused `cmp + jz` + dead-drop + local compaction
 # 5. Forward-only DAG zero-loop lowering, 1-level `br_table` (<=256 BBs), and O(1) 2-level `br_table` (>256 BBs)!
+# The return value can remain on the operand stack while restoring the cursor.
+io __nw_restore_heap (body:bytes, st:__UWFn)
+  if st.heap_mark_loc >= 0
+    wasm_local_get body st.heap_mark_loc
+    wasm_i32_wrap_i64 body
+    wasm_global_set body 0
+  end
+  return 0
+
+io __nw_finish_fn (wm:WasmMod, ti, extra_i64, extra_i32, body:bytes, st:__UWFn)
+  __nw_restore_heap body st
+  return wasm_mod_add_func wm ti (__nw_locals extra_i64 extra_i32) body
+
 io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
   wm:WasmMod = nw.wm
   cv:vec = u.code
@@ -7407,6 +7424,7 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
   st.remap = remap
   st.arg_slots = arg_slots
   st.stack_slot = -1
+  st.heap_mark_loc = -1
   st.ar = ar
   st.nl = nl
   st.is_wasi = nw.is_wasi
@@ -7784,10 +7802,19 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
       remap[s] = s
     end
   end
+  if (ultra_fn_reclaims_heap u fid) != 0
+    st.heap_mark_loc = ar + extra_i64
+    extra_i64 += 1
+  end
   next_loc = ar + extra_i64
 
   # ---- Pass 5: Structured CFG emission (linear / pruned DAG / single-loop / compact or 2-level br_table) ----
   body = bytes_new ((n_insns << 2) + 64)
+  if st.heap_mark_loc >= 0
+    wasm_global_get body 0
+    wasm_i64_extend_i32_u body
+    wasm_local_set body st.heap_mark_loc
+  end
   st.cfg_mode = 0
   st.last_term = 0
 
@@ -7798,7 +7825,7 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
     if st.last_term != 2
       wasm_i64_const body 0
     end
-    return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) body
+    return __nw_finish_fn wm ti extra_i64 0 body st
   end
 
   # Pre-scan exact forward branch targets for Mode 1, Mode 1.5, and Mode 2 (`n_live <= 256`).
@@ -7869,7 +7896,7 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
       if is_tgt[n_live] != 0 || st.last_term != 2
         wasm_i64_const body 0
       end
-      return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) body
+      return __nw_finish_fn wm ti extra_i64 0 body st
     end
 
     # Mode 1.5: Single-loop-header direct `loop` lowering — zero `$pc`, zero `br_table`!
@@ -8005,7 +8032,7 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
             wasm_i64_const body 0
           end
         end
-        return wasm_mod_add_func wm ti (__nw_locals extra_i64 0) body
+        return __nw_finish_fn wm ti extra_i64 0 body st
       end
     end
 
@@ -8087,7 +8114,7 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
     else
       wasm_i64_const body 0
     end
-    return wasm_mod_add_func wm ti (__nw_locals extra_i64 1) body
+    return __nw_finish_fn wm ti extra_i64 1 body st
   end
 
   pc_loc = next_loc
@@ -8131,7 +8158,7 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid)
   wasm_end body
   wasm_end body
   wasm_i64_const body 0
-  return wasm_mod_add_func wm ti (__nw_locals extra_i64 1) body
+  return __nw_finish_fn wm ti extra_i64 1 body st
 # Scans all live user functions for referenced builtins and closes transitive
 # runtime-helper call dependencies, assigning compact WASM function indices in nw.rt_fid[0..95].
 io __nw_rt_scan_and_assign (u:UltraEnv, nw:__UWasm, live_fn:vec)
