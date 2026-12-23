@@ -119,88 +119,94 @@ io wc_dispatch_chunk (chunk, got, st:WcState, cfg:WcCfg)
     _ => wc_scan_utf8_chunk chunk got st cfg.do_l cfg.do_w cfg.do_L
   end
 
-const _WC_RING_N = 16
-const _WC_CHUNK_SZ = 131072
+const _WC_RING_N = 4
+const _WC_CHUNK_SZ = 262144
 
-struct WcPipe (bufs, lens, states, res, claim_seq, stop_flag, total_chunks, do_l, utf8_loc)
+# 128B-padded slot metadata (zero Apple Silicon cache-line false sharing!)
+# Per slot `s` at `meta + (s << 7)`:
+#   +0: state (0=empty, 1=ready, 2=claimed, 3=done)
+#   +8: buf_ptr
+#  +16: buf_len
+#  +24: res_lines
+#  +32: res_words
+#  +40: res_first_nw
+#  +48: res_last_nw
+struct WcPipe (meta, ctrl, do_l, do_w, utf8_loc)
 
 io _wc_pipe_worker (pipe_ptr) -> i64
   p:WcPipe = pipe_ptr
-  bufs = p.bufs
-  lens = p.lens
-  states = p.states
-  res_base = p.res
-  claim_p = p.claim_seq
-  stop_p = p.stop_flag
-  tot_p = p.total_chunks
+  meta = p.meta
+  ctrl = p.ctrl
   do_l = p.do_l
+  do_w = p.do_w
   utf8_loc = p.utf8_loc
   while 1
-    seq = atomic_load_i64 claim_p 0
-    if (atomic_load_i64 stop_p 0) != 0 && seq >= (atomic_load_i64 tot_p 0)
+    seq = atomic_load_i64 ctrl 0
+    if (atomic_load_i64 ctrl 128) != 0 && seq >= (atomic_load_i64 ctrl 256)
       break
     end
-    slot = seq & 15
-    if (atomic_load_i64 states (slot << 3)) == 1
-      if (atomic_cas_i64 claim_p 0 seq (seq + 1)) == seq
-        atomic_store_i64 states (slot << 3) 2
-        bp = ptr_read_i64 bufs (slot << 3)
-        bl = ptr_read_i64 lens (slot << 3)
-        wc_scan_lwc_indep bp bl do_l utf8_loc (res_base + (slot << 5))
-        atomic_store_i64 states (slot << 3) 3
+    slot = seq & 3
+    soff = slot << 7
+    if (atomic_load_i64 meta soff) == 1
+      if (atomic_cas_i64 ctrl 0 seq (seq + 1)) == seq
+        atomic_store_i64 meta soff 2
+        bp = ptr_read_i64 meta (soff + 8)
+        bl = ptr_read_i64 meta (soff + 16)
+        wc_scan_lwc_indep bp bl do_l do_w utf8_loc (meta + soff + 24)
+        atomic_store_i64 meta soff 3
       end
     end
   end
   return 0
 end
 
-io _wc_drain_slot (p:WcPipe, slot, st:WcState)
-  r = p.res + (slot << 5)
-  cl = ptr_read_i64 r 0
-  cw = ptr_read_i64 r 8
-  fnw = ptr_read_i64 r 16
-  lnw = ptr_read_i64 r 24
-  st.lines += cl
-  st.words += cw
-  if st.in_word != 0 && fnw != 0
-    st.words -= 1
+io _wc_drain_slot (p:WcPipe, slot, st:WcState, do_w)
+  meta = p.meta
+  soff = slot << 7
+  st.lines += ptr_read_i64 meta (soff + 24)
+  if do_w != 0
+    st.words += ptr_read_i64 meta (soff + 32)
+    fnw = ptr_read_i64 meta (soff + 40)
+    lnw = ptr_read_i64 meta (soff + 48)
+    if st.in_word != 0 && fnw != 0
+      st.words -= 1
+    end
+    st.in_word = lnw
   end
-  st.in_word = lnw
-  atomic_store_i64 p.states (slot << 3) 0
+  atomic_store_i64 meta soff 0
   0
 
 io _wc_pipe_new () -> WcPipe
   p:WcPipe = alloc WcPipe
-  p.bufs = buf_alloc (_WC_RING_N * 8)
-  p.lens = buf_alloc (_WC_RING_N * 8)
-  p.states = buf_alloc (_WC_RING_N * 8)
-  p.res = buf_alloc (_WC_RING_N * 32)
-  p.claim_seq = buf_alloc 8
-  p.stop_flag = buf_alloc 8
-  p.total_chunks = buf_alloc 8
-  for s in 0..16
-    ptr_write_i64 p.bufs (s << 3) (buf_alloc _WC_CHUNK_SZ)
+  p.meta = buf_alloc (_WC_RING_N * 128)
+  p.ctrl = buf_alloc 384
+  for s in 0..4
+    ptr_write_i64 p.meta ((s << 7) + 8) (buf_alloc _WC_CHUNK_SZ)
   end
   return p
 end
 
-# Pipelined multi-threaded scan for large regular files (>= 2 MiB) in `-w`/`-lwc` mode.
+# 128B-padded pipelined NEON multi-threaded scan for large regular files (>= 1 MiB) in `-l`/`-w`/`-lwc` modes.
 io wc_scan_fd_lwc_mt (fd, p:WcPipe, st:WcState, cfg:WcCfg) -> i64
   ncpu = cpu_count
-  nw = if ncpu >= 8 then 6 elif ncpu > 2 then (ncpu - 1) else 1 end
-  if nw <= 1
+  if ncpu < 2
     return -1
   end
+  do_w = cfg.do_w
+  nw = if do_w == 0 then 1 elif ncpu >= 4 then 2 else 1 end
   p.do_l = cfg.do_l
+  p.do_w = do_w
   p.utf8_loc = cfg.utf8_loc
-  for s in 0..16
-    atomic_store_i64 p.states (s << 3) 0
+  meta = p.meta
+  ctrl = p.ctrl
+  for s in 0..4
+    atomic_store_i64 meta (s << 7) 0
   end
-  atomic_store_i64 p.claim_seq 0 0
-  atomic_store_i64 p.stop_flag 0 0
-  atomic_store_i64 p.total_chunks 0 0
+  atomic_store_i64 ctrl 0 0
+  atomic_store_i64 ctrl 128 0
+  atomic_store_i64 ctrl 256 0
 
-  tids = array i64 8
+  tids = array i64 4
   spawned = 0
   for w in 0..nw
     tid = thread_spawn _wc_pipe_worker p
@@ -219,24 +225,26 @@ io wc_scan_fd_lwc_mt (fd, p:WcPipe, st:WcState, cfg:WcCfg) -> i64
   read_err = 0
 
   while 1
-    slot = prod_seq & 15
+    slot = prod_seq & 3
     while prod_seq - drain_seq >= _WC_RING_N
-      dslot = drain_seq & 15
-      while (atomic_load_i64 p.states (dslot << 3)) != 3
+      dslot = drain_seq & 3
+      doff = dslot << 7
+      while (atomic_load_i64 meta doff) != 3
         0
       end
-      _wc_drain_slot p dslot st
+      _wc_drain_slot p dslot st do_w
       drain_seq += 1
     end
     while drain_seq < prod_seq
-      dslot = drain_seq & 15
-      if (atomic_load_i64 p.states (dslot << 3)) != 3; break; end
-      _wc_drain_slot p dslot st
+      dslot = drain_seq & 3
+      if (atomic_load_i64 meta (dslot << 7)) != 3; break; end
+      _wc_drain_slot p dslot st do_w
       drain_seq += 1
     end
 
-    bp = ptr_read_i64 p.bufs (slot << 3)
-    got = io_read_chunk fd bp _WC_CHUNK_SZ
+    soff = slot << 7
+    bp = ptr_read_i64 meta (soff + 8)
+    got = io_read fd bp _WC_CHUNK_SZ
     if got < 0
       read_err = 1
       break
@@ -245,19 +253,20 @@ io wc_scan_fd_lwc_mt (fd, p:WcPipe, st:WcState, cfg:WcCfg) -> i64
       break
     end
     st.bytes += got
-    ptr_write_i64 p.lens (slot << 3) got
-    atomic_store_i64 p.states (slot << 3) 1
+    ptr_write_i64 meta (soff + 16) got
+    atomic_store_i64 meta soff 1
     prod_seq += 1
   end
 
-  atomic_store_i64 p.total_chunks 0 prod_seq
-  atomic_store_i64 p.stop_flag 0 1
+  atomic_store_i64 ctrl 256 prod_seq
+  atomic_store_i64 ctrl 128 1
   while drain_seq < prod_seq
-    dslot = drain_seq & 15
-    while (atomic_load_i64 p.states (dslot << 3)) != 3
+    dslot = drain_seq & 3
+    doff = dslot << 7
+    while (atomic_load_i64 meta doff) != 3
       0
     end
-    _wc_drain_slot p dslot st
+    _wc_drain_slot p dslot st do_w
     drain_seq += 1
   end
   for w in 0..spawned
@@ -271,7 +280,7 @@ io wc_scan_fd_lwc_mt (fd, p:WcPipe, st:WcState, cfg:WcCfg) -> i64
 end
 
 # Streams file via `fd_open` + reused buffer + `io_close` for O(1) Peak RSS!
-io wc_scan_path (fpth, flen, chunk, pipe_ref, st:WcState, cfg:WcCfg) -> i64
+io wc_scan_path (fpth, flen, chunk_ref, pipe_ref, st:WcState, cfg:WcCfg) -> i64
   fd = fd_open fpth flen 0
   if fd < 0
     return 0
@@ -286,9 +295,9 @@ io wc_scan_path (fpth, flen, chunk, pipe_ref, st:WcState, cfg:WcCfg) -> i64
       return 1
     end
   end
-  if cfg.mode == 2
+  if cfg.mode == 1 || cfg.mode == 2
     pst = path_stat fpth flen
-    if pst >= 2097152
+    if pst >= 1048576
       pp = ptr_read_i64 pipe_ref 0
       if pp == 0
         pp = io_call _wc_pipe_new
@@ -301,15 +310,21 @@ io wc_scan_path (fpth, flen, chunk, pipe_ref, st:WcState, cfg:WcCfg) -> i64
       end
     end
   end
+  chunk_sz = if cfg.mode == 1 then 524288 else 262144 end
+  chunk = ptr_read_i64 chunk_ref 0
+  if chunk == 0
+    chunk = buf_alloc chunk_sz
+    ptr_write_i64 chunk_ref 0 chunk
+  end
   wc_state_init st
-  got = io_read_chunk fd chunk 262144
+  got = io_read fd chunk chunk_sz
   if got < 0
     io_close fd
     return 0
   end
   while got > 0
     wc_dispatch_chunk chunk got st cfg
-    got = io_read_chunk fd chunk 262144
+    got = io_read fd chunk chunk_sz
     if got < 0
       io_close fd
       return 0
@@ -348,7 +363,7 @@ io wc_cli_main ()
   n = arg_count
   cfg = alloc WcCfg
   cfg.do_l = 0; cfg.do_w = 0; cfg.do_c = 0; cfg.do_m = 0; cfg.do_L = 0
-  cfg.utf8_loc = io_call wc_detect_utf8_locale
+  cfg.utf8_loc = 0
   any_flag = 0; end_opts = 0; parse_ok = 1
   files = array i64 (n + 1)
   fcount = 0
@@ -393,6 +408,9 @@ io wc_cli_main ()
     if any_flag == 0
       cfg.do_l = 1; cfg.do_w = 1; cfg.do_c = 1
     end
+    if cfg.do_w != 0 || cfg.do_m != 0 || cfg.do_L != 0
+      cfg.utf8_loc = io_call wc_detect_utf8_locale
+    end
     mode = 0
     if cfg.do_m != 0 && cfg.utf8_loc != 0
       mode = 4
@@ -407,15 +425,17 @@ io wc_cli_main ()
     end
     cfg.mode = mode
 
-    chunk = array u8 262144
-    pipe_ref = buf_alloc 8
-    ptr_write_i64 pipe_ref 0 0
+    chunk_ref = buf_alloc 16
+    ptr_write_i64 chunk_ref 0 0
+    ptr_write_i64 chunk_ref 8 0
+    pipe_ref = chunk_ref + 8
     st = alloc WcState; tot = alloc WcState
     wc_state_init tot
     had_err = 0
 
     if fcount == 0
-      wc_scan_fd 0 chunk st cfg
+      chunk0 = buf_alloc 262144
+      wc_scan_fd 0 chunk0 st cfg
       if st.had_eilseq != 0
         wc_err_eilseq 0 0
       end
@@ -424,7 +444,7 @@ io wc_cli_main ()
       for k 0 fcount
         idx = files[k]
         fpth = arg_ptr idx; flen = arg_len idx
-        ok = wc_scan_path fpth flen chunk pipe_ref st cfg
+        ok = wc_scan_path fpth flen chunk_ref pipe_ref st cfg
         if ok == 0
           wc_err_path fpth flen; had_err = 1; SET_ERROR
         else

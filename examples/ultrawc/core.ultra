@@ -86,7 +86,8 @@ end
 
 # Scan one buffer `buf[0..len]` independently (starting with `in_word = 0`), returning:
 # `(lines, words, first_nonws, last_nonws)` via `out_res` (4 i64 slots).
-io wc_scan_lwc_indep (buf, len, do_l, utf8_loc, out_res) -> i64
+# Uses NEON/SSE2 64B/iter `mem_count_u8` + 32B/iter NEON `TBL` `mem_count_runs`!
+io wc_scan_lwc_indep (buf, len, do_l, do_w, utf8_loc, out_res) -> i64
   if len <= 0
     ptr_write_i64 out_res 0 0
     ptr_write_i64 out_res 8 0
@@ -95,85 +96,32 @@ io wc_scan_lwc_indep (buf, len, do_l, utf8_loc, out_res) -> i64
     return 0
   end
   lines = if do_l != 0 then (mem_count_u8 buf len 10) else 0 end
+  if do_w == 0
+    ptr_write_i64 out_res 0 lines
+    ptr_write_i64 out_res 8 0
+    ptr_write_i64 out_res 16 0
+    ptr_write_i64 out_res 24 0
+    return 1
+  end
   b0 = ptr_read_u8 buf 0
   first_nw = if (b0 == 32) || (b0 >= 9 && b0 <= 13) || (utf8_loc != 0 && b0 == 160) then 0 else 1 end
-  words = 0
-  in_word = 0
-  off = 0
-  lim8 = len & (-8)
-  while off < lim8
-    blk_end = off + 1920
-    if blk_end > lim8; blk_end = lim8; end
-    res = _wc_swar_words_blk (buf + off) (buf + blk_end) in_word
-    if utf8_loc != 0 && ((res & 2) != 0)
-      r = mem_count_runs (buf + off) (blk_end - off) WORD_LUT_UTF8 in_word
-      words += r >> 1
-      in_word = r & 1
-    else
-      words += res >> 2
-      in_word = res & 1
-    end
-    off = blk_end
-  end
-  while off < len
-    b = ptr_read_u8 buf off
-    is_ws = (b == 32) || (b >= 9 && b <= 13) || (utf8_loc != 0 && b == 160)
-    if is_ws != 0
-      in_word = 0
-    elif in_word == 0
-      words += 1
-      in_word = 1
-    end
-    off += 1
-  end
+  r = if utf8_loc != 0 then (mem_count_runs buf len WORD_LUT_UTF8 0) else (mem_count_runs buf len WORD_LUT_C 0) end
   ptr_write_i64 out_res 0 lines
-  ptr_write_i64 out_res 8 words
+  ptr_write_i64 out_res 8 (r >> 1)
   ptr_write_i64 out_res 16 first_nw
-  ptr_write_i64 out_res 24 in_word
+  ptr_write_i64 out_res 24 (r & 1)
   return 1
 end
 
-# Borrow-free 8-byte SWAR + NEON `mem_count_u8` fast-path for `-w`/`-lw`/`-wc`/`-lwc`.
+# NEON `mem_count_u8` + `mem_count_runs` fast-path for `-w`/`-lw`/`-wc`/`-lwc`.
 io wc_scan_lwc_chunk (buf, len, st:WcState, do_l, utf8_loc) -> i64
   st.bytes += len
   if do_l != 0
     st.lines += mem_count_u8 buf len 10
   end
-  words = st.words
-  in_word = st.in_word
-  off = 0
-  lim8 = len & (-8)
-
-  while off < lim8
-    blk_end = off + 1920
-    if blk_end > lim8; blk_end = lim8; end
-    res = _wc_swar_words_blk (buf + off) (buf + blk_end) in_word
-    if utf8_loc != 0 && ((res & 2) != 0)
-      # Non-ASCII byte present in this 1,920B block: exact UTF-8 single-byte `isspace` (includes 0xA0)
-      r = mem_count_runs (buf + off) (blk_end - off) WORD_LUT_UTF8 in_word
-      words += r >> 1
-      in_word = r & 1
-    else
-      words += res >> 2
-      in_word = res & 1
-    end
-    off = blk_end
-  end
-
-  # Exact scalar tail (< 8 bytes)
-  while off < len
-    b = ptr_read_u8 buf off
-    is_ws = (b == 32) || (b >= 9 && b <= 13) || (utf8_loc != 0 && b == 160)
-    if is_ws != 0
-      in_word = 0
-    elif in_word == 0
-      words += 1
-      in_word = 1
-    end
-    off += 1
-  end
-  st.words = words
-  st.in_word = in_word
+  r = if utf8_loc != 0 then (mem_count_runs buf len WORD_LUT_UTF8 st.in_word) else (mem_count_runs buf len WORD_LUT_C st.in_word) end
+  st.words += r >> 1
+  st.in_word = r & 1
   len
 
 # SIMD `mem_find_u8` newline-hop scanner for `-L` (also counts lines in the same pass!).

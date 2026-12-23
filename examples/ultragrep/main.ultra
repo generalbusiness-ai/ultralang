@@ -273,85 +273,225 @@ io ug_scan_file (cfg:GrepCfg, fp, fl, show_fn) -> i64
   ug_scan_bytes_maybe_z cfg fb fp fl show_fn
 
 const _UG_CHUNK_CAP = 262144
-const _UG_PIPE_N = 16
-const _UG_PIPE_CHUNK = 131072
+const _UG_PIPE_N = 4
+const _UG_PIPE_CHUNK = 262144
+const _UG_PIPE_HEADROOM = 4096
 
-# Shared pipelined ring state for multi-threaded `-c` scanning of large single regular files (>= 2 MiB).
-struct UgFilePipe (base_cfg, bufs, lens, states, counts, claim_seq, stop_flag, total_chunks)
+# 128B-padded slot metadata for multi-threaded scanning of large single regular files (>= 1 MiB).
+# Per slot `s` at `meta + (s << 7)`:
+#   +0: state (0=empty, 1=ready, 2=claimed, 3=done)
+#   +8: buf_ptr
+#  +16: buf_len
+#  +24: match_count
+#  +32: out_bytes (optional Bytes handle when `emit_lines != 0`, drained in strict chunk order)
+struct UgFilePipe (base_cfg, meta, ctrl, emit_lines, fn_p, fn_l, show_fn)
+
+# Lightweight worker-private GrepCfg clone for pipe workers: zero unused `scan_chunk`!
+io _ug_clone_cfg_pipe_worker (src:GrepCfg, emit_lines) -> GrepCfg
+  dst:GrepCfg = alloc GrepCfg
+  dst.is_ere = src.is_ere
+  dst.is_fixed = src.is_fixed
+  dst.mode_explicit = src.mode_explicit
+  dst.icase = src.icase
+  dst.invert = src.invert
+  dst.word = src.word
+  dst.line_x = src.line_x
+  dst.count_only = if emit_lines != 0 then 0 else 1 end
+  dst.line_num = 0
+  dst.byte_off = 0
+  dst.files_with = 0
+  dst.files_without = 0
+  dst.quiet = 0
+  dst.only_match = src.only_match
+  dst.show_fn = src.show_fn
+  dst.null_sep = src.null_sep
+  dst.null_data = 0
+  dst.decompress = 0
+  dst.bin_mode = src.bin_mode
+  dst.bin_hit_only = 0
+  dst.no_msgs = 1
+  dst.has_max = 0
+  dst.max_count = 0
+  dst.before_ctx = 0
+  dst.after_ctx = 0
+  dst.color_mode = src.color_mode
+  dst.color_start = src.color_start
+  dst.color_end = src.color_end
+  dst.line_buf = 0
+  dst.num_pats = src.num_pats
+  dst.has_empty_pat = src.has_empty_pat
+  dst.pat_p = src.pat_p
+  dst.pat_l = src.pat_l
+  dst.pat_kind = src.pat_kind
+  dst.pat_bol = src.pat_bol
+  dst.fast_mode = src.fast_mode
+  dst.fast_p = src.fast_p
+  dst.fast_l = src.fast_l
+  dst.fast_pre_re = src.fast_pre_re
+  dst.ci_anchor_idx = src.ci_anchor_idx
+  dst.ci_anchor_lo = src.ci_anchor_lo
+  dst.ci_anchor_hi = src.ci_anchor_hi
+  dst.cs_check_idx = src.cs_check_idx
+  dst.cs_check_byte = src.cs_check_byte
+  dst.ml_aidx = src.ml_aidx
+  dst.ml_alo = src.ml_alo
+  dst.ml_ahi = src.ml_ahi
+  dst.ml_cidx = src.ml_cidx
+  dst.ml_cbyte = src.ml_cbyte
+  dst.stream_mode = 1
+  dst.stream_lno_base = 1
+  dst.stream_boff_base = 0
+  dst.stream_max_rem = 0
+  dst.out = 0
+  dst.err_out = 0
+  dst.scan_chunk = 0
+  dst.scan_splitter = 0
+  dst.mt_worker = 1
+  dst.swar_pair_hint = src.swar_pair_hint
+  pk_v:vec = src.pat_kind
+  pp_v:vec = src.pat_p
+  pl_v:vec = src.pat_l
+  np = src.num_pats
+  need_re = 0
+  for i 0 np
+    if pk_v[i] == 2; need_re = 1; break; end
+  end
+  if need_re != 0
+    w_re = vec_new np
+    for i 0 np
+      if pk_v[i] == 2
+        flags = (if src.is_ere != 0 then 1 else 0 end) | (if src.icase != 0 then 2 else 0 end)
+        vec_push w_re (re_compile pp_v[i] pl_v[i] flags)
+      else
+        vec_push w_re 0
+      end
+    end
+    dst.pat_re = w_re
+  else
+    dst.pat_re = src.pat_re
+  end
+  return dst
+end
 
 io _ug_file_pipe_worker (pipe_ptr) -> i64
   p:UgFilePipe = pipe_ptr
-  wcfg:GrepCfg = ug_clone_cfg_worker p.base_cfg
-  wcfg.stream_mode = 1
-  wcfg.stream_lno_base = 1
-  wcfg.stream_boff_base = 0
-  wcfg.stream_max_rem = 0
-  bufs = p.bufs
-  lens = p.lens
-  states = p.states
-  counts = p.counts
-  claim_p = p.claim_seq
-  stop_p = p.stop_flag
-  tot_p = p.total_chunks
+  emit_lines = p.emit_lines
+  wcfg:GrepCfg = _ug_clone_cfg_pipe_worker p.base_cfg emit_lines
+  meta = p.meta
+  ctrl = p.ctrl
+  fn_p = p.fn_p
+  fn_l = p.fn_l
+  show_fn = p.show_fn
   while 1
-    seq = atomic_load_i64 claim_p 0
-    if (atomic_load_i64 stop_p 0) != 0 && seq >= (atomic_load_i64 tot_p 0)
+    seq = atomic_load_i64 ctrl 0
+    if (atomic_load_i64 ctrl 128) != 0 && seq >= (atomic_load_i64 ctrl 256)
       break
     end
-    slot = seq & 15
-    if (atomic_load_i64 states (slot << 3)) == 1
-      if (atomic_cas_i64 claim_p 0 seq (seq + 1)) == seq
-        atomic_store_i64 states (slot << 3) 2
-        bp = ptr_read_i64 bufs (slot << 3)
-        bl = ptr_read_i64 lens (slot << 3)
-        mc = ug_dispatch_scan wcfg bp bl 0 0 0
-        ptr_write_i64 counts (slot << 3) mc
-        atomic_store_i64 states (slot << 3) 3
+    slot = seq & 3
+    soff = slot << 7
+    if (atomic_load_i64 meta soff) == 1
+      if (atomic_cas_i64 ctrl 0 seq (seq + 1)) == seq
+        atomic_store_i64 meta soff 2
+        bp = ptr_read_i64 meta (soff + 8)
+        bl = ptr_read_i64 meta (soff + 16)
+        if emit_lines != 0
+          ob = ptr_read_i64 meta (soff + 32)
+          bytes_clear ob
+          wcfg.out = ob
+          mc = ug_dispatch_scan wcfg bp bl fn_p fn_l show_fn
+          ptr_write_i64 meta (soff + 24) mc
+        else
+          mc = ug_dispatch_scan wcfg bp bl 0 0 0
+          ptr_write_i64 meta (soff + 24) mc
+        end
+        atomic_store_i64 meta soff 3
       end
     end
   end
   return 0
 end
 
-# Pipelined multi-threaded scan for large regular files (>= 2 MiB) in `-c` (count-only) mode.
-# Reader splits on last '\n' per 128 KiB read and carries partial tail into the next ring slot
-# so every slot contains complete lines with zero extra copying and ~3.8 MiB flat RSS!
-io ug_scan_fd_count_mt (cfg:GrepCfg, fd, fn_p, fn_l, show_fn) -> i64
+io _ug_pipe_drain_one (meta, dslot, emit_lines, cfg:GrepCfg) -> i64
+  doff = dslot << 7
+  mc = ptr_read_i64 meta (doff + 24)
+  if emit_lines != 0
+    ob = ptr_read_i64 meta (doff + 32)
+    ol = bytes_len ob
+    if ol > 0
+      if ol >= 4096
+        if (bytes_len cfg.out) > 0
+          io_write_all 1 (bytes_ptr cfg.out) (bytes_len cfg.out)
+          bytes_clear cfg.out
+        end
+        io_write_all 1 (bytes_ptr ob) ol
+      else
+        bytes_push cfg.out (bytes_ptr ob) ol
+        ug_flush_if_full cfg
+      end
+    end
+  end
+  atomic_store_i64 meta doff 0
+  return mc
+end
+
+# 128B-padded pipelined multi-threaded scan for large regular files (>= 1 MiB) in `-c` AND
+# deterministic chunk-ordered `-F`/`-E` line-output modes!
+# Reader splits on last '\n' per 256 KiB direct `io_read` and copies partial tail directly into the next
+# slot's headroom (zero extra `carry` double-copy in common case, flat ~3.5 MiB RSS)!
+io ug_scan_fd_mt (cfg:GrepCfg, fd, fn_p, fn_l, show_fn, emit_lines) -> i64
   ncpu = cpu_count
-  nw = if ncpu >= 8 then 6 elif ncpu > 2 then (ncpu - 1) else 1 end
-  if nw <= 1; return -1; end
+  if ncpu < 2; return -1; end
+  # 1 worker saturates NEON literal `-F` (>40 GB/s); 3 workers saturate 32B-SWAR `-E` (>30 GB/s).
+  nw = if cfg.fast_mode == 1 then 1 elif ncpu >= 6 then 3 elif ncpu >= 4 then 2 else 1 end
 
   p:UgFilePipe = alloc UgFilePipe
   p.base_cfg = cfg
-  p.bufs = buf_alloc 128
-  p.lens = buf_alloc 128
-  p.states = buf_alloc 128
-  p.counts = buf_alloc 128
-  p.claim_seq = buf_alloc 8
-  p.stop_flag = buf_alloc 8
-  p.total_chunks = buf_alloc 8
-  # Allocate 16 slots of 128 KiB + 4 KiB carry headroom (2.06 MiB total)
-  for s in 0..16
-    ptr_write_i64 p.bufs (s << 3) (buf_alloc (_UG_PIPE_CHUNK + 4096))
-    atomic_store_i64 p.states (s << 3) 0
+  p.emit_lines = emit_lines
+  p.fn_p = fn_p
+  p.fn_l = fn_l
+  p.show_fn = show_fn
+  meta = buf_alloc (_UG_PIPE_N * 128)
+  ctrl = buf_alloc 384
+  p.meta = meta
+  p.ctrl = ctrl
+  for s in 0..4
+    soff = s << 7
+    ptr_write_i64 meta (soff + 8) (buf_alloc (_UG_PIPE_CHUNK + _UG_PIPE_HEADROOM))
+    ptr_write_i64 meta (soff + 32) (if emit_lines != 0 then (bytes_new 4096) else 0 end)
+    atomic_store_i64 meta soff 0
   end
-  atomic_store_i64 p.claim_seq 0 0
-  atomic_store_i64 p.stop_flag 0 0
-  atomic_store_i64 p.total_chunks 0 0
+  atomic_store_i64 ctrl 0 0
+  atomic_store_i64 ctrl 128 0
+  atomic_store_i64 ctrl 256 0
 
   # Read first chunk to check EOF & binary status before spawning threads
-  bp0 = ptr_read_i64 p.bufs 0
-  n0 = io_read_chunk fd bp0 _UG_PIPE_CHUNK
+  bp0 = ptr_read_i64 meta 8
+  n0 = io_read fd bp0 _UG_PIPE_CHUNK
   if n0 < 0; return -2; end
   if n0 == 0; return ug_finish_file cfg 0 fn_p fn_l show_fn; end
-  if cfg.bin_mode == 2
+  if cfg.bin_mode != 1
     chk = if n0 > 32768 then 32768 else n0 end
     if (mem_find_u8 bp0 chk 0) >= 0
-      return 0
+      if cfg.bin_mode == 2; return 0; end
+      if emit_lines != 0
+        # Binary file in default mode: scan sequentially with `bin_hit_only = 1` (early exit on first match!)
+        cfg.bin_hit_only = 1
+        cfg.stream_mode = 1
+        hit = ug_dispatch_scan cfg bp0 n0 fn_p fn_l show_fn
+        while hit == 0
+          got_b = io_read fd bp0 _UG_PIPE_CHUNK
+          if got_b <= 0; break; end
+          hit = ug_dispatch_scan cfg bp0 got_b fn_p fn_l show_fn
+        end
+        cfg.stream_mode = 0
+        rc_b = ug_finish_file cfg hit fn_p fn_l show_fn
+        cfg.bin_hit_only = 0
+        return rc_b
+      end
     end
   end
 
-  tids = array i64 8
+  tids = array i64 4
   spawned = 0
   for w in 0..nw
     tid = thread_spawn _ug_file_pipe_worker p
@@ -365,118 +505,149 @@ io ug_scan_fd_count_mt (cfg:GrepCfg, fd, fn_p, fn_l, show_fn) -> i64
   total_count = 0
   prod_seq = 0
   drain_seq = 0
-  carry = bytes_new 4096
+  carry = 0
+  tail_src = 0
+  tail_len = 0
   read_err = 0
   have_first = 1
   first_n = n0
 
   while 1
-    slot = prod_seq & 15
-    while prod_seq - drain_seq >= 16
-      dslot = drain_seq & 15
-      while (atomic_load_i64 p.states (dslot << 3)) != 3
+    slot = prod_seq & 3
+    while prod_seq - drain_seq >= _UG_PIPE_N
+      dslot = drain_seq & 3
+      doff = dslot << 7
+      while (atomic_load_i64 meta doff) != 3
         0
       end
-      total_count += ptr_read_i64 p.counts (dslot << 3)
-      atomic_store_i64 p.states (dslot << 3) 0
+      total_count += _ug_pipe_drain_one meta dslot emit_lines cfg
       drain_seq += 1
     end
     while drain_seq < prod_seq
-      dslot = drain_seq & 15
-      if (atomic_load_i64 p.states (dslot << 3)) != 3; break; end
-      total_count += ptr_read_i64 p.counts (dslot << 3)
-      atomic_store_i64 p.states (dslot << 3) 0
+      dslot = drain_seq & 3
+      doff = dslot << 7
+      if (atomic_load_i64 meta doff) != 3; break; end
+      total_count += _ug_pipe_drain_one meta dslot emit_lines cfg
       drain_seq += 1
     end
 
-    bp = ptr_read_i64 p.bufs (slot << 3)
-    clen = bytes_len carry
+    soff = slot << 7
+    bp = ptr_read_i64 meta (soff + 8)
     got = 0
     if have_first != 0
       have_first = 0
       got = first_n
-    else
-      if clen > 0 && clen <= 4096
-        mem_copy bp (bytes_ptr carry) clen
-        bytes_clear carry
-        r = io_read_chunk fd (bp + clen) _UG_PIPE_CHUNK
-        if r < 0; read_err = 1; break; end
-        got = clen + r
-        if r == 0
-          # EOF: emit remaining carry line as final chunk!
-          ptr_write_i64 p.lens (slot << 3) got
-          atomic_store_i64 p.states (slot << 3) 1
-          prod_seq += 1
-          break
+    elif carry != 0 && (bytes_len carry) > 0
+      # Drain all earlier slots first when `emit_lines != 0` so inline carry output stays in strict file order!
+      if emit_lines != 0
+        while drain_seq < prod_seq
+          dslot = drain_seq & 3
+          doff = dslot << 7
+          while (atomic_load_i64 meta doff) != 3; 0; end
+          total_count += _ug_pipe_drain_one meta dslot emit_lines cfg
+          drain_seq += 1
         end
-      elif clen > 4096
-        # Very long line (> 4 KiB): keep reading into `carry` until '\n' or EOF, then scan inline
-        r = io_read_chunk fd bp _UG_PIPE_CHUNK
-        if r < 0; read_err = 1; break; end
-        if r == 0
-          total_count += ug_dispatch_scan cfg (bytes_ptr carry) clen 0 0 0
-          bytes_clear carry
-          break
-        end
-        nl = mem_find_u8 bp r '\n'
-        if nl < 0
-          bytes_push carry bp r
-          continue
-        else
-          bytes_push carry bp (nl + 1)
-          cfg.stream_mode = 1
-          total_count += ug_dispatch_scan cfg (bytes_ptr carry) (bytes_len carry) 0 0 0
-          cfg.stream_mode = 0
-          bytes_clear carry
-          rem = r - (nl + 1)
-          if rem <= 0; continue; end
-          mem_copy bp (bp + nl + 1) rem
-          got = rem
-        end
-      else
-        got = io_read_chunk fd bp _UG_PIPE_CHUNK
-        if got < 0; read_err = 1; break; end
-        if got == 0; break; end
       end
+      clen = bytes_len carry
+      r = io_read fd bp _UG_PIPE_CHUNK
+      if r < 0; read_err = 1; break; end
+      if r == 0
+        cfg.stream_mode = 1
+        total_count += ug_dispatch_scan cfg (bytes_ptr carry) clen fn_p fn_l show_fn
+        cfg.stream_mode = 0
+        bytes_clear carry
+        break
+      end
+      nl = mem_find_u8 bp r '\n'
+      if nl < 0
+        bytes_push carry bp r
+        continue
+      else
+        bytes_push carry bp (nl + 1)
+        cfg.stream_mode = 1
+        total_count += ug_dispatch_scan cfg (bytes_ptr carry) (bytes_len carry) fn_p fn_l show_fn
+        cfg.stream_mode = 0
+        bytes_clear carry
+        rem = r - (nl + 1)
+        if rem <= 0; continue; end
+        mem_copy bp (bp + nl + 1) rem
+        got = rem
+      end
+    elif tail_len > 0
+      mem_copy bp tail_src tail_len
+      tlen_cur = tail_len
+      tail_len = 0
+      r = io_read fd (bp + tlen_cur) _UG_PIPE_CHUNK
+      if r < 0; read_err = 1; break; end
+      got = tlen_cur + r
+      if r == 0
+        ptr_write_i64 meta (soff + 16) got
+        atomic_store_i64 meta soff 1
+        prod_seq += 1
+        break
+      end
+    else
+      got = io_read fd bp _UG_PIPE_CHUNK
+      if got < 0; read_err = 1; break; end
+      if got == 0; break; end
     end
 
-    # Split `bp[0..got]` at last '\n'; move partial trailing line into `carry`
+    # Split `bp[0..got]` at last '\n'; pass short trailing partial line directly to next slot (zero `carry` alloc!)
     last_nl = io_rfind_u8 bp got '\n'
     if last_nl < 0
+      if carry == 0; carry = bytes_new 8192; end
       bytes_push carry bp got
       continue
     end
     send_len = last_nl + 1
     rem_tail = got - send_len
     if rem_tail > 0
-      bytes_push carry (bp + send_len) rem_tail
+      if rem_tail <= _UG_PIPE_HEADROOM
+        tail_src = bp + send_len
+        tail_len = rem_tail
+      else
+        if carry == 0; carry = bytes_new 8192; end
+        bytes_push carry (bp + send_len) rem_tail
+      end
     end
-    ptr_write_i64 p.lens (slot << 3) send_len
-    atomic_store_i64 p.states (slot << 3) 1
+    ptr_write_i64 meta (soff + 16) send_len
+    atomic_store_i64 meta soff 1
     prod_seq += 1
   end
 
-  if read_err == 0 && (bytes_len carry) > 0
-    cfg.stream_mode = 1
-    total_count += ug_dispatch_scan cfg (bytes_ptr carry) (bytes_len carry) 0 0 0
-    cfg.stream_mode = 0
-  end
-
-  atomic_store_i64 p.total_chunks 0 prod_seq
-  atomic_store_i64 p.stop_flag 0 1
+  atomic_store_i64 ctrl 256 prod_seq
+  atomic_store_i64 ctrl 128 1
   while drain_seq < prod_seq
-    dslot = drain_seq & 15
-    while (atomic_load_i64 p.states (dslot << 3)) != 3
+    dslot = drain_seq & 3
+    doff = dslot << 7
+    while (atomic_load_i64 meta doff) != 3
       0
     end
-    total_count += ptr_read_i64 p.counts (dslot << 3)
-    atomic_store_i64 p.states (dslot << 3) 0
+    total_count += _ug_pipe_drain_one meta dslot emit_lines cfg
     drain_seq += 1
   end
   for w in 0..spawned
     thread_join tids[w]
   end
+  if read_err == 0 && tail_len > 0
+    cfg.stream_mode = 1
+    total_count += ug_dispatch_scan cfg tail_src tail_len fn_p fn_l show_fn
+    cfg.stream_mode = 0
+  end
+  if read_err == 0 && carry != 0 && (bytes_len carry) > 0
+    cfg.stream_mode = 1
+    total_count += ug_dispatch_scan cfg (bytes_ptr carry) (bytes_len carry) fn_p fn_l show_fn
+    cfg.stream_mode = 0
+  end
   if read_err != 0; return -2; end
+  if emit_lines != 0
+    ug_flush_if_full cfg
+    if total_count > 0
+      cfg.matched_any = 1
+      return 1
+    end
+    return 0
+  end
   return ug_finish_file cfg total_count fn_p fn_l show_fn
 end
 
@@ -484,28 +655,35 @@ end
 # Holds flat O(1) Peak RSS even across thousands of files or multi-GB streams while preserving exact
 # `-n`, `-b`, `-m`, `-c`, `-l`, `-L`, `-q`, `-z`, and binary detection!
 io ug_scan_fd (cfg:GrepCfg, fd, fn_p, fn_l, show_fn, is_file) -> i64
-  # Pipelined MT count-only fast path for single large regular files (>= 2 MiB)!
-  if is_file != 0 && cfg.mt_worker == 0 && cfg.count_only != 0 && cfg.null_data == 0 && cfg.has_max == 0 && cfg.files_with == 0 && cfg.files_without == 0 && cfg.quiet == 0
-    fst = path_stat fn_p fn_l
-    if fst >= 2097152
-      mt_rc = ug_scan_fd_count_mt cfg fd fn_p fn_l show_fn
-      if mt_rc >= 0
-        return mt_rc
-      elif mt_rc == -2
-        if cfg.no_msgs == 0; ug_err_file cfg fn_p fn_l "Read error" 10; end
-        cfg.had_err = 1
-        RECORD_ERR
-        return 0
+  # Pipelined MT fast path for single large regular files (>= 1 MiB):
+  # 1) `-c` (count-only), OR
+  # 2) deterministic chunk-ordered `-F`/`-E` line output (when no `-n`, `-b`, `-m`, `-A`/`-B`/`-C`, `-z`, `-l`/`-L`/`-q`).
+  if is_file != 0 && cfg.mt_worker == 0 && cfg.null_data == 0 && cfg.has_max == 0 && cfg.files_with == 0 && cfg.files_without == 0 && cfg.quiet == 0
+    can_mt_count = cfg.count_only != 0
+    can_mt_lines = (cfg.count_only == 0) && (cfg.line_num == 0) && (cfg.byte_off == 0) && (cfg.before_ctx == 0) && (cfg.after_ctx == 0) && (cfg.line_buf == 0)
+    if can_mt_count || can_mt_lines
+      fst = path_stat fn_p fn_l
+      if fst >= 1048576
+        mt_rc = ug_scan_fd_mt cfg fd fn_p fn_l show_fn (if can_mt_count then 0 else 1 end)
+        if mt_rc >= 0
+          return mt_rc
+        elif mt_rc == -2
+          if cfg.no_msgs == 0; ug_err_file cfg fn_p fn_l "Read error" 10; end
+          cfg.had_err = 1
+          RECORD_ERR
+          return 0
+        end
       end
     end
   end
 
+  chunk_cap = if cfg.mt_worker != 0 then 65536 else _UG_CHUNK_CAP end
   chunk = cfg.scan_chunk
   if chunk == 0
-    chunk = buf_alloc _UG_CHUNK_CAP
+    chunk = buf_alloc chunk_cap
     cfg.scan_chunk = chunk
   end
-  n0 = if is_file != 0 && cfg.mt_worker != 0 then (io_read fd chunk _UG_CHUNK_CAP) else (io_read_chunk fd chunk _UG_CHUNK_CAP) end
+  n0 = if is_file != 0 && cfg.mt_worker != 0 then (io_read fd chunk chunk_cap) else (io_read_chunk fd chunk chunk_cap) end
   if n0 < 0
     if cfg.no_msgs == 0
       if is_file != 0
@@ -542,9 +720,9 @@ io ug_scan_fd (cfg:GrepCfg, fd, fn_p, fn_l, show_fn, is_file) -> i64
     cfg.bin_hit_only = 1
   end
 
-  # Whole-file fast bypass: `io_read_chunk` already reached EOF when `n0 < _UG_CHUNK_CAP`!
+  # Whole-file fast bypass: `io_read` / `io_read_chunk` already reached EOF when `n0 < chunk_cap`!
   # Avoids IoLineSplitter overhead and a second read syscall on 99% of source files.
-  if n0 < _UG_CHUNK_CAP
+  if n0 < chunk_cap
     cfg.stream_mode = 0
     rc = ug_dispatch_scan cfg chunk n0 fn_p fn_l show_fn
     cfg.bin_hit_only = 0
@@ -614,7 +792,7 @@ io ug_scan_fd (cfg:GrepCfg, fd, fn_p, fn_l, show_fn, is_file) -> i64
 
     io_line_splitter_advance sp
     if done == 0
-      cur_n = io_read_chunk fd chunk _UG_CHUNK_CAP
+      cur_n = io_read_chunk fd chunk chunk_cap
       if cur_n < 0
         cfg.stream_mode = 0
         cfg.bin_hit_only = 0
@@ -742,7 +920,7 @@ io ug_clone_cfg_worker (src:GrepCfg) -> GrepCfg
   dst.had_err = 0
   dst.out = bytes_new 4096
   dst.err_out = bytes_new 256
-  dst.scan_chunk = buf_alloc _UG_CHUNK_CAP
+  dst.scan_chunk = buf_alloc 65536
   dst.scan_splitter = 0
   dst.mt_worker = 1
   dst.swar_pair_hint = src.swar_pair_hint
@@ -792,20 +970,26 @@ io _ug_mt_worker (arg_ptr) -> i64
   werr:bytes = wcfg.err_out
 
   while 1
-    idx = atomic_fetch_add_i64 next_p 0 1
-    if idx >= nf; break; end
-    po = ptr_read_i64 offs (idx << 3)
-    pl = ptr_read_i64 lens (idx << 3)
-    o0 = bytes_len wout
-    e0 = bytes_len werr
-    ug_scan_file wcfg (paths_p + po) pl show_fn
-    o1 = bytes_len wout
-    e1 = bytes_len werr
-    ptr_write_i64 res_wid (idx << 3) wid
-    ptr_write_i64 res_off (idx << 3) o0
-    ptr_write_i64 res_len (idx << 3) (o1 - o0)
-    ptr_write_i64 err_off (idx << 3) e0
-    ptr_write_i64 err_len (idx << 3) (e1 - e0)
+    base_idx = atomic_fetch_add_i64 next_p 0 8
+    if base_idx >= nf; break; end
+    end_idx = base_idx + 8
+    if end_idx > nf; end_idx = nf; end
+    idx = base_idx
+    while idx < end_idx
+      po = ptr_read_i64 offs (idx << 3)
+      pl = ptr_read_i64 lens (idx << 3)
+      o0 = bytes_len wout
+      e0 = bytes_len werr
+      ug_scan_file wcfg (paths_p + po) pl show_fn
+      o1 = bytes_len wout
+      e1 = bytes_len werr
+      ptr_write_i64 res_wid (idx << 3) wid
+      ptr_write_i64 res_off (idx << 3) o0
+      ptr_write_i64 res_len (idx << 3) (o1 - o0)
+      ptr_write_i64 err_off (idx << 3) e0
+      ptr_write_i64 err_len (idx << 3) (e1 - e0)
+      idx += 1
+    end
   end
 
   ptr_write_i64 job.w_outs (wid << 3) (bytes_ptr wout)
@@ -918,7 +1102,7 @@ io ug_walk_dir (cfg:GrepCfg, dp, dl, show_fn) -> i64
       end
       return 0
     end
-    nw = if ncpu > 12 then 12 else ncpu end
+    nw = if ncpu > 8 then 8 else ncpu end
     if nw > nf; nw = nf; end
     # Copy path offsets/lens to flat i64 buffers on main heap for lock-free worker reads
     offs_buf = buf_alloc (nf * 8)
