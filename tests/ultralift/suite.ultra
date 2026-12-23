@@ -350,3 +350,95 @@ test e2e_symtab_fn_lookup_and_audit_format
   assert_eq rc 0
   assert_eq (str_eq captured "47\n") 1
 end
+
+test e2e_indirect_blr_and_atomics
+  # Exercises BLR indirect dispatch, CASAL (match + mismatch), LDADDAL, SWPAL, STLR, LDAR:
+  #   slot = 10
+  #   casal(10 -> 25): succeeds, slot=25, x2=10
+  #   casal(10 -> 99): fails,    slot=25, x2=25
+  #   ldaddal(+7):     slot=32,  x5=25
+  #   swpal(40):       slot=40,  x6=32
+  #   ldar -> 40; blr helper(x0=40) -> returns 40 + 13 = 53; exit(53)
+  code = bytes_new 160
+  arm64_sub_imm code 31 31 32         # 0
+  arm64_movz code 1 10 0              # 4
+  arm64_emit code 0xc89fffe1          # 8: stlr x1, [sp]
+  arm64_movz code 2 10 0              # 12
+  arm64_movz code 3 25 0              # 16
+  arm64_emit code 0xc8e2ffe3          # 20: casal x2, x3, [sp] -> slot=25, x2=10
+  arm64_movz code 3 99 0              # 24
+  arm64_emit code 0xc8e2ffe3          # 28: casal x2, x3, [sp] -> fails! slot=25, x2=25
+  arm64_movz code 4 7 0               # 32
+  arm64_emit code 0xf8e403e5          # 36: ldaddal x4, x5, [sp] -> slot=32, x5=25
+  arm64_movz code 4 40 0              # 40
+  arm64_emit code 0xf8e483e6          # 44: swpal x4, x6, [sp] -> slot=40, x6=32
+  arm64_emit code 0xc8dfffe0          # 48: ldar x0, [sp] -> x0=40
+  arm64_emit code 0x10000108          # 52: adr x8, +32 -> offset 84
+  arm64_blr code 8                    # 56: blr x8 -> x0=53
+  arm64_add_imm code 31 31 32         # 60
+  arm64_movz code 16 1 0              # 64
+  arm64_emit code 0xd4001001          # 68: svc #0x80
+  arm64_nop code                      # 72
+  arm64_nop code                      # 76
+  arm64_nop code                      # 80
+  # helper (84): add x0, x0, #13; ret
+  arm64_add_imm code 0 0 13           # 84
+  arm64_ret code                      # 88
+
+  sym_names = bytes_new 32
+  sym_off = vec_new 4
+  sym_len = vec_new 4
+  sym_code = vec_new 4
+  vec_push sym_off (bytes_len sym_names); bytes_push sym_names "entry"; vec_push sym_len 5; vec_push sym_code 0
+  vec_push sym_off (bytes_len sym_names); bytes_push sym_names "helper"; vec_push sym_len 6; vec_push sym_code 84
+
+  exe = bytes_new 4096
+  macho_build_arm64_exe_symtab code (bytes_new 8) sym_names sym_off sym_len sym_code exe
+  m:UlMachO = ul_macho_parse exe
+  assert_eq m.ok 1
+  res:UlLiftResult = ul_lift_macho m (ul_lift_options_default)
+  assert_eq res.ok 1
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr res.code) (bytes_len res.code)) 1
+  img:bytes = native_host_emit u (native_host_target)
+  assert (img != 0)
+  art:NativeSealedArtifact = native_artifact_seal img (native_process_parent)
+  assert (art.cap > 0)
+  out_st:NativePathLaunchOutcome = art.outcome
+  p:bytes = out_st.path
+  rc = proc_exec (bytes_ptr p) (bytes_len p) 0
+  native_artifact_dispose art
+  assert_eq rc 53
+end
+
+test e2e_neon_simd_128bit_pipeline
+  # Exercises 128-bit NEON SIMD byte-scan pipeline:
+  #   movi.16b v0, #0x0a  (16 newline bytes)
+  #   str q0, [sp, #-16]! ; ldr q1, [sp], #16
+  #   mov w2, #0x41 ('A') ; mov.b v1[3], w2 ; mov.b v1[7], w2 (2 non-newlines, 14 newlines)
+  #   cmeq.16b v2, v1, v0 (14 lanes = 0xff, 2 lanes = 0x00)
+  #   movi.16b v3, #1
+  #   and.16b v2, v2, v3  (14 lanes = 1, 2 lanes = 0)
+  #   addp.16b v2, v2, v2 (8 pairwise sums in low 64 bits summing to 14)
+  #   addv.8b b2, v2      (b2 = 14)
+  #   umov.b w0, v2[0]    (x0 = 14)
+  #   exit(14)
+  code = bytes_new 128
+  arm64_emit code 0x4f00e540          # movi.16b v0, #0x0a (abc=0, defgh=10=0x0a -> 0x4f00e540)
+  arm64_emit code 0x3c9f0fe0          # str q0, [sp, #-16]! (imm9=-16=0x1f0 -> 0x3c9f0fe0)
+  arm64_emit code 0x3cc107e1          # ldr q1, [sp], #16   (imm9=+16=0x010 -> 0x3cc107e1)
+  arm64_movz code 2 0x41 0            # mov w2, #'A'
+  arm64_emit code 0x4e071c41          # mov.b v1[3], w2 (imm5=(3<<1)|1=7 -> 0x4e071c41)
+  arm64_emit code 0x4e0f1c41          # mov.b v1[7], w2 (imm5=(7<<1)|1=15 -> 0x4e0f1c41)
+  arm64_emit code 0x6e208c22          # cmeq.16b v2, v1, v0
+  arm64_emit code 0x4f00e423          # movi.16b v3, #1
+  arm64_emit code 0x4e231c42          # and.16b v2, v2, v3
+  arm64_emit code 0x4e22bc42          # addp.16b v2, v2, v2
+  arm64_emit code 0x0e31b842          # addv.8b b2, v2
+  arm64_emit code 0x0e013c40          # umov.b w0, v2[0]
+  arm64_movz code 16 1 0
+  arm64_emit code 0xd4001001          # svc #0x80
+
+  rc = _e2e_lift_compile_run code (bytes_new 8)
+  assert_eq rc 14
+end

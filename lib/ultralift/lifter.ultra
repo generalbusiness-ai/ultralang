@@ -5,6 +5,8 @@
 
 use ./macho
 use ./arm64_decode
+use ./simd_rt
+use ./shims_rt
 
 struct UlLiftOptions
   fn_name: i64        # bytes (empty = lift entry point from LC_MAIN / LC_UNIXTHREAD)
@@ -31,6 +33,7 @@ struct UlFnUnit
   uses_sp: i64
   uses_flags: i64
   has_loop: i64
+  has_local_br: i64
 end
 
 struct UlLifter
@@ -40,9 +43,14 @@ struct UlLifter
   fn_queue: i64       # vec<i64> vmaddrs to discover/lift
   fn_seen: i64        # map<hex_addr -> 1>
   fn_units: i64       # vec<UlFnUnit>
+  lit_vas: i64        # vec<i64> PC-relative literal pool VAs in __text
+  lit_szs: i64        # vec<i64> byte sizes of literal pool entries
   ref_min_va: i64
   ref_max_va: i64
   has_ref_va: i64
+  uses_simd: i64
+  uses_shims: i64
+  uses_indirect: i64
   total_insns: i64
   total_blocks: i64
 end
@@ -87,11 +95,11 @@ io _ul_note_ref_va (l:UlLifter, va)
   return 0
 end
 
-io _ul_is_blood_trap_sym (m:UlMachO, va)
+io _ul_is_runtime_trap_sym (m:UlMachO, va)
   nm = ul_macho_symbol_name_at m va
   if nm == 0; return 0; end
   n = bytes_len nm
-  if n >= 14 && (mem_eq (bytes_ptr nm) "___blood_trap_" 14) != 0
+  if n >= 9 && (mem_eq (bytes_ptr nm) "___" 3) != 0 && (mem_find (bytes_ptr nm) n "_trap_" 6) >= 0
     return 1
   end
   return 0
@@ -185,8 +193,94 @@ io _ul_note_insn_regs (fn_u:UlFnUnit, ins:Arm64Insn)
     fn_u.uses_flags = 1
   elif op == Arm64Op.Ret
     _ul_mark_reg fn_u 0 0
+  elif op == Arm64Op.Br || op == Arm64Op.Blr
+    _ul_mark_reg fn_u ins.rn 0
+  elif op == Arm64Op.Stxr || op == Arm64Op.Cas || op == Arm64Op.AtomicRmw
+    _ul_mark_reg fn_u ins.rn 1
+    _ul_mark_reg fn_u ins.rd 0
+    _ul_mark_reg fn_u ins.rm 0
+  elif op == Arm64Op.VLdrImm || op == Arm64Op.VStrImm || op == Arm64Op.VLdp || op == Arm64Op.VStp
+    _ul_mark_reg fn_u ins.rn 1
+  elif op == Arm64Op.VLdrReg || op == Arm64Op.VStrReg
+    _ul_mark_reg fn_u ins.rn 1
+    _ul_mark_reg fn_u ins.rm 0
+  elif op == Arm64Op.VFmov
+    if ins.imm != 0; _ul_mark_reg fn_u ins.rn 0; else; _ul_mark_reg fn_u ins.rd 0; end
+  elif op == Arm64Op.VDupGpr || op == Arm64Op.VInsGpr
+    _ul_mark_reg fn_u ins.rn 0
+  elif op == Arm64Op.VUmov || op == Arm64Op.VSmov
+    _ul_mark_reg fn_u ins.rd 0
   end
   return 0
+end
+
+# Detect LLVM ARM64 relative jump table preceding `br Xn`:
+#   [cmp Widx, #bound]
+#   adrp Xtbl, page
+#   add  Xtbl, Xtbl, #off
+#   adr  Xbase, base_va
+#   ldrb/ldrh Woff, [Xtbl, ...]
+#   add  Xbase, Xbase, Xoff, lsl #2
+#   br   Xbase
+# Returns count of discovered local jump targets added to leaders/work.
+io _ul_discover_jumptable (l:UlLifter, fn_u:UlFnUnit, br_pc, leaders:vec, leader_map, work:vec, seen, key:bytes)
+  m:UlMachO = l.m
+  base_va = -1
+  tbl_page = -1
+  tbl_off = -1
+  tbl_reg = -1
+  elem_sz = 0
+  max_cnt = 256
+  has_bound = 0
+  ti = alloc Arm64Insn
+  # Scan backwards up to 10 instructions inside the same function
+  for back in 1..11
+    ppc = br_pc - back * 4
+    if ppc < fn_u.entry; break; end
+    pw = ul_macho_read_u32_va m ppc
+    if (ul_arm64_decode pw ppc ti) == 0; continue; end
+    if ti.op == Arm64Op.Adr && base_va < 0
+      if ti.imm >= fn_u.entry && ti.imm < fn_u.end_bound
+        base_va = ti.imm
+      end
+    elif ti.op == Arm64Op.LdrReg && elem_sz == 0 && (ti.mem_size == 1 || ti.mem_size == 2)
+      elem_sz = ti.mem_size
+      tbl_reg = ti.rn
+    elif ti.op == Arm64Op.AddImm && tbl_reg >= 0 && ti.rd == tbl_reg && tbl_off < 0
+      tbl_off = ti.imm
+    elif ti.op == Arm64Op.Adrp && tbl_reg >= 0 && ti.rd == tbl_reg && tbl_page < 0
+      tbl_page = ti.imm
+    elif ti.op == Arm64Op.SubImm && ti.set_flags != 0 && ti.rd == 31 && has_bound == 0
+      if ti.imm >= 0 && ti.imm < 1024
+        max_cnt = ti.imm + 1
+        has_bound = 1
+      end
+    end
+  end
+  if base_va < 0 || tbl_page < 0 || tbl_off < 0 || elem_sz == 0
+    return 0
+  end
+  tbl_va = tbl_page + tbl_off
+  added = 0
+  for k in 0..max_cnt
+    off = if elem_sz == 1 then (ul_macho_read_u8_va m (tbl_va + k)) else (ul_macho_read_u16_va m (tbl_va + k * 2)) end
+    if off < 0; break; end
+    tva = base_va + (off << 2)
+    if tva < fn_u.entry || tva >= fn_u.end_bound || ((tva - m.text_vmaddr) & 3) != 0
+      if has_bound != 0; continue; else; break; end
+    end
+    ul_hex_key tva key
+    if (map_has leader_map key) == 0
+      map_set_i64 leader_map key 1
+      vec_push leaders tva
+    end
+    if (map_has seen key) == 0
+      map_set_i64 seen key 1
+      vec_push work tva
+    end
+    added += 1
+  end
+  return added
 end
 
 io _ul_is_tail_call (m:UlMachO, fn_u:UlFnUnit, target)
@@ -213,12 +307,15 @@ io _ul_discover_fn (l:UlLifter, entry)
   fn_u.uses_sp = 0
   fn_u.uses_flags = 0
   fn_u.has_loop = 0
+  fn_u.has_local_br = 0
 
   key = bytes_new 16
   leader_map = map_new
   leaders = vec_new 16
   work = vec_new 64
   seen = map_new
+  adrp_page = array i64 32
+  for ri in 0..32; adrp_page[ri] = -1; end
 
   ul_hex_key entry key
   map_set_i64 leader_map key 1
@@ -231,7 +328,13 @@ io _ul_discover_fn (l:UlLifter, entry)
     pc = vec_get work wi
     wi += 1
     if pc < m.text_vmaddr || pc + 4 > m.text_vmaddr + m.text_size || ((pc - m.text_vmaddr) & 3) != 0
-      _ul_lift_fail l "branch target falls outside __TEXT,__text" 41
+      msg = bytes_new 96
+      bytes_push msg "branch target "
+      ul_push_hex msg pc
+      bytes_push msg " (in fn "
+      ul_push_hex msg entry
+      bytes_push msg ") falls outside __TEXT,__text"
+      _ul_lift_fail l (bytes_ptr msg) (bytes_len msg)
       return 0
     end
     w = ul_macho_read_u32_va m pc
@@ -243,9 +346,12 @@ io _ul_discover_fn (l:UlLifter, entry)
       return 0
     end
     op = ins.op
-    if op == Arm64Op.Br || op == Arm64Op.Blr
-      _ul_lift_fail_at l pc w "unsupported indirect branch/call (BR/BLR)" 41
-      return 0
+    if op >= Arm64Op.VLdrImm
+      l.uses_simd = 1
+    end
+    if op == Arm64Op.LdrLit || op == Arm64Op.VLdrLit
+      vec_push l.lit_vas ins.imm
+      vec_push l.lit_szs ins.mem_size
     end
 
     ul_hex_key pc key
@@ -253,26 +359,62 @@ io _ul_discover_fn (l:UlLifter, entry)
     vec_push fn_u.insns_pc pc
     _ul_note_insn_regs fn_u ins
 
-    if op == Arm64Op.Adr || op == Arm64Op.Adrp || op == Arm64Op.LdrLit
+    if op == Arm64Op.Adr || op == Arm64Op.Adrp || op == Arm64Op.LdrLit || op == Arm64Op.VLdrLit
       _ul_note_ref_va l ins.imm
+    end
+    # Discover function pointers taken via ADRP+ADD or ADR
+    if op == Arm64Op.Adrp && ins.rd < 31
+      adrp_page[ins.rd] = ins.imm
+    elif op == Arm64Op.AddImm && ins.set_flags == 0 && ins.rn < 31 && adrp_page[ins.rn] >= 0
+      cand = adrp_page[ins.rn] + ins.imm
+      if (ul_macho_is_fn_start m cand) != 0 && (_ul_is_runtime_trap_sym m cand) == 0
+        _ul_enqueue_fn l cand
+      end
+      if ins.rd < 31 && ins.rd != ins.rn; adrp_page[ins.rd] = -1; end
+    elif op == Arm64Op.Adr
+      if (ul_macho_is_fn_start m ins.imm) != 0 && (_ul_is_runtime_trap_sym m ins.imm) == 0
+        _ul_enqueue_fn l ins.imm
+      end
     end
 
     next_pc = pc + 4
     if op == Arm64Op.Ret || op == Arm64Op.Brk || op == Arm64Op.Udf
       # Terminal instruction; no fallthrough
       continue
+    elif op == Arm64Op.Br
+      jt_cnt = _ul_discover_jumptable l fn_u pc leaders leader_map work seen key
+      if jt_cnt > 0
+        fn_u.has_local_br = 1
+      else
+        l.uses_indirect = 1
+      end
+      continue
+    elif op == Arm64Op.Blr
+      l.uses_indirect = 1
+      if next_pc < fn_u.end_bound
+        ul_hex_key next_pc key
+        if (map_has seen key) == 0
+          map_set_i64 seen key 1
+          vec_push work next_pc
+        end
+      end
     elif op == Arm64Op.B
       tgt = ins.imm
       if (ul_macho_is_stub m tgt) != 0
-        msg = bytes_new 96
-        bytes_push msg "unsupported external dylib stub tail-call to "
         sn = ul_macho_stub_name_at m tgt
-        if sn != 0; bytes_push msg sn; else; ul_push_hex msg tgt; end
-        _ul_lift_fail_at l pc w (bytes_ptr msg) (bytes_len msg)
-        return 0
+        sid = if sn != 0 then (ul_shim_id (bytes_ptr sn) (bytes_len sn)) else 0 end
+        if sid == 0
+          msg = bytes_new 96
+          bytes_push msg "unsupported external dylib stub tail-call to "
+          if sn != 0; bytes_push msg sn; else; ul_push_hex msg tgt; end
+          _ul_lift_fail_at l pc w (bytes_ptr msg) (bytes_len msg)
+          return 0
+        end
+        l.uses_shims = 1
+        continue
       end
       if (_ul_is_tail_call m fn_u tgt) != 0
-        if (_ul_is_blood_trap_sym m tgt) == 0
+        if (_ul_is_runtime_trap_sym m tgt) == 0
           _ul_enqueue_fn l tgt
         end
       else
@@ -289,16 +431,32 @@ io _ul_discover_fn (l:UlLifter, entry)
       end
     elif op == Arm64Op.BCond || op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz
       tgt = ins.imm
-      if tgt <= pc; fn_u.has_loop = 1; end
-      # Target is a leader
-      ul_hex_key tgt key
-      if (map_has leader_map key) == 0
-        map_set_i64 leader_map key 1
-        vec_push leaders tgt
-      end
-      if (map_has seen key) == 0
-        map_set_i64 seen key 1
-        vec_push work tgt
+      if (ul_macho_is_stub m tgt) != 0
+        sn = ul_macho_stub_name_at m tgt
+        sid = if sn != 0 then (ul_shim_id (bytes_ptr sn) (bytes_len sn)) else 0 end
+        if sid == 0
+          msg = bytes_new 96
+          bytes_push msg "unsupported external dylib stub branch to "
+          if sn != 0; bytes_push msg sn; else; ul_push_hex msg tgt; end
+          _ul_lift_fail_at l pc w (bytes_ptr msg) (bytes_len msg)
+          return 0
+        end
+        l.uses_shims = 1
+      elif (_ul_is_tail_call m fn_u tgt) != 0
+        if (_ul_is_runtime_trap_sym m tgt) == 0
+          _ul_enqueue_fn l tgt
+        end
+      else
+        if tgt <= pc; fn_u.has_loop = 1; end
+        ul_hex_key tgt key
+        if (map_has leader_map key) == 0
+          map_set_i64 leader_map key 1
+          vec_push leaders tgt
+        end
+        if (map_has seen key) == 0
+          map_set_i64 seen key 1
+          vec_push work tgt
+        end
       end
       # Fallthrough is also a leader
       ul_hex_key next_pc key
@@ -313,18 +471,30 @@ io _ul_discover_fn (l:UlLifter, entry)
     elif op == Arm64Op.Bl
       tgt = ins.imm
       if (ul_macho_is_stub m tgt) != 0
-        msg = bytes_new 96
-        bytes_push msg "unsupported external dylib stub call to "
         sn = ul_macho_stub_name_at m tgt
-        if sn != 0; bytes_push msg sn; else; ul_push_hex msg tgt; end
-        _ul_lift_fail_at l pc w (bytes_ptr msg) (bytes_len msg)
-        return 0
+        sid = if sn != 0 then (ul_shim_id (bytes_ptr sn) (bytes_len sn)) else 0 end
+        if sid == 0
+          msg = bytes_new 96
+          bytes_push msg "unsupported external dylib stub call to "
+          if sn != 0; bytes_push msg sn; else; ul_push_hex msg tgt; end
+          _ul_lift_fail_at l pc w (bytes_ptr msg) (bytes_len msg)
+          return 0
+        end
+        l.uses_shims = 1
+        if next_pc < fn_u.end_bound
+          ul_hex_key next_pc key
+          if (map_has seen key) == 0
+            map_set_i64 seen key 1
+            vec_push work next_pc
+          end
+        end
+        continue
       end
       if tgt < m.text_vmaddr || tgt >= m.text_vmaddr + m.text_size || ((tgt - m.text_vmaddr) & 3) != 0
         _ul_lift_fail_at l pc w "BL target falls outside __TEXT,__text" 37
         return 0
       end
-      if (_ul_is_blood_trap_sym m tgt) == 0
+      if (_ul_is_runtime_trap_sym m tgt) == 0
         _ul_enqueue_fn l tgt
       end
       # Fallthrough after call (stop if call sits at function end boundary, e.g. noreturn trap)
@@ -353,11 +523,13 @@ io _ul_discover_fn (l:UlLifter, entry)
         end
       end
     else
-      # Normal sequential instruction
-      ul_hex_key next_pc key
-      if (map_has seen key) == 0
-        map_set_i64 seen key 1
-        vec_push work next_pc
+      # Normal sequential instruction (stop at function alignment padding boundary)
+      if next_pc < fn_u.end_bound
+        ul_hex_key next_pc key
+        if (map_has seen key) == 0
+          map_set_i64 seen key 1
+          vec_push work next_pc
+        end
       end
     end
   end
@@ -1588,10 +1760,445 @@ io _ul_emit_insn (l:UlLifter, fn_u:UlFnUnit, ins:Arm64Insn, out:bytes, ind, has_
     return 0
   end
 
+  # ---- Atomics (sequential semantics on UlState virtual memory) ----
+  if op == Arm64Op.Stxr
+    _ul_emit_indent out ind
+    _ul_emit_st_call out ins.mem_size
+    bytes_push out " st "
+    _ul_emit_reg_read out ins.rn 1 1
+    bytes_push out " "
+    _ul_emit_reg_read out ins.rd 0 sf
+    bytes_push_u8 out 10
+    if ins.rm < 31
+      _ul_emit_indent out ind
+      bytes_push_u8 out 'r'
+      bytes_push_i64 out ins.rm
+      bytes_push out " = 0\n"
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Cas
+    _ul_emit_indent out ind
+    bytes_push out "__ea = "
+    _ul_emit_reg_read out ins.rn 1 1
+    bytes_push out "; __old = "
+    _ul_emit_ld_call out ins.mem_size 0 sf
+    bytes_push out " st __ea; __exp = "
+    _ul_emit_reg_read out ins.rm 0 sf
+    if ins.mem_size == 1; bytes_push out " & 255"
+    elif ins.mem_size == 2; bytes_push out " & 65535"
+    elif ins.mem_size == 4; bytes_push out " & 4294967295"
+    end
+    bytes_push out "\n"
+    _ul_emit_indent out ind
+    bytes_push out "if __old == __exp; "
+    _ul_emit_st_call out ins.mem_size
+    bytes_push out " st __ea "
+    _ul_emit_reg_read out ins.rd 0 sf
+    bytes_push out "; end\n"
+    if ins.rm < 31
+      _ul_emit_indent out ind
+      bytes_push_u8 out 'r'
+      bytes_push_i64 out ins.rm
+      bytes_push out " = __old\n"
+    end
+    return 0
+  end
+
+  if op == Arm64Op.AtomicRmw
+    _ul_emit_indent out ind
+    bytes_push out "__ea = "
+    _ul_emit_reg_read out ins.rn 1 1
+    bytes_push out "; __old = "
+    _ul_emit_ld_call out ins.mem_size 0 sf
+    bytes_push out " st __ea; __av = "
+    _ul_emit_reg_read out ins.rm 0 sf
+    bytes_push out "; __nw = "
+    if ins.imm == 0; bytes_push out "__old + __av"
+    elif ins.imm == 1; bytes_push out "__old & (__av ^ (-1))"
+    elif ins.imm == 2; bytes_push out "__old ^ __av"
+    elif ins.imm == 3; bytes_push out "__old | __av"
+    else; bytes_push out "__av"
+    end
+    bytes_push_u8 out 10
+    _ul_emit_indent out ind
+    _ul_emit_st_call out ins.mem_size
+    bytes_push out " st __ea __nw\n"
+    if ins.rd < 31
+      _ul_emit_indent out ind
+      bytes_push_u8 out 'r'
+      bytes_push_i64 out ins.rd
+      bytes_push out " = __old\n"
+    end
+    return 0
+  end
+
+  # ---- ARM64 128-bit SIMD / NEON ----
+  if op == Arm64Op.VLdrImm || op == Arm64Op.VStrImm
+    is_ld = op == Arm64Op.VLdrImm
+    _ul_emit_indent out ind
+    if ins.mem_mode == 1
+      bytes_push out "__ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push_u8 out 10
+    else
+      bytes_push out "__ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push out " + "
+      _ul_emit_i64 out ins.imm
+      bytes_push_u8 out 10
+    end
+    _ul_emit_indent out ind
+    if is_ld; bytes_push out "__ul_vld st "; else; bytes_push out "__ul_vst st "; end
+    bytes_push_i64 out ins.rd
+    bytes_push out " __ea "
+    bytes_push_i64 out ins.mem_size
+    bytes_push_u8 out 10
+    if ins.mem_mode == 1
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rn 1
+      bytes_push out " = __ea + "
+      _ul_emit_i64 out ins.imm
+      bytes_push_u8 out 10
+    elif ins.mem_mode == 2
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rn 1
+      bytes_push out " = __ea\n"
+    end
+    return 0
+  end
+
+  if op == Arm64Op.VLdrReg || op == Arm64Op.VStrReg
+    is_ld = op == Arm64Op.VLdrReg
+    _ul_emit_indent out ind
+    bytes_push out "__ea = "
+    _ul_emit_reg_read out ins.rn 1 1
+    bytes_push out " + "
+    _ul_emit_ext_reg out ins.rm ins.shift_type ins.shift_amt
+    bytes_push_u8 out 10
+    _ul_emit_indent out ind
+    if is_ld; bytes_push out "__ul_vld st "; else; bytes_push out "__ul_vst st "; end
+    bytes_push_i64 out ins.rd
+    bytes_push out " __ea "
+    bytes_push_i64 out ins.mem_size
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VLdrLit
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vld st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    _ul_emit_i64 out ins.imm
+    bytes_push out " "
+    bytes_push_i64 out ins.mem_size
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VLdp || op == Arm64Op.VStp
+    is_ld = op == Arm64Op.VLdp
+    _ul_emit_indent out ind
+    if ins.mem_mode == 1
+      bytes_push out "__ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push_u8 out 10
+    else
+      bytes_push out "__ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push out " + "
+      _ul_emit_i64 out ins.imm
+      bytes_push_u8 out 10
+    end
+    _ul_emit_indent out ind
+    if is_ld; bytes_push out "__ul_vld st "; else; bytes_push out "__ul_vst st "; end
+    bytes_push_i64 out ins.rd
+    bytes_push out " __ea "
+    bytes_push_i64 out ins.mem_size
+    bytes_push_u8 out 10
+    _ul_emit_indent out ind
+    if is_ld; bytes_push out "__ul_vld st "; else; bytes_push out "__ul_vst st "; end
+    bytes_push_i64 out ins.ra
+    bytes_push out " (__ea + "
+    bytes_push_i64 out ins.mem_size
+    bytes_push out ") "
+    bytes_push_i64 out ins.mem_size
+    bytes_push_u8 out 10
+    if ins.mem_mode == 1
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rn 1
+      bytes_push out " = __ea + "
+      _ul_emit_i64 out ins.imm
+      bytes_push_u8 out 10
+    elif ins.mem_mode == 2
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rn 1
+      bytes_push out " = __ea\n"
+    end
+    return 0
+  end
+
+  if op == Arm64Op.VFmov
+    if ins.imm != 0
+      _ul_emit_indent out ind
+      bytes_push out "__ul_vfmov_g2v st "
+      bytes_push_i64 out ins.rd
+      bytes_push out " "
+      bytes_push_i64 out ins.sf
+      bytes_push out " "
+      _ul_emit_reg_read out ins.rn 0 ins.sf
+      bytes_push_u8 out 10
+    elif ins.rd < 31
+      _ul_emit_indent out ind
+      bytes_push_u8 out 'r'
+      bytes_push_i64 out ins.rd
+      bytes_push out " = __ul_vfmov_v2g st "
+      bytes_push_i64 out ins.rn
+      bytes_push out " "
+      bytes_push_i64 out ins.sf
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.VDupGpr
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vdup st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_type
+    bytes_push out " "
+    _ul_emit_reg_read out ins.rn 0 (if ins.shift_type == 3 then 1 else 0 end)
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VInsGpr
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vins st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_type
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push out " "
+    _ul_emit_reg_read out ins.rn 0 (if ins.shift_type == 3 then 1 else 0 end)
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VUmov || op == Arm64Op.VSmov
+    if ins.rd < 31
+      _ul_emit_indent out ind
+      bytes_push_u8 out 'r'
+      bytes_push_i64 out ins.rd
+      if op == Arm64Op.VUmov
+        bytes_push out " = __ul_vumov st "
+        bytes_push_i64 out ins.rn
+        bytes_push out " "
+        bytes_push_i64 out ins.shift_type
+        bytes_push out " "
+        bytes_push_i64 out ins.imm
+      else
+        bytes_push out " = __ul_vsmov st "
+        bytes_push_i64 out ins.rn
+        bytes_push out " "
+        bytes_push_i64 out ins.sf
+        bytes_push out " "
+        bytes_push_i64 out ins.shift_type
+        bytes_push out " "
+        bytes_push_i64 out ins.imm
+      end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.VMovi
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vmovi st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    _ul_emit_i64 out ins.imm
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VEor3
+    _ul_emit_indent out ind
+    bytes_push out "__ul_veor3 st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.rm
+    bytes_push out " "
+    bytes_push_i64 out ins.ra
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VBinOp
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vbin st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.rm
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_type
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VUnaryOp
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vunary st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_type
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VReduceOp
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vred st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_type
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VShiftImm
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vsh st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_type
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_amt
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VExt
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vext st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.rm
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VTbl
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vtbl st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.rm
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push out " "
+    bytes_push_i64 out ins.imm2
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VPermOp
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vperm st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.rm
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_type
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.VWideOp
+    _ul_emit_indent out ind
+    bytes_push out "__ul_vwide st "
+    bytes_push_i64 out ins.rd
+    bytes_push out " "
+    bytes_push_i64 out ins.rn
+    bytes_push out " "
+    bytes_push_i64 out ins.rm
+    bytes_push out " "
+    bytes_push_i64 out ins.sf
+    bytes_push out " "
+    bytes_push_i64 out ins.shift_type
+    bytes_push out " "
+    bytes_push_i64 out ins.imm
+    bytes_push_u8 out 10
+    return 0
+  end
+
   # ---- Calls & Control Flow ----
   if op == Arm64Op.Bl
     tgt = ins.imm
-    if (_ul_is_blood_trap_sym m tgt) != 0
+    if (ul_macho_is_stub m tgt) != 0
+      sn = ul_macho_stub_name_at m tgt
+      sid = if sn != 0 then (ul_shim_id (bytes_ptr sn) (bytes_len sn)) else 0 end
+      _ul_emit_sync_to_state out fn_u ind
+      _ul_emit_indent out ind
+      bytes_push out "__ul_shim st "
+      bytes_push_i64 out sid
+      bytes_push_u8 out 10
+      _ul_emit_indent out ind
+      bytes_push out "if st.exited != 0; return 0; end\n"
+      _ul_emit_sync_from_state out fn_u ind
+      return 0
+    end
+    if (_ul_is_runtime_trap_sym m tgt) != 0
       _ul_emit_indent out ind
       bytes_push out "io_write 2 \"ultralift: runtime trap "
       sn = ul_macho_symbol_name_at m tgt
@@ -1609,6 +2216,54 @@ io _ul_emit_insn (l:UlLifter, fn_u:UlFnUnit, ins:Arm64Insn, out:bytes, ind, has_
     return 0
   end
 
+  if op == Arm64Op.Blr
+    _ul_emit_indent out ind
+    bytes_push out "__bt = "
+    _ul_emit_reg_read out ins.rn 0 1
+    bytes_push_u8 out 10
+    _ul_emit_sync_to_state out fn_u ind
+    _ul_emit_indent out ind
+    bytes_push out "__ul_dispatch st __bt\n"
+    _ul_emit_indent out ind
+    bytes_push out "if st.exited != 0; return 0; end\n"
+    _ul_emit_sync_from_state out fn_u ind
+    return 0
+  end
+
+  if op == Arm64Op.Br
+    _ul_emit_indent out ind
+    bytes_push out "__bt = "
+    _ul_emit_reg_read out ins.rn 0 1
+    bytes_push_u8 out 10
+    if fn_u.has_local_br != 0
+      _ul_emit_indent out ind
+      bytes_push out "__pc = "
+      _ul_emit_fn_name out fn_u.entry
+      bytes_push out "_va2b __bt\n"
+      _ul_emit_indent out ind
+      bytes_push out "if __pc < 0\n"
+      _ul_emit_sync_to_state out fn_u (ind + 2)
+      if l.uses_indirect != 0
+        _ul_emit_indent out (ind + 2)
+        bytes_push out "__ul_dispatch st __bt\n"
+      else
+        _ul_emit_indent out (ind + 2)
+        bytes_push out "io_write 2 \"ultralift: unresolved indirect branch\\n\"; exit 138\n"
+      end
+      _ul_emit_indent out (ind + 2)
+      bytes_push out "return 0\n"
+      _ul_emit_indent out ind
+      bytes_push out "end\n"
+      return 0
+    end
+    _ul_emit_sync_to_state out fn_u ind
+    _ul_emit_indent out ind
+    bytes_push out "__ul_dispatch st __bt\n"
+    _ul_emit_indent out ind
+    bytes_push out "return 0\n"
+    return 0
+  end
+
   if op == Arm64Op.Ret
     _ul_emit_sync_to_state out fn_u ind
     _ul_emit_indent out ind
@@ -1618,8 +2273,20 @@ io _ul_emit_insn (l:UlLifter, fn_u:UlFnUnit, ins:Arm64Insn, out:bytes, ind, has_
 
   if op == Arm64Op.B
     tgt = ins.imm
+    if (ul_macho_is_stub m tgt) != 0
+      sn = ul_macho_stub_name_at m tgt
+      sid = if sn != 0 then (ul_shim_id (bytes_ptr sn) (bytes_len sn)) else 0 end
+      _ul_emit_sync_to_state out fn_u ind
+      _ul_emit_indent out ind
+      bytes_push out "__ul_shim st "
+      bytes_push_i64 out sid
+      bytes_push_u8 out 10
+      _ul_emit_indent out ind
+      bytes_push out "return 0\n"
+      return 0
+    end
     if (_ul_is_tail_call m fn_u tgt) != 0
-      if (_ul_is_blood_trap_sym m tgt) != 0
+      if (_ul_is_runtime_trap_sym m tgt) != 0
         _ul_emit_indent out ind
         bytes_push out "io_write 2 \"ultralift: runtime trap\\n\"; exit 134\n"
         return 0
@@ -1642,10 +2309,69 @@ io _ul_emit_insn (l:UlLifter, fn_u:UlFnUnit, ins:Arm64Insn, out:bytes, ind, has_
   end
 
   if op == Arm64Op.BCond || op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz
-    ul_hex_key ins.imm key
-    t_bid = map_get_i64 fn_u.block_map key (-1)
+    tgt = ins.imm
     ul_hex_key (ins.pc + 4) key
     f_bid = map_get_i64 fn_u.block_map key (-1)
+    is_stub_t = (ul_macho_is_stub m tgt) != 0
+    is_tail_t = is_stub_t || ((_ul_is_tail_call m fn_u tgt) != 0)
+    if is_tail_t
+      _ul_emit_indent out ind
+      bytes_push out "if "
+      if op == Arm64Op.BCond
+        _ul_emit_cond out ins.cond
+      elif op == Arm64Op.Cbz
+        bytes_push out "("
+        _ul_emit_reg_read out ins.rd 0 sf
+        bytes_push out " == 0)"
+      elif op == Arm64Op.Cbnz
+        bytes_push out "("
+        _ul_emit_reg_read out ins.rd 0 sf
+        bytes_push out " != 0)"
+      elif op == Arm64Op.Tbz
+        bytes_push out "(((ushr "
+        _ul_emit_reg_read out ins.rd 0 1
+        bytes_push out " "
+        bytes_push_i64 out ins.imm2
+        bytes_push out ") & 1) == 0)"
+      else
+        bytes_push out "(((ushr "
+        _ul_emit_reg_read out ins.rd 0 1
+        bytes_push out " "
+        bytes_push_i64 out ins.imm2
+        bytes_push out ") & 1) != 0)"
+      end
+      bytes_push_u8 out 10
+      if is_stub_t
+        sn = ul_macho_stub_name_at m tgt
+        sid = if sn != 0 then (ul_shim_id (bytes_ptr sn) (bytes_len sn)) else 0 end
+        _ul_emit_sync_to_state out fn_u (ind + 2)
+        _ul_emit_indent out (ind + 2)
+        bytes_push out "__ul_shim st "
+        bytes_push_i64 out sid
+        bytes_push_u8 out 10
+        _ul_emit_indent out (ind + 2)
+        bytes_push out "return 0\n"
+      elif (_ul_is_runtime_trap_sym m tgt) != 0
+        _ul_emit_indent out (ind + 2)
+        bytes_push out "io_write 2 \"ultralift: runtime trap\\n\"; exit 134\n"
+      else
+        _ul_emit_sync_to_state out fn_u (ind + 2)
+        _ul_emit_indent out (ind + 2)
+        _ul_emit_fn_name out tgt
+        bytes_push out " st\n"
+        _ul_emit_indent out (ind + 2)
+        bytes_push out "return 0\n"
+      end
+      _ul_emit_indent out ind
+      bytes_push out "end\n"
+      _ul_emit_indent out ind
+      bytes_push out "__pc = "
+      bytes_push_i64 out f_bid
+      bytes_push_u8 out 10
+      return 0
+    end
+    ul_hex_key tgt key
+    t_bid = map_get_i64 fn_u.block_map key (-1)
     _ul_emit_indent out ind
     bytes_push out "__pc = if "
     if op == Arm64Op.BCond
@@ -1692,7 +2418,7 @@ io _ul_emit_block_body (l:UlLifter, fn_u:UlFnUnit, bi, out:bytes, ind, has_dispa
     if ins == 0; break; end
     _ul_emit_insn l fn_u ins out ind has_dispatch
     op = ins.op
-    if op == Arm64Op.B || op == Arm64Op.BCond || op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz || op == Arm64Op.Ret || op == Arm64Op.Brk || op == Arm64Op.Udf
+    if op == Arm64Op.B || op == Arm64Op.BCond || op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz || op == Arm64Op.Ret || op == Arm64Op.Br || op == Arm64Op.Brk || op == Arm64Op.Udf
       break
     end
     nxt = cur + 4
@@ -1742,8 +2468,45 @@ io _ul_emit_dispatch_range (l:UlLifter, fn_u:UlFnUnit, lo, hi, out:bytes, ind)
   return 0
 end
 
+io _ul_emit_va2b_range (blocks:vec, lo, hi, out:bytes, ind)
+  cnt = hi - lo
+  if cnt <= 6
+    for bi in lo..hi
+      _ul_emit_indent out ind
+      if bi == lo; bytes_push out "if va == "; else; bytes_push out "elif va == "; end
+      _ul_emit_i64 out (vec_get blocks bi)
+      bytes_push out "; return "
+      bytes_push_i64 out bi
+      bytes_push_u8 out 10
+    end
+    _ul_emit_indent out ind
+    bytes_push out "end\n"
+    return 0
+  end
+  mid = lo + (cnt >> 1)
+  _ul_emit_indent out ind
+  bytes_push out "if va < "
+  _ul_emit_i64 out (vec_get blocks mid)
+  bytes_push_u8 out 10
+  _ul_emit_va2b_range blocks lo mid out (ind + 2)
+  _ul_emit_indent out ind
+  bytes_push out "else\n"
+  _ul_emit_va2b_range blocks mid hi out (ind + 2)
+  _ul_emit_indent out ind
+  bytes_push out "end\n"
+  return 0
+end
+
 io _ul_emit_fn (l:UlLifter, fn_u:UlFnUnit, out:bytes)
   m:UlMachO = l.m
+  if fn_u.has_local_br != 0
+    bytes_push out "io "
+    _ul_emit_fn_name out fn_u.entry
+    bytes_push out "_va2b (va)\n"
+    _ul_emit_va2b_range fn_u.blocks 0 (vec_len fn_u.blocks) out 2
+    bytes_push out "  return -1\nend\n\n"
+  end
+
   sn = ul_macho_symbol_name_at m fn_u.entry
   bytes_push out "# Lifted function at "
   ul_push_hex out fn_u.entry
@@ -1770,7 +2533,7 @@ io _ul_emit_fn (l:UlLifter, fn_u:UlFnUnit, out:bytes)
   ul_hex_key fn_u.entry key
   entry_bid = map_get_i64 fn_u.block_map key 0
 
-  if nb == 1 && fn_u.has_loop == 0
+  if nb == 1 && fn_u.has_loop == 0 && fn_u.has_local_br == 0
     _ul_emit_block_body l fn_u 0 out 2 0
   else
     bytes_push out "  __pc = "
@@ -1783,7 +2546,83 @@ io _ul_emit_fn (l:UlLifter, fn_u:UlFnUnit, out:bytes)
   return 0
 end
 
-io _ul_emit_runtime_prelude (out:bytes)
+io _ul_emit_indirect_dispatch_range (m:UlMachO, vas:vec, lo, hi, out:bytes, ind)
+  cnt = hi - lo
+  if cnt <= 6
+    for i in lo..hi
+      va = vec_get vas i
+      _ul_emit_indent out ind
+      if i == lo; bytes_push out "if va == "; else; bytes_push out "elif va == "; end
+      _ul_emit_i64 out va
+      bytes_push_u8 out 10
+      _ul_emit_indent out (ind + 2)
+      if (ul_macho_is_stub m va) != 0
+        sn = ul_macho_stub_name_at m va
+        sid = if sn != 0 then (ul_shim_id (bytes_ptr sn) (bytes_len sn)) else 0 end
+        if sid > 0
+          bytes_push out "__ul_shim st "
+          bytes_push_i64 out sid
+          bytes_push out "; return 0\n"
+        else
+          bytes_push out "io_write 2 \"ultralift: unmodeled indirect stub "
+          if sn != 0; bytes_push out sn; end
+          bytes_push out "\\n\"; exit 138\n"
+        end
+      else
+        _ul_emit_fn_name out va
+        bytes_push out " st; return 0\n"
+      end
+    end
+    _ul_emit_indent out ind
+    bytes_push out "end\n"
+    return 0
+  end
+  mid = lo + (cnt >> 1)
+  _ul_emit_indent out ind
+  bytes_push out "if va < "
+  _ul_emit_i64 out (vec_get vas mid)
+  bytes_push_u8 out 10
+  _ul_emit_indirect_dispatch_range m vas lo mid out (ind + 2)
+  _ul_emit_indent out ind
+  bytes_push out "else\n"
+  _ul_emit_indirect_dispatch_range m vas mid hi out (ind + 2)
+  _ul_emit_indent out ind
+  bytes_push out "end\n"
+  return 0
+end
+
+io _ul_emit_indirect_dispatch (l:UlLifter, out:bytes)
+  m:UlMachO = l.m
+  vas = vec_new ((vec_len l.fn_units) + (vec_len m.all_stub_vas) + 4)
+  seen = map_new
+  key = bytes_new 16
+  for i in 0..(vec_len l.fn_units)
+    fn_u:UlFnUnit = vec_get l.fn_units i
+    ul_hex_key fn_u.entry key
+    if (map_has seen key) == 0
+      map_set_i64 seen key 1
+      vec_push vas fn_u.entry
+    end
+  end
+  for i in 0..(vec_len m.all_stub_vas)
+    sva = vec_get m.all_stub_vas i
+    ul_hex_key sva key
+    if (map_has seen key) == 0
+      map_set_i64 seen key 1
+      vec_push vas sva
+    end
+  end
+  vec_sort vas
+  bytes_push out "io __ul_dispatch (st:UlState, va)\n"
+  if (vec_len vas) > 0
+    _ul_emit_indirect_dispatch_range m vas 0 (vec_len vas) out 2
+  end
+  bytes_push out "  io_write 2 \"ultralift: unresolved indirect call target\\n\"; exit 138\n"
+  bytes_push out "end\n\n"
+  return 0
+end
+
+io _ul_emit_runtime_prelude (l:UlLifter, out:bytes)
   bytes_push out "# Reconstructed by UltraLang RFD0016 (`ultra reconstruct` / `ultralift`)\n"
   bytes_push out "# 100% pure UltraLang — cross-compilable to all 10 native & WASI targets.\n\n"
 
@@ -1798,8 +2637,12 @@ io _ul_emit_runtime_prelude (out:bytes)
   bytes_push out "  img_base: i64\n  img_end: i64\n  img_off: i64\n"
   bytes_push out "  stack_base: i64\n  stack_end: i64\n  stack_off: i64\n"
   bytes_push out "  heap_base: i64\n  heap_top: i64\n  heap_end: i64\n  heap_off: i64\n"
-  bytes_push out "  mmap_va: i64\n  mmap_end: i64\n  mmap_ptr: i64\n  mmap_bufs: i64\n"
+  bytes_push out "  mmap_va: i64\n  mmap_end: i64\n  mmap_ptr: i64\n  mmap_bufs: i64\n  mmap_next: i64\n"
   bytes_push out "  vfd_buf: i64\n  vfd_pos: i64\n  vfd_open: i64\n"
+  bytes_push out "  vfd_bufs: i64\n  vfd_poss: i64\n  vfd_opens: i64\n"
+  bytes_push out "  vregs_buf: i64\n  vregs: i64\n  vtmp_buf: i64\n  vtmp: i64\n"
+  bytes_push out "  tls_base: i64\n  errno_va: i64\n  env_ptr_va: i64\n  errstr_va: i64\n"
+  bytes_push out "  tls_keys_buf: i64\n  tls_keys: i64\n  tls_key_next: i64\n"
   bytes_push out "  exited: i64\n  exit_code: i64\n"
   bytes_push out "end\n\n"
 
@@ -2014,6 +2857,12 @@ io _ul_emit_runtime_prelude (out:bytes)
   bytes_push out "  io_write 2 \"ultralift: unsupported macOS syscall\\n\"\n"
   bytes_push out "  exit 138\n"
   bytes_push out "end\n\n"
+  if l.uses_simd != 0
+    ul_emit_simd_runtime out
+  end
+  if l.uses_shims != 0
+    ul_emit_shims_runtime out
+  end
   return 0
 end
 
@@ -2032,10 +2881,10 @@ io _ul_emit_hex_chunks (out:bytes, raw_p, file_off, dst_off, len)
         continue
       end
     end
-    # Emit non-zero chunk up to 64 bytes
+    # Emit non-zero chunk up to 512 bytes
     cstart = i
     cend = i
-    while cend < len && cend - cstart < 64
+    while cend < len && cend - cstart < 512
       if (ptr_read_u8 raw_p (file_off + cend)) == 0
         z = cend
         while z < len && z - cend < 16 && (ptr_read_u8 raw_p (file_off + z)) == 0
@@ -2092,7 +2941,7 @@ io _ul_emit_state_init (l:UlLifter, out:bytes, is_fn_mode)
   end
 
   if is_fn_mode != 0 && has_full != 0 && (full_hi - full_lo) > 262144
-    # In --fn mode on large binaries (e.g. 4.5MB Blood binaries), map only referenced pages
+    # In --fn mode on large binaries, map only referenced pages
     if l.has_ref_va != 0 && (l.ref_max_va - l.ref_min_va) <= 262144
       img_lo = l.ref_min_va
       img_hi = l.ref_max_va
@@ -2105,12 +2954,13 @@ io _ul_emit_state_init (l:UlLifter, out:bytes, is_fn_mode)
   end
 
   img_size = if has_img != 0 then (img_hi - img_lo) else 0 end
-  stack_size = 262144
-  heap_size = if is_fn_mode != 0 then 65536 else 1048576 end
+  stack_size = if l.uses_shims != 0 then 1048576 else 262144 end
+  heap_size = if is_fn_mode != 0 then 65536 elif l.uses_shims != 0 then 4194304 else 1048576 end
   total_mem = img_size + stack_size + heap_size
   # Place virtual stack and heap well above typical Mach-O image addresses
   stack_base = if has_img != 0 && img_hi > 0x200000000 then ((img_hi + 0x1000000) & (-4096)) else 0x200000000 end
   heap_base = stack_base + 0x10000000
+  tls_base = if m.thread_data_va >= 0 then m.thread_data_va elif m.thread_bss_va >= 0 then m.thread_bss_va else 0 end
 
   bytes_push out "io __ul_state_new ()\n"
   bytes_push out "  st = alloc UlState\n"
@@ -2140,8 +2990,25 @@ io _ul_emit_state_init (l:UlLifter, out:bytes, is_fn_mode)
   bytes_push_i64 out (img_size + stack_size)
   bytes_push out "\n  st.sp = "
   _ul_emit_i64 out (stack_base + stack_size - 64)
-  bytes_push out "\n  st.mmap_va = vec_new 4; st.mmap_end = vec_new 4; st.mmap_ptr = vec_new 4; st.mmap_bufs = vec_new 4\n"
-  bytes_push out "  st.vfd_open = 0; st.exited = 0; st.exit_code = 0\n"
+  bytes_push out "\n  st.mmap_va = vec_new 8; st.mmap_end = vec_new 8; st.mmap_ptr = vec_new 8; st.mmap_bufs = vec_new 8\n"
+  bytes_push out "  st.mmap_next = "
+  _ul_emit_i64 out (heap_base + 0x10000000)
+  bytes_push out "\n  st.vfd_open = 0; st.exited = 0; st.exit_code = 0\n"
+  bytes_push out "  st.vfd_bufs = vec_new 8; st.vfd_poss = vec_new 8; st.vfd_opens = vec_new 8\n"
+  bytes_push out "  st.tls_base = "
+  _ul_emit_i64 out tls_base
+  bytes_push out "\n"
+  if l.uses_simd != 0
+    bytes_push out "  vb = bytes_new 528; mem_set (bytes_ptr vb) 0 512; st.vregs_buf = vb; st.vregs = bytes_ptr vb\n"
+    bytes_push out "  vt = bytes_new 48; mem_set (bytes_ptr vt) 0 32; st.vtmp_buf = vt; st.vtmp = bytes_ptr vt\n"
+  end
+  if l.uses_shims != 0
+    bytes_push out "  tk = bytes_new 528; mem_set (bytes_ptr tk) 0 512; st.tls_keys_buf = tk; st.tls_keys = bytes_ptr tk; st.tls_key_next = 1\n"
+    bytes_push out "  st.errno_va = __ul_alloc_aligned st 64 16\n"
+    bytes_push out "  env_arr = __ul_alloc_aligned st 16 16; __ul_st64 st env_arr 0\n"
+    bytes_push out "  st.env_ptr_va = __ul_alloc_aligned st 16 16; __ul_st64 st st.env_ptr_va env_arr\n"
+    bytes_push out "  st.errstr_va = __ul_alloc_aligned st 16 16; mem_copy (__ul_v2p st st.errstr_va) \"error\" 5\n"
+  end
 
   # Populate initialized data/rodata slices inside [img_lo, img_hi)
   if has_img != 0 && img_size > 0
@@ -2158,13 +3025,45 @@ io _ul_emit_state_init (l:UlLifter, out:bytes, is_fn_mode)
       lo = if sc.addr > img_lo then sc.addr else img_lo end
       hi = if sc.addr + sc.size < img_hi then (sc.addr + sc.size) else img_hi end
       if hi > lo
-        # Skip __text bytes unless literal loads exist or whole-binary small section
+        # Skip large __text code section (literal pool entries emitted separately below)
         if (str_eq sc.sectname "__text") != 0 && (hi - lo) > 16384
           continue
         end
         foff = sc.offset + (lo - sc.addr)
         doff = lo - img_lo
         _ul_emit_hex_chunks out raw_p foff doff (hi - lo)
+      end
+    end
+    # Emit any PC-relative literal pool references inside large __text
+    for li in 0..(vec_len l.lit_vas)
+      lva = vec_get l.lit_vas li
+      lsz = vec_get l.lit_szs li
+      if lva >= img_lo && lva + lsz <= img_hi && lva >= m.text_vmaddr && lva + lsz <= m.text_vmaddr + m.text_size
+        foff = m.text_fileoff + (lva - m.text_vmaddr)
+        _ul_emit_hex_chunks out raw_p foff (lva - img_lo) lsz
+      end
+    end
+    # Apply LC_DYLD_CHAINED_FIXUPS rebases & binds inside [img_lo, img_hi)
+    for ri in 0..(vec_len m.rebase_vas)
+      rva = vec_get m.rebase_vas ri
+      rtgt = vec_get m.rebase_tgts ri
+      if rva >= img_lo && rva + 8 <= img_hi
+        bytes_push out "  __ul_st64 st "
+        _ul_emit_i64 out rva
+        bytes_push out " "
+        _ul_emit_i64 out rtgt
+        bytes_push_u8 out 10
+      end
+    end
+    for bi in 0..(vec_len m.bind_vas)
+      bva = vec_get m.bind_vas bi
+      btgt = vec_get m.bind_tgts bi
+      if bva >= img_lo && bva + 8 <= img_hi
+        bytes_push out "  __ul_st64 st "
+        _ul_emit_i64 out bva
+        bytes_push out " "
+        _ul_emit_i64 out btgt
+        bytes_push_u8 out 10
       end
     end
   end
@@ -2220,13 +3119,31 @@ io ul_lift_macho (m:UlMachO, opt:UlLiftOptions)
   l.fn_queue = vec_new 16
   l.fn_seen = map_new
   l.fn_units = vec_new 16
+  l.lit_vas = vec_new 8
+  l.lit_szs = vec_new 8
   l.ref_min_va = 0
   l.ref_max_va = 0
   l.has_ref_va = 0
+  l.uses_simd = 0
+  l.uses_shims = 0
+  l.uses_indirect = 0
   l.total_insns = 0
   l.total_blocks = 0
 
   _ul_enqueue_fn l entry_va
+  if is_fn_mode == 0
+    # Seed __TEXT,__init_offsets constructors and rebased code function pointers (vtables/tables)
+    for ii in 0..(vec_len m.init_vas)
+      _ul_enqueue_fn l (vec_get m.init_vas ii)
+    end
+    for ri in 0..(vec_len m.rebase_tgts)
+      rtgt = vec_get m.rebase_tgts ri
+      if (ul_macho_is_fn_start m rtgt) != 0 && (_ul_is_runtime_trap_sym m rtgt) == 0
+        _ul_enqueue_fn l rtgt
+      end
+    end
+  end
+
   qi = 0
   while qi < (vec_len l.fn_queue)
     fva = vec_get l.fn_queue qi
@@ -2240,13 +3157,21 @@ io ul_lift_macho (m:UlMachO, opt:UlLiftOptions)
     vec_push l.fn_units fn_u
   end
 
+  if l.uses_indirect != 0 && (vec_len m.all_stub_vas) > 0
+    l.uses_shims = 1
+  end
+
   out:bytes = res.code
-  _ul_emit_runtime_prelude out
+  _ul_emit_runtime_prelude l out
   _ul_emit_state_init l out is_fn_mode
 
   for i in 0..(vec_len l.fn_units)
     fn_u:UlFnUnit = vec_get l.fn_units i
     _ul_emit_fn l fn_u out
+  end
+
+  if l.uses_indirect != 0
+    _ul_emit_indirect_dispatch l out
   end
 
   # Emit clean runnable entrypoint
@@ -2269,7 +3194,21 @@ io ul_lift_macho (m:UlMachO, opt:UlLiftOptions)
   else
     bytes_push out "io main ()\n"
     bytes_push out "  st:UlState = __ul_state_new\n"
-    bytes_push out "  st.x0 = 1\n"
+    if l.uses_shims != 0
+      bytes_push out "  __ul_init_argv st\n"
+      if (vec_len m.init_vas) > 0
+        bytes_push out "  __ac = st.x0; __av = st.x1\n"
+        for ii in 0..(vec_len m.init_vas)
+          bytes_push out "  "
+          _ul_emit_fn_name out (vec_get m.init_vas ii)
+          bytes_push out " st\n"
+          bytes_push out "  if st.exited != 0; return st.exit_code; end\n"
+        end
+        bytes_push out "  st.x0 = __ac; st.x1 = __av\n"
+      end
+    else
+      bytes_push out "  st.x0 = 1\n"
+    end
     bytes_push out "  "
     _ul_emit_fn_name out entry_va
     bytes_push out " st\n"

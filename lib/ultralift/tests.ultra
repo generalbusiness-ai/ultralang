@@ -4,6 +4,7 @@
 use ./macho
 use ./arm64_decode
 use ./audit
+use ./shims_rt
 use ./lifter
 use binfmt/arm64
 use binfmt/macho
@@ -153,24 +154,58 @@ test ultralift_arm64_decode_all_major_families
   assert_eq (ul_arm64_decode 0xd65f03c0 pc ins) 1
   assert_eq ins.op Arm64Op.Ret
 
-  # SIMD/FP instruction (FMOV D0, X0 = 0x9e670000) classified as SimdFp
-  assert_eq (ul_arm64_decode 0x9e670000 pc ins) 0
-  assert_eq ins.unsup_kind Arm64UnsupKind.SimdFp
+  # Lifted SIMD/FP transfer: FMOV D0, X0 = 0x9e670000
+  assert_eq (ul_arm64_decode 0x9e670000 pc ins) 1
+  assert_eq ins.op Arm64Op.VFmov
+  assert_eq ins.sf 1
+  assert_eq ins.imm 1
 
-  # Atomic instruction (LDAXR X0, [X1] = 0xc85ffc20) classified as Atomic
-  assert_eq (ul_arm64_decode 0xc85ffc20 pc ins) 0
-  assert_eq ins.unsup_kind Arm64UnsupKind.Atomic
+  # Lifted Atomic load-acquire exclusive: LDAXR X0, [X1] = 0xc85ffc20
+  assert_eq (ul_arm64_decode 0xc85ffc20 pc ins) 1
+  assert_eq ins.op Arm64Op.LdrImm
 
-  # Indirect branch (BLR X8 = 0xd63f0100) decoded as Blr with IndirectBranch tag
+  # Lifted Atomic CAS: CASAL X11, X10, [X8] = 0xc8ebfd0a
+  assert_eq (ul_arm64_decode 0xc8ebfd0a pc ins) 1
+  assert_eq ins.op Arm64Op.Cas
+  assert_eq ins.mem_size 8
+  assert_eq ins.rm 11
+  assert_eq ins.rd 10
+  assert_eq ins.rn 8
+
+  # Lifted LSE Atomic RMW: LDADDAL X9, X8, [X8] = 0xf8e90108
+  assert_eq (ul_arm64_decode 0xf8e90108 pc ins) 1
+  assert_eq ins.op Arm64Op.AtomicRmw
+  assert_eq ins.imm 0
+  assert_eq ins.rm 9
+  assert_eq ins.rd 8
+  assert_eq ins.rn 8
+
+  # Lifted NEON: CMEQ.16B V2, V1, V0 = 0x6e208c22, ADDP.16B = 0x4e22bc63, TBL.16B = 0x4e150215
+  assert_eq (ul_arm64_decode 0x6e208c22 pc ins) 1
+  assert_eq ins.op Arm64Op.VBinOp
+  assert_eq (ul_arm64_decode 0x4e22bc63 pc ins) 1
+  assert_eq ins.op Arm64Op.VBinOp
+  assert_eq (ul_arm64_decode 0x4e150215 pc ins) 1
+  assert_eq ins.op Arm64Op.VTbl
+
+  # Lifted Indirect branch: BLR X8 = 0xd63f0100
   assert_eq (ul_arm64_decode 0xd63f0100 pc ins) 1
   assert_eq ins.op Arm64Op.Blr
-  assert_eq ins.unsup_kind Arm64UnsupKind.IndirectBranch
+  assert_eq ins.unsup_kind Arm64UnsupKind.None
+
+  # Unimplemented FP arithmetic (FDIV D0, D1, D2 = 0x1e621820) stays fail-closed SimdFp
+  assert_eq (ul_arm64_decode 0x1e621820 pc ins) 0
+  assert_eq ins.unsup_kind Arm64UnsupKind.SimdFp
+
+  # Unimplemented system register read (MRS X0, TPIDR_EL0 = 0xd53bd040) stays fail-closed SysReg
+  assert_eq (ul_arm64_decode 0xd53bd040 pc ins) 0
+  assert_eq ins.unsup_kind Arm64UnsupKind.SysReg
 end
 
-test ultralift_fail_closed_on_unsupported_and_indirect_branches
-  # Binary containing a reachable SIMD instruction must fail closed with diagnostic
+test ultralift_fail_closed_on_unsupported_opcodes
+  # Binary containing an unimplemented FP instruction (FDIV) must fail closed with diagnostic
   code1 = bytes_new 32
-  arm64_emit code1 0x9e670000 # fmov d0, x0
+  arm64_emit code1 0x1e621820 # fdiv d0, d1, d2
   arm64_ret code1
   exe1 = _ut_build_exe code1 (bytes_new 8)
   m1:UlMachO = ul_macho_parse exe1
@@ -179,9 +214,9 @@ test ultralift_fail_closed_on_unsupported_and_indirect_branches
   assert_eq r1.ok 0
   assert ((bytes_len r1.err) > 0)
 
-  # Binary containing a reachable BLR X8 must fail closed
+  # Binary containing a privileged system register read (MRS) must fail closed
   code2 = bytes_new 32
-  arm64_blr code2 8
+  arm64_emit code2 0xd53bd040 # mrs x0, tpidr_el0
   arm64_ret code2
   exe2 = _ut_build_exe code2 (bytes_new 8)
   m2:UlMachO = ul_macho_parse exe2
@@ -202,21 +237,96 @@ test ultralift_fail_closed_on_unsupported_and_indirect_branches
   r3:UlLiftResult = ul_lift_macho m3 opt3
   assert_eq r3.ok 0
 
-  # Audit accurately counts liftable + SIMD + indirect instructions
-  code4 = bytes_new 32
+  # Audit accurately counts liftable (scalar + indirect + atomic + SIMD) vs unliftable (FP/SysReg)
+  code4 = bytes_new 64
   arm64_movz code4 0 1 0
-  arm64_emit code4 0x9e670000 # fmov d0, x0
-  arm64_blr code4 8
+  arm64_emit code4 0x9e670000 # fmov d0, x0 (lifted SIMD)
+  arm64_emit code4 0xc8ebfd0a # casal x11, x10, [x8] (lifted atomic)
+  arm64_blr code4 8           # blr x8 (lifted indirect)
+  arm64_emit code4 0x1e621820 # fdiv d0, d1, d2 (unliftable FP)
+  arm64_emit code4 0xd53bd040 # mrs x0, tpidr_el0 (unliftable SysReg)
   arm64_ret code4
   exe4 = _ut_build_exe code4 (bytes_new 8)
   m4:UlMachO = ul_macho_parse exe4
   assert_eq m4.ok 1
   st4:UlAuditStats = ul_audit_compute m4
-  assert_eq st4.total_insns 4
-  assert_eq st4.liftable_insns 2
+  assert_eq st4.total_insns 7
+  assert_eq st4.liftable_insns 5
+  assert_eq st4.simd_lifted_cnt 1
+  assert_eq st4.atomic_lifted_cnt 1
+  assert_eq st4.indirect_lifted_cnt 1
   assert_eq st4.simd_cnt 1
-  assert_eq st4.indirect_cnt 1
+  assert_eq st4.sysreg_cnt 1
   assert_eq st4.unknown_cnt 0
+
+  # Shim table rejects unknown dylib symbols (fail-closed) while accepting core POSIX shims
+  assert ((ul_shim_id "_malloc" 7) > 0)
+  assert ((ul_shim_id "__tlv_bootstrap" 15) > 0)
+  assert ((ul_shim_id "_openat" 7) > 0)
+  assert_eq (ul_shim_id "_totally_unmodeled_symbol_xyz" 29) 0
+end
+
+test ultralift_lifts_indirect_atomic_and_simd_to_multi_targets
+  # Exercises BLR indirect call + CASAL/LDADDAL/STLR/LDAR atomics + 128-bit NEON SIMD
+  # and proves cross-compilation to macOS ARM64, Linux ARM64/x86_64/RISC-V64, and WASI.
+  code = bytes_new 160
+  # entry (0): sub sp, sp, #32; mov x1, #10; str x1, [sp];
+  #   mov x2, #10; mov x3, #25; casal x2, x3, [sp];
+  #   mov x4, #5; ldaddal x4, x5, [sp];
+  #   ldr x0, [sp] (30); adr x8, helper (offset 64); blr x8;
+  #   add sp, sp, #32; mov x16, #1; svc #0x80
+  arm64_sub_imm code 31 31 32         # 0
+  arm64_movz code 1 10 0              # 4
+  arm64_emit code 0xf90003e1          # 8: str x1, [sp]
+  arm64_movz code 2 10 0              # 12
+  arm64_movz code 3 25 0              # 16
+  arm64_emit code 0xc8e2ffe3          # 20: casal x2, x3, [sp] (rs=2, rn=31, rt=3)
+  arm64_movz code 4 5 0               # 24
+  arm64_emit code 0xf8e403e5          # 28: ldaddal x4, x5, [sp] (rs=4, rn=31, rt=5)
+  arm64_emit code 0xf94003e0          # 32: ldr x0, [sp]
+  arm64_emit code 0x10000108          # 36: adr x8, +32 -> offset 68
+  arm64_blr code 8                    # 40: blr x8
+  arm64_add_imm code 31 31 32         # 44
+  arm64_movz code 16 1 0              # 48
+  arm64_emit code 0xd4001001          # 52: svc #0x80
+  arm64_nop code                      # 56
+  arm64_nop code                      # 60
+  arm64_nop code                      # 64
+  # helper (68): movi.16b v0, #1; add.16b v0, v0, v0; addv.8b b0, v0; umov.b w1, v0[0]; add x0, x0, x1; ret
+  arm64_emit code 0x4f00e420          # 68: movi.16b v0, #1
+  arm64_emit code 0x4e208400          # 72: add.16b v0, v0, v0
+  arm64_emit code 0x0e31b800          # 76: addv.8b b0, v0 (8 * 2 = 16)
+  arm64_emit code 0x0e013c01          # 80: umov.b w1, v0[0]
+  arm64_add code 0 0 1                # 84: x0 = x0 + 16
+  arm64_ret code                      # 88: ret
+
+  sym_names = bytes_new 32
+  sym_off = vec_new 4
+  sym_len = vec_new 4
+  sym_code = vec_new 4
+  vec_push sym_off (bytes_len sym_names); bytes_push sym_names "entry"; vec_push sym_len 5; vec_push sym_code 0
+  vec_push sym_off (bytes_len sym_names); bytes_push sym_names "helper"; vec_push sym_len 6; vec_push sym_code 68
+
+  exe = bytes_new 4096
+  macho_build_arm64_exe_symtab code (bytes_new 8) sym_names sym_off sym_len sym_code exe
+  m:UlMachO = ul_macho_parse exe
+  assert_eq m.ok 1
+  res:UlLiftResult = ul_lift_macho m (ul_lift_options_default)
+  assert_eq res.ok 1
+  assert_eq res.fn_count 2
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr res.code) (bytes_len res.code)) 1
+  img_mac:bytes = native_target_emit u 0
+  img_la64:bytes = native_target_emit u 3
+  img_lx64:bytes = native_target_emit u 4
+  img_rv64:bytes = native_target_emit u 5
+  img_wasi:bytes = native_target_emit u 9
+  assert (img_mac != 0 && (bytes_len img_mac) > 0)
+  assert (img_la64 != 0 && (bytes_len img_la64) > 0)
+  assert (img_lx64 != 0 && (bytes_len img_lx64) > 0)
+  assert (img_rv64 != 0 && (bytes_len img_rv64) > 0)
+  assert (img_wasi != 0 && (bytes_len img_wasi) > 0)
 end
 
 test ultralift_lifts_loop_call_and_compiles_to_multi_targets

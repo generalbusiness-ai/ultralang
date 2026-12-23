@@ -15,6 +15,8 @@ const UL_LC_FUNCTION_STARTS = 0x26
 const UL_LC_LOAD_WEAK_DYLIB = 0x80000018
 const UL_LC_REEXPORT_DYLIB = 0x8000001f
 const UL_LC_MAIN = 0x80000028
+const UL_LC_DYLD_CHAINED_FIXUPS = 0x80000034
+const UL_SYNTH_STUB_BASE = 0x1f0000000
 
 struct UlSegment
   name: i64        # bytes
@@ -58,9 +60,16 @@ struct UlMachO
   sym_by_name: i64       # map<name -> addr>
   sym_by_addr: i64       # map<hex_addr -> idx in symbols>
   stub_by_addr: i64      # map<hex_addr -> bytes name>
+  stub_va_by_name: i64   # map<name -> va>
+  all_stub_vas: i64      # vec<i64> all known stub/bind VAs
   dylibs: i64            # vec<bytes>
   fn_starts: i64         # vec<i64> sorted unique function start vmaddrs
   fn_start_map: i64      # map<hex_addr -> 1>
+  init_vas: i64          # vec<i64> constructor VAs from __TEXT,__init_offsets
+  rebase_vas: i64        # vec<i64> fixup locations for rebases
+  rebase_tgts: i64       # vec<i64> target VAs for rebases
+  bind_vas: i64          # vec<i64> fixup locations for binds
+  bind_tgts: i64         # vec<i64> target stub/synthetic VAs for binds
   text_seg_vmaddr: i64
   text_vmaddr: i64
   text_size: i64
@@ -70,6 +79,13 @@ struct UlMachO
   stubs_size: i64
   stubs_reserved1: i64
   stubs_stride: i64
+  init_offsets_off: i64
+  init_offsets_size: i64
+  thread_data_va: i64
+  thread_data_off: i64
+  thread_data_size: i64
+  thread_bss_va: i64
+  thread_bss_size: i64
   entry_vmaddr: i64
   has_entry: i64
   symoff: i64
@@ -80,6 +96,9 @@ struct UlMachO
   nindirectsyms: i64
   fnstarts_off: i64
   fnstarts_size: i64
+  fixups_off: i64
+  fixups_size: i64
+  next_synth_stub: i64
 end
 
 io _ul_span_ok (total, off, len)
@@ -195,9 +214,16 @@ io ul_macho_parse (raw:bytes)
   m.sym_by_name = map_new
   m.sym_by_addr = map_new
   m.stub_by_addr = map_new
+  m.stub_va_by_name = map_new
+  m.all_stub_vas = vec_new 64
   m.dylibs = vec_new 8
   m.fn_starts = vec_new 64
   m.fn_start_map = map_new
+  m.init_vas = vec_new 4
+  m.rebase_vas = vec_new 64
+  m.rebase_tgts = vec_new 64
+  m.bind_vas = vec_new 64
+  m.bind_tgts = vec_new 64
   m.text_seg_vmaddr = -1
   m.text_vmaddr = -1
   m.text_size = 0
@@ -207,6 +233,13 @@ io ul_macho_parse (raw:bytes)
   m.stubs_size = 0
   m.stubs_reserved1 = 0
   m.stubs_stride = 0
+  m.init_offsets_off = 0
+  m.init_offsets_size = 0
+  m.thread_data_va = -1
+  m.thread_data_off = 0
+  m.thread_data_size = 0
+  m.thread_bss_va = -1
+  m.thread_bss_size = 0
   m.entry_vmaddr = -1
   m.has_entry = 0
   m.symoff = 0
@@ -217,6 +250,9 @@ io ul_macho_parse (raw:bytes)
   m.nindirectsyms = 0
   m.fnstarts_off = 0
   m.fnstarts_size = 0
+  m.fixups_off = 0
+  m.fixups_size = 0
+  m.next_synth_stub = UL_SYNTH_STUB_BASE
 
   if raw == 0
     return _ul_macho_fail m "empty input buffer" 18
@@ -322,6 +358,19 @@ io ul_macho_parse (raw:bytes)
           m.stubs_reserved1 = sc.reserved1
           m.stubs_stride = if sc.reserved2 > 0 then sc.reserved2 else 12 end
         end
+        if (str_eq sc.segname "__TEXT") != 0 && (str_eq sc.sectname "__init_offsets") != 0
+          m.init_offsets_off = sc.offset
+          m.init_offsets_size = sc.size
+        end
+        if (str_eq sc.segname "__DATA") != 0 && (str_eq sc.sectname "__thread_data") != 0
+          m.thread_data_va = sc.addr
+          m.thread_data_off = sc.offset
+          m.thread_data_size = sc.size
+        end
+        if (str_eq sc.segname "__DATA") != 0 && (str_eq sc.sectname "__thread_bss") != 0
+          m.thread_bss_va = sc.addr
+          m.thread_bss_size = sc.size
+        end
         vec_push m.sections sc
       end
     elif cmd == UL_LC_MAIN
@@ -364,6 +413,15 @@ io ul_macho_parse (raw:bytes)
       m.fnstarts_size = _ul_u32 p (cur + 12)
       if m.fnstarts_size > 0 && (_ul_span_ok n m.fnstarts_off m.fnstarts_size) == 0
         return _ul_macho_fail m "out-of-bounds LC_FUNCTION_STARTS table" 38
+      end
+    elif cmd == UL_LC_DYLD_CHAINED_FIXUPS
+      if cmdsize != 16
+        return _ul_macho_fail m "malformed LC_DYLD_CHAINED_FIXUPS command size" 45
+      end
+      m.fixups_off = _ul_u32 p (cur + 8)
+      m.fixups_size = _ul_u32 p (cur + 12)
+      if m.fixups_size > 0 && (_ul_span_ok n m.fixups_off m.fixups_size) == 0
+        return _ul_macho_fail m "out-of-bounds LC_DYLD_CHAINED_FIXUPS table" 42
       end
     elif cmd == UL_LC_LOAD_DYLIB || cmd == UL_LC_LOAD_WEAK_DYLIB || cmd == UL_LC_REEXPORT_DYLIB
       if cmdsize < 24
@@ -483,11 +541,111 @@ io ul_macho_parse (raw:bytes)
           saddr = m.stubs_vmaddr + k * m.stubs_stride
           ul_hex_key saddr key
           map_set m.stub_by_addr key sym.name
+          if (map_has m.stub_va_by_name sym.name) == 0
+            map_set_i64 m.stub_va_by_name sym.name saddr
+          end
+          vec_push m.all_stub_vas saddr
         end
       end
     end
   end
 
+  # Parse __TEXT,__init_offsets (u32 offsets from __TEXT vmaddr)
+  if m.init_offsets_size >= 4
+    ninit = m.init_offsets_size / 4
+    for ii in 0..ninit
+      ioff = _ul_u32 p (m.init_offsets_off + ii * 4)
+      iva = m.text_seg_vmaddr + ioff
+      if iva >= m.text_vmaddr && iva < m.text_vmaddr + m.text_size && ((iva - m.text_vmaddr) & 3) == 0
+        vec_push m.init_vas iva
+        _ul_add_fn_start m iva key
+      end
+    end
+  end
+
+  # Parse LC_DYLD_CHAINED_FIXUPS (DYLD_CHAINED_PTR_64 / DYLD_CHAINED_PTR_64_OFFSET)
+  if m.fixups_size >= 28
+    fo = m.fixups_off
+    fend = fo + m.fixups_size
+    starts_off = _ul_u32 p (fo + 4)
+    imports_off = _ul_u32 p (fo + 8)
+    syms_off = _ul_u32 p (fo + 12)
+    imports_cnt = _ul_u32 p (fo + 16)
+    imports_fmt = _ul_u32 p (fo + 20)
+    # Build import symbol name table (format 1 = DYLD_CHAINED_IMPORT, 4 bytes each)
+    imp_names = vec_new (imports_cnt + 1)
+    if imports_fmt == 1 && (_ul_span_ok m.fixups_size imports_off (imports_cnt * 4)) != 0
+      for ii in 0..imports_cnt
+        raw_imp = _ul_u32 p (fo + imports_off + ii * 4)
+        name_off = ushr raw_imp 9
+        nm = _ul_read_cstr_bounded p (fo + syms_off + name_off) fend
+        vec_push imp_names (if nm != 0 then nm else (bytes_new 1) end)
+      end
+    end
+    # Walk dyld_chained_starts_in_image
+    if (_ul_span_ok m.fixups_size starts_off 4) != 0
+      seg_cnt = _ul_u32 p (fo + starts_off)
+      if seg_cnt <= (vec_len m.segments) && (_ul_span_ok m.fixups_size (starts_off + 4) (seg_cnt * 4)) != 0
+        for sgi in 0..seg_cnt
+          sgo = _ul_u32 p (fo + starts_off + 4 + sgi * 4)
+          if sgo == 0; continue; end
+          sbase = fo + starts_off + sgo
+          if sbase + 22 > fend; continue; end
+          page_sz = ptr_read_u16 p (sbase + 4)
+          ptr_fmt = ptr_read_u16 p (sbase + 6)
+          seg_foff = _ul_u64 p (sbase + 8)
+          page_cnt = ptr_read_u16 p (sbase + 20)
+          if page_sz <= 0 || sbase + 22 + page_cnt * 2 > fend; continue; end
+          seg:UlSegment = vec_get m.segments sgi
+          for pi in 0..page_cnt
+            pstart = ptr_read_u16 p (sbase + 22 + pi * 2)
+            if pstart == 0xffff; continue; end
+            cur_fo = seg_foff + pi * page_sz + pstart
+            steps = 0
+            while cur_fo + 8 <= n && steps < 65536
+              steps += 1
+              val = _ul_u64 p cur_fo
+              fix_va = seg.vmaddr + (cur_fo - seg.fileoff)
+              is_bind = (ushr val 63) & 1
+              nxt = (ushr val 51) & 0xfff
+              if is_bind != 0
+                ord = val & 0xffffff
+                if ord >= 0 && ord < (vec_len imp_names)
+                  sn:bytes = vec_get imp_names ord
+                  sva = -1
+                  if (map_has m.stub_va_by_name sn) != 0
+                    sva = map_get_i64 m.stub_va_by_name sn (-1)
+                  else
+                    sva = m.next_synth_stub
+                    m.next_synth_stub += 4
+                    ul_hex_key sva key
+                    map_set m.stub_by_addr key sn
+                    map_set_i64 m.stub_va_by_name sn sva
+                    vec_push m.all_stub_vas sva
+                  end
+                  vec_push m.bind_vas fix_va
+                  vec_push m.bind_tgts sva
+                end
+              else
+                tgt_raw = val & 0xfffffffff
+                tgt_va = if ptr_fmt == 6 then (m.text_seg_vmaddr + tgt_raw) else tgt_raw end
+                vec_push m.rebase_vas fix_va
+                vec_push m.rebase_tgts tgt_va
+                if tgt_va >= m.text_vmaddr && tgt_va < m.text_vmaddr + m.text_size && ((tgt_va - m.text_vmaddr) & 3) == 0
+                  _ul_add_fn_start m tgt_va key
+                end
+              end
+              if nxt == 0; break; end
+              cur_fo += nxt * 4
+            end
+          end
+        end
+      end
+    end
+  end
+
+  vec_sort m.fn_starts
+  vec_sort m.all_stub_vas
   m.ok = 1
   return m
 end
@@ -541,11 +699,39 @@ io ul_macho_stub_name_at (m:UlMachO, va)
 end
 
 io ul_macho_is_stub (m:UlMachO, va)
-  if m.stubs_vmaddr < 0 || m.stubs_size <= 0; return 0; end
-  if va >= m.stubs_vmaddr && va < m.stubs_vmaddr + m.stubs_size
+  if m.stubs_vmaddr >= 0 && m.stubs_size > 0
+    if va >= m.stubs_vmaddr && va < m.stubs_vmaddr + m.stubs_size
+      return 1
+    end
+  end
+  if va >= UL_SYNTH_STUB_BASE && va < m.next_synth_stub
     return 1
   end
   return 0
+end
+
+# Read a byte / u16 / u32 / i64 from any file-backed section by virtual address.
+# Returns -1 if the virtual address is not backed in the file.
+io ul_macho_va_to_fileoff (m:UlMachO, va)
+  for i in 0..(vec_len m.segments)
+    seg:UlSegment = vec_get m.segments i
+    if seg.filesize > 0 && va >= seg.vmaddr && va < seg.vmaddr + seg.filesize
+      return seg.fileoff + (va - seg.vmaddr)
+    end
+  end
+  return -1
+end
+
+io ul_macho_read_u8_va (m:UlMachO, va)
+  off = ul_macho_va_to_fileoff m va
+  if off < 0 || off >= (bytes_len m.raw); return -1; end
+  return ptr_read_u8 (bytes_ptr m.raw) off
+end
+
+io ul_macho_read_u16_va (m:UlMachO, va)
+  off = ul_macho_va_to_fileoff m va
+  if off < 0 || off + 2 > (bytes_len m.raw); return -1; end
+  return ptr_read_u16 (bytes_ptr m.raw) off
 end
 
 io ul_macho_is_fn_start (m:UlMachO, va)
