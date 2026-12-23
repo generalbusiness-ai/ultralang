@@ -9295,7 +9295,18 @@ io __u_append_z_rt (out:bytes)
 # into standard `io` routines `__finit_<name>`, `__fstep_<name>`, and `__fiber_dispatch`
 # BEFORE tokenization/IR compilation (0 new IR opcodes across all 6 zero-cc targets).
 
+# The synthesized entry points stay registered alongside the dispatcher.
+# Record lexical scope by actual emitted header offset, never by spelling.
+struct __UFiberHeader (offset, owner)
+
+io __uf_mark_header (headers:vec, out:bytes, owner)
+  h = alloc __UFiberHeader
+  h.offset = bytes_len out
+  h.owner = owner
+  vec_push headers h
+
 struct __UFiberCfg
+  owner: i64
   pool: i64
   st_off: i64
   st_len: i64
@@ -10196,7 +10207,7 @@ io __uf_emit_dispatch_bb (g:__UFiberCfg, out:bytes, lo, hi, n2o:i64[], o2n:i64[]
   bytes_push out "  end\n" 6
   return 0
 
-io __uf_emit_fiber (g:__UFiberCfg, fn_p, fn_l, fh_p, fh_l, kind_id, out:bytes)
+io __uf_emit_fiber (g:__UFiberCfg, fn_p, fn_l, fh_p, fh_l, kind_id, out:bytes, headers:vec)
   if (__uf_match_blocks g) == 0; return 0; end
   entry_bb = __uf_new_bb g 0 (-1) 0
   g.cur_bb = entry_bb
@@ -10347,6 +10358,7 @@ io __uf_emit_fiber (g:__UFiberCfg, fn_p, fn_l, fh_p, fh_l, kind_id, out:bytes)
   end
   frame_bytes = ((40 + (slot_cnt << 3) + 15) >> 4) << 4
   # Emit `io __finit_<name> (<params>)`
+  __uf_mark_header headers out g.owner
   bytes_push out "io __finit_" 11
   bytes_push out fn_p fn_l
   bytes_push_u8 out ' '
@@ -10367,6 +10379,7 @@ io __uf_emit_fiber (g:__UFiberCfg, fn_p, fn_l, fh_p, fh_l, kind_id, out:bytes)
   end
   bytes_push out "  return __ff_frame\nend\n" 24
   # Emit `io __fstep_<name> (__ff_frame, __ff_resume)`
+  __uf_mark_header headers out g.owner
   bytes_push out "io __fstep_" 11
   bytes_push out fn_p fn_l
   bytes_push out " (__ff_frame, __ff_resume)\n  __ff_st = ptr_read_i64 __ff_frame 0\n  if __ff_st < 0; return 0; end\n  if __ff_st > " 112
@@ -10526,6 +10539,11 @@ io __uf_push_split_stmts (g:__UFiberCfg, p, l, depth_ref:i64[])
 # Returns: 2 (no `fiber` declarations found; caller keeps original source),
 #          1 (lowered >= 1 fiber into `out`), or 0 (error written to `err_buf`).
 io __u_lower_fibers_src (src_p, src_l, out:bytes, err_buf)
+  return __uf_lower_scoped src_p src_l out err_buf (vec_new 8)
+
+io __uf_lower_scoped (src_p, src_l, out:bytes, err_buf, headers:vec)
+  scope = alloc __UComp
+  scope.cur_mod = 0
   gen_buf = bytes_new 2048
   f_names = bytes_new 256
   f_no = vec_new 16
@@ -10539,17 +10557,18 @@ io __u_lower_fibers_src (src_p, src_l, out:bytes, err_buf)
   cur_fhdr = bytes_new 128
 
   for_lines lp ll in src_p src_l
+    mod_line = ll >= 7 && (mem_eq lp "#@mod " 6) != 0
     eff_l = __uf_strip_comment lp ll
     ts = __uf_trim_s lp 0 eff_l
     te = __uf_trim_e lp ts eff_l
     tl = te - ts
     tp = lp + ts
     if in_fiber != 0
-      if tl == 0
+      if tl == 0 && mod_line == 0
         continue
       end
-      if depth_ref[0] == 0 && (__uf_is_top_kw tp tl) != 0
-        if (__uf_emit_fiber cur_g (bytes_ptr cur_fname) (bytes_len cur_fname) (bytes_ptr cur_fhdr) (bytes_len cur_fhdr) (f_cnt - 1) gen_buf) == 0
+      if mod_line != 0 || (depth_ref[0] == 0 && (__uf_is_top_kw tp tl) != 0)
+        if (__uf_emit_fiber cur_g (bytes_ptr cur_fname) (bytes_len cur_fname) (bytes_ptr cur_fhdr) (bytes_len cur_fhdr) (f_cnt - 1) gen_buf headers) == 0
           return 0
         end
         in_fiber = 0
@@ -10559,7 +10578,7 @@ io __u_lower_fibers_src (src_p, src_l, out:bytes, err_buf)
       else
         closed = __uf_push_split_stmts cur_g tp tl depth_ref
         if closed != 0
-          if (__uf_emit_fiber cur_g (bytes_ptr cur_fname) (bytes_len cur_fname) (bytes_ptr cur_fhdr) (bytes_len cur_fhdr) (f_cnt - 1) gen_buf) == 0
+          if (__uf_emit_fiber cur_g (bytes_ptr cur_fname) (bytes_len cur_fname) (bytes_ptr cur_fhdr) (bytes_len cur_fhdr) (f_cnt - 1) gen_buf headers) == 0
             return 0
           end
           in_fiber = 0
@@ -10567,6 +10586,7 @@ io __u_lower_fibers_src (src_p, src_l, out:bytes, err_buf)
         continue
       end
     end
+    if mod_line != 0; __u_parse_mod_directive scope lp ll 0 0; end
     # Check for top-level `fiber <name> (<params>)` declaration
     if tl >= 9 && (__uf_kw_starts tp tl "fiber" 5) != 0 && (__uf_is_assign_after tp tl 5) == 0
       ns = __uf_trim_s tp 5 tl
@@ -10594,6 +10614,7 @@ io __u_lower_fibers_src (src_p, src_l, out:bytes, err_buf)
         vec_push f_nl (ne - ns)
         f_cnt += 1
         cur_g = __uf_new err_buf
+        cur_g.owner = scope.cur_mod
         bytes_clear cur_fname
         bytes_push cur_fname (tp + ns) (ne - ns)
         bytes_clear cur_fhdr
@@ -10609,7 +10630,7 @@ io __u_lower_fibers_src (src_p, src_l, out:bytes, err_buf)
   end
 
   if in_fiber != 0
-    if (__uf_emit_fiber cur_g (bytes_ptr cur_fname) (bytes_len cur_fname) (bytes_ptr cur_fhdr) (bytes_len cur_fhdr) (f_cnt - 1) gen_buf) == 0
+    if (__uf_emit_fiber cur_g (bytes_ptr cur_fname) (bytes_len cur_fname) (bytes_ptr cur_fhdr) (bytes_len cur_fhdr) (f_cnt - 1) gen_buf headers) == 0
       return 0
     end
   end
@@ -10619,6 +10640,10 @@ io __u_lower_fibers_src (src_p, src_l, out:bytes, err_buf)
   end
 
   bytes_push_u8 out 10
+  for idx in 0..(vec_len headers)
+    h:__UFiberHeader = headers[idx]
+    h.offset += bytes_len out
+  end
   bytes_push out (bytes_ptr gen_buf) (bytes_len gen_buf)
   bytes_push out "io __fiber_dispatch (__ff_frame, __ff_resume)\n  if __ff_frame == 0; return 0; end\n  __ff_kind = ptr_read_i64 __ff_frame 32\n  if __ff_kind < 0 || __ff_kind >= " 158
   bytes_push_i64 out f_cnt
@@ -10783,9 +10808,11 @@ io __u_resolve_struct_layout (c:__UComp, src_p, target_sid)
 
 io __u_compile_raw (src_p, src_l, err_buf)
   fib_src = 0
+  fiber_headers = vec_new 8
+  next_header = 0
   if (__u_src_uses_ident src_p src_l "fiber" 5) != 0
     fib_src = bytes_new (src_l + 4096)
-    f_res = __u_lower_fibers_src src_p src_l fib_src err_buf
+    f_res = __uf_lower_scoped src_p src_l fib_src err_buf fiber_headers
     if f_res == 0
       c_ferr = alloc __UComp
       c_ferr.had_err = 1
@@ -11697,7 +11724,15 @@ io __u_compile_raw (src_p, src_l, err_buf)
         __u_sym_set c c.io_fn_map fnp fnl fid
       end
       fm_f:vec = c.fn_mod; fip_f:vec = c.fn_is_pure
-      vec_push fm_f c.cur_mod; vec_push fip_f is_p_fn
+      body_mod = c.cur_mod
+      if next_header < (vec_len fiber_headers)
+        fh:__UFiberHeader = fiber_headers[next_header]
+        if fh.offset == lp - src_p
+          body_mod = fh.owner
+          next_header += 1
+        end
+      end
+      vec_push fm_f body_mod; vec_push fip_f is_p_fn
       fb:bytes = c.fn_names
       fo:vec = c.fn_name_off
       fl:vec = c.fn_name_len
@@ -11757,6 +11792,10 @@ io __u_compile_raw (src_p, src_l, err_buf)
   fhln_1b:vec = c.fn_hdr_line
   fpo_1b:vec = c.fn_param_off
   fpk_1b:vec = c.fn_param_kind
+  if next_header != (vec_len fiber_headers)
+    __u_err c "missing lowered fiber header" 28
+    return c
+  end
   fm_1b:vec = c.fn_mod
   _lim_f1b = c.fn_count
   for f1b in 0.._lim_f1b
@@ -11779,6 +11818,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
   cur_fn = -1
   cur_is_test = 0
   cur_test_idx = 0
+  declaration_mod = 0
   ln = 0
   in_struct = 0
   in_proto = 0
@@ -11819,6 +11859,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
         in_struct = 0; in_proto = 0; in_const = 0; in_enum_b = 0; in_skip = 0
       end
       if (__u_parse_mod_directive c lp ll ln 0) != 0
+        declaration_mod = c.cur_mod
         continue
       end
     end
@@ -12057,7 +12098,12 @@ io __u_compile_raw (src_p, src_l, err_buf)
       is_tx_fn = if (__u_tok_eq c 0 "tx" 2) != 0 then 1 else 0 end
       fnp = __u_tok_ptr c 1
       fnl = __u_tok_len c 1
+      # Resolve the header where it was registered, then enter the body
+      # module for parameter types, aliases, and private helpers.
+      c.cur_mod = declaration_mod
       cur_fn = __u_sym_get c c.fn_map fnp fnl -1
+      if cur_fn < 0; __u_err c "missing function header" 23; return c; end
+      c.cur_mod = fm_1b[cur_fn]
       map_clear c.loc_map
       map_clear c.loc_kind
       vec_clear cfk
