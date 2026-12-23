@@ -1,0 +1,305 @@
+# RFD0020 Phase C: Typed Struct Fields, Vec<T>/Map<K,V>, @repr(C) Overlays, and First-Class Slices
+
+use compiler/ir
+use std/checker
+
+enum ItemKind { Alpha = 1, Beta = 2, Gamma = 3 }
+
+struct Item
+  name: bytes
+  val: i64
+  kind: ItemKind
+  next: Item
+end
+
+struct Store
+  buf: bytes
+  items: Vec<Item>
+  by_name: Map<str, Item>
+  by_id: Map<i64, bytes>
+  head: Item
+  kind: ItemKind
+end
+
+struct Pair (left: bytes, right: Vec<Item>)
+
+@repr(C)
+struct CLayout
+  a: u8
+  b: u16
+  c: u8
+  d: u32
+  e: i8
+  f: i64
+end
+
+const CLAYOUT_SZ = sizeof(CLayout)
+const CLAYOUT_OFF_B = offsetof(CLayout, b)
+const CLAYOUT_OFF_D = offsetof(CLayout, d)
+const CLAYOUT_OFF_F = offsetof(CLayout, f)
+
+@repr(C, packed)
+struct InnerTag
+  tag: [u8; 4]
+  ver: u16
+end
+
+@repr(C, packed)
+struct WireHdr
+  magic: [u8; 4]
+  flags: u16
+  count: u32
+  delta: i16
+  bias: i8
+  signed32: i32
+  ts: i64
+  sub: InnerTag
+  slots: [i64; 2]
+end
+
+const WIRE_SZ = sizeof(WireHdr)
+
+io make_item (lbl: bytes, v: i64, k: ItemKind) -> Item
+  it = alloc Item
+  it.name = lbl
+  it.val = v
+  it.kind = k
+  return it
+
+io first_item (xs: Vec<Item>) -> Item
+  return xs[0]
+
+io read_wire_count (h: @ptr(WireHdr)) -> i64
+  return h.count
+
+io compile_err_contains (src_p, needle_p)
+  u:UltraEnv = ultra_new
+  ok = ultra_compile u src_p (str_len src_p)
+  if ok != 0; return 0; end
+  if (mem_find (bytes_ptr u.err_buf) (bytes_len u.err_buf) needle_p (str_len needle_p)) >= 0
+    return 1
+  end
+  return 0
+
+test phase_c_typed_struct_fields_and_vec_map
+  st = alloc Store
+  st.buf = bytes_new(32)
+  bytes_push(st.buf, "hello")
+  assert_eq(st.buf.len, 5)
+  assert_eq(bytes_len(st.buf), 5)
+  assert_eq(st.buf[0], 'h')
+  st.buf[0] = 'H'
+  assert_eq(str_eq(st.buf, "Hello"), 1)
+
+  # Vec<Item> preserves element type through indexing, vec_get, and typed return
+  st.items = vec_new(8)
+  b1 = bytes_new(8); bytes_push(b1, "one")
+  b2 = bytes_new(8); bytes_push(b2, "two")
+  it1 = make_item(b1, 10, ItemKind.Alpha)
+  it2 = make_item(b2, 20, ItemKind.Beta)
+  it1.next = it2
+  vec_push(st.items, it1)
+  vec_push(st.items, it2)
+  assert_eq(st.items.len, 2)
+  assert_eq(st.items[0].val, 10)
+  assert_eq(st.items[1].val, 20)
+  assert_eq(str_eq(st.items[0].name, "one"), 1)
+  assert_eq(str_eq(vec_get(st.items, 1).name, "two"), 1)
+  assert_eq(first_item(st.items).next.val, 20)
+
+  # Deep nested field mutation & compound assignment
+  st.head = it1
+  st.head.next.val += 5
+  assert_eq(st.items[1].val, 25)
+  st.items[0].val += 7
+  assert_eq(st.head.val, 17)
+
+  # Exhaustive enum match directly on typed struct field `st.kind`
+  st.kind = ItemKind.Gamma
+  k_score = match st.kind
+    Alpha => 100
+    Beta => 200
+    Gamma => 300
+  end
+  assert_eq(k_score, 300)
+
+  # Map<str, Item> preserves Item value type through map_get and m[k]
+  st.by_name = map_new()
+  st.by_name["first"] = it1
+  map_set_i64(st.by_name, "second", it2)
+  assert_eq(st.by_name.len, 2)
+  assert_eq(st.by_name["first"].val, 17)
+  assert_eq(map_get(st.by_name, "second").val, 25)
+  assert_eq(str_eq(map_get(st.by_name, "second").name, "two"), 1)
+
+  # Map<i64, bytes> supports integer keys and preserves bytes value type
+  st.by_id = map_new()
+  v42 = bytes_new(16); bytes_push(v42, "answer")
+  v99 = bytes_new(16); bytes_push(v99, "ninety-nine")
+  st.by_id[42] = v42
+  map_set_i64(st.by_id, 99, v99)
+  assert_eq(st.by_id[42].len, 6)
+  assert_eq(str_eq(st.by_id[42], "answer"), 1)
+  assert_eq(str_eq(map_get(st.by_id, 99), "ninety-nine"), 1)
+  assert_eq(map_has(st.by_id, 42), 1)
+  assert_eq(map_has(st.by_id, 777), 0)
+
+  # Single-line typed struct
+  pr = alloc Pair
+  pr.left = b1
+  pr.right = st.items
+  assert_eq(pr.left.len, 3)
+  assert_eq(pr.right[1].val, 25)
+
+test phase_c_repr_c_alignment_and_const_sizeof_offsetof
+  # Natural C alignment: a@0(u8), pad@1, b@2(u16), c@4(u8), pad@5..7, d@8(u32), e@12(i8), pad@13..15, f@16(i64) => total 24
+  assert_eq(CLAYOUT_SZ, 24)
+  assert_eq(sizeof(CLayout), 24)
+  assert_eq(CLAYOUT_OFF_B, 2)
+  assert_eq(offsetof(CLayout, c), 4)
+  assert_eq(CLAYOUT_OFF_D, 8)
+  assert_eq(offsetof(CLayout, e), 12)
+  assert_eq(CLAYOUT_OFF_F, 16)
+
+  # Packed WireHdr: 4 + 2 + 4 + 2 + 1 + 4 + 8 + (4+2) + (8*2) = 47
+  assert_eq(WIRE_SZ, 47)
+  assert_eq(sizeof(WireHdr), 47)
+  assert_eq(offsetof(WireHdr, magic), 0)
+  assert_eq(offsetof(WireHdr, flags), 4)
+  assert_eq(offsetof(WireHdr, count), 6)
+  assert_eq(offsetof(WireHdr, delta), 10)
+  assert_eq(offsetof(WireHdr, bias), 12)
+  assert_eq(offsetof(WireHdr, signed32), 13)
+  assert_eq(offsetof(WireHdr, ts), 17)
+  assert_eq(offsetof(WireHdr, sub), 25)
+  assert_eq(offsetof(WireHdr, slots), 31)
+
+test phase_c_repr_c_overlay_read_write_all_widths
+  raw = bytes_new(64)
+  for _i in 0..64; bytes_push_u8(raw, 0); end
+
+  # Overlay directly over `bytes` via `@ptr(WireHdr)` and `view(WireHdr, raw)`
+  h: @ptr(WireHdr) = raw
+  h.magic[0] = 'U'
+  h.magic[1] = 'L'
+  h.magic[2] = 'T'
+  h.magic[3] = 'R'
+  h.flags = 0xBEEF
+  h.count = 0xDEADBEEF
+  h.delta = -1234
+  h.bias = -42
+  h.signed32 = -100000
+  h.ts = 0x0102030405060708
+  h.sub.tag[0] = 'V'; h.sub.tag[1] = '0'; h.sub.tag[2] = '8'; h.sub.tag[3] = '5'
+  h.sub.ver = 85
+  h.slots[0] = 111111111111
+  h.slots[1] = -222222222222
+
+  # Read back through `view(WireHdr, raw)` and typed `@ptr(WireHdr)` param
+  assert_eq(str_eq(h.magic, "ULTR"), 1)
+  assert_eq(h.magic.len, 4)
+  assert_eq(view(WireHdr, raw).flags, 0xBEEF)
+  assert_eq(view(WireHdr, raw).count, 0xDEADBEEF)
+  assert_eq(read_wire_count(raw), 0xDEADBEEF)
+  assert_eq(view(WireHdr, raw).delta, -1234)
+  assert_eq(view(WireHdr, raw).bias, -42)
+  assert_eq(view(WireHdr, raw).signed32, -100000)
+  assert_eq(view(WireHdr, raw).ts, 0x0102030405060708)
+  assert_eq(str_eq(view(WireHdr, raw).sub.tag, "V085"), 1)
+  assert_eq(view(WireHdr, raw).sub.ver, 85)
+  assert_eq(view(WireHdr, raw).slots[0], 111111111111)
+  assert_eq(view(WireHdr, raw).slots[1], -222222222222)
+
+  # Compound assignment on narrow @repr(C) fields & inline array elements
+  view(WireHdr, raw).flags += 1
+  h.bias += 2
+  h.slots[0] += 9
+  assert_eq(h.flags, 0xBEF0)
+  assert_eq(h.bias, -40)
+  assert_eq(h.slots[0], 111111111120)
+
+  # Verify exact little-endian wire bytes written into `raw`
+  assert_eq(raw[0], 'U')
+  assert_eq(raw[4], 0xF0)
+  assert_eq(raw[5], 0xBE)
+  assert_eq(raw[6], 0xEF)
+  assert_eq(raw[7], 0xBE)
+  assert_eq(raw[8], 0xAD)
+  assert_eq(raw[9], 0xDE)
+
+test phase_c_first_class_slices_and_bounds_safety
+  b = bytes_new(32)
+  bytes_push(b, "GET /api/v2/items=42 HTTP/1.1")
+  assert_eq(b.len, 29)
+  assert_eq(b[0], 'G')
+  assert_eq(b[0..3].len, 3)
+  assert_eq(str_eq(b[0..3], "GET"), 1)
+  assert_eq(str_eq(b[..3], "GET"), 1)
+  assert_eq(str_eq(b[21..], "HTTP/1.1"), 1)
+  assert_eq(str_eq(b[..], b), 1)
+  assert_eq(mem_eq(b[0..3], "GET"), 1)
+  assert_eq(mem_cmp(b[0..3], "GET"), 0)
+  assert_eq(mem_cmp_ci(b[0..3], "get"), 0)
+  assert_eq(mem_find(b, "/v2/"), 8)
+  eq_pos = mem_find_u8(b, '=')
+  assert_eq(eq_pos, 17)
+  assert_eq(mem_count_u8(b, '/'), 4)
+  assert_eq(parse_i64(b[18..20]), 42)
+  assert_eq(parse_i64(slice(b, 18, 20)), 42)
+
+  # Nested sub-slice + match on slice + bytes_push(out, b[lo..hi])
+  path_sl = b[4..20]
+  assert_eq(str_eq(b[4..20][0..4], "/api"), 1)
+  out = bytes_new(16)
+  bytes_push(out, b[4..11])
+  assert_eq(str_eq(out, "/api/v2"), 1)
+  m_code = match b[0..3]
+    "POST" => 1
+    "GET" => 2
+    _ => 0
+  end
+  assert_eq(m_code, 2)
+
+  # Bounds clamping: never OOB, never negative length
+  assert_eq(b[-5..999].len, 29)
+  assert_eq(b[99..200].len, 0)
+  assert_eq(b[10..5].len, 0)
+  assert_eq(slice(b, -10, 3).len, 3)
+  assert_eq(str_eq(slice(b, -10, 3), "GET"), 1)
+
+  # String literal postfix `.len` and `[lo..hi]`
+  assert_eq("hello".len, 5)
+  assert_eq(str_eq("hello"[1..4], "ell"), 1)
+
+test phase_c_checker_coexists_with_repr_c
+  spec = bytes_new(256)
+  bytes_push(spec, "@repr(C)\nstruct Hdr\n  a: u8\n  b: u32\nend\nstate S\nreg x 0..10 0\ninv ok expr x <= 10\ntx inc ()\n  if x < 10\n    x = x + 1\n  end\nend\n")
+  ch:UltraChecker = checker_parse (bytes_ptr spec) (bytes_len spec)
+  assert_eq(ch.status, 2)
+  checker_run(ch, 64)
+  assert_eq(ch.status, 1)
+
+test phase_c_negative_compile_errors
+  # 1. Distinct struct type mismatch in typed assign
+  s1 = "struct A\n  x: i64\nend\nstruct B\n  y: i64\nend\nio main ()\n  a: A = alloc B\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s1, "type mismatch"), 1)
+
+  # 2. Concrete handle type mismatch in typed field assign
+  s2 = "struct S\n  buf: bytes\nend\nio main ()\n  s = alloc S\n  s.buf = vec_new(4)\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s2, "field type mismatch"), 1)
+
+  # 3. Field access on non-struct
+  s3 = "io main ()\n  x = 5\n  return x.foo\nend\n"
+  assert_eq(compile_err_contains(s3, "non-struct"), 1)
+
+  # 4. Unknown field in offsetof
+  s4 = "@repr(C)\nstruct H\n  a: u8\nend\nio main ()\n  return offsetof(H, nope)\nend\n"
+  assert_eq(compile_err_contains(s4, "unknown field in offsetof"), 1)
+
+  # 5. Direct assign to inline fixed array
+  s5 = "@repr(C)\nstruct H\n  a: [u8; 4]\nend\nio main ()\n  h: @ptr(H) = buf_alloc(4)\n  h.a = 0\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s5, "cannot assign directly"), 1)
+
+  # 6. Unsupported @repr mode
+  s6 = "@repr(Bogus)\nstruct H\n  a: u8\nend\nio main ()\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s6, "unsupported @repr"), 1)

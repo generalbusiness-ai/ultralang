@@ -250,6 +250,25 @@ struct __UComp
   fn_is_pure: i64
   cf_fj_pc: i64
   cf_fj_dep: i64
+  # RFD0020 Phase C: typed struct fields, @repr(C) overlays, Vec<T>/Map<K,V>, [T; N]
+  struct_is_repr_c: i64
+  struct_align: i64
+  field_width: i64
+  sfield_sids: i64
+  sfield_names: i64
+  sfield_name_off: i64
+  sfield_name_len: i64
+  sfield_ty_off: i64
+  sfield_ty_len: i64
+  sfield_line: i64
+  sfield_mod: i64
+  sfield_count: i64
+  ty_elem_kind: i64
+  ty_key_kind: i64
+  ty_count: i64
+  farr_elem_w: i64
+  farr_len: i64
+  farr_count: i64
 end
 
 # ---- Opcode constants (4 i64 words per instruction: op, dst, a, b) ----
@@ -1038,14 +1057,154 @@ io __u_append_proto_name (c:__UComp, out:bytes, pid)
   bytes_push out ((bytes_ptr pn) + po[pid]) pl[pid]
   return 0
 
+# Phase C type kind predicates & layout helpers:
+#   0=i64, 1=bytes, 2=vec, 3=map, 4=i64[], 5=u8[], 6=i32[]/u32[]
+#   100+sid=Struct/@ptr(Struct), 1000000+pid=ActorRef<Proto>
+#   2000000+tid=Vec<T>, 3000000+tid=Map<K,V>, 4000000+aid=[T; N], -1000-eid=Enum
+fn __u_is_aref_kind (k)
+  return if k >= 1000000 && k < 2000000 then 1 else 0 end
+
+fn __u_is_struct_kind (k)
+  return if k >= 100 && k < 1000000 then 1 else 0 end
+
+fn __u_is_vec_kind (k)
+  return if k == 2 || (k >= 2000000 && k < 3000000) then 1 else 0 end
+
+fn __u_is_map_kind (k)
+  return if k == 3 || (k >= 3000000 && k < 4000000) then 1 else 0 end
+
+io __u_vec_elem_kind (c:__UComp, k)
+  if k >= 2000000 && k < 3000000
+    tek:vec = c.ty_elem_kind
+    return tek[k - 2000000]
+  end
+  return 0
+
+io __u_map_val_kind (c:__UComp, k)
+  if k >= 3000000 && k < 4000000
+    tek:vec = c.ty_elem_kind
+    return tek[k - 3000000]
+  end
+  return 0
+
+io __u_map_key_kind (c:__UComp, k)
+  if k >= 3000000 && k < 4000000
+    tkk:vec = c.ty_key_kind
+    return tkk[k - 3000000]
+  end
+  return 1
+
+io __u_intern_ty_arg (c:__UComp, key_k, elem_k)
+  tkk:vec = c.ty_key_kind
+  tek:vec = c.ty_elem_kind
+  tid = c.ty_count
+  vec_push tkk key_k
+  vec_push tek elem_k
+  c.ty_count = tid + 1
+  return tid
+
+io __u_intern_farr (c:__UComp, elem_w, n)
+  few:vec = c.farr_elem_w
+  fln:vec = c.farr_len
+  aid = c.farr_count
+  vec_push few elem_w
+  vec_push fln n
+  c.farr_count = aid + 1
+  return aid
+
+io __u_scalar_width_tok (c:__UComp, idx)
+  if (__u_tok_kind c idx) != 1; return 0; end
+  if (__u_tok_eq c idx "u8" 2) != 0; return 1; end
+  if (__u_tok_eq c idx "i8" 2) != 0; return 2; end
+  if (__u_tok_eq c idx "u16" 3) != 0; return 3; end
+  if (__u_tok_eq c idx "i16" 3) != 0; return 4; end
+  if (__u_tok_eq c idx "u32" 3) != 0; return 5; end
+  if (__u_tok_eq c idx "i32" 3) != 0; return 6; end
+  if (__u_tok_eq c idx "i64" 3) != 0 || (__u_tok_eq c idx "u64" 3) != 0; return 7; end
+  return 0
+
+fn __u_width_size (w)
+  if w == 1 || w == 2; return 1; end
+  if w == 3 || w == 4; return 2; end
+  if w == 5 || w == 6; return 4; end
+  return 8
+
+# Emit raw-memory load at `base_s + off_s` using width code `w` (1=u8,2=i8,3=u16,4=i16,5=u32,6=i32,7=i64).
+io __u_emit_width_load (c:__UComp, base_s, off_s, w)
+  bid = 33
+  if w == 1 || w == 2; bid = 31
+  elif w == 3 || w == 4; bid = 200
+  elif w == 5; bid = 201
+  elif w == 6; bid = 32
+  end
+  __u_emit c 28 0 base_s 0
+  __u_emit c 28 1 off_s 0
+  raw = __u_alloc_tmp c
+  __u_emit c 45 raw bid 2
+  if w == 2 || w == 4
+    sh = if w == 2 then 56 else 48 end
+    sh_s = __u_alloc_tmp c; __u_emit c 1 sh_s sh 0
+    t1 = __u_alloc_tmp c; __u_emit c 17 t1 raw sh_s
+    dst = __u_alloc_tmp c; __u_emit c 18 dst t1 sh_s
+    return dst
+  end
+  return raw
+
+# Emit raw-memory store of `val_s` at `base_s + off_s` using width code `w`.
+io __u_emit_width_store (c:__UComp, base_s, off_s, val_s, w)
+  bid = 36
+  if w == 1 || w == 2; bid = 34
+  elif w == 3 || w == 4; bid = 202
+  elif w == 5; bid = 203
+  elif w == 6; bid = 35
+  end
+  __u_emit c 28 0 base_s 0
+  __u_emit c 28 1 off_s 0
+  __u_emit c 28 2 val_s 0
+  d = __u_alloc_tmp c
+  __u_emit c 45 d bid 3
+  return d
+
+io __u_field_width (c:__UComp, sid, fp, fl)
+  fk = bytes_new 32
+  bytes_push_i64 fk sid
+  bytes_push_u8 fk ':'
+  bytes_push fk fp fl
+  return map_get_i64 c.field_width (bytes_ptr fk) (bytes_len fk) 0
+
+# Static type compatibility check: catches concrete mismatches (ActorRef<P> vs ActorRef<Q>,
+# StructA vs StructB, bytes vs vec/map/struct) while keeping i64 (0) interoperable for legacy code & null checks.
+io __u_kinds_compat (c:__UComp, exp_k, got_k)
+  if exp_k == got_k; return 1; end
+  if (__u_is_aref_kind exp_k) != 0; return 0; end
+  if (__u_is_aref_kind got_k) != 0; return 0; end
+  if exp_k == 0 || got_k == 0; return 1; end
+  if (__u_is_vec_kind exp_k) != 0 && (__u_is_vec_kind got_k) != 0; return 1; end
+  if (__u_is_map_kind exp_k) != 0 && (__u_is_map_kind got_k) != 0; return 1; end
+  if exp_k < -999 && got_k < -999; return 0; end
+  if exp_k < -999 || got_k < -999; return 1; end
+  # Allow bytes (1) to initialize @repr(C) @ptr(Struct) overlay (auto-unwrapped via bytes_ptr)
+  if (__u_is_struct_kind exp_k) != 0 && got_k == 1
+    src_rc:vec = c.struct_is_repr_c
+    sid_e = exp_k - 100
+    if sid_e < (vec_len src_rc) && src_rc[sid_e] != 0
+      return 1
+    end
+  end
+  return 0
+
 io __u_append_kind_name (c:__UComp, out:bytes, k)
-  if k >= 1000000
+  if (__u_is_aref_kind k) != 0
     bytes_push out "ActorRef<"
     __u_append_proto_name c out (k - 1000000)
     bytes_push out ">"
     return 0
   end
-  if k >= 100; bytes_push out "struct"; return 0; end
+  if k >= 4000000; bytes_push out "array"; return 0; end
+  if k >= 3000000; bytes_push out "Map<K,V>"; return 0; end
+  if k >= 2000000; bytes_push out "Vec<T>"; return 0; end
+  if (__u_is_struct_kind k) != 0; bytes_push out "struct"; return 0; end
+  if k <= -1000; bytes_push out "enum"; return 0; end
   if k == 1; bytes_push out "bytes"; return 0; end
   if k == 2; bytes_push out "vec"; return 0; end
   if k == 3; bytes_push out "map"; return 0; end
@@ -1056,7 +1215,40 @@ io __u_append_kind_name (c:__UComp, out:bytes, k)
   return 0
 
 io __u_parse_type (c:__UComp, s_idx, e_idx)
-  if s_idx >= e_idx || (__u_tok_kind c s_idx) != 1
+  if s_idx >= e_idx
+    return 0
+  end
+  # `@ptr(Struct)` or `@ptr(alias.Struct)` -> raw-memory struct overlay pointer
+  if (__u_tok_kind c s_idx) == 5 && (__u_tok_eq c s_idx "@" 1) != 0 && s_idx + 4 < e_idx && (__u_tok_eq c (s_idx + 1) "ptr" 3) != 0 && (__u_tok_kind c (s_idx + 2)) == 3
+    cp_p = __u_find_matching c (s_idx + 2) e_idx 3 4
+    if cp_p > s_idx + 3
+      return __u_parse_type c (s_idx + 3) cp_p
+    end
+    __u_err c "invalid @ptr(Struct) type syntax" 32
+    return 0
+  end
+  # Fixed inline array `[elem; N]` (for @repr(C) structs)
+  if (__u_tok_kind c s_idx) == 6 && s_idx + 4 < e_idx
+    cb_a = __u_find_matching c s_idx e_idx 6 7
+    if cb_a >= s_idx + 4 && (__u_tok_kind c (s_idx + 2)) == 5 && (__u_tok_eq c (s_idx + 2) ";" 1) != 0
+      ew = __u_scalar_width_tok c (s_idx + 1)
+      if ew == 0
+        __u_err c "fixed array element type must be u8/i8/u16/i16/u32/i32/i64" 58
+        return 0
+      end
+      old_tp = c.tpos
+      c.tpos = s_idx + 3
+      alen = __u_eval_ct_expr c cb_a 1 0
+      c.tpos = old_tp
+      if c.had_err != 0; return 0; end
+      if alen <= 0 || alen > 65536
+        __u_err c "fixed array length must be 1..65536" 35
+        return 0
+      end
+      return 4000000 + (__u_intern_farr c ew alen)
+    end
+  end
+  if (__u_tok_kind c s_idx) != 1
     return 0
   end
   is_aref = __u_tok_eq c s_idx "ActorRef" 8
@@ -1069,7 +1261,7 @@ io __u_parse_type (c:__UComp, s_idx, e_idx)
       end
       pp = __u_tok_ptr c (s_idx + 2)
       pl = __u_tok_len c (s_idx + 2)
-      pid = map_get_i64 c.proto_map pp pl -1
+      pid = __u_sym_get c c.proto_map pp pl -1
       if pid < 0
         em = bytes_new 64
         bytes_push em "unknown protocol '"
@@ -1085,7 +1277,53 @@ io __u_parse_type (c:__UComp, s_idx, e_idx)
       return 0
     end
   end
-  if (__u_tok_eq c s_idx "bytes" 5) != 0; return 1; end
+  # Typed `Vec<T>` -> erased zero-overhead `vec` handle preserving element kind `T`!
+  if (__u_tok_eq c s_idx "Vec" 3) != 0 && s_idx + 3 < e_idx && (__u_tok_kind c (s_idx + 1)) == 5 && (__u_tok_eq c (s_idx + 1) "<" 1) != 0
+    gt_p = -1
+    ad = 0
+    for ti in (s_idx + 1)..e_idx
+      if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "<" 1) != 0; ad += 1
+      elif (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ">" 1) != 0
+        ad -= 1
+        if ad == 0; gt_p = ti; break; end
+      end
+    end
+    if gt_p < 0
+      __u_err c "invalid Vec<T> type syntax" 26
+      return 0
+    end
+    ek = __u_parse_type c (s_idx + 2) gt_p
+    if c.had_err != 0; return 0; end
+    return 2000000 + (__u_intern_ty_arg c 0 ek)
+  end
+  # Typed `Map<K, V>` -> erased zero-overhead `map` handle preserving key kind `K` & value kind `V`!
+  if (__u_tok_eq c s_idx "Map" 3) != 0 && s_idx + 5 < e_idx && (__u_tok_kind c (s_idx + 1)) == 5 && (__u_tok_eq c (s_idx + 1) "<" 1) != 0
+    gt_p = -1
+    comma_p = -1
+    ad = 0
+    for ti in (s_idx + 1)..e_idx
+      if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "<" 1) != 0; ad += 1
+      elif (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ">" 1) != 0
+        ad -= 1
+        if ad == 0; gt_p = ti; break; end
+      elif ad == 1 && comma_p < 0 && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
+        comma_p = ti
+      end
+    end
+    if gt_p < 0 || comma_p < 0
+      __u_err c "invalid Map<K, V> type syntax" 29
+      return 0
+    end
+    # Key kind: `str`/`Str`/`bytes`/`Bytes` -> 1 (byte slice key), integer types (`i64`/`u64`/etc.) -> 0
+    kk = 0
+    if (__u_tok_eq c (s_idx + 2) "str" 3) != 0 || (__u_tok_eq c (s_idx + 2) "Str" 3) != 0 || (__u_tok_eq c (s_idx + 2) "bytes" 5) != 0 || (__u_tok_eq c (s_idx + 2) "Bytes" 5) != 0
+      kk = 1
+    end
+    vk = __u_parse_type c (comma_p + 1) gt_p
+    if c.had_err != 0; return 0; end
+    return 3000000 + (__u_intern_ty_arg c kk vk)
+  end
+  if (__u_tok_eq c s_idx "bytes" 5) != 0 || (__u_tok_eq c s_idx "Bytes" 5) != 0; return 1; end
   if (__u_tok_eq c s_idx "vec" 3) != 0; return 2; end
   if (__u_tok_eq c s_idx "map" 3) != 0; return 3; end
   if s_idx + 2 < e_idx && (__u_tok_kind c (s_idx + 1)) == 6 && (__u_tok_kind c (s_idx + 2)) == 7
@@ -1454,7 +1692,7 @@ io __u_parse_psend_or_pcall (c:__UComp, end_pos, is_call)
     return 0
   end
   # Check ActorRef<Q> field types if declared on variant fields
-  if exp_ar >= 1 && vf0[vid] >= 1000000 && pkinds[0] != vf0[vid]
+  if exp_ar >= 1 && (__u_is_aref_kind vf0[vid]) != 0 && pkinds[0] != vf0[vid]
     em = bytes_new 128
     bytes_push em op_p 5
     bytes_push em ": arg0 type mismatch: expected "
@@ -1464,7 +1702,7 @@ io __u_parse_psend_or_pcall (c:__UComp, end_pos, is_call)
     __u_err_bytes c em
     return 0
   end
-  if exp_ar >= 2 && vf1[vid] >= 1000000 && pkinds[1] != vf1[vid]
+  if exp_ar >= 2 && (__u_is_aref_kind vf1[vid]) != 0 && pkinds[1] != vf1[vid]
     em = bytes_new 128
     bytes_push em op_p 5
     bytes_push em ": arg1 type mismatch: expected "
@@ -1903,6 +2141,339 @@ io __u_expand_slice (c:__UComp, slot, sid, out_pair:i64[])
   out_pair[1] = ls
   return 0
 
+io __u_expand_map_key (c:__UComp, mk, ks, ksid, kk, out_pair:i64[])
+  if ksid != -1 || kk == 1
+    __u_expand_slice c ks ksid out_pair
+    return 0
+  end
+  if (__u_is_map_kind mk) != 0 && (__u_map_key_kind c mk) == 0
+    # Map<i64, V>: materialize 8-byte key buffer from i64 value
+    sz8 = __u_alloc_tmp c; __u_emit c 1 sz8 8 0
+    __u_emit c 28 0 sz8 0
+    kb = __u_alloc_tmp c; __u_emit c 45 kb 37 1
+    z0 = __u_alloc_tmp c; __u_emit c 1 z0 0 0
+    __u_emit c 28 0 kb 0
+    __u_emit c 28 1 z0 0
+    __u_emit c 28 2 ks 0
+    wd = __u_alloc_tmp c; __u_emit c 45 wd 36 3
+    out_pair[0] = kb
+    out_pair[1] = sz8
+    return 0
+  end
+  __u_expand_slice c ks ksid out_pair
+  return 0
+
+# Zero-alloc bounds-clamped byte slice view: returns `ptr_slot` and sets `c.last_str_id = -1000 - len_slot`.
+io __u_emit_slice_view (c:__UComp, base_s, base_k, base_sid, lo_s, hi_s)
+  pair = array i64 2
+  if base_k >= 4000000
+    aid = base_k - 4000000
+    few:vec = c.farr_elem_w
+    fln:vec = c.farr_len
+    if few[aid] != 1
+      __u_err c "slice view requires bytes, str, or [u8; N]" 42
+      return 0
+    end
+    pair[0] = base_s
+    ls = __u_alloc_tmp c
+    __u_emit c 1 ls fln[aid] 0
+    pair[1] = ls
+  elif base_sid != -1 || base_k == 1
+    __u_expand_slice c base_s base_sid pair
+  else
+    __u_err c "slice view requires bytes, str, or [u8; N]" 42
+    return 0
+  end
+  bp = pair[0]
+  bl = pair[1]
+  z0 = __u_alloc_tmp c; __u_emit c 1 z0 0 0
+  # Clamp lo to [0, bl] (OP_MIN=21, OP_MAX=22)
+  lo_c = if lo_s >= 0 then lo_s else z0 end
+  lo_min = __u_alloc_tmp c; __u_emit c 21 lo_min lo_c bl
+  lo_cl = __u_alloc_tmp c; __u_emit c 22 lo_cl lo_min z0
+  # Clamp hi to [lo_cl, bl]
+  hi_c = if hi_s >= 0 then hi_s else bl end
+  hi_min = __u_alloc_tmp c; __u_emit c 21 hi_min hi_c bl
+  hi_cl = __u_alloc_tmp c; __u_emit c 22 hi_cl hi_min lo_cl
+  sp = __u_alloc_tmp c; __u_emit c 3 sp bp lo_cl
+  sl = __u_alloc_tmp c; __u_emit c 4 sl hi_cl lo_cl
+  c.last_expr_kind = 0
+  c.last_str_id = 0 - 1000 - sl
+  return sp
+
+io __u_tok_adj (c:__UComp, idx)
+  ta:vec = c.tadj
+  return ta[idx]
+
+# Generalized postfix chain handler: `.field`, `.len`, `.ptr`, `.method(...)`, `[idx]`, `[lo..hi]`!
+# When `require_adj != 0`, only consumes `.` or `[` if immediately adjacent to the previous token.
+io __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj)
+  while c.tpos < end_pos
+    tk = __u_tok_kind c c.tpos
+    # Postfix `.field` / `.len` / `.ptr` / UFCS `.method(...)`
+    if tk == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && c.tpos + 1 < end_pos && (__u_tok_kind c (c.tpos + 1)) == 1
+      if require_adj != 0 && (__u_tok_adj c c.tpos) == 0
+        break
+      end
+      require_adj = 0
+      mp = __u_tok_ptr c (c.tpos + 1)
+      ml = __u_tok_len c (c.tpos + 1)
+      # 1. Dynamic slice `.ptr` / `.len` (e.g., `b[lo..hi].len`, `p.magic.len`)
+      if cur_sid <= -1000
+        if ml == 3 && (mem_eq mp "len" 3) != 0
+          c.tpos = c.tpos + 2
+          cur_s = 0 - (cur_sid + 1000); cur_k = 0; cur_sid = -1
+          continue
+        elif ml == 3 && (mem_eq mp "ptr" 3) != 0
+          c.tpos = c.tpos + 2
+          cur_k = 0; cur_sid = -1
+          continue
+        end
+      end
+      # 1b. String literal `.len` / `.ptr`
+      if cur_sid >= 0
+        if ml == 3 && (mem_eq mp "len" 3) != 0
+          slv_p:vec = c.str_len
+          c.tpos = c.tpos + 2
+          dst = __u_alloc_tmp c; __u_emit c 1 dst slv_p[cur_sid] 0
+          cur_s = dst; cur_k = 0; cur_sid = -1
+          continue
+        elif ml == 3 && (mem_eq mp "ptr" 3) != 0
+          c.tpos = c.tpos + 2
+          cur_k = 0; cur_sid = -1
+          continue
+        end
+      end
+      # 2. `bytes` `.len` / `.ptr`
+      if cur_k == 1
+        if ml == 3 && (mem_eq mp "len" 3) != 0
+          c.tpos = c.tpos + 2
+          dst = __u_alloc_tmp c
+          __u_emit c 28 0 cur_s 0
+          __u_emit c 45 dst 2 1
+          cur_s = dst; cur_k = 0; cur_sid = -1
+          continue
+        elif ml == 3 && (mem_eq mp "ptr" 3) != 0
+          c.tpos = c.tpos + 2
+          dst = __u_alloc_tmp c
+          __u_emit c 28 0 cur_s 0
+          __u_emit c 45 dst 3 1
+          cur_s = dst; cur_k = 0; cur_sid = -1
+          continue
+        end
+      end
+      # 3. `vec` / `Vec<T>` `.len` / `.ptr`
+      if (__u_is_vec_kind cur_k) != 0
+        if ml == 3 && (mem_eq mp "len" 3) != 0
+          c.tpos = c.tpos + 2
+          dst = __u_alloc_tmp c
+          __u_emit c 28 0 cur_s 0
+          __u_emit c 45 dst 11 1
+          cur_s = dst; cur_k = 0; cur_sid = -1
+          continue
+        elif ml == 3 && (mem_eq mp "ptr" 3) != 0
+          c.tpos = c.tpos + 2
+          dst = __u_alloc_tmp c
+          __u_emit c 28 0 cur_s 0
+          __u_emit c 45 dst 12 1
+          cur_s = dst; cur_k = 0; cur_sid = -1
+          continue
+        end
+      end
+      # 4. `map` / `Map<K, V>` `.len`
+      if (__u_is_map_kind cur_k) != 0
+        if ml == 3 && (mem_eq mp "len" 3) != 0
+          c.tpos = c.tpos + 2
+          dst = __u_alloc_tmp c
+          __u_emit c 28 0 cur_s 0
+          __u_emit c 45 dst 30 1
+          cur_s = dst; cur_k = 0; cur_sid = -1
+          continue
+        end
+      end
+      # 5. Fixed inline array `[T; N]` `.len` / `.ptr`
+      if cur_k >= 4000000
+        aid_p = cur_k - 4000000
+        fln_p:vec = c.farr_len
+        if ml == 3 && (mem_eq mp "len" 3) != 0
+          c.tpos = c.tpos + 2
+          dst = __u_alloc_tmp c
+          __u_emit c 1 dst fln_p[aid_p] 0
+          cur_s = dst; cur_k = 0; cur_sid = -1
+          continue
+        elif ml == 3 && (mem_eq mp "ptr" 3) != 0
+          c.tpos = c.tpos + 2
+          cur_k = 0; cur_sid = -1
+          continue
+        end
+      end
+      # 6. Struct / `@repr(C)` overlay field read (supports arbitrary nesting + fixed widths!)
+      is_field = 0
+      foff = -1
+      if (__u_is_struct_kind cur_k) != 0
+        foff = __u_field_off c (cur_k - 100) mp ml
+        if foff >= 0; is_field = 1; end
+      end
+      if is_field != 0
+        sid_f = cur_k - 100
+        fk = __u_field_kind c sid_f mp ml
+        fw = __u_field_width c sid_f mp ml
+        c.tpos = c.tpos + 2
+        dst = 0
+        new_sid = -1
+        if fw == 0
+          dst = __u_alloc_tmp c
+          __u_emit c 43 dst cur_s foff
+        elif fw == 8
+          if foff == 0
+            dst = cur_s
+          else
+            off_s = __u_alloc_tmp c; __u_emit c 1 off_s foff 0
+            dst = __u_alloc_tmp c; __u_emit c 3 dst cur_s off_s
+          end
+          if fk >= 4000000
+            few_f:vec = c.farr_elem_w
+            fln_f:vec = c.farr_len
+            aid_f = fk - 4000000
+            if few_f[aid_f] == 1
+              ls_f = __u_alloc_tmp c; __u_emit c 1 ls_f fln_f[aid_f] 0
+              new_sid = 0 - 1000 - ls_f
+            end
+          end
+        else
+          off_s = __u_alloc_tmp c; __u_emit c 1 off_s foff 0
+          dst = __u_emit_width_load c cur_s off_s fw
+        end
+        cur_s = dst; cur_k = fk; cur_sid = new_sid
+        continue
+      end
+      # 7. UFCS `obj.method(a, b)`
+      if (__u_is_call_paren c (c.tpos + 2) end_pos) != 0
+        mfid = __u_sym_get c c.fn_map mp ml -1
+        if mfid >= 0
+          cur_s = __u_parse_fn_call_ex c end_pos mfid (c.tpos + 1) cur_s cur_k
+          if c.had_err != 0; return 0; end
+          cur_k = c.last_expr_kind; cur_sid = c.last_str_id
+          continue
+        end
+      end
+      if (__u_is_struct_kind cur_k) == 0
+        __u_err c "field access on non-struct variable" 35
+        return 0
+      end
+      __u_err c "unknown struct field" 20
+      return 0
+    end
+    # Postfix `[idx]` or slice sub-view `[lo..hi]`
+    if tk == 6
+      if require_adj != 0 && (__u_tok_adj c c.tpos) == 0
+        break
+      end
+      require_adj = 0
+      close_br = __u_find_close_br c c.tpos end_pos
+      if close_br < 0
+        __u_err c "missing closing ']'" 19
+        return 0
+      end
+      # Scan for top-level `..` inside `[ ... ]`
+      dots_p = -1
+      dep_b = 0
+      for ti_b in (c.tpos + 1)..close_br
+        kt_b = __u_tok_kind c ti_b
+        if kt_b == 3 || kt_b == 6; dep_b += 1
+        elif kt_b == 4 || kt_b == 7; dep_b -= 1
+        elif dep_b == 0 && kt_b == 5 && (__u_tok_eq c ti_b ".." 2) != 0
+          dots_p = ti_b; break
+        end
+      end
+      if dots_p >= 0
+        # Bounds-safe zero-alloc slice view `b[lo..hi]` / `b[..hi]` / `b[lo..]`
+        lo_s = -1
+        if dots_p > c.tpos + 1
+          c.tpos = c.tpos + 1
+          lo_s = __u_parse_expr c dots_p 1
+          if c.had_err != 0; return 0; end
+        end
+        hi_s = -1
+        if dots_p + 1 < close_br
+          c.tpos = dots_p + 1
+          hi_s = __u_parse_expr c close_br 1
+          if c.had_err != 0; return 0; end
+        end
+        c.tpos = close_br + 1
+        cur_s = __u_emit_slice_view c cur_s cur_k cur_sid lo_s hi_s
+        if c.had_err != 0; return 0; end
+        cur_k = c.last_expr_kind; cur_sid = c.last_str_id
+        continue
+      end
+      c.tpos = c.tpos + 1
+      idx_s = __u_parse_expr c close_br 1
+      idx_k = c.last_expr_kind
+      idx_sid = c.last_str_id
+      if c.had_err != 0; return 0; end
+      c.tpos = close_br + 1
+      if cur_sid != -1
+        dst = __u_alloc_tmp c
+        __u_emit c 28 0 cur_s 0
+        __u_emit c 28 1 idx_s 0
+        __u_emit c 45 dst 31 2
+        cur_s = dst; cur_k = 0; cur_sid = -1
+      elif cur_k == 1
+        dst = __u_alloc_tmp c
+        __u_emit c 28 0 cur_s 0
+        __u_emit c 28 1 idx_s 0
+        __u_emit c 45 dst 4 2
+        cur_s = dst; cur_k = 0; cur_sid = -1
+      elif (__u_is_vec_kind cur_k) != 0
+        dst = __u_alloc_tmp c
+        __u_emit c 28 0 cur_s 0
+        __u_emit c 28 1 idx_s 0
+        __u_emit c 45 dst 13 2
+        cur_s = dst; cur_k = __u_vec_elem_kind c cur_k; cur_sid = -1
+      elif (__u_is_map_kind cur_k) != 0
+        mpair = array i64 2
+        __u_expand_map_key c cur_k idx_s idx_sid idx_k mpair
+        z0 = __u_alloc_tmp c; __u_emit c 1 z0 0 0
+        dst = __u_alloc_tmp c
+        __u_emit c 28 0 cur_s 0
+        __u_emit c 28 1 mpair[0] 0
+        __u_emit c 28 2 mpair[1] 0
+        __u_emit c 28 3 z0 0
+        __u_emit c 45 dst 25 4
+        cur_s = dst; cur_k = __u_map_val_kind c cur_k; cur_sid = -1
+      elif cur_k >= 4000000
+        aid_i = cur_k - 4000000
+        few_i:vec = c.farr_elem_w
+        ew_i = few_i[aid_i]
+        esz_i = __u_width_size ew_i
+        off_i = idx_s
+        if esz_i > 1
+          esz_s = __u_alloc_tmp c; __u_emit c 1 esz_s esz_i 0
+          off_i = __u_alloc_tmp c; __u_emit c 5 off_i idx_s esz_s
+        end
+        cur_s = __u_emit_width_load c cur_s off_i ew_i
+        cur_k = 0; cur_sid = -1
+      elif cur_k == 5
+        dst = __u_alloc_tmp c
+        __u_emit c 39 dst cur_s idx_s
+        cur_s = dst; cur_k = 0; cur_sid = -1
+      elif cur_k == 6
+        dst = __u_alloc_tmp c
+        __u_emit c 41 dst cur_s idx_s
+        cur_s = dst; cur_k = 0; cur_sid = -1
+      else
+        dst = __u_alloc_tmp c
+        __u_emit c 37 dst cur_s idx_s
+        cur_s = dst; cur_k = 0; cur_sid = -1
+      end
+      continue
+    end
+    break
+  end
+  c.last_expr_kind = cur_k
+  c.last_str_id = cur_sid
+  return cur_s
+
 # Fixed-arity runtime builtins: returns (arity << 8) | bid, or 0 if not a fixed builtin.
 io __u_fixed_builtin (c:__UComp, idx)
   if (__u_tok_eq c idx "file_write_new" 14) != 0; return (5 << 8) | 112; end
@@ -1949,28 +2520,19 @@ io __u_fixed_builtin (c:__UComp, idx)
   if (__u_tok_eq c idx "arg_count" 9) != 0; return 51; end
   if (__u_tok_eq c idx "arg_ptr" 7) != 0; return (1 << 8) | 52; end
   if (__u_tok_eq c idx "arg_len" 7) != 0; return (1 << 8) | 53; end
-  if (__u_tok_eq c idx "mem_eq" 6) != 0; return (3 << 8) | 55; end
-  if (__u_tok_eq c idx "mem_cmp" 7) != 0; return (4 << 8) | 56; end
-  if (__u_tok_eq c idx "mem_cmp_ci" 10) != 0; return (4 << 8) | 69; end
-  if (__u_tok_eq c idx "mem_find_u8" 11) != 0; return (3 << 8) | 57; end
   if (__u_tok_eq c idx "mem_copy" 8) != 0; return (3 << 8) | 58; end
   if (__u_tok_eq c idx "mem_set" 7) != 0; return (3 << 8) | 59; end
-  if (__u_tok_eq c idx "parse_i64" 9) != 0; return (2 << 8) | 60; end
   if (__u_tok_eq c idx "exit" 4) != 0; return (1 << 8) | 62; end
   if (__u_tok_eq c idx "bytes_append" 12) != 0; return (2 << 8) | 70; end
   if (__u_tok_eq c idx "str_len" 7) != 0; return (1 << 8) | 71; end
   if (__u_tok_eq c idx "clock_ns" 8) != 0; return 72; end
   if (__u_tok_eq c idx "fmt_i64" 7) != 0; return (3 << 8) | 73; end
-  if (__u_tok_eq c idx "mem_count_u8" 12) != 0; return (3 << 8) | 74; end
   if (__u_tok_eq c idx "mem_count_runs" 14) != 0; return (4 << 8) | 75; end
-  if (__u_tok_eq c idx "mem_find_class" 14) != 0; return (3 << 8) | 76; end
-  if (__u_tok_eq c idx "mem_count_class" 15) != 0; return (3 << 8) | 77; end
   if (__u_tok_eq c idx "map_key_ptr" 11) != 0; return (2 << 8) | 80; end
   if (__u_tok_eq c idx "map_key_len" 11) != 0; return (2 << 8) | 81; end
   if (__u_tok_eq c idx "map_val_i64" 11) != 0; return (2 << 8) | 82; end
   if (__u_tok_eq c idx "map_val_ptr" 11) != 0; return (2 << 8) | 87; end
   if (__u_tok_eq c idx "map_val_len" 11) != 0; return (2 << 8) | 88; end
-  if (__u_tok_eq c idx "mem_find" 8) != 0; return (4 << 8) | 86; end
   if (__u_tok_eq c idx "tcp_listen" 10) != 0; return (1 << 8) | 97; end
   if (__u_tok_eq c idx "tcp_accept" 10) != 0; return (1 << 8) | 98; end
   if (__u_tok_eq c idx "tcp_connect" 11) != 0; return (2 << 8) | 99; end
@@ -1998,12 +2560,22 @@ io __u_var_builtin (c:__UComp, idx)
   if (__u_tok_eq c idx "bytes_push_slice" 16) != 0; return (3 << 8) | 6; end
   if (__u_tok_eq c idx "map_set" 7) != 0; return (5 << 8) | 21; end
   if (__u_tok_eq c idx "map_set_i64" 11) != 0; return (4 << 8) | 22; end
+  if (__u_tok_eq c idx "map_get" 7) != 0; return (3 << 8) | 255; end
   if (__u_tok_eq c idx "map_get_ptr" 11) != 0; return (3 << 8) | 23; end
   if (__u_tok_eq c idx "map_get_len" 11) != 0; return (3 << 8) | 24; end
   if (__u_tok_eq c idx "map_get_i64" 11) != 0; return (4 << 8) | 25; end
   if (__u_tok_eq c idx "map_add_i64" 11) != 0; return (4 << 8) | 26; end
   if (__u_tok_eq c idx "map_has" 7) != 0; return (3 << 8) | 27; end
   if (__u_tok_eq c idx "map_del" 7) != 0; return (3 << 8) | 28; end
+  if (__u_tok_eq c idx "mem_eq" 6) != 0; return (3 << 8) | 55; end
+  if (__u_tok_eq c idx "mem_cmp" 7) != 0; return (4 << 8) | 56; end
+  if (__u_tok_eq c idx "mem_cmp_ci" 10) != 0; return (4 << 8) | 69; end
+  if (__u_tok_eq c idx "mem_find_u8" 11) != 0; return (3 << 8) | 57; end
+  if (__u_tok_eq c idx "mem_count_u8" 12) != 0; return (3 << 8) | 74; end
+  if (__u_tok_eq c idx "mem_find_class" 14) != 0; return (3 << 8) | 76; end
+  if (__u_tok_eq c idx "mem_count_class" 15) != 0; return (3 << 8) | 77; end
+  if (__u_tok_eq c idx "mem_find" 8) != 0; return (4 << 8) | 86; end
+  if (__u_tok_eq c idx "parse_i64" 9) != 0; return (2 << 8) | 60; end
   if (__u_tok_eq c idx "io_write" 8) != 0; return (3 << 8) | 45; end
   if (__u_tok_eq c idx "io_write_err" 12) != 0; return (2 << 8) | 68; end
   if (__u_tok_eq c idx "file_read" 9) != 0; return (2 << 8) | 48; end
@@ -2149,7 +2721,7 @@ io __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   end
   for ai in 0..arity
     exp_k = fpk[poff + ai]
-    if exp_k >= 1000000 && akinds[ai] != exp_k
+    if (__u_kinds_compat c exp_k akinds[ai]) == 0
       em = bytes_new 128
       bytes_push em "argument type mismatch in call to '"
       bytes_push em np nl
@@ -2160,14 +2732,23 @@ io __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
       __u_err_bytes c em
       return 0
     end
+    # Auto-unwrap `bytes` handle -> `bytes_ptr` when passed to a `@repr(C)` `@ptr(Struct)` param!
+    if (__u_is_struct_kind exp_k) != 0 && akinds[ai] == 1
+      src_rc_a:vec = c.struct_is_repr_c
+      if (exp_k - 100) < (vec_len src_rc_a) && src_rc_a[exp_k - 100] != 0
+        bp_a = __u_alloc_tmp c
+        __u_emit c 28 0 args[ai] 0
+        __u_emit c 45 bp_a 3 1
+        args[ai] = bp_a
+      end
+    end
   end
   for ai in 0..arity
     __u_emit c 28 ai args[ai] 0
   end
   dst = __u_alloc_tmp c
   __u_emit c 29 dst fid arity
-  c.last_expr_kind = frk[fid]; c.last_str_id = -1
-  return dst
+  return __u_apply_postfix c dst frk[fid] -1 end_pos 1
 
 io __u_parse_fn_call (c:__UComp, end_pos, fid, callee_pos)
   return __u_parse_fn_call_ex c end_pos fid callee_pos -1 0
@@ -2228,8 +2809,9 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       return 0
     end
     c.tpos = c.tpos + 1
-    c.last_str_id = -1
-    return slot
+    p_ek = c.last_expr_kind
+    p_sid = c.last_str_id
+    return __u_apply_postfix c slot p_ek p_sid end_pos 1
   end
   # Unary '-' or '!'
   if k == 5 && (__u_tok_eq c pos "-" 1) != 0
@@ -2271,8 +2853,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
     c.tpos = pos + 1
     dst = __u_alloc_tmp c
     __u_emit c 34 dst sid 0
-    c.last_str_id = sid
-    return dst
+    return __u_apply_postfix c dst 0 sid end_pos 1
   end
   # Inline `if <cond> then <a> (elif <c2> then <a2>)* else <b> end`
   if k == 1 && (__u_tok_eq c pos "if" 2) != 0
@@ -2481,7 +3062,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       end
       id_s = __u_parse_atom c end_pos
       if c.had_err != 0; return 0; end
-      if c.last_expr_kind >= 1000000 && c.last_expr_kind != 1000000 + pid
+      if (__u_is_aref_kind c.last_expr_kind) != 0 && c.last_expr_kind != 1000000 + pid
         em = bytes_new 96
         bytes_push em "actor_ref: cannot retag "
         __u_append_kind_name c em c.last_expr_kind
@@ -2503,7 +3084,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       end
       r_s = __u_parse_atom c end_pos
       if c.had_err != 0; return 0; end
-      if c.last_expr_kind < 1000000
+      if (__u_is_aref_kind c.last_expr_kind) == 0
         em = bytes_new 96
         bytes_push em "actor_id expects ActorRef<Proto>, got "
         __u_append_kind_name c em c.last_expr_kind
@@ -2810,9 +3391,139 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       __u_emit c 28 0 sz_s 0
       dst = __u_alloc_tmp c
       __u_emit c 45 dst 37 1
-      c.last_expr_kind = 100 + sid
-      c.last_str_id = -1
+      return __u_apply_postfix c dst (100 + sid) -1 end_pos 1
+    end
+    # Compile-time `sizeof(Struct)` / `sizeof Struct` and `offsetof(Struct, field)`
+    if (__u_tok_eq c pos "sizeof" 6) != 0 && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
+      p_so = pos + 1
+      has_par_so = 0
+      if p_so < end_pos && (__u_tok_kind c p_so) == 3; has_par_so = 1; p_so += 1; end
+      si_so = array i64 2
+      __u_resolve_sym_tok c c.struct_map p_so end_pos si_so
+      if c.had_err != 0; return 0; end
+      sid_so = si_so[0]
+      if sid_so < 0
+        __u_err c "unknown struct in sizeof" 24
+        return 0
+      end
+      p_so = si_so[1]
+      if has_par_so != 0
+        if p_so >= end_pos || (__u_tok_kind c p_so) != 4
+          __u_err c "sizeof missing ')'" 18
+          return 0
+        end
+        p_so += 1
+      end
+      ssv_so:vec = c.struct_size
+      c.tpos = p_so
+      dst = __u_alloc_tmp c
+      __u_emit c 1 dst ssv_so[sid_so] 0
+      c.last_expr_kind = 0; c.last_str_id = -1
       return dst
+    end
+    if (__u_tok_eq c pos "offsetof" 8) != 0 && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
+      p_oo = pos + 1
+      has_par_oo = 0
+      if p_oo < end_pos && (__u_tok_kind c p_oo) == 3; has_par_oo = 1; p_oo += 1; end
+      si_oo = array i64 2
+      __u_resolve_sym_tok c c.struct_map p_oo end_pos si_oo
+      if c.had_err != 0; return 0; end
+      sid_oo = si_oo[0]
+      if sid_oo < 0
+        __u_err c "unknown struct in offsetof" 26
+        return 0
+      end
+      p_oo = si_oo[1]
+      if p_oo < end_pos && (__u_tok_kind c p_oo) == 5 && (__u_tok_eq c p_oo "," 1) != 0; p_oo += 1; end
+      if p_oo >= end_pos || (__u_tok_kind c p_oo) != 1
+        __u_err c "offsetof expects a field name" 29
+        return 0
+      end
+      foff_oo = __u_field_off c sid_oo (__u_tok_ptr c p_oo) (__u_tok_len c p_oo)
+      if foff_oo < 0
+        __u_err c "unknown field in offsetof" 25
+        return 0
+      end
+      p_oo += 1
+      if has_par_oo != 0
+        if p_oo >= end_pos || (__u_tok_kind c p_oo) != 4
+          __u_err c "offsetof missing ')'" 20
+          return 0
+        end
+        p_oo += 1
+      end
+      c.tpos = p_oo
+      dst = __u_alloc_tmp c
+      __u_emit c 1 dst foff_oo 0
+      c.last_expr_kind = 0; c.last_str_id = -1
+      return dst
+    end
+    # Zero-copy raw memory struct overlay: `view(Struct, ptr_or_bytes)` or `view Struct ptr_or_bytes`
+    if (__u_tok_eq c pos "view" 4) != 0 && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
+      is_cp_v = __u_is_call_paren c (pos + 1) end_pos
+      close_v = -1
+      if is_cp_v != 0
+        close_v = __u_find_matching c (pos + 1) end_pos 3 4
+        if close_v < 0; __u_err c "unclosed '(' in view" 20; return 0; end
+        c.tpos = pos + 2
+      else
+        c.tpos = pos + 1
+      end
+      v_lim = if is_cp_v != 0 then close_v else end_pos end
+      si_v = array i64 2
+      __u_resolve_sym_tok c c.struct_map c.tpos v_lim si_v
+      if c.had_err != 0; return 0; end
+      sid_v = si_v[0]
+      if sid_v < 0
+        __u_err c "unknown struct in view" 22
+        return 0
+      end
+      c.tpos = si_v[1]
+      ptr_s = 0
+      ptr_k = 0
+      if is_cp_v != 0
+        if c.tpos >= close_v || (__u_tok_kind c c.tpos) != 5 || (__u_tok_eq c c.tpos "," 1) == 0
+          __u_err c "view(Struct, ptr) expects ','" 29; return 0
+        end
+        c.tpos = c.tpos + 1
+        ptr_s = __u_parse_expr c close_v 1
+        ptr_k = c.last_expr_kind
+        if c.had_err != 0; return 0; end
+        c.tpos = close_v + 1
+      else
+        ptr_s = __u_parse_atom c end_pos
+        ptr_k = c.last_expr_kind
+        if c.had_err != 0; return 0; end
+      end
+      # If `ptr_expr` is a `bytes` handle, auto-extract `bytes_ptr`!
+      if ptr_k == 1
+        bp_v = __u_alloc_tmp c
+        __u_emit c 28 0 ptr_s 0
+        __u_emit c 45 bp_v 3 1
+        ptr_s = bp_v
+      end
+      return __u_apply_postfix c ptr_s (100 + sid_v) -1 end_pos 1
+    end
+    # Zero-alloc bounds-clamped byte slice view: `slice(b, lo, hi)` or `slice b lo hi`
+    if (__u_tok_eq c pos "slice" 5) != 0 && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
+      sa_s = vec_new 4; sa_k = vec_new 4; sa_sid = vec_new 4
+      if (__u_is_call_paren c (pos + 1) end_pos) != 0
+        nsl = __u_parse_paren_args c (pos + 1) end_pos sa_s sa_k sa_sid
+        if nsl != 3 || c.had_err != 0
+          __u_err c "slice(b, lo, hi) expects 3 args" 31
+          return 0
+        end
+      else
+        c.tpos = pos + 1
+        for si_a in 0..3
+          as_sl = __u_parse_atom c end_pos
+          if c.had_err != 0; return 0; end
+          vec_push sa_s as_sl; vec_push sa_k c.last_expr_kind; vec_push sa_sid c.last_str_id
+        end
+      end
+      sl_p = __u_emit_slice_view c sa_s[0] sa_k[0] sa_sid[0] sa_s[1] sa_s[2]
+      if c.had_err != 0; return 0; end
+      return __u_apply_postfix c sl_p c.last_expr_kind c.last_str_id end_pos 1
     end
     # Prefix binary ops (only if followed by args, not when shadowed by local) — support `op a b` and `op(a, b)`
     pbin = __u_prefix_binop c pos
@@ -2842,74 +3553,12 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
         return dst
       end
     end
-    # Local variable (with optional postfix `.field`, UFCS `.method(...)`, or `[idx_expr]`)
+    # Local variable (with arbitrary postfix chains `.field`, `.len`, `.ptr`, `.method(...)`, `[idx]`, `[lo..hi]`)
     lslot = map_get_i64 c.loc_map np nl -1
     if lslot >= 0
       lkind = map_get_i64 c.loc_kind np nl 0
       c.tpos = pos + 1
-      # Postfix `.field` or UFCS `obj.method(a, b)`
-      if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && (__u_tok_kind c (c.tpos + 1)) == 1
-        mp_u = __u_tok_ptr c (c.tpos + 1)
-        ml_u = __u_tok_len c (c.tpos + 1)
-        is_field = 0
-        foff = -1
-        if lkind >= 100 && lkind < 1000000
-          foff = __u_field_off c (lkind - 100) mp_u ml_u
-          if foff >= 0; is_field = 1; end
-        end
-        if is_field != 0
-          fk = __u_field_kind c (lkind - 100) mp_u ml_u
-          c.tpos = c.tpos + 2
-          dst = __u_alloc_tmp c
-          __u_emit c 43 dst lslot foff
-          c.last_expr_kind = fk; c.last_str_id = -1
-          return dst
-        end
-        if (__u_is_call_paren c (c.tpos + 2) end_pos) != 0
-          mfid = __u_sym_get c c.fn_map mp_u ml_u -1
-          if mfid >= 0
-            return __u_parse_fn_call_ex c end_pos mfid (c.tpos + 1) lslot lkind
-          end
-        end
-        if lkind < 100 || lkind >= 1000000
-          __u_err c "field access on non-struct variable" 35
-          return 0
-        end
-        __u_err c "unknown struct field" 20
-        return 0
-      end
-      # Postfix `[idx_expr]`
-      if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 6
-        close_br = __u_find_close_br c c.tpos end_pos
-        if close_br < 0
-          __u_err c "missing closing ']'" 19
-          return 0
-        end
-        c.tpos = c.tpos + 1
-        idx_s = __u_parse_expr c close_br 1
-        if c.had_err != 0; return 0; end
-        c.tpos = close_br + 1
-        dst = __u_alloc_tmp c
-        if lkind == 1
-          __u_emit c 28 0 lslot 0
-          __u_emit c 28 1 idx_s 0
-          __u_emit c 45 dst 4 2
-        elif lkind == 2
-          __u_emit c 28 0 lslot 0
-          __u_emit c 28 1 idx_s 0
-          __u_emit c 45 dst 13 2
-        elif lkind == 5
-          __u_emit c 39 dst lslot idx_s
-        elif lkind == 6
-          __u_emit c 41 dst lslot idx_s
-        else
-          __u_emit c 37 dst lslot idx_s
-        end
-        c.last_expr_kind = 0; c.last_str_id = -1
-        return dst
-      end
-      c.last_expr_kind = lkind
-      return lslot
+      return __u_apply_postfix c lslot lkind -1 end_pos 0
     end
     # Active `comptime for` loop variable -> compile-time constant
     if (map_has c.ct_var_map np nl) != 0
@@ -3419,9 +4068,10 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       bid = fb & 255
       arity = fb >> 8
       args = vec_new 8
+      ak_fb = vec_new 8
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_k = vec_new 8; pa_sid = vec_new 8
-        npa = __u_parse_paren_args c (pos + 1) end_pos args pa_k pa_sid
+        pa_sid = vec_new 8
+        npa = __u_parse_paren_args c (pos + 1) end_pos args ak_fb pa_sid
         if npa < 0 || c.had_err != 0; return 0; end
         if bid == 20 && npa == 1
           arity = 0
@@ -3439,6 +4089,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           aslot = __u_parse_atom c end_pos
           if c.had_err != 0; return 0; end
           vec_push args aslot
+          vec_push ak_fb c.last_expr_kind
         end
         if bid == 20 && (__u_can_start_arg c c.tpos end_pos) != 0
           __u_parse_atom c end_pos
@@ -3446,11 +4097,15 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
         end
       end
       dst = __u_emit_builtin c bid args arity
-      c.last_expr_kind = 0; c.last_str_id = -1
-      if bid == 1 || bid == 47; c.last_expr_kind = 1; end
-      if bid == 10; c.last_expr_kind = 2; end
-      if bid == 20; c.last_expr_kind = 3; end
-      return dst
+      rk_fb = 0
+      if bid == 1 || bid == 47; rk_fb = 1; end
+      if bid == 10; rk_fb = 2; end
+      if bid == 20; rk_fb = 3; end
+      # Propagate element type `T` from `Vec<T>` on `vec_get` (13) and `vec_pop` (16)!
+      if (bid == 13 || bid == 16) && (vec_len ak_fb) >= 1
+        rk_fb = __u_vec_elem_kind c ak_fb[0]
+      end
+      return __u_apply_postfix c dst rk_fb -1 end_pos 1
     end
     # Variable-arity slice-sugar runtime builtin — supports both `b a0 a1` and `b(a0, a1)`!
     vb = __u_var_builtin c pos
@@ -3488,8 +4143,8 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           __u_err c "bytes_push/io_write expects 2 or 3 args" 39
           return 0
         end
-      elif bid == 48 || bid == 50 || bid == 64 || bid == 65 || bid == 66 || bid == 67 || bid == 68 || bid == 78 || bid == 83 || bid == 85 || bid == 90
-        # file_read / path_remove / dir_create / path_stat / file_size / dir_list / dir_list_typed / env_get / io_write_err / mem_hash / mem_sha256
+      elif bid == 48 || bid == 50 || bid == 60 || bid == 64 || bid == 65 || bid == 66 || bid == 67 || bid == 68 || bid == 78 || bid == 83 || bid == 85 || bid == 90
+        # file_read / path_remove / parse_i64 / dir_create / path_stat / file_size / dir_list / dir_list_typed / env_get / io_write_err / mem_hash / mem_sha256
         if rcnt == 2
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]
         elif rcnt == 1
@@ -3497,6 +4152,31 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           vec_push fargs pair[0]; vec_push fargs pair[1]
         else
           __u_err c "slice builtin expects 1 or 2 args" 33
+          return 0
+        end
+      elif bid == 57 || bid == 74 || bid == 76 || bid == 77
+        # mem_find_u8 / mem_count_u8 / mem_find_class / mem_count_class: (p, l, ch) OR (slice, ch)
+        if rcnt == 3
+          vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]
+        elif rcnt == 2
+          __u_expand_slice c raw_s[0] raw_sid[0] pair
+          vec_push fargs pair[0]; vec_push fargs pair[1]; vec_push fargs raw_s[1]
+        else
+          __u_err c "mem_*_u8/class expects 2 or 3 args" 34
+          return 0
+        end
+      elif bid == 55
+        # mem_eq: (p1, p2, len) OR (slice1, slice2) -> delegates 2-arg to str_eq (bid 61)!
+        if rcnt == 3
+          vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]
+        elif rcnt == 2
+          __u_expand_slice c raw_s[0] raw_sid[0] pair
+          vec_push fargs pair[0]; vec_push fargs pair[1]
+          __u_expand_slice c raw_s[1] raw_sid[1] pair
+          vec_push fargs pair[0]; vec_push fargs pair[1]
+          bid = 61
+        else
+          __u_err c "mem_eq expects 2 or 3 args" 26
           return 0
         end
       elif bid == 79
@@ -3603,12 +4283,25 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           __u_err c "re_find/re_match expects 2 or 3 args" 36
           return 0
         end
+      elif bid == 255
+        # map_get(m, key) / map_get(m, kp, kl) -> sugar for map_get_i64(m, kp, kl, 0) with Map<K, V> kind propagation!
+        z0 = __u_alloc_tmp c; __u_emit c 1 z0 0 0
+        if rcnt == 3
+          vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]; vec_push fargs z0
+        elif rcnt == 2
+          __u_expand_map_key c raw_k[0] raw_s[1] raw_sid[1] raw_k[1] pair
+          vec_push fargs raw_s[0]; vec_push fargs pair[0]; vec_push fargs pair[1]; vec_push fargs z0
+        else
+          __u_err c "map_get expects 2 or 3 args" 27
+          return 0
+        end
+        bid = 25
       elif bid == 23 || bid == 24 || bid == 27 || bid == 28
         # map_get_ptr / map_get_len / map_has / map_del: (m, kp, kl) OR (m, key)
         if rcnt == 3
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]
         elif rcnt == 2
-          __u_expand_slice c raw_s[1] raw_sid[1] pair
+          __u_expand_map_key c raw_k[0] raw_s[1] raw_sid[1] raw_k[1] pair
           vec_push fargs raw_s[0]; vec_push fargs pair[0]; vec_push fargs pair[1]
         else
           __u_err c "map lookup expects 2 or 3 args" 30
@@ -3619,7 +4312,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
         if rcnt == 4
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]; vec_push fargs raw_s[3]
         elif rcnt == 3
-          __u_expand_slice c raw_s[1] raw_sid[1] pair
+          __u_expand_map_key c raw_k[0] raw_s[1] raw_sid[1] raw_k[1] pair
           vec_push fargs raw_s[0]; vec_push fargs pair[0]; vec_push fargs pair[1]; vec_push fargs raw_s[2]
         else
           __u_err c "map i64 op expects 3 or 4 args" 30
@@ -3631,7 +4324,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]; vec_push fargs raw_s[3]; vec_push fargs raw_s[4]
         elif rcnt == 3
           vec_push fargs raw_s[0]
-          __u_expand_slice c raw_s[1] raw_sid[1] pair
+          __u_expand_map_key c raw_k[0] raw_s[1] raw_sid[1] raw_k[1] pair
           vec_push fargs pair[0]; vec_push fargs pair[1]
           __u_expand_slice c raw_s[2] raw_sid[2] pair
           vec_push fargs pair[0]; vec_push fargs pair[1]
@@ -3648,8 +4341,8 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           __u_err c "map_set expects 3 to 5 args" 27
           return 0
         end
-      elif bid == 61
-        # str_eq: (p1, l1, p2, l2) OR (p1, l1, slice) OR (slice, p2, l2) OR (slice1, slice2)
+      elif bid == 56 || bid == 61 || bid == 69 || bid == 86
+        # str_eq / mem_cmp / mem_cmp_ci / mem_find: (p1, l1, p2, l2) OR 2/3 arg slice sugar
         if rcnt == 4
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]; vec_push fargs raw_s[3]
         elif rcnt == 3
@@ -3690,9 +4383,12 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
         end
       end
       dst = __u_emit_builtin c bid fargs (vec_len fargs)
-      c.last_expr_kind = 0; c.last_str_id = -1
-      if bid == 48 || bid == 66 || bid == 67 || bid == 78 || bid == 85; c.last_expr_kind = 1; end
-      return dst
+      rk_vb = 0
+      if bid == 48 || bid == 66 || bid == 67 || bid == 78 || bid == 85; rk_vb = 1; end
+      if bid == 25 && (vec_len raw_k) >= 1
+        rk_vb = __u_map_val_kind c raw_k[0]
+      end
+      return __u_apply_postfix c dst rk_vb -1 end_pos 1
     end
     # Protocol tag constant: `<Proto>.<Variant>` -> `i64` tag index
     pid = __u_sym_get c c.proto_map np nl -1
@@ -4661,9 +5357,17 @@ io __u_compile_stmt (c:__UComp)
   # 1. Typed local variable declaration: `name : Type = rhs`
   if c.tcnt >= 5 && (__u_tok_kind c 0) == 1 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0
     eq_pos = -1
+    ad_t = 0; pd_t = 0; bd_t = 0
     _lim_ti = c.tcnt
-    for ti in 3.._lim_ti
-      if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "=" 1) != 0
+    for ti in 2.._lim_ti
+      tk_t = __u_tok_kind c ti
+      if tk_t == 3; pd_t += 1
+      elif tk_t == 4; pd_t -= 1
+      elif tk_t == 6; bd_t += 1
+      elif tk_t == 7; bd_t -= 1
+      elif tk_t == 5 && (__u_tok_eq c ti "<" 1) != 0; ad_t += 1
+      elif tk_t == 5 && (__u_tok_eq c ti ">" 1) != 0 && ad_t > 0; ad_t -= 1
+      elif ad_t == 0 && pd_t == 0 && bd_t == 0 && tk_t == 5 && (__u_tok_eq c ti "=" 1) != 0
         eq_pos = ti
         break
       end
@@ -4696,19 +5400,30 @@ io __u_compile_stmt (c:__UComp)
       end
       c.tpos = eq_pos + 1
       rhs = __u_parse_expr c c.tcnt 1
+      rhs_k = c.last_expr_kind
       if c.had_err != 0; return 0; end
       if c.tpos != c.tcnt
         __u_err c "unexpected trailing tokens in typed assign" 42
         return 0
       end
-      if lkind >= 1000000 && c.last_expr_kind != lkind
+      if (__u_kinds_compat c lkind rhs_k) == 0
         em = bytes_new 128
         bytes_push em "type mismatch in assignment: expected "
         __u_append_kind_name c em lkind
         bytes_push em ", got "
-        __u_append_kind_name c em c.last_expr_kind
+        __u_append_kind_name c em rhs_k
         __u_err_bytes c em
         return 0
+      end
+      # Auto-unwrap `bytes` -> `bytes_ptr` when initializing `@ptr(ReprCStruct)`!
+      if (__u_is_struct_kind lkind) != 0 && rhs_k == 1
+        src_rc_ta:vec = c.struct_is_repr_c
+        if (lkind - 100) < (vec_len src_rc_ta) && src_rc_ta[lkind - 100] != 0
+          bp_ta = __u_alloc_tmp c
+          __u_emit c 28 0 rhs 0
+          __u_emit c 45 bp_ta 3 1
+          rhs = bp_ta
+        end
       end
       lslot = map_get_i64 c.loc_map lp ll -1
       if lslot < 0
@@ -4722,125 +5437,224 @@ io __u_compile_stmt (c:__UComp)
     end
   end
 
-  # 2. Struct field assignment / compound assignment: `s.field =|+=|... rhs`
-  if c.tcnt >= 5 && (__u_tok_kind c 0) == 1 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 "." 1) != 0 && (__u_tok_kind c 2) == 1
-    f_is_eq = if (__u_tok_kind c 3) == 5 && (__u_tok_eq c 3 "=" 1) != 0 then 1 else 0 end
-    f_cop = __u_compound_op c 3
-    if f_is_eq != 0 || f_cop != 0
-      sp = __u_tok_ptr c 0
-      sl = __u_tok_len c 0
-      lslot = map_get_i64 c.loc_map sp sl -1
-      lkind = map_get_i64 c.loc_kind sp sl 0
-      if lslot < 0 || lkind < 100 || lkind >= 1000000
-        __u_err c "field write on undefined or non-struct var" 42
-        return 0
+  # 2 & 3. Generalized chained LHS assignment: `a.b.c = rhs`, `a.b[i] = rhs`, `view(Hdr, p).f = rhs`, `p.arr[i] = rhs`, `m[k] = v`!
+  if c.tcnt >= 5 && (__u_tok_kind c 0) == 1
+    asgn_pos = -1
+    asgn_cop = 0
+    pd_a = 0; bd_a = 0
+    _lim_as = c.tcnt
+    for ti_a in 1.._lim_as
+      tk_a = __u_tok_kind c ti_a
+      if tk_a == 3; pd_a += 1
+      elif tk_a == 4; pd_a -= 1
+      elif tk_a == 6; bd_a += 1
+      elif tk_a == 7; bd_a -= 1
+      elif pd_a == 0 && bd_a == 0 && tk_a == 5
+        if (__u_tok_eq c ti_a "=" 1) != 0
+          asgn_pos = ti_a; asgn_cop = 0; break
+        end
+        cop_a = __u_compound_op c ti_a
+        if cop_a != 0
+          asgn_pos = ti_a; asgn_cop = cop_a; break
+        end
       end
-      fp = __u_tok_ptr c 2
-      fl = __u_tok_len c 2
-      foff = __u_field_off c (lkind - 100) fp fl
-      if foff < 0
-        __u_err c "unknown struct field in assignment" 34
-        return 0
-      end
-      fk = __u_field_kind c (lkind - 100) fp fl
-      c.tpos = 4
-      rhs = __u_parse_expr c c.tcnt 1
-      if c.had_err != 0; return 0; end
-      if c.tpos != c.tcnt
-        __u_err c "unexpected trailing tokens in field assign" 42
-        return 0
-      end
-      if f_cop == 0 && fk >= 1000000 && c.last_expr_kind != fk
-        em = bytes_new 128
-        bytes_push em "field type mismatch: expected "
-        __u_append_kind_name c em fk
-        bytes_push em ", got "
-        __u_append_kind_name c em c.last_expr_kind
-        __u_err_bytes c em
-        return 0
-      end
-      if f_cop != 0
-        old_s = __u_alloc_tmp c
-        __u_emit c 43 old_s lslot foff
-        upd = __u_alloc_tmp c
-        __u_emit c f_cop upd old_s rhs
-        __u_emit c 44 lslot foff upd
-        c.last_slot = upd
-      else
-        __u_emit c 44 lslot foff rhs
-        c.last_slot = rhs
-      end
-      return 0
     end
-  end
-
-  # 3. Indexed assignment / compound assignment: `x[idx] =|+=|... rhs`
-  if c.tcnt >= 6 && (__u_tok_kind c 0) == 1 && (__u_tok_kind c 1) == 6
-    close_br = __u_find_close_br c 1 c.tcnt
-    if close_br > 2 && close_br + 2 < c.tcnt
-      i_is_eq = if (__u_tok_kind c (close_br + 1)) == 5 && (__u_tok_eq c (close_br + 1) "=" 1) != 0 then 1 else 0 end
-      i_cop = __u_compound_op c (close_br + 1)
-      if i_is_eq != 0 || i_cop != 0
-        xp = __u_tok_ptr c 0
-        xl = __u_tok_len c 0
-        lslot = map_get_i64 c.loc_map xp xl -1
-        if lslot < 0
-          __u_err c "indexed write on undefined variable" 35
+    # Only handle multi-token LHS chains (`asgn_pos >= 3`); simple `x = rhs` (`asgn_pos == 1`) falls through to step 4!
+    if asgn_pos >= 3 && asgn_pos + 1 < c.tcnt
+      # Case A: ends with `.field`
+      if (__u_tok_kind c (asgn_pos - 2)) == 5 && (__u_tok_eq c (asgn_pos - 2) "." 1) != 0 && (__u_tok_kind c (asgn_pos - 1)) == 1
+        c.tpos = 0
+        base_s = __u_parse_atom c (asgn_pos - 2)
+        base_k = c.last_expr_kind
+        if c.had_err != 0; return 0; end
+        if c.tpos != asgn_pos - 2 || (__u_is_struct_kind base_k) == 0
+          __u_err c "field write on undefined or non-struct var" 42
           return 0
         end
-        lkind = map_get_i64 c.loc_kind xp xl 0
-        c.tpos = 2
-        idx_s = __u_parse_expr c close_br 1
-        if c.had_err != 0; return 0; end
-        c.tpos = close_br + 2
+        sid_w = base_k - 100
+        fp = __u_tok_ptr c (asgn_pos - 1)
+        fl = __u_tok_len c (asgn_pos - 1)
+        foff = __u_field_off c sid_w fp fl
+        if foff < 0
+          __u_err c "unknown struct field in assignment" 34
+          return 0
+        end
+        fk = __u_field_kind c sid_w fp fl
+        fw = __u_field_width c sid_w fp fl
+        if fw == 8
+          __u_err c "cannot assign directly to inline fixed array or embedded struct" 63
+          return 0
+        end
+        c.tpos = asgn_pos + 1
         rhs = __u_parse_expr c c.tcnt 1
+        rhs_k = c.last_expr_kind
         if c.had_err != 0; return 0; end
         if c.tpos != c.tcnt
-          __u_err c "unexpected trailing tokens in index assign" 42
+          __u_err c "unexpected trailing tokens in field assign" 42
           return 0
         end
-        val_s = rhs
-        if i_cop != 0
-          old_s = __u_alloc_tmp c
-          if lkind == 1
-            __u_emit c 28 0 lslot 0
-            __u_emit c 28 1 idx_s 0
-            __u_emit c 45 old_s 4 2
-          elif lkind == 2
-            __u_emit c 28 0 lslot 0
-            __u_emit c 28 1 idx_s 0
-            __u_emit c 45 old_s 13 2
-          elif lkind == 5
-            __u_emit c 39 old_s lslot idx_s
-          elif lkind == 6
-            __u_emit c 41 old_s lslot idx_s
-          else
-            __u_emit c 37 old_s lslot idx_s
+        if asgn_cop == 0 && (__u_kinds_compat c fk rhs_k) == 0
+          em = bytes_new 128
+          bytes_push em "field type mismatch: expected "
+          __u_append_kind_name c em fk
+          bytes_push em ", got "
+          __u_append_kind_name c em rhs_k
+          __u_err_bytes c em
+          return 0
+        end
+        if asgn_cop == 0 && (__u_is_struct_kind fk) != 0 && rhs_k == 1
+          src_rc_fw:vec = c.struct_is_repr_c
+          if (fk - 100) < (vec_len src_rc_fw) && src_rc_fw[fk - 100] != 0
+            bp_fw = __u_alloc_tmp c
+            __u_emit c 28 0 rhs 0
+            __u_emit c 45 bp_fw 3 1
+            rhs = bp_fw
           end
-          val_s = __u_alloc_tmp c
-          __u_emit c i_cop val_s old_s rhs
         end
-        if lkind == 1
-          tmp_s = __u_alloc_tmp c
-          __u_emit c 28 0 lslot 0
-          __u_emit c 28 1 idx_s 0
-          __u_emit c 28 2 val_s 0
-          __u_emit c 45 tmp_s 5 3
-        elif lkind == 2
-          tmp_s = __u_alloc_tmp c
-          __u_emit c 28 0 lslot 0
-          __u_emit c 28 1 idx_s 0
-          __u_emit c 28 2 val_s 0
-          __u_emit c 45 tmp_s 14 3
-        elif lkind == 5
-          __u_emit c 40 lslot idx_s val_s
-        elif lkind == 6
-          __u_emit c 42 lslot idx_s val_s
+        val_w = rhs
+        if asgn_cop != 0
+          old_s = 0
+          if fw == 0
+            old_s = __u_alloc_tmp c
+            __u_emit c 43 old_s base_s foff
+          else
+            off_s = __u_alloc_tmp c; __u_emit c 1 off_s foff 0
+            old_s = __u_emit_width_load c base_s off_s fw
+          end
+          val_w = __u_alloc_tmp c
+          __u_emit c asgn_cop val_w old_s rhs
+        end
+        if fw == 0
+          __u_emit c 44 base_s foff val_w
         else
-          __u_emit c 38 lslot idx_s val_s
+          off_w = __u_alloc_tmp c; __u_emit c 1 off_w foff 0
+          __u_emit_width_store c base_s off_w val_w fw
         end
-        c.last_slot = val_s
+        c.last_slot = val_w
         return 0
+      end
+      # Case B: ends with `[idx_expr]`
+      if (__u_tok_kind c (asgn_pos - 1)) == 7
+        # Find matching `[` for the closing `]` at `asgn_pos - 1`
+        open_br = -1
+        bd_r = 0
+        ti_r = asgn_pos - 1
+        while ti_r >= 1
+          tk_r = __u_tok_kind c ti_r
+          if tk_r == 7; bd_r += 1
+          elif tk_r == 6
+            bd_r -= 1
+            if bd_r == 0; open_br = ti_r; break; end
+          end
+          ti_r -= 1
+        end
+        if open_br >= 1 && open_br + 1 < asgn_pos - 1
+          c.tpos = 0
+          base_s = __u_parse_atom c open_br
+          base_k = c.last_expr_kind
+          if c.had_err != 0; return 0; end
+          if c.tpos != open_br
+            __u_err c "indexed write on invalid target" 31
+            return 0
+          end
+          c.tpos = open_br + 1
+          idx_s = __u_parse_expr c (asgn_pos - 1) 1
+          idx_k = c.last_expr_kind
+          idx_sid = c.last_str_id
+          if c.had_err != 0; return 0; end
+          c.tpos = asgn_pos + 1
+          rhs = __u_parse_expr c c.tcnt 1
+          rhs_k = c.last_expr_kind
+          if c.had_err != 0; return 0; end
+          if c.tpos != c.tcnt
+            __u_err c "unexpected trailing tokens in index assign" 42
+            return 0
+          end
+          val_s = rhs
+          if (__u_is_map_kind base_k) != 0
+            mpair = array i64 2
+            __u_expand_map_key c base_k idx_s idx_sid idx_k mpair
+            if asgn_cop != 0
+              z0 = __u_alloc_tmp c; __u_emit c 1 z0 0 0
+              old_m = __u_alloc_tmp c
+              __u_emit c 28 0 base_s 0
+              __u_emit c 28 1 mpair[0] 0
+              __u_emit c 28 2 mpair[1] 0
+              __u_emit c 28 3 z0 0
+              __u_emit c 45 old_m 25 4
+              val_s = __u_alloc_tmp c
+              __u_emit c asgn_cop val_s old_m rhs
+            end
+            tmp_m = __u_alloc_tmp c
+            __u_emit c 28 0 base_s 0
+            __u_emit c 28 1 mpair[0] 0
+            __u_emit c 28 2 mpair[1] 0
+            __u_emit c 28 3 val_s 0
+            __u_emit c 45 tmp_m 22 4
+            c.last_slot = val_s
+            return 0
+          end
+          if base_k >= 4000000
+            aid_w = base_k - 4000000
+            few_w:vec = c.farr_elem_w
+            ew_w = few_w[aid_w]
+            esz_w = __u_width_size ew_w
+            off_w = idx_s
+            if esz_w > 1
+              esz_ws = __u_alloc_tmp c; __u_emit c 1 esz_ws esz_w 0
+              off_w = __u_alloc_tmp c; __u_emit c 5 off_w idx_s esz_ws
+            end
+            if asgn_cop != 0
+              old_a = __u_emit_width_load c base_s off_w ew_w
+              val_s = __u_alloc_tmp c
+              __u_emit c asgn_cop val_s old_a rhs
+            end
+            __u_emit_width_store c base_s off_w val_s ew_w
+            c.last_slot = val_s
+            return 0
+          end
+          if asgn_cop != 0
+            old_s = __u_alloc_tmp c
+            if base_k == 1
+              __u_emit c 28 0 base_s 0
+              __u_emit c 28 1 idx_s 0
+              __u_emit c 45 old_s 4 2
+            elif (__u_is_vec_kind base_k) != 0
+              __u_emit c 28 0 base_s 0
+              __u_emit c 28 1 idx_s 0
+              __u_emit c 45 old_s 13 2
+            elif base_k == 5
+              __u_emit c 39 old_s base_s idx_s
+            elif base_k == 6
+              __u_emit c 41 old_s base_s idx_s
+            else
+              __u_emit c 37 old_s base_s idx_s
+            end
+            val_s = __u_alloc_tmp c
+            __u_emit c asgn_cop val_s old_s rhs
+          end
+          if base_k == 1
+            tmp_s = __u_alloc_tmp c
+            __u_emit c 28 0 base_s 0
+            __u_emit c 28 1 idx_s 0
+            __u_emit c 28 2 val_s 0
+            __u_emit c 45 tmp_s 5 3
+          elif (__u_is_vec_kind base_k) != 0
+            tmp_s = __u_alloc_tmp c
+            __u_emit c 28 0 base_s 0
+            __u_emit c 28 1 idx_s 0
+            __u_emit c 28 2 val_s 0
+            __u_emit c 45 tmp_s 14 3
+          elif base_k == 5
+            __u_emit c 40 base_s idx_s val_s
+          elif base_k == 6
+            __u_emit c 42 base_s idx_s val_s
+          else
+            __u_emit c 38 base_s idx_s val_s
+          end
+          c.last_slot = val_s
+          return 0
+        end
       end
     end
   end
@@ -4916,9 +5730,12 @@ io __u_compile_stmt (c:__UComp)
       lslot = __u_alloc_tmp c
       map_set_i64 c.loc_map lp ll lslot
     end
+    old_lk = map_get_i64 c.loc_kind lp ll 0
     if inferred_k != 0
-      map_set_i64 c.loc_kind lp ll inferred_k
-    elif (map_get_i64 c.loc_kind lp ll 0) >= 1000000
+      if !(inferred_k == 2 && old_lk >= 2000000 && old_lk < 3000000) && !(inferred_k == 3 && old_lk >= 3000000 && old_lk < 4000000)
+        map_set_i64 c.loc_kind lp ll inferred_k
+      end
+    elif (__u_is_aref_kind old_lk) != 0
       map_set_i64 c.loc_kind lp ll 0
     end
     __u_emit c 2 lslot rhs 0
@@ -5465,7 +6282,7 @@ io __u_compile_stmt (c:__UComp)
     c.tpos = 1
     rs = __u_parse_expr c c.tcnt 1
     if c.had_err != 0; return 0; end
-    if c.cur_fn_ret_kind >= 1000000 && c.last_expr_kind != c.cur_fn_ret_kind
+    if (__u_is_aref_kind c.cur_fn_ret_kind) != 0 && c.last_expr_kind != c.cur_fn_ret_kind
       em = bytes_new 128
       bytes_push em "return type mismatch: expected "
       __u_append_kind_name c em c.cur_fn_ret_kind
@@ -5784,15 +6601,8 @@ io __u_parse_fn_hdr (c:__UComp, fill_locals)
     __u_err c "invalid fn/io header (expected: io|fn name (params))" 52
     return -1
   end
-  # Find matching ')'
-  rp = -1
-  _lim_ti = c.tcnt
-  for ti in 3.._lim_ti
-    if (__u_tok_kind c ti) == 4
-      rp = ti
-      break
-    end
-  end
+  # Find matching ')' (handles nested `(` in `@ptr(Struct)`)
+  rp = __u_find_matching c 2 c.tcnt 3 4
   if rp < 0
     __u_err c "fn/io header missing ')'" 24
     return -1
@@ -5822,12 +6632,20 @@ io __u_parse_fn_hdr (c:__UComp, fill_locals)
     end
     arity += 1
     ti += 1
-    # Parse optional `: type` annotation until `,` or `)`
+    # Parse optional `: type` annotation until top-level `,` or `)` (respecting `<...>` and `(...)`)
     if ti < rp && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ":" 1) != 0
       ti += 1
       ts = ti
+      ad_h = 0; pd_h = 0; bd_h = 0
       while ti < rp
-        if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
+        tk_h = __u_tok_kind c ti
+        if tk_h == 3; pd_h += 1
+        elif tk_h == 4; pd_h -= 1
+        elif tk_h == 6; bd_h += 1
+        elif tk_h == 7; bd_h -= 1
+        elif tk_h == 5 && (__u_tok_eq c ti "<" 1) != 0; ad_h += 1
+        elif tk_h == 5 && (__u_tok_eq c ti ">" 1) != 0 && ad_h > 0; ad_h -= 1
+        elif ad_h == 0 && pd_h == 0 && bd_h == 0 && tk_h == 5 && (__u_tok_eq c ti "," 1) != 0
           break
         end
         ti += 1
@@ -5847,14 +6665,7 @@ io __u_parse_fn_sig (c:__UComp, fid)
   fpk:vec = c.fn_param_kind
   frk:vec = c.fn_ret_kind
   fpo[fid] = vec_len fpk
-  rp = -1
-  _lim_ti = c.tcnt
-  for ti in 3.._lim_ti
-    if (__u_tok_kind c ti) == 4
-      rp = ti
-      break
-    end
-  end
+  rp = __u_find_matching c 2 c.tcnt 3 4
   if rp < 0
     return 0
   end
@@ -5872,8 +6683,16 @@ io __u_parse_fn_sig (c:__UComp, fid)
     if ti < rp && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ":" 1) != 0
       ti += 1
       ts = ti
+      ad_s = 0; pd_s = 0; bd_s = 0
       while ti < rp
-        if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
+        tk_s = __u_tok_kind c ti
+        if tk_s == 3; pd_s += 1
+        elif tk_s == 4; pd_s -= 1
+        elif tk_s == 6; bd_s += 1
+        elif tk_s == 7; bd_s -= 1
+        elif tk_s == 5 && (__u_tok_eq c ti "<" 1) != 0; ad_s += 1
+        elif tk_s == 5 && (__u_tok_eq c ti ">" 1) != 0 && ad_s > 0; ad_s -= 1
+        elif ad_s == 0 && pd_s == 0 && bd_s == 0 && tk_s == 5 && (__u_tok_eq c ti "," 1) != 0
           break
         end
         ti += 1
@@ -6046,6 +6865,87 @@ io __u_eval_ct_atom (c:__UComp, end_pos, allow_fn)
     nl = __u_tok_len c pos
     if (__u_tok_eq c pos "true" 4) != 0; c.tpos = pos + 1; return 1; end
     if (__u_tok_eq c pos "false" 5) != 0; c.tpos = pos + 1; return 0; end
+    # Compile-time `sizeof(Struct)` / `sizeof Struct` and `offsetof(Struct, field)`
+    if (__u_tok_eq c pos "sizeof" 6) != 0 && (map_has c.ct_var_map np nl) == 0 && (__u_sym_has c c.sconst_map np nl) == 0
+      p_so = pos + 1
+      has_par_so = 0
+      if p_so < end_pos && (__u_tok_kind c p_so) == 3; has_par_so = 1; p_so += 1; end
+      if p_so >= end_pos || (__u_tok_kind c p_so) != 1
+        __u_err c "sizeof expects a struct name" 28
+        return 0
+      end
+      sid_so = -1
+      if p_so + 2 < end_pos && (__u_tok_kind c (p_so + 1)) == 5 && (__u_tok_eq c (p_so + 1) "." 1) != 0 && (__u_tok_kind c (p_so + 2)) == 1
+        tmid_so = __u_resolve_alias c (__u_tok_ptr c p_so) (__u_tok_len c p_so)
+        if tmid_so > 0
+          sid_so = __u_alias_sym_get c tmid_so c.struct_map (__u_tok_ptr c (p_so + 2)) (__u_tok_len c (p_so + 2)) -1
+          p_so += 3
+        end
+      end
+      if sid_so < 0
+        sid_so = __u_sym_get c c.struct_map (__u_tok_ptr c p_so) (__u_tok_len c p_so) -1
+        p_so += 1
+      end
+      if sid_so < 0
+        __u_err c "unknown struct in sizeof" 24
+        return 0
+      end
+      if has_par_so != 0
+        if p_so >= end_pos || (__u_tok_kind c p_so) != 4
+          __u_err c "sizeof missing ')'" 18
+          return 0
+        end
+        p_so += 1
+      end
+      ssv_so:vec = c.struct_size
+      c.tpos = p_so
+      return ssv_so[sid_so]
+    end
+    if (__u_tok_eq c pos "offsetof" 8) != 0 && (map_has c.ct_var_map np nl) == 0 && (__u_sym_has c c.sconst_map np nl) == 0
+      p_oo = pos + 1
+      has_par_oo = 0
+      if p_oo < end_pos && (__u_tok_kind c p_oo) == 3; has_par_oo = 1; p_oo += 1; end
+      if p_oo >= end_pos || (__u_tok_kind c p_oo) != 1
+        __u_err c "offsetof expects: offsetof(Struct, field)" 41
+        return 0
+      end
+      sid_oo = -1
+      if p_oo + 2 < end_pos && (__u_tok_kind c (p_oo + 1)) == 5 && (__u_tok_eq c (p_oo + 1) "." 1) != 0 && (__u_tok_kind c (p_oo + 2)) == 1
+        tmid_oo = __u_resolve_alias c (__u_tok_ptr c p_oo) (__u_tok_len c p_oo)
+        if tmid_oo > 0
+          sid_oo = __u_alias_sym_get c tmid_oo c.struct_map (__u_tok_ptr c (p_oo + 2)) (__u_tok_len c (p_oo + 2)) -1
+          p_oo += 3
+        end
+      end
+      if sid_oo < 0
+        sid_oo = __u_sym_get c c.struct_map (__u_tok_ptr c p_oo) (__u_tok_len c p_oo) -1
+        p_oo += 1
+      end
+      if sid_oo < 0
+        __u_err c "unknown struct in offsetof" 26
+        return 0
+      end
+      if p_oo < end_pos && (__u_tok_kind c p_oo) == 5 && (__u_tok_eq c p_oo "," 1) != 0; p_oo += 1; end
+      if p_oo >= end_pos || (__u_tok_kind c p_oo) != 1
+        __u_err c "offsetof expects a field name" 29
+        return 0
+      end
+      foff_oo = __u_field_off c sid_oo (__u_tok_ptr c p_oo) (__u_tok_len c p_oo)
+      if foff_oo < 0
+        __u_err c "unknown field in offsetof" 25
+        return 0
+      end
+      p_oo += 1
+      if has_par_oo != 0
+        if p_oo >= end_pos || (__u_tok_kind c p_oo) != 4
+          __u_err c "offsetof missing ')'" 20
+          return 0
+        end
+        p_oo += 1
+      end
+      c.tpos = p_oo
+      return foff_oo
+    end
     if (__u_tok_eq c pos "abs" 3) != 0
       c.tpos = pos + 1
       v = __u_eval_ct_atom c end_pos allow_fn
@@ -6953,7 +7853,11 @@ io __u_scan_const_elems (c:__UComp, start_i)
 
 # Helper: detect whether current tokenized line starts a top-level declaration.
 io __u_is_top_decl (c:__UComp)
-  if c.tcnt == 0 || (__u_tok_kind c 0) != 1
+  if c.tcnt == 0
+    return 0
+  end
+  if (__u_tok_kind c 0) == 5 && (__u_tok_eq c 0 "@" 1) != 0 && c.tcnt >= 2 && (__u_tok_eq c 1 "repr" 4) != 0; return 1; end
+  if (__u_tok_kind c 0) != 1
     return 0
   end
   if (__u_tok_eq c 0 "use" 3) != 0 && c.tcnt >= 2 && ((__u_tok_kind c 1) == 1 || (__u_tok_kind c 1) == 8 || (__u_tok_eq c 1 "." 1) != 0 || (__u_tok_eq c 1 ".." 2) != 0); return 1; end
@@ -8587,6 +9491,140 @@ io __u_emit_implicit_return (c:__UComp, is_test)
   end
   return __u_emit c 30 slot 0 0
 
+# Record a struct field definition for Pass 1b type & @repr(C) layout resolution.
+io __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln)
+  sfs:vec = c.sfield_sids
+  sfn:bytes = c.sfield_names
+  sfno:vec = c.sfield_name_off
+  sfnl:vec = c.sfield_name_len
+  sfto:vec = c.sfield_ty_off
+  sftl:vec = c.sfield_ty_len
+  sfln:vec = c.sfield_line
+  sfm:vec = c.sfield_mod
+  vec_push sfs sid
+  vec_push sfno (bytes_len sfn)
+  bytes_push sfn np nl
+  vec_push sfnl nl
+  ty_start_b = bytes_len sfn
+  for ti_rf in ty_ts..ty_te
+    if ti_rf > ty_ts; bytes_push_u8 sfn ' '; end
+    bytes_push sfn (__u_tok_ptr c ti_rf) (__u_tok_len c ti_rf)
+  end
+  vec_push sfto ty_start_b
+  vec_push sftl ((bytes_len sfn) - ty_start_b)
+  vec_push sfln ln
+  vec_push sfm c.cur_mod
+  c.sfield_count = c.sfield_count + 1
+  return 0
+
+# Compute field kinds & exact @repr(C) / @repr(C, packed) byte offsets/alignments/sizes for struct `target_sid` (-1 = all structs).
+io __u_resolve_struct_layout (c:__UComp, src_p, target_sid)
+  saved_mod = c.cur_mod
+  saved_ln = c.cur_line
+  sfs:vec = c.sfield_sids
+  sfn:bytes = c.sfield_names
+  sfno:vec = c.sfield_name_off
+  sfnl:vec = c.sfield_name_len
+  sfto:vec = c.sfield_ty_off
+  sftl:vec = c.sfield_ty_len
+  sfln:vec = c.sfield_line
+  sfm:vec = c.sfield_mod
+  src_rc:vec = c.struct_is_repr_c
+  ssv:vec = c.struct_size
+  sav:vec = c.struct_align
+  few:vec = c.farr_elem_w
+  fln:vec = c.farr_len
+  fk_b = bytes_new 48
+  s_lo = if target_sid >= 0 then target_sid else 0 end
+  s_hi = if target_sid >= 0 then (target_sid + 1) else c.struct_count end
+  for sid in s_lo..s_hi
+    repr_m = if sid < (vec_len src_rc) then src_rc[sid] else 0 end
+    cur_off = 0
+    max_al = 1
+    f_cnt = 0
+    _lim_fi = c.sfield_count
+    for fi in 0.._lim_fi
+      if sfs[fi] != sid; continue; end
+      fp = (bytes_ptr sfn) + sfno[fi]
+      fl = sfnl[fi]
+      bytes_clear fk_b
+      bytes_push_i64 fk_b sid
+      bytes_push_u8 fk_b ':'
+      bytes_push fk_b fp fl
+      fkp = bytes_ptr fk_b
+      fkl = bytes_len fk_b
+      fk = 0
+      sw = 0
+      tl_f = sftl[fi]
+      if tl_f > 0
+        c.cur_mod = sfm[fi]
+        c.cur_line = sfln[fi]
+        c.intern_strs = 0
+        __u_tokenize c ((bytes_ptr sfn) + sfto[fi]) tl_f
+        if c.had_err != 0; return 0; end
+        if c.tcnt > 0
+          sw = __u_scalar_width_tok c 0
+          if c.tcnt == 1 && sw != 0
+            fk = 0
+          else
+            fk = __u_parse_type c 0 c.tcnt
+            if c.had_err != 0; return 0; end
+          end
+        end
+      end
+      map_set_i64 c.field_kind fkp fkl fk
+      if repr_m != 0
+        # @repr(C) or @repr(C, packed): exact byte width, natural alignment, padding
+        fw = 7
+        fsz = 8
+        fal = 8
+        if fk >= 4000000
+          aid = fk - 4000000
+          ew_a = few[aid]
+          al_a = fln[aid]
+          esz_a = __u_width_size ew_a
+          fw = 8
+          fsz = esz_a * al_a
+          fal = esz_a
+        elif (__u_is_struct_kind fk) != 0 && (fk - 100) < (vec_len src_rc) && src_rc[fk - 100] != 0
+          sub_s = fk - 100
+          fw = 8
+          fsz = ssv[sub_s]
+          fal = sav[sub_s]
+        elif sw != 0
+          fw = sw
+          fsz = __u_width_size sw
+          fal = fsz
+        end
+        if repr_m == 2; fal = 1; end
+        if fal > 1
+          cur_off = (cur_off + fal - 1) & (0 - fal)
+        end
+        map_set_i64 c.field_map fkp fkl cur_off
+        map_set_i64 c.field_width fkp fkl fw
+        cur_off += fsz
+        if fal > max_al; max_al = fal; end
+      else
+        map_set_i64 c.field_map fkp fkl (f_cnt << 3)
+        map_set_i64 c.field_width fkp fkl 0
+      end
+      f_cnt += 1
+    end
+    if repr_m != 0
+      if repr_m == 1 && max_al > 1
+        cur_off = (cur_off + max_al - 1) & (0 - max_al)
+      end
+      sav[sid] = max_al
+      ssv[sid] = if cur_off > 0 then cur_off else 1 end
+    else
+      sav[sid] = 8
+      ssv[sid] = if f_cnt > 0 then (f_cnt << 3) else 8 end
+    end
+  end
+  c.cur_mod = saved_mod
+  c.cur_line = saved_ln
+  return 0
+
 io __u_compile_raw (src_p, src_l, err_buf)
   fib_src = 0
   if (__u_src_uses_ident src_p src_l "fiber" 5) != 0
@@ -8697,6 +9735,24 @@ io __u_compile_raw (src_p, src_l, err_buf)
   c.fn_is_pure = vec_new 32
   c.cf_fj_pc = vec_new 16
   c.cf_fj_dep = vec_new 16
+  c.struct_is_repr_c = vec_new 16
+  c.struct_align = vec_new 16
+  c.field_width = map_new
+  c.sfield_sids = vec_new 64
+  c.sfield_names = bytes_new 256
+  c.sfield_name_off = vec_new 64
+  c.sfield_name_len = vec_new 64
+  c.sfield_ty_off = vec_new 64
+  c.sfield_ty_len = vec_new 64
+  c.sfield_line = vec_new 64
+  c.sfield_mod = vec_new 64
+  c.sfield_count = 0
+  c.ty_elem_kind = vec_new 16
+  c.ty_key_kind = vec_new 16
+  c.ty_count = 0
+  c.farr_elem_w = vec_new 16
+  c.farr_len = vec_new 16
+  c.farr_count = 0
   c.str_data = bytes_new 256
   c.str_off = vec_new 32
   c.str_len = vec_new 32
@@ -8779,6 +9835,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
   ln = 0
   in_struct = -1
   s_fields = 0
+  pending_repr_c = 0
   in_proto = -1
   proto_v_start = 0
   proto_v_cnt = 0
@@ -8913,17 +9970,20 @@ io __u_compile_raw (src_p, src_l, err_buf)
     end
     if in_struct >= 0
       if (__u_tok_eq c 0 "end" 3) != 0
-        ssv:vec = c.struct_size
-        ssv[in_struct] = if s_fields > 0 then (s_fields << 3) else 8 end
+        __u_resolve_struct_layout c src_p in_struct
+        if c.had_err != 0; return c; end
         in_struct = -1
         s_fields = 0
         continue
       end
       if (__u_is_top_decl c) != 0
-        ssv:vec = c.struct_size
-        ssv[in_struct] = if s_fields > 0 then (s_fields << 3) else 8 end
+        __u_resolve_struct_layout c src_p in_struct
+        if c.had_err != 0; return c; end
         in_struct = -1
         s_fields = 0
+        c.intern_strs = 0
+        __u_tokenize c lp ll
+        if c.had_err != 0; return c; end
       else
         if (__u_tok_kind c 0) == 1
           bytes_clear fk_buf
@@ -8931,16 +9991,42 @@ io __u_compile_raw (src_p, src_l, err_buf)
           bytes_push_u8 fk_buf ':'
           bytes_push fk_buf (__u_tok_ptr c 0) (__u_tok_len c 0)
           map_set_i64 c.field_map (bytes_ptr fk_buf) (bytes_len fk_buf) (s_fields << 3)
-          if c.tcnt >= 6 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0 && ((__u_tok_eq c 2 "ActorRef" 8) != 0 || (__u_tok_eq c 2 "Ref" 3) != 0) && (__u_tok_kind c 3) == 5 && (__u_tok_eq c 3 "<" 1) != 0 && (__u_tok_kind c 4) == 1 && (__u_tok_kind c 5) == 5 && (__u_tok_eq c 5 ">" 1) != 0
-            fpid = map_get_i64 c.proto_map (__u_tok_ptr c 4) (__u_tok_len c 4) -1
-            if fpid >= 0
-              map_set_i64 c.field_kind (bytes_ptr fk_buf) (bytes_len fk_buf) (1000000 + fpid)
-            end
+          ty_ts_f = 0
+          ty_te_f = 0
+          if c.tcnt >= 3 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0
+            ty_ts_f = 2
+            ty_te_f = c.tcnt
           end
+          __u_record_sfield c in_struct (__u_tok_ptr c 0) (__u_tok_len c 0) ty_ts_f ty_te_f ln
           s_fields += 1
         end
         continue
       end
+    end
+    # `@repr(C)` / `@repr(C, packed)` / `@repr(packed)` attribute before `struct`
+    if (__u_tok_kind c 0) == 5 && (__u_tok_eq c 0 "@" 1) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "repr" 4) != 0 && (__u_tok_kind c 2) == 3
+      rp_attr = __u_find_matching c 2 c.tcnt 3 4
+      if rp_attr < 0
+        __u_err c "invalid @repr(...) attribute" 28
+        return c
+      end
+      rmode = 0
+      for ai_r in 3..rp_attr
+        if (__u_tok_kind c ai_r) == 1
+          if (__u_tok_eq c ai_r "C" 1) != 0 && rmode == 0; rmode = 1
+          elif (__u_tok_eq c ai_r "packed" 6) != 0; rmode = 2
+          else
+            __u_err c "unsupported @repr(...) mode (expected C or packed)" 50
+            return c
+          end
+        end
+      end
+      if rmode == 0
+        __u_err c "empty @repr(...) attribute" 26
+        return c
+      end
+      pending_repr_c = rmode
+      continue
     end
     if (__u_tok_eq c 0 "protocol" 8) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
       if c.tcnt != 2
@@ -9115,40 +10201,66 @@ io __u_compile_raw (src_p, src_l, err_buf)
       sid = c.struct_count
       __u_sym_set c c.struct_map snp snl sid
       ssv:vec = c.struct_size
+      src_rc_p:vec = c.struct_is_repr_c
+      sav_p:vec = c.struct_align
       vec_push ssv 8
+      vec_push src_rc_p pending_repr_c
+      vec_push sav_p 8
+      pending_repr_c = 0
       c.struct_count = sid + 1
-      # Single-line form: `struct Name (f1, f2, ...)`
+      # Single-line form: `struct Name (f1: T1, f2: T2, ...)`
       if c.tcnt >= 4 && (__u_tok_kind c 2) == 3
+        rp_st = __u_find_matching c 2 c.tcnt 3 4
+        if rp_st < 0; rp_st = c.tcnt; end
         s_fields = 0
         ti = 3
-        while ti < c.tcnt && (__u_tok_kind c ti) != 4
+        while ti < rp_st
           if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
             ti += 1
             continue
           end
           if (__u_tok_kind c ti) == 1
+            fnp_s = __u_tok_ptr c ti
+            fnl_s = __u_tok_len c ti
             bytes_clear fk_buf
             bytes_push_i64 fk_buf sid
             bytes_push_u8 fk_buf ':'
-            bytes_push fk_buf (__u_tok_ptr c ti) (__u_tok_len c ti)
+            bytes_push fk_buf fnp_s fnl_s
             map_set_i64 c.field_map (bytes_ptr fk_buf) (bytes_len fk_buf) (s_fields << 3)
             s_fields += 1
             ti += 1
-            # Skip optional `: Type`
-            if ti < c.tcnt && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ":" 1) != 0
+            ty_ts_s = 0
+            ty_te_s = 0
+            # Parse optional `: Type` respecting `<...>`, `(...)`, `[...]`
+            if ti < rp_st && (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti ":" 1) != 0
               ti += 1
-              while ti < c.tcnt && (__u_tok_kind c ti) != 4
-                if (__u_tok_kind c ti) == 5 && (__u_tok_eq c ti "," 1) != 0
+              ts_s = ti
+              ad_st = 0; pd_st = 0; bd_st = 0
+              while ti < rp_st
+                tk_st = __u_tok_kind c ti
+                if tk_st == 3; pd_st += 1
+                elif tk_st == 4; pd_st -= 1
+                elif tk_st == 6; bd_st += 1
+                elif tk_st == 7; bd_st -= 1
+                elif tk_st == 5 && (__u_tok_eq c ti "<" 1) != 0; ad_st += 1
+                elif tk_st == 5 && (__u_tok_eq c ti ">" 1) != 0 && ad_st > 0; ad_st -= 1
+                elif ad_st == 0 && pd_st == 0 && bd_st == 0 && tk_st == 5 && (__u_tok_eq c ti "," 1) != 0
                   break
                 end
                 ti += 1
               end
+              if ti > ts_s
+                ty_ts_s = ts_s
+                ty_te_s = ti
+              end
             end
+            __u_record_sfield c sid fnp_s fnl_s ty_ts_s ty_te_s ln
           else
             ti += 1
           end
         end
-        ssv[sid] = if s_fields > 0 then (s_fields << 3) else 8 end
+        __u_resolve_struct_layout c src_p sid
+        if c.had_err != 0; return c; end
         s_fields = 0
       else
         in_struct = sid
@@ -9431,13 +10543,17 @@ io __u_compile_raw (src_p, src_l, err_buf)
     proto_v_cnt = 0
   end
   if in_struct >= 0
-    ssv:vec = c.struct_size
-    ssv[in_struct] = if s_fields > 0 then (s_fields << 3) else 8 end
+    __u_resolve_struct_layout c src_p in_struct
+    if c.had_err != 0; return c; end
     in_struct = -1
     s_fields = 0
   end
 
-  # Pass 1b: Resolve protocol variant field/return kinds and function parameter/return kinds (handles forward-referenced protocols!).
+  # Pass 1b: Resolve struct field kinds & @repr(C) layouts, protocol variant kinds, and function parameter/return kinds.
+  if c.struct_count > 0
+    __u_resolve_struct_layout c src_p -1
+    if c.had_err != 0; return c; end
+  end
   if c.pvar_count > 0
     __u_resolve_pvar_kinds c
     if c.had_err != 0; return c; end
@@ -9623,6 +10739,9 @@ io __u_compile_raw (src_p, src_l, err_buf)
     if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; is_top_skip = 1; end
     if (__u_tok_eq c 0 "protocol" 8) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
       is_top_skip = 4
+    end
+    if (__u_tok_kind c 0) == 5 && (__u_tok_eq c 0 "@" 1) != 0 && c.tcnt >= 2 && (__u_tok_eq c 1 "repr" 4) != 0
+      is_top_skip = 1
     end
     if (__u_tok_eq c 0 "struct" 6) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
       if c.tcnt >= 4 && (__u_tok_kind c 2) == 3
