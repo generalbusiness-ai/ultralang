@@ -1,0 +1,298 @@
+# UltraModel. One modelling unit is 4 micrometres. Vertex normals are Q14.
+use ../ultraray/render
+use ../ultraray/geometry
+
+struct Mesh (data, count, limit, failed, scratch)
+
+io new_mesh (limit) -> Mesh
+  m = alloc Mesh
+  m.data = buf_alloc (limit * 112)
+  m.count = 0
+  m.limit = limit
+  m.failed = 0
+  m.scratch = buf_alloc 4096
+  return m
+
+io vertex (p, x, y, z, nx, ny, nz, color, u, v)
+  ptr_write_i32 p 0 x
+  ptr_write_i32 p 4 y
+  ptr_write_i32 p 8 z
+  ptr_write_i32 p 12 nx
+  ptr_write_i32 p 16 ny
+  ptr_write_i32 p 20 nz
+  ptr_write_i32 p 24 color
+  ptr_write_i32 p 28 u
+  ptr_write_i32 p 32 v
+  return p
+
+io rgb10 (r, g, b)
+  return (max 0 (min r 1023)) | ((max 0 (min g 1023)) << 10) | ((max 0 (min b 1023)) << 20)
+
+io copy_corner (tri, i, p)
+  mem_copy (tri + 12*i) p 12
+  mem_copy (tri + 36 + 12*i) (p + 12) 12
+  ptr_write_i32 tri (72 + 4*i) (ptr_read_i32 p 24)
+  mem_copy (tri + 88 + 8*i) (p + 28) 8
+
+io face (m:Mesh, a, b, c, kind)
+  if m.count >= m.limit; m.failed = 1; return 0; end
+  tri = m.data + m.count * 112
+  copy_corner tri 0 a
+  copy_corner tri 1 b
+  copy_corner tri 2 c
+  ptr_write_i32 tri 84 kind
+  m.count += 1
+  return 1
+
+io quad (m:Mesh, a, b, c, d, kind)
+  face m a b c kind
+  return face m a c d kind
+
+# Transform only the current selection. Stretch the brim outside its seam
+# so its inner radius stays sewn to the ribbon. Apply inverse normal scale.
+io shape_hat (m:Mesh, first, brim, crown, turn)
+  phase = turn * 65536 / 360
+  cs = wave (phase + 16384)
+  sn = wave phase
+  for i first m.count
+    tri = m.data + 112*i
+    for j 0 3
+      p = tri + 12*j
+      x = ptr_read_i32 p 0
+      y = ptr_read_i32 p 4
+      z = ptr_read_i32 p 8
+      nx = ptr_read_i32 p 36
+      ny = ptr_read_i32 p 40
+      nz = ptr_read_i32 p 44
+      if brim != 100
+        r = root_i (x*x + y*y)
+        if r > 29000
+          scale = 16384 + (brim - 100) * (r - 29000) * 32768 / (100 * r)
+          len = (nx*x + ny*y) / r
+          corr = len * (100 - brim) * 2 / (brim * 2 - 100)
+          nx += corr * x / r
+          ny += corr * y / r
+          x = x * scale >> 14
+          y = y * scale >> 14
+        end
+      end
+      if z > 8500
+        z = 8500 + (z - 8500) * crown / 100
+        nz = nz * 100 / crown
+      end
+      ptr_write_i32 p 0 ((cs*x - sn*y + 8192) >> 14)
+      ptr_write_i32 p 4 ((sn*x + cs*y + 8192) >> 14)
+      ptr_write_i32 p 8 z
+      ptr_write_i32 p 36 ((cs*nx - sn*ny + 8192) >> 14)
+      ptr_write_i32 p 40 ((sn*nx + cs*ny + 8192) >> 14)
+      ptr_write_i32 p 44 nz
+    end
+  end
+  return m.count - first
+
+# Partition a compact array of triangle centres on its widest axis. Keep
+# triangles intact until we know the final order, then copy each one once.
+io split_centres (centres, first, middle, stop)
+  x0 = 2147483647
+  y0 = x0
+  z0 = x0
+  x1 = -2147483647
+  y1 = x1
+  z1 = x1
+  for k first stop
+    p = centres + k * 16
+    x = ptr_read_i32 p 0
+    y = ptr_read_i32 p 4
+    z = ptr_read_i32 p 8
+    x0 = min x x0
+    x1 = max x x1
+    y0 = min y y0
+    y1 = max y y1
+    z0 = min z z0
+    z1 = max z z1
+  end
+  axis = if (x1 - x0) >= (y1 - y0) then 0 else 4 end
+  if (z1 - z0) > (max (x1 - x0) (y1 - y0)); axis = 8; end
+  left = first
+  right = stop - 1
+  while left < right
+    pivot = ptr_read_i32 centres (((left + right) >> 1) * 16 + axis)
+    i = left
+    j = right
+    while i <= j
+      while (ptr_read_i32 centres (i * 16 + axis)) < pivot; i += 1; end
+      while (ptr_read_i32 centres (j * 16 + axis)) > pivot; j -= 1; end
+      if i <= j
+        a = centres + i * 16
+        b = centres + j * 16
+        u = ptr_read_i64 a 0
+        v = ptr_read_i64 a 8
+        ptr_write_i64 a 0 (ptr_read_i64 b 0)
+        ptr_write_i64 a 8 (ptr_read_i64 b 8)
+        ptr_write_i64 b 0 u
+        ptr_write_i64 b 8 v
+        i += 1
+        j -= 1
+      end
+    end
+    if middle <= j
+      right = j
+    elif middle >= i
+      left = i
+    else
+      break
+    end
+  end
+
+io sort_faces (centres, first, leaves)
+  if leaves <= 1; return 0; end
+  left = leaves >> 1
+  mid = first + 4 * left
+  split_centres centres first mid (first + 4 * leaves)
+  sort_faces centres first left
+  sort_faces centres mid (leaves - left)
+  return 1
+
+io mesh_bytes (count)
+  return 32 + 128 * ((count + 3) & (0 - 4))
+
+io mesh_bake (m:Mesh)
+  if m.failed || m.count == 0; return 0; end
+  n = (m.count + 3) & (0 - 4)
+  size = mesh_bytes m.count
+  scene = buf_alloc size
+  nodes = (n >> 1) - 1
+  mem_set scene 0 64
+  mem_copy scene "URAY0001" 8
+  ptr_write_i32 scene 8 nodes
+  ptr_write_i32 scene 12 n
+  ptr_write_i32 scene 16 m.count
+  ptr_write_i32 scene 20 2
+  # Each centre needs 16 bytes per padded triangle. The unused end
+  # of the header (32 bytes) plus the unwritten BVH (16*n - 32 bytes)
+  # hold them exactly. All centres are consumed before scene_finish.
+  centres = scene + 32
+  for i 0 n
+    idx = min i (m.count - 1)
+    tri = m.data + 112 * idx
+    p = centres + 16 * i
+    for a 0 3
+      j = 4 * a
+      val = (ptr_read_i32 tri j) + (ptr_read_i32 tri (j+12)) + (ptr_read_i32 tri (j+24))
+      ptr_write_i32 p j (val / 3)
+    end
+    ptr_write_i32 p 12 idx
+  end
+  sort_faces centres 0 (n >> 2)
+  target = scene + 64 + nodes * 32
+  for i 0 n
+    idx = ptr_read_u32 centres (16 * i + 12)
+    mem_copy (target + 112*i) (m.data + 112*idx) 112
+  end
+  mem_set centres 0 32
+  if (scene_finish scene size) == 0; return 0; end
+  return scene
+
+# Sweep a rounded rectangle or a circular section along a 3D axis.
+# Limit the length of each strip to keep the ray bounds local.
+io sweep (m:Mesh, x, y, z, bx, by, bz, w, h, radius, end_radius, color, kind, sides)
+  dx = bx - x
+  dy = by - y
+  dz = bz - z
+  xy = root_i (dx*dx + dy*dy)
+  len = root_i (dx*dx + dy*dy + dz*dz)
+  if len <= 0 || sides < 3 || sides > 48; return 0; end
+  ax = if xy == 0 then 16384 else (0 - dy) * 16384 / xy end
+  ay = if xy == 0 then 0 else dx * 16384 / xy end
+  ux = (0 - dz) * ay / len
+  uy = dz * ax / len
+  uz = xy * 16384 / len
+  runs = 1 + len / 13500
+  a = m.scratch
+  b = a + 1800
+  for i 0 (runs + 1)
+    px = x + dx*i/runs
+    py = y + dy*i/runs
+    pz = z + dz*i/runs
+    r = radius + (end_radius - radius)*i/runs
+    for j 0 sides
+      t = 65536*j/sides
+      if w > 0; t = (j/3)*16384 + (j%3)*8192; end
+      ca = wave (t + 16384)
+      sa = wave t
+      u = ca*r >> 14
+      v = sa*r >> 14
+      if w > 0
+        u += if j >= 3 && j < 9 then r - w else w - r end
+        v += if j >= 6 then r - h else h - r end
+      end
+      vx = px + ((u*ax + v*ux) >> 14)
+      vy = py + ((u*ay + v*uy) >> 14)
+      vz = pz + ((v*uz) >> 14)
+      nx = ((ca*ax + sa*ux) >> 14)
+      ny = ((ca*ay + sa*uy) >> 14)
+      nz = (sa*uz) >> 14
+      vertex (b + j*36) vx vy vz nx ny nz color (len*i/runs) (u + 2*v)
+    end
+    if i > 0
+      for j 0 sides
+        p = j*36
+        q = ((j+1)%sides)*36
+        quad m (a+p) (b+p) (b+q) (a+q) kind
+      end
+    end
+    if i == 0 || i == runs
+      for j 0 sides
+        p = b + j*36
+        cap = m.scratch + 3600 + (j%3)*36
+        vertex cap (ptr_read_i32 p 0) (ptr_read_i32 p 4) (ptr_read_i32 p 8) (dx*16384/len) (dy*16384/len) (dz*16384/len) color (ptr_read_i32 p 32) (ptr_read_i32 p 8)
+        if j == 0
+          mem_copy (m.scratch + 3720) cap 36
+        elif j >= 2
+          face m (m.scratch+3720) (m.scratch+3600+((j-1)%3)*36) cap kind
+        end
+      end
+    end
+    tmp = a
+    a = b
+    b = tmp
+  end
+  return 1
+
+io beam (m:Mesh, x, y, z, bx, by, bz, width, height, bevel, color, kind)
+  r = min bevel (min (width / 2) (height / 2))
+  return sweep m x y z bx by bz (width/2) (height/2) r r color kind 12
+
+io rod (m:Mesh, x, y, z, bx, by, bz, r0, r1, color, kind)
+  return sweep m x y z bx by bz 0 0 r0 r1 color kind 12
+
+# Revolve half an ellipse. Analytic normals make the rings look smooth.
+io ellipsoid (m:Mesh, x, y, z, rx, ry, rz, color, kind, steps)
+  if steps < 3 || steps > 24 || rx <= 0 || ry <= 0 || rz <= 0; return 0; end
+  a = m.scratch
+  b = a + 1800
+  for i 0 (steps+1)
+    v = (i*32768/steps) - 16384
+    r = wave (v+16384)
+    nz = wave v
+    for j 0 (2*steps)
+      u = j*32768/steps
+      nx = (wave (u+16384)) * r >> 14
+      ny = (wave u) * r >> 14
+      px = x + (nx*rx >> 14)
+      py = y + (ny*ry >> 14)
+      pz = z + (nz*rz >> 14)
+      vertex (b+36*j) px py pz (nx*rx/rx) (ny*rx/ry) (nz*rx/rz) color u v
+    end
+    if i > 0
+      for j 0 (2*steps)
+        p = 36*j
+        q = 36*((j+1)%(2*steps))
+        quad m (a+p) (b+p) (b+q) (a+q) kind
+      end
+    end
+    tmp = a
+    a = b
+    b = tmp
+  end
+  return 1

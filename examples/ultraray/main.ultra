@@ -1,0 +1,152 @@
+use ./render
+use ./geometry
+use ./png
+
+# Native driver. Only the next row counter and output buffer are shared
+# between workers. Each worker owns its render context for the whole frame.
+struct RayJob (next_row, pixels, stride, height, context)
+
+io render_worker (job:RayJob)
+  while 1
+    y = atomic_fetch_add_i64 job.next_row 0 2
+    if y >= job.height; break; end
+    count = min 2 (job.height - y)
+    ray_rows job.context (job.pixels + y * job.stride) y count
+  end
+  return 0
+
+io render_frame (base, pixels, width, height, samples, yaw, light, threads)
+  counter = buf_alloc 128
+  atomic_store_i64 counter 0 0
+  jobs = array i64 threads
+  contexts = buf_alloc (threads * 4096)
+  tids = array i64 threads
+  for i 0 threads
+    job:RayJob = alloc RayJob; jobs[i] = job
+    job.next_row = counter
+    job.pixels = pixels
+    job.stride = width * 4
+    job.height = height
+    job.context = contexts + i * 4096
+    ray_prepare job.context base width height samples yaw light
+  end
+  # The caller always participates. A failed spawn just reduces concurrency.
+  for i 1 threads
+    job_ptr = jobs[i]
+    tids[i] = thread_spawn render_worker job_ptr
+  end
+  render_worker jobs[0]
+  for i 1 threads
+    if tids[i] != 0
+      if (thread_join tids[i]) != 0; return -1; end
+    end
+  end
+  return 0
+
+io write_png (path, length, pixels, width, height)
+  png:bytes = encode_png pixels width height
+  if png == 0; return -1; end
+  return file_write path length (bytes_ptr png) (bytes_len png)
+
+io unpack_pages ()
+  if arg_count < 3 || arg_count > 10; return 1; end
+  if (path_stat (arg_ptr 1) (arg_len 1)) != -1
+    println "Choose a new path for the unpacked scene."
+    return 1
+  end
+  pages = arg_count - 2
+  dictionary = buf_alloc 33554432
+  scene = 0
+  capacity = 0
+  for i 0 pages
+    page:bytes = file_read (arg_ptr (i + 2)) (arg_len (i + 2))
+    if page == 0; return 1; end
+    data:bytes = ray_inflate (bytes_ptr page) (bytes_len page)
+    if data == 0; return 1; end
+    if i == 0
+      capacity = scene_size (bytes_ptr data) (bytes_len data)
+      if capacity == 0; return 1; end
+      scene = buf_alloc capacity
+    end
+    if (scene_add scene capacity (bytes_ptr data) (bytes_len data) i pages dictionary 33554432) == 0; return 1; end
+  end
+  if (scene_finish scene capacity) == 0; return 1; end
+  if (ray_valid_scene scene capacity) == 0; return 1; end
+  if (file_write (arg_ptr 1) (arg_len 1) scene capacity) != 0; return 1; end
+  println "Unpacked {pages} mesh pages, {capacity} bytes."
+  return 0
+
+io usage ()
+  println "Usage: ultraray hat.scene frame.png [width] [samples] [yaw] [light] [threads]"
+  println "       ultraray unpack output.scene hat-0.bin ... hat-7.bin"
+  println "Width 64..7680 in multiples of 16 (960), samples 1..256 (4)"
+  println "Yaw and light -180..180 degrees (0), threads 1..64 (CPU count)"
+  exit 2
+
+io option_int (index, fallback, low, high)
+  if index >= arg_count; return fallback; end
+  p = arg_ptr index
+  n = arg_len index
+  if n == 0 || n > 10; usage; end
+  start = 0
+  sign = 1
+  if (ptr_read_u8 p 0) == '-'
+    start = 1
+    sign = -1
+  end
+  if n <= start; usage; end
+  value = 0
+  for j start n
+    digit = (ptr_read_u8 p j) - '0'
+    if digit < 0 || digit > 9; usage; end
+    value = 10 * value + digit
+  end
+  value *= sign
+  if value < low || value > high; usage; end
+  return value
+
+io main ()
+  if arg_count >= 3 && (str_eq (arg_ptr 0) (arg_len 0) "unpack")
+    if (unpack_pages) == 0; return 0; end
+    println "Could not unpack the mesh. Check file order, contents and output path."
+    exit 1
+  end
+  if arg_count < 2 || arg_count > 7; usage; end
+  width = option_int 2 960 64 7680
+  if (width & 15) != 0; usage; end
+  height = width * 9 / 16
+  samples = option_int 3 4 1 256
+  yaw = option_int 4 0 -180 180
+  light = option_int 5 0 -180 180
+  threads = option_int 6 (min 64 cpu_count) 1 64
+  if str_eq (arg_ptr 0) (arg_len 0) (arg_ptr 1) (arg_len 1)
+    println "Choose a different output path from the input scene."
+    exit 2
+  end
+  scene = file_read (arg_ptr 0) (arg_len 0)
+  if scene == 0
+    println "Could not read the scene file."
+    exit 1
+  end
+  base = bytes_ptr scene
+  triangles = ray_valid_scene base (bytes_len scene)
+  if triangles == 0
+    println "Invalid scene file."
+    exit 1
+  end
+  println "{triangles} triangles, {width}x{height}, {samples} samples, {threads} threads"
+  start = clock_ns
+  pixels = buf_alloc (width * height * 4)
+  if (render_frame base pixels width height samples yaw light threads) != 0
+    println "Render worker failed."
+    exit 1
+  end
+  finish = clock_ns
+  if (write_png (arg_ptr 1) (arg_len 1) pixels width height) != 0
+    println "Could not write PNG."
+    exit 1
+  end
+  render_ms = (finish - start) / 1000000
+  encode_ms = (clock_ns - finish) / 1000000
+  println "Rendered in {render_ms} ms, wrote PNG in {encode_ms} ms."
+  return 0
