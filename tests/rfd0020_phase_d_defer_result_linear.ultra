@@ -1,0 +1,354 @@
+# RFD0020 Phase D: defer/errdefer, Result<T,E>/Option<T> + ?, and linear Resource Handles
+
+use compiler/ir
+use std/checker
+
+enum MathErr { DivZero = 1, Negative = 2, Overflow = 3 }
+
+struct Payload
+  tag: i64
+  name: bytes
+end
+
+linear struct FileHandle
+  fd: i64
+  closed_log: vec
+end
+
+io compile_err_contains (src_p, needle_p)
+  u:UltraEnv = ultra_new
+  ok = ultra_compile u src_p (str_len src_p)
+  if ok != 0; return 0; end
+  if (mem_find (bytes_ptr u.err_buf) (bytes_len u.err_buf) needle_p (str_len needle_p)) >= 0
+    return 1
+  end
+  return 0
+end
+
+# ---- 1. defer & errdefer LIFO helpers ----
+
+io defer_lifo_basic (log: vec, early: i64) -> i64
+  x = 10
+  defer vec_push(log, 1)
+  defer
+    vec_push(log, 2)
+    x = 999
+  end
+  defer vec_push(log, 3)
+  if early != 0
+    defer vec_push(log, 99)
+    return x
+  end
+  if 1 == 1
+    defer vec_push(log, 50)
+    vec_push(log, 40)
+  end
+  vec_push(log, 60)
+  return x
+end
+
+io defer_in_loop (log: vec) -> i64
+  for i in 0..4
+    defer vec_push(log, 100 + i)
+    if i == 1
+      continue
+    end
+    if i == 2
+      break
+    end
+    vec_push(log, i)
+  end
+  return 0
+end
+
+io safe_div (a: i64, b: i64) -> Result<i64, MathErr>
+  if b == 0; ret Err(MathErr.DivZero); end
+  if a < 0; ret Err(MathErr.Negative); end
+  return Ok(a / b)
+end
+
+io fetch_payload (id: i64) -> Result<Payload, MathErr>
+  if id <= 0; return Err(MathErr.Negative); end
+  p = alloc Payload
+  p.tag = id * 10
+  p.name = fmt "item-{id}"
+  return Ok(p)
+end
+
+io errdefer_pipeline (log: vec, a: i64, b: i64) -> Result<i64, MathErr>
+  defer vec_push(log, 1)
+  errdefer vec_push(log, 2)
+  errdefer:
+    vec_push(log, 3)
+  end
+  defer vec_push(log, 4)
+  q = safe_div(a, b)?
+  p = fetch_payload(q)?
+  return Ok(p.tag + p.name.len)
+end
+
+io errdefer_dynamic_return (log: vec, b: i64) -> Result<i64, MathErr>
+  defer vec_push(log, 10)
+  errdefer vec_push(log, 20)
+  r = safe_div(8, b)
+  return r
+end
+
+# ---- 2. Option<T> + ? helpers ----
+
+io find_even (x: i64) -> Option<i64>
+  if (x & 1) == 0; return Some(x); end
+  return None
+end
+
+io add_evens (a: i64, b: i64) -> Option<i64>
+  ea = find_even(a)?
+  eb = find_even(b)?
+  return Some(ea + eb)
+end
+
+# ---- 3. linear resource handle helpers ----
+
+io open_handle (fd: i64, log: vec) -> FileHandle
+  h = alloc FileHandle
+  h.fd = fd
+  h.closed_log = log
+  return h
+end
+
+io borrow_fd (h: FileHandle) -> i64
+  return h.fd
+end
+
+io close_handle (consume h: FileHandle) -> i64
+  vec_push(h.closed_log, h.fd)
+  return h.fd
+end
+
+io linear_with_defer (log: vec, fail: i64) -> Result<i64, i64>
+  h = open_handle(7, log)
+  defer close_handle(consume h)
+  fd = borrow_fd(h)
+  if fail != 0
+    return Err(-1)
+  end
+  return Ok(fd * 2)
+end
+
+io linear_errdefer_transfer (log: vec, b: i64) -> Result<FileHandle, MathErr>
+  h = open_handle(42, log)
+  errdefer close_handle(consume h)
+  _q = safe_div(10, b)?
+  return Ok(h)
+end
+
+io linear_branch_balanced (log: vec, flag: i64) -> i64
+  h = open_handle(55, log)
+  if flag != 0
+    return close_handle(consume h)
+  else
+    return close_handle(h)
+  end
+end
+
+# ---- TESTS ----
+
+test phase_d_defer_lifo_and_return_eval_order
+  log1 = vec_new(16)
+  rv1 = defer_lifo_basic(log1, 0)
+  # Return value captured BEFORE defer mutated x=999!
+  assert_eq(rv1, 10)
+  # Order: 40 -> block defer 50 -> 60 -> fn defers LIFO 3, 2, 1
+  assert_eq(log1.len, 6)
+  assert_eq(log1[0], 40)
+  assert_eq(log1[1], 50)
+  assert_eq(log1[2], 60)
+  assert_eq(log1[3], 3)
+  assert_eq(log1[4], 2)
+  assert_eq(log1[5], 1)
+
+  # Early return runs inner block defer 99 then outer defers 3, 2, 1
+  log2 = vec_new(16)
+  rv2 = defer_lifo_basic(log2, 1)
+  assert_eq(rv2, 10)
+  assert_eq(log2.len, 4)
+  assert_eq(log2[0], 99)
+  assert_eq(log2[1], 3)
+  assert_eq(log2[2], 2)
+  assert_eq(log2[3], 1)
+
+  # Loop defers run on normal iter (0 -> 100), continue (101), and break (102)
+  log3 = vec_new(16)
+  defer_in_loop(log3)
+  assert_eq(log3.len, 4)
+  assert_eq(log3[0], 0)
+  assert_eq(log3[1], 100)
+  assert_eq(log3[2], 101)
+  assert_eq(log3[3], 102)
+end
+
+test phase_d_errdefer_and_result_propagation
+  # Happy path: errdefers (2, 3) SKIPPED; only defers (4, 1) run!
+  log_ok = vec_new(8)
+  r_ok = errdefer_pipeline(log_ok, 10, 2)
+  assert_eq(r_ok.is_ok(), 1)
+  assert_eq(r_ok.is_err(), 0)
+  assert_eq(r_ok.unwrap_or(-1), 56)
+  assert_eq(log_ok.len, 2)
+  assert_eq(log_ok[0], 4)
+  assert_eq(log_ok[1], 1)
+
+  # Error path via `?`: ALL defers & errdefers run in strict LIFO order: 4, 3, 2, 1!
+  log_err = vec_new(8)
+  r_err = errdefer_pipeline(log_err, 10, 0)
+  assert_eq(r_err.is_err(), 1)
+  assert_eq(r_err.unwrap_or(777), 777)
+  assert_eq(log_err.len, 4)
+  assert_eq(log_err[0], 4)
+  assert_eq(log_err[1], 3)
+  assert_eq(log_err[2], 2)
+  assert_eq(log_err[3], 1)
+
+  # Exhaustive match on Result<i64, MathErr> with typed enum error binding!
+  code = match r_err:
+    Ok(v) => v
+    Err(e) => match e
+      DivZero => 101
+      Negative => 102
+      Overflow => 103
+    end
+  end
+  assert_eq(code, 101)
+
+  # Full 64-bit value-space preservation: Ok(0) and Ok(-1) are NOT confused with Err!
+  r0 = safe_div(0, 5)
+  assert_eq(r0.is_ok(), 1)
+  assert_eq(r0.unwrap_or(99), 0)
+
+  # Dynamic `return r` fires errdefer iff `r` is Err at runtime!
+  d_ok = vec_new(4)
+  assert_eq(errdefer_dynamic_return(d_ok, 2).unwrap_or(-1), 4)
+  assert_eq(d_ok.len, 1)
+  assert_eq(d_ok[0], 10)
+
+  d_err = vec_new(4)
+  assert_eq(errdefer_dynamic_return(d_err, 0).is_err(), 1)
+  assert_eq(d_err.len, 2)
+  assert_eq(d_err[0], 20)
+  assert_eq(d_err[1], 10)
+end
+
+test phase_d_option_and_match
+  o1 = add_evens(4, 6)
+  assert_eq(o1.is_some(), 1)
+  assert_eq(o1.is_none(), 0)
+  assert_eq(o1.unwrap_or(-1), 10)
+
+  o2 = add_evens(4, 5)
+  assert_eq(o2.is_none(), 1)
+  assert_eq(o2.unwrap_or(42), 42)
+
+  v1 = match o1:
+    Some(x) => x * 3
+    None => -1
+  end
+  v2 = match o2:
+    Some(x) => x * 3
+    None => -9
+  end
+  assert_eq(v1, 30)
+  assert_eq(v2, -9)
+end
+
+test phase_d_linear_handles_happy_paths
+  # 1. defer consume covers both Ok and Err exits
+  log1 = vec_new(8)
+  assert_eq(linear_with_defer(log1, 0).unwrap_or(-1), 14)
+  assert_eq(log1.len, 1); assert_eq(log1[0], 7)
+  assert_eq(linear_with_defer(log1, 1).is_err(), 1)
+  assert_eq(log1.len, 2); assert_eq(log1[1], 7)
+
+  # 2. errdefer consume + Ok(h) transfer out
+  log2 = vec_new(8)
+  r_fail = linear_errdefer_transfer(log2, 0)
+  assert_eq(r_fail.is_err(), 1)
+  assert_eq(log2.len, 1); assert_eq(log2[0], 42)
+
+  r_ok = linear_errdefer_transfer(log2, 2)
+  got_fd = match r_ok:
+    Ok(fh) => close_handle(consume fh)
+    Err(_) => -1
+  end
+  assert_eq(got_fd, 42)
+  assert_eq(log2.len, 2); assert_eq(log2[1], 42)
+
+  # 3. Balanced branch consumption + ownership move `h2 = h1`
+  log3 = vec_new(8)
+  assert_eq(linear_branch_balanced(log3, 1), 55)
+  assert_eq(linear_branch_balanced(log3, 0), 55)
+  assert_eq(log3.len, 2)
+
+  h1 = open_handle(88, log3)
+  h2 = h1
+  assert_eq(close_handle(consume h2), 88)
+  assert_eq(log3.len, 3); assert_eq(log3[2], 88)
+end
+
+test phase_d_checker_coexists_with_linear_struct
+  spec = bytes_new(256)
+  bytes_push(spec, "linear struct Res\n  fd: i64\nend\nstate S\nreg x 0..5 0\ninv ok expr x <= 5\ntx bump ()\n  if x < 5\n    x = x + 1\n  end\nend\n")
+  ch:UltraChecker = checker_parse (bytes_ptr spec) (bytes_len spec)
+  assert_eq(ch.status, 2)
+  checker_run(ch, 64)
+  assert_eq(ch.status, 1)
+end
+
+test phase_d_negative_compile_errors
+  # 1. Leaked linear handle at function exit
+  s1 = "linear struct H\n  fd: i64\nend\nio main ()\n  h = alloc H\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s1, "unconsumed linear handle"), 1)
+
+  # 2. Use-after-consume
+  s2 = "linear struct H\n  fd: i64\nend\nio drop_h (consume h: H)\n  return 0\nend\nio main ()\n  h = alloc H\n  drop_h(consume h)\n  return h.fd\nend\n"
+  assert_eq(compile_err_contains(s2, "use of consumed linear handle"), 1)
+
+  # 3. Double-consume
+  s3 = "linear struct H\n  fd: i64\nend\nio drop_h (consume h: H)\n  return 0\nend\nio main ()\n  h = alloc H\n  drop_h(consume h)\n  drop_h(consume h)\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s3, "double-consume of linear handle"), 1)
+
+  # 4. Double-consume of deferred linear handle
+  s4 = "linear struct H\n  fd: i64\nend\nio drop_h (consume h: H)\n  return 0\nend\nio main ()\n  h = alloc H\n  defer drop_h(consume h)\n  drop_h(consume h)\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s4, "double-consume of deferred linear handle"), 1)
+
+  # 5. Branch-partial consume (`if` without `else`)
+  s5 = "linear struct H\n  fd: i64\nend\nio drop_h (consume h: H)\n  return 0\nend\nio main ()\n  h = alloc H\n  if 1 == 1\n    drop_h(consume h)\n  end\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s5, "consumed on only some branches"), 1)
+
+  # 6. Branch-partial consume (`if`/`else` asymmetric)
+  s6 = "linear struct H\n  fd: i64\nend\nio drop_h (consume h: H)\n  return 0\nend\nio main ()\n  h = alloc H\n  if 1 == 1\n    drop_h(consume h)\n  else\n    x = 1\n  end\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s6, "consumed on only some branches"), 1)
+
+  # 7. Consuming outer linear handle inside a loop
+  s7 = "linear struct H\n  fd: i64\nend\nio drop_h (consume h: H)\n  return 0\nend\nio main ()\n  h = alloc H\n  for i in 0..2\n    drop_h(consume h)\n  end\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s7, "cannot consume outer linear handle"), 1)
+
+  # 8. Overwriting LIVE unconsumed linear handle
+  s8 = "linear struct H\n  fd: i64\nend\nio drop_h (consume h: H)\n  return 0\nend\nio main ()\n  h = alloc H\n  h = alloc H\n  drop_h(consume h)\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s8, "overwriting unconsumed linear handle"), 1)
+
+  # 9. Non-exhaustive Result match (missing Err)
+  s9 = "io f () -> Result<i64, i64>\n  return Ok(1)\nend\nio main ()\n  r = f()\n  match r\n    Ok(v) => v\n  end\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s9, "non-exhaustive match on Result"), 1)
+
+  # 10. Non-exhaustive Option match (missing None)
+  s10 = "io f () -> Option<i64>\n  return Some(1)\nend\nio main ()\n  o = f()\n  match o\n    Some(v) => v\n  end\n  return 0\nend\n"
+  assert_eq(compile_err_contains(s10, "non-exhaustive match on Option"), 1)
+
+  # 11. `?` on Result inside non-Result function
+  s11 = "io f () -> Result<i64, i64>\n  return Ok(1)\nend\nio main ()\n  x = f()?\n  return x\nend\n"
+  assert_eq(compile_err_contains(s11, "'?' on Result requires enclosing function returning Result"), 1)
+
+  # 12. `?` on non-Result/Option value
+  s12 = "io main ()\n  x = 5\n  y = x?\n  return y\nend\n"
+  assert_eq(compile_err_contains(s12, "postfix '?' requires Result"), 1)
+end
