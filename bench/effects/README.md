@@ -1,5 +1,7 @@
 # Does scalar effect inference make Ultra faster?
 
+[Compiler self-build measurements](SELF.md) cover the follow-up experiment with 574 checked effect declarations. The tests below measure the earlier inference-only version.
+
 ![Median and p95 time in milliseconds](results/overview.svg)
 
 **The repeated calculation took 45.9% less time.** A real UltraModel render changed by less than 0.4% with either one or 20 workers. Keep the optimization experimental until a representative application benefits.

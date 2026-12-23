@@ -1,5 +1,31 @@
 # Timing Ultra rebuilding its own compiler
 
+![A comparison of six full builds](results/self-2026-12-23T21-15-34-956Z-083758e4c.svg)
+
+On one Apple M1 Ultra the checked compiler took **455.30 ms** to rebuild
+itself, against **451.05 ms** for main. The difference was +4.25 ms
+(+0.94%, 95% interval +0.34% to +1.64%). This includes compiling the
+larger compiler. The original inference-only branch took 454.12 ms.
+
+The same checked compiler needed 453.54 ms when only the 574 declarations
+were removed. Keeping the declarations and enforcing them added 1.75 ms
+(+0.39%, 95% interval −0.05% to +0.94%). The declarations add 15,584
+source bytes. Without declarations, whole-graph checking is skipped.
+The observed cost is small and the interval includes zero.
+
+Main and the checked compiler emitted byte-identical binaries for each
+shared input, both the original and the annotated program. The
+[call counters](self-checks/README.md) explain why. All 98 calls matching
+the reuse rule had effects. The compiler gained a way to catch incorrect
+effect declarations with no measurable self-compilation speedup.
+
+[Raw measurements](results/self-2026-12-23T21-15-34-956Z-083758e4c.json) · [Summary](results/self-2026-12-23T21-15-34-956Z-083758e4c.summary.json) · [Design](../../docs/rfds/RFD0025-scalar-call-effects.md)
+
+The recorded comparison used 36 measured rounds and two excluded warm-ups.
+Each build command ran 36 times, with each of the six order positions used
+equally often. These are warm-cache local timings. The compiler check adds
+no new runtime dispatch to the emitted programs.
+
 This experiment measures the elapsed time to launch an already self-hosted
 `ultrac`, build `examples/ultrac` natively with its complete library inputs,
 write a new compiler executable and wait for the process to exit.
@@ -15,7 +41,8 @@ descends from B and includes effect declarations on compiler headers.
 export ULTRA_REPO="/path/to/ultralang"
 export ULTRA_PROOF="/path/to/verified/proof"
 node self.mjs --pilot
-node self.mjs "$C" 32
+C=083758e4c225802ebead9be0a3ef06b6b08a6f6b
+node self.mjs "$C" 36
 ```
 
 Every timed run prints its JSON path on the first line. Pass that path to
