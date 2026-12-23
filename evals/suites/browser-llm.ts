@@ -10,12 +10,12 @@ export const MICRO_SPEC_V1 = `UltraLang spec (NO \`{}\` braces; NO \`f(x)\` call
 Reply ONLY with code inside \`\`\`ultra ... \`\`\`.
 
 # 1. \`io\` functions
-Header: \`io name (a:i64, b:i64)\` (64-bit ints, no \`->\`).
+Header: \`io name (a:i64, b:i64) # @effects(pure)\` (64-bit ints, no \`->\`).
 Vars/ops: \`x = 0\`, \`x += 1\`, \`+ - * / % == != < <= > >= && ||\`.
 Blocks end with \`end\`: \`if c\`..\`elif c\`..\`else\`..\`end\`, \`while c\`..\`end\`, \`for i 0 n\`..\`end\`, \`break\`, \`continue\`, \`return e\`.
 Space-separated calls (parens only to group): \`b = bytes_new 32\`, \`bytes_push_i64 b n\` (ASCII decimal, \`'0'\`=48), \`bytes_len b\`, \`bytes_get b i\`.
 \`\`\`ultra
-io fib_len (n:i64)
+io fib_len (n:i64) # @effects(read,write,alloc,trap)
   a = 0
   b = 1
   i = 0
@@ -31,22 +31,22 @@ io fib_len (n:i64)
 \`\`\`
 
 # 2. \`state\` machines
-\`state Name\`, \`reg r lo..hi init\`, \`inv name expr <cond>\`, \`tx NAME ()\` (put \`guard <cond>\` BEFORE register writes).
+\`state Name\`, \`reg r lo..hi init\`, \`inv name expr <cond>\`, \`tx NAME () # @effects(state)\` (put \`guard <cond>\` BEFORE register writes).
 \`\`\`ultra
 state Heater
 reg power 0..1 0
 reg temp 0..3 0
 inv safe expr temp <= 2 || power == 0
-tx ON ()
+tx ON () # @effects(state)
   guard power == 0 && temp <= 2
   power = 1
-tx HEAT ()
+tx HEAT () # @effects(state)
   guard power == 1 && temp < 2
   temp += 1
-tx OFF ()
+tx OFF () # @effects(state)
   guard power == 1
   power = 0
-tx COOL ()
+tx COOL () # @effects(state)
   guard temp > 0
   temp -= 1
 \`\`\``;
@@ -56,12 +56,12 @@ export const MICRO_SPEC_V2 = `UltraLang spec (NO \`{}\`; NO \`f(x)\` call parens
 Reply ONLY with code inside \`\`\`ultra ... \`\`\`.
 
 # 1. \`io\` functions
-Header: \`io name (a:i64, b:i64)\` (64-bit ints, bools are \`1\`/\`0\`, no \`->\`).
+Header: \`io name (a:i64, b:i64) # @effects(pure)\` (64-bit ints, bools are \`1\`/\`0\`, no \`->\`).
 Vars/ops: \`x = 0\`, \`x += 1\`, \`+ - * / % == != < <= > >= && ||\`.
 Blocks end with \`end\`: \`if c\`..\`elif c\`..\`else\`..\`end\`, \`while c\`..\`end\`, \`for i s e\`..\`end\` (\`s <= i < e\`, exclusive \`e\`), \`break\`, \`continue\`, \`return e\`.
 Space calls (parens only to group): \`b = bytes_new 32\`, \`bytes_push_i64 b n\` (ASCII \`'0'\`=48), \`bytes_len b\`, \`bytes_get b i\`.
 \`\`\`ultra
-io fib_len (n:i64)
+io fib_len (n:i64) # @effects(read,write,alloc,trap)
   a = 0
   b = 1
   i = 0
@@ -77,22 +77,22 @@ io fib_len (n:i64)
 \`\`\`
 
 # 2. \`state\` machines
-\`state Name\`, \`reg r lo..hi init\`, \`inv name expr <cond>\`, \`tx NAME ()\` (\`guard <cond>\` BEFORE writes).
+\`state Name\`, \`reg r lo..hi init\`, \`inv name expr <cond>\`, \`tx NAME () # @effects(state)\` (\`guard <cond>\` BEFORE writes).
 \`\`\`ultra
 state Heater
 reg power 0..1 0
 reg temp 0..3 0
 inv safe expr temp <= 2 || power == 0
-tx ON ()
+tx ON () # @effects(state)
   guard power == 0 && temp <= 2
   power = 1
-tx HEAT ()
+tx HEAT () # @effects(state)
   guard power == 1 && temp < 2
   temp += 1
-tx OFF ()
+tx OFF () # @effects(state)
   guard power == 1
   power = 0
-tx COOL ()
+tx COOL () # @effects(state)
   guard temp > 0
   temp -= 1
 \`\`\``;
@@ -102,14 +102,14 @@ reg authed 0..1 0
 reg token 0..1 0
 reg secret 0..1 0
 inv only_authed expr secret == 0 || authed == 1
-tx LOGIN ()
+tx LOGIN () # @effects(state)
   guard authed == 0
   authed = 1
   token = 1
-tx SKIP_AUTH ()
+tx SKIP_AUTH () # @effects(state)
   guard token == 0
   token = 1
-tx ACCESS_SECRET ()
+tx ACCESS_SECRET () # @effects(state)
   guard token == 1 && secret == 0
   secret = 1`;
 
