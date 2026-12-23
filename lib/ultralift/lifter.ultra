@@ -1,0 +1,2285 @@
+# UltraLang Pure Standard Library: ultralift/lifter
+# Pure-Ultra ARM64 Mach-O -> runnable UltraLang (.ultra) lifter for RFD0016.
+# Fail-closed: rejects any reachable unsupported instruction, indirect branch, or
+# unmodeled external dylib stub with exact address + hex word + reason.
+
+use ./macho
+use ./arm64_decode
+
+struct UlLiftOptions
+  fn_name: i64        # bytes (empty = lift entry point from LC_MAIN / LC_UNIXTHREAD)
+  fn_addr: i64        # >= 0 overrides fn_name with explicit vmaddr
+end
+
+struct UlLiftResult
+  ok: i64
+  err: i64            # bytes diagnostic
+  code: i64           # bytes generated .ultra source
+  fn_count: i64
+  insn_count: i64
+  block_count: i64
+end
+
+struct UlFnUnit
+  entry: i64          # vmaddr
+  end_bound: i64      # upper address bound for intra-fn vs tail-call discrimination
+  blocks: i64         # vec<i64> sorted basic block start vmaddrs
+  block_map: i64      # map<hex_addr -> block_id>
+  insns_pc: i64       # vec<i64> sorted reachable instruction pcs
+  insns_map: i64      # map<hex_addr -> Arm64Insn>
+  used_regs: i64      # bitmask bits 0..30 of referenced GPRs
+  uses_sp: i64
+  uses_flags: i64
+  has_loop: i64
+end
+
+struct UlLifter
+  m: i64              # UlMachO
+  err: i64            # bytes
+  failed: i64
+  fn_queue: i64       # vec<i64> vmaddrs to discover/lift
+  fn_seen: i64        # map<hex_addr -> 1>
+  fn_units: i64       # vec<UlFnUnit>
+  ref_min_va: i64
+  ref_max_va: i64
+  has_ref_va: i64
+  total_insns: i64
+  total_blocks: i64
+end
+
+io ul_lift_options_default ()
+  opt = alloc UlLiftOptions
+  opt.fn_name = bytes_new 1
+  opt.fn_addr = -1
+  return opt
+end
+
+io _ul_lift_fail_at (l:UlLifter, pc, w, msg_p, msg_l)
+  if l.failed != 0; return 0; end
+  l.failed = 1
+  bytes_clear l.err
+  ul_push_hex l.err pc
+  bytes_push l.err ": "
+  ul_push_hex32 l.err w
+  bytes_push l.err ": "
+  bytes_push l.err msg_p msg_l
+  return 0
+end
+
+io _ul_lift_fail (l:UlLifter, msg_p, msg_l)
+  if l.failed != 0; return 0; end
+  l.failed = 1
+  bytes_clear l.err
+  bytes_push l.err msg_p msg_l
+  return 0
+end
+
+io _ul_note_ref_va (l:UlLifter, va)
+  page = va & (-4096)
+  if l.has_ref_va == 0
+    l.ref_min_va = page
+    l.ref_max_va = page + 4096
+    l.has_ref_va = 1
+  else
+    if page < l.ref_min_va; l.ref_min_va = page; end
+    if page + 4096 > l.ref_max_va; l.ref_max_va = page + 4096; end
+  end
+  return 0
+end
+
+io _ul_is_blood_trap_sym (m:UlMachO, va)
+  nm = ul_macho_symbol_name_at m va
+  if nm == 0; return 0; end
+  n = bytes_len nm
+  if n >= 14 && (mem_eq (bytes_ptr nm) "___blood_trap_" 14) != 0
+    return 1
+  end
+  return 0
+end
+
+io _ul_enqueue_fn (l:UlLifter, va)
+  key = bytes_new 16
+  ul_hex_key va key
+  if (map_has l.fn_seen key) != 0
+    return 0
+  end
+  map_set_i64 l.fn_seen key 1
+  vec_push l.fn_queue va
+  return 1
+end
+
+io _ul_mark_reg (fn_u:UlFnUnit, r, allow_sp)
+  if r >= 0 && r < 31
+    fn_u.used_regs = fn_u.used_regs | (1 << r)
+  elif r == 31 && allow_sp != 0
+    fn_u.uses_sp = 1
+  end
+  return 0
+end
+
+io _ul_note_insn_regs (fn_u:UlFnUnit, ins:Arm64Insn)
+  op = ins.op
+  if op == Arm64Op.AddImm || op == Arm64Op.SubImm
+    _ul_mark_reg fn_u ins.rn 1
+    _ul_mark_reg fn_u ins.rd (if ins.set_flags != 0 then 0 else 1 end)
+    if ins.set_flags != 0; fn_u.uses_flags = 1; end
+  elif op == Arm64Op.AddExt || op == Arm64Op.SubExt
+    _ul_mark_reg fn_u ins.rn 1
+    _ul_mark_reg fn_u ins.rm 0
+    _ul_mark_reg fn_u ins.rd (if ins.set_flags != 0 then 0 else 1 end)
+    if ins.set_flags != 0; fn_u.uses_flags = 1; end
+  elif op == Arm64Op.AddReg || op == Arm64Op.SubReg || op == Arm64Op.AndReg || op == Arm64Op.OrrReg || op == Arm64Op.EorReg || op == Arm64Op.BicReg || op == Arm64Op.OrnReg || op == Arm64Op.EonReg || op == Arm64Op.Adc || op == Arm64Op.Sbc
+    _ul_mark_reg fn_u ins.rn 0
+    _ul_mark_reg fn_u ins.rm 0
+    _ul_mark_reg fn_u ins.rd 0
+    if ins.set_flags != 0 || op == Arm64Op.Adc || op == Arm64Op.Sbc; fn_u.uses_flags = 1; end
+  elif op == Arm64Op.AndImm || op == Arm64Op.OrrImm || op == Arm64Op.EorImm
+    _ul_mark_reg fn_u ins.rn 0
+    _ul_mark_reg fn_u ins.rd (if ins.set_flags != 0 then 0 else 1 end)
+    if ins.set_flags != 0; fn_u.uses_flags = 1; end
+  elif op == Arm64Op.Movz || op == Arm64Op.Movn || op == Arm64Op.Movk || op == Arm64Op.Adr || op == Arm64Op.Adrp || op == Arm64Op.LdrLit
+    _ul_mark_reg fn_u ins.rd 0
+  elif op == Arm64Op.Ubfm || op == Arm64Op.Sbfm || op == Arm64Op.Bfm || op == Arm64Op.Rev || op == Arm64Op.Rev32 || op == Arm64Op.Rev16 || op == Arm64Op.Rbit || op == Arm64Op.Clz || op == Arm64Op.Cls
+    _ul_mark_reg fn_u ins.rn 0
+    _ul_mark_reg fn_u ins.rd 0
+  elif op == Arm64Op.Extr || op == Arm64Op.Lslv || op == Arm64Op.Lsrv || op == Arm64Op.Asrv || op == Arm64Op.Rorv || op == Arm64Op.Udiv || op == Arm64Op.Sdiv || op == Arm64Op.Smulh || op == Arm64Op.Umulh
+    _ul_mark_reg fn_u ins.rn 0
+    _ul_mark_reg fn_u ins.rm 0
+    _ul_mark_reg fn_u ins.rd 0
+  elif op == Arm64Op.Madd || op == Arm64Op.Msub || op == Arm64Op.Smaddl || op == Arm64Op.Smsubl || op == Arm64Op.Umaddl || op == Arm64Op.Umsubl
+    _ul_mark_reg fn_u ins.rn 0
+    _ul_mark_reg fn_u ins.rm 0
+    _ul_mark_reg fn_u ins.ra 0
+    _ul_mark_reg fn_u ins.rd 0
+  elif op == Arm64Op.LdrImm || op == Arm64Op.StrImm
+    _ul_mark_reg fn_u ins.rn 1
+    _ul_mark_reg fn_u ins.rd 0
+  elif op == Arm64Op.LdrReg || op == Arm64Op.StrReg
+    _ul_mark_reg fn_u ins.rn 1
+    _ul_mark_reg fn_u ins.rm 0
+    _ul_mark_reg fn_u ins.rd 0
+  elif op == Arm64Op.Ldp || op == Arm64Op.Stp
+    _ul_mark_reg fn_u ins.rn 1
+    _ul_mark_reg fn_u ins.rd 0
+    _ul_mark_reg fn_u ins.ra 0
+  elif op == Arm64Op.Csel || op == Arm64Op.Csinc || op == Arm64Op.Csinv || op == Arm64Op.Csneg
+    _ul_mark_reg fn_u ins.rn 0
+    _ul_mark_reg fn_u ins.rm 0
+    _ul_mark_reg fn_u ins.rd 0
+    fn_u.uses_flags = 1
+  elif op == Arm64Op.CcmpReg || op == Arm64Op.CcmnReg
+    _ul_mark_reg fn_u ins.rn 0
+    _ul_mark_reg fn_u ins.rm 0
+    fn_u.uses_flags = 1
+  elif op == Arm64Op.CcmpImm || op == Arm64Op.CcmnImm
+    _ul_mark_reg fn_u ins.rn 0
+    fn_u.uses_flags = 1
+  elif op == Arm64Op.BCond
+    fn_u.uses_flags = 1
+  elif op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz
+    _ul_mark_reg fn_u ins.rd 0
+  elif op == Arm64Op.Svc
+    # Darwin syscall uses x0..x5, x16 and updates x0, cf
+    for k in 0..6; _ul_mark_reg fn_u k 0; end
+    _ul_mark_reg fn_u 16 0
+    fn_u.uses_flags = 1
+  elif op == Arm64Op.Ret
+    _ul_mark_reg fn_u 0 0
+  end
+  return 0
+end
+
+io _ul_is_tail_call (m:UlMachO, fn_u:UlFnUnit, target)
+  if target == fn_u.entry; return 0; end
+  if target < fn_u.entry || target >= fn_u.end_bound
+    return 1
+  end
+  if (ul_macho_is_fn_start m target) != 0
+    return 1
+  end
+  return 0
+end
+
+io _ul_discover_fn (l:UlLifter, entry)
+  m:UlMachO = l.m
+  fn_u = alloc UlFnUnit
+  fn_u.entry = entry
+  fn_u.end_bound = ul_macho_fn_end m entry
+  fn_u.blocks = vec_new 16
+  fn_u.block_map = map_new
+  fn_u.insns_pc = vec_new 64
+  fn_u.insns_map = map_new
+  fn_u.used_regs = 0
+  fn_u.uses_sp = 0
+  fn_u.uses_flags = 0
+  fn_u.has_loop = 0
+
+  key = bytes_new 16
+  leader_map = map_new
+  leaders = vec_new 16
+  work = vec_new 64
+  seen = map_new
+
+  ul_hex_key entry key
+  map_set_i64 leader_map key 1
+  vec_push leaders entry
+  map_set_i64 seen key 1
+  vec_push work entry
+
+  wi = 0
+  while wi < (vec_len work)
+    pc = vec_get work wi
+    wi += 1
+    if pc < m.text_vmaddr || pc + 4 > m.text_vmaddr + m.text_size || ((pc - m.text_vmaddr) & 3) != 0
+      _ul_lift_fail l "branch target falls outside __TEXT,__text" 41
+      return 0
+    end
+    w = ul_macho_read_u32_va m pc
+    ins = alloc Arm64Insn
+    if (ul_arm64_decode w pc ins) == 0
+      reason = bytes_new 64
+      ul_arm64_push_unsup_reason reason ins.unsup_kind
+      _ul_lift_fail_at l pc w (bytes_ptr reason) (bytes_len reason)
+      return 0
+    end
+    op = ins.op
+    if op == Arm64Op.Br || op == Arm64Op.Blr
+      _ul_lift_fail_at l pc w "unsupported indirect branch/call (BR/BLR)" 41
+      return 0
+    end
+
+    ul_hex_key pc key
+    map_set_i64 fn_u.insns_map key ins
+    vec_push fn_u.insns_pc pc
+    _ul_note_insn_regs fn_u ins
+
+    if op == Arm64Op.Adr || op == Arm64Op.Adrp || op == Arm64Op.LdrLit
+      _ul_note_ref_va l ins.imm
+    end
+
+    next_pc = pc + 4
+    if op == Arm64Op.Ret || op == Arm64Op.Brk || op == Arm64Op.Udf
+      # Terminal instruction; no fallthrough
+      continue
+    elif op == Arm64Op.B
+      tgt = ins.imm
+      if (ul_macho_is_stub m tgt) != 0
+        msg = bytes_new 96
+        bytes_push msg "unsupported external dylib stub tail-call to "
+        sn = ul_macho_stub_name_at m tgt
+        if sn != 0; bytes_push msg sn; else; ul_push_hex msg tgt; end
+        _ul_lift_fail_at l pc w (bytes_ptr msg) (bytes_len msg)
+        return 0
+      end
+      if (_ul_is_tail_call m fn_u tgt) != 0
+        if (_ul_is_blood_trap_sym m tgt) == 0
+          _ul_enqueue_fn l tgt
+        end
+      else
+        if tgt <= pc; fn_u.has_loop = 1; end
+        ul_hex_key tgt key
+        if (map_has leader_map key) == 0
+          map_set_i64 leader_map key 1
+          vec_push leaders tgt
+        end
+        if (map_has seen key) == 0
+          map_set_i64 seen key 1
+          vec_push work tgt
+        end
+      end
+    elif op == Arm64Op.BCond || op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz
+      tgt = ins.imm
+      if tgt <= pc; fn_u.has_loop = 1; end
+      # Target is a leader
+      ul_hex_key tgt key
+      if (map_has leader_map key) == 0
+        map_set_i64 leader_map key 1
+        vec_push leaders tgt
+      end
+      if (map_has seen key) == 0
+        map_set_i64 seen key 1
+        vec_push work tgt
+      end
+      # Fallthrough is also a leader
+      ul_hex_key next_pc key
+      if (map_has leader_map key) == 0
+        map_set_i64 leader_map key 1
+        vec_push leaders next_pc
+      end
+      if (map_has seen key) == 0
+        map_set_i64 seen key 1
+        vec_push work next_pc
+      end
+    elif op == Arm64Op.Bl
+      tgt = ins.imm
+      if (ul_macho_is_stub m tgt) != 0
+        msg = bytes_new 96
+        bytes_push msg "unsupported external dylib stub call to "
+        sn = ul_macho_stub_name_at m tgt
+        if sn != 0; bytes_push msg sn; else; ul_push_hex msg tgt; end
+        _ul_lift_fail_at l pc w (bytes_ptr msg) (bytes_len msg)
+        return 0
+      end
+      if tgt < m.text_vmaddr || tgt >= m.text_vmaddr + m.text_size || ((tgt - m.text_vmaddr) & 3) != 0
+        _ul_lift_fail_at l pc w "BL target falls outside __TEXT,__text" 37
+        return 0
+      end
+      if (_ul_is_blood_trap_sym m tgt) == 0
+        _ul_enqueue_fn l tgt
+      end
+      # Fallthrough after call (stop if call sits at function end boundary, e.g. noreturn trap)
+      if next_pc < fn_u.end_bound
+        ul_hex_key next_pc key
+        if (map_has seen key) == 0
+          map_set_i64 seen key 1
+          vec_push work next_pc
+        end
+      end
+    elif op == Arm64Op.Svc
+      # macOS SYS_exit (preceded by mov x16/w16, #1) never returns
+      is_exit_svc = 0
+      if pc >= m.text_vmaddr + 4
+        pw = ul_macho_read_u32_va m (pc - 4)
+        # movz x16, #1 = 0xd2800030; movz w16, #1 = 0x52800030
+        if pw == 0xd2800030 || pw == 0x52800030
+          is_exit_svc = 1
+        end
+      end
+      if is_exit_svc == 0 && next_pc < fn_u.end_bound
+        ul_hex_key next_pc key
+        if (map_has seen key) == 0
+          map_set_i64 seen key 1
+          vec_push work next_pc
+        end
+      end
+    else
+      # Normal sequential instruction
+      ul_hex_key next_pc key
+      if (map_has seen key) == 0
+        map_set_i64 seen key 1
+        vec_push work next_pc
+      end
+    end
+  end
+
+  vec_sort fn_u.insns_pc
+  vec_sort leaders
+  for bi in 0..(vec_len leaders)
+    bpc = vec_get leaders bi
+    ul_hex_key bpc key
+    if (map_has fn_u.insns_map key) != 0
+      bid = vec_len fn_u.blocks
+      vec_push fn_u.blocks bpc
+      map_set_i64 fn_u.block_map key bid
+    end
+  end
+
+  l.total_insns += vec_len fn_u.insns_pc
+  l.total_blocks += vec_len fn_u.blocks
+  return fn_u
+end
+
+# ---- Code Emission Helpers ----
+
+io _ul_emit_i64 (out:bytes, v)
+  min_i64 = (-9223372036854775807) - 1
+  if v == min_i64
+    bytes_push out "(-9223372036854775807 - 1)"
+  elif v < 0
+    bytes_push_u8 out '('
+    bytes_push_i64 out v
+    bytes_push_u8 out ')'
+  else
+    bytes_push_i64 out v
+  end
+  return 0
+end
+
+io _ul_emit_reg_read (out:bytes, r, allow_sp, sf)
+  if r == 31
+    if allow_sp != 0
+      if sf != 0; bytes_push out "sp"; else; bytes_push out "(sp & 4294967295)"; end
+    else
+      bytes_push out "0"
+    end
+    return 0
+  end
+  if sf != 0
+    bytes_push_u8 out 'r'
+    bytes_push_i64 out r
+  else
+    bytes_push out "(r"
+    bytes_push_i64 out r
+    bytes_push out " & 4294967295)"
+  end
+  return 0
+end
+
+io _ul_emit_reg_lhs (out:bytes, r, allow_sp)
+  if r == 31
+    if allow_sp != 0
+      bytes_push out "sp"
+    else
+      bytes_push out "__t"
+    end
+  else
+    bytes_push_u8 out 'r'
+    bytes_push_i64 out r
+  end
+  return 0
+end
+
+io _ul_emit_cond (out:bytes, cond)
+  c = cond & 15
+  if c == 0
+    bytes_push out "(zf != 0)"
+  elif c == 1
+    bytes_push out "(zf == 0)"
+  elif c == 2
+    bytes_push out "(cf != 0)"
+  elif c == 3
+    bytes_push out "(cf == 0)"
+  elif c == 4
+    bytes_push out "(nf != 0)"
+  elif c == 5
+    bytes_push out "(nf == 0)"
+  elif c == 6
+    bytes_push out "(vf != 0)"
+  elif c == 7
+    bytes_push out "(vf == 0)"
+  elif c == 8
+    bytes_push out "(cf != 0 && zf == 0)"
+  elif c == 9
+    bytes_push out "(cf == 0 || zf != 0)"
+  elif c == 10
+    bytes_push out "(nf == vf)"
+  elif c == 11
+    bytes_push out "(nf != vf)"
+  elif c == 12
+    bytes_push out "(zf == 0 && nf == vf)"
+  elif c == 13
+    bytes_push out "(zf != 0 || nf != vf)"
+  else
+    bytes_push out "1"
+  end
+  return 0
+end
+
+io _ul_emit_shifted_reg (out:bytes, rm, sf, sh_type, sh_amt)
+  if sh_amt == 0
+    _ul_emit_reg_read out rm 0 sf
+    return 0
+  end
+  if sf != 0
+    if sh_type == 0
+      bytes_push out "("
+      _ul_emit_reg_read out rm 0 1
+      bytes_push out " << "
+      bytes_push_i64 out sh_amt
+      bytes_push out ")"
+    elif sh_type == 1
+      bytes_push out "(ushr "
+      _ul_emit_reg_read out rm 0 1
+      bytes_push out " "
+      bytes_push_i64 out sh_amt
+      bytes_push out ")"
+    elif sh_type == 2
+      bytes_push out "("
+      _ul_emit_reg_read out rm 0 1
+      bytes_push out " >> "
+      bytes_push_i64 out sh_amt
+      bytes_push out ")"
+    else
+      bytes_push out "(rotr "
+      _ul_emit_reg_read out rm 0 1
+      bytes_push out " "
+      bytes_push_i64 out sh_amt
+      bytes_push out ")"
+    end
+  else
+    if sh_type == 0
+      bytes_push out "(("
+      _ul_emit_reg_read out rm 0 0
+      bytes_push out " << "
+      bytes_push_i64 out sh_amt
+      bytes_push out ") & 4294967295)"
+    elif sh_type == 1
+      bytes_push out "(ushr "
+      _ul_emit_reg_read out rm 0 0
+      bytes_push out " "
+      bytes_push_i64 out sh_amt
+      bytes_push out ")"
+    elif sh_type == 2
+      bytes_push out "(((("
+      _ul_emit_reg_read out rm 0 0
+      bytes_push out " << 32) >> "
+      bytes_push_i64 out (32 + sh_amt)
+      bytes_push out ")) & 4294967295)"
+    else
+      bytes_push out "(((ushr "
+      _ul_emit_reg_read out rm 0 0
+      bytes_push out " "
+      bytes_push_i64 out sh_amt
+      bytes_push out ") | ("
+      _ul_emit_reg_read out rm 0 0
+      bytes_push out " << "
+      bytes_push_i64 out (32 - sh_amt)
+      bytes_push out ")) & 4294967295)"
+    end
+  end
+  return 0
+end
+
+io _ul_emit_ext_reg (out:bytes, rm, opt, shift)
+  # opt: 0=UXTB, 1=UXTH, 2=UXTW, 3=UXTX, 4=SXTB, 5=SXTH, 6=SXTW, 7=SXTX
+  bytes_push out "("
+  if opt == 0
+    bytes_push out "("
+    _ul_emit_reg_read out rm 0 1
+    bytes_push out " & 255)"
+  elif opt == 1
+    bytes_push out "("
+    _ul_emit_reg_read out rm 0 1
+    bytes_push out " & 65535)"
+  elif opt == 2
+    _ul_emit_reg_read out rm 0 0
+  elif opt == 3
+    _ul_emit_reg_read out rm 0 1
+  elif opt == 4
+    bytes_push out "(("
+    _ul_emit_reg_read out rm 0 1
+    bytes_push out " << 56) >> 56)"
+  elif opt == 5
+    bytes_push out "(("
+    _ul_emit_reg_read out rm 0 1
+    bytes_push out " << 48) >> 48)"
+  elif opt == 6
+    bytes_push out "(("
+    _ul_emit_reg_read out rm 0 1
+    bytes_push out " << 32) >> 32)"
+  else
+    _ul_emit_reg_read out rm 0 1
+  end
+  if shift > 0
+    bytes_push out " << "
+    bytes_push_i64 out shift
+  end
+  bytes_push out ")"
+  return 0
+end
+
+io _ul_emit_fn_name (out:bytes, va)
+  bytes_push out "fn_"
+  hex = "0123456789abcdef"
+  started = 0
+  i = 60
+  while i >= 0
+    nib = (ushr va i) & 15
+    if nib != 0 || started != 0 || i == 0
+      bytes_push_u8 out (ptr_read_u8 hex nib)
+      started = 1
+    end
+    i -= 4
+  end
+  return 0
+end
+
+io _ul_emit_indent (out:bytes, n)
+  for i in 0..n
+    bytes_push_u8 out ' '
+  end
+  return 0
+end
+
+io _ul_emit_sync_to_state (out:bytes, fn_u:UlFnUnit, ind)
+  for r in 0..31
+    if ((fn_u.used_regs >> r) & 1) != 0
+      _ul_emit_indent out ind
+      bytes_push out "st.x"
+      bytes_push_i64 out r
+      bytes_push out " = r"
+      bytes_push_i64 out r
+      bytes_push_u8 out 10
+    end
+  end
+  if fn_u.uses_sp != 0
+    _ul_emit_indent out ind
+    bytes_push out "st.sp = sp\n"
+  end
+  if fn_u.uses_flags != 0
+    _ul_emit_indent out ind
+    bytes_push out "st.nf = nf; st.zf = zf; st.cf = cf; st.vf = vf\n"
+  end
+  return 0
+end
+
+io _ul_emit_sync_from_state (out:bytes, fn_u:UlFnUnit, ind)
+  for r in 0..31
+    if ((fn_u.used_regs >> r) & 1) != 0
+      _ul_emit_indent out ind
+      bytes_push out "r"
+      bytes_push_i64 out r
+      bytes_push out " = st.x"
+      bytes_push_i64 out r
+      bytes_push_u8 out 10
+    end
+  end
+  if fn_u.uses_sp != 0
+    _ul_emit_indent out ind
+    bytes_push out "sp = st.sp\n"
+  end
+  if fn_u.uses_flags != 0
+    _ul_emit_indent out ind
+    bytes_push out "nf = st.nf; zf = st.zf; cf = st.cf; vf = st.vf\n"
+  end
+  return 0
+end
+
+io _ul_emit_add_flags (out:bytes, sf, ind)
+  if sf != 0
+    _ul_emit_indent out ind
+    bytes_push out "nf = ushr __res 63; zf = if __res == 0 then 1 else 0 end; cf = if (ult __res __a) != 0 then 1 else 0 end; vf = ushr ((__a ^ __res) & (__b ^ __res)) 63\n"
+  else
+    _ul_emit_indent out ind
+    bytes_push out "__r32 = __res & 4294967295; nf = (ushr __r32 31) & 1; zf = if __r32 == 0 then 1 else 0 end; cf = (ushr __res 32) & 1; vf = (ushr ((__a ^ __r32) & (__b ^ __r32)) 31) & 1; __res = __r32\n"
+  end
+  return 0
+end
+
+io _ul_emit_sub_flags (out:bytes, sf, ind)
+  if sf != 0
+    _ul_emit_indent out ind
+    bytes_push out "nf = ushr __res 63; zf = if __res == 0 then 1 else 0 end; cf = if (uge __a __b) != 0 then 1 else 0 end; vf = ushr ((__a ^ __b) & (__a ^ __res)) 63\n"
+  else
+    _ul_emit_indent out ind
+    bytes_push out "__r32 = __res & 4294967295; nf = (ushr __r32 31) & 1; zf = if __r32 == 0 then 1 else 0 end; cf = if __a >= __b then 1 else 0 end; vf = (ushr ((__a ^ __b) & (__a ^ __r32)) 31) & 1; __res = __r32\n"
+  end
+  return 0
+end
+
+io _ul_emit_logic_flags (out:bytes, sf, ind)
+  if sf != 0
+    _ul_emit_indent out ind
+    bytes_push out "nf = ushr __res 63; zf = if __res == 0 then 1 else 0 end; cf = 0; vf = 0\n"
+  else
+    _ul_emit_indent out ind
+    bytes_push out "__res = __res & 4294967295; nf = (ushr __res 31) & 1; zf = if __res == 0 then 1 else 0 end; cf = 0; vf = 0\n"
+  end
+  return 0
+end
+
+io _ul_emit_ld_call (out:bytes, mem_sz, mem_sgn, sf)
+  if mem_sz == 1
+    if mem_sgn != 0
+      if sf != 0; bytes_push out "__ul_lds8"; else; bytes_push out "__ul_lds8w"; end
+    else
+      bytes_push out "__ul_ld8"
+    end
+  elif mem_sz == 2
+    if mem_sgn != 0
+      if sf != 0; bytes_push out "__ul_lds16"; else; bytes_push out "__ul_lds16w"; end
+    else
+      bytes_push out "__ul_ld16"
+    end
+  elif mem_sz == 4
+    if mem_sgn != 0
+      bytes_push out "__ul_lds32"
+    else
+      bytes_push out "__ul_ld32"
+    end
+  else
+    bytes_push out "__ul_ld64"
+  end
+  return 0
+end
+
+io _ul_emit_st_call (out:bytes, mem_sz)
+  if mem_sz == 1
+    bytes_push out "__ul_st8"
+  elif mem_sz == 2
+    bytes_push out "__ul_st16"
+  elif mem_sz == 4
+    bytes_push out "__ul_st32"
+  else
+    bytes_push out "__ul_st64"
+  end
+  return 0
+end
+
+io _ul_emit_insn (l:UlLifter, fn_u:UlFnUnit, ins:Arm64Insn, out:bytes, ind, has_dispatch)
+  m:UlMachO = l.m
+  op = ins.op
+  sf = ins.sf
+  key = bytes_new 16
+
+  if op == Arm64Op.Nop
+    return 0
+  end
+
+  if op == Arm64Op.Brk || op == Arm64Op.Udf
+    _ul_emit_indent out ind
+    bytes_push out "io_write 2 \"ultralift: trap at "
+    ul_push_hex out ins.pc
+    bytes_push out "\\n\"; exit 134\n"
+    return 0
+  end
+
+  if op == Arm64Op.Adr || op == Arm64Op.Adrp
+    if ins.rd != 31
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      _ul_emit_i64 out ins.imm
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Movz
+    if ins.rd != 31
+      val = (ins.imm & 0xffff) << ins.imm2
+      if sf == 0; val = val & 0xffffffff; end
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      _ul_emit_i64 out val
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Movn
+    if ins.rd != 31
+      val = ((ins.imm & 0xffff) << ins.imm2) ^ (-1)
+      if sf == 0; val = val & 0xffffffff; end
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      _ul_emit_i64 out val
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Movk
+    if ins.rd != 31
+      sh = ins.imm2
+      clr = (0xffff << sh) ^ (-1)
+      ins_v = (ins.imm & 0xffff) << sh
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = (("
+      _ul_emit_reg_read out ins.rd 0 sf
+      bytes_push out " & "
+      _ul_emit_i64 out clr
+      bytes_push out ") | "
+      _ul_emit_i64 out ins_v
+      bytes_push out ")"
+      if sf == 0; bytes_push out " & 4294967295"; end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.AddImm || op == Arm64Op.SubImm
+    is_sub = if op == Arm64Op.SubImm then 1 else 0 end
+    if ins.set_flags != 0
+      _ul_emit_indent out ind
+      bytes_push out "__a = "
+      _ul_emit_reg_read out ins.rn 1 sf
+      bytes_push out "; __b = "
+      _ul_emit_i64 out (if sf != 0 then ins.imm else (ins.imm & 0xffffffff) end)
+      bytes_push out "; __res = __a "
+      if is_sub != 0; bytes_push out "-"; else; bytes_push out "+"; end
+      bytes_push out " __b\n"
+      if is_sub != 0; _ul_emit_sub_flags out sf ind; else; _ul_emit_add_flags out sf ind; end
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = __res\n"
+      end
+    else
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 1
+      bytes_push out " = ("
+      _ul_emit_reg_read out ins.rn 1 sf
+      if is_sub != 0; bytes_push out " - "; else; bytes_push out " + "; end
+      _ul_emit_i64 out ins.imm
+      bytes_push out ")"
+      if sf == 0; bytes_push out " & 4294967295"; end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.AddReg || op == Arm64Op.SubReg
+    is_sub = if op == Arm64Op.SubReg then 1 else 0 end
+    if ins.set_flags != 0
+      _ul_emit_indent out ind
+      bytes_push out "__a = "
+      _ul_emit_reg_read out ins.rn 0 sf
+      bytes_push out "; __b = "
+      _ul_emit_shifted_reg out ins.rm sf ins.shift_type ins.shift_amt
+      bytes_push out "; __res = __a "
+      if is_sub != 0; bytes_push out "-"; else; bytes_push out "+"; end
+      bytes_push out " __b\n"
+      if is_sub != 0; _ul_emit_sub_flags out sf ind; else; _ul_emit_add_flags out sf ind; end
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = __res\n"
+      end
+    else
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = ("
+        _ul_emit_reg_read out ins.rn 0 sf
+        if is_sub != 0; bytes_push out " - "; else; bytes_push out " + "; end
+        _ul_emit_shifted_reg out ins.rm sf ins.shift_type ins.shift_amt
+        bytes_push out ")"
+        if sf == 0; bytes_push out " & 4294967295"; end
+        bytes_push_u8 out 10
+      end
+    end
+    return 0
+  end
+
+  if op == Arm64Op.AddExt || op == Arm64Op.SubExt
+    is_sub = if op == Arm64Op.SubExt then 1 else 0 end
+    if ins.set_flags != 0
+      _ul_emit_indent out ind
+      bytes_push out "__a = "
+      _ul_emit_reg_read out ins.rn 1 sf
+      bytes_push out "; __b = "
+      _ul_emit_ext_reg out ins.rm ins.shift_type ins.shift_amt
+      if sf == 0; bytes_push out " & 4294967295"; end
+      bytes_push out "; __res = __a "
+      if is_sub != 0; bytes_push out "-"; else; bytes_push out "+"; end
+      bytes_push out " __b\n"
+      if is_sub != 0; _ul_emit_sub_flags out sf ind; else; _ul_emit_add_flags out sf ind; end
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = __res\n"
+      end
+    else
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 1
+      bytes_push out " = ("
+      _ul_emit_reg_read out ins.rn 1 sf
+      if is_sub != 0; bytes_push out " - "; else; bytes_push out " + "; end
+      _ul_emit_ext_reg out ins.rm ins.shift_type ins.shift_amt
+      bytes_push out ")"
+      if sf == 0; bytes_push out " & 4294967295"; end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Adc || op == Arm64Op.Sbc
+    is_sub = if op == Arm64Op.Sbc then 1 else 0 end
+    _ul_emit_indent out ind
+    bytes_push out "__a = "
+    _ul_emit_reg_read out ins.rn 0 sf
+    bytes_push out "; __b = "
+    _ul_emit_reg_read out ins.rm 0 sf
+    if is_sub != 0
+      bytes_push out "; __res = __a - __b - (1 - cf)\n"
+    else
+      bytes_push out "; __res = __a + __b + cf\n"
+    end
+    if ins.set_flags != 0
+      if sf != 0
+        _ul_emit_indent out ind
+        if is_sub != 0
+          bytes_push out "__bn = __b ^ (-1); nf = ushr __res 63; zf = if __res == 0 then 1 else 0 end; cf = if (ugt __a __b) != 0 || (cf != 0 && __a == __b) then 1 else 0 end; vf = ushr ((__a ^ __b) & (__a ^ __res)) 63\n"
+        else
+          bytes_push out "nf = ushr __res 63; zf = if __res == 0 then 1 else 0 end; cf = if (ult __res __a) != 0 || (cf != 0 && __res == __a) then 1 else 0 end; vf = ushr ((__a ^ __res) & (__b ^ __res)) 63\n"
+        end
+      else
+        _ul_emit_indent out ind
+        if is_sub != 0
+          bytes_push out "__r32 = __res & 4294967295; nf = (ushr __r32 31) & 1; zf = if __r32 == 0 then 1 else 0 end; cf = if __a > __b || (cf != 0 && __a == __b) then 1 else 0 end; vf = (ushr ((__a ^ __b) & (__a ^ __r32)) 31) & 1; __res = __r32\n"
+        else
+          bytes_push out "__r32 = __res & 4294967295; nf = (ushr __r32 31) & 1; zf = if __r32 == 0 then 1 else 0 end; cf = (ushr __res 32) & 1; vf = (ushr ((__a ^ __r32) & (__b ^ __r32)) 31) & 1; __res = __r32\n"
+        end
+      end
+    else
+      if sf == 0
+        _ul_emit_indent out ind
+        bytes_push out "__res = __res & 4294967295\n"
+      end
+    end
+    if ins.rd != 31
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = __res\n"
+    end
+    return 0
+  end
+
+  if op == Arm64Op.AndImm || op == Arm64Op.OrrImm || op == Arm64Op.EorImm
+    if ins.set_flags != 0
+      _ul_emit_indent out ind
+      bytes_push out "__res = "
+      _ul_emit_reg_read out ins.rn 0 sf
+      if op == Arm64Op.AndImm; bytes_push out " & "; elif op == Arm64Op.OrrImm; bytes_push out " | "; else; bytes_push out " ^ "; end
+      _ul_emit_i64 out ins.imm
+      bytes_push_u8 out 10
+      _ul_emit_logic_flags out sf ind
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = __res\n"
+      end
+    else
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 1
+      bytes_push out " = ("
+      _ul_emit_reg_read out ins.rn 0 sf
+      if op == Arm64Op.AndImm; bytes_push out " & "; elif op == Arm64Op.OrrImm; bytes_push out " | "; else; bytes_push out " ^ "; end
+      _ul_emit_i64 out ins.imm
+      bytes_push out ")"
+      if sf == 0; bytes_push out " & 4294967295"; end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.AndReg || op == Arm64Op.OrrReg || op == Arm64Op.EorReg || op == Arm64Op.BicReg || op == Arm64Op.OrnReg || op == Arm64Op.EonReg
+    is_inv = op == Arm64Op.BicReg || op == Arm64Op.OrnReg || op == Arm64Op.EonReg
+    is_and = op == Arm64Op.AndReg || op == Arm64Op.BicReg
+    is_or = op == Arm64Op.OrrReg || op == Arm64Op.OrnReg
+    if ins.set_flags != 0
+      _ul_emit_indent out ind
+      bytes_push out "__res = "
+      _ul_emit_reg_read out ins.rn 0 sf
+      if is_and; bytes_push out " & "; elif is_or; bytes_push out " | "; else; bytes_push out " ^ "; end
+      if is_inv
+        bytes_push out "("
+        _ul_emit_shifted_reg out ins.rm sf ins.shift_type ins.shift_amt
+        bytes_push out " ^ (-1))"
+      else
+        _ul_emit_shifted_reg out ins.rm sf ins.shift_type ins.shift_amt
+      end
+      bytes_push_u8 out 10
+      _ul_emit_logic_flags out sf ind
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = __res\n"
+      end
+    else
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = ("
+        _ul_emit_reg_read out ins.rn 0 sf
+        if is_and; bytes_push out " & "; elif is_or; bytes_push out " | "; else; bytes_push out " ^ "; end
+        if is_inv
+          bytes_push out "("
+          _ul_emit_shifted_reg out ins.rm sf ins.shift_type ins.shift_amt
+          bytes_push out " ^ (-1))"
+        else
+          _ul_emit_shifted_reg out ins.rm sf ins.shift_type ins.shift_amt
+        end
+        bytes_push out ")"
+        if sf == 0; bytes_push out " & 4294967295"; end
+        bytes_push_u8 out 10
+      end
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Ubfm
+    if ins.rd != 31
+      wbits = if sf != 0 then 64 else 32 end
+      immr = ins.imm
+      imms = ins.imm2
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      if imms == wbits - 1
+        # LSR #immr
+        bytes_push out "(ushr "
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " "
+        bytes_push_i64 out immr
+        bytes_push out ")"
+      elif imms + 1 == immr
+        # LSL #(wbits - immr)
+        bytes_push out "("
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " << "
+        bytes_push_i64 out (wbits - immr)
+        bytes_push out ")"
+        if sf == 0; bytes_push out " & 4294967295"; end
+      elif imms >= immr
+        # UBFX lsb=immr, width=imms-immr+1
+        width = imms - immr + 1
+        if width == 64
+          _ul_emit_reg_read out ins.rn 0 1
+        else
+          wm = (1 << width) - 1
+          bytes_push out "((ushr "
+          _ul_emit_reg_read out ins.rn 0 sf
+          bytes_push out " "
+          bytes_push_i64 out immr
+          bytes_push out ") & "
+          _ul_emit_i64 out wm
+          bytes_push out ")"
+        end
+      else
+        # UBFIZ lsb=wbits-immr, width=imms+1
+        lsb = wbits - immr
+        width = imms + 1
+        wm = (1 << width) - 1
+        bytes_push out "((("
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " & "
+        _ul_emit_i64 out wm
+        bytes_push out ") << "
+        bytes_push_i64 out lsb
+        bytes_push out ")"
+        if sf == 0; bytes_push out " & 4294967295"; end
+        bytes_push out ")"
+      end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Sbfm
+    if ins.rd != 31
+      wbits = if sf != 0 then 64 else 32 end
+      immr = ins.imm
+      imms = ins.imm2
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      if imms >= immr
+        # SBFX / ASR / SXTB / SXTH / SXTW
+        width = imms - immr + 1
+        sh_l = 64 - (imms + 1)
+        sh_r = 64 - width
+        bytes_push out "((("
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " << "
+        bytes_push_i64 out sh_l
+        bytes_push out ") >> "
+        bytes_push_i64 out sh_r
+        bytes_push out ")"
+        if sf == 0; bytes_push out " & 4294967295"; end
+        bytes_push out ")"
+      else
+        # SBFIZ lsb=wbits-immr, width=imms+1
+        lsb = wbits - immr
+        width = imms + 1
+        sh_l = 64 - width
+        sh_r = sh_l - lsb
+        bytes_push out "((("
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " << "
+        bytes_push_i64 out sh_l
+        bytes_push out ") >> "
+        bytes_push_i64 out sh_r
+        bytes_push out ")"
+        if sf == 0; bytes_push out " & 4294967295"; end
+        bytes_push out ")"
+      end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Bfm
+    if ins.rd != 31
+      wbits = if sf != 0 then 64 else 32 end
+      immr = ins.imm
+      imms = ins.imm2
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      if imms >= immr
+        width = imms - immr + 1
+        wm = if width == 64 then -1 else ((1 << width) - 1) end
+        bytes_push out "(("
+        _ul_emit_reg_read out ins.rd 0 sf
+        bytes_push out " & "
+        _ul_emit_i64 out (wm ^ (-1))
+        bytes_push out ") | ((ushr "
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " "
+        bytes_push_i64 out immr
+        bytes_push out ") & "
+        _ul_emit_i64 out wm
+        bytes_push out "))"
+      else
+        lsb = wbits - immr
+        width = imms + 1
+        wm = (1 << width) - 1
+        ins_m = (wm << lsb) ^ (-1)
+        bytes_push out "(("
+        _ul_emit_reg_read out ins.rd 0 sf
+        bytes_push out " & "
+        _ul_emit_i64 out ins_m
+        bytes_push out ") | (("
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " & "
+        _ul_emit_i64 out wm
+        bytes_push out ") << "
+        bytes_push_i64 out lsb
+        bytes_push out "))"
+      end
+      if sf == 0; bytes_push out " & 4294967295"; end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Extr
+    if ins.rd != 31
+      lsb = ins.imm
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      if lsb == 0
+        _ul_emit_reg_read out ins.rm 0 sf
+      elif ins.rn == ins.rm
+        if sf != 0
+          bytes_push out "rotr "
+          _ul_emit_reg_read out ins.rn 0 1
+          bytes_push out " "
+          bytes_push_i64 out lsb
+        else
+          bytes_push out "(((ushr "
+          _ul_emit_reg_read out ins.rn 0 0
+          bytes_push out " "
+          bytes_push_i64 out lsb
+          bytes_push out ") | ("
+          _ul_emit_reg_read out ins.rn 0 0
+          bytes_push out " << "
+          bytes_push_i64 out (32 - lsb)
+          bytes_push out ")) & 4294967295)"
+        end
+      else
+        wbits = if sf != 0 then 64 else 32 end
+        bytes_push out "(((ushr "
+        _ul_emit_reg_read out ins.rm 0 sf
+        bytes_push out " "
+        bytes_push_i64 out lsb
+        bytes_push out ") | ("
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " << "
+        bytes_push_i64 out (wbits - lsb)
+        bytes_push out "))"
+        if sf == 0; bytes_push out " & 4294967295"; end
+        bytes_push out ")"
+      end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Lslv || op == Arm64Op.Lsrv || op == Arm64Op.Asrv || op == Arm64Op.Rorv
+    if ins.rd != 31
+      sh_mask = if sf != 0 then 63 else 31 end
+      _ul_emit_indent out ind
+      bytes_push out "__sh = "
+      _ul_emit_reg_read out ins.rm 0 1
+      bytes_push out " & "
+      bytes_push_i64 out sh_mask
+      bytes_push out "; "
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      if op == Arm64Op.Lslv
+        bytes_push out "("
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " << __sh)"
+        if sf == 0; bytes_push out " & 4294967295"; end
+      elif op == Arm64Op.Lsrv
+        bytes_push out "ushr "
+        _ul_emit_reg_read out ins.rn 0 sf
+        bytes_push out " __sh"
+      elif op == Arm64Op.Asrv
+        if sf != 0
+          _ul_emit_reg_read out ins.rn 0 1
+          bytes_push out " >> __sh"
+        else
+          bytes_push out "((("
+          _ul_emit_reg_read out ins.rn 0 0
+          bytes_push out " << 32) >> (32 + __sh)) & 4294967295)"
+        end
+      else
+        if sf != 0
+          bytes_push out "rotr "
+          _ul_emit_reg_read out ins.rn 0 1
+          bytes_push out " __sh"
+        else
+          bytes_push out "__ul_ror32 "
+          _ul_emit_reg_read out ins.rn 0 0
+          bytes_push out " __sh"
+        end
+      end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Udiv || op == Arm64Op.Sdiv
+    if ins.rd != 31
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      if op == Arm64Op.Udiv
+        if sf != 0; bytes_push out "__ul_udiv64 "; else; bytes_push out "__ul_udiv32 "; end
+      else
+        if sf != 0; bytes_push out "__ul_sdiv64 "; else; bytes_push out "__ul_sdiv32 "; end
+      end
+      _ul_emit_reg_read out ins.rn 0 sf
+      bytes_push_u8 out ' '
+      _ul_emit_reg_read out ins.rm 0 sf
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Madd || op == Arm64Op.Msub
+    if ins.rd != 31
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = ("
+      _ul_emit_reg_read out ins.ra 0 sf
+      if op == Arm64Op.Msub; bytes_push out " - ("; else; bytes_push out " + ("; end
+      _ul_emit_reg_read out ins.rn 0 sf
+      bytes_push out " * "
+      _ul_emit_reg_read out ins.rm 0 sf
+      bytes_push out "))"
+      if sf == 0; bytes_push out " & 4294967295"; end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Smaddl || op == Arm64Op.Smsubl || op == Arm64Op.Umaddl || op == Arm64Op.Umsubl
+    if ins.rd != 31
+      is_sub = op == Arm64Op.Smsubl || op == Arm64Op.Umsubl
+      is_sgn = op == Arm64Op.Smaddl || op == Arm64Op.Smsubl
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      _ul_emit_reg_read out ins.ra 0 1
+      if is_sub; bytes_push out " - ("; else; bytes_push out " + ("; end
+      if is_sgn
+        bytes_push out "(("
+        _ul_emit_reg_read out ins.rn 0 0
+        bytes_push out " << 32) >> 32) * (("
+        _ul_emit_reg_read out ins.rm 0 0
+        bytes_push out " << 32) >> 32)"
+      else
+        _ul_emit_reg_read out ins.rn 0 0
+        bytes_push out " * "
+        _ul_emit_reg_read out ins.rm 0 0
+      end
+      bytes_push out ")\n"
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Smulh || op == Arm64Op.Umulh
+    if ins.rd != 31
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      if op == Arm64Op.Smulh; bytes_push out " = __ul_smulh "; else; bytes_push out " = __ul_umulh "; end
+      _ul_emit_reg_read out ins.rn 0 1
+      bytes_push_u8 out ' '
+      _ul_emit_reg_read out ins.rm 0 1
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Rev || op == Arm64Op.Rev32 || op == Arm64Op.Rev16 || op == Arm64Op.Rbit || op == Arm64Op.Clz || op == Arm64Op.Cls
+    if ins.rd != 31
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      if op == Arm64Op.Rev
+        if sf != 0
+          bytes_push out "bswap "
+          _ul_emit_reg_read out ins.rn 0 1
+        else
+          bytes_push out "(ushr (bswap "
+          _ul_emit_reg_read out ins.rn 0 0
+          bytes_push out ") 32)"
+        end
+      elif op == Arm64Op.Rev32
+        bytes_push out "__ul_rev32 "
+        _ul_emit_reg_read out ins.rn 0 1
+      elif op == Arm64Op.Rev16
+        if sf != 0; bytes_push out "__ul_rev16_64 "; else; bytes_push out "__ul_rev16_32 "; end
+        _ul_emit_reg_read out ins.rn 0 sf
+      elif op == Arm64Op.Rbit
+        if sf != 0; bytes_push out "__ul_rbit64 "; else; bytes_push out "__ul_rbit32 "; end
+        _ul_emit_reg_read out ins.rn 0 sf
+      elif op == Arm64Op.Clz
+        if sf != 0; bytes_push out "__ul_clz64 "; else; bytes_push out "__ul_clz32 "; end
+        _ul_emit_reg_read out ins.rn 0 sf
+      else
+        if sf != 0; bytes_push out "__ul_cls64 "; else; bytes_push out "__ul_cls32 "; end
+        _ul_emit_reg_read out ins.rn 0 sf
+      end
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  # ---- Loads & Stores ----
+  if op == Arm64Op.LdrLit
+    if ins.rd != 31
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = "
+      _ul_emit_ld_call out ins.mem_size ins.mem_signed sf
+      bytes_push out " st "
+      _ul_emit_i64 out ins.imm
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.LdrImm || op == Arm64Op.StrImm
+    is_ld = op == Arm64Op.LdrImm
+    mode = ins.mem_mode
+    _ul_emit_indent out ind
+    if mode == 2
+      # Pre-index: rn += imm; access [rn]
+      _ul_emit_reg_lhs out ins.rn 1
+      bytes_push out " = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push out " + "
+      _ul_emit_i64 out ins.imm
+      bytes_push out "; __ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push_u8 out 10
+    elif mode == 1
+      # Post-index: ea = rn; access [ea]; rn += imm (after access)
+      bytes_push out "__ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push_u8 out 10
+    else
+      bytes_push out "__ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      if ins.imm != 0
+        bytes_push out " + "
+        _ul_emit_i64 out ins.imm
+      end
+      bytes_push_u8 out 10
+    end
+
+    if is_ld
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = "
+        _ul_emit_ld_call out ins.mem_size ins.mem_signed sf
+        bytes_push out " st __ea\n"
+      end
+    else
+      _ul_emit_indent out ind
+      _ul_emit_st_call out ins.mem_size
+      bytes_push out " st __ea "
+      _ul_emit_reg_read out ins.rd 0 1
+      bytes_push_u8 out 10
+    end
+
+    if mode == 1
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rn 1
+      bytes_push out " = __ea + "
+      _ul_emit_i64 out ins.imm
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.LdrReg || op == Arm64Op.StrReg
+    is_ld = op == Arm64Op.LdrReg
+    _ul_emit_indent out ind
+    bytes_push out "__ea = "
+    _ul_emit_reg_read out ins.rn 1 1
+    bytes_push out " + "
+    _ul_emit_ext_reg out ins.rm ins.shift_type ins.shift_amt
+    bytes_push_u8 out 10
+    if is_ld
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = "
+        _ul_emit_ld_call out ins.mem_size ins.mem_signed sf
+        bytes_push out " st __ea\n"
+      end
+    else
+      _ul_emit_indent out ind
+      _ul_emit_st_call out ins.mem_size
+      bytes_push out " st __ea "
+      _ul_emit_reg_read out ins.rd 0 1
+      bytes_push_u8 out 10
+    end
+    return 0
+  end
+
+  if op == Arm64Op.Ldp || op == Arm64Op.Stp
+    is_ld = op == Arm64Op.Ldp
+    mode = ins.mem_mode
+    scale = ins.mem_size
+    _ul_emit_indent out ind
+    if mode == 2
+      _ul_emit_reg_lhs out ins.rn 1
+      bytes_push out " = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push out " + "
+      _ul_emit_i64 out ins.imm
+      bytes_push out "; __ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push_u8 out 10
+    elif mode == 1
+      bytes_push out "__ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      bytes_push_u8 out 10
+    else
+      bytes_push out "__ea = "
+      _ul_emit_reg_read out ins.rn 1 1
+      if ins.imm != 0
+        bytes_push out " + "
+        _ul_emit_i64 out ins.imm
+      end
+      bytes_push_u8 out 10
+    end
+
+    if is_ld
+      # Load both into temps first in case rt == rn or rt2 == rn
+      _ul_emit_indent out ind
+      bytes_push out "__v1 = "
+      _ul_emit_ld_call out scale ins.mem_signed sf
+      bytes_push out " st __ea; __v2 = "
+      _ul_emit_ld_call out scale ins.mem_signed sf
+      bytes_push out " st (__ea + "
+      bytes_push_i64 out scale
+      bytes_push out ")\n"
+      if mode == 1
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rn 1
+        bytes_push out " = __ea + "
+        _ul_emit_i64 out ins.imm
+        bytes_push_u8 out 10
+      end
+      if ins.rd != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rd 0
+        bytes_push out " = __v1\n"
+      end
+      if ins.ra != 31
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.ra 0
+        bytes_push out " = __v2\n"
+      end
+    else
+      _ul_emit_indent out ind
+      _ul_emit_st_call out scale
+      bytes_push out " st __ea "
+      _ul_emit_reg_read out ins.rd 0 1
+      bytes_push out "; "
+      _ul_emit_st_call out scale
+      bytes_push out " st (__ea + "
+      bytes_push_i64 out scale
+      bytes_push out ") "
+      _ul_emit_reg_read out ins.ra 0 1
+      bytes_push_u8 out 10
+      if mode == 1
+        _ul_emit_indent out ind
+        _ul_emit_reg_lhs out ins.rn 1
+        bytes_push out " = __ea + "
+        _ul_emit_i64 out ins.imm
+        bytes_push_u8 out 10
+      end
+    end
+    return 0
+  end
+
+  # ---- Conditional Select & Conditional Compare ----
+  if op == Arm64Op.Csel || op == Arm64Op.Csinc || op == Arm64Op.Csinv || op == Arm64Op.Csneg
+    if ins.rd != 31
+      _ul_emit_indent out ind
+      _ul_emit_reg_lhs out ins.rd 0
+      bytes_push out " = if "
+      _ul_emit_cond out ins.cond
+      bytes_push out " then "
+      _ul_emit_reg_read out ins.rn 0 sf
+      bytes_push out " else ("
+      if op == Arm64Op.Csel
+        _ul_emit_reg_read out ins.rm 0 sf
+      elif op == Arm64Op.Csinc
+        bytes_push out "("
+        _ul_emit_reg_read out ins.rm 0 sf
+        bytes_push out " + 1)"
+        if sf == 0; bytes_push out " & 4294967295"; end
+      elif op == Arm64Op.Csinv
+        bytes_push out "("
+        _ul_emit_reg_read out ins.rm 0 sf
+        bytes_push out " ^ (-1))"
+        if sf == 0; bytes_push out " & 4294967295"; end
+      else
+        bytes_push out "(0 - "
+        _ul_emit_reg_read out ins.rm 0 sf
+        bytes_push out ")"
+        if sf == 0; bytes_push out " & 4294967295"; end
+      end
+      bytes_push out ") end\n"
+    end
+    return 0
+  end
+
+  if op == Arm64Op.CcmpReg || op == Arm64Op.CcmpImm || op == Arm64Op.CcmnReg || op == Arm64Op.CcmnImm
+    is_sub = op == Arm64Op.CcmpReg || op == Arm64Op.CcmpImm
+    is_imm = op == Arm64Op.CcmpImm || op == Arm64Op.CcmnImm
+    nzcv = ins.imm2
+    _ul_emit_indent out ind
+    bytes_push out "if "
+    _ul_emit_cond out ins.cond
+    bytes_push_u8 out 10
+    _ul_emit_indent out (ind + 2)
+    bytes_push out "__a = "
+    _ul_emit_reg_read out ins.rn 0 sf
+    bytes_push out "; __b = "
+    if is_imm; _ul_emit_i64 out ins.imm; else; _ul_emit_reg_read out ins.rm 0 sf; end
+    bytes_push out "; __res = __a "
+    if is_sub; bytes_push out "-"; else; bytes_push out "+"; end
+    bytes_push out " __b\n"
+    if is_sub; _ul_emit_sub_flags out sf (ind + 2); else; _ul_emit_add_flags out sf (ind + 2); end
+    _ul_emit_indent out ind
+    bytes_push out "else\n"
+    _ul_emit_indent out (ind + 2)
+    bytes_push out "nf = "
+    bytes_push_i64 out ((nzcv >> 3) & 1)
+    bytes_push out "; zf = "
+    bytes_push_i64 out ((nzcv >> 2) & 1)
+    bytes_push out "; cf = "
+    bytes_push_i64 out ((nzcv >> 1) & 1)
+    bytes_push out "; vf = "
+    bytes_push_i64 out (nzcv & 1)
+    bytes_push_u8 out 10
+    _ul_emit_indent out ind
+    bytes_push out "end\n"
+    return 0
+  end
+
+  # ---- Syscall (macOS ARM64 svc #0x80) ----
+  if op == Arm64Op.Svc
+    _ul_emit_indent out ind
+    bytes_push out "st.x0 = r0; st.x1 = r1; st.x2 = r2; st.x3 = r3; st.x4 = r4; st.x5 = r5; st.x16 = r16\n"
+    _ul_emit_indent out ind
+    bytes_push out "__ul_svc st\n"
+    _ul_emit_indent out ind
+    bytes_push out "r0 = st.x0; cf = st.cf\n"
+    _ul_emit_indent out ind
+    bytes_push out "if st.exited != 0; return 0; end\n"
+    return 0
+  end
+
+  # ---- Calls & Control Flow ----
+  if op == Arm64Op.Bl
+    tgt = ins.imm
+    if (_ul_is_blood_trap_sym m tgt) != 0
+      _ul_emit_indent out ind
+      bytes_push out "io_write 2 \"ultralift: runtime trap "
+      sn = ul_macho_symbol_name_at m tgt
+      if sn != 0; bytes_push out sn; end
+      bytes_push out "\\n\"; exit 134\n"
+      return 0
+    end
+    _ul_emit_sync_to_state out fn_u ind
+    _ul_emit_indent out ind
+    _ul_emit_fn_name out tgt
+    bytes_push out " st\n"
+    _ul_emit_indent out ind
+    bytes_push out "if st.exited != 0; return 0; end\n"
+    _ul_emit_sync_from_state out fn_u ind
+    return 0
+  end
+
+  if op == Arm64Op.Ret
+    _ul_emit_sync_to_state out fn_u ind
+    _ul_emit_indent out ind
+    bytes_push out "return 0\n"
+    return 0
+  end
+
+  if op == Arm64Op.B
+    tgt = ins.imm
+    if (_ul_is_tail_call m fn_u tgt) != 0
+      if (_ul_is_blood_trap_sym m tgt) != 0
+        _ul_emit_indent out ind
+        bytes_push out "io_write 2 \"ultralift: runtime trap\\n\"; exit 134\n"
+        return 0
+      end
+      _ul_emit_sync_to_state out fn_u ind
+      _ul_emit_indent out ind
+      _ul_emit_fn_name out tgt
+      bytes_push out " st\n"
+      _ul_emit_indent out ind
+      bytes_push out "return 0\n"
+      return 0
+    end
+    ul_hex_key tgt key
+    bid = map_get_i64 fn_u.block_map key (-1)
+    _ul_emit_indent out ind
+    bytes_push out "__pc = "
+    bytes_push_i64 out bid
+    bytes_push_u8 out 10
+    return 0
+  end
+
+  if op == Arm64Op.BCond || op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz
+    ul_hex_key ins.imm key
+    t_bid = map_get_i64 fn_u.block_map key (-1)
+    ul_hex_key (ins.pc + 4) key
+    f_bid = map_get_i64 fn_u.block_map key (-1)
+    _ul_emit_indent out ind
+    bytes_push out "__pc = if "
+    if op == Arm64Op.BCond
+      _ul_emit_cond out ins.cond
+    elif op == Arm64Op.Cbz
+      bytes_push out "("
+      _ul_emit_reg_read out ins.rd 0 sf
+      bytes_push out " == 0)"
+    elif op == Arm64Op.Cbnz
+      bytes_push out "("
+      _ul_emit_reg_read out ins.rd 0 sf
+      bytes_push out " != 0)"
+    elif op == Arm64Op.Tbz
+      bytes_push out "(((ushr "
+      _ul_emit_reg_read out ins.rd 0 1
+      bytes_push out " "
+      bytes_push_i64 out ins.imm2
+      bytes_push out ") & 1) == 0)"
+    else
+      bytes_push out "(((ushr "
+      _ul_emit_reg_read out ins.rd 0 1
+      bytes_push out " "
+      bytes_push_i64 out ins.imm2
+      bytes_push out ") & 1) != 0)"
+    end
+    bytes_push out " then "
+    bytes_push_i64 out t_bid
+    bytes_push out " else "
+    bytes_push_i64 out f_bid
+    bytes_push out " end\n"
+    return 0
+  end
+
+  return 0
+end
+
+io _ul_emit_block_body (l:UlLifter, fn_u:UlFnUnit, bi, out:bytes, ind, has_dispatch)
+  key = bytes_new 16
+  bpc = vec_get fn_u.blocks bi
+  cur = bpc
+  while 1 == 1
+    ul_hex_key cur key
+    ins:Arm64Insn = map_get_i64 fn_u.insns_map key 0
+    if ins == 0; break; end
+    _ul_emit_insn l fn_u ins out ind has_dispatch
+    op = ins.op
+    if op == Arm64Op.B || op == Arm64Op.BCond || op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz || op == Arm64Op.Ret || op == Arm64Op.Brk || op == Arm64Op.Udf
+      break
+    end
+    nxt = cur + 4
+    ul_hex_key nxt key
+    if (map_has fn_u.block_map key) != 0
+      # Fallthrough into next basic block leader
+      if has_dispatch != 0
+        nbid = map_get_i64 fn_u.block_map key (-1)
+        _ul_emit_indent out ind
+        bytes_push out "__pc = "
+        bytes_push_i64 out nbid
+        bytes_push_u8 out 10
+      end
+      break
+    end
+    cur = nxt
+  end
+  return 0
+end
+
+# Balanced binary-tree block dispatcher for O(log B) dispatch on large functions
+io _ul_emit_dispatch_range (l:UlLifter, fn_u:UlFnUnit, lo, hi, out:bytes, ind)
+  cnt = hi - lo
+  if cnt <= 8
+    for bi in lo..hi
+      _ul_emit_indent out ind
+      if bi == lo; bytes_push out "if __pc == "; else; bytes_push out "elif __pc == "; end
+      bytes_push_i64 out bi
+      bytes_push_u8 out 10
+      _ul_emit_block_body l fn_u bi out (ind + 2) 1
+    end
+    _ul_emit_indent out ind
+    bytes_push out "end\n"
+    return 0
+  end
+  mid = lo + (cnt >> 1)
+  _ul_emit_indent out ind
+  bytes_push out "if __pc < "
+  bytes_push_i64 out mid
+  bytes_push_u8 out 10
+  _ul_emit_dispatch_range l fn_u lo mid out (ind + 2)
+  _ul_emit_indent out ind
+  bytes_push out "else\n"
+  _ul_emit_dispatch_range l fn_u mid hi out (ind + 2)
+  _ul_emit_indent out ind
+  bytes_push out "end\n"
+  return 0
+end
+
+io _ul_emit_fn (l:UlLifter, fn_u:UlFnUnit, out:bytes)
+  m:UlMachO = l.m
+  sn = ul_macho_symbol_name_at m fn_u.entry
+  bytes_push out "# Lifted function at "
+  ul_push_hex out fn_u.entry
+  if sn != 0
+    bytes_push out " ("
+    bytes_push out sn
+    bytes_push out ")"
+  end
+  bytes_push out " [blocks="
+  bytes_push_i64 out (vec_len fn_u.blocks)
+  bytes_push out ", insns="
+  bytes_push_i64 out (vec_len fn_u.insns_pc)
+  bytes_push out "]\n"
+
+  bytes_push out "io "
+  _ul_emit_fn_name out fn_u.entry
+  bytes_push out " (st:UlState)\n"
+
+  # Initialize local register copies from shared architectural state
+  _ul_emit_sync_from_state out fn_u 2
+
+  nb = vec_len fn_u.blocks
+  key = bytes_new 16
+  ul_hex_key fn_u.entry key
+  entry_bid = map_get_i64 fn_u.block_map key 0
+
+  if nb == 1 && fn_u.has_loop == 0
+    _ul_emit_block_body l fn_u 0 out 2 0
+  else
+    bytes_push out "  __pc = "
+    bytes_push_i64 out entry_bid
+    bytes_push out "\n  while __pc >= 0\n"
+    _ul_emit_dispatch_range l fn_u 0 nb out 4
+    bytes_push out "  end\n"
+  end
+  bytes_push out "  return 0\nend\n\n"
+  return 0
+end
+
+io _ul_emit_runtime_prelude (out:bytes)
+  bytes_push out "# Reconstructed by UltraLang RFD0016 (`ultra reconstruct` / `ultralift`)\n"
+  bytes_push out "# 100% pure UltraLang — cross-compilable to all 10 native & WASI targets.\n\n"
+
+  bytes_push out "struct UlState\n"
+  for r in 0..31
+    bytes_push out "  x"
+    bytes_push_i64 out r
+    bytes_push out ": i64\n"
+  end
+  bytes_push out "  sp: i64\n  nf: i64\n  zf: i64\n  cf: i64\n  vf: i64\n"
+  bytes_push out "  mem_buf: i64\n  mem: i64\n"
+  bytes_push out "  img_base: i64\n  img_end: i64\n  img_off: i64\n"
+  bytes_push out "  stack_base: i64\n  stack_end: i64\n  stack_off: i64\n"
+  bytes_push out "  heap_base: i64\n  heap_top: i64\n  heap_end: i64\n  heap_off: i64\n"
+  bytes_push out "  mmap_va: i64\n  mmap_end: i64\n  mmap_ptr: i64\n  mmap_bufs: i64\n"
+  bytes_push out "  vfd_buf: i64\n  vfd_pos: i64\n  vfd_open: i64\n"
+  bytes_push out "  exited: i64\n  exit_code: i64\n"
+  bytes_push out "end\n\n"
+
+  # Virtual-to-host pointer translation
+  bytes_push out "io __ul_v2p (st:UlState, va)\n"
+  bytes_push out "  if va >= st.stack_base && va < st.stack_end\n"
+  bytes_push out "    return st.mem + st.stack_off + (va - st.stack_base)\n"
+  bytes_push out "  end\n"
+  bytes_push out "  if va >= st.img_base && va < st.img_end\n"
+  bytes_push out "    return st.mem + st.img_off + (va - st.img_base)\n"
+  bytes_push out "  end\n"
+  bytes_push out "  if va >= st.heap_base && va < st.heap_top\n"
+  bytes_push out "    return st.mem + st.heap_off + (va - st.heap_base)\n"
+  bytes_push out "  end\n"
+  bytes_push out "  mvas:vec = st.mmap_va\n"
+  bytes_push out "  mends:vec = st.mmap_end\n"
+  bytes_push out "  mptrs:vec = st.mmap_ptr\n"
+  bytes_push out "  for mi in 0..(vec_len mvas)\n"
+  bytes_push out "    mva = vec_get mvas mi\n"
+  bytes_push out "    if va >= mva && va < (vec_get mends mi)\n"
+  bytes_push out "      return (vec_get mptrs mi) + (va - mva)\n"
+  bytes_push out "    end\n"
+  bytes_push out "  end\n"
+  bytes_push out "  io_write 2 \"ultralift: invalid virtual memory access\\n\"\n"
+  bytes_push out "  exit 139\n"
+  bytes_push out "end\n\n"
+
+  # Load/store helpers
+  bytes_push out "io __ul_ld8 (st:UlState, va)\n  return ptr_read_u8 (__ul_v2p st va) 0\nend\n"
+  bytes_push out "io __ul_ld16 (st:UlState, va)\n  return ptr_read_u16 (__ul_v2p st va) 0\nend\n"
+  bytes_push out "io __ul_ld32 (st:UlState, va)\n  return ptr_read_u32 (__ul_v2p st va) 0\nend\n"
+  bytes_push out "io __ul_ld64 (st:UlState, va)\n  return ptr_read_i64 (__ul_v2p st va) 0\nend\n"
+  bytes_push out "io __ul_lds8 (st:UlState, va)\n  v = ptr_read_u8 (__ul_v2p st va) 0\n  return (v << 56) >> 56\nend\n"
+  bytes_push out "io __ul_lds8w (st:UlState, va)\n  v = ptr_read_u8 (__ul_v2p st va) 0\n  return ((v << 56) >> 56) & 4294967295\nend\n"
+  bytes_push out "io __ul_lds16 (st:UlState, va)\n  v = ptr_read_u16 (__ul_v2p st va) 0\n  return (v << 48) >> 48\nend\n"
+  bytes_push out "io __ul_lds16w (st:UlState, va)\n  v = ptr_read_u16 (__ul_v2p st va) 0\n  return ((v << 48) >> 48) & 4294967295\nend\n"
+  bytes_push out "io __ul_lds32 (st:UlState, va)\n  return ptr_read_i32 (__ul_v2p st va) 0\nend\n"
+  bytes_push out "io __ul_st8 (st:UlState, va, v)\n  ptr_write_u8 (__ul_v2p st va) 0 v\n  return 0\nend\n"
+  bytes_push out "io __ul_st16 (st:UlState, va, v)\n  ptr_write_u16 (__ul_v2p st va) 0 v\n  return 0\nend\n"
+  bytes_push out "io __ul_st32 (st:UlState, va, v)\n  ptr_write_u32 (__ul_v2p st va) 0 v\n  return 0\nend\n"
+  bytes_push out "io __ul_st64 (st:UlState, va, v)\n  ptr_write_i64 (__ul_v2p st va) 0 v\n  return 0\nend\n\n"
+
+  # Arithmetic / bit-manipulation helpers (100% portable across all 10 backends)
+  bytes_push out "io __ul_udiv64 (a, b)\n"
+  bytes_push out "  if b == 0; return 0; end\n"
+  bytes_push out "  if b < 0; return if (uge a b) != 0 then 1 else 0 end; end\n"
+  bytes_push out "  q = ((ushr a 1) / b) << 1\n"
+  bytes_push out "  r = a - q * b\n"
+  bytes_push out "  if (uge r b) != 0; return q + 1; end\n"
+  bytes_push out "  return q\nend\n\n"
+
+  bytes_push out "io __ul_udiv32 (a, b)\n"
+  bytes_push out "  b32 = b & 4294967295\n"
+  bytes_push out "  if b32 == 0; return 0; end\n"
+  bytes_push out "  return (a & 4294967295) / b32\nend\n\n"
+
+  bytes_push out "io __ul_sdiv64 (a, b)\n"
+  bytes_push out "  if b == 0; return 0; end\n"
+  bytes_push out "  if a == (-9223372036854775807 - 1) && b == (-1); return a; end\n"
+  bytes_push out "  return a / b\nend\n\n"
+
+  bytes_push out "io __ul_sdiv32 (a, b)\n"
+  bytes_push out "  bs = ((b & 4294967295) << 32) >> 32\n"
+  bytes_push out "  if bs == 0; return 0; end\n"
+  bytes_push out "  as = ((a & 4294967295) << 32) >> 32\n"
+  bytes_push out "  return (as / bs) & 4294967295\nend\n\n"
+
+  bytes_push out "io __ul_ror32 (v, sh)\n"
+  bytes_push out "  s = sh & 31\n"
+  bytes_push out "  if s == 0; return v & 4294967295; end\n"
+  bytes_push out "  u = v & 4294967295\n"
+  bytes_push out "  return ((ushr u s) | (u << (32 - s))) & 4294967295\nend\n\n"
+
+  bytes_push out "io __ul_umulh (a, b)\n"
+  bytes_push out "  a0 = a & 4294967295; a1 = ushr a 32\n"
+  bytes_push out "  b0 = b & 4294967295; b1 = ushr b 32\n"
+  bytes_push out "  p0 = a0 * b0; p1 = a0 * b1; p2 = a1 * b0; p3 = a1 * b1\n"
+  bytes_push out "  mid = (ushr p0 32) + (p1 & 4294967295) + (p2 & 4294967295)\n"
+  bytes_push out "  return p3 + (ushr p1 32) + (ushr p2 32) + (ushr mid 32)\nend\n\n"
+
+  bytes_push out "io __ul_smulh (a, b)\n"
+  bytes_push out "  hi = __ul_umulh a b\n"
+  bytes_push out "  if a < 0; hi -= b; end\n"
+  bytes_push out "  if b < 0; hi -= a; end\n"
+  bytes_push out "  return hi\nend\n\n"
+
+  bytes_push out "io __ul_clz64 (v)\n"
+  bytes_push out "  if v == 0; return 64; end\n"
+  bytes_push out "  c = 0; x = v\n"
+  bytes_push out "  while x >= 0; x = x << 1; c += 1; end\n"
+  bytes_push out "  return c\nend\n\n"
+
+  bytes_push out "io __ul_clz32 (v)\n"
+  bytes_push out "  u = v & 4294967295\n"
+  bytes_push out "  if u == 0; return 32; end\n"
+  bytes_push out "  return (__ul_clz64 (u << 32))\nend\n\n"
+
+  bytes_push out "io __ul_cls64 (v)\n"
+  bytes_push out "  x = if v < 0 then (v ^ (-1)) else v end\n"
+  bytes_push out "  if x == 0; return 63; end\n"
+  bytes_push out "  return (__ul_clz64 x) - 1\nend\n\n"
+
+  bytes_push out "io __ul_cls32 (v)\n"
+  bytes_push out "  s = ((v & 4294967295) << 32) >> 32\n"
+  bytes_push out "  x = if s < 0 then (s ^ (-1)) else s end\n"
+  bytes_push out "  u = x & 4294967295\n"
+  bytes_push out "  if u == 0; return 31; end\n"
+  bytes_push out "  return (__ul_clz32 u) - 1\nend\n\n"
+
+  bytes_push out "io __ul_rev32 (v)\n"
+  bytes_push out "  lo = ushr (bswap (v & 4294967295)) 32\n"
+  bytes_push out "  hi = ushr (bswap (ushr v 32)) 32\n"
+  bytes_push out "  return lo | (hi << 32)\nend\n\n"
+
+  bytes_push out "io __ul_rev16_64 (v)\n"
+  bytes_push out "  r = 0\n"
+  bytes_push out "  for i in 0..4\n"
+  bytes_push out "    sh = i * 16\n"
+  bytes_push out "    h = (ushr v sh) & 65535\n"
+  bytes_push out "    sw = ((h & 255) << 8) | (ushr h 8)\n"
+  bytes_push out "    r = r | (sw << sh)\n"
+  bytes_push out "  end\n"
+  bytes_push out "  return r\nend\n\n"
+
+  bytes_push out "io __ul_rev16_32 (v)\n"
+  bytes_push out "  return (__ul_rev16_64 (v & 4294967295)) & 4294967295\nend\n\n"
+
+  bytes_push out "io __ul_rbit64 (v)\n"
+  bytes_push out "  r = 0; x = v\n"
+  bytes_push out "  for i in 0..64\n"
+  bytes_push out "    r = (r << 1) | (x & 1)\n"
+  bytes_push out "    x = ushr x 1\n"
+  bytes_push out "  end\n"
+  bytes_push out "  return r\nend\n\n"
+
+  bytes_push out "io __ul_rbit32 (v)\n"
+  bytes_push out "  return ushr (__ul_rbit64 (v & 4294967295)) 32\nend\n\n"
+
+  # Hex image initializer
+  bytes_push out "io __ul_hex_nib (c)\n"
+  bytes_push out "  if c >= '0' && c <= '9'; return c - '0'; end\n"
+  bytes_push out "  return c - 'a' + 10\nend\n\n"
+
+  bytes_push out "io __ul_load_hex (mem, off, hp, hl)\n"
+  bytes_push out "  i = 0; dst = off\n"
+  bytes_push out "  while i + 1 < hl\n"
+  bytes_push out "    b = ((__ul_hex_nib (ptr_read_u8 hp i)) << 4) | (__ul_hex_nib (ptr_read_u8 hp (i + 1)))\n"
+  bytes_push out "    ptr_write_u8 mem dst b\n"
+  bytes_push out "    i += 2; dst += 1\n"
+  bytes_push out "  end\n"
+  bytes_push out "  return 0\nend\n\n"
+
+  # macOS ARM64 svc #0x80 syscall handler (exit, read, write, open, close, mmap)
+  bytes_push out "io __ul_svc (st:UlState)\n"
+  bytes_push out "  sysno = st.x16 & 16777215\n"
+  bytes_push out "  if sysno == 1\n"
+  bytes_push out "    st.exited = 1; st.exit_code = st.x0 & 255; st.cf = 0; return 0\n"
+  bytes_push out "  elif sysno == 4\n"
+  bytes_push out "    if st.x2 <= 0; st.x0 = 0; st.cf = 0; return 0; end\n"
+  bytes_push out "    wp = __ul_v2p st st.x1\n"
+  bytes_push out "    rc = io_write st.x0 wp st.x2\n"
+  bytes_push out "    if rc < 0; st.x0 = (0 - rc); st.cf = 1; else; st.x0 = rc; st.cf = 0; end\n"
+  bytes_push out "    return 0\n"
+  bytes_push out "  elif sysno == 3\n"
+  bytes_push out "    if st.x2 <= 0; st.x0 = 0; st.cf = 0; return 0; end\n"
+  bytes_push out "    rp = __ul_v2p st st.x1\n"
+  bytes_push out "    if st.x0 == 3 && st.vfd_open != 0\n"
+  bytes_push out "      vb:bytes = st.vfd_buf\n"
+  bytes_push out "      rem = (bytes_len vb) - st.vfd_pos\n"
+  bytes_push out "      take = if rem < st.x2 then rem else st.x2 end\n"
+  bytes_push out "      if take > 0; mem_copy rp ((bytes_ptr vb) + st.vfd_pos) take; st.vfd_pos += take; end\n"
+  bytes_push out "      st.x0 = take; st.cf = 0; return 0\n"
+  bytes_push out "    end\n"
+  bytes_push out "    rc = io_read st.x0 rp st.x2\n"
+  bytes_push out "    if rc < 0; st.x0 = (0 - rc); st.cf = 1; else; st.x0 = rc; st.cf = 0; end\n"
+  bytes_push out "    return 0\n"
+  bytes_push out "  elif sysno == 5\n"
+  bytes_push out "    pp = __ul_v2p st st.x0\n"
+  bytes_push out "    pl = 0\n"
+  bytes_push out "    while (ptr_read_u8 pp pl) != 0; pl += 1; end\n"
+  bytes_push out "    fb = file_read pp pl\n"
+  bytes_push out "    if fb == 0; st.x0 = 2; st.cf = 1; return 0; end\n"
+  bytes_push out "    st.vfd_buf = fb; st.vfd_pos = 0; st.vfd_open = 1\n"
+  bytes_push out "    st.x0 = 3; st.cf = 0; return 0\n"
+  bytes_push out "  elif sysno == 6\n"
+  bytes_push out "    if st.x0 == 3 && st.vfd_open != 0\n"
+  bytes_push out "      st.vfd_open = 0; st.x0 = 0; st.cf = 0; return 0\n"
+  bytes_push out "    end\n"
+  bytes_push out "    rc = io_close st.x0\n"
+  bytes_push out "    if rc < 0; st.x0 = (0 - rc); st.cf = 1; else; st.x0 = 0; st.cf = 0; end\n"
+  bytes_push out "    return 0\n"
+  bytes_push out "  elif sysno == 197\n"
+  bytes_push out "    sz = (st.x1 + 4095) & (-4096)\n"
+  bytes_push out "    if sz <= 0\n"
+  bytes_push out "      st.x0 = 12; st.cf = 1; return 0\n"
+  bytes_push out "    end\n"
+  bytes_push out "    if st.heap_top + sz <= st.heap_end\n"
+  bytes_push out "      va = st.heap_top\n"
+  bytes_push out "      st.heap_top += sz\n"
+  bytes_push out "      st.x0 = va; st.cf = 0; return 0\n"
+  bytes_push out "    end\n"
+  bytes_push out "    alloc_sz = if sz > 4194304 then 4194304 else sz end\n"
+  bytes_push out "    mb = bytes_new (alloc_sz + 16)\n"
+  bytes_push out "    mem_set (bytes_ptr mb) 0 alloc_sz\n"
+  bytes_push out "    va = st.heap_end + ((vec_len st.mmap_va) + 1) * 134217728\n"
+  bytes_push out "    vec_push st.mmap_va va\n"
+  bytes_push out "    vec_push st.mmap_end (va + alloc_sz)\n"
+  bytes_push out "    vec_push st.mmap_ptr (bytes_ptr mb)\n"
+  bytes_push out "    vec_push st.mmap_bufs mb\n"
+  bytes_push out "    st.x0 = va; st.cf = 0; return 0\n"
+  bytes_push out "  end\n"
+  bytes_push out "  io_write 2 \"ultralift: unsupported macOS syscall\\n\"\n"
+  bytes_push out "  exit 138\n"
+  bytes_push out "end\n\n"
+  return 0
+end
+
+io _ul_emit_hex_chunks (out:bytes, raw_p, file_off, dst_off, len)
+  hex = "0123456789abcdef"
+  i = 0
+  while i < len
+    # Skip zero runs >= 16 bytes
+    if (ptr_read_u8 raw_p (file_off + i)) == 0
+      z = i
+      while z < len && (ptr_read_u8 raw_p (file_off + z)) == 0
+        z += 1
+      end
+      if z - i >= 16 || z == len
+        i = z
+        continue
+      end
+    end
+    # Emit non-zero chunk up to 64 bytes
+    cstart = i
+    cend = i
+    while cend < len && cend - cstart < 64
+      if (ptr_read_u8 raw_p (file_off + cend)) == 0
+        z = cend
+        while z < len && z - cend < 16 && (ptr_read_u8 raw_p (file_off + z)) == 0
+          z += 1
+        end
+        if z - cend >= 16 || z == len
+          break
+        end
+      end
+      cend += 1
+    end
+    clen = cend - cstart
+    bytes_push out "  __ul_load_hex st.mem "
+    bytes_push_i64 out (dst_off + cstart)
+    bytes_push out " \""
+    for k in cstart..cend
+      b = ptr_read_u8 raw_p (file_off + k)
+      bytes_push_u8 out (ptr_read_u8 hex ((b >> 4) & 15))
+      bytes_push_u8 out (ptr_read_u8 hex (b & 15))
+    end
+    bytes_push out "\" "
+    bytes_push_i64 out (clen * 2)
+    bytes_push_u8 out 10
+    i = cend
+  end
+  return 0
+end
+
+io _ul_emit_state_init (l:UlLifter, out:bytes, is_fn_mode)
+  m:UlMachO = l.m
+  # Determine mapped image virtual window [img_lo, img_hi)
+  img_lo = 0
+  img_hi = 0
+  has_img = 0
+
+  # Compute full loaded non-PAGEZERO/non-LINKEDIT bounds
+  full_lo = 0
+  full_hi = 0
+  has_full = 0
+  for i in 0..(vec_len m.segments)
+    seg:UlSegment = vec_get m.segments i
+    if (str_eq seg.name "__PAGEZERO") != 0 || (str_eq seg.name "__LINKEDIT") != 0
+      continue
+    end
+    if seg.vmsize <= 0; continue; end
+    if has_full == 0
+      full_lo = seg.vmaddr
+      full_hi = seg.vmaddr + seg.vmsize
+      has_full = 1
+    else
+      if seg.vmaddr < full_lo; full_lo = seg.vmaddr; end
+      if seg.vmaddr + seg.vmsize > full_hi; full_hi = seg.vmaddr + seg.vmsize; end
+    end
+  end
+
+  if is_fn_mode != 0 && has_full != 0 && (full_hi - full_lo) > 262144
+    # In --fn mode on large binaries (e.g. 4.5MB Blood binaries), map only referenced pages
+    if l.has_ref_va != 0 && (l.ref_max_va - l.ref_min_va) <= 262144
+      img_lo = l.ref_min_va
+      img_hi = l.ref_max_va
+      has_img = 1
+    end
+  elif has_full != 0
+    img_lo = full_lo
+    img_hi = full_hi
+    has_img = 1
+  end
+
+  img_size = if has_img != 0 then (img_hi - img_lo) else 0 end
+  stack_size = 262144
+  heap_size = if is_fn_mode != 0 then 65536 else 1048576 end
+  total_mem = img_size + stack_size + heap_size
+  # Place virtual stack and heap well above typical Mach-O image addresses
+  stack_base = if has_img != 0 && img_hi > 0x200000000 then ((img_hi + 0x1000000) & (-4096)) else 0x200000000 end
+  heap_base = stack_base + 0x10000000
+
+  bytes_push out "io __ul_state_new ()\n"
+  bytes_push out "  st = alloc UlState\n"
+  bytes_push out "  buf = bytes_new "
+  bytes_push_i64 out (total_mem + 16)
+  bytes_push out "\n  mem_set (bytes_ptr buf) 0 "
+  bytes_push_i64 out total_mem
+  bytes_push out "\n  st.mem_buf = buf\n  st.mem = bytes_ptr buf\n"
+  bytes_push out "  st.img_base = "
+  _ul_emit_i64 out img_lo
+  bytes_push out "\n  st.img_end = "
+  _ul_emit_i64 out img_hi
+  bytes_push out "\n  st.img_off = 0\n"
+  bytes_push out "  st.stack_base = "
+  _ul_emit_i64 out stack_base
+  bytes_push out "\n  st.stack_end = "
+  _ul_emit_i64 out (stack_base + stack_size)
+  bytes_push out "\n  st.stack_off = "
+  bytes_push_i64 out img_size
+  bytes_push out "\n  st.heap_base = "
+  _ul_emit_i64 out heap_base
+  bytes_push out "\n  st.heap_top = "
+  _ul_emit_i64 out heap_base
+  bytes_push out "\n  st.heap_end = "
+  _ul_emit_i64 out (heap_base + heap_size)
+  bytes_push out "\n  st.heap_off = "
+  bytes_push_i64 out (img_size + stack_size)
+  bytes_push out "\n  st.sp = "
+  _ul_emit_i64 out (stack_base + stack_size - 64)
+  bytes_push out "\n  st.mmap_va = vec_new 4; st.mmap_end = vec_new 4; st.mmap_ptr = vec_new 4; st.mmap_bufs = vec_new 4\n"
+  bytes_push out "  st.vfd_open = 0; st.exited = 0; st.exit_code = 0\n"
+
+  # Populate initialized data/rodata slices inside [img_lo, img_hi)
+  if has_img != 0 && img_size > 0
+    raw_p = bytes_ptr m.raw
+    for i in 0..(vec_len m.sections)
+      sc:UlSection = vec_get m.sections i
+      stype = sc.flags & 0xff
+      # Skip zerofill sections (already zeroed) and __stubs
+      if stype == 1 || stype == 12 || stype == 18 || (str_eq sc.sectname "__stubs") != 0
+        continue
+      end
+      if sc.size <= 0; continue; end
+      # Intersect [sc.addr, sc.addr + sc.size) with [img_lo, img_hi)
+      lo = if sc.addr > img_lo then sc.addr else img_lo end
+      hi = if sc.addr + sc.size < img_hi then (sc.addr + sc.size) else img_hi end
+      if hi > lo
+        # Skip __text bytes unless literal loads exist or whole-binary small section
+        if (str_eq sc.sectname "__text") != 0 && (hi - lo) > 16384
+          continue
+        end
+        foff = sc.offset + (lo - sc.addr)
+        doff = lo - img_lo
+        _ul_emit_hex_chunks out raw_p foff doff (hi - lo)
+      end
+    end
+  end
+
+  bytes_push out "  return st\nend\n\n"
+  return 0
+end
+
+io ul_lift_macho (m:UlMachO, opt:UlLiftOptions)
+  res = alloc UlLiftResult
+  res.ok = 0
+  res.err = bytes_new 128
+  res.code = bytes_new 4096
+  res.fn_count = 0
+  res.insn_count = 0
+  res.block_count = 0
+
+  if m == 0 || m.ok == 0
+    bytes_push res.err "invalid Mach-O input"
+    return res
+  end
+
+  is_fn_mode = 0
+  entry_va = -1
+  if opt != 0 && opt.fn_addr >= 0
+    entry_va = opt.fn_addr
+    is_fn_mode = 1
+  elif opt != 0 && opt.fn_name != 0 && (bytes_len opt.fn_name) > 0
+    entry_va = ul_macho_lookup_symbol m (bytes_ptr opt.fn_name) (bytes_len opt.fn_name)
+    if entry_va < 0
+      bytes_push res.err "symbol not found in Mach-O symtab: "
+      bytes_push res.err opt.fn_name
+      return res
+    end
+    is_fn_mode = 1
+  else
+    if m.has_entry == 0
+      bytes_push res.err "Mach-O binary has no LC_MAIN or LC_UNIXTHREAD entry point (use --fn <symbol>)"
+      return res
+    end
+    entry_va = m.entry_vmaddr
+  end
+
+  if entry_va < m.text_vmaddr || entry_va >= m.text_vmaddr + m.text_size || ((entry_va - m.text_vmaddr) & 3) != 0
+    bytes_push res.err "target entry address falls outside __TEXT,__text or is unaligned"
+    return res
+  end
+
+  l = alloc UlLifter
+  l.m = m
+  l.err = bytes_new 128
+  l.failed = 0
+  l.fn_queue = vec_new 16
+  l.fn_seen = map_new
+  l.fn_units = vec_new 16
+  l.ref_min_va = 0
+  l.ref_max_va = 0
+  l.has_ref_va = 0
+  l.total_insns = 0
+  l.total_blocks = 0
+
+  _ul_enqueue_fn l entry_va
+  qi = 0
+  while qi < (vec_len l.fn_queue)
+    fva = vec_get l.fn_queue qi
+    qi += 1
+    fn_u = _ul_discover_fn l fva
+    if l.failed != 0
+      bytes_clear res.err
+      bytes_push res.err l.err
+      return res
+    end
+    vec_push l.fn_units fn_u
+  end
+
+  out:bytes = res.code
+  _ul_emit_runtime_prelude out
+  _ul_emit_state_init l out is_fn_mode
+
+  for i in 0..(vec_len l.fn_units)
+    fn_u:UlFnUnit = vec_get l.fn_units i
+    _ul_emit_fn l fn_u out
+  end
+
+  # Emit clean runnable entrypoint
+  if is_fn_mode != 0
+    bytes_push out "io lifted_call (a0, a1, a2, a3)\n"
+    bytes_push out "  st:UlState = __ul_state_new\n"
+    bytes_push out "  st.x0 = a0; st.x1 = a1; st.x2 = a2; st.x3 = a3\n"
+    bytes_push out "  "
+    _ul_emit_fn_name out entry_va
+    bytes_push out " st\n"
+    bytes_push out "  return st.x0\nend\n\n"
+
+    bytes_push out "io main ()\n"
+    bytes_push out "  a0 = if (arg_count) > 0 then (parse_i64 (arg_ptr 0) (arg_len 0)) else 0 end\n"
+    bytes_push out "  a1 = if (arg_count) > 1 then (parse_i64 (arg_ptr 1) (arg_len 1)) else 0 end\n"
+    bytes_push out "  a2 = if (arg_count) > 2 then (parse_i64 (arg_ptr 2) (arg_len 2)) else 0 end\n"
+    bytes_push out "  a3 = if (arg_count) > 3 then (parse_i64 (arg_ptr 3) (arg_len 3)) else 0 end\n"
+    bytes_push out "  println (lifted_call a0 a1 a2 a3)\n"
+    bytes_push out "  return 0\nend\n"
+  else
+    bytes_push out "io main ()\n"
+    bytes_push out "  st:UlState = __ul_state_new\n"
+    bytes_push out "  st.x0 = 1\n"
+    bytes_push out "  "
+    _ul_emit_fn_name out entry_va
+    bytes_push out " st\n"
+    bytes_push out "  if st.exited != 0; return st.exit_code; end\n"
+    bytes_push out "  return st.x0 & 255\nend\n"
+  end
+
+  res.ok = 1
+  res.fn_count = vec_len l.fn_units
+  res.insn_count = l.total_insns
+  res.block_count = l.total_blocks
+  return res
+end

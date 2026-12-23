@@ -1,0 +1,840 @@
+# UltraLang Pure Standard Library: ultralift/arm64_decode
+# Pure-Ultra AArch64 (ARM64) instruction decoder for RFD0016 (`ultra reconstruct`).
+# Implements exact ARMv8-A DecodeBitMasks and full scalar integer/memory/branch decoding.
+
+enum Arm64Op
+  Unsupported = 0
+  AddImm = 1
+  SubImm = 2
+  AddReg = 3
+  SubReg = 4
+  AddExt = 5
+  SubExt = 6
+  Adc = 7
+  Sbc = 8
+  AndImm = 9
+  OrrImm = 10
+  EorImm = 11
+  AndReg = 12
+  OrrReg = 13
+  EorReg = 14
+  BicReg = 15
+  OrnReg = 16
+  EonReg = 17
+  Movz = 18
+  Movn = 19
+  Movk = 20
+  Ubfm = 21
+  Sbfm = 22
+  Bfm = 23
+  Extr = 24
+  Lslv = 25
+  Lsrv = 26
+  Asrv = 27
+  Rorv = 28
+  Udiv = 29
+  Sdiv = 30
+  Madd = 31
+  Msub = 32
+  Smaddl = 33
+  Smsubl = 34
+  Umaddl = 35
+  Umsubl = 36
+  Adr = 37
+  Adrp = 38
+  LdrImm = 39
+  StrImm = 40
+  LdrReg = 41
+  StrReg = 42
+  LdrLit = 43
+  Ldp = 44
+  Stp = 45
+  Csel = 46
+  Csinc = 47
+  Csinv = 48
+  Csneg = 49
+  CcmpReg = 50
+  CcmpImm = 51
+  CcmnReg = 52
+  CcmnImm = 53
+  B = 54
+  Bl = 55
+  BCond = 56
+  Cbz = 57
+  Cbnz = 58
+  Tbz = 59
+  Tbnz = 60
+  Ret = 61
+  Br = 62
+  Blr = 63
+  Svc = 64
+  Nop = 65
+  Brk = 66
+  Udf = 67
+  Rev = 68
+  Rev32 = 69
+  Rev16 = 70
+  Rbit = 71
+  Clz = 72
+  Cls = 73
+  Smulh = 74
+  Umulh = 75
+end
+
+enum Arm64UnsupKind
+  None = 0
+  SimdFp = 1
+  Atomic = 2
+  SysReg = 3
+  IndirectBranch = 4
+  Unknown = 5
+end
+
+# Memory addressing mode for LdrImm/StrImm/Ldp/Stp:
+# 0 = unsigned/signed offset, 1 = post-index, 2 = pre-index
+struct Arm64Insn
+  op: i64
+  word: i64
+  pc: i64
+  sf: i64         # 1 = 64-bit, 0 = 32-bit
+  set_flags: i64  # 1 = updates NZCV
+  rd: i64
+  rn: i64
+  rm: i64
+  ra: i64         # rt2 for ldp/stp, ra for madd/msub
+  imm: i64        # decoded immediate, target vmaddr, or byte offset
+  imm2: i64       # secondary immediate (imms for bitfield, nzcv for ccmp, bit# for tbz/tbnz, hw for mov)
+  shift_type: i64 # 0=LSL, 1=LSR, 2=ASR, 3=ROR (or extend option 0..7)
+  shift_amt: i64  # shift amount
+  cond: i64       # condition code 0..15
+  mem_size: i64   # bytes: 1, 2, 4, 8
+  mem_signed: i64 # 1 = sign-extend load
+  mem_mode: i64   # 0=offset, 1=post-index, 2=pre-index
+  unsup_kind: i64 # Arm64UnsupKind
+end
+
+fn ul_sext (val, bits) -> i64
+  sh = 64 - bits
+  return (val << sh) >> sh
+
+# Exact ARMv8-A DecodeBitMasks(N, imms, immr, sf).
+# Returns 1 and writes decoded 64-bit mask into out_arr[0] on success, else 0.
+io ul_decode_bitmask (sf, n_bit, immr, imms, out_val:i64[])
+  if sf == 0 && n_bit != 0
+    return 0
+  end
+  comb = (n_bit << 6) | ((imms ^ 63) & 63)
+  if comb == 0
+    return 0
+  end
+  len = 6
+  while len > 0 && ((comb >> len) & 1) == 0
+    len -= 1
+  end
+  if len < 1
+    return 0
+  end
+  esize = 1 << len
+  levels = esize - 1
+  s = imms & levels
+  if s == levels
+    return 0
+  end
+  r = immr & levels
+  welem = if (s + 1) == 64 then -1 else ((1 << (s + 1)) - 1) end
+  elem = welem
+  if r != 0
+    if esize == 64
+      elem = rotr welem r
+    else
+      emask = (1 << esize) - 1
+      elem = ((ushr welem r) | (welem << (esize - r))) & emask
+    end
+  end
+  val = elem
+  cur = esize
+  while cur < 64
+    val = val | (val << cur)
+    cur = cur << 1
+  end
+  if sf == 0
+    val = val & 0xffffffff
+  end
+  out_val[0] = val
+  return 1
+end
+
+io _ul_insn_reset (ins:Arm64Insn, w, pc)
+  ins.op = Arm64Op.Unsupported
+  ins.word = w
+  ins.pc = pc
+  ins.sf = 1
+  ins.set_flags = 0
+  ins.rd = 0
+  ins.rn = 0
+  ins.rm = 0
+  ins.ra = 0
+  ins.imm = 0
+  ins.imm2 = 0
+  ins.shift_type = 0
+  ins.shift_amt = 0
+  ins.cond = 0
+  ins.mem_size = 0
+  ins.mem_signed = 0
+  ins.mem_mode = 0
+  ins.unsup_kind = Arm64UnsupKind.Unknown
+  return 0
+end
+
+io ul_arm64_decode (w_in, pc, ins:Arm64Insn)
+  w = w_in & 0xffffffff
+  _ul_insn_reset ins w pc
+
+  # Reserved UDF (#imm16): 0x0000xxxx
+  if (w & 0xffff0000) == 0x00000000
+    ins.op = Arm64Op.Udf
+    ins.imm = w & 0xffff
+    ins.unsup_kind = Arm64UnsupKind.None
+    return 1
+  end
+
+  op0 = (w >> 25) & 0xf
+
+  # 1. Data Processing -- Immediate: bits 28..26 == 100
+  if (op0 & 0xe) == 0x8
+    # PC-relative addressing: ADR / ADRP
+    if (w & 0x1f000000) == 0x10000000
+      is_adrp = (w >> 31) & 1
+      immlo = (w >> 29) & 3
+      immhi = (w >> 5) & 0x7ffff
+      imm21 = ul_sext ((immhi << 2) | immlo) 21
+      ins.rd = w & 31
+      ins.unsup_kind = Arm64UnsupKind.None
+      if is_adrp != 0
+        ins.op = Arm64Op.Adrp
+        ins.imm = (pc & (-4096)) + (imm21 << 12)
+      else
+        ins.op = Arm64Op.Adr
+        ins.imm = pc + imm21
+      end
+      return 1
+    end
+
+    # Add/Subtract Immediate
+    if (w & 0x1f800000) == 0x11000000
+      ins.sf = (w >> 31) & 1
+      is_sub = (w >> 30) & 1
+      ins.set_flags = (w >> 29) & 1
+      sh = (w >> 22) & 1
+      imm12 = (w >> 10) & 0xfff
+      ins.imm = if sh != 0 then (imm12 << 12) else imm12 end
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.op = if is_sub != 0 then Arm64Op.SubImm else Arm64Op.AddImm end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # Logical Immediate
+    if (w & 0x1f800000) == 0x12000000
+      sf = (w >> 31) & 1
+      opc = (w >> 29) & 3
+      n_bit = (w >> 22) & 1
+      immr = (w >> 16) & 63
+      imms = (w >> 10) & 63
+      bm = array i64 1
+      if (ul_decode_bitmask sf n_bit immr imms bm) == 0
+        return 0
+      end
+      ins.sf = sf
+      ins.imm = bm[0]
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.unsup_kind = Arm64UnsupKind.None
+      if opc == 0
+        ins.op = Arm64Op.AndImm
+      elif opc == 1
+        ins.op = Arm64Op.OrrImm
+      elif opc == 2
+        ins.op = Arm64Op.EorImm
+      else
+        ins.op = Arm64Op.AndImm
+        ins.set_flags = 1
+      end
+      return 1
+    end
+
+    # Move Wide Immediate: MOVN / MOVZ / MOVK
+    if (w & 0x1f800000) == 0x12800000
+      sf = (w >> 31) & 1
+      opc = (w >> 29) & 3
+      hw = (w >> 21) & 3
+      if opc == 1 || (sf == 0 && hw >= 2)
+        return 0
+      end
+      ins.sf = sf
+      ins.imm = (w >> 5) & 0xffff
+      ins.imm2 = hw * 16
+      ins.rd = w & 31
+      ins.unsup_kind = Arm64UnsupKind.None
+      if opc == 0
+        ins.op = Arm64Op.Movn
+      elif opc == 2
+        ins.op = Arm64Op.Movz
+      else
+        ins.op = Arm64Op.Movk
+      end
+      return 1
+    end
+
+    # Bitfield: SBFM / BFM / UBFM
+    if (w & 0x1f800000) == 0x13000000
+      sf = (w >> 31) & 1
+      opc = (w >> 29) & 3
+      n_bit = (w >> 22) & 1
+      immr = (w >> 16) & 63
+      imms = (w >> 10) & 63
+      if opc == 3 || n_bit != sf || (sf == 0 && (immr >= 32 || imms >= 32))
+        return 0
+      end
+      ins.sf = sf
+      ins.imm = immr
+      ins.imm2 = imms
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.unsup_kind = Arm64UnsupKind.None
+      if opc == 0
+        ins.op = Arm64Op.Sbfm
+      elif opc == 1
+        ins.op = Arm64Op.Bfm
+      else
+        ins.op = Arm64Op.Ubfm
+      end
+      return 1
+    end
+
+    # Extract: EXTR (including ROR immediate when Rn == Rm)
+    if (w & 0x1f800000) == 0x13800000
+      sf = (w >> 31) & 1
+      op21 = (w >> 29) & 3
+      n_bit = (w >> 22) & 1
+      o0 = (w >> 21) & 1
+      imms = (w >> 10) & 63
+      if op21 != 0 || n_bit != sf || o0 != 0 || (sf == 0 && imms >= 32)
+        return 0
+      end
+      ins.sf = sf
+      ins.rm = (w >> 16) & 31
+      ins.imm = imms
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.op = Arm64Op.Extr
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    return 0
+  end
+
+  # 2. Branches, Exception Generating and System: bits 28..26 == 101
+  if (op0 & 0xe) == 0xa
+    # B / BL
+    if (w & 0x7c000000) == 0x14000000
+      is_bl = (w >> 31) & 1
+      imm26 = ul_sext (w & 0x3ffffff) 26
+      ins.imm = pc + (imm26 << 2)
+      ins.op = if is_bl != 0 then Arm64Op.Bl else Arm64Op.B end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # CBZ / CBNZ
+    if (w & 0x7e000000) == 0x34000000
+      ins.sf = (w >> 31) & 1
+      is_nz = (w >> 24) & 1
+      imm19 = ul_sext ((w >> 5) & 0x7ffff) 19
+      ins.rd = w & 31
+      ins.imm = pc + (imm19 << 2)
+      ins.op = if is_nz != 0 then Arm64Op.Cbnz else Arm64Op.Cbz end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # TBZ / TBNZ
+    if (w & 0x7e000000) == 0x36000000
+      b5 = (w >> 31) & 1
+      is_nz = (w >> 24) & 1
+      b40 = (w >> 19) & 31
+      imm14 = ul_sext ((w >> 5) & 0x3fff) 14
+      ins.sf = b5
+      ins.rd = w & 31
+      ins.imm = pc + (imm14 << 2)
+      ins.imm2 = (b5 << 5) | b40
+      ins.op = if is_nz != 0 then Arm64Op.Tbnz else Arm64Op.Tbz end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # B.cond
+    if (w & 0xff000010) == 0x54000000
+      imm19 = ul_sext ((w >> 5) & 0x7ffff) 19
+      ins.cond = w & 15
+      ins.imm = pc + (imm19 << 2)
+      ins.op = Arm64Op.BCond
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # Exception generation: SVC / BRK
+    if (w & 0xff000000) == 0xd4000000
+      if (w & 0xffe0001f) == 0xd4000001
+        ins.op = Arm64Op.Svc
+        ins.imm = (w >> 5) & 0xffff
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+      if (w & 0xffe0001f) == 0xd4200000
+        ins.op = Arm64Op.Brk
+        ins.imm = (w >> 5) & 0xffff
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+      ins.unsup_kind = Arm64UnsupKind.SysReg
+      return 0
+    end
+
+    # System / Hints / Barriers
+    if (w & 0xffc00000) == 0xd5000000
+      # Hints (NOP, YIELD, WFE, WFI, SEV, SEVL, BTI, PAC hints) & Barriers (DMB/DSB/ISB/CLREX)
+      if (w & 0xfffff01f) == 0xd503201f || (w & 0xfffff01f) == 0xd503301f || (w & 0xfffff0ff) == 0xd503309f || (w & 0xfffff0ff) == 0xd50330bf || (w & 0xfffff0ff) == 0xd50330df || (w & 0xfffff0ff) == 0xd503305f
+        ins.op = Arm64Op.Nop
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+      ins.unsup_kind = Arm64UnsupKind.SysReg
+      return 0
+    end
+
+    # Unconditional branch register: BR / BLR / RET
+    if (w & 0xfe000000) == 0xd6000000
+      if (w & 0xfffffc1f) == 0xd65f0000
+        ins.op = Arm64Op.Ret
+        ins.rn = (w >> 5) & 31
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+      if (w & 0xfffffc1f) == 0xd61f0000
+        ins.op = Arm64Op.Br
+        ins.rn = (w >> 5) & 31
+        ins.unsup_kind = Arm64UnsupKind.IndirectBranch
+        return 1
+      end
+      if (w & 0xfffffc1f) == 0xd63f0000
+        ins.op = Arm64Op.Blr
+        ins.rn = (w >> 5) & 31
+        ins.unsup_kind = Arm64UnsupKind.IndirectBranch
+        return 1
+      end
+      ins.unsup_kind = Arm64UnsupKind.IndirectBranch
+      return 0
+    end
+
+    return 0
+  end
+
+  # 3. Loads and Stores: bit27==1, bit25==0 ((op0 & 0x5) == 0x4)
+  if (op0 & 0x5) == 0x4
+    # Load/Store Exclusive, Ordered, LSE Atomics, and LRCPC2 (LDXR/STXR/LDAR/STLR/CAS/LSE/STLUR/LDAPUR)
+    if (w & 0x3f000000) == 0x08000000 || (w & 0x3b200c00) == 0x38200000 || (w & 0x3f200c00) == 0x19000000
+      ins.unsup_kind = Arm64UnsupKind.Atomic
+      return 0
+    end
+
+    # Load Register Literal (PC-relative)
+    if (w & 0x3b000000) == 0x18000000
+      v_bit = (w >> 26) & 1
+      if v_bit != 0
+        ins.unsup_kind = Arm64UnsupKind.SimdFp
+        return 0
+      end
+      opc = (w >> 30) & 3
+      if opc == 3
+        ins.op = Arm64Op.Nop
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+      imm19 = ul_sext ((w >> 5) & 0x7ffff) 19
+      ins.op = Arm64Op.LdrLit
+      ins.rd = w & 31
+      ins.imm = pc + (imm19 << 2)
+      ins.unsup_kind = Arm64UnsupKind.None
+      if opc == 0
+        ins.sf = 0
+        ins.mem_size = 4
+        ins.mem_signed = 0
+      elif opc == 1
+        ins.sf = 1
+        ins.mem_size = 8
+        ins.mem_signed = 0
+      else
+        ins.sf = 1
+        ins.mem_size = 4
+        ins.mem_signed = 1
+      end
+      return 1
+    end
+
+    # Load/Store Pair: LDP / STP / LDPSW / LDNP / STNP
+    if (w & 0x3a000000) == 0x28000000
+      v_bit = (w >> 26) & 1
+      if v_bit != 0
+        ins.unsup_kind = Arm64UnsupKind.SimdFp
+        return 0
+      end
+      opc = (w >> 30) & 3
+      mode_bits = (w >> 23) & 3
+      is_load = (w >> 22) & 1
+      if opc == 3 || (opc == 1 && is_load == 0)
+        return 0
+      end
+      imm7 = ul_sext ((w >> 15) & 0x7f) 7
+      scale = if opc == 2 then 8 else 4 end
+      ins.op = if is_load != 0 then Arm64Op.Ldp else Arm64Op.Stp end
+      ins.sf = if opc == 0 then 0 else 1 end
+      ins.mem_size = scale
+      ins.mem_signed = if opc == 1 then 1 else 0 end
+      ins.mem_mode = if mode_bits == 1 then 1 elif mode_bits == 3 then 2 else 0 end
+      ins.imm = imm7 * scale
+      ins.rd = w & 31
+      ins.rn = (w >> 5) & 31
+      ins.ra = (w >> 10) & 31
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # Load/Store Single Register (unsigned imm, unscaled imm, pre/post index, reg offset)
+    if (w & 0x3a000000) == 0x38000000
+      v_bit = (w >> 26) & 1
+      if v_bit != 0
+        ins.unsup_kind = Arm64UnsupKind.SimdFp
+        return 0
+      end
+      size = (w >> 30) & 3
+      opc = (w >> 22) & 3
+      # PRFM (size==3, opc==2)
+      if size == 3 && opc == 2
+        ins.op = Arm64Op.Nop
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+      if opc == 3 && size >= 2
+        return 0
+      end
+      is_load = if opc == 0 then 0 else 1 end
+      mem_sz = 1 << size
+      mem_sgn = if opc >= 2 then 1 else 0 end
+      sf = if (size == 3) || (opc == 2) then 1 else 0 end
+      bit24 = (w >> 24) & 1
+      bit21 = (w >> 21) & 1
+      low2 = (w >> 10) & 3
+
+      ins.sf = sf
+      ins.mem_size = mem_sz
+      ins.mem_signed = mem_sgn
+      ins.rd = w & 31
+      ins.rn = (w >> 5) & 31
+
+      # Unsigned immediate offset
+      if bit24 == 1
+        imm12 = (w >> 10) & 0xfff
+        ins.imm = imm12 << size
+        ins.mem_mode = 0
+        ins.op = if is_load != 0 then Arm64Op.LdrImm else Arm64Op.StrImm end
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+
+      # Unscaled signed 9-bit / Post-index / Pre-index
+      if bit21 == 0
+        if low2 == 2
+          # Unprivileged LDTR/STTR
+          return 0
+        end
+        imm9 = ul_sext ((w >> 12) & 0x1ff) 9
+        ins.imm = imm9
+        ins.mem_mode = if low2 == 1 then 1 elif low2 == 3 then 2 else 0 end
+        ins.op = if is_load != 0 then Arm64Op.LdrImm else Arm64Op.StrImm end
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+
+      # Register offset: bit24==0, bit21==1, bits11..10==2
+      if bit21 == 1 && low2 == 2
+        opt = (w >> 13) & 7
+        if opt != 2 && opt != 3 && opt != 6 && opt != 7
+          return 0
+        end
+        s_bit = (w >> 12) & 1
+        ins.rm = (w >> 16) & 31
+        ins.shift_type = opt
+        ins.shift_amt = if s_bit != 0 then size else 0 end
+        ins.op = if is_load != 0 then Arm64Op.LdrReg else Arm64Op.StrReg end
+        ins.unsup_kind = Arm64UnsupKind.None
+        return 1
+      end
+
+      return 0
+    end
+
+    # Remaining load/store ops (SIMD struct ld1/st1, etc.)
+    if ((w >> 26) & 1) != 0
+      ins.unsup_kind = Arm64UnsupKind.SimdFp
+    end
+    return 0
+  end
+
+  # 4. Data Processing -- Register: bits 27..25 == 101 ((op0 & 0x7) == 0x5)
+  if (op0 & 0x7) == 0x5
+    # Logical (shifted register)
+    if (w & 0x1f000000) == 0x0a000000
+      sf = (w >> 31) & 1
+      opc = (w >> 29) & 3
+      sh = (w >> 22) & 3
+      inv = (w >> 21) & 1
+      imm6 = (w >> 10) & 63
+      if sf == 0 && imm6 >= 32
+        return 0
+      end
+      ins.sf = sf
+      ins.shift_type = sh
+      ins.shift_amt = imm6
+      ins.rm = (w >> 16) & 31
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.unsup_kind = Arm64UnsupKind.None
+      if opc == 0
+        ins.op = if inv != 0 then Arm64Op.BicReg else Arm64Op.AndReg end
+      elif opc == 1
+        ins.op = if inv != 0 then Arm64Op.OrnReg else Arm64Op.OrrReg end
+      elif opc == 2
+        ins.op = if inv != 0 then Arm64Op.EonReg else Arm64Op.EorReg end
+      else
+        ins.op = if inv != 0 then Arm64Op.BicReg else Arm64Op.AndReg end
+        ins.set_flags = 1
+      end
+      return 1
+    end
+
+    # Add/Subtract (shifted register)
+    if (w & 0x1f200000) == 0x0b000000
+      sf = (w >> 31) & 1
+      is_sub = (w >> 30) & 1
+      sh = (w >> 22) & 3
+      imm6 = (w >> 10) & 63
+      if sh == 3 || (sf == 0 && imm6 >= 32)
+        return 0
+      end
+      ins.sf = sf
+      ins.set_flags = (w >> 29) & 1
+      ins.shift_type = sh
+      ins.shift_amt = imm6
+      ins.rm = (w >> 16) & 31
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.op = if is_sub != 0 then Arm64Op.SubReg else Arm64Op.AddReg end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # Add/Subtract (extended register)
+    if (w & 0x1fe00000) == 0x0b200000
+      sf = (w >> 31) & 1
+      is_sub = (w >> 30) & 1
+      opt = (w >> 13) & 7
+      imm3 = (w >> 10) & 7
+      if imm3 > 4
+        return 0
+      end
+      ins.sf = sf
+      ins.set_flags = (w >> 29) & 1
+      ins.shift_type = opt
+      ins.shift_amt = imm3
+      ins.rm = (w >> 16) & 31
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.op = if is_sub != 0 then Arm64Op.SubExt else Arm64Op.AddExt end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # Add/Subtract with Carry: ADC / ADCS / SBC / SBCS
+    if (w & 0x1fe0fc00) == 0x1a000000
+      ins.sf = (w >> 31) & 1
+      is_sub = (w >> 30) & 1
+      ins.set_flags = (w >> 29) & 1
+      ins.rm = (w >> 16) & 31
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.op = if is_sub != 0 then Arm64Op.Sbc else Arm64Op.Adc end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # Conditional Compare (register / immediate): CCMN / CCMP
+    if (w & 0x1fe00410) == 0x1a400000
+      s_bit = (w >> 29) & 1
+      if s_bit != 1; return 0; end
+      ins.sf = (w >> 31) & 1
+      is_sub = (w >> 30) & 1
+      is_imm = (w >> 11) & 1
+      ins.cond = (w >> 12) & 15
+      ins.rn = (w >> 5) & 31
+      ins.imm2 = w & 15
+      ins.set_flags = 1
+      ins.unsup_kind = Arm64UnsupKind.None
+      if is_imm != 0
+        ins.imm = (w >> 16) & 31
+        ins.op = if is_sub != 0 then Arm64Op.CcmpImm else Arm64Op.CcmnImm end
+      else
+        ins.rm = (w >> 16) & 31
+        ins.op = if is_sub != 0 then Arm64Op.CcmpReg else Arm64Op.CcmnReg end
+      end
+      return 1
+    end
+
+    # Conditional Select: CSEL / CSINC / CSINV / CSNEG
+    if (w & 0x1fe00800) == 0x1a800000
+      s_bit = (w >> 29) & 1
+      op2 = (w >> 10) & 3
+      if s_bit != 0 || op2 > 1
+        return 0
+      end
+      is_inv = (w >> 30) & 1
+      ins.sf = (w >> 31) & 1
+      ins.rm = (w >> 16) & 31
+      ins.cond = (w >> 12) & 15
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      ins.unsup_kind = Arm64UnsupKind.None
+      if is_inv == 0 && op2 == 0
+        ins.op = Arm64Op.Csel
+      elif is_inv == 0 && op2 == 1
+        ins.op = Arm64Op.Csinc
+      elif is_inv == 1 && op2 == 0
+        ins.op = Arm64Op.Csinv
+      else
+        ins.op = Arm64Op.Csneg
+      end
+      return 1
+    end
+
+    # Data Processing -- 2 Source: UDIV / SDIV / LSLV / LSRV / ASRV / RORV
+    if (w & 0x5fe00000) == 0x1ac00000
+      if ((w >> 29) & 1) != 0; return 0; end
+      opc = (w >> 10) & 63
+      ins.sf = (w >> 31) & 1
+      ins.rm = (w >> 16) & 31
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      if opc == 2
+        ins.op = Arm64Op.Udiv
+      elif opc == 3
+        ins.op = Arm64Op.Sdiv
+      elif opc == 8
+        ins.op = Arm64Op.Lslv
+      elif opc == 9
+        ins.op = Arm64Op.Lsrv
+      elif opc == 10
+        ins.op = Arm64Op.Asrv
+      elif opc == 11
+        ins.op = Arm64Op.Rorv
+      else
+        return 0
+      end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # Data Processing -- 1 Source: RBIT / REV16 / REV32 / REV / CLZ / CLS
+    if (w & 0x5fe00000) == 0x5ac00000
+      if ((w >> 29) & 1) != 0 || ((w >> 16) & 31) != 0
+        return 0
+      end
+      sf = (w >> 31) & 1
+      opc = (w >> 10) & 63
+      ins.sf = sf
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      if opc == 0
+        ins.op = Arm64Op.Rbit
+      elif opc == 1
+        ins.op = Arm64Op.Rev16
+      elif opc == 2
+        ins.op = if sf != 0 then Arm64Op.Rev32 else Arm64Op.Rev end
+      elif opc == 3 && sf != 0
+        ins.op = Arm64Op.Rev
+      elif opc == 4
+        ins.op = Arm64Op.Clz
+      elif opc == 5
+        ins.op = Arm64Op.Cls
+      else
+        return 0
+      end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    # Data Processing -- 3 Source: MADD / MSUB / SMADDL / SMSUBL / UMADDL / UMSUBL / SMULH / UMULH
+    if (w & 0x1f000000) == 0x1b000000
+      if ((w >> 29) & 3) != 0; return 0; end
+      sf = (w >> 31) & 1
+      op31 = (w >> 21) & 7
+      o0 = (w >> 15) & 1
+      ins.sf = sf
+      ins.rm = (w >> 16) & 31
+      ins.ra = (w >> 10) & 31
+      ins.rn = (w >> 5) & 31
+      ins.rd = w & 31
+      if op31 == 0
+        ins.op = if o0 != 0 then Arm64Op.Msub else Arm64Op.Madd end
+      elif sf != 0 && op31 == 1
+        ins.op = if o0 != 0 then Arm64Op.Smsubl else Arm64Op.Smaddl end
+      elif sf != 0 && op31 == 5
+        ins.op = if o0 != 0 then Arm64Op.Umsubl else Arm64Op.Umaddl end
+      elif sf != 0 && op31 == 2 && o0 == 0
+        ins.op = Arm64Op.Smulh
+      elif sf != 0 && op31 == 6 && o0 == 0
+        ins.op = Arm64Op.Umulh
+      else
+        return 0
+      end
+      ins.unsup_kind = Arm64UnsupKind.None
+      return 1
+    end
+
+    return 0
+  end
+
+  # 5. SIMD and Floating-Point: bits 27..25 == 111 ((op0 & 0x7) == 0x7)
+  if (op0 & 0x7) == 0x7
+    ins.unsup_kind = Arm64UnsupKind.SimdFp
+    return 0
+  end
+
+  return 0
+end
+
+io ul_arm64_push_unsup_reason (out:bytes, kind)
+  if kind == Arm64UnsupKind.SimdFp
+    bytes_push out "SIMD/FP instruction (not yet lifted)"
+  elif kind == Arm64UnsupKind.Atomic
+    bytes_push out "atomic/exclusive memory instruction"
+  elif kind == Arm64UnsupKind.SysReg
+    bytes_push out "system register / privileged instruction"
+  elif kind == Arm64UnsupKind.IndirectBranch
+    bytes_push out "indirect branch/call (BR/BLR)"
+  else
+    bytes_push out "unsupported ARM64 opcode"
+  end
+  return 0
+end

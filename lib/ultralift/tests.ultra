@@ -1,0 +1,265 @@
+# Pure-Ultra unit & compiler-emission tests for `lib/ultralift/` (RFD0016).
+# 100% in-memory & sandbox-safe (zero subprocesses, zero filesystem writes).
+
+use ./macho
+use ./arm64_decode
+use ./audit
+use ./lifter
+use binfmt/arm64
+use binfmt/macho
+use compiler/ir
+use compiler/targets
+
+io _ut_build_exe (code:bytes, data:bytes)
+  out = bytes_new 4096
+  macho_build_arm64_exe code data out
+  return out
+end
+
+test ultralift_macho_rejects_malformed_and_unsupported
+  # 1. Truncated header
+  small = bytes_new 16
+  bytes_push small "short"
+  m1:UlMachO = ul_macho_parse small
+  assert_eq m1.ok 0
+
+  # 2. ELF magic rejected
+  elf = bytes_new 64
+  for i in 0..64; bytes_push_u8 elf 0; end
+  ptr_write_u32 (bytes_ptr elf) 0 0x464c457f
+  m2:UlMachO = ul_macho_parse elf
+  assert_eq m2.ok 0
+
+  # 3. x86_64 Mach-O CPU type rejected
+  x64m = bytes_new 64
+  for i in 0..64; bytes_push_u8 x64m 0; end
+  ptr_write_u32 (bytes_ptr x64m) 0 0xfeedfacf
+  ptr_write_u32 (bytes_ptr x64m) 4 0x01000007
+  ptr_write_u32 (bytes_ptr x64m) 12 2
+  m3:UlMachO = ul_macho_parse x64m
+  assert_eq m3.ok 0
+
+  # 4. Non-executable Mach-O filetype (MH_DYLIB = 6) rejected
+  dylib = bytes_new 64
+  for i in 0..64; bytes_push_u8 dylib 0; end
+  ptr_write_u32 (bytes_ptr dylib) 0 0xfeedfacf
+  ptr_write_u32 (bytes_ptr dylib) 4 0x0100000c
+  ptr_write_u32 (bytes_ptr dylib) 12 6
+  m4:UlMachO = ul_macho_parse dylib
+  assert_eq m4.ok 0
+
+  # 5. Out-of-bounds sizeofcmds rejected
+  oob = bytes_new 64
+  for i in 0..64; bytes_push_u8 oob 0; end
+  ptr_write_u32 (bytes_ptr oob) 0 0xfeedfacf
+  ptr_write_u32 (bytes_ptr oob) 4 0x0100000c
+  ptr_write_u32 (bytes_ptr oob) 12 2
+  ptr_write_u32 (bytes_ptr oob) 16 1
+  ptr_write_u32 (bytes_ptr oob) 20 99999
+  m5:UlMachO = ul_macho_parse oob
+  assert_eq m5.ok 0
+end
+
+test ultralift_arm64_decode_bitmask_immediates
+  out = array i64 1
+
+  # 64-bit 0xff: N=1, immr=0, imms=7
+  assert_eq (ul_decode_bitmask 1 1 0 7 out) 1
+  assert_eq out[0] 0xff
+
+  # 64-bit 0x7fffffffffffffff: N=1, immr=0, imms=62
+  assert_eq (ul_decode_bitmask 1 1 0 62 out) 1
+  assert_eq out[0] 0x7fffffffffffffff
+
+  # 64-bit 0xffffffff00000000: N=1, immr=32, imms=31
+  assert_eq (ul_decode_bitmask 1 1 32 31 out) 1
+  assert_eq out[0] (-4294967296)
+
+  # 64-bit 0xcccccccccccccccc (-0x3333333333333334): esize=4 -> N=0, imms=0b111001 (57), immr=2
+  assert_eq (ul_decode_bitmask 1 0 2 57 out) 1
+  assert_eq out[0] (-3689348814741910324)
+
+  # 32-bit 0x55555555: esize=2 -> N=0, imms=0b111100 (60), immr=0
+  assert_eq (ul_decode_bitmask 0 0 0 60 out) 1
+  assert_eq out[0] 0x55555555
+
+  # 32-bit 0xffff0000: esize=32 -> N=0, imms=15, immr=16
+  assert_eq (ul_decode_bitmask 0 0 16 15 out) 1
+  assert_eq out[0] 0xffff0000
+
+  # Invalid: sf=0 with N=1 must fail closed
+  assert_eq (ul_decode_bitmask 0 1 0 7 out) 0
+  # Invalid: all-ones (s == levels: N=1, imms=63) must fail closed
+  assert_eq (ul_decode_bitmask 1 1 0 63 out) 0
+end
+
+test ultralift_arm64_decode_all_major_families
+  ins = alloc Arm64Insn
+  pc = 0x100001000
+
+  # ADD X0, X1, #42
+  assert_eq (ul_arm64_decode 0x9100a820 pc ins) 1
+  assert_eq ins.op Arm64Op.AddImm
+  assert_eq ins.sf 1
+  assert_eq ins.rd 0
+  assert_eq ins.rn 1
+  assert_eq ins.imm 42
+
+  # SUBS X19, X0, #2 (flags set)
+  assert_eq (ul_arm64_decode 0xf1000813 pc ins) 1
+  assert_eq ins.op Arm64Op.SubImm
+  assert_eq ins.set_flags 1
+  assert_eq ins.rd 19
+  assert_eq ins.rn 0
+  assert_eq ins.imm 2
+
+  # ADRP X0, +4096 (immlo=1, immhi=0 => page +1 => 0x100002000)
+  assert_eq (ul_arm64_decode 0xb0000000 pc ins) 1
+  assert_eq ins.op Arm64Op.Adrp
+  assert_eq ins.imm 0x100002000
+
+  # STP X29, X30, [SP, #-16]!
+  assert_eq (ul_arm64_decode 0xa9bf7bfd pc ins) 1
+  assert_eq ins.op Arm64Op.Stp
+  assert_eq ins.mem_mode 2
+  assert_eq ins.imm (-16)
+  assert_eq ins.rd 29
+  assert_eq ins.ra 30
+  assert_eq ins.rn 31
+
+  # LDUR X8, [X29, #-8]
+  assert_eq (ul_arm64_decode 0xf85f83a8 pc ins) 1
+  assert_eq ins.op Arm64Op.LdrImm
+  assert_eq ins.mem_mode 0
+  assert_eq ins.mem_size 8
+  assert_eq ins.imm (-8)
+  assert_eq ins.rd 8
+  assert_eq ins.rn 29
+
+  # CSEL X0, X1, X2, EQ
+  assert_eq (ul_arm64_decode 0x9a820020 pc ins) 1
+  assert_eq ins.op Arm64Op.Csel
+  assert_eq ins.cond 0
+  assert_eq ins.rd 0
+  assert_eq ins.rn 1
+  assert_eq ins.rm 2
+
+  # SVC #0x80
+  assert_eq (ul_arm64_decode 0xd4001001 pc ins) 1
+  assert_eq ins.op Arm64Op.Svc
+  assert_eq ins.imm 0x80
+
+  # RET
+  assert_eq (ul_arm64_decode 0xd65f03c0 pc ins) 1
+  assert_eq ins.op Arm64Op.Ret
+
+  # SIMD/FP instruction (FMOV D0, X0 = 0x9e670000) classified as SimdFp
+  assert_eq (ul_arm64_decode 0x9e670000 pc ins) 0
+  assert_eq ins.unsup_kind Arm64UnsupKind.SimdFp
+
+  # Atomic instruction (LDAXR X0, [X1] = 0xc85ffc20) classified as Atomic
+  assert_eq (ul_arm64_decode 0xc85ffc20 pc ins) 0
+  assert_eq ins.unsup_kind Arm64UnsupKind.Atomic
+
+  # Indirect branch (BLR X8 = 0xd63f0100) decoded as Blr with IndirectBranch tag
+  assert_eq (ul_arm64_decode 0xd63f0100 pc ins) 1
+  assert_eq ins.op Arm64Op.Blr
+  assert_eq ins.unsup_kind Arm64UnsupKind.IndirectBranch
+end
+
+test ultralift_fail_closed_on_unsupported_and_indirect_branches
+  # Binary containing a reachable SIMD instruction must fail closed with diagnostic
+  code1 = bytes_new 32
+  arm64_emit code1 0x9e670000 # fmov d0, x0
+  arm64_ret code1
+  exe1 = _ut_build_exe code1 (bytes_new 8)
+  m1:UlMachO = ul_macho_parse exe1
+  assert_eq m1.ok 1
+  r1:UlLiftResult = ul_lift_macho m1 (ul_lift_options_default)
+  assert_eq r1.ok 0
+  assert ((bytes_len r1.err) > 0)
+
+  # Binary containing a reachable BLR X8 must fail closed
+  code2 = bytes_new 32
+  arm64_blr code2 8
+  arm64_ret code2
+  exe2 = _ut_build_exe code2 (bytes_new 8)
+  m2:UlMachO = ul_macho_parse exe2
+  assert_eq m2.ok 1
+  r2:UlLiftResult = ul_lift_macho m2 (ul_lift_options_default)
+  assert_eq r2.ok 0
+  assert ((bytes_len r2.err) > 0)
+
+  # Missing --fn symbol must fail closed
+  code3 = bytes_new 16
+  arm64_movz code3 0 42 0
+  arm64_ret code3
+  exe3 = _ut_build_exe code3 (bytes_new 8)
+  m3:UlMachO = ul_macho_parse exe3
+  assert_eq m3.ok 1
+  opt3:UlLiftOptions = ul_lift_options_default
+  bytes_push opt3.fn_name "nonexistent_fn"
+  r3:UlLiftResult = ul_lift_macho m3 opt3
+  assert_eq r3.ok 0
+
+  # Audit accurately counts liftable + SIMD + indirect instructions
+  code4 = bytes_new 32
+  arm64_movz code4 0 1 0
+  arm64_emit code4 0x9e670000 # fmov d0, x0
+  arm64_blr code4 8
+  arm64_ret code4
+  exe4 = _ut_build_exe code4 (bytes_new 8)
+  m4:UlMachO = ul_macho_parse exe4
+  assert_eq m4.ok 1
+  st4:UlAuditStats = ul_audit_compute m4
+  assert_eq st4.total_insns 4
+  assert_eq st4.liftable_insns 2
+  assert_eq st4.simd_cnt 1
+  assert_eq st4.indirect_cnt 1
+  assert_eq st4.unknown_cnt 0
+end
+
+test ultralift_lifts_loop_call_and_compiles_to_multi_targets
+  # Synthesize a complete ARM64 Mach-O with a loop + helper call + stack frame:
+  # entry (0): mov x0, #10; bl helper; mov x16, #1; svc #0x80
+  # helper (16): stp x29, x30, [sp, #-16]!; mov x1, #0;
+  #   loop (24): add x1, x1, x0; subs x0, x0, #1; b.ne loop;
+  #   mov x0, x1; ldp x29, x30, [sp], #16; ret
+  code = bytes_new 128
+  arm64_movz code 0 10 0             # 0: mov x0, #10
+  arm64_bl code 12                   # 4: bl +12 -> offset 16
+  arm64_movz code 16 1 0             # 8: mov x16, #1 (SYS_exit)
+  arm64_emit code 0xd4001001         # 12: svc #0x80
+  # helper at offset 16:
+  arm64_emit code 0xa9bf7bfd         # 16: stp x29, x30, [sp, #-16]!
+  arm64_movz code 1 0 0              # 20: mov x1, #0
+  arm64_add code 1 1 0               # 24: add x1, x1, x0
+  arm64_emit code 0xf1000400         # 28: subs x0, x0, #1
+  arm64_b_cond code 1 (-8)           # 32: b.ne -8 -> offset 24
+  arm64_mov_reg code 0 1             # 36: mov x0, x1
+  arm64_emit code 0xa8c17bfd         # 40: ldp x29, x30, [sp], #16
+  arm64_ret code                     # 44: ret
+
+  exe = _ut_build_exe code (bytes_new 8)
+  m:UlMachO = ul_macho_parse exe
+  assert_eq m.ok 1
+  res:UlLiftResult = ul_lift_macho m (ul_lift_options_default)
+  assert_eq res.ok 1
+  assert_eq res.fn_count 2
+  assert_eq res.insn_count 12
+
+  # Compile lifted pure-Ultra program and verify cross-target emission!
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr res.code) (bytes_len res.code)) 1
+  # Emit macOS ARM64 (0), Linux ARM64 (3), Linux x86_64 (4), Linux RISC-V64 (5), WASI (9)
+  img_mac:bytes = native_target_emit u 0
+  img_la64:bytes = native_target_emit u 3
+  img_lx64:bytes = native_target_emit u 4
+  img_rv64:bytes = native_target_emit u 5
+  img_wasi:bytes = native_target_emit u 9
+  assert (img_mac != 0 && (bytes_len img_mac) > 0)
+  assert (img_la64 != 0 && (bytes_len img_la64) > 0)
+  assert (img_lx64 != 0 && (bytes_len img_lx64) > 0)
+  assert (img_rv64 != 0 && (bytes_len img_rv64) > 0)
+  assert (img_wasi != 0 && (bytes_len img_wasi) > 0)
+end

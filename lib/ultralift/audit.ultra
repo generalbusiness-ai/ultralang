@@ -1,0 +1,264 @@
+# UltraLang Pure Standard Library: ultralift/audit
+# Mach-O + ARM64 instruction coverage auditor for RFD0016 (`ultra reconstruct --audit`).
+
+use ./macho
+use ./arm64_decode
+
+struct UlAuditStats
+  total_insns: i64
+  liftable_insns: i64
+  arith_logic_cnt: i64
+  pcrel_cnt: i64
+  mem_cnt: i64
+  cond_cnt: i64
+  branch_cnt: i64
+  svc_cnt: i64
+  nop_trap_cnt: i64
+  stub_bl_cnt: i64
+  indirect_cnt: i64
+  simd_cnt: i64
+  atomic_cnt: i64
+  sysreg_cnt: i64
+  unknown_cnt: i64
+  sample_unk_pcs: i64    # vec<i64>
+  sample_unk_words: i64  # vec<i64>
+end
+
+io _ul_push_pct (out:bytes, num, den)
+  if den <= 0
+    bytes_push out "0.00%"
+    return 0
+  end
+  bp = (num * 10000) / den
+  whole = bp / 100
+  frac = bp % 100
+  bytes_push_i64 out whole
+  bytes_push_u8 out '.'
+  if frac < 10
+    bytes_push_u8 out '0'
+  end
+  bytes_push_i64 out frac
+  bytes_push_u8 out '%'
+  return 0
+end
+
+io ul_audit_compute (m:UlMachO)
+  st = alloc UlAuditStats
+  st.total_insns = 0
+  st.liftable_insns = 0
+  st.arith_logic_cnt = 0
+  st.pcrel_cnt = 0
+  st.mem_cnt = 0
+  st.cond_cnt = 0
+  st.branch_cnt = 0
+  st.svc_cnt = 0
+  st.nop_trap_cnt = 0
+  st.stub_bl_cnt = 0
+  st.indirect_cnt = 0
+  st.simd_cnt = 0
+  st.atomic_cnt = 0
+  st.sysreg_cnt = 0
+  st.unknown_cnt = 0
+  st.sample_unk_pcs = vec_new 8
+  st.sample_unk_words = vec_new 8
+
+  ins = alloc Arm64Insn
+  raw_p = bytes_ptr m.raw
+  count = m.text_size / 4
+  st.total_insns = count
+
+  for i in 0..count
+    pc = m.text_vmaddr + i * 4
+    w = ptr_read_u32 raw_p (m.text_fileoff + i * 4)
+    ok = ul_arm64_decode w pc ins
+    if ok == 0
+      uk = ins.unsup_kind
+      if uk == Arm64UnsupKind.SimdFp
+        st.simd_cnt += 1
+      elif uk == Arm64UnsupKind.Atomic
+        st.atomic_cnt += 1
+      elif uk == Arm64UnsupKind.SysReg
+        st.sysreg_cnt += 1
+      elif uk == Arm64UnsupKind.IndirectBranch
+        st.indirect_cnt += 1
+      else
+        st.unknown_cnt += 1
+        if (vec_len st.sample_unk_pcs) < 8
+          vec_push st.sample_unk_pcs pc
+          vec_push st.sample_unk_words w
+        end
+      end
+      continue
+    end
+
+    op = ins.op
+    if op == Arm64Op.Br || op == Arm64Op.Blr
+      st.indirect_cnt += 1
+      continue
+    end
+
+    st.liftable_insns += 1
+    if op == Arm64Op.Bl && (ul_macho_is_stub m ins.imm) != 0
+      st.stub_bl_cnt += 1
+    end
+
+    if op == Arm64Op.Adr || op == Arm64Op.Adrp
+      st.pcrel_cnt += 1
+    elif op == Arm64Op.LdrImm || op == Arm64Op.StrImm || op == Arm64Op.LdrReg || op == Arm64Op.StrReg || op == Arm64Op.LdrLit || op == Arm64Op.Ldp || op == Arm64Op.Stp
+      st.mem_cnt += 1
+    elif op == Arm64Op.Csel || op == Arm64Op.Csinc || op == Arm64Op.Csinv || op == Arm64Op.Csneg || op == Arm64Op.CcmpReg || op == Arm64Op.CcmpImm || op == Arm64Op.CcmnReg || op == Arm64Op.CcmnImm
+      st.cond_cnt += 1
+    elif op == Arm64Op.B || op == Arm64Op.Bl || op == Arm64Op.BCond || op == Arm64Op.Cbz || op == Arm64Op.Cbnz || op == Arm64Op.Tbz || op == Arm64Op.Tbnz || op == Arm64Op.Ret
+      st.branch_cnt += 1
+    elif op == Arm64Op.Svc
+      st.svc_cnt += 1
+    elif op == Arm64Op.Nop || op == Arm64Op.Brk || op == Arm64Op.Udf
+      st.nop_trap_cnt += 1
+    else
+      st.arith_logic_cnt += 1
+    end
+  end
+
+  return st
+end
+
+io ul_audit_format (m:UlMachO, st:UlAuditStats, out:bytes)
+  bytes_push out "ultralift audit (Mach-O 64-bit ARM64)\n"
+  bytes_push out "  file_bytes: "
+  bytes_push_i64 out (bytes_len m.raw)
+  bytes_push out "\n  text_section: "
+  ul_push_hex out m.text_vmaddr
+  bytes_push out ".."
+  ul_push_hex out (m.text_vmaddr + m.text_size)
+  bytes_push out " ("
+  bytes_push_i64 out m.text_size
+  bytes_push out " bytes, "
+  bytes_push_i64 out st.total_insns
+  bytes_push out " insns)\n"
+
+  bytes_push out "  entry_point: "
+  if m.has_entry != 0
+    ul_push_hex out m.entry_vmaddr
+    en = ul_macho_symbol_name_at m m.entry_vmaddr
+    if en != 0
+      bytes_push out " ("
+      bytes_push out en
+      bytes_push out ")"
+    end
+  else
+    bytes_push out "none"
+  end
+  bytes_push out "\n  segments: "
+  bytes_push_i64 out (vec_len m.segments)
+  bytes_push out "  sections: "
+  bytes_push_i64 out (vec_len m.sections)
+  bytes_push out "  symbols: "
+  bytes_push_i64 out (vec_len m.symbols)
+  bytes_push out "  functions: "
+  bytes_push_i64 out (vec_len m.fn_starts)
+  bytes_push out "\n"
+
+  # Dylibs
+  ndylib = vec_len m.dylibs
+  bytes_push out "  dylibs ("
+  bytes_push_i64 out ndylib
+  bytes_push out "):"
+  if ndylib == 0
+    bytes_push out " none (standalone static binary)\n"
+  else
+    bytes_push out "\n"
+    for i in 0..ndylib
+      bytes_push out "    - "
+      bytes_push out (vec_get m.dylibs i)
+      bytes_push out "\n"
+    end
+  end
+
+  # Stubs count
+  nstubs = if m.stubs_vmaddr >= 0 && m.stubs_stride > 0 then (m.stubs_size / m.stubs_stride) else 0 end
+  bytes_push out "  dylib_stubs: "
+  bytes_push_i64 out nstubs
+  bytes_push out "  stub_bl_sites: "
+  bytes_push_i64 out st.stub_bl_cnt
+  bytes_push out "\n"
+
+  # Sections table
+  bytes_push out "  sections_detail:\n"
+  for i in 0..(vec_len m.sections)
+    sc:UlSection = vec_get m.sections i
+    bytes_push out "    "
+    bytes_push out sc.segname
+    bytes_push out ","
+    bytes_push out sc.sectname
+    bytes_push out " addr="
+    ul_push_hex out sc.addr
+    bytes_push out " size="
+    bytes_push_i64 out sc.size
+    bytes_push out "\n"
+  end
+
+  # Instruction coverage
+  unsup_total = st.total_insns - st.liftable_insns
+  decoded_total = st.liftable_insns + st.indirect_cnt
+  bytes_push out "  instruction_coverage:\n"
+  bytes_push out "    decoded_total:   "
+  bytes_push_i64 out decoded_total
+  bytes_push out " / "
+  bytes_push_i64 out st.total_insns
+  bytes_push out " ("
+  _ul_push_pct out decoded_total st.total_insns
+  bytes_push out ")\n"
+  bytes_push out "    liftable_scalar: "
+  bytes_push_i64 out st.liftable_insns
+  bytes_push out " / "
+  bytes_push_i64 out st.total_insns
+  bytes_push out " ("
+  _ul_push_pct out st.liftable_insns st.total_insns
+  bytes_push out ")\n"
+  bytes_push out "      arith/logic/bit/mov: "
+  bytes_push_i64 out st.arith_logic_cnt
+  bytes_push out "\n      adr/adrp:            "
+  bytes_push_i64 out st.pcrel_cnt
+  bytes_push out "\n      mem_ld/st/pair:      "
+  bytes_push_i64 out st.mem_cnt
+  bytes_push out "\n      csel/ccmp:           "
+  bytes_push_i64 out st.cond_cnt
+  bytes_push out "\n      branch/bl/ret:       "
+  bytes_push_i64 out st.branch_cnt
+  bytes_push out "\n      svc:                 "
+  bytes_push_i64 out st.svc_cnt
+  bytes_push out "\n      nop/brk/udf:         "
+  bytes_push_i64 out st.nop_trap_cnt
+  bytes_push out "\n    unliftable:      "
+  bytes_push_i64 out unsup_total
+  bytes_push out " / "
+  bytes_push_i64 out st.total_insns
+  bytes_push out " ("
+  _ul_push_pct out unsup_total st.total_insns
+  bytes_push out ")\n"
+  bytes_push out "      simd/fp:             "
+  bytes_push_i64 out st.simd_cnt
+  bytes_push out "\n      indirect_br/blr:     "
+  bytes_push_i64 out st.indirect_cnt
+  bytes_push out "\n      atomic/exclusive:    "
+  bytes_push_i64 out st.atomic_cnt
+  bytes_push out "\n      sysreg/exception:    "
+  bytes_push_i64 out st.sysreg_cnt
+  bytes_push out "\n      unknown_opcode:      "
+  bytes_push_i64 out st.unknown_cnt
+  bytes_push out "\n"
+
+  nsamp = vec_len st.sample_unk_pcs
+  if nsamp > 0
+    bytes_push out "    sample_unknown_opcodes:\n"
+    for i in 0..nsamp
+      bytes_push out "      "
+      ul_push_hex out (vec_get st.sample_unk_pcs i)
+      bytes_push out ": "
+      ul_push_hex32 out (vec_get st.sample_unk_words i)
+      bytes_push out "\n"
+    end
+  end
+
+  return 0
+end

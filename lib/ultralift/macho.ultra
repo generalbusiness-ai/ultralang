@@ -1,0 +1,577 @@
+# UltraLang Pure Standard Library: ultralift/macho
+# Fail-closed 64-bit ARM64 Mach-O binary parser for RFD0016 (`ultra reconstruct`).
+# Pure UltraLang, zero extern/C dependencies.
+
+const UL_MH_MAGIC_64 = 0xfeedfacf
+const UL_CPU_TYPE_ARM64 = 0x0100000c
+const UL_MH_EXECUTE = 2
+
+const UL_LC_SYMTAB = 0x02
+const UL_LC_UNIXTHREAD = 0x05
+const UL_LC_DYSYMTAB = 0x0b
+const UL_LC_LOAD_DYLIB = 0x0c
+const UL_LC_SEGMENT_64 = 0x19
+const UL_LC_FUNCTION_STARTS = 0x26
+const UL_LC_LOAD_WEAK_DYLIB = 0x80000018
+const UL_LC_REEXPORT_DYLIB = 0x8000001f
+const UL_LC_MAIN = 0x80000028
+
+struct UlSegment
+  name: i64        # bytes
+  vmaddr: i64
+  vmsize: i64
+  fileoff: i64
+  filesize: i64
+  maxprot: i64
+  initprot: i64
+  nsects: i64
+end
+
+struct UlSection
+  sectname: i64    # bytes
+  segname: i64     # bytes
+  addr: i64
+  size: i64
+  offset: i64
+  flags: i64
+  reserved1: i64
+  reserved2: i64
+  ordinal: i64     # 1-based global section index
+end
+
+struct UlSymbol
+  name: i64        # bytes
+  addr: i64
+  n_type: i64
+  n_sect: i64
+end
+
+struct UlMachO
+  ok: i64
+  err: i64               # bytes diagnostic
+  raw: i64               # bytes original file image
+  filetype: i64
+  flags: i64
+  segments: i64          # vec<UlSegment>
+  sections: i64          # vec<UlSection>
+  symbols: i64           # vec<UlSymbol>
+  sym_by_name: i64       # map<name -> addr>
+  sym_by_addr: i64       # map<hex_addr -> idx in symbols>
+  stub_by_addr: i64      # map<hex_addr -> bytes name>
+  dylibs: i64            # vec<bytes>
+  fn_starts: i64         # vec<i64> sorted unique function start vmaddrs
+  fn_start_map: i64      # map<hex_addr -> 1>
+  text_seg_vmaddr: i64
+  text_vmaddr: i64
+  text_size: i64
+  text_fileoff: i64
+  text_sect_ord: i64
+  stubs_vmaddr: i64
+  stubs_size: i64
+  stubs_reserved1: i64
+  stubs_stride: i64
+  entry_vmaddr: i64
+  has_entry: i64
+  symoff: i64
+  nsyms: i64
+  stroff: i64
+  strsize: i64
+  indirectsymoff: i64
+  nindirectsyms: i64
+  fnstarts_off: i64
+  fnstarts_size: i64
+end
+
+io _ul_span_ok (total, off, len)
+  if off < 0 || len < 0 || total < 0; return 0; end
+  if off > total || len > total - off; return 0; end
+  return 1
+end
+
+io _ul_u32 (p, off)
+  return ptr_read_u32 p off
+end
+
+io _ul_u64 (p, off)
+  return ptr_read_i64 p off
+end
+
+io _ul_read_fixed16 (p, off)
+  out = bytes_new 16
+  i = 0
+  while i < 16
+    c = ptr_read_u8 p (off + i)
+    if c == 0; break; end
+    bytes_push_u8 out c
+    i += 1
+  end
+  return out
+end
+
+io _ul_read_cstr_bounded (p, off, stop)
+  if off < 0 || off >= stop; return 0; end
+  cur = off
+  while cur < stop && (ptr_read_u8 p cur) != 0
+    cur += 1
+  end
+  if cur >= stop; return 0; end
+  out = bytes_new (cur - off + 1)
+  if cur > off
+    bytes_push out (p + off) (cur - off)
+  end
+  return out
+end
+
+io ul_hex_key (addr, out:bytes)
+  bytes_clear out
+  hex = "0123456789abcdef"
+  i = 60
+  while i >= 0
+    nib = (ushr addr i) & 15
+    bytes_push_u8 out (ptr_read_u8 hex nib)
+    i -= 4
+  end
+  return out
+end
+
+io ul_push_hex (out:bytes, val)
+  hex = "0123456789abcdef"
+  bytes_push out "0x"
+  started = 0
+  i = 60
+  while i >= 0
+    nib = (ushr val i) & 15
+    if nib != 0 || started != 0 || i == 0
+      bytes_push_u8 out (ptr_read_u8 hex nib)
+      started = 1
+    end
+    i -= 4
+  end
+  return 0
+end
+
+io ul_push_hex32 (out:bytes, val)
+  hex = "0123456789abcdef"
+  bytes_push out "0x"
+  i = 28
+  while i >= 0
+    nib = (ushr val i) & 15
+    bytes_push_u8 out (ptr_read_u8 hex nib)
+    i -= 4
+  end
+  return 0
+end
+
+io _ul_macho_fail (m:UlMachO, msg_p, msg_l)
+  m.ok = 0
+  bytes_clear m.err
+  bytes_push m.err msg_p msg_l
+  return m
+end
+
+io _ul_add_fn_start (m:UlMachO, addr, key:bytes)
+  if addr < m.text_vmaddr || addr >= m.text_vmaddr + m.text_size
+    return 0
+  end
+  if ((addr - m.text_vmaddr) & 3) != 0
+    return 0
+  end
+  ul_hex_key addr key
+  if (map_has m.fn_start_map key) == 0
+    map_set_i64 m.fn_start_map key 1
+    vec_push m.fn_starts addr
+  end
+  return 1
+end
+
+io ul_macho_parse (raw:bytes)
+  m = alloc UlMachO
+  m.ok = 0
+  m.err = bytes_new 128
+  m.raw = raw
+  m.segments = vec_new 8
+  m.sections = vec_new 16
+  m.symbols = vec_new 64
+  m.sym_by_name = map_new
+  m.sym_by_addr = map_new
+  m.stub_by_addr = map_new
+  m.dylibs = vec_new 8
+  m.fn_starts = vec_new 64
+  m.fn_start_map = map_new
+  m.text_seg_vmaddr = -1
+  m.text_vmaddr = -1
+  m.text_size = 0
+  m.text_fileoff = 0
+  m.text_sect_ord = 0
+  m.stubs_vmaddr = -1
+  m.stubs_size = 0
+  m.stubs_reserved1 = 0
+  m.stubs_stride = 0
+  m.entry_vmaddr = -1
+  m.has_entry = 0
+  m.symoff = 0
+  m.nsyms = 0
+  m.stroff = 0
+  m.strsize = 0
+  m.indirectsymoff = 0
+  m.nindirectsyms = 0
+  m.fnstarts_off = 0
+  m.fnstarts_size = 0
+
+  if raw == 0
+    return _ul_macho_fail m "empty input buffer" 18
+  end
+  n = bytes_len raw
+  p = bytes_ptr raw
+  if n < 32
+    return _ul_macho_fail m "truncated Mach-O header (< 32 bytes)" 36
+  end
+  magic = _ul_u32 p 0
+  if magic != UL_MH_MAGIC_64
+    return _ul_macho_fail m "unsupported binary format: expected 64-bit Mach-O (0xfeedfacf)" 62
+  end
+  cputype = _ul_u32 p 4
+  if cputype != UL_CPU_TYPE_ARM64
+    return _ul_macho_fail m "unsupported Mach-O CPU architecture: expected ARM64 (0x0100000c)" 64
+  end
+  filetype = _ul_u32 p 12
+  if filetype != UL_MH_EXECUTE
+    return _ul_macho_fail m "unsupported Mach-O filetype: expected MH_EXECUTE (2)" 52
+  end
+  m.filetype = filetype
+  ncmds = _ul_u32 p 16
+  sizeofcmds = _ul_u32 p 20
+  m.flags = _ul_u32 p 24
+  if (_ul_span_ok n 32 sizeofcmds) == 0 || ncmds == 0 || ncmds > sizeofcmds / 8
+    return _ul_macho_fail m "invalid Mach-O load command table bounds" 40
+  end
+
+  stop = 32 + sizeofcmds
+  cur = 32
+  entryoff = -1
+  unixthread_pc = -1
+  sect_ord = 0
+
+  for ci in 0..ncmds
+    if (_ul_span_ok stop cur 8) == 0
+      return _ul_macho_fail m "truncated Mach-O load command header" 36
+    end
+    cmd = _ul_u32 p cur
+    cmdsize = _ul_u32 p (cur + 4)
+    if cmdsize < 8 || (cmdsize & 7) != 0 || (_ul_span_ok stop cur cmdsize) == 0
+      return _ul_macho_fail m "malformed Mach-O load command size" 34
+    end
+
+    if cmd == UL_LC_SEGMENT_64
+      if cmdsize < 72
+        return _ul_macho_fail m "truncated LC_SEGMENT_64 command" 31
+      end
+      seg = alloc UlSegment
+      seg.name = _ul_read_fixed16 p (cur + 8)
+      seg.vmaddr = _ul_u64 p (cur + 24)
+      seg.vmsize = _ul_u64 p (cur + 32)
+      seg.fileoff = _ul_u64 p (cur + 40)
+      seg.filesize = _ul_u64 p (cur + 48)
+      seg.maxprot = _ul_u32 p (cur + 56)
+      seg.initprot = _ul_u32 p (cur + 60)
+      seg.nsects = _ul_u32 p (cur + 64)
+      if seg.nsects < 0 || cmdsize != 72 + seg.nsects * 80
+        return _ul_macho_fail m "malformed LC_SEGMENT_64 section count" 37
+      end
+      if (ult seg.vmsize seg.filesize) != 0 || (_ul_span_ok n seg.fileoff seg.filesize) == 0
+        return _ul_macho_fail m "out-of-bounds LC_SEGMENT_64 file span" 37
+      end
+      if (str_eq seg.name "__TEXT") != 0
+        m.text_seg_vmaddr = seg.vmaddr
+      end
+      vec_push m.segments seg
+
+      for si in 0..seg.nsects
+        so = cur + 72 + si * 80
+        sect_ord += 1
+        sc = alloc UlSection
+        sc.sectname = _ul_read_fixed16 p so
+        sc.segname = _ul_read_fixed16 p (so + 16)
+        sc.addr = _ul_u64 p (so + 32)
+        sc.size = _ul_u64 p (so + 40)
+        sc.offset = _ul_u32 p (so + 48)
+        sc.flags = _ul_u32 p (so + 64)
+        sc.reserved1 = _ul_u32 p (so + 68)
+        sc.reserved2 = _ul_u32 p (so + 72)
+        sc.ordinal = sect_ord
+        stype = sc.flags & 0xff
+        # S_ZEROFILL(1), S_GB_ZEROFILL(12), S_THREAD_LOCAL_ZEROFILL(18) have no file backing
+        backed = stype != 1 && stype != 12 && stype != 18
+        if backed && sc.size > 0
+          if (_ul_span_ok n sc.offset sc.size) == 0
+            return _ul_macho_fail m "out-of-bounds Mach-O section file span" 38
+          end
+        end
+        if (str_eq sc.segname "__TEXT") != 0 && (str_eq sc.sectname "__text") != 0
+          if (sc.size & 3) != 0 || sc.size == 0
+            return _ul_macho_fail m "invalid __TEXT,__text section size" 34
+          end
+          m.text_vmaddr = sc.addr
+          m.text_size = sc.size
+          m.text_fileoff = sc.offset
+          m.text_sect_ord = sect_ord
+        end
+        if (str_eq sc.segname "__TEXT") != 0 && (str_eq sc.sectname "__stubs") != 0
+          m.stubs_vmaddr = sc.addr
+          m.stubs_size = sc.size
+          m.stubs_reserved1 = sc.reserved1
+          m.stubs_stride = if sc.reserved2 > 0 then sc.reserved2 else 12 end
+        end
+        vec_push m.sections sc
+      end
+    elif cmd == UL_LC_MAIN
+      if cmdsize != 24
+        return _ul_macho_fail m "malformed LC_MAIN command size" 30
+      end
+      entryoff = _ul_u64 p (cur + 8)
+    elif cmd == UL_LC_UNIXTHREAD
+      if cmdsize >= 16 + 33 * 8
+        flavor = _ul_u32 p (cur + 8)
+        if flavor == 6
+          unixthread_pc = _ul_u64 p (cur + 16 + 32 * 8)
+        end
+      end
+    elif cmd == UL_LC_SYMTAB
+      if cmdsize != 24
+        return _ul_macho_fail m "malformed LC_SYMTAB command size" 32
+      end
+      m.symoff = _ul_u32 p (cur + 8)
+      m.nsyms = _ul_u32 p (cur + 12)
+      m.stroff = _ul_u32 p (cur + 16)
+      m.strsize = _ul_u32 p (cur + 20)
+      if (_ul_span_ok n m.symoff (m.nsyms * 16)) == 0 || (_ul_span_ok n m.stroff m.strsize) == 0
+        return _ul_macho_fail m "out-of-bounds LC_SYMTAB table" 29
+      end
+    elif cmd == UL_LC_DYSYMTAB
+      if cmdsize != 80
+        return _ul_macho_fail m "malformed LC_DYSYMTAB command size" 34
+      end
+      m.indirectsymoff = _ul_u32 p (cur + 56)
+      m.nindirectsyms = _ul_u32 p (cur + 60)
+      if m.nindirectsyms > 0 && (_ul_span_ok n m.indirectsymoff (m.nindirectsyms * 4)) == 0
+        return _ul_macho_fail m "out-of-bounds LC_DYSYMTAB indirect symbol table" 47
+      end
+    elif cmd == UL_LC_FUNCTION_STARTS
+      if cmdsize != 16
+        return _ul_macho_fail m "malformed LC_FUNCTION_STARTS command size" 41
+      end
+      m.fnstarts_off = _ul_u32 p (cur + 8)
+      m.fnstarts_size = _ul_u32 p (cur + 12)
+      if m.fnstarts_size > 0 && (_ul_span_ok n m.fnstarts_off m.fnstarts_size) == 0
+        return _ul_macho_fail m "out-of-bounds LC_FUNCTION_STARTS table" 38
+      end
+    elif cmd == UL_LC_LOAD_DYLIB || cmd == UL_LC_LOAD_WEAK_DYLIB || cmd == UL_LC_REEXPORT_DYLIB
+      if cmdsize < 24
+        return _ul_macho_fail m "malformed LC_LOAD_DYLIB command" 31
+      end
+      noff = _ul_u32 p (cur + 8)
+      if noff < 24 || noff >= cmdsize
+        return _ul_macho_fail m "invalid LC_LOAD_DYLIB name offset" 33
+      end
+      dname = _ul_read_cstr_bounded p (cur + noff) (cur + cmdsize)
+      if dname == 0
+        return _ul_macho_fail m "unterminated LC_LOAD_DYLIB path" 31
+      end
+      vec_push m.dylibs dname
+    end
+
+    cur += cmdsize
+  end
+
+  if cur != stop
+    return _ul_macho_fail m "Mach-O load commands did not fill sizeofcmds" 44
+  end
+  if m.text_vmaddr < 0 || m.text_seg_vmaddr < 0
+    return _ul_macho_fail m "Mach-O binary is missing __TEXT,__text section" 46
+  end
+
+  # Resolve entry point
+  if entryoff >= 0
+    ev = m.text_seg_vmaddr + entryoff
+    if ev < m.text_vmaddr || ev >= m.text_vmaddr + m.text_size || ((ev - m.text_vmaddr) & 3) != 0
+      return _ul_macho_fail m "LC_MAIN entry point falls outside __TEXT,__text or is unaligned" 63
+    end
+    m.entry_vmaddr = ev
+    m.has_entry = 1
+  elif unixthread_pc >= 0
+    if unixthread_pc < m.text_vmaddr || unixthread_pc >= m.text_vmaddr + m.text_size || ((unixthread_pc - m.text_vmaddr) & 3) != 0
+      return _ul_macho_fail m "LC_UNIXTHREAD entry point falls outside __TEXT,__text" 53
+    end
+    m.entry_vmaddr = unixthread_pc
+    m.has_entry = 1
+  end
+
+  # Parse LC_SYMTAB entries
+  key = bytes_new 16
+  str_stop = m.stroff + m.strsize
+  for si in 0..m.nsyms
+    so = m.symoff + si * 16
+    strx = _ul_u32 p so
+    ntype = ptr_read_u8 p (so + 4)
+    nsect = ptr_read_u8 p (so + 5)
+    nval = _ul_u64 p (so + 8)
+    sym = alloc UlSymbol
+    if m.strsize > 0 && strx < m.strsize
+      nm = _ul_read_cstr_bounded p (m.stroff + strx) str_stop
+      sym.name = if nm != 0 then nm else (bytes_new 1) end
+    else
+      sym.name = bytes_new 1
+    end
+    sym.addr = nval
+    sym.n_type = ntype
+    sym.n_sect = nsect
+    idx = vec_len m.symbols
+    vec_push m.symbols sym
+
+    # Record non-STAB defined symbols
+    if (ntype & 0xe0) == 0 && (ntype & 0x0e) == 0x0e && (bytes_len sym.name) > 0
+      if (map_has m.sym_by_name sym.name) == 0
+        map_set_i64 m.sym_by_name sym.name nval
+      end
+      ul_hex_key nval key
+      if (map_has m.sym_by_addr key) == 0
+        map_set_i64 m.sym_by_addr key idx
+      end
+      if nsect == m.text_sect_ord
+        _ul_add_fn_start m nval key
+      end
+    end
+  end
+
+  # Parse LC_FUNCTION_STARTS ULEB128 deltas (crucial for stripped binaries)
+  if m.fnstarts_size > 0
+    fcur = m.fnstarts_off
+    fstop = m.fnstarts_off + m.fnstarts_size
+    faddr = m.text_seg_vmaddr
+    while fcur < fstop
+      delta = 0
+      shift = 0
+      while fcur < fstop
+        b = ptr_read_u8 p fcur
+        fcur += 1
+        if shift < 63
+          delta |= (b & 0x7f) << shift
+        end
+        shift += 7
+        if (b & 0x80) == 0; break; end
+      end
+      if delta == 0; break; end
+      faddr += delta
+      _ul_add_fn_start m faddr key
+    end
+  end
+
+  if m.has_entry != 0
+    _ul_add_fn_start m m.entry_vmaddr key
+  end
+  vec_sort m.fn_starts
+
+  # Map __TEXT,__stubs entries via LC_DYSYMTAB indirect symbol table
+  if m.stubs_vmaddr >= 0 && m.stubs_size > 0 && m.stubs_stride > 0 && m.nindirectsyms > 0
+    nstubs = m.stubs_size / m.stubs_stride
+    for k in 0..nstubs
+      ind_i = m.stubs_reserved1 + k
+      if ind_i >= 0 && ind_i < m.nindirectsyms
+        sym_idx = _ul_u32 p (m.indirectsymoff + ind_i * 4)
+        if sym_idx >= 0 && sym_idx < (vec_len m.symbols)
+          sym:UlSymbol = vec_get m.symbols sym_idx
+          saddr = m.stubs_vmaddr + k * m.stubs_stride
+          ul_hex_key saddr key
+          map_set m.stub_by_addr key sym.name
+        end
+      end
+    end
+  end
+
+  m.ok = 1
+  return m
+end
+
+io ul_macho_read_u32_va (m:UlMachO, va)
+  if va < m.text_vmaddr || va + 4 > m.text_vmaddr + m.text_size
+    return -1
+  end
+  off = m.text_fileoff + (va - m.text_vmaddr)
+  return ptr_read_u32 (bytes_ptr m.raw) off
+end
+
+io ul_macho_lookup_symbol (m:UlMachO, name_p, name_l)
+  if (map_has m.sym_by_name name_p name_l) != 0
+    return map_get_i64 m.sym_by_name name_p name_l (-1)
+  end
+  # Also accept symbol name without leading Mach-O underscore
+  alt = bytes_new (name_l + 2)
+  bytes_push_u8 alt '_'
+  bytes_push alt name_p name_l
+  if (map_has m.sym_by_name alt) != 0
+    return map_get_i64 m.sym_by_name alt (-1)
+  end
+  return -1
+end
+
+io ul_macho_symbol_name_at (m:UlMachO, va)
+  key = bytes_new 16
+  ul_hex_key va key
+  if (map_has m.sym_by_addr key) != 0
+    idx = map_get_i64 m.sym_by_addr key (-1)
+    if idx >= 0 && idx < (vec_len m.symbols)
+      sym:UlSymbol = vec_get m.symbols idx
+      return sym.name
+    end
+  end
+  return 0
+end
+
+io ul_macho_stub_name_at (m:UlMachO, va)
+  key = bytes_new 16
+  ul_hex_key va key
+  if (map_has m.stub_by_addr key) != 0
+    sp = map_get_ptr m.stub_by_addr key
+    sl = map_get_len m.stub_by_addr key
+    out = bytes_new (sl + 1)
+    bytes_push out sp sl
+    return out
+  end
+  return 0
+end
+
+io ul_macho_is_stub (m:UlMachO, va)
+  if m.stubs_vmaddr < 0 || m.stubs_size <= 0; return 0; end
+  if va >= m.stubs_vmaddr && va < m.stubs_vmaddr + m.stubs_size
+    return 1
+  end
+  return 0
+end
+
+io ul_macho_is_fn_start (m:UlMachO, va)
+  key = bytes_new 16
+  ul_hex_key va key
+  return map_has m.fn_start_map key
+end
+
+# Returns the end address (exclusive) of the function starting at `start_va`,
+# using sorted fn_starts boundaries (or end of __text if last function).
+io ul_macho_fn_end (m:UlMachO, start_va)
+  text_end = m.text_vmaddr + m.text_size
+  starts:vec = m.fn_starts
+  n = vec_len starts
+  lo = 0
+  hi = n
+  while lo < hi
+    mid = lo + ((hi - lo) >> 1)
+    if (vec_get starts mid) <= start_va
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  if lo < n
+    return vec_get starts lo
+  end
+  return text_end
+end

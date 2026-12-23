@@ -1,0 +1,352 @@
+# Comprehensive End-to-End Test Suite for RFD0016 (`lib/ultralift/`).
+# Synthesizes ARM64 Mach-O binaries in pure Ultra, lifts them with `ultralift`,
+# compiles the lifted `.ultra` to the native host target, EXECUTES the rebuilt
+# binary, and asserts exact runtime exit codes and stdout!
+
+use ultralift
+use binfmt/arm64
+use binfmt/macho
+use compiler/ir
+use compiler/targets
+use cli/host
+use cli/argv
+use cli/process
+
+io _e2e_lift_compile_run (code:bytes, data:bytes)
+  exe = bytes_new 4096
+  macho_build_arm64_exe code data exe
+  m:UlMachO = ul_macho_parse exe
+  assert_eq m.ok 1
+  res:UlLiftResult = ul_lift_macho m (ul_lift_options_default)
+  assert_eq res.ok 1
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr res.code) (bytes_len res.code)) 1
+  target = native_host_target
+  assert (target >= 0)
+  img:bytes = native_host_emit u target
+  assert (img != 0 && (bytes_len img) > 0)
+  out:NativePathLaunchOutcome = native_process_image img (native_argv_new) (native_process_parent)
+  assert_eq out.phase 3
+  assert_eq out.cleanup_status 0
+  return out.operation_status
+end
+
+io _e2e_lift_compile_run_stdout (code:bytes, data:bytes, captured:bytes)
+  exe = bytes_new 4096
+  macho_build_arm64_exe code data exe
+  m:UlMachO = ul_macho_parse exe
+  assert_eq m.ok 1
+  res:UlLiftResult = ul_lift_macho m (ul_lift_options_default)
+  assert_eq res.ok 1
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr res.code) (bytes_len res.code)) 1
+  target = native_host_target
+  assert (target >= 0)
+  img:bytes = native_host_emit u target
+  assert (img != 0 && (bytes_len img) > 0)
+  art:NativeSealedArtifact = native_artifact_seal img (native_process_parent)
+  assert (art.cap > 0)
+  out:NativePathLaunchOutcome = art.outcome
+  p:bytes = out.path
+  rc = proc_exec (bytes_ptr p) (bytes_len p) captured
+  native_artifact_dispose art
+  return rc
+end
+
+test e2e_arith_bitmasks_shifts_mul_div
+  # Compute:
+  #   x1 = 0x12345678
+  #   x2 = (x1 >> 8) & 0xff       => 0x56 (86)
+  #   x3 = ((x2 * 7) - 500) / 3   => (602 - 500) / 3 = 34
+  #   x4 = (x3 << 2) ^ 0x55       => 136 ^ 85 = 221
+  #   exit(x4) => 221
+  code = bytes_new 128
+  arm64_movz code 1 0x5678 0
+  arm64_movk code 1 0x1234 1
+  arm64_lsr_imm code 2 1 8
+  # AND X2, X2, #0xff (N=1, immr=0, imms=7 -> 0x92401c42)
+  arm64_emit code 0x92401c42
+  arm64_movz code 3 7 0
+  arm64_mul code 2 2 3
+  arm64_sub_imm code 2 2 500
+  arm64_movz code 3 3 0
+  arm64_udiv code 3 2 3
+  arm64_lsl_imm code 4 3 2
+  # EOR X0, X4, #0x55 (0x55 = 0b01010101 -> movz + eor reg)
+  arm64_movz code 5 0x55 0
+  arm64_eor code 0 4 5
+  arm64_movz code 16 1 0
+  arm64_emit code 0xd4001001 # svc #0x80 (SYS_exit)
+
+  rc = _e2e_lift_compile_run code (bytes_new 8)
+  assert_eq rc 221
+end
+
+test e2e_nzcv_flags_and_csel_csinc_csinv_csneg_cset
+  # Test signed vs unsigned comparisons + CSEL / CSINC / CSET:
+  #   x1 = -5 (0xfffffffffffffffb), x2 = 3
+  #   cmp x1, x2
+  #   signed LT => true (+10), unsigned HI => true (+20), EQ => false (+0)
+  #   cset x3, lt       => 1
+  #   cset x4, hi       => 1
+  #   cset x5, eq       => 0
+  #   csel x6, x7(100), x8(50), lt => 100
+  #   csinc x9, x8(50), x8(50), eq => 51 (since EQ is false -> rm + 1)
+  #   exit(x3*10 + x4*20 + x5*40 + x6 + x9) => 10 + 20 + 0 + 100 + 51 = 181
+  code = bytes_new 128
+  arm64_movn code 1 4 0            # x1 = -5
+  arm64_movz code 2 3 0            # x2 = 3
+  arm64_movz code 7 100 0
+  arm64_movz code 8 50 0
+  arm64_cmp code 1 2               # cmp x1, x2
+  arm64_cset code 3 11             # cset x3, lt (1)
+  arm64_cset code 4 8              # cset x4, hi (1)
+  arm64_cset code 5 0              # cset x5, eq (0)
+  arm64_csel code 6 7 8 11         # csel x6, x7, x8, lt (100)
+  # CSINC X9, X8, X8, EQ: 0x9a880509
+  arm64_emit code 0x9a880509       # x9 = 51
+  arm64_movz code 10 10 0
+  arm64_mul code 3 3 10            # 10
+  arm64_movz code 10 20 0
+  arm64_mul code 4 4 10            # 20
+  arm64_movz code 10 40 0
+  arm64_mul code 5 5 10            # 0
+  arm64_add code 0 3 4             # 30
+  arm64_add code 0 0 5             # 30
+  arm64_add code 0 0 6             # 130
+  arm64_add code 0 0 9             # 181
+  arm64_movz code 16 1 0
+  arm64_emit code 0xd4001001       # svc #0x80
+
+  rc = _e2e_lift_compile_run code (bytes_new 8)
+  assert_eq rc 181
+end
+
+test e2e_loops_backedges_cbnz_and_tbnz
+  # Count sum of odd numbers from 1..19 (= 100) using TBNZ + B.cond back-edge:
+  #   x1 = 1, x2 = 0
+  #   loop (8): tbz x1, #0, skip (+8 -> 16)
+  #   12: add x2, x2, x1
+  #   skip (16): add x1, x1, #1
+  #   20: cmp x1, #20
+  #   24: b.lt loop (-16 -> 8)
+  #   28: mov x0, x2; mov x16, #1; svc #0x80
+  code = bytes_new 128
+  arm64_movz code 1 1 0            # 0
+  arm64_movz code 2 0 0            # 4
+  # 8: TBZ X1, #0, +8 (imm14 = +2 -> 0x36000041)
+  arm64_emit code 0x36000041       # 8
+  arm64_add code 2 2 1             # 12
+  arm64_add_imm code 1 1 1         # 16
+  arm64_cmp_imm code 1 20          # 20
+  arm64_b_cond code 11 (-16)       # 24: b.lt -> 8
+  arm64_mov_reg code 0 2           # 28
+  arm64_movz code 16 1 0           # 32
+  arm64_emit code 0xd4001001       # 36
+
+  rc = _e2e_lift_compile_run code (bytes_new 8)
+  assert_eq rc 100
+end
+
+test e2e_recursive_bl_ret_and_stack_frames
+  # Recursive fib(11) = 89 with real STP/LDP pre/post-indexed stack frames!
+  #   entry (0): mov x0, #11; bl fib (+12 -> 16); mov x16, #1; svc #0x80
+  #   fib (16):
+  #     16: cmp x0, #1
+  #     20: b.gt rec (+8 -> 28)
+  #     24: ret
+  #     rec (28):
+  #     28: stp x19, x20, [sp, #-32]!   (0xa9be53f3)
+  #     32: stp x29, x30, [sp, #16]     (0xa9017bfd)
+  #     36: mov x19, x0
+  #     40: sub x0, x19, #1
+  #     44: bl fib (-28 -> 16)
+  #     48: mov x20, x0
+  #     52: sub x0, x19, #2
+  #     56: bl fib (-40 -> 16)
+  #     60: add x0, x0, x20
+  #     64: ldp x29, x30, [sp, #16]     (0xa9417bfd)
+  #     68: ldp x19, x20, [sp], #32     (0xa8c253f3)
+  #     72: ret
+  code = bytes_new 128
+  arm64_movz code 0 11 0           # 0
+  arm64_bl code 12                 # 4 -> 16
+  arm64_movz code 16 1 0           # 8
+  arm64_emit code 0xd4001001       # 12
+  # fib at 16:
+  arm64_cmp_imm code 0 1           # 16
+  arm64_b_cond code 12 8           # 20: b.gt -> 28
+  arm64_ret code                   # 24
+  arm64_emit code 0xa9be53f3       # 28: stp x19, x20, [sp, #-32]!
+  arm64_emit code 0xa9017bfd       # 32: stp x29, x30, [sp, #16]
+  arm64_mov_reg code 19 0          # 36
+  arm64_sub_imm code 0 19 1        # 40
+  arm64_bl code (-28)              # 44 -> 16
+  arm64_mov_reg code 20 0          # 48
+  arm64_sub_imm code 0 19 2        # 52
+  arm64_bl code (-40)              # 56 -> 16
+  arm64_add code 0 0 20            # 60
+  arm64_emit code 0xa9417bfd       # 64: ldp x29, x30, [sp, #16]
+  arm64_emit code 0xa8c253f3       # 68: ldp x19, x20, [sp], #32
+  arm64_ret code                   # 72
+
+  rc = _e2e_lift_compile_run code (bytes_new 8)
+  assert_eq rc 89
+end
+
+test e2e_rodata_adr_and_svc_write_stdout
+  # Emit ARM64 Mach-O that writes inline rodata string via ADR + svc #0x80 write + exit(0):
+  #   0:  mov x0, #1
+  #   4:  adr x1, +24 (-> offset 28: "hello-ultralift\n")
+  #   8:  mov x2, #16
+  #   12: mov x16, #4 (SYS_write)
+  #   16: svc #0x80
+  #   20: mov x0, #0
+  #   24: mov x16, #1 (SYS_exit)
+  #   28: svc #0x80
+  #   32: "hello-ultralift\n" (16 bytes)
+  code = bytes_new 64
+  arm64_movz code 0 1 0            # 0
+  # 4: ADR X1, +28 (immlo=0, immhi=7 -> 0x100000e1)
+  arm64_emit code 0x100000e1       # 4 -> 4 + 28 = 32
+  arm64_movz code 2 16 0           # 8
+  arm64_movz code 16 4 0           # 12
+  arm64_emit code 0xd4001001       # 16: svc #0x80 (write)
+  arm64_movz code 0 0 0            # 20
+  arm64_movz code 16 1 0           # 24
+  arm64_emit code 0xd4001001       # 28: svc #0x80 (exit)
+  bytes_push code "hello-ultralift\n" # 32..48
+
+  captured = bytes_new 64
+  rc = _e2e_lift_compile_run_stdout code (bytes_new 8) captured
+  assert_eq rc 0
+  assert_eq (str_eq captured "hello-ultralift\n") 1
+end
+
+test e2e_mem_widths_ldur_stur_postindex_and_regoff
+  # Exercises STRB/STRH/STR/STUR/LDRB/LDRH/LDRSW/LDUR + post-index + register-offset:
+  #   sub sp, sp, #32
+  #   mov x1, #0xab; strb w1, [sp, #0]
+  #   mov x2, #0x1234; strh w2, [sp, #2]
+  #   movn x3, #6 (x3 = -7); stur w3, [sp, #8]
+  #   ldrb w4, [sp, #0]            => 0xab (171)
+  #   ldrh w5, [sp, #2]            => 0x1234 -> & 0xff => 0x34 (52)
+  #   ldrsw x6, [sp, #8]           => -7
+  #   add x0, x4, x6               => 171 + (-7) = 164
+  #   and x5, x5, #0xff            => 52
+  #   add x0, x0, x5               => 216
+  #   add sp, sp, #32; exit(216)
+  code = bytes_new 128
+  arm64_sub_imm code 31 31 32      # sub sp, sp, #32
+  arm64_movz code 1 0xab 0
+  # STRB W1, [SP, #0]: 0x390003e1
+  arm64_emit code 0x390003e1
+  arm64_movz code 2 0x1234 0
+  # STRH W2, [SP, #2]: uimm12 = 1 -> 0x790007e2
+  arm64_emit code 0x790007e2
+  arm64_movn code 3 6 0            # x3 = -7
+  # STUR W3, [SP, #8]: imm9 = 8 -> 0xb80083e3
+  arm64_emit code 0xb80083e3
+  # LDRB W4, [SP, #0]: 0x394003e4
+  arm64_emit code 0x394003e4
+  # LDRH W5, [SP, #2]: 0x794007e5
+  arm64_emit code 0x794007e5
+  # LDRSW X6, [SP, #8]: uimm12 = 2 -> 0xb9800be6
+  arm64_emit code 0xb9800be6
+  arm64_add code 0 4 6             # 171 + (-7) = 164
+  arm64_emit code 0x92401ca5       # and x5, x5, #0xff -> 52
+  arm64_add code 0 0 5             # 216
+  arm64_add_imm code 31 31 32
+  arm64_movz code 16 1 0
+  arm64_emit code 0xd4001001       # svc #0x80
+
+  rc = _e2e_lift_compile_run code (bytes_new 8)
+  assert_eq rc 216
+end
+
+test e2e_sdiv_ccmp_ror_and_rev
+  # Exercises SDIV (signed + div-by-0), CCMP, ROR (#imm), REV (64-bit bswap):
+  #   x1 = -100, x2 = 7 => sdiv x3, x1, x2 => -14
+  #   x4 = 0 => sdiv x5, x1, x4 => 0 (ARM64 div-by-0 returns 0, never traps!)
+  #   cmp x1, #0; ccmp x2, #7, #0, lt => both true -> Z=1!
+  #   cset x6, eq => 1
+  #   mov x7, #0x0042; rev x7, x7 -> 0x4200000000000000; ror x7, x7, #56 -> 0x42 (66)
+  #   x0 = (x7 + x3 + x5 + x6) => 66 - 14 + 0 + 1 = 53
+  code = bytes_new 128
+  arm64_movn code 1 99 0           # x1 = -100
+  arm64_movz code 2 7 0            # x2 = 7
+  arm64_sdiv code 3 1 2            # x3 = -14
+  arm64_movz code 4 0 0
+  arm64_sdiv code 5 1 4            # x5 = 0
+  arm64_cmp_imm code 1 0           # cmp x1, #0 (LT true)
+  # CCMP X2, #7, #0, LT (cond=11=0xb, imm5=7, rn=2, nzcv=0):
+  # 0xfa400800 | (7 << 16) | (11 << 12) | (2 << 5) | 0 = 0xfa47b840
+  arm64_emit code 0xfa47b840
+  arm64_cset code 6 0              # cset x6, eq -> 1
+  arm64_movz code 7 0x42 0
+  arm64_rev code 7 7               # 0x4200000000000000
+  arm64_ror_imm code 7 7 56        # 0x42 (66)
+  arm64_add code 0 7 3             # 52
+  arm64_add code 0 0 5             # 52
+  arm64_add code 0 0 6             # 53
+  arm64_movz code 16 1 0
+  arm64_emit code 0xd4001001       # svc #0x80
+
+  rc = _e2e_lift_compile_run code (bytes_new 8)
+  assert_eq rc 53
+end
+
+test e2e_symtab_fn_lookup_and_audit_format
+  # Build a Mach-O with LC_SYMTAB containing `_entry` (off 0) and `_triple_add` (off 12)
+  code = bytes_new 64
+  arm64_movz code 0 7 0            # 0
+  arm64_movz code 16 1 0           # 4
+  arm64_emit code 0xd4001001       # 8
+  # _triple_add(x0, x1): return x0 * 3 + x1 (off 12)
+  arm64_movz code 2 3 0            # 12
+  arm64_emit code 0x9b020400       # 16: madd x0, x0, x2, x1 (rn=0, rm=2, ra=1, rd=0)
+  arm64_ret code                   # 20
+
+  sym_names = bytes_new 32
+  sym_off = vec_new 4
+  sym_len = vec_new 4
+  sym_code = vec_new 4
+  vec_push sym_off (bytes_len sym_names); bytes_push sym_names "entry"; vec_push sym_len 5; vec_push sym_code 0
+  vec_push sym_off (bytes_len sym_names); bytes_push sym_names "triple_add"; vec_push sym_len 10; vec_push sym_code 12
+
+  exe = bytes_new 4096
+  macho_build_arm64_exe_symtab code (bytes_new 8) sym_names sym_off sym_len sym_code exe
+
+  m:UlMachO = ul_macho_parse exe
+  assert_eq m.ok 1
+  # Verify audit formatting
+  ast:UlAuditStats = ul_audit_compute m
+  rep = bytes_new 1024
+  ul_audit_format m ast rep
+  assert ((mem_find (bytes_ptr rep) (bytes_len rep) "100.00%" 7) >= 0)
+
+  # Lift by symbol name (without leading underscore -> auto-matches `_triple_add`)
+  opt:UlLiftOptions = ul_lift_options_default
+  bytes_push opt.fn_name "triple_add"
+  res:UlLiftResult = ul_lift_macho m opt
+  assert_eq res.ok 1
+  assert_eq res.fn_count 1
+
+  # Compile & execute lifted `_triple_add` with CLI args `14 5` -> 14*3 + 5 = 47
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr res.code) (bytes_len res.code)) 1
+  img:bytes = native_host_emit u (native_host_target)
+  assert (img != 0)
+  art:NativeSealedArtifact = native_artifact_seal img (native_process_parent)
+  assert (art.cap > 0)
+  out_st:NativePathLaunchOutcome = art.outcome
+  p:bytes = out_st.path
+  cmd = bytes_new 256
+  bytes_push cmd p
+  bytes_push cmd " 14 5"
+  captured = bytes_new 64
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) captured
+  native_artifact_dispose art
+  assert_eq rc 0
+  assert_eq (str_eq captured "47\n") 1
+end
