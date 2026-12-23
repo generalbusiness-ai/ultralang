@@ -172,136 +172,203 @@ io csv_eval_op (op, c) -> i64
 
 # --- Subcommand: headers <file> ---
 io cmd_headers (fp, fl) -> i64
-  in_b = csv_load_input fp fl
-  if in_b == 0
+  s:CsvStream = alloc CsvStream
+  if (csv_stream_open s fp fl) == 0
     csv_err "cannot open input file" 22
     ON_ERROR
-    1
-  else
-    r = alloc CsvReader
-    csv_reader_init r (bytes_ptr in_b) (bytes_len in_b)
-    row = alloc CsvRow
-    csv_row_init row
-    hdr = alloc CsvHeader
-    has_h = csv_parse_header r hdr row
-    ON_HEADER
-    out = bytes_new 1024
-    if has_h != 0
-      nc = hdr.count
-      for i 0 nc
-        fmt_into3 out "{}: {S}\n" (i + 1) (csv_hdr_ptr hdr i) (csv_hdr_len hdr i)
-      end
-    end
-    if (bytes_len out) > 0
-      io_write 1 (bytes_ptr out) (bytes_len out)
-    end
-    ON_DONE
-    0
+    return 1
   end
+  r = alloc CsvReader
+  row = alloc CsvRow
+  csv_row_init row
+  hdr = alloc CsvHeader
+  has_h = csv_stream_parse_header s r hdr row
+  csv_stream_close s
+  ON_HEADER
+  out = bytes_new 1024
+  if has_h != 0
+    nc = hdr.count
+    for i 0 nc
+      fmt_into3 out "{}: {S}\n" (i + 1) (csv_hdr_ptr hdr i) (csv_hdr_len hdr i)
+    end
+  end
+  if (bytes_len out) > 0
+    io_write_all 1 (bytes_ptr out) (bytes_len out)
+  end
+  ON_DONE
+  0
 
 # --- Subcommand: count <file> ---
 io cmd_count (fp, fl) -> i64
-  in_b = csv_load_input fp fl
-  if in_b == 0
+  s:CsvStream = alloc CsvStream
+  if (csv_stream_open s fp fl) == 0
     csv_err "cannot open input file" 22
     ON_ERROR
-    1
-  else
-    ON_HEADER
-    cnt = csv_count_data_rows (bytes_ptr in_b) (bytes_len in_b)
-    RECORD_COUNTS (min cnt 100000000) (min cnt 100000000)
-    out = bytes_new 32
-    bytes_push_i64 out cnt
-    bytes_push_u8 out '\n'
-    io_write 1 (bytes_ptr out) (bytes_len out)
-    ON_DONE
-    0
+    return 1
   end
+  ON_HEADER
+  cnt = csv_stream_count_data_rows s
+  csv_stream_close s
+  RECORD_COUNTS (min cnt 100000000) (min cnt 100000000)
+  out = bytes_new 32
+  bytes_push_i64 out cnt
+  bytes_push_u8 out '\n'
+  io_write_all 1 (bytes_ptr out) (bytes_len out)
+  ON_DONE
+  0
 
 # --- Subcommand: select <cols_csv> <file> ---
 io cmd_select (cols_ptr, cols_len, fp, fl) -> i64
-  in_b = csv_load_input fp fl
-  if in_b == 0
+  s:CsvStream = alloc CsvStream
+  if (csv_stream_open s fp fl) == 0
     csv_err "cannot open input file" 22
     ON_ERROR
-    1
-  else
-    r = alloc CsvReader
-    csv_reader_init r (bytes_ptr in_b) (bytes_len in_b)
-    row = alloc CsvRow
-    csv_row_init row
-    hdr = alloc CsvHeader
-    has_h = csv_parse_header r hdr row
-    if has_h == 0
-      ON_HEADER
-      ON_DONE
-      0
+    return 1
+  end
+  r = alloc CsvReader
+  row = alloc CsvRow
+  csv_row_init row
+  hdr = alloc CsvHeader
+  has_h = csv_stream_parse_header s r hdr row
+  if has_h == 0
+    csv_stream_close s
+    ON_HEADER
+    ON_DONE
+    return 0
+  end
+  ON_HEADER
+  sel_cols = vec_new 16
+  cols_b = bytes_new (if cols_len > 0 then cols_len else 1 end)
+  if cols_len > 0; bytes_push cols_b cols_ptr cols_len; end
+  col_f = bytes_new 32
+  bad_col = 0
+  cp = 0
+  while cp >= 0 && bad_col == 0
+    cp = csv_next_field cols_b cp col_f
+    ci = csv_resolve_col hdr (bytes_ptr col_f) (bytes_len col_f)
+    if ci < 0
+      csv_err "unknown column in select" 24
+      bad_col = 1
     else
-      ON_HEADER
-      # Parse comma-separated column specifiers via `std/csv` (`csv_next_field`)
-      sel_cols = vec_new 16
-      cols_b = bytes_new (if cols_len > 0 then cols_len else 1 end)
-      if cols_len > 0; bytes_push cols_b cols_ptr cols_len; end
-      col_f = bytes_new 32
-      bad_col = 0
-      cp = 0
-      while cp >= 0 && bad_col == 0
-        cp = csv_next_field cols_b cp col_f
-        ci = csv_resolve_col hdr (bytes_ptr col_f) (bytes_len col_f)
-        if ci < 0
-          csv_err "unknown column in select" 24
-          bad_col = 1
-        else
-          vec_push sel_cols ci
-        end
-      end
+      vec_push sel_cols ci
+    end
+  end
 
-      if bad_col != 0
-        ON_ERROR
-        2
-      else
-        nsel = vec_len sel_cols
-        out = bytes_new 65536
-        # Write selected header row
-        for i 0 nsel
-          if i > 0
-            bytes_push_u8 out ','
-          end
-          ci = sel_cols[i]
-          csv_write_field out (csv_hdr_ptr hdr ci) (csv_hdr_len hdr ci)
-        end
-        bytes_push_u8 out '\n'
+  if bad_col != 0
+    csv_stream_close s
+    ON_ERROR
+    return 2
+  end
 
-        # Stream data rows
-        seen = 0
-        while (csv_next_row r row) != 0
+  nsel = vec_len sel_cols
+  sel_arr = buf_alloc (nsel * 8)
+  max_col = 0
+  for i 0 nsel
+    ci = sel_cols[i]
+    ptr_write_i64 sel_arr (i << 3) ci
+    if ci > max_col; max_col = ci; end
+  end
+  f_ptrs = buf_alloc ((max_col + 1) * 8)
+  f_lens = buf_alloc ((max_col + 1) * 8)
+  hq = array i64 1
+
+  out = bytes_new 262144
+  for i 0 nsel
+    if i > 0; bytes_push_u8 out ','; end
+    ci = ptr_read_i64 sel_arr (i << 3)
+    csv_write_field out (csv_hdr_ptr hdr ci) (csv_hdr_len hdr ci)
+  end
+  bytes_push_u8 out '\n'
+
+  seen = 0
+  while 1
+    if s.eof == 0 && (s.end - s.pos) < CSV_STREAM_LOW
+      csv_stream_refill s 0
+    end
+    if s.pos >= s.end
+      if s.eof != 0; break; end
+      csv_stream_refill s 0
+      if s.pos >= s.end; break; end
+    end
+
+    # Fast batch loop over complete lines inside `s.buf[s.pos..safe_lim]`!
+    buf = s.buf
+    pos = s.pos
+    end_p = s.end
+    ch_cr = if (mem_find_u8 (buf + pos) (end_p - pos) '\r') >= 0 then 1 else 0 end
+    ch_q = if (mem_find_u8 (buf + pos) (end_p - pos) '"') >= 0 then 1 else 0 end
+    safe_lim = if s.eof != 0 then end_p else (end_p - CSV_STREAM_LOW) end
+    while pos < safe_lim || (s.eof != 0 && pos < end_p)
+      nl = mem_find_u8 (buf + pos) (end_p - pos) '\n'
+      if nl < 0
+        if s.eof == 0; break; end
+        ll = end_p - pos
+        nc = csv_fast_scan_line (buf + pos) ll max_col f_ptrs f_lens hq ch_cr ch_q
+        if nc >= 0
           seen += 1
-          rc = row.count
           for i 0 nsel
-            if i > 0
-              bytes_push_u8 out ','
-            end
-            ci = sel_cols[i]
-            if ci < rc
-              csv_write_field out (csv_field_ptr row ci) (csv_field_len row ci)
+            if i > 0; bytes_push_u8 out ','; end
+            ci = ptr_read_i64 sel_arr (i << 3)
+            if ci < nc
+              fln = ptr_read_i64 f_lens (ci << 3)
+              if fln > 0; bytes_push out (ptr_read_i64 f_ptrs (ci << 3)) fln; end
             end
           end
           bytes_push_u8 out '\n'
-          if (bytes_len out) >= 262144
-            io_write 1 (bytes_ptr out) (bytes_len out)
-            bytes_clear out
-          end
+          pos = end_p
+          break
         end
+        break
+      end
+      nc = csv_fast_scan_line (buf + pos) nl max_col f_ptrs f_lens hq ch_cr ch_q
+      if nc < 0
+        break
+      end
+      seen += 1
+      for i 0 nsel
+        if i > 0; bytes_push_u8 out ','; end
+        ci = ptr_read_i64 sel_arr (i << 3)
+        if ci < nc
+          fln = ptr_read_i64 f_lens (ci << 3)
+          if fln > 0; bytes_push out (ptr_read_i64 f_ptrs (ci << 3)) fln; end
+        end
+      end
+      bytes_push_u8 out '\n'
+      pos += nl + 1
+      if (bytes_len out) >= 245760
+        io_write_all 1 (bytes_ptr out) (bytes_len out)
+        bytes_clear out
+      end
+    end
+    s.pos = pos
 
-        if (bytes_len out) > 0
-          io_write 1 (bytes_ptr out) (bytes_len out)
+    # If we stopped due to quoted/CR/multi-line row (not low-water refill), parse 1 row via full RFC 4180!
+    if s.pos < s.end && (s.eof != 0 || (s.end - s.pos) >= CSV_STREAM_LOW)
+      if (csv_stream_next_row s r row) == 0; break; end
+      seen += 1
+      rc = row.count
+      for i 0 nsel
+        if i > 0; bytes_push_u8 out ','; end
+        ci = ptr_read_i64 sel_arr (i << 3)
+        if ci < rc
+          csv_write_field out (csv_field_ptr row ci) (csv_field_len row ci)
         end
-        RECORD_COUNTS (min seen 100000000) (min seen 100000000)
-        ON_DONE
-        0
+      end
+      bytes_push_u8 out '\n'
+      if (bytes_len out) >= 245760
+        io_write_all 1 (bytes_ptr out) (bytes_len out)
+        bytes_clear out
       end
     end
   end
+
+  if (bytes_len out) > 0
+    io_write_all 1 (bytes_ptr out) (bytes_len out)
+  end
+  csv_stream_close s
+  RECORD_COUNTS (min seen 100000000) (min seen 100000000)
+  ON_DONE
+  0
 
 # --- Subcommand: filter <col> <op> <val> <file> ---
 io parse_filter_op (op_ptr, op_len) -> i64
@@ -320,300 +387,398 @@ io cmd_filter (col_ptr, col_len, op_ptr, op_len, val_ptr, val_len, fp, fl) -> i6
   if op < 0
     csv_err "invalid filter operator (expected ==, !=, >, <, >=, <=)" 57
     ON_ERROR
-    2
-  else
-    in_b = csv_load_input fp fl
-    if in_b == 0
-      csv_err "cannot open input file" 22
-      ON_ERROR
-      1
-    else
-      r = alloc CsvReader
-      csv_reader_init r (bytes_ptr in_b) (bytes_len in_b)
-      row = alloc CsvRow
-      csv_row_init row
-      hdr = alloc CsvHeader
-      has_h = csv_parse_header r hdr row
-      if has_h == 0
-        ON_HEADER
-        ON_DONE
-        0
-      else
-        ON_HEADER
-        col_idx = csv_resolve_col hdr col_ptr col_len
-        if col_idx < 0
-          csv_err "unknown column in filter" 24
-          ON_ERROR
-          2
-        else
-          # Pre-classify <val>: 1=strict i64 fast path, 2=strict decimal, 0=string
-          val_mode = 0
-          val_i64 = 0
-          if (csv_is_strict_i64 val_ptr val_len) != 0
-            val_mode = 1
-            val_i64 = parse_i64 val_ptr val_len
-          elif (csv_is_strict_num val_ptr val_len) != 0
-            val_mode = 2
-          end
-
-          pa = array i64 6
-          pb = array i64 6
-          out = bytes_new 65536
-
-          # Always emit header row
-          hc = hdr.count
-          for i 0 hc
-            if i > 0
-              bytes_push_u8 out ','
-            end
-            csv_write_field out (csv_hdr_ptr hdr i) (csv_hdr_len hdr i)
-          end
-          bytes_push_u8 out '\n'
-
-          seen = 0
-          matched = 0
-          box = array i64 4
-          fscratch = bytes_new 256
-          rstart = r.pos
-          while (csv_next_col r col_idx fscratch box) != 0
-            seen += 1
-            cl_raw = box[1]
-            cp = if cl_raw >= 0 then box[0] else "" end
-            cl = if cl_raw >= 0 then cl_raw else 0 end
-
-            hit_row = 0
-            if val_mode == 1
-              if (csv_is_strict_i64 cp cl) != 0
-                cv = parse_i64 cp cl
-                ord = if cv < val_i64 then -1 elif cv > val_i64 then 1 else 0 end
-                hit_row = csv_eval_op op ord
-              elif (csv_is_strict_num cp cl) != 0
-                ord = csv_cmp_dec cp cl val_ptr val_len pa pb
-                hit_row = csv_eval_op op ord
-              else
-                hit_row = (op == 1)
-              end
-            elif val_mode == 2
-              if (csv_is_strict_num cp cl) != 0
-                ord = csv_cmp_dec cp cl val_ptr val_len pa pb
-                hit_row = csv_eval_op op ord
-              else
-                hit_row = (op == 1)
-              end
-            else
-              ord = mem_cmp cp cl val_ptr val_len
-              hit_row = csv_eval_op op ord
-            end
-
-            if hit_row != 0
-              matched += 1
-              if box[2] == 0
-                # Zero-copy unquoted row emit (guaranteed minimal RFC 4180 CSV!)
-                rlen = box[3] - rstart
-                if rlen > 0
-                  bytes_push out (r.ptr + rstart) rlen
-                end
-              else
-                # Re-parse matched quoted row to normalize minimal CSV quoting
-                r.pos = rstart
-                csv_next_row r row
-                rc = row.count
-                for i 0 rc
-                  if i > 0
-                    bytes_push_u8 out ','
-                  end
-                  csv_write_field out (csv_field_ptr row i) (csv_field_len row i)
-                end
-              end
-              bytes_push_u8 out '\n'
-              if (bytes_len out) >= 524288
-                io_write 1 (bytes_ptr out) (bytes_len out)
-                bytes_clear out
-              end
-            end
-            rstart = r.pos
-          end
-
-          if (bytes_len out) > 0
-            io_write 1 (bytes_ptr out) (bytes_len out)
-          end
-          RECORD_COUNTS (min seen 100000000) (min matched 100000000)
-          ON_DONE
-          0
-        end
-      end
-    end
+    return 2
   end
-
-# --- Subcommand: stats <col> <file> ---
-io cmd_stats (col_ptr, col_len, fp, fl) -> i64
-  in_b = csv_load_input fp fl
-  if in_b == 0
+  s:CsvStream = alloc CsvStream
+  if (csv_stream_open s fp fl) == 0
     csv_err "cannot open input file" 22
     ON_ERROR
-    1
-  else
-    r = alloc CsvReader
-    csv_reader_init r (bytes_ptr in_b) (bytes_len in_b)
-    row = alloc CsvRow
-    csv_row_init row
-    hdr = alloc CsvHeader
-    has_h = csv_parse_header r hdr row
-    if has_h == 0
-      csv_err "empty CSV file" 14
-      ON_ERROR
-      1
-    else
-      ON_HEADER
-      col_idx = csv_resolve_col hdr col_ptr col_len
-      if col_idx < 0
-        csv_err "unknown column in stats" 23
-        ON_ERROR
-        2
-      else
-        seen = 0
-        cnt = 0
-        tot = 0
-        min_v = 0
-        max_v = 0
-        box = array i64 4
-        sscratch = bytes_new 256
-        while (csv_next_col r col_idx sscratch box) != 0
-          seen += 1
-          cl = box[1]
-          if cl > 0
-            cp = box[0]
-            if (csv_is_strict_i64 cp cl) != 0
-              v = parse_i64 cp cl
-              if cnt == 0
-                min_v = v; max_v = v
-              else
-                if v < min_v
-                  min_v = v
-                end
-                if v > max_v
-                  max_v = v
-                end
-              end
-              tot += v
-              cnt += 1
-            end
-          end
-        end
-
-        out = bytes_new 128
-        if cnt > 0
-          fmt_into4 out "count: {}\nsum: {}\nmin: {}\nmax: {}\n" cnt tot min_v max_v
-        else
-          fmt_into2 out "count: {}\nsum: {}\nmin: N/A\nmax: N/A\n" cnt tot
-        end
-        io_write 1 (bytes_ptr out) (bytes_len out)
-        RECORD_COUNTS (min seen 100000000) (min cnt 100000000)
-        ON_DONE
-        0
-      end
-    end
+    return 1
   end
-
-# --- Subcommand: to-json <file> ---
-io cmd_to_json (fp, fl) -> i64
-  in_b = csv_load_input fp fl
-  if in_b == 0
-    csv_err "cannot open input file" 22
-    ON_ERROR
-    1
-  else
-    r = alloc CsvReader
-    csv_reader_init r (bytes_ptr in_b) (bytes_len in_b)
-    row = alloc CsvRow
-    csv_row_init row
-    hdr = alloc CsvHeader
-    has_h = csv_parse_header r hdr row
+  r = alloc CsvReader
+  row = alloc CsvRow
+  csv_row_init row
+  hdr = alloc CsvHeader
+  has_h = csv_stream_parse_header s r hdr row
+  if has_h == 0
+    csv_stream_close s
     ON_HEADER
-    if has_h == 0
-      ON_DONE
-      0
-    else
-      # Pre-escape JSON key prefixes:
-      # - `kbuf` (`{"k0":`, `,"ki":`) for short rows with `null` values
-      # - `kqbuf` (`{"k0":"`, `","ki":"`) for fast-path full rows (saves 2 bytes_push_u8 per field!)
-      hc = hdr.count
-      kbuf = bytes_new 512
-      koffs = vec_new 32
-      klens = vec_new 32
-      kqbuf = bytes_new 512
-      kqoffs = vec_new 32
-      kqlens = vec_new 32
-      for i 0 hc
-        ko = bytes_len kbuf
-        if i == 0
-          bytes_push_u8 kbuf '{'
-        else
-          bytes_push_u8 kbuf ','
-        end
-        csv_write_json_str kbuf (csv_hdr_ptr hdr i) (csv_hdr_len hdr i)
-        bytes_push_u8 kbuf ':'
-        vec_push koffs ko
-        vec_push klens ((bytes_len kbuf) - ko)
+    ON_DONE
+    return 0
+  end
+  ON_HEADER
+  col_idx = csv_resolve_col hdr col_ptr col_len
+  if col_idx < 0
+    csv_stream_close s
+    csv_err "unknown column in filter" 24
+    ON_ERROR
+    return 2
+  end
 
-        kqo = bytes_len kqbuf
-        if i == 0
-          bytes_push_u8 kqbuf '{'
-        else
-          bytes_push kqbuf "\","
-        end
-        csv_write_json_str kqbuf (csv_hdr_ptr hdr i) (csv_hdr_len hdr i)
-        bytes_push kqbuf ":\""
-        vec_push kqoffs kqo
-        vec_push kqlens ((bytes_len kqbuf) - kqo)
+  val_mode = 0
+  val_i64 = 0
+  if (csv_is_strict_i64 val_ptr val_len) != 0
+    val_mode = 1
+    val_i64 = parse_i64 val_ptr val_len
+  elif (csv_is_strict_num val_ptr val_len) != 0
+    val_mode = 2
+  end
+
+  pa = array i64 6
+  pb = array i64 6
+  vout = array i64 1
+  box = array i64 4
+  out = bytes_new 262144
+
+  hc = hdr.count
+  for i 0 hc
+    if i > 0; bytes_push_u8 out ','; end
+    csv_write_field out (csv_hdr_ptr hdr i) (csv_hdr_len hdr i)
+  end
+  bytes_push_u8 out '\n'
+
+  seen = 0
+  matched = 0
+  while 1
+    if s.eof == 0 && (s.end - s.pos) < CSV_STREAM_LOW
+      csv_stream_refill s 0
+    end
+    if s.pos >= s.end
+      if s.eof != 0; break; end
+      csv_stream_refill s 0
+      if s.pos >= s.end; break; end
+    end
+
+    buf = s.buf
+    pos = s.pos
+    end_p = s.end
+    ch_cr = if (mem_find_u8 (buf + pos) (end_p - pos) '\r') >= 0 then 1 else 0 end
+    ch_q = if (mem_find_u8 (buf + pos) (end_p - pos) '"') >= 0 then 1 else 0 end
+    safe_lim = if s.eof != 0 then end_p else (end_p - CSV_STREAM_LOW) end
+    while pos < safe_lim || (s.eof != 0 && pos < end_p)
+      nl = mem_find_u8 (buf + pos) (end_p - pos) '\n'
+      is_eof_row = 0
+      ll = nl
+      if nl < 0
+        if s.eof == 0; break; end
+        ll = end_p - pos
+        is_eof_row = 1
       end
-      kptr_base = bytes_ptr kbuf
-      kqptr_base = bytes_ptr kqbuf
+      if (csv_fast_scan_col (buf + pos) ll col_idx box ch_cr ch_q) == 0
+        break
+      end
+      seen += 1
+      cl_raw = box[1]
+      cp = if cl_raw >= 0 then box[0] else "" end
+      cl = if cl_raw >= 0 then cl_raw else 0 end
 
-      out = bytes_new 524288
-      ptrs = row.ptrs
-      lens = row.lens
-      seen = 0
-      while (csv_next_row r row) != 0
-        seen += 1
-        rc = row.count
-        if hc == 0
-          bytes_push out "{}\n"
-        elif rc >= hc
-          sb_base = bytes_ptr row.scratch
-          for i 0 hc
-            bytes_push out (kqptr_base + kqoffs[i]) kqlens[i]
-            raw_p = vec_get ptrs i
-            fp = if raw_p < 0 then (sb_base + (0 - raw_p - 1)) else raw_p end
-            fl = vec_get lens i
-            csv_write_json_body out fp fl
-          end
-          bytes_push out "\"}\n"
+      hit_row = 0
+      if val_mode == 1
+        if (csv_try_parse_strict_i64 cp cl vout) != 0
+          cv = vout[0]
+          ord = if cv < val_i64 then -1 elif cv > val_i64 then 1 else 0 end
+          hit_row = csv_eval_op op ord
+        elif (csv_is_strict_num cp cl) != 0
+          ord = csv_cmp_dec cp cl val_ptr val_len pa pb
+          hit_row = csv_eval_op op ord
         else
-          for i 0 hc
-            bytes_push out (kptr_base + koffs[i]) klens[i]
-            if i < rc
-              csv_write_json_str out (csv_field_ptr row i) (csv_field_len row i)
-            else
-              bytes_push out "null"
-            end
-          end
-          bytes_push out "}\n"
+          hit_row = (op == 1)
         end
-        if (bytes_len out) >= 524288
-          io_write 1 (bytes_ptr out) (bytes_len out)
+      elif val_mode == 2
+        if (csv_is_strict_num cp cl) != 0
+          ord = csv_cmp_dec cp cl val_ptr val_len pa pb
+          hit_row = csv_eval_op op ord
+        else
+          hit_row = (op == 1)
+        end
+      else
+        ord = mem_cmp cp cl val_ptr val_len
+        hit_row = csv_eval_op op ord
+      end
+
+      if hit_row != 0
+        matched += 1
+        if box[2] == 0
+          if box[3] > 0; bytes_push out (buf + pos) box[3]; end
+        else
+          r.ptr = buf; r.len = end_p; r.pos = pos; r.eof = 0
+          csv_next_row r row
+          rc = row.count
+          for i 0 rc
+            if i > 0; bytes_push_u8 out ','; end
+            csv_write_field out (csv_field_ptr row i) (csv_field_len row i)
+          end
+        end
+        bytes_push_u8 out '\n'
+        if (bytes_len out) >= 245760
+          io_write_all 1 (bytes_ptr out) (bytes_len out)
           bytes_clear out
         end
       end
-
-      if (bytes_len out) > 0
-        io_write 1 (bytes_ptr out) (bytes_len out)
+      if is_eof_row != 0
+        pos = end_p
+        break
       end
-      RECORD_COUNTS (min seen 100000000) (min seen 100000000)
-      ON_DONE
-      0
+      pos += nl + 1
+    end
+    s.pos = pos
+
+    if s.pos < s.end && (s.eof != 0 || (s.end - s.pos) >= CSV_STREAM_LOW)
+      if (csv_stream_next_row s r row) == 0; break; end
+      seen += 1
+      rc = row.count
+      cp = if col_idx < rc then (csv_field_ptr row col_idx) else "" end
+      cl = if col_idx < rc then (csv_field_len row col_idx) else 0 end
+      hit_row = 0
+      if val_mode == 1
+        if (csv_try_parse_strict_i64 cp cl vout) != 0
+          cv = vout[0]
+          ord = if cv < val_i64 then -1 elif cv > val_i64 then 1 else 0 end
+          hit_row = csv_eval_op op ord
+        elif (csv_is_strict_num cp cl) != 0
+          ord = csv_cmp_dec cp cl val_ptr val_len pa pb
+          hit_row = csv_eval_op op ord
+        else
+          hit_row = (op == 1)
+        end
+      elif val_mode == 2
+        if (csv_is_strict_num cp cl) != 0
+          ord = csv_cmp_dec cp cl val_ptr val_len pa pb
+          hit_row = csv_eval_op op ord
+        else
+          hit_row = (op == 1)
+        end
+      else
+        ord = mem_cmp cp cl val_ptr val_len
+        hit_row = csv_eval_op op ord
+      end
+      if hit_row != 0
+        matched += 1
+        for i 0 rc
+          if i > 0; bytes_push_u8 out ','; end
+          csv_write_field out (csv_field_ptr row i) (csv_field_len row i)
+        end
+        bytes_push_u8 out '\n'
+        if (bytes_len out) >= 245760
+          io_write_all 1 (bytes_ptr out) (bytes_len out)
+          bytes_clear out
+        end
+      end
     end
   end
+
+  if (bytes_len out) > 0
+    io_write_all 1 (bytes_ptr out) (bytes_len out)
+  end
+  csv_stream_close s
+  RECORD_COUNTS (min seen 100000000) (min matched 100000000)
+  ON_DONE
+  0
+
+# --- Subcommand: stats <col> <file> ---
+io cmd_stats (col_ptr, col_len, fp, fl) -> i64
+  s:CsvStream = alloc CsvStream
+  if (csv_stream_open s fp fl) == 0
+    csv_err "cannot open input file" 22
+    ON_ERROR
+    return 1
+  end
+  r = alloc CsvReader
+  row = alloc CsvRow
+  csv_row_init row
+  hdr = alloc CsvHeader
+  has_h = csv_stream_parse_header s r hdr row
+  if has_h == 0
+    csv_stream_close s
+    csv_err "empty CSV file" 14
+    ON_ERROR
+    return 1
+  end
+  ON_HEADER
+  col_idx = csv_resolve_col hdr col_ptr col_len
+  if col_idx < 0
+    csv_stream_close s
+    csv_err "unknown column in stats" 23
+    ON_ERROR
+    return 2
+  end
+
+  seen = 0
+  cnt = 0
+  tot = 0
+  min_v = 0
+  max_v = 0
+  box = array i64 4
+  vout = array i64 1
+
+  while 1
+    if s.eof == 0 && (s.end - s.pos) < CSV_STREAM_LOW
+      csv_stream_refill s 0
+    end
+    if s.pos >= s.end
+      if s.eof != 0; break; end
+      csv_stream_refill s 0
+      if s.pos >= s.end; break; end
+    end
+
+    buf = s.buf
+    pos = s.pos
+    end_p = s.end
+    ch_cr = if (mem_find_u8 (buf + pos) (end_p - pos) '\r') >= 0 then 1 else 0 end
+    ch_q = if (mem_find_u8 (buf + pos) (end_p - pos) '"') >= 0 then 1 else 0 end
+    safe_lim = if s.eof != 0 then end_p else (end_p - CSV_STREAM_LOW) end
+    while pos < safe_lim || (s.eof != 0 && pos < end_p)
+      nl = mem_find_u8 (buf + pos) (end_p - pos) '\n'
+      is_eof_row = 0
+      ll = nl
+      if nl < 0
+        if s.eof == 0; break; end
+        ll = end_p - pos
+        is_eof_row = 1
+      end
+      if (csv_fast_scan_col (buf + pos) ll col_idx box ch_cr ch_q) == 0
+        break
+      end
+      seen += 1
+      cl = box[1]
+      if cl > 0 && (csv_try_parse_strict_i64 box[0] cl vout) != 0
+        v = vout[0]
+        if cnt == 0
+          min_v = v; max_v = v
+        else
+          if v < min_v; min_v = v; end
+          if v > max_v; max_v = v; end
+        end
+        tot += v
+        cnt += 1
+      end
+      if is_eof_row != 0
+        pos = end_p
+        break
+      end
+      pos += nl + 1
+    end
+    s.pos = pos
+
+    if s.pos < s.end && (s.eof != 0 || (s.end - s.pos) >= CSV_STREAM_LOW)
+      if (csv_stream_next_row s r row) == 0; break; end
+      seen += 1
+      if col_idx < row.count
+        cl = csv_field_len row col_idx
+        if cl > 0 && (csv_try_parse_strict_i64 (csv_field_ptr row col_idx) cl vout) != 0
+          v = vout[0]
+          if cnt == 0
+            min_v = v; max_v = v
+          else
+            if v < min_v; min_v = v; end
+            if v > max_v; max_v = v; end
+          end
+          tot += v
+          cnt += 1
+        end
+      end
+    end
+  end
+
+  csv_stream_close s
+  out = bytes_new 128
+  if cnt > 0
+    fmt_into4 out "count: {}\nsum: {}\nmin: {}\nmax: {}\n" cnt tot min_v max_v
+  else
+    fmt_into2 out "count: {}\nsum: {}\nmin: N/A\nmax: N/A\n" cnt tot
+  end
+  io_write_all 1 (bytes_ptr out) (bytes_len out)
+  RECORD_COUNTS (min seen 100000000) (min cnt 100000000)
+  ON_DONE
+  0
+
+# --- Subcommand: to-json <file> ---
+io cmd_to_json (fp, fl) -> i64
+  s:CsvStream = alloc CsvStream
+  if (csv_stream_open s fp fl) == 0
+    csv_err "cannot open input file" 22
+    ON_ERROR
+    return 1
+  end
+  r = alloc CsvReader
+  row = alloc CsvRow
+  csv_row_init row
+  hdr = alloc CsvHeader
+  has_h = csv_stream_parse_header s r hdr row
+  ON_HEADER
+  if has_h == 0
+    csv_stream_close s
+    ON_DONE
+    return 0
+  end
+  hc = hdr.count
+  kbuf = bytes_new 512
+  koffs = vec_new 32
+  klens = vec_new 32
+  kqbuf = bytes_new 512
+  kqoffs = vec_new 32
+  kqlens = vec_new 32
+  for i 0 hc
+    ko = bytes_len kbuf
+    if i == 0; bytes_push_u8 kbuf '{'; else; bytes_push_u8 kbuf ','; end
+    csv_write_json_str kbuf (csv_hdr_ptr hdr i) (csv_hdr_len hdr i)
+    bytes_push_u8 kbuf ':'
+    vec_push koffs ko
+    vec_push klens ((bytes_len kbuf) - ko)
+
+    kqo = bytes_len kqbuf
+    if i == 0; bytes_push_u8 kqbuf '{'; else; bytes_push kqbuf "\","; end
+    csv_write_json_str kqbuf (csv_hdr_ptr hdr i) (csv_hdr_len hdr i)
+    bytes_push kqbuf ":\""
+    vec_push kqoffs kqo
+    vec_push kqlens ((bytes_len kqbuf) - kqo)
+  end
+  kptr_base = bytes_ptr kbuf
+  kqptr_base = bytes_ptr kqbuf
+
+  out = bytes_new 262144
+  ptrs = row.ptrs
+  lens = row.lens
+  seen = 0
+  while (csv_stream_next_row s r row) != 0
+    seen += 1
+    rc = row.count
+    if hc == 0
+      bytes_push out "{}\n"
+    elif rc >= hc
+      sb_base = bytes_ptr row.scratch
+      for i 0 hc
+        bytes_push out (kqptr_base + kqoffs[i]) kqlens[i]
+        raw_p = vec_get ptrs i
+        fp2 = if raw_p < 0 then (sb_base + (0 - raw_p - 1)) else raw_p end
+        fl2 = vec_get lens i
+        csv_write_json_body out fp2 fl2
+      end
+      bytes_push out "\"}\n"
+    else
+      for i 0 hc
+        bytes_push out (kptr_base + koffs[i]) klens[i]
+        if i < rc
+          csv_write_json_str out (csv_field_ptr row i) (csv_field_len row i)
+        else
+          bytes_push out "null"
+        end
+      end
+      bytes_push out "}\n"
+    end
+    if (bytes_len out) >= 245760
+      io_write_all 1 (bytes_ptr out) (bytes_len out)
+      bytes_clear out
+    end
+  end
+
+  if (bytes_len out) > 0
+    io_write_all 1 (bytes_ptr out) (bytes_len out)
+  end
+  csv_stream_close s
+  RECORD_COUNTS (min seen 100000000) (min seen 100000000)
+  ON_DONE
+  0
 
 io csv_usage () -> i64
   io_write 2 "usage: ultracsv <headers|count|select|filter|stats|to-json> ...\n"

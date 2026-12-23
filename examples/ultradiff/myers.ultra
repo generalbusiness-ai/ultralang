@@ -190,6 +190,15 @@ io ud_kept_eq (d:DiffCtx, ak:vec, bk:vec, x, y) -> i64
 
 # Exact equality of two original lines within A (0 <= i1, i2 < d.na).
 io ud_orig_eq_a (d:DiffCtx, i1, i2) -> i64
+  if d.eq_a != 0
+    pre = d.pre
+    end_a = pre + d.mid_a
+    if i1 >= pre && i1 < end_a && i2 >= pre && i2 < end_a
+      if (ptr_read_i64 d.eq_a ((i1 - pre) << 3)) != (ptr_read_i64 d.eq_a ((i2 - pre) << 3))
+        return 0
+      end
+    end
+  end
   nl1 = if i1 == d.na - 1 && d.a_nonl != 0 then 0 else 1 end
   nl2 = if i2 == d.na - 1 && d.a_nonl != 0 then 0 else 1 end
   ao_v:vec = d.a_off; al_v:vec = d.a_len
@@ -197,6 +206,15 @@ io ud_orig_eq_a (d:DiffCtx, i1, i2) -> i64
 
 # Exact equality of two original lines within B (0 <= j1, j2 < d.nb).
 io ud_orig_eq_b (d:DiffCtx, j1, j2) -> i64
+  if d.eq_b != 0
+    pre = d.pre
+    end_b = pre + d.mid_b
+    if j1 >= pre && j1 < end_b && j2 >= pre && j2 < end_b
+      if (ptr_read_i64 d.eq_b ((j1 - pre) << 3)) != (ptr_read_i64 d.eq_b ((j2 - pre) << 3))
+        return 0
+      end
+    end
+  end
   nl1 = if j1 == d.nb - 1 && d.b_nonl != 0 then 0 else 1 end
   nl2 = if j2 == d.nb - 1 && d.b_nonl != 0 then 0 else 1 end
   bo_v:vec = d.b_off; bl_v:vec = d.b_len
@@ -344,6 +362,409 @@ io ud_filter_unique (d:DiffCtx, a_del:u8[], b_ins:u8[])
       vec_push bk j
     else
       b_ins[pre + j] = 1
+    end
+  end
+  0
+
+# Fast hardware-CRC32x 64-bit line hash (`bit 0 = 0`, never 0) for ultra-fast hashing & 1-array bit-0 ht.
+# Exact byte-for-byte verification runs sequentially after Myers so collisions can NEVER corrupt output.
+io ud_fast_hash64 (lp, ll, mnl) -> i64
+  c1 = if ll > 0 then (mem_crc32 lp ll 0) else 0 end
+  w0 = if ll >= 8 then (ptr_read_i64 lp 0) elif ll >= 4 then ((ptr_read_i32 lp 0) & 0xFFFFFFFF) else 0 end
+  w1 = if ll >= 16 then (ptr_read_i64 lp (ll - 8)) else (ll * 0x9e3779b97f4a7c15) end
+  mix = (c1 ^ w0 ^ (rotr w1 17) ^ (ll << 32) ^ (if mnl != 0 then 0x517cc1b727220a95 else 0 end)) * 0xbf58476d1ce4e5b9
+  h = ((c1 << 32) | ((mix ^ (ushr mix 31)) & 0xFFFFFFFF)) & (-2)
+  if h == 0 then 2 else h end
+
+struct UdHashTask (bp, off_v, len_v, pre, mid_n, total_m1, nonl, check_nl, out_h)
+
+io _ud_hash_worker (arg_ptr) -> i64
+  t:UdHashTask = arg_ptr
+  bp = t.bp
+  ov:vec = t.off_v
+  lv:vec = t.len_v
+  pre = t.pre
+  mn = t.mid_n
+  tm1 = t.total_m1
+  nonl = t.nonl
+  cnl = t.check_nl
+  oh = t.out_h
+  for i 0 mn
+    oi = pre + i
+    lp = bp + ov[oi]
+    ll = lv[oi]
+    mnl = if cnl != 0 && oi == tm1 && nonl != 0 then 1 else 0 end
+    ptr_write_i64 oh (i << 3) (ud_fast_hash64 lp ll mnl)
+  end
+  return 0
+end
+
+# Fast hardware-CRC32x hashing (2-thread parallel for >= 32k lines!) + 1-array bit-0 open-addressed
+# unique-line filter + dense i64 hash packing for zero-call Myers (`ud_myers_fast`).
+# Writes `[ka_count, kb_count, ak_orig_ptr, ka_h_ptr, bk_orig_ptr, kb_h_ptr]` into `out_info[0..5]`.
+io ud_build_eq_and_filter (d:DiffCtx, a_del:u8[], b_ins:u8[], out_info:i64[])
+  pre = d.pre
+  ma = d.mid_a
+  mb = d.mid_b
+  ao_v:vec = d.a_off; al_v:vec = d.a_len
+  bo_v:vec = d.b_off; bl_v:vec = d.b_len
+  ap = d.ap; bp = d.bp
+  nf = d.norm_flags
+  check_nl = d.check_nl
+  na_m1 = d.na - 1; nb_m1 = d.nb - 1
+
+  ha = buf_alloc ((ma + 1) * 8)
+  hb = buf_alloc ((mb + 1) * 8)
+  d.eq_a = ha
+  d.eq_b = hb
+
+  if nf == 0
+    # Parallel 2-thread hardware-CRC32x hashing of A and B when large!
+    tid = 0
+    if ma + mb >= 32768 && cpu_count > 1
+      tk:UdHashTask = alloc UdHashTask
+      tk.bp = bp; tk.off_v = bo_v; tk.len_v = bl_v
+      tk.pre = pre; tk.mid_n = mb; tk.total_m1 = nb_m1
+      tk.nonl = d.b_nonl; tk.check_nl = check_nl; tk.out_h = hb
+      tid = thread_spawn _ud_hash_worker tk
+    end
+    a_nonl = d.a_nonl
+    for i 0 ma
+      oi = pre + i
+      mnl = if check_nl != 0 && oi == na_m1 && a_nonl != 0 then 1 else 0 end
+      ptr_write_i64 ha (i << 3) (ud_fast_hash64 (ap + ao_v[oi]) al_v[oi] mnl)
+    end
+    if tid != 0
+      thread_join tid
+    else
+      b_nonl = d.b_nonl
+      for j 0 mb
+        oj = pre + j
+        mnl = if check_nl != 0 && oj == nb_m1 && b_nonl != 0 then 1 else 0 end
+        ptr_write_i64 hb (j << 3) (ud_fast_hash64 (bp + bo_v[oj]) bl_v[oj] mnl)
+      end
+    end
+  else
+    nbuf = d.norm_buf
+    kao:vec = d.ka_off; kal:vec = d.ka_len
+    kbo:vec = d.kb_off; kbl:vec = d.kb_len
+    for i 0 ma
+      oi = pre + i
+      st = bytes_len nbuf
+      ud_norm_push nbuf (ap + ao_v[oi]) al_v[oi] nf
+      vec_push kao st
+      vec_push kal ((bytes_len nbuf) - st)
+    end
+    for j 0 mb
+      oj = pre + j
+      st = bytes_len nbuf
+      ud_norm_push nbuf (bp + bo_v[oj]) bl_v[oj] nf
+      vec_push kbo st
+      vec_push kbl ((bytes_len nbuf) - st)
+    end
+    nbp = bytes_ptr nbuf
+    a_nonl = d.a_nonl; b_nonl = d.b_nonl
+    for i 0 ma
+      oi = pre + i
+      mnl = if check_nl != 0 && oi == na_m1 && a_nonl != 0 then 1 else 0 end
+      ptr_write_i64 ha (i << 3) (ud_fast_hash64 (nbp + kao[i]) kal[i] mnl)
+    end
+    for j 0 mb
+      oj = pre + j
+      mnl = if check_nl != 0 && oj == nb_m1 && b_nonl != 0 then 1 else 0 end
+      ptr_write_i64 hb (j << 3) (ud_fast_hash64 (nbp + kbo[j]) kbl[j] mnl)
+    end
+  end
+
+  # Single 1-array open-addressed hash table over A's hashes ONLY (`bit 0 = 1` marks "also present in B"!).
+  # ZERO rep_idx, ZERO cnt_b, ZERO random mem_eq -> 1 single cache fetch per probe!
+  cap = ud_next_pow2 (ma + (ma >> 1) + 16)
+  mask = cap - 1
+  ht = buf_alloc (cap * 8)
+  mem_set ht 0 (cap * 8)
+
+  for i 0 ma
+    h = ptr_read_i64 ha (i << 3)
+    slot = h & mask
+    while 1
+      cur = ptr_read_i64 ht (slot << 3)
+      if cur == 0
+        ptr_write_i64 ht (slot << 3) h
+        break
+      end
+      if cur == h; break; end
+      slot = (slot + 1) & mask
+    end
+  end
+
+  bk_orig = buf_alloc ((mb + 1) * 4)
+  kb_h = buf_alloc ((mb + 1) * 8)
+  kb = 0
+  for j 0 mb
+    h = ptr_read_i64 hb (j << 3)
+    slot = h & mask
+    found = 0
+    while 1
+      cur = ptr_read_i64 ht (slot << 3)
+      if cur == 0; break; end
+      if (cur & (-2)) == h
+        if (cur & 1) == 0; ptr_write_i64 ht (slot << 3) (h | 1); end
+        found = 1
+        break
+      end
+      slot = (slot + 1) & mask
+    end
+    if found != 0
+      ptr_write_i32 bk_orig (kb << 2) j
+      ptr_write_i64 kb_h (kb << 3) h
+      kb += 1
+    else
+      b_ins[pre + j] = 1
+    end
+  end
+
+  ak_orig = buf_alloc ((ma + 1) * 4)
+  ka_h = buf_alloc ((ma + 1) * 8)
+  ka = 0
+  for i 0 ma
+    h = ptr_read_i64 ha (i << 3)
+    slot = h & mask
+    keep = 0
+    while 1
+      cur = ptr_read_i64 ht (slot << 3)
+      if cur == 0; break; end
+      if (cur & (-2)) == h
+        keep = cur & 1
+        break
+      end
+      slot = (slot + 1) & mask
+    end
+    if keep != 0
+      ptr_write_i32 ak_orig (ka << 2) i
+      ptr_write_i64 ka_h (ka << 3) h
+      ka += 1
+    else
+      a_del[pre + i] = 1
+    end
+  end
+
+  out_info[0] = ka; out_info[1] = kb
+  out_info[2] = ak_orig; out_info[3] = ka_h
+  out_info[4] = bk_orig; out_info[5] = kb_h
+  0
+
+# Sequential cache-friendly exact byte-verification of matched middle pairs after hash-based Myers.
+# Guarantees 0.0% hash-collision error risk: any rare colliding pair is split into delete+insert.
+io ud_verify_matched_middle (d:DiffCtx, a_del:u8[], b_ins:u8[])
+  pre = d.pre
+  end_a = pre + d.mid_a
+  end_b = pre + d.mid_b
+  ia = pre
+  ib = pre
+  ao_v:vec = d.a_off; al_v:vec = d.a_len
+  bo_v:vec = d.b_off; bl_v:vec = d.b_len
+  ap = d.ap; bp = d.bp
+  nf = d.norm_flags
+  check_nl = d.check_nl
+  na_m1 = d.na - 1; nb_m1 = d.nb - 1
+  if nf == 0
+    a_nonl = d.a_nonl; b_nonl = d.b_nonl
+    while ia < end_a && ib < end_b
+      while ia < end_a && a_del[ia] != 0; ia += 1; end
+      while ib < end_b && b_ins[ib] != 0; ib += 1; end
+      if ia >= end_a || ib >= end_b; break; end
+      la = al_v[ia]
+      ok = if la == bl_v[ib] then 1 else 0 end
+      if ok != 0 && check_nl != 0
+        nla = if ia == na_m1 && a_nonl != 0 then 0 else 1 end
+        nlb = if ib == nb_m1 && b_nonl != 0 then 0 else 1 end
+        if nla != nlb; ok = 0; end
+      end
+      if ok != 0 && la > 0
+        ok = mem_eq (ap + ao_v[ia]) (bp + bo_v[ib]) la
+      end
+      if ok == 0
+        a_del[ia] = 1
+        b_ins[ib] = 1
+      end
+      ia += 1; ib += 1
+    end
+  else
+    kao:vec = d.ka_off; kal:vec = d.ka_len
+    kbo:vec = d.kb_off; kbl:vec = d.kb_len
+    nbp = bytes_ptr d.norm_buf
+    a_nonl = d.a_nonl; b_nonl = d.b_nonl
+    while ia < end_a && ib < end_b
+      while ia < end_a && a_del[ia] != 0; ia += 1; end
+      while ib < end_b && b_ins[ib] != 0; ib += 1; end
+      if ia >= end_a || ib >= end_b; break; end
+      mi = ia - pre; mj = ib - pre
+      la = kal[mi]
+      ok = if la == kbl[mj] then 1 else 0 end
+      if ok != 0 && check_nl != 0
+        nla = if ia == na_m1 && a_nonl != 0 then 0 else 1 end
+        nlb = if ib == nb_m1 && b_nonl != 0 then 0 else 1 end
+        if nla != nlb; ok = 0; end
+      end
+      if ok != 0 && la > 0
+        ok = mem_eq (nbp + kao[mi]) (nbp + kbo[mj]) la
+      end
+      if ok == 0
+        a_del[ia] = 1
+        b_ins[ib] = 1
+      end
+      ia += 1; ib += 1
+    end
+  end
+  0
+
+# Zero-call raw-pointer bidirectional Myers O(ND) on 64-bit line hashes (`ka_h`, `kb_h`).
+# Eliminates all function calls, `vec` bounds checks, and `mem_eq` inside the hot snake loops!
+io ud_myers_fast (pre, ak_orig, ka_h, bk_orig, kb_h, a0, b0, n, m, a_del:u8[], b_ins:u8[], vf, vb, v_off, d_cap)
+  while n > 0 && m > 0 && (ptr_read_i64 ka_h (a0 << 3)) == (ptr_read_i64 kb_h (b0 << 3))
+    a0 += 1; b0 += 1; n -= 1; m -= 1
+  end
+  while n > 0 && m > 0 && (ptr_read_i64 ka_h ((a0 + n - 1) << 3)) == (ptr_read_i64 kb_h ((b0 + m - 1) << 3))
+    n -= 1; m -= 1
+  end
+  if n == 0
+    for j 0 m
+      b_ins[pre + (ptr_read_i32 bk_orig ((b0 + j) << 2))] = 1
+    end
+    return 0
+  end
+  if m == 0
+    for i 0 n
+      a_del[pre + (ptr_read_i32 ak_orig ((a0 + i) << 2))] = 1
+    end
+    return 0
+  end
+
+  delta = n - m
+  odd = delta & 1
+  max_d = (n + m + 1) / 2
+  lim = if max_d < d_cap then max_d else d_cap end
+
+  ptr_write_i64 vf (v_off << 3) 0
+  ptr_write_i64 vb (v_off << 3) n
+  fmin = 0; fmax = 0
+  bmin = 0; bmax = 0
+
+  found = 0
+  ms_x0 = 0; ms_y0 = 0; ms_x1 = 0; ms_y1 = 0
+
+  ka_base = ka_h + (a0 << 3)
+  kb_base = kb_h + (b0 << 3)
+
+  step = 1
+  while step <= lim
+    # --- Forward step ---
+    pfmin = fmin; pfmax = fmax
+    fmin = if fmin > (0 - m) then (fmin - 1) else (fmin + 1) end
+    fmax = if fmax < n then (fmax + 1) else (fmax - 1) end
+
+    k = fmin
+    while k <= fmax
+      from_down = -1
+      if k + 1 <= pfmax
+        vx = ptr_read_i64 vf ((v_off + k + 1) << 3)
+        if vx >= 0 && (vx - k) <= m
+          from_down = vx
+        end
+      end
+      from_right = -1
+      if k - 1 >= pfmin
+        vx = ptr_read_i64 vf ((v_off + k - 1) << 3)
+        if vx >= 0 && vx < n
+          from_right = vx + 1
+        end
+      end
+      px = if from_right > from_down then from_right else from_down end
+      if px < 0
+        ptr_write_i64 vf ((v_off + k) << 3) (-1)
+        k += 2
+        continue
+      end
+      py = px - k
+      x = px; y = py
+      while x < n && y < m && (ptr_read_i64 ka_base (x << 3)) == (ptr_read_i64 kb_base (y << 3))
+        x += 1; y += 1
+      end
+      ptr_write_i64 vf ((v_off + k) << 3) x
+      if odd != 0
+        c = k - delta
+        if c >= bmin && c <= bmax
+          bx = ptr_read_i64 vb ((v_off + c) << 3)
+          if bx <= n && x >= bx
+            found = 1
+            ms_x0 = px; ms_y0 = py; ms_x1 = x; ms_y1 = y
+            break
+          end
+        end
+      end
+      k += 2
+    end
+    if found != 0; break; end
+
+    # --- Backward step ---
+    pbmin = bmin; pbmax = bmax
+    bmin = if bmin > (0 - n) then (bmin - 1) else (bmin + 1) end
+    bmax = if bmax < m then (bmax + 1) else (bmax - 1) end
+
+    c = bmin
+    while c <= bmax
+      k = c + delta
+      from_up = n + 2
+      if c - 1 >= pbmin
+        vx = ptr_read_i64 vb ((v_off + c - 1) << 3)
+        if vx <= n && (vx - k) >= 0
+          from_up = vx
+        end
+      end
+      from_left = n + 2
+      if c + 1 <= pbmax
+        vx = ptr_read_i64 vb ((v_off + c + 1) << 3)
+        if vx <= n && vx > 0
+          from_left = vx - 1
+        end
+      end
+      bx = if from_up <= from_left then from_up else from_left end
+      if bx > n
+        ptr_write_i64 vb ((v_off + c) << 3) (n + 2)
+        c += 2
+        continue
+      end
+      by = bx - k
+      x = bx; y = by
+      while x > 0 && y > 0 && (ptr_read_i64 ka_base ((x - 1) << 3)) == (ptr_read_i64 kb_base ((y - 1) << 3))
+        x -= 1; y -= 1
+      end
+      ptr_write_i64 vb ((v_off + c) << 3) x
+      if odd == 0
+        if k >= fmin && k <= fmax
+          fx = ptr_read_i64 vf ((v_off + k) << 3)
+          if fx >= 0 && fx >= x
+            found = 1
+            ms_x0 = x; ms_y0 = y; ms_x1 = bx; ms_y1 = by
+            break
+          end
+        end
+      end
+      c += 2
+    end
+    if found != 0; break; end
+    step += 1
+  end
+
+  if found != 0
+    ud_myers_fast pre ak_orig ka_h bk_orig kb_h a0 b0 ms_x0 ms_y0 a_del b_ins vf vb v_off d_cap
+    ud_myers_fast pre ak_orig ka_h bk_orig kb_h (a0 + ms_x1) (b0 + ms_y1) (n - ms_x1) (m - ms_y1) a_del b_ins vf vb v_off d_cap
+  else
+    for i 0 n
+      a_del[pre + (ptr_read_i32 ak_orig ((a0 + i) << 2))] = 1
+    end
+    for j 0 m
+      b_ins[pre + (ptr_read_i32 bk_orig ((b0 + j) << 2))] = 1
     end
   end
   0

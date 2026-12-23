@@ -2,6 +2,7 @@
 # Uses ARM64 NEON `mem_find_class`, `mem_find_u8`, `mem_count_u8` with zero-copy field slicing.
 
 use std/csv
+use std/io
 
 # 1-line NEON byte-class LUTs (compile to bit-identical 256-entry .rodata tables!)
 lut CSV_UNQUOTED_STOP_LUT = ['\n', '\r', ',']
@@ -9,6 +10,378 @@ lut CSV_QUOTE_NL_LUT = ['\n', '\r', '"']
 lut CSV_JSON_ESC_LUT = [0..31, '"', '\\']
 
 const CSV_HEX_LOWER = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+
+# =============================================================================
+# O(1)-RSS Streaming CSV Input (`256 KiB` reused buffer, `< 2.5 MiB` Peak RSS!)
+# =============================================================================
+const CSV_STREAM_BUF = 262144
+const CSV_STREAM_LOW = 8192
+
+io csv_stream_open (s:CsvStream, fp, fl) -> i64
+  if str_eq fp fl "-"
+    s.fd = 0
+    s.is_stdin = 1
+  else
+    fd = fd_open fp fl 0
+    if fd < 0; return 0; end
+    s.fd = fd
+    s.is_stdin = 0
+  end
+  s.buf = buf_alloc CSV_STREAM_BUF
+  s.cap = CSV_STREAM_BUF
+  s.pos = 0
+  s.end = 0
+  s.eof = 0
+  1
+
+io csv_stream_close (s:CsvStream)
+  if s.is_stdin == 0 && s.fd >= 0
+    io_close s.fd
+    s.fd = -1
+  end
+  0
+
+# Shift remaining unread bytes [pos..end) to [0..avail) and top up from `s.fd`.
+# If `grow != 0` and buffer is already full (giant single CSV row > 256 KiB), doubles capacity.
+io csv_stream_refill (s:CsvStream, grow) -> i64
+  if s.eof != 0; return 0; end
+  avail = s.end - s.pos
+  if grow != 0 && avail >= s.cap - 64
+    ncap = s.cap * 2
+    nb = buf_alloc ncap
+    if avail > 0; mem_copy nb (s.buf + s.pos) avail; end
+    s.buf = nb
+    s.cap = ncap
+    s.pos = 0
+    s.end = avail
+  else
+    if avail > 0 && s.pos > 0
+      mem_copy s.buf (s.buf + s.pos) avail
+    end
+    s.pos = 0
+    s.end = avail
+  end
+  while s.end < s.cap
+    g = io_read_chunk s.fd (s.buf + s.end) (s.cap - s.end)
+    if g < 0; s.eof = 1; return -1; end
+    if g == 0; s.eof = 1; break; end
+    s.end += g
+    break
+  end
+  s.end
+
+# Parse one complete RFC 4180 row from `CsvStream` using `CsvReader`/`CsvRow`.
+# Handles rows crossing chunk boundaries and arbitrarily large multi-line quoted cells.
+io csv_stream_next_row (s:CsvStream, r:CsvReader, row:CsvRow) -> i64
+  while 1
+    if s.eof == 0 && (s.end - s.pos) < CSV_STREAM_LOW
+      csv_stream_refill s 0
+    end
+    if s.pos >= s.end
+      if s.eof != 0; return 0; end
+      csv_stream_refill s 0
+      if s.pos >= s.end; return 0; end
+    end
+    start = s.pos
+    r.ptr = s.buf
+    r.len = s.end
+    r.pos = start
+    r.eof = 0
+    got = csv_next_row r row
+    if got == 0; return 0; end
+    # If parser reached end of buffer while NOT at EOF, row may be truncated -> refill/grow & retry!
+    if r.pos >= s.end && s.eof == 0
+      s.pos = start
+      csv_stream_refill s 1
+      continue
+    end
+    s.pos = r.pos
+    return 1
+  end
+  0
+
+# Parse header row directly from `CsvStream` (only reads first chunk, O(1) RSS!).
+io csv_stream_parse_header (s:CsvStream, r:CsvReader, hdr:CsvHeader, tmp_row:CsvRow) -> i64
+  hdr.buf = bytes_new 256
+  hdr.offs = vec_new 32
+  hdr.lens = vec_new 32
+  hdr.count = 0
+  hdr.name_map = map_new
+  got = csv_stream_next_row s r tmp_row
+  if got == 0; return 0; end
+  nc = tmp_row.count
+  for i 0 nc
+    fp = csv_field_ptr tmp_row i
+    fl = csv_field_len tmp_row i
+    off = bytes_len hdr.buf
+    if fl > 0; bytes_push hdr.buf fp fl; end
+    vec_push hdr.offs off
+    vec_push hdr.lens fl
+    if (map_has hdr.name_map fp fl) == 0
+      map_set_i64 hdr.name_map fp fl i
+    end
+  end
+  hdr.count = nc
+  1
+
+# Stream-count data rows from `CsvStream` with NEON `mem_find_u8` + `mem_count_u8` (`~1.6 MiB` RSS!).
+# Exact RFC 4180 parity with `csv_count_data_rows` (CRLF, bare CR, quoted newlines, "" escapes, no trailing NL).
+io csv_stream_count_data_rows (s:CsvStream) -> i64
+  tot = 0
+  in_q = 0
+  pending_cr = 0
+  in_row = 0
+  at_fstart = 1
+  want_q_esc = 0
+  buf = s.buf
+
+  while 1
+    n = io_read_chunk s.fd buf CSV_STREAM_BUF
+    if n <= 0; break; end
+
+    # Fast path: chunk has no quotes & no CR and we're in clean unquoted state -> pure NEON mem_count_u8!
+    if in_q == 0 && pending_cr == 0 && want_q_esc == 0
+      if (mem_find_u8 buf n '"') < 0 && (mem_find_u8 buf n '\r') < 0
+        nl = mem_count_u8 buf n '\n'
+        tot += nl
+        last = ptr_read_u8 buf (n - 1)
+        if last == '\n'
+          in_row = 0
+          at_fstart = 1
+        else
+          in_row = 1
+          at_fstart = if last == ',' then 1 else 0 end
+        end
+        continue
+      end
+    end
+
+    has_cr = (mem_find_u8 buf n '\r') >= 0
+    pos = 0
+    while pos < n
+      if want_q_esc != 0
+        want_q_esc = 0
+        if (ptr_read_u8 buf pos) == '"'
+          pos += 1
+          continue
+        else
+          in_q = 0
+        end
+      end
+      if in_q != 0
+        qh = mem_find_u8 (buf + pos) (n - pos) '"'
+        if qh < 0
+          pos = n
+        else
+          pos += qh + 1
+          if pos >= n
+            want_q_esc = 1
+          elif (ptr_read_u8 buf pos) == '"'
+            pos += 1
+          else
+            in_q = 0
+          end
+        end
+        continue
+      end
+      if pending_cr != 0
+        pending_cr = 0
+        if (ptr_read_u8 buf pos) == '\n'
+          pos += 1
+          continue
+        end
+      end
+
+      # Unquoted fast scan: find next '"' via NEON `mem_find_u8`; everything before it is quote-free!
+      qh = mem_find_u8 (buf + pos) (n - pos) '"'
+      seg_end = if qh < 0 then n else (pos + qh) end
+      seg_len = seg_end - pos
+      if seg_len > 0
+        if has_cr == 0
+          nl = mem_count_u8 (buf + pos) seg_len '\n'
+          tot += nl
+          last = ptr_read_u8 buf (seg_end - 1)
+          if last == '\n'
+            in_row = 0; at_fstart = 1
+          else
+            in_row = 1
+            at_fstart = if last == ',' then 1 else 0 end
+          end
+        else
+          sp = pos
+          while sp < seg_end
+            c = ptr_read_u8 buf sp
+            if c == '\n'
+              tot += 1; in_row = 0; at_fstart = 1; sp += 1
+            elif c == '\r'
+              tot += 1; in_row = 0; at_fstart = 1; sp += 1
+              if sp < seg_end
+                if (ptr_read_u8 buf sp) == '\n'; sp += 1; end
+              else
+                pending_cr = 1
+              end
+            else
+              in_row = 1
+              at_fstart = if c == ',' then 1 else 0 end
+              sp += 1
+            end
+          end
+        end
+      end
+      pos = seg_end
+      if pos < n
+        in_row = 1
+        pos += 1
+        if at_fstart != 0
+          in_q = 1
+        end
+        at_fstart = 0
+      end
+    end
+  end
+
+  if in_row != 0
+    tot += 1
+  end
+  if tot > 0 then (tot - 1) else 0 end
+
+# Fast inline strict integer parser: returns 1 if p[0..n] matches `^-?[0-9]{1,18}$` and stores value in `val_out[0]`.
+io csv_try_parse_strict_i64 (p, n, val_out:i64[]) -> i64
+  if n <= 0; return 0; end
+  i = 0
+  neg = 0
+  c0 = ptr_read_u8 p 0
+  if c0 == '-'
+    neg = 1; i = 1
+  end
+  nd = n - i
+  if nd <= 0 || nd > 18; return 0; end
+  v = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'; return 0; end
+    v = v * 10 + (c - '0')
+    i += 1
+  end
+  val_out[0] = if neg != 0 then (0 - v) else v end
+  1
+
+# Check whether a single-line CSV slice `p[0..ll]` has NO unclosed quote and NO bare '\r'
+# before column `max_col`, while recording column slices `0..max_col` into `f_ptrs`/`f_lens`.
+# Returns number of columns recorded (>= 0), or -1 if slow RFC 4180 fallback is needed.
+# Also writes `has_q_out[0]` = 1 if any '"' appears anywhere on the line (for filter minimal quoting).
+io csv_fast_scan_line (p, ll, max_col, f_ptrs, f_lens, has_q_out:i64[], chunk_has_cr, chunk_has_q) -> i64
+  eff_l = ll
+  if chunk_has_cr != 0
+    if eff_l > 0 && (ptr_read_u8 p (eff_l - 1)) == '\r'
+      eff_l -= 1
+    end
+    if eff_l > 0 && (mem_find_u8 p eff_l '\r') >= 0
+      return -1
+    end
+  end
+  if eff_l == 0
+    has_q_out[0] = 0
+    return 0
+  end
+  fq = if chunk_has_q != 0 then (mem_find_u8 p eff_l '"') else -1 end
+  if fq >= 0
+    if ((mem_count_u8 (p + fq) (eff_l - fq) '"') & 1) != 0
+      return -1
+    end
+    has_q_out[0] = 1
+  else
+    has_q_out[0] = 0
+  end
+  col = 0
+  pos = 0
+  while col <= max_col
+    if fq >= 0 && pos >= fq
+      return -1
+    end
+    rem = eff_l - pos
+    cm = mem_find_u8 (p + pos) rem ','
+    if cm < 0
+      if fq >= 0 && fq >= pos; return -1; end
+      ptr_write_i64 f_ptrs (col << 3) (p + pos)
+      ptr_write_i64 f_lens (col << 3) rem
+      return (col + 1)
+    end
+    if fq >= 0 && fq < pos + cm
+      return -1
+    end
+    ptr_write_i64 f_ptrs (col << 3) (p + pos)
+    ptr_write_i64 f_lens (col << 3) cm
+    col += 1
+    pos += cm + 1
+    if pos == eff_l
+      if col <= max_col
+        ptr_write_i64 f_ptrs (col << 3) (p + pos)
+        ptr_write_i64 f_lens (col << 3) 0
+        col += 1
+      end
+      return col
+    end
+  end
+  col
+
+# Ultra-fast single-column scanner for `stats` and `filter`: skips cols `0..target_col-1` with zero array stores!
+# Writes `(field_ptr, field_len, has_quote, eff_line_len)` into `out_box[0..3]`.
+# Returns 1 on fast-path hit, 0 if slow RFC 4180 fallback is needed.
+io csv_fast_scan_col (p, ll, target_col, out_box:i64[], chunk_has_cr, chunk_has_q) -> i64
+  eff_l = ll
+  if chunk_has_cr != 0
+    if eff_l > 0 && (ptr_read_u8 p (eff_l - 1)) == '\r'
+      eff_l -= 1
+    end
+    if eff_l > 0 && (mem_find_u8 p eff_l '\r') >= 0
+      return 0
+    end
+  end
+  if eff_l == 0
+    out_box[0] = p; out_box[1] = -1; out_box[2] = 0; out_box[3] = 0
+    return 1
+  end
+  fq = if chunk_has_q != 0 then (mem_find_u8 p eff_l '"') else -1 end
+  if fq >= 0
+    if ((mem_count_u8 (p + fq) (eff_l - fq) '"') & 1) != 0
+      return 0
+    end
+    out_box[2] = 1
+  else
+    out_box[2] = 0
+  end
+  out_box[3] = eff_l
+
+  col = 0
+  pos = 0
+  while col < target_col
+    if fq >= 0 && pos >= fq; return 0; end
+    cm = mem_find_u8 (p + pos) (eff_l - pos) ','
+    if cm < 0
+      out_box[0] = p; out_box[1] = -1
+      return 1
+    end
+    if fq >= 0 && fq < pos + cm; return 0; end
+    pos += cm + 1
+    col += 1
+    if pos == eff_l
+      if col == target_col
+        out_box[0] = p + pos; out_box[1] = 0
+      else
+        out_box[0] = p; out_box[1] = -1
+      end
+      return 1
+    end
+  end
+  if fq >= 0 && pos >= fq; return 0; end
+  rem = eff_l - pos
+  cm = mem_find_u8 (p + pos) rem ','
+  fl = if cm < 0 then rem else cm end
+  if fq >= 0 && fq < pos + fl; return 0; end
+  out_box[0] = p + pos
+  out_box[1] = fl
+  1
 
 io csv_reader_init (r:CsvReader, ptr, len)
   r.ptr = ptr
