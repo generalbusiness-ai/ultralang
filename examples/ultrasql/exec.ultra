@@ -225,32 +225,33 @@ io res_encode_distinct_key (res:SqlRes, slot)
     idx = base + c
     t = vec_get res.s_tag idx
     bytes_push_u8 kb t
-    if t == 1
-      v = vec_get res.s_ival idx
-      bytes_push_u8 kb (v & 0xFF)
-      bytes_push_u8 kb ((v >> 8) & 0xFF)
-      bytes_push_u8 kb ((v >> 16) & 0xFF)
-      bytes_push_u8 kb ((v >> 24) & 0xFF)
-      bytes_push_u8 kb ((v >> 32) & 0xFF)
-      bytes_push_u8 kb ((v >> 40) & 0xFF)
-      bytes_push_u8 kb ((v >> 48) & 0xFF)
-      bytes_push_u8 kb ((v >> 56) & 0xFF)
-    elif t == 3
-      v = vec_get res.s_ival idx
-      ln = vec_get res.s_len idx
-      bytes_push_i64 kb v
-      bytes_push_u8 kb '/'
-      bytes_push_i64 kb ln
-    elif t == 2
-      of = vec_get res.s_off idx
-      ln = vec_get res.s_len idx
-      bytes_push_u8 kb (ln & 0xFF)
-      bytes_push_u8 kb ((ln >> 8) & 0xFF)
-      bytes_push_u8 kb ((ln >> 16) & 0xFF)
-      bytes_push_u8 kb ((ln >> 24) & 0xFF)
-      if ln > 0
-        bytes_push kb (ap + of) ln
-      end
+    match t
+      1 =>
+        v = vec_get res.s_ival idx
+        bytes_push_u8 kb (v & 0xFF)
+        bytes_push_u8 kb ((v >> 8) & 0xFF)
+        bytes_push_u8 kb ((v >> 16) & 0xFF)
+        bytes_push_u8 kb ((v >> 24) & 0xFF)
+        bytes_push_u8 kb ((v >> 32) & 0xFF)
+        bytes_push_u8 kb ((v >> 40) & 0xFF)
+        bytes_push_u8 kb ((v >> 48) & 0xFF)
+        bytes_push_u8 kb ((v >> 56) & 0xFF)
+      3 =>
+        v = vec_get res.s_ival idx
+        ln = vec_get res.s_len idx
+        bytes_push_i64 kb v
+        bytes_push_u8 kb '/'
+        bytes_push_i64 kb ln
+      2 =>
+        of = vec_get res.s_off idx
+        ln = vec_get res.s_len idx
+        bytes_push_u8 kb (ln & 0xFF)
+        bytes_push_u8 kb ((ln >> 8) & 0xFF)
+        bytes_push_u8 kb ((ln >> 16) & 0xFF)
+        bytes_push_u8 kb ((ln >> 24) & 0xFF)
+        if ln > 0
+          bytes_push kb (ap + of) ln
+        end
     end
   end
 
@@ -567,22 +568,71 @@ io grp_rehash_int (grp:SqlGrp)
 
 io grp_find_or_add (ctx:SqlCtx, q:SqlQuery, grp:SqlGrp) -> i64
   m = grp.mode
-  if m == 0
-    return 0
-  elif m == 1
-    # Fast path: single INT column GROUP BY with direct open-addressed hash table!
-    t:SqlTable = vec_get ctx.tbl_ptrs grp.src0
-    c:SqlCol = vec_get t.col_ptrs grp.ci0
-    r = vec_get ctx.cur_rows grp.src0
-    if c.has_nulls != 0 && (vec_get c.nulls r) != 0
-      nf = vec_get c.nulls r
-      if nf == 1
+  match m
+    0 => return 0
+    1 =>
+      # Fast path: single INT column GROUP BY with direct open-addressed hash table!
+      t:SqlTable = vec_get ctx.tbl_ptrs grp.src0
+      c:SqlCol = vec_get t.col_ptrs grp.ci0
+      r = vec_get ctx.cur_rows grp.src0
+      if c.has_nulls != 0 && (vec_get c.nulls r) != 0
+        nf = vec_get c.nulls r
+        if nf == 1
+          if grp.null_gid < 0
+            grp.null_gid = grp_alloc_group ctx q grp
+          end
+          return grp.null_gid
+        end
+        # Rare text-in-int-col fallback: use gmap
+        tp = (bytes_ptr c.arena) + (vec_get c.soffs r)
+        tl = vec_get c.slens r
+        gid = map_get_i64 grp.gmap tp tl -1
+        if gid < 0
+          gid = grp_alloc_group ctx q grp
+          map_set_i64 grp.gmap tp tl gid
+        end
+        return gid
+      end
+      k = vec_get c.ivals r
+      mask = grp.ht_mask
+      ht_u = grp.ht_used
+      ht_k = grp.ht_key
+      ht_g = grp.ht_gid
+      sl = (((k * 7046029254386353131) >> 24) ^ k) & mask
+      while (vec_get ht_u sl) != 0
+        if (vec_get ht_k sl) == k
+          return vec_get ht_g sl
+        end
+        sl = (sl + 1) & mask
+      end
+      if grp.ht_cnt * 10 >= grp.ht_cap * 6
+        grp_rehash_int grp
+        mask = grp.ht_mask
+        ht_u = grp.ht_used
+        ht_k = grp.ht_key
+        ht_g = grp.ht_gid
+        sl = (((k * 7046029254386353131) >> 24) ^ k) & mask
+        while (vec_get ht_u sl) != 0
+          sl = (sl + 1) & mask
+        end
+      end
+      gid = grp_alloc_group ctx q grp
+      vec_set ht_u sl 1
+      vec_set ht_k sl k
+      vec_set ht_g sl gid
+      grp.ht_cnt += 1
+      return gid
+    2 =>
+      # Fast path: single TEXT column GROUP BY with zero-copy map probe!
+      t:SqlTable = vec_get ctx.tbl_ptrs grp.src0
+      c:SqlCol = vec_get t.col_ptrs grp.ci0
+      r = vec_get ctx.cur_rows grp.src0
+      if c.has_nulls != 0 && (vec_get c.nulls r) == 1
         if grp.null_gid < 0
           grp.null_gid = grp_alloc_group ctx q grp
         end
         return grp.null_gid
       end
-      # Rare text-in-int-col fallback: use gmap
       tp = (bytes_ptr c.arena) + (vec_get c.soffs r)
       tl = vec_get c.slens r
       gid = map_get_i64 grp.gmap tp tl -1
@@ -591,93 +641,44 @@ io grp_find_or_add (ctx:SqlCtx, q:SqlQuery, grp:SqlGrp) -> i64
         map_set_i64 grp.gmap tp tl gid
       end
       return gid
-    end
-    k = vec_get c.ivals r
-    mask = grp.ht_mask
-    ht_u = grp.ht_used
-    ht_k = grp.ht_key
-    ht_g = grp.ht_gid
-    sl = (((k * 7046029254386353131) >> 24) ^ k) & mask
-    while (vec_get ht_u sl) != 0
-      if (vec_get ht_k sl) == k
-        return vec_get ht_g sl
-      end
-      sl = (sl + 1) & mask
-    end
-    if grp.ht_cnt * 10 >= grp.ht_cap * 6
-      grp_rehash_int grp
-      mask = grp.ht_mask
-      ht_u = grp.ht_used
-      ht_k = grp.ht_key
-      ht_g = grp.ht_gid
-      sl = (((k * 7046029254386353131) >> 24) ^ k) & mask
-      while (vec_get ht_u sl) != 0
-        sl = (sl + 1) & mask
-      end
-    end
-    gid = grp_alloc_group ctx q grp
-    vec_set ht_u sl 1
-    vec_set ht_k sl k
-    vec_set ht_g sl gid
-    grp.ht_cnt += 1
-    return gid
-  elif m == 2
-    # Fast path: single TEXT column GROUP BY with zero-copy map probe!
-    t:SqlTable = vec_get ctx.tbl_ptrs grp.src0
-    c:SqlCol = vec_get t.col_ptrs grp.ci0
-    r = vec_get ctx.cur_rows grp.src0
-    if c.has_nulls != 0 && (vec_get c.nulls r) == 1
-      if grp.null_gid < 0
-        grp.null_gid = grp_alloc_group ctx q grp
-      end
-      return grp.null_gid
-    end
-    tp = (bytes_ptr c.arena) + (vec_get c.soffs r)
-    tl = vec_get c.slens r
-    gid = map_get_i64 grp.gmap tp tl -1
-    if gid < 0
-      gid = grp_alloc_group ctx q grp
-      map_set_i64 grp.gmap tp tl gid
-    end
-    return gid
-  else
-    # General / multi-column GROUP BY
-    kb = grp.kbuf
-    bytes_clear kb
-    ng = vec_len q.group_exprs
-    for i 0 ng
-      eval_expr ctx (vec_get q.group_exprs i)
-      tg = ctx.rv_tag
-      bytes_push_u8 kb tg
-      if tg == 1
-        v = ctx.rv_ival
-        bytes_push_u8 kb (v & 0xFF)
-        bytes_push_u8 kb ((v >> 8) & 0xFF)
-        bytes_push_u8 kb ((v >> 16) & 0xFF)
-        bytes_push_u8 kb ((v >> 24) & 0xFF)
-        bytes_push_u8 kb ((v >> 32) & 0xFF)
-        bytes_push_u8 kb ((v >> 40) & 0xFF)
-        bytes_push_u8 kb ((v >> 48) & 0xFF)
-        bytes_push_u8 kb ((v >> 56) & 0xFF)
-      elif tg == 2
-        ln = ctx.rv_len
-        bytes_push_u8 kb (ln & 0xFF)
-        bytes_push_u8 kb ((ln >> 8) & 0xFF)
-        bytes_push_u8 kb ((ln >> 16) & 0xFF)
-        bytes_push_u8 kb ((ln >> 24) & 0xFF)
-        if ln > 0
-          bytes_push kb (ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr) ln
+    _ =>
+      # General / multi-column GROUP BY
+      kb = grp.kbuf
+      bytes_clear kb
+      ng = vec_len q.group_exprs
+      for i 0 ng
+        eval_expr ctx (vec_get q.group_exprs i)
+        tg = ctx.rv_tag
+        bytes_push_u8 kb tg
+        if tg == 1
+          v = ctx.rv_ival
+          bytes_push_u8 kb (v & 0xFF)
+          bytes_push_u8 kb ((v >> 8) & 0xFF)
+          bytes_push_u8 kb ((v >> 16) & 0xFF)
+          bytes_push_u8 kb ((v >> 24) & 0xFF)
+          bytes_push_u8 kb ((v >> 32) & 0xFF)
+          bytes_push_u8 kb ((v >> 40) & 0xFF)
+          bytes_push_u8 kb ((v >> 48) & 0xFF)
+          bytes_push_u8 kb ((v >> 56) & 0xFF)
+        elif tg == 2
+          ln = ctx.rv_len
+          bytes_push_u8 kb (ln & 0xFF)
+          bytes_push_u8 kb ((ln >> 8) & 0xFF)
+          bytes_push_u8 kb ((ln >> 16) & 0xFF)
+          bytes_push_u8 kb ((ln >> 24) & 0xFF)
+          if ln > 0
+            bytes_push kb (ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr) ln
+          end
         end
       end
-    end
-    kp = bytes_ptr kb
-    kl = bytes_len kb
-    gid = map_get_i64 grp.gmap kp kl -1
-    if gid < 0
-      gid = grp_alloc_group ctx q grp
-      map_set_i64 grp.gmap kp kl gid
-    end
-    return gid
+      kp = bytes_ptr kb
+      kl = bytes_len kb
+      gid = map_get_i64 grp.gmap kp kl -1
+      if gid < 0
+        gid = grp_alloc_group ctx q grp
+        map_set_i64 grp.gmap kp kl gid
+      end
+      return gid
   end
 
 # Accumulate current row into group `gid` for all aggregate slots!
@@ -707,32 +708,33 @@ io agg_accum_row (ctx:SqlCtx, q:SqlQuery, grp:SqlGrp)
         # Fall through to general eval for rare text-in-int-col
       else
         iv = vec_get c.ivals r
-        if kind == 2
-          cv = vec_get ctx.grp_cnt s
-          vec_set cv gid ((vec_get cv gid) + 1)
-        elif kind == 3 || kind == 6
-          cv = vec_get ctx.grp_cnt s
-          sv = vec_get ctx.grp_sum s
-          vec_set cv gid ((vec_get cv gid) + 1)
-          vec_set sv gid ((vec_get sv gid) + iv)
-        elif kind == 4
-          hv = vec_get ctx.grp_has s
-          mv = vec_get ctx.grp_min_i s
-          if (vec_get hv gid) == 0
-            vec_set hv gid 1
-            vec_set mv gid iv
-          elif iv < (vec_get mv gid)
-            vec_set mv gid iv
-          end
-        else
-          hv = vec_get ctx.grp_has s
-          mv = vec_get ctx.grp_max_i s
-          if (vec_get hv gid) == 0
-            vec_set hv gid 1
-            vec_set mv gid iv
-          elif iv > (vec_get mv gid)
-            vec_set mv gid iv
-          end
+        match kind
+          2 =>
+            cv = vec_get ctx.grp_cnt s
+            vec_set cv gid ((vec_get cv gid) + 1)
+          3 | 6 =>
+            cv = vec_get ctx.grp_cnt s
+            sv = vec_get ctx.grp_sum s
+            vec_set cv gid ((vec_get cv gid) + 1)
+            vec_set sv gid ((vec_get sv gid) + iv)
+          4 =>
+            hv = vec_get ctx.grp_has s
+            mv = vec_get ctx.grp_min_i s
+            if (vec_get hv gid) == 0
+              vec_set hv gid 1
+              vec_set mv gid iv
+            elif iv < (vec_get mv gid)
+              vec_set mv gid iv
+            end
+          _ =>
+            hv = vec_get ctx.grp_has s
+            mv = vec_get ctx.grp_max_i s
+            if (vec_get hv gid) == 0
+              vec_set hv gid 1
+              vec_set mv gid iv
+            elif iv > (vec_get mv gid)
+              vec_set mv gid iv
+            end
         end
         continue
       end
@@ -744,38 +746,24 @@ io agg_accum_row (ctx:SqlCtx, q:SqlQuery, grp:SqlGrp)
     if tg == 0
       continue
     end
-    if kind == 2
-      cv = vec_get ctx.grp_cnt s
-      vec_set cv gid ((vec_get cv gid) + 1)
-    elif kind == 3 || kind == 6
-      cv = vec_get ctx.grp_cnt s
-      sv = vec_get ctx.grp_sum s
-      iv = if tg == 1 then ctx.rv_ival else sql_coerce_i64 (ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr) ctx.rv_len end
-      vec_set cv gid ((vec_get cv gid) + 1)
-      vec_set sv gid ((vec_get sv gid) + iv)
-    elif kind == 4 || kind == 5
-      hv = vec_get ctx.grp_has s
-      if tg == 2
-        vec_set ctx.grp_agg_is_txt s 1
-        rp = ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr
-        rl = ctx.rv_len
-        if (vec_get hv gid) == 0
-          vec_set hv gid 1
-          off = bytes_len ctx.grp_txt_arena
-          if rl > 0; bytes_push ctx.grp_txt_arena rp rl; end
-          if kind == 4
-            vec_set (vec_get ctx.grp_min_i s) gid off
-            vec_set (vec_get ctx.grp_min_l s) gid rl
-          else
-            vec_set (vec_get ctx.grp_max_i s) gid off
-            vec_set (vec_get ctx.grp_max_l s) gid rl
-          end
-        else
-          cur_off = if kind == 4 then vec_get (vec_get ctx.grp_min_i s) gid else vec_get (vec_get ctx.grp_max_i s) gid end
-          cur_len = if kind == 4 then vec_get (vec_get ctx.grp_min_l s) gid else vec_get (vec_get ctx.grp_max_l s) gid end
-          cmp = mem_cmp rp rl ((bytes_ptr ctx.grp_txt_arena) + cur_off) cur_len
-          upd = if kind == 4 then (cmp < 0) else (cmp > 0) end
-          if upd != 0
+    match kind
+      2 =>
+        cv = vec_get ctx.grp_cnt s
+        vec_set cv gid ((vec_get cv gid) + 1)
+      3 | 6 =>
+        cv = vec_get ctx.grp_cnt s
+        sv = vec_get ctx.grp_sum s
+        iv = if tg == 1 then ctx.rv_ival else sql_coerce_i64 (ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr) ctx.rv_len end
+        vec_set cv gid ((vec_get cv gid) + 1)
+        vec_set sv gid ((vec_get sv gid) + iv)
+      4 | 5 =>
+        hv = vec_get ctx.grp_has s
+        if tg == 2
+          vec_set ctx.grp_agg_is_txt s 1
+          rp = ctx_real_ptr ctx ctx.rv_in_tmp ctx.rv_ptr
+          rl = ctx.rv_len
+          if (vec_get hv gid) == 0
+            vec_set hv gid 1
             off = bytes_len ctx.grp_txt_arena
             if rl > 0; bytes_push ctx.grp_txt_arena rp rl; end
             if kind == 4
@@ -785,26 +773,41 @@ io agg_accum_row (ctx:SqlCtx, q:SqlQuery, grp:SqlGrp)
               vec_set (vec_get ctx.grp_max_i s) gid off
               vec_set (vec_get ctx.grp_max_l s) gid rl
             end
-          end
-        end
-      else
-        iv = ctx.rv_ival
-        if kind == 4
-          mv = vec_get ctx.grp_min_i s
-          if (vec_get hv gid) == 0
-            vec_set hv gid 1; vec_set mv gid iv
-          elif iv < (vec_get mv gid)
-            vec_set mv gid iv
+          else
+            cur_off = if kind == 4 then vec_get (vec_get ctx.grp_min_i s) gid else vec_get (vec_get ctx.grp_max_i s) gid end
+            cur_len = if kind == 4 then vec_get (vec_get ctx.grp_min_l s) gid else vec_get (vec_get ctx.grp_max_l s) gid end
+            cmp = mem_cmp rp rl ((bytes_ptr ctx.grp_txt_arena) + cur_off) cur_len
+            upd = if kind == 4 then (cmp < 0) else (cmp > 0) end
+            if upd != 0
+              off = bytes_len ctx.grp_txt_arena
+              if rl > 0; bytes_push ctx.grp_txt_arena rp rl; end
+              if kind == 4
+                vec_set (vec_get ctx.grp_min_i s) gid off
+                vec_set (vec_get ctx.grp_min_l s) gid rl
+              else
+                vec_set (vec_get ctx.grp_max_i s) gid off
+                vec_set (vec_get ctx.grp_max_l s) gid rl
+              end
+            end
           end
         else
-          mv = vec_get ctx.grp_max_i s
-          if (vec_get hv gid) == 0
-            vec_set hv gid 1; vec_set mv gid iv
-          elif iv > (vec_get mv gid)
-            vec_set mv gid iv
+          iv = ctx.rv_ival
+          if kind == 4
+            mv = vec_get ctx.grp_min_i s
+            if (vec_get hv gid) == 0
+              vec_set hv gid 1; vec_set mv gid iv
+            elif iv < (vec_get mv gid)
+              vec_set mv gid iv
+            end
+          else
+            mv = vec_get ctx.grp_max_i s
+            if (vec_get hv gid) == 0
+              vec_set hv gid 1; vec_set mv gid iv
+            elif iv > (vec_get mv gid)
+              vec_set mv gid iv
+            end
           end
         end
-      end
     end
   end
 
@@ -1332,59 +1335,60 @@ io exec_select (db:SqlDb, ast:SqlAst, q:SqlQuery) -> i64
   res_init res nsel nord topk_k stream_mode
 
   # 4. Execute table scan / hash join
-  if nfrom == 0
-    # SELECT without FROM (1 synthetic row)
-    exec_on_row ctx q grp res
-  elif nfrom == 1
-    t0:SqlTable = vec_get ctx.tbl_ptrs 0
-    n0 = t0.nrows
-    hd = t0.del_count
-    rd = t0.row_del
-    w_expr = q.where_expr
-    is_agg = q.has_agg
-    cur_r = ctx.cur_rows
-    for r 0 n0
-      if hd != 0 && (vec_get rd r) != 0; continue; end
-      vec_set cur_r 0 r
-      if w_expr >= 0
-        if (eval_where_fast ctx w_expr) == 0; continue; end
+  match nfrom
+    0 =>
+      # SELECT without FROM (1 synthetic row)
+      exec_on_row ctx q grp res
+    1 =>
+      t0:SqlTable = vec_get ctx.tbl_ptrs 0
+      n0 = t0.nrows
+      hd = t0.del_count
+      rd = t0.row_del
+      w_expr = q.where_expr
+      is_agg = q.has_agg
+      cur_r = ctx.cur_rows
+      for r 0 n0
+        if hd != 0 && (vec_get rd r) != 0; continue; end
+        vec_set cur_r 0 r
+        if w_expr >= 0
+          if (eval_where_fast ctx w_expr) == 0; continue; end
+        end
+        if is_agg != 0
+          agg_accum_row ctx q grp
+        else
+          res_consume_row ctx q res
+          if res.stop_scan != 0; break; end
+        end
       end
-      if is_agg != 0
-        agg_accum_row ctx q grp
-      else
-        res_consume_row ctx q res
-        if res.stop_scan != 0; break; end
-      end
-    end
-  elif nfrom == 2
-    info = array i64 4
-    info[0] = 0
-    on1 = vec_get q.join_on 1
-    join_extract_equi ast on1 1 info
-    if info[0] != 0
-      exec_hash_join_2 ctx q grp res on1 info[3] info[1]
-    else
-      jidxs = vec_new 2
-      vec_push jidxs 0; vec_push jidxs 0
-      exec_join_step ctx q grp res jidxs 0 2
-    end
-  else
-    # 3+ table join: build hash index per join step when equi-join predicate exists
-    jidxs = vec_new nfrom
-    vec_push jidxs 0
-    info = array i64 4
-    for j 1 nfrom
+    2 =>
+      info = array i64 4
       info[0] = 0
-      onj = vec_get q.join_on j
-      join_extract_equi ast onj j info
+      on1 = vec_get q.join_on 1
+      join_extract_equi ast on1 1 info
       if info[0] != 0
-        ji = join_build_idx ctx j info[1] info[2] info[3] onj
-        vec_push jidxs ji
+        exec_hash_join_2 ctx q grp res on1 info[3] info[1]
       else
-        vec_push jidxs 0
+        jidxs = vec_new 2
+        vec_push jidxs 0; vec_push jidxs 0
+        exec_join_step ctx q grp res jidxs 0 2
       end
-    end
-    exec_join_step ctx q grp res jidxs 0 nfrom
+    _ =>
+      # 3+ table join: build hash index per join step when equi-join predicate exists
+      jidxs = vec_new nfrom
+      vec_push jidxs 0
+      info = array i64 4
+      for j 1 nfrom
+        info[0] = 0
+        onj = vec_get q.join_on j
+        join_extract_equi ast onj j info
+        if info[0] != 0
+          ji = join_build_idx ctx j info[1] info[2] info[3] onj
+          vec_push jidxs ji
+        else
+          vec_push jidxs 0
+        end
+      end
+      exec_join_step ctx q grp res jidxs 0 nfrom
   end
 
   # 5. If aggregate query, evaluate HAVING and feed each group into `res`
