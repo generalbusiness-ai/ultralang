@@ -42,10 +42,55 @@ io uf_fast_emit_joined (cfg:FindCfg, p, n, has_slash, np, nl, term)
   if has_slash == 0; bytes_push_u8 out '/'; end
   bytes_push out np nl
   bytes_push_u8 out term
-  if (bytes_len out) >= 65536
+  if cfg.mt_worker == 0 && (bytes_len out) >= 65536
     io_write 1 (bytes_ptr out) (bytes_len out)
     bytes_clear out
   end
+  0
+
+io uf_fast_name_ok (cfg:FindCfg, np, nl) -> i64
+  fn_l = cfg.fast_name_len
+  if fn_l < 0; return 1; end
+  if cfg.fast_suffix_only != 0
+    suf_l = fn_l - 1
+    if nl < suf_l; return 0; end
+    suf_p = cfg.fast_name_ptr + 1
+    if cfg.fast_name_icase == 0
+      return mem_eq (np + nl - suf_l) suf_p suf_l
+    else
+      return if (mem_cmp_ci (np + nl - suf_l) suf_l suf_p suf_l) == 0 then 1 else 0 end
+    end
+  end
+  uf_glob_match cfg.fast_name_ptr fn_l np nl cfg.fast_name_icase
+
+io uf_get_depth_buf (cfg:FindCfg, depth, min_cap) -> bytes
+  db:vec = cfg.depth_bufs
+  if db == 0
+    db = vec_new 16
+    cfg.depth_bufs = db
+  end
+  while (vec_len db) <= depth
+    vec_push db (bytes_new (if min_cap > 256 then min_cap else 256 end))
+  end
+  b:bytes = db[depth]
+  bytes_clear b
+  return b
+end
+
+io uf_fast_err_perm (cfg:FindCfg, p, n)
+  if cfg.mt_worker != 0
+    eb = cfg.err_out
+    bytes_push eb "find: "
+    bytes_push eb p n
+    bytes_push eb ": Permission denied\n"
+    cfg.had_err = 1
+    return 0
+  end
+  io_write 2 "find: "
+  io_write 2 p n
+  io_write 2 ": Permission denied\n"
+  cfg.had_err = 1
+  RECORD_ERR
   0
 
 # Ultra-fast zero-`lstat` recursive directory traversal (when `cfg.fast_mode != 0`).
@@ -57,11 +102,7 @@ io uf_walk_dir_fast (cfg:FindCfg, p, n, depth)
   if need_list != 0
     entries = dir_list_typed p n
     if entries == 0
-      io_write 2 "find: "
-      io_write 2 p n
-      io_write 2 ": Permission denied\n"
-      cfg.had_err = 1
-      RECORD_ERR
+      uf_fast_err_perm cfg p n
     elif (bytes_len entries) == 0
       is_empty_dir = 1
     end
@@ -75,7 +116,7 @@ io uf_walk_dir_fast (cfg:FindCfg, p, n, depth)
     if dir_ok != 0 && cfg.fast_name_len >= 0
       bs = uf_basename_start p n
       be = uf_basename_end p n
-      if (uf_glob_match cfg.fast_name_ptr cfg.fast_name_len (p + bs) (be - bs) cfg.fast_name_icase) == 0
+      if (uf_fast_name_ok cfg (p + bs) (be - bs)) == 0
         dir_ok = 0
       end
     end
@@ -92,7 +133,7 @@ io uf_walk_dir_fast (cfg:FindCfg, p, n, depth)
   child_depth = depth + 1
   has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
   term = if cfg.fast_action == 1 then '\0' else '\n' end
-  child = bytes_new (n + 64)
+  child = uf_get_depth_buf cfg depth (n + 64)
   for_lines lp ll in entries
     if ll < 3; continue; end
     kind = ptr_read_u8 lp 0
@@ -111,7 +152,7 @@ io uf_walk_dir_fast (cfg:FindCfg, p, n, depth)
       if cfg.fast_type_mask == 1 && kind != 'f'; continue; end
       if cfg.fast_type_mask == 4 && kind != 'l'; continue; end
       if kind == 'l' && cfg.fast_empty != 0; continue; end
-      if cfg.fast_name_len >= 0 && (uf_glob_match cfg.fast_name_ptr cfg.fast_name_len np nl cfg.fast_name_icase) == 0
+      if (uf_fast_name_ok cfg np nl) == 0
         continue
       end
       if kind == 'l'
@@ -156,7 +197,7 @@ io uf_walk_dir_fast (cfg:FindCfg, p, n, depth)
         if cfg.fast_type_mask == 2; continue; end
         if cfg.fast_type_mask == 1 && is_f == 0; continue; end
         if cfg.fast_type_mask == 4 && is_f != 0; continue; end
-        if cfg.fast_name_len >= 0 && (uf_glob_match cfg.fast_name_ptr cfg.fast_name_len np nl cfg.fast_name_icase) == 0
+        if (uf_fast_name_ok cfg np nl) == 0
           continue
         end
         if cfg.fast_empty != 0 && (is_f == 0 || st != 0); continue; end
@@ -164,6 +205,376 @@ io uf_walk_dir_fast (cfg:FindCfg, p, n, depth)
         uf_fast_emit cfg cp cl (if is_f != 0 then st else 0 end)
       end
     end
+  end
+  0
+
+# Shared state for OS-thread parallel root-subtree traversal (`RFD0018`).
+struct UfMtJob (base_cfg, sub_p, sub_offs, sub_lens, nsubs, next_idx, res_wid, res_off, res_len, err_off, err_len, w_outs, w_errs, w_matched, w_bytes, w_had_err, w_done, w_release)
+struct UfWorkerArg (job, wid)
+
+io uf_clone_cfg_worker (src:FindCfg) -> FindCfg
+  dst:FindCfg = alloc FindCfg
+  dst.min_depth = src.min_depth
+  dst.max_depth = src.max_depth
+  dst.fast_mode = src.fast_mode
+  dst.fast_type_mask = src.fast_type_mask
+  dst.fast_name_ptr = src.fast_name_ptr
+  dst.fast_name_len = src.fast_name_len
+  dst.fast_name_icase = src.fast_name_icase
+  dst.fast_suffix_only = src.fast_suffix_only
+  dst.fast_size_mode = src.fast_size_mode
+  dst.fast_size_val = src.fast_size_val
+  dst.fast_size_blocks = src.fast_size_blocks
+  dst.fast_empty = src.fast_empty
+  dst.fast_action = src.fast_action
+  dst.had_err = 0
+  dst.matched = 0
+  dst.total_bytes = 0
+  dst.out = bytes_new 8192
+  dst.err_out = bytes_new 256
+  dst.mt_worker = 1
+  dst.depth_bufs = 0
+  return dst
+end
+
+io _uf_mt_worker (arg_ptr) -> i64
+  wa:UfWorkerArg = arg_ptr
+  job:UfMtJob = wa.job
+  wid = wa.wid
+  wcfg:FindCfg = uf_clone_cfg_worker job.base_cfg
+  sub_p = job.sub_p
+  offs = job.sub_offs
+  lens = job.sub_lens
+  ns = job.nsubs
+  next_p = job.next_idx
+  res_wid = job.res_wid
+  res_off = job.res_off
+  res_len = job.res_len
+  err_off = job.err_off
+  err_len = job.err_len
+  wout:bytes = wcfg.out
+  werr:bytes = wcfg.err_out
+
+  while 1
+    idx = atomic_fetch_add_i64 next_p 0 1
+    if idx >= ns; break; end
+    so = ptr_read_i64 offs (idx << 3)
+    sl = ptr_read_i64 lens (idx << 3)
+    o0 = bytes_len wout
+    e0 = bytes_len werr
+    uf_walk_dir_fast wcfg (sub_p + so) sl 1
+    o1 = bytes_len wout
+    e1 = bytes_len werr
+    ptr_write_i64 res_wid (idx << 3) wid
+    ptr_write_i64 res_off (idx << 3) o0
+    ptr_write_i64 res_len (idx << 3) (o1 - o0)
+    ptr_write_i64 err_off (idx << 3) e0
+    ptr_write_i64 err_len (idx << 3) (e1 - e0)
+  end
+
+  ptr_write_i64 job.w_outs (wid << 3) (bytes_ptr wout)
+  ptr_write_i64 job.w_errs (wid << 3) (bytes_ptr werr)
+  ptr_write_i64 job.w_matched (wid << 3) wcfg.matched
+  ptr_write_i64 job.w_bytes (wid << 3) wcfg.total_bytes
+  ptr_write_i64 job.w_had_err (wid << 3) wcfg.had_err
+  atomic_store_i64 job.w_done (wid << 3) 1
+  while (atomic_load_i64 job.w_release (wid << 3)) == 0
+    0
+  end
+  return 0
+end
+
+# Parallel zero-lstat root traversal: distributes top-level subdirs across OS threads while
+# preserving 100% deterministic output ordering identical to 1T `uf_walk_dir_fast`!
+io uf_walk_dir_root_mt (cfg:FindCfg, p, n) -> i64
+  need_descend = cfg.max_depth < 0 || 0 < cfg.max_depth
+  if need_descend == 0
+    return uf_walk_dir_fast cfg p n 0
+  end
+  ncpu = cpu_count
+  if ncpu <= 1
+    return uf_walk_dir_fast cfg p n 0
+  end
+
+  entries = dir_list_typed p n
+  if entries == 0
+    uf_fast_err_perm cfg p n
+    # Still check root entry itself on permission error (matches 1T uf_walk_dir_fast)
+    if 0 >= cfg.min_depth
+      dir_ok = 1
+      if cfg.fast_type_mask != 0 && cfg.fast_type_mask != 2; dir_ok = 0; end
+      if dir_ok != 0 && cfg.fast_empty != 0; dir_ok = 0; end
+      if dir_ok != 0 && cfg.fast_name_len >= 0
+        bs = uf_basename_start p n
+        be = uf_basename_end p n
+        if (uf_fast_name_ok cfg (p + bs) (be - bs)) == 0; dir_ok = 0; end
+      end
+      if dir_ok != 0; uf_fast_emit cfg p n 0; end
+    end
+    return 0
+  end
+
+  is_empty_dir = if (bytes_len entries) == 0 then 1 else 0 end
+  if 0 >= cfg.min_depth
+    dir_ok = 1
+    if cfg.fast_type_mask != 0 && cfg.fast_type_mask != 2; dir_ok = 0; end
+    if dir_ok != 0 && cfg.fast_empty != 0 && is_empty_dir == 0; dir_ok = 0; end
+    if dir_ok != 0 && cfg.fast_name_len >= 0
+      bs = uf_basename_start p n
+      be = uf_basename_end p n
+      if (uf_fast_name_ok cfg (p + bs) (be - bs)) == 0; dir_ok = 0; end
+    end
+    if dir_ok != 0; uf_fast_emit cfg p n 0; end
+  end
+  if is_empty_dir != 0; return 0; end
+
+  # Collect top-level subdirs & interleave order with root-level leaves
+  sub_buf = bytes_new 2048
+  sub_offs = vec_new 32
+  sub_lens = vec_new 32
+  leaf_buf = bytes_new 4096
+  # Item stream: item_kind=0 -> leaf slice (a=off, b=len); item_kind=1 -> subdir idx (a=sub_idx)
+  item_kind = vec_new 64
+  item_a = vec_new 64
+  item_b = vec_new 64
+
+  need_file_stat = (cfg.fast_size_mode != 0) || (cfg.fast_empty != 0) || (cfg.fast_action == 3)
+  has_slash = n > 0 && (ptr_read_u8 p (n - 1)) == '/'
+  term = if cfg.fast_action == 1 then '\0' else '\n' end
+  child = uf_get_depth_buf cfg 0 (n + 64)
+
+  for_lines lp ll in entries
+    if ll < 3; continue; end
+    kind = ptr_read_u8 lp 0
+    np = lp + 2
+    nl = ll - 2
+    if kind == 'd'
+      so = bytes_len sub_buf
+      bytes_push sub_buf p n
+      if has_slash == 0; bytes_push_u8 sub_buf '/'; end
+      bytes_push sub_buf np nl
+      sl = (bytes_len sub_buf) - so
+      si = vec_len sub_offs
+      vec_push sub_offs so
+      vec_push sub_lens sl
+      vec_push item_kind 1
+      vec_push item_a si
+      vec_push item_b 0
+    elif kind == 'f' || kind == 'l'
+      if 1 < cfg.min_depth; continue; end
+      if cfg.fast_type_mask == 2; continue; end
+      if cfg.fast_type_mask == 1 && kind != 'f'; continue; end
+      if cfg.fast_type_mask == 4 && kind != 'l'; continue; end
+      if kind == 'l' && cfg.fast_empty != 0; continue; end
+      if (uf_fast_name_ok cfg np nl) == 0; continue; end
+      if kind == 'l' || need_file_stat == 0
+        if cfg.fast_action <= 1
+          lo = bytes_len leaf_buf
+          bytes_push leaf_buf p n
+          if has_slash == 0; bytes_push_u8 leaf_buf '/'; end
+          bytes_push leaf_buf np nl
+          bytes_push_u8 leaf_buf term
+          vec_push item_kind 0
+          vec_push item_a lo
+          vec_push item_b ((bytes_len leaf_buf) - lo)
+        else
+          cfg.matched += 1
+        end
+      else
+        bytes_clear child
+        bytes_push child p n
+        if has_slash == 0; bytes_push_u8 child '/'; end
+        bytes_push child np nl
+        cp = bytes_ptr child
+        cl = bytes_len child
+        fst = path_stat cp cl
+        if fst >= 0
+          if cfg.fast_empty != 0 && fst != 0; continue; end
+          if (uf_fast_size_ok cfg fst) == 0; continue; end
+          if cfg.fast_action <= 1
+            lo = bytes_len leaf_buf
+            bytes_push leaf_buf cp cl
+            bytes_push_u8 leaf_buf term
+            vec_push item_kind 0
+            vec_push item_a lo
+            vec_push item_b ((bytes_len leaf_buf) - lo)
+          else
+            cfg.matched += 1
+            if cfg.fast_action == 3 && fst > 0; cfg.total_bytes += fst; end
+          end
+        end
+      end
+    else
+      bytes_clear child
+      bytes_push child p n
+      if has_slash == 0; bytes_push_u8 child '/'; end
+      bytes_push child np nl
+      cp = bytes_ptr child
+      cl = bytes_len child
+      st = path_stat cp cl
+      if st == -2
+        so = bytes_len sub_buf
+        bytes_push sub_buf cp cl
+        si = vec_len sub_offs
+        vec_push sub_offs so
+        vec_push sub_lens cl
+        vec_push item_kind 1
+        vec_push item_a si
+        vec_push item_b 0
+      elif st != -1 && 1 >= cfg.min_depth
+        is_f = st >= 0
+        if cfg.fast_type_mask == 2; continue; end
+        if cfg.fast_type_mask == 1 && is_f == 0; continue; end
+        if cfg.fast_type_mask == 4 && is_f != 0; continue; end
+        if (uf_fast_name_ok cfg np nl) == 0; continue; end
+        if cfg.fast_empty != 0 && (is_f == 0 || st != 0); continue; end
+        if cfg.fast_size_mode != 0 && (is_f == 0 || (uf_fast_size_ok cfg st) == 0); continue; end
+        if cfg.fast_action <= 1
+          lo = bytes_len leaf_buf
+          bytes_push leaf_buf cp cl
+          bytes_push_u8 leaf_buf term
+          vec_push item_kind 0
+          vec_push item_a lo
+          vec_push item_b ((bytes_len leaf_buf) - lo)
+        else
+          cfg.matched += 1
+          if cfg.fast_action == 3 && is_f != 0 && st > 0; cfg.total_bytes += st; end
+        end
+      end
+    end
+  end
+
+  nsubs = vec_len sub_offs
+  nitems = vec_len item_kind
+  sp_base = bytes_ptr sub_buf
+  lp_base = bytes_ptr leaf_buf
+
+  if nsubs < 2
+    # Few or no subdirs: emit items inline with zero thread overhead!
+    for ii 0 nitems
+      if item_kind[ii] == 0
+        out = cfg.out
+        bytes_push out (lp_base + item_a[ii]) item_b[ii]
+        if (bytes_len out) >= 65536
+          io_write 1 (bytes_ptr out) (bytes_len out)
+          bytes_clear out
+        end
+      else
+        si = item_a[ii]
+        uf_walk_dir_fast cfg (sp_base + sub_offs[si]) sub_lens[si] 1
+      end
+    end
+    return 0
+  end
+
+  nw = if ncpu > 8 then 8 else ncpu end
+  if nw > nsubs; nw = nsubs; end
+  offs_buf = buf_alloc (nsubs * 8)
+  lens_buf = buf_alloc (nsubs * 8)
+  for i 0 nsubs
+    ptr_write_i64 offs_buf (i << 3) sub_offs[i]
+    ptr_write_i64 lens_buf (i << 3) sub_lens[i]
+  end
+  job:UfMtJob = alloc UfMtJob
+  job.base_cfg = cfg
+  job.sub_p = sp_base
+  job.sub_offs = offs_buf
+  job.sub_lens = lens_buf
+  job.nsubs = nsubs
+  job.next_idx = buf_alloc 8
+  atomic_store_i64 job.next_idx 0 0
+  job.res_wid = buf_alloc (nsubs * 8)
+  job.res_off = buf_alloc (nsubs * 8)
+  job.res_len = buf_alloc (nsubs * 8)
+  job.err_off = buf_alloc (nsubs * 8)
+  job.err_len = buf_alloc (nsubs * 8)
+  job.w_outs = buf_alloc (nw * 8)
+  job.w_errs = buf_alloc (nw * 8)
+  job.w_matched = buf_alloc (nw * 8)
+  job.w_bytes = buf_alloc (nw * 8)
+  job.w_had_err = buf_alloc (nw * 8)
+  job.w_done = buf_alloc (nw * 8)
+  job.w_release = buf_alloc (nw * 8)
+  for w 0 nw
+    atomic_store_i64 job.w_done (w << 3) 0
+    atomic_store_i64 job.w_release (w << 3) 0
+  end
+
+  tids = array i64 8
+  spawned = 0
+  for w 0 nw
+    wa:UfWorkerArg = alloc UfWorkerArg
+    wa.job = job
+    wa.wid = w
+    tid = thread_spawn _uf_mt_worker wa
+    if tid != 0
+      tids[spawned] = tid
+      spawned += 1
+    else
+      break
+    end
+  end
+  if spawned == 0
+    for ii 0 nitems
+      if item_kind[ii] == 0
+        out = cfg.out
+        bytes_push out (lp_base + item_a[ii]) item_b[ii]
+      else
+        si = item_a[ii]
+        uf_walk_dir_fast cfg (sp_base + sub_offs[si]) sub_lens[si] 1
+      end
+    end
+    return 0
+  end
+
+  for w 0 spawned
+    while (atomic_load_i64 job.w_done (w << 3)) == 0
+      0
+    end
+  end
+
+  # Emit all root leaves & subdirs in EXACT original deterministic order before releasing workers!
+  out = cfg.out
+  for ii 0 nitems
+    if item_kind[ii] == 0
+      bytes_push out (lp_base + item_a[ii]) item_b[ii]
+      if (bytes_len out) >= 65536
+        io_write 1 (bytes_ptr out) (bytes_len out)
+        bytes_clear out
+      end
+    else
+      si = item_a[ii]
+      wid = ptr_read_i64 job.res_wid (si << 3)
+      ol = ptr_read_i64 job.res_len (si << 3)
+      if ol > 0
+        oo = ptr_read_i64 job.res_off (si << 3)
+        wp = ptr_read_i64 job.w_outs (wid << 3)
+        bytes_push out (wp + oo) ol
+        if (bytes_len out) >= 65536
+          io_write 1 (bytes_ptr out) (bytes_len out)
+          bytes_clear out
+        end
+      end
+      el = ptr_read_i64 job.err_len (si << 3)
+      if el > 0
+        eo = ptr_read_i64 job.err_off (si << 3)
+        ep = ptr_read_i64 job.w_errs (wid << 3)
+        io_write 2 (ep + eo) el
+      end
+    end
+  end
+
+  for w 0 spawned
+    cfg.matched += ptr_read_i64 job.w_matched (w << 3)
+    cfg.total_bytes += ptr_read_i64 job.w_bytes (w << 3)
+    if (ptr_read_i64 job.w_had_err (w << 3)) != 0
+      cfg.had_err = 1
+      RECORD_ERR
+    end
+    atomic_store_i64 job.w_release (w << 3) 1
+  end
+  for w 0 spawned
+    thread_join tids[w]
   end
   0
 
@@ -178,7 +589,7 @@ io uf_walk_root_fast (cfg:FindCfg, p, n)
     return 0
   end
   if st == -2
-    uf_walk_dir_fast cfg p n 0
+    uf_walk_dir_root_mt cfg p n
     return 0
   end
   if cfg.min_depth > 0; return 0; end
@@ -785,6 +1196,10 @@ io main ()
 
   # Enable zero-lstat fast path when eligible!
   uf_try_enable_fast_path cfg
+  cfg.fast_suffix_only = if cfg.fast_name_len >= 2 then (uf_is_pure_suffix cfg.fast_name_ptr cfg.fast_name_len) else 0 end
+  cfg.mt_worker = 0
+  cfg.err_out = 0
+  cfg.depth_bufs = 0
 
   # Stage 4: Traverse all roots
   if cfg.fast_mode != 0

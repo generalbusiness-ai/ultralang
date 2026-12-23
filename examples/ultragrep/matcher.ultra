@@ -182,7 +182,7 @@ io ug_byte_rarity (c, icase) -> i64
   if c >= '0' && c <= '9'
     return 20
   end
-  if c == '-' || c == ':' || c == '=' || c == '.' || c == '/'
+  if c == '-' || c == ':' || c == '=' || c == '.' || c == '/' || c == '_'
     return 25
   end
   lc = ug_lower c
@@ -662,6 +662,7 @@ io ug_setup_fast_path (cfg:GrepCfg)
 
 # Flush 64 KB stdout buffer if threshold reached (or immediately under --line-buffered).
 io ug_flush_if_full (cfg:GrepCfg)
+  if cfg.mt_worker != 0; return 0; end
   out = cfg.out
   if cfg.line_buf != 0 || (bytes_len out) >= 65536
     io_write 1 (bytes_ptr out) (bytes_len out)
@@ -712,7 +713,9 @@ io ug_finish_file (cfg:GrepCfg, count, fn_p, fn_l, show_fn) -> i64
   if count > 0
     if cfg.matched_any == 0
       cfg.matched_any = 1
-      RECORD_MATCH
+      if cfg.mt_worker == 0
+        RECORD_MATCH
+      end
     end
   end
   if cfg.quiet != 0
@@ -955,7 +958,35 @@ io ug_emit_colored_line (cfg:GrepCfg, fn_p, fn_l, show_fn, lno, boff, lp, ll, fi
   ug_flush_if_full cfg
   0
 
-# Fast Path 1: Whole-buffer SIMD literal case-sensitive scan (rarest-byte NEON `mem_find_u8` + inline 2nd-byte check + `mem_eq`).
+const _UG_SWAR_ONE = 0x0101010101010101
+
+# Ultra-tight 7-register Mycroft SWAR 2-byte-pair prefilter (`p[0] == b0 && p[d_off] == b1`).
+# Zero false negatives (sound prefilter; caller verifies exact bytes via `mem_eq`) and zero ARM64 spills!
+io _ug_swar_find_pair (p0_in, end0, d_off, rep0, rep1) -> i64
+  p = p0_in
+  one = _UG_SWAR_ONE
+  hibit = one << 7
+  while p <= end0
+    w0 = ptr_read_i64 p 0
+    w1 = ptr_read_i64 p d_off
+    x0 = w0 ^ rep0
+    x1 = w1 ^ rep1
+    both = (x0 - one) & (x0 ^ (-1)) & (x1 - one) & (x1 ^ (-1)) & hibit
+    if both != 0
+      # Verify exact lane 0..7 (handles rare Mycroft 0x00,0x01 borrow false positive)
+      for k in 0..8
+        if (both & 128) != 0
+          return p + k
+        end
+        both = ushr both 8
+      end
+    end
+    p += 8
+  end
+  return -1
+end
+
+# Fast Path 1: Whole-buffer SIMD literal case-sensitive scan (rarest-byte NEON `mem_find_u8` + adaptive 8-byte SWAR 2-byte pair).
 # Jumps directly between matches in buffer — zero line splitting on non-matching bytes, fast on BOTH AOT and zero-cc S3!
 io ug_scan_lit_cs (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   strm = cfg.stream_mode
@@ -969,6 +1000,17 @@ io ug_scan_lit_cs (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   abyte = cfg.ci_anchor_lo
   cidx = cfg.cs_check_idx
   cbyte = cfg.cs_check_byte
+  lo_idx = if aidx <= cidx then aidx else cidx end
+  hi_idx = if aidx <= cidx then cidx else aidx end
+  lo_b = if aidx <= cidx then abyte else cbyte end
+  hi_b = if aidx <= cidx then cbyte else abyte end
+  pair_d = hi_idx - lo_idx
+  rep0 = lo_b * _UG_SWAR_ONE
+  rep1 = hi_b * _UG_SWAR_ONE
+  use_pair = if cfg.swar_pair_hint != 0 && pair_d > 0 then 1 else 0 end
+  fp_misses = 0
+  fp_start = 0
+
   pos = 0
   prev_le = 0
   count = 0
@@ -983,17 +1025,49 @@ io ug_scan_lit_cs (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   need_line = (cfg.count_only == 0) && (early_stop == 0)
 
   while pos + pat_l <= len
-    rem = (len - pat_l - pos) + 1
-    off = mem_find_u8 (base + pos + aidx) rem abyte
-    if off < 0; break; end
-    hit = pos + off
-    if pat_l > 1
-      if (ptr_read_u8 base (hit + cidx)) != cbyte
-        pos = hit + 1; continue
+    hit = -1
+    if use_pair != 0
+      lim_end = base + len - pat_l - 7 + lo_idx
+      p_start = base + pos + lo_idx
+      if p_start <= lim_end
+        found_p = _ug_swar_find_pair p_start lim_end pair_d rep0 rep1
+        if found_p >= 0
+          hit = found_p - base - lo_idx
+          if (ptr_read_u8 base (hit + lo_idx)) != lo_b || (ptr_read_u8 base (hit + hi_idx)) != hi_b
+            pos = hit + 1; continue
+          end
+        else
+          # Check final < 8 bytes scalar tail via mem_find_u8
+          pos = (lim_end - base - lo_idx) + 1
+          if pos < 0; pos = 0; end
+          use_pair = 0
+          continue
+        end
+      else
+        use_pair = 0
+        continue
       end
-      if pat_l > 2 && (mem_eq (base + hit) pat_p pat_l) == 0
-        pos = hit + 1; continue
+    else
+      rem = (len - pat_l - pos) + 1
+      off = mem_find_u8 (base + pos + aidx) rem abyte
+      if off < 0; break; end
+      hit = pos + off
+      if pat_l > 1
+        if (ptr_read_u8 base (hit + cidx)) != cbyte
+          fp_misses += 1
+          if fp_misses == 16 && (hit - fp_start) < 2048 && pair_d > 0
+            use_pair = 1
+            cfg.swar_pair_hint = 1
+          elif fp_misses > 16
+            fp_misses = 0
+            fp_start = hit
+          end
+          pos = hit + 1; continue
+        end
       end
+    end
+    if pat_l > 2 && (mem_eq (base + hit) pat_p pat_l) == 0
+      pos = hit + 1; continue
     end
     hend = hit + pat_l
     if word != 0
@@ -1127,7 +1201,7 @@ io ug_scan_lit_ci (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   end
   if strm != 0 then count else (ug_finish_file cfg count fn_p fn_l show_fn) end
 
-# Fast Path 3: Whole-buffer SIMD regex prefix prefilter (rarest-byte NEON `mem_find_u8` prefix -> verify line).
+# Fast Path 3: Whole-buffer SIMD regex prefix prefilter (NEON `mem_find_u8` + adaptive 8-byte SWAR 2-byte pair -> verify line).
 io ug_scan_re_prefilter (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   strm = cfg.stream_mode
   max_c = if strm != 0 then cfg.stream_max_rem else cfg.max_count end
@@ -1140,6 +1214,17 @@ io ug_scan_re_prefilter (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   abyte = cfg.ci_anchor_lo
   cidx = cfg.cs_check_idx
   cbyte = cfg.cs_check_byte
+  lo_idx = if aidx <= cidx then aidx else cidx end
+  hi_idx = if aidx <= cidx then cidx else aidx end
+  lo_b = if aidx <= cidx then abyte else cbyte end
+  hi_b = if aidx <= cidx then cbyte else abyte end
+  pair_d = hi_idx - lo_idx
+  rep0 = lo_b * _UG_SWAR_ONE
+  rep1 = hi_b * _UG_SWAR_ONE
+  use_pair = if cfg.swar_pair_hint != 0 && pair_d > 0 then 1 else 0 end
+  fp_misses = 0
+  fp_start = 0
+
   re_v:vec = cfg.pat_re
   bol_v:vec = cfg.pat_bol
   re = re_v[0]
@@ -1158,12 +1243,43 @@ io ug_scan_re_prefilter (cfg:GrepCfg, base, len, fn_p, fn_l, show_fn) -> i64
   need_line = (cfg.count_only == 0) && (early_stop == 0)
 
   while pos + pre_l <= len
-    rem = (len - pre_l - pos) + 1
-    off = mem_find_u8 (base + pos + aidx) rem abyte
-    if off < 0; break; end
-    hit = pos + off
-    if (ptr_read_u8 base (hit + cidx)) != cbyte
-      pos = hit + 1; continue
+    hit = -1
+    if use_pair != 0
+      lim_end = base + len - pre_l - 7 + lo_idx
+      p_start = base + pos + lo_idx
+      if p_start <= lim_end
+        found_p = _ug_swar_find_pair p_start lim_end pair_d rep0 rep1
+        if found_p >= 0
+          hit = found_p - base - lo_idx
+          if (ptr_read_u8 base (hit + lo_idx)) != lo_b || (ptr_read_u8 base (hit + hi_idx)) != hi_b
+            pos = hit + 1; continue
+          end
+        else
+          pos = (lim_end - base - lo_idx) + 1
+          if pos < 0; pos = 0; end
+          use_pair = 0
+          continue
+        end
+      else
+        use_pair = 0
+        continue
+      end
+    else
+      rem = (len - pre_l - pos) + 1
+      off = mem_find_u8 (base + pos + aidx) rem abyte
+      if off < 0; break; end
+      hit = pos + off
+      if (ptr_read_u8 base (hit + cidx)) != cbyte
+        fp_misses += 1
+        if fp_misses == 16 && (hit - fp_start) < 2048 && pair_d > 0
+          use_pair = 1
+          cfg.swar_pair_hint = 1
+        elif fp_misses > 16
+          fp_misses = 0
+          fp_start = hit
+        end
+        pos = hit + 1; continue
+      end
     end
     if pre_l > 2 && (mem_eq (base + hit) pre_p pre_l) == 0
       pos = hit + 1; continue

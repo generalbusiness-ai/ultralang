@@ -49,20 +49,131 @@ io wc_scan_lines_chunk (buf, len, st:WcState) -> i64
   st.bytes += len
   len
 
-# NEON 64B/iter + `vqtbl4q_u8` rising-edge fast-path for single-byte `-w`/`-lw`/`-wc`/`-lwc`.
+const _SWAR_ONE = 0x0101010101010101
+const _SWAR_MASK7F = 0x7F7F7F7F7F7F7F7F
+const _SWAR_ADD_GE9 = 0x7777777777777777
+const _SWAR_REP_SP = 0x2020202020202020
+
+# Tiny leaf 8-byte SWAR block scanner (<= 9 live values -> zero stack spills on ARM64!).
+# Scans `p..end_p` (multiple of 8, <= 1920 bytes) for C/POSIX whitespace rising edges.
+# Returns `(words_in_blk << 2) | (had_high_bit << 1) | new_in_word`.
+io _wc_swar_words_blk (p_in, end_p, in_word_in) -> i64
+  p = p_in
+  in_word = in_word_in
+  w_acc = 0
+  hi_or = 0
+  mask7f = _SWAR_MASK7F
+  add_ge9 = _SWAR_ADD_GE9
+  sub_le13 = (mask7f ^ (-1)) | 0x0D0D0D0D0D0D0D0D
+  rep_sp = _SWAR_REP_SP
+  while p < end_p
+    w = ptr_read_i64 p 0
+    p += 8
+    hi_or |= w
+    lo7 = w & mask7f
+    m_ctl = (w ^ (-1)) & (lo7 + add_ge9) & (sub_le13 - lo7)
+    xsp = w ^ rep_sp
+    m_sp = (((xsp & mask7f) + mask7f) | xsp) ^ (-1)
+    m_nonws = ((m_sp | m_ctl) ^ (-1)) & (mask7f ^ (-1))
+    prev_nw = (m_nonws << 8) | (in_word << 7)
+    w_acc += ushr (m_nonws & (prev_nw ^ (-1))) 7
+    in_word = ushr m_nonws 63
+  end
+  wc = ushr (w_acc * _SWAR_ONE) 56
+  has_hi = if (hi_or & (mask7f ^ (-1))) != 0 then 1 else 0 end
+  return (wc << 2) | (has_hi << 1) | in_word
+end
+
+# Scan one buffer `buf[0..len]` independently (starting with `in_word = 0`), returning:
+# `(lines, words, first_nonws, last_nonws)` via `out_res` (4 i64 slots).
+io wc_scan_lwc_indep (buf, len, do_l, utf8_loc, out_res) -> i64
+  if len <= 0
+    ptr_write_i64 out_res 0 0
+    ptr_write_i64 out_res 8 0
+    ptr_write_i64 out_res 16 0
+    ptr_write_i64 out_res 24 0
+    return 0
+  end
+  lines = if do_l != 0 then (mem_count_u8 buf len 10) else 0 end
+  b0 = ptr_read_u8 buf 0
+  first_nw = if (b0 == 32) || (b0 >= 9 && b0 <= 13) || (utf8_loc != 0 && b0 == 160) then 0 else 1 end
+  words = 0
+  in_word = 0
+  off = 0
+  lim8 = len & (-8)
+  while off < lim8
+    blk_end = off + 1920
+    if blk_end > lim8; blk_end = lim8; end
+    res = _wc_swar_words_blk (buf + off) (buf + blk_end) in_word
+    if utf8_loc != 0 && ((res & 2) != 0)
+      r = mem_count_runs (buf + off) (blk_end - off) WORD_LUT_UTF8 in_word
+      words += r >> 1
+      in_word = r & 1
+    else
+      words += res >> 2
+      in_word = res & 1
+    end
+    off = blk_end
+  end
+  while off < len
+    b = ptr_read_u8 buf off
+    is_ws = (b == 32) || (b >= 9 && b <= 13) || (utf8_loc != 0 && b == 160)
+    if is_ws != 0
+      in_word = 0
+    elif in_word == 0
+      words += 1
+      in_word = 1
+    end
+    off += 1
+  end
+  ptr_write_i64 out_res 0 lines
+  ptr_write_i64 out_res 8 words
+  ptr_write_i64 out_res 16 first_nw
+  ptr_write_i64 out_res 24 in_word
+  return 1
+end
+
+# Borrow-free 8-byte SWAR + NEON `mem_count_u8` fast-path for `-w`/`-lw`/`-wc`/`-lwc`.
 io wc_scan_lwc_chunk (buf, len, st:WcState, do_l, utf8_loc) -> i64
+  st.bytes += len
   if do_l != 0
     st.lines += mem_count_u8 buf len 10
   end
-  r = 0
-  if utf8_loc != 0
-    r = mem_count_runs buf len WORD_LUT_UTF8 st.in_word
-  else
-    r = mem_count_runs buf len WORD_LUT_C st.in_word
+  words = st.words
+  in_word = st.in_word
+  off = 0
+  lim8 = len & (-8)
+
+  while off < lim8
+    blk_end = off + 1920
+    if blk_end > lim8; blk_end = lim8; end
+    res = _wc_swar_words_blk (buf + off) (buf + blk_end) in_word
+    if utf8_loc != 0 && ((res & 2) != 0)
+      # Non-ASCII byte present in this 1,920B block: exact UTF-8 single-byte `isspace` (includes 0xA0)
+      r = mem_count_runs (buf + off) (blk_end - off) WORD_LUT_UTF8 in_word
+      words += r >> 1
+      in_word = r & 1
+    else
+      words += res >> 2
+      in_word = res & 1
+    end
+    off = blk_end
   end
-  st.words += r >> 1
-  st.in_word = r & 1
-  st.bytes += len
+
+  # Exact scalar tail (< 8 bytes)
+  while off < len
+    b = ptr_read_u8 buf off
+    is_ws = (b == 32) || (b >= 9 && b <= 13) || (utf8_loc != 0 && b == 160)
+    if is_ws != 0
+      in_word = 0
+    elif in_word == 0
+      words += 1
+      in_word = 1
+    end
+    off += 1
+  end
+  st.words = words
+  st.in_word = in_word
   len
 
 # SIMD `mem_find_u8` newline-hop scanner for `-L` (also counts lines in the same pass!).
