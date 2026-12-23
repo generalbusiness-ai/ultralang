@@ -720,8 +720,9 @@ io uc_resolve_module (ld:UltracLoader, bd_p, bd_l, sp_p, sp_l, is_quoted, out_pa
   return uc_probe_in_root ld bd_p bd_l sp_p sp_l out_path 0
 end
 
-# Parses col-0 `export sym1 sym2 ...` (space or comma separated). Returns 1 if export line, else 0.
-io uc_parse_export_line (lp, ll, exp_map)
+# Parses col-0 `export sym1 sym2 ...` (space or comma separated), appending names to `exp_syms`.
+# Returns 1 if export line, else 0.
+io uc_parse_export_line (lp, ll, exp_syms:bytes)
   if ll < 7
     return 0
   end
@@ -753,57 +754,12 @@ io uc_parse_export_line (lp, ll, exp_map)
       while i < ll && (uc_is_ident_ch (ptr_read_u8 lp i)) != 0
         i += 1
       end
-      map_set_i64 exp_map (lp + s) (i - s) 1
+      bytes_push_u8 exp_syms ' '
+      bytes_push exp_syms (lp + s) (i - s)
     else
       break
     end
   end
-  return 1
-end
-
-# Extracts top-level declared symbol name from `fn|io|const|struct <name>` at col 0.
-# Returns 1 if matched (writing name into `name_out`), else 0.
-io uc_extract_top_decl_name (lp, ll, name_out:bytes)
-  bytes_clear name_out
-  if ll < 4
-    return 0
-  end
-  kw_l = 0
-  need_lparen = 0
-  if (mem_eq lp "fn" 2) != 0 && ((ptr_read_u8 lp 2) == ' ' || (ptr_read_u8 lp 2) == '\t')
-    kw_l = 2
-    need_lparen = 1
-  elif (mem_eq lp "io" 2) != 0 && ((ptr_read_u8 lp 2) == ' ' || (ptr_read_u8 lp 2) == '\t')
-    kw_l = 2
-    need_lparen = 1
-  elif ll >= 7 && (mem_eq lp "const" 5) != 0 && ((ptr_read_u8 lp 5) == ' ' || (ptr_read_u8 lp 5) == '\t')
-    kw_l = 5
-  elif ll >= 6 && (mem_eq lp "enum" 4) != 0 && ((ptr_read_u8 lp 4) == ' ' || (ptr_read_u8 lp 4) == '\t')
-    kw_l = 4
-  elif ll >= 15 && (mem_eq lp "comptime" 8) != 0 && ((ptr_read_u8 lp 8) == ' ' || (ptr_read_u8 lp 8) == '\t')
-    j_cc = uc_skip_ws lp ll 8
-    if j_cc + 6 < ll && (mem_eq (lp + j_cc) "const" 5) != 0 && ((ptr_read_u8 lp (j_cc + 5)) == ' ' || (ptr_read_u8 lp (j_cc + 5)) == '\t')
-      kw_l = j_cc + 5
-    else
-      return 0
-    end
-  elif ll >= 8 && (mem_eq lp "struct" 6) != 0 && ((ptr_read_u8 lp 6) == ' ' || (ptr_read_u8 lp 6) == '\t')
-    kw_l = 6
-  else
-    return 0
-  end
-  if need_lparen != 0 && (uc_line_has_lparen lp ll kw_l) == 0
-    return 0
-  end
-  j = uc_skip_ws lp ll kw_l
-  if j >= ll || (uc_is_ident_start (ptr_read_u8 lp j)) == 0
-    return 0
-  end
-  k = j
-  while k < ll && (uc_is_ident_ch (ptr_read_u8 lp k)) != 0
-    k += 1
-  end
-  bytes_push name_out (lp + j) (k - j)
   return 1
 end
 
@@ -830,168 +786,8 @@ io uc_set_cycle_err (ld:UltracLoader, stack:vec, np, nl)
   return 0
 end
 
-# Test declaration names are labels, not references into a module's private
-# function/constant/type namespace. This lexical check does not validate syntax;
-# that remains the compiler parser's job. Preserve the complete header verbatim.
-io uc_is_test_declaration_line (lp, ll)
-  start = uc_skip_ws lp ll 0
-  if ll - start < 6 || (mem_eq (lp + start) "test" 4) == 0
-    return 0
-  end
-  separator = ptr_read_u8 lp (start + 4)
-  if separator != ' ' && separator != '\t'
-    return 0
-  end
-  name_start = uc_skip_ws lp ll (start + 4)
-  if name_start >= ll
-    return 0
-  end
-  return uc_is_ident_start (ptr_read_u8 lp name_start)
-end
-
-# Declaration keywords are syntax, never references to same-named private IO
-# functions. This is lexical preservation, not another language parser.
-io uc_is_declaration_keyword (p, n)
-  return (str_eq p n "fn") != 0 || (str_eq p n "io") != 0 || (str_eq p n "state") != 0 || (str_eq p n "reg") != 0 || (str_eq p n "tbl") != 0 || (str_eq p n "table") != 0 || (str_eq p n "rel") != 0 || (str_eq p n "queue") != 0 || (str_eq p n "tx") != 0 || (str_eq p n "inv") != 0 || (str_eq p n "enum") != 0 || (str_eq p n "const") != 0 || (str_eq p n "comptime") != 0 || (str_eq p n "lut") != 0 || (str_eq p n "struct") != 0 || (str_eq p n "protocol") != 0 || (str_eq p n "fiber") != 0 || (str_eq p n "extern") != 0 || (str_eq p n "ext") != 0 || (str_eq p n "patch") != 0
-end
-
-# Token-aware rewriter for file-private `_name`/non-exported mangling & `alias.sym` resolution.
-# Preserves string/char literals, comments, and struct field accesses (`.field`) verbatim.
-# Returns 1 on success, 0 on private/unexported symbol access error.
-io uc_emit_rewritten_line (ld:UltracLoader, lp, ll, mod_id, priv_map, aliases, mod_privs:vec, mod_has_exp:vec, mod_exps:vec, out:bytes, proj:bytes, is_std)
-  lbuf = bytes_new (ll + 32)
-  pos = 0
-  prev_ch = 0
-  head_start = uc_skip_ws lp ll 0
-  if (uc_is_test_declaration_line lp ll) != 0
-    bytes_push lbuf lp ll
-    pos = ll
-  end
-  while pos < ll
-    c = ptr_read_u8 lp pos
-    # Comments: copy rest of line verbatim
-    if c == '#' || (c == '/' && pos + 1 < ll && (ptr_read_u8 lp (pos + 1)) == '/')
-      bytes_push lbuf (lp + pos) (ll - pos)
-      break
-    end
-    # String literal `"..."`
-    if c == '"'
-      bytes_push_u8 lbuf c
-      pos += 1
-      while pos < ll
-        sc = ptr_read_u8 lp pos
-        bytes_push_u8 lbuf sc
-        pos += 1
-        if sc == '\\' && pos < ll
-          bytes_push_u8 lbuf (ptr_read_u8 lp pos)
-          pos += 1
-          continue
-        end
-        if sc == '"'
-          break
-        end
-      end
-      prev_ch = '"'
-      continue
-    end
-    # Char literal `'...'`
-    if c == '\''
-      bytes_push_u8 lbuf c
-      pos += 1
-      while pos < ll
-        sc = ptr_read_u8 lp pos
-        bytes_push_u8 lbuf sc
-        pos += 1
-        if sc == '\\' && pos < ll
-          bytes_push_u8 lbuf (ptr_read_u8 lp pos)
-          pos += 1
-          continue
-        end
-        if sc == '\''
-          break
-        end
-      end
-      prev_ch = '\''
-      continue
-    end
-    # Identifier
-    if (uc_is_ident_start c) != 0
-      we = pos
-      while we < ll && (uc_is_ident_ch (ptr_read_u8 lp we)) != 0
-        we += 1
-      end
-      il = we - pos
-      if pos == head_start && (uc_is_declaration_keyword (lp + pos) il) != 0 && (uc_next_non_ws_is_op lp ll we) == 0
-        bytes_push lbuf (lp + pos) il
-        pos = we
-        prev_ch = 'a'
-        continue
-      end
-      if prev_ch == '.'
-        bytes_push lbuf (lp + pos) il
-        pos = we
-        prev_ch = 'a'
-        continue
-      end
-      # Check `alias.sym`
-      if aliases != 0 && we + 1 < ll && (ptr_read_u8 lp we) == '.' && (uc_is_ident_start (ptr_read_u8 lp (we + 1))) != 0 && (map_has aliases (lp + pos) il) != 0
-        se = we + 1
-        while se < ll && (uc_is_ident_ch (ptr_read_u8 lp se)) != 0
-          se += 1
-        end
-        sym_p = lp + we + 1
-        sym_l = se - (we + 1)
-        t_mid = map_get_i64 aliases (lp + pos) il 0
-        if t_mid > 0
-          if sym_l >= 2 && (ptr_read_u8 sym_p 0) == '_' && (ptr_read_u8 sym_p 1) != '_'
-            uc_set_err2 ld "cannot access private symbol: " 30 (lp + pos) (se - pos)
-            return 0
-          end
-          if mod_has_exp[t_mid] != 0
-            t_em = mod_exps[t_mid]
-            if t_em == 0 || (map_has t_em sym_p sym_l) == 0
-              uc_set_err2 ld "symbol not exported: " 21 (lp + pos) (se - pos)
-              return 0
-            end
-          end
-          t_pm = mod_privs[t_mid]
-          if t_pm != 0 && (map_has t_pm sym_p sym_l) != 0
-            uc_set_err2 ld "cannot access private symbol: " 30 (lp + pos) (se - pos)
-            return 0
-          end
-        end
-        bytes_push lbuf sym_p sym_l
-        pos = se
-        prev_ch = 'a'
-        continue
-      end
-      # Check file-private symbol mangling (`__m<mod_id>_<ident>`)
-      if priv_map != 0 && (map_has priv_map (lp + pos) il) != 0
-        bytes_push lbuf "__m"
-        bytes_push_i64 lbuf mod_id
-        bytes_push_u8 lbuf '_'
-        bytes_push lbuf (lp + pos) il
-        pos = we
-        prev_ch = 'a'
-        continue
-      end
-      bytes_push lbuf (lp + pos) il
-      pos = we
-      prev_ch = 'a'
-      continue
-    end
-    bytes_push_u8 lbuf c
-    prev_ch = c
-    pos += 1
-  end
-  bytes_push out (bytes_ptr lbuf) (bytes_len lbuf)
-  bytes_push_u8 out 10
-  if is_std == 0 && proj != 0
-    bytes_push proj (bytes_ptr lbuf) (bytes_len lbuf)
-    bytes_push_u8 proj 10
-  end
-  return 1
-end
+# RFD0020 Phase B: Text-level `_private` / `alias.sym` mangling removed; modules emit
+# structured `#@mod` / `#@alias` / `#@export` headers resolved in `lib/compiler/ir.ultra`.
 
 io uc_ctx_new (ld:UltracLoader)
   ctx:vec = vec_new 8
@@ -1062,9 +858,9 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   rp = bytes_ptr raw
   rl = bytes_len raw
 
-  # Pass 1: Resolve and recursively load all `use` dependencies first; collect `as <alias>` bindings.
-  aliases = map_new
-  alias_cnt = 0
+  # Pass 1: Resolve and recursively load all `use` dependencies first; collect `as <alias>` bindings in deterministic order.
+  alias_names:vec = vec_new 8
+  alias_mids:vec = vec_new 8
   uspec = bytes_new 128
   ualias = bytes_new 64
   mpath = bytes_new 256
@@ -1089,49 +885,21 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     end
     if (bytes_len ualias) > 0
       t_mid = map_get_i64 module_ids_by_path (bytes_ptr mpath) (bytes_len mpath) 0
-      map_set_i64 aliases (bytes_ptr ualias) (bytes_len ualias) t_mid
-      alias_cnt += 1
+      ab = bytes_new (bytes_len ualias)
+      bytes_push ab (bytes_ptr ualias) (bytes_len ualias)
+      vec_push alias_names ab
+      vec_push alias_mids t_mid
     end
   end
 
-  # Assign unique 1-based module id and scan `export` + top-level declarations for privacy mangling.
+  # Assign unique 1-based module id and scan `export` whitelist (resolved in compiler per-module symbol tables).
   ld.file_n = ld.file_n + 1
   mod_id = ld.file_n
-  exp_map = map_new
+  exp_syms = bytes_new 64
   has_exp = 0
-  decl_names:vec = vec_new 16
-  dname = bytes_new 64
   for_lines lp ll in rp rl
-    if (uc_parse_export_line lp ll exp_map) != 0
+    if (uc_parse_export_line lp ll exp_syms) != 0
       has_exp = 1
-      continue
-    end
-    if (uc_extract_top_decl_name lp ll dname) != 0
-      nb = bytes_new (bytes_len dname)
-      bytes_push nb (bytes_ptr dname) (bytes_len dname)
-      vec_push decl_names nb
-    end
-  end
-
-  priv_map = map_new
-  priv_cnt = 0
-  dn = vec_len decl_names
-  for di in 0..dn
-    db:bytes = decl_names[di]
-    dp = bytes_ptr db
-    dl = bytes_len db
-    is_priv = 0
-    # Single-leading-underscore `_name` (NOT `__name`) is file-private
-    if dl >= 2 && (ptr_read_u8 dp 0) == '_' && (ptr_read_u8 dp 1) != '_'
-      is_priv = 1
-    end
-    # Explicit `export`: non-exported top-level declarations (except `main`) are file-private
-    if has_exp != 0 && (str_eq dp dl "main") == 0 && (map_has exp_map dp dl) == 0
-      is_priv = 1
-    end
-    if is_priv != 0
-      map_set_i64 priv_map dp dl 1
-      priv_cnt += 1
     end
   end
 
@@ -1140,17 +908,45 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     vec_push mod_has_exp 0
     vec_push mod_exps 0
   end
-  mod_privs[mod_id] = if priv_cnt > 0 then priv_map else 0 end
   mod_has_exp[mod_id] = has_exp
-  mod_exps[mod_id] = if has_exp != 0 then exp_map else 0 end
   map_set_i64 module_ids_by_path np nl mod_id
 
-  # Pass 2: Emit declarations into `ld.merged` (stripping `use` and `export` lines),
-  # applying token-aware `_private` mangling & `alias.sym` rewriting when needed (0 overhead fast path otherwise!).
+  # Pass 2: Emit structured per-module compilation-unit headers BEFORE `unit.merged_line_start`
+  # so `unit.merged_line_start..unit.merged_line_end` remains 1-to-1 with `unit.raw_source` lines,
+  # then emit clean UNMANGLED module source lines.
+  # If the input is already a `pull`-recovered compilation bundle starting with `#@mod `,
+  # preserve its `#@mod`/`#@alias`/`#@export` headers verbatim (zero duplicate header -> quine identity!).
   out:bytes = ld.merged
+  is_prebundled = if rl >= 6 && (mem_eq rp "#@mod " 6) != 0 then 1 else 0 end
+  hdr_lines = 0
+  if is_prebundled == 0
+    bytes_push out "#@mod " 6
+    bytes_push_i64 out mod_id
+    bytes_push_u8 out ' '
+    bytes_push out np nl
+    bytes_push_u8 out 10
+    hdr_lines += 1
+    acnt = vec_len alias_names
+    for ai in 0..acnt
+      anb:bytes = alias_names[ai]
+      bytes_push out "#@alias " 8
+      bytes_push out (bytes_ptr anb) (bytes_len anb)
+      bytes_push_u8 out ' '
+      bytes_push_i64 out alias_mids[ai]
+      bytes_push_u8 out 10
+      hdr_lines += 1
+    end
+    if has_exp != 0
+      bytes_push out "#@export" 8
+      bytes_push out (bytes_ptr exp_syms) (bytes_len exp_syms)
+      bytes_push_u8 out 10
+      hdr_lines += 1
+    end
+  end
+  ld.merged_line_next = ld.merged_line_next + hdr_lines
+
   append_start = bytes_len out
   unit.merged_line_start = ld.merged_line_next
-  need_rw = if priv_cnt > 0 || alias_cnt > 0 then 1 else 0 end
   for_lines lp ll in rp rl
     s = uc_skip_ws lp ll 0
     if s >= ll
@@ -1159,6 +955,16 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
       continue
     end
     c0 = ptr_read_u8 lp s
+    # Preserve structured `#@mod` / `#@alias` / `#@export` compilation-unit directives verbatim!
+    if s == 0 && ll >= 6 && c0 == '#' && (ptr_read_u8 lp 1) == '@'
+      bytes_push out lp ll
+      bytes_push_u8 out 10
+      if is_std == 0 && proj != 0
+        bytes_push proj lp ll
+        bytes_push_u8 proj 10
+      end
+      continue
+    end
     if c0 == '#' || (c0 == '/' && s + 1 < ll && (ptr_read_u8 lp (s + 1)) == '/')
       bytes_push_u8 out 10
       if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
@@ -1171,7 +977,7 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     wl = we - s
     is_col0 = if s == 0 then 1 else 0 end
     next_op = uc_next_non_ws_is_op lp ll we
-    # Skip `use` and `export` directives (already resolved above)
+    # Skip `use` and `export` directives (already recorded in `#@mod` / `#@alias` / `#@export` headers)
     if (uc_parse_use_line lp ll uspec ualias) != 0 || (is_col0 != 0 && next_op == 0 && wl == 6 && (mem_eq (lp + s) "export" 6) != 0)
       bytes_push_u8 out 10
       if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
@@ -1185,19 +991,11 @@ io uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
         ld.io_n = ld.io_n + 1
       end
     end
-    if need_rw != 0
-      pm_arg = if priv_cnt > 0 then priv_map else 0 end
-      al_arg = if alias_cnt > 0 then aliases else 0 end
-      if (uc_emit_rewritten_line ld lp ll mod_id pm_arg al_arg mod_privs mod_has_exp mod_exps out proj is_std) == 0
-        return 0
-      end
-    else
-      bytes_push out lp ll
-      bytes_push_u8 out 10
-      if is_std == 0 && proj != 0
-        bytes_push proj lp ll
-        bytes_push_u8 proj 10
-      end
+    bytes_push out lp ll
+    bytes_push_u8 out 10
+    if is_std == 0 && proj != 0
+      bytes_push proj lp ll
+      bytes_push_u8 proj 10
     end
   end
 

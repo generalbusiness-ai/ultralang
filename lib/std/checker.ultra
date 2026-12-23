@@ -699,6 +699,74 @@ io __chk_emit_tbl_set (ch:UltraChecker, tid, id_slot, col_idx, val_slot)
   end
   return __chk_emit4 ch 11 tid id_slot ast ch.cur_cond_slot
 
+# Phase B: Detect paren-call syntax `(e0, e1, ...)` for `argc` arguments in checker expressions.
+# Returns closing `)` index if `( ... )` matches `argc` comma-separated arguments, else -1.
+io __chk_match_paren_call (ch:UltraChecker, lp_pos, argc)
+  if lp_pos >= ch.tok_end || (__chk_tok_eq ch lp_pos "(" 1) == 0
+    return -1
+  end
+  dep = 0
+  commas = 0
+  ti = lp_pos
+  while ti < ch.tok_end
+    if (__chk_tok_eq ch ti "(" 1) != 0 || (__chk_tok_eq ch ti "[" 1) != 0
+      dep += 1
+    elif (__chk_tok_eq ch ti ")" 1) != 0 || (__chk_tok_eq ch ti "]" 1) != 0
+      dep -= 1
+      if dep == 0
+        if argc == 0
+          return if ti == lp_pos + 1 then ti else -1 end
+        end
+        if argc == 1
+          return if commas == 0 && ti > lp_pos + 1 then ti else -1 end
+        end
+        return if commas == argc - 1 then ti else -1 end
+      end
+    elif dep == 1 && (__chk_tok_eq ch ti "," 1) != 0
+      commas += 1
+    end
+    ti += 1
+  end
+  return -1
+
+# Parse `argc` comma-separated expressions inside `( ... )` and push slots to `out_args`.
+io __chk_parse_paren_args (ch:UltraChecker, lp_pos, close_p, argc, out_args:vec)
+  if argc == 0
+    ch.tok_pos = close_p + 1
+    return 0
+  end
+  saved_end = ch.tok_end
+  ti = lp_pos + 1
+  seg_s = ti
+  dep = 0
+  while ti <= close_p
+    is_sep = if ti == close_p then 1 else 0 end
+    if is_sep == 0
+      if (__chk_tok_eq ch ti "(" 1) != 0 || (__chk_tok_eq ch ti "[" 1) != 0
+        dep += 1
+      elif (__chk_tok_eq ch ti ")" 1) != 0 || (__chk_tok_eq ch ti "]" 1) != 0
+        dep -= 1
+      elif dep == 0 && (__chk_tok_eq ch ti "," 1) != 0
+        is_sep = 1
+      end
+    end
+    if is_sep != 0
+      ch.tok_pos = seg_s
+      ch.tok_end = ti
+      s = __chk_parse_expr ch 1
+      if ch.status == -1
+        ch.tok_end = saved_end
+        return -1
+      end
+      vec_push out_args s
+      seg_s = ti + 1
+    end
+    ti += 1
+  end
+  ch.tok_end = saved_end
+  ch.tok_pos = close_p + 1
+  return 0
+
 io __chk_parse_primary (ch:UltraChecker)
   if ch.status == -1
     return -1
@@ -1112,26 +1180,55 @@ io __chk_parse_primary (ch:UltraChecker)
   # Check if identifier is a param/local, register, const table, or enum variant BEFORE prefix keywords
   tp = __chk_tok_ptr ch p
   tl = __chk_tok_len ch p
-  # `const_len <NAME>`
-  if (__chk_tok_eq ch p "const_len" 9) != 0 && p + 1 < ch.tok_end && (__chk_tok_kind ch (p + 1)) == 1
-    cid_l = map_get_i64 ch.const_arr_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
-    if cid_l >= 0
-      ch.tok_pos = p + 2
-      return __chk_emit ch 1 (vec_get ch.const_arr_len cid_l) 0 0
+  # `const_len <NAME>` or `const_len(<NAME>)`
+  if (__chk_tok_eq ch p "const_len" 9) != 0
+    if p + 3 < ch.tok_end && (__chk_tok_eq ch (p + 1) "(" 1) != 0 && (__chk_tok_kind ch (p + 2)) == 1 && (__chk_tok_eq ch (p + 3) ")" 1) != 0
+      cid_l = map_get_i64 ch.const_arr_map (__chk_tok_ptr ch (p + 2)) (__chk_tok_len ch (p + 2)) -1
+      if cid_l >= 0
+        ch.tok_pos = p + 4
+        return __chk_emit ch 1 (vec_get ch.const_arr_len cid_l) 0 0
+      end
+    elif p + 1 < ch.tok_end && (__chk_tok_kind ch (p + 1)) == 1
+      cid_l = map_get_i64 ch.const_arr_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if cid_l >= 0
+        ch.tok_pos = p + 2
+        return __chk_emit ch 1 (vec_get ch.const_arr_len cid_l) 0 0
+      end
     end
   end
-  # `const_get <NAME> <idx>`
-  if (__chk_tok_eq ch p "const_get" 9) != 0 && p + 2 < ch.tok_end && (__chk_tok_kind ch (p + 1)) == 1
-    cid_g = map_get_i64 ch.const_arr_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
-    if cid_g >= 0
-      ch.tok_pos = p + 2
-      ix_s = __chk_parse_primary ch
-      if ch.status == -1; return -1; end
-      return __chk_emit ch 50 cid_g ix_s 0
+  # `const_get <NAME> <idx>` or `const_get(<NAME>, <idx>)`
+  if (__chk_tok_eq ch p "const_get" 9) != 0
+    cp_cg = __chk_match_paren_call ch (p + 1) 2
+    if cp_cg > 0 && (__chk_tok_kind ch (p + 2)) == 1 && (__chk_tok_eq ch (p + 3) "," 1) != 0
+      cid_g = map_get_i64 ch.const_arr_map (__chk_tok_ptr ch (p + 2)) (__chk_tok_len ch (p + 2)) -1
+      if cid_g >= 0
+        saved_end_cg = ch.tok_end
+        ch.tok_pos = p + 4
+        ch.tok_end = cp_cg
+        ix_s = __chk_parse_expr ch 1
+        ch.tok_end = saved_end_cg
+        ch.tok_pos = cp_cg + 1
+        if ch.status == -1; return -1; end
+        return __chk_emit ch 50 cid_g ix_s 0
+      end
+    elif p + 2 < ch.tok_end && (__chk_tok_kind ch (p + 1)) == 1
+      cid_g = map_get_i64 ch.const_arr_map (__chk_tok_ptr ch (p + 1)) (__chk_tok_len ch (p + 1)) -1
+      if cid_g >= 0
+        ch.tok_pos = p + 2
+        ix_s = __chk_parse_primary ch
+        if ch.status == -1; return -1; end
+        return __chk_emit ch 50 cid_g ix_s 0
+      end
     end
   end
-  # `rotr <a> <b>`, `ushr <a> <b>`, `bswap <a>`
+  # `rotr <a> <b>` / `rotr(a, b)`, `ushr <a> <b>` / `ushr(a, b)`, `bswap <a>` / `bswap(a)`
   if (__chk_tok_eq ch p "rotr" 4) != 0
+    cp_r = __chk_match_paren_call ch (p + 1) 2
+    if cp_r > 0
+      pa_r = vec_new 2
+      if (__chk_parse_paren_args ch (p + 1) cp_r 2 pa_r) < 0; return -1; end
+      return __chk_emit ch 8 29 (vec_get pa_r 0) (vec_get pa_r 1)
+    end
     ch.tok_pos = p + 1
     va = __chk_parse_primary ch
     vb = __chk_parse_primary ch
@@ -1139,6 +1236,12 @@ io __chk_parse_primary (ch:UltraChecker)
     return __chk_emit ch 8 29 va vb
   end
   if (__chk_tok_eq ch p "ushr" 4) != 0
+    cp_u = __chk_match_paren_call ch (p + 1) 2
+    if cp_u > 0
+      pa_u = vec_new 2
+      if (__chk_parse_paren_args ch (p + 1) cp_u 2 pa_u) < 0; return -1; end
+      return __chk_emit ch 8 30 (vec_get pa_u 0) (vec_get pa_u 1)
+    end
     ch.tok_pos = p + 1
     va = __chk_parse_primary ch
     vb = __chk_parse_primary ch
@@ -1146,6 +1249,12 @@ io __chk_parse_primary (ch:UltraChecker)
     return __chk_emit ch 8 30 va vb
   end
   if (__chk_tok_eq ch p "bswap" 5) != 0
+    cp_b = __chk_match_paren_call ch (p + 1) 1
+    if cp_b > 0
+      pa_b = vec_new 2
+      if (__chk_parse_paren_args ch (p + 1) cp_b 1 pa_b) < 0; return -1; end
+      return __chk_emit ch 7 5 (vec_get pa_b 0) 0
+    end
     ch.tok_pos = p + 1
     va = __chk_parse_primary ch
     if ch.status == -1; return -1; end
@@ -1358,9 +1467,15 @@ io __chk_parse_primary (ch:UltraChecker)
     end
   end
 
-  # Prefix 2-arg ops: `min`, `max`, `add`, `sub`, ...
+  # Prefix 2-arg ops: `min`, `max`, `add`, `sub`, ... (both `op a b` and `op(a, b)`)
   pbop = __chk_prefix_binop ch p
   if pbop > 0
+    cp_p = __chk_match_paren_call ch (p + 1) 2
+    if cp_p > 0
+      pa_p = vec_new 2
+      if (__chk_parse_paren_args ch (p + 1) cp_p 2 pa_p) < 0; return -1; end
+      return __chk_emit ch 8 pbop (vec_get pa_p 0) (vec_get pa_p 1)
+    end
     ch.tok_pos = p + 1
     a = __chk_parse_primary ch
     b = __chk_parse_primary ch
@@ -1368,16 +1483,21 @@ io __chk_parse_primary (ch:UltraChecker)
     return __chk_emit ch 8 pbop a b
   end
 
-  # Direct pure `fn` call: `<fn_name> <arg0> ...`
+  # Direct pure `fn` call: `<fn_name> <arg0> ...` OR `<fn_name>(arg0, arg1, ...)`
   fid_d = map_get_i64 ch.fn_map tp tl -1
   if fid_d >= 0
-    ch.tok_pos = p + 1
     argc_d = vec_get ch.fn_param_cnt fid_d
     tmp_ad = vec_new (argc_d + 1)
-    for _jd in 0..argc_d
-      aslot_d = __chk_parse_primary ch
-      if ch.status == -1; return -1; end
-      vec_push tmp_ad aslot_d
+    cp_d = __chk_match_paren_call ch (p + 1) argc_d
+    if cp_d > 0
+      if (__chk_parse_paren_args ch (p + 1) cp_d argc_d tmp_ad) < 0; return -1; end
+    else
+      ch.tok_pos = p + 1
+      for _jd in 0..argc_d
+        aslot_d = __chk_parse_primary ch
+        if ch.status == -1; return -1; end
+        vec_push tmp_ad aslot_d
+      end
     end
     ast_d = vec_len ch.op_args
     for jd in 0..argc_d
