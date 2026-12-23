@@ -217,3 +217,146 @@ test regalloc_disjoint_loops_args_dom_and_short_circuit
   tr_sum = _ct_tailrec_arg_preserve tbuf 64 0 0
   # Expected: 1+2+3 + (8+1)+(9+1) + sum(10..20) + sum(48..52) + remaining 43 entries * 1 = 6+19+165+250+43 = 483
   assert_eq tr_sum 483
+
+# Regression helper: compact-frame `return (hi << 32) | lo` (verifies shifted-ALU `fuse_ret` never spills onto saved callee regs!)
+io _ct_pack_hi_lo (x, y) -> i64
+  z = _ct_noop x
+  a = z + 3
+  b = y + 5
+  return (a << 32) | b
+
+# Regression helper: local large constant in shifted-ALU `(b5 << 31) | 0x37000000`
+io _ct_shift_large_const (bit) -> i64
+  b5 = (bit >> 5) & 1
+  b40 = bit & 31
+  return (b5 << 31) | 0x37000000 | (b40 << 19)
+
+# Regression helper: equality-chain with trailing bare `else` (must NOT elide `JMP` into `else`!)
+io _ct_elif_with_else (n) -> i64
+  acc = 0
+  i = 0
+  while i < n
+    v = i & 7
+    if v == 1
+      acc += 10
+    elif v == 2
+      acc += 20
+    else
+      acc += 1
+    end
+    i += 1
+  end
+  return acc
+
+# Regression helper: range-guard with negative+positive cases & INT64_MIN/wraparound edge values
+io _ct_range_signed (arr, n) -> i64
+  s = 0
+  i = 0
+  while i < n
+    x = ptr_read_i64 arr (i << 3)
+    v = 100
+    if x == (-3)
+      v = 1
+    elif x == (-1)
+      v = 2
+    elif x == 0
+      v = 3
+    elif x == 2
+      v = 4
+    end
+    s += v
+    i += 1
+  end
+  return s
+
+test codegen_turbo_round2_indexed_shifted_mul_ifconv_and_outline
+  # 1. Indexed sub-word loads/stores (u8/u16/i32/u32/i64) + wzr/xzr zero-store folding
+  mem = buf_alloc 256
+  i = 0
+  while i < 16
+    off2 = i << 1
+    off4 = i << 2
+    off8 = i << 3
+    ptr_write_u16 mem off2 (0x1000 + i * 17)
+    ptr_write_u32 mem (64 + off4) (0x80000000 + i * 31)
+    ptr_write_i64 mem (128 + off8) (0x123456789000 + i * 65)
+    i += 1
+  end
+  for k in 0..16
+    assert_eq (ptr_read_u16 mem (k << 1)) (0x1000 + k * 17)
+    assert_eq (ptr_read_u32 mem (64 + (k << 2))) (0x80000000 + k * 31)
+    assert_eq (ptr_read_i32 mem (64 + (k << 2))) (-2147483648 + k * 31)
+    assert_eq (ptr_read_i64 mem (128 + (k << 3))) (0x123456789000 + k * 65)
+  end
+  # Zero stores with variable index (exercises wzr/xzr on ARM64 & SIB on x86-64)
+  for k in 0..16
+    ptr_write_u8 mem k 0
+    ptr_write_u16 mem (32 + (k << 1)) 0
+    ptr_write_u32 mem (64 + (k << 2)) 0
+    ptr_write_i64 mem (128 + (k << 3)) 0
+  end
+  for k in 0..16
+    assert_eq (ptr_read_u8 mem k) 0
+    assert_eq (ptr_read_u16 mem (32 + (k << 1))) 0
+    assert_eq (ptr_read_u32 mem (64 + (k << 2))) 0
+    assert_eq (ptr_read_i64 mem (128 + (k << 3))) 0
+  end
+
+  # 2. Compact-frame shifted-ALU `fuse_ret` & large-const shifted-ALU & callee-saved preservation
+  keeper = 0x55AA55AA11223344
+  packed = _ct_pack_hi_lo 4 1
+  assert_eq keeper 0x55AA55AA11223344
+  assert_eq (packed >> 32) 8
+  assert_eq (packed & 0xFFFFFFFF) 6
+  assert_eq (_ct_shift_large_const 0) 0x37000000
+  assert_eq (_ct_shift_large_const 35) ((1 << 31) | 0x37000000 | (3 << 19))
+
+  # 3. MUL strength reduction (2^k +- 1) for positive, zero, and negative values
+  xs = buf_alloc 40
+  ptr_write_i64 xs 0 0
+  ptr_write_i64 xs 8 1
+  ptr_write_i64 xs 16 (-1)
+  ptr_write_i64 xs 24 12345
+  ptr_write_i64 xs 32 (-98765)
+  for xi in 0..5
+    x = ptr_read_i64 xs (xi << 3)
+    assert_eq (x * 3) (x + x + x)
+    assert_eq (x * 5) (x * 4 + x)
+    assert_eq (x * 7) (x * 8 - x)
+    assert_eq (x * 9) (x * 8 + x)
+    assert_eq (x * 15) (x * 16 - x)
+    assert_eq (x * 17) (x * 16 + x)
+    assert_eq (x * 31) (x * 32 - x)
+    assert_eq (x * 33) (x * 32 + x)
+    assert_eq (x * 63) (x * 64 - x)
+    assert_eq (x * 65) (x * 64 + x)
+    assert_eq (x * 127) (x * 128 - x)
+  end
+
+  # 4. Single-bit tbz/tbnz & shifted-register ALU (and/orr/eor/add/sub/rotr)
+  bits_hit = 0
+  for bi in 0..64
+    w = (bi << 30) | (bi & 7)
+    if (w & 1) == 0; bits_hit += 1; end
+    if (w & (1 << 31)) != 0; bits_hit += 2; end
+  end
+  assert_eq bits_hit 96
+  h0 = 0x0123456789ABCDEF
+  h1 = (rotr h0 13) ^ (ushr h0 7)
+  h2 = (h0 + (h1 << 3)) - (h1 >> 5)
+  assert_eq h1 ((((h0 >> 13) & 0x0007FFFFFFFFFFFF) | (h0 << 51)) ^ (ushr h0 7))
+  assert_eq (h2 & 0xFFFFFFFF) (((h0 + (h1 * 8)) - (h1 >> 5)) & 0xFFFFFFFF)
+
+  # 5. Branchless if/elif, bare `else` soundness, negative/positive range-guard + INT64_MIN edge
+  assert_eq (_ct_elif_with_else 16) (2 * (10 + 20 + 6))
+  rvals = buf_alloc 72
+  ptr_write_i64 rvals 0 (-3)
+  ptr_write_i64 rvals 8 (-2)
+  ptr_write_i64 rvals 16 (-1)
+  ptr_write_i64 rvals 24 0
+  ptr_write_i64 rvals 32 1
+  ptr_write_i64 rvals 40 2
+  ptr_write_i64 rvals 48 3
+  ptr_write_i64 rvals 56 (-9223372036854775807 - 1)
+  ptr_write_i64 rvals 64 9223372036854775807
+  assert_eq (_ct_range_signed rvals 9) (1 + 100 + 2 + 3 + 100 + 4 + 100 + 100 + 100)
