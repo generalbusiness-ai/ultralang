@@ -1,0 +1,96 @@
+use compiler/ir
+
+# Count active code only. Earlier inlining can leave superseded bodies in code.
+io _effect_count (u:UltraEnv, name, len, opcode)
+  f = map_get_i64 u.fn_map name len -1
+  if f < 0; return -1; end
+  starts:vec = u.fn_pc
+  ends:vec = u.fn_end_pc
+  instructions:vec = u.code
+  pc = starts[f]
+  n = 0
+  while pc < ends[f]
+    if instructions[pc] == opcode; n += 1; end
+    pc += 4
+  end
+  return n
+
+# Too large for the small leaf inliner. At x=3 and y=4, weight is 43.
+io _effect_source () -> bytes
+  s = bytes_new 1024
+  bytes_push s "io weight (x, y)\n"
+  for i 0 8; bytes_push s "  x = x + y + 1\n"; end
+  bytes_push s "  return x\nend\n"
+  return s
+
+test call_reuse_preserves_arguments_and_nested_results
+  s = _effect_source
+  bytes_push s "io twice (x, y)\n  a = weight x y\n  b = weight x y\n  return a + b\nend\n"
+  bytes_push s "io inner (x)\n  return (weight x x) + 1\nend\n"
+  bytes_push s "io outer (x)\n  a = inner x\n  b = inner x\n  return a + b\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr s) (bytes_len s)) 1
+  assert_eq (_effect_count u "twice" 5 29) 1
+  assert_eq (_effect_count u "twice" 5 28) 2
+  assert_eq (ultra_call2 u "twice" 5 3 4) 86
+  assert_eq (_effect_count u "outer" 5 29) 1
+  assert_eq (_effect_count u "outer" 5 28) 1
+  assert_eq (ultra_call1 u "outer" 5 3) 72
+end
+
+test call_reuse_requires_unchanged_inputs_output_and_block
+  s = _effect_source
+  bytes_push s "io change (x, y)\n  a = weight x y\n  y += 1\n  b = weight x y\n  return a + b\nend\n"
+  bytes_push s "io overwrite (x, y)\n  a = weight x y\n  a += 1\n  b = weight x y\n  return a + b\nend\n"
+  bytes_push s "io alias (x, y)\n  x = weight x y\n  return weight x y\nend\n"
+  bytes_push s "io join (x, y)\n  a = 0\n  if x\n    a = weight x y\n  end\n  b = weight x y\n  return a + b\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr s) (bytes_len s)) 1
+  assert_eq (_effect_count u "change" 6 29) 2
+  assert_eq (_effect_count u "overwrite" 9 29) 2
+  assert_eq (_effect_count u "alias" 5 29) 2
+  assert_eq (_effect_count u "join" 4 29) 2
+  assert_eq (ultra_call2 u "change" 6 3 4) 94
+  assert_eq (ultra_call2 u "overwrite" 9 3 4) 87
+  assert_eq (ultra_call2 u "alias" 5 3 4) 83
+  assert_eq (ultra_call2 u "join" 4 0 4) 40
+  assert_eq (ultra_call2 u "join" 4 3 4) 86
+end
+
+test call_reuse_rechecks_effects_after_swap
+  a = _effect_source
+  bytes_push a "io twice (x, y)\n  a = weight x y\n  b = weight x y\n  return a + b\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr a) (bytes_len a)) 1
+  assert_eq (_effect_count u "twice" 5 29) 1
+  b = bytes_new 512
+  bytes_push b "state Counts\nreg calls 0..100 0\n"
+  bytes_push b "io weight (x, y)\n  reg_set calls ((reg_get calls) + 1)\n  return reg_get calls\nend\n"
+  bytes_push b "io twice (x, y)\n  a = weight x y\n  b = weight x y\n  return a + b\nend\n"
+  assert_eq (ultra_swap u (bytes_ptr b) (bytes_len b)) 1
+  assert_eq (_effect_count u "twice" 5 29) 2
+  assert_eq (ultra_call2 u "twice" 5 3 4) 3
+  assert_eq (ultra_rollback u) 1
+  assert_eq (ultra_call2 u "twice" 5 3 4) 86
+end
+
+test call_reuse_rejects_traps_transitive_effects_and_intervening_probes
+  s = bytes_new 1024
+  bytes_push s "state Counts\nreg calls 0..100 0\n"
+  bytes_push s "io step (x)\n  reg_set calls ((reg_get calls) + x)\n  return reg_get calls\nend\n"
+  bytes_push s "io relay (x)\n  return (step x) + 1\nend\n"
+  bytes_push s "io count (x)\n  a = relay x\n  b = relay x\n  return a + b\nend\n"
+  bytes_push s "io divide (x, y)\n"
+  for i 0 8; bytes_push s "  x = x + y + 1\n"; end
+  bytes_push s "  return x / y\nend\n"
+  bytes_push s "io pair (x, y)\n  a = divide x y\n  b = divide x y\n  return a + b\nend\n"
+  w = _effect_source
+  bytes_push s (bytes_ptr w) (bytes_len w)
+  bytes_push s "io observe (x, y)\n  a = weight x y\n  probe \"sample\" a\n  b = weight x y\n  return a + b\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr s) (bytes_len s)) 1
+  assert_eq (_effect_count u "count" 5 29) 2
+  assert_eq (ultra_call1 u "count" 5 2) 8
+  assert_eq (_effect_count u "pair" 4 29) 2
+  assert_eq (_effect_count u "observe" 7 29) 2
+end

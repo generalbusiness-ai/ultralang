@@ -12757,6 +12757,59 @@ io __u_opt_res (s, nl, bb_gen, copy_gen:i64[], copy_of:i64[], copy_ver:i64[], ve
   end
   return s
 
+# A sufficient effect summary for repeated calls, inferred only on demand.
+# The first RET ends the straight-line body. Unknown instructions, state,
+# memory, probes, dispatch, branches, division and remainder all fail closed.
+# A single definition mask bounds the proof and excludes uninitialized reads.
+io __u_repeatable (u:UltraEnv, fid, facts:i64[], depth)
+  if depth >= 8 || fid < 0 || fid >= u.fn_count; return 0; end
+  if facts[fid] != 0; return facts[fid] == 1; end
+  facts[fid] = -1  # unproven, including cycles on the active path
+  code:vec = u.code
+  starts:vec = u.fn_pc
+  ends:vec = u.fn_end_pc
+  arity:vec = u.fn_arity
+  locals:vec = u.fn_locals
+  count = locals[fid]
+  ar = arity[fid]
+  if count > 62 || ar < 1 || ar > 2 || ar > count; return 0; end
+  defined = (1 << ar) - 1
+  staged = 0
+  pc = starts[fid]
+  limit = ends[fid]
+  while pc < limit
+    op = code[pc]
+    dst = code[pc + 1]
+    a = code[pc + 2]
+    b = code[pc + 3]
+    pc += 4
+    if op == 28
+      if dst != staged || staged >= 2 || a < 0 || a >= count || ((defined >> a) & 1) == 0; return 0; end
+      staged += 1
+      continue
+    end
+    if dst < 0 || dst >= count; return 0; end
+    if op == 29
+      if staged == 0 || b != staged || a < 0 || a >= u.fn_count || arity[a] != b; return 0; end
+      if (__u_repeatable u a facts (depth + 1)) == 0; return 0; end
+      staged = 0
+    elif staged != 0
+      return 0
+    elif op == 30
+      if ((defined >> dst) & 1) == 0; return 0; end
+      facts[fid] = 1
+      return 1
+    elif op != 1
+      unary = op == 2 || (op >= 23 && op <= 25) || op == 63
+      binary = (op >= 3 && op <= 5) || (op >= 8 && op <= 22) || (op >= 48 && op <= 52) || op == 62
+      if !unary && !binary; return 0; end
+      if a < 0 || a >= count || ((defined >> a) & 1) == 0; return 0; end
+      if binary && (b < 0 || b >= count || ((defined >> b) & 1) == 0); return 0; end
+    end
+    defined |= 1 << dst
+  end
+  return 0
+
 # Pass 1.5: Sound O(N) Intra-BB IR Simplifier (`__u_opt_simplify`).
 # Runs right after `__u_opt_inline` so ALL 6 zero-`cc` targets + C99 + VM benefit identically:
 #   1. Pre-fusion of single-use temp `OP -> MOV`
@@ -12816,6 +12869,8 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
   kslot_gen = array i64 64
   kslot_id = array i64 64
   kslot_ver = array i64 64
+  # Per activation only. Swapping a program always recomputes its summaries.
+  repeatable = array i64 nf
 
   min_i64 = (-9223372036854775807) - 1
   bb_gen = 1
@@ -12891,9 +12946,19 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
     end
     bb_gen += 1
     has_neg_shl = 0
+    last_callee = -1
+    last_x = 0
+    last_y = 0
+    last_result = 0
+    result_version = 0
+    block_start = 0
 
     for i in 0..n_insns
-      if is_leader[i] != 0; bb_gen += 1; end
+      if is_leader[i] != 0
+        bb_gen += 1
+        block_start = i
+        last_callee = -1
+      end
       ip = s_pc + (i << 2)
       op = cv[ip]
       if op == 0; continue; end
@@ -13116,6 +13181,41 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
         end
       end
 
+      # Reuse the previous direct call only within this block. Versions are
+      # globally unique, including initial parameter slots. Read them before
+      # assigning dst, which pre-fusion can alias to an argument.
+      if op == 29
+        prior = last_callee
+        last_callee = -1
+        if (b == 1 || b == 2) && i - block_start >= b && a >= 0 && a < nf && a != f && far[a] == b && dst >= 0 && dst < nl
+          # For unary calls both endpoints are the same ARG instruction.
+          start = ip - 4 * b
+          x = cv[start + 2]
+          y = cv[ip - 2]
+          first_arg = cv[start] == 28 && cv[start + 1] == 0
+          last_arg = cv[ip - 4] == 28 && cv[ip - 3] == b - 1
+          if first_arg && last_arg && x >= 0 && x < nl && y >= 0 && y < nl
+            last_callee = a
+            same_inputs = prior == a && ver[x] == last_x && ver[y] == last_y
+            if same_inputs && ver[last_result] == result_version && (__u_repeatable u a repeatable 0)
+              # Argument setup is private to this instruction. No branch
+              # enters its interior. The normal compactor fixes jump PCs.
+              cv[start] = 0
+              cv[ip - 4] = 0
+              op = 2; a = last_result; b = 0
+              cv[ip] = op; cv[ip + 2] = a; cv[ip + 3] = b
+              n_cse_hit += 1
+            else
+              last_x = ver[x]
+              last_y = ver[y]
+              last_result = dst
+            end
+          end
+        end
+      elif op > 28 || op == 6 || op == 7
+        last_callee = -1
+      end
+
       # 2C. Intra-BB Local Value Numbering (CSE) with constant-value + commutative canonicalization
       lvn_cand = 0
       kop = 0; ka = 0; kva = 0; kb = 0; kvb = 0; lvn_h = 0
@@ -13199,6 +13299,7 @@ io __u_opt_simplify_core (u:UltraEnv, stats:i64[])
         if dst >= 0 && dst < nl
           next_ver += 1; ver[dst] = next_ver
           const_gen[dst] = 0; const_def_pc[dst] = -1; copy_gen[dst] = 0
+          if op == 29; result_version = next_ver; end
           if lvn_cand != 0 && dst != a && (op == 35 || (op >= 23 && op <= 25) || op == 63 || dst != b) && !(op == 35 && dst == b)
             ins = lvn_h
             if lvn_gen[ins] == bb_gen
