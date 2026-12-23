@@ -1,4 +1,8 @@
-# Does scalar effect inference make Ultra faster?
+# Explicit effects in Ultra
+
+The [current results](EXPLICIT.md) cover all 1,557 compiler declarations, native self-builds, live swaps and a controlled comparison of repeated calls. See [RFD0025](../../docs/rfds/RFD0025-scalar-call-effects.md) for the rules.
+
+## Earlier inference experiment
 
 [Compiler self-build measurements](SELF.md) cover the follow-up experiment with 574 checked effect declarations. The tests below measure the earlier inference-only version.
 

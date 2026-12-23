@@ -18,7 +18,7 @@ No runtime result cache or calling convention change is needed.
 Suppose an agent generates two calls to a helper larger than the inlining limit.
 
 ```ultra
-io pair (x, y)
+io pair (x, y) # @effects(pure)
   a = weight x y
   b = weight x y
   return a + b
@@ -27,15 +27,16 @@ end
 
 If `weight` computes a quantity entirely from its arguments, the second
 call can read the first result. If a live edit makes `weight` increment a
-counter, both calls must run. The compiler must reconsider the whole proof
-even when the caller's text stays the same.
+counter, the compiler rejects the edit until both contracts permit the write.
+With those declarations, both calls must run.
 
-## Checked bounds throughout the compiler
+## Required contracts
 
-The first prototype inferred repeatability on demand. The second adds
-explicit, checked upper bounds to all 574 function headers in the compiler
-modules and the standalone compiler entry point. Helpers imported from the
-standard library contribute their inferred effects even without declarations.
+Every `fn`, `io`, `tx` and `fiber` in the merged source must declare its
+effects on the header. This includes imported helpers, unused functions and
+generated code. A `test` block has no callable source signature. The compiler
+still checks every function it calls. Local variables need no effect syntax.
+The compiler never fills in a missing declaration.
 
 ```ultra
 io midpoint (a, b) # @effects(pure)
@@ -45,7 +46,7 @@ io first_byte (p) # @effects(read)
   return ptr_read_u8 p 0
 ```
 
-Use `ultrac effects examples/ultrac --lib-dir lib` to print the actual bound
+Use `ultrac effects examples/ultrac --lib-dir lib` to print the declared bound
 of each resolved function. The bootstrap-compatible syntax reserves the
 first header comment when it starts with `@effect`. Both `#` and `//` work.
 Previous compiler versions treat the declarations as comments. Use a compiler
@@ -62,28 +63,52 @@ normalizes the order of effects and includes the declared bound.
 | `state` | Access to live registers |
 | `trap` | Explicit checks, exit, integer division and remainder |
 
-The checker scans lowered instructions before inlining. Each function starts
-with its own effects. A reverse call graph propagates new bits to callers
-until no mask changes, including inside recursive groups. Each function can
-gain at most six bits. Unrecognized operations and worker launches receive all
-six. Bounds can overstate a function's effects. A missing bit rejects the
-program and identifies the offending function, its declared bound and its
-inferred bound. A rejected swap leaves the current program and history intact.
-The incoming source defines the new bounds. The checker does not impose an old
-bound on a replacement that intentionally changes or drops its declaration.
+The checker walks lowered instructions once before inlining. For a direct
+call it compares the callee's written effects with the caller's written
+effects. Each caller must allow every declared effect of every callee, even
+inside recursive groups. The check also covers direct operations in dead
+branches. Unknown operations and worker launches require all six effects.
+No pass infers contracts from bodies or propagates effects around a call graph.
 
-Programs without declarations skip the whole-graph pass unless a report is
-requested. For checked programs a nonzero inferred mask vetoes call reuse.
-A zero mask still requires the original repeatability proof. In particular
-`pure` does not establish termination or safety of invalid raw pointers.
-Resource exhaustion and invalid memory access fall outside `trap`. These
-declarations describe the compiler's conservative IR categories. They provide
-no ownership, aliasing or thread-safety guarantee.
+For example, this program fails even though the body of `sample` returns a constant.
 
-[Self-build measurements](../../bench/effects/SELF.md) separate the original
-inference experiment, compiler source growth and the cost of enabling
-declarations. [Contract regressions](../../tests/compiler/effect_contracts_test.ultra)
-cover recursive propagation, imported calls, live rejection and canonical form.
+```ultra
+io sample () # @effects(io)
+  return 7
+
+io caller () # @effects(pure)
+  return sample
+```
+
+The diagnostic names `caller`, its `pure` declaration and the `io` requirement
+of `sample`. A declaration is a permission bound. Extra permissions are legal,
+but callers must allow them too and they can prevent optimizations.
+Unknown names, duplicate effects, an empty list and mixing `pure` with other
+effects are errors. Transactions require `state`. Fiber bodies need frame
+access through `read,write` and the dispatcher conservatively allows every
+effect. Rejected swaps preserve the active program and rollback history.
+Changing a contract is allowed if the whole replacement passes validation.
+
+The self-hosted `ultrac check` also supports legacy state exploration for
+models with unsupported external declarations, table syntax or the retired
+nonblocking I/O intrinsic. Those results explicitly say
+`model-only effects:unchecked`. They require valid declaration headers but
+cannot certify executable bodies. Builds, `ultrac effects` and live updates
+require a valid compilation. This branch keeps bootstrap compatibility with
+a seed that treats header contracts as comments. Use the new compiler for
+enforcement.
+
+Only a written, checked `pure` permits scalar call reuse. It cannot establish
+termination or safety of invalid raw pointers. Resource exhaustion and
+invalid memory access fall outside `trap`. These declarations describe
+conservative IR categories and give no ownership, aliasing or thread-safety
+guarantee.
+
+[Full compiler measurements](../../bench/effects/EXPLICIT.md) compare main,
+the earlier inference experiment and the fully annotated compiler.
+[Contract tests](../../tests/compiler/effect_contracts_test.ultra) exercise
+recursive calls, imports, malformed and missing declarations, model checking,
+live rejection and canonical form.
 
 ## Reference-level contract
 
@@ -93,21 +118,21 @@ version must still match. It reads input versions before assigning the result
 because a destination can alias an input. A qualifying second call becomes a
 move, with its private argument instructions removed before compaction.
 
-`__u_repeatable` checks one or two arguments, at most 62 local slots,
+`__u_defined_scalar_inputs` checks one or two arguments, at most 62 local slots,
 defined operands, an explicit list of scalar operations and a return.
 Nested direct calls require the same proof. A depth guard limits recursive
 inspection to eight levels. Unproven callees, cycles, control flow, memory,
 state, probes, dynamic dispatch, division and remainder prevent reuse.
 Uncertainty keeps the original call. New opcodes require explicit review.
 
-The summary array lasts for one activation. Swapping source reruns
+The structural check cache lasts for one activation. Swapping source reruns
 simplification using fresh facts. Rollback restores the previous optimized
 program and its register layout while retaining live values by name.
 [Compiler tests](../../tests/compiler/call_effects_test.ultra) exercise
 changed inputs, overwritten results, joins, indirect effects through helpers,
 probes and the counter swap followed by rollback.
 
-## Validation and rollout
+## Historical measurements
 
 The [measurements and workload definitions](../../bench/effects/README.md)
 compare `75a9184` with `f49bc9f` on one Apple M1 Ultra. Both include the

@@ -1,4 +1,6 @@
-# Timing Ultra rebuilding its own compiler
+# Historical self-builds with inferred effects
+
+See the [current self-build comparison](EXPLICIT.md) for mandatory declarations and direct checks.
 
 ![A comparison of six full builds](results/self-2026-12-23T21-15-34-956Z-083758e4c.svg)
 
