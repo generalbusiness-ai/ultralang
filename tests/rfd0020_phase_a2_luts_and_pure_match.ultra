@@ -1,0 +1,160 @@
+# RFD0020 Phase A.2 — Static Rodata `const` LUT Tables ([i64], [u8], [str])
+# & Pure-`fn` `match` / `if` Expressions (with Full COI Verification)
+
+enum Mode { Idle = 0, Play = 1, Pause = 2, Stop = 3 }
+
+const GAIN_LUT: [i64] = [10, 20, 40, 80, 160, 320, 640, 1280]
+
+const GLYPH_BYTES: [u8] = [
+  0x3E, 0x51, 0x49, 0x45,
+  0x3E, 0x00, 0xFF, 0x7F
+]
+
+const MAGIC_BYTES: [u8] = "ULTRA\0"
+
+const MODE_NAMES = ["idle", "play", "pause", "stop"]
+
+const PRESETS = [
+  "Flat",
+  "Rock",
+  "Jazz",
+  "Bass"
+]
+
+const TAGS: [str] = ["v0", "v1", "v2"]
+
+# Pure fn using `return match` on scoped enum + rodata [i64] & [u8] LUTs (ZERO `sel` ladders!)
+fn mode_weight (m: Mode) -> i64
+  return match m
+    Mode.Idle => GAIN_LUT[0]
+    Mode.Play => GAIN_LUT[3]
+    Mode.Pause | Mode.Stop => GAIN_LUT[1] + GLYPH_BYTES[0]
+  end
+
+# Pure fn using `r = match` and `r = if / elif / else` + `TABLE.len` + `const_len`
+fn classify_step (m: i64, idx: i64) -> i64
+  base = match m Mode
+    Mode.Idle => 1
+    Mode.Play => 2
+    Mode.Pause => 3
+    Mode.Stop => 4
+  end
+  bonus = if idx < 0
+    0
+  elif idx < GAIN_LUT.len
+    GAIN_LUT[idx]
+  else
+    const_len GLYPH_BYTES
+  end
+  return base + bonus
+
+# Pure fn combining `const [u8]` LUT + `rotr` + `bswap`
+fn mix_glyph (idx: i64) -> i64
+  g = GLYPH_BYTES[idx]
+  return (rotr g 8) ^ (bswap g)
+
+# COI-verified state machine exercising pure-fn `match`, `if`, `[i64]` & `[u8]` LUTs
+state Player
+reg mode 0..3 0
+reg level 0..8 0
+
+tx set_mode (m: 0..3)
+  w = mode_weight m
+  guard w >= 10
+  mode = m
+  level = if m == 1 then 3 else (if m == 0 then 0 else 1 end) end
+end
+
+inv valid_mode_level mode >= 0 && mode <= 3 && (mode_weight mode) >= 10 && level <= GAIN_LUT.len
+
+# Runtime helper using static `[str]` rodata tables (ZERO heap allocation for lookup!)
+io lookup_mode_code (idx)
+  return match MODE_NAMES[idx]
+    "idle" => 100
+    "play" => 200
+    "pause" => 300
+    "stop" => 400
+    _ => -1
+  end
+
+io run_checks ()
+  # 1. [i64] rodata LUT: .len, const_len, const_get, [i], constant & dynamic, OOB -> 0
+  if GAIN_LUT.len != 8 || (const_len GAIN_LUT) != 8; return 1; end
+  if GAIN_LUT[0] != 10 || GAIN_LUT[7] != 1280; return 2; end
+  neg_i = -1
+  oob_i = 8
+  if GAIN_LUT[neg_i] != 0 || GAIN_LUT[oob_i] != 0; return 3; end
+  sum_g = 0
+  for i in 0..GAIN_LUT.len
+    sum_g += GAIN_LUT[i]
+  end
+  if sum_g != 2550; return 4; end
+
+  # 2. [u8] rodata packed byte LUT: array & string init, .len, [i], const_get, OOB -> 0
+  if GLYPH_BYTES.len != 8 || (const_len GLYPH_BYTES) != 8; return 10; end
+  if GLYPH_BYTES[0] != 0x3E || GLYPH_BYTES[6] != 0xFF || GLYPH_BYTES[7] != 0x7F; return 11; end
+  if GLYPH_BYTES[neg_i] != 0 || GLYPH_BYTES[oob_i] != 0; return 12; end
+  if (const_get GLYPH_BYTES 2) != 0x49; return 13; end
+  b_sum = 0
+  for i in 0..GLYPH_BYTES.len
+    b_sum += GLYPH_BYTES[i]
+  end
+  if b_sum != (0x3E + 0x51 + 0x49 + 0x45 + 0x3E + 0x00 + 0xFF + 0x7F); return 14; end
+  if MAGIC_BYTES.len != 6 || MAGIC_BYTES[0] != 'U' || MAGIC_BYTES[4] != 'A' || MAGIC_BYTES[5] != 0; return 15; end
+  if (str_eq MAGIC_BYTES "ULTRA\0") == 0; return 16; end
+
+  # 3. [str] rodata static string table: zero-alloc slice expansion, .len, [i].ptr, [i].len, OOB
+  if MODE_NAMES.len != 4 || (const_len MODE_NAMES) != 4; return 20; end
+  if PRESETS.len != 4 || TAGS.len != 3; return 21; end
+  if MODE_NAMES[0].len != 4 || MODE_NAMES[2].len != 5; return 22; end
+  if MODE_NAMES[neg_i].len != 0 || MODE_NAMES[4].len != 0; return 23; end
+  if (const_str_len PRESETS 1) != 4 || (ptr_read_u8 (const_str_ptr PRESETS 1) 0) != 'R'; return 24; end
+  if (str_eq MODE_NAMES[1] "play") == 0 || (str_eq PRESETS[3] "Bass") == 0 || (str_eq TAGS[2] "v2") == 0; return 25; end
+  if (lookup_mode_code 0) != 100 || (lookup_mode_code 2) != 300 || (lookup_mode_code 9) != -1; return 26; end
+
+  # Zero-alloc `bytes_push` & `fmt_into` interpolation with `NAMES[i]`
+  buf = bytes_new 64
+  for i in 0..MODE_NAMES.len
+    if i > 0; bytes_push_u8 buf ','; end
+    bytes_push buf MODE_NAMES[i]
+  end
+  if (str_eq buf "idle,play,pause,stop") == 0; return 27; end
+  p_idx = 2
+  out_f = fmt "p={PRESETS[p_idx]}:{TAGS[1]}"
+  if (str_eq out_f "p=Jazz:v1") == 0; return 28; end
+
+  # 4. Pure-fn `return match`, `x = match`, `x = if / elif / else`, `rotr`/`bswap`
+  if (mode_weight Mode.Idle) != 10 || (mode_weight Mode.Play) != 80; return 30; end
+  if (mode_weight Mode.Pause) != 82 || (mode_weight Mode.Stop) != 82; return 31; end
+  if (classify_step Mode.Idle -1) != 1; return 32; end
+  if (classify_step Mode.Play 4) != 162; return 33; end
+  if (classify_step Mode.Stop 99) != 12; return 34; end
+  if (mix_glyph 0) != ((rotr 0x3E 8) ^ (bswap 0x3E)); return 35; end
+
+  # Local typed expression assignment `v: i64 = match ...` and `w: i64 = if ...`
+  k = 2
+  v: i64 = match k
+    0 => 11
+    1 | 2 => 22
+    _ => 33
+  end
+  w: i64 = if v == 22
+    100
+  elif v == 11
+    50
+  else
+    0
+  end
+  if v != 22 || w != 100; return 36; end
+  return 0
+
+test rfd0020_a2_luts_and_pure_match
+  assert_eq (run_checks) 0
+
+io main ()
+  rc = run_checks
+  if rc != 0
+    print_i64 rc
+    return rc
+  end
+  return 0

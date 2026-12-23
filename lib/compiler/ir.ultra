@@ -225,7 +225,15 @@ struct __UComp
   m_wild: i64
   m_seen: i64
   m_len_slot: i64
+  m_ret_slot: i64
   ct_var_map: i64
+  # RFD0020 Phase A.2: static rodata [u8] & [str] LUT tables
+  bconst_map: i64
+  sarr_map: i64
+  sarr_base_sid: i64
+  sarr_off_cid: i64
+  sarr_len_cid: i64
+  sarr_count: i64
 end
 
 # ---- Opcode constants (4 i64 words per instruction: op, dst, a, b) ----
@@ -1473,10 +1481,16 @@ io __u_parse_fmt_template (c:__UComp, sid, append_nl)
         __u_emit c 28 0 buf_s 0
         __u_emit c 28 1 val_s 0
         _dp = __u_alloc_tmp c; __u_emit c 45 _dp 8 2
-      elif hint == 1 || val_k == 1 || val_sid >= 0
+      elif hint == 1 || val_k == 1 || val_sid != -1
         if val_sid >= 0
           slv_i:vec = c.str_len
           ls_i = __u_alloc_tmp c; __u_emit c 1 ls_i slv_i[val_sid] 0
+          __u_emit c 28 0 buf_s 0
+          __u_emit c 28 1 val_s 0
+          __u_emit c 28 2 ls_i 0
+          _dp = __u_alloc_tmp c; __u_emit c 45 _dp 6 3
+        elif val_sid <= -1000
+          ls_i = 0 - (val_sid + 1000)
           __u_emit c 28 0 buf_s 0
           __u_emit c 28 1 val_s 0
           __u_emit c 28 2 ls_i 0
@@ -1587,6 +1601,11 @@ io __u_expand_slice (c:__UComp, slot, sid, out_pair:i64[])
     ls = __u_alloc_tmp c
     __u_emit c 1 ls slv[sid] 0
     out_pair[1] = ls
+    return 0
+  end
+  if sid <= -1000
+    out_pair[0] = slot
+    out_pair[1] = 0 - (sid + 1000)
     return 0
   end
   ps = __u_alloc_tmp c
@@ -2177,16 +2196,23 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       cnl = __u_tok_len c c.tpos
       c.tpos = c.tpos + 1
       cid = map_get_i64 c.const_map cnp cnl -1
-      if cid < 0
-        __u_err c "unknown const in const_get" 26
-        return 0
+      if cid >= 0
+        idx_s = __u_parse_atom c end_pos
+        if c.had_err != 0; return 0; end
+        c.last_expr_kind = 0; c.last_str_id = -1
+        dst = __u_alloc_tmp c
+        __u_emit c 35 dst cid idx_s
+        return dst
       end
-      idx_s = __u_parse_atom c end_pos
-      if c.had_err != 0; return 0; end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 35 dst cid idx_s
-      return dst
+      bsid = map_get_i64 c.bconst_map cnp cnl -1
+      if bsid >= 0
+        idx_s = __u_parse_atom c end_pos
+        if c.had_err != 0; return 0; end
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return __u_emit_bconst_get c bsid idx_s
+      end
+      __u_err c "unknown const in const_get" 26
+      return 0
     end
     if (__u_tok_eq c pos "const_len" 9) != 0
       c.tpos = pos + 1
@@ -2198,12 +2224,59 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       cnl = __u_tok_len c c.tpos
       c.tpos = c.tpos + 1
       cid = map_get_i64 c.const_map cnp cnl -1
-      if cid < 0
-        __u_err c "unknown const in const_len" 26
+      if cid >= 0
+        dst = __u_alloc_tmp c
+        __u_emit c 36 dst cid 0
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return dst
+      end
+      bsid = map_get_i64 c.bconst_map cnp cnl -1
+      if bsid >= 0
+        slv_b:vec = c.str_len
+        dst = __u_alloc_tmp c
+        __u_emit c 1 dst slv_b[bsid] 0
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return dst
+      end
+      said = map_get_i64 c.sarr_map cnp cnl -1
+      if said >= 0
+        slc:vec = c.sarr_len_cid
+        dst = __u_alloc_tmp c
+        __u_emit c 36 dst slc[said] 0
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return dst
+      end
+      __u_err c "unknown const in const_len" 26
+      return 0
+    end
+    if (__u_tok_eq c pos "const_str_ptr" 13) != 0 || (__u_tok_eq c pos "const_str_len" 13) != 0
+      is_sptr = if (__u_tok_eq c pos "const_str_ptr" 13) != 0 then 1 else 0 end
+      c.tpos = pos + 1
+      if c.tpos >= end_pos || (__u_tok_kind c c.tpos) != 1
+        __u_err c "const_str_ptr/len expects string const name" 43
         return 0
       end
-      dst = __u_alloc_tmp c
-      __u_emit c 36 dst cid 0
+      cnp = __u_tok_ptr c c.tpos
+      cnl = __u_tok_len c c.tpos
+      c.tpos = c.tpos + 1
+      said = map_get_i64 c.sarr_map cnp cnl -1
+      if said < 0
+        __u_err c "unknown string const table" 26
+        return 0
+      end
+      idx_s = __u_parse_atom c end_pos
+      if c.had_err != 0; return 0; end
+      sbs:vec = c.sarr_base_sid
+      soc:vec = c.sarr_off_cid
+      slc:vec = c.sarr_len_cid
+      c.last_expr_kind = 0; c.last_str_id = -1
+      if is_sptr != 0
+        off_s = __u_alloc_tmp c; __u_emit c 35 off_s soc[said] idx_s
+        base_s = __u_alloc_tmp c; __u_emit c 34 base_s sbs[said] 0
+        dst = __u_alloc_tmp c; __u_emit c 3 dst base_s off_s
+        return dst
+      end
+      dst = __u_alloc_tmp c; __u_emit c 35 dst slc[said] idx_s
       return dst
     end
     # `array <ty> <count>`
@@ -2396,10 +2469,17 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       __u_emit c 31 dst rid 0
       return dst
     end
-    # Bare const array identifier -> `CONST[idx]` (OP_CONST_GET) or CONST_PTR (int64_t* pointer for LUTs)
+    # Bare const array identifier -> `CONST[idx]` (OP_CONST_GET), `CONST.len` (OP_CONST_LEN), or CONST_PTR
     cid = map_get_i64 c.const_map np nl -1
     if cid >= 0
       c.tpos = pos + 1
+      if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && (__u_tok_eq c (c.tpos + 1) "len" 3) != 0
+        c.tpos = c.tpos + 2
+        dst = __u_alloc_tmp c
+        __u_emit c 36 dst cid 0
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return dst
+      end
       if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 6
         close_br = __u_find_matching c c.tpos end_pos 6 7
         if close_br < 0
@@ -2419,6 +2499,112 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
       __u_emit c 46 dst cid 0
       c.last_expr_kind = 0; c.last_str_id = -1
       return dst
+    end
+    # Static rodata [u8] byte table -> `BYTES[idx]`, `BYTES.len`, or bare `BYTES` (STR_PTR + slice len)
+    bsid = map_get_i64 c.bconst_map np nl -1
+    if bsid >= 0
+      c.tpos = pos + 1
+      slv_b:vec = c.str_len
+      if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && (__u_tok_eq c (c.tpos + 1) "len" 3) != 0
+        c.tpos = c.tpos + 2
+        dst = __u_alloc_tmp c
+        __u_emit c 1 dst slv_b[bsid] 0
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return dst
+      end
+      if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 6
+        close_br = __u_find_matching c c.tpos end_pos 6 7
+        if close_br < 0
+          __u_err c "unclosed '[' in const byte array index" 38
+          return 0
+        end
+        # Fast constant-fold when index is a single compile-time literal / ct_var / sconst
+        if close_br == c.tpos + 2
+          itk = __u_tok_kind c (c.tpos + 1)
+          have_ci = 0
+          ci_v = 0
+          if itk == 2
+            have_ci = 1; ci_v = __u_tok_val c (c.tpos + 1)
+          elif itk == 1
+            ip_c = __u_tok_ptr c (c.tpos + 1); il_c = __u_tok_len c (c.tpos + 1)
+            if (map_has c.ct_var_map ip_c il_c) != 0
+              have_ci = 1; ci_v = map_get_i64 c.ct_var_map ip_c il_c 0
+            elif (map_has c.sconst_map ip_c il_c) != 0
+              have_ci = 1; ci_v = map_get_i64 c.sconst_map ip_c il_c 0
+            end
+          end
+          if have_ci != 0
+            c.tpos = close_br + 1
+            sov_b:vec = c.str_off
+            sd_b:bytes = c.str_data
+            bv_c = if ci_v >= 0 && ci_v < slv_b[bsid] then (bytes_get sd_b (sov_b[bsid] + ci_v)) else 0 end
+            dst = __u_alloc_tmp c
+            __u_emit c 1 dst bv_c 0
+            c.last_expr_kind = 0; c.last_str_id = -1
+            return dst
+          end
+        end
+        c.tpos = c.tpos + 1
+        idx_s = __u_parse_expr c close_br 1
+        if c.had_err != 0; return 0; end
+        c.tpos = close_br + 1
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return __u_emit_bconst_get c bsid idx_s
+      end
+      dst = __u_alloc_tmp c
+      __u_emit c 34 dst bsid 0
+      c.last_expr_kind = 0; c.last_str_id = bsid
+      return dst
+    end
+    # Static rodata [str] string table -> `NAMES.len`, `NAMES[i]` (zero-alloc slice), `NAMES[i].ptr`, `NAMES[i].len`
+    said = map_get_i64 c.sarr_map np nl -1
+    if said >= 0
+      c.tpos = pos + 1
+      sbs:vec = c.sarr_base_sid
+      soc:vec = c.sarr_off_cid
+      slc:vec = c.sarr_len_cid
+      if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && (__u_tok_eq c (c.tpos + 1) "len" 3) != 0
+        c.tpos = c.tpos + 2
+        dst = __u_alloc_tmp c
+        __u_emit c 36 dst slc[said] 0
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return dst
+      end
+      if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 6
+        close_br = __u_find_matching c c.tpos end_pos 6 7
+        if close_br < 0
+          __u_err c "unclosed '[' in const string array index" 40
+          return 0
+        end
+        c.tpos = c.tpos + 1
+        idx_s = __u_parse_expr c close_br 1
+        if c.had_err != 0; return 0; end
+        c.tpos = close_br + 1
+        if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0
+          if (__u_tok_eq c (c.tpos + 1) "len" 3) != 0
+            c.tpos = c.tpos + 2
+            dst = __u_alloc_tmp c; __u_emit c 35 dst slc[said] idx_s
+            c.last_expr_kind = 0; c.last_str_id = -1
+            return dst
+          end
+          if (__u_tok_eq c (c.tpos + 1) "ptr" 3) != 0
+            c.tpos = c.tpos + 2
+            off_s = __u_alloc_tmp c; __u_emit c 35 off_s soc[said] idx_s
+            base_s = __u_alloc_tmp c; __u_emit c 34 base_s sbs[said] 0
+            dst = __u_alloc_tmp c; __u_emit c 3 dst base_s off_s
+            c.last_expr_kind = 0; c.last_str_id = -1
+            return dst
+          end
+        end
+        off_s = __u_alloc_tmp c; __u_emit c 35 off_s soc[said] idx_s
+        len_s = __u_alloc_tmp c; __u_emit c 35 len_s slc[said] idx_s
+        base_s = __u_alloc_tmp c; __u_emit c 34 base_s sbs[said] 0
+        ptr_s = __u_alloc_tmp c; __u_emit c 3 ptr_s base_s off_s
+        c.last_expr_kind = 0; c.last_str_id = 0 - 1000 - len_s
+        return ptr_s
+      end
+      __u_err c "const string array requires [idx] or .len" 41
+      return 0
     end
     # Slot-free emitted-image ABI metadata. Locals/functions keep their names;
     # this native-only I/O expression is not a runtime builtin or trust marker.
@@ -2596,7 +2782,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
         if rcnt == 3
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]
         elif rcnt == 2
-          if raw_sid[0] >= 0 || raw_k[0] == 1
+          if raw_sid[0] != -1 || raw_k[0] == 1
             __u_expand_slice c raw_s[0] raw_sid[0] pair
             vec_push fargs pair[0]; vec_push fargs pair[1]; vec_push fargs raw_s[1]
           else
@@ -2639,7 +2825,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           __u_expand_slice c raw_s[1] raw_sid[1] pair
           vec_push fargs pair[0]; vec_push fargs pair[1]
         elif rcnt == 3
-          if raw_sid[0] >= 0 || raw_k[0] == 1
+          if raw_sid[0] != -1 || raw_k[0] == 1
             __u_expand_slice c raw_s[0] raw_sid[0] pair
             vec_push fargs pair[0]; vec_push fargs pair[1]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]
           else
@@ -2655,7 +2841,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
         if rcnt == 3
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]
         elif rcnt == 2
-          if raw_sid[0] >= 0 || raw_k[0] == 1
+          if raw_sid[0] != -1 || raw_k[0] == 1
             __u_expand_slice c raw_s[0] raw_sid[0] pair
             vec_push fargs pair[0]; vec_push fargs pair[1]; vec_push fargs raw_s[1]
           else
@@ -2717,7 +2903,7 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           vec_push fargs pair[0]; vec_push fargs pair[1]
         elif rcnt == 4
           vec_push fargs raw_s[0]
-          if raw_sid[1] >= 0 || raw_k[1] == 1
+          if raw_sid[1] != -1 || raw_k[1] == 1
             __u_expand_slice c raw_s[1] raw_sid[1] pair
             vec_push fargs pair[0]; vec_push fargs pair[1]; vec_push fargs raw_s[2]; vec_push fargs raw_s[3]
           else
@@ -2729,14 +2915,24 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
           return 0
         end
       elif bid == 61
-        # str_eq: (p1, l1, p2, l2) OR (p1, l1, "lit"|bytes)
+        # str_eq: (p1, l1, p2, l2) OR (p1, l1, slice) OR (slice, p2, l2) OR (slice1, slice2)
         if rcnt == 4
           vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]; vec_push fargs raw_s[3]
         elif rcnt == 3
-          __u_expand_slice c raw_s[2] raw_sid[2] pair
-          vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs pair[0]; vec_push fargs pair[1]
+          if raw_sid[0] != -1 || raw_k[0] == 1
+            __u_expand_slice c raw_s[0] raw_sid[0] pair
+            vec_push fargs pair[0]; vec_push fargs pair[1]; vec_push fargs raw_s[1]; vec_push fargs raw_s[2]
+          else
+            __u_expand_slice c raw_s[2] raw_sid[2] pair
+            vec_push fargs raw_s[0]; vec_push fargs raw_s[1]; vec_push fargs pair[0]; vec_push fargs pair[1]
+          end
+        elif rcnt == 2
+          __u_expand_slice c raw_s[0] raw_sid[0] pair
+          vec_push fargs pair[0]; vec_push fargs pair[1]
+          __u_expand_slice c raw_s[1] raw_sid[1] pair
+          vec_push fargs pair[0]; vec_push fargs pair[1]
         else
-          __u_err c "str_eq expects 3 or 4 args" 26
+          __u_err c "str_eq expects 2 to 4 args" 26
           return 0
         end
       end
@@ -2915,6 +3111,148 @@ io __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop)
     c.last_str_id = -1
   end
   return lhs
+
+# Emit bounds-checked static rodata [u8] load (returns 0 out-of-bounds).
+io __u_emit_bconst_get (c:__UComp, bsid, idx_s)
+  slv:vec = c.str_len
+  blen = slv[bsid]
+  cv:vec = c.code
+  dst = __u_alloc_tmp c
+  __u_emit c 1 dst 0 0
+  if blen <= 0
+    return dst
+  end
+  lim_s = __u_alloc_tmp c
+  __u_emit c 1 lim_s blen 0
+  inb_s = __u_alloc_tmp c
+  __u_emit c 49 inb_s idx_s lim_s
+  jz_b = __u_emit c 27 inb_s 0 0
+  bp_s = __u_alloc_tmp c
+  __u_emit c 34 bp_s bsid 0
+  __u_emit c 39 dst bp_s idx_s
+  __u_patch_jmp c jz_b (vec_len cv)
+  return dst
+
+# Helper: returns 1 if tokens `start_i..c.tcnt` contain top-level `then` (inline if expression).
+io __u_has_top_then (c:__UComp, start_i)
+  pdep = 0
+  _lim_it = c.tcnt
+  for ti in start_i.._lim_it
+    tk_i = __u_tok_kind c ti
+    if tk_i == 3; pdep += 1; elif tk_i == 4; pdep -= 1; end
+    if pdep == 0 && tk_i == 1 && (__u_tok_eq c ti "then" 4) != 0
+      return 1
+    end
+  end
+  return 0
+
+# Helper: open a multi-line `if <cond>` block (statement, `x = if`, or `return if`).
+io __u_open_if (c:__UComp, start_i, assign_slot, do_ret)
+  cfk:vec = c.cf_kind
+  cfj:vec = c.cf_jpc
+  cfl:vec = c.cf_lpc
+  cfv:vec = c.cf_var
+  cfa:vec = c.cf_aux
+  c.tpos = start_i
+  cs = __u_parse_expr c c.tcnt 1
+  if c.had_err != 0; return 0; end
+  res_s = if assign_slot >= 0 then assign_slot else (__u_alloc_tmp c) end
+  if assign_slot < 0
+    __u_emit c 1 res_s 0 0
+  end
+  jz = __u_emit c 27 cs 0 0
+  vec_push cfk 1
+  vec_push cfj jz
+  vec_push cfl do_ret
+  vec_push cfv res_s
+  vec_push cfa 0
+  return 0
+
+# Helper: open a `match <scrut> [Enum]` block (statement, `x = match`, or `return match`).
+io __u_open_match (c:__UComp, start_i, assign_slot)
+  cfk:vec = c.cf_kind
+  cfj:vec = c.cf_jpc
+  cfl:vec = c.cf_lpc
+  cfv:vec = c.cf_var
+  cfa:vec = c.cf_aux
+  mk_h = 0
+  meid_h = -1
+  mseen_h = 0
+  mlen_h = -1
+  scrut = 0
+  # Form 1: `match <expr> <EnumName>`
+  if c.tcnt >= start_i + 2 && (__u_tok_kind c (c.tcnt - 1)) == 1
+    ceid_h = map_get_i64 c.enum_map (__u_tok_ptr c (c.tcnt - 1)) (__u_tok_len c (c.tcnt - 1)) -1
+    if ceid_h >= 0
+      c.tpos = start_i
+      scrut = __u_parse_expr c (c.tcnt - 1) 1
+      if c.had_err != 0; return 0; end
+      if c.tpos != c.tcnt - 1
+        __u_err c "unexpected tokens in enum match header" 38
+        return 0
+      end
+      mk_h = 1
+      meid_h = ceid_h
+      evc_h:vec = c.enum_var_cnt
+      vc_h = evc_h[ceid_h]
+      sb_h = bytes_new (if vc_h > 0 then vc_h else 1 end)
+      for vi_h in 0..vc_h; bytes_push_u8 sb_h 0; end
+      mseen_h = sb_h
+    end
+  end
+  if mk_h == 0
+    c.tpos = start_i
+    scrut = __u_parse_expr c c.tcnt 1
+    if c.had_err != 0; return 0; end
+    if c.tpos < c.tcnt
+      # Form 2: `match <ptr_expr> <len_expr>` (string slice match)
+      len_s = __u_parse_expr c c.tcnt 1
+      if c.had_err != 0; return 0; end
+      if c.tpos != c.tcnt
+        __u_err c "unexpected tokens in match header" 33
+        return 0
+      end
+      mk_h = 2
+      mlen_h = len_s
+    elif c.last_expr_kind == 1 || c.last_str_id != -1
+      # Form 3: `match <bytes_or_str>` (string match via slice expansion)
+      mpair = array i64 2
+      __u_expand_slice c scrut c.last_str_id mpair
+      scrut = mpair[0]
+      mlen_h = mpair[1]
+      mk_h = 2
+    elif c.last_expr_kind <= -1000
+      # Form 4: typed enum scrutinee (`x: MyEnum` or `MyEnum.Var`)
+      ceid_h = 0 - (c.last_expr_kind + 1000)
+      mk_h = 1
+      meid_h = ceid_h
+      evc_h:vec = c.enum_var_cnt
+      vc_h = evc_h[ceid_h]
+      sb_h = bytes_new (if vc_h > 0 then vc_h else 1 end)
+      for vi_h in 0..vc_h; bytes_push_u8 sb_h 0; end
+      mseen_h = sb_h
+    end
+  end
+  res_s = __u_alloc_tmp c
+  __u_emit c 1 res_s 0 0
+  mk_v:vec = c.m_kind
+  meid_v:vec = c.m_eid
+  mwild_v:vec = c.m_wild
+  mseen_v:vec = c.m_seen
+  mlen_v:vec = c.m_len_slot
+  mret_v:vec = c.m_ret_slot
+  vec_push mk_v mk_h
+  vec_push meid_v meid_h
+  vec_push mwild_v 0
+  vec_push mseen_v mseen_h
+  vec_push mlen_v mlen_h
+  vec_push mret_v assign_slot
+  vec_push cfk 5
+  vec_push cfj -1
+  vec_push cfl res_s
+  vec_push cfv scrut
+  vec_push cfa 0
+  return 0
 
 # Compile a single statement already tokenized in `c`.
 io __u_compile_stmt (c:__UComp)
@@ -3468,6 +3806,27 @@ io __u_compile_stmt (c:__UComp)
       ll = __u_tok_len c 0
       lkind = __u_parse_type c 2 eq_pos
       if c.had_err != 0; return 0; end
+      # Typed block-expression assignment: `name : Type = match ...` or `name : Type = if ...` (multi-line)
+      if (__u_tok_kind c (eq_pos + 1)) == 1 && (__u_tok_eq c (eq_pos + 1) "match" 5) != 0
+        lslot = map_get_i64 c.loc_map lp ll -1
+        if lslot < 0
+          lslot = __u_alloc_tmp c
+          map_set_i64 c.loc_map lp ll lslot
+        end
+        map_set_i64 c.loc_kind lp ll lkind
+        __u_open_match c (eq_pos + 2) lslot
+        return 0
+      end
+      if (__u_tok_kind c (eq_pos + 1)) == 1 && (__u_tok_eq c (eq_pos + 1) "if" 2) != 0 && (__u_has_top_then c (eq_pos + 2)) == 0
+        lslot = map_get_i64 c.loc_map lp ll -1
+        if lslot < 0
+          lslot = __u_alloc_tmp c
+          map_set_i64 c.loc_map lp ll lslot
+        end
+        map_set_i64 c.loc_kind lp ll lkind
+        __u_open_if c (eq_pos + 2) lslot 0
+        return 0
+      end
       c.tpos = eq_pos + 1
       rhs = __u_parse_expr c c.tcnt 1
       if c.had_err != 0; return 0; end
@@ -3629,6 +3988,25 @@ io __u_compile_stmt (c:__UComp)
     end
     lp = __u_tok_ptr c 0
     ll = __u_tok_len c 0
+    # Block-expression assignment: `x = match ...` or `x = if ...` (multi-line)
+    if is_eq != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_eq c 2 "match" 5) != 0
+      lslot = map_get_i64 c.loc_map lp ll -1
+      if lslot < 0
+        lslot = __u_alloc_tmp c
+        map_set_i64 c.loc_map lp ll lslot
+      end
+      __u_open_match c 3 lslot
+      return 0
+    end
+    if is_eq != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_eq c 2 "if" 2) != 0 && (__u_has_top_then c 3) == 0
+      lslot = map_get_i64 c.loc_map lp ll -1
+      if lslot < 0
+        lslot = __u_alloc_tmp c
+        map_set_i64 c.loc_map lp ll lslot
+      end
+      __u_open_if c 3 lslot 0
+      return 0
+    end
     c.tpos = 2
     rhs = __u_parse_expr c c.tcnt 1
     if c.had_err != 0
@@ -3704,6 +4082,9 @@ io __u_compile_stmt (c:__UComp)
         jp = vec_pop cfej
         __u_patch_jmp c jp end_pc
       end
+      if lpc != 0
+        __u_emit c 30 vs 0 0
+      end
       c.last_slot = vs
       return 0
     end
@@ -3714,11 +4095,13 @@ io __u_compile_stmt (c:__UComp)
       mwild_v:vec = c.m_wild
       mseen_v:vec = c.m_seen
       mlen_v:vec = c.m_len_slot
+      mret_v:vec = c.m_ret_slot
       mk = vec_pop mk_v
       meid = vec_pop meid_v
       mwild = vec_pop mwild_v
       mseen:bytes = vec_pop mseen_v
       _mlen = vec_pop mlen_v
+      mret = vec_pop mret_v
       if mk == 1 && mwild == 0 && meid >= 0
         evo:vec = c.enum_var_off
         evc:vec = c.enum_var_cnt
@@ -3760,7 +4143,15 @@ io __u_compile_stmt (c:__UComp)
         jp = vec_pop cfej
         __u_patch_jmp c jp end_pc
       end
-      c.last_slot = lpc
+      if mret >= 0
+        __u_emit c 2 mret lpc 0
+        c.last_slot = mret
+      elif mret == -2
+        __u_emit c 30 lpc 0 0
+        c.last_slot = lpc
+      else
+        c.last_slot = lpc
+      end
       return 0
     end
     if kind == 6
@@ -3879,109 +4270,14 @@ io __u_compile_stmt (c:__UComp)
 
   if (__u_tok_eq c 0 "if" 2) != 0
     # Check if this is a standalone inline `if <cond> then <a> else <b> end` expression statement!
-    has_top_then = 0
-    pdep = 0
-    _lim_it = c.tcnt
-    for ti in 1.._lim_it
-      tk_i = __u_tok_kind c ti
-      if tk_i == 3; pdep += 1; elif tk_i == 4; pdep -= 1; end
-      if pdep == 0 && tk_i == 1 && (__u_tok_eq c ti "then" 4) != 0
-        has_top_then = 1
-        break
-      end
-    end
-    if has_top_then == 0
-      c.tpos = 1
-      cs = __u_parse_expr c c.tcnt 1
-      if c.had_err != 0; return 0; end
-      res_s = __u_alloc_tmp c
-      __u_emit c 1 res_s 0 0
-      jz = __u_emit c 27 cs 0 0
-      vec_push cfk 1
-      vec_push cfj jz
-      vec_push cfl 0
-      vec_push cfv res_s
-      vec_push cfa 0
+    if (__u_has_top_then c 1) == 0
+      __u_open_if c 1 -1 0
       return 0
     end
   end
 
   if (__u_tok_eq c 0 "match" 5) != 0
-    mk_h = 0
-    meid_h = -1
-    mseen_h = 0
-    mlen_h = -1
-    scrut = 0
-    # Form 1: `match <expr> <EnumName>`
-    if c.tcnt >= 3 && (__u_tok_kind c (c.tcnt - 1)) == 1
-      ceid_h = map_get_i64 c.enum_map (__u_tok_ptr c (c.tcnt - 1)) (__u_tok_len c (c.tcnt - 1)) -1
-      if ceid_h >= 0
-        c.tpos = 1
-        scrut = __u_parse_expr c (c.tcnt - 1) 1
-        if c.had_err != 0; return 0; end
-        if c.tpos != c.tcnt - 1
-          __u_err c "unexpected tokens in enum match header" 38
-          return 0
-        end
-        mk_h = 1
-        meid_h = ceid_h
-        evc_h:vec = c.enum_var_cnt
-        vc_h = evc_h[ceid_h]
-        sb_h = bytes_new (if vc_h > 0 then vc_h else 1 end)
-        for vi_h in 0..vc_h; bytes_push_u8 sb_h 0; end
-        mseen_h = sb_h
-      end
-    end
-    if mk_h == 0
-      c.tpos = 1
-      scrut = __u_parse_expr c c.tcnt 1
-      if c.had_err != 0; return 0; end
-      if c.tpos < c.tcnt
-        # Form 2: `match <ptr_expr> <len_expr>` (string slice match)
-        len_s = __u_parse_expr c c.tcnt 1
-        if c.had_err != 0; return 0; end
-        if c.tpos != c.tcnt
-          __u_err c "unexpected tokens in match header" 33
-          return 0
-        end
-        mk_h = 2
-        mlen_h = len_s
-      elif c.last_expr_kind == 1 || c.last_str_id >= 0
-        # Form 3: `match <bytes_or_str>` (string match via slice expansion)
-        mpair = array i64 2
-        __u_expand_slice c scrut c.last_str_id mpair
-        scrut = mpair[0]
-        mlen_h = mpair[1]
-        mk_h = 2
-      elif c.last_expr_kind <= -1000
-        # Form 4: typed enum scrutinee (`x: MyEnum` or `MyEnum.Var`)
-        ceid_h = 0 - (c.last_expr_kind + 1000)
-        mk_h = 1
-        meid_h = ceid_h
-        evc_h:vec = c.enum_var_cnt
-        vc_h = evc_h[ceid_h]
-        sb_h = bytes_new (if vc_h > 0 then vc_h else 1 end)
-        for vi_h in 0..vc_h; bytes_push_u8 sb_h 0; end
-        mseen_h = sb_h
-      end
-    end
-    res_s = __u_alloc_tmp c
-    __u_emit c 1 res_s 0 0
-    mk_v:vec = c.m_kind
-    meid_v:vec = c.m_eid
-    mwild_v:vec = c.m_wild
-    mseen_v:vec = c.m_seen
-    mlen_v:vec = c.m_len_slot
-    vec_push mk_v mk_h
-    vec_push meid_v meid_h
-    vec_push mwild_v 0
-    vec_push mseen_v mseen_h
-    vec_push mlen_v mlen_h
-    vec_push cfk 5
-    vec_push cfj -1
-    vec_push cfl res_s
-    vec_push cfv scrut
-    vec_push cfa 0
+    __u_open_match c 1 -1
     return 0
   end
 
@@ -4285,6 +4581,14 @@ io __u_compile_stmt (c:__UComp)
       __u_emit c 30 z 0 0
       return 0
     end
+    if (__u_tok_kind c 1) == 1 && (__u_tok_eq c 1 "match" 5) != 0
+      __u_open_match c 2 -2
+      return 0
+    end
+    if (__u_tok_kind c 1) == 1 && (__u_tok_eq c 1 "if" 2) != 0 && (__u_has_top_then c 2) == 0
+      __u_open_if c 2 -1 1
+      return 0
+    end
     c.tpos = 1
     rs = __u_parse_expr c c.tcnt 1
     if c.had_err != 0; return 0; end
@@ -4487,6 +4791,17 @@ io __u_compile_stmt (c:__UComp)
     elif vsid >= 0
       slv2:vec = c.str_len
       __u_emit_io_write_sid c vsid slv2[vsid]
+      if is_nl != 0
+        nl_sid = __u_intern_str c "\n" 1
+        __u_emit_io_write_sid c nl_sid 1
+      end
+    elif vsid <= -1000
+      fd_s = __u_alloc_tmp c; __u_emit c 1 fd_s 1 0
+      ls_s = 0 - (vsid + 1000)
+      __u_emit c 28 0 fd_s 0
+      __u_emit c 28 1 vs 0
+      __u_emit c 28 2 ls_s 0
+      _dw = __u_alloc_tmp c; __u_emit c 45 _dw 45 3
       if is_nl != 0
         nl_sid = __u_intern_str c "\n" 1
         __u_emit_io_write_sid c nl_sid 1
@@ -4876,11 +5191,27 @@ io __u_eval_ct_atom (c:__UComp, end_pos, allow_fn)
         __u_err c "const_len expects const name" 28
         return 0
       end
-      cid = map_get_i64 c.const_map (__u_tok_ptr c c.tpos) (__u_tok_len c c.tpos) -1
-      if cid < 0; __u_err c "unknown const in const_len" 26; return 0; end
+      cp_l = __u_tok_ptr c c.tpos
+      cl_l = __u_tok_len c c.tpos
       c.tpos = c.tpos + 1
-      clv_c:vec = c.const_len
-      return clv_c[cid]
+      cid = map_get_i64 c.const_map cp_l cl_l -1
+      if cid >= 0
+        clv_c:vec = c.const_len
+        return clv_c[cid]
+      end
+      bsid = map_get_i64 c.bconst_map cp_l cl_l -1
+      if bsid >= 0
+        slv_bc:vec = c.str_len
+        return slv_bc[bsid]
+      end
+      said = map_get_i64 c.sarr_map cp_l cl_l -1
+      if said >= 0
+        slc_c:vec = c.sarr_len_cid
+        clv_sc:vec = c.const_len
+        return clv_sc[slc_c[said]]
+      end
+      __u_err c "unknown const in const_len" 26
+      return 0
     end
     if (__u_tok_eq c pos "const_get" 9) != 0
       c.tpos = pos + 1
@@ -4888,15 +5219,29 @@ io __u_eval_ct_atom (c:__UComp, end_pos, allow_fn)
         __u_err c "const_get expects const name and index" 38
         return 0
       end
-      cid = map_get_i64 c.const_map (__u_tok_ptr c c.tpos) (__u_tok_len c c.tpos) -1
-      if cid < 0; __u_err c "unknown const in const_get" 26; return 0; end
+      cp_g = __u_tok_ptr c c.tpos
+      cl_g = __u_tok_len c c.tpos
       c.tpos = c.tpos + 1
-      idx = __u_eval_ct_atom c end_pos allow_fn
-      if c.had_err != 0; return 0; end
-      cvals_c:vec = c.const_vals
-      coff_c:vec = c.const_off
-      clen_c:vec = c.const_len
-      return if idx >= 0 && idx < clen_c[cid] then cvals_c[coff_c[cid] + idx] else 0 end
+      cid = map_get_i64 c.const_map cp_g cl_g -1
+      if cid >= 0
+        idx = __u_eval_ct_atom c end_pos allow_fn
+        if c.had_err != 0; return 0; end
+        cvals_c:vec = c.const_vals
+        coff_c:vec = c.const_off
+        clen_c:vec = c.const_len
+        return if idx >= 0 && idx < clen_c[cid] then cvals_c[coff_c[cid] + idx] else 0 end
+      end
+      bsid = map_get_i64 c.bconst_map cp_g cl_g -1
+      if bsid >= 0
+        idx = __u_eval_ct_atom c end_pos allow_fn
+        if c.had_err != 0; return 0; end
+        sov_g:vec = c.str_off
+        slv_g:vec = c.str_len
+        sd_g:bytes = c.str_data
+        return if idx >= 0 && idx < slv_g[bsid] then (bytes_get sd_g (sov_g[bsid] + idx)) else 0 end
+      end
+      __u_err c "unknown const in const_get" 26
+      return 0
     end
     pbin = __u_prefix_binop c pos
     if pbin != 0 && pos + 2 < end_pos
@@ -4938,17 +5283,50 @@ io __u_eval_ct_atom (c:__UComp, end_pos, allow_fn)
       return evv_c[vidx]
     end
     cid = map_get_i64 c.const_map np nl -1
-    if cid >= 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 6
-      close_br = __u_find_matching c (pos + 1) end_pos 6 7
-      if close_br < 0; __u_err c "unclosed '[' in const expression" 32; return 0; end
-      c.tpos = pos + 2
-      idx = __u_eval_ct_expr c close_br 1 allow_fn
-      if c.had_err != 0; return 0; end
-      c.tpos = close_br + 1
-      cvals_c:vec = c.const_vals
-      coff_c:vec = c.const_off
-      clen_c:vec = c.const_len
-      return if idx >= 0 && idx < clen_c[cid] then cvals_c[coff_c[cid] + idx] else 0 end
+    if cid >= 0
+      if pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_eq c (pos + 2) "len" 3) != 0
+        c.tpos = pos + 3
+        clen_l:vec = c.const_len
+        return clen_l[cid]
+      end
+      if pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 6
+        close_br = __u_find_matching c (pos + 1) end_pos 6 7
+        if close_br < 0; __u_err c "unclosed '[' in const expression" 32; return 0; end
+        c.tpos = pos + 2
+        idx = __u_eval_ct_expr c close_br 1 allow_fn
+        if c.had_err != 0; return 0; end
+        c.tpos = close_br + 1
+        cvals_c:vec = c.const_vals
+        coff_c:vec = c.const_off
+        clen_c:vec = c.const_len
+        return if idx >= 0 && idx < clen_c[cid] then cvals_c[coff_c[cid] + idx] else 0 end
+      end
+    end
+    bsid = map_get_i64 c.bconst_map np nl -1
+    if bsid >= 0
+      slv_b:vec = c.str_len
+      if pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_eq c (pos + 2) "len" 3) != 0
+        c.tpos = pos + 3
+        return slv_b[bsid]
+      end
+      if pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 6
+        close_br = __u_find_matching c (pos + 1) end_pos 6 7
+        if close_br < 0; __u_err c "unclosed '[' in const expression" 32; return 0; end
+        c.tpos = pos + 2
+        idx = __u_eval_ct_expr c close_br 1 allow_fn
+        if c.had_err != 0; return 0; end
+        c.tpos = close_br + 1
+        sov_b:vec = c.str_off
+        sd_b:bytes = c.str_data
+        return if idx >= 0 && idx < slv_b[bsid] then (bytes_get sd_b (sov_b[bsid] + idx)) else 0 end
+      end
+    end
+    said = map_get_i64 c.sarr_map np nl -1
+    if said >= 0 && pos + 2 < end_pos && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "." 1) != 0 && (__u_tok_eq c (pos + 2) "len" 3) != 0
+      c.tpos = pos + 3
+      slc_s:vec = c.sarr_len_cid
+      clv_s:vec = c.const_len
+      return clv_s[slc_s[said]]
     end
     if allow_fn != 0
       pfid = map_get_i64 c.pure_fn_map np nl -1
@@ -5046,6 +5424,192 @@ io __u_eval_ct_expr (c:__UComp, end_pos, min_prec, allow_fn)
     if c.had_err != 0; return 0; end
   end
   return lhs
+
+# Helper: parse `const <NAME> [: <Type>] = ...` header.
+# out_info[0] = index of `=` (-1 if invalid), out_info[1] = ty_kind:
+#   0 = untyped, 1 = scalar i64, 2 = [i64]/i64[], 3 = [u8]/u8[], 4 = [str]/str[]
+io __u_parse_const_hdr (c:__UComp, out_info:i64[])
+  out_info[0] = -1
+  out_info[1] = 0
+  if c.tcnt < 4 || (__u_tok_eq c 0 "const" 5) == 0 || (__u_tok_kind c 1) != 1
+    return 0
+  end
+  if (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "=" 1) != 0
+    out_info[0] = 2
+    out_info[1] = 0
+    return 1
+  end
+  if (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 ":" 1) != 0
+    if c.tcnt >= 6 && (__u_tok_kind c 3) == 1 && (__u_tok_kind c 4) == 5 && (__u_tok_eq c 4 "=" 1) != 0
+      out_info[0] = 4
+      out_info[1] = 1
+      return 1
+    end
+    if c.tcnt >= 8 && (__u_tok_kind c 6) == 5 && (__u_tok_eq c 6 "=" 1) != 0
+      # `[i64]` / `[u8]` / `[str]`
+      if (__u_tok_kind c 3) == 6 && (__u_tok_kind c 4) == 1 && (__u_tok_kind c 5) == 7
+        if (__u_tok_eq c 4 "i64" 3) != 0; out_info[0] = 6; out_info[1] = 2; return 1; end
+        if (__u_tok_eq c 4 "u8" 2) != 0; out_info[0] = 6; out_info[1] = 3; return 1; end
+        if (__u_tok_eq c 4 "str" 3) != 0; out_info[0] = 6; out_info[1] = 4; return 1; end
+      end
+      # `i64[]` / `u8[]` / `str[]`
+      if (__u_tok_kind c 3) == 1 && (__u_tok_kind c 4) == 6 && (__u_tok_kind c 5) == 7
+        if (__u_tok_eq c 3 "i64" 3) != 0; out_info[0] = 6; out_info[1] = 2; return 1; end
+        if (__u_tok_eq c 3 "u8" 2) != 0; out_info[0] = 6; out_info[1] = 3; return 1; end
+        if (__u_tok_eq c 3 "str" 3) != 0; out_info[0] = 6; out_info[1] = 4; return 1; end
+      end
+    end
+  end
+  return 0
+
+# Decode string literal token `ti` ("...") into `dst` bytes (returns decoded byte count).
+io __u_append_str_tok (c:__UComp, ti, dst:bytes)
+  p = __u_tok_ptr c ti
+  n = __u_tok_len c ti
+  if n < 2 || (ptr_read_u8 p 0) != '"' || (ptr_read_u8 p (n - 1)) != '"'
+    __u_err c "expected string literal in const table" 38
+    return 0
+  end
+  s0 = bytes_len dst
+  i = 1
+  lim = n - 1
+  while i < lim
+    ch = ptr_read_u8 p i
+    if ch == '\\' && i + 1 < lim
+      i += 1
+      esc = ptr_read_u8 p i
+      ev = esc
+      if esc == 'n'; ev = 10; end
+      if esc == 'r'; ev = 13; end
+      if esc == 't'; ev = 9; end
+      if esc == '0'; ev = 0; end
+      bytes_push_u8 dst ev
+      i += 1
+      continue
+    end
+    bytes_push_u8 dst ch
+    i += 1
+  end
+  return (bytes_len dst) - s0
+
+# Scan packed [u8] rodata const array elements starting at `start_i`. Returns 1 if `]` closed.
+io __u_scan_bconst_elems (c:__UComp, start_i)
+  sd:bytes = c.str_data
+  ti = start_i
+  while ti < c.tcnt
+    tk = __u_tok_kind c ti
+    if tk == 7
+      return 1
+    end
+    if tk == 5 && (__u_tok_eq c ti "," 1) != 0
+      ti += 1
+      continue
+    end
+    # Fast path for plain non-negative byte integer literal
+    if tk == 2 && (ti + 1 >= c.tcnt || (__u_tok_kind c (ti + 1)) == 7 || ((__u_tok_kind c (ti + 1)) == 5 && (__u_tok_eq c (ti + 1) "," 1) != 0))
+      bv = __u_tok_val c ti
+      if bv < 0 || bv > 255
+        __u_err c "const [u8] element out of range 0..255" 38
+        return 0
+      end
+      bytes_push_u8 sd bv
+      ti += 1
+      continue
+    end
+    es = ti
+    pdep = 0
+    bdep = 0
+    while ti < c.tcnt
+      ttk = __u_tok_kind c ti
+      if ttk == 3; pdep += 1
+      elif ttk == 4; pdep -= 1
+      elif ttk == 6; bdep += 1
+      elif ttk == 7
+        if bdep == 0 && pdep == 0; break; end
+        bdep -= 1
+      elif pdep == 0 && bdep == 0 && ttk == 5 && (__u_tok_eq c ti "," 1) != 0
+        break
+      end
+      ti += 1
+    end
+    c.tpos = es
+    bv = __u_eval_ct_expr c ti 1 0
+    if c.had_err != 0; return 0; end
+    if c.tpos != ti
+      __u_err c "unexpected trailing tokens in const [u8] element" 48
+      return 0
+    end
+    if bv < 0 || bv > 255
+      __u_err c "const [u8] element out of range 0..255" 38
+      return 0
+    end
+    bytes_push_u8 sd bv
+  end
+  return 0
+
+# Scan static rodata [str] table elements starting at `start_i`. Returns 1 if `]` closed.
+io __u_scan_sarr_elems (c:__UComp, start_i, base_off, offs_v:vec, lens_v:vec)
+  sd:bytes = c.str_data
+  ti = start_i
+  while ti < c.tcnt
+    tk = __u_tok_kind c ti
+    if tk == 7
+      return 1
+    end
+    if tk == 5 && (__u_tok_eq c ti "," 1) != 0
+      ti += 1
+      continue
+    end
+    if tk != 8
+      __u_err c "const [str] table expects string literals" 41
+      return 0
+    end
+    off = (bytes_len sd) - base_off
+    slen = __u_append_str_tok c ti sd
+    if c.had_err != 0; return 0; end
+    vec_push offs_v off
+    vec_push lens_v slen
+    ti += 1
+  end
+  return 0
+
+# Finalize a static rodata [str] table into `str_data` + `const_vals` (off_cid, len_cid).
+io __u_finish_sarr (c:__UComp, name_b:bytes, base_off, offs_v:vec, lens_v:vec)
+  sd:bytes = c.str_data
+  so:vec = c.str_off
+  slv:vec = c.str_len
+  # Ensure base_sid has at least 1 byte in rodata even for empty tables
+  if (bytes_len sd) == base_off
+    bytes_push_u8 sd 0
+  end
+  base_sid = c.str_count
+  vec_push so base_off
+  vec_push slv ((bytes_len sd) - base_off)
+  c.str_count = base_sid + 1
+  cnt = vec_len offs_v
+  cvals:vec = c.const_vals
+  cov:vec = c.const_off
+  clv:vec = c.const_len
+  off_cid = c.const_count
+  vec_push cov (vec_len cvals)
+  for i in 0..cnt; vec_push cvals offs_v[i]; end
+  vec_push clv cnt
+  c.const_count = off_cid + 1
+  len_cid = c.const_count
+  vec_push cov (vec_len cvals)
+  for i in 0..cnt; vec_push cvals lens_v[i]; end
+  vec_push clv cnt
+  c.const_count = len_cid + 1
+  said = c.sarr_count
+  map_set_i64 c.sarr_map (bytes_ptr name_b) (bytes_len name_b) said
+  sbs:vec = c.sarr_base_sid
+  soc:vec = c.sarr_off_cid
+  slc:vec = c.sarr_len_cid
+  vec_push sbs base_sid
+  vec_push soc off_cid
+  vec_push slc len_cid
+  c.sarr_count = said + 1
+  return 0
 
 # Helper: parse enum variants starting at `start_i` on current tokenized line.
 # Returns 1 if closing '}' was seen, 0 otherwise.
@@ -5459,7 +6023,10 @@ io __u_is_top_decl (c:__UComp)
   if (__u_tok_eq c 0 "rel" 3) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "struct" 6) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
   if (__u_tok_eq c 0 "protocol" 8) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; return 1; end
-  if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (((__u_tok_eq c 2 "=" 1) != 0) || (c.tcnt >= 6 && (__u_tok_eq c 2 ":" 1) != 0 && (__u_tok_eq c 4 "=" 1) != 0)); return 1; end
+  if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1
+    ch_i = array i64 2
+    if (__u_parse_const_hdr c ch_i) != 0; return 1; end
+  end
   if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "const" 5) != 0 && (__u_tok_kind c 2) == 1; return 1; end
   if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; return 1; end
   if (__u_tok_eq c 0 "test" 4) != 0 && c.tcnt == 2 && (__u_tok_kind c 1) == 1; return 1; end
@@ -7164,7 +7731,14 @@ io __u_compile_raw (src_p, src_l, err_buf)
   c.m_wild = vec_new 8
   c.m_seen = vec_new 8
   c.m_len_slot = vec_new 8
+  c.m_ret_slot = vec_new 8
   c.ct_var_map = map_new
+  c.bconst_map = map_new
+  c.sarr_map = map_new
+  c.sarr_base_sid = vec_new 8
+  c.sarr_off_cid = vec_new 8
+  c.sarr_len_cid = vec_new 8
+  c.sarr_count = 0
   c.str_data = bytes_new 256
   c.str_off = vec_new 32
   c.str_len = vec_new 32
@@ -7255,6 +7829,9 @@ io __u_compile_raw (src_p, src_l, err_buf)
   enum_next_v = array i64 1
   in_const = 0
   const_start_off = 0
+  const_name_b = bytes_new 64
+  sarr_offs_tmp = vec_new 16
+  sarr_lens_tmp = vec_new 16
   in_skip = 0
   fk_buf = bytes_new 64
   for_lines lp ll in src_p src_l
@@ -7288,14 +7865,55 @@ io __u_compile_raw (src_p, src_l, err_buf)
       end
     end
     if in_const != 0
-      done_c = __u_scan_const_elems c 0
-      if c.had_err != 0; return c; end
-      if done_c != 0
-        cvals:vec = c.const_vals
-        clv:vec = c.const_len
-        vec_push clv ((vec_len cvals) - const_start_off)
-        c.const_count = c.const_count + 1
-        in_const = 0
+      # in_const: 1=[i64], 2=[u8], 3=[str], 4=untyped pending auto-detect ([i64] vs [str])
+      if in_const == 4
+        if (__u_tok_kind c 0) == 8
+          in_const = 3
+          sd_a:bytes = c.str_data
+          const_start_off = bytes_len sd_a
+          vec_clear sarr_offs_tmp
+          vec_clear sarr_lens_tmp
+        else
+          in_const = 1
+          cid_a = c.const_count
+          map_set_i64 c.const_map (bytes_ptr const_name_b) (bytes_len const_name_b) cid_a
+          cvals_a:vec = c.const_vals
+          cov_a:vec = c.const_off
+          const_start_off = vec_len cvals_a
+          vec_push cov_a const_start_off
+        end
+      end
+      if in_const == 1
+        done_c = __u_scan_const_elems c 0
+        if c.had_err != 0; return c; end
+        if done_c != 0
+          cvals:vec = c.const_vals
+          clv:vec = c.const_len
+          vec_push clv ((vec_len cvals) - const_start_off)
+          c.const_count = c.const_count + 1
+          in_const = 0
+        end
+      elif in_const == 2
+        done_b = __u_scan_bconst_elems c 0
+        if c.had_err != 0; return c; end
+        if done_b != 0
+          sd_bf:bytes = c.str_data
+          so_bf:vec = c.str_off
+          slv_bf:vec = c.str_len
+          bsid_f = c.str_count
+          vec_push so_bf const_start_off
+          vec_push slv_bf ((bytes_len sd_bf) - const_start_off)
+          c.str_count = bsid_f + 1
+          map_set_i64 c.bconst_map (bytes_ptr const_name_b) (bytes_len const_name_b) bsid_f
+          in_const = 0
+        end
+      elif in_const == 3
+        done_s = __u_scan_sarr_elems c 0 const_start_off sarr_offs_tmp sarr_lens_tmp
+        if c.had_err != 0; return c; end
+        if done_s != 0
+          __u_finish_sarr c const_name_b const_start_off sarr_offs_tmp sarr_lens_tmp
+          in_const = 0
+        end
       end
       continue
     end
@@ -7629,35 +8247,109 @@ io __u_compile_raw (src_p, src_l, err_buf)
       continue
     end
     if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1
-      eq_i = -1
-      if (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "=" 1) != 0
-        eq_i = 2
-      elif c.tcnt >= 6 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 ":" 1) != 0 && (__u_tok_kind c 4) == 5 && (__u_tok_eq c 4 "=" 1) != 0
-        eq_i = 4
-      end
-      if eq_i >= 2 && eq_i + 1 < c.tcnt
+      ch1 = array i64 2
+      if (__u_parse_const_hdr c ch1) != 0 && ch1[0] + 1 < c.tcnt
+        eq_i = ch1[0]
+        cty = ch1[1]
         cnp = __u_tok_ptr c 1
         cnl = __u_tok_len c 1
-        if (__u_tok_kind c (eq_i + 1)) == 6
-          cid = c.const_count
-          map_set_i64 c.const_map cnp cnl cid
-          cvals:vec = c.const_vals
-          cov:vec = c.const_off
-          clv:vec = c.const_len
-          const_start_off = vec_len cvals
-          vec_push cov const_start_off
-          done_c = __u_scan_const_elems c (eq_i + 2)
+        bytes_clear const_name_b
+        bytes_push const_name_b cnp cnl
+        rhs_tk = __u_tok_kind c (eq_i + 1)
+        if cty == 3 && rhs_tk == 8
+          # `const BYTES: [u8] = "raw string bytes"` -> static packed byte rodata
+          if eq_i + 2 != c.tcnt
+            __u_err c "unexpected trailing tokens in const [u8] string" 47
+            return c
+          end
+          sd_bs:bytes = c.str_data
+          so_bs:vec = c.str_off
+          slv_bs:vec = c.str_len
+          bs_off = bytes_len sd_bs
+          bs_len = __u_append_str_tok c (eq_i + 1) sd_bs
           if c.had_err != 0; return c; end
-          if done_c != 0
-            vec_push clv ((vec_len cvals) - const_start_off)
-            c.const_count = cid + 1
+          bsid_s = c.str_count
+          vec_push so_bs bs_off
+          vec_push slv_bs bs_len
+          c.str_count = bsid_s + 1
+          map_set_i64 c.bconst_map (bytes_ptr const_name_b) (bytes_len const_name_b) bsid_s
+          continue
+        end
+        if rhs_tk == 6
+          if cty == 1
+            __u_err c "scalar const : i64 cannot take array literal" 44
+            return c
+          end
+          # Decide array element kind: 1=[i64], 2=[u8], 3=[str], 4=pending untyped multiline
+          ak = 1
+          if cty == 3
+            ak = 2
+          elif cty == 4
+            ak = 3
+          elif cty == 0
+            if eq_i + 2 < c.tcnt
+              if (__u_tok_kind c (eq_i + 2)) == 8
+                ak = 3
+              else
+                ak = 1
+              end
+            else
+              ak = 4
+            end
+          end
+          if ak == 1
+            cid = c.const_count
+            map_set_i64 c.const_map (bytes_ptr const_name_b) (bytes_len const_name_b) cid
+            cvals:vec = c.const_vals
+            cov:vec = c.const_off
+            clv:vec = c.const_len
+            const_start_off = vec_len cvals
+            vec_push cov const_start_off
+            done_c = __u_scan_const_elems c (eq_i + 2)
+            if c.had_err != 0; return c; end
+            if done_c != 0
+              vec_push clv ((vec_len cvals) - const_start_off)
+              c.const_count = cid + 1
+            else
+              in_const = 1
+            end
+          elif ak == 2
+            sd_b1:bytes = c.str_data
+            const_start_off = bytes_len sd_b1
+            done_b1 = __u_scan_bconst_elems c (eq_i + 2)
+            if c.had_err != 0; return c; end
+            if done_b1 != 0
+              so_b1:vec = c.str_off
+              slv_b1:vec = c.str_len
+              bsid_1 = c.str_count
+              vec_push so_b1 const_start_off
+              vec_push slv_b1 ((bytes_len sd_b1) - const_start_off)
+              c.str_count = bsid_1 + 1
+              map_set_i64 c.bconst_map (bytes_ptr const_name_b) (bytes_len const_name_b) bsid_1
+            else
+              in_const = 2
+            end
+          elif ak == 3
+            sd_s1:bytes = c.str_data
+            const_start_off = bytes_len sd_s1
+            vec_clear sarr_offs_tmp
+            vec_clear sarr_lens_tmp
+            done_s1 = __u_scan_sarr_elems c (eq_i + 2) const_start_off sarr_offs_tmp sarr_lens_tmp
+            if c.had_err != 0; return c; end
+            if done_s1 != 0
+              __u_finish_sarr c const_name_b const_start_off sarr_offs_tmp sarr_lens_tmp
+            else
+              in_const = 3
+            end
           else
-            in_const = 1
+            in_const = 4
           end
           continue
         else
-          cname = bytes_new cnl
-          bytes_push cname cnp cnl
+          if cty >= 2
+            __u_err c "typed const array expects [...] literal" 39
+            return c
+          end
           c.tpos = eq_i + 1
           cval = __u_eval_ct_expr c c.tcnt 1 0
           if c.had_err != 0; return c; end
@@ -7665,7 +8357,7 @@ io __u_compile_raw (src_p, src_l, err_buf)
             __u_err c "unexpected trailing tokens in scalar const" 42
             return c
           end
-          map_set_i64 c.sconst_map (bytes_ptr cname) (bytes_len cname) cval
+          map_set_i64 c.sconst_map (bytes_ptr const_name_b) (bytes_len const_name_b) cval
           continue
         end
       end
@@ -7907,14 +8599,11 @@ io __u_compile_raw (src_p, src_l, err_buf)
         is_top_skip = 3
       end
     end
+    eq_i2 = -1
     if (__u_tok_eq c 0 "const" 5) != 0 && c.tcnt >= 4 && (__u_tok_kind c 1) == 1
-      eq_i2 = -1
-      if (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "=" 1) != 0
-        eq_i2 = 2
-      elif c.tcnt >= 6 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 ":" 1) != 0 && (__u_tok_kind c 4) == 5 && (__u_tok_eq c 4 "=" 1) != 0
-        eq_i2 = 4
-      end
-      if eq_i2 >= 2 && eq_i2 + 1 < c.tcnt
+      ch2 = array i64 2
+      if (__u_parse_const_hdr c ch2) != 0 && ch2[0] + 1 < c.tcnt
+        eq_i2 = ch2[0]
         is_top_skip = if (__u_tok_kind c (eq_i2 + 1)) == 6 then 2 else 1 end
       end
     end
@@ -7943,7 +8632,8 @@ io __u_compile_raw (src_p, src_l, err_buf)
       if is_top_skip == 2
         closed_c = 0
         _lim_ti = c.tcnt
-        for ti in 0.._lim_ti
+        _s_ci = if eq_i2 >= 2 then (eq_i2 + 2) else 0 end
+        for ti in _s_ci.._lim_ti
           if (__u_tok_kind c ti) == 7; closed_c = 1; break; end
         end
         if closed_c == 0; in_const = 1; end
@@ -10203,6 +10893,10 @@ io __u_vm_call_vec (u:UltraEnv, fid, args:vec, argc, max_steps, err_box)
     elif op == 33
       bytes_push_i64 ob regs[base + dst]
       bytes_push_u8 ob 10
+    elif op == 34
+      sd_vm:bytes = u.str_data
+      so_vm:vec = u.str_off
+      regs[base + dst] = (bytes_ptr sd_vm) + so_vm[a]
     elif op == 35
       cvals:vec = u.const_vals
       coff:vec = u.const_off
@@ -10212,6 +10906,9 @@ io __u_vm_call_vec (u:UltraEnv, fid, args:vec, argc, max_steps, err_box)
     elif op == 36
       clen:vec = u.const_len
       regs[base + dst] = clen[a]
+    elif op == 39
+      p39 = regs[base + a]
+      regs[base + dst] = if p39 != 0 then (ptr_read_u8 p39 regs[base + b]) else 0 end
     elif op >= 45
       if op == 45
         if a == 112
