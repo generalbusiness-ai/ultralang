@@ -29,7 +29,11 @@ Each command, build log/exit code, source HEAD/status and full SHA-256 file
 manifest, retained producer/seed-manifest/profile hash, generated-artifact
 hash, allocator diff, capped module, WASI stdout file and individual test result
 is retained in the fresh output. OS hashing utilities run only in the outer
-setup/evidence adapter, never in the compiler sandbox.
+setup/evidence adapter, never in the compiler sandbox. This is a pre-build
+input ledger, not a frozen tree or a concurrent-mutation proof. Use an isolated
+checkout without concurrent writers. The retained baseline producer's frozen
+source and build journal must come from its separate authenticated proof; this
+adapter does not create that baseline proof.
 
 The oracle can also run against already-emitted artifacts on a Node host:
 
@@ -97,6 +101,25 @@ The follow-up sentinel/recovery/watchdog harness passes **36/36** on the patched
 producer, versus **10/36** on the original baseline artifacts. Raw results are
 in `current-s3/recovery-harness/oracle/` and `baseline-recovery-oracle/`.
 
+The final code/test proof is tied to clean commit
+`acc573054218b706219e8426d1e04d0de75e582b`. It instead uses the CI owner's
+fresh exact-baseline S3 from
+`/private/tmp/ultralang-positive-discovery.U0iKPI/bootstrap-baseline/`, SHA-256
+`4414487982e3f7a3afd9ac26fd3637abdcab9465b9203222cecea5537f855a06`.
+Its `report.json`, `calls.jsonl`, `source-inventory.json` and frozen `source/`
+record the baseline build separately from this adapter. Every frozen source
+file was independently byte-matched to the exact `7d43e7f` Git archive.
+
+That producer rebuilt the patched native compiler from the clean proof commit;
+the patched compiler then rebuilt itself byte-identically. Final oracle,
+compiler and binary-format results are **36/36**, **19/19** and **12/12**.
+The final patched and baseline receipts are respectively under
+`current-s3/exact-baseline-producer-patched-harness/` and
+`current-s3/exact-baseline-artifacts/` in the OOM evidence root above.
+`final-proof-summary.json` records full hashes, commands and lineage.
+These receipts remain evidence for that exact code/test commit, not a later
+documentation-only commit or a new patched S0-to-S3 bootstrap.
+
 Two incorrect supplemental compiler-suite launches are retained, not hidden:
 11/19 with the build-only empty-PATH profile (missing fixture helpers), then
 18/19 with the documented test profile but wrong working directory (relative
@@ -106,6 +129,15 @@ A denied `/usr/bin/uname` diagnostic on native `test` remains in its raw log;
 no executable permission was added to suppress it.
 
 ## Limits
+
+The zero-byte assertions inspect fresh, zero-initialized Wasm memory. They do
+not independently demonstrate the explicit allocator clearing loop; its
+correctness here is supported by static review under the aligned nonzero heap
+cursor invariant. No dirty/reused-memory clearing test is claimed.
+
+Likewise, oversized requests under the small page cap establish explicit
+failure without shrinking the request. They do not establish successful
+allocations above 2 GiB or actual full-4-GiB behavior.
 
 This fixes only the emitted allocator primitive. It does not implement memory
 reclamation, add recoverable OOM handling, or undo earlier allocations in a
