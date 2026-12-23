@@ -25,6 +25,7 @@ const _SHA_IV64 = [
 ]
 
 io flush_out (cfg:ShaCfg)
+  if cfg.mt_worker != 0; return 0; end
   out = cfg.out
   if (bytes_len out) > 0
     io_write 1 out
@@ -33,6 +34,7 @@ io flush_out (cfg:ShaCfg)
   0
 
 io flush_if_full (cfg:ShaCfg)
+  if cfg.mt_worker != 0; return 0; end
   if (bytes_len cfg.out) >= 65536
     flush_out cfg
   end
@@ -53,6 +55,32 @@ io write_i64_stderr (n)
   b = bytes_new 32
   bytes_push_i64 b n
   io_write 2 b
+  0
+
+io write_open_err_cfg (cfg:ShaCfg, p, n)
+  st = path_stat p n
+  if cfg.mt_worker != 0
+    eb = cfg.err_out
+    bytes_push eb "shasum: "
+    bytes_push eb p n
+    if st == -2
+      bytes_push eb ": Is a directory\n"
+    elif st == -1
+      bytes_push eb ": No such file or directory\n"
+    else
+      bytes_push eb ": Permission denied\n"
+    end
+    return 0
+  end
+  io_write 2 "shasum: "
+  io_write 2 p n
+  if st == -2
+    io_write 2 ": Is a directory\n"
+  elif st == -1
+    io_write 2 ": No such file or directory\n"
+  else
+    io_write 2 ": Permission denied\n"
+  end
   0
 
 io write_open_err (p, n)
@@ -381,17 +409,123 @@ io stream_sha_init (st, algo) -> i64
   end
   128
 
-io stream_compress_blocks (algo, st, ptr, nblk)
+const _US_CHUNK_SZ = 262144
+
+const _US_SHA512_K = [
+  0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+  0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+  0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+  0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+  0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+  0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+  0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+  0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+  0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+  0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+  0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+  0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+  0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+  0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+  0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+  0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+  0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+  0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+  0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+  0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+]
+
+# Reused per-worker streaming buffers (zero per-file allocation, flat <2 MiB RSS!).
+struct ShaWork (chunk, st, tail, w_sched, norm_buf, pack_buf, dig)
+
+io sha_work_get (cfg:ShaCfg) -> ShaWork
+  wk:ShaWork = cfg.work
+  if wk == 0
+    wk = alloc ShaWork
+    wk.chunk = buf_alloc _US_CHUNK_SZ
+    wk.st = buf_alloc 64
+    wk.tail = buf_alloc 256
+    wk.w_sched = buf_alloc 128
+    wk.norm_buf = 0
+    wk.pack_buf = 0
+    wk.dig = bytes_new 160
+    cfg.work = wk
+  end
+  return wk
+end
+
+# Zero-spill, zero-alloc SHA-512 single-block inner compressor (a..h + w = 9 regs = x19..x27!).
+# Splitting 0..16 vs 16..80 removes runtime `if r >= 16` branches and raw `ptr_read_i64` removes bounds checks!
+io _us_sha512_block (st, bp, w)
+  comptime for i in 0..16
+    ptr_write_i64 w (i * 8) (bswap (ptr_read_i64 bp (i * 8)))
+  end
+  a = ptr_read_i64 st 0
+  b = ptr_read_i64 st 8
+  c = ptr_read_i64 st 16
+  d = ptr_read_i64 st 24
+  e = ptr_read_i64 st 32
+  f = ptr_read_i64 st 40
+  g = ptr_read_i64 st 48
+  h = ptr_read_i64 st 56
+
+  comptime for r in 0..16
+    S1 = (rotr e 14) ^ (rotr e 18) ^ (rotr e 41)
+    ch = (e & f) ^ ((e ^ (-1)) & g)
+    t1 = h + S1 + ch + _US_SHA512_K[r] + (ptr_read_i64 w (r * 8))
+    S0 = (rotr a 28) ^ (rotr a 34) ^ (rotr a 39)
+    maj = (a & b) ^ (a & c) ^ (b & c)
+    h = g; g = f; f = e; e = d + t1
+    d = c; c = b; b = a; a = t1 + S0 + maj
+  end
+
+  comptime for r in 16..80
+    wi = (r & 15) * 8
+    w15 = ptr_read_i64 w (((r - 15) & 15) * 8)
+    w2 = ptr_read_i64 w (((r - 2) & 15) * 8)
+    s0 = (rotr w15 1) ^ (rotr w15 8) ^ (ushr w15 7)
+    s1 = (rotr w2 19) ^ (rotr w2 61) ^ (ushr w2 6)
+    wv = (ptr_read_i64 w wi) + s0 + (ptr_read_i64 w (((r - 7) & 15) * 8)) + s1
+    ptr_write_i64 w wi wv
+    S1 = (rotr e 14) ^ (rotr e 18) ^ (rotr e 41)
+    ch = (e & f) ^ ((e ^ (-1)) & g)
+    t1 = h + S1 + ch + _US_SHA512_K[r] + wv
+    S0 = (rotr a 28) ^ (rotr a 34) ^ (rotr a 39)
+    maj = (a & b) ^ (a & c) ^ (b & c)
+    h = g; g = f; f = e; e = d + t1
+    d = c; c = b; b = a; a = t1 + S0 + maj
+  end
+
+  ptr_write_i64 st 0 ((ptr_read_i64 st 0) + a)
+  ptr_write_i64 st 8 ((ptr_read_i64 st 8) + b)
+  ptr_write_i64 st 16 ((ptr_read_i64 st 16) + c)
+  ptr_write_i64 st 24 ((ptr_read_i64 st 24) + d)
+  ptr_write_i64 st 32 ((ptr_read_i64 st 32) + e)
+  ptr_write_i64 st 40 ((ptr_read_i64 st 40) + f)
+  ptr_write_i64 st 48 ((ptr_read_i64 st 48) + g)
+  ptr_write_i64 st 56 ((ptr_read_i64 st 56) + h)
+  0
+
+io _us_sha512_compress_fast (st, data_p, num_blocks, w)
+  bp = data_p
+  rem = num_blocks
+  while rem > 0
+    _us_sha512_block st bp w
+    bp += 128
+    rem -= 1
+  end
+  0
+
+io stream_compress_blocks (algo, st, ptr, nblk, w_sched)
   if algo == ShaAlgo.Sha1
     sha1_compress_blocks st ptr nblk
   elif algo == ShaAlgo.Sha224 || algo == ShaAlgo.Sha256
     mem_sha256_blocks st ptr nblk
   else
-    sha512_compress_blocks st ptr nblk
+    _us_sha512_compress_fast st ptr nblk w_sched
   end
   0
 
-io stream_sha_update (algo, st, tail, tlen, blk_sz, ptr, len) -> i64
+io stream_sha_update (algo, st, tail, tlen, blk_sz, ptr, len, w_sched) -> i64
   if len <= 0
     return tlen
   end
@@ -406,13 +540,13 @@ io stream_sha_update (algo, st, tail, tlen, blk_sz, ptr, len) -> i64
     p += take
     rem -= take
     if tl == blk_sz
-      stream_compress_blocks algo st tail 1
+      stream_compress_blocks algo st tail 1 w_sched
       tl = 0
     end
   end
   if rem >= blk_sz
     nblk = if blk_sz == 64 then (rem >> 6) else (rem >> 7) end
-    stream_compress_blocks algo st p nblk
+    stream_compress_blocks algo st p nblk w_sched
     adv = if blk_sz == 64 then (nblk << 6) else (nblk << 7) end
     p += adv
     rem -= adv
@@ -423,7 +557,7 @@ io stream_sha_update (algo, st, tail, tlen, blk_sz, ptr, len) -> i64
   end
   tl
 
-io stream_sha_finish (out, algo, st, tail, tlen, blk_sz, total_bits, rem_bits, last_byte)
+io stream_sha_finish (out, algo, st, tail, tlen, blk_sz, total_bits, rem_bits, last_byte, w_sched)
   mem_set (tail + tlen) 0 (256 - tlen)
   if rem_bits == 0
     ptr_write_u8 tail tlen 0x80
@@ -434,7 +568,7 @@ io stream_sha_finish (out, algo, st, tail, tlen, blk_sz, total_bits, rem_bits, l
   nblk = if tlen <= lim then 1 else 2 end
   len_off = (nblk * blk_sz) - 8
   ptr_write_i64 tail len_off (bswap total_bits)
-  stream_compress_blocks algo st tail nblk
+  stream_compress_blocks algo st tail nblk w_sched
 
   if algo == ShaAlgo.Sha1
     comptime for wi in 0..5
@@ -462,18 +596,16 @@ io stream_sha_finish (out, algo, st, tail, tlen, blk_sz, total_bits, rem_bits, l
   end
   0
 
-# Stream any file descriptor (`fd`) in L1/L2-cached 64 KiB chunks (`std/io`) with O(1) Peak RSS (~1.7 MiB regardless of size!).
-# On success: appends hex digest to `digest_out` (for SHA) or stores `(crc, total_bytes)` in `crc_info[0..1]` (for algo==999), returns 1.
-# On read error: returns 0.
-io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
-  chunk = buf_alloc 65536
-  n0 = io_read_chunk fd chunk 65536
+# Stream any file descriptor (`fd`) via REUSED 256 KiB buffers (`ShaWork`) with O(1) Peak RSS!
+io stream_hash_fd_wk (wk:ShaWork, fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
+  chunk = wk.chunk
+  n0 = io_read_chunk fd chunk _US_CHUNK_SZ
   if n0 < 0
     return 0
   end
-  eof0 = if n0 < 65536 then 1 else 0 end
+  eof0 = if n0 < _US_CHUNK_SZ then 1 else 0 end
 
-  # Small-stream fast path (< 64 KiB): uses HW `mem_sha256` directly with zero streaming overhead!
+  # Small-stream fast path (< 256 KiB): uses HW `mem_sha256` directly with zero streaming overhead!
   if eof0 != 0
     if algo == 999
       crc_info[0] = mem_crc32 chunk n0 0
@@ -484,12 +616,12 @@ io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
     return 1
   end
 
-  # Streaming path (>= 64 KiB): O(1) memory (~1.7 MiB RSS even on multi-GiB streams!).
+  # Streaming path (>= 256 KiB): O(1) memory (~1.7 MiB RSS even on multi-GiB streams!).
   if algo == 999
     crc = mem_crc32 chunk n0 0
     tot = n0
     while 1 == 1
-      g = io_read_chunk fd chunk 65536
+      g = io_read_chunk fd chunk _US_CHUNK_SZ
       if g < 0; return 0; end
       if g == 0; break; end
       crc = mem_crc32 chunk g crc
@@ -500,8 +632,9 @@ io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
     return 1
   end
 
-  st = buf_alloc 64
-  tail = buf_alloc 256
+  st = wk.st
+  tail = wk.tail
+  w_sched = wk.w_sched
   blk_sz = stream_sha_init st algo
   tlen = 0
   total_bits = 0
@@ -512,7 +645,8 @@ io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
   if input_mode == 2
     u_is_text = is_text_data chunk n0
     if u_is_text != 0
-      norm_buf = buf_alloc 65536
+      if wk.norm_buf == 0; wk.norm_buf = buf_alloc _US_CHUNK_SZ; end
+      norm_buf = wk.norm_buf
     end
   end
 
@@ -520,14 +654,15 @@ io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
   b_nbits = 0
   pack_buf = 0
   if input_mode == 3
-    pack_buf = buf_alloc 8192
+    if wk.pack_buf == 0; wk.pack_buf = buf_alloc (_US_CHUNK_SZ >> 3); end
+    pack_buf = wk.pack_buf
   end
 
   cur_n = n0
   while cur_n > 0
     if input_mode == 2 && u_is_text != 0
       if u_prev_cr == 0 && (mem_find_u8 chunk cur_n '\r') < 0
-        tlen = stream_sha_update algo st tail tlen blk_sz chunk cur_n
+        tlen = stream_sha_update algo st tail tlen blk_sz chunk cur_n w_sched
         total_bits += cur_n << 3
       else
         ni = 0
@@ -549,7 +684,7 @@ io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
           end
         end
         if ni > 0
-          tlen = stream_sha_update algo st tail tlen blk_sz norm_buf ni
+          tlen = stream_sha_update algo st tail tlen blk_sz norm_buf ni w_sched
           total_bits += ni << 3
         end
       end
@@ -580,36 +715,49 @@ io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
         end
       end
       if pi > 0
-        tlen = stream_sha_update algo st tail tlen blk_sz pack_buf pi
+        tlen = stream_sha_update algo st tail tlen blk_sz pack_buf pi w_sched
       end
     else
-      tlen = stream_sha_update algo st tail tlen blk_sz chunk cur_n
+      tlen = stream_sha_update algo st tail tlen blk_sz chunk cur_n w_sched
       total_bits += cur_n << 3
     end
 
-    g = io_read_chunk fd chunk 65536
+    g = io_read_chunk fd chunk _US_CHUNK_SZ
     if g < 0; return 0; end
     cur_n = g
   end
 
   if input_mode == 3 && b_nbits > 0
-    stream_sha_finish digest_out algo st tail tlen blk_sz total_bits b_nbits (b_acc << (8 - b_nbits))
+    stream_sha_finish digest_out algo st tail tlen blk_sz total_bits b_nbits (b_acc << (8 - b_nbits)) w_sched
   else
-    stream_sha_finish digest_out algo st tail tlen blk_sz total_bits 0 0
+    stream_sha_finish digest_out algo st tail tlen blk_sz total_bits 0 0 w_sched
   end
   1
 
-# Hash stdin (`-`) via O(1)-RSS streaming 64 KiB chunks (`std/io`).
+io stream_hash_fd (fd, digest_out, algo, input_mode, crc_info:i64[]) -> i64
+  wk:ShaWork = alloc ShaWork
+  wk.chunk = buf_alloc _US_CHUNK_SZ
+  wk.st = buf_alloc 64
+  wk.tail = buf_alloc 256
+  wk.w_sched = buf_alloc 128
+  wk.norm_buf = 0
+  wk.pack_buf = 0
+  wk.dig = 0
+  stream_hash_fd_wk wk fd digest_out algo input_mode crc_info
+
+# Hash stdin (`-`) via O(1)-RSS reused 256 KiB streaming (`std/io`).
 io hash_stdin (cfg:ShaCfg)
   out = cfg.out
-  dig = bytes_new 128
+  wk:ShaWork = sha_work_get cfg
+  dig:bytes = wk.dig
+  bytes_clear dig
   crc_info = array i64 2
   crc_info[0] = 0
   crc_info[1] = 0
-  if (stream_hash_fd 0 dig cfg.algo cfg.input_mode crc_info) == 0
+  if (stream_hash_fd_wk wk 0 dig cfg.algo cfg.input_mode crc_info) == 0
     io_write 2 "shasum: -: Read error\n"
     cfg.had_err = 1
-    RECORD_ERR
+    if cfg.mt_worker == 0; RECORD_ERR; end
     return 0
   end
   if cfg.algo == 999
@@ -639,27 +787,29 @@ io hash_stdin (cfg:ShaCfg)
   flush_if_full cfg
   0
 
-# Hash one regular file path via `fd_open` + 64 KiB O(1)-RSS streaming (`stream_hash_fd`) + `io_close`!
+# Hash one regular file path via `fd_open` + REUSED 256 KiB O(1)-RSS streaming (`stream_hash_fd_wk`) + `io_close`!
 io hash_file (cfg:ShaCfg, p, n)
   fd = fd_open p n 0
   if fd < 0
     flush_out cfg
-    write_open_err p n
+    write_open_err_cfg cfg p n
     cfg.had_err = 1
-    RECORD_ERR
+    if cfg.mt_worker == 0; RECORD_ERR; end
     return 0
   end
-  dig = bytes_new 128
+  wk:ShaWork = sha_work_get cfg
+  dig:bytes = wk.dig
+  bytes_clear dig
   crc_info = array i64 2
   crc_info[0] = 0
   crc_info[1] = 0
-  ok = stream_hash_fd fd dig cfg.algo cfg.input_mode crc_info
+  ok = stream_hash_fd_wk wk fd dig cfg.algo cfg.input_mode crc_info
   io_close fd
   if ok == 0
     flush_out cfg
-    write_open_err p n
+    write_open_err_cfg cfg p n
     cfg.had_err = 1
-    RECORD_ERR
+    if cfg.mt_worker == 0; RECORD_ERR; end
     return 0
   end
   out = cfg.out
@@ -760,6 +910,165 @@ io collect_dir (cfg:ShaCfg, files_map, p, n)
   end
   0
 
+# RFD0018 OS-thread parallel multi-file hashing with exact deterministic output ordering.
+struct ShaMtJob (base_cfg, ptrs, lens, nfiles, next_idx, res_wid, res_off, res_len, err_off, err_len, w_outs, w_errs, w_had_err, w_done, w_release)
+struct ShaWorkerArg (job, wid)
+
+io _sha_mt_worker (arg_ptr) -> i64
+  wa:ShaWorkerArg = arg_ptr
+  job:ShaMtJob = wa.job
+  wid = wa.wid
+  src:ShaCfg = job.base_cfg
+  wcfg:ShaCfg = alloc ShaCfg
+  wcfg.mode = src.mode
+  wcfg.algo = src.algo
+  wcfg.input_mode = src.input_mode
+  wcfg.tag = src.tag
+  wcfg.zero = src.zero
+  wcfg.crc_hex = src.crc_hex
+  wcfg.recursive = 0
+  wcfg.quiet = src.quiet
+  wcfg.status = src.status
+  wcfg.warn = src.warn
+  wcfg.strict = src.strict
+  wcfg.ignore_missing = src.ignore_missing
+  wcfg.had_err = 0
+  wcfg.had_mismatch = 0
+  wcfg.out = bytes_new 4096
+  wcfg.err_out = bytes_new 256
+  wcfg.work = 0
+  wcfg.mt_worker = 1
+
+  ptrs = job.ptrs
+  lens = job.lens
+  nf = job.nfiles
+  next_p = job.next_idx
+  res_wid = job.res_wid
+  res_off = job.res_off
+  res_len = job.res_len
+  err_off = job.err_off
+  err_len = job.err_len
+  wout:bytes = wcfg.out
+  werr:bytes = wcfg.err_out
+
+  while 1
+    idx = atomic_fetch_add_i64 next_p 0 1
+    if idx >= nf; break; end
+    fp = ptr_read_i64 ptrs (idx << 3)
+    fl = ptr_read_i64 lens (idx << 3)
+    o0 = bytes_len wout
+    e0 = bytes_len werr
+    hash_file wcfg fp fl
+    o1 = bytes_len wout
+    e1 = bytes_len werr
+    ptr_write_i64 res_wid (idx << 3) wid
+    ptr_write_i64 res_off (idx << 3) o0
+    ptr_write_i64 res_len (idx << 3) (o1 - o0)
+    ptr_write_i64 err_off (idx << 3) e0
+    ptr_write_i64 err_len (idx << 3) (e1 - e0)
+  end
+
+  ptr_write_i64 job.w_outs (wid << 3) (bytes_ptr wout)
+  ptr_write_i64 job.w_errs (wid << 3) (bytes_ptr werr)
+  ptr_write_i64 job.w_had_err (wid << 3) wcfg.had_err
+  atomic_store_i64 job.w_done (wid << 3) 1
+  while (atomic_load_i64 job.w_release (wid << 3)) == 0
+    0
+  end
+  return 0
+end
+
+# Hash a flat list of `nf` regular file paths `(ptrs_buf[i], lens_buf[i])` in parallel, emitting
+# stdout & stderr in EXACT deterministic order `0..nf`.
+io hash_files_parallel (cfg:ShaCfg, ptrs_buf, lens_buf, nf) -> i64
+  ncpu = cpu_count
+  if nf < 2 || ncpu <= 1
+    for i 0 nf
+      hash_file cfg (ptr_read_i64 ptrs_buf (i << 3)) (ptr_read_i64 lens_buf (i << 3))
+    end
+    return 0
+  end
+  nw = if ncpu > 8 then 8 else ncpu end
+  if nw > nf; nw = nf; end
+  job:ShaMtJob = alloc ShaMtJob
+  job.base_cfg = cfg
+  job.ptrs = ptrs_buf
+  job.lens = lens_buf
+  job.nfiles = nf
+  job.next_idx = buf_alloc 8
+  atomic_store_i64 job.next_idx 0 0
+  job.res_wid = buf_alloc (nf * 8)
+  job.res_off = buf_alloc (nf * 8)
+  job.res_len = buf_alloc (nf * 8)
+  job.err_off = buf_alloc (nf * 8)
+  job.err_len = buf_alloc (nf * 8)
+  job.w_outs = buf_alloc (nw * 8)
+  job.w_errs = buf_alloc (nw * 8)
+  job.w_had_err = buf_alloc (nw * 8)
+  job.w_done = buf_alloc (nw * 8)
+  job.w_release = buf_alloc (nw * 8)
+  for w 0 nw
+    atomic_store_i64 job.w_done (w << 3) 0
+    atomic_store_i64 job.w_release (w << 3) 0
+  end
+
+  tids = array i64 8
+  spawned = 0
+  for w 0 nw
+    wa:ShaWorkerArg = alloc ShaWorkerArg
+    wa.job = job
+    wa.wid = w
+    tid = thread_spawn _sha_mt_worker wa
+    if tid != 0
+      tids[spawned] = tid
+      spawned += 1
+    else
+      break
+    end
+  end
+  if spawned == 0
+    for i 0 nf
+      hash_file cfg (ptr_read_i64 ptrs_buf (i << 3)) (ptr_read_i64 lens_buf (i << 3))
+    end
+    return 0
+  end
+
+  for w 0 spawned
+    while (atomic_load_i64 job.w_done (w << 3)) == 0
+      0
+    end
+  end
+
+  out = cfg.out
+  for i 0 nf
+    wid = ptr_read_i64 job.res_wid (i << 3)
+    el = ptr_read_i64 job.err_len (i << 3)
+    if el > 0
+      flush_out cfg
+      eo = ptr_read_i64 job.err_off (i << 3)
+      ep = ptr_read_i64 job.w_errs (wid << 3)
+      io_write 2 (ep + eo) el
+    end
+    ol = ptr_read_i64 job.res_len (i << 3)
+    if ol > 0
+      oo = ptr_read_i64 job.res_off (i << 3)
+      wp = ptr_read_i64 job.w_outs (wid << 3)
+      bytes_push out (wp + oo) ol
+      flush_if_full cfg
+    end
+  end
+  for w 0 spawned
+    if (ptr_read_i64 job.w_had_err (w << 3)) != 0
+      cfg.had_err = 1
+      RECORD_ERR
+    end
+    atomic_store_i64 job.w_release (w << 3) 1
+  end
+  for w 0 spawned
+    thread_join tids[w]
+  end
+  0
+
 io hash_recursive_root (cfg:ShaCfg, p, n)
   st = path_stat p n
   if st == -1
@@ -779,10 +1088,18 @@ io hash_recursive_root (cfg:ShaCfg, p, n)
   collect_dir cfg files_map p n
   map_sort files_map 0
   cnt = map_len files_map
-  for i 0 cnt
-    kp = map_key_ptr files_map i
-    kl = map_key_len files_map i
-    hash_file cfg kp kl
+  if cnt >= 2
+    pb = buf_alloc (cnt * 8)
+    lb = buf_alloc (cnt * 8)
+    for i 0 cnt
+      ptr_write_i64 pb (i << 3) (map_key_ptr files_map i)
+      ptr_write_i64 lb (i << 3) (map_key_len files_map i)
+    end
+    hash_files_parallel cfg pb lb cnt
+  else
+    for i 0 cnt
+      hash_file cfg (map_key_ptr files_map i) (map_key_len files_map i)
+    end
   end
   0
 
@@ -1137,6 +1454,9 @@ io main ()
   cfg.had_err = 0
   cfg.had_mismatch = 0
   cfg.out = bytes_new 4096
+  cfg.work = 0
+  cfg.mt_worker = 0
+  cfg.err_out = 0
 
   opt_binary = 0
   opt_text = 0
@@ -1438,6 +1758,32 @@ io main ()
   else
     if nf == 0
       hash_stdin cfg
+    elif cfg.recursive == 0 && nf >= 2
+      has_dash = 0
+      for j 0 nf
+        if (str_eq file_ptrs[j] file_lens[j] "-") != 0
+          has_dash = 1; break
+        end
+      end
+      if has_dash == 0
+        pb = buf_alloc (nf * 8)
+        lb = buf_alloc (nf * 8)
+        for j 0 nf
+          ptr_write_i64 pb (j << 3) file_ptrs[j]
+          ptr_write_i64 lb (j << 3) file_lens[j]
+        end
+        hash_files_parallel cfg pb lb nf
+      else
+        for j 0 nf
+          fp = file_ptrs[j]
+          fl = file_lens[j]
+          if (str_eq fp fl "-") != 0
+            hash_stdin cfg
+          else
+            hash_file cfg fp fl
+          end
+        end
+      end
     else
       for j 0 nf
         fp = file_ptrs[j]

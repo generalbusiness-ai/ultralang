@@ -286,6 +286,53 @@ io process_stdin (cfg:GzipCfg)
     return 0
   end
 
+  if cfg.format == 2 && (m == 2 || m == 3 || m == 4)
+    probe = buf_alloc 4096
+    pn = io_read_chunk 0 probe 4096
+    if pn < 0
+      err_msg cfg "(stdin)" 7 "read error" 10
+      return 0
+    end
+    if pn == 0
+      err_msg cfg "(stdin)" 7 "unexpected end of file" 22
+      return 0
+    end
+    hdr = alloc GzHdr
+    herr = gz_parse_header probe pn 0 hdr
+    if m == 2 && herr == 1 && cfg.force != 0
+      io_write_all 1 probe pn
+      while 1
+        g = io_read_chunk 0 probe 4096
+        if g <= 0; break; end
+        io_write_all 1 probe g
+      end
+      return 0
+    end
+    if herr != 0
+      emit_gz_hdr_err cfg "(stdin)" 7 herr
+      return 0
+    end
+    out_fd = if m == 2 then 1 else -1 end
+    stats = array i64 3
+    stats[0] = 0; stats[1] = 0; stats[2] = 0
+    rc = gz_decompress_fd_stream 0 out_fd probe pn stats
+    if rc == 0 || rc == -2
+      err_msg cfg "(stdin)" 7 "invalid or corrupt compressed data" 34
+      return 0
+    end
+    if m == 2
+      emit_verbose_ratio cfg 0 0 0 0 stats[0] stats[1]
+    elif m == 3
+      emit_verbose_ok cfg "(stdin)" 7
+    else
+      emit_list_row cfg stats[0] stats[1] stats[2] hdr.mtime "(stdin)" 7
+      cfg.list_cnt += 1
+      cfg.list_comp += stats[0]
+      cfg.list_uncomp += stats[1]
+    end
+    return 0
+  end
+
   fb = io_read_all 0
   if fb == 0
     err_msg cfg "(stdin)" 7 "read error" 10
@@ -417,22 +464,187 @@ io process_regular_file (cfg:GzipCfg, p, n)
     write_file = 1
   end
 
-  if m == 1 && cfg.format == 2 && write_file == 0
+  if m == 1 && cfg.format == 2
     in_fd = fd_open p n 0
     if in_fd < 0
       err_msg cfg p n "cannot read file" 16
       return 0
     end
+    out_fd = 1
+    if write_file != 0
+      if (file_write (bytes_ptr out_path) (bytes_len out_path) "" 0) != 0
+        io_close in_fd
+        err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+        return 0
+      end
+      out_fd = fd_open (bytes_ptr out_path) (bytes_len out_path) 1
+      if out_fd < 0
+        io_close in_fd
+        path_remove out_path
+        err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+        return 0
+      end
+    end
     in_tot = array i64 1
     in_tot[0] = 0
-    comp = gz_compress_fd_stream in_fd 1 cfg.level cfg.no_name p n in_tot
+    comp = gz_compress_fd_stream in_fd out_fd cfg.level cfg.no_name p n in_tot
     io_close in_fd
+    if write_file != 0
+      io_close out_fd
+    end
     if comp < 0
+      if write_file != 0
+        path_remove out_path
+      end
       err_msg cfg p n "compression failed" 18
       return 0
     end
-    emit_verbose_ratio cfg p n 0 0 comp in_tot[0]
+    if write_file != 0
+      if cfg.keep == 0
+        path_remove p n
+      end
+      emit_verbose_ratio cfg p n (bytes_ptr out_path) (bytes_len out_path) comp in_tot[0]
+    else
+      emit_verbose_ratio cfg p n 0 0 comp in_tot[0]
+    end
     return 0
+  end
+
+  # O(1)-RSS streaming GZIP decompression / test / list fast path (format == 2)!
+  if cfg.format == 2 && (m == 2 || m == 3 || m == 4)
+    in_fd = fd_open p n 0
+    if in_fd < 0
+      err_msg cfg p n "cannot read file" 16
+      return 0
+    end
+    probe = buf_alloc 4096
+    pn = io_read_chunk in_fd probe 4096
+    if pn < 0
+      io_close in_fd
+      err_msg cfg p n "cannot read file" 16
+      return 0
+    end
+    if pn == 0
+      io_close in_fd
+      err_msg cfg p n "unexpected end of file" 22
+      return 0
+    end
+    hdr = alloc GzHdr
+    herr = gz_parse_header probe pn 0 hdr
+    if m == 2 && herr == 1 && cfg.to_stdout != 0 && cfg.force != 0
+      # `gzip -dc -f` passthrough on non-gzip input
+      io_write_all 1 probe pn
+      while 1
+        g = io_read_chunk in_fd probe 4096
+        if g <= 0; break; end
+        io_write_all 1 probe g
+      end
+      io_close in_fd
+      return 0
+    end
+    if herr != 0
+      # Re-check with full file if header > 4096 bytes (rare huge FEXTRA/FCOMMENT)
+      if herr != 4 || pn < 4096
+        io_close in_fd
+        emit_gz_hdr_err cfg p n herr
+        return 0
+      end
+    end
+    if herr == 0
+      # Resolve -N restored output path & overwrite protection BEFORE streaming!
+      if m == 2 && write_file != 0 && cfg.restore_name != 0
+        restored = 0
+        if hdr.fname_len > 0
+          restored = build_restored_name out_path p n (probe + hdr.fname_off) hdr.fname_len
+        end
+        if restored == 0
+          has_suf = build_decomp_out_path cfg out_path p n
+          if has_suf == 0
+            io_close in_fd
+            err_msg cfg p n "unknown suffix -- ignored" 25
+            return 0
+          end
+        end
+        ost = path_stat out_path
+        if ost == -2
+          io_close in_fd
+          err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "Is a directory" 14
+          return 0
+        end
+        if ost != -1 && cfg.force == 0
+          io_close in_fd
+          err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "already exists; not overwritten" 31
+          return 0
+        end
+      end
+
+      out_fd = -1
+      if m == 2
+        if write_file == 0
+          out_fd = 1
+        else
+          if (file_write (bytes_ptr out_path) (bytes_len out_path) "" 0) != 0
+            io_close in_fd
+            err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+            return 0
+          end
+          out_fd = fd_open (bytes_ptr out_path) (bytes_len out_path) 1
+          if out_fd < 0
+            io_close in_fd
+            path_remove out_path
+            err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+            return 0
+          end
+        end
+      end
+
+      stats = array i64 3
+      stats[0] = 0; stats[1] = 0; stats[2] = 0
+      rc = gz_decompress_fd_stream in_fd out_fd probe pn stats
+      io_close in_fd
+      if m == 2 && write_file != 0
+        io_close out_fd
+      end
+      if rc == -2
+        if m == 2 && write_file != 0; path_remove out_path; end
+        err_msg cfg (bytes_ptr out_path) (bytes_len out_path) "write failed" 12
+        return 0
+      end
+      if rc == 0
+        if m == 2 && write_file != 0; path_remove out_path; end
+        err_msg cfg p n "invalid or corrupt compressed data" 34
+        return 0
+      end
+      if m == 2
+        if write_file != 0
+          if cfg.keep == 0; path_remove p n; end
+          emit_verbose_ratio cfg p n (bytes_ptr out_path) (bytes_len out_path) stats[0] stats[1]
+        else
+          emit_verbose_ratio cfg p n 0 0 stats[0] stats[1]
+        end
+      elif m == 3
+        emit_verbose_ok cfg p n
+      else
+        disp = bytes_new (n + 64)
+        got_disp = 0
+        if cfg.restore_name != 0 && hdr.fname_len > 0
+          got_disp = build_restored_name disp p n (probe + hdr.fname_off) hdr.fname_len
+        end
+        if got_disp == 0
+          got_disp = build_decomp_out_path cfg disp p n
+        end
+        if got_disp == 0
+          bytes_clear disp
+          bytes_push disp p n
+        end
+        emit_list_row cfg stats[0] stats[1] stats[2] hdr.mtime (bytes_ptr disp) (bytes_len disp)
+        cfg.list_cnt += 1
+        cfg.list_comp += stats[0]
+        cfg.list_uncomp += stats[1]
+      end
+      return 0
+    end
+    io_close in_fd
   end
 
   fb = file_read p n

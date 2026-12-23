@@ -1,4 +1,5 @@
 use std/glob
+use std/io
 
 # Drop-in macOS `/usr/bin/tar` (bsdtar) CLI (`examples/ultratar`) — 100% portable `ext:0`, AOT, macOS+Linux!
 # Full POSIX USTAR + PAX ('x'/'g') + GNU LongName/LongLink ('L'/'K') + RFC 1952 GZIP (-z & auto-detect)
@@ -122,16 +123,34 @@ io ut_is_zero_block (hdr) -> i64
   end
   if acc == 0 then 1 else 0 end
 
-# Compute POSIX unsigned 512-byte header checksum with chksum field [148..156) as 8 spaces (256).
+# Fast 8-byte SWAR POSIX unsigned 512-byte header checksum with chksum field [148..156) as 8 spaces (256).
 io ut_hdr_checksum (hdr) -> i64
+  m = 0x00FF00FF00FF00FF
+  acc = 0
+  off = 0
+  while off < 144
+    w = ptr_read_i64 hdr off
+    acc += (w & m) + ((ushr w 8) & m)
+    off += 8
+  end
+  # Bytes 144..147 (4 bytes before chksum) + 156..159 (4 bytes after chksum)
   s = 256
-  for i 0 148
+  for i 144 148
     s += ptr_read_u8 hdr i
   end
-  for j 156 512
-    s += ptr_read_u8 hdr j
+  for i 156 160
+    s += ptr_read_u8 hdr i
   end
-  s
+  off = 160
+  while off < 512
+    w = ptr_read_i64 hdr off
+    acc += (w & m) + ((ushr w 8) & m)
+    off += 8
+  end
+  # Horizontal sum of 4 16-bit lanes in `acc`
+  acc = (acc & 0x0000FFFF0000FFFF) + ((ushr acc 16) & 0x0000FFFF0000FFFF)
+  acc = (acc & 0xFFFFFFFF) + (ushr acc 32)
+  s + acc
 
 # Trim trailing slashes from p[0..n] (preserving length 1 if path is "/").
 io ut_trim_slash (p, n) -> i64
@@ -280,9 +299,9 @@ io ut_file_mtime (fs_p, fs_l) -> i64
   end
   ut_parse_uint op ol
 
-# Detect macOS bsdtar AppleDouble extended-attribute sidecar entries (`._<name>` with AppleDouble magic).
-io ut_is_appledouble (typeflag, name_p, name_l, data_p, data_l) -> i64
-  if typeflag != '0' || data_l < 26 || name_l < 2
+# Check only if basename starts with "._" (fast pre-check before touching payload in streaming mode).
+io ut_is_appledouble_name (typeflag, name_p, name_l, sz) -> i64
+  if typeflag != '0' || sz < 26 || name_l < 2
     return 0
   end
   bs = name_l - 1
@@ -294,6 +313,10 @@ io ut_is_appledouble (typeflag, name_p, name_l, data_p, data_l) -> i64
   if blen < 2 || (ptr_read_u8 name_p bs) != '.' || (ptr_read_u8 name_p (bs + 1)) != '_'
     return 0
   end
+  1
+
+# Check AppleDouble magic bytes in first 16 bytes of payload.
+io ut_is_appledouble_magic (data_p) -> i64
   if (ptr_read_u8 data_p 0) != 0 || (ptr_read_u8 data_p 1) != 5 || (ptr_read_u8 data_p 2) != 22 || (ptr_read_u8 data_p 3) != 7
     return 0
   end
@@ -301,6 +324,13 @@ io ut_is_appledouble (typeflag, name_p, name_l, data_p, data_l) -> i64
     return 0
   end
   mem_eq (data_p + 8) "Mac OS X" 8
+
+# Detect macOS bsdtar AppleDouble extended-attribute sidecar entries (`._<name>` with AppleDouble magic).
+io ut_is_appledouble (typeflag, name_p, name_l, data_p, data_l) -> i64
+  if (ut_is_appledouble_name typeflag name_p name_l data_l) == 0
+    return 0
+  end
+  ut_is_appledouble_magic data_p
 
 # Check if path (name_p, name_l) matches any `--exclude` glob pattern.
 # Matches full path, basename, any component, any suffix after '/', or any prefix before '/'.
@@ -436,6 +466,10 @@ io ut_join_fs_path (dst, dir_p, dir_l, rel_p, rel_l)
   end
   0
 
+io _ut_open_trunc (p, l) -> i64
+  if (file_write p l "" 0) != 0; return -1; end
+  fd_open p l 1
+
 # Flush buffered archive bytes in `-c`/`-r`/`-u` mode (handles both plain and `-z` gzip).
 io ut_flush_archive (cfg:TarCfg, force)
   out = cfg.out
@@ -464,32 +498,41 @@ io ut_flush_archive (cfg:TarCfg, force)
   if olen == 0 && force == 0
     return 0
   end
-  thresh = if cfg.is_stdio != 0 then 262144 else 16777216 end
+  thresh = 262144
   if force == 0 && olen < thresh
     return 0
   end
   if cfg.is_stdio != 0
     if olen > 0
-      w = io_write 1 (bytes_ptr out) olen
-      if w < 0
+      if (io_write_all 1 (bytes_ptr out) olen) != 0
         ut_err "write error on stdout" 21
         ut_record_err cfg
       end
       bytes_clear out
     end
   else
-    rc = 0
-    if cfg.wrote_any == 0
-      rc = file_write cfg.arc_p cfg.arc_l (bytes_ptr out) olen
+    if cfg.out_fd < 0
+      ofd = _ut_open_trunc cfg.arc_p cfg.arc_l
+      if ofd < 0
+        ut_err_path cfg.arc_p cfg.arc_l "cannot write archive" 20
+        ut_record_err cfg
+        bytes_clear out
+        return 0
+      end
+      cfg.out_fd = ofd
       cfg.wrote_any = 1
-    elif olen > 0
-      rc = file_append cfg.arc_p cfg.arc_l (bytes_ptr out) olen
     end
-    if rc != 0
-      ut_err_path cfg.arc_p cfg.arc_l "cannot write archive" 20
-      ut_record_err cfg
+    if olen > 0
+      if (io_write_all cfg.out_fd (bytes_ptr out) olen) != 0
+        ut_err_path cfg.arc_p cfg.arc_l "cannot write archive" 20
+        ut_record_err cfg
+      end
+      bytes_clear out
     end
-    bytes_clear out
+    if force != 0 && cfg.out_fd >= 0
+      io_close cfg.out_fd
+      cfg.out_fd = -1
+    end
   end
   0
 
@@ -659,7 +702,7 @@ io ut_check_update_mtime (cfg:TarCfg, fs_p, fs_l, arc_p, arc_l) -> i64
   end
   fm
 
-# Archive one regular file. Helper frame ensures `file_read` buffer/mmap is reclaimed immediately.
+# Archive one regular file via O(1)-RSS streaming `fd_open` + reused 256 KiB `cfg.io_buf`!
 io ut_add_file (cfg:TarCfg, fs_p, fs_l, arc_p, arc_l)
   if (ut_is_excluded cfg arc_p arc_l) != 0
     return 0
@@ -668,17 +711,48 @@ io ut_add_file (cfg:TarCfg, fs_p, fs_l, arc_p, arc_l)
   if mt < 0
     return 0
   end
-  fb = file_read fs_p fs_l
-  if fb == 0
+  flen = path_stat fs_p fs_l
+  if flen < 0
     ut_err_path fs_p fs_l "cannot read file" 16
     ut_record_err cfg
     return 0
   end
-  flen = bytes_len fb
+  fd = fd_open fs_p fs_l 0
+  if fd < 0
+    ut_err_path fs_p fs_l "cannot read file" 16
+    ut_record_err cfg
+    return 0
+  end
   ut_emit_ustar_hdr cfg arc_p arc_l '0' 420 flen mt 0 0
   out = cfg.out
+  io_buf = cfg.io_buf
+  rem_to_read = flen
+  while rem_to_read > 0
+    want = if rem_to_read > 262144 then 262144 else rem_to_read end
+    g = io_read_chunk fd io_buf want
+    if g <= 0
+      # File shrank concurrently: zero-pad remaining declared bytes to keep tar stream aligned
+      while rem_to_read > 0
+        z = if rem_to_read > 1024 then 1024 else rem_to_read end
+        bytes_push out cfg.zeros z
+        rem_to_read -= z
+        if cfg.gzip == 0 && (bytes_len out) >= 262144
+          ut_flush_archive cfg 0
+        end
+      end
+      break
+    end
+    if cfg.gzip == 0 && (bytes_len out) + g > 262144 && (bytes_len out) > 0
+      ut_flush_archive cfg 0
+    end
+    bytes_push out io_buf g
+    rem_to_read -= g
+    if cfg.gzip == 0 && (bytes_len out) >= 262144
+      ut_flush_archive cfg 0
+    end
+  end
+  io_close fd
   if flen > 0
-    bytes_push out (bytes_ptr fb) flen
     rem = flen & 511
     if rem != 0
       bytes_push out cfg.zeros (512 - rem)
@@ -1174,6 +1248,552 @@ io ut_has_symlink_parent (sym_map, dp, dl) -> i64
   end
   0
 
+# O(1)-RSS streaming tar reader (`256 KiB` single reused buffer, `< 2.5 MiB` Peak RSS!).
+struct TarStream (fd, buf, pos, end, eof)
+
+io _ut_s_refill (ts:TarStream) -> i64
+  if ts.eof != 0; return 0; end
+  avail = ts.end - ts.pos
+  if avail > 0 && ts.pos > 0
+    mem_copy ts.buf (ts.buf + ts.pos) avail
+  end
+  ts.pos = 0
+  ts.end = avail
+  while ts.end < 262144
+    g = io_read_chunk ts.fd (ts.buf + ts.end) (262144 - ts.end)
+    if g < 0; ts.eof = 1; return -1; end
+    if g == 0; ts.eof = 1; break; end
+    ts.end += g
+    break
+  end
+  ts.end
+
+# Read exactly `n` bytes from `ts` into `dst`. Returns 1 on success, 0 on premature EOF.
+io _ut_s_read_exact (ts:TarStream, dst, n) -> i64
+  got = 0
+  while got < n
+    avail = ts.end - ts.pos
+    if avail == 0
+      r = _ut_s_refill ts
+      if r <= 0; return 0; end
+      avail = ts.end - ts.pos
+    end
+    tk = n - got
+    if avail < tk; tk = avail; end
+    mem_copy (dst + got) (ts.buf + ts.pos) tk
+    ts.pos += tk
+    got += tk
+  end
+  1
+
+# Read header (up to 512 bytes): returns 1 if 512 bytes read, 0 on clean EOF at boundary, -1 on truncated header.
+io _ut_s_read_hdr (ts:TarStream, hdr) -> i64
+  avail = ts.end - ts.pos
+  if avail >= 512
+    mem_copy hdr (ts.buf + ts.pos) 512
+    ts.pos += 512
+    return 1
+  end
+  got = 0
+  while got < 512
+    avail = ts.end - ts.pos
+    if avail == 0
+      r = _ut_s_refill ts
+      if r < 0; return -1; end
+      if ts.end - ts.pos == 0
+        return if got == 0 then 0 else -1 end
+      end
+      avail = ts.end - ts.pos
+    end
+    tk = 512 - got
+    if avail < tk; tk = avail; end
+    mem_copy (hdr + got) (ts.buf + ts.pos) tk
+    ts.pos += tk
+    got += tk
+  end
+  1
+
+# Skip exactly `n` bytes in `ts`. Returns 1 on success, 0 on premature EOF.
+io _ut_s_skip (ts:TarStream, n) -> i64
+  rem = n
+  while rem > 0
+    avail = ts.end - ts.pos
+    if avail == 0
+      r = _ut_s_refill ts
+      if r <= 0; return 0; end
+      avail = ts.end - ts.pos
+    end
+    tk = if avail < rem then avail else rem end
+    ts.pos += tk
+    rem -= tk
+  end
+  1
+
+# Copy `sz` bytes from `ts` to `ofd` (with optional already-read prefix `pre_p[0..pre_n]`), then skip `pad` bytes.
+# Returns: 1=ok, 0=truncated input, -2=write error.
+io _ut_s_copy_to_fd (ts:TarStream, ofd, pre_p, pre_n, sz, pad) -> i64
+  werr = 0
+  if pre_n > 0
+    if (io_write_all ofd pre_p pre_n) != 0; werr = 1; end
+  end
+  rem = sz - pre_n
+  while rem > 0
+    avail = ts.end - ts.pos
+    if avail == 0
+      r = _ut_s_refill ts
+      if r <= 0; return 0; end
+      avail = ts.end - ts.pos
+    end
+    tk = if avail < rem then avail else rem end
+    if werr == 0
+      if (io_write_all ofd (ts.buf + ts.pos) tk) != 0; werr = 1; end
+    end
+    ts.pos += tk
+    rem -= tk
+  end
+  if pad > 0
+    if (_ut_s_skip ts pad) == 0; return 0; end
+  end
+  if werr != 0 then -2 else 1 end
+
+# Streaming plain-tar reader for `-t` (list) and `-x` (extract): O(1) ~2.2 MiB Peak RSS!
+io ut_run_read_stream (cfg:TarCfg, ts:TarStream)
+  out = cfg.out
+  hdr = cfg.hdr
+  full_name = bytes_new 512
+  x_path = bytes_new 512
+  x_link = bytes_new 512
+  g_path = bytes_new 512
+  g_link = bytes_new 512
+  ext_buf = bytes_new 1024
+  ad_hdr = buf_alloc 16
+  x_flags = array i64 6
+  g_flags = array i64 6
+  for k 0 6
+    x_flags[k] = 0
+    g_flags[k] = 0
+  end
+  strip_out = array i64 1
+  dst_path = bytes_new 512
+  link_dst = bytes_new 512
+  last_dir = bytes_new 512
+  sym_map = map_new 16
+
+  fatal_err = 0
+  while 1
+    hrc = _ut_s_read_hdr ts hdr
+    if hrc == 0; break; end
+    if hrc < 0
+      ut_err "truncated tar header" 20
+      ut_record_err cfg
+      fatal_err = 1
+      break
+    end
+
+    if (ut_is_zero_block hdr) != 0
+      break
+    end
+
+    want_sum = ut_parse_octal (hdr + 148) 8 1
+    got_sum = ut_hdr_checksum hdr
+    if want_sum < 0 || want_sum != got_sum
+      ut_err "invalid tar header checksum" 27
+      ut_record_err cfg
+      fatal_err = 1
+      break
+    end
+
+    typeflag = ptr_read_u8 hdr 156
+    if typeflag == 0; typeflag = '0'; end
+
+    mode = ut_parse_octal (hdr + 100) 8 0
+    if mode < 0; mode = 420; end
+
+    sz = ut_parse_octal (hdr + 124) 12 0
+    if sz < 0
+      ut_err "invalid tar member size" 23
+      ut_record_err cfg
+      fatal_err = 1
+      break
+    end
+
+    mtime = ut_parse_octal (hdr + 136) 12 0
+    if mtime < 0; mtime = 0; end
+
+    # Extended header blocks: PAX 'x'/'g', GNU LongName 'L', GNU LongLink 'K'
+    if typeflag == 'x' || typeflag == 'g' || typeflag == 'L' || typeflag == 'K'
+      pad = (512 - (sz & 511)) & 511
+      ebuf = if sz <= 1024 then (bytes_ptr ext_buf) else (buf_alloc sz) end
+      if sz > 0 && (_ut_s_read_exact ts ebuf sz) == 0
+        ut_err "truncated extended header payload" 33
+        ut_record_err cfg
+        fatal_err = 1
+        break
+      end
+      if pad > 0 && (_ut_s_skip ts pad) == 0
+        ut_err "truncated extended header payload" 33
+        ut_record_err cfg
+        fatal_err = 1
+        break
+      end
+      match typeflag
+        'x' => ut_parse_pax ebuf sz x_path x_link x_flags
+        'g' => ut_parse_pax ebuf sz g_path g_link g_flags
+        'L' =>
+          ll = ut_cstr_len ebuf sz
+          bytes_clear x_path
+          bytes_push x_path ebuf ll
+          x_flags[0] = 1
+        'K' =>
+          ll = ut_cstr_len ebuf sz
+          bytes_clear x_link
+          bytes_push x_link ebuf ll
+          x_flags[1] = 1
+      end
+      continue
+    end
+
+    if x_flags[2] != 0
+      sz = x_flags[3]
+    elif g_flags[2] != 0
+      sz = g_flags[3]
+    end
+    if x_flags[4] != 0
+      mtime = x_flags[5]
+    elif g_flags[4] != 0
+      mtime = g_flags[5]
+    end
+    if sz < 0
+      ut_err "truncated tar member payload" 28
+      ut_record_err cfg
+      fatal_err = 1
+      break
+    end
+    pad = (512 - (sz & 511)) & 511
+    padded = sz + pad
+
+    # Resolve full member path
+    bytes_clear full_name
+    is_ustar = (mem_eq (hdr + 257) "ustar" 5) != 0 && ((ptr_read_u8 hdr 262) == 0 || (ptr_read_u8 hdr 262) == ' ')
+    if x_flags[0] != 0
+      bytes_push full_name (bytes_ptr x_path) (bytes_len x_path)
+    elif g_flags[0] != 0
+      bytes_push full_name (bytes_ptr g_path) (bytes_len g_path)
+    else
+      nl = ut_cstr_len hdr 100
+      pl = if is_ustar != 0 && (ptr_read_u8 hdr 262) == 0 then (ut_cstr_len (hdr + 345) 155) else 0 end
+      if pl > 0
+        bytes_push full_name (hdr + 345) pl
+        bytes_push_u8 full_name '/'
+      end
+      bytes_push full_name hdr nl
+    end
+
+    link_p = hdr + 157
+    link_l = ut_cstr_len link_p 100
+    if x_flags[1] != 0
+      link_p = bytes_ptr x_link
+      link_l = bytes_len x_link
+    elif g_flags[1] != 0
+      link_p = bytes_ptr g_link
+      link_l = bytes_len g_link
+    end
+
+    x_flags[0] = 0; x_flags[1] = 0; x_flags[2] = 0; x_flags[3] = 0; x_flags[4] = 0; x_flags[5] = 0
+
+    np = bytes_ptr full_name
+    nl = bytes_len full_name
+
+    # Check AppleDouble sidecars (only reads 16 payload bytes if basename starts with "._"!)
+    pre_n = 0
+    if (ut_is_appledouble_name typeflag np nl sz) != 0
+      if (_ut_s_read_exact ts ad_hdr 16) == 0
+        ut_err "truncated tar member payload" 28
+        ut_record_err cfg
+        fatal_err = 1
+        break
+      end
+      pre_n = 16
+      if (ut_is_appledouble_magic ad_hdr) != 0
+        if (_ut_s_skip ts (padded - 16)) == 0
+          ut_err "truncated tar member payload" 28
+          ut_record_err cfg
+          fatal_err = 1
+          break
+        end
+        continue
+      end
+    end
+
+    if (ut_is_excluded cfg np nl) != 0
+      if (_ut_s_skip ts (padded - pre_n)) == 0
+        ut_err "truncated tar member payload" 28
+        ut_record_err cfg
+        fatal_err = 1
+        break
+      end
+      continue
+    end
+
+    consumed = 0
+    if (ut_filter_match cfg np nl) != 0
+      cfg.entries += 1
+      RECORD_ENTRY
+      if cfg.mode == 2
+        if cfg.verbose == 0
+          bytes_push out np nl
+          bytes_push_u8 out '\n'
+        else
+          ut_push_mode out typeflag mode
+          bytes_push out "  0 "
+          un_l = if is_ustar != 0 then (ut_cstr_len (hdr + 265) 32) else 0 end
+          gn_l = if is_ustar != 0 then (ut_cstr_len (hdr + 297) 32) else 0 end
+          if un_l > 0
+            bytes_push out (hdr + 265) un_l
+          else
+            uid = ut_parse_octal (hdr + 108) 8 0
+            bytes_push_i64 out (if uid < 0 then 0 else uid end)
+          end
+          bytes_push_u8 out ' '
+          if gn_l > 0
+            bytes_push out (hdr + 297) gn_l
+          else
+            gid = ut_parse_octal (hdr + 116) 8 0
+            bytes_push_i64 out (if gid < 0 then 0 else gid end)
+          end
+          bytes_push_u8 out ' '
+          ut_push_right_i64 out sz 8
+          bytes_push_u8 out ' '
+          ut_push_mtime out mtime
+          bytes_push_u8 out ' '
+          bytes_push out np nl
+          if typeflag == '2' && link_l > 0
+            bytes_push out " -> "
+            bytes_push out link_p link_l
+          elif typeflag == '1' && link_l > 0
+            bytes_push out " link to "
+            bytes_push out link_p link_l
+          end
+          bytes_push_u8 out '\n'
+        end
+        if (bytes_len out) >= 65536
+          io_write 1 (bytes_ptr out) (bytes_len out)
+          bytes_clear out
+        end
+      elif cfg.mode == 3
+        orig_np = np; orig_nl = nl
+        ep = np; el = nl
+        safe_ok = 1
+        if el <= 0 || (mem_find_u8 ep el 0) >= 0
+          ut_err_path orig_np orig_nl "refusing unsafe path" 20
+          ut_record_err cfg
+          safe_ok = 0
+        end
+        if safe_ok != 0 && cfg.abs_names == 0 && (ptr_read_u8 ep 0) == '/'
+          if cfg.warned_abs == 0
+            ut_err "Removing leading '/' from member names" 38
+            cfg.warned_abs = 1
+          end
+          skip = ut_skip_leading_slashes ep el
+          ep += skip; el -= skip
+          if el == 0; safe_ok = 0; end
+        end
+        if safe_ok != 0 && cfg.abs_names == 0 && (ut_has_dotdot_or_nul ep el) != 0
+          ut_err_path orig_np orig_nl "refusing unsafe path (contains '..')" 36
+          ut_record_err cfg
+          safe_ok = 0
+        end
+        if safe_ok != 0 && cfg.strip_comp > 0
+          if (ut_strip_components ep el cfg.strip_comp strip_out) == 0
+            safe_ok = 0
+          else
+            so = strip_out[0]; ep += so; el -= so
+          end
+        end
+
+        if safe_ok != 0 && cfg.to_stdout != 0
+          if typeflag == '0'
+            if cfg.verbose != 0
+              io_write 2 "x "; io_write 2 ep el; io_write 2 "\n"
+            end
+            crc = _ut_s_copy_to_fd ts 1 ad_hdr pre_n sz pad
+            consumed = 1
+            if crc == 0
+              ut_err "truncated tar member payload" 28
+              ut_record_err cfg; fatal_err = 1; break
+            elif crc == -2
+              ut_err "write error on stdout" 21
+              ut_record_err cfg
+            end
+          end
+        elif safe_ok != 0
+          if cfg.abs_names != 0 && (ptr_read_u8 ep 0) == '/'
+            bytes_clear dst_path
+            bytes_push dst_path ep (ut_trim_slash ep el)
+          else
+            ut_join_fs_path dst_path cfg.chdir_p cfg.chdir_l ep el
+          end
+          dp = bytes_ptr dst_path
+          dl = bytes_len dst_path
+
+          if (ut_has_symlink_parent sym_map dp dl) != 0
+            ut_err_path ep el "refusing unsafe path through symlink" 36
+            ut_record_err cfg
+          else
+            match typeflag
+              '5' =>
+                drc = dir_create dp dl
+                if drc != 0
+                  ut_err_path ep el "cannot create directory" 23
+                  ut_record_err cfg
+                else
+                  bytes_clear last_dir
+                  bytes_push last_dir dp dl
+                  if cfg.verbose != 0
+                    io_write 2 "x "; io_write 2 ep el; io_write 2 "\n"
+                  end
+                end
+              '0' =>
+                skip_file = if cfg.keep_old != 0 && (path_stat dp dl) != -1 then 1 else 0 end
+                if skip_file == 0
+                  if (map_len sym_map) > 0 && (map_has sym_map dp dl) != 0
+                    path_remove dp dl
+                    map_del sym_map dp dl
+                  end
+                  if (ut_ensure_parent_dir cfg dp dl ep el last_dir) != 0
+                    # Top up `ts.buf` before checking fast 1-syscall path so 100% of <=256 KiB files avoid double-open!
+                    if pre_n == 0 && padded <= 262144 && (ts.end - ts.pos) < padded && ts.eof == 0
+                      _ut_s_refill ts
+                    end
+                    if pre_n == 0 && (ts.end - ts.pos) >= padded
+                      rc = file_write dp dl (ts.buf + ts.pos) sz
+                      ts.pos += padded
+                      consumed = 1
+                      if rc != 0
+                        ut_err_path ep el "cannot write file" 17
+                        ut_record_err cfg
+                      elif cfg.verbose != 0
+                        io_write 2 "x "; io_write 2 ep el; io_write 2 "\n"
+                      end
+                    else
+                      ofd = _ut_open_trunc dp dl
+                      if ofd < 0
+                        ut_err_path ep el "cannot write file" 17
+                        ut_record_err cfg
+                      else
+                        crc = _ut_s_copy_to_fd ts ofd ad_hdr pre_n sz pad
+                        io_close ofd
+                        consumed = 1
+                        if crc == 0
+                          ut_err "truncated tar member payload" 28
+                          ut_record_err cfg; fatal_err = 1; break
+                        elif crc == -2
+                          ut_err_path ep el "cannot write file" 17
+                          ut_record_err cfg
+                        elif cfg.verbose != 0
+                          io_write 2 "x "; io_write 2 ep el; io_write 2 "\n"
+                        end
+                      end
+                    end
+                  end
+                end
+              '2' =>
+                if link_l <= 0 || (mem_find_u8 link_p link_l 0) >= 0
+                  ut_err_path ep el "invalid symlink target" 22
+                  ut_record_err cfg
+                elif !(cfg.keep_old != 0 && (path_stat dp dl) != -1)
+                  if (ut_ensure_parent_dir cfg dp dl ep el last_dir) != 0
+                    if (path_stat dp dl) != -1; path_remove dp dl; end
+                    lrc = ut_create_symlink link_p link_l dp dl
+                    if lrc != 0
+                      ut_err_path ep el "cannot create symlink" 21
+                      ut_record_err cfg
+                    else
+                      map_set_i64 sym_map dp dl 1
+                      if cfg.verbose != 0
+                        io_write 2 "x "; io_write 2 ep el; io_write 2 "\n"
+                      end
+                    end
+                  end
+                end
+              '1' =>
+                lp_eff = link_p; ll_eff = link_l
+                hl_ok = 1
+                if ll_eff <= 0 || (mem_find_u8 lp_eff ll_eff 0) >= 0
+                  ut_err_path ep el "invalid hardlink target" 23
+                  ut_record_err cfg; hl_ok = 0
+                end
+                if hl_ok != 0 && cfg.abs_names == 0 && (ptr_read_u8 lp_eff 0) == '/'
+                  sk = ut_skip_leading_slashes lp_eff ll_eff
+                  lp_eff += sk; ll_eff -= sk
+                end
+                if hl_ok != 0 && cfg.abs_names == 0 && (ut_has_dotdot_or_nul lp_eff ll_eff) != 0
+                  ut_err_path ep el "refusing unsafe hardlink target" 31
+                  ut_record_err cfg; hl_ok = 0
+                end
+                if hl_ok != 0 && cfg.strip_comp > 0
+                  if (ut_strip_components lp_eff ll_eff cfg.strip_comp strip_out) == 0
+                    hl_ok = 0
+                  else
+                    so = strip_out[0]; lp_eff += so; ll_eff -= so
+                  end
+                end
+                if hl_ok != 0 && !(cfg.keep_old != 0 && (path_stat dp dl) != -1)
+                  if cfg.abs_names != 0 && (ptr_read_u8 lp_eff 0) == '/'
+                    bytes_clear link_dst
+                    bytes_push link_dst lp_eff (ut_trim_slash lp_eff ll_eff)
+                  else
+                    ut_join_fs_path link_dst cfg.chdir_p cfg.chdir_l lp_eff ll_eff
+                  end
+                  if (ut_ensure_parent_dir cfg dp dl ep el last_dir) != 0
+                    if (path_stat dp dl) != -1; path_remove dp dl; end
+                    hrc = ut_create_hardlink (bytes_ptr link_dst) (bytes_len link_dst) dp dl
+                    if hrc != 0
+                      ut_err_path ep el "cannot create hardlink" 22
+                      ut_record_err cfg
+                    elif cfg.verbose != 0
+                      io_write 2 "x "; io_write 2 ep el; io_write 2 "\n"
+                    end
+                  end
+                end
+            end
+          end
+        end
+      end
+    end
+
+    if consumed == 0 && padded > pre_n
+      if (_ut_s_skip ts (padded - pre_n)) == 0
+        ut_err "truncated tar member payload" 28
+        ut_record_err cfg
+        fatal_err = 1
+        break
+      end
+    end
+  end
+
+  if cfg.mode == 2 && (bytes_len out) > 0
+    io_write 1 (bytes_ptr out) (bytes_len out)
+    bytes_clear out
+  end
+
+  if fatal_err == 0
+    offs:vec = cfg.op_offs
+    lens:vec = cfg.op_lens
+    matched_v:vec = cfg.op_matched
+    nops = vec_len offs
+    if nops > 0
+      base = bytes_ptr cfg.op_store
+      for i 0 nops
+        if matched_v[i] == 0
+          ut_err_path (base + offs[i]) lens[i] "Not found in archive" 20
+          ut_record_err cfg
+        end
+      end
+    end
+  end
+  0
+
 # Read, validate, and process a POSIX USTAR/PAX/GNU/GZIP tar archive for `-t` (list) or `-x` (extract).
 io ut_run_read (cfg:TarCfg)
   # Validate `-C` target directory exists on `-x` (unless `-O` to-stdout)
@@ -1185,13 +1805,17 @@ io ut_run_read (cfg:TarCfg)
     end
   end
 
-  arc = 0
-  if cfg.is_stdio != 0
-    arc = io_read_all 0
-  else
-    arc = file_read cfg.arc_p cfg.arc_l
+  # O(1)-RSS streaming path: open fd & probe first chunk for gzip magic!
+  in_fd = if cfg.is_stdio != 0 then 0 else (fd_open cfg.arc_p cfg.arc_l 0) end
+  if in_fd < 0
+    ut_err_path cfg.arc_p cfg.arc_l "cannot open archive" 19
+    ut_record_err cfg
+    return 0
   end
-  if arc == 0
+  sbuf = cfg.io_buf
+  n0 = io_read_chunk in_fd sbuf 262144
+  if n0 < 0
+    if cfg.is_stdio == 0; io_close in_fd; end
     if cfg.is_stdio != 0
       ut_err "cannot read archive from stdin" 30
     else
@@ -1200,6 +1824,28 @@ io ut_run_read (cfg:TarCfg)
     ut_record_err cfg
     return 0
   end
+
+  if (ut_is_gzip_magic sbuf n0) == 0
+    ts:TarStream = alloc TarStream
+    ts.fd = in_fd
+    ts.buf = sbuf
+    ts.pos = 0
+    ts.end = n0
+    ts.eof = if n0 == 0 then 1 else 0 end
+    ut_run_read_stream cfg ts
+    if cfg.is_stdio == 0; io_close in_fd; end
+    return 0
+  end
+
+  # Gzipped archive (.tar.gz / -z): slurp remaining compressed bytes & decompress
+  arc = bytes_new (if n0 > 4096 then (n0 * 2) else 4096 end)
+  bytes_push arc sbuf n0
+  while 1
+    g = io_read_chunk in_fd sbuf 262144
+    if g <= 0; break; end
+    bytes_push arc sbuf g
+  end
+  if cfg.is_stdio == 0; io_close in_fd; end
 
   raw_data = bytes_ptr arc
   raw_total = bytes_len arc
@@ -2070,6 +2716,8 @@ io main ()
   cfg.zeros = buf_alloc 1024
   mem_set cfg.zeros 0 1024
   cfg.wrote_any = 0
+  cfg.out_fd = -1
+  cfg.io_buf = buf_alloc 262144
   cfg.warned_abs = 0
   cfg.had_err = 0
   cfg.entries = 0
@@ -2080,7 +2728,7 @@ io main ()
   end
 
   if cfg.mode == 1 || cfg.mode == 4 || cfg.mode == 5
-    cfg.out = bytes_new (if cfg.is_stdio != 0 && cfg.gzip == 0 then 262144 else 4194304 end)
+    cfg.out = bytes_new (if cfg.gzip == 0 then 262144 else 1048576 end)
   elif cfg.mode == 2
     cfg.out = bytes_new 65536
   else
