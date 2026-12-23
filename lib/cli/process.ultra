@@ -16,6 +16,11 @@ struct NativePathLaunchOutcome
   elapsed_ns:i64
 end
 
+struct NativeSealedArtifact
+  cap:i64
+  outcome:i64
+end
+
 io native_process_parent ()
   parent = env_get "TMPDIR"
   if parent != 0 && (bytes_len parent) != 0; return parent; end
@@ -35,7 +40,8 @@ end
 # spawn/wait effects: leave entries and close; never retry launch or unlink paths.
 # Nonnegative completion permits RemoveOwned only under the cooperative caller
 # precondition that ALL workspace users (including descendants) have ended use.
-io native_process_image (image:bytes, argv:NativeArgv, parent:bytes)
+io native_artifact_seal (image:bytes, parent:bytes)
+  art = alloc NativeSealedArtifact
   outcome = alloc NativePathLaunchOutcome
   outcome.phase = 0
   outcome.elapsed_ns = 0
@@ -45,12 +51,14 @@ io native_process_image (image:bytes, argv:NativeArgv, parent:bytes)
   outcome.cleanup_policy = 0
   outcome.path = bytes_new 4096
   outcome.path_storage = bytes_new 4096
+  art.cap = 0
+  art.outcome = outcome
   storage:bytes = outcome.path_storage
   pointer = bytes_ptr storage
   cap = temp_artifact_new (bytes_ptr parent) (bytes_len parent) pointer 4096
   if cap <= 0
     outcome.operation_status = cap
-    return outcome
+    return art
   end
   outcome.phase = 1
   length = mem_find_u8 pointer 4096 0
@@ -60,18 +68,44 @@ io native_process_image (image:bytes, argv:NativeArgv, parent:bytes)
     outcome.phase = 2
     outcome.operation_status = temp_artifact_seal cap (bytes_ptr image) (bytes_len image)
     if outcome.operation_status == 0
-      outcome.phase = 3
-      started = clock_ns
-      outcome.operation_status = proc_execv (bytes_ptr path) (bytes_len path) argv.flat_spans
-      outcome.elapsed_ns = (clock_ns) - started
-      if outcome.operation_status < 0
-        outcome.cleanup_policy = 1
-      end
+      art.cap = cap
+      return art
     end
   end
   outcome.cleanup_attempted = 1
-  outcome.cleanup_status = temp_artifact_dispose cap outcome.cleanup_policy
+  outcome.cleanup_status = temp_artifact_dispose cap 0
+  return art
+end
+
+io native_artifact_exec (art:NativeSealedArtifact, argv:NativeArgv)
+  outcome:NativePathLaunchOutcome = art.outcome
+  path:bytes = outcome.path
+  outcome.phase = 3
+  started = clock_ns
+  outcome.operation_status = proc_execv (bytes_ptr path) (bytes_len path) argv.flat_spans
+  outcome.elapsed_ns = (clock_ns) - started
+  if outcome.operation_status < 0
+    outcome.cleanup_policy = 1
+  end
+  return outcome.operation_status
+end
+
+io native_artifact_dispose (art:NativeSealedArtifact)
+  outcome:NativePathLaunchOutcome = art.outcome
+  if art.cap > 0
+    outcome.cleanup_attempted = 1
+    outcome.cleanup_status = temp_artifact_dispose art.cap outcome.cleanup_policy
+    art.cap = 0
+  end
   return outcome
+end
+
+io native_process_image (image:bytes, argv:NativeArgv, parent:bytes)
+  art:NativeSealedArtifact = native_artifact_seal image parent
+  if art.cap > 0
+    native_artifact_exec art argv
+  end
+  return native_artifact_dispose art
 end
 
 # Resource-free reporting AFTER disposal; both actual outcomes remain available.
