@@ -123,14 +123,18 @@ test('wasm exact-page fit succeeds; exhaustion repeatedly traps', () => {
   traps(() => e.alloc(8n));
 });
 
-test('wasm failed growth leaves cursor and existing data intact', () => {
+test('wasm failed growth preserves cursor, existing data and the null-page sentinel', () => {
   const e = instantiate();
   const p = e.alloc(8n);
+  const sentinel = Buffer.alloc(32, 0xa5); // Below bare-WASM rodata, which begins at 48.
+  new Uint8Array(e.memory.buffer).set(sentinel, 0);
   new Uint8Array(e.memory.buffer)[Number(p)] = 93;
   traps(() => e.alloc(BigInt(fixed.initialPages * page)));
   traps(() => e.alloc(BigInt(fixed.initialPages * page)));
   assert.equal(new Uint8Array(e.memory.buffer)[Number(p)], 93);
+  assert.deepEqual(Buffer.from(e.memory.buffer, 0, sentinel.length), sentinel);
   assert.equal(e.alloc(8n), p + 8n);
+  assert(e.allocate(64n) > 0n, 'next valid exported user invocation must succeed');
   assert.equal(e.memory.buffer.byteLength, fixed.initialPages * page);
 });
 
@@ -196,6 +200,43 @@ for (const size of [BigInt(wasiFixed.initialPages * page), ...oversized]) {
     });
   });
 }
+
+test('wasi valid invocation succeeds on the same instance after allocation traps', () => {
+  const largeSize = String(wasiFixed.initialPages * page);
+  const output = join(out, 'wasi-recovery.stdout');
+  const fd = openSync(output, 'wx');
+  try {
+    const wasi = new WASI({ version: 'preview1', args: ['alloc-oom', largeSize],
+      env: {}, preopens: {}, stdout: fd, stderr: fd, returnOnExit: true });
+    const imports = wasi.getImportObject();
+    const nativeArgsGet = imports.wasi_snapshot_preview1.args_get;
+    let useSmallSize = false;
+    // Keep real WASI behavior; change only the selected argv[1] contents after
+    // args_get. Equal-width text preserves its actual allocation/layout.
+    imports.wasi_snapshot_preview1.args_get = (argv, data) => {
+      const rc = nativeArgsGet(argv, data);
+      if (rc === 0 && useSmallSize) {
+        const memory = instance.exports.memory.buffer;
+        const argument = new DataView(memory).getUint32(argv + 4, true);
+        const replacement = Buffer.from('64'.padStart(largeSize.length, '0'));
+        assert.equal(replacement.length, largeSize.length);
+        new Uint8Array(memory).set(replacement, argument);
+      }
+      return rc;
+    };
+    const instance = new WebAssembly.Instance(wasiFixed.module, imports);
+    traps(() => wasi.start(instance));
+    traps(() => instance.exports._start());
+    assert.equal(readFileSync(output, 'utf8'), '');
+    useSmallSize = true;
+    instance.exports._start();
+    instance.exports._start();
+    assert.equal(readFileSync(output, 'utf8'), 'allocated\nallocated\n');
+    assert.equal(instance.exports.memory.buffer.byteLength, wasiFixed.initialPages * page);
+  } finally {
+    closeSync(fd);
+  }
+});
 
 writeFileSync(join(out, 'results.json'), JSON.stringify({
   oracle: 'Node WebAssembly and node:wasi preview1', node: process.version,

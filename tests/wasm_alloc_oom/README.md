@@ -25,13 +25,16 @@ both fixtures with that compiler. Every Ultra compilation runs confined, with
 empty PATH and an explicit library path. Node's WebAssembly engine and actual
 `node:wasi` Preview 1 implementation are independent test-only execution
 oracles outside that compiler sandbox. They are not compiler substitutes.
-Each command, build log, source HEAD/status, allocator diff, capped module,
-WASI stdout file and individual test result is retained in the fresh output.
+Each command, build log/exit code, source HEAD/status and full SHA-256 file
+manifest, retained producer/seed-manifest/profile hash, generated-artifact
+hash, allocator diff, capped module, WASI stdout file and individual test result
+is retained in the fresh output. OS hashing utilities run only in the outer
+setup/evidence adapter, never in the compiler sandbox.
 
 The oracle can also run against already-emitted artifacts on a Node host:
 
 ```sh
-node tests/wasm_alloc_oom/verify-alloc-oom.mjs \
+node tests/wasm_alloc_oom/run-bounded-alloc-oom.mjs \
   /absolute/program.wasm /absolute/program.wasi.wasm /absolute/new-oracle-output
 ```
 
@@ -41,20 +44,27 @@ Only the module's memory-section maximum is lowered: initial pages and all
 instructions, data, globals and exports remain unchanged. Unexpected memory
 layouts fail closed. Each instance is limited to at most 32 pages (currently
 16 for failure and 17 for growth, about 1 MiB), even for enormous requested
-sizes. There is no allocation-pressure test and no 4 GiB memory reservation.
+sizes. An external Node parent kills the oracle subprocess after 30 seconds,
+including a stuck synchronous Wasm loop. There is no allocation-pressure test
+and no 4 GiB memory reservation.
 
-The 35 cases cover:
+The 36 cases cover:
 
 - non-positive sizes still allocate eight bytes; positive sizes align and zero;
 - successful one-page growth and an exact-page-end allocation;
 - failed growth traps with explicit `unreachable`, never null/normal return or
-  an incidental bounds trap, and preserves the allocator cursor/existing data;
+  an incidental bounds trap, and preserves the cursor, existing data and an
+  explicit sentinel at address zero before the next valid exported call;
 - signed-i32 alignment boundaries, wasm32 truncation, end-pointer wrap and
   oversized positive i64 sizes;
 - `bytes_new` propagating allocation failure;
 - repeated exported user calls reaching bounded exhaustion;
 - real WASI startup success, repeated `_start`, and failure/retry without a
-  misleading completion line.
+  misleading completion line;
+- two failed then two valid `_start` calls on the **same** WASI instance. That
+  case wraps only real WASI `args_get` to change argv[1] from the failing size
+  to equal-width zero-padded `64`; code, globals, heap pointer and all other
+  WASI imports remain untouched.
 
 WASM's direct runtime `alloc` export intentionally tests the primitive without
 function-return reclamation. The user-call test returns its allocation handle,
@@ -82,6 +92,10 @@ Initial local raw evidence is under
 - patched oracle: **35/35** (`current-s3/patched-harness/oracle/`);
 - native compiler invocation: **19/19**, including imported fmt tests;
 - native Wasm binary-format tests: **12/12**.
+
+The follow-up sentinel/recovery/watchdog harness passes **36/36** on the patched
+producer, versus **10/36** on the original baseline artifacts. Raw results are
+in `current-s3/recovery-harness/oracle/` and `baseline-recovery-oracle/`.
 
 Two incorrect supplemental compiler-suite launches are retained, not hidden:
 11/19 with the build-only empty-PATH profile (missing fixture helpers), then

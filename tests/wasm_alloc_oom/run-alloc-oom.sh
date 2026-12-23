@@ -20,6 +20,9 @@ git -C "$root" rev-parse HEAD > "$out/source-head.txt"
 git -C "$root" status --porcelain > "$out/source-status.txt"
 git -C "$root" diff -- lib/compiler/wasm.ultra > "$out/allocator.diff"
 cp "$profile" "$out/confinement.sb"
+# Independent setup/evidence utilities stay outside the compilation sandbox.
+(cd "$root" && git ls-files -z --cached --others --exclude-standard | xargs -0 /usr/bin/shasum -a 256) > "$out/source-files.sha256"
+/usr/bin/shasum -a 256 "$producer" "$profile" "$root/bootstrap/seed.json" > "$out/retained-inputs.sha256"
 
 confined() {
   label=$1; shift
@@ -38,11 +41,12 @@ for target in wasm wasi; do
   confined "$target-build" "$out/ultrac" build --native --target "$target" \
     --lib-dir "$root/lib" "$root/tests/wasm_alloc_oom/alloc_oom_$target.ultra" -o "$out/$target.wasm"
 done
+/usr/bin/shasum -a 256 "$out/ultrac" "$out/wasm.wasm" "$out/wasi.wasm" > "$out/generated-artifacts.sha256"
 # Independent runtime oracle runs OUTSIDE the compiler confinement. No host
 # compiler/interpreter is granted to any Ultra compilation subprocess.
-printf '%s\n' node "$root/tests/wasm_alloc_oom/verify-alloc-oom.mjs" \
+printf '%s\n' node "$root/tests/wasm_alloc_oom/run-bounded-alloc-oom.mjs" \
   "$out/wasm.wasm" "$out/wasi.wasm" "$out/oracle" > "$out/oracle.argv"
-if node "$root/tests/wasm_alloc_oom/verify-alloc-oom.mjs" \
+if node "$root/tests/wasm_alloc_oom/run-bounded-alloc-oom.mjs" \
   "$out/wasm.wasm" "$out/wasi.wasm" "$out/oracle" > "$out/oracle.log" 2>&1; then
   printf '0\n' > "$out/exit-code.txt"
 else
