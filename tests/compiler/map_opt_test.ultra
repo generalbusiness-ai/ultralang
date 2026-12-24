@@ -1,0 +1,204 @@
+// Tests for optimized UMap runtime (8B-chunk wide-multiply hashing + map_set value-buffer reuse).
+
+use std/alloc
+
+struct MapAllocTracker
+  inner: i64
+  alloc_calls: i64
+  free_calls: i64
+  alloc_bytes: i64
+  free_bytes: i64
+end
+
+fn _mt_alloc (ctx, size, align) effects(read,write,alloc)
+  t:MapAllocTracker = ctx
+  t.alloc_calls += 1
+  t.alloc_bytes += size
+  return alloc_raw t.inner size align
+
+fn _mt_free (ctx, ptr, size) effects(read,write)
+  t:MapAllocTracker = ctx
+  t.free_calls += 1
+  t.free_bytes += size
+  return 0
+
+fn _mt_mark (ctx) effects(read,write,alloc)
+  t:MapAllocTracker = ctx
+  return alloc_mark t.inner
+
+fn _mt_reset (ctx, mark) effects(read,write,alloc)
+  t:MapAllocTracker = ctx
+  return alloc_reset t.inner mark
+
+fn _mt_make_alloc () effects(read,write,alloc)
+  ar:Arena = arena_new 65536
+  t:MapAllocTracker = alloc MapAllocTracker
+  t.inner = arena_alloc ar
+  t.alloc_calls = 0
+  t.free_calls = 0
+  t.alloc_bytes = 0
+  t.free_bytes = 0
+  a:Alloc = alloc Alloc
+  a.alloc_fn = fn_ref _mt_alloc
+  a.free_fn = fn_ref _mt_free
+  a.mark_fn = fn_ref _mt_mark
+  a.reset_fn = fn_ref _mt_reset
+  a.ctx = t
+  return a
+
+test map_set_reuses_value_buffer_zero_alloc
+  a:Alloc = _mt_make_alloc
+  t:MapAllocTracker = a.ctx
+  m = map_new a
+
+  // Initial insert allocates a 64-byte value buffer (vcap = 64).
+  v64 = bytes_new 64
+  for i in 0..64; bytes_push_u8 v64 (65 + (i & 15)); end
+  v24 = bytes_new 24
+  for i in 0..24; bytes_push_u8 v24 (97 + (i & 15)); end
+  v48 = bytes_new 48
+  for i in 0..48; bytes_push_u8 v48 (48 + (i & 7)); end
+
+  map_set m "alpha" 5 (bytes_ptr v64) 64
+  p0 = map_get_ptr m "alpha" 5
+  assert (p0 != 0)
+  assert_eq (map_get_len m "alpha" 5) 64
+
+  allocs_before = t.alloc_calls
+  frees_before = t.free_calls
+
+  // Overwrite with smaller (24B), then larger-within-vcap (48B), then full vcap (64B),
+  // then 0-length, then 48B again: must reuse `p0` with ZERO alloc/free calls!
+  for rep in 0..50
+    map_set m "alpha" 5 (bytes_ptr v24) 24
+    assert_eq (map_get_ptr m "alpha" 5) p0
+    assert_eq (map_get_len m "alpha" 5) 24
+    assert_eq (ptr_read_u8 p0 0) 97
+    assert_eq (ptr_read_u8 p0 23) (97 + (23 & 15))
+
+    map_set m "alpha" 5 (bytes_ptr v48) 48
+    assert_eq (map_get_ptr m "alpha" 5) p0
+    assert_eq (map_get_len m "alpha" 5) 48
+    assert_eq (ptr_read_u8 p0 0) 48
+
+    map_set m "alpha" 5 (bytes_ptr v64) 64
+    assert_eq (map_get_ptr m "alpha" 5) p0
+    assert_eq (map_get_len m "alpha" 5) 64
+
+    map_set m "alpha" 5 (bytes_ptr v24) 0
+    assert_eq (map_get_ptr m "alpha" 5) p0
+    assert_eq (map_get_len m "alpha" 5) 0
+  end
+
+  assert_eq t.alloc_calls allocs_before
+  assert_eq t.free_calls frees_before
+
+  // Growing beyond vcap (64 -> 128) must allocate 128B and free old 64B (exact vcap, NOT vlen=0!).
+  v128 = bytes_new 128
+  for i in 0..128; bytes_push_u8 v128 (i & 255); end
+  free_bytes_before = t.free_bytes
+  map_set m "alpha" 5 (bytes_ptr v128) 128
+  assert_eq (map_get_len m "alpha" 5) 128
+  assert_eq (t.free_bytes - free_bytes_before) 64
+
+  // Shrink again (128 -> 10) then map_free must free exact vcap=128 (not vlen=10!):
+  // key(5) + val_vcap(128) + entries(16*64=1024) + buckets(32*8=256) + UMap(56) = 1469 bytes.
+  map_set m "alpha" 5 (bytes_ptr v24) 10
+  assert_eq (map_get_len m "alpha" 5) 10
+  free_bytes_before_map_free = t.free_bytes
+  map_free m
+  assert_eq (t.free_bytes - free_bytes_before_map_free) 1469
+end
+
+test map_set_self_alias_and_transitions
+  m = map_new
+  // Self-aliasing overwrite (src inside current value buffer)
+  map_set m "k" 1 "abcdefghij" 10
+  p = map_get_ptr m "k" 1
+  map_set m "k" 1 (p + 2) 6
+  assert_eq (map_get_len m "k" 1) 6
+  assert (mem_eq (map_get_ptr m "k" 1) "cdefgh" 6)
+
+  // map_set_i64 -> map_set transition
+  map_set_i64 m "n" 1 42
+  assert_eq (map_get_i64 m "n" 1 0) 42
+  map_set m "n" 1 "hello" 5
+  assert_eq (map_get_len m "n" 1) 5
+  assert (mem_eq (map_get_ptr m "n" 1) "hello" 5)
+
+  // map_del swap-delete preserves remaining entries' vcap & data
+  map_set m "a" 1 "11111111" 8
+  map_set m "b" 1 "2222222222222222" 16
+  assert_eq (map_del m "a" 1) 1
+  pb = map_get_ptr m "b" 1
+  map_set m "b" 1 "3333" 4
+  assert_eq (map_get_ptr m "b" 1) pb
+  assert (mem_eq (map_get_ptr m "b" 1) "3333" 4)
+
+  // map_clear -> fresh map_set must not treat stale entry slot as having valid vcap
+  map_clear m
+  assert_eq (map_len m) 0
+  map_set m "fresh" 5 "xyz" 3
+  assert_eq (map_get_len m "fresh" 5) 3
+  assert (mem_eq (map_get_ptr m "fresh" 5) "xyz" 3)
+end
+
+test map_hash_all_lengths_and_unaligned_keys
+  m = map_new
+  // Build a 300-byte source buffer and insert keys of every length 0..33, 63..65, 127..129, 256
+  // from unaligned offsets (+0, +1, +3, +5, +7).
+  src = bytes_new 320
+  for i in 0..320; bytes_push_u8 src (33 + ((i * 37 + 13) % 90)); end
+  sp = bytes_ptr src
+
+  // Empty key
+  map_set_i64 m sp 0 9999
+  assert_eq (map_get_i64 m sp 0 (-1)) 9999
+
+  for kl in 1..34
+    off = (kl * 3) & 7
+    map_set_i64 m (sp + off) kl (kl * 100 + off)
+  end
+  for kl in 63..66
+    map_set_i64 m (sp + 3) kl (kl * 100 + 3)
+  end
+  for kl in 127..130
+    map_set_i64 m (sp + 5) kl (kl * 100 + 5)
+  end
+  map_set_i64 m (sp + 7) 256 25607
+
+  // Verify exact retrieval and absence of collisions with single-byte mutations
+  assert_eq (map_get_i64 m sp 0 (-1)) 9999
+  for kl in 1..34
+    off = (kl * 3) & 7
+    assert_eq (map_get_i64 m (sp + off) kl (-1)) (kl * 100 + off)
+  end
+  for kl in 63..66
+    assert_eq (map_get_i64 m (sp + 3) kl (-1)) (kl * 100 + 3)
+  end
+  for kl in 127..130
+    assert_eq (map_get_i64 m (sp + 5) kl (-1)) (kl * 100 + 5)
+  end
+  assert_eq (map_get_i64 m (sp + 7) 256 (-1)) 25607
+
+  // Single-bit mutation at start, middle, and last byte of 129-byte key must miss
+  mut = bytes_new 129
+  bytes_push mut (sp + 5) 129
+  mut[0] = mut[0] ^ 1
+  assert_eq (map_has m (bytes_ptr mut) 129) 0
+  mut[0] = mut[0] ^ 1
+  mut[64] = mut[64] ^ 1
+  assert_eq (map_has m (bytes_ptr mut) 129) 0
+  mut[64] = mut[64] ^ 1
+  mut[128] = mut[128] ^ 1
+  assert_eq (map_has m (bytes_ptr mut) 129) 0
+end
+
+test mem_hash_preserves_canonical_fnv1a
+  // Ensure `mem_hash` (bid 83) still produces canonical 64-bit FNV-1a across targets.
+  h0 = mem_hash "" 0
+  assert_eq h0 (-3750763034362895579)
+  // FNV-1a("a") = (0xcbf29ce484222325 ^ 0x61) * 0x100000001b3 = 0xaf63dc4c8601ec8c = -5808556873153909620
+  ha = mem_hash "a" 1
+  assert_eq ha (-5808556873153909620)
+end
