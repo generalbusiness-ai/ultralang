@@ -11,6 +11,7 @@ use ./jumptable
 use ./lifetime
 use ./native_execv
 use ./native_temp_artifact
+use ./gpu_embed
 use binfmt/arm64
 use binfmt/macho
 use binfmt/elf
@@ -58,6 +59,8 @@ struct __UNative
   got_fix_slot: i64
   uses_threads: i64
   uses_ffi: i64
+  gpu_bundle_doff: i64
+  gpu_bundle_len: i64
   thread_tbl_off: i64
   hdr_sz: i64
   heap_unmap_nr: i64 // Zero keeps unsupported wrappers on same-slab reclamation.
@@ -11124,6 +11127,14 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   if bid == 232; __na_emit_bl na (-110); return 1; end
   if bid == 233; __na_emit_bl na (-111); return 1; end
   if bid == 246; __na_emit_bl na (-112); return 1; end
+  if bid == 265
+    if na.gpu_bundle_len > 0
+      __na_emit_data_addr na 0 na.gpu_bundle_doff
+    else
+      arm64_movz code 0 0 0
+    end
+    return 1
+  end
   if bid == 250
     // dl_open(path_cstr, mode) via __DATA_CONST __got[2] (_dlopen) on macOS ARM64
     if na.target_os == 0
@@ -17793,6 +17804,8 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   na.got_fix_slot = vec_new 8
   na.uses_threads = 0
   na.uses_ffi = 0
+  na.gpu_bundle_doff = 0
+  na.gpu_bundle_len = 0
   na.trace_mode = if is_test == 0 && trace_mode != 0 then 1 else 0 end
   na.trace_off = 64 + (u.reg_count << 3)
   na.trace_dump_fid = (-1)
@@ -17864,6 +17877,25 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
       bytes_push data (sdp + so) sl
     end
     bytes_push_u8 data 0
+  end
+
+  // Single-source GPU kernel embedding (macOS ARM64 -> verified MSL in `__TEXT,__ultra_gpu`).
+  // Strictly opt-in: zero bytes changed when no `kernel fn` is declared.
+  if target_os == 0 && (gpu_embed_count_kernels u) > 0
+    gpu_bundle = bytes_new 4096
+    gpu_err = bytes_new 256
+    if (gpu_embed_build_metal u gpu_bundle gpu_err) == 0
+      bytes_clear u.err_buf
+      bytes_push u.err_buf gpu_err
+      return 0
+    end
+    while ((bytes_len data) & 7) != 0
+      bytes_push_u8 data 0
+    end
+    na.gpu_bundle_doff = bytes_len data
+    na.gpu_bundle_len = bytes_len gpu_bundle
+    bytes_push data (bytes_ptr gpu_bundle) (bytes_len gpu_bundle)
+    na.uses_ffi = 1
   end
 
   // Pre-compute whole-program call-graph reachability so `_start` skips the 64 MiB mmap slab
@@ -18222,7 +18254,9 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   //    - Linux ARM64 ELF64 : includes `.note.stapsdt` (`NT_STAPSDT = 3`, provider `"ultra"`) USDT section
   exe = bytes_new (code_len + (bytes_len data) + 49152)
   if target_os == 0
-    if na.uses_ffi != 0
+    if na.gpu_bundle_len > 0
+      macho_build_arm64_exe_dyn_gpu code data na.gpu_bundle_doff na.gpu_bundle_len exe
+    elif na.uses_ffi != 0
       macho_build_arm64_exe_dyn code data exe
     elif na.uses_threads != 0
       macho_build_arm64_exe_pthreads code data exe

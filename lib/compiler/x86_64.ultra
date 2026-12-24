@@ -9,6 +9,7 @@ use ./range
 use ./divmagic
 use ./jumptable
 use ./lifetime
+use ./gpu_embed
 use binfmt/macho
 use binfmt/x86_64
 use binfmt/elf
@@ -55,6 +56,8 @@ struct __UX64
   rt_done: i64
   rt_changed: i64
   uses_ffi: i64
+  gpu_bundle_doff: i64
+  gpu_bundle_len: i64
 end
 
 fn __nx_rt_take (nx:__UX64, rid) effects(read,write)
@@ -10039,6 +10042,14 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
   if bid == 232; __nx_emit_call nx (-110); return 0; end
   if bid == 233; __nx_emit_call nx (-111); return 0; end
   if bid == 246; __nx_emit_call nx (-112); return 0; end
+  if bid == 265
+    if nx.gpu_bundle_len > 0
+      __nx_emit_data_addr nx (X64_RAX) nx.gpu_bundle_doff
+    else
+      __nx_zero_reg code (X64_RAX)
+    end
+    return 0
+  end
   if bid == 250
     // dl_open(path_cstr, mode) via dynamic ELF GOT[0] (`dlopen`) on Linux x86-64
     if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX)
@@ -16824,6 +16835,8 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   nx.iat_disp = vec_new 64
   nx.iat_slot = vec_new 64
   nx.uses_ffi = 0
+  nx.gpu_bundle_doff = 0
+  nx.gpu_bundle_len = 0
   nx.probe_sids = vec_new 16
   nx.probe_offs = vec_new 16
   nx.probe_argcs = vec_new 16
@@ -16880,14 +16893,37 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
     bytes_push_u8 data 0
   end
 
+  // Single-source GPU kernel embedding (Linux x86-64 -> verified PTX in `.rodata.ultragpu`).
+  // Strictly opt-in: zero bytes changed when no `kernel fn` is declared.
+  if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX) && (gpu_embed_count_kernels u) > 0
+    gpu_bundle = bytes_new 4096
+    gpu_err = bytes_new 256
+    if (gpu_embed_build_ptx u profile_id gpu_bundle gpu_err) == 0
+      bytes_clear u.err_buf
+      bytes_push u.err_buf gpu_err
+      return 0
+    end
+    while ((bytes_len data) & 7) != 0
+      bytes_push_u8 data 0
+    end
+    nx.gpu_bundle_doff = bytes_len data
+    nx.gpu_bundle_len = bytes_len gpu_bundle
+    bytes_push data (bytes_ptr gpu_bundle) (bytes_len gpu_bundle)
+    nx.uses_ffi = 1
+  end
+
   // Pre-compute whole-program call-graph reachability so `_start` skips the 64 MiB mmap slab
   // for pure scalar/stack programs (saves both code bytes and a 4 KiB anonymous RSS page).
   live_fn:vec = ultra_opt_dce u is_test
   ultra_opt_range_env_live u live_fn
   needs_slab = __nx_live_needs_slab u live_fn is_test nx.is_windows
   // Opt-in dynamic Linux ELF64 detection: activate ONLY when a reachable function invokes
-  // dynamic FFI builtins (`dl_open`=250, `dl_sym`=251, `dl_close`=252, `ffi_call`=253).
-  if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX)
+  // dynamic FFI builtins (`dl_open`=250, `dl_sym`=251, `dl_close`=252, `ffi_call`=253)
+  // or when single-source GPU kernels are embedded (`gpu_bundle_len > 0`).
+  if nx.gpu_bundle_len > 0
+    needs_slab = 1
+  end
+  if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX) && nx.uses_ffi == 0
     ff_cv:vec = u.code
     ff_fpc:vec = u.fn_pc
     ff_fepc:vec = u.fn_end_pc
@@ -17276,7 +17312,11 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
       x64_patch_rel32 code idisp_d[ii] (x64_elf_dyn_got_rel_offset code_len rodata_len islot_d[ii])
     end
     exe = bytes_new (code_len + rodata_len + 8192)
-    elf_build_x86_64_dyn_exe code data exe
+    if nx.gpu_bundle_len > 0
+      elf_build_x86_64_dyn_exe_gpu code data nx.gpu_bundle_doff nx.gpu_bundle_len exe
+    else
+      elf_build_x86_64_dyn_exe code data exe
+    end
     return exe
   end
 

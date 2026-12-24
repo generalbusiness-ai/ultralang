@@ -1,0 +1,299 @@
+// Single-Source GPU Embed Bridge Tests (RFD0031)
+//
+// Exercises:
+//   1. Compile-time embedding of `kernel fn`s into native Mach-O (`__TEXT,__ultra_gpu`)
+//      and native Linux ELF64 (`.rodata.ultragpu`) with opt-in dynamic FFI headers.
+//   2. Strict opt-in invariance: programs with no `kernel fn` emit zero GPU sections,
+//      remain static, and stay byte-identical across repeated builds.
+//   3. Fail-closed diagnostics: a `kernel fn` using unsupported `f64` on Metal fails
+//      native macOS ARM64 compilation with a clear error in `u.err_buf` (never silent).
+//   4. Live in-process embedded kernel lookup + GPU launch via `metal_pipeline_embedded`
+//      on macOS (graceful skip if no Metal) and `cuda_module_load_embedded` on Linux
+//      NVIDIA GPUs (graceful skip if no CUDA).
+
+use compiler/ir
+use compiler/arm64
+use compiler/x86_64
+use compiler/gpu_embed
+use compiler/metal
+use compiler/ptx_verify
+use binfmt/x86_64
+use std/gpu/metal
+use std/gpu/cuda
+
+// Embedded directly into THIS test executable (`__TEXT,__ultra_gpu` on macOS ARM64,
+// `.rodata.ultragpu` on Linux x86-64) so the live tests below run with zero external files!
+kernel fn embed_vec_fma_f32 (out: f32[], a: f32[], b: f32[], n: i64) effects(read, write)
+  i = gpu_global_id_x
+  if i < n
+    out[i] = (a[i] * 2.0f32) + b[i]
+  end
+end
+
+kernel fn embed_vec_add_i64 (out: i64[], a: i64[], b: i64[], n: i64) effects(read, write)
+  i = gpu_global_id_x
+  if i < n
+    out[i] = a[i] + b[i]
+  end
+end
+
+fn _ge_has (buf:bytes, needle, nlen) -> i64 effects(read)
+  if buf == 0; return 0; end
+  if (mem_find (bytes_ptr buf) (bytes_len buf) needle nlen) >= 0; return 1; end
+  return 0
+end
+
+test gpu_embed_macho_and_elf_sections_and_opt_in_contract
+  // 1. Single-source program with 2 kernels and a plain `main()` (no explicit dl_open):
+  //    MUST embed verified MSL in Mach-O `__TEXT,__ultra_gpu` and verified PTX in ELF64
+  //    `.rodata.ultragpu`, and auto-enable opt-in dynamic FFI headers.
+  src_k = bytes_new 1024
+  bytes_push src_k "kernel fn saxpy (out: f32[], a: f32[], b: f32[], n: i64) effects(read, write)\n"
+  bytes_push src_k "  i = gpu_global_id_x\n"
+  bytes_push src_k "  if i < n; out[i] = (a[i] * 2.0f32) + b[i]; end\n"
+  bytes_push src_k "end\n"
+  bytes_push src_k "kernel fn sq (out: f32[], inp: f32[], n: i64) effects(read, write)\n"
+  bytes_push src_k "  i = gpu_global_id_x\n"
+  bytes_push src_k "  if i < n; out[i] = sqrt inp[i]; end\n"
+  bytes_push src_k "end\n"
+  bytes_push src_k "fn main () -> i64 effects(pure)\n"
+  bytes_push src_k "  return 0\n"
+  bytes_push src_k "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src_k) (bytes_len src_k)) 1
+  assert_eq (gpu_embed_count_kernels u) 2
+
+  // macOS ARM64 Mach-O image
+  macho:bytes = ultra_emit_native_arm64_os_profile u 0 (TD_PROF_DEFAULT)
+  assert (macho != 0)
+  moff = gpu_embed_find_in_image (bytes_ptr macho) (bytes_len macho)
+  assert (moff > 0)
+  mp = (bytes_ptr macho) + moff
+  assert_eq (__ge_rd_u32_le mp 8) 1    // kind = 1 (Metal MSL)
+  assert_eq (__ge_rd_u32_le mp 12) 2   // count = 2
+  // Check both kernel names and verified MSL payload inside the Mach-O section
+  m_n0_off = __ge_rd_u32_le mp 24
+  m_n0_len = __ge_rd_u32_le mp 28
+  m_c0_off = __ge_rd_u32_le mp 32
+  m_c0_len = __ge_rd_u32_le mp 36
+  assert_eq m_n0_len 5
+  assert_eq (mem_eq (mp + m_n0_off) "saxpy" 5) 1
+  msl0 = bytes_new (m_c0_len + 1)
+  bytes_push msl0 (mp + m_c0_off) m_c0_len
+  err = bytes_new 256
+  assert_eq (ultra_verify_msl msl0 err) 1
+  assert_eq (_ge_has msl0 "device float*" 13) 1
+  // Auto-enabled dynamic Mach-O (contains LC_DYLD_CHAINED_FIXUPS `_dlopen`)
+  assert_eq (_ge_has macho "_dlopen" 7) 1
+
+  // Linux x86-64 ELF64 image
+  elf:bytes = ultra_emit_native_x86_64_mode_profile u 0 (TD_PROF_DEFAULT)
+  assert (elf != 0)
+  assert_eq (elf_validate_x86_64_dyn (bytes_ptr elf) (bytes_len elf)) 1
+  eoff = gpu_embed_find_in_image (bytes_ptr elf) (bytes_len elf)
+  assert (eoff > 0)
+  ep = (bytes_ptr elf) + eoff
+  assert_eq (__ge_rd_u32_le ep 8) 2    // kind = 2 (CUDA PTX)
+  assert_eq (__ge_rd_u32_le ep 12) 2   // count = 2
+  e_c1_off = __ge_rd_u32_le ep (24 + 16 + 8)
+  e_c1_len = __ge_rd_u32_le ep (24 + 16 + 12)
+  ptx1 = bytes_new (e_c1_len + 1)
+  bytes_push ptx1 (ep + e_c1_off) e_c1_len
+  assert_eq (ultra_verify_ptx ptx1 err) 1
+  assert_eq (_ge_has ptx1 "sqrt.rn.f32" 11) 1
+
+  // 2. No-kernel program MUST have zero embedded GPU sections, remain static, and be byte-identical.
+  src_plain = bytes_new 256
+  bytes_push src_plain "fn main () -> i64 effects(pure)\n"
+  bytes_push src_plain "  return 42\n"
+  bytes_push src_plain "end\n"
+  u_p:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_p (bytes_ptr src_plain) (bytes_len src_plain)) 1
+  assert_eq (gpu_embed_count_kernels u_p) 0
+
+  m_plain1:bytes = ultra_emit_native_arm64_os_profile u_p 0 (TD_PROF_DEFAULT)
+  m_plain2:bytes = ultra_emit_native_arm64_os_profile u_p 0 (TD_PROF_DEFAULT)
+  assert (m_plain1 != 0 && m_plain2 != 0)
+  assert_eq (gpu_embed_find_in_image (bytes_ptr m_plain1) (bytes_len m_plain1)) (-1)
+  assert_eq (bytes_len m_plain1) (bytes_len m_plain2)
+  assert_eq (mem_eq (bytes_ptr m_plain1) (bytes_ptr m_plain2) (bytes_len m_plain1)) 1
+  assert_eq (_ge_has m_plain1 "_dlopen" 7) 0
+
+  e_plain:bytes = ultra_emit_native_x86_64_mode_profile u_p 0 (TD_PROF_DEFAULT)
+  assert (e_plain != 0)
+  assert_eq (elf_validate_x86_64 (bytes_ptr e_plain) (bytes_len e_plain)) 1
+  assert_eq (elf_validate_x86_64_dyn (bytes_ptr e_plain) (bytes_len e_plain)) 0
+  assert_eq (gpu_embed_find_in_image (bytes_ptr e_plain) (bytes_len e_plain)) (-1)
+end
+
+test gpu_embed_fail_closed_on_invalid_metal_f64_kernel
+  // A `kernel fn` using live `f64` MUST fail macOS ARM64 native compilation with an explicit
+  // diagnostic in `u.err_buf` (never silently drop the kernel or emit broken MSL).
+  src_bad = bytes_new 512
+  bytes_push src_bad "kernel fn bad_f64 (out: f64[], a: f64[], n: i64) effects(read, write)\n"
+  bytes_push src_bad "  i = gpu_global_id_x\n"
+  bytes_push src_bad "  if i < n; out[i] = a[i] * 2.0; end\n"
+  bytes_push src_bad "end\n"
+  bytes_push src_bad "fn main () -> i64 effects(pure)\n"
+  bytes_push src_bad "  return 0\n"
+  bytes_push src_bad "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src_bad) (bytes_len src_bad)) 1
+  bad_macho:bytes = ultra_emit_native_arm64_os_profile u 0 (TD_PROF_DEFAULT)
+  assert_eq bad_macho 0
+  assert ((ultra_err_len u) > 0)
+  assert ((mem_find (ultra_err_ptr u) (ultra_err_len u) "f64" 3) >= 0)
+
+  // Meanwhile, the exact same `f64` kernel IS valid on Linux x86-64 (PTX supports f64)!
+  ok_elf:bytes = ultra_emit_native_x86_64_mode_profile u 0 (TD_PROF_DEFAULT)
+  assert (ok_elf != 0)
+  assert ((gpu_embed_find_in_image (bytes_ptr ok_elf) (bytes_len ok_elf)) > 0)
+end
+
+test gpu_embed_live_metal_pipeline_embedded
+  if (metal_available) == 0
+    return 0
+  end
+
+  // Inspect embedded MSL kernels compiled directly into THIS test binary!
+  assert_eq (metal_embedded_count) 2
+  n0:bytes = metal_embedded_name 0
+  n1:bytes = metal_embedded_name 1
+  assert (n0 != 0 && n1 != 0)
+  assert_eq (str_eq (bytes_ptr n0) (bytes_len n0) "embed_vec_fma_f32") 1
+  assert_eq (str_eq (bytes_ptr n1) (bytes_len n1) "embed_vec_add_i64") 1
+  assert_eq (metal_embedded_name 2) 0
+  assert_eq (metal_embedded_kernel "does_not_exist") 0
+
+  msl_f32:bytes = metal_embedded_kernel "embed_vec_fma_f32"
+  assert (msl_f32 != 0)
+  assert_eq (_ge_has msl_f32 "device float*" 13) 1
+
+  ctx:MetalCtx = metal_open
+  assert (ctx != 0)
+
+  // 1. Launch embedded `embed_vec_fma_f32` live on Apple GPU (4096/4096 bit-exact)
+  pso = metal_pipeline_embedded ctx "embed_vec_fma_f32"
+  assert (pso != 0)
+  assert_eq (metal_pipeline_embedded ctx "does_not_exist") 0
+
+  n = 4096
+  ha = array f32 4096
+  hb = array f32 4096
+  ho = array f32 4096
+  for i in 0..n
+    ha[i] = (f32_from_i64 (i - 2048)) * 0.25f32
+    hb[i] = (f32_from_i64 ((i % 97) - 48)) * 0.125f32
+    ho[i] = f32_from_bits 0xDEADBEEF
+  end
+  b_out = metal_buffer_from_f32 ctx ho n
+  b_a   = metal_buffer_from_f32 ctx ha n
+  b_b   = metal_buffer_from_f32 ctx hb n
+  assert (b_out != 0 && b_a != 0 && b_b != 0)
+  bufs = vec_new 4
+  vec_push bufs b_out; vec_push bufs b_a; vec_push bufs b_b
+  scalars = vec_new 2
+  vec_push scalars n
+  assert_eq (metal_launch ctx pso 16 256 bufs scalars) 0
+  assert_eq (metal_buffer_read_f32 ctx b_out ho n) 0
+  for i in 0..n
+    exp:f32 = (ha[i] * 2.0f32) + hb[i]
+    assert_eq (f32_bits ho[i]) (f32_bits exp)
+  end
+  metal_release ctx b_b
+  metal_release ctx b_a
+  metal_release ctx b_out
+  metal_release ctx pso
+
+  // 2. Launch second embedded kernel `embed_vec_add_i64` using typed i64 buffer helpers
+  pso2 = metal_pipeline_embedded ctx "embed_vec_add_i64"
+  assert (pso2 != 0)
+  ia = array i64 256
+  ib = array i64 256
+  io_arr = array i64 256
+  for i in 0..256
+    ia[i] = (i * 13) - 50
+    ib[i] = (i * 7) + 19
+    io_arr[i] = 0
+  end
+  bi_out = metal_buffer_from_i64 ctx io_arr 256
+  bi_a   = metal_buffer_from_i64 ctx ia 256
+  bi_b   = metal_buffer_from_i64 ctx ib 256
+  bufs2 = vec_new 4
+  vec_push bufs2 bi_out; vec_push bufs2 bi_a; vec_push bufs2 bi_b
+  scalars2 = vec_new 2
+  vec_push scalars2 256
+  assert_eq (metal_launch ctx pso2 1 256 bufs2 scalars2) 0
+  assert_eq (metal_buffer_read_i64 ctx bi_out io_arr 256) 0
+  for i in 0..256
+    assert_eq io_arr[i] (ia[i] + ib[i])
+  end
+  metal_release ctx bi_b
+  metal_release ctx bi_a
+  metal_release ctx bi_out
+  metal_release ctx pso2
+  metal_close ctx
+end
+
+test gpu_embed_live_cuda_module_load_embedded
+  if (cuda_available) == 0
+    return 0
+  end
+
+  // Inspect embedded PTX kernels compiled directly into THIS Linux x86-64 test binary!
+  assert_eq (cuda_embedded_count) 2
+  n0:bytes = cuda_embedded_name 0
+  n1:bytes = cuda_embedded_name 1
+  assert (n0 != 0 && n1 != 0)
+  assert_eq (str_eq (bytes_ptr n0) (bytes_len n0) "embed_vec_fma_f32") 1
+  assert_eq (str_eq (bytes_ptr n1) (bytes_len n1) "embed_vec_add_i64") 1
+  assert_eq (cuda_embedded_name 2) 0
+  assert_eq (cuda_embedded_kernel "does_not_exist") 0
+
+  ptx_f32:bytes = cuda_embedded_kernel "embed_vec_fma_f32"
+  assert (ptx_f32 != 0)
+  assert_eq (_ge_has ptx_f32 "ld.global.f32" 13) 1
+
+  c:CudaCtx = cuda_init
+  assert (c != 0)
+  assert_eq (cuda_set_current c) 0
+
+  mod_h = cuda_module_load_embedded c "embed_vec_fma_f32"
+  assert (mod_h != 0)
+  assert_eq (cuda_module_load_embedded c "does_not_exist") 0
+
+  n = 4096
+  ha = array f32 4096
+  hb = array f32 4096
+  ho = array f32 4096
+  for i in 0..n
+    ha[i] = (f32_from_i64 (i - 2048)) * 0.25f32
+    hb[i] = (f32_from_i64 ((i % 97) - 48)) * 0.125f32
+    ho[i] = f32_from_bits 0xDEADBEEF
+  end
+  d_out = cuda_buffer_from_f32 c ho n
+  d_a   = cuda_buffer_from_f32 c ha n
+  d_b   = cuda_buffer_from_f32 c hb n
+  assert (d_out != 0 && d_a != 0 && d_b != 0)
+
+  arg_vals = array i64 4
+  arg_vals[0] = d_out; arg_vals[1] = d_a; arg_vals[2] = d_b; arg_vals[3] = n
+  arg_ptrs = array i64 4
+  for ai in 0..4; arg_ptrs[ai] = arg_vals + (ai * 8); end
+
+  assert_eq (cuda_launch c mod_h "embed_vec_fma_f32" 16 256 arg_ptrs) 0
+  assert_eq (cuda_sync c) 0
+  assert_eq (cuda_buffer_read_f32 c d_out ho n) 0
+  for i in 0..n
+    exp:f32 = (ha[i] * 2.0f32) + hb[i]
+    assert_eq (f32_bits ho[i]) (f32_bits exp)
+  end
+
+  cuda_mem_free c d_b
+  cuda_mem_free c d_a
+  cuda_mem_free c d_out
+  cuda_module_unload c mod_h
+  cuda_destroy c
+end

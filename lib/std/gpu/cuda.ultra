@@ -278,3 +278,125 @@ fn cuda_destroy (c:CudaCtx) -> i64 effects(read,write,alloc,io)
     c.lib = 0
   end
   return 0
+
+// =============================================================================
+// Embedded Single-Source PTX Kernel Lookup & Typed Buffer Helpers
+// =============================================================================
+
+fn __cu_embed_u32 (p, off) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+fn __cu_cstr_len (p) -> i64 effects(read)
+  if p == 0; return 0; end
+  n = 0
+  while (ptr_read_u8 p n) != 0 && n < 4096
+    n += 1
+  end
+  return n
+
+fn __cu_embed_base () -> i64 effects(read)
+  bp = gpu_embed_ptr
+  if bp == 0; return 0; end
+  if (ptr_read_u8 bp 0) != 'U' || (ptr_read_u8 bp 1) != 'G' || (ptr_read_u8 bp 2) != 'P' || (ptr_read_u8 bp 3) != 'U'
+    return 0
+  end
+  if (__cu_embed_u32 bp 4) != 1 || (__cu_embed_u32 bp 8) != 2
+    return 0
+  end
+  return bp
+
+// Return the number of compile-time embedded PTX `kernel fn`s in this executable (0 if none).
+fn cuda_embedded_count () -> i64 effects(read)
+  bp = __cu_embed_base
+  if bp == 0; return 0; end
+  return __cu_embed_u32 bp 12
+
+// Return the `idx`-th embedded kernel name as a `bytes` buffer, or 0 if out of range.
+fn cuda_embedded_name (idx) -> bytes effects(read,write,alloc)
+  bp = __cu_embed_base
+  if bp == 0 || idx < 0; return 0; end
+  cnt = __cu_embed_u32 bp 12
+  if idx >= cnt; return 0; end
+  eoff = 24 + (idx * 16)
+  noff = __cu_embed_u32 bp eoff
+  nlen = __cu_embed_u32 bp (eoff + 4)
+  out = bytes_new (nlen + 1)
+  if nlen > 0
+    bytes_push out (bp + noff) nlen
+  end
+  return out
+
+// Look up the compile-time embedded PTX source for kernel `name_p` (NUL-terminated string).
+// Returns a newly allocated `bytes` buffer containing the verified PTX source, or 0 if not found.
+fn cuda_embedded_kernel (name_p) -> bytes effects(read,write,alloc)
+  bp = __cu_embed_base
+  if bp == 0 || name_p == 0; return 0; end
+  want_len = __cu_cstr_len name_p
+  cnt = __cu_embed_u32 bp 12
+  for i in 0..cnt
+    eoff = 24 + (i * 16)
+    noff = __cu_embed_u32 bp eoff
+    nlen = __cu_embed_u32 bp (eoff + 4)
+    if nlen == want_len && (mem_eq (bp + noff) name_p want_len) != 0
+      coff = __cu_embed_u32 bp (eoff + 8)
+      clen = __cu_embed_u32 bp (eoff + 12)
+      out = bytes_new (clen + 1)
+      if clen > 0
+        bytes_push out (bp + coff) clen
+      end
+      return out
+    end
+  end
+  return 0
+
+// Look up embedded PTX for `name_p` and JIT-load it into a `CUmodule` handle (0 on failure).
+fn cuda_module_load_embedded (c:CudaCtx, name_p) -> i64 effects(read,write,alloc,io)
+  if c == 0 || name_p == 0; return 0; end
+  ptx:bytes = cuda_embedded_kernel name_p
+  if ptx == 0
+    c.last_rc = -1
+    return 0
+  end
+  return cuda_module_load_ptx c ptx
+
+// Allocate device memory for `count` `f32` elements and copy `src[0..count]` to GPU (when `src != 0`).
+fn cuda_buffer_from_f32 (c:CudaCtx, src:f32[], count) -> i64 effects(read,write,alloc,io)
+  if c == 0 || count <= 0; return 0; end
+  nbytes = count * 4
+  dptr = cuda_mem_alloc c nbytes
+  if dptr == 0; return 0; end
+  if src != 0
+    if (cuda_memcpy_htod c dptr src nbytes) != 0
+      cuda_mem_free c dptr
+      return 0
+    end
+  end
+  return dptr
+
+// Allocate device memory for `count` `i64` elements and copy `src[0..count]` to GPU (when `src != 0`).
+fn cuda_buffer_from_i64 (c:CudaCtx, src:i64[], count) -> i64 effects(read,write,alloc,io)
+  if c == 0 || count <= 0; return 0; end
+  nbytes = count * 8
+  dptr = cuda_mem_alloc c nbytes
+  if dptr == 0; return 0; end
+  if src != 0
+    if (cuda_memcpy_htod c dptr src nbytes) != 0
+      cuda_mem_free c dptr
+      return 0
+    end
+  end
+  return dptr
+
+// Copy `count` `f32` elements from GPU device pointer `dptr` into host array `dst`.
+fn cuda_buffer_read_f32 (c:CudaCtx, dptr, dst:f32[], count) -> i64 effects(read,write,alloc,io)
+  if c == 0 || dptr == 0 || dst == 0 || count <= 0; return -1; end
+  return cuda_memcpy_dtoh c dst dptr (count * 4)
+
+// Copy `count` `i64` elements from GPU device pointer `dptr` into host array `dst`.
+fn cuda_buffer_read_i64 (c:CudaCtx, dptr, dst:i64[], count) -> i64 effects(read,write,alloc,io)
+  if c == 0 || dptr == 0 || dst == 0 || count <= 0; return -1; end
+  return cuda_memcpy_dtoh c dst dptr (count * 8)

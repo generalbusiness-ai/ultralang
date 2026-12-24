@@ -1,0 +1,121 @@
+// Single-Source NVIDIA CUDA GPU Compute Example (RFD0031)
+//
+// Declares a GPU `kernel fn` and host `fn main()` in ONE `.ultra` file.
+// Compile with plain native build — no `--target ptx` step, no runtime file read,
+// and no external nvcc/CUDA toolkit:
+//
+//   ultrac build --target linux-x86_64 --lib-dir lib \
+//     -o /tmp/cuda_single_source examples/cuda_single_source/main.ultra
+//   /tmp/cuda_single_source
+//
+// At compile time, `ultrac` lowers every `kernel fn` to verified PTX 7.5 (`sm_75`)
+// and embeds it in the ELF64 `.rodata.ultragpu` section (`UGPU` bundle).
+// At runtime, `cuda_module_load_embedded(c, "vec_fma_f32")` reads it straight from
+// read-only memory and JIT-loads it via `libcuda.so.1`.
+
+use std/gpu/cuda
+
+kernel fn vec_fma_f32 (out: f32[], a: f32[], b: f32[], n: i64) effects(read, write)
+  i = gpu_global_id_x
+  if i < n
+    out[i] = (a[i] * 2.0f32) + b[i]
+  end
+end
+
+fn main () -> i64 effects(read, write, alloc, io)
+  if (cuda_available) == 0
+    io_write 1 "cuda_single_source: NVIDIA CUDA unavailable on this host (graceful exit)\n" 73
+    return 0
+  end
+
+  c:CudaCtx = cuda_init
+  if c == 0
+    io_write 2 "cuda_single_source: cuda_init failed\n" 37
+    return 1
+  end
+  if (cuda_set_current c) != 0
+    io_write 2 "cuda_single_source: cuda_set_current failed\n" 44
+    cuda_destroy c
+    return 1
+  end
+
+  dname = bytes_new 128
+  cuda_device_name c dname
+  io_write 1 "cuda_single_source: device = " 29
+  io_write 1 (bytes_ptr dname) (bytes_len dname)
+  io_write 1 "\n" 1
+
+  mod_h = cuda_module_load_embedded c "vec_fma_f32"
+  if mod_h == 0
+    jl:bytes = c.jit_log
+    io_write 2 "cuda_single_source: module load failed: " 40
+    io_write 2 (bytes_ptr jl) (bytes_len jl)
+    io_write 2 "\n" 1
+    cuda_destroy c
+    return 1
+  end
+
+  n = 4096
+  ha = array f32 4096
+  hb = array f32 4096
+  ho = array f32 4096
+  for i in 0..n
+    ha[i] = (f32_from_i64 (i - 2048)) * 0.25f32
+    hb[i] = (f32_from_i64 ((i % 97) - 48)) * 0.125f32
+    ho[i] = f32_from_bits 0xDEADBEEF
+  end
+
+  d_out = cuda_buffer_from_f32 c ho n
+  d_a   = cuda_buffer_from_f32 c ha n
+  d_b   = cuda_buffer_from_f32 c hb n
+  if d_out == 0 || d_a == 0 || d_b == 0
+    io_write 2 "cuda_single_source: device allocation failed\n" 45
+    cuda_module_unload c mod_h
+    cuda_destroy c
+    return 1
+  end
+
+  arg_vals = array i64 4
+  arg_vals[0] = d_out
+  arg_vals[1] = d_a
+  arg_vals[2] = d_b
+  arg_vals[3] = n
+  arg_ptrs = array i64 4
+  arg_ptrs[0] = arg_vals
+  arg_ptrs[1] = arg_vals + 8
+  arg_ptrs[2] = arg_vals + 16
+  arg_ptrs[3] = arg_vals + 24
+
+  if (cuda_launch c mod_h "vec_fma_f32" 16 256 arg_ptrs) != 0 || (cuda_sync c) != 0
+    io_write 2 "cuda_single_source: launch failed\n" 34
+    cuda_mem_free c d_b
+    cuda_mem_free c d_a
+    cuda_mem_free c d_out
+    cuda_module_unload c mod_h
+    cuda_destroy c
+    return 1
+  end
+
+  cuda_buffer_read_f32 c d_out ho n
+  exact = 0
+  for i in 0..n
+    expected:f32 = (ha[i] * 2.0f32) + hb[i]
+    if (f32_bits ho[i]) == (f32_bits expected)
+      exact += 1
+    end
+  end
+
+  rep = bytes_new 128
+  bytes_push rep "cuda_single_source: vec_fma_f32 "
+  bytes_push_i64 rep exact
+  bytes_push rep "/4096 bit-exact\n"
+  io_write 1 (bytes_ptr rep) (bytes_len rep)
+
+  cuda_mem_free c d_b
+  cuda_mem_free c d_a
+  cuda_mem_free c d_out
+  cuda_module_unload c mod_h
+  cuda_destroy c
+  if exact == n; return 0; end
+  return 1
+end

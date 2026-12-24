@@ -1667,6 +1667,83 @@ fn elf_build_x86_64_dyn_exe_vaddr (code_buf:bytes, data_buf:bytes, base_vaddr, o
 fn elf_build_x86_64_dyn_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) effects(read,write,alloc)
   return elf_build_x86_64_dyn_exe_vaddr code_buf data_buf (x64_elf_default_vaddr) out_buf
 
+// Emits a dynamically linked Linux x86-64 ELF64 executable with a named `.rodata.ultragpu`
+// section header pointing at `data_buf[gpu_off .. gpu_off + gpu_len)` for embedded PTX kernels.
+// Section headers are appended past `PT_LOAD` RW so all runtime load/GOT offsets remain untouched.
+fn elf_build_x86_64_dyn_exe_gpu_vaddr (code_buf:bytes, data_buf:bytes, gpu_off, gpu_len, base_vaddr, out_buf:bytes) effects(read,write,alloc)
+  sz = elf_build_x86_64_dyn_exe_vaddr code_buf data_buf base_vaddr out_buf
+  if sz <= 0 || gpu_len <= 0 || gpu_off < 0 || data_buf == 0 || gpu_off + gpu_len > (bytes_len data_buf)
+    return sz
+  end
+  code_off = x64_elf_dyn_code_offset
+  code_len = bytes_len code_buf
+  data_len = bytes_len data_buf
+  data_off = code_off + (x64_elf_dyn_data_rel_offset code_len)
+  rw_off = x64_elf_dyn_rw_offset code_len data_len
+
+  // Append `.shstrtab` (51 bytes): "\0.text\0.rodata\0.rodata.ultragpu\0.dynamic\0.shstrtab\0"
+  // Offsets: 0="", 1=".text", 7=".rodata", 15=".rodata.ultragpu", 32=".dynamic", 41=".shstrtab"
+  shstr_off = bytes_len out_buf
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf ".text" 5; bytes_push_u8 out_buf 0
+  bytes_push out_buf ".rodata" 7; bytes_push_u8 out_buf 0
+  bytes_push out_buf ".rodata.ultragpu" 16; bytes_push_u8 out_buf 0
+  bytes_push out_buf ".dynamic" 8; bytes_push_u8 out_buf 0
+  bytes_push out_buf ".shstrtab" 9; bytes_push_u8 out_buf 0
+  shstr_len = (bytes_len out_buf) - shstr_off
+  while ((bytes_len out_buf) & 7) != 0
+    bytes_push_u8 out_buf 0
+  end
+
+  // Append 6 Elf64_Shdr entries (NULL, .text, .rodata, .rodata.ultragpu, .dynamic, .shstrtab)
+  shdr_off = bytes_len out_buf
+  // [0] SHT_NULL
+  __x64_zeros out_buf 64
+  // [1] .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+  __x64_u32_le out_buf 1; __x64_u32_le out_buf 1
+  __x64_u64_le out_buf 6; __x64_u64_le out_buf (base_vaddr + code_off)
+  __x64_u64_le out_buf code_off; __x64_u64_le out_buf code_len
+  __x64_u32_le out_buf 0; __x64_u32_le out_buf 0
+  __x64_u64_le out_buf 16; __x64_u64_le out_buf 0
+  // [2] .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+  __x64_u32_le out_buf 7; __x64_u32_le out_buf 1
+  __x64_u64_le out_buf 2; __x64_u64_le out_buf (base_vaddr + data_off)
+  __x64_u64_le out_buf data_off; __x64_u64_le out_buf gpu_off
+  __x64_u32_le out_buf 0; __x64_u32_le out_buf 0
+  __x64_u64_le out_buf 16; __x64_u64_le out_buf 0
+  // [3] .rodata.ultragpu (SHT_PROGBITS=1, SHF_ALLOC=2)
+  __x64_u32_le out_buf 15; __x64_u32_le out_buf 1
+  __x64_u64_le out_buf 2; __x64_u64_le out_buf (base_vaddr + data_off + gpu_off)
+  __x64_u64_le out_buf (data_off + gpu_off); __x64_u64_le out_buf gpu_len
+  __x64_u32_le out_buf 0; __x64_u32_le out_buf 0
+  __x64_u64_le out_buf 8; __x64_u64_le out_buf 0
+  // [4] .dynamic (SHT_DYNAMIC=6, SHF_ALLOC|SHF_WRITE=3, entsize=16)
+  __x64_u32_le out_buf 32; __x64_u32_le out_buf 6
+  __x64_u64_le out_buf 3; __x64_u64_le out_buf (base_vaddr + rw_off)
+  __x64_u64_le out_buf rw_off; __x64_u64_le out_buf 176
+  __x64_u32_le out_buf 0; __x64_u32_le out_buf 0
+  __x64_u64_le out_buf 8; __x64_u64_le out_buf 16
+  // [5] .shstrtab (SHT_STRTAB=3)
+  __x64_u32_le out_buf 41; __x64_u32_le out_buf 3
+  __x64_u64_le out_buf 0; __x64_u64_le out_buf 0
+  __x64_u64_le out_buf shstr_off; __x64_u64_le out_buf shstr_len
+  __x64_u32_le out_buf 0; __x64_u32_le out_buf 0
+  __x64_u64_le out_buf 1; __x64_u64_le out_buf 0
+
+  // Patch Elf64_Ehdr: e_shoff (40), e_shentsize (58)=64, e_shnum (60)=6, e_shstrndx (62)=5
+  ep = bytes_ptr out_buf
+  for bi in 0..8
+    ptr_write_u8 ep (40 + bi) ((shdr_off >> (bi * 8)) & 255)
+  end
+  ptr_write_u8 ep 58 64; ptr_write_u8 ep 59 0
+  ptr_write_u8 ep 60 6;  ptr_write_u8 ep 61 0
+  ptr_write_u8 ep 62 5;  ptr_write_u8 ep 63 0
+
+  return bytes_len out_buf
+
+fn elf_build_x86_64_dyn_exe_gpu (code_buf:bytes, data_buf:bytes, gpu_off, gpu_len, out_buf:bytes) effects(read,write,alloc)
+  return elf_build_x86_64_dyn_exe_gpu_vaddr code_buf data_buf gpu_off gpu_len (x64_elf_default_vaddr) out_buf
+
 // Structural validator for dynamically linked Linux x86-64 ELF64 executables:
 // checks base ELF64 invariants plus PT_INTERP, PT_DYNAMIC, and RW PT_LOAD.
 fn elf_validate_x86_64_dyn (buf_ptr, buf_len) effects(read)

@@ -433,3 +433,144 @@ fn metal_launch (ctx:MetalCtx, pso, grid_x, block_x, bufs:vec, scalars:vec) -> i
   if rc != 0; return rc; end
   return metal_sync ctx
 end
+
+// =============================================================================
+// Embedded Single-Source MSL Kernel Lookup & Typed Buffer Helpers
+// =============================================================================
+
+fn __mt_embed_u32 (p, off) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn __mt_cstr_len (p) -> i64 effects(read)
+  if p == 0; return 0; end
+  n = 0
+  while (ptr_read_u8 p n) != 0 && n < 4096
+    n += 1
+  end
+  return n
+end
+
+fn __mt_embed_base () -> i64 effects(read)
+  bp = gpu_embed_ptr
+  if bp == 0; return 0; end
+  if (ptr_read_u8 bp 0) != 'U' || (ptr_read_u8 bp 1) != 'G' || (ptr_read_u8 bp 2) != 'P' || (ptr_read_u8 bp 3) != 'U'
+    return 0
+  end
+  if (__mt_embed_u32 bp 4) != 1 || (__mt_embed_u32 bp 8) != 1
+    return 0
+  end
+  return bp
+end
+
+// Return the number of compile-time embedded MSL `kernel fn`s in this executable (0 if none).
+fn metal_embedded_count () -> i64 effects(read)
+  bp = __mt_embed_base
+  if bp == 0; return 0; end
+  return __mt_embed_u32 bp 12
+end
+
+// Return the `idx`-th embedded kernel name as a `bytes` buffer, or 0 if out of range.
+fn metal_embedded_name (idx) -> bytes effects(read,write,alloc)
+  bp = __mt_embed_base
+  if bp == 0 || idx < 0; return 0; end
+  cnt = __mt_embed_u32 bp 12
+  if idx >= cnt; return 0; end
+  eoff = 24 + (idx * 16)
+  noff = __mt_embed_u32 bp eoff
+  nlen = __mt_embed_u32 bp (eoff + 4)
+  out = bytes_new (nlen + 1)
+  if nlen > 0
+    bytes_push out (bp + noff) nlen
+  end
+  return out
+end
+
+// Look up the compile-time embedded MSL source for kernel `name_p` (NUL-terminated string).
+// Returns a newly allocated `bytes` buffer containing the verified MSL source, or 0 if not found.
+fn metal_embedded_kernel (name_p) -> bytes effects(read,write,alloc)
+  bp = __mt_embed_base
+  if bp == 0 || name_p == 0; return 0; end
+  want_len = __mt_cstr_len name_p
+  cnt = __mt_embed_u32 bp 12
+  for i in 0..cnt
+    eoff = 24 + (i * 16)
+    noff = __mt_embed_u32 bp eoff
+    nlen = __mt_embed_u32 bp (eoff + 4)
+    if nlen == want_len && (mem_eq (bp + noff) name_p want_len) != 0
+      coff = __mt_embed_u32 bp (eoff + 8)
+      clen = __mt_embed_u32 bp (eoff + 12)
+      out = bytes_new (clen + 1)
+      if clen > 0
+        bytes_push out (bp + coff) clen
+      end
+      return out
+    end
+  end
+  return 0
+end
+
+// Look up embedded MSL for `name_p`, compile via Metal.framework, and return its compute pipeline
+// state (`MTLComputePipelineState*`). Returns 0 on failure (diagnostic in `metal_last_error ctx`).
+fn metal_pipeline_embedded (ctx:MetalCtx, name_p) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || name_p == 0; return 0; end
+  msl:bytes = metal_embedded_kernel name_p
+  if msl == 0
+    __mt_set_err ctx "metal: embedded kernel not found" 32
+    return 0
+  end
+  lib = metal_compile_library ctx msl
+  if lib == 0
+    return 0
+  end
+  nlen = __mt_cstr_len name_p
+  pso = metal_pipeline ctx lib name_p nlen
+  metal_release ctx lib
+  return pso
+end
+
+// Allocate a shared `MTLBuffer` sized for `count` `f32` elements and copy `src[0..count]` into it.
+fn metal_buffer_from_f32 (ctx:MetalCtx, src:f32[], count) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || count <= 0; return 0; end
+  nbytes = count * 4
+  buf = metal_buffer_new ctx nbytes
+  if buf == 0; return 0; end
+  if src != 0
+    if (metal_buffer_write ctx buf src nbytes) != 0
+      metal_release ctx buf
+      return 0
+    end
+  end
+  return buf
+end
+
+// Allocate a shared `MTLBuffer` sized for `count` `i64` elements and copy `src[0..count]` into it.
+fn metal_buffer_from_i64 (ctx:MetalCtx, src:i64[], count) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || count <= 0; return 0; end
+  nbytes = count * 8
+  buf = metal_buffer_new ctx nbytes
+  if buf == 0; return 0; end
+  if src != 0
+    if (metal_buffer_write ctx buf src nbytes) != 0
+      metal_release ctx buf
+      return 0
+    end
+  end
+  return buf
+end
+
+// Copy `count` `f32` elements from `MTLBuffer` `buf` into host array `dst`.
+fn metal_buffer_read_f32 (ctx:MetalCtx, buf, dst:f32[], count) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || buf == 0 || dst == 0 || count <= 0; return -1; end
+  return metal_buffer_read ctx buf dst (count * 4)
+end
+
+// Copy `count` `i64` elements from `MTLBuffer` `buf` into host array `dst`.
+fn metal_buffer_read_i64 (ctx:MetalCtx, buf, dst:i64[], count) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || buf == 0 || dst == 0 || count <= 0; return -1; end
+  return metal_buffer_read ctx buf dst (count * 8)
+end

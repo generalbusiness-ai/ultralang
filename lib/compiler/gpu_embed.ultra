@@ -1,0 +1,314 @@
+// Compile-Time Single-Source GPU Kernel Embed Packer & Image Inspector (RFD0031)
+//
+// Packs every `kernel fn` in a compiled `UltraEnv` into a deterministic, 8-byte-aligned
+// read-only `UGPU` bundle embedded directly inside native executables:
+//   - macOS ARM64 (`--target macos-arm64`): Mach-O section `__TEXT,__ultra_gpu` (`kind = 1` MSL)
+//   - Linux x86-64 (`--target linux-x86_64`): ELF64 section `.rodata.ultragpu` (`kind = 2` PTX)
+//
+// Binary `UGPU` layout (little-endian, 8-byte aligned):
+//   [0..4)   magic       = "UGPU" (0x55, 0x47, 0x50, 0x55)
+//   [4..8)   version     = 1
+//   [8..12)  kind        = 1 (Metal MSL) | 2 (CUDA PTX)
+//   [12..16) count       = number of embedded kernels (N)
+//   [16..20) total_bytes = total byte length of bundle (8-byte multiple)
+//   [20..24) reserved    = 0
+//   [24 + i*16 .. +16)   entry[i]: u32 name_off, u32 name_len, u32 code_off, u32 code_len
+//   payload              NUL-terminated kernel names and verified MSL/PTX texts
+//
+// Fail-closed: if any `kernel fn` fails backend emission or structural verification
+// (`ultra_verify_msl` / `ultra_verify_ptx`), returns 0 with the diagnostic in `err`.
+
+use compiler/ir
+use compiler/target_desc
+use compiler/metal
+use compiler/ptx
+use compiler/ptx_verify
+
+fn __ge_u32_le (out:bytes, v) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 24) & 255)
+  return 0
+
+fn __ge_patch_u32_le (out:bytes, off, v) -> i64 effects(read,write)
+  p = bytes_ptr out
+  ptr_write_u8 p off (v & 255)
+  ptr_write_u8 p (off + 1) ((v >> 8) & 255)
+  ptr_write_u8 p (off + 2) ((v >> 16) & 255)
+  ptr_write_u8 p (off + 3) ((v >> 24) & 255)
+  return 0
+
+fn __ge_rd_u16_le (p, off) -> i64 effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8)
+
+fn __ge_rd_u32_le (p, off) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+fn __ge_rd_u64_le (p, off) -> i64 effects(read)
+  lo = __ge_rd_u32_le p off
+  hi = __ge_rd_u32_le p (off + 4)
+  return lo | (hi << 32)
+
+// Count `kernel fn` declarations in `u` (0 when no kernels are declared).
+fn gpu_embed_count_kernels (u:UltraEnv) -> i64 effects(read)
+  if u == 0
+    return 0
+  end
+  fik:vec = u.fn_is_kernel
+  if fik == 0
+    return 0
+  end
+  n = 0
+  flim = u.fn_count
+  klen = vec_len fik
+  for fid in 0..flim
+    if fid < klen && fik[fid] != 0
+      n += 1
+    end
+  end
+  return n
+
+// Internal: pack emitted kernel texts (`names` / `codes`) into a `UGPU` bundle in `out`.
+fn __ge_pack_bundle (kind, fnb_p, fno:vec, fnl:vec, kfids:vec, code_buf:bytes, code_offs:vec, code_lens:vec, out:bytes) -> i64 effects(read,write,alloc)
+  n_k = vec_len kfids
+  bytes_clear out
+
+  // Header (24 bytes)
+  bytes_push out "UGPU" 4
+  __ge_u32_le out 1
+  __ge_u32_le out kind
+  __ge_u32_le out n_k
+  __ge_u32_le out 0
+  __ge_u32_le out 0
+
+  // Reserve entry directory (n_k * 16 bytes)
+  dir_base = bytes_len out
+  for i in 0..n_k
+    __ge_u32_le out 0
+    __ge_u32_le out 0
+    __ge_u32_le out 0
+    __ge_u32_le out 0
+  end
+
+  cb_p = bytes_ptr code_buf
+  for i in 0..n_k
+    fid = kfids[i]
+    np = fnb_p + fno[fid]
+    nl = fnl[fid]
+    n_off = bytes_len out
+    if nl > 0
+      bytes_push out np nl
+    end
+    bytes_push_u8 out 0
+
+    co = code_offs[i]
+    cl = code_lens[i]
+    c_off = bytes_len out
+    if cl > 0
+      bytes_push out (cb_p + co) cl
+    end
+    bytes_push_u8 out 0
+
+    eoff = dir_base + (i * 16)
+    __ge_patch_u32_le out eoff n_off
+    __ge_patch_u32_le out (eoff + 4) nl
+    __ge_patch_u32_le out (eoff + 8) c_off
+    __ge_patch_u32_le out (eoff + 12) cl
+  end
+
+  while ((bytes_len out) & 7) != 0
+    bytes_push_u8 out 0
+  end
+  __ge_patch_u32_le out 16 (bytes_len out)
+  return 1
+
+// Emit and verify every `kernel fn` in `u` as Apple Metal Shading Language (MSL)
+// and pack into a `UGPU` bundle (`kind = 1`). Fail-closed: returns 0 with error in `err`.
+fn gpu_embed_build_metal (u:UltraEnv, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  fik:vec = u.fn_is_kernel
+  if fik == 0
+    return 0
+  end
+  fnb:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  fnp_base = bytes_ptr fnb
+
+  kfids = vec_new 8
+  code_buf = bytes_new 4096
+  code_offs = vec_new 8
+  code_lens = vec_new 8
+  one_msl = bytes_new 2048
+
+  flim = u.fn_count
+  klen = vec_len fik
+  for fid in 0..flim
+    if fid < klen && fik[fid] != 0
+      bytes_clear one_msl
+      ultra_metal_emit_header one_msl
+      if (ultra_emit_metal_fn u fid (fnp_base + fno[fid]) fnl[fid] one_msl err) == 0
+        return 0
+      end
+      if (ultra_verify_msl one_msl err) == 0
+        return 0
+      end
+      vec_push kfids fid
+      vec_push code_offs (bytes_len code_buf)
+      vec_push code_lens (bytes_len one_msl)
+      bytes_push code_buf (bytes_ptr one_msl) (bytes_len one_msl)
+    end
+  end
+  if (vec_len kfids) == 0
+    return 0
+  end
+  return __ge_pack_bundle 1 fnp_base fno fnl kfids code_buf code_offs code_lens out
+
+// Emit and verify every `kernel fn` in `u` as NVIDIA CUDA PTX (honoring `profile_id`)
+// and pack into a `UGPU` bundle (`kind = 2`). Fail-closed: returns 0 with error in `err`.
+fn gpu_embed_build_ptx (u:UltraEnv, profile_id, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  fik:vec = u.fn_is_kernel
+  if fik == 0
+    return 0
+  end
+  fnb:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  fnp_base = bytes_ptr fnb
+
+  td:TargetDesc = target_desc_for 12 profile_id
+  pver = if td != 0 && td.ptx_ver >= 65 then td.ptx_ver else 75 end
+  sm = if td != 0 && td.sm_arch >= 50 then td.sm_arch else 75 end
+
+  kfids = vec_new 8
+  code_buf = bytes_new 4096
+  code_offs = vec_new 8
+  code_lens = vec_new 8
+  one_ptx = bytes_new 2048
+
+  flim = u.fn_count
+  klen = vec_len fik
+  for fid in 0..flim
+    if fid < klen && fik[fid] != 0
+      bytes_clear one_ptx
+      ultra_ptx_emit_header one_ptx pver sm
+      if (ultra_emit_ptx_fn u fid (fnp_base + fno[fid]) fnl[fid] one_ptx err) == 0
+        return 0
+      end
+      if (ultra_verify_ptx one_ptx err) == 0
+        return 0
+      end
+      vec_push kfids fid
+      vec_push code_offs (bytes_len code_buf)
+      vec_push code_lens (bytes_len one_ptx)
+      bytes_push code_buf (bytes_ptr one_ptx) (bytes_len one_ptx)
+    end
+  end
+  if (vec_len kfids) == 0
+    return 0
+  end
+  return __ge_pack_bundle 2 fnp_base fno fnl kfids code_buf code_offs code_lens out
+
+// Validate a `UGPU` bundle starting at `bp` within `max_len` bytes. Returns 1 if valid, 0 otherwise.
+fn gpu_embed_validate_bundle (bp, max_len) -> i64 effects(read)
+  if bp == 0 || max_len < 24
+    return 0
+  end
+  if (ptr_read_u8 bp 0) != 'U' || (ptr_read_u8 bp 1) != 'G' || (ptr_read_u8 bp 2) != 'P' || (ptr_read_u8 bp 3) != 'U'
+    return 0
+  end
+  ver = __ge_rd_u32_le bp 4
+  kind = __ge_rd_u32_le bp 8
+  cnt = __ge_rd_u32_le bp 12
+  tot = __ge_rd_u32_le bp 16
+  if ver != 1 || (kind != 1 && kind != 2) || cnt <= 0 || tot < 24 + (cnt * 16) || tot > max_len
+    return 0
+  end
+  for i in 0..cnt
+    eoff = 24 + (i * 16)
+    no = __ge_rd_u32_le bp eoff
+    nl = __ge_rd_u32_le bp (eoff + 4)
+    co = __ge_rd_u32_le bp (eoff + 8)
+    cl = __ge_rd_u32_le bp (eoff + 12)
+    if no < 24 + (cnt * 16) || no + nl >= tot || co < 24 + (cnt * 16) || co + cl >= tot
+      return 0
+    end
+  end
+  return 1
+
+// Locate the embedded GPU kernel section in a raw Mach-O (`__TEXT,__ultra_gpu`) or
+// ELF64 (`.rodata.ultragpu`) executable image. Returns the validated `UGPU` bundle
+// file offset, or -1 if no embedded GPU section is present.
+fn gpu_embed_find_in_image (img_p, img_len) -> i64 effects(read)
+  if img_p == 0 || img_len < 64
+    return -1
+  end
+  magic = __ge_rd_u32_le img_p 0
+  if magic == 0xfeedfacf
+    // Mach-O 64-bit: walk LC_SEGMENT_64 (0x19) commands for `__TEXT` / `__ultra_gpu`.
+    ncmds = __ge_rd_u32_le img_p 16
+    sizeofcmds = __ge_rd_u32_le img_p 20
+    if 32 + sizeofcmds > img_len
+      return -1
+    end
+    off = 32
+    for ci in 0..ncmds
+      if off + 8 > 32 + sizeofcmds; break; end
+      cmd = __ge_rd_u32_le img_p off
+      cmdsize = __ge_rd_u32_le img_p (off + 4)
+      if cmdsize < 8 || off + cmdsize > 32 + sizeofcmds; break; end
+      if cmd == 0x19 && cmdsize >= 72
+        nsects = __ge_rd_u32_le img_p (off + 64)
+        soff = off + 72
+        for si in 0..nsects
+          if soff + 80 > off + cmdsize; break; end
+          if (mem_eq (img_p + soff) "__ultra_gpu" 11) != 0 && (ptr_read_u8 img_p (soff + 11)) == 0 && (mem_eq (img_p + soff + 16) "__TEXT" 6) != 0
+            sec_sz = __ge_rd_u64_le img_p (soff + 40)
+            sec_off = __ge_rd_u32_le img_p (soff + 48)
+            if sec_off > 0 && sec_off + sec_sz <= img_len && (gpu_embed_validate_bundle (img_p + sec_off) sec_sz) != 0
+              return sec_off
+            end
+          end
+          soff += 80
+        end
+      end
+      off += cmdsize
+    end
+    return -1
+  end
+  if (ptr_read_u8 img_p 0) == 0x7F && (ptr_read_u8 img_p 1) == 'E' && (ptr_read_u8 img_p 2) == 'L' && (ptr_read_u8 img_p 3) == 'F'
+    // ELF64: walk section headers for `.rodata.ultragpu`.
+    e_shoff = __ge_rd_u64_le img_p 40
+    e_shentsize = __ge_rd_u16_le img_p 58
+    e_shnum = __ge_rd_u16_le img_p 60
+    e_shstrndx = __ge_rd_u16_le img_p 62
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum <= 0 || e_shstrndx >= e_shnum
+      return -1
+    end
+    if e_shoff + (e_shnum * e_shentsize) > img_len
+      return -1
+    end
+    str_sh = e_shoff + (e_shstrndx * e_shentsize)
+    str_off = __ge_rd_u64_le img_p (str_sh + 24)
+    str_sz = __ge_rd_u64_le img_p (str_sh + 32)
+    if str_off + str_sz > img_len
+      return -1
+    end
+    for si in 0..e_shnum
+      sh = e_shoff + (si * e_shentsize)
+      sh_name = __ge_rd_u32_le img_p sh
+      if sh_name + 17 <= str_sz && (mem_eq (img_p + str_off + sh_name) ".rodata.ultragpu" 16) != 0 && (ptr_read_u8 img_p (str_off + sh_name + 16)) == 0
+        sec_off = __ge_rd_u64_le img_p (sh + 24)
+        sec_sz = __ge_rd_u64_le img_p (sh + 32)
+        if sec_off > 0 && sec_off + sec_sz <= img_len && (gpu_embed_validate_bundle (img_p + sec_off) sec_sz) != 0
+          return sec_off
+        end
+      end
+    end
+    return -1
+  end
+  return -1

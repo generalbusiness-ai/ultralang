@@ -1,0 +1,112 @@
+// Single-Source Apple Metal GPU Compute Example (RFD0031)
+//
+// Declares a GPU `kernel fn` and host `fn main()` in ONE `.ultra` file.
+// Compile with plain native build — no `--target metal` step, no runtime file read,
+// and no external Xcode/metallib toolchain:
+//
+//   ultrac build --target macos-arm64 --lib-dir lib \
+//     -o /tmp/metal_single_source examples/metal_single_source/main.ultra
+//   /tmp/metal_single_source
+//
+// At compile time, `ultrac` lowers every `kernel fn` to verified MSL and embeds it
+// in the executable's Mach-O `__TEXT,__ultra_gpu` section (`UGPU` bundle).
+// At runtime, `metal_pipeline_embedded(ctx, "vec_fma_f32")` reads it straight from
+// read-only memory and compiles it in-process via `Metal.framework`.
+
+use std/gpu/metal
+
+kernel fn vec_fma_f32 (out: f32[], a: f32[], b: f32[], n: i64) effects(read, write)
+  i = gpu_global_id_x
+  if i < n
+    out[i] = (a[i] * 2.0f32) + b[i]
+  end
+end
+
+fn main () -> i64 effects(read, write, alloc, io)
+  if (metal_available) == 0
+    io_write 1 "metal_single_source: Apple Metal unavailable on this host (graceful exit)\n" 74
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  if ctx == 0
+    io_write 2 "metal_single_source: metal_open failed\n" 39
+    return 1
+  end
+
+  dname = bytes_new 128
+  metal_device_name ctx dname
+  io_write 1 "metal_single_source: device = " 30
+  io_write 1 (bytes_ptr dname) (bytes_len dname)
+  io_write 1 "\n" 1
+
+  pso = metal_pipeline_embedded ctx "vec_fma_f32"
+  if pso == 0
+    eb:bytes = metal_last_error ctx
+    io_write 2 "metal_single_source: pipeline failed: " 38
+    io_write 2 (bytes_ptr eb) (bytes_len eb)
+    io_write 2 "\n" 1
+    metal_close ctx
+    return 1
+  end
+
+  n = 4096
+  ha = array f32 4096
+  hb = array f32 4096
+  ho = array f32 4096
+  for i in 0..n
+    ha[i] = (f32_from_i64 (i - 2048)) * 0.25f32
+    hb[i] = (f32_from_i64 ((i % 97) - 48)) * 0.125f32
+    ho[i] = f32_from_bits 0xDEADBEEF
+  end
+
+  b_out = metal_buffer_from_f32 ctx ho n
+  b_a   = metal_buffer_from_f32 ctx ha n
+  b_b   = metal_buffer_from_f32 ctx hb n
+  if b_out == 0 || b_a == 0 || b_b == 0
+    io_write 2 "metal_single_source: buffer allocation failed\n" 46
+    metal_release ctx pso
+    metal_close ctx
+    return 1
+  end
+
+  bufs = vec_new 4
+  vec_push bufs b_out
+  vec_push bufs b_a
+  vec_push bufs b_b
+  scalars = vec_new 2
+  vec_push scalars n
+
+  if (metal_launch ctx pso 16 256 bufs scalars) != 0
+    io_write 2 "metal_single_source: launch failed\n" 35
+    metal_release ctx b_b
+    metal_release ctx b_a
+    metal_release ctx b_out
+    metal_release ctx pso
+    metal_close ctx
+    return 1
+  end
+
+  metal_buffer_read_f32 ctx b_out ho n
+  exact = 0
+  for i in 0..n
+    expected:f32 = (ha[i] * 2.0f32) + hb[i]
+    if (f32_bits ho[i]) == (f32_bits expected)
+      exact += 1
+    end
+  end
+
+  rep = bytes_new 128
+  bytes_push rep "metal_single_source: vec_fma_f32 "
+  bytes_push_i64 rep exact
+  bytes_push rep "/4096 bit-exact\n"
+  io_write 1 (bytes_ptr rep) (bytes_len rep)
+
+  metal_release ctx b_b
+  metal_release ctx b_a
+  metal_release ctx b_out
+  metal_release ctx pso
+  metal_close ctx
+  if exact == n; return 0; end
+  return 1
+end
