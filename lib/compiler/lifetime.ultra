@@ -1,7 +1,587 @@
-// Conservative call-local heap proof shared by native and Wasm emission.
-// Unknown effects fail closed: keeping memory is preferable to invalidating a
-// returned handle, a caller-owned collection, or memory shared with a worker.
+// Conservative call-local heap proof and stack-allocation escape analysis
+// shared by native and Wasm emission.
+// Unknown effects fail closed: keeping memory on the heap is preferable to
+// invalidating a returned handle, a caller-owned collection, or shared memory.
 use ./ir
+
+// Per-function stack-allocation byte budgets for provably non-escaping
+// compile-time-constant `array T N` allocations.
+// - Unix (macOS/Linux): 16 KiB per function (covers e.g. multiple `array i64 257`).
+// - Windows: 3 KiB per function (strictly below 4 KiB guard page without __chkstk).
+fn ULTRA_STACK_ARRAY_MAX_BYTES () -> i64 effects(pure)
+  return 16384
+end
+
+fn ULTRA_STACK_ARRAY_WIN_MAX_BYTES () -> i64 effects(pure)
+  return 3072
+end
+
+// Returns 1 iff builtin `bid` only reads/writes bytes/scalars through pointer
+// argument `ai` during the call and never retains, stores, or returns `arg[ai]`.
+fn __ul_is_safe_array_builtin_arg (bid, ai) -> i64 effects(pure)
+  if bid == 31 || bid == 32 || bid == 33 || bid == 200 || bid == 201 || bid == 208 || bid == 209
+    return if ai == 0 then 1 else 0 end
+  end
+  if bid == 34 || bid == 35 || bid == 36 || bid == 202 || bid == 203 || bid == 210 || bid == 211
+    return if ai == 0 then 1 else 0 end
+  end
+  if (bid >= 38 && bid <= 43) || bid == 57 || bid == 59 || bid == 60 || bid == 71 || bid == 74 || (bid >= 83 && bid <= 85)
+    return if ai == 0 then 1 else 0 end
+  end
+  if bid == 6 || bid == 45 || bid == 46 || bid == 73
+    return if ai == 1 then 1 else 0 end
+  end
+  if bid == 55 || bid == 58
+    return if ai == 0 || ai == 1 then 1 else 0 end
+  end
+  if bid == 56 || bid == 61 || bid == 69 || bid == 75 || bid == 76 || bid == 77 || bid == 86
+    return if ai == 0 || ai == 2 then 1 else 0 end
+  end
+  return 0
+end
+
+fn __ul_op_defines_dst (op) -> i64 effects(pure)
+  if op == 1 || (op >= 2 && op <= 25) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || (op >= 48 && op <= 53) || (op >= 55 && op <= 57) || op == 60 || (op >= 62 && op <= 77)
+    return 1
+  end
+  return 0
+end
+
+// Conservative 1-level callee check: returns 0 ONLY if `callee_fid` provably
+// never returns, stores, computes non-pointer values from, or forwards
+// `param_idx` to any user/indirect call, register, or unknown builtin.
+fn __ul_callee_param_escapes (u:UltraEnv, callee_fid, param_idx) -> i64 effects(read,write,alloc)
+  if callee_fid < 0 || callee_fid >= u.fn_count
+    return 1
+  end
+  cv:vec = u.code
+  fp:vec = u.fn_pc
+  fe:vec = u.fn_end_pc
+  fl:vec = u.fn_locals
+  fa:vec = u.fn_arity
+  ar = fa[callee_fid]
+  if param_idx < 0 || param_idx >= ar
+    return 1
+  end
+  lo = fp[callee_fid]
+  hi = fe[callee_fid]
+  nl = fl[callee_fid]
+  if nl < ar; nl = ar; end
+  n_insns = (hi - lo) >> 2
+  if n_insns <= 0; return 0; end
+
+  is_tgt = array i64 (n_insns + 1)
+  pc = lo
+  while pc < hi
+    op = cv[pc]
+    if op == 26 || op == 27
+      ti = (cv[pc + 2] - lo) >> 2
+      if ti >= 0 && ti <= n_insns; is_tgt[ti] = 1; end
+    end
+    pc += 4
+  end
+
+  taint = array i64 (nl + 1)
+  taint[param_idx] = 1
+  for pass in 0..(nl + 1)
+    changed = 0
+    pc = lo
+    while pc < hi
+      op = cv[pc]
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      b = cv[pc + 3]
+      if op == 2
+        if dst >= 0 && dst < nl && a >= 0 && a < nl && taint[a] != 0 && taint[dst] == 0
+          taint[dst] = 1
+          changed = 1
+        end
+      elif op == 3 || op == 4
+        ta = if a >= 0 && a < nl then taint[a] else 0 end
+        tb = if b >= 0 && b < nl then taint[b] else 0 end
+        if dst >= 0 && dst < nl && (ta != 0 || tb != 0) && taint[dst] == 0
+          taint[dst] = 1
+          changed = 1
+        end
+      end
+      pc += 4
+    end
+    if changed == 0; break; end
+  end
+
+  args = array i64 16
+  for ai in 0..16; args[ai] = -1; end
+  pc = lo
+  ii = 0
+  while pc < hi
+    if is_tgt[ii] != 0
+      for ai in 0..16; args[ai] = -1; end
+    end
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    if op == 1 || op == 2 || op == 3 || op == 4 || op == 8 || op == 9 || op == 19 || op == 20 || op == 24 || op == 26 || op == 27 || op == 31 || op == 34 || op == 36 || op == 46 || op == 59 || op == 60
+      op = op
+    elif op == 28
+      if dst < 0 || dst >= 16 || a < 0 || a >= nl; return 1; end
+      args[dst] = a
+    elif op == 29
+      argc = b
+      if argc < 0 || argc > 16; return 1; end
+      for ai in 0..argc
+        s = args[ai]
+        if s < 0 || s >= nl || taint[s] != 0; return 1; end
+      end
+      for ai in 0..16; args[ai] = -1; end
+    elif op == 30 || op == 33 || op == 61
+      if dst >= 0 && dst < nl && taint[dst] != 0; return 1; end
+    elif op == 32
+      if a >= 0 && a < nl && taint[a] != 0; return 1; end
+    elif op == 35
+      if b >= 0 && b < nl && taint[b] != 0; return 1; end
+    elif op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57
+      if b >= 0 && b < nl && taint[b] != 0; return 1; end
+    elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
+      if a >= 0 && a < nl && taint[a] != 0; return 1; end
+      if b >= 0 && b < nl && taint[b] != 0; return 1; end
+    elif op == 43
+      op = op
+    elif op == 44
+      if b >= 0 && b < nl && taint[b] != 0; return 1; end
+    elif op == 45
+      argc = b
+      if argc < 0 || argc > 16; return 1; end
+      for ai in 0..argc
+        s = args[ai]
+        if s < 0 || s >= nl; return 1; end
+        if taint[s] != 0 && (__ul_is_safe_array_builtin_arg a ai) == 0
+          return 1
+        end
+      end
+      for ai in 0..16; args[ai] = -1; end
+    elif op == 55
+      if args[1] < 0 || args[1] >= nl || taint[args[1]] != 0; return 1; end
+      if args[2] < 0 || args[2] >= nl || taint[args[2]] != 0; return 1; end
+      for ai in 0..16; args[ai] = -1; end
+    elif op == 64
+      if a >= 0 && a < nl && taint[a] != 0; return 1; end
+      argc = b
+      if argc < 0 || argc > 16; return 1; end
+      for ai in 0..argc
+        s = args[ai]
+        if s < 0 || s >= nl || taint[s] != 0; return 1; end
+      end
+      for ai in 0..16; args[ai] = -1; end
+    elif op == 47
+      if a >= 0 && a < nl && taint[a] != 0; return 1; end
+      if b >= 0 && b < nl && taint[b] != 0; return 1; end
+    elif (op >= 5 && op <= 25) || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 77)
+      if a >= 0 && a < nl && taint[a] != 0; return 1; end
+      if op != 23 && op != 25 && op != 63 && !(op >= 75 && op <= 77)
+        if b >= 0 && b < nl && taint[b] != 0; return 1; end
+      end
+    else
+      // Unknown opcode: fail closed.
+      return 1
+    end
+    pc += 4
+    ii += 1
+  end
+  return 0
+end
+
+// Identifies provably non-escaping, compile-time-constant-size `array T N`
+// (`OP_BUILTIN dst, 44, 2`) sites in function `fid` that fit within
+// `max_fn_bytes` total stack storage. Writes the 8-byte-aligned byte size
+// (`>= 8`) to `out_sz[insn_idx]` for each promoted site (0 otherwise) and
+// returns the count of promoted sites.
+fn ultra_fn_stack_arrays (u:UltraEnv, fid, max_fn_bytes, out_sz:i64[]) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count || max_fn_bytes < 8
+    return 0
+  end
+  cv:vec = u.code
+  fp:vec = u.fn_pc
+  fe:vec = u.fn_end_pc
+  fl:vec = u.fn_locals
+  fa:vec = u.fn_arity
+  lo = fp[fid]
+  hi = fe[fid]
+  n_insns = (hi - lo) >> 2
+  if n_insns <= 0; return 0; end
+
+  // Fast pre-scan: avoid allocating any analysis tables when no `array` exists.
+  has_arr = 0
+  pc = lo
+  while pc < hi
+    if cv[pc] == 45 && cv[pc + 2] == 44 && cv[pc + 3] == 2
+      has_arr = 1
+      break
+    end
+    pc += 4
+  end
+  if has_arr == 0; return 0; end
+
+  for i in 0..n_insns; out_sz[i] = 0; end
+  ar = fa[fid]
+  nl = fl[fid]
+  if nl < ar; nl = ar; end
+  if nl <= 0; return 0; end
+
+  // Step 1: Collect jump targets, def/use counts, and function-wide single-def constants.
+  is_tgt = array i64 (n_insns + 1)
+  def_cnt = array i64 nl
+  use_cnt = array i64 nl
+  gconst_ok = array i64 nl
+  gconst_val = array i64 nl
+  for ai in 0..ar; def_cnt[ai] = 1; end
+
+  pc = lo
+  while pc < hi
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    if (__ul_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+      def_cnt[dst] += 1
+    end
+    if op == 26 || op == 27
+      ti = (a - lo) >> 2
+      if ti >= 0 && ti <= n_insns; is_tgt[ti] = 1; end
+      if op == 27 && dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+    elif op == 2 || op == 23 || op == 24 || op == 25 || op == 28 || op == 32 || op == 43 || op == 63 || (op >= 75 && op <= 77)
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+    elif op == 30 || op == 33 || op == 61
+      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+    elif op == 35
+      if b >= 0 && b < nl; use_cnt[b] += 1; end
+    elif op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74)
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+      if b >= 0 && b < nl; use_cnt[b] += 1; end
+    elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
+      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+      if b >= 0 && b < nl; use_cnt[b] += 1; end
+    elif op == 44
+      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+      if b >= 0 && b < nl; use_cnt[b] += 1; end
+    elif op == 64
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+    elif op == 47
+      if a >= 0 && a < nl; use_cnt[a] += 1; end
+      if b >= 0 && b < nl; use_cnt[b] += 1; end
+    end
+    pc += 4
+  end
+
+  // Only promote single-def OP_CONST in entry BB 0 (before any branch or label)
+  // to function-wide `gconst_ok`, so non-dominating conditional defs cannot leak
+  // a constant across an untaken branch.
+  pc = lo
+  ii = 0
+  while pc < hi
+    if ii > 0 && is_tgt[ii] != 0; break; end
+    op = cv[pc]
+    if op == 1
+      dst = cv[pc + 1]
+      if dst >= 0 && dst < nl && def_cnt[dst] == 1
+        gconst_ok[dst] = 1
+        gconst_val[dst] = cv[pc + 2]
+      end
+    elif op == 26 || op == 27 || op == 30
+      break
+    end
+    pc += 4
+    ii += 1
+  end
+
+  // Step 2: Find candidate `bid == 44` allocations with compile-time constant (esz, count).
+  cand_idx = array i64 60
+  cand_dst = array i64 60
+  cand_owner = array i64 60
+  cand_sz = array i64 60
+  cand_in_loop = array i64 60
+  n_cand = 0
+
+  bb_cgen = 1
+  bb_cseen = array i64 nl
+  bb_cval = array i64 nl
+  pend = array i64 16
+  for ai in 0..16; pend[ai] = -1; end
+
+  pc = lo
+  ii = 0
+  while pc < hi
+    if is_tgt[ii] != 0
+      bb_cgen += 1
+      for ai in 0..16; pend[ai] = -1; end
+    end
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    if op == 1
+      if dst >= 0 && dst < nl
+        bb_cseen[dst] = bb_cgen
+        bb_cval[dst] = a
+      end
+    elif op == 2
+      if dst >= 0 && dst < nl
+        if a >= 0 && a < nl && (gconst_ok[a] != 0 || bb_cseen[a] == bb_cgen)
+          bb_cseen[dst] = bb_cgen
+          bb_cval[dst] = if gconst_ok[a] != 0 then gconst_val[a] else bb_cval[a] end
+        else
+          bb_cseen[dst] = 0
+        end
+      end
+    elif op == 28
+      if dst >= 0 && dst < 16; pend[dst] = a; end
+    elif op == 45
+      if a == 44 && b == 2 && dst >= 0 && dst < nl && n_cand < 60
+        esz_s = pend[0]
+        cnt_s = pend[1]
+        if esz_s >= 0 && esz_s < nl && cnt_s >= 0 && cnt_s < nl
+          esz_ok = if gconst_ok[esz_s] != 0 || bb_cseen[esz_s] == bb_cgen then 1 else 0 end
+          cnt_ok = if gconst_ok[cnt_s] != 0 || bb_cseen[cnt_s] == bb_cgen then 1 else 0 end
+          if esz_ok != 0 && cnt_ok != 0
+            esz = if gconst_ok[esz_s] != 0 then gconst_val[esz_s] else bb_cval[esz_s] end
+            cnt = if gconst_ok[cnt_s] != 0 then gconst_val[cnt_s] else bb_cval[cnt_s] end
+            if (esz == 1 || esz == 2 || esz == 4 || esz == 8) && cnt >= 1 && cnt <= max_fn_bytes
+              raw_b = esz * cnt
+              if raw_b >= 1 && raw_b <= max_fn_bytes
+                asz = (raw_b + 7) & (-8)
+                if asz >= 8 && asz <= max_fn_bytes
+                  cand_idx[n_cand] = ii
+                  cand_dst[n_cand] = dst
+                  cand_owner[n_cand] = dst
+                  cand_sz[n_cand] = asz
+                  // Recognize compiler's immediate `tmp = arr_alloc; var = tmp` idiom
+                  // so loop-local `a = array T N` does not falsely appear aliased.
+                  if ii + 1 < n_insns && is_tgt[ii + 1] == 0 && def_cnt[dst] == 1 && use_cnt[dst] == 1
+                    if cv[pc + 4] == 2 && cv[pc + 6] == dst
+                      ov = cv[pc + 5]
+                      if ov >= 0 && ov < nl
+                        cand_owner[n_cand] = ov
+                      end
+                    end
+                  end
+                  n_cand += 1
+                end
+              end
+            end
+          end
+        end
+      end
+      if dst >= 0 && dst < nl; bb_cseen[dst] = 0; end
+      for ai in 0..16; pend[ai] = -1; end
+    elif op == 29 || op == 55 || op == 64
+      if dst >= 0 && dst < nl; bb_cseen[dst] = 0; end
+      for ai in 0..16; pend[ai] = -1; end
+    elif (__ul_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+      bb_cseen[dst] = 0
+    end
+    pc += 4
+    ii += 1
+  end
+  if n_cand == 0; return 0; end
+
+  // Step 3: Detect whether any candidate site lies inside a CFG cycle.
+  // Theorem: node c lies on a cycle only if some backward jump (jj -> tgt <= jj)
+  // has tgt <= c <= jj.
+  pc = lo
+  ii = 0
+  while pc < hi
+    op = cv[pc]
+    if op == 26 || op == 27
+      tgt = (cv[pc + 2] - lo) >> 2
+      if tgt <= ii
+        for k in 0..n_cand
+          ci = cand_idx[k]
+          if tgt <= ci && ci <= ii
+            cand_in_loop[k] = 1
+          end
+        end
+      end
+    end
+    pc += 4
+    ii += 1
+  end
+
+  // Step 4: Flow-insensitive bitmask propagation & fail-closed escape analysis.
+  mask = array i64 nl
+  for k in 0..n_cand
+    mask[cand_dst[k]] = mask[cand_dst[k]] | (1 << k)
+  end
+  for pass in 0..(nl + 1)
+    changed = 0
+    pc = lo
+    while pc < hi
+      op = cv[pc]
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      b = cv[pc + 3]
+      if op == 2
+        if dst >= 0 && dst < nl && a >= 0 && a < nl
+          nm = mask[dst] | mask[a]
+          if nm != mask[dst]; mask[dst] = nm; changed = 1; end
+        end
+      elif op == 3 || op == 4
+        if dst >= 0 && dst < nl
+          ma = if a >= 0 && a < nl then mask[a] else 0 end
+          mb = if b >= 0 && b < nl then mask[b] else 0 end
+          nm = mask[dst] | ma | mb
+          if nm != mask[dst]; mask[dst] = nm; changed = 1; end
+        end
+      end
+      pc += 4
+    end
+    if changed == 0; break; end
+  end
+
+  escaped = 0
+  // Loop-local candidates must never alias any slot other than their immediate
+  // def/owner slots (otherwise iteration i+1 would overwrite iteration i's alias).
+  for k in 0..n_cand
+    if cand_in_loop[k] != 0
+      bit = 1 << k
+      cd = cand_dst[k]
+      co = cand_owner[k]
+      for s in 0..nl
+        if (mask[s] & bit) != 0 && s != cd && s != co
+          escaped = escaped | bit
+          break
+        end
+      end
+    end
+  end
+
+  for ai in 0..16; pend[ai] = -1; end
+  pc = lo
+  ii = 0
+  while pc < hi
+    if is_tgt[ii] != 0
+      for ai in 0..16; pend[ai] = -1; end
+    end
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    if op == 1 || op == 2 || op == 3 || op == 4 || op == 8 || op == 9 || op == 19 || op == 20 || op == 24 || op == 26 || op == 27 || op == 31 || op == 34 || op == 36 || op == 46 || op == 59 || op == 60
+      op = op
+    elif op == 28
+      if dst >= 0 && dst < 16 && a >= 0 && a < nl
+        pend[dst] = a
+      else
+        escaped = (-1)
+      end
+    elif op == 29
+      argc = b
+      if argc < 0 || argc > 16
+        escaped = (-1)
+      else
+        for ai in 0..argc
+          s = pend[ai]
+          if s < 0 || s >= nl
+            escaped = (-1)
+          else
+            m = mask[s]
+            if m != 0
+              // Self-calls (including TCO) or escaping callees force heap allocation.
+              if a == fid || (__ul_callee_param_escapes u a ai) != 0
+                escaped = escaped | m
+              end
+            end
+          end
+        end
+      end
+      for ai in 0..16; pend[ai] = -1; end
+    elif op == 30 || op == 33 || op == 61
+      if dst >= 0 && dst < nl; escaped = escaped | mask[dst]; end
+    elif op == 32
+      if a >= 0 && a < nl; escaped = escaped | mask[a]; end
+    elif op == 35
+      if b >= 0 && b < nl; escaped = escaped | mask[b]; end
+    elif op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57
+      if b >= 0 && b < nl; escaped = escaped | mask[b]; end
+    elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
+      if a >= 0 && a < nl; escaped = escaped | mask[a]; end
+      if b >= 0 && b < nl; escaped = escaped | mask[b]; end
+    elif op == 43
+      op = op
+    elif op == 44
+      if b >= 0 && b < nl; escaped = escaped | mask[b]; end
+    elif op == 45
+      argc = b
+      if argc < 0 || argc > 16
+        escaped = (-1)
+      else
+        for ai in 0..argc
+          s = pend[ai]
+          if s < 0 || s >= nl
+            escaped = (-1)
+          else
+            m = mask[s]
+            if m != 0 && (__ul_is_safe_array_builtin_arg a ai) == 0
+              escaped = escaped | m
+            end
+          end
+        end
+      end
+      for ai in 0..16; pend[ai] = -1; end
+    elif op == 55
+      if pend[1] < 0 || pend[1] >= nl || pend[2] < 0 || pend[2] >= nl
+        escaped = (-1)
+      else
+        escaped = escaped | mask[pend[1]] | mask[pend[2]]
+      end
+      for ai in 0..16; pend[ai] = -1; end
+    elif op == 64
+      if a >= 0 && a < nl; escaped = escaped | mask[a]; end
+      argc = b
+      if argc < 0 || argc > 16
+        escaped = (-1)
+      else
+        for ai in 0..argc
+          s = pend[ai]
+          if s < 0 || s >= nl
+            escaped = (-1)
+          else
+            escaped = escaped | mask[s]
+          end
+        end
+      end
+      for ai in 0..16; pend[ai] = -1; end
+    elif op == 47
+      if a >= 0 && a < nl; escaped = escaped | mask[a]; end
+      if b >= 0 && b < nl; escaped = escaped | mask[b]; end
+    elif (op >= 5 && op <= 25) || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 77)
+      if a >= 0 && a < nl; escaped = escaped | mask[a]; end
+      if op != 23 && op != 25 && op != 63 && !(op >= 75 && op <= 77)
+        if b >= 0 && b < nl; escaped = escaped | mask[b]; end
+      end
+    else
+      // Unknown opcode: fail closed for all candidates.
+      escaped = (-1)
+    end
+    pc += 4
+    ii += 1
+  end
+
+  // Step 5: Promote surviving non-escaping candidates within per-function budget.
+  used_bytes = 0
+  n_ok = 0
+  for k in 0..n_cand
+    if (escaped & (1 << k)) == 0
+      sz = cand_sz[k]
+      if used_bytes + sz <= max_fn_bytes
+        out_sz[cand_idx[k]] = sz
+        used_bytes += sz
+        n_ok += 1
+      end
+    end
+  end
+  return n_ok
+end
 
 fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
   cv:vec = u.code
@@ -19,20 +599,24 @@ fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
     op = cv[pc]
     if op == 45
       bid = cv[pc + 2]
-      if bid == 1 || bid == 10
+      if bid == 1 || bid == 10 || bid == 44
         has_alloc = 1
-      elif !(bid == 2 || bid == 4 || (bid >= 5 && bid <= 9) || bid == 11 || (bid >= 13 && bid <= 19) || bid == 70 || (bid >= 204 && bid <= 207))
+      elif !(bid == 2 || bid == 4 || (bid >= 5 && bid <= 9) || bid == 11 || (bid >= 13 && bid <= 19) || (bid >= 31 && bid <= 36) || bid == 70 || (bid >= 200 && bid <= 211))
         return 0
       end
-    elif !((op >= 1 && op <= 28) || op == 30 || (op >= 34 && op <= 36) || op == 46 || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 77))
+    elif !((op >= 1 && op <= 28) || op == 30 || (op >= 34 && op <= 42) || op == 46 || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 77))
       return 0
     end
     pc += 4
   end
   if has_alloc == 0; return 0; end
 
-  // Flow-insensitive origin union: bit 0 = this call's allocation, bit 1 =
-  // anything else. A mutation receiver must be ONLY local, not a mixed alias.
+  // Flow-insensitive 3-bit origin union:
+  //   bit 0 (1) = this call's bytes/vec allocation
+  //   bit 1 (2) = external / scalar / param
+  //   bit 2 (4) = this call's raw array allocation (bid == 44)
+  // A bytes/vec receiver must be ONLY bit 0 (1); raw array/ptr ops forbid
+  // storing any local allocation (bits 0|2) so reads from arrays yield bit 1.
   origin = array i64 (nl + 1)
   for ai in 0..fa[fid]; origin[ai] = 2; end
   args = array i64 4
@@ -51,19 +635,25 @@ fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
         if dst < 0 || dst >= 4 || a < 0 || a >= nl; return 0; end
         args[dst] = a
         defines = 0
-      elif op == 26 || op == 27 || op == 30
+      elif op == 26 || op == 27 || op == 30 || op == 38 || op == 40 || op == 42
         defines = 0
       elif op == 2 || (op >= 23 && op <= 25) || op == 63 || (op >= 75 && op <= 77)
         bits = origin[a]
       elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74)
         bits = origin[a] | origin[b]
+      elif op == 37 || op == 39 || op == 41
+        // Reading from an array produces a scalar/non-local value because
+        // storing any local allocation into an array is rejected below.
+        bits = 2
       elif op == 45
         if a == 1 || a == 10
           bits = 1
+        elif a == 44
+          bits = 4
         elif a == 4 || a == 13 || a == 16 || a == 204 || a == 205
-          // Collection contents may encode a handle, including one stored
+          // Collection contents may encode a handle or local array stored
           // through another alias. Do not mistake them for scalar returns.
-          bits = 3
+          bits = 7
         end
       end
       if defines != 0
@@ -79,28 +669,51 @@ fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
     if changed == 0; break; end
   end
 
+  for ai in 0..4; args[ai] = -1; end
   pc = lo
   while pc < hi
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
+    b = cv[pc + 3]
     if op == 28
       args[dst] = a
     elif op == 27
       // Branches must not turn address provenance into untainted constants or
       // collection lengths. This proof deliberately excludes implicit flows.
-      if (origin[dst] & 1) != 0; return 0; end
+      if (origin[dst] & 5) != 0; return 0; end
     elif (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 77)
       if op != 2
         // An address-derived integer is not necessarily an owned handle.
         // Keep exact allocation/MOV aliases distinct by rejecting computation.
-        if (origin[a] & 1) != 0; return 0; end
-        if ((op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74)) && (origin[cv[pc + 3]] & 1) != 0; return 0; end
+        if (origin[a] & 5) != 0; return 0; end
+        if ((op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74)) && (origin[b] & 5) != 0; return 0; end
       end
     elif op == 30
-      if dst >= 0 && dst < nl && (origin[dst] & 1) != 0; return 0; end
+      if dst >= 0 && dst < nl && (origin[dst] & 5) != 0; return 0; end
+    elif op == 37 || op == 39 || op == 41
+      if a < 0 || a >= nl || (origin[a] & 1) != 0; return 0; end
+      if b < 0 || b >= nl || (origin[b] & 5) != 0; return 0; end
+    elif op == 38 || op == 40 || op == 42
+      if dst < 0 || dst >= nl || (origin[dst] & 1) != 0; return 0; end
+      if a < 0 || a >= nl || (origin[a] & 5) != 0; return 0; end
+      if b < 0 || b >= nl || (origin[b] & 5) != 0; return 0; end
     elif op == 45
-      if a != 1 && a != 10
+      if a == 1 || a == 10
+        if b >= 1 && (args[0] < 0 || (origin[args[0]] & 5) != 0); return 0; end
+      elif a == 44
+        if args[0] < 0 || args[1] < 0 || (origin[args[0]] & 5) != 0 || (origin[args[1]] & 5) != 0
+          return 0
+        end
+      elif a == 31 || a == 32 || a == 33 || a == 200 || a == 201 || a == 208 || a == 209
+        if args[0] < 0 || args[1] < 0 || (origin[args[0]] & 1) != 0 || (origin[args[1]] & 5) != 0
+          return 0
+        end
+      elif a == 34 || a == 35 || a == 36 || a == 202 || a == 203 || a == 210 || a == 211
+        if args[0] < 0 || args[1] < 0 || args[2] < 0 || (origin[args[0]] & 1) != 0 || (origin[args[1]] & 5) != 0 || (origin[args[2]] & 5) != 0
+          return 0
+        end
+      else
         // Even a scalar-only mutation can grow a borrowed collection and leave
         // its backing allocation in the caller. Require a local receiver for
         // reads as well, so integer/raw aliases cannot be used as handles here.
@@ -113,7 +726,7 @@ fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
         elif a == 8 || a == 18; metadata_arg = 1; end
         if metadata_arg >= 0
           metadata_slot = args[metadata_arg]
-          if metadata_slot < 0 || (origin[metadata_slot] & 1) != 0; return 0; end
+          if metadata_slot < 0 || (origin[metadata_slot] & 5) != 0; return 0; end
         end
       end
       for ai in 0..4; args[ai] = -1; end

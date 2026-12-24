@@ -8350,6 +8350,37 @@ fn __nx_store_u8_imm_idx (code:bytes, base, idx, imm8) // @effects(read,write,al
 
 // A mark uses downward RBP offsets: entry CUR, entry END, then saved return value.
 // No syscall-clobbered register or unmapped footer is read across munmap.
+// Emit inline zero-initialized stack-array address into RAX using ONLY scratch regs RAX, RCX, RDX.
+// `arr_off` is negative 8-byte-aligned offset from RBP; `arr_sz` is 8-byte-aligned byte size >= 8.
+fn __nx_emit_stack_arr (code:bytes, arr_off, arr_sz) // @effects(read,write,alloc)
+  pos_off = 0 - arr_off
+  x64_mov_rr code (X64_RCX) (X64_RBP)
+  x64_sub_ri32 code (X64_RCX) pos_off
+  __nx_zero_reg code (X64_RAX)
+  if arr_sz <= 64
+    zoff = 0
+    while zoff < arr_sz
+      x64_store_i64 code (X64_RCX) zoff (X64_RAX)
+      zoff += 8
+    end
+    x64_mov_rr code (X64_RAX) (X64_RCX)
+  else
+    n16 = arr_sz >> 4
+    x64_mov_ri32 code (X64_RDX) n16
+    loop_pos = bytes_len code
+    x64_store_i64 code (X64_RCX) 0 (X64_RAX)
+    x64_store_i64 code (X64_RCX) 8 (X64_RAX)
+    x64_add_ri32 code (X64_RCX) 16
+    x64_sub_ri32 code (X64_RDX) 1
+    x64_jcc_rel32 code (X64_CC_NE) (loop_pos - ((bytes_len code) + 6))
+    if (arr_sz & 8) != 0
+      x64_store_i64 code (X64_RCX) 0 (X64_RAX)
+    end
+    x64_mov_rr code (X64_RAX) (X64_RBP)
+    x64_sub_ri32 code (X64_RAX) pos_off
+  end
+  return 0
+
 fn __nx_emit_heap_cleanup (nx:__UX64, mark_off) // @effects(read,write,alloc)
   code:bytes = nx.code
   if nx.heap_unmap_nr != 0
@@ -10406,8 +10437,29 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
     end
   end
 
+  stack_arr_sz = array i64 (if n_insns > 0 then n_insns else 1 end)
+  stack_arr_off = array i64 (if n_insns > 0 then n_insns else 1 end)
+  for sai in 0..n_insns; stack_arr_off[sai] = 0; end
+  stack_arr_budget = if nx.is_windows != 0 then (ULTRA_STACK_ARRAY_WIN_MAX_BYTES) else (ULTRA_STACK_ARRAY_MAX_BYTES) end
+  n_stack_arr = ultra_fn_stack_arrays u fid stack_arr_budget stack_arr_sz
+  need_reclaim_check = 1
+  if n_stack_arr > 0
+    need_reclaim_check = 0
+    for sai in 0..n_insns
+      spc = start_pc + (sai << 2)
+      if cv[spc] == 45
+        sbid = cv[spc + 2]
+        if sbid == 1 || sbid == 10 || (sbid == 44 && stack_arr_sz[sai] == 0)
+          need_reclaim_check = 1
+          break
+        end
+      end
+    end
+  end
+  reclaim_heap = if need_reclaim_check != 0 then (ultra_fn_reclaims_heap u fid) else 0 end
+
   // Frameless prologue/epilogue for leaf functions with no spills and <= 6 args!
-  need_fp = if has_call != 0 || n_spill > 0 || ar > 6 then 1 else 0 end
+  need_fp = if has_call != 0 || n_spill > 0 || ar > 6 || n_stack_arr > 0 || reclaim_heap != 0 then 1 else 0 end
   frameless_zero = if need_fp == 0 && k_saved == 0 then 1 else 0 end
 
   // Shrink-Wrapping: pure leaf early-exit entry guard BEFORE prologue (zero-stack fast-path on `fib(0)/fib(1)`!)
@@ -10559,14 +10611,23 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
     end
   end
 
-  reclaim_heap = ultra_fn_reclaims_heap u fid
   heap_mark_off = 0 - ((k_saved + n_spill + 1) << 3)
   heap_mark_size = if nx.heap_unmap_nr != 0 then 32 else 16 end
+  arr_below_rbp = ((k_saved + n_spill) << 3) + (if reclaim_heap != 0 then heap_mark_size else 0 end)
+  if n_stack_arr > 0
+    for sai in 0..n_insns
+      asz = stack_arr_sz[sai]
+      if asz > 0
+        arr_below_rbp += asz
+        stack_arr_off[sai] = 0 - arr_below_rbp
+      end
+    end
+  end
   out_args = if max_out > 6 then ((max_out - 6) << 3) else 0 end
   sub_bytes = 0
   x64_frame_bytes = 8 + (k_saved << 3)
   if need_fp != 0
-    raw_below_rbp = ((k_saved + n_spill) << 3) + out_args + (if reclaim_heap != 0 then heap_mark_size else 0 end)
+    raw_below_rbp = arr_below_rbp + out_args
     aligned_below_rbp = (raw_below_rbp + 15) & (-16)
     sub_bytes = aligned_below_rbp - (k_saved << 3)
     x64_frame_bytes = 16 + aligned_below_rbp
@@ -13491,7 +13552,11 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
         end
       end
       if did_prmw == 0
-        __nx_emit_builtin nx a b (need_bres | (off_nn << 1) | (ptr_nn << 2)) arg_slots cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if a == 44 && stack_arr_off[idx] < 0
+          __nx_emit_stack_arr code stack_arr_off[idx] stack_arr_sz[idx]
+        else
+          __nx_emit_builtin nx a b (need_bres | (off_nn << 1) | (ptr_nn << 2)) arg_slots cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        end
         __nx_st_clear nx
         if fuse_ret != 0
           __nx_emit_ret_ex code ret_fix frameless_zero is_last_ret

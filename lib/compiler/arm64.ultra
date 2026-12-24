@@ -9320,6 +9320,48 @@ fn __na_mark_use (s, bb, idx, nl, w, use_cnt:i64[], use_bb:i64[], first_use_idx:
 
 // Only a proven call-local frame may release its overflow mappings. Every footer
 // is read before munmap; the return value and predecessor live outside that mapping.
+// Emit inline zero-initialized stack-array address into `dest_reg` using ONLY scratch regs x9..x11.
+// `arr_off` is 8-byte aligned offset from SP; `arr_sz` is 8-byte aligned byte size >= 8.
+fn __na_emit_stack_arr (code:bytes, dest_reg, arr_off, arr_sz) // @effects(read,write,alloc)
+  if arr_off == 0
+    arm64_add_imm code 9 31 0
+  elif arr_off < 4096
+    arm64_add_imm code 9 31 arr_off
+  else
+    ao_hi = arr_off >> 12
+    ao_lo = arr_off & 4095
+    arm64_add_imm_lsl12 code 9 31 ao_hi
+    if ao_lo > 0
+      arm64_add_imm code 9 9 ao_lo
+    end
+  end
+  if arr_sz <= 64
+    zoff = 0
+    while zoff + 16 <= arr_sz
+      __na_stp_off code 31 31 9 zoff
+      zoff += 16
+    end
+    if zoff < arr_sz
+      arm64_str code 31 9 zoff
+    end
+  else
+    arm64_mov_reg code 10 9
+    n16 = arr_sz >> 4
+    arm64_movz code 11 n16 0
+    loop_pos = bytes_len code
+    __na_stp_off code 31 31 10 0
+    arm64_add_imm code 10 10 16
+    arm64_sub_imm code 11 11 1
+    arm64_cbnz code 11 (loop_pos - (bytes_len code))
+    if (arr_sz & 8) != 0
+      arm64_str code 31 10 0
+    end
+  end
+  if dest_reg != 9
+    __na_mov_reg code dest_reg 9
+  end
+  return 0
+
 fn __na_emit_heap_cleanup (na:__UNative, mark_off) // @effects(read,write,alloc)
   code:bytes = na.code
   if na.heap_unmap_nr != 0
@@ -11436,10 +11478,39 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
     end
   end
 
-  reclaim_heap = ultra_fn_reclaims_heap u fid
+  stack_arr_sz = array i64 (if n_insns > 0 then n_insns else 1 end)
+  stack_arr_off = array i64 (if n_insns > 0 then n_insns else 1 end)
+  for sai in 0..n_insns; stack_arr_off[sai] = -1; end
+  stack_arr_budget = if na.os_abi == (TD_OS_WINDOWS) then (ULTRA_STACK_ARRAY_WIN_MAX_BYTES) else (ULTRA_STACK_ARRAY_MAX_BYTES) end
+  n_stack_arr = ultra_fn_stack_arrays u fid stack_arr_budget stack_arr_sz
+  need_reclaim_check = 1
+  if n_stack_arr > 0
+    need_reclaim_check = 0
+    for sai in 0..n_insns
+      spc = start_pc + (sai << 2)
+      if cv[spc] == 45
+        sbid = cv[spc + 2]
+        if sbid == 1 || sbid == 10 || (sbid == 44 && stack_arr_sz[sai] == 0)
+          need_reclaim_check = 1
+          break
+        end
+      end
+    end
+  end
+  reclaim_heap = if need_reclaim_check != 0 then (ultra_fn_reclaims_heap u fid) else 0 end
   heap_mark_off = out_args + (n_spill << 3)
   heap_mark_size = if na.heap_unmap_nr != 0 then 32 else 16 end
-  raw_frame = heap_mark_off + (if reclaim_heap != 0 then heap_mark_size else 0 end)
+  arr_cur_off = heap_mark_off + (if reclaim_heap != 0 then heap_mark_size else 0 end)
+  if n_stack_arr > 0
+    for sai in 0..n_insns
+      asz = stack_arr_sz[sai]
+      if asz > 0
+        stack_arr_off[sai] = arr_cur_off
+        arr_cur_off += asz
+      end
+    end
+  end
+  raw_frame = arr_cur_off
   frame = if raw_frame > 0 then ((raw_frame + 15) & (-16)) else 0 end
   n_pairs = (n_callee + 1) >> 1
   save_bytes = (n_pairs + need_fp) << 4
@@ -14221,17 +14292,26 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
         end
       end
       if did_prmw == 0
-        bflags = is_hot | (need_res << 1) | (off_nn << 2) | (ptr_nn << 3)
-        clob_x0 = __na_emit_builtin na a b dest_reg bflags arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
-        if clob_x0 != 0
-          if dest_reg != 0
-            __na_mov_reg code dest_reg 0
+        if a == 44 && stack_arr_off[idx] >= 0
+          __na_emit_stack_arr code dest_reg stack_arr_off[idx] stack_arr_sz[idx]
+          if dest_reg == 0
+            cache_slot = (-1)
+            __na_st_clear na
           end
-          cache_slot = (-1)
-          __na_st_clear na
+          emit_store_res = 1
+        else
+          bflags = is_hot | (need_res << 1) | (off_nn << 2) | (ptr_nn << 3)
+          clob_x0 = __na_emit_builtin na a b dest_reg bflags arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+          if clob_x0 != 0
+            if dest_reg != 0
+              __na_mov_reg code dest_reg 0
+            end
+            cache_slot = (-1)
+            __na_st_clear na
+          end
+          if a == 31 || a == 38 || a == 200 || a == 201 || a == 204 || a == 208; is_u32_res = 1; end
+          emit_store_res = 1
         end
-        if a == 31 || a == 38 || a == 200 || a == 201 || a == 204 || a == 208; is_u32_res = 1; end
-        emit_store_res = 1
       end
     elif op == 46
       __na_emit_data_addr na dest_reg cdoff[a]
