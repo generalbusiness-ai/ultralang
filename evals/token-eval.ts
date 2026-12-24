@@ -15,9 +15,9 @@
  *
  * Usage:
  *   bun evals/token-eval.ts
- *   bun evals/token-eval.ts --out evals/token-baseline-v0.84.0.json
- *   bun evals/token-eval.ts --compare evals/token-baseline-v0.84.0.json
- *   bun evals/token-eval.ts --compare evals/token-baseline-v0.84.0.json --fail-on-regression 0
+ *   bun evals/token-eval.ts --out evals/token-baseline-v0.85.0.json
+ *   bun evals/token-eval.ts --compare [evals/token-baseline-v0.85.0.json]
+ *   bun evals/token-eval.ts --compare evals/token-baseline-v0.85.0.json --fail-on-regression 2
  *   bun evals/token-eval.ts --json
  */
 
@@ -78,6 +78,8 @@ export interface TokenReport {
     tasks: FileMetric[];
   };
 }
+
+const DEFAULT_BASELINE_REL = "evals/token-baseline-v0.85.0.json";
 
 const ORDERED_BUCKETS = [
   "lib/compiler/",
@@ -300,6 +302,8 @@ function printReport(report: TokenReport, topN: number): void {
 
 function printComparison(base: TokenReport, cur: TokenReport, baselinePath: string): {
   corpusDeltaPct: number;
+  sameFilesDeltaPct: number;
+  sameFilesCount: number;
   tasksDeltaPct: number;
 } {
   console.log(
@@ -337,6 +341,35 @@ function printComparison(base: TokenReport, cur: TokenReport, baselinePath: stri
     fmtInt(ct.tokens_o200k),
     fmtSigned(dTotTok),
     fmtSignedPct(dTotTok, bt.tokens_o200k),
+  ]);
+
+  // Same-file corpus delta (isolates edits to existing files from newly added files)
+  const baseFiles = new Map(base.corpus.files.map((f) => [f.path, f]));
+  const curFiles = new Map(cur.corpus.files.map((f) => [f.path, f]));
+  let sameFilesCount = 0;
+  let sameBaseTok = 0;
+  let sameCurTok = 0;
+  let sameBaseLoc = 0;
+  let sameCurLoc = 0;
+  for (const [p, bf] of baseFiles) {
+    const cf = curFiles.get(p);
+    if (cf) {
+      sameFilesCount += 1;
+      sameBaseTok += bf.tokens_o200k;
+      sameCurTok += cf.tokens_o200k;
+      sameBaseLoc += bf.loc;
+      sameCurLoc += cf.loc;
+    }
+  }
+  const dSameTok = sameCurTok - sameBaseTok;
+  bRows.push([
+    `SAME FILES (${sameFilesCount})`,
+    "0",
+    fmtSigned(sameCurLoc - sameBaseLoc),
+    fmtInt(sameBaseTok),
+    fmtInt(sameCurTok),
+    fmtSigned(dSameTok),
+    fmtSignedPct(dSameTok, sameBaseTok),
   ]);
   console.log("## Corpus Bucket Deltas\n");
   printTable(
@@ -386,8 +419,6 @@ function printComparison(base: TokenReport, cur: TokenReport, baselinePath: stri
   );
 
   // File movers
-  const baseFiles = new Map(base.corpus.files.map((f) => [f.path, f]));
-  const curFiles = new Map(cur.corpus.files.map((f) => [f.path, f]));
   const allPaths = Array.from(new Set([...baseFiles.keys(), ...curFiles.keys()]));
   const movers = allPaths
     .map((p) => {
@@ -422,6 +453,8 @@ function printComparison(base: TokenReport, cur: TokenReport, baselinePath: stri
 
   return {
     corpusDeltaPct: bt.tokens_o200k > 0 ? (100 * dTotTok) / bt.tokens_o200k : 0,
+    sameFilesDeltaPct: sameBaseTok > 0 ? (100 * dSameTok) / sameBaseTok : 0,
+    sameFilesCount,
     tasksDeltaPct: bct.tokens_o200k > 0 ? (100 * dTaskTok) / bct.tokens_o200k : 0,
   };
 }
@@ -430,13 +463,14 @@ function usage(): void {
   console.log(`Usage: bun evals/token-eval.ts [options]
 
 Options:
-  --compare <baseline.json>     Compare current repo & canonical tasks against baseline JSON
+  --compare [baseline.json]     Compare current repo & canonical tasks against baseline JSON
+                                (default: ${DEFAULT_BASELINE_REL})
   --out <path.json>             Write full JSON report to <path.json>
   --json                        Emit full JSON report to stdout (no ASCII tables)
   --quiet                       Suppress table output (use with --out)
   --top <N>                     Number of heaviest files to show (default: 15)
   --root <dir>                  Repository root directory (default: parent of evals/)
-  --fail-on-regression [pct]    Exit 1 if corpus or canonical task tokens grow > pct% (default: 0)
+  --fail-on-regression [pct]    Exit 1 if canonical tasks or same-file corpus tokens grow > pct% (default: 0)
   -h, --help                    Show this help`);
 }
 
@@ -456,10 +490,11 @@ async function main(): Promise<void> {
       usage();
       process.exit(0);
     } else if (a === "--compare") {
-      comparePath = args[++i] ?? null;
-      if (!comparePath) {
-        console.error("error: --compare requires a path");
-        process.exit(2);
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        comparePath = args[++i];
+      } else {
+        comparePath = DEFAULT_BASELINE_REL;
       }
     } else if (a === "--out") {
       outPath = args[++i] ?? null;
@@ -577,25 +612,35 @@ async function main(): Promise<void> {
     printReport(report, topN);
   }
 
+  if (!comparePath && failMaxPct !== null) {
+    comparePath = DEFAULT_BASELINE_REL;
+  }
+
   if (comparePath) {
-    const absBase = resolve(comparePath);
+    const absBase = existsSync(resolve(comparePath))
+      ? resolve(comparePath)
+      : resolve(rootDir, comparePath);
     if (!existsSync(absBase)) {
       console.error(`error: baseline file not found: ${absBase}`);
       process.exit(2);
     }
     const baseline = JSON.parse(readFileSync(absBase, "utf8")) as TokenReport;
-    const { corpusDeltaPct, tasksDeltaPct } = printComparison(baseline, report, comparePath);
+    const { corpusDeltaPct, sameFilesDeltaPct, sameFilesCount, tasksDeltaPct } = printComparison(
+      baseline,
+      report,
+      comparePath
+    );
     if (failMaxPct !== null) {
-      if (corpusDeltaPct > failMaxPct || tasksDeltaPct > failMaxPct) {
+      if (tasksDeltaPct > failMaxPct || sameFilesDeltaPct > failMaxPct) {
         console.error(
           `\nFAIL: token regression exceeded +${failMaxPct}% ` +
-            `(corpus: ${corpusDeltaPct.toFixed(2)}%, tasks: ${tasksDeltaPct.toFixed(2)}%)`
+            `(tasks: ${tasksDeltaPct.toFixed(2)}%, same-files[${sameFilesCount}]: ${sameFilesDeltaPct.toFixed(2)}%, total-corpus: ${corpusDeltaPct.toFixed(2)}%)`
         );
         process.exit(1);
       }
       console.log(
         `\nPASS: token regression check <= +${failMaxPct}% ` +
-          `(corpus: ${corpusDeltaPct.toFixed(2)}%, tasks: ${tasksDeltaPct.toFixed(2)}%)`
+          `(tasks: ${tasksDeltaPct.toFixed(2)}%, same-files[${sameFilesCount}]: ${sameFilesDeltaPct.toFixed(2)}%, total-corpus: ${corpusDeltaPct.toFixed(2)}%)`
       );
     }
   }

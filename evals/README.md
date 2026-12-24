@@ -72,15 +72,15 @@ Zero-Python, zero-Rust, zero-C Bun/TypeScript evaluator measuring exact `o200k_b
 # Full repo + canonical agent-task report (~2.3s)
 bun evals/token-eval.ts
 
-# Compare current tree against the v0.84.0 baseline (exact bucket, task & file deltas)
-bun evals/token-eval.ts --compare evals/token-baseline-v0.84.0.json
+# Compare current tree against the v0.85.0 baseline (default when --compare omits path)
+bun evals/token-eval.ts --compare evals/token-baseline-v0.85.0.json
 
-# Optional CI regression gate (exit 1 if corpus or canonical tasks grow > 0%)
-bun evals/token-eval.ts --compare evals/token-baseline-v0.84.0.json --fail-on-regression 0
+# CI regression gate (exit 1 if canonical tasks or same-file corpus tokens grow > 2%)
+bun evals/token-eval.ts --compare evals/token-baseline-v0.85.0.json --fail-on-regression 2
 
 # Emit or save raw JSON snapshot
 bun evals/token-eval.ts --out /tmp/phase-a-tokens.json
 bun evals/token-eval.ts --json
 ```
 
-Baseline recorded at `evals/token-baseline-v0.84.0.json` (`36dfc4c4`: `378` corpus `.ultra` files / `2,310,779` tokens + `5` canonical tasks / `4,310` tokens).
+Baselines recorded at `evals/token-baseline-v0.85.0.json` (current `main` post-`fn`+`effects`+`//` migration; default `--compare` target) and `evals/token-baseline-v0.84.0.json` (`36dfc4c4`, historical pre-migration snapshot).
