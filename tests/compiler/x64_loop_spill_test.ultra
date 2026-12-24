@@ -339,3 +339,89 @@ test x64_hot_loop_zero_spills_and_sib_codegen
   assert (_ls_count_rbp_refs elf s_lo s_hi) <= 3
   assert_eq (_ls_count_shl3 elf s_lo s_hi) 0
 end
+
+fn _ls_cold_inner_loop_promo (n:i64, mode_in:i64) -> i64 effects(read,write,alloc,trap)
+  // Reproduces the `__ur_version_loops` crash shape: a call-crossing spilled outer loop
+  // containing a non-zero equality branch (`if mode == 1`) whose body is a short inner
+  // array loop eligible for `n_lp_promo`. Outlining the `if mode == 1` body must NOT skip
+  // the inner loop's preheader loads or exit writebacks.
+  a0 = array i64 64
+  a1 = array i64 64
+  a2 = array i64 64
+  a3 = array i64 64
+  a4 = array i64 64
+  has_iv = array i64 64
+  min_off = array i64 64
+  for i in 0..64
+    a0[i] = i + 1
+    a1[i] = i + 2
+    a2[i] = i + 3
+    a3[i] = i + 4
+    a4[i] = i + 5
+    has_iv[i] = if (i & 1) == 0 then 1 else 0 end
+    min_off[i] = 0 - ((i % 7) + 1)
+  end
+  total = 0
+  for outer in 0..n
+    hb = (outer & 7) * 4
+    nh = 4
+    mode = if (outer & 1) == 0 then mode_in else 2 end
+    total += _ls_mix (a0[hb] + a1[hb] + a2[hb] + a3[hb] + a4[hb])
+    req_min = 0
+    if mode == 1
+      for k in 0..nh
+        if has_iv[hb + k] != 0
+          need_lo = 0 - min_off[hb + k]
+          if need_lo > req_min; req_min = need_lo; end
+        end
+      end
+    end
+    total += req_min
+  end
+  return total
+end
+
+test x64_cold_outline_does_not_skip_lp_promo_preheader
+  // 1. Direct execution check (catches uninitialized promoted register dereference on x86-64).
+  r1 = _ls_cold_inner_loop_promo 8 1
+  r2 = _ls_cold_inner_loop_promo 8 2
+  // When mode_in == 1, outer = 0,2,4,6 execute the inner loop:
+  //   hb=0: max(1,3)=3; hb=8: max(2,4)=4; hb=16: max(3,5)=5; hb=24: max(4,6)=6 => sum = 18
+  assert_eq (r1 - r2) 18
+
+  // 2. Verify `--verify-opt` x86-64 codegen passes on the exact cold-branch + inner-loop pattern.
+  src = bytes_new 2048
+  bytes_push src "fn ext_mix (x:i64) -> i64 effects(pure)\n"
+  bytes_push src "  s = (x ^ 0x9E3779B9) * 3\n"
+  bytes_push src "  return s ^ (s >> 7)\n"
+  bytes_push src "end\n"
+  bytes_push src "fn kernel (n:i64) -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push src "  a0 = array i64 64; a1 = array i64 64; a2 = array i64 64; a3 = array i64 64\n"
+  bytes_push src "  has_iv = array i64 64; min_off = array i64 64\n"
+  bytes_push src "  for i in 0..64; has_iv[i] = 1; min_off[i] = 0 - (i + 1); end\n"
+  bytes_push src "  tot = 0\n"
+  bytes_push src "  for outer in 0..n\n"
+  bytes_push src "    hb = (outer & 7) * 4; mode = 1\n"
+  bytes_push src "    tot += ext_mix (a0[hb] + a1[hb] + a2[hb] + a3[hb])\n"
+  bytes_push src "    req = 0\n"
+  bytes_push src "    if mode == 1\n"
+  bytes_push src "      for k in 0..4\n"
+  bytes_push src "        if has_iv[hb + k] != 0\n"
+  bytes_push src "          nl = 0 - min_off[hb + k]\n"
+  bytes_push src "          if nl > req; req = nl; end\n"
+  bytes_push src "        end\n"
+  bytes_push src "      end\n"
+  bytes_push src "    end\n"
+  bytes_push src "    tot += req\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return tot\n"
+  bytes_push src "end\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push src "  return kernel 8\n"
+  bytes_push src "end\n"
+  u:UltraEnv = ultra_new
+  u.verify_opt = 1
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  elf:bytes = ultra_emit_native_x86_64 u
+  assert (bytes_len elf) > 100
+end
