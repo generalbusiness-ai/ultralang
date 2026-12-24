@@ -142,7 +142,7 @@ case "$HOST" in
     for oracle in /usr/bin/awk /usr/bin/diff /usr/bin/find /usr/bin/wc /usr/bin/sed \
       /usr/bin/grep /usr/bin/sort /usr/bin/tar /usr/bin/gzip /usr/bin/shasum /usr/bin/perl \
       /bin/rm /bin/mkdir /bin/chmod /bin/ln /bin/cat /usr/bin/head \
-      /usr/bin/file /usr/bin/stat /usr/bin/touch /bin/date /bin/ls /bin/echo /bin/dd; do
+      /usr/bin/file /usr/bin/stat /usr/bin/touch /usr/bin/time /bin/date /bin/ls /bin/echo /bin/dd; do
       [ -x "$oracle" ] || fail "missing test-only OS oracle/helper: $oracle"
       printf ' (literal "%s")' "$oracle" >> "$OUT/tests.sb"
     done

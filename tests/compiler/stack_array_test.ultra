@@ -401,13 +401,96 @@ test stack_array_large_near_budget_and_verify_opt_both_arches
   assert ((ultra_fn_frame_bytes u_x64 1) < 512)
 end
 
+fn _sa_bytes_find (hay:bytes, needle_p:i64, needle_l:i64) -> i64 effects(read)
+  hl = bytes_len hay
+  if needle_l <= 0 || hl < needle_l; return -1; end
+  hp = bytes_ptr hay
+  lim = hl - needle_l + 1
+  for i in 0..lim
+    if (mem_eq (hp + i) needle_p needle_l) != 0
+      return i
+    end
+  end
+  return -1
+end
+
+fn _sa_parse_macos_maxrss (out:bytes) -> i64 effects(read)
+  // macOS `/usr/bin/time -l` emits `<bytes>  maximum resident set size` on stderr.
+  pos = _sa_bytes_find out "maximum resident set size" 25
+  if pos < 0; return -1; end
+  hp = bytes_ptr out
+  ls = pos
+  while ls > 0 && (ptr_read_u8 hp (ls - 1)) != 10
+    ls -= 1
+  end
+  p = ls
+  while p < pos && ((ptr_read_u8 hp p) == 32 || (ptr_read_u8 hp p) == 9)
+    p += 1
+  end
+  val = 0
+  digits = 0
+  while p < pos
+    ch = ptr_read_u8 hp p
+    if ch < 48 || ch > 57; break; end
+    val = val * 10 + (ch - 48)
+    digits += 1
+    p += 1
+  end
+  if digits == 0; return -1; end
+  return val
+end
+
+fn _sa_parse_rss_line (out:bytes) -> i64 effects(read)
+  // Linux probe prints `RSS=<bytes>\n` parsed directly from `/proc/self/status` `VmHWM:`.
+  pos = _sa_bytes_find out "RSS=" 4
+  if pos < 0; return -1; end
+  hp = bytes_ptr out
+  hl = bytes_len out
+  p = pos + 4
+  val = 0
+  digits = 0
+  while p < hl
+    ch = ptr_read_u8 hp p
+    if ch < 48 || ch > 57; break; end
+    val = val * 10 + (ch - 48)
+    digits += 1
+    p += 1
+  end
+  if digits == 0; return -1; end
+  return val
+end
+
+fn _sa_measure_rss (tgt:i64, ep:bytes, iters:i64) -> i64 effects(read,write,alloc,io,trap)
+  cmd = bytes_new 256
+  if tgt == 0
+    bytes_push cmd "/usr/bin/time -l "
+    bytes_push cmd (bytes_ptr ep) (bytes_len ep)
+    bytes_push_u8 cmd ' '
+    bytes_push_i64 cmd iters
+    bytes_push cmd " 2>&1"
+  else
+    bytes_push cmd (bytes_ptr ep) (bytes_len ep)
+    bytes_push_u8 cmd ' '
+    bytes_push_i64 cmd iters
+    bytes_push cmd " 2>&1"
+  end
+  out = bytes_new 1024
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) out
+  if rc != 0; return -1; end
+  if tgt == 0
+    return _sa_parse_macos_maxrss out
+  end
+  return _sa_parse_rss_line out
+end
+
 test stack_array_160x_constant_rss_process_probe
   // Build a standalone native executable that runs `array i64 257` N times and measure
-  // OS peak RSS (`ru_maxrss` via Python `os.wait4`) at N=1 vs N=160 vs N=4000.
+  // OS peak RSS (`ru_maxrss` via `/usr/bin/time -l` on macOS, `/proc/self/status` `VmHWM`
+  // on Linux — zero Python) at N=1 vs N=160 vs N=4000.
   tgt = native_image_target
   if tgt < 0; return 0; end
 
-  src = bytes_new 1024
+  src = bytes_new 2048
   bytes_push src "fn kernel_step (seed:i64) -> i64 effects(read,write,alloc)\n"
   bytes_push src "  vtable = array i64 257\n"
   bytes_push src "  for i in 0..257; vtable[i] = (seed + i) * 3; end\n"
@@ -425,14 +508,40 @@ test stack_array_160x_constant_rss_process_probe
   bytes_push src "  leaked = (after - before) - stride\n"
   bytes_push src "  if leaked != 0; exit 2; end\n"
   bytes_push src "  print_i64 total\n"
+  if tgt == 1 || tgt == 2
+    // Read peak RSS (`VmHWM:` in KiB) directly from `/proc/self/status` on Linux.
+    bytes_push src "  st = file_read \"/proc/self/status\" 17\n"
+    bytes_push src "  if st == 0; exit 3; end\n"
+    bytes_push src "  sp = bytes_ptr st; sl = bytes_len st; hwm = -1\n"
+    bytes_push src "  for i in 0..(sl - 6)\n"
+    bytes_push src "    if (mem_eq (sp + i) \"VmHWM:\" 6) != 0\n"
+    bytes_push src "      p = i + 6\n"
+    bytes_push src "      while p < sl && ((ptr_read_u8 sp p) == 32 || (ptr_read_u8 sp p) == 9); p += 1; end\n"
+    bytes_push src "      v = 0\n"
+    bytes_push src "      while p < sl && (ptr_read_u8 sp p) >= 48 && (ptr_read_u8 sp p) <= 57\n"
+    bytes_push src "        v = v * 10 + ((ptr_read_u8 sp p) - 48); p += 1\n"
+    bytes_push src "      end\n"
+    bytes_push src "      hwm = v * 1024; break\n"
+    bytes_push src "    end\n"
+    bytes_push src "  end\n"
+    bytes_push src "  if hwm <= 0; exit 4; end\n"
+    bytes_push src "  ob = bytes_new 32; bytes_push ob \"RSS=\"; bytes_push_i64 ob hwm; bytes_push_u8 ob 10\n"
+    bytes_push src "  io_write 1 (bytes_ptr ob) (bytes_len ob)\n"
+  end
   bytes_push src "  return 0\n"
   bytes_push src "end\n"
 
   u = ultra_new
   ultra_set_verify_opt u 1
   assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
-  ep = bytes_new 64
-  bytes_push ep "/tmp/ul_stack_arr_rss_probe"
+  // Use `/tmp/ultra_pt_<name>_<ts>/` so macOS Seatbelt `tests.sb` permits executing the probe.
+  wd = bytes_new 96
+  bytes_push wd "/tmp/ultra_pt_sa_rss_"
+  bytes_push_i64 wd (clock_ns)
+  assert_eq (dir_create (bytes_ptr wd) (bytes_len wd)) 0
+  ep = bytes_new 128
+  bytes_push ep (bytes_ptr wd) (bytes_len wd)
+  bytes_push ep "/probe"
   img:bytes = 0
   if tgt == 0
     img = ultra_emit_native_arm64_os u 0
@@ -445,17 +554,24 @@ test stack_array_160x_constant_rss_process_probe
   end
   assert ((bytes_len img) > 0)
   assert ((file_write (bytes_ptr ep) (bytes_len ep) (bytes_ptr img) (bytes_len img)) >= 0)
-  chmod_cmd = bytes_new 128
-  bytes_push chmod_cmd "chmod +x /tmp/ul_stack_arr_rss_probe"
-  assert_eq (proc_exec chmod_cmd) 0
+  chmod_cmd = bytes_new 160
+  bytes_push chmod_cmd "/bin/chmod +x "
+  bytes_push chmod_cmd (bytes_ptr ep) (bytes_len ep)
+  assert_eq (proc_exec (bytes_ptr chmod_cmd) (bytes_len chmod_cmd) 0) 0
 
-  // Measure `ru_maxrss` via `os.wait4` across 1, 160, and 4000 iterations.
-  // Before this fix, 4000x leaked ~8 MiB of RSS (and 160x leaked ~321 KiB).
-  // With stack allocation, RSS stays constant across 1, 160, and 4000 iterations.
-  py_cmd = bytes_new 512
-  bytes_push py_cmd "python3 -c 'import os, sys\ndef run(n):\n  p = os.fork()\n  if p == 0: os.execv(\"/tmp/ul_stack_arr_rss_probe\", [\"/tmp/ul_stack_arr_rss_probe\", str(n)])\n  _, st, ru = os.wait4(p, 0)\n  assert os.waitstatus_to_exitcode(st) == 0\n  return ru.ru_maxrss\nr1, r160, r4000 = run(1), run(160), run(4000)\nunit = 1 if sys.platform == \"darwin\" else 1024\nd160 = (r160 - r1) * unit\nd4000 = (r4000 - r1) * unit\nassert d160 <= 131072, f\"160x RSS grew by {d160}B\"\nassert d4000 <= 262144, f\"4000x RSS grew by {d4000}B\"\n'"
-  out = bytes_new 256
-  rc = proc_exec py_cmd out
-  path_remove ep
-  assert_eq rc 0
+  // Before stack allocation, 4000x leaked ~8 MiB of RSS (and 160x leaked ~321 KiB).
+  // With stack allocation, OS peak RSS stays constant across 1, 160, and 4000 iterations.
+  r1 = _sa_measure_rss tgt ep 1
+  r160 = _sa_measure_rss tgt ep 160
+  r4000 = _sa_measure_rss tgt ep 4000
+  rm_cmd = bytes_new 160
+  bytes_push rm_cmd "/bin/rm -rf "
+  bytes_push rm_cmd (bytes_ptr wd) (bytes_len wd)
+  proc_exec (bytes_ptr rm_cmd) (bytes_len rm_cmd) 0
+
+  assert (r1 > 0)
+  assert (r160 > 0)
+  assert (r4000 > 0)
+  assert ((r160 - r1) <= 131072)
+  assert ((r4000 - r1) <= 262144)
 end
