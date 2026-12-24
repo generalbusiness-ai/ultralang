@@ -175,3 +175,373 @@ fn arena_used (ar:Arena) effects(read)
 fn arena_remaining (ar:Arena) effects(read)
   if ar == 0; return 0; end
   return ar.cap - ar.pos
+
+// =============================================================================
+// Explicit-allocator container constructors
+// =============================================================================
+
+fn bytes_with_alloc (a:Alloc, cap) effects(read,write,alloc)
+  return bytes_new a cap
+
+fn vec_with_alloc (a:Alloc, cap) effects(read,write,alloc)
+  return vec_new a cap
+
+fn map_with_alloc (a:Alloc) effects(read,write,alloc)
+  return map_new a
+
+// =============================================================================
+// Segregated Free-List / Slab Allocator (`SlabAlloc`)
+// =============================================================================
+//
+// 24 power-of-two size classes: class `c` serves payloads up to `16 << c` bytes
+// (16 B .. 128 MiB). Each slot has a 16-byte hidden header immediately before
+// the returned pointer:
+//   [ptr - 16]: live_magic ^ ctx  (when live) | free_magic (when on free list)
+//   [ptr -  8]: class_idx (0..23) (when live) | -1         (when on free list)
+//
+// Freeing checks `[min_addr, max_addr)` bounds BEFORE touching `[ptr - 16]` and
+// validates `live_magic ^ ctx` + `class_idx`, so double-frees and foreign/bogus
+// pointers fail closed in O(1) without corrupting free lists.
+
+struct SlabAlloc
+  free_heads: i64
+  chunk_ptr: i64
+  chunk_end: i64
+  chunk_sz: i64
+  min_addr: i64
+  max_addr: i64
+  parent: i64
+  alloc: i64
+  live_count: i64
+  live_bytes: i64
+  reuse_count: i64
+  free_count: i64
+  rejected_frees: i64
+  backing_bytes: i64
+end
+
+fn _slab_live_magic () effects(pure)
+  return 0x55534C41424C4956
+
+fn _slab_free_magic () effects(pure)
+  return 0x55534C4142465245
+
+fn _slab_size_class (sz) effects(pure)
+  if sz <= 16; return 0; end
+  cls = 0
+  cap = 16
+  while cap < sz && cls < 23
+    cap = cap << 1
+    cls += 1
+  end
+  if cap < sz; return -1; end
+  return cls
+
+fn _slab_cb_alloc (ctx, size, align) effects(read,write,alloc)
+  if ctx == 0 || size < 0; return 0; end
+  sa:SlabAlloc = ctx
+  sz = if size == 0 then 16 else size end
+  al = if align < 16 then 16 else align end
+  if (al & (al - 1)) != 0
+    p2 = 16
+    while p2 < al && p2 < 4096
+      p2 = p2 << 1
+    end
+    al = p2
+  end
+  cls = _slab_size_class sz
+  if cls < 0; return 0; end
+  payload_sz = 16 << cls
+  slot_sz = 16 + payload_sz
+
+  // Fast path: pop from segregated free list when alignment matches.
+  fh = sa.free_heads
+  head = ptr_read_i64 fh (cls << 3)
+  if head != 0 && (head & (al - 1)) == 0
+    nxt = ptr_read_i64 head 0
+    ptr_write_i64 fh (cls << 3) nxt
+    ptr_write_i64 (head - 16) 0 ((_slab_live_magic) ^ ctx)
+    ptr_write_i64 (head - 16) 8 cls
+    mem_set head 0 sz
+    sa.live_count += 1
+    sa.live_bytes += payload_sz
+    sa.reuse_count += 1
+    return head
+  end
+
+  // Slow path: carve from current chunk or acquire a new backing chunk.
+  pad = 0
+  if sa.chunk_ptr != 0
+    rem = (sa.chunk_ptr + 16) & (al - 1)
+    pad = if rem == 0 then 0 else (al - rem) end
+  end
+  if sa.chunk_ptr == 0 || (sa.chunk_end - sa.chunk_ptr) < (pad + slot_sz)
+    need = slot_sz + al
+    csz = if sa.chunk_sz > need then sa.chunk_sz else need end
+    prev = alloc_set sa.parent
+    raw_chunk = buf_alloc csz
+    alloc_set prev
+    if raw_chunk == 0; return 0; end
+    sa.chunk_ptr = raw_chunk
+    sa.chunk_end = raw_chunk + csz
+    sa.backing_bytes += csz
+    if sa.min_addr == 0 || raw_chunk < sa.min_addr
+      sa.min_addr = raw_chunk
+    end
+    if (raw_chunk + csz) > sa.max_addr
+      sa.max_addr = raw_chunk + csz
+    end
+    rem2 = (sa.chunk_ptr + 16) & (al - 1)
+    pad = if rem2 == 0 then 0 else (al - rem2) end
+  end
+  raw = sa.chunk_ptr + pad
+  sa.chunk_ptr = raw + slot_sz
+  ptr = raw + 16
+  ptr_write_i64 raw 0 ((_slab_live_magic) ^ ctx)
+  ptr_write_i64 raw 8 cls
+  sa.live_count += 1
+  sa.live_bytes += payload_sz
+  return ptr
+
+fn _slab_cb_free (ctx, ptr, size) effects(read,write)
+  if ctx == 0 || ptr == 0; return 0; end
+  sa:SlabAlloc = ctx
+  if sa.min_addr == 0 || ptr < (sa.min_addr + 16) || ptr >= sa.max_addr
+    sa.rejected_frees += 1
+    return 0
+  end
+  raw = ptr - 16
+  tag = ptr_read_i64 raw 0
+  cls = ptr_read_i64 raw 8
+  if tag != ((_slab_live_magic) ^ ctx) || cls < 0 || cls >= 24
+    sa.rejected_frees += 1
+    return 0
+  end
+  ptr_write_i64 raw 0 (_slab_free_magic)
+  ptr_write_i64 raw 8 (-1)
+  fh = sa.free_heads
+  old_head = ptr_read_i64 fh (cls << 3)
+  ptr_write_i64 ptr 0 old_head
+  ptr_write_i64 fh (cls << 3) ptr
+  sa.live_count -= 1
+  sa.live_bytes -= (16 << cls)
+  sa.free_count += 1
+  return 0
+
+// Creates an opt-in segregated free-list slab allocator backed by `parent` (0 = default OS slab).
+// `chunk_sz` is the refill chunk size in bytes (defaults to 65536 when <= 0).
+fn alloc_slab_new_in (parent:Alloc, chunk_sz) effects(read,write,alloc)
+  csz = if chunk_sz > 0 then chunk_sz else 65536 end
+  prev = alloc_set parent
+  defer alloc_set prev
+  sa = alloc SlabAlloc
+  if sa == 0; return 0; end
+  al = alloc Alloc
+  if al == 0; return 0; end
+  fh = buf_alloc (24 << 3)
+  if fh == 0; return 0; end
+  sa.free_heads = fh
+  sa.chunk_ptr = 0
+  sa.chunk_end = 0
+  sa.chunk_sz = csz
+  sa.min_addr = 0
+  sa.max_addr = 0
+  sa.parent = parent
+  sa.alloc = al
+  sa.live_count = 0
+  sa.live_bytes = 0
+  sa.reuse_count = 0
+  sa.free_count = 0
+  sa.rejected_frees = 0
+  sa.backing_bytes = 0
+  al.alloc_fn = fn_ref _slab_cb_alloc
+  al.free_fn = fn_ref _slab_cb_free
+  al.mark_fn = 0
+  al.reset_fn = 0
+  al.ctx = sa
+  return sa
+
+// Creates a segregated free-list slab allocator backed by the default OS slab (64 KiB refill chunks).
+fn alloc_slab_new () effects(read,write,alloc)
+  return alloc_slab_new_in 0 65536
+
+fn slab_alloc (sa:SlabAlloc) effects(read)
+  if sa == 0; return 0; end
+  return sa.alloc
+
+fn slab_live_count (sa:SlabAlloc) effects(read)
+  if sa == 0; return 0; end
+  return sa.live_count
+
+fn slab_live_bytes (sa:SlabAlloc) effects(read)
+  if sa == 0; return 0; end
+  return sa.live_bytes
+
+fn slab_reuse_count (sa:SlabAlloc) effects(read)
+  if sa == 0; return 0; end
+  return sa.reuse_count
+
+fn slab_free_count (sa:SlabAlloc) effects(read)
+  if sa == 0; return 0; end
+  return sa.free_count
+
+fn slab_rejected_frees (sa:SlabAlloc) effects(read)
+  if sa == 0; return 0; end
+  return sa.rejected_frees
+
+fn slab_backing_bytes (sa:SlabAlloc) effects(read)
+  if sa == 0; return 0; end
+  return sa.backing_bytes
+
+// =============================================================================
+// Fixed-Size Object Pool Allocator (`PoolAlloc`)
+// =============================================================================
+
+struct PoolAlloc
+  free_head: i64
+  block_sz: i64
+  slot_sz: i64
+  chunk_blocks: i64
+  chunk_ptr: i64
+  chunk_end: i64
+  min_addr: i64
+  max_addr: i64
+  parent: i64
+  alloc: i64
+  live_count: i64
+  reuse_count: i64
+  free_count: i64
+  rejected_frees: i64
+  backing_bytes: i64
+end
+
+fn _pool_live_magic () effects(pure)
+  return 0x55504F4F4C4C4956
+
+fn _pool_free_magic () effects(pure)
+  return 0x55504F4F4C465245
+
+fn _pool_cb_alloc (ctx, size, align) effects(read,write,alloc)
+  if ctx == 0 || size < 0; return 0; end
+  pa:PoolAlloc = ctx
+  if size > pa.block_sz; return 0; end
+  al = if align < 16 then 16 else align end
+  if al > 16; return 0; end
+  head = pa.free_head
+  if head != 0
+    pa.free_head = ptr_read_i64 head 0
+    ptr_write_i64 (head - 16) 0 ((_pool_live_magic) ^ ctx)
+    ptr_write_i64 (head - 16) 8 pa.block_sz
+    sz = if size == 0 then 16 else size end
+    mem_set head 0 sz
+    pa.live_count += 1
+    pa.reuse_count += 1
+    return head
+  end
+  if pa.chunk_ptr == 0 || (pa.chunk_end - pa.chunk_ptr) < pa.slot_sz
+    csz = pa.slot_sz * pa.chunk_blocks
+    prev = alloc_set pa.parent
+    raw_chunk = buf_alloc csz
+    alloc_set prev
+    if raw_chunk == 0; return 0; end
+    pa.chunk_ptr = raw_chunk
+    pa.chunk_end = raw_chunk + csz
+    pa.backing_bytes += csz
+    if pa.min_addr == 0 || raw_chunk < pa.min_addr
+      pa.min_addr = raw_chunk
+    end
+    if (raw_chunk + csz) > pa.max_addr
+      pa.max_addr = raw_chunk + csz
+    end
+  end
+  raw = pa.chunk_ptr
+  pa.chunk_ptr = raw + pa.slot_sz
+  ptr = raw + 16
+  ptr_write_i64 raw 0 ((_pool_live_magic) ^ ctx)
+  ptr_write_i64 raw 8 pa.block_sz
+  pa.live_count += 1
+  return ptr
+
+fn _pool_cb_free (ctx, ptr, size) effects(read,write)
+  if ctx == 0 || ptr == 0; return 0; end
+  pa:PoolAlloc = ctx
+  if pa.min_addr == 0 || ptr < (pa.min_addr + 16) || ptr >= pa.max_addr
+    pa.rejected_frees += 1
+    return 0
+  end
+  raw = ptr - 16
+  tag = ptr_read_i64 raw 0
+  bsz = ptr_read_i64 raw 8
+  if tag != ((_pool_live_magic) ^ ctx) || bsz != pa.block_sz
+    pa.rejected_frees += 1
+    return 0
+  end
+  ptr_write_i64 raw 0 (_pool_free_magic)
+  ptr_write_i64 raw 8 (-1)
+  ptr_write_i64 ptr 0 pa.free_head
+  pa.free_head = ptr
+  pa.live_count -= 1
+  pa.free_count += 1
+  return 0
+
+// Creates a fixed-size O(1) object pool allocator backed by `parent` (0 = default OS slab).
+// Blocks are 16-byte aligned; requests larger than `block_size` fail closed (return 0).
+fn alloc_pool_new_in (parent:Alloc, block_size, chunk_blocks) effects(read,write,alloc)
+  if block_size <= 0; return 0; end
+  bsz = ((block_size + 15) & (-16))
+  if bsz < 16; bsz = 16; end
+  cb = if chunk_blocks > 0 then chunk_blocks else 256 end
+  prev = alloc_set parent
+  defer alloc_set prev
+  pa = alloc PoolAlloc
+  if pa == 0; return 0; end
+  al = alloc Alloc
+  if al == 0; return 0; end
+  pa.free_head = 0
+  pa.block_sz = bsz
+  pa.slot_sz = 16 + bsz
+  pa.chunk_blocks = cb
+  pa.chunk_ptr = 0
+  pa.chunk_end = 0
+  pa.min_addr = 0
+  pa.max_addr = 0
+  pa.parent = parent
+  pa.alloc = al
+  pa.live_count = 0
+  pa.reuse_count = 0
+  pa.free_count = 0
+  pa.rejected_frees = 0
+  pa.backing_bytes = 0
+  al.alloc_fn = fn_ref _pool_cb_alloc
+  al.free_fn = fn_ref _pool_cb_free
+  al.mark_fn = 0
+  al.reset_fn = 0
+  al.ctx = pa
+  return pa
+
+fn alloc_pool_new (block_size, chunk_blocks) effects(read,write,alloc)
+  return alloc_pool_new_in 0 block_size chunk_blocks
+
+fn pool_alloc (pa:PoolAlloc) effects(read)
+  if pa == 0; return 0; end
+  return pa.alloc
+
+fn pool_live_count (pa:PoolAlloc) effects(read)
+  if pa == 0; return 0; end
+  return pa.live_count
+
+fn pool_reuse_count (pa:PoolAlloc) effects(read)
+  if pa == 0; return 0; end
+  return pa.reuse_count
+
+fn pool_free_count (pa:PoolAlloc) effects(read)
+  if pa == 0; return 0; end
+  return pa.free_count
+
+fn pool_rejected_frees (pa:PoolAlloc) effects(read)
+  if pa == 0; return 0; end
+  return pa.rejected_frees
+
+fn pool_backing_bytes (pa:PoolAlloc) effects(read)
+  if pa == 0; return 0; end
+  return pa.backing_bytes

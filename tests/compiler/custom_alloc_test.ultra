@@ -281,8 +281,10 @@ test custom_alloc_oom_fail_closed_and_custom_vtable_and_lifetime
   assert_eq (vec_len cv) 12
   assert (cctx.alloc_calls >= 3)
   assert (cctx.bytes_req >= 32 + 64 + 128)
-  alloc_free ca cv 32
+  // Growing cv from cap=8 -> 16 freed the old backing buffer via ca.free_fn!
   assert_eq cctx.free_calls 1
+  alloc_free ca cv 32
+  assert_eq cctx.free_calls 2
   alloc_reset ca mk
   assert_eq cctx.reset_calls 1
   assert_eq (arena_used base_ar) 0
@@ -353,6 +355,272 @@ test custom_alloc_vm_and_wasm_parity
   assert_eq vm_res 56
 
   // 2. Wasm binary emission + validator
+  wb = ultra_emit_native_wasm u
+  assert ((bytes_len wb) > 0)
+  assert_eq (wasm_validate_basic (bytes_ptr wb) (bytes_len wb)) 1
+
+test custom_alloc_stage2_container_free_and_slab
+  // 1. Default allocator container *_free is a safe, double-free-proof no-op.
+  db = bytes_new 32
+  bytes_push db "default" 7
+  assert_eq (bytes_len db) 7
+  bytes_free db
+  bytes_free db
+  assert_eq (bytes_len db) 0
+  bytes_free 0
+
+  dv = vec_new 8
+  vec_push dv 11
+  vec_push dv 22
+  vec_free dv
+  vec_free dv
+  assert_eq (vec_len dv) 0
+  vec_free 0
+
+  dm = map_new 16
+  map_set dm "k" 1 "v" 1
+  map_set_i64 dm "n" 1 99
+  map_free dm
+  map_free dm
+  assert_eq (map_len dm) 0
+  map_free 0
+
+  // 2. SlabAlloc: bytes_with_alloc + growth + bytes_free returns 100% of live blocks.
+  sa:SlabAlloc = alloc_slab_new
+  assert_ne sa 0
+  a:Alloc = slab_alloc sa
+  assert_ne a 0
+  assert_eq (slab_live_count sa) 0
+  assert_eq (slab_live_bytes sa) 0
+
+  b = bytes_with_alloc a 16
+  assert_ne b 0
+  assert_eq (slab_live_count sa) 2
+  // Push 200 bytes -> forces multiple doublings (16 -> 32 -> 64 -> 128 -> 256),
+  // each freeing the old backing buffer via a.free_fn.
+  for i in 0..200
+    bytes_push_u8 b (65 + (i % 26))
+  end
+  assert_eq (bytes_len b) 200
+  assert_eq (slab_live_count sa) 2
+  assert ((slab_free_count sa) >= 3)
+  bytes_free b
+  assert_eq (slab_live_count sa) 0
+  assert_eq (slab_live_bytes sa) 0
+  // Double-free is a safe no-op and does NOT corrupt the free list.
+  bytes_free b
+  assert_eq (slab_live_count sa) 0
+
+  // 3. SlabAlloc: vec_with_alloc + growth + vec_free returns 100% of live blocks.
+  v = vec_with_alloc a 4
+  assert_ne v 0
+  for i in 0..100
+    vec_push v (i * 3)
+  end
+  assert_eq (vec_len v) 100
+  assert_eq (vec_get v 99) 297
+  assert_eq (slab_live_count sa) 2
+  vec_free v
+  assert_eq (slab_live_count sa) 0
+  assert_eq (slab_live_bytes sa) 0
+  vec_free v
+  assert_eq (slab_live_count sa) 0
+
+  // 4. SlabAlloc: map_with_alloc + rehash + entry growth + value overwrite + map_free.
+  m = map_with_alloc a
+  assert_ne m 0
+  kbuf = bytes_new 16
+  vbuf = bytes_new 32
+  // Insert 40 string-valued entries -> triggers bucket rehash (32 -> 64 -> 128) and
+  // entry-table growth (16 -> 32 -> 64).
+  for i in 0..40
+    bytes_clear kbuf
+    bytes_push kbuf "key_" 4
+    bytes_push_i64 kbuf i
+    bytes_clear vbuf
+    bytes_push vbuf "val_" 4
+    bytes_push_i64 vbuf (i * 7)
+    map_set m (bytes_ptr kbuf) (bytes_len kbuf) (bytes_ptr vbuf) (bytes_len vbuf)
+  end
+  assert_eq (map_len m) 40
+  // Overwrite existing string values -> frees old value buffers via a.free_fn!
+  fc_before_ow = slab_free_count sa
+  for i in 0..20
+    bytes_clear kbuf
+    bytes_push kbuf "key_" 4
+    bytes_push_i64 kbuf i
+    bytes_clear vbuf
+    bytes_push vbuf "updated_value_" 14
+    bytes_push_i64 vbuf i
+    map_set m (bytes_ptr kbuf) (bytes_len kbuf) (bytes_ptr vbuf) (bytes_len vbuf)
+  end
+  assert ((slab_free_count sa) >= fc_before_ow + 20)
+  // Also add i64-valued entries.
+  for i in 40..50
+    bytes_clear kbuf
+    bytes_push kbuf "num_" 4
+    bytes_push_i64 kbuf i
+    map_set_i64 m (bytes_ptr kbuf) (bytes_len kbuf) (i * 11)
+  end
+  assert_eq (map_len m) 50
+  assert_eq (map_get_i64 m "num_45" 6 (-1)) 495
+  map_free m
+  assert_eq (slab_live_count sa) 0
+  assert_eq (slab_live_bytes sa) 0
+  // Double-free map is a safe no-op.
+  map_free m
+  assert_eq (slab_live_count sa) 0
+
+  // 5. Fail-closed unknown handle / double-free rejection on SlabAlloc & PoolAlloc.
+  p1 = alloc_raw a 48 16
+  assert_ne p1 0
+  ptr_write_i64 p1 0 0x12345678
+  alloc_free a p1 48
+  assert_eq (slab_live_count sa) 0
+  rej0 = slab_rejected_frees sa
+  // Double free on same pointer
+  alloc_free a p1 48
+  assert_eq (slab_rejected_frees sa) (rej0 + 1)
+  // Bogus small pointer
+  alloc_free a 123 48
+  assert_eq (slab_rejected_frees sa) (rej0 + 2)
+  // Foreign pointer from another allocator
+  other_buf = buf_alloc 64
+  alloc_free a other_buf 64
+  assert_eq (slab_rejected_frees sa) (rej0 + 3)
+  // Reuse check: next 48B alloc reuses p1 and returns zeroed memory!
+  p2 = alloc_raw a 48 16
+  assert_eq p2 p1
+  assert_eq (ptr_read_i64 p2 0) 0
+  alloc_free a p2 48
+  assert_eq (slab_live_count sa) 0
+
+  // 6. PoolAlloc fixed-size allocator + fail-closed oversized + double-free rejection.
+  pa:PoolAlloc = alloc_pool_new 64 32
+  assert_ne pa 0
+  pal:Alloc = pool_alloc pa
+  assert_ne pal 0
+  // Oversized request fails closed (returns 0)
+  assert_eq (alloc_raw pal 128 16) 0
+  // Valid requests reuse freed slots in O(1)
+  pp1 = alloc_raw pal 32 16
+  pp2 = alloc_raw pal 64 16
+  assert_ne pp1 0
+  assert_ne pp2 0
+  assert_ne pp1 pp2
+  assert_eq (pool_live_count pa) 2
+  alloc_free pal pp1 32
+  alloc_free pal pp1 32
+  assert_eq (pool_rejected_frees pa) 1
+  pp3 = alloc_raw pal 48 16
+  assert_eq pp3 pp1
+  assert ((pool_reuse_count pa) >= 1)
+  alloc_free pal pp2 64
+  alloc_free pal pp3 48
+  assert_eq (pool_live_count pa) 0
+
+test custom_alloc_stage2_million_blocks_bounded_rss
+  // Allocate and free 1,000,000 blocks across mixed power-of-two size classes (16B..1024B)
+  // plus repeated container alloc/grow/free cycles on SlabAlloc, proving O(1) reuse and
+  // strictly bounded backing memory (< 256 KiB for ~150 MiB of cumulative allocations).
+  sa:SlabAlloc = alloc_slab_new
+  a:Alloc = slab_alloc sa
+  ring = vec_new 16
+  for i in 0..16
+    vec_push ring 0
+  end
+  // 1,000,000 raw alloc/free cycles with a 16-slot rolling live window across 7 size classes.
+  for i in 0..1000000
+    slot = i & 15
+    old_p = vec_get ring slot
+    if old_p != 0
+      alloc_free a old_p 16
+      vec_set ring slot 0
+    end
+    sz = 16 << (i & 6)
+    p = alloc_raw a sz 16
+    assert_ne p 0
+    ptr_write_i64 p 0 i
+    vec_set ring slot p
+  end
+  for i in 0..16
+    old_p = vec_get ring i
+    if old_p != 0
+      alloc_free a old_p 16
+      vec_set ring i 0
+    end
+  end
+  assert_eq (slab_live_count sa) 0
+  assert_eq (slab_live_bytes sa) 0
+  assert ((slab_reuse_count sa) >= 999800)
+  assert ((slab_backing_bytes sa) <= 262144)
+
+  // Also run 10,000 container create/grow/free cycles on the same SlabAlloc!
+  for i in 0..10000
+    b = bytes_with_alloc a 16
+    bytes_push b "0123456789abcdef0123456789abcdef" 32
+    bytes_free b
+    v = vec_with_alloc a 4
+    for j in 0..12
+      vec_push v j
+    end
+    vec_free v
+  end
+  assert_eq (slab_live_count sa) 0
+  assert_eq (slab_live_bytes sa) 0
+  assert ((slab_backing_bytes sa) <= 262144)
+
+test custom_alloc_stage2_vm_and_wasm_free_parity
+  // Verify bytes_free, vec_free, map_free, and grow-free callbacks in both IR VM and Wasm!
+  src = bytes_new 4096
+  bytes_push src "struct Al\n  af: i64\n  ff: i64\n  mf: i64\n  rf: i64\n  ctx: i64\nend\n"
+  bytes_push src "struct Ctx\n  base: i64\n  pos: i64\n  cap: i64\n  frees: i64\n  freed_bytes: i64\nend\n"
+  bytes_push src "fn cb_alloc (ctx, sz, al) effects(read,write)\n"
+  bytes_push src "  c:Ctx = ctx\n"
+  bytes_push src "  s = if sz <= 0 then 16 else ((sz + 15) & (-16)) end\n"
+  bytes_push src "  if c.pos + s > c.cap; return 0; end\n"
+  bytes_push src "  p = c.base + c.pos\n"
+  bytes_push src "  mem_set p 0 s\n"
+  bytes_push src "  c.pos += s\n"
+  bytes_push src "  return p\n"
+  bytes_push src "fn cb_free (ctx, ptr, sz) effects(read,write)\n"
+  bytes_push src "  c:Ctx = ctx\n"
+  bytes_push src "  c.frees += 1\n"
+  bytes_push src "  c.freed_bytes += sz\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn main () effects(read,write,alloc,trap)\n"
+  bytes_push src "  c = alloc Ctx\n"
+  bytes_push src "  c.base = buf_alloc 16384\n"
+  bytes_push src "  c.pos = 0\n"
+  bytes_push src "  c.cap = 16384\n"
+  bytes_push src "  a = alloc Al\n"
+  bytes_push src "  a.af = fn_ref cb_alloc\n"
+  bytes_push src "  a.ff = fn_ref cb_free\n"
+  bytes_push src "  a.ctx = c\n"
+  bytes_push src "  b = bytes_new a 16\n"
+  bytes_push src "  bytes_push b \"0123456789abcdef0123456789abcdef\" 32\n"
+  bytes_push src "  bytes_free b\n"
+  bytes_push src "  bytes_free b\n"
+  bytes_push src "  v = vec_new a 4\n"
+  bytes_push src "  for i in 0..10; vec_push v i; end\n"
+  bytes_push src "  vec_free v\n"
+  bytes_push src "  vec_free v\n"
+  bytes_push src "  m = map_new a\n"
+  bytes_push src "  map_set m \"k\" 1 \"v1\" 2\n"
+  bytes_push src "  map_set m \"k\" 1 \"v22\" 3\n"
+  bytes_push src "  map_free m\n"
+  bytes_push src "  map_free m\n"
+  bytes_push src "  // Expected frees >= 10 (bytes grow+buf+hdr, vec grow+buf+hdr, map ow+k+v+ent+hdr)\n"
+  bytes_push src "  if c.frees >= 10 && c.freed_bytes >= 300; return 77; end\n"
+  bytes_push src "  return c.frees\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fid = map_get_i64 u.fn_map "main" 4 (-1)
+  assert (fid >= 0)
+  vm_res = __u_vm_call u fid 0 0 0 0
+  assert_eq vm_res 77
+
   wb = ultra_emit_native_wasm u
   assert ((bytes_len wb) > 0)
   assert_eq (wasm_validate_basic (bytes_ptr wb) (bytes_len wb)) 1
