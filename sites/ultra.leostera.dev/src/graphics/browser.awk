@@ -18,13 +18,13 @@ function table(name, cap, cols, args, i, base) {
   base="web_" name
   init=init "\n  reg_set " base " (buf_alloc " (cap*width[name]) ")"
   print "reg " base " 0..2147483647 0"
-  helpers=helpers "\nio has_" name " (k) effects(read,state)\n  if k < 0 || k >= " cap "; return 0; end\n  return ptr_read_i64 (reg_get " base ") (k * " width[name] ")"
-  helpers=helpers "\nio get_" name " (k, col) effects(read,state)\n  if (has_" name " k) == 0; return 0; end\n  return ptr_read_i64 (reg_get " base ") ((k * " width[name] ") + (col + 1) * 8)"
-  helpers=helpers "\nio del_" name " (k) effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  ptr_write_i64 (reg_get " base ") (k * " width[name] ") 0\n  return 1"
-  helpers=helpers "\nio count_" name " () effects(read,state)\n  total = 0\n  for k 0 " cap "\n    total += (has_" name " k)\n  end\n  return total"
+  helpers=helpers "\nfn has_" name " (k) effects(read,state)\n  if k < 0 || k >= " cap "; return 0; end\n  return ptr_read_i64 (reg_get " base ") (k * " width[name] ")"
+  helpers=helpers "\nfn get_" name " (k, col) effects(read,state)\n  if (has_" name " k) == 0; return 0; end\n  return ptr_read_i64 (reg_get " base ") ((k * " width[name] ") + (col + 1) * 8)"
+  helpers=helpers "\nfn del_" name " (k) effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  ptr_write_i64 (reg_get " base ") (k * " width[name] ") 0\n  return 1"
+  helpers=helpers "\nfn count_" name " () effects(read,state)\n  total = 0\n  for k 0 " cap "\n    total += (has_" name " k)\n  end\n  return total"
   args="k"
   for (i=0;i<cols;i++) args=args ", v" i
-  helpers=helpers "\nio put_" name " (" args ") effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  p = (reg_get " base ") + k * " width[name] "\n  ptr_write_i64 p 0 1"
+  helpers=helpers "\nfn put_" name " (" args ") effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  p = (reg_get " base ") + k * " width[name] "\n  ptr_write_i64 p 0 1"
   for (i=0;i<cols;i++) helpers=helpers "\n  ptr_write_i64 p " (8*(i+1)) " v" i
   helpers=helpers "\n  return 1\n"
 }
@@ -40,12 +40,12 @@ function table(name, cap, cols, args, i, base) {
   next
 }
 /^(ext |extern |inv [a-z]| *#| *$)/ { next }
-/^io main / { skip=1 }
-/^(io |fn |tx |state |reg )/ && !/^io main / { skip=0 }
-/^io window_controls / { skip=1 }
+/^(io|fn) main / { skip=1 }
+/^(io |fn |tx |state |reg )/ && !/^(io|fn) main / { skip=0 }
+/^(io|fn) window_controls / { skip=1 }
 # The browser raycaster shares the DDA and map, with its own 3D weapons and HUD.
-slug=="doomlike" && /^io (draw|draw_column|strip|landscape|weapon_view|hud|pips) / { skip=1 }
-/^io_call window_controls|^ +io_call window_controls/ { next }
+slug=="doomlike" && /^(io|fn) (draw|draw_column|strip|landscape|weapon_view|hud|pips) / { skip=1 }
+/^(io_call|call) window_controls|^ +(io_call|call) window_controls/ { next }
 skip { next }
 /^ *SDL_(InitSubSystem|PauseAudioDevice) / { next }
 /^ *for_tbl / {
@@ -74,7 +74,7 @@ skip { next }
   # Expose the renderer's computed landing row, even at ground contact.
   if (slug=="tetris" && $1=="gshow" && $3=="gt" && $4=="gy") emit("reg_set web_landing_row gy")
   if (slug=="galaga") sub(/step SET_LIVES 3/,"web_player_hit")
-  if (slug=="life_studio") sub(/io_call update_life keys mxy/,"web_update_life keys mxy")
+  if (slug=="life_studio") sub(/(io_call|call) update_life keys mxy/,"web_update_life keys mxy")
   if (slug=="synth_seq") {
     sub(/SDL_QueueAudio dev wb step_samples/,"web_note dev wb step_samples")
     if (FILENAME ~ /ui[.]ultra$/) sub(/cur = reg_get cur_step/,"cur = (web_step) - 1")
@@ -86,6 +86,7 @@ skip { next }
   gsub(/c_malloc /,"buf_alloc ")
   if ($1=="io") sub(/ -> i64/,"")
   if ($1=="fn") sub(/ -> [0-9]+\.\.[0-9]+/," -> i64")
+  if ($1=="fn" && $0 !~ /effects\(pure\)/ && $0 !~ /effects\(trap\)/) sub(/ -> i64/,"")
   if ($0 ~ /tbl_/) {
     for(i=1;i<=NF;i++) if ($i ~ /^tbl_/) {
       name=$(i+1)
@@ -104,5 +105,5 @@ skip { next }
 }
 END {
   print helpers
-  print "io web_tables () effects(alloc,state)" init "\n  return 0"
+  print "fn web_tables () effects(alloc,state)" init "\n  return 0"
 }

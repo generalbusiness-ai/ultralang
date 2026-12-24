@@ -42,7 +42,7 @@ tx CLOSE () effects(state)
   guard closed == 0 && active == 0
   closed = 1
 
-io main () effects(read, write, alloc, io, state, trap)
+fn main () effects(read, write, alloc, io, state, trap)
   ACQUIRE
   ACQUIRE
   RELEASE

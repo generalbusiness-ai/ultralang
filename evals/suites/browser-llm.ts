@@ -6,16 +6,16 @@ import type { ChatMessage, EvalContext, EvalSuite, LLMClient, TrialResult, TurnL
 import { ensureWasmTooling, runWasmWorker } from "../lib/wasm-verify.ts";
 
 // Ultra-compact <= 500-token micro-spec (measured: 473 Llama3.2 / 482 Qwen2.5 / 499 Gemma3 tokens)
-export const MICRO_SPEC_V1 = `UltraLang spec (NO \`{}\` braces; NO \`f(x)\` call parens; NO \`fn\`/\`def\`/\`let\`/\`var\` in \`io\`; NO \`end\` after \`io\`/\`tx\`).
+export const MICRO_SPEC_V1 = `UltraLang spec (NO \`{}\` braces; NO \`f(x)\` call parens; NO \`def\`/\`let\`/\`var\`; NO \`end\` after \`fn\`/\`tx\`).
 Reply ONLY with code inside \`\`\`ultra ... \`\`\`.
 
-# 1. \`io\` functions
-Header: \`io name (a:i64, b:i64) effects(pure)\` (64-bit ints, no \`->\`).
+# 1. \`fn\` functions
+Header: \`fn name (a:i64, b:i64) effects(pure)\` (64-bit ints, no \`->\`).
 Vars/ops: \`x = 0\`, \`x += 1\`, \`+ - * / % == != < <= > >= && ||\`.
 Blocks end with \`end\`: \`if c\`..\`elif c\`..\`else\`..\`end\`, \`while c\`..\`end\`, \`for i 0 n\`..\`end\`, \`break\`, \`continue\`, \`return e\`.
 Space-separated calls (parens only to group): \`b = bytes_new 32\`, \`bytes_push_i64 b n\` (ASCII decimal, \`'0'\`=48), \`bytes_len b\`, \`bytes_get b i\`.
 \`\`\`ultra
-io fib_len (n:i64) effects(read,write,alloc,trap)
+fn fib_len (n:i64) effects(read,write,alloc,trap)
   a = 0
   b = 1
   i = 0
@@ -52,16 +52,16 @@ tx COOL () effects(state)
 \`\`\``;
 
 // V2 adds explicit 1/0 boolean and exclusive `for` bound notes (491 Llama3.2 / 500 Qwen2.5 tokens)
-export const MICRO_SPEC_V2 = `UltraLang spec (NO \`{}\`; NO \`f(x)\` call parens; NO \`fn\`/\`def\`/\`let\`/\`var\`/\`true\`/\`false\`; NO \`end\` after \`io\`/\`tx\`).
+export const MICRO_SPEC_V2 = `UltraLang spec (NO \`{}\`; NO \`f(x)\` call parens; NO \`def\`/\`let\`/\`var\`/\`true\`/\`false\`; NO \`end\` after \`fn\`/\`tx\`).
 Reply ONLY with code inside \`\`\`ultra ... \`\`\`.
 
-# 1. \`io\` functions
-Header: \`io name (a:i64, b:i64) effects(pure)\` (64-bit ints, bools are \`1\`/\`0\`, no \`->\`).
+# 1. \`fn\` functions
+Header: \`fn name (a:i64, b:i64) effects(pure)\` (64-bit ints, bools are \`1\`/\`0\`, no \`->\`).
 Vars/ops: \`x = 0\`, \`x += 1\`, \`+ - * / % == != < <= > >= && ||\`.
 Blocks end with \`end\`: \`if c\`..\`elif c\`..\`else\`..\`end\`, \`while c\`..\`end\`, \`for i s e\`..\`end\` (\`s <= i < e\`, exclusive \`e\`), \`break\`, \`continue\`, \`return e\`.
 Space calls (parens only to group): \`b = bytes_new 32\`, \`bytes_push_i64 b n\` (ASCII \`'0'\`=48), \`bytes_len b\`, \`bytes_get b i\`.
 \`\`\`ultra
-io fib_len (n:i64) effects(read,write,alloc,trap)
+fn fib_len (n:i64) effects(read,write,alloc,trap)
   a = 0
   b = 1
   i = 0

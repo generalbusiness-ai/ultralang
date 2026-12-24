@@ -30,13 +30,13 @@ EOF
     if [[ "$slug" == galaga || "$slug" == asteroids ]]; then cat src/graphics/space.ultra; fi
     cat "src/graphics/hud/$slug.ultra"
     cat <<EOF
-io web_start () effects(read,write,alloc,state,trap)
+fn web_start () effects(read,write,alloc,state,trap)
   web_tables
   web_init_audio
   $init
   art_init
   return buf_alloc 1280
-io web_frame (ren, raw, animated) effects(read,write,alloc,state,trap)
+fn web_frame (ren, raw, animated) effects(read,write,alloc,state,trap)
   keys = raw + 512
   mem_copy keys raw 288
   web_filter keys
@@ -50,7 +50,7 @@ io web_frame (ren, raw, animated) effects(read,write,alloc,state,trap)
   $after
   web_after_frame animated
   return samples
-io web_present (src, dst, reduced) effects(read,write,alloc,state,trap)
+fn web_present (src, dst, reduced) effects(read,write,alloc,state,trap)
   reg_set fx_reduced reduced
   art_draw src dst
   return dst

@@ -7,20 +7,21 @@
 
 ## Summary
 
-Every callable declaration in UltraLang (`fn`, `io`, `tx`, `fiber`) carries a
-first-class trailing `effects(...)` clause, and programs can introduce new
-nominal domain effects at top level with `effect <name>`. The compiler checks
-every operation and direct call against declared effects before optimization or
-live activation. When a direct scalar callee is declared `effects(pure)`, the
-simplifier can reuse repeated scalar calls without a runtime result cache or
-calling convention change.
+Every callable declaration in UltraLang (`fn`, `tx`, `fiber`; legacy `io` is a
+one-release deprecated alias for `fn`) carries a first-class trailing
+`effects(...)` clause, and programs can introduce new nominal domain effects at
+top level with `effect <name>`. The compiler checks every operation and direct
+call against declared effects before optimization or live activation. When a
+direct scalar callee is declared `effects(pure)`, the simplifier can reuse
+repeated scalar calls without a runtime result cache or calling convention
+change.
 
 ## Motivation and guide-level model
 
 Suppose an agent generates two calls to a helper larger than the inlining limit.
 
 ```ultra
-io pair (x, y) effects(pure)
+fn pair (x, y) effects(pure)
   a = weight x y
   b = weight x y
   return a + b
@@ -34,16 +35,18 @@ With those declarations, both calls must run.
 
 ## First-class syntax and required contracts
 
-Every `fn`, `io`, `tx` and `fiber` in the merged source must declare its
-effects via a trailing contextual `effects(...)` clause after the parameter
-list (and optional `-> ReturnType`). This includes imported helpers, unused
-functions and generated code. A `test` block has no callable source signature;
-the compiler still checks every function it calls. Local variables need no
-effect syntax and the compiler never fills in a missing declaration.
+Every `fn`, `tx`, and `fiber` in the merged source must declare its effects via
+a trailing contextual `effects(...)` clause after the parameter list (and
+optional `-> ReturnType`). Legacy `io` and `io_call` remain accepted as
+one-release deprecated aliases for `fn` and `call`, canonicalizing identically
+to `fn`. This includes imported helpers, unused functions and generated code. A
+`test` block has no callable source signature; the compiler still checks every
+function it calls. Local variables need no effect syntax and the compiler never
+fills in a missing declaration.
 
 ```ebnf
 EffectDecl   := "effect" Ident
-DeclHeader   := ( "fn" | "io" | "tx" | "fiber" ) Ident "(" ParamList? ")"
+DeclHeader   := ( "fn" | "tx" | "fiber" ) Ident "(" ParamList? ")"
                 ( "->" ReturnType )?
                 EffectClause
                 Comment?
@@ -54,26 +57,33 @@ EffectRef    := Ident | Ident "." Ident          (* built-in, local, or alias.ef
 ```
 
 ```ultra
-io midpoint (a, b) effects(pure)
+fn midpoint (a, b) effects(pure)
   return (a + b) >> 1
 
 fn is_ws (c: i64) -> b1 effects(pure)
   return if c == 32 then 1 else 0 end
 
-io first_byte (p) effects(read)
+fn first_byte (p) effects(read)
   return ptr_read_u8 p 0
 ```
 
+Semantic rules derived directly from the `effects(...)` mask (replacing the old `fn` vs `io` keyword split):
+
+- `effects(pure)`: pure-call and `comptime const`-eligible; cannot call non-pure targets.
+- `effects(pure)` and `effects(trap)`: eligible for COI model checking and `std/scalar_check` totality verification (covering `div`/`rem`/`mod`).
+- `effects(..., state, ...)`: enables bare module `reg` reads/writes; non-`state` `fn`s keep clean local scoping while explicit `reg_get`/`reg_set` still fail closed if `state` is omitted.
+- `effects(..., io, ...)`: gates `native_image_target` (opcode `61`).
+- `fiber` remains its own top-level keyword because it lowers to a stackless coroutine frame ABI (`__finit_`/`__fstep_`/`__fiber_dispatch`) with `yield*` / `fiber_new` / `fiber_step` rather than a direct call.
+
 Use `ultrac effects examples/ultrac --lib-dir lib` to print the declared bound
 of each resolved function. Canonical output normalizes effect order and emits
-`effect <name>` declarations followed by first-class `effects(...)` clauses.
-Trailing comments (`# ...` / `// ...`) are ordinary comments again.
+`effect <name>` declarations followed by `fn` headers and first-class
+`effects(...)` clauses. Trailing `# ...` comments are ordinary comments again.
 
-**Deprecation window:** The bootstrap-era comment spelling `# @effects(...)`
-and `// @effects(...)` remains accepted as a deprecated fallback for one
-release when no first-class `effects(...)` clause is present. Providing both a
-first-class clause and a `# @effects(...)` comment on the same header is an
-error.
+**Deprecation window:** Legacy `io` (for `fn`), `io_call` (for `call`), and
+`# @effects(...)` (for `effects(...)`) remain accepted as deprecated aliases
+for one release. Providing both a first-class `effects(...)` clause and a
+`# @effects(...)` comment on the same header is an error.
 
 ### Built-in and user-declared (open) effects
 
@@ -104,13 +114,13 @@ effects.
 effect net
 effect audit
 
-io http_get (fd: i64, buf: bytes) -> i64 effects(read, write, io, net)
+fn http_get (fd: i64, buf: bytes) -> i64 effects(read, write, io, net)
   return io_read fd (bytes_ptr buf) (bytes_len buf)
 
-io record_audit (event_id: i64) -> i64 effects(audit)
+fn record_audit (event_id: i64) -> i64 effects(audit)
   return event_id
 
-io fetch_and_audit (fd: i64, buf: bytes) -> i64 effects(read, write, io, net, audit)
+fn fetch_and_audit (fd: i64, buf: bytes) -> i64 effects(read, write, io, net, audit)
   n = http_get fd buf
   return record_audit n
 ```
@@ -126,10 +136,10 @@ or propagates effects around a call graph.
 For example, this program fails even though the body of `sample` returns a constant.
 
 ```ultra
-io sample () effects(io)
+fn sample () effects(io)
   return 7
 
-io caller () effects(pure)
+fn caller () effects(pure)
   return sample
 ```
 
