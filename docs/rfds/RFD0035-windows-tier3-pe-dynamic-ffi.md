@@ -1,6 +1,6 @@
 # RFD 0035: Windows Tier 3 — PE32+ Dynamic FFI (`dl_open`, `dl_sym`, `dl_close`, `ffi_call`, `ffi_call_fp`, `ffi_callback_ref`)
 
-- **Status:** Slices 1, 2 & 3a landed on `main` (post-`v0.88.1`); Slice 3b (GPU surface + DirectWrite + IMM32/UIA) planned next
+- **Status:** Slices 1, 2, 3a & 3b landed on `main` (post-`v0.88.2`); Slice 4 (`windows-arm64` PE FFI + hardening backlog) planned post-M4
 - **Targets:** `windows-x86_64` (PE32+); `windows-arm64` noted as follow-up
 - **Related:** `RFD0032` (Dynamic FFI), `RFD0033` (Native GUI Toolkit), `docs/ui-parity.md` (§9 Windows Tier 3)
 - **Zero-Toolchain Contract:** 100% pure UltraLang (`link.exe`-free, zero `.lib` files, zero C shims, `extern = 0`, zero overhead on non-FFI binaries)

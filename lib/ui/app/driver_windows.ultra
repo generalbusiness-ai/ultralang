@@ -10,9 +10,12 @@ use ui/framebuffer
 use ui/app/scene
 use ui/app/runner
 use ui/platform/windows
+use ui/render/vulkan
+use ui/render/scene_vulkan
 
-const UI_WIN_RENDERER_AUTO = 0
-const UI_WIN_RENDERER_SW   = 1
+const UI_WIN_RENDERER_AUTO   = 0
+const UI_WIN_RENDERER_SW     = 1
+const UI_WIN_RENDERER_VULKAN = 2
 
 struct UiWinRunner
   plat:             UiWinPlatform
@@ -20,31 +23,88 @@ struct UiWinRunner
   win_ids:          vec // parallel i64 win_id
   win_handles:      vec // parallel UiWinWindow
   win_fbs:          vec // parallel UiFramebuffer
+  vk_swps:          vec // parallel UiVulkanSwapchain (0 if SW fallback)
+  vk_ctx:           UiVulkanCtx
+  vk_bridge:        UiSceneVulkanBridge
   renderer_mode:    i64
+  use_vulkan:       i64
   anim_requested:   i64
   refresh_hz:       i64
   last_step_ns:     i64
   presented_cnt:    i64
+  gpu_presents_cnt: i64
   sw_presents_cnt:  i64
   idle_blocks_cnt:  i64
 end
 
-fn ui_win_runner_new () -> UiWinRunner effects(read,write,alloc,io,state)
+fn ui_win_runner_parse_renderer_flag () -> i64 effects(read,io)
+  ac = arg_count
+  ai = 0
+  while ai < ac
+    ap = arg_ptr ai; al = arg_len ai
+    if al == 10 && (mem_eq ap "--renderer" 10) != 0 && (ai + 1) < ac
+      ai += 1
+      vp = arg_ptr ai; vl = arg_len ai
+      if vl == 2 && (mem_eq vp "sw" 2) != 0; return UI_WIN_RENDERER_SW; end
+      if vl == 6 && (mem_eq vp "vulkan" 6) != 0; return UI_WIN_RENDERER_VULKAN; end
+    end
+    ai += 1
+  end
+  return UI_WIN_RENDERER_AUTO
+end
+
+fn __wr_init (p:UiWinPlatform, mode:i64) -> UiWinRunner effects(read,write,alloc)
+  wr = alloc UiWinRunner
+  wr.plat             = p
+  wr.runner           = ui_runner_new 0
+  wr.win_ids          = vec_new 8
+  wr.win_handles      = vec_new 8
+  wr.win_fbs          = vec_new 8
+  wr.vk_swps          = vec_new 8
+  wr.vk_ctx           = 0
+  wr.vk_bridge        = 0
+  wr.renderer_mode    = mode
+  wr.use_vulkan       = 0
+  wr.anim_requested   = 0
+  wr.refresh_hz       = 60
+  wr.last_step_ns     = 0
+  wr.presented_cnt    = 0
+  wr.gpu_presents_cnt = 0
+  wr.sw_presents_cnt  = 0
+  wr.idle_blocks_cnt  = 0
+  return wr
+end
+
+fn ui_win_runner_new_mode (mode:i64) -> UiWinRunner effects(read,write,alloc,io,state)
   p = ui_win_open
   if p == 0; return 0; end
-  wr = alloc UiWinRunner
-  wr.plat            = p
-  wr.runner          = ui_runner_new 0
-  wr.win_ids         = vec_new 8
-  wr.win_handles     = vec_new 8
-  wr.win_fbs         = vec_new 8
-  wr.renderer_mode   = UI_WIN_RENDERER_AUTO
-  wr.anim_requested  = 0
-  wr.refresh_hz      = 60
-  wr.last_step_ns    = 0
-  wr.presented_cnt   = 0
-  wr.sw_presents_cnt = 0
-  wr.idle_blocks_cnt = 0
+  wr = __wr_init p mode
+  if mode != UI_WIN_RENDERER_SW && (ui_scene_vk_available) != 0
+    vk = ui_vk_open
+    if vk != 0 && vk.has_win32_ext != 0 && vk.has_swapchain_ext != 0
+      wr.vk_ctx     = vk
+      wr.vk_bridge  = ui_scene_vk_open vk 0 (f32_from_f64 p.dpi_scale)
+      wr.use_vulkan = 1
+    elif vk != 0
+      ui_vk_close vk
+    end
+  end
+  return wr
+end
+
+fn ui_win_runner_new () -> UiWinRunner effects(read,write,alloc,io,state)
+  return ui_win_runner_new_mode (ui_win_runner_parse_renderer_flag)
+end
+
+// Headless mockable Vulkan Windows runner for deterministic CI tests on macOS/Linux.
+fn ui_win_runner_new_with_vk_ops (vk_ops:UiVulkanMockOps) -> UiWinRunner effects(read,write,alloc,io)
+  if vk_ops == 0; return 0; end
+  wr = __wr_init 0 UI_WIN_RENDERER_VULKAN
+  vk = ui_vk_open_with_ops vk_ops
+  if vk == 0; return 0; end
+  wr.vk_ctx     = vk
+  wr.vk_bridge  = ui_scene_vk_open vk 0 (f32_from_f64 1.0)
+  wr.use_vulkan = 1
   return wr
 end
 
@@ -59,9 +119,17 @@ fn ui_win_runner_add_window (wr:UiWinRunner, title_p:i64, title_len:i64, w:i64, 
   end
   fb = ui_fb_new ww.width ww.height
   fb.scale = ww.scale
+  swp:UiVulkanSwapchain = 0
+  if wr.use_vulkan != 0 && wr.vk_ctx != 0
+    surf = ui_vk_surface_create_win32 wr.vk_ctx wr.plat.hinstance ww.hwnd
+    if surf != 0
+      swp = ui_vk_swapchain_create wr.vk_ctx surf ww.width ww.height
+    end
+  end
   vec_push wr.win_ids wid
   vec_push wr.win_handles ww
   vec_push wr.win_fbs fb
+  vec_push wr.vk_swps swp
   return wid
 end
 
@@ -127,13 +195,27 @@ fn ui_win_runner_step (wr:UiWinRunner, build_fn:i64, user_ctx:i64, timeout_ms:i6
         end
         if build_fn != 0
           call_ind build_fn user_ctx wid rw.scene fb
-        elif rw.scene != 0
-          fb = ui_scene_render_sw rw.scene
         end
-        if fb != 0
-          ui_win_present ww fb
-          wr.presented_cnt += 1
-          wr.sw_presents_cnt += 1
+        swp:UiVulkanSwapchain = wr.vk_swps[i]
+        if wr.use_vulkan != 0 && wr.vk_bridge != 0 && swp != 0 && rw.scene != 0
+          if (ui_scene_vk_present_swapchain wr.vk_bridge swp rw.scene) == 0
+            wr.presented_cnt += 1
+            wr.gpu_presents_cnt += 1
+          elif fb != 0
+            fb = ui_scene_render_sw rw.scene
+            ui_win_present ww fb
+            wr.presented_cnt += 1
+            wr.sw_presents_cnt += 1
+          end
+        else
+          if build_fn == 0 && rw.scene != 0
+            fb = ui_scene_render_sw rw.scene
+          end
+          if fb != 0
+            ui_win_present ww fb
+            wr.presented_cnt += 1
+            wr.sw_presents_cnt += 1
+          end
         end
         rw.dirty = 0
         ww.dirty = 0
@@ -147,9 +229,13 @@ fn ui_win_runner_close (wr:UiWinRunner) -> i64 effects(read,write,alloc,io)
   if wr == 0; return 0; end
   nw = vec_len wr.win_handles
   for i in 0..nw
+    swp:UiVulkanSwapchain = wr.vk_swps[i]
+    if swp != 0 && wr.vk_ctx != 0; ui_vk_swapchain_destroy wr.vk_ctx swp; end
     ww:UiWinWindow = wr.win_handles[i]
     if ww != 0; ui_win_window_destroy ww; end
   end
+  if wr.vk_bridge != 0; ui_scene_vk_close wr.vk_bridge; wr.vk_bridge = 0; end
+  if wr.vk_ctx != 0; ui_vk_close wr.vk_ctx; wr.vk_ctx = 0; end
   if wr.plat != 0
     ui_win_close wr.plat
     wr.plat = 0

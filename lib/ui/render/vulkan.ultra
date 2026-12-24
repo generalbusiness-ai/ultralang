@@ -97,6 +97,7 @@ const _VK_STYPE_PRESENT_INFO     = 1000001001
 const _VK_STYPE_XLIB_SURF_CI     = 1000004000
 const _VK_STYPE_XCB_SURF_CI      = 1000005000
 const _VK_STYPE_WAYLAND_SURF_CI  = 1000006000
+const _VK_STYPE_WIN32_SURF_CI    = 1000009000
 
 const _VK_FMT_R8G8B8A8_UNORM = 37
 const _VK_FMT_B8G8R8A8_UNORM = 44
@@ -199,6 +200,7 @@ struct UiVulkanCtx
   has_xlib_ext:      i64
   has_xcb_ext:       i64
   has_wayland_ext:   i64
+  has_win32_ext:     i64
   has_swapchain_ext: i64
   mem_props:         bytes // 520B VkPhysicalDeviceMemoryProperties
   cmd_pool:          i64
@@ -348,6 +350,7 @@ struct UiVulkanCtx
   fn_create_xlib_surf:  i64
   fn_create_xcb_surf:   i64
   fn_create_wl_surf:    i64
+  fn_create_win32_surf: i64
   fn_destroy_surf:      i64
   fn_get_surf_caps:     i64
   fn_get_surf_fmts:     i64
@@ -834,6 +837,7 @@ end
 // Fail-closed (returns 0) on macOS or headless hosts lacking a Vulkan ICD/device.
 fn ui_vk_available () -> i64 effects(read,write,alloc,io)
   h = dl_open "libvulkan.so.1"
+  if h == 0; h = dl_open "vulkan-1.dll"; end
   if h == 0; return 0; end
   f_ci = dl_sym h "vkCreateInstance"
   f_di = dl_sym h "vkDestroyInstance"
@@ -872,6 +876,7 @@ fn ui_vk_open_with_ops (ops:UiVulkanMockOps) -> UiVulkanCtx effects(read,write,a
   c.has_xlib_ext      = 1
   c.has_xcb_ext       = 1
   c.has_wayland_ext   = 1
+  c.has_win32_ext     = 1
   c.has_swapchain_ext = 1
   c.mock_ops          = ops
   c.ext_texs          = vec_new 64
@@ -882,6 +887,7 @@ end
 // Open a live Vulkan 1.0/1.1 GPU context via `libvulkan.so.1` (fail-closed -> 0).
 fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   h = dl_open "libvulkan.so.1"
+  if h == 0; h = dl_open "vulkan-1.dll"; end
   if h == 0; return 0; end
 
   c = alloc UiVulkanCtx
@@ -1016,7 +1022,7 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   end
 
   // 1. Probe advertised WSI instance extensions dynamically
-  ext_names = array i64 4
+  ext_names = array i64 5
   ext_cnt = 0
   if c.fn_enum_inst_ext != 0
     ec = __uvk_z 4
@@ -1041,6 +1047,10 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
           if (__uvk_has_ext_in_list ep n_ext "VK_KHR_wayland_surface" 22) != 0
             c.has_wayland_ext = 1
             ext_names[ext_cnt] = "VK_KHR_wayland_surface"; ext_cnt += 1
+          end
+          if (__uvk_has_ext_in_list ep n_ext "VK_KHR_win32_surface" 20) != 0
+            c.has_win32_ext = 1
+            ext_names[ext_cnt] = "VK_KHR_win32_surface"; ext_cnt += 1
           end
         end
       end
@@ -1158,6 +1168,7 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
     c.fn_create_xlib_surf = ffi_call(c.fn_get_inst_proc, c.instance, "vkCreateXlibSurfaceKHR")
     c.fn_create_xcb_surf  = ffi_call(c.fn_get_inst_proc, c.instance, "vkCreateXcbSurfaceKHR")
     c.fn_create_wl_surf   = ffi_call(c.fn_get_inst_proc, c.instance, "vkCreateWaylandSurfaceKHR")
+    c.fn_create_win32_surf = ffi_call(c.fn_get_inst_proc, c.instance, "vkCreateWin32SurfaceKHR")
     c.fn_destroy_surf     = ffi_call(c.fn_get_inst_proc, c.instance, "vkDestroySurfaceKHR")
     c.fn_get_surf_caps    = ffi_call(c.fn_get_inst_proc, c.instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
     c.fn_get_surf_fmts    = ffi_call(c.fn_get_inst_proc, c.instance, "vkGetPhysicalDeviceSurfaceFormatsKHR")
@@ -2271,6 +2282,25 @@ fn ui_vk_surface_create_wayland (c:UiVulkanCtx, wl_dpy:i64, wl_surf:i64) -> i64 
   ptr_write_i64 (bytes_ptr ci) 32 wl_surf
   out = array i64 1
   if (ffi_call(c.fn_create_wl_surf, c.instance, (bytes_ptr ci), 0, out)) != 0
+    return 0
+  end
+  return out[0]
+end
+
+// Create a `VK_KHR_win32_surface` from Win32 `(hinstance, hwnd)` (RFD0035 Slice 3b).
+// Exact 40-byte `VkWin32SurfaceCreateInfoKHR`: sType=1000009000@0, hinstance@24, hwnd@32.
+fn ui_vk_surface_create_win32 (c:UiVulkanCtx, hinstance:i64, hwnd:i64) -> i64 effects(read,write,alloc,io)
+  if c == 0 || hinstance == 0 || hwnd == 0; return 0; end
+  if c.mock_ops != 0
+    return if c.mock_ops.fn_create_surface != 0 then (call_ind c.mock_ops.fn_create_surface c.mock_ops.ctx 4 hinstance hwnd) else 704 end
+  end
+  if c.fn_create_win32_surf == 0; return 0; end
+  ci = __uvk_z 40
+  __uvk_w32 (bytes_ptr ci) 0 _VK_STYPE_WIN32_SURF_CI
+  ptr_write_i64 (bytes_ptr ci) 24 hinstance
+  ptr_write_i64 (bytes_ptr ci) 32 hwnd
+  out = array i64 1
+  if (ffi_call(c.fn_create_win32_surf, c.instance, (bytes_ptr ci), 0, out)) != 0
     return 0
   end
   return out[0]

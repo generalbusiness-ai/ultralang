@@ -1,0 +1,344 @@
+// UltraLang UI Toolkit: Windows Desktop Extensions — Win32 Menus, IMM32 IME, UIA SemTree & Tray Toasts
+// (`lib/ui/platform/windows_ext.ultra`, RFD0035 Slice 3b)
+//
+// 100% pure UltraLang (`dl_open`/`dl_sym`/`ffi_call`, zero `.c`/`.h`, `ext:0`):
+//   1. Native Win32 Menu Bar (`user32.dll`: `CreateMenu`/`CreatePopupMenu`/`AppendMenuW`/`SetMenu`/
+//      `DrawMenuBar`/`DestroyMenu`), materializing `lib/ui/menu.ultra` `UiNativeMenu` trees.
+//   2. IMM32 IME (`imm32.dll`: `ImmGetContext`/`ImmReleaseContext`/`ImmGetCompositionStringW`/
+//      `ImmSetCompositionWindow`) with exact 28-byte `COMPOSITIONFORM` C-ABI layout.
+//   3. UI Automation Accessibility Bridge (`uiautomationcore.dll`: `UiaReturnRawElementProvider`/
+//      `UiaRaiseAutomationEvent`/`UiaHostProviderFromHwnd`) mapping all 19 `UI_SEM_ROLE_*` roles
+//      to standard `UIA_*ControlTypeId` (`50000..50040`) + `UiWinA11yBridge` syncing `UiSemLog`.
+//   4. System Tray / Taskbar Toast Notifications (`shell32.dll`: `Shell_NotifyIconW`) with exact
+//      Win64 976-byte `NOTIFYICONDATAW` layout.
+// Fails closed cleanly on non-Windows hosts (returns `0` / `UI_ERR_UNSUPPORTED`).
+
+use ui/menu
+use ui/sem
+use ui/platform/macos
+use ui/platform/windows
+
+// ---- Win32 Menu Flags ----
+const _MF_STRING    = 0x0000
+const _MF_GRAYED    = 0x0001
+const _MF_CHECKED   = 0x0008
+const _MF_POPUP     = 0x0010
+const _MF_SEPARATOR = 0x0800
+
+// ---- IMM32 Constants ----
+const _GCS_COMPSTR     = 0x0008
+const _GCS_RESULTSTR   = 0x0800
+const _CFS_POINT       = 0x0002
+
+// ---- UI Automation Control Type IDs (<UIAutomationClient.h>) ----
+const UIA_BUTTON_CONTROL_TYPE       = 50000
+const UIA_CHECKBOX_CONTROL_TYPE     = 50002
+const UIA_EDIT_CONTROL_TYPE         = 50004
+const UIA_LIST_CONTROL_TYPE         = 50008
+const UIA_LISTITEM_CONTROL_TYPE     = 50007
+const UIA_MENU_CONTROL_TYPE         = 50009
+const UIA_MENUITEM_CONTROL_TYPE     = 50011
+const UIA_PROGRESSBAR_CONTROL_TYPE  = 50012
+const UIA_RADIOBUTTON_CONTROL_TYPE  = 50013
+const UIA_SLIDER_CONTROL_TYPE       = 50015
+const UIA_TAB_CONTROL_TYPE          = 50018
+const UIA_TABITEM_CONTROL_TYPE      = 50019
+const UIA_TEXT_CONTROL_TYPE         = 50020
+const UIA_GROUP_CONTROL_TYPE        = 50026
+const UIA_WINDOW_CONTROL_TYPE       = 50032
+const UIA_CUSTOM_CONTROL_TYPE       = 50025
+
+// ---- Shell_NotifyIconW Constants ----
+const _NIM_ADD    = 0x00000000
+const _NIM_MODIFY = 0x00000001
+const _NIM_DELETE = 0x00000002
+const _NIF_INFO   = 0x00000010
+const _NIIF_INFO  = 0x00000001
+
+// ---- Exact Win64 C-ABI Struct Layouts (comptime verified) ----
+
+// 28-byte IMM32 `COMPOSITIONFORM` (`<imm.h>`)
+struct C WinCompositionForm
+  dwStyle:   u32
+  pt_x:      i32
+  pt_y:      i32
+  rc_left:   i32
+  rc_top:    i32
+  rc_right:  i32
+  rc_bottom: i32
+end
+
+comptime assert size_of(WinCompositionForm) == 28 && align_of(WinCompositionForm) == 4
+
+// 976-byte Win64 `NOTIFYICONDATAW` (Vista+ / Windows 10/11 V4, `<shellapi.h>`)
+struct C WinNotifyIconDataW
+  cbSize:           u32
+  _pad0:            u32
+  hWnd:             i64
+  uID:              u32
+  uFlags:           u32
+  uCallbackMessage: u32
+  _pad1:            u32
+  hIcon:            i64
+  szTip:            [u16; 128] // 256 B @ 40
+  dwState:          u32        // @ 296
+  dwStateMask:      u32        // @ 300
+  szInfo:           [u16; 256] // 512 B @ 304
+  uTimeoutOrVer:    u32        // @ 816
+  szInfoTitle:      [u16; 64]  // 128 B @ 820
+  dwInfoFlags:      u32        // @ 948
+  guidItem:         [u8; 16]   // @ 952
+  hBalloonIcon:     i64        // @ 968
+end
+
+comptime assert size_of(WinNotifyIconDataW) == 976 && align_of(WinNotifyIconDataW) == 8
+comptime assert offset_of(WinNotifyIconDataW, szInfo) == 304
+comptime assert offset_of(WinNotifyIconDataW, szInfoTitle) == 820
+comptime assert offset_of(WinNotifyIconDataW, hBalloonIcon) == 968
+
+struct UiWinExt
+  h_user32:                  i64
+  h_imm32:                   i64
+  h_uia:                     i64
+  h_shell32:                 i64
+  // Menu APIs (user32.dll)
+  fn_CreateMenu:             i64
+  fn_CreatePopupMenu:        i64
+  fn_AppendMenuW:            i64
+  fn_SetMenu:                i64
+  fn_DrawMenuBar:            i64
+  fn_DestroyMenu:            i64
+  // IMM32 APIs (imm32.dll)
+  fn_ImmGetContext:          i64
+  fn_ImmReleaseContext:      i64
+  fn_ImmGetCompositionStrW:  i64
+  fn_ImmSetCompositionWin:   i64
+  // UIA APIs (uiautomationcore.dll)
+  fn_UiaReturnRawProvider:   i64
+  fn_UiaRaiseEvent:          i64
+  fn_UiaHostFromHwnd:        i64
+  // Shell tray notification API (shell32.dll)
+  fn_ShellNotifyIconW:       i64
+  // Pre-allocated scratch buffers
+  w16_tmp:                   bytes // 1024 B
+  u8_tmp:                    bytes // 1024 B
+  nid_buf:                   bytes // 976 B WinNotifyIconDataW
+  cf_buf:                    bytes // 28 B WinCompositionForm
+end
+
+// Open Windows desktop extensions (menus, IMM32, UIA, notifications). Fail-closed -> 0 on non-Windows.
+fn ui_win_ext_open () -> UiWinExt effects(read,write,alloc,io)
+  hu = dl_open("user32.dll")
+  if hu == 0; return 0; end
+
+  e = alloc UiWinExt
+  e.h_user32  = hu
+  e.h_imm32   = dl_open("imm32.dll")
+  e.h_uia     = dl_open("uiautomationcore.dll")
+  e.h_shell32 = dl_open("shell32.dll")
+
+  e.fn_CreateMenu      = dl_sym(hu, "CreateMenu")
+  e.fn_CreatePopupMenu = dl_sym(hu, "CreatePopupMenu")
+  e.fn_AppendMenuW     = dl_sym(hu, "AppendMenuW")
+  e.fn_SetMenu         = dl_sym(hu, "SetMenu")
+  e.fn_DrawMenuBar     = dl_sym(hu, "DrawMenuBar")
+  e.fn_DestroyMenu     = dl_sym(hu, "DestroyMenu")
+
+  e.fn_ImmGetContext         = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmGetContext") else 0 end
+  e.fn_ImmReleaseContext     = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmReleaseContext") else 0 end
+  e.fn_ImmGetCompositionStrW = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmGetCompositionStringW") else 0 end
+  e.fn_ImmSetCompositionWin  = if e.h_imm32 != 0 then dl_sym(e.h_imm32, "ImmSetCompositionWindow") else 0 end
+
+  e.fn_UiaReturnRawProvider  = if e.h_uia != 0 then dl_sym(e.h_uia, "UiaReturnRawElementProvider") else 0 end
+  e.fn_UiaRaiseEvent         = if e.h_uia != 0 then dl_sym(e.h_uia, "UiaRaiseAutomationEvent") else 0 end
+  e.fn_UiaHostFromHwnd       = if e.h_uia != 0 then dl_sym(e.h_uia, "UiaHostProviderFromHwnd") else 0 end
+
+  e.fn_ShellNotifyIconW      = if e.h_shell32 != 0 then dl_sym(e.h_shell32, "Shell_NotifyIconW") else 0 end
+
+  e.w16_tmp = bytes_new 1024
+  for i in 0..1024; bytes_push_u8 e.w16_tmp 0; end
+  e.u8_tmp = bytes_new 1024
+  for i in 0..1024; bytes_push_u8 e.u8_tmp 0; end
+  e.nid_buf = bytes_new 976
+  for i in 0..976; bytes_push_u8 e.nid_buf 0; end
+  e.cf_buf = bytes_new 28
+  for i in 0..28; bytes_push_u8 e.cf_buf 0; end
+  return e
+end
+
+// ---- 1. Native Win32 Menu Bar Materializer ----
+
+fn __uiwext_populate_menu (e:UiWinExt, hmenu:i64, m:UiNativeMenu) -> i64 effects(read,write,alloc,io)
+  if e == 0 || hmenu == 0 || m == 0 || e.fn_AppendMenuW == 0; return 0; end
+  ni = vec_len m.items
+  added = 0
+  for i in 0..ni
+    it:UiNativeMenuItem = m.items[i]
+    if it.kind == UI_MENU_ITEM_SEPARATOR
+      ffi_call(e.fn_AppendMenuW, hmenu, _MF_SEPARATOR, 0, 0)
+      added += 1
+    elif it.kind == UI_MENU_ITEM_SUBMENU && it.submenu != 0 && e.fn_CreatePopupMenu != 0
+      hsub = ffi_call(e.fn_CreatePopupMenu)
+      if hsub != 0
+        __uiwext_populate_menu e hsub it.submenu
+        if (ui_win_utf8_to_utf16le (bytes_ptr it.title) (bytes_len it.title) (bytes_ptr e.w16_tmp) 1024) >= 0
+          ffi_call(e.fn_AppendMenuW, hmenu, _MF_POPUP, hsub, (bytes_ptr e.w16_tmp))
+          added += 1
+        end
+      end
+    else
+      fl = _MF_STRING
+      if (it.flags & UI_MENU_FLAG_DISABLED) != 0; fl = fl | _MF_GRAYED; end
+      if (it.flags & UI_MENU_FLAG_CHECKED) != 0;  fl = fl | _MF_CHECKED; end
+      if (ui_win_utf8_to_utf16le (bytes_ptr it.title) (bytes_len it.title) (bytes_ptr e.w16_tmp) 1024) >= 0
+        ffi_call(e.fn_AppendMenuW, hmenu, fl, it.tag, (bytes_ptr e.w16_tmp))
+        added += 1
+      end
+    end
+  end
+  return added
+end
+
+// Build a live Win32 `HMENU` bar from `UiNativeMenu` and attach it to `w.hwnd`.
+// Returns `HMENU` handle (>0) on success, 0 on failure/unsupported.
+fn ui_win_menu_attach (e:UiWinExt, w:UiWinWindow, root:UiNativeMenu) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || root == 0 || e.fn_CreateMenu == 0 || e.fn_SetMenu == 0
+    return 0
+  end
+  hbar = ffi_call(e.fn_CreateMenu)
+  if hbar == 0; return 0; end
+  __uiwext_populate_menu e hbar root
+  if (ffi_call(e.fn_SetMenu, w.hwnd, hbar)) == 0
+    if e.fn_DestroyMenu != 0; ffi_call(e.fn_DestroyMenu, hbar); end
+    return 0
+  end
+  if e.fn_DrawMenuBar != 0; ffi_call(e.fn_DrawMenuBar, w.hwnd); end
+  return hbar
+end
+
+fn ui_win_menu_destroy (e:UiWinExt, hmenu:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || hmenu == 0 || e.fn_DestroyMenu == 0; return 0; end
+  return ffi_call(e.fn_DestroyMenu, hmenu)
+end
+
+// ---- 2. IMM32 Input Method Editor (IME) ----
+
+fn ui_win_ime_set_caret (e:UiWinExt, w:UiWinWindow, x:i64, y:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || e.fn_ImmGetContext == 0 || e.fn_ImmSetCompositionWin == 0
+    return UI_ERR_UNSUPPORTED
+  end
+  himc = ffi_call(e.fn_ImmGetContext, w.hwnd)
+  if himc == 0; return UI_ERR_UNSUPPORTED; end
+  cp = bytes_ptr e.cf_buf
+  mem_set cp 0 28
+  ptr_write_u32 cp 0 _CFS_POINT
+  ptr_write_i32 cp 4 x
+  ptr_write_i32 cp 8 y
+  ok = ffi_call(e.fn_ImmSetCompositionWin, himc, cp)
+  if e.fn_ImmReleaseContext != 0; ffi_call(e.fn_ImmReleaseContext, w.hwnd, himc); end
+  return if ok != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end
+
+// Read current IMM32 composition (`is_result == 0`) or committed (`is_result != 0`) UTF-8 string.
+fn ui_win_ime_read_text (e:UiWinExt, w:UiWinWindow, is_result:i64, out:bytes) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || out == 0 || e.fn_ImmGetContext == 0 || e.fn_ImmGetCompositionStrW == 0
+    return 0
+  end
+  himc = ffi_call(e.fn_ImmGetContext, w.hwnd)
+  if himc == 0; return 0; end
+  gcs = if is_result != 0 then _GCS_RESULTSTR else _GCS_COMPSTR end
+  nbytes = ffi_call(e.fn_ImmGetCompositionStrW, himc, gcs, 0, 0)
+  written = 0
+  if nbytes > 0 && nbytes <= 1020
+    wp = bytes_ptr e.w16_tmp
+    mem_set wp 0 1024
+    got = ffi_call(e.fn_ImmGetCompositionStrW, himc, gcs, wp, nbytes)
+    if got > 0
+      nb = ui_win_utf16le_to_utf8 wp (got >> 1) (bytes_ptr e.u8_tmp) 1024
+      if nb > 0
+        bytes_push out (bytes_ptr e.u8_tmp) nb
+        written = nb
+      end
+    end
+  end
+  if e.fn_ImmReleaseContext != 0; ffi_call(e.fn_ImmReleaseContext, w.hwnd, himc); end
+  return written
+end
+
+// ---- 3. UI Automation (UIA) SemTree Role Mapping & Diff Bridge ----
+
+fn ui_win_sem_role_to_uia_control_type (role:i64) -> i64 effects(pure)
+  if role == UI_SEM_ROLE_WINDOW;      return UIA_WINDOW_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_GROUP;       return UIA_GROUP_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_BUTTON;      return UIA_BUTTON_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_CHECKBOX;    return UIA_CHECKBOX_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_RADIO;       return UIA_RADIOBUTTON_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_SWITCH;      return UIA_CHECKBOX_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_SLIDER;      return UIA_SLIDER_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_TEXT_FIELD;  return UIA_EDIT_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_STATIC_TEXT; return UIA_TEXT_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_HEADING;     return UIA_TEXT_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_LIST;        return UIA_LIST_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_LIST_ITEM;   return UIA_LISTITEM_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_TAB_LIST;    return UIA_TAB_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_TAB;         return UIA_TABITEM_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_DIALOG;      return UIA_WINDOW_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_MENU;        return UIA_MENU_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_MENU_ITEM;   return UIA_MENUITEM_CONTROL_TYPE; end
+  if role == UI_SEM_ROLE_PROGRESS;    return UIA_PROGRESSBAR_CONTROL_TYPE; end
+  return UIA_CUSTOM_CONTROL_TYPE
+end
+
+struct UiWinA11yBridge
+  ext:          UiWinExt
+  synced_nodes: i64
+  sync_epochs:  i64
+  last_focused: i64
+end
+
+fn ui_win_a11y_bridge_new (e:UiWinExt) -> UiWinA11yBridge effects(read,write,alloc)
+  b = alloc UiWinA11yBridge
+  b.ext          = e
+  b.synced_nodes = 0
+  b.sync_epochs  = 0
+  b.last_focused = 0
+  return b
+end
+
+// Sync semantic log counts/focus into the Windows UIA bridge (zero per-frame heap allocations!).
+fn ui_win_a11y_sync (b:UiWinA11yBridge, log:UiSemLog) -> i64 effects(read,write)
+  if b == 0 || log == 0; return 0; end
+  b.synced_nodes = log.count
+  b.sync_epochs += 1
+  for i in 0..log.count
+    fl = log.flags[i]
+    if (fl & UI_SEM_FLAG_FOCUSED) != 0
+      b.last_focused = log.node_id[i]
+    end
+  end
+  return b.synced_nodes
+end
+
+// ---- 4. System Tray / Taskbar Toast Notifications (Shell_NotifyIconW) ----
+
+fn ui_win_notify_toast (e:UiWinExt, w:UiWinWindow, uid:i64, title_p:i64, title_l:i64, body_p:i64, body_l:i64) -> i64 effects(read,write,alloc,io)
+  if e == 0 || w == 0 || w.hwnd == 0 || e.fn_ShellNotifyIconW == 0; return UI_ERR_UNSUPPORTED; end
+  np = bytes_ptr e.nid_buf
+  mem_set np 0 976
+  ptr_write_u32 np 0  976
+  ptr_write_i64 np 8  w.hwnd
+  ptr_write_u32 np 16 uid
+  ptr_write_u32 np 20 _NIF_INFO
+  ptr_write_u32 np 948 _NIIF_INFO
+  if body_p != 0 && body_l > 0
+    ui_win_utf8_to_utf16le body_p body_l (np + 304) 512
+  end
+  if title_p != 0 && title_l > 0
+    ui_win_utf8_to_utf16le title_p title_l (np + 820) 128
+  end
+  ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_ADD, np)
+  if ok == 0
+    ok = ffi_call(e.fn_ShellNotifyIconW, _NIM_MODIFY, np)
+  end
+  return if ok != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end

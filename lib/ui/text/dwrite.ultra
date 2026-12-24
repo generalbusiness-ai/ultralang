@@ -1,0 +1,270 @@
+// UltraLang UI Toolkit: Windows DirectWrite Native Text Backend (`ui/text/dwrite`, RFD0035 Slice 3b)
+//
+// 100% pure UltraLang (`dl_open`/`dl_sym`/`ffi_call`/`ffi_call_fp`, zero `.c`/`.h`, `ext:0`).
+// Dynamically binds `dwrite.dll` (`DWriteCreateFactory`) and invokes DirectWrite COM vtables
+// directly on `windows-x86_64`:
+//   - `IUnknown::Release` (vtable slot 2)
+//   - `IDWriteFactory::CreateTextFormat` (vtable slot 15)
+//   - `IDWriteFactory::CreateTextLayout` (vtable slot 18)
+//   - `IDWriteTextLayout::GetMetrics` (vtable slot 60)
+//   - Fails closed cleanly (`ui_dwrite_available() == 0`, `ui_dwrite_open() == 0`) on non-Windows
+//     or hosts without `dwrite.dll`, falling back seamlessly to `ui/text/bitmap`.
+
+use ui/text/bitmap
+use ui/platform/windows
+
+const UI_TEXT_BACKEND_DWRITE = 3
+
+const _DWRITE_FACTORY_TYPE_SHARED = 0
+const _DWRITE_FONT_WEIGHT_NORMAL  = 400
+const _DWRITE_FONT_WEIGHT_BOLD    = 700
+const _DWRITE_FONT_STYLE_NORMAL   = 0
+const _DWRITE_FONT_STRETCH_NORMAL = 5
+
+// Exact 16-byte COM GUID (`IID_IDWriteFactory = {B859EE5A-D838-4B5B-A2E8-1ADC7D93DB48}`)
+struct C WinGuid
+  data1: u32
+  data2: u16
+  data3: u16
+  data4: [u8; 8]
+end
+
+comptime assert size_of(WinGuid) == 16 && align_of(WinGuid) == 4
+
+// Exact 36-byte DirectWrite `DWRITE_TEXT_METRICS` C-ABI layout (`<dwrite.h>`)
+struct C WinDWriteTextMetrics
+  left:                             f32
+  top:                              f32
+  width:                            f32
+  widthIncludingTrailingWhitespace: f32
+  height:                           f32
+  layoutWidth:                      f32
+  layoutHeight:                     f32
+  maxBidiReorderingDepth:           u32
+  lineCount:                        u32
+end
+
+comptime assert size_of(WinDWriteTextMetrics) == 36 && align_of(WinDWriteTextMetrics) == 4
+comptime assert offset_of(WinDWriteTextMetrics, width) == 8
+comptime assert offset_of(WinDWriteTextMetrics, height) == 16
+comptime assert offset_of(WinDWriteTextMetrics, lineCount) == 32
+
+struct UiDWriteCtx
+  h_dwrite:     i64
+  fn_create:    i64 // dwrite!DWriteCreateFactory
+  factory:      i64 // IDWriteFactory* COM interface pointer
+  iid_buf:      bytes // 16 B IID_IDWriteFactory
+  w16_font:     bytes // 256 B UTF-16LE font family scratch
+  w16_locale:   bytes // 64 B UTF-16LE locale ("en-us")
+  w16_text:     bytes // 4096 B UTF-16LE text scratch
+  metrics_buf:  bytes // 36 B DWRITE_TEXT_METRICS scratch
+  out_ptr:      i64[] // 1-slot COM out pointer
+  int_args:     i64[] // 8-slot Win64 ffi_call_fp int scratch
+  fp_args:      i64[] // 4-slot Win64 ffi_call_fp f32/f64 scratch
+  calls_ok:     i64
+end
+
+// Populate 16-byte `IID_IDWriteFactory` (`{B859EE5A-D838-4B5B-A2E8-1ADC7D93DB48}`).
+fn ui_dwrite_write_factory_iid (dst:i64) -> i64 effects(write)
+  if dst == 0; return -1; end
+  ptr_write_u32 dst 0 0xB859EE5A
+  ptr_write_u16 dst 4 0xD838
+  ptr_write_u16 dst 6 0x4B5B
+  ptr_write_u8  dst 8  0xA2
+  ptr_write_u8  dst 9  0xE8
+  ptr_write_u8  dst 10 0x1A
+  ptr_write_u8  dst 11 0xDC
+  ptr_write_u8  dst 12 0x7D
+  ptr_write_u8  dst 13 0x93
+  ptr_write_u8  dst 14 0xDB
+  ptr_write_u8  dst 15 0x48
+  return 0
+end
+
+// Read COM vtable function pointer at `slot` from an interface pointer `com_obj`.
+fn __uidw_vtbl (com_obj:i64, slot:i64) -> i64 effects(read)
+  if com_obj == 0 || slot < 0; return 0; end
+  vtbl = ptr_read_i64 com_obj 0
+  if vtbl == 0; return 0; end
+  return ptr_read_i64 vtbl (slot << 3)
+end
+
+fn __uidw_release (com_obj:i64) -> i64 effects(read,write,alloc,io)
+  if com_obj == 0; return 0; end
+  f_rel = __uidw_vtbl com_obj 2 // IUnknown::Release
+  if f_rel == 0; return 0; end
+  return ffi_call(f_rel, com_obj)
+end
+
+// Probe whether `dwrite.dll` and `DWriteCreateFactory` are available (fail-closed -> 0).
+fn ui_dwrite_available () -> i64 effects(read,write,alloc,io)
+  h = dl_open("dwrite.dll")
+  if h == 0; return 0; end
+  f = dl_sym(h, "DWriteCreateFactory")
+  return if f != 0 then 1 else 0 end
+end
+
+// Open a DirectWrite shared factory via COM `DWriteCreateFactory`. Fail-closed -> 0.
+fn ui_dwrite_open () -> UiDWriteCtx effects(read,write,alloc,io)
+  h = dl_open("dwrite.dll")
+  if h == 0; return 0; end
+  f_cr = dl_sym(h, "DWriteCreateFactory")
+  if f_cr == 0; return 0; end
+
+  c = alloc UiDWriteCtx
+  c.h_dwrite    = h
+  c.fn_create   = f_cr
+  c.factory     = 0
+  c.iid_buf     = bytes_new 16
+  for i in 0..16; bytes_push_u8 c.iid_buf 0; end
+  ui_dwrite_write_factory_iid (bytes_ptr c.iid_buf)
+  c.w16_font    = bytes_new 256
+  for i in 0..256; bytes_push_u8 c.w16_font 0; end
+  c.w16_locale  = bytes_new 64
+  for i in 0..64; bytes_push_u8 c.w16_locale 0; end
+  ui_win_utf8_to_utf16le "en-us" 5 (bytes_ptr c.w16_locale) 64
+  c.w16_text    = bytes_new 4096
+  for i in 0..4096; bytes_push_u8 c.w16_text 0; end
+  c.metrics_buf = bytes_new 36
+  for i in 0..36; bytes_push_u8 c.metrics_buf 0; end
+  c.out_ptr     = array i64 1
+  c.int_args    = array i64 8
+  c.fp_args     = array i64 4
+  c.calls_ok    = 0
+
+  c.out_ptr[0] = 0
+  hr = ffi_call(f_cr, _DWRITE_FACTORY_TYPE_SHARED, (bytes_ptr c.iid_buf), c.out_ptr)
+  if (hr & 0xFFFFFFFF) != 0 || c.out_ptr[0] == 0
+    return 0
+  end
+  c.factory = c.out_ptr[0]
+  return c
+end
+
+fn __uidw_f32_bits_from_i64 (v:i64) -> i64 effects(pure)
+  // Exact IEEE-754 binary32 conversion via binary64 bit decomposition (non-trapping pure)
+  if v <= 0; return 0; end
+  b64 = f64_bits (f64_from_i64 v)
+  exp64 = ((b64 >> 52) & 0x7FF) - 1023
+  man64 = b64 & 0xFFFFFFFFFFFFF
+  exp32 = exp64 + 127
+  if exp32 <= 0; return 0; end
+  if exp32 >= 255; return 0x7F800000; end
+  return (exp32 << 23) | ((man64 >> 29) & 0x7FFFFF)
+end
+
+fn __uidw_i64_ceil_from_f32_bits (bits:i64) -> i64 effects(pure)
+  if (bits & 0x7FFFFFFF) == 0; return 0; end
+  if (bits & 0x80000000) != 0; return 0; end
+  exp = ((bits >> 23) & 0xFF) - 127
+  man = (bits & 0x7FFFFF) | 0x800000
+  if exp < 0; return 1; end
+  if exp >= 23
+    return man << (exp - 23)
+  end
+  sh = 23 - exp
+  iv = man >> sh
+  rem = man & ((1 << sh) - 1)
+  return if rem != 0 then (iv + 1) else iv end
+end
+
+// Measure UTF-8 text width & height (in DIP pixels) using live DirectWrite COM layout.
+// Writes `[0]=width_px`, `[1]=height_px` into `out_wh` (2-slot `i64[]`).
+// Falls back cleanly to bitmap metrics (`8 x 16` scaled) if `c == 0` or COM call fails.
+fn ui_dwrite_measure_utf8 (c:UiDWriteCtx, family_p:i64, family_l:i64, size_pt:i64, weight:i64, txt_p:i64, txt_l:i64, max_w:i64, out_wh:i64[]) -> i64 effects(read,write,alloc,io)
+  if out_wh == 0; return -1; end
+  sz = if size_pt > 0 then size_pt else 14 end
+  if txt_p == 0 || txt_l <= 0
+    out_wh[0] = 0; out_wh[1] = sz + 4
+    return 0
+  end
+  if c == 0 || c.factory == 0
+    out_wh[0] = txt_l * ((sz * 6 + 5) / 10)
+    out_wh[1] = sz + 4
+    return 0
+  end
+  f_ctf = __uidw_vtbl c.factory 15 // IDWriteFactory::CreateTextFormat
+  f_ctl = __uidw_vtbl c.factory 18 // IDWriteFactory::CreateTextLayout
+  if f_ctf == 0 || f_ctl == 0
+    out_wh[0] = txt_l * ((sz * 6 + 5) / 10)
+    out_wh[1] = sz + 4
+    return 0
+  end
+
+  if family_p != 0 && family_l > 0
+    if (ui_win_utf8_to_utf16le family_p family_l (bytes_ptr c.w16_font) 256) < 0
+      ui_win_utf8_to_utf16le "Segoe UI" 8 (bytes_ptr c.w16_font) 256
+    end
+  else
+    ui_win_utf8_to_utf16le "Segoe UI" 8 (bytes_ptr c.w16_font) 256
+  end
+  nu = ui_win_utf8_to_utf16le txt_p txt_l (bytes_ptr c.w16_text) 4096
+  if nu <= 0
+    out_wh[0] = 0; out_wh[1] = sz + 4
+    return 0
+  end
+
+  // CreateTextFormat(this@0, family@1, fontColl=0@2, weight@3, style@4, stretch@5, fontSize(f32)@6, locale@7, &out@8)
+  // Slot 6 is FP -> fp_mask = (1 << 6) = 64 -> n_fp = 1 | (64 << 8) = 16385!
+  c.out_ptr[0] = 0
+  ia = c.int_args; fa = c.fp_args
+  ia[0] = c.factory
+  ia[1] = bytes_ptr c.w16_font
+  ia[2] = 0
+  ia[3] = if weight >= 600 then _DWRITE_FONT_WEIGHT_BOLD else _DWRITE_FONT_WEIGHT_NORMAL end
+  ia[4] = _DWRITE_FONT_STYLE_NORMAL
+  ia[5] = _DWRITE_FONT_STRETCH_NORMAL
+  ia[6] = bytes_ptr c.w16_locale
+  ia[7] = c.out_ptr
+  fa[0] = __uidw_f32_bits_from_i64 sz
+  hr_f = ffi_call_fp(f_ctf, ia, 8, fa, (1 | (64 << 8)), 0)
+  fmt_obj = c.out_ptr[0]
+  if (hr_f & 0xFFFFFFFF) != 0 || fmt_obj == 0
+    out_wh[0] = txt_l * ((sz * 6 + 5) / 10)
+    out_wh[1] = sz + 4
+    return 0
+  end
+
+  // CreateTextLayout(this@0, str@1, len@2, fmt@3, maxW(f32)@4, maxH(f32)@5, &out@6)
+  // Slots 4 & 5 are FP -> fp_mask = (1<<4)|(1<<5) = 48 -> n_fp = 2 | (48 << 8)
+  c.out_ptr[0] = 0
+  ia[0] = c.factory
+  ia[1] = bytes_ptr c.w16_text
+  ia[2] = nu
+  ia[3] = fmt_obj
+  ia[4] = c.out_ptr
+  mw = if max_w > 0 then max_w else 16384 end
+  fa[0] = __uidw_f32_bits_from_i64 mw
+  fa[1] = __uidw_f32_bits_from_i64 16384
+  hr_l = ffi_call_fp(f_ctl, ia, 5, fa, (2 | (48 << 8)), 0)
+  lay_obj = c.out_ptr[0]
+  if (hr_l & 0xFFFFFFFF) == 0 && lay_obj != 0
+    f_gm = __uidw_vtbl lay_obj 60 // IDWriteTextLayout::GetMetrics
+    if f_gm != 0
+      mp = bytes_ptr c.metrics_buf
+      mem_set mp 0 36
+      if ((ffi_call(f_gm, lay_obj, mp)) & 0xFFFFFFFF) == 0
+        out_wh[0] = __uidw_i64_ceil_from_f32_bits (ptr_read_u32 mp 12) // widthIncludingTrailingWhitespace
+        out_wh[1] = __uidw_i64_ceil_from_f32_bits (ptr_read_u32 mp 16) // height
+        c.calls_ok += 1
+        __uidw_release lay_obj
+        __uidw_release fmt_obj
+        return 1
+      end
+    end
+    __uidw_release lay_obj
+  end
+  __uidw_release fmt_obj
+  out_wh[0] = txt_l * ((sz * 6 + 5) / 10)
+  out_wh[1] = sz + 4
+  return 0
+end
+
+fn ui_dwrite_close (c:UiDWriteCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0; return 0; end
+  if c.factory != 0
+    __uidw_release c.factory
+    c.factory = 0
+  end
+  return 0
+end
