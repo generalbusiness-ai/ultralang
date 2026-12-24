@@ -29,7 +29,33 @@ struct __UWasm
   bounded_mod_max_k: i64
   enable_wasm_fast_byte: i64
   enable_dce: i64
+  active_alloc_g: i64
+  has_fn_addr: i64
 end
+
+fn __nw_alloc_with_pre (c:bytes, nw:__UWasm, h_loc, ap_off, prev_loc, ap_loc) // @effects(read,write,alloc)
+  if nw.active_alloc_g >= 0
+    wasm_global_get c nw.active_alloc_g
+    wasm_local_set c prev_loc
+    wasm_local_get c h_loc
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 3 ap_off
+    wasm_local_tee c ap_loc
+    wasm_i64_const c 0
+    wasm_i64_ne c
+    wasm_if c (WASM_VOID)
+    wasm_local_get c ap_loc
+    wasm_global_set c nw.active_alloc_g
+    wasm_end c
+  end
+  return 0
+
+fn __nw_alloc_with_post (c:bytes, nw:__UWasm, prev_loc) // @effects(read,write,alloc)
+  if nw.active_alloc_g >= 0
+    wasm_local_get c prev_loc
+    wasm_global_set c nw.active_alloc_g
+  end
+  return 0
 
 struct __UWFn
   def_cnt: i64
@@ -476,8 +502,55 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
   // 0: alloc(sz) -> zeroed 8B-aligned bump allocation via global 0 ($hp), auto memory.grow
   // Failure traps before publishing $hp; non-positive sizes retain the 8B minimum.
   // locals: 1=n/needed_pages(i32), 2=p(i32), 3=np(i32), 4=cur_pages(i32), 5=i(i32)
+  // When active_alloc_g >= 0 && has_fn_addr != 0, extra i64 locals: 6=ap, 7=fn_h, 8=res
   if rtf[0] >= 0
     c = bytes_new 256
+    if nw.active_alloc_g >= 0 && nw.has_fn_addr != 0
+      wasm_global_get c nw.active_alloc_g
+      wasm_local_tee c 6
+      wasm_i64_const c 0
+      wasm_i64_ne c
+      wasm_if c (WASM_VOID)
+      wasm_local_get c 6
+      wasm_i32_wrap_i64 c
+      wasm_i64_load c 3 0
+      wasm_local_tee c 7
+      wasm_i64_const c 0
+      wasm_i64_gt_s c
+      wasm_if c (WASM_VOID)
+      # Temporarily clear active_alloc around custom callback to avoid recursion.
+      wasm_i64_const c 0
+      wasm_global_set c nw.active_alloc_g
+      # Call alloc_fn(ctx, aligned_sz, 16) via table slot (fn_h - 1).
+      wasm_local_get c 6
+      wasm_i32_wrap_i64 c
+      wasm_i64_load c 3 32
+      wasm_local_get c 0
+      wasm_i64_const c 16
+      wasm_i64_lt_s c
+      wasm_if c (WASM_I64)
+      wasm_i64_const c 16
+      wasm_else c
+      wasm_local_get c 0
+      wasm_i64_const c 15
+      wasm_i64_add c
+      wasm_i64_const c (-16)
+      wasm_i64_and c
+      wasm_end c
+      wasm_i64_const c 16
+      wasm_local_get c 7
+      wasm_i32_wrap_i64 c
+      wasm_i32_const c 1
+      wasm_i32_sub c
+      wasm_call_indirect c (__nw_type_for_arity nw 3) 0
+      wasm_local_set c 8
+      wasm_local_get c 6
+      wasm_global_set c nw.active_alloc_g
+      wasm_local_get c 8
+      wasm_return c
+      wasm_end c
+      wasm_end c
+    end
     wasm_local_get c 0
     wasm_i64_const c 0
     wasm_i64_le_s c
@@ -558,7 +631,13 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_end c
     wasm_local_get c 2
     wasm_i64_extend_i32_u c
-    wasm_mod_add_func wm (__nw_type_for_arity nw 1) (__nw_locals 0 5) c
+    loc0 = __nw_locals 0 5
+    if nw.active_alloc_g >= 0 && nw.has_fn_addr != 0
+      bytes_push_u8 loc0 (WASM_I64)
+      bytes_push_u8 loc0 (WASM_I64)
+      bytes_push_u8 loc0 (WASM_I64)
+    end
+    wasm_mod_add_func wm (__nw_type_for_arity nw 1) loc0 c
   end
 
   // 1: arr_alloc(esz, cnt) -> alloc(max(1,esz) * max(0,cnt))
@@ -1181,10 +1260,10 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_mod_add_func wm (__nw_type_for_arity nw 1) (__nw_locals 0 2) c
   end
 
-  // 10: bytes_new(cap) -> handle [0=data, 8=len, 16=cap]
-  // locals: 1=c(i64), 2=h(i64), 3=d(i64)
+  // 10: bytes_new(cap) -> handle [0=data, 8=len, 16=cap, 24=alloc_ptr]
+  // locals: 1=c(i64), 2=h(i64), 3=d(i64), 4=ap(i64)
   if rtf[10] >= 0
-    c = bytes_new 112
+    c = bytes_new 144
     wasm_local_get c 0
     wasm_i64_const c 16
     wasm_i64_lt_s c
@@ -1194,12 +1273,28 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 0
     wasm_end c
     wasm_local_set c 1
-    wasm_i64_const c 24
+    if nw.active_alloc_g >= 0
+      wasm_global_get c nw.active_alloc_g
+    else
+      wasm_i64_const c 0
+    end
+    wasm_local_set c 4
+    wasm_i64_const c 32
     wasm_call c rtf[0]
-    wasm_local_set c 2
+    wasm_local_tee c 2
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 1
     wasm_call c rtf[0]
-    wasm_local_set c 3
+    wasm_local_tee c 3
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 2
     wasm_i32_wrap_i64 c
     wasm_local_get c 3
@@ -1213,7 +1308,11 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 1
     wasm_i64_store c 3 16
     wasm_local_get c 2
-    wasm_mod_add_func wm (__nw_type_for_arity nw 1) (__nw_locals 3 0) c
+    wasm_i32_wrap_i64 c
+    wasm_local_get c 4
+    wasm_i64_store c 3 24
+    wasm_local_get c 2
+    wasm_mod_add_func wm (__nw_type_for_arity nw 1) (__nw_locals 4 0) c
   end
 
   // 11: bytes_len(h)
@@ -1302,9 +1401,9 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
   end
 
   // 15: __bytes_reserve(h, need)
-  // locals: 2=cap(i64), 3=nc(i64), 4=nd(i64)
+  // locals: 2=cap(i64), 3=nc(i64), 4=nd(i64), 5=prev_a(i64), 6=ap(i64)
   if rtf[15] >= 0
-    c = bytes_new 160
+    c = bytes_new 208
     wasm_local_get c 0
     wasm_i32_wrap_i64 c
     wasm_i64_load c 3 16
@@ -1337,9 +1436,18 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_br c 0
     wasm_end c
     wasm_end c
+    __nw_alloc_with_pre c nw 0 24 5 6
     wasm_local_get c 3
     wasm_call c rtf[0]
-    wasm_local_tee c 4
+    wasm_local_set c 4
+    __nw_alloc_with_post c nw 5
+    wasm_local_get c 4
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
+    wasm_local_get c 4
     wasm_local_get c 0
     wasm_i32_wrap_i64 c
     wasm_i64_load c 3 0
@@ -1357,13 +1465,13 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 3
     wasm_i64_store c 3 16
     wasm_i64_const c 0
-    wasm_mod_add_func wm (__nw_type_for_arity nw 2) (__nw_locals 3 0) c
+    wasm_mod_add_func wm (__nw_type_for_arity nw 2) (__nw_locals 5 0) c
   end
 
   // 16: bytes_push(h, src, n)
   // locals: 3=ln(i64)
   if rtf[16] >= 0
-    c = bytes_new 112
+    c = bytes_new 144
     wasm_local_get c 0
     wasm_i64_eqz c
     wasm_local_get c 1
@@ -1387,6 +1495,17 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i64_add c
     wasm_call c rtf[15]
     wasm_drop c
+    wasm_local_get c 3
+    wasm_local_get c 2
+    wasm_i64_add c
+    wasm_local_get c 0
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 3 16
+    wasm_i64_gt_s c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 0
     wasm_i32_wrap_i64 c
     wasm_i64_load c 3 0
@@ -1431,6 +1550,15 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i64_add c
     wasm_call c rtf[15]
     wasm_drop c
+    wasm_local_get c 2
+    wasm_local_get c 0
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 3 16
+    wasm_i64_ge_s c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_end c
     wasm_local_get c 0
     wasm_i32_wrap_i64 c
@@ -1564,6 +1692,17 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i64_add c
     wasm_call c rtf[15]
     wasm_drop c
+    wasm_local_get c 2
+    wasm_i64_const c 24
+    wasm_i64_add c
+    wasm_local_get c 0
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 3 16
+    wasm_i64_gt_s c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 1
     wasm_local_get c 0
     wasm_i32_wrap_i64 c
@@ -1622,10 +1761,10 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_mod_add_func wm (__nw_type_for_arity nw 2) 0 c
   end
 
-  // 22: vec_new(cap) -> handle [0=data, 8=len, 16=cap]
-  // locals: 1=c(i64), 2=h(i64), 3=d(i64)
+  // 22: vec_new(cap) -> handle [0=data, 8=len, 16=cap, 24=alloc_ptr]
+  // locals: 1=c(i64), 2=h(i64), 3=d(i64), 4=ap(i64)
   if rtf[22] >= 0
-    c = bytes_new 112
+    c = bytes_new 144
     wasm_local_get c 0
     wasm_i64_const c 8
     wasm_i64_lt_s c
@@ -1635,14 +1774,30 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 0
     wasm_end c
     wasm_local_set c 1
-    wasm_i64_const c 24
+    if nw.active_alloc_g >= 0
+      wasm_global_get c nw.active_alloc_g
+    else
+      wasm_i64_const c 0
+    end
+    wasm_local_set c 4
+    wasm_i64_const c 32
     wasm_call c rtf[0]
-    wasm_local_set c 2
+    wasm_local_tee c 2
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 1
     wasm_i64_const c 3
     wasm_i64_shl c
     wasm_call c rtf[0]
-    wasm_local_set c 3
+    wasm_local_tee c 3
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 2
     wasm_i32_wrap_i64 c
     wasm_local_get c 3
@@ -1656,7 +1811,11 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 1
     wasm_i64_store c 3 16
     wasm_local_get c 2
-    wasm_mod_add_func wm (__nw_type_for_arity nw 1) (__nw_locals 3 0) c
+    wasm_i32_wrap_i64 c
+    wasm_local_get c 4
+    wasm_i64_store c 3 24
+    wasm_local_get c 2
+    wasm_mod_add_func wm (__nw_type_for_arity nw 1) (__nw_locals 4 0) c
   end
 
   // 23: vec_len(h)
@@ -1749,9 +1908,9 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
   end
 
   // 27: vec_push(h, v)
-  // locals: 2=ln(i64), 3=cap(i64), 4=nc(i64), 5=nd(i64)
+  // locals: 2=ln(i64), 3=cap(i64), 4=nc(i64), 5=nd(i64), 6=prev_a(i64), 7=ap(i64)
   if rtf[27] >= 0
-    c = bytes_new 176
+    c = bytes_new 224
     wasm_local_get c 0
     wasm_i64_eqz c
     wasm_if c (WASM_VOID)
@@ -1780,11 +1939,21 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i64_const c 1
     wasm_i64_shl c
     wasm_end c
-    wasm_local_tee c 4
+    wasm_local_set c 4
+    __nw_alloc_with_pre c nw 0 24 6 7
+    wasm_local_get c 4
     wasm_i64_const c 3
     wasm_i64_shl c
     wasm_call c rtf[0]
-    wasm_local_tee c 5
+    wasm_local_set c 5
+    __nw_alloc_with_post c nw 6
+    wasm_local_get c 5
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
+    wasm_local_get c 5
     wasm_local_get c 0
     wasm_i32_wrap_i64 c
     wasm_i64_load c 3 0
@@ -1819,7 +1988,7 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i64_add c
     wasm_i64_store c 3 8
     wasm_i64_const c 0
-    wasm_mod_add_func wm (__nw_type_for_arity nw 2) (__nw_locals 4 0) c
+    wasm_mod_add_func wm (__nw_type_for_arity nw 2) (__nw_locals 6 0) c
   end
 
   // 28: vec_pop(h)
@@ -2152,12 +2321,20 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
   // 46: __mrehash(m, nc) -> 0
   // locals: 2=nb(i64), 3=mask(i64), 4=elen(i64), 5=ent(i64), 6=i(i64), 7=p(i64)
   if rtf[46] >= 0
-    c = bytes_new 256
+    c = bytes_new 288
+    __nw_alloc_with_pre c nw 0 48 8 9
     wasm_local_get c 1
     wasm_i64_const c 3
     wasm_i64_shl c
     wasm_call c rtf[0]
     wasm_local_set c 2
+    __nw_alloc_with_post c nw 8
+    wasm_local_get c 2
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 1
     wasm_i64_const c 1
     wasm_i64_sub c
@@ -2238,7 +2415,7 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 4
     wasm_i64_store c 3 40
     wasm_i64_const c 0
-    wasm_mod_add_func wm (__nw_type_for_arity nw 2) (__nw_locals 6 0) c
+    wasm_mod_add_func wm (__nw_type_for_arity nw 2) (__nw_locals 8 0) c
   end
 
   // 47: __mfind(m, kp, kl, h) -> idx or -1
@@ -2413,6 +2590,22 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_call c rtf[46]
     wasm_drop c
     wasm_end c
+    wasm_local_get c 0
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 3 32
+    wasm_i64_eqz c
+    wasm_local_get c 0
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 3 40
+    wasm_local_get c 0
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 3 32
+    wasm_i64_ge_s c
+    wasm_i32_or c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 1
     wasm_local_get c 2
     wasm_call c rtf[45]
@@ -2471,11 +2664,20 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i64_const c 1
     wasm_i64_shl c
     wasm_end c
-    wasm_local_tee c 13
+    wasm_local_set c 13
+    __nw_alloc_with_pre c nw 0 48 16 17
+    wasm_local_get c 13
     wasm_i64_const c 6
     wasm_i64_shl c
     wasm_call c rtf[0]
     wasm_local_set c 14
+    __nw_alloc_with_post c nw 16
+    wasm_local_get c 14
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 11
     wasm_i64_const c 0
     wasm_i64_gt_s c
@@ -2505,6 +2707,7 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i64_shl c
     wasm_i64_add c
     wasm_local_set c 10
+    __nw_alloc_with_pre c nw 0 48 16 17
     wasm_local_get c 2
     wasm_i64_const c 0
     wasm_i64_gt_s c
@@ -2515,6 +2718,13 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_end c
     wasm_call c rtf[0]
     wasm_local_set c 15
+    __nw_alloc_with_post c nw 16
+    wasm_local_get c 15
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 2
     wasm_i64_const c 0
     wasm_i64_gt_s c
@@ -2657,27 +2867,51 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_end c
     wasm_end c
     wasm_i64_const c 0
-    wasm_mod_add_func wm (__nw_type_for_arity nw 3) (__nw_locals 13 0) c
+    wasm_mod_add_func wm (__nw_type_for_arity nw 3) (__nw_locals 15 0) c
   end
 
-  // 49: map_new() -> m
-  // locals: 0=m(i64)
+  // 49: map_new() -> m [48=alloc_ptr]
+  // locals: 0=m(i64), 1=ap(i64)
   if rtf[49] >= 0
-    c = bytes_new 48
-    wasm_i64_const c 48
+    c = bytes_new 96
+    if nw.active_alloc_g >= 0
+      wasm_global_get c nw.active_alloc_g
+    else
+      wasm_i64_const c 0
+    end
+    wasm_local_set c 1
+    wasm_i64_const c 56
     wasm_call c rtf[0]
     wasm_local_tee c 0
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
+    wasm_local_get c 0
+    wasm_i32_wrap_i64 c
+    wasm_local_get c 1
+    wasm_i64_store c 3 48
+    wasm_local_get c 0
     wasm_i64_const c 32
     wasm_call c rtf[46]
     wasm_drop c
     wasm_local_get c 0
-    wasm_mod_add_func wm (__nw_type_for_arity nw 0) (__nw_locals 1 0) c
+    wasm_i32_wrap_i64 c
+    wasm_i64_load c 3 24
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
+    wasm_local_get c 0
+    wasm_mod_add_func wm (__nw_type_for_arity nw 0) (__nw_locals 2 0) c
   end
 
   // 50: map_set(m, kp, kl, vp, vl) -> 0
-  // locals: 5=ep(i64), 6=vd(i64)
+  // locals: 5=ep(i64), 6=vd(i64), 7=prev_a(i64), 8=ap(i64)
   if rtf[50] >= 0
-    c = bytes_new 160
+    c = bytes_new 224
     wasm_local_get c 0
     wasm_i64_eqz c
     wasm_if c (WASM_VOID)
@@ -2700,7 +2934,13 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 1
     wasm_local_get c 2
     wasm_call c rtf[48]
-    wasm_local_set c 5
+    wasm_local_tee c 5
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
+    __nw_alloc_with_pre c nw 0 48 7 8
     wasm_local_get c 4
     wasm_i64_const c 0
     wasm_i64_gt_s c
@@ -2711,6 +2951,13 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_end c
     wasm_call c rtf[0]
     wasm_local_set c 6
+    __nw_alloc_with_post c nw 7
+    wasm_local_get c 6
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 4
     wasm_i64_const c 0
     wasm_i64_gt_s c
@@ -2734,13 +2981,13 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i64_const c 0
     wasm_i64_store c 3 48
     wasm_i64_const c 0
-    wasm_mod_add_func wm (__nw_type_for_arity nw 5) (__nw_locals 2 0) c
+    wasm_mod_add_func wm (__nw_type_for_arity nw 5) (__nw_locals 4 0) c
   end
 
   // 51: map_set_i64(m, kp, kl, val) -> 0
   // locals: 4=ep(i64)
   if rtf[51] >= 0
-    c = bytes_new 80
+    c = bytes_new 96
     wasm_local_get c 0
     wasm_i64_eqz c
     wasm_if c (WASM_VOID)
@@ -2751,7 +2998,12 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 1
     wasm_local_get c 2
     wasm_call c rtf[48]
-    wasm_local_set c 4
+    wasm_local_tee c 4
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
     wasm_local_get c 4
     wasm_i32_wrap_i64 c
     wasm_local_get c 3
@@ -2952,6 +3204,12 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_local_get c 2
     wasm_call c rtf[48]
     wasm_local_tee c 4
+    wasm_i64_eqz c
+    wasm_if c (WASM_VOID)
+    wasm_i64_const c 0
+    wasm_return c
+    wasm_end c
+    wasm_local_get c 4
     wasm_i32_wrap_i64 c
     wasm_i64_load c 3 48
     wasm_i64_eqz c
@@ -7374,6 +7632,31 @@ fn __nw_emit_insn (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, idx, be, c:bytes, o
         wasm_i64_load c 3 0
       end
       __nw_emit_store_dst u cv start_pc idx be c dst st
+    elif a == 212
+      if dst >= 0 && dst < st.nl && (ptr_read_i64 uc_p (dst << 3)) > 0
+        if nw.active_alloc_g >= 0
+          wasm_global_get c nw.active_alloc_g
+        else
+          wasm_i64_const c 0
+        end
+        __nw_emit_store_dst u cv start_pc idx be c dst st
+      end
+    elif a == 213
+      a_sl = if b >= 1 then (ptr_read_i64 as_p 0) else -1 end
+      if nw.active_alloc_g >= 0
+        need_r = if dst >= 0 && dst < st.nl && (ptr_read_i64 uc_p (dst << 3)) > 0 then 1 else 0 end
+        if need_r != 0
+          wasm_global_get c nw.active_alloc_g
+        end
+        __nw_push_slot c st a_sl
+        wasm_global_set c nw.active_alloc_g
+        if need_r != 0
+          __nw_emit_store_dst u cv start_pc idx be c dst st
+        end
+      elif dst >= 0 && dst < st.nl && (ptr_read_i64 uc_p (dst << 3)) > 0
+        wasm_i64_const c 0
+        __nw_emit_store_dst u cv start_pc idx be c dst st
+      end
     elif a == 210 || a == 211
       // __ptr_write_u8_nn / __ptr_write_i64_idx_nn: hoisted non-null direct linear-memory store
       p_sl = if b >= 1 then (ptr_read_i64 as_p 0) else -1 end
@@ -11111,6 +11394,31 @@ fn ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule) // @effects(
     end
   end
 
+  nw.active_alloc_g = -1
+  nw.has_fn_addr = 0
+  has_alloc_hook = 0
+  cv_ah:vec = u.code
+  fpc_ah:vec = u.fn_pc
+  fepc_ah:vec = u.fn_end_pc
+  _lim_fah = u.fn_count
+  for fah in 0.._lim_fah
+    if nw.is_wasi != 0 && live_fn[fah] == 0; continue; end
+    pc_ah = fpc_ah[fah]
+    epc_ah = fepc_ah[fah]
+    while pc_ah < epc_ah
+      op_ah = cv_ah[pc_ah]
+      if op_ah == 60
+        nw.has_fn_addr = 1
+      elif op_ah == 45
+        a_ah = cv_ah[pc_ah + 2]
+        if a_ah == 212 || a_ah == 213
+          has_alloc_hook = 1
+        end
+      end
+      pc_ah += 4
+    end
+  end
+
   // 2. Build linear memory `.rodata`, memory section, globals, and DATA segment ONLY when needed.
   ro_len = 0
   if needs_mem != 0
@@ -11208,6 +11516,9 @@ fn ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule) // @effects(
   else
     nw.reg_base = 0
     nw.heap_start = 0
+  end
+  if has_alloc_hook != 0
+    nw.active_alloc_g = wasm_mod_add_global_i64 wm 1 0
   end
 
   // 3. Emit DCE-filtered runtime helpers (+ WASI shims), then all user functions.
